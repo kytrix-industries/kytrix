@@ -14,7 +14,13 @@ fn vs_tex(@builtin(vertex_index) vi: u32, @builtin(instance_index) ii: u32) -> T
     let half = q.rect.zw * 0.5;
     let lp = local_abs - (q.rect.xy + half);
     let c = (lp + half) / max(q.rect.zw, vec2<f32>(1.0));
-    let world = apply_motion(local_abs, q.info.y);
+    let m = motions[q.info.y];
+    let is_pure_translate = abs(m.affine_row0.x - 1.0) <= 0.0001
+        && abs(m.affine_row0.y) <= 0.0001
+        && abs(m.affine_row1.x) <= 0.0001
+        && abs(m.affine_row1.y - 1.0) <= 0.0001;
+    let snapped_world = local_abs + floor(vec2<f32>(m.affine_row0.z, m.affine_row1.z) + vec2<f32>(0.5));
+    let world = select(apply_motion(local_abs, q.info.y), snapped_world, q.info.z != 2u && is_pure_translate);
     return TexVsOut(to_ndc(world), mix(q.uv.xy, q.uv.zw, c), lp, world, ii);
 }
 @fragment
@@ -25,7 +31,7 @@ fn fs_tex(in: TexVsOut) -> @location(0) vec4<f32> {
     let uv_mid = (q.uv.xy + q.uv.zw) * 0.5;
     let uv_lo = min(q.uv.xy + half_tex, uv_mid);
     let uv_hi = max(q.uv.zw - half_tex, uv_mid);
-    let uv = select(in.uv, clamp(in.uv, uv_lo, uv_hi), q.info.z == 2u);
+    let uv = select(in.uv, clamp(in.uv, uv_lo, uv_hi), q.info.z != 0u);
     let s = textureSample(src_tex, src_samp, uv);
     var cov = eval_clip(in.world_pos, q.info.x);
     if q.info.z == 2u { cov *= clamp(0.5 - sd_rounded_rect(in.local_pos, q.rect.zw * 0.5, q.radii), 0.0, 1.0); }

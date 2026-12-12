@@ -12,9 +12,7 @@ use crate::{
     descriptor::WidgetDescriptor,
     follow::{FollowMissingTabPolicy, FollowOutcome},
     identity::{PaneId, TabId, WidgetId, WidgetInstanceId},
-    persistence::{
-        InstrumentTabSpec, PaneContentSpec, VersionedWidgetConfig, WidgetConfig, decode_or_default,
-    },
+    persistence::{InstrumentTabSpec, PaneContentSpec, VersionedWidgetConfig, WidgetConfig},
     services::WidgetHost,
     status::{WidgetStatusState, WidgetSurface},
     warm_cache::WarmPayload,
@@ -26,6 +24,7 @@ pub struct WidgetOutbox {
     pub tabs_dirty: bool,
     pub publish_follow: Option<InstrumentSelection>,
     pub request_retry: bool,
+    pub request_pick_active_tab: bool,
 }
 
 impl WidgetOutbox {
@@ -40,6 +39,7 @@ impl WidgetOutbox {
             self.publish_follow = other.publish_follow;
         }
         self.request_retry |= other.request_retry;
+        self.request_pick_active_tab |= other.request_pick_active_tab;
     }
 }
 
@@ -70,6 +70,23 @@ impl<'a> WidgetContext<'a> {
 
     pub fn publish_follow(&mut self, selection: InstrumentSelection) {
         self.outbox.publish_follow = Some(selection);
+    }
+
+    pub fn request_instrument_picker(&mut self) {
+        self.outbox.request_pick_active_tab = true;
+    }
+
+    pub fn default_widget_config<C: WidgetConfig>(&self, widget_id: &WidgetId) -> C {
+        self.host.default_widget_config::<C>(widget_id)
+    }
+
+    pub fn save_default_widget_config<C: WidgetConfig>(
+        &mut self,
+        widget_id: &WidgetId,
+        config: &C,
+    ) {
+        self.host.save_default_widget_config(widget_id, config);
+        self.outbox.config_dirty = true;
     }
 
     pub fn text(&self, key: &str) -> SmolStr {
@@ -159,8 +176,24 @@ pub trait InstrumentTabWidget: Sized + 'static {
     type TabWarm: 'static;
 
     const DESCRIPTOR: WidgetDescriptor;
+    const ALLOW_DUPLICATE_INSTRUMENTS: bool = false;
 
     fn mount_view(body_slot: NodeId, toolbar_slot: NodeId, ctx: &mut WidgetContext<'_>) -> Self;
+
+    fn default_new_tab_config(&self, _ctx: &WidgetContext<'_>) -> Self::TabConfig {
+        Self::TabConfig::default()
+    }
+
+    fn tab_label(
+        &self,
+        tab: &TabSlot<Self::TabConfig, Self::TabWarm>,
+        host: &WidgetHost,
+    ) -> SmolStr {
+        match &tab.selection {
+            Some(sel) => host.format_instrument(sel),
+            None => host.language.text("widget.tab.new"),
+        }
+    }
 
     fn accepts_instrument(&self, selection: &InstrumentSelection, ctx: &WidgetContext<'_>) -> bool {
         let Some(spec) = Self::DESCRIPTOR.instrument_role.capability_spec() else {
@@ -236,12 +269,23 @@ impl<W: InstrumentTabWidget> TabbedInstrumentHost<W> {
     ) -> Self {
         let mut view = W::mount_view(body_slot, toolbar_slot, ctx);
         let mut tabs = if specs.is_empty() {
-            vec![TabSlot::empty()]
+            vec![TabSlot {
+                id: TabId::generate(),
+                selection: None,
+                pinned: true,
+                config: view.default_new_tab_config(ctx),
+                warm: None,
+                status: WidgetStatusState::Ready,
+                has_content: true,
+            }]
         } else {
             specs
                 .into_iter()
                 .map(|spec| {
-                    let mut config = decode_or_default::<W::TabConfig>(spec.config);
+                    let mut config = spec
+                        .config
+                        .and_then(|raw| raw.decode::<W::TabConfig>())
+                        .unwrap_or_else(|| view.default_new_tab_config(ctx));
                     if let Some(sel) = &spec.selection {
                         view.sanitize_tab_config(sel, &mut config, ctx);
                     }
@@ -273,6 +317,10 @@ impl<W: InstrumentTabWidget> TabbedInstrumentHost<W> {
         }
     }
 
+    pub fn active_tab_id(&self) -> Option<TabId> {
+        self.tabs.get(self.active_tab).map(|t| t.id.clone())
+    }
+
     pub fn active_selection(&self) -> Option<InstrumentSelection> {
         self.tabs
             .get(self.active_tab)
@@ -283,18 +331,12 @@ impl<W: InstrumentTabWidget> TabbedInstrumentHost<W> {
         self.tabs
             .iter()
             .enumerate()
-            .map(|(idx, tab)| {
-                let label = match &tab.selection {
-                    Some(sel) => host.format_instrument(sel),
-                    None => host.language.text("widget.tab.new"),
-                };
-                TabHeaderItem {
-                    id: tab.id.clone(),
-                    label,
-                    selection: tab.selection.clone(),
-                    pinned: tab.pinned,
-                    active: idx == self.active_tab,
-                }
+            .map(|(idx, tab)| TabHeaderItem {
+                id: tab.id.clone(),
+                label: self.view.tab_label(tab, host),
+                selection: tab.selection.clone(),
+                pinned: tab.pinned,
+                active: idx == self.active_tab,
             })
             .collect()
     }
@@ -328,7 +370,8 @@ impl<W: InstrumentTabWidget> TabbedInstrumentHost<W> {
         local_user: bool,
         ctx: &mut WidgetContext<'_>,
     ) -> TabId {
-        if let Some(sel) = &selection
+        if !W::ALLOW_DUPLICATE_INSTRUMENTS
+            && let Some(sel) = &selection
             && let Some(existing_idx) = self
                 .tabs
                 .iter()
@@ -343,7 +386,7 @@ impl<W: InstrumentTabWidget> TabbedInstrumentHost<W> {
         let prev = self.active_tab;
         self.view.deactivate_tab(&mut self.tabs[prev], ctx);
 
-        let mut config = W::TabConfig::default();
+        let mut config = self.view.default_new_tab_config(ctx);
         if let Some(sel) = &selection {
             self.view.sanitize_tab_config(sel, &mut config, ctx);
         }
@@ -378,7 +421,7 @@ impl<W: InstrumentTabWidget> TabbedInstrumentHost<W> {
             self.view.deactivate_tab(&mut self.tabs[0], ctx);
             self.tabs[0].selection = None;
             self.tabs[0].pinned = true;
-            self.tabs[0].config = W::TabConfig::default();
+            self.tabs[0].config = self.view.default_new_tab_config(ctx);
             self.tabs[0].warm = None;
             self.view.activate_tab(&mut self.tabs[0], ctx);
             self.sync_active_surface(ctx);
@@ -433,10 +476,11 @@ impl<W: InstrumentTabWidget> TabbedInstrumentHost<W> {
         let Some(pos) = self.tabs.iter().position(|t| &t.id == tab_id) else {
             return false;
         };
-        if let Some(existing_idx) = self
-            .tabs
-            .iter()
-            .position(|t| t.selection.as_ref() == Some(&selection))
+        if !W::ALLOW_DUPLICATE_INSTRUMENTS
+            && let Some(existing_idx) = self
+                .tabs
+                .iter()
+                .position(|t| t.selection.as_ref() == Some(&selection))
             && existing_idx != pos
         {
             self.tabs[existing_idx].pinned = true;
@@ -510,6 +554,13 @@ impl<W: InstrumentTabWidget> TabbedInstrumentHost<W> {
     ) -> FollowOutcome {
         if !self.view.accepts_instrument(selection, ctx) {
             return FollowOutcome::RejectedIncompatible;
+        }
+        if self
+            .tabs
+            .get(self.active_tab)
+            .is_some_and(|t| t.selection.as_ref() == Some(selection))
+        {
+            return FollowOutcome::Accepted;
         }
         if let Some(existing_idx) = self
             .tabs
@@ -615,6 +666,7 @@ pub(crate) trait ErasedWidget {
         selection: &InstrumentSelection,
         ctx: &mut WidgetContext<'_>,
     ) -> FollowOutcome;
+    fn active_tab_id(&self) -> Option<TabId>;
     fn active_selection(&self) -> Option<InstrumentSelection>;
     fn tab_headers(&self, host: &WidgetHost) -> Option<Vec<TabHeaderItem>>;
     fn activate_tab_by_id(&mut self, tab_id: &TabId, ctx: &mut WidgetContext<'_>) -> bool;
@@ -675,6 +727,10 @@ impl<W: Widget> ErasedWidget for PlainWidgetAdapter<W> {
         ctx: &mut WidgetContext<'_>,
     ) -> FollowOutcome {
         self.inner.on_follow_instrument(selection, ctx)
+    }
+
+    fn active_tab_id(&self) -> Option<TabId> {
+        None
     }
 
     fn active_selection(&self) -> Option<InstrumentSelection> {
@@ -789,6 +845,10 @@ impl<W: InstrumentTabWidget> ErasedWidget for TabbedInstrumentHost<W> {
         ctx: &mut WidgetContext<'_>,
     ) -> FollowOutcome {
         self.apply_follow(selection, ctx)
+    }
+
+    fn active_tab_id(&self) -> Option<TabId> {
+        TabbedInstrumentHost::active_tab_id(self)
     }
 
     fn active_selection(&self) -> Option<InstrumentSelection> {

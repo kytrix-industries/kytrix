@@ -909,6 +909,7 @@ fn visual_gates_market_color_scheme_locale_resize_and_warm_cache_restore() {
                 layout: WorkspaceLayout::single_empty_pane(),
             },
         ],
+        widget_defaults: Default::default(),
     };
 
     let rig_slot: Arc<Mutex<Option<Arc<FakeHeatmapRig>>>> = Arc::new(Mutex::new(None));

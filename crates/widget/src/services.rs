@@ -1,6 +1,7 @@
 use std::{
     any::{Any, TypeId},
     cell::RefCell,
+    collections::BTreeMap,
     rc::Rc,
     sync::{
         Arc,
@@ -23,8 +24,43 @@ use ui::{
 
 use crate::{
     descriptor::InstrumentCapabilitySpec,
-    identity::{PaneId, TabId},
+    identity::{PaneId, TabId, WidgetId},
+    persistence::{VersionedWidgetConfig, WidgetConfig},
 };
+
+#[derive(Default)]
+pub struct WidgetDefaultsStore {
+    entries: RwLock<BTreeMap<SmolStr, VersionedWidgetConfig>>,
+}
+
+impl WidgetDefaultsStore {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn load_from(&self, map: BTreeMap<SmolStr, VersionedWidgetConfig>) {
+        *self.entries.write() = map;
+    }
+
+    pub fn snapshot(&self) -> BTreeMap<SmolStr, VersionedWidgetConfig> {
+        self.entries.read().clone()
+    }
+
+    pub fn get<C: WidgetConfig>(&self, widget_id: &WidgetId) -> Option<C> {
+        self.entries
+            .read()
+            .get(widget_id.as_str())
+            .and_then(VersionedWidgetConfig::decode::<C>)
+    }
+
+    pub fn set<C: WidgetConfig>(&self, widget_id: &WidgetId, config: &C) {
+        if let Ok(encoded) = VersionedWidgetConfig::encode(config) {
+            self.entries
+                .write()
+                .insert(SmolStr::new(widget_id.as_str()), encoded);
+        }
+    }
+}
 
 #[derive(Default)]
 pub struct AccountState {
@@ -236,6 +272,7 @@ pub struct WidgetHost {
     pub account: Arc<AccountState>,
     pub catalog: Arc<CatalogState>,
     pub services: Arc<ServiceMap>,
+    pub widget_defaults: Arc<WidgetDefaultsStore>,
     pub actions: HostActions,
 }
 
@@ -258,8 +295,17 @@ impl WidgetHost {
             account: Arc::new(AccountState::default()),
             catalog: Arc::new(CatalogState::new()),
             services: Arc::new(ServiceMap::new()),
+            widget_defaults: Arc::new(WidgetDefaultsStore::new()),
             actions: HostActions::default(),
         }
+    }
+
+    pub fn default_widget_config<C: WidgetConfig>(&self, widget_id: &WidgetId) -> C {
+        self.widget_defaults.get::<C>(widget_id).unwrap_or_default()
+    }
+
+    pub fn save_default_widget_config<C: WidgetConfig>(&self, widget_id: &WidgetId, config: &C) {
+        self.widget_defaults.set(widget_id, config);
     }
 
     pub fn current_theme(&self, reactive: &ReactiveRuntime) -> Arc<Theme> {

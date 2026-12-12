@@ -292,22 +292,58 @@ impl TessellatedChart {
     }
 
     fn push_rect_glow(&mut self, x0: f32, y0: f32, x1: f32, y1: f32, pad: f32, c: [f32; 4]) {
-        const RING: [u32; 30] = [
-            0, 1, 2, 0, 2, 3, 4, 5, 1, 4, 1, 0, 1, 5, 6, 1, 6, 2, 3, 2, 6, 3, 6, 7, 4, 0, 3, 4, 3,
-            7,
-        ];
+        const FEATHER: f32 = -3.2;
+        const CORNER_SEGS: u32 = 6;
         let b = self.vertices.len() as u32;
-        for (aa, d) in [(0.0, 0.0), (1.0, pad)] {
-            for p in [
-                [x0 - d, y0 - d],
-                [x1 + d, y0 - d],
-                [x1 + d, y1 + d],
-                [x0 - d, y1 + d],
-            ] {
-                self.vertices.push(vtx(p, c, aa, -3.2));
+        for p in [[x0, y0], [x1, y0], [x1, y1], [x0, y1]] {
+            self.vertices.push(vtx(p, c, 0.0, FEATHER));
+        }
+        self.indices
+            .extend_from_slice(&[b, b + 1, b + 2, b, b + 2, b + 3]);
+
+        let edges: [([f32; 2], [f32; 2], [f32; 2], [f32; 2]); 4] = [
+            ([x0, y0], [x1, y0], [x1, y0 - pad], [x0, y0 - pad]),
+            ([x1, y0], [x1, y1], [x1 + pad, y1], [x1 + pad, y0]),
+            ([x1, y1], [x0, y1], [x0, y1 + pad], [x1, y1 + pad]),
+            ([x0, y1], [x0, y0], [x0 - pad, y0], [x0 - pad, y1]),
+        ];
+        for (i0, i1, o1, o0) in edges {
+            let eb = self.vertices.len() as u32;
+            self.vertices.extend_from_slice(&[
+                vtx(i0, c, 0.0, FEATHER),
+                vtx(i1, c, 0.0, FEATHER),
+                vtx(o1, c, 1.0, FEATHER),
+                vtx(o0, c, 1.0, FEATHER),
+            ]);
+            self.indices
+                .extend_from_slice(&[eb, eb + 1, eb + 2, eb, eb + 2, eb + 3]);
+        }
+
+        let corners: [([f32; 2], f32); 4] = [
+            ([x0, y0], std::f32::consts::PI),
+            ([x1, y0], std::f32::consts::FRAC_PI_2 * 3.0),
+            ([x1, y1], 0.0),
+            ([x0, y1], std::f32::consts::FRAC_PI_2),
+        ];
+        for (center, start_angle) in corners {
+            let cb = self.vertices.len() as u32;
+            self.vertices.push(vtx(center, c, 0.0, FEATHER));
+            for step in 0..=CORNER_SEGS {
+                let angle =
+                    start_angle + (step as f32 / CORNER_SEGS as f32) * std::f32::consts::FRAC_PI_2;
+                let (sa, ca) = angle.sin_cos();
+                self.vertices.push(vtx(
+                    [center[0] + pad * ca, center[1] + pad * sa],
+                    c,
+                    1.0,
+                    FEATHER,
+                ));
+            }
+            for step in 0..CORNER_SEGS {
+                self.indices
+                    .extend_from_slice(&[cb, cb + 1 + step, cb + 2 + step]);
             }
         }
-        self.indices.extend(RING.iter().map(|&o| b + o));
     }
 
     fn push_disc(&mut self, d: &DiscInstance, ox: f32, oy: f32, dpr: f32) {

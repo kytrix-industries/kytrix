@@ -950,6 +950,7 @@ fn locale_theme_warm_cache_restore_resize_and_standard_ui_gates() {
                 layout: WorkspaceLayout::single_empty_pane(),
             },
         ],
+        widget_defaults: Default::default(),
     };
 
     let source = Arc::new(TestDataSource::new(None));

@@ -968,14 +968,20 @@ version = "0.0.3"
 dependencies = [
  "accesskit",
  "ahash",
+ "criterion",
  "data_core",
+ "fearless_simd",
+ "fearless_simd_macros",
  "i18n",
  "i18n_locales",
+ "jiff 0.2.42",
  "market_model",
+ "proptest",
  "rust_decimal",
  "serde",
  "serde_json",
  "smol_str",
+ "tempfile",
  "time",
  "tokio",
  "ui",
@@ -2005,6 +2011,23 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "1e6853b52649d4ac5c0bd02320cddc5ba956bdb407c4b75a2c6b75bf51500f8c"
 dependencies = [
  "simd-adler32",
+]
+
+[[package]]
+name = "fearless_simd"
+version = "1.3.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "6a7107516a8be9a4ffe92495f3dbfe04348be0ad18f17c67a1d846511f99e599"
+
+[[package]]
+name = "fearless_simd_macros"
+version = "0.1.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "3e91d94c6885390b81782d7ee60fd6583b33907333a8b340de25ccf468353315"
+dependencies = [
+ "proc-macro2",
+ "quote",
+ "syn 3.0.10",
 ]
 
 [[package]]

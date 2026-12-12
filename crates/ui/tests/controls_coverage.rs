@@ -4,21 +4,25 @@ use smol_str::SmolStr;
 use ui::{
     color::Color,
     controls::{
-        button::{Button, ButtonTone, IconButton, IconButtonStyle, IconTintColors, SegmentedControl, SegmentedOption},
+        button::{
+            Button, ButtonTone, IconButton, IconButtonStyle, IconTintColors, SegmentedControl,
+            SegmentedOption,
+        },
         feedback::{AlertBanner, AlertTone, Badge, BadgeTone, ProgressBar, RatioBar, Spinner},
         markdown::MarkdownView,
         navigation::ScrollArea,
         overlay::Dialog,
-        select::{Select, SelectOption},
+        select::{Select, SelectOption, SelectTone},
         tabs::{TabBar, TabItem, TabStyle},
         toggle::{CheckState, Checkbox, Switch},
         virtual_list::{VirtualList, VirtualListModel},
     },
     event::{InputKind, KeyCode, Modifiers, PointerButton, ScrollDelta, ScrollPhase},
     headless::{HeadlessApp, HeadlessBackend},
+    interaction::{PopupAlign, PopupSide},
     kit::{context::UiContext, icon::IconName, surface::CanvasRoot},
     math::{LogicalEdges, LogicalPoint, LogicalSize, ScaleFactor, px},
-    style::LayoutStyle,
+    style::{LayoutStyle, VisualStyle},
     theme::{ControlSize, TextRole, Theme},
     tree::{NodeId, ScrollAxes},
 };
@@ -649,4 +653,166 @@ fn navigation_overlays_toggles_and_markdown_full_coverage() {
         assert!(!dis_sw.checked());
         assert!(dis_sw.set_checked(ctx.window, true, &theme));
     }
+}
+
+#[test]
+fn select_ghost_top_scrollable_and_hidpi_popup_no_drift() {
+    let mut app = HeadlessApp::new(HeadlessBackend::WgpuAuto);
+    let win = app
+        .create_window(
+            "select-hidpi-no-drift",
+            LogicalSize::new(px(640.0), px(420.0)),
+            ScaleFactor::new(1.5),
+        )
+        .expect("window");
+
+    let theme = Theme::dark();
+    let picks = Rc::new(RefCell::new(Vec::<usize>::new()));
+    let p_top = Rc::clone(&picks);
+    let p_bot = Rc::clone(&picks);
+
+    let (top_select, bottom_select, ticker_label) = {
+        let w = app.window_mut(win).expect("win");
+        let mut ctx = UiContext::new(w, Arc::clone(&theme));
+        let root = CanvasRoot::mount(
+            &mut ctx,
+            LayoutStyle::default()
+                .column()
+                .fill()
+                .justify_between()
+                .padding(LogicalEdges::all(px(12.0))),
+        );
+        let top_bar = ctx.mount_box(
+            root,
+            LayoutStyle::default()
+                .row()
+                .align_center()
+                .gap(px(8.0), px(0.0)),
+            VisualStyle::default(),
+        );
+        let opts: Vec<SelectOption> = (0..16)
+            .map(|i| {
+                SelectOption::new(format!("tf-{i}"), format!("Interval {i}"))
+                    .trigger_label(format!("{i}m"))
+            })
+            .collect();
+        let top_s = Select::new(opts.clone(), Some(0))
+            .size(ControlSize::Xs)
+            .tone(SelectTone::Default)
+            .fit_content(true)
+            .popup_min_width(px(120.0))
+            .max_popup_height(px(140.0))
+            .popup_side(PopupSide::Bottom)
+            .popup_align(PopupAlign::Start)
+            .animate_enter(false)
+            .mount_with(&mut ctx, top_bar, move |i| p_top.borrow_mut().push(i));
+
+        let ticker = ctx.mount_text(
+            root,
+            "100.00",
+            TextRole::Numeric,
+            theme.palette.text_primary,
+            LayoutStyle::default()
+                .absolute()
+                .inset_xy(px(400.0), px(120.0))
+                .width(px(80.0)),
+        );
+
+        let bot_bar = ctx.mount_box(
+            root,
+            LayoutStyle::default()
+                .row()
+                .width_percent(1.0)
+                .justify_end()
+                .align_center(),
+            VisualStyle::default(),
+        );
+        let bot_s = Select::new(opts, Some(1))
+            .size(ControlSize::Xs)
+            .tone(SelectTone::Ghost)
+            .fit_content(true)
+            .leading_icon(IconName::Globe)
+            .popup_min_width(px(150.0))
+            .max_popup_height(px(140.0))
+            .popup_side(PopupSide::Top)
+            .popup_align(PopupAlign::End)
+            .animate_enter(false)
+            .mount_with(&mut ctx, bot_bar, move |i| p_bot.borrow_mut().push(i));
+
+        (top_s, bot_s, ticker)
+    };
+
+    app.step_window(win, 16.0).expect("init");
+
+    for (label, trig) in [("bottom", top_select), ("top", bottom_select)] {
+        let pt = center_of(&app, win, trig);
+        app.click(win, pt.x.value(), pt.y.value());
+        app.step_window(win, 16.0).expect("open");
+
+        let popup = app
+            .window(win)
+            .unwrap()
+            .top_popup_root()
+            .expect("popup open");
+        let first_row = app.window(win).unwrap().first_child(popup).unwrap();
+        let initial_popup_y = app
+            .window(win)
+            .unwrap()
+            .node_rect(popup)
+            .unwrap()
+            .origin
+            .y
+            .0;
+        let initial_row_y = app
+            .window(win)
+            .unwrap()
+            .node_rect(first_row)
+            .unwrap()
+            .origin
+            .y
+            .0;
+
+        for tick in 0..8 {
+            {
+                let w = app.window_mut(win).unwrap();
+                w.set_text(ticker_label, format!("{:.2}", 100.0 + tick as f32 * 0.25));
+            }
+            app.step_window(win, 16.0).expect("tick");
+            let cur_popup_y = app
+                .window(win)
+                .unwrap()
+                .node_rect(popup)
+                .unwrap()
+                .origin
+                .y
+                .0;
+            let cur_row_y = app
+                .window(win)
+                .unwrap()
+                .node_rect(first_row)
+                .unwrap()
+                .origin
+                .y
+                .0;
+            assert!(
+                (cur_popup_y - initial_popup_y).abs() < 1.0
+                    && (cur_row_y - initial_row_y).abs() < 1.0,
+                "{label} popup drifted at tick {tick}: popup {initial_popup_y}->{cur_popup_y}, row {initial_row_y}->{cur_row_y}"
+            );
+        }
+
+        let max_scroll_y = app.window(win).unwrap().scroll_max_offset(popup).y.value();
+        assert!(
+            max_scroll_y > 20.0,
+            "{label} long select menu should be vertically scrollable, got max_scroll_y={max_scroll_y}"
+        );
+
+        app.key_tap(win, KeyCode::ArrowDown, Modifiers::empty());
+        app.step_window(win, 16.0).expect("arrow down");
+        app.click(win, pt.x.value(), pt.y.value());
+        app.step_window(win, 16.0).expect("close");
+        assert!(!app.window(win).unwrap().has_open_popups());
+    }
+
+    assert!(!picks.borrow().is_empty());
 }

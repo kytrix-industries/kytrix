@@ -1426,7 +1426,9 @@ fn tooltip_delay_zero_idle_frames_warm_handoff_clamping_and_dismissal() {
         ctx.set_layout_style(root, LayoutStyle::default().fill());
         let a_box = ctx.mount_box_plain(
             root,
-            LayoutStyle::default().absolute().inset_xy(px(40.0), px(12.0)),
+            LayoutStyle::default()
+                .absolute()
+                .inset_xy(px(40.0), px(12.0)),
         );
         let a = IconButton::new(IconName::Settings, "Settings")
             .size(ControlSize::Xs)
@@ -1436,7 +1438,9 @@ fn tooltip_delay_zero_idle_frames_warm_handoff_clamping_and_dismissal() {
             .button;
         let r_box = ctx.mount_box_plain(
             root,
-            LayoutStyle::default().absolute().inset_xy(px(218.0), px(12.0)),
+            LayoutStyle::default()
+                .absolute()
+                .inset_xy(px(218.0), px(12.0)),
         );
         let r = IconButton::new(IconName::Close, "Close")
             .size(ControlSize::Xs)
@@ -1446,7 +1450,9 @@ fn tooltip_delay_zero_idle_frames_warm_handoff_clamping_and_dismissal() {
             .button;
         let b_box = ctx.mount_box_plain(
             root,
-            LayoutStyle::default().absolute().inset_xy(px(80.0), px(98.0)),
+            LayoutStyle::default()
+                .absolute()
+                .inset_xy(px(80.0), px(98.0)),
         );
         let b = IconButton::new(IconName::Maximize, "Bottom")
             .size(ControlSize::Xs)
@@ -1458,9 +1464,8 @@ fn tooltip_delay_zero_idle_frames_warm_handoff_clamping_and_dismissal() {
     };
     app.step_window(wid, 16.0).unwrap();
 
-    let center_of = |app: &HeadlessApp, n: NodeId| {
-        app.window(wid).unwrap().node_rect(n).unwrap().center()
-    };
+    let center_of =
+        |app: &HeadlessApp, n: NodeId| app.window(wid).unwrap().node_rect(n).unwrap().center();
     let pt_a = center_of(&app, btn_a);
     let pt_r = center_of(&app, btn_right);
     let pt_b = center_of(&app, btn_bottom);
@@ -1607,10 +1612,10 @@ fn tooltip_delay_zero_idle_frames_warm_handoff_clamping_and_dismissal() {
             VisualStyle::default(),
         )
         .unwrap();
-    let pid = app
-        .window_mut(wid)
-        .unwrap()
-        .open_owned_popup(pop, btn_a, PopupKind::Popover, None, None);
+    let pid =
+        app.window_mut(wid)
+            .unwrap()
+            .open_owned_popup(pop, btn_a, PopupKind::Popover, None, None);
     assert_eq!(app.window(wid).unwrap().active_tooltip(), None);
     app.inject_input(
         wid,
@@ -1725,7 +1730,11 @@ fn tint_only_icon_button_motion_only_fast_path_and_no_stale_color_override() {
     let rest_slot = app.window(wid).unwrap().gpu_motion_slot(nodes.icon);
     assert_eq!(rest_slot.params[1], 0.0);
     assert_eq!(
-        app.window(wid).unwrap().image_content(nodes.icon).unwrap().tint,
+        app.window(wid)
+            .unwrap()
+            .image_content(nodes.icon)
+            .unwrap()
+            .tint,
         theme.palette.accent
     );
 }

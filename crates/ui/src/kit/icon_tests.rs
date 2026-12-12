@@ -28,9 +28,18 @@ fn all_phosphor_icons_parse_rasterize_with_unique_resource_ids() {
         assert_eq!((img.width, img.height), (16, 16));
         assert!(img.pixels.as_chunks::<4>().0.iter().any(|p| p[3] > 0));
     }
-    assert_ne!(IconName::Maximize.svg_source(), IconName::CornersOut.svg_source());
-    assert_ne!(IconName::Minimize.svg_source(), IconName::CornersIn.svg_source());
-    assert_ne!(IconName::Grid.svg_source(), IconName::CirclesThreePlus.svg_source());
+    assert_ne!(
+        IconName::Maximize.svg_source(),
+        IconName::CornersOut.svg_source()
+    );
+    assert_ne!(
+        IconName::Minimize.svg_source(),
+        IconName::CornersIn.svg_source()
+    );
+    assert_ne!(
+        IconName::Grid.svg_source(),
+        IconName::CirclesThreePlus.svg_source()
+    );
     for &name in IconName::ALL {
         assert_eq!(IconName::from_resource_id(name.resource_id()), Some(name));
     }
@@ -90,6 +99,9 @@ fn icon_dynamically_rerasterizes_on_dpi_change_and_matches_physical_size() {
         let phys = w.node_geometry(icon_node).expect("geom").physical_rect;
         let img = w.image_content(icon_node).expect("img");
         assert_eq!((phys[2] as u32, phys[3] as u32), (expected_px, expected_px));
-        assert_eq!((img.image.width, img.image.height), (expected_px, expected_px));
+        assert_eq!(
+            (img.image.width, img.image.height),
+            (expected_px, expected_px)
+        );
     }
 }

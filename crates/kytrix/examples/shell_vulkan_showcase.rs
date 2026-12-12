@@ -420,6 +420,7 @@ fn build_workspace_doc(
                 },
             },
         ],
+        widget_defaults: Default::default(),
     }
 }
 

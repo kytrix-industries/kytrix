@@ -298,9 +298,30 @@ impl LayoutStore {
             *s = LayoutSlot::default();
         }
     }
-    pub(crate) fn set_node_location_px(&mut self, node: NodeId, x: f32, y: f32) {
+    pub(crate) fn sync_silent_location(
+        &mut self,
+        tree: &DomTree,
+        node: NodeId,
+        x: f32,
+        y: f32,
+        dpr: f32,
+    ) {
         if let Some(s) = self.slots.get_mut(node.index() as usize) {
             s.taffy_layout.location = taffy::Point { x, y };
+            if (dpr - 1.0).abs() > 1e-4 {
+                let st = tree.layout_style(node).expect("live layout node");
+                s.scaled_style = scale_taffy_style(&st.taffy, dpr);
+                s.scaled_style_version = tree.layout_style_version(node);
+                s.scaled_dpr = dpr;
+            }
+        }
+    }
+    pub(crate) fn shift_descendant_parent_origins(&mut self, node: NodeId, dx: f32, dy: f32) {
+        if let Some(s) = self.slots.get_mut(node.index() as usize) {
+            s.last_p_unr[0] += dx;
+            s.last_p_unr[1] += dy;
+            s.last_p_snap[0] += dx;
+            s.last_p_snap[1] += dy;
         }
     }
     fn clear_subtree(&mut self, tree: &DomTree, root: NodeId) {

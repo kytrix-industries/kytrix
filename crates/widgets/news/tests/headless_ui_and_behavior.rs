@@ -881,6 +881,7 @@ fn warm_cache_frame_one_restore_theme_resize_and_standard_ui_gates() {
                 layout: WorkspaceLayout::single_empty_pane(),
             },
         ],
+        widget_defaults: Default::default(),
     };
 
     let rig_slot: Arc<Mutex<Option<TestRig>>> = Arc::new(Mutex::new(None));

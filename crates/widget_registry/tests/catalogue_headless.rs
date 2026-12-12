@@ -168,6 +168,7 @@ fn all_23_widgets_mount_render_switch_theme_and_locale_and_settle_idle_headlessl
                 name: SmolStr::new_static("CatalogueGate"),
                 layout: WorkspaceLayout::Pane { pane },
             }],
+            widget_defaults: Default::default(),
         };
 
         let mut harness = WidgetTestHarness::for_workspace(

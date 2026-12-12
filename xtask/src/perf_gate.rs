@@ -9,6 +9,7 @@ use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
 const JSON_PREFIX: &str = "PERF_GATE_JSON:";
+const PERF_GATE_PACKAGES: [&str; 2] = ["ui", "candlestick"];
 
 #[derive(Clone, Debug)]
 pub struct PerfGateOptions {
@@ -83,61 +84,39 @@ pub enum PerfGateError {
 
 pub fn run(root: &Path, options: &PerfGateOptions) -> Result<PerfGateReport, PerfGateError> {
     if !options.skip_bench_compile {
-        let bench_out = Command::new("cargo")
-            .current_dir(root)
-            .args(["bench", "-p", "ui", "--no-run"])
-            .output()
-            .map_err(|source| PerfGateError::Spawn {
-                program: "cargo".to_owned(),
-                source,
-            })?;
-        if !bench_out.status.success() {
-            let mut combined = String::from_utf8_lossy(&bench_out.stdout).into_owned();
-            combined.push_str(&String::from_utf8_lossy(&bench_out.stderr));
-            return Err(PerfGateError::CommandFailed {
-                command: "cargo bench -p ui --no-run".to_owned(),
-                status: bench_out.status.to_string(),
-                stderr: combined,
-            });
+        for pkg in PERF_GATE_PACKAGES {
+            let bench_out = Command::new("cargo")
+                .current_dir(root)
+                .args(["bench", "-p", pkg, "--no-run"])
+                .output()
+                .map_err(|source| PerfGateError::Spawn {
+                    program: "cargo".to_owned(),
+                    source,
+                })?;
+            if !bench_out.status.success() {
+                let mut combined = String::from_utf8_lossy(&bench_out.stdout).into_owned();
+                combined.push_str(&String::from_utf8_lossy(&bench_out.stderr));
+                return Err(PerfGateError::CommandFailed {
+                    command: format!("cargo bench -p {pkg} --no-run"),
+                    status: bench_out.status.to_string(),
+                    stderr: combined,
+                });
+            }
         }
     }
 
-    let out = Command::new("cargo")
-        .current_dir(root)
-        .args([
-            "test",
-            "--release",
-            "-p",
-            "ui",
-            "--test",
-            "perf_gate",
-            "--",
-            "--nocapture",
-            "--test-threads=1",
-        ])
-        .output()
-        .map_err(|source| PerfGateError::Spawn {
-            program: "cargo".to_owned(),
-            source,
-        })?;
-
-    let stdout = String::from_utf8_lossy(&out.stdout).into_owned();
-    let stderr = String::from_utf8_lossy(&out.stderr).into_owned();
-    if !out.status.success() {
-        let mut combined = stdout;
-        combined.push_str(&stderr);
-        return Err(PerfGateError::CommandFailed {
-            command: "cargo test --release -p ui --test perf_gate".to_owned(),
-            status: out.status.to_string(),
-            stderr: combined,
-        });
+    let mut combined_report: Option<PerfGateReport> = None;
+    for pkg in PERF_GATE_PACKAGES {
+        let pkg_report = run_package_perf_gate(root, pkg)?;
+        match &mut combined_report {
+            None => combined_report = Some(pkg_report),
+            Some(acc) => {
+                acc.invariants.extend(pkg_report.invariants);
+                acc.metrics.extend(pkg_report.metrics);
+            }
+        }
     }
-
-    let payload = stdout
-        .lines()
-        .find_map(|line| line.split_once(JSON_PREFIX).map(|(_, rest)| rest.trim()))
-        .ok_or(PerfGateError::MissingPayload)?;
-    let report: PerfGateReport = serde_json::from_str(payload)?;
+    let report = combined_report.ok_or(PerfGateError::MissingPayload)?;
 
     print_report(&report);
 
@@ -178,7 +157,7 @@ pub fn run(root: &Path, options: &PerfGateOptions) -> Result<PerfGateReport, Per
             {
                 let delta_pct = ((metric.median_us - prev) / prev) * 100.0;
                 println!(
-                    "  [BASELINE] {:<32} cur={:>9.2}us base={:>9.2}us delta={:>+6.2}%",
+                    "  [BASELINE] {:<38} cur={:>9.2}us base={:>9.2}us delta={:>+6.2}%",
                     metric.name, metric.median_us, prev, delta_pct
                 );
                 if delta_pct > options.max_regression_pct {
@@ -216,15 +195,55 @@ pub fn run(root: &Path, options: &PerfGateOptions) -> Result<PerfGateReport, Per
     Ok(report)
 }
 
+fn run_package_perf_gate(root: &Path, pkg: &str) -> Result<PerfGateReport, PerfGateError> {
+    let out = Command::new("cargo")
+        .current_dir(root)
+        .args([
+            "test",
+            "--release",
+            "-p",
+            pkg,
+            "--test",
+            "perf_gate",
+            "--",
+            "--nocapture",
+            "--test-threads=1",
+        ])
+        .output()
+        .map_err(|source| PerfGateError::Spawn {
+            program: "cargo".to_owned(),
+            source,
+        })?;
+
+    let stdout = String::from_utf8_lossy(&out.stdout).into_owned();
+    let stderr = String::from_utf8_lossy(&out.stderr).into_owned();
+    if !out.status.success() {
+        let mut combined = stdout;
+        combined.push_str(&stderr);
+        return Err(PerfGateError::CommandFailed {
+            command: format!("cargo test --release -p {pkg} --test perf_gate"),
+            status: out.status.to_string(),
+            stderr: combined,
+        });
+    }
+
+    let payload = stdout
+        .lines()
+        .find_map(|line| line.split_once(JSON_PREFIX).map(|(_, rest)| rest.trim()))
+        .ok_or(PerfGateError::MissingPayload)?;
+    let report: PerfGateReport = serde_json::from_str(payload)?;
+    Ok(report)
+}
+
 fn print_report(report: &PerfGateReport) {
     println!(
-        "=== UI Perf Gate ({}/{} backend={}) ===",
+        "=== Perf Gate ({}/{} backend={}) ===",
         report.os, report.arch, report.backend
     );
     for inv in &report.invariants {
         let tag = if inv.passed { "PASS" } else { "FAIL" };
         println!(
-            "  [{tag}] invariant {:<34} actual={:<6} limit={}",
+            "  [{tag}] invariant {:<40} actual={:<6} limit={}",
             inv.name, inv.actual, inv.limit
         );
     }
@@ -235,7 +254,7 @@ fn print_report(report: &PerfGateReport) {
             "FAIL"
         };
         println!(
-            "  [{tag}] metric    {:<34} median={:>9.2}us redline={:>9.2}us",
+            "  [{tag}] metric    {:<40} median={:>9.2}us redline={:>9.2}us",
             metric.name, metric.median_us, metric.max_us_redline
         );
     }

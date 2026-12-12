@@ -154,6 +154,11 @@ fn chart_analytic_phosphor_glow_and_parity() {
             halo_near > halo_mid && halo_mid > bg + 1.0,
             "monotonic glow decay failed: near={halo_near} mid={halo_mid} bg={bg}"
         );
+        let far_corner = luma_at(img, 43, 29);
+        assert!(
+            (far_corner - bg).abs() < 2.0,
+            "rounded glow corner must not bleed to outer square corner: corner={far_corner} bg={bg}"
+        );
     }
 
     let diff = cpu.diff(&gpu, 6).expect("diff");

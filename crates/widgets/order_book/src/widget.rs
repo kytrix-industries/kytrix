@@ -744,6 +744,7 @@ impl OrderBookWidget {
                 NoticeSpec::new(LocalizedText::key("widget.order_book.select_instrument"))
                     .with_description(LocalizedText::literal(desc))
                     .with_icon(Some(IconName::Layers))
+                    .with_action(LocalizedText::key("widget.order_book.select_instrument"))
             }
             WaitingKind::MarketUnloaded { venue, scope } => {
                 let desc = t!(

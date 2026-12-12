@@ -900,6 +900,9 @@ fn waiting_select_instrument_and_unloaded_market_recovery() {
     assert_no_visible_text_overlap(select_harness.window());
     select_harness.click_a11y(accesskit::Role::Button, "Add instrument tab");
     select_harness.pump_frames(2, 16.6);
+    assert!(select_harness.spy.picker_requests().is_empty());
+    select_harness.click_a11y(accesskit::Role::Button, "Select instrument");
+    select_harness.pump_frames(2, 16.6);
     let picker_reqs = select_harness.spy.picker_requests();
     assert_eq!(picker_reqs.len(), 1);
     assert_eq!(
@@ -1064,6 +1067,7 @@ fn multi_tab_warm_cache_workspace_restore_follow_sync_and_spot_rejection() {
                 },
             },
         }],
+        widget_defaults: Default::default(),
     };
 
     let mut harness = WidgetTestHarness::for_workspace(

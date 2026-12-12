@@ -1117,6 +1117,7 @@ fn visual_gates_market_scheme_locale_resize_warm_cache_and_idle() {
                 },
             },
         ],
+        widget_defaults: Default::default(),
     };
 
     let mut harness = WidgetTestHarness::for_workspace(

@@ -1028,6 +1028,7 @@ fn timezone_locale_reduce_motion_standard_gates_and_warm_cache_restore() {
                 },
             },
         ],
+        widget_defaults: Default::default(),
     };
 
     let rig_slot: Arc<Mutex<Option<TestRig>>> = Arc::new(Mutex::new(None));

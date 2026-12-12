@@ -798,12 +798,7 @@ impl Window {
         }
         handle
     }
-    pub fn set_motion_scalar(
-        &mut self,
-        node: NodeId,
-        property: PropertyKind,
-        value: f32,
-    ) -> bool {
+    pub fn set_motion_scalar(&mut self, node: NodeId, property: PropertyKind, value: f32) -> bool {
         if !self.tree.is_alive(node) {
             return false;
         }
@@ -1227,7 +1222,9 @@ impl Window {
         if prev_state == 0 {
             if self.timeline.has_any_for(node) {
                 let _ = self.timeline.clear_property(node, PropertyKind::Fill);
-                let _ = self.timeline.clear_property(node, PropertyKind::BorderColor);
+                let _ = self
+                    .timeline
+                    .clear_property(node, PropertyKind::BorderColor);
                 self.motion_dirty = true;
             }
         } else {
@@ -1266,7 +1263,9 @@ impl Window {
                     );
                 }
                 None => {
-                    let _ = self.timeline.clear_property(node, PropertyKind::BorderColor);
+                    let _ = self
+                        .timeline
+                        .clear_property(node, PropertyKind::BorderColor);
                 }
             }
             self.motion_dirty = true;
@@ -1300,8 +1299,39 @@ impl Window {
         let loc = LogicalPoint::new(px(origin.x.0 - po.x.0), px(origin.y.0 - po.y.0));
         self.tree.set_layout_inset_silent(node, loc);
         let dpr = self.scale.value().max(1.0);
-        self.layout
-            .set_node_location_px(node, (loc.x.0 * dpr).round(), (loc.y.0 * dpr).round());
+        self.layout.sync_silent_location(
+            &self.tree,
+            node,
+            (loc.x.0 * dpr).round(),
+            (loc.y.0 * dpr).round(),
+            dpr,
+        );
+    }
+
+    fn shift_positioned_subtree(&mut self, node: NodeId, origin: LogicalPoint) {
+        self.set_world_origin(node, origin);
+        let dpr = self.scale.value().max(1.0);
+        let g = self.tree.geometry(node).expect("positioned root geometry");
+        let (dx, dy) = (
+            (origin.x.0 * dpr).round() - g.physical_rect[0],
+            (origin.y.0 * dpr).round() - g.physical_rect[1],
+        );
+        if dx.abs() <= 0.5 && dy.abs() <= 0.5 {
+            return;
+        }
+        let mut stack = vec![node];
+        while let Some(d) = stack.pop() {
+            let mut dg = self
+                .tree
+                .geometry(d)
+                .expect("positioned descendant geometry");
+            shift_geom(&mut dg, dx, dy, dpr);
+            self.tree.set_geometry(d, dg);
+            if d != node {
+                self.layout.shift_descendant_parent_origins(d, dx, dy);
+            }
+            stack.extend(self.tree.children(d));
+        }
     }
 
     pub fn schedule_exit_removal(&mut self, node: NodeId, handle: AnimationHandle) {
@@ -2104,7 +2134,6 @@ impl Window {
     }
 
     fn apply_popups(&mut self) {
-        let dpr = self.scale.value().max(1.0);
         let ups: Vec<_> = self
             .interaction
             .popups
@@ -2121,22 +2150,7 @@ impl Window {
             })
             .collect();
         for (node, origin) in ups {
-            self.set_world_origin(node, origin);
-            let g = self.tree.geometry(node).expect("popup root geometry");
-            let (dx, dy) = (
-                (origin.x.0 * dpr).round() - g.physical_rect[0],
-                (origin.y.0 * dpr).round() - g.physical_rect[1],
-            );
-            if dx.abs() <= 0.5 && dy.abs() <= 0.5 {
-                continue;
-            }
-            let mut stack = vec![node];
-            while let Some(d) = stack.pop() {
-                let mut dg = self.tree.geometry(d).expect("popup descendant geometry");
-                shift_geom(&mut dg, dx, dy, dpr);
-                self.tree.set_geometry(d, dg);
-                stack.extend(self.tree.children(d));
-            }
+            self.shift_positioned_subtree(node, origin);
         }
     }
 
@@ -2155,23 +2169,7 @@ impl Window {
             .tooltip
             .placement_for(anchor_rect)
             .compute_origin(tip_geom.local_rect.size, self.viewport);
-        self.set_world_origin(root, origin);
-        let dpr = self.scale.value().max(1.0);
-        let g = self.tree.geometry(root).expect("tooltip root geometry");
-        let (dx, dy) = (
-            (origin.x.0 * dpr).round() - g.physical_rect[0],
-            (origin.y.0 * dpr).round() - g.physical_rect[1],
-        );
-        if dx.abs() <= 0.5 && dy.abs() <= 0.5 {
-            return;
-        }
-        let mut stack = vec![root];
-        while let Some(d) = stack.pop() {
-            let mut dg = self.tree.geometry(d).expect("tooltip descendant geometry");
-            shift_geom(&mut dg, dx, dy, dpr);
-            self.tree.set_geometry(d, dg);
-            stack.extend(self.tree.children(d));
-        }
+        self.shift_positioned_subtree(root, origin);
     }
 }
 

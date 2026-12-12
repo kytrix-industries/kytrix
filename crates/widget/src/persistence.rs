@@ -1,5 +1,6 @@
 use std::{
     borrow::Borrow,
+    collections::BTreeMap,
     fmt, fs,
     io::Write as _,
     path::{Path, PathBuf},
@@ -395,6 +396,8 @@ pub struct WorkspacesDocument {
     pub active: Option<WorkspaceId>,
     #[serde(rename = "entries")]
     pub entries: Vec<WorkspaceEntry>,
+    #[serde(rename = "widget_defaults", default)]
+    pub widget_defaults: BTreeMap<SmolStr, VersionedWidgetConfig>,
 }
 
 impl WorkspacesDocument {
@@ -405,6 +408,7 @@ impl WorkspacesDocument {
             schema_version: WORKSPACES_SCHEMA_VERSION,
             active,
             entries: vec![entry],
+            widget_defaults: BTreeMap::new(),
         }
     }
 }

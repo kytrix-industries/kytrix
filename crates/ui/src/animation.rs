@@ -486,8 +486,7 @@ impl AnimationTimeline {
             if unchanged {
                 return false;
             }
-            if was_running
-                && let Some(pos) = self.active_running.iter().position(|&i| i == h.index)
+            if was_running && let Some(pos) = self.active_running.iter().position(|&i| i == h.index)
             {
                 self.active_running.swap_remove(pos);
             }

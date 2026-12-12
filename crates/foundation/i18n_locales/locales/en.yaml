@@ -532,10 +532,21 @@ widget:
   candlestick:
     adjust_forward: Forward adjusted
     adjust_none: No adjustment
+    axis_reset_x: Reset X
+    axis_reset_y: Reset Y
     chart: Candlestick chart
     contracts: Contracts
     days: Days
     days_one: Day
+    go_to: Go to
+    go_to_date: Date (YYYY-MM-DD)
+    go_to_invalid: Enter a valid date and time
+    go_to_latest: Latest
+    go_to_preset_1d: 1D ago
+    go_to_preset_1m: 1M ago
+    go_to_preset_1w: 1W ago
+    go_to_time: Time (HH:MM)
+    go_to_title: Go to Date & Time
     hours: Hours
     hours_one: Hour
     indicator:
@@ -553,10 +564,13 @@ widget:
       ma: MA
       macd: MACD
       main: Main chart
+      no_matches: No matching indicators
       period: Period
       period_invalid: The period must be an integer from 1 to 500
       remove_line: Remove line
+      reset: Reset defaults
       rsi: RSI
+      search_placeholder: Search indicators...
       settings: Chart settings
       short_period: Short period
       signal_period: Signal period
@@ -564,6 +578,8 @@ widget:
       smoothing_2: Smoothing 2
       sub: Sub chart
       vol: VOL
+      vol_description: Displays traded volume bars colored by candle direction.
+    indicators: Indicators
     minutes: Minutes
     minutes_one: Minute
     months: Months
@@ -571,11 +587,17 @@ widget:
     outcome_tokens: Outcome tokens
     quarters: Quarters
     quarters_one: Quarter
+    scale_linear: Regular
+    scale_log: Logarithmic
+    scale_menu: Price scale
+    scale_percent: Percentage
     seconds: Seconds
     seconds_one: Second
     select_instrument: Select instrument
-    select_instrument_prompt: <p align="center">Select an instrument from the picker in the top left</p>
+    select_instrument_prompt: Select an instrument to view candlestick data
     timeframe: Candlestick interval
+    tz_local: Local
+    tz_menu: Time zone
     weeks: Weeks
     weeks_one: Week
     years: Years

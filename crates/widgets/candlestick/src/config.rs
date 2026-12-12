@@ -5,6 +5,114 @@ use widget::prelude::{WidgetConfig, WidgetConfigSchemaVersion};
 pub const PERIOD_MIN: u16 = 1;
 pub const PERIOD_MAX: u16 = 500;
 pub const MAX_INDICATOR_LINES: usize = 6;
+pub const INDICATOR_PALETTE_LEN: usize = 6;
+pub const SUBPLOT_WEIGHT_MIN: u16 = 80;
+pub const SUBPLOT_WEIGHT_MAX: u16 = 450;
+pub const SUBPLOT_WEIGHT_DEFAULT: u16 = 180;
+pub const TZ_OFFSET_MIN: i8 = -12;
+pub const TZ_OFFSET_MAX: i8 = 14;
+
+pub const QUICK_TIMEFRAMES: [TimeFrame; 9] = [
+    TimeFrame::Minute1,
+    TimeFrame::Minute5,
+    TimeFrame::Minute15,
+    TimeFrame::Minute30,
+    TimeFrame::Hour1,
+    TimeFrame::Hour4,
+    TimeFrame::Day1,
+    TimeFrame::Week1,
+    TimeFrame::Month1,
+];
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PriceScaleMode {
+    #[default]
+    Linear,
+    Percent,
+    Log,
+}
+
+impl PriceScaleMode {
+    pub const ALL: [Self; 3] = [Self::Linear, Self::Percent, Self::Log];
+
+    pub const fn label_key(self) -> &'static str {
+        match self {
+            Self::Linear => "widget.candlestick.scale_linear",
+            Self::Percent => "widget.candlestick.scale_percent",
+            Self::Log => "widget.candlestick.scale_log",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(tag = "kind", content = "hours", rename_all = "snake_case")]
+pub enum ChartTimeZone {
+    #[default]
+    Local,
+    UtcOffsetHours(i8),
+}
+
+impl ChartTimeZone {
+    pub fn sanitize(&mut self) {
+        if let Self::UtcOffsetHours(hours) = self {
+            *hours = (*hours).clamp(TZ_OFFSET_MIN, TZ_OFFSET_MAX);
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SubplotWeights {
+    #[serde(default = "default_subplot_weight")]
+    pub vol: u16,
+    #[serde(default = "default_subplot_weight")]
+    pub macd: u16,
+    #[serde(default = "default_subplot_weight")]
+    pub rsi: u16,
+    #[serde(default = "default_subplot_weight")]
+    pub kdj: u16,
+}
+
+impl Default for SubplotWeights {
+    fn default() -> Self {
+        Self {
+            vol: SUBPLOT_WEIGHT_DEFAULT,
+            macd: SUBPLOT_WEIGHT_DEFAULT,
+            rsi: SUBPLOT_WEIGHT_DEFAULT,
+            kdj: SUBPLOT_WEIGHT_DEFAULT,
+        }
+    }
+}
+
+impl SubplotWeights {
+    pub fn sanitize(&mut self) {
+        self.vol = self.vol.clamp(SUBPLOT_WEIGHT_MIN, SUBPLOT_WEIGHT_MAX);
+        self.macd = self.macd.clamp(SUBPLOT_WEIGHT_MIN, SUBPLOT_WEIGHT_MAX);
+        self.rsi = self.rsi.clamp(SUBPLOT_WEIGHT_MIN, SUBPLOT_WEIGHT_MAX);
+        self.kdj = self.kdj.clamp(SUBPLOT_WEIGHT_MIN, SUBPLOT_WEIGHT_MAX);
+    }
+
+    pub const fn get(self, kind: IndicatorKind) -> u16 {
+        match kind {
+            IndicatorKind::Vol => self.vol,
+            IndicatorKind::Macd => self.macd,
+            IndicatorKind::Rsi => self.rsi,
+            IndicatorKind::Kdj => self.kdj,
+            IndicatorKind::Ma | IndicatorKind::Ema => SUBPLOT_WEIGHT_DEFAULT,
+        }
+    }
+
+    pub fn set(&mut self, kind: IndicatorKind, weight: u16) {
+        let clamped = weight.clamp(SUBPLOT_WEIGHT_MIN, SUBPLOT_WEIGHT_MAX);
+        match kind {
+            IndicatorKind::Vol => self.vol = clamped,
+            IndicatorKind::Macd => self.macd = clamped,
+            IndicatorKind::Rsi => self.rsi = clamped,
+            IndicatorKind::Kdj => self.kdj = clamped,
+            IndicatorKind::Ma | IndicatorKind::Ema => {}
+        }
+    }
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum IndicatorKind {
@@ -26,6 +134,10 @@ impl IndicatorKind {
         Self::Kdj,
     ];
 
+    pub const MAIN_OVERLAYS: [Self; 2] = [Self::Ma, Self::Ema];
+
+    pub const SUB_PLOTS: [Self; 4] = [Self::Vol, Self::Macd, Self::Rsi, Self::Kdj];
+
     pub const fn label_key(self) -> &'static str {
         match self {
             Self::Ma => "widget.candlestick.indicator.ma",
@@ -34,6 +146,17 @@ impl IndicatorKind {
             Self::Macd => "widget.candlestick.indicator.macd",
             Self::Rsi => "widget.candlestick.indicator.rsi",
             Self::Kdj => "widget.candlestick.indicator.kdj",
+        }
+    }
+
+    pub const fn code(self) -> &'static str {
+        match self {
+            Self::Ma => "MA",
+            Self::Ema => "EMA",
+            Self::Vol => "VOL",
+            Self::Macd => "MACD",
+            Self::Rsi => "RSI",
+            Self::Kdj => "KDJ",
         }
     }
 
@@ -60,6 +183,7 @@ impl IndicatorLineConfig {
 
     pub fn sanitize(&mut self) {
         self.period = clamp_period(self.period);
+        self.color_index %= INDICATOR_PALETTE_LEN as u8;
     }
 }
 
@@ -207,7 +331,7 @@ impl CandlestickIndicatorConfig {
         self.kdj.sanitize();
     }
 
-    pub fn is_enabled(&self, kind: IndicatorKind) -> bool {
+    pub const fn is_enabled(&self, kind: IndicatorKind) -> bool {
         match kind {
             IndicatorKind::Ma => self.ma.enabled,
             IndicatorKind::Ema => self.ema.enabled,
@@ -218,14 +342,71 @@ impl CandlestickIndicatorConfig {
         }
     }
 
-    pub fn toggle(&mut self, kind: IndicatorKind) {
+    pub fn set_enabled(&mut self, kind: IndicatorKind, enabled: bool) {
         match kind {
-            IndicatorKind::Ma => self.ma.enabled = !self.ma.enabled,
-            IndicatorKind::Ema => self.ema.enabled = !self.ema.enabled,
-            IndicatorKind::Vol => self.vol.enabled = !self.vol.enabled,
-            IndicatorKind::Macd => self.macd.enabled = !self.macd.enabled,
-            IndicatorKind::Rsi => self.rsi.enabled = !self.rsi.enabled,
-            IndicatorKind::Kdj => self.kdj.enabled = !self.kdj.enabled,
+            IndicatorKind::Ma => self.ma.enabled = enabled,
+            IndicatorKind::Ema => self.ema.enabled = enabled,
+            IndicatorKind::Vol => self.vol.enabled = enabled,
+            IndicatorKind::Macd => self.macd.enabled = enabled,
+            IndicatorKind::Rsi => self.rsi.enabled = enabled,
+            IndicatorKind::Kdj => self.kdj.enabled = enabled,
+        }
+    }
+
+    pub fn toggle(&mut self, kind: IndicatorKind) {
+        let next = !self.is_enabled(kind);
+        self.set_enabled(kind, next);
+    }
+
+    pub fn enabled_count(&self) -> usize {
+        IndicatorKind::ALL
+            .iter()
+            .filter(|&&k| self.is_enabled(k))
+            .count()
+    }
+
+    pub fn enabled_subplots(&self) -> ([IndicatorKind; 4], usize) {
+        let mut out = [IndicatorKind::Vol; 4];
+        let mut count = 0usize;
+        for kind in IndicatorKind::SUB_PLOTS {
+            if self.is_enabled(kind) {
+                out[count] = kind;
+                count += 1;
+            }
+        }
+        (out, count)
+    }
+
+    pub fn reset_defaults(&mut self, kind: IndicatorKind) {
+        match kind {
+            IndicatorKind::Ma => {
+                let enabled = self.ma.enabled;
+                self.ma = default_ma();
+                self.ma.enabled = enabled;
+            }
+            IndicatorKind::Ema => {
+                let enabled = self.ema.enabled;
+                self.ema = default_ema();
+                self.ema.enabled = enabled;
+            }
+            IndicatorKind::Vol => {
+                self.vol = default_vol();
+            }
+            IndicatorKind::Macd => {
+                let enabled = self.macd.enabled;
+                self.macd = MacdIndicatorConfig::default();
+                self.macd.enabled = enabled;
+            }
+            IndicatorKind::Rsi => {
+                let enabled = self.rsi.enabled;
+                self.rsi = default_rsi();
+                self.rsi.enabled = enabled;
+            }
+            IndicatorKind::Kdj => {
+                let enabled = self.kdj.enabled;
+                self.kdj = KdjIndicatorConfig::default();
+                self.kdj.enabled = enabled;
+            }
         }
     }
 }
@@ -236,6 +417,12 @@ pub struct CandlestickTabConfig {
     pub timeframe: TimeFrame,
     #[serde(rename = "adjustment", default)]
     pub adjustment: Adjustment,
+    #[serde(rename = "price_scale", default)]
+    pub price_scale: PriceScaleMode,
+    #[serde(rename = "time_zone", default)]
+    pub time_zone: ChartTimeZone,
+    #[serde(rename = "subplot_weights", default)]
+    pub subplot_weights: SubplotWeights,
     #[serde(rename = "indicator", default)]
     pub indicator: CandlestickIndicatorConfig,
 }
@@ -245,6 +432,9 @@ impl Default for CandlestickTabConfig {
         Self {
             timeframe: TimeFrame::Minute1,
             adjustment: Adjustment::None,
+            price_scale: PriceScaleMode::Linear,
+            time_zone: ChartTimeZone::Local,
+            subplot_weights: SubplotWeights::default(),
             indicator: CandlestickIndicatorConfig::default(),
         }
     }
@@ -252,6 +442,8 @@ impl Default for CandlestickTabConfig {
 
 impl CandlestickTabConfig {
     pub fn sanitize(&mut self) {
+        self.time_zone.sanitize();
+        self.subplot_weights.sanitize();
         self.indicator.sanitize();
     }
 
@@ -284,6 +476,55 @@ impl WidgetConfig for CandlestickTabConfig {
     const SCHEMA_VERSION: WidgetConfigSchemaVersion = WidgetConfigSchemaVersion::V1;
 }
 
+pub fn quick_timeframes_for_route(supported: &[TimeFrame]) -> Vec<TimeFrame> {
+    let mut out: Vec<TimeFrame> = QUICK_TIMEFRAMES
+        .iter()
+        .copied()
+        .filter(|tf| supported.contains(tf))
+        .collect();
+    if out.is_empty() {
+        out.extend(supported.iter().take(6).copied());
+    }
+    out
+}
+
+pub const fn timeframe_short_label(timeframe: TimeFrame) -> &'static str {
+    match timeframe {
+        TimeFrame::Second1 => "1s",
+        TimeFrame::Minute1 => "1m",
+        TimeFrame::Minute2 => "2m",
+        TimeFrame::Minute3 => "3m",
+        TimeFrame::Minute5 => "5m",
+        TimeFrame::Minute10 => "10m",
+        TimeFrame::Minute15 => "15m",
+        TimeFrame::Minute20 => "20m",
+        TimeFrame::Minute30 => "30m",
+        TimeFrame::Minute45 => "45m",
+        TimeFrame::Hour1 => "1H",
+        TimeFrame::Hour2 => "2H",
+        TimeFrame::Hour3 => "3H",
+        TimeFrame::Hour4 => "4H",
+        TimeFrame::Hour6 => "6H",
+        TimeFrame::Hour8 => "8H",
+        TimeFrame::Hour12 => "12H",
+        TimeFrame::Day1 => "1D",
+        TimeFrame::Day2 => "2D",
+        TimeFrame::Day3 => "3D",
+        TimeFrame::Week1 => "1W",
+        TimeFrame::Month1 => "1M",
+        TimeFrame::Month3 => "3M",
+        TimeFrame::Quarter1 => "1Q",
+        TimeFrame::Year1 => "1Y",
+    }
+}
+
+pub const fn adjustment_label_key(adjustment: Adjustment) -> &'static str {
+    match adjustment {
+        Adjustment::None => "widget.candlestick.adjust_none",
+        Adjustment::Forward => "widget.candlestick.adjust_forward",
+    }
+}
+
 pub const fn clamp_period(period: u16) -> u16 {
     if period < PERIOD_MIN {
         PERIOD_MIN
@@ -296,6 +537,10 @@ pub const fn clamp_period(period: u16) -> u16 {
 
 const fn default_timeframe() -> TimeFrame {
     TimeFrame::Minute1
+}
+
+const fn default_subplot_weight() -> u16 {
+    SUBPLOT_WEIGHT_DEFAULT
 }
 
 const fn default_true() -> bool {

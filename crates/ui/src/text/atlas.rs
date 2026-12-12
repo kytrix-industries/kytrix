@@ -360,4 +360,15 @@ impl GlyphAtlas {
         let px = vec![255u8; w as usize * h as usize * 4];
         self.alloc_upload(kind, w, h, 0, h as i16, &px)
     }
+
+    #[cfg(test)]
+    pub(crate) fn alloc_upload_rgba_for_test(
+        &mut self,
+        kind: AtlasKind,
+        w: u16,
+        h: u16,
+        rgba8: &[u8],
+    ) -> Option<AtlasEntry> {
+        self.alloc_upload(kind, w, h, 0, h as i16, rgba8)
+    }
 }

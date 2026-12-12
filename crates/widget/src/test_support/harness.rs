@@ -72,6 +72,7 @@ impl WidgetTestHarness {
                 name: SmolStr::new_static("Test"),
                 layout: WorkspaceLayout::Pane { pane },
             }],
+            widget_defaults: Default::default(),
         };
         Self::for_workspace(
             registry,
@@ -110,6 +111,7 @@ impl WidgetTestHarness {
                 name: SmolStr::new_static("Test"),
                 layout: WorkspaceLayout::Pane { pane },
             }],
+            widget_defaults: Default::default(),
         };
         Self::for_workspace(
             registry,

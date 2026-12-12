@@ -1,18 +1,23 @@
-pub mod chart;
 pub mod config;
-pub mod indicator;
-pub mod model;
-pub mod panel;
+pub mod goto_popover;
+pub mod indicators;
+pub mod modal;
+pub mod overlay;
+pub mod scene;
+pub mod simd_kernels;
+pub mod store;
 pub mod time_axis;
+pub mod viewport;
 pub mod widget;
 
 pub use crate::{
     config::{
-        CandlestickIndicatorConfig, CandlestickTabConfig, IndicatorKind, IndicatorLineConfig,
-        KdjIndicatorConfig, LineSeriesIndicatorConfig, MAX_INDICATOR_LINES, MacdIndicatorConfig,
-        PERIOD_MAX, PERIOD_MIN, VolumeIndicatorConfig,
+        CandlestickIndicatorConfig, CandlestickTabConfig, ChartTimeZone, INDICATOR_PALETTE_LEN,
+        IndicatorKind, IndicatorLineConfig, KdjIndicatorConfig, LineSeriesIndicatorConfig,
+        MAX_INDICATOR_LINES, MacdIndicatorConfig, PERIOD_MAX, PERIOD_MIN, PriceScaleMode,
+        SubplotWeights, VolumeIndicatorConfig,
     },
-    model::CandlestickWarm,
+    store::{CandlePoint, CandleStore, CandlestickWarm},
     widget::CandlestickWidget,
 };
 

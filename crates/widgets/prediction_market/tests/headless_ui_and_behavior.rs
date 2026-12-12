@@ -1243,6 +1243,7 @@ fn standard_ui_gates_warm_cache_restore_and_idle() {
                 },
             },
         ],
+        widget_defaults: Default::default(),
     };
 
     let mut harness = WidgetTestHarness::for_workspace(

@@ -1,0 +1,754 @@
+use candlestick::{
+    CandlePoint, CandleStore, CandlestickIndicatorConfig, CandlestickTabConfig, ChartTimeZone,
+    IndicatorKind, PriceScaleMode, SubplotWeights,
+    indicators::IndicatorEngine,
+    simd_kernels::{
+        self, active_simd_level, compute_ema_batch_4_scalar, compute_ema_batch_4_with_level,
+        compute_kdj_j_scalar, compute_kdj_j_with_level, compute_macd_hist_scalar,
+        compute_macd_hist_with_level, compute_sub_slice_scalar, compute_sub_slice_with_level,
+        lod_aggregate_ohlcv_scalar, lod_aggregate_ohlcv_with_level, max_f64_scalar,
+        max_f64_with_level, min_max_f64_scalar, min_max_f64_with_level,
+        project_linear_y_to_f32_scalar, project_linear_y_to_f32_with_level,
+    },
+    store::MAX_CANDLES,
+    time_axis::{
+        format_close_countdown_at, format_date_time_inputs, parse_go_to_datetime,
+        resolve_utc_offset,
+    },
+    viewport::{ChartViewport, YTransform, allocate_bands, build_lod_bars},
+    widget::supports_live_ticker_fusion,
+};
+use data_core::{Decimal, UnixMillis};
+use fearless_simd::Level;
+use market_model::{Adjustment, Candle, CapabilityId, CapabilitySet, TimeFrame, VenueId};
+use proptest::prelude::*;
+use time::UtcOffset;
+
+fn make_candle(
+    ts: i64,
+    open: f64,
+    high: f64,
+    low: f64,
+    close: f64,
+    volume: f64,
+    is_closed: bool,
+) -> Candle {
+    Candle {
+        open_time: UnixMillis::new(ts).expect("valid ts"),
+        open: Decimal::from_f64_retain(open).expect("open"),
+        high: Decimal::from_f64_retain(high).expect("high"),
+        low: Decimal::from_f64_retain(low).expect("low"),
+        close: Decimal::from_f64_retain(close).expect("close"),
+        volume: Decimal::from_f64_retain(volume).expect("volume"),
+        quote_volume: Decimal::ZERO,
+        is_closed,
+    }
+}
+
+fn make_synthetic_points(count: usize, start_ts: i64, step_ms: i64) -> Vec<CandlePoint> {
+    let mut pts = Vec::with_capacity(count);
+    let mut price = 100.0f64;
+    for i in 0..count {
+        let wave = ((i as f64) * 0.17).sin() * 3.5 + ((i as f64) * 0.03).cos() * 8.0;
+        let open = (price + wave * 0.1).max(1.0);
+        let close = (open + ((i as f64) * 0.41).sin() * 2.2).max(1.0);
+        let high = open.max(close) + ((i % 7) as f64 + 1.0) * 0.35;
+        let low = (open.min(close) - ((i % 5) as f64 + 1.0) * 0.3).max(0.5);
+        let volume = 50.0 + ((i * 19) % 1000) as f64;
+        pts.push(CandlePoint {
+            timestamp: start_ts + (i as i64) * step_ms,
+            open,
+            high,
+            low,
+            close,
+            volume,
+        });
+        price = close;
+    }
+    pts
+}
+
+fn assert_approx(a: f64, b: f64, eps: f64) {
+    if a.is_nan() && b.is_nan() {
+        return;
+    }
+    assert!(
+        (a - b).abs() <= eps,
+        "expected {a} ~= {b} within {eps} (diff={})",
+        (a - b).abs()
+    );
+}
+
+proptest! {
+    #[test]
+    fn prop_simd_min_max_and_max_match_scalar(
+        values in prop::collection::vec(
+            prop_oneof![
+                -1.0e6f64..1.0e6f64,
+                Just(f64::NAN),
+                Just(f64::INFINITY),
+                Just(f64::NEG_INFINITY),
+            ],
+            0..=140,
+        )
+    ) {
+        let expected_mm = min_max_f64_scalar(&values);
+        let expected_max = max_f64_scalar(&values);
+        for level in [active_simd_level(), Level::baseline()] {
+            let got_mm = min_max_f64_with_level(level, &values);
+            prop_assert_eq!(got_mm, expected_mm);
+            let got_max = max_f64_with_level(level, &values);
+            prop_assert_eq!(got_max, expected_max);
+        }
+    }
+
+    #[test]
+    fn prop_simd_projection_matches_scalar(
+        values in prop::collection::vec(1.0f64..100_000.0f64, 0..=130),
+        y_max in 100.0f64..100_000.0f64,
+        scale_y in 0.001f64..20.0f64,
+        draw_y in 0.0f64..400.0f64,
+    ) {
+        let mut scalar_out = vec![0.0f32; values.len()];
+        project_linear_y_to_f32_scalar(&values, y_max, scale_y, draw_y, &mut scalar_out);
+        for level in [active_simd_level(), Level::baseline()] {
+            let mut simd_out = vec![0.0f32; values.len()];
+            project_linear_y_to_f32_with_level(level, &values, y_max, scale_y, draw_y, &mut simd_out);
+            for (a, b) in simd_out.iter().zip(scalar_out.iter()) {
+                prop_assert!((a - b).abs() <= 1e-3, "simd={a} scalar={b}");
+            }
+        }
+    }
+
+    #[test]
+    fn prop_simd_ema_sub_macd_kdj_match_scalar(
+        close in prop::collection::vec(10.0f64..50_000.0f64, 1..=96),
+        p0 in 1usize..=60,
+        p1 in 1usize..=60,
+        p2 in 1usize..=60,
+        p3 in 1usize..=60,
+    ) {
+        let n = close.len();
+        let periods = [p0, p1, p2, p3];
+        let mut s0 = vec![0.0; n];
+        let mut s1 = vec![0.0; n];
+        let mut s2 = vec![0.0; n];
+        let mut s3 = vec![0.0; n];
+        compute_ema_batch_4_scalar(&close, periods, [&mut s0, &mut s1, &mut s2, &mut s3]);
+
+        for level in [active_simd_level(), Level::baseline()] {
+            let mut v0 = vec![0.0; n];
+            let mut v1 = vec![0.0; n];
+            let mut v2 = vec![0.0; n];
+            let mut v3 = vec![0.0; n];
+            compute_ema_batch_4_with_level(level, &close, periods, [&mut v0, &mut v1, &mut v2, &mut v3]);
+            for i in 0..n {
+                prop_assert!((v0[i] - s0[i]).abs() <= 1e-9);
+                prop_assert!((v1[i] - s1[i]).abs() <= 1e-9);
+                prop_assert!((v2[i] - s2[i]).abs() <= 1e-9);
+                prop_assert!((v3[i] - s3[i]).abs() <= 1e-9);
+            }
+
+            let mut sub_s = vec![0.0; n];
+            let mut sub_v = vec![0.0; n];
+            compute_sub_slice_scalar(&s0, &s1, &mut sub_s);
+            compute_sub_slice_with_level(level, &s0, &s1, &mut sub_v);
+
+            let mut hist_s = vec![0.0; n];
+            let mut hist_v = vec![0.0; n];
+            compute_macd_hist_scalar(&sub_s, &s2, &mut hist_s);
+            compute_macd_hist_with_level(level, &sub_s, &s2, &mut hist_v);
+
+            let mut j_s = vec![0.0; n];
+            let mut j_v = vec![0.0; n];
+            compute_kdj_j_scalar(&s0, &s1, &mut j_s);
+            compute_kdj_j_with_level(level, &s0, &s1, &mut j_v);
+
+            for i in 0..n {
+                prop_assert!((sub_v[i] - sub_s[i]).abs() <= 1e-10);
+                prop_assert!((hist_v[i] - hist_s[i]).abs() <= 1e-10);
+                prop_assert!((j_v[i] - j_s[i]).abs() <= 1e-9);
+            }
+        }
+    }
+
+    #[test]
+    fn prop_lod_aggregate_simd_matches_scalar(
+        len in 1usize..=100,
+    ) {
+        let pts = make_synthetic_points(len, 1_700_000_000_000, 60_000);
+        let mut store = CandleStore::default();
+        store.seed_points(pts);
+        let scalar = lod_aggregate_ohlcv_scalar(
+            store.open(),
+            store.high(),
+            store.low(),
+            store.close(),
+            store.volume(),
+            0,
+            len,
+        );
+        for level in [active_simd_level(), Level::baseline()] {
+            let simd = lod_aggregate_ohlcv_with_level(
+                level,
+                store.open(),
+                store.high(),
+                store.low(),
+                store.close(),
+                store.volume(),
+                0,
+                len,
+            );
+            prop_assert_eq!(simd.open, scalar.open);
+            prop_assert_eq!(simd.close, scalar.close);
+            prop_assert_eq!(simd.high, scalar.high);
+            prop_assert_eq!(simd.low, scalar.low);
+            prop_assert!((simd.volume - scalar.volume).abs() <= 1e-6);
+        }
+    }
+}
+
+#[test]
+fn simd_handles_all_edge_lengths_up_to_20k() {
+    let pts = make_synthetic_points(MAX_CANDLES, 1_700_000_000_000, 60_000);
+    let mut store = CandleStore::default();
+    store.seed_points(pts);
+    for len in [
+        0usize,
+        1,
+        2,
+        3,
+        4,
+        5,
+        7,
+        8,
+        9,
+        15,
+        16,
+        17,
+        63,
+        64,
+        65,
+        1023,
+        MAX_CANDLES,
+    ] {
+        let slice = &store.close()[..len];
+        assert_eq!(simd_kernels::min_max_f64(slice), min_max_f64_scalar(slice));
+        assert_eq!(simd_kernels::max_f64(slice), max_f64_scalar(slice));
+    }
+}
+
+#[test]
+fn store_block_index_matches_brute_force_across_mutations() {
+    let pts = make_synthetic_points(520, 1_700_000_000_000, 60_000);
+    let mut store = CandleStore::default();
+    store.seed_points(pts);
+    store.ensure_ln_cache();
+
+    let last = store.latest_point().expect("last");
+    let expanded = CandlePoint {
+        high: last.high + 50.0,
+        low: (last.low - 20.0).max(0.1),
+        volume: last.volume + 5000.0,
+        close: last.close + 10.0,
+        ..last
+    };
+    let out1 = store.upsert_live_point(expanded);
+    assert!(out1.tail_only && !out1.appended_new_bar);
+
+    let shrunk = make_candle(
+        last.timestamp,
+        last.open,
+        last.open + 0.1,
+        last.open - 0.1,
+        last.open,
+        1.0,
+        true,
+    );
+    let out2 = store.upsert_live(shrunk, false);
+    assert!(out2.changed && out2.tail_only && !out2.appended_new_bar);
+
+    let appended = CandlePoint {
+        timestamp: last.timestamp + 60_000,
+        open: last.close,
+        high: last.close + 3.0,
+        low: (last.close - 2.0).max(0.2),
+        close: last.close + 1.5,
+        volume: 777.0,
+    };
+    let out3 = store.upsert_live_point(appended);
+    assert!(out3.tail_only && out3.appended_new_bar);
+
+    for (s, e) in [
+        (0, 1),
+        (0, 64),
+        (10, 200),
+        (63, 65),
+        (64, 521),
+        (450, 521),
+        (0, 521),
+    ] {
+        let (got_lo, got_hi) = store.range_price_extrema(s, e).expect("extrema");
+        let exp_lo = store.low()[s..e]
+            .iter()
+            .copied()
+            .fold(f64::INFINITY, f64::min);
+        let exp_hi = store.high()[s..e]
+            .iter()
+            .copied()
+            .fold(f64::NEG_INFINITY, f64::max);
+        assert_approx(got_lo, exp_lo, 1e-12);
+        assert_approx(got_hi, exp_hi, 1e-12);
+
+        let got_vol = store.range_max_volume(s, e);
+        let exp_vol = store.volume()[s..e].iter().copied().fold(0.0f64, f64::max);
+        assert_approx(got_vol, exp_vol, 1e-12);
+
+        let (ln_lo, ln_hi) = store.range_ln_extrema(s, e).expect("ln extrema");
+        assert_approx(ln_lo, exp_lo.ln(), 1e-12);
+        assert_approx(ln_hi, exp_hi.ln(), 1e-12);
+    }
+
+    assert_approx(
+        store.ln_close()[store.len() - 1],
+        appended.close.ln(),
+        1e-12,
+    );
+}
+
+#[test]
+fn indicators_incremental_tail_matches_full_recompute_within_1e9() {
+    let mut cfg = CandlestickIndicatorConfig::default();
+    cfg.ma.enabled = true;
+    cfg.ema.enabled = true;
+    cfg.ema.lines = vec![
+        candlestick::IndicatorLineConfig::new(1, 0),
+        candlestick::IndicatorLineConfig::new(5, 1),
+        candlestick::IndicatorLineConfig::new(12, 2),
+        candlestick::IndicatorLineConfig::new(26, 3),
+        candlestick::IndicatorLineConfig::new(50, 4),
+    ];
+    cfg.macd.enabled = true;
+    cfg.rsi.enabled = true;
+    cfg.kdj.enabled = true;
+    cfg.kdj.period = 9;
+    cfg.sanitize();
+
+    let base_pts = make_synthetic_points(80, 1_700_000_000_000, 60_000);
+    let mut store = CandleStore::default();
+    store.seed_points(base_pts);
+
+    let mut inc = IndicatorEngine::default();
+    inc.recompute_all(&store, &cfg);
+
+    let mut full = IndicatorEngine::default();
+
+    for step in 0..60 {
+        let last = store.latest_point().expect("last");
+        let is_new_bar = step % 3 == 0;
+        let next_pt = if is_new_bar {
+            let open = last.close;
+            let close = (open + ((step as f64) * 0.7).sin() * 4.0).max(1.0);
+            CandlePoint {
+                timestamp: last.timestamp + 60_000,
+                open,
+                high: open.max(close) + 1.8,
+                low: (open.min(close) - 1.4).max(0.5),
+                close,
+                volume: 120.0 + (step as f64) * 5.0,
+            }
+        } else {
+            let close = (last.close + ((step as f64) * 1.3).cos() * 2.5).max(1.0);
+            CandlePoint {
+                high: last.high.max(close + 0.5),
+                low: last.low.min((close - 0.5).max(0.5)),
+                close,
+                volume: last.volume + 33.0,
+                ..last
+            }
+        };
+
+        let outcome = store.upsert_live_point(next_pt);
+        assert!(outcome.tail_only);
+        inc.update_tail(&store, &cfg, outcome.appended_new_bar);
+        full.recompute_all(&store, &cfg);
+
+        for (a, b) in inc.ma.iter().zip(full.ma.iter()) {
+            assert_eq!(a.values.len(), b.values.len());
+            for (x, y) in a.values.iter().zip(b.values.iter()) {
+                assert_approx(*x, *y, 1e-9);
+            }
+        }
+        for (a, b) in inc.ema.iter().zip(full.ema.iter()) {
+            assert_eq!(a.values.len(), b.values.len());
+            for (x, y) in a.values.iter().zip(b.values.iter()) {
+                assert_approx(*x, *y, 1e-9);
+            }
+        }
+        let (im, fm) = (inc.macd.as_ref().unwrap(), full.macd.as_ref().unwrap());
+        for i in 0..store.len() {
+            assert_approx(im.dif[i], fm.dif[i], 1e-9);
+            assert_approx(im.dea[i], fm.dea[i], 1e-9);
+            assert_approx(im.hist[i], fm.hist[i], 1e-9);
+        }
+        for (a, b) in inc.rsi.iter().zip(full.rsi.iter()) {
+            assert_eq!(a.values.len(), b.values.len());
+            for (x, y) in a.values.iter().zip(b.values.iter()) {
+                assert_approx(*x, *y, 1e-9);
+            }
+        }
+        let (ik, fk) = (inc.kdj.as_ref().unwrap(), full.kdj.as_ref().unwrap());
+        for i in 0..store.len() {
+            assert_approx(ik.k[i], fk.k[i], 1e-9);
+            assert_approx(ik.d[i], fk.d[i], 1e-9);
+            assert_approx(ik.j[i], fk.j[i], 1e-9);
+        }
+    }
+}
+
+#[test]
+fn indicators_edge_period_1_and_period_500_match_incremental() {
+    let mut cfg = CandlestickIndicatorConfig::default();
+    cfg.ma.lines = vec![
+        candlestick::IndicatorLineConfig::new(1, 0),
+        candlestick::IndicatorLineConfig::new(500, 1),
+    ];
+    cfg.rsi.enabled = true;
+    cfg.rsi.lines = vec![candlestick::IndicatorLineConfig::new(1, 0)];
+    cfg.kdj.enabled = true;
+    cfg.kdj.period = 1;
+    cfg.sanitize();
+
+    let mut store = CandleStore::default();
+    store.seed_points(make_synthetic_points(505, 1_700_000_000_000, 60_000));
+    let mut inc = IndicatorEngine::default();
+    inc.recompute_all(&store, &cfg);
+
+    let last = store.latest_point().unwrap();
+    let out = store.upsert_live_point(CandlePoint {
+        timestamp: last.timestamp + 60_000,
+        open: last.close,
+        high: last.close + 5.0,
+        low: (last.close - 5.0).max(0.5),
+        close: last.close + 2.0,
+        volume: 999.0,
+    });
+    inc.update_tail(&store, &cfg, out.appended_new_bar);
+
+    let mut full = IndicatorEngine::default();
+    full.recompute_all(&store, &cfg);
+
+    for i in 0..store.len() {
+        assert_approx(inc.ma[0].values[i], full.ma[0].values[i], 1e-9);
+        assert_approx(inc.ma[1].values[i], full.ma[1].values[i], 1e-9);
+        assert_approx(inc.rsi[0].values[i], full.rsi[0].values[i], 1e-9);
+        assert_approx(
+            inc.kdj.as_ref().unwrap().k[i],
+            full.kdj.as_ref().unwrap().k[i],
+            1e-9,
+        );
+    }
+}
+
+#[test]
+fn coordinate_transforms_lod_conservation_and_time_axis_parsing() {
+    for mode in PriceScaleMode::ALL {
+        let (dmin, dmax) = if mode == PriceScaleMode::Log {
+            (10.0f64.ln(), 500.0f64.ln())
+        } else {
+            (10.0, 500.0)
+        };
+        let tr = YTransform::new(mode, dmin, dmax, 100.0, 20.0, 400.0, false);
+        for price in [15.0, 100.0, 250.0, 480.0] {
+            let y = tr.price_to_y(price);
+            let round = tr.y_to_price(y);
+            assert_approx(round, price, 1e-2);
+        }
+        if mode == PriceScaleMode::Percent {
+            assert!(tr.format_price_label(110.0, 2).ends_with('%'));
+        }
+    }
+
+    let pts = make_synthetic_points(4_000, 1_700_000_000_000, 60_000);
+    let mut store = CandleStore::default();
+    store.seed_points(pts);
+    let vp = ChartViewport {
+        step_px: 1.0,
+        scroll_offset: 0.0,
+        x_custom_zoom: true,
+        y_manual: None,
+    };
+    let (vs, ve) = vp.visible_range(store.len(), 800.0);
+    let mut lod = Vec::new();
+    build_lod_bars(&store, &vp, 800.0, vs, ve, &mut lod);
+    assert!(!lod.is_empty() && lod.len() <= 450);
+    assert_eq!(lod.first().unwrap().agg.open, store.open()[vs]);
+    assert_eq!(lod.last().unwrap().agg.close, store.close()[ve - 1]);
+    let lod_hi = lod
+        .iter()
+        .map(|b| b.agg.high)
+        .fold(f64::NEG_INFINITY, f64::max);
+    let lod_lo = lod.iter().map(|b| b.agg.low).fold(f64::INFINITY, f64::min);
+    let (exact_lo, exact_hi) = store.range_price_extrema(vs, ve).unwrap();
+    assert_approx(lod_hi, exact_hi, 1e-12);
+    assert_approx(lod_lo, exact_lo, 1e-12);
+
+    let mut cfg = CandlestickTabConfig::default();
+    assert_eq!(cfg.time_zone, ChartTimeZone::Local);
+    cfg.indicator.set_enabled(IndicatorKind::Vol, true);
+    cfg.indicator.set_enabled(IndicatorKind::Macd, true);
+    cfg.indicator.set_enabled(IndicatorKind::Rsi, true);
+    cfg.indicator.set_enabled(IndicatorKind::Kdj, true);
+    let bands = allocate_bands(600.0, &cfg.indicator, SubplotWeights::default());
+    assert_eq!(bands.subs.len(), 4);
+    assert_eq!(bands.dividers.len(), 4);
+    assert!(bands.main.height >= 150.0);
+
+    for hours in [-8i8, 0, 8] {
+        let off = UtcOffset::from_hms(hours, 0, 0).unwrap();
+        let ts = 1_735_689_600_000i64;
+        let (d, t) = format_date_time_inputs(ts, off);
+        assert_eq!(parse_go_to_datetime(&d, &t, off), Some(ts));
+    }
+    assert_eq!(
+        parse_go_to_datetime("2026-02-30", "12:00", UtcOffset::UTC),
+        None
+    );
+    assert_eq!(
+        parse_go_to_datetime("2026-01-10", "25:00", UtcOffset::UTC),
+        None
+    );
+    assert_eq!(
+        parse_go_to_datetime("invalid", "00:00", UtcOffset::UTC),
+        None
+    );
+    let _ = resolve_utc_offset(ChartTimeZone::Local);
+
+    assert_eq!(
+        format_close_countdown_at(1_000_000, TimeFrame::Minute1, 1_015_000).as_deref(),
+        Some("00:45")
+    );
+    assert_eq!(
+        format_close_countdown_at(1_000_000, TimeFrame::Minute1, 1_070_000),
+        None
+    );
+}
+
+#[test]
+fn store_live_ticker_fusion_updates_tail_and_respects_bar_bounds() {
+    let mut store = CandleStore::default();
+    assert!(
+        store
+            .apply_live_ticker_price(100.0, 1_700_000_000_000, 60_000)
+            .is_none()
+    );
+
+    let pts = make_synthetic_points(10, 1_700_000_000_000, 60_000);
+    store.seed_points(pts);
+    let last = store.latest_point().unwrap();
+
+    assert!(
+        store
+            .apply_live_ticker_price(last.close + 5.0, last.timestamp - 1, 60_000)
+            .is_none()
+    );
+    assert!(
+        store
+            .apply_live_ticker_price(last.close + 5.0, last.timestamp + 60_000, 60_000)
+            .is_none()
+    );
+    assert!(
+        store
+            .apply_live_ticker_price(last.close, last.timestamp + 5_000, 60_000)
+            .is_none()
+    );
+
+    let hi_tick = last.high + 12.5;
+    let out = store
+        .apply_live_ticker_price(hi_tick, last.timestamp + 10_000, 60_000)
+        .expect("ticker update applied");
+    assert!(!out.appended_new_bar);
+    assert!(out.tail_only);
+    let updated = store.latest_point().unwrap();
+    assert_approx(updated.close, hi_tick, 1e-12);
+    assert_approx(updated.high, hi_tick, 1e-12);
+    assert_approx(updated.low, last.low, 1e-12);
+
+    let lo_tick = (last.low - 8.25).max(1.0);
+    let out2 = store
+        .apply_live_ticker_price(lo_tick, last.timestamp + 20_000, 60_000)
+        .expect("low ticker applied");
+    assert!(out2.tail_only);
+    let updated2 = store.latest_point().unwrap();
+    assert_approx(updated2.close, lo_tick, 1e-12);
+    assert_approx(updated2.low, lo_tick, 1e-12);
+    assert_approx(updated2.high, hi_tick, 1e-12);
+}
+
+#[test]
+fn store_fusion_locks_closed_bars_and_rejects_stale_unclosed_reversions() {
+    let t0 = 1_797_085_020_000i64;
+    let t1 = t0 + 60_000;
+    let mut store = CandleStore::default();
+    store.merge_initial_history(vec![
+        make_candle(
+            t0 - 60_000,
+            48023.6,
+            48062.6,
+            48013.9,
+            48029.0,
+            23329.5,
+            true,
+        ),
+        make_candle(t0, 48029.0, 48029.0, 48021.2, 48021.3, 437.67, false),
+    ]);
+
+    assert!(
+        store
+            .apply_live_ticker_price(48017.6, t0 + 4_272, 60_000)
+            .is_some()
+    );
+    assert!(
+        store
+            .apply_live_ticker_price(48017.5, t0 + 4_568, 60_000)
+            .is_some()
+    );
+    assert!(
+        store
+            .apply_live_ticker_price(48025.0, t0 + 4_100, 60_000)
+            .is_none()
+    );
+
+    let stale_unclosed = store.upsert_live(
+        make_candle(t0, 48029.0, 48029.0, 48021.2, 48021.2, 463.59, false),
+        true,
+    );
+    assert!(stale_unclosed.changed);
+    let p = store.latest_point().unwrap();
+    assert_approx(p.close, 48017.5, 1e-9);
+    assert_approx(p.low, 48017.5, 1e-9);
+    assert_approx(p.volume, 463.59, 1e-9);
+
+    let smaller_vol = store.upsert_live(
+        make_candle(t0, 48029.0, 48029.0, 48021.2, 48021.3, 400.0, false),
+        true,
+    );
+    assert!(!smaller_vol.changed);
+
+    let newer_candle = store.upsert_live(
+        make_candle(t0, 48029.0, 48029.0, 48017.2, 48017.2, 725.27, false),
+        true,
+    );
+    assert!(newer_candle.changed);
+    let p2 = store.latest_point().unwrap();
+    assert_approx(p2.close, 48017.2, 1e-9);
+    assert_approx(p2.low, 48017.2, 1e-9);
+
+    store.clear_active_ticker();
+    let after_ticker_end = store.upsert_live(
+        make_candle(t0, 48029.0, 48029.0, 48017.2, 48019.0, 750.0, false),
+        false,
+    );
+    assert!(after_ticker_end.changed);
+    assert_approx(store.latest_point().unwrap().close, 48019.0, 1e-9);
+
+    let next_bar = store.upsert_live(
+        make_candle(t1, 48020.5, 48022.0, 48020.0, 48021.0, 12.0, false),
+        false,
+    );
+    assert!(next_bar.changed && next_bar.appended_new_bar);
+
+    let stale_prev_unclosed = store.upsert_live(
+        make_candle(t0, 48029.0, 48029.0, 48018.0, 48018.0, 740.0, false),
+        false,
+    );
+    assert!(!stale_prev_unclosed.changed);
+
+    let delayed_confirm = store.upsert_live(
+        make_candle(t0, 48029.0, 48029.0, 48017.2, 48020.5, 810.0, true),
+        false,
+    );
+    assert!(delayed_confirm.changed && !delayed_confirm.tail_only);
+    let prev_final = store.point_at(store.len() - 2).unwrap();
+    assert_approx(prev_final.close, 48020.5, 1e-9);
+    assert_approx(prev_final.volume, 810.0, 1e-9);
+
+    let rejected_after_confirm = store.upsert_live(
+        make_candle(t0, 48029.0, 48030.0, 48010.0, 48012.0, 999.0, false),
+        false,
+    );
+    assert!(!rejected_after_confirm.changed);
+    assert_approx(
+        store.point_at(store.len() - 2).unwrap().close,
+        48020.5,
+        1e-9,
+    );
+
+    let closed_tail = store.upsert_live(
+        make_candle(t1, 48020.5, 48025.0, 48020.0, 48024.0, 50.0, true),
+        true,
+    );
+    assert!(closed_tail.changed);
+    assert!(
+        store
+            .apply_live_ticker_price(48030.0, t1 + 10_000, 60_000)
+            .is_none()
+    );
+
+    let mut merge_store = CandleStore::default();
+    merge_store.upsert_live(
+        make_candle(t0, 48029.0, 48029.0, 48020.0, 48021.0, 100.0, false),
+        false,
+    );
+    merge_store.merge_initial_history(vec![
+        make_candle(t0, 48029.0, 48035.0, 48015.0, 48031.0, 900.0, true),
+        make_candle(t1, 48031.0, 48032.0, 48030.0, 48031.5, 50.0, true),
+    ]);
+    assert_approx(merge_store.point_at(0).unwrap().close, 48031.0, 1e-9);
+    let replayed_buffered = merge_store.upsert_live(
+        make_candle(t0, 48029.0, 48029.0, 48020.0, 48021.0, 100.0, false),
+        false,
+    );
+    assert!(!replayed_buffered.changed);
+    assert!(
+        merge_store
+            .apply_live_ticker_price(48033.0, t1 + 5_000, 60_000)
+            .is_some()
+    );
+    assert_approx(merge_store.latest_point().unwrap().close, 48033.0, 1e-9);
+
+    let full_caps = CapabilitySet::EMPTY
+        .with(CapabilityId::Candlesticks)
+        .with(CapabilityId::Tickers);
+    let candle_only = CapabilitySet::EMPTY.with(CapabilityId::Candlesticks);
+    assert!(supports_live_ticker_fusion(
+        VenueId::Okx,
+        full_caps,
+        Adjustment::None
+    ));
+    assert!(supports_live_ticker_fusion(
+        VenueId::Binance,
+        full_caps,
+        Adjustment::None
+    ));
+    assert!(!supports_live_ticker_fusion(
+        VenueId::Hyperliquid,
+        full_caps,
+        Adjustment::None
+    ));
+    assert!(!supports_live_ticker_fusion(
+        VenueId::Longbridge,
+        full_caps,
+        Adjustment::None
+    ));
+    assert!(!supports_live_ticker_fusion(
+        VenueId::Okx,
+        full_caps,
+        Adjustment::Forward
+    ));
+    assert!(!supports_live_ticker_fusion(
+        VenueId::Okx,
+        candle_only,
+        Adjustment::None
+    ));
+}

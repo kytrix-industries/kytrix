@@ -85,6 +85,8 @@ embed-resource = "3.0.12"
 # env_logger 由 `RUST_LOG` 配置，未设置时按 `info` 输出到 stderr。
 env_logger = "0.11.12"
 etagere = "0.3.0"
+fearless_simd = "1.3.0"
+fearless_simd_macros = "0.1.0"
 flate2 = "1.1.11"
 futures = "0.3.34"
 hmac = "0.13.0"

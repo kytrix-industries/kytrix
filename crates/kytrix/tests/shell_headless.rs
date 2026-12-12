@@ -268,13 +268,7 @@ impl TestHarness {
         clock_ts: Timestamp,
         workspace_count: Option<usize>,
     ) -> Self {
-        let tmp = TempDir::new().expect("tempdir");
-        let cfg_path = tmp.path().join("config.json");
-        let ws_path = tmp.path().join("workspaces.json");
-        if corrupt_config {
-            std::fs::write(&cfg_path, "{broken json!!!").expect("write corrupt config");
-        }
-        if let Some(count) = workspace_count {
+        let initial_doc = workspace_count.map(|count| {
             let mut entries = Vec::with_capacity(count);
             for idx in 1..=count {
                 entries.push(widget::persistence::WorkspaceEntry {
@@ -285,11 +279,29 @@ impl TestHarness {
                     },
                 });
             }
-            let doc = widget::persistence::WorkspacesDocument {
+            widget::persistence::WorkspacesDocument {
                 schema_version: widget::persistence::WORKSPACES_SCHEMA_VERSION,
                 active: entries.first().map(|e| e.id.clone()),
                 entries,
-            };
+                widget_defaults: Default::default(),
+            }
+        });
+        Self::build_with_document(corrupt_config, manifest, clock_ts, initial_doc)
+    }
+
+    fn build_with_document(
+        corrupt_config: bool,
+        manifest: Option<ReleaseManifest>,
+        clock_ts: Timestamp,
+        initial_doc: Option<widget::persistence::WorkspacesDocument>,
+    ) -> Self {
+        let tmp = TempDir::new().expect("tempdir");
+        let cfg_path = tmp.path().join("config.json");
+        let ws_path = tmp.path().join("workspaces.json");
+        if corrupt_config {
+            std::fs::write(&cfg_path, "{broken json!!!").expect("write corrupt config");
+        }
+        if let Some(doc) = initial_doc {
             std::fs::write(
                 &ws_path,
                 serde_json::to_string_pretty(&doc).expect("serialize workspaces"),
@@ -2601,7 +2613,10 @@ fn shell_pane_drag_overhangs_titlebar_statusbar_and_handles_global_escape_and_bl
         (handle_rect.center(), slot_rect.center())
     };
     let ws_slot = h.shell.workspace_slot_node();
-    assert_eq!(h.headless.window(h.win_id).expect("win").z_index(ws_slot), 0);
+    assert_eq!(
+        h.headless.window(h.win_id).expect("win").z_index(ws_slot),
+        0
+    );
 
     h.move_pointer(middle_header);
     assert_ne!(h.shell.current_cursor(), Cursor::Grab);
@@ -2685,7 +2700,10 @@ fn shell_pane_drag_overhangs_titlebar_statusbar_and_handles_global_escape_and_bl
         }
     }
     assert!(settled);
-    assert_eq!(h.headless.window(h.win_id).expect("win").z_index(ws_slot), 0);
+    assert_eq!(
+        h.headless.window(h.win_id).expect("win").z_index(ws_slot),
+        0
+    );
     assert!(!h.shell.manager().is_drag_visual_active());
 
     h.pointer_down(grab);
@@ -2709,7 +2727,10 @@ fn shell_pane_drag_overhangs_titlebar_statusbar_and_handles_global_escape_and_bl
             break;
         }
     }
-    assert_eq!(h.headless.window(h.win_id).expect("win").z_index(ws_slot), 0);
+    assert_eq!(
+        h.headless.window(h.win_id).expect("win").z_index(ws_slot),
+        0
+    );
     assert!(!h.shell.manager().is_drag_visual_active());
 }
 
@@ -2765,7 +2786,10 @@ fn shell_tick_frame_drives_pane_add_and_close_lifecycle_animations() {
     let animating_after_close = h.step_ms(16.0);
     assert!(animating_after_close);
     assert_eq!(h.shell.manager().stage().pane_count(), 1);
-    assert_eq!(h.shell.manager().stage().pane_ids(), vec![first_pane.clone()]);
+    assert_eq!(
+        h.shell.manager().stage().pane_ids(),
+        vec![first_pane.clone()]
+    );
 
     let mut settled_close = false;
     for _ in 0..40 {
@@ -2778,4 +2802,158 @@ fn shell_tick_frame_drives_pane_add_and_close_lifecycle_animations() {
     assert!(!h.shell.manager().lifecycle_state().is_animating);
     assert_eq!(h.shell.manager().stage().pane_count(), 1);
     assert_eq!(h.shell.manager().stage().pane_ids(), vec![first_pane]);
+}
+
+#[test]
+fn candlestick_add_tab_picker_stays_open_selects_symbol_and_drags_tab_out() {
+    let fixed: Timestamp = "2026-07-15T14:30:00Z".parse().expect("ts");
+    let ws_id = widget::persistence::WorkspaceId::generate();
+    let pane_id = PaneId::generate();
+    let doc = widget::persistence::WorkspacesDocument {
+        schema_version: widget::persistence::WORKSPACES_SCHEMA_VERSION,
+        active: Some(ws_id.clone()),
+        entries: vec![widget::persistence::WorkspaceEntry {
+            id: ws_id,
+            name: SmolStr::new_static("Chart Desk"),
+            layout: widget::persistence::WorkspaceLayout::Pane {
+                pane: widget::persistence::PaneSpec {
+                    id: pane_id.clone(),
+                    content: widget::persistence::PaneContentSpec::TabbedWidget {
+                        widget_id: SmolStr::new_static("kytrix.candlestick"),
+                        tabs: Vec::new(),
+                        active_tab: 0,
+                    },
+                    follow_group: None,
+                },
+            },
+        }],
+        widget_defaults: Default::default(),
+    };
+    let mut h = TestHarness::build_with_document(false, None, fixed, Some(doc));
+
+    let binance_spot = VenueRoute::new_static(VenueId::Binance, BINANCE_SPOT);
+    let scopes = vec![ScopeDescriptor {
+        route: binance_spot.clone(),
+        capabilities: spot_caps(),
+        has_catalog: true,
+    }];
+    let listings = vec![
+        make_listing(binance_spot.clone(), "BTCUSDT", "BTC", InstrumentKind::Spot),
+        make_listing(binance_spot.clone(), "ETHUSDT", "ETH", InstrumentKind::Spot),
+    ];
+    h.market.set_catalog(scopes, listings);
+    h.market
+        .set_venue_state(VenueId::Binance, VenueLoadState::Loaded);
+    h.market.state.write().timeframes.insert(
+        binance_spot.clone(),
+        vec![
+            market_model::TimeFrame::Minute1,
+            market_model::TimeFrame::Minute15,
+            market_model::TimeFrame::Hour1,
+            market_model::TimeFrame::Hour4,
+        ],
+    );
+    h.market
+        .state
+        .write()
+        .adjustments
+        .insert(binance_spot, vec![market_model::Adjustment::None]);
+    for _ in 0..5 {
+        h.step_ms(16.0);
+    }
+
+    let first_pane = h.shell.manager().stage().pane_ids()[0].clone();
+    let add_btn = {
+        let chrome = h
+            .shell
+            .manager()
+            .stage()
+            .pane_chrome_nodes(&first_pane)
+            .expect("chrome");
+        let win = h.headless.window(h.win_id).expect("win");
+        *win.children(chrome.left_slot).last().expect("add tab btn")
+    };
+    h.click_node(add_btn);
+    for _ in 0..4 {
+        h.step_ms(16.0);
+    }
+    assert!(!h.shell.selector_modal().is_open());
+
+    let sym_btn_pos = {
+        let win = h.headless.window(h.win_id).expect("win");
+        let node = widget::test_support::assertions::find_node_by_a11y(
+            win,
+            accesskit::Role::Button,
+            "Select instrument",
+        )
+        .expect("candlestick symbol selector");
+        LogicalPoint::new(
+            px(node.x + node.width * 0.5),
+            px(node.y + node.height * 0.5),
+        )
+    };
+    h.pointer_down(sym_btn_pos);
+    h.pointer_up(sym_btn_pos);
+    for _ in 0..6 {
+        h.step_ms(16.0);
+    }
+    assert!(h.shell.selector_modal().is_open());
+    assert_eq!(h.shell.selector_modal().kind(), Some(SelectorKind::Trading));
+
+    {
+        let trading = h
+            .shell
+            .selector_modal_mut()
+            .trading_mut()
+            .expect("trading selector");
+        trading.set_query(SmolStr::new_static("btc"));
+        assert!(!trading.filtered_listings().is_empty());
+    }
+    assert!(h.key_down(KeyCode::Enter, Modifiers::default()));
+    for _ in 0..6 {
+        h.step_ms(16.0);
+    }
+    assert!(!h.shell.selector_modal().is_open());
+
+    let (tab2_center, drop_pt) = {
+        let chrome = h
+            .shell
+            .manager()
+            .stage()
+            .pane_chrome_nodes(&first_pane)
+            .expect("chrome");
+        let win = h.headless.window(h.win_id).expect("win");
+        let children = win.children(chrome.left_slot);
+        assert_eq!(children.len(), 3);
+        let tab2_pill = children[1];
+        let tab2_rect = win.node_geometry(tab2_pill).expect("tab2 rect").world_rect;
+        let pane_node = h
+            .shell
+            .manager()
+            .stage()
+            .pane_container(&first_pane)
+            .expect("pane container");
+        let pane_rect = win.node_geometry(pane_node).expect("pane rect").world_rect;
+        (
+            tab2_rect.center(),
+            LogicalPoint::new(
+                px(pane_rect.origin.x.0 + pane_rect.size.width.0 * 0.9),
+                px(pane_rect.origin.y.0 + pane_rect.size.height.0 * 0.5),
+            ),
+        )
+    };
+    h.pointer_down(tab2_center);
+    h.step_ms(16.0);
+    h.move_pointer(LogicalPoint::new(
+        px(tab2_center.x.0 + 40.0),
+        px(tab2_center.y.0 + 30.0),
+    ));
+    h.step_ms(16.0);
+    h.move_pointer(drop_pt);
+    h.step_ms(16.0);
+    h.pointer_up(drop_pt);
+    for _ in 0..30 {
+        h.step_ms(16.6);
+    }
+    assert_eq!(h.shell.manager().stage().pane_count(), 2);
 }

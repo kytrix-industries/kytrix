@@ -879,7 +879,10 @@ fn mode_image_unscaled_1to1_texel_exact_no_pad_stretch_or_edge_crop() {
     }
     for (ox, oy) in [(9, 12), (24, 12), (10, 11), (10, 26), (9, 11), (24, 26)] {
         let p = out.pixel_at(ox, oy);
-        assert!(p[0] <= 2 && p[1] <= 2 && p[2] <= 2, "bleed at ({ox},{oy}): {p:?}");
+        assert!(
+            p[0] <= 2 && p[1] <= 2 && p[2] <= 2,
+            "bleed at ({ox},{oy}): {p:?}"
+        );
     }
 }
 
@@ -928,5 +931,218 @@ fn mode_image_cover_uv_subrect_clamps_without_bleed_and_rounded_aa_works() {
     let center = out.pixel_at(24, 24);
     assert!(center[1] >= 250 && center[0] <= 2);
     let corner = out.pixel_at(16, 16);
-    assert!(corner[1] < 200, "rounded corner should clip/AA, got {corner:?}");
+    assert!(
+        corner[1] < 200,
+        "rounded corner should clip/AA, got {corner:?}"
+    );
+}
+
+#[test]
+fn mode_mask_subpixel_pure_translate_is_exact_without_duplication_or_truncation() {
+    let run_backend = |mode: WgpuBackendMode| {
+        let mut hr = WgpuRenderer::new_headless(64, 64, mode).ok()?;
+        let mut atlas = GlyphAtlas::new(256, 2);
+        atlas.begin_frame(1, 0);
+        let (gw, gh) = (10u16, 10u16);
+        let mut glyph_px = vec![0u8; gw as usize * gh as usize * 4];
+        for r in 0..gh as usize {
+            let row_alpha = (40 + r * 20) as u8;
+            for c in 0..gw as usize {
+                let a = if c == r {
+                    255
+                } else if (1..9).contains(&c) {
+                    row_alpha
+                } else {
+                    0
+                };
+                let o = (r * gw as usize + c) * 4;
+                glyph_px[o..o + 4].copy_from_slice(&[a, a, a, a]);
+            }
+        }
+        let entry = atlas
+            .alloc_upload_rgba_for_test(AtlasKind::Mask, gw, gh, &glyph_px)
+            .expect("mask glyph");
+
+        let mut app = App::new();
+        let wid = app.create_window(
+            "glyph-snap",
+            LogicalSize::new(px(64.0), px(64.0)),
+            ScaleFactor::ONE,
+        );
+        let root = app.window(wid).expect("win").root();
+
+        let render_at = |hr: &mut WgpuRenderer, atlas: &mut GlyphAtlas, tx: f32, ty: f32| {
+            let mut motion = MotionTable::new();
+            let (slot, _) = motion.bind_node_with_parent(
+                root,
+                0,
+                Vec2::ZERO,
+                1.0,
+                NodeMotionSnapshot {
+                    translate: Vec2::new(tx, ty),
+                    ..NodeMotionSnapshot::IDENTITY
+                },
+            );
+            let mut dl = DisplayList::new();
+            dl.reset([64, 64], Color::BLACK);
+            dl.emit_tex_quad(
+                TexQuad::glyph(
+                    [20.0, 20.0],
+                    [entry.x, entry.y, entry.width, entry.height],
+                    atlas.page_size() as f32,
+                    [1.0; 4],
+                    0,
+                    slot,
+                    false,
+                ),
+                TexSource::Atlas(entry.page),
+            );
+            hr.render_frame(&dl, &motion, atlas).expect("render");
+            hr.readback().expect("readback")
+        };
+
+        let baseline = render_at(&mut hr, &mut atlas, 0.0, 0.0);
+        for (tx, ty) in [
+            (0.0f32, 0.0f32),
+            (0.0, 0.25),
+            (0.0, 0.49),
+            (0.0, 0.5),
+            (0.0, 0.51),
+            (0.0, 0.75),
+            (0.0, 1.5),
+            (0.0, 2.5),
+            (0.0, -0.5),
+            (0.5, 0.0),
+            (-0.5, 0.5),
+            (1.5, -1.5),
+        ] {
+            let img = render_at(&mut hr, &mut atlas, tx, ty);
+            let dx = (tx + 0.5).floor() as i32;
+            let dy = (ty + 0.5).floor() as i32;
+            for r in 0..gh as i32 {
+                for c in 0..gw as i32 {
+                    let expected = baseline.pixel_at((20 + c) as u32, (20 + r) as u32);
+                    let actual = img.pixel_at((20 + dx + c) as u32, (20 + dy + r) as u32);
+                    for ch in 0..4 {
+                        assert!(
+                            expected[ch].abs_diff(actual[ch]) <= 1,
+                            "mode={mode:?} translate=({tx},{ty}) cell=({c},{r}) expected={expected:?} actual={actual:?}"
+                        );
+                    }
+                }
+            }
+            for c in -1..=gw as i32 {
+                let top_out = img.pixel_at((20 + dx + c) as u32, (19 + dy) as u32);
+                let bot_out = img.pixel_at((20 + dx + c) as u32, (20 + dy + gh as i32) as u32);
+                assert_eq!(top_out, [0, 0, 0, 255], "top bleed at ({tx},{ty}) col={c}");
+                assert_eq!(bot_out, [0, 0, 0, 255], "bot bleed at ({tx},{ty}) col={c}");
+            }
+        }
+        Some(())
+    };
+
+    assert!(run_backend(WgpuBackendMode::Auto).is_some());
+    let _ = run_backend(WgpuBackendMode::Software);
+}
+
+#[test]
+fn mode_mask_and_color_scaled_linear_have_zero_atlas_bleed() {
+    let mut hr = WgpuRenderer::new_headless(64, 64, WgpuBackendMode::Auto).expect("renderer");
+    let mut atlas = GlyphAtlas::new(256, 2);
+    atlas.begin_frame(1, 0);
+
+    let red = [255u8, 0, 0, 255].repeat(12 * 12);
+    let _sentinel_c = atlas
+        .alloc_upload_rgba_for_test(AtlasKind::Color, 12, 12, &red)
+        .expect("color sentinel");
+    let green = [0u8, 255, 0, 255].repeat(10 * 10);
+    let color_entry = atlas
+        .alloc_upload_rgba_for_test(AtlasKind::Color, 10, 10, &green)
+        .expect("color glyph");
+    let _sentinel_c2 = atlas
+        .alloc_upload_rgba_for_test(AtlasKind::Color, 12, 12, &red)
+        .expect("color sentinel 2");
+
+    let solid_white = vec![255u8; 12 * 12 * 4];
+    let _sentinel_m = atlas
+        .alloc_upload_rgba_for_test(AtlasKind::Mask, 12, 12, &solid_white)
+        .expect("mask sentinel");
+    let mask_entry = atlas
+        .alloc_upload_rgba_for_test(AtlasKind::Mask, 10, 10, &vec![255u8; 10 * 10 * 4])
+        .expect("mask glyph");
+
+    let mut app = App::new();
+    let wid = app.create_window(
+        "glyph-scale",
+        LogicalSize::new(px(64.0), px(64.0)),
+        ScaleFactor::ONE,
+    );
+    let root = app.window(wid).expect("win").root();
+
+    for snap in [
+        NodeMotionSnapshot {
+            scale: Vec2::new(0.97, 0.97),
+            translate: Vec2::new(0.5, 0.5),
+            ..NodeMotionSnapshot::IDENTITY
+        },
+        NodeMotionSnapshot {
+            scale: Vec2::new(0.98, 0.98),
+            rotate_rad: 0.1,
+            ..NodeMotionSnapshot::IDENTITY
+        },
+    ] {
+        let mut motion = MotionTable::new();
+        let (slot_c, _) = motion.bind_node_with_parent(root, 0, Vec2::new(15.0, 15.0), 1.0, snap);
+        let (slot_m, _) = motion.bind_node_with_parent(root, 0, Vec2::new(45.0, 15.0), 1.0, snap);
+        let mut dl = DisplayList::new();
+        dl.reset([64, 64], Color::BLACK);
+        dl.emit_tex_quad(
+            TexQuad::glyph(
+                [10.0, 10.0],
+                [
+                    color_entry.x,
+                    color_entry.y,
+                    color_entry.width,
+                    color_entry.height,
+                ],
+                atlas.page_size() as f32,
+                [1.0; 4],
+                0,
+                slot_c,
+                true,
+            ),
+            TexSource::Atlas(color_entry.page),
+        );
+        dl.emit_tex_quad(
+            TexQuad::glyph(
+                [40.0, 10.0],
+                [
+                    mask_entry.x,
+                    mask_entry.y,
+                    mask_entry.width,
+                    mask_entry.height,
+                ],
+                atlas.page_size() as f32,
+                [1.0; 4],
+                0,
+                slot_m,
+                false,
+            ),
+            TexSource::Atlas(mask_entry.page),
+        );
+        hr.render_frame(&dl, &motion, &mut atlas).expect("render");
+        let out = hr.readback().expect("readback");
+
+        for y in 6..26u32 {
+            for x in 6..26u32 {
+                let p = out.pixel_at(x, y);
+                assert!(
+                    p[0] <= 2,
+                    "red atlas bleed at ({x},{y}) for {snap:?}: {p:?}"
+                );
+            }
+        }
+        assert!(out.pixel_at(15, 15)[1] >= 245);
+        assert!(out.pixel_at(45, 15)[0] >= 245);
+    }
 }

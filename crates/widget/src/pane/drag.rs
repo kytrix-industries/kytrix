@@ -1,7 +1,5 @@
 use ui::{
-    animation::{
-        AnalyticSpring, Easing, PropertyKind, RepeatMode, SpringConfig, TransitionCurve,
-    },
+    animation::{AnalyticSpring, Easing, PropertyKind, RepeatMode, SpringConfig, TransitionCurve},
     app::Window,
     chart::{ChartContent, ChartLayer, DiscInstance},
     kit::context::UiContext,
@@ -370,11 +368,16 @@ impl DropPreviewOverlay {
             .size(px(1.0), px(1.0));
         ctx.set_layout_style(self.node, layout);
         ctx.set_visual_style(self.node, preview_visual(ctx));
-        ctx.window.set_motion_scalar(self.node, PropertyKind::RectX, 0.0);
-        ctx.window.set_motion_scalar(self.node, PropertyKind::RectY, 0.0);
-        ctx.window.set_motion_scalar(self.node, PropertyKind::RectW, 0.0);
-        ctx.window.set_motion_scalar(self.node, PropertyKind::RectH, 0.0);
-        ctx.window.set_motion_scalar(self.node, PropertyKind::Opacity, 0.0);
+        ctx.window
+            .set_motion_scalar(self.node, PropertyKind::RectX, 0.0);
+        ctx.window
+            .set_motion_scalar(self.node, PropertyKind::RectY, 0.0);
+        ctx.window
+            .set_motion_scalar(self.node, PropertyKind::RectW, 0.0);
+        ctx.window
+            .set_motion_scalar(self.node, PropertyKind::RectH, 0.0);
+        ctx.window
+            .set_motion_scalar(self.node, PropertyKind::Opacity, 0.0);
         self.mounted = true;
         self.active_pane = None;
         self.active_zone = None;
@@ -555,8 +558,11 @@ impl DropPreviewOverlay {
             .set_motion_scalar(self.node, PropertyKind::RectY, next_rect.origin.y.value());
         ctx.window
             .set_motion_scalar(self.node, PropertyKind::RectW, next_rect.size.width.value());
-        ctx.window
-            .set_motion_scalar(self.node, PropertyKind::RectH, next_rect.size.height.value());
+        ctx.window.set_motion_scalar(
+            self.node,
+            PropertyKind::RectH,
+            next_rect.size.height.value(),
+        );
         ctx.window
             .set_motion_scalar(self.node, PropertyKind::Opacity, 1.0);
         self.mounted = true;
@@ -573,10 +579,8 @@ impl DropPreviewOverlay {
     pub fn deactivate_immediate(&mut self, window: &mut Window) {
         window.cancel_node_animations(self.node);
         if self.mounted {
-            let _ = window.set_layout_style(
-                self.node,
-                LayoutStyle::default().absolute().display_none(),
-            );
+            let _ = window
+                .set_layout_style(self.node, LayoutStyle::default().absolute().display_none());
             window.mark_scene_dirty();
         }
         self.mounted = false;
@@ -725,8 +729,11 @@ impl FloatingDragOverlay {
             init_translate.y.value(),
         );
         if ctx.window.reduce_motion() {
-            ctx.window
-                .set_motion_scalar(self.pane_host, PropertyKind::Opacity, FLOATING_PANE_OPACITY);
+            ctx.window.set_motion_scalar(
+                self.pane_host,
+                PropertyKind::Opacity,
+                FLOATING_PANE_OPACITY,
+            );
         } else {
             ctx.window
                 .set_motion_scalar(self.pane_host, PropertyKind::Opacity, 1.0);
@@ -753,8 +760,7 @@ impl FloatingDragOverlay {
         init_translate: LogicalPoint,
     ) {
         self.mode = FloatingMode::Tab;
-        self.base_local_rect =
-            LogicalRect::new(local_origin.x, local_origin.y, px(0.0), px(26.0));
+        self.base_local_rect = LogicalRect::new(local_origin.x, local_origin.y, px(0.0), px(26.0));
         self.tab_item = Some(tab.clone());
         self.rebuild_tab_capsule(ctx, tab);
         ctx.set_layout_style(
@@ -774,8 +780,11 @@ impl FloatingDragOverlay {
             init_translate.y.value(),
         );
         if ctx.window.reduce_motion() {
-            ctx.window
-                .set_motion_scalar(self.tab_host, PropertyKind::Opacity, FLOATING_TAB_OPACITY);
+            ctx.window.set_motion_scalar(
+                self.tab_host,
+                PropertyKind::Opacity,
+                FLOATING_TAB_OPACITY,
+            );
         } else {
             ctx.window
                 .set_motion_scalar(self.tab_host, PropertyKind::Opacity, 0.0);
@@ -806,11 +815,7 @@ impl FloatingDragOverlay {
         clear_children(ctx, self.tab_host);
         let p = ctx.theme.palette;
         let bg = blend_over(p.glass_overlay, p.canvas);
-        let fg = if tab.pinned {
-            p.text_primary
-        } else {
-            p.accent
-        };
+        let fg = if tab.pinned { p.text_primary } else { p.accent };
         let pill = ctx.mount_box(
             self.tab_host,
             LayoutStyle::default()
@@ -876,12 +881,7 @@ impl FloatingDragOverlay {
         );
     }
 
-    pub fn start_pane_gpu_flight(
-        &self,
-        window: &mut Window,
-        target_dx: f32,
-        target_dy: f32,
-    ) {
+    pub fn start_pane_gpu_flight(&self, window: &mut Window, target_dx: f32, target_dy: f32) {
         let snap = window.node_motion(self.pane_host);
         let curve = TransitionCurve::Spring(settle_flight_spring());
         window.animate_scalar(

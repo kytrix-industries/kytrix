@@ -182,6 +182,7 @@ fn build_quad_workspace() -> (WorkspacesDocument, PaneId, PaneId, PaneId, PaneId
             name: SmolStr::new_static("Quad"),
             layout,
         }],
+        widget_defaults: Default::default(),
     };
     (doc, tl, tr, bl, br)
 }

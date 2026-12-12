@@ -129,7 +129,9 @@ pub fn time_column_label(lang: &LanguageState) -> SmolStr {
 pub fn select_instrument_notice(lang: &LanguageState) -> NoticeSpec {
     let raw = lang.text("widget.market_trade.select_instrument_prompt");
     let clean = strip_paragraph_markup(raw.as_str());
-    NoticeSpec::new(LocalizedText::literal(clean)).with_icon(Some(IconName::Activity))
+    NoticeSpec::new(LocalizedText::literal(clean))
+        .with_icon(Some(IconName::Activity))
+        .with_action(LocalizedText::key("widget.market_trade.select_instrument"))
 }
 
 pub fn market_unloaded_notice(lang: &LanguageState) -> NoticeSpec {

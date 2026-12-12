@@ -279,9 +279,7 @@ pub(crate) fn sync_tooltip_after_hover(window: &mut Window) {
                     if cur_text != text {
                         let _ = window.set_text(label, text.clone());
                         if let TooltipState::Visible {
-                            root,
-                            text: stored,
-                            ..
+                            root, text: stored, ..
                         } = &mut window.tooltip_controller_mut().state
                         {
                             let r = *root;
@@ -318,11 +316,7 @@ pub(crate) fn sync_tooltip_after_hover(window: &mut Window) {
     }
 }
 
-pub(crate) fn sync_tooltip_text_change(
-    window: &mut Window,
-    node: NodeId,
-    next: Option<&SmolStr>,
-) {
+pub(crate) fn sync_tooltip_text_change(window: &mut Window, node: NodeId, next: Option<&SmolStr>) {
     match window.tooltip_controller().state.clone() {
         TooltipState::Visible {
             anchor,

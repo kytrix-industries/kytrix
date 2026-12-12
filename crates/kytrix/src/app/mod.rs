@@ -5,7 +5,10 @@ pub mod services;
 use std::{
     cell::{Cell, RefCell},
     rc::Rc,
-    sync::Arc,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
     time::Duration,
 };
 
@@ -67,7 +70,13 @@ pub enum ShellHostCommand {
     CloseWindow,
 }
 
-type PendingPickerQueue = Rc<RefCell<Vec<(InstrumentPickerRequest, InstrumentPickedCallback)>>>;
+struct PendingPickerRequest {
+    request: InstrumentPickerRequest,
+    callback: InstrumentPickedCallback,
+    cancelled: Arc<AtomicBool>,
+}
+
+type PendingPickerQueue = Rc<RefCell<Vec<PendingPickerRequest>>>;
 type PendingCommandQueue = Arc<parking_lot::Mutex<Vec<ShellHostCommand>>>;
 
 pub struct ShellApp {
@@ -83,6 +92,7 @@ pub struct ShellApp {
     backdrop: CircadianBackdropController,
     settings_modal: SettingsModal,
     selector_modal: InstrumentSelectorModal,
+    active_picker_handle: Option<(PickerHandle, Arc<AtomicBool>)>,
     updater_dialog: UpdaterDialog,
     recovery_modal_node: Option<NodeId>,
     recovery_dismiss_requested: Rc<Cell<bool>>,
@@ -171,9 +181,17 @@ impl ShellApp {
 
         let pending_pickers: PendingPickerQueue = Rc::new(RefCell::new(Vec::new()));
         let pick_q = Rc::clone(&pending_pickers);
-        host.set_instrument_picker(move |req, cb| {
-            pick_q.borrow_mut().push((req, cb));
-            PickerHandle::noop()
+        host.set_instrument_picker(move |request, callback| {
+            let cancelled = Arc::new(AtomicBool::new(false));
+            let cancel_flag = Arc::clone(&cancelled);
+            pick_q.borrow_mut().push(PendingPickerRequest {
+                request,
+                callback,
+                cancelled,
+            });
+            PickerHandle::new(move || {
+                cancel_flag.store(true, Ordering::Release);
+            })
         });
 
         let registry = widget_registry::build_registry().expect("widget registry");
@@ -306,6 +324,7 @@ impl ShellApp {
             backdrop,
             settings_modal,
             selector_modal,
+            active_picker_handle: None,
             updater_dialog,
             recovery_modal_node: None,
             recovery_dismiss_requested: Rc::new(Cell::new(false)),
@@ -595,17 +614,35 @@ impl ShellApp {
             self.workspace_slot_raised = want_raised;
             window.set_z_index(
                 self.workspace_slot_node,
-                if want_raised { WORKSPACE_DRAG_Z_INDEX } else { 0 },
+                if want_raised {
+                    WORKSPACE_DRAG_Z_INDEX
+                } else {
+                    0
+                },
             );
         }
         if self.manager.drag_state(window).phase.is_dragging() {
             self.last_cursor = ui::style::Cursor::Grabbing;
         }
 
+        if self
+            .active_picker_handle
+            .as_ref()
+            .is_some_and(|(_, cancelled)| cancelled.load(Ordering::Acquire))
+        {
+            self.active_picker_handle = None;
+        }
+
         let queued_pickers: Vec<_> = self.pending_pickers.borrow_mut().drain(..).collect();
-        for (req, cb) in queued_pickers {
+        for pending in queued_pickers {
+            if pending.cancelled.load(Ordering::Acquire) {
+                continue;
+            }
             let tr = self.host.language.translate();
-            let _ = self.selector_modal.open(req, cb, &self.services, tr);
+            let handle =
+                self.selector_modal
+                    .open(pending.request, pending.callback, &self.services, tr);
+            self.active_picker_handle = Some((handle, pending.cancelled));
         }
 
         let mut theme = self.host.current_theme(reactive);
@@ -858,6 +895,9 @@ impl ShellApp {
 
         self.selector_modal
             .tick(window, &theme, &self.services, tr_now, dt_s);
+        if !self.selector_modal.is_open() {
+            self.active_picker_handle = None;
+        }
 
         self.updater_dialog.rebuild(
             window,

@@ -848,6 +848,7 @@ fn locale_dark_light_resize_standard_gates_and_warm_cache_workspace_switch() {
                 },
             },
         ],
+        widget_defaults: Default::default(),
     };
 
     let rig_slot: Arc<Mutex<Option<TestRig>>> = Arc::new(Mutex::new(None));

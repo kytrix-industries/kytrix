@@ -8,7 +8,10 @@ edition.workspace = true
 accesskit = { workspace = true }
 ahash = { workspace = true }
 data_core = { workspace = true }
+fearless_simd = { workspace = true }
+fearless_simd_macros = { workspace = true }
 i18n = { workspace = true }
+jiff = { workspace = true }
 market_model = { workspace = true }
 rust_decimal = { workspace = true }
 serde = { workspace = true, features = ["derive"] }
@@ -19,7 +22,14 @@ ui = { workspace = true }
 widget = { workspace = true }
 
 [dev-dependencies]
+criterion = { workspace = true }
 i18n_locales = { workspace = true }
 market_model = { workspace = true, features = ["test-support"] }
+proptest = { workspace = true }
 serde_json = { workspace = true }
+tempfile = { workspace = true }
 widget = { workspace = true, features = ["test-support"] }
+
+[[bench]]
+name = "candlestick_benchmarks"
+harness = false

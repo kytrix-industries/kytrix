@@ -55,7 +55,8 @@ pub mod prelude {
         registry::{WidgetRegistration, WidgetRegistry, WidgetRegistryError},
         services::{
             AccountState, CatalogState, HostActions, InstrumentPickerPurpose,
-            InstrumentPickerRequest, LanguageState, PickerHandle, ServiceMap, WidgetHost,
+            InstrumentPickerRequest, LanguageState, PickerHandle, ServiceMap, WidgetDefaultsStore,
+            WidgetHost,
         },
         status::{FailureSpec, LocalizedText, NoticeSpec, WidgetStatusState, WidgetSurface},
         warm_cache::{WarmKey, WarmPayload, WorkspaceWarmCache},

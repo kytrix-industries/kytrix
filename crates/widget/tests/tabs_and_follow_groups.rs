@@ -745,6 +745,7 @@ fn follow_button_left_placement_icons_coloring_zero_layout_switch_and_popover() 
             layout,
         }],
         active: Some(WorkspaceId::new_static("ws-follow")),
+        widget_defaults: Default::default(),
     };
     let mut manager = {
         let (window, reactive) = headless.window_and_reactive_mut(win).expect("win");
@@ -836,7 +837,10 @@ fn follow_button_left_placement_icons_coloring_zero_layout_switch_and_popover() 
         let outcome = headless.step_window(win, 16.0).expect("step");
         assert_eq!(outcome.layout_report.roots_computed, 0);
         assert_eq!(outcome.layout_report.nodes_snapped, 0);
-        assert_eq!(manager.stage().pane_chrome_nodes(&p_follow), Some(follow_nodes));
+        assert_eq!(
+            manager.stage().pane_chrome_nodes(&p_follow),
+            Some(follow_nodes)
+        );
         let w = headless.window(win).expect("win");
         let ic = w.image_content(follow_nodes.follow_icon).expect("ic");
         assert_eq!(ic.resource_id, expected_icons[idx].resource_id());
@@ -850,34 +854,35 @@ fn follow_button_left_placement_icons_coloring_zero_layout_switch_and_popover() 
         assert_eq!(fvis.border.width.0, 0.0);
     }
 
-    let click_at = |headless: &mut HeadlessApp, manager: &mut WorkspaceManager, pt: LogicalPoint| {
-        headless.inject_input(
-            win,
-            InputKind::PointerDown {
-                position: pt,
-                button: PointerButton::Primary,
-                modifiers: Modifiers::empty(),
-            },
-        );
-        headless.inject_input(
-            win,
-            InputKind::PointerUp {
-                position: pt,
-                button: PointerButton::Primary,
-                modifiers: Modifiers::empty(),
-            },
-        );
-        {
-            let (window, reactive) = headless.window_and_reactive_mut(win).expect("win");
-            manager.tick_pending(window, reactive, &registry, &host);
-        }
-        headless.step_window(win, 16.0).expect("step");
-        {
-            let (window, reactive) = headless.window_and_reactive_mut(win).expect("win");
-            manager.tick_pending(window, reactive, &registry, &host);
-        }
-        headless.step_window(win, 16.0).expect("step");
-    };
+    let click_at =
+        |headless: &mut HeadlessApp, manager: &mut WorkspaceManager, pt: LogicalPoint| {
+            headless.inject_input(
+                win,
+                InputKind::PointerDown {
+                    position: pt,
+                    button: PointerButton::Primary,
+                    modifiers: Modifiers::empty(),
+                },
+            );
+            headless.inject_input(
+                win,
+                InputKind::PointerUp {
+                    position: pt,
+                    button: PointerButton::Primary,
+                    modifiers: Modifiers::empty(),
+                },
+            );
+            {
+                let (window, reactive) = headless.window_and_reactive_mut(win).expect("win");
+                manager.tick_pending(window, reactive, &registry, &host);
+            }
+            headless.step_window(win, 16.0).expect("step");
+            {
+                let (window, reactive) = headless.window_and_reactive_mut(win).expect("win");
+                manager.tick_pending(window, reactive, &registry, &host);
+            }
+            headless.step_window(win, 16.0).expect("step");
+        };
 
     let follow_pt = headless
         .window(win)
@@ -897,7 +902,11 @@ fn follow_button_left_placement_icons_coloring_zero_layout_switch_and_popover() 
         assert!(fvis.background.is_transparent());
         assert_eq!(fvis.border.width.0, 0.0);
         assert_eq!(w.active_tooltip(), None);
-        let add_btn = w.children(follow_nodes.left_slot).last().copied().expect("add tab");
+        let add_btn = w
+            .children(follow_nodes.left_slot)
+            .last()
+            .copied()
+            .expect("add tab");
         let add_vis = w.visual_style(add_btn).expect("add vis");
         assert!(add_vis.background.is_transparent());
         assert_eq!(add_vis.border.width.0, 0.0);
@@ -921,7 +930,10 @@ fn follow_button_left_placement_icons_coloring_zero_layout_switch_and_popover() 
                 let tile_ic = w.children(tile)[0];
                 let ic = w.image_content(tile_ic).expect("tile ic");
                 assert_eq!(ic.resource_id, expected_icons[g_idx].resource_id());
-                assert_eq!(ic.tint, follow_group_colors(FollowGroup::ALL[g_idx]).foreground);
+                assert_eq!(
+                    ic.tint,
+                    follow_group_colors(FollowGroup::ALL[g_idx]).foreground
+                );
             }
         }
         (

@@ -926,7 +926,8 @@ fn layout_scaling_boundaries_nested_dedup_and_oof_fallback() {
     let root = tree.root();
     let mut scroll = ScrollStore::new();
     let mut layout = LayoutStore::new();
-    layout.set_node_location_px(root, 1.0, 2.0);
+    layout.sync_silent_location(&tree, root, 1.0, 2.0, 1.0);
+    layout.shift_descendant_parent_origins(root, 1.0, 2.0);
 
     let _ = tree.set_layout_style(root, Rc::new(LayoutStyle::default().column().fill()));
 
@@ -2006,8 +2007,30 @@ fn layout_definite_percent_clip_container_acts_as_local_relayout_boundary() {
     assert_eq!(local.roots_computed, 1);
     assert!(local.nodes_snapped <= 3);
     assert!(local.cache_misses <= 4);
-    assert!((tree.geometry(inner_head).unwrap().world_rect.size.width.value() - 450.0).abs() <= 1.0);
-    assert!((tree.geometry(inner_tail).unwrap().world_rect.size.width.value() - 150.0).abs() <= 1.0);
+    assert!(
+        (tree
+            .geometry(inner_head)
+            .unwrap()
+            .world_rect
+            .size
+            .width
+            .value()
+            - 450.0)
+            .abs()
+            <= 1.0
+    );
+    assert!(
+        (tree
+            .geometry(inner_tail)
+            .unwrap()
+            .world_rect
+            .size
+            .width
+            .value()
+            - 150.0)
+            .abs()
+            <= 1.0
+    );
 
     let resized = layout.compute(
         &mut tree,
@@ -2017,8 +2040,30 @@ fn layout_definite_percent_clip_container_acts_as_local_relayout_boundary() {
         &mut meas,
     );
     assert!(resized.nodes_snapped >= 5);
-    assert!((tree.geometry(inner_head).unwrap().world_rect.size.width.value() - 300.0).abs() <= 1.0);
-    assert!((tree.geometry(inner_tail).unwrap().world_rect.size.width.value() - 100.0).abs() <= 1.0);
+    assert!(
+        (tree
+            .geometry(inner_head)
+            .unwrap()
+            .world_rect
+            .size
+            .width
+            .value()
+            - 300.0)
+            .abs()
+            <= 1.0
+    );
+    assert!(
+        (tree
+            .geometry(inner_tail)
+            .unwrap()
+            .world_rect
+            .size
+            .width
+            .value()
+            - 100.0)
+            .abs()
+            <= 1.0
+    );
 }
 
 #[test]
@@ -2222,16 +2267,17 @@ fn centered_icon_margins_zero_error_and_invariant_under_subpixel_offsets() {
 
                         let mut scroll = ScrollStore::new();
                         let mut layout = LayoutStore::new();
-                        let mut meas = |_: &DomTree,
-                                        _: NodeId,
-                                        _: NodeKind,
-                                        k: taffy::Size<Option<f32>>,
-                                        _: taffy::Size<taffy::AvailableSpace>| {
-                            LogicalSize::new(
-                                px(k.width.unwrap_or(0.0)),
-                                px(k.height.unwrap_or(0.0)),
-                            )
-                        };
+                        let mut meas =
+                            |_: &DomTree,
+                             _: NodeId,
+                             _: NodeKind,
+                             k: taffy::Size<Option<f32>>,
+                             _: taffy::Size<taffy::AvailableSpace>| {
+                                LogicalSize::new(
+                                    px(k.width.unwrap_or(0.0)),
+                                    px(k.height.unwrap_or(0.0)),
+                                )
+                            };
                         let _ = layout.compute(
                             &mut tree,
                             &mut scroll,

@@ -1072,6 +1072,7 @@ fn follow_group_1_publish_and_highlight_end_to_end() {
                 }),
             },
         }],
+        widget_defaults: Default::default(),
     };
 
     let spy_shared = Arc::new(FollowSpyShared::new());
@@ -1234,6 +1235,7 @@ fn workspace_switch_warm_cache_and_standard_ui_a11y_gates() {
                 layout: WorkspaceLayout::single_empty_pane(),
             },
         ],
+        widget_defaults: Default::default(),
     };
 
     let rig_slot: Arc<Mutex<Option<Arc<FakeMarketRig>>>> = Arc::new(Mutex::new(None));

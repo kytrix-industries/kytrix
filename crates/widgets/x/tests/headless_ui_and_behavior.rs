@@ -1544,6 +1544,7 @@ fn theme_locale_timezone_resize_standard_gates_and_warm_cache_restore() {
                 },
             },
         ],
+        widget_defaults: Default::default(),
     };
 
     let mut registry = WidgetRegistry::new();

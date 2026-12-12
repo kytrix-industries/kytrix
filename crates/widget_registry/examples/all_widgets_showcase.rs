@@ -388,6 +388,7 @@ fn render_market_page(out_dir: &Path) {
             name: SmolStr::new_static("Market Terminal"),
             layout,
         }],
+        widget_defaults: Default::default(),
     };
 
     let hub = Arc::new(FakeMarketHub::new());
@@ -886,6 +887,7 @@ fn render_intel_page(out_dir: &Path) {
             name: SmolStr::new_static("Macro & Intel"),
             layout,
         }],
+        widget_defaults: Default::default(),
     };
 
     let hub = Arc::new(FakeKytrixHub::new());

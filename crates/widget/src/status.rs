@@ -43,6 +43,7 @@ pub struct NoticeSpec {
     pub title: LocalizedText,
     pub description: Option<LocalizedText>,
     pub icon: Option<IconName>,
+    pub action_label: Option<LocalizedText>,
 }
 
 impl NoticeSpec {
@@ -51,6 +52,7 @@ impl NoticeSpec {
             title,
             description: None,
             icon: Some(IconName::Info),
+            action_label: None,
         }
     }
 
@@ -61,6 +63,11 @@ impl NoticeSpec {
 
     pub const fn with_icon(mut self, icon: Option<IconName>) -> Self {
         self.icon = icon;
+        self
+    }
+
+    pub fn with_action(mut self, label: LocalizedText) -> Self {
+        self.action_label = Some(label);
         self
     }
 }
@@ -126,6 +133,7 @@ pub struct WidgetSurface {
     state: WidgetStatusState,
     has_content: bool,
     retry_handler: Option<RetryHandler>,
+    action_handler: Option<RetryHandler>,
 }
 
 impl WidgetSurface {
@@ -186,6 +194,7 @@ impl WidgetSurface {
             state: WidgetStatusState::Ready,
             has_content: true,
             retry_handler: None,
+            action_handler: None,
         }
     }
 
@@ -207,6 +216,10 @@ impl WidgetSurface {
 
     pub fn set_retry_handler(&mut self, handler: Option<RetryHandler>) {
         self.retry_handler = handler;
+    }
+
+    pub fn set_action_handler(&mut self, handler: Option<RetryHandler>) {
+        self.action_handler = handler;
     }
 
     pub fn update(
@@ -315,7 +328,18 @@ impl WidgetSurface {
                     if let Some(desc) = &notice.description {
                         empty = empty.description(desc.resolve(lang));
                     }
-                    empty.mount(ctx, self.overlay_slot);
+                    let empty_box = empty.mount(ctx, self.overlay_slot);
+                    if let Some(label) = &notice.action_label {
+                        let action = self.action_handler.clone();
+                        Button::new(label.resolve(lang))
+                            .tone(ButtonTone::Primary)
+                            .size(ControlSize::Sm)
+                            .mount_with(ctx, empty_box, move || {
+                                if let Some(cb) = &action {
+                                    cb();
+                                }
+                            });
+                    }
                 }
                 WidgetStatusState::Failed(failure) => {
                     let empty_box = EmptyState::new(failure.message.resolve(lang))

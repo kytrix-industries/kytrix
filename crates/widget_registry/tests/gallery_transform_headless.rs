@@ -74,6 +74,7 @@ fn quad_real_workspace() -> (WorkspacesDocument, PaneId, PaneId) {
             name: SmolStr::new_static("GalleryIntegration"),
             layout,
         }],
+        widget_defaults: Default::default(),
     };
     (doc, tl, br)
 }

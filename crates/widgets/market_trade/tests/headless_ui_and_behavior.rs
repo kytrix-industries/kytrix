@@ -765,6 +765,7 @@ fn multi_tab_switching_warm_cache_restore_and_follow_group_sync() {
                 }),
             },
         }],
+        widget_defaults: Default::default(),
     };
 
     let hub_setup = Arc::clone(&hub);

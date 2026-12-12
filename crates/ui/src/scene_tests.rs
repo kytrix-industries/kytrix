@@ -1457,10 +1457,38 @@ fn motion_only_set_scalar_and_rect_override_gpu_readback() {
     {
         let w = app.window_mut(win).unwrap();
         let curve = TransitionCurve::Spring(SpringConfig::critical(450.0, 1.0));
-        w.animate_scalar(Some(preview_node), PropertyKind::RectX, 10.0, 100.0, curve, 0.0);
-        w.animate_scalar(Some(preview_node), PropertyKind::RectY, 10.0, 80.0, curve, 0.0);
-        w.animate_scalar(Some(preview_node), PropertyKind::RectW, 80.0, 120.0, curve, 0.0);
-        w.animate_scalar(Some(preview_node), PropertyKind::RectH, 120.0, 60.0, curve, 0.0);
+        w.animate_scalar(
+            Some(preview_node),
+            PropertyKind::RectX,
+            10.0,
+            100.0,
+            curve,
+            0.0,
+        );
+        w.animate_scalar(
+            Some(preview_node),
+            PropertyKind::RectY,
+            10.0,
+            80.0,
+            curve,
+            0.0,
+        );
+        w.animate_scalar(
+            Some(preview_node),
+            PropertyKind::RectW,
+            80.0,
+            120.0,
+            curve,
+            0.0,
+        );
+        w.animate_scalar(
+            Some(preview_node),
+            PropertyKind::RectH,
+            120.0,
+            60.0,
+            curve,
+            0.0,
+        );
         assert!(w.set_motion_scalar(mover_node, PropertyKind::TranslateX, 40.0));
         assert!(w.set_motion_scalar(mover_node, PropertyKind::TranslateY, 20.0));
     }
@@ -1631,4 +1659,139 @@ fn push_layer_zero_opacity_skip_and_scale_fade_motion_only_gpu_readback() {
     assert!(img_done.pixel_at(24, 24)[0] > 180);
     assert!(img_done.pixel_at(80, 80)[1] > 180);
     assert!(!app.window(win).unwrap().has_active_animations_for(host));
+}
+
+#[test]
+fn translated_text_fractional_dpi_matches_static_bitmap_across_full_sweep() {
+    use crate::{
+        kit::context::UiContext,
+        math::LogicalEdges,
+        text::shaper::TextWrap,
+        theme::{TextRole, Theme},
+    };
+
+    for dpr in [1.25f32, 1.5f32] {
+        let mut app = HeadlessApp::new(HeadlessBackend::WgpuAuto);
+        let win = app
+            .create_window(
+                "translated-text-parity",
+                LogicalSize::new(px(220.0), px(220.0)),
+                ScaleFactor::new(dpr),
+            )
+            .unwrap();
+        let theme = Theme::dark();
+        let mut ts = theme.text_style(TextRole::Numeric, Color::WHITE);
+        ts.tabular_nums = true;
+        ts.wrap = TextWrap::NoWrap;
+
+        let pill = {
+            let w = app.window_mut(win).unwrap();
+            let root = w.root();
+            let mut ctx = UiContext::new(w, theme.clone());
+            ctx.window.set_clear_color(Color::BLACK);
+            let pill = ctx.mount_box(
+                root,
+                LayoutStyle::default()
+                    .row()
+                    .absolute()
+                    .inset_xy(px(20.0), px(20.0))
+                    .width(px(86.0))
+                    .height(px(20.0))
+                    .padding(LogicalEdges::xy(px(4.0), px(0.0)))
+                    .align_center(),
+                VisualStyle::default(),
+            );
+            ctx.mount_text_styled(
+                pill,
+                "43,647.9",
+                ts.clone(),
+                LayoutStyle::default().width_percent(1.0),
+            );
+            w.set_motion_scalar(pill, PropertyKind::TranslateX, 0.0);
+            w.set_motion_scalar(pill, PropertyKind::TranslateY, 0.0);
+            pill
+        };
+
+        app.step_window(win, 16.0).unwrap();
+        let ref_img = app.readback(win).unwrap();
+
+        let (mut min_x, mut max_x, mut min_y, mut max_y) = (u32::MAX, 0u32, u32::MAX, 0u32);
+        for y in 0..ref_img.height {
+            for x in 0..ref_img.width {
+                if ref_img.pixel_at(x, y)[0] > 0 {
+                    min_x = min_x.min(x);
+                    max_x = max_x.max(x);
+                    min_y = min_y.min(y);
+                    max_y = max_y.max(y);
+                }
+            }
+        }
+        assert!(
+            max_x > min_x + 30 && max_y > min_y + 8,
+            "expected rendered glyphs in reference frame"
+        );
+        let box_x = min_x.saturating_sub(1);
+        let box_y = min_y.saturating_sub(1);
+        let box_w = (max_x - min_x) + 3;
+        let box_h = (max_y - min_y) + 3;
+
+        let mut prev_dy: Option<i32> = None;
+        for py in 80..110u32 {
+            let hy = py as f32 / dpr - 10.0;
+            app.window_mut(win)
+                .unwrap()
+                .set_motion_scalar(pill, PropertyKind::TranslateY, hy);
+            let out = app.step_window(win, 16.0).unwrap();
+            assert!(out.did_render);
+            assert!(out.motion_only_update);
+            let img = app.readback(win).unwrap();
+            let dy = (hy * dpr + 0.5).floor() as i32;
+            if let Some(pdy) = prev_dy {
+                assert_eq!(
+                    dy - pdy,
+                    1,
+                    "dpr={dpr} py={py} expected monotonic 1px vertical step"
+                );
+            }
+            prev_dy = Some(dy);
+            for ry in 0..box_h {
+                for rx in 0..box_w {
+                    let expected = ref_img.pixel_at(box_x + rx, box_y + ry);
+                    let actual = img.pixel_at(box_x + rx, ((box_y + ry) as i32 + dy) as u32);
+                    for ch in 0..4 {
+                        assert!(
+                            expected[ch].abs_diff(actual[ch]) <= 1,
+                            "dpr={dpr} py={py} hy={hy} cell=({rx},{ry}) expected={expected:?} actual={actual:?}"
+                        );
+                    }
+                }
+            }
+        }
+
+        app.window_mut(win)
+            .unwrap()
+            .set_motion_scalar(pill, PropertyKind::TranslateY, 0.0);
+        for px_step in 10..26u32 {
+            let hx = (px_step as f32 + 0.5) / dpr;
+            app.window_mut(win)
+                .unwrap()
+                .set_motion_scalar(pill, PropertyKind::TranslateX, hx);
+            let out = app.step_window(win, 16.0).unwrap();
+            assert!(out.motion_only_update);
+            let img = app.readback(win).unwrap();
+            let dx = (hx * dpr + 0.5).floor() as i32;
+            for ry in 0..box_h {
+                for rx in 0..box_w {
+                    let expected = ref_img.pixel_at(box_x + rx, box_y + ry);
+                    let actual = img.pixel_at(((box_x + rx) as i32 + dx) as u32, box_y + ry);
+                    for ch in 0..4 {
+                        assert!(
+                            expected[ch].abs_diff(actual[ch]) <= 1,
+                            "dpr={dpr} px_step={px_step} hx={hx} cell=({rx},{ry}) expected={expected:?} actual={actual:?}"
+                        );
+                    }
+                }
+            }
+        }
+    }
 }

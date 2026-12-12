@@ -337,6 +337,7 @@ fn ratio_is_immutable_under_shrink_and_sash_drag_cancel_restores_exact_ratio() {
             },
         }],
         active: Some(ws_id),
+        widget_defaults: Default::default(),
     };
 
     let mut manager = {
@@ -607,6 +608,7 @@ fn sash_visual_states_and_drag_cursor_stay_locked_for_both_orientations() {
             },
         }],
         active: Some(ws_id),
+        widget_defaults: Default::default(),
     };
 
     let mut manager = {

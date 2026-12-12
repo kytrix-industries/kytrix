@@ -365,10 +365,8 @@ impl IconButton {
                 let icon = ctx.icon(button, self.icon, icon_sz.0, colors.rest);
                 ctx.set_pointer_transparent(icon);
                 if !self.disabled {
-                    ctx.window.set_state_style(
-                        icon,
-                        icon_tint_state_style(&ctx.theme, button, colors),
-                    );
+                    ctx.window
+                        .set_state_style(icon, icon_tint_state_style(&ctx.theme, button, colors));
                 }
                 IconButtonNodes { button, icon }
             }

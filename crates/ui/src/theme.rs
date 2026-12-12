@@ -168,8 +168,8 @@ default_tokens!(MotionTokens {
 default_tokens!(ChartGlowTokens {
     candle_width: f32 = 4.0,
     candle_alpha: f32 = 0.15,
-    active_candle_width: f32 = 8.5,
-    active_candle_alpha: f32 = 0.32,
+    active_candle_width: f32 = 4.0,
+    active_candle_alpha: f32 = 0.28,
     line_width: f32 = 4.5,
     line_alpha: f32 = 0.25,
     depth_width: f32 = 4.0,

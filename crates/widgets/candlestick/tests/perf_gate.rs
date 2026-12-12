@@ -1,0 +1,631 @@
+use std::{
+    hint::black_box,
+    sync::{Arc, Mutex},
+    time::{Duration, Instant},
+};
+
+use candlestick::{
+    CandlePoint, CandleStore, CandlestickIndicatorConfig, CandlestickTabConfig, CandlestickWidget,
+    indicators::IndicatorEngine,
+    scene::{SceneScratch, build_base_chart_scene},
+    store::MAX_CANDLES,
+    viewport::ChartViewport,
+    widget::base_chart_builds_total,
+};
+use data_core::{
+    BoxFuture, DataStream, Decimal, StreamProducer, UnixMillis, data_stream_channel, parse_decimal,
+};
+use market_model::{
+    Adjustment, BINANCE_SPOT, Candle, CandleQuery, CapabilityId, CapabilitySet, CatalogReader,
+    CatalogSnapshot, ForceOrder, InstrumentKind, InstrumentSelection, ListingInfo, ListingKey,
+    ListingStatus, LongShortRatioPoint, MarketDataSource, MarketError, MarketTrade,
+    OpenInterestPoint, OrderBookSnapshot, OrderBookUpdate, PredictionEventDetail,
+    PredictionEventRef, PredictionEventsPage, PredictionEventsQuery, PredictionLegRef,
+    PredictionOrderBook, PredictionOrderBookUpdate, PredictionRange, PredictionSeries,
+    QuantityKind, ScopeDescriptor, StatsQuery, TakerVolumePoint, Ticker, TimeFrame, VenueId,
+    VenueRoute, test_support::FakeMarketHub,
+};
+use smol_str::SmolStr;
+use time::UtcOffset;
+use ui::{
+    headless::HeadlessBackend,
+    math::{LogicalSize, px},
+    theme::Theme,
+};
+use widget::{
+    prelude::*,
+    test_support::{WidgetTestHarness, assertions::find_node_by_a11y},
+};
+
+struct Invariant {
+    name: &'static str,
+    actual: u64,
+    limit: u64,
+    passed: bool,
+}
+
+struct Metric {
+    name: &'static str,
+    median_us: f64,
+    max_us_redline: f64,
+}
+
+fn measure_median_us(warmup: usize, iters: usize, mut f: impl FnMut()) -> f64 {
+    let (w, n) = if cfg!(debug_assertions) {
+        (1, 3)
+    } else {
+        (warmup, iters)
+    };
+    for _ in 0..w {
+        f();
+    }
+    let mut samples: Vec<Duration> = Vec::with_capacity(n);
+    for _ in 0..n {
+        let t0 = Instant::now();
+        f();
+        samples.push(t0.elapsed());
+    }
+    samples.sort();
+    samples[samples.len() / 2].as_secs_f64() * 1_000_000.0
+}
+
+fn format_json(backend: &str, invariants: &[Invariant], metrics: &[Metric]) -> String {
+    let mut out = String::with_capacity(2048);
+    out.push_str("{\"os\":\"");
+    out.push_str(std::env::consts::OS);
+    out.push_str("\",\"arch\":\"");
+    out.push_str(std::env::consts::ARCH);
+    out.push_str("\",\"backend\":\"");
+    out.push_str(backend);
+    out.push_str("\",\"invariants\":[");
+    for (i, inv) in invariants.iter().enumerate() {
+        if i > 0 {
+            out.push(',');
+        }
+        out.push_str(&format!(
+            "{{\"name\":\"{}\",\"actual\":{},\"limit\":{},\"passed\":{}}}",
+            inv.name, inv.actual, inv.limit, inv.passed
+        ));
+    }
+    out.push_str("],\"metrics\":[");
+    for (i, m) in metrics.iter().enumerate() {
+        if i > 0 {
+            out.push(',');
+        }
+        out.push_str(&format!(
+            "{{\"name\":\"{}\",\"median_us\":{:.3},\"max_us_redline\":{:.3}}}",
+            m.name, m.median_us, m.max_us_redline
+        ));
+    }
+    out.push_str("]}");
+    out
+}
+
+fn dec(v: f64) -> Decimal {
+    parse_decimal(&format!("{v:.4}")).expect("decimal")
+}
+
+fn make_candle(ts: i64, open: f64, high: f64, low: f64, close: f64, vol: f64) -> Candle {
+    Candle {
+        open_time: UnixMillis::new(ts).expect("ts"),
+        open: dec(open),
+        high: dec(high),
+        low: dec(low),
+        close: dec(close),
+        volume: dec(vol),
+        quote_volume: dec(vol * close),
+        is_closed: true,
+    }
+}
+
+fn make_candles(count: usize, start_ts: i64, step_ms: i64) -> Vec<Candle> {
+    let mut out = Vec::with_capacity(count);
+    let mut price = 60_000.0f64;
+    for i in 0..count {
+        let open = price;
+        let close = (open + ((i as f64) * 0.35).sin() * 80.0).max(100.0);
+        let high = open.max(close) + 30.0;
+        let low = (open.min(close) - 25.0).max(50.0);
+        out.push(make_candle(
+            start_ts + (i as i64) * step_ms,
+            open,
+            high,
+            low,
+            close,
+            100.0 + (i % 50) as f64 * 12.0,
+        ));
+        price = close;
+    }
+    out
+}
+
+fn make_points_20k() -> CandleStore {
+    let mut pts = Vec::with_capacity(MAX_CANDLES);
+    let mut price = 60_000.0f64;
+    for i in 0..MAX_CANDLES {
+        let open = price;
+        let close = (open + ((i as f64) * 0.21).sin() * 90.0).max(100.0);
+        let high = open.max(close) + 40.0;
+        let low = (open.min(close) - 35.0).max(50.0);
+        pts.push(CandlePoint {
+            timestamp: 1_700_000_000_000 + (i as i64) * 60_000,
+            open,
+            high,
+            low,
+            close,
+            volume: 200.0 + ((i * 23) % 4000) as f64,
+        });
+        price = close;
+    }
+    let mut store = CandleStore::default();
+    store.seed_points(pts);
+    store
+}
+
+struct PerfMarketHub {
+    inner: FakeMarketHub,
+    candles: Vec<Candle>,
+    producer: Mutex<Option<StreamProducer<Candle>>>,
+}
+
+impl PerfMarketHub {
+    fn new(candles: Vec<Candle>) -> Self {
+        let inner = FakeMarketHub::new();
+        let route = VenueRoute::new_static(VenueId::Binance, BINANCE_SPOT);
+        let listing = ListingKey::new(route.clone(), "BTCUSDT");
+        let caps = CapabilitySet::EMPTY.with(CapabilityId::Candlesticks);
+        let scope = ScopeDescriptor {
+            route: route.clone(),
+            capabilities: caps,
+            has_catalog: true,
+        };
+        let info = ListingInfo {
+            key: listing.clone(),
+            kind: InstrumentKind::Spot,
+            status: ListingStatus::Trading,
+            base: SmolStr::new_static("BTC"),
+            quote: SmolStr::new_static("USDT"),
+            display_name: SmolStr::new_static("BTC/USDT"),
+            native_symbol: SmolStr::new_static("BTCUSDT"),
+            price_tick: parse_decimal("0.01").unwrap(),
+            qty_step: parse_decimal("0.001").unwrap(),
+            contract_size: None,
+            quantity_kind: QuantityKind::BaseUnits,
+            capabilities: caps,
+        };
+        inner.set_catalog(vec![scope], vec![info]);
+        inner.state.write().timeframes.insert(
+            route.clone(),
+            vec![
+                TimeFrame::Minute1,
+                TimeFrame::Minute5,
+                TimeFrame::Minute15,
+                TimeFrame::Hour1,
+                TimeFrame::Hour4,
+                TimeFrame::Day1,
+            ],
+        );
+        inner
+            .state
+            .write()
+            .adjustments
+            .insert(route, vec![Adjustment::None]);
+        Self {
+            inner,
+            candles,
+            producer: Mutex::new(None),
+        }
+    }
+
+    fn push_live(&self, candle: Candle) {
+        if let Some(prod) = self.producer.lock().unwrap().as_ref() {
+            let _ = prod.try_push(candle);
+        }
+    }
+}
+
+impl CatalogReader for PerfMarketHub {
+    fn snapshot(&self) -> Arc<CatalogSnapshot> {
+        self.inner.snapshot()
+    }
+    fn subscribe_generation(&self) -> tokio::sync::watch::Receiver<u64> {
+        self.inner.subscribe_generation()
+    }
+    fn supported_timeframes(&self, route: &VenueRoute) -> Result<Vec<TimeFrame>, MarketError> {
+        self.inner.supported_timeframes(route)
+    }
+    fn supported_adjustments(&self, route: &VenueRoute) -> Result<Vec<Adjustment>, MarketError> {
+        self.inner.supported_adjustments(route)
+    }
+    fn order_book_depth(&self, route: &VenueRoute) -> Result<u16, MarketError> {
+        self.inner.order_book_depth(route)
+    }
+}
+
+impl MarketDataSource for PerfMarketHub {
+    fn candles(&self, _query: CandleQuery) -> BoxFuture<'_, Result<Vec<Candle>, MarketError>> {
+        let data = self.candles.clone();
+        Box::pin(async move { Ok(data) })
+    }
+    fn subscribe_candles(
+        &self,
+        _listing: ListingKey,
+        _timeframe: TimeFrame,
+        _adjustment: Adjustment,
+    ) -> BoxFuture<'_, Result<DataStream<Candle>, MarketError>> {
+        let (prod, stream) = data_stream_channel(64);
+        *self.producer.lock().unwrap() = Some(prod);
+        Box::pin(async move { Ok(stream) })
+    }
+    fn order_book(
+        &self,
+        l: ListingKey,
+        d: u16,
+    ) -> BoxFuture<'_, Result<OrderBookSnapshot, MarketError>> {
+        self.inner.order_book(l, d)
+    }
+    fn subscribe_order_book(
+        &self,
+        l: ListingKey,
+        d: u16,
+    ) -> BoxFuture<'_, Result<DataStream<OrderBookUpdate>, MarketError>> {
+        self.inner.subscribe_order_book(l, d)
+    }
+    fn trades(
+        &self,
+        l: ListingKey,
+        lim: usize,
+    ) -> BoxFuture<'_, Result<Vec<MarketTrade>, MarketError>> {
+        self.inner.trades(l, lim)
+    }
+    fn subscribe_trades(
+        &self,
+        l: ListingKey,
+    ) -> BoxFuture<'_, Result<DataStream<MarketTrade>, MarketError>> {
+        self.inner.subscribe_trades(l)
+    }
+    fn subscribe_force_orders(
+        &self,
+        r: VenueRoute,
+    ) -> BoxFuture<'_, Result<DataStream<ForceOrder>, MarketError>> {
+        self.inner.subscribe_force_orders(r)
+    }
+    fn ticker(&self, l: ListingKey) -> BoxFuture<'_, Result<Ticker, MarketError>> {
+        self.inner.ticker(l)
+    }
+    fn all_tickers(&self, r: VenueRoute) -> BoxFuture<'_, Result<Vec<Ticker>, MarketError>> {
+        self.inner.all_tickers(r)
+    }
+    fn subscribe_ticker(
+        &self,
+        l: ListingKey,
+    ) -> BoxFuture<'_, Result<DataStream<Ticker>, MarketError>> {
+        self.inner.subscribe_ticker(l)
+    }
+    fn open_interest(
+        &self,
+        q: StatsQuery,
+    ) -> BoxFuture<'_, Result<Vec<OpenInterestPoint>, MarketError>> {
+        self.inner.open_interest(q)
+    }
+    fn top_trader_account_ratio(
+        &self,
+        q: StatsQuery,
+    ) -> BoxFuture<'_, Result<Vec<LongShortRatioPoint>, MarketError>> {
+        self.inner.top_trader_account_ratio(q)
+    }
+    fn top_trader_position_ratio(
+        &self,
+        q: StatsQuery,
+    ) -> BoxFuture<'_, Result<Vec<LongShortRatioPoint>, MarketError>> {
+        self.inner.top_trader_position_ratio(q)
+    }
+    fn long_short_account_ratio(
+        &self,
+        q: StatsQuery,
+    ) -> BoxFuture<'_, Result<Vec<LongShortRatioPoint>, MarketError>> {
+        self.inner.long_short_account_ratio(q)
+    }
+    fn taker_volume(
+        &self,
+        q: StatsQuery,
+    ) -> BoxFuture<'_, Result<Vec<TakerVolumePoint>, MarketError>> {
+        self.inner.taker_volume(q)
+    }
+    fn prediction_events(
+        &self,
+        q: PredictionEventsQuery,
+    ) -> BoxFuture<'_, Result<PredictionEventsPage, MarketError>> {
+        self.inner.prediction_events(q)
+    }
+    fn prediction_event(
+        &self,
+        e: PredictionEventRef,
+    ) -> BoxFuture<'_, Result<PredictionEventDetail, MarketError>> {
+        self.inner.prediction_event(e)
+    }
+    fn prediction_series(
+        &self,
+        e: PredictionEventRef,
+        legs: Vec<PredictionLegRef>,
+        r: PredictionRange,
+    ) -> BoxFuture<'_, Result<Vec<PredictionSeries>, MarketError>> {
+        self.inner.prediction_series(e, legs, r)
+    }
+    fn subscribe_prediction_series(
+        &self,
+        e: PredictionEventRef,
+        legs: Vec<PredictionLegRef>,
+    ) -> BoxFuture<'_, Result<DataStream<Vec<PredictionSeries>>, MarketError>> {
+        self.inner.subscribe_prediction_series(e, legs)
+    }
+    fn prediction_order_book(
+        &self,
+        e: PredictionEventRef,
+        legs: Vec<PredictionLegRef>,
+        leg: PredictionLegRef,
+    ) -> BoxFuture<'_, Result<PredictionOrderBook, MarketError>> {
+        self.inner.prediction_order_book(e, legs, leg)
+    }
+    fn subscribe_prediction_order_book(
+        &self,
+        e: PredictionEventRef,
+        legs: Vec<PredictionLegRef>,
+        leg: PredictionLegRef,
+    ) -> BoxFuture<'_, Result<DataStream<Vec<PredictionOrderBookUpdate>>, MarketError>> {
+        self.inner.subscribe_prediction_order_book(e, legs, leg)
+    }
+}
+
+#[test]
+fn perf_gate_suite() {
+    let mut invariants = Vec::new();
+    let mut metrics = Vec::new();
+
+    let mut store_20k = make_points_20k();
+    let mut all_cfg = CandlestickIndicatorConfig::default();
+    all_cfg.ma.enabled = true;
+    all_cfg.ema.enabled = true;
+    all_cfg.vol.enabled = true;
+    all_cfg.macd.enabled = true;
+    all_cfg.rsi.enabled = true;
+    all_cfg.kdj.enabled = true;
+    all_cfg.sanitize();
+
+    let mut engine = IndicatorEngine::default();
+    let ind_full_us = measure_median_us(2, 11, || {
+        engine.recompute_all(black_box(&store_20k), black_box(&all_cfg));
+        black_box(&engine);
+    });
+    metrics.push(Metric {
+        name: "candlestick_20k_indicators_full_us",
+        median_us: ind_full_us,
+        max_us_redline: 8_000.0,
+    });
+
+    let mut tick_seq = 0u64;
+    let ind_tail_us = measure_median_us(20, 101, || {
+        tick_seq += 1;
+        let mut last = store_20k.latest_point().unwrap();
+        last.close += if tick_seq.is_multiple_of(2) {
+            2.0
+        } else {
+            -2.0
+        };
+        last.high = last.high.max(last.close);
+        last.low = last.low.min(last.close);
+        let out = store_20k.upsert_live_point(last);
+        engine.update_tail(&store_20k, &all_cfg, out.appended_new_bar);
+        black_box(&engine);
+    });
+    metrics.push(Metric {
+        name: "candlestick_20k_live_tick_tail_us",
+        median_us: ind_tail_us,
+        max_us_redline: 100.0,
+    });
+
+    let tab_cfg = CandlestickTabConfig {
+        indicator: all_cfg.clone(),
+        ..CandlestickTabConfig::default()
+    };
+    let vp_lod = ChartViewport {
+        step_px: 1.0,
+        scroll_offset: 0.0,
+        x_custom_zoom: true,
+        y_manual: None,
+    };
+    let theme = Theme::dark();
+    let mut scratch = SceneScratch::default();
+    let mut lod_rendered = 0usize;
+    let lod_scene_us = measure_median_us(3, 21, || {
+        let out = build_base_chart_scene(
+            &mut store_20k,
+            &engine,
+            &tab_cfg,
+            &vp_lod,
+            1000.0,
+            600.0,
+            2,
+            UtcOffset::UTC,
+            &theme,
+            &mut scratch,
+        );
+        lod_rendered = out.rendered_bars;
+        black_box(out.content.version);
+    });
+    invariants.push(Invariant {
+        name: "candlestick_20k_lod_bars_bounded",
+        actual: lod_rendered as u64,
+        limit: 700,
+        passed: lod_rendered > 0 && lod_rendered <= 700,
+    });
+    metrics.push(Metric {
+        name: "candlestick_20k_lod_scene_build_us",
+        median_us: lod_scene_us,
+        max_us_redline: 2_500.0,
+    });
+
+    let base_ts = 1_700_000_000_000i64;
+    let candles = make_candles(200, base_ts, 60_000);
+    let last_ts = candles.last().unwrap().open_time.as_i64();
+    let hub = Arc::new(PerfMarketHub::new(candles));
+    let listing = ListingKey::new(
+        VenueRoute::new_static(VenueId::Binance, BINANCE_SPOT),
+        "BTCUSDT",
+    );
+    let sel = InstrumentSelection::new(listing);
+
+    let mut registry = WidgetRegistry::new();
+    registry
+        .register_tabbed::<CandlestickWidget>()
+        .expect("register candlestick");
+    let pane_id = PaneId::generate();
+    let pane = widget::persistence::PaneSpec {
+        id: pane_id,
+        content: widget::persistence::PaneContentSpec::TabbedWidget {
+            widget_id: SmolStr::new(CandlestickWidget::DESCRIPTOR.id.as_str()),
+            tabs: vec![widget::persistence::InstrumentTabSpec {
+                id: TabId::generate(),
+                selection: Some(sel),
+                pinned: true,
+                config: Some(VersionedWidgetConfig::encode(&tab_cfg).unwrap()),
+            }],
+            active_tab: 0,
+        },
+        follow_group: None,
+    };
+    let ws_id = widget::persistence::WorkspaceId::generate();
+    let doc = widget::persistence::WorkspacesDocument {
+        schema_version: widget::persistence::WORKSPACES_SCHEMA_VERSION,
+        active: Some(ws_id.clone()),
+        entries: vec![widget::persistence::WorkspaceEntry {
+            id: ws_id,
+            name: SmolStr::new_static("Perf"),
+            layout: widget::persistence::WorkspaceLayout::Pane { pane },
+        }],
+        widget_defaults: Default::default(),
+    };
+    let hub_setup = Arc::clone(&hub);
+    let mut harness = WidgetTestHarness::for_workspace(
+        registry,
+        doc,
+        LogicalSize::new(px(1280.0), px(800.0)),
+        HeadlessBackend::WgpuAuto,
+        move |_, services, _| {
+            services.insert::<dyn CatalogReader>(Arc::clone(&hub_setup) as Arc<dyn CatalogReader>);
+            services.insert::<dyn MarketDataSource>(
+                Arc::clone(&hub_setup) as Arc<dyn MarketDataSource>,
+            );
+        },
+    );
+    harness.pump_until(Duration::from_secs(3), |h| {
+        h.visible_texts().iter().any(|t| t.starts_with("O "))
+    });
+    let _ = harness.readback();
+    let active_out = harness.pump_frame(16.6);
+    let _ = harness.pump_until_idle(60);
+    let backend_name = if active_out.render_stats.backend_name.is_empty() {
+        "wgpu"
+    } else {
+        active_out.render_stats.backend_name
+    };
+
+    let mut non_idle = 0u64;
+    for _ in 0..10 {
+        let out = harness.pump_frame(16.6);
+        if !out.idle {
+            non_idle += 1;
+        }
+    }
+    invariants.push(Invariant {
+        name: "candlestick_idle_frames_zero_redraw",
+        actual: non_idle,
+        limit: 0,
+        passed: non_idle == 0,
+    });
+
+    let canvas = find_node_by_a11y(harness.window(), accesskit::Role::Canvas, "Candlestick")
+        .expect("candlestick canvas");
+    let baseline_nodes = harness.dom_nodes().len();
+    let builds_before_hover = base_chart_builds_total();
+    let mut hover_max_churn = 0u64;
+    let mut step = 0usize;
+    let hover_us = measure_median_us(5, 25, || {
+        step += 1;
+        let x = canvas.x + 60.0 + ((step * 17) as f32 % (canvas.width - 120.0).max(40.0));
+        let y = canvas.y + 80.0 + ((step * 13) as f32 % (canvas.height - 140.0).max(40.0));
+        harness.hover(x, y);
+        let cur = harness.dom_nodes().len();
+        hover_max_churn = hover_max_churn.max(cur.abs_diff(baseline_nodes) as u64);
+    });
+    let hover_base_rebuilds = base_chart_builds_total().saturating_sub(builds_before_hover);
+    invariants.push(Invariant {
+        name: "candlestick_hover_zero_node_churn",
+        actual: hover_max_churn,
+        limit: 0,
+        passed: hover_max_churn == 0,
+    });
+    invariants.push(Invariant {
+        name: "candlestick_hover_zero_base_rebuilds",
+        actual: hover_base_rebuilds,
+        limit: 0,
+        passed: hover_base_rebuilds == 0,
+    });
+    metrics.push(Metric {
+        name: "candlestick_hover_crosshair_frame_us",
+        median_us: hover_us,
+        max_us_redline: 6_000.0,
+    });
+
+    let nodes_before_tick = harness.dom_nodes().len();
+    let mut tick_max_churn = 0u64;
+    let mut tick_i = 0u64;
+    let live_tick_us = measure_median_us(3, 21, || {
+        tick_i += 1;
+        let close = 60_100.0 + (tick_i as f64) * 0.75;
+        hub.push_live(make_candle(
+            last_ts,
+            60_000.0,
+            close + 15.0,
+            59_950.0,
+            close,
+            300.0 + (tick_i as f64),
+        ));
+        harness.pump_frame(16.6);
+        let cur = harness.dom_nodes().len();
+        tick_max_churn = tick_max_churn.max(cur.abs_diff(nodes_before_tick) as u64);
+    });
+    invariants.push(Invariant {
+        name: "candlestick_live_tick_zero_node_churn",
+        actual: tick_max_churn,
+        limit: 0,
+        passed: tick_max_churn == 0,
+    });
+    metrics.push(Metric {
+        name: "candlestick_live_tick_frame_us",
+        median_us: live_tick_us,
+        max_us_redline: 10_000.0,
+    });
+
+    let json = format_json(backend_name, &invariants, &metrics);
+    println!("PERF_GATE_JSON:{json}");
+
+    for inv in &invariants {
+        assert!(
+            inv.passed,
+            "invariant {} failed: actual={} limit={}",
+            inv.name, inv.actual, inv.limit
+        );
+    }
+    if !cfg!(debug_assertions) {
+        for m in &metrics {
+            assert!(
+                m.median_us <= m.max_us_redline,
+                "metric {} exceeded redline: {:.2}us > {:.2}us",
+                m.name,
+                m.median_us,
+                m.max_us_redline
+            );
+        }
+    }
+}

@@ -1061,6 +1061,7 @@ fn multi_tab_warm_cache_workspace_restore_and_follow_group_sync() {
                 },
             },
         }],
+        widget_defaults: Default::default(),
     };
 
     let hub_setup = Arc::clone(&hub);

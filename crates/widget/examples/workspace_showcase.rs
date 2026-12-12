@@ -618,6 +618,7 @@ fn render_workspace(out_path: &str) {
             },
         }],
         active: Some(ws_id),
+        widget_defaults: Default::default(),
     };
 
     let mut manager = {

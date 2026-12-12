@@ -198,12 +198,8 @@ pub struct PaneLifecycleSnapshot {
 
 #[derive(Clone, Copy, Debug)]
 pub enum EnteringPhaseState {
-    WaitingForSpace {
-        split_id: SplitId,
-    },
-    FadingIn {
-        handles: [AnimationHandle; 3],
-    },
+    WaitingForSpace { split_id: SplitId },
+    FadingIn { handles: [AnimationHandle; 3] },
 }
 
 #[derive(Clone, Copy, Debug)]

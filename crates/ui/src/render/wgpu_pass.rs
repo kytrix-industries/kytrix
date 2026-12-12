@@ -209,7 +209,7 @@ pub(crate) struct RenderPipelines {
     pub format: TextureFormat,
     bgls: [BindGroupLayout; 5],
     pipes: [RenderPipeline; 7],
-    samplers: [Sampler; 2],
+    linear_sampler: Sampler,
     atlas_pages: Vec<(Texture, BindGroup, AtlasKind, u64, u64)>,
     atlas_seq: u64,
     fallback_bg: BindGroup,
@@ -343,15 +343,12 @@ impl RenderPipelines {
                 cache: None,
             })
         });
-        let samplers = [
-            dev.create_sampler(&SamplerDescriptor::default()),
-            dev.create_sampler(&SamplerDescriptor {
-                mag_filter: FilterMode::Linear,
-                min_filter: FilterMode::Linear,
-                ..Default::default()
-            }),
-        ];
-        let (fb_tex, fallback_bg) = rgba_tex_bg(dev, &bgls[3], &samplers[0], 1, 1);
+        let linear_sampler = dev.create_sampler(&SamplerDescriptor {
+            mag_filter: FilterMode::Linear,
+            min_filter: FilterMode::Linear,
+            ..Default::default()
+        });
+        let (fb_tex, fallback_bg) = rgba_tex_bg(dev, &bgls[3], &linear_sampler, 1, 1);
         write_rgba8(q, &fb_tex, 0, 0, 1, 1, &[0; 4]);
         let frame_uniform = mk_buf(dev, 16, BufferUsages::UNIFORM | BufferUsages::COPY_DST);
         let ambient_uniform = mk_buf(
@@ -385,7 +382,7 @@ impl RenderPipelines {
             format,
             bgls,
             pipes,
-            samplers,
+            linear_sampler,
             atlas_pages: Vec::with_capacity(4),
             atlas_seq: 0,
             fallback_bg,
@@ -416,7 +413,7 @@ impl RenderPipelines {
             let (kind, s, ep, rev, px) = atlas.page_info(idx as u16).expect("valid atlas page");
             let need_new = idx >= self.atlas_pages.len() || self.atlas_pages[idx].2 != kind;
             if need_new {
-                let (tex, bg) = rgba_tex_bg(dev, &self.bgls[3], &self.samplers[0], sz, sz);
+                let (tex, bg) = rgba_tex_bg(dev, &self.bgls[3], &self.linear_sampler, sz, sz);
                 if idx < self.atlas_pages.len() {
                     self.atlas_pages[idx] = (tex, bg, kind, 0, 0);
                 } else {
@@ -806,8 +803,13 @@ impl RenderPipelines {
             }
             let key = (*rid, img.width, img.height);
             self.image_cache.entry(key).or_insert_with(|| {
-                let (tex, bg) =
-                    rgba_tex_bg(dev, &self.bgls[3], &self.samplers[1], img.width, img.height);
+                let (tex, bg) = rgba_tex_bg(
+                    dev,
+                    &self.bgls[3],
+                    &self.linear_sampler,
+                    img.width,
+                    img.height,
+                );
                 write_rgba8(q, &tex, 0, 0, img.width, img.height, &img.pixels[..need]);
                 (tex, bg)
             });
@@ -833,7 +835,7 @@ impl RenderPipelines {
             [
                 ubuf.as_entire_binding(),
                 BindingResource::TextureView(src),
-                BindingResource::Sampler(&self.samplers[1]),
+                BindingResource::Sampler(&self.linear_sampler),
             ],
         );
         let mut pass = match init {

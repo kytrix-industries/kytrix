@@ -890,6 +890,9 @@ impl<M: PerpetualStatisticsMetric> PerpetualStatisticsWidget<M> {
                 ))
                 .with_description(LocalizedText::literal(desc))
                 .with_icon(Some(M::ICON))
+                .with_action(LocalizedText::key(
+                    "widget.perpetual_statistics.select_instrument",
+                ))
             }
             WaitingKind::MarketUnloaded { venue, scope } => {
                 let desc = i18n::t!(

@@ -1,4 +1,8 @@
-use std::{cell::RefCell, rc::Rc, sync::Arc};
+use std::{
+    cell::{Cell, RefCell},
+    rc::Rc,
+    sync::Arc,
+};
 
 use smol_str::{SmolStr, format_smolstr};
 use ui::{
@@ -31,7 +35,7 @@ use crate::{
     contract::TabHeaderItem,
     follow::{follow_group_colors, follow_group_icon},
     identity::{FollowGroup, PaneId, TabId},
-    pane::tree::SplitPlacement,
+    pane::{drag::DRAG_THRESHOLD_PX, tree::SplitPlacement},
     persistence::SplitOrientation,
     services::LanguageState,
     status::clear_children,
@@ -58,10 +62,6 @@ pub enum ChromeAction {
     },
     RequestAddTab {
         pane_id: PaneId,
-    },
-    RequestReplaceTab {
-        pane_id: PaneId,
-        tab_id: TabId,
     },
     PickedInstrument {
         pane_id: PaneId,
@@ -104,6 +104,7 @@ pub enum ChromeAction {
         pane_id: PaneId,
         tab_id: TabId,
         start_pos: LogicalPoint,
+        current_pos: LogicalPoint,
     },
 }
 
@@ -296,7 +297,12 @@ impl PaneChrome {
             },
             VisualStyle::default().with_radius(ctx.theme.radius.control),
         );
-        ctx.set_a11y(drag_handle, accesskit::Role::Button, drag_label.clone(), None);
+        ctx.set_a11y(
+            drag_handle,
+            accesskit::Role::Button,
+            drag_label.clone(),
+            None,
+        );
         ctx.set_tooltip(drag_handle, drag_label);
         ctx.set_cursor(drag_handle, Cursor::Grab);
         let motion = ctx.theme.motion;
@@ -322,11 +328,14 @@ impl PaneChrome {
         let pid_follow = pane_id.clone();
         let follow_button = make_follow_button_spec(&ctx.theme, lang, follow_group, false)
             .mount_with_nodes(ctx, header_row, move || {
-                q_follow.borrow_mut().push(ChromeAction::ToggleFollowPicker {
-                    pane_id: pid_follow.clone(),
-                });
+                q_follow
+                    .borrow_mut()
+                    .push(ChromeAction::ToggleFollowPicker {
+                        pane_id: pid_follow.clone(),
+                    });
             });
-        ctx.window.set_a11y_expanded(follow_button.button, Some(false));
+        ctx.window
+            .set_a11y_expanded(follow_button.button, Some(false));
         if !supports_follow {
             ctx.set_layout_style(follow_button.button, LayoutStyle::default().display_none());
         }
@@ -377,27 +386,21 @@ impl PaneChrome {
 
         let q_max = Rc::clone(&actions);
         let pid_max = pane_id.clone();
-        let maximize = make_maximize_button_spec(lang, false).mount_with_nodes(
-            ctx,
-            chrome_slot,
-            move || {
+        let maximize =
+            make_maximize_button_spec(lang, false).mount_with_nodes(ctx, chrome_slot, move || {
                 q_max.borrow_mut().push(ChromeAction::ToggleMaximize {
                     pane_id: pid_max.clone(),
                 });
-            },
-        );
+            });
 
         let q_split = Rc::clone(&actions);
         let pid_split = pane_id.clone();
-        let split = make_split_button_spec(lang, false).mount_with_nodes(
-            ctx,
-            chrome_slot,
-            move || {
+        let split =
+            make_split_button_spec(lang, false).mount_with_nodes(ctx, chrome_slot, move || {
                 q_split.borrow_mut().push(ChromeAction::ToggleSplitMenu {
                     pane_id: pid_split.clone(),
                 });
-            },
-        );
+            });
         ctx.window.set_a11y_expanded(split.button, Some(false));
 
         let q_close = Rc::clone(&actions);
@@ -541,7 +544,8 @@ impl PaneChrome {
             VisualStyle::default().with_radius(theme.radius.control),
         );
         let drag_label = lang.text("window.pane.drag_handle");
-        ctx.window.set_a11y_label(self.drag_handle, drag_label.clone());
+        ctx.window
+            .set_a11y_label(self.drag_handle, drag_label.clone());
         ctx.window.set_tooltip(self.drag_handle, Some(drag_label));
         let motion = theme.motion;
         ctx.window.set_state_style(
@@ -581,11 +585,8 @@ impl PaneChrome {
             self.maximize,
         );
 
-        make_split_button_spec(lang, self.split_menu_open).apply_in_place(
-            ctx.window,
-            &theme,
-            self.split,
-        );
+        make_split_button_spec(lang, self.split_menu_open)
+            .apply_in_place(ctx.window, &theme, self.split);
 
         make_close_button_spec(lang).apply_in_place(ctx.window, &theme, self.close);
     }
@@ -636,8 +637,11 @@ impl PaneChrome {
         }
         self.sync_action_buttons(ctx);
         if supports_follow {
-            make_follow_button_spec(&ctx.theme, lang, group, self.follow_menu_open)
-                .apply_in_place(ctx.window, &ctx.theme, self.follow_button);
+            make_follow_button_spec(&ctx.theme, lang, group, self.follow_menu_open).apply_in_place(
+                ctx.window,
+                &ctx.theme,
+                self.follow_button,
+            );
         }
     }
 
@@ -799,8 +803,10 @@ impl PaneChrome {
                 LayoutStyle::default()
                     .column()
                     .height(tab_h)
+                    .max_size(px(180.0), tab_h)
                     .flex_shrink(0.0)
-                    .justify_between(),
+                    .justify_between()
+                    .overflow_hidden(),
                 vis,
             );
             ctx.set_a11y(pill, accesskit::Role::Tab, tab.label.clone(), None);
@@ -812,11 +818,14 @@ impl PaneChrome {
                 LayoutStyle::default()
                     .row()
                     .flex_grow(1.0)
+                    .min_width(px(0.0))
                     .padding(LogicalEdges::xy(px(6.0), px(0.0)))
                     .align_center()
-                    .gap(px(4.0), px(0.0)),
+                    .gap(px(4.0), px(0.0))
+                    .overflow_hidden(),
                 VisualStyle::default(),
             );
+            ctx.window.set_pointer_transparent(row, true);
 
             if !tab.pinned {
                 let mut dot_chart = ChartContent::default();
@@ -827,19 +836,29 @@ impl PaneChrome {
                         2.0,
                         ctx.theme.palette.accent,
                     )]));
-                ctx.mount_chart(
+                let dot = ctx.mount_chart(
                     row,
                     dot_chart,
                     LayoutStyle::default()
                         .size(px(5.0), px(5.0))
                         .flex_shrink(0.0),
                 );
+                ctx.window.set_pointer_transparent(dot, true);
             }
 
             let mut ts = ctx.theme.text_style(TextRole::Label, fg);
             ts.font_size = px(11.0);
             ts.tabular_nums = true;
-            ctx.mount_text_styled(row, tab.label.clone(), ts, LayoutStyle::default());
+            ts.wrap = ui::text::shaper::TextWrap::NoWrap;
+            ts.overflow = ui::text::shaper::TextOverflow::Ellipsis;
+            ts.max_lines = Some(1);
+            let label_node = ctx.mount_text_styled(
+                row,
+                tab.label.clone(),
+                ts,
+                LayoutStyle::default().flex_shrink(1.0).min_width(px(0.0)),
+            );
+            ctx.window.set_pointer_transparent(label_node, true);
 
             let q_close = Rc::clone(&self.actions);
             let pid_close = self.pane_id.clone();
@@ -865,6 +884,14 @@ impl PaneChrome {
                 close_x_icon,
                 icon_tint_state_style(&ctx.theme, close_x, close_x_colors),
             );
+            ctx.window
+                .on_event(close_x, EventPhase::Target, move |ev, _| {
+                    if matches!(ev.event, RoutedEvent::PointerDown { .. }) {
+                        Propagation::Stop
+                    } else {
+                        Propagation::Continue
+                    }
+                });
             wire_click_handler(ctx, close_x, false, move || {
                 q_close.borrow_mut().push(ChromeAction::CloseTab {
                     pane_id: pid_close.clone(),
@@ -873,7 +900,7 @@ impl PaneChrome {
             });
 
             if tab.active {
-                ctx.mount_box(
+                let underline = ctx.mount_box(
                     pill,
                     LayoutStyle::default()
                         .width_percent(1.0)
@@ -881,6 +908,7 @@ impl PaneChrome {
                         .flex_shrink(0.0),
                     VisualStyle::default().with_background(ctx.theme.palette.accent),
                 );
+                ctx.window.set_pointer_transparent(underline, true);
             }
 
             let q_act = Rc::clone(&self.actions);
@@ -906,21 +934,45 @@ impl PaneChrome {
                 let q_drag = Rc::clone(&self.actions);
                 let pid_drag = self.pane_id.clone();
                 let tid_drag = tab.id.clone();
-                ctx.window.on_event(pill, EventPhase::Target, move |ev, _| {
-                    if let RoutedEvent::PointerDown {
-                        position,
-                        button: PointerButton::Primary,
-                        ..
-                    } = ev.event
-                    {
-                        q_drag.borrow_mut().push(ChromeAction::BeginTabDrag {
-                            pane_id: pid_drag.clone(),
-                            tab_id: tid_drag.clone(),
-                            start_pos: position,
-                        });
-                    }
-                    Propagation::Continue
-                });
+                let drag_start = Rc::new(Cell::new(None::<LogicalPoint>));
+                ctx.window
+                    .on_event(pill, EventPhase::Target, move |ev, win| {
+                        match ev.event {
+                            RoutedEvent::PointerDown {
+                                position,
+                                button: PointerButton::Primary,
+                                ..
+                            } => {
+                                drag_start.set(Some(position));
+                                win.capture_pointer(pill);
+                            }
+                            RoutedEvent::PointerMove { position, .. } => {
+                                if let Some(start) = drag_start.get() {
+                                    let dx = position.x.value() - start.x.value();
+                                    let dy = position.y.value() - start.y.value();
+                                    if dx * dx + dy * dy >= DRAG_THRESHOLD_PX * DRAG_THRESHOLD_PX {
+                                        drag_start.set(None);
+                                        win.capture_pointer_with_cursor(pill, Cursor::Grabbing);
+                                        q_drag.borrow_mut().push(ChromeAction::BeginTabDrag {
+                                            pane_id: pid_drag.clone(),
+                                            tab_id: tid_drag.clone(),
+                                            start_pos: start,
+                                            current_pos: position,
+                                        });
+                                    }
+                                }
+                            }
+                            RoutedEvent::PointerUp {
+                                button: PointerButton::Primary,
+                                ..
+                            }
+                            | RoutedEvent::PointerCancel => {
+                                drag_start.set(None);
+                            }
+                            _ => {}
+                        }
+                        Propagation::Continue
+                    });
             }
         }
 
@@ -1287,12 +1339,8 @@ pub fn mount_split_menu_popover(
 
         let mut ts = ctx.theme.text_style(TextRole::Body, p.text_primary);
         ts.wrap = TextWrap::NoWrap;
-        let item_text = ctx.mount_text_styled(
-            row,
-            label,
-            ts,
-            LayoutStyle::default().flex_shrink(0.0),
-        );
+        let item_text =
+            ctx.mount_text_styled(row, label, ts, LayoutStyle::default().flex_shrink(0.0));
         ctx.window.set_pointer_transparent(item_text, true);
 
         let q = Rc::clone(&actions);
