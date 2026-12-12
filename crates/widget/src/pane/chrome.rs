@@ -97,6 +97,8 @@ pub struct PaneChrome {
     pub chrome_slot: NodeId,
     pub follow_slot: NodeId,
     pub maximize_slot: NodeId,
+    pub split_right_button: NodeId,
+    pub split_down_button: NodeId,
     pub close_button: NodeId,
     pub divider: NodeId,
     pub body_slot: NodeId,
@@ -201,7 +203,7 @@ impl PaneChrome {
 
         let q_sr = Rc::clone(&actions);
         let pid_sr = pane_id.clone();
-        IconButton::new(IconName::ChevronRight, "Split right")
+        let split_right_button = IconButton::new(IconName::ChevronRight, "Split right")
             .size(ControlSize::Xs)
             .tone(ButtonTone::Ghost)
             .mount_with(ctx, chrome_slot, move || {
@@ -213,7 +215,7 @@ impl PaneChrome {
 
         let q_sd = Rc::clone(&actions);
         let pid_sd = pane_id.clone();
-        IconButton::new(IconName::ChevronDown, "Split down")
+        let split_down_button = IconButton::new(IconName::ChevronDown, "Split down")
             .size(ControlSize::Xs)
             .tone(ButtonTone::Ghost)
             .mount_with(ctx, chrome_slot, move || {
@@ -264,6 +266,8 @@ impl PaneChrome {
             chrome_slot,
             follow_slot,
             maximize_slot,
+            split_right_button,
+            split_down_button,
             close_button,
             divider,
             body_slot,
@@ -297,6 +301,19 @@ impl PaneChrome {
                 .with_border(px(1.0), p.accent_border)
                 .with_radius(ctx.theme.radius.panel)
                 .with_shadow(p.overlay_shadow)
+        } else {
+            ctx.theme.surface_visual(SurfaceRole::GlassPanel)
+        };
+        ctx.set_visual_style(self.container, visual);
+    }
+
+    pub fn set_transition_surface(&self, ctx: &mut UiContext<'_>, transitioning: bool) {
+        let visual = if transitioning {
+            let p = ctx.theme.palette;
+            let solid_glass = blend_over(p.glass_panel, p.canvas);
+            VisualStyle::default()
+                .with_background(solid_glass)
+                .with_radius(ctx.theme.radius.panel)
         } else {
             ctx.theme.surface_visual(SurfaceRole::GlassPanel)
         };
@@ -339,7 +356,7 @@ impl PaneChrome {
 
         let q_sr = Rc::clone(&self.actions);
         let pid_sr = self.pane_id.clone();
-        IconButton::new(IconName::ChevronRight, "Split right")
+        self.split_right_button = IconButton::new(IconName::ChevronRight, "Split right")
             .size(ControlSize::Xs)
             .tone(ButtonTone::Ghost)
             .mount_with(ctx, self.chrome_slot, move || {
@@ -351,7 +368,7 @@ impl PaneChrome {
 
         let q_sd = Rc::clone(&self.actions);
         let pid_sd = self.pane_id.clone();
-        IconButton::new(IconName::ChevronDown, "Split down")
+        self.split_down_button = IconButton::new(IconName::ChevronDown, "Split down")
             .size(ControlSize::Xs)
             .tone(ButtonTone::Ghost)
             .mount_with(ctx, self.chrome_slot, move || {
@@ -388,18 +405,7 @@ impl PaneChrome {
             return;
         }
         self.can_close = can_close;
-        let size = ctx.theme.density.control_height(ControlSize::Xs);
-        let layout = if can_close {
-            LayoutStyle::default()
-                .size(size, size)
-                .align_center()
-                .justify_center()
-                .flex_shrink(0.0)
-        } else {
-            LayoutStyle::default().display_none()
-        };
-        ctx.set_layout_style(self.close_button, layout);
-        ctx.window.mark_scene_dirty();
+        self.sync_action_buttons(ctx);
     }
 
     pub fn set_maximized(&mut self, ctx: &mut UiContext<'_>, maximized: bool) {
@@ -429,6 +435,44 @@ impl PaneChrome {
                     pane_id: pid.clone(),
                 });
             });
+        self.sync_action_buttons(ctx);
+    }
+
+    fn sync_action_buttons(&self, ctx: &mut UiContext<'_>) {
+        let size = ctx.theme.density.control_height(ControlSize::Xs);
+        let visible_layout = LayoutStyle::default()
+            .size(size, size)
+            .align_center()
+            .justify_center()
+            .flex_shrink(0.0);
+        let hidden_layout = LayoutStyle::default().display_none();
+        let show_split = !self.maximized;
+        let show_close = !self.maximized && self.can_close;
+        ctx.set_layout_style(
+            self.split_right_button,
+            if show_split {
+                visible_layout.clone()
+            } else {
+                hidden_layout.clone()
+            },
+        );
+        ctx.set_layout_style(
+            self.split_down_button,
+            if show_split {
+                visible_layout.clone()
+            } else {
+                hidden_layout.clone()
+            },
+        );
+        ctx.set_layout_style(
+            self.close_button,
+            if show_close {
+                visible_layout
+            } else {
+                hidden_layout
+            },
+        );
+        ctx.window.mark_scene_dirty();
     }
 
     pub fn set_follow_state(

@@ -1840,3 +1840,282 @@ fn oof_dirty_does_not_force_full_tree_write_back() {
     assert_eq!(g.world_rect.origin.x.value(), 45.0);
     assert_eq!(g.world_rect.size.width.value(), 160.0);
 }
+
+#[test]
+fn layout_definite_percent_clip_container_acts_as_local_relayout_boundary() {
+    let mut app = App::new();
+    let wid = app.create_window(
+        "percent-boundary",
+        LogicalSize::new(px(1200.0), px(800.0)),
+        ScaleFactor::ONE,
+    );
+    let mut tree = DomTree::new(wid);
+    let root = tree.root();
+    let mut scroll = ScrollStore::new();
+    let mut layout = LayoutStore::new();
+    let _ = tree.set_layout_style(root, Rc::new(LayoutStyle::default().column().fill()));
+
+    let _titlebar = tree
+        .create_node(
+            root,
+            NodeKind::Box,
+            Rc::new(
+                LayoutStyle::default()
+                    .width_percent(1.0)
+                    .height(px(36.0))
+                    .flex_shrink(0.0),
+            ),
+            VisualStyle::default_arc(),
+        )
+        .unwrap();
+    let workspace = tree
+        .create_node(
+            root,
+            NodeKind::Box,
+            Rc::new(
+                LayoutStyle::default()
+                    .row()
+                    .width_percent(1.0)
+                    .flex_grow(1.0)
+                    .min_size(px(0.0), px(0.0)),
+            ),
+            VisualStyle::default_arc(),
+        )
+        .unwrap();
+    let left_slot = tree
+        .create_node(
+            workspace,
+            NodeKind::Box,
+            Rc::new(
+                LayoutStyle::default()
+                    .column()
+                    .height_percent(1.0)
+                    .flex_grow(0.5)
+                    .flex_basis(px(0.0))
+                    .min_size(px(0.0), px(0.0)),
+            ),
+            VisualStyle::default_arc(),
+        )
+        .unwrap();
+    for _ in 0..30 {
+        tree.create_node(
+            left_slot,
+            NodeKind::Box,
+            Rc::new(LayoutStyle::default().size(px(80.0), px(14.0))),
+            VisualStyle::default_arc(),
+        )
+        .unwrap();
+    }
+    let right_slot = tree
+        .create_node(
+            workspace,
+            NodeKind::Box,
+            Rc::new(
+                LayoutStyle::default()
+                    .column()
+                    .height_percent(1.0)
+                    .flex_grow(0.5)
+                    .flex_basis(px(0.0))
+                    .min_size(px(0.0), px(0.0)),
+            ),
+            VisualStyle::default_arc(),
+        )
+        .unwrap();
+    let split_container = tree
+        .create_node(
+            right_slot,
+            NodeKind::Box,
+            Rc::new(
+                LayoutStyle::default()
+                    .row()
+                    .fill()
+                    .min_size(px(0.0), px(0.0))
+                    .overflow_hidden(),
+            ),
+            VisualStyle::default_arc(),
+        )
+        .unwrap();
+    let inner_head = tree
+        .create_node(
+            split_container,
+            NodeKind::Box,
+            Rc::new(
+                LayoutStyle::default()
+                    .column()
+                    .height_percent(1.0)
+                    .flex_grow(0.5)
+                    .flex_basis(px(0.0))
+                    .min_size(px(0.0), px(0.0)),
+            ),
+            VisualStyle::default_arc(),
+        )
+        .unwrap();
+    let inner_tail = tree
+        .create_node(
+            split_container,
+            NodeKind::Box,
+            Rc::new(
+                LayoutStyle::default()
+                    .column()
+                    .height_percent(1.0)
+                    .flex_grow(0.5)
+                    .flex_basis(px(0.0))
+                    .min_size(px(0.0), px(0.0)),
+            ),
+            VisualStyle::default_arc(),
+        )
+        .unwrap();
+
+    let vp = LogicalSize::new(px(1200.0), px(800.0));
+    let mut meas = |_: &DomTree,
+                    _: NodeId,
+                    _: NodeKind,
+                    k: taffy::Size<Option<f32>>,
+                    _: taffy::Size<taffy::AvailableSpace>| {
+        LogicalSize::new(px(k.width.unwrap_or(0.0)), px(k.height.unwrap_or(0.0)))
+    };
+    let initial = layout.compute(&mut tree, &mut scroll, vp, ScaleFactor::ONE, &mut meas);
+    assert!(initial.nodes_snapped >= 35);
+
+    let _ = tree.set_layout_style(
+        inner_head,
+        Rc::new(
+            LayoutStyle::default()
+                .column()
+                .height_percent(1.0)
+                .flex_grow(0.75)
+                .flex_basis(px(0.0))
+                .min_size(px(0.0), px(0.0)),
+        ),
+    );
+    let _ = tree.set_layout_style(
+        inner_tail,
+        Rc::new(
+            LayoutStyle::default()
+                .column()
+                .height_percent(1.0)
+                .flex_grow(0.25)
+                .flex_basis(px(0.0))
+                .min_size(px(0.0), px(0.0)),
+        ),
+    );
+    let local = layout.compute(&mut tree, &mut scroll, vp, ScaleFactor::ONE, &mut meas);
+    assert_eq!(local.roots_computed, 1);
+    assert!(local.nodes_snapped <= 3);
+    assert!(local.cache_misses <= 4);
+    assert!((tree.geometry(inner_head).unwrap().world_rect.size.width.value() - 450.0).abs() <= 1.0);
+    assert!((tree.geometry(inner_tail).unwrap().world_rect.size.width.value() - 150.0).abs() <= 1.0);
+
+    let resized = layout.compute(
+        &mut tree,
+        &mut scroll,
+        LogicalSize::new(px(800.0), px(600.0)),
+        ScaleFactor::ONE,
+        &mut meas,
+    );
+    assert!(resized.nodes_snapped >= 5);
+    assert!((tree.geometry(inner_head).unwrap().world_rect.size.width.value() - 300.0).abs() <= 1.0);
+    assert!((tree.geometry(inner_tail).unwrap().world_rect.size.width.value() - 100.0).abs() <= 1.0);
+}
+
+#[test]
+fn layout_mixed_boundary_and_root_dirty_still_invalidates_boundary_ancestors() {
+    let mut app = App::new();
+    let wid = app.create_window(
+        "mixed-boundary-root",
+        LogicalSize::new(px(1200.0), px(800.0)),
+        ScaleFactor::ONE,
+    );
+    let mut tree = DomTree::new(wid);
+    let root = tree.root();
+    let mut scroll = ScrollStore::new();
+    let mut layout = LayoutStore::new();
+    let _ = tree.set_layout_style(root, Rc::new(LayoutStyle::default().column().fill()));
+
+    let stage = tree
+        .create_node(
+            root,
+            NodeKind::Box,
+            Rc::new(LayoutStyle::default().column().fill()),
+            VisualStyle::default_arc(),
+        )
+        .unwrap();
+    let layout_root = tree
+        .create_node(
+            stage,
+            NodeKind::Box,
+            Rc::new(LayoutStyle::default().column().fill()),
+            VisualStyle::default_arc(),
+        )
+        .unwrap();
+    let hidden_park = tree
+        .create_node(
+            stage,
+            NodeKind::Box,
+            Rc::new(LayoutStyle::default().display_none()),
+            VisualStyle::default_arc(),
+        )
+        .unwrap();
+    let boundary = tree
+        .create_node(
+            layout_root,
+            NodeKind::Box,
+            Rc::new(
+                LayoutStyle::default()
+                    .row()
+                    .fill()
+                    .min_size(px(0.0), px(0.0))
+                    .overflow_hidden(),
+            ),
+            VisualStyle::default_arc(),
+        )
+        .unwrap();
+    let slot = tree
+        .create_node(
+            boundary,
+            NodeKind::Box,
+            Rc::new(
+                LayoutStyle::default()
+                    .column()
+                    .height_percent(1.0)
+                    .flex_grow(1.0)
+                    .flex_basis(px(0.0))
+                    .min_size(px(0.0), px(0.0)),
+            ),
+            VisualStyle::default_arc(),
+        )
+        .unwrap();
+
+    let vp = LogicalSize::new(px(1200.0), px(800.0));
+    let mut meas = |_: &DomTree,
+                    _: NodeId,
+                    _: NodeKind,
+                    k: taffy::Size<Option<f32>>,
+                    _: taffy::Size<taffy::AvailableSpace>| {
+        LogicalSize::new(px(k.width.unwrap_or(0.0)), px(k.height.unwrap_or(0.0)))
+    };
+    let _ = layout.compute(&mut tree, &mut scroll, vp, ScaleFactor::ONE, &mut meas);
+
+    let child = tree
+        .create_node(
+            slot,
+            NodeKind::Box,
+            Rc::new(LayoutStyle::default().fill()),
+            VisualStyle::default_arc(),
+        )
+        .unwrap();
+    let parked = tree
+        .create_node(
+            hidden_park,
+            NodeKind::Box,
+            Rc::new(LayoutStyle::default().fill()),
+            VisualStyle::default_arc(),
+        )
+        .unwrap();
+    tree.reparent(parked, child).unwrap();
+
+    let _ = layout.compute(&mut tree, &mut scroll, vp, ScaleFactor::ONE, &mut meas);
+    let g = tree.geometry(parked).unwrap();
+    assert!((g.world_rect.size.width.value() - 1200.0).abs() <= 1.0);
+    assert!((g.world_rect.size.height.value() - 800.0).abs() <= 1.0);
+}

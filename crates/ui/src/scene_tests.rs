@@ -1564,3 +1564,71 @@ fn animated_push_layer_single_opacity_gpu_readback() {
     let img2 = app.readback(win).unwrap();
     assert!(img2.pixel_at(50, 50)[0] > overlap_px[0] + 25);
 }
+
+#[test]
+fn push_layer_zero_opacity_skip_and_scale_fade_motion_only_gpu_readback() {
+    let mut app = HeadlessApp::new(HeadlessBackend::WgpuAuto);
+    let win = app
+        .create_window(
+            "push-layer-zero-skip-scale",
+            LogicalSize::new(px(160.0), px(160.0)),
+            ScaleFactor::ONE,
+        )
+        .unwrap();
+
+    let host = {
+        let w = app.window_mut(win).unwrap();
+        w.set_clear_color(Color::hex(0x102030));
+        let root = w.root();
+        let host = w
+            .create_box(
+                root,
+                LayoutStyle::default()
+                    .absolute()
+                    .inset_xy(px(20.0), px(20.0))
+                    .size(px(120.0), px(120.0)),
+                VisualStyle::default().with_background(Color::hex(0xE03030)),
+            )
+            .unwrap();
+        let _child = w
+            .create_box(
+                host,
+                LayoutStyle::default()
+                    .absolute()
+                    .inset_xy(px(20.0), px(20.0))
+                    .size(px(80.0), px(80.0)),
+                VisualStyle::default().with_background(Color::hex(0x30E050)),
+            )
+            .unwrap();
+        let curve = crate::animation::TransitionCurve::Timed {
+            duration_s: 0.12,
+            easing: crate::animation::Easing::Linear,
+            repeat: crate::animation::RepeatMode::Once,
+        };
+        w.animate_scalar(Some(host), PropertyKind::Opacity, 0.0, 1.0, curve, 0.0);
+        w.animate_scalar(Some(host), PropertyKind::ScaleX, 0.5, 1.0, curve, 0.0);
+        w.animate_scalar(Some(host), PropertyKind::ScaleY, 0.5, 1.0, curve, 0.0);
+        host
+    };
+
+    app.step_window(win, 0.0).unwrap();
+    let img_zero = app.readback(win).unwrap();
+    let bg_px = img_zero.pixel_at(5, 5);
+    assert_eq!(img_zero.pixel_at(80, 80), bg_px);
+
+    let mid = app.step_window(win, 60.0).unwrap();
+    assert!(mid.did_render);
+    assert!(mid.motion_only_update);
+    assert!(!mid.did_layout);
+    assert!(!mid.did_paint);
+    let img_mid = app.readback(win).unwrap();
+    assert!(img_mid.pixel_at(80, 80)[1] > bg_px[1] + 40);
+    assert_eq!(img_mid.pixel_at(24, 24), bg_px);
+
+    let done = app.step_window(win, 70.0).unwrap();
+    assert!(done.motion_only_update);
+    let img_done = app.readback(win).unwrap();
+    assert!(img_done.pixel_at(24, 24)[0] > 180);
+    assert!(img_done.pixel_at(80, 80)[1] > 180);
+    assert!(!app.window(win).unwrap().has_active_animations_for(host));
+}

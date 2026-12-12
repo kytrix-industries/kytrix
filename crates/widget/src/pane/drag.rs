@@ -14,7 +14,7 @@ use ui::{
 use crate::{
     contract::TabHeaderItem,
     identity::{PaneId, SplitId, TabId},
-    pane::tree::{DockZone, SplitSide},
+    pane::tree::DockZone,
     persistence::{SplitOrientation, SplitRatio},
     status::clear_children,
 };
@@ -38,13 +38,6 @@ pub fn preview_rect_spring() -> SpringConfig {
     let mut cfg = SpringConfig::critical(760.0, 1.0);
     cfg.rest_displacement = 0.35;
     cfg.rest_velocity = 4.0;
-    cfg
-}
-
-pub fn reflow_split_spring() -> SpringConfig {
-    let mut cfg = SpringConfig::critical(680.0, 1.0);
-    cfg.rest_displacement = 0.005;
-    cfg.rest_velocity = 0.08;
     cfg
 }
 
@@ -1040,97 +1033,6 @@ impl FloatingDragOverlay {
         self.mode = FloatingMode::None;
         self.base_local_rect = LogicalRect::ZERO;
         self.tab_item = None;
-    }
-}
-
-#[derive(Clone, Copy, Debug)]
-pub struct SplitFlexSpec {
-    pub split_id: SplitId,
-    pub collapsed_side: SplitSide,
-    pub orientation: SplitOrientation,
-    pub full_side_grow: f32,
-}
-
-#[derive(Clone, Copy, Debug)]
-pub struct SplitFlexAnim {
-    pub spec: SplitFlexSpec,
-    start_s: f64,
-    spring: AnalyticSpring,
-    current_t: f32,
-    current_vel: f64,
-    finished: bool,
-}
-
-impl SplitFlexAnim {
-    pub fn new(
-        spec: SplitFlexSpec,
-        from_t: f32,
-        to_t: f32,
-        now_s: f64,
-        reduce_motion: bool,
-    ) -> Self {
-        let spring = AnalyticSpring::new(
-            reflow_split_spring(),
-            f64::from(from_t),
-            f64::from(to_t),
-            0.0,
-        );
-        let finished = reduce_motion || spring.settle_duration() <= 0.0;
-        let current_t = if finished { to_t } else { from_t };
-        Self {
-            spec,
-            start_s: now_s,
-            spring,
-            current_t,
-            current_vel: 0.0,
-            finished,
-        }
-    }
-
-    pub fn retarget(&mut self, to_t: f32, now_s: f64, reduce_motion: bool) {
-        let _ = self.sample(now_s, reduce_motion);
-        self.spring = AnalyticSpring::new(
-            reflow_split_spring(),
-            f64::from(self.current_t),
-            f64::from(to_t),
-            self.current_vel,
-        );
-        self.start_s = now_s;
-        self.finished = reduce_motion || self.spring.settle_duration() <= 0.0;
-        if self.finished {
-            self.current_t = to_t;
-            self.current_vel = 0.0;
-        }
-    }
-
-    pub fn sample(&mut self, now_s: f64, reduce_motion: bool) -> f32 {
-        if self.finished {
-            return self.current_t;
-        }
-        if reduce_motion {
-            self.current_t = self.spring.target() as f32;
-            self.current_vel = 0.0;
-            self.finished = true;
-            return self.current_t;
-        }
-        let elapsed = (now_s - self.start_s).max(0.0);
-        let (val, vel) = self.spring.sample(elapsed);
-        self.current_t = (val as f32).clamp(0.0, 1.0);
-        self.current_vel = vel;
-        if elapsed >= self.spring.settle_duration() {
-            self.current_t = self.spring.target() as f32;
-            self.current_vel = 0.0;
-            self.finished = true;
-        }
-        self.current_t
-    }
-
-    pub const fn current_t(&self) -> f32 {
-        self.current_t
-    }
-
-    pub const fn is_finished(&self) -> bool {
-        self.finished
     }
 }
 

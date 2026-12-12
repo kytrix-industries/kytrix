@@ -151,9 +151,25 @@ impl Default for LayoutSlot {
     }
 }
 
+fn axis_is_definite_boundary(
+    dim: Dimension,
+    min_dim: LengthPercentageAuto,
+    known: Option<f32>,
+) -> bool {
+    match dim.expand() {
+        ExpandedDimension::Length(_) => true,
+        ExpandedDimension::Percent(_) => {
+            known.is_some() && matches!(min_dim.expand(), ExpandedLengthPercentageAuto::Length(_))
+        }
+        _ => false,
+    }
+}
+
 fn is_boundary(tree: &DomTree, scroll: &ScrollStore, s: &LayoutSlot, n: NodeId) -> bool {
-    s.last_input.is_some()
-        && s.hoisted.is_empty()
+    let Some(inp) = s.last_input else {
+        return false;
+    };
+    s.hoisted.is_empty()
         && s.taffy_layout.size.width > 0.0
         && s.taffy_layout.size.height > 0.0
         && scroll.get(n).is_none()
@@ -161,8 +177,16 @@ fn is_boundary(tree: &DomTree, scroll: &ScrollStore, s: &LayoutSlot, n: NodeId) 
             st.clip != Clip::None
                 && st.taffy.display == Display::Flex
                 && !st.taffy.position.is_out_of_flow()
-                && matches!(st.taffy.size.width.expand(), ExpandedDimension::Length(_))
-                && matches!(st.taffy.size.height.expand(), ExpandedDimension::Length(_))
+                && axis_is_definite_boundary(
+                    st.taffy.size.width,
+                    st.taffy.min_size.width,
+                    inp.known_dimensions.width,
+                )
+                && axis_is_definite_boundary(
+                    st.taffy.size.height,
+                    st.taffy.min_size.height,
+                    inp.known_dimensions.height,
+                )
         })
 }
 
@@ -364,6 +388,15 @@ impl LayoutStore {
             }
         }
         if use_root {
+            if !full && !sub_roots.is_empty() {
+                for &b in &sub_roots {
+                    let mut cur = tree.parent(b);
+                    while let Some(c) = cur {
+                        ad.slots[c.index() as usize].invalidate(ad.epoch);
+                        cur = (c != root_id).then(|| tree.parent(c)).flatten();
+                    }
+                }
+            }
             compute_root_layout(&mut ad, root_id.to_taffy(), avail);
         }
         let (cache_hits, cache_misses) = (ad.hits, ad.misses);

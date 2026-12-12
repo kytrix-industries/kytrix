@@ -297,6 +297,9 @@ impl LayoutStyle {
         thread_local! { static DEFAULT: Rc<LayoutStyle> = Rc::new(LayoutStyle::default()); }
         DEFAULT.with(Rc::clone)
     }
+    pub const fn is_display_none(&self) -> bool {
+        matches!(self.taffy.display, Display::None)
+    }
     taffy_builders! {
         const row => flex_direction = FlexDirection::Row;
         const column => flex_direction = FlexDirection::Column;

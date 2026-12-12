@@ -152,6 +152,14 @@ impl SplitTree {
         node_to_layout(&self.root, lookup)
     }
 
+    pub fn to_layout_filtered(
+        &self,
+        is_live: &impl Fn(&PaneId) -> bool,
+        lookup: &impl Fn(&PaneId) -> PaneSpec,
+    ) -> Option<WorkspaceLayout> {
+        node_to_layout_filtered(&self.root, is_live, lookup)
+    }
+
     pub const fn root(&self) -> &SplitNode {
         &self.root
     }
@@ -163,6 +171,12 @@ impl SplitTree {
     pub fn pane_ids(&self) -> Vec<PaneId> {
         let mut out = Vec::new();
         self.root.visit_panes(&mut out);
+        out
+    }
+
+    pub fn pane_ids_filtered(&self, is_live: &impl Fn(&PaneId) -> bool) -> Vec<PaneId> {
+        let mut out = Vec::new();
+        visit_panes_filtered(&self.root, is_live, &mut out);
         out
     }
 
@@ -443,6 +457,237 @@ impl SplitTree {
             }
         }
         find(&self.root, split_id, pane_min, sash_px)
+    }
+
+    pub fn split_info(&self, split_id: SplitId) -> Option<(SplitOrientation, SplitRatio)> {
+        fn find(node: &SplitNode, split_id: SplitId) -> Option<(SplitOrientation, SplitRatio)> {
+            match node {
+                SplitNode::Split {
+                    id,
+                    orientation,
+                    ratio,
+                    ..
+                } if *id == split_id => Some((*orientation, *ratio)),
+                SplitNode::Split { head, tail, .. } => {
+                    find(head, split_id).or_else(|| find(tail, split_id))
+                }
+                SplitNode::Leaf { .. } => None,
+            }
+        }
+        find(&self.root, split_id)
+    }
+
+    pub fn collapse_split_side(
+        &mut self,
+        split_id: SplitId,
+        collapsed_side: SplitSide,
+    ) -> Option<Vec<PaneId>> {
+        collapse_split_walk(&mut self.root, split_id, collapsed_side)
+    }
+
+    pub fn prune_leaves(&mut self, should_remove: &impl Fn(&PaneId) -> bool) -> bool {
+        fn has_survivor(node: &SplitNode, should_remove: &impl Fn(&PaneId) -> bool) -> bool {
+            match node {
+                SplitNode::Leaf { pane_id } => !should_remove(pane_id),
+                SplitNode::Split { head, tail, .. } => {
+                    has_survivor(head, should_remove) || has_survivor(tail, should_remove)
+                }
+            }
+        }
+        if !has_survivor(&self.root, should_remove) {
+            return false;
+        }
+        let placeholder = SplitNode::Leaf {
+            pane_id: PaneId::new_static("__placeholder"),
+        };
+        let old = std::mem::replace(&mut self.root, placeholder);
+        let (pruned, changed) = prune_walk(old, should_remove);
+        if let Some(next_root) = pruned {
+            self.root = next_root;
+            changed
+        } else {
+            false
+        }
+    }
+
+    pub fn collect_split_ids_in_side(&self, split_id: SplitId, side: SplitSide) -> Vec<SplitId> {
+        fn find(node: &SplitNode, split_id: SplitId, side: SplitSide) -> Option<&SplitNode> {
+            match node {
+                SplitNode::Split { id, head, tail, .. } if *id == split_id => Some(match side {
+                    SplitSide::Head => head.as_ref(),
+                    SplitSide::Tail => tail.as_ref(),
+                }),
+                SplitNode::Split { head, tail, .. } => {
+                    find(head, split_id, side).or_else(|| find(tail, split_id, side))
+                }
+                SplitNode::Leaf { .. } => None,
+            }
+        }
+        let mut out = Vec::new();
+        if let Some(sub) = find(&self.root, split_id, side) {
+            sub.visit_splits(&mut out);
+        }
+        out
+    }
+
+    pub fn ancestor_splits_of_pane(&self, target: &PaneId) -> Vec<SplitId> {
+        fn walk(node: &SplitNode, target: &PaneId, out: &mut Vec<SplitId>) -> bool {
+            match node {
+                SplitNode::Leaf { pane_id } => pane_id == target,
+                SplitNode::Split { id, head, tail, .. } => {
+                    if walk(head, target, out) || walk(tail, target, out) {
+                        out.push(*id);
+                        true
+                    } else {
+                        false
+                    }
+                }
+            }
+        }
+        let mut out = Vec::new();
+        walk(&self.root, target, &mut out);
+        out
+    }
+
+    pub fn ancestor_splits_of_split(&self, split_id: SplitId) -> Vec<SplitId> {
+        fn walk(node: &SplitNode, target: SplitId, out: &mut Vec<SplitId>) -> bool {
+            match node {
+                SplitNode::Leaf { .. } => false,
+                SplitNode::Split { id, .. } if *id == target => true,
+                SplitNode::Split { id, head, tail, .. } => {
+                    if walk(head, target, out) || walk(tail, target, out) {
+                        out.push(*id);
+                        true
+                    } else {
+                        false
+                    }
+                }
+            }
+        }
+        let mut out = Vec::new();
+        walk(&self.root, split_id, &mut out);
+        out
+    }
+}
+
+fn visit_panes_filtered(
+    node: &SplitNode,
+    is_live: &impl Fn(&PaneId) -> bool,
+    out: &mut Vec<PaneId>,
+) {
+    match node {
+        SplitNode::Leaf { pane_id } => {
+            if is_live(pane_id) {
+                out.push(pane_id.clone());
+            }
+        }
+        SplitNode::Split { head, tail, .. } => {
+            visit_panes_filtered(head, is_live, out);
+            visit_panes_filtered(tail, is_live, out);
+        }
+    }
+}
+
+fn node_to_layout_filtered(
+    node: &SplitNode,
+    is_live: &impl Fn(&PaneId) -> bool,
+    lookup: &impl Fn(&PaneId) -> PaneSpec,
+) -> Option<WorkspaceLayout> {
+    match node {
+        SplitNode::Leaf { pane_id } => is_live(pane_id).then(|| WorkspaceLayout::Pane {
+            pane: lookup(pane_id),
+        }),
+        SplitNode::Split {
+            orientation,
+            ratio,
+            head,
+            tail,
+            ..
+        } => {
+            let h = node_to_layout_filtered(head, is_live, lookup);
+            let t = node_to_layout_filtered(tail, is_live, lookup);
+            match (h, t) {
+                (Some(h), Some(t)) => Some(WorkspaceLayout::Split {
+                    orientation: *orientation,
+                    ratio: *ratio,
+                    head: Box::new(h),
+                    tail: Box::new(t),
+                }),
+                (Some(h), None) => Some(h),
+                (None, Some(t)) => Some(t),
+                (None, None) => None,
+            }
+        }
+    }
+}
+
+fn collapse_split_walk(
+    node: &mut SplitNode,
+    split_id: SplitId,
+    collapsed_side: SplitSide,
+) -> Option<Vec<PaneId>> {
+    let SplitNode::Split { id, head, tail, .. } = node else {
+        return None;
+    };
+    if *id == split_id {
+        let mut removed = Vec::new();
+        let placeholder = SplitNode::Leaf {
+            pane_id: PaneId::new_static("__placeholder"),
+        };
+        let surviving = match collapsed_side {
+            SplitSide::Head => {
+                head.visit_panes(&mut removed);
+                std::mem::replace(tail.as_mut(), placeholder)
+            }
+            SplitSide::Tail => {
+                tail.visit_panes(&mut removed);
+                std::mem::replace(head.as_mut(), placeholder)
+            }
+        };
+        *node = surviving;
+        return Some(removed);
+    }
+    collapse_split_walk(head, split_id, collapsed_side)
+        .or_else(|| collapse_split_walk(tail, split_id, collapsed_side))
+}
+
+fn prune_walk(
+    node: SplitNode,
+    should_remove: &impl Fn(&PaneId) -> bool,
+) -> (Option<SplitNode>, bool) {
+    match node {
+        SplitNode::Leaf { pane_id } => {
+            if should_remove(&pane_id) {
+                (None, true)
+            } else {
+                (Some(SplitNode::Leaf { pane_id }), false)
+            }
+        }
+        SplitNode::Split {
+            id,
+            orientation,
+            ratio,
+            head,
+            tail,
+        } => {
+            let (h, hc) = prune_walk(*head, should_remove);
+            let (t, tc) = prune_walk(*tail, should_remove);
+            match (h, t) {
+                (Some(h), Some(t)) => (
+                    Some(SplitNode::Split {
+                        id,
+                        orientation,
+                        ratio,
+                        head: Box::new(h),
+                        tail: Box::new(t),
+                    }),
+                    hc || tc,
+                ),
+                (Some(h), None) => (Some(h), true),
+                (None, Some(t)) => (Some(t), true),
+                (None, None) => (None, true),
+            }
+        }
     }
 }
 

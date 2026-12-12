@@ -545,12 +545,25 @@ impl RenderPipelines {
                 RenderBatch::PushLayer {
                     opacity, motion_id, ..
                 } => {
-                    let slot = lstack.len();
                     let op = if motion_id != 0 {
                         (opacity * motion.get(motion_id).opacity()).clamp(0.0, 1.0)
                     } else {
                         opacity
                     };
+                    if op <= 0.0001 {
+                        let mut depth = 1usize;
+                        cur += 1;
+                        while cur < plan.batches.len() && depth > 0 {
+                            match plan.batches[cur] {
+                                RenderBatch::PushLayer { .. } => depth += 1,
+                                RenderBatch::PopLayer => depth -= 1,
+                                _ => {}
+                            }
+                            cur += 1;
+                        }
+                        continue;
+                    }
+                    let slot = lstack.len();
                     let _ = begin_pass(
                         enc,
                         &self.layers.2[slot].1,

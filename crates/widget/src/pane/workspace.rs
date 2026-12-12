@@ -10,7 +10,10 @@ use ui::{
     kit::{context::UiContext, icon::IconName},
     math::{LogicalPoint, LogicalRect, LogicalSize, px},
     reactive::{ReactiveRuntime, ScopeId},
-    style::{Cursor, LayoutStyle, NodeStateStyle, StateStyleTarget, VisualStyle},
+    style::{
+        Cursor, InheritValue, InheritedPatch, LayoutStyle, NodeStateStyle, StateStyleTarget,
+        VisualStyle,
+    },
     tree::NodeId,
 };
 
@@ -23,12 +26,18 @@ use crate::{
         chrome::{ChromeAction, ChromeActionQueue, PaneChrome, mount_follow_picker_popover},
         drag::{
             DragOrigin, DropPreviewOverlay, FloatingDragOverlay, PaneDragController,
-            PaneDragPhase, PaneDragStateSnapshot, PaneFlightAnim, SashDragSession, SplitFlexAnim,
-            SplitFlexSpec,
+            PaneDragPhase, PaneDragStateSnapshot, PaneFlightAnim, SashDragSession,
         },
         gallery::{
             GalleryAction, GalleryOverlay, GalleryPhase, GalleryStateSnapshot,
             transform::{GalleryOpenParams, GalleryTickOutcome},
+        },
+        lifecycle::{
+            ClosingPane, ClosingPhaseState, EnteringPane, EnteringPhaseState, LifecycleSplitAnim,
+            PaneLifecycleSnapshot, PaneLifecycleState, SPLIT_ENTER_REVEAL_THRESHOLD_T,
+            SplitAnimKind, SplitFlexAnim, SplitFlexSpec, clear_pane_transition_motion,
+            find_ready_collapses, handles_finished, start_pane_enter_motion,
+            start_pane_exit_motion,
         },
         tree::{DockZone, ParentSplitInfo, SplitNode, SplitPlacement, SplitSide, SplitTree},
     },
@@ -158,6 +167,7 @@ pub struct WorkspaceStage {
     pointer_events: PointerEventQueue,
     drag: PaneDragController,
     drag_state: ActiveDragState,
+    lifecycle: PaneLifecycleState<PaneRuntime>,
     drop_overlay: DropPreviewOverlay,
     floating_drag: FloatingDragOverlay,
     gallery: GalleryOverlay,
@@ -223,6 +233,7 @@ impl WorkspaceStage {
             pointer_events,
             drag: PaneDragController::default(),
             drag_state: ActiveDragState::default(),
+            lifecycle: PaneLifecycleState::default(),
             drop_overlay,
             floating_drag,
             gallery,
@@ -282,6 +293,7 @@ impl WorkspaceStage {
 
     pub fn is_animating(&self, window: &Window) -> bool {
         self.gallery.phase().is_animating()
+            || self.lifecycle.is_animating()
             || self.drag_state.split_anim.is_some()
             || self
                 .drag_state
@@ -291,6 +303,10 @@ impl WorkspaceStage {
             || self.drag_state.phase.is_settling()
             || self.drop_overlay.is_animating(window)
             || self.floating_drag.is_host_animating(window)
+    }
+
+    pub fn lifecycle_state(&self) -> PaneLifecycleSnapshot {
+        self.lifecycle.snapshot()
     }
 
     pub fn drag_state(&self, window: &Window) -> PaneDragStateSnapshot {
@@ -331,6 +347,7 @@ impl WorkspaceStage {
 
     pub fn open_gallery(&mut self, pane_id: &PaneId, env: &mut StageEnv<'_>) -> bool {
         self.finalize_drag_immediate(env.window, env.reactive, env.host);
+        self.finalize_lifecycle_immediate(env.window, env.reactive, env.host);
         if self.gallery.phase().is_active() || !self.panes.contains_key(pane_id) {
             return false;
         }
@@ -491,7 +508,8 @@ impl WorkspaceStage {
     }
 
     pub fn pane_ids(&self) -> Vec<PaneId> {
-        self.tree.pane_ids()
+        self.tree
+            .pane_ids_filtered(&|id| self.panes.contains_key(id))
     }
 
     pub fn pane_count(&self) -> usize {
@@ -500,6 +518,28 @@ impl WorkspaceStage {
 
     pub fn pane_container(&self, pane_id: &PaneId) -> Option<NodeId> {
         self.panes.get(pane_id).map(|p| p.chrome.container)
+    }
+
+    pub fn closing_pane_container(&self, pane_id: &PaneId) -> Option<NodeId> {
+        self.lifecycle
+            .closing
+            .get(pane_id)
+            .and_then(|c| c.runtime.as_ref())
+            .map(|p| p.chrome.container)
+    }
+
+    pub fn pane_action_buttons(&self, pane_id: &PaneId) -> Option<(NodeId, NodeId, NodeId)> {
+        self.panes.get(pane_id).map(|p| {
+            (
+                p.chrome.split_right_button,
+                p.chrome.split_down_button,
+                p.chrome.close_button,
+            )
+        })
+    }
+
+    pub const fn hidden_park_node(&self) -> NodeId {
+        self.hidden_park
     }
 
     pub fn sash_node(&self, split_id: SplitId) -> Option<NodeId> {
@@ -536,16 +576,21 @@ impl WorkspaceStage {
     }
 
     pub fn snapshot_layout(&self) -> WorkspaceLayout {
-        self.tree.to_layout(&|pane_id| {
-            self.panes
-                .get(pane_id)
-                .map(PaneRuntime::snapshot)
-                .unwrap_or_else(|| PaneSpec {
-                    id: pane_id.clone(),
-                    content: PaneContentSpec::Empty,
-                    follow_group: None,
-                })
-        })
+        self.tree
+            .to_layout_filtered(
+                &|id| self.panes.contains_key(id),
+                &|pane_id| {
+                    self.panes
+                        .get(pane_id)
+                        .map(PaneRuntime::snapshot)
+                        .unwrap_or_else(|| PaneSpec {
+                            id: pane_id.clone(),
+                            content: PaneContentSpec::Empty,
+                            follow_group: None,
+                        })
+                },
+            )
+            .unwrap_or_else(WorkspaceLayout::single_empty_pane)
     }
 
     pub fn with_pane_widget<R>(
@@ -589,18 +634,8 @@ impl WorkspaceStage {
         self.finalize_drag_immediate(env.window, env.reactive, env.host);
         self.cancel_gallery_immediate(env.window, env.reactive, env.host);
         self.close_follow_popover(env.window);
-        if self.maximized.is_some() {
-            self.maximized = None;
-        }
         let new_spec = PaneSpec::empty();
-        let new_id = new_spec.id.clone();
-        self.tree
-            .split_pane(target, orientation, placement, new_id.clone())?;
-        self.mount_pane_spec(env, new_spec, warm_cache, true);
-        self.sync_close_buttons(env.window, env.reactive, env.host);
-        self.rebuild_split_dom(env.window, env.reactive, env.host);
-        self.document_dirty = true;
-        Some(new_id)
+        self.complete_new_pane_split(target, orientation, placement, new_spec, env, warm_cache)
     }
 
     pub fn close_pane(
@@ -614,19 +649,95 @@ impl WorkspaceStage {
         self.finalize_drag_immediate(window, reactive, host);
         self.cancel_gallery_immediate(window, reactive, host);
         self.close_follow_popover(window);
-        if !self.tree.remove_pane(pane_id) {
+        if !self.panes.contains_key(pane_id) || self.panes.len() <= 1 {
             return false;
         }
-        if self.maximized.as_ref() == Some(pane_id) {
+        let was_maximized = self.maximized.is_some();
+        if was_maximized {
+            self.finalize_lifecycle_immediate(window, reactive, host);
             self.maximized = None;
+            let theme = host.current_theme(reactive);
+            let mut ui = UiContext::new(window, theme);
+            for pane in self.panes.values_mut() {
+                pane.chrome.set_maximized(&mut ui, false);
+            }
+            if !self.tree.remove_pane(pane_id) {
+                return false;
+            }
+            if let Some(mut pane) = self.panes.remove(pane_id) {
+                unmount_pane_runtime(&mut pane, window, reactive, host);
+            }
+            warm_cache.remove_pane(&self.workspace_id, pane_id);
+            self.sync_close_buttons(window, reactive, host);
+            self.rebuild_split_dom(window, reactive, host);
+            self.document_dirty = true;
+            return true;
         }
-        if let Some(mut pane) = self.panes.remove(pane_id) {
-            unmount_pane_runtime(&mut pane, window, reactive, host);
-        }
+
+        let Some(mut pane) = self.panes.remove(pane_id) else {
+            return false;
+        };
         warm_cache.remove_pane(&self.workspace_id, pane_id);
         self.sync_close_buttons(window, reactive, host);
-        self.rebuild_split_dom(window, reactive, host);
         self.document_dirty = true;
+
+        if window.reduce_motion() {
+            self.lifecycle.entering.remove(pane_id);
+            unmount_pane_runtime(&mut pane, window, reactive, host);
+            self.lifecycle.closing.insert(
+                pane_id.clone(),
+                ClosingPane {
+                    runtime: None,
+                    phase: ClosingPhaseState::FadedOut,
+                },
+            );
+            self.reconcile_ready_collapses(window, reactive, host);
+            return true;
+        }
+
+        let entering = self.lifecycle.entering.remove(pane_id);
+        if matches!(
+            entering,
+            Some(EnteringPane {
+                phase: EnteringPhaseState::WaitingForSpace { .. }
+            })
+        ) {
+            unmount_pane_runtime(&mut pane, window, reactive, host);
+            self.lifecycle.closing.insert(
+                pane_id.clone(),
+                ClosingPane {
+                    runtime: None,
+                    phase: ClosingPhaseState::FadedOut,
+                },
+            );
+            self.reconcile_ready_collapses(window, reactive, host);
+            return true;
+        }
+
+        if let Some(parent_info) = self.tree.parent_split_of(pane_id) {
+            self.lifecycle.split_anims.remove(&parent_info.split_id);
+        }
+
+        let _ = window.set_inherited_patch(
+            pane.chrome.container,
+            InheritedPatch {
+                pointer_events: InheritValue::Value(false),
+                ..Default::default()
+            },
+        );
+        let theme = host.current_theme(reactive);
+        {
+            let mut ui = UiContext::new(window, theme);
+            pane.chrome.set_transition_surface(&mut ui, true);
+        }
+        let handles = start_pane_exit_motion(window, pane.chrome.container);
+        self.lifecycle.closing.insert(
+            pane_id.clone(),
+            ClosingPane {
+                runtime: Some(pane),
+                phase: ClosingPhaseState::FadingOut { handles },
+            },
+        );
         true
     }
 
@@ -639,9 +750,15 @@ impl WorkspaceStage {
         reactive: &mut ReactiveRuntime,
         host: &WidgetHost,
     ) -> bool {
+        self.finalize_lifecycle_immediate(window, reactive, host);
         self.close_follow_popover(window);
         if self.maximized.is_some() {
             self.maximized = None;
+            let theme = host.current_theme(reactive);
+            let mut ui = UiContext::new(window, theme);
+            for pane in self.panes.values_mut() {
+                pane.chrome.set_maximized(&mut ui, false);
+            }
         }
         if !self.tree.dock_pane(source, target, zone) {
             return false;
@@ -670,6 +787,7 @@ impl WorkspaceStage {
         host: &WidgetHost,
     ) -> bool {
         self.finalize_drag_immediate(window, reactive, host);
+        self.finalize_lifecycle_immediate(window, reactive, host);
         if !self.panes.contains_key(pane_id) {
             return false;
         }
@@ -716,7 +834,17 @@ impl WorkspaceStage {
             return false;
         }
         self.close_follow_popover(env.window);
-        let can_close = self.tree.is_split();
+        if let Some(entering) = self.lifecycle.entering.remove(pane_id)
+            && let EnteringPhaseState::WaitingForSpace { split_id } = entering.phase
+            && self.lifecycle.split_anims.remove(&split_id).is_some()
+        {
+            self.restore_split_slot_styles(split_id, env.window);
+            let ancestors = self.tree.ancestor_splits_of_split(split_id);
+            self.sync_ancestor_split_min_sizes(&ancestors, env.window);
+        }
+        let target_slot = self.split_slot_for_pane(pane_id);
+        let can_close = self.panes.len() > 1;
+        let is_maximized_pane = self.maximized.as_ref() == Some(pane_id);
         if let Some(mut old) = self.panes.remove(pane_id) {
             unmount_pane_runtime(&mut old, env.window, env.reactive, env.host);
         }
@@ -727,7 +855,30 @@ impl WorkspaceStage {
             follow_group: None,
         };
         self.mount_pane_spec(env, spec, warm_cache, can_close);
-        self.rebuild_split_dom(env.window, env.reactive, env.host);
+        if is_maximized_pane {
+            let theme = env.host.current_theme(env.reactive);
+            let mut ui = UiContext::new(env.window, theme);
+            if let Some(pane) = self.panes.get_mut(pane_id) {
+                pane.chrome.set_maximized(&mut ui, true);
+            }
+            if self.gallery.active_pane() != Some(pane_id)
+                && let Some(pane) = self.panes.get(pane_id)
+            {
+                let _ = env.window.reparent(pane.chrome.container, self.layout_root);
+            }
+        } else if self.maximized.is_none()
+            && self.gallery.active_pane() != Some(pane_id)
+            && let Some(slot) = target_slot
+            && env.window.is_alive(slot)
+            && let Some(pane) = self.panes.get(pane_id)
+        {
+            let _ = env.window.reparent(pane.chrome.container, slot);
+            let ancestors = self.tree.ancestor_splits_of_pane(pane_id);
+            self.sync_ancestor_split_min_sizes(&ancestors, env.window);
+            env.window.mark_scene_dirty();
+        } else {
+            self.rebuild_split_dom(env.window, env.reactive, env.host);
+        }
         self.document_dirty = true;
         true
     }
@@ -1032,6 +1183,11 @@ impl WorkspaceStage {
         env: &mut StageEnv<'_>,
         warm_cache: &mut WorkspaceWarmCache,
     ) -> Option<PaneId> {
+        self.cancel_gallery_immediate(env.window, env.reactive, env.host);
+        self.close_follow_popover(env.window);
+        if !self.panes.contains_key(target_pane) {
+            return None;
+        }
         let (orientation, placement) = zone
             .to_split()
             .unwrap_or((SplitOrientation::Horizontal, SplitPlacement::After));
@@ -1066,7 +1222,7 @@ impl WorkspaceStage {
             );
         }
         let new_spec = PaneSpec {
-            id: new_pane_id.clone(),
+            id: new_pane_id,
             content: PaneContentSpec::TabbedWidget {
                 widget_id: SmolStr::new(extracted.widget_id.as_str()),
                 tabs: vec![extracted.spec],
@@ -1074,16 +1230,7 @@ impl WorkspaceStage {
             },
             follow_group: None,
         };
-        if self.maximized.is_some() {
-            self.maximized = None;
-        }
-        self.tree
-            .split_pane(target_pane, orientation, placement, new_pane_id.clone())?;
-        self.mount_pane_spec(env, new_spec, warm_cache, true);
-        self.sync_close_buttons(env.window, env.reactive, env.host);
-        self.rebuild_split_dom(env.window, env.reactive, env.host);
-        self.document_dirty = true;
-        Some(new_pane_id)
+        self.complete_new_pane_split(target_pane, orientation, placement, new_spec, env, warm_cache)
     }
 
     pub fn begin_sash_drag(
@@ -1184,7 +1331,12 @@ impl WorkspaceStage {
             return;
         }
         if matches!(origin, DragOrigin::Pane(_))
-            && (!self.tree.is_split() || self.maximized.is_some())
+            && (self.panes.len() <= 1 || self.maximized.is_some())
+        {
+            return;
+        }
+        if let DragOrigin::Pane(ref source_id) = origin
+            && !self.panes.contains_key(source_id)
         {
             return;
         }
@@ -1343,6 +1495,7 @@ impl WorkspaceStage {
         reactive: &mut ReactiveRuntime,
         host: &WidgetHost,
     ) -> bool {
+        self.finalize_lifecycle_immediate(window, reactive, host);
         let Some(parent_info) = self.tree.parent_split_of(source_id) else {
             return false;
         };
@@ -1425,6 +1578,7 @@ impl WorkspaceStage {
         reactive: &mut ReactiveRuntime,
         host: &WidgetHost,
     ) -> bool {
+        self.finalize_lifecycle_immediate(window, reactive, host);
         let Some(tab_item) = self
             .pane_tab_headers(pane_id, host)
             .and_then(|tabs| tabs.into_iter().find(|t| &t.id == tab_id))
@@ -1709,7 +1863,7 @@ impl WorkspaceStage {
         env: &mut StageEnv<'_>,
         warm_cache: &mut WorkspaceWarmCache,
     ) -> bool {
-        let Some(new_pane_id) = self.drag_tab_out_to_split(
+        let Some(_new_pane_id) = self.drag_tab_out_to_split(
             source_pane,
             tab_id,
             &target.target_pane,
@@ -1727,25 +1881,6 @@ impl WorkspaceStage {
             self.drag_state.phase = PaneDragPhase::Idle;
             return true;
         }
-        let now_s = env.window.clock_s();
-        let split_anim = self.tree.parent_split_of(&new_pane_id).map(|p| {
-            let mut anim = SplitFlexAnim::new(
-                SplitFlexSpec {
-                    split_id: p.split_id,
-                    collapsed_side: p.side,
-                    orientation: p.orientation,
-                    full_side_grow: 0.5,
-                },
-                1.0,
-                0.0,
-                now_s,
-                false,
-            );
-            let init_t = anim.sample(now_s, false);
-            self.apply_split_flex_frame(anim.spec, init_t, env.window);
-            anim
-        });
-        self.drag_state.split_anim = split_anim.filter(|a| !a.is_finished());
         self.floating_drag.start_tab_fade_out(env.window);
         self.drag_state.phase = PaneDragPhase::SettlingTabSplit;
         true
@@ -1798,10 +1933,16 @@ impl WorkspaceStage {
         let reduce = window.reduce_motion();
 
         if let Some(mut anim) = self.drag_state.split_anim {
-            let prev_t = anim.current_t();
-            let t = anim.sample(now_s, reduce);
+            let dpr = window.scale().value().max(1.0);
+            let extent_phys = self
+                .split_containers
+                .get(&anim.spec.split_id)
+                .map_or(0.0, |n| {
+                    self.measure_slot_extent(n.container, anim.spec.orientation, window) * dpr
+                });
+            let (t, needs_apply) = anim.sample_with_extent(now_s, reduce, extent_phys);
             let finished = anim.is_finished();
-            if (t - prev_t).abs() > 1e-5 || finished {
+            if needs_apply || finished {
                 self.apply_split_flex_frame(anim.spec, t, window);
                 self.drag_state.pane_rects_dirty = true;
             }
@@ -2037,6 +2178,16 @@ impl WorkspaceStage {
         let _ = window.set_layout_style(nodes.sash, sash_layout);
     }
 
+    fn pane_min_size_or_zero(&self, pid: &PaneId) -> LogicalSize {
+        if let Some(p) = self.panes.get(pid) {
+            return p.min_size();
+        }
+        if let Some(c) = self.lifecycle.closing.get(pid) {
+            return c.runtime.as_ref().map_or(LogicalSize::ZERO, PaneRuntime::min_size);
+        }
+        LogicalSize::new(px(DEFAULT_PANE_MIN_WIDTH), px(DEFAULT_PANE_MIN_HEIGHT))
+    }
+
     fn restore_split_slot_styles(&self, split_id: SplitId, window: &mut Window) {
         let Some(nodes) = self.split_containers.get(&split_id) else {
             return;
@@ -2046,12 +2197,7 @@ impl WorkspaceStage {
         };
         let Some((orientation, head_min, tail_min)) = self.tree.split_children_min_sizes(
             split_id,
-            &|pid| {
-                self.panes.get(pid).map_or_else(
-                    || LogicalSize::new(px(DEFAULT_PANE_MIN_WIDTH), px(DEFAULT_PANE_MIN_HEIGHT)),
-                    PaneRuntime::min_size,
-                )
-            },
+            &|pid| self.pane_min_size_or_zero(pid),
             SASH_THICKNESS_PX,
         ) else {
             return;
@@ -2125,6 +2271,7 @@ impl WorkspaceStage {
             match ev {
                 StagePointerEvent::SashDown { split_id, position } => {
                     self.finalize_drag_immediate(window, reactive, host);
+                    self.finalize_lifecycle_immediate(window, reactive, host);
                     self.begin_sash_drag(split_id, position, window);
                 }
                 StagePointerEvent::PointerMove(pos) => {
@@ -2340,6 +2487,7 @@ impl WorkspaceStage {
         }
 
         self.tick_drag_animations(window, reactive, host);
+        self.tick_lifecycle_animations(window, reactive, host);
 
         self.flush_follow_hub(window, reactive, host);
     }
@@ -2367,6 +2515,13 @@ impl WorkspaceStage {
                     pane.chrome.set_morph_surface(&mut ui, true);
                 } else if hoisted_drag_pane.as_ref() == Some(&pid) {
                     pane.chrome.set_floating_drag_surface(&mut ui, true);
+                } else if matches!(
+                    self.lifecycle.entering.get(&pid),
+                    Some(EnteringPane {
+                        phase: EnteringPhaseState::FadingIn { .. }
+                    })
+                ) {
+                    pane.chrome.set_transition_surface(&mut ui, true);
                 }
                 pane.chrome.render_follow_badge(&mut ui);
                 pane.surface.refresh_presentation(&mut ui, &host.language);
@@ -2403,6 +2558,50 @@ impl WorkspaceStage {
             }
             self.handle_pane_outbox(&pid, outbox, window, reactive, host);
         }
+        let closing_ids: Vec<PaneId> = self.lifecycle.closing.keys().cloned().collect();
+        for pid in closing_ids {
+            if let Some(closing) = self.lifecycle.closing.get_mut(&pid)
+                && let Some(pane) = closing.runtime.as_mut()
+            {
+                let theme = host.current_theme(reactive);
+                let mut ui = UiContext::new(window, Arc::clone(&theme));
+                pane.chrome.refresh_theme(&mut ui);
+                pane.chrome.set_transition_surface(&mut ui, true);
+                pane.chrome.render_follow_badge(&mut ui);
+                pane.surface.refresh_presentation(&mut ui, &host.language);
+                let mut outbox = WidgetOutbox::default();
+                if let Some(widget) = pane.widget.as_mut() {
+                    if let Some(tabs) = widget.tab_headers(host) {
+                        pane.chrome.render_tab_strip(&mut ui, &tabs);
+                    } else {
+                        let desc = widget.descriptor();
+                        pane.chrome.render_title_header(
+                            &mut ui,
+                            desc.icon,
+                            host.language.text(desc.display_name_key),
+                        );
+                    }
+                    let mut ctx = WidgetContext {
+                        ui,
+                        reactive,
+                        host,
+                        scope: pane.scope,
+                        pane_id: pane.id.clone(),
+                        instance_id: pane.instance_id,
+                        surface: &mut pane.surface,
+                        outbox: &mut outbox,
+                    };
+                    widget.on_theme_or_locale(&mut ctx);
+                } else {
+                    pane.chrome.render_title_header(
+                        &mut ui,
+                        IconName::Terminal,
+                        host.language.text("widget.empty.title"),
+                    );
+                    pane.chrome.render_empty_body(&mut ui, &host.language);
+                }
+            }
+        }
         if self.gallery.phase().is_active() {
             self.gallery_needs_refresh = true;
         }
@@ -2413,6 +2612,18 @@ impl WorkspaceStage {
             self.floating_drag.refresh_theme(&mut ui);
         }
         self.rebuild_split_dom(window, reactive, host);
+        let lifecycle_specs: Vec<(SplitId, SplitFlexSpec, f32)> = self
+            .lifecycle
+            .split_anims
+            .iter()
+            .map(|(&sid, s)| (sid, s.anim.spec, s.anim.current_t()))
+            .collect();
+        for (sid, spec, t) in lifecycle_specs {
+            self.apply_split_flex_frame(spec, t, window);
+            if let Some(entry) = self.lifecycle.split_anims.get_mut(&sid) {
+                entry.anim.mark_applied(t);
+            }
+        }
         if let Some(anim) = self.drag_state.split_anim {
             self.apply_split_flex_frame(anim.spec, anim.current_t(), window);
         } else if self.drag_state.phase == PaneDragPhase::DraggingPane
@@ -2443,6 +2654,7 @@ impl WorkspaceStage {
         warm_cache: &mut WorkspaceWarmCache,
     ) -> WorkspaceLayout {
         self.finalize_drag_immediate(window, reactive, host);
+        self.finalize_lifecycle_immediate(window, reactive, host);
         self.cancel_gallery_immediate(window, reactive, host);
         let snapshot = self.snapshot_layout();
         self.close_follow_popover(window);
@@ -2743,7 +2955,7 @@ impl WorkspaceStage {
         reactive: &mut ReactiveRuntime,
         host: &WidgetHost,
     ) {
-        let can_close = self.tree.is_split();
+        let can_close = self.panes.len() > 1;
         let theme = host.current_theme(reactive);
         let mut ui = UiContext::new(window, theme);
         for pane in self.panes.values_mut() {
@@ -2795,6 +3007,11 @@ impl WorkspaceStage {
                 let _ = window.reparent(pane.chrome.container, self.hidden_park);
             }
         }
+        for closing in self.lifecycle.closing.values() {
+            if let Some(pane) = &closing.runtime {
+                let _ = window.reparent(pane.chrome.container, self.hidden_park);
+            }
+        }
         let theme = host.current_theme(reactive);
         {
             let mut ui = UiContext::new(window, Arc::clone(&theme));
@@ -2816,15 +3033,127 @@ impl WorkspaceStage {
             return;
         }
 
-        let pane_mins: AHashMap<PaneId, LogicalSize> = self
+        let mut pane_mins: AHashMap<PaneId, LogicalSize> = self
             .panes
             .iter()
             .map(|(id, p)| (id.clone(), p.min_size()))
             .collect();
+        for (id, closing) in &self.lifecycle.closing {
+            let sz = closing
+                .runtime
+                .as_ref()
+                .map_or(LogicalSize::ZERO, PaneRuntime::min_size);
+            pane_mins.insert(id.clone(), sz);
+        }
         let root_clone = self.tree.root().clone();
         let mut ui = UiContext::new(window, theme);
         self.mount_split_node(&mut ui, self.layout_root, &root_clone, &pane_mins);
         ui.window.mark_scene_dirty();
+    }
+
+    fn mount_split_container(
+        ctx: &mut UiContext<'_>,
+        parent: NodeId,
+        split_id: SplitId,
+        orientation: SplitOrientation,
+        ratio: SplitRatio,
+        min_sizes: (LogicalSize, LogicalSize),
+        pointer_events: PointerEventQueue,
+    ) -> SplitContainerNodes {
+        let (head_min, tail_min) = min_sizes;
+        let r = ratio.get();
+        let container_layout = match orientation {
+            SplitOrientation::Horizontal => LayoutStyle::default()
+                .row()
+                .fill()
+                .min_size(px(0.0), px(0.0))
+                .overflow_hidden(),
+            SplitOrientation::Vertical => LayoutStyle::default()
+                .column()
+                .fill()
+                .min_size(px(0.0), px(0.0))
+                .overflow_hidden(),
+        };
+        let container = ctx.mount_box(parent, container_layout, VisualStyle::default());
+
+        let (head_layout, sash_layout, tail_layout, cursor) = match orientation {
+            SplitOrientation::Horizontal => (
+                LayoutStyle::default()
+                    .column()
+                    .height_percent(1.0)
+                    .flex_grow(r)
+                    .flex_basis(px(0.0))
+                    .min_size(head_min.width, head_min.height),
+                LayoutStyle::default()
+                    .width(px(SASH_THICKNESS_PX))
+                    .height_percent(1.0)
+                    .flex_shrink(0.0),
+                LayoutStyle::default()
+                    .column()
+                    .height_percent(1.0)
+                    .flex_grow(1.0 - r)
+                    .flex_basis(px(0.0))
+                    .min_size(tail_min.width, tail_min.height),
+                Cursor::ResizeEw,
+            ),
+            SplitOrientation::Vertical => (
+                LayoutStyle::default()
+                    .column()
+                    .width_percent(1.0)
+                    .flex_grow(r)
+                    .flex_basis(px(0.0))
+                    .min_size(head_min.width, head_min.height),
+                LayoutStyle::default()
+                    .width_percent(1.0)
+                    .height(px(SASH_THICKNESS_PX))
+                    .flex_shrink(0.0),
+                LayoutStyle::default()
+                    .column()
+                    .width_percent(1.0)
+                    .flex_grow(1.0 - r)
+                    .flex_basis(px(0.0))
+                    .min_size(tail_min.width, tail_min.height),
+                Cursor::ResizeNs,
+            ),
+        };
+
+        let head_slot = ctx.mount_box(container, head_layout, VisualStyle::default());
+        let accent = ctx.theme.palette.accent;
+        let sash = ctx.mount_box(
+            container,
+            sash_layout,
+            VisualStyle::default().with_radius(ctx.theme.radius.panel),
+        );
+        ctx.set_cursor(sash, cursor);
+        ctx.window.set_state_style(
+            sash,
+            NodeStateStyle::default()
+                .with_rest(StateStyleTarget::default().with_fill(accent.with_opacity(0.0)))
+                .with_hover(
+                    StateStyleTarget::default()
+                        .with_fill(accent.with_opacity(SASH_HOVER_OPACITY)),
+                )
+                .with_pressed(StateStyleTarget::default().with_fill(accent))
+                .with_durations(
+                    ctx.theme.motion.hover_duration_s,
+                    ctx.theme.motion.press_duration_s,
+                ),
+        );
+        ctx.set_a11y(
+            sash,
+            accesskit::Role::Splitter,
+            SmolStr::new_static("pane splitter"),
+            None,
+        );
+        wire_sash_pointer_down(ctx.window, sash, split_id, pointer_events);
+        let tail_slot = ctx.mount_box(container, tail_layout, VisualStyle::default());
+
+        SplitContainerNodes {
+            container,
+            head_slot,
+            sash,
+            tail_slot,
+        }
     }
 
     fn mount_split_node(
@@ -2840,7 +3169,20 @@ impl WorkspaceStage {
                     self.gallery.mount_placeholder_well(ctx, parent);
                 } else if self.drag_state.hoisted_pane.as_ref() == Some(pane_id) {
                     self.drag_state.hoisted_target_slot = Some(parent);
+                } else if matches!(
+                    self.lifecycle.entering.get(pane_id),
+                    Some(EnteringPane {
+                        phase: EnteringPhaseState::WaitingForSpace { .. }
+                    })
+                ) {
+                    if let Some(pane) = self.panes.get(pane_id) {
+                        let _ = ctx.window.reparent(pane.chrome.container, self.hidden_park);
+                    }
                 } else if let Some(pane) = self.panes.get(pane_id) {
+                    let _ = ctx.window.reparent(pane.chrome.container, parent);
+                } else if let Some(closing) = self.lifecycle.closing.get(pane_id)
+                    && let Some(pane) = &closing.runtime
+                {
                     let _ = ctx.window.reparent(pane.chrome.container, parent);
                 }
             }
@@ -2858,106 +3200,645 @@ impl WorkspaceStage {
                 };
                 let head_min = head.min_size(&min_lookup, SASH_THICKNESS_PX);
                 let tail_min = tail.min_size(&min_lookup, SASH_THICKNESS_PX);
-                let r = ratio.get();
-
-                let container_layout = match orientation {
-                    SplitOrientation::Horizontal => LayoutStyle::default()
-                        .row()
-                        .fill()
-                        .min_size(px(0.0), px(0.0)),
-                    SplitOrientation::Vertical => LayoutStyle::default()
-                        .column()
-                        .fill()
-                        .min_size(px(0.0), px(0.0)),
-                };
-                let container = ctx.mount_box(parent, container_layout, VisualStyle::default());
-
-                let (head_layout, sash_layout, tail_layout, cursor) = match orientation {
-                    SplitOrientation::Horizontal => (
-                        LayoutStyle::default()
-                            .column()
-                            .height_percent(1.0)
-                            .flex_grow(r)
-                            .flex_basis(px(0.0))
-                            .min_size(head_min.width, head_min.height),
-                        LayoutStyle::default()
-                            .width(px(SASH_THICKNESS_PX))
-                            .height_percent(1.0)
-                            .flex_shrink(0.0),
-                        LayoutStyle::default()
-                            .column()
-                            .height_percent(1.0)
-                            .flex_grow(1.0 - r)
-                            .flex_basis(px(0.0))
-                            .min_size(tail_min.width, tail_min.height),
-                        Cursor::ResizeEw,
-                    ),
-                    SplitOrientation::Vertical => (
-                        LayoutStyle::default()
-                            .column()
-                            .width_percent(1.0)
-                            .flex_grow(r)
-                            .flex_basis(px(0.0))
-                            .min_size(head_min.width, head_min.height),
-                        LayoutStyle::default()
-                            .width_percent(1.0)
-                            .height(px(SASH_THICKNESS_PX))
-                            .flex_shrink(0.0),
-                        LayoutStyle::default()
-                            .column()
-                            .width_percent(1.0)
-                            .flex_grow(1.0 - r)
-                            .flex_basis(px(0.0))
-                            .min_size(tail_min.width, tail_min.height),
-                        Cursor::ResizeNs,
-                    ),
-                };
-
-                let head_slot = ctx.mount_box(container, head_layout, VisualStyle::default());
-                let accent = ctx.theme.palette.accent;
-                let sash = ctx.mount_box(
-                    container,
-                    sash_layout,
-                    VisualStyle::default().with_radius(ctx.theme.radius.panel),
-                );
-                ctx.set_cursor(sash, cursor);
-                ctx.window.set_state_style(
-                    sash,
-                    NodeStateStyle::default()
-                        .with_rest(StateStyleTarget::default().with_fill(accent.with_opacity(0.0)))
-                        .with_hover(
-                            StateStyleTarget::default()
-                                .with_fill(accent.with_opacity(SASH_HOVER_OPACITY)),
-                        )
-                        .with_pressed(StateStyleTarget::default().with_fill(accent))
-                        .with_durations(
-                            ctx.theme.motion.hover_duration_s,
-                            ctx.theme.motion.press_duration_s,
-                        ),
-                );
-                ctx.set_a11y(
-                    sash,
-                    accesskit::Role::Splitter,
-                    SmolStr::new_static("pane splitter"),
-                    None,
-                );
-                wire_sash_pointer_down(ctx.window, sash, *id, Rc::clone(&self.pointer_events));
-                let tail_slot = ctx.mount_box(container, tail_layout, VisualStyle::default());
-
-                self.split_containers.insert(
+                let nodes = Self::mount_split_container(
+                    ctx,
+                    parent,
                     *id,
-                    SplitContainerNodes {
-                        container,
-                        head_slot,
-                        sash,
-                        tail_slot,
-                    },
+                    *orientation,
+                    *ratio,
+                    (head_min, tail_min),
+                    Rc::clone(&self.pointer_events),
                 );
-
+                let head_slot = nodes.head_slot;
+                let tail_slot = nodes.tail_slot;
+                self.split_containers.insert(*id, nodes);
                 self.mount_split_node(ctx, head_slot, head, pane_mins);
                 self.mount_split_node(ctx, tail_slot, tail, pane_mins);
             }
         }
+    }
+
+    fn split_slot_for_pane(&self, pane_id: &PaneId) -> Option<NodeId> {
+        if let Some(parent_info) = self.tree.parent_split_of(pane_id) {
+            let nodes = self.split_containers.get(&parent_info.split_id)?;
+            return Some(match parent_info.side {
+                SplitSide::Head => nodes.head_slot,
+                SplitSide::Tail => nodes.tail_slot,
+            });
+        }
+        matches!(self.tree.root(), SplitNode::Leaf { pane_id: root_id } if root_id == pane_id)
+            .then_some(self.layout_root)
+    }
+
+    fn measure_slot_extent(
+        &self,
+        slot: NodeId,
+        orientation: SplitOrientation,
+        window: &Window,
+    ) -> f32 {
+        let pick = |sz: LogicalSize| match orientation {
+            SplitOrientation::Horizontal => sz.width.value(),
+            SplitOrientation::Vertical => sz.height.value(),
+        };
+        window
+            .node_geometry(slot)
+            .map(|g| pick(g.world_rect.size))
+            .filter(|&v| v > 1.0)
+            .or_else(|| {
+                window
+                    .node_geometry(self.layout_root)
+                    .map(|g| pick(g.world_rect.size))
+                    .filter(|&v| v > 1.0)
+            })
+            .unwrap_or_else(|| pick(window.viewport()).max(1.0))
+    }
+
+    fn complete_new_pane_split(
+        &mut self,
+        target: &PaneId,
+        orientation: SplitOrientation,
+        placement: SplitPlacement,
+        new_spec: PaneSpec,
+        env: &mut StageEnv<'_>,
+        warm_cache: &mut WorkspaceWarmCache,
+    ) -> Option<PaneId> {
+        if !self.panes.contains_key(target) {
+            return None;
+        }
+        let new_id = new_spec.id.clone();
+        let was_maximized = self.maximized.is_some();
+        if was_maximized {
+            self.finalize_lifecycle_immediate(env.window, env.reactive, env.host);
+            self.maximized = None;
+            let theme = env.host.current_theme(env.reactive);
+            let mut ui = UiContext::new(env.window, theme);
+            for pane in self.panes.values_mut() {
+                pane.chrome.set_maximized(&mut ui, false);
+            }
+            self.tree
+                .split_pane(target, orientation, placement, new_id.clone())?;
+            self.mount_pane_spec(env, new_spec, warm_cache, true);
+            self.sync_close_buttons(env.window, env.reactive, env.host);
+            self.rebuild_split_dom(env.window, env.reactive, env.host);
+            self.document_dirty = true;
+            return Some(new_id);
+        }
+
+        let parent_slot = self.split_slot_for_pane(target)?;
+        let extent_logical = self.measure_slot_extent(parent_slot, orientation, env.window);
+        let new_split_id = self
+            .tree
+            .split_pane(target, orientation, placement, new_id.clone())?;
+        self.mount_pane_spec(env, new_spec, warm_cache, true);
+        self.sync_close_buttons(env.window, env.reactive, env.host);
+
+        let animate = !env.window.reduce_motion();
+        self.splice_new_split_dom_into(
+            parent_slot,
+            target,
+            &new_id,
+            new_split_id,
+            orientation,
+            placement,
+            !animate,
+            env.window,
+            env.reactive,
+            env.host,
+        );
+
+        if animate {
+            let new_side = match placement {
+                SplitPlacement::Before => SplitSide::Head,
+                SplitPlacement::After => SplitSide::Tail,
+            };
+            let now_s = env.window.clock_s();
+            let dpr = env.window.scale().value().max(1.0);
+            let mut anim = SplitFlexAnim::new(
+                SplitFlexSpec {
+                    split_id: new_split_id,
+                    collapsed_side: new_side,
+                    orientation,
+                    full_side_grow: 0.5,
+                },
+                1.0,
+                0.0,
+                now_s,
+                false,
+            );
+            let (init_t, _) = anim.sample_with_extent(now_s, false, extent_logical * dpr);
+            self.apply_split_flex_frame(anim.spec, init_t, env.window);
+            self.lifecycle.split_anims.insert(
+                new_split_id,
+                LifecycleSplitAnim {
+                    anim,
+                    kind: SplitAnimKind::Expanding,
+                    container_extent_logical: extent_logical,
+                },
+            );
+            self.lifecycle.entering.insert(
+                new_id.clone(),
+                EnteringPane {
+                    phase: EnteringPhaseState::WaitingForSpace {
+                        split_id: new_split_id,
+                    },
+                },
+            );
+        } else {
+            let ancestors = self.tree.ancestor_splits_of_split(new_split_id);
+            self.sync_ancestor_split_min_sizes(&ancestors, env.window);
+        }
+
+        self.document_dirty = true;
+        Some(new_id)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn splice_new_split_dom_into(
+        &mut self,
+        parent_slot: NodeId,
+        target_pane: &PaneId,
+        new_pane: &PaneId,
+        new_split_id: SplitId,
+        orientation: SplitOrientation,
+        placement: SplitPlacement,
+        mount_new_immediately: bool,
+        window: &mut Window,
+        reactive: &mut ReactiveRuntime,
+        host: &WidgetHost,
+    ) {
+        let target_min = self.pane_min_size_or_zero(target_pane);
+        let new_min = self.pane_min_size_or_zero(new_pane);
+        let (head_min, tail_min) = match placement {
+            SplitPlacement::Before => (new_min, target_min),
+            SplitPlacement::After => (target_min, new_min),
+        };
+        let theme = host.current_theme(reactive);
+        let nodes = {
+            let mut ui = UiContext::new(window, theme);
+            Self::mount_split_container(
+                &mut ui,
+                parent_slot,
+                new_split_id,
+                orientation,
+                SplitRatio::HALF,
+                (head_min, tail_min),
+                Rc::clone(&self.pointer_events),
+            )
+        };
+        let (existing_slot, new_slot) = match placement {
+            SplitPlacement::Before => (nodes.tail_slot, nodes.head_slot),
+            SplitPlacement::After => (nodes.head_slot, nodes.tail_slot),
+        };
+        let target_parked = matches!(
+            self.lifecycle.entering.get(target_pane),
+            Some(EnteringPane {
+                phase: EnteringPhaseState::WaitingForSpace { .. }
+            })
+        );
+        if !target_parked && let Some(pane) = self.panes.get(target_pane) {
+            let _ = window.reparent(pane.chrome.container, existing_slot);
+        }
+        if mount_new_immediately && let Some(pane) = self.panes.get(new_pane) {
+            let _ = window.reparent(pane.chrome.container, new_slot);
+        }
+        self.split_containers.insert(new_split_id, nodes);
+    }
+
+    fn splice_collapse_split_dom(
+        &mut self,
+        split_id: SplitId,
+        collapsed_side: SplitSide,
+        window: &mut Window,
+        reactive: &mut ReactiveRuntime,
+        host: &WidgetHost,
+    ) {
+        let dead_nested = self
+            .tree
+            .collect_split_ids_in_side(split_id, collapsed_side);
+        let ancestors = self.tree.ancestor_splits_of_split(split_id);
+        for nested_id in dead_nested {
+            self.split_containers.remove(&nested_id);
+            self.lifecycle.split_anims.remove(&nested_id);
+        }
+        if let Some(nodes) = self.split_containers.remove(&split_id) {
+            let parent_slot = window.parent(nodes.container);
+            let surviving_slot = match collapsed_side {
+                SplitSide::Head => nodes.tail_slot,
+                SplitSide::Tail => nodes.head_slot,
+            };
+            let survivors = window.children(surviving_slot);
+            if let Some(ps) = parent_slot {
+                for child in survivors {
+                    let _ = window.reparent(child, ps);
+                }
+            }
+            window.remove_node(nodes.container);
+        }
+        if let Some(removed_leaves) = self.tree.collapse_split_side(split_id, collapsed_side) {
+            for dead_id in removed_leaves {
+                if let Some(mut closing) = self.lifecycle.closing.remove(&dead_id)
+                    && let Some(mut runtime) = closing.runtime.take()
+                {
+                    unmount_pane_runtime(&mut runtime, window, reactive, host);
+                }
+            }
+        }
+        self.sync_ancestor_split_min_sizes(&ancestors, window);
+    }
+
+    fn sync_ancestor_split_min_sizes(&self, ancestors: &[SplitId], window: &mut Window) {
+        for &anc_id in ancestors {
+            if self.lifecycle.split_anims.contains_key(&anc_id)
+                || self
+                    .drag_state
+                    .split_anim
+                    .is_some_and(|a| a.spec.split_id == anc_id)
+            {
+                continue;
+            }
+            let Some(nodes) = self.split_containers.get(&anc_id) else {
+                continue;
+            };
+            let Some((_, head_min, tail_min)) = self.tree.split_children_min_sizes(
+                anc_id,
+                &|pid| self.pane_min_size_or_zero(pid),
+                SASH_THICKNESS_PX,
+            ) else {
+                continue;
+            };
+            if let Some(mut ls) = window.layout_style(nodes.head_slot) {
+                ls = ls.min_size(head_min.width, head_min.height);
+                let _ = window.set_layout_style(nodes.head_slot, ls);
+            }
+            if let Some(mut ls) = window.layout_style(nodes.tail_slot) {
+                ls = ls.min_size(tail_min.width, tail_min.height);
+                let _ = window.set_layout_style(nodes.tail_slot, ls);
+            }
+        }
+    }
+
+    fn reveal_entering_pane(
+        &mut self,
+        pane_id: &PaneId,
+        window: &mut Window,
+        reactive: &mut ReactiveRuntime,
+        host: &WidgetHost,
+    ) {
+        let Some(slot) = self.split_slot_for_pane(pane_id) else {
+            return;
+        };
+        let Some(pane_container) = self.panes.get(pane_id).map(|p| p.chrome.container) else {
+            return;
+        };
+        let _ = window.reparent(pane_container, slot);
+        if window.reduce_motion() {
+            clear_pane_transition_motion(window, pane_container);
+            self.lifecycle.entering.remove(pane_id);
+            return;
+        }
+        let theme = host.current_theme(reactive);
+        {
+            let mut ui = UiContext::new(window, theme);
+            if let Some(pane) = self.panes.get(pane_id) {
+                pane.chrome.set_transition_surface(&mut ui, true);
+            }
+        }
+        let handles = start_pane_enter_motion(window, pane_container);
+        self.lifecycle.entering.insert(
+            pane_id.clone(),
+            EnteringPane {
+                phase: EnteringPhaseState::FadingIn { handles },
+            },
+        );
+    }
+
+    fn tick_lifecycle_animations(
+        &mut self,
+        window: &mut Window,
+        reactive: &mut ReactiveRuntime,
+        host: &WidgetHost,
+    ) {
+        if !self.lifecycle.is_active() {
+            return;
+        }
+        let now_s = window.clock_s();
+        let reduce = window.reduce_motion();
+        let dpr = window.scale().value().max(1.0);
+
+        let split_ids: Vec<SplitId> = self.lifecycle.split_anims.keys().copied().collect();
+        let mut finished_expanding: Vec<SplitId> = Vec::new();
+        let mut finished_collapsing: Vec<(SplitId, SplitSide)> = Vec::new();
+        for sid in split_ids {
+            let Some(mut entry) = self.lifecycle.split_anims.remove(&sid) else {
+                continue;
+            };
+            let live_extent = self
+                .split_containers
+                .get(&sid)
+                .map_or(entry.container_extent_logical, |n| {
+                    self.measure_slot_extent(n.container, entry.anim.spec.orientation, window)
+                });
+            entry.container_extent_logical = live_extent;
+            let (t, needs_apply) = entry
+                .anim
+                .sample_with_extent(now_s, reduce, live_extent * dpr);
+            let done = entry.anim.is_finished();
+            if needs_apply {
+                self.apply_split_flex_frame(entry.anim.spec, t, window);
+            }
+            if done {
+                match entry.kind {
+                    SplitAnimKind::Expanding => finished_expanding.push(sid),
+                    SplitAnimKind::Collapsing => {
+                        finished_collapsing.push((sid, entry.anim.spec.collapsed_side));
+                    }
+                }
+            } else {
+                self.lifecycle.split_anims.insert(sid, entry);
+            }
+        }
+
+        for sid in finished_expanding {
+            self.restore_split_slot_styles(sid, window);
+            let ancestors = self.tree.ancestor_splits_of_split(sid);
+            self.sync_ancestor_split_min_sizes(&ancestors, window);
+        }
+
+        let mut need_reconcile = false;
+        for (sid, collapsed_side) in finished_collapsing {
+            self.splice_collapse_split_dom(sid, collapsed_side, window, reactive, host);
+            need_reconcile = true;
+        }
+
+        let to_reveal: Vec<PaneId> = self
+            .lifecycle
+            .entering
+            .iter()
+            .filter_map(|(pid, e)| {
+                let EnteringPhaseState::WaitingForSpace { split_id } = e.phase else {
+                    return None;
+                };
+                let ready = match self.lifecycle.split_anims.get(&split_id) {
+                    Some(entry) if entry.kind == SplitAnimKind::Expanding => {
+                        entry.anim.current_t() <= SPLIT_ENTER_REVEAL_THRESHOLD_T
+                    }
+                    Some(entry) if entry.kind == SplitAnimKind::Collapsing => {
+                        entry.anim.current_t() >= 1.0 - SPLIT_ENTER_REVEAL_THRESHOLD_T
+                    }
+                    _ => self.tree.parent_split_of(pid).is_none_or(|p| {
+                        p.split_id != split_id
+                            || p.sibling_leaf.as_ref().is_none_or(|sib| {
+                                !matches!(
+                                    self.lifecycle.closing.get(sib),
+                                    Some(ClosingPane {
+                                        phase: ClosingPhaseState::FadingOut { .. },
+                                        ..
+                                    })
+                                )
+                            })
+                    }),
+                };
+                ready.then(|| pid.clone())
+            })
+            .collect();
+        for pid in to_reveal {
+            self.reveal_entering_pane(&pid, window, reactive, host);
+        }
+
+        let finished_entering: Vec<PaneId> = self
+            .lifecycle
+            .entering
+            .iter()
+            .filter_map(|(pid, e)| {
+                let EnteringPhaseState::FadingIn { handles } = e.phase else {
+                    return None;
+                };
+                (reduce || handles_finished(window, handles)).then(|| pid.clone())
+            })
+            .collect();
+        if !finished_entering.is_empty() {
+            let theme = host.current_theme(reactive);
+            for pid in finished_entering {
+                self.lifecycle.entering.remove(&pid);
+                if let Some(pane) = self.panes.get(&pid) {
+                    clear_pane_transition_motion(window, pane.chrome.container);
+                    let mut ui = UiContext::new(window, Arc::clone(&theme));
+                    pane.chrome.set_transition_surface(&mut ui, false);
+                }
+            }
+        }
+
+        let finished_fading_out: Vec<PaneId> = self
+            .lifecycle
+            .closing
+            .iter()
+            .filter_map(|(pid, c)| {
+                let ClosingPhaseState::FadingOut { handles } = c.phase else {
+                    return None;
+                };
+                (reduce || handles_finished(window, handles)).then(|| pid.clone())
+            })
+            .collect();
+        for pid in finished_fading_out {
+            if let Some(closing) = self.lifecycle.closing.get_mut(&pid) {
+                if let Some(mut runtime) = closing.runtime.take() {
+                    unmount_pane_runtime(&mut runtime, window, reactive, host);
+                }
+                closing.phase = ClosingPhaseState::FadedOut;
+                need_reconcile = true;
+            }
+        }
+
+        if need_reconcile {
+            self.reconcile_ready_collapses(window, reactive, host);
+        }
+    }
+
+    fn reconcile_ready_collapses(
+        &mut self,
+        window: &mut Window,
+        reactive: &mut ReactiveRuntime,
+        host: &WidgetHost,
+    ) {
+        let now_s = window.clock_s();
+        let reduce = window.reduce_motion();
+        let dpr = window.scale().value().max(1.0);
+        loop {
+            let ready = find_ready_collapses(
+                &self.tree,
+                &|id| self.panes.contains_key(id),
+                &|id| {
+                    matches!(
+                        self.lifecycle.closing.get(id),
+                        Some(ClosingPane {
+                            phase: ClosingPhaseState::FadingOut { .. },
+                            ..
+                        })
+                    )
+                },
+                &|sid, side| {
+                    self.lifecycle.split_anims.get(&sid).is_some_and(|s| {
+                        s.kind == SplitAnimKind::Collapsing && s.anim.spec.collapsed_side == side
+                    })
+                },
+            );
+            if ready.is_empty() {
+                break;
+            }
+            let mut collapsed_immediately = false;
+            for item in ready {
+                let dead_nested = self
+                    .tree
+                    .collect_split_ids_in_side(item.split_id, item.collapsed_side);
+                for nested_id in dead_nested {
+                    self.lifecycle.split_anims.remove(&nested_id);
+                }
+                if let Some(existing) = self.lifecycle.split_anims.get_mut(&item.split_id)
+                    && existing.anim.spec.collapsed_side == item.collapsed_side
+                {
+                    existing.anim.retarget(1.0, now_s, reduce);
+                    existing.kind = SplitAnimKind::Collapsing;
+                    let ext_phys = existing.container_extent_logical * dpr;
+                    let (t, needs) = existing.anim.sample_with_extent(now_s, reduce, ext_phys);
+                    let spec = existing.anim.spec;
+                    let done = existing.anim.is_finished();
+                    if needs {
+                        self.apply_split_flex_frame(spec, t, window);
+                    }
+                    if done {
+                        self.lifecycle.split_anims.remove(&item.split_id);
+                        self.splice_collapse_split_dom(
+                            item.split_id,
+                            item.collapsed_side,
+                            window,
+                            reactive,
+                            host,
+                        );
+                        collapsed_immediately = true;
+                    }
+                    continue;
+                }
+                let Some(nodes) = self.split_containers.get(&item.split_id) else {
+                    self.splice_collapse_split_dom(
+                        item.split_id,
+                        item.collapsed_side,
+                        window,
+                        reactive,
+                        host,
+                    );
+                    collapsed_immediately = true;
+                    continue;
+                };
+                let side_slot = match item.collapsed_side {
+                    SplitSide::Head => nodes.head_slot,
+                    SplitSide::Tail => nodes.tail_slot,
+                };
+                let container = nodes.container;
+                let current_side_grow = window
+                    .layout_style(side_slot)
+                    .map(|ls| {
+                        if ls.is_display_none() {
+                            0.0
+                        } else {
+                            ls.taffy.flex_grow
+                        }
+                    })
+                    .unwrap_or_else(|| {
+                        let r = self
+                            .tree
+                            .ratio(item.split_id)
+                            .map_or(0.5, SplitRatio::get);
+                        match item.collapsed_side {
+                            SplitSide::Head => r,
+                            SplitSide::Tail => 1.0 - r,
+                        }
+                    });
+                if reduce || current_side_grow <= 0.005 {
+                    self.lifecycle.split_anims.remove(&item.split_id);
+                    self.splice_collapse_split_dom(
+                        item.split_id,
+                        item.collapsed_side,
+                        window,
+                        reactive,
+                        host,
+                    );
+                    collapsed_immediately = true;
+                    continue;
+                }
+                let extent_logical = self.measure_slot_extent(container, item.orientation, window);
+                let mut anim = SplitFlexAnim::new(
+                    SplitFlexSpec {
+                        split_id: item.split_id,
+                        collapsed_side: item.collapsed_side,
+                        orientation: item.orientation,
+                        full_side_grow: current_side_grow.clamp(0.01, 0.99),
+                    },
+                    0.0,
+                    1.0,
+                    now_s,
+                    reduce,
+                );
+                let (init_t, needs) = anim.sample_with_extent(now_s, reduce, extent_logical * dpr);
+                if needs {
+                    self.apply_split_flex_frame(anim.spec, init_t, window);
+                }
+                if anim.is_finished() {
+                    self.splice_collapse_split_dom(
+                        item.split_id,
+                        item.collapsed_side,
+                        window,
+                        reactive,
+                        host,
+                    );
+                    collapsed_immediately = true;
+                } else {
+                    self.lifecycle.split_anims.insert(
+                        item.split_id,
+                        LifecycleSplitAnim {
+                            anim,
+                            kind: SplitAnimKind::Collapsing,
+                            container_extent_logical: extent_logical,
+                        },
+                    );
+                }
+            }
+            if !collapsed_immediately {
+                break;
+            }
+        }
+    }
+
+    fn finalize_lifecycle_immediate(
+        &mut self,
+        window: &mut Window,
+        reactive: &mut ReactiveRuntime,
+        host: &WidgetHost,
+    ) {
+        if !self.lifecycle.is_active() {
+            return;
+        }
+        let closing_entries: Vec<(PaneId, ClosingPane<PaneRuntime>)> =
+            self.lifecycle.closing.drain().collect();
+        for (_, mut closing) in closing_entries {
+            if let Some(mut runtime) = closing.runtime.take() {
+                unmount_pane_runtime(&mut runtime, window, reactive, host);
+            }
+        }
+        let entering_ids: Vec<PaneId> = self.lifecycle.entering.drain().map(|(id, _)| id).collect();
+        if !entering_ids.is_empty() {
+            let theme = host.current_theme(reactive);
+            for pid in entering_ids {
+                if let Some(pane) = self.panes.get(&pid) {
+                    clear_pane_transition_motion(window, pane.chrome.container);
+                    let mut ui = UiContext::new(window, Arc::clone(&theme));
+                    pane.chrome.set_transition_surface(&mut ui, false);
+                }
+            }
+        }
+        self.lifecycle.split_anims.clear();
+        let live_panes = &self.panes;
+        let _ = self.tree.prune_leaves(&|id| !live_panes.contains_key(id));
+        self.rebuild_split_dom(window, reactive, host);
     }
 }
 
@@ -3317,6 +4198,10 @@ impl WorkspaceManager {
 
     pub fn drag_state(&self, window: &Window) -> PaneDragStateSnapshot {
         self.active_stage.drag_state(window)
+    }
+
+    pub fn lifecycle_state(&self) -> PaneLifecycleSnapshot {
+        self.active_stage.lifecycle_state()
     }
 
     pub fn gallery_state(&self, registry: &WidgetRegistry) -> GalleryStateSnapshot {

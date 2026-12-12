@@ -2246,7 +2246,11 @@ fn shell_sash_drag_keeps_resize_cursor_across_leave_and_key_events() {
             .expect("split right button")
     };
     h.click_node(split_right_btn);
-    h.step_ms(16.0);
+    for _ in 0..40 {
+        if !h.step_ms(16.6) {
+            break;
+        }
+    }
 
     let split_down_btn = {
         let win = h.headless.window(h.win_id).expect("win");
@@ -2254,7 +2258,11 @@ fn shell_sash_drag_keeps_resize_cursor_across_leave_and_key_events() {
             .expect("split down button")
     };
     h.click_node(split_down_btn);
-    h.step_ms(16.0);
+    for _ in 0..40 {
+        if !h.step_ms(16.6) {
+            break;
+        }
+    }
 
     let splits = h.shell.manager().stage().tree().split_ids();
     assert_eq!(splits.len(), 2);
@@ -2644,4 +2652,60 @@ fn shell_pane_drag_overhangs_titlebar_statusbar_and_handles_global_escape_and_bl
     }
     assert_eq!(h.headless.window(h.win_id).expect("win").z_index(ws_slot), 0);
     assert!(!h.shell.manager().is_drag_visual_active());
+}
+
+#[test]
+fn shell_tick_frame_drives_pane_add_and_close_lifecycle_animations() {
+    let fixed: Timestamp = "2026-07-15T14:30:00Z".parse().expect("ts");
+    let mut h = TestHarness::build(false, None, fixed);
+    h.step_ms(16.0);
+
+    let first_pane = h.shell.manager().stage().pane_ids()[0].clone();
+    let (split_right_btn, _, _) = h
+        .shell
+        .manager()
+        .stage()
+        .pane_action_buttons(&first_pane)
+        .expect("action buttons");
+    h.click_node(split_right_btn);
+    let animating_after_split = h.step_ms(16.0);
+    assert!(animating_after_split);
+    assert_eq!(h.shell.manager().stage().pane_count(), 2);
+
+    let mut settled_split = false;
+    for _ in 0..40 {
+        if !h.step_ms(16.6) {
+            settled_split = true;
+            break;
+        }
+    }
+    assert!(settled_split);
+    assert!(!h.shell.manager().lifecycle_state().is_animating);
+
+    let panes = h.shell.manager().stage().pane_ids();
+    assert_eq!(panes.len(), 2);
+    let second_pane = panes[1].clone();
+    let (_, _, close_btn) = h
+        .shell
+        .manager()
+        .stage()
+        .pane_action_buttons(&second_pane)
+        .expect("close btn");
+    h.click_node(close_btn);
+    let animating_after_close = h.step_ms(16.0);
+    assert!(animating_after_close);
+    assert_eq!(h.shell.manager().stage().pane_count(), 1);
+    assert_eq!(h.shell.manager().stage().pane_ids(), vec![first_pane.clone()]);
+
+    let mut settled_close = false;
+    for _ in 0..40 {
+        if !h.step_ms(16.6) {
+            settled_close = true;
+            break;
+        }
+    }
+    assert!(settled_close);
+    assert!(!h.shell.manager().lifecycle_state().is_animating);
+    assert_eq!(h.shell.manager().stage().pane_count(), 1);
+    assert_eq!(h.shell.manager().stage().pane_ids(), vec![first_pane]);
 }
