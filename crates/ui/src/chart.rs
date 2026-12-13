@@ -29,18 +29,28 @@ macro_rules! with_glow {
     };
 }
 
+#[repr(u8)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum BarStyle {
+    #[default]
+    Solid,
+    Hollow,
+    Ohlc,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct BarInstance {
+    pub style: BarStyle,
     pub x_center: f32,
     pub body_width: f32,
-    pub body_top: f32,
-    pub body_bottom: f32,
+    pub open_y: f32,
+    pub close_y: f32,
     pub wick_width: f32,
     pub wick_top: f32,
     pub wick_bottom: f32,
+    pub stroke_width: f32,
     pub body_color: Color,
     pub wick_color: Color,
-    pub corner_radius: f32,
     pub glow: Option<(f32, f32)>,
 }
 
@@ -49,26 +59,87 @@ impl BarInstance {
     pub fn candle(xc: f32, bw: f32, oy: f32, cy: f32, hy: f32, ly: f32, color: Color) -> Self {
         let (hy, ly) = (fin(hy), fin(ly));
         Self {
+            style: BarStyle::Solid,
+            x_center: fin(xc),
+            body_width: fin(bw).max(1.0),
+            open_y: fin(oy),
+            close_y: fin(cy),
             wick_width: 1.0,
             wick_top: hy.min(ly),
             wick_bottom: hy.max(ly),
+            stroke_width: 1.0,
+            body_color: color,
             wick_color: color,
-            ..Self::volume_bar(xc, bw, oy, cy, color)
+            glow: None,
+        }
+    }
+    pub fn hollow_candle(
+        xc: f32,
+        bw: f32,
+        oy: f32,
+        cy: f32,
+        hy: f32,
+        ly: f32,
+        stroke_width: f32,
+        color: Color,
+    ) -> Self {
+        let (hy, ly) = (fin(hy), fin(ly));
+        Self {
+            style: BarStyle::Hollow,
+            x_center: fin(xc),
+            body_width: fin(bw).max(1.0),
+            open_y: fin(oy),
+            close_y: fin(cy),
+            wick_width: 1.0,
+            wick_top: hy.min(ly),
+            wick_bottom: hy.max(ly),
+            stroke_width: fin(stroke_width).max(1.0),
+            body_color: color,
+            wick_color: color,
+            glow: None,
+        }
+    }
+    pub fn ohlc_bar(
+        xc: f32,
+        bw: f32,
+        oy: f32,
+        cy: f32,
+        hy: f32,
+        ly: f32,
+        stroke_width: f32,
+        color: Color,
+    ) -> Self {
+        let (hy, ly) = (fin(hy), fin(ly));
+        let sw = fin(stroke_width).max(1.0);
+        Self {
+            style: BarStyle::Ohlc,
+            x_center: fin(xc),
+            body_width: fin(bw).max(1.0),
+            open_y: fin(oy),
+            close_y: fin(cy),
+            wick_width: sw,
+            wick_top: hy.min(ly),
+            wick_bottom: hy.max(ly),
+            stroke_width: sw,
+            body_color: color,
+            wick_color: color,
+            glow: None,
         }
     }
     pub fn volume_bar(xc: f32, w: f32, top_y: f32, base_y: f32, color: Color) -> Self {
         let (ty, by) = (fin(top_y), fin(base_y));
         Self {
+            style: BarStyle::Solid,
             x_center: fin(xc),
             body_width: fin(w).max(1.0),
-            body_top: ty.min(by),
-            body_bottom: ty.max(by),
+            open_y: ty.min(by),
+            close_y: ty.max(by),
             wick_width: 0.0,
             wick_top: 0.0,
             wick_bottom: 0.0,
+            stroke_width: 1.0,
             body_color: color,
             wick_color: Color::TRANSPARENT,
-            corner_radius: 0.0,
             glow: None,
         }
     }
@@ -170,12 +241,62 @@ impl ColoredMesh {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum ActiveBarGlowShape {
+    SolidCandle {
+        x_center: f32,
+        body_width: f32,
+        open_y: f32,
+        close_y: f32,
+        wick_width: f32,
+        wick_top: f32,
+        wick_bottom: f32,
+    },
+    HollowCandle {
+        x_center: f32,
+        body_width: f32,
+        open_y: f32,
+        close_y: f32,
+        wick_width: f32,
+        wick_top: f32,
+        wick_bottom: f32,
+        stroke_width: f32,
+    },
+    OhlcBar {
+        x_center: f32,
+        body_width: f32,
+        open_y: f32,
+        close_y: f32,
+        wick_top: f32,
+        wick_bottom: f32,
+        stroke_width: f32,
+    },
+    SegmentTip {
+        tip: LogicalPoint,
+        tip_radius: f32,
+        stroke_width: f32,
+        seg1_start: Option<LogicalPoint>,
+        seg2_start: Option<LogicalPoint>,
+    },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ActiveBarGlow {
+    pub shape: ActiveBarGlowShape,
+    pub color: Color,
+    pub inner_sigma: f32,
+    pub outer_sigma: f32,
+    pub inner_alpha: f32,
+    pub outer_alpha: f32,
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub enum ChartLayer {
     Bars(Vec<BarInstance>),
     Polyline(PolylineLayer),
     Mesh(ColoredMesh),
     Discs(Vec<DiscInstance>),
+    ActiveGlow(ActiveBarGlow),
 }
 
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -204,6 +325,12 @@ impl ChartContent {
     pub fn push_mesh(&mut self, v: ColoredMesh) {
         self.push(ChartLayer::Mesh(v));
     }
+    pub fn push_discs(&mut self, v: Vec<DiscInstance>) {
+        self.push(ChartLayer::Discs(v));
+    }
+    pub fn push_active_glow(&mut self, g: ActiveBarGlow) {
+        self.push(ChartLayer::ActiveGlow(g));
+    }
 }
 
 #[repr(C)]
@@ -215,10 +342,26 @@ pub struct GpuChartVertex {
     pub aa_feather: f32,
 }
 
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Pod, Zeroable)]
+pub struct GpuChartGlow {
+    pub bounds: [f32; 4],
+    pub color: [f32; 4],
+    pub geom_a: [f32; 4],
+    pub geom_b: [f32; 4],
+    pub geom_c: [f32; 4],
+    pub falloff: [f32; 4],
+    pub kind: u32,
+    pub clip_id: u32,
+    pub motion_id: u32,
+    pub max_r: f32,
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct TessellatedChart {
     pub vertices: Vec<GpuChartVertex>,
     pub indices: Vec<u32>,
+    pub glows: Vec<GpuChartGlow>,
 }
 
 const MAX_DASH_SEGMENTS: usize = 65_536;
@@ -237,6 +380,10 @@ impl TessellatedChart {
         self.indices.is_empty()
     }
 
+    pub fn has_content(&self) -> bool {
+        !self.indices.is_empty() || !self.glows.is_empty()
+    }
+
     pub fn build_from_content(
         &mut self,
         content: &ChartContent,
@@ -245,6 +392,7 @@ impl TessellatedChart {
     ) {
         self.vertices.clear();
         self.indices.clear();
+        self.glows.clear();
         let (ox, oy, dpr) = (fin(origin.x.0), fin(origin.y.0), scale.value().max(1.0));
         for layer in &content.layers {
             match layer {
@@ -254,6 +402,7 @@ impl TessellatedChart {
                 ChartLayer::Discs(discs) => {
                     discs.iter().for_each(|d| self.push_disc(d, ox, oy, dpr))
                 }
+                ChartLayer::ActiveGlow(glow) => self.push_active_glow(glow, ox, oy, dpr),
             }
         }
     }
@@ -264,31 +413,312 @@ impl TessellatedChart {
         }
         let cx = (ox + b.x_center) * dpr;
         let bw = (fin(b.body_width) * dpr).round().max(1.0);
-        let (bt, bb) = (fin(b.body_top), fin(b.body_bottom));
-        let (bx0, by0) = ((cx - bw * 0.5).round(), ((oy + bt.min(bb)) * dpr).round());
-        let by1 = ((oy + bt.max(bb)) * dpr).round().max(by0 + 1.0);
-        if b.body_width > 0.0
-            && b.body_color.alpha() > 0.0
-            && let Some((gw, gc)) = glow_color(b.glow, b.body_color, dpr)
-        {
-            self.push_rect_glow(bx0, by0, bx0 + bw, by1, gw, gc);
-        }
+        let (open_y, close_y) = (fin(b.open_y), fin(b.close_y));
+        let (bt, bb) = (open_y.min(close_y), open_y.max(close_y));
+        let bx0 = (cx - bw * 0.5).round();
+        let bx1 = bx0 + bw;
+        let by0 = ((oy + bt) * dpr).round();
+        let by1 = ((oy + bb) * dpr).round().max(by0 + 1.0);
         let (wt, wb) = (fin(b.wick_top), fin(b.wick_bottom));
         let (wt, wb) = (wt.min(wb), wt.max(wb));
-        if b.wick_width.is_finite() && b.wick_width > 0.0 && b.wick_color.alpha() > 0.0 && wb > wt {
-            let ww = snap_hairline_px(b.wick_width, dpr).max(1.0);
-            let (wx0, wy0) = ((cx - ww * 0.5).round(), ((oy + wt) * dpr).round());
-            self.push_solid_rect(
-                wx0,
-                wy0,
-                wx0 + ww,
-                ((oy + wb) * dpr).round().max(wy0 + 1.0),
-                b.wick_color.to_premul_linear(),
-            );
+
+        match b.style {
+            BarStyle::Solid => {
+                if b.body_width > 0.0
+                    && b.body_color.alpha() > 0.0
+                    && let Some((gw, gc)) = glow_color(b.glow, b.body_color, dpr)
+                {
+                    self.push_rect_glow(bx0, by0, bx1, by1, gw, gc);
+                }
+                if b.wick_width.is_finite()
+                    && b.wick_width > 0.0
+                    && b.wick_color.alpha() > 0.0
+                    && wb > wt
+                {
+                    let ww = snap_hairline_px(b.wick_width, dpr).max(1.0);
+                    let (wx0, wy0) = ((cx - ww * 0.5).round(), ((oy + wt) * dpr).round());
+                    self.push_solid_rect(
+                        wx0,
+                        wy0,
+                        wx0 + ww,
+                        ((oy + wb) * dpr).round().max(wy0 + 1.0),
+                        b.wick_color.to_premul_linear(),
+                    );
+                }
+                if b.body_width > 0.0 && b.body_color.alpha() > 0.0 {
+                    self.push_solid_rect(bx0, by0, bx1, by1, b.body_color.to_premul_linear());
+                }
+            }
+            BarStyle::Hollow => {
+                if b.wick_width.is_finite()
+                    && b.wick_width > 0.0
+                    && b.wick_color.alpha() > 0.0
+                    && wb > wt
+                {
+                    let ww = snap_hairline_px(b.wick_width, dpr).max(1.0);
+                    let wx0 = (cx - ww * 0.5).round();
+                    let wy0 = ((oy + wt) * dpr).round();
+                    let wy1 = ((oy + wb) * dpr).round().max(wy0 + 1.0);
+                    let wc = b.wick_color.to_premul_linear();
+                    if by0 > wy0 {
+                        self.push_solid_rect(wx0, wy0, wx0 + ww, by0, wc);
+                    }
+                    if wy1 > by1 {
+                        self.push_solid_rect(wx0, by1, wx0 + ww, wy1, wc);
+                    }
+                }
+                if b.body_width > 0.0 && b.body_color.alpha() > 0.0 {
+                    let sw = snap_hairline_px(b.stroke_width.max(1.0), dpr).max(1.0);
+                    let bc = b.body_color.to_premul_linear();
+                    if bw <= sw * 2.0 || (by1 - by0) <= sw * 2.0 {
+                        self.push_solid_rect(bx0, by0, bx1, by1, bc);
+                    } else {
+                        self.push_solid_rect(bx0, by0, bx1, by0 + sw, bc);
+                        self.push_solid_rect(bx0, by1 - sw, bx1, by1, bc);
+                        self.push_solid_rect(bx0, by0 + sw, bx0 + sw, by1 - sw, bc);
+                        self.push_solid_rect(bx1 - sw, by0 + sw, bx1, by1 - sw, bc);
+                    }
+                }
+            }
+            BarStyle::Ohlc => {
+                if b.body_color.alpha() <= 0.0 && b.wick_color.alpha() <= 0.0 {
+                    return;
+                }
+                let sw = snap_hairline_px(b.stroke_width.max(1.0), dpr).max(1.0);
+                let wx0 = (cx - sw * 0.5).round();
+                let wx1 = wx0 + sw;
+                let wy0 = ((oy + wt) * dpr).round();
+                let wy1 = ((oy + wb) * dpr).round().max(wy0 + sw);
+                let col = if b.body_color.alpha() > 0.0 {
+                    b.body_color.to_premul_linear()
+                } else {
+                    b.wick_color.to_premul_linear()
+                };
+                self.push_solid_rect(wx0, wy0, wx1, wy1, col);
+                let max_tick_y = (wy1 - sw).max(wy0);
+                if wx0 > bx0 {
+                    let oy_px = ((oy + open_y) * dpr - sw * 0.5)
+                        .round()
+                        .clamp(wy0, max_tick_y);
+                    self.push_solid_rect(bx0, oy_px, wx0, oy_px + sw, col);
+                }
+                if bx1 > wx1 {
+                    let cy_px = ((oy + close_y) * dpr - sw * 0.5)
+                        .round()
+                        .clamp(wy0, max_tick_y);
+                    self.push_solid_rect(wx1, cy_px, bx1, cy_px + sw, col);
+                }
+            }
         }
-        if b.body_width > 0.0 && b.body_color.alpha() > 0.0 {
-            self.push_solid_rect(bx0, by0, bx0 + bw, by1, b.body_color.to_premul_linear());
+    }
+
+    fn push_active_glow(&mut self, g: &ActiveBarGlow, ox: f32, oy: f32, dpr: f32) {
+        if g.color.alpha() <= 0.0 {
+            return;
         }
+        let s_in = (fin(g.inner_sigma) * dpr).clamp(0.5, 64.0 * dpr);
+        let s_out = (fin(g.outer_sigma) * dpr).clamp(s_in, 96.0 * dpr);
+        let a_in = fin(g.inner_alpha).clamp(0.0, 1.0);
+        let a_out = fin(g.outer_alpha).clamp(0.0, 1.0);
+        if a_in + a_out <= 1e-4 {
+            return;
+        }
+        let max_r = s_out * 2.8 + 4.0 * dpr;
+        let color = g.color.linear_rgba();
+        let falloff = [s_in, s_out, a_in, a_out];
+
+        let (kind, geom_a, geom_b, geom_c, raw_min, raw_max) = match g.shape {
+            ActiveBarGlowShape::SolidCandle {
+                x_center,
+                body_width,
+                open_y,
+                close_y,
+                wick_width,
+                wick_top,
+                wick_bottom,
+            } => {
+                if !x_center.is_finite() {
+                    return;
+                }
+                let cx = (ox + x_center) * dpr;
+                let bw = (fin(body_width) * dpr).round().max(1.0);
+                let (o, c) = (fin(open_y), fin(close_y));
+                let bx0 = (cx - bw * 0.5).round();
+                let bx1 = bx0 + bw;
+                let by0 = ((oy + o.min(c)) * dpr).round();
+                let by1 = ((oy + o.max(c)) * dpr).round().max(by0 + 1.0);
+                let (wt, wb) = (fin(wick_top), fin(wick_bottom));
+                let wy0 = ((oy + wt.min(wb)) * dpr).round();
+                let wy1 = ((oy + wt.max(wb)) * dpr).round().max(wy0);
+                let ww = if wick_width.is_finite() && wick_width > 0.0 {
+                    snap_hairline_px(wick_width, dpr).max(1.0)
+                } else {
+                    0.0
+                };
+                let wx_center = (cx - ww.max(1.0) * 0.5).round() + ww.max(1.0) * 0.5;
+                (
+                    0u32,
+                    [bx0, by0, bx1, by1],
+                    [wx_center, wy0, wy1, ww],
+                    [0.0; 4],
+                    [bx0.min(wx_center), by0.min(wy0)],
+                    [bx1.max(wx_center), by1.max(wy1)],
+                )
+            }
+            ActiveBarGlowShape::HollowCandle {
+                x_center,
+                body_width,
+                open_y,
+                close_y,
+                wick_width,
+                wick_top,
+                wick_bottom,
+                stroke_width,
+            } => {
+                if !x_center.is_finite() {
+                    return;
+                }
+                let cx = (ox + x_center) * dpr;
+                let bw = (fin(body_width) * dpr).round().max(1.0);
+                let (o, c) = (fin(open_y), fin(close_y));
+                let bx0 = (cx - bw * 0.5).round();
+                let bx1 = bx0 + bw;
+                let by0 = ((oy + o.min(c)) * dpr).round();
+                let by1 = ((oy + o.max(c)) * dpr).round().max(by0 + 1.0);
+                let (wt, wb) = (fin(wick_top), fin(wick_bottom));
+                let wy0 = ((oy + wt.min(wb)) * dpr).round();
+                let wy1 = ((oy + wt.max(wb)) * dpr).round().max(wy0);
+                let ww = if wick_width.is_finite() && wick_width > 0.0 {
+                    snap_hairline_px(wick_width, dpr).max(1.0)
+                } else {
+                    0.0
+                };
+                let sw = snap_hairline_px(stroke_width.max(1.0), dpr).max(1.0);
+                let wx_center = (cx - ww.max(1.0) * 0.5).round() + ww.max(1.0) * 0.5;
+                (
+                    1u32,
+                    [bx0, by0, bx1, by1],
+                    [wx_center, wy0, wy1, ww],
+                    [sw, 0.0, 0.0, 0.0],
+                    [bx0.min(wx_center), by0.min(wy0)],
+                    [bx1.max(wx_center), by1.max(wy1)],
+                )
+            }
+            ActiveBarGlowShape::OhlcBar {
+                x_center,
+                body_width,
+                open_y,
+                close_y,
+                wick_top,
+                wick_bottom,
+                stroke_width,
+            } => {
+                if !x_center.is_finite() {
+                    return;
+                }
+                let cx = (ox + x_center) * dpr;
+                let bw = (fin(body_width) * dpr).round().max(1.0);
+                let sw = snap_hairline_px(stroke_width.max(1.0), dpr).max(1.0);
+                let wx0 = (cx - sw * 0.5).round();
+                let stem_x = wx0 + sw * 0.5;
+                let bx0 = (cx - bw * 0.5).round();
+                let bx1 = bx0 + bw;
+                let (wt, wb) = (fin(wick_top), fin(wick_bottom));
+                let wy0 = ((oy + wt.min(wb)) * dpr).round();
+                let wy1 = ((oy + wt.max(wb)) * dpr).round().max(wy0 + sw);
+                let max_tick_y = (wy1 - sw).max(wy0);
+                let oy_c = ((oy + fin(open_y)) * dpr - sw * 0.5)
+                    .round()
+                    .clamp(wy0, max_tick_y)
+                    + sw * 0.5;
+                let cy_c = ((oy + fin(close_y)) * dpr - sw * 0.5)
+                    .round()
+                    .clamp(wy0, max_tick_y)
+                    + sw * 0.5;
+                (
+                    2u32,
+                    [stem_x, wy0, wy1, sw],
+                    [bx0, oy_c, bx1, cy_c],
+                    [0.0; 4],
+                    [bx0.min(stem_x), wy0],
+                    [bx1.max(stem_x), wy1],
+                )
+            }
+            ActiveBarGlowShape::SegmentTip {
+                tip,
+                tip_radius,
+                stroke_width,
+                seg1_start,
+                seg2_start,
+            } => {
+                if !tip.is_finite() {
+                    return;
+                }
+                let tx = (ox + tip.x.0) * dpr;
+                let ty = (oy + tip.y.0) * dpr;
+                let tr = (fin(tip_radius) * dpr).max(0.5);
+                let sw = (fin(stroke_width) * dpr).max(1.0);
+                let mut min_x = tx - tr;
+                let mut min_y = ty - tr;
+                let mut max_x = tx + tr;
+                let mut max_y = ty + tr;
+                let (has_s1, s1x, s1y) = match seg1_start.filter(|p| p.is_finite()) {
+                    Some(p) => {
+                        let px_x = (ox + p.x.0) * dpr;
+                        let px_y = (oy + p.y.0) * dpr;
+                        min_x = min_x.min(px_x);
+                        min_y = min_y.min(px_y);
+                        max_x = max_x.max(px_x);
+                        max_y = max_y.max(px_y);
+                        (1.0f32, px_x, px_y)
+                    }
+                    None => (0.0, tx, ty),
+                };
+                let (has_s2, s2x, s2y) = match seg2_start.filter(|p| p.is_finite() && has_s1 > 0.5)
+                {
+                    Some(p) => {
+                        let px_x = (ox + p.x.0) * dpr;
+                        let px_y = (oy + p.y.0) * dpr;
+                        min_x = min_x.min(px_x);
+                        min_y = min_y.min(px_y);
+                        max_x = max_x.max(px_x);
+                        max_y = max_y.max(px_y);
+                        (1.0f32, px_x, px_y)
+                    }
+                    None => (0.0, s1x, s1y),
+                };
+                (
+                    3u32,
+                    [tx, ty, tr, sw],
+                    [s1x, s1y, s2x, s2y],
+                    [has_s1, has_s2, 0.0, 0.0],
+                    [min_x, min_y],
+                    [max_x, max_y],
+                )
+            }
+        };
+
+        let bounds = [
+            raw_min[0] - max_r,
+            raw_min[1] - max_r,
+            raw_max[0] + max_r,
+            raw_max[1] + max_r,
+        ];
+        if !bounds.iter().all(|v| v.is_finite()) {
+            return;
+        }
+        self.glows.push(GpuChartGlow {
+            bounds,
+            color,
+            geom_a,
+            geom_b,
+            geom_c,
+            falloff,
+            kind,
+            clip_id: 0,
+            motion_id: 0,
+            max_r,
+        });
     }
 
     fn push_rect_glow(&mut self, x0: f32, y0: f32, x1: f32, y1: f32, pad: f32, c: [f32; 4]) {

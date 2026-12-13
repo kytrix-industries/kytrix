@@ -100,6 +100,8 @@ struct ActiveTickerState {
 struct BlockSummary {
     min_low: f64,
     max_high: f64,
+    min_close: f64,
+    max_close: f64,
     max_volume: f64,
 }
 
@@ -382,6 +384,71 @@ impl CandleStore {
         let (lo, _) = simd_kernels::min_max_f64(&self.ln_low[s..e])?;
         let (_, hi) = simd_kernels::min_max_f64(&self.ln_high[s..e])?;
         Some((lo, hi))
+    }
+
+    pub fn range_close_extrema(&self, start: usize, end: usize) -> Option<(f64, f64)> {
+        let len = self.timestamps.len();
+        let start = start.min(len);
+        let end = end.min(len);
+        if start >= end {
+            return None;
+        }
+
+        let first_block = start / BLOCK_SIZE;
+        let last_block = (end - 1) / BLOCK_SIZE;
+        if first_block == last_block {
+            return simd_kernels::min_max_f64(&self.close[start..end]);
+        }
+
+        let mut min_v = f64::INFINITY;
+        let mut max_v = f64::NEG_INFINITY;
+
+        let head_end = (first_block + 1) * BLOCK_SIZE;
+        if start == first_block * BLOCK_SIZE {
+            let b = self.blocks[first_block];
+            min_v = min_v.min(b.min_close);
+            max_v = max_v.max(b.max_close);
+        } else if let Some((lo, hi)) = simd_kernels::min_max_f64(&self.close[start..head_end]) {
+            min_v = min_v.min(lo);
+            max_v = max_v.max(hi);
+        }
+
+        for b in &self.blocks[(first_block + 1)..last_block] {
+            min_v = min_v.min(b.min_close);
+            max_v = max_v.max(b.max_close);
+        }
+
+        let tail_start = last_block * BLOCK_SIZE;
+        let tail_full_end = ((last_block + 1) * BLOCK_SIZE).min(len);
+        if end == tail_full_end {
+            let b = self.blocks[last_block];
+            min_v = min_v.min(b.min_close);
+            max_v = max_v.max(b.max_close);
+        } else if let Some((lo, hi)) = simd_kernels::min_max_f64(&self.close[tail_start..end]) {
+            min_v = min_v.min(lo);
+            max_v = max_v.max(hi);
+        }
+
+        if min_v <= max_v {
+            Some((min_v, max_v))
+        } else {
+            None
+        }
+    }
+
+    pub fn range_ln_close_extrema(&mut self, start: usize, end: usize) -> Option<(f64, f64)> {
+        let (min_p, max_p) = self.range_close_extrema(start, end)?;
+        if min_p > 0.0 && max_p > 0.0 {
+            return Some((min_p.ln(), max_p.ln()));
+        }
+        self.ensure_ln_cache();
+        let len = self.timestamps.len();
+        let s = start.min(len);
+        let e = end.min(len);
+        if s >= e {
+            return None;
+        }
+        simd_kernels::min_max_f64(&self.ln_close[s..e])
     }
 
     pub fn range_max_volume(&self, start: usize, end: usize) -> f64 {
@@ -690,9 +757,17 @@ impl CandleStore {
             self.ln_close[last_idx] = safe_ln(last_price);
         }
         let block_idx = last_idx / BLOCK_SIZE;
-        if let Some(b) = self.blocks.get_mut(block_idx) {
+        let close_shrunk = self.blocks.get(block_idx).is_some_and(|b| {
+            (prev_close <= b.min_close && last_price > prev_close)
+                || (prev_close >= b.max_close && last_price < prev_close)
+        });
+        if close_shrunk {
+            self.recompute_single_block(block_idx);
+        } else if let Some(b) = self.blocks.get_mut(block_idx) {
             b.min_low = b.min_low.min(self.low[last_idx]);
             b.max_high = b.max_high.max(self.high[last_idx]);
+            b.min_close = b.min_close.min(last_price);
+            b.max_close = b.max_close.max(last_price);
         }
         self.version = self.version.wrapping_add(1);
         Some(LiveMergeOutcome {
@@ -806,13 +881,20 @@ impl CandleStore {
             }
 
             let block_idx = last_idx / BLOCK_SIZE;
-            let shrunk = pt.high < prev_high || pt.low > prev_low || pt.volume < prev_vol;
+            let close_shrunk = self.blocks.get(block_idx).is_some_and(|b| {
+                (prev_close <= b.min_close && pt.close > prev_close)
+                    || (prev_close >= b.max_close && pt.close < prev_close)
+            });
+            let shrunk =
+                pt.high < prev_high || pt.low > prev_low || pt.volume < prev_vol || close_shrunk;
             if shrunk {
                 self.recompute_single_block(block_idx);
             } else {
                 let b = &mut self.blocks[block_idx];
                 b.min_low = b.min_low.min(pt.low);
                 b.max_high = b.max_high.max(pt.high);
+                b.min_close = b.min_close.min(pt.close);
+                b.max_close = b.max_close.max(pt.close);
                 b.max_volume = b.max_volume.max(pt.volume);
             }
 
@@ -934,12 +1016,16 @@ impl CandleStore {
             self.blocks.push(BlockSummary {
                 min_low: pt.low,
                 max_high: pt.high,
+                min_close: pt.close,
+                max_close: pt.close,
                 max_volume: pt.volume,
             });
         } else {
             let b = &mut self.blocks[block_idx];
             b.min_low = b.min_low.min(pt.low);
             b.max_high = b.max_high.max(pt.high);
+            b.min_close = b.min_close.min(pt.close);
+            b.max_close = b.max_close.max(pt.close);
             b.max_volume = b.max_volume.max(pt.volume);
         }
     }
@@ -1050,12 +1136,16 @@ impl CandleStore {
             simd_kernels::min_max_f64(&self.low[start..end]).map_or(f64::INFINITY, |(lo, _)| lo);
         let max_high = simd_kernels::min_max_f64(&self.high[start..end])
             .map_or(f64::NEG_INFINITY, |(_, hi)| hi);
+        let (min_close, max_close) = simd_kernels::min_max_f64(&self.close[start..end])
+            .unwrap_or((f64::INFINITY, f64::NEG_INFINITY));
         let max_volume = simd_kernels::max_f64(&self.volume[start..end])
             .unwrap_or(0.0)
             .max(0.0);
         BlockSummary {
             min_low,
             max_high,
+            min_close,
+            max_close,
             max_volume,
         }
     }

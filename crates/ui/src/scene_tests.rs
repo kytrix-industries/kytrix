@@ -16,8 +16,9 @@ use crate::{
     },
     app::App,
     chart::{
-        BarInstance, ChartContent, ChartLayer, ChartStore, ColoredMesh, ColoredVertex,
-        DiscInstance, GpuChartVertex, PolylineLayer, TessellatedChart,
+        ActiveBarGlow, ActiveBarGlowShape, BarInstance, ChartContent, ChartLayer, ChartStore,
+        ColoredMesh, ColoredVertex, DiscInstance, GpuChartGlow, GpuChartVertex, PolylineLayer,
+        TessellatedChart,
     },
     color::Color,
     event::{KeyCode, Modifiers},
@@ -77,6 +78,19 @@ fn static_wgsl_rust_abi_layout_proof() {
     assert_eq!(offset_of!(GpuChartVertex, color), 8);
     assert_eq!(offset_of!(GpuChartVertex, aa_coord), 24);
     assert_eq!(offset_of!(GpuChartVertex, aa_feather), 28);
+
+    assert_eq!(size_of::<GpuChartGlow>(), 112);
+    assert_eq!(align_of::<GpuChartGlow>(), 4);
+    assert_eq!(offset_of!(GpuChartGlow, bounds), 0);
+    assert_eq!(offset_of!(GpuChartGlow, color), 16);
+    assert_eq!(offset_of!(GpuChartGlow, geom_a), 32);
+    assert_eq!(offset_of!(GpuChartGlow, geom_b), 48);
+    assert_eq!(offset_of!(GpuChartGlow, geom_c), 64);
+    assert_eq!(offset_of!(GpuChartGlow, falloff), 80);
+    assert_eq!(offset_of!(GpuChartGlow, kind), 96);
+    assert_eq!(offset_of!(GpuChartGlow, clip_id), 100);
+    assert_eq!(offset_of!(GpuChartGlow, motion_id), 104);
+    assert_eq!(offset_of!(GpuChartGlow, max_r), 108);
 }
 
 #[test]
@@ -410,7 +424,76 @@ proptest! {
         bad_idx in prop::collection::vec(0u32..20u32, 0..18),
     ) {
         let mut content = ChartContent::new();
-        content.push_bars(vec![BarInstance::candle(x0, 6.0, 10.0, 20.0, 5.0, 25.0, Color::WHITE).with_glow(4.0, 0.5)]);
+        content.push_bars(vec![
+            BarInstance::candle(x0, 6.0, 10.0, 20.0, 5.0, 25.0, Color::WHITE).with_glow(4.0, 0.5),
+            BarInstance::hollow_candle(x0 + 10.0, 8.0, 20.0, 10.0, 4.0, 26.0, 1.5, Color::hex(0x16B882)),
+            BarInstance::hollow_candle(x0 + 20.0, 2.0, 15.0, 15.0, 12.0, 18.0, 1.5, Color::hex(0x16B882)),
+            BarInstance::ohlc_bar(x0 + 30.0, 8.0, 18.0, 12.0, 5.0, 25.0, 1.5, Color::hex(0xE05A5A)),
+            BarInstance::ohlc_bar(x0 + 40.0, 1.0, 15.0, 15.0, 15.0, 15.0, 1.5, Color::hex(0xE05A5A)),
+        ]);
+        content.push_active_glow(ActiveBarGlow {
+            shape: ActiveBarGlowShape::SolidCandle {
+                x_center: x0,
+                body_width: 6.0,
+                open_y: 10.0,
+                close_y: 20.0,
+                wick_width: 1.0,
+                wick_top: 5.0,
+                wick_bottom: 25.0,
+            },
+            color: Color::hex(0x16B882),
+            inner_sigma: 2.6,
+            outer_sigma: 10.5,
+            inner_alpha: 0.22,
+            outer_alpha: 0.11,
+        });
+        content.push_active_glow(ActiveBarGlow {
+            shape: ActiveBarGlowShape::HollowCandle {
+                x_center: x0 + 10.0,
+                body_width: 8.0,
+                open_y: 20.0,
+                close_y: 10.0,
+                wick_width: 1.0,
+                wick_top: 4.0,
+                wick_bottom: 26.0,
+                stroke_width: 1.5,
+            },
+            color: Color::hex(0x16B882),
+            inner_sigma: 2.6,
+            outer_sigma: 10.5,
+            inner_alpha: 0.22,
+            outer_alpha: 0.11,
+        });
+        content.push_active_glow(ActiveBarGlow {
+            shape: ActiveBarGlowShape::OhlcBar {
+                x_center: x0 + 30.0,
+                body_width: 8.0,
+                open_y: 18.0,
+                close_y: 12.0,
+                wick_top: 5.0,
+                wick_bottom: 25.0,
+                stroke_width: 1.5,
+            },
+            color: Color::hex(0xE05A5A),
+            inner_sigma: 2.6,
+            outer_sigma: 10.5,
+            inner_alpha: 0.22,
+            outer_alpha: 0.11,
+        });
+        content.push_active_glow(ActiveBarGlow {
+            shape: ActiveBarGlowShape::SegmentTip {
+                tip: LogicalPoint::new(px(x0 + dx), px(20.0)),
+                tip_radius: 2.5,
+                stroke_width: 1.5,
+                seg1_start: Some(LogicalPoint::new(px(x0), px(15.0))),
+                seg2_start: Some(LogicalPoint::new(px(x0), px(28.0))),
+            },
+            color: Color::hex(0xDDD6C7),
+            inner_sigma: 3.2,
+            outer_sigma: 12.0,
+            inner_alpha: 0.34,
+            outer_alpha: 0.14,
+        });
         let mut pl = PolylineLayer::new(
             vec![
                 LogicalPoint::new(px(x0), px(10.0)),
@@ -444,6 +527,16 @@ proptest! {
             prop_assert!(v.pos[0].is_finite() && v.pos[1].is_finite());
             prop_assert!(v.color.iter().all(|c| c.is_finite()));
             prop_assert!(v.aa_coord.is_finite() && v.aa_feather.is_finite());
+        }
+        for g in &tess.glows {
+            prop_assert!(g.bounds.iter().all(|f| f.is_finite()));
+            prop_assert!(g.bounds[2] > 0.0 && g.bounds[3] > 0.0);
+            prop_assert!(g.color.iter().all(|f| f.is_finite()));
+            prop_assert!(g.geom_a.iter().all(|f| f.is_finite()));
+            prop_assert!(g.geom_b.iter().all(|f| f.is_finite()));
+            prop_assert!(g.geom_c.iter().all(|f| f.is_finite()));
+            prop_assert!(g.falloff.iter().all(|f| f.is_finite()));
+            prop_assert!(g.max_r.is_finite() && g.max_r > 0.0);
         }
         let mut store = ChartStore::default();
         let mut app = App::new();

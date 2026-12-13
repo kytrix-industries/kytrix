@@ -168,14 +168,22 @@ default_tokens!(MotionTokens {
 default_tokens!(ChartGlowTokens {
     candle_width: f32 = 4.0,
     candle_alpha: f32 = 0.15,
-    active_candle_width: f32 = 4.0,
-    active_candle_alpha: f32 = 0.28,
     line_width: f32 = 4.5,
     line_alpha: f32 = 0.25,
     depth_width: f32 = 4.0,
     depth_alpha: f32 = 0.28,
     beacon_width: f32 = 6.0,
     beacon_alpha: f32 = 0.32,
+    active_inner_sigma: f32 = 2.6,
+    active_outer_sigma: f32 = 10.5,
+    active_inner_alpha: f32 = 0.22,
+    active_outer_alpha: f32 = 0.11,
+    active_tip_inner_sigma: f32 = 3.2,
+    active_tip_outer_sigma: f32 = 12.0,
+    active_tip_inner_alpha: f32 = 0.34,
+    active_tip_outer_alpha: f32 = 0.14,
+    active_pulse_spread_boost: f32 = 0.35,
+    active_pulse_alpha_boost: f32 = 0.58,
 });
 
 const fn w(a: f32) -> Color {

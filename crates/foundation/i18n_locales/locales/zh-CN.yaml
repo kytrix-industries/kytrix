@@ -535,6 +535,7 @@ widget:
     axis_reset_x: 重置X轴
     axis_reset_y: 重置Y轴
     chart: K 线图
+    chart_style: 图表样式
     contracts: 合约
     go_to: 跳转到日期
     go_to_date: 日期 (YYYY-MM-DD)
@@ -586,6 +587,12 @@ widget:
     scale_percent: 百分比
     select_instrument: 选择标的
     select_instrument_prompt: 请选择标的以查看 K 线行情
+    style:
+      candles: 蜡烛图
+      hollow_candles: 空心K线
+      line: 线形图
+      ohlc_bars: 美国线
+      step_line: 阶梯线
     ticker:
       change_24h_prefix: '24小时价差：'
       change_percent_24h_prefix: '24小时涨跌幅：'

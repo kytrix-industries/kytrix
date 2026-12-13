@@ -1,10 +1,12 @@
 use std::hint::black_box;
 
 use candlestick::{
-    CandlePoint, CandleStore, CandlestickIndicatorConfig, CandlestickTabConfig, PaneId,
-    PriceScaleMode,
+    CandlePoint, CandleStore, CandlestickIndicatorConfig, CandlestickTabConfig, ChartStyle,
+    LiveBarVisual, PaneId, PriceScaleMode,
     indicators::IndicatorEngine,
-    scene::{SceneScratch, build_chart_panes_scene, evaluate_crosshair},
+    scene::{
+        SceneScratch, build_chart_panes_scene, evaluate_crosshair, try_build_main_live_fast_path,
+    },
     simd_kernels::{
         lod_aggregate_ohlcv, lod_aggregate_ohlcv_scalar, min_max_f64, min_max_f64_scalar,
         project_linear_y_to_f32, project_linear_y_to_f32_scalar,
@@ -166,6 +168,7 @@ fn bench_scene_and_crosshair(c: &mut Criterion) {
                 &theme,
                 DirtyPanes::ALL,
                 true,
+                None,
                 &mut scratch,
             );
             black_box(out.rendered_bars);
@@ -192,6 +195,7 @@ fn bench_scene_and_crosshair(c: &mut Criterion) {
                 &theme,
                 DirtyPanes::ALL,
                 true,
+                None,
                 &mut scratch,
             );
             black_box(out.rendered_bars);
@@ -212,6 +216,7 @@ fn bench_scene_and_crosshair(c: &mut Criterion) {
                 &theme,
                 DirtyPanes::single(PaneId::Rsi),
                 false,
+                None,
                 &mut scratch,
             );
             black_box(out.rebuilt_panes);
@@ -234,6 +239,7 @@ fn bench_scene_and_crosshair(c: &mut Criterion) {
                 &theme,
                 DirtyPanes::ALL,
                 true,
+                None,
                 &mut scratch,
             );
             black_box(out.rendered_bars);
@@ -253,6 +259,7 @@ fn bench_scene_and_crosshair(c: &mut Criterion) {
         &theme,
         DirtyPanes::ALL,
         true,
+        None,
         &mut scratch,
     );
     let main_tr = base.pane_scenes[0].as_ref().unwrap().transform;
@@ -299,6 +306,7 @@ fn bench_scene_and_crosshair(c: &mut Criterion) {
                 &theme,
                 DirtyPanes::ALL,
                 true,
+                None,
                 &mut scratch,
             );
             black_box(out.rendered_bars);
@@ -324,6 +332,90 @@ fn bench_scene_and_crosshair(c: &mut Criterion) {
             black_box(ch);
         });
     });
+
+    let last_pt = store.latest_point().expect("latest");
+    for (name, style) in [
+        ("candles", ChartStyle::Candles),
+        ("hollow", ChartStyle::HollowCandles),
+        ("bars", ChartStyle::Bars),
+        ("line", ChartStyle::Line),
+        ("step_line", ChartStyle::StepLine),
+    ] {
+        let mut scfg = tab_cfg.clone();
+        scfg.chart_style = style;
+        c.bench_function(&format!("scene_build_100_visible_{name}"), |b| {
+            b.iter(|| {
+                let out = build_chart_panes_scene(
+                    &mut store,
+                    &engine,
+                    &scfg,
+                    &vp_100,
+                    1000.0,
+                    600.0,
+                    2,
+                    UtcOffset::UTC,
+                    &theme,
+                    DirtyPanes::single(PaneId::Main),
+                    false,
+                    None,
+                    &mut scratch,
+                );
+                black_box(out.rendered_bars);
+            });
+        });
+        c.bench_function(&format!("scene_build_20k_lod_{name}"), |b| {
+            b.iter(|| {
+                let out = build_chart_panes_scene(
+                    &mut store,
+                    &engine,
+                    &scfg,
+                    &vp_20k_lod,
+                    1000.0,
+                    600.0,
+                    2,
+                    UtcOffset::UTC,
+                    &theme,
+                    DirtyPanes::single(PaneId::Main),
+                    false,
+                    None,
+                    &mut scratch,
+                );
+                black_box(out.rendered_bars);
+            });
+        });
+        let seeded = build_chart_panes_scene(
+            &mut store,
+            &engine,
+            &scfg,
+            &vp_100,
+            1000.0,
+            600.0,
+            2,
+            UtcOffset::UTC,
+            &theme,
+            DirtyPanes::ALL,
+            true,
+            Some(LiveBarVisual::settled(last_pt)),
+            &mut scratch,
+        );
+        let cache = seeded.main_base_cache.expect("cache");
+        let vis = LiveBarVisual {
+            open: last_pt.open,
+            high: last_pt.high,
+            low: last_pt.low,
+            close: (last_pt.open + last_pt.close) * 0.5,
+            real_close: last_pt.close,
+            glow_pulse: 0.5,
+        };
+        c.bench_function(&format!("live_anim_o1_fast_path_{name}"), |b| {
+            b.iter(|| {
+                let out = try_build_main_live_fast_path(
+                    &cache, &store, &engine, &scfg, &vp_100, vis, 2, &theme,
+                );
+                black_box(out.is_some());
+            });
+        });
+    }
 }
 
 criterion_group!(

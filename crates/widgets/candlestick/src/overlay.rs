@@ -28,7 +28,7 @@ use crate::{
     },
     indicators::IndicatorEngine,
     scene::{
-        CrosshairOutput, PaneSceneOutput, SUB_BADGE_HEIGHT, XTick, indicator_color,
+        CrosshairOutput, LastPriceMarker, PaneSceneOutput, SUB_BADGE_HEIGHT, XTick, indicator_color,
     },
     store::CandleStore,
     viewport::{ChartViewport, PaneLayout},
@@ -106,6 +106,7 @@ enum PaneLegendDom {
 enum PaneBadgeDom {
     Main {
         last_price_box: NodeId,
+        last_price_shown: bool,
         last_price_y: f32,
         last_price_bg: Option<Color>,
         last_price_text: NodeId,
@@ -121,6 +122,7 @@ struct PaneDomSlot {
     row: NodeId,
     plot_box: NodeId,
     chart_node: NodeId,
+    live_chart_node: Option<NodeId>,
     crosshair_v: NodeId,
     crosshair_h: NodeId,
     legend: PaneLegendDom,
@@ -132,6 +134,7 @@ struct PaneDomSlot {
     yaxis_box: NodeId,
     y_tick_nodes: [NodeId; PANE_Y_TICK_POOL],
     y_tick_y: [f32; PANE_Y_TICK_POOL],
+    y_tick_occluded: [bool; PANE_Y_TICK_POOL],
     badges: PaneBadgeDom,
     hover_y_pill: NodeId,
     hover_y_text: NodeId,
@@ -252,6 +255,16 @@ impl PersistentChartOverlay {
                 LayoutStyle::default().fill(),
             );
             ctx.window.set_pointer_transparent(chart_node, true);
+
+            let live_chart_node = is_main.then(|| {
+                let live = ctx.mount_chart(
+                    plot_box,
+                    ChartContent::default(),
+                    LayoutStyle::default().absolute().inset_all(px(0.0)),
+                );
+                ctx.window.set_pointer_transparent(live, true);
+                live
+            });
 
             let crosshair_v = ctx.mount_box(
                 plot_box,
@@ -585,6 +598,7 @@ impl PersistentChartOverlay {
 
                 PaneBadgeDom::Main {
                     last_price_box,
+                    last_price_shown: false,
                     last_price_y: f32::NAN,
                     last_price_bg: None,
                     last_price_text,
@@ -666,6 +680,7 @@ impl PersistentChartOverlay {
                 row,
                 plot_box,
                 chart_node,
+                live_chart_node,
                 crosshair_v,
                 crosshair_h,
                 legend,
@@ -677,6 +692,7 @@ impl PersistentChartOverlay {
                 yaxis_box,
                 y_tick_nodes,
                 y_tick_y: [f32::NAN; PANE_Y_TICK_POOL],
+                y_tick_occluded: [false; PANE_Y_TICK_POOL],
                 badges,
                 hover_y_pill,
                 hover_y_text,
@@ -1114,6 +1130,9 @@ impl PersistentChartOverlay {
 
         for (slot, pane) in self.panes.iter_mut().enumerate() {
             window.set_chart(pane.chart_node, ChartContent::default());
+            if let Some(live) = pane.live_chart_node {
+                window.set_chart(live, ChartContent::default());
+            }
             window.set_motion_scalar(pane.crosshair_v, PropertyKind::Opacity, 0.0);
             window.set_motion_scalar(pane.crosshair_h, PropertyKind::Opacity, 0.0);
             window.set_motion_scalar(pane.hover_y_pill, PropertyKind::Opacity, 0.0);
@@ -1161,16 +1180,23 @@ impl PersistentChartOverlay {
                         LayoutStyle::default().display_none(),
                     );
                 }
+                if pane.y_tick_occluded[i] {
+                    pane.y_tick_occluded[i] = false;
+                    window.set_motion_scalar(pane.y_tick_nodes[i], PropertyKind::Opacity, 1.0);
+                }
             }
 
             match &mut pane.badges {
                 PaneBadgeDom::Main {
                     last_price_box,
+                    last_price_shown,
                     last_price_y,
                     ..
                 } => {
-                    if last_price_y.is_finite() {
+                    if *last_price_shown || last_price_y.is_finite() {
+                        *last_price_shown = false;
                         *last_price_y = f32::NAN;
+                        window.set_motion_scalar(*last_price_box, PropertyKind::TranslateY, 0.0);
                         let _ = window.set_layout_style(
                             *last_price_box,
                             LayoutStyle::default().display_none(),
@@ -1295,6 +1321,9 @@ impl PersistentChartOverlay {
                 pane_dom.height = f32::NAN;
                 pane_dom.pane_id = None;
                 window.set_chart(pane_dom.chart_node, ChartContent::default());
+                if let Some(live) = pane_dom.live_chart_node {
+                    window.set_chart(live, ChartContent::default());
+                }
                 window.set_motion_scalar(pane_dom.crosshair_v, PropertyKind::Opacity, 0.0);
                 window.set_motion_scalar(pane_dom.crosshair_h, PropertyKind::Opacity, 0.0);
                 window.set_motion_scalar(pane_dom.hover_y_pill, PropertyKind::Opacity, 0.0);
@@ -1359,6 +1388,43 @@ impl PersistentChartOverlay {
         }
     }
 
+    pub fn main_last_price_box_node(&self) -> NodeId {
+        match &self.panes[0].badges {
+            PaneBadgeDom::Main { last_price_box, .. } => *last_price_box,
+            PaneBadgeDom::Sub { .. } => unreachable!("slot 0 is main pane"),
+        }
+    }
+
+    pub fn sync_main_live_scene(
+        &mut self,
+        window: &mut Window,
+        theme: &Theme,
+        live_content: ChartContent,
+        last_price_marker: Option<&LastPriceMarker>,
+        pane_h: f32,
+        countdown: Option<&str>,
+    ) {
+        let pane_dom = &mut self.panes[0];
+        if let Some(live_node) = pane_dom.live_chart_node {
+            window.set_chart(live_node, live_content);
+        }
+        let occ_span = sync_main_last_price_badge(
+            window,
+            theme,
+            &mut pane_dom.badges,
+            last_price_marker,
+            pane_h,
+            countdown,
+        );
+        sync_main_y_tick_occlusion(
+            window,
+            &pane_dom.y_tick_nodes,
+            &pane_dom.y_tick_y,
+            &mut pane_dom.y_tick_occluded,
+            occ_span,
+        );
+    }
+
     pub fn sync_pane_scene(
         &mut self,
         window: &mut Window,
@@ -1370,58 +1436,24 @@ impl PersistentChartOverlay {
     ) {
         let pane_dom = &mut self.panes[slot];
         window.set_chart(pane_dom.chart_node, scene.content);
+        if let Some(live_node) = pane_dom.live_chart_node {
+            window.set_chart(live_node, scene.live_content.unwrap_or_default());
+        }
 
         let mut occupied_spans: [(f32, f32); MAX_INDICATOR_LINES] = [(0.0, 0.0); MAX_INDICATOR_LINES];
         let mut occupied_count = 0usize;
-
-        match &mut pane_dom.badges {
-            PaneBadgeDom::Main {
-                last_price_box,
-                last_price_y,
-                last_price_bg,
-                last_price_text,
-                countdown_text,
-                countdown_visible,
-            } => {
-                if let Some(marker) = &scene.last_price_marker {
-                    let bg = theme.market_color(marker.is_up);
-                    if *last_price_bg != Some(bg) {
-                        *last_price_bg = Some(bg);
-                        let _ = window.set_visual_style(
-                            *last_price_box,
-                            VisualStyle::default()
-                                .with_background(bg)
-                                .with_radius(theme.radius.micro),
-                        );
-                    }
-                    window.set_text(*last_price_text, marker.label.clone());
-                    sync_countdown_node(window, *countdown_text, countdown_visible, countdown);
-                    let box_h = if *countdown_visible { 34.0 } else { 20.0 };
-                    let ty = (marker.y - box_h * 0.5)
-                        .clamp(0.0, (pane_h - box_h).max(0.0))
-                        .round();
-                    occupied_spans[0] = (ty - 1.0, ty + box_h + 1.0);
-                    occupied_count = 1;
-                    if *last_price_y != ty {
-                        *last_price_y = ty;
-                        let _ = window.set_layout_style(
-                            *last_price_box,
-                            LayoutStyle::default()
-                                .column()
-                                .absolute()
-                                .inset_xy(px(2.0), px(ty))
-                                .width(px(Y_AXIS_WIDTH - 4.0))
-                                .padding(LogicalEdges::xy(px(4.0), px(2.0)))
-                                .gap(px(0.0), px(1.0)),
-                        );
-                    }
-                } else if last_price_y.is_finite() {
-                    *last_price_y = f32::NAN;
-                    let _ = window
-                        .set_layout_style(*last_price_box, LayoutStyle::default().display_none());
-                }
-            }
-            PaneBadgeDom::Sub { badges } => {
+        let is_main_slot = matches!(pane_dom.badges, PaneBadgeDom::Main { .. });
+        let main_occ_span = if is_main_slot {
+            sync_main_last_price_badge(
+                window,
+                theme,
+                &mut pane_dom.badges,
+                scene.last_price_marker.as_ref(),
+                pane_h,
+                countdown,
+            )
+        } else {
+            if let PaneBadgeDom::Sub { badges } = &mut pane_dom.badges {
                 let used = scene.sub_value_badges.len().min(MAX_INDICATOR_LINES);
                 for (i, badge) in scene.sub_value_badges.iter().enumerate().take(used) {
                     let dom = &mut badges[i];
@@ -1467,7 +1499,8 @@ impl PersistentChartOverlay {
                     }
                 }
             }
-        }
+            None
+        };
 
         let mut used_y = 0usize;
         for tick in &scene.y_ticks {
@@ -1475,12 +1508,14 @@ impl PersistentChartOverlay {
                 break;
             }
             let ty = (tick.y - 7.5).clamp(0.0, (pane_h - 15.0).max(0.0)).round();
-            let tick_bot = ty + 15.0;
-            let occluded = occupied_spans[..occupied_count]
-                .iter()
-                .any(|&(b_top, b_bot)| ty < b_bot && tick_bot > b_top);
-            if occluded {
-                continue;
+            if !is_main_slot {
+                let tick_bot = ty + 15.0;
+                let occluded = occupied_spans[..occupied_count]
+                    .iter()
+                    .any(|&(b_top, b_bot)| ty < b_bot && tick_bot > b_top);
+                if occluded {
+                    continue;
+                }
             }
             let node = pane_dom.y_tick_nodes[used_y];
             window.set_text(node, tick.label.clone());
@@ -1504,6 +1539,19 @@ impl PersistentChartOverlay {
                     LayoutStyle::default().display_none(),
                 );
             }
+            if pane_dom.y_tick_occluded[i] {
+                pane_dom.y_tick_occluded[i] = false;
+                window.set_motion_scalar(pane_dom.y_tick_nodes[i], PropertyKind::Opacity, 1.0);
+            }
+        }
+        if is_main_slot {
+            sync_main_y_tick_occlusion(
+                window,
+                &pane_dom.y_tick_nodes,
+                &pane_dom.y_tick_y,
+                &mut pane_dom.y_tick_occluded,
+                main_occ_span,
+            );
         }
     }
 
@@ -1997,4 +2045,95 @@ fn mono_legend_style(theme: &Theme, color: Color) -> TextStyle {
     ts.tabular_nums = true;
     ts.wrap = TextWrap::NoWrap;
     ts
+}
+
+fn sync_main_last_price_badge(
+    window: &mut Window,
+    theme: &Theme,
+    badges: &mut PaneBadgeDom,
+    marker_opt: Option<&LastPriceMarker>,
+    pane_h: f32,
+    countdown: Option<&str>,
+) -> Option<(f32, f32)> {
+    let PaneBadgeDom::Main {
+        last_price_box,
+        last_price_shown,
+        last_price_y,
+        last_price_bg,
+        last_price_text,
+        countdown_text,
+        countdown_visible,
+    } = badges
+    else {
+        return None;
+    };
+
+    if let Some(marker) = marker_opt {
+        let bg = theme.market_color(marker.is_up);
+        if *last_price_bg != Some(bg) {
+            *last_price_bg = Some(bg);
+            let _ = window.set_visual_style(
+                *last_price_box,
+                VisualStyle::default()
+                    .with_background(bg)
+                    .with_radius(theme.radius.micro),
+            );
+        }
+        window.set_text(*last_price_text, marker.label.clone());
+        sync_countdown_node(window, *countdown_text, countdown_visible, countdown);
+        if !*last_price_shown {
+            *last_price_shown = true;
+            let _ = window.set_layout_style(
+                *last_price_box,
+                LayoutStyle::default()
+                    .column()
+                    .absolute()
+                    .inset_xy(px(2.0), px(0.0))
+                    .width(px(Y_AXIS_WIDTH - 4.0))
+                    .padding(LogicalEdges::xy(px(4.0), px(2.0)))
+                    .gap(px(0.0), px(1.0)),
+            );
+        }
+        let box_h = if *countdown_visible { 34.0 } else { 20.0 };
+        let dpr = window.scale().value().max(1.0);
+        let ty = snap_clamped_physical(marker.y - box_h * 0.5, (pane_h - box_h).max(0.0), dpr);
+        if *last_price_y != ty {
+            *last_price_y = ty;
+            window.set_motion_scalar(*last_price_box, PropertyKind::TranslateY, ty);
+        }
+        Some((ty - 1.0, ty + box_h + 1.0))
+    } else {
+        if *last_price_shown || last_price_y.is_finite() {
+            *last_price_shown = false;
+            *last_price_y = f32::NAN;
+            window.set_motion_scalar(*last_price_box, PropertyKind::TranslateY, 0.0);
+            let _ =
+                window.set_layout_style(*last_price_box, LayoutStyle::default().display_none());
+        }
+        None
+    }
+}
+
+fn sync_main_y_tick_occlusion(
+    window: &mut Window,
+    y_tick_nodes: &[NodeId; PANE_Y_TICK_POOL],
+    y_tick_y: &[f32; PANE_Y_TICK_POOL],
+    y_tick_occluded: &mut [bool; PANE_Y_TICK_POOL],
+    occ_span: Option<(f32, f32)>,
+) {
+    for i in 0..PANE_Y_TICK_POOL {
+        let ty = y_tick_y[i];
+        if !ty.is_finite() {
+            continue;
+        }
+        let occ = occ_span.is_some_and(|(b_top, b_bot)| ty < b_bot && (ty + 15.0) > b_top);
+        if y_tick_occluded[i] != occ {
+            y_tick_occluded[i] = occ;
+            window.set_motion_scalar(
+                y_tick_nodes[i],
+                PropertyKind::Opacity,
+                if occ { 0.0 } else { 1.0 },
+            );
+        }
+    }
 }

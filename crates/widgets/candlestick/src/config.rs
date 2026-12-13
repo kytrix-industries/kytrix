@@ -1,6 +1,7 @@
 use market_model::{Adjustment, TimeFrame};
 use serde::{Deserialize, Serialize};
 use smol_str::{SmolStr, format_smolstr};
+use ui::kit::icon::IconName;
 use widget::prelude::{LanguageState, WidgetConfig, WidgetConfigSchemaVersion};
 
 pub const PERIOD_MIN: u16 = 1;
@@ -28,6 +29,51 @@ pub const QUICK_TIMEFRAMES: [TimeFrame; 9] = [
     TimeFrame::Week1,
     TimeFrame::Month1,
 ];
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ChartStyle {
+    #[default]
+    Candles,
+    HollowCandles,
+    Bars,
+    Line,
+    StepLine,
+}
+
+impl ChartStyle {
+    pub const ALL: [Self; 5] = [
+        Self::Candles,
+        Self::HollowCandles,
+        Self::Bars,
+        Self::Line,
+        Self::StepLine,
+    ];
+
+    pub const fn label_key(self) -> &'static str {
+        match self {
+            Self::Candles => "widget.candlestick.style.candles",
+            Self::HollowCandles => "widget.candlestick.style.hollow_candles",
+            Self::Bars => "widget.candlestick.style.ohlc_bars",
+            Self::Line => "widget.candlestick.style.line",
+            Self::StepLine => "widget.candlestick.style.step_line",
+        }
+    }
+
+    pub const fn icon(self) -> IconName {
+        match self {
+            Self::Candles => IconName::ChartCandles,
+            Self::HollowCandles => IconName::ChartHollowCandles,
+            Self::Bars => IconName::ChartOhlcBars,
+            Self::Line => IconName::ChartLine,
+            Self::StepLine => IconName::ChartStepLine,
+        }
+    }
+
+    pub const fn uses_close_extrema(self) -> bool {
+        matches!(self, Self::Line | Self::StepLine)
+    }
+}
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -554,6 +600,8 @@ impl CandlestickIndicatorConfig {
 pub struct CandlestickTabConfig {
     #[serde(rename = "timeframe", default = "default_timeframe")]
     pub timeframe: TimeFrame,
+    #[serde(rename = "chart_style", default)]
+    pub chart_style: ChartStyle,
     #[serde(rename = "adjustment", default)]
     pub adjustment: Adjustment,
     #[serde(rename = "price_scale", default)]
@@ -572,6 +620,7 @@ impl Default for CandlestickTabConfig {
     fn default() -> Self {
         Self {
             timeframe: TimeFrame::Minute1,
+            chart_style: ChartStyle::Candles,
             adjustment: Adjustment::None,
             price_scale: PriceScaleMode::Linear,
             time_zone: ChartTimeZone::Local,

@@ -535,6 +535,7 @@ widget:
     axis_reset_x: Reset X
     axis_reset_y: Reset Y
     chart: Candlestick chart
+    chart_style: Chart style
     contracts: Contracts
     go_to: Go to date
     go_to_date: Date (YYYY-MM-DD)
@@ -586,6 +587,12 @@ widget:
     scale_percent: Percentage
     select_instrument: Select instrument
     select_instrument_prompt: Select an instrument to view candlestick data
+    style:
+      candles: Candles
+      hollow_candles: Hollow candles
+      line: Line
+      ohlc_bars: Bars
+      step_line: Step line
     ticker:
       change_24h_prefix: '24h change: '
       change_percent_24h_prefix: '24h change %: '

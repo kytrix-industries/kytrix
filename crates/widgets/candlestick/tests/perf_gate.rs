@@ -6,16 +6,16 @@ use std::{
 
 use candlestick::{
     CandlePoint, CandleStore, CandlestickIndicatorConfig, CandlestickTabConfig, CandlestickWidget,
-    PaneId as ChartPaneId,
+    ChartStyle, LiveBarVisual, PaneId as ChartPaneId,
     indicators::IndicatorEngine,
-    scene::{SceneScratch, build_chart_panes_scene},
+    scene::{SceneScratch, build_chart_panes_scene, try_build_main_live_fast_path},
     store::MAX_CANDLES,
     toolbar::{
         TickerLabels, TickerMeta, TickerSlot, TickerState, build_item_tooltip,
         format_full_decimal_grouped,
     },
     viewport::{ChartViewport, DEFAULT_RIGHT_OFFSET, DirtyPanes, PaneYManual},
-    widget::{base_chart_builds_total, pane_chart_builds_total},
+    widget::{base_chart_builds_total, live_chart_builds_total, pane_chart_builds_total},
 };
 use data_core::{
     BoxFuture, DataStream, Decimal, StreamProducer, UnixMillis, data_stream_channel, parse_decimal,
@@ -469,6 +469,7 @@ fn perf_gate_suite() {
             &theme,
             DirtyPanes::ALL,
             true,
+            None,
             &mut scratch,
         );
         lod_rendered = out.rendered_bars;
@@ -499,6 +500,7 @@ fn perf_gate_suite() {
             &theme,
             DirtyPanes::single(ChartPaneId::Rsi),
             false,
+            None,
             &mut scratch,
         );
         black_box(out.rebuilt_panes);
@@ -507,6 +509,87 @@ fn perf_gate_suite() {
         name: "candlestick_single_pane_20k_scene_build_us",
         median_us: single_pane_us,
         max_us_redline: 800.0,
+    });
+
+    let mut lod_all5_max_us = 0.0f64;
+    for style in ChartStyle::ALL {
+        let mut style_cfg = tab_cfg.clone();
+        style_cfg.chart_style = style;
+        let style_us = measure_median_us(3, 15, || {
+            let out = build_chart_panes_scene(
+                &mut store_20k,
+                &engine,
+                &style_cfg,
+                &vp_lod,
+                1000.0,
+                600.0,
+                2,
+                UtcOffset::UTC,
+                &theme,
+                DirtyPanes::ALL,
+                true,
+                None,
+                &mut scratch,
+            );
+            black_box(out.rendered_bars);
+        });
+        lod_all5_max_us = lod_all5_max_us.max(style_us);
+    }
+    metrics.push(Metric {
+        name: "candlestick_20k_lod_all5_styles_max_us",
+        median_us: lod_all5_max_us,
+        max_us_redline: 2_500.0,
+    });
+
+    let vp_direct = ChartViewport::default();
+    let last_pt_20k = store_20k.latest_point().expect("latest 20k");
+    let mut fast_base_cfg = tab_cfg.clone();
+    let mut fast_path_max_us = 0.0f64;
+    for style in ChartStyle::ALL {
+        fast_base_cfg.chart_style = style;
+        let seeded = build_chart_panes_scene(
+            &mut store_20k,
+            &engine,
+            &fast_base_cfg,
+            &vp_direct,
+            1000.0,
+            600.0,
+            2,
+            UtcOffset::UTC,
+            &theme,
+            DirtyPanes::ALL,
+            true,
+            Some(LiveBarVisual::settled(last_pt_20k)),
+            &mut scratch,
+        );
+        let cache = seeded.main_base_cache.expect("main base cache");
+        let vis = LiveBarVisual {
+            open: last_pt_20k.open,
+            high: last_pt_20k.high,
+            low: last_pt_20k.low,
+            close: (last_pt_20k.open + last_pt_20k.close) * 0.5,
+            real_close: last_pt_20k.close,
+            glow_pulse: 0.5,
+        };
+        let fp_us = measure_median_us(20, 101, || {
+            let out = try_build_main_live_fast_path(
+                &cache,
+                &store_20k,
+                &engine,
+                &fast_base_cfg,
+                &vp_direct,
+                vis,
+                2,
+                &theme,
+            );
+            black_box(out.is_some());
+        });
+        fast_path_max_us = fast_path_max_us.max(fp_us);
+    }
+    metrics.push(Metric {
+        name: "candlestick_live_anim_fast_path_us",
+        median_us: fast_path_max_us,
+        max_us_redline: 100.0,
     });
 
     let base_ts = 1_700_000_000_000i64;
@@ -875,6 +958,89 @@ fn perf_gate_suite() {
         name: "candlestick_live_ticker_toolbar_frame_us",
         median_us: live_ticker_us,
         max_us_redline: 10_000.0,
+    });
+
+    harness.pump_until_idle(60);
+    let mut anim_nodes_churn = 0u64;
+    let anim_nodes_base = harness.dom_nodes().len();
+    let anim_base_before = base_chart_builds_total();
+    let anim_live_before = live_chart_builds_total();
+    hub.push_ticker(Ticker {
+        listing: ticker_listing.clone(),
+        timestamp: UnixMillis::new(last_ts + 500 + (t_seq + 5) * 10).unwrap(),
+        monotonic_id: Some(t_seq + 5),
+        open: dec(60_000.0),
+        high: Some(dec(62_500.0)),
+        low: Some(dec(59_100.0)),
+        last: dec(60_150.0),
+        volume: dec(12_345.678),
+        quote_volume: Some(dec(742_000_000.12)),
+        mark_price: None,
+        index_price: None,
+    });
+    for _ in 0..15 {
+        harness.pump_frame(16.6);
+        let cur = harness.dom_nodes().len();
+        anim_nodes_churn = anim_nodes_churn.max(cur.abs_diff(anim_nodes_base) as u64);
+    }
+    let _ = harness.pump_until_idle(60);
+    let anim_base_rebuilds = base_chart_builds_total().saturating_sub(anim_base_before);
+    let _anim_live_builds = live_chart_builds_total().saturating_sub(anim_live_before);
+    let mut post_anim_non_idle = 0u64;
+    for _ in 0..8 {
+        if !harness.pump_frame(16.6).idle {
+            post_anim_non_idle += 1;
+        }
+    }
+    invariants.push(Invariant {
+        name: "candlestick_live_anim_in_range_zero_base_rebuilds",
+        actual: anim_base_rebuilds,
+        limit: 0,
+        passed: anim_base_rebuilds == 0,
+    });
+    invariants.push(Invariant {
+        name: "candlestick_live_anim_zero_node_churn",
+        actual: anim_nodes_churn,
+        limit: 0,
+        passed: anim_nodes_churn == 0,
+    });
+    invariants.push(Invariant {
+        name: "candlestick_live_anim_settles_to_zero_redraw",
+        actual: post_anim_non_idle,
+        limit: 0,
+        passed: post_anim_non_idle == 0,
+    });
+
+    let style_nodes_before = harness.dom_nodes().len();
+    let style_btn = find_node_by_a11y(harness.window(), accesskit::Role::ComboBox, "Chart style")
+        .expect("chart style combobox");
+    harness.click(
+        style_btn.x + style_btn.width * 0.5,
+        style_btn.y + style_btn.height * 0.5,
+    );
+    harness.pump_frames(3, 16.6);
+    let style_panes_before = pane_chart_builds_total();
+    let opt = find_node_by_a11y(
+        harness.window(),
+        accesskit::Role::ListBoxOption,
+        "Hollow candles",
+    )
+    .expect("hollow candles option");
+    harness.click(opt.x + opt.width * 0.5, opt.y + opt.height * 0.5);
+    let _ = harness.pump_until_idle(60);
+    let style_pane_rebuilds = pane_chart_builds_total().saturating_sub(style_panes_before);
+    let style_node_churn = harness.dom_nodes().len().abs_diff(style_nodes_before) as u64;
+    invariants.push(Invariant {
+        name: "candlestick_style_switch_rebuilds_only_main_pane",
+        actual: style_pane_rebuilds,
+        limit: 1,
+        passed: style_pane_rebuilds == 1,
+    });
+    invariants.push(Invariant {
+        name: "candlestick_style_switch_zero_node_churn",
+        actual: style_node_churn,
+        limit: 0,
+        passed: style_node_churn == 0,
     });
 
     let json = format_json(backend_name, &invariants, &metrics);

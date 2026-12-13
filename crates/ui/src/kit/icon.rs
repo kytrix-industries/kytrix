@@ -19,17 +19,20 @@ const ICON_CACHE_MAX_BYTES: usize = 8 * 1024 * 1024;
 macro_rules! define_icons {
     (
         phosphor { $($p_variant:ident => $p_file:literal),* $(,)? }
+        chart { $($c_variant:ident => $c_file:literal),* $(,)? }
         branding { $($b_variant:ident => $b_file:literal),* $(,)? }
     ) => {
         #[repr(u8)]
         #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
         pub enum IconName {
             $($p_variant,)*
+            $($c_variant,)*
             $($b_variant,)*
         }
         impl IconName {
             pub const ALL: &'static [Self] = &[
                 $(Self::$p_variant,)*
+                $(Self::$c_variant,)*
                 $(Self::$b_variant,)*
             ];
             pub const fn resource_id(self) -> ResourceId {
@@ -42,6 +45,7 @@ macro_rules! define_icons {
             pub const fn svg_source(self) -> &'static str {
                 match self {
                     $(Self::$p_variant => include_str!(concat!("../../assets/phosphor-icons/assets/regular/", $p_file, ".svg")),)*
+                    $(Self::$c_variant => include_str!(concat!("../../assets/chart/", $c_file, ".svg")),)*
                     $(Self::$b_variant => include_str!(concat!("../../assets/branding/", $b_file, ".svg")),)*
                 }
             }
@@ -77,6 +81,13 @@ define_icons! {
         RowsPlusBottom => "rows-plus-bottom", RowsPlusTop => "rows-plus-top",
         LightningA => "lightning-a", Coins => "coins", CaretLineRight => "caret-line-right",
         ArrowLineUp => "arrow-line-up", ArrowLineDown => "arrow-line-down", Coin => "coin",
+    }
+    chart {
+        ChartCandles => "candles",
+        ChartHollowCandles => "hollow-candles",
+        ChartOhlcBars => "ohlc-bars",
+        ChartLine => "line",
+        ChartStepLine => "step-line",
     }
     branding {
         BrandBinance => "binance",

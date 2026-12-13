@@ -6,7 +6,7 @@ use wgpu::*;
 
 use crate::{
     animation::{GpuMotionSlot, MotionTable},
-    chart::GpuChartVertex,
+    chart::{GpuChartGlow, GpuChartVertex},
     resources::ResourceId,
     scene::{
         BackdropBlurItem, BatchPlan, DisplayList, EffectQuad, GpuAmbientBackdrop, GpuClipEntry,
@@ -193,23 +193,25 @@ const_idx!(
     B_TEX = 3,
     B_CVB = 4,
     B_CIB = 5,
-    B_CMETA = 6
+    B_CMETA = 6,
+    B_CGLOW = 7
 );
-const_idx!(BG_FRAME = 0, BG_QUAD = 1, BG_TEX = 2, BG_CHART = 3);
+const_idx!(BG_FRAME = 0, BG_QUAD = 1, BG_TEX = 2, BG_CHART = 3, BG_CGLOW = 4);
 const_idx!(
     P_QUAD = 0,
     P_TEX = 1,
     P_CHART = 2,
-    P_LAYER = 3,
-    P_KAWASE_DOWN = 4,
-    P_BD_COMP = 5,
-    P_AMBIENT = 6
+    P_CHART_GLOW = 3,
+    P_LAYER = 4,
+    P_KAWASE_DOWN = 5,
+    P_BD_COMP = 6,
+    P_AMBIENT = 7
 );
 
 pub(crate) struct RenderPipelines {
     pub format: TextureFormat,
     bgls: [BindGroupLayout; 5],
-    pipes: [RenderPipeline; 7],
+    pipes: [RenderPipeline; 8],
     linear_sampler: Sampler,
     atlas_pages: Vec<(Texture, BindGroup, AtlasKind, u64, u64)>,
     atlas_seq: u64,
@@ -217,8 +219,8 @@ pub(crate) struct RenderPipelines {
     frame_uniform: Buffer,
     ambient_uniform: Buffer,
     ambient_bg: BindGroup,
-    bufs: [DynBuf; 7],
-    bgs: [BindGroup; 4],
+    bufs: [DynBuf; 8],
+    bgs: [BindGroup; 5],
     chart_ranges: Vec<(u32, u32, i32)>,
     chart_tris: usize,
     image_keys: Vec<Option<(ResourceId, u32, u32)>>,
@@ -273,6 +275,7 @@ impl RenderPipelines {
             sh!("shaders/quad.wgsl"),
             sh!("shaders/tex.wgsl"),
             sh!("shaders/chart.wgsl"),
+            sh!("shaders/chart_glow.wgsl"),
             sh!("shaders/backdrop.wgsl"),
             sh!("shaders/ambient.wgsl"),
         ];
@@ -298,17 +301,18 @@ impl RenderPipelines {
             (0, 0, "vs_quad", "fs_quad", false, true),
             (1, 1, "vs_tex", "fs_tex", false, true),
             (0, 2, "vs_chart", "fs_chart", true, true),
-            (2, 3, "vs_fullscreen", "fs_layer", false, true),
-            (2, 3, "vs_fullscreen", "fs_kawase_down", false, false),
+            (0, 3, "vs_chart_glow", "fs_chart_glow", false, true),
+            (2, 4, "vs_fullscreen", "fs_layer", false, true),
+            (2, 4, "vs_fullscreen", "fs_kawase_down", false, false),
             (
                 2,
-                3,
+                4,
                 "vs_backdrop_composite",
                 "fs_backdrop_composite",
                 false,
                 true,
             ),
-            (3, 4, "vs_ambient", "fs_ambient", false, false),
+            (3, 5, "vs_ambient", "fs_ambient", false, false),
         ];
         let pipes = std::array::from_fn(|i| {
             let (pi, si, vs, fs, cvb, pm) = spec[i];
@@ -374,6 +378,7 @@ impl RenderPipelines {
             (256, size_of::<GpuChartVertex>(), BufferUsages::VERTEX),
             (512, 4, BufferUsages::INDEX),
             (16, 16, su),
+            (16, size_of::<GpuChartGlow>(), su),
         ]
         .map(|(n, sz, u)| DynBuf::new(dev, sz as u64 * n, u));
         let bgs = [
@@ -385,6 +390,7 @@ impl RenderPipelines {
             buf_bg(dev, &bgls[1], &[&bufs[B_QUADS].0]),
             buf_bg(dev, &bgls[1], &[&bufs[B_TEX].0]),
             buf_bg(dev, &bgls[1], &[&bufs[B_CMETA].0]),
+            buf_bg(dev, &bgls[1], &[&bufs[B_CGLOW].0]),
         ];
         Self {
             format,
@@ -799,6 +805,7 @@ impl RenderPipelines {
         self.bufs[B_CVB].write_bytes(dev, q, bytemuck::cast_slice(&self.chart_scratch.0));
         self.bufs[B_CIB].write_bytes(dev, q, bytemuck::cast_slice(&self.chart_scratch.1));
         self.upload_storage(dev, q, B_CMETA, BG_CHART, &cmeta);
+        self.upload_storage(dev, q, B_CGLOW, BG_CGLOW, &dl.chart_glows);
     }
 
     fn upload_images(&mut self, dev: &Device, q: &Queue, dl: &DisplayList) {
@@ -906,6 +913,13 @@ impl RenderPipelines {
                     pass.draw_indexed(fi..fi + ic, bv, idx..idx + 1);
                 }
             }
+            DrawBatch::ChartGlows { start, count } => {
+                if count > 0 {
+                    pass.set_pipeline(&self.pipes[P_CHART_GLOW]);
+                    pass.set_bind_group(1, &self.bgs[BG_CGLOW], &[]);
+                    pass.draw(0..6, start..start + count);
+                }
+            }
         }
     }
 }
@@ -922,6 +936,10 @@ enum DrawBatch {
         source: TexSource,
     },
     Chart(u32),
+    ChartGlows {
+        start: u32,
+        count: u32,
+    },
 }
 
 fn as_draw_batch(batch: RenderBatch) -> Option<DrawBatch> {
@@ -937,6 +955,7 @@ fn as_draw_batch(batch: RenderBatch) -> Option<DrawBatch> {
             source,
         }),
         RenderBatch::Chart(idx) => Some(DrawBatch::Chart(idx)),
+        RenderBatch::ChartGlows { start, count } => Some(DrawBatch::ChartGlows { start, count }),
         RenderBatch::PushLayer { .. } | RenderBatch::PopLayer | RenderBatch::BackdropBlur(_) => {
             None
         }

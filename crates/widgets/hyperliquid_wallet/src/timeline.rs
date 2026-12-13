@@ -263,7 +263,6 @@ pub fn build_timeline_chart(input: TimelineChartInput<'_>) -> BuiltTimelineChart
                 base_color.with_opacity(0.86)
             },
         );
-        bar.corner_radius = 4.0;
         if is_hovered {
             bar = bar.with_glow(palette.glow.beacon_width, palette.glow.beacon_alpha);
         }

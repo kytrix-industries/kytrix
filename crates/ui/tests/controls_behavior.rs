@@ -14,7 +14,7 @@ use ui::{
     },
     event::{ImeEvent, KeyCode, Modifiers},
     headless::{HeadlessApp, HeadlessBackend},
-    kit::{context::UiContext, surface::CanvasRoot},
+    kit::{context::UiContext, icon::IconName, surface::CanvasRoot},
     math::{LogicalEdges, LogicalSize, ScaleFactor, px},
     style::LayoutStyle,
     theme::Theme,
@@ -201,4 +201,126 @@ fn text_input_ime_select_menu_dialog_and_markdown_a11y() {
         w.build_a11y_update()
     };
     assert!(a11y_update.expect("a11y").nodes.len() > 8);
+}
+
+#[test]
+fn select_icon_only_trigger_option_icons_tooltip_and_keyboard_sync() {
+    let mut headless = HeadlessApp::new(HeadlessBackend::WgpuAuto);
+    let win = headless
+        .create_window(
+            "icon-select-test",
+            LogicalSize::new(px(480.0), px(320.0)),
+            ScaleFactor::ONE,
+        )
+        .expect("create window");
+
+    let selected_idx = Arc::new(AtomicUsize::new(0));
+    let selected_cb = Arc::clone(&selected_idx);
+
+    let (trigger, text_select_trigger) = {
+        let w = headless.window_mut(win).expect("window");
+        let mut ctx = UiContext::new(w, Theme::dark());
+        let root = CanvasRoot::mount(
+            &mut ctx,
+            LayoutStyle::default()
+                .row()
+                .padding(LogicalEdges::all(px(16.0)))
+                .gap(px(12.0), px(0.0)),
+        );
+        let icon_trigger = Select::new(
+            vec![
+                SelectOption::new("candles", "Candles").icon(IconName::ChartCandles),
+                SelectOption::new("hollow", "Hollow Candles").icon(IconName::ChartHollowCandles),
+                SelectOption::new("bars", "OHLC Bars").icon(IconName::ChartOhlcBars),
+                SelectOption::new("line", "Line").icon(IconName::ChartLine),
+                SelectOption::new("step", "Step Line").icon(IconName::ChartStepLine),
+            ],
+            Some(0),
+        )
+        .fit_content(true)
+        .icon_only_trigger(true)
+        .tooltip("Chart Style: Candles")
+        .mount_with(&mut ctx, root, move |idx| {
+            selected_cb.store(idx, Ordering::SeqCst);
+        });
+
+        let text_trigger = Select::new(
+            vec![
+                SelectOption::new("candles", "Candles").icon(IconName::ChartCandles),
+                SelectOption::new("hollow", "Hollow Candles").icon(IconName::ChartHollowCandles),
+            ],
+            Some(0),
+        )
+        .fit_content(true)
+        .mount(&mut ctx, root);
+
+        (icon_trigger, text_trigger)
+    };
+
+    headless.step_window(win, 16.0).expect("initial step");
+
+    let (icon_rect, text_rect, init_res_id) = {
+        let w = headless.window(win).unwrap();
+        let ir = w.node_rect(trigger).expect("icon trigger rect");
+        let tr = w.node_rect(text_select_trigger).expect("text trigger rect");
+        let children = w.children(trigger);
+        assert_eq!(children.len(), 2, "icon-only trigger must have icon + chevron only");
+        assert!(w.text_content(children[0]).is_none());
+        let img = w.image_content(children[0]).expect("trigger icon image");
+        assert_eq!(w.a11y_value(trigger), Some("Candles"));
+        assert_eq!(w.tooltip(trigger), Some("Chart Style: Candles"));
+        (ir, tr, img.resource_id)
+    };
+    assert!(
+        icon_rect.size.width.value() < text_rect.size.width.value(),
+        "icon-only trigger ({}) must be narrower than labeled trigger ({})",
+        icon_rect.size.width.value(),
+        text_rect.size.width.value()
+    );
+    assert_eq!(init_res_id, IconName::ChartCandles.resource_id());
+
+    headless.click(
+        win,
+        icon_rect.origin.x.value() + icon_rect.size.width.value() * 0.5,
+        icon_rect.origin.y.value() + icon_rect.size.height.value() * 0.5,
+    );
+    headless.step_window(win, 16.0).expect("open popup");
+    assert!(headless.window(win).unwrap().has_open_popups());
+
+    headless.key_tap(win, KeyCode::ArrowDown, Modifiers::default());
+    headless.step_window(win, 16.0).expect("arrow down");
+    assert_eq!(selected_idx.load(Ordering::SeqCst), 1);
+    {
+        let w = headless.window(win).unwrap();
+        let children = w.children(trigger);
+        let img = w.image_content(children[0]).expect("updated trigger icon");
+        assert_eq!(img.resource_id, IconName::ChartHollowCandles.resource_id());
+        assert_eq!(w.a11y_value(trigger), Some("Hollow Candles"));
+    }
+
+    headless.key_tap(win, KeyCode::ArrowDown, Modifiers::default());
+    headless.key_tap(win, KeyCode::ArrowDown, Modifiers::default());
+    headless.step_window(win, 16.0).expect("arrow down x2");
+    assert_eq!(selected_idx.load(Ordering::SeqCst), 3);
+    {
+        let w = headless.window(win).unwrap();
+        let children = w.children(trigger);
+        let img = w.image_content(children[0]).expect("line trigger icon");
+        assert_eq!(img.resource_id, IconName::ChartLine.resource_id());
+        assert_eq!(w.a11y_value(trigger), Some("Line"));
+    }
+
+    headless.key_tap(win, KeyCode::ArrowUp, Modifiers::default());
+    headless.step_window(win, 16.0).expect("arrow up");
+    assert_eq!(selected_idx.load(Ordering::SeqCst), 2);
+    {
+        let w = headless.window(win).unwrap();
+        let children = w.children(trigger);
+        let img = w.image_content(children[0]).expect("bars trigger icon");
+        assert_eq!(img.resource_id, IconName::ChartOhlcBars.resource_id());
+        assert_eq!(w.a11y_value(trigger), Some("OHLC Bars"));
+    }
+
+    headless.key_tap(win, KeyCode::Escape, Modifiers::default());
+    headless.step_window(win, 16.0).expect("close popup");
 }

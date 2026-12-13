@@ -1,7 +1,10 @@
 use std::sync::Arc;
 
 use ui::{
-    chart::{BarInstance, ChartContent, ChartLayer, DiscInstance, PolylineLayer},
+    chart::{
+        ActiveBarGlow, ActiveBarGlowShape, BarInstance, ChartContent, ChartLayer, DiscInstance,
+        PolylineLayer,
+    },
     color::Color,
     headless::{HeadlessApp, HeadlessBackend, RgbaImage},
     math::{CornerRadii, LogicalPoint, LogicalSize, ScaleFactor, Vec2, px},
@@ -1173,5 +1176,278 @@ fn gpu_hardware_srgb_image_and_svg_tint_match_linear_blend_with_zero_dark_fringe
                 "dark fringe detected at ({x},{y}): {p:?}"
             );
         }
+    }
+}
+
+fn render_chart_once(
+    w_px: f32,
+    h_px: f32,
+    dpr: f32,
+    clear: Color,
+    content: ChartContent,
+) -> RgbaImage {
+    let mut app = HeadlessApp::new(HeadlessBackend::WgpuAuto);
+    let win = app
+        .create_window(
+            "sdf-glow-test",
+            LogicalSize::new(px(w_px), px(h_px)),
+            ScaleFactor::new(dpr),
+        )
+        .expect("win");
+    {
+        let w = app.window_mut(win).expect("w");
+        w.set_clear_color(clear);
+        let root = w.root();
+        let _ = w.set_layout_style(root, LayoutStyle::default().fill());
+        w.create_chart(
+            root,
+            ChartNodeId(901),
+            LayoutStyle::default().fill(),
+            VisualStyle::default(),
+            content,
+        )
+        .expect("chart");
+    }
+    app.step_window(win, 16.0).expect("step");
+    app.readback(win).expect("readback")
+}
+
+#[test]
+fn chart_sdf_active_bar_glow_all_shapes_and_pulse_pixel_verified() {
+    let bg = Color::hex(0x0F1115);
+    let green = Color::hex(0x16B882);
+    let accent = Color::hex(0xDDD6C7);
+
+    let mut solid_c = ChartContent::new();
+    solid_c.push_active_glow(ActiveBarGlow {
+        shape: ActiveBarGlowShape::SolidCandle {
+            x_center: 100.0,
+            body_width: 14.0,
+            open_y: 120.0,
+            close_y: 80.0,
+            wick_width: 1.0,
+            wick_top: 45.0,
+            wick_bottom: 155.0,
+        },
+        color: green,
+        inner_sigma: 2.6,
+        outer_sigma: 10.5,
+        inner_alpha: 0.24,
+        outer_alpha: 0.12,
+    });
+    solid_c.push_bars(vec![BarInstance::candle(
+        100.0, 14.0, 120.0, 80.0, 45.0, 155.0, green,
+    )]);
+    let solid_img = render_chart_once(200.0, 200.0, 1.0, bg, solid_c);
+    let bg_l = luma_at(&solid_img, 10, 10);
+    let body_l = luma_at(&solid_img, 100, 100);
+    let body_near = luma_at(&solid_img, 109, 100);
+    let body_mid = luma_at(&solid_img, 114, 100);
+    let body_far = luma_at(&solid_img, 126, 100);
+    assert!(
+        body_l > body_near + 30.0
+            && body_near > body_mid + 1.5
+            && body_mid > body_far + 0.5
+            && body_far >= bg_l,
+        "solid candle body glow must decay smoothly: body={body_l} near={body_near} mid={body_mid} far={body_far} bg={bg_l}"
+    );
+    let wick_near = luma_at(&solid_img, 103, 60);
+    let wick_mid = luma_at(&solid_img, 108, 60);
+    let wick_far = luma_at(&solid_img, 120, 60);
+    assert!(
+        wick_near > wick_mid + 1.0 && wick_mid > wick_far && wick_near > bg_l + 4.0,
+        "solid candle upper wick must also emit soft glow: near={wick_near} mid={wick_mid} far={wick_far} bg={bg_l}"
+    );
+    let edge_in = luma_at(&solid_img, 138, 100);
+    let edge_out = luma_at(&solid_img, 146, 100);
+    assert!(
+        (edge_in - edge_out).abs() < 3.0,
+        "solid glow must vanish before quad boundary without clip edge: in={edge_in} out={edge_out}"
+    );
+
+    let mut hollow_c = ChartContent::new();
+    hollow_c.push_active_glow(ActiveBarGlow {
+        shape: ActiveBarGlowShape::HollowCandle {
+            x_center: 100.0,
+            body_width: 18.0,
+            open_y: 130.0,
+            close_y: 70.0,
+            wick_width: 1.0,
+            wick_top: 40.0,
+            wick_bottom: 160.0,
+            stroke_width: 1.5,
+        },
+        color: green,
+        inner_sigma: 2.6,
+        outer_sigma: 10.5,
+        inner_alpha: 0.24,
+        outer_alpha: 0.12,
+    });
+    hollow_c.push_bars(vec![BarInstance::hollow_candle(
+        100.0, 18.0, 130.0, 70.0, 40.0, 160.0, 1.5, green,
+    )]);
+    let hollow_img = render_chart_once(200.0, 200.0, 1.0, bg, hollow_c);
+    let h_bg = luma_at(&hollow_img, 10, 10);
+    let cavity_l = luma_at(&hollow_img, 100, 100);
+    assert!(
+        (cavity_l - h_bg).abs() < 1.5,
+        "hollow candle cavity must remain 100% clean without interior glow mud: cavity={cavity_l} bg={h_bg}"
+    );
+    let h_border_l = luma_at(&hollow_img, 91, 100);
+    let h_outer_near = luma_at(&hollow_img, 112, 100);
+    let h_outer_mid = luma_at(&hollow_img, 118, 100);
+    let h_wick_near = luma_at(&hollow_img, 103, 55);
+    assert!(
+        h_border_l > h_bg + 50.0
+            && h_outer_near > h_outer_mid + 1.0
+            && h_outer_near > h_bg + 4.0
+            && h_wick_near > h_bg + 4.0,
+        "hollow candle must render crisp border + outer glow + split wick glow: border={h_border_l} near={h_outer_near} mid={h_outer_mid} wick={h_wick_near} bg={h_bg}"
+    );
+
+    let mut ohlc_c = ChartContent::new();
+    ohlc_c.push_active_glow(ActiveBarGlow {
+        shape: ActiveBarGlowShape::OhlcBar {
+            x_center: 100.0,
+            body_width: 16.0,
+            open_y: 120.0,
+            close_y: 80.0,
+            wick_top: 50.0,
+            wick_bottom: 150.0,
+            stroke_width: 1.5,
+        },
+        color: green,
+        inner_sigma: 2.6,
+        outer_sigma: 10.5,
+        inner_alpha: 0.24,
+        outer_alpha: 0.12,
+    });
+    ohlc_c.push_bars(vec![BarInstance::ohlc_bar(
+        100.0, 16.0, 120.0, 80.0, 50.0, 150.0, 1.5, green,
+    )]);
+    let ohlc_img = render_chart_once(200.0, 200.0, 1.0, bg, ohlc_c);
+    let o_bg = luma_at(&ohlc_img, 10, 10);
+    let o_stem = luma_at(&ohlc_img, 100, 100);
+    let o_open_tick = luma_at(&ohlc_img, 95, 120);
+    let o_close_tick = luma_at(&ohlc_img, 105, 80);
+    let o_near = luma_at(&ohlc_img, 104, 100);
+    let o_mid = luma_at(&ohlc_img, 110, 100);
+    assert!(
+        o_stem > o_bg + 60.0
+            && o_open_tick > o_bg + 60.0
+            && o_close_tick > o_bg + 60.0
+            && o_near > o_mid + 1.0
+            && o_near > o_bg + 4.0,
+        "ohlc bar must render stem, open/close ticks, and soft union glow: stem={o_stem} open={o_open_tick} close={o_close_tick} near={o_near} mid={o_mid} bg={o_bg}"
+    );
+
+    let make_tip = |spread_mul: f32, alpha_mul: f32| {
+        let mut c = ChartContent::new();
+        c.push_active_glow(ActiveBarGlow {
+            shape: ActiveBarGlowShape::SegmentTip {
+                tip: LogicalPoint::new(px(140.0), px(100.0)),
+                tip_radius: 2.5,
+                stroke_width: 1.5,
+                seg1_start: Some(LogicalPoint::new(px(70.0), px(100.0))),
+                seg2_start: None,
+            },
+            color: accent,
+            inner_sigma: 3.2 * spread_mul,
+            outer_sigma: 12.0 * spread_mul,
+            inner_alpha: 0.34 * alpha_mul,
+            outer_alpha: 0.14 * alpha_mul,
+        });
+        c.push_polyline(PolylineLayer::new(
+            vec![
+                LogicalPoint::new(px(70.0), px(100.0)),
+                LogicalPoint::new(px(140.0), px(100.0)),
+            ],
+            px(1.5),
+            accent,
+        ));
+        c.push_discs(vec![DiscInstance::new(
+            LogicalPoint::new(px(140.0), px(100.0)),
+            2.5,
+            accent,
+        )]);
+        render_chart_once(200.0, 200.0, 1.0, bg, c)
+    };
+
+    let tip_calm = make_tip(1.0, 1.0);
+    let tip_pulse = make_tip(1.35, 1.58);
+    let t_bg = luma_at(&tip_calm, 10, 10);
+    let tip_core = luma_at(&tip_calm, 140, 100);
+    let tip_r5 = luma_at(&tip_calm, 145, 100);
+    let tip_r12 = luma_at(&tip_calm, 152, 100);
+    let tip_r26 = luma_at(&tip_calm, 166, 100);
+    assert!(
+        tip_core > tip_r5 + 40.0 && tip_r5 > tip_r12 + 2.0 && tip_r12 > tip_r26 && tip_r5 > t_bg + 8.0,
+        "segment tip must emit smooth monotonic radial bloom: core={tip_core} r5={tip_r5} r12={tip_r12} r26={tip_r26} bg={t_bg}"
+    );
+    let trail_near_tip = luma_at(&tip_calm, 130, 104);
+    let trail_mid = luma_at(&tip_calm, 105, 104);
+    let trail_start = luma_at(&tip_calm, 74, 104);
+    assert!(
+        trail_near_tip > trail_mid && trail_mid >= trail_start,
+        "trailing segment glow must taper smoothly away from tip: near={trail_near_tip} mid={trail_mid} start={trail_start}"
+    );
+    let pulse_r8 = luma_at(&tip_pulse, 148, 100);
+    let calm_r8 = luma_at(&tip_calm, 148, 100);
+    let pulse_r16 = luma_at(&tip_pulse, 156, 100);
+    let calm_r16 = luma_at(&tip_calm, 156, 100);
+    assert!(
+        pulse_r8 > calm_r8 + 3.0 && pulse_r16 > calm_r16 + 1.5,
+        "reactive pulse must expand and brighten glow: r8 pulse={pulse_r8} vs calm={calm_r8}; r16 pulse={pulse_r16} vs calm={calm_r16}"
+    );
+}
+
+#[test]
+fn hollow_candle_and_ohlc_bar_physical_pixel_crispness_across_dprs() {
+    let bg = Color::hex(0x0E1014);
+    let green = Color::hex(0x16B882);
+    let red = Color::hex(0xE05A5A);
+
+    for dpr in [1.0f32, 1.25, 1.5, 2.0] {
+        let mut content = ChartContent::new();
+        content.push_bars(vec![
+            BarInstance::hollow_candle(60.0, 14.0, 110.0, 50.0, 24.0, 136.0, 1.5, green),
+            BarInstance::ohlc_bar(140.0, 14.0, 105.0, 55.0, 24.0, 136.0, 1.5, red),
+        ]);
+        let img = render_chart_once(200.0, 160.0, dpr, bg, content);
+        let bg_l = luma_at(&img, 4, 4);
+
+        let hollow_cx = (60.0 * dpr).round() as u32;
+        let hollow_cy = (80.0 * dpr).round() as u32;
+        assert!(
+            (luma_at(&img, hollow_cx, hollow_cy) - bg_l).abs() < 1.0,
+            "dpr={dpr}: hollow candle split wick must not enter cavity"
+        );
+        let upper_wick_y = (35.0 * dpr).round() as u32;
+        let lower_wick_y = (125.0 * dpr).round() as u32;
+        let upper_lit = (hollow_cx.saturating_sub(2)..=(hollow_cx + 2))
+            .any(|x| luma_at(&img, x, upper_wick_y) > bg_l + 40.0);
+        let lower_lit = (hollow_cx.saturating_sub(2)..=(hollow_cx + 2))
+            .any(|x| luma_at(&img, x, lower_wick_y) > bg_l + 40.0);
+        assert!(
+            upper_lit && lower_lit,
+            "dpr={dpr}: hollow candle upper and lower split wicks must render crisply"
+        );
+
+        let ohlc_cx = (140.0 * dpr).round() as u32;
+        let ohlc_stem_y = (80.0 * dpr).round() as u32;
+        let stem_lit = (ohlc_cx.saturating_sub(2)..=(ohlc_cx + 2))
+            .any(|x| luma_at(&img, x, ohlc_stem_y) > bg_l + 40.0);
+        let open_tick_x = (135.0 * dpr).round() as u32;
+        let open_tick_y = (105.0 * dpr).round() as u32;
+        let close_tick_x = (145.0 * dpr).round() as u32;
+        let close_tick_y = (55.0 * dpr).round() as u32;
+        let open_lit = (open_tick_y.saturating_sub(2)..=(open_tick_y + 2))
+            .any(|y| luma_at(&img, open_tick_x, y) > bg_l + 40.0);
+        let close_lit = (close_tick_y.saturating_sub(2)..=(close_tick_y + 2))
+            .any(|y| luma_at(&img, close_tick_x, y) > bg_l + 40.0);
+        assert!(
+            stem_lit && open_lit && close_lit,
+            "dpr={dpr}: ohlc bar stem and open/close ticks must render crisply"
+        );
     }
 }

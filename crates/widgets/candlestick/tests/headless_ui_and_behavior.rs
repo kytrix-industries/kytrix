@@ -7,9 +7,10 @@ use std::{
 };
 
 use candlestick::{
-    CandlestickTabConfig, CandlestickWidget, ChartTimeZone, IndicatorKind, PriceScaleMode,
+    CandlestickTabConfig, CandlestickWidget, ChartStyle, ChartTimeZone, IndicatorKind,
+    PriceScaleMode,
     time_axis::format_hover_timestamp,
-    widget::{base_chart_builds_total, pane_chart_builds_total},
+    widget::{base_chart_builds_total, live_chart_builds_total, pane_chart_builds_total},
 };
 use data_core::{
     BoxFuture, DataStream, Decimal, StreamProducer, UnixMillis, data_stream_channel, parse_decimal,
@@ -406,8 +407,9 @@ fn inspect_pane(window: &ui::app::Window, canvas_label: &str) -> PaneDomInfo {
     let row = window.parent(plot_wrapper).expect("pane_row");
     let yaxis_box = *window.children(row).last().expect("yaxis_box");
     let plot_children = window.children(canvas.id);
-    let crosshair_v = plot_children[1];
-    let crosshair_h = plot_children[2];
+    let ch_offset = if plot_children.len() >= 5 { 2 } else { 1 };
+    let crosshair_v = plot_children[ch_offset];
+    let crosshair_h = plot_children[ch_offset + 1];
     let hover_y_pill = window
         .children(yaxis_box)
         .into_iter()
@@ -4140,4 +4142,420 @@ fn timeframe_labels_localize_across_dropdown_quick_bar_and_tab_on_locale_switch(
     assert_eq!(h.window().a11y_value(tf_en_q1.id), Some("1Q"));
     assert_contains_text(h.window(), "15m");
     assert_contains_text(h.window(), "4H");
+}
+
+#[test]
+fn chart_style_selector_placement_localization_switching_and_persistence() {
+    let _gate = COUNTER_GATE.write().unwrap();
+    let hub = Arc::new(MockCandlestickHub::new());
+    let sel = hub.setup_binance_btc(vec![Adjustment::None]);
+    let base_ts = 1_700_000_000_000i64;
+    let mut candles = make_candles(120, base_ts, 60_000);
+    for (i, c) in candles.iter_mut().enumerate() {
+        let o = 60_000.0 + ((i as f64) * 0.25).sin() * 400.0;
+        let cl = o + if i % 2 == 0 { 160.0 } else { -140.0 };
+        let hi = o.max(cl) + 220.0;
+        let lo = o.min(cl) - 210.0;
+        c.open = Decimal::from_f64_retain(o).unwrap();
+        c.close = Decimal::from_f64_retain(cl).unwrap();
+        c.high = Decimal::from_f64_retain(hi).unwrap();
+        c.low = Decimal::from_f64_retain(lo).unwrap();
+    }
+    let fetch_calls = Arc::new(AtomicUsize::new(0));
+    let fetch_cb = Arc::clone(&fetch_calls);
+    hub.set_on_candles(move |_| {
+        fetch_cb.fetch_add(1, Ordering::SeqCst);
+        Ok(candles.clone())
+    });
+
+    let mut h = build_loaded_harness(Arc::clone(&hub), Some(sel), all_subplots_config());
+    h.pump_until(Duration::from_secs(3), |harness| {
+        harness.visible_texts().iter().any(|t| t.starts_with("O "))
+    });
+    h.pump_until_idle(60);
+    assert_no_visible_text_overlap(h.window());
+
+    let tf_node = find_node_by_a11y(
+        h.window(),
+        accesskit::Role::ComboBox,
+        "Candlestick interval",
+    )
+    .expect("timeframe combobox");
+    let style_node =
+        find_node_by_a11y(h.window(), accesskit::Role::ComboBox, "Chart style")
+            .expect("chart style combobox");
+    let ind_node = find_node_by_a11y(h.window(), accesskit::Role::Button, "Indicators")
+        .expect("indicators button");
+
+    assert!(
+        style_node.x >= tf_node.x + tf_node.width - 0.5,
+        "chart style selector (x={}) must sit to the right of timeframe selector (right={})",
+        style_node.x,
+        tf_node.x + tf_node.width
+    );
+    assert!(
+        style_node.x + style_node.width <= ind_node.x + 0.5,
+        "chart style selector (right={}) must sit to the left of indicators button (x={})",
+        style_node.x + style_node.width,
+        ind_node.x
+    );
+    assert!(
+        style_node.width < 56.0,
+        "chart style trigger must be compact icon-only: width={}",
+        style_node.width
+    );
+    {
+        let w = h.window();
+        let children = w.children(style_node.id);
+        assert_eq!(children.len(), 2);
+        assert!(w.text_content(children[0]).is_none());
+        assert_eq!(
+            w.image_content(children[0]).expect("style icon").resource_id,
+            IconName::ChartCandles.resource_id()
+        );
+        assert_eq!(w.a11y_value(style_node.id), Some("Candles"));
+        assert!(
+            w.tooltip(style_node.id)
+                .is_some_and(|t| t.contains("Candles"))
+        );
+    }
+
+    h.set_language(Locale::ZhCn);
+    h.pump_frames(4, 16.6);
+    assert_no_visible_text_overlap(h.window());
+    let style_zh = find_node_by_a11y(h.window(), accesskit::Role::ComboBox, "图表样式")
+        .expect("zh chart style combobox");
+    assert_eq!(h.window().a11y_value(style_zh.id), Some("蜡烛图"));
+    assert!(
+        h.window()
+            .tooltip(style_zh.id)
+            .is_some_and(|t| t.contains("蜡烛图"))
+    );
+    h.click(
+        style_zh.x + style_zh.width * 0.5,
+        style_zh.y + style_zh.height * 0.5,
+    );
+    h.pump_frames(3, 16.6);
+    for opt in ["蜡烛图", "空心K线", "美国线", "线形图", "阶梯线"] {
+        assert!(
+            find_node_by_a11y(h.window(), accesskit::Role::ListBoxOption, opt).is_some(),
+            "missing zh chart style option: {opt}"
+        );
+    }
+    h.key_tap(KeyCode::Escape, Modifiers::default());
+    h.pump_frames(4, 16.6);
+
+    h.set_language(Locale::En);
+    h.pump_frames(4, 16.6);
+    h.pump_until_idle(60);
+
+    let main = inspect_pane(h.window(), "Candlestick");
+    let fetches_before = fetch_calls.load(Ordering::SeqCst);
+    let mut prev_img = h.readback();
+
+    let sequence = [
+        ("Hollow candles", IconName::ChartHollowCandles, ChartStyle::HollowCandles),
+        ("Bars", IconName::ChartOhlcBars, ChartStyle::Bars),
+        ("Line", IconName::ChartLine, ChartStyle::Line),
+        ("Step line", IconName::ChartStepLine, ChartStyle::StepLine),
+    ];
+
+    for (label, expected_icon, expected_style) in sequence {
+        let style_btn = find_node_by_a11y(h.window(), accesskit::Role::ComboBox, "Chart style")
+            .expect("style select");
+        let nodes_before = h.dom_nodes().len();
+        h.click(
+            style_btn.x + style_btn.width * 0.5,
+            style_btn.y + style_btn.height * 0.5,
+        );
+        h.pump_frames(3, 16.6);
+
+        let pane_builds_before = pane_chart_builds_total();
+        let opt = find_node_by_a11y(h.window(), accesskit::Role::ListBoxOption, label)
+            .unwrap_or_else(|| panic!("option {label} not found"));
+        h.click(opt.x + opt.width * 0.5, opt.y + opt.height * 0.5);
+        h.pump_until_idle(60);
+
+        let pane_delta = pane_chart_builds_total().saturating_sub(pane_builds_before);
+        assert_eq!(
+            pane_delta, 1,
+            "switching style to {label} must rebuild ONLY Main pane (0 subplot rebuilds), got {pane_delta}"
+        );
+        assert_eq!(
+            h.dom_nodes().len(),
+            nodes_before,
+            "switching style to {label} must have zero residual DOM node churn"
+        );
+        assert_eq!(
+            fetch_calls.load(Ordering::SeqCst),
+            fetches_before,
+            "switching style must not restart network feed"
+        );
+
+        let updated = find_node_by_a11y(h.window(), accesskit::Role::ComboBox, "Chart style")
+            .expect("updated style select");
+        assert_eq!(h.window().a11y_value(updated.id), Some(label));
+        let icon_node = h.window().children(updated.id)[0];
+        assert_eq!(
+            h.window().image_content(icon_node).expect("icon").resource_id,
+            expected_icon.resource_id()
+        );
+
+        let cur_img = h.readback();
+        assert_region_changed(&prev_img, &cur_img, main.plot_rect, 0.0005);
+        prev_img = cur_img;
+
+        let saved_doc = h.spy.saved_documents();
+        let last_doc = saved_doc.last().expect("saved workspace doc");
+        let saved_cfg: CandlestickTabConfig = match &last_doc.entries[0].layout {
+            widget::persistence::WorkspaceLayout::Pane { pane } => match &pane.content {
+                widget::persistence::PaneContentSpec::TabbedWidget { tabs, .. } => {
+                    tabs[0].config.as_ref().expect("tab config").decode().unwrap()
+                }
+                _ => panic!("expected tabbed widget"),
+            },
+            _ => panic!("expected single pane"),
+        };
+        assert_eq!(saved_cfg.chart_style, expected_style);
+    }
+}
+
+#[test]
+fn live_candle_and_ticker_animation_zero_overshoot_breakout_new_bar_and_reduce_motion() {
+    let _gate = COUNTER_GATE.write().unwrap();
+    let hub = Arc::new(MockCandlestickHub::new());
+    let sel = hub.setup_binance_btc(vec![Adjustment::None]);
+    let base_ts = 1_700_000_000_000i64;
+    let mut candles = make_candles(80, base_ts, 60_000);
+    for c in &mut candles {
+        c.open = Decimal::from_f64_retain(60_000.0).unwrap();
+        c.high = Decimal::from_f64_retain(60_020.0).unwrap();
+        c.low = Decimal::from_f64_retain(59_980.0).unwrap();
+        c.close = Decimal::from_f64_retain(60_000.0).unwrap();
+    }
+    candles[60].high = Decimal::from_f64_retain(60_400.0).unwrap();
+    candles[60].close = Decimal::from_f64_retain(60_350.0).unwrap();
+    candles[65].low = Decimal::from_f64_retain(59_600.0).unwrap();
+    candles[65].close = Decimal::from_f64_retain(59_650.0).unwrap();
+    candles.last_mut().unwrap().is_closed = false;
+    let last_ts = candles.last().unwrap().open_time.as_i64();
+    hub.set_on_candles(move |_| Ok(candles.clone()));
+
+    let mut cfg = CandlestickTabConfig::default();
+    cfg.indicator.vol.enabled = false;
+    cfg.sanitize();
+    let mut h = build_loaded_harness(Arc::clone(&hub), Some(sel.clone()), cfg);
+    h.pump_until(Duration::from_secs(3), |harness| {
+        harness.visible_texts().iter().any(|t| t.starts_with("O "))
+            && hub.producer.lock().unwrap().is_some()
+            && hub.ticker_producer.lock().unwrap().is_some()
+    });
+    h.pump_until_idle(60);
+
+    let push_candle = |c: Candle| {
+        let guard = hub.producer.lock().unwrap();
+        let _ = guard.as_ref().expect("candle producer").try_push(c);
+    };
+    let push_ticker = |t: Ticker| {
+        let guard = hub.ticker_producer.lock().unwrap();
+        let _ = guard.as_ref().expect("ticker producer").try_push(t);
+    };
+
+    let main = inspect_pane(h.window(), "Candlestick");
+    let last_price_box = h
+        .window()
+        .children(main.yaxis_box)
+        .into_iter()
+        .find(|&n| h.window().z_index(n) == 6)
+        .expect("last_price_box");
+
+    let start_ty = h.window().node_motion(last_price_box).translate.y;
+    let start_img = h.readback();
+    let base_builds_before = base_chart_builds_total();
+    let live_builds_before = live_chart_builds_total();
+    let nodes_before = h.dom_nodes().len();
+
+    push_candle(Candle {
+        open_time: UnixMillis::new(last_ts).unwrap(),
+        open: Decimal::from_f64_retain(60_000.0).unwrap(),
+        high: Decimal::from_f64_retain(60_260.0).unwrap(),
+        low: Decimal::from_f64_retain(59_980.0).unwrap(),
+        close: Decimal::from_f64_retain(60_240.0).unwrap(),
+        volume: Decimal::from_f64_retain(800.0).unwrap(),
+        quote_volume: Decimal::ZERO,
+        is_closed: false,
+    });
+
+    let mut samples_ty = Vec::new();
+    h.pump_until(Duration::from_secs(2), |harness| {
+        harness.visible_texts().iter().any(|t| t == "C 60,240.00")
+    });
+    assert_contains_text(h.window(), "60,240.00");
+    samples_ty.push(h.window().node_motion(last_price_box).translate.y);
+    let mut mid_img = None;
+    for frame in 1..12 {
+        h.pump_frame(16.6);
+        let ty = h.window().node_motion(last_price_box).translate.y;
+        samples_ty.push(ty);
+        if frame == 3 {
+            mid_img = Some(h.readback());
+        }
+    }
+    let settled_out = h.pump_until_idle(60);
+    assert!(settled_out.idle);
+    let end_ty = h.window().node_motion(last_price_box).translate.y;
+    let end_img = h.readback();
+
+    assert!(
+        end_ty < start_ty - 15.0,
+        "upward price jump must move last_price_box upward: start={start_ty} end={end_ty}"
+    );
+    assert!(
+        samples_ty
+            .iter()
+            .any(|&ty| ty < start_ty - 2.0 && ty > end_ty + 2.0),
+        "live animation must pass through smooth intermediate frames: start={start_ty} samples={samples_ty:?} end={end_ty}"
+    );
+    for &ty in &samples_ty {
+        assert!(
+            ty <= start_ty + 0.05 && ty >= end_ty - 0.05,
+            "zero overshoot violated: ty={ty} outside [{end_ty}, {start_ty}]"
+        );
+    }
+    assert_region_changed(&start_img, mid_img.as_ref().unwrap(), main.plot_rect, 0.0002);
+    assert_region_changed(mid_img.as_ref().unwrap(), &end_img, main.plot_rect, 0.0002);
+    assert_eq!(
+        base_chart_builds_total(),
+        base_builds_before,
+        "in-range live animation must trigger ZERO base chart rebuilds"
+    );
+    assert!(
+        live_chart_builds_total() > live_builds_before + 4,
+        "live chart overlay must animate across multiple frames"
+    );
+    assert_eq!(h.dom_nodes().len(), nodes_before);
+
+    for _ in 0..5 {
+        assert!(
+            h.pump_frame(16.6).idle,
+            "settled live animation must produce zero idle redraws"
+        );
+    }
+
+    let ticker_start_ty = end_ty;
+    push_ticker(Ticker {
+        listing: sel.listing.clone(),
+        timestamp: UnixMillis::new(last_ts + 5_000).unwrap(),
+        monotonic_id: Some(10),
+        open: Decimal::from_f64_retain(60_000.0).unwrap(),
+        high: Some(Decimal::from_f64_retain(60_500.0).unwrap()),
+        low: Some(Decimal::from_f64_retain(59_500.0).unwrap()),
+        last: Decimal::from_f64_retain(59_820.0).unwrap(),
+        volume: Decimal::from_f64_retain(1000.0).unwrap(),
+        quote_volume: None,
+        mark_price: None,
+        index_price: None,
+    });
+    let mut ticker_tys = Vec::new();
+    h.pump_until(Duration::from_secs(2), |harness| {
+        harness.visible_texts().iter().any(|t| t == "C 59,820.00")
+    });
+    ticker_tys.push(h.window().node_motion(last_price_box).translate.y);
+    for _ in 1..10 {
+        h.pump_frame(16.6);
+        ticker_tys.push(h.window().node_motion(last_price_box).translate.y);
+    }
+    h.pump_until_idle(60);
+    let ticker_end_ty = h.window().node_motion(last_price_box).translate.y;
+    assert!(ticker_end_ty > ticker_start_ty + 20.0);
+    assert!(
+        ticker_tys
+            .iter()
+            .any(|&ty| ty > ticker_start_ty + 2.0 && ty < ticker_end_ty - 2.0),
+        "ticker fusion update must animate smoothly: start={ticker_start_ty} samples={ticker_tys:?} end={ticker_end_ty}"
+    );
+    for &ty in &ticker_tys {
+        assert!(ty >= ticker_start_ty - 0.05 && ty <= ticker_end_ty + 0.05);
+    }
+
+    let breakout_before = base_chart_builds_total();
+    push_candle(Candle {
+        open_time: UnixMillis::new(last_ts).unwrap(),
+        open: Decimal::from_f64_retain(60_000.0).unwrap(),
+        high: Decimal::from_f64_retain(60_950.0).unwrap(),
+        low: Decimal::from_f64_retain(59_820.0).unwrap(),
+        close: Decimal::from_f64_retain(60_900.0).unwrap(),
+        volume: Decimal::from_f64_retain(900.0).unwrap(),
+        quote_volume: Decimal::ZERO,
+        is_closed: false,
+    });
+    h.pump_until(Duration::from_secs(2), |harness| {
+        harness.visible_texts().iter().any(|t| t == "C 60,900.00")
+    });
+    h.pump_frames(4, 16.6);
+    assert!(
+        base_chart_builds_total() > breakout_before,
+        "auto-Y breakout must smoothly update base transform"
+    );
+    let breakout_idle = h.pump_until_idle(80);
+    assert!(breakout_idle.idle);
+
+    let new_bar_ts = last_ts + 60_000;
+    let new_bar_start_ty = h.window().node_motion(last_price_box).translate.y;
+    push_candle(Candle {
+        open_time: UnixMillis::new(new_bar_ts).unwrap(),
+        open: Decimal::from_f64_retain(60_900.0).unwrap(),
+        high: Decimal::from_f64_retain(60_900.0).unwrap(),
+        low: Decimal::from_f64_retain(60_200.0).unwrap(),
+        close: Decimal::from_f64_retain(60_250.0).unwrap(),
+        volume: Decimal::from_f64_retain(20.0).unwrap(),
+        quote_volume: Decimal::ZERO,
+        is_closed: false,
+    });
+    let mut new_bar_tys = Vec::new();
+    h.pump_until(Duration::from_secs(2), |harness| {
+        harness.visible_texts().iter().any(|t| t == "C 60,250.00")
+    });
+    new_bar_tys.push(h.window().node_motion(last_price_box).translate.y);
+    for _ in 1..8 {
+        h.pump_frame(16.6);
+        new_bar_tys.push(h.window().node_motion(last_price_box).translate.y);
+    }
+    h.pump_until_idle(60);
+    let new_bar_end_ty = h.window().node_motion(last_price_box).translate.y;
+    assert!(new_bar_end_ty > new_bar_start_ty + 15.0);
+    assert!(
+        new_bar_tys
+            .iter()
+            .any(|&ty| ty > new_bar_start_ty + 2.0 && ty < new_bar_end_ty - 2.0),
+        "newly appended bar must expand smoothly from open: start={new_bar_start_ty} samples={new_bar_tys:?} end={new_bar_end_ty}"
+    );
+
+    h.set_reduce_motion(true);
+    let rm_before_ty = h.window().node_motion(last_price_box).translate.y;
+    push_candle(Candle {
+        open_time: UnixMillis::new(new_bar_ts).unwrap(),
+        open: Decimal::from_f64_retain(60_900.0).unwrap(),
+        high: Decimal::from_f64_retain(60_900.0).unwrap(),
+        low: Decimal::from_f64_retain(60_200.0).unwrap(),
+        close: Decimal::from_f64_retain(60_750.0).unwrap(),
+        volume: Decimal::from_f64_retain(35.0).unwrap(),
+        quote_volume: Decimal::ZERO,
+        is_closed: false,
+    });
+    h.pump_until(Duration::from_secs(2), |harness| {
+        harness.visible_texts().iter().any(|t| t == "C 60,750.00")
+    });
+    let rm_frame1_ty = h.window().node_motion(last_price_box).translate.y;
+    assert!(
+        rm_frame1_ty < rm_before_ty - 10.0,
+        "reduce_motion must snap immediately on frame 1: before={rm_before_ty} frame1={rm_frame1_ty}"
+    );
+    let rm_frame2 = h.pump_frame(16.6);
+    let rm_frame2_ty = h.window().node_motion(last_price_box).translate.y;
+    assert!(
+        (rm_frame2_ty - rm_frame1_ty).abs() < 0.05 && rm_frame2.idle,
+        "reduce_motion must settle with zero follow-up animation frames: f1={rm_frame1_ty} f2={rm_frame2_ty} idle={}",
+        rm_frame2.idle
+    );
 }

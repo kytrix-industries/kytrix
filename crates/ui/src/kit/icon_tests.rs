@@ -62,6 +62,11 @@ fn all_phosphor_icons_parse_rasterize_with_unique_resource_ids() {
         IconName::BrandHyperliquid,
         IconName::BrandLongbridge,
         IconName::BrandPolymarket,
+        IconName::ChartCandles,
+        IconName::ChartHollowCandles,
+        IconName::ChartOhlcBars,
+        IconName::ChartLine,
+        IconName::ChartStepLine,
     ];
     let mut svgs = AHashSet::with_capacity(brand_and_coins.len());
     for icon in brand_and_coins {
@@ -105,6 +110,11 @@ fn icon_dynamically_rerasterizes_on_dpi_change_and_matches_physical_size() {
             IconName::BrandHyperliquid,
             IconName::BrandLongbridge,
             IconName::BrandPolymarket,
+            IconName::ChartCandles,
+            IconName::ChartHollowCandles,
+            IconName::ChartOhlcBars,
+            IconName::ChartLine,
+            IconName::ChartStepLine,
         ]
         .map(|name| {
             let btn = ctx.mount_box_plain(

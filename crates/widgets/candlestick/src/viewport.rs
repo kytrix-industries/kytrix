@@ -29,6 +29,8 @@ pub struct DirtyPanes(u8);
 impl DirtyPanes {
     pub const NONE: Self = Self(0);
     pub const ALL: Self = Self((1u8 << MAX_PANES) - 1);
+    pub const SUBPLOTS: Self = Self(((1u8 << MAX_PANES) - 1) & !PaneId::Main.bit());
+    pub const OSCILLATORS: Self = Self(PaneId::Macd.bit() | PaneId::Rsi.bit() | PaneId::Kdj.bit());
 
     pub const fn single(pane: PaneId) -> Self {
         Self(pane.bit())

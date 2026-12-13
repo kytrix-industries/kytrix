@@ -1,6 +1,7 @@
 use candlestick::{
-    CandlePoint, CandleStore, CandlestickIndicatorConfig, CandlestickTabConfig, ChartTimeZone,
-    IndicatorKind, PaneId, PaneWeights, PriceScaleMode, SubplotOrder,
+    CandlePoint, CandleStore, CandlestickIndicatorConfig, CandlestickTabConfig, ChartStyle,
+    ChartTimeZone, IndicatorKind, LiveBarAnimator, LiveBarVisual, PaneId, PaneWeights,
+    PriceScaleMode, SubplotOrder,
     config::{
         MAIN_WEIGHT_DEFAULT, PANE_WEIGHT_MAX, PANE_WEIGHT_MIN, SUB_WEIGHT_DEFAULT, timeframe_label,
     },
@@ -8,6 +9,7 @@ use candlestick::{
     scene::{
         SUB_BADGE_HEIGHT, SUB_BADGE_SLOT_H, SceneScratch, SubplotBadgeCandidate,
         build_chart_panes_scene, evaluate_crosshair, resolve_subplot_badges, slot_timestamp,
+        try_build_main_live_fast_path,
     },
     simd_kernels::{
         self, active_simd_level, compute_ema_batch_4_scalar, compute_ema_batch_4_with_level,
@@ -48,6 +50,7 @@ use smol_str::SmolStr;
 use std::sync::Arc;
 use time::UtcOffset;
 use ui::{
+    chart::{ActiveBarGlowShape, BarStyle, ChartLayer},
     color::Color,
     math::{LogicalPoint, px},
     reactive::ReactiveRuntime,
@@ -960,6 +963,7 @@ fn selective_dirty_panes_and_badge_overflow_capping() {
         &theme,
         DirtyPanes::single(PaneId::Rsi),
         false,
+        None,
         &mut scratch,
     );
     assert_eq!(single.rebuilt_panes, 1);
@@ -981,6 +985,7 @@ fn selective_dirty_panes_and_badge_overflow_capping() {
         &theme,
         DirtyPanes::pair(PaneId::Vol, PaneId::Macd),
         false,
+        None,
         &mut scratch,
     );
     assert_eq!(pair.rebuilt_panes, 2);
@@ -1416,6 +1421,7 @@ fn blank_space_projected_ticks_free_crosshair_and_strict_auto_y() {
         &theme,
         DirtyPanes::ALL,
         true,
+        None,
         &mut scratch,
     );
     assert_eq!(out.visible_start, 98);
@@ -2107,5 +2113,623 @@ fn timeframe_label_formats_all_variants_in_en_and_zh_cn() {
     for (tf, expected_en, expected_zh) in cases {
         assert_eq!(timeframe_label(tf, &en).as_str(), expected_en);
         assert_eq!(timeframe_label(tf, &zh).as_str(), expected_zh);
+    }
+}
+
+#[test]
+fn chart_style_config_serde_and_defaults() {
+    let default_cfg = CandlestickTabConfig::default();
+    assert_eq!(default_cfg.chart_style, ChartStyle::Candles);
+    assert_eq!(ChartStyle::ALL.len(), 5);
+
+    let mut keys = std::collections::HashSet::new();
+    let mut icons = std::collections::HashSet::new();
+    let en = make_test_lang(Locale::En);
+    let zh = make_test_lang(Locale::ZhCn);
+    for style in ChartStyle::ALL {
+        assert!(keys.insert(style.label_key()));
+        assert!(icons.insert(style.icon()));
+        assert_ne!(en.text(style.label_key()).as_str(), style.label_key());
+        assert_ne!(zh.text(style.label_key()).as_str(), style.label_key());
+        assert_eq!(
+            style.uses_close_extrema(),
+            matches!(style, ChartStyle::Line | ChartStyle::StepLine)
+        );
+        let cfg = CandlestickTabConfig {
+            chart_style: style,
+            ..CandlestickTabConfig::default()
+        };
+        let encoded = serde_json::to_string(&cfg).expect("serialize tab config");
+        let decoded: CandlestickTabConfig =
+            serde_json::from_str(&encoded).expect("deserialize tab config");
+        assert_eq!(decoded.chart_style, style);
+    }
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig::with_cases(64))]
+
+    #[test]
+    fn prop_store_close_extrema_and_ln_close_extrema_match_brute_force(
+        count in 1usize..260usize,
+        updates in prop::collection::vec(
+            (50.0f64..500.0f64, any::<bool>()),
+            1..24
+        ),
+        ranges in prop::collection::vec((0usize..260usize, 0usize..260usize), 1..16),
+    ) {
+        let mut pts = make_synthetic_points(count, 1_700_000_000_000, 60_000);
+        for (i, p) in pts.iter_mut().enumerate() {
+            p.high += 50.0 + (i % 7) as f64 * 10.0;
+            p.low = (p.low - 40.0).max(1.0);
+        }
+        let mut store = CandleStore::default();
+        store.seed_points(pts);
+
+        let mut next_ts = store.latest_point().unwrap().timestamp;
+        for (new_close, append_new) in updates {
+            if append_new {
+                next_ts += 60_000;
+            }
+            let open = if append_new {
+                store.latest_point().unwrap().close
+            } else {
+                store.latest_point().unwrap().open
+            };
+            let high = open.max(new_close) + 12.0;
+            let low = (open.min(new_close) - 12.0).max(0.5);
+            let _ = store.upsert_live_point(CandlePoint {
+                timestamp: next_ts,
+                open,
+                high,
+                low,
+                close: new_close,
+                volume: 42.0,
+            });
+            let _ = store.apply_live_ticker_price(new_close * 1.001, next_ts + 500, 60_000);
+        }
+
+        let len = store.len();
+        for (a, b) in ranges {
+            let s = a % len;
+            let e = ((b % len) + 1).max(s + 1).min(len);
+            let got = store.range_close_extrema(s, e).expect("close extrema");
+            let mut exp_min = f64::INFINITY;
+            let mut exp_max = f64::NEG_INFINITY;
+            for &c in &store.close()[s..e] {
+                exp_min = exp_min.min(c);
+                exp_max = exp_max.max(c);
+            }
+            prop_assert!((got.0 - exp_min).abs() < 1e-12);
+            prop_assert!((got.1 - exp_max).abs() < 1e-12);
+
+            let got_ln = store.range_ln_close_extrema(s, e).expect("ln close extrema");
+            prop_assert!((got_ln.0 - exp_min.ln()).abs() < 1e-12);
+            prop_assert!((got_ln.1 - exp_max.ln()).abs() < 1e-12);
+        }
+    }
+
+    #[test]
+    fn prop_live_bar_animator_zero_overshoot_ohlc_invariant_and_scale_invariance(
+        scale_exp in -6i32..6i32,
+        moves in prop::collection::vec((-0.25f64..0.25f64, 0.004f64..0.05f64), 2..10),
+    ) {
+        let base_price = 10.0f64.powi(scale_exp);
+        let start_pt = CandlePoint {
+            timestamp: 1_700_000_000_000,
+            open: base_price,
+            high: base_price * 1.02,
+            low: base_price * 0.98,
+            close: base_price,
+            volume: 100.0,
+        };
+        let mut anim = LiveBarAnimator::default();
+        let mut now_s = 1.0;
+        anim.snap(start_pt, now_s);
+        prop_assert!(!anim.is_active());
+
+        let mut target = start_pt;
+        let eps = base_price * 1e-9;
+        for (rel_delta, step_dt) in moves {
+            let prev_vis = anim.sample(target, now_s, false);
+            let next_close = (target.close * (1.0 + rel_delta)).max(base_price * 0.1);
+            target.close = next_close;
+            target.high = target.high.max(target.open.max(next_close));
+            target.low = target.low.min(target.open.min(next_close));
+            anim.retarget(target, now_s, false);
+            prop_assert!(anim.is_active());
+
+            let lo_bound = prev_vis.close.min(target.close) - eps;
+            let hi_bound = prev_vis.close.max(target.close) + eps;
+            let mut prev_pulse = 1.01f32;
+
+            for _ in 0..4 {
+                now_s += step_dt;
+                let v = anim.sample(target, now_s, false);
+                prop_assert!(v.close.is_finite() && v.high.is_finite() && v.low.is_finite());
+                prop_assert!(
+                    v.low <= v.open.min(v.close) + eps && v.high >= v.open.max(v.close) - eps,
+                    "OHLC invariant violated: open={} close={} high={} low={}",
+                    v.open, v.close, v.high, v.low
+                );
+                prop_assert!(
+                    v.close >= lo_bound && v.close <= hi_bound,
+                    "overshoot detected: v.close={} outside [{}, {}]",
+                    v.close, lo_bound, hi_bound
+                );
+                prop_assert!(v.glow_pulse >= 0.0 && v.glow_pulse <= prev_pulse + 1e-5);
+                prev_pulse = v.glow_pulse;
+            }
+        }
+
+        now_s += 0.5;
+        let settled = anim.sample(target, now_s, false);
+        prop_assert!(!anim.is_active());
+        prop_assert_eq!(settled.glow_pulse, 0.0);
+        prop_assert!((settled.close - target.close).abs() <= eps);
+        prop_assert!((settled.high - target.high).abs() <= eps);
+        prop_assert!((settled.low - target.low).abs() <= eps);
+
+        let mut reduced = LiveBarAnimator::default();
+        reduced.snap(start_pt, 1.0);
+        reduced.retarget(target, 1.0, true);
+        prop_assert!(!reduced.is_active());
+        let snapped = reduced.sample(target, 1.0, true);
+        prop_assert_eq!(snapped.close, target.close);
+        prop_assert_eq!(snapped.glow_pulse, 0.0);
+
+        let new_bar = CandlePoint {
+            timestamp: 1_700_000_060_000,
+            open: target.close,
+            high: target.close * 1.08,
+            low: target.close * 0.99,
+            close: target.close * 1.05,
+            volume: 10.0,
+        };
+        let mut nb_anim = LiveBarAnimator::default();
+        nb_anim.snap(target, 2.0);
+        nb_anim.start_new_bar(new_bar, 2.0, false);
+        prop_assert!(nb_anim.is_active());
+        let v0 = nb_anim.sample(new_bar, 2.0, false);
+        prop_assert!((v0.close - new_bar.open).abs() <= eps);
+        let v_mid = nb_anim.sample(new_bar, 2.05, false);
+        prop_assert!(v_mid.close > new_bar.open && v_mid.close < new_bar.close + eps);
+    }
+}
+
+#[test]
+fn scene_all_five_chart_styles_semantics_glow_and_fast_path_equivalence() {
+    let theme = Theme::dark();
+    let up_col = theme.market_color(true);
+    let down_col = theme.market_color(false);
+    let accent_col = theme.palette.accent;
+
+    let hollow_pts = vec![
+        CandlePoint {
+            timestamp: 1_700_000_000_000,
+            open: 100.0,
+            high: 112.0,
+            low: 95.0,
+            close: 105.0,
+            volume: 10.0,
+        },
+        CandlePoint {
+            timestamp: 1_700_000_060_000,
+            open: 104.0,
+            high: 118.0,
+            low: 101.0,
+            close: 110.0,
+            volume: 10.0,
+        },
+        CandlePoint {
+            timestamp: 1_700_000_120_000,
+            open: 116.0,
+            high: 119.0,
+            low: 108.0,
+            close: 112.0,
+            volume: 10.0,
+        },
+        CandlePoint {
+            timestamp: 1_700_000_180_000,
+            open: 104.0,
+            high: 115.0,
+            low: 102.0,
+            close: 108.0,
+            volume: 10.0,
+        },
+        CandlePoint {
+            timestamp: 1_700_000_240_000,
+            open: 107.0,
+            high: 110.0,
+            low: 98.0,
+            close: 102.0,
+            volume: 10.0,
+        },
+        CandlePoint {
+            timestamp: 1_700_000_300_000,
+            open: 103.0,
+            high: 114.0,
+            low: 100.0,
+            close: 109.0,
+            volume: 10.0,
+        },
+    ];
+    let mut store = CandleStore::default();
+    store.seed_points(hollow_pts);
+    let mut engine = IndicatorEngine::default();
+    let mut cfg = CandlestickTabConfig {
+        chart_style: ChartStyle::HollowCandles,
+        ..CandlestickTabConfig::default()
+    };
+    cfg.indicator.vol.enabled = false;
+    cfg.sanitize();
+    engine.recompute_all(&store, &cfg.indicator);
+    let vp = ChartViewport::default();
+    let mut scratch = SceneScratch::default();
+
+    let hollow_out = build_chart_panes_scene(
+        &mut store,
+        &engine,
+        &cfg,
+        &vp,
+        800.0,
+        400.0,
+        2,
+        UtcOffset::UTC,
+        &theme,
+        DirtyPanes::ALL,
+        true,
+        None,
+        &mut scratch,
+    );
+    let main_hollow = hollow_out.pane_scenes[0].as_ref().expect("main hollow");
+    let base_bars = main_hollow
+        .content
+        .layers
+        .iter()
+        .find_map(|l| match l {
+            ChartLayer::Bars(b) => Some(b),
+            _ => None,
+        })
+        .expect("hollow base bars");
+    assert_eq!(base_bars.len(), 5);
+    assert_eq!(base_bars[0].style, BarStyle::Hollow);
+    assert_eq!(base_bars[0].body_color, up_col);
+    assert_eq!(base_bars[1].style, BarStyle::Hollow);
+    assert_eq!(base_bars[1].body_color, up_col);
+    assert_eq!(base_bars[2].style, BarStyle::Solid);
+    assert_eq!(base_bars[2].body_color, up_col);
+    assert_eq!(base_bars[3].style, BarStyle::Hollow);
+    assert_eq!(base_bars[3].body_color, down_col);
+    assert_eq!(base_bars[4].style, BarStyle::Solid);
+    assert_eq!(base_bars[4].body_color, down_col);
+
+    let live_hollow = main_hollow.live_content.as_ref().expect("live hollow");
+    assert!(live_hollow.layers.iter().any(|l| matches!(
+        l,
+        ChartLayer::ActiveGlow(g) if matches!(g.shape, ActiveBarGlowShape::HollowCandle { .. }) && g.color == up_col
+    )));
+    assert!(
+        !live_hollow
+            .layers
+            .iter()
+            .any(|l| matches!(l, ChartLayer::Discs(_))),
+        "hollow candle must not emit redundant close-edge disc"
+    );
+
+    let mut tall_wick_pts = make_synthetic_points(40, 1_700_000_000_000, 60_000);
+    for p in &mut tall_wick_pts {
+        p.open = 100.0;
+        p.close = 101.0;
+        p.high = 180.0;
+        p.low = 40.0;
+    }
+    tall_wick_pts[39].close = 102.0;
+    let mut wick_store = CandleStore::default();
+    wick_store.seed_points(tall_wick_pts);
+    engine.recompute_all(&wick_store, &cfg.indicator);
+
+    let mut candle_cfg = cfg.clone();
+    candle_cfg.chart_style = ChartStyle::Candles;
+    let candle_out = build_chart_panes_scene(
+        &mut wick_store,
+        &engine,
+        &candle_cfg,
+        &vp,
+        800.0,
+        400.0,
+        2,
+        UtcOffset::UTC,
+        &theme,
+        DirtyPanes::ALL,
+        true,
+        None,
+        &mut scratch,
+    );
+    let candle_tr = candle_out.pane_scenes[0].as_ref().unwrap().transform;
+    let candle_live = candle_out.pane_scenes[0]
+        .as_ref()
+        .unwrap()
+        .live_content
+        .as_ref()
+        .unwrap();
+    assert!(candle_live.layers.iter().any(|l| matches!(
+        l,
+        ChartLayer::ActiveGlow(g) if matches!(g.shape, ActiveBarGlowShape::SolidCandle { .. })
+    )));
+    assert!(
+        !candle_live
+            .layers
+            .iter()
+            .any(|l| matches!(l, ChartLayer::Discs(_))),
+        "candles must not emit redundant close-edge disc"
+    );
+
+    let mut bars_cfg = cfg.clone();
+    bars_cfg.chart_style = ChartStyle::Bars;
+    let bars_out = build_chart_panes_scene(
+        &mut wick_store,
+        &engine,
+        &bars_cfg,
+        &vp,
+        800.0,
+        400.0,
+        2,
+        UtcOffset::UTC,
+        &theme,
+        DirtyPanes::ALL,
+        true,
+        None,
+        &mut scratch,
+    );
+    let bars_main = bars_out.pane_scenes[0].as_ref().unwrap();
+    let ohlc_bars = bars_main
+        .content
+        .layers
+        .iter()
+        .find_map(|l| match l {
+            ChartLayer::Bars(b) => Some(b),
+            _ => None,
+        })
+        .expect("ohlc base bars");
+    assert!(ohlc_bars.iter().all(|b| b.style == BarStyle::Ohlc));
+    assert!(bars_main
+        .live_content
+        .as_ref()
+        .unwrap()
+        .layers
+        .iter()
+        .any(|l| matches!(
+            l,
+            ChartLayer::ActiveGlow(g) if matches!(g.shape, ActiveBarGlowShape::OhlcBar { .. })
+        )));
+
+    for line_style in [ChartStyle::Line, ChartStyle::StepLine] {
+        let mut lcfg = cfg.clone();
+        lcfg.chart_style = line_style;
+        let lout = build_chart_panes_scene(
+            &mut wick_store,
+            &engine,
+            &lcfg,
+            &vp,
+            800.0,
+            400.0,
+            2,
+            UtcOffset::UTC,
+            &theme,
+            DirtyPanes::ALL,
+            true,
+            None,
+            &mut scratch,
+        );
+        let lmain = lout.pane_scenes[0].as_ref().unwrap();
+        assert!(
+            lmain.transform.domain_max < candle_tr.domain_max - 40.0
+                && lmain.transform.domain_min > candle_tr.domain_min + 30.0,
+            "{line_style:?} must auto-scale from close extrema instead of tall wicks"
+        );
+        assert!(
+            !lmain
+                .content
+                .layers
+                .iter()
+                .any(|l| matches!(l, ChartLayer::Mesh(_))),
+            "{line_style:?} must be pure line with zero area fill"
+        );
+        let base_accent_line = lmain.content.layers.iter().find_map(|l| match l {
+            ChartLayer::Polyline(pl) if pl.color == accent_col => Some(pl),
+            _ => None,
+        });
+        assert!(base_accent_line.is_some());
+        let llive = lmain.live_content.as_ref().unwrap();
+        assert!(llive.layers.iter().any(|l| matches!(
+            l,
+            ChartLayer::ActiveGlow(g) if matches!(g.shape, ActiveBarGlowShape::SegmentTip { .. }) && g.color == accent_col
+        )));
+        assert!(llive.layers.iter().any(|l| matches!(
+            l,
+            ChartLayer::Discs(d) if d.len() == 1 && (d[0].radius - 2.5).abs() < 1e-4 && d[0].color == accent_col
+        )));
+        let dashed_price_line = llive.layers.iter().find_map(|l| match l {
+            ChartLayer::Polyline(pl) if pl.dash.is_some() => Some(pl),
+            _ => None,
+        });
+        assert!(dashed_price_line.is_some());
+        assert_eq!(
+            dashed_price_line.unwrap().color,
+            up_col.with_opacity(0.65)
+        );
+        assert!(lmain.last_price_marker.as_ref().unwrap().is_up);
+
+        if line_style == ChartStyle::StepLine {
+            let step_pts = &base_accent_line.unwrap().points;
+            assert!(step_pts.len() >= 4);
+            assert!(
+                (step_pts[0].y.value() - step_pts[1].y.value()).abs() < 1e-4,
+                "step line must form flat horizontal plateaus"
+            );
+            let live_accent_pl = llive
+                .layers
+                .iter()
+                .find_map(|l| match l {
+                    ChartLayer::Polyline(pl) if pl.color == accent_col => Some(pl),
+                    _ => None,
+                })
+                .expect("step live segment");
+            let x_last = vp.index_to_x(wick_store.len() - 1, wick_store.len(), 800.0);
+            assert!(
+                (live_accent_pl.points.last().unwrap().x.value() - x_last).abs() < 0.05,
+                "step line final plateau must terminate at last bar center x"
+            );
+        }
+    }
+
+    let mut hist_store = CandleStore::default();
+    hist_store.replace_with_historical_window(
+        vec![
+            make_candle(1_700_000_000_000, 100.0, 105.0, 95.0, 102.0, 10.0, true),
+            make_candle(1_700_000_060_000, 102.0, 108.0, 100.0, 106.0, 10.0, true),
+        ],
+        1_700_000_060_000,
+    );
+    engine.recompute_all(&hist_store, &cfg.indicator);
+    for style in ChartStyle::ALL {
+        let mut hcfg = cfg.clone();
+        hcfg.chart_style = style;
+        let hout = build_chart_panes_scene(
+            &mut hist_store,
+            &engine,
+            &hcfg,
+            &vp,
+            800.0,
+            400.0,
+            2,
+            UtcOffset::UTC,
+            &theme,
+            DirtyPanes::ALL,
+            true,
+            None,
+            &mut scratch,
+        );
+        let hmain = hout.pane_scenes[0].as_ref().unwrap();
+        assert!(
+            !hmain
+                .live_content
+                .as_ref()
+                .unwrap()
+                .layers
+                .iter()
+                .any(|l| matches!(l, ChartLayer::ActiveGlow(_))),
+            "historical anchor mode must emit zero live glow for {style:?}"
+        );
+    }
+
+    let mut big_pts = make_synthetic_points(MAX_CANDLES, 1_700_000_000_000, 60_000);
+    let last_ref = big_pts[MAX_CANDLES - 1].close;
+    big_pts[MAX_CANDLES - 10].high = last_ref + 80.0;
+    big_pts[MAX_CANDLES - 10].close = last_ref + 60.0;
+    big_pts[MAX_CANDLES - 8].low = (last_ref - 80.0).max(1.0);
+    big_pts[MAX_CANDLES - 8].close = (last_ref - 60.0).max(1.0);
+    let mut big_store = CandleStore::default();
+    big_store.seed_points(big_pts);
+    let mut big_cfg = CandlestickTabConfig::default();
+    big_cfg.indicator.ma.enabled = true;
+    big_cfg.indicator.ema.enabled = true;
+    big_cfg.sanitize();
+    engine.recompute_all(&big_store, &big_cfg.indicator);
+
+    let vp_direct = ChartViewport::default();
+    let vp_lod = ChartViewport {
+        step_px: 1.0,
+        right_offset: DEFAULT_RIGHT_OFFSET,
+        x_custom_zoom: true,
+        y_manual: PaneYManual::default(),
+    };
+    for &test_vp in &[&vp_direct, &vp_lod] {
+        for style in ChartStyle::ALL {
+            big_cfg.chart_style = style;
+            let last = big_store.latest_point().unwrap();
+            let base = build_chart_panes_scene(
+                &mut big_store,
+                &engine,
+                &big_cfg,
+                test_vp,
+                900.0,
+                500.0,
+                2,
+                UtcOffset::UTC,
+                &theme,
+                DirtyPanes::ALL,
+                true,
+                Some(LiveBarVisual::settled(last)),
+                &mut scratch,
+            );
+            let cache = base.main_base_cache.expect("main base cache");
+            let in_range_vis = LiveBarVisual {
+                open: last.open,
+                high: last.high,
+                low: last.low,
+                close: (last.open + last.close) * 0.5,
+                real_close: last.close,
+                glow_pulse: 0.65,
+            };
+            let fast = try_build_main_live_fast_path(
+                &cache,
+                &big_store,
+                &engine,
+                &big_cfg,
+                test_vp,
+                in_range_vis,
+                2,
+                &theme,
+            )
+            .expect("in-range visual must take O(1) fast path");
+            let full = build_chart_panes_scene(
+                &mut big_store,
+                &engine,
+                &big_cfg,
+                test_vp,
+                900.0,
+                500.0,
+                2,
+                UtcOffset::UTC,
+                &theme,
+                DirtyPanes::single(PaneId::Main),
+                false,
+                Some(in_range_vis),
+                &mut scratch,
+            );
+            let full_main = full.pane_scenes[0].as_ref().unwrap();
+            assert_eq!(
+                fast.live_content.layers,
+                full_main.live_content.as_ref().unwrap().layers,
+                "fast path live layers must match full build for {style:?} lod={}",
+                cache.lod_active
+            );
+            assert_eq!(fast.last_price_marker, full_main.last_price_marker);
+
+            let breakout_vis = LiveBarVisual {
+                open: last.open,
+                high: last.high + 50_000.0,
+                low: last.low,
+                close: last.close + 50_000.0,
+                real_close: last.close + 50_000.0,
+                glow_pulse: 0.9,
+            };
+            assert!(
+                try_build_main_live_fast_path(
+                    &cache,
+                    &big_store,
+                    &engine,
+                    &big_cfg,
+                    test_vp,
+                    breakout_vis,
+                    2,
+                    &theme,
+                )
+                .is_none(),
+                "breakout visual in auto-Y mode must invalidate fast path for {style:?}"
+            );
+        }
     }
 }

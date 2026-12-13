@@ -38,11 +38,13 @@ widget_struct! {
     pub struct SelectOption {
         meta: Option<SmolStr> = None,
         trigger_label: Option<SmolStr> = None,
+        icon: Option<IconName> = None,
     }
     new(id: impl Into<SmolStr> => id: SmolStr = id.into(), label: impl Into<SmolStr> => label: SmolStr = label.into())
     setters {
         into_some meta: SmolStr;
         into_some trigger_label: SmolStr;
+        const_some icon: IconName;
     }
 }
 
@@ -66,6 +68,8 @@ widget_struct! {
         popup_side: PopupSide = PopupSide::Bottom,
         popup_align: PopupAlign = PopupAlign::Start,
         leading_icon: Option<IconName> = None,
+        icon_only_trigger: bool = false,
+        tooltip: Option<SmolStr> = None,
         disabled: bool = false,
         animate_enter: bool = true,
     }
@@ -82,6 +86,8 @@ widget_struct! {
         const popup_side: PopupSide;
         const popup_align: PopupAlign;
         const_some leading_icon: IconName;
+        const icon_only_trigger: bool;
+        into_some tooltip: SmolStr;
         const animate_enter: bool;
     }
 }
@@ -110,15 +116,17 @@ impl Select {
         }
         let trigger_h = ctx.theme.density.control_height(self.size);
         let trigger_layout = if self.fit_content {
+            let (pad_x, gap_x) = if self.icon_only_trigger {
+                (px(6.0), px(4.0))
+            } else {
+                (ctx.theme.density.control_pad_x(self.size), px(5.0))
+            };
             ls().row()
                 .height(trigger_h)
                 .flex_shrink(0.0)
-                .padding(LogicalEdges::xy(
-                    ctx.theme.density.control_pad_x(self.size),
-                    px(0.0),
-                ))
+                .padding(LogicalEdges::xy(pad_x, px(0.0)))
                 .align_center()
-                .gap(px(5.0), px(0.0))
+                .gap(gap_x, px(0.0))
                 .overflow_hidden()
         } else {
             row_bar(trigger_h, px(8.0), 6.0)
@@ -127,10 +135,11 @@ impl Select {
                 .overflow_hidden()
         };
         let trigger = ctx.mount_box(parent, trigger_layout, vis);
-        let sel = self
-            .selected
-            .and_then(|i| self.options.get(i))
-            .map(SelectOption::trigger_text);
+        if let Some(tip) = &self.tooltip {
+            ctx.window.set_tooltip(trigger, Some(tip.clone()));
+        }
+        let sel_opt = self.selected.and_then(|i| self.options.get(i));
+        let sel = sel_opt.map(SelectOption::trigger_text);
         let cur = sel.clone().unwrap_or_else(|| self.placeholder.clone());
         let fg = if sel.is_some() {
             p.text_primary
@@ -149,22 +158,33 @@ impl Select {
         if !self.disabled {
             apply_trigger_style(ctx.window, trigger, &ctx.theme, self.tone, false);
         }
-        if let Some(icon) = self.leading_icon {
-            let lead = ctx.icon(trigger, icon, 12.0, p.text_muted);
-            ctx.set_pointer_transparent(lead);
-        }
-        let mut label_ts = ctx.theme.text_style(TextRole::Body, fg);
-        label_ts.font_size = ctx.theme.density.control_font_size(self.size);
-        label_ts.wrap = TextWrap::NoWrap;
-        label_ts.overflow = TextOverflow::Ellipsis;
-        label_ts.max_lines = Some(1);
-        let label_layout = if self.fit_content {
-            ls().flex_shrink(0.0)
+        let (trigger_icon_node, label_node) = if self.icon_only_trigger {
+            let icon = sel_opt
+                .and_then(|o| o.icon)
+                .or(self.leading_icon)
+                .unwrap_or(IconName::Activity);
+            let icon_node = ctx.icon(trigger, icon, 13.0, fg);
+            ctx.set_pointer_transparent(icon_node);
+            (Some(icon_node), None)
         } else {
-            ls().flex_grow(1.0).flex_shrink(1.0).min_width(px(0.0))
+            if let Some(icon) = self.leading_icon {
+                let lead = ctx.icon(trigger, icon, 12.0, p.text_muted);
+                ctx.set_pointer_transparent(lead);
+            }
+            let mut label_ts = ctx.theme.text_style(TextRole::Body, fg);
+            label_ts.font_size = ctx.theme.density.control_font_size(self.size);
+            label_ts.wrap = TextWrap::NoWrap;
+            label_ts.overflow = TextOverflow::Ellipsis;
+            label_ts.max_lines = Some(1);
+            let label_layout = if self.fit_content {
+                ls().flex_shrink(0.0)
+            } else {
+                ls().flex_grow(1.0).flex_shrink(1.0).min_width(px(0.0))
+            };
+            let label_node = ctx.mount_text_styled(trigger, cur.clone(), label_ts, label_layout);
+            ctx.set_pointer_transparent(label_node);
+            (None, Some(label_node))
         };
-        let label_node = ctx.mount_text_styled(trigger, cur.clone(), label_ts, label_layout);
-        ctx.set_pointer_transparent(label_node);
         let chevron_icon = chevron_for(self.popup_side, false);
         let chevron_node = ctx.icon(trigger, chevron_icon, 11.0, p.text_muted);
         ctx.set_pointer_transparent(chevron_node);
@@ -184,6 +204,7 @@ impl Select {
                 anim: self.animate_enter,
                 theme: Arc::clone(&ctx.theme),
                 trigger,
+                trigger_icon_node,
                 label_node,
                 chevron_node,
                 on_select,
@@ -213,6 +234,7 @@ impl Select {
 struct OpenRowNodes {
     row: NodeId,
     check_slot: NodeId,
+    icon: Option<(NodeId, IconName)>,
     label: NodeId,
 }
 
@@ -238,7 +260,8 @@ struct SelectRt {
     anim: bool,
     theme: Arc<Theme>,
     trigger: NodeId,
-    label_node: NodeId,
+    trigger_icon_node: Option<NodeId>,
+    label_node: Option<NodeId>,
     chevron_node: NodeId,
     on_select: Option<Rc<RefCell<dyn FnMut(usize)>>>,
     state: RefCell<SelectState>,
@@ -432,6 +455,16 @@ fn open_popup(rt: &Rc<SelectRt>, window: &mut Window, from_kb: bool) {
                 let check = ctx.icon(check_slot, IconName::Check, 12.0, p.accent);
                 ctx.set_pointer_transparent(check);
             }
+            let icon = opt.icon.map(|icon_name| {
+                let icon_node = ctx.icon(
+                    row,
+                    icon_name,
+                    13.0,
+                    if is_sel { p.accent } else { p.text_secondary },
+                );
+                ctx.set_pointer_transparent(icon_node);
+                (icon_node, icon_name)
+            });
             let label = ctx.mount_ellipsis(
                 row,
                 opt.label.clone(),
@@ -447,6 +480,7 @@ fn open_popup(rt: &Rc<SelectRt>, window: &mut Window, from_kb: bool) {
             open_rows.push(OpenRowNodes {
                 row,
                 check_slot,
+                icon,
                 label,
             });
         }
@@ -532,6 +566,13 @@ fn sync_open_row_selection(
             let check = ctx.icon(r.check_slot, IconName::Check, 12.0, p.accent);
             ctx.set_pointer_transparent(check);
         }
+        if let Some((icon_node, icon_name)) = r.icon {
+            Icon::new(icon_name).size(px(13.0)).update_node(
+                ctx.window,
+                icon_node,
+                if selected { p.accent } else { p.text_secondary },
+            );
+        }
     }
 }
 
@@ -544,13 +585,24 @@ fn select_option(rt: &Rc<SelectRt>, window: &mut Window, idx: usize, close: bool
         let prev_label = std::mem::replace(&mut st.current_label, label.clone());
         (prev_idx, prev_label)
     };
-    let mut c = window
-        .text_content(rt.label_node)
-        .cloned()
-        .expect("live select label");
-    (c.text, c.version) = (label.clone(), c.version.wrapping_add(1));
-    c.style_override.as_mut().expect("select label style").color = rt.theme.palette.text_primary;
-    window.set_text_content(rt.label_node, c);
+    if let Some(label_node) = rt.label_node {
+        let mut c = window
+            .text_content(label_node)
+            .cloned()
+            .expect("live select label");
+        (c.text, c.version) = (label.clone(), c.version.wrapping_add(1));
+        c.style_override.as_mut().expect("select label style").color = rt.theme.palette.text_primary;
+        window.set_text_content(label_node, c);
+    }
+    if let Some(icon_node) = rt.trigger_icon_node
+        && let Some(icon_name) = rt.options[idx].icon
+    {
+        Icon::new(icon_name).size(px(13.0)).update_node(
+            window,
+            icon_node,
+            rt.theme.palette.text_primary,
+        );
+    }
     window.set_a11y_value(rt.trigger, Some(label.clone()));
     if window.a11y_label(rt.trigger) == Some(prev_label.as_str()) {
         window.set_a11y_label(rt.trigger, label);

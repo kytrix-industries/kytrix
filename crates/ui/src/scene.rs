@@ -5,7 +5,7 @@ use bytemuck::{Pod, Zeroable};
 use crate::{
     animation::{MotionTable, NodeMotionSnapshot},
     app::Window,
-    chart::TessellatedChart,
+    chart::{GpuChartGlow, TessellatedChart},
     color::Color,
     headless::RenderStats,
     kit::icon::{IconName, rasterize_icon},
@@ -140,6 +140,10 @@ pub enum RenderBatch {
         source: TexSource,
     },
     Chart(u32),
+    ChartGlows {
+        start: u32,
+        count: u32,
+    },
     BackdropBlur(u32),
     PushLayer {
         bounds: [f32; 4],
@@ -160,6 +164,7 @@ pub struct DisplayList {
     pub quads: Vec<EffectQuad>,
     pub tex_quads: Vec<TexQuad>,
     pub charts: Vec<ChartDrawItem>,
+    pub chart_glows: Vec<GpuChartGlow>,
     pub images: Vec<(ResourceId, Arc<DecodedImage>)>,
     pub backdrop_blurs: Vec<BackdropBlurItem>,
     pub items: Vec<RenderBatch>,
@@ -181,6 +186,7 @@ impl DisplayList {
         self.quads.clear();
         self.tex_quads.clear();
         self.charts.clear();
+        self.chart_glows.clear();
         self.images.clear();
         self.backdrop_blurs.clear();
         self.items.clear();
@@ -264,6 +270,21 @@ impl DisplayList {
             self.items
                 .push(RenderBatch::Chart(self.charts.len() as u32));
             self.charts.push(c);
+        }
+    }
+    pub fn emit_chart_glow(&mut self, mut g: GpuChartGlow) {
+        g.clip_id = self.current_clip();
+        let idx = self.chart_glows.len() as u32;
+        self.chart_glows.push(g);
+        if let Some(RenderBatch::ChartGlows { start, count }) = self.items.last_mut()
+            && *start + *count == idx
+        {
+            *count += 1;
+        } else {
+            self.items.push(RenderBatch::ChartGlows {
+                start: idx,
+                count: 1,
+            });
         }
     }
     pub fn emit_backdrop_blur(&mut self, item: BackdropBlurItem) {
@@ -850,14 +871,22 @@ impl Painter<'_> {
                     .w
                     .charts_mut()
                     .get_or_tessellate(node, lr.origin, scale)
-                    && !tess.is_empty()
+                    && tess.has_content()
                 {
                     let clip_id = self.w.display_list().current_clip();
-                    self.w.display_list_mut().emit_chart(ChartDrawItem {
-                        clip_id,
-                        motion_id: inherit_slot,
-                        tess,
-                    });
+                    if !tess.glows.is_empty() {
+                        for &(mut glow) in &tess.glows {
+                            glow.motion_id = inherit_slot;
+                            self.w.display_list_mut().emit_chart_glow(glow);
+                        }
+                    }
+                    if !tess.is_empty() {
+                        self.w.display_list_mut().emit_chart(ChartDrawItem {
+                            clip_id,
+                            motion_id: inherit_slot,
+                            tess,
+                        });
+                    }
                 }
             }
             _ => {}

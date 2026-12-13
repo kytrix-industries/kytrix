@@ -767,8 +767,8 @@ fn build_taker_volume(
             col_sell.with_opacity(alpha),
         );
         if is_hovered {
-            buy_bar = buy_bar.with_glow(glow.active_candle_width * 0.6, glow.active_candle_alpha);
-            sell_bar = sell_bar.with_glow(glow.active_candle_width * 0.6, glow.active_candle_alpha);
+            buy_bar = buy_bar.with_glow(glow.beacon_width * 0.6, glow.beacon_alpha);
+            sell_bar = sell_bar.with_glow(glow.beacon_width * 0.6, glow.beacon_alpha);
         }
         bars.push(buy_bar);
         bars.push(sell_bar);

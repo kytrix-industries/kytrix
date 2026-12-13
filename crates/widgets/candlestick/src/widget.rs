@@ -34,9 +34,10 @@ use ui::{
 use widget::prelude::*;
 
 use crate::{
+    animator::{LiveBarAnimator, LiveBarVisual},
     config::{
-        CandlestickTabConfig, ChartTimeZone, IndicatorKind, MAX_PANES, PaneId, PriceScaleMode,
-        adjustment_label_key, quick_timeframes_for_route, timeframe_label,
+        CandlestickTabConfig, ChartStyle, ChartTimeZone, IndicatorKind, MAX_PANES, PaneId,
+        PriceScaleMode, adjustment_label_key, quick_timeframes_for_route, timeframe_label,
     },
     goto_popover::{GoToAction, GoToPopoverHandle, open_goto_popover},
     indicators::IndicatorEngine,
@@ -44,7 +45,10 @@ use crate::{
     overlay::{
         PaneOverlayEvent, PersistentChartOverlay, SplitterEvent, X_AXIS_HEIGHT, Y_AXIS_WIDTH,
     },
-    scene::{MultiPaneSceneOutput, SceneScratch, build_chart_panes_scene, evaluate_crosshair},
+    scene::{
+        MainBaseCache, MultiPaneSceneOutput, SceneScratch, build_chart_panes_scene,
+        evaluate_crosshair, try_build_main_live_fast_path,
+    },
     store::{CandleStore, CandlestickWarm, INITIAL_HISTORY_LIMIT, MAX_CANDLES, MIN_STEP_PX},
     time_axis::{
         TIME_ZONE_PRESETS, format_close_countdown, format_timezone_button_label,
@@ -74,6 +78,7 @@ pub const fn supports_live_ticker_fusion(
 
 static BASE_CHART_BUILD_COUNTER: AtomicU64 = AtomicU64::new(0);
 static PANE_CHART_BUILD_COUNTER: AtomicU64 = AtomicU64::new(0);
+static LIVE_CHART_BUILD_COUNTER: AtomicU64 = AtomicU64::new(0);
 
 pub fn base_chart_builds_total() -> u64 {
     BASE_CHART_BUILD_COUNTER.load(Ordering::Relaxed)
@@ -81,6 +86,10 @@ pub fn base_chart_builds_total() -> u64 {
 
 pub fn pane_chart_builds_total() -> u64 {
     PANE_CHART_BUILD_COUNTER.load(Ordering::Relaxed)
+}
+
+pub fn live_chart_builds_total() -> u64 {
+    LIVE_CHART_BUILD_COUNTER.load(Ordering::Relaxed)
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -125,6 +134,7 @@ enum FeedEvent {
 #[derive(Clone, Copy, Debug)]
 enum UiAction {
     SelectTimeframe(TimeFrame),
+    SelectChartStyle(ChartStyle),
     SelectAdjustment(Adjustment),
     SelectPriceScale(PriceScaleMode),
     SelectTimeZone(ChartTimeZone),
@@ -228,6 +238,7 @@ pub struct CandlestickWidget {
 
     goto_btn: Option<IconButtonNodes>,
     latest_btn: Option<IconButtonNodes>,
+    style_select_node: Option<NodeId>,
     top_toolbar_dom: TopToolbarDom,
 
     overlay: PersistentChartOverlay,
@@ -260,6 +271,8 @@ pub struct CandlestickWidget {
     indicators: IndicatorEngine,
     viewport: ChartViewport,
     scratch: SceneScratch,
+    live_anim: LiveBarAnimator,
+    main_base_cache: Option<MainBaseCache>,
     last_layout: PaneLayout,
     last_transforms: [Option<YTransform>; MAX_PANES],
     last_visible_start: usize,
@@ -267,6 +280,7 @@ pub struct CandlestickWidget {
     last_rendered_bars: usize,
     base_chart_builds: u64,
     pane_chart_builds: u64,
+    live_chart_builds: u64,
 
     hover_state: Option<(usize, LogicalPoint)>,
     last_legend_index: Option<usize>,
@@ -294,6 +308,14 @@ impl CandlestickWidget {
 
     pub fn pane_chart_builds(&self) -> u64 {
         self.pane_chart_builds
+    }
+
+    pub fn live_chart_builds(&self) -> u64 {
+        self.live_chart_builds
+    }
+
+    pub fn main_last_price_box_node(&self) -> NodeId {
+        self.overlay.main_last_price_box_node()
     }
 
     pub fn store_len(&self) -> usize {
@@ -628,6 +650,7 @@ impl InstrumentTabWidget for CandlestickWidget {
             bottom_right,
             goto_btn: None,
             latest_btn: None,
+            style_select_node: None,
             top_toolbar_dom,
             overlay,
             goto_popover: None,
@@ -655,6 +678,8 @@ impl InstrumentTabWidget for CandlestickWidget {
             indicators: IndicatorEngine::default(),
             viewport: ChartViewport::default(),
             scratch: SceneScratch::default(),
+            live_anim: LiveBarAnimator::default(),
+            main_base_cache: None,
             last_layout: PaneLayout::default(),
             last_transforms: [None; MAX_PANES],
             last_visible_start: 0,
@@ -662,6 +687,7 @@ impl InstrumentTabWidget for CandlestickWidget {
             last_rendered_bars: 0,
             base_chart_builds: 0,
             pane_chart_builds: 0,
+            live_chart_builds: 0,
             hover_state: None,
             last_legend_index: None,
             drag_state: None,
@@ -725,6 +751,8 @@ impl InstrumentTabWidget for CandlestickWidget {
         self.hover_state = None;
         self.last_legend_index = None;
         self.store.clear();
+        self.live_anim.clear();
+        self.main_base_cache = None;
         self.has_candles.set(false);
         self.indicators.clear();
         self.history_exhausted = false;
@@ -758,6 +786,9 @@ impl InstrumentTabWidget for CandlestickWidget {
                 self.quantity_decimals = warm.quantity_decimals;
                 if !warm.candles.is_empty() {
                     self.store.seed_points(warm.candles);
+                    if let Some(last) = self.store.latest_point() {
+                        self.live_anim.snap(last, ctx.ui.window.clock_s());
+                    }
                     self.viewport.clamp(self.store.len(), self.last_plot_w);
                     self.has_candles.set(true);
                     true
@@ -815,6 +846,9 @@ impl InstrumentTabWidget for CandlestickWidget {
         let mut needs_crosshair_only = false;
         let mut needs_status_dot = false;
         let mut needs_ticker_sync = false;
+        let mut needs_main_live_update = false;
+        let now_s = ctx.ui.window.clock_s();
+        let reduce_motion = ctx.ui.theme.config.reduce_motion || ctx.ui.window.reduce_motion();
 
         let host_gen = ctx.host.catalog.generation();
         let reader_gen = current_reader_generation(ctx);
@@ -1012,6 +1046,16 @@ impl InstrumentTabWidget for CandlestickWidget {
                         self.persist_config(active_tab, ctx);
                         ctx.mark_tabs_dirty();
                         self.restart_for_config_change(active_tab, ctx);
+                    }
+                }
+                UiAction::SelectChartStyle(style) => {
+                    self.close_all_popups(ctx);
+                    if active_tab.config.chart_style != style {
+                        active_tab.config.chart_style = style;
+                        self.persist_config(active_tab, ctx);
+                        self.main_base_cache = None;
+                        self.sync_style_select_meta(active_tab, ctx);
+                        dirty_panes.insert(PaneId::Main);
                     }
                 }
                 UiAction::SelectAdjustment(adj) => {
@@ -1475,6 +1519,12 @@ impl InstrumentTabWidget for CandlestickWidget {
                         continue;
                     }
                     self.store.merge_initial_history(candles);
+                    self.main_base_cache = None;
+                    if let Some(last) = self.store.latest_point() {
+                        self.live_anim.snap(last, now_s);
+                    } else {
+                        self.live_anim.clear();
+                    }
                     self.viewport.clamp(self.store.len(), self.last_plot_w);
                     self.indicators
                         .recompute_all(&self.store, &active_tab.config.indicator);
@@ -1522,10 +1572,24 @@ impl InstrumentTabWidget for CandlestickWidget {
                         if outcome.appended_new_bar || !self.countdown_active {
                             self.sync_countdown_timer(active_tab.config.timeframe);
                         }
+                        if let Some(last) = self.store.latest_point() {
+                            if was_empty || !outcome.tail_only {
+                                self.live_anim.snap(last, now_s);
+                                self.main_base_cache = None;
+                                dirty_panes = DirtyPanes::ALL;
+                            } else if outcome.appended_new_bar {
+                                self.live_anim.start_new_bar(last, now_s, reduce_motion);
+                                self.main_base_cache = None;
+                                dirty_panes = DirtyPanes::ALL;
+                            } else {
+                                self.live_anim.retarget(last, now_s, reduce_motion);
+                                needs_main_live_update = true;
+                                dirty_panes.merge(DirtyPanes::SUBPLOTS);
+                            }
+                        }
                         if was_empty {
                             relayout_panes = true;
                         }
-                        dirty_panes = DirtyPanes::ALL;
                         rebuild_x_ticks = outcome.appended_new_bar || was_empty;
                         force_legend = true;
                     }
@@ -1571,7 +1635,11 @@ impl InstrumentTabWidget for CandlestickWidget {
                                 &active_tab.config.indicator,
                                 false,
                             );
-                            dirty_panes = DirtyPanes::ALL;
+                            if let Some(last) = self.store.latest_point() {
+                                self.live_anim.retarget(last, now_s, reduce_motion);
+                            }
+                            needs_main_live_update = true;
+                            dirty_panes.merge(DirtyPanes::OSCILLATORS);
                             force_legend = true;
                         }
                     }
@@ -1619,6 +1687,7 @@ impl InstrumentTabWidget for CandlestickWidget {
                             self.history_exhausted = true;
                         }
                         if inserted > 0 {
+                            self.main_base_cache = None;
                             self.viewport.clamp(self.store.len(), self.last_plot_w);
                             self.indicators
                                 .recompute_all(&self.store, &active_tab.config.indicator);
@@ -1638,6 +1707,8 @@ impl InstrumentTabWidget for CandlestickWidget {
                     {
                         self.store
                             .replace_with_historical_window(candles, target_ts);
+                        self.live_anim.clear();
+                        self.main_base_cache = None;
                         self.indicators
                             .recompute_all(&self.store, &active_tab.config.indicator);
                         if let Some(idx) = self.store.nearest_index_for_timestamp(target_ts) {
@@ -1657,6 +1728,13 @@ impl InstrumentTabWidget for CandlestickWidget {
         }
 
         if !self.is_surface_hidden() {
+            if !self.store.is_empty()
+                && self.store.historical_anchor().is_none()
+                && self.live_anim.is_active()
+            {
+                needs_main_live_update = true;
+            }
+
             let custom_x = self.viewport.has_custom_x();
             if custom_x != self.last_custom_x_shown {
                 needs_bottom_toolbar = true;
@@ -1686,7 +1764,76 @@ impl InstrumentTabWidget for CandlestickWidget {
                 self.rebuild_status_overlay(ctx);
             }
 
-            if !dirty_panes.is_empty() || rebuild_x_ticks || relayout_panes {
+            let full_main_needed = dirty_panes.contains(PaneId::Main)
+                || relayout_panes
+                || rebuild_x_ticks;
+            if full_main_needed {
+                self.render_panes(
+                    active_tab,
+                    ctx,
+                    dirty_panes,
+                    rebuild_x_ticks,
+                    relayout_panes,
+                );
+                self.update_crosshair_and_legends(active_tab, ctx, force_legend);
+                if !self.store.is_empty() && self.last_visible_start <= PREFETCH_EDGE_BARS {
+                    self.maybe_prefetch_older_history(active_tab, ctx);
+                }
+            } else if needs_main_live_update {
+                if let Some(last) = self.store.latest_point() {
+                    let visual = self.live_anim.sample(last, now_s, reduce_motion);
+                    let fast_out = self.main_base_cache.as_ref().and_then(|cache| {
+                        try_build_main_live_fast_path(
+                            cache,
+                            &self.store,
+                            &self.indicators,
+                            &active_tab.config,
+                            &self.viewport,
+                            visual,
+                            self.price_decimals,
+                            &ctx.ui.theme,
+                        )
+                    });
+                    if let Some(fast) = fast_out {
+                        let pane_h = self.last_layout.panes[0].height;
+                        let cd = self.current_countdown(active_tab.config.timeframe);
+                        self.overlay.sync_main_live_scene(
+                            ctx.ui.window,
+                            &ctx.ui.theme,
+                            fast.live_content,
+                            fast.last_price_marker.as_ref(),
+                            pane_h,
+                            cd.as_deref(),
+                        );
+                        self.live_chart_builds = self.live_chart_builds.wrapping_add(1);
+                        LIVE_CHART_BUILD_COUNTER.fetch_add(1, Ordering::Relaxed);
+                        if !dirty_panes.is_empty() {
+                            self.render_panes_with_visual(
+                                active_tab,
+                                ctx,
+                                dirty_panes,
+                                false,
+                                false,
+                                Some(visual),
+                            );
+                        }
+                        if force_legend || needs_crosshair_only {
+                            self.update_crosshair_and_legends(active_tab, ctx, force_legend);
+                        }
+                    } else {
+                        dirty_panes.insert(PaneId::Main);
+                        self.render_panes_with_visual(
+                            active_tab,
+                            ctx,
+                            dirty_panes,
+                            false,
+                            false,
+                            Some(visual),
+                        );
+                        self.update_crosshair_and_legends(active_tab, ctx, force_legend);
+                    }
+                }
+            } else if !dirty_panes.is_empty() {
                 self.render_panes(
                     active_tab,
                     ctx,
@@ -1723,6 +1870,7 @@ impl InstrumentTabWidget for CandlestickWidget {
         ctx: &mut WidgetContext<'_>,
     ) {
         self.close_all_popups(ctx);
+        self.main_base_cache = None;
         ctx.ui
             .set_visual_style(self.body_root, VisualStyle::default());
         let p = ctx.ui.theme.palette;
@@ -1961,7 +2109,28 @@ impl CandlestickWidget {
         ctx.ui.clear_children(self.bottom_right);
         self.goto_btn = None;
         self.latest_btn = None;
+        self.style_select_node = None;
         self.last_go_to_latest_shown = false;
+    }
+
+    fn sync_style_select_meta(
+        &self,
+        tab: &TabSlot<CandlestickTabConfig, CandlestickWarm>,
+        ctx: &mut WidgetContext<'_>,
+    ) {
+        let Some(node) = self.style_select_node else {
+            return;
+        };
+        if !ctx.ui.window.is_alive(node) {
+            return;
+        }
+        let lang = &ctx.host.language;
+        let title = lang.text("widget.candlestick.chart_style");
+        let label = lang.text(tab.config.chart_style.label_key());
+        ctx.ui
+            .window
+            .set_tooltip(node, Some(format_smolstr!("{title}: {label}")));
+        ctx.ui.window.set_a11y_value(node, Some(label));
     }
 
     fn jump_to_timestamp(
@@ -2211,6 +2380,8 @@ impl CandlestickWidget {
     ) {
         self.stop_network();
         self.store.clear();
+        self.live_anim.clear();
+        self.main_base_cache = None;
         self.has_candles.set(false);
         self.indicators.clear();
         self.viewport.jump_to_latest(0, self.last_plot_w);
@@ -2591,6 +2762,43 @@ impl CandlestickWidget {
             Some(tf_label),
         );
 
+        let style_options: Vec<SelectOption> = ChartStyle::ALL
+            .iter()
+            .map(|&st| {
+                let lbl = lang.text(st.label_key());
+                SelectOption::new(lbl.clone(), lbl).icon(st.icon())
+            })
+            .collect();
+        let style_selected = ChartStyle::ALL
+            .iter()
+            .position(|&st| st == tab.config.chart_style);
+        let style_act = Rc::clone(&self.actions);
+        let style_title = lang.text("widget.candlestick.chart_style");
+        let style_label = lang.text(tab.config.chart_style.label_key());
+        let style_tip = format_smolstr!("{style_title}: {style_label}");
+        let style_btn = Select::new(style_options, style_selected)
+            .size(ControlSize::Xs)
+            .tone(SelectTone::Default)
+            .fit_content(true)
+            .icon_only_trigger(true)
+            .tooltip(style_tip)
+            .popup_min_width(px(156.0))
+            .max_popup_height(px(220.0))
+            .popup_side(PopupSide::Bottom)
+            .popup_align(PopupAlign::End)
+            .mount_with(&mut ctx.ui, self.top_right, move |idx| {
+                if let Some(&st) = ChartStyle::ALL.get(idx) {
+                    style_act.borrow_mut().push(UiAction::SelectChartStyle(st));
+                }
+            });
+        ctx.ui.set_a11y(
+            style_btn,
+            accesskit::Role::ComboBox,
+            style_title,
+            Some(style_label),
+        );
+        self.style_select_node = Some(style_btn);
+
         let active_count = tab.config.indicator.enabled_count();
         let ind_label = if active_count > 0 {
             format_smolstr!(
@@ -2871,6 +3079,8 @@ impl CandlestickWidget {
 
     fn clear_chart_surface(&mut self, ctx: &mut WidgetContext<'_>, keep_empty_frame: bool) {
         self.has_candles.set(false);
+        self.live_anim.clear();
+        self.main_base_cache = None;
         self.overlay.hide_all(ctx.ui.window, keep_empty_frame);
         self.last_layout = PaneLayout::default();
         self.last_transforms = [None; MAX_PANES];
@@ -2887,6 +3097,18 @@ impl CandlestickWidget {
         rebuild_x_ticks: bool,
         relayout_panes: bool,
     ) {
+        self.render_panes_with_visual(tab, ctx, dirty, rebuild_x_ticks, relayout_panes, None);
+    }
+
+    fn render_panes_with_visual(
+        &mut self,
+        tab: &TabSlot<CandlestickTabConfig, CandlestickWarm>,
+        ctx: &mut WidgetContext<'_>,
+        dirty: DirtyPanes,
+        rebuild_x_ticks: bool,
+        relayout_panes: bool,
+        pre_sampled: Option<LiveBarVisual>,
+    ) {
         if self.store.is_empty() {
             self.clear_chart_surface(ctx, !self.is_surface_hidden());
             return;
@@ -2895,6 +3117,22 @@ impl CandlestickWidget {
         let plot_w = self.last_plot_w;
         let stack_h = self.last_stack_h;
         let offset = resolve_utc_offset(tab.config.time_zone);
+
+        let live_visual = if dirty.contains(PaneId::Main) {
+            if let Some(v) = pre_sampled {
+                Some(v)
+            } else if self.store.historical_anchor().is_none() {
+                let now_s = ctx.ui.window.clock_s();
+                let reduce_motion = ctx.ui.theme.config.reduce_motion || ctx.ui.window.reduce_motion();
+                self.store
+                    .latest_point()
+                    .map(|last| self.live_anim.sample(last, now_s, reduce_motion))
+            } else {
+                None
+            }
+        } else {
+            None
+        };
 
         let mut output: MultiPaneSceneOutput = build_chart_panes_scene(
             &mut self.store,
@@ -2908,6 +3146,7 @@ impl CandlestickWidget {
             &ctx.ui.theme,
             dirty,
             rebuild_x_ticks,
+            live_visual,
             &mut self.scratch,
         );
 
@@ -2950,6 +3189,9 @@ impl CandlestickWidget {
             PANE_CHART_BUILD_COUNTER.fetch_add(output.rebuilt_panes as u64, Ordering::Relaxed);
         }
 
+        if let Some(cache) = output.main_base_cache {
+            self.main_base_cache = Some(cache);
+        }
         self.last_layout = output.layout;
         self.last_visible_start = output.visible_start;
         self.last_lod_active = output.lod_active;
