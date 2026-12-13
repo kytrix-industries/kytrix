@@ -13,7 +13,7 @@ use crate::{
         union_phys_rect,
     },
     chart::{ChartContent, ChartStore},
-    color::{Color, ColorSpace},
+    color::Color,
     error::{NodeError, RenderError},
     event::{EditorImeSnapshot, InputKind, KeyState, Modifiers, PointerButton},
     headless::RenderStats,
@@ -890,16 +890,15 @@ impl Window {
         property: PropertyKind,
         from: Color,
         to: Color,
-        space: ColorSpace,
         duration_s: f64,
         easing: Easing,
         repeat: RepeatMode,
         delay_s: f64,
     ) -> AnimationHandle {
         self.pacer.request_redraw();
-        let handle = self.timeline.start_color(
-            node, property, from, to, space, duration_s, easing, repeat, delay_s,
-        );
+        let handle =
+            self.timeline
+                .start_color(node, property, from, to, duration_s, easing, repeat, delay_s);
         if node.is_some() {
             self.motion_dirty = true;
         }
@@ -1297,7 +1296,6 @@ impl Window {
                         PropertyKind::Fill,
                         cur.fill.unwrap_or(col),
                         col,
-                        ColorSpace::Oklab,
                         0.0,
                         Easing::Linear,
                         RepeatMode::Once,
@@ -1315,7 +1313,6 @@ impl Window {
                         PropertyKind::BorderColor,
                         cur.border_color.unwrap_or(col),
                         col,
-                        ColorSpace::Oklab,
                         0.0,
                         Easing::Linear,
                         RepeatMode::Once,
@@ -1835,7 +1832,6 @@ impl Window {
                         prop,
                         f,
                         t,
-                        ColorSpace::Oklab,
                         dur,
                         Easing::EaseOut,
                         RepeatMode::Once,

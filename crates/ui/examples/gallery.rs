@@ -655,7 +655,7 @@ fn run_gallery() -> Result<(), ui::error::EngineError> {
                                 AlertTone::Info,
                                 format_smolstr!("Reduce Only: {}", if v { "ON" } else { "OFF" }),
                                 SmolStr::new_static(
-                                    "Spring thumb slide & Oklab track fade without DOM rebuild.",
+                                    "Spring thumb slide & linear sRGB track fade without DOM rebuild.",
                                 ),
                             ),
                         );

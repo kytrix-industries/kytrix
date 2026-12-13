@@ -108,13 +108,13 @@ fn svg_vs_png_semitransparent_premul_parity_and_resource_dedupe() {
         }
     }
 
-    let bad = DecodedImage::from_premul_rgba8(10, 10, Bytes::from_static(&[1, 2, 3]));
+    let bad = DecodedImage::from_linear_premul_srgba8(10, 10, Bytes::from_static(&[1, 2, 3]));
     assert_eq!((bad.width, bad.height, bad.pixels.len()), (0, 0, 0));
 
     let mut rm = ResourceManager::new(1024);
     let raw = Bytes::from(vec![255u8; 16]);
-    let id_4x1 = rm.register_decoded_image(DecodedImage::from_premul_rgba8(4, 1, raw.clone()));
-    let id_2x2 = rm.register_decoded_image(DecodedImage::from_premul_rgba8(2, 2, raw));
+    let id_4x1 = rm.register_decoded_image(DecodedImage::from_linear_premul_srgba8(4, 1, raw.clone()));
+    let id_2x2 = rm.register_decoded_image(DecodedImage::from_linear_premul_srgba8(2, 2, raw));
     assert_ne!(id_4x1, id_2x2);
 }
 
@@ -858,13 +858,13 @@ fn resources_decode_exif_icc_errors_and_svg_lru_eviction() {
     let mut rm = ResourceManager::new(64);
     assert!(rm.load_svg_sync(Bytes::from_static(b"not svg")).is_err());
 
-    let oversized = DecodedImage::from_premul_rgba8(8, 8, Bytes::from(vec![255u8; 256]));
+    let oversized = DecodedImage::from_linear_premul_srgba8(8, 8, Bytes::from(vec![255u8; 256]));
     let big_id = rm.register_decoded_image(oversized);
     assert!(rm.image(big_id).is_some());
 
     let mut rm2 = ResourceManager::new(64);
-    let img_a = DecodedImage::from_premul_rgba8(4, 4, Bytes::from(vec![10u8; 64]));
-    let img_b = DecodedImage::from_premul_rgba8(4, 4, Bytes::from(vec![20u8; 64]));
+    let img_a = DecodedImage::from_linear_premul_srgba8(4, 4, Bytes::from(vec![10u8; 64]));
+    let img_b = DecodedImage::from_linear_premul_srgba8(4, 4, Bytes::from(vec![20u8; 64]));
     let id_a = rm2.register_decoded_image(img_a.clone());
     let _ = rm2.register_decoded_image(img_b);
     assert!(rm2.image(id_a).is_none());
@@ -880,7 +880,7 @@ fn resources_decode_exif_icc_errors_and_svg_lru_eviction() {
     let mut rm3 = ResourceManager::new(128);
     let svg_id = rm3.load_svg_sync(svg_raw.clone()).unwrap();
     assert_eq!(rm3.load_svg_sync(svg_raw).unwrap(), svg_id);
-    let img_id = rm3.register_decoded_image(DecodedImage::from_premul_rgba8(
+    let img_id = rm3.register_decoded_image(DecodedImage::from_linear_premul_srgba8(
         2,
         2,
         Bytes::from(vec![255u8; 16]),
@@ -1083,7 +1083,7 @@ fn scene_batch_plan_transforms_shadows_images_and_text_editor_align() {
                 VisualStyle::default_arc(),
             )
             .unwrap();
-        let valid_dec = Arc::new(DecodedImage::from_premul_rgba8(
+        let valid_dec = Arc::new(DecodedImage::from_linear_premul_srgba8(
             2,
             2,
             Bytes::from(vec![255u8; 16]),
@@ -1244,11 +1244,37 @@ fn scene_batch_plan_transforms_shadows_images_and_text_editor_align() {
         w.focus_node(ed_start, true);
         w.mark_scene_dirty();
     }
-    let mut premul = [200u8, 100, 50, 128, 10, 20, 30, 0, 10, 20, 30, 255];
-    crate::resources::premultiply_srgba8(&mut premul);
-    assert_eq!(premul[4..8], [0, 0, 0, 0]);
-    assert_eq!(premul[8..12], [10, 20, 30, 255]);
-    assert!(premul[0] < 200);
+    let mut premul = [
+        255u8, 255, 255, 128, 200, 100, 50, 128, 10, 20, 30, 0, 10, 20, 30, 255,
+    ];
+    crate::resources::premultiply_linear_srgba8(&mut premul);
+    assert_eq!(premul[0..4], [188, 188, 188, 128]);
+    let af = 128.0f32 / 255.0;
+    assert_eq!(
+        premul[4],
+        crate::color::linear_to_srgb_u8(crate::color::srgb_u8_to_linear(200) * af)
+    );
+    assert_eq!(
+        premul[5],
+        crate::color::linear_to_srgb_u8(crate::color::srgb_u8_to_linear(100) * af)
+    );
+    assert_eq!(
+        premul[6],
+        crate::color::linear_to_srgb_u8(crate::color::srgb_u8_to_linear(50) * af)
+    );
+    assert_eq!(premul[8..12], [0, 0, 0, 0]);
+    assert_eq!(premul[12..16], [10, 20, 30, 255]);
+    let mut svg_premul = [
+        128u8, 128, 128, 128, 100, 50, 25, 128, 10, 20, 30, 0, 40, 120, 200, 255,
+    ];
+    crate::resources::srgb_premul_to_linear_premul_srgba8(&mut svg_premul);
+    assert_eq!(svg_premul[0..4], [188, 188, 188, 128]);
+    assert_eq!(
+        svg_premul[4],
+        crate::color::linear_to_srgb_u8(crate::color::srgb_f32_to_linear(100.0 / 128.0) * af)
+    );
+    assert_eq!(svg_premul[8..12], [0, 0, 0, 0]);
+    assert_eq!(svg_premul[12..16], [40, 120, 200, 255]);
     let color_q =
         crate::scene::TexQuad::glyph([0.0, 0.0], [0, 0, 8, 8], 256.0, [1.0; 4], 0, 0, true);
     assert_eq!(color_q.meta[2], crate::scene::TexQuad::MODE_COLOR);
@@ -1288,7 +1314,7 @@ fn image_node_animates_tint_via_motion_slot_without_background_quad() {
                 VisualStyle::default(),
             )
             .unwrap();
-        let white = Arc::new(DecodedImage::from_premul_rgba8(
+        let white = Arc::new(DecodedImage::from_linear_premul_srgba8(
             8,
             8,
             Bytes::from(vec![255u8; 8 * 8 * 4]),

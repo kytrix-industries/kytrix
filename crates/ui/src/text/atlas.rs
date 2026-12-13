@@ -9,7 +9,7 @@ use swash::{
     zeno::{Angle, Format, Transform, Vector},
 };
 
-use crate::{math::fin_f32, resources::premultiply_srgba8, text::shaper::FontKey};
+use crate::{math::fin_f32, resources::premultiply_linear_srgba8, text::shaper::FontKey};
 
 static DARKEN_LUT: LazyLock<[u8; 256]> = LazyLock::new(|| {
     std::array::from_fn(|i| match i {
@@ -210,7 +210,7 @@ impl GlyphAtlas {
         );
         let (kind, rgba) = if img.content == Content::Color {
             let mut px = img.data;
-            premultiply_srgba8(&mut px);
+            premultiply_linear_srgba8(&mut px);
             (AtlasKind::Color, px)
         } else {
             let (lut, darken) = (&*DARKEN_LUT, size <= 28.0);

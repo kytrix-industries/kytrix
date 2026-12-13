@@ -7,7 +7,10 @@ use moxcms::{ColorProfile, Layout as CmsLayout, TransformOptions};
 use resvg::{tiny_skia, usvg};
 use sha2::{Digest, Sha256};
 
-use crate::{color::Color, error::ResourceError};
+use crate::{
+    color::{Color, linear_to_srgb_u8, srgb_f32_to_linear, srgb_u8_to_linear},
+    error::ResourceError,
+};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct ResourceId(pub u32);
@@ -74,11 +77,11 @@ impl DecodedImage {
             }
         }
     }
-    pub fn from_rgba8_unpremultiplied(width: u32, height: u32, mut rgba: Vec<u8>) -> Self {
-        premultiply_srgba8(&mut rgba);
+    pub fn from_srgb_rgba8(width: u32, height: u32, mut rgba: Vec<u8>) -> Self {
+        premultiply_linear_srgba8(&mut rgba);
         Self::checked(width, height, Bytes::from(rgba))
     }
-    pub fn from_premul_rgba8(width: u32, height: u32, pixels: Bytes) -> Self {
+    pub fn from_linear_premul_srgba8(width: u32, height: u32, pixels: Bytes) -> Self {
         Self::checked(width, height, pixels)
     }
     pub fn byte_len(&self) -> usize {
@@ -123,7 +126,7 @@ pub fn decode_image_bytes(bytes: &[u8]) -> Result<DecodedImage, ResourceError> {
             })
             .unwrap_or(raw);
     }
-    premultiply_srgba8(&mut raw);
+    premultiply_linear_srgba8(&mut raw);
     Ok(DecodedImage {
         width,
         height,
@@ -131,15 +134,31 @@ pub fn decode_image_bytes(bytes: &[u8]) -> Result<DecodedImage, ResourceError> {
     })
 }
 
-pub(crate) fn premultiply_srgba8(rgba: &mut [u8]) {
+pub(crate) fn premultiply_linear_srgba8(rgba: &mut [u8]) {
     for p in rgba.as_chunks_mut::<4>().0 {
-        let a = p[3] as u16;
+        let a = p[3];
         if a == 0 {
             p[..3].fill(0);
         } else if a < 255 {
-            p[..3]
-                .iter_mut()
-                .for_each(|c| *c = ((*c as u16 * a + 127) / 255) as u8);
+            let af = a as f32 / 255.0;
+            p[0] = linear_to_srgb_u8(srgb_u8_to_linear(p[0]) * af);
+            p[1] = linear_to_srgb_u8(srgb_u8_to_linear(p[1]) * af);
+            p[2] = linear_to_srgb_u8(srgb_u8_to_linear(p[2]) * af);
+        }
+    }
+}
+
+pub(crate) fn srgb_premul_to_linear_premul_srgba8(rgba: &mut [u8]) {
+    for p in rgba.as_chunks_mut::<4>().0 {
+        let a = p[3];
+        if a == 0 {
+            p[..3].fill(0);
+        } else if a < 255 {
+            let inv_a = 1.0 / a as f32;
+            let af = a as f32 / 255.0;
+            p[0] = linear_to_srgb_u8(srgb_f32_to_linear(p[0] as f32 * inv_a) * af);
+            p[1] = linear_to_srgb_u8(srgb_f32_to_linear(p[1] as f32 * inv_a) * af);
+            p[2] = linear_to_srgb_u8(srgb_f32_to_linear(p[2] as f32 * inv_a) * af);
         }
     }
 }
@@ -170,10 +189,12 @@ impl ParsedSvg {
             h as f32 / self.natural_height,
         );
         resvg::render(&self.tree, xf, &mut pm.as_mut());
-        Ok(DecodedImage::from_premul_rgba8(
+        let mut pixels = pm.take();
+        srgb_premul_to_linear_premul_srgba8(&mut pixels);
+        Ok(DecodedImage::from_linear_premul_srgba8(
             w,
             h,
-            Bytes::from(pm.take()),
+            Bytes::from(pixels),
         ))
     }
 }

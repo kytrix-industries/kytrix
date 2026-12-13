@@ -97,6 +97,7 @@ fn rgba_tex_bg(
     dev: &Device,
     bgl: &BindGroupLayout,
     samp: &Sampler,
+    format: TextureFormat,
     w: u32,
     h: u32,
 ) -> (Texture, BindGroup) {
@@ -104,7 +105,7 @@ fn rgba_tex_bg(
         dev,
         w,
         h,
-        TextureFormat::Rgba8Unorm,
+        format,
         TextureUsages::TEXTURE_BINDING | TextureUsages::COPY_DST,
     );
     let bg = mk_bg(
@@ -348,7 +349,14 @@ impl RenderPipelines {
             min_filter: FilterMode::Linear,
             ..Default::default()
         });
-        let (fb_tex, fallback_bg) = rgba_tex_bg(dev, &bgls[3], &linear_sampler, 1, 1);
+        let (fb_tex, fallback_bg) = rgba_tex_bg(
+            dev,
+            &bgls[3],
+            &linear_sampler,
+            TextureFormat::Rgba8Unorm,
+            1,
+            1,
+        );
         write_rgba8(q, &fb_tex, 0, 0, 1, 1, &[0; 4]);
         let frame_uniform = mk_buf(dev, 16, BufferUsages::UNIFORM | BufferUsages::COPY_DST);
         let ambient_uniform = mk_buf(
@@ -413,7 +421,12 @@ impl RenderPipelines {
             let (kind, s, ep, rev, px) = atlas.page_info(idx as u16).expect("valid atlas page");
             let need_new = idx >= self.atlas_pages.len() || self.atlas_pages[idx].2 != kind;
             if need_new {
-                let (tex, bg) = rgba_tex_bg(dev, &self.bgls[3], &self.linear_sampler, sz, sz);
+                let fmt = match kind {
+                    AtlasKind::Mask => TextureFormat::Rgba8Unorm,
+                    AtlasKind::Color => TextureFormat::Rgba8UnormSrgb,
+                };
+                let (tex, bg) =
+                    rgba_tex_bg(dev, &self.bgls[3], &self.linear_sampler, fmt, sz, sz);
                 if idx < self.atlas_pages.len() {
                     self.atlas_pages[idx] = (tex, bg, kind, 0, 0);
                 } else {
@@ -807,6 +820,7 @@ impl RenderPipelines {
                     dev,
                     &self.bgls[3],
                     &self.linear_sampler,
+                    TextureFormat::Rgba8UnormSrgb,
                     img.width,
                     img.height,
                 );

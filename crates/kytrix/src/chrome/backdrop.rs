@@ -5,7 +5,7 @@ use tokio::{runtime::Handle, time::MissedTickBehavior};
 use tokio_util::sync::CancellationToken;
 use ui::{
     app::Window,
-    color::{Color, ColorSpace},
+    color::Color,
     math::{Vec2, px},
     runtime::types::Dispatcher,
     style::{AmbientSpotlight, CanvasBackdrop, ProgressiveFrost},
@@ -29,37 +29,28 @@ struct LightingPreset {
     frost_tint: Color,
 }
 
-const fn srgb8(r: u8, g: u8, b: u8, a: u8) -> Color {
-    Color::srgb(
-        r as f32 / 255.0,
-        g as f32 / 255.0,
-        b as f32 / 255.0,
-        a as f32 / 255.0,
-    )
-}
-
 const DAY_GLACIER_BLUE: LightingPreset = LightingPreset {
-    spot_color: srgb8(0x48, 0xBF, 0xFF, 0xFF),
+    spot_color: Color::hex(0x48BFFF),
     core_intensity: 0.21,
     glow_intensity: 0.17,
     falloff_power: 1.25,
-    frost_tint: srgb8(200, 228, 255, 16),
+    frost_tint: Color::rgba8(200, 228, 255, 16),
 };
 
 const EVENING_WARM_AMBER: LightingPreset = LightingPreset {
-    spot_color: srgb8(0xFF, 0x98, 0x38, 0xFF),
+    spot_color: Color::hex(0xFF9838),
     core_intensity: 0.19,
     glow_intensity: 0.16,
     falloff_power: 1.25,
-    frost_tint: srgb8(255, 214, 176, 15),
+    frost_tint: Color::rgba8(255, 214, 176, 15),
 };
 
 const NIGHT_MIDNIGHT_INDIGO: LightingPreset = LightingPreset {
-    spot_color: srgb8(0x62, 0x78, 0xE8, 0xFF),
+    spot_color: Color::hex(0x6278E8),
     core_intensity: 0.11,
     glow_intensity: 0.095,
     falloff_power: 1.35,
-    frost_tint: srgb8(176, 188, 236, 11),
+    frost_tint: Color::rgba8(176, 188, 236, 11),
 };
 
 fn smoothstep01(u: f32) -> f32 {
@@ -76,11 +67,11 @@ fn blend_presets(a: LightingPreset, b: LightingPreset, u: f32) -> LightingPreset
     }
     let s = smoothstep01(u);
     LightingPreset {
-        spot_color: a.spot_color.lerp(b.spot_color, s, ColorSpace::Oklab),
+        spot_color: a.spot_color.lerp(b.spot_color, s),
         core_intensity: a.core_intensity + (b.core_intensity - a.core_intensity) * s,
         glow_intensity: a.glow_intensity + (b.glow_intensity - a.glow_intensity) * s,
         falloff_power: a.falloff_power + (b.falloff_power - a.falloff_power) * s,
-        frost_tint: a.frost_tint.lerp(b.frost_tint, s, ColorSpace::Oklab),
+        frost_tint: a.frost_tint.lerp(b.frost_tint, s),
     }
 }
 

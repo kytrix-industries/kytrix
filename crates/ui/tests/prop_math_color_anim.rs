@@ -6,13 +6,14 @@ use ui::{
     },
     app::App,
     chart::{ChartContent, ColoredMesh},
-    color::{Color, ColorSpace, linear_to_srgb_u8, srgb_f32_to_linear, srgb_u8_to_linear},
+    color::{Color, linear_to_srgb_u8, srgb_f32_to_linear, srgb_u8_to_linear},
     headless::{HeadlessApp, HeadlessBackend},
     math::{
         CornerRadii, LogicalPoint, LogicalRect, LogicalSize, ScaleFactor, Vec2,
         normalize_corner_radii, px, sd_rounded_rect,
     },
     style::{GradientKind, GradientStyle, LayoutStyle, ShadowStyle, TransformStyle, VisualStyle},
+    theme::{blend_over, relative_luminance, wcag_contrast_ratio},
     tree::ChartNodeId,
 };
 
@@ -72,6 +73,114 @@ fn exhaustive_srgb_u8_roundtrip_and_monotonicity_proof() {
     assert_eq!(linear_to_srgb_u8(f32::NAN), 0);
     assert_eq!(linear_to_srgb_u8(f32::INFINITY), 255);
     assert_eq!(linear_to_srgb_u8(f32::NEG_INFINITY), 0);
+}
+
+#[test]
+fn color_layout_const_and_constructor_equivalence() {
+    assert_eq!(std::mem::size_of::<Color>(), 16);
+    assert_eq!(std::mem::align_of::<Color>(), 4);
+
+    const C_HEX: Color = Color::hex(0x46C98E);
+    const C_RGB8: Color = Color::rgb8(0x46, 0xC9, 0x8E);
+    const C_RGBA8: Color = Color::rgba8(0x46, 0xC9, 0x8E, 255);
+    const C_SRGB: Color = Color::srgb(0x46 as f32 / 255.0, 0xC9 as f32 / 255.0, 0x8E as f32 / 255.0, 1.0);
+    const C_OP: Color = Color::WHITE.with_opacity(0.016);
+    const C_PREMUL: [f32; 4] = C_OP.to_premul_linear();
+    assert_eq!(C_HEX, C_RGB8);
+    assert_eq!(C_HEX, C_RGBA8);
+    assert_eq!(C_HEX, C_SRGB);
+    assert_eq!(C_PREMUL, [0.016, 0.016, 0.016, 0.016]);
+
+    for k in 0u8..=255u8 {
+        let g = 255 - k;
+        let b = k / 2;
+        let a = Color::rgb8(k, g, b);
+        let h = Color::hex((u32::from(k) << 16) | (u32::from(g) << 8) | u32::from(b));
+        let ra = Color::rgba8(k, g, b, k);
+        let sf = Color::srgb(
+            k as f32 / 255.0,
+            g as f32 / 255.0,
+            b as f32 / 255.0,
+            k as f32 / 255.0,
+        );
+        assert_eq!(a, h);
+        assert_eq!(a.to_premul_linear().map(f32::to_bits), h.to_premul_linear().map(f32::to_bits));
+        assert_eq!(ra, sf);
+        assert_eq!(ra.to_premul_linear().map(f32::to_bits), sf.to_premul_linear().map(f32::to_bits));
+        assert_eq!(ra.to_srgb_u8(), [k, g, b, k]);
+    }
+
+    let neg_zero = Color::srgb(-0.0, f32::NAN, f32::NEG_INFINITY, f32::INFINITY);
+    let bits = neg_zero.to_premul_linear().map(f32::to_bits);
+    assert_eq!(bits, [0.0f32.to_bits(), 0.0f32.to_bits(), 0.0f32.to_bits(), 1.0f32.to_bits()]);
+    assert_eq!(format!("{C_HEX:?}"), "Color(#46C98E)");
+    assert_eq!(format!("{C_OP:?}"), "Color(#FFFFFF04, a=0.0160)");
+}
+
+#[test]
+fn srgb_f32_to_linear_accuracy_and_monotonicity_proof() {
+    let mut prev = -1.0f32;
+    for i in 0..=10_000u32 {
+        let x = i as f32 / 10_000.0;
+        let approx = srgb_f32_to_linear(x);
+        assert!(approx.is_finite() && (0.0..=1.0).contains(&approx));
+        assert!(approx >= prev);
+        prev = approx;
+        let xd = f64::from(x);
+        let exact = if xd <= 0.04045 {
+            xd / 12.92
+        } else {
+            ((xd + 0.055) / 1.055).powf(2.4)
+        };
+        assert!(
+            (f64::from(approx) - exact).abs() < 1e-5,
+            "x={x} approx={approx} exact={exact}"
+        );
+    }
+    for k in 0u8..=255u8 {
+        assert_eq!(
+            srgb_f32_to_linear(k as f32 / 255.0).to_bits(),
+            srgb_u8_to_linear(k).to_bits()
+        );
+    }
+    assert_eq!(srgb_f32_to_linear(-1.0).to_bits(), 0.0f32.to_bits());
+    assert_eq!(srgb_f32_to_linear(-0.0).to_bits(), 0.0f32.to_bits());
+    assert_eq!(srgb_f32_to_linear(f32::NAN).to_bits(), 0.0f32.to_bits());
+    assert_eq!(srgb_f32_to_linear(f32::NEG_INFINITY).to_bits(), 0.0f32.to_bits());
+    assert_eq!(srgb_f32_to_linear(1.0), 1.0);
+    assert_eq!(srgb_f32_to_linear(2.0), 1.0);
+    assert_eq!(srgb_f32_to_linear(f32::INFINITY), 1.0);
+}
+
+#[test]
+fn color_linear_premul_lerp_and_blend_over_identity_proof() {
+    let green = Color::hex(0x46C98E);
+    let accent = Color::hex(0xDDD6C7);
+    assert_eq!(blend_over(Color::TRANSPARENT, green), green);
+    assert_eq!(blend_over(green, Color::BLACK), green);
+    assert_eq!(green.lerp(accent, 0.0), green);
+    assert_eq!(green.lerp(accent, 1.0), accent);
+    assert_eq!(Color::BLACK.lerp(Color::WHITE, 0.5).to_srgb_u8(), [188, 188, 188, 255]);
+
+    let peak = green.with_opacity(0.28);
+    let green_lin = green.to_premul_linear();
+    for t in [0.1f32, 0.25, 0.5, 0.75, 0.9] {
+        let out = peak.lerp(Color::TRANSPARENT, t);
+        let exp_a = 0.28 * (1.0 - t);
+        assert!((out.alpha() - exp_a).abs() < 1e-5);
+        let p = out.to_premul_linear();
+        for ch in 0..3 {
+            assert!((p[ch] / p[3] - green_lin[ch]).abs() < 1e-5);
+        }
+
+        let fade_in = Color::TRANSPARENT.lerp(accent.with_opacity(0.5), t);
+        let accent_lin = accent.to_premul_linear();
+        let pf = fade_in.to_premul_linear();
+        assert!((fade_in.alpha() - 0.5 * t).abs() < 1e-5);
+        for ch in 0..3 {
+            assert!((pf[ch] / pf[3] - accent_lin[ch]).abs() < 1e-5);
+        }
+    }
 }
 
 #[test]
@@ -145,18 +254,16 @@ fn motion_table_topological_order_and_oob_parent_safety() {
 #[test]
 fn core_engine_edge_paths_color_math_anim_chart_tree_and_scene() {
     let tiny = Color::srgb(1.0, 1.0, 1.0, f32::from_bits(1));
-    let subnormal_oklab = tiny
-        .lerp(
-            Color::srgb(0.0, 0.0, 0.0, f32::from_bits(1)),
-            0.5,
-            ColorSpace::Oklab,
-        )
+    let subnormal_lerp = tiny
+        .lerp(Color::srgb(0.0, 0.0, 0.0, f32::from_bits(1)), 0.5)
         .to_premul_linear();
-    assert!(subnormal_oklab.iter().all(|v| v.is_finite()));
-    let overflow_oklab = Color::WHITE
-        .lerp(Color::BLACK, f32::MAX, ColorSpace::Oklab)
+    assert!(subnormal_lerp.iter().all(|v| v.is_finite()));
+    let overflow_lerp = Color::WHITE
+        .lerp(Color::BLACK, f32::MAX)
         .to_premul_linear();
-    assert!(overflow_oklab.iter().all(|v| v.is_finite()));
+    assert!(overflow_lerp.iter().all(|v| v.is_finite()));
+    assert_eq!(Color::WHITE.lerp(Color::BLACK, f32::MAX), Color::BLACK);
+    assert_eq!(Color::WHITE.lerp(Color::BLACK, f32::NAN), Color::WHITE);
 
     assert_eq!(normalize_corner_radii([4.0; 4], 0.0, 10.0), [0.0; 4]);
     assert_eq!(normalize_corner_radii([4.0; 4], 10.0, 0.0), [0.0; 4]);
@@ -430,23 +537,30 @@ proptest! {
         c2 in any_f32(),
         a in any_f32(),
         t in any_f32(),
-        space_i in 0usize..3usize,
     ) {
-        let space = [ColorSpace::Srgb, ColorSpace::LinearSrgb, ColorSpace::Oklab][space_i];
-        for col in [Color::srgb(c0, c1, c2, a), Color::linear(c0, c1, c2, a)] {
-            let p = col.to_premul_linear();
-            prop_assert!(p.iter().all(|v| v.is_finite()));
-            prop_assert!(p[3] >= 0.0 && p[3] <= 1.0);
-            prop_assert!(p[0] >= 0.0 && p[0] <= p[3] + 1e-6);
-            prop_assert!(p[1] >= 0.0 && p[1] <= p[3] + 1e-6);
-            prop_assert!(p[2] >= 0.0 && p[2] <= p[3] + 1e-6);
-            let mixed = col.lerp(Color::WHITE, t, space).to_premul_linear();
-            prop_assert!(mixed.iter().all(|v| v.is_finite()));
-            prop_assert!(mixed[3] >= 0.0 && mixed[3] <= 1.0);
-            prop_assert!(mixed[0] <= mixed[3] + 1e-6 && mixed[1] <= mixed[3] + 1e-6 && mixed[2] <= mixed[3] + 1e-6);
-        }
+        let col = Color::srgb(c0, c1, c2, a);
+        let p = col.to_premul_linear();
+        prop_assert!(p.iter().all(|v| v.is_finite() && v.to_bits() != 0x8000_0000));
+        prop_assert!(p[3] >= 0.0 && p[3] <= 1.0);
+        prop_assert!(p[0] >= 0.0 && p[0] <= p[3] + 1e-6);
+        prop_assert!(p[1] >= 0.0 && p[1] <= p[3] + 1e-6);
+        prop_assert!(p[2] >= 0.0 && p[2] <= p[3] + 1e-6);
+
+        let mixed = col.lerp(Color::WHITE, t).to_premul_linear();
+        prop_assert!(mixed.iter().all(|v| v.is_finite() && v.to_bits() != 0x8000_0000));
+        prop_assert!(mixed[3] >= 0.0 && mixed[3] <= 1.0);
+        prop_assert!(mixed[0] <= mixed[3] + 1e-6 && mixed[1] <= mixed[3] + 1e-6 && mixed[2] <= mixed[3] + 1e-6);
+
+        let blended = blend_over(col, Color::hex(0x18181C)).to_premul_linear();
+        prop_assert!(blended.iter().all(|v| v.is_finite()));
+        prop_assert!(blended[3] >= 0.0 && blended[3] <= 1.0);
+        let lum = relative_luminance(col);
+        prop_assert!(lum.is_finite() && (0.0..=1.0).contains(&lum));
+        let cr = wcag_contrast_ratio(col, Color::BLACK);
+        prop_assert!(cr.is_finite() && (1.0..=21.001).contains(&cr));
+
         let lin = srgb_f32_to_linear(c0);
-        prop_assert!(lin.is_finite() && (0.0..=1.0).contains(&lin));
+        prop_assert!(lin.is_finite() && (0.0..=1.0).contains(&lin) && lin.to_bits() != 0x8000_0000);
     }
 
     #[test]

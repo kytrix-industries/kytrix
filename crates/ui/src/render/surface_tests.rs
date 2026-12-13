@@ -3,6 +3,7 @@ use std::{collections::VecDeque, sync::Arc};
 use bytes::Bytes;
 use wgpu::{
     Backend, CompositeAlphaMode, CurrentSurfaceTexture, Device, Extent3d, PresentMode, Queue,
+    SurfaceCapabilities, SurfaceColorSpace, SurfaceColorSpaces, SurfaceFormatCapabilities,
     TextureDescriptor, TextureDimension, TextureFormat, TextureUsages,
 };
 
@@ -21,8 +22,8 @@ use crate::{
         },
         types::RendererBackend,
         wgpu_backend::{
-            WgpuBackendMode, WgpuRenderer, backend_label, choose_surface_config_parts,
-            device_init_err, readback_err, select_adapter_with, surface_err,
+            WgpuBackendMode, WgpuRenderer, backend_label, choose_surface_config, device_init_err,
+            readback_err, select_adapter_with, surface_err,
         },
     },
     resources::{DecodedImage, ResourceId},
@@ -31,6 +32,7 @@ use crate::{
         TexQuad, TexSource,
     },
     text::atlas::{AtlasKind, GlyphAtlas},
+    theme::blend_over,
 };
 
 enum AcquireAction {
@@ -57,7 +59,7 @@ impl MockSurface {
             width,
             height,
             usage,
-            format: TextureFormat::Rgba8Unorm,
+            format: TextureFormat::Rgba8UnormSrgb,
             actions: VecDeque::new(),
             reconfigure_count: 0,
             present_count: 0,
@@ -309,16 +311,9 @@ fn real_win32_wgpu_surface_renders_and_resizes() {
         pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor::default()))
             .expect("device");
     let caps = surf.get_capabilities(&adapter);
-    let cfg = choose_surface_config_parts(
-        &caps.formats,
-        &caps.present_modes,
-        &caps.alpha_modes,
-        caps.usages,
-        160,
-        120,
-        true,
-    )
-    .expect("cfg");
+    let cfg = choose_surface_config(&caps, 160, 120, true).expect("cfg");
+    assert_eq!(cfg.color_space, SurfaceColorSpace::Srgb);
+    assert!(cfg.format.has_srgb_suffix());
     surf.configure(&dev, &cfg);
     let mut wsurf = WgpuSurface::new(surf, cfg.clone());
     wsurf.reconfigure(&dev);
@@ -383,16 +378,9 @@ fn wgpu_surface_lifecycle_on_macos_metal_layer() {
         pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor::default()))
             .expect("metal device");
     let caps = surf.get_capabilities(&adapter);
-    let cfg = choose_surface_config_parts(
-        &caps.formats,
-        &caps.present_modes,
-        &caps.alpha_modes,
-        caps.usages,
-        160,
-        120,
-        true,
-    )
-    .expect("cfg");
+    let cfg = choose_surface_config(&caps, 160, 120, true).expect("cfg");
+    assert_eq!(cfg.color_space, SurfaceColorSpace::Srgb);
+    assert!(cfg.format.has_srgb_suffix());
     surf.configure(&dev, &cfg);
     let mut wsurf = WgpuSurface::new(surf, cfg.clone());
     assert_eq!(wsurf.dimensions(), (160, 120));
@@ -544,16 +532,9 @@ fn wgpu_renderer_new_for_handles_and_surface_lifecycle_on_linux_wayland() {
             pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor::default()))
                 .expect("wayland device");
         let caps = surf.get_capabilities(&adapter);
-        let scfg = choose_surface_config_parts(
-            &caps.formats,
-            &caps.present_modes,
-            &caps.alpha_modes,
-            caps.usages,
-            160,
-            120,
-            true,
-        )
-        .expect("cfg");
+        let scfg = choose_surface_config(&caps, 160, 120, true).expect("cfg");
+        assert_eq!(scfg.color_space, SurfaceColorSpace::Srgb);
+        assert!(scfg.format.has_srgb_suffix());
         surf.configure(&dev, &scfg);
         let mut wsurf = WgpuSurface::new(surf, scfg.clone());
         wsurf.reconfigure(&dev);
@@ -650,41 +631,87 @@ fn backend_helpers_default_trait_and_wgpu_pass_edge_paths_covered() {
     );
     assert!(select_adapter_with(WgpuBackendMode::Auto, |_| Err::<(), ()>(())).is_err());
 
-    assert!(
-        choose_surface_config_parts(
-            &[],
-            &[],
-            &[],
-            TextureUsages::RENDER_ATTACHMENT,
-            10,
-            10,
-            true
-        )
-        .is_err()
-    );
-    let cfg_fb = choose_surface_config_parts(
-        &[TextureFormat::Rgba8Unorm],
-        &[PresentMode::Immediate],
-        &[CompositeAlphaMode::Opaque],
-        TextureUsages::RENDER_ATTACHMENT,
+    let empty_caps = SurfaceCapabilities {
+        usages: TextureUsages::RENDER_ATTACHMENT,
+        ..Default::default()
+    };
+    assert!(choose_surface_config(&empty_caps, 10, 10, true).is_err());
+
+    let unorm_only = SurfaceCapabilities {
+        formats: vec![TextureFormat::Rgba8Unorm, TextureFormat::Bgra8Unorm],
+        format_capabilities: vec![
+            SurfaceFormatCapabilities {
+                format: TextureFormat::Rgba8Unorm,
+                color_spaces: SurfaceColorSpaces::SRGB,
+            },
+            SurfaceFormatCapabilities {
+                format: TextureFormat::Bgra8Unorm,
+                color_spaces: SurfaceColorSpaces::SRGB,
+            },
+        ],
+        present_modes: vec![PresentMode::Immediate],
+        alpha_modes: vec![CompositeAlphaMode::Opaque],
+        usages: TextureUsages::RENDER_ATTACHMENT,
+    };
+    assert!(choose_surface_config(&unorm_only, 10, 10, false).is_err());
+
+    let p3_only = SurfaceCapabilities {
+        formats: vec![TextureFormat::Bgra8UnormSrgb],
+        format_capabilities: vec![SurfaceFormatCapabilities {
+            format: TextureFormat::Bgra8UnormSrgb,
+            color_spaces: SurfaceColorSpaces::DISPLAY_P3 | SurfaceColorSpaces::PASS_THROUGH,
+        }],
+        present_modes: vec![PresentMode::Fifo],
+        alpha_modes: vec![CompositeAlphaMode::Opaque],
+        usages: TextureUsages::RENDER_ATTACHMENT,
+    };
+    assert!(choose_surface_config(&p3_only, 10, 10, false).is_err());
+
+    let cfg_srgb = choose_surface_config(
+        &SurfaceCapabilities {
+            formats: vec![TextureFormat::Rgba8Unorm, TextureFormat::Bgra8UnormSrgb],
+            format_capabilities: vec![
+                SurfaceFormatCapabilities {
+                    format: TextureFormat::Rgba8Unorm,
+                    color_spaces: SurfaceColorSpaces::SRGB,
+                },
+                SurfaceFormatCapabilities {
+                    format: TextureFormat::Bgra8UnormSrgb,
+                    color_spaces: SurfaceColorSpaces::SRGB | SurfaceColorSpaces::DISPLAY_P3,
+                },
+            ],
+            present_modes: vec![PresentMode::Immediate],
+            alpha_modes: vec![CompositeAlphaMode::Opaque],
+            usages: TextureUsages::RENDER_ATTACHMENT,
+        },
         10,
         10,
         false,
     )
     .unwrap();
-    assert_eq!(cfg_fb.format, TextureFormat::Rgba8Unorm);
-    assert_eq!(cfg_fb.present_mode, PresentMode::Immediate);
-    assert_eq!(cfg_fb.alpha_mode, CompositeAlphaMode::Opaque);
-    let cfg_def = choose_surface_config_parts(
-        &[TextureFormat::Rgba8UnormSrgb],
-        &[],
-        &[],
-        TextureUsages::RENDER_ATTACHMENT,
+    assert_eq!(cfg_srgb.format, TextureFormat::Bgra8UnormSrgb);
+    assert_eq!(cfg_srgb.color_space, SurfaceColorSpace::Srgb);
+    assert_eq!(cfg_srgb.present_mode, PresentMode::Immediate);
+    assert_eq!(cfg_srgb.alpha_mode, CompositeAlphaMode::Opaque);
+
+    let cfg_def = choose_surface_config(
+        &SurfaceCapabilities {
+            formats: vec![TextureFormat::Rgba8UnormSrgb],
+            format_capabilities: vec![SurfaceFormatCapabilities {
+                format: TextureFormat::Rgba8UnormSrgb,
+                color_spaces: SurfaceColorSpaces::SRGB,
+            }],
+            present_modes: Vec::new(),
+            alpha_modes: Vec::new(),
+            usages: TextureUsages::RENDER_ATTACHMENT,
+        },
         0,
         0,
         true,
     )
     .unwrap();
+    assert_eq!(cfg_def.format, TextureFormat::Rgba8UnormSrgb);
+    assert_eq!(cfg_def.color_space, SurfaceColorSpace::Srgb);
     assert_eq!(cfg_def.present_mode, PresentMode::Fifo);
     assert_eq!(cfg_def.alpha_mode, CompositeAlphaMode::Auto);
 
@@ -743,7 +770,7 @@ fn backend_helpers_default_trait_and_wgpu_pass_edge_paths_covered() {
         0,
     ));
 
-    let empty_img = Arc::new(DecodedImage::from_premul_rgba8(0, 0, Bytes::new()));
+    let empty_img = Arc::new(DecodedImage::from_linear_premul_srgba8(0, 0, Bytes::new()));
     let bad_idx = dl.images.len() as u32;
     dl.images.push((ResourceId(999_000), empty_img));
     dl.emit_tex_quad(
@@ -779,7 +806,7 @@ fn backend_helpers_default_trait_and_wgpu_pass_edge_paths_covered() {
     let _ = small_atlas.alloc_upload_for_test(AtlasKind::Color, 200, 200);
     let mut dl2 = DisplayList::new();
     dl2.reset([64, 64], Color::BLACK);
-    let one_px = Arc::new(DecodedImage::from_premul_rgba8(
+    let one_px = Arc::new(DecodedImage::from_linear_premul_srgba8(
         1,
         1,
         Bytes::from(vec![255u8; 4]),
@@ -838,7 +865,7 @@ fn mode_image_unscaled_1to1_texel_exact_no_pad_stretch_or_edge_crop() {
             }
         }
     }
-    let decoded = Arc::new(DecodedImage::from_premul_rgba8(
+    let decoded = Arc::new(DecodedImage::from_linear_premul_srgba8(
         w as u32,
         h as u32,
         Bytes::from(px_buf),
@@ -905,7 +932,7 @@ fn mode_image_cover_uv_subrect_clamps_without_bleed_and_rounded_aa_works() {
             }
         }
     }
-    let decoded = Arc::new(DecodedImage::from_premul_rgba8(8, 8, Bytes::from(px_buf)));
+    let decoded = Arc::new(DecodedImage::from_linear_premul_srgba8(8, 8, Bytes::from(px_buf)));
     let idx = dl.images.len() as u32;
     dl.images.push((ResourceId(777_002), decoded));
     dl.emit_tex_quad(
@@ -1144,5 +1171,51 @@ fn mode_mask_and_color_scaled_linear_have_zero_atlas_bleed() {
         }
         assert!(out.pixel_at(15, 15)[1] >= 245);
         assert!(out.pixel_at(45, 15)[0] >= 245);
+    }
+}
+
+#[test]
+fn mode_color_glyph_linear_blend_matches_cpu() {
+    let mut hr = WgpuRenderer::new_headless(64, 64, WgpuBackendMode::Auto).expect("renderer");
+    let mut atlas = GlyphAtlas::new(256, 2);
+    atlas.begin_frame(1, 0);
+    let motion = MotionTable::new();
+    let bg = Color::hex(0x18181C);
+
+    let mut glyph_px = [239u8, 110, 120, 128].repeat(10 * 10);
+    crate::resources::premultiply_linear_srgba8(&mut glyph_px);
+    let glyph_entry = atlas
+        .alloc_upload_rgba_for_test(AtlasKind::Color, 10, 10, &glyph_px)
+        .expect("color glyph");
+
+    let mut dl = DisplayList::new();
+    dl.reset([64, 64], bg);
+    dl.emit_tex_quad(
+        TexQuad::glyph(
+            [20.0, 20.0],
+            [
+                glyph_entry.x,
+                glyph_entry.y,
+                glyph_entry.width,
+                glyph_entry.height,
+            ],
+            atlas.page_size() as f32,
+            [1.0; 4],
+            0,
+            0,
+            true,
+        ),
+        TexSource::Atlas(glyph_entry.page),
+    );
+    hr.render_frame(&dl, &motion, &mut atlas).expect("render");
+    let out = hr.readback().expect("readback");
+
+    let got_glyph = out.pixel_at(25, 25);
+    let exp_glyph = blend_over(Color::rgba8(239, 110, 120, 128), bg).to_srgb_u8();
+    for ch in 0..4 {
+        assert!(
+            got_glyph[ch].abs_diff(exp_glyph[ch]) <= 2,
+            "color glyph ch={ch}: got={got_glyph:?} expected={exp_glyph:?}"
+        );
     }
 }

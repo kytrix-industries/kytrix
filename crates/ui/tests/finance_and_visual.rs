@@ -223,17 +223,18 @@ fn phosphor_icons_parse_and_rasterize_at_1x_and_2x_dpr() {
             for px_rgba in img.pixels.as_chunks::<4>().0 {
                 if px_rgba[3] > 0 {
                     lit_pixels += 1;
+                    let exp = ui::color::linear_to_srgb_u8(px_rgba[3] as f32 / 255.0);
                     assert_eq!(
-                        px_rgba[0], px_rgba[3],
-                        "{name:?} R must match white premul A"
+                        px_rgba[0], exp,
+                        "{name:?} R must match white linear-premul sRGB8 A"
                     );
                     assert_eq!(
-                        px_rgba[1], px_rgba[3],
-                        "{name:?} G must match white premul A"
+                        px_rgba[1], exp,
+                        "{name:?} G must match white linear-premul sRGB8 A"
                     );
                     assert_eq!(
-                        px_rgba[2], px_rgba[3],
-                        "{name:?} B must match white premul A"
+                        px_rgba[2], exp,
+                        "{name:?} B must match white linear-premul sRGB8 A"
                     );
                 }
             }

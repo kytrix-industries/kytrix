@@ -297,7 +297,7 @@ fn perf_gate_suite() {
         let mut rgba = vec![0u8; 64 * 64 * 4];
         rgba[0] = i as u8;
         rgba[3] = 255;
-        rm.register_decoded_image(DecodedImage::from_rgba8_unpremultiplied(64, 64, rgba));
+        rm.register_decoded_image(DecodedImage::from_srgb_rgba8(64, 64, rgba));
     }
     invariants.push(Invariant {
         name: "resource_lru_budget_enforced",

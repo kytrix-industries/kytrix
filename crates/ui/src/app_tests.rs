@@ -128,7 +128,7 @@ fn headless_utilities_closed_window_and_error_paths_covered() {
             VisualStyle::default(),
             TextContent::plain("hi"),
         );
-        let decoded = Arc::new(DecodedImage::from_premul_rgba8(
+        let decoded = Arc::new(DecodedImage::from_linear_premul_srgba8(
             1,
             1,
             Bytes::from(vec![255; 4]),
@@ -238,7 +238,7 @@ fn app_and_window_facade_dead_nodes_a11y_actions_and_editor_paths_covered() {
             )
             .is_err()
         );
-        let zero_img = Arc::new(DecodedImage::from_premul_rgba8(0, 0, Bytes::new()));
+        let zero_img = Arc::new(DecodedImage::from_linear_premul_srgba8(0, 0, Bytes::new()));
         assert!(
             w.create_image(
                 dead,
@@ -376,7 +376,7 @@ fn app_and_window_facade_dead_nodes_a11y_actions_and_editor_paths_covered() {
                 .is_none()
         );
 
-        let nonzero_img = Arc::new(DecodedImage::from_premul_rgba8(
+        let nonzero_img = Arc::new(DecodedImage::from_linear_premul_srgba8(
             4,
             2,
             Bytes::from(vec![255u8; 4 * 2 * 4]),
@@ -943,7 +943,7 @@ fn app_and_window_facade_dead_nodes_a11y_actions_and_editor_paths_covered() {
                 TextContent::plain("measure me"),
             )
             .unwrap();
-        let zero_img = Arc::new(DecodedImage::from_premul_rgba8(0, 0, Bytes::new()));
+        let zero_img = Arc::new(DecodedImage::from_linear_premul_srgba8(0, 0, Bytes::new()));
         let z_img_node = w
             .create_image(
                 root,
@@ -953,7 +953,7 @@ fn app_and_window_facade_dead_nodes_a11y_actions_and_editor_paths_covered() {
                 ImageContent::new(ResourceId(779), zero_img),
             )
             .unwrap();
-        let nz_img = Arc::new(DecodedImage::from_premul_rgba8(
+        let nz_img = Arc::new(DecodedImage::from_linear_premul_srgba8(
             4,
             2,
             Bytes::from(vec![255u8; 4 * 2 * 4]),

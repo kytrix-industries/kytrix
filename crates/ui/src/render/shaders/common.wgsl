@@ -56,10 +56,3 @@ fn quad_uv(vi: u32) -> vec2<f32> {
 fn expanded_quad(rect: vec4<f32>, pad: f32, vi: u32) -> vec2<f32> {
     return rect.xy - vec2<f32>(pad) + quad_uv(vi) * (rect.zw + vec2<f32>(pad * 2.0));
 }
-fn srgb_to_linear_ch(c: f32) -> f32 {
-    return select(pow((c + 0.055) / 1.055, 2.4), c / 12.92, c <= 0.04045);
-}
-fn srgb_premul_to_linear(s: vec4<f32>, a: f32) -> vec4<f32> {
-    let u = clamp(s.rgb / a, vec3<f32>(0.0), vec3<f32>(1.0));
-    return vec4<f32>(srgb_to_linear_ch(u.r) * a, srgb_to_linear_ch(u.g) * a, srgb_to_linear_ch(u.b) * a, a);
-}

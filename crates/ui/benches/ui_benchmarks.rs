@@ -6,7 +6,7 @@ use ui::{
     animation::{AnalyticSpring, Easing, PropertyKind, RepeatMode, SpringConfig, TransitionCurve},
     app::{App, Window},
     chart::{BarInstance, ChartContent, ChartLayer, PolylineLayer},
-    color::{Color, linear_to_srgb_u8, srgb_u8_to_linear},
+    color::{Color, linear_to_srgb_u8, srgb_f32_to_linear, srgb_u8_to_linear},
     finance::{
         data_grid::{DataGrid, DataGridModel, DataGridRowKind, GridColumn},
         numeric::NumericText,
@@ -439,6 +439,47 @@ fn bench_text_and_animation(c: &mut Criterion) {
             for i in 0..1_000_000u32 {
                 let lin = srgb_u8_to_linear((i & 255) as u8);
                 acc = acc.wrapping_add(u32::from(linear_to_srgb_u8(lin)));
+            }
+            black_box(acc);
+        });
+    });
+
+    g.bench_function("srgb_f32_to_linear_1m", |b| {
+        b.iter(|| {
+            let mut acc = 0.0f32;
+            for i in 0..1_000_000u32 {
+                acc += srgb_f32_to_linear((i & 1023) as f32 * (1.0 / 1023.0));
+            }
+            black_box(acc);
+        });
+    });
+
+    g.bench_function("color_to_premul_linear_1m", |b| {
+        let palette = [
+            Color::hex(0x46C98E).with_opacity(0.85),
+            Color::hex(0xEF6E78).with_opacity(0.65),
+            Color::hex(0xDDD6C7).with_opacity(0.34),
+            Color::hex(0x18181C),
+        ];
+        b.iter(|| {
+            let mut acc = 0.0f32;
+            for i in 0..1_000_000usize {
+                let p = black_box(palette[i & 3]).to_premul_linear();
+                acc += p[0] + p[1] + p[2] + p[3];
+            }
+            black_box(acc);
+        });
+    });
+
+    g.bench_function("color_lerp_1m", |b| {
+        let a = Color::hex(0x46C98E).with_opacity(0.28);
+        let b_col = Color::hex(0xEF6E78).with_opacity(0.72);
+        b.iter(|| {
+            let mut acc = 0.0f32;
+            for i in 0..1_000_000u32 {
+                let t = (i & 255) as f32 * (1.0 / 255.0);
+                let c = black_box(a).lerp(black_box(b_col), t).to_premul_linear();
+                acc += c[0] + c[3];
             }
             black_box(acc);
         });

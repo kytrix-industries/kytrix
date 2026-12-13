@@ -3,7 +3,7 @@ use bytemuck::{Pod, Zeroable};
 use smallvec::SmallVec;
 
 use crate::{
-    color::{Color, ColorSpace},
+    color::Color,
     math::{Affine2D, Vec2, fin_f32},
     reactive::GenSlab,
     tree::NodeId,
@@ -314,7 +314,7 @@ pub enum TransitionCurve {
 #[derive(Clone, Copy, Debug)]
 enum TimedKind {
     Scalar(f32, f32),
-    Color(Color, Color, ColorSpace),
+    Color(Color, Color),
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -623,7 +623,6 @@ impl AnimationTimeline {
         prop: PropertyKind,
         from: Color,
         to: Color,
-        space: ColorSpace,
         dur_s: f64,
         easing: Easing,
         repeat: RepeatMode,
@@ -632,12 +631,7 @@ impl AnimationTimeline {
         let f0 = self
             .take_prev(node, prop)
             .map_or(from, |e| e.current.as_color());
-        let st = TrackState::Timed(
-            fin64_pos(dur_s),
-            easing,
-            repeat,
-            TimedKind::Color(f0, to, space),
-        );
+        let st = TrackState::Timed(fin64_pos(dur_s), easing, repeat, TimedKind::Color(f0, to));
         self.register(node, prop, delay_s, AnimationValue::Color(f0), 0.0, st)
     }
 
@@ -758,9 +752,8 @@ impl AnimationTimeline {
                             };
                             e.current = AnimationValue::Scalar(from + (to - from) * et);
                         }
-                        TimedKind::Color(from, to, space) => {
-                            (e.current, e.velocity) =
-                                (AnimationValue::Color(from.lerp(to, et, space)), 0.0);
+                        TimedKind::Color(from, to) => {
+                            (e.current, e.velocity) = (AnimationValue::Color(from.lerp(to, et)), 0.0);
                         }
                     }
                     e.finished = done;
@@ -828,7 +821,7 @@ fn fin64_pos(v: f64) -> f64 {
 fn target_of(state: TrackState) -> AnimationValue {
     match state {
         TrackState::Timed(_, _, _, TimedKind::Scalar(_, to)) => AnimationValue::Scalar(to),
-        TrackState::Timed(_, _, _, TimedKind::Color(_, to, _)) => AnimationValue::Color(to),
+        TrackState::Timed(_, _, _, TimedKind::Color(_, to)) => AnimationValue::Color(to),
         TrackState::Spring(s) => AnimationValue::Scalar(s.target() as f32),
     }
 }

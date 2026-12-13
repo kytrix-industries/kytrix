@@ -262,7 +262,7 @@ fn render_image_scene(backend: HeadlessBackend) -> RgbaImage {
             rgba[off + 3] = 255;
         }
     }
-    let decoded = Arc::new(ui::resources::DecodedImage::from_rgba8_unpremultiplied(
+    let decoded = Arc::new(ui::resources::DecodedImage::from_srgb_rgba8(
         32, 32, rgba,
     ));
     {
@@ -1017,4 +1017,161 @@ fn canvas_backdrop_fast_path_multi_window_and_layer_interactions() {
         (pc2[0] - 16.0).abs() <= 2.0 && (pc2[2] - 24.0).abs() <= 2.0,
         "clearing backdrop restores clear_color: {pc2:?}"
     );
+}
+
+#[test]
+fn gpu_srgb_linear_blending_matches_cpu_blend_over_for_micro_alpha_theme() {
+    let mut app = HeadlessApp::new(HeadlessBackend::WgpuAuto);
+    let win = app
+        .create_window(
+            "linear-blend",
+            LogicalSize::new(px(32.0), px(32.0)),
+            ScaleFactor::ONE,
+        )
+        .expect("win");
+    let theme = ui::theme::Theme::dark();
+    let canvas = theme.palette.canvas;
+    let veil = theme.palette.hover_veil;
+    {
+        let w = app.window_mut(win).expect("w");
+        w.set_clear_color(canvas);
+        let root = w.root();
+        w.create_box(
+            root,
+            LayoutStyle::default()
+                .absolute()
+                .inset_xy(px(4.0), px(4.0))
+                .size(px(24.0), px(24.0)),
+            VisualStyle::default().with_background(veil),
+        )
+        .expect("box");
+    }
+    app.step_window(win, 16.0).expect("step");
+    let out = app.readback(win).expect("readback");
+    let got = out.pixel_at(16, 16);
+    let expected = ui::theme::blend_over(veil, canvas).to_srgb_u8();
+    for ch in 0..4 {
+        assert!(
+            got[ch].abs_diff(expected[ch]) <= 1,
+            "channel {ch}: got={got:?} expected={expected:?}"
+        );
+    }
+    assert!(got[0] >= 48 && got[0] <= 56);
+}
+
+#[test]
+fn gpu_hardware_srgb_image_and_svg_tint_match_linear_blend_with_zero_dark_fringe() {
+    let mut app = HeadlessApp::new(HeadlessBackend::WgpuAuto);
+    let win = app
+        .create_window(
+            "srgb-tex",
+            LogicalSize::new(px(64.0), px(64.0)),
+            ScaleFactor::ONE,
+        )
+        .expect("win");
+    let bg = Color::hex(0x18181C);
+    let tint = Color::hex(0x46C98E);
+    let solid_semi = Arc::new(ui::resources::DecodedImage::from_srgb_rgba8(
+        4,
+        4,
+        [255u8, 255, 255, 128].repeat(16),
+    ));
+    let svg = ui::resources::ParsedSvg::parse(
+        br##"<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16"><rect width="16" height="16" fill="#ffffff" fill-opacity="0.5"/></svg>"##,
+    )
+    .expect("svg parse");
+    let svg_img = Arc::new(svg.rasterize(16, 16).expect("svg raster"));
+    {
+        let w = app.window_mut(win).expect("w");
+        w.set_clear_color(bg);
+        let root = w.root();
+        w.create_image(
+            root,
+            ui::tree::ImageNodeId(881),
+            LayoutStyle::default()
+                .absolute()
+                .inset_xy(px(8.0), px(8.0))
+                .size(px(16.0), px(16.0)),
+            VisualStyle::default(),
+            ui::resources::ImageContent::new(ui::resources::ResourceId(888_001), solid_semi)
+                .with_fit(ui::resources::ImageFit::Fill),
+        )
+        .expect("semi img");
+        w.create_image(
+            root,
+            ui::tree::ImageNodeId(882),
+            LayoutStyle::default()
+                .absolute()
+                .inset_xy(px(36.0), px(8.0))
+                .size(px(16.0), px(16.0)),
+            VisualStyle::default(),
+            ui::resources::ImageContent::new(ui::resources::ResourceId(888_002), svg_img)
+                .with_fit(ui::resources::ImageFit::Fill)
+                .with_tint(tint),
+        )
+        .expect("svg img");
+    }
+    app.step_window(win, 16.0).expect("step 1");
+    let out = app.readback(win).expect("readback 1");
+
+    let got_img = out.pixel_at(16, 16);
+    let exp_img = ui::theme::blend_over(Color::rgba8(255, 255, 255, 128), bg).to_srgb_u8();
+    for ch in 0..4 {
+        assert!(
+            got_img[ch].abs_diff(exp_img[ch]) <= 2,
+            "semi-white image blend ch={ch}: got={got_img:?} expected={exp_img:?}"
+        );
+    }
+
+    let got_svg = out.pixel_at(44, 16);
+    let exp_svg = ui::theme::blend_over(tint.with_opacity(0.5), bg).to_srgb_u8();
+    for ch in 0..4 {
+        assert!(
+            got_svg[ch].abs_diff(exp_svg[ch]) <= 2,
+            "svg tint ch={ch}: got={got_svg:?} expected={exp_svg:?}"
+        );
+    }
+
+    let win2 = app
+        .create_window(
+            "zero-fringe",
+            LogicalSize::new(px(64.0), px(64.0)),
+            ScaleFactor::ONE,
+        )
+        .expect("win2");
+    let edge_img = Arc::new(ui::resources::DecodedImage::from_srgb_rgba8(
+        2,
+        2,
+        vec![
+            255u8, 255, 255, 255, 0, 0, 0, 0, 255, 255, 255, 255, 0, 0, 0, 0,
+        ],
+    ));
+    {
+        let w = app.window_mut(win2).expect("w2");
+        w.set_clear_color(Color::WHITE);
+        let root = w.root();
+        w.create_image(
+            root,
+            ui::tree::ImageNodeId(883),
+            LayoutStyle::default()
+                .absolute()
+                .inset_xy(px(16.0), px(16.0))
+                .size(px(32.0), px(32.0)),
+            VisualStyle::default(),
+            ui::resources::ImageContent::new(ui::resources::ResourceId(888_003), edge_img)
+                .with_fit(ui::resources::ImageFit::Fill),
+        )
+        .expect("edge img");
+    }
+    app.step_window(win2, 16.0).expect("step 2");
+    let out2 = app.readback(win2).expect("readback 2");
+    for y in 16..48u32 {
+        for x in 16..48u32 {
+            let p = out2.pixel_at(x, y);
+            assert!(
+                p[0] >= 252 && p[1] >= 252 && p[2] >= 252,
+                "dark fringe detected at ({x},{y}): {p:?}"
+            );
+        }
+    }
 }

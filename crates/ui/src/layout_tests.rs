@@ -10,7 +10,7 @@ use crate::{
         TransitionCurve,
     },
     app::App,
-    color::{Color, ColorSpace, nth_root, pow_u32},
+    color::{Color, nth_root, pow_u32},
     error::NodeError,
     layout::{
         LayoutStore, scale_logical_length, scale_taffy_style, snap_centered_icon_px,
@@ -159,13 +159,11 @@ fn reactive_signal_generation_safety_and_scope_recycle() {
 }
 
 #[test]
-fn color_oklab_and_nan_safety() {
+fn color_linear_lerp_and_nan_safety() {
     let red = Color::rgb8(255, 0, 0);
     let blue = Color::rgb8(0, 0, 255);
-    let mid = red.lerp(blue, 0.5, ColorSpace::Oklab);
-    let rgba = mid.to_srgb_u8();
-    assert_eq!(rgba[3], 255);
-    assert!(rgba[0] > 50 && rgba[2] > 50);
+    let mid = red.lerp(blue, 0.5);
+    assert_eq!(mid.to_srgb_u8(), [188, 0, 188, 255]);
 
     let nan_safe = red.with_opacity(f32::NAN);
     assert_eq!(nan_safe.alpha(), 0.0);

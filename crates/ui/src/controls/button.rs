@@ -8,7 +8,7 @@ use smol_str::SmolStr;
 use crate::{
     animation::{Easing, PropertyKind, RepeatMode},
     app::Window,
-    color::{Color, ColorSpace},
+    color::Color,
     kit::{
         context::{UiContext, bg_vis, border_vis, mono_ts, row_c},
         icon::{Icon, IconName},
@@ -487,7 +487,6 @@ fn apply_segment_button(
         PropertyKind::Fill,
         cur.fill.unwrap_or(rest_bg),
         rest_bg,
-        ColorSpace::Oklab,
         theme.motion.hover_duration_s,
         Easing::EaseOut,
         RepeatMode::Once,

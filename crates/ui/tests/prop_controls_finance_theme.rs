@@ -199,9 +199,10 @@ fn theme_contrast_floors_and_monochrome_icon_white_matte_proof() {
         for px_rgba in img.pixels.as_chunks::<4>().0 {
             let a = px_rgba[3];
             if a > 0 {
-                assert!(px_rgba[0].abs_diff(a) <= 1);
-                assert!(px_rgba[1].abs_diff(a) <= 1);
-                assert!(px_rgba[2].abs_diff(a) <= 1);
+                let exp = ui::color::linear_to_srgb_u8(a as f32 / 255.0);
+                assert_eq!(px_rgba[0], exp);
+                assert_eq!(px_rgba[1], exp);
+                assert_eq!(px_rgba[2], exp);
             } else {
                 assert_eq!(*px_rgba, [0, 0, 0, 0]);
             }

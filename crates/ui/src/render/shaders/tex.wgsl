@@ -44,7 +44,6 @@ fn fs_tex(in: TexVsOut) -> @location(0) vec4<f32> {
     }
     let a = clamp(s.a, 0.0, 1.0);
     if a <= 0.0001 || cov <= 0.0001 { discard; }
-    let lin = srgb_premul_to_linear(s, a);
     let mul = select(col * (op * cov), vec4<f32>(col.a * op * cov), q.info.z == 1u);
-    return lin * mul;
+    return vec4<f32>(s.rgb, a) * mul;
 }

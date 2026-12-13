@@ -179,20 +179,20 @@ default_tokens!(ChartGlowTokens {
 });
 
 const fn w(a: f32) -> Color {
-    Color::srgb(1.0, 1.0, 1.0, a)
+    Color::WHITE.with_opacity(a)
 }
-const fn rgba(r: f32, g: f32, b: f32, a: f32) -> Color {
-    Color::srgb(r / 255.0, g / 255.0, b / 255.0, a)
+const fn rgba(r: u8, g: u8, b: u8, a: f32) -> Color {
+    Color::rgb8(r, g, b).with_opacity(a)
 }
 const fn sh(oy: f32, blur: f32, spread: f32, a: f32) -> ShadowStyle {
     ShadowStyle {
         offset: LogicalPoint::new(px(0.0), px(oy)),
         blur: px(blur),
         spread: px(spread),
-        color: Color::srgb(0.0, 0.0, 0.0, a),
+        color: Color::BLACK.with_opacity(a),
     }
 }
-fn h(rgb: u32) -> Color {
+const fn h(rgb: u32) -> Color {
     Color::hex(rgb)
 }
 
@@ -217,8 +217,8 @@ define_palette! { |up, down, red, accent, warning, info| {
     canvas: Color = h(0x18181C),
     canvas_ambient: Color = h(0x23222A),
     titlebar: Color = h(0x1E1D23),
-    glass_panel: Color = rgba(45.0, 44.0, 51.0, 0.80),
-    glass_overlay: Color = rgba(36.0, 36.0, 42.0, 0.92),
+    glass_panel: Color = rgba(45, 44, 51, 0.80),
+    glass_overlay: Color = rgba(36, 36, 42, 0.92),
     content: Color = h(0x212026),
     content_border: Color = w(0.016),
     control: Color = h(0x3F3E49),
@@ -264,7 +264,7 @@ pub fn blend_over(fg: Color, bg: Color) -> Color {
     if out_a <= 1e-6 {
         return Color::TRANSPARENT;
     }
-    Color::linear(
+    Color::from_linear(
         clamp01((f[0] + b[0] * inv) / out_a),
         clamp01((f[1] + b[1] * inv) / out_a),
         clamp01((f[2] + b[2] * inv) / out_a),
@@ -273,11 +273,11 @@ pub fn blend_over(fg: Color, bg: Color) -> Color {
 }
 
 pub fn relative_luminance(color: Color) -> f32 {
-    let p = color.to_premul_linear();
-    if !(p[3].is_finite() && p[3] > 1e-6) {
+    let [r, g, b, a] = color.linear_rgba();
+    if a <= 1e-6 {
         return 0.0;
     }
-    0.2126 * clamp01(p[0] / p[3]) + 0.7152 * clamp01(p[1] / p[3]) + 0.0722 * clamp01(p[2] / p[3])
+    0.2126 * r + 0.7152 * g + 0.0722 * b
 }
 
 pub fn wcag_contrast_ratio(fg: Color, bg: Color) -> f32 {

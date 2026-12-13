@@ -637,7 +637,7 @@ fn headless_bidirectional_a11y_incremental_and_actions() {
                 ..Default::default()
             },
         );
-        let zero_img = std::sync::Arc::new(DecodedImage::from_premul_rgba8(0, 0, Bytes::new()));
+        let zero_img = std::sync::Arc::new(DecodedImage::from_linear_premul_srgba8(0, 0, Bytes::new()));
         let _ = w.create_image(
             root,
             ImageNodeId(78),

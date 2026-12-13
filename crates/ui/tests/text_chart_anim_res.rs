@@ -142,7 +142,7 @@ fn analytic_spring_stability_retargeting_and_reduce_motion() {
 fn resource_dedupe_downsample_svg_and_chart_tessellation() {
     let mut mgr = ResourceManager::new(1024 * 1024);
     let raw_px = vec![255u8; 4 * 4 * 4];
-    let img = DecodedImage::from_premul_rgba8(4, 4, Bytes::from(raw_px));
+    let img = DecodedImage::from_linear_premul_srgba8(4, 4, Bytes::from(raw_px));
     let id1 = mgr.register_decoded_image(img.clone());
     let id2 = mgr.register_decoded_image(img);
     assert_eq!(id1, id2);

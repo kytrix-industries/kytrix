@@ -5,7 +5,7 @@ use ui::{
     chart::{BarInstance, ChartContent, ChartLayer, DiscInstance, PolylineLayer},
     color::Color,
     math::{LogicalPoint, px},
-    theme::Theme,
+    theme::{Theme, relative_luminance},
 };
 
 use crate::{
@@ -31,9 +31,7 @@ pub fn indicator_color(theme: &Theme, color_index: u8) -> Color {
 }
 
 pub fn contrast_fg_for_bg(bg: Color) -> Color {
-    let [r, g, b, _] = bg.to_premul_linear();
-    let lum = 0.2126 * r + 0.7152 * g + 0.0722 * b;
-    if lum > 0.36 {
+    if relative_luminance(bg) > 0.36 {
         Color::rgb8(16, 18, 22)
     } else {
         Color::WHITE

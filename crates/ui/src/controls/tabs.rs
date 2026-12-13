@@ -8,7 +8,7 @@ use smol_str::SmolStr;
 use crate::{
     animation::{Easing, PropertyKind, RepeatMode, TransitionCurve},
     app::Window,
-    color::{Color, ColorSpace},
+    color::Color,
     kit::{
         context::{UiContext, bg_vis, ls, row_c},
         interactive::{
@@ -65,7 +65,6 @@ fn apply_tab_item(
         PropertyKind::Fill,
         cur.fill.unwrap_or(rest_bg),
         rest_bg,
-        ColorSpace::Oklab,
         theme.motion.hover_duration_s,
         Easing::EaseOut,
         RepeatMode::Once,

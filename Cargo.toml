@@ -70,7 +70,6 @@ bytemuck = { version = "1.25.2", features = ["derive"] }
 bytes = "1.12.1"
 calloop = "0.14.5"
 calloop-wayland-source = "0.4.1"
-color = "0.3.3"
 const-hex = "1.19.3"
 core-foundation = "0.10.1"
 core-foundation-sys = "0.8.7"

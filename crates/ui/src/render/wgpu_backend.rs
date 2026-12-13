@@ -53,6 +53,10 @@ impl WgpuRenderer {
         let format = surface
             .as_ref()
             .map_or(TextureFormat::Rgba8UnormSrgb, |s| s.format());
+        assert!(
+            format.has_srgb_suffix(),
+            "WgpuRenderer requires an sRGB render target format, got {format:?}"
+        );
         let pipelines = RenderPipelines::new(&device, &queue, format);
         Self {
             offscreen: off.map(|(w, h)| make_offscreen(&device, w, h, format)),
@@ -350,42 +354,44 @@ pub(crate) fn backend_label(backend: Backend) -> &'static str {
     }
 }
 
-pub(crate) fn choose_surface_config_parts(
-    formats: &[TextureFormat],
-    present_modes: &[PresentMode],
-    alpha_modes: &[CompositeAlphaMode],
-    usages: TextureUsages,
+pub(crate) fn choose_surface_config(
+    caps: &SurfaceCapabilities,
     w: u32,
     h: u32,
     low_lat: bool,
 ) -> Result<SurfaceConfiguration, RenderError> {
-    let format = formats
+    let format = caps
+        .format_capabilities
         .iter()
-        .copied()
-        .find(|f| {
-            matches!(
-                f,
+        .find_map(|fc| {
+            (matches!(
+                fc.format,
                 TextureFormat::Bgra8UnormSrgb | TextureFormat::Rgba8UnormSrgb
-            )
+            ) && fc.color_spaces.contains(SurfaceColorSpaces::SRGB))
+            .then_some(fc.format)
         })
-        .or_else(|| formats.first().copied())
-        .ok_or_else(|| RenderError::Surface("no supported surface formats".into()))?;
+        .ok_or_else(|| {
+            RenderError::Surface(
+                "no supported sRGB surface format with SurfaceColorSpace::Srgb".into(),
+            )
+        })?;
     let present_mode = [(low_lat, PresentMode::Mailbox), (true, PresentMode::Fifo)]
         .into_iter()
-        .find_map(|(ok, m)| (ok && present_modes.contains(&m)).then_some(m))
-        .or_else(|| present_modes.first().copied())
+        .find_map(|(ok, m)| (ok && caps.present_modes.contains(&m)).then_some(m))
+        .or_else(|| caps.present_modes.first().copied())
         .unwrap_or(PresentMode::Fifo);
-    let alpha_mode = alpha_modes
+    let alpha_mode = caps
+        .alpha_modes
         .iter()
         .copied()
         .find(|&m| m == CompositeAlphaMode::PreMultiplied)
-        .or_else(|| alpha_modes.first().copied())
+        .or_else(|| caps.alpha_modes.first().copied())
         .unwrap_or(CompositeAlphaMode::Auto);
     Ok(SurfaceConfiguration {
         usage: TextureUsages::RENDER_ATTACHMENT
-            | (usages & (TextureUsages::COPY_SRC | TextureUsages::COPY_DST)),
+            | (caps.usages & (TextureUsages::COPY_SRC | TextureUsages::COPY_DST)),
         format,
-        color_space: SurfaceColorSpace::Auto,
+        color_space: SurfaceColorSpace::Srgb,
         width: w.max(1),
         height: h.max(1),
         present_mode,
@@ -415,15 +421,7 @@ fn build_surface_config(
     low_lat: bool,
 ) -> Result<SurfaceConfiguration, RenderError> {
     let caps = surface.get_capabilities(adapter);
-    choose_surface_config_parts(
-        &caps.formats,
-        &caps.present_modes,
-        &caps.alpha_modes,
-        caps.usages,
-        w,
-        h,
-        low_lat,
-    )
+    choose_surface_config(&caps, w, h, low_lat)
 }
 
 pub(crate) fn device_init_err(e: impl std::fmt::Display) -> RenderError {

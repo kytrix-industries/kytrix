@@ -163,7 +163,7 @@ fn kit_context_icons_surfaces_and_interactive_full_coverage() {
         assert_eq!(ctx.theme().palette.canvas, theme.palette.canvas);
         let root = CanvasRoot::mount(&mut ctx, LayoutStyle::default().column());
 
-        let img_data = Arc::new(DecodedImage::from_premul_rgba8(
+        let img_data = Arc::new(DecodedImage::from_linear_premul_srgba8(
             2,
             2,
             Bytes::from(vec![255u8; 16]),
