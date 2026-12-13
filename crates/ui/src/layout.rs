@@ -1,5 +1,6 @@
 use std::rc::Rc;
 
+use smallvec::SmallVec;
 use smol_str::SmolStr;
 use taffy::{
     AvailableSpace, Cache, CacheTree, Dimension, ExpandedDimension, ExpandedLengthPercentage,
@@ -8,7 +9,7 @@ use taffy::{
     NodeId as TaffyNodeId, RunMode, Size, TraversePartialTree, TraverseTree, compute_cached_layout,
     compute_flexbox_layout, compute_hidden_layout, compute_leaf_layout, compute_oof_layout,
     compute_root_layout,
-    style::{AlignItems, Display, JustifyContent},
+    style::{AlignItems, Display, FlexDirection, JustifyContent},
 };
 
 use crate::{
@@ -203,6 +204,7 @@ struct LayoutSlot {
     last_p_unr: [f32; 2],
     last_p_snap: [f32; 4],
     last_hidden: bool,
+    last_overflow_hidden: bool,
 }
 
 impl LayoutSlot {
@@ -226,6 +228,7 @@ impl Default for LayoutSlot {
             last_p_unr: [f32::NAN; 2],
             last_p_snap: [f32::NAN; 4],
             last_hidden: false,
+            last_overflow_hidden: false,
         }
     }
 }
@@ -501,13 +504,19 @@ impl LayoutStore {
         }
         let (cache_hits, cache_misses) = (ad.hits, ad.misses);
         let seeds: Vec<_> = if use_root {
-            vec![(root_id, [0.0; 2], [0.0; 4], false)]
+            vec![(root_id, [0.0; 2], [0.0; 4], false, false)]
         } else {
             sub_roots
                 .iter()
                 .map(|&b| {
                     let s = &self.slots[b.index() as usize];
-                    (b, s.last_p_unr, s.last_p_snap, s.last_hidden)
+                    (
+                        b,
+                        s.last_p_unr,
+                        s.last_p_snap,
+                        s.last_hidden,
+                        s.last_overflow_hidden,
+                    )
                 })
                 .collect()
         };
@@ -523,12 +532,12 @@ impl LayoutStore {
         &mut self,
         tree: &mut DomTree,
         scroll: &mut ScrollStore,
-        seeds: &[(NodeId, [f32; 2], [f32; 4], bool)],
+        seeds: &[(NodeId, [f32; 2], [f32; 4], bool, bool)],
         dpr: f32,
         full: bool,
     ) -> usize {
         let (mut updated, mut stack) = (0usize, seeds.to_vec());
-        while let Some((node, p_unr, p_snap, anc_hidden)) = stack.pop() {
+        while let Some((node, p_unr, p_snap, anc_hidden, anc_ov_hidden)) = stack.pop() {
             let idx = node.index() as usize;
             let s = &mut self.slots[idx];
             if !full
@@ -536,15 +545,27 @@ impl LayoutStore {
                 && s.last_p_unr == p_unr
                 && s.last_p_snap == p_snap
                 && s.last_hidden == anc_hidden
+                && s.last_overflow_hidden == anc_ov_hidden
             {
                 continue;
             }
-            (s.last_p_unr, s.last_p_snap, s.last_hidden) = (p_unr, p_snap, anc_hidden);
+            (
+                s.last_p_unr,
+                s.last_p_snap,
+                s.last_hidden,
+                s.last_overflow_hidden,
+            ) = (p_unr, p_snap, anc_hidden, anc_ov_hidden);
             let l = s.taffy_layout;
+            let layout_style = tree.layout_style(node);
             let hidden = anc_hidden
-                || tree
-                    .layout_style(node)
-                    .is_some_and(|st| st.taffy.display == Display::None);
+                || layout_style.is_some_and(|st| st.taffy.display == Display::None);
+            let hide_ov_kids = !hidden && layout_style.is_some_and(|st| st.hide_overflow_children);
+            let is_col = layout_style.is_some_and(|st| {
+                matches!(
+                    st.taffy.flex_direction,
+                    FlexDirection::Column | FlexDirection::ColumnReverse
+                )
+            });
             let unr = [p_unr[0] + l.location.x, p_unr[1] + l.location.y];
             let (phys, dev) = if let Some(snapped) = snap_image_box(tree, node, l, p_snap) {
                 snapped
@@ -567,6 +588,7 @@ impl LayoutStore {
                 )
             };
             let ov = l.scrollable_overflow_rect;
+            let prev_geom = tree.geometry(node);
             let geom = LayoutGeometry {
                 local_rect: lr([l.location.x, l.location.y, l.size.width, l.size.height]),
                 world_rect: lr(phys),
@@ -582,10 +604,14 @@ impl LayoutStore {
                     px(l.border.right * inv),
                     px(l.border.bottom * inv),
                 ),
+                overflow_hidden: anc_ov_hidden,
             };
-            updated += usize::from(geom != tree.geometry(node).unwrap_or_default());
+            updated += usize::from(geom != prev_geom.unwrap_or_default());
             tree.set_geometry(node, geom);
             tree.clear_dirty_flag(node, DirtyFlags::LAYOUT);
+            if prev_geom.is_some_and(|prev| prev.overflow_hidden != geom.overflow_hidden) {
+                tree.mark_dirty(node, DirtyFlags::PAINT | DirtyFlags::A11Y);
+            }
             if let Some(sc) = scroll.get_mut(node) {
                 sc.viewport = geom.local_rect.size;
                 sc.content = LogicalSize::new(
@@ -602,16 +628,57 @@ impl LayoutStore {
                         .iter()
                         .rev()
                         .filter_map(|&hid| tree.node_id_from_index(u64::from(hid) as u32))
-                        .map(|c| (c, unr, sn, false)),
+                        .map(|c| (c, unr, sn, false, anc_ov_hidden)),
                 );
             }
-            for &c in tree.children_slice(node).iter().rev() {
-                let oof = !hidden
-                    && tree.layout_style(c).is_some_and(|st| {
-                        st.taffy.position.is_out_of_flow() && st.taffy.display != Display::None
-                    });
-                if !oof {
-                    stack.push((c, unr, sn, hidden));
+            let children = tree.children_slice(node);
+            if hide_ov_kids {
+                let inner_limit = if is_col {
+                    (l.size.height - l.padding.bottom - l.border.bottom).max(0.0)
+                } else {
+                    (l.size.width - l.padding.right - l.border.right).max(0.0)
+                };
+                let mut child_ov: SmallVec<[bool; 16]> = SmallVec::with_capacity(children.len());
+                let mut tail_clipped = anc_ov_hidden;
+                for &c in children {
+                    let st = tree.layout_style(c);
+                    let is_display_none = st.is_some_and(|s| s.taffy.display == Display::None);
+                    let is_oof = st.is_some_and(|s| s.taffy.position.is_out_of_flow());
+                    if is_display_none || is_oof {
+                        child_ov.push(anc_ov_hidden);
+                        continue;
+                    }
+                    if !tail_clipped {
+                        let cl = self.slots[c.index() as usize].taffy_layout;
+                        let end_edge = if is_col {
+                            cl.location.y + cl.size.height
+                        } else {
+                            cl.location.x + cl.size.width
+                        };
+                        if end_edge > inner_limit + 0.5 {
+                            tail_clipped = true;
+                        }
+                    }
+                    child_ov.push(tail_clipped);
+                }
+                for (&c, &ov_flag) in children.iter().zip(child_ov.iter()).rev() {
+                    let oof = !hidden
+                        && tree.layout_style(c).is_some_and(|st| {
+                            st.taffy.position.is_out_of_flow() && st.taffy.display != Display::None
+                        });
+                    if !oof {
+                        stack.push((c, unr, sn, hidden, ov_flag));
+                    }
+                }
+            } else {
+                for &c in children.iter().rev() {
+                    let oof = !hidden
+                        && tree.layout_style(c).is_some_and(|st| {
+                            st.taffy.position.is_out_of_flow() && st.taffy.display != Display::None
+                        });
+                    if !oof {
+                        stack.push((c, unr, sn, hidden, anc_ov_hidden));
+                    }
                 }
             }
         }

@@ -17,13 +17,13 @@ use data_core::{
 use i18n::Locale;
 use market_model::{
     Adjustment, BINANCE_SPOT, Candle, CandleQuery, CapabilityId, CapabilitySet, CatalogReader,
-    CatalogSnapshot, ForceOrder, InstrumentKind, InstrumentSelection, ListingInfo, ListingKey,
-    ListingStatus, LongShortRatioPoint, MarketDataSource, MarketError, MarketTrade,
-    OpenInterestPoint, OrderBookSnapshot, OrderBookUpdate, PredictionEventDetail,
-    PredictionEventRef, PredictionEventsPage, PredictionEventsQuery, PredictionLegRef,
-    PredictionOrderBook, PredictionOrderBookUpdate, PredictionRange, PredictionSeries,
-    QuantityKind, ScopeDescriptor, StatsQuery, TakerVolumePoint, Ticker, TimeFrame, VenueId,
-    VenueRoute, test_support::FakeMarketHub,
+    CatalogSnapshot, ForceOrder, HYPERLIQUID_CORE_PERP, InstrumentKind, InstrumentSelection,
+    LONGBRIDGE_US, ListingInfo, ListingKey, ListingStatus, LongShortRatioPoint, MarketDataSource,
+    MarketError, MarketTrade, OKX_SWAP, OpenInterestPoint, OrderBookSnapshot, OrderBookUpdate,
+    PredictionEventDetail, PredictionEventRef, PredictionEventsPage, PredictionEventsQuery,
+    PredictionLegRef, PredictionOrderBook, PredictionOrderBookUpdate, PredictionRange,
+    PredictionSeries, QuantityKind, ScopeDescriptor, StatsQuery, TakerVolumePoint, Ticker,
+    TimeFrame, VenueId, VenueRoute, test_support::FakeMarketHub,
 };
 use smol_str::SmolStr;
 use ui::{
@@ -32,6 +32,7 @@ use ui::{
     kit::icon::IconName,
     math::{LogicalPoint, LogicalRect, LogicalSize, px},
     style::Cursor,
+    theme::{MarketColorScheme, Theme, ThemeConfig},
     tree::NodeId,
 };
 use widget::{
@@ -51,6 +52,7 @@ type CandlesFn = Box<dyn Fn(CandleQuery) -> Result<Vec<Candle>, MarketError> + S
 struct MockCandlestickHub {
     inner: FakeMarketHub,
     on_candles: Mutex<Option<CandlesFn>>,
+    rest_tickers: Mutex<Vec<(ListingKey, Ticker)>>,
     producer: Mutex<Option<StreamProducer<Candle>>>,
     ticker_producer: Mutex<Option<StreamProducer<Ticker>>>,
 }
@@ -60,9 +62,50 @@ impl MockCandlestickHub {
         Self {
             inner: FakeMarketHub::new(),
             on_candles: Mutex::new(None),
+            rest_tickers: Mutex::new(Vec::new()),
             producer: Mutex::new(None),
             ticker_producer: Mutex::new(None),
         }
+    }
+
+    fn set_rest_ticker(&self, ticker: Ticker) {
+        let mut guard = self.rest_tickers.lock().expect("lock");
+        guard.retain(|(k, _)| k != &ticker.listing);
+        guard.push((ticker.listing.clone(), ticker));
+    }
+
+    fn setup_single_listing(
+        &self,
+        info: ListingInfo,
+        adjustments: Vec<Adjustment>,
+    ) -> InstrumentSelection {
+        let route = info.key.route.clone();
+        let listing = info.key.clone();
+        let scope = ScopeDescriptor {
+            route: route.clone(),
+            capabilities: info.capabilities,
+            has_catalog: true,
+        };
+        self.inner.set_catalog(vec![scope], vec![info]);
+        self.inner.state.write().timeframes.insert(
+            route.clone(),
+            vec![
+                TimeFrame::Minute1,
+                TimeFrame::Minute5,
+                TimeFrame::Minute15,
+                TimeFrame::Minute30,
+                TimeFrame::Hour1,
+                TimeFrame::Hour4,
+                TimeFrame::Day1,
+                TimeFrame::Week1,
+            ],
+        );
+        self.inner
+            .state
+            .write()
+            .adjustments
+            .insert(route, adjustments);
+        InstrumentSelection::new(listing)
     }
 
     fn setup_binance_btc(&self, adjustments: Vec<Adjustment>) -> InstrumentSelection {
@@ -197,6 +240,16 @@ impl MarketDataSource for MockCandlestickHub {
         self.inner.subscribe_force_orders(r)
     }
     fn ticker(&self, l: ListingKey) -> BoxFuture<'_, Result<Ticker, MarketError>> {
+        if let Some((_, t)) = self
+            .rest_tickers
+            .lock()
+            .expect("lock")
+            .iter()
+            .find(|(k, _)| k == &l)
+            .cloned()
+        {
+            return Box::pin(async move { Ok(t) });
+        }
         self.inner.ticker(l)
     }
     fn all_tickers(&self, r: VenueRoute) -> BoxFuture<'_, Result<Vec<Ticker>, MarketError>> {
@@ -3104,4 +3157,834 @@ fn wheel_zoom_direction_matches_canonical_convention_on_plot_and_yaxis() {
         span_zoomed_out > span_initial,
         "y-axis wheel down (dy > 0) must zoom out (widen price span): initial={span_initial}, zoomed_out={span_zoomed_out}"
     );
+}
+
+struct TopToolbarInspection {
+    top_toolbar: NodeId,
+    status_holder: NodeId,
+    ticker_strip: NodeId,
+    ticker_items: [NodeId; 5],
+}
+
+fn inspect_top_toolbar(win: &ui::app::Window) -> TopToolbarInspection {
+    let nodes = ui::headless::dump_dom_nodes(win);
+    let status = nodes
+        .iter()
+        .find(|n| n.visible && n.a11y_role == Some(accesskit::Role::Status))
+        .expect("visible connection status node");
+    let top_left = status.parent.expect("top_left parent");
+    let top_toolbar = nodes
+        .iter()
+        .find(|n| n.id == top_left)
+        .and_then(|n| n.parent)
+        .expect("top_toolbar parent");
+    let left_kids: Vec<NodeId> = nodes
+        .iter()
+        .filter(|n| n.parent == Some(top_left))
+        .map(|n| n.id)
+        .collect();
+    assert_eq!(left_kids.len(), 2);
+    assert_eq!(left_kids[0], status.id);
+    let ticker_strip = left_kids[1];
+    let item_ids: Vec<NodeId> = nodes
+        .iter()
+        .filter(|n| n.parent == Some(ticker_strip))
+        .map(|n| n.id)
+        .collect();
+    assert_eq!(item_ids.len(), 5);
+    TopToolbarInspection {
+        top_toolbar,
+        status_holder: status.id,
+        ticker_strip,
+        ticker_items: [
+            item_ids[0],
+            item_ids[1],
+            item_ids[2],
+            item_ids[3],
+            item_ids[4],
+        ],
+    }
+}
+
+fn node_visible(win: &ui::app::Window, id: NodeId) -> bool {
+    ui::headless::dump_dom_nodes(win)
+        .into_iter()
+        .find(|n| n.id == id)
+        .is_some_and(|n| n.visible)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn make_sample_ticker(
+    listing: ListingKey,
+    ts: i64,
+    open: &str,
+    last: &str,
+    high: Option<&str>,
+    low: Option<&str>,
+    volume: &str,
+    quote_volume: Option<&str>,
+) -> Ticker {
+    Ticker {
+        listing,
+        timestamp: UnixMillis::new(ts).unwrap(),
+        monotonic_id: None,
+        open: parse_decimal(open).unwrap(),
+        high: high.map(|v| parse_decimal(v).unwrap()),
+        low: low.map(|v| parse_decimal(v).unwrap()),
+        last: parse_decimal(last).unwrap(),
+        volume: parse_decimal(volume).unwrap(),
+        quote_volume: quote_volume.map(|v| parse_decimal(v).unwrap()),
+        mark_price: None,
+        index_price: None,
+    }
+}
+
+#[test]
+fn top_toolbar_layout_order_secondary_indicators_and_right_aligned_popups() {
+    let _g = COUNTER_GATE.read().unwrap();
+    let hub = Arc::new(MockCandlestickHub::new());
+    let us_route = VenueRoute::new_static(VenueId::Longbridge, LONGBRIDGE_US);
+    let caps = CapabilitySet::EMPTY
+        .with(CapabilityId::Candlesticks)
+        .with(CapabilityId::Tickers);
+    let nvda_key = ListingKey::new(us_route, "NVDA");
+    let nvda_info = ListingInfo {
+        key: nvda_key.clone(),
+        kind: InstrumentKind::Spot,
+        status: ListingStatus::Trading,
+        base: SmolStr::new_static("NVDA"),
+        quote: SmolStr::new_static("USD"),
+        settle: None,
+        display_name: SmolStr::new_static("NVDA"),
+        native_symbol: SmolStr::new_static("NVDA"),
+        price_tick: parse_decimal("0.01").unwrap(),
+        qty_step: parse_decimal("1").unwrap(),
+        contract_size: None,
+        quantity_kind: QuantityKind::BaseUnits,
+        capabilities: caps,
+    };
+    let sel = hub.setup_single_listing(nvda_info, vec![Adjustment::None, Adjustment::Forward]);
+    let base_ts = 1_700_000_000_000i64;
+    hub.set_on_candles(move |_| Ok(make_candles(60, base_ts, 60_000)));
+    hub.set_rest_ticker(make_sample_ticker(
+        nvda_key,
+        base_ts + 60_000,
+        "130.00",
+        "135.42",
+        Some("136.10"),
+        Some("129.50"),
+        "45678900",
+        Some("6123456789.50"),
+    ));
+
+    let mut h = build_loaded_harness(Arc::clone(&hub), Some(sel), CandlestickTabConfig::default());
+    h.pump_until(Duration::from_secs(3), |harness| {
+        harness.visible_texts().iter().any(|t| t == "135.42")
+    });
+    h.pump_until_idle(30);
+
+    let tb = inspect_top_toolbar(h.window());
+    let tb_rect = h.rect_of(tb.top_toolbar);
+    let status_rect = h.rect_of(tb.status_holder);
+    let item_a_rect = h.rect_of(tb.ticker_items[0]);
+    let item_e_rect = h.rect_of(tb.ticker_items[4]);
+
+    let adj_text = find_node_by_text(h.window(), "No adjustment").expect("adjustment trigger");
+    let tf_btn = find_node_by_a11y(h.window(), accesskit::Role::ComboBox, "Candlestick interval")
+        .expect("timeframe select");
+    let ind_btn = find_node_by_a11y(h.window(), accesskit::Role::Button, "Indicators")
+        .expect("indicators button");
+
+    assert!(status_rect.origin.x.0 < item_a_rect.origin.x.0);
+    assert!(item_a_rect.origin.x.0 < item_e_rect.origin.x.0);
+    assert!(item_e_rect.origin.x.0 + item_e_rect.size.width.0 < adj_text.x);
+    assert!(adj_text.x < tf_btn.x);
+    assert!(tf_btn.x + tf_btn.width <= ind_btn.x + 0.5);
+    assert!(ind_btn.x + ind_btn.width <= tb_rect.origin.x.0 + tb_rect.size.width.0 + 0.5);
+
+    let theme = Theme::dark();
+    let ind_vis = h
+        .window()
+        .visual_style(ind_btn.id)
+        .expect("indicators visual style");
+    assert_eq!(ind_vis.background, theme.palette.control_subtle);
+    assert_eq!(ind_vis.border.width, px(1.0));
+    assert_eq!(ind_vis.border.color, theme.palette.content_border);
+
+    h.click_a11y(accesskit::Role::ComboBox, "Candlestick interval");
+    h.pump_frames(3, 16.6);
+    let tf_listbox = find_node_by_a11y(h.window(), accesskit::Role::ListBox, "options")
+        .expect("timeframe popup listbox");
+    assert!(
+        (tf_listbox.x + tf_listbox.width - (tf_btn.x + tf_btn.width)).abs() <= 2.5,
+        "timeframe popup must be right-aligned to trigger: popup_right={} trigger_right={}",
+        tf_listbox.x + tf_listbox.width,
+        tf_btn.x + tf_btn.width
+    );
+    assert!(tf_listbox.x + tf_listbox.width <= tb_rect.origin.x.0 + tb_rect.size.width.0 + 1.0);
+    let opt_4h = find_node_by_a11y(h.window(), accesskit::Role::ListBoxOption, "4H")
+        .expect("4H popup option");
+    assert!(opt_4h.x + opt_4h.width <= tb_rect.origin.x.0 + tb_rect.size.width.0 + 1.0);
+}
+
+#[test]
+fn top_toolbar_ticker_multi_venue_cold_start_missing_fields_and_fusion_isolation() {
+    let _g = COUNTER_GATE.read().unwrap();
+    let base_ts = 1_700_000_000_000i64;
+    let candles = make_candles(60, base_ts, 60_000);
+    let last_ts = candles.last().unwrap().open_time.as_i64();
+    let expected_last_close = candles.last().unwrap().close;
+
+    let hub_no_ticker = Arc::new(MockCandlestickHub::new());
+    let no_ticker_key = ListingKey::new(VenueRoute::new_static(VenueId::Binance, BINANCE_SPOT), "NO_TICK");
+    let no_ticker_sel = hub_no_ticker.setup_single_listing(
+        ListingInfo {
+            key: no_ticker_key,
+            kind: InstrumentKind::Spot,
+            status: ListingStatus::Trading,
+            base: SmolStr::new_static("BTC"),
+            quote: SmolStr::new_static("USDT"),
+            settle: None,
+            display_name: SmolStr::new_static("BTC/USDT"),
+            native_symbol: SmolStr::new_static("NO_TICK"),
+            price_tick: parse_decimal("0.01").unwrap(),
+            qty_step: parse_decimal("0.001").unwrap(),
+            contract_size: None,
+            quantity_kind: QuantityKind::BaseUnits,
+            capabilities: CapabilitySet::EMPTY.with(CapabilityId::Candlesticks),
+        },
+        vec![Adjustment::None],
+    );
+    let c_clone = candles.clone();
+    hub_no_ticker.set_on_candles(move |_| Ok(c_clone.clone()));
+    let mut h_no = build_loaded_harness(
+        Arc::clone(&hub_no_ticker),
+        Some(no_ticker_sel),
+        CandlestickTabConfig::default(),
+    );
+    h_no.pump_until(Duration::from_secs(3), |harness| {
+        harness.visible_texts().iter().any(|t| t.starts_with("O "))
+    });
+    let tb_no = inspect_top_toolbar(h_no.window());
+    assert!(!node_visible(h_no.window(), tb_no.ticker_strip));
+    assert_not_contains_text(h_no.window(), "--");
+
+    let hub_hl = Arc::new(MockCandlestickHub::new());
+    let hl_caps = CapabilitySet::EMPTY
+        .with(CapabilityId::Candlesticks)
+        .with(CapabilityId::Tickers);
+    let hl_key = ListingKey::new(
+        VenueRoute::new_static(VenueId::Hyperliquid, HYPERLIQUID_CORE_PERP),
+        "HYPE",
+    );
+    let hl_sel = hub_hl.setup_single_listing(
+        ListingInfo {
+            key: hl_key.clone(),
+            kind: InstrumentKind::Perpetual,
+            status: ListingStatus::Trading,
+            base: SmolStr::new_static("HYPE"),
+            quote: SmolStr::new_static("USDC"),
+            settle: Some(SmolStr::new_static("USDC")),
+            display_name: SmolStr::new_static("HYPE/USDC:USDC"),
+            native_symbol: SmolStr::new_static("HYPE"),
+            price_tick: parse_decimal("0.01").unwrap(),
+            qty_step: parse_decimal("0.1").unwrap(),
+            contract_size: None,
+            quantity_kind: QuantityKind::BaseUnits,
+            capabilities: hl_caps,
+        },
+        vec![Adjustment::None],
+    );
+    let c_clone = candles.clone();
+    hub_hl.set_on_candles(move |_| Ok(c_clone.clone()));
+    hub_hl.set_rest_ticker(make_sample_ticker(
+        hl_key,
+        last_ts + 5_000,
+        "20.00",
+        "22.50",
+        None,
+        None,
+        "123456.78",
+        Some("2777777.55"),
+    ));
+    let mut h_hl = build_loaded_harness(
+        Arc::clone(&hub_hl),
+        Some(hl_sel),
+        CandlestickTabConfig::default(),
+    );
+    h_hl.pump_until(Duration::from_secs(3), |harness| {
+        harness.visible_texts().iter().any(|t| t == "22.50")
+    });
+    let tb_hl = inspect_top_toolbar(h_hl.window());
+    assert!(node_visible(h_hl.window(), tb_hl.ticker_items[0]));
+    assert!(!node_visible(h_hl.window(), tb_hl.ticker_items[1]));
+    assert!(!node_visible(h_hl.window(), tb_hl.ticker_items[2]));
+    assert!(node_visible(h_hl.window(), tb_hl.ticker_items[3]));
+    assert!(node_visible(h_hl.window(), tb_hl.ticker_items[4]));
+    assert_contains_text(h_hl.window(), "123.46K");
+    assert_contains_text(h_hl.window(), "2.78M");
+
+    let hub_okx = Arc::new(MockCandlestickHub::new());
+    let okx_key = ListingKey::new(VenueRoute::new_static(VenueId::Okx, OKX_SWAP), "BTC-USDT-SWAP");
+    let okx_sel = hub_okx.setup_single_listing(
+        ListingInfo {
+            key: okx_key.clone(),
+            kind: InstrumentKind::Perpetual,
+            status: ListingStatus::Trading,
+            base: SmolStr::new_static("BTC"),
+            quote: SmolStr::new_static("USDT"),
+            settle: Some(SmolStr::new_static("USDT")),
+            display_name: SmolStr::new_static("BTC/USDT:USDT"),
+            native_symbol: SmolStr::new_static("BTC-USDT-SWAP"),
+            price_tick: parse_decimal("0.1").unwrap(),
+            qty_step: parse_decimal("1").unwrap(),
+            contract_size: Some(parse_decimal("0.01").unwrap()),
+            quantity_kind: QuantityKind::Contracts,
+            capabilities: hl_caps,
+        },
+        vec![Adjustment::None],
+    );
+    let c_clone = candles.clone();
+    hub_okx.set_on_candles(move |_| Ok(c_clone.clone()));
+    hub_okx.set_rest_ticker(make_sample_ticker(
+        okx_key,
+        last_ts + 5_000,
+        "60000.0",
+        "61000.0",
+        Some("62000.0"),
+        Some("59500.0"),
+        "987654",
+        Some("602468940"),
+    ));
+    let mut h_okx = build_loaded_harness(
+        Arc::clone(&hub_okx),
+        Some(okx_sel),
+        CandlestickTabConfig::default(),
+    );
+    h_okx.set_language(Locale::ZhCn);
+    h_okx.pump_until(Duration::from_secs(3), |harness| {
+        harness.visible_texts().iter().any(|t| t == "61,000.0")
+    });
+    let tb_okx = inspect_top_toolbar(h_okx.window());
+    assert_eq!(
+        h_okx
+            .window()
+            .resolve_tooltip(tb_okx.ticker_items[3])
+            .unwrap()
+            .text
+            .as_str(),
+        "24小时成交量（合约）：987,654"
+    );
+
+    let hub_us = Arc::new(MockCandlestickHub::new());
+    let us_key = ListingKey::new(VenueRoute::new_static(VenueId::Longbridge, LONGBRIDGE_US), "AAPL");
+    let us_sel = hub_us.setup_single_listing(
+        ListingInfo {
+            key: us_key.clone(),
+            kind: InstrumentKind::Spot,
+            status: ListingStatus::Trading,
+            base: SmolStr::new_static("AAPL"),
+            quote: SmolStr::new_static("USD"),
+            settle: None,
+            display_name: SmolStr::new_static("AAPL"),
+            native_symbol: SmolStr::new_static("AAPL"),
+            price_tick: parse_decimal("0.01").unwrap(),
+            qty_step: parse_decimal("1").unwrap(),
+            contract_size: None,
+            quantity_kind: QuantityKind::BaseUnits,
+            capabilities: hl_caps,
+        },
+        vec![Adjustment::None, Adjustment::Forward],
+    );
+    let c_clone = candles.clone();
+    hub_us.set_on_candles(move |_| Ok(c_clone.clone()));
+    let us_cfg = CandlestickTabConfig {
+        adjustment: Adjustment::Forward,
+        ..CandlestickTabConfig::default()
+    };
+    let mut h_us = build_loaded_harness(Arc::clone(&hub_us), Some(us_sel), us_cfg);
+    h_us.set_language(Locale::ZhCn);
+    h_us.pump_until(Duration::from_secs(3), |harness| {
+        harness.visible_texts().iter().any(|t| t.starts_with("O "))
+            && hub_us.ticker_producer.lock().unwrap().is_some()
+    });
+    {
+        let guard = hub_us.ticker_producer.lock().unwrap();
+        let prod = guard.as_ref().expect("us ticker producer");
+        let _ = prod.try_push(make_sample_ticker(
+            us_key,
+            last_ts + 10_000,
+            "200.00",
+            "999.99",
+            Some("1005.00"),
+            Some("198.00"),
+            "5000000",
+            Some("1000000000"),
+        ));
+    }
+    h_us.pump_until(Duration::from_secs(3), |harness| {
+        harness.visible_texts().iter().any(|t| t == "999.99")
+    });
+    let tb_us = inspect_top_toolbar(h_us.window());
+    assert!(
+        h_us.window()
+            .resolve_tooltip(tb_us.ticker_items[0])
+            .unwrap()
+            .text
+            .contains("当日价差：")
+    );
+    let close_legend = h_us
+        .visible_texts()
+        .into_iter()
+        .find(|t| t.starts_with("C "))
+        .expect("candle close legend");
+    assert!(
+        !close_legend.contains("999.99"),
+        "forward-adjusted US candle must not fuse unadjusted live ticker, got {close_legend} vs expected close {expected_last_close}"
+    );
+}
+
+#[test]
+fn top_toolbar_ticker_colors_live_rich_tooltip_and_theme_locale_switch() {
+    let _g = COUNTER_GATE.read().unwrap();
+    let hub = Arc::new(MockCandlestickHub::new());
+    let sel = hub.setup_binance_btc(vec![Adjustment::None]);
+    let base_ts = 1_700_000_000_000i64;
+    let candles = make_candles(60, base_ts, 60_000);
+    let last_ts = candles.last().unwrap().open_time.as_i64();
+    hub.set_on_candles(move |_| Ok(candles.clone()));
+
+    let mut h = build_loaded_harness(
+        Arc::clone(&hub),
+        Some(sel.clone()),
+        CandlestickTabConfig::default(),
+    );
+    h.set_language(Locale::ZhCn);
+    h.pump_until(Duration::from_secs(3), |harness| {
+        harness.visible_texts().iter().any(|t| t.starts_with("O "))
+            && hub.ticker_producer.lock().unwrap().is_some()
+    });
+    h.pump_until_idle(30);
+
+    let push = |open: &str, last: &str, high: &str, low: &str, vol: &str, qvol: &str| {
+        let guard = hub.ticker_producer.lock().unwrap();
+        let prod = guard.as_ref().expect("ticker producer");
+        let _ = prod.try_push(make_sample_ticker(
+            sel.listing.clone(),
+            last_ts + 5_000,
+            open,
+            last,
+            Some(high),
+            Some(low),
+            vol,
+            Some(qvol),
+        ));
+    };
+
+    let intl_palette = Theme::from_config(ThemeConfig {
+        market_scheme: MarketColorScheme::International,
+        ..ThemeConfig::default()
+    })
+    .palette;
+
+    push("67000.00", "68000.00", "69120.50", "66400.00", "12345.678", "845231900.12");
+    h.pump_until(Duration::from_secs(2), |harness| {
+        harness.visible_texts().iter().any(|t| t == "68,000.00")
+    });
+    let tb = inspect_top_toolbar(h.window());
+    let price_node = find_node_by_text(h.window(), "68,000.00").expect("price text");
+    assert_eq!(
+        h.window()
+            .text_content(price_node.id)
+            .unwrap()
+            .style_override
+            .as_ref()
+            .unwrap()
+            .color,
+        intl_palette.text_primary
+    );
+
+    let icon_nodes: Vec<_> = ui::headless::dump_dom_nodes(h.window())
+        .into_iter()
+        .filter(|n| {
+            n.visible
+                && n.parent
+                    .is_some_and(|p| tb.ticker_items[1..5].contains(&p))
+                && h.window().image_content(n.id).is_some()
+        })
+        .collect();
+    assert_eq!(icon_nodes.len(), 4);
+    for icon in &icon_nodes {
+        assert_eq!(
+            h.window().image_content(icon.id).unwrap().tint,
+            intl_palette.text_muted
+        );
+    }
+
+    push("67000.00", "68888.88", "69120.50", "66400.00", "12345.678", "845231900.12");
+    h.pump_until(Duration::from_secs(2), |harness| {
+        harness.visible_texts().iter().any(|t| t == "68,888.88")
+    });
+    let price_up = find_node_by_text(h.window(), "68,888.88").expect("price up");
+    assert_eq!(
+        h.window()
+            .text_content(price_up.id)
+            .unwrap()
+            .style_override
+            .as_ref()
+            .unwrap()
+            .color,
+        intl_palette.market_up
+    );
+
+    h.hover_node(tb.ticker_items[0]);
+    h.pump_frame(500.0);
+    let (active_anchor, _) = h.window().active_tooltip().expect("price tooltip open");
+    assert_eq!(active_anchor, tb.ticker_items[0]);
+    let tip_label = h.window().active_tooltip_label().expect("tooltip label");
+    {
+        let tc = h.window().text_content(tip_label).expect("tip content");
+        assert_eq!(
+            tc.text.as_str(),
+            "最新成交价：68,888.88\n24小时价差：+1,888.88\n24小时涨跌幅：+2.82%"
+        );
+        assert_eq!(tc.spans.len(), 3);
+        assert_eq!(tc.spans[0].color, Some(intl_palette.market_up));
+        assert_eq!(tc.spans[1].color, Some(intl_palette.market_up));
+        assert_eq!(tc.spans[2].color, Some(intl_palette.market_up));
+    }
+
+    push("67000.00", "68888.88", "69120.50", "66400.00", "12500.000", "855000000.00");
+    h.pump_frames(4, 16.6);
+    assert_eq!(
+        h.window()
+            .text_content(price_up.id)
+            .unwrap()
+            .style_override
+            .as_ref()
+            .unwrap()
+            .color,
+        intl_palette.text_primary
+    );
+    {
+        let tc = h.window().text_content(tip_label).expect("equal tick live tip");
+        assert_eq!(tc.spans[0].color, Some(intl_palette.text_primary));
+    }
+
+    push("67000.00", "66500.00", "69120.50", "66400.00", "12600.5", "860000000.25");
+    h.pump_until(Duration::from_secs(2), |harness| {
+        harness.visible_texts().iter().any(|t| t == "66,500.00")
+    });
+    {
+        let tc = h.window().text_content(tip_label).expect("down tick live tip");
+        assert_eq!(
+            tc.text.as_str(),
+            "最新成交价：66,500.00\n24小时价差：-500.00\n24小时涨跌幅：-0.75%"
+        );
+        assert_eq!(tc.spans[0].color, Some(intl_palette.market_down));
+        assert_eq!(tc.spans[1].color, Some(intl_palette.market_down));
+        assert_eq!(tc.spans[2].color, Some(intl_palette.market_down));
+    }
+
+    h.hover_node(tb.ticker_items[1]);
+    h.pump_frame(16.6);
+    assert_eq!(
+        h.window()
+            .text_content(h.window().active_tooltip_label().unwrap())
+            .unwrap()
+            .text
+            .as_str(),
+        "24小时最高价：69,120.50"
+    );
+
+    h.hover_node(tb.ticker_items[2]);
+    h.pump_frame(16.6);
+    assert_eq!(
+        h.window()
+            .text_content(h.window().active_tooltip_label().unwrap())
+            .unwrap()
+            .text
+            .as_str(),
+        "24小时最低价：66,400.00"
+    );
+
+    h.hover_node(tb.ticker_items[3]);
+    h.pump_frame(16.6);
+    assert_eq!(
+        h.window()
+            .text_content(h.window().active_tooltip_label().unwrap())
+            .unwrap()
+            .text
+            .as_str(),
+        "24小时成交量（BTC）：12,600.5"
+    );
+
+    h.hover_node(tb.ticker_items[4]);
+    h.pump_frame(16.6);
+    assert_eq!(
+        h.window()
+            .text_content(h.window().active_tooltip_label().unwrap())
+            .unwrap()
+            .text
+            .as_str(),
+        "24小时成交量（USDT）：860,000,000.25"
+    );
+
+    let asia_palette = Theme::from_config(ThemeConfig {
+        market_scheme: MarketColorScheme::Asia,
+        ..ThemeConfig::default()
+    })
+    .palette;
+    h.set_market_scheme(MarketColorScheme::Asia);
+    h.set_language(Locale::En);
+    h.pump_frames(4, 16.6);
+    let price_after = find_node_by_text(h.window(), "66,500.00").expect("price asia");
+    assert_eq!(
+        h.window()
+            .text_content(price_after.id)
+            .unwrap()
+            .style_override
+            .as_ref()
+            .unwrap()
+            .color,
+        asia_palette.market_down
+    );
+    assert_eq!(
+        h.window()
+            .resolve_tooltip(tb.ticker_items[0])
+            .unwrap()
+            .text
+            .as_str(),
+        "Last price: 66,500.00\n24h change: -500.00\n24h change %: -0.75%"
+    );
+    assert_eq!(
+        h.window()
+            .resolve_tooltip(tb.ticker_items[4])
+            .unwrap()
+            .text
+            .as_str(),
+        "24h volume (USDT): 860,000,000.25"
+    );
+}
+
+#[test]
+fn top_toolbar_narrow_width_progressive_hiding_no_clip_and_tooltip_dismiss() {
+    let _g = COUNTER_GATE.read().unwrap();
+    let hub = Arc::new(MockCandlestickHub::new());
+    let sel = hub.setup_binance_btc(vec![Adjustment::None]);
+    let base_ts = 1_700_000_000_000i64;
+    hub.set_on_candles(move |_| Ok(make_candles(60, base_ts, 60_000)));
+    hub.set_rest_ticker(make_sample_ticker(
+        sel.listing.clone(),
+        base_ts + 60_000,
+        "67000.00",
+        "68888.88",
+        Some("69120.50"),
+        Some("66400.00"),
+        "12345.678",
+        Some("845231900.12"),
+    ));
+
+    let mut h = build_loaded_harness(Arc::clone(&hub), Some(sel), CandlestickTabConfig::default());
+    h.resize(1100.0, 640.0);
+    h.pump_until(Duration::from_secs(3), |harness| {
+        harness.visible_texts().iter().any(|t| t == "68,888.88")
+    });
+    h.pump_until_idle(30);
+
+    let tb = inspect_top_toolbar(h.window());
+    let visible_count_and_assert_prefix = |harness: &WidgetTestHarness| -> usize {
+        let strip_r = harness.rect_of(tb.ticker_strip);
+        let mask: Vec<bool> = tb
+            .ticker_items
+            .iter()
+            .map(|&id| node_visible(harness.window(), id))
+            .collect();
+        let mut seen_hidden = false;
+        for (idx, &vis) in mask.iter().enumerate() {
+            if !vis {
+                seen_hidden = true;
+            } else {
+                assert!(
+                    !seen_hidden,
+                    "ticker visibility must be a strict left-to-right prefix, got {mask:?}"
+                );
+                let r = harness.rect_of(tb.ticker_items[idx]);
+                assert!(
+                    r.origin.x.0 + r.size.width.0 <= strip_r.origin.x.0 + strip_r.size.width.0 + 1.0,
+                    "visible ticker item {idx} must never be half-clipped"
+                );
+            }
+        }
+        assert!(node_visible(harness.window(), tb.status_holder));
+        assert!(
+            find_node_by_a11y(harness.window(), accesskit::Role::ComboBox, "Candlestick interval")
+                .is_some()
+        );
+        assert!(
+            find_node_by_a11y(harness.window(), accesskit::Role::Button, "Indicators").is_some()
+        );
+        mask.into_iter().filter(|&v| v).count()
+    };
+
+    assert_eq!(visible_count_and_assert_prefix(&h), 5);
+
+    h.hover_node(tb.ticker_items[4]);
+    h.pump_frame(500.0);
+    assert_eq!(
+        h.window().active_tooltip().map(|(a, _)| a),
+        Some(tb.ticker_items[4])
+    );
+
+    let mut counts = Vec::new();
+    for width in [650.0f32, 540.0, 460.0, 390.0, 300.0, 240.0] {
+        h.resize(width, 640.0);
+        let settled = h.pump_until_idle(10);
+        assert!(settled.idle, "resize to {width} must settle without oscillation");
+        let c = visible_count_and_assert_prefix(&h);
+        counts.push(c);
+        if c < 5 {
+            assert_eq!(h.window().active_tooltip(), None);
+        }
+        for _ in 0..4 {
+            assert!(h.pump_frame(16.6).idle);
+        }
+    }
+    for pair in counts.windows(2) {
+        assert!(pair[0] >= pair[1], "counts must decrease monotonically: {counts:?}");
+    }
+    assert_eq!(*counts.last().unwrap(), 0);
+
+    h.click_a11y(accesskit::Role::Button, "Indicators");
+    h.pump_frames(3, 16.6);
+    assert!(
+        find_node_by_a11y(h.window(), accesskit::Role::TextInput, "Search indicators").is_some()
+    );
+    h.key_tap(KeyCode::Escape, Modifiers::empty());
+    h.pump_frames(3, 16.6);
+
+    h.resize(1100.0, 640.0);
+    h.pump_frames(2, 16.6);
+    assert_eq!(visible_count_and_assert_prefix(&h), 5);
+}
+
+#[test]
+fn top_toolbar_ticker_persists_across_timeframe_switch_and_tab_warm_cache() {
+    let _g = COUNTER_GATE.read().unwrap();
+    let hub = Arc::new(MockCandlestickHub::new());
+    let route = VenueRoute::new_static(VenueId::Binance, BINANCE_SPOT);
+    let caps = CapabilitySet::EMPTY
+        .with(CapabilityId::Candlesticks)
+        .with(CapabilityId::Tickers);
+    let btc_key = ListingKey::new(route.clone(), "BTCUSDT");
+    let eth_key = ListingKey::new(route.clone(), "ETHUSDT");
+    let make_info = |key: ListingKey, base: &'static str, name: &'static str| ListingInfo {
+        key,
+        kind: InstrumentKind::Spot,
+        status: ListingStatus::Trading,
+        base: SmolStr::new_static(base),
+        quote: SmolStr::new_static("USDT"),
+        settle: None,
+        display_name: SmolStr::new_static(name),
+        native_symbol: SmolStr::new_static(base),
+        price_tick: parse_decimal("0.01").unwrap(),
+        qty_step: parse_decimal("0.001").unwrap(),
+        contract_size: None,
+        quantity_kind: QuantityKind::BaseUnits,
+        capabilities: caps,
+    };
+    hub.inner.set_catalog(
+        vec![ScopeDescriptor {
+            route: route.clone(),
+            capabilities: caps,
+            has_catalog: true,
+        }],
+        vec![
+            make_info(btc_key.clone(), "BTC", "BTC/USDT"),
+            make_info(eth_key.clone(), "ETH", "ETH/USDT"),
+        ],
+    );
+    hub.inner.state.write().timeframes.insert(
+        route.clone(),
+        vec![TimeFrame::Minute1, TimeFrame::Minute5, TimeFrame::Hour1],
+    );
+    hub.inner
+        .state
+        .write()
+        .adjustments
+        .insert(route, vec![Adjustment::None]);
+    let base_ts = 1_700_000_000_000i64;
+    hub.set_on_candles(move |_| Ok(make_candles(60, base_ts, 60_000)));
+    hub.set_rest_ticker(make_sample_ticker(
+        btc_key.clone(),
+        base_ts + 60_000,
+        "67000.00",
+        "68888.88",
+        Some("69000.00"),
+        Some("66000.00"),
+        "1234.5",
+        Some("85000000"),
+    ));
+    hub.set_rest_ticker(make_sample_ticker(
+        eth_key.clone(),
+        base_ts + 60_000,
+        "3200.00",
+        "3456.78",
+        Some("3500.00"),
+        Some("3150.00"),
+        "54321",
+        Some("180000000"),
+    ));
+
+    let hub_for_setup = Arc::clone(&hub);
+    let mut h = WidgetTestHarness::for_tabbed_widget::<CandlestickWidget>(
+        vec![
+            InstrumentTabSpec {
+                id: TabId::new_static("t-btc"),
+                selection: Some(InstrumentSelection::new(btc_key)),
+                pinned: false,
+                config: VersionedWidgetConfig::encode(&CandlestickTabConfig::default()).ok(),
+            },
+            InstrumentTabSpec {
+                id: TabId::new_static("t-eth"),
+                selection: Some(InstrumentSelection::new(eth_key)),
+                pinned: false,
+                config: VersionedWidgetConfig::encode(&CandlestickTabConfig::default()).ok(),
+            },
+        ],
+        0,
+        move |_rt, services, host| {
+            let h2 = Arc::clone(&hub_for_setup);
+            host.set_instrument_formatter(move |sel| {
+                h2.inner
+                    .snapshot()
+                    .get(&sel.listing)
+                    .map(ListingInfo::unified_symbol)
+                    .unwrap_or_else(|| sel.listing.symbol.clone())
+            });
+            services.insert::<dyn CatalogReader>(
+                Arc::clone(&hub_for_setup) as Arc<dyn CatalogReader>,
+            );
+            services.insert::<dyn MarketDataSource>(
+                Arc::clone(&hub_for_setup) as Arc<dyn MarketDataSource>,
+            );
+        },
+    );
+    h.pump_until(Duration::from_secs(3), |harness| {
+        harness.visible_texts().iter().any(|t| t == "68,888.88")
+    });
+
+    h.click_text("5m");
+    h.pump_frames(2, 16.6);
+    assert_contains_text(h.window(), "68,888.88");
+
+    h.click_text("ETH/USDT");
+    h.pump_until(Duration::from_secs(3), |harness| {
+        harness.visible_texts().iter().any(|t| t == "3,456.78")
+    });
+
+    hub.rest_tickers.lock().unwrap().clear();
+    h.click_text("BTC/USDT");
+    h.pump_frames(2, 16.6);
+    assert_contains_text(h.window(), "68,888.88");
 }

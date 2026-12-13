@@ -76,6 +76,7 @@ define_icons! {
         ColumnsPlusRight => "columns-plus-right", ColumnsPlusLeft => "columns-plus-left",
         RowsPlusBottom => "rows-plus-bottom", RowsPlusTop => "rows-plus-top",
         LightningA => "lightning-a", Coins => "coins", CaretLineRight => "caret-line-right",
+        ArrowLineUp => "arrow-line-up", ArrowLineDown => "arrow-line-down", Coin => "coin",
     }
     branding {
         BrandBinance => "binance",

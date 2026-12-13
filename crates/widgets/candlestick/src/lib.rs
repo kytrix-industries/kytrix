@@ -7,6 +7,7 @@ pub mod scene;
 pub mod simd_kernels;
 pub mod store;
 pub mod time_axis;
+pub mod toolbar;
 pub mod viewport;
 pub mod widget;
 

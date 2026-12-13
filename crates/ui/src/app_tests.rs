@@ -1738,3 +1738,303 @@ fn tint_only_icon_button_motion_only_fast_path_and_no_stale_color_override() {
         theme.palette.accent
     );
 }
+
+#[test]
+fn rich_dynamic_tooltip_zero_unhovered_cost_live_updates_and_paint_only_recolor() {
+    use std::{
+        cell::RefCell,
+        rc::Rc,
+        sync::atomic::{AtomicUsize, Ordering},
+    };
+
+    use smol_str::SmolStr;
+
+    use crate::{
+        kit::context::UiContext,
+        text::shaper::TextSpan,
+        theme::Theme,
+        tooltip::TooltipContent,
+    };
+
+    let mut app = HeadlessApp::new(HeadlessBackend::WgpuAuto);
+    let wid = app
+        .create_window(
+            "rich-dyn-tip",
+            LogicalSize::new(px(280.0), px(140.0)),
+            ScaleFactor::ONE,
+        )
+        .expect("win");
+
+    let build_calls = Rc::new(AtomicUsize::new(0));
+    let state: Rc<RefCell<Option<(SmolStr, Color)>>> = Rc::new(RefCell::new(Some((
+        SmolStr::new_static("Line1: 100.00\nLine2: +1.50"),
+        Color::hex(0x46C98E),
+    ))));
+
+    let anchor = {
+        let mut ctx = UiContext::new(app.window_mut(wid).unwrap(), Theme::dark());
+        let root = ctx.root();
+        ctx.set_layout_style(root, LayoutStyle::default().fill());
+        let box_node = ctx.mount_box_plain(
+            root,
+            LayoutStyle::default()
+                .absolute()
+                .inset_xy(px(100.0), px(12.0))
+                .size(px(80.0), px(22.0)),
+        );
+        let calls = Rc::clone(&build_calls);
+        let st = Rc::clone(&state);
+        ctx.set_dynamic_tooltip(box_node, move || {
+            calls.fetch_add(1, Ordering::Relaxed);
+            let guard = st.borrow();
+            let (text, col) = guard.as_ref()?;
+            let line1_end = text.find('\n').unwrap_or(text.len());
+            let spans = vec![TextSpan {
+                start: 7,
+                end: line1_end,
+                color: Some(*col),
+                font_weight: None,
+                font_slant: None,
+                underline: None,
+            }];
+            Some(TooltipContent::rich(text.clone(), spans).with_tabular_nums(true))
+        });
+        box_node
+    };
+    app.step_window(wid, 16.0).unwrap();
+
+    for _ in 0..10 {
+        app.window_mut(wid).unwrap().refresh_active_tooltip();
+    }
+    assert_eq!(build_calls.load(Ordering::Relaxed), 0);
+
+    let pt = app.window(wid).unwrap().node_rect(anchor).unwrap().center();
+    app.inject_input(
+        wid,
+        InputKind::PointerMove {
+            position: pt,
+            modifiers: Modifiers::empty(),
+        },
+    );
+    app.step_window(wid, 16.0).unwrap();
+    app.step_window(wid, 200.0).unwrap();
+    assert_eq!(app.window(wid).unwrap().active_tooltip(), None);
+    assert_eq!(build_calls.load(Ordering::Relaxed), 0);
+
+    app.step_window(wid, 260.0).unwrap();
+    let (active_anchor, tip_root) = app
+        .window(wid)
+        .unwrap()
+        .active_tooltip()
+        .expect("dynamic tooltip visible after dwell");
+    assert_eq!(active_anchor, anchor);
+    assert_eq!(build_calls.load(Ordering::Relaxed), 1);
+
+    let tip_label = app
+        .window(wid)
+        .unwrap()
+        .active_tooltip_label()
+        .expect("tooltip label");
+    {
+        let w = app.window(wid).unwrap();
+        let tc = w.text_content(tip_label).expect("tooltip text content");
+        assert_eq!(tc.text.as_str(), "Line1: 100.00\nLine2: +1.50");
+        assert_eq!(tc.spans.len(), 1);
+        assert_eq!(tc.spans[0].start, 7);
+        assert_eq!(tc.spans[0].end, 13);
+        assert_eq!(tc.spans[0].color, Some(Color::hex(0x46C98E)));
+        assert!(tc.style_override.as_ref().is_some_and(|s| s.tabular_nums));
+        assert_eq!(w.a11y_label(tip_root), Some("Line1: 100.00\nLine2: +1.50"));
+    }
+
+    state.borrow_mut().as_mut().unwrap().1 = Color::hex(0xEF6E78);
+    app.window_mut(wid).unwrap().refresh_active_tooltip();
+    let recolor_frame = app.step_window(wid, 16.0).unwrap();
+    assert!(!recolor_frame.did_layout);
+    assert!(recolor_frame.did_paint);
+    {
+        let w = app.window(wid).unwrap();
+        let tc = w.text_content(tip_label).expect("recolored text");
+        assert_eq!(tc.spans[0].color, Some(Color::hex(0xEF6E78)));
+    }
+
+    *state.borrow_mut() = Some((
+        SmolStr::new_static("Line1: 999,999.99\nLine2: +12,345.67"),
+        Color::hex(0x46C98E),
+    ));
+    app.window_mut(wid).unwrap().refresh_active_tooltip();
+    let grow_frame = app.step_window(wid, 16.0).unwrap();
+    assert!(grow_frame.did_layout);
+    {
+        let w = app.window(wid).unwrap();
+        let tc = w.text_content(tip_label).expect("updated text");
+        assert_eq!(tc.text.as_str(), "Line1: 999,999.99\nLine2: +12,345.67");
+        assert_eq!(tc.spans[0].color, Some(Color::hex(0x46C98E)));
+        assert_eq!(
+            w.a11y_label(tip_root),
+            Some("Line1: 999,999.99\nLine2: +12,345.67")
+        );
+        let tr = w.node_rect(tip_root).unwrap();
+        assert!(tr.origin.x.0 >= 5.5);
+        assert!(tr.origin.x.0 + tr.size.width.0 <= 280.0 - 5.5);
+    }
+
+    *state.borrow_mut() = None;
+    app.window_mut(wid).unwrap().refresh_active_tooltip();
+    assert_eq!(app.window(wid).unwrap().active_tooltip(), None);
+}
+
+#[test]
+fn hide_overflow_children_single_pass_monotonic_no_oscillation_and_tooltip_dismiss() {
+    use crate::{
+        headless::dump_dom_nodes,
+        kit::context::UiContext,
+        math::LogicalEdges,
+        theme::Theme,
+    };
+
+    for scale in [1.0f32, 1.5f32] {
+        let mut app = HeadlessApp::new(HeadlessBackend::WgpuAuto);
+        let wid = app
+            .create_window(
+                "overflow-hide",
+                LogicalSize::new(px(420.0), px(60.0)),
+                ScaleFactor::new(scale),
+            )
+            .expect("win");
+
+        let (strip, items, right_fixed) = {
+            let mut ctx = UiContext::new(app.window_mut(wid).unwrap(), Theme::dark());
+            let root = ctx.root();
+            ctx.set_layout_style(
+                root,
+                LayoutStyle::default()
+                    .fill()
+                    .row()
+                    .align_center()
+                    .gap(px(8.0), px(0.0))
+                    .padding(LogicalEdges::xy(px(8.0), px(0.0)))
+                    .overflow_hidden(),
+            );
+            let strip = ctx.mount_box_plain(
+                root,
+                LayoutStyle::default()
+                    .row()
+                    .flex_grow(1.0)
+                    .flex_shrink(1.0)
+                    .flex_basis(px(0.0))
+                    .min_width(px(0.0))
+                    .height(px(24.0))
+                    .align_center()
+                    .gap(px(10.0), px(0.0))
+                    .hide_overflow_children(),
+            );
+            let widths = [80.0f32, 70.0, 90.0, 30.0];
+            let mut items = Vec::new();
+            for (idx, w) in widths.into_iter().enumerate() {
+                let item = ctx.mount_box_plain(
+                    strip,
+                    LayoutStyle::default()
+                        .row()
+                        .size(px(w), px(20.0))
+                        .flex_shrink(0.0)
+                        .align_center(),
+                );
+                ctx.set_tooltip(item, format!("Item {idx}"));
+                ctx.set_a11y(
+                    item,
+                    Role::GenericContainer,
+                    format!("Item {idx}"),
+                    None,
+                );
+                items.push(item);
+            }
+            let right = ctx.mount_box_plain(
+                root,
+                LayoutStyle::default()
+                    .size(px(80.0), px(24.0))
+                    .flex_shrink(0.0),
+            );
+            (strip, items, right)
+        };
+
+        app.step_window(wid, 16.0).unwrap();
+        let vis_mask = |app: &HeadlessApp| -> Vec<bool> {
+            let dump = dump_dom_nodes(app.window(wid).unwrap());
+            items
+                .iter()
+                .map(|id| dump.iter().find(|n| n.id == *id).is_some_and(|n| n.visible))
+                .collect()
+        };
+
+        assert_eq!(vis_mask(&app), vec![true, true, true, true]);
+        for _ in 0..5 {
+            assert!(app.step_window(wid, 16.0).unwrap().idle);
+        }
+
+        let item2_pt = app.window(wid).unwrap().node_rect(items[2]).unwrap().center();
+        app.inject_input(
+            wid,
+            InputKind::PointerMove {
+                position: item2_pt,
+                modifiers: Modifiers::empty(),
+            },
+        );
+        app.step_window(wid, 16.0).unwrap();
+        app.step_window(wid, 460.0).unwrap();
+        assert_eq!(
+            app.window(wid).unwrap().active_tooltip().map(|(a, _)| a),
+            Some(items[2])
+        );
+
+        app.resize_window(
+            wid,
+            LogicalSize::new(px(310.0), px(60.0)),
+            ScaleFactor::new(scale),
+        );
+        app.step_window(wid, 16.0).unwrap();
+        assert_eq!(vis_mask(&app), vec![true, true, false, false]);
+        assert_eq!(app.window(wid).unwrap().active_tooltip(), None);
+        app.step_window(wid, 16.0).unwrap();
+        for _ in 0..5 {
+            assert!(app.step_window(wid, 16.0).unwrap().idle);
+        }
+
+        let strip_r = app.window(wid).unwrap().node_rect(strip).unwrap();
+        for &id in &items[..2] {
+            let r = app.window(wid).unwrap().node_rect(id).unwrap();
+            assert!(r.origin.x.0 + r.size.width.0 <= strip_r.origin.x.0 + strip_r.size.width.0 + 1.0);
+        }
+        assert!(
+            dump_dom_nodes(app.window(wid).unwrap())
+                .iter()
+                .find(|n| n.id == right_fixed)
+                .is_some_and(|n| n.visible)
+        );
+
+        app.resize_window(
+            wid,
+            LogicalSize::new(px(140.0), px(60.0)),
+            ScaleFactor::new(scale),
+        );
+        app.step_window(wid, 16.0).unwrap();
+        assert_eq!(vis_mask(&app), vec![false, false, false, false]);
+        for _ in 0..5 {
+            assert!(app.step_window(wid, 16.0).unwrap().idle);
+        }
+        assert!(
+            dump_dom_nodes(app.window(wid).unwrap())
+                .iter()
+                .find(|n| n.id == right_fixed)
+                .is_some_and(|n| n.visible)
+        );
+
+        app.resize_window(
+            wid,
+            LogicalSize::new(px(420.0), px(60.0)),
+            ScaleFactor::new(scale),
+        );
+        app.step_window(wid, 16.0).unwrap();
+        assert_eq!(vis_mask(&app), vec![true, true, true, true]);
+    }
+}

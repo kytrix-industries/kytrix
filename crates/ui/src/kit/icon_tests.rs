@@ -53,6 +53,9 @@ fn all_phosphor_icons_parse_rasterize_with_unique_resource_ids() {
     );
 
     let brand_and_coins = [
+        IconName::ArrowLineUp,
+        IconName::ArrowLineDown,
+        IconName::Coin,
         IconName::Coins,
         IconName::BrandBinance,
         IconName::BrandOkx,
@@ -93,6 +96,9 @@ fn icon_dynamically_rerasterizes_on_dpi_change_and_matches_physical_size() {
         ctx.set_layout_style(root, LayoutStyle::default().fill().row());
         [
             IconName::SquareSplitHorizontal,
+            IconName::ArrowLineUp,
+            IconName::ArrowLineDown,
+            IconName::Coin,
             IconName::Coins,
             IconName::BrandBinance,
             IconName::BrandOkx,

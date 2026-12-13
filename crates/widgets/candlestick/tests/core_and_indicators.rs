@@ -20,6 +20,12 @@ use candlestick::{
         format_close_countdown_at, format_date_time_inputs, parse_go_to_datetime,
         resolve_utc_offset, timeframe_millis,
     },
+    toolbar::{
+        TickerDirection, TickerLabels, TickerMeta, TickerSlot, TickerState, accept_monotonic,
+        build_item_tooltip, format_change_and_percent, format_compact_quantity,
+        format_full_decimal_grouped, format_price_decimal, is_us_session_route,
+        resolve_base_volume_unit, supports_toolbar_ticker,
+    },
     viewport::{
         ChartViewport, DEFAULT_RIGHT_OFFSET, DirtyPanes, MIN_VISIBLE_BARS, PANE_GAP_PX,
         PaneYManual, YTransform, allocate_panes, build_lod_bars, effective_min_heights,
@@ -27,17 +33,25 @@ use candlestick::{
     },
     widget::supports_live_ticker_fusion,
 };
-use data_core::{Decimal, UnixMillis};
+use data_core::{Decimal, UnixMillis, parse_decimal};
 use fearless_simd::Level;
-use market_model::{Adjustment, Candle, CapabilityId, CapabilitySet, TimeFrame, VenueId};
+use i18n::{Locale, Translate};
+use market_model::{
+    Adjustment, BINANCE_SPOT, Candle, CapabilityId, CapabilitySet, HYPERLIQUID_CORE_PERP,
+    InstrumentKind, LONGBRIDGE_US, ListingInfo, ListingKey, ListingStatus, OKX_SWAP, QuantityKind,
+    Ticker, TimeFrame, VenueId, VenueRoute,
+};
 use proptest::prelude::*;
 use smol_str::SmolStr;
+use std::sync::Arc;
 use time::UtcOffset;
 use ui::{
     color::Color,
     math::{LogicalPoint, px},
-    theme::Theme,
+    reactive::ReactiveRuntime,
+    theme::{MarketColorScheme, Theme, ThemeConfig},
 };
+use widget::services::LanguageState;
 
 fn make_candle(
     ts: i64,
@@ -1545,4 +1559,514 @@ fn viewport_index_visibility_and_store_live_latest_index() {
 
     store.record_live_timestamp(base_ts + 100 * step_ms);
     assert_eq!(store.live_latest_index(), None);
+}
+
+fn make_test_lang(locale: Locale) -> LanguageState {
+    let mut reactive = ReactiveRuntime::new();
+    let catalog = Arc::new(i18n_locales::load_embedded().expect("embedded i18n"));
+    LanguageState::new(&mut reactive, Translate::new(catalog, locale))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn make_test_ticker(
+    listing: ListingKey,
+    open: &str,
+    last: &str,
+    high: Option<&str>,
+    low: Option<&str>,
+    volume: &str,
+    quote_volume: Option<&str>,
+    monotonic_id: Option<i64>,
+) -> Ticker {
+    Ticker {
+        listing,
+        timestamp: UnixMillis::new(1_700_000_000_000).unwrap(),
+        monotonic_id,
+        open: parse_decimal(open).unwrap(),
+        high: high.map(|v| parse_decimal(v).unwrap()),
+        low: low.map(|v| parse_decimal(v).unwrap()),
+        last: parse_decimal(last).unwrap(),
+        volume: parse_decimal(volume).unwrap(),
+        quote_volume: quote_volume.map(|v| parse_decimal(v).unwrap()),
+        mark_price: None,
+        index_price: None,
+    }
+}
+
+#[test]
+fn toolbar_ticker_state_direction_monotonic_and_warm_restore() {
+    let listing = ListingKey::new(VenueRoute::new_static(VenueId::Binance, BINANCE_SPOT), "BTCUSDT");
+    let mut state = TickerState::default();
+    assert!(state.last_ticker().is_none());
+    assert_eq!(state.price_direction(), TickerDirection::Flat);
+
+    assert!(state.apply_ticker(make_test_ticker(
+        listing.clone(),
+        "60000",
+        "61000",
+        Some("62000"),
+        Some("59000"),
+        "123.45",
+        Some("7500000"),
+        Some(10),
+    )));
+    assert_eq!(state.price_direction(), TickerDirection::Flat);
+
+    assert!(state.apply_ticker(make_test_ticker(
+        listing.clone(),
+        "60000",
+        "61250.5",
+        Some("62000"),
+        Some("59000"),
+        "124.0",
+        Some("7550000"),
+        Some(11),
+    )));
+    assert_eq!(state.price_direction(), TickerDirection::Up);
+
+    assert!(!state.apply_ticker(make_test_ticker(
+        listing.clone(),
+        "60000",
+        "58000",
+        Some("62000"),
+        Some("58000"),
+        "120.0",
+        Some("7000000"),
+        Some(9),
+    )));
+    assert_eq!(state.price_direction(), TickerDirection::Up);
+    assert_eq!(state.last_ticker().unwrap().last, parse_decimal("61250.5").unwrap());
+
+    assert!(state.apply_ticker(make_test_ticker(
+        listing.clone(),
+        "60000",
+        "61250.5",
+        Some("62000"),
+        Some("59000"),
+        "130.0",
+        Some("7900000"),
+        Some(12),
+    )));
+    assert_eq!(state.price_direction(), TickerDirection::Flat);
+
+    assert!(state.apply_ticker(make_test_ticker(
+        listing.clone(),
+        "60000",
+        "61100",
+        Some("62000"),
+        Some("59000"),
+        "131.0",
+        Some("7950000"),
+        Some(13),
+    )));
+    assert_eq!(state.price_direction(), TickerDirection::Down);
+
+    let saved = state.last_ticker().unwrap().clone();
+    state.clear();
+    assert!(state.last_ticker().is_none());
+    assert_eq!(state.price_direction(), TickerDirection::Flat);
+
+    state.restore_warm(saved);
+    assert_eq!(state.price_direction(), TickerDirection::Flat);
+    assert_eq!(state.last_ticker().unwrap().last, parse_decimal("61100").unwrap());
+
+    let mut mono = Some(5);
+    assert!(!accept_monotonic(&mut mono, Some(4)));
+    assert!(accept_monotonic(&mut mono, Some(5)));
+    assert!(accept_monotonic(&mut mono, Some(8)));
+    assert_eq!(mono, Some(8));
+    assert!(accept_monotonic(&mut mono, None));
+}
+
+#[test]
+fn toolbar_decimal_formatting_compact_and_full_precision() {
+    assert_eq!(format_full_decimal_grouped(parse_decimal("0").unwrap(), 8), "0");
+    assert_eq!(format_full_decimal_grouped(parse_decimal("-0.000").unwrap(), 8), "0");
+    assert_eq!(
+        format_full_decimal_grouped(parse_decimal("45678900").unwrap(), 8),
+        "45,678,900"
+    );
+    assert_eq!(
+        format_full_decimal_grouped(parse_decimal("12345.67800000").unwrap(), 8),
+        "12,345.678"
+    );
+    assert_eq!(
+        format_full_decimal_grouped(parse_decimal("0.00045000").unwrap(), 8),
+        "0.00045"
+    );
+    assert_eq!(
+        format_full_decimal_grouped(parse_decimal("845231900.123456789").unwrap(), 8),
+        "845,231,900.12345679"
+    );
+
+    assert_eq!(format_compact_quantity(parse_decimal("0.0456").unwrap()), "0.0456");
+    assert_eq!(format_compact_quantity(parse_decimal("12345.678").unwrap()), "12.35K");
+    assert_eq!(format_compact_quantity(parse_decimal("845231900.12").unwrap()), "845.23M");
+    assert_eq!(format_compact_quantity(parse_decimal("2500000000").unwrap()), "2.50B");
+
+    assert_eq!(format_price_decimal(parse_decimal("68888.8").unwrap(), 2), "68,888.80");
+    assert_eq!(format_price_decimal(parse_decimal("68888.875").unwrap(), 2), "68,888.875");
+
+    let (dir_up, chg_up, pct_up) =
+        format_change_and_percent(parse_decimal("105").unwrap(), parse_decimal("100").unwrap(), 2);
+    assert_eq!(dir_up, TickerDirection::Up);
+    assert_eq!(chg_up, "+5.00");
+    assert_eq!(pct_up, "+5.00%");
+
+    let (dir_down, chg_down, pct_down) =
+        format_change_and_percent(parse_decimal("95").unwrap(), parse_decimal("100").unwrap(), 2);
+    assert_eq!(dir_down, TickerDirection::Down);
+    assert_eq!(chg_down, "-5.00");
+    assert_eq!(pct_down, "-5.00%");
+
+    let (dir_flat, chg_flat, pct_flat) =
+        format_change_and_percent(parse_decimal("100").unwrap(), parse_decimal("100").unwrap(), 2);
+    assert_eq!(dir_flat, TickerDirection::Flat);
+    assert_eq!(chg_flat, "0.00");
+    assert_eq!(pct_flat, "0.00%");
+
+    let (dir_zero_open, chg_zero_open, pct_zero_open) =
+        format_change_and_percent(parse_decimal("100").unwrap(), parse_decimal("0").unwrap(), 2);
+    assert_eq!(dir_zero_open, TickerDirection::Up);
+    assert_eq!(chg_zero_open, "+100.00");
+    assert_eq!(pct_zero_open, "--");
+}
+
+#[test]
+fn toolbar_unit_resolution_and_rich_tooltip_spans_zh_and_en() {
+    let zh = make_test_lang(Locale::ZhCn);
+    let en = make_test_lang(Locale::En);
+    let caps = CapabilitySet::EMPTY
+        .with(CapabilityId::Candlesticks)
+        .with(CapabilityId::Tickers);
+
+    let make_info = |route: VenueRoute, sym: &str, base: &str, quote: &str, kind: QuantityKind| ListingInfo {
+        key: ListingKey::new(route, sym),
+        kind: InstrumentKind::Perpetual,
+        status: ListingStatus::Trading,
+        base: SmolStr::new(base),
+        quote: SmolStr::new(quote),
+        settle: None,
+        display_name: SmolStr::new(sym),
+        native_symbol: SmolStr::new(sym),
+        price_tick: parse_decimal("0.01").unwrap(),
+        qty_step: parse_decimal("0.001").unwrap(),
+        contract_size: None,
+        quantity_kind: kind,
+        capabilities: caps,
+    };
+
+    let btc_spot = make_info(
+        VenueRoute::new_static(VenueId::Binance, BINANCE_SPOT),
+        "BTCUSDT",
+        "BTC",
+        "USDT",
+        QuantityKind::BaseUnits,
+    );
+    let okx_swap = make_info(
+        VenueRoute::new_static(VenueId::Okx, OKX_SWAP),
+        "BTC-USDT-SWAP",
+        "BTC",
+        "USDT",
+        QuantityKind::Contracts,
+    );
+    let outcome = make_info(
+        VenueRoute::new_static(VenueId::Hyperliquid, HYPERLIQUID_CORE_PERP),
+        "YES",
+        "YES",
+        "USDC",
+        QuantityKind::OutcomeShares,
+    );
+    let notional = make_info(
+        VenueRoute::new_static(VenueId::Binance, BINANCE_SPOT),
+        "ETHUSDT",
+        "ETH",
+        "USDT",
+        QuantityKind::QuoteNotional,
+    );
+    let us_stock = make_info(
+        VenueRoute::new_static(VenueId::Longbridge, LONGBRIDGE_US),
+        "NVDA",
+        "NVDA",
+        "USD",
+        QuantityKind::BaseUnits,
+    );
+
+    assert_eq!(resolve_base_volume_unit(&btc_spot, &zh), "BTC");
+    assert_eq!(resolve_base_volume_unit(&okx_swap, &zh), "合约");
+    assert_eq!(resolve_base_volume_unit(&okx_swap, &en), "Contracts");
+    assert_eq!(resolve_base_volume_unit(&outcome, &zh), "结果代币");
+    assert_eq!(resolve_base_volume_unit(&outcome, &en), "Outcome tokens");
+    assert_eq!(resolve_base_volume_unit(&notional, &zh), "USDT");
+
+    let theme = Theme::from_config(ThemeConfig {
+        market_scheme: MarketColorScheme::International,
+        ..ThemeConfig::default()
+    });
+    let mut state = TickerState::default();
+    state.apply_ticker(make_test_ticker(
+        btc_spot.key.clone(),
+        "67000",
+        "68000",
+        Some("69120.5"),
+        Some("66400"),
+        "12345.678",
+        Some("845231900.12"),
+        None,
+    ));
+    state.apply_ticker(make_test_ticker(
+        btc_spot.key.clone(),
+        "67000",
+        "68888.88",
+        Some("69120.5"),
+        Some("66400"),
+        "12345.678",
+        Some("845231900.12"),
+        None,
+    ));
+
+    let btc_meta_zh = TickerMeta::from_listing(&btc_spot, &zh);
+    let btc_labels_zh = TickerLabels::resolve(&btc_meta_zh, &zh);
+    let tip_a = build_item_tooltip(
+        TickerSlot::Price,
+        &state,
+        &btc_meta_zh,
+        &btc_labels_zh,
+        theme.palette,
+    )
+    .expect("price tooltip");
+    assert!(tip_a.tabular_nums);
+    assert_eq!(
+        tip_a.text.as_str(),
+        "最新成交价：68,888.88\n24小时价差：+1,888.88\n24小时涨跌幅：+2.82%"
+    );
+    assert_eq!(tip_a.spans.len(), 3);
+    assert_eq!(&tip_a.text[tip_a.spans[0].start..tip_a.spans[0].end], "68,888.88");
+    assert_eq!(tip_a.spans[0].color, Some(theme.palette.market_up));
+    assert_eq!(&tip_a.text[tip_a.spans[1].start..tip_a.spans[1].end], "+1,888.88");
+    assert_eq!(tip_a.spans[1].color, Some(theme.palette.market_up));
+    assert_eq!(&tip_a.text[tip_a.spans[2].start..tip_a.spans[2].end], "+2.82%");
+    assert_eq!(tip_a.spans[2].color, Some(theme.palette.market_up));
+
+    assert_eq!(
+        build_item_tooltip(TickerSlot::High, &state, &btc_meta_zh, &btc_labels_zh, theme.palette)
+            .unwrap()
+            .text
+            .as_str(),
+        "24小时最高价：69,120.50"
+    );
+    assert_eq!(
+        build_item_tooltip(TickerSlot::Low, &state, &btc_meta_zh, &btc_labels_zh, theme.palette)
+            .unwrap()
+            .text
+            .as_str(),
+        "24小时最低价：66,400.00"
+    );
+    assert_eq!(
+        build_item_tooltip(
+            TickerSlot::BaseVolume,
+            &state,
+            &btc_meta_zh,
+            &btc_labels_zh,
+            theme.palette
+        )
+        .unwrap()
+        .text
+        .as_str(),
+        "24小时成交量（BTC）：12,345.678"
+    );
+    assert_eq!(
+        build_item_tooltip(
+            TickerSlot::QuoteVolume,
+            &state,
+            &btc_meta_zh,
+            &btc_labels_zh,
+            theme.palette
+        )
+        .unwrap()
+        .text
+        .as_str(),
+        "24小时成交量（USDT）：845,231,900.12"
+    );
+
+    let okx_meta_zh = TickerMeta::from_listing(&okx_swap, &zh);
+    let okx_labels_zh = TickerLabels::resolve(&okx_meta_zh, &zh);
+    assert_eq!(
+        build_item_tooltip(
+            TickerSlot::BaseVolume,
+            &state,
+            &okx_meta_zh,
+            &okx_labels_zh,
+            theme.palette
+        )
+        .unwrap()
+        .text
+        .as_str(),
+        "24小时成交量（合约）：12,345.678"
+    );
+
+    let us_meta_zh = TickerMeta::from_listing(&us_stock, &zh);
+    let us_labels_zh = TickerLabels::resolve(&us_meta_zh, &zh);
+    let mut us_state = TickerState::default();
+    us_state.apply_ticker(make_test_ticker(
+        us_stock.key.clone(),
+        "135.00",
+        "136.00",
+        Some("137.20"),
+        Some("133.50"),
+        "45678900",
+        Some("6123456789.50"),
+        None,
+    ));
+    us_state.apply_ticker(make_test_ticker(
+        us_stock.key.clone(),
+        "135.00",
+        "134.00",
+        Some("137.20"),
+        Some("133.50"),
+        "45678900",
+        Some("6123456789.50"),
+        None,
+    ));
+    let us_tip_a = build_item_tooltip(
+        TickerSlot::Price,
+        &us_state,
+        &us_meta_zh,
+        &us_labels_zh,
+        theme.palette,
+    )
+    .unwrap();
+    assert_eq!(
+        us_tip_a.text.as_str(),
+        "最新成交价：134.00\n当日价差：-1.00\n当日涨跌幅：-0.74%"
+    );
+    assert_eq!(us_tip_a.spans[0].color, Some(theme.palette.market_down));
+    assert_eq!(us_tip_a.spans[1].color, Some(theme.palette.market_down));
+    assert_eq!(us_tip_a.spans[2].color, Some(theme.palette.market_down));
+    assert_eq!(
+        build_item_tooltip(TickerSlot::High, &us_state, &us_meta_zh, &us_labels_zh, theme.palette)
+            .unwrap()
+            .text
+            .as_str(),
+        "当日最高价：137.20"
+    );
+    assert_eq!(
+        build_item_tooltip(
+            TickerSlot::BaseVolume,
+            &us_state,
+            &us_meta_zh,
+            &us_labels_zh,
+            theme.palette
+        )
+        .unwrap()
+        .text
+        .as_str(),
+        "当日成交量（NVDA）：45,678,900"
+    );
+    assert_eq!(
+        build_item_tooltip(
+            TickerSlot::QuoteVolume,
+            &us_state,
+            &us_meta_zh,
+            &us_labels_zh,
+            theme.palette
+        )
+        .unwrap()
+        .text
+        .as_str(),
+        "当日成交量（USD）：6,123,456,789.5"
+    );
+
+    let us_meta_en = TickerMeta::from_listing(&us_stock, &en);
+    let us_labels_en = TickerLabels::resolve(&us_meta_en, &en);
+    assert_eq!(
+        build_item_tooltip(
+            TickerSlot::Price,
+            &us_state,
+            &us_meta_en,
+            &us_labels_en,
+            theme.palette
+        )
+        .unwrap()
+        .text
+        .as_str(),
+        "Last price: 134.00\nChange: -1.00\nChange %: -0.74%"
+    );
+
+    let empty_unit_meta = TickerMeta {
+        is_us_session: false,
+        price_decimals: 2,
+        base_unit: SmolStr::new_static(""),
+        quote_unit: SmolStr::new_static(""),
+    };
+    let empty_labels = TickerLabels::resolve(&empty_unit_meta, &zh);
+    assert_eq!(empty_labels.base_volume_prefix.as_str(), "24小时成交量：");
+    assert_eq!(empty_labels.quote_volume_prefix.as_str(), "24小时成交量：");
+
+    let missing_fields_ticker = make_test_ticker(
+        btc_spot.key.clone(),
+        "100",
+        "100",
+        None,
+        None,
+        "50",
+        None,
+        None,
+    );
+    let mut partial = TickerState::default();
+    partial.apply_ticker(missing_fields_ticker);
+    assert!(
+        build_item_tooltip(TickerSlot::High, &partial, &btc_meta_zh, &btc_labels_zh, theme.palette)
+            .is_none()
+    );
+    assert!(
+        build_item_tooltip(TickerSlot::Low, &partial, &btc_meta_zh, &btc_labels_zh, theme.palette)
+            .is_none()
+    );
+    assert!(
+        build_item_tooltip(
+            TickerSlot::QuoteVolume,
+            &partial,
+            &btc_meta_zh,
+            &btc_labels_zh,
+            theme.palette
+        )
+        .is_none()
+    );
+}
+
+#[test]
+fn toolbar_ticker_capability_vs_candle_fusion_matrix() {
+    let full_caps = CapabilitySet::EMPTY
+        .with(CapabilityId::Candlesticks)
+        .with(CapabilityId::Tickers);
+    let candle_only = CapabilitySet::EMPTY.with(CapabilityId::Candlesticks);
+
+    assert!(supports_toolbar_ticker(full_caps));
+    assert!(!supports_toolbar_ticker(candle_only));
+    assert!(is_us_session_route(&VenueRoute::new_static(
+        VenueId::Longbridge,
+        LONGBRIDGE_US
+    )));
+    assert!(!is_us_session_route(&VenueRoute::new_static(
+        VenueId::Binance,
+        BINANCE_SPOT
+    )));
+
+    for venue in [
+        VenueId::Binance,
+        VenueId::Okx,
+        VenueId::Hyperliquid,
+        VenueId::Longbridge,
+    ] {
+        for adj in [Adjustment::None, Adjustment::Forward] {
+            assert!(supports_toolbar_ticker(full_caps));
+            let expected_fusion =
+                matches!(venue, VenueId::Binance | VenueId::Okx) && matches!(adj, Adjustment::None);
+            assert_eq!(
+                supports_live_ticker_fusion(venue, full_caps, adj),
+                expected_fusion
+            );
+        }
+    }
 }

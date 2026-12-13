@@ -398,6 +398,7 @@ pub struct LayoutGeometry {
     pub border: LogicalEdges,
     pub physical_rect: [f32; 4],
     pub device_rect: [i32; 4],
+    pub overflow_hidden: bool,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -424,7 +425,7 @@ pub struct RareData {
     pub a11y_selected: Option<bool>,
     pub a11y_modal: bool,
     pub a11y_numeric: Option<(f64, f64, f64)>,
-    pub tooltip: Option<SmolStr>,
+    pub tooltip: Option<crate::tooltip::TooltipSource>,
 }
 
 #[derive(Default)]

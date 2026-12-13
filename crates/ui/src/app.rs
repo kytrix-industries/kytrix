@@ -37,11 +37,12 @@ use crate::{
     text::{
         atlas::GlyphAtlas,
         edit::TextEditor,
-        shaper::{ShapedParagraph, TextContent, TextShaper, TextStore, TextStyle},
+        shaper::{ShapedParagraph, TextContent, TextShaper, TextSpan, TextStore, TextStyle},
     },
     tooltip::{
-        TooltipController, TooltipStyle, dismiss_tooltip, sync_tooltip_after_hover,
-        sync_tooltip_text_change, tick_tooltip,
+        TooltipContent, TooltipController, TooltipSource, TooltipStyle, dismiss_tooltip,
+        refresh_active_tooltip, resolve_tooltip_content, sync_tooltip_after_hover,
+        sync_tooltip_source_change, sync_tooltip_style_change, tick_tooltip,
     },
     tree::{
         ChartNodeId, DirtyFlags, DomTree, FocusPolicy, HitboxList, ImageNodeId, LayoutGeometry,
@@ -533,25 +534,73 @@ impl Window {
         }
     }
     pub fn set_tooltip(&mut self, node: NodeId, text: Option<SmolStr>) {
-        let normalized = text.filter(|t| !t.is_empty());
+        let content = text.filter(|t| !t.is_empty()).map(TooltipContent::plain);
+        self.set_tooltip_content(node, content);
+    }
+    pub fn set_tooltip_content(&mut self, node: NodeId, content: Option<TooltipContent>) {
+        let normalized = content.filter(|c| !c.is_empty());
         if let Ok(r) = self.tree.rare_mut(node) {
-            if r.tooltip == normalized {
+            let unchanged = match (&r.tooltip, &normalized) {
+                (None, None) => true,
+                (Some(TooltipSource::Static(prev)), Some(next)) => prev == next,
+                _ => false,
+            };
+            if unchanged {
                 return;
             }
-            r.tooltip = normalized.clone();
+            r.tooltip = normalized.map(TooltipSource::Static);
         } else {
             return;
         }
-        sync_tooltip_text_change(self, node, normalized.as_ref());
+        sync_tooltip_source_change(self, node);
+    }
+    pub fn set_dynamic_tooltip(
+        &mut self,
+        node: NodeId,
+        builder: impl Fn() -> Option<TooltipContent> + 'static,
+    ) {
+        if let Ok(r) = self.tree.rare_mut(node) {
+            r.tooltip = Some(TooltipSource::Dynamic(Rc::new(builder)));
+        } else {
+            return;
+        }
+        sync_tooltip_source_change(self, node);
+    }
+    pub fn clear_tooltip(&mut self, node: NodeId) {
+        if let Ok(r) = self.tree.rare_mut(node) {
+            if r.tooltip.is_none() {
+                return;
+            }
+            r.tooltip = None;
+        } else {
+            return;
+        }
+        sync_tooltip_source_change(self, node);
+    }
+    pub fn refresh_active_tooltip(&mut self) {
+        refresh_active_tooltip(self);
     }
     pub fn tooltip(&self, node: NodeId) -> Option<&str> {
-        self.tree.rare(node).and_then(|r| r.tooltip.as_deref())
+        self.tree
+            .rare(node)
+            .and_then(|r| r.tooltip.as_ref())
+            .and_then(TooltipSource::static_text)
+    }
+    pub fn resolve_tooltip(&self, node: NodeId) -> Option<TooltipContent> {
+        resolve_tooltip_content(self, node)
     }
     pub fn set_tooltip_style(&mut self, style: TooltipStyle) {
+        if self.tooltip.style() == style {
+            return;
+        }
         self.tooltip.set_style(style);
+        sync_tooltip_style_change(self);
     }
     pub fn active_tooltip(&self) -> Option<(NodeId, NodeId)> {
         self.tooltip.active()
+    }
+    pub fn active_tooltip_label(&self) -> Option<NodeId> {
+        self.tooltip.active_label()
     }
     pub fn next_timer_deadline_s(&self) -> Option<f64> {
         self.tooltip.next_deadline_s()
@@ -585,6 +634,17 @@ impl Window {
             DirtyFlags::LAYOUT | DirtyFlags::PAINT | DirtyFlags::A11Y,
         );
         self.pacer.request_redraw();
+    }
+    pub(crate) fn update_text_spans_paint_only(&mut self, node: NodeId, spans: Vec<TextSpan>) {
+        if let Some(content) = self.texts.get_mut(node) {
+            if content.spans == spans {
+                return;
+            }
+            content.spans = spans;
+            content.version = content.version.wrapping_add(1);
+            self.tree.mark_dirty(node, DirtyFlags::PAINT);
+            self.pacer.request_redraw();
+        }
     }
     pub fn set_text_color(&mut self, node: NodeId, color: Color) {
         if let Some(mut content) = self.texts.get(node).cloned() {
@@ -1853,6 +1913,7 @@ impl Window {
                     .tree
                     .layout_style(id)
                     .is_some_and(|ls| ls.taffy.display != Display::None)
+                && !self.tree.geometry(id).is_some_and(|g| g.overflow_hidden)
                 && self.tree.visual_style(id).is_none_or(|v| v.opacity > 0.0)
         })
     }
@@ -2159,6 +2220,10 @@ impl Window {
             return;
         };
         if !self.tree.is_alive(anchor) || !self.tree.is_alive(root) {
+            return;
+        }
+        if !self.is_paintable(anchor) {
+            dismiss_tooltip(self, false);
             return;
         }
         let Some(tip_geom) = self.tree.geometry(root) else {

@@ -1,12 +1,13 @@
 use smol_str::SmolStr;
 
 use crate::{
+    app::Window,
     chart::{ChartContent, ChartLayer, DiscInstance, PolylineLayer},
     color::Color,
     kit::{context::UiContext, icon::IconName},
     math::{CornerRadii, LogicalEdges, LogicalPoint, LogicalPx, px},
     style::{Clip, LayoutStyle, VisualStyle},
-    theme::{SurfaceRole, TextRole},
+    theme::{SurfaceRole, TextRole, Theme},
     tree::NodeId,
 };
 
@@ -110,7 +111,7 @@ widget_struct! {
 }
 
 impl StatusBeacon {
-    pub fn mount(&self, ctx: &mut UiContext<'_>, parent: NodeId) -> NodeId {
+    fn build_chart_content(&self, theme: &Theme) -> ChartContent {
         let half = self.diameter.0 * 0.5;
         let mut disc = DiscInstance::new(
             LogicalPoint::new(px(half), px(half)),
@@ -118,11 +119,16 @@ impl StatusBeacon {
             self.color,
         );
         if self.glow_scale > 0.0 {
-            let g = ctx.theme.palette.glow;
+            let g = theme.palette.glow;
             disc = disc.with_glow(g.beacon_width * self.glow_scale, g.beacon_alpha);
         }
         let mut content = ChartContent::default();
         content.layers.push(ChartLayer::Discs(vec![disc]));
+        content
+    }
+
+    pub fn mount(&self, ctx: &mut UiContext<'_>, parent: NodeId) -> NodeId {
+        let content = self.build_chart_content(&ctx.theme);
         ctx.mount_chart(
             parent,
             content,
@@ -130,6 +136,13 @@ impl StatusBeacon {
                 .size(self.diameter, self.diameter)
                 .flex_shrink(0.0),
         )
+    }
+
+    pub fn update_node(&self, window: &mut Window, theme: &Theme, node: NodeId) {
+        if !window.is_alive(node) {
+            return;
+        }
+        window.set_chart(node, self.build_chart_content(theme));
     }
 }
 

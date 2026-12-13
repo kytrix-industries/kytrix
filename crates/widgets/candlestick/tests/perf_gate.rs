@@ -10,6 +10,10 @@ use candlestick::{
     indicators::IndicatorEngine,
     scene::{SceneScratch, build_chart_panes_scene},
     store::MAX_CANDLES,
+    toolbar::{
+        TickerLabels, TickerMeta, TickerSlot, TickerState, build_item_tooltip,
+        format_full_decimal_grouped,
+    },
     viewport::{ChartViewport, DEFAULT_RIGHT_OFFSET, DirtyPanes, PaneYManual},
     widget::{base_chart_builds_total, pane_chart_builds_total},
 };
@@ -168,6 +172,7 @@ struct PerfMarketHub {
     inner: FakeMarketHub,
     candles: Vec<Candle>,
     producer: Mutex<Option<StreamProducer<Candle>>>,
+    ticker_producer: Mutex<Option<StreamProducer<Ticker>>>,
 }
 
 impl PerfMarketHub {
@@ -175,7 +180,9 @@ impl PerfMarketHub {
         let inner = FakeMarketHub::new();
         let route = VenueRoute::new_static(VenueId::Binance, BINANCE_SPOT);
         let listing = ListingKey::new(route.clone(), "BTCUSDT");
-        let caps = CapabilitySet::EMPTY.with(CapabilityId::Candlesticks);
+        let caps = CapabilitySet::EMPTY
+            .with(CapabilityId::Candlesticks)
+            .with(CapabilityId::Tickers);
         let scope = ScopeDescriptor {
             route: route.clone(),
             capabilities: caps,
@@ -217,12 +224,19 @@ impl PerfMarketHub {
             inner,
             candles,
             producer: Mutex::new(None),
+            ticker_producer: Mutex::new(None),
         }
     }
 
     fn push_live(&self, candle: Candle) {
         if let Some(prod) = self.producer.lock().unwrap().as_ref() {
             let _ = prod.try_push(candle);
+        }
+    }
+
+    fn push_ticker(&self, ticker: Ticker) {
+        if let Some(prod) = self.ticker_producer.lock().unwrap().as_ref() {
+            let _ = prod.try_push(ticker);
         }
     }
 }
@@ -301,9 +315,11 @@ impl MarketDataSource for PerfMarketHub {
     }
     fn subscribe_ticker(
         &self,
-        l: ListingKey,
+        _l: ListingKey,
     ) -> BoxFuture<'_, Result<DataStream<Ticker>, MarketError>> {
-        self.inner.subscribe_ticker(l)
+        let (prod, stream) = data_stream_channel(64);
+        *self.ticker_producer.lock().unwrap() = Some(prod);
+        Box::pin(async move { Ok(stream) })
     }
     fn open_interest(
         &self,
@@ -748,7 +764,7 @@ fn perf_gate_suite() {
 
     let resize_nodes_before = harness.dom_nodes().len();
     let mut resize_churn = 0u64;
-    for next_w in [1040.0f32, 820.0, 640.0, 960.0, 1280.0] {
+    for next_w in [1040.0f32, 820.0, 640.0, 420.0, 260.0, 960.0, 1280.0] {
         harness.resize(next_w, 800.0);
         harness.pump_frames(2, 16.6);
         resize_churn =
@@ -759,6 +775,106 @@ fn perf_gate_suite() {
         actual: resize_churn,
         limit: 0,
         passed: resize_churn == 0,
+    });
+
+    let ticker_listing = ListingKey::new(
+        VenueRoute::new_static(VenueId::Binance, BINANCE_SPOT),
+        "BTCUSDT",
+    );
+    let mut ticker_state_bench = TickerState::default();
+    let ticker_meta = TickerMeta {
+        is_us_session: false,
+        price_decimals: 2,
+        base_unit: SmolStr::new_static("BTC"),
+        quote_unit: SmolStr::new_static("USDT"),
+    };
+    let ticker_labels = TickerLabels {
+        last_price_prefix: SmolStr::new_static("Last price: "),
+        change_prefix: SmolStr::new_static("24h change: "),
+        change_percent_prefix: SmolStr::new_static("24h change %: "),
+        high_prefix: SmolStr::new_static("24h high: "),
+        low_prefix: SmolStr::new_static("24h low: "),
+        base_volume_prefix: SmolStr::new_static("24h volume (BTC): "),
+        quote_volume_prefix: SmolStr::new_static("24h volume (USDT): "),
+    };
+    let mut bench_seq = 0i64;
+    let ticker_format_us = measure_median_us(20, 101, || {
+        bench_seq += 1;
+        let t = Ticker {
+            listing: ticker_listing.clone(),
+            timestamp: UnixMillis::new(last_ts + bench_seq).unwrap(),
+            monotonic_id: Some(bench_seq),
+            open: dec(60_000.0),
+            high: Some(dec(62_500.0)),
+            low: Some(dec(59_100.0)),
+            last: dec(60_100.0 + (bench_seq as f64) * 0.25),
+            volume: dec(12_345.678),
+            quote_volume: Some(dec(742_000_000.12)),
+            mark_price: None,
+            index_price: None,
+        };
+        black_box(ticker_state_bench.apply_ticker(t));
+        black_box(format_full_decimal_grouped(dec(742_000_000.123456), 8));
+        black_box(build_item_tooltip(
+            TickerSlot::Price,
+            &ticker_state_bench,
+            &ticker_meta,
+            &ticker_labels,
+            theme.palette,
+        ));
+    });
+    metrics.push(Metric {
+        name: "candlestick_ticker_state_and_tooltip_format_us",
+        median_us: ticker_format_us,
+        max_us_redline: 50.0,
+    });
+
+    hub.push_ticker(Ticker {
+        listing: ticker_listing.clone(),
+        timestamp: UnixMillis::new(last_ts + 500).unwrap(),
+        monotonic_id: Some(1),
+        open: dec(60_000.0),
+        high: Some(dec(62_500.0)),
+        low: Some(dec(59_100.0)),
+        last: dec(60_200.0),
+        volume: dec(12_345.678),
+        quote_volume: Some(dec(742_000_000.12)),
+        mark_price: None,
+        index_price: None,
+    });
+    harness.pump_frames(3, 16.6);
+    let nodes_before_ticker_tick = harness.dom_nodes().len();
+    let mut ticker_tick_churn = 0u64;
+    let mut t_seq = 1i64;
+    let live_ticker_us = measure_median_us(3, 21, || {
+        t_seq += 1;
+        hub.push_ticker(Ticker {
+            listing: ticker_listing.clone(),
+            timestamp: UnixMillis::new(last_ts + 500 + t_seq * 10).unwrap(),
+            monotonic_id: Some(t_seq),
+            open: dec(60_000.0),
+            high: Some(dec(62_500.0)),
+            low: Some(dec(59_100.0)),
+            last: dec(60_200.0 + (t_seq as f64) * 0.5),
+            volume: dec(12_345.678),
+            quote_volume: Some(dec(742_000_000.12)),
+            mark_price: None,
+            index_price: None,
+        });
+        harness.pump_frame(16.6);
+        let cur = harness.dom_nodes().len();
+        ticker_tick_churn = ticker_tick_churn.max(cur.abs_diff(nodes_before_ticker_tick) as u64);
+    });
+    invariants.push(Invariant {
+        name: "candlestick_live_ticker_zero_node_churn",
+        actual: ticker_tick_churn,
+        limit: 0,
+        passed: ticker_tick_churn == 0,
+    });
+    metrics.push(Metric {
+        name: "candlestick_live_ticker_toolbar_frame_us",
+        median_us: live_ticker_us,
+        max_us_redline: 10_000.0,
     });
 
     let json = format_json(backend_name, &invariants, &metrics);

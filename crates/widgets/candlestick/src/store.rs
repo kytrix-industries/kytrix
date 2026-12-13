@@ -1,6 +1,6 @@
 use ahash::AHashSet;
 use data_core::Decimal;
-use market_model::{Adjustment, Candle, TimeFrame};
+use market_model::{Adjustment, Candle, Ticker, TimeFrame};
 use rust_decimal::prelude::ToPrimitive as _;
 
 use crate::{simd_kernels, viewport::PaneYManual};
@@ -24,6 +24,7 @@ pub struct CandlestickWarm {
     pub adjustment: Adjustment,
     pub price_decimals: usize,
     pub quantity_decimals: usize,
+    pub last_ticker: Option<Ticker>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]

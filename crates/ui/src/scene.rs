@@ -677,6 +677,7 @@ impl Painter<'_> {
         let (clip, geom, vis, kind, child_cnt, ptr_ev, enabled, cursor) = {
             let c = self.w.tree().slot(node).expect("live node");
             if c.layout_style.taffy.display == taffy::style::Display::None
+                || c.geometry.overflow_hidden
                 || !c.inherited_style.visible
                 || c.visual_style.opacity.clamp(0.0, 1.0) <= 0.0
             {

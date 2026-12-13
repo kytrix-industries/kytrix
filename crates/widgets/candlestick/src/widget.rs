@@ -11,7 +11,8 @@ use std::{
 use data_core::{LocalizedError as _, StreamCloseReason, StreamEvent, StreamState, UnixMillis};
 use market_model::{
     Adjustment, Candle, CandleQuery, CapabilityId, CapabilitySet, CatalogReader,
-    InstrumentSelection, MarketDataSource, MarketError, TimeFrame, VenueId, venues_supporting,
+    InstrumentSelection, ListingInfo, MarketDataSource, MarketError, Ticker, TimeFrame, VenueId,
+    venues_supporting,
 };
 use rust_decimal::prelude::ToPrimitive as _;
 use smol_str::{SmolStr, format_smolstr};
@@ -23,7 +24,7 @@ use ui::{
     event::PointerButton,
     finance::metric::FeedStatus,
     interaction::{EventPhase, PopupAlign, PopupSide, Propagation, RoutedEvent},
-    kit::{context::UiContext, icon::IconName, surface::StatusBeacon},
+    kit::{context::UiContext, icon::IconName},
     math::{LogicalEdges, LogicalPoint, px},
     style::{Cursor, LayoutStyle, VisualStyle},
     text::shaper::TextWrap,
@@ -49,6 +50,7 @@ use crate::{
         TIME_ZONE_PRESETS, format_close_countdown, format_timezone_button_label,
         format_timezone_preset_label, now_unix_ms, resolve_utc_offset, timeframe_millis,
     },
+    toolbar::{TopToolbarDom, accept_monotonic, supports_toolbar_ticker},
     viewport::{
         ChartViewport, DirtyPanes, PANE_GAP_PX, PaneLayout, YTransform, effective_min_heights,
         resize_adjacent_pane_weights,
@@ -110,7 +112,10 @@ enum FeedEvent {
     Reconnecting { attempt: u32 },
     InitialHistory(Vec<Candle>),
     LiveCandle(Box<Candle>),
-    LiveTicker { price: f64, timestamp_ms: i64 },
+    LiveTicker {
+        ticker: Box<Ticker>,
+        from_stream: bool,
+    },
     TickerEnded,
     StreamClosed(StreamCloseReason),
     Failed(MarketError),
@@ -209,7 +214,6 @@ enum DragState {
 pub struct CandlestickWidget {
     body_root: NodeId,
     top_toolbar: NodeId,
-    top_left: NodeId,
     top_right: NodeId,
     top_divider: NodeId,
     panes_stack: NodeId,
@@ -224,6 +228,7 @@ pub struct CandlestickWidget {
 
     goto_btn: Option<IconButtonNodes>,
     latest_btn: Option<IconButtonNodes>,
+    top_toolbar_dom: TopToolbarDom,
 
     overlay: PersistentChartOverlay,
     goto_popover: Option<GoToPopoverHandle>,
@@ -244,6 +249,8 @@ pub struct CandlestickWidget {
     last_host_catalog_generation: u64,
     last_reader_catalog_generation: u64,
     active_selection: Option<InstrumentSelection>,
+    active_listing_info: Option<ListingInfo>,
+    supports_candle_fusion: bool,
     price_decimals: usize,
     quantity_decimals: usize,
     supported_timeframes: Vec<TimeFrame>,
@@ -303,6 +310,26 @@ impl CandlestickWidget {
 
     pub fn viewport(&self) -> ChartViewport {
         self.viewport
+    }
+
+    pub fn ticker_tooltip_builds(&self) -> u64 {
+        self.top_toolbar_dom.tooltip_builds_total()
+    }
+
+    pub fn ticker_item_nodes(&self) -> [NodeId; 5] {
+        self.top_toolbar_dom.ticker_item_nodes()
+    }
+
+    pub fn ticker_strip_node(&self) -> NodeId {
+        self.top_toolbar_dom.ticker_strip_node()
+    }
+
+    pub fn status_holder_node(&self) -> NodeId {
+        self.top_toolbar_dom.status_holder_node()
+    }
+
+    pub fn top_toolbar_node(&self) -> NodeId {
+        self.top_toolbar
     }
 }
 
@@ -370,6 +397,7 @@ impl InstrumentTabWidget for CandlestickWidget {
             LayoutStyle::default()
                 .row()
                 .width_percent(1.0)
+                .min_width(px(0.0))
                 .height(px(TOP_TOOLBAR_HEIGHT))
                 .flex_shrink(0.0)
                 .padding(LogicalEdges::xy(px(8.0), px(0.0)))
@@ -382,9 +410,13 @@ impl InstrumentTabWidget for CandlestickWidget {
             top_toolbar,
             LayoutStyle::default()
                 .row()
-                .align_center()
-                .gap(px(6.0), px(0.0))
+                .flex_grow(1.0)
+                .flex_shrink(1.0)
+                .flex_basis(px(0.0))
                 .min_width(px(0.0))
+                .height_percent(1.0)
+                .align_center()
+                .gap(px(8.0), px(0.0))
                 .overflow_hidden(),
             VisualStyle::default(),
         );
@@ -397,6 +429,7 @@ impl InstrumentTabWidget for CandlestickWidget {
                 .gap(px(6.0), px(0.0)),
             VisualStyle::default(),
         );
+        let top_toolbar_dom = TopToolbarDom::mount(&mut ctx.ui, top_left);
 
         let top_divider = ctx.ui.mount_box(
             body_root,
@@ -582,7 +615,6 @@ impl InstrumentTabWidget for CandlestickWidget {
         Self {
             body_root,
             top_toolbar,
-            top_left,
             top_right,
             top_divider,
             panes_stack,
@@ -596,6 +628,7 @@ impl InstrumentTabWidget for CandlestickWidget {
             bottom_right,
             goto_btn: None,
             latest_btn: None,
+            top_toolbar_dom,
             overlay,
             goto_popover: None,
             indicator_modal: None,
@@ -612,6 +645,8 @@ impl InstrumentTabWidget for CandlestickWidget {
             last_host_catalog_generation: ctx.host.catalog.generation(),
             last_reader_catalog_generation: current_reader_generation(ctx),
             active_selection: None,
+            active_listing_info: None,
+            supports_candle_fusion: false,
             price_decimals: 2,
             quantity_decimals: 2,
             supported_timeframes: vec![TimeFrame::Minute1],
@@ -698,6 +733,9 @@ impl InstrumentTabWidget for CandlestickWidget {
         self.last_error = None;
         self.stream_closed_reason = None;
         self.active_selection = tab.selection.clone();
+        self.active_listing_info = None;
+        self.supports_candle_fusion = false;
+        self.top_toolbar_dom.clear_ticker(ctx.ui.window);
         self.last_host_catalog_generation = ctx.host.catalog.generation();
         self.last_reader_catalog_generation = current_reader_generation(ctx);
 
@@ -705,24 +743,29 @@ impl InstrumentTabWidget for CandlestickWidget {
         tab.has_content = true;
         tab.status = WidgetStatusState::Ready;
 
-        let warm_restored = if let Some(warm) = tab.warm.take()
-            && warm.timeframe == tab.config.timeframe
-            && warm.adjustment == tab.config.adjustment
-        {
-            self.viewport = ChartViewport {
-                step_px: warm.step_px.clamp(MIN_STEP_PX, crate::store::MAX_STEP_PX),
-                right_offset: warm.right_offset,
-                x_custom_zoom: warm.x_custom_zoom,
-                y_manual: warm.y_manual,
-            };
-            self.price_decimals = warm.price_decimals;
-            self.quantity_decimals = warm.quantity_decimals;
-            if !warm.candles.is_empty() {
-                self.store.seed_points(warm.candles);
-                self.viewport.clamp(self.store.len(), self.last_plot_w);
-                self.has_candles.set(true);
-                true
+        let warm_restored = if let Some(warm) = tab.warm.take() {
+            if let Some(ticker) = warm.last_ticker {
+                self.top_toolbar_dom.restore_warm_ticker(ticker);
+            }
+            if warm.timeframe == tab.config.timeframe && warm.adjustment == tab.config.adjustment {
+                self.viewport = ChartViewport {
+                    step_px: warm.step_px.clamp(MIN_STEP_PX, crate::store::MAX_STEP_PX),
+                    right_offset: warm.right_offset,
+                    x_custom_zoom: warm.x_custom_zoom,
+                    y_manual: warm.y_manual,
+                };
+                self.price_decimals = warm.price_decimals;
+                self.quantity_decimals = warm.quantity_decimals;
+                if !warm.candles.is_empty() {
+                    self.store.seed_points(warm.candles);
+                    self.viewport.clamp(self.store.len(), self.last_plot_w);
+                    self.has_candles.set(true);
+                    true
+                } else {
+                    false
+                }
             } else {
+                self.viewport = ChartViewport::default();
                 false
             }
         } else {
@@ -752,6 +795,7 @@ impl InstrumentTabWidget for CandlestickWidget {
                 adjustment: tab.config.adjustment,
                 price_decimals: self.price_decimals,
                 quantity_decimals: self.quantity_decimals,
+                last_ticker: self.top_toolbar_dom.last_ticker_cloned(),
             });
         }
     }
@@ -770,6 +814,7 @@ impl InstrumentTabWidget for CandlestickWidget {
         let mut force_legend = false;
         let mut needs_crosshair_only = false;
         let mut needs_status_dot = false;
+        let mut needs_ticker_sync = false;
 
         let host_gen = ctx.host.catalog.generation();
         let reader_gen = current_reader_generation(ctx);
@@ -1500,23 +1545,35 @@ impl InstrumentTabWidget for CandlestickWidget {
                     }
                 }
                 FeedEvent::LiveTicker {
-                    price,
-                    timestamp_ms,
+                    ticker,
+                    from_stream,
                 } => {
-                    self.last_ticker_received_at = Some(Instant::now());
-                    let tf_ms = timeframe_millis(active_tab.config.timeframe);
-                    if self
-                        .store
-                        .apply_live_ticker_price(price, timestamp_ms, tf_ms)
-                        .is_some()
+                    let fusion_price = ticker.last.to_f64();
+                    let timestamp_ms = ticker.timestamp.as_i64();
+                    if self.top_toolbar_dom.apply_ticker(*ticker) {
+                        needs_ticker_sync = true;
+                    }
+                    if from_stream
+                        && self.supports_candle_fusion
+                        && let Some(price) = fusion_price
+                        && price.is_finite()
+                        && price > 0.0
                     {
-                        self.indicators.update_tail(
-                            &self.store,
-                            &active_tab.config.indicator,
-                            false,
-                        );
-                        dirty_panes = DirtyPanes::ALL;
-                        force_legend = true;
+                        self.last_ticker_received_at = Some(Instant::now());
+                        let tf_ms = timeframe_millis(active_tab.config.timeframe);
+                        if self
+                            .store
+                            .apply_live_ticker_price(price, timestamp_ms, tf_ms)
+                            .is_some()
+                        {
+                            self.indicators.update_tail(
+                                &self.store,
+                                &active_tab.config.indicator,
+                                false,
+                            );
+                            dirty_panes = DirtyPanes::ALL;
+                            force_legend = true;
+                        }
                     }
                 }
                 FeedEvent::TickerEnded => {
@@ -1607,8 +1664,18 @@ impl InstrumentTabWidget for CandlestickWidget {
 
             if needs_top_toolbar {
                 self.rebuild_top_toolbar(active_tab, ctx);
-            } else if needs_status_dot {
-                self.rebuild_status_dot(ctx);
+            } else {
+                if needs_status_dot {
+                    self.top_toolbar_dom.sync_status(
+                        ctx.ui.window,
+                        &ctx.ui.theme,
+                        self.feed_status,
+                    );
+                }
+                if needs_ticker_sync {
+                    self.top_toolbar_dom
+                        .sync_ticker(ctx.ui.window, &ctx.ui.theme);
+                }
             }
             if needs_bottom_toolbar {
                 self.rebuild_bottom_toolbar(active_tab, ctx);
@@ -1670,6 +1737,13 @@ impl InstrumentTabWidget for CandlestickWidget {
         ctx.ui.set_visual_style(self.bottom_toolbar, flat);
         self.overlay
             .apply_theme_and_locale(&mut ctx.ui, &ctx.host.language);
+        self.top_toolbar_dom.apply_theme_and_locale(
+            ctx.ui.window,
+            &ctx.ui.theme,
+            &ctx.host.language,
+            self.active_listing_info.as_ref(),
+            self.feed_status,
+        );
 
         self.sync_surface_status(active_tab, ctx);
         ctx.surface
@@ -1881,7 +1955,7 @@ impl CandlestickWidget {
     }
 
     fn clear_toolbar_children(&mut self, ctx: &mut WidgetContext<'_>) {
-        ctx.ui.clear_children(self.top_left);
+        self.top_toolbar_dom.set_surface_visible(ctx.ui.window, false);
         ctx.ui.clear_children(self.top_right);
         ctx.ui.clear_children(self.bottom_left);
         ctx.ui.clear_children(self.bottom_right);
@@ -1966,6 +2040,9 @@ impl CandlestickWidget {
             } else {
                 WaitingReason::MarketNotLoaded
             };
+            self.active_listing_info = None;
+            self.supports_candle_fusion = false;
+            self.top_toolbar_dom.clear_ticker(ctx.ui.window);
             self.waiting_reason = Some(reason);
             self.last_error = None;
             self.stream_closed_reason = None;
@@ -1995,8 +2072,11 @@ impl CandlestickWidget {
             return;
         };
 
+        self.active_listing_info = Some(info.clone());
         self.price_decimals = (info.price_decimals() as usize).min(8);
         self.quantity_decimals = (info.qty_decimals() as usize).min(8);
+        self.top_toolbar_dom
+            .configure_listing(info, &ctx.host.language, &ctx.ui.theme);
 
         let mut tfs = catalog.supported_timeframes(&route).unwrap_or_default();
         if tfs.is_empty() {
@@ -2030,20 +2110,24 @@ impl CandlestickWidget {
             self.clear_chart_surface(ctx, true);
         }
 
-        self.rebuild_top_toolbar(tab, ctx);
-        self.rebuild_bottom_toolbar(tab, ctx);
-        self.rebuild_status_overlay(ctx);
-        let supports_ticker = supports_live_ticker_fusion(
+        let supports_toolbar = supports_toolbar_ticker(info.capabilities);
+        self.supports_candle_fusion = supports_live_ticker_fusion(
             selection.listing.route.venue,
             info.capabilities,
             tab.config.adjustment,
         );
+        if !supports_toolbar {
+            self.top_toolbar_dom.clear_ticker(ctx.ui.window);
+        }
+        self.rebuild_top_toolbar(tab, ctx);
+        self.rebuild_bottom_toolbar(tab, ctx);
+        self.rebuild_status_overlay(ctx);
         self.start_live_feed(
             source,
             selection,
             tab.config.timeframe,
             tab.config.adjustment,
-            supports_ticker,
+            supports_toolbar,
         );
     }
 
@@ -2061,6 +2145,9 @@ impl CandlestickWidget {
         self.history_exhausted = false;
         self.oldest_requested_before = None;
         self.pending_anchor_target = None;
+        self.active_listing_info = None;
+        self.supports_candle_fusion = false;
+        self.top_toolbar_dom.clear_ticker(ctx.ui.window);
         self.waiting_reason = Some(WaitingReason::RouteNotLoaded);
         self.last_error = None;
         self.stream_closed_reason = None;
@@ -2160,11 +2247,28 @@ impl CandlestickWidget {
                     let sub_res = tokio::select! {
                         biased;
                         () = cancel.cancelled() => return,
-                        res = ticker_source.subscribe_ticker(ticker_listing) => res,
+                        res = ticker_source.subscribe_ticker(ticker_listing.clone()) => res,
                     };
+                    let mut fetch_fut = ticker_source.ticker(ticker_listing);
+                    let mut fetch_pending = true;
+                    let mut received_ws_ticker = false;
+                    let mut highest_monotonic: Option<i64> = None;
+
                     let Ok(mut ticker_stream) = sub_res else {
+                        let fetch_res = tokio::select! {
+                            biased;
+                            () = cancel.cancelled() => return,
+                            res = fetch_fut => res,
+                        };
+                        if let Ok(ticker) = fetch_res {
+                            let _ = ticker_sender.try_send_event(FeedEvent::LiveTicker {
+                                ticker: Box::new(ticker),
+                                from_stream: false,
+                            });
+                        }
                         return;
                     };
+
                     loop {
                         tokio::select! {
                             biased;
@@ -2172,14 +2276,16 @@ impl CandlestickWidget {
                             item = ticker_stream.recv() => {
                                 match item {
                                     Some(StreamEvent::Item(ticker)) => {
-                                        if let Some(price) = ticker.last.to_f64()
-                                            && price.is_finite()
-                                            && price > 0.0
-                                        {
+                                        received_ws_ticker = true;
+                                        fetch_pending = false;
+                                        if accept_monotonic(
+                                            &mut highest_monotonic,
+                                            ticker.monotonic_id,
+                                        ) {
                                             let _ = ticker_sender.try_send_event(
                                                 FeedEvent::LiveTicker {
-                                                    price,
-                                                    timestamp_ms: ticker.timestamp.as_i64(),
+                                                    ticker: Box::new(ticker),
+                                                    from_stream: true,
                                                 },
                                             );
                                         }
@@ -2189,6 +2295,21 @@ impl CandlestickWidget {
                                         break;
                                     }
                                     Some(_) => {}
+                                }
+                            }
+                            fetch_res = &mut fetch_fut, if fetch_pending => {
+                                fetch_pending = false;
+                                if let Ok(ticker) = fetch_res
+                                    && !received_ws_ticker
+                                    && accept_monotonic(
+                                        &mut highest_monotonic,
+                                        ticker.monotonic_id,
+                                    )
+                                {
+                                    let _ = ticker_sender.try_send_event(FeedEvent::LiveTicker {
+                                        ticker: Box::new(ticker),
+                                        from_stream: false,
+                                    });
                                 }
                             }
                         }
@@ -2405,43 +2526,8 @@ impl CandlestickWidget {
         tab: &TabSlot<CandlestickTabConfig, CandlestickWarm>,
         ctx: &mut WidgetContext<'_>,
     ) {
-        ctx.ui.clear_children(self.top_left);
+        ctx.ui.clear_children(self.top_right);
         let lang = &ctx.host.language;
-
-        let tf_options: Vec<SelectOption> = self
-            .supported_timeframes
-            .iter()
-            .map(|&tf| {
-                let lbl = timeframe_short_label(tf);
-                SelectOption::new(lbl, lbl)
-            })
-            .collect();
-        let tf_selected = self
-            .supported_timeframes
-            .iter()
-            .position(|&tf| tf == tab.config.timeframe);
-        let tf_list = self.supported_timeframes.clone();
-        let tf_act = Rc::clone(&self.actions);
-        let tf_label = SmolStr::new_static(timeframe_short_label(tab.config.timeframe));
-        let tf_btn = Select::new(tf_options, tf_selected)
-            .size(ControlSize::Xs)
-            .tone(SelectTone::Default)
-            .fit_content(true)
-            .popup_min_width(px(100.0))
-            .max_popup_height(px(260.0))
-            .popup_side(PopupSide::Bottom)
-            .popup_align(PopupAlign::Start)
-            .mount_with(&mut ctx.ui, self.top_left, move |idx| {
-                if let Some(&tf) = tf_list.get(idx) {
-                    tf_act.borrow_mut().push(UiAction::SelectTimeframe(tf));
-                }
-            });
-        ctx.ui.set_a11y(
-            tf_btn,
-            accesskit::Role::ComboBox,
-            lang.text("widget.candlestick.timeframe"),
-            Some(tf_label),
-        );
 
         if self.supported_adjustments.len() > 1 {
             let adj_options: Vec<SelectOption> = self
@@ -2465,13 +2551,48 @@ impl CandlestickWidget {
                 .popup_min_width(px(148.0))
                 .max_popup_height(px(180.0))
                 .popup_side(PopupSide::Bottom)
-                .popup_align(PopupAlign::Start)
-                .mount_with(&mut ctx.ui, self.top_left, move |idx| {
+                .popup_align(PopupAlign::End)
+                .mount_with(&mut ctx.ui, self.top_right, move |idx| {
                     if let Some(&adj) = adj_list.get(idx) {
                         adj_act.borrow_mut().push(UiAction::SelectAdjustment(adj));
                     }
                 });
         }
+
+        let tf_options: Vec<SelectOption> = self
+            .supported_timeframes
+            .iter()
+            .map(|&tf| {
+                let lbl = timeframe_short_label(tf);
+                SelectOption::new(lbl, lbl)
+            })
+            .collect();
+        let tf_selected = self
+            .supported_timeframes
+            .iter()
+            .position(|&tf| tf == tab.config.timeframe);
+        let tf_list = self.supported_timeframes.clone();
+        let tf_act = Rc::clone(&self.actions);
+        let tf_label = SmolStr::new_static(timeframe_short_label(tab.config.timeframe));
+        let tf_btn = Select::new(tf_options, tf_selected)
+            .size(ControlSize::Xs)
+            .tone(SelectTone::Default)
+            .fit_content(true)
+            .popup_min_width(px(100.0))
+            .max_popup_height(px(260.0))
+            .popup_side(PopupSide::Bottom)
+            .popup_align(PopupAlign::End)
+            .mount_with(&mut ctx.ui, self.top_right, move |idx| {
+                if let Some(&tf) = tf_list.get(idx) {
+                    tf_act.borrow_mut().push(UiAction::SelectTimeframe(tf));
+                }
+            });
+        ctx.ui.set_a11y(
+            tf_btn,
+            accesskit::Role::ComboBox,
+            lang.text("widget.candlestick.timeframe"),
+            Some(tf_label),
+        );
 
         let active_count = tab.config.indicator.enabled_count();
         let ind_label = if active_count > 0 {
@@ -2484,10 +2605,10 @@ impl CandlestickWidget {
         };
         let ind_act = Rc::clone(&self.actions);
         let ind_btn = Button::new(ind_label)
-            .tone(ButtonTone::Default)
+            .tone(ButtonTone::Secondary)
             .size(ControlSize::Xs)
             .leading_icon(IconName::Sliders)
-            .mount_with(&mut ctx.ui, self.top_left, move || {
+            .mount_with(&mut ctx.ui, self.top_right, move || {
                 ind_act.borrow_mut().push(UiAction::OpenIndicatorModal);
             });
         ctx.ui.set_a11y(
@@ -2497,37 +2618,11 @@ impl CandlestickWidget {
             Some(format_smolstr!("{active_count}")),
         );
 
-        self.rebuild_status_dot(ctx);
-    }
-
-    fn rebuild_status_dot(&self, ctx: &mut WidgetContext<'_>) {
-        ctx.ui.clear_children(self.top_right);
-        let p = ctx.ui.theme.palette;
-        let (color, tip) = match self.feed_status {
-            FeedStatus::Connected { latency_ms, .. } => {
-                (p.market_up, format_smolstr!("Live · {latency_ms}ms"))
-            }
-            FeedStatus::Reconnecting { attempt, .. } => {
-                (p.warning, format_smolstr!("Reconnecting ({attempt})"))
-            }
-            FeedStatus::Disconnected => (p.text_dim, SmolStr::new_static("Disconnected")),
-            FeedStatus::Stale => (p.warning, SmolStr::new_static("Stale")),
-        };
-        let holder = ctx.ui.mount_box(
-            self.top_right,
-            LayoutStyle::default()
-                .row()
-                .size(px(16.0), px(16.0))
-                .align_center()
-                .justify_center(),
-            VisualStyle::default(),
-        );
-        ctx.ui.set_tooltip(holder, tip.clone());
-        ctx.ui.set_a11y(holder, accesskit::Role::Status, tip, None);
-        StatusBeacon::new(color)
-            .diameter(px(10.0))
-            .radius(3.5)
-            .mount(&mut ctx.ui, holder);
+        self.top_toolbar_dom.set_surface_visible(ctx.ui.window, true);
+        self.top_toolbar_dom
+            .sync_status(ctx.ui.window, &ctx.ui.theme, self.feed_status);
+        self.top_toolbar_dom
+            .sync_ticker(ctx.ui.window, &ctx.ui.theme);
     }
 
     fn rebuild_bottom_toolbar(

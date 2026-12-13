@@ -259,8 +259,10 @@ fn collect_node(
         NodeKind::Image(_) => "Image",
         NodeKind::Chart(_) => "Chart",
     };
-    let g = tree.geometry(node).unwrap_or_default().world_rect;
+    let geom = tree.geometry(node).unwrap_or_default();
+    let g = geom.world_rect;
     let visible = pvis
+        && !geom.overflow_hidden
         && tree
             .layout_style(node)
             .is_none_or(|s| s.taffy.display != taffy::style::Display::None)

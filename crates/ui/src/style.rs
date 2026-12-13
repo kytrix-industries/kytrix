@@ -277,6 +277,7 @@ fn rect_edges<T>(e: LogicalEdges, f: fn(f32) -> T) -> TaffyRect<T> {
 pub struct LayoutStyle {
     pub taffy: taffy::Style<SmolStr>,
     pub clip: Clip,
+    pub hide_overflow_children: bool,
 }
 
 impl Default for LayoutStyle {
@@ -288,6 +289,7 @@ impl Default for LayoutStyle {
                 ..Default::default()
             },
             clip: Clip::None,
+            hide_overflow_children: false,
         }
     }
 }
@@ -335,6 +337,10 @@ impl LayoutStyle {
         fn margin(e: LogicalEdges) => |s| { s.taffy.margin = rect_edges(e, LengthPercentageAuto::length); }
         fn overflow_hidden() => |s| { s.set_overflow(Overflow::Hidden); }
         fn overflow_scroll() => |s| { s.set_overflow(Overflow::Scroll); }
+        fn hide_overflow_children() => |s| {
+            s.hide_overflow_children = true;
+            s.set_overflow(Overflow::Hidden);
+        }
     }
     fn set_overflow(&mut self, o: Overflow) {
         (self.taffy.overflow.x, self.taffy.overflow.y) = (o, o);

@@ -19,6 +19,7 @@ use crate::{
     style::{Cursor, InheritValue, InheritedPatch, LayoutStyle, NodeStateStyle, VisualStyle},
     text::shaper::{TextContent, TextOverflow, TextSpan, TextStyle, TextWrap},
     theme::{SurfaceRole, TextRole, Theme},
+    tooltip::TooltipContent,
     tree::{ChartNodeId, FocusPolicy, ImageNodeId, NodeId, NodeKind, TextNodeId},
 };
 
@@ -347,6 +348,16 @@ impl<'a> UiContext<'a> {
     }
     pub fn set_tooltip(&mut self, node: NodeId, text: impl Into<SmolStr>) {
         self.window.set_tooltip(node, Some(text.into()));
+    }
+    pub fn set_tooltip_content(&mut self, node: NodeId, content: TooltipContent) {
+        self.window.set_tooltip_content(node, Some(content));
+    }
+    pub fn set_dynamic_tooltip(
+        &mut self,
+        node: NodeId,
+        builder: impl Fn() -> Option<TooltipContent> + 'static,
+    ) {
+        self.window.set_dynamic_tooltip(node, builder);
     }
     pub fn set_enabled(&mut self, node: NodeId, enabled: bool) {
         self.patch_inh(

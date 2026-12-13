@@ -598,6 +598,21 @@ widget:
     seconds_one: Second
     select_instrument: Select instrument
     select_instrument_prompt: Select an instrument to view candlestick data
+    ticker:
+      change_24h_prefix: '24h change: '
+      change_percent_24h_prefix: '24h change %: '
+      high_24h_prefix: '24h high: '
+      last_price_prefix: 'Last price: '
+      low_24h_prefix: '24h low: '
+      us:
+        change_percent_prefix: 'Change %: '
+        change_prefix: 'Change: '
+        high_prefix: 'Day high: '
+        low_prefix: 'Day low: '
+        volume_no_unit_prefix: 'Volume: '
+        volume_prefix: 'Volume (%{unit}): '
+      volume_24h_no_unit_prefix: '24h volume: '
+      volume_24h_prefix: '24h volume (%{unit}): '
     timeframe: Candlestick interval
     tz_local: Local
     tz_menu: Time zone

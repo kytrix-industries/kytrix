@@ -598,6 +598,21 @@ widget:
     seconds_one: 秒
     select_instrument: 选择标的
     select_instrument_prompt: 请选择标的以查看 K 线行情
+    ticker:
+      change_24h_prefix: '24小时价差：'
+      change_percent_24h_prefix: '24小时涨跌幅：'
+      high_24h_prefix: '24小时最高价：'
+      last_price_prefix: '最新成交价：'
+      low_24h_prefix: '24小时最低价：'
+      us:
+        change_percent_prefix: '当日涨跌幅：'
+        change_prefix: '当日价差：'
+        high_prefix: '当日最高价：'
+        low_prefix: '当日最低价：'
+        volume_no_unit_prefix: '当日成交量：'
+        volume_prefix: '当日成交量（%{unit}）：'
+      volume_24h_no_unit_prefix: '24小时成交量：'
+      volume_24h_prefix: '24小时成交量（%{unit}）：'
     timeframe: K 线周期
     tz_local: 本机时区
     tz_menu: 时区
