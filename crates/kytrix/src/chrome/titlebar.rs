@@ -15,12 +15,13 @@ use ui::{
     math::{LogicalEdges, px},
     style::{Cursor, LayoutStyle, NodeStateStyle, StateStyleTarget, VisualStyle},
     text::shaper::{TextOverflow, TextWrap},
-    theme::{ControlSize, TextRole, Theme, ThemeConfig},
+    theme::{ControlSize, SurfaceRole, TextRole, Theme, ThemeConfig},
     tree::{FocusPolicy, NodeId},
 };
 
 pub const TITLEBAR_HEIGHT: f32 = 34.0;
 pub const TITLEBAR_INSET_X_PX: f32 = 4.0;
+pub const TITLEBAR_TRIGGER_HEIGHT: f32 = TITLEBAR_HEIGHT - TITLEBAR_INSET_X_PX * 2.0;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum TitleBarAction {
@@ -351,6 +352,15 @@ impl TitleBar {
     }
 }
 
+fn trigger_surface_visual(theme: &Theme, open: bool) -> VisualStyle {
+    let visual = theme.surface_visual(SurfaceRole::GlassPanel);
+    if open {
+        visual.with_border(px(1.0), theme.palette.accent_border)
+    } else {
+        visual
+    }
+}
+
 fn mount_workspace_pill(
     ctx: &mut UiContext<'_>,
     parent: NodeId,
@@ -359,23 +369,13 @@ fn mount_workspace_pill(
     actions: &Rc<RefCell<Vec<TitleBarAction>>>,
 ) -> NodeId {
     let p = theme.palette;
-    let visual = if state.workspaces_open {
-        VisualStyle::default()
-            .with_background(p.accent_soft)
-            .with_border(px(1.0), p.accent_border)
-            .with_radius(theme.radius.control)
-    } else {
-        VisualStyle::default()
-            .with_background(p.content)
-            .with_border(px(1.0), p.content_border)
-            .with_radius(theme.radius.control)
-    };
+    let visual = trigger_surface_visual(theme, state.workspaces_open);
     let pill = ctx.mount_box(
         parent,
         LayoutStyle::default()
             .row()
-            .height(px(22.0))
-            .max_size(px(188.0), px(22.0))
+            .height(px(TITLEBAR_TRIGGER_HEIGHT))
+            .max_size(px(188.0), px(TITLEBAR_TRIGGER_HEIGHT))
             .padding(LogicalEdges::xy(px(8.0), px(0.0)))
             .align_center()
             .gap(px(5.0), px(0.0))
@@ -425,22 +425,12 @@ fn mount_venues_trigger(
     actions: &Rc<RefCell<Vec<TitleBarAction>>>,
 ) -> NodeId {
     let p = theme.palette;
-    let visual = if state.venues_open {
-        VisualStyle::default()
-            .with_background(p.accent_soft)
-            .with_border(px(1.0), p.accent_border)
-            .with_radius(theme.radius.control)
-    } else {
-        VisualStyle::default()
-            .with_background(p.content)
-            .with_border(px(1.0), p.content_border)
-            .with_radius(theme.radius.control)
-    };
+    let visual = trigger_surface_visual(theme, state.venues_open);
     let pill = ctx.mount_box(
         parent,
         LayoutStyle::default()
             .row()
-            .height(px(22.0))
+            .height(px(TITLEBAR_TRIGGER_HEIGHT))
             .padding(LogicalEdges::xy(px(9.0), px(0.0)))
             .align_center()
             .gap(px(6.0), px(0.0))
@@ -610,11 +600,13 @@ mod tests {
         headless::{HeadlessApp, HeadlessBackend},
         math::{LogicalSize, ScaleFactor, px},
         style::LayoutStyle,
-        theme::{Theme, ThemeConfig},
+        theme::{SurfaceRole, Theme, ThemeConfig},
         tree::NodeId,
     };
 
-    use super::{TITLEBAR_HEIGHT, TITLEBAR_INSET_X_PX, TitleBar, TitleBarState};
+    use super::{
+        TITLEBAR_HEIGHT, TITLEBAR_INSET_X_PX, TITLEBAR_TRIGGER_HEIGHT, TitleBar, TitleBarState,
+    };
     use crate::brand::BrandAsset;
 
     fn subtree_nodes(win: &ui::app::Window, root: NodeId) -> Vec<NodeId> {
@@ -719,10 +711,14 @@ mod tests {
                         "{label}@{width}x{scale_val}: titlebar must not render brand logo"
                     );
 
-                    let ws_rect = win
-                        .node_geometry(bar.workspace_trigger_node().expect("ws"))
-                        .expect("ws geom")
-                        .world_rect;
+                    let ws_node = bar.workspace_trigger_node().expect("ws");
+                    let glass_panel_vis = theme.surface_visual(SurfaceRole::GlassPanel);
+                    assert_eq!(
+                        win.visual_style(ws_node).expect("ws vis"),
+                        glass_panel_vis,
+                        "{label}@{width}x{scale_val}: ws rest surface must match GlassPanel"
+                    );
+                    let ws_rect = win.node_geometry(ws_node).expect("ws geom").world_rect;
                     let expected_left = if macos_insets {
                         78.0
                     } else {
@@ -733,6 +729,32 @@ mod tests {
                         "{label}@{width}x{scale_val}: ws left={} expected={expected_left}",
                         ws_rect.origin.x.0
                     );
+                    let tol = 1.0 / scale.value();
+                    let ws_top_gap = ws_rect.origin.y.0;
+                    let ws_bottom_gap =
+                        TITLEBAR_HEIGHT - (ws_rect.origin.y.0 + ws_rect.size.height.0);
+                    assert!(
+                        (ws_rect.size.height.0 - TITLEBAR_TRIGGER_HEIGHT).abs() <= tol,
+                        "{label}@{width}x{scale_val}: ws height={} expected={TITLEBAR_TRIGGER_HEIGHT}",
+                        ws_rect.size.height.0
+                    );
+                    assert!(
+                        (ws_top_gap - TITLEBAR_INSET_X_PX).abs() <= tol
+                            && (ws_bottom_gap - TITLEBAR_INSET_X_PX).abs() <= tol,
+                        "{label}@{width}x{scale_val}: ws vertical gaps top={ws_top_gap} bottom={ws_bottom_gap} expected={TITLEBAR_INSET_X_PX}"
+                    );
+                    if !macos_insets {
+                        let tb_dev = win.snapped_device_rect(bar.root_node()).expect("tb dev");
+                        let ws_dev = win.snapped_device_rect(ws_node).expect("ws dev");
+                        let dev_left = ws_dev[0] - tb_dev[0];
+                        let dev_top = ws_dev[1] - tb_dev[1];
+                        let dev_bottom = (tb_dev[1] + tb_dev[3]) - (ws_dev[1] + ws_dev[3]);
+                        assert_eq!(
+                            (dev_left, dev_top, dev_bottom),
+                            (dev_left, dev_left, dev_left),
+                            "{label}@{width}x{scale_val}: physical margins left={dev_left} top={dev_top} bottom={dev_bottom}"
+                        );
+                    }
                     if macos_insets {
                         let settings_rect = win
                             .node_geometry(bar.settings_button_node().expect("settings"))
@@ -746,10 +768,21 @@ mod tests {
                         );
                     }
 
+                    let venues_node = bar.venues_trigger_node().expect("venues");
+                    assert_eq!(
+                        win.visual_style(venues_node).expect("venues vis"),
+                        glass_panel_vis,
+                        "{label}@{width}x{scale_val}: venues rest surface must match GlassPanel"
+                    );
                     let venues_rect = win
-                        .node_geometry(bar.venues_trigger_node().expect("venues"))
+                        .node_geometry(venues_node)
                         .expect("venues geom")
                         .world_rect;
+                    assert!(
+                        (venues_rect.size.height.0 - ws_rect.size.height.0).abs() <= tol
+                            && (venues_rect.origin.y.0 - ws_rect.origin.y.0).abs() <= tol,
+                        "{label}@{width}x{scale_val}: venues rect {venues_rect:?} must match workspace height/y {ws_rect:?}"
+                    );
                     let venues_cx = venues_rect.origin.x.0 + venues_rect.size.width.0 * 0.5;
                     let target_cx = width * 0.5;
                     let delta = venues_cx - target_cx;
@@ -789,5 +822,36 @@ mod tests {
                 }
             }
         }
+
+        let open_state = TitleBarState {
+            active_workspace_name: SmolStr::new("Workspace 1"),
+            loaded_venues: 2,
+            total_venues: 6,
+            update_badge: None,
+            is_maximized: false,
+            macos_insets: false,
+            workspaces_open: true,
+            venues_open: true,
+            settings_open: false,
+        };
+        {
+            let win = headless.window_mut(win_id).expect("win");
+            bar.sync(win, &theme, &open_state, &tr_en);
+        }
+        headless.step_window(win_id, 16.0).expect("step open");
+        let win = headless.window(win_id).expect("win");
+        let expected_open_vis = theme
+            .surface_visual(SurfaceRole::GlassPanel)
+            .with_border(px(1.0), theme.palette.accent_border);
+        assert_eq!(
+            win.visual_style(bar.workspace_trigger_node().expect("ws open"))
+                .expect("ws open vis"),
+            expected_open_vis
+        );
+        assert_eq!(
+            win.visual_style(bar.venues_trigger_node().expect("venues open"))
+                .expect("venues open vis"),
+            expected_open_vis
+        );
     }
 }

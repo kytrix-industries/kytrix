@@ -50,6 +50,11 @@ pub(crate) fn frame_thickness_y(dpi: u32) -> i32 {
     }
 }
 
+pub(crate) fn top_border_thickness_y(dpi: u32) -> i32 {
+    let dpi = if dpi > 0 { dpi } else { 96 };
+    unsafe { GetSystemMetricsForDpi(SM_CYBORDER, dpi).max(1) }
+}
+
 pub(crate) fn apply_autohide_taskbar_inset(rect: &mut RECT, edge: Option<u32>) {
     match edge {
         Some(ABE_TOP) => rect.top = rect.top.saturating_add(1),
@@ -90,10 +95,11 @@ pub fn handle_nccalcsize(hwnd: HWND, wparam: WPARAM, lparam: LPARAM) -> LRESULT 
     }
     unsafe {
         let zoomed = IsZoomed(hwnd).as_bool();
+        let dpi = GetDpiForWindow(hwnd);
         let top_inset = if zoomed {
-            frame_thickness_y(GetDpiForWindow(hwnd))
+            frame_thickness_y(dpi)
         } else {
-            0
+            top_border_thickness_y(dpi)
         };
         if wparam.0 == 0 {
             let rect = &mut *(lparam.0 as *mut RECT);
@@ -135,7 +141,7 @@ pub(crate) fn compute_client_nchittest_code(
         return HTMAXBUTTON;
     }
     if !zoomed && chrome.resize_border > 0 && w > 0 && h > 0 {
-        let top_b = (chrome.resize_border.saturating_mul(2) / 3).max(5);
+        let top_b = (chrome.resize_border / 2).max(4);
         let corner = chrome.resize_border.max(top_b);
         if (0..w).contains(&cx) && (0..top_b).contains(&cy) {
             if cx < corner {

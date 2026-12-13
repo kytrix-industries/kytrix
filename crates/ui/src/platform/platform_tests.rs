@@ -47,7 +47,7 @@ use crate::{
             a11y::{QueuedActionHandler, Win32A11yAdapter},
             chrome::{
                 apply_autohide_taskbar_inset, compute_client_nchittest_code, frame_thickness_y,
-                handle_nccalcsize, handle_nchittest,
+                handle_nccalcsize, handle_nchittest, top_border_thickness_y,
             },
             clipboard::{
                 ClipboardApi, RealWin32ClipboardApi, Win32Clipboard, alloc_and_write_unicode_text,
@@ -309,9 +309,10 @@ fn borderless_window_has_native_nc_borders_and_four_edge_resize_hittest() {
     let cli_w = cr.right - cr.left;
     let cli_h = cr.bottom - cr.top;
     let dpr = win.scale_factor().value().max(1.0);
+    let top_border = top_border_thickness_y((dpr * 96.0).round() as u32);
     assert_eq!(cli_w, (900.0 * dpr).round() as i32);
     assert_eq!(cli_h, (640.0 * dpr).round() as i32);
-    assert_eq!(cli_origin.y, wr.top);
+    assert_eq!(cli_origin.y, wr.top + top_border);
     assert!(cli_origin.x > wr.left);
     assert!(wr.right > cli_origin.x + cli_w);
     assert!(wr.bottom > cli_origin.y + cli_h);
@@ -347,6 +348,9 @@ fn borderless_window_has_native_nc_borders_and_four_edge_resize_hittest() {
         }
     };
 
+    assert_eq!(hit_win(2, 0), HTTOPLEFT);
+    assert_eq!(hit_win(win_w - 2, 0), HTTOPRIGHT);
+    assert_eq!(hit_win(win_w / 2, 0), HTTOP);
     assert_eq!(hit_win(2, 2), HTTOPLEFT);
     assert_eq!(hit_win(win_w - 2, 2), HTTOPRIGHT);
     assert_eq!(hit_win(2, win_h - 2), HTBOTTOMLEFT);
@@ -354,6 +358,7 @@ fn borderless_window_has_native_nc_borders_and_four_edge_resize_hittest() {
     assert_eq!(hit_win(2, win_h / 2), HTLEFT);
     assert_eq!(hit_win(win_w - 2, win_h / 2), HTRIGHT);
     assert_eq!(hit_cli(cli_w / 2, 2), HTTOP);
+    assert_eq!(hit_cli(cli_w / 2, (4.0 * dpr).round() as i32), HTCLIENT);
     assert_eq!(hit_win(win_w / 2, win_h - 2), HTBOTTOM);
     assert_eq!(hit_cli(200, 18), HTCAPTION);
     assert_eq!(hit_cli(cli_w - 60, 1), HTMAXBUTTON);
@@ -544,9 +549,13 @@ fn chrome_nccalcsize_and_nchittest_all_branches() {
 
     assert!(frame_thickness_y(0) > 0);
     assert!(frame_thickness_y(96) > 0);
+    assert_eq!(top_border_thickness_y(0), 1);
+    assert_eq!(top_border_thickness_y(96), 1);
 
     let win = Win32Window::create_hidden(&test_config(true, true), Dispatcher::new())
         .expect("create hidden borderless window");
+    let top_border =
+        top_border_thickness_y((win.scale_factor().value().max(1.0) * 96.0).round() as u32);
 
     assert_eq!(
         handle_nccalcsize(win.hwnd(), WPARAM(0), LPARAM(0)),
@@ -565,7 +574,7 @@ fn chrome_nccalcsize_and_nchittest_all_branches() {
     };
     let plain_ptr = LPARAM(&mut plain_rect as *mut RECT as isize);
     let _ = handle_nccalcsize(win.hwnd(), WPARAM(0), plain_ptr);
-    assert_eq!(plain_rect.top, 100);
+    assert_eq!(plain_rect.top, 100 + top_border);
     assert!(plain_rect.left > 100);
     assert!(plain_rect.right < 900);
     assert!(plain_rect.bottom < 700);
@@ -596,7 +605,7 @@ fn chrome_nccalcsize_and_nchittest_all_branches() {
         handle_nccalcsize(win.hwnd(), WPARAM(1), params_ptr),
         LRESULT(0)
     );
-    assert_eq!(params.rgrc[0].top, 100);
+    assert_eq!(params.rgrc[0].top, 100 + top_border);
     assert!(params.rgrc[0].left > 100);
     assert!(params.rgrc[0].right < 900);
     assert!(params.rgrc[0].bottom < 700);
@@ -1584,6 +1593,10 @@ fn chrome_nchittest_maximize_priority_over_top_border_and_default_client() {
     assert_eq!(
         compute_client_nchittest_code(cr, POINT { x: 180, y: 2 }, false, &chrome),
         HTTOP
+    );
+    assert_eq!(
+        compute_client_nchittest_code(cr, POINT { x: 180, y: 4 }, false, &chrome),
+        HTCAPTION
     );
     assert_eq!(
         compute_client_nchittest_code(cr, POINT { x: 2, y: 2 }, false, &chrome),

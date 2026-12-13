@@ -24,11 +24,11 @@ const MINUTES_PER_DAY: f32 = 24.0 * 60.0;
 const SPOT_GAIN: f32 = 1.8;
 const TOP_TINT_GAIN: f32 = 0.14;
 const TOP_DIFFUSION: f32 = 0.70;
-const TOP_RIM_BASE: f32 = 0.07;
-const BOTTOM_RIM_BASE: f32 = 0.25;
+const TOP_RIM_BASE: f32 = 0.1;
+const BOTTOM_RIM_BASE: f32 = 0.1;
 const BOTTOM_BOUNCE_BASE: f32 = 0.08;
 const BOTTOM_ARCH: f32 = 0.54;
-const RIM_WIDTH_PX: f32 = 10.0;
+const RIM_WIDTH_PX: f32 = 12.0;
 const FROST_GRAIN: f32 = 0.01;
 
 #[derive(Clone, Copy)]

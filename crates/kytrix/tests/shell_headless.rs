@@ -28,7 +28,8 @@ use kytrix::{
     },
     chrome::{
         FROST_EDGE_HEIGHT_PX, STATUSBAR_HEIGHT, STATUSBAR_INSET_X_PX, TITLEBAR_HEIGHT,
-        TITLEBAR_INSET_X_PX, WORKSPACE_POPOVER_WIDTH, evaluate_circadian_backdrop,
+        TITLEBAR_INSET_X_PX, TITLEBAR_TRIGGER_HEIGHT, WORKSPACE_POPOVER_WIDTH,
+        evaluate_circadian_backdrop,
     },
     market_hours::{EquityRegion, MarketSessionStatus, evaluate_global_sessions, format_countdown},
     selector::SelectorKind,
@@ -1811,16 +1812,35 @@ fn circadian_backdrop_schedule_transparent_chrome_and_floating_workspace() {
             .world_rect;
         assert!((stage_rect.origin.x.0 - WORKSPACE_INSET_X_PX).abs() < 1.0);
         assert!((stage_rect.origin.y.0 - TITLEBAR_HEIGHT).abs() < 1.0);
+        let tb_ws_node = shell
+            .titlebar()
+            .workspace_trigger_node()
+            .expect("workspace trigger");
         let tb_ws_rect = win
-            .node_geometry(
-                shell
-                    .titlebar()
-                    .workspace_trigger_node()
-                    .expect("workspace trigger"),
-            )
+            .node_geometry(tb_ws_node)
             .expect("tb ws geom")
             .world_rect;
+        assert_eq!(win.visual_style(tb_ws_node).expect("tb ws vis"), pane_vis);
         assert!((tb_ws_rect.origin.x.0 - stage_rect.origin.x.0).abs() < 1.0);
+        assert!((tb_ws_rect.size.height.0 - TITLEBAR_TRIGGER_HEIGHT).abs() < 1.0);
+        assert!((tb_ws_rect.origin.y.0 - tb_ws_rect.origin.x.0).abs() < 1.0);
+        let ws_to_stage_gap =
+            stage_rect.origin.y.0 - (tb_ws_rect.origin.y.0 + tb_ws_rect.size.height.0);
+        assert!((ws_to_stage_gap - tb_ws_rect.origin.x.0).abs() < 1.0);
+        let tb_venues_node = shell
+            .titlebar()
+            .venues_trigger_node()
+            .expect("venues trigger");
+        let tb_venues_rect = win
+            .node_geometry(tb_venues_node)
+            .expect("tb venues geom")
+            .world_rect;
+        assert_eq!(
+            win.visual_style(tb_venues_node).expect("tb venues vis"),
+            pane_vis
+        );
+        assert!((tb_venues_rect.size.height.0 - tb_ws_rect.size.height.0).abs() < 1.0);
+        assert!((tb_venues_rect.origin.y.0 - tb_ws_rect.origin.y.0).abs() < 1.0);
         let expected_w = 1024.0 - WORKSPACE_INSET_X_PX * 2.0;
         let expected_h = 640.0 - TITLEBAR_HEIGHT - STATUSBAR_HEIGHT;
         assert!((stage_rect.size.width.0 - expected_w).abs() < 1.0);
@@ -1833,7 +1853,7 @@ fn circadian_backdrop_schedule_transparent_chrome_and_floating_workspace() {
     }
 
     let img_day = headless.readback(win_id).expect("day readback");
-    let p_day = img_day.pixel_at(512, 4);
+    let p_day = img_day.pixel_at(512, 2);
     assert!(
         p_day[2] > p_day[0] + 15,
         "transparent titlebar should expose glacier blue glow at 13:00: {p_day:?}"
@@ -1853,7 +1873,7 @@ fn circadian_backdrop_schedule_transparent_chrome_and_floating_workspace() {
     }
     headless.step_window(win_id, 16.0).expect("evening frame");
     let img_eve = headless.readback(win_id).expect("evening readback");
-    let p_eve = img_eve.pixel_at(512, 4);
+    let p_eve = img_eve.pixel_at(512, 2);
     assert!(
         p_eve[0] > p_eve[2] + 15,
         "transparent titlebar should shift to warm amber glow at 21:00: {p_eve:?}"
