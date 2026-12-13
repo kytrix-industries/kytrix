@@ -18,7 +18,10 @@ use ui::{
 use super::{
     ActionQueue, SettingsAction, SettingsContext, SettingsEvent, mount_section_card, push_action,
 };
-use crate::updater::UpdaterPhase;
+use crate::{
+    brand::{mount_brand_symbol, mount_brand_wordmark},
+    updater::UpdaterPhase,
+};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum AboutAction {
@@ -246,18 +249,21 @@ pub(super) fn mount_about(
         VisualStyle::default(),
     );
 
-    let brand_col = ui.mount_box(
+    let brand_identity = ui.mount_box(
         brand_row,
-        LayoutStyle::default().column().gap(px(0.0), px(4.0)),
+        LayoutStyle::default()
+            .row()
+            .align_center()
+            .gap(px(12.0), px(0.0)),
         VisualStyle::default(),
     );
-    ui.mount_text(
-        brand_col,
-        SmolStr::new_static("Kytrix"),
-        TextRole::Heading,
-        ui.theme.palette.text_primary,
-        LayoutStyle::default(),
+    mount_brand_symbol(ui, brand_identity, px(36.0));
+    let brand_col = ui.mount_box(
+        brand_identity,
+        LayoutStyle::default().column().gap(px(0.0), px(5.0)),
+        VisualStyle::default(),
     );
+    mount_brand_wordmark(ui, brand_col, px(15.0), ui.theme.palette.text_primary);
     let pkg_version = env!("CARGO_PKG_VERSION");
     let running_version = ctx.updater.current_version();
     let version_text = if running_version.to_string() == pkg_version {

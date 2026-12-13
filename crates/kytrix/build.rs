@@ -1,7 +1,6 @@
 fn main() {
     println!("cargo::rerun-if-changed=app.rc");
     println!("cargo::rerun-if-changed=../../assets/branding/kytrix.ico");
-    println!("cargo::rerun-if-changed=../../assets/branding/kytrix_bordered.ico");
     println!("cargo::rustc-check-cfg=cfg(ai_translation)");
 
     let windows_arm64 = std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("windows")

@@ -99,11 +99,13 @@ pub(crate) fn init_dpi_and_class(
         let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
     }
     let hinst = unsafe { GetModuleHandleW(None) }.unwrap_or_default();
+    let hicon = unsafe { LoadIconW(Some(hinst.into()), PCWSTR(1 as *const u16)) }.unwrap_or_default();
     let cls = to_wide(cls_name);
     let wc = WNDCLASSW {
         style,
         lpfnWndProc: wnd_proc,
         hInstance: hinst.into(),
+        hIcon: hicon,
         lpszClassName: PCWSTR(cls.as_ptr()),
         ..Default::default()
     };

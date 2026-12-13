@@ -10,14 +10,16 @@ use ui::{
         context::UiContext,
         icon::{Icon, IconName},
         interactive::wire_click_handler,
-        surface::{StatusBeacon, VectorGlyph},
+        surface::StatusBeacon,
     },
-    math::{LogicalEdges, LogicalPoint, px},
+    math::{LogicalEdges, px},
     style::{Cursor, LayoutStyle, NodeStateStyle, StateStyleTarget, VisualStyle},
-    text::shaper::{TextOverflow, TextStyle, TextWrap},
+    text::shaper::{TextOverflow, TextWrap},
     theme::{ControlSize, TextRole, Theme, ThemeConfig},
     tree::{FocusPolicy, NodeId},
 };
+
+use crate::brand::{mount_brand_symbol, mount_brand_wordmark};
 
 pub const TITLEBAR_HEIGHT: f32 = 34.0;
 
@@ -162,18 +164,17 @@ impl TitleBar {
                 .flex_shrink(0.0),
             VisualStyle::default(),
         );
-        mount_brand_monogram(&mut ctx, left_cluster, theme);
-        let brand_style = TextStyle::default()
-            .with_size(px(11.5))
-            .with_weight(700)
-            .with_color(p.text_primary)
-            .with_wrap(TextWrap::NoWrap);
-        ctx.mount_text_styled(
+        let brand_lockup = ctx.mount_box(
             left_cluster,
-            SmolStr::new_static("KYTRIX"),
-            brand_style,
-            LayoutStyle::default().flex_shrink(0.0),
+            LayoutStyle::default()
+                .row()
+                .align_center()
+                .gap(px(6.0), px(0.0))
+                .flex_shrink(0.0),
+            VisualStyle::default(),
         );
+        mount_brand_symbol(&mut ctx, brand_lockup, px(18.0));
+        mount_brand_wordmark(&mut ctx, brand_lockup, px(10.5), p.text_primary);
         ctx.mount_box(
             left_cluster,
             LayoutStyle::default()
@@ -353,38 +354,6 @@ impl TitleBar {
             .filter_map(|node| window.snapped_device_rect(node))
             .collect()
     }
-}
-
-fn mount_brand_monogram(ctx: &mut UiContext<'_>, parent: NodeId, theme: &Theme) {
-    let p = theme.palette;
-    let badge = ctx.mount_box(
-        parent,
-        LayoutStyle::default()
-            .size(px(18.0), px(18.0))
-            .align_center()
-            .justify_center()
-            .flex_shrink(0.0),
-        VisualStyle::default()
-            .with_background(p.accent)
-            .with_radius(theme.radius.control),
-    );
-    VectorGlyph::new(px(12.0), px(12.0), px(1.6), p.on_accent)
-        .stroke(
-            vec![
-                LogicalPoint::new(px(3.2), px(2.0)),
-                LogicalPoint::new(px(3.2), px(10.0)),
-            ],
-            false,
-        )
-        .stroke(
-            vec![
-                LogicalPoint::new(px(8.8), px(2.2)),
-                LogicalPoint::new(px(4.2), px(6.0)),
-                LogicalPoint::new(px(9.0), px(9.8)),
-            ],
-            false,
-        )
-        .mount(ctx, badge);
 }
 
 fn mount_workspace_pill(

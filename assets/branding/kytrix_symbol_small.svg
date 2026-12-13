@@ -1,0 +1,42 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256" width="256" height="256" role="img" aria-labelledby="title">
+  <title id="title">Kytrix Symbol — Small-Size Cut (16–24px)</title>
+  <defs>
+    <clipPath id="kp4s-desc-clip">
+      <path d="M39.85 37.29 L39.85 79.24 C39.85 157.4 107.43 194.69 179.59 236.36 C188.44 241.46 199.75 238.43 204.86 229.59 L213.56 214.51 C218.67 205.66 215.64 194.35 206.79 189.24 C124.73 141.87 94.25 119.8 94.25 79.24 L94.25 37.29 C94.25 27.67 86.46 19.88 76.84 19.88 L57.26 19.88 C47.64 19.88 39.85 27.67 39.85 37.29 Z"/>
+    </clipPath>
+    <linearGradient id="kp4s-desc" x1="58" y1="28" x2="208" y2="224" gradientUnits="userSpaceOnUse">
+      <stop offset="0" stop-color="#357AF6"/>
+      <stop offset="0.32" stop-color="#6A52F5"/>
+      <stop offset="0.62" stop-color="#EF5374"/>
+      <stop offset="0.86" stop-color="#FF8E3E"/>
+      <stop offset="1" stop-color="#FFC938"/>
+    </linearGradient>
+    <linearGradient id="kp4s-asc" x1="58" y1="228" x2="208" y2="30" gradientUnits="userSpaceOnUse">
+      <stop offset="0" stop-color="#4B42E2"/>
+      <stop offset="0.34" stop-color="#3472F6"/>
+      <stop offset="0.66" stop-color="#1CC2C8"/>
+      <stop offset="0.88" stop-color="#36DC86"/>
+      <stop offset="1" stop-color="#7BE86B"/>
+    </linearGradient>
+    <radialGradient id="kp4s-weave-depth" cx="108" cy="142" r="76" gradientUnits="userSpaceOnUse">
+      <stop offset="0" stop-color="#231B7A" stop-opacity="0.28"/>
+      <stop offset="0.65" stop-color="#231B7A" stop-opacity="0.06"/>
+      <stop offset="1" stop-color="#231B7A" stop-opacity="0"/>
+    </radialGradient>
+    <radialGradient id="kp4s-top-glow" cx="200" cy="40" r="88" gradientUnits="userSpaceOnUse">
+      <stop offset="0" stop-color="#B5FF88" stop-opacity="0.34"/>
+      <stop offset="1" stop-color="#B5FF88" stop-opacity="0"/>
+    </radialGradient>
+    <radialGradient id="kp4s-bot-glow" cx="200" cy="216" r="84" gradientUnits="userSpaceOnUse">
+      <stop offset="0" stop-color="#FFE470" stop-opacity="0.42"/>
+      <stop offset="1" stop-color="#FFE470" stop-opacity="0"/>
+    </radialGradient>
+  </defs>
+  <path fill="url(#kp4s-desc)" d="M39.85 37.29 L39.85 79.24 C39.85 157.4 107.43 194.69 179.59 236.36 C188.44 241.46 199.75 238.43 204.86 229.59 L213.56 214.51 C218.67 205.66 215.64 194.35 206.79 189.24 C124.73 141.87 94.25 119.8 94.25 79.24 L94.25 37.29 C94.25 27.67 86.46 19.88 76.84 19.88 L57.26 19.88 C47.64 19.88 39.85 27.67 39.85 37.29 Z"/>
+  <path fill="url(#kp4s-bot-glow)" d="M39.85 37.29 L39.85 79.24 C39.85 157.4 107.43 194.69 179.59 236.36 C188.44 241.46 199.75 238.43 204.86 229.59 L213.56 214.51 C218.67 205.66 215.64 194.35 206.79 189.24 C124.73 141.87 94.25 119.8 94.25 79.24 L94.25 37.29 C94.25 27.67 86.46 19.88 76.84 19.88 L57.26 19.88 C47.64 19.88 39.85 27.67 39.85 37.29 Z"/>
+  <g clip-path="url(#kp4s-desc-clip)">
+    <path fill="url(#kp4s-weave-depth)" d="M39.85 37.29 L39.85 79.24 C39.85 157.4 107.43 194.69 179.59 236.36 C188.44 241.46 199.75 238.43 204.86 229.59 L213.56 214.51 C218.67 205.66 215.64 194.35 206.79 189.24 C124.73 141.87 94.25 119.8 94.25 79.24 L94.25 37.29 C94.25 27.67 86.46 19.88 76.84 19.88 L57.26 19.88 C47.64 19.88 39.85 27.67 39.85 37.29 Z"/>
+  </g>
+  <path fill="url(#kp4s-asc)" d="M39.85 218.71 L39.85 176.76 C39.85 98.6 107.43 61.31 179.59 19.64 C188.44 14.54 199.75 17.57 204.86 26.41 L213.56 41.49 C218.67 50.34 215.64 61.65 206.79 66.76 C124.73 114.13 94.25 136.2 94.25 176.76 L94.25 218.71 C94.25 228.33 86.46 236.12 76.84 236.12 L57.26 236.12 C47.64 236.12 39.85 228.33 39.85 218.71 Z"/>
+  <path fill="url(#kp4s-top-glow)" d="M39.85 218.71 L39.85 176.76 C39.85 98.6 107.43 61.31 179.59 19.64 C188.44 14.54 199.75 17.57 204.86 26.41 L213.56 41.49 C218.67 50.34 215.64 61.65 206.79 66.76 C124.73 114.13 94.25 136.2 94.25 176.76 L94.25 218.71 C94.25 228.33 86.46 236.12 76.84 236.12 L57.26 236.12 C47.64 236.12 39.85 228.33 39.85 218.71 Z"/>
+</svg>

@@ -43,7 +43,7 @@ languages = ["English", "SimpChinese"]
 displayLanguageSelector = true
 # Becomes MUI_ICON in install.nsi. nsis/mod.rs dunce::canonicalizes it after the
 # CLI chdirs to this file's directory, so the path is relative to the repo root.
-installerIcon = "assets/branding/kytrix_bordered.ico"
+installerIcon = "assets/branding/kytrix.ico"
 # NSIS 3.09 only accepts notset|true|false (system-DPI-aware), so the installer UI
 # is bitmap-stretched on scaled displays without this. NsisConfig has no DPI field
 # and is deny_unknown_fields, so the compiler directive rides on preinstallSection:
