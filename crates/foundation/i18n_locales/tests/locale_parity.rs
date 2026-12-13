@@ -120,4 +120,29 @@ fn embedded_locales_have_complete_key_and_placeholder_parity() {
             .as_deref(),
         Some("Add instrument tab")
     );
+    assert_eq!(
+        catalog
+            .try_text(Locale::ZhCn, "window.pane.select_instrument")
+            .as_deref(),
+        Some("选择标的")
+    );
+    assert_eq!(
+        catalog
+            .try_text(Locale::En, "window.pane.select_instrument")
+            .as_deref(),
+        Some("Select instrument")
+    );
+    for key in [
+        "widget.market_trade.select_instrument_prompt",
+        "widget.order_book.select_instrument_prompt",
+        "widget.perpetual_statistics.select_instrument_prompt",
+    ] {
+        let en = catalog.try_text(Locale::En, key).expect("en prompt");
+        let zh = catalog.try_text(Locale::ZhCn, key).expect("zh prompt");
+        assert!(
+            !en.to_lowercase().contains("top left"),
+            "stale en {key}: {en}"
+        );
+        assert!(!zh.contains("左上角"), "stale zh {key}: {zh}");
+    }
 }

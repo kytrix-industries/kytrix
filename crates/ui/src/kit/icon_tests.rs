@@ -51,6 +51,22 @@ fn all_phosphor_icons_parse_rasterize_with_unique_resource_ids() {
         IconName::from_resource_id(crate::resources::ResourceId(0xFF00_FFFF)),
         None
     );
+
+    let brand_and_coins = [
+        IconName::Coins,
+        IconName::BrandBinance,
+        IconName::BrandOkx,
+        IconName::BrandHyperliquid,
+        IconName::BrandLongbridge,
+        IconName::BrandPolymarket,
+    ];
+    let mut svgs = AHashSet::with_capacity(brand_and_coins.len());
+    for icon in brand_and_coins {
+        assert!(svgs.insert(icon.svg_source()));
+        let img = rasterize_icon_with_budget(icon, 24, 8 * 1024 * 1024);
+        assert_eq!((img.width, img.height), (24, 24));
+        assert!(img.pixels.as_chunks::<4>().0.iter().any(|p| p[3] > 0));
+    }
 }
 
 #[test]
@@ -71,21 +87,30 @@ fn icon_dynamically_rerasterizes_on_dpi_change_and_matches_physical_size() {
             ScaleFactor::ONE,
         )
         .expect("win");
-    let icon_node = {
+    let icon_nodes = {
         let mut ctx = UiContext::new(app.window_mut(win).expect("win"), Theme::dark());
         let root = ctx.root();
-        ctx.set_layout_style(root, LayoutStyle::default().fill());
-        let btn = ctx.mount_box_plain(
-            root,
-            LayoutStyle::default()
-                .row()
-                .size(px(20.0), px(20.0))
-                .align_center()
-                .justify_center(),
-        );
-        Icon::new(IconName::SquareSplitHorizontal)
-            .size(px(12.0))
-            .mount(&mut ctx, btn)
+        ctx.set_layout_style(root, LayoutStyle::default().fill().row());
+        [
+            IconName::SquareSplitHorizontal,
+            IconName::Coins,
+            IconName::BrandBinance,
+            IconName::BrandOkx,
+            IconName::BrandHyperliquid,
+            IconName::BrandLongbridge,
+            IconName::BrandPolymarket,
+        ]
+        .map(|name| {
+            let btn = ctx.mount_box_plain(
+                root,
+                LayoutStyle::default()
+                    .row()
+                    .size(px(20.0), px(20.0))
+                    .align_center()
+                    .justify_center(),
+            );
+            Icon::new(name).size(px(12.0)).mount(&mut ctx, btn)
+        })
     };
 
     for (scale, expected_px) in [(1.0f32, 12u32), (1.25, 15), (1.5, 18), (2.0, 24)] {
@@ -96,12 +121,14 @@ fn icon_dynamically_rerasterizes_on_dpi_change_and_matches_physical_size() {
         );
         app.step_window(win, 16.0).expect("step");
         let w = app.window(win).expect("win");
-        let phys = w.node_geometry(icon_node).expect("geom").physical_rect;
-        let img = w.image_content(icon_node).expect("img");
-        assert_eq!((phys[2] as u32, phys[3] as u32), (expected_px, expected_px));
-        assert_eq!(
-            (img.image.width, img.image.height),
-            (expected_px, expected_px)
-        );
+        for icon_node in icon_nodes {
+            let phys = w.node_geometry(icon_node).expect("geom").physical_rect;
+            let img = w.image_content(icon_node).expect("img");
+            assert_eq!((phys[2] as u32, phys[3] as u32), (expected_px, expected_px));
+            assert_eq!(
+                (img.image.width, img.image.height),
+                (expected_px, expected_px)
+            );
+        }
     }
 }

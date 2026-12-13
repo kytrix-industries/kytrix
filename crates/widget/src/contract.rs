@@ -327,6 +327,13 @@ impl<W: InstrumentTabWidget> TabbedInstrumentHost<W> {
             .and_then(|t| t.selection.clone())
     }
 
+    pub fn selection_for_tab(&self, tab_id: &TabId) -> Option<InstrumentSelection> {
+        self.tabs
+            .iter()
+            .find(|t| &t.id == tab_id)
+            .and_then(|t| t.selection.clone())
+    }
+
     pub fn tab_headers(&self, host: &WidgetHost) -> Vec<TabHeaderItem> {
         self.tabs
             .iter()
@@ -668,6 +675,7 @@ pub(crate) trait ErasedWidget {
     ) -> FollowOutcome;
     fn active_tab_id(&self) -> Option<TabId>;
     fn active_selection(&self) -> Option<InstrumentSelection>;
+    fn selection_for_tab(&self, tab_id: &TabId) -> Option<InstrumentSelection>;
     fn tab_headers(&self, host: &WidgetHost) -> Option<Vec<TabHeaderItem>>;
     fn activate_tab_by_id(&mut self, tab_id: &TabId, ctx: &mut WidgetContext<'_>) -> bool;
     fn add_tab(
@@ -734,6 +742,10 @@ impl<W: Widget> ErasedWidget for PlainWidgetAdapter<W> {
     }
 
     fn active_selection(&self) -> Option<InstrumentSelection> {
+        None
+    }
+
+    fn selection_for_tab(&self, _tab_id: &TabId) -> Option<InstrumentSelection> {
         None
     }
 
@@ -853,6 +865,10 @@ impl<W: InstrumentTabWidget> ErasedWidget for TabbedInstrumentHost<W> {
 
     fn active_selection(&self) -> Option<InstrumentSelection> {
         self.active_selection()
+    }
+
+    fn selection_for_tab(&self, tab_id: &TabId) -> Option<InstrumentSelection> {
+        TabbedInstrumentHost::selection_for_tab(self, tab_id)
     }
 
     fn tab_headers(&self, host: &WidgetHost) -> Option<Vec<TabHeaderItem>> {

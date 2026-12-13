@@ -1,7 +1,7 @@
 use ahash::AHashMap;
 use data_core::Decimal;
 use serde::{Deserialize, Serialize};
-use smol_str::SmolStr;
+use smol_str::{SmolStr, format_smolstr};
 
 use crate::venue::{CapabilityId, CapabilitySet, ScopeDescriptor, VenueId, VenueRoute};
 
@@ -86,6 +86,7 @@ pub struct ListingInfo {
     pub status: ListingStatus,
     pub base: SmolStr,
     pub quote: SmolStr,
+    pub settle: Option<SmolStr>,
     pub display_name: SmolStr,
     pub native_symbol: SmolStr,
     pub price_tick: Decimal,
@@ -102,6 +103,33 @@ impl ListingInfo {
 
     pub fn qty_decimals(&self) -> u32 {
         self.qty_step.normalize().scale()
+    }
+
+    pub fn unified_symbol(&self) -> SmolStr {
+        match self.kind {
+            InstrumentKind::Spot => {
+                if self.key.route.venue == VenueId::Longbridge {
+                    self.native_symbol.clone()
+                } else {
+                    format_smolstr!("{}/{}", self.base, self.quote)
+                }
+            }
+            InstrumentKind::Perpetual => {
+                let settle = self
+                    .settle
+                    .as_deref()
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or(self.quote.as_str());
+                format_smolstr!("{}/{}:{settle}", self.base, self.quote)
+            }
+            InstrumentKind::Outcome => {
+                if !self.display_name.is_empty() {
+                    self.display_name.clone()
+                } else {
+                    self.native_symbol.clone()
+                }
+            }
+        }
     }
 }
 

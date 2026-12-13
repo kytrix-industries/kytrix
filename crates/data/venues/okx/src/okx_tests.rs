@@ -814,7 +814,9 @@ fn parsing_all_domain_types_and_malformed_inputs() {
     let live_spot = parse_instrument(OkxScope::Spot, &spot, base_spot_instrument()).unwrap();
     assert_eq!(live_spot.kind, InstrumentKind::Spot);
     assert_eq!(live_spot.status, ListingStatus::Trading);
+    assert_eq!(live_spot.settle, None);
     assert_eq!(live_spot.display_name, "BTC/USDT");
+    assert_eq!(live_spot.unified_symbol(), "BTC/USDT");
     assert_eq!(live_spot.quantity_kind, QuantityKind::BaseUnits);
     assert_eq!(live_spot.contract_size, None);
 
@@ -844,7 +846,9 @@ fn parsing_all_domain_types_and_malformed_inputs() {
 
     let live_swap = parse_instrument(OkxScope::Swap, &swap, base_swap_instrument()).unwrap();
     assert_eq!(live_swap.kind, InstrumentKind::Perpetual);
+    assert_eq!(live_swap.settle.as_deref(), Some("USDT"));
     assert_eq!(live_swap.display_name, "BTC/USDT PERP");
+    assert_eq!(live_swap.unified_symbol(), "BTC/USDT:USDT");
     assert_eq!(live_swap.contract_size, Some(d("0.01")));
     assert_eq!(live_swap.quantity_kind, QuantityKind::Contracts);
 
@@ -857,6 +861,8 @@ fn parsing_all_domain_types_and_malformed_inputs() {
     let inv_parsed = parse_instrument(OkxScope::Swap, &swap, inv_swap).unwrap();
     assert_eq!(inv_parsed.base, "BTC");
     assert_eq!(inv_parsed.quote, "USD");
+    assert_eq!(inv_parsed.settle.as_deref(), Some("BTC"));
+    assert_eq!(inv_parsed.unified_symbol(), "BTC/USD:BTC");
 
     let mut bad = base_swap_instrument();
     bad.ct_type = s("quanto");

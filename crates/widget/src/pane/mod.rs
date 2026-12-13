@@ -7,7 +7,7 @@ pub mod workspace;
 
 pub use chrome::{
     ChromeAction, PANE_POPOVER_Z_INDEX, PaneChrome, PaneChromeNodes, mount_follow_picker_popover,
-    mount_split_menu_popover,
+    mount_split_menu_popover, venue_brand_icon,
 };
 pub use drag::{
     DRAG_THRESHOLD_PX, DROP_PREVIEW_Z_INDEX, DragOrigin, DropPreviewOverlay, DropTarget,

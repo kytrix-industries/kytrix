@@ -84,7 +84,7 @@ pub fn assert_contained_within(window: &Window, child: NodeId, container: NodeId
 }
 
 pub fn assert_no_visible_text_overlap(window: &Window) {
-    let texts: Vec<DomDumpNode> = dump_dom_nodes(window)
+    let texts: Vec<(DomDumpNode, [f32; 4])> = dump_dom_nodes(window)
         .into_iter()
         .filter(|n| {
             n.visible
@@ -93,36 +93,59 @@ pub fn assert_no_visible_text_overlap(window: &Window) {
                 && n.height > 1.0
                 && n.text.as_deref().is_some_and(|t| !t.trim().is_empty())
         })
+        .filter_map(|n| clipped_text_rect(window, &n).map(|r| (n, r)))
         .collect();
 
     for i in 0..texts.len() {
         for j in (i + 1)..texts.len() {
-            let a = &texts[i];
-            let b = &texts[j];
+            let (a, ar) = &texts[i];
+            let (b, br) = &texts[j];
             if a.z_index != b.z_index {
                 continue;
             }
             if has_higher_z_ancestor(window, a.id) != has_higher_z_ancestor(window, b.id) {
                 continue;
             }
-            let ox = (a.x + a.width).min(b.x + b.width) - a.x.max(b.x);
-            let oy = (a.y + a.height).min(b.y + b.height) - a.y.max(b.y);
+            let ox = ar[2].min(br[2]) - ar[0].max(br[0]);
+            let oy = ar[3].min(br[3]) - ar[1].max(br[1]);
             assert!(
                 ox <= 1.5 || oy <= 1.5,
                 "overlapping visible texts: {:?} ({:.1},{:.1} {:.1}x{:.1}) vs {:?} ({:.1},{:.1} {:.1}x{:.1})",
                 a.text,
-                a.x,
-                a.y,
-                a.width,
-                a.height,
+                ar[0],
+                ar[1],
+                ar[2] - ar[0],
+                ar[3] - ar[1],
                 b.text,
-                b.x,
-                b.y,
-                b.width,
-                b.height
+                br[0],
+                br[1],
+                br[2] - br[0],
+                br[3] - br[1]
             );
         }
     }
+}
+
+fn clipped_text_rect(window: &Window, node: &DomDumpNode) -> Option<[f32; 4]> {
+    let mut x0 = node.x;
+    let mut y0 = node.y;
+    let mut x1 = node.x + node.width;
+    let mut y1 = node.y + node.height;
+    let mut cur = window.parent(node.id);
+    while let Some(anc) = cur {
+        if let Some(ls) = window.layout_style(anc)
+            && !matches!(ls.clip, ui::style::Clip::None)
+            && let Some(geom) = window.node_geometry(anc)
+        {
+            let r = geom.world_rect;
+            x0 = x0.max(r.origin.x.value());
+            y0 = y0.max(r.origin.y.value());
+            x1 = x1.min(r.origin.x.value() + r.size.width.value());
+            y1 = y1.min(r.origin.y.value() + r.size.height.value());
+        }
+        cur = window.parent(anc);
+    }
+    ((x1 - x0) > 1.0 && (y1 - y0) > 1.0).then_some([x0, y0, x1, y1])
 }
 
 fn has_higher_z_ancestor(window: &Window, mut node: NodeId) -> i32 {

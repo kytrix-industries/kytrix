@@ -103,12 +103,21 @@ fn append_exchange_listings(
             continue;
         };
         let display_name = format_smolstr!("{}/{}", sym.base_asset, sym.quote_asset);
+        let settle = match scope {
+            BinanceScope::Spot => None,
+            BinanceScope::UsdMPerp => Some(
+                sym.margin_asset
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or_else(|| sym.quote_asset.clone()),
+            ),
+        };
         out.push(ListingInfo {
             key: ListingKey::new(route.clone(), sym.symbol.clone()),
             kind,
             status: map_listing_status(sym.status.as_str()),
             base: sym.base_asset,
             quote: sym.quote_asset,
+            settle,
             display_name,
             native_symbol: sym.symbol,
             price_tick,

@@ -186,6 +186,7 @@ pub(crate) async fn fetch_us_catalog(
             status: ListingStatus::Trading,
             base: entry.code,
             quote: SmolStr::new_static("USD"),
+            settle: None,
             display_name,
             native_symbol,
             price_tick: Decimal::new(1, 2),

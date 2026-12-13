@@ -152,6 +152,7 @@ fn make_listing(route: &VenueRoute, symbol: &str, base: &str, kind: InstrumentKi
         status: ListingStatus::Trading,
         base: SmolStr::new(base),
         quote: SmolStr::new_static("USDT"),
+        settle: perp.then(|| SmolStr::new_static("USDT")),
         display_name: if perp {
             format_smolstr!("{base}/USDT:USDT")
         } else {

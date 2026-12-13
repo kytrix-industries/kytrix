@@ -370,6 +370,7 @@ fn listing_entry(
         status: ListingStatus::Trading,
         base: SmolStr::new(base),
         quote: SmolStr::new(quote),
+        settle: (kind == InstrumentKind::Perpetual).then(|| SmolStr::new(quote)),
         display_name: format_smolstr!("{base}/{quote}"),
         native_symbol: SmolStr::new(symbol),
         price_tick: parse_decimal("0.01").expect("price tick"),

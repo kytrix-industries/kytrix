@@ -1419,9 +1419,12 @@ async fn catalog_and_socket_token_http_paths() {
     assert_eq!(catalog.scopes.len(), 1);
     assert_eq!(catalog.listings.len(), 3);
     assert_eq!(catalog.listings[0].kind, InstrumentKind::Spot);
+    assert_eq!(catalog.listings[0].settle, None);
     assert_eq!(catalog.listings[0].native_symbol, "AAPL.US");
+    assert_eq!(catalog.listings[0].unified_symbol(), "AAPL.US");
     assert_eq!(catalog.listings[1].display_name, "EMPTY");
     assert_eq!(catalog.listings[2].native_symbol, "BRK.B.US");
+    assert_eq!(catalog.listings[2].unified_symbol(), "BRK.B.US");
 
     let bad_url_adapter = LongbridgeAdapter::with_endpoints(LongbridgeEndpoints {
         nasdaq_listed_url: SmolStr::new_static(":::bad"),

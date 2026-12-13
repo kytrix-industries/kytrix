@@ -900,7 +900,7 @@ widget:
     outcome_tokens: 结果代币
     price_with_unit: 价格（%{unit}）
     select_instrument: 选择标的
-    select_instrument_prompt: <p align="center">请从左上角的标的物选择器中选择标的</p>
+    select_instrument_prompt: 请选择标的以查看实时成交
     table: 最近市场成交
   prediction_market:
     book:
@@ -1014,7 +1014,7 @@ widget:
     price_with_unit: 价格（%{unit}）
     rows: '%{count} 行'
     select_instrument: 选择标的
-    select_instrument_prompt: <p align="center">请从左上角的标的物选择器中选择标的</p>
+    select_instrument_prompt: 请选择标的以查看盘口深度
     spread: 价差 %{value}
     total_with_unit: 累计（%{unit}）
     visible_rows: 订单簿可见行数
@@ -1041,7 +1041,7 @@ widget:
     position_ratio: 持仓比
     refresh_now: 立即刷新统计数据
     select_instrument: 选择标的
-    select_instrument_prompt: <p align="center">请从左上角的标的物选择器中选择永续合约标的</p>
+    select_instrument_prompt: 请选择永续合约标的以查看统计数据
     sell_volume: 卖出量
     short_accounts: 空头账户
     short_positions: 空头持仓
@@ -1204,6 +1204,7 @@ window:
     drag_handle: 拖动面板
     follow_group: 跟随分组
     follow_none: 无分组
+    select_instrument: 选择标的
     select_widget: 选择部件
     split: 拆分面板
     split_keep_bottom: 纵向拆分并停留在下方

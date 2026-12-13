@@ -104,6 +104,7 @@ fn perp_listing(route: &VenueRoute, base: &str, quote: &str, symbol: &str) -> Li
         status: ListingStatus::Trading,
         base: SmolStr::new(base),
         quote: SmolStr::new(quote),
+        settle: Some(SmolStr::new(quote)),
         display_name: SmolStr::new(symbol),
         native_symbol: SmolStr::new(symbol),
         price_tick: parse_dec("0.01"),
@@ -121,6 +122,7 @@ fn spot_listing(route: &VenueRoute, base: &str, quote: &str, symbol: &str) -> Li
         status: ListingStatus::Trading,
         base: SmolStr::new(base),
         quote: SmolStr::new(quote),
+        settle: None,
         display_name: SmolStr::new(symbol),
         native_symbol: SmolStr::new(symbol),
         price_tick: parse_dec("0.01"),
@@ -1306,5 +1308,18 @@ fn multi_tab_warm_cache_workspace_restore_follow_sync_and_spot_rejection() {
 
     block_btc.store(false, Ordering::Release);
     harness.pump_until_idle(60);
+
+    let final_tabs = harness
+        .manager
+        .stage()
+        .pane_tab_headers(&primary_pane_id, &harness.host)
+        .expect("tabs");
+    for tab in &final_tabs {
+        assert!(
+            !tab.label.contains('·'),
+            "perpetual statistics tab label must not include timeframe suffix: {}",
+            tab.label
+        );
+    }
     assert_no_visible_text_overlap(harness.window());
 }

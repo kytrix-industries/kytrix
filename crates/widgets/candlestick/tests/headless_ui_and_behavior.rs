@@ -79,6 +79,7 @@ impl MockCandlestickHub {
             status: ListingStatus::Trading,
             base: SmolStr::new_static("BTC"),
             quote: SmolStr::new_static("USDT"),
+            settle: None,
             display_name: SmolStr::new_static("BTC/USDT"),
             native_symbol: SmolStr::new_static("BTCUSDT"),
             price_tick: parse_decimal("0.01").unwrap(),
@@ -372,7 +373,9 @@ fn visible_splitters(window: &ui::app::Window, main_row: NodeId) -> Vec<NodeId> 
         .filter(|&n| {
             window.z_index(n) == 12
                 && window.layout_style(n).is_some_and(|l| !l.is_display_none())
-                && window.node_rect(n).is_some_and(|r| r.size.width.value() > 100.0)
+                && window
+                    .node_rect(n)
+                    .is_some_and(|r| r.size.width.value() > 100.0)
         })
         .collect();
     out.sort_by(|&a, &b| {
@@ -604,21 +607,41 @@ fn per_pane_gpu_clipping_prevents_main_and_subplot_overflow_pixel_verified() {
     let img_after_macd_zoom = h.readback();
 
     assert!(
-        region_changed_pixels(&img_after_main_zoom, &img_after_macd_zoom, macd.row_rect, dpr) > 20,
+        region_changed_pixels(
+            &img_after_main_zoom,
+            &img_after_macd_zoom,
+            macd.row_rect,
+            dpr
+        ) > 20,
         "MACD pane must visually update when MACD Y-axis is zoomed"
     );
     assert_eq!(
-        region_changed_pixels(&img_after_main_zoom, &img_after_macd_zoom, main.row_rect, dpr),
+        region_changed_pixels(
+            &img_after_main_zoom,
+            &img_after_macd_zoom,
+            main.row_rect,
+            dpr
+        ),
         0,
         "Main pane must be unaffected when MACD Y-axis is zoomed"
     );
     assert_eq!(
-        region_changed_pixels(&img_after_main_zoom, &img_after_macd_zoom, vol.row_rect, dpr),
+        region_changed_pixels(
+            &img_after_main_zoom,
+            &img_after_macd_zoom,
+            vol.row_rect,
+            dpr
+        ),
         0,
         "VOL pane must be unaffected when MACD Y-axis is zoomed"
     );
     assert_eq!(
-        region_changed_pixels(&img_after_main_zoom, &img_after_macd_zoom, rsi.row_rect, dpr),
+        region_changed_pixels(
+            &img_after_main_zoom,
+            &img_after_macd_zoom,
+            rsi.row_rect,
+            dpr
+        ),
         0,
         "RSI pane must be unaffected when MACD Y-axis is zoomed"
     );
@@ -743,12 +766,30 @@ fn full_width_splitter_hover_hides_all_crosshair_and_resizes_only_adjacent_panes
             "vertical crosshair must synchronize across all panes"
         );
     }
-    assert!(h.window().node_motion(main.crosshair_h).opacity.unwrap_or(0.0) > 0.9);
-    assert!(h.window().node_motion(main.hover_y_pill).opacity.unwrap_or(0.0) > 0.9);
+    assert!(
+        h.window()
+            .node_motion(main.crosshair_h)
+            .opacity
+            .unwrap_or(0.0)
+            > 0.9
+    );
+    assert!(
+        h.window()
+            .node_motion(main.hover_y_pill)
+            .opacity
+            .unwrap_or(0.0)
+            > 0.9
+    );
     assert!(h.window().node_motion(hover_x_pill).opacity.unwrap_or(0.0) > 0.9);
     for p in [&vol, &macd, &rsi, &kdj] {
         assert!(h.window().node_motion(p.crosshair_h).opacity.unwrap_or(0.0) < 0.05);
-        assert!(h.window().node_motion(p.hover_y_pill).opacity.unwrap_or(0.0) < 0.05);
+        assert!(
+            h.window()
+                .node_motion(p.hover_y_pill)
+                .opacity
+                .unwrap_or(0.0)
+                < 0.05
+        );
     }
 
     let splitters = visible_splitters(h.window(), main.row);
@@ -773,7 +814,13 @@ fn full_width_splitter_hover_hides_all_crosshair_and_resizes_only_adjacent_panes
     for p in [&main, &vol, &macd, &rsi, &kdj] {
         assert!(h.window().node_motion(p.crosshair_v).opacity.unwrap_or(0.0) < 0.05);
         assert!(h.window().node_motion(p.crosshair_h).opacity.unwrap_or(0.0) < 0.05);
-        assert!(h.window().node_motion(p.hover_y_pill).opacity.unwrap_or(0.0) < 0.05);
+        assert!(
+            h.window()
+                .node_motion(p.hover_y_pill)
+                .opacity
+                .unwrap_or(0.0)
+                < 0.05
+        );
     }
     assert!(h.window().node_motion(hover_x_pill).opacity.unwrap_or(0.0) < 0.05);
 
@@ -861,7 +908,13 @@ fn pane_top_right_actions_reorder_close_persistence_and_hover_crosshair_suppress
         macd.plot_rect.origin.y.value() + macd.plot_rect.size.height.value() * 0.5,
     );
     h.pump_frames(3, 16.6);
-    assert!(h.window().node_motion(macd.crosshair_h).opacity.unwrap_or(0.0) > 0.9);
+    assert!(
+        h.window()
+            .node_motion(macd.crosshair_h)
+            .opacity
+            .unwrap_or(0.0)
+            > 0.9
+    );
 
     let macd_up =
         find_pane_button(h.window(), "Move pane up", "MACD").expect("MACD move-up button");
@@ -872,10 +925,20 @@ fn pane_top_right_actions_reorder_close_persistence_and_hover_crosshair_suppress
     );
     h.pump_frames(3, 16.6);
     assert!(
-        h.window().node_motion(macd.crosshair_h).opacity.unwrap_or(0.0) < 0.05,
+        h.window()
+            .node_motion(macd.crosshair_h)
+            .opacity
+            .unwrap_or(0.0)
+            < 0.05,
         "hovering pane top-right action bar must hide crosshair"
     );
-    assert!(h.window().node_motion(macd.hover_y_pill).opacity.unwrap_or(0.0) < 0.05);
+    assert!(
+        h.window()
+            .node_motion(macd.hover_y_pill)
+            .opacity
+            .unwrap_or(0.0)
+            < 0.05
+    );
     assert!(h.window().node_motion(hover_x_pill).opacity.unwrap_or(0.0) < 0.05);
     assert!(
         find_pane_button(h.window(), "Move pane up", "MACD").is_some(),
@@ -905,7 +968,10 @@ fn pane_top_right_actions_reorder_close_persistence_and_hover_crosshair_suppress
     let rsi_close = find_pane_button(h.window(), "Close pane", "RSI").expect("RSI close button");
     let rsi_reset_panel = h.window().parent(rsi_reset_btn).expect("reset panel");
     let rsi_actions_panel = h.window().parent(rsi_close).expect("actions panel");
-    let reset_panel_rect = h.window().node_rect(rsi_reset_panel).expect("reset panel rect");
+    let reset_panel_rect = h
+        .window()
+        .node_rect(rsi_reset_panel)
+        .expect("reset panel rect");
     let actions_panel_rect = h
         .window()
         .node_rect(rsi_actions_panel)
@@ -916,7 +982,8 @@ fn pane_top_right_actions_reorder_close_persistence_and_hover_crosshair_suppress
         reset_panel_rect.size
     );
     assert!(
-        (reset_panel_rect.size.height.value() - actions_panel_rect.size.height.value()).abs() <= 0.5,
+        (reset_panel_rect.size.height.value() - actions_panel_rect.size.height.value()).abs()
+            <= 0.5,
         "reset Y panel height must match hover actions panel height"
     );
     assert_eq!(
@@ -1716,4 +1783,238 @@ fn crosshair_hover_pills_and_hairlines_align_physical_pixels_at_125_dpi() {
         }
     }
     assert!(glyph_rows >= 10);
+}
+
+#[test]
+fn candlestick_top_toolbar_omits_symbol_picker_and_tab_coins_replaces_instrument() {
+    let _g = COUNTER_GATE.read().unwrap();
+    let hub = Arc::new(MockCandlestickHub::new());
+    let binance_perp_route =
+        VenueRoute::new_static(VenueId::Binance, market_model::BINANCE_USD_M_PERP);
+    let okx_swap_route = VenueRoute::new_static(VenueId::Okx, market_model::OKX_SWAP);
+    let caps = CapabilitySet::EMPTY
+        .with(CapabilityId::Candlesticks)
+        .with(CapabilityId::Tickers);
+    let btc_perp_key = ListingKey::new(binance_perp_route.clone(), "BTCUSDT");
+    let okx_inv_key = ListingKey::new(okx_swap_route.clone(), "BTC-USD-SWAP");
+    let btc_perp_info = ListingInfo {
+        key: btc_perp_key.clone(),
+        kind: InstrumentKind::Perpetual,
+        status: ListingStatus::Trading,
+        base: SmolStr::new_static("BTC"),
+        quote: SmolStr::new_static("USDT"),
+        settle: Some(SmolStr::new_static("USDT")),
+        display_name: SmolStr::new_static("BTC/USDT"),
+        native_symbol: SmolStr::new_static("BTCUSDT"),
+        price_tick: parse_decimal("0.1").unwrap(),
+        qty_step: parse_decimal("0.001").unwrap(),
+        contract_size: None,
+        quantity_kind: QuantityKind::BaseUnits,
+        capabilities: caps,
+    };
+    let okx_inv_info = ListingInfo {
+        key: okx_inv_key.clone(),
+        kind: InstrumentKind::Perpetual,
+        status: ListingStatus::Trading,
+        base: SmolStr::new_static("BTC"),
+        quote: SmolStr::new_static("USD"),
+        settle: Some(SmolStr::new_static("BTC")),
+        display_name: SmolStr::new_static("BTC/USD PERP"),
+        native_symbol: SmolStr::new_static("BTC-USD-SWAP"),
+        price_tick: parse_decimal("0.1").unwrap(),
+        qty_step: parse_decimal("1").unwrap(),
+        contract_size: Some(parse_decimal("100").unwrap()),
+        quantity_kind: QuantityKind::Contracts,
+        capabilities: caps,
+    };
+    hub.inner.set_catalog(
+        vec![
+            ScopeDescriptor {
+                route: binance_perp_route.clone(),
+                capabilities: caps,
+                has_catalog: true,
+            },
+            ScopeDescriptor {
+                route: okx_swap_route.clone(),
+                capabilities: caps,
+                has_catalog: true,
+            },
+        ],
+        vec![btc_perp_info, okx_inv_info],
+    );
+    for route in [&binance_perp_route, &okx_swap_route] {
+        hub.inner.state.write().timeframes.insert(
+            route.clone(),
+            vec![
+                TimeFrame::Minute1,
+                TimeFrame::Minute5,
+                TimeFrame::Minute15,
+                TimeFrame::Hour1,
+            ],
+        );
+        hub.inner
+            .state
+            .write()
+            .adjustments
+            .insert(route.clone(), vec![Adjustment::None]);
+    }
+    hub.set_on_candles(|_| Ok(make_candles(60, 1_700_000_000_000, 60_000)));
+
+    let hub_fmt = Arc::clone(&hub);
+    let mut h = WidgetTestHarness::for_tabbed_widget::<CandlestickWidget>(
+        vec![InstrumentTabSpec {
+            id: TabId::new_static("t-main"),
+            selection: None,
+            pinned: true,
+            config: VersionedWidgetConfig::encode(&CandlestickTabConfig::default()).ok(),
+        }],
+        0,
+        move |_rt, services, host| {
+            let hub_for_fmt = Arc::clone(&hub_fmt);
+            host.set_instrument_formatter(move |sel| {
+                hub_for_fmt
+                    .inner
+                    .snapshot()
+                    .get(&sel.listing)
+                    .map(ListingInfo::unified_symbol)
+                    .unwrap_or_else(|| sel.listing.symbol.clone())
+            });
+            services.insert::<dyn CatalogReader>(Arc::clone(&hub_fmt) as Arc<dyn CatalogReader>);
+            services
+                .insert::<dyn MarketDataSource>(Arc::clone(&hub_fmt) as Arc<dyn MarketDataSource>);
+        },
+    );
+    h.pump_frames(4, 16.6);
+
+    let pane_id = h.primary_pane.clone();
+    let chrome = h
+        .manager
+        .stage()
+        .pane_chrome_nodes(&pane_id)
+        .expect("chrome");
+
+    let is_descendant = |w: &ui::app::Window, mut node: NodeId, ancestor: NodeId| -> bool {
+        loop {
+            if node == ancestor {
+                return true;
+            }
+            let Some(p) = w.parent(node) else {
+                return false;
+            };
+            node = p;
+        }
+    };
+
+    let pick_buttons_empty: Vec<ui::headless::DomDumpNode> =
+        widget::test_support::assertions::dom_nodes(h.window())
+            .into_iter()
+            .filter(|n| {
+                n.visible
+                    && n.a11y_role == Some(accesskit::Role::Button)
+                    && n.a11y_label.as_deref() == Some("Select instrument")
+            })
+            .collect();
+    assert_eq!(
+        pick_buttons_empty.len(),
+        2,
+        "empty state should only have tab coins button + centered empty CTA button, got {pick_buttons_empty:?}"
+    );
+    let empty_cta = pick_buttons_empty
+        .iter()
+        .find(|n| !is_descendant(h.window(), n.id, chrome.left_slot))
+        .expect("centered empty CTA button");
+
+    let btc_sel = InstrumentSelection::new(btc_perp_key);
+    let okx_sel = InstrumentSelection::new(okx_inv_key);
+    h.spy.queue_picker_selection(btc_sel.clone());
+    h.click(
+        empty_cta.x + empty_cta.width * 0.5,
+        empty_cta.y + empty_cta.height * 0.5,
+    );
+    h.pump_until(Duration::from_secs(3), |harness| {
+        harness.visible_texts().iter().any(|t| t.starts_with("O "))
+    });
+
+    let headers_loaded = h
+        .manager
+        .stage()
+        .pane_tab_headers(&pane_id, &h.host)
+        .expect("headers");
+    assert_eq!(headers_loaded[0].label, "BTC/USDT:USDT · 1m");
+
+    let pick_buttons_loaded: Vec<ui::headless::DomDumpNode> =
+        widget::test_support::assertions::dom_nodes(h.window())
+            .into_iter()
+            .filter(|n| {
+                n.visible
+                    && n.a11y_role == Some(accesskit::Role::Button)
+                    && n.a11y_label.as_deref() == Some("Select instrument")
+            })
+            .collect();
+    assert_eq!(
+        pick_buttons_loaded.len(),
+        1,
+        "loaded candlestick must have only the active tab coins button (no toolbar symbol button)"
+    );
+    assert!(
+        is_descendant(h.window(), pick_buttons_loaded[0].id, chrome.left_slot),
+        "only Select instrument button must live inside pane tab strip"
+    );
+
+    h.click_text("15m");
+    h.pump_frames(4, 16.6);
+    let headers_15m = h
+        .manager
+        .stage()
+        .pane_tab_headers(&pane_id, &h.host)
+        .expect("headers");
+    assert_eq!(headers_15m[0].label, "BTC/USDT:USDT · 15m");
+
+    let tab_coins = widget::test_support::assertions::dom_nodes(h.window())
+        .into_iter()
+        .find(|n| {
+            n.visible
+                && n.a11y_role == Some(accesskit::Role::Button)
+                && n.a11y_label.as_deref() == Some("Select instrument")
+                && is_descendant(h.window(), n.id, chrome.left_slot)
+        })
+        .expect("active tab coins button");
+    h.spy.queue_picker_selection(okx_sel.clone());
+    h.click(
+        tab_coins.x + tab_coins.width * 0.5,
+        tab_coins.y + tab_coins.height * 0.5,
+    );
+    h.pump_frames(6, 16.6);
+
+    let reqs = h.spy.picker_requests();
+    let last_req = reqs.last().expect("picker request");
+    assert_eq!(
+        last_req.purpose,
+        widget::services::InstrumentPickerPurpose::ReplaceTab
+    );
+    assert_eq!(last_req.current, Some(btc_sel));
+
+    let headers_okx = h
+        .manager
+        .stage()
+        .pane_tab_headers(&pane_id, &h.host)
+        .expect("headers");
+    assert_eq!(headers_okx[0].label, "BTC/USD:BTC · 15m");
+    assert_eq!(headers_okx[0].selection, Some(okx_sel));
+
+    let mut stack = vec![h.window().children(chrome.left_slot)[0]];
+    let mut saw_okx_brand = false;
+    while let Some(node) = stack.pop() {
+        if let Some(img) = h.window().image_content(node)
+            && img.resource_id == ui::kit::icon::IconName::BrandOkx.resource_id()
+        {
+            saw_okx_brand = true;
+            break;
+        }
+        for &ch in h.window().children(node).iter().rev() {
+            stack.push(ch);
+        }
+    }
+    assert!(saw_okx_brand, "replaced tab must switch to OKX brand icon");
+    assert_no_visible_text_overlap(h.window());
 }

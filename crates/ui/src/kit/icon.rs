@@ -17,12 +17,21 @@ const ICON_RESOURCE_ID_BASE: u32 = 0xFF00_0000;
 const ICON_CACHE_MAX_BYTES: usize = 8 * 1024 * 1024;
 
 macro_rules! define_icons {
-    ($($variant:ident => $file:literal),* $(,)?) => {
+    (
+        phosphor { $($p_variant:ident => $p_file:literal),* $(,)? }
+        branding { $($b_variant:ident => $b_file:literal),* $(,)? }
+    ) => {
         #[repr(u8)]
         #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-        pub enum IconName { $($variant),* }
+        pub enum IconName {
+            $($p_variant,)*
+            $($b_variant,)*
+        }
         impl IconName {
-            pub const ALL: &'static [Self] = &[$(Self::$variant),*];
+            pub const ALL: &'static [Self] = &[
+                $(Self::$p_variant,)*
+                $(Self::$b_variant,)*
+            ];
             pub const fn resource_id(self) -> ResourceId {
                 ResourceId(ICON_RESOURCE_ID_BASE | (self as u32))
             }
@@ -32,7 +41,8 @@ macro_rules! define_icons {
             }
             pub const fn svg_source(self) -> &'static str {
                 match self {
-                    $(Self::$variant => include_str!(concat!("../../assets/phosphor-icons/assets/regular/", $file, ".svg"))),*
+                    $(Self::$p_variant => include_str!(concat!("../../assets/phosphor-icons/assets/regular/", $p_file, ".svg")),)*
+                    $(Self::$b_variant => include_str!(concat!("../../assets/branding/", $b_file, ".svg")),)*
                 }
             }
         }
@@ -40,31 +50,40 @@ macro_rules! define_icons {
 }
 
 define_icons! {
-    ChevronDown => "caret-down", ChevronUp => "caret-up", ChevronLeft => "caret-left",
-    ChevronRight => "caret-right", Check => "check", Minus => "minus", Plus => "plus",
-    Close => "x", Search => "magnifying-glass", Filter => "funnel",
-    Sliders => "sliders-horizontal", SortAsc => "sort-ascending", SortDesc => "sort-descending",
-    ArrowUp => "arrow-up", ArrowDown => "arrow-down", Refresh => "arrows-clockwise",
-    Copy => "copy", Pin => "push-pin", Lock => "lock", Eye => "eye", EyeOff => "eye-slash",
-    AlertTriangle => "warning", Info => "info", CheckCircle => "check-circle",
-    XCircle => "x-circle", Settings => "gear-six", Bell => "bell", Maximize => "square",
-    Restore => "copy-simple", Minimize => "minus", ExternalLink => "arrow-square-out",
-    Terminal => "terminal", VolumeOn => "speaker-high", VolumeOff => "speaker-slash",
-    Trash => "trash", Repeat => "repeat", Play => "play", Globe => "globe",
-    Grid => "squares-four", Layers => "stack", Wallet => "wallet", Calendar => "calendar-dots",
-    Activity => "pulse", Flame => "flame", Compass => "compass", Clock => "clock",
-    FilterOff => "funnel-x", ArrowLeft => "arrow-left", Link => "link",
-    DotsSixVertical => "dots-six-vertical",
-    NumberSquareOne => "number-square-one", NumberSquareTwo => "number-square-two",
-    NumberSquareThree => "number-square-three", NumberSquareFour => "number-square-four",
-    NumberSquareFive => "number-square-five", NumberSquareSix => "number-square-six",
-    NumberSquareSeven => "number-square-seven", NumberSquareEight => "number-square-eight",
-    NumberSquareNine => "number-square-nine", SquareLogo => "square-logo",
-    CirclesThreePlus => "circles-three-plus", CornersOut => "corners-out",
-    CornersIn => "corners-in", SquareSplitHorizontal => "square-split-horizontal",
-    ColumnsPlusRight => "columns-plus-right", ColumnsPlusLeft => "columns-plus-left",
-    RowsPlusBottom => "rows-plus-bottom", RowsPlusTop => "rows-plus-top",
-    LightningA => "lightning-a",
+    phosphor {
+        ChevronDown => "caret-down", ChevronUp => "caret-up", ChevronLeft => "caret-left",
+        ChevronRight => "caret-right", Check => "check", Minus => "minus", Plus => "plus",
+        Close => "x", Search => "magnifying-glass", Filter => "funnel",
+        Sliders => "sliders-horizontal", SortAsc => "sort-ascending", SortDesc => "sort-descending",
+        ArrowUp => "arrow-up", ArrowDown => "arrow-down", Refresh => "arrows-clockwise",
+        Copy => "copy", Pin => "push-pin", Lock => "lock", Eye => "eye", EyeOff => "eye-slash",
+        AlertTriangle => "warning", Info => "info", CheckCircle => "check-circle",
+        XCircle => "x-circle", Settings => "gear-six", Bell => "bell", Maximize => "square",
+        Restore => "copy-simple", Minimize => "minus", ExternalLink => "arrow-square-out",
+        Terminal => "terminal", VolumeOn => "speaker-high", VolumeOff => "speaker-slash",
+        Trash => "trash", Repeat => "repeat", Play => "play", Globe => "globe",
+        Grid => "squares-four", Layers => "stack", Wallet => "wallet", Calendar => "calendar-dots",
+        Activity => "pulse", Flame => "flame", Compass => "compass", Clock => "clock",
+        FilterOff => "funnel-x", ArrowLeft => "arrow-left", Link => "link",
+        DotsSixVertical => "dots-six-vertical",
+        NumberSquareOne => "number-square-one", NumberSquareTwo => "number-square-two",
+        NumberSquareThree => "number-square-three", NumberSquareFour => "number-square-four",
+        NumberSquareFive => "number-square-five", NumberSquareSix => "number-square-six",
+        NumberSquareSeven => "number-square-seven", NumberSquareEight => "number-square-eight",
+        NumberSquareNine => "number-square-nine", SquareLogo => "square-logo",
+        CirclesThreePlus => "circles-three-plus", CornersOut => "corners-out",
+        CornersIn => "corners-in", SquareSplitHorizontal => "square-split-horizontal",
+        ColumnsPlusRight => "columns-plus-right", ColumnsPlusLeft => "columns-plus-left",
+        RowsPlusBottom => "rows-plus-bottom", RowsPlusTop => "rows-plus-top",
+        LightningA => "lightning-a", Coins => "coins",
+    }
+    branding {
+        BrandBinance => "binance",
+        BrandOkx => "okx",
+        BrandHyperliquid => "hyperliquid",
+        BrandLongbridge => "longbridge",
+        BrandPolymarket => "polymarket",
+    }
 }
 
 struct IconLruEntry {

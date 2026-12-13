@@ -196,6 +196,7 @@ pub struct WorkspaceStage {
     gallery: GalleryOverlay,
     gallery_needs_refresh: bool,
     active_popover: Option<ActivePanePopover>,
+    last_catalog_generation: u64,
     document_dirty: bool,
 }
 
@@ -262,6 +263,7 @@ impl WorkspaceStage {
             gallery,
             gallery_needs_refresh: false,
             active_popover: None,
+            last_catalog_generation: env.host.catalog.generation(),
             document_dirty: false,
         };
 
@@ -2469,6 +2471,16 @@ impl WorkspaceStage {
                 ChromeAction::PinTab { pane_id, tab_id } => {
                     self.pin_tab(&pane_id, &tab_id, window, reactive, host);
                 }
+                ChromeAction::PickTabInstrument { pane_id, tab_id } => {
+                    self.request_instrument_picker(
+                        &pane_id,
+                        Some(tab_id),
+                        InstrumentPickerPurpose::ReplaceTab,
+                        window,
+                        reactive,
+                        host,
+                    );
+                }
                 ChromeAction::RequestAddTab { pane_id } => {
                     let _ = self.add_tab(&pane_id, None, true, window, reactive, host);
                 }
@@ -2586,6 +2598,12 @@ impl WorkspaceStage {
             self.handle_pane_outbox(&pid, outbox, window, reactive, host);
         }
 
+        let catalog_gen = host.catalog.generation();
+        if catalog_gen != self.last_catalog_generation {
+            self.last_catalog_generation = catalog_gen;
+            self.sync_tabs_for_catalog_change(window, reactive, host);
+        }
+
         let gallery_actions = self.gallery.drain_actions();
         for action in gallery_actions {
             let remaining = {
@@ -2678,7 +2696,7 @@ impl WorkspaceStage {
                 pane.surface.refresh_presentation(&mut ui, &host.language);
                 if let Some(widget) = pane.widget.as_mut() {
                     if let Some(tabs) = widget.tab_headers(host) {
-                        pane.chrome.render_tab_strip(&mut ui, &host.language, &tabs);
+                        pane.chrome.render_tab_strip(&mut ui, &host.language, tabs);
                     } else {
                         let desc = widget.descriptor();
                         pane.chrome.render_title_header(
@@ -2717,7 +2735,7 @@ impl WorkspaceStage {
                 let mut outbox = WidgetOutbox::default();
                 if let Some(widget) = pane.widget.as_mut() {
                     if let Some(tabs) = widget.tab_headers(host) {
-                        pane.chrome.render_tab_strip(&mut ui, &host.language, &tabs);
+                        pane.chrome.render_tab_strip(&mut ui, &host.language, tabs);
                     } else {
                         let desc = widget.descriptor();
                         pane.chrome.render_title_header(
@@ -2845,7 +2863,10 @@ impl WorkspaceStage {
         let Some(capability) = widget.descriptor().instrument_role.capability_spec() else {
             return;
         };
-        let current = widget.active_selection();
+        let current = tab_id
+            .as_ref()
+            .and_then(|tid| widget.selection_for_tab(tid))
+            .or_else(|| widget.active_selection());
         let has_opener = host.actions.open_instrument_picker.borrow().is_some();
         if !has_opener {
             if matches!(purpose, InstrumentPickerPurpose::AddTab) {
@@ -2984,7 +3005,7 @@ impl WorkspaceStage {
             );
             if let Some(w) = &widget {
                 if let Some(tabs) = w.tab_headers(env.host) {
-                    chrome.render_tab_strip(&mut ui, &env.host.language, &tabs);
+                    chrome.render_tab_strip(&mut ui, &env.host.language, tabs);
                 } else {
                     let desc = w.descriptor();
                     chrome.render_title_header(
@@ -3029,13 +3050,13 @@ impl WorkspaceStage {
         }
         if outbox.tabs_dirty {
             self.document_dirty = true;
-            if let Some(pane) = self.panes.get(pane_id)
+            if let Some(pane) = self.panes.get_mut(pane_id)
                 && let Some(widget) = pane.widget.as_ref()
                 && let Some(tabs) = widget.tab_headers(host)
             {
                 let theme = host.current_theme(reactive);
                 let mut ui = UiContext::new(window, theme);
-                pane.chrome.render_tab_strip(&mut ui, &host.language, &tabs);
+                pane.chrome.sync_tab_strip(&mut ui, &host.language, tabs);
             }
         }
         if let Some(selection) = outbox.publish_follow
@@ -3060,6 +3081,31 @@ impl WorkspaceStage {
                     host,
                 );
             }
+        }
+    }
+
+    fn sync_tabs_for_catalog_change(
+        &mut self,
+        window: &mut Window,
+        reactive: &mut ReactiveRuntime,
+        host: &WidgetHost,
+    ) {
+        let mut theme: Option<Arc<ui::theme::Theme>> = None;
+        for pane in self.panes.values_mut() {
+            let Some(widget) = pane.widget.as_ref() else {
+                continue;
+            };
+            let Some(tabs) = widget.tab_headers(host) else {
+                continue;
+            };
+            if !pane.chrome.tabs_changed(&tabs) {
+                continue;
+            }
+            let t = theme
+                .get_or_insert_with(|| host.current_theme(reactive))
+                .clone();
+            let mut ui = UiContext::new(window, t);
+            pane.chrome.render_tab_strip(&mut ui, &host.language, tabs);
         }
     }
 

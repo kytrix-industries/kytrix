@@ -212,6 +212,7 @@ fn instruments_catalog_and_market_types() {
         status: ListingStatus::Trading,
         base: SmolStr::new_static("BTC"),
         quote: SmolStr::new_static("USDT"),
+        settle: None,
         display_name: SmolStr::new_static("BTC/USDT"),
         native_symbol: SmolStr::new_static("BTCUSDT"),
         price_tick: Decimal::new(1, 2),
@@ -840,4 +841,155 @@ fn prediction_hyperliquid_and_errors() {
         assert_eq!(s.clone(), *s);
         assert!(!format!("{s:?}").is_empty());
     }
+}
+
+#[test]
+fn listing_info_unified_symbol_formats_all_supported_kinds_and_venues() {
+    use crate::{
+        BINANCE_USD_M_PERP, HYPERLIQUID_CORE_PERP, HYPERLIQUID_CORE_SPOT, LONGBRIDGE_US, OKX_SWAP,
+    };
+
+    let base_info = |route: VenueRoute,
+                     symbol: &'static str,
+                     kind: InstrumentKind,
+                     base: &'static str,
+                     quote: &'static str,
+                     settle: Option<&'static str>,
+                     display_name: &'static str,
+                     native_symbol: &'static str| ListingInfo {
+        key: ListingKey::new(route, symbol),
+        kind,
+        status: ListingStatus::Trading,
+        base: SmolStr::new_static(base),
+        quote: SmolStr::new_static(quote),
+        settle: settle.map(SmolStr::new_static),
+        display_name: SmolStr::new_static(display_name),
+        native_symbol: SmolStr::new_static(native_symbol),
+        price_tick: Decimal::new(1, 2),
+        qty_step: Decimal::new(1, 4),
+        contract_size: None,
+        quantity_kind: QuantityKind::BaseUnits,
+        capabilities: CapabilitySet::bit(CapabilityId::Candlesticks),
+    };
+
+    let binance_spot = base_info(
+        VenueRoute::new_static(VenueId::Binance, BINANCE_SPOT),
+        "BTCUSDT",
+        InstrumentKind::Spot,
+        "BTC",
+        "USDT",
+        None,
+        "BTC/USDT",
+        "BTCUSDT",
+    );
+    assert_eq!(binance_spot.unified_symbol(), "BTC/USDT");
+
+    let hl_spot = base_info(
+        VenueRoute::new_static(VenueId::Hyperliquid, HYPERLIQUID_CORE_SPOT),
+        "HYPE/USDC",
+        InstrumentKind::Spot,
+        "HYPE",
+        "USDC",
+        None,
+        "HYPE/USDC",
+        "HYPE/USDC",
+    );
+    assert_eq!(hl_spot.unified_symbol(), "HYPE/USDC");
+
+    let longbridge_us = base_info(
+        VenueRoute::new_static(VenueId::Longbridge, LONGBRIDGE_US),
+        "AAPL",
+        InstrumentKind::Spot,
+        "AAPL",
+        "USD",
+        None,
+        "Apple Inc. - Common Stock",
+        "AAPL.US",
+    );
+    assert_eq!(longbridge_us.unified_symbol(), "AAPL.US");
+    assert_eq!(longbridge_us.display_name, "Apple Inc. - Common Stock");
+
+    let binance_perp = base_info(
+        VenueRoute::new_static(VenueId::Binance, BINANCE_USD_M_PERP),
+        "BTCUSDT",
+        InstrumentKind::Perpetual,
+        "BTC",
+        "USDT",
+        Some("USDT"),
+        "BTC/USDT",
+        "BTCUSDT",
+    );
+    assert_eq!(binance_perp.unified_symbol(), "BTC/USDT:USDT");
+
+    let okx_inverse = base_info(
+        VenueRoute::new_static(VenueId::Okx, OKX_SWAP),
+        "BTC-USD-SWAP",
+        InstrumentKind::Perpetual,
+        "BTC",
+        "USD",
+        Some("BTC"),
+        "BTC/USD PERP",
+        "BTC-USD-SWAP",
+    );
+    assert_eq!(okx_inverse.unified_symbol(), "BTC/USD:BTC");
+
+    let hl_perp = base_info(
+        VenueRoute::new_static(VenueId::Hyperliquid, HYPERLIQUID_CORE_PERP),
+        "BTC",
+        InstrumentKind::Perpetual,
+        "BTC",
+        "USDC",
+        Some("USDC"),
+        "BTC/USDC",
+        "BTC",
+    );
+    assert_eq!(hl_perp.unified_symbol(), "BTC/USDC:USDC");
+
+    let perp_missing_settle = base_info(
+        VenueRoute::new_static(VenueId::Binance, BINANCE_USD_M_PERP),
+        "ETHUSDC",
+        InstrumentKind::Perpetual,
+        "ETH",
+        "USDC",
+        None,
+        "ETH/USDC",
+        "ETHUSDC",
+    );
+    assert_eq!(perp_missing_settle.unified_symbol(), "ETH/USDC:USDC");
+
+    let perp_empty_settle = base_info(
+        VenueRoute::new_static(VenueId::Binance, BINANCE_USD_M_PERP),
+        "SOLUSDT",
+        InstrumentKind::Perpetual,
+        "SOL",
+        "USDT",
+        Some(""),
+        "SOL/USDT",
+        "SOLUSDT",
+    );
+    assert_eq!(perp_empty_settle.unified_symbol(), "SOL/USDT:USDT");
+
+    let outcome_titled = base_info(
+        VenueRoute::new_static(VenueId::Hyperliquid, "outcome-core"),
+        "29103:0",
+        InstrumentKind::Outcome,
+        "Yes",
+        "USDC",
+        None,
+        "BTC > 100k? (Yes)",
+        "29103:0",
+    );
+    assert_eq!(outcome_titled.unified_symbol(), "BTC > 100k? (Yes)");
+
+    let outcome_fallback = base_info(
+        VenueRoute::new_static(VenueId::Hyperliquid, "outcome-core"),
+        "29103:1",
+        InstrumentKind::Outcome,
+        "No",
+        "USDC",
+        None,
+        "",
+        "29103:1",
+    );
+    assert_eq!(outcome_fallback.unified_symbol(), "29103:1");
 }

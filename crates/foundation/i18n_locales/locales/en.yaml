@@ -900,7 +900,7 @@ widget:
     outcome_tokens: Outcome tokens
     price_with_unit: Price (%{unit})
     select_instrument: Select instrument
-    select_instrument_prompt: <p align="center">Select an instrument from the picker in the top left</p>
+    select_instrument_prompt: Select an instrument to view market trades
     table: Recent market trades
   prediction_market:
     book:
@@ -1014,7 +1014,7 @@ widget:
     price_with_unit: Price (%{unit})
     rows: '%{count} rows'
     select_instrument: Select instrument
-    select_instrument_prompt: <p align="center">Select an instrument from the picker in the top left</p>
+    select_instrument_prompt: Select an instrument to view order book
     spread: Spread %{value}
     total_with_unit: Total (%{unit})
     visible_rows: Order book visible rows
@@ -1040,7 +1040,7 @@ widget:
     outcome_tokens_unit: Outcome tokens
     refresh_now: Refresh statistics now
     select_instrument: Select instrument
-    select_instrument_prompt: <p align="center">Select a perpetual instrument from the picker in the top left</p>
+    select_instrument_prompt: Select a perpetual instrument to view statistics
     sell_volume: Sell Volume
     short_accounts: Short Accounts
     short_positions: Short Positions
@@ -1204,6 +1204,7 @@ window:
     drag_handle: Drag pane
     follow_group: Follow Group
     follow_none: None
+    select_instrument: Select instrument
     select_widget: Select widget
     split: Split pane
     split_keep_bottom: Split vertically, stay bottom

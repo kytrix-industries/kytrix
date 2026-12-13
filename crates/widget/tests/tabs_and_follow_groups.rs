@@ -19,7 +19,7 @@ use ui::{
 use widget::prelude::*;
 
 fn test_translate() -> Translate {
-    let yaml = "widget:\n  empty:\n    title: Empty\n    hint: Pick\n  tab:\n    new: New\n  mock:\n    candle: Candlestick\n    book: OrderBook\n    perp: PerpStats\n    watch: WatchList\n    news: News\nwindow:\n  pane:\n    select_widget: Select\n";
+    let yaml = "widget:\n  empty:\n    title: Empty\n    hint: Pick\n  tab:\n    new: New\n  mock:\n    candle: Candlestick\n    book: OrderBook\n    perp: PerpStats\n    watch: WatchList\n    news: News\nwindow:\n  pane:\n    select_widget: Select\n    select_instrument: Select instrument\n";
     let i18n = I18n::from_yaml(yaml, yaml).expect("i18n");
     Translate::new(Arc::new(i18n), Locale::En)
 }
@@ -994,4 +994,464 @@ fn follow_button_left_placement_icons_coloring_zero_layout_switch_and_popover() 
     }
     headless.step_window(win, 16.0).expect("step");
     assert_eq!(manager.stage().active_popover_root(), None);
+}
+
+#[test]
+fn tab_strip_brand_icons_tinting_active_coins_button_max_width_and_catalog_sync() {
+    use parking_lot::{Mutex, RwLock};
+    use ui::{
+        event::{InputKind, Modifiers, PointerButton},
+        math::LogicalPoint,
+        resources::ResourceId,
+    };
+    use widget::{
+        pane::venue_brand_icon,
+        services::{InstrumentPickerPurpose, InstrumentPickerRequest, PickerHandle},
+        test_support::assertions::{
+            assert_contained_within, assert_no_visible_text_overlap, assert_non_zero_area,
+        },
+    };
+
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .expect("rt");
+    let mut headless = HeadlessApp::new(HeadlessBackend::WgpuAuto);
+    let win = headless
+        .create_window(
+            "tab-strip-audit",
+            LogicalSize::new(px(1280.0), px(720.0)),
+            ScaleFactor::ONE,
+        )
+        .expect("win");
+    let dispatcher = Dispatcher::new();
+    let mut registry = WidgetRegistry::new();
+    registry.register_tabbed::<MockCandle>().expect("candle");
+
+    let catalog_loaded = Arc::new(RwLock::new(false));
+    let loaded_fmt = Arc::clone(&catalog_loaded);
+    let (host, root) = {
+        let (window, reactive) = headless.window_and_reactive_mut(win).expect("win");
+        let theme = ThemeSignal::new(reactive, ThemeConfig::default());
+        let mut h = WidgetHost::new(
+            reactive,
+            rt.handle().clone(),
+            dispatcher,
+            theme,
+            test_translate(),
+        );
+        h.set_instrument_formatter(move |s| {
+            if s.listing.symbol.as_str() == "LONG_PREDICTION_TITLE" {
+                SmolStr::new_static("Will Bitcoin exceed $250,000 before December 31 2026? (Yes)")
+            } else if *loaded_fmt.read() && s.listing.symbol.as_str() == "BTCUSDT" {
+                SmolStr::new_static("BTC/USDT:USDT")
+            } else {
+                s.listing.symbol.clone()
+            }
+        });
+        let cur_theme = h.current_theme(reactive);
+        let mut ctx = UiContext::new(window, cur_theme);
+        let canvas = CanvasRoot::mount(&mut ctx, LayoutStyle::default().column());
+        (h, canvas)
+    };
+
+    let picked_requests: Arc<Mutex<Vec<InstrumentPickerRequest>>> =
+        Arc::new(Mutex::new(Vec::new()));
+    let next_selection: Arc<Mutex<Option<InstrumentSelection>>> = Arc::new(Mutex::new(None));
+    let req_log = Arc::clone(&picked_requests);
+    let next_sel = Arc::clone(&next_selection);
+    host.set_instrument_picker(move |req, cb| {
+        req_log.lock().push(req);
+        if let Some(chosen) = next_sel.lock().take() {
+            cb(chosen);
+        }
+        PickerHandle::noop()
+    });
+
+    let p_id = PaneId::new_static("p-tabs");
+    let t_binance = TabId::new_static("t-bin");
+    let t_okx = TabId::new_static("t-okx");
+    let t_hl = TabId::new_static("t-hl");
+    let t_lb = TabId::new_static("t-lb");
+    let t_poly = TabId::new_static("t-poly");
+    let t_empty = TabId::new_static("t-empty");
+
+    let sel_binance = InstrumentSelection::new(ListingKey::new(
+        VenueRoute::new_static(VenueId::Binance, "usd-m-perp"),
+        "BTCUSDT",
+    ));
+    let sel_okx = InstrumentSelection::new(ListingKey::new(
+        VenueRoute::new_static(VenueId::Okx, "swap"),
+        "BTC/USD:BTC",
+    ));
+    let sel_hl = InstrumentSelection::new(ListingKey::new(
+        VenueRoute::new_static(VenueId::Hyperliquid, "core-perp"),
+        "BTC/USDC:USDC",
+    ));
+    let sel_lb = InstrumentSelection::new(ListingKey::new(
+        VenueRoute::new_static(VenueId::Longbridge, "us"),
+        "AAPL.US",
+    ));
+    let sel_poly = InstrumentSelection::new(ListingKey::new(
+        VenueRoute::new_static(VenueId::Polymarket, "predict"),
+        "LONG_PREDICTION_TITLE",
+    ));
+
+    let doc = WorkspacesDocument {
+        schema_version: WORKSPACES_SCHEMA_VERSION,
+        active: Some(WorkspaceId::new_static("ws-tabs")),
+        entries: vec![WorkspaceEntry {
+            id: WorkspaceId::new_static("ws-tabs"),
+            name: SmolStr::new_static("Tabs"),
+            layout: WorkspaceLayout::Pane {
+                pane: PaneSpec {
+                    id: p_id.clone(),
+                    content: PaneContentSpec::TabbedWidget {
+                        widget_id: SmolStr::new_static("test.candle"),
+                        tabs: vec![
+                            InstrumentTabSpec {
+                                id: t_binance.clone(),
+                                selection: Some(sel_binance.clone()),
+                                pinned: true,
+                                config: None,
+                            },
+                            InstrumentTabSpec {
+                                id: t_okx.clone(),
+                                selection: Some(sel_okx.clone()),
+                                pinned: true,
+                                config: None,
+                            },
+                            InstrumentTabSpec {
+                                id: t_hl.clone(),
+                                selection: Some(sel_hl.clone()),
+                                pinned: false,
+                                config: None,
+                            },
+                            InstrumentTabSpec {
+                                id: t_lb.clone(),
+                                selection: Some(sel_lb.clone()),
+                                pinned: true,
+                                config: None,
+                            },
+                            InstrumentTabSpec {
+                                id: t_poly.clone(),
+                                selection: Some(sel_poly.clone()),
+                                pinned: true,
+                                config: None,
+                            },
+                            InstrumentTabSpec {
+                                id: t_empty.clone(),
+                                selection: None,
+                                pinned: true,
+                                config: None,
+                            },
+                        ],
+                        active_tab: 0,
+                    },
+                    follow_group: None,
+                },
+            },
+        }],
+        widget_defaults: Default::default(),
+    };
+
+    let mut manager = {
+        let (window, reactive) = headless.window_and_reactive_mut(win).expect("win");
+        WorkspaceManager::mount(
+            window,
+            reactive,
+            root,
+            doc,
+            &registry,
+            &host,
+            FollowMissingTabPolicy::PreviewSlot,
+        )
+    };
+    headless.step_window(win, 16.0).expect("step");
+
+    let collect_descendant_images = |window: &ui::app::Window,
+                                     root_node: NodeId|
+     -> Vec<(NodeId, ResourceId, ui::color::Color)> {
+        let mut out = Vec::new();
+        let mut stack = vec![root_node];
+        while let Some(node) = stack.pop() {
+            if let Some(img) = window.image_content(node) {
+                out.push((node, img.resource_id, img.tint));
+            }
+            for &ch in window.children(node).iter().rev() {
+                stack.push(ch);
+            }
+        }
+        out
+    };
+
+    let find_button_by_icon =
+        |window: &ui::app::Window, pill: NodeId, icon: IconName| -> Option<NodeId> {
+            let mut stack = vec![pill];
+            while let Some(node) = stack.pop() {
+                if let Some(img) = window.image_content(node)
+                    && img.resource_id == icon.resource_id()
+                {
+                    return window.parent(node);
+                }
+                for &ch in window.children(node).iter().rev() {
+                    stack.push(ch);
+                }
+            }
+            None
+        };
+
+    let click_at =
+        |headless: &mut HeadlessApp, manager: &mut WorkspaceManager, pt: LogicalPoint| {
+            headless.inject_input(
+                win,
+                InputKind::PointerMove {
+                    position: pt,
+                    modifiers: Modifiers::empty(),
+                },
+            );
+            headless.inject_input(
+                win,
+                InputKind::PointerDown {
+                    position: pt,
+                    button: PointerButton::Primary,
+                    modifiers: Modifiers::empty(),
+                },
+            );
+            headless.inject_input(
+                win,
+                InputKind::PointerUp {
+                    position: pt,
+                    button: PointerButton::Primary,
+                    modifiers: Modifiers::empty(),
+                },
+            );
+            for _ in 0..2 {
+                {
+                    let (window, reactive) = headless.window_and_reactive_mut(win).expect("win");
+                    manager.tick_pending(window, reactive, &registry, &host);
+                }
+                headless.step_window(win, 16.0).expect("step");
+            }
+        };
+
+    let theme = {
+        let (_, reactive) = headless.window_and_reactive_mut(win).expect("win");
+        host.current_theme(reactive)
+    };
+    let chrome = manager.stage().pane_chrome_nodes(&p_id).expect("chrome");
+    let expected_venues = [
+        Some(VenueId::Binance),
+        Some(VenueId::Okx),
+        Some(VenueId::Hyperliquid),
+        Some(VenueId::Longbridge),
+        Some(VenueId::Polymarket),
+        None,
+    ];
+    let expected_fg = [
+        theme.palette.text_primary,
+        theme.palette.text_muted,
+        theme.palette.accent.with_opacity(0.75),
+        theme.palette.text_muted,
+        theme.palette.text_muted,
+        theme.palette.text_muted,
+    ];
+
+    {
+        let w = headless.window(win).expect("win");
+        let children = w.children(chrome.left_slot);
+        assert_eq!(children.len(), 7);
+        for (idx, &pill) in children[..6].iter().enumerate() {
+            let imgs = collect_descendant_images(w, pill);
+            let coins_btn = find_button_by_icon(w, pill, IconName::Coins);
+            let close_btn = find_button_by_icon(w, pill, IconName::Close).expect("close btn");
+            if idx == 0 {
+                let pick = coins_btn.expect("active tab must show coins button");
+                assert_eq!(w.tooltip(pick), Some("Select instrument"));
+                let pick_rect = w.node_geometry(pick).expect("pick rect").world_rect;
+                let close_rect = w.node_geometry(close_btn).expect("close rect").world_rect;
+                assert!(
+                    pick_rect.origin.x.0 + pick_rect.size.width.0 <= close_rect.origin.x.0 + 0.5,
+                    "coins button must sit to the left of close button"
+                );
+                assert_non_zero_area(w, pick);
+                assert_contained_within(w, pick, pill, 1.0);
+            } else {
+                assert_eq!(
+                    coins_btn, None,
+                    "inactive tab {idx} must not render coins button"
+                );
+            }
+            if let Some(venue) = expected_venues[idx] {
+                let brand_id = venue_brand_icon(venue).resource_id();
+                let brand_img = imgs
+                    .iter()
+                    .find(|(_, rid, _)| *rid == brand_id)
+                    .expect("venue brand icon");
+                assert_eq!(brand_img.2, expected_fg[idx]);
+                assert_non_zero_area(w, brand_img.0);
+                assert_contained_within(w, brand_img.0, pill, 1.0);
+            } else {
+                for v in VenueId::ALL {
+                    let bid = venue_brand_icon(v).resource_id();
+                    assert!(
+                        imgs.iter().all(|(_, rid, _)| *rid != bid),
+                        "empty tab must not render venue brand icon"
+                    );
+                }
+            }
+            let pill_rect = w.node_geometry(pill).expect("pill rect").world_rect;
+            assert!(
+                pill_rect.size.width.0 <= 180.5,
+                "tab width must respect 180px cap, got {}",
+                pill_rect.size.width.0
+            );
+            assert_non_zero_area(w, close_btn);
+            assert_contained_within(w, close_btn, pill, 1.0);
+        }
+        assert_no_visible_text_overlap(w);
+    }
+
+    let nodes_before_noop_bump: Vec<NodeId> = headless
+        .window(win)
+        .expect("win")
+        .children(chrome.left_slot)
+        .to_vec();
+    host.catalog.bump();
+    {
+        let (window, reactive) = headless.window_and_reactive_mut(win).expect("win");
+        manager.tick_pending(window, reactive, &registry, &host);
+    }
+    headless.step_window(win, 16.0).expect("step");
+    let nodes_after_noop_bump: Vec<NodeId> = headless
+        .window(win)
+        .expect("win")
+        .children(chrome.left_slot)
+        .to_vec();
+    assert_eq!(
+        nodes_before_noop_bump, nodes_after_noop_bump,
+        "unrelated catalog bump must perform zero tab DOM rebuilds"
+    );
+
+    *catalog_loaded.write() = true;
+    host.catalog.bump();
+    {
+        let (window, reactive) = headless.window_and_reactive_mut(win).expect("win");
+        manager.tick_pending(window, reactive, &registry, &host);
+    }
+    headless.step_window(win, 16.0).expect("step");
+    let headers_after_load = manager
+        .stage()
+        .pane_tab_headers(&p_id, &host)
+        .expect("headers");
+    assert_eq!(headers_after_load[0].label, "BTC/USDT:USDT");
+
+    {
+        let (window, reactive) = headless.window_and_reactive_mut(win).expect("win");
+        assert!(
+            manager
+                .stage_mut()
+                .activate_tab(&p_id, &t_hl, window, reactive, &host)
+        );
+    }
+    headless.step_window(win, 16.0).expect("step");
+
+    let hl_coins_pt = {
+        let w = headless.window(win).expect("win");
+        let children = w.children(chrome.left_slot);
+        assert_eq!(find_button_by_icon(w, children[0], IconName::Coins), None);
+        let hl_pill = children[2];
+        let hl_imgs = collect_descendant_images(w, hl_pill);
+        let hl_brand = hl_imgs
+            .iter()
+            .find(|(_, rid, _)| *rid == IconName::BrandHyperliquid.resource_id())
+            .expect("hl brand icon");
+        assert_eq!(hl_brand.2, theme.palette.accent);
+        let pick = find_button_by_icon(w, hl_pill, IconName::Coins).expect("active hl coins");
+        w.node_geometry(pick)
+            .expect("pick rect")
+            .world_rect
+            .center()
+    };
+
+    click_at(&mut headless, &mut manager, hl_coins_pt);
+    {
+        let reqs = picked_requests.lock();
+        assert_eq!(reqs.len(), 1);
+        assert_eq!(reqs[0].purpose, InstrumentPickerPurpose::ReplaceTab);
+        assert_eq!(reqs[0].tab_id, Some(t_hl.clone()));
+        assert_eq!(reqs[0].current, Some(sel_hl.clone()));
+    }
+    let headers_after_cancel = manager
+        .stage()
+        .pane_tab_headers(&p_id, &host)
+        .expect("headers");
+    assert!(
+        !headers_after_cancel[2].pinned,
+        "clicking coins on unpinned preview tab without selecting must not pin it"
+    );
+
+    let sel_new = InstrumentSelection::new(ListingKey::new(
+        VenueRoute::new_static(VenueId::Binance, "spot"),
+        "ETH/USDT",
+    ));
+    *next_selection.lock() = Some(sel_new.clone());
+    click_at(&mut headless, &mut manager, hl_coins_pt);
+    let headers_after_pick = manager
+        .stage()
+        .pane_tab_headers(&p_id, &host)
+        .expect("headers");
+    assert_eq!(headers_after_pick[2].selection, Some(sel_new));
+    assert!(headers_after_pick[2].pinned);
+    assert_eq!(headers_after_pick[2].label, "ETH/USDT");
+
+    {
+        let (window, reactive) = headless.window_and_reactive_mut(win).expect("win");
+        assert!(
+            manager
+                .stage_mut()
+                .activate_tab(&p_id, &t_empty, window, reactive, &host)
+        );
+    }
+    headless.step_window(win, 16.0).expect("step");
+    {
+        let w = headless.window(win).expect("win");
+        let empty_pill = w.children(chrome.left_slot)[5];
+        assert!(
+            find_button_by_icon(w, empty_pill, IconName::Coins).is_some(),
+            "active empty tab must show coins button"
+        );
+        let empty_imgs = collect_descendant_images(w, empty_pill);
+        for v in VenueId::ALL {
+            assert!(
+                empty_imgs
+                    .iter()
+                    .all(|(_, rid, _)| *rid != venue_brand_icon(v).resource_id()),
+                "active empty tab must still omit venue icon"
+            );
+        }
+    }
+
+    {
+        let (window, reactive) = headless.window_and_reactive_mut(win).expect("win");
+        assert!(
+            manager
+                .stage_mut()
+                .activate_tab(&p_id, &t_poly, window, reactive, &host)
+        );
+    }
+    headless.step_window(win, 16.0).expect("step");
+    {
+        let w = headless.window(win).expect("win");
+        let poly_pill = w.children(chrome.left_slot)[4];
+        let poly_rect = w.node_geometry(poly_pill).expect("poly rect").world_rect;
+        assert!(poly_rect.size.width.0 <= 180.5);
+        let pick = find_button_by_icon(w, poly_pill, IconName::Coins).expect("poly coins");
+        let close = find_button_by_icon(w, poly_pill, IconName::Close).expect("poly close");
+        assert_non_zero_area(w, pick);
+        assert_non_zero_area(w, close);
+        assert_contained_within(w, pick, poly_pill, 1.0);
+        assert_contained_within(w, close, poly_pill, 1.0);
+        assert_no_visible_text_overlap(w);
+    }
 }

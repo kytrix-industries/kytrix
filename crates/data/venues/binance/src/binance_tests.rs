@@ -1011,8 +1011,8 @@ async fn rest_catalog_and_market_feed_loopback() {
                 StatusCode::OK,
                 r#"{
                     "symbols":[
-                        {"symbol":"BTCUSDT","status":"TRADING","baseAsset":"BTC","quoteAsset":"USDT","contractType":"PERPETUAL","filters":[{"filterType":"PRICE_FILTER","tickSize":"0.1"},{"filterType":"LOT_SIZE","stepSize":"0.001"}]},
-                        {"symbol":"XAUUSDT","status":"SETTLING","baseAsset":"XAU","quoteAsset":"USDT","contractType":"TRADIFI_PERPETUAL","filters":[{"filterType":"PRICE_FILTER","tickSize":"0.01"},{"filterType":"LOT_SIZE","stepSize":"0.01"}]},
+                        {"symbol":"BTCUSDT","status":"TRADING","baseAsset":"BTC","quoteAsset":"USDT","marginAsset":"USDT","contractType":"PERPETUAL","filters":[{"filterType":"PRICE_FILTER","tickSize":"0.1"},{"filterType":"LOT_SIZE","stepSize":"0.001"}]},
+                        {"symbol":"XAUUSDT","status":"SETTLING","baseAsset":"XAU","quoteAsset":"USDT","marginAsset":"USDC","contractType":"TRADIFI_PERPETUAL","filters":[{"filterType":"PRICE_FILTER","tickSize":"0.01"},{"filterType":"LOT_SIZE","stepSize":"0.01"}]},
                         {"symbol":"BTCUSDT_260626","status":"TRADING","baseAsset":"BTC","quoteAsset":"USDT","contractType":"CURRENT_QUARTER","filters":[{"filterType":"PRICE_FILTER","tickSize":"0.1"},{"filterType":"LOT_SIZE","stepSize":"0.001"}]},
                         {"symbol":"NOCT","status":"TRADING","baseAsset":"A","quoteAsset":"USDT","filters":[{"filterType":"PRICE_FILTER","tickSize":"0.1"},{"filterType":"LOT_SIZE","stepSize":"0.001"}]}
                     ]
@@ -1084,12 +1084,18 @@ async fn rest_catalog_and_market_feed_loopback() {
     assert_eq!(catalog.listings.len(), 5);
     assert_eq!(catalog.listings[0].kind, InstrumentKind::Spot);
     assert_eq!(catalog.listings[0].status, ListingStatus::Trading);
+    assert_eq!(catalog.listings[0].settle, None);
     assert_eq!(catalog.listings[0].display_name.as_str(), "BTC/USDT");
+    assert_eq!(catalog.listings[0].unified_symbol(), "BTC/USDT");
     assert_eq!(catalog.listings[0].quantity_kind, QuantityKind::BaseUnits);
     assert_eq!(catalog.listings[1].status, ListingStatus::Scheduled);
     assert_eq!(catalog.listings[2].status, ListingStatus::Halted);
     assert_eq!(catalog.listings[3].kind, InstrumentKind::Perpetual);
+    assert_eq!(catalog.listings[3].settle.as_deref(), Some("USDT"));
+    assert_eq!(catalog.listings[3].unified_symbol(), "BTC/USDT:USDT");
     assert_eq!(catalog.listings[4].status, ListingStatus::Settled);
+    assert_eq!(catalog.listings[4].settle.as_deref(), Some("USDC"));
+    assert_eq!(catalog.listings[4].unified_symbol(), "XAU/USDT:USDC");
 
     let cancelled = CancellationToken::new();
     cancelled.cancel();

@@ -947,7 +947,7 @@ async fn catalog_stage_and_endpoint_error_propagation() {
     }
 
     *fail_stage.lock() = SmolStr::new_static("");
-    adapter
+    let loaded = adapter
         .load_catalog(&ctx, &CancellationToken::new())
         .await
         .unwrap();
@@ -956,6 +956,43 @@ async fn catalog_stage_and_endpoint_error_propagation() {
     let spot_route = VenueRoute::new_static(VenueId::Hyperliquid, HYPERLIQUID_CORE_SPOT);
     let dex_route = VenueRoute::new_static(VenueId::Hyperliquid, "perp-dex/xyz");
     let out_route = VenueRoute::new_static(VenueId::Hyperliquid, HYPERLIQUID_OUTCOME_CORE);
+    let perp_listing = loaded
+        .listings
+        .iter()
+        .find(|l| l.key.route == perp_route)
+        .expect("core perp listing");
+    assert_eq!(perp_listing.settle.as_deref(), Some("USDC"));
+    assert_eq!(
+        perp_listing.unified_symbol(),
+        format!("{}/USDC:USDC", perp_listing.base)
+    );
+    let spot_listing = loaded
+        .listings
+        .iter()
+        .find(|l| l.key.route == spot_route)
+        .expect("core spot listing");
+    assert_eq!(spot_listing.settle, None);
+    assert_eq!(
+        spot_listing.unified_symbol(),
+        format!("{}/{}", spot_listing.base, spot_listing.quote)
+    );
+    let dex_listing = loaded
+        .listings
+        .iter()
+        .find(|l| l.key.route == dex_route)
+        .expect("dex perp listing");
+    assert_eq!(dex_listing.settle.as_deref(), Some("USDC"));
+    assert_eq!(
+        dex_listing.unified_symbol(),
+        format!("{}/USDC:USDC", dex_listing.base)
+    );
+    let out_listing = loaded
+        .listings
+        .iter()
+        .find(|l| l.key.route == out_route)
+        .expect("outcome listing");
+    assert_eq!(out_listing.settle, None);
+    assert_eq!(out_listing.unified_symbol(), out_listing.display_name);
     let bad_route = VenueRoute::new_static(VenueId::Binance, "spot");
     let btc = ListingKey::new(perp_route.clone(), "BTC");
     let unknown = ListingKey::new(perp_route.clone(), "UNKNOWN");

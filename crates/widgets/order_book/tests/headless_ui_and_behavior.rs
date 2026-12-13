@@ -329,6 +329,7 @@ fn spot_listing(
         status: ListingStatus::Trading,
         base: SmolStr::new(base),
         quote: SmolStr::new(quote),
+        settle: None,
         display_name: SmolStr::new(format!("{base}/{quote}")),
         native_symbol: SmolStr::new(symbol),
         price_tick: dec(price_tick),

@@ -355,6 +355,7 @@ fn spot_entry(route: &VenueRoute, base: &str, quote: &str, symbol: &str) -> List
         status: ListingStatus::Trading,
         base: SmolStr::new(base),
         quote: SmolStr::new(quote),
+        settle: None,
         display_name: format_smolstr!("{base}/{quote}"),
         native_symbol: SmolStr::new(symbol),
         price_tick: Decimal::ONE,

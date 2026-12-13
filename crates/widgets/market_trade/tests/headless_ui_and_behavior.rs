@@ -302,6 +302,7 @@ fn make_spot_listing(
         status: ListingStatus::Trading,
         base: SmolStr::new(base),
         quote: SmolStr::new(quote),
+        settle: None,
         display_name: SmolStr::new(format!("{base}/{quote}")),
         native_symbol: SmolStr::new(symbol),
         price_tick: dec(price_tick),
@@ -956,13 +957,10 @@ fn empty_unloaded_no_selection_and_error_retry_recovery() {
 
     assert_contains_text(
         unloaded_harness.window(),
-        "Select an instrument from the picker in the top left",
+        "Select an instrument to view market trades",
     );
     unloaded_harness.set_language(Locale::ZhCn);
-    assert_contains_text(
-        unloaded_harness.window(),
-        "请从左上角的标的物选择器中选择标的",
-    );
+    assert_contains_text(unloaded_harness.window(), "请选择标的以查看实时成交");
     let idle = unloaded_harness.pump_until_idle(30);
     assert!(idle.idle);
 

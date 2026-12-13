@@ -27,6 +27,8 @@ pub(crate) struct ExchangeSymbolDto {
     pub(crate) base_asset: SmolStr,
     #[serde(rename = "quoteAsset")]
     pub(crate) quote_asset: SmolStr,
+    #[serde(default, rename = "marginAsset")]
+    pub(crate) margin_asset: Option<SmolStr>,
     #[serde(default, rename = "contractType")]
     pub(crate) contract_type: Option<SmolStr>,
     #[serde(default)]

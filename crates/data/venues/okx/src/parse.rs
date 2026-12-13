@@ -67,7 +67,7 @@ pub(crate) fn parse_instrument(
     let price_tick = parse_positive_decimal(&raw.tick_sz)?;
     let qty_step = parse_positive_decimal(&raw.lot_sz)?;
 
-    let (kind, base, quote, display_name, contract_size, quantity_kind) = match scope {
+    let (kind, base, quote, settle, display_name, contract_size, quantity_kind) = match scope {
         OkxScope::Spot => {
             if raw.base_ccy.is_empty() || raw.quote_ccy.is_empty() {
                 return None;
@@ -77,6 +77,7 @@ pub(crate) fn parse_instrument(
                 InstrumentKind::Spot,
                 raw.base_ccy,
                 raw.quote_ccy,
+                None,
                 display,
                 None,
                 QuantityKind::BaseUnits,
@@ -106,6 +107,7 @@ pub(crate) fn parse_instrument(
                 InstrumentKind::Perpetual,
                 base,
                 quote,
+                Some(raw.settle_ccy),
                 display,
                 Some(ct_val),
                 QuantityKind::Contracts,
@@ -119,6 +121,7 @@ pub(crate) fn parse_instrument(
         status: ListingStatus::Trading,
         base,
         quote,
+        settle,
         display_name,
         native_symbol: raw.inst_id,
         price_tick,

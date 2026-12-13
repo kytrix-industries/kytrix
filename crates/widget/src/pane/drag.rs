@@ -2,7 +2,7 @@ use ui::{
     animation::{AnalyticSpring, Easing, PropertyKind, RepeatMode, SpringConfig, TransitionCurve},
     app::Window,
     chart::{ChartContent, ChartLayer, DiscInstance},
-    kit::context::UiContext,
+    kit::{context::UiContext, icon::Icon},
     math::{CornerRadii, LogicalEdges, LogicalPoint, LogicalRect, px},
     style::{Clip, InheritValue, InheritedPatch, LayoutStyle, VisualStyle},
     theme::{TextRole, blend_over},
@@ -12,7 +12,7 @@ use ui::{
 use crate::{
     contract::TabHeaderItem,
     identity::{PaneId, SplitId, TabId},
-    pane::tree::DockZone,
+    pane::{chrome::venue_brand_icon, tree::DockZone},
     persistence::{SplitOrientation, SplitRatio},
     status::clear_children,
 };
@@ -847,6 +847,13 @@ impl FloatingDragOverlay {
                     .size(px(5.0), px(5.0))
                     .flex_shrink(0.0),
             );
+        }
+        if let Some(sel) = &tab.selection {
+            let venue_icon = Icon::new(venue_brand_icon(sel.listing.route.venue))
+                .size(px(12.0))
+                .color(fg)
+                .mount(ctx, pill);
+            ctx.window.set_pointer_transparent(venue_icon, true);
         }
         let mut ts = ctx.theme.text_style(TextRole::Label, fg);
         ts.font_size = px(11.5);

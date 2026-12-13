@@ -187,6 +187,7 @@ impl PerfMarketHub {
             status: ListingStatus::Trading,
             base: SmolStr::new_static("BTC"),
             quote: SmolStr::new_static("USDT"),
+            settle: None,
             display_name: SmolStr::new_static("BTC/USDT"),
             native_symbol: SmolStr::new_static("BTCUSDT"),
             price_tick: parse_decimal("0.01").unwrap(),
@@ -584,9 +585,7 @@ fn perf_gate_suite() {
     let mut step = 0usize;
     let hover_us = measure_median_us(5, 25, || {
         step += 1;
-        let x = main_canvas.x
-            + 60.0
-            + ((step * 17) as f32 % (main_canvas.width - 120.0).max(40.0));
+        let x = main_canvas.x + 60.0 + ((step * 17) as f32 % (main_canvas.width - 120.0).max(40.0));
         let y = stack_rect.origin.y.value()
             + 20.0
             + ((step * 53) as f32 % (stack_rect.size.height.value() - 40.0).max(40.0));
@@ -617,7 +616,11 @@ fn perf_gate_suite() {
         find_node_by_a11y(harness.window(), accesskit::Role::Canvas, "RSI").expect("rsi canvas");
     let rsi_wrapper = harness.window().parent(rsi_canvas.id).expect("rsi wrapper");
     let rsi_row = harness.window().parent(rsi_wrapper).expect("rsi row");
-    let rsi_yaxis = *harness.window().children(rsi_row).last().expect("rsi yaxis");
+    let rsi_yaxis = *harness
+        .window()
+        .children(rsi_row)
+        .last()
+        .expect("rsi yaxis");
     let rsi_y_rect = harness.window().node_rect(rsi_yaxis).expect("rsi y rect");
     let pane_builds_before_y = pane_chart_builds_total();
     let nodes_before_y = harness.dom_nodes().len();

@@ -1428,7 +1428,7 @@ fn add_tab_button_appends_blank_tab_and_dragging_tab_label_splits_pane() {
     h.pointer_up(add_pt);
     h.tick_and_render(16.0);
 
-    let (tab1_center, tab2_center) = {
+    let tab1_center = {
         let nodes = h
             .manager
             .stage()
@@ -1437,17 +1437,10 @@ fn add_tab_button_appends_blank_tab_and_dragging_tab_label_splits_pane() {
         let win = h.headless.window(h.win).expect("win");
         let children = win.children(nodes.left_slot);
         assert_eq!(children.len(), 3);
-        let c0 = win
-            .node_geometry(children[0])
+        win.node_geometry(children[0])
             .expect("tab1 pill geom")
             .world_rect
-            .center();
-        let c1 = win
-            .node_geometry(children[1])
-            .expect("tab2 pill geom")
-            .world_rect
-            .center();
-        (c0, c1)
+            .center()
     };
 
     let active_tab_index = |h: &mut DragHarness| -> usize {
@@ -1490,6 +1483,20 @@ fn add_tab_button_appends_blank_tab_and_dragging_tab_label_splits_pane() {
         "double-clicking a tab must not open the instrument picker"
     );
 
+    let tab2_center = {
+        let nodes = h
+            .manager
+            .stage()
+            .pane_chrome_nodes(&pane_id)
+            .expect("chrome");
+        let win = h.headless.window(h.win).expect("win");
+        let children = win.children(nodes.left_slot);
+        win.node_geometry(children[1])
+            .expect("tab2 pill geom")
+            .world_rect
+            .center()
+    };
+
     h.pointer_down(tab2_center);
     h.tick_and_render(16.0);
     h.pointer_up(tab2_center);
@@ -1500,7 +1507,19 @@ fn add_tab_button_appends_blank_tab_and_dragging_tab_label_splits_pane() {
         "single-clicking second tab must switch to it"
     );
 
-    let tab2_label_center = tab2_center;
+    let tab2_label_center = {
+        let nodes = h
+            .manager
+            .stage()
+            .pane_chrome_nodes(&pane_id)
+            .expect("chrome");
+        let win = h.headless.window(h.win).expect("win");
+        let tab2_rect = win
+            .node_geometry(win.children(nodes.left_slot)[1])
+            .expect("tab2 rect")
+            .world_rect;
+        LogicalPoint::new(px(tab2_rect.origin.x.value() + 18.0), tab2_rect.center().y)
+    };
 
     let pane_rect = h.pane_rect(&pane_id);
     let drop_target = LogicalPoint::new(
@@ -1524,4 +1543,116 @@ fn add_tab_button_appends_blank_tab_and_dragging_tab_label_splits_pane() {
         h.step_frame(16.6);
     }
     assert_eq!(h.manager.stage().pane_count(), 2);
+}
+
+#[test]
+fn coins_button_blocks_tab_drag_and_floating_capsule_shows_venue_icon() {
+    let layout = WorkspaceLayout::Pane {
+        pane: PaneSpec {
+            id: PaneId::new_static("p-coins-drag"),
+            content: PaneContentSpec::TabbedWidget {
+                widget_id: SmolStr::new_static("test.tabbed_drag"),
+                tabs: vec![
+                    widget::persistence::InstrumentTabSpec {
+                        id: TabId::new_static("t1"),
+                        selection: Some(make_selection('a')),
+                        pinned: true,
+                        config: None,
+                    },
+                    widget::persistence::InstrumentTabSpec {
+                        id: TabId::new_static("t2"),
+                        selection: Some(make_selection('b')),
+                        pinned: true,
+                        config: None,
+                    },
+                ],
+                active_tab: 0,
+            },
+            follow_group: None,
+        },
+    };
+    let mut h = DragHarness::build(layout);
+    let pane_id = PaneId::new_static("p-coins-drag");
+
+    let (coins_center, label_pt) = {
+        let nodes = h
+            .manager
+            .stage()
+            .pane_chrome_nodes(&pane_id)
+            .expect("chrome");
+        let win = h.headless.window(h.win).expect("win");
+        let tab1_pill = win.children(nodes.left_slot)[0];
+        let mut stack = vec![tab1_pill];
+        let mut coins_btn = None;
+        while let Some(node) = stack.pop() {
+            if let Some(img) = win.image_content(node)
+                && img.resource_id == IconName::Coins.resource_id()
+            {
+                coins_btn = win.parent(node);
+                break;
+            }
+            for &ch in win.children(node).iter().rev() {
+                stack.push(ch);
+            }
+        }
+        let coins_node = coins_btn.expect("active tab coins button");
+        let coins_pt = win
+            .node_geometry(coins_node)
+            .expect("coins geom")
+            .world_rect
+            .center();
+        let tab1_rect = win.node_geometry(tab1_pill).expect("tab1 geom").world_rect;
+        let lbl_pt = LogicalPoint::new(px(tab1_rect.origin.x.value() + 28.0), tab1_rect.center().y);
+        (coins_pt, lbl_pt)
+    };
+
+    h.pointer_down(coins_center);
+    h.pointer_move(LogicalPoint::new(
+        px(coins_center.x.value() + 40.0),
+        px(coins_center.y.value() + 30.0),
+    ));
+    assert_eq!(
+        h.manager
+            .drag_state(h.headless.window(h.win).expect("win"))
+            .phase,
+        PaneDragPhase::Idle,
+        "dragging from coins button must not start tab drag"
+    );
+    h.pointer_up(coins_center);
+    h.tick_and_render(16.0);
+
+    h.pointer_down(label_pt);
+    h.pointer_move(LogicalPoint::new(
+        px(label_pt.x.value() + 40.0),
+        px(label_pt.y.value() + 30.0),
+    ));
+    assert_eq!(
+        h.manager
+            .drag_state(h.headless.window(h.win).expect("win"))
+            .phase,
+        PaneDragPhase::DraggingTab
+    );
+    {
+        let win = h.headless.window(h.win).expect("win");
+        let host_node = h.manager.stage().floating_tab_host_node();
+        let mut stack = vec![host_node];
+        let mut saw_brand = false;
+        while let Some(node) = stack.pop() {
+            if let Some(img) = win.image_content(node)
+                && img.resource_id == IconName::BrandBinance.resource_id()
+            {
+                saw_brand = true;
+                break;
+            }
+            for &ch in win.children(node).iter().rev() {
+                stack.push(ch);
+            }
+        }
+        assert!(
+            saw_brand,
+            "floating dragged tab capsule must include venue brand icon"
+        );
+    }
+    h.pointer_up(label_pt);
+    h.tick_and_render(16.0);
 }

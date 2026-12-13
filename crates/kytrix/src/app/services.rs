@@ -18,7 +18,7 @@ use market_model::{
 };
 use market_runtime::{MarketHub, ReconnectPolicy, VenueAdapter};
 use semver::Version;
-use smol_str::{SmolStr, format_smolstr};
+use smol_str::SmolStr;
 use tokio::{runtime::Handle, sync::watch};
 use transport::{
     ProxyAuth, ProxyEndpoint, ProxyRule, ProxyTable, RouteKey, Socks5Endpoint, TransportHub,
@@ -272,18 +272,11 @@ pub fn venue_display_name(venue: VenueId, tr: &i18n::Translate) -> SmolStr {
         .unwrap_or_else(|| SmolStr::new_static(venue.as_str()))
 }
 
-pub fn format_instrument_label(
-    catalog: &CatalogSnapshot,
-    sel: &InstrumentSelection,
-    tr: &i18n::Translate,
-) -> SmolStr {
-    let name = catalog
+pub fn format_instrument_label(catalog: &CatalogSnapshot, sel: &InstrumentSelection) -> SmolStr {
+    catalog
         .get(&sel.listing)
-        .map(|info| info.display_name.clone())
-        .unwrap_or_else(|| sel.listing.symbol.clone());
-    let venue_name = venue_display_name(sel.listing.route.venue, tr);
-    let scope = sel.listing.route.scope.as_str().to_uppercase();
-    format_smolstr!("{name} @ {venue_name}/{scope}")
+        .map(market_model::ListingInfo::unified_symbol)
+        .unwrap_or_else(|| sel.listing.symbol.clone())
 }
 
 pub const ROUTE_GROUP_KYTRIX_CLOUD: &[&str] = &[ROUTE_ACCOUNT, ROUTE_KYTRIX];

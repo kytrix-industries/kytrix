@@ -43,9 +43,7 @@ use crate::{
     overlay::{
         PaneOverlayEvent, PersistentChartOverlay, SplitterEvent, X_AXIS_HEIGHT, Y_AXIS_WIDTH,
     },
-    scene::{
-        MultiPaneSceneOutput, SceneScratch, build_chart_panes_scene, evaluate_crosshair,
-    },
+    scene::{MultiPaneSceneOutput, SceneScratch, build_chart_panes_scene, evaluate_crosshair},
     store::{
         CandleStore, CandlestickWarm, DEFAULT_STEP_PX, INITIAL_HISTORY_LIMIT, MAX_CANDLES,
         MIN_STEP_PX,
@@ -250,7 +248,6 @@ pub struct CandlestickWidget {
     last_host_catalog_generation: u64,
     last_reader_catalog_generation: u64,
     active_selection: Option<InstrumentSelection>,
-    display_symbol: SmolStr,
     price_decimals: usize,
     quantity_decimals: usize,
     supported_timeframes: Vec<TimeFrame>,
@@ -619,7 +616,6 @@ impl InstrumentTabWidget for CandlestickWidget {
             last_host_catalog_generation: ctx.host.catalog.generation(),
             last_reader_catalog_generation: current_reader_generation(ctx),
             active_selection: None,
-            display_symbol: SmolStr::new_static("--"),
             price_decimals: 2,
             quantity_decimals: 2,
             supported_timeframes: vec![TimeFrame::Minute1],
@@ -861,8 +857,7 @@ impl InstrumentTabWidget for CandlestickWidget {
                     {
                         let dy = pos.y.value() - start_y;
                         let (active_arr, active_count) = active_tab.config.active_panes();
-                        let total_gap =
-                            PANE_GAP_PX * (active_count.saturating_sub(1) as f32);
+                        let total_gap = PANE_GAP_PX * (active_count.saturating_sub(1) as f32);
                         let usable_h = (self.last_stack_h - total_gap).max(20.0);
                         let mins = effective_min_heights(usable_h, &active_arr[..active_count]);
                         let min_upper = mins.get(idx).copied().unwrap_or(44.0);
@@ -1129,8 +1124,7 @@ impl InstrumentTabWidget for CandlestickWidget {
                     }
                 }
                 UiAction::PanePlotPointerLeave { slot } => {
-                    if self.drag_state.is_none()
-                        && self.hover_state.is_some_and(|(s, _)| s == slot)
+                    if self.drag_state.is_none() && self.hover_state.is_some_and(|(s, _)| s == slot)
                     {
                         self.hover_state = None;
                         needs_crosshair_only = true;
@@ -1351,9 +1345,7 @@ impl InstrumentTabWidget for CandlestickWidget {
 
                         match other {
                             IndicatorModalAction::SetEnabled(kind, enabled) => {
-                                if !enabled
-                                    && let Some(pane) = PaneId::from_subplot(kind)
-                                {
+                                if !enabled && let Some(pane) = PaneId::from_subplot(kind) {
                                     self.viewport.reset_pane_y(pane);
                                 }
                                 if PaneId::from_subplot(kind).is_some() {
@@ -1576,11 +1568,8 @@ impl InstrumentTabWidget for CandlestickWidget {
                         self.indicators
                             .recompute_all(&self.store, &active_tab.config.indicator);
                         if let Some(idx) = self.store.nearest_index_for_timestamp(target_ts) {
-                            self.viewport.center_on_index(
-                                idx,
-                                self.store.len(),
-                                self.last_plot_w,
-                            );
+                            self.viewport
+                                .center_on_index(idx, self.store.len(), self.last_plot_w);
                         }
                         self.waiting_reason = None;
                         self.last_error = None;
@@ -1612,7 +1601,13 @@ impl InstrumentTabWidget for CandlestickWidget {
         }
 
         if !dirty_panes.is_empty() || rebuild_x_ticks || relayout_panes {
-            self.render_panes(active_tab, ctx, dirty_panes, rebuild_x_ticks, relayout_panes);
+            self.render_panes(
+                active_tab,
+                ctx,
+                dirty_panes,
+                rebuild_x_ticks,
+                relayout_panes,
+            );
             self.update_crosshair_and_legends(active_tab, ctx, force_legend);
             if !self.store.is_empty() && self.last_visible_start <= PREFETCH_EDGE_BARS {
                 self.maybe_prefetch_older_history(active_tab, ctx);
@@ -1871,7 +1866,6 @@ impl CandlestickWidget {
             self.waiting_reason = Some(reason);
             self.last_error = None;
             self.stream_closed_reason = None;
-            self.display_symbol = SmolStr::new_static("--");
             self.supported_timeframes = vec![tab.config.timeframe];
             self.supported_adjustments = vec![Adjustment::None];
             self.feed_status = FeedStatus::Disconnected;
@@ -1905,13 +1899,6 @@ impl CandlestickWidget {
 
         self.price_decimals = (info.price_decimals() as usize).min(8);
         self.quantity_decimals = (info.qty_decimals() as usize).min(8);
-        self.display_symbol = if !info.display_name.is_empty() {
-            info.display_name.clone()
-        } else if !info.native_symbol.is_empty() {
-            info.native_symbol.clone()
-        } else {
-            ctx.host.format_instrument(&selection)
-        };
 
         let mut tfs = catalog.supported_timeframes(&route).unwrap_or_default();
         if tfs.is_empty() {
@@ -1969,10 +1956,6 @@ impl CandlestickWidget {
         self.last_error = None;
         self.stream_closed_reason = None;
         self.feed_status = FeedStatus::Disconnected;
-        self.display_symbol = tab.selection.as_ref().map_or_else(
-            || SmolStr::new_static("--"),
-            |s| ctx.host.format_instrument(s),
-        );
         self.supported_timeframes = vec![tab.config.timeframe];
         self.supported_adjustments = vec![Adjustment::None];
         self.clear_chart_surface(ctx, true);
@@ -2305,26 +2288,6 @@ impl CandlestickWidget {
     ) {
         ctx.ui.clear_children(self.top_left);
         let lang = &ctx.host.language;
-
-        let sym_label = if tab.selection.is_some() {
-            self.display_symbol.clone()
-        } else {
-            lang.text("widget.candlestick.select_instrument")
-        };
-        let pick_act = Rc::clone(&self.actions);
-        let sym_btn = Button::new(sym_label)
-            .tone(ButtonTone::Secondary)
-            .size(ControlSize::Xs)
-            .trailing_icon(IconName::ChevronDown)
-            .mount_with(&mut ctx.ui, self.top_left, move || {
-                pick_act.borrow_mut().push(UiAction::OpenSymbolPicker);
-            });
-        ctx.ui.set_a11y(
-            sym_btn,
-            accesskit::Role::Button,
-            lang.text("widget.candlestick.select_instrument"),
-            Some(self.display_symbol.clone()),
-        );
 
         let tf_options: Vec<SelectOption> = self
             .supported_timeframes
@@ -2770,19 +2733,11 @@ impl CandlestickWidget {
 
         let layout_changed = relayout_panes || output.layout != self.last_layout;
         if layout_changed {
-            self.overlay.sync_pane_layout(
-                ctx.ui.window,
-                &output.layout,
-                &self.viewport,
-                true,
-            );
+            self.overlay
+                .sync_pane_layout(ctx.ui.window, &output.layout, &self.viewport, true);
         } else {
-            self.overlay.sync_auto_y_buttons(
-                ctx.ui.window,
-                &output.layout,
-                &self.viewport,
-                true,
-            );
+            self.overlay
+                .sync_auto_y_buttons(ctx.ui.window, &output.layout, &self.viewport, true);
         }
 
         let cd = self.current_countdown(tab.config.timeframe);

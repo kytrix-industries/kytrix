@@ -173,10 +173,9 @@ impl ShellApp {
                 .push(ShellHostCommand::CopyClipboard(SmolStr::new(text)));
         });
         let cat_fmt = Arc::clone(&services.catalog);
-        let tr_fmt = host.language.translate().clone();
         host.set_instrument_formatter(move |sel| {
             let snap = cat_fmt.snapshot();
-            format_instrument_label(&snap, sel, &tr_fmt)
+            format_instrument_label(&snap, sel)
         });
 
         let pending_pickers: PendingPickerQueue = Rc::new(RefCell::new(Vec::new()));
@@ -919,12 +918,6 @@ impl ShellApp {
         self.host
             .set_time_zone(reactive, cfg.data_time_zone.utc_offset());
 
-        let cat_fmt = Arc::clone(&self.services.catalog);
-        let tr_fmt = self.host.language.translate().clone();
-        self.host.set_instrument_formatter(move |sel| {
-            let snap = cat_fmt.snapshot();
-            format_instrument_label(&snap, sel, &tr_fmt)
-        });
         let theme = self.host.current_theme(reactive);
         let _ = window.set_visual_style(self.canvas_node, VisualStyle::default());
         self.backdrop.sync(window, theme.palette.canvas);
@@ -976,12 +969,6 @@ impl ShellApp {
         let Some(info) = self.services.config_recovery.clone() else {
             return;
         };
-        let cat_fmt = Arc::clone(&self.services.catalog);
-        let tr_fmt = self.host.language.translate().clone();
-        self.host.set_instrument_formatter(move |sel| {
-            let snap = cat_fmt.snapshot();
-            format_instrument_label(&snap, sel, &tr_fmt)
-        });
         let theme = self.host.current_theme(reactive);
         let tr = self.host.language.translate();
         let title = tr.text("startup.config_reset_title");
