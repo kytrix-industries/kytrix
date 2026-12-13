@@ -1089,12 +1089,28 @@ fn coordinate_transforms_lod_conservation_and_time_axis_parsing() {
     let _ = resolve_utc_offset(ChartTimeZone::Local);
 
     assert_eq!(
-        format_close_countdown_at(1_000_000, TimeFrame::Minute1, 1_015_000).as_deref(),
-        Some("00:45")
+        format_close_countdown_at(1_000_000, TimeFrame::Minute1, 1_015_000).as_str(),
+        "00:45"
     );
     assert_eq!(
-        format_close_countdown_at(1_000_000, TimeFrame::Minute1, 1_070_000),
-        None
+        format_close_countdown_at(1_000_000, TimeFrame::Hour2, 1_000_000).as_str(),
+        "02:00:00"
+    );
+    assert_eq!(
+        format_close_countdown_at(1_000_000, TimeFrame::Day2, 1_000_000).as_str(),
+        "2d 00h"
+    );
+    assert_eq!(
+        format_close_countdown_at(1_000_000, TimeFrame::Minute1, 1_059_500).as_str(),
+        "00:00"
+    );
+    assert_eq!(
+        format_close_countdown_at(1_000_000, TimeFrame::Minute1, 1_060_000).as_str(),
+        "00:00"
+    );
+    assert_eq!(
+        format_close_countdown_at(1_000_000, TimeFrame::Minute1, 1_070_000).as_str(),
+        "00:00"
     );
 }
 

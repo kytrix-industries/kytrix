@@ -146,7 +146,7 @@ copy_structs! {
     #[derive(Default)] FocusRingStyle { width: LogicalPx, offset: LogicalPx, color: Color }
     TransformStyle { translate: LogicalPoint, scale: Vec2, rotate_rad: f32, pivot_norm: Vec2 }
     AmbientSpotlight { origin_norm: Vec2, spread_norm: Vec2, color: Color, core_intensity: f32, glow_intensity: f32, falloff_power: f32 }
-    ProgressiveFrost { top_height: LogicalPx, bottom_height: LogicalPx, tint: Color, diffusion: f32, grain: f32 }
+    ProgressiveFrost { top_height: LogicalPx, bottom_height: LogicalPx, top_tint: Color, top_diffusion: f32, bottom_bounce: Color, bottom_bounce_intensity: f32, bottom_arch: f32, top_rim: f32, bottom_rim: f32, rim_width: LogicalPx, grain: f32 }
     CanvasBackdrop { base: Color, spotlight: AmbientSpotlight, frost: ProgressiveFrost }
     #[derive(Default)] StateStyleTarget { fill: Option<Color>, border_color: Option<Color>, scale: Option<f32>, translate_y: Option<f32>, opacity: Option<f32> }
 }

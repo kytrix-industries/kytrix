@@ -30,7 +30,7 @@ gpu_structs! {
     GpuClipEntry { rect: [f32; 4], radii: [f32; 4], parent: i32, motion_id: u32, pad: [u32; 2] }
     EffectQuad { rect: [f32; 4], radii: [f32; 4], fills: [[f32; 4]; 2], border_shadow: [[f32; 4]; 2], metrics: [f32; 6], meta: [u32; 6] }
     BackdropBlurItem { rect: [f32; 4], radii: [f32; 4], blur_px: f32, clip_id: u32, motion_id: u32, pad: u32 }
-    GpuAmbientBackdrop { base_color: [f32; 4], spot_color: [f32; 4], frost_tint: [f32; 4], spot_geom: [f32; 4], spot_curve: [f32; 4], frost_params: [f32; 4] }
+    GpuAmbientBackdrop { base_color: [f32; 4], spot_color: [f32; 4], top_tint: [f32; 4], bottom_bounce: [f32; 4], spot_geom: [f32; 4], spot_curve: [f32; 4], frost_params: [f32; 4], rim_params: [f32; 4] }
     TexQuad { rect: [f32; 4], uv: [f32; 4], color: [f32; 4], radii: [f32; 4], meta: [u32; 4] }
 }
 
@@ -39,10 +39,18 @@ impl GpuAmbientBackdrop {
         let scale = fin_f32(dpr, 1.0).max(1.0);
         let sp = backdrop.spotlight;
         let fr = backdrop.frost;
+        let bounce_rgb = fr.bottom_bounce.to_premul_linear();
+        let bounce_gain = nn_f32(fr.bottom_bounce_intensity).min(4.0);
         Self {
             base_color: backdrop.base.to_premul_linear(),
             spot_color: sp.color.to_premul_linear(),
-            frost_tint: fr.tint.to_premul_linear(),
+            top_tint: fr.top_tint.to_premul_linear(),
+            bottom_bounce: [
+                bounce_rgb[0] * bounce_gain,
+                bounce_rgb[1] * bounce_gain,
+                bounce_rgb[2] * bounce_gain,
+                nn_f32(fr.bottom_arch).min(1.0),
+            ],
             spot_geom: [
                 fin_f32(sp.origin_norm.x, 0.5),
                 fin_f32(sp.origin_norm.y, 0.0),
@@ -58,8 +66,14 @@ impl GpuAmbientBackdrop {
             frost_params: [
                 nn_f32(fr.top_height.0) * scale,
                 nn_f32(fr.bottom_height.0) * scale,
-                nn_f32(fr.diffusion).min(2.0),
+                nn_f32(fr.top_diffusion).min(2.0),
                 nn_f32(fr.grain).min(0.15),
+            ],
+            rim_params: [
+                nn_f32(fr.top_rim).min(2.0),
+                nn_f32(fr.bottom_rim).min(2.0),
+                fin_f32(fr.rim_width.0, 1.8).max(0.5) * scale,
+                0.0,
             ],
         }
     }

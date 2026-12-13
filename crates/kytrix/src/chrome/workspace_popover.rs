@@ -30,12 +30,12 @@ use widget::{
     status::clear_children,
 };
 
-use crate::chrome::TITLEBAR_HEIGHT;
+use crate::chrome::{TITLEBAR_HEIGHT, TITLEBAR_INSET_X_PX};
 
 pub const WORKSPACE_POPOVER_WIDTH: f32 = 264.0;
 
 const POPOVER_TOP_OFFSET: f32 = TITLEBAR_HEIGHT + 4.0;
-const POPOVER_EDGE_MARGIN: f32 = 8.0;
+const POPOVER_EDGE_MARGIN: f32 = TITLEBAR_INSET_X_PX;
 const POPOVER_Z_INDEX: i32 = 195;
 const WORKSPACE_ROW_HEIGHT: f32 = 30.0;
 const WORKSPACE_ROW_GAP: f32 = 3.0;

@@ -28,7 +28,7 @@ use kytrix::{
     },
     chrome::{
         FROST_EDGE_HEIGHT_PX, STATUSBAR_HEIGHT, STATUSBAR_INSET_X_PX, TITLEBAR_HEIGHT,
-        WORKSPACE_POPOVER_WIDTH, evaluate_circadian_backdrop,
+        TITLEBAR_INSET_X_PX, WORKSPACE_POPOVER_WIDTH, evaluate_circadian_backdrop,
     },
     market_hours::{EquityRegion, MarketSessionStatus, evaluate_global_sessions, format_countdown},
     selector::SelectorKind,
@@ -1804,12 +1804,23 @@ fn circadian_backdrop_schedule_transparent_chrome_and_floating_workspace() {
         assert_eq!(pane_vis.border.width, px(0.0));
         assert_eq!(WORKSPACE_INSET_X_PX, 4.0);
         assert_eq!(STATUSBAR_INSET_X_PX, 4.0);
+        assert_eq!(TITLEBAR_INSET_X_PX, 4.0);
         let stage_rect = win
             .node_geometry(stage_node)
             .expect("stage geom")
             .world_rect;
         assert!((stage_rect.origin.x.0 - WORKSPACE_INSET_X_PX).abs() < 1.0);
         assert!((stage_rect.origin.y.0 - TITLEBAR_HEIGHT).abs() < 1.0);
+        let tb_ws_rect = win
+            .node_geometry(
+                shell
+                    .titlebar()
+                    .workspace_trigger_node()
+                    .expect("workspace trigger"),
+            )
+            .expect("tb ws geom")
+            .world_rect;
+        assert!((tb_ws_rect.origin.x.0 - stage_rect.origin.x.0).abs() < 1.0);
         let expected_w = 1024.0 - WORKSPACE_INSET_X_PX * 2.0;
         let expected_h = 640.0 - TITLEBAR_HEIGHT - STATUSBAR_HEIGHT;
         assert!((stage_rect.size.width.0 - expected_w).abs() < 1.0);
@@ -1827,6 +1838,11 @@ fn circadian_backdrop_schedule_transparent_chrome_and_floating_workspace() {
         p_day[2] > p_day[0] + 15,
         "transparent titlebar should expose glacier blue glow at 13:00: {p_day:?}"
     );
+    let b_day = img_day.pixel_at(512, 636);
+    assert!(
+        b_day[2] > b_day[0] + 15,
+        "transparent statusbar should expose glacier blue bounce at 13:00: {b_day:?}"
+    );
 
     *shared_clock.lock() = ts_at("2026-06-15T21:00:00Z");
     {
@@ -1841,6 +1857,11 @@ fn circadian_backdrop_schedule_transparent_chrome_and_floating_workspace() {
     assert!(
         p_eve[0] > p_eve[2] + 15,
         "transparent titlebar should shift to warm amber glow at 21:00: {p_eve:?}"
+    );
+    let b_eve = img_eve.pixel_at(512, 636);
+    assert!(
+        b_eve[0] > b_eve[2] + 15,
+        "transparent statusbar should shift to warm amber bounce at 21:00: {b_eve:?}"
     );
 
     {
@@ -2376,7 +2397,7 @@ fn shell_sash_drag_keeps_resize_cursor_across_leave_and_key_events() {
             .expect("ratio");
         assert_ne!(after_ratio, before_ratio);
 
-        let release_pt = LogicalPoint::new(px(12.0), px(12.0));
+        let release_pt = h.node_center(h.shell.titlebar().drag_nodes()[0]);
         h.pointer_up(release_pt);
         assert_eq!(h.shell.current_cursor(), Cursor::Default);
         assert_eq!(
@@ -2511,6 +2532,26 @@ fn overlays_first_open_multiframe_hitboxes_align_without_prior_click() {
             .translate()
             .text("shell.venues.load");
         let win = h.headless.window(h.win_id).expect("win");
+        let active_venues_trigger = h
+            .shell
+            .titlebar()
+            .venues_trigger_node()
+            .expect("venues trigger");
+        let trigger_rect = win
+            .node_geometry(active_venues_trigger)
+            .expect("venues trigger geom")
+            .world_rect;
+        let card_rect = win
+            .node_geometry(card)
+            .expect("venues card geom")
+            .world_rect;
+        let win_cx = win.viewport().width.0 * 0.5;
+        let trigger_cx = trigger_rect.origin.x.0 + trigger_rect.size.width.0 * 0.5;
+        let card_cx = card_rect.origin.x.0 + card_rect.size.width.0 * 0.5;
+        assert!(
+            (trigger_cx - win_cx).abs() <= 0.5 && (trigger_cx - card_cx).abs() <= 0.5,
+            "venues trigger must align horizontally with window and popover center: trigger={trigger_cx}, card={card_cx}, win={win_cx}"
+        );
         let btn = find_node_by_a11y_label(win, card, load_label.as_str()).expect("venue load btn");
         let rect = win.node_rect(btn).expect("load rect");
         (btn, rect)

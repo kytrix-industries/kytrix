@@ -51,8 +51,9 @@ use crate::{
     },
     store::{CandleStore, CandlestickWarm, INITIAL_HISTORY_LIMIT, MAX_CANDLES, MIN_STEP_PX},
     time_axis::{
-        TIME_ZONE_PRESETS, format_close_countdown, format_timezone_button_label,
-        format_timezone_preset_label, now_unix_ms, resolve_utc_offset, timeframe_millis,
+        TIME_ZONE_PRESETS, close_countdown_remaining_secs, format_countdown_secs,
+        format_timezone_button_label, format_timezone_preset_label, now_unix_ms,
+        resolve_utc_offset, timeframe_millis,
     },
     toolbar::{TopToolbarDom, accept_monotonic, supports_toolbar_ticker},
     viewport::{
@@ -1668,11 +1669,13 @@ impl InstrumentTabWidget for CandlestickWidget {
                     needs_status_overlay = true;
                 }
                 FeedEvent::CountdownTick => {
-                    let cd = self.current_countdown(active_tab.config.timeframe);
-                    if cd.is_none() {
+                    let remaining =
+                        self.current_countdown_remaining_secs(active_tab.config.timeframe);
+                    if !remaining.is_some_and(|remaining_s| remaining_s > 0) {
                         self.streams.stop(&StreamSlot::Countdown);
                         self.countdown_active = false;
                     }
+                    let cd = remaining.map(format_countdown_secs);
                     self.overlay.update_countdown(ctx.ui.window, cd.as_deref());
                 }
             }
@@ -1717,6 +1720,7 @@ impl InstrumentTabWidget for CandlestickWidget {
                         }
                         self.waiting_reason = None;
                         self.last_error = None;
+                        self.sync_countdown_timer(active_tab.config.timeframe);
                         needs_status_overlay = true;
                         relayout_panes = true;
                         dirty_panes = DirtyPanes::ALL;
@@ -2608,7 +2612,9 @@ impl CandlestickWidget {
     }
 
     fn sync_countdown_timer(&mut self, timeframe: TimeFrame) {
-        let has_live_countdown = self.current_countdown(timeframe).is_some();
+        let has_live_countdown = self
+            .current_countdown_remaining_secs(timeframe)
+            .is_some_and(|remaining_s| remaining_s > 0);
         if has_live_countdown && !self.countdown_active {
             let epoch = self.channel.epoch();
             let sender = self.channel.sender_for_epoch(epoch);
@@ -2637,12 +2643,17 @@ impl CandlestickWidget {
         }
     }
 
-    fn current_countdown(&self, timeframe: TimeFrame) -> Option<SmolStr> {
+    fn current_countdown_remaining_secs(&self, timeframe: TimeFrame) -> Option<i64> {
         if self.store.historical_anchor().is_some() {
             return None;
         }
         let last_ts = self.store.latest_timestamp()?;
-        format_close_countdown(last_ts, timeframe)
+        Some(close_countdown_remaining_secs(last_ts, timeframe))
+    }
+
+    fn current_countdown(&self, timeframe: TimeFrame) -> Option<SmolStr> {
+        self.current_countdown_remaining_secs(timeframe)
+            .map(format_countdown_secs)
     }
 
     fn maybe_prefetch_older_history(

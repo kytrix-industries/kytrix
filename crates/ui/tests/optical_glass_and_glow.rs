@@ -785,8 +785,14 @@ fn sample_backdrop(spot: Color, tint: Color) -> CanvasBackdrop {
         frost: ProgressiveFrost {
             top_height: px(48.0),
             bottom_height: px(48.0),
-            tint,
-            diffusion: 0.65,
+            top_tint: tint,
+            top_diffusion: 0.65,
+            bottom_bounce: spot,
+            bottom_bounce_intensity: 0.18,
+            bottom_arch: 0.54,
+            top_rim: 0.06,
+            bottom_rim: 0.12,
+            rim_width: px(1.8),
             grain: 0.006,
         },
     }
@@ -853,7 +859,40 @@ fn canvas_backdrop_spotlight_frost_and_dpr_scaling() {
             bf_near > bf_mid + 2.0 && bf_mid > bf_far + 2.0,
             "dpr={dpr}: bottom 48px frost should fade bottom->top: near={bf_near} mid={bf_mid} far={bf_far}"
         );
+
+        let bot_center = mean_patch_luma(&img, w_px / 2, h_px - (12.0 * dpr) as u32, 2);
+        let bot_corner = mean_patch_luma(&img, (12.0 * dpr) as u32, h_px - (12.0 * dpr) as u32, 2);
+        assert!(
+            bot_center > bot_corner + 2.0,
+            "dpr={dpr}: bottom arch should emphasize center over corner: center={bot_center} corner={bot_corner}"
+        );
     }
+
+    let mut no_bottom = glacier;
+    no_bottom.spotlight.spread_norm = Vec2::new(1.05, 0.70);
+    no_bottom.frost.bottom_bounce_intensity = 0.0;
+    no_bottom.frost.bottom_rim = 0.0;
+    no_bottom.frost.grain = 0.0;
+    let mut app = HeadlessApp::new(HeadlessBackend::WgpuAuto);
+    let win = app
+        .create_window(
+            "backdrop-decoupled",
+            LogicalSize::new(px(320.0), px(220.0)),
+            ScaleFactor::ONE,
+        )
+        .expect("win");
+    app.window_mut(win)
+        .expect("w")
+        .set_canvas_backdrop(Some(no_bottom));
+    app.step_window(win, 16.0).expect("step");
+    let img = app.readback(win).expect("readback");
+    let bot_dark = mean_patch_rgb(&img, 160, 214, 2);
+    assert!(
+        (bot_dark[0] - 24.0).abs() <= 2.0
+            && (bot_dark[1] - 24.0).abs() <= 2.0
+            && (bot_dark[2] - 28.0).abs() <= 2.0,
+        "top_diffusion must not leak spotlight into bottom frost: {bot_dark:?}"
+    );
 }
 
 #[test]
@@ -873,8 +912,14 @@ fn canvas_backdrop_fast_path_multi_window_and_layer_interactions() {
         frost: ProgressiveFrost {
             top_height: px(f32::NAN),
             bottom_height: px(-10.0),
-            tint: Color::TRANSPARENT,
-            diffusion: f32::NAN,
+            top_tint: Color::TRANSPARENT,
+            top_diffusion: f32::NAN,
+            bottom_bounce: Color::TRANSPARENT,
+            bottom_bounce_intensity: f32::NAN,
+            bottom_arch: f32::INFINITY,
+            top_rim: f32::NAN,
+            bottom_rim: -5.0,
+            rim_width: px(f32::NAN),
             grain: -1.0,
         },
     };

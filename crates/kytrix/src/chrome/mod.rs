@@ -9,7 +9,7 @@ pub use backdrop::{
     evaluate_circadian_backdrop,
 };
 pub use statusbar::{STATUSBAR_HEIGHT, STATUSBAR_INSET_X_PX, StatusBar, StatusBarSources};
-pub use titlebar::{TITLEBAR_HEIGHT, TitleBar, TitleBarAction, TitleBarState};
+pub use titlebar::{TITLEBAR_HEIGHT, TITLEBAR_INSET_X_PX, TitleBar, TitleBarAction, TitleBarState};
 pub use venues_popover::{VenuesPopover, VenuesPopoverAction};
 pub use workspace_popover::{
     WORKSPACE_POPOVER_WIDTH, WorkspacePopover, WorkspacePopoverAction, WorkspacePopoverInput,

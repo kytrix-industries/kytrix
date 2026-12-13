@@ -9,7 +9,7 @@ use std::{
 use candlestick::{
     CandlestickTabConfig, CandlestickWidget, ChartStyle, ChartTimeZone, IndicatorKind,
     PriceScaleMode,
-    time_axis::format_hover_timestamp,
+    time_axis::{format_hover_timestamp, now_unix_ms},
     widget::{base_chart_builds_total, live_chart_builds_total, pane_chart_builds_total},
 };
 use data_core::{
@@ -4557,5 +4557,129 @@ fn live_candle_and_ticker_animation_zero_overshoot_breakout_new_bar_and_reduce_m
         (rm_frame2_ty - rm_frame1_ty).abs() < 0.05 && rm_frame2.idle,
         "reduce_motion must settle with zero follow-up animation frames: f1={rm_frame1_ty} f2={rm_frame2_ty} idle={}",
         rm_frame2.idle
+    );
+}
+
+#[test]
+fn yaxis_price_pill_countdown_stays_visible_at_zero_and_resumes_on_new_bar() {
+    let _g = COUNTER_GATE.read().unwrap();
+    let hub = Arc::new(MockCandlestickHub::new());
+    let sel = hub.setup_binance_btc(vec![Adjustment::None]);
+    let expired_candles = make_candles(40, 1_700_000_000_000i64, 60_000);
+    hub.set_on_candles(move |_| Ok(expired_candles.clone()));
+
+    let mut cfg = CandlestickTabConfig {
+        timeframe: TimeFrame::Minute1,
+        ..Default::default()
+    };
+    cfg.indicator.vol.enabled = false;
+    cfg.sanitize();
+    let mut h_expired = build_loaded_harness(Arc::clone(&hub), Some(sel.clone()), cfg.clone());
+    h_expired.pump_until(Duration::from_secs(3), |harness| {
+        harness.visible_texts().iter().any(|t| t.starts_with("O "))
+    });
+    h_expired.pump_until_idle(40);
+
+    let expired_main = inspect_pane(h_expired.window(), "Candlestick");
+    let expired_pill = h_expired
+        .window()
+        .children(expired_main.yaxis_box)
+        .into_iter()
+        .find(|&n| h_expired.window().z_index(n) == 6)
+        .expect("expired last_price_box");
+    let expired_cd = h_expired.window().children(expired_pill)[1];
+    assert!(
+        h_expired
+            .window()
+            .layout_style(expired_cd)
+            .is_some_and(|l| !l.is_display_none())
+    );
+    assert_eq!(h_expired.window().text(expired_cd), Some("00:00"));
+    assert!(
+        h_expired
+            .window()
+            .node_rect(expired_cd)
+            .is_some_and(|r| r.size.height.value() > 0.0)
+    );
+    assert!(h_expired.pump_frame(16.6).idle);
+
+    let live_hub = Arc::new(MockCandlestickHub::new());
+    let live_sel = live_hub.setup_binance_btc(vec![Adjustment::None]);
+    let live_start_ts = now_unix_ms() - 57_600 - 39 * 60_000;
+    let mut live_candles = make_candles(40, live_start_ts, 60_000);
+    live_candles.last_mut().unwrap().is_closed = false;
+    live_hub.set_on_candles(move |_| Ok(live_candles.clone()));
+
+    let mut h = build_loaded_harness(Arc::clone(&live_hub), Some(live_sel), cfg);
+    h.pump_until(Duration::from_secs(3), |harness| {
+        harness.visible_texts().iter().any(|t| t.starts_with("O "))
+            && live_hub.producer.lock().unwrap().is_some()
+    });
+    h.pump_frames(2, 16.6);
+
+    let main = inspect_pane(h.window(), "Candlestick");
+    let last_price_box = h
+        .window()
+        .children(main.yaxis_box)
+        .into_iter()
+        .find(|&n| h.window().z_index(n) == 6)
+        .expect("last_price_box");
+    let countdown_node = h.window().children(last_price_box)[1];
+    assert!(
+        h.window()
+            .layout_style(countdown_node)
+            .is_some_and(|l| !l.is_display_none())
+    );
+    let initial_cd = h.window().text(countdown_node).unwrap_or("").to_string();
+    assert!(
+        initial_cd != "00:00" && initial_cd.starts_with("00:0"),
+        "expected active live countdown before reaching zero, got `{initial_cd}`"
+    );
+
+    h.pump_until(Duration::from_secs(4), |harness| {
+        harness.window().text(countdown_node) == Some("00:00")
+    });
+    assert!(
+        h.window()
+            .layout_style(countdown_node)
+            .is_some_and(|l| !l.is_display_none()),
+        "countdown node must stay visible at 00:00"
+    );
+    assert_eq!(h.window().text(countdown_node), Some("00:00"));
+    assert!(
+        h.window()
+            .node_rect(countdown_node)
+            .is_some_and(|r| r.size.height.value() > 0.0)
+    );
+    let settled = h.pump_until_idle(30);
+    assert!(settled.idle);
+    assert!(h.pump_frame(16.6).idle);
+    assert_eq!(h.window().text(countdown_node), Some("00:00"));
+
+    let next_open_ts = now_unix_ms();
+    {
+        let guard = live_hub.producer.lock().unwrap();
+        let prod = guard.as_ref().expect("candle producer");
+        let _ = prod.try_push(Candle {
+            open_time: UnixMillis::new(next_open_ts).unwrap(),
+            open: dec(62_000.0),
+            high: dec(62_100.0),
+            low: dec(61_950.0),
+            close: dec(62_050.0),
+            volume: dec(100.0),
+            quote_volume: Decimal::ZERO,
+            is_closed: false,
+        });
+    }
+    h.pump_until(Duration::from_secs(2), |harness| {
+        harness
+            .window()
+            .text(countdown_node)
+            .is_some_and(|t| t != "00:00" && t.starts_with("00:5"))
+    });
+    assert!(
+        h.window()
+            .layout_style(countdown_node)
+            .is_some_and(|l| !l.is_display_none())
     );
 }

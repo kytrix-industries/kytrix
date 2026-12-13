@@ -342,31 +342,42 @@ pub fn format_hover_timestamp(ts_ms: i64, timeframe: TimeFrame, offset: UtcOffse
     }
 }
 
-pub fn format_close_countdown(last_ts_ms: i64, timeframe: TimeFrame) -> Option<SmolStr> {
-    format_close_countdown_at(last_ts_ms, timeframe, now_unix_ms())
+pub fn close_countdown_remaining_secs(last_ts_ms: i64, timeframe: TimeFrame) -> i64 {
+    close_countdown_remaining_secs_at(last_ts_ms, timeframe, now_unix_ms())
 }
 
-pub fn format_close_countdown_at(
+pub fn close_countdown_remaining_secs_at(
     last_ts_ms: i64,
     timeframe: TimeFrame,
     now_ms: i64,
-) -> Option<SmolStr> {
+) -> i64 {
     let close_ms = last_ts_ms.saturating_add(timeframe_millis(timeframe));
-    let remaining_s = (close_ms - now_ms) / 1_000;
-    if remaining_s <= 0 {
-        return None;
-    }
+    close_ms.saturating_sub(now_ms).max(0) / 1_000
+}
+
+pub fn format_countdown_secs(remaining_s: i64) -> SmolStr {
+    let remaining_s = remaining_s.max(0);
     let days = remaining_s / 86_400;
     let hours = (remaining_s % 86_400) / 3_600;
     let mins = (remaining_s % 3_600) / 60;
     let secs = remaining_s % 60;
     if days > 0 {
-        Some(format_smolstr!("{days}d {hours:02}h"))
+        format_smolstr!("{days}d {hours:02}h")
     } else if hours > 0 {
-        Some(format_smolstr!("{hours:02}:{mins:02}:{secs:02}"))
+        format_smolstr!("{hours:02}:{mins:02}:{secs:02}")
     } else {
-        Some(format_smolstr!("{mins:02}:{secs:02}"))
+        format_smolstr!("{mins:02}:{secs:02}")
     }
+}
+
+pub fn format_close_countdown(last_ts_ms: i64, timeframe: TimeFrame) -> SmolStr {
+    format_close_countdown_at(last_ts_ms, timeframe, now_unix_ms())
+}
+
+pub fn format_close_countdown_at(last_ts_ms: i64, timeframe: TimeFrame, now_ms: i64) -> SmolStr {
+    format_countdown_secs(close_countdown_remaining_secs_at(
+        last_ts_ms, timeframe, now_ms,
+    ))
 }
 
 fn millis_to_offset(ts_ms: i64, offset: UtcOffset) -> Option<OffsetDateTime> {

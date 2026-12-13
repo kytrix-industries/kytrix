@@ -1116,8 +1116,14 @@ fn app_and_window_facade_dead_nodes_a11y_actions_and_editor_paths_covered() {
         frost: ProgressiveFrost {
             top_height: px(48.0),
             bottom_height: px(48.0),
-            tint: Color::rgba8(200, 228, 255, 16),
-            diffusion: 0.65,
+            top_tint: Color::rgba8(200, 228, 255, 16),
+            top_diffusion: 0.65,
+            bottom_bounce: Color::hex(0x48BFFF),
+            bottom_bounce_intensity: 0.14,
+            bottom_arch: 0.5,
+            top_rim: 0.05,
+            bottom_rim: 0.08,
+            rim_width: px(1.8),
             grain: 0.008,
         },
     };
