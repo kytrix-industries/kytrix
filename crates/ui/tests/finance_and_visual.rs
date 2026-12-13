@@ -679,3 +679,52 @@ fn checkbox_equal_size_centered_symbols_and_whole_row_hover_press() {
         );
     }
 }
+
+#[test]
+fn depth_row_columns_keep_identical_right_alignment_across_digit_widths() {
+    let mut headless = HeadlessApp::new(HeadlessBackend::WgpuAuto);
+    let win = headless
+        .create_window(
+            "depth-row-align",
+            LogicalSize::new(px(360.0), px(220.0)),
+            ScaleFactor::ONE,
+        )
+        .expect("window");
+
+    let rows = {
+        let w = headless.window_mut(win).expect("win");
+        let mut ctx = UiContext::new(w, Theme::dark());
+        let root = CanvasRoot::mount(&mut ctx, LayoutStyle::default().column().fill());
+        let samples = [
+            ("47964", "6.098", "26.550", 0.90, DepthSide::Ask),
+            ("47957", "1.987", "9.208", 0.35, DepthSide::Ask),
+            ("47949", "8.970", "8.970", 0.30, DepthSide::Bid),
+            ("47941", "125.610", "184.490", 0.80, DepthSide::Bid),
+        ];
+        samples
+            .into_iter()
+            .map(|(p, s, t, r, side)| DepthRow::new(p, s, t, r, side).mount(&mut ctx, root))
+            .collect::<Vec<_>>()
+    };
+
+    headless.step_window(win, 16.0).expect("layout");
+    let w = headless.window(win).expect("win");
+    let mut size_right_edges = Vec::new();
+    let mut total_right_edges = Vec::new();
+    for row in rows {
+        let children = w.children(row);
+        assert!(children.len() >= 4);
+        let size_rect = w.node_rect(children[2]).expect("size rect");
+        let total_rect = w.node_rect(children[3]).expect("total rect");
+        size_right_edges.push(size_rect.origin.x.value() + size_rect.size.width.value());
+        total_right_edges.push(total_rect.origin.x.value() + total_rect.size.width.value());
+    }
+    let ref_size = size_right_edges[0];
+    let ref_total = total_right_edges[0];
+    for &edge in &size_right_edges {
+        assert!((edge - ref_size).abs() <= 0.5);
+    }
+    for &edge in &total_right_edges {
+        assert!((edge - ref_total).abs() <= 0.5);
+    }
+}

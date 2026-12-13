@@ -9,7 +9,7 @@ use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
 const JSON_PREFIX: &str = "PERF_GATE_JSON:";
-const PERF_GATE_PACKAGES: [&str; 2] = ["ui", "candlestick"];
+const PERF_GATE_PACKAGES: [&str; 3] = ["ui", "candlestick", "order_book"];
 
 #[derive(Clone, Debug)]
 pub struct PerfGateOptions {

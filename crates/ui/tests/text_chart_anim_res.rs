@@ -9,7 +9,9 @@ use ui::{
     text::{
         atlas::{GlyphAtlas, GlyphKey},
         edit::{TextBuffer, TextEditor},
-        shaper::{CaretAffinity, TextAlign, TextOverflow, TextShaper, TextStyle, TextWrap},
+        shaper::{
+            CaretAffinity, TextAlign, TextOverflow, TextShaper, TextSpan, TextStyle, TextWrap,
+        },
     },
 };
 
@@ -399,4 +401,60 @@ fn text_editor_placeholder_cut_undo_and_sanitization() {
     let mut single_huge = TextEditor::new();
     assert!(single_huge.set_text_undoable(&"z".repeat(4_500_000), 1000));
     assert!(single_huge.set_text_undoable("next", 6000));
+}
+
+#[test]
+fn fast_shaper_handles_color_only_spans_and_falls_back_on_weight_spans() {
+    let mut shaper = TextShaper::new();
+    let style = TextStyle::default()
+        .with_size(px(12.0))
+        .with_color(Color::WHITE)
+        .with_tabular_nums(true)
+        .with_align(TextAlign::End);
+    let dim = Color::hex(0x575554);
+    let accent = Color::hex(0x46C98E);
+    let color_spans = vec![
+        TextSpan {
+            start: 0,
+            end: 1,
+            color: None,
+            font_weight: None,
+            font_slant: None,
+            underline: None,
+        },
+        TextSpan {
+            start: 4,
+            end: 6,
+            color: Some(dim),
+            font_weight: None,
+            font_slant: None,
+            underline: None,
+        },
+        TextSpan {
+            start: 5,
+            end: 6,
+            color: Some(accent),
+            font_weight: None,
+            font_slant: None,
+            underline: None,
+        },
+    ];
+    let shaped = shaper.shape("8.9700", &color_spans, &style, Some(96.0));
+    assert!(shaped.used_fast_path);
+    assert_eq!(shaped.lines.len(), 1);
+    assert_eq!(shaped.lines[0].runs.len(), 3);
+    assert_eq!(shaped.lines[0].runs[0].color, Color::WHITE);
+    assert_eq!(shaped.lines[0].runs[1].color, dim);
+    assert_eq!(shaped.lines[0].runs[2].color, accent);
+
+    let bold_spans = vec![TextSpan {
+        start: 0,
+        end: 2,
+        color: Some(dim),
+        font_weight: Some(700),
+        font_slant: None,
+        underline: None,
+    }];
+    let fallback = shaper.shape("8.9700", &bold_spans, &style, Some(96.0));
+    assert!(!fallback.used_fast_path);
 }

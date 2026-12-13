@@ -305,6 +305,7 @@ impl LayoutStyle {
     taffy_builders! {
         const row => flex_direction = FlexDirection::Row;
         const column => flex_direction = FlexDirection::Column;
+        const column_reverse => flex_direction = FlexDirection::ColumnReverse;
         const wrap => flex_wrap = FlexWrap::Wrap;
         const display_none => display = Display::None;
         const relative => position = Position::Relative;

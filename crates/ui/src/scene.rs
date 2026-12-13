@@ -9,8 +9,7 @@ use crate::{
     color::Color,
     headless::RenderStats,
     kit::icon::{IconName, rasterize_icon},
-    layout::snap_hairline_px,
-    math::{Affine2D, CornerRadii, LogicalRect, Vec2, fin_f32, nn_f32, px},
+    math::{Affine2D, CornerRadii, LogicalRect, Vec2, fin_f32, nn_f32, px, snap_hairline_px},
     resources::{DecodedImage, ImageFit, ResourceId},
     style::{CanvasBackdrop, Clip, GradientKind, NodeStateStyle, VisualStyle},
     text::{
@@ -435,9 +434,10 @@ impl BatchPlan {
                 RenderBatch::Quads { start, count } => {
                     for &q in &dl.quads[start as usize..(start + count) as usize] {
                         if motion.is_some_and(|m| m.is_affine_animated(q.meta[2])) {
-                            flush(self, &mut sc);
+                            if !sc.1.is_empty() {
+                                flush(self, &mut sc);
+                            }
                             sc.0.push(q);
-                            flush(self, &mut sc);
                             continue;
                         }
                         if sc.2.mask != 0 {

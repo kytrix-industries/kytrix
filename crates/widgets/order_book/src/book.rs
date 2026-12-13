@@ -7,6 +7,21 @@ use smol_str::{SmolStr, format_smolstr};
 
 pub const MAX_RAW_LEVELS_PER_SIDE: usize = 5_000;
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum BookSide {
+    Ask,
+    Bid,
+}
+
+impl BookSide {
+    pub const fn opposite(self) -> Self {
+        match self {
+            Self::Ask => Self::Bid,
+            Self::Bid => Self::Ask,
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ListingPrecision {
     pub price_tick: Decimal,
@@ -39,15 +54,21 @@ pub enum SyncReconcile {
     BufferGap,
 }
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub struct GroupedLevel {
     pub price: Decimal,
     pub amount: Decimal,
     pub total: Decimal,
-    pub price_text: SmolStr,
-    pub amount_text: SmolStr,
-    pub total_text: SmolStr,
+    pub notional_cum: Decimal,
     pub depth_ratio: f32,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RangeSummary {
+    pub avg_price: Decimal,
+    pub sum_amount: Decimal,
+    pub sum_notional: Decimal,
+    pub levels: usize,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -56,11 +77,12 @@ pub struct GroupedBookSnapshot {
     pub bids: Vec<GroupedLevel>,
     pub mid_price: Option<Decimal>,
     pub spread: Option<Decimal>,
-    pub mid_price_text: SmolStr,
-    pub spread_text: SmolStr,
     pub tick_direction: TickDirection,
     pub bid_ratio: f32,
     pub ask_ratio: f32,
+    pub step_places: u32,
+    pub qty_places: u32,
+    pub tick_places: u32,
     pub is_empty: bool,
 }
 
@@ -71,13 +93,70 @@ impl Default for GroupedBookSnapshot {
             bids: Vec::new(),
             mid_price: None,
             spread: None,
-            mid_price_text: SmolStr::new_static("--"),
-            spread_text: SmolStr::new_static("--"),
             tick_direction: TickDirection::Flat,
             bid_ratio: 0.5,
             ask_ratio: 0.5,
+            step_places: 0,
+            qty_places: 0,
+            tick_places: 0,
             is_empty: true,
         }
+    }
+}
+
+impl GroupedBookSnapshot {
+    pub fn side_levels(&self, side: BookSide) -> &[GroupedLevel] {
+        match side {
+            BookSide::Ask => &self.asks,
+            BookSide::Bid => &self.bids,
+        }
+    }
+
+    pub fn range_summary(&self, side: BookSide, max_rank: usize) -> Option<RangeSummary> {
+        let levels = self.side_levels(side);
+        if levels.is_empty() {
+            return None;
+        }
+        let idx = max_rank.min(levels.len() - 1);
+        let level = levels[idx];
+        let avg_price = if level.total > Decimal::ZERO {
+            level
+                .notional_cum
+                .checked_div(level.total)
+                .unwrap_or(level.price)
+        } else {
+            level.price
+        };
+        Some(RangeSummary {
+            avg_price,
+            sum_amount: level.total,
+            sum_notional: level.notional_cum,
+            levels: idx + 1,
+        })
+    }
+
+    pub fn window_cutoffs(&self, window_size: usize) -> (Option<Decimal>, Option<Decimal>) {
+        let ask_cutoff = (window_size > 0 && self.asks.len() >= window_size)
+            .then(|| self.asks.last().map(|l| l.price))
+            .flatten();
+        let bid_cutoff = (window_size > 0 && self.bids.len() >= window_size)
+            .then(|| self.bids.last().map(|l| l.price))
+            .flatten();
+        (ask_cutoff, bid_cutoff)
+    }
+
+    pub fn format_mid_price_text(&self) -> SmolStr {
+        self.mid_price.map_or_else(
+            || SmolStr::new_static("--"),
+            |price| format_mid_price_places(price, self.tick_places),
+        )
+    }
+
+    pub fn format_spread_text(&self) -> SmolStr {
+        self.spread.map_or_else(
+            || SmolStr::new_static("--"),
+            |price| format_decimal_places(price, self.tick_places),
+        )
     }
 }
 
@@ -167,6 +246,30 @@ impl OrderBookEngine {
         self.tick_direction
     }
 
+    pub fn update_affects_window(
+        &self,
+        update: &OrderBookUpdate,
+        ask_cutoff: Option<Decimal>,
+        bid_cutoff: Option<Decimal>,
+    ) -> bool {
+        if update.is_snapshot {
+            return true;
+        }
+        let ask_hit = !update.asks.is_empty()
+            && match ask_cutoff {
+                Some(cutoff) => update.asks.iter().any(|l| l.price <= cutoff),
+                None => true,
+            };
+        if ask_hit {
+            return true;
+        }
+        !update.bids.is_empty()
+            && match bid_cutoff {
+                Some(cutoff) => update.bids.iter().any(|l| l.price >= cutoff),
+                None => true,
+            }
+    }
+
     pub fn apply_snapshot(&mut self, snapshot: &OrderBookSnapshot) -> Option<TickDirection> {
         self.asks.clear();
         self.bids.clear();
@@ -238,68 +341,37 @@ impl OrderBookEngine {
         price_multiplier: u32,
         window_size: usize,
     ) -> GroupedBookSnapshot {
+        let mut out = GroupedBookSnapshot::default();
+        self.group_into(precision, price_multiplier, window_size, &mut out);
+        out
+    }
+
+    pub fn group_into(
+        &self,
+        precision: ListingPrecision,
+        price_multiplier: u32,
+        window_size: usize,
+        out: &mut GroupedBookSnapshot,
+    ) {
         let step = effective_price_step(precision.price_tick, price_multiplier);
         let step_places = step.normalize().scale();
         let qty_places = precision.quantity_tick.normalize().scale();
         let tick_places = precision.price_tick.normalize().scale();
 
-        let mut grouped_asks: BTreeMap<Decimal, Decimal> = BTreeMap::new();
-        for (&price, &qty) in &self.asks {
-            let bucket = ceil_to_step(price, step);
-            let entry = grouped_asks.entry(bucket).or_insert(Decimal::ZERO);
-            *entry = entry.saturating_add(qty);
-        }
-
-        let mut grouped_bids: BTreeMap<Decimal, Decimal> = BTreeMap::new();
-        for (&price, &qty) in &self.bids {
-            let bucket = floor_to_step(price, step);
-            let entry = grouped_bids.entry(bucket).or_insert(Decimal::ZERO);
-            *entry = entry.saturating_add(qty);
-        }
-
-        let mut asks = Vec::with_capacity(window_size.min(grouped_asks.len()));
-        let mut ask_cum = Decimal::ZERO;
-        for (price, amount) in grouped_asks.into_iter().take(window_size) {
-            ask_cum = ask_cum.saturating_add(amount);
-            asks.push(GroupedLevel {
-                price,
-                amount,
-                total: ask_cum,
-                price_text: format_decimal_places(price, step_places),
-                amount_text: format_decimal_places(amount, qty_places),
-                total_text: format_decimal_places(ask_cum, qty_places),
-                depth_ratio: 0.0,
-            });
-        }
-        let ask_max = ask_cum.to_f64().unwrap_or(0.0);
-        if ask_max > 0.0 {
-            for level in &mut asks {
-                level.depth_ratio =
-                    (level.total.to_f64().unwrap_or(0.0) / ask_max).clamp(0.0, 1.0) as f32;
-            }
-        }
-
-        let mut bids = Vec::with_capacity(window_size.min(grouped_bids.len()));
-        let mut bid_cum = Decimal::ZERO;
-        for (price, amount) in grouped_bids.into_iter().rev().take(window_size) {
-            bid_cum = bid_cum.saturating_add(amount);
-            bids.push(GroupedLevel {
-                price,
-                amount,
-                total: bid_cum,
-                price_text: format_decimal_places(price, step_places),
-                amount_text: format_decimal_places(amount, qty_places),
-                total_text: format_decimal_places(bid_cum, qty_places),
-                depth_ratio: 0.0,
-            });
-        }
-        let bid_max = bid_cum.to_f64().unwrap_or(0.0);
-        if bid_max > 0.0 {
-            for level in &mut bids {
-                level.depth_ratio =
-                    (level.total.to_f64().unwrap_or(0.0) / bid_max).clamp(0.0, 1.0) as f32;
-            }
-        }
+        let ask_max = group_side_stream(
+            self.asks.iter().map(|(&p, &q)| (p, q)),
+            step,
+            window_size,
+            ceil_to_step,
+            &mut out.asks,
+        );
+        let bid_max = group_side_stream(
+            self.bids.iter().rev().map(|(&p, &q)| (p, q)),
+            step,
+            window_size,
+            floor_to_step,
+            &mut out.bids,
+        );
 
         let total_sum = ask_max + bid_max;
         let (bid_ratio, ask_ratio) = if total_sum <= 0.0 {
@@ -309,34 +381,20 @@ impl OrderBookEngine {
             (bid, (1.0 - bid).clamp(0.0, 1.0))
         };
 
-        let mid_price = self.mid_price();
-        let spread = self.spread();
-        let mid_price_text = mid_price.map_or_else(
-            || SmolStr::new_static("--"),
-            |price| format_mid_price(price, precision.price_tick),
-        );
-        let spread_text = spread.map_or_else(
-            || SmolStr::new_static("--"),
-            |price| format_decimal_places(price, tick_places),
-        );
-        let is_empty = asks.is_empty() && bids.is_empty();
-
-        GroupedBookSnapshot {
-            asks,
-            bids,
-            mid_price,
-            spread,
-            mid_price_text,
-            spread_text,
-            tick_direction: if is_empty {
-                TickDirection::Flat
-            } else {
-                self.tick_direction
-            },
-            bid_ratio,
-            ask_ratio,
-            is_empty,
-        }
+        let is_empty = out.asks.is_empty() && out.bids.is_empty();
+        out.mid_price = self.mid_price();
+        out.spread = self.spread();
+        out.tick_direction = if is_empty {
+            TickDirection::Flat
+        } else {
+            self.tick_direction
+        };
+        out.bid_ratio = bid_ratio;
+        out.ask_ratio = ask_ratio;
+        out.step_places = step_places;
+        out.qty_places = qty_places;
+        out.tick_places = tick_places;
+        out.is_empty = is_empty;
     }
 
     fn update_mid_tick(&mut self) -> Option<TickDirection> {
@@ -361,6 +419,76 @@ impl OrderBookEngine {
     }
 }
 
+fn group_side_stream(
+    iter: impl Iterator<Item = (Decimal, Decimal)>,
+    step: Decimal,
+    window_size: usize,
+    bucket_fn: fn(Decimal, Decimal) -> Decimal,
+    out: &mut Vec<GroupedLevel>,
+) -> f64 {
+    out.clear();
+    if window_size == 0 {
+        return 0.0;
+    }
+    if out.capacity() < window_size {
+        out.reserve(window_size - out.capacity());
+    }
+    let mut cur_bucket: Option<(Decimal, Decimal)> = None;
+    let mut cum_qty = Decimal::ZERO;
+    let mut cum_notional = Decimal::ZERO;
+
+    for (price, qty) in iter {
+        let bucket = bucket_fn(price, step);
+        match cur_bucket {
+            Some((bp, ref mut bq)) if bp == bucket => {
+                *bq = bq.saturating_add(qty);
+            }
+            Some((bp, bq)) => {
+                cum_qty = cum_qty.saturating_add(bq);
+                cum_notional = cum_notional.saturating_add(bp.saturating_mul(bq));
+                out.push(GroupedLevel {
+                    price: bp,
+                    amount: bq,
+                    total: cum_qty,
+                    notional_cum: cum_notional,
+                    depth_ratio: 0.0,
+                });
+                if out.len() >= window_size {
+                    cur_bucket = None;
+                    break;
+                }
+                cur_bucket = Some((bucket, qty));
+            }
+            None => {
+                cur_bucket = Some((bucket, qty));
+            }
+        }
+    }
+
+    if let Some((bp, bq)) = cur_bucket
+        && out.len() < window_size
+    {
+        cum_qty = cum_qty.saturating_add(bq);
+        cum_notional = cum_notional.saturating_add(bp.saturating_mul(bq));
+        out.push(GroupedLevel {
+            price: bp,
+            amount: bq,
+            total: cum_qty,
+            notional_cum: cum_notional,
+            depth_ratio: 0.0,
+        });
+    }
+
+    let max_total = cum_qty.to_f64().unwrap_or(0.0);
+    if max_total > 0.0 {
+        let inv = 1.0 / max_total;
+        for level in out.iter_mut() {
+            level.depth_ratio = (level.total.to_f64().unwrap_or(0.0) * inv).clamp(0.0, 1.0) as f32;
+        }
+    }
+    max_total
+}
+
 pub fn effective_price_step(base_tick: Decimal, multiplier: u32) -> Decimal {
     let mult = Decimal::from(multiplier.max(1));
     base_tick.checked_mul(mult).unwrap_or(base_tick).normalize()
@@ -380,13 +508,30 @@ pub fn format_step_label(base_tick: Decimal, multiplier: u32) -> SmolStr {
 }
 
 pub fn format_mid_price(price: Decimal, base_tick: Decimal) -> SmolStr {
-    let base_places = base_tick.normalize().scale();
+    format_mid_price_places(price, base_tick.normalize().scale())
+}
+
+pub fn format_mid_price_places(price: Decimal, base_places: u32) -> SmolStr {
     let needed_places = price.normalize().scale();
     if needed_places <= base_places {
         return format_decimal_places(price, base_places);
     }
     let display_places = (base_places + 1).min(18);
     format_decimal_places(price, display_places)
+}
+
+pub fn format_ratio_percent(ratio: f32) -> SmolStr {
+    let pct = if ratio.is_finite() {
+        (ratio * 100.0).clamp(0.0, 100.0)
+    } else {
+        50.0
+    };
+    format_smolstr!("{pct:.1}%")
+}
+
+pub fn format_notional(value: Decimal, tick_places: u32) -> SmolStr {
+    let places = tick_places.clamp(2, 4);
+    format_decimal_places(value.round_dp(places), places)
 }
 
 fn average_price(bid: Decimal, ask: Decimal) -> Decimal {

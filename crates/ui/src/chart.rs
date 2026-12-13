@@ -5,8 +5,7 @@ use bytemuck::{Pod, Zeroable};
 
 use crate::{
     color::Color,
-    layout::snap_hairline_px,
-    math::{LogicalPoint, LogicalPx, ScaleFactor, Vec2},
+    math::{LogicalPoint, LogicalPx, ScaleFactor, Vec2, snap_hairline_px},
     tree::NodeId,
 };
 

@@ -8,12 +8,43 @@ pub const DEFAULT_PRICE_MULTIPLIER: u32 = 1;
 pub const DEFAULT_WINDOW_SIZE: usize = 25;
 pub const SHALLOW_DEPTH_THRESHOLD: u16 = 25;
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum OrderBookDisplayMode {
+    #[default]
+    Both,
+    BidsOnly,
+    AsksOnly,
+}
+
+impl OrderBookDisplayMode {
+    pub const ALL: [Self; 3] = [Self::Both, Self::BidsOnly, Self::AsksOnly];
+
+    pub const fn shows_asks(self) -> bool {
+        !matches!(self, Self::BidsOnly)
+    }
+
+    pub const fn shows_bids(self) -> bool {
+        !matches!(self, Self::AsksOnly)
+    }
+
+    pub const fn label_key(self) -> &'static str {
+        match self {
+            Self::Both => "widget.order_book.mode_both",
+            Self::BidsOnly => "widget.order_book.mode_bids",
+            Self::AsksOnly => "widget.order_book.mode_asks",
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct OrderBookTabConfig {
     #[serde(rename = "price_multiplier", default = "default_price_multiplier")]
     pub price_multiplier: u32,
     #[serde(rename = "window_size", default = "default_window_size")]
     pub window_size: usize,
+    #[serde(rename = "display_mode", default)]
+    pub display_mode: OrderBookDisplayMode,
 }
 
 const fn default_price_multiplier() -> u32 {
@@ -29,6 +60,7 @@ impl Default for OrderBookTabConfig {
         Self {
             price_multiplier: DEFAULT_PRICE_MULTIPLIER,
             window_size: DEFAULT_WINDOW_SIZE,
+            display_mode: OrderBookDisplayMode::Both,
         }
     }
 }

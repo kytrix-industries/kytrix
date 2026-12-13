@@ -1022,8 +1022,12 @@ widget:
     view_plans: View plans
   order_book:
     amount_with_unit: Amount (%{unit})
+    avg_price: Avg price
     book: Live market depth
     contracts_unit: Contracts
+    mode_asks: Asks only
+    mode_bids: Bids only
+    mode_both: Order book
     outcome_tokens_unit: Outcome tokens
     price_grouping: Order book price grouping
     price_with_unit: Price (%{unit})
@@ -1031,6 +1035,8 @@ widget:
     select_instrument: Select instrument
     select_instrument_prompt: Select an instrument to view order book
     spread: Spread %{value}
+    sum_amount: Sum (%{unit})
+    sum_total: Total (%{unit})
     total_with_unit: Total (%{unit})
     visible_rows: Order book visible rows
   pentagon_pizza_index:

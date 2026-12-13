@@ -393,6 +393,33 @@ impl Affine2D {
     }
 }
 
+pub fn snap_hairline_px(v: f32, dpr: f32) -> f32 {
+    let v = nn_f32(v);
+    let s = ScaleFactor::new(dpr).value();
+    if v == 0.0 || (s - 1.0).abs() <= 1e-4 {
+        v
+    } else if v <= 1.05 {
+        (v * s).floor().max(1.0)
+    } else {
+        (v * s).round().max(1.0)
+    }
+}
+
+pub fn scale_logical_length(v: f32, dpr: f32) -> f32 {
+    let v = fin_f32(v, 0.0);
+    let s = ScaleFactor::new(dpr).value();
+    if v == 0.0 || (s - 1.0).abs() <= 1e-4 {
+        return v;
+    }
+    let m = v.abs();
+    v.signum()
+        * if m <= 1.05 {
+            (m * s).floor().max(1.0)
+        } else {
+            (m * s).round()
+        }
+}
+
 pub fn normalize_corner_radii(radii: [f32; 4], width: f32, height: f32) -> [f32; 4] {
     let (w, h) = (f64::from(nn_f32(width)), f64::from(nn_f32(height)));
     if w <= 0.0 || h <= 0.0 {

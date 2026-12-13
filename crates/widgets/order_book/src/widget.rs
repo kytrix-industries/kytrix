@@ -1,69 +1,31 @@
-use std::{
-    cell::{Cell, RefCell},
-    rc::Rc,
-};
+use std::cell::Cell;
 
-use ahash::AHashMap;
-use data_core::{Decimal, LocalizedError as _};
+use data_core::{LocalizedError as _, format_decimal_places};
 use i18n::t;
 use market_model::{
     CapabilityId, CatalogReader, InstrumentSelection, MarketDataSource, MarketError,
 };
 use smol_str::{SmolStr, format_smolstr};
 use ui::{
-    controls::{
-        feedback::RatioBar,
-        select::{Select, SelectOption},
-    },
-    finance::{
-        depth_bar::{DepthRow, DepthSide},
-        numeric::NumericText,
-    },
-    interaction::{EventPhase, Propagation, RoutedEvent},
-    kit::{
-        context::UiContext,
-        icon::{Icon, IconName},
-    },
-    math::{LogicalEdges, LogicalSize, px},
-    style::{LayoutStyle, VisualStyle},
-    text::shaper::TextAlign,
-    theme::{ControlSize, TextRole},
+    kit::icon::IconName,
+    math::{LogicalPoint, LogicalSize, px},
     tree::NodeId,
 };
 use widget::prelude::*;
 
 use crate::{
     book::{
-        GroupedBookSnapshot, ListingDisplayMeta, OrderBookEngine, OrderBookWarm, QuantityUnitLabel,
-        TickDirection, format_step_label,
+        BookSide, GroupedBookSnapshot, ListingDisplayMeta, OrderBookEngine, OrderBookWarm,
+        QuantityUnitLabel, format_mid_price_places, format_notional,
     },
     config::{OrderBookTabConfig, PRICE_MULTIPLIERS},
+    flash::DepthFlashTracker,
+    hover_card::{
+        HOVER_CARD_HEIGHT_PX, HOVER_CARD_WIDTH_PX, HoverSummaryCard, compute_card_origin,
+    },
     sync::{OrderBookError, SyncEvent, resolve_listing_meta, run_order_book_stream},
+    view::{HoverTarget, OrderBookView, ViewAction},
 };
-
-const HEADER_HEIGHT_PX: f32 = 24.0;
-const MID_BAR_HEIGHT_PX: f32 = 34.0;
-const IMBALANCE_BAR_HEIGHT_PX: f32 = 28.0;
-const FIXED_BODY_CHROME_PX: f32 =
-    HEADER_HEIGHT_PX + MID_BAR_HEIGHT_PX + IMBALANCE_BAR_HEIGHT_PX + 2.0;
-const BANNER_ALLOWANCE_PX: f32 = 44.0;
-const PRICE_SELECT_WIDTH_PX: f32 = 108.0;
-const WINDOW_SELECT_WIDTH_PX: f32 = 88.0;
-const NARROW_PRICE_SELECT_WIDTH_PX: f32 = 72.0;
-const NARROW_WINDOW_SELECT_WIDTH_PX: f32 = 78.0;
-const NARROW_VIEWPORT_BREAKPOINT_PX: f32 = 520.0;
-
-#[derive(Clone, Copy, Debug)]
-enum ToolbarAction {
-    SelectPriceMultiplier(usize),
-    SelectWindowSize(usize),
-}
-
-#[derive(Clone, Copy, Debug)]
-enum ScrollAction {
-    Asks(f32),
-    Bids(f32),
-}
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum WaitingKind {
@@ -73,37 +35,81 @@ enum WaitingKind {
 }
 
 pub struct OrderBookWidget {
-    toolbar_slot: NodeId,
-    body_root: NodeId,
-    header_row: NodeId,
-    divider_top: NodeId,
-    asks_slot: NodeId,
-    mid_bar: NodeId,
-    bids_slot: NodeId,
-    divider_bottom: NodeId,
-    imbalance_bar: NodeId,
+    view: OrderBookView,
+    hover_card: HoverSummaryCard,
     channel: WidgetChannel<SyncEvent>,
     streams: StreamScope<()>,
     book: OrderBookEngine,
+    flash: DepthFlashTracker,
     active_meta: Option<ListingDisplayMeta>,
-    displayed: Option<GroupedBookSnapshot>,
+    displayed: GroupedBookSnapshot,
+    has_displayed: bool,
     warm_fallback: Option<OrderBookWarm>,
     live_synced: bool,
-    prev_ask_sizes: AHashMap<Decimal, Decimal>,
-    prev_bid_sizes: AHashMap<Decimal, Decimal>,
     asks_scroll_offset: usize,
     bids_scroll_offset: usize,
-    last_viewport: LogicalSize,
     last_asks_cap: usize,
     last_bids_cap: usize,
+    pointer_hover: Option<(BookSide, LogicalPoint)>,
+    active_hover: Option<HoverTarget>,
     seen_host_catalog_gen: u64,
     seen_reader_catalog_gen: u64,
     waiting_kind: Option<WaitingKind>,
     last_error: Option<OrderBookError>,
     sanitized_dirty: Cell<bool>,
     pending_config_dirty: bool,
-    toolbar_actions: Rc<RefCell<Vec<ToolbarAction>>>,
-    scroll_actions: Rc<RefCell<Vec<ScrollAction>>>,
+    actions_scratch: Vec<ViewAction>,
+    regroup_count: u64,
+}
+
+impl OrderBookWidget {
+    pub const fn regroup_count(&self) -> u64 {
+        self.regroup_count
+    }
+
+    pub fn flash_triggers_total(&self) -> u64 {
+        self.flash.triggers_total()
+    }
+
+    pub fn flash_triggers_for(&self, side: BookSide) -> u64 {
+        self.flash.triggers_for(side)
+    }
+
+    pub const fn hover_card_node(&self) -> NodeId {
+        self.hover_card.root()
+    }
+
+    pub const fn active_hover(&self) -> Option<HoverTarget> {
+        self.active_hover
+    }
+
+    pub const fn top_toolbar_node(&self) -> NodeId {
+        self.view.top_toolbar()
+    }
+
+    pub const fn mid_bar_node(&self) -> NodeId {
+        self.view.mid_bar()
+    }
+
+    pub const fn imbalance_bid_bar_node(&self) -> NodeId {
+        self.view.imbalance_bid_bar()
+    }
+
+    pub const fn imbalance_ask_bar_node(&self) -> NodeId {
+        self.view.imbalance_ask_bar()
+    }
+
+    pub fn side_bar_node(&self, side: BookSide, slot: usize) -> Option<NodeId> {
+        self.view.side_bar_node(side, slot)
+    }
+
+    pub fn side_row_node(&self, side: BookSide, slot: usize) -> Option<NodeId> {
+        self.view.side_row_node(side, slot)
+    }
+
+    pub fn hover_nodes(&self, side: BookSide) -> (NodeId, NodeId, NodeId) {
+        self.view.hover_nodes(side)
+    }
 }
 
 impl InstrumentTabWidget for OrderBookWidget {
@@ -123,196 +129,35 @@ impl InstrumentTabWidget for OrderBookWidget {
     )))
     .with_min_size(260.0, 220.0);
 
-    fn mount_view(body_slot: NodeId, toolbar_slot: NodeId, ctx: &mut WidgetContext<'_>) -> Self {
-        let divider_color = ctx.ui.theme.palette.divider;
-        let sunken_bg = ctx.ui.theme.palette.content;
-
-        let body_root = ctx.ui.mount_box(
-            body_slot,
-            LayoutStyle::default()
-                .column()
-                .fill()
-                .min_size(px(0.0), px(0.0))
-                .overflow_hidden(),
-            VisualStyle::default(),
-        );
-        ctx.ui.set_a11y(
-            body_root,
-            accesskit::Role::Table,
-            ctx.text("widget.order_book.book"),
-            None,
-        );
-
-        let header_row = ctx.ui.mount_box(
-            body_root,
-            LayoutStyle::default()
-                .row()
-                .width_percent(1.0)
-                .height(px(HEADER_HEIGHT_PX))
-                .flex_shrink(0.0)
-                .padding(LogicalEdges::xy(px(8.0), px(0.0)))
-                .align_center()
-                .gap(px(4.0), px(0.0))
-                .overflow_hidden(),
-            VisualStyle::default(),
-        );
-
-        let divider_top = ctx.ui.mount_box(
-            body_root,
-            LayoutStyle::default()
-                .width_percent(1.0)
-                .height(px(1.0))
-                .flex_shrink(0.0),
-            VisualStyle::default().with_background(divider_color),
-        );
-
-        let asks_slot = ctx.ui.mount_box(
-            body_root,
-            LayoutStyle::default()
-                .column()
-                .width_percent(1.0)
-                .flex_grow(1.0)
-                .min_height(px(0.0))
-                .justify_end()
-                .overflow_hidden(),
-            VisualStyle::default(),
-        );
-        ctx.ui.set_a11y(
-            asks_slot,
-            accesskit::Role::List,
-            SmolStr::new_static("Asks"),
-            None,
-        );
-
-        let mid_bar = ctx.ui.mount_box(
-            body_root,
-            LayoutStyle::default()
-                .row()
-                .width_percent(1.0)
-                .height(px(MID_BAR_HEIGHT_PX))
-                .flex_shrink(0.0)
-                .padding(LogicalEdges::xy(px(10.0), px(0.0)))
-                .align_center()
-                .justify_between()
-                .gap(px(8.0), px(0.0))
-                .overflow_hidden(),
-            VisualStyle::default()
-                .with_background(sunken_bg)
-                .with_border(px(1.0), divider_color),
-        );
-        ctx.ui.set_a11y(
-            mid_bar,
-            accesskit::Role::Status,
-            SmolStr::new_static("Mid price"),
-            None,
-        );
-
-        let bids_slot = ctx.ui.mount_box(
-            body_root,
-            LayoutStyle::default()
-                .column()
-                .width_percent(1.0)
-                .flex_grow(1.0)
-                .min_height(px(0.0))
-                .overflow_hidden(),
-            VisualStyle::default(),
-        );
-        ctx.ui.set_a11y(
-            bids_slot,
-            accesskit::Role::List,
-            SmolStr::new_static("Bids"),
-            None,
-        );
-
-        let divider_bottom = ctx.ui.mount_box(
-            body_root,
-            LayoutStyle::default()
-                .width_percent(1.0)
-                .height(px(1.0))
-                .flex_shrink(0.0),
-            VisualStyle::default().with_background(divider_color),
-        );
-
-        let imbalance_bar = ctx.ui.mount_box(
-            body_root,
-            LayoutStyle::default()
-                .row()
-                .width_percent(1.0)
-                .height(px(IMBALANCE_BAR_HEIGHT_PX))
-                .flex_shrink(0.0)
-                .padding(LogicalEdges::xy(px(8.0), px(0.0)))
-                .align_center()
-                .gap(px(8.0), px(0.0))
-                .overflow_hidden(),
-            VisualStyle::default(),
-        );
-        ctx.ui.set_a11y(
-            imbalance_bar,
-            accesskit::Role::Meter,
-            SmolStr::new_static("Order book imbalance"),
-            None,
-        );
-
-        let scroll_actions = Rc::new(RefCell::new(Vec::with_capacity(8)));
-        let asks_q = Rc::clone(&scroll_actions);
-        ctx.ui
-            .window
-            .on_event(asks_slot, EventPhase::Bubble, move |ev, _| {
-                if let RoutedEvent::Scroll { delta_y, .. } = ev.event
-                    && delta_y.is_finite()
-                    && delta_y != 0.0
-                {
-                    asks_q.borrow_mut().push(ScrollAction::Asks(delta_y));
-                    return Propagation::Stop;
-                }
-                Propagation::Continue
-            });
-        let bids_q = Rc::clone(&scroll_actions);
-        ctx.ui
-            .window
-            .on_event(bids_slot, EventPhase::Bubble, move |ev, _| {
-                if let RoutedEvent::Scroll { delta_y, .. } = ev.event
-                    && delta_y.is_finite()
-                    && delta_y != 0.0
-                {
-                    bids_q.borrow_mut().push(ScrollAction::Bids(delta_y));
-                    return Propagation::Stop;
-                }
-                Propagation::Continue
-            });
-
+    fn mount_view(body_slot: NodeId, _toolbar_slot: NodeId, ctx: &mut WidgetContext<'_>) -> Self {
+        let view = OrderBookView::mount(body_slot, &mut ctx.ui, &ctx.host.language);
+        let hover_card = HoverSummaryCard::mount(&mut ctx.ui);
         Self {
-            toolbar_slot,
-            body_root,
-            header_row,
-            divider_top,
-            asks_slot,
-            mid_bar,
-            bids_slot,
-            divider_bottom,
-            imbalance_bar,
+            view,
+            hover_card,
             channel: WidgetChannel::new(256, ctx.host.dispatcher.clone()),
             streams: StreamScope::new(ctx.host.runtime.clone()),
             book: OrderBookEngine::new(),
+            flash: DepthFlashTracker::new(),
             active_meta: None,
-            displayed: None,
+            displayed: GroupedBookSnapshot::default(),
+            has_displayed: false,
             warm_fallback: None,
             live_synced: false,
-            prev_ask_sizes: AHashMap::with_capacity(64),
-            prev_bid_sizes: AHashMap::with_capacity(64),
             asks_scroll_offset: 0,
             bids_scroll_offset: 0,
-            last_viewport: ctx.ui.window.viewport(),
             last_asks_cap: 0,
             last_bids_cap: 0,
+            pointer_hover: None,
+            active_hover: None,
             seen_host_catalog_gen: ctx.host.catalog.generation(),
             seen_reader_catalog_gen: current_reader_generation(ctx),
             waiting_kind: None,
             last_error: None,
             sanitized_dirty: Cell::new(false),
             pending_config_dirty: false,
-            toolbar_actions: Rc::new(RefCell::new(Vec::with_capacity(4))),
-            scroll_actions,
+            actions_scratch: Vec::with_capacity(16),
+            regroup_count: 0,
         }
     }
 
@@ -359,21 +204,23 @@ impl InstrumentTabWidget for OrderBookWidget {
     ) {
         self.streams.stop_all();
         self.channel.advance_epoch();
-        self.toolbar_actions.borrow_mut().clear();
-        self.scroll_actions.borrow_mut().clear();
+        self.view.clear_actions();
         self.book.clear();
+        self.flash.clear();
         self.active_meta = None;
-        self.displayed = None;
+        self.displayed = GroupedBookSnapshot::default();
+        self.has_displayed = false;
         self.warm_fallback = None;
         self.live_synced = false;
-        self.prev_ask_sizes.clear();
-        self.prev_bid_sizes.clear();
         self.asks_scroll_offset = 0;
         self.bids_scroll_offset = 0;
+        self.pointer_hover = None;
+        self.active_hover = None;
         self.waiting_kind = None;
         self.last_error = None;
         self.seen_host_catalog_gen = ctx.host.catalog.generation();
         self.seen_reader_catalog_gen = current_reader_generation(ctx);
+        self.hover_card.hide(ctx.ui.window, &ctx.ui.theme);
 
         let mut config_changed = self.sanitized_dirty.replace(false);
 
@@ -386,8 +233,18 @@ impl InstrumentTabWidget for OrderBookWidget {
                 self.pending_config_dirty = true;
             }
             self.set_waiting(tab, WaitingKind::SelectInstrument, ctx);
-            self.render_toolbar(tab, ctx);
-            self.clear_ladder_dom(&mut ctx.ui);
+            self.view.sync_toolbar(
+                &mut ctx.ui,
+                &ctx.host.language,
+                &tab.config,
+                None,
+                true,
+                true,
+            );
+            self.view
+                .clear_content(ctx.ui.window, &ctx.ui.theme, &ctx.host.language);
+            self.view
+                .sync_header(ctx.ui.window, &ctx.ui.theme, &ctx.host.language, None, true);
             return;
         };
 
@@ -395,9 +252,10 @@ impl InstrumentTabWidget for OrderBookWidget {
             if tab.config.normalize(Some(warm.meta.route_depth)) {
                 config_changed = true;
             }
-            self.snapshot_prev_sizes(&warm.grouped);
+            self.flash.seed(&warm.grouped.asks, &warm.grouped.bids);
             self.active_meta = Some(warm.meta.clone());
-            self.displayed = Some(warm.grouped.clone());
+            self.displayed = warm.grouped.clone();
+            self.has_displayed = true;
             self.warm_fallback = Some(warm);
         }
 
@@ -417,8 +275,15 @@ impl InstrumentTabWidget for OrderBookWidget {
             }
             let err = OrderBookError::Market(MarketError::ServiceClosed);
             self.set_error(tab, err, ctx);
-            self.render_toolbar(tab, ctx);
-            self.render_body(tab, ctx, false, None);
+            self.view.sync_toolbar(
+                &mut ctx.ui,
+                &ctx.host.language,
+                &tab.config,
+                self.active_meta.as_ref(),
+                false,
+                true,
+            );
+            self.render_body(tab, ctx, false, true, false);
             return;
         };
 
@@ -433,9 +298,10 @@ impl InstrumentTabWidget for OrderBookWidget {
                 }
                 let route_depth = meta.route_depth;
                 self.active_meta = Some(meta);
+                self.update_hover_card_labels(ctx);
 
-                if let Some(displayed) = &self.displayed {
-                    if displayed.is_empty {
+                if self.has_displayed {
+                    if self.displayed.is_empty {
                         self.set_waiting(tab, WaitingKind::NoData, ctx);
                     } else {
                         self.waiting_kind = None;
@@ -450,8 +316,15 @@ impl InstrumentTabWidget for OrderBookWidget {
                     ctx.set_status(tab.status.clone(), tab.has_content);
                 }
 
-                self.render_toolbar(tab, ctx);
-                self.render_body(tab, ctx, false, None);
+                self.view.sync_toolbar(
+                    &mut ctx.ui,
+                    &ctx.host.language,
+                    &tab.config,
+                    self.active_meta.as_ref(),
+                    false,
+                    true,
+                );
+                self.render_body(tab, ctx, false, true, false);
 
                 let sender = self.channel.sender();
                 let listing = selection.listing;
@@ -478,8 +351,15 @@ impl InstrumentTabWidget for OrderBookWidget {
                         self.set_error(tab, other, ctx);
                     }
                 }
-                self.render_toolbar(tab, ctx);
-                self.render_body(tab, ctx, false, None);
+                self.view.sync_toolbar(
+                    &mut ctx.ui,
+                    &ctx.host.language,
+                    &tab.config,
+                    self.active_meta.as_ref(),
+                    false,
+                    true,
+                );
+                self.render_body(tab, ctx, false, true, false);
             }
         }
     }
@@ -491,14 +371,27 @@ impl InstrumentTabWidget for OrderBookWidget {
     ) {
         self.streams.stop_all();
         self.channel.advance_epoch();
-        clear_subtree(&mut ctx.ui, self.toolbar_slot);
-        self.toolbar_actions.borrow_mut().clear();
-        self.scroll_actions.borrow_mut().clear();
+        self.view.clear_actions();
+        self.pointer_hover = None;
+        self.active_hover = None;
+        self.hover_card.hide(ctx.ui.window, &ctx.ui.theme);
+        self.view.sync_hover_overlays(
+            ctx.ui.window,
+            &ctx.ui.theme,
+            None,
+            &self.displayed,
+            self.asks_scroll_offset,
+            self.bids_scroll_offset,
+        );
 
         if self.live_synced
-            && let (Some(grouped), Some(meta)) = (self.displayed.clone(), self.active_meta.clone())
+            && self.has_displayed
+            && let Some(meta) = self.active_meta.clone()
         {
-            tab.warm = Some(OrderBookWarm { grouped, meta });
+            tab.warm = Some(OrderBookWarm {
+                grouped: self.displayed.clone(),
+                meta,
+            });
         } else if let Some(warm) = self.warm_fallback.take() {
             tab.warm = Some(warm);
         }
@@ -529,10 +422,31 @@ impl InstrumentTabWidget for OrderBookWidget {
 
         let mut toolbar_dirty = false;
         let mut regroup_dirty = false;
-        let actions: Vec<ToolbarAction> = self.toolbar_actions.borrow_mut().drain(..).collect();
-        for action in actions {
-            match action {
-                ToolbarAction::SelectPriceMultiplier(idx) => {
+        let mut mode_dirty = false;
+        let mut scroll_dirty = false;
+        let mut hover_dirty = false;
+
+        self.actions_scratch.clear();
+        self.view.drain_actions(&mut self.actions_scratch);
+        let actions = std::mem::take(&mut self.actions_scratch);
+        let row_h = crate::view::effective_row_height(ctx.ui.window, &ctx.ui.theme);
+
+        for action in &actions {
+            match *action {
+                ViewAction::SelectDisplayMode(mode) => {
+                    if active_tab.config.display_mode != mode {
+                        active_tab.config.display_mode = mode;
+                        ctx.mark_config_dirty();
+                        self.asks_scroll_offset = 0;
+                        self.bids_scroll_offset = 0;
+                        self.pointer_hover = None;
+                        self.active_hover = None;
+                        mode_dirty = true;
+                        hover_dirty = true;
+                    }
+                    toolbar_dirty = true;
+                }
+                ViewAction::SelectPriceMultiplier(idx) => {
                     if let Some(&multiplier) = PRICE_MULTIPLIERS.get(idx)
                         && active_tab.config.price_multiplier != multiplier
                     {
@@ -540,11 +454,13 @@ impl InstrumentTabWidget for OrderBookWidget {
                         ctx.mark_config_dirty();
                         self.asks_scroll_offset = 0;
                         self.bids_scroll_offset = 0;
+                        self.flash.clear_gates();
                         regroup_dirty = true;
+                        hover_dirty = true;
                     }
                     toolbar_dirty = true;
                 }
-                ToolbarAction::SelectWindowSize(idx) => {
+                ViewAction::SelectWindowSize(idx) => {
                     let route_depth = self.active_meta.as_ref().map(|m| m.route_depth);
                     let allowed = OrderBookTabConfig::allowed_window_sizes(route_depth);
                     if let Some(&size) = allowed.get(idx)
@@ -555,41 +471,109 @@ impl InstrumentTabWidget for OrderBookWidget {
                         self.asks_scroll_offset = 0;
                         self.bids_scroll_offset = 0;
                         regroup_dirty = true;
+                        hover_dirty = true;
                     }
                     toolbar_dirty = true;
                 }
+                ViewAction::Scroll(side, delta_y) => {
+                    if active_tab.has_content && self.has_displayed {
+                        let (asks_cap, bids_cap) = self.current_capacities(active_tab, ctx);
+                        let step = ((delta_y.abs() / row_h).round() as usize).max(1);
+                        match side {
+                            BookSide::Ask => {
+                                let max_off = self.displayed.asks.len().saturating_sub(asks_cap);
+                                let next = if delta_y < 0.0 {
+                                    self.asks_scroll_offset.saturating_add(step).min(max_off)
+                                } else {
+                                    self.asks_scroll_offset.saturating_sub(step)
+                                };
+                                if next != self.asks_scroll_offset {
+                                    self.asks_scroll_offset = next;
+                                    scroll_dirty = true;
+                                    hover_dirty = true;
+                                }
+                            }
+                            BookSide::Bid => {
+                                let max_off = self.displayed.bids.len().saturating_sub(bids_cap);
+                                let next = if delta_y > 0.0 {
+                                    self.bids_scroll_offset.saturating_add(step).min(max_off)
+                                } else {
+                                    self.bids_scroll_offset.saturating_sub(step)
+                                };
+                                if next != self.bids_scroll_offset {
+                                    self.bids_scroll_offset = next;
+                                    scroll_dirty = true;
+                                    hover_dirty = true;
+                                }
+                            }
+                        }
+                    }
+                }
+                ViewAction::HoverMove(side, pos) => {
+                    let changed = self.pointer_hover.is_none_or(|(prev_s, prev_p)| {
+                        prev_s != side
+                            || (prev_p.x.value() - pos.x.value()).abs() > 0.25
+                            || (prev_p.y.value() - pos.y.value()).abs() > 0.25
+                    });
+                    if changed {
+                        self.pointer_hover = Some((side, pos));
+                        hover_dirty = true;
+                    }
+                }
+                ViewAction::HoverLeave(side) => {
+                    if self.pointer_hover.is_some_and(|(s, _)| s == side) {
+                        self.pointer_hover = None;
+                        hover_dirty = true;
+                    }
+                }
             }
+        }
+        self.actions_scratch = actions;
+
+        if mode_dirty {
+            self.view.set_display_mode(
+                ctx.ui.window,
+                &ctx.ui.theme,
+                active_tab.config.display_mode,
+            );
         }
 
         let events = self.channel.drain_events();
-        let mut data_changed = false;
+        let (ask_cutoff, bid_cutoff) = if self.live_synced && self.has_displayed {
+            self.displayed.window_cutoffs(active_tab.config.window_size)
+        } else {
+            (None, None)
+        };
+        let mut window_touched = false;
         let mut live_delta_flash = false;
-        let mut mid_tick: Option<TickDirection> = None;
+        let mut fresh_sync = false;
 
         for event in events {
             match event {
                 SyncEvent::Synced { snapshot, buffered } => {
-                    let tick = self.book.apply_synced(&snapshot, &buffered);
-                    if self.live_synced
-                        && let Some(t) = tick
-                    {
-                        mid_tick = Some(t);
-                    }
+                    self.book.apply_synced(&snapshot, &buffered);
+                    let was_live = self.live_synced;
                     self.live_synced = true;
                     self.warm_fallback = None;
                     self.last_error = None;
-                    data_changed = true;
+                    window_touched = true;
+                    if !was_live {
+                        fresh_sync = true;
+                    }
                 }
                 SyncEvent::Delta(update) => {
-                    let (_, tick) = self.book.apply_update(&update);
-                    if let Some(t) = tick {
-                        mid_tick = Some(t);
-                    }
+                    let affects = !self.live_synced
+                        || self
+                            .book
+                            .update_affects_window(&update, ask_cutoff, bid_cutoff);
+                    self.book.apply_update(&update);
                     self.live_synced = true;
                     self.warm_fallback = None;
                     self.last_error = None;
-                    data_changed = true;
-                    live_delta_flash = true;
+                    if affects {
+                        window_touched = true;
+                        live_delta_flash = true;
+                    }
                 }
                 SyncEvent::Error(err) => {
                     match err {
@@ -604,24 +588,34 @@ impl InstrumentTabWidget for OrderBookWidget {
                             self.set_error(active_tab, other, ctx);
                         }
                     }
-                    self.render_body(active_tab, ctx, false, None);
+                    if !active_tab.has_content {
+                        self.pointer_hover = None;
+                        self.active_hover = None;
+                        self.hover_card.hide(ctx.ui.window, &ctx.ui.theme);
+                    }
+                    self.render_body(active_tab, ctx, false, true, false);
                 }
             }
         }
 
-        if data_changed || regroup_dirty {
+        let mut body_rendered = false;
+        if window_touched || regroup_dirty {
             if self.live_synced
                 && let Some(meta) = &self.active_meta
             {
-                let grouped = self.book.group(
+                self.book.group_into(
                     meta.precision,
                     active_tab.config.price_multiplier,
                     active_tab.config.window_size,
+                    &mut self.displayed,
                 );
-                let is_empty = grouped.is_empty;
-                self.displayed = Some(grouped);
-                if is_empty {
+                self.regroup_count = self.regroup_count.wrapping_add(1);
+                self.has_displayed = true;
+                if self.displayed.is_empty {
                     self.set_waiting(active_tab, WaitingKind::NoData, ctx);
+                    self.pointer_hover = None;
+                    self.active_hover = None;
+                    self.hover_card.hide(ctx.ui.window, &ctx.ui.theme);
                 } else {
                     self.waiting_kind = None;
                     self.last_error = None;
@@ -629,79 +623,46 @@ impl InstrumentTabWidget for OrderBookWidget {
                     active_tab.has_content = true;
                     ctx.set_status(active_tab.status.clone(), active_tab.has_content);
                 }
-                self.render_body(active_tab, ctx, live_delta_flash, mid_tick);
-            } else if regroup_dirty {
-                self.render_body(active_tab, ctx, false, None);
-            }
-        }
-
-        let scroll_events: Vec<ScrollAction> = self.scroll_actions.borrow_mut().drain(..).collect();
-        if !scroll_events.is_empty() && active_tab.has_content {
-            let (asks_cap, bids_cap) = self.compute_side_capacities(active_tab, &ctx.ui);
-            let row_h = ctx.ui.theme.density.row_height.value().max(16.0);
-            let mut scrolled = false;
-            if let Some(snapshot) = &self.displayed {
-                let max_asks = snapshot.asks.len().saturating_sub(asks_cap);
-                let max_bids = snapshot.bids.len().saturating_sub(bids_cap);
-                for action in scroll_events {
-                    match action {
-                        ScrollAction::Asks(delta_y) => {
-                            let step = ((delta_y.abs() / row_h).round() as usize).max(1);
-                            let next = if delta_y < 0.0 {
-                                self.asks_scroll_offset.saturating_add(step).min(max_asks)
-                            } else if delta_y > 0.0 {
-                                self.asks_scroll_offset.saturating_sub(step)
-                            } else {
-                                self.asks_scroll_offset
-                            };
-                            if next != self.asks_scroll_offset {
-                                self.asks_scroll_offset = next;
-                                scrolled = true;
-                            }
-                        }
-                        ScrollAction::Bids(delta_y) => {
-                            let step = ((delta_y.abs() / row_h).round() as usize).max(1);
-                            let next = if delta_y > 0.0 {
-                                self.bids_scroll_offset.saturating_add(step).min(max_bids)
-                            } else if delta_y < 0.0 {
-                                self.bids_scroll_offset.saturating_sub(step)
-                            } else {
-                                self.bids_scroll_offset
-                            };
-                            if next != self.bids_scroll_offset {
-                                self.bids_scroll_offset = next;
-                                scrolled = true;
-                            }
-                        }
-                    }
+                let snap_widths = fresh_sync || regroup_dirty;
+                let allow_flash = live_delta_flash && !regroup_dirty && !fresh_sync;
+                self.render_body(active_tab, ctx, allow_flash, snap_widths, false);
+                body_rendered = true;
+                if self.pointer_hover.is_some() {
+                    hover_dirty = true;
                 }
-            }
-            if scrolled {
-                self.render_body(active_tab, ctx, false, None);
+            } else if regroup_dirty {
+                self.render_body(active_tab, ctx, false, true, false);
+                body_rendered = true;
             }
         }
 
-        let viewport = ctx.ui.window.viewport();
-        let viewport_changed = viewport != self.last_viewport;
-        let was_narrow = self.last_viewport.width.value() < NARROW_VIEWPORT_BREAKPOINT_PX;
-        let is_narrow = viewport.width.value() < NARROW_VIEWPORT_BREAKPOINT_PX;
-        if was_narrow != is_narrow {
-            toolbar_dirty = true;
-        }
-        let (asks_cap, bids_cap) = self.compute_side_capacities(active_tab, &ctx.ui);
-        if active_tab.has_content
-            && (viewport_changed
-                || asks_cap != self.last_asks_cap
-                || bids_cap != self.last_bids_cap)
+        let geom_changed = self.view.geometry_changed(ctx.ui.window, &ctx.ui.theme);
+        let (asks_cap, bids_cap) = self.current_capacities(active_tab, ctx);
+        let caps_changed = asks_cap != self.last_asks_cap || bids_cap != self.last_bids_cap;
+
+        if !body_rendered
+            && active_tab.has_content
+            && (scroll_dirty || mode_dirty || geom_changed || caps_changed)
         {
-            self.last_viewport = viewport;
-            self.render_body(active_tab, ctx, false, None);
-        } else {
-            self.last_viewport = viewport;
+            self.render_body(active_tab, ctx, false, !scroll_dirty || geom_changed, false);
+            if self.pointer_hover.is_some() {
+                hover_dirty = true;
+            }
         }
 
         if toolbar_dirty {
-            self.render_toolbar(active_tab, ctx);
+            self.view.sync_toolbar(
+                &mut ctx.ui,
+                &ctx.host.language,
+                &active_tab.config,
+                self.active_meta.as_ref(),
+                active_tab.selection.is_none(),
+                false,
+            );
+        }
+
+        if hover_dirty || geom_changed {
+            self.sync_hover(active_tab, ctx);
         }
     }
 
@@ -726,18 +687,205 @@ impl InstrumentTabWidget for OrderBookWidget {
         ctx.set_status(active_tab.status.clone(), active_tab.has_content);
         ctx.surface
             .refresh_presentation(&mut ctx.ui, &ctx.host.language);
-        self.render_toolbar(active_tab, ctx);
-        self.render_body(active_tab, ctx, false, None);
+        self.view.apply_theme_and_locale(
+            &mut ctx.ui,
+            &ctx.host.language,
+            self.active_meta.as_ref(),
+        );
+        self.hover_card.apply_theme(ctx.ui.window, &ctx.ui.theme);
+        self.update_hover_card_labels(ctx);
+        self.view.sync_toolbar(
+            &mut ctx.ui,
+            &ctx.host.language,
+            &active_tab.config,
+            self.active_meta.as_ref(),
+            active_tab.selection.is_none(),
+            true,
+        );
+        self.render_body(active_tab, ctx, false, true, true);
+        self.sync_hover(active_tab, ctx);
     }
 
     fn unmount(&mut self, ctx: &mut WidgetContext<'_>) {
         self.streams.stop_all();
         self.channel.advance_epoch();
-        clear_subtree(&mut ctx.ui, self.toolbar_slot);
+        self.hover_card.unmount(ctx.ui.window);
     }
 }
 
 impl OrderBookWidget {
+    fn current_capacities(
+        &self,
+        tab: &TabSlot<OrderBookTabConfig, OrderBookWarm>,
+        ctx: &WidgetContext<'_>,
+    ) -> (usize, usize) {
+        let has_banner = tab.has_content && tab.status.is_failed();
+        self.view.compute_side_capacities(
+            ctx.ui.window,
+            &ctx.ui.theme,
+            tab.config.window_size,
+            has_banner,
+        )
+    }
+
+    fn render_body(
+        &mut self,
+        tab: &TabSlot<OrderBookTabConfig, OrderBookWarm>,
+        ctx: &mut WidgetContext<'_>,
+        allow_flash: bool,
+        snap_widths: bool,
+        force_styles: bool,
+    ) {
+        self.view
+            .set_display_mode(ctx.ui.window, &ctx.ui.theme, tab.config.display_mode);
+        let (asks_cap, bids_cap) = self.current_capacities(tab, ctx);
+        self.last_asks_cap = asks_cap;
+        self.last_bids_cap = bids_cap;
+
+        self.asks_scroll_offset = self
+            .asks_scroll_offset
+            .min(self.displayed.asks.len().saturating_sub(asks_cap));
+        self.bids_scroll_offset = self
+            .bids_scroll_offset
+            .min(self.displayed.bids.len().saturating_sub(bids_cap));
+
+        self.view.sync_book(
+            &mut ctx.ui,
+            &ctx.host.language,
+            &self.displayed,
+            self.active_meta.as_ref(),
+            &mut self.flash,
+            self.asks_scroll_offset,
+            self.bids_scroll_offset,
+            asks_cap,
+            bids_cap,
+            allow_flash,
+            snap_widths,
+            force_styles,
+        );
+    }
+
+    fn sync_hover(
+        &mut self,
+        tab: &TabSlot<OrderBookTabConfig, OrderBookWarm>,
+        ctx: &mut WidgetContext<'_>,
+    ) {
+        if !tab.has_content || !self.has_displayed || self.displayed.is_empty {
+            self.active_hover = None;
+            self.view.sync_hover_overlays(
+                ctx.ui.window,
+                &ctx.ui.theme,
+                None,
+                &self.displayed,
+                self.asks_scroll_offset,
+                self.bids_scroll_offset,
+            );
+            self.hover_card.hide(ctx.ui.window, &ctx.ui.theme);
+            return;
+        }
+
+        let hit = self.pointer_hover.and_then(|(side, pos)| {
+            let scroll = match side {
+                BookSide::Ask => self.asks_scroll_offset,
+                BookSide::Bid => self.bids_scroll_offset,
+            };
+            self.view.hit_test_hover(
+                ctx.ui.window,
+                &ctx.ui.theme,
+                side,
+                pos,
+                scroll,
+                self.displayed.side_levels(side).len(),
+            )
+        });
+
+        let Some((target, row_rect)) = hit else {
+            self.active_hover = None;
+            self.view.sync_hover_overlays(
+                ctx.ui.window,
+                &ctx.ui.theme,
+                None,
+                &self.displayed,
+                self.asks_scroll_offset,
+                self.bids_scroll_offset,
+            );
+            self.hover_card.hide(ctx.ui.window, &ctx.ui.theme);
+            return;
+        };
+
+        self.active_hover = Some(target);
+        self.view.sync_hover_overlays(
+            ctx.ui.window,
+            &ctx.ui.theme,
+            Some(target),
+            &self.displayed,
+            self.asks_scroll_offset,
+            self.bids_scroll_offset,
+        );
+
+        let Some(summary) = self.displayed.range_summary(target.side, target.rank) else {
+            self.hover_card.hide(ctx.ui.window, &ctx.ui.theme);
+            return;
+        };
+
+        self.update_hover_card_labels(ctx);
+        let avg_places = self
+            .displayed
+            .step_places
+            .max(self.displayed.tick_places)
+            .min(8);
+        let avg_text = format_mid_price_places(summary.avg_price.round_dp(avg_places), avg_places);
+        let sum_text = format_decimal_places(summary.sum_amount, self.displayed.qty_places);
+        let total_text = format_notional(summary.sum_notional, self.displayed.tick_places);
+
+        let pane_rect = ctx.ui.window.node_screen_rect(self.view.body_root());
+        let viewport = ctx.ui.window.viewport();
+        let origin = compute_card_origin(
+            pane_rect,
+            row_rect,
+            viewport,
+            LogicalSize::new(px(HOVER_CARD_WIDTH_PX), px(HOVER_CARD_HEIGHT_PX)),
+        );
+        self.hover_card.show(
+            ctx.ui.window,
+            &ctx.ui.theme,
+            target.side,
+            avg_text,
+            sum_text,
+            total_text,
+            origin,
+        );
+    }
+
+    fn update_hover_card_labels(&mut self, ctx: &mut WidgetContext<'_>) {
+        let lang = &ctx.host.language;
+        let tr = lang.translate();
+        let avg_label = lang.text("widget.order_book.avg_price");
+        let (sum_label, total_label) = match &self.active_meta {
+            Some(meta) => {
+                let unit_text = match &meta.amount_unit {
+                    QuantityUnitLabel::Asset(code) => code.clone(),
+                    QuantityUnitLabel::Contracts => lang.text("widget.order_book.contracts_unit"),
+                    QuantityUnitLabel::OutcomeTokens => {
+                        lang.text("widget.order_book.outcome_tokens_unit")
+                    }
+                };
+                (
+                    t!(tr, "widget.order_book.sum_amount", unit = unit_text),
+                    t!(tr, "widget.order_book.sum_total", unit = meta.quote_label),
+                )
+            }
+            None => (lang.text("common.amount"), SmolStr::new_static("Total")),
+        };
+        self.hover_card.update_labels(
+            ctx.ui.window,
+            &ctx.ui.theme,
+            avg_label,
+            sum_label,
+            total_label,
+        );
+    }
+
     fn set_waiting(
         &mut self,
         tab: &mut TabSlot<OrderBookTabConfig, OrderBookWarm>,
@@ -771,7 +919,6 @@ impl OrderBookWidget {
         tab.status = WidgetStatusState::Waiting(notice);
         tab.has_content = false;
         ctx.set_status(tab.status.clone(), tab.has_content);
-        invalidate_layout(&mut ctx.ui);
     }
 
     fn set_error(
@@ -822,460 +969,12 @@ impl OrderBookWidget {
             )),
         };
         let failure = FailureSpec::new(error.code(), message).retry_enabled(error.is_retryable());
-        let has_existing_rows = self.displayed.as_ref().is_some_and(|d| !d.is_empty);
+        let has_existing_rows = self.has_displayed && !self.displayed.is_empty;
         self.waiting_kind = None;
         self.last_error = Some(error);
         tab.status = WidgetStatusState::Failed(failure);
         tab.has_content = has_existing_rows;
         ctx.set_status(tab.status.clone(), tab.has_content);
-        invalidate_layout(&mut ctx.ui);
-    }
-
-    fn render_toolbar(
-        &mut self,
-        tab: &TabSlot<OrderBookTabConfig, OrderBookWarm>,
-        ctx: &mut WidgetContext<'_>,
-    ) {
-        clear_subtree(&mut ctx.ui, self.toolbar_slot);
-
-        let disabled = tab.selection.is_none();
-
-        let price_options: Vec<SelectOption> = PRICE_MULTIPLIERS
-            .iter()
-            .map(|&mult| match &self.active_meta {
-                Some(meta) => {
-                    let step_text = format_step_label(meta.precision.price_tick, mult);
-                    let mut option =
-                        SelectOption::new(format_smolstr!("{mult}"), step_text.clone());
-                    if step_text.len() <= 7 {
-                        option = option.meta(format_smolstr!("{mult}x"));
-                    }
-                    option
-                }
-                None => SelectOption::new(format_smolstr!("{mult}"), format_smolstr!("{mult}x")),
-            })
-            .collect();
-        let price_selected = PRICE_MULTIPLIERS
-            .iter()
-            .position(|&m| m == tab.config.price_multiplier)
-            .or(Some(0));
-        let price_current_label = price_selected
-            .and_then(|idx| price_options.get(idx))
-            .map(|o| o.label.clone())
-            .unwrap_or_else(|| SmolStr::new_static("1x"));
-
-        let is_narrow = ctx.ui.window.viewport().width.value() < NARROW_VIEWPORT_BREAKPOINT_PX;
-        let price_width = if is_narrow {
-            NARROW_PRICE_SELECT_WIDTH_PX
-        } else {
-            PRICE_SELECT_WIDTH_PX
-        };
-        let window_width = if is_narrow {
-            NARROW_WINDOW_SELECT_WIDTH_PX
-        } else {
-            WINDOW_SELECT_WIDTH_PX
-        };
-
-        let q_select_price = Rc::clone(&self.toolbar_actions);
-        let price_trigger = Select::new(price_options, price_selected)
-            .size(ControlSize::Xs)
-            .width(px(price_width))
-            .disabled(disabled)
-            .mount_with(&mut ctx.ui, self.toolbar_slot, move |idx| {
-                q_select_price
-                    .borrow_mut()
-                    .push(ToolbarAction::SelectPriceMultiplier(idx));
-            });
-        ctx.ui.set_a11y(
-            price_trigger,
-            accesskit::Role::ComboBox,
-            format_smolstr!(
-                "{}: {price_current_label}",
-                ctx.text("widget.order_book.price_grouping")
-            ),
-            Some(price_current_label),
-        );
-
-        let route_depth = self.active_meta.as_ref().map(|m| m.route_depth);
-        let allowed_windows = OrderBookTabConfig::allowed_window_sizes(route_depth);
-        let window_options: Vec<SelectOption> = allowed_windows
-            .iter()
-            .map(|&count| {
-                let label = t!(
-                    ctx.host.language.translate(),
-                    "widget.order_book.rows",
-                    count = count
-                );
-                SelectOption::new(format_smolstr!("{count}"), label)
-            })
-            .collect();
-        let window_selected = allowed_windows
-            .iter()
-            .position(|&w| w == tab.config.window_size)
-            .or(Some(0));
-        let window_current_label = window_selected
-            .and_then(|idx| window_options.get(idx))
-            .map(|o| o.label.clone())
-            .unwrap_or_else(|| SmolStr::new_static("25"));
-
-        let q_select_window = Rc::clone(&self.toolbar_actions);
-        let window_trigger = Select::new(window_options, window_selected)
-            .size(ControlSize::Xs)
-            .width(px(window_width))
-            .disabled(disabled)
-            .mount_with(&mut ctx.ui, self.toolbar_slot, move |idx| {
-                q_select_window
-                    .borrow_mut()
-                    .push(ToolbarAction::SelectWindowSize(idx));
-            });
-        ctx.ui.set_a11y(
-            window_trigger,
-            accesskit::Role::ComboBox,
-            format_smolstr!(
-                "{}: {window_current_label}",
-                ctx.text("widget.order_book.visible_rows")
-            ),
-            Some(window_current_label),
-        );
-
-        invalidate_layout(&mut ctx.ui);
-    }
-
-    fn compute_side_capacities(
-        &self,
-        tab: &TabSlot<OrderBookTabConfig, OrderBookWarm>,
-        ui: &UiContext<'_>,
-    ) -> (usize, usize) {
-        let row_h = ui.theme.density.row_height.value().max(16.0);
-        let viewport = ui.window.viewport();
-        if viewport == self.last_viewport {
-            let asks_h = ui
-                .window
-                .node_geometry(self.asks_slot)
-                .map_or(0.0, |g| g.world_rect.size.height.value());
-            let bids_h = ui
-                .window
-                .node_geometry(self.bids_slot)
-                .map_or(0.0, |g| g.world_rect.size.height.value());
-            if asks_h > 1.0 && bids_h > 1.0 {
-                let asks_cap = ((asks_h / row_h).floor() as usize).min(tab.config.window_size);
-                let bids_cap = ((bids_h / row_h).floor() as usize).min(tab.config.window_size);
-                return (asks_cap, bids_cap);
-            }
-        }
-        let banner_pad = if tab.has_content && tab.status.is_failed() {
-            BANNER_ALLOWANCE_PX
-        } else {
-            0.0
-        };
-        let pane_header = ui.theme.density.header_height.value() + 1.0;
-        let est_body =
-            (viewport.height.value() - pane_header - FIXED_BODY_CHROME_PX - banner_pad).max(0.0);
-        let side_h = (est_body * 0.5).floor();
-        let cap = ((side_h / row_h).floor() as usize).min(tab.config.window_size);
-        (cap, cap)
-    }
-
-    fn clear_ladder_dom(&mut self, ui: &mut UiContext<'_>) {
-        clear_subtree(ui, self.header_row);
-        clear_subtree(ui, self.asks_slot);
-        clear_subtree(ui, self.mid_bar);
-        clear_subtree(ui, self.bids_slot);
-        clear_subtree(ui, self.imbalance_bar);
-    }
-
-    fn render_body(
-        &mut self,
-        tab: &TabSlot<OrderBookTabConfig, OrderBookWarm>,
-        ctx: &mut WidgetContext<'_>,
-        allow_flash: bool,
-        mid_tick: Option<TickDirection>,
-    ) {
-        let divider_color = ctx.ui.theme.palette.divider;
-        let sunken_bg = ctx.ui.theme.palette.content;
-
-        ctx.ui
-            .set_visual_style(self.body_root, VisualStyle::default());
-        ctx.ui.set_visual_style(
-            self.divider_top,
-            VisualStyle::default().with_background(divider_color),
-        );
-        ctx.ui.set_visual_style(
-            self.divider_bottom,
-            VisualStyle::default().with_background(divider_color),
-        );
-        ctx.ui.set_visual_style(
-            self.mid_bar,
-            VisualStyle::default()
-                .with_background(sunken_bg)
-                .with_border(px(1.0), divider_color),
-        );
-
-        self.render_header(ctx);
-
-        let snapshot = self.displayed.clone().unwrap_or_default();
-        let (asks_cap, bids_cap) = self.compute_side_capacities(tab, &ctx.ui);
-        self.last_asks_cap = asks_cap;
-        self.last_bids_cap = bids_cap;
-
-        self.asks_scroll_offset = self
-            .asks_scroll_offset
-            .min(snapshot.asks.len().saturating_sub(asks_cap));
-        self.bids_scroll_offset = self
-            .bids_scroll_offset
-            .min(snapshot.bids.len().saturating_sub(bids_cap));
-
-        clear_subtree(&mut ctx.ui, self.asks_slot);
-        let asks_end = (self.asks_scroll_offset + asks_cap).min(snapshot.asks.len());
-        for level in snapshot.asks[self.asks_scroll_offset..asks_end]
-            .iter()
-            .rev()
-        {
-            let mut row = DepthRow::new(
-                level.price_text.clone(),
-                level.amount_text.clone(),
-                level.total_text.clone(),
-                level.depth_ratio,
-                DepthSide::Ask,
-            );
-            if allow_flash && self.prev_ask_sizes.get(&level.price) != Some(&level.amount) {
-                row = row.flash(false);
-            }
-            let node = row.mount(&mut ctx.ui, self.asks_slot);
-            ctx.ui.set_a11y(
-                node,
-                accesskit::Role::ListItem,
-                format_smolstr!("Ask {} {}", level.price_text, level.amount_text),
-                None,
-            );
-        }
-
-        self.render_mid_bar(&snapshot, ctx, allow_flash, mid_tick);
-
-        clear_subtree(&mut ctx.ui, self.bids_slot);
-        let bids_end = (self.bids_scroll_offset + bids_cap).min(snapshot.bids.len());
-        for level in &snapshot.bids[self.bids_scroll_offset..bids_end] {
-            let mut row = DepthRow::new(
-                level.price_text.clone(),
-                level.amount_text.clone(),
-                level.total_text.clone(),
-                level.depth_ratio,
-                DepthSide::Bid,
-            );
-            if allow_flash && self.prev_bid_sizes.get(&level.price) != Some(&level.amount) {
-                row = row.flash(true);
-            }
-            let node = row.mount(&mut ctx.ui, self.bids_slot);
-            ctx.ui.set_a11y(
-                node,
-                accesskit::Role::ListItem,
-                format_smolstr!("Bid {} {}", level.price_text, level.amount_text),
-                None,
-            );
-        }
-
-        self.render_imbalance_bar(&snapshot, ctx);
-        self.snapshot_prev_sizes(&snapshot);
-        invalidate_layout(&mut ctx.ui);
-    }
-
-    fn render_header(&self, ctx: &mut WidgetContext<'_>) {
-        clear_subtree(&mut ctx.ui, self.header_row);
-        let lang = ctx.host.language.translate();
-        let (price_label, amount_label, total_label) = match &self.active_meta {
-            Some(meta) => {
-                let unit_text = match &meta.amount_unit {
-                    QuantityUnitLabel::Asset(code) => code.clone(),
-                    QuantityUnitLabel::Contracts => ctx.text("widget.order_book.contracts_unit"),
-                    QuantityUnitLabel::OutcomeTokens => {
-                        ctx.text("widget.order_book.outcome_tokens_unit")
-                    }
-                };
-                (
-                    t!(
-                        lang,
-                        "widget.order_book.price_with_unit",
-                        unit = meta.quote_label
-                    ),
-                    t!(lang, "widget.order_book.amount_with_unit", unit = unit_text),
-                    t!(lang, "widget.order_book.total_with_unit", unit = unit_text),
-                )
-            }
-            None => (
-                ctx.text("common.price"),
-                ctx.text("common.amount"),
-                SmolStr::new_static("Total"),
-            ),
-        };
-
-        let muted = ctx.ui.theme.palette.text_muted;
-        let mut start_style = ctx.ui.theme.text_style(TextRole::Micro, muted);
-        start_style.align = TextAlign::Start;
-        let mut end_style = ctx.ui.theme.text_style(TextRole::Micro, muted);
-        end_style.align = TextAlign::End;
-
-        let p_node = ctx.ui.mount_text_styled(
-            self.header_row,
-            price_label.clone(),
-            start_style,
-            LayoutStyle::default().flex_grow(1.1).min_width(px(0.0)),
-        );
-        ctx.ui
-            .set_a11y(p_node, accesskit::Role::ColumnHeader, price_label, None);
-
-        let a_node = ctx.ui.mount_text_styled(
-            self.header_row,
-            amount_label.clone(),
-            end_style.clone(),
-            LayoutStyle::default().flex_grow(1.0).min_width(px(0.0)),
-        );
-        ctx.ui
-            .set_a11y(a_node, accesskit::Role::ColumnHeader, amount_label, None);
-
-        let t_node = ctx.ui.mount_text_styled(
-            self.header_row,
-            total_label.clone(),
-            end_style,
-            LayoutStyle::default().flex_grow(1.0).min_width(px(0.0)),
-        );
-        ctx.ui
-            .set_a11y(t_node, accesskit::Role::ColumnHeader, total_label, None);
-    }
-
-    fn render_mid_bar(
-        &self,
-        snapshot: &GroupedBookSnapshot,
-        ctx: &mut WidgetContext<'_>,
-        allow_flash: bool,
-        mid_tick: Option<TickDirection>,
-    ) {
-        clear_subtree(&mut ctx.ui, self.mid_bar);
-
-        let (mid_color, icon_name) = match snapshot.tick_direction {
-            TickDirection::Up => (ctx.ui.theme.market_color(true), IconName::ArrowUp),
-            TickDirection::Down => (ctx.ui.theme.market_color(false), IconName::ArrowDown),
-            TickDirection::Flat => (ctx.ui.theme.palette.text_primary, IconName::Minus),
-        };
-
-        let left = ctx.ui.mount_box(
-            self.mid_bar,
-            LayoutStyle::default()
-                .row()
-                .align_center()
-                .gap(px(6.0), px(0.0))
-                .flex_shrink(0.0),
-            VisualStyle::default(),
-        );
-
-        NumericText::raw(snapshot.mid_price_text.clone())
-            .role(TextRole::Heading)
-            .color(mid_color)
-            .align(TextAlign::Start)
-            .mount(&mut ctx.ui, left, LayoutStyle::default());
-
-        let icon_color = match snapshot.tick_direction {
-            TickDirection::Flat => ctx.ui.theme.palette.text_muted,
-            _ => mid_color,
-        };
-        Icon::new(icon_name)
-            .size(px(13.0))
-            .color(icon_color)
-            .mount(&mut ctx.ui, left);
-
-        let spread_label = t!(
-            ctx.host.language.translate(),
-            "widget.order_book.spread",
-            value = snapshot.spread_text
-        );
-        let mut spread_style = ctx
-            .ui
-            .theme
-            .text_style(TextRole::Meta, ctx.ui.theme.palette.text_muted);
-        spread_style.tabular_nums = true;
-        spread_style.align = TextAlign::End;
-        ctx.ui.mount_text_styled(
-            self.mid_bar,
-            spread_label,
-            spread_style,
-            LayoutStyle::default().flex_shrink(0.0),
-        );
-
-        ctx.ui.set_a11y(
-            self.mid_bar,
-            accesskit::Role::Status,
-            SmolStr::new_static("Mid price"),
-            Some(snapshot.mid_price_text.clone()),
-        );
-
-        if allow_flash && let Some(tick) = mid_tick {
-            match tick {
-                TickDirection::Up => {
-                    ctx.ui.trigger_tick_flash(self.mid_bar, true);
-                }
-                TickDirection::Down => {
-                    ctx.ui.trigger_tick_flash(self.mid_bar, false);
-                }
-                TickDirection::Flat => {}
-            }
-        }
-    }
-
-    fn render_imbalance_bar(&self, snapshot: &GroupedBookSnapshot, ctx: &mut WidgetContext<'_>) {
-        clear_subtree(&mut ctx.ui, self.imbalance_bar);
-
-        let bid_text = format_smolstr!("{:.2}", snapshot.bid_ratio);
-        let ask_text = format_smolstr!("{:.2}", snapshot.ask_ratio);
-
-        NumericText::raw(bid_text.clone())
-            .role(TextRole::Micro)
-            .color(ctx.ui.theme.market_color(true))
-            .align(TextAlign::Start)
-            .mount(
-                &mut ctx.ui,
-                self.imbalance_bar,
-                LayoutStyle::default().flex_shrink(0.0),
-            );
-
-        let bar_wrap = ctx.ui.mount_box(
-            self.imbalance_bar,
-            LayoutStyle::default()
-                .row()
-                .flex_grow(1.0)
-                .min_width(px(24.0))
-                .align_center(),
-            VisualStyle::default(),
-        );
-        RatioBar::new(snapshot.bid_ratio)
-            .height(px(6.0))
-            .mount(&mut ctx.ui, bar_wrap);
-
-        NumericText::raw(ask_text.clone())
-            .role(TextRole::Micro)
-            .color(ctx.ui.theme.market_color(false))
-            .align(TextAlign::End)
-            .mount(
-                &mut ctx.ui,
-                self.imbalance_bar,
-                LayoutStyle::default().flex_shrink(0.0),
-            );
-
-        ctx.ui.set_a11y(
-            self.imbalance_bar,
-            accesskit::Role::Meter,
-            SmolStr::new_static("Order book imbalance"),
-            Some(format_smolstr!("{bid_text} / {ask_text}")),
-        );
-    }
-
-    fn snapshot_prev_sizes(&mut self, snapshot: &GroupedBookSnapshot) {
-        self.prev_ask_sizes.clear();
-        for level in &snapshot.asks {
-            self.prev_ask_sizes.insert(level.price, level.amount);
-        }
-        self.prev_bid_sizes.clear();
-        for level in &snapshot.bids {
-            self.prev_bid_sizes.insert(level.price, level.amount);
-        }
     }
 }
 
@@ -1283,16 +982,6 @@ fn current_reader_generation(ctx: &WidgetContext<'_>) -> u64 {
     ctx.host
         .service::<dyn CatalogReader>()
         .map_or(0, |catalog| catalog.snapshot().generation())
-}
-
-fn invalidate_layout(ui: &mut UiContext<'_>) {
-    let root = ui.root();
-    ui.window.mark_layout_dirty(root);
-    ui.window.mark_scene_dirty();
-}
-
-fn clear_subtree(ui: &mut UiContext<'_>, parent: NodeId) {
-    ui.clear_children(parent);
 }
 
 fn strip_html_tags(input: &str) -> SmolStr {

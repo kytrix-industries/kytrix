@@ -514,6 +514,7 @@ impl FastShaperTable {
     pub(crate) fn shape_line(
         &mut self,
         text: &str,
+        spans: &[TextSpan],
         color: Color,
         ls: f32,
         wlim: Option<f32>,
@@ -522,7 +523,7 @@ impl FastShaperTable {
     ) -> Option<ShapedParagraph> {
         let mut clusters = Vec::with_capacity(text.len().min(4096));
         let mut runs: Vec<ShapedRun> = Vec::with_capacity(16);
-        let (mut pen, mut cur_fi, mut used_f1) = (0.0f32, u8::MAX, false);
+        let (mut pen, mut cur_fi, mut cur_color, mut used_f1) = (0.0f32, u8::MAX, color, false);
         for (bi, ch) in text.char_indices() {
             let (fi, gid, adv, td) = if ch.is_ascii() {
                 let b = ch as u8;
@@ -538,6 +539,15 @@ impl FastShaperTable {
             } else {
                 return None;
             };
+            let mut ch_color = color;
+            for s in spans {
+                if bi >= s.start
+                    && bi < s.end
+                    && let Some(c) = s.color
+                {
+                    ch_color = c;
+                }
+            }
             let step = (if td { self.tab_adv } else { adv } + ls).max(0.0);
             let xoff = if td { (self.tab_adv - adv) * 0.5 } else { 0.0 };
             let gl = ShapedGlyph {
@@ -547,6 +557,7 @@ impl FastShaperTable {
                 advance: step,
             };
             if fi == cur_fi
+                && ch_color == cur_color
                 && let Some(last) = runs.last_mut()
             {
                 last.advance += step;
@@ -556,13 +567,14 @@ impl FastShaperTable {
                     .as_ref()
                     .expect("resolved font slot exists");
                 cur_fi = fi;
+                cur_color = ch_color;
                 let mut glyphs = Vec::with_capacity(16);
                 glyphs.push(gl);
                 runs.push(ShapedRun {
                     font_data: f.0.clone(),
                     font_key: f.1,
                     font_size: self.fs,
-                    color,
+                    color: ch_color,
                     skew_deg: f.2[4],
                     underline: false,
                     baseline: 0.0,
@@ -653,13 +665,16 @@ impl TextShaper {
             return Arc::clone(v);
         }
         let (_, _, ls) = style_metrics(style);
-        let shaped = if spans.is_empty()
+        let color_only = spans
+            .iter()
+            .all(|s| s.font_weight.is_none() && s.font_slant.is_none() && s.underline.is_none());
+        let shaped = if color_only
             && !style.underline
             && style.overflow == TextOverflow::Clip
             && style.max_lines != Some(0)
             && ls >= 0.0
             && !text.is_empty()
-            && let Some(fast) = self.try_fast(text, style, ls, mw)
+            && let Some(fast) = self.try_fast(text, spans, style, ls, mw)
         {
             Arc::new(fast)
         } else {
@@ -681,6 +696,7 @@ impl TextShaper {
     fn try_fast(
         &mut self,
         text: &str,
+        spans: &[TextSpan],
         style: &TextStyle,
         ls: f32,
         mw: Option<f32>,
@@ -717,6 +733,7 @@ impl TextShaper {
             .as_mut()?
             .shape_line(
                 text,
+                spans,
                 style.color,
                 ls,
                 (style.wrap != TextWrap::NoWrap).then_some(mw).flatten(),

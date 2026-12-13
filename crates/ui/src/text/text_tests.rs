@@ -376,19 +376,19 @@ fn shaper_store_fast_cache_overflow_trailing_newline_and_font_families() {
         FastShaperTable::build(sym_font, 0.0, Some((f1_font, 0.0)), 14.0, 1.2, false).unwrap();
     assert!(tbl.resolve_extra('\u{4E00}').is_none());
     assert!(
-        tbl.shape_line(" ", Color::WHITE, 0.0, None, None, 0.0)
+        tbl.shape_line(" ", &[], Color::WHITE, 0.0, None, None, 0.0)
             .is_some()
     );
     assert!(
-        tbl.shape_line(" \u{4E2D}", Color::WHITE, 0.0, None, None, 0.0)
+        tbl.shape_line(" \u{4E2D}", &[], Color::WHITE, 0.0, None, None, 0.0)
             .is_some()
     );
     assert!(
-        tbl.shape_line("A", Color::WHITE, 0.0, None, None, 0.0)
+        tbl.shape_line("A", &[], Color::WHITE, 0.0, None, None, 0.0)
             .is_none()
     );
     assert!(
-        tbl.shape_line("\u{4E00}", Color::WHITE, 0.0, None, None, 0.0)
+        tbl.shape_line("\u{4E00}", &[], Color::WHITE, 0.0, None, None, 0.0)
             .is_none()
     );
     let crlf = shaper.shape("a\r\nb", &[], &TextStyle::default(), None);

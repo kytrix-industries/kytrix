@@ -12,13 +12,10 @@ use crate::{
     app::App,
     color::{Color, nth_root, pow_u32},
     error::NodeError,
-    layout::{
-        LayoutStore, scale_logical_length, scale_taffy_style, snap_centered_icon_px,
-        snap_hairline_px,
-    },
+    layout::{LayoutStore, scale_taffy_style, snap_centered_icon_px},
     math::{
         Affine2D, CornerRadii, LogicalPoint, LogicalRect, LogicalSize, ScaleFactor, Vec2,
-        normalize_corner_radii, px, snap_box_edges,
+        normalize_corner_radii, px, scale_logical_length, snap_box_edges, snap_hairline_px,
     },
     reactive::{GenSlab, ReactiveRuntime},
     style::{

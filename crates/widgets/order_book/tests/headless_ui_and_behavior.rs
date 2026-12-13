@@ -22,17 +22,21 @@ use market_model::{
     VenueRoute, test_support::FakeMarketHub,
 };
 use order_book::{
-    OrderBookTabConfig, OrderBookWidget,
-    book::{ListingPrecision, OrderBookEngine, TickDirection},
-    view::OrderBookConfig,
+    OrderBookDisplayMode, OrderBookTabConfig, OrderBookWidget,
+    book::{BookSide, GroupedLevel, ListingPrecision, OrderBookEngine, TickDirection},
+    flash::{
+        DEPTH_BAR_REST_OPACITY, DEPTH_FLASH_COOLDOWN_S, DEPTH_FLASH_DURATION_S, DepthFlashTracker,
+        SlotFlashAction,
+    },
+    hover_card::{HOVER_CARD_HEIGHT_PX, HOVER_CARD_WIDTH_PX, compute_card_origin},
 };
 use smol_str::SmolStr;
 use time::UtcOffset;
 use ui::{
     event::Modifiers,
     headless::HeadlessBackend,
-    math::{LogicalRect, LogicalSize, px},
-    theme::MarketColorScheme,
+    math::{LogicalRect, LogicalSize, ScaleFactor, px},
+    theme::{Density, MarketColorScheme},
 };
 use widget::{
     prelude::*,
@@ -371,7 +375,7 @@ fn raw_tab_spec(selection: Option<InstrumentSelection>, payload_json: &str) -> I
     }
 }
 
-fn extract_first_tab_config(doc: &WorkspacesDocument) -> OrderBookTabConfig {
+fn extract_tab_config(doc: &WorkspacesDocument, tab_idx: usize) -> OrderBookTabConfig {
     let entry = doc.entries.first().expect("workspace entry");
     let WorkspaceLayout::Pane { pane } = &entry.layout else {
         panic!("expected single pane layout");
@@ -379,7 +383,7 @@ fn extract_first_tab_config(doc: &WorkspacesDocument) -> OrderBookTabConfig {
     let PaneContentSpec::TabbedWidget { tabs, .. } = &pane.content else {
         panic!("expected tabbed widget");
     };
-    let encoded = tabs[0].config.clone().expect("encoded tab config");
+    let encoded = tabs[tab_idx].config.clone().expect("encoded tab config");
     encoded
         .decode::<OrderBookTabConfig>()
         .expect("decode config")
@@ -390,6 +394,15 @@ fn make_level(price: &str, qty: &str) -> OrderBookLevel {
         price: dec(price),
         quantity: dec(qty),
     }
+}
+
+fn order_book_view(harness: &WidgetTestHarness) -> &OrderBookWidget {
+    harness
+        .manager
+        .stage()
+        .pane_widget_ref::<TabbedInstrumentHost<OrderBookWidget>>(&harness.primary_pane)
+        .expect("order book host")
+        .view()
 }
 
 fn click_exact_option(harness: &mut WidgetTestHarness, label: &str) {
@@ -410,8 +423,22 @@ fn click_exact_option(harness: &mut WidgetTestHarness, label: &str) {
     harness.click(node.x + node.width * 0.5, node.y + node.height * 0.5);
 }
 
+fn mean_luma(img: &ui::headless::RgbaImage, x0: u32, y0: u32, x1: u32, y1: u32) -> f32 {
+    let (mut sum, mut cnt) = (0.0f32, 0usize);
+    let x1 = x1.min(img.width);
+    let y1 = y1.min(img.height);
+    for y in y0.min(y1)..y1 {
+        for x in x0.min(x1)..x1 {
+            let p = img.pixel_at(x, y);
+            sum += 0.2126 * p[0] as f32 + 0.7152 * p[1] as f32 + 0.0722 * p[2] as f32;
+            cnt += 1;
+        }
+    }
+    if cnt == 0 { 0.0 } else { sum / cnt as f32 }
+}
+
 #[test]
-fn pure_book_engine_grouping_cap_mid_spread_tick_and_imbalance() {
+fn pure_book_engine_grouping_cap_mid_spread_tick_imbalance_and_deep_noise_skip() {
     let route = spot_route();
     let listing = ListingKey::new(route, "BTCUSDT");
     let precision = ListingPrecision {
@@ -427,6 +454,7 @@ fn pure_book_engine_grouping_cap_mid_spread_tick_and_imbalance() {
     assert_eq!(empty.tick_direction, TickDirection::Flat);
     assert!((empty.bid_ratio - 0.5).abs() < 1e-6);
     assert!((empty.ask_ratio - 0.5).abs() < 1e-6);
+    assert!(empty.range_summary(BookSide::Bid, 0).is_none());
 
     let mut asks = Vec::with_capacity(5_050);
     let mut bids = Vec::with_capacity(5_050);
@@ -448,6 +476,34 @@ fn pure_book_engine_grouping_cap_mid_spread_tick_and_imbalance() {
     assert_eq!(engine.raw_bid_count(), 5_000);
     assert_eq!(engine.best_ask(), Some(dec("100.01")));
     assert_eq!(engine.best_bid(), Some(dec("99.995")));
+
+    let g25 = engine.group(precision, 1, 25);
+    assert_eq!(g25.asks.len(), 25);
+    assert_eq!(g25.bids.len(), 25);
+    let (ask_cut, bid_cut) = g25.window_cutoffs(25);
+    assert_eq!(ask_cut, Some(dec("100.25")));
+    let deep_only = OrderBookUpdate {
+        listing: listing.clone(),
+        is_snapshot: false,
+        first_sequence: 2,
+        last_sequence: 2,
+        previous_sequence: Some(1),
+        timestamp: ts(1_700_000_000_200),
+        asks: vec![make_level("120.00", "5.000")],
+        bids: vec![make_level("80.00", "5.000")],
+    };
+    assert!(!engine.update_affects_window(&deep_only, ask_cut, bid_cut));
+    let in_win = OrderBookUpdate {
+        listing: listing.clone(),
+        is_snapshot: false,
+        first_sequence: 3,
+        last_sequence: 3,
+        previous_sequence: Some(2),
+        timestamp: ts(1_700_000_000_300),
+        asks: vec![make_level("100.10", "5.000")],
+        bids: vec![],
+    };
+    assert!(engine.update_affects_window(&in_win, ask_cut, bid_cut));
 
     let grouped_snap = OrderBookSnapshot {
         listing: listing.clone(),
@@ -475,9 +531,19 @@ fn pure_book_engine_grouping_cap_mid_spread_tick_and_imbalance() {
     assert_eq!(grouped.asks[0].price, dec("101"));
     assert_eq!(grouped.asks[0].amount, dec("10"));
     assert_eq!(grouped.asks[0].total, dec("10"));
+    assert_eq!(grouped.asks[0].notional_cum, dec("1010"));
     assert_eq!(grouped.asks[1].price, dec("102"));
     assert_eq!(grouped.asks[1].amount, dec("1"));
     assert_eq!(grouped.asks[1].total, dec("11"));
+    assert_eq!(grouped.asks[1].notional_cum, dec("1112"));
+
+    let ask_summary = grouped
+        .range_summary(BookSide::Ask, 1)
+        .expect("ask summary");
+    assert_eq!(ask_summary.levels, 2);
+    assert_eq!(ask_summary.sum_amount, dec("11"));
+    assert_eq!(ask_summary.sum_notional, dec("1112"));
+    assert_eq!(ask_summary.avg_price, dec("1112") / dec("11"));
 
     assert_eq!(grouped.bids.len(), 2);
     assert_eq!(grouped.bids[0].price, dec("99"));
@@ -486,6 +552,14 @@ fn pure_book_engine_grouping_cap_mid_spread_tick_and_imbalance() {
     assert_eq!(grouped.bids[1].price, dec("98"));
     assert_eq!(grouped.bids[1].amount, dec("3"));
     assert_eq!(grouped.bids[1].total, dec("15"));
+
+    let bid_summary = grouped
+        .range_summary(BookSide::Bid, 99)
+        .expect("clamped summary");
+    assert_eq!(bid_summary.levels, 2);
+    assert_eq!(bid_summary.sum_amount, dec("15"));
+    assert_eq!(bid_summary.sum_notional, dec("1482"));
+    assert_eq!(bid_summary.avg_price, dec("1482") / dec("15"));
 
     assert_eq!(grouped.mid_price, Some(dec("99.98")));
     assert_eq!(grouped.spread, Some(dec("0.06")));
@@ -521,18 +595,1156 @@ fn pure_book_engine_grouping_cap_mid_spread_tick_and_imbalance() {
     assert_eq!(engine.tick_direction(), TickDirection::Down);
 
     assert_eq!(
-        OrderBookConfig::SCHEMA_VERSION,
+        OrderBookTabConfig::SCHEMA_VERSION,
         WidgetConfigSchemaVersion::V1
     );
     let mut cfg = OrderBookTabConfig {
         price_multiplier: 3,
         window_size: 42,
+        display_mode: OrderBookDisplayMode::BidsOnly,
     };
     assert!(cfg.normalize(None));
-    assert_eq!(cfg, OrderBookTabConfig::default());
+    assert_eq!(cfg.price_multiplier, 1);
+    assert_eq!(cfg.window_size, 25);
+    assert_eq!(cfg.display_mode, OrderBookDisplayMode::BidsOnly);
     assert!(cfg.normalize(Some(20)));
     assert_eq!(cfg.window_size, 20);
     assert!(!cfg.normalize(Some(20)));
+}
+
+#[test]
+fn flash_tracker_single_flash_cooldown_no_retrigger_and_slot_transfer() {
+    let mk = |p: &str, a: &str| GroupedLevel {
+        price: dec(p),
+        amount: dec(a),
+        total: dec(a),
+        notional_cum: dec(p) * dec(a),
+        depth_ratio: 0.5,
+    };
+
+    let mut tracker = DepthFlashTracker::new();
+    let initial = vec![mk("100.01", "2.000"), mk("100.02", "3.000")];
+    tracker.seed(&initial, &[]);
+    assert_eq!(tracker.triggers_total(), 0);
+
+    let mut actions = Vec::new();
+    let prev = [Some(dec("100.01")), Some(dec("100.02"))];
+
+    tracker.reconcile_side(
+        BookSide::Ask,
+        &initial,
+        &initial,
+        &prev,
+        1.0,
+        true,
+        false,
+        &mut actions,
+    );
+    assert_eq!(
+        actions,
+        vec![SlotFlashAction::EnsureRest, SlotFlashAction::EnsureRest]
+    );
+    assert_eq!(tracker.triggers_total(), 0);
+
+    let changed_1 = vec![mk("100.01", "2.500"), mk("100.02", "3.000")];
+    tracker.reconcile_side(
+        BookSide::Ask,
+        &changed_1,
+        &changed_1,
+        &prev,
+        1.00,
+        true,
+        false,
+        &mut actions,
+    );
+    assert_eq!(
+        actions,
+        vec![SlotFlashAction::TriggerFresh, SlotFlashAction::EnsureRest]
+    );
+    assert_eq!(tracker.triggers_for(BookSide::Ask), 1);
+
+    for (t, qty) in [
+        (1.00, "2.800"),
+        (1.05, "2.100"),
+        (1.12, "3.400"),
+        (1.25, "1.900"),
+    ] {
+        let rapid = vec![mk("100.01", qty), mk("100.02", "3.000")];
+        tracker.reconcile_side(
+            BookSide::Ask,
+            &rapid,
+            &rapid,
+            &prev,
+            t,
+            true,
+            false,
+            &mut actions,
+        );
+        assert_eq!(
+            actions,
+            vec![SlotFlashAction::KeepRunning, SlotFlashAction::EnsureRest]
+        );
+        assert_eq!(tracker.triggers_for(BookSide::Ask), 1);
+    }
+
+    let shifted = vec![mk("100.00", "1.000"), mk("100.01", "1.900")];
+    tracker.reconcile_side(
+        BookSide::Ask,
+        &shifted,
+        &shifted,
+        &prev,
+        1.20,
+        true,
+        false,
+        &mut actions,
+    );
+    assert_eq!(actions[0], SlotFlashAction::TriggerFresh);
+    match actions[1] {
+        SlotFlashAction::TransferRemaining {
+            from_opacity,
+            remaining_s,
+        } => {
+            assert!(from_opacity > DEPTH_BAR_REST_OPACITY && from_opacity < 1.0);
+            assert!((remaining_s - (DEPTH_FLASH_DURATION_S - 0.20)).abs() < 1e-6);
+        }
+        other => panic!("expected TransferRemaining, got {other:?}"),
+    }
+    assert_eq!(tracker.triggers_for(BookSide::Ask), 2);
+
+    let removed = vec![mk("100.00", "1.000")];
+    tracker.reconcile_side(
+        BookSide::Ask,
+        &removed,
+        &removed,
+        &[Some(dec("100.00"))],
+        1.38,
+        true,
+        false,
+        &mut actions,
+    );
+    let spoof_back = vec![mk("100.00", "1.000"), mk("100.01", "5.000")];
+    tracker.reconcile_side(
+        BookSide::Ask,
+        &spoof_back,
+        &spoof_back,
+        &[Some(dec("100.00")), None],
+        1.42,
+        true,
+        false,
+        &mut actions,
+    );
+    assert_eq!(actions[1], SlotFlashAction::EnsureRest);
+    assert_eq!(tracker.triggers_for(BookSide::Ask), 2);
+
+    let after_cooldown = vec![mk("100.00", "1.000"), mk("100.01", "6.000")];
+    tracker.reconcile_side(
+        BookSide::Ask,
+        &after_cooldown,
+        &after_cooldown,
+        &[Some(dec("100.00")), Some(dec("100.01"))],
+        1.00 + DEPTH_FLASH_COOLDOWN_S + 0.02,
+        true,
+        false,
+        &mut actions,
+    );
+    assert_eq!(actions[1], SlotFlashAction::TriggerFresh);
+    assert_eq!(tracker.triggers_for(BookSide::Ask), 3);
+
+    let reduced = vec![mk("100.00", "1.000"), mk("100.01", "9.000")];
+    tracker.reconcile_side(
+        BookSide::Ask,
+        &reduced,
+        &reduced,
+        &[Some(dec("100.00")), Some(dec("100.01"))],
+        3.0,
+        true,
+        true,
+        &mut actions,
+    );
+    assert_eq!(
+        actions,
+        vec![SlotFlashAction::EnsureRest, SlotFlashAction::EnsureRest]
+    );
+    assert_eq!(tracker.triggers_for(BookSide::Ask), 3);
+}
+
+#[test]
+fn column_right_alignment_pixel_and_layout_precision() {
+    let route = spot_route();
+    let (btc_key, btc_info) = spot_listing(&route, "BTC", "USDT", "BTCUSDT", "1", "0.001");
+    let btc_sel = InstrumentSelection::new(btc_key.clone());
+
+    let hub = Arc::new(MockOrderBookHub::new());
+    hub.set_catalog(vec![spot_scope(&route)], vec![btc_info]);
+    let ws_hold: Arc<Mutex<Vec<StreamProducer<OrderBookUpdate>>>> =
+        Arc::new(Mutex::new(Vec::new()));
+    {
+        let hold = Arc::clone(&ws_hold);
+        hub.set_on_subscribe_order_book(move |_listing, _depth| {
+            let (prod, stream) = data_stream_channel(64);
+            hold.lock().unwrap().push(prod);
+            Ok(stream)
+        });
+    }
+    {
+        hub.set_on_order_book(move |_listing, _depth| {
+            Ok(OrderBookSnapshot {
+                listing: btc_key.clone(),
+                sequence: 1,
+                timestamp: ts(1_700_000_000_000),
+                asks: levels(&[
+                    ("47950", "4.035"),
+                    ("47951", "0.108"),
+                    ("47952", "125.500"),
+                    ("47957", "1.987"),
+                    ("47964", "6.098"),
+                ]),
+                bids: levels(&[
+                    ("47949", "8.970"),
+                    ("47948", "0.521"),
+                    ("47942", "1.670"),
+                    ("47941", "0.610"),
+                    ("47935", "184.100"),
+                ]),
+            })
+        });
+    }
+
+    let hub_setup = Arc::clone(&hub);
+    let mut harness = WidgetTestHarness::for_tabbed_widget::<OrderBookWidget>(
+        vec![tab_spec(Some(btc_sel), &OrderBookTabConfig::default())],
+        0,
+        move |_rt, services, _host| register_hub(services, &hub_setup),
+    );
+    harness.resize(420.0, 640.0);
+    harness.pump_until(Duration::from_secs(3), |h| {
+        h.visible_texts().iter().any(|t| t.contains("184.100"))
+    });
+    harness.pump_until_idle(60);
+
+    let dom = harness.dom_nodes();
+    let amount_hdr = dom
+        .iter()
+        .find(|n| {
+            n.visible
+                && n.a11y_role == Some(accesskit::Role::ColumnHeader)
+                && n.text.as_deref() == Some("Amount (BTC)")
+        })
+        .expect("amount column header");
+    let total_hdr = dom
+        .iter()
+        .find(|n| {
+            n.visible
+                && n.a11y_role == Some(accesskit::Role::ColumnHeader)
+                && n.text.as_deref() == Some("Total (BTC)")
+        })
+        .expect("total column header");
+    let expected_amount_right = amount_hdr.x + amount_hdr.width;
+    let expected_total_right = total_hdr.x + total_hdr.width;
+
+    let amount_samples = [
+        "4.035", "0.108", "125.500", "1.987", "6.098", "8.970", "0.521", "1.670", "0.610",
+        "184.100",
+    ];
+    let img = harness.readback();
+    let mut rightmost_ink_xs = Vec::new();
+    for sample in amount_samples {
+        let cell = dom
+            .iter()
+            .find(|n| n.visible && n.kind == "Text" && n.text.as_deref() == Some(sample))
+            .unwrap_or_else(|| panic!("missing amount cell {sample}"));
+        let right = cell.x + cell.width;
+        assert!(
+            (right - expected_amount_right).abs() <= 0.5,
+            "amount cell {sample} right edge {right} misaligned with header {expected_amount_right}"
+        );
+
+        let x0 = (cell.x.floor().max(0.0) as u32).min(img.width.saturating_sub(1));
+        let x1 = ((cell.x + cell.width).ceil().max(0.0) as u32).min(img.width);
+        let y0 = (cell.y.floor().max(0.0) as u32).min(img.height.saturating_sub(1));
+        let y1 = ((cell.y + cell.height).ceil().max(0.0) as u32).min(img.height);
+        let bg_luma = mean_luma(&img, x0, y0, (x0 + 6).min(x1), y1);
+        let mut rightmost = 0u32;
+        for y in y0..y1 {
+            for x in x0..x1 {
+                let p = img.pixel_at(x, y);
+                let luma = 0.2126 * p[0] as f32 + 0.7152 * p[1] as f32 + 0.0722 * p[2] as f32;
+                if luma > bg_luma + 18.0 {
+                    rightmost = rightmost.max(x);
+                }
+            }
+        }
+        assert!(rightmost > x0, "no rendered ink found for {sample}");
+        rightmost_ink_xs.push((sample, rightmost));
+    }
+    let min_ink = rightmost_ink_xs.iter().map(|(_, x)| *x).min().unwrap();
+    let max_ink = rightmost_ink_xs.iter().map(|(_, x)| *x).max().unwrap();
+    assert!(
+        max_ink.saturating_sub(min_ink) <= 2,
+        "rendered rightmost ink in Amount column drifted: {rightmost_ink_xs:?}"
+    );
+
+    let total_samples = ["137.728", "195.871"];
+    for sample in total_samples {
+        let cell = dom
+            .iter()
+            .find(|n| n.visible && n.kind == "Text" && n.text.as_deref() == Some(sample))
+            .unwrap_or_else(|| panic!("missing total cell {sample}"));
+        let right = cell.x + cell.width;
+        assert!(
+            (right - expected_total_right).abs() <= 0.5,
+            "total cell {sample} right edge {right} misaligned with header {expected_total_right}"
+        );
+    }
+    assert_no_visible_text_overlap(harness.window());
+}
+
+#[test]
+fn depth_bar_only_flash_no_full_row_or_mid_bar_flash_and_cooldown_prevents_strobing() {
+    let route = spot_route();
+    let (btc_key, btc_info) = spot_listing(&route, "BTC", "USDT", "BTCUSDT", "0.01", "0.001");
+    let btc_sel = InstrumentSelection::new(btc_key.clone());
+
+    let ws_producer: Arc<Mutex<Option<StreamProducer<OrderBookUpdate>>>> =
+        Arc::new(Mutex::new(None));
+    let hub = Arc::new(MockOrderBookHub::new());
+    hub.set_catalog(vec![spot_scope(&route)], vec![btc_info]);
+    {
+        let ws = Arc::clone(&ws_producer);
+        hub.set_on_subscribe_order_book(move |_listing, _depth| {
+            let (prod, stream) = data_stream_channel(64);
+            *ws.lock().unwrap() = Some(prod);
+            Ok(stream)
+        });
+    }
+    {
+        let key = btc_key.clone();
+        hub.set_on_order_book(move |_listing, _depth| {
+            Ok(OrderBookSnapshot {
+                listing: key.clone(),
+                sequence: 10,
+                timestamp: ts(1_700_000_000_000),
+                asks: levels(&[("50001.00", "2.000"), ("50002.00", "8.000")]),
+                bids: levels(&[("49999.00", "3.000"), ("49998.00", "7.000")]),
+            })
+        });
+    }
+
+    let hub_setup = Arc::clone(&hub);
+    let mut harness = WidgetTestHarness::for_tabbed_widget::<OrderBookWidget>(
+        vec![tab_spec(Some(btc_sel), &OrderBookTabConfig::default())],
+        0,
+        move |_rt, services, _host| register_hub(services, &hub_setup),
+    );
+    harness.resize(440.0, 640.0);
+    harness.pump_until(Duration::from_secs(3), |h| {
+        h.visible_texts().iter().any(|t| t.contains("49999.00"))
+    });
+    harness.pump_until_idle(60);
+
+    let (bid_bar_0, mid_bar_node) = {
+        let view = order_book_view(&harness);
+        (
+            view.side_bar_node(BookSide::Bid, 0).expect("bid bar 0"),
+            view.mid_bar_node(),
+        )
+    };
+    let rest_op = harness
+        .window()
+        .node_motion(bid_bar_0)
+        .opacity
+        .unwrap_or(DEPTH_BAR_REST_OPACITY);
+    assert!((rest_op - DEPTH_BAR_REST_OPACITY).abs() < 0.02);
+
+    let bar_rect = harness
+        .window()
+        .node_motion(bid_bar_0)
+        .rect_override()
+        .expect("bid bar rect");
+    let before_img = harness.readback();
+    let before_bar_luma = mean_luma(
+        &before_img,
+        (bar_rect[0] + 4.0) as u32,
+        (bar_rect[1] + 2.0) as u32,
+        (bar_rect[0] + bar_rect[2] - 4.0) as u32,
+        (bar_rect[1] + bar_rect[3] - 2.0) as u32,
+    );
+    let empty_left_x0 = 100u32;
+    let empty_left_x1 = 150u32.min((bar_rect[0] - 8.0).max(108.0) as u32);
+    let before_empty_luma = mean_luma(
+        &before_img,
+        empty_left_x0,
+        (bar_rect[1] + 2.0) as u32,
+        empty_left_x1,
+        (bar_rect[1] + bar_rect[3] - 2.0) as u32,
+    );
+
+    let push_bid = |seq: u64, qty: &str| {
+        let guard = ws_producer.lock().unwrap();
+        let prod = guard.as_ref().expect("ws producer");
+        let _ = prod.try_push(OrderBookUpdate {
+            listing: btc_key.clone(),
+            is_snapshot: false,
+            first_sequence: seq,
+            last_sequence: seq,
+            previous_sequence: Some(seq - 1),
+            timestamp: ts(1_700_000_000_000 + seq as i64 * 25),
+            asks: vec![],
+            bids: levels(&[("49999.00", qty)]),
+        });
+    };
+
+    push_bid(11, "3.200");
+    harness.pump_until(Duration::from_secs(2), |h| {
+        order_book_view(h).flash_triggers_for(BookSide::Bid) == 1
+    });
+
+    assert!(harness.window().node_motion(mid_bar_node).fill.is_none());
+    let mid_vis = harness.window().visual_style(mid_bar_node).unwrap();
+    assert!(mid_vis.background.is_transparent());
+    assert_eq!(mid_vis.border.width.value(), 0.0);
+    let op_t1 = harness
+        .window()
+        .node_motion(bid_bar_0)
+        .opacity
+        .expect("flash opacity");
+    assert!(op_t1 > 0.70, "expected bright depth bar flash, got {op_t1}");
+
+    let flash_img = harness.readback();
+    let flash_bar_luma = mean_luma(
+        &flash_img,
+        (bar_rect[0] + 4.0) as u32,
+        (bar_rect[1] + 2.0) as u32,
+        (bar_rect[0] + bar_rect[2] - 4.0) as u32,
+        (bar_rect[1] + bar_rect[3] - 2.0) as u32,
+    );
+    let flash_empty_luma = mean_luma(
+        &flash_img,
+        empty_left_x0,
+        (bar_rect[1] + 2.0) as u32,
+        empty_left_x1,
+        (bar_rect[1] + bar_rect[3] - 2.0) as u32,
+    );
+    assert!(
+        flash_bar_luma > before_bar_luma + 3.0,
+        "depth bar must brighten during flash: before={before_bar_luma} flash={flash_bar_luma}"
+    );
+    assert!(
+        (flash_empty_luma - before_empty_luma).abs() < 1.5,
+        "row outside depth bar must NOT flash: before={before_empty_luma} flash={flash_empty_luma}"
+    );
+
+    let mut prev_op = op_t1;
+    for (seq, qty) in [(12, "3.300"), (13, "3.100"), (14, "3.400"), (15, "3.250")] {
+        push_bid(seq, qty);
+        harness.pump_frames(2, 16.6);
+        assert_eq!(
+            order_book_view(&harness).flash_triggers_for(BookSide::Bid),
+            1,
+            "rapid updates on same price during cooldown must NOT retrigger flash"
+        );
+        let cur_op = harness
+            .window()
+            .node_motion(bid_bar_0)
+            .opacity
+            .unwrap_or(DEPTH_BAR_REST_OPACITY);
+        assert!(
+            cur_op <= prev_op + 0.01,
+            "flash opacity must decay monotonically without strobing: prev={prev_op} cur={cur_op}"
+        );
+        prev_op = cur_op;
+    }
+
+    harness.pump_frames(35, 16.6);
+    push_bid(16, "3.600");
+    harness.pump_until(Duration::from_secs(2), |h| {
+        order_book_view(h).flash_triggers_for(BookSide::Bid) == 2
+    });
+    let op_second = harness
+        .window()
+        .node_motion(bid_bar_0)
+        .opacity
+        .expect("second flash opacity");
+    assert!(op_second > 0.70);
+    harness.pump_until_idle(60);
+}
+
+#[test]
+fn imbalance_ratio_bar_and_depth_bar_spring_animation_motion_only_and_reduce_motion() {
+    let route = spot_route();
+    let (btc_key, btc_info) = spot_listing(&route, "BTC", "USDT", "BTCUSDT", "0.01", "0.001");
+    let btc_sel = InstrumentSelection::new(btc_key.clone());
+
+    let ws_producer: Arc<Mutex<Option<StreamProducer<OrderBookUpdate>>>> =
+        Arc::new(Mutex::new(None));
+    let hub = Arc::new(MockOrderBookHub::new());
+    hub.set_catalog(vec![spot_scope(&route)], vec![btc_info]);
+    {
+        let ws = Arc::clone(&ws_producer);
+        hub.set_on_subscribe_order_book(move |_listing, _depth| {
+            let (prod, stream) = data_stream_channel(64);
+            *ws.lock().unwrap() = Some(prod);
+            Ok(stream)
+        });
+    }
+    {
+        let key = btc_key.clone();
+        hub.set_on_order_book(move |_listing, _depth| {
+            Ok(OrderBookSnapshot {
+                listing: key.clone(),
+                sequence: 1,
+                timestamp: ts(1_700_000_000_000),
+                asks: levels(&[("50001.00", "5.000"), ("50002.00", "5.000")]),
+                bids: levels(&[("49999.00", "2.000"), ("49998.00", "8.000")]),
+            })
+        });
+    }
+
+    let hub_setup = Arc::clone(&hub);
+    let mut harness = WidgetTestHarness::for_tabbed_widget::<OrderBookWidget>(
+        vec![tab_spec(Some(btc_sel), &OrderBookTabConfig::default())],
+        0,
+        move |_rt, services, _host| register_hub(services, &hub_setup),
+    );
+    harness.resize(440.0, 640.0);
+    harness.pump_until(Duration::from_secs(3), |h| {
+        h.visible_texts().iter().any(|t| t.contains("50.0%"))
+    });
+    harness.pump_until_idle(60);
+
+    let (imb_bid, bid_bar_0, bid_slot_right) = {
+        let view = order_book_view(&harness);
+        let imb_bid = view.imbalance_bid_bar_node();
+        let bid_bar_0 = view.side_bar_node(BookSide::Bid, 0).expect("bid bar 0");
+        let r0 = harness
+            .window()
+            .node_motion(bid_bar_0)
+            .rect_override()
+            .expect("initial bid bar 0 rect");
+        (imb_bid, bid_bar_0, r0[0] + r0[2])
+    };
+    let w_before = harness
+        .window()
+        .node_motion(imb_bid)
+        .rect_override()
+        .expect("imb bid rect")[2];
+    let bar_w_before = harness
+        .window()
+        .node_motion(bid_bar_0)
+        .rect_override()
+        .expect("bar0 rect")[2];
+
+    {
+        let guard = ws_producer.lock().unwrap();
+        let prod = guard.as_ref().expect("ws producer");
+        let _ = prod.try_push(OrderBookUpdate {
+            listing: btc_key.clone(),
+            is_snapshot: false,
+            first_sequence: 2,
+            last_sequence: 2,
+            previous_sequence: Some(1),
+            timestamp: ts(1_700_000_001_000),
+            asks: vec![],
+            bids: levels(&[("49999.00", "32.000")]),
+        });
+    }
+    harness.pump_until(Duration::from_secs(2), |h| {
+        h.visible_texts().iter().any(|t| t.contains("80.0%"))
+    });
+    assert_contains_text(harness.window(), "20.0%");
+
+    let rebuilds_before = harness.headless.batch_rebuilds(harness.win);
+    let mid_out = harness.pump_frame(24.0);
+    assert!(mid_out.motion_only_update);
+    assert!(!mid_out.did_layout);
+    assert!(!mid_out.did_paint);
+    assert_eq!(
+        harness.headless.batch_rebuilds(harness.win),
+        rebuilds_before
+    );
+
+    let w_mid = harness
+        .window()
+        .node_motion(imb_bid)
+        .rect_override()
+        .expect("mid imb rect")[2];
+    let bar_mid = harness
+        .window()
+        .node_motion(bid_bar_0)
+        .rect_override()
+        .expect("mid bar0 rect");
+    assert!(
+        (bar_mid[0] + bar_mid[2] - bid_slot_right).abs() <= 0.5,
+        "right-anchored depth bar drifted mid-spring"
+    );
+
+    harness.pump_until_idle(80);
+    let w_after = harness
+        .window()
+        .node_motion(imb_bid)
+        .rect_override()
+        .expect("final imb rect")[2];
+    let bar_w_after = harness
+        .window()
+        .node_motion(bid_bar_0)
+        .rect_override()
+        .expect("final bar0 rect")[2];
+
+    assert!(
+        w_mid > w_before + 2.0 && w_mid < w_after - 2.0,
+        "imbalance bar must smoothly animate: before={w_before} mid={w_mid} after={w_after}"
+    );
+    assert!(
+        bar_w_before < bar_mid[2] && bar_mid[2] < bar_w_after,
+        "depth bar width must smoothly animate: before={bar_w_before} mid={} after={bar_w_after}",
+        bar_mid[2]
+    );
+    assert!(harness.pump_frame(16.6).idle);
+
+    harness.set_reduce_motion(true);
+    {
+        let guard = ws_producer.lock().unwrap();
+        let prod = guard.as_ref().expect("ws producer");
+        let _ = prod.try_push(OrderBookUpdate {
+            listing: btc_key,
+            is_snapshot: false,
+            first_sequence: 3,
+            last_sequence: 3,
+            previous_sequence: Some(2),
+            timestamp: ts(1_700_000_002_000),
+            asks: levels(&[("50001.00", "155.000")]),
+            bids: vec![],
+        });
+    }
+    harness.pump_until(Duration::from_secs(2), |h| {
+        h.visible_texts().iter().any(|t| t.contains("155.000"))
+    });
+    assert_contains_text(harness.window(), "20.0%");
+    assert_contains_text(harness.window(), "80.0%");
+    assert!(!harness.window().has_active_animations());
+    assert!(harness.pump_frame(16.6).idle);
+}
+
+#[test]
+fn body_top_toolbar_per_tab_isolation_and_display_modes() {
+    let route = spot_route();
+    let (btc_key, btc_info) = spot_listing(&route, "BTC", "USDT", "BTCUSDT", "0.01", "0.001");
+    let (eth_key, eth_info) = spot_listing(&route, "ETH", "USDT", "ETHUSDT", "0.01", "0.01");
+    let btc_sel = InstrumentSelection::new(btc_key.clone());
+    let eth_sel = InstrumentSelection::new(eth_key.clone());
+
+    let hub = Arc::new(MockOrderBookHub::new());
+    hub.set_catalog(vec![spot_scope(&route)], vec![btc_info, eth_info]);
+    let ws_hold: Arc<Mutex<Vec<StreamProducer<OrderBookUpdate>>>> =
+        Arc::new(Mutex::new(Vec::new()));
+    {
+        let hold = Arc::clone(&ws_hold);
+        hub.set_on_subscribe_order_book(move |_listing, _depth| {
+            let (prod, stream) = data_stream_channel(64);
+            hold.lock().unwrap().push(prod);
+            Ok(stream)
+        });
+    }
+    {
+        let bk = btc_key.clone();
+        let ek = eth_key.clone();
+        hub.set_on_order_book(move |listing, _depth| {
+            if listing == bk {
+                Ok(OrderBookSnapshot {
+                    listing: bk.clone(),
+                    sequence: 1,
+                    timestamp: ts(1_700_000_000_000),
+                    asks: levels(&[("50001.00", "2.000"), ("50002.00", "3.000")]),
+                    bids: levels(&[("49999.00", "4.000"), ("49998.00", "5.000")]),
+                })
+            } else {
+                Ok(OrderBookSnapshot {
+                    listing: ek.clone(),
+                    sequence: 1,
+                    timestamp: ts(1_700_000_000_000),
+                    asks: levels(&[("3201.00", "10.00"), ("3202.00", "12.00")]),
+                    bids: levels(&[("3199.00", "11.00"), ("3198.00", "14.00")]),
+                })
+            }
+        });
+    }
+
+    let btc_tab_id = TabId::generate();
+    let eth_tab_id = TabId::generate();
+    let tabs = vec![
+        InstrumentTabSpec {
+            id: btc_tab_id.clone(),
+            selection: Some(btc_sel),
+            pinned: true,
+            config: Some(VersionedWidgetConfig::encode(&OrderBookTabConfig::default()).unwrap()),
+        },
+        InstrumentTabSpec {
+            id: eth_tab_id.clone(),
+            selection: Some(eth_sel),
+            pinned: true,
+            config: Some(VersionedWidgetConfig::encode(&OrderBookTabConfig::default()).unwrap()),
+        },
+    ];
+    let hub_setup = Arc::clone(&hub);
+    let mut harness = WidgetTestHarness::for_tabbed_widget::<OrderBookWidget>(
+        tabs,
+        0,
+        move |_rt, services, _host| register_hub(services, &hub_setup),
+    );
+    harness.pump_until(Duration::from_secs(3), |h| {
+        h.visible_texts().iter().any(|t| t.contains("50001.00"))
+    });
+    harness.pump_until_idle(60);
+
+    let chrome = harness
+        .manager
+        .stage()
+        .pane_chrome_nodes(&harness.primary_pane)
+        .expect("pane chrome");
+    assert!(
+        harness.window().children(chrome.toolbar_slot).is_empty(),
+        "PaneChrome toolbar_slot must be empty; controls belong inside WidgetBody top toolbar"
+    );
+    let top_toolbar = order_book_view(&harness).top_toolbar_node();
+    let header_rect = harness.rect_of(chrome.header_row);
+    let tb_rect = harness.rect_of(top_toolbar);
+    assert!(
+        tb_rect.origin.y.value()
+            >= header_rect.origin.y.value() + header_rect.size.height.value() - 1.0,
+        "OrderBook top toolbar must sit inside WidgetBody below PaneChrome header"
+    );
+
+    harness.click_a11y(accesskit::Role::RadioButton, "Bids only");
+    harness.pump_frames(3, 16.6);
+    assert!(find_node_by_a11y(harness.window(), accesskit::Role::List, "Asks").is_none());
+    let bids_node = find_node_by_a11y(harness.window(), accesskit::Role::List, "Bids")
+        .expect("bids visible in BidsOnly");
+    let mid_node = find_node_by_a11y(harness.window(), accesskit::Role::Status, "Mid price")
+        .expect("mid bar visible");
+    assert!(
+        mid_node.y + mid_node.height <= bids_node.y + 1.0,
+        "mid_bar must dock above bids in BidsOnly mode"
+    );
+    assert_not_contains_text(harness.window(), "50001.00");
+    assert_contains_text(harness.window(), "49999.00");
+
+    harness.click_a11y(accesskit::Role::ComboBox, "Order book price grouping");
+    harness.pump_frames(2, 16.6);
+    click_exact_option(&mut harness, "1");
+    harness.pump_frames(2, 16.6);
+    harness.click_a11y(accesskit::Role::ComboBox, "Order book visible rows");
+    harness.pump_frames(2, 16.6);
+    click_exact_option(&mut harness, "50 rows");
+    harness.pump_frames(2, 16.6);
+
+    {
+        let (window, reactive) = harness
+            .headless
+            .window_and_reactive_mut(harness.win)
+            .expect("window");
+        assert!(harness.manager.stage_mut().activate_tab(
+            &harness.primary_pane,
+            &eth_tab_id,
+            window,
+            reactive,
+            &harness.host,
+        ));
+    }
+    harness.pump_until(Duration::from_secs(3), |h| {
+        h.visible_texts().iter().any(|t| t.contains("3201.00"))
+    });
+    harness.pump_until_idle(60);
+
+    assert!(find_node_by_a11y(harness.window(), accesskit::Role::List, "Asks").is_some());
+    assert!(find_node_by_a11y(harness.window(), accesskit::Role::List, "Bids").is_some());
+    assert_contains_text(harness.window(), "3201.00");
+    assert_contains_text(harness.window(), "3199.00");
+
+    harness.click_a11y(accesskit::Role::RadioButton, "Asks only");
+    harness.pump_frames(3, 16.6);
+    assert!(find_node_by_a11y(harness.window(), accesskit::Role::List, "Bids").is_none());
+    let asks_node = find_node_by_a11y(harness.window(), accesskit::Role::List, "Asks")
+        .expect("asks visible in AsksOnly");
+    let mid_node_ask = find_node_by_a11y(harness.window(), accesskit::Role::Status, "Mid price")
+        .expect("mid bar visible");
+    assert!(
+        asks_node.y + asks_node.height <= mid_node_ask.y + 1.0,
+        "mid_bar must dock below asks in AsksOnly mode"
+    );
+
+    let saved = harness.spy.last_saved_document().expect("saved workspace");
+    let btc_cfg = extract_tab_config(&saved, 0);
+    let eth_cfg = extract_tab_config(&saved, 1);
+    assert_eq!(btc_cfg.display_mode, OrderBookDisplayMode::BidsOnly);
+    assert_eq!(btc_cfg.price_multiplier, 100);
+    assert_eq!(btc_cfg.window_size, 50);
+    assert_eq!(eth_cfg.display_mode, OrderBookDisplayMode::AsksOnly);
+    assert_eq!(eth_cfg.price_multiplier, 1);
+    assert_eq!(eth_cfg.window_size, 25);
+
+    {
+        let (window, reactive) = harness
+            .headless
+            .window_and_reactive_mut(harness.win)
+            .expect("window");
+        assert!(harness.manager.stage_mut().activate_tab(
+            &harness.primary_pane,
+            &btc_tab_id,
+            window,
+            reactive,
+            &harness.host,
+        ));
+    }
+    harness.pump_frames(3, 16.6);
+    assert!(find_node_by_a11y(harness.window(), accesskit::Role::List, "Asks").is_none());
+    assert!(find_node_by_a11y(harness.window(), accesskit::Role::List, "Bids").is_some());
+
+    let before_asia = harness.readback();
+    harness.set_market_scheme(MarketColorScheme::Asia);
+    let after_asia = harness.readback();
+    assert_region_changed(&before_asia, &after_asia, tb_rect, 0.005);
+    harness.set_market_scheme(MarketColorScheme::International);
+    assert_no_visible_text_overlap(harness.window());
+}
+
+#[test]
+fn range_mirror_hover_stability_under_live_deltas_scroll_rank_and_floating_card() {
+    let card_sz = LogicalSize::new(px(HOVER_CARD_WIDTH_PX), px(HOVER_CARD_HEIGHT_PX));
+    let vp = LogicalSize::new(px(1280.0), px(800.0));
+    let row_r = LogicalRect::new(px(500.0), px(300.0), px(320.0), px(26.0));
+    let left_o = compute_card_origin(
+        LogicalRect::new(px(500.0), px(40.0), px(320.0), px(700.0)),
+        row_r,
+        vp,
+        card_sz,
+    );
+    assert!(left_o.x.value() + HOVER_CARD_WIDTH_PX <= 500.0);
+    let right_o = compute_card_origin(
+        LogicalRect::new(px(10.0), px(40.0), px(320.0), px(700.0)),
+        LogicalRect::new(px(10.0), px(300.0), px(320.0), px(26.0)),
+        vp,
+        card_sz,
+    );
+    assert!(right_o.x.value() >= 330.0);
+    let inside_o = compute_card_origin(
+        LogicalRect::new(px(0.0), px(0.0), px(1280.0), px(800.0)),
+        LogicalRect::new(px(0.0), px(300.0), px(1280.0), px(26.0)),
+        vp,
+        card_sz,
+    );
+    assert!(inside_o.y.value() + HOVER_CARD_HEIGHT_PX <= 300.0);
+
+    let route = spot_route();
+    let (btc_key, btc_info) = spot_listing(&route, "BTC", "USDT", "BTCUSDT", "1", "1");
+    let btc_sel = InstrumentSelection::new(btc_key.clone());
+
+    let ws_producer: Arc<Mutex<Option<StreamProducer<OrderBookUpdate>>>> =
+        Arc::new(Mutex::new(None));
+    let hub = Arc::new(MockOrderBookHub::new());
+    hub.set_catalog(vec![spot_scope(&route)], vec![btc_info]);
+    {
+        let ws = Arc::clone(&ws_producer);
+        hub.set_on_subscribe_order_book(move |_listing, _depth| {
+            let (prod, stream) = data_stream_channel(128);
+            *ws.lock().unwrap() = Some(prod);
+            Ok(stream)
+        });
+    }
+    {
+        let key = btc_key.clone();
+        hub.set_on_order_book(move |_listing, _depth| {
+            let mut asks = Vec::with_capacity(20);
+            let mut bids = Vec::with_capacity(20);
+            for i in 0..20 {
+                asks.push(OrderBookLevel {
+                    price: Decimal::from(1001 + i),
+                    quantity: Decimal::from(2),
+                });
+                bids.push(OrderBookLevel {
+                    price: Decimal::from(1000 - i),
+                    quantity: Decimal::from(1),
+                });
+            }
+            Ok(OrderBookSnapshot {
+                listing: key.clone(),
+                sequence: 100,
+                timestamp: ts(1_700_000_000_000),
+                asks,
+                bids,
+            })
+        });
+    }
+
+    let mut registry = WidgetRegistry::new();
+    registry
+        .register_tabbed::<OrderBookWidget>()
+        .expect("register");
+    let left_pane = PaneId::generate();
+    let right_pane = PaneId::generate();
+    let ws_id = WorkspaceId::generate();
+    let doc = WorkspacesDocument {
+        schema_version: WORKSPACES_SCHEMA_VERSION,
+        active: Some(ws_id.clone()),
+        entries: vec![WorkspaceEntry {
+            id: ws_id,
+            name: SmolStr::new_static("HoverTest"),
+            layout: WorkspaceLayout::Split {
+                orientation: SplitOrientation::Horizontal,
+                ratio: widget::persistence::SplitRatio::clamped(0.65),
+                head: Box::new(WorkspaceLayout::Pane {
+                    pane: PaneSpec {
+                        id: left_pane,
+                        content: PaneContentSpec::Empty,
+                        follow_group: None,
+                    },
+                }),
+                tail: Box::new(WorkspaceLayout::Pane {
+                    pane: PaneSpec {
+                        id: right_pane.clone(),
+                        content: PaneContentSpec::TabbedWidget {
+                            widget_id: SmolStr::new(OrderBookWidget::DESCRIPTOR.id.as_str()),
+                            tabs: vec![tab_spec(Some(btc_sel), &OrderBookTabConfig::default())],
+                            active_tab: 0,
+                        },
+                        follow_group: None,
+                    },
+                }),
+            },
+        }],
+        widget_defaults: Default::default(),
+    };
+
+    let hub_setup = Arc::clone(&hub);
+    let mut harness = WidgetTestHarness::for_workspace(
+        registry,
+        doc,
+        LogicalSize::new(px(1200.0), px(780.0)),
+        HeadlessBackend::WgpuAuto,
+        move |_rt, services, _host| register_hub(services, &hub_setup),
+    );
+    harness.primary_pane = right_pane;
+    harness.pump_until(Duration::from_secs(3), |h| {
+        h.visible_texts().iter().any(|t| t.contains("1001"))
+    });
+    harness.pump_until_idle(60);
+
+    let bids_list =
+        find_node_by_a11y(harness.window(), accesskit::Role::List, "Bids").expect("bids");
+    let asks_list =
+        find_node_by_a11y(harness.window(), accesskit::Role::List, "Asks").expect("asks");
+    let row_h = harness
+        .host
+        .current_theme(harness.headless.reactive_mut())
+        .density
+        .row_height
+        .value();
+
+    let hover_x = bids_list.x + bids_list.width * 0.5;
+    let hover_y_rank4 = bids_list.y + 4.5 * row_h;
+    harness.hover(hover_x, hover_y_rank4);
+    harness.pump_frames(2, 16.6);
+
+    let view = order_book_view(&harness);
+    let active = view.active_hover().expect("active hover on bid rank 4");
+    assert_eq!(active.side, BookSide::Bid);
+    assert_eq!(active.rank, 4);
+
+    let (ask_veil, ask_edge, ask_line) = view.hover_nodes(BookSide::Ask);
+    let (bid_veil, bid_edge, bid_line) = view.hover_nodes(BookSide::Bid);
+    let card_root = view.hover_card_node();
+
+    let bid_veil_m = harness.window().node_motion(bid_veil);
+    let ask_veil_m = harness.window().node_motion(ask_veil);
+    assert_eq!(bid_veil_m.opacity, Some(1.0));
+    assert_eq!(ask_veil_m.opacity, Some(1.0));
+    assert!((bid_veil_m.rect_override().unwrap()[3] - 5.0 * row_h).abs() <= 0.5);
+    assert!((ask_veil_m.rect_override().unwrap()[3] - 5.0 * row_h).abs() <= 0.5);
+
+    let bid_line_r = harness
+        .window()
+        .node_motion(bid_line)
+        .rect_override()
+        .unwrap();
+    let ask_line_r = harness
+        .window()
+        .node_motion(ask_line)
+        .rect_override()
+        .unwrap();
+    assert!((bid_line_r[1] - (bids_list.y + 5.0 * row_h - 1.0)).abs() <= 1.0);
+    assert!((ask_line_r[1] - (asks_list.y + asks_list.height - 5.0 * row_h)).abs() <= 1.0);
+    assert!(
+        harness
+            .window()
+            .node_motion(bid_edge)
+            .opacity
+            .unwrap_or(0.0)
+            > 0.9
+    );
+    assert!(
+        harness
+            .window()
+            .node_motion(ask_edge)
+            .opacity
+            .unwrap_or(0.0)
+            > 0.6
+    );
+
+    assert!(harness.window().visual_style(card_root).unwrap().opacity > 0.99);
+    assert!(harness.window().is_pointer_transparent(card_root));
+    let card_tx = harness.window().node_motion(card_root).translate.x;
+    assert!(
+        card_tx + HOVER_CARD_WIDTH_PX <= bids_list.x,
+        "hover summary card must dock cleanly to left outside right-hand pane: tx={card_tx} pane_x={}",
+        bids_list.x
+    );
+    assert_contains_text(harness.window(), "998");
+    assert_contains_text(harness.window(), "4990.00");
+
+    let nodes_before = harness.dom_nodes().len();
+    for seq in 101u64..=112u64 {
+        {
+            let guard = ws_producer.lock().unwrap();
+            let prod = guard.as_ref().expect("ws producer");
+            let _ = prod.try_push(OrderBookUpdate {
+                listing: btc_key.clone(),
+                is_snapshot: false,
+                first_sequence: seq,
+                last_sequence: seq,
+                previous_sequence: Some(seq - 1),
+                timestamp: ts(1_700_000_001_000 + seq as i64 * 16),
+                asks: vec![OrderBookLevel {
+                    price: Decimal::from(1001),
+                    quantity: Decimal::from(2 + (seq % 5)),
+                }],
+                bids: vec![OrderBookLevel {
+                    price: Decimal::from(1000),
+                    quantity: Decimal::from(1 + (seq - 100)),
+                }],
+            });
+        }
+        harness.pump_frame(16.6);
+        assert_eq!(harness.dom_nodes().len(), nodes_before);
+        let cur = order_book_view(&harness)
+            .active_hover()
+            .expect("hover must NEVER drop during live deltas");
+        assert_eq!(cur.side, BookSide::Bid);
+        assert_eq!(cur.rank, 4);
+        assert_eq!(harness.window().node_motion(bid_veil).opacity, Some(1.0));
+        assert_eq!(harness.window().node_motion(ask_veil).opacity, Some(1.0));
+        assert!(harness.window().visual_style(card_root).unwrap().opacity > 0.99);
+    }
+    harness.pump_until(Duration::from_secs(2), |h| {
+        h.visible_texts().iter().any(|t| t == "16990.00")
+    });
+    assert_contains_text(harness.window(), "16990.00");
+
+    {
+        let guard = ws_producer.lock().unwrap();
+        let prod = guard.as_ref().expect("ws producer");
+        let mut ask_removals = Vec::new();
+        for i in 3..20 {
+            ask_removals.push(OrderBookLevel {
+                price: Decimal::from(1001 + i),
+                quantity: Decimal::ZERO,
+            });
+        }
+        let _ = prod.try_push(OrderBookUpdate {
+            listing: btc_key.clone(),
+            is_snapshot: false,
+            first_sequence: 113,
+            last_sequence: 113,
+            previous_sequence: Some(112),
+            timestamp: ts(1_700_000_005_000),
+            asks: ask_removals,
+            bids: vec![],
+        });
+    }
+    harness.pump_frames(3, 16.6);
+    let ask_veil_clamped = harness
+        .window()
+        .node_motion(ask_veil)
+        .rect_override()
+        .unwrap();
+    let bid_veil_full = harness
+        .window()
+        .node_motion(bid_veil)
+        .rect_override()
+        .unwrap();
+    assert!((bid_veil_full[3] - 5.0 * row_h).abs() <= 0.5);
+    assert!(
+        (ask_veil_clamped[3] - 3.0 * row_h).abs() <= 0.5,
+        "opposite side mirror must clamp to available 3 ask levels, got height {}",
+        ask_veil_clamped[3]
+    );
+
+    {
+        let guard = ws_producer.lock().unwrap();
+        let prod = guard.as_ref().expect("ws producer");
+        let mut restore_asks = Vec::new();
+        for i in 3..25 {
+            restore_asks.push(OrderBookLevel {
+                price: Decimal::from(1001 + i),
+                quantity: Decimal::from(2),
+            });
+        }
+        let mut extra_bids = Vec::new();
+        for i in 20..25 {
+            extra_bids.push(OrderBookLevel {
+                price: Decimal::from(1000 - i),
+                quantity: Decimal::from(1),
+            });
+        }
+        let _ = prod.try_push(OrderBookUpdate {
+            listing: btc_key,
+            is_snapshot: false,
+            first_sequence: 114,
+            last_sequence: 114,
+            previous_sequence: Some(113),
+            timestamp: ts(1_700_000_006_000),
+            asks: restore_asks,
+            bids: extra_bids,
+        });
+    }
+    harness.pump_frames(3, 16.6);
+
+    harness.wheel_px(
+        hover_x,
+        bids_list.y + 20.0,
+        0.0,
+        row_h * 3.0,
+        Modifiers::empty(),
+    );
+    harness.pump_frames(2, 16.6);
+    harness.hover(hover_x, bids_list.y + 2.5 * row_h);
+    harness.pump_frames(2, 16.6);
+    let scrolled_hover = order_book_view(&harness)
+        .active_hover()
+        .expect("scrolled hover");
+    assert_eq!(scrolled_hover.side, BookSide::Bid);
+    assert_eq!(scrolled_hover.visible_slot, 2);
+    assert!(
+        scrolled_hover.rank > 2,
+        "scrolled hover must match true book rank, got {:?}",
+        scrolled_hover
+    );
+    let expected_ask_mirror_h = ((scrolled_hover.rank + 1) as f32 * row_h).min(asks_list.height);
+    let actual_ask_mirror_h = harness
+        .window()
+        .node_motion(ask_veil)
+        .rect_override()
+        .unwrap()[3];
+    assert!(
+        (actual_ask_mirror_h - expected_ask_mirror_h).abs() <= row_h + 1.0,
+        "mirror ask hover must track true scrolled rank"
+    );
+
+    harness.hover(10.0, 10.0);
+    harness.pump_frames(2, 16.6);
+    assert!(order_book_view(&harness).active_hover().is_none());
+    assert_eq!(harness.window().node_motion(bid_veil).opacity, Some(0.0));
+    assert_eq!(harness.window().node_motion(ask_veil).opacity, Some(0.0));
+    assert!(harness.window().visual_style(card_root).unwrap().opacity < 0.01);
+    assert_no_visible_text_overlap(harness.window());
 }
 
 #[test]
@@ -820,7 +2032,7 @@ fn price_multiplier_and_window_select_ui_grouping_and_config_persistence() {
         .spy
         .last_saved_document()
         .expect("invalid config on load should mark config_dirty");
-    let normalized_cfg = extract_first_tab_config(&normalized_doc);
+    let normalized_cfg = extract_tab_config(&normalized_doc, 0);
     assert_eq!(normalized_cfg.price_multiplier, 1);
     assert_eq!(normalized_cfg.window_size, 25);
 
@@ -852,7 +2064,7 @@ fn price_multiplier_and_window_select_ui_grouping_and_config_persistence() {
         .spy
         .last_saved_document()
         .expect("saved doc after multiplier select");
-    let cfg_after_mult = extract_first_tab_config(&saved_after_mult);
+    let cfg_after_mult = extract_tab_config(&saved_after_mult, 0);
     assert_eq!(cfg_after_mult.price_multiplier, 100);
 
     harness.click_a11y(accesskit::Role::ComboBox, "Order book visible rows");
@@ -864,7 +2076,7 @@ fn price_multiplier_and_window_select_ui_grouping_and_config_persistence() {
         .spy
         .last_saved_document()
         .expect("saved doc after window select");
-    let cfg_after_window = extract_first_tab_config(&saved_after_window);
+    let cfg_after_window = extract_tab_config(&saved_after_window, 0);
     assert_eq!(cfg_after_window.price_multiplier, 100);
     assert_eq!(cfg_after_window.window_size, 50);
 
@@ -943,7 +2155,7 @@ fn shallow_depth_route_adapts_window_options_and_persists() {
         .spy
         .last_saved_document()
         .expect("shallow depth should normalize window_size and mark config_dirty");
-    assert_eq!(extract_first_tab_config(&normalized_doc).window_size, 20);
+    assert_eq!(extract_tab_config(&normalized_doc, 0).window_size, 20);
     assert_contains_text(harness.window(), "20 rows");
 
     harness.click_a11y(accesskit::Role::ComboBox, "Order book visible rows");
@@ -962,7 +2174,7 @@ fn shallow_depth_route_adapts_window_options_and_persists() {
         .spy
         .last_saved_document()
         .expect("saved shallow window");
-    assert_eq!(extract_first_tab_config(&saved).window_size, 5);
+    assert_eq!(extract_tab_config(&saved, 0).window_size, 5);
     assert_contains_text(harness.window(), "200.5");
     assert_not_contains_text(harness.window(), "200.6");
     assert_no_visible_text_overlap(harness.window());
@@ -1355,4 +2567,454 @@ fn error_retry_empty_waiting_and_unloaded_market_recovery() {
     harness.set_market_scheme(MarketColorScheme::International);
     assert_no_visible_text_overlap(harness.window());
     harness.pump_until_idle(60);
+}
+
+#[test]
+fn fractional_dpi_depth_bars_and_hover_align_with_text_rows_across_all_ranks() {
+    let route = spot_route();
+    let (btc_key, btc_info) = spot_listing(&route, "BTC", "USDT", "BTCUSDT", "1", "0.01");
+    let btc_sel = InstrumentSelection::new(btc_key.clone());
+
+    let hub = Arc::new(MockOrderBookHub::new());
+    hub.set_catalog(vec![spot_scope(&route)], vec![btc_info]);
+    let ws_hold: Arc<Mutex<Vec<StreamProducer<OrderBookUpdate>>>> =
+        Arc::new(Mutex::new(Vec::new()));
+    {
+        let hold = Arc::clone(&ws_hold);
+        hub.set_on_subscribe_order_book(move |_listing, _depth| {
+            let (prod, stream) = data_stream_channel(64);
+            hold.lock().unwrap().push(prod);
+            Ok(stream)
+        });
+    }
+    {
+        let bk = btc_key.clone();
+        hub.set_on_order_book(move |_listing, _depth| {
+            let mut asks = Vec::new();
+            let mut bids = Vec::new();
+            for i in 0..30 {
+                asks.push(OrderBookLevel {
+                    price: Decimal::from(47566 + i),
+                    quantity: Decimal::from(10 + i * 3),
+                });
+                bids.push(OrderBookLevel {
+                    price: Decimal::from(47565 - i),
+                    quantity: Decimal::from(12 + i * 2),
+                });
+            }
+            Ok(OrderBookSnapshot {
+                listing: bk.clone(),
+                sequence: 1,
+                timestamp: ts(1_700_000_000_000),
+                asks,
+                bids,
+            })
+        });
+    }
+
+    let hub_setup = Arc::clone(&hub);
+    let mut harness = WidgetTestHarness::for_tabbed_widget::<OrderBookWidget>(
+        vec![tab_spec(Some(btc_sel), &OrderBookTabConfig::default())],
+        0,
+        move |_rt, services, _host| register_hub(services, &hub_setup),
+    );
+    harness.pump_until(Duration::from_secs(3), |h| {
+        h.visible_texts().iter().any(|t| t == "47566")
+    });
+
+    for (dpr, density) in [
+        (1.25f32, Density::Compact),
+        (1.50f32, Density::Compact),
+        (1.75f32, Density::Compact),
+        (1.25f32, Density::Balanced),
+        (1.25f32, Density::Comfortable),
+        (2.00f32, Density::Compact),
+        (1.00f32, Density::Compact),
+    ] {
+        harness.set_density(density);
+        harness.headless.resize_window(
+            harness.win,
+            LogicalSize::new(px(900.0), px(1360.0)),
+            ScaleFactor::new(dpr),
+        );
+        harness.pump_frames(4, 16.6);
+        harness.pump_until_idle(60);
+
+        let asks_list =
+            find_node_by_a11y(harness.window(), accesskit::Role::List, "Asks").expect("asks list");
+        let bids_list =
+            find_node_by_a11y(harness.window(), accesskit::Role::List, "Bids").expect("bids list");
+        let (ask_veil, ask_edge, ask_line) = order_book_view(&harness).hover_nodes(BookSide::Ask);
+        let (bid_veil, bid_edge, bid_line) = order_book_view(&harness).hover_nodes(BookSide::Bid);
+
+        let mut ask_count = 0usize;
+        let mut bid_count = 0usize;
+        for slot in 0..25 {
+            if let (Some(row_node), Some(bar_node)) = (
+                order_book_view(&harness).side_row_node(BookSide::Ask, slot),
+                order_book_view(&harness).side_bar_node(BookSide::Ask, slot),
+            ) && harness.window().visual_style(row_node).unwrap().opacity > 0.5
+            {
+                ask_count = slot + 1;
+                let row_r = harness.window().node_screen_rect(row_node);
+                let bar_r = harness
+                    .window()
+                    .node_motion(bar_node)
+                    .rect_override()
+                    .expect("ask bar rect");
+                let row_cy = row_r.origin.y.value() + row_r.size.height.value() * 0.5;
+                let bar_cy = bar_r[1] + bar_r[3] * 0.5;
+                assert!(
+                    (bar_cy - row_cy).abs() <= 0.1,
+                    "dpr={dpr} density={density:?} ask slot={slot} vertical drift: bar_cy={bar_cy} row_cy={row_cy} bar_r={bar_r:?} row_r={row_r:?}"
+                );
+                assert!(
+                    row_r.origin.y.value() >= asks_list.y - 0.1,
+                    "dpr={dpr} density={density:?} ask slot={slot} clipped above slot: row_top={} slot_top={}",
+                    row_r.origin.y.value(),
+                    asks_list.y
+                );
+            }
+            if let (Some(row_node), Some(bar_node)) = (
+                order_book_view(&harness).side_row_node(BookSide::Bid, slot),
+                order_book_view(&harness).side_bar_node(BookSide::Bid, slot),
+            ) && harness.window().visual_style(row_node).unwrap().opacity > 0.5
+            {
+                bid_count = slot + 1;
+                let row_r = harness.window().node_screen_rect(row_node);
+                let bar_r = harness
+                    .window()
+                    .node_motion(bar_node)
+                    .rect_override()
+                    .expect("bid bar rect");
+                let row_cy = row_r.origin.y.value() + row_r.size.height.value() * 0.5;
+                let bar_cy = bar_r[1] + bar_r[3] * 0.5;
+                assert!(
+                    (bar_cy - row_cy).abs() <= 0.1,
+                    "dpr={dpr} density={density:?} bid slot={slot} vertical drift: bar_cy={bar_cy} row_cy={row_cy} bar_r={bar_r:?} row_r={row_r:?}"
+                );
+                assert!(
+                    row_r.origin.y.value() + row_r.size.height.value()
+                        <= bids_list.y + bids_list.height + 0.1,
+                    "dpr={dpr} density={density:?} bid slot={slot} clipped below slot"
+                );
+            }
+        }
+        assert!(
+            ask_count >= 15 && bid_count >= 15,
+            "dpr={dpr} density={density:?} expected deep visible ladder, got asks={ask_count} bids={bid_count}"
+        );
+
+        let target_slot = ask_count.min(bid_count) - 1;
+        let bid_row_0 = harness.window().node_screen_rect(
+            order_book_view(&harness)
+                .side_row_node(BookSide::Bid, 0)
+                .unwrap(),
+        );
+        let bid_row_last = harness.window().node_screen_rect(
+            order_book_view(&harness)
+                .side_row_node(BookSide::Bid, target_slot)
+                .unwrap(),
+        );
+        let ask_row_0 = harness.window().node_screen_rect(
+            order_book_view(&harness)
+                .side_row_node(BookSide::Ask, 0)
+                .unwrap(),
+        );
+        let ask_row_last = harness.window().node_screen_rect(
+            order_book_view(&harness)
+                .side_row_node(BookSide::Ask, target_slot)
+                .unwrap(),
+        );
+
+        let hover_x = bids_list.x + bids_list.width * 0.5;
+        let hover_y = bid_row_last.origin.y.value() + bid_row_last.size.height.value() * 0.5;
+        harness.hover(hover_x, hover_y);
+        harness.pump_frames(2, 16.6);
+
+        let active = order_book_view(&harness)
+            .active_hover()
+            .expect("active hover on last visible bid row");
+        assert_eq!(active.side, BookSide::Bid);
+        assert_eq!(
+            active.rank, target_slot,
+            "dpr={dpr} density={density:?} hover hit-test rank mismatch"
+        );
+
+        let bid_edge_r = harness
+            .window()
+            .node_motion(bid_edge)
+            .rect_override()
+            .expect("bid edge rect");
+        let ask_edge_r = harness
+            .window()
+            .node_motion(ask_edge)
+            .rect_override()
+            .expect("ask edge rect");
+        let bid_veil_r = harness
+            .window()
+            .node_motion(bid_veil)
+            .rect_override()
+            .expect("bid veil rect");
+        let ask_veil_r = harness
+            .window()
+            .node_motion(ask_veil)
+            .rect_override()
+            .expect("ask veil rect");
+        let bid_line_r = harness
+            .window()
+            .node_motion(bid_line)
+            .rect_override()
+            .expect("bid line rect");
+        let ask_line_r = harness
+            .window()
+            .node_motion(ask_line)
+            .rect_override()
+            .expect("ask line rect");
+
+        assert!(
+            (bid_edge_r[1] - bid_row_last.origin.y.value()).abs() <= 0.1
+                && (bid_edge_r[3] - bid_row_last.size.height.value()).abs() <= 0.1,
+            "dpr={dpr} density={density:?} bid edge hover misaligned: edge={bid_edge_r:?} row={bid_row_last:?}"
+        );
+        assert!(
+            (ask_edge_r[1] - ask_row_last.origin.y.value()).abs() <= 0.1
+                && (ask_edge_r[3] - ask_row_last.size.height.value()).abs() <= 0.1,
+            "dpr={dpr} density={density:?} ask mirror edge hover misaligned: edge={ask_edge_r:?} row={ask_row_last:?}"
+        );
+        let expected_bid_range_h = bid_row_last.origin.y.value() + bid_row_last.size.height.value()
+            - bid_row_0.origin.y.value();
+        let expected_ask_range_h = ask_row_0.origin.y.value() + ask_row_0.size.height.value()
+            - ask_row_last.origin.y.value();
+        assert!(
+            (bid_veil_r[1] - bid_row_0.origin.y.value()).abs() <= 0.1
+                && (bid_veil_r[3] - expected_bid_range_h).abs() <= 0.1,
+            "dpr={dpr} density={density:?} bid veil misaligned"
+        );
+        assert!(
+            (ask_veil_r[1] - ask_row_last.origin.y.value()).abs() <= 0.1
+                && (ask_veil_r[3] - expected_ask_range_h).abs() <= 0.1,
+            "dpr={dpr} density={density:?} ask mirror veil misaligned"
+        );
+        assert!(
+            (bid_line_r[1] + bid_line_r[3]
+                - (bid_row_last.origin.y.value() + bid_row_last.size.height.value()))
+            .abs()
+                <= 0.1
+        );
+        assert!((ask_line_r[1] - ask_row_last.origin.y.value()).abs() <= 0.1);
+    }
+}
+
+#[test]
+fn pane_resize_maximize_and_mode_switches_keep_asks_bids_and_mid_bar_symmetric() {
+    let route = spot_route();
+    let (btc_key, btc_info) = spot_listing(&route, "BTC", "USDT", "BTCUSDT", "0.1", "0.01");
+    let btc_sel = InstrumentSelection::new(btc_key.clone());
+
+    let hub = Arc::new(MockOrderBookHub::new());
+    hub.set_catalog(vec![spot_scope(&route)], vec![btc_info]);
+    let ws_hold: Arc<Mutex<Vec<StreamProducer<OrderBookUpdate>>>> =
+        Arc::new(Mutex::new(Vec::new()));
+    {
+        let hold = Arc::clone(&ws_hold);
+        hub.set_on_subscribe_order_book(move |_listing, _depth| {
+            let (prod, stream) = data_stream_channel(64);
+            hold.lock().unwrap().push(prod);
+            Ok(stream)
+        });
+    }
+    {
+        let bk = btc_key.clone();
+        hub.set_on_order_book(move |_listing, _depth| {
+            let mut asks = Vec::new();
+            let mut bids = Vec::new();
+            for i in 0..50 {
+                asks.push(OrderBookLevel {
+                    price: dec("47613.6") + Decimal::from(i) * dec("0.1"),
+                    quantity: Decimal::from(5 + i * 2),
+                });
+                bids.push(OrderBookLevel {
+                    price: dec("47613.5") - Decimal::from(i) * dec("0.1"),
+                    quantity: Decimal::from(6 + i * 2),
+                });
+            }
+            Ok(OrderBookSnapshot {
+                listing: bk.clone(),
+                sequence: 1,
+                timestamp: ts(1_700_000_000_000),
+                asks,
+                bids,
+            })
+        });
+    }
+
+    let mut registry = WidgetRegistry::new();
+    registry
+        .register_tabbed::<OrderBookWidget>()
+        .expect("register");
+    let left_pane = PaneId::generate();
+    let right_pane = PaneId::generate();
+    let ws_id = WorkspaceId::generate();
+    let doc = WorkspacesDocument {
+        schema_version: WORKSPACES_SCHEMA_VERSION,
+        active: Some(ws_id.clone()),
+        entries: vec![WorkspaceEntry {
+            id: ws_id,
+            name: SmolStr::new_static("ResizeSymmetry"),
+            layout: WorkspaceLayout::Split {
+                orientation: SplitOrientation::Vertical,
+                ratio: widget::persistence::SplitRatio::clamped(0.55),
+                head: Box::new(WorkspaceLayout::Pane {
+                    pane: PaneSpec {
+                        id: left_pane,
+                        content: PaneContentSpec::Empty,
+                        follow_group: None,
+                    },
+                }),
+                tail: Box::new(WorkspaceLayout::Pane {
+                    pane: PaneSpec {
+                        id: right_pane.clone(),
+                        content: PaneContentSpec::TabbedWidget {
+                            widget_id: SmolStr::new(OrderBookWidget::DESCRIPTOR.id.as_str()),
+                            tabs: vec![tab_spec(
+                                Some(btc_sel),
+                                &OrderBookTabConfig {
+                                    price_multiplier: 1,
+                                    window_size: 50,
+                                    display_mode: OrderBookDisplayMode::Both,
+                                },
+                            )],
+                            active_tab: 0,
+                        },
+                        follow_group: None,
+                    },
+                }),
+            },
+        }],
+        widget_defaults: Default::default(),
+    };
+
+    let hub_setup = Arc::clone(&hub);
+    let mut harness = WidgetTestHarness::for_workspace(
+        registry,
+        doc,
+        LogicalSize::new(px(900.0), px(720.0)),
+        HeadlessBackend::WgpuAuto,
+        move |_rt, services, _host| register_hub(services, &hub_setup),
+    );
+    harness.primary_pane = right_pane.clone();
+    harness.headless.resize_window(
+        harness.win,
+        LogicalSize::new(px(900.0), px(720.0)),
+        ScaleFactor::new(1.25),
+    );
+    harness.pump_until(Duration::from_secs(3), |h| {
+        h.visible_texts().iter().any(|t| t == "47613.6")
+    });
+    harness.pump_until_idle(60);
+
+    let assert_symmetric = |h: &WidgetTestHarness, stage: &str| {
+        let asks_list =
+            find_node_by_a11y(h.window(), accesskit::Role::List, "Asks").expect("asks list");
+        let bids_list =
+            find_node_by_a11y(h.window(), accesskit::Role::List, "Bids").expect("bids list");
+        let mid_rect = h
+            .window()
+            .node_screen_rect(order_book_view(h).mid_bar_node());
+        assert!(
+            (asks_list.height - bids_list.height).abs() <= 1.0,
+            "{stage}: asks/bids heights must stay symmetric: asks={} bids={}",
+            asks_list.height,
+            bids_list.height
+        );
+        let span_mid_y = (asks_list.y + (bids_list.y + bids_list.height)) * 0.5;
+        let mid_bar_cy = mid_rect.origin.y.value() + mid_rect.size.height.value() * 0.5;
+        assert!(
+            (mid_bar_cy - span_mid_y).abs() <= 1.0,
+            "{stage}: mid_bar must stay centered between asks and bids: mid_cy={mid_bar_cy} expected={span_mid_y}"
+        );
+        for side in [BookSide::Ask, BookSide::Bid] {
+            for slot in 0..50 {
+                if let (Some(row_node), Some(bar_node)) = (
+                    order_book_view(h).side_row_node(side, slot),
+                    order_book_view(h).side_bar_node(side, slot),
+                ) && h.window().visual_style(row_node).unwrap().opacity > 0.5
+                {
+                    let row_r = h.window().node_screen_rect(row_node);
+                    let bar_r = h
+                        .window()
+                        .node_motion(bar_node)
+                        .rect_override()
+                        .expect("bar rect");
+                    let row_cy = row_r.origin.y.value() + row_r.size.height.value() * 0.5;
+                    let bar_cy = bar_r[1] + bar_r[3] * 0.5;
+                    assert!(
+                        (bar_cy - row_cy).abs() <= 0.1,
+                        "{stage}: {side:?} slot {slot} bar drifted after resize: bar_cy={bar_cy} row_cy={row_cy}"
+                    );
+                }
+            }
+        }
+    };
+
+    assert_symmetric(&harness, "initial split pane");
+
+    harness.click_a11y(accesskit::Role::RadioButton, "Asks only");
+    harness.pump_frames(4, 16.6);
+    harness.headless.resize_window(
+        harness.win,
+        LogicalSize::new(px(1280.0), px(1200.0)),
+        ScaleFactor::new(1.25),
+    );
+    harness.pump_frames(4, 16.6);
+    harness.click_a11y(accesskit::Role::RadioButton, "Order book");
+    harness.pump_frames(4, 16.6);
+    harness.pump_until_idle(60);
+    assert_symmetric(&harness, "after AsksOnly pool growth -> Both");
+
+    {
+        let (window, reactive) = harness
+            .headless
+            .window_and_reactive_mut(harness.win)
+            .expect("win");
+        harness
+            .manager
+            .stage_mut()
+            .toggle_maximize(&right_pane, window, reactive, &harness.host);
+    }
+    harness.pump_frames(6, 16.6);
+    harness.pump_until_idle(60);
+    assert_symmetric(&harness, "after pane maximize");
+
+    for (w, h) in [
+        (520.0f32, 431.0f32),
+        (760.0, 619.0),
+        (1140.0, 987.0),
+        (1280.0, 1260.0),
+        (480.0, 513.0),
+    ] {
+        harness.headless.resize_window(
+            harness.win,
+            LogicalSize::new(px(w), px(h)),
+            ScaleFactor::new(1.25),
+        );
+        harness.pump_frames(4, 16.6);
+        harness.pump_until_idle(60);
+        assert_symmetric(&harness, &format!("after resize {w}x{h}"));
+    }
+
+    {
+        let (window, reactive) = harness
+            .headless
+            .window_and_reactive_mut(harness.win)
+            .expect("win");
+        harness
+            .manager
+            .stage_mut()
+            .toggle_maximize(&right_pane, window, reactive, &harness.host);
+    }
+    harness.pump_frames(6, 16.6);
+    harness.pump_until_idle(60);
+    assert_symmetric(&harness, "after pane restore");
 }

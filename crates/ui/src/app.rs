@@ -635,6 +635,36 @@ impl Window {
         );
         self.pacer.request_redraw();
     }
+    pub fn set_text_paint_only(&mut self, node: NodeId, text: impl Into<SmolStr>) -> bool {
+        self.set_text_paint_only_inner(node, text.into())
+    }
+    fn set_text_paint_only_inner(&mut self, node: NodeId, text: SmolStr) -> bool {
+        let changed = self.texts.set_plain(node, text);
+        if changed {
+            self.tree
+                .mark_dirty(node, DirtyFlags::PAINT | DirtyFlags::A11Y);
+            self.pacer.request_redraw();
+        }
+        changed
+    }
+    pub fn set_text_content_paint_only(&mut self, node: NodeId, mut content: TextContent) -> bool {
+        if let Some(prev) = self.texts.get(node) {
+            if prev.text == content.text
+                && prev.spans == content.spans
+                && prev.style_override == content.style_override
+            {
+                return false;
+            }
+            content.version = prev.version.wrapping_add(1);
+        } else {
+            content.version = 1;
+        }
+        self.texts.set(node, content);
+        self.tree
+            .mark_dirty(node, DirtyFlags::PAINT | DirtyFlags::A11Y);
+        self.pacer.request_redraw();
+        true
+    }
     pub(crate) fn update_text_spans_paint_only(&mut self, node: NodeId, spans: Vec<TextSpan>) {
         if let Some(content) = self.texts.get_mut(node) {
             if content.spans == spans {
@@ -896,9 +926,9 @@ impl Window {
         delay_s: f64,
     ) -> AnimationHandle {
         self.pacer.request_redraw();
-        let handle =
-            self.timeline
-                .start_color(node, property, from, to, duration_s, easing, repeat, delay_s);
+        let handle = self.timeline.start_color(
+            node, property, from, to, duration_s, easing, repeat, delay_s,
+        );
         if node.is_some() {
             self.motion_dirty = true;
         }

@@ -317,6 +317,10 @@ impl<W: InstrumentTabWidget> TabbedInstrumentHost<W> {
         }
     }
 
+    pub const fn view(&self) -> &W {
+        &self.view
+    }
+
     pub fn active_tab_id(&self) -> Option<TabId> {
         self.tabs.get(self.active_tab).map(|t| t.id.clone())
     }

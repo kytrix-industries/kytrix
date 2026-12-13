@@ -39,7 +39,7 @@ impl DepthRow {
         let row = ctx.mount_surface(
             parent,
             SurfaceRole::FlatRow,
-            row_bar(row_h, px(8.0), 0.0).relative().overflow_hidden(),
+            row_bar(row_h, px(8.0), 4.0).relative().overflow_hidden(),
         );
         attach_row_motion(ctx, row, Color::TRANSPARENT, false);
         let pct = clamp01(self.depth_ratio);
@@ -60,14 +60,26 @@ impl DepthRow {
         NumericText::raw(self.price.clone())
             .color(side_col)
             .align(TextAlign::Start)
-            .mount(ctx, row, ls().flex_grow(1.1));
+            .mount(
+                ctx,
+                row,
+                ls().flex_grow(1.1).flex_basis(px(0.0)).min_width(px(0.0)),
+            );
         NumericText::raw(self.size.clone())
             .color(ctx.theme.palette.text_primary)
             .dim_trailing_zeros(true)
-            .mount(ctx, row, ls().flex_grow(1.0));
+            .mount(
+                ctx,
+                row,
+                ls().flex_grow(1.0).flex_basis(px(0.0)).min_width(px(0.0)),
+            );
         NumericText::raw(self.total.clone())
             .color(ctx.theme.palette.text_muted)
-            .mount(ctx, row, ls().flex_grow(1.0));
+            .mount(
+                ctx,
+                row,
+                ls().flex_grow(1.0).flex_basis(px(0.0)).min_width(px(0.0)),
+            );
         if let Some(pos) = self.flash {
             ctx.trigger_tick_flash(row, pos);
         }

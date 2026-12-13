@@ -1,10 +1,12 @@
 pub mod book;
 pub mod config;
+pub mod flash;
+pub mod hover_card;
 pub mod sync;
+pub mod view;
 pub mod widget;
 
-pub use crate::{config::OrderBookTabConfig, widget::OrderBookWidget};
-
-pub mod view {
-    pub use crate::{OrderBookTabConfig as OrderBookConfig, OrderBookWidget};
-}
+pub use crate::{
+    config::{OrderBookDisplayMode, OrderBookTabConfig},
+    widget::OrderBookWidget,
+};

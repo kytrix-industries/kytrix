@@ -2,6 +2,8 @@ use std::{cell::Cell, sync::Arc};
 
 use smol_str::SmolStr;
 use ui::{
+    animation::PropertyKind,
+    color::Color,
     controls::{
         button::{SegmentedControl, SegmentedOption},
         feedback::{AlertBanner, AlertTone, Badge, BadgeTone, ProgressBar, RatioBar, Spinner},
@@ -12,8 +14,9 @@ use ui::{
     headless::{HeadlessApp, HeadlessBackend},
     kit::{context::UiContext, surface::CanvasRoot},
     math::{LogicalEdges, LogicalSize, ScaleFactor, px},
-    style::LayoutStyle,
-    theme::Theme,
+    style::{LayoutStyle, VisualStyle},
+    text::shaper::{TextAlign, TextContent, TextSpan, TextWrap},
+    theme::{TextRole, Theme},
 };
 
 #[test]
@@ -326,4 +329,127 @@ fn retained_controls_preserve_sibling_spinner_damage_rect_and_zero_batch_rebuild
     headless.step_window(win, 16.0).expect("tab0 resume");
     assert!(headless.window(win).unwrap().is_alive(spinner_node));
     assert!(headless.app().window_needs_work(win));
+}
+
+#[test]
+fn paint_only_text_skips_layout_and_consecutive_rect_motion_quads_batch() {
+    let mut headless = HeadlessApp::new(HeadlessBackend::WgpuAuto);
+    let win = headless
+        .create_window(
+            "paint-only-and-batch",
+            LogicalSize::new(px(480.0), px(320.0)),
+            ScaleFactor::ONE,
+        )
+        .expect("window");
+
+    let theme = Theme::dark();
+    let (plain_node, rich_node, unseeded_node, bars, after_text_bar) = {
+        let w = headless.window_mut(win).expect("win");
+        let mut ctx = UiContext::new(w, Arc::clone(&theme));
+        let root = CanvasRoot::mount(&mut ctx, LayoutStyle::default().column().fill());
+        let mut bars = Vec::with_capacity(20);
+        for i in 0..20 {
+            let b = ctx.mount_box(
+                root,
+                LayoutStyle::default()
+                    .absolute()
+                    .inset_xy(px(0.0), px(0.0))
+                    .size(px(1.0), px(1.0)),
+                VisualStyle::default()
+                    .with_background(ctx.theme.palette.market_up.with_opacity(0.2)),
+            );
+            ctx.window.set_motion_scalar(b, PropertyKind::RectX, 200.0);
+            ctx.window
+                .set_motion_scalar(b, PropertyKind::RectY, i as f32 * 14.0);
+            ctx.window
+                .set_motion_scalar(b, PropertyKind::RectW, 40.0 + i as f32 * 4.0);
+            ctx.window.set_motion_scalar(b, PropertyKind::RectH, 12.0);
+            bars.push(b);
+        }
+        let mut ts = ctx
+            .theme
+            .text_style(TextRole::Numeric, ctx.theme.palette.text_primary);
+        ts.align = TextAlign::End;
+        ts.wrap = TextWrap::NoWrap;
+        let plain_node = ctx.mount_text_styled(
+            root,
+            "100.00",
+            ts.clone(),
+            LayoutStyle::default().width(px(120.0)).height(px(20.0)),
+        );
+        let rich_node = ctx.mount_text_styled(
+            root,
+            "8.970",
+            ts,
+            LayoutStyle::default().width(px(120.0)).height(px(20.0)),
+        );
+        let unseeded_node = ctx.mount_box(
+            root,
+            LayoutStyle::default()
+                .column_reverse()
+                .width(px(80.0))
+                .height(px(20.0)),
+            VisualStyle::default(),
+        );
+        let after_text_bar = ctx.mount_box(
+            root,
+            LayoutStyle::default()
+                .absolute()
+                .inset_xy(px(0.0), px(0.0))
+                .size(px(1.0), px(1.0)),
+            VisualStyle::default().with_background(ctx.theme.palette.market_down.with_opacity(0.3)),
+        );
+        ctx.window
+            .set_motion_scalar(after_text_bar, PropertyKind::RectX, 10.0);
+        ctx.window
+            .set_motion_scalar(after_text_bar, PropertyKind::RectY, 60.0);
+        ctx.window
+            .set_motion_scalar(after_text_bar, PropertyKind::RectW, 80.0);
+        ctx.window
+            .set_motion_scalar(after_text_bar, PropertyKind::RectH, 12.0);
+        (plain_node, rich_node, unseeded_node, bars, after_text_bar)
+    };
+
+    let init = headless.step_window(win, 16.0).expect("init");
+    assert!(init.did_layout);
+    assert!(
+        init.render_stats.draw_calls <= 8,
+        "20 consecutive rect-override quads must coalesce, got {} draw calls",
+        init.render_stats.draw_calls
+    );
+    let _ = (bars, after_text_bar);
+
+    {
+        let w = headless.window_mut(win).expect("win");
+        assert!(!w.set_text_paint_only(plain_node, "100.00"));
+        assert!(w.set_text_paint_only(plain_node, "101.25"));
+
+        let existing = w.text_content(rich_node).cloned().expect("rich content");
+        assert!(!w.set_text_content_paint_only(rich_node, existing.clone()));
+
+        let mut next_spans = existing;
+        next_spans.spans = vec![TextSpan {
+            start: 4,
+            end: 5,
+            color: Some(Color::hex(0x575554)),
+            font_weight: None,
+            font_slant: None,
+            underline: None,
+        }];
+        assert!(w.set_text_content_paint_only(rich_node, next_spans.clone()));
+        assert!(!w.set_text_content_paint_only(rich_node, next_spans.clone()));
+
+        let mut next_style = next_spans;
+        let mut ov = next_style.style_override.clone().unwrap_or_default();
+        ov.color = Color::hex(0x46C98E);
+        next_style.style_override = Some(ov);
+        assert!(w.set_text_content_paint_only(rich_node, next_style));
+
+        assert!(w.set_text_content_paint_only(unseeded_node, TextContent::plain("seeded")));
+    }
+
+    let update = headless.step_window(win, 16.0).expect("paint-only step");
+    assert!(!update.did_layout);
+    assert!(update.did_paint);
+    assert!(update.did_render);
 }

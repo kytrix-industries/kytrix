@@ -1022,8 +1022,12 @@ widget:
     view_plans: 查看订阅方案
   order_book:
     amount_with_unit: 数量（%{unit}）
+    avg_price: 均价
     book: 实时市场深度
     contracts_unit: 合约
+    mode_asks: 仅卖盘
+    mode_bids: 仅买盘
+    mode_both: 买卖盘
     outcome_tokens_unit: 结果代币
     price_grouping: 订单簿价格分组
     price_with_unit: 价格（%{unit}）
@@ -1031,6 +1035,8 @@ widget:
     select_instrument: 选择标的
     select_instrument_prompt: 请选择标的以查看盘口深度
     spread: 价差 %{value}
+    sum_amount: 累计（%{unit}）
+    sum_total: 总额（%{unit}）
     total_with_unit: 累计（%{unit}）
     visible_rows: 订单簿可见行数
   pentagon_pizza_index:

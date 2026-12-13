@@ -15,7 +15,8 @@ use taffy::{
 use crate::{
     app::LayoutReport,
     math::{
-        LogicalEdges, LogicalRect, LogicalSize, ScaleFactor, fin_f32, nn_f32, px, snap_box_edges,
+        LogicalEdges, LogicalRect, LogicalSize, ScaleFactor, fin_f32, nn_f32, px,
+        scale_logical_length, snap_box_edges, snap_hairline_px,
     },
     style::{Clip, LayoutStyle},
     tree::{DirtyFlags, DomTree, LayoutGeometry, NodeId, NodeKind, ScrollStore},
@@ -24,33 +25,6 @@ use crate::{
 #[inline]
 fn clean_dpr(dpr: f32) -> f32 {
     ScaleFactor::new(dpr).value()
-}
-
-pub fn snap_hairline_px(v: f32, dpr: f32) -> f32 {
-    let v = nn_f32(v);
-    let s = clean_dpr(dpr);
-    if v == 0.0 || (s - 1.0).abs() <= 1e-4 {
-        v
-    } else if v <= 1.05 {
-        (v * s).floor().max(1.0)
-    } else {
-        (v * s).round().max(1.0)
-    }
-}
-
-pub fn scale_logical_length(v: f32, dpr: f32) -> f32 {
-    let v = fin_f32(v, 0.0);
-    let s = clean_dpr(dpr);
-    if v == 0.0 || (s - 1.0).abs() <= 1e-4 {
-        return v;
-    }
-    let m = v.abs();
-    v.signum()
-        * if m <= 1.05 {
-            (m * s).floor().max(1.0)
-        } else {
-            (m * s).round()
-        }
 }
 
 pub fn scale_taffy_style(style: &taffy::Style<SmolStr>, dpr: f32) -> taffy::Style<SmolStr> {
@@ -557,8 +531,8 @@ impl LayoutStore {
             ) = (p_unr, p_snap, anc_hidden, anc_ov_hidden);
             let l = s.taffy_layout;
             let layout_style = tree.layout_style(node);
-            let hidden = anc_hidden
-                || layout_style.is_some_and(|st| st.taffy.display == Display::None);
+            let hidden =
+                anc_hidden || layout_style.is_some_and(|st| st.taffy.display == Display::None);
             let hide_ov_kids = !hidden && layout_style.is_some_and(|st| st.hide_overflow_children);
             let is_col = layout_style.is_some_and(|st| {
                 matches!(
