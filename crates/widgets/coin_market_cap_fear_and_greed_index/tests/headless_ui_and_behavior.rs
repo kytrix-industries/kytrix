@@ -632,7 +632,21 @@ fn timezone_locale_warm_cache_resize_and_standard_ui_gates() {
     assert_no_visible_text_overlap(harness.window());
 
     harness.resize(420.0, 340.0);
+    let scroll_node =
+        find_node_by_a11y(harness.window(), accesskit::Role::ScrollView, "scroll area")
+            .expect("scroll area");
+    harness.wheel_px(210.0, 200.0, 0.0, 80.0, Modifiers::empty());
+    assert!(harness.window().scroll_offset(scroll_node.id).y.value() > 0.0);
     harness.wheel_px(210.0, 200.0, 0.0, -80.0, Modifiers::empty());
+    assert!(
+        harness
+            .window()
+            .scroll_offset(scroll_node.id)
+            .y
+            .value()
+            .abs()
+            < 0.5
+    );
     assert_no_visible_text_overlap(harness.window());
     assert_not_blank(&harness.readback());
     harness.resize(1280.0, 800.0);

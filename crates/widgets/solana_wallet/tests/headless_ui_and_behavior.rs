@@ -813,7 +813,7 @@ fn live_transfers_cap_50_wheel_scroll_pixels_and_explorer_copy_actions() {
     let cy = list_node.y + list_node.height * 0.5;
 
     assert_not_contains_text(harness.window(), "106.25 SOL");
-    harness.wheel_px(cx, cy, 0.0, -5000.0, Modifiers::empty());
+    harness.wheel_px(cx, cy, 0.0, 5000.0, Modifiers::empty());
     harness.pump_frames(3, 16.6);
     assert_contains_text(harness.window(), "106.25 SOL");
     assert_not_contains_text(harness.window(), "105.25 SOL");
@@ -825,7 +825,7 @@ fn live_transfers_cap_50_wheel_scroll_pixels_and_explorer_copy_actions() {
 
     harness.set_reduce_motion(true);
     rig.push_transfer("sig-56", ADDR_4, ADDR_1, "99.5", "JUP", 1_700_000_100);
-    harness.wheel_px(cx, cy, 0.0, 5000.0, Modifiers::empty());
+    harness.wheel_px(cx, cy, 0.0, -5000.0, Modifiers::empty());
     harness.pump_until(Duration::from_secs(5), |h| {
         h.visible_texts().iter().any(|t| t.contains("99.5 JUP"))
     });

@@ -684,11 +684,13 @@ impl HyperliquidWalletWidget {
                     self.delete_address(address, ctx);
                 }
                 OverviewUiAction::ScrollOverview(delta_y) => {
-                    let next = (self.overview_scroll_y - delta_y).max(0.0);
-                    if (next - self.overview_scroll_y).abs() > 0.25 {
-                        self.overview_scroll_y = next;
-                        self.hovered_timeline = None;
-                        self.ui_dirty = true;
+                    if delta_y.is_finite() && delta_y != 0.0 {
+                        let next = (self.overview_scroll_y + delta_y).max(0.0);
+                        if (next - self.overview_scroll_y).abs() > 0.25 {
+                            self.overview_scroll_y = next;
+                            self.hovered_timeline = None;
+                            self.ui_dirty = true;
+                        }
                     }
                 }
                 OverviewUiAction::TimelineHover { address, world_pos } => {
@@ -744,10 +746,12 @@ impl HyperliquidWalletWidget {
                     }
                 }
                 DetailUiAction::Scroll(delta_y) => {
-                    let next = (self.detail_scroll_y - delta_y).max(0.0);
-                    if (next - self.detail_scroll_y).abs() > 0.25 {
-                        self.detail_scroll_y = next;
-                        self.ui_dirty = true;
+                    if delta_y.is_finite() && delta_y != 0.0 {
+                        let next = (self.detail_scroll_y + delta_y).max(0.0);
+                        if (next - self.detail_scroll_y).abs() > 0.25 {
+                            self.detail_scroll_y = next;
+                            self.ui_dirty = true;
+                        }
                     }
                 }
             }

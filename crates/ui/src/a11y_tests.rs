@@ -2295,3 +2295,263 @@ fn popup_placement_align_start_and_end_with_clamp_and_flip() {
     assert!((bottom_flipped.x.0 - (360.0 + 22.0 - 180.0)).abs() < 1e-3);
     assert!((bottom_flipped.y.0 - (550.0 - 120.0 - 4.0)).abs() < 1e-3);
 }
+
+#[test]
+fn scroll_pages_shift_horizontal_and_horizontal_fallback_routing() {
+    let mut app = HeadlessApp::new(HeadlessBackend::WgpuAuto);
+    let win = app
+        .create_window(
+            "scroll-routing",
+            LogicalSize::new(px(500.0), px(500.0)),
+            ScaleFactor::ONE,
+        )
+        .expect("win");
+
+    let custom_deltas = Rc::new(std::cell::RefCell::new(Vec::<(f32, f32)>::new()));
+    let (v_box, h_only, nested_v, nested_h, custom_box) = {
+        let w = app.window_mut(win).unwrap();
+        let root = w.root();
+
+        let v_box = w
+            .create_box(
+                root,
+                LayoutStyle::default()
+                    .column()
+                    .absolute()
+                    .inset_xy(px(0.0), px(0.0))
+                    .size(px(100.0), px(100.0))
+                    .overflow_scroll(),
+                VisualStyle::default(),
+            )
+            .unwrap();
+        w.enable_scroll(v_box, ScrollAxes::Vertical);
+        let _ = w
+            .create_box(
+                v_box,
+                LayoutStyle::default()
+                    .size(px(100.0), px(600.0))
+                    .flex_shrink(0.0),
+                VisualStyle::default(),
+            )
+            .unwrap();
+
+        let h_only = w
+            .create_box(
+                root,
+                LayoutStyle::default()
+                    .row()
+                    .absolute()
+                    .inset_xy(px(120.0), px(0.0))
+                    .size(px(150.0), px(40.0))
+                    .overflow_scroll(),
+                VisualStyle::default(),
+            )
+            .unwrap();
+        w.enable_scroll(h_only, ScrollAxes::Horizontal);
+        let _ = w
+            .create_box(
+                h_only,
+                LayoutStyle::default()
+                    .size(px(800.0), px(40.0))
+                    .flex_shrink(0.0),
+                VisualStyle::default(),
+            )
+            .unwrap();
+
+        let nested_v = w
+            .create_box(
+                root,
+                LayoutStyle::default()
+                    .column()
+                    .absolute()
+                    .inset_xy(px(0.0), px(140.0))
+                    .size(px(200.0), px(120.0))
+                    .overflow_scroll(),
+                VisualStyle::default(),
+            )
+            .unwrap();
+        w.enable_scroll(nested_v, ScrollAxes::Vertical);
+        let _ = w
+            .create_box(
+                nested_v,
+                LayoutStyle::default()
+                    .size(px(200.0), px(80.0))
+                    .flex_shrink(0.0),
+                VisualStyle::default(),
+            )
+            .unwrap();
+        let nested_h = w
+            .create_box(
+                nested_v,
+                LayoutStyle::default()
+                    .row()
+                    .size(px(200.0), px(120.0))
+                    .flex_shrink(0.0)
+                    .overflow_scroll(),
+                VisualStyle::default(),
+            )
+            .unwrap();
+        w.enable_scroll(nested_h, ScrollAxes::Horizontal);
+        let _ = w
+            .create_box(
+                nested_h,
+                LayoutStyle::default()
+                    .size(px(600.0), px(120.0))
+                    .flex_shrink(0.0),
+                VisualStyle::default(),
+            )
+            .unwrap();
+
+        let custom_box = w
+            .create_box(
+                root,
+                LayoutStyle::default()
+                    .absolute()
+                    .inset_xy(px(240.0), px(140.0))
+                    .size(px(120.0), px(120.0)),
+                VisualStyle::default(),
+            )
+            .unwrap();
+        let rec = Rc::clone(&custom_deltas);
+        w.on_event(custom_box, EventPhase::Target, move |ev, _| {
+            if let RoutedEvent::Scroll {
+                delta_x, delta_y, ..
+            } = ev.event
+            {
+                rec.borrow_mut().push((delta_x, delta_y));
+                return Propagation::Stop;
+            }
+            Propagation::Continue
+        });
+
+        (v_box, h_only, nested_v, nested_h, custom_box)
+    };
+    app.step_window(win, 16.0).expect("layout");
+
+    let page_down = app.inject_input(
+        win,
+        InputKind::Scroll {
+            position: LogicalPoint::new(px(50.0), px(50.0)),
+            delta: ScrollDelta::Pages { x: 0.0, y: 1.0 },
+            phase: ScrollPhase::Update,
+            modifiers: Modifiers::empty(),
+        },
+    );
+    assert!(page_down.scroll_changed);
+    assert!((app.window(win).unwrap().scroll_offset(v_box).y.0 - 80.0).abs() < 0.5);
+
+    let page_up = app.inject_input(
+        win,
+        InputKind::Scroll {
+            position: LogicalPoint::new(px(50.0), px(50.0)),
+            delta: ScrollDelta::Pages { x: 0.0, y: -0.5 },
+            phase: ScrollPhase::Update,
+            modifiers: Modifiers::empty(),
+        },
+    );
+    assert!(page_up.scroll_changed);
+    assert!((app.window(win).unwrap().scroll_offset(v_box).y.0 - 40.0).abs() < 0.5);
+
+    let custom_page = app.inject_input(
+        win,
+        InputKind::Scroll {
+            position: LogicalPoint::new(px(300.0), px(200.0)),
+            delta: ScrollDelta::Pages { x: 0.0, y: 1.0 },
+            phase: ScrollPhase::Update,
+            modifiers: Modifiers::empty(),
+        },
+    );
+    assert!(custom_page.handled);
+    assert_eq!(custom_page.target, Some(custom_box));
+    let recorded = custom_deltas.borrow();
+    assert_eq!(recorded.len(), 1);
+    assert_eq!(recorded[0].0, 0.0);
+    assert!((recorded[0].1 - 400.0).abs() < 0.5);
+    drop(recorded);
+
+    let plain_h_right = app.inject_input(
+        win,
+        InputKind::Scroll {
+            position: LogicalPoint::new(px(160.0), px(20.0)),
+            delta: ScrollDelta::Lines { x: 0.0, y: 2.0 },
+            phase: ScrollPhase::Update,
+            modifiers: Modifiers::empty(),
+        },
+    );
+    assert!(plain_h_right.scroll_changed);
+    assert!((app.window(win).unwrap().scroll_offset(h_only).x.0 - 80.0).abs() < 0.5);
+
+    let plain_h_left = app.inject_input(
+        win,
+        InputKind::Scroll {
+            position: LogicalPoint::new(px(160.0), px(20.0)),
+            delta: ScrollDelta::Lines { x: 0.0, y: -1.0 },
+            phase: ScrollPhase::Update,
+            modifiers: Modifiers::empty(),
+        },
+    );
+    assert!(plain_h_left.scroll_changed);
+    assert!((app.window(win).unwrap().scroll_offset(h_only).x.0 - 40.0).abs() < 0.5);
+
+    let shift_page_h = app.inject_input(
+        win,
+        InputKind::Scroll {
+            position: LogicalPoint::new(px(160.0), px(20.0)),
+            delta: ScrollDelta::Pages { x: 0.0, y: 1.0 },
+            phase: ScrollPhase::Update,
+            modifiers: Modifiers::SHIFT,
+        },
+    );
+    assert!(shift_page_h.scroll_changed);
+    assert!((app.window(win).unwrap().scroll_offset(h_only).x.0 - 160.0).abs() < 0.5);
+
+    let already_horiz_shift = app.inject_input(
+        win,
+        InputKind::Scroll {
+            position: LogicalPoint::new(px(160.0), px(20.0)),
+            delta: ScrollDelta::Pixels(LogicalPoint::new(px(30.0), px(0.0))),
+            phase: ScrollPhase::Update,
+            modifiers: Modifiers::SHIFT,
+        },
+    );
+    assert!(already_horiz_shift.scroll_changed);
+    assert!((app.window(win).unwrap().scroll_offset(h_only).x.0 - 190.0).abs() < 0.5);
+
+    let nested_plain = app.inject_input(
+        win,
+        InputKind::Scroll {
+            position: LogicalPoint::new(px(50.0), px(240.0)),
+            delta: ScrollDelta::Pixels(LogicalPoint::new(px(0.0), px(500.0))),
+            phase: ScrollPhase::Update,
+            modifiers: Modifiers::empty(),
+        },
+    );
+    assert!(nested_plain.scroll_changed);
+    assert!((app.window(win).unwrap().scroll_offset(nested_v).y.0 - 80.0).abs() < 0.5);
+    assert_eq!(app.window(win).unwrap().scroll_offset(nested_h).x.0, 0.0);
+    app.step_window(win, 16.0).expect("resync hitboxes");
+
+    let nested_plain_at_bottom = app.inject_input(
+        win,
+        InputKind::Scroll {
+            position: LogicalPoint::new(px(50.0), px(240.0)),
+            delta: ScrollDelta::Pixels(LogicalPoint::new(px(0.0), px(500.0))),
+            phase: ScrollPhase::Update,
+            modifiers: Modifiers::empty(),
+        },
+    );
+    assert!(!nested_plain_at_bottom.scroll_changed);
+    assert_eq!(app.window(win).unwrap().scroll_offset(nested_h).x.0, 0.0);
+
+    let nested_shift = app.inject_input(
+        win,
+        InputKind::Scroll {
+            position: LogicalPoint::new(px(50.0), px(240.0)),
+            delta: ScrollDelta::Pixels(LogicalPoint::new(px(0.0), px(90.0))),
+            phase: ScrollPhase::Update,
+            modifiers: Modifiers::SHIFT,
+        },
+    );
+    assert!(nested_shift.scroll_changed);
+    assert!((app.window(win).unwrap().scroll_offset(nested_h).x.0 - 90.0).abs() < 0.5);
+}

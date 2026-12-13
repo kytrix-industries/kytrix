@@ -599,7 +599,10 @@ impl TradingSelector {
         for phase in [EventPhase::Target, EventPhase::Bubble] {
             let q = Rc::clone(&scope_scroll_actions);
             ctx.window.on_event(left_pane, phase, move |ev, _| {
-                if let RoutedEvent::Scroll { delta_y, .. } = ev.event {
+                if let RoutedEvent::Scroll { delta_y, .. } = ev.event
+                    && delta_y.is_finite()
+                    && delta_y != 0.0
+                {
                     q.borrow_mut().push(TradingAction::ScrollScopes(delta_y));
                     return Propagation::Stop;
                 }
@@ -765,7 +768,10 @@ impl TradingSelector {
         for phase in [EventPhase::Target, EventPhase::Bubble] {
             let q = Rc::clone(&scroll_q);
             ctx.window.on_event(list_host, phase, move |ev, _| {
-                if let RoutedEvent::Scroll { delta_y, .. } = ev.event {
+                if let RoutedEvent::Scroll { delta_y, .. } = ev.event
+                    && delta_y.is_finite()
+                    && delta_y != 0.0
+                {
                     q.borrow_mut().push(TradingAction::ScrollRows(delta_y));
                     return Propagation::Stop;
                 }

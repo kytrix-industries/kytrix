@@ -1,14 +1,15 @@
 use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
 
 use ahash::AHashMap;
+use smallvec::SmallVec;
 use smol_str::SmolStr;
 
 use crate::{
     app::Window,
     event::{InputKind, KeyCode, KeyState, Modifiers, PointerButton, ScrollDelta},
-    math::{LogicalPoint, LogicalRect, LogicalSize, px},
+    math::{LogicalPoint, LogicalPx, LogicalRect, LogicalSize, px},
     style::Cursor,
-    tree::{DomTree, FocusPolicy, NodeId, ScrollStore},
+    tree::{DomTree, FocusPolicy, NodeId, ScrollAxes, ScrollStore},
 };
 
 #[derive(Clone, Debug, Default)]
@@ -447,7 +448,7 @@ pub struct DispatchOutcome {
 pub struct InteractionEngine {
     pub focus: FocusManager,
     pub popups: PopupStack,
-    hovered_chain: Vec<NodeId>,
+    hovered_chain: SmallVec<[NodeId; 32]>,
     pub pointer_capture: Option<NodeId>,
     pointer_capture_cursor: Option<Cursor>,
     pub pressed_node: Option<NodeId>,
@@ -556,7 +557,7 @@ impl InteractionEngine {
         if self.pressed_node.is_some_and(pred) {
             self.pressed_node = None;
         }
-        self.hovered_chain.retain(|&n| !pred(n));
+        self.hovered_chain.retain(|n| !pred(*n));
         if !self.handlers.is_empty() || !self.editor_change_handlers.is_empty() {
             for &n in nodes {
                 self.handlers.remove(&n);
@@ -791,10 +792,6 @@ pub(crate) fn dispatch_window_input(win: &mut Window, input: &InputKind) -> Disp
             modifiers,
             ..
         } => {
-            let (dx, dy) = match delta {
-                ScrollDelta::Pixels(p) => (p.x.0, p.y.0),
-                ScrollDelta::Lines { x, y } => (x * 40.0, y * 40.0),
-            };
             let hit = win.hitboxes().hit_test(position).map(|h| h.node);
             if win
                 .interaction()
@@ -804,23 +801,28 @@ pub(crate) fn dispatch_window_input(win: &mut Window, input: &InputKind) -> Disp
             {
                 out.handled = true;
             } else {
-                let ev = hit.is_some_and(|t| {
-                    dispatch_path(
-                        win,
-                        t,
-                        RoutedEvent::Scroll {
-                            position,
-                            delta_x: dx,
-                            delta_y: dy,
-                            modifiers,
-                        },
-                    )
-                });
-                out.scroll_changed = !ev && {
-                    let (_, tree, scroll) = win.interaction_tree_scroll_mut();
-                    route_scroll(tree, scroll, hit, dx, dy)
-                };
-                (out.target, out.handled) = (hit, ev || out.scroll_changed);
+                let (dx, dy) = resolve_scroll_delta(win, hit, delta, modifiers);
+                if dx != 0.0 || dy != 0.0 {
+                    let ev = hit.is_some_and(|t| {
+                        dispatch_path(
+                            win,
+                            t,
+                            RoutedEvent::Scroll {
+                                position,
+                                delta_x: dx,
+                                delta_y: dy,
+                                modifiers,
+                            },
+                        )
+                    });
+                    out.scroll_changed = !ev && {
+                        let (_, tree, scroll) = win.interaction_tree_scroll_mut();
+                        route_scroll(tree, scroll, hit, dx, dy)
+                    };
+                    (out.target, out.handled) = (hit, ev || out.scroll_changed);
+                } else {
+                    out.target = hit;
+                }
             }
         }
         InputKind::Key {
@@ -936,10 +938,71 @@ fn resolve_pointer(win: &Window, pos: LogicalPoint) -> (Option<NodeId>, Cursor) 
     )
 }
 
-fn ancestor_path(tree: &DomTree, start: Option<NodeId>) -> Vec<NodeId> {
-    let mut path: Vec<NodeId> = std::iter::successors(start, |&n| tree.parent(n)).collect();
+fn ancestor_path(tree: &DomTree, start: Option<NodeId>) -> SmallVec<[NodeId; 32]> {
+    let mut path: SmallVec<[NodeId; 32]> =
+        std::iter::successors(start, |&n| tree.parent(n)).collect();
     path.reverse();
     path
+}
+
+fn apply_shift_horizontal(delta: ScrollDelta, modifiers: Modifiers) -> ScrollDelta {
+    if !modifiers.contains(Modifiers::SHIFT) {
+        return delta;
+    }
+    match delta {
+        ScrollDelta::Pixels(p) if p.x.0 == 0.0 && p.y.0 != 0.0 => {
+            ScrollDelta::Pixels(LogicalPoint::new(p.y, LogicalPx::ZERO))
+        }
+        ScrollDelta::Lines { x, y } if x == 0.0 && y != 0.0 => ScrollDelta::Lines { x: y, y: 0.0 },
+        ScrollDelta::Pages { x, y } if x == 0.0 && y != 0.0 => ScrollDelta::Pages { x: y, y: 0.0 },
+        other => other,
+    }
+}
+
+fn page_step_for_hit(win: &Window, hit: Option<NodeId>) -> (f32, f32) {
+    let mut page_w: Option<f32> = None;
+    let mut page_h: Option<f32> = None;
+    let mut cur = hit;
+    while let Some(n) = cur {
+        if let Some(st) = win.scroll().get(n) {
+            if page_w.is_none() && st.axes.allows_x() && st.viewport.width.0 > 0.0 {
+                page_w = Some(st.viewport.width.0.max(40.0) * 0.8);
+            }
+            if page_h.is_none() && st.axes.allows_y() && st.viewport.height.0 > 0.0 {
+                page_h = Some(st.viewport.height.0.max(40.0) * 0.8);
+            }
+            if page_w.is_some() && page_h.is_some() {
+                break;
+            }
+        }
+        cur = win.tree().parent(n);
+    }
+    let vp = win.viewport();
+    (
+        page_w.unwrap_or_else(|| vp.width.0.max(40.0) * 0.8),
+        page_h.unwrap_or_else(|| vp.height.0.max(40.0) * 0.8),
+    )
+}
+
+fn resolve_scroll_delta(
+    win: &Window,
+    hit: Option<NodeId>,
+    delta: ScrollDelta,
+    modifiers: Modifiers,
+) -> (f32, f32) {
+    let shifted = apply_shift_horizontal(delta, modifiers);
+    let (dx, dy) = match shifted {
+        ScrollDelta::Pixels(p) => (p.x.0, p.y.0),
+        ScrollDelta::Lines { x, y } => (x * 40.0, y * 40.0),
+        ScrollDelta::Pages { x, y } => {
+            let (pw, ph) = page_step_for_hit(win, hit);
+            (x * pw, y * ph)
+        }
+    };
+    (
+        if dx.is_finite() { dx } else { 0.0 },
+        if dy.is_finite() { dy } else { 0.0 },
+    )
 }
 
 pub(crate) fn sync_hover_from_hitboxes(win: &mut Window) -> bool {
@@ -963,12 +1026,12 @@ fn update_hover(win: &mut Window, tgt: Option<NodeId>, pos: LogicalPoint) -> boo
         .zip(&next)
         .take_while(|(a, b)| a == b)
         .count();
-    let leave: Vec<_> = win.interaction().hovered_chain[common..]
+    let leave: SmallVec<[NodeId; 16]> = win.interaction().hovered_chain[common..]
         .iter()
         .copied()
         .rev()
         .collect();
-    let enter = next[common..].to_vec();
+    let enter: SmallVec<[NodeId; 16]> = next[common..].iter().copied().collect();
     win.interaction_mut().hovered_chain = next;
     for n in leave {
         invoke(win, n, n, EventPhase::Target, &RoutedEvent::PointerLeave);
@@ -1028,24 +1091,49 @@ pub(crate) fn route_scroll(
         return false;
     }
     let (mut cur, mut any) = (tgt, false);
+    let mut has_vertical = false;
+    let mut first_horizontal_only = None;
     while let Some(n) = cur {
         if let Some(st) = scroll.get_mut(n) {
+            if st.axes.allows_y() {
+                has_vertical = true;
+            } else if first_horizontal_only.is_none() && st.axes.allows_x() {
+                first_horizontal_only = Some(n);
+            }
             let c = st.apply_delta(LogicalPoint::new(px(rx), px(ry)));
             if c.x.0 != 0.0 || c.y.0 != 0.0 {
                 (rx, ry) = (rx - c.x.0, ry - c.y.0);
                 any |= c.x.0.abs() > 1e-4 || c.y.0.abs() > 1e-4;
                 if rx.abs() <= 1e-3 && ry.abs() <= 1e-3 {
-                    break;
+                    return any;
                 }
             }
         }
         cur = tree.parent(n);
     }
+    if !any && dx == 0.0 && ry != 0.0 && !has_vertical {
+        let mut hcur = first_horizontal_only;
+        while let Some(n) = hcur {
+            if let Some(st) = scroll.get_mut(n)
+                && st.axes == ScrollAxes::Horizontal
+            {
+                let c = st.apply_delta(LogicalPoint::new(px(ry), LogicalPx::ZERO));
+                if c.x.0 != 0.0 {
+                    ry -= c.x.0;
+                    any |= c.x.0.abs() > 1e-4;
+                    if ry.abs() <= 1e-3 {
+                        break;
+                    }
+                }
+            }
+            hcur = tree.parent(n);
+        }
+    }
     any
 }
 
 pub(crate) fn dispatch_path(win: &mut Window, tgt: NodeId, ev: RoutedEvent) -> bool {
-    if !win.tree().is_alive(tgt) {
+    if !win.tree().is_alive(tgt) || win.interaction().handlers.is_empty() {
         return false;
     }
     let path = ancestor_path(win.tree(), Some(tgt));

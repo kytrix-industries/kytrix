@@ -65,6 +65,7 @@ pub_enum! {
 pub enum ScrollDelta {
     Pixels(LogicalPoint),
     Lines { x: f32, y: f32 },
+    Pages { x: f32, y: f32 },
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]

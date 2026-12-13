@@ -10,7 +10,6 @@ use ui::{
         feedback::{Badge, BadgeTone},
         virtual_list::{ScrollCallback, VirtualList, VirtualListModel},
     },
-    interaction::{EventPhase, Propagation, RoutedEvent},
     kit::{
         context::UiContext,
         icon::{Icon, IconName},
@@ -175,24 +174,12 @@ pub fn render_body(ctx: &mut UiContext<'_>, body_slot: NodeId, input: &mut BodyR
         lang: input.lang,
     };
 
-    let (list_root, _, _) = VirtualList::new(input.lang.text("widget.news.scroll_vertical"))
+    let _ = VirtualList::new(input.lang.text("widget.news.scroll_vertical"))
         .separators(true)
         .mount(ctx, root, &model, on_scroll, |ctx, slot, row_idx| {
             if let Some(item) = items.get(row_idx) {
                 render_news_row(ctx, slot, item, &row_env);
             }
-        });
-
-    let q_target = Rc::clone(input.actions);
-    let wake_target = input.dispatcher.clone();
-    ctx.window
-        .on_event(list_root, EventPhase::Target, move |ev, _| {
-            if let RoutedEvent::Scroll { delta_y, .. } = ev.event {
-                q_target.borrow_mut().push(UiAction::ScrollFeed(delta_y));
-                wake_target.wake();
-                return Propagation::Stop;
-            }
-            Propagation::Continue
         });
 
     clear_subtree_layout_cache(ctx, body_slot);

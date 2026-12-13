@@ -440,5 +440,22 @@ fn search_filter_pills_narrow_layout_and_theme_locale_live_switch() {
     h.resize(620.0, 760.0);
     h.pump_frames(3, 16.0);
     assertions::assert_no_visible_text_overlap(h.window());
+
+    let all_pill =
+        widget::test_support::find_node_by_a11y(h.window(), accesskit::Role::Button, "全部 (6)")
+            .expect("all filter pill");
+    let bar = h.window().parent(all_pill.id).expect("filter bar");
+    assert!(
+        h.window().scroll_max_offset(bar).x.value() > 10.0,
+        "filter bar must overflow horizontally at narrow width"
+    );
+    let bx = all_pill.x + 20.0;
+    let by = all_pill.y + all_pill.height * 0.5;
+    h.wheel_px(bx, by, 0.0, 80.0, Modifiers::empty());
+    assert!(h.window().scroll_offset(bar).x.value() > 0.0);
+    h.wheel_px(bx, by, 0.0, -80.0, Modifiers::empty());
+    assert!(h.window().scroll_offset(bar).x.value().abs() < 0.5);
+    h.wheel_px(bx, by, 0.0, 60.0, Modifiers::SHIFT);
+    assert!(h.window().scroll_offset(bar).x.value() > 0.0);
     h.pump_until_idle(10);
 }

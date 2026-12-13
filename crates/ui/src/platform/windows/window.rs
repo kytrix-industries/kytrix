@@ -1,4 +1,4 @@
-use std::num::NonZeroIsize;
+use std::{ffi::c_void, num::NonZeroIsize};
 
 use accesskit::ActionRequest;
 use parking_lot::Mutex;
@@ -29,11 +29,12 @@ use crate::{
     error::{EngineError, PlatformError, RenderError},
     event::{
         Appearance, EditorImeSnapshot, ImeEvent, InputKind, KeyCode, KeyState, Modifiers,
-        PointerButton, ScrollDelta, ScrollPhase,
+        PointerButton, ScrollPhase,
     },
     math::{LogicalPoint, LogicalSize, ScaleFactor, px},
     platform::{
         host::open_external_url,
+        scroll::{WIN32_DEFAULT_WHEEL_CHARS, WIN32_DEFAULT_WHEEL_LINES, normalize_win32_wheel},
         types::{ChromeLayout, Clipboard, PlatformHost},
         windows::{
             a11y::Win32A11yAdapter,
@@ -57,6 +58,7 @@ use crate::{
 
 static SHOW_WINDOW_FN: Mutex<fn(HWND, SHOW_WINDOW_CMD)> = Mutex::new(real_show_window);
 static DARK_MODE_FN: Mutex<fn() -> bool> = Mutex::new(real_is_system_dark_mode);
+static WHEEL_SETTINGS_FN: Mutex<fn() -> (u32, u32)> = Mutex::new(real_system_wheel_scroll_settings);
 
 pub(crate) fn real_show_window(hwnd: HWND, cmd: SHOW_WINDOW_CMD) {
     unsafe {
@@ -77,6 +79,11 @@ pub(crate) fn replace_show_window(f: fn(HWND, SHOW_WINDOW_CMD)) -> fn(HWND, SHOW
 #[cfg(test)]
 pub(crate) fn replace_dark_mode_reader(f: fn() -> bool) -> fn() -> bool {
     std::mem::replace(&mut *DARK_MODE_FN.lock(), f)
+}
+
+#[cfg(test)]
+pub(crate) fn replace_wheel_settings_reader(f: fn() -> (u32, u32)) -> fn() -> (u32, u32) {
+    std::mem::replace(&mut *WHEEL_SETTINGS_FN.lock(), f)
 }
 
 pub(crate) fn to_wide(s: &str) -> Vec<u16> {
@@ -128,6 +135,8 @@ struct Win32WindowState {
     window_focused: bool,
     high_surrogate: Option<u16>,
     last_dark_mode: bool,
+    wheel_scroll_lines: u32,
+    wheel_scroll_chars: u32,
     close_requested: bool,
     live_resize_cb: Option<*mut dyn FnMut(LogicalSize, ScaleFactor) -> ChromeLayout>,
     in_live_resize: bool,
@@ -186,7 +195,11 @@ impl Win32Window {
         hinst: HMODULE,
         cls: &[u16],
     ) -> Result<Self, PlatformError> {
-        let (title_w, dark) = (to_wide(&cfg.title), is_system_dark_mode());
+        let (title_w, dark, (wheel_scroll_lines, wheel_scroll_chars)) = (
+            to_wide(&cfg.title),
+            is_system_dark_mode(),
+            system_wheel_scroll_settings(),
+        );
         let state_ptr = Box::into_raw(Box::new(Win32WindowState {
             borderless_chrome: cfg.borderless_chrome,
             min_size: cfg.min_size,
@@ -195,6 +208,8 @@ impl Win32Window {
             size: cfg.size,
             last_hittest: HTCLIENT,
             last_dark_mode: dark,
+            wheel_scroll_lines,
+            wheel_scroll_chars,
             ..Default::default()
         }));
         let style = if cfg.resizable {
@@ -631,6 +646,31 @@ fn is_system_dark_mode() -> bool {
     f()
 }
 
+fn query_spi_u32(action: SYSTEM_PARAMETERS_INFO_ACTION, fallback: u32) -> u32 {
+    let mut value = fallback;
+    let ok = unsafe {
+        SystemParametersInfoW(
+            action,
+            0,
+            Some((&mut value as *mut u32).cast::<c_void>()),
+            SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0),
+        )
+    };
+    if ok.is_ok() { value } else { fallback }
+}
+
+pub(crate) fn real_system_wheel_scroll_settings() -> (u32, u32) {
+    (
+        query_spi_u32(SPI_GETWHEELSCROLLLINES, WIN32_DEFAULT_WHEEL_LINES),
+        query_spi_u32(SPI_GETWHEELSCROLLCHARS, WIN32_DEFAULT_WHEEL_CHARS),
+    )
+}
+
+fn system_wheel_scroll_settings() -> (u32, u32) {
+    let f = *WHEEL_SETTINGS_FN.lock();
+    f()
+}
+
 pub(crate) fn dpi_scale(hwnd: HWND) -> ScaleFactor {
     let dpi = unsafe { GetDpiForWindow(hwnd) };
     if dpi > 0 {
@@ -954,9 +994,14 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
         }
         WM_SETTINGCHANGE => {
             let dark = is_system_dark_mode();
-            st!(s => if dark != s.last_dark_mode {
-                s.last_dark_mode = dark;
-                s.pending_inputs.push(InputKind::AppearanceChanged(if dark { Appearance::Dark } else { Appearance::Light }));
+            let (wheel_lines, wheel_chars) = system_wheel_scroll_settings();
+            st!(s => {
+                s.wheel_scroll_lines = wheel_lines;
+                s.wheel_scroll_chars = wheel_chars;
+                if dark != s.last_dark_mode {
+                    s.last_dark_mode = dark;
+                    s.pending_inputs.push(InputKind::AppearanceChanged(if dark { Appearance::Dark } else { Appearance::Light }));
+                }
             });
             return def();
         }
@@ -1025,24 +1070,25 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
             }
         }
         WM_MOUSEWHEEL | WM_MOUSEHWHEEL => {
-            let raw = ((wp.0 >> 16) & 0xFFFF) as i16 as f32 / WHEEL_DELTA as f32 * 3.0;
+            let raw_delta = ((wp.0 >> 16) & 0xFFFF) as i16;
+            let is_horizontal = msg == WM_MOUSEHWHEEL;
+            let (lines, chars) = st!(s => (s.wheel_scroll_lines, s.wheel_scroll_chars));
+            let Some(delta) = normalize_win32_wheel(is_horizontal, raw_delta, lines, chars) else {
+                return LRESULT(0);
+            };
             let (x, y) = lparam_xy(lp);
             let mut pt = POINT { x, y };
             unsafe {
                 let _ = ScreenToClient(hwnd, &mut pt);
             }
-            let delta = if msg == WM_MOUSEWHEEL {
-                ScrollDelta::Lines { x: 0.0, y: raw }
-            } else {
-                ScrollDelta::Lines { x: raw, y: 0.0 }
-            };
+            let modifiers = current_modifiers();
             st!(s => {
                 let dpr = s.scale.value().max(1.0);
                 s.pending_inputs.push(InputKind::Scroll {
                     position: LogicalPoint::new(px(pt.x as f32 / dpr), px(pt.y as f32 / dpr)),
                     delta,
                     phase: ScrollPhase::Update,
-                    modifiers: current_modifiers(),
+                    modifiers,
                 });
             });
         }

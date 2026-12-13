@@ -1135,9 +1135,9 @@ impl InstrumentTabWidget for CandlestickWidget {
                 } => {
                     if !self.store.is_empty() {
                         let delta = if delta_y.abs() >= delta_x.abs() {
-                            delta_y
+                            -delta_y
                         } else {
-                            delta_x
+                            -delta_x
                         };
                         let anchor_x = self
                             .to_pane_plot_local(ctx, slot, position)
@@ -1210,7 +1210,7 @@ impl InstrumentTabWidget for CandlestickWidget {
                         && self.viewport.wheel_scale_pane_y(
                             rect.pane,
                             (tr.domain_min, tr.domain_max),
-                            delta_y,
+                            -delta_y,
                         )
                     {
                         dirty_panes.insert(rect.pane);
@@ -1752,9 +1752,11 @@ impl CandlestickWidget {
             return false;
         }
         match self.store.live_latest_index() {
-            Some(idx) => !self
-                .viewport
-                .is_index_in_viewport(idx, self.store.len(), self.last_plot_w),
+            Some(idx) => {
+                !self
+                    .viewport
+                    .is_index_in_viewport(idx, self.store.len(), self.last_plot_w)
+            }
             None => true,
         }
     }
@@ -1780,8 +1782,11 @@ impl CandlestickWidget {
         let Some(nodes) = self.goto_btn else {
             return;
         };
-        Self::goto_icon_button(&ctx.host.language, self.goto_popover.is_some())
-            .apply_in_place(ctx.ui.window, &ctx.ui.theme, nodes);
+        Self::goto_icon_button(&ctx.host.language, self.goto_popover.is_some()).apply_in_place(
+            ctx.ui.window,
+            &ctx.ui.theme,
+            nodes,
+        );
     }
 
     fn sync_latest_button_visibility(&mut self, ctx: &mut WidgetContext<'_>) {
@@ -1840,11 +1845,11 @@ impl CandlestickWidget {
                     .collect();
                 (
                     WidgetStatusState::Waiting(
-                        NoticeSpec::new(LocalizedText::key("instrument_selector.market_not_loaded"))
-                            .with_description(LocalizedText::literal(SmolStr::new(
-                                markets.join(", "),
-                            )))
-                            .with_icon(Some(IconName::Info)),
+                        NoticeSpec::new(LocalizedText::key(
+                            "instrument_selector.market_not_loaded",
+                        ))
+                        .with_description(LocalizedText::literal(SmolStr::new(markets.join(", "))))
+                        .with_icon(Some(IconName::Info)),
                     ),
                     false,
                 )
@@ -2559,19 +2564,25 @@ impl CandlestickWidget {
         );
 
         let goto_act = Rc::clone(&self.actions);
-        let goto_btn = Self::goto_icon_button(lang, self.goto_popover.is_some())
-            .mount_with_nodes(&mut ctx.ui, self.bottom_left, move || {
+        let goto_btn = Self::goto_icon_button(lang, self.goto_popover.is_some()).mount_with_nodes(
+            &mut ctx.ui,
+            self.bottom_left,
+            move || {
                 goto_act.borrow_mut().push(UiAction::ToggleGoToPopover);
-            });
+            },
+        );
         self.goto_btn = Some(goto_btn);
 
         let show_latest = !self.is_surface_hidden() && self.should_show_go_to_latest();
         self.last_go_to_latest_shown = show_latest;
         let latest_act = Rc::clone(&self.actions);
-        let latest_btn = Self::latest_icon_button(lang, show_latest)
-            .mount_with_nodes(&mut ctx.ui, self.bottom_left, move || {
+        let latest_btn = Self::latest_icon_button(lang, show_latest).mount_with_nodes(
+            &mut ctx.ui,
+            self.bottom_left,
+            move || {
                 latest_act.borrow_mut().push(UiAction::GoToLatest);
-            });
+            },
+        );
         if !show_latest {
             let _ = ctx
                 .ui
@@ -3012,7 +3023,7 @@ fn wire_pane_plot_events(
                 delta_x,
                 delta_y,
                 ..
-            } => {
+            } if delta_x != 0.0 || delta_y != 0.0 => {
                 actions.borrow_mut().push(UiAction::PanePlotWheel {
                     slot,
                     position,
@@ -3068,7 +3079,7 @@ fn wire_pane_yaxis_events(
                     .push(UiAction::PaneYAxisPointerUp { slot });
                 Propagation::Continue
             }
-            RoutedEvent::Scroll { delta_y, .. } => {
+            RoutedEvent::Scroll { delta_y, .. } if delta_y != 0.0 => {
                 actions
                     .borrow_mut()
                     .push(UiAction::PaneYAxisWheel { slot, delta_y });

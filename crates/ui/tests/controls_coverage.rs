@@ -816,3 +816,95 @@ fn select_ghost_top_scrollable_and_hidpi_popup_no_drift() {
 
     assert!(!picks.borrow().is_empty());
 }
+
+#[test]
+fn virtual_list_scroll_target_area_and_horizontal_passthrough() {
+    let mut app = HeadlessApp::new(HeadlessBackend::WgpuAuto);
+    let win = app
+        .create_window(
+            "vl-scroll-target-passthrough",
+            LogicalSize::new(px(300.0), px(300.0)),
+            ScaleFactor::ONE,
+        )
+        .expect("win");
+
+    let theme = Theme::dark();
+    let seen_dy = Rc::new(RefCell::new(Vec::<f32>::new()));
+    let (h_vp, vl_root) = {
+        let w = app.window_mut(win).unwrap();
+        let mut ctx = UiContext::new(w, Arc::clone(&theme));
+        let root = ctx.root();
+        let (_, h_vp) = ScrollArea::new()
+            .axes(ScrollAxes::Horizontal)
+            .layout(
+                LayoutStyle::default()
+                    .row()
+                    .size(px(300.0), px(300.0))
+                    .overflow_hidden(),
+            )
+            .mount(&mut ctx, root);
+        let wide_inner = ctx.mount_box(
+            h_vp,
+            LayoutStyle::default()
+                .column()
+                .size(px(700.0), px(300.0))
+                .flex_shrink(0.0),
+            VisualStyle::default(),
+        );
+        let model = VirtualListModel::uniform(2, px(24.0), px(300.0));
+        let rec = Rc::clone(&seen_dy);
+        let (vl_root, _, _) = VirtualList::new("short list").mount(
+            &mut ctx,
+            wide_inner,
+            &model,
+            Some(Rc::new(RefCell::new(move |dy| rec.borrow_mut().push(dy)))),
+            |ctx, slot, idx| {
+                ctx.mount_box(
+                    slot,
+                    LayoutStyle::default()
+                        .size(px(700.0), px(24.0))
+                        .flex_shrink(0.0),
+                    VisualStyle::default(),
+                );
+                let _ = idx;
+            },
+        );
+        (h_vp, vl_root)
+    };
+    app.step_window(win, 16.0).expect("layout");
+
+    let vl_rect = app
+        .window(win)
+        .unwrap()
+        .node_rect(vl_root)
+        .expect("vl rect");
+    let empty_pos = LogicalPoint::new(
+        px(vl_rect.origin.x.0 + 40.0),
+        px(vl_rect.origin.y.0 + 200.0),
+    );
+    let target_scroll = app.inject_input(
+        win,
+        InputKind::Scroll {
+            position: empty_pos,
+            delta: ScrollDelta::Pixels(LogicalPoint::new(px(0.0), px(45.0))),
+            phase: ScrollPhase::Update,
+            modifiers: Modifiers::empty(),
+        },
+    );
+    assert!(target_scroll.handled);
+    assert_eq!(seen_dy.borrow().as_slice(), &[45.0]);
+
+    seen_dy.borrow_mut().clear();
+    let shift_horiz = app.inject_input(
+        win,
+        InputKind::Scroll {
+            position: empty_pos,
+            delta: ScrollDelta::Pixels(LogicalPoint::new(px(0.0), px(80.0))),
+            phase: ScrollPhase::Update,
+            modifiers: Modifiers::SHIFT,
+        },
+    );
+    assert!(shift_horiz.scroll_changed);
+    assert!(seen_dy.borrow().is_empty());
+    assert!((app.window(win).unwrap().scroll_offset(h_vp).x.0 - 80.0).abs() < 0.5);
+}

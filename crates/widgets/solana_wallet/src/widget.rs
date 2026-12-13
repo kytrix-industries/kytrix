@@ -415,8 +415,13 @@ impl SolanaWalletWidget {
                 UiAction::DeleteAddress(address) => self.submit_delete_address(address, ctx),
                 UiAction::RefreshSelections => self.request_fetch_selections(ctx),
                 UiAction::ScrollBody(delta_y) => {
-                    self.scroll_y = (self.scroll_y - delta_y).max(0.0);
-                    self.body_dirty = true;
+                    if delta_y.is_finite() && delta_y != 0.0 {
+                        let next = (self.scroll_y + delta_y).max(0.0);
+                        if (next - self.scroll_y).abs() > 0.25 {
+                            self.scroll_y = next;
+                            self.body_dirty = true;
+                        }
+                    }
                 }
                 UiAction::ScrollDialogList(delta_y) => {
                     if let Some(dialog) = self.dialog.as_mut() {

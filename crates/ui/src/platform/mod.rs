@@ -1,4 +1,5 @@
 pub mod host;
+pub(crate) mod scroll;
 pub mod types;
 
 #[cfg(target_os = "windows")]

@@ -893,9 +893,15 @@ fn grid_table_mode_toggle_config_dirty_and_table_virtual_wheel_scroll() {
         find_node_by_a11y(harness.window(), accesskit::Role::Grid, "data grid").expect("grid node");
     let cx = grid_node.x + grid_node.width * 0.5;
     let cy = grid_node.y + grid_node.height * 0.5;
-    harness.wheel_px(cx, cy, 0.0, -600.0, Modifiers::empty());
+    harness.wheel_px(cx, cy, 0.0, 600.0, Modifiers::empty());
     harness.pump_frames(3, 16.6);
     assert_contains_text(harness.window(), "Global Index 23");
+    assert_no_visible_text_overlap(harness.window());
+
+    harness.wheel_px(cx, cy, 0.0, -600.0, Modifiers::empty());
+    harness.pump_frames(3, 16.6);
+    assert_not_contains_text(harness.window(), "Global Index 23");
+    assert_contains_text(harness.window(), "Global Index 00");
     assert_no_visible_text_overlap(harness.window());
 
     harness.resize(1280.0, 800.0);

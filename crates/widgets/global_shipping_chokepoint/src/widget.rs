@@ -388,7 +388,7 @@ impl GlobalShippingChokepointWidget {
                     position.x.value() - origin[0],
                     position.y.value() - origin[1],
                 ];
-                let factor = if delta_y > 0.0 {
+                let factor = if delta_y < 0.0 {
                     WHEEL_ZOOM_STEP
                 } else {
                     1.0 / WHEEL_ZOOM_STEP

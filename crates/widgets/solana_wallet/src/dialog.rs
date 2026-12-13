@@ -118,8 +118,13 @@ impl ManageAddressesDialog {
     }
 
     pub fn scroll_list(&mut self, delta_y: f32) {
-        self.list_scroll_y = (self.list_scroll_y - delta_y).max(0.0);
-        self.body_dirty = true;
+        if delta_y.is_finite() && delta_y != 0.0 {
+            let next = (self.list_scroll_y + delta_y).max(0.0);
+            if (next - self.list_scroll_y).abs() > 0.25 {
+                self.list_scroll_y = next;
+                self.body_dirty = true;
+            }
+        }
     }
 
     pub fn mark_body_dirty(&mut self) {

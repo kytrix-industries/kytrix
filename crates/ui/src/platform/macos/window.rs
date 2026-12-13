@@ -18,8 +18,7 @@ use crate::{
     app::Window,
     error::{EngineError, PlatformError},
     event::{
-        EditorImeSnapshot, InputKind, KeyCode, KeyState, Modifiers, PointerButton, ScrollDelta,
-        ScrollPhase,
+        EditorImeSnapshot, InputKind, KeyCode, KeyState, Modifiers, PointerButton, ScrollPhase,
     },
     math::{LogicalPoint, LogicalSize, ScaleFactor, px},
     platform::{
@@ -31,6 +30,7 @@ use crate::{
             event_loop::MacOsEventLoop,
             ime::{KytrixView, MacOsImeAction, MacOsImeState, MacOsViewIvars},
         },
+        scroll::normalize_macos_wheel,
         types::{ChromeLayout, Clipboard, PlatformHost},
     },
     render::wgpu_backend::{WgpuBackendMode, WgpuRenderer},
@@ -419,23 +419,18 @@ impl MacOsWindow {
                 });
             }
             NSEventType::ScrollWheel => {
-                let delta = if ev.hasPreciseScrollingDeltas() {
-                    ScrollDelta::Pixels(LogicalPoint::new(
-                        px(-ev.scrollingDeltaX() as f32),
-                        px(-ev.scrollingDeltaY() as f32),
-                    ))
-                } else {
-                    ScrollDelta::Lines {
-                        x: ev.scrollingDeltaX() as f32,
-                        y: ev.scrollingDeltaY() as f32,
-                    }
-                };
-                self.pending_inputs.push(InputKind::Scroll {
-                    position,
-                    delta,
-                    phase: translate_scroll_phase(ev.phase(), ev.momentumPhase()),
-                    modifiers,
-                });
+                if let Some(delta) = normalize_macos_wheel(
+                    ev.hasPreciseScrollingDeltas(),
+                    ev.scrollingDeltaX(),
+                    ev.scrollingDeltaY(),
+                ) {
+                    self.pending_inputs.push(InputKind::Scroll {
+                        position,
+                        delta,
+                        phase: translate_scroll_phase(ev.phase(), ev.momentumPhase()),
+                        modifiers,
+                    });
+                }
             }
             NSEventType::KeyDown | NSEventType::KeyUp => {
                 let down = ev.r#type() == NSEventType::KeyDown;

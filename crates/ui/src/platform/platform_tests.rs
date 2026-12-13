@@ -1,3 +1,4 @@
+use proptest::prelude::*;
 #[cfg(target_os = "windows")]
 use std::sync::{
     Arc,
@@ -8,8 +9,6 @@ use std::sync::{
 use accesskit::{Action, ActionHandler, ActionRequest, NodeId as A11yNodeId, TreeId};
 #[cfg(target_os = "windows")]
 use parking_lot::Mutex;
-#[cfg(target_os = "windows")]
-use proptest::prelude::*;
 #[cfg(target_os = "windows")]
 use windows::{
     Win32::{
@@ -35,9 +34,9 @@ use crate::{
     error::{PlatformError, RenderError},
     event::{
         Appearance, EditorImeSnapshot, ImeClause, ImeClauseKind, ImeEvent, InputKind, KeyCode,
-        KeyState, Modifiers, PointerButton, ScrollDelta,
+        KeyState, Modifiers, PointerButton,
     },
-    math::{LogicalRect, LogicalSize, ScaleFactor, px},
+    math::{LogicalRect, LogicalSize, ScaleFactor},
     platform::{
         host::{
             open_external_url, open_external_url_cmd, replace_url_opener, run_native_desktop,
@@ -72,8 +71,9 @@ use crate::{
             window::{
                 Win32Host, Win32Window, client_logical_size, decode_utf16_unit,
                 display_refresh_rate_hz, dpi_scale, map_vk_to_keycode, modifiers_from_key_state,
-                pointer_btn, read_hkcu_dword_is_dark, real_show_window, replace_dark_mode_reader,
-                replace_show_window, run_desktop_with, to_wide, win32_raw_window_handle,
+                pointer_btn, read_hkcu_dword_is_dark, real_show_window,
+                real_system_wheel_scroll_settings, replace_dark_mode_reader, replace_show_window,
+                replace_wheel_settings_reader, run_desktop_with, to_wide, win32_raw_window_handle,
             },
         },
     },
@@ -82,6 +82,14 @@ use crate::{
         ChromeRegions, Dispatcher, HostCommand, RuntimeContext, WindowConfig, WindowDelegate,
     },
     style::{Cursor, LayoutStyle, VisualStyle},
+};
+use crate::{
+    event::ScrollDelta,
+    math::{LogicalPoint, px},
+    platform::scroll::{
+        WIN32_DEFAULT_WHEEL_CHARS, WIN32_DEFAULT_WHEEL_LINES, WIN32_WHEEL_PAGESCROLL,
+        normalize_macos_wheel, normalize_wayland_axis, normalize_win32_wheel,
+    },
 };
 
 #[cfg(target_os = "windows")]
@@ -1389,28 +1397,52 @@ fn window_helpers_and_wndproc_complete() {
 
     let _ = send(
         WM_MOUSEWHEEL,
-        WPARAM((120u16 as usize) << 16),
+        WPARAM((120i16 as u16 as usize) << 16),
+        pack_pt(50, 50),
+    );
+    let _ = send(
+        WM_MOUSEWHEEL,
+        WPARAM(((-120i16) as u16 as usize) << 16),
         pack_pt(50, 50),
     );
     let _ = send(
         WM_MOUSEHWHEEL,
-        WPARAM((120u16 as usize) << 16),
+        WPARAM((120i16 as u16 as usize) << 16),
+        pack_pt(50, 50),
+    );
+    let _ = send(
+        WM_MOUSEHWHEEL,
+        WPARAM(((-120i16) as u16 as usize) << 16),
         pack_pt(50, 50),
     );
     let scroll_evs = win.drain_inputs();
     assert!(scroll_evs.iter().any(|e| matches!(
         e,
         InputKind::Scroll {
-            delta: ScrollDelta::Lines { x, y },
+            delta: ScrollDelta::Lines { x, y } | ScrollDelta::Pages { x, y },
+            ..
+        } if *x == 0.0 && *y < 0.0
+    )));
+    assert!(scroll_evs.iter().any(|e| matches!(
+        e,
+        InputKind::Scroll {
+            delta: ScrollDelta::Lines { x, y } | ScrollDelta::Pages { x, y },
             ..
         } if *x == 0.0 && *y > 0.0
     )));
     assert!(scroll_evs.iter().any(|e| matches!(
         e,
         InputKind::Scroll {
-            delta: ScrollDelta::Lines { x, y },
+            delta: ScrollDelta::Lines { x, y } | ScrollDelta::Pages { x, y },
             ..
         } if *x > 0.0 && *y == 0.0
+    )));
+    assert!(scroll_evs.iter().any(|e| matches!(
+        e,
+        InputKind::Scroll {
+            delta: ScrollDelta::Lines { x, y } | ScrollDelta::Pages { x, y },
+            ..
+        } if *x < 0.0 && *y == 0.0
     )));
 
     let _ = send(WM_KEYDOWN, WPARAM(VK_PROCESSKEY.0 as usize), LPARAM(0));
@@ -1863,4 +1895,265 @@ fn win32_custom_grab_and_grabbing_cursors_are_distinct_dpi_scaled_and_leak_free(
         after_user <= before_user + 16,
         "USER handles grew from {before_user} to {after_user}"
     );
+}
+
+#[test]
+fn platform_scroll_normalization_truth_table_for_all_operating_systems() {
+    assert_eq!(
+        normalize_win32_wheel(
+            false,
+            -120,
+            WIN32_DEFAULT_WHEEL_LINES,
+            WIN32_DEFAULT_WHEEL_CHARS
+        ),
+        Some(ScrollDelta::Lines { x: 0.0, y: 3.0 })
+    );
+    assert_eq!(
+        normalize_win32_wheel(
+            false,
+            120,
+            WIN32_DEFAULT_WHEEL_LINES,
+            WIN32_DEFAULT_WHEEL_CHARS
+        ),
+        Some(ScrollDelta::Lines { x: 0.0, y: -3.0 })
+    );
+    assert_eq!(
+        normalize_win32_wheel(false, -30, 3, 3),
+        Some(ScrollDelta::Lines { x: 0.0, y: 0.75 })
+    );
+    assert_eq!(
+        normalize_win32_wheel(false, 60, 6, 3),
+        Some(ScrollDelta::Lines { x: 0.0, y: -3.0 })
+    );
+    assert_eq!(normalize_win32_wheel(false, -120, 0, 3), None);
+    assert_eq!(normalize_win32_wheel(false, 0, 3, 3), None);
+    assert_eq!(
+        normalize_win32_wheel(false, -120, WIN32_WHEEL_PAGESCROLL, 3),
+        Some(ScrollDelta::Pages { x: 0.0, y: 1.0 })
+    );
+    assert_eq!(
+        normalize_win32_wheel(false, 120, WIN32_WHEEL_PAGESCROLL, 3),
+        Some(ScrollDelta::Pages { x: 0.0, y: -1.0 })
+    );
+    assert_eq!(
+        normalize_win32_wheel(true, 120, 3, 4),
+        Some(ScrollDelta::Lines { x: 4.0, y: 0.0 })
+    );
+    assert_eq!(
+        normalize_win32_wheel(true, -120, 3, 4),
+        Some(ScrollDelta::Lines { x: -4.0, y: 0.0 })
+    );
+    assert_eq!(normalize_win32_wheel(true, 120, 3, 0), None);
+    assert_eq!(
+        normalize_win32_wheel(true, 120, 3, WIN32_WHEEL_PAGESCROLL),
+        Some(ScrollDelta::Pages { x: 1.0, y: 0.0 })
+    );
+
+    for (raw_x, raw_y) in [
+        (0.0, -10.0),
+        (0.0, 10.0),
+        (-8.0, 0.0),
+        (8.0, 0.0),
+        (-4.0, -6.0),
+        (4.0, 6.0),
+    ] {
+        let precise = normalize_macos_wheel(true, raw_x, raw_y).expect("precise macos scroll");
+        let discrete = normalize_macos_wheel(false, raw_x, raw_y).expect("discrete macos scroll");
+        let (px_x, px_y) = match precise {
+            ScrollDelta::Pixels(p) => (p.x.0, p.y.0),
+            other => panic!("expected Pixels, got {other:?}"),
+        };
+        let (ln_x, ln_y) = match discrete {
+            ScrollDelta::Lines { x, y } => (x, y),
+            other => panic!("expected Lines, got {other:?}"),
+        };
+        assert_eq!(px_x, -(raw_x as f32));
+        assert_eq!(px_y, -(raw_y as f32));
+        assert_eq!(ln_x, px_x);
+        assert_eq!(ln_y, px_y);
+        assert!(!px_x.is_sign_negative() || px_x < 0.0);
+        assert!(!px_y.is_sign_negative() || px_y < 0.0);
+        assert!(!ln_x.is_sign_negative() || ln_x < 0.0);
+        assert!(!ln_y.is_sign_negative() || ln_y < 0.0);
+    }
+    assert_eq!(normalize_macos_wheel(true, 0.0, 0.0), None);
+    assert_eq!(normalize_macos_wheel(false, 0.0, 0.0), None);
+    assert_eq!(normalize_macos_wheel(true, f64::NAN, f64::INFINITY), None);
+
+    assert_eq!(
+        normalize_wayland_axis(false, 12.0),
+        Some(ScrollDelta::Pixels(LogicalPoint::new(px(0.0), px(12.0))))
+    );
+    assert_eq!(
+        normalize_wayland_axis(false, -12.0),
+        Some(ScrollDelta::Pixels(LogicalPoint::new(px(0.0), px(-12.0))))
+    );
+    assert_eq!(
+        normalize_wayland_axis(true, 15.0),
+        Some(ScrollDelta::Pixels(LogicalPoint::new(px(15.0), px(0.0))))
+    );
+    assert_eq!(
+        normalize_wayland_axis(true, -15.0),
+        Some(ScrollDelta::Pixels(LogicalPoint::new(px(-15.0), px(0.0))))
+    );
+    assert_eq!(normalize_wayland_axis(false, 0.0), None);
+    assert_eq!(normalize_wayland_axis(true, f64::NAN), None);
+}
+
+proptest! {
+    #[test]
+    fn platform_scroll_normalization_sign_invariants(
+        raw_delta in any::<i16>().prop_filter("non-zero", |&v| v != 0),
+        step in 1u32..=100u32,
+        mac_dx in -500.0f64..=500.0f64,
+        mac_dy in -500.0f64..=500.0f64,
+    ) {
+        let v = normalize_win32_wheel(false, raw_delta, step, step).expect("vertical win32");
+        if let ScrollDelta::Lines { x, y } = v {
+            prop_assert_eq!(x, 0.0);
+            prop_assert!(y.is_finite());
+            if raw_delta < 0 {
+                prop_assert!(y > 0.0);
+            } else {
+                prop_assert!(y < 0.0);
+            }
+        } else {
+            prop_assert!(false, "expected Lines");
+        }
+
+        let h = normalize_win32_wheel(true, raw_delta, step, step).expect("horizontal win32");
+        if let ScrollDelta::Lines { x, y } = h {
+            prop_assert_eq!(y, 0.0);
+            prop_assert!(x.is_finite());
+            if raw_delta > 0 {
+                prop_assert!(x > 0.0);
+            } else {
+                prop_assert!(x < 0.0);
+            }
+        } else {
+            prop_assert!(false, "expected Lines");
+        }
+
+        let vp = normalize_win32_wheel(false, raw_delta, WIN32_WHEEL_PAGESCROLL, step)
+            .expect("page win32");
+        if let ScrollDelta::Pages { x, y } = vp {
+            prop_assert_eq!(x, 0.0);
+            if raw_delta < 0 {
+                prop_assert!(y > 0.0);
+            } else {
+                prop_assert!(y < 0.0);
+            }
+        } else {
+            prop_assert!(false, "expected Pages");
+        }
+
+        let mac_p = normalize_macos_wheel(true, mac_dx, mac_dy);
+        let mac_l = normalize_macos_wheel(false, mac_dx, mac_dy);
+        prop_assert_eq!(mac_p.is_some(), mac_l.is_some());
+        if let (Some(ScrollDelta::Pixels(p)), Some(ScrollDelta::Lines { x, y })) = (mac_p, mac_l) {
+            prop_assert_eq!(p.x.0, x);
+            prop_assert_eq!(p.y.0, y);
+        }
+    }
+}
+
+#[cfg(target_os = "windows")]
+#[test]
+fn win32_wheel_spi_settings_and_wm_settingchange_live_refresh() {
+    let _guard = HOOK_LOCK.lock();
+    let _ = real_system_wheel_scroll_settings();
+
+    static ACTIVE_SETTINGS: Mutex<(u32, u32)> = Mutex::new((3, 3));
+    fn mocked_wheel_settings() -> (u32, u32) {
+        *ACTIVE_SETTINGS.lock()
+    }
+
+    *ACTIVE_SETTINGS.lock() = (3, 3);
+    let prev_reader = replace_wheel_settings_reader(mocked_wheel_settings);
+    let cfg = WindowConfig {
+        title: "kytrix-win32-wheel-spi-test".into(),
+        size: LogicalSize::new(px(320.0), px(200.0)),
+        ..WindowConfig::default()
+    };
+    let mut win = Win32Window::create_hidden(&cfg, Dispatcher::new()).expect("hidden win");
+    let hwnd = win.hwnd();
+    let send = |msg, wp, lp| unsafe { SendMessageW(hwnd, msg, Some(wp), Some(lp)) };
+    let pt = pack_pt(60, 60);
+    let _ = win.drain_inputs();
+
+    let _ = send(WM_MOUSEWHEEL, WPARAM(((-120i16) as u16 as usize) << 16), pt);
+    let _ = send(WM_MOUSEWHEEL, WPARAM((120i16 as u16 as usize) << 16), pt);
+    let _ = send(WM_MOUSEHWHEEL, WPARAM((120i16 as u16 as usize) << 16), pt);
+    let evs = win.drain_inputs();
+    assert_eq!(evs.len(), 3);
+    assert!(matches!(
+        evs[0],
+        InputKind::Scroll {
+            delta: ScrollDelta::Lines { x, y },
+            ..
+        } if x == 0.0 && (y - 3.0).abs() < 1e-5
+    ));
+    assert!(matches!(
+        evs[1],
+        InputKind::Scroll {
+            delta: ScrollDelta::Lines { x, y },
+            ..
+        } if x == 0.0 && (y + 3.0).abs() < 1e-5
+    ));
+    assert!(matches!(
+        evs[2],
+        InputKind::Scroll {
+            delta: ScrollDelta::Lines { x, y },
+            ..
+        } if (x - 3.0).abs() < 1e-5 && y == 0.0
+    ));
+
+    *ACTIVE_SETTINGS.lock() = (6, 4);
+    let _ = send(WM_SETTINGCHANGE, WPARAM(0), LPARAM(0));
+    let _ = send(WM_MOUSEWHEEL, WPARAM(((-120i16) as u16 as usize) << 16), pt);
+    let _ = send(WM_MOUSEHWHEEL, WPARAM((120i16 as u16 as usize) << 16), pt);
+    let evs2 = win.drain_inputs();
+    assert!(evs2.iter().any(|e| matches!(
+        e,
+        InputKind::Scroll {
+            delta: ScrollDelta::Lines { x, y },
+            ..
+        } if *x == 0.0 && (*y - 6.0).abs() < 1e-5
+    )));
+    assert!(evs2.iter().any(|e| matches!(
+        e,
+        InputKind::Scroll {
+            delta: ScrollDelta::Lines { x, y },
+            ..
+        } if (*x - 4.0).abs() < 1e-5 && *y == 0.0
+    )));
+
+    *ACTIVE_SETTINGS.lock() = (WIN32_WHEEL_PAGESCROLL, 3);
+    let _ = send(WM_SETTINGCHANGE, WPARAM(0), LPARAM(0));
+    let _ = send(WM_MOUSEWHEEL, WPARAM(((-120i16) as u16 as usize) << 16), pt);
+    let _ = send(WM_MOUSEWHEEL, WPARAM((120i16 as u16 as usize) << 16), pt);
+    let evs3 = win.drain_inputs();
+    assert!(evs3.iter().any(|e| matches!(
+        e,
+        InputKind::Scroll {
+            delta: ScrollDelta::Pages { x, y },
+            ..
+        } if *x == 0.0 && (*y - 1.0).abs() < 1e-5
+    )));
+    assert!(evs3.iter().any(|e| matches!(
+        e,
+        InputKind::Scroll {
+            delta: ScrollDelta::Pages { x, y },
+            ..
+        } if *x == 0.0 && (*y + 1.0).abs() < 1e-5
+    )));
+
+    *ACTIVE_SETTINGS.lock() = (0, 0);
+    let _ = send(WM_SETTINGCHANGE, WPARAM(0), LPARAM(0));
+    let _ = win.drain_inputs();
+    let _ = send(WM_MOUSEWHEEL, WPARAM(((-120i16) as u16 as usize) << 16), pt);
+    let _ = send(WM_MOUSEHWHEEL, WPARAM((120i16 as u16 as usize) << 16), pt);
+    assert!(win.drain_inputs().is_empty());
+
+    let _ = replace_wheel_settings_reader(prev_reader);
 }

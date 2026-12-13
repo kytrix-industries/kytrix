@@ -21,8 +21,7 @@ use crate::{
     app::Window,
     error::{EngineError, PlatformError},
     event::{
-        EditorImeSnapshot, InputKind, KeyCode, KeyState, Modifiers, PointerButton, ScrollDelta,
-        ScrollPhase,
+        EditorImeSnapshot, InputKind, KeyCode, KeyState, Modifiers, PointerButton, ScrollPhase,
     },
     math::{LogicalPoint, LogicalSize, ScaleFactor, px},
     platform::{
@@ -33,6 +32,7 @@ use crate::{
             event_loop::{WaylandEventLoop, init_err},
             ime::WaylandImeState,
         },
+        scroll::normalize_wayland_axis,
         types::{ChromeLayout, Clipboard, PlatformHost},
     },
     render::wgpu_backend::{WgpuBackendMode, WgpuRenderer},
@@ -491,17 +491,17 @@ impl Dispatch<wl_pointer::WlPointer, ()> for WaylandState {
                 value,
                 ..
             } => {
-                let delta = if matches!(axis, wl_pointer::Axis::HorizontalScroll) {
-                    ScrollDelta::Pixels(LogicalPoint::new(px(value as f32), px(0.0)))
-                } else {
-                    ScrollDelta::Pixels(LogicalPoint::new(px(0.0), px(value as f32)))
-                };
-                state.pending_inputs.push(InputKind::Scroll {
-                    position: state.pointer_pos,
-                    delta,
-                    phase: ScrollPhase::Update,
-                    modifiers: state.modifiers,
-                });
+                if let Some(delta) = normalize_wayland_axis(
+                    matches!(axis, wl_pointer::Axis::HorizontalScroll),
+                    value,
+                ) {
+                    state.pending_inputs.push(InputKind::Scroll {
+                        position: state.pointer_pos,
+                        delta,
+                        phase: ScrollPhase::Update,
+                        modifiers: state.modifiers,
+                    });
+                }
             }
             _ => {}
         }

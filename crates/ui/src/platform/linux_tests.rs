@@ -21,7 +21,9 @@ use xkbcommon::xkb;
 
 use crate::{
     app::App,
-    event::{EditorImeSnapshot, ImeEvent, InputKind, KeyCode, KeyState, PointerButton},
+    event::{
+        EditorImeSnapshot, ImeEvent, InputKind, KeyCode, KeyState, PointerButton, ScrollDelta,
+    },
     math::{LogicalRect, LogicalSize, ScaleFactor, px},
     platform::{
         host::{open_external_url, open_external_url_cmd, replace_url_opener, spawn_detached},
@@ -635,6 +637,20 @@ fn wayland_host_mock_server_events_lifecycle_and_errors() {
             state: KeyState::Down,
             ..
         }
+    )));
+    assert!(inputs.iter().any(|i| matches!(
+        i,
+        InputKind::Scroll {
+            delta: ScrollDelta::Pixels(p),
+            ..
+        } if p.x.0 == 0.0 && (p.y.0 - 12.0).abs() < 1e-4
+    )));
+    assert!(inputs.iter().any(|i| matches!(
+        i,
+        InputKind::Scroll {
+            delta: ScrollDelta::Pixels(p),
+            ..
+        } if (p.x.0 - 12.0).abs() < 1e-4 && p.y.0 == 0.0
     )));
     assert!(inputs.iter().any(|i| matches!(i, InputKind::Ime(_))));
     assert!(host.is_maximized());

@@ -2233,7 +2233,10 @@ fn wire_book_scroll(
     let wake = dispatcher.clone();
     ui.window
         .on_event(book_content, EventPhase::Bubble, move |ev, _| {
-            if let RoutedEvent::Scroll { delta_y, .. } = ev.event {
+            if let RoutedEvent::Scroll { delta_y, .. } = ev.event
+                && delta_y.is_finite()
+                && delta_y != 0.0
+            {
                 q.borrow_mut().push(WidgetAction::ScrollBook(delta_y));
                 wake.wake();
                 return Propagation::Stop;

@@ -464,9 +464,14 @@ impl Widget for WatchListWidget {
                     UiAction::RetryEntry(key) => self.handle_retry_entry(&key, ctx),
                     UiAction::RemoveEntry(key) => self.handle_remove_entry(&key, ctx),
                     UiAction::ScrollTable { kind, delta_y } => {
-                        let next = (self.scroll.get(kind) - delta_y).max(0.0);
-                        self.scroll.set(kind, next);
-                        self.ui_dirty = true;
+                        if delta_y.is_finite() && delta_y != 0.0 {
+                            let prev = self.scroll.get(kind);
+                            let next = (prev + delta_y).max(0.0);
+                            if (next - prev).abs() > 0.25 {
+                                self.scroll.set(kind, next);
+                                self.ui_dirty = true;
+                            }
+                        }
                     }
                 }
             }

@@ -904,7 +904,7 @@ fn wire_map_pointer_events(
             }
             RoutedEvent::Scroll {
                 position, delta_y, ..
-            } => {
+            } if delta_y.is_finite() && delta_y != 0.0 => {
                 q.borrow_mut()
                     .push(UiAction::WheelZoom { position, delta_y });
                 d.wake();

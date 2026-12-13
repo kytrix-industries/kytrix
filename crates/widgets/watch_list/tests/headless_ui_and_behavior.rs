@@ -38,7 +38,7 @@ use widget::{
     test_support::{
         WidgetTestHarness, assert_contains_text, assert_has_a11y_role,
         assert_no_visible_text_overlap, assert_not_blank, assert_not_contains_text,
-        assert_region_changed, assert_region_non_uniform, find_node_by_text,
+        assert_region_changed, assert_region_non_uniform, find_node_by_a11y, find_node_by_text,
     },
 };
 
@@ -764,9 +764,14 @@ fn capacity_limit_at_100_entries_and_virtual_scroll() {
     assert_has_a11y_role(harness.window(), accesskit::Role::Grid, "data grid");
     assert_has_a11y_role(harness.window(), accesskit::Role::Row, "row 0");
 
-    harness.wheel_px(640.0, 400.0, 0.0, -300.0, Modifiers::empty());
+    harness.wheel_px(640.0, 400.0, 0.0, 600.0, Modifiers::empty());
     harness.pump_frames(3, 16.6);
+    assert!(find_node_by_a11y(harness.window(), accesskit::Role::Row, "row 0").is_none());
     assert_not_blank(&harness.readback());
+
+    harness.wheel_px(640.0, 400.0, 0.0, -600.0, Modifiers::empty());
+    harness.pump_frames(3, 16.6);
+    assert_has_a11y_role(harness.window(), accesskit::Role::Row, "row 0");
 
     harness
         .spy

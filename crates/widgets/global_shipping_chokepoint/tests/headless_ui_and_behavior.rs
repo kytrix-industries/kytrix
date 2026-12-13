@@ -792,7 +792,7 @@ fn signed_out_sign_in_keyframe_delta_filter_zoom_pan_attribution_and_hover_card(
     let center_x = map_node.x + map_node.width * 0.5;
     let center_y = map_node.y + map_node.height * 0.5;
     for _ in 0..4 {
-        harness.wheel_px(center_x, center_y, 0.0, 120.0, Modifiers::empty());
+        harness.wheel_px(center_x, center_y, 0.0, -120.0, Modifiers::empty());
     }
     assert!(harness.pump_until_idle(60).idle);
     let img_after_zoom = harness.readback();
@@ -992,7 +992,43 @@ fn locale_theme_warm_cache_restore_resize_and_standard_ui_gates() {
             map_node.x + map_node.width * 0.5,
             map_node.y + map_node.height * 0.5,
             0.0,
+            -120.0,
+            Modifiers::empty(),
+        );
+    }
+    harness.pump_frame(16.6);
+    let zoom_before_switch = a11y_value_of(
+        harness.window(),
+        accesskit::Role::Region,
+        "Global Shipping Chokepoint",
+    )
+    .expect("region zoom value");
+    assert!(!zoom_before_switch.ends_with("1.0x"));
+
+    for _ in 0..4 {
+        harness.wheel_px(
+            map_node.x + map_node.width * 0.5,
+            map_node.y + map_node.height * 0.5,
+            0.0,
             120.0,
+            Modifiers::empty(),
+        );
+    }
+    harness.pump_frame(16.6);
+    let zoom_after_out = a11y_value_of(
+        harness.window(),
+        accesskit::Role::Region,
+        "Global Shipping Chokepoint",
+    )
+    .expect("region zoom value after zoom out");
+    assert!(zoom_after_out.ends_with("1.0x"));
+
+    for _ in 0..3 {
+        harness.wheel_px(
+            map_node.x + map_node.width * 0.5,
+            map_node.y + map_node.height * 0.5,
+            0.0,
+            -120.0,
             Modifiers::empty(),
         );
     }

@@ -55,13 +55,19 @@ pub(crate) fn wire_scroll_bubble(
     node: NodeId,
     cb: Rc<RefCell<dyn FnMut(f32)>>,
 ) {
-    ctx.window.on_event(node, EventPhase::Bubble, move |ev, _| {
-        if let RoutedEvent::Scroll { delta_y, .. } = ev.event {
-            (cb.borrow_mut())(delta_y);
-            return Propagation::Stop;
-        }
-        Propagation::Continue
-    });
+    for phase in [EventPhase::Target, EventPhase::Bubble] {
+        let cb = Rc::clone(&cb);
+        ctx.window.on_event(node, phase, move |ev, _| {
+            if let RoutedEvent::Scroll { delta_y, .. } = ev.event
+                && delta_y.is_finite()
+                && delta_y != 0.0
+            {
+                (cb.borrow_mut())(delta_y);
+                return Propagation::Stop;
+            }
+            Propagation::Continue
+        });
+    }
 }
 
 pub(crate) fn wire_roving_keys(

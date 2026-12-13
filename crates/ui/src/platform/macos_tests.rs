@@ -12,7 +12,7 @@ use objc2_foundation::{NSAttributedString, NSString};
 use parking_lot::Mutex;
 
 use crate::{
-    event::{EditorImeSnapshot, ImeEvent, InputKind, Modifiers, ScrollPhase},
+    event::{EditorImeSnapshot, ImeEvent, InputKind, Modifiers, ScrollDelta, ScrollPhase},
     math::{LogicalPoint, LogicalRect, LogicalSize, px},
     platform::{
         host::{open_external_url, open_external_url_cmd, replace_url_opener, spawn_detached},
@@ -32,6 +32,7 @@ use crate::{
                 translate_scroll_phase,
             },
         },
+        scroll::normalize_macos_wheel,
         types::{ChromeLayout, Clipboard},
     },
     runtime::types::{Dispatcher, WindowConfig},
@@ -253,6 +254,18 @@ fn macos_host_chrome_clipboard_ime_and_translation_helpers() {
     assert_eq!(
         translate_scroll_phase(NSEventPhase::Changed, NSEventPhase::None),
         ScrollPhase::Update
+    );
+    assert_eq!(
+        normalize_macos_wheel(true, 0.0, -12.0),
+        Some(ScrollDelta::Pixels(LogicalPoint::new(px(0.0), px(12.0))))
+    );
+    assert_eq!(
+        normalize_macos_wheel(false, 0.0, -3.0),
+        Some(ScrollDelta::Lines { x: 0.0, y: 3.0 })
+    );
+    assert_eq!(
+        normalize_macos_wheel(false, 2.0, 0.0),
+        Some(ScrollDelta::Lines { x: -2.0, y: 0.0 })
     );
     for code in 0u16..=130u16 {
         let _ = translate_macos_keycode(code);

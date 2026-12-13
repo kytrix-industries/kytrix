@@ -698,12 +698,18 @@ fn live_sound_throttle_mute_toggle_fifty_item_cap_and_virtual_wheel_scroll() {
     .expect("virtual list");
     let cx = list_node.x + list_node.width * 0.5;
     let cy = list_node.y + list_node.height * 0.5;
-    harness.wheel_px(cx, cy, 0.0, -5000.0, Modifiers::empty());
+    harness.wheel_px(cx, cy, 0.0, 5000.0, Modifiers::empty());
     harness.pump_frames(3, 16.6);
 
     assert_contains_text(harness.window(), "Feed Item 06");
     assert_not_contains_text(harness.window(), "Feed Item 05");
     assert_not_contains_text(harness.window(), "Feed Item 55");
+    assert_no_visible_text_overlap(harness.window());
+
+    harness.wheel_px(cx, cy, 0.0, -5000.0, Modifiers::empty());
+    harness.pump_frames(3, 16.6);
+    assert_contains_text(harness.window(), "Feed Item 55");
+    assert_not_contains_text(harness.window(), "Feed Item 06");
     assert_no_visible_text_overlap(harness.window());
     assert!(harness.pump_until_idle(60).idle);
 }

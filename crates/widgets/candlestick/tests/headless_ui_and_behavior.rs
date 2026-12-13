@@ -495,7 +495,14 @@ fn layout_empty_tab_toolbars_visible_pane_header_clean_and_axis_corner_empty() {
     assert_not_contains_text(h.window(), "Indicators");
     assert_not_contains_text(h.window(), "Go to");
     assert_not_contains_text(h.window(), "Latest");
-    assert!(find_node_by_a11y(h.window(), accesskit::Role::ComboBox, "Candlestick interval").is_none());
+    assert!(
+        find_node_by_a11y(
+            h.window(),
+            accesskit::Role::ComboBox,
+            "Candlestick interval"
+        )
+        .is_none()
+    );
     assert!(find_node_by_a11y(h.window(), accesskit::Role::Button, "Indicators").is_none());
     assert!(find_node_by_a11y(h.window(), accesskit::Role::Button, "Go to date").is_none());
     assert!(find_node_by_a11y(h.window(), accesskit::Role::Button, "Go to latest").is_none());
@@ -2108,7 +2115,10 @@ fn visible_x_tick_labels(window: &ui::app::Window, hover_x_pill: NodeId) -> Vec<
             && let Some(txt) = window.text(child)
             && !txt.is_empty()
         {
-            out.push((rect.origin.x.value() + rect.size.width.value() * 0.5, SmolStr::new(txt)));
+            out.push((
+                rect.origin.x.value() + rect.size.width.value() * 0.5,
+                SmolStr::new(txt),
+            ));
         }
     }
     out.sort_by(|a, b| a.0.total_cmp(&b.0));
@@ -2430,7 +2440,8 @@ fn split_pane_resize_from_left_and_right_matches_tradingview_anchoring() {
         let hover_x_pill = find_hover_x_pill(h.window(), main0.row);
         let mid_y = main0.plot_rect.origin.y.value() + main0.plot_rect.size.height.value() * 0.5;
 
-        let pan_start_x = main0.plot_rect.origin.x.value() + main0.plot_rect.size.width.value() * 0.6;
+        let pan_start_x =
+            main0.plot_rect.origin.x.value() + main0.plot_rect.size.width.value() * 0.6;
         h.drag((pan_start_x, mid_y), (pan_start_x - 100.0, mid_y), 5);
         h.pump_frames(4, 16.6);
 
@@ -2450,8 +2461,14 @@ fn split_pane_resize_from_left_and_right_matches_tradingview_anchoring() {
         assert_eq!(splitters.len(), 1);
         let left_sp = &splitters[0];
         h.drag(
-            (left_sp.x + left_sp.width * 0.5, left_sp.y + left_sp.height * 0.5),
-            (left_sp.x + left_sp.width * 0.5 + 200.0, left_sp.y + left_sp.height * 0.5),
+            (
+                left_sp.x + left_sp.width * 0.5,
+                left_sp.y + left_sp.height * 0.5,
+            ),
+            (
+                left_sp.x + left_sp.width * 0.5 + 200.0,
+                left_sp.y + left_sp.height * 0.5,
+            ),
             8,
         );
         h.pump_frames(6, 16.6);
@@ -2486,7 +2503,10 @@ fn split_pane_resize_from_left_and_right_matches_tradingview_anchoring() {
         let cur_rect = main_after_left.plot_rect;
         for _ in 0..3 {
             h.drag(
-                (cur_rect.origin.x.value() + cur_rect.size.width.value() - 20.0, mid_y),
+                (
+                    cur_rect.origin.x.value() + cur_rect.size.width.value() - 20.0,
+                    mid_y,
+                ),
                 (cur_rect.origin.x.value() + 20.0, mid_y),
                 6,
             );
@@ -2495,8 +2515,14 @@ fn split_pane_resize_from_left_and_right_matches_tradingview_anchoring() {
         let splitters2 = workspace_splitters_sorted_by_x(h.window());
         let left_sp2 = &splitters2[0];
         h.drag(
-            (left_sp2.x + left_sp2.width * 0.5, left_sp2.y + left_sp2.height * 0.5),
-            (left_sp2.x + left_sp2.width * 0.5 + 140.0, left_sp2.y + left_sp2.height * 0.5),
+            (
+                left_sp2.x + left_sp2.width * 0.5,
+                left_sp2.y + left_sp2.height * 0.5,
+            ),
+            (
+                left_sp2.x + left_sp2.width * 0.5 + 140.0,
+                left_sp2.y + left_sp2.height * 0.5,
+            ),
             6,
         );
         h.pump_frames(6, 16.6);
@@ -2538,7 +2564,8 @@ fn split_pane_resize_from_left_and_right_matches_tradingview_anchoring() {
         let hover_x_pill = find_hover_x_pill(h.window(), main0.row);
         let mid_y = main0.plot_rect.origin.y.value() + main0.plot_rect.size.height.value() * 0.5;
 
-        let pan_start_x = main0.plot_rect.origin.x.value() + main0.plot_rect.size.width.value() * 0.6;
+        let pan_start_x =
+            main0.plot_rect.origin.x.value() + main0.plot_rect.size.width.value() * 0.6;
         h.drag((pan_start_x, mid_y), (pan_start_x - 100.0, mid_y), 5);
         h.pump_frames(4, 16.6);
 
@@ -2550,8 +2577,14 @@ fn split_pane_resize_from_left_and_right_matches_tradingview_anchoring() {
         assert_eq!(splitters.len(), 1);
         let right_sp = &splitters[0];
         h.drag(
-            (right_sp.x + right_sp.width * 0.5, right_sp.y + right_sp.height * 0.5),
-            (right_sp.x + right_sp.width * 0.5 - 200.0, right_sp.y + right_sp.height * 0.5),
+            (
+                right_sp.x + right_sp.width * 0.5,
+                right_sp.y + right_sp.height * 0.5,
+            ),
+            (
+                right_sp.x + right_sp.width * 0.5 - 200.0,
+                right_sp.y + right_sp.height * 0.5,
+            ),
             8,
         );
         h.pump_frames(6, 16.6);
@@ -2585,7 +2618,10 @@ fn split_pane_resize_from_left_and_right_matches_tradingview_anchoring() {
         let cur_rect = main_after_right.plot_rect;
         for _ in 0..3 {
             h.drag(
-                (cur_rect.origin.x.value() + cur_rect.size.width.value() - 20.0, mid_y),
+                (
+                    cur_rect.origin.x.value() + cur_rect.size.width.value() - 20.0,
+                    mid_y,
+                ),
                 (cur_rect.origin.x.value() + 20.0, mid_y),
                 6,
             );
@@ -2594,8 +2630,14 @@ fn split_pane_resize_from_left_and_right_matches_tradingview_anchoring() {
         let splitters2 = workspace_splitters_sorted_by_x(h.window());
         let right_sp2 = &splitters2[0];
         h.drag(
-            (right_sp2.x + right_sp2.width * 0.5, right_sp2.y + right_sp2.height * 0.5),
-            (right_sp2.x + right_sp2.width * 0.5 - 140.0, right_sp2.y + right_sp2.height * 0.5),
+            (
+                right_sp2.x + right_sp2.width * 0.5,
+                right_sp2.y + right_sp2.height * 0.5,
+            ),
+            (
+                right_sp2.x + right_sp2.width * 0.5 - 140.0,
+                right_sp2.y + right_sp2.height * 0.5,
+            ),
             6,
         );
         h.pump_frames(6, 16.6);
@@ -2707,7 +2749,11 @@ fn xaxis_drag_tradingview_direction_and_live_new_bar_follow_vs_history_lock() {
     h.click_text("Reset X");
     h.pump_frames(4, 16.6);
 
-    h.drag((plot_x0 + plot_w * 0.7, mid_y), (plot_x0 + plot_w * 0.7 - 200.0, mid_y), 6);
+    h.drag(
+        (plot_x0 + plot_w * 0.7, mid_y),
+        (plot_x0 + plot_w * 0.7 - 200.0, mid_y),
+        6,
+    );
     h.pump_frames(4, 16.6);
     let blank_last_x = plot_x0 + plot_w - 25.5 * 10.0;
     h.hover(blank_last_x, mid_y);
@@ -2854,7 +2900,9 @@ fn unloaded_market_hides_toolbars_and_chart_with_empty_state_and_recovers() {
         assert_not_contains_text(win, "Indicators");
         assert_not_contains_text(win, "Regular");
         assert_not_contains_text(win, "15m");
-        assert!(find_node_by_a11y(win, accesskit::Role::ComboBox, "Candlestick interval").is_none());
+        assert!(
+            find_node_by_a11y(win, accesskit::Role::ComboBox, "Candlestick interval").is_none()
+        );
         assert!(find_node_by_a11y(win, accesskit::Role::Button, "Indicators").is_none());
         assert!(find_node_by_a11y(win, accesskit::Role::Button, "Go to date").is_none());
         assert!(find_node_by_a11y(win, accesskit::Role::Button, "跳转到日期").is_none());
@@ -2932,4 +2980,128 @@ fn h_visible_chart_exists(win: &ui::app::Window) -> bool {
     ui::headless::dump_dom_nodes(win)
         .into_iter()
         .any(|n| n.visible && n.a11y_role == Some(accesskit::Role::Canvas))
+}
+
+fn yaxis_tick_span(win: &ui::app::Window, yaxis_box: NodeId) -> f64 {
+    let mut min_v = f64::INFINITY;
+    let mut max_v = f64::NEG_INFINITY;
+    for node in ui::headless::dump_dom_nodes(win) {
+        if !node.visible || win.z_index(node.id) != 0 || win.parent(node.id) != Some(yaxis_box) {
+            continue;
+        }
+        if let Some(txt) = win.text_content(node.id) {
+            let cleaned: String = txt.text.chars().filter(|c| *c != ',').collect();
+            if let Ok(v) = cleaned.trim().parse::<f64>()
+                && v.is_finite()
+            {
+                min_v = min_v.min(v);
+                max_v = max_v.max(v);
+            }
+        }
+    }
+    assert!(
+        min_v.is_finite() && max_v.is_finite() && max_v > min_v,
+        "expected numeric y-axis ticks, got min={min_v} max={max_v}"
+    );
+    max_v - min_v
+}
+
+fn hovered_ohlc_open(win: &ui::app::Window) -> f64 {
+    let text = ui::headless::dump_dom_nodes(win)
+        .into_iter()
+        .filter(|n| n.visible)
+        .filter_map(|n| win.text_content(n.id).map(|t| t.text.to_string()))
+        .find(|t| t.starts_with("O "))
+        .expect("OHLC legend text");
+    let raw = text
+        .strip_prefix("O ")
+        .and_then(|rest| rest.split_whitespace().next())
+        .expect("open token");
+    let cleaned: String = raw.chars().filter(|c| *c != ',').collect();
+    cleaned.parse::<f64>().expect("numeric open")
+}
+
+#[test]
+fn wheel_zoom_direction_matches_canonical_convention_on_plot_and_yaxis() {
+    let _g = COUNTER_GATE.read().unwrap();
+    let hub = Arc::new(MockCandlestickHub::new());
+    let sel = hub.setup_binance_btc(vec![Adjustment::None]);
+    let candles: Vec<Candle> = (0..600usize)
+        .map(|i| {
+            let open = 50_000.0 + i as f64 * 100.0;
+            Candle {
+                open_time: UnixMillis::new(1_700_000_000_000 + i as i64 * 60_000).unwrap(),
+                open: dec(open),
+                high: dec(open + 80.0),
+                low: dec(open - 40.0),
+                close: dec(open + 50.0),
+                volume: dec(200.0),
+                quote_volume: dec(1000.0),
+                is_closed: true,
+            }
+        })
+        .collect();
+    hub.set_on_candles(move |_| Ok(candles.clone()));
+    let mut h = build_loaded_harness(Arc::clone(&hub), Some(sel), CandlestickTabConfig::default());
+    h.pump_until(Duration::from_secs(3), |harness| {
+        harness.visible_texts().iter().any(|t| t.starts_with("O "))
+    });
+    h.pump_until_idle(40);
+
+    let main = inspect_pane(h.window(), "Candlestick");
+    let left_probe_x = main.plot_rect.origin.x.value() + 36.0;
+    let probe_y = main.plot_rect.origin.y.value() + main.plot_rect.size.height.value() * 0.5;
+    let right_anchor_x = main.plot_rect.origin.x.value() + main.plot_rect.size.width.value() - 36.0;
+
+    h.hover(left_probe_x, probe_y);
+    h.pump_frames(2, 16.6);
+    let open_initial = hovered_ohlc_open(h.window());
+
+    for _ in 0..6 {
+        h.wheel_px(right_anchor_x, probe_y, 0.0, -24.0, Modifiers::empty());
+    }
+    h.pump_frames(3, 16.6);
+    h.hover(left_probe_x, probe_y);
+    h.pump_frames(2, 16.6);
+    let open_zoomed_in = hovered_ohlc_open(h.window());
+    assert!(
+        open_zoomed_in > open_initial,
+        "wheel up (dy < 0) must zoom in so left-edge bar is newer/higher: initial={open_initial}, zoomed_in={open_zoomed_in}"
+    );
+
+    for _ in 0..12 {
+        h.wheel_px(right_anchor_x, probe_y, 0.0, 24.0, Modifiers::empty());
+    }
+    h.pump_frames(3, 16.6);
+    h.hover(left_probe_x, probe_y);
+    h.pump_frames(2, 16.6);
+    let open_zoomed_out = hovered_ohlc_open(h.window());
+    assert!(
+        open_zoomed_out < open_initial,
+        "wheel down (dy > 0) must zoom out so left-edge bar is older/lower: initial={open_initial}, zoomed_out={open_zoomed_out}"
+    );
+
+    let yx = main.yaxis_rect.origin.x.value() + main.yaxis_rect.size.width.value() * 0.5;
+    let yy = main.yaxis_rect.origin.y.value() + main.yaxis_rect.size.height.value() * 0.5;
+    let span_initial = yaxis_tick_span(h.window(), main.yaxis_box);
+
+    for _ in 0..12 {
+        h.wheel_px(yx, yy, 0.0, -24.0, Modifiers::empty());
+    }
+    h.pump_frames(3, 16.6);
+    let span_zoomed_in = yaxis_tick_span(h.window(), main.yaxis_box);
+    assert!(
+        span_zoomed_in < span_initial,
+        "y-axis wheel up (dy < 0) must zoom in (narrow price span): initial={span_initial}, zoomed_in={span_zoomed_in}"
+    );
+
+    for _ in 0..24 {
+        h.wheel_px(yx, yy, 0.0, 24.0, Modifiers::empty());
+    }
+    h.pump_frames(3, 16.6);
+    let span_zoomed_out = yaxis_tick_span(h.window(), main.yaxis_box);
+    assert!(
+        span_zoomed_out > span_initial,
+        "y-axis wheel down (dy > 0) must zoom out (widen price span): initial={span_initial}, zoomed_out={span_zoomed_out}"
+    );
 }

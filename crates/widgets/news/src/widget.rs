@@ -239,8 +239,11 @@ impl NewsWidget {
                 if !delta_y.is_finite() || delta_y == 0.0 {
                     return;
                 }
-                self.scroll_y = (self.scroll_y - delta_y).max(0.0);
-                self.body_dirty = true;
+                let next = (self.scroll_y + delta_y).max(0.0);
+                if (next - self.scroll_y).abs() > 0.25 {
+                    self.scroll_y = next;
+                    self.body_dirty = true;
+                }
             }
             UiAction::OpenLink(url) => {
                 ctx.host.open_url(url.as_str());

@@ -384,8 +384,13 @@ impl FinancialIndexWidget {
                 }
                 UiAction::SetMode(mode) => self.set_mode(mode, ctx),
                 UiAction::ScrollBody(delta_y) => {
-                    self.scroll_y = (self.scroll_y - delta_y).max(0.0);
-                    self.body_dirty = true;
+                    if delta_y.is_finite() && delta_y != 0.0 {
+                        let next = (self.scroll_y + delta_y).max(0.0);
+                        if (next - self.scroll_y).abs() > 0.25 {
+                            self.scroll_y = next;
+                            self.body_dirty = true;
+                        }
+                    }
                 }
             }
         }

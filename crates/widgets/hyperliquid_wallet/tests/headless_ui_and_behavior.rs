@@ -1221,3 +1221,139 @@ fn visual_gates_market_scheme_locale_resize_warm_cache_and_idle() {
     rig.block_spot_fetch.store(false, Ordering::Release);
     assert!(harness.pump_until_idle(120).idle);
 }
+
+#[test]
+fn wheel_scroll_direction_is_consistent_across_overview_detail_and_dialog() {
+    let rig_slot: Arc<Mutex<Option<Arc<FakeHyperliquidRig>>>> = Arc::new(Mutex::new(None));
+    let rig_init = Arc::clone(&rig_slot);
+    let digits = ['1', '2', '3', '4', '5', '6', '7', '8', '9', 'a'];
+    let addresses: Vec<EvmAddress> = digits.iter().map(|&d| wallet(d)).collect();
+    let first_hex = addresses[0].to_hex();
+    let last_hex = addresses[9].to_hex();
+    let now = now_ms();
+
+    let mut harness = WidgetTestHarness::for_widget::<HyperliquidWalletWidget>(
+        HyperliquidWalletConfig {
+            addresses: addresses.clone(),
+        },
+        move |_rt, services, _host| {
+            let rig = Arc::new(FakeHyperliquidRig::new());
+            for &addr in &addresses {
+                rig.seed_default_wallet(addr, now);
+            }
+            {
+                let mut map = rig.wallets.lock();
+                let entry = map.get_mut(&addresses[0]).expect("first wallet");
+                let base_fill = entry.fills[0].clone();
+                entry.fills = (1..=40u64)
+                    .map(|idx| HyperliquidUserFill {
+                        tid: 2000 + idx,
+                        price: dec(&format!("{}", 5000 + idx)),
+                        timestamp: ts(1_735_689_600_000 + idx as i64 * 1000),
+                        ..base_fill.clone()
+                    })
+                    .collect();
+            }
+            rig.load_hyperliquid();
+            rig.register_services(services);
+            *rig_init.lock() = Some(rig);
+        },
+    );
+
+    harness.resize(1280.0, 360.0);
+    harness.pump_until(Duration::from_secs(3), |h| {
+        find_node_by_a11y(h.window(), accesskit::Role::Group, first_hex.as_str()).is_some()
+    });
+    assert!(
+        find_node_by_a11y(harness.window(), accesskit::Role::Group, last_hex.as_str()).is_none()
+    );
+
+    let list_node = harness
+        .dom_nodes()
+        .into_iter()
+        .find(|n| n.visible && n.a11y_role == Some(accesskit::Role::List))
+        .expect("overview virtual list");
+    let lx = list_node.x + list_node.width * 0.5;
+    let ly = list_node.y + list_node.height * 0.5;
+
+    harness.wheel_px(lx, ly, 0.0, 5000.0, Modifiers::empty());
+    harness.pump_frames(3, 16.6);
+    assert!(
+        find_node_by_a11y(harness.window(), accesskit::Role::Group, last_hex.as_str()).is_some()
+    );
+    assert!(
+        find_node_by_a11y(harness.window(), accesskit::Role::Group, first_hex.as_str()).is_none()
+    );
+
+    harness.wheel_px(lx, ly, 0.0, -5000.0, Modifiers::empty());
+    harness.pump_frames(3, 16.6);
+    assert!(
+        find_node_by_a11y(harness.window(), accesskit::Role::Group, first_hex.as_str()).is_some()
+    );
+
+    let first_card =
+        find_node_by_a11y(harness.window(), accesskit::Role::Group, first_hex.as_str())
+            .expect("first wallet card");
+    harness.click(first_card.x + 80.0, first_card.y + 52.0);
+    harness.pump_until(Duration::from_secs(3), |h| {
+        h.visible_texts()
+            .iter()
+            .any(|t| t.contains("Recent trades"))
+    });
+    harness.click_a11y(accesskit::Role::Tab, "Recent trades");
+    harness.pump_until(Duration::from_secs(3), |h| {
+        h.visible_texts().iter().any(|t| t.contains("5,040"))
+    });
+    assert_not_contains_text(harness.window(), "5,001");
+
+    let grid_node = find_node_by_a11y(harness.window(), accesskit::Role::Grid, "data grid")
+        .expect("detail grid");
+    let gx = grid_node.x + grid_node.width * 0.5;
+    let gy = grid_node.y + grid_node.height * 0.5;
+    harness.wheel_px(gx, gy, 0.0, 5000.0, Modifiers::empty());
+    harness.pump_frames(3, 16.6);
+    assert_contains_text(harness.window(), "5,001");
+    assert_not_contains_text(harness.window(), "5,040");
+
+    harness.wheel_px(gx, gy, 0.0, -5000.0, Modifiers::empty());
+    harness.pump_frames(3, 16.6);
+    assert_contains_text(harness.window(), "5,040");
+    assert_not_contains_text(harness.window(), "5,001");
+
+    harness.click_a11y(accesskit::Role::Button, "Back to overview");
+    harness.pump_until(Duration::from_secs(2), |h| {
+        find_node_by_a11y(
+            h.window(),
+            accesskit::Role::Button,
+            "Manage monitored addresses",
+        )
+        .is_some()
+    });
+    harness.click_a11y(accesskit::Role::Button, "Manage monitored addresses");
+    harness.pump_until(Duration::from_secs(2), |h| {
+        find_node_by_a11y(
+            h.window(),
+            accesskit::Role::Dialog,
+            "Manage monitored addresses",
+        )
+        .is_some()
+    });
+
+    let dialog_list = harness
+        .dom_nodes()
+        .into_iter()
+        .rfind(|n| n.visible && n.a11y_role == Some(accesskit::Role::List))
+        .expect("dialog address list");
+    let dx = dialog_list.x + dialog_list.width * 0.5;
+    let dy = dialog_list.y + dialog_list.height * 0.5;
+    assert_contains_text(harness.window(), &first_hex[..10]);
+    assert_not_contains_text(harness.window(), &last_hex[..10]);
+
+    harness.wheel_px(dx, dy, 0.0, 5000.0, Modifiers::empty());
+    harness.pump_frames(3, 16.6);
+    assert_contains_text(harness.window(), &last_hex[..10]);
+
+    harness.wheel_px(dx, dy, 0.0, -5000.0, Modifiers::empty());
+    harness.pump_frames(3, 16.6);
+    assert_contains_text(harness.window(), &first_hex[..10]);
+}

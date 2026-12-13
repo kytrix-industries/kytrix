@@ -242,13 +242,23 @@ impl IndexSelector {
     }
 
     pub fn scroll_categories(&mut self, delta_y: f32) {
-        self.category_scroll_y = (self.category_scroll_y - delta_y).max(0.0);
-        self.body_dirty = true;
+        if delta_y.is_finite() && delta_y != 0.0 {
+            let next = (self.category_scroll_y + delta_y).max(0.0);
+            if (next - self.category_scroll_y).abs() > 0.25 {
+                self.category_scroll_y = next;
+                self.body_dirty = true;
+            }
+        }
     }
 
     pub fn scroll_list(&mut self, delta_y: f32) {
-        self.list_scroll_y = (self.list_scroll_y - delta_y).max(0.0);
-        self.body_dirty = true;
+        if delta_y.is_finite() && delta_y != 0.0 {
+            let next = (self.list_scroll_y + delta_y).max(0.0);
+            if (next - self.list_scroll_y).abs() > 0.25 {
+                self.list_scroll_y = next;
+                self.body_dirty = true;
+            }
+        }
     }
 
     pub fn confirmed_selection(&self) -> Option<Vec<SelectedFinancialIndex>> {
