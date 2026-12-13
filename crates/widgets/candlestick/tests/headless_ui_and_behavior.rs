@@ -3988,3 +3988,156 @@ fn top_toolbar_ticker_persists_across_timeframe_switch_and_tab_warm_cache() {
     h.pump_frames(2, 16.6);
     assert_contains_text(h.window(), "68,888.88");
 }
+
+#[test]
+fn timeframe_labels_localize_across_dropdown_quick_bar_and_tab_on_locale_switch() {
+    let _g = COUNTER_GATE.read().unwrap();
+    let hub = Arc::new(MockCandlestickHub::new());
+    let route = VenueRoute::new_static(VenueId::Binance, BINANCE_SPOT);
+    let caps = CapabilitySet::EMPTY.with(CapabilityId::Candlesticks);
+    let btc_key = ListingKey::new(route.clone(), "BTCUSDT");
+    hub.inner.set_catalog(
+        vec![ScopeDescriptor {
+            route: route.clone(),
+            capabilities: caps,
+            has_catalog: true,
+        }],
+        vec![ListingInfo {
+            key: btc_key.clone(),
+            kind: InstrumentKind::Spot,
+            status: ListingStatus::Trading,
+            base: SmolStr::new_static("BTC"),
+            quote: SmolStr::new_static("USDT"),
+            settle: None,
+            display_name: SmolStr::new_static("BTC/USDT"),
+            native_symbol: SmolStr::new_static("BTCUSDT"),
+            price_tick: parse_decimal("0.01").unwrap(),
+            qty_step: parse_decimal("0.001").unwrap(),
+            contract_size: None,
+            quantity_kind: QuantityKind::BaseUnits,
+            capabilities: caps,
+        }],
+    );
+    hub.inner.state.write().timeframes.insert(
+        route.clone(),
+        vec![
+            TimeFrame::Second1,
+            TimeFrame::Minute1,
+            TimeFrame::Minute15,
+            TimeFrame::Hour4,
+            TimeFrame::Day1,
+            TimeFrame::Week1,
+            TimeFrame::Month1,
+            TimeFrame::Quarter1,
+            TimeFrame::Year1,
+        ],
+    );
+    hub.inner
+        .state
+        .write()
+        .adjustments
+        .insert(route, vec![Adjustment::None]);
+    let last_tf = Arc::new(Mutex::new(TimeFrame::Minute1));
+    let tf_rec = Arc::clone(&last_tf);
+    hub.set_on_candles(move |q| {
+        *tf_rec.lock().unwrap() = q.timeframe;
+        Ok(make_candles(60, 1_700_000_000_000, 60_000))
+    });
+
+    let hub_for_setup = Arc::clone(&hub);
+    let mut h = WidgetTestHarness::for_tabbed_widget::<CandlestickWidget>(
+        vec![InstrumentTabSpec {
+            id: TabId::new_static("t-btc-i18n"),
+            selection: Some(InstrumentSelection::new(btc_key)),
+            pinned: true,
+            config: VersionedWidgetConfig::encode(&CandlestickTabConfig::default()).ok(),
+        }],
+        0,
+        move |_rt, services, host| {
+            let h2 = Arc::clone(&hub_for_setup);
+            host.set_instrument_formatter(move |sel| {
+                h2.inner
+                    .snapshot()
+                    .get(&sel.listing)
+                    .map(ListingInfo::unified_symbol)
+                    .unwrap_or_else(|| sel.listing.symbol.clone())
+            });
+            services
+                .insert::<dyn CatalogReader>(Arc::clone(&hub_for_setup) as Arc<dyn CatalogReader>);
+            services.insert::<dyn MarketDataSource>(
+                Arc::clone(&hub_for_setup) as Arc<dyn MarketDataSource>
+            );
+        },
+    );
+    h.pump_until(Duration::from_secs(3), |harness| {
+        harness.visible_texts().iter().any(|t| t.starts_with("O "))
+    });
+    h.pump_until_idle(30);
+
+    assert_contains_text(h.window(), "BTC/USDT · 1m");
+    let tf_en = find_node_by_a11y(
+        h.window(),
+        accesskit::Role::ComboBox,
+        "Candlestick interval",
+    )
+    .expect("en timeframe select");
+    assert_eq!(h.window().a11y_value(tf_en.id), Some("1m"));
+    assert_contains_text(h.window(), "15m");
+    assert_contains_text(h.window(), "4H");
+
+    h.set_language(Locale::ZhCn);
+    h.pump_frames(4, 16.6);
+
+    assert_contains_text(h.window(), "BTC/USDT · 1分钟");
+    assert_not_contains_text(h.window(), "BTC/USDT · 1m");
+    let tf_zh = find_node_by_a11y(h.window(), accesskit::Role::ComboBox, "K 线周期")
+        .expect("zh timeframe select");
+    assert_eq!(h.window().a11y_value(tf_zh.id), Some("1分钟"));
+    assert_contains_text(h.window(), "15分钟");
+    assert_contains_text(h.window(), "4小时");
+    assert_contains_text(h.window(), "1天");
+    assert_contains_text(h.window(), "1周");
+    assert_contains_text(h.window(), "1月");
+    assert_not_contains_text(h.window(), "15m");
+    assert_not_contains_text(h.window(), "4H");
+
+    h.click_text("15分钟");
+    h.pump_until(Duration::from_secs(2), |_| {
+        *last_tf.lock().unwrap() == TimeFrame::Minute15
+    });
+    h.pump_frames(4, 16.6);
+    assert_contains_text(h.window(), "BTC/USDT · 15分钟");
+    let tf_zh_15 = find_node_by_a11y(h.window(), accesskit::Role::ComboBox, "K 线周期")
+        .expect("zh timeframe select after quick click");
+    assert_eq!(h.window().a11y_value(tf_zh_15.id), Some("15分钟"));
+
+    h.click_a11y(accesskit::Role::ComboBox, "K 线周期");
+    h.pump_frames(3, 16.6);
+    assert!(find_node_by_a11y(h.window(), accesskit::Role::ListBoxOption, "1秒").is_some());
+    assert!(find_node_by_a11y(h.window(), accesskit::Role::ListBoxOption, "4小时").is_some());
+    assert!(find_node_by_a11y(h.window(), accesskit::Role::ListBoxOption, "1年").is_some());
+    let q1_zh = find_node_by_a11y(h.window(), accesskit::Role::ListBoxOption, "1季度")
+        .expect("zh 1季度 option");
+    h.click(q1_zh.x + q1_zh.width * 0.5, q1_zh.y + q1_zh.height * 0.5);
+    h.pump_until(Duration::from_secs(2), |_| {
+        *last_tf.lock().unwrap() == TimeFrame::Quarter1
+    });
+    h.pump_frames(4, 16.6);
+    assert_contains_text(h.window(), "BTC/USDT · 1季度");
+    let tf_zh_q1 = find_node_by_a11y(h.window(), accesskit::Role::ComboBox, "K 线周期")
+        .expect("zh timeframe select after dropdown pick");
+    assert_eq!(h.window().a11y_value(tf_zh_q1.id), Some("1季度"));
+
+    h.set_language(Locale::En);
+    h.pump_frames(4, 16.6);
+    assert_contains_text(h.window(), "BTC/USDT · 1Q");
+    let tf_en_q1 = find_node_by_a11y(
+        h.window(),
+        accesskit::Role::ComboBox,
+        "Candlestick interval",
+    )
+    .expect("en timeframe select after switching back");
+    assert_eq!(h.window().a11y_value(tf_en_q1.id), Some("1Q"));
+    assert_contains_text(h.window(), "15m");
+    assert_contains_text(h.window(), "4H");
+}

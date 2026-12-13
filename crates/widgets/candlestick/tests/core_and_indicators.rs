@@ -1,7 +1,9 @@
 use candlestick::{
     CandlePoint, CandleStore, CandlestickIndicatorConfig, CandlestickTabConfig, ChartTimeZone,
     IndicatorKind, PaneId, PaneWeights, PriceScaleMode, SubplotOrder,
-    config::{MAIN_WEIGHT_DEFAULT, PANE_WEIGHT_MAX, PANE_WEIGHT_MIN, SUB_WEIGHT_DEFAULT},
+    config::{
+        MAIN_WEIGHT_DEFAULT, PANE_WEIGHT_MAX, PANE_WEIGHT_MIN, SUB_WEIGHT_DEFAULT, timeframe_label,
+    },
     indicators::IndicatorEngine,
     scene::{
         SUB_BADGE_HEIGHT, SUB_BADGE_SLOT_H, SceneScratch, SubplotBadgeCandidate,
@@ -2068,5 +2070,42 @@ fn toolbar_ticker_capability_vs_candle_fusion_matrix() {
                 expected_fusion
             );
         }
+    }
+}
+
+#[test]
+fn timeframe_label_formats_all_variants_in_en_and_zh_cn() {
+    let en = make_test_lang(Locale::En);
+    let zh = make_test_lang(Locale::ZhCn);
+    let cases = [
+        (TimeFrame::Second1, "1s", "1秒"),
+        (TimeFrame::Minute1, "1m", "1分钟"),
+        (TimeFrame::Minute2, "2m", "2分钟"),
+        (TimeFrame::Minute3, "3m", "3分钟"),
+        (TimeFrame::Minute5, "5m", "5分钟"),
+        (TimeFrame::Minute10, "10m", "10分钟"),
+        (TimeFrame::Minute15, "15m", "15分钟"),
+        (TimeFrame::Minute20, "20m", "20分钟"),
+        (TimeFrame::Minute30, "30m", "30分钟"),
+        (TimeFrame::Minute45, "45m", "45分钟"),
+        (TimeFrame::Hour1, "1H", "1小时"),
+        (TimeFrame::Hour2, "2H", "2小时"),
+        (TimeFrame::Hour3, "3H", "3小时"),
+        (TimeFrame::Hour4, "4H", "4小时"),
+        (TimeFrame::Hour6, "6H", "6小时"),
+        (TimeFrame::Hour8, "8H", "8小时"),
+        (TimeFrame::Hour12, "12H", "12小时"),
+        (TimeFrame::Day1, "1D", "1天"),
+        (TimeFrame::Day2, "2D", "2天"),
+        (TimeFrame::Day3, "3D", "3天"),
+        (TimeFrame::Week1, "1W", "1周"),
+        (TimeFrame::Month1, "1M", "1月"),
+        (TimeFrame::Month3, "3M", "3月"),
+        (TimeFrame::Quarter1, "1Q", "1季度"),
+        (TimeFrame::Year1, "1Y", "1年"),
+    ];
+    for (tf, expected_en, expected_zh) in cases {
+        assert_eq!(timeframe_label(tf, &en).as_str(), expected_en);
+        assert_eq!(timeframe_label(tf, &zh).as_str(), expected_zh);
     }
 }

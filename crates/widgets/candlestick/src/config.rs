@@ -1,6 +1,7 @@
 use market_model::{Adjustment, TimeFrame};
 use serde::{Deserialize, Serialize};
-use widget::prelude::{WidgetConfig, WidgetConfigSchemaVersion};
+use smol_str::{SmolStr, format_smolstr};
+use widget::prelude::{LanguageState, WidgetConfig, WidgetConfigSchemaVersion};
 
 pub const PERIOD_MIN: u16 = 1;
 pub const PERIOD_MAX: u16 = 500;
@@ -643,34 +644,40 @@ pub fn quick_timeframes_for_route(supported: &[TimeFrame]) -> Vec<TimeFrame> {
     out
 }
 
-pub const fn timeframe_short_label(timeframe: TimeFrame) -> &'static str {
+const fn timeframe_count_and_unit_key(timeframe: TimeFrame) -> (u8, &'static str) {
     match timeframe {
-        TimeFrame::Second1 => "1s",
-        TimeFrame::Minute1 => "1m",
-        TimeFrame::Minute2 => "2m",
-        TimeFrame::Minute3 => "3m",
-        TimeFrame::Minute5 => "5m",
-        TimeFrame::Minute10 => "10m",
-        TimeFrame::Minute15 => "15m",
-        TimeFrame::Minute20 => "20m",
-        TimeFrame::Minute30 => "30m",
-        TimeFrame::Minute45 => "45m",
-        TimeFrame::Hour1 => "1H",
-        TimeFrame::Hour2 => "2H",
-        TimeFrame::Hour3 => "3H",
-        TimeFrame::Hour4 => "4H",
-        TimeFrame::Hour6 => "6H",
-        TimeFrame::Hour8 => "8H",
-        TimeFrame::Hour12 => "12H",
-        TimeFrame::Day1 => "1D",
-        TimeFrame::Day2 => "2D",
-        TimeFrame::Day3 => "3D",
-        TimeFrame::Week1 => "1W",
-        TimeFrame::Month1 => "1M",
-        TimeFrame::Month3 => "3M",
-        TimeFrame::Quarter1 => "1Q",
-        TimeFrame::Year1 => "1Y",
+        TimeFrame::Second1 => (1, "widget.candlestick.timeframe_unit.second"),
+        TimeFrame::Minute1 => (1, "widget.candlestick.timeframe_unit.minute"),
+        TimeFrame::Minute2 => (2, "widget.candlestick.timeframe_unit.minute"),
+        TimeFrame::Minute3 => (3, "widget.candlestick.timeframe_unit.minute"),
+        TimeFrame::Minute5 => (5, "widget.candlestick.timeframe_unit.minute"),
+        TimeFrame::Minute10 => (10, "widget.candlestick.timeframe_unit.minute"),
+        TimeFrame::Minute15 => (15, "widget.candlestick.timeframe_unit.minute"),
+        TimeFrame::Minute20 => (20, "widget.candlestick.timeframe_unit.minute"),
+        TimeFrame::Minute30 => (30, "widget.candlestick.timeframe_unit.minute"),
+        TimeFrame::Minute45 => (45, "widget.candlestick.timeframe_unit.minute"),
+        TimeFrame::Hour1 => (1, "widget.candlestick.timeframe_unit.hour"),
+        TimeFrame::Hour2 => (2, "widget.candlestick.timeframe_unit.hour"),
+        TimeFrame::Hour3 => (3, "widget.candlestick.timeframe_unit.hour"),
+        TimeFrame::Hour4 => (4, "widget.candlestick.timeframe_unit.hour"),
+        TimeFrame::Hour6 => (6, "widget.candlestick.timeframe_unit.hour"),
+        TimeFrame::Hour8 => (8, "widget.candlestick.timeframe_unit.hour"),
+        TimeFrame::Hour12 => (12, "widget.candlestick.timeframe_unit.hour"),
+        TimeFrame::Day1 => (1, "widget.candlestick.timeframe_unit.day"),
+        TimeFrame::Day2 => (2, "widget.candlestick.timeframe_unit.day"),
+        TimeFrame::Day3 => (3, "widget.candlestick.timeframe_unit.day"),
+        TimeFrame::Week1 => (1, "widget.candlestick.timeframe_unit.week"),
+        TimeFrame::Month1 => (1, "widget.candlestick.timeframe_unit.month"),
+        TimeFrame::Month3 => (3, "widget.candlestick.timeframe_unit.month"),
+        TimeFrame::Quarter1 => (1, "widget.candlestick.timeframe_unit.quarter"),
+        TimeFrame::Year1 => (1, "widget.candlestick.timeframe_unit.year"),
     }
+}
+
+pub fn timeframe_label(timeframe: TimeFrame, lang: &LanguageState) -> SmolStr {
+    let (count, unit_key) = timeframe_count_and_unit_key(timeframe);
+    let unit = lang.text(unit_key);
+    format_smolstr!("{count}{unit}")
 }
 
 pub const fn adjustment_label_key(adjustment: Adjustment) -> &'static str {

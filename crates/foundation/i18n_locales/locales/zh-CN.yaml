@@ -536,8 +536,6 @@ widget:
     axis_reset_y: 重置Y轴
     chart: K 线图
     contracts: 合约
-    days: 天
-    days_one: 天
     go_to: 跳转到日期
     go_to_date: 日期 (YYYY-MM-DD)
     go_to_invalid: 请输入有效的日期与时间
@@ -547,8 +545,6 @@ widget:
     go_to_preset_1w: 1周前
     go_to_time: 时间 (HH:MM)
     go_to_title: 前往指定时间
-    hours: 小时
-    hours_one: 小时
     indicator:
       add_line: 新增指标线
       d: D
@@ -580,22 +576,14 @@ widget:
       vol: VOL
       vol_description: 按 K 线涨跌方向展示对应周期成交量柱。
     indicators: 指标
-    minutes: 分钟
-    minutes_one: 分钟
-    months: 月
-    months_one: 月
     outcome_tokens: 结果代币
     pane_close: 关闭副图
     pane_move_down: 下移副图
     pane_move_up: 上移副图
-    quarters: 季度
-    quarters_one: 季度
     scale_linear: 常规
     scale_log: 对数
     scale_menu: 坐标系
     scale_percent: 百分比
-    seconds: 秒
-    seconds_one: 秒
     select_instrument: 选择标的
     select_instrument_prompt: 请选择标的以查看 K 线行情
     ticker:
@@ -614,12 +602,17 @@ widget:
       volume_24h_no_unit_prefix: '24小时成交量：'
       volume_24h_prefix: '24小时成交量（%{unit}）：'
     timeframe: K 线周期
+    timeframe_unit:
+      day: 天
+      hour: 小时
+      minute: 分钟
+      month: 月
+      quarter: 季度
+      second: 秒
+      week: 周
+      year: 年
     tz_local: 本机时区
     tz_menu: 时区
-    weeks: 周
-    weeks_one: 周
-    years: 年
-    years_one: 年
   categories:
     market: 行情
     monitoring: 监控

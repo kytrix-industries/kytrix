@@ -536,8 +536,6 @@ widget:
     axis_reset_y: Reset Y
     chart: Candlestick chart
     contracts: Contracts
-    days: Days
-    days_one: Day
     go_to: Go to date
     go_to_date: Date (YYYY-MM-DD)
     go_to_invalid: Enter a valid date and time
@@ -547,8 +545,6 @@ widget:
     go_to_preset_1w: 1W ago
     go_to_time: Time (HH:MM)
     go_to_title: Go to Date & Time
-    hours: Hours
-    hours_one: Hour
     indicator:
       add_line: Add line
       d: D
@@ -580,22 +576,14 @@ widget:
       vol: VOL
       vol_description: Displays traded volume bars colored by candle direction.
     indicators: Indicators
-    minutes: Minutes
-    minutes_one: Minute
-    months: Months
-    months_one: Month
     outcome_tokens: Outcome tokens
     pane_close: Close pane
     pane_move_down: Move pane down
     pane_move_up: Move pane up
-    quarters: Quarters
-    quarters_one: Quarter
     scale_linear: Regular
     scale_log: Logarithmic
     scale_menu: Price scale
     scale_percent: Percentage
-    seconds: Seconds
-    seconds_one: Second
     select_instrument: Select instrument
     select_instrument_prompt: Select an instrument to view candlestick data
     ticker:
@@ -614,12 +602,17 @@ widget:
       volume_24h_no_unit_prefix: '24h volume: '
       volume_24h_prefix: '24h volume (%{unit}): '
     timeframe: Candlestick interval
+    timeframe_unit:
+      day: D
+      hour: H
+      minute: m
+      month: M
+      quarter: Q
+      second: s
+      week: W
+      year: 'Y'
     tz_local: Local
     tz_menu: Time zone
-    weeks: Weeks
-    weeks_one: Week
-    years: Years
-    years_one: Year
   categories:
     market: Market
     monitoring: Monitoring

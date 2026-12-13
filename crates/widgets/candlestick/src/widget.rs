@@ -36,7 +36,7 @@ use widget::prelude::*;
 use crate::{
     config::{
         CandlestickTabConfig, ChartTimeZone, IndicatorKind, MAX_PANES, PaneId, PriceScaleMode,
-        adjustment_label_key, quick_timeframes_for_route, timeframe_short_label,
+        adjustment_label_key, quick_timeframes_for_route, timeframe_label,
     },
     goto_popover::{GoToAction, GoToPopoverHandle, open_goto_popover},
     indicators::IndicatorEngine,
@@ -365,7 +365,7 @@ impl InstrumentTabWidget for CandlestickWidget {
         match &tab.selection {
             Some(sel) => {
                 let sym = host.format_instrument(sel);
-                let tf = timeframe_short_label(tab.config.timeframe);
+                let tf = timeframe_label(tab.config.timeframe, &host.language);
                 format_smolstr!("{sym} · {tf}")
             }
             None => host.language.text("widget.candlestick.select_instrument"),
@@ -2562,10 +2562,7 @@ impl CandlestickWidget {
         let tf_options: Vec<SelectOption> = self
             .supported_timeframes
             .iter()
-            .map(|&tf| {
-                let lbl = timeframe_short_label(tf);
-                SelectOption::new(lbl, lbl)
-            })
+            .map(|&tf| SelectOption::new(tf.label(), timeframe_label(tf, lang)))
             .collect();
         let tf_selected = self
             .supported_timeframes
@@ -2573,7 +2570,7 @@ impl CandlestickWidget {
             .position(|&tf| tf == tab.config.timeframe);
         let tf_list = self.supported_timeframes.clone();
         let tf_act = Rc::clone(&self.actions);
-        let tf_label = SmolStr::new_static(timeframe_short_label(tab.config.timeframe));
+        let tf_label = timeframe_label(tab.config.timeframe, lang);
         let tf_btn = Select::new(tf_options, tf_selected)
             .size(ControlSize::Xs)
             .tone(SelectTone::Default)
@@ -2639,7 +2636,7 @@ impl CandlestickWidget {
         for tf in quick_tfs {
             let active = tf == tab.config.timeframe;
             let act = Rc::clone(&self.actions);
-            Button::new(timeframe_short_label(tf))
+            Button::new(timeframe_label(tf, lang))
                 .tone(ButtonTone::Ghost)
                 .size(ControlSize::Xs)
                 .active(active)
