@@ -17,7 +17,7 @@ pub const MAX_STEP_PX: f32 = 40.0;
 pub struct CandlestickWarm {
     pub candles: Vec<CandlePoint>,
     pub step_px: f32,
-    pub scroll_offset: f32,
+    pub right_offset: f64,
     pub x_custom_zoom: bool,
     pub y_manual: PaneYManual,
     pub timeframe: TimeFrame,
@@ -120,6 +120,7 @@ pub struct CandleStore {
     closed_timestamps: AHashSet<i64>,
     active_ticker: Option<ActiveTickerState>,
     historical_anchor: Option<i64>,
+    live_latest_timestamp: Option<i64>,
     version: u64,
 }
 
@@ -141,6 +142,7 @@ impl CandleStore {
         self.closed_timestamps.clear();
         self.active_ticker = None;
         self.historical_anchor = None;
+        self.live_latest_timestamp = None;
         self.version = self.version.wrapping_add(1);
     }
 
@@ -160,6 +162,32 @@ impl CandleStore {
 
     pub fn clear_historical_anchor(&mut self) {
         self.historical_anchor = None;
+    }
+
+    pub fn record_live_timestamp(&mut self, ts: i64) {
+        self.live_latest_timestamp = Some(
+            self.live_latest_timestamp
+                .map_or(ts, |prev| prev.max(ts)),
+        );
+    }
+
+    pub fn live_latest_index(&self) -> Option<usize> {
+        if self.timestamps.is_empty() {
+            return None;
+        }
+        if self.historical_anchor.is_none() {
+            return Some(self.timestamps.len() - 1);
+        }
+        let live_ts = self.live_latest_timestamp?;
+        let last_ts = *self.timestamps.last()?;
+        if last_ts < live_ts {
+            return None;
+        }
+        match self.timestamps.binary_search(&live_ts) {
+            Ok(idx) => Some(idx),
+            Err(idx) if idx < self.timestamps.len() => Some(idx),
+            Err(_) => None,
+        }
     }
 
     pub fn version(&self) -> u64 {
@@ -400,6 +428,9 @@ impl CandleStore {
         points.sort_unstable_by_key(|p| p.timestamp);
         self.load_sorted_points_dedup(&points);
         self.trim_oldest_if_needed();
+        if let Some(last_ts) = self.timestamps.last().copied() {
+            self.record_live_timestamp(last_ts);
+        }
         self.rebuild_blocks();
         self.version = self.version.wrapping_add(1);
     }
@@ -486,6 +517,9 @@ impl CandleStore {
         }
         self.replace_arrays_from_deduped(&deduped);
         self.trim_oldest_if_needed();
+        if let Some(last_ts) = self.timestamps.last().copied() {
+            self.record_live_timestamp(last_ts);
+        }
         if let Some(tk) = self.active_ticker {
             let still_active = self.timestamps.last().copied() == Some(tk.bar_open_ts)
                 && !self.closed_timestamps.contains(&tk.bar_open_ts);
@@ -679,6 +713,7 @@ impl CandleStore {
         ticker_fresh: bool,
     ) -> LiveMergeOutcome {
         let ts = pt.timestamp;
+        self.record_live_timestamp(ts);
         if !is_closed && self.closed_timestamps.contains(&ts) {
             return LiveMergeOutcome::default();
         }

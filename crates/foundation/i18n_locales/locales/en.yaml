@@ -538,10 +538,10 @@ widget:
     contracts: Contracts
     days: Days
     days_one: Day
-    go_to: Go to
+    go_to: Go to date
     go_to_date: Date (YYYY-MM-DD)
     go_to_invalid: Enter a valid date and time
-    go_to_latest: Latest
+    go_to_latest: Go to latest
     go_to_preset_1d: 1D ago
     go_to_preset_1m: 1M ago
     go_to_preset_1w: 1W ago

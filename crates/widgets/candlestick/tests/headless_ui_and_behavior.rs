@@ -8,11 +8,13 @@ use std::{
 
 use candlestick::{
     CandlestickTabConfig, CandlestickWidget, ChartTimeZone, IndicatorKind, PriceScaleMode,
+    time_axis::format_hover_timestamp,
     widget::{base_chart_builds_total, pane_chart_builds_total},
 };
 use data_core::{
     BoxFuture, DataStream, Decimal, StreamProducer, UnixMillis, data_stream_channel, parse_decimal,
 };
+use i18n::Locale;
 use market_model::{
     Adjustment, BINANCE_SPOT, Candle, CandleQuery, CapabilityId, CapabilitySet, CatalogReader,
     CatalogSnapshot, ForceOrder, InstrumentKind, InstrumentSelection, ListingInfo, ListingKey,
@@ -27,6 +29,7 @@ use smol_str::SmolStr;
 use ui::{
     event::{InputKind, KeyCode, Modifiers, PointerButton},
     headless::{HeadlessBackend, RgbaImage},
+    kit::icon::IconName,
     math::{LogicalPoint, LogicalRect, LogicalSize, px},
     style::Cursor,
     tree::NodeId,
@@ -108,6 +111,10 @@ impl MockCandlestickHub {
             .adjustments
             .insert(route, adjustments);
         InstrumentSelection::new(listing)
+    }
+
+    fn clear_catalog(&self) {
+        self.inner.set_catalog(Vec::new(), Vec::new());
     }
 
     fn set_on_candles<F>(&self, f: F)
@@ -485,9 +492,15 @@ fn layout_empty_tab_toolbars_visible_pane_header_clean_and_axis_corner_empty() {
     assert_eq!(h.window().children(chrome.toolbar_slot).len(), 0);
 
     assert_contains_text(h.window(), "Select instrument");
-    assert_contains_text(h.window(), "Indicators");
+    assert_not_contains_text(h.window(), "Indicators");
     assert_not_contains_text(h.window(), "Go to");
     assert_not_contains_text(h.window(), "Latest");
+    assert!(find_node_by_a11y(h.window(), accesskit::Role::ComboBox, "Candlestick interval").is_none());
+    assert!(find_node_by_a11y(h.window(), accesskit::Role::Button, "Indicators").is_none());
+    assert!(find_node_by_a11y(h.window(), accesskit::Role::Button, "Go to date").is_none());
+    assert!(find_node_by_a11y(h.window(), accesskit::Role::Button, "Go to latest").is_none());
+    assert!(find_node_by_a11y(h.window(), accesskit::Role::ComboBox, "Price scale").is_none());
+    assert!(find_node_by_a11y(h.window(), accesskit::Role::ComboBox, "Time zone").is_none());
     assert_not_contains_text(h.window(), "Regular");
     assert_not_contains_text(h.window(), "Reset X");
     assert_not_contains_text(h.window(), "Reset Y");
@@ -1454,17 +1467,74 @@ fn goto_popover_validation_remote_jump_and_go_to_latest() {
         harness.visible_texts().iter().any(|t| t.starts_with("O "))
     });
 
-    h.click_text("Go to");
+    assert_not_contains_text(h.window(), "Go to");
+    assert_not_contains_text(h.window(), "Latest");
+    assert!(find_node_by_a11y(h.window(), accesskit::Role::Button, "Go to latest").is_none());
+
+    let goto_btn =
+        find_node_by_a11y(h.window(), accesskit::Role::Button, "Go to date").expect("go to button");
+    let goto_icon_child = h.window().children(goto_btn.id)[0];
+    assert_eq!(
+        h.window()
+            .image_content(goto_icon_child)
+            .and_then(|img| IconName::from_resource_id(img.resource_id)),
+        Some(IconName::Calendar)
+    );
+    assert_eq!(h.window().tooltip(goto_btn.id), Some("Go to date"));
+
+    h.hover_node(goto_btn.id);
+    h.pump_frame(500.0);
+    let (tip_anchor, tip_root) = h
+        .window()
+        .active_tooltip()
+        .expect("go to date tooltip visible after dwell");
+    assert_eq!(tip_anchor, goto_btn.id);
+    assert_eq!(h.window().a11y_label(tip_root), Some("Go to date"));
+
+    let rest_bg = h.window().visual_style(goto_btn.id).unwrap().background;
+    assert!(rest_bg.is_transparent());
+
+    h.click_node(goto_btn.id);
     h.pump_frames(4, 16.6);
     assert_contains_text(h.window(), "Go to Date & Time");
+    let active_bg = h.window().visual_style(goto_btn.id).unwrap().background;
+    assert!(!active_bg.is_transparent());
 
     h.click_text("1W ago");
-    h.pump_until(Duration::from_secs(3), |_| {
+    h.pump_until(Duration::from_secs(3), |harness| {
         remote_hits.load(Ordering::Relaxed) >= 1
+            && find_node_by_a11y(harness.window(), accesskit::Role::Button, "Go to latest")
+                .is_some()
     });
+    let closed_bg = h.window().visual_style(goto_btn.id).unwrap().background;
+    assert!(closed_bg.is_transparent());
 
-    h.click_text("Latest");
-    h.pump_frames(6, 16.6);
+    let latest_btn = find_node_by_a11y(h.window(), accesskit::Role::Button, "Go to latest")
+        .expect("go to latest button visible in remote historical window");
+    let latest_icon_child = h.window().children(latest_btn.id)[0];
+    assert_eq!(
+        h.window()
+            .image_content(latest_icon_child)
+            .and_then(|img| IconName::from_resource_id(img.resource_id)),
+        Some(IconName::CaretLineRight)
+    );
+    assert_eq!(h.window().tooltip(latest_btn.id), Some("Go to latest"));
+
+    h.hover_node(latest_btn.id);
+    h.pump_frame(500.0);
+    let (latest_tip_anchor, latest_tip_root) = h
+        .window()
+        .active_tooltip()
+        .expect("go to latest tooltip visible after dwell");
+    assert_eq!(latest_tip_anchor, latest_btn.id);
+    assert_eq!(h.window().a11y_label(latest_tip_root), Some("Go to latest"));
+
+    h.click_node(latest_btn.id);
+    h.pump_until(Duration::from_secs(3), |harness| {
+        harness.visible_texts().iter().any(|t| t.starts_with("O "))
+            && find_node_by_a11y(harness.window(), accesskit::Role::Button, "Go to latest")
+                .is_none()
+    });
     assert_contains_text(h.window(), "O ");
 }
 
@@ -2017,4 +2087,849 @@ fn candlestick_top_toolbar_omits_symbol_picker_and_tab_coins_replaces_instrument
     }
     assert!(saw_okx_brand, "replaced tab must switch to OKX brand icon");
     assert_no_visible_text_overlap(h.window());
+}
+
+fn hover_x_label(window: &ui::app::Window, hover_x_pill: NodeId) -> SmolStr {
+    let text_node = window.children(hover_x_pill)[0];
+    SmolStr::new(window.text(text_node).unwrap_or(""))
+}
+
+fn visible_x_tick_labels(window: &ui::app::Window, hover_x_pill: NodeId) -> Vec<(f32, SmolStr)> {
+    let xaxis_row = window.parent(hover_x_pill).expect("xaxis_row");
+    let mut out = Vec::new();
+    for child in window.children(xaxis_row) {
+        if child == hover_x_pill {
+            continue;
+        }
+        if window
+            .layout_style(child)
+            .is_some_and(|l| !l.is_display_none())
+            && let Some(rect) = window.node_rect(child)
+            && let Some(txt) = window.text(child)
+            && !txt.is_empty()
+        {
+            out.push((rect.origin.x.value() + rect.size.width.value() * 0.5, SmolStr::new(txt)));
+        }
+    }
+    out.sort_by(|a, b| a.0.total_cmp(&b.0));
+    out
+}
+
+fn workspace_splitters_sorted_by_x(window: &ui::app::Window) -> Vec<ui::headless::DomDumpNode> {
+    let mut splitters: Vec<_> = widget::test_support::assertions::dom_nodes(window)
+        .into_iter()
+        .filter(|n| {
+            n.visible
+                && n.a11y_role == Some(accesskit::Role::Splitter)
+                && n.a11y_label.as_deref() == Some("pane splitter")
+        })
+        .collect();
+    splitters.sort_by(|a, b| a.x.total_cmp(&b.x));
+    splitters
+}
+
+#[test]
+fn left_and_right_drag_two_bar_limits_projected_blank_space_and_warm_cache() {
+    let _g = COUNTER_GATE.read().unwrap();
+    let hub = Arc::new(MockCandlestickHub::new());
+    let sel = hub.setup_binance_btc(vec![Adjustment::None]);
+    let base_ts = 1_700_000_000_000i64;
+    let step_ms = 60_000i64;
+    let count = 120usize;
+    let candles = make_candles(count, base_ts, step_ms);
+    let first_ts = candles[0].open_time.as_i64();
+    let second_ts = candles[1].open_time.as_i64();
+    let penult_ts = candles[count - 2].open_time.as_i64();
+    let last_ts = candles[count - 1].open_time.as_i64();
+    let latest_open_text = format!(
+        "O {}",
+        ui::kit::format::format_price(
+            rust_decimal::prelude::ToPrimitive::to_f64(&candles[count - 1].open).unwrap(),
+            2
+        )
+    );
+    hub.set_on_candles(move |q| {
+        if q.end.is_some() {
+            Ok(Vec::new())
+        } else {
+            Ok(candles.clone())
+        }
+    });
+
+    let cfg = CandlestickTabConfig {
+        time_zone: ChartTimeZone::UtcOffsetHours(0),
+        ..CandlestickTabConfig::default()
+    };
+    let mut h = build_loaded_harness(Arc::clone(&hub), Some(sel), cfg);
+    h.pump_until(Duration::from_secs(3), |harness| {
+        harness.visible_texts().iter().any(|t| t.starts_with("O "))
+    });
+    h.pump_until_idle(60);
+
+    let main = inspect_pane(h.window(), "Candlestick");
+    let hover_x_pill = find_hover_x_pill(h.window(), main.row);
+    let plot_x0 = main.plot_rect.origin.x.value();
+    let plot_w = main.plot_rect.size.width.value();
+    let mid_y = main.plot_rect.origin.y.value() + main.plot_rect.size.height.value() * 0.5;
+
+    let default_last_x = plot_x0 + plot_w - 5.5 * 10.0;
+    h.hover(default_last_x, mid_y);
+    h.pump_frames(2, 16.6);
+    assert_eq!(
+        hover_x_label(h.window(), hover_x_pill),
+        format_hover_timestamp(last_ts, TimeFrame::Minute1, time::UtcOffset::UTC),
+        "initial load must leave 5 empty bars on the right"
+    );
+
+    for _ in 0..4 {
+        h.drag((plot_x0 + plot_w - 30.0, mid_y), (plot_x0 + 30.0, mid_y), 8);
+        h.pump_frames(3, 16.6);
+    }
+    h.pump_until_idle(30);
+
+    h.hover(plot_x0 + 5.0, mid_y);
+    h.pump_frames(2, 16.6);
+    assert_eq!(
+        hover_x_label(h.window(), hover_x_pill),
+        format_hover_timestamp(penult_ts, TimeFrame::Minute1, time::UtcOffset::UTC),
+        "left-drag limit must retain penultimate candle at leftmost slot"
+    );
+    h.hover(plot_x0 + 15.0, mid_y);
+    h.pump_frames(2, 16.6);
+    assert_eq!(
+        hover_x_label(h.window(), hover_x_pill),
+        format_hover_timestamp(last_ts, TimeFrame::Minute1, time::UtcOffset::UTC),
+        "left-drag limit must retain latest candle at second leftmost slot"
+    );
+
+    let left_strip = LogicalRect::new(
+        main.plot_rect.origin.x,
+        main.plot_rect.origin.y,
+        px(28.0),
+        main.plot_rect.size.height,
+    );
+    h.hover(4.0, 4.0);
+    h.pump_frames(2, 16.6);
+    let img_left_limit = h.readback();
+    assert_region_non_uniform(&img_left_limit, left_strip);
+
+    let future_ticks = visible_x_tick_labels(h.window(), hover_x_pill);
+    assert!(
+        future_ticks.len() >= 4,
+        "right blank area must show projected future X-axis ticks: got {future_ticks:?}"
+    );
+    assert!(
+        future_ticks.last().unwrap().0 > plot_x0 + plot_w * 0.65,
+        "projected X-axis ticks must extend across right blank space"
+    );
+
+    let blank_local_x = plot_w * 0.65;
+    h.hover(plot_x0 + blank_local_x, mid_y);
+    h.pump_frames(2, 16.6);
+    let ch_tx = h.window().node_motion(main.crosshair_v).translate.x;
+    assert!(
+        (ch_tx - blank_local_x).abs() <= 12.0,
+        "vertical crosshair must move freely into right blank space: got {ch_tx} vs {blank_local_x}"
+    );
+    let blank_label = hover_x_label(h.window(), hover_x_pill);
+    let last_label = format_hover_timestamp(last_ts, TimeFrame::Minute1, time::UtcOffset::UTC);
+    assert!(
+        blank_label > last_label,
+        "blank-space hover X label must project future timestamp: got {blank_label} vs last {last_label}"
+    );
+    assert_contains_text(h.window(), &latest_open_text);
+
+    let pane_id = h.primary_pane.clone();
+    let add_btn = {
+        let chrome = h
+            .manager
+            .stage()
+            .pane_chrome_nodes(&pane_id)
+            .expect("chrome");
+        *h.window()
+            .children(chrome.left_slot)
+            .last()
+            .expect("add tab btn")
+    };
+    h.click_node(add_btn);
+    h.pump_frames(4, 16.6);
+    let first_tab_btn = {
+        let chrome = h
+            .manager
+            .stage()
+            .pane_chrome_nodes(&pane_id)
+            .expect("chrome");
+        h.window().children(chrome.left_slot)[0]
+    };
+    h.click_node(first_tab_btn);
+    h.pump_frames(6, 16.6);
+    let main_after_tab = inspect_pane(h.window(), "Candlestick");
+    let hover_x_after_tab = find_hover_x_pill(h.window(), main_after_tab.row);
+    h.hover(main_after_tab.plot_rect.origin.x.value() + 15.0, mid_y);
+    h.pump_frames(2, 16.6);
+    assert_eq!(
+        hover_x_label(h.window(), hover_x_after_tab),
+        last_label,
+        "warm cache must preserve left-dragged future right_offset across tab switches"
+    );
+
+    assert!(
+        find_node_by_a11y(h.window(), accesskit::Role::Button, "Go to latest").is_none(),
+        "go to latest icon must stay hidden while latest candle is visible on left side"
+    );
+
+    for _ in 0..5 {
+        h.drag((plot_x0 + 30.0, mid_y), (plot_x0 + plot_w - 30.0, mid_y), 8);
+        h.pump_frames(4, 16.6);
+    }
+    h.pump_until_idle(30);
+
+    h.hover(plot_x0 + plot_w - 15.0, mid_y);
+    h.pump_frames(2, 16.6);
+    assert_eq!(
+        hover_x_label(h.window(), hover_x_after_tab),
+        format_hover_timestamp(first_ts, TimeFrame::Minute1, time::UtcOffset::UTC),
+        "right-drag limit must retain oldest candle at second rightmost slot"
+    );
+    h.hover(plot_x0 + plot_w - 5.0, mid_y);
+    h.pump_frames(2, 16.6);
+    assert_eq!(
+        hover_x_label(h.window(), hover_x_after_tab),
+        format_hover_timestamp(second_ts, TimeFrame::Minute1, time::UtcOffset::UTC),
+        "right-drag limit must retain second oldest candle at rightmost slot"
+    );
+
+    let right_strip = LogicalRect::new(
+        px(plot_x0 + plot_w - 28.0),
+        main.plot_rect.origin.y,
+        px(28.0),
+        main.plot_rect.size.height,
+    );
+    h.hover(4.0, 4.0);
+    h.pump_frames(2, 16.6);
+    let img_right_limit = h.readback();
+    assert_region_non_uniform(&img_right_limit, right_strip);
+    let past_ticks = visible_x_tick_labels(h.window(), hover_x_after_tab);
+    assert!(
+        past_ticks.len() >= 4 && past_ticks[0].0 < plot_x0 + plot_w * 0.35,
+        "left pre-history blank area must show projected X-axis ticks: got {past_ticks:?}"
+    );
+    assert_no_visible_text_overlap(h.window());
+
+    let latest_btn = find_node_by_a11y(h.window(), accesskit::Role::Button, "Go to latest")
+        .expect("go to latest icon must appear when latest candle is scrolled off screen");
+    h.click_node(latest_btn.id);
+    h.pump_frames(4, 16.6);
+    assert!(
+        find_node_by_a11y(h.window(), accesskit::Role::Button, "Go to latest").is_none(),
+        "go to latest icon must hide after jumping back to latest"
+    );
+    h.hover(default_last_x, mid_y);
+    h.pump_frames(2, 16.6);
+    assert_eq!(
+        hover_x_label(h.window(), hover_x_after_tab),
+        last_label,
+        "clicking Go to latest must return to default 5-bar right margin"
+    );
+}
+
+fn build_two_pane_split_harness(
+    hub: Arc<MockCandlestickHub>,
+    sel: InstrumentSelection,
+    cfg: CandlestickTabConfig,
+    chart_on_right: bool,
+) -> WidgetTestHarness {
+    let mut registry = WidgetRegistry::new();
+    registry.register_tabbed::<CandlestickWidget>().unwrap();
+
+    let empty_pane = widget::persistence::PaneSpec::empty();
+    let chart_pane = widget::persistence::PaneSpec {
+        id: widget::persistence::PaneId::generate(),
+        content: widget::persistence::PaneContentSpec::TabbedWidget {
+            widget_id: SmolStr::new(CandlestickWidget::DESCRIPTOR.id.as_str()),
+            tabs: vec![widget::persistence::InstrumentTabSpec {
+                id: TabId::generate(),
+                selection: Some(sel),
+                pinned: true,
+                config: Some(VersionedWidgetConfig::encode(&cfg).unwrap()),
+            }],
+            active_tab: 0,
+        },
+        follow_group: None,
+    };
+    let (ratio, head, tail) = if chart_on_right {
+        (
+            widget::persistence::SplitRatio::new(0.25).expect("ratio"),
+            widget::persistence::WorkspaceLayout::Pane { pane: empty_pane },
+            widget::persistence::WorkspaceLayout::Pane { pane: chart_pane },
+        )
+    } else {
+        (
+            widget::persistence::SplitRatio::new(0.75).expect("ratio"),
+            widget::persistence::WorkspaceLayout::Pane { pane: chart_pane },
+            widget::persistence::WorkspaceLayout::Pane { pane: empty_pane },
+        )
+    };
+    let ws_id = widget::persistence::WorkspaceId::generate();
+    let doc = widget::persistence::WorkspacesDocument {
+        schema_version: widget::persistence::WORKSPACES_SCHEMA_VERSION,
+        active: Some(ws_id.clone()),
+        entries: vec![widget::persistence::WorkspaceEntry {
+            id: ws_id,
+            name: SmolStr::new_static("TwoPaneResize"),
+            layout: widget::persistence::WorkspaceLayout::Split {
+                orientation: widget::persistence::SplitOrientation::Horizontal,
+                ratio,
+                head: Box::new(head),
+                tail: Box::new(tail),
+            },
+        }],
+        widget_defaults: Default::default(),
+    };
+
+    WidgetTestHarness::for_workspace(
+        registry,
+        doc,
+        LogicalSize::new(px(1400.0), px(800.0)),
+        HeadlessBackend::WgpuAuto,
+        move |_, services, _| {
+            services.insert::<dyn CatalogReader>(Arc::clone(&hub) as Arc<dyn CatalogReader>);
+            services.insert::<dyn MarketDataSource>(Arc::clone(&hub) as Arc<dyn MarketDataSource>);
+        },
+    )
+}
+
+#[test]
+fn split_pane_resize_from_left_and_right_matches_tradingview_anchoring() {
+    let _g = COUNTER_GATE.read().unwrap();
+    let hub = Arc::new(MockCandlestickHub::new());
+    let sel = hub.setup_binance_btc(vec![Adjustment::None]);
+    let base_ts = 1_700_000_000_000i64;
+    let step_ms = 60_000i64;
+    let count = 180usize;
+    let candles = make_candles(count, base_ts, step_ms);
+    let penult_ts = candles[count - 2].open_time.as_i64();
+    let last_ts = candles[count - 1].open_time.as_i64();
+    let last_label = format_hover_timestamp(last_ts, TimeFrame::Minute1, time::UtcOffset::UTC);
+    let penult_label = format_hover_timestamp(penult_ts, TimeFrame::Minute1, time::UtcOffset::UTC);
+    hub.set_on_candles(move |_| Ok(candles.clone()));
+
+    let cfg = CandlestickTabConfig {
+        time_zone: ChartTimeZone::UtcOffsetHours(0),
+        ..CandlestickTabConfig::default()
+    };
+
+    {
+        let mut h = build_two_pane_split_harness(Arc::clone(&hub), sel.clone(), cfg.clone(), true);
+        h.pump_until(Duration::from_secs(3), |harness| {
+            harness.visible_texts().iter().any(|t| t.starts_with("O "))
+        });
+        h.pump_until_idle(60);
+
+        let main0 = inspect_pane(h.window(), "Candlestick");
+        let hover_x_pill = find_hover_x_pill(h.window(), main0.row);
+        let mid_y = main0.plot_rect.origin.y.value() + main0.plot_rect.size.height.value() * 0.5;
+
+        let pan_start_x = main0.plot_rect.origin.x.value() + main0.plot_rect.size.width.value() * 0.6;
+        h.drag((pan_start_x, mid_y), (pan_start_x - 100.0, mid_y), 5);
+        h.pump_frames(4, 16.6);
+
+        let main_panned = inspect_pane(h.window(), "Candlestick");
+        let right_edge0 =
+            main_panned.plot_rect.origin.x.value() + main_panned.plot_rect.size.width.value();
+        let probe_screen_x = right_edge0 - 155.0;
+        h.hover(probe_screen_x, mid_y);
+        h.pump_frames(2, 16.6);
+        assert_eq!(
+            hover_x_label(h.window(), hover_x_pill),
+            last_label,
+            "after panning left by 100px (10 bars), latest candle must sit 15.5 bars from right edge"
+        );
+
+        let splitters = workspace_splitters_sorted_by_x(h.window());
+        assert_eq!(splitters.len(), 1);
+        let left_sp = &splitters[0];
+        h.drag(
+            (left_sp.x + left_sp.width * 0.5, left_sp.y + left_sp.height * 0.5),
+            (left_sp.x + left_sp.width * 0.5 + 200.0, left_sp.y + left_sp.height * 0.5),
+            8,
+        );
+        h.pump_frames(6, 16.6);
+
+        let main_after_left = inspect_pane(h.window(), "Candlestick");
+        let right_edge_after_left = main_after_left.plot_rect.origin.x.value()
+            + main_after_left.plot_rect.size.width.value();
+        assert!(
+            main_after_left.plot_rect.origin.x.value()
+                > main_panned.plot_rect.origin.x.value() + 140.0,
+            "dragging left splitter right must move chart left edge rightward"
+        );
+        assert!(
+            (right_edge_after_left - right_edge0).abs() <= 1.5,
+            "dragging left splitter must keep chart right edge stationary on screen"
+        );
+        h.hover(probe_screen_x, mid_y);
+        h.pump_frames(2, 16.6);
+        assert_eq!(
+            hover_x_label(h.window(), hover_x_pill),
+            last_label,
+            "resizing from the left must keep candles stationary on screen (anchored to right price axis)"
+        );
+        h.hover(probe_screen_x - 10.0, mid_y);
+        h.pump_frames(2, 16.6);
+        assert_eq!(
+            hover_x_label(h.window(), hover_x_pill),
+            penult_label,
+            "step_px must remain 10px after left-side resize"
+        );
+
+        let cur_rect = main_after_left.plot_rect;
+        for _ in 0..3 {
+            h.drag(
+                (cur_rect.origin.x.value() + cur_rect.size.width.value() - 20.0, mid_y),
+                (cur_rect.origin.x.value() + 20.0, mid_y),
+                6,
+            );
+            h.pump_frames(3, 16.6);
+        }
+        let splitters2 = workspace_splitters_sorted_by_x(h.window());
+        let left_sp2 = &splitters2[0];
+        h.drag(
+            (left_sp2.x + left_sp2.width * 0.5, left_sp2.y + left_sp2.height * 0.5),
+            (left_sp2.x + left_sp2.width * 0.5 + 140.0, left_sp2.y + left_sp2.height * 0.5),
+            6,
+        );
+        h.pump_frames(6, 16.6);
+
+        let after_clamp_left = inspect_pane(h.window(), "Candlestick");
+        h.hover(after_clamp_left.plot_rect.origin.x.value() + 5.0, mid_y);
+        h.pump_frames(2, 16.6);
+        assert_eq!(
+            hover_x_label(h.window(), hover_x_pill),
+            penult_label,
+            "shrinking from left at 2-bar limit must clamp right_offset to keep 2 bars visible"
+        );
+        h.hover(after_clamp_left.plot_rect.origin.x.value() + 15.0, mid_y);
+        h.pump_frames(2, 16.6);
+        assert_eq!(hover_x_label(h.window(), hover_x_pill), last_label);
+        h.hover(4.0, 4.0);
+        h.pump_frames(2, 16.6);
+        let img_left_clamped = h.readback();
+        assert_region_non_uniform(
+            &img_left_clamped,
+            LogicalRect::new(
+                after_clamp_left.plot_rect.origin.x,
+                after_clamp_left.plot_rect.origin.y,
+                px(28.0),
+                after_clamp_left.plot_rect.size.height,
+            ),
+        );
+        assert_no_visible_text_overlap(h.window());
+    }
+
+    {
+        let mut h = build_two_pane_split_harness(Arc::clone(&hub), sel, cfg, false);
+        h.pump_until(Duration::from_secs(3), |harness| {
+            harness.visible_texts().iter().any(|t| t.starts_with("O "))
+        });
+        h.pump_until_idle(60);
+
+        let main0 = inspect_pane(h.window(), "Candlestick");
+        let hover_x_pill = find_hover_x_pill(h.window(), main0.row);
+        let mid_y = main0.plot_rect.origin.y.value() + main0.plot_rect.size.height.value() * 0.5;
+
+        let pan_start_x = main0.plot_rect.origin.x.value() + main0.plot_rect.size.width.value() * 0.6;
+        h.drag((pan_start_x, mid_y), (pan_start_x - 100.0, mid_y), 5);
+        h.pump_frames(4, 16.6);
+
+        let main_panned = inspect_pane(h.window(), "Candlestick");
+        let left_edge0 = main_panned.plot_rect.origin.x.value();
+        let right_edge0 = left_edge0 + main_panned.plot_rect.size.width.value();
+
+        let splitters = workspace_splitters_sorted_by_x(h.window());
+        assert_eq!(splitters.len(), 1);
+        let right_sp = &splitters[0];
+        h.drag(
+            (right_sp.x + right_sp.width * 0.5, right_sp.y + right_sp.height * 0.5),
+            (right_sp.x + right_sp.width * 0.5 - 200.0, right_sp.y + right_sp.height * 0.5),
+            8,
+        );
+        h.pump_frames(6, 16.6);
+
+        let main_after_right = inspect_pane(h.window(), "Candlestick");
+        let right_edge_after_right = main_after_right.plot_rect.origin.x.value()
+            + main_after_right.plot_rect.size.width.value();
+        assert!(
+            (main_after_right.plot_rect.origin.x.value() - left_edge0).abs() <= 1.5,
+            "dragging right splitter must keep chart left edge stationary"
+        );
+        assert!(
+            right_edge_after_right < right_edge0 - 140.0,
+            "dragging right splitter left must narrow chart from the right"
+        );
+        h.hover(right_edge_after_right - 155.0, mid_y);
+        h.pump_frames(2, 16.6);
+        assert_eq!(
+            hover_x_label(h.window(), hover_x_pill),
+            last_label,
+            "resizing from the right must keep latest candle anchored to right price axis with unchanged right_offset"
+        );
+        h.hover(right_edge_after_right - 165.0, mid_y);
+        h.pump_frames(2, 16.6);
+        assert_eq!(
+            hover_x_label(h.window(), hover_x_pill),
+            penult_label,
+            "step_px must remain 10px after right-side resize"
+        );
+
+        let cur_rect = main_after_right.plot_rect;
+        for _ in 0..3 {
+            h.drag(
+                (cur_rect.origin.x.value() + cur_rect.size.width.value() - 20.0, mid_y),
+                (cur_rect.origin.x.value() + 20.0, mid_y),
+                6,
+            );
+            h.pump_frames(3, 16.6);
+        }
+        let splitters2 = workspace_splitters_sorted_by_x(h.window());
+        let right_sp2 = &splitters2[0];
+        h.drag(
+            (right_sp2.x + right_sp2.width * 0.5, right_sp2.y + right_sp2.height * 0.5),
+            (right_sp2.x + right_sp2.width * 0.5 - 140.0, right_sp2.y + right_sp2.height * 0.5),
+            6,
+        );
+        h.pump_frames(6, 16.6);
+
+        let after_clamp_right = inspect_pane(h.window(), "Candlestick");
+        h.hover(after_clamp_right.plot_rect.origin.x.value() + 5.0, mid_y);
+        h.pump_frames(2, 16.6);
+        assert_eq!(
+            hover_x_label(h.window(), hover_x_pill),
+            penult_label,
+            "shrinking from right at 2-bar limit must clamp right_offset to keep 2 bars visible"
+        );
+        h.hover(after_clamp_right.plot_rect.origin.x.value() + 15.0, mid_y);
+        h.pump_frames(2, 16.6);
+        assert_eq!(hover_x_label(h.window(), hover_x_pill), last_label);
+        h.hover(4.0, 4.0);
+        h.pump_frames(2, 16.6);
+        let img_clamped = h.readback();
+        assert_region_non_uniform(
+            &img_clamped,
+            LogicalRect::new(
+                after_clamp_right.plot_rect.origin.x,
+                after_clamp_right.plot_rect.origin.y,
+                px(28.0),
+                after_clamp_right.plot_rect.size.height,
+            ),
+        );
+
+        h.resize(960.0, 720.0);
+        h.pump_frames(6, 16.6);
+        let after_win_shrink = inspect_pane(h.window(), "Candlestick");
+        h.hover(after_win_shrink.plot_rect.origin.x.value() + 15.0, mid_y);
+        h.pump_frames(2, 16.6);
+        assert_eq!(
+            hover_x_label(h.window(), hover_x_pill),
+            last_label,
+            "window resize shrink at 2-bar limit must keep latest 2 bars visible"
+        );
+        assert_no_visible_text_overlap(h.window());
+    }
+}
+
+#[test]
+fn xaxis_drag_tradingview_direction_and_live_new_bar_follow_vs_history_lock() {
+    let _g = COUNTER_GATE.read().unwrap();
+    let hub = Arc::new(MockCandlestickHub::new());
+    let sel = hub.setup_binance_btc(vec![Adjustment::None]);
+    let base_ts = 1_700_000_000_000i64;
+    let step_ms = 60_000i64;
+    let count = 160usize;
+    let candles = make_candles(count, base_ts, step_ms);
+    let last_ts = candles[count - 1].open_time.as_i64();
+    hub.set_on_candles(move |_| Ok(candles.clone()));
+
+    let cfg = CandlestickTabConfig {
+        time_zone: ChartTimeZone::UtcOffsetHours(0),
+        ..CandlestickTabConfig::default()
+    };
+    let mut h = build_loaded_harness(Arc::clone(&hub), Some(sel), cfg);
+    h.pump_until(Duration::from_secs(3), |harness| {
+        harness.visible_texts().iter().any(|t| t.starts_with("O "))
+            && hub.producer.lock().unwrap().is_some()
+    });
+    h.pump_until_idle(60);
+
+    let main = inspect_pane(h.window(), "Candlestick");
+    let hover_x_pill = find_hover_x_pill(h.window(), main.row);
+    let panes_stack = h.window().parent(main.row).expect("panes_stack");
+    let stack_rect = h.window().node_rect(panes_stack).expect("stack_rect");
+    let plot_x0 = main.plot_rect.origin.x.value();
+    let plot_w = main.plot_rect.size.width.value();
+    let mid_y = main.plot_rect.origin.y.value() + main.plot_rect.size.height.value() * 0.5;
+    let xaxis_y = stack_rect.origin.y.value() + stack_rect.size.height.value() + 10.0;
+
+    let drag_start_x = plot_x0 + plot_w * 0.5;
+    let drag_left_x = plot_x0 + plot_w * 0.25;
+    h.drag((drag_start_x, xaxis_y), (drag_left_x, xaxis_y), 6);
+    h.pump_frames(4, 16.6);
+    assert_contains_text(h.window(), "Reset X");
+
+    let zoomed_in_step = 15.0f32;
+    let expected_last_x_in = plot_x0 + plot_w - 5.5 * zoomed_in_step;
+    h.hover(expected_last_x_in, mid_y);
+    h.pump_frames(2, 16.6);
+    let last_label = format_hover_timestamp(last_ts, TimeFrame::Minute1, time::UtcOffset::UTC);
+    assert_eq!(
+        hover_x_label(h.window(), hover_x_pill),
+        last_label,
+        "dragging X-axis LEFT must zoom IN (1.5x step_px) while keeping 5-bar right_offset anchored"
+    );
+
+    h.click_text("Reset X");
+    h.pump_frames(4, 16.6);
+    assert_not_contains_text(h.window(), "Reset X");
+
+    let drag_right_x = plot_x0 + plot_w * 0.75;
+    h.drag((drag_start_x, xaxis_y), (drag_right_x, xaxis_y), 6);
+    h.pump_frames(4, 16.6);
+    let zoomed_out_step = 5.0f32;
+    let expected_last_x_out = plot_x0 + plot_w - 5.5 * zoomed_out_step;
+    h.hover(expected_last_x_out, mid_y);
+    h.pump_frames(2, 16.6);
+    assert_eq!(
+        hover_x_label(h.window(), hover_x_pill),
+        last_label,
+        "dragging X-axis RIGHT must zoom OUT (0.5x step_px) while keeping 5-bar right_offset anchored"
+    );
+
+    h.click_text("Reset X");
+    h.pump_frames(4, 16.6);
+
+    h.drag((plot_x0 + plot_w * 0.7, mid_y), (plot_x0 + plot_w * 0.7 - 200.0, mid_y), 6);
+    h.pump_frames(4, 16.6);
+    let blank_last_x = plot_x0 + plot_w - 25.5 * 10.0;
+    h.hover(blank_last_x, mid_y);
+    h.pump_frames(2, 16.6);
+    assert_eq!(hover_x_label(h.window(), hover_x_pill), last_label);
+
+    let next_ts_1 = last_ts + step_ms;
+    {
+        let guard = hub.producer.lock().unwrap();
+        let prod = guard.as_ref().expect("producer");
+        let _ = prod.try_push(Candle {
+            open_time: UnixMillis::new(next_ts_1).unwrap(),
+            open: dec(62_500.0),
+            high: dec(62_600.0),
+            low: dec(62_400.0),
+            close: dec(62_550.0),
+            volume: dec(200.0),
+            quote_volume: Decimal::ZERO,
+            is_closed: false,
+        });
+    }
+    h.pump_frames(6, 16.6);
+    h.hover(blank_last_x, mid_y);
+    h.pump_frames(2, 16.6);
+    assert_eq!(
+        hover_x_label(h.window(), hover_x_pill),
+        format_hover_timestamp(next_ts_1, TimeFrame::Minute1, time::UtcOffset::UTC),
+        "with right_offset >= 0, appended new live bar must shift chart left and preserve right margin"
+    );
+
+    h.drag((plot_x0 + 100.0, mid_y), (plot_x0 + 600.0, mid_y), 8);
+    h.pump_frames(4, 16.6);
+    let hist_probe_x = plot_x0 + plot_w * 0.5;
+    h.hover(hist_probe_x, mid_y);
+    h.pump_frames(2, 16.6);
+    let hist_label_before = hover_x_label(h.window(), hover_x_pill);
+
+    let next_ts_2 = next_ts_1 + step_ms;
+    {
+        let guard = hub.producer.lock().unwrap();
+        let prod = guard.as_ref().expect("producer");
+        let _ = prod.try_push(Candle {
+            open_time: UnixMillis::new(next_ts_2).unwrap(),
+            open: dec(62_550.0),
+            high: dec(62_700.0),
+            low: dec(62_500.0),
+            close: dec(62_650.0),
+            volume: dec(220.0),
+            quote_volume: Decimal::ZERO,
+            is_closed: false,
+        });
+    }
+    h.pump_frames(6, 16.6);
+    h.hover(hist_probe_x, mid_y);
+    h.pump_frames(2, 16.6);
+    assert_eq!(
+        hover_x_label(h.window(), hover_x_pill),
+        hist_label_before,
+        "when scrolled into history (right_offset < 0), appended new live bar must keep historical view frozen"
+    );
+}
+
+#[test]
+fn bottom_toolbar_latest_visibility_boundary_and_zh_cn_tooltips() {
+    let _g = COUNTER_GATE.read().unwrap();
+    let hub = Arc::new(MockCandlestickHub::new());
+    let sel = hub.setup_binance_btc(vec![Adjustment::None]);
+    let base_ts = 1_700_000_000_000i64;
+    let candles = make_candles(200, base_ts, 60_000);
+    hub.set_on_candles(move |_| Ok(candles.clone()));
+
+    let mut h = build_loaded_harness(Arc::clone(&hub), Some(sel), CandlestickTabConfig::default());
+    h.pump_until(Duration::from_secs(3), |harness| {
+        harness.visible_texts().iter().any(|t| t.starts_with("O "))
+    });
+    h.pump_until_idle(40);
+
+    let main = inspect_pane(h.window(), "Candlestick");
+    let plot_x0 = main.plot_rect.origin.x.value();
+    let plot_w = main.plot_rect.size.width.value();
+    let mid_y = main.plot_rect.origin.y.value() + main.plot_rect.size.height.value() * 0.5;
+
+    assert!(find_node_by_a11y(h.window(), accesskit::Role::Button, "Go to latest").is_none());
+
+    h.drag((plot_x0 + 200.0, mid_y), (plot_x0 + 255.0, mid_y), 4);
+    h.pump_frames(4, 16.6);
+    assert!(
+        find_node_by_a11y(h.window(), accesskit::Role::Button, "Go to latest").is_none(),
+        "partially clipped latest candle intersecting plot edge must keep icon hidden"
+    );
+
+    h.drag((plot_x0 + 200.0, mid_y), (plot_x0 + 220.0, mid_y), 4);
+    h.pump_frames(4, 16.6);
+    let latest_en = find_node_by_a11y(h.window(), accesskit::Role::Button, "Go to latest")
+        .expect("completely off-screen latest candle must reveal Go to latest icon");
+    assert_eq!(h.window().tooltip(latest_en.id), Some("Go to latest"));
+
+    h.set_language(Locale::ZhCn);
+    h.pump_frames(4, 16.6);
+    let goto_zh = find_node_by_a11y(h.window(), accesskit::Role::Button, "跳转到日期")
+        .expect("zh-CN go to date icon button");
+    let latest_zh = find_node_by_a11y(h.window(), accesskit::Role::Button, "跳转到最新")
+        .expect("zh-CN go to latest icon button");
+    assert_eq!(h.window().tooltip(goto_zh.id), Some("跳转到日期"));
+    assert_eq!(h.window().tooltip(latest_zh.id), Some("跳转到最新"));
+    assert_not_contains_text(h.window(), "前往");
+    assert_not_contains_text(h.window(), "跳转到日期");
+    assert_not_contains_text(h.window(), "跳转到最新");
+
+    h.hover_node(goto_zh.id);
+    h.pump_frame(500.0);
+    let (anchor_zh, tip_zh) = h
+        .window()
+        .active_tooltip()
+        .expect("zh-CN go to date tooltip visible");
+    assert_eq!(anchor_zh, goto_zh.id);
+    assert_eq!(h.window().a11y_label(tip_zh), Some("跳转到日期"));
+
+    h.drag(
+        (plot_x0 + plot_w * 0.5, mid_y),
+        (plot_x0 + plot_w * 0.5 - 30.0, mid_y),
+        4,
+    );
+    h.pump_frames(4, 16.6);
+    assert!(
+        find_node_by_a11y(h.window(), accesskit::Role::Button, "跳转到最新").is_none(),
+        "dragging latest candle back into viewport must immediately hide the icon"
+    );
+}
+
+#[test]
+fn unloaded_market_hides_toolbars_and_chart_with_empty_state_and_recovers() {
+    let _g = COUNTER_GATE.read().unwrap();
+    let hub = Arc::new(MockCandlestickHub::new());
+    let sel = InstrumentSelection::new(ListingKey::new(
+        VenueRoute::new_static(VenueId::Binance, BINANCE_SPOT),
+        "BTCUSDT",
+    ));
+    let candles = make_candles(80, 1_700_000_000_000, 60_000);
+    hub.set_on_candles(move |_| Ok(candles.clone()));
+
+    let assert_only_unloaded_empty_state = |win: &ui::app::Window, expected_msg: &str| {
+        assert_contains_text(win, expected_msg);
+        assert_not_contains_text(win, "Indicators");
+        assert_not_contains_text(win, "Regular");
+        assert_not_contains_text(win, "15m");
+        assert!(find_node_by_a11y(win, accesskit::Role::ComboBox, "Candlestick interval").is_none());
+        assert!(find_node_by_a11y(win, accesskit::Role::Button, "Indicators").is_none());
+        assert!(find_node_by_a11y(win, accesskit::Role::Button, "Go to date").is_none());
+        assert!(find_node_by_a11y(win, accesskit::Role::Button, "跳转到日期").is_none());
+        assert!(find_node_by_a11y(win, accesskit::Role::Button, "Go to latest").is_none());
+        assert!(find_node_by_a11y(win, accesskit::Role::Button, "跳转到最新").is_none());
+        assert!(find_node_by_a11y(win, accesskit::Role::ComboBox, "Price scale").is_none());
+        assert!(find_node_by_a11y(win, accesskit::Role::ComboBox, "Time zone").is_none());
+        assert!(find_node_by_a11y(win, accesskit::Role::Status, "").is_none());
+        assert!(
+            !h_visible_chart_exists(win),
+            "chart canvas must stay hidden when market is unloaded"
+        );
+        let has_info_icon = ui::headless::dump_dom_nodes(win).into_iter().any(|n| {
+            n.visible
+                && win
+                    .image_content(n.id)
+                    .and_then(|img| IconName::from_resource_id(img.resource_id))
+                    == Some(IconName::Info)
+        });
+        assert!(has_info_icon, "EmptyState Info icon must be visible");
+    };
+
+    let mut h = build_loaded_harness(
+        Arc::clone(&hub),
+        Some(sel.clone()),
+        CandlestickTabConfig::default(),
+    );
+    h.pump_frames(4, 16.6);
+    assert_only_unloaded_empty_state(h.window(), "This market has not been loaded yet");
+
+    h.set_language(Locale::ZhCn);
+    h.pump_frames(4, 16.6);
+    assert_only_unloaded_empty_state(h.window(), "该市场还没有加载");
+
+    h.set_language(Locale::En);
+    h.pump_frames(4, 16.6);
+    assert_only_unloaded_empty_state(h.window(), "This market has not been loaded yet");
+
+    let _ = hub.setup_binance_btc(vec![Adjustment::None]);
+    h.bump_catalog();
+    h.pump_until(Duration::from_secs(3), |harness| {
+        harness.visible_texts().iter().any(|t| t.starts_with("O "))
+    });
+    h.pump_until_idle(30);
+    assert_not_contains_text(h.window(), "This market has not been loaded yet");
+    assert_contains_text(h.window(), "Indicators");
+    assert!(find_node_by_a11y(h.window(), accesskit::Role::Button, "Go to date").is_some());
+    assert!(h_visible_chart_exists(h.window()));
+
+    h.click_a11y(accesskit::Role::Button, "Indicators");
+    h.pump_frames(4, 16.6);
+    assert_contains_text(h.window(), "Chart settings");
+
+    hub.clear_catalog();
+    h.bump_catalog();
+    h.pump_frames(6, 16.6);
+    assert!(find_node_by_a11y(h.window(), accesskit::Role::Dialog, "Chart settings").is_none());
+    assert_only_unloaded_empty_state(h.window(), "This market has not been loaded yet");
+
+    let _ = hub.setup_binance_btc(vec![Adjustment::None]);
+    h.bump_catalog();
+    h.pump_until(Duration::from_secs(3), |harness| {
+        harness.visible_texts().iter().any(|t| t.starts_with("O "))
+    });
+    assert_contains_text(h.window(), "Indicators");
+    assert!(h_visible_chart_exists(h.window()));
+
+    let empty_hub = Arc::new(MockCandlestickHub::new());
+    let mut empty_h = build_loaded_harness(empty_hub, None, CandlestickTabConfig::default());
+    empty_h.pump_frames(4, 16.6);
+    assert_only_unloaded_empty_state(empty_h.window(), "This market has not been loaded yet");
+}
+
+fn h_visible_chart_exists(win: &ui::app::Window) -> bool {
+    ui::headless::dump_dom_nodes(win)
+        .into_iter()
+        .any(|n| n.visible && n.a11y_role == Some(accesskit::Role::Canvas))
 }

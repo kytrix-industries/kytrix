@@ -5,7 +5,7 @@ use candlestick::{
     indicators::IndicatorEngine,
     scene::{
         SUB_BADGE_HEIGHT, SUB_BADGE_SLOT_H, SceneScratch, SubplotBadgeCandidate,
-        build_chart_panes_scene, resolve_subplot_badges,
+        build_chart_panes_scene, evaluate_crosshair, resolve_subplot_badges, slot_timestamp,
     },
     simd_kernels::{
         self, active_simd_level, compute_ema_batch_4_scalar, compute_ema_batch_4_with_level,
@@ -15,14 +15,15 @@ use candlestick::{
         max_f64_with_level, min_max_f64_scalar, min_max_f64_with_level,
         project_linear_y_to_f32_scalar, project_linear_y_to_f32_with_level,
     },
-    store::MAX_CANDLES,
+    store::{DEFAULT_STEP_PX, MAX_CANDLES, MAX_STEP_PX, MIN_STEP_PX},
     time_axis::{
         format_close_countdown_at, format_date_time_inputs, parse_go_to_datetime,
-        resolve_utc_offset,
+        resolve_utc_offset, timeframe_millis,
     },
     viewport::{
-        ChartViewport, DirtyPanes, PANE_GAP_PX, PaneYManual, YTransform, allocate_panes,
-        build_lod_bars, effective_min_heights, resize_adjacent_pane_weights,
+        ChartViewport, DEFAULT_RIGHT_OFFSET, DirtyPanes, MIN_VISIBLE_BARS, PANE_GAP_PX,
+        PaneYManual, YTransform, allocate_panes, build_lod_bars, effective_min_heights,
+        resize_adjacent_pane_weights,
     },
     widget::supports_live_ticker_fusion,
 };
@@ -32,7 +33,11 @@ use market_model::{Adjustment, Candle, CapabilityId, CapabilitySet, TimeFrame, V
 use proptest::prelude::*;
 use smol_str::SmolStr;
 use time::UtcOffset;
-use ui::{color::Color, theme::Theme};
+use ui::{
+    color::Color,
+    math::{LogicalPoint, px},
+    theme::Theme,
+};
 
 fn make_candle(
     ts: i64,
@@ -284,6 +289,214 @@ proptest! {
                 pair[0].y_placed,
                 pair[1].y_placed
             );
+        }
+    }
+
+    #[test]
+    fn prop_right_offset_bounds_and_two_bar_visibility_invariant(
+        len in 1usize..=20_000,
+        plot_w in 20.0f32..=3840.0,
+        step_px in MIN_STEP_PX..=MAX_STEP_PX,
+        raw_offset in -25_000.0f64..=25_000.0,
+    ) {
+        let mut vp = ChartViewport {
+            step_px,
+            right_offset: raw_offset,
+            x_custom_zoom: false,
+            y_manual: PaneYManual::default(),
+        };
+        let min_ro = vp.min_right_offset(len, plot_w);
+        let max_ro = vp.max_right_offset(len, plot_w);
+        prop_assert!(min_ro <= 1e-9);
+        prop_assert!(max_ro >= -1e-9);
+        prop_assert!(min_ro <= max_ro + 1e-9);
+
+        vp.clamp(len, plot_w);
+        prop_assert!(vp.right_offset >= min_ro - 1e-9);
+        prop_assert!(vp.right_offset <= max_ro + 1e-9);
+
+        let vis = vp.visible_range(len, plot_w);
+        prop_assert!(vis.data_start < vis.data_end);
+        prop_assert!(vis.data_end <= len);
+        let cap = f64::from(plot_w) / f64::from(step_px);
+        let expected_min_bars = (MIN_VISIBLE_BARS.min(len as f64).min(cap.floor())).max(1.0) as usize;
+        prop_assert!(
+            vis.data_end - vis.data_start >= expected_min_bars,
+            "visible bars {} < expected {} (len={len}, plot_w={plot_w}, step={step_px}, ro={})",
+            vis.data_end - vis.data_start,
+            expected_min_bars,
+            vp.right_offset
+        );
+
+        if len >= 2 && cap >= 2.0 {
+            let mut at_left_limit = vp;
+            at_left_limit.right_offset = max_ro;
+            let left_vis = at_left_limit.visible_range(len, plot_w);
+            prop_assert_eq!(left_vis.data_start, len - 2);
+            prop_assert_eq!(left_vis.data_end, len);
+            let proj_l = at_left_limit.x_projection(len, plot_w);
+            prop_assert!((proj_l.slot_to_x_f64((len - 2) as i64) - 0.5 * f64::from(step_px)).abs() <= 1e-6);
+            prop_assert!((proj_l.slot_to_x_f64((len - 1) as i64) - 1.5 * f64::from(step_px)).abs() <= 1e-6);
+
+            let mut at_right_limit = vp;
+            at_right_limit.right_offset = min_ro;
+            let right_vis = at_right_limit.visible_range(len, plot_w);
+            prop_assert_eq!(right_vis.data_start, 0);
+            prop_assert_eq!(right_vis.data_end, 2);
+            let proj_r = at_right_limit.x_projection(len, plot_w);
+            prop_assert!((proj_r.slot_to_x_f64(0) - (f64::from(plot_w) - 1.5 * f64::from(step_px))).abs() <= 1e-6);
+            prop_assert!((proj_r.slot_to_x_f64(1) - (f64::from(plot_w) - 0.5 * f64::from(step_px))).abs() <= 1e-6);
+        }
+    }
+
+    #[test]
+    fn prop_x_projection_roundtrip_and_strict_monotonicity(
+        len in 1usize..=20_000,
+        plot_w in 80.0f32..=2560.0,
+        step_px in MIN_STEP_PX..=MAX_STEP_PX,
+        offset_frac in 0.0f64..=1.0,
+        slot_delta in -200i64..=200,
+    ) {
+        let mut vp = ChartViewport {
+            step_px,
+            right_offset: DEFAULT_RIGHT_OFFSET,
+            x_custom_zoom: false,
+            y_manual: PaneYManual::default(),
+        };
+        let lo = vp.min_right_offset(len, plot_w);
+        let hi = vp.max_right_offset(len, plot_w);
+        vp.right_offset = lo + (hi - lo) * offset_frac;
+        let proj = vp.x_projection(len, plot_w);
+        let vis = vp.visible_range(len, plot_w);
+        let base_slot = (vis.slot_start + vis.slot_end) / 2 + slot_delta;
+        let x0_f64 = proj.slot_to_x_f64(base_slot);
+        let x1_f64 = proj.slot_to_x_f64(base_slot + 1);
+        prop_assert!((x1_f64 - x0_f64 - f64::from(step_px)).abs() <= 1e-8);
+        let x0 = proj.slot_to_x(base_slot);
+        let x1 = proj.slot_to_x(base_slot + 1);
+        prop_assert!((x1 - x0 - step_px).abs() <= 1e-2);
+        prop_assert_eq!(proj.x_to_slot(x0), base_slot);
+        let expected_idx = (base_slot >= 0 && (base_slot as usize) < len).then_some(base_slot as usize);
+        prop_assert_eq!(proj.x_to_index(x0, len), expected_idx);
+    }
+
+    #[test]
+    fn prop_resize_preserves_right_anchor_step_and_two_bar_clamp(
+        len in 2usize..=2_000,
+        step_px in 2.0f32..=32.0,
+        old_w in 120.0f32..=2400.0,
+        new_w in 80.0f32..=2400.0,
+        offset_frac in 0.0f64..=1.0,
+    ) {
+        let mut vp = ChartViewport {
+            step_px,
+            right_offset: DEFAULT_RIGHT_OFFSET,
+            x_custom_zoom: false,
+            y_manual: PaneYManual::default(),
+        };
+        let lo = vp.min_right_offset(len, old_w);
+        let hi = vp.max_right_offset(len, old_w);
+        let initial_ro = lo + (hi - lo) * offset_frac;
+        vp.right_offset = initial_ro;
+
+        let dist_before = f64::from(old_w) - vp.x_projection(len, old_w).slot_to_x_f64((len - 1) as i64);
+        let new_lo = vp.min_right_offset(len, new_w);
+        let new_hi = vp.max_right_offset(len, new_w);
+        let fits_unclamped = initial_ro >= new_lo && initial_ro <= new_hi;
+
+        vp.on_resize(len, new_w);
+        prop_assert_eq!(vp.step_px, step_px);
+
+        if fits_unclamped {
+            prop_assert!((vp.right_offset - initial_ro).abs() <= 1e-9);
+            let dist_after = f64::from(new_w) - vp.x_projection(len, new_w).slot_to_x_f64((len - 1) as i64);
+            prop_assert!((dist_after - dist_before).abs() <= 1e-6);
+        } else {
+            prop_assert!((vp.right_offset - initial_ro.clamp(new_lo, new_hi)).abs() <= 1e-9);
+        }
+
+        let vis = vp.visible_range(len, new_w);
+        let min_vis = (MIN_VISIBLE_BARS.min(len as f64).min((f64::from(new_w) / f64::from(step_px)).floor())).max(1.0) as usize;
+        prop_assert!(vis.data_end - vis.data_start >= min_vis);
+    }
+
+    #[test]
+    fn prop_wheel_zoom_and_xaxis_drag_zoom_semantics(
+        len in 50usize..=1_000,
+        plot_w in 300.0f32..=1600.0,
+        start_step in 4.0f32..=24.0,
+        start_ro in -30.0f64..=20.0,
+        anchor_frac in 0.15f32..=0.85,
+        drag_left_px in 20.0f32..=180.0,
+        drag_right_px in 20.0f32..=120.0,
+    ) {
+        let mut vp_w = ChartViewport {
+            step_px: start_step,
+            right_offset: start_ro,
+            x_custom_zoom: false,
+            y_manual: PaneYManual::default(),
+        };
+        vp_w.clamp(len, plot_w);
+        let anchor_x = plot_w * anchor_frac;
+        let slot_before = vp_w.x_projection(len, plot_w).x_to_slot_f64(anchor_x);
+        if vp_w.zoom_at(1.0, anchor_x, len, plot_w) {
+            let min_ro = vp_w.min_right_offset(len, plot_w);
+            let max_ro = vp_w.max_right_offset(len, plot_w);
+            if vp_w.right_offset > min_ro + 1e-2 && vp_w.right_offset < max_ro - 1e-2 {
+                let slot_after = vp_w.x_projection(len, plot_w).x_to_slot_f64(anchor_x);
+                prop_assert!((slot_after - slot_before).abs() <= 1e-6);
+            }
+        }
+
+        let start_local_x = plot_w * 0.5;
+        let mut vp_left = ChartViewport {
+            step_px: start_step,
+            right_offset: start_ro,
+            x_custom_zoom: false,
+            y_manual: PaneYManual::default(),
+        };
+        vp_left.clamp(len, plot_w);
+        let ro_init = vp_left.right_offset;
+        let slot_grabbed = vp_left.x_projection(len, plot_w).x_to_slot_f64(start_local_x);
+        let curr_left = start_local_x - drag_left_px;
+        let changed_l = vp_left.zoom_from_axis_drag(
+            start_step,
+            ro_init,
+            start_local_x,
+            curr_left,
+            len,
+            plot_w,
+        );
+        prop_assert!(changed_l);
+        prop_assert!(vp_left.step_px > start_step);
+        let l_min = vp_left.min_right_offset(len, plot_w);
+        let l_max = vp_left.max_right_offset(len, plot_w);
+        if ro_init >= l_min && ro_init <= l_max {
+            prop_assert!((vp_left.right_offset - ro_init).abs() <= 1e-9);
+            if vp_left.step_px < MAX_STEP_PX - 1e-2 {
+                let slot_now = vp_left.x_projection(len, plot_w).x_to_slot_f64(curr_left);
+                prop_assert!((slot_now - slot_grabbed).abs() <= 1e-3);
+            }
+        }
+
+        let mut vp_right = ChartViewport {
+            step_px: start_step,
+            right_offset: ro_init,
+            x_custom_zoom: false,
+            y_manual: PaneYManual::default(),
+        };
+        let curr_right = (start_local_x + drag_right_px).min(plot_w - 10.0);
+        if curr_right > start_local_x + 5.0 {
+            let changed_r = vp_right.zoom_from_axis_drag(
+                start_step,
+                ro_init,
+                start_local_x,
+                curr_right,
+                len,
+                plot_w,
+            );
+            prop_assert!(changed_r);
+            prop_assert!(vp_right.step_px < start_step);
         }
     }
 }
@@ -798,22 +1011,27 @@ fn coordinate_transforms_lod_conservation_and_time_axis_parsing() {
     store.seed_points(pts);
     let vp = ChartViewport {
         step_px: 1.0,
-        scroll_offset: 0.0,
+        right_offset: DEFAULT_RIGHT_OFFSET,
         x_custom_zoom: true,
         y_manual: PaneYManual::default(),
     };
-    let (vs, ve) = vp.visible_range(store.len(), 800.0);
+    let vis = vp.visible_range(store.len(), 800.0);
     let mut lod = Vec::new();
-    build_lod_bars(&store, &vp, 800.0, vs, ve, &mut lod);
+    build_lod_bars(&store, &vp, 800.0, vis.data_start, vis.data_end, &mut lod);
     assert!(!lod.is_empty() && lod.len() <= 450);
-    assert_eq!(lod.first().unwrap().agg.open, store.open()[vs]);
-    assert_eq!(lod.last().unwrap().agg.close, store.close()[ve - 1]);
+    assert_eq!(lod.first().unwrap().agg.open, store.open()[vis.data_start]);
+    assert_eq!(
+        lod.last().unwrap().agg.close,
+        store.close()[vis.data_end - 1]
+    );
     let lod_hi = lod
         .iter()
         .map(|b| b.agg.high)
         .fold(f64::NEG_INFINITY, f64::max);
     let lod_lo = lod.iter().map(|b| b.agg.low).fold(f64::INFINITY, f64::min);
-    let (exact_lo, exact_hi) = store.range_price_extrema(vs, ve).unwrap();
+    let (exact_lo, exact_hi) = store
+        .range_price_extrema(vis.data_start, vis.data_end)
+        .unwrap();
     assert_approx(lod_hi, exact_hi, 1e-12);
     assert_approx(lod_lo, exact_lo, 1e-12);
 
@@ -1076,4 +1294,255 @@ fn store_fusion_locks_closed_bars_and_rejects_stale_unclosed_reversions() {
         candle_only,
         Adjustment::None
     ));
+}
+
+#[test]
+fn viewport_live_new_bar_follow_and_history_lock() {
+    let plot_w = 1000.0f32;
+    let len = 200usize;
+
+    for start_ro in [0.0f64, DEFAULT_RIGHT_OFFSET, 42.0] {
+        let mut vp = ChartViewport {
+            step_px: 10.0,
+            right_offset: start_ro,
+            x_custom_zoom: false,
+            y_manual: PaneYManual::default(),
+        };
+        let last_x_before = vp.index_to_x(len - 1, len, plot_w);
+        vp.on_new_bar_appended(len + 1, plot_w);
+        assert_approx(vp.right_offset, start_ro, 1e-9);
+        let new_last_x = vp.index_to_x(len, len + 1, plot_w);
+        assert_approx(f64::from(new_last_x), f64::from(last_x_before), 1e-3);
+        let prev_last_x = vp.index_to_x(len - 1, len + 1, plot_w);
+        assert_approx(
+            f64::from(prev_last_x),
+            f64::from(last_x_before - vp.step_px),
+            1e-3,
+        );
+    }
+
+    let mut vp_hist = ChartViewport {
+        step_px: 10.0,
+        right_offset: -25.0,
+        x_custom_zoom: false,
+        y_manual: PaneYManual::default(),
+    };
+    let anchor_idx = 120usize;
+    let anchor_x_before = vp_hist.index_to_x(anchor_idx, len, plot_w);
+    vp_hist.on_new_bar_appended(len + 1, plot_w);
+    assert_approx(vp_hist.right_offset, -26.0, 1e-9);
+    let anchor_x_after = vp_hist.index_to_x(anchor_idx, len + 1, plot_w);
+    assert_approx(f64::from(anchor_x_after), f64::from(anchor_x_before), 1e-3);
+}
+
+#[test]
+fn blank_space_projected_ticks_free_crosshair_and_strict_auto_y() {
+    let tf = TimeFrame::Minute1;
+    let tf_ms = timeframe_millis(tf);
+    let base_ts = 1_700_000_000_000i64;
+    let mut pts = make_synthetic_points(100, base_ts, tf_ms);
+    for pt in pts.iter_mut().take(98) {
+        pt.open = 100.0;
+        pt.high = 105.0;
+        pt.low = 95.0;
+        pt.close = 100.0;
+    }
+    pts[97].high = 9_999.0;
+    pts[97].low = 1.0;
+    pts[98] = CandlePoint {
+        timestamp: base_ts + 98 * tf_ms,
+        open: 200.0,
+        high: 210.0,
+        low: 195.0,
+        close: 205.0,
+        volume: 500.0,
+    };
+    pts[99] = CandlePoint {
+        timestamp: base_ts + 99 * tf_ms,
+        open: 205.0,
+        high: 215.0,
+        low: 200.0,
+        close: 212.0,
+        volume: 600.0,
+    };
+
+    let mut store = CandleStore::default();
+    store.seed_points(pts);
+    let mut cfg = CandlestickTabConfig::default();
+    cfg.indicator.ma.enabled = false;
+    cfg.indicator.ema.enabled = false;
+    cfg.indicator.vol.enabled = true;
+    cfg.sanitize();
+    let mut engine = IndicatorEngine::default();
+    engine.recompute_all(&store, &cfg.indicator);
+
+    let plot_w = 1000.0f32;
+    let mut vp = ChartViewport {
+        step_px: 10.0,
+        right_offset: 500.0,
+        x_custom_zoom: false,
+        y_manual: PaneYManual::default(),
+    };
+    vp.clamp(store.len(), plot_w);
+    assert_approx(vp.right_offset, 98.0, 1e-9);
+
+    let theme = Theme::dark();
+    let mut scratch = SceneScratch::default();
+    let out = build_chart_panes_scene(
+        &mut store,
+        &engine,
+        &cfg,
+        &vp,
+        plot_w,
+        600.0,
+        2,
+        UtcOffset::UTC,
+        &theme,
+        DirtyPanes::ALL,
+        true,
+        &mut scratch,
+    );
+    assert_eq!(out.visible_start, 98);
+    assert_eq!(out.visible_end, 100);
+
+    let main_scene = out.pane_scenes[0].as_ref().expect("main scene");
+    assert!(
+        main_scene.transform.domain_max < 250.0,
+        "offscreen spike at index 97 must not pollute strict auto-Y: max={}",
+        main_scene.transform.domain_max
+    );
+    assert!(
+        main_scene.transform.domain_min > 170.0,
+        "offscreen low spike at index 97 must not pollute strict auto-Y: min={}",
+        main_scene.transform.domain_min
+    );
+    assert_approx(main_scene.transform.percent_base, 200.0, 1e-9);
+
+    let x_ticks = out.x_ticks.as_ref().expect("x ticks");
+    assert!(
+        x_ticks.len() >= 5,
+        "projected future ticks must span the right blank area: got {}",
+        x_ticks.len()
+    );
+    let last_bar_x = vp.index_to_x(99, store.len(), plot_w);
+    assert!(x_ticks.iter().any(|t| t.x > last_bar_x + 300.0));
+    for pair in x_ticks.windows(2) {
+        assert!(pair[1].x > pair[0].x + 100.0);
+    }
+
+    let hover_x = 655.0f32;
+    let ch = evaluate_crosshair(
+        0,
+        PaneId::Main,
+        LogicalPoint::new(px(hover_x), px(120.0)),
+        plot_w,
+        out.layout.panes[0].height,
+        &store,
+        &vp,
+        &main_scene.transform,
+        tf,
+        UtcOffset::UTC,
+        2,
+    )
+    .expect("blank-space crosshair");
+    assert_eq!(ch.snapped_index, None);
+    assert!(ch.snapped_bar_slot > 99);
+    assert!((ch.snapped_x - hover_x).abs() <= vp.step_px * 0.5 + 1e-2);
+    let expected_ts = slot_timestamp(store.timestamps(), ch.snapped_bar_slot, tf_ms).unwrap();
+    assert_eq!(
+        expected_ts,
+        store.latest_timestamp().unwrap() + (ch.snapped_bar_slot - 99) * tf_ms
+    );
+    assert_eq!(
+        ch.x_label,
+        candlestick::time_axis::format_hover_timestamp(expected_ts, tf, UtcOffset::UTC)
+    );
+}
+
+#[test]
+fn viewport_reset_jump_to_latest_and_center_on_latest_bar() {
+    let len = 150usize;
+    let plot_w = 1000.0f32;
+    let mut vp = ChartViewport::default();
+    assert_eq!(vp.step_px, DEFAULT_STEP_PX);
+    assert_eq!(vp.right_offset, DEFAULT_RIGHT_OFFSET);
+
+    vp.center_on_index(len - 1, len, plot_w);
+    let centered_x = vp.index_to_x(len - 1, len, plot_w);
+    assert_approx(f64::from(centered_x), f64::from(plot_w * 0.5), 1e-2);
+
+    vp.jump_to_latest(len, plot_w);
+    assert_approx(vp.right_offset, DEFAULT_RIGHT_OFFSET, 1e-9);
+
+    vp.zoom_at(1.0, 300.0, len, plot_w);
+    assert!(vp.has_custom_x());
+    vp.reset_x(len, plot_w);
+    assert!(!vp.has_custom_x());
+    assert_eq!(vp.step_px, DEFAULT_STEP_PX);
+    assert_approx(vp.right_offset, DEFAULT_RIGHT_OFFSET, 1e-9);
+
+    let mut narrow_vp = ChartViewport::default();
+    narrow_vp.jump_to_latest(len, 40.0);
+    assert!(narrow_vp.right_offset <= narrow_vp.max_right_offset(len, 40.0) + 1e-9);
+}
+
+#[test]
+fn viewport_index_visibility_and_store_live_latest_index() {
+    let len = 100usize;
+    let plot_w = 500.0f32;
+    let mut vp = ChartViewport::default();
+    assert!(!vp.is_index_in_viewport(0, 0, plot_w));
+    assert!(!vp.is_index_in_viewport(len, len, plot_w));
+    assert!(!vp.is_index_in_viewport(len - 1, len, 1.0));
+    assert!(vp.is_index_in_viewport(len - 1, len, plot_w));
+
+    vp.right_offset = 0.0;
+    assert!(vp.is_index_in_viewport(len - 1, len, plot_w));
+    vp.right_offset = -0.5;
+    assert!(vp.is_index_in_viewport(len - 1, len, plot_w));
+    vp.right_offset = -0.84;
+    assert!(vp.is_index_in_viewport(len - 1, len, plot_w));
+    vp.right_offset = -0.85;
+    assert!(!vp.is_index_in_viewport(len - 1, len, plot_w));
+    vp.right_offset = -5.0;
+    assert!(!vp.is_index_in_viewport(len - 1, len, plot_w));
+
+    vp.right_offset = vp.max_right_offset(len, plot_w);
+    assert!(vp.is_index_in_viewport(len - 1, len, plot_w));
+    assert!(!vp.is_index_in_viewport(0, len, plot_w));
+
+    let base_ts = 1_700_000_000_000i64;
+    let step_ms = 60_000i64;
+    let mut store = CandleStore::default();
+    assert_eq!(store.live_latest_index(), None);
+
+    let live_candles: Vec<Candle> = (0..100)
+        .map(|i| {
+            let ts = base_ts + i as i64 * step_ms;
+            make_candle(ts, 100.0, 105.0, 95.0, 102.0, 10.0, i < 99)
+        })
+        .collect();
+    store.merge_initial_history(live_candles);
+    assert_eq!(store.live_latest_index(), Some(99));
+
+    let old_window: Vec<Candle> = (0..50)
+        .map(|i| {
+            let ts = base_ts - (500 - i as i64) * step_ms;
+            make_candle(ts, 90.0, 95.0, 85.0, 92.0, 10.0, true)
+        })
+        .collect();
+    store.replace_with_historical_window(old_window, base_ts - 475 * step_ms);
+    assert_eq!(store.live_latest_index(), None);
+
+    let overlapping_window: Vec<Candle> = (50..100)
+        .map(|i| {
+            let ts = base_ts + i as i64 * step_ms;
+            make_candle(ts, 100.0, 105.0, 95.0, 102.0, 10.0, i < 99)
+        })
+        .collect();
+    store.replace_with_historical_window(overlapping_window, base_ts + 80 * step_ms);
+    assert_eq!(store.live_latest_index(), Some(49));
+
+    store.record_live_timestamp(base_ts + 100 * step_ms);
+    assert_eq!(store.live_latest_index(), None);
 }

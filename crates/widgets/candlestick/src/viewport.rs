@@ -13,13 +13,15 @@ use crate::{
     store::{CandleStore, DEFAULT_STEP_PX, MAX_STEP_PX, MIN_STEP_PX},
 };
 
-pub const RIGHT_MARGIN_SLOTS: f32 = 1.5;
+pub const DEFAULT_RIGHT_OFFSET: f64 = 5.0;
+pub const MIN_VISIBLE_BARS: f64 = 2.0;
 pub const PANE_GAP_PX: f32 = 1.0;
 pub const MIN_MAIN_PANE_HEIGHT: f32 = 80.0;
 pub const MIN_SUB_PANE_HEIGHT: f32 = 44.0;
 pub const SUB_LEGEND_TOP_PAD: f32 = 20.0;
 pub const MAIN_LEGEND_TOP_PAD: f32 = 40.0;
 pub const LOD_THRESHOLD_STEP_PX: f32 = 2.0;
+const VISIBLE_EDGE_EPS: f64 = 1e-6;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct DirtyPanes(u8);
@@ -89,9 +91,81 @@ impl PaneYManual {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
+pub struct XProjection {
+    pub origin_x: f64,
+    pub step_px: f64,
+    pub inv_step_px: f64,
+}
+
+impl XProjection {
+    #[inline]
+    pub fn new(len: usize, plot_w: f32, step_px: f32, right_offset: f64) -> Self {
+        let step = f64::from(step_px.max(MIN_STEP_PX));
+        let origin_x = if len == 0 {
+            0.0
+        } else {
+            f64::from(plot_w) - ((len as f64 - 1.0) + right_offset + 0.5) * step
+        };
+        Self {
+            origin_x,
+            step_px: step,
+            inv_step_px: 1.0 / step,
+        }
+    }
+
+    #[inline]
+    pub fn slot_to_x_f64(self, slot: i64) -> f64 {
+        (slot as f64).mul_add(self.step_px, self.origin_x)
+    }
+
+    #[inline]
+    pub fn slot_to_x(self, slot: i64) -> f32 {
+        self.slot_to_x_f64(slot) as f32
+    }
+
+    #[inline]
+    pub fn index_to_x(self, index: usize) -> f32 {
+        (index as f64).mul_add(self.step_px, self.origin_x) as f32
+    }
+
+    #[inline]
+    pub fn x_to_slot_f64(self, x: f32) -> f64 {
+        (f64::from(x) - self.origin_x) * self.inv_step_px
+    }
+
+    #[inline]
+    pub fn x_to_slot(self, x: f32) -> i64 {
+        self.x_to_slot_f64(x).round() as i64
+    }
+
+    #[inline]
+    pub fn x_to_index(self, x: f32, len: usize) -> Option<usize> {
+        if len == 0 {
+            return None;
+        }
+        let slot = self.x_to_slot(x);
+        if slot < 0 || (slot as usize) >= len {
+            None
+        } else {
+            Some(slot as usize)
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct VisibleRange {
+    pub data_start: usize,
+    pub data_end: usize,
+    pub render_start: usize,
+    pub render_end: usize,
+    pub slot_start: i64,
+    pub slot_end: i64,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub struct ChartViewport {
     pub step_px: f32,
-    pub scroll_offset: f32,
+    pub right_offset: f64,
     pub x_custom_zoom: bool,
     pub y_manual: PaneYManual,
 }
@@ -100,7 +174,7 @@ impl Default for ChartViewport {
     fn default() -> Self {
         Self {
             step_px: DEFAULT_STEP_PX,
-            scroll_offset: 0.0,
+            right_offset: DEFAULT_RIGHT_OFFSET,
             x_custom_zoom: false,
             y_manual: PaneYManual::default(),
         }
@@ -110,7 +184,7 @@ impl Default for ChartViewport {
 impl ChartViewport {
     pub fn reset_x(&mut self, len: usize, plot_w: f32) {
         self.step_px = DEFAULT_STEP_PX;
-        self.scroll_offset = 0.0;
+        self.right_offset = DEFAULT_RIGHT_OFFSET;
         self.x_custom_zoom = false;
         self.clamp(len, plot_w);
     }
@@ -140,8 +214,18 @@ impl ChartViewport {
         self.x_custom_zoom
     }
 
-    pub fn is_at_latest(&self) -> bool {
-        self.scroll_offset <= 0.5
+    pub fn is_following_latest(&self) -> bool {
+        self.right_offset >= 0.0
+    }
+
+    pub fn is_index_in_viewport(&self, index: usize, len: usize, plot_w: f32) -> bool {
+        if len == 0 || index >= len || plot_w <= 1.0 {
+            return false;
+        }
+        let proj = self.x_projection(len, plot_w);
+        let x = proj.slot_to_x_f64(index as i64);
+        let half_w = f64::from(self.body_width()) * 0.5;
+        x + half_w > 0.0 && x - half_w < f64::from(plot_w)
     }
 
     pub fn body_width(&self) -> f32 {
@@ -149,61 +233,115 @@ impl ChartViewport {
         (self.step_px * 0.70).clamp(1.0, max_w)
     }
 
-    pub fn visible_capacity(&self, plot_w: f32) -> f32 {
-        (plot_w / self.step_px.max(MIN_STEP_PX)).max(1.0)
+    pub fn visible_capacity(&self, plot_w: f32) -> f64 {
+        (f64::from(plot_w) / f64::from(self.step_px.max(MIN_STEP_PX))).max(0.0)
     }
 
-    pub fn max_scroll(&self, len: usize, plot_w: f32) -> f32 {
-        let cap = self.visible_capacity(plot_w);
-        ((len as f32) - (cap * 0.25).max(2.0)).max(0.0)
+    pub fn min_right_offset(&self, len: usize, plot_w: f32) -> f64 {
+        Self::min_right_offset_for_step(self.step_px, len, plot_w)
+    }
+
+    pub fn max_right_offset(&self, len: usize, plot_w: f32) -> f64 {
+        Self::max_right_offset_for_step(self.step_px, len, plot_w)
     }
 
     pub fn clamp(&mut self, len: usize, plot_w: f32) {
         self.step_px = self.step_px.clamp(MIN_STEP_PX, MAX_STEP_PX);
-        let max_s = self.max_scroll(len, plot_w);
-        self.scroll_offset = self.scroll_offset.clamp(0.0, max_s);
-    }
-
-    pub fn visible_range(&self, len: usize, plot_w: f32) -> (usize, usize) {
         if len == 0 || plot_w <= 1.0 {
-            return (0, 0);
+            return;
         }
-        let right_edge = (len as f32 - 1.0) - self.scroll_offset;
-        let vis_bars = (plot_w / self.step_px.max(MIN_STEP_PX)).ceil() + 3.0;
-        let left_edge = right_edge - vis_bars;
-        let start = (left_edge.floor().max(0.0) as usize).min(len - 1);
-        let end = ((right_edge.ceil() + 2.0).max(0.0) as usize).min(len);
-        (start, end.max(start + 1).min(len))
+        self.right_offset =
+            Self::clamp_right_offset_for_step(self.right_offset, self.step_px, len, plot_w);
     }
 
+    pub fn on_resize(&mut self, len: usize, plot_w: f32) {
+        self.clamp(len, plot_w);
+    }
+
+    pub fn on_new_bar_appended(&mut self, new_len: usize, plot_w: f32) {
+        if self.right_offset < 0.0 {
+            self.right_offset -= 1.0;
+        }
+        self.clamp(new_len, plot_w);
+    }
+
+    #[inline]
+    pub fn x_projection(&self, len: usize, plot_w: f32) -> XProjection {
+        XProjection::new(len, plot_w, self.step_px, self.right_offset)
+    }
+
+    pub fn visible_range(&self, len: usize, plot_w: f32) -> VisibleRange {
+        if len == 0 || plot_w <= 1.0 {
+            return VisibleRange::default();
+        }
+        let proj = self.x_projection(len, plot_w);
+        let left_f = (0.0 - proj.origin_x) * proj.inv_step_px - 0.5 + VISIBLE_EDGE_EPS;
+        let right_f =
+            (f64::from(plot_w) - proj.origin_x) * proj.inv_step_px + 0.5 - VISIBLE_EDGE_EPS;
+        let slot_start = left_f.floor() as i64 + 1;
+        let slot_end = (right_f.ceil() as i64).max(slot_start + 1);
+
+        let len_i64 = len as i64;
+        let (data_start, data_end) = if slot_end <= 0 {
+            (0, 1)
+        } else if slot_start >= len_i64 {
+            (len - 1, len)
+        } else {
+            let s = slot_start.clamp(0, len_i64 - 1) as usize;
+            let e = (slot_end.clamp(1, len_i64) as usize).max(s + 1).min(len);
+            (s, e)
+        };
+
+        let render_start = data_start.saturating_sub(1);
+        let render_end = (data_end + 1).min(len);
+
+        VisibleRange {
+            data_start,
+            data_end,
+            render_start,
+            render_end,
+            slot_start,
+            slot_end,
+        }
+    }
+
+    #[inline]
+    pub fn slot_to_x(&self, slot: i64, len: usize, plot_w: f32) -> f32 {
+        if len == 0 {
+            return 0.0;
+        }
+        self.x_projection(len, plot_w).slot_to_x(slot)
+    }
+
+    #[inline]
     pub fn index_to_x(&self, index: usize, len: usize, plot_w: f32) -> f32 {
         if len == 0 {
             return 0.0;
         }
-        let right_anchor = plot_w - self.step_px * RIGHT_MARGIN_SLOTS;
-        let dist_from_right = (len as f32 - 1.0 - index as f32) - self.scroll_offset;
-        right_anchor - dist_from_right * self.step_px
+        self.x_projection(len, plot_w).index_to_x(index)
     }
 
-    pub fn x_to_index(&self, x: f32, len: usize, plot_w: f32) -> Option<usize> {
+    #[inline]
+    pub fn x_to_slot(&self, x: f32, len: usize, plot_w: f32) -> Option<i64> {
         if len == 0 {
             return None;
         }
-        let right_anchor = plot_w - self.step_px * RIGHT_MARGIN_SLOTS;
-        let dist_from_right = (right_anchor - x) / self.step_px.max(MIN_STEP_PX);
-        let raw = (len as f32 - 1.0) - self.scroll_offset - dist_from_right;
-        let rounded = raw.round();
-        if rounded < 0.0 || rounded > (len as f32 - 1.0) {
-            return None;
-        }
-        Some(rounded as usize)
+        Some(self.x_projection(len, plot_w).x_to_slot(x))
     }
 
-    pub fn pan_from(&mut self, start_scroll: f32, dx: f32, len: usize, plot_w: f32) -> bool {
-        let next = (start_scroll + dx / self.step_px.max(MIN_STEP_PX))
-            .clamp(0.0, self.max_scroll(len, plot_w));
-        if (next - self.scroll_offset).abs() > 1e-4 {
-            self.scroll_offset = next;
+    #[inline]
+    pub fn x_to_index(&self, x: f32, len: usize, plot_w: f32) -> Option<usize> {
+        self.x_projection(len, plot_w).x_to_index(x, len)
+    }
+
+    pub fn pan_from(&mut self, start_right_offset: f64, dx: f32, len: usize, plot_w: f32) -> bool {
+        if len == 0 || plot_w <= 1.0 || !dx.is_finite() {
+            return false;
+        }
+        let raw = start_right_offset - f64::from(dx) / f64::from(self.step_px.max(MIN_STEP_PX));
+        let next = Self::clamp_right_offset_for_step(raw, self.step_px, len, plot_w);
+        if (next - self.right_offset).abs() > 1e-6 {
+            self.right_offset = next;
             true
         } else {
             false
@@ -211,7 +349,7 @@ impl ChartViewport {
     }
 
     pub fn zoom_at(&mut self, delta: f32, anchor_x: f32, len: usize, plot_w: f32) -> bool {
-        if len == 0 || plot_w <= 1.0 || delta.abs() < 1e-4 {
+        if len == 0 || plot_w <= 1.0 || !delta.is_finite() || delta.abs() < 1e-4 {
             return false;
         }
         let factor = if delta > 0.0 { 1.12 } else { 1.0 / 1.12 };
@@ -221,31 +359,30 @@ impl ChartViewport {
     pub fn zoom_from_axis_drag(
         &mut self,
         start_step: f32,
-        start_scroll: f32,
-        dx: f32,
+        start_right_offset: f64,
+        start_local_x: f32,
+        curr_local_x: f32,
         len: usize,
         plot_w: f32,
     ) -> bool {
-        if len == 0 || plot_w <= 1.0 {
+        if len == 0 || plot_w <= 1.0 || !start_local_x.is_finite() || !curr_local_x.is_finite() {
             return false;
         }
-        let factor = (1.0 + dx / 180.0).clamp(0.15, 6.0);
+        let min_dist = (plot_w * 0.05).max(24.0).min(plot_w.max(1.0));
+        let start_dist = (plot_w - start_local_x).clamp(min_dist, plot_w.max(min_dist));
+        let curr_dist = (plot_w - curr_local_x).max(1.0);
+        let factor =
+            (curr_dist / start_dist).clamp(MIN_STEP_PX / MAX_STEP_PX, MAX_STEP_PX / MIN_STEP_PX);
         let next_step = (start_step * factor).clamp(MIN_STEP_PX, MAX_STEP_PX);
-        if (next_step - self.step_px).abs() < 1e-4 {
+        let next_right_offset =
+            Self::clamp_right_offset_for_step(start_right_offset, next_step, len, plot_w);
+        if (next_step - self.step_px).abs() < 1e-4
+            && (next_right_offset - self.right_offset).abs() < 1e-6
+        {
             return false;
         }
-        let anchor_x = plot_w * 0.5;
-        let old_right = plot_w - start_step * RIGHT_MARGIN_SLOTS;
-        let anchor_dist = (old_right - anchor_x) / start_step.max(MIN_STEP_PX);
-        let anchor_bar = (len as f32 - 1.0) - start_scroll - anchor_dist;
-
-        let new_right = plot_w - next_step * RIGHT_MARGIN_SLOTS;
-        let new_dist = (new_right - anchor_x) / next_step.max(MIN_STEP_PX);
-        let next_scroll = ((len as f32 - 1.0) - anchor_bar - new_dist)
-            .clamp(0.0, self.max_scroll_for_step(next_step, len, plot_w));
-
         self.step_px = next_step;
-        self.scroll_offset = next_scroll;
+        self.right_offset = next_right_offset;
         self.x_custom_zoom = true;
         true
     }
@@ -256,37 +393,65 @@ impl ChartViewport {
         if (next_step - old_step).abs() < 1e-4 {
             return false;
         }
-        let old_right = plot_w - old_step * RIGHT_MARGIN_SLOTS;
-        let anchor_dist = (old_right - anchor_x) / old_step.max(MIN_STEP_PX);
-        let anchor_bar = (len as f32 - 1.0) - self.scroll_offset - anchor_dist;
-
-        let new_right = plot_w - next_step * RIGHT_MARGIN_SLOTS;
-        let new_dist = (new_right - anchor_x) / next_step.max(MIN_STEP_PX);
+        let old_proj = self.x_projection(len, plot_w);
+        let anchor_slot = old_proj.x_to_slot_f64(anchor_x);
+        let new_dist = (f64::from(plot_w) - f64::from(anchor_x)) / f64::from(next_step) - 0.5;
+        let raw_right_offset = anchor_slot - (len as f64 - 1.0) + new_dist;
+        let next_right_offset =
+            Self::clamp_right_offset_for_step(raw_right_offset, next_step, len, plot_w);
         self.step_px = next_step;
-        self.scroll_offset =
-            ((len as f32 - 1.0) - anchor_bar - new_dist).clamp(0.0, self.max_scroll(len, plot_w));
+        self.right_offset = next_right_offset;
         self.x_custom_zoom = true;
         true
     }
 
-    fn max_scroll_for_step(&self, step: f32, len: usize, plot_w: f32) -> f32 {
-        let cap = (plot_w / step.max(MIN_STEP_PX)).max(1.0);
-        ((len as f32) - (cap * 0.25).max(2.0)).max(0.0)
+    #[inline]
+    fn min_visible_bars_for_step(step: f32, len: usize, plot_w: f32) -> f64 {
+        if len == 0 || plot_w <= 0.0 {
+            return 0.0;
+        }
+        let cap = f64::from(plot_w) / f64::from(step.max(MIN_STEP_PX));
+        MIN_VISIBLE_BARS.min(len as f64).min(cap)
+    }
+
+    #[inline]
+    fn min_right_offset_for_step(step: f32, len: usize, plot_w: f32) -> f64 {
+        if len == 0 {
+            return 0.0;
+        }
+        Self::min_visible_bars_for_step(step, len, plot_w) - (len as f64)
+    }
+
+    #[inline]
+    fn max_right_offset_for_step(step: f32, len: usize, plot_w: f32) -> f64 {
+        if len == 0 || plot_w <= 0.0 {
+            return 0.0;
+        }
+        let cap = f64::from(plot_w) / f64::from(step.max(MIN_STEP_PX));
+        (cap - Self::min_visible_bars_for_step(step, len, plot_w)).max(0.0)
+    }
+
+    #[inline]
+    fn clamp_right_offset_for_step(raw: f64, step: f32, len: usize, plot_w: f32) -> f64 {
+        let lo = Self::min_right_offset_for_step(step, len, plot_w);
+        let hi = Self::max_right_offset_for_step(step, len, plot_w).max(lo);
+        raw.clamp(lo, hi)
     }
 
     pub fn center_on_index(&mut self, index: usize, len: usize, plot_w: f32) {
         if len == 0 || plot_w <= 1.0 {
-            self.scroll_offset = 0.0;
+            self.right_offset = DEFAULT_RIGHT_OFFSET;
             return;
         }
         let idx = index.min(len - 1);
-        let half_vis = self.visible_capacity(plot_w) * 0.5;
-        let target = ((len as f32 - 1.0) - idx as f32) - half_vis;
-        self.scroll_offset = target.clamp(0.0, self.max_scroll(len, plot_w));
+        let half_cap = self.visible_capacity(plot_w) * 0.5;
+        let raw = half_cap - 0.5 - ((len - 1 - idx) as f64);
+        self.right_offset = Self::clamp_right_offset_for_step(raw, self.step_px, len, plot_w);
     }
 
-    pub fn jump_to_latest(&mut self) {
-        self.scroll_offset = 0.0;
+    pub fn jump_to_latest(&mut self, len: usize, plot_w: f32) {
+        self.right_offset = DEFAULT_RIGHT_OFFSET;
+        self.clamp(len, plot_w);
     }
 
     pub fn pan_pane_y(
@@ -992,6 +1157,7 @@ pub fn build_lod_bars(
         return;
     }
     let len = store.len();
+    let proj = viewport.x_projection(len, plot_w);
     let bucket_px = 2.0f32;
     let bars_per_bucket = (bucket_px / viewport.step_px.max(0.25)).ceil().max(2.0) as usize;
     let open = store.open();
@@ -1004,8 +1170,8 @@ pub fn build_lod_bars(
     while idx < vis_end {
         let next = (idx + bars_per_bucket).min(vis_end);
         let agg = simd_kernels::lod_aggregate_ohlcv(open, high, low, close, volume, idx, next);
-        let x0 = viewport.index_to_x(idx, len, plot_w);
-        let x1 = viewport.index_to_x(next - 1, len, plot_w);
+        let x0 = proj.index_to_x(idx);
+        let x1 = proj.index_to_x(next - 1);
         out.push(LodBar {
             x_center: 0.5 * (x0 + x1),
             start_idx: idx,

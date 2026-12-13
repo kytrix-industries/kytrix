@@ -538,10 +538,10 @@ widget:
     contracts: 合约
     days: 天
     days_one: 天
-    go_to: 前往
+    go_to: 跳转到日期
     go_to_date: 日期 (YYYY-MM-DD)
     go_to_invalid: 请输入有效的日期与时间
-    go_to_latest: 前往最新
+    go_to_latest: 跳转到最新
     go_to_preset_1d: 1天前
     go_to_preset_1m: 1月前
     go_to_preset_1w: 1周前

@@ -15,10 +15,10 @@ use crate::{
     indicators::IndicatorEngine,
     simd_kernels,
     store::CandleStore,
-    time_axis::{format_axis_tick, format_hover_timestamp},
+    time_axis::{format_axis_tick, format_hover_timestamp, timeframe_millis},
     viewport::{
         ChartViewport, DirtyPanes, LOD_THRESHOLD_STEP_PX, LodBar, PaneLayout, PaneSlotRect,
-        YTransform, allocate_panes, build_lod_bars,
+        VisibleRange, XProjection, YTransform, allocate_panes, build_lod_bars,
     },
 };
 
@@ -113,11 +113,28 @@ pub struct MultiPaneSceneOutput {
 pub struct CrosshairOutput {
     pub hovered_slot: usize,
     pub hovered_pane: PaneId,
-    pub snapped_index: usize,
+    pub snapped_bar_slot: i64,
+    pub snapped_index: Option<usize>,
     pub snapped_x: f32,
     pub cursor_y_local: f32,
     pub y_label: SmolStr,
     pub x_label: SmolStr,
+}
+
+#[inline]
+pub fn slot_timestamp(timestamps: &[i64], slot: i64, tf_ms: i64) -> Option<i64> {
+    let len = timestamps.len();
+    if len == 0 {
+        return None;
+    }
+    if slot < 0 {
+        Some(timestamps[0].saturating_add(slot.saturating_mul(tf_ms)))
+    } else if (slot as usize) < len {
+        Some(timestamps[slot as usize])
+    } else {
+        let delta = slot - (len as i64 - 1);
+        Some(timestamps[len - 1].saturating_add(delta.saturating_mul(tf_ms)))
+    }
 }
 
 pub fn resolve_subplot_badges(
@@ -241,10 +258,11 @@ pub fn build_chart_panes_scene(
         };
     }
 
-    let (vis_start, vis_end) = viewport.visible_range(len, plot_w);
-    let vis_count = vis_end.saturating_sub(vis_start);
+    let proj = viewport.x_projection(len, plot_w);
+    let vis = viewport.visible_range(len, plot_w);
+    let render_count = vis.render_end.saturating_sub(vis.render_start);
     let max_direct_bars = (plot_w as usize).max(600);
-    let lod_active = viewport.step_px < LOD_THRESHOLD_STEP_PX || vis_count > max_direct_bars;
+    let lod_active = viewport.step_px < LOD_THRESHOLD_STEP_PX || render_count > max_direct_bars;
 
     let need_lod = lod_active
         && layout
@@ -256,8 +274,8 @@ pub fn build_chart_panes_scene(
             store,
             viewport,
             plot_w,
-            vis_start,
-            vis_end,
+            vis.data_start,
+            vis.data_end,
             &mut scratch.lod_bars,
         );
     }
@@ -276,10 +294,10 @@ pub fn build_chart_panes_scene(
                 indicators,
                 config,
                 viewport,
+                proj,
+                vis,
                 rect,
                 plot_w,
-                vis_start,
-                vis_end,
                 lod_active,
                 price_decimals,
                 theme,
@@ -288,10 +306,10 @@ pub fn build_chart_panes_scene(
             PaneId::Vol => build_vol_pane_scene(
                 store,
                 viewport,
+                proj,
+                vis,
                 rect,
                 plot_w,
-                vis_start,
-                vis_end,
                 lod_active,
                 theme,
                 &scratch.lod_bars,
@@ -300,11 +318,11 @@ pub fn build_chart_panes_scene(
                 indicators,
                 config,
                 viewport,
+                proj,
+                vis,
                 rect,
                 len,
                 plot_w,
-                vis_start,
-                vis_end,
                 lod_active,
                 price_decimals,
                 theme,
@@ -313,11 +331,11 @@ pub fn build_chart_panes_scene(
             PaneId::Rsi => build_rsi_pane_scene(
                 indicators,
                 viewport,
+                proj,
+                vis,
                 rect,
                 len,
                 plot_w,
-                vis_start,
-                vis_end,
                 lod_active,
                 theme,
                 &mut scratch.y_line,
@@ -326,11 +344,11 @@ pub fn build_chart_panes_scene(
                 indicators,
                 config,
                 viewport,
+                proj,
+                vis,
                 rect,
                 len,
                 plot_w,
-                vis_start,
-                vis_end,
                 lod_active,
                 theme,
                 &mut scratch.y_line,
@@ -346,10 +364,10 @@ pub fn build_chart_panes_scene(
     let x_ticks = rebuild_x_ticks.then(|| {
         build_x_ticks(
             store.timestamps(),
-            viewport,
+            proj,
+            vis,
+            viewport.step_px,
             plot_w,
-            vis_start,
-            vis_end,
             config.timeframe,
             offset,
         )
@@ -359,8 +377,8 @@ pub fn build_chart_panes_scene(
         layout,
         pane_scenes,
         x_ticks,
-        visible_start: vis_start,
-        visible_end: vis_end,
+        visible_start: vis.data_start,
+        visible_end: vis.data_end,
         lod_active,
         rendered_bars,
         rebuilt_panes,
@@ -387,21 +405,16 @@ pub fn evaluate_crosshair(
     }
     let lx = hover_local.x.value().clamp(0.0, plot_w);
     let ly = hover_local.y.value().clamp(0.0, pane_h);
-    let snapped_index = viewport
-        .x_to_index(lx, len, plot_w)
-        .unwrap_or_else(|| {
-            let (vs, ve) = viewport.visible_range(len, plot_w);
-            if lx <= plot_w * 0.5 {
-                vs
-            } else {
-                ve.saturating_sub(1)
-            }
-        })
-        .min(len - 1);
-    let snapped_x = viewport
-        .index_to_x(snapped_index, len, plot_w)
-        .clamp(0.0, plot_w);
-    let ts = store.timestamps()[snapped_index];
+    let proj = viewport.x_projection(len, plot_w);
+    let snapped_bar_slot = proj.x_to_slot(lx);
+    let snapped_index = (snapped_bar_slot >= 0 && (snapped_bar_slot as usize) < len)
+        .then_some(snapped_bar_slot as usize);
+    let snapped_x = proj.slot_to_x(snapped_bar_slot).clamp(0.0, plot_w);
+    let ts = slot_timestamp(
+        store.timestamps(),
+        snapped_bar_slot,
+        timeframe_millis(timeframe),
+    )?;
     let x_label = format_hover_timestamp(ts, timeframe, offset);
 
     let domain_val = transform.y_to_domain(ly);
@@ -410,6 +423,7 @@ pub fn evaluate_crosshair(
     Some(CrosshairOutput {
         hovered_slot,
         hovered_pane,
+        snapped_bar_slot,
         snapped_index,
         snapped_x,
         cursor_y_local: ly,
@@ -452,10 +466,10 @@ fn build_main_pane_scene(
     indicators: &IndicatorEngine,
     config: &CandlestickTabConfig,
     viewport: &ChartViewport,
+    proj: XProjection,
+    vis: VisibleRange,
     rect: &PaneSlotRect,
     plot_w: f32,
-    vis_start: usize,
-    vis_end: usize,
     lod_active: bool,
     price_decimals: usize,
     theme: &Theme,
@@ -463,11 +477,15 @@ fn build_main_pane_scene(
 ) -> PaneSceneOutput {
     let mut content = ChartContent::new();
     let len = store.len();
-    let vis_count = vis_end.saturating_sub(vis_start);
+    let data_start = vis.data_start;
+    let data_end = vis.data_end;
+    let render_start = vis.render_start;
+    let render_end = vis.render_end;
+    let render_count = render_end.saturating_sub(render_start);
     let mode = config.price_scale;
     let percent_base = store
         .open()
-        .get(vis_start)
+        .get(data_start)
         .copied()
         .filter(|v| v.is_finite() && v.abs() > 1e-12)
         .unwrap_or(1.0);
@@ -485,23 +503,23 @@ fn build_main_pane_scene(
     } else {
         let (mut dmin, mut dmax) = match mode {
             PriceScaleMode::Linear | PriceScaleMode::Percent => store
-                .range_price_extrema(vis_start, vis_end)
+                .range_price_extrema(data_start, data_end)
                 .unwrap_or((0.0, 1.0)),
             PriceScaleMode::Log => store
-                .range_ln_extrema(vis_start, vis_end)
+                .range_ln_extrema(data_start, data_end)
                 .unwrap_or((0.0, 1.0)),
         };
 
         if config.indicator.ma.enabled {
             for s in &indicators.ma {
-                if let Some((lo, hi)) = simd_kernels::min_max_f64(&s.values[vis_start..vis_end]) {
+                if let Some((lo, hi)) = simd_kernels::min_max_f64(&s.values[data_start..data_end]) {
                     extend_domain(&mut dmin, &mut dmax, lo, hi, mode);
                 }
             }
         }
         if config.indicator.ema.enabled {
             for s in &indicators.ema {
-                if let Some((lo, hi)) = simd_kernels::min_max_f64(&s.values[vis_start..vis_end]) {
+                if let Some((lo, hi)) = simd_kernels::min_max_f64(&s.values[data_start..data_end]) {
                     extend_domain(&mut dmin, &mut dmax, lo, hi, mode);
                 }
             }
@@ -550,24 +568,24 @@ fn build_main_pane_scene(
         }
         let (src_o, src_h, src_l, src_c) = if mode == PriceScaleMode::Log {
             (
-                &store.ln_open()[vis_start..vis_end],
-                &store.ln_high()[vis_start..vis_end],
-                &store.ln_low()[vis_start..vis_end],
-                &store.ln_close()[vis_start..vis_end],
+                &store.ln_open()[render_start..render_end],
+                &store.ln_high()[render_start..render_end],
+                &store.ln_low()[render_start..render_end],
+                &store.ln_close()[render_start..render_end],
             )
         } else {
             (
-                &store.open()[vis_start..vis_end],
-                &store.high()[vis_start..vis_end],
-                &store.low()[vis_start..vis_end],
-                &store.close()[vis_start..vis_end],
+                &store.open()[render_start..render_end],
+                &store.high()[render_start..render_end],
+                &store.low()[render_start..render_end],
+                &store.close()[render_start..render_end],
             )
         };
 
-        scratch.y_open.resize(vis_count, 0.0);
-        scratch.y_high.resize(vis_count, 0.0);
-        scratch.y_low.resize(vis_count, 0.0);
-        scratch.y_close.resize(vis_count, 0.0);
+        scratch.y_open.resize(render_count, 0.0);
+        scratch.y_high.resize(render_count, 0.0);
+        scratch.y_low.resize(render_count, 0.0);
+        scratch.y_close.resize(render_count, 0.0);
 
         let scale_y = transform.scale_y();
         let draw_y = f64::from(transform.draw_y);
@@ -581,10 +599,10 @@ fn build_main_pane_scene(
         let open_raw = store.open();
         let close_raw = store.close();
         let last_idx = len - 1;
-        let mut bars = Vec::with_capacity(vis_count);
-        for local_i in 0..vis_count {
-            let idx = vis_start + local_i;
-            let x = viewport.index_to_x(idx, len, plot_w);
+        let mut bars = Vec::with_capacity(render_count);
+        for local_i in 0..render_count {
+            let idx = render_start + local_i;
+            let x = proj.index_to_x(idx);
             let is_up = close_raw[idx] >= open_raw[idx];
             let color = theme.market_color(is_up);
             let mut bar = BarInstance::candle(
@@ -610,11 +628,10 @@ fn build_main_pane_scene(
             push_main_line_series(
                 &mut content,
                 &series.values,
-                vis_start,
-                vis_end,
-                len,
+                render_start,
+                render_end,
                 plot_w,
-                viewport,
+                proj,
                 &transform,
                 indicator_color(theme, series.color_index),
                 lod_active,
@@ -627,11 +644,10 @@ fn build_main_pane_scene(
             push_main_line_series(
                 &mut content,
                 &series.values,
-                vis_start,
-                vis_end,
-                len,
+                render_start,
+                render_end,
                 plot_w,
-                viewport,
+                proj,
                 &transform,
                 indicator_color(theme, series.color_index),
                 lod_active,
@@ -657,7 +673,7 @@ fn build_main_pane_scene(
                 )
                 .with_dash(4.0, 4.0),
             );
-            let last_x = viewport.index_to_x(len - 1, len, plot_w);
+            let last_x = proj.index_to_x(len - 1);
             if last_x >= 0.0 && last_x <= plot_w {
                 let disc =
                     DiscInstance::new(LogicalPoint::new(px(last_x), px(y_raw)), 2.5, line_color)
@@ -688,10 +704,10 @@ fn build_main_pane_scene(
 fn build_vol_pane_scene(
     store: &CandleStore,
     viewport: &ChartViewport,
+    proj: XProjection,
+    vis: VisibleRange,
     rect: &PaneSlotRect,
     plot_w: f32,
-    vis_start: usize,
-    vis_end: usize,
     lod_active: bool,
     theme: &Theme,
     lod_bars: &[LodBar],
@@ -714,7 +730,9 @@ fn build_vol_pane_scene(
                 .fold(0.0f64, |acc, b| acc.max(b.agg.volume))
                 .max(1e-6)
         } else {
-            store.range_max_volume(vis_start, vis_end).max(1e-6)
+            store
+                .range_max_volume(vis.data_start, vis.data_end)
+                .max(1e-6)
         };
         YTransform::new(
             PriceScaleMode::Linear,
@@ -762,14 +780,13 @@ fn build_vol_pane_scene(
         rendered_bars = bars.len();
         content.push_bars(bars);
     } else {
-        let len = store.len();
         let bw = viewport.body_width();
         let open = store.open();
         let close = store.close();
         let volume = store.volume();
-        let mut bars = Vec::with_capacity(vis_end - vis_start);
-        for idx in vis_start..vis_end {
-            let x = viewport.index_to_x(idx, len, plot_w);
+        let mut bars = Vec::with_capacity(vis.render_end.saturating_sub(vis.render_start));
+        for idx in vis.render_start..vis.render_end {
+            let x = proj.index_to_x(idx);
             let col = if close[idx] >= open[idx] {
                 up_col
             } else {
@@ -812,11 +829,11 @@ fn build_macd_pane_scene(
     indicators: &IndicatorEngine,
     config: &CandlestickTabConfig,
     viewport: &ChartViewport,
+    proj: XProjection,
+    vis: VisibleRange,
     rect: &PaneSlotRect,
     len: usize,
     plot_w: f32,
-    vis_start: usize,
-    vis_end: usize,
     lod_active: bool,
     price_decimals: usize,
     theme: &Theme,
@@ -844,6 +861,11 @@ fn build_macd_pane_scene(
         };
     };
 
+    let data_start = vis.data_start;
+    let data_end = vis.data_end;
+    let render_start = vis.render_start;
+    let render_end = vis.render_end;
+
     let tr = if let Some((lo, hi)) = viewport.y_manual_for(PaneId::Macd) {
         YTransform::new(
             PriceScaleMode::Linear,
@@ -856,16 +878,16 @@ fn build_macd_pane_scene(
         )
     } else {
         let mut abs_max = 1e-6f64;
-        if let Some((lo, hi)) = simd_kernels::min_max_f64(&macd.hist[vis_start..vis_end]) {
+        if let Some((lo, hi)) = simd_kernels::min_max_f64(&macd.hist[data_start..data_end]) {
             abs_max = abs_max.max(lo.abs()).max(hi.abs());
         }
         if config.indicator.macd.dif
-            && let Some((lo, hi)) = simd_kernels::min_max_f64(&macd.dif[vis_start..vis_end])
+            && let Some((lo, hi)) = simd_kernels::min_max_f64(&macd.dif[data_start..data_end])
         {
             abs_max = abs_max.max(lo.abs()).max(hi.abs());
         }
         if config.indicator.macd.dea
-            && let Some((lo, hi)) = simd_kernels::min_max_f64(&macd.dea[vis_start..vis_end])
+            && let Some((lo, hi)) = simd_kernels::min_max_f64(&macd.dea[data_start..data_end])
         {
             abs_max = abs_max.max(lo.abs()).max(hi.abs());
         }
@@ -905,9 +927,9 @@ fn build_macd_pane_scene(
 
     let up_col = theme.market_color(true).with_opacity(0.55);
     let dn_col = theme.market_color(false).with_opacity(0.55);
-    let vis_count = vis_end.saturating_sub(vis_start);
+    let render_count = render_end.saturating_sub(render_start);
     let stride = if lod_active {
-        (vis_count / (plot_w as usize).max(200)).max(1)
+        (render_count / (plot_w as usize).max(200)).max(1)
     } else {
         1
     };
@@ -916,12 +938,12 @@ fn build_macd_pane_scene(
     } else {
         (viewport.body_width() * 0.75).max(1.0)
     };
-    let mut bars = Vec::with_capacity(vis_count / stride + 1);
-    let mut idx = vis_start;
-    while idx < vis_end {
+    let mut bars = Vec::with_capacity(render_count / stride + 1);
+    let mut idx = render_start;
+    while idx < render_end {
         let v = macd.hist[idx];
         if v.is_finite() {
-            let x = viewport.index_to_x(idx, len, plot_w);
+            let x = proj.index_to_x(idx);
             let y = tr.domain_to_y(v);
             let col = if v >= 0.0 { up_col } else { dn_col };
             bars.push(BarInstance::volume_bar(x, bw, y, zero_y, col));
@@ -935,11 +957,10 @@ fn build_macd_pane_scene(
         push_sub_line_series(
             &mut content,
             &macd.dif,
-            vis_start,
-            vis_end,
-            len,
+            render_start,
+            render_end,
             plot_w,
-            viewport,
+            proj,
             &tr,
             indicator_color(theme, 0),
             lod_active,
@@ -950,11 +971,10 @@ fn build_macd_pane_scene(
         push_sub_line_series(
             &mut content,
             &macd.dea,
-            vis_start,
-            vis_end,
-            len,
+            render_start,
+            render_end,
             plot_w,
-            viewport,
+            proj,
             &tr,
             indicator_color(theme, 1),
             lod_active,
@@ -1017,11 +1037,11 @@ fn build_macd_pane_scene(
 fn build_rsi_pane_scene(
     indicators: &IndicatorEngine,
     viewport: &ChartViewport,
+    proj: XProjection,
+    vis: VisibleRange,
     rect: &PaneSlotRect,
     len: usize,
     plot_w: f32,
-    vis_start: usize,
-    vis_end: usize,
     lod_active: bool,
     theme: &Theme,
     scratch_y: &mut Vec<f32>,
@@ -1083,11 +1103,10 @@ fn build_rsi_pane_scene(
         push_sub_line_series(
             &mut content,
             &series.values,
-            vis_start,
-            vis_end,
-            len,
+            vis.render_start,
+            vis.render_end,
             plot_w,
-            viewport,
+            proj,
             &tr,
             color,
             lod_active,
@@ -1123,11 +1142,11 @@ fn build_kdj_pane_scene(
     indicators: &IndicatorEngine,
     config: &CandlestickTabConfig,
     viewport: &ChartViewport,
+    proj: XProjection,
+    vis: VisibleRange,
     rect: &PaneSlotRect,
     len: usize,
     plot_w: f32,
-    vis_start: usize,
-    vis_end: usize,
     lod_active: bool,
     theme: &Theme,
     scratch_y: &mut Vec<f32>,
@@ -1168,7 +1187,7 @@ fn build_kdj_pane_scene(
         let mut lo = 0.0f64;
         let mut hi = 100.0f64;
         if config.indicator.kdj.j
-            && let Some((jlo, jhi)) = simd_kernels::min_max_f64(&kdj.j[vis_start..vis_end])
+            && let Some((jlo, jhi)) = simd_kernels::min_max_f64(&kdj.j[vis.data_start..vis.data_end])
         {
             lo = lo.min(jlo);
             hi = hi.max(jhi);
@@ -1218,11 +1237,10 @@ fn build_kdj_pane_scene(
         push_sub_line_series(
             &mut content,
             &kdj.k,
-            vis_start,
-            vis_end,
-            len,
+            vis.render_start,
+            vis.render_end,
             plot_w,
-            viewport,
+            proj,
             &tr,
             color,
             lod_active,
@@ -1245,11 +1263,10 @@ fn build_kdj_pane_scene(
         push_sub_line_series(
             &mut content,
             &kdj.d,
-            vis_start,
-            vis_end,
-            len,
+            vis.render_start,
+            vis.render_end,
             plot_w,
-            viewport,
+            proj,
             &tr,
             color,
             lod_active,
@@ -1272,11 +1289,10 @@ fn build_kdj_pane_scene(
         push_sub_line_series(
             &mut content,
             &kdj.j,
-            vis_start,
-            vis_end,
-            len,
+            vis.render_start,
+            vis.render_end,
             plot_w,
-            viewport,
+            proj,
             &tr,
             color,
             lod_active,
@@ -1330,9 +1346,8 @@ fn push_main_line_series(
     values: &[f64],
     vis_start: usize,
     vis_end: usize,
-    len: usize,
     plot_w: f32,
-    viewport: &ChartViewport,
+    proj: XProjection,
     transform: &YTransform,
     color: Color,
     lod_active: bool,
@@ -1361,7 +1376,7 @@ fn push_main_line_series(
         let mut pts = Vec::with_capacity(vis_count);
         for (local_i, &y) in scratch_y.iter().enumerate().take(vis_count) {
             if y.is_finite() {
-                let x = viewport.index_to_x(vis_start + local_i, len, plot_w);
+                let x = proj.index_to_x(vis_start + local_i);
                 pts.push(LogicalPoint::new(px(x), px(y)));
             } else if pts.len() >= 2 {
                 content.push_polyline(PolylineLayer::new(
@@ -1385,7 +1400,7 @@ fn push_main_line_series(
         let v = values[i];
         let valid = v.is_finite() && (transform.mode != PriceScaleMode::Log || v > 0.0);
         if valid {
-            let x = viewport.index_to_x(i, len, plot_w);
+            let x = proj.index_to_x(i);
             let y = transform.price_to_y(v);
             pts.push(LogicalPoint::new(px(x), px(y)));
         } else if pts.len() >= 2 {
@@ -1410,9 +1425,8 @@ fn push_sub_line_series(
     values: &[f64],
     vis_start: usize,
     vis_end: usize,
-    len: usize,
     plot_w: f32,
-    viewport: &ChartViewport,
+    proj: XProjection,
     transform: &YTransform,
     color: Color,
     lod_active: bool,
@@ -1440,7 +1454,7 @@ fn push_sub_line_series(
         let mut pts = Vec::with_capacity(vis_count);
         for (local_i, &y) in scratch_y.iter().enumerate().take(vis_count) {
             if y.is_finite() {
-                let x = viewport.index_to_x(vis_start + local_i, len, plot_w);
+                let x = proj.index_to_x(vis_start + local_i);
                 pts.push(LogicalPoint::new(px(x), px(y)));
             } else if pts.len() >= 2 {
                 content.push_polyline(PolylineLayer::new(std::mem::take(&mut pts), px(1.2), color));
@@ -1457,7 +1471,7 @@ fn push_sub_line_series(
         while i < vis_end {
             let v = values[i];
             if v.is_finite() {
-                let x = viewport.index_to_x(i, len, plot_w);
+                let x = proj.index_to_x(i);
                 let y = transform.domain_to_y(v);
                 pts.push(LogicalPoint::new(px(x), px(y)));
             } else if pts.len() >= 2 {
@@ -1475,35 +1489,39 @@ fn push_sub_line_series(
 
 fn build_x_ticks(
     timestamps: &[i64],
-    viewport: &ChartViewport,
+    proj: XProjection,
+    vis: VisibleRange,
+    step_px: f32,
     plot_w: f32,
-    vis_start: usize,
-    vis_end: usize,
     timeframe: TimeFrame,
     offset: UtcOffset,
 ) -> Vec<XTick> {
-    let len = timestamps.len();
-    if len == 0 || vis_start >= vis_end || plot_w < 60.0 {
+    if timestamps.is_empty() || vis.slot_start >= vis.slot_end || plot_w < 60.0 {
         return Vec::new();
     }
     let min_gap_px = 114.0f32;
-    let bar_step = (min_gap_px / viewport.step_px.max(0.5)).ceil().max(1.0) as usize;
-    let first = if vis_start == 0 {
-        0
+    let bar_step = (min_gap_px / step_px.max(0.5)).ceil().max(1.0) as i64;
+    let rem = vis.slot_start.rem_euclid(bar_step);
+    let first_slot = if rem == 0 {
+        vis.slot_start
     } else {
-        vis_start.div_ceil(bar_step) * bar_step
+        vis.slot_start + (bar_step - rem)
     };
+    let tf_ms = timeframe_millis(timeframe);
     let mut ticks = Vec::with_capacity(((plot_w / min_gap_px) as usize) + 2);
     let mut prev_day = None;
-    let mut idx = first;
-    while idx < vis_end {
-        let x = viewport.index_to_x(idx, len, plot_w);
-        if x >= 52.0 && x <= plot_w - 52.0 {
-            let (label, day) = format_axis_tick(timestamps[idx], timeframe, offset, prev_day);
+    let mut slot = first_slot;
+    while slot < vis.slot_end {
+        let x = proj.slot_to_x(slot);
+        if x >= 52.0
+            && x <= plot_w - 52.0
+            && let Some(ts) = slot_timestamp(timestamps, slot, tf_ms)
+        {
+            let (label, day) = format_axis_tick(ts, timeframe, offset, prev_day);
             prev_day = day;
             ticks.push(XTick { x, label });
         }
-        idx += bar_step;
+        slot = slot.saturating_add(bar_step);
     }
     ticks
 }

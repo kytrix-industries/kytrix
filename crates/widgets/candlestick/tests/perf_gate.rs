@@ -10,7 +10,7 @@ use candlestick::{
     indicators::IndicatorEngine,
     scene::{SceneScratch, build_chart_panes_scene},
     store::MAX_CANDLES,
-    viewport::{ChartViewport, DirtyPanes, PaneYManual},
+    viewport::{ChartViewport, DEFAULT_RIGHT_OFFSET, DirtyPanes, PaneYManual},
     widget::{base_chart_builds_total, pane_chart_builds_total},
 };
 use data_core::{
@@ -433,7 +433,7 @@ fn perf_gate_suite() {
     };
     let vp_lod = ChartViewport {
         step_px: 1.0,
-        scroll_offset: 0.0,
+        right_offset: DEFAULT_RIGHT_OFFSET,
         x_custom_zoom: true,
         y_manual: PaneYManual::default(),
     };
@@ -712,6 +712,53 @@ fn perf_gate_suite() {
         name: "candlestick_live_tick_frame_us",
         median_us: live_tick_us,
         max_us_redline: 10_000.0,
+    });
+
+    let drag_y = main_canvas.y + main_canvas.height * 0.5;
+    for _ in 0..3 {
+        harness.drag(
+            (main_canvas.x + main_canvas.width - 40.0, drag_y),
+            (main_canvas.x + 40.0, drag_y),
+            6,
+        );
+        harness.pump_frames(2, 16.6);
+    }
+    let blank_nodes_before = harness.dom_nodes().len();
+    let blank_builds_before = base_chart_builds_total();
+    let mut blank_churn = 0u64;
+    for step_i in 0..15usize {
+        let bx = main_canvas.x + main_canvas.width * 0.4 + ((step_i * 23) as f32 % (main_canvas.width * 0.5).max(40.0));
+        let by = main_canvas.y + 30.0 + ((step_i * 19) as f32 % (main_canvas.height - 60.0).max(20.0));
+        harness.hover(bx, by);
+        blank_churn = blank_churn.max(harness.dom_nodes().len().abs_diff(blank_nodes_before) as u64);
+    }
+    let blank_rebuilds = base_chart_builds_total().saturating_sub(blank_builds_before);
+    invariants.push(Invariant {
+        name: "candlestick_blank_space_hover_zero_node_churn",
+        actual: blank_churn,
+        limit: 0,
+        passed: blank_churn == 0,
+    });
+    invariants.push(Invariant {
+        name: "candlestick_blank_space_hover_zero_base_rebuilds",
+        actual: blank_rebuilds,
+        limit: 0,
+        passed: blank_rebuilds == 0,
+    });
+
+    let resize_nodes_before = harness.dom_nodes().len();
+    let mut resize_churn = 0u64;
+    for next_w in [1040.0f32, 820.0, 640.0, 960.0, 1280.0] {
+        harness.resize(next_w, 800.0);
+        harness.pump_frames(2, 16.6);
+        resize_churn =
+            resize_churn.max(harness.dom_nodes().len().abs_diff(resize_nodes_before) as u64);
+    }
+    invariants.push(Invariant {
+        name: "candlestick_resize_width_zero_node_churn",
+        actual: resize_churn,
+        limit: 0,
+        passed: resize_churn == 0,
     });
 
     let json = format_json(backend_name, &invariants, &metrics);

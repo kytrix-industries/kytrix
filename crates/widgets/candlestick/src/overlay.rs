@@ -38,7 +38,7 @@ pub const Y_AXIS_WIDTH: f32 = 86.0;
 pub const X_AXIS_HEIGHT: f32 = 26.0;
 
 const PANE_Y_TICK_POOL: usize = 10;
-const X_TICK_POOL: usize = 20;
+const X_TICK_POOL: usize = 32;
 const OVERLAY_LEGEND_SLOTS: usize = 12;
 const SUB_LEGEND_TOKENS: usize = 7;
 const X_TICK_WIDTH: f32 = 104.0;

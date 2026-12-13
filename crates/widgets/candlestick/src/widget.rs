@@ -17,7 +17,7 @@ use rust_decimal::prelude::ToPrimitive as _;
 use smol_str::{SmolStr, format_smolstr};
 use ui::{
     controls::{
-        button::{Button, ButtonTone},
+        button::{Button, ButtonTone, IconButton, IconButtonNodes},
         select::{Select, SelectOption, SelectTone},
     },
     event::PointerButton,
@@ -44,17 +44,14 @@ use crate::{
         PaneOverlayEvent, PersistentChartOverlay, SplitterEvent, X_AXIS_HEIGHT, Y_AXIS_WIDTH,
     },
     scene::{MultiPaneSceneOutput, SceneScratch, build_chart_panes_scene, evaluate_crosshair},
-    store::{
-        CandleStore, CandlestickWarm, DEFAULT_STEP_PX, INITIAL_HISTORY_LIMIT, MAX_CANDLES,
-        MIN_STEP_PX,
-    },
+    store::{CandleStore, CandlestickWarm, INITIAL_HISTORY_LIMIT, MAX_CANDLES, MIN_STEP_PX},
     time_axis::{
         TIME_ZONE_PRESETS, format_close_countdown, format_timezone_button_label,
         format_timezone_preset_label, now_unix_ms, resolve_utc_offset, timeframe_millis,
     },
     viewport::{
-        ChartViewport, DirtyPanes, PANE_GAP_PX, PaneLayout, PaneYManual, YTransform,
-        effective_min_heights, resize_adjacent_pane_weights,
+        ChartViewport, DirtyPanes, PANE_GAP_PX, PaneLayout, YTransform, effective_min_heights,
+        resize_adjacent_pane_weights,
     },
 };
 
@@ -122,7 +119,6 @@ enum FeedEvent {
 
 #[derive(Clone, Copy, Debug)]
 enum UiAction {
-    OpenSymbolPicker,
     SelectTimeframe(TimeFrame),
     SelectAdjustment(Adjustment),
     SelectPriceScale(PriceScaleMode),
@@ -183,7 +179,7 @@ enum DragState {
         pane: PaneId,
         start_x: f32,
         start_y: f32,
-        start_scroll: f32,
+        start_right_offset: f64,
         start_y_manual: Option<(f64, f64)>,
     },
     YAxisScale {
@@ -193,9 +189,10 @@ enum DragState {
         start_range: (f64, f64),
     },
     XAxisZoom {
-        start_x: f32,
+        xaxis_origin_x: f32,
+        start_local_x: f32,
         start_step: f32,
-        start_scroll: f32,
+        start_right_offset: f64,
     },
     PaneResize {
         divider_idx: usize,
@@ -217,7 +214,6 @@ pub struct CandlestickWidget {
     top_divider: NodeId,
     panes_stack: NodeId,
     xaxis_divider: NodeId,
-    xaxis_and_corner: NodeId,
     xaxis_row: NodeId,
     corner_divider: NodeId,
     chart_status_overlay: NodeId,
@@ -225,9 +221,9 @@ pub struct CandlestickWidget {
     bottom_toolbar: NodeId,
     bottom_left: NodeId,
     bottom_right: NodeId,
-    chrome_visible: bool,
 
-    goto_trigger: Option<NodeId>,
+    goto_btn: Option<IconButtonNodes>,
+    latest_btn: Option<IconButtonNodes>,
 
     overlay: PersistentChartOverlay,
     goto_popover: Option<GoToPopoverHandle>,
@@ -271,6 +267,7 @@ pub struct CandlestickWidget {
     last_plot_w: f32,
     last_stack_h: f32,
     last_custom_x_shown: bool,
+    last_go_to_latest_shown: bool,
 
     history_exhausted: bool,
     oldest_requested_before: Option<i64>,
@@ -590,7 +587,6 @@ impl InstrumentTabWidget for CandlestickWidget {
             top_divider,
             panes_stack,
             xaxis_divider,
-            xaxis_and_corner,
             xaxis_row,
             corner_divider,
             chart_status_overlay,
@@ -598,8 +594,8 @@ impl InstrumentTabWidget for CandlestickWidget {
             bottom_toolbar,
             bottom_left,
             bottom_right,
-            chrome_visible: true,
-            goto_trigger: None,
+            goto_btn: None,
+            latest_btn: None,
             overlay,
             goto_popover: None,
             indicator_modal: None,
@@ -637,6 +633,7 @@ impl InstrumentTabWidget for CandlestickWidget {
             last_plot_w: est_plot_w,
             last_stack_h: est_stack_h,
             last_custom_x_shown: false,
+            last_go_to_latest_shown: false,
             history_exhausted: false,
             oldest_requested_before: None,
             pending_anchor_target: None,
@@ -714,7 +711,7 @@ impl InstrumentTabWidget for CandlestickWidget {
         {
             self.viewport = ChartViewport {
                 step_px: warm.step_px.clamp(MIN_STEP_PX, crate::store::MAX_STEP_PX),
-                scroll_offset: warm.scroll_offset.max(0.0),
+                right_offset: warm.right_offset,
                 x_custom_zoom: warm.x_custom_zoom,
                 y_manual: warm.y_manual,
             };
@@ -722,18 +719,14 @@ impl InstrumentTabWidget for CandlestickWidget {
             self.quantity_decimals = warm.quantity_decimals;
             if !warm.candles.is_empty() {
                 self.store.seed_points(warm.candles);
+                self.viewport.clamp(self.store.len(), self.last_plot_w);
                 self.has_candles.set(true);
                 true
             } else {
                 false
             }
         } else {
-            self.viewport = ChartViewport {
-                step_px: DEFAULT_STEP_PX,
-                scroll_offset: 0.0,
-                x_custom_zoom: false,
-                y_manual: PaneYManual::default(),
-            };
+            self.viewport = ChartViewport::default();
             false
         };
 
@@ -752,7 +745,7 @@ impl InstrumentTabWidget for CandlestickWidget {
             tab.warm = Some(CandlestickWarm {
                 candles: self.store.export_warm(),
                 step_px: self.viewport.step_px,
-                scroll_offset: self.viewport.scroll_offset,
+                right_offset: self.viewport.right_offset,
                 x_custom_zoom: self.viewport.x_custom_zoom,
                 y_manual: self.viewport.y_manual,
                 timeframe: tab.config.timeframe,
@@ -792,16 +785,21 @@ impl InstrumentTabWidget for CandlestickWidget {
             let sw = geom.world_rect.size.width.value();
             let sh = geom.world_rect.size.height.value();
             let pw = (sw - Y_AXIS_WIDTH - 1.0).max(20.0);
-            if sw > 20.0
-                && sh > 20.0
-                && ((pw - self.last_plot_w).abs() > 1.0 || (sh - self.last_stack_h).abs() > 1.0)
-            {
-                self.last_plot_w = pw;
-                self.last_stack_h = sh;
-                self.viewport.clamp(self.store.len(), pw);
-                dirty_panes = DirtyPanes::ALL;
-                rebuild_x_ticks = true;
-                relayout_panes = true;
+            if sw > 20.0 && sh > 20.0 {
+                let width_changed = (pw - self.last_plot_w).abs() > 0.1;
+                let height_changed = (sh - self.last_stack_h).abs() > 0.1;
+                if width_changed || height_changed {
+                    self.last_plot_w = pw;
+                    self.last_stack_h = sh;
+                    if width_changed {
+                        self.viewport.on_resize(self.store.len(), pw);
+                        rebuild_x_ticks = true;
+                    }
+                    if height_changed {
+                        relayout_panes = true;
+                    }
+                    dirty_panes = DirtyPanes::ALL;
+                }
             }
         }
 
@@ -961,10 +959,6 @@ impl InstrumentTabWidget for CandlestickWidget {
         let ui_actions: Vec<UiAction> = std::mem::take(&mut *self.actions.borrow_mut());
         for action in ui_actions {
             match action {
-                UiAction::OpenSymbolPicker => {
-                    self.close_all_popups(ctx);
-                    ctx.request_instrument_picker();
-                }
                 UiAction::SelectTimeframe(tf) => {
                     self.close_all_popups(ctx);
                     if active_tab.config.timeframe != tf && self.supported_timeframes.contains(&tf)
@@ -1019,7 +1013,7 @@ impl InstrumentTabWidget for CandlestickWidget {
                 UiAction::ToggleGoToPopover => {
                     if self.goto_popover.is_some() {
                         self.close_goto_popover(ctx, true);
-                    } else if let Some(trigger) = self.goto_trigger {
+                    } else if let Some(trigger) = self.goto_btn.map(|nodes| nodes.button) {
                         let init_ts = self.store.latest_timestamp().unwrap_or_else(now_unix_ms);
                         let offset = resolve_utc_offset(active_tab.config.time_zone);
                         self.goto_popover = open_goto_popover(
@@ -1030,16 +1024,19 @@ impl InstrumentTabWidget for CandlestickWidget {
                             &ctx.host.language,
                             Rc::clone(&self.goto_actions),
                         );
+                        self.sync_goto_button_state(ctx);
                     }
                 }
                 UiAction::GoToLatest => {
                     self.close_goto_popover(ctx, true);
                     if self.store.historical_anchor().is_some() {
                         self.store.clear_historical_anchor();
-                        self.viewport.jump_to_latest();
+                        self.viewport
+                            .jump_to_latest(self.store.len(), self.last_plot_w);
                         self.restart_for_config_change(active_tab, ctx);
                     } else if !self.store.is_empty() {
-                        self.viewport.jump_to_latest();
+                        self.viewport
+                            .jump_to_latest(self.store.len(), self.last_plot_w);
                         dirty_panes = DirtyPanes::ALL;
                         rebuild_x_ticks = true;
                     }
@@ -1062,7 +1059,7 @@ impl InstrumentTabWidget for CandlestickWidget {
                             pane: rect.pane,
                             start_x: position.x.value(),
                             start_y: position.y.value(),
-                            start_scroll: self.viewport.scroll_offset,
+                            start_right_offset: self.viewport.right_offset,
                             start_y_manual: self.viewport.y_manual_for(rect.pane),
                         });
                         ctx.ui.window.capture_pointer_with_cursor(
@@ -1078,14 +1075,14 @@ impl InstrumentTabWidget for CandlestickWidget {
                         pane,
                         start_x,
                         start_y,
-                        start_scroll,
+                        start_right_offset,
                         start_y_manual,
                     }) = self.drag_state
                     {
                         if drag_slot == slot {
                             let dx = position.x.value() - start_x;
                             let x_changed = self.viewport.pan_from(
-                                start_scroll,
+                                start_right_offset,
                                 dx,
                                 self.store.len(),
                                 self.last_plot_w,
@@ -1229,10 +1226,16 @@ impl InstrumentTabWidget for CandlestickWidget {
                         dirty_panes = DirtyPanes::ALL;
                         rebuild_x_ticks = true;
                     } else if !self.store.is_empty() {
+                        let xaxis_origin_x = ctx
+                            .ui
+                            .window
+                            .node_geometry(self.xaxis_row)
+                            .map_or(0.0, |g| g.world_rect.origin.x.value());
                         self.drag_state = Some(DragState::XAxisZoom {
-                            start_x: position.x.value(),
+                            xaxis_origin_x,
+                            start_local_x: position.x.value() - xaxis_origin_x,
                             start_step: self.viewport.step_px,
-                            start_scroll: self.viewport.scroll_offset,
+                            start_right_offset: self.viewport.right_offset,
                         });
                         ctx.ui.window.capture_pointer(self.xaxis_row);
                         self.hover_state = None;
@@ -1241,16 +1244,18 @@ impl InstrumentTabWidget for CandlestickWidget {
                 }
                 UiAction::XAxisPointerMove(pos) => {
                     if let Some(DragState::XAxisZoom {
-                        start_x,
+                        xaxis_origin_x,
+                        start_local_x,
                         start_step,
-                        start_scroll,
+                        start_right_offset,
                     }) = self.drag_state
                     {
-                        let dx = pos.x.value() - start_x;
+                        let curr_local_x = pos.x.value() - xaxis_origin_x;
                         if self.viewport.zoom_from_axis_drag(
                             start_step,
-                            start_scroll,
-                            dx,
+                            start_right_offset,
+                            start_local_x,
+                            curr_local_x,
                             self.store.len(),
                             self.last_plot_w,
                         ) {
@@ -1419,6 +1424,9 @@ impl InstrumentTabWidget for CandlestickWidget {
                 }
                 FeedEvent::InitialHistory(candles) => {
                     if self.store.historical_anchor().is_some() {
+                        if let Some(max_ts) = candles.iter().map(|c| c.open_time.as_i64()).max() {
+                            self.store.record_live_timestamp(max_ts);
+                        }
                         continue;
                     }
                     self.store.merge_initial_history(candles);
@@ -1441,6 +1449,7 @@ impl InstrumentTabWidget for CandlestickWidget {
                 }
                 FeedEvent::LiveCandle(candle) => {
                     if self.store.historical_anchor().is_some() {
+                        self.store.record_live_timestamp(candle.open_time.as_i64());
                         continue;
                     }
                     let was_empty = self.store.is_empty();
@@ -1449,10 +1458,12 @@ impl InstrumentTabWidget for CandlestickWidget {
                         .is_some_and(|t| t.elapsed() <= TICKER_FRESHNESS_WINDOW);
                     let outcome = self.store.upsert_live(*candle, ticker_fresh);
                     if outcome.changed {
-                        if outcome.appended_new_bar && self.viewport.scroll_offset > 0.0 {
-                            self.viewport.scroll_offset += 1.0;
+                        if outcome.appended_new_bar {
+                            self.viewport
+                                .on_new_bar_appended(self.store.len(), self.last_plot_w);
+                        } else {
+                            self.viewport.clamp(self.store.len(), self.last_plot_w);
                         }
-                        self.viewport.clamp(self.store.len(), self.last_plot_w);
                         if outcome.tail_only && !was_empty {
                             self.indicators.update_tail(
                                 &self.store,
@@ -1520,6 +1531,11 @@ impl InstrumentTabWidget for CandlestickWidget {
                     needs_status_overlay = true;
                 }
                 FeedEvent::Failed(err) => {
+                    if matches!(err, MarketError::VenueNotLoaded(_)) {
+                        self.stop_network();
+                        self.set_route_unavailable(active_tab, ctx);
+                        break;
+                    }
                     self.feed_status = FeedStatus::Disconnected;
                     self.last_error = Some(err);
                     self.stream_closed_reason = None;
@@ -1583,41 +1599,42 @@ impl InstrumentTabWidget for CandlestickWidget {
             }
         }
 
-        let custom_x = self.viewport.has_custom_x();
-        if custom_x != self.last_custom_x_shown {
-            needs_bottom_toolbar = true;
-        }
-
-        if needs_top_toolbar {
-            self.rebuild_top_toolbar(active_tab, ctx);
-        } else if needs_status_dot {
-            self.rebuild_status_dot(ctx);
-        }
-        if needs_bottom_toolbar && self.chrome_visible {
-            self.rebuild_bottom_toolbar(active_tab, ctx);
-        }
-        if needs_status_overlay {
-            self.rebuild_status_overlay(ctx);
-        }
-
-        if !dirty_panes.is_empty() || rebuild_x_ticks || relayout_panes {
-            self.render_panes(
-                active_tab,
-                ctx,
-                dirty_panes,
-                rebuild_x_ticks,
-                relayout_panes,
-            );
-            self.update_crosshair_and_legends(active_tab, ctx, force_legend);
-            if !self.store.is_empty() && self.last_visible_start <= PREFETCH_EDGE_BARS {
-                self.maybe_prefetch_older_history(active_tab, ctx);
+        if !self.is_surface_hidden() {
+            let custom_x = self.viewport.has_custom_x();
+            if custom_x != self.last_custom_x_shown {
+                needs_bottom_toolbar = true;
             }
-        } else if needs_crosshair_only {
-            self.update_crosshair_and_legends(active_tab, ctx, false);
-        }
 
-        active_tab.has_content = true;
-        active_tab.status = WidgetStatusState::Ready;
+            if needs_top_toolbar {
+                self.rebuild_top_toolbar(active_tab, ctx);
+            } else if needs_status_dot {
+                self.rebuild_status_dot(ctx);
+            }
+            if needs_bottom_toolbar {
+                self.rebuild_bottom_toolbar(active_tab, ctx);
+            } else {
+                self.sync_latest_button_visibility(ctx);
+            }
+            if needs_status_overlay {
+                self.rebuild_status_overlay(ctx);
+            }
+
+            if !dirty_panes.is_empty() || rebuild_x_ticks || relayout_panes {
+                self.render_panes(
+                    active_tab,
+                    ctx,
+                    dirty_panes,
+                    rebuild_x_ticks,
+                    relayout_panes,
+                );
+                self.update_crosshair_and_legends(active_tab, ctx, force_legend);
+                if !self.store.is_empty() && self.last_visible_start <= PREFETCH_EDGE_BARS {
+                    self.maybe_prefetch_older_history(active_tab, ctx);
+                }
+            } else if needs_crosshair_only {
+                self.update_crosshair_and_legends(active_tab, ctx, false);
+            }
+        }
     }
 
     fn retry_active(
@@ -1654,13 +1671,16 @@ impl InstrumentTabWidget for CandlestickWidget {
         self.overlay
             .apply_theme_and_locale(&mut ctx.ui, &ctx.host.language);
 
-        self.rebuild_top_toolbar(active_tab, ctx);
-        if self.chrome_visible {
+        self.sync_surface_status(active_tab, ctx);
+        ctx.surface
+            .refresh_presentation(&mut ctx.ui, &ctx.host.language);
+        if !self.is_surface_hidden() {
+            self.rebuild_top_toolbar(active_tab, ctx);
             self.rebuild_bottom_toolbar(active_tab, ctx);
+            self.rebuild_status_overlay(ctx);
+            self.render_panes(active_tab, ctx, DirtyPanes::ALL, true, true);
+            self.update_crosshair_and_legends(active_tab, ctx, true);
         }
-        self.rebuild_status_overlay(ctx);
-        self.render_panes(active_tab, ctx, DirtyPanes::ALL, true, true);
-        self.update_crosshair_and_legends(active_tab, ctx, true);
     }
 
     fn unmount(&mut self, ctx: &mut WidgetContext<'_>) {
@@ -1723,7 +1743,68 @@ impl CandlestickWidget {
     fn close_goto_popover(&mut self, ctx: &mut WidgetContext<'_>, discard_popup: bool) {
         if let Some(handle) = self.goto_popover.take() {
             handle.dismiss(ctx.ui.window, &ctx.ui.theme, discard_popup);
+            self.sync_goto_button_state(ctx);
         }
+    }
+
+    fn should_show_go_to_latest(&self) -> bool {
+        if self.store.is_empty() || self.last_plot_w <= 1.0 {
+            return false;
+        }
+        match self.store.live_latest_index() {
+            Some(idx) => !self
+                .viewport
+                .is_index_in_viewport(idx, self.store.len(), self.last_plot_w),
+            None => true,
+        }
+    }
+
+    fn goto_icon_button(lang: &LanguageState, active: bool) -> IconButton {
+        let label = lang.text("widget.candlestick.go_to");
+        IconButton::new(IconName::Calendar, label.clone())
+            .tone(ButtonTone::Ghost)
+            .size(ControlSize::Xs)
+            .active(active)
+            .tooltip(label)
+    }
+
+    fn latest_icon_button(lang: &LanguageState, visible: bool) -> IconButton {
+        let label = lang.text("widget.candlestick.go_to_latest");
+        let btn = IconButton::new(IconName::CaretLineRight, label.clone())
+            .tone(ButtonTone::Ghost)
+            .size(ControlSize::Xs);
+        if visible { btn.tooltip(label) } else { btn }
+    }
+
+    fn sync_goto_button_state(&self, ctx: &mut WidgetContext<'_>) {
+        let Some(nodes) = self.goto_btn else {
+            return;
+        };
+        Self::goto_icon_button(&ctx.host.language, self.goto_popover.is_some())
+            .apply_in_place(ctx.ui.window, &ctx.ui.theme, nodes);
+    }
+
+    fn sync_latest_button_visibility(&mut self, ctx: &mut WidgetContext<'_>) {
+        let show = !self.is_surface_hidden() && self.should_show_go_to_latest();
+        if show == self.last_go_to_latest_shown {
+            return;
+        }
+        self.last_go_to_latest_shown = show;
+        let Some(nodes) = self.latest_btn else {
+            return;
+        };
+        if !ctx.ui.window.is_alive(nodes.button) {
+            return;
+        }
+        let layout = if show {
+            let dim = ctx.ui.theme.density.control_height(ControlSize::Xs);
+            IconButton::button_layout(dim)
+        } else {
+            LayoutStyle::default().display_none()
+        };
+        let _ = ctx.ui.window.set_layout_style(nodes.button, layout);
+        let tip = show.then(|| ctx.host.language.text("widget.candlestick.go_to_latest"));
+        ctx.ui.window.set_tooltip(nodes.button, tip);
     }
 
     fn close_indicator_modal(&mut self, ctx: &mut WidgetContext<'_>, discard_popup: bool) {
@@ -1732,56 +1813,76 @@ impl CandlestickWidget {
         }
     }
 
-    fn sync_chrome_visibility(&mut self, visible: bool, ctx: &mut WidgetContext<'_>) {
-        if self.chrome_visible == visible {
-            return;
+    fn is_surface_hidden(&self) -> bool {
+        matches!(
+            self.waiting_reason,
+            Some(
+                WaitingReason::MarketNotLoaded
+                    | WaitingReason::SelectInstrument
+                    | WaitingReason::RouteNotLoaded
+            )
+        )
+    }
+
+    fn surface_state(&self, lang: &LanguageState) -> (WidgetStatusState, bool) {
+        match self.waiting_reason {
+            Some(WaitingReason::RouteNotLoaded) => (
+                WidgetStatusState::Waiting(
+                    NoticeSpec::new(LocalizedText::key("instrument_selector.market_not_loaded"))
+                        .with_icon(Some(IconName::Info)),
+                ),
+                false,
+            ),
+            Some(WaitingReason::MarketNotLoaded) => {
+                let markets: Vec<SmolStr> = venues_supporting(CapabilityId::Candlesticks)
+                    .into_iter()
+                    .map(|v| lang.text(v.display_name_key()))
+                    .collect();
+                (
+                    WidgetStatusState::Waiting(
+                        NoticeSpec::new(LocalizedText::key("instrument_selector.market_not_loaded"))
+                            .with_description(LocalizedText::literal(SmolStr::new(
+                                markets.join(", "),
+                            )))
+                            .with_icon(Some(IconName::Info)),
+                    ),
+                    false,
+                )
+            }
+            Some(WaitingReason::SelectInstrument) => (
+                WidgetStatusState::Waiting(
+                    NoticeSpec::new(LocalizedText::literal(strip_html_tags(
+                        &lang.text("widget.candlestick.select_instrument_prompt"),
+                    )))
+                    .with_icon(Some(IconName::Activity))
+                    .with_action(LocalizedText::key("widget.candlestick.select_instrument")),
+                ),
+                false,
+            ),
+            Some(WaitingReason::Connecting | WaitingReason::Loading | WaitingReason::NoData)
+            | None => (WidgetStatusState::Ready, true),
         }
-        self.chrome_visible = visible;
-        if visible {
-            ctx.ui.set_layout_style(
-                self.xaxis_divider,
-                LayoutStyle::default()
-                    .width_percent(1.0)
-                    .height(px(1.0))
-                    .flex_shrink(0.0),
-            );
-            ctx.ui.set_layout_style(
-                self.xaxis_and_corner,
-                LayoutStyle::default()
-                    .row()
-                    .width_percent(1.0)
-                    .height(px(X_AXIS_HEIGHT))
-                    .flex_shrink(0.0)
-                    .overflow_hidden(),
-            );
-            ctx.ui.set_layout_style(
-                self.bottom_divider,
-                LayoutStyle::default()
-                    .width_percent(1.0)
-                    .height(px(1.0))
-                    .flex_shrink(0.0),
-            );
-            ctx.ui.set_layout_style(
-                self.bottom_toolbar,
-                LayoutStyle::default()
-                    .row()
-                    .width_percent(1.0)
-                    .height(px(BOTTOM_TOOLBAR_HEIGHT))
-                    .flex_shrink(0.0)
-                    .padding(LogicalEdges::xy(px(8.0), px(0.0)))
-                    .align_center()
-                    .justify_between()
-                    .gap(px(8.0), px(0.0))
-                    .overflow_hidden(),
-            );
-        } else {
-            let hidden = LayoutStyle::default().display_none();
-            ctx.ui.set_layout_style(self.xaxis_divider, hidden.clone());
-            ctx.ui
-                .set_layout_style(self.xaxis_and_corner, hidden.clone());
-            ctx.ui.set_layout_style(self.bottom_divider, hidden.clone());
-            ctx.ui.set_layout_style(self.bottom_toolbar, hidden);
-        }
+    }
+
+    fn sync_surface_status(
+        &self,
+        tab: &mut TabSlot<CandlestickTabConfig, CandlestickWarm>,
+        ctx: &mut WidgetContext<'_>,
+    ) {
+        let (status, has_content) = self.surface_state(&ctx.host.language);
+        tab.status = status.clone();
+        tab.has_content = has_content;
+        ctx.set_status(status, has_content);
+    }
+
+    fn clear_toolbar_children(&mut self, ctx: &mut WidgetContext<'_>) {
+        ctx.ui.clear_children(self.top_left);
+        ctx.ui.clear_children(self.top_right);
+        ctx.ui.clear_children(self.bottom_left);
+        ctx.ui.clear_children(self.bottom_right);
+        self.goto_btn = None;
+        self.latest_btn = None;
+        self.last_go_to_latest_shown = false;
     }
 
     fn jump_to_timestamp(
@@ -1852,11 +1953,8 @@ impl CandlestickWidget {
     ) {
         let catalog = ctx.host.service::<dyn CatalogReader>();
         let source = ctx.host.service::<dyn MarketDataSource>();
-        tab.has_content = true;
-        tab.status = WidgetStatusState::Ready;
 
         let Some(selection) = tab.selection.clone() else {
-            self.sync_chrome_visibility(false, ctx);
             let any_loaded = catalog.as_deref().is_some_and(has_any_candlestick_route);
             let reason = if any_loaded {
                 WaitingReason::SelectInstrument
@@ -1870,15 +1968,10 @@ impl CandlestickWidget {
             self.supported_adjustments = vec![Adjustment::None];
             self.feed_status = FeedStatus::Disconnected;
             self.clear_chart_surface(ctx, false);
-            self.rebuild_top_toolbar(tab, ctx);
-            ctx.ui.clear_children(self.bottom_left);
-            ctx.ui.clear_children(self.bottom_right);
-            self.goto_trigger = None;
-            self.rebuild_status_overlay(ctx);
+            self.clear_toolbar_children(ctx);
+            self.sync_surface_status(tab, ctx);
             return;
         };
-
-        self.sync_chrome_visibility(true, ctx);
 
         let (Some(catalog), Some(source)) = (catalog, source) else {
             self.set_route_unavailable(tab, ctx);
@@ -1922,11 +2015,13 @@ impl CandlestickWidget {
                 .recompute_all(&self.store, &tab.config.indicator);
             self.feed_status = FeedStatus::Reconnecting { attempt: 1, max: 3 };
             self.waiting_reason = None;
+            self.sync_surface_status(tab, ctx);
             self.render_panes(tab, ctx, DirtyPanes::ALL, true, true);
             self.update_crosshair_and_legends(tab, ctx, true);
         } else {
             self.feed_status = FeedStatus::Reconnecting { attempt: 1, max: 3 };
             self.waiting_reason = Some(WaitingReason::Connecting);
+            self.sync_surface_status(tab, ctx);
             self.clear_chart_surface(ctx, true);
         }
 
@@ -1952,16 +2047,24 @@ impl CandlestickWidget {
         tab: &mut TabSlot<CandlestickTabConfig, CandlestickWarm>,
         ctx: &mut WidgetContext<'_>,
     ) {
+        self.close_all_popups(ctx);
+        self.release_active_drag(ctx);
+        self.hover_state = None;
+        self.last_legend_index = None;
+        self.store.clear();
+        self.indicators.clear();
+        self.history_exhausted = false;
+        self.oldest_requested_before = None;
+        self.pending_anchor_target = None;
         self.waiting_reason = Some(WaitingReason::RouteNotLoaded);
         self.last_error = None;
         self.stream_closed_reason = None;
         self.feed_status = FeedStatus::Disconnected;
         self.supported_timeframes = vec![tab.config.timeframe];
         self.supported_adjustments = vec![Adjustment::None];
-        self.clear_chart_surface(ctx, true);
-        self.rebuild_top_toolbar(tab, ctx);
-        self.rebuild_bottom_toolbar(tab, ctx);
-        self.rebuild_status_overlay(ctx);
+        self.clear_chart_surface(ctx, false);
+        self.clear_toolbar_children(ctx);
+        self.sync_surface_status(tab, ctx);
     }
 
     fn reconcile_catalog_change(
@@ -1980,7 +2083,13 @@ impl CandlestickWidget {
                 };
                 if self.waiting_reason != Some(next_reason) {
                     self.waiting_reason = Some(next_reason);
-                    self.rebuild_status_overlay(ctx);
+                    self.sync_surface_status(tab, ctx);
+                }
+            }
+            (None, None) => {
+                if self.waiting_reason != Some(WaitingReason::MarketNotLoaded) {
+                    self.waiting_reason = Some(WaitingReason::MarketNotLoaded);
+                    self.sync_surface_status(tab, ctx);
                 }
             }
             (Some(sel), Some(cat)) => {
@@ -1994,7 +2103,12 @@ impl CandlestickWidget {
                     self.set_route_unavailable(tab, ctx);
                 }
             }
-            _ => {}
+            (Some(_), None) => {
+                if self.waiting_reason != Some(WaitingReason::RouteNotLoaded) {
+                    self.stop_network();
+                    self.set_route_unavailable(tab, ctx);
+                }
+            }
         }
     }
 
@@ -2007,7 +2121,7 @@ impl CandlestickWidget {
         self.store.clear();
         self.has_candles.set(false);
         self.indicators.clear();
-        self.viewport.scroll_offset = 0.0;
+        self.viewport.jump_to_latest(0, self.last_plot_w);
         self.viewport.reset_all_y();
         self.hover_state = None;
         self.last_legend_index = None;
@@ -2445,22 +2559,26 @@ impl CandlestickWidget {
         );
 
         let goto_act = Rc::clone(&self.actions);
-        let goto_btn = Button::new(lang.text("widget.candlestick.go_to"))
-            .tone(ButtonTone::Ghost)
-            .size(ControlSize::Xs)
-            .leading_icon(IconName::Calendar)
-            .mount_with(&mut ctx.ui, self.bottom_left, move || {
+        let goto_btn = Self::goto_icon_button(lang, self.goto_popover.is_some())
+            .mount_with_nodes(&mut ctx.ui, self.bottom_left, move || {
                 goto_act.borrow_mut().push(UiAction::ToggleGoToPopover);
             });
-        self.goto_trigger = Some(goto_btn);
+        self.goto_btn = Some(goto_btn);
 
+        let show_latest = !self.is_surface_hidden() && self.should_show_go_to_latest();
+        self.last_go_to_latest_shown = show_latest;
         let latest_act = Rc::clone(&self.actions);
-        Button::new(lang.text("widget.candlestick.go_to_latest"))
-            .tone(ButtonTone::Ghost)
-            .size(ControlSize::Xs)
-            .mount_with(&mut ctx.ui, self.bottom_left, move || {
+        let latest_btn = Self::latest_icon_button(lang, show_latest)
+            .mount_with_nodes(&mut ctx.ui, self.bottom_left, move || {
                 latest_act.borrow_mut().push(UiAction::GoToLatest);
             });
+        if !show_latest {
+            let _ = ctx
+                .ui
+                .window
+                .set_layout_style(latest_btn.button, LayoutStyle::default().display_none());
+        }
+        self.latest_btn = Some(latest_btn);
 
         self.last_custom_x_shown = self.viewport.has_custom_x();
         if self.last_custom_x_shown {
@@ -2615,48 +2733,21 @@ impl CandlestickWidget {
         ctx.ui
             .set_visual_style(self.chart_status_overlay, VisualStyle::default());
 
-        let (title, desc, show_picker, show_retry) = if let Some(err) = &self.last_error {
-            (localize_market_error(err, lang), None, false, true)
+        let (title, show_retry) = if let Some(err) = &self.last_error {
+            (localize_market_error(err, lang), true)
         } else if self.stream_closed_reason.is_some() {
-            (
-                lang.text("error.candlestick.stream_closed"),
-                None,
-                false,
-                true,
-            )
+            (lang.text("error.candlestick.stream_closed"), true)
         } else {
             match self.waiting_reason {
-                Some(WaitingReason::SelectInstrument) => (
-                    strip_html_tags(&lang.text("widget.candlestick.select_instrument_prompt")),
-                    None,
-                    true,
-                    false,
-                ),
-                Some(WaitingReason::MarketNotLoaded) => {
-                    let markets: Vec<SmolStr> = venues_supporting(CapabilityId::Candlesticks)
-                        .into_iter()
-                        .map(|v| lang.text(v.display_name_key()))
-                        .collect();
-                    (
-                        lang.text("instrument_selector.market_not_loaded"),
-                        Some(SmolStr::new(markets.join(", "))),
-                        false,
-                        false,
-                    )
-                }
-                Some(WaitingReason::RouteNotLoaded) => (
-                    lang.text("instrument_selector.market_not_loaded"),
-                    None,
-                    false,
-                    false,
-                ),
-                Some(WaitingReason::Connecting) => {
-                    (lang.text("common.connecting"), None, false, false)
-                }
-                Some(WaitingReason::Loading) => (lang.text("common.loading"), None, false, false),
-                Some(WaitingReason::NoData) | None => {
-                    (lang.text("common.no_data"), None, false, false)
-                }
+                Some(WaitingReason::Connecting) => (lang.text("common.connecting"), false),
+                Some(WaitingReason::Loading) => (lang.text("common.loading"), false),
+                Some(
+                    WaitingReason::NoData
+                    | WaitingReason::MarketNotLoaded
+                    | WaitingReason::SelectInstrument
+                    | WaitingReason::RouteNotLoaded,
+                )
+                | None => (lang.text("common.no_data"), false),
             }
         };
 
@@ -2664,21 +2755,7 @@ impl CandlestickWidget {
         ts.wrap = TextWrap::Word;
         ctx.ui
             .mount_text_styled(self.chart_status_overlay, title, ts, LayoutStyle::default());
-        if let Some(d) = desc {
-            let mut ds = ctx.ui.theme.text_style(TextRole::Micro, p.text_muted);
-            ds.wrap = TextWrap::Word;
-            ctx.ui
-                .mount_text_styled(self.chart_status_overlay, d, ds, LayoutStyle::default());
-        }
-        if show_picker {
-            let pick_act = Rc::clone(&self.actions);
-            Button::new(lang.text("widget.candlestick.select_instrument"))
-                .tone(ButtonTone::Primary)
-                .size(ControlSize::Sm)
-                .mount_with(&mut ctx.ui, self.chart_status_overlay, move || {
-                    pick_act.borrow_mut().push(UiAction::OpenSymbolPicker);
-                });
-        } else if show_retry {
+        if show_retry {
             let retry_act = Rc::clone(&self.actions);
             Button::new(lang.text("common.retry"))
                 .tone(ButtonTone::Primary)
@@ -2708,7 +2785,7 @@ impl CandlestickWidget {
         relayout_panes: bool,
     ) {
         if self.store.is_empty() {
-            self.clear_chart_surface(ctx, self.chrome_visible);
+            self.clear_chart_surface(ctx, !self.is_surface_hidden());
             return;
         }
         self.has_candles.set(true);
@@ -2819,7 +2896,7 @@ impl CandlestickWidget {
 
         let target_idx = crosshair
             .as_ref()
-            .map(|c| c.snapped_index)
+            .and_then(|c| c.snapped_index)
             .or_else(|| self.store.len().checked_sub(1));
 
         if force_legend || target_idx != self.last_legend_index {

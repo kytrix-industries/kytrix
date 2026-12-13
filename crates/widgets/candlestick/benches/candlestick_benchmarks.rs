@@ -10,7 +10,7 @@ use candlestick::{
         project_linear_y_to_f32, project_linear_y_to_f32_scalar,
     },
     store::MAX_CANDLES,
-    viewport::{ChartViewport, DirtyPanes, PaneYManual},
+    viewport::{ChartViewport, DEFAULT_RIGHT_OFFSET, DirtyPanes, PaneYManual},
 };
 use criterion::{Criterion, criterion_group, criterion_main};
 use time::UtcOffset;
@@ -148,7 +148,7 @@ fn bench_scene_and_crosshair(c: &mut Criterion) {
 
     let vp_100 = ChartViewport {
         step_px: 10.0,
-        scroll_offset: 0.0,
+        right_offset: DEFAULT_RIGHT_OFFSET,
         x_custom_zoom: false,
         y_manual: PaneYManual::default(),
     };
@@ -174,7 +174,7 @@ fn bench_scene_and_crosshair(c: &mut Criterion) {
 
     let vp_20k_lod = ChartViewport {
         step_px: 1.0,
-        scroll_offset: 0.0,
+        right_offset: DEFAULT_RIGHT_OFFSET,
         x_custom_zoom: true,
         y_manual: PaneYManual::default(),
     };
@@ -269,6 +269,53 @@ fn bench_scene_and_crosshair(c: &mut Criterion) {
                 main_h,
                 &store,
                 &vp_100,
+                &main_tr,
+                tab_cfg.timeframe,
+                UtcOffset::UTC,
+                2,
+            );
+            black_box(ch);
+        });
+    });
+
+    let mut vp_two_bars = ChartViewport {
+        step_px: 10.0,
+        right_offset: 1000.0,
+        x_custom_zoom: false,
+        y_manual: PaneYManual::default(),
+    };
+    vp_two_bars.clamp(store.len(), 1000.0);
+    c.bench_function("scene_build_two_bars_left_edge", |b| {
+        b.iter(|| {
+            let out = build_chart_panes_scene(
+                &mut store,
+                &engine,
+                &tab_cfg,
+                &vp_two_bars,
+                1000.0,
+                600.0,
+                2,
+                UtcOffset::UTC,
+                &theme,
+                DirtyPanes::ALL,
+                true,
+                &mut scratch,
+            );
+            black_box(out.rendered_bars);
+        });
+    });
+    let mut bx = 200.0f32;
+    c.bench_function("crosshair_evaluate_blank_space", |b| {
+        b.iter(|| {
+            bx = if bx > 950.0 { 200.0 } else { bx + 11.0 };
+            let ch = evaluate_crosshair(
+                0,
+                PaneId::Main,
+                LogicalPoint::new(px(bx), px(120.0)),
+                1000.0,
+                main_h,
+                &store,
+                &vp_two_bars,
                 &main_tr,
                 tab_cfg.timeframe,
                 UtcOffset::UTC,
