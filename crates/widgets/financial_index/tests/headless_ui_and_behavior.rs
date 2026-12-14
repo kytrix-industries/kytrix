@@ -1088,7 +1088,6 @@ fn locale_warm_cache_resize_and_standard_ui_gates() {
     assert!(harness.pump_until_idle(120).idle);
 
     harness.set_language(Locale::ZhCn);
-    assert_contains_text(harness.window(), "金融指数");
     assert_contains_text(harness.window(), "恒生指数");
     assert_contains_text(harness.window(), "标普 500");
     assert_contains_text(harness.window(), "网格");

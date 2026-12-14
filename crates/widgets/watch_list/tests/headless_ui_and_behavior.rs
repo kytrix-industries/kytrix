@@ -631,12 +631,12 @@ fn assert_no_legacy_filter_controls(harness: &WidgetTestHarness) {
     }
 }
 
-fn assert_toolbar_polarity_only_right_aligned(
+fn assert_toolbar_layout_aligned(
     harness: &WidgetTestHarness,
     pane_id: &PaneId,
     locale: Locale,
 ) {
-    let (bar_node, seg_node, bar_r, seg_r) = {
+    let (bar_node, seg_node, add_node, bar_r, seg_r, add_r) = {
         let wl = harness
             .manager
             .stage()
@@ -644,11 +644,14 @@ fn assert_toolbar_polarity_only_right_aligned(
             .expect("wl");
         let bar_node = wl.toolbar_node();
         let seg_node = wl.polarity_control_node();
+        let add_node = wl.add_instrument_btn_node();
         (
             bar_node,
             seg_node,
+            add_node,
             harness.rect_of(bar_node),
             harness.rect_of(seg_node),
+            harness.rect_of(add_node),
         )
     };
     assert_eq!(
@@ -665,8 +668,8 @@ fn assert_toolbar_polarity_only_right_aligned(
     );
     assert_eq!(
         harness.window().children(bar_node),
-        vec![seg_node],
-        "toolbar must contain only polarity SegmentedControl"
+        vec![seg_node, add_node],
+        "toolbar must contain left polarity SegmentedControl and right add instrument button"
     );
     assert_eq!(
         harness.window().a11y_role(seg_node),
@@ -685,15 +688,33 @@ fn assert_toolbar_polarity_only_right_aligned(
         );
         assert_eq!(harness.window().a11y_label(btn), Some(expected));
     }
-    let bar_right = bar_r.origin.x.value() + bar_r.size.width.value();
+    let expected_add_label = match locale {
+        Locale::En => "Add instrument",
+        Locale::ZhCn => "添加标的",
+    };
+    assert_eq!(
+        harness.window().a11y_role(add_node),
+        Some(accesskit::Role::Button)
+    );
+    assert_eq!(
+        harness.window().a11y_label(add_node),
+        Some(expected_add_label)
+    );
+    let bar_left = bar_r.origin.x.value();
+    let bar_right = bar_left + bar_r.size.width.value();
     let seg_right = seg_r.origin.x.value() + seg_r.size.width.value();
+    let add_right = add_r.origin.x.value() + add_r.size.width.value();
     assert!(
-        (bar_right - 6.0 - seg_right).abs() <= 1.0,
-        "polarity SegmentedControl must align flush right in toolbar: bar={bar_r:?} seg={seg_r:?}"
+        (seg_r.origin.x.value() - (bar_left + 6.0)).abs() <= 1.0,
+        "polarity SegmentedControl must align flush left in toolbar: bar={bar_r:?} seg={seg_r:?}"
     );
     assert!(
-        seg_r.origin.x.value() > bar_r.origin.x.value() + 6.0,
-        "left side of toolbar must remain empty: bar={bar_r:?} seg={seg_r:?}"
+        (bar_right - 6.0 - add_right).abs() <= 1.0,
+        "add instrument button must align flush right in toolbar: bar={bar_r:?} add={add_r:?}"
+    );
+    assert!(
+        seg_right <= add_r.origin.x.value() + 0.5,
+        "polarity control and add button must not overlap: seg={seg_r:?} add={add_r:?}"
     );
     assert!(
         seg_r.origin.y.value() >= bar_r.origin.y.value() - 0.5
@@ -702,8 +723,17 @@ fn assert_toolbar_polarity_only_right_aligned(
         "polarity SegmentedControl clipped vertically: seg={seg_r:?} bar={bar_r:?}"
     );
     assert!(
-        seg_r.size.width.value() > 40.0 && seg_r.size.height.value() >= 20.0,
-        "polarity SegmentedControl must have non-degenerate dimensions: seg={seg_r:?}"
+        add_r.origin.y.value() >= bar_r.origin.y.value() - 0.5
+            && add_r.origin.y.value() + add_r.size.height.value()
+                <= bar_r.origin.y.value() + bar_r.size.height.value() + 0.5,
+        "add instrument button clipped vertically: add={add_r:?} bar={bar_r:?}"
+    );
+    assert!(
+        seg_r.size.width.value() > 40.0
+            && seg_r.size.height.value() >= 20.0
+            && add_r.size.width.value() >= 18.0
+            && add_r.size.height.value() >= 18.0,
+        "toolbar controls must have non-degenerate dimensions: seg={seg_r:?} add={add_r:?}"
     );
     assert_no_legacy_filter_controls(harness);
 }
@@ -746,7 +776,7 @@ impl Widget for FollowSpyWidget {
         IconName::Eye,
         FollowSpyConfig::SCHEMA_VERSION,
     )
-    .with_instrument_role(InstrumentRole::TabbedFollow(InstrumentCapabilitySpec::new(
+    .with_instrument_role(InstrumentRole::Follow(InstrumentCapabilitySpec::new(
         CapabilityId::Tickers,
     )));
 
@@ -4921,7 +4951,7 @@ fn toolbar_right_aligned_polarity_only_across_densities_locales_and_widths() {
                 for locale in [Locale::En, Locale::ZhCn] {
                     harness.set_language(locale);
                     harness.pump_frames(3, 16.6);
-                    assert_toolbar_polarity_only_right_aligned(&harness, &pane_id, locale);
+                    assert_toolbar_layout_aligned(&harness, &pane_id, locale);
                     assert_no_visible_text_overlap(harness.window());
                 }
             }
@@ -5022,7 +5052,7 @@ fn toolbar_right_aligned_polarity_only_across_densities_locales_and_widths() {
 
     harness.set_language(Locale::ZhCn);
     harness.pump_frames(3, 16.6);
-    assert_toolbar_polarity_only_right_aligned(&harness, &pane_id, Locale::ZhCn);
+    assert_toolbar_layout_aligned(&harness, &pane_id, Locale::ZhCn);
     assert_contains_text(harness.window(), "未找到匹配的标的");
     {
         let wl = harness
@@ -5525,7 +5555,7 @@ fn hover_drag_handle_uses_text_primary_color_across_theme_and_locale() {
 }
 
 #[test]
-fn rename_bar_cancel_button_cancels_without_escape_and_survives_theme_locale() {
+fn header_tab_in_popover_rename_double_click_guard_and_cancel_commit_paths() {
     let rig = Arc::new(FakeMarketRig::new());
     let btc = spot_entry(&rig.binance_spot, "BTC", "USDT", "BTCUSDT");
     let btc_key = btc.key.clone();
@@ -5571,7 +5601,7 @@ fn rename_bar_cancel_button_cancels_without_escape_and_survives_theme_locale() {
     });
     harness.pump_until_idle(60);
 
-    let baseline_nodes = harness.dom_nodes().len();
+    let baseline_nodes = harness.window().live_node_count();
     let saves_before = harness.spy.saved_documents().len();
 
     let tab0_rect = {
@@ -5582,6 +5612,7 @@ fn rename_bar_cancel_button_cancels_without_escape_and_survives_theme_locale() {
             .expect("wl");
         assert!(!wl.is_renaming());
         assert!(wl.rename_cancel_btn_node().is_none());
+        assert!(wl.rename_confirm_btn_node().is_none());
         harness.rect_of(wl.tab_node(0).expect("tab 0"))
     };
     harness.double_click(
@@ -5595,15 +5626,26 @@ fn rename_bar_cancel_button_cancels_without_escape_and_survives_theme_locale() {
             .stage()
             .pane_widget_ref::<WatchListWidget>(&harness.primary_pane)
             .expect("wl");
-        assert!(wl.is_renaming());
-        assert!(wl.rename_cancel_btn_node().is_some());
+        assert!(
+            !wl.is_renaming(),
+            "double-clicking a watch list header tab must never trigger rename"
+        );
+        assert!(wl.active_popup_root().is_none());
     }
 
-    harness.key_tap(KeyCode::KeyA, Modifiers::CTRL);
-    harness.type_text("DraftName");
-    harness.pump_frames(2, 16.6);
-
-    harness.key_tap(KeyCode::Escape, Modifiers::empty());
+    right_click(
+        &mut harness,
+        tab0_rect.origin.x.value() + tab0_rect.size.width.value() * 0.5,
+        tab0_rect.origin.y.value() + tab0_rect.size.height.value() * 0.5,
+    );
+    let popup_before = harness
+        .manager
+        .stage()
+        .pane_widget_ref::<WatchListWidget>(&harness.primary_pane)
+        .expect("wl")
+        .active_popup_root()
+        .expect("context menu popup open");
+    harness.click_a11y(accesskit::Role::MenuItem, "Rename list");
     harness.pump_frames(2, 16.6);
     {
         let wl = harness
@@ -5611,16 +5653,20 @@ fn rename_bar_cancel_button_cancels_without_escape_and_survives_theme_locale() {
             .stage()
             .pane_widget_ref::<WatchListWidget>(&harness.primary_pane)
             .expect("wl");
-        assert!(
-            wl.is_renaming(),
-            "Escape must not cancel rename without custom keyboard listeners"
-        );
-        let rename_text = wl.rename_text_node().expect("rename text node");
+        assert!(wl.is_renaming());
         assert_eq!(
-            harness.window().editor_text(rename_text).as_deref(),
-            Some("DraftName")
+            wl.active_popup_root(),
+            Some(popup_before),
+            "rename UI must switch in-place inside the exact same popup root"
         );
+        assert!(wl.rename_text_node().is_some());
+        assert!(wl.rename_cancel_btn_node().is_some());
+        assert!(wl.rename_confirm_btn_node().is_some());
     }
+
+    harness.key_tap(KeyCode::KeyA, Modifiers::CTRL);
+    harness.type_text("DraftName");
+    harness.pump_frames(2, 16.6);
 
     for density in [Density::Compact, Density::Balanced, Density::Comfortable] {
         harness.set_density(density);
@@ -5631,7 +5677,7 @@ fn rename_bar_cancel_button_cancels_without_escape_and_survives_theme_locale() {
                 ScaleFactor::new(dpr),
             );
             harness.pump_frames(2, 16.6);
-            let (bar, text_node, cancel_btn) = {
+            let (pop, text_node, cancel_btn, confirm_btn) = {
                 let wl = harness
                     .manager
                     .stage()
@@ -5639,17 +5685,19 @@ fn rename_bar_cancel_button_cancels_without_escape_and_survives_theme_locale() {
                     .expect("wl");
                 assert!(wl.is_renaming());
                 (
-                    wl.rename_bar_node(),
+                    wl.active_popup_root().expect("popup"),
                     wl.rename_text_node().expect("rename text"),
                     wl.rename_cancel_btn_node().expect("rename cancel btn"),
+                    wl.rename_confirm_btn_node().expect("rename confirm btn"),
                 )
             };
             assert_eq!(
                 harness.window().editor_text(text_node).as_deref(),
                 Some("DraftName")
             );
-            assert_contained_within(harness.window(), text_node, bar, 1.0);
-            assert_contained_within(harness.window(), cancel_btn, bar, 1.0);
+            assert_contained_within(harness.window(), text_node, pop, 1.0);
+            assert_contained_within(harness.window(), cancel_btn, pop, 1.0);
+            assert_contained_within(harness.window(), confirm_btn, pop, 1.0);
             assert_no_visible_text_overlap(harness.window());
         }
     }
@@ -5687,7 +5735,7 @@ fn rename_bar_cancel_button_cancels_without_escape_and_survives_theme_locale() {
     };
 
     harness.click_node(cancel_btn);
-    harness.pump_frames(2, 16.6);
+    harness.pump_until_idle(30);
     {
         let wl = harness
             .manager
@@ -5695,89 +5743,452 @@ fn rename_bar_cancel_button_cancels_without_escape_and_survives_theme_locale() {
             .pane_widget_ref::<WatchListWidget>(&harness.primary_pane)
             .expect("wl");
         assert!(!wl.is_renaming());
+        assert!(wl.active_popup_root().is_none());
         assert!(wl.rename_cancel_btn_node().is_none());
+        assert!(wl.rename_confirm_btn_node().is_none());
         assert!(wl.rename_text_node().is_none());
     }
     assert_contains_text(harness.window(), "Core");
     assert_not_contains_text(harness.window(), "DraftName");
     assert_eq!(harness.spy.saved_documents().len(), saves_before);
-    assert_eq!(harness.dom_nodes().len(), baseline_nodes);
+    assert_eq!(harness.window().live_node_count(), baseline_nodes);
 
-    let tab1_rect = {
+    let tab0_rect_2 = {
         let wl = harness
             .manager
             .stage()
             .pane_widget_ref::<WatchListWidget>(&harness.primary_pane)
             .expect("wl");
-        harness.rect_of(wl.tab_node(1).expect("tab 1"))
+        harness.rect_of(wl.tab_node(0).expect("tab 0"))
     };
     right_click(
         &mut harness,
-        tab1_rect.origin.x.value() + tab1_rect.size.width.value() * 0.5,
-        tab1_rect.origin.y.value() + tab1_rect.size.height.value() * 0.5,
+        tab0_rect_2.origin.x.value() + tab0_rect_2.size.width.value() * 0.5,
+        tab0_rect_2.origin.y.value() + tab0_rect_2.size.height.value() * 0.5,
     );
     harness.click_a11y(accesskit::Role::MenuItem, "Rename list");
     harness.pump_frames(2, 16.6);
-    assert!(
-        harness
+    harness.key_tap(KeyCode::KeyA, Modifiers::CTRL);
+    harness.type_text("EscDraft");
+    harness.key_tap(KeyCode::Escape, Modifiers::empty());
+    harness.pump_until_idle(30);
+    {
+        let wl = harness
             .manager
             .stage()
             .pane_widget_ref::<WatchListWidget>(&harness.primary_pane)
-            .expect("wl")
-            .is_renaming()
+            .expect("wl");
+        assert!(!wl.is_renaming());
+        assert!(wl.active_popup_root().is_none());
+    }
+    assert_contains_text(harness.window(), "Core");
+    assert_eq!(harness.window().live_node_count(), baseline_nodes);
+
+    right_click(
+        &mut harness,
+        tab0_rect_2.origin.x.value() + tab0_rect_2.size.width.value() * 0.5,
+        tab0_rect_2.origin.y.value() + tab0_rect_2.size.height.value() * 0.5,
     );
-    let new_list_btn = harness
+    harness.click_a11y(accesskit::Role::MenuItem, "Rename list");
+    harness.pump_frames(2, 16.6);
+    harness.click(380.0, 480.0);
+    harness.pump_until_idle(30);
+    {
+        let wl = harness
+            .manager
+            .stage()
+            .pane_widget_ref::<WatchListWidget>(&harness.primary_pane)
+            .expect("wl");
+        assert!(!wl.is_renaming());
+        assert!(wl.active_popup_root().is_none());
+    }
+    assert_eq!(harness.window().live_node_count(), baseline_nodes);
+
+    right_click(
+        &mut harness,
+        tab0_rect_2.origin.x.value() + tab0_rect_2.size.width.value() * 0.5,
+        tab0_rect_2.origin.y.value() + tab0_rect_2.size.height.value() * 0.5,
+    );
+    harness.click_a11y(accesskit::Role::MenuItem, "Rename list");
+    harness.pump_frames(2, 16.6);
+    harness.key_tap(KeyCode::KeyA, Modifiers::CTRL);
+    harness.type_text("Confirmed");
+    let confirm_btn = harness
         .manager
         .stage()
         .pane_widget_ref::<WatchListWidget>(&harness.primary_pane)
         .expect("wl")
-        .new_list_btn_node();
-    harness.click_node(new_list_btn);
-    harness.pump_frames(2, 16.6);
-    assert!(
-        !harness
-            .manager
-            .stage()
-            .pane_widget_ref::<WatchListWidget>(&harness.primary_pane)
-            .expect("wl")
-            .is_renaming()
-    );
+        .rename_confirm_btn_node()
+        .expect("confirm btn");
+    harness.click_node(confirm_btn);
+    harness.pump_until_idle(30);
+    assert_contains_text(harness.window(), "Confirmed");
+    assert_eq!(harness.window().live_node_count(), baseline_nodes);
+}
 
-    let tab2_rect = {
+#[test]
+fn header_tabs_location_close_button_reorder_split_merge_and_capacity_guards() {
+    let rig = Arc::new(FakeMarketRig::new());
+    let mut infos = Vec::new();
+    let mut keys = Vec::new();
+    for i in 0..101 {
+        let sym = format_smolstr!("TK{i}USDT");
+        let base = format_smolstr!("TK{i}");
+        let info = spot_entry(&rig.binance_spot, &base, "USDT", &sym);
+        rig.set_fetch_ok(
+            info.key.clone(),
+            make_ticker(
+                info.key.clone(),
+                Some(1),
+                "100",
+                "105",
+                "1000",
+                Some("105000"),
+            ),
+        );
+        keys.push(info.key.clone());
+        infos.push(info);
+    }
+    rig.load_binance(infos);
+
+    let is_descendant = |w: &ui::app::Window, mut node: ui::tree::NodeId, ancestor: ui::tree::NodeId| {
+        while let Some(p) = w.parent(node) {
+            if p == ancestor {
+                return true;
+            }
+            node = p;
+        }
+        false
+    };
+
+    let single_cfg = WatchListConfig {
+        lists: vec![WatchListGroupConfig {
+            id: SmolStr::new_static("solo"),
+            name: SmolStr::new_static("Solo"),
+            entries: vec![keys[0].clone(), keys[1].clone()],
+            pinned: vec![keys[0].clone()],
+            sort: Some(WatchListSort::new(
+                WatchListSortColumn::ChangePercent,
+                SortDirection::Desc,
+            )),
+        }],
+        active_list_id: SmolStr::new_static("solo"),
+    };
+    let rig_a = Arc::clone(&rig);
+    let mut harness =
+        WidgetTestHarness::for_widget::<WatchListWidget>(single_cfg, move |_, services, _| {
+            register_rig(services, &rig_a);
+        });
+    harness.pump_until(Duration::from_secs(3), |h| {
+        h.visible_texts().iter().any(|t| t.contains("TK0/USDT"))
+    });
+    harness.pump_until_idle(30);
+
+    let pane_a = harness.primary_pane.clone();
+    let chrome_a = harness
+        .manager
+        .stage()
+        .pane_chrome_nodes(&pane_a)
+        .expect("chrome");
+    {
         let wl = harness
             .manager
             .stage()
-            .pane_widget_ref::<WatchListWidget>(&harness.primary_pane)
+            .pane_widget_ref::<WatchListWidget>(&pane_a)
             .expect("wl");
-        harness.rect_of(wl.tab_node(2).expect("tab 2"))
-    };
-    harness.double_click(
-        tab2_rect.origin.x.value() + tab2_rect.size.width.value() * 0.5,
-        tab2_rect.origin.y.value() + tab2_rect.size.height.value() * 0.5,
-    );
+        let tab0 = wl.tab_node(0).expect("tab 0");
+        assert!(
+            is_descendant(harness.window(), tab0, chrome_a.header_slot),
+            "WatchList tabs must live inside chrome.header_slot"
+        );
+        assert!(
+            wl.tab_close_btn_node(0).is_none(),
+            "single WatchList tab must not expose a close button"
+        );
+    }
+
+    let new_btn = harness
+        .manager
+        .stage()
+        .pane_widget_ref::<WatchListWidget>(&pane_a)
+        .expect("wl")
+        .new_list_btn_node();
+    harness.click_node(new_btn);
     harness.pump_frames(2, 16.6);
+    harness.click_node(new_btn);
+    harness.pump_frames(2, 16.6);
+    {
+        let wl = harness
+            .manager
+            .stage()
+            .pane_widget_ref::<WatchListWidget>(&pane_a)
+            .expect("wl");
+        assert_eq!(wl.list_count(), 3);
+        assert!(wl.tab_close_btn_node(0).is_some());
+        assert!(wl.tab_close_btn_node(1).is_some());
+        assert!(wl.tab_close_btn_node(2).is_some());
+    }
+
+    let close2 = harness
+        .manager
+        .stage()
+        .pane_widget_ref::<WatchListWidget>(&pane_a)
+        .expect("wl")
+        .tab_close_btn_node(2)
+        .expect("close 2");
+    harness.click_node(close2);
+    harness.pump_frames(2, 16.6);
+    assert_eq!(
+        harness
+            .manager
+            .stage()
+            .pane_widget_ref::<WatchListWidget>(&pane_a)
+            .expect("wl")
+            .list_count(),
+        2
+    );
+
+    let ids_before_reorder = harness
+        .manager
+        .stage()
+        .pane_widget_ref::<WatchListWidget>(&pane_a)
+        .expect("wl")
+        .list_ids();
+    let (r0, r1) = {
+        let wl = harness
+            .manager
+            .stage()
+            .pane_widget_ref::<WatchListWidget>(&pane_a)
+            .expect("wl");
+        (
+            harness.rect_of(wl.tab_node(0).expect("t0")),
+            harness.rect_of(wl.tab_node(1).expect("t1")),
+        )
+    };
+    let drag_start = LogicalPoint::new(px(r0.origin.x.value() + 10.0), r0.center().y);
+    let drag_end = LogicalPoint::new(px(r1.origin.x.value() + r1.size.width.value() - 2.0), r0.center().y);
+    harness.headless.inject_input(
+        harness.win,
+        InputKind::PointerDown {
+            position: drag_start,
+            button: PointerButton::Primary,
+            modifiers: Modifiers::empty(),
+        },
+    );
+    harness.headless.inject_input(
+        harness.win,
+        InputKind::PointerMove {
+            position: drag_end,
+            modifiers: Modifiers::empty(),
+        },
+    );
+    harness.headless.inject_input(
+        harness.win,
+        InputKind::PointerUp {
+            position: drag_end,
+            button: PointerButton::Primary,
+            modifiers: Modifiers::empty(),
+        },
+    );
+    harness.pump_frames(3, 16.6);
+    let ids_after_reorder = harness
+        .manager
+        .stage()
+        .pane_widget_ref::<WatchListWidget>(&pane_a)
+        .expect("wl")
+        .list_ids();
+    assert_eq!(
+        ids_after_reorder,
+        vec![ids_before_reorder[1].clone(), ids_before_reorder[0].clone()]
+    );
+
+    let pane_b = {
+        let (window, reactive) = harness
+            .headless
+            .window_and_reactive_mut(harness.win)
+            .expect("win");
+        harness
+            .manager
+            .detach_and_split(
+                &pane_a,
+                "solo",
+                &pane_a,
+                widget::pane::tree::DockZone::Right,
+                &mut StageEnv::new(window, reactive, &harness.registry, &harness.host),
+            )
+            .expect("split watch list pane")
+    };
+    harness.pump_until_idle(45);
+    assert_eq!(harness.manager.stage().pane_count(), 2);
+    {
+        let wl_b = harness
+            .manager
+            .stage()
+            .pane_widget_ref::<WatchListWidget>(&pane_b)
+            .expect("wl b");
+        let cfg_b = wl_b.config();
+        assert_eq!(cfg_b.lists.len(), 1);
+        assert_eq!(cfg_b.lists[0].name, "Solo");
+        assert_eq!(cfg_b.lists[0].entries, vec![keys[0].clone(), keys[1].clone()]);
+        assert_eq!(cfg_b.lists[0].pinned, vec![keys[0].clone()]);
+        assert_eq!(
+            cfg_b.lists[0].sort,
+            Some(WatchListSort::new(
+                WatchListSortColumn::ChangePercent,
+                SortDirection::Desc,
+            ))
+        );
+    }
+
+    let split_id = harness.manager.stage().tree().split_ids()[0];
+    let ratio_before = harness.manager.stage().tree().ratio(split_id);
+    let pane_a_center = harness
+        .rect_of(harness.manager.stage().pane_container(&pane_a).expect("a"))
+        .center();
+    {
+        let (window, reactive) = harness
+            .headless
+            .window_and_reactive_mut(harness.win)
+            .expect("win");
+        assert!(harness.manager.detach_and_merge(
+            &pane_b,
+            "solo",
+            &pane_a,
+            pane_a_center,
+            &mut StageEnv::new(window, reactive, &harness.registry, &harness.host),
+        ));
+    }
+    harness.pump_until_idle(30);
+    assert_eq!(harness.manager.stage().pane_count(), 2);
+    assert_eq!(harness.manager.stage().tree().ratio(split_id), ratio_before);
     assert!(
         harness
             .manager
             .stage()
-            .pane_widget_ref::<WatchListWidget>(&harness.primary_pane)
-            .expect("wl")
-            .is_renaming()
+            .pane_widget_ref::<WatchListWidget>(&pane_b)
+            .is_none(),
+        "single-list WatchList source pane must turn Empty after merge"
     );
-    right_click(
-        &mut harness,
-        tab2_rect.origin.x.value() + tab2_rect.size.width.value() * 0.5,
-        tab2_rect.origin.y.value() + tab2_rect.size.height.value() * 0.5,
-    );
-    harness.click_a11y(accesskit::Role::MenuItem, "Delete list");
-    harness.pump_frames(2, 16.6);
-    assert!(
-        !harness
+    assert_eq!(
+        harness
             .manager
             .stage()
-            .pane_widget_ref::<WatchListWidget>(&harness.primary_pane)
-            .expect("wl")
-            .is_renaming()
+            .pane_widget_ref::<WatchListWidget>(&pane_a)
+            .expect("wl a")
+            .list_count(),
+        2
+    );
+
+    let full_lists_cfg = WatchListConfig {
+        lists: (0..MAX_WATCH_LISTS)
+            .map(|i| WatchListGroupConfig {
+                id: format_smolstr!("full-{i}"),
+                name: format_smolstr!("F{i}"),
+                entries: vec![keys[0].clone()],
+                pinned: Vec::new(),
+                sort: None,
+            })
+            .collect(),
+        active_list_id: SmolStr::new_static("full-0"),
+    };
+    let single_src_cfg = WatchListConfig {
+        lists: vec![WatchListGroupConfig {
+            id: SmolStr::new_static("extra-list"),
+            name: SmolStr::new_static("Extra"),
+            entries: vec![keys[100].clone()],
+            pinned: Vec::new(),
+            sort: None,
+        }],
+        active_list_id: SmolStr::new_static("extra-list"),
+    };
+    let mut temp_warm = WorkspaceWarmCache::default();
+    {
+        let (window, reactive) = harness
+            .headless
+            .window_and_reactive_mut(harness.win)
+            .expect("win");
+        assert!(harness.manager.stage_mut().set_pane_content(
+            &pane_a,
+            PaneContentSpec::Widget {
+                widget_id: SmolStr::new_static("kytrix.watch_list"),
+                config: Some(VersionedWidgetConfig::encode(&full_lists_cfg).expect("enc")),
+            },
+            &mut StageEnv::new(window, reactive, &harness.registry, &harness.host),
+            &mut temp_warm,
+        ));
+        assert!(harness.manager.stage_mut().set_pane_content(
+            &pane_b,
+            PaneContentSpec::Widget {
+                widget_id: SmolStr::new_static("kytrix.watch_list"),
+                config: Some(VersionedWidgetConfig::encode(&single_src_cfg).expect("enc")),
+            },
+            &mut StageEnv::new(window, reactive, &harness.registry, &harness.host),
+            &mut temp_warm,
+        ));
+        assert!(
+            !harness.manager.detach_and_merge(
+                &pane_b,
+                "extra-list",
+                &pane_a,
+                pane_a_center,
+                &mut StageEnv::new(window, reactive, &harness.registry, &harness.host),
+            ),
+            "merge must be rejected when target already has MAX_WATCH_LISTS"
+        );
+    }
+    assert_eq!(
+        harness
+            .manager
+            .stage()
+            .pane_widget_ref::<WatchListWidget>(&pane_b)
+            .expect("wl b intact")
+            .list_count(),
+        1
+    );
+
+    let cap_100_cfg = WatchListConfig {
+        lists: vec![WatchListGroupConfig {
+            id: SmolStr::new_static("cap100"),
+            name: SmolStr::new_static("Cap100"),
+            entries: keys[..MAX_WATCH_LIST_ENTRIES].to_vec(),
+            pinned: Vec::new(),
+            sort: None,
+        }],
+        active_list_id: SmolStr::new_static("cap100"),
+    };
+    {
+        let (window, reactive) = harness
+            .headless
+            .window_and_reactive_mut(harness.win)
+            .expect("win");
+        assert!(harness.manager.stage_mut().set_pane_content(
+            &pane_a,
+            PaneContentSpec::Widget {
+                widget_id: SmolStr::new_static("kytrix.watch_list"),
+                config: Some(VersionedWidgetConfig::encode(&cap_100_cfg).expect("enc")),
+            },
+            &mut StageEnv::new(window, reactive, &harness.registry, &harness.host),
+            &mut temp_warm,
+        ));
+        assert!(
+            !harness.manager.detach_and_merge(
+                &pane_b,
+                "extra-list",
+                &pane_a,
+                pane_a_center,
+                &mut StageEnv::new(window, reactive, &harness.registry, &harness.host),
+            ),
+            "merge must be rejected when combined unique entries exceed MAX_WATCH_LIST_ENTRIES"
+        );
+    }
+    assert_eq!(
+        harness
+            .manager
+            .stage()
+            .pane_widget_ref::<WatchListWidget>(&pane_b)
+            .expect("wl b intact after 100 cap rejection")
+            .list_count(),
+        1
     );
 }
 

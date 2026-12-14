@@ -2307,3 +2307,112 @@ fn centered_icon_margins_zero_error_and_invariant_under_subpixel_offsets() {
         }
     }
 }
+
+#[test]
+fn window_reorder_child_updates_geometry_a11y_and_preserves_node_count() {
+    use accesskit::NodeId as A11yNodeId;
+    use crate::headless::{HeadlessApp, HeadlessBackend};
+
+    let mut headless = HeadlessApp::new(HeadlessBackend::WgpuAuto);
+    let wid = headless
+        .create_window(
+            "reorder",
+            LogicalSize::new(px(400.0), px(120.0)),
+            ScaleFactor::ONE,
+        )
+        .unwrap();
+    headless.activate_a11y(wid);
+    let win = headless.window_mut(wid).unwrap();
+    let root = win.root();
+    let _ = win.set_layout_style(root, LayoutStyle::default().row().fill());
+    let row = win
+        .create_box(
+            root,
+            LayoutStyle::default().row().gap(px(10.0), px(0.0)),
+            VisualStyle::default(),
+        )
+        .unwrap();
+    let a = win
+        .create_box(
+            row,
+            LayoutStyle::default().size(px(40.0), px(24.0)),
+            VisualStyle::default(),
+        )
+        .unwrap();
+    let b = win
+        .create_box(
+            row,
+            LayoutStyle::default().size(px(60.0), px(24.0)),
+            VisualStyle::default(),
+        )
+        .unwrap();
+    let c = win
+        .create_box(
+            row,
+            LayoutStyle::default().size(px(80.0), px(24.0)),
+            VisualStyle::default(),
+        )
+        .unwrap();
+    win.set_a11y_label(a, "A");
+    win.set_a11y_label(b, "B");
+    win.set_a11y_label(c, "C");
+    let baseline_nodes = win.live_node_count();
+
+    let first = headless.step_window(wid, 16.0).unwrap();
+    assert!(first.did_layout);
+    let _ = headless.take_a11y_update(wid);
+    let win = headless.window(wid).unwrap();
+    assert_eq!(win.children(row), vec![a, b, c]);
+    let ax0 = win.node_geometry(a).unwrap().world_rect.origin.x.0;
+    let bx0 = win.node_geometry(b).unwrap().world_rect.origin.x.0;
+    let cx0 = win.node_geometry(c).unwrap().world_rect.origin.x.0;
+    assert!(ax0 < bx0 && bx0 < cx0);
+
+    let win = headless.window_mut(wid).unwrap();
+    assert!(!win.reorder_child(row, b, 1).unwrap());
+    let noop = headless.step_window(wid, 16.0).unwrap();
+    assert!(!noop.did_layout);
+    assert!(!noop.did_paint);
+
+    let win = headless.window_mut(wid).unwrap();
+    assert!(win.reorder_child(row, c, 0).unwrap());
+    assert_eq!(win.live_node_count(), baseline_nodes);
+    assert_eq!(win.children(row), vec![c, a, b]);
+
+    let moved_forward = headless.step_window(wid, 16.0).unwrap();
+    assert!(moved_forward.did_layout);
+    let a11y_update = headless.take_a11y_update(wid).unwrap();
+    let row_a11y_id = A11yNodeId(row.to_bits() + 1);
+    let row_node = a11y_update
+        .nodes
+        .iter()
+        .find(|(id, _)| *id == row_a11y_id)
+        .map(|(_, n)| n)
+        .unwrap();
+    assert_eq!(
+        row_node.children(),
+        &[
+            A11yNodeId(c.to_bits() + 1),
+            A11yNodeId(a.to_bits() + 1),
+            A11yNodeId(b.to_bits() + 1),
+        ]
+    );
+    let win = headless.window(wid).unwrap();
+    let ax1 = win.node_geometry(a).unwrap().world_rect.origin.x.0;
+    let bx1 = win.node_geometry(b).unwrap().world_rect.origin.x.0;
+    let cx1 = win.node_geometry(c).unwrap().world_rect.origin.x.0;
+    assert!(cx1 < ax1 && ax1 < bx1);
+    assert_eq!(win.live_node_count(), baseline_nodes);
+
+    let win = headless.window_mut(wid).unwrap();
+    assert!(win.reorder_child(row, c, 99).unwrap());
+    assert_eq!(win.children(row), vec![a, b, c]);
+    let moved_back = headless.step_window(wid, 16.0).unwrap();
+    assert!(moved_back.did_layout);
+    let win = headless.window(wid).unwrap();
+    let ax2 = win.node_geometry(a).unwrap().world_rect.origin.x.0;
+    let bx2 = win.node_geometry(b).unwrap().world_rect.origin.x.0;
+    let cx2 = win.node_geometry(c).unwrap().world_rect.origin.x.0;
+    assert_eq!((ax2, bx2, cx2), (ax0, bx0, cx0));
+    assert_eq!(win.live_node_count(), baseline_nodes);
+}

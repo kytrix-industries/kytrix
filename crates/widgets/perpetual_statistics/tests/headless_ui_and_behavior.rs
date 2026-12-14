@@ -35,7 +35,6 @@ use ui::{
     headless::HeadlessBackend,
     kit::icon::IconName,
     math::{LogicalRect, LogicalSize, px},
-    tree::NodeId,
 };
 use widget::{
     descriptor::{InstrumentCapabilitySpec, InstrumentKindFilter, InstrumentRole, WidgetCategory},
@@ -338,15 +337,15 @@ impl MarketDataSource for ScriptedMarketSource {
     }
 }
 
-fn tab_spec(
+fn tab_entry(
     selection: Option<InstrumentSelection>,
     config: &PerpetualStatisticsTabConfig,
-) -> InstrumentTabSpec {
-    InstrumentTabSpec {
+) -> InstrumentTabEntry<PerpetualStatisticsTabConfig> {
+    InstrumentTabEntry {
         id: TabId::generate(),
         selection,
         pinned: true,
-        config: Some(VersionedWidgetConfig::encode(config).expect("encode config")),
+        config: config.clone(),
     }
 }
 
@@ -355,13 +354,16 @@ fn extract_first_tab_config(doc: &WorkspacesDocument) -> PerpetualStatisticsTabC
     let WorkspaceLayout::Pane { pane } = &entry.layout else {
         panic!("expected single pane layout");
     };
-    let PaneContentSpec::TabbedWidget { tabs, .. } = &pane.content else {
-        panic!("expected tabbed widget");
+    let PaneContentSpec::Widget {
+        config: Some(encoded),
+        ..
+    } = &pane.content
+    else {
+        panic!("expected widget config");
     };
-    let encoded = tabs[0].config.clone().expect("encoded tab config");
-    encoded
-        .decode::<PerpetualStatisticsTabConfig>()
-        .expect("decode tab config")
+    let decoded: InstrumentTabsConfig<PerpetualStatisticsTabConfig> =
+        encoded.decode().expect("decode tabs config");
+    decoded.tabs[0].config.clone()
 }
 
 fn click_exact_option(harness: &mut WidgetTestHarness, label: &str) {
@@ -407,30 +409,15 @@ impl WidgetConfig for SpotPublisherConfig {
     const SCHEMA_VERSION: WidgetConfigSchemaVersion = WidgetConfigSchemaVersion::V1;
 }
 
-struct SpotPublisherWidget;
+struct SpotPublisherBody;
 
-impl InstrumentTabWidget for SpotPublisherWidget {
+impl InstrumentTabBehavior for SpotPublisherBody {
     type TabConfig = SpotPublisherConfig;
     type TabWarm = ();
 
-    const DESCRIPTOR: WidgetDescriptor = WidgetDescriptor::new(
-        WidgetId::new_static("kytrix.test.spot_publisher"),
-        "widget.names.order_book",
-        WidgetCategory::Market,
-        IconName::Layers,
-        WidgetConfigSchemaVersion::V1,
-    )
-    .with_instrument_role(InstrumentRole::TabbedFollow(InstrumentCapabilitySpec::new(
-        CapabilityId::OrderBook,
-    )));
-
-    fn mount_view(_body_slot: NodeId, _toolbar_slot: NodeId, _ctx: &mut WidgetContext<'_>) -> Self {
-        Self
-    }
-
     fn activate_tab(
         &mut self,
-        tab: &mut TabSlot<Self::TabConfig, Self::TabWarm>,
+        tab: &mut InstrumentTabSlot<Self::TabConfig, Self::TabWarm>,
         ctx: &mut WidgetContext<'_>,
     ) {
         tab.status = WidgetStatusState::Ready;
@@ -440,9 +427,85 @@ impl InstrumentTabWidget for SpotPublisherWidget {
 
     fn deactivate_tab(
         &mut self,
-        _tab: &mut TabSlot<Self::TabConfig, Self::TabWarm>,
+        _tab: &mut InstrumentTabSlot<Self::TabConfig, Self::TabWarm>,
         _ctx: &mut WidgetContext<'_>,
     ) {
+    }
+}
+
+struct SpotPublisherWidget {
+    tabs: InstrumentTabs<SpotPublisherConfig, ()>,
+    body: SpotPublisherBody,
+}
+
+impl SpotPublisherWidget {
+    const CAPABILITY: InstrumentCapabilitySpec =
+        InstrumentCapabilitySpec::new(CapabilityId::OrderBook);
+
+    fn add_tab(
+        &mut self,
+        selection: Option<InstrumentSelection>,
+        pinned: bool,
+        ctx: &mut WidgetContext<'_>,
+    ) -> TabId {
+        self.tabs
+            .add_tab(selection, pinned, true, &mut self.body, ctx)
+    }
+}
+
+impl Widget for SpotPublisherWidget {
+    type Config = InstrumentTabsConfig<SpotPublisherConfig>;
+    type Warm = InstrumentTabsWarm<()>;
+
+    const DESCRIPTOR: WidgetDescriptor = WidgetDescriptor::new(
+        WidgetId::new_static("kytrix.test.spot_publisher"),
+        "widget.names.order_book",
+        WidgetCategory::Market,
+        IconName::Layers,
+        WidgetConfigSchemaVersion::V1,
+    )
+    .with_instrument_role(InstrumentRole::Follow(Self::CAPABILITY));
+
+    fn mount(init: WidgetInit<Self::Config, Self::Warm>, ctx: &mut WidgetContext<'_>) -> Self {
+        let mut body = SpotPublisherBody;
+        let tabs = InstrumentTabs::mount(
+            init.header_slot,
+            init.config,
+            init.warm,
+            InstrumentTabsOptions {
+                widget_id: Self::DESCRIPTOR.id.clone(),
+                capability: Self::CAPABILITY,
+                allow_duplicate_instruments: false,
+            },
+            &mut body,
+            ctx,
+        );
+        Self { tabs, body }
+    }
+
+    fn poll_async(&mut self, ctx: &mut WidgetContext<'_>) {
+        self.tabs.poll_async(&mut self.body, ctx);
+    }
+
+    fn active_selection(&self) -> Option<InstrumentSelection> {
+        self.tabs.active_selection()
+    }
+
+    fn on_follow_instrument(
+        &mut self,
+        selection: &InstrumentSelection,
+        ctx: &mut WidgetContext<'_>,
+    ) -> FollowOutcome {
+        self.tabs
+            .on_follow_instrument(selection, &mut self.body, ctx)
+    }
+
+    fn config(&self) -> Self::Config {
+        self.tabs.config()
+    }
+
+    fn unmount(&mut self, ctx: &mut WidgetContext<'_>) {
+        self.tabs.unmount(&mut self.body, ctx);
     }
 }
 
@@ -482,7 +545,7 @@ fn descriptors_config_serialization_and_perpetual_only_filters() {
         assert_eq!(desc.config_schema_version, WidgetConfigSchemaVersion::V1);
         assert_eq!(
             desc.instrument_role,
-            InstrumentRole::TabbedFollow(
+            InstrumentRole::Follow(
                 InstrumentCapabilitySpec::new(cap)
                     .with_kind_filter(InstrumentKindFilter::PerpetualOnly)
             )
@@ -574,7 +637,7 @@ fn model_normalization_and_formatting_invariants() {
     );
 }
 
-fn verify_widget_end_to_end<W: InstrumentTabWidget<TabConfig = PerpetualStatisticsTabConfig>>(
+fn verify_widget_end_to_end<W: Widget<Config = InstrumentTabsConfig<PerpetualStatisticsTabConfig>>>(
     expected_legend: &[&str],
     expected_stat_fragment: &str,
     expected_tooltip_fragment: &str,
@@ -605,12 +668,15 @@ fn verify_widget_end_to_end<W: InstrumentTabWidget<TabConfig = PerpetualStatisti
             .insert(btc_key, Ok(sample_taker_volume(520.0, 410.0)));
     }
 
-    let tabs = vec![tab_spec(
-        Some(btc_sel),
-        &PerpetualStatisticsTabConfig::default(),
-    )];
+    let cfg = InstrumentTabsConfig::from_tabs(
+        vec![tab_entry(
+            Some(btc_sel),
+            &PerpetualStatisticsTabConfig::default(),
+        )],
+        0,
+    );
     let mut harness =
-        WidgetTestHarness::for_tabbed_widget::<W>(tabs, 0, move |_runtime, services, _host| {
+        WidgetTestHarness::for_widget::<W>(cfg, move |_runtime, services, _host| {
             services.insert::<dyn CatalogReader>(Arc::clone(&hub) as Arc<dyn CatalogReader>);
             services.insert::<dyn MarketDataSource>(hub as Arc<dyn MarketDataSource>);
         });
@@ -809,12 +875,14 @@ fn timeframe_select_persistence_manual_refresh_and_error_retry_flows() {
         })
     };
 
-    let mut harness = WidgetTestHarness::for_tabbed_widget::<OpenInterestWidget>(
-        vec![tab_spec(
-            Some(btc_sel),
-            &PerpetualStatisticsTabConfig::default(),
-        )],
-        0,
+    let mut harness = WidgetTestHarness::for_widget::<OpenInterestWidget>(
+        InstrumentTabsConfig::from_tabs(
+            vec![tab_entry(
+                Some(btc_sel),
+                &PerpetualStatisticsTabConfig::default(),
+            )],
+            0,
+        ),
         move |_runtime, services, _host| {
             services.insert::<dyn CatalogReader>(hub as Arc<dyn CatalogReader>);
             services.insert::<dyn MarketDataSource>(scripted as Arc<dyn MarketDataSource>);
@@ -888,9 +956,11 @@ fn timeframe_select_persistence_manual_refresh_and_error_retry_flows() {
 
 #[test]
 fn waiting_select_instrument_and_unloaded_market_recovery() {
-    let mut select_harness = WidgetTestHarness::for_tabbed_widget::<TakerVolumeWidget>(
-        vec![tab_spec(None, &PerpetualStatisticsTabConfig::default())],
-        0,
+    let mut select_harness = WidgetTestHarness::for_widget::<TakerVolumeWidget>(
+        InstrumentTabsConfig::from_tabs(
+            vec![tab_entry(None, &PerpetualStatisticsTabConfig::default())],
+            0,
+        ),
         |_runtime, _services, _host| {},
     );
     select_harness.pump_frames(2, 16.6);
@@ -928,12 +998,14 @@ fn waiting_select_instrument_and_unloaded_market_recovery() {
         .insert(btc_key, Ok(sample_taker_volume(300.0, 250.0)));
 
     let hub_for_setup = Arc::clone(&hub);
-    let mut harness = WidgetTestHarness::for_tabbed_widget::<TakerVolumeWidget>(
-        vec![tab_spec(
-            Some(btc_sel),
-            &PerpetualStatisticsTabConfig::default(),
-        )],
-        0,
+    let mut harness = WidgetTestHarness::for_widget::<TakerVolumeWidget>(
+        InstrumentTabsConfig::from_tabs(
+            vec![tab_entry(
+                Some(btc_sel),
+                &PerpetualStatisticsTabConfig::default(),
+            )],
+            0,
+        ),
         move |_runtime, services, _host| {
             services
                 .insert::<dyn CatalogReader>(Arc::clone(&hub_for_setup) as Arc<dyn CatalogReader>);
@@ -1019,34 +1091,33 @@ fn multi_tab_warm_cache_workspace_restore_follow_sync_and_spot_rejection() {
 
     let btc_tab_id = TabId::generate();
     let eth_tab_id = TabId::generate();
-    let initial_tabs = vec![
-        InstrumentTabSpec {
-            id: btc_tab_id.clone(),
-            selection: Some(btc_perp_sel),
-            pinned: true,
-            config: Some(
-                VersionedWidgetConfig::encode(&PerpetualStatisticsTabConfig::default()).unwrap(),
-            ),
-        },
-        InstrumentTabSpec {
-            id: eth_tab_id.clone(),
-            selection: Some(eth_perp_sel.clone()),
-            pinned: true,
-            config: Some(
-                VersionedWidgetConfig::encode(&PerpetualStatisticsTabConfig::default()).unwrap(),
-            ),
-        },
-    ];
+    let initial_cfg = InstrumentTabsConfig::from_tabs(
+        vec![
+            InstrumentTabEntry {
+                id: btc_tab_id.clone(),
+                selection: Some(btc_perp_sel),
+                pinned: true,
+                config: PerpetualStatisticsTabConfig::default(),
+            },
+            InstrumentTabEntry {
+                id: eth_tab_id.clone(),
+                selection: Some(eth_perp_sel.clone()),
+                pinned: true,
+                config: PerpetualStatisticsTabConfig::default(),
+            },
+        ],
+        0,
+    );
 
     let mut registry = WidgetRegistry::new();
     registry
-        .register_tabbed::<OpenInterestWidget>()
+        .register_widget::<OpenInterestWidget>()
         .expect("register open_interest");
     registry
-        .register_tabbed::<TakerVolumeWidget>()
+        .register_widget::<TakerVolumeWidget>()
         .expect("register taker_volume");
     registry
-        .register_tabbed::<SpotPublisherWidget>()
+        .register_widget::<SpotPublisherWidget>()
         .expect("register spot publisher");
 
     let primary_pane_id = PaneId::generate();
@@ -1060,10 +1131,9 @@ fn multi_tab_warm_cache_workspace_restore_follow_sync_and_spot_rejection() {
             layout: WorkspaceLayout::Pane {
                 pane: PaneSpec {
                     id: primary_pane_id.clone(),
-                    content: PaneContentSpec::TabbedWidget {
+                    content: PaneContentSpec::Widget {
                         widget_id: SmolStr::new_static("kytrix.open_interest"),
-                        tabs: initial_tabs,
-                        active_tab: 0,
+                        config: Some(VersionedWidgetConfig::encode(&initial_cfg).unwrap()),
                     },
                     follow_group: Some(FollowGroup::GROUP_1),
                 },
@@ -1152,13 +1222,20 @@ fn multi_tab_warm_cache_workspace_restore_follow_sync_and_spot_rejection() {
             .headless
             .window_and_reactive_mut(harness.win)
             .expect("window");
-        assert!(harness.manager.stage_mut().activate_tab(
-            &primary_pane_id,
-            &eth_tab_id,
-            window,
-            reactive,
-            &harness.host,
-        ));
+        assert_eq!(
+            harness.manager.stage_mut().with_pane_widget(
+                &primary_pane_id,
+                window,
+                reactive,
+                &harness.host,
+                |any, ctx| {
+                    any.downcast_mut::<OpenInterestWidget>()
+                        .expect("oi")
+                        .activate_tab_by_id(&eth_tab_id, ctx)
+                },
+            ),
+            Some(true)
+        );
     }
 
     harness.pump_until(Duration::from_secs(3), |h| {
@@ -1167,15 +1244,15 @@ fn multi_tab_warm_cache_workspace_restore_follow_sync_and_spot_rejection() {
                 .iter()
                 .any(|t| t.contains("Buy Volume (ETH)"))
     });
-    let follower_headers = harness
-        .manager
-        .stage()
-        .pane_tab_headers(&follower_pane_id, &harness.host)
-        .expect("follower headers");
-    assert!(
-        follower_headers
-            .iter()
-            .any(|t| t.active && t.selection.as_ref() == Some(&eth_perp_sel))
+    assert_eq!(
+        harness
+            .manager
+            .stage()
+            .pane_widget_ref::<TakerVolumeWidget>(&follower_pane_id)
+            .expect("follower")
+            .tabs()
+            .active_selection(),
+        Some(eth_perp_sel.clone())
     );
 
     {
@@ -1187,67 +1264,74 @@ fn multi_tab_warm_cache_workspace_restore_follow_sync_and_spot_rejection() {
             harness
                 .manager
                 .stage_mut()
-                .add_tab(
+                .with_pane_widget(
                     &spot_pane_id,
-                    Some(btc_spot_sel.clone()),
-                    true,
                     window,
                     reactive,
                     &harness.host,
+                    |any, ctx| {
+                        any.downcast_mut::<SpotPublisherWidget>()
+                            .expect("spot")
+                            .add_tab(Some(btc_spot_sel.clone()), true, ctx)
+                    },
                 )
                 .is_some()
         );
     }
     harness.pump_frames(3, 16.6);
 
-    let primary_headers_after_spot = harness
-        .manager
-        .stage()
-        .pane_tab_headers(&primary_pane_id, &harness.host)
-        .expect("primary headers after spot broadcast");
-    assert!(
-        !primary_headers_after_spot
-            .iter()
-            .any(|t| t.selection.as_ref() == Some(&btc_spot_sel)),
-        "OpenInterestWidget must strictly reject Spot Follow broadcasts"
-    );
-    assert!(
-        primary_headers_after_spot
-            .iter()
-            .any(|t| t.active && t.selection.as_ref() == Some(&eth_perp_sel))
-    );
+    {
+        let primary_tabs = harness
+            .manager
+            .stage()
+            .pane_widget_ref::<OpenInterestWidget>(&primary_pane_id)
+            .expect("primary")
+            .tabs();
+        assert!(
+            !primary_tabs
+                .tabs()
+                .iter()
+                .any(|t| t.selection.as_ref() == Some(&btc_spot_sel)),
+            "OpenInterestWidget must strictly reject Spot Follow broadcasts"
+        );
+        assert_eq!(primary_tabs.active_selection(), Some(eth_perp_sel.clone()));
+    }
 
-    let follower_headers_after_spot = harness
-        .manager
-        .stage()
-        .pane_tab_headers(&follower_pane_id, &harness.host)
-        .expect("follower headers after spot broadcast");
-    assert!(
-        !follower_headers_after_spot
-            .iter()
-            .any(|t| t.selection.as_ref() == Some(&btc_spot_sel)),
-        "TakerVolumeWidget must strictly reject Spot Follow broadcasts"
-    );
-    assert!(
-        follower_headers_after_spot
-            .iter()
-            .any(|t| t.active && t.selection.as_ref() == Some(&eth_perp_sel))
-    );
+    {
+        let follower_tabs = harness
+            .manager
+            .stage()
+            .pane_widget_ref::<TakerVolumeWidget>(&follower_pane_id)
+            .expect("follower")
+            .tabs();
+        assert!(
+            !follower_tabs
+                .tabs()
+                .iter()
+                .any(|t| t.selection.as_ref() == Some(&btc_spot_sel)),
+            "TakerVolumeWidget must strictly reject Spot Follow broadcasts"
+        );
+        assert_eq!(follower_tabs.active_selection(), Some(eth_perp_sel.clone()));
+    }
 
     {
         let (window, reactive) = harness
             .headless
             .window_and_reactive_mut(harness.win)
             .expect("window");
-        assert!(
-            !harness.manager.stage_mut().replace_tab_selection(
+        assert_eq!(
+            harness.manager.stage_mut().with_pane_widget(
                 &primary_pane_id,
-                &eth_tab_id,
-                btc_spot_sel,
                 window,
                 reactive,
                 &harness.host,
+                |any, ctx| {
+                    any.downcast_mut::<OpenInterestWidget>()
+                        .expect("oi")
+                        .replace_tab_selection(&eth_tab_id, btc_spot_sel, true, ctx)
+                },
             ),
+            Some(false),
             "replace_tab_selection must reject Spot instrument"
         );
     }
@@ -1258,13 +1342,20 @@ fn multi_tab_warm_cache_workspace_restore_follow_sync_and_spot_rejection() {
             .headless
             .window_and_reactive_mut(harness.win)
             .expect("window");
-        assert!(harness.manager.stage_mut().activate_tab(
-            &primary_pane_id,
-            &btc_tab_id,
-            window,
-            reactive,
-            &harness.host,
-        ));
+        assert_eq!(
+            harness.manager.stage_mut().with_pane_widget(
+                &primary_pane_id,
+                window,
+                reactive,
+                &harness.host,
+                |any, ctx| {
+                    any.downcast_mut::<OpenInterestWidget>()
+                        .expect("oi")
+                        .activate_tab_by_id(&btc_tab_id, ctx)
+                },
+            ),
+            Some(true)
+        );
     }
     harness.pump_frame(16.6);
     assert_contains_text(harness.window(), "Amount (BTC)");
@@ -1309,16 +1400,16 @@ fn multi_tab_warm_cache_workspace_restore_follow_sync_and_spot_rejection() {
     block_btc.store(false, Ordering::Release);
     harness.pump_until_idle(60);
 
-    let final_tabs = harness
+    let final_labels = harness
         .manager
         .stage()
-        .pane_tab_headers(&primary_pane_id, &harness.host)
-        .expect("tabs");
-    for tab in &final_tabs {
+        .pane_widget_ref::<OpenInterestWidget>(&primary_pane_id)
+        .expect("oi")
+        .tab_labels(&harness.host);
+    for label in &final_labels {
         assert!(
-            !tab.label.contains('·'),
-            "perpetual statistics tab label must not include timeframe suffix: {}",
-            tab.label
+            !label.contains('·'),
+            "perpetual statistics tab label must not include timeframe suffix: {label}",
         );
     }
     assert_no_visible_text_overlap(harness.window());

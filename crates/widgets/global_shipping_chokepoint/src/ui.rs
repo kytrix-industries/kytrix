@@ -18,7 +18,7 @@ use ui::{
     theme::{ControlSize, TextRole, blend_over},
     tree::{FocusPolicy, NodeId},
 };
-use widget::services::LanguageState;
+use widget::{header::PaneHeaderSlots, services::LanguageState};
 
 use crate::{
     model::{self, LabelKind, LabelSize, MapLabel, Projection, VesselDetails},
@@ -128,10 +128,11 @@ fn invalidate_ancestors_layout(ctx: &mut UiContext<'_>, _start: NodeId) {
 
 pub fn render_toolbar(
     ctx: &mut UiContext<'_>,
-    toolbar_slot: NodeId,
+    header_slots: PaneHeaderSlots,
     input: &ToolbarRenderInput<'_>,
 ) {
-    clear_children_and_layout_cache(ctx, toolbar_slot);
+    clear_children_and_layout_cache(ctx, header_slots.leading);
+    clear_children_and_layout_cache(ctx, header_slots.trailing);
 
     let mut options = Vec::with_capacity(SHIP_TYPE_COUNT + 1);
     let mut all_opt = SelectOption::new(
@@ -186,7 +187,7 @@ pub fn render_toolbar(
                 .text("widget.global_shipping_chokepoint.filter.title"),
         )
         .disabled(input.filter_disabled)
-        .mount_with(ctx, toolbar_slot, move |idx| {
+        .mount_with(ctx, header_slots.leading, move |idx| {
             q_select.borrow_mut().push(UiAction::SelectFilter(idx));
             d_select.wake();
         });
@@ -209,12 +210,13 @@ pub fn render_toolbar(
         .tone(ButtonTone::Ghost)
         .size(ControlSize::Xs)
         .disabled(input.reset_disabled)
-        .mount_with(ctx, toolbar_slot, move || {
+        .mount_with(ctx, header_slots.trailing, move || {
             q_reset.borrow_mut().push(UiAction::ResetView);
             d_reset.wake();
         });
 
-    clear_subtree_layout_cache(ctx, toolbar_slot);
+    clear_subtree_layout_cache(ctx, header_slots.leading);
+    clear_subtree_layout_cache(ctx, header_slots.trailing);
 }
 
 pub fn mount_map_stage(

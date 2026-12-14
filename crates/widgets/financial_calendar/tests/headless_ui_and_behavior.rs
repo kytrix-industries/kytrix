@@ -885,7 +885,6 @@ fn locale_dark_light_resize_standard_gates_and_warm_cache_workspace_switch() {
     assert_not_contains_text(harness.window(), "DE Ifo Business Climate");
 
     harness.set_language(Locale::ZhCn);
-    assert_contains_text(harness.window(), "财经日历");
     assert_contains_text(harness.window(), "重要性");
     assert_contains_text(harness.window(), "时间");
     assert_contains_text(harness.window(), "国家");

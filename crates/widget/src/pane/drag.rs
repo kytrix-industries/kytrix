@@ -1,3 +1,4 @@
+use smol_str::SmolStr;
 use ui::{
     animation::{AnalyticSpring, Easing, PropertyKind, RepeatMode, SpringConfig, TransitionCurve},
     app::Window,
@@ -10,9 +11,9 @@ use ui::{
 };
 
 use crate::{
-    contract::TabHeaderItem,
-    identity::{PaneId, SplitId, TabId},
-    pane::{chrome::venue_brand_icon, tree::DockZone},
+    contract::DetachPreview,
+    identity::{PaneId, SplitId},
+    pane::tree::DockZone,
     persistence::{SplitOrientation, SplitRatio},
     status::clear_children,
 };
@@ -49,7 +50,20 @@ pub fn settle_flight_spring() -> SpringConfig {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum DragOrigin {
     Pane(PaneId),
-    Tab { pane_id: PaneId, tab_id: TabId },
+    Detach {
+        source_pane: PaneId,
+        token: SmolStr,
+        preview: DetachPreview,
+        allow_split: bool,
+    },
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct CachedDropPane {
+    pub pane_id: PaneId,
+    pub pane_rect: LogicalRect,
+    pub header_rect: LogicalRect,
+    pub can_merge: bool,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -71,6 +85,7 @@ pub enum PaneDragPhase {
     SettlingSwap,
     SettlingTabCancel,
     SettlingTabSplit,
+    SettlingTabMerge,
 }
 
 impl PaneDragPhase {
@@ -86,6 +101,7 @@ impl PaneDragPhase {
                 | Self::SettlingSwap
                 | Self::SettlingTabCancel
                 | Self::SettlingTabSplit
+                | Self::SettlingTabMerge
         )
     }
 
@@ -196,19 +212,17 @@ impl PaneDragController {
             return None;
         }
         session.last_pos = current_pos;
-        let allow_center_swap = matches!(session.origin, DragOrigin::Pane(_));
-        let source_pane = match &session.origin {
-            DragOrigin::Pane(id) => Some(id),
-            DragOrigin::Tab { .. } => None,
+        let DragOrigin::Pane(source_pane) = &session.origin else {
+            return None;
         };
         session.drop_target = pane_rects.iter().find_map(|(pane_id, rect)| {
-            if source_pane == Some(pane_id) {
+            if source_pane == pane_id {
                 return None;
             }
             if !rect_contains(*rect, current_pos) {
                 return None;
             }
-            let zone = hit_test_drop_zone(current_pos, *rect, allow_center_swap);
+            let zone = hit_test_drop_zone(current_pos, *rect, true);
             let preview_rect = zone_preview_rect(*rect, zone);
             Some(DropTarget {
                 target_pane: pane_id.clone(),
@@ -216,6 +230,33 @@ impl PaneDragController {
                 preview_rect,
             })
         });
+        session.drop_target.as_ref()
+    }
+
+    pub fn evaluate_detach_drop_target(
+        &mut self,
+        current_pos: LogicalPoint,
+        cached_panes: &[CachedDropPane],
+    ) -> Option<&DropTarget> {
+        let session = self.pane_drag.as_mut()?;
+        if !session.active {
+            return None;
+        }
+        session.last_pos = current_pos;
+        let DragOrigin::Detach {
+            source_pane,
+            allow_split,
+            ..
+        } = &session.origin
+        else {
+            return None;
+        };
+        session.drop_target = evaluate_detach_drop_target(
+            current_pos,
+            source_pane,
+            *allow_split,
+            cached_panes,
+        );
         session.drop_target.as_ref()
     }
 
@@ -278,6 +319,73 @@ pub fn hit_test_drop_zone(
     }
 }
 
+pub fn evaluate_detach_drop_target(
+    current_pos: LogicalPoint,
+    source_pane: &PaneId,
+    allow_split: bool,
+    cached_panes: &[CachedDropPane],
+) -> Option<DropTarget> {
+    cached_panes.iter().find_map(|pane| {
+        if !rect_contains(pane.pane_rect, current_pos) {
+            return None;
+        }
+        let is_self = &pane.pane_id == source_pane;
+        if is_self {
+            if !allow_split || rect_contains(pane.header_rect, current_pos) {
+                return None;
+            }
+            let w = pane.pane_rect.size.width.value().max(1.0);
+            let h = pane.pane_rect.size.height.value().max(1.0);
+            let rx = ((current_pos.x.value() - pane.pane_rect.origin.x.value()) / w).clamp(0.0, 1.0);
+            let ry = ((current_pos.y.value() - pane.pane_rect.origin.y.value()) / h).clamp(0.0, 1.0);
+            if (0.20..=0.80).contains(&rx) && (0.20..=0.80).contains(&ry) {
+                return None;
+            }
+            let zone = hit_test_drop_zone(current_pos, pane.pane_rect, false);
+            return Some(DropTarget {
+                target_pane: pane.pane_id.clone(),
+                zone,
+                preview_rect: zone_preview_rect(pane.pane_rect, zone),
+            });
+        }
+        if pane.can_merge {
+            if rect_contains(pane.header_rect, current_pos) {
+                return Some(DropTarget {
+                    target_pane: pane.pane_id.clone(),
+                    zone: DockZone::MergeTab,
+                    preview_rect: pane.header_rect,
+                });
+            }
+            let w = pane.pane_rect.size.width.value().max(1.0);
+            let h = pane.pane_rect.size.height.value().max(1.0);
+            let rx = ((current_pos.x.value() - pane.pane_rect.origin.x.value()) / w).clamp(0.0, 1.0);
+            let ry = ((current_pos.y.value() - pane.pane_rect.origin.y.value()) / h).clamp(0.0, 1.0);
+            if !allow_split || ((0.20..=0.80).contains(&rx) && (0.20..=0.80).contains(&ry)) {
+                return Some(DropTarget {
+                    target_pane: pane.pane_id.clone(),
+                    zone: DockZone::MergeTab,
+                    preview_rect: zone_preview_rect(pane.pane_rect, DockZone::MergeTab),
+                });
+            }
+            let zone = hit_test_drop_zone(current_pos, pane.pane_rect, false);
+            return Some(DropTarget {
+                target_pane: pane.pane_id.clone(),
+                zone,
+                preview_rect: zone_preview_rect(pane.pane_rect, zone),
+            });
+        }
+        if allow_split {
+            let zone = hit_test_drop_zone(current_pos, pane.pane_rect, false);
+            return Some(DropTarget {
+                target_pane: pane.pane_id.clone(),
+                zone,
+                preview_rect: zone_preview_rect(pane.pane_rect, zone),
+            });
+        }
+        None
+    })
+}
+
 pub fn zone_preview_rect(rect: LogicalRect, zone: DockZone) -> LogicalRect {
     let x = rect.origin.x.value();
     let y = rect.origin.y.value();
@@ -288,7 +396,7 @@ pub fn zone_preview_rect(rect: LogicalRect, zone: DockZone) -> LogicalRect {
         DockZone::Right => LogicalRect::new(px(x + w * 0.5), px(y), px(w * 0.5), px(h)),
         DockZone::Top => LogicalRect::new(px(x), px(y), px(w), px(h * 0.5)),
         DockZone::Bottom => LogicalRect::new(px(x), px(y + h * 0.5), px(w), px(h * 0.5)),
-        DockZone::CenterSwap => LogicalRect::new(
+        DockZone::CenterSwap | DockZone::MergeTab => LogicalRect::new(
             px(x + 6.0),
             px(y + 6.0),
             px((w - 12.0).max(0.0)),
@@ -631,7 +739,7 @@ pub struct FloatingDragOverlay {
     capture_node: NodeId,
     mode: FloatingMode,
     base_local_rect: LogicalRect,
-    tab_item: Option<TabHeaderItem>,
+    detach_preview: Option<DetachPreview>,
 }
 
 impl FloatingDragOverlay {
@@ -677,7 +785,7 @@ impl FloatingDragOverlay {
             capture_node,
             mode: FloatingMode::None,
             base_local_rect: LogicalRect::ZERO,
-            tab_item: None,
+            detach_preview: None,
         }
     }
 
@@ -709,7 +817,7 @@ impl FloatingDragOverlay {
     ) {
         self.mode = FloatingMode::Pane;
         self.base_local_rect = local_rect;
-        self.tab_item = None;
+        self.detach_preview = None;
         ctx.set_layout_style(
             self.pane_host,
             LayoutStyle::default()
@@ -752,17 +860,17 @@ impl FloatingDragOverlay {
         }
     }
 
-    pub fn activate_tab(
+    pub fn activate_detach(
         &mut self,
         ctx: &mut UiContext<'_>,
-        tab: &TabHeaderItem,
+        preview: &DetachPreview,
         local_origin: LogicalPoint,
         init_translate: LogicalPoint,
     ) {
         self.mode = FloatingMode::Tab;
         self.base_local_rect = LogicalRect::new(local_origin.x, local_origin.y, px(0.0), px(26.0));
-        self.tab_item = Some(tab.clone());
-        self.rebuild_tab_capsule(ctx, tab);
+        self.detach_preview = Some(preview.clone());
+        self.rebuild_detach_capsule(ctx, preview);
         ctx.set_layout_style(
             self.tab_host,
             LayoutStyle::default()
@@ -805,17 +913,21 @@ impl FloatingDragOverlay {
 
     pub fn refresh_theme(&self, ctx: &mut UiContext<'_>) {
         if self.mode == FloatingMode::Tab
-            && let Some(tab) = &self.tab_item
+            && let Some(preview) = &self.detach_preview
         {
-            self.rebuild_tab_capsule(ctx, tab);
+            self.rebuild_detach_capsule(ctx, preview);
         }
     }
 
-    fn rebuild_tab_capsule(&self, ctx: &mut UiContext<'_>, tab: &TabHeaderItem) {
+    fn rebuild_detach_capsule(&self, ctx: &mut UiContext<'_>, preview: &DetachPreview) {
         clear_children(ctx, self.tab_host);
         let p = ctx.theme.palette;
         let bg = blend_over(p.glass_overlay, p.canvas);
-        let fg = if tab.pinned { p.text_primary } else { p.accent };
+        let fg = if preview.accented {
+            p.accent
+        } else {
+            p.text_primary
+        };
         let pill = ctx.mount_box(
             self.tab_host,
             LayoutStyle::default()
@@ -831,7 +943,7 @@ impl FloatingDragOverlay {
                 .with_shadow(p.overlay_shadow),
         );
         ctx.window.set_pointer_transparent(pill, true);
-        if !tab.pinned {
+        if preview.show_dot {
             let mut dot_chart = ChartContent::default();
             dot_chart
                 .layers
@@ -848,17 +960,17 @@ impl FloatingDragOverlay {
                     .flex_shrink(0.0),
             );
         }
-        if let Some(sel) = &tab.selection {
-            let venue_icon = Icon::new(venue_brand_icon(sel.listing.route.venue))
+        if let Some(icon_name) = preview.leading_icon {
+            let icon = Icon::new(icon_name)
                 .size(px(12.0))
                 .color(fg)
                 .mount(ctx, pill);
-            ctx.window.set_pointer_transparent(venue_icon, true);
+            ctx.window.set_pointer_transparent(icon, true);
         }
         let mut ts = ctx.theme.text_style(TextRole::Label, fg);
         ts.font_size = px(11.5);
         ts.tabular_nums = true;
-        ctx.mount_text_styled(pill, tab.label.clone(), ts, LayoutStyle::default());
+        ctx.mount_text_styled(pill, preview.label.clone(), ts, LayoutStyle::default());
     }
 
     pub fn update_translate(&self, window: &mut Window, dx: f32, dy: f32) {
@@ -1023,7 +1135,7 @@ impl FloatingDragOverlay {
         }
         self.mode = FloatingMode::None;
         self.base_local_rect = LogicalRect::ZERO;
-        self.tab_item = None;
+        self.detach_preview = None;
     }
 }
 

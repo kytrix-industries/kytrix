@@ -27,7 +27,8 @@ const ERROR_BANNER_ALLOWANCE_PX: f32 = 42.0;
 
 pub struct VolumeHeatmapWidget {
     body_slot: NodeId,
-    toolbar_slot: NodeId,
+    header_slot: NodeId,
+    header_slots: PaneHeaderSlots,
     config: VolumeHeatmapConfig,
     catalog: Option<Arc<dyn CatalogReader>>,
     market: Option<Arc<dyn MarketDataSource>>,
@@ -413,7 +414,7 @@ impl VolumeHeatmapWidget {
         };
         render_toolbar(
             &mut ctx.ui,
-            self.toolbar_slot,
+            self.header_slots,
             &mut self.toolbar_handles,
             &state,
         );
@@ -487,9 +488,11 @@ impl Widget for VolumeHeatmapWidget {
         let countdown_text = warm_next_refresh_ms
             .map(|deadline| format_countdown(deadline.saturating_sub(unix_millis_now())));
 
+        let header_slots = mount_split_header(&mut ctx.ui, init.header_slot);
         let mut widget = Self {
             body_slot: init.body_slot,
-            toolbar_slot: init.toolbar_slot,
+            header_slot: init.header_slot,
+            header_slots,
             config,
             catalog,
             market,
@@ -650,7 +653,7 @@ impl Widget for VolumeHeatmapWidget {
         self.config.clone()
     }
 
-    fn dehydrate(&mut self) -> Option<Self::Warm> {
+    fn dehydrate(&mut self, _ctx: &mut WidgetContext<'_>) -> Option<Self::Warm> {
         let venue = self.active_venue.or(self.config.venue);
         if venue.is_none() && self.tiles.is_empty() {
             return None;
@@ -666,7 +669,7 @@ impl Widget for VolumeHeatmapWidget {
         if let Some(service) = self.service.as_mut() {
             service.stop();
         }
-        clear_children_and_layout_cache(&mut ctx.ui, self.toolbar_slot);
+        clear_children_and_layout_cache(&mut ctx.ui, self.header_slot);
         clear_children_and_layout_cache(&mut ctx.ui, self.body_slot);
     }
 }

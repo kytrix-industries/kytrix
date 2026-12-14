@@ -1319,10 +1319,10 @@ fn audio_alerts_respect_toggle_threshold_filters_and_side_tones() {
     h.pump_until_idle(80);
     assert!(sound.snapshot().is_empty());
 
-    let toolbar_children = h.window().children(widget_ref(&h).toolbar_slot_node());
+    let header_children = h.window().children(widget_ref(&h).header_slot_node());
     let audio_btn = widget_ref(&h).audio_btn_node();
     let audio_icon = widget_ref(&h).audio_icon_node();
-    assert_eq!(toolbar_children, vec![audio_btn]);
+    assert_eq!(header_children, vec![audio_btn]);
     let dark_theme = {
         let (_, reactive) = h.headless.window_and_reactive_mut(h.win).unwrap();
         h.host.current_theme(reactive)
@@ -1598,7 +1598,7 @@ fn mode_segmented_in_body_toolbar_and_narrow_search_collapse_matrix() {
                 h.host.current_theme(reactive)
             };
             let w = widget_ref(&h);
-            let toolbar_slot = w.toolbar_slot_node();
+            let header_slot = w.header_slot_node();
             let filter_bar = w.filter_bar_node();
             let seg_node = w.mode_segmented_node();
             let search_wrap = w.search_wrap_node();
@@ -1606,9 +1606,9 @@ fn mode_segmented_in_body_toolbar_and_narrow_search_collapse_matrix() {
             let venue_btn = w.venue_btn_node();
             let notional_btn = w.notional_btn_node();
 
-            assert_eq!(h.window().children(toolbar_slot), vec![w.audio_btn_node()]);
+            assert_eq!(h.window().children(header_slot), vec![w.audio_btn_node()]);
             assert!(is_descendant(h.window(), seg_node, filter_bar));
-            assert!(!is_descendant(h.window(), seg_node, toolbar_slot));
+            assert!(!is_descendant(h.window(), seg_node, header_slot));
             assert_eq!(
                 h.window().a11y_role(seg_node),
                 Some(accesskit::Role::RadioGroup)

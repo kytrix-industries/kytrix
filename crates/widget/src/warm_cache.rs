@@ -2,7 +2,7 @@ use std::{any::Any, collections::VecDeque};
 
 use ahash::AHashMap;
 
-use crate::identity::{PaneId, TabId, WorkspaceId};
+use crate::identity::{PaneId, WorkspaceId};
 
 pub type WarmPayload = Box<dyn Any>;
 
@@ -10,7 +10,6 @@ pub type WarmPayload = Box<dyn Any>;
 pub struct WarmKey {
     pub workspace_id: WorkspaceId,
     pub pane_id: PaneId,
-    pub tab_id: Option<TabId>,
 }
 
 impl WarmKey {
@@ -18,15 +17,6 @@ impl WarmKey {
         Self {
             workspace_id,
             pane_id,
-            tab_id: None,
-        }
-    }
-
-    pub fn tab(workspace_id: WorkspaceId, pane_id: PaneId, tab_id: TabId) -> Self {
-        Self {
-            workspace_id,
-            pane_id,
-            tab_id: Some(tab_id),
         }
     }
 }
@@ -75,15 +65,6 @@ impl WorkspaceWarmCache {
     pub fn remove_pane(&mut self, workspace_id: &WorkspaceId, pane_id: &PaneId) {
         self.entries
             .retain(|k, _| !(&k.workspace_id == workspace_id && &k.pane_id == pane_id));
-        self.prune_empty_workspace(workspace_id);
-    }
-
-    pub fn remove_tab(&mut self, workspace_id: &WorkspaceId, pane_id: &PaneId, tab_id: &TabId) {
-        self.entries.remove(&WarmKey {
-            workspace_id: workspace_id.clone(),
-            pane_id: pane_id.clone(),
-            tab_id: Some(tab_id.clone()),
-        });
         self.prune_empty_workspace(workspace_id);
     }
 

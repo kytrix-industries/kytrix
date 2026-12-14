@@ -1,3 +1,5 @@
+use std::any::Any;
+
 use i18n::t;
 use market_model::{
     CapabilityId, CatalogReader, InstrumentSelection, MarketDataSource, TradeSide, VenueId,
@@ -55,7 +57,7 @@ enum ActivePhase {
     Failed(MarketTradeError),
 }
 
-pub struct MarketTradeWidget {
+struct MarketTradeBody {
     view: MarketTradeView,
     hover_card: HoverDetailCard,
     streams: StreamScope<()>,
@@ -83,65 +85,128 @@ pub struct MarketTradeWidget {
     flash_candidates_scratch: Vec<FlashCandidate>,
 }
 
+pub struct MarketTradeWidget {
+    header_slot: NodeId,
+    body_slot: NodeId,
+    tabs: InstrumentTabs<MarketTradeTabConfig, MarketTradeWarm>,
+    body: MarketTradeBody,
+}
+
 impl MarketTradeWidget {
+    pub const fn tabs(&self) -> &InstrumentTabs<MarketTradeTabConfig, MarketTradeWarm> {
+        &self.tabs
+    }
+
+    pub const fn tab_strip(&self) -> &PaneTabStrip {
+        self.tabs.strip()
+    }
+
+    pub fn tab_labels(&self, host: &WidgetHost) -> Vec<SmolStr> {
+        self.tabs.tab_labels(&self.body, host)
+    }
+
+    pub fn activate_tab_by_id(&mut self, tab_id: &TabId, ctx: &mut WidgetContext<'_>) -> bool {
+        self.tabs.activate_tab_by_id(tab_id, &mut self.body, ctx)
+    }
+
+    pub fn add_tab(
+        &mut self,
+        selection: Option<InstrumentSelection>,
+        pinned: bool,
+        open_picker_if_empty: bool,
+        ctx: &mut WidgetContext<'_>,
+    ) -> TabId {
+        self.tabs
+            .add_tab(selection, pinned, open_picker_if_empty, &mut self.body, ctx)
+    }
+
+    pub fn close_tab(&mut self, tab_id: &TabId, ctx: &mut WidgetContext<'_>) -> bool {
+        self.tabs.close_tab(tab_id, &mut self.body, ctx)
+    }
+
+    pub fn pin_tab(&mut self, tab_id: &TabId, ctx: &mut WidgetContext<'_>) -> bool {
+        self.tabs.pin_tab(tab_id, &mut self.body, ctx)
+    }
+
+    pub fn replace_tab_selection(
+        &mut self,
+        tab_id: &TabId,
+        selection: InstrumentSelection,
+        local_user: bool,
+        ctx: &mut WidgetContext<'_>,
+    ) -> bool {
+        self.tabs
+            .replace_tab_selection(tab_id, selection, local_user, &mut self.body, ctx)
+    }
+
+    pub fn reorder_tab(
+        &mut self,
+        from_index: usize,
+        to_index: usize,
+        ctx: &mut WidgetContext<'_>,
+    ) -> bool {
+        self.tabs
+            .reorder_tab(from_index, to_index, &mut self.body, ctx)
+    }
+
     pub fn flash_triggers_total(&self) -> u64 {
-        self.flash.triggers_total()
+        self.body.flash.triggers_total()
     }
 
     pub fn flash_triggers_for(&self, lane: StreamLane) -> u64 {
-        self.flash.triggers_for(lane)
+        self.body.flash.triggers_for(lane)
     }
 
     pub fn flash_attenuated_total(&self) -> u64 {
-        self.flash.attenuated_triggers_total()
+        self.body.flash.attenuated_triggers_total()
     }
 
     pub const fn projection_rebuild_count(&self) -> u64 {
-        self.engine.projection_rebuild_count()
+        self.body.engine.projection_rebuild_count()
     }
 
     pub const fn hover_card_node(&self) -> NodeId {
-        self.hover_card.root()
+        self.body.hover_card.root()
     }
 
     pub const fn active_hover(&self) -> Option<HoverTarget> {
-        self.active_hover
+        self.body.active_hover
     }
 
     pub const fn top_toolbar_node(&self) -> NodeId {
-        self.view.top_toolbar()
+        self.body.view.top_toolbar()
     }
 
     pub const fn agg_button_node(&self) -> NodeId {
-        self.view.agg_button()
+        self.body.view.agg_button()
     }
 
     pub const fn pressure_bar_nodes(&self) -> (NodeId, NodeId) {
-        self.view.pressure_bars()
+        self.body.view.pressure_bars()
     }
 
     pub const fn single_header_nodes(&self) -> (NodeId, NodeId, NodeId) {
-        self.view.single_header_nodes()
+        self.body.view.single_header_nodes()
     }
 
     pub const fn split_header_nodes(&self, is_buy: bool) -> (NodeId, NodeId, NodeId) {
-        self.view.split_header_nodes(is_buy)
+        self.body.view.split_header_nodes(is_buy)
     }
 
     pub const fn split_show_time(&self) -> bool {
-        self.view.split_show_time()
+        self.body.view.split_show_time()
     }
 
     pub fn mode_button_node(&self, mode: MarketTradeDisplayMode) -> NodeId {
-        self.view.mode_button_node(mode)
+        self.body.view.mode_button_node(mode)
     }
 
     pub fn lane_slot_node(&self, lane: StreamLane) -> NodeId {
-        self.view.lane_slot(lane)
+        self.body.view.lane_slot(lane)
     }
 
     pub fn lane_jump_pill_node(&self, lane: StreamLane) -> NodeId {
-        self.view.lane_jump_pill(lane)
+        self.body.view.lane_jump_pill(lane)
     }
 
     pub fn lane_row_cells(
@@ -149,40 +214,185 @@ impl MarketTradeWidget {
         lane: StreamLane,
         slot: usize,
     ) -> Option<(NodeId, NodeId, NodeId)> {
-        self.view.lane_row_cells(lane, slot)
+        self.body.view.lane_row_cells(lane, slot)
     }
 
     pub fn lane_row_node(&self, lane: StreamLane, slot: usize) -> Option<NodeId> {
-        self.view.lane_row_node(lane, slot)
+        self.body.view.lane_row_node(lane, slot)
     }
 
     pub fn lane_flash_node(&self, lane: StreamLane, slot: usize) -> Option<NodeId> {
-        self.view.lane_flash_node(lane, slot)
+        self.body.view.lane_flash_node(lane, slot)
     }
 
     pub fn lane_volume_bar_node(&self, lane: StreamLane, slot: usize) -> Option<NodeId> {
-        self.view.lane_volume_bar_node(lane, slot)
+        self.body.view.lane_volume_bar_node(lane, slot)
     }
 
     pub fn lane_whale_accent_node(&self, lane: StreamLane, slot: usize) -> Option<NodeId> {
-        self.view.lane_whale_accent_node(lane, slot)
+        self.body.view.lane_whale_accent_node(lane, slot)
     }
 
     pub const fn scroll_state(&self, lane: StreamLane) -> StreamScrollState {
         match lane {
-            StreamLane::Primary => self.primary_scroll,
-            StreamLane::SplitBuy => self.split_buy_scroll,
-            StreamLane::SplitSell => self.split_sell_scroll,
+            StreamLane::Primary => self.body.primary_scroll,
+            StreamLane::SplitBuy => self.body.split_buy_scroll,
+            StreamLane::SplitSell => self.body.split_sell_scroll,
         }
     }
 
     pub fn buy_sell_ratios(&self) -> (f32, f32) {
-        self.engine.buy_sell_ratios()
+        self.body.engine.buy_sell_ratios()
+    }
+}
+
+impl Widget for MarketTradeWidget {
+    type Config = InstrumentTabsConfig<MarketTradeTabConfig>;
+    type Warm = InstrumentTabsWarm<MarketTradeWarm>;
+
+    const DESCRIPTOR: WidgetDescriptor = WidgetDescriptor::new(
+        WidgetId::new_static("kytrix.market_trade"),
+        "widget.names.market_trade",
+        WidgetCategory::Market,
+        IconName::Activity,
+        WidgetConfigSchemaVersion::V1,
+    )
+    .with_description("widget.descriptions.market_trade")
+    .with_instrument_role(InstrumentRole::Follow(InstrumentCapabilitySpec::new(
+        CapabilityId::MarketTrade,
+    )))
+    .with_min_size(260.0, 220.0);
+
+    fn mount(init: WidgetInit<Self::Config, Self::Warm>, ctx: &mut WidgetContext<'_>) -> Self {
+        let mut body = MarketTradeBody::mount_view(init.body_slot, ctx);
+        let options = InstrumentTabsOptions {
+            widget_id: Self::DESCRIPTOR.id,
+            capability: InstrumentCapabilitySpec::new(CapabilityId::MarketTrade),
+            allow_duplicate_instruments: false,
+        };
+        let tabs = InstrumentTabs::mount(
+            init.header_slot,
+            init.config,
+            init.warm,
+            options,
+            &mut body,
+            ctx,
+        );
+        Self {
+            header_slot: init.header_slot,
+            body_slot: init.body_slot,
+            tabs,
+            body,
+        }
+    }
+
+    fn poll_async(&mut self, ctx: &mut WidgetContext<'_>) {
+        self.tabs.poll_async(&mut self.body, ctx);
+    }
+
+    fn retry(&mut self, ctx: &mut WidgetContext<'_>) {
+        self.tabs.retry(&mut self.body, ctx);
+    }
+
+    fn on_surface_action(&mut self, ctx: &mut WidgetContext<'_>) {
+        self.tabs.on_surface_action(&mut self.body, ctx);
+    }
+
+    fn on_theme_or_locale(&mut self, ctx: &mut WidgetContext<'_>) {
+        self.tabs.on_theme_or_locale(&mut self.body, ctx);
+    }
+
+    fn active_selection(&self) -> Option<InstrumentSelection> {
+        self.tabs.active_selection()
+    }
+
+    fn on_follow_instrument(
+        &mut self,
+        selection: &InstrumentSelection,
+        ctx: &mut WidgetContext<'_>,
+    ) -> FollowOutcome {
+        self.tabs
+            .on_follow_instrument(selection, &mut self.body, ctx)
+    }
+
+    fn peek_detach(&self, token: &str) -> Option<DetachProbe> {
+        self.tabs.peek_detach(token)
+    }
+
+    fn can_accept_merge(&self, probe: &DetachProbe, ctx: &WidgetContext<'_>) -> bool {
+        self.tabs.can_accept_merge(probe, &self.body, ctx)
+    }
+
+    fn detach_item(
+        &mut self,
+        token: &str,
+        mode: DetachMode,
+        ctx: &mut WidgetContext<'_>,
+    ) -> Option<DetachedItem> {
+        self.tabs.detach_item(token, mode, &mut self.body, ctx)
+    }
+
+    fn accept_merge(
+        &mut self,
+        payload: Box<dyn Any>,
+        drop_pos: LogicalPoint,
+        ctx: &mut WidgetContext<'_>,
+    ) -> bool {
+        self.tabs
+            .accept_merge(payload, drop_pos, &mut self.body, ctx)
+    }
+
+    fn config(&self) -> Self::Config {
+        self.tabs.config()
+    }
+
+    fn dehydrate(&mut self, ctx: &mut WidgetContext<'_>) -> Option<Self::Warm> {
+        self.tabs.dehydrate(&mut self.body, ctx)
+    }
+
+    fn unmount(&mut self, ctx: &mut WidgetContext<'_>) {
+        self.tabs.unmount(&mut self.body, ctx);
+        ctx.ui.clear_children(self.header_slot);
+        ctx.ui.clear_children(self.body_slot);
+    }
+}
+
+impl MarketTradeBody {
+    fn mount_view(body_slot: NodeId, ctx: &mut WidgetContext<'_>) -> Self {
+        let view = MarketTradeView::mount(body_slot, &mut ctx.ui, &ctx.host.language);
+        let hover_card = HoverDetailCard::mount(&mut ctx.ui);
+        Self {
+            view,
+            hover_card,
+            streams: StreamScope::new(ctx.host.runtime.clone()),
+            channel: WidgetChannel::new(CHANNEL_CAPACITY, ctx.host.dispatcher.clone()),
+            active_selection: None,
+            engine: TradeEngine::new(),
+            flash: TradeFlashTracker::new(),
+            metadata: None,
+            phase: ActivePhase::NoSelectionReady,
+            loaded_once: false,
+            live_synced: false,
+            warm_fallback: None,
+            primary_scroll: StreamScrollState::default(),
+            split_buy_scroll: StreamScrollState::default(),
+            split_sell_scroll: StreamScrollState::default(),
+            last_primary_cap: 0,
+            last_split_buy_cap: 0,
+            last_split_sell_cap: 0,
+            pointer_hover: None,
+            active_hover: None,
+            host_catalog_generation: ctx.host.catalog.generation(),
+            reader_catalog_generation: current_reader_generation(ctx),
+            last_time_zone: ctx.host.current_time_zone(ctx.reactive),
+            actions_scratch: Vec::with_capacity(16),
+            flash_candidates_scratch: Vec::with_capacity(64),
+        }
     }
 
     fn sync_tab_status(
         &self,
-        tab: &mut TabSlot<MarketTradeTabConfig, MarketTradeWarm>,
+        tab: &mut InstrumentTabSlot<MarketTradeTabConfig, MarketTradeWarm>,
         ctx: &mut WidgetContext<'_>,
     ) {
         let lang = &ctx.host.language;
@@ -231,7 +441,7 @@ impl MarketTradeWidget {
 
     fn start_active_selection(
         &mut self,
-        tab: &mut TabSlot<MarketTradeTabConfig, MarketTradeWarm>,
+        tab: &mut InstrumentTabSlot<MarketTradeTabConfig, MarketTradeWarm>,
         ctx: &mut WidgetContext<'_>,
         keep_existing_store: bool,
     ) {
@@ -376,7 +586,7 @@ impl MarketTradeWidget {
 
     fn lane_capacity(
         &self,
-        tab: &TabSlot<MarketTradeTabConfig, MarketTradeWarm>,
+        tab: &InstrumentTabSlot<MarketTradeTabConfig, MarketTradeWarm>,
         ctx: &WidgetContext<'_>,
         lane: StreamLane,
     ) -> usize {
@@ -387,7 +597,7 @@ impl MarketTradeWidget {
 
     fn render_body(
         &mut self,
-        tab: &TabSlot<MarketTradeTabConfig, MarketTradeWarm>,
+        tab: &InstrumentTabSlot<MarketTradeTabConfig, MarketTradeWarm>,
         ctx: &mut WidgetContext<'_>,
         allow_flash: bool,
         snap_pressure: bool,
@@ -487,7 +697,7 @@ impl MarketTradeWidget {
 
     fn sync_hover(
         &mut self,
-        tab: &TabSlot<MarketTradeTabConfig, MarketTradeWarm>,
+        tab: &InstrumentTabSlot<MarketTradeTabConfig, MarketTradeWarm>,
         ctx: &mut WidgetContext<'_>,
     ) {
         if !tab.has_content || self.engine.is_raw_empty() {
@@ -594,60 +804,17 @@ impl MarketTradeWidget {
     }
 }
 
-impl InstrumentTabWidget for MarketTradeWidget {
+impl InstrumentTabBehavior for MarketTradeBody {
     type TabConfig = MarketTradeTabConfig;
     type TabWarm = MarketTradeWarm;
 
-    const DESCRIPTOR: WidgetDescriptor = WidgetDescriptor::new(
-        WidgetId::new_static("kytrix.market_trade"),
-        "widget.names.market_trade",
-        WidgetCategory::Market,
-        IconName::Activity,
-        WidgetConfigSchemaVersion::V1,
-    )
-    .with_description("widget.descriptions.market_trade")
-    .with_instrument_role(InstrumentRole::TabbedFollow(InstrumentCapabilitySpec::new(
-        CapabilityId::MarketTrade,
-    )))
-    .with_min_size(260.0, 220.0);
-
-    fn mount_view(body_slot: NodeId, _toolbar_slot: NodeId, ctx: &mut WidgetContext<'_>) -> Self {
-        let view = MarketTradeView::mount(body_slot, &mut ctx.ui, &ctx.host.language);
-        let hover_card = HoverDetailCard::mount(&mut ctx.ui);
-        Self {
-            view,
-            hover_card,
-            streams: StreamScope::new(ctx.host.runtime.clone()),
-            channel: WidgetChannel::new(CHANNEL_CAPACITY, ctx.host.dispatcher.clone()),
-            active_selection: None,
-            engine: TradeEngine::new(),
-            flash: TradeFlashTracker::new(),
-            metadata: None,
-            phase: ActivePhase::NoSelectionReady,
-            loaded_once: false,
-            live_synced: false,
-            warm_fallback: None,
-            primary_scroll: StreamScrollState::default(),
-            split_buy_scroll: StreamScrollState::default(),
-            split_sell_scroll: StreamScrollState::default(),
-            last_primary_cap: 0,
-            last_split_buy_cap: 0,
-            last_split_sell_cap: 0,
-            pointer_hover: None,
-            active_hover: None,
-            host_catalog_generation: ctx.host.catalog.generation(),
-            reader_catalog_generation: current_reader_generation(ctx),
-            last_time_zone: ctx.host.current_time_zone(ctx.reactive),
-            actions_scratch: Vec::with_capacity(16),
-            flash_candidates_scratch: Vec::with_capacity(64),
-        }
-    }
-
-    fn accepts_instrument(&self, selection: &InstrumentSelection, ctx: &WidgetContext<'_>) -> bool {
-        let Some(spec) = Self::DESCRIPTOR.instrument_role.capability_spec() else {
-            return false;
-        };
-        if !spec.accepts_venue(selection.listing.route.venue) {
+    fn accepts_instrument(
+        &self,
+        selection: &InstrumentSelection,
+        capability: InstrumentCapabilitySpec,
+        ctx: &WidgetContext<'_>,
+    ) -> bool {
+        if !capability.accepts_venue(selection.listing.route.venue) {
             return false;
         }
         if let Some(catalog) = ctx.host.service::<dyn CatalogReader>()
@@ -660,7 +827,7 @@ impl InstrumentTabWidget for MarketTradeWidget {
 
     fn activate_tab(
         &mut self,
-        tab: &mut TabSlot<Self::TabConfig, Self::TabWarm>,
+        tab: &mut InstrumentTabSlot<Self::TabConfig, Self::TabWarm>,
         ctx: &mut WidgetContext<'_>,
     ) {
         self.start_active_selection(tab, ctx, false);
@@ -668,7 +835,7 @@ impl InstrumentTabWidget for MarketTradeWidget {
 
     fn deactivate_tab(
         &mut self,
-        tab: &mut TabSlot<Self::TabConfig, Self::TabWarm>,
+        tab: &mut InstrumentTabSlot<Self::TabConfig, Self::TabWarm>,
         ctx: &mut WidgetContext<'_>,
     ) {
         self.streams.stop_all();
@@ -724,9 +891,9 @@ impl InstrumentTabWidget for MarketTradeWidget {
             .clear_content(ctx.ui.window, &ctx.ui.theme, &ctx.host.language);
     }
 
-    fn poll_async(
+    fn poll_active(
         &mut self,
-        active_tab: &mut TabSlot<Self::TabConfig, Self::TabWarm>,
+        active_tab: &mut InstrumentTabSlot<Self::TabConfig, Self::TabWarm>,
         ctx: &mut WidgetContext<'_>,
     ) {
         let current_host_gen = ctx.host.catalog.generation();
@@ -1056,7 +1223,7 @@ impl InstrumentTabWidget for MarketTradeWidget {
 
     fn retry_active(
         &mut self,
-        active_tab: &mut TabSlot<Self::TabConfig, Self::TabWarm>,
+        active_tab: &mut InstrumentTabSlot<Self::TabConfig, Self::TabWarm>,
         ctx: &mut WidgetContext<'_>,
     ) {
         let keep = !self.engine.is_raw_empty();
@@ -1065,7 +1232,7 @@ impl InstrumentTabWidget for MarketTradeWidget {
 
     fn on_theme_or_locale(
         &mut self,
-        active_tab: &mut TabSlot<Self::TabConfig, Self::TabWarm>,
+        active_tab: &mut InstrumentTabSlot<Self::TabConfig, Self::TabWarm>,
         ctx: &mut WidgetContext<'_>,
     ) {
         self.last_time_zone = ctx.host.current_time_zone(ctx.reactive);

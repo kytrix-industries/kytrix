@@ -1042,7 +1042,6 @@ fn locale_theme_warm_cache_restore_resize_and_standard_ui_gates() {
     assert!(!zoom_before_switch.ends_with("1.0x"));
 
     harness.set_language(Locale::ZhCn);
-    assert_contains_text(harness.window(), "全球关键航道");
     assert_contains_text(harness.window(), "船舶数量");
     assert_contains_text(harness.window(), "船舶类型");
     assert_contains_text(harness.window(), "货船");

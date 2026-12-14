@@ -1,8 +1,9 @@
-use std::{cell::RefCell, rc::Rc, sync::Arc};
+use std::{any::Any, cell::RefCell, rc::Rc, sync::Arc};
 
+use ahash::AHashMap;
 use i18n::t;
 use market_model::{
-    CapabilityId, CatalogReader, InstrumentSelection, ListingKey, MarketDataSource,
+    CapabilityId, CatalogReader, InstrumentSelection, ListingKey, MarketDataSource, Ticker,
 };
 use smol_str::{SmolStr, format_smolstr};
 use time::UtcOffset;
@@ -14,10 +15,10 @@ use ui::{
 use widget::prelude::*;
 
 use crate::{
-    config::{WatchListConfig, WatchListSort},
+    config::{MAX_WATCH_LISTS, WatchListConfig, WatchListGroupConfig, WatchListSort},
     engine::{
-        ActiveMarketWindow, BreadthStats, FilterPolarity, UniverseId, WatchListEngine,
-        WatchListWarm, has_any_loaded_ticker_route,
+        ActiveMarketWindow, BreadthStats, FilterPolarity, SparklineRing, UniverseId,
+        WatchListEngine, WatchListWarm, has_any_loaded_ticker_route,
     },
     flash::{FlashCandidate, WatchListFlashTracker},
     format::{
@@ -42,9 +43,20 @@ struct DragReorderState {
     target_projected: usize,
 }
 
+struct WatchListDetachProbe {
+    keys: Vec<ListingKey>,
+}
+
+struct MergedWatchList {
+    group: WatchListGroupConfig,
+    snapshots: AHashMap<ListingKey, Ticker>,
+    sparklines: AHashMap<ListingKey, SparklineRing>,
+}
+
 pub struct WatchListWidget {
     body_slot: NodeId,
-    toolbar_slot: NodeId,
+    header_slot: NodeId,
+    tab_strip: PaneTabStrip,
     view: WatchListView,
     hover_card: WatchListHoverCard,
     engine: WatchListEngine,
@@ -68,6 +80,7 @@ pub struct WatchListWidget {
     last_cap: usize,
     pending_config_dirty: bool,
     actions_scratch: Vec<ViewAction>,
+    tabs_scratch: Vec<PaneTabItem>,
     flash_scratch: Vec<FlashCandidate>,
 }
 
@@ -116,12 +129,12 @@ impl WatchListWidget {
         self.view.is_renaming()
     }
 
-    pub const fn rename_bar_node(&self) -> NodeId {
-        self.view.rename_bar()
-    }
-
     pub const fn rename_text_node(&self) -> Option<NodeId> {
         self.view.rename_text_node()
+    }
+
+    pub const fn rename_confirm_btn_node(&self) -> Option<NodeId> {
+        self.view.rename_confirm_btn()
     }
 
     pub const fn rename_cancel_btn_node(&self) -> Option<NodeId> {
@@ -149,7 +162,11 @@ impl WatchListWidget {
     }
 
     pub const fn new_list_btn_node(&self) -> NodeId {
-        self.view.new_list_btn()
+        self.tab_strip.add_button_node()
+    }
+
+    pub const fn add_instrument_btn_node(&self) -> NodeId {
+        self.view.add_instrument_btn()
     }
 
     pub const fn retry_all_btn_node(&self) -> NodeId {
@@ -164,8 +181,21 @@ impl WatchListWidget {
         self.view.hover_drag_icon()
     }
 
+    pub const fn tab_strip(&self) -> &PaneTabStrip {
+        &self.tab_strip
+    }
+
     pub fn tab_node(&self, idx: usize) -> Option<NodeId> {
-        self.view.tab_node(idx)
+        self.tab_strip.tab_node_at(idx)
+    }
+
+    pub fn tab_close_btn_node(&self, idx: usize) -> Option<NodeId> {
+        let id = self.engine.lists().get(idx)?.id.clone();
+        self.tab_strip.tab_close_button(&TabId::new(id))
+    }
+
+    pub fn list_ids(&self) -> Vec<SmolStr> {
+        self.engine.lists().iter().map(|l| l.id.clone()).collect()
     }
 
     pub fn header_col_node(&self, col: WatchColumn) -> NodeId {
@@ -485,6 +515,36 @@ impl WatchListWidget {
         self.hover_card.show(ctx.ui.window, &theme, payload, origin);
     }
 
+    fn sync_header_tabs(&mut self, ctx: &mut WidgetContext<'_>, force: bool) {
+        let lists = self.engine.lists();
+        let active_idx = self.engine.active_list_index();
+        let closable = lists.len() > 1;
+        let lang = &ctx.host.language;
+        self.tabs_scratch.clear();
+        for (idx, list) in lists.iter().enumerate() {
+            self.tabs_scratch.push(PaneTabItem {
+                id: TabId::new(list.id.clone()),
+                label: list.display_name(lang),
+                leading_icon: None,
+                accented: false,
+                show_dot: false,
+                active: idx == active_idx,
+                closable,
+                inline_action: None,
+            });
+        }
+        let cfg = PaneTabStripConfig {
+            show_add_button: true,
+            add_button_disabled: lists.len() >= MAX_WATCH_LISTS,
+            add_button_tooltip: lang.text("widget.watch_list.new_list"),
+            allow_reorder: true,
+            allow_detach: true,
+            allow_single_detach: true,
+        };
+        self.tab_strip
+            .sync(&mut ctx.ui, &self.tabs_scratch, &cfg, force);
+    }
+
     fn sync_all_view(
         &mut self,
         ctx: &mut WidgetContext<'_>,
@@ -501,13 +561,7 @@ impl WatchListWidget {
             &ctx.host.language,
             self.feedback_banner.as_ref(),
         );
-        self.view.sync_tabs(
-            ctx.ui.window,
-            &theme,
-            &ctx.host.language,
-            &self.engine,
-            effective_force,
-        );
+        self.sync_header_tabs(ctx, effective_force);
         self.view.sync_toolbar(
             ctx.ui.window,
             &theme,
@@ -936,18 +990,28 @@ impl Widget for WatchListWidget {
             )
         });
 
-        let view = WatchListView::mount(
-            init.body_slot,
-            init.toolbar_slot,
+        let tab_strip = PaneTabStrip::mount(
             &mut ctx.ui,
-            &ctx.host.language,
+            init.header_slot,
+            ctx.pane_id.clone(),
+            ctx.detach_sink.clone(),
+            PaneTabStripConfig {
+                show_add_button: true,
+                add_button_disabled: engine.lists().len() >= MAX_WATCH_LISTS,
+                add_button_tooltip: ctx.host.language.text("widget.watch_list.new_list"),
+                allow_reorder: true,
+                allow_detach: true,
+                allow_single_detach: true,
+            },
         );
+        let view = WatchListView::mount(init.body_slot, &mut ctx.ui, &ctx.host.language);
         let hover_card = WatchListHoverCard::mount(&mut ctx.ui);
         let last_time_zone = ctx.host.current_time_zone(ctx.reactive);
 
         let mut widget = Self {
             body_slot: init.body_slot,
-            toolbar_slot: init.toolbar_slot,
+            header_slot: init.header_slot,
+            tab_strip,
             view,
             hover_card,
             engine,
@@ -971,6 +1035,7 @@ impl Widget for WatchListWidget {
             last_cap: 1,
             pending_config_dirty: false,
             actions_scratch: Vec::with_capacity(24),
+            tabs_scratch: Vec::with_capacity(MAX_WATCH_LISTS),
             flash_scratch: Vec::with_capacity(64),
         };
 
@@ -1033,40 +1098,47 @@ impl Widget for WatchListWidget {
 
         let mut actions = std::mem::take(&mut self.actions_scratch);
         loop {
-            let picked: Vec<InstrumentSelection> =
-                std::mem::take(&mut *self.picker_queue.borrow_mut());
-            let has_picked = !picked.is_empty();
-            for sel in picked {
-                self.handle_add_picked(sel, ctx);
-                need_full_sync = true;
-            }
-            self.view.drain_actions(&mut actions);
-            if actions.is_empty() && !has_picked {
-                break;
-            }
-            for action in actions.drain(..) {
-                match action {
-                    ViewAction::OpenPicker => self.handle_open_picker(ctx),
-                    ViewAction::DismissBanner => {
-                        if self.feedback_banner.take().is_some() {
-                            need_full_sync = true;
+            let strip_events = self.tab_strip.drain_events();
+            let has_strip = !strip_events.is_empty();
+            for ev in strip_events {
+                match ev {
+                    TabStripEvent::Click(tab_id) => {
+                        if let Some(idx) = self.engine.list_index_by_id(tab_id.as_str()) {
+                            self.close_active_popup(ctx.ui.window);
+                            self.renaming_list_idx = None;
+                            if self.engine.switch_list(idx, now_s) {
+                                self.scroll_offset_px = 0.0;
+                                self.scroll_row_offset = 0;
+                                ctx.mark_config_dirty();
+                                need_full_sync = true;
+                                snap_footer = true;
+                            }
                         }
                     }
-                    ViewAction::SwitchList(idx) => {
-                        self.close_active_popup(ctx.ui.window);
-                        self.view.end_rename_input(&mut ctx.ui);
-                        self.renaming_list_idx = None;
-                        if self.engine.switch_list(idx, now_s) {
-                            self.scroll_offset_px = 0.0;
-                            self.scroll_row_offset = 0;
-                            ctx.mark_config_dirty();
-                            need_full_sync = true;
-                            snap_footer = true;
+                    TabStripEvent::Close(tab_id) => {
+                        if let Some(idx) = self.engine.list_index_by_id(tab_id.as_str()) {
+                            self.close_active_popup(ctx.ui.window);
+                            self.renaming_list_idx = None;
+                            if let Some(stopped) = self.engine.delete_list(idx, now_s) {
+                                if let Some(service) = &self.service {
+                                    for key in stopped {
+                                        service.stop(&key);
+                                    }
+                                }
+                                self.scroll_offset_px = 0.0;
+                                self.scroll_row_offset = 0;
+                                ctx.mark_config_dirty();
+                                self.sync_surface_status(ctx);
+                                need_full_sync = true;
+                                snap_footer = true;
+                            } else {
+                                need_hover_sync = true;
+                            }
                         }
                     }
-                    ViewAction::CreateList => {
+                    TabStripEvent::InlineAction(_) => {}
+                    TabStripEvent::AddClicked => {
                         self.close_active_popup(ctx.ui.window);
-                        self.view.end_rename_input(&mut ctx.ui);
                         self.renaming_list_idx = None;
                         let num = self.engine.lists().len() + 1;
                         let name = t!(
@@ -1089,31 +1161,93 @@ impl Widget for WatchListWidget {
                             }
                         }
                     }
-                    ViewAction::BeginRenameList(idx) => {
+                    TabStripEvent::ContextMenu {
+                        tab_id,
+                        pointer_pos,
+                        ..
+                    } => {
+                        if let Some(idx) = self.engine.list_index_by_id(tab_id.as_str()) {
+                            self.context_menu_row = None;
+                            self.renaming_list_idx = None;
+                            let can_delete = self.engine.lists().len() > 1;
+                            self.view.open_tab_context_menu(
+                                &mut ctx.ui,
+                                &ctx.host.language,
+                                idx,
+                                can_delete,
+                                pointer_pos,
+                            );
+                            need_hover_sync = true;
+                        }
+                    }
+                    TabStripEvent::Reorder {
+                        from_index,
+                        to_index,
+                        ..
+                    } => {
                         self.close_active_popup(ctx.ui.window);
+                        self.renaming_list_idx = None;
+                        if self.engine.reorder_list(from_index, to_index) {
+                            ctx.mark_config_dirty();
+                            self.sync_header_tabs(ctx, false);
+                        }
+                    }
+                }
+            }
+            let picked: Vec<InstrumentSelection> =
+                std::mem::take(&mut *self.picker_queue.borrow_mut());
+            let has_picked = !picked.is_empty();
+            for sel in picked {
+                self.handle_add_picked(sel, ctx);
+                need_full_sync = true;
+            }
+            self.view.drain_actions(&mut actions);
+            if actions.is_empty() && !has_picked && !has_strip {
+                break;
+            }
+            for action in actions.drain(..) {
+                match action {
+                    ViewAction::OpenPicker => self.handle_open_picker(ctx),
+                    ViewAction::DismissBanner => {
+                        if self.feedback_banner.take().is_some() {
+                            need_full_sync = true;
+                        }
+                    }
+                    ViewAction::BeginRenameList(idx) => {
                         if let Some(list) = self.engine.lists().get(idx) {
                             let cur = list.display_name(&ctx.host.language);
                             self.renaming_list_idx = Some(idx);
-                            self.view
-                                .begin_rename_input(&mut ctx.ui, &ctx.host.language, &cur);
+                            self.view.switch_context_menu_to_rename(
+                                &mut ctx.ui,
+                                &ctx.host.language,
+                                &cur,
+                            );
                         }
                     }
                     ViewAction::CommitRenameList(val) => {
+                        let text = val.unwrap_or_else(|| {
+                            self.view
+                                .rename_text_node()
+                                .and_then(|n| ctx.ui.window.editor_text(n))
+                                .map(SmolStr::new)
+                                .unwrap_or_default()
+                        });
                         if let Some(idx) = self.renaming_list_idx.take()
-                            && self.engine.rename_list(idx, val)
+                            && self.engine.rename_list(idx, text)
                         {
                             ctx.mark_config_dirty();
-                            need_full_sync = true;
+                            self.sync_header_tabs(ctx, false);
                         }
-                        self.view.end_rename_input(&mut ctx.ui);
+                        self.close_active_popup(ctx.ui.window);
+                        need_hover_sync = true;
                     }
                     ViewAction::CancelRenameList => {
                         self.renaming_list_idx = None;
-                        self.view.end_rename_input(&mut ctx.ui);
+                        self.close_active_popup(ctx.ui.window);
+                        need_hover_sync = true;
                     }
                     ViewAction::DeleteList(idx) => {
                         self.close_active_popup(ctx.ui.window);
-                        self.view.end_rename_input(&mut ctx.ui);
                         self.renaming_list_idx = None;
                         if let Some(stopped) = self.engine.delete_list(idx, now_s) {
                             if let Some(service) = &self.service {
@@ -1124,23 +1258,12 @@ impl Widget for WatchListWidget {
                             self.scroll_offset_px = 0.0;
                             self.scroll_row_offset = 0;
                             ctx.mark_config_dirty();
+                            self.sync_surface_status(ctx);
                             need_full_sync = true;
                             snap_footer = true;
                         } else {
                             need_hover_sync = true;
                         }
-                    }
-                    ViewAction::OpenTabContextMenu(idx, pos) => {
-                        self.context_menu_row = None;
-                        let can_delete = self.engine.lists().len() > 1;
-                        self.view.open_tab_context_menu(
-                            &mut ctx.ui,
-                            &ctx.host.language,
-                            idx,
-                            can_delete,
-                            pos,
-                        );
-                        need_hover_sync = true;
                     }
                     ViewAction::SetPolarity(pol) => {
                         if self.engine.set_polarity(pol, now_s) {
@@ -1320,6 +1443,7 @@ impl Widget for WatchListWidget {
                     }
                     ViewAction::PopupDismissed => {
                         self.context_menu_row = None;
+                        self.renaming_list_idx = None;
                         self.view.handle_popup_dismissed(ctx.ui.window);
                         need_hover_sync = true;
                         if !self.is_hover_frozen()
@@ -1366,8 +1490,6 @@ impl Widget for WatchListWidget {
         let snapshot = self.catalog.as_ref().map(|c| c.snapshot());
         self.engine.refresh_locale(snapshot.as_deref(), ctx.host);
         self.view
-            .remount_pane_toolbar(&mut ctx.ui, self.toolbar_slot, &ctx.host.language);
-        self.view
             .apply_theme_and_locale(&mut ctx.ui, &ctx.host.language, &self.engine);
         let theme = ctx.ui.theme.clone();
         self.hover_card.apply_theme(ctx.ui.window, &theme);
@@ -1383,11 +1505,138 @@ impl Widget for WatchListWidget {
         FollowOutcome::Ignored
     }
 
+    fn peek_detach(&self, token: &str) -> Option<DetachProbe> {
+        let idx = self.engine.list_index_by_id(token)?;
+        Some(DetachProbe {
+            widget_id: Self::DESCRIPTOR.id,
+            payload: Box::new(WatchListDetachProbe {
+                keys: self.engine.list_keys(idx),
+            }),
+        })
+    }
+
+    fn can_accept_merge(&self, probe: &DetachProbe, _ctx: &WidgetContext<'_>) -> bool {
+        if probe.widget_id != Self::DESCRIPTOR.id {
+            return false;
+        }
+        let Some(info) = probe.payload.downcast_ref::<WatchListDetachProbe>() else {
+            return false;
+        };
+        self.engine.can_merge_list(&info.keys)
+    }
+
+    fn detach_item(
+        &mut self,
+        token: &str,
+        mode: DetachMode,
+        ctx: &mut WidgetContext<'_>,
+    ) -> Option<DetachedItem> {
+        let idx = self.engine.list_index_by_id(token)?;
+        let allow_last = matches!(mode, DetachMode::Merge);
+        let now_s = ctx.ui.window.clock_s();
+        self.close_active_popup(ctx.ui.window);
+        self.renaming_list_idx = None;
+        let extracted = self.engine.extract_list(idx, allow_last, now_s)?;
+        if let Some(service) = &self.service {
+            for key in &extracted.stop_streams {
+                service.stop(key);
+            }
+        }
+        if !extracted.source_now_empty {
+            self.scroll_offset_px = 0.0;
+            self.scroll_row_offset = 0;
+            ctx.mark_config_dirty();
+            self.sync_surface_status(ctx);
+            self.sync_all_view(ctx, false, true, false);
+        }
+        match mode {
+            DetachMode::Split => {
+                let active_id = extracted.group.id.clone();
+                let cfg = WatchListConfig {
+                    lists: vec![extracted.group],
+                    active_list_id: active_id.clone(),
+                };
+                let pane_config = VersionedWidgetConfig::encode(&cfg).ok();
+                let pane_warm =
+                    if extracted.snapshots.is_empty() && extracted.sparklines.is_empty() {
+                        None
+                    } else {
+                        Some(Box::new(WatchListWarm {
+                            snapshots: extracted.snapshots,
+                            sparklines: extracted.sparklines,
+                            active_list_id: Some(active_id),
+                            scroll_y: 0.0,
+                        }) as WarmPayload)
+                    };
+                Some(DetachedItem {
+                    widget_id: Self::DESCRIPTOR.id,
+                    pane_config,
+                    pane_warm,
+                    merge_payload: None,
+                    source_now_empty: extracted.source_now_empty,
+                })
+            }
+            DetachMode::Merge => Some(DetachedItem {
+                widget_id: Self::DESCRIPTOR.id,
+                pane_config: None,
+                pane_warm: None,
+                merge_payload: Some(Box::new(MergedWatchList {
+                    group: extracted.group,
+                    snapshots: extracted.snapshots,
+                    sparklines: extracted.sparklines,
+                })),
+                source_now_empty: extracted.source_now_empty,
+            }),
+        }
+    }
+
+    fn accept_merge(
+        &mut self,
+        payload: Box<dyn Any>,
+        drop_pos: LogicalPoint,
+        ctx: &mut WidgetContext<'_>,
+    ) -> bool {
+        let Ok(merged) = payload.downcast::<MergedWatchList>() else {
+            return false;
+        };
+        self.ensure_service(ctx);
+        self.close_active_popup(ctx.ui.window);
+        self.renaming_list_idx = None;
+        let insert_at = self.tab_strip.insertion_index_at(ctx.ui.window, drop_pos);
+        let snapshot = self.catalog.as_ref().map(|c| c.snapshot());
+        let now_s = ctx.ui.window.clock_s();
+        match self.engine.insert_merged_list(
+            merged.group,
+            insert_at,
+            merged.snapshots,
+            merged.sparklines,
+            snapshot.as_deref(),
+            ctx.host,
+            now_s,
+        ) {
+            Ok(start_streams) => {
+                if let Some(service) = &self.service {
+                    for (key, stream_gen) in start_streams {
+                        service.start(key, stream_gen);
+                    }
+                }
+                self.feedback_banner = None;
+                self.scroll_offset_px = 0.0;
+                self.scroll_row_offset = 0;
+                ctx.mark_config_dirty();
+                self.sync_surface_status(ctx);
+                self.sync_all_view(ctx, false, true, false);
+                true
+            }
+            Err(_) => false,
+        }
+    }
+
     fn config(&self) -> Self::Config {
         self.engine.export_config()
     }
 
-    fn dehydrate(&mut self) -> Option<Self::Warm> {
+    fn dehydrate(&mut self, _ctx: &mut WidgetContext<'_>) -> Option<Self::Warm> {
         self.engine.dehydrate(self.scroll_offset_px)
     }
 
@@ -1397,9 +1646,11 @@ impl Widget for WatchListWidget {
         }
         self.active_picker.take();
         self.context_menu_row = None;
+        self.renaming_list_idx = None;
+        self.tab_strip.unmount(ctx.ui.window);
         self.view.unmount(ctx.ui.window);
         self.hover_card.unmount(ctx.ui.window);
-        ctx.ui.clear_children(self.toolbar_slot);
+        ctx.ui.clear_children(self.header_slot);
         ctx.ui.clear_children(self.body_slot);
     }
 }

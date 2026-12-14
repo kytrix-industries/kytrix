@@ -1353,9 +1353,12 @@ window:
   pane:
     add_tab: 添加标的标签
     close: 关闭面板
+    close_other_tabs: 关闭其他标签
+    close_tab: 关闭标签
     drag_handle: 拖动面板
     follow_group: 跟随分组
     follow_none: 无分组
+    pin_tab: 固定标签
     select_instrument: 选择标的
     select_widget: 选择部件
     split: 拆分面板

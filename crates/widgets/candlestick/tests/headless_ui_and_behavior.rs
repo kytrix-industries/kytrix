@@ -371,15 +371,8 @@ fn build_loaded_harness(
     sel: Option<InstrumentSelection>,
     config: CandlestickTabConfig,
 ) -> WidgetTestHarness {
-    let tab = widget::persistence::InstrumentTabSpec {
-        id: TabId::generate(),
-        selection: sel,
-        pinned: true,
-        config: Some(VersionedWidgetConfig::encode(&config).unwrap()),
-    };
-    WidgetTestHarness::for_tabbed_widget::<CandlestickWidget>(
-        vec![tab],
-        0,
+    WidgetTestHarness::for_widget::<CandlestickWidget>(
+        InstrumentTabsConfig::single_with_config(sel, config),
         move |_, services, _| {
             services.insert::<dyn CatalogReader>(Arc::clone(&hub) as Arc<dyn CatalogReader>);
             services.insert::<dyn MarketDataSource>(Arc::clone(&hub) as Arc<dyn MarketDataSource>);
@@ -544,7 +537,14 @@ fn layout_empty_tab_toolbars_visible_pane_header_clean_and_axis_corner_empty() {
         .stage()
         .pane_chrome_nodes(&pane_id)
         .expect("chrome");
-    assert_eq!(h.window().children(chrome.toolbar_slot).len(), 0);
+    let strip_root = h
+        .manager
+        .stage()
+        .pane_widget_ref::<CandlestickWidget>(&pane_id)
+        .expect("candlestick widget")
+        .tab_strip()
+        .root();
+    assert_eq!(h.window().children(chrome.header_slot), vec![strip_root]);
 
     assert_contains_text(h.window(), "Select instrument");
     assert_not_contains_text(h.window(), "Indicators");
@@ -1084,14 +1084,16 @@ fn pane_top_right_actions_reorder_close_persistence_and_hover_crosshair_suppress
     let reloaded: widget::persistence::WorkspacesDocument =
         serde_json::from_str(&json).expect("deserialize doc");
     if let widget::persistence::WorkspaceLayout::Pane { pane } = &reloaded.entries[0].layout
-        && let widget::persistence::PaneContentSpec::TabbedWidget { tabs, .. } = &pane.content
+        && let widget::persistence::PaneContentSpec::Widget { config, .. } = &pane.content
     {
-        let decoded: CandlestickTabConfig = tabs[0].config.as_ref().unwrap().decode().unwrap();
+        let tabs_cfg: InstrumentTabsConfig<CandlestickTabConfig> =
+            config.as_ref().unwrap().decode().unwrap();
+        let decoded = &tabs_cfg.tabs[0].config;
         assert_eq!(decoded.subplot_order.0[0], IndicatorKind::Macd);
         assert_eq!(decoded.subplot_order.0[1], IndicatorKind::Vol);
         assert!(!decoded.indicator.rsi.enabled);
     } else {
-        panic!("expected tabbed candlestick pane");
+        panic!("expected candlestick widget pane");
     }
     let _ = vol;
 }
@@ -1200,27 +1202,23 @@ fn state_lifecycle_price_scale_timeframe_and_tab_warm_cache() {
     );
 
     let pane_id = h.primary_pane.clone();
-    let add_btn = {
-        let chrome = h
-            .manager
-            .stage()
-            .pane_chrome_nodes(&pane_id)
-            .expect("chrome");
-        *h.window()
-            .children(chrome.left_slot)
-            .last()
-            .expect("add tab btn")
-    };
+    let add_btn = h
+        .manager
+        .stage()
+        .pane_widget_ref::<CandlestickWidget>(&pane_id)
+        .expect("candlestick widget")
+        .tab_strip()
+        .add_button_node();
     h.click_node(add_btn);
     h.pump_frames(4, 16.6);
-    let first_tab_btn = {
-        let chrome = h
-            .manager
-            .stage()
-            .pane_chrome_nodes(&pane_id)
-            .expect("chrome");
-        h.window().children(chrome.left_slot)[0]
-    };
+    let first_tab_btn = h
+        .manager
+        .stage()
+        .pane_widget_ref::<CandlestickWidget>(&pane_id)
+        .expect("candlestick widget")
+        .tab_strip()
+        .tab_node_at(0)
+        .expect("first tab");
     h.click_node(first_tab_btn);
     h.pump_frames(6, 16.6);
     assert!(
@@ -1305,17 +1303,13 @@ fn duplicate_symbol_tabs_isolation_and_restart_template_inheritance() {
     });
 
     let pane_id = h.primary_pane.clone();
-    let add_btn = {
-        let chrome = h
-            .manager
-            .stage()
-            .pane_chrome_nodes(&pane_id)
-            .expect("chrome");
-        *h.window()
-            .children(chrome.left_slot)
-            .last()
-            .expect("add tab btn")
-    };
+    let add_btn = h
+        .manager
+        .stage()
+        .pane_widget_ref::<CandlestickWidget>(&pane_id)
+        .expect("candlestick widget")
+        .tab_strip()
+        .add_button_node();
     h.click_node(add_btn);
     h.pump_frames(4, 16.6);
     h.spy.queue_picker_selection(sel.clone());
@@ -1347,17 +1341,13 @@ fn duplicate_symbol_tabs_isolation_and_restart_template_inheritance() {
     h.click(utc8.x + utc8.width * 0.5, utc8.y + utc8.height * 0.5);
     h.pump_frames(4, 16.6);
 
-    let add_btn_2 = {
-        let chrome = h
-            .manager
-            .stage()
-            .pane_chrome_nodes(&pane_id)
-            .expect("chrome");
-        *h.window()
-            .children(chrome.left_slot)
-            .last()
-            .expect("add tab btn")
-    };
+    let add_btn_2 = h
+        .manager
+        .stage()
+        .pane_widget_ref::<CandlestickWidget>(&pane_id)
+        .expect("candlestick widget")
+        .tab_strip()
+        .add_button_node();
     h.click_node(add_btn_2);
     h.pump_frames(4, 16.6);
     h.spy.queue_picker_selection(sel.clone());
@@ -1381,12 +1371,15 @@ fn duplicate_symbol_tabs_isolation_and_restart_template_inheritance() {
 
     let active_entry = &reloaded_doc.entries[0];
     if let widget::persistence::WorkspaceLayout::Pane { pane } = &active_entry.layout
-        && let widget::persistence::PaneContentSpec::TabbedWidget { tabs, .. } = &pane.content
+        && let widget::persistence::PaneContentSpec::Widget { config, .. } = &pane.content
     {
+        let tabs_cfg: InstrumentTabsConfig<CandlestickTabConfig> =
+            config.as_ref().unwrap().decode().unwrap();
+        let tabs = &tabs_cfg.tabs;
         assert_eq!(tabs.len(), 3);
-        let cfg0: CandlestickTabConfig = tabs[0].config.as_ref().unwrap().decode().unwrap();
-        let cfg1: CandlestickTabConfig = tabs[1].config.as_ref().unwrap().decode().unwrap();
-        let cfg2: CandlestickTabConfig = tabs[2].config.as_ref().unwrap().decode().unwrap();
+        let cfg0 = &tabs[0].config;
+        let cfg1 = &tabs[1].config;
+        let cfg2 = &tabs[2].config;
         assert_eq!(cfg0.timeframe, TimeFrame::Minute1);
         assert_eq!(cfg0.price_scale, PriceScaleMode::Linear);
         assert_eq!(cfg0.time_zone, ChartTimeZone::Local);
@@ -1397,11 +1390,11 @@ fn duplicate_symbol_tabs_isolation_and_restart_template_inheritance() {
         assert_eq!(cfg2.price_scale, PriceScaleMode::Log);
         assert_eq!(cfg2.time_zone, ChartTimeZone::UtcOffsetHours(8));
     } else {
-        panic!("expected tabbed candlestick pane");
+        panic!("expected candlestick widget pane");
     }
 
     let mut fresh_reg = WidgetRegistry::new();
-    fresh_reg.register_tabbed::<CandlestickWidget>().unwrap();
+    fresh_reg.register_widget::<CandlestickWidget>().unwrap();
     let fresh_ws = widget::persistence::WorkspaceId::generate();
     let fresh_doc = widget::persistence::WorkspacesDocument {
         schema_version: widget::persistence::WORKSPACES_SCHEMA_VERSION,
@@ -1412,10 +1405,9 @@ fn duplicate_symbol_tabs_isolation_and_restart_template_inheritance() {
             layout: widget::persistence::WorkspaceLayout::Pane {
                 pane: widget::persistence::PaneSpec {
                     id: PaneId::generate(),
-                    content: widget::persistence::PaneContentSpec::TabbedWidget {
+                    content: widget::persistence::PaneContentSpec::Widget {
                         widget_id: SmolStr::new(CandlestickWidget::DESCRIPTOR.id.as_str()),
-                        tabs: Vec::new(),
-                        active_tab: 0,
+                        config: None,
                     },
                     follow_group: None,
                 },
@@ -1993,14 +1985,16 @@ fn candlestick_top_toolbar_omits_symbol_picker_and_tab_coins_replaces_instrument
     hub.set_on_candles(|_| Ok(make_candles(60, 1_700_000_000_000, 60_000)));
 
     let hub_fmt = Arc::clone(&hub);
-    let mut h = WidgetTestHarness::for_tabbed_widget::<CandlestickWidget>(
-        vec![InstrumentTabSpec {
-            id: TabId::new_static("t-main"),
-            selection: None,
-            pinned: true,
-            config: VersionedWidgetConfig::encode(&CandlestickTabConfig::default()).ok(),
-        }],
-        0,
+    let mut h = WidgetTestHarness::for_widget::<CandlestickWidget>(
+        InstrumentTabsConfig::from_tabs(
+            vec![InstrumentTabEntry {
+                id: TabId::new_static("t-main"),
+                selection: None,
+                pinned: true,
+                config: CandlestickTabConfig::default(),
+            }],
+            0,
+        ),
         move |_rt, services, host| {
             let hub_for_fmt = Arc::clone(&hub_fmt);
             host.set_instrument_formatter(move |sel| {
@@ -2053,7 +2047,7 @@ fn candlestick_top_toolbar_omits_symbol_picker_and_tab_coins_replaces_instrument
     );
     let empty_cta = pick_buttons_empty
         .iter()
-        .find(|n| !is_descendant(h.window(), n.id, chrome.left_slot))
+        .find(|n| !is_descendant(h.window(), n.id, chrome.header_slot))
         .expect("centered empty CTA button");
 
     let btc_sel = InstrumentSelection::new(btc_perp_key);
@@ -2067,12 +2061,13 @@ fn candlestick_top_toolbar_omits_symbol_picker_and_tab_coins_replaces_instrument
         harness.visible_texts().iter().any(|t| t.starts_with("O "))
     });
 
-    let headers_loaded = h
+    let labels_loaded = h
         .manager
         .stage()
-        .pane_tab_headers(&pane_id, &h.host)
-        .expect("headers");
-    assert_eq!(headers_loaded[0].label, "BTC/USDT:USDT · 1m");
+        .pane_widget_ref::<CandlestickWidget>(&pane_id)
+        .expect("candlestick widget")
+        .tab_labels(&h.host);
+    assert_eq!(labels_loaded[0], "BTC/USDT:USDT · 1m");
 
     let pick_buttons_loaded: Vec<ui::headless::DomDumpNode> =
         widget::test_support::assertions::dom_nodes(h.window())
@@ -2089,18 +2084,19 @@ fn candlestick_top_toolbar_omits_symbol_picker_and_tab_coins_replaces_instrument
         "loaded candlestick must have only the active tab coins button (no toolbar symbol button)"
     );
     assert!(
-        is_descendant(h.window(), pick_buttons_loaded[0].id, chrome.left_slot),
+        is_descendant(h.window(), pick_buttons_loaded[0].id, chrome.header_slot),
         "only Select instrument button must live inside pane tab strip"
     );
 
     h.click_text("15m");
     h.pump_frames(4, 16.6);
-    let headers_15m = h
+    let labels_15m = h
         .manager
         .stage()
-        .pane_tab_headers(&pane_id, &h.host)
-        .expect("headers");
-    assert_eq!(headers_15m[0].label, "BTC/USDT:USDT · 15m");
+        .pane_widget_ref::<CandlestickWidget>(&pane_id)
+        .expect("candlestick widget")
+        .tab_labels(&h.host);
+    assert_eq!(labels_15m[0], "BTC/USDT:USDT · 15m");
 
     let tab_coins = widget::test_support::assertions::dom_nodes(h.window())
         .into_iter()
@@ -2108,7 +2104,7 @@ fn candlestick_top_toolbar_omits_symbol_picker_and_tab_coins_replaces_instrument
             n.visible
                 && n.a11y_role == Some(accesskit::Role::Button)
                 && n.a11y_label.as_deref() == Some("Select instrument")
-                && is_descendant(h.window(), n.id, chrome.left_slot)
+                && is_descendant(h.window(), n.id, chrome.header_slot)
         })
         .expect("active tab coins button");
     h.spy.queue_picker_selection(okx_sel.clone());
@@ -2126,15 +2122,25 @@ fn candlestick_top_toolbar_omits_symbol_picker_and_tab_coins_replaces_instrument
     );
     assert_eq!(last_req.current, Some(btc_sel));
 
-    let headers_okx = h
+    {
+        let widget = h
+            .manager
+            .stage()
+            .pane_widget_ref::<CandlestickWidget>(&pane_id)
+            .expect("candlestick widget");
+        assert_eq!(widget.tab_labels(&h.host)[0], "BTC/USD:BTC · 15m");
+        assert_eq!(widget.tabs().tabs()[0].selection, Some(okx_sel));
+    }
+
+    let first_tab_pill = h
         .manager
         .stage()
-        .pane_tab_headers(&pane_id, &h.host)
-        .expect("headers");
-    assert_eq!(headers_okx[0].label, "BTC/USD:BTC · 15m");
-    assert_eq!(headers_okx[0].selection, Some(okx_sel));
-
-    let mut stack = vec![h.window().children(chrome.left_slot)[0]];
+        .pane_widget_ref::<CandlestickWidget>(&pane_id)
+        .expect("candlestick widget")
+        .tab_strip()
+        .tab_node_at(0)
+        .expect("first tab");
+    let mut stack = vec![first_tab_pill];
     let mut saw_okx_brand = false;
     while let Some(node) = stack.pop() {
         if let Some(img) = h.window().image_content(node)
@@ -2305,27 +2311,23 @@ fn left_and_right_drag_two_bar_limits_projected_blank_space_and_warm_cache() {
     assert_contains_text(h.window(), &latest_open_text);
 
     let pane_id = h.primary_pane.clone();
-    let add_btn = {
-        let chrome = h
-            .manager
-            .stage()
-            .pane_chrome_nodes(&pane_id)
-            .expect("chrome");
-        *h.window()
-            .children(chrome.left_slot)
-            .last()
-            .expect("add tab btn")
-    };
+    let add_btn = h
+        .manager
+        .stage()
+        .pane_widget_ref::<CandlestickWidget>(&pane_id)
+        .expect("candlestick widget")
+        .tab_strip()
+        .add_button_node();
     h.click_node(add_btn);
     h.pump_frames(4, 16.6);
-    let first_tab_btn = {
-        let chrome = h
-            .manager
-            .stage()
-            .pane_chrome_nodes(&pane_id)
-            .expect("chrome");
-        h.window().children(chrome.left_slot)[0]
-    };
+    let first_tab_btn = h
+        .manager
+        .stage()
+        .pane_widget_ref::<CandlestickWidget>(&pane_id)
+        .expect("candlestick widget")
+        .tab_strip()
+        .tab_node_at(0)
+        .expect("first tab");
     h.click_node(first_tab_btn);
     h.pump_frames(6, 16.6);
     let main_after_tab = inspect_pane(h.window(), "Candlestick");
@@ -2405,20 +2407,20 @@ fn build_two_pane_split_harness(
     chart_on_right: bool,
 ) -> WidgetTestHarness {
     let mut registry = WidgetRegistry::new();
-    registry.register_tabbed::<CandlestickWidget>().unwrap();
+    registry.register_widget::<CandlestickWidget>().unwrap();
 
     let empty_pane = widget::persistence::PaneSpec::empty();
     let chart_pane = widget::persistence::PaneSpec {
         id: widget::persistence::PaneId::generate(),
-        content: widget::persistence::PaneContentSpec::TabbedWidget {
+        content: widget::persistence::PaneContentSpec::Widget {
             widget_id: SmolStr::new(CandlestickWidget::DESCRIPTOR.id.as_str()),
-            tabs: vec![widget::persistence::InstrumentTabSpec {
-                id: TabId::generate(),
-                selection: Some(sel),
-                pinned: true,
-                config: Some(VersionedWidgetConfig::encode(&cfg).unwrap()),
-            }],
-            active_tab: 0,
+            config: Some(
+                VersionedWidgetConfig::encode(&InstrumentTabsConfig::single_with_config(
+                    Some(sel),
+                    cfg,
+                ))
+                .unwrap(),
+            ),
         },
         follow_group: None,
     };
@@ -3939,22 +3941,24 @@ fn top_toolbar_ticker_persists_across_timeframe_switch_and_tab_warm_cache() {
     ));
 
     let hub_for_setup = Arc::clone(&hub);
-    let mut h = WidgetTestHarness::for_tabbed_widget::<CandlestickWidget>(
-        vec![
-            InstrumentTabSpec {
-                id: TabId::new_static("t-btc"),
-                selection: Some(InstrumentSelection::new(btc_key)),
-                pinned: false,
-                config: VersionedWidgetConfig::encode(&CandlestickTabConfig::default()).ok(),
-            },
-            InstrumentTabSpec {
-                id: TabId::new_static("t-eth"),
-                selection: Some(InstrumentSelection::new(eth_key)),
-                pinned: false,
-                config: VersionedWidgetConfig::encode(&CandlestickTabConfig::default()).ok(),
-            },
-        ],
-        0,
+    let mut h = WidgetTestHarness::for_widget::<CandlestickWidget>(
+        InstrumentTabsConfig::from_tabs(
+            vec![
+                InstrumentTabEntry {
+                    id: TabId::new_static("t-btc"),
+                    selection: Some(InstrumentSelection::new(btc_key)),
+                    pinned: false,
+                    config: CandlestickTabConfig::default(),
+                },
+                InstrumentTabEntry {
+                    id: TabId::new_static("t-eth"),
+                    selection: Some(InstrumentSelection::new(eth_key)),
+                    pinned: false,
+                    config: CandlestickTabConfig::default(),
+                },
+            ],
+            0,
+        ),
         move |_rt, services, host| {
             let h2 = Arc::clone(&hub_for_setup);
             host.set_instrument_formatter(move |sel| {
@@ -4047,14 +4051,16 @@ fn timeframe_labels_localize_across_dropdown_quick_bar_and_tab_on_locale_switch(
     });
 
     let hub_for_setup = Arc::clone(&hub);
-    let mut h = WidgetTestHarness::for_tabbed_widget::<CandlestickWidget>(
-        vec![InstrumentTabSpec {
-            id: TabId::new_static("t-btc-i18n"),
-            selection: Some(InstrumentSelection::new(btc_key)),
-            pinned: true,
-            config: VersionedWidgetConfig::encode(&CandlestickTabConfig::default()).ok(),
-        }],
-        0,
+    let mut h = WidgetTestHarness::for_widget::<CandlestickWidget>(
+        InstrumentTabsConfig::from_tabs(
+            vec![InstrumentTabEntry {
+                id: TabId::new_static("t-btc-i18n"),
+                selection: Some(InstrumentSelection::new(btc_key)),
+                pinned: true,
+                config: CandlestickTabConfig::default(),
+            }],
+            0,
+        ),
         move |_rt, services, host| {
             let h2 = Arc::clone(&hub_for_setup);
             host.set_instrument_formatter(move |sel| {
@@ -4309,10 +4315,12 @@ fn chart_style_selector_placement_localization_switching_and_persistence() {
         let last_doc = saved_doc.last().expect("saved workspace doc");
         let saved_cfg: CandlestickTabConfig = match &last_doc.entries[0].layout {
             widget::persistence::WorkspaceLayout::Pane { pane } => match &pane.content {
-                widget::persistence::PaneContentSpec::TabbedWidget { tabs, .. } => {
-                    tabs[0].config.as_ref().expect("tab config").decode().unwrap()
+                widget::persistence::PaneContentSpec::Widget { config, .. } => {
+                    let tabs_cfg: InstrumentTabsConfig<CandlestickTabConfig> =
+                        config.as_ref().expect("widget config").decode().unwrap();
+                    tabs_cfg.tabs[0].config.clone()
                 }
-                _ => panic!("expected tabbed widget"),
+                _ => panic!("expected widget"),
             },
             _ => panic!("expected single pane"),
         };

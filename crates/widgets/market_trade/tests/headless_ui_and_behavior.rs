@@ -338,20 +338,20 @@ fn register_hub(services: &ServiceMap, hub: &Arc<MockTradeHub>) {
     services.insert::<dyn CatalogReader>(Arc::clone(hub) as Arc<dyn CatalogReader>);
 }
 
-fn tab_spec_with(
+fn tab_entry_with(
     selection: Option<InstrumentSelection>,
     config: MarketTradeTabConfig,
-) -> InstrumentTabSpec {
-    InstrumentTabSpec {
+) -> InstrumentTabEntry<MarketTradeTabConfig> {
+    InstrumentTabEntry {
         id: TabId::generate(),
         selection,
         pinned: true,
-        config: VersionedWidgetConfig::encode(&config).ok(),
+        config,
     }
 }
 
-fn tab_spec(selection: Option<InstrumentSelection>) -> InstrumentTabSpec {
-    tab_spec_with(selection, MarketTradeTabConfig::default())
+fn tab_entry(selection: Option<InstrumentSelection>) -> InstrumentTabEntry<MarketTradeTabConfig> {
+    tab_entry_with(selection, MarketTradeTabConfig::default())
 }
 
 fn format_test_instrument(selection: &InstrumentSelection) -> SmolStr {
@@ -369,10 +369,11 @@ fn build_sized_harness(
 ) -> WidgetTestHarness {
     let mut registry = WidgetRegistry::new();
     registry
-        .register_tabbed::<MarketTradeWidget>()
+        .register_widget::<MarketTradeWidget>()
         .expect("register market_trade");
     let pane_id = PaneId::generate();
     let ws_id = WorkspaceId::generate();
+    let tabs_cfg = InstrumentTabsConfig::from_tabs(vec![tab_entry_with(selection, config)], 0);
     let doc = WorkspacesDocument {
         schema_version: WORKSPACES_SCHEMA_VERSION,
         active: Some(ws_id.clone()),
@@ -382,10 +383,9 @@ fn build_sized_harness(
             layout: WorkspaceLayout::Pane {
                 pane: PaneSpec {
                     id: pane_id,
-                    content: PaneContentSpec::TabbedWidget {
+                    content: PaneContentSpec::Widget {
                         widget_id: SmolStr::new_static("kytrix.market_trade"),
-                        tabs: vec![tab_spec_with(selection, config)],
-                        active_tab: 0,
+                        config: Some(VersionedWidgetConfig::encode(&tabs_cfg).expect("encode")),
                     },
                     follow_group: None,
                 },
@@ -426,7 +426,7 @@ fn descriptor_config_roundtrip_and_legacy_fallback() {
     assert_eq!(desc.min_size.height.value(), 220.0);
     assert_eq!(
         desc.instrument_role,
-        InstrumentRole::TabbedFollow(InstrumentCapabilitySpec::new(CapabilityId::MarketTrade))
+        InstrumentRole::Follow(InstrumentCapabilitySpec::new(CapabilityId::MarketTrade))
     );
 
     let cfg = MarketTradeTabConfig {
@@ -611,9 +611,9 @@ fn column_alignment_matches_headers_across_varying_widths_modes_and_dprs() {
             let host = harness
                 .manager
                 .stage()
-                .pane_widget_ref::<TabbedInstrumentHost<MarketTradeWidget>>(&harness.primary_pane)
+                .pane_widget_ref::<MarketTradeWidget>(&harness.primary_pane)
                 .expect("host");
-            let v = host.view();
+            let v = host;
             let (hp, ha, ht) = v.single_header_nodes();
             let cells: Vec<_> = (0..4)
                 .map(|slot| {
@@ -688,9 +688,9 @@ fn column_alignment_matches_headers_across_varying_widths_modes_and_dprs() {
             let host = harness
                 .manager
                 .stage()
-                .pane_widget_ref::<TabbedInstrumentHost<MarketTradeWidget>>(&harness.primary_pane)
+                .pane_widget_ref::<MarketTradeWidget>(&harness.primary_pane)
                 .expect("host");
-            host.view().mode_button_node(MarketTradeDisplayMode::Split)
+            host.mode_button_node(MarketTradeDisplayMode::Split)
         };
         click_node_center(&mut harness, split_btn);
         harness.pump_until_idle(30);
@@ -699,9 +699,9 @@ fn column_alignment_matches_headers_across_varying_widths_modes_and_dprs() {
             let host = harness
                 .manager
                 .stage()
-                .pane_widget_ref::<TabbedInstrumentHost<MarketTradeWidget>>(&harness.primary_pane)
+                .pane_widget_ref::<MarketTradeWidget>(&harness.primary_pane)
                 .expect("host");
-            let v = host.view();
+            let v = host;
             assert!(v.split_show_time());
             (
                 v.split_header_nodes(true),
@@ -803,9 +803,8 @@ fn history_fetch_live_ws_merge_dedup_newest_first_cap_and_wheel_scroll() {
     });
 
     let hub_setup = Arc::clone(&hub);
-    let mut harness = WidgetTestHarness::for_tabbed_widget::<MarketTradeWidget>(
-        vec![tab_spec(Some(btc_sel))],
-        0,
+    let mut harness = WidgetTestHarness::for_widget::<MarketTradeWidget>(
+        InstrumentTabsConfig::from_tabs(vec![tab_entry(Some(btc_sel))], 0),
         move |_rt, services, host| {
             register_hub(services, &hub_setup);
             host.set_instrument_formatter(format_test_instrument);
@@ -936,9 +935,9 @@ fn display_modes_split_responsive_time_and_side_filters() {
         let host = narrow
             .manager
             .stage()
-            .pane_widget_ref::<TabbedInstrumentHost<MarketTradeWidget>>(&narrow.primary_pane)
+            .pane_widget_ref::<MarketTradeWidget>(&narrow.primary_pane)
             .expect("host");
-        assert!(!host.view().split_show_time());
+        assert!(!host.split_show_time());
     }
     assert_contains_text(narrow.window(), "68105.33");
     assert_contains_text(narrow.window(), "68099.22");
@@ -964,16 +963,14 @@ fn display_modes_split_responsive_time_and_side_filters() {
         let host = wide
             .manager
             .stage()
-            .pane_widget_ref::<TabbedInstrumentHost<MarketTradeWidget>>(&wide.primary_pane)
+            .pane_widget_ref::<MarketTradeWidget>(&wide.primary_pane)
             .expect("host");
-        assert!(host.view().split_show_time());
+        assert!(host.split_show_time());
         let buy_p = host
-            .view()
             .lane_row_cells(StreamLane::SplitBuy, 0)
             .expect("buy slot 0")
             .0;
         let sell_p = host
-            .view()
             .lane_row_cells(StreamLane::SplitSell, 0)
             .expect("sell slot 0")
             .0;
@@ -993,9 +990,9 @@ fn display_modes_split_responsive_time_and_side_filters() {
         let host = wide
             .manager
             .stage()
-            .pane_widget_ref::<TabbedInstrumentHost<MarketTradeWidget>>(&wide.primary_pane)
+            .pane_widget_ref::<MarketTradeWidget>(&wide.primary_pane)
             .expect("host");
-        host.view()
+        host
             .mode_button_node(MarketTradeDisplayMode::BuysOnly)
     };
     click_node_center(&mut wide, buys_btn);
@@ -1008,9 +1005,9 @@ fn display_modes_split_responsive_time_and_side_filters() {
         let host = wide
             .manager
             .stage()
-            .pane_widget_ref::<TabbedInstrumentHost<MarketTradeWidget>>(&wide.primary_pane)
+            .pane_widget_ref::<MarketTradeWidget>(&wide.primary_pane)
             .expect("host");
-        host.view()
+        host
             .mode_button_node(MarketTradeDisplayMode::SellsOnly)
     };
     click_node_center(&mut wide, sells_btn);
@@ -1070,9 +1067,9 @@ fn aggregation_toggle_lossless_and_aggregate_before_filter() {
         let host = harness
             .manager
             .stage()
-            .pane_widget_ref::<TabbedInstrumentHost<MarketTradeWidget>>(&harness.primary_pane)
+            .pane_widget_ref::<MarketTradeWidget>(&harness.primary_pane)
             .expect("host");
-        host.view().agg_button_node()
+        host.agg_button_node()
     };
     click_node_center(&mut harness, agg_btn);
     harness.pump_until(Duration::from_secs(3), |h| {
@@ -1136,10 +1133,10 @@ fn whale_detection_flash_shift_transfer_motion_only_and_anti_strobe() {
         let host = harness
             .manager
             .stage()
-            .pane_widget_ref::<TabbedInstrumentHost<MarketTradeWidget>>(&harness.primary_pane)
+            .pane_widget_ref::<MarketTradeWidget>(&harness.primary_pane)
             .expect("host");
         assert_eq!(
-            host.view().flash_triggers_total(),
+            host.flash_triggers_total(),
             0,
             "initial history load must never flash"
         );
@@ -1178,9 +1175,9 @@ fn whale_detection_flash_shift_transfer_motion_only_and_anti_strobe() {
         let host = harness
             .manager
             .stage()
-            .pane_widget_ref::<TabbedInstrumentHost<MarketTradeWidget>>(&harness.primary_pane)
+            .pane_widget_ref::<MarketTradeWidget>(&harness.primary_pane)
             .expect("host");
-        let v = host.view();
+        let v = host;
         (
             v.flash_triggers_total(),
             v.lane_flash_node(StreamLane::Primary, 0).expect("f0"),
@@ -1240,9 +1237,9 @@ fn whale_detection_flash_shift_transfer_motion_only_and_anti_strobe() {
         let host = harness
             .manager
             .stage()
-            .pane_widget_ref::<TabbedInstrumentHost<MarketTradeWidget>>(&harness.primary_pane)
+            .pane_widget_ref::<MarketTradeWidget>(&harness.primary_pane)
             .expect("host");
-        host.view()
+        host
             .lane_flash_node(StreamLane::Primary, 2)
             .expect("f2")
     };
@@ -1344,9 +1341,9 @@ fn scroll_pause_anchoring_jump_pill_single_and_independent_split() {
         let host = harness
             .manager
             .stage()
-            .pane_widget_ref::<TabbedInstrumentHost<MarketTradeWidget>>(&harness.primary_pane)
+            .pane_widget_ref::<MarketTradeWidget>(&harness.primary_pane)
             .expect("host");
-        harness.rect_of(host.view().lane_slot_node(StreamLane::Primary))
+        harness.rect_of(host.lane_slot_node(StreamLane::Primary))
     };
     harness.wheel_px(
         slot_rect.origin.x.value() + slot_rect.size.width.value() * 0.5,
@@ -1361,9 +1358,9 @@ fn scroll_pause_anchoring_jump_pill_single_and_independent_split() {
         let host = harness
             .manager
             .stage()
-            .pane_widget_ref::<TabbedInstrumentHost<MarketTradeWidget>>(&harness.primary_pane)
+            .pane_widget_ref::<MarketTradeWidget>(&harness.primary_pane)
             .expect("host");
-        let v = host.view();
+        let v = host;
         assert!(v.scroll_state(StreamLane::Primary).is_paused());
         let p_node = v.lane_row_cells(StreamLane::Primary, 0).expect("slot 0").0;
         (
@@ -1398,9 +1395,9 @@ fn scroll_pause_anchoring_jump_pill_single_and_independent_split() {
         let host = harness
             .manager
             .stage()
-            .pane_widget_ref::<TabbedInstrumentHost<MarketTradeWidget>>(&harness.primary_pane)
+            .pane_widget_ref::<MarketTradeWidget>(&harness.primary_pane)
             .expect("host");
-        let v = host.view();
+        let v = host;
         let p_node = v.lane_row_cells(StreamLane::Primary, 0).expect("slot 0").0;
         let current_top = harness
             .window()
@@ -1430,18 +1427,18 @@ fn scroll_pause_anchoring_jump_pill_single_and_independent_split() {
         let host = harness
             .manager
             .stage()
-            .pane_widget_ref::<TabbedInstrumentHost<MarketTradeWidget>>(&harness.primary_pane)
+            .pane_widget_ref::<MarketTradeWidget>(&harness.primary_pane)
             .expect("host");
-        assert!(!host.view().scroll_state(StreamLane::Primary).is_paused());
+        assert!(!host.scroll_state(StreamLane::Primary).is_paused());
     }
 
     let split_btn = {
         let host = harness
             .manager
             .stage()
-            .pane_widget_ref::<TabbedInstrumentHost<MarketTradeWidget>>(&harness.primary_pane)
+            .pane_widget_ref::<MarketTradeWidget>(&harness.primary_pane)
             .expect("host");
-        host.view().mode_button_node(MarketTradeDisplayMode::Split)
+        host.mode_button_node(MarketTradeDisplayMode::Split)
     };
     click_node_center(&mut harness, split_btn);
     harness.pump_until_idle(30);
@@ -1450,9 +1447,9 @@ fn scroll_pause_anchoring_jump_pill_single_and_independent_split() {
         let host = harness
             .manager
             .stage()
-            .pane_widget_ref::<TabbedInstrumentHost<MarketTradeWidget>>(&harness.primary_pane)
+            .pane_widget_ref::<MarketTradeWidget>(&harness.primary_pane)
             .expect("host");
-        harness.rect_of(host.view().lane_slot_node(StreamLane::SplitBuy))
+        harness.rect_of(host.lane_slot_node(StreamLane::SplitBuy))
     };
     harness.wheel_px(
         buy_slot_rect.origin.x.value() + buy_slot_rect.size.width.value() * 0.5,
@@ -1467,11 +1464,11 @@ fn scroll_pause_anchoring_jump_pill_single_and_independent_split() {
         let host = harness
             .manager
             .stage()
-            .pane_widget_ref::<TabbedInstrumentHost<MarketTradeWidget>>(&harness.primary_pane)
+            .pane_widget_ref::<MarketTradeWidget>(&harness.primary_pane)
             .expect("host");
-        assert!(host.view().scroll_state(StreamLane::SplitBuy).is_paused());
-        assert!(!host.view().scroll_state(StreamLane::SplitSell).is_paused());
-        host.view().flash_triggers_for(StreamLane::SplitBuy)
+        assert!(host.scroll_state(StreamLane::SplitBuy).is_paused());
+        assert!(!host.scroll_state(StreamLane::SplitSell).is_paused());
+        host.flash_triggers_for(StreamLane::SplitBuy)
     };
 
     {
@@ -1499,9 +1496,9 @@ fn scroll_pause_anchoring_jump_pill_single_and_independent_split() {
         let host = harness
             .manager
             .stage()
-            .pane_widget_ref::<TabbedInstrumentHost<MarketTradeWidget>>(&harness.primary_pane)
+            .pane_widget_ref::<MarketTradeWidget>(&harness.primary_pane)
             .expect("host");
-        let v = host.view();
+        let v = host;
         assert_eq!(v.scroll_state(StreamLane::SplitBuy).missed_live_count, 1);
         assert_eq!(
             v.flash_triggers_for(StreamLane::SplitBuy),
@@ -1568,9 +1565,9 @@ fn hover_detail_card_displays_exact_trade_fields_whale_and_fills() {
         let host = harness
             .manager
             .stage()
-            .pane_widget_ref::<TabbedInstrumentHost<MarketTradeWidget>>(&harness.primary_pane)
+            .pane_widget_ref::<MarketTradeWidget>(&harness.primary_pane)
             .expect("host");
-        let v = host.view();
+        let v = host;
         let row0 = v.lane_row_node(StreamLane::SplitBuy, 0).expect("buy row 0");
         (harness.rect_of(row0), v.hover_card_node())
     };
@@ -1631,9 +1628,8 @@ fn buy_sell_coloring_market_scheme_pressure_timezone_and_locale_switching() {
     });
 
     let hub_setup = Arc::clone(&hub);
-    let mut harness = WidgetTestHarness::for_tabbed_widget::<MarketTradeWidget>(
-        vec![tab_spec(Some(btc_sel))],
-        0,
+    let mut harness = WidgetTestHarness::for_widget::<MarketTradeWidget>(
+        InstrumentTabsConfig::from_tabs(vec![tab_entry(Some(btc_sel))], 0),
         move |_rt, services, host| {
             register_hub(services, &hub_setup);
             host.set_instrument_formatter(format_test_instrument);
@@ -1803,13 +1799,16 @@ fn multi_tab_switching_warm_cache_restore_and_follow_group_sync() {
 
     let mut registry = WidgetRegistry::new();
     registry
-        .register_tabbed::<MarketTradeWidget>()
+        .register_widget::<MarketTradeWidget>()
         .expect("register widget");
 
-    let tab_btc = tab_spec(Some(btc_sel.clone()));
+    let tab_btc = tab_entry(Some(btc_sel.clone()));
     let tab_btc_id = tab_btc.id.clone();
-    let tab_eth = tab_spec(Some(eth_sel.clone()));
+    let tab_eth = tab_entry(Some(eth_sel.clone()));
     let tab_eth_id = tab_eth.id.clone();
+
+    let cfg_a = InstrumentTabsConfig::from_tabs(vec![tab_btc, tab_eth], 0);
+    let cfg_b = InstrumentTabsConfig::from_tabs(vec![tab_entry(Some(btc_sel))], 0);
 
     let pane_a = PaneId::generate();
     let pane_b = PaneId::generate();
@@ -1826,10 +1825,9 @@ fn multi_tab_switching_warm_cache_restore_and_follow_group_sync() {
                 head: Box::new(WorkspaceLayout::Pane {
                     pane: PaneSpec {
                         id: pane_a.clone(),
-                        content: PaneContentSpec::TabbedWidget {
+                        content: PaneContentSpec::Widget {
                             widget_id: SmolStr::new_static("kytrix.market_trade"),
-                            tabs: vec![tab_btc, tab_eth],
-                            active_tab: 0,
+                            config: Some(VersionedWidgetConfig::encode(&cfg_a).expect("cfg_a")),
                         },
                         follow_group: Some(FollowGroup::GROUP_1),
                     },
@@ -1837,10 +1835,9 @@ fn multi_tab_switching_warm_cache_restore_and_follow_group_sync() {
                 tail: Box::new(WorkspaceLayout::Pane {
                     pane: PaneSpec {
                         id: pane_b.clone(),
-                        content: PaneContentSpec::TabbedWidget {
+                        content: PaneContentSpec::Widget {
                             widget_id: SmolStr::new_static("kytrix.market_trade"),
-                            tabs: vec![tab_spec(Some(btc_sel))],
-                            active_tab: 0,
+                            config: Some(VersionedWidgetConfig::encode(&cfg_b).expect("cfg_b")),
                         },
                         follow_group: Some(FollowGroup::GROUP_1),
                     },
@@ -1875,28 +1872,35 @@ fn multi_tab_switching_warm_cache_restore_and_follow_group_sync() {
             .headless
             .window_and_reactive_mut(harness.win)
             .expect("window");
-        assert!(harness.manager.stage_mut().activate_tab(
-            &pane_a,
-            &tab_eth_id,
-            window,
-            reactive,
-            &harness.host,
-        ));
+        assert_eq!(
+            harness.manager.stage_mut().with_pane_widget(
+                &pane_a,
+                window,
+                reactive,
+                &harness.host,
+                |any, ctx| {
+                    any.downcast_mut::<MarketTradeWidget>()
+                        .expect("mt")
+                        .activate_tab_by_id(&tab_eth_id, ctx)
+                },
+            ),
+            Some(true)
+        );
     }
     harness.pump_until(Duration::from_secs(3), |h| {
         h.visible_texts().iter().any(|t| t.contains("3420.50"))
     });
     assert_contains_text(harness.window(), "Amount (ETH)");
 
-    let pane_b_tabs = harness
-        .manager
-        .stage()
-        .pane_tab_headers(&pane_b, &harness.host)
-        .expect("pane b tabs");
-    assert!(
-        pane_b_tabs
-            .iter()
-            .any(|t| t.active && t.selection == Some(eth_sel.clone()))
+    assert_eq!(
+        harness
+            .manager
+            .stage()
+            .pane_widget_ref::<MarketTradeWidget>(&pane_b)
+            .expect("pane b")
+            .tabs()
+            .active_selection(),
+        Some(eth_sel.clone())
     );
 
     stall_btc_refresh.store(true, Ordering::Release);
@@ -1905,13 +1909,20 @@ fn multi_tab_switching_warm_cache_restore_and_follow_group_sync() {
             .headless
             .window_and_reactive_mut(harness.win)
             .expect("window");
-        assert!(harness.manager.stage_mut().activate_tab(
-            &pane_a,
-            &tab_btc_id,
-            window,
-            reactive,
-            &harness.host,
-        ));
+        assert_eq!(
+            harness.manager.stage_mut().with_pane_widget(
+                &pane_a,
+                window,
+                reactive,
+                &harness.host,
+                |any, ctx| {
+                    any.downcast_mut::<MarketTradeWidget>()
+                        .expect("mt")
+                        .activate_tab_by_id(&tab_btc_id, ctx)
+                },
+            ),
+            Some(true)
+        );
     }
     harness
         .headless
@@ -1980,8 +1991,10 @@ fn multi_tab_switching_warm_cache_restore_and_follow_group_sync() {
     let tabs_before = harness
         .manager
         .stage()
-        .pane_tab_headers(&pane_a, &harness.host)
-        .expect("tabs before");
+        .pane_widget_ref::<MarketTradeWidget>(&pane_a)
+        .expect("pane a")
+        .tabs()
+        .config();
     {
         let (window, reactive) = harness
             .headless
@@ -2001,8 +2014,10 @@ fn multi_tab_switching_warm_cache_restore_and_follow_group_sync() {
     let tabs_after = harness
         .manager
         .stage()
-        .pane_tab_headers(&pane_a, &harness.host)
-        .expect("tabs after");
+        .pane_widget_ref::<MarketTradeWidget>(&pane_a)
+        .expect("pane a")
+        .tabs()
+        .config();
     assert_eq!(tabs_before, tabs_after);
 
     let settled = harness.pump_until_idle(60);
@@ -2018,9 +2033,8 @@ fn empty_unloaded_no_selection_gap_resync_and_error_retry_recovery() {
     let unloaded_hub = Arc::new(MockTradeHub::new());
     let unloaded_hub_setup = Arc::clone(&unloaded_hub);
 
-    let mut unloaded_harness = WidgetTestHarness::for_tabbed_widget::<MarketTradeWidget>(
-        vec![tab_spec(None)],
-        0,
+    let mut unloaded_harness = WidgetTestHarness::for_widget::<MarketTradeWidget>(
+        InstrumentTabsConfig::from_tabs(vec![tab_entry(None)], 0),
         move |_rt, services, host| {
             register_hub(services, &unloaded_hub_setup);
             host.set_instrument_formatter(format_test_instrument);
@@ -2081,9 +2095,8 @@ fn empty_unloaded_no_selection_gap_resync_and_error_retry_recovery() {
     );
 
     let retry_hub_setup = Arc::clone(&retry_hub);
-    let mut harness = WidgetTestHarness::for_tabbed_widget::<MarketTradeWidget>(
-        vec![tab_spec(Some(btc_sel))],
-        0,
+    let mut harness = WidgetTestHarness::for_widget::<MarketTradeWidget>(
+        InstrumentTabsConfig::from_tabs(vec![tab_entry(Some(btc_sel))], 0),
         move |_rt, services, host| {
             register_hub(services, &retry_hub_setup);
             host.set_instrument_formatter(format_test_instrument);

@@ -19,7 +19,7 @@ use ui::{
 use widget::prelude::*;
 
 fn test_translate() -> Translate {
-    let yaml = "widget:\n  empty:\n    title: Empty\n    hint: Pick\n  tab:\n    new: New\n  mock:\n    candle: Candlestick\n    book: OrderBook\n    perp: PerpStats\n    watch: WatchList\n    news: News\nwindow:\n  pane:\n    select_widget: Select\n    select_instrument: Select instrument\n";
+    let yaml = "widget:\n  empty:\n    title: Empty\n    hint: Pick\n  tab:\n    new: New\n  mock:\n    candle: Candlestick\n    book: OrderBook\n    perp: PerpStats\n    watch: WatchList\n    news: News\nwindow:\n  pane:\n    select_widget: Select\n    select_instrument: Select instrument\n    add_tab: Add instrument tab\n    pin_tab: Pin tab\n    close_tab: Close tab\n    close_other_tabs: Close other tabs\n";
     let i18n = I18n::from_yaml(yaml, yaml).expect("i18n");
     Translate::new(Arc::new(i18n), Locale::En)
 }
@@ -43,32 +43,14 @@ impl WidgetConfig for TabCfg {
     const SCHEMA_VERSION: WidgetConfigSchemaVersion = WidgetConfigSchemaVersion::V1;
 }
 
-struct MockCandle {
+struct MockCandleBody {
     streaming: bool,
     counter: Option<Arc<ActiveStreamCounter>>,
 }
 
-impl InstrumentTabWidget for MockCandle {
+impl InstrumentTabBehavior for MockCandleBody {
     type TabConfig = TabCfg;
     type TabWarm = u64;
-
-    const DESCRIPTOR: WidgetDescriptor = WidgetDescriptor::new(
-        WidgetId::new_static("test.candle"),
-        "widget.mock.candle",
-        WidgetCategory::Market,
-        IconName::Terminal,
-        WidgetConfigSchemaVersion::V1,
-    )
-    .with_instrument_role(InstrumentRole::TabbedFollow(InstrumentCapabilitySpec::new(
-        CapabilityId::Candlesticks,
-    )));
-
-    fn mount_view(_body_slot: NodeId, _toolbar_slot: NodeId, ctx: &mut WidgetContext<'_>) -> Self {
-        Self {
-            streaming: false,
-            counter: ctx.host.service::<ActiveStreamCounter>(),
-        }
-    }
 
     fn sanitize_tab_config(
         &self,
@@ -81,7 +63,7 @@ impl InstrumentTabWidget for MockCandle {
 
     fn activate_tab(
         &mut self,
-        tab: &mut TabSlot<Self::TabConfig, Self::TabWarm>,
+        tab: &mut InstrumentTabSlot<Self::TabConfig, Self::TabWarm>,
         _ctx: &mut WidgetContext<'_>,
     ) {
         if tab.selection.is_some() && !self.streaming {
@@ -94,7 +76,7 @@ impl InstrumentTabWidget for MockCandle {
 
     fn deactivate_tab(
         &mut self,
-        _tab: &mut TabSlot<Self::TabConfig, Self::TabWarm>,
+        _tab: &mut InstrumentTabSlot<Self::TabConfig, Self::TabWarm>,
         _ctx: &mut WidgetContext<'_>,
     ) {
         if self.streaming {
@@ -106,11 +88,207 @@ impl InstrumentTabWidget for MockCandle {
     }
 }
 
-struct MockPerpOnly;
+struct MockCandle {
+    tabs: InstrumentTabs<TabCfg, u64>,
+    body: MockCandleBody,
+}
 
-impl InstrumentTabWidget for MockPerpOnly {
+impl MockCandle {
+    const CAPABILITY: InstrumentCapabilitySpec =
+        InstrumentCapabilitySpec::new(CapabilityId::Candlesticks);
+
+    fn tabs(&self) -> &InstrumentTabs<TabCfg, u64> {
+        &self.tabs
+    }
+
+    fn tab_strip(&self) -> &PaneTabStrip {
+        self.tabs.strip()
+    }
+
+    fn tab_labels(&self, host: &WidgetHost) -> Vec<SmolStr> {
+        self.tabs.tab_labels(&self.body, host)
+    }
+
+    fn activate_tab_by_id(&mut self, tab_id: &TabId, ctx: &mut WidgetContext<'_>) -> bool {
+        self.tabs.activate_tab_by_id(tab_id, &mut self.body, ctx)
+    }
+
+    fn add_tab(
+        &mut self,
+        selection: Option<InstrumentSelection>,
+        pinned: bool,
+        ctx: &mut WidgetContext<'_>,
+    ) -> TabId {
+        self.tabs
+            .add_tab(selection, pinned, true, &mut self.body, ctx)
+    }
+
+    fn pin_tab(&mut self, tab_id: &TabId, ctx: &mut WidgetContext<'_>) -> bool {
+        self.tabs.pin_tab(tab_id, &mut self.body, ctx)
+    }
+
+    fn replace_tab_selection(
+        &mut self,
+        tab_id: &TabId,
+        selection: InstrumentSelection,
+        ctx: &mut WidgetContext<'_>,
+    ) -> bool {
+        self.tabs
+            .replace_tab_selection(tab_id, selection, true, &mut self.body, ctx)
+    }
+}
+
+impl Widget for MockCandle {
+    type Config = InstrumentTabsConfig<TabCfg>;
+    type Warm = InstrumentTabsWarm<u64>;
+
+    const DESCRIPTOR: WidgetDescriptor = WidgetDescriptor::new(
+        WidgetId::new_static("test.candle"),
+        "widget.mock.candle",
+        WidgetCategory::Market,
+        IconName::Terminal,
+        WidgetConfigSchemaVersion::V1,
+    )
+    .with_instrument_role(InstrumentRole::Follow(Self::CAPABILITY));
+
+    fn mount(init: WidgetInit<Self::Config, Self::Warm>, ctx: &mut WidgetContext<'_>) -> Self {
+        let mut body = MockCandleBody {
+            streaming: false,
+            counter: ctx.host.service::<ActiveStreamCounter>(),
+        };
+        let tabs = InstrumentTabs::mount(
+            init.header_slot,
+            init.config,
+            init.warm,
+            InstrumentTabsOptions {
+                widget_id: Self::DESCRIPTOR.id.clone(),
+                capability: Self::CAPABILITY,
+                allow_duplicate_instruments: true,
+            },
+            &mut body,
+            ctx,
+        );
+        Self { tabs, body }
+    }
+
+    fn poll_async(&mut self, ctx: &mut WidgetContext<'_>) {
+        self.tabs.poll_async(&mut self.body, ctx);
+    }
+
+    fn on_theme_or_locale(&mut self, ctx: &mut WidgetContext<'_>) {
+        self.tabs.on_theme_or_locale(&mut self.body, ctx);
+    }
+
+    fn active_selection(&self) -> Option<InstrumentSelection> {
+        self.tabs.active_selection()
+    }
+
+    fn on_follow_instrument(
+        &mut self,
+        selection: &InstrumentSelection,
+        ctx: &mut WidgetContext<'_>,
+    ) -> FollowOutcome {
+        self.tabs
+            .on_follow_instrument(selection, &mut self.body, ctx)
+    }
+
+    fn peek_detach(&self, token: &str) -> Option<DetachProbe> {
+        self.tabs.peek_detach(token)
+    }
+
+    fn can_accept_merge(&self, probe: &DetachProbe, ctx: &WidgetContext<'_>) -> bool {
+        self.tabs.can_accept_merge(probe, &self.body, ctx)
+    }
+
+    fn detach_item(
+        &mut self,
+        token: &str,
+        mode: DetachMode,
+        ctx: &mut WidgetContext<'_>,
+    ) -> Option<DetachedItem> {
+        self.tabs.detach_item(token, mode, &mut self.body, ctx)
+    }
+
+    fn accept_merge(
+        &mut self,
+        payload: Box<dyn std::any::Any>,
+        drop_pos: ui::math::LogicalPoint,
+        ctx: &mut WidgetContext<'_>,
+    ) -> bool {
+        self.tabs.accept_merge(payload, drop_pos, &mut self.body, ctx)
+    }
+
+    fn config(&self) -> Self::Config {
+        self.tabs.config()
+    }
+
+    fn dehydrate(&mut self, ctx: &mut WidgetContext<'_>) -> Option<Self::Warm> {
+        self.tabs.dehydrate(&mut self.body, ctx)
+    }
+
+    fn unmount(&mut self, ctx: &mut WidgetContext<'_>) {
+        self.tabs.unmount(&mut self.body, ctx);
+    }
+}
+
+struct MockPerpOnlyBody;
+
+impl InstrumentTabBehavior for MockPerpOnlyBody {
     type TabConfig = TabCfg;
     type TabWarm = ();
+
+    fn accepts_instrument(
+        &self,
+        selection: &InstrumentSelection,
+        _capability: InstrumentCapabilitySpec,
+        _ctx: &WidgetContext<'_>,
+    ) -> bool {
+        selection.listing.route.scope.as_str().contains("perp")
+    }
+
+    fn activate_tab(
+        &mut self,
+        _tab: &mut InstrumentTabSlot<Self::TabConfig, Self::TabWarm>,
+        _ctx: &mut WidgetContext<'_>,
+    ) {
+    }
+
+    fn deactivate_tab(
+        &mut self,
+        _tab: &mut InstrumentTabSlot<Self::TabConfig, Self::TabWarm>,
+        _ctx: &mut WidgetContext<'_>,
+    ) {
+    }
+}
+
+struct MockPerpOnly {
+    tabs: InstrumentTabs<TabCfg, ()>,
+    body: MockPerpOnlyBody,
+}
+
+impl MockPerpOnly {
+    const CAPABILITY: InstrumentCapabilitySpec =
+        InstrumentCapabilitySpec::new(CapabilityId::OpenInterest)
+            .with_kind_filter(InstrumentKindFilter::PerpetualOnly);
+
+    fn tabs(&self) -> &InstrumentTabs<TabCfg, ()> {
+        &self.tabs
+    }
+
+    fn replace_tab_selection(
+        &mut self,
+        tab_id: &TabId,
+        selection: InstrumentSelection,
+        ctx: &mut WidgetContext<'_>,
+    ) -> bool {
+        self.tabs
+            .replace_tab_selection(tab_id, selection, true, &mut self.body, ctx)
+    }
+}
+
+impl Widget for MockPerpOnly {
+    type Config = InstrumentTabsConfig<TabCfg>;
+    type Warm = InstrumentTabsWarm<()>;
 
     const DESCRIPTOR: WidgetDescriptor = WidgetDescriptor::new(
         WidgetId::new_static("test.perp_only"),
@@ -119,35 +297,56 @@ impl InstrumentTabWidget for MockPerpOnly {
         IconName::Sliders,
         WidgetConfigSchemaVersion::V1,
     )
-    .with_instrument_role(InstrumentRole::TabbedFollow(
-        InstrumentCapabilitySpec::new(CapabilityId::OpenInterest)
-            .with_kind_filter(InstrumentKindFilter::PerpetualOnly),
-    ));
+    .with_instrument_role(InstrumentRole::Follow(Self::CAPABILITY));
 
-    fn mount_view(_body_slot: NodeId, _toolbar_slot: NodeId, _ctx: &mut WidgetContext<'_>) -> Self {
-        Self
+    fn mount(init: WidgetInit<Self::Config, Self::Warm>, ctx: &mut WidgetContext<'_>) -> Self {
+        let mut body = MockPerpOnlyBody;
+        let tabs = InstrumentTabs::mount(
+            init.header_slot,
+            init.config,
+            init.warm,
+            InstrumentTabsOptions {
+                widget_id: Self::DESCRIPTOR.id.clone(),
+                capability: Self::CAPABILITY,
+                allow_duplicate_instruments: false,
+            },
+            &mut body,
+            ctx,
+        );
+        Self { tabs, body }
     }
 
-    fn accepts_instrument(
-        &self,
+    fn poll_async(&mut self, ctx: &mut WidgetContext<'_>) {
+        self.tabs.poll_async(&mut self.body, ctx);
+    }
+
+    fn on_theme_or_locale(&mut self, ctx: &mut WidgetContext<'_>) {
+        self.tabs.on_theme_or_locale(&mut self.body, ctx);
+    }
+
+    fn active_selection(&self) -> Option<InstrumentSelection> {
+        self.tabs.active_selection()
+    }
+
+    fn on_follow_instrument(
+        &mut self,
         selection: &InstrumentSelection,
-        _ctx: &WidgetContext<'_>,
-    ) -> bool {
-        selection.listing.route.scope.as_str().contains("perp")
+        ctx: &mut WidgetContext<'_>,
+    ) -> FollowOutcome {
+        self.tabs
+            .on_follow_instrument(selection, &mut self.body, ctx)
     }
 
-    fn activate_tab(
-        &mut self,
-        _tab: &mut TabSlot<Self::TabConfig, Self::TabWarm>,
-        _ctx: &mut WidgetContext<'_>,
-    ) {
+    fn config(&self) -> Self::Config {
+        self.tabs.config()
     }
 
-    fn deactivate_tab(
-        &mut self,
-        _tab: &mut TabSlot<Self::TabConfig, Self::TabWarm>,
-        _ctx: &mut WidgetContext<'_>,
-    ) {
+    fn dehydrate(&mut self, ctx: &mut WidgetContext<'_>) -> Option<Self::Warm> {
+        self.tabs.dehydrate(&mut self.body, ctx)
+    }
+
+    fn unmount(&mut self, ctx: &mut WidgetContext<'_>) {
+        self.tabs.unmount(&mut self.body, ctx);
     }
 }
 
@@ -277,8 +476,8 @@ fn multi_tab_active_only_and_preview_slot_follow_semantics() {
     host.services.insert(Arc::clone(&streams));
 
     let mut registry = WidgetRegistry::new();
-    registry.register_tabbed::<MockCandle>().expect("candle");
-    registry.register_tabbed::<MockPerpOnly>().expect("perp");
+    registry.register_widget::<MockCandle>().expect("candle");
+    registry.register_widget::<MockPerpOnly>().expect("perp");
     registry.register_widget::<MockWatchList>().expect("watch");
     registry.register_widget::<MockNews>().expect("news");
 
@@ -359,51 +558,84 @@ fn multi_tab_active_only_and_preview_slot_follow_semantics() {
     let link = sel("perp", 'f');
     let btc_spot = sel("spot", '9');
 
-    for pid in [&p_candle_a, &p_candle_b, &p_perp] {
-        let initial_tab = manager.stage().pane_tab_headers(pid, &host).expect("tabs")[0]
-            .id
+    for pid in [&p_candle_a, &p_candle_b] {
+        let initial_tab = manager
+            .stage()
+            .pane_widget_ref::<MockCandle>(pid)
+            .expect("candle")
+            .tabs()
+            .tab_ids()[0]
             .clone();
-        assert!(manager.stage_mut().replace_tab_selection(
-            pid,
-            &initial_tab,
-            btc.clone(),
-            window,
-            reactive,
-            &host,
-        ));
+        assert_eq!(
+            manager
+                .stage_mut()
+                .with_pane_widget(pid, window, reactive, &host, |any, ctx| {
+                    any.downcast_mut::<MockCandle>()
+                        .expect("candle")
+                        .replace_tab_selection(&initial_tab, btc.clone(), ctx)
+                }),
+            Some(true)
+        );
+    }
+    {
+        let initial_tab = manager
+            .stage()
+            .pane_widget_ref::<MockPerpOnly>(&p_perp)
+            .expect("perp")
+            .tabs()
+            .tab_ids()[0]
+            .clone();
+        assert_eq!(
+            manager.stage_mut().with_pane_widget(
+                &p_perp,
+                window,
+                reactive,
+                &host,
+                |any, ctx| {
+                    any.downcast_mut::<MockPerpOnly>()
+                        .expect("perp")
+                        .replace_tab_selection(&initial_tab, btc.clone(), ctx)
+                }
+            ),
+            Some(true)
+        );
     }
     let a_eth_tab = manager
         .stage_mut()
-        .add_tab(
-            &p_candle_a,
-            Some(eth.clone()),
-            true,
-            window,
-            reactive,
-            &host,
-        )
+        .with_pane_widget(&p_candle_a, window, reactive, &host, |any, ctx| {
+            any.downcast_mut::<MockCandle>()
+                .expect("candle")
+                .add_tab(Some(eth.clone()), true, ctx)
+        })
         .expect("a eth");
     let b_btc_tab = manager
         .stage()
-        .pane_tab_headers(&p_candle_b, &host)
-        .expect("b tabs")[0]
-        .id
+        .pane_widget_ref::<MockCandle>(&p_candle_b)
+        .expect("b")
+        .tabs()
+        .tab_ids()[0]
         .clone();
     let _b_eth_tab = manager
         .stage_mut()
-        .add_tab(
+        .with_pane_widget(&p_candle_b, window, reactive, &host, |any, ctx| {
+            any.downcast_mut::<MockCandle>()
+                .expect("candle")
+                .add_tab(Some(eth.clone()), true, ctx)
+        })
+        .expect("b eth");
+    assert_eq!(
+        manager.stage_mut().with_pane_widget(
             &p_candle_b,
-            Some(eth.clone()),
-            true,
             window,
             reactive,
             &host,
-        )
-        .expect("b eth");
-    assert!(
-        manager
-            .stage_mut()
-            .activate_tab(&p_candle_b, &b_btc_tab, window, reactive, &host)
+            |any, ctx| {
+                any.downcast_mut::<MockCandle>()
+                    .expect("candle")
+                    .activate_tab_by_id(&b_btc_tab, ctx)
+            }
+        ),
+        Some(true)
     );
     assert_eq!(streams.0.load(Ordering::SeqCst), 2);
 
@@ -419,31 +651,49 @@ fn multi_tab_active_only_and_preview_slot_follow_semantics() {
 
     let a_btc_tab = manager
         .stage()
-        .pane_tab_headers(&p_candle_a, &host)
-        .expect("a tabs")[0]
-        .id
+        .pane_widget_ref::<MockCandle>(&p_candle_a)
+        .expect("a")
+        .tabs()
+        .tab_ids()[0]
         .clone();
-    assert!(
-        manager
-            .stage_mut()
-            .activate_tab(&p_candle_a, &a_btc_tab, window, reactive, &host)
+    assert_eq!(
+        manager.stage_mut().with_pane_widget(
+            &p_candle_a,
+            window,
+            reactive,
+            &host,
+            |any, ctx| {
+                any.downcast_mut::<MockCandle>()
+                    .expect("candle")
+                    .activate_tab_by_id(&a_btc_tab, ctx)
+            }
+        ),
+        Some(true)
     );
-    assert!(
-        manager
-            .stage_mut()
-            .activate_tab(&p_candle_a, &a_eth_tab, window, reactive, &host)
+    assert_eq!(
+        manager.stage_mut().with_pane_widget(
+            &p_candle_a,
+            window,
+            reactive,
+            &host,
+            |any, ctx| {
+                any.downcast_mut::<MockCandle>()
+                    .expect("candle")
+                    .activate_tab_by_id(&a_eth_tab, ctx)
+            }
+        ),
+        Some(true)
     );
 
-    let b_tabs = manager
-        .stage()
-        .pane_tab_headers(&p_candle_b, &host)
-        .expect("b tabs");
-    assert_eq!(b_tabs.len(), 2);
-    assert!(
-        b_tabs
-            .iter()
-            .any(|t| t.active && t.selection == Some(eth.clone()))
-    );
+    {
+        let b_tabs = manager
+            .stage()
+            .pane_widget_ref::<MockCandle>(&p_candle_b)
+            .expect("b")
+            .tabs();
+        assert_eq!(b_tabs.tab_count(), 2);
+        assert_eq!(b_tabs.active_selection(), Some(eth.clone()));
+    }
     assert_eq!(streams.0.load(Ordering::SeqCst), 2);
 
     let wl = manager
@@ -455,26 +705,23 @@ fn multi_tab_active_only_and_preview_slot_follow_semantics() {
 
     let _a_sol_tab = manager
         .stage_mut()
-        .add_tab(
-            &p_candle_a,
-            Some(sol.clone()),
-            true,
-            window,
-            reactive,
-            &host,
-        )
+        .with_pane_widget(&p_candle_a, window, reactive, &host, |any, ctx| {
+            any.downcast_mut::<MockCandle>()
+                .expect("candle")
+                .add_tab(Some(sol.clone()), true, ctx)
+        })
         .expect("a sol");
-    let b_tabs_after_sol = manager
-        .stage()
-        .pane_tab_headers(&p_candle_b, &host)
-        .expect("b tabs");
-    assert_eq!(b_tabs_after_sol.len(), 3);
-    let preview = b_tabs_after_sol
-        .iter()
-        .find(|t| t.active)
-        .expect("active preview");
-    assert_eq!(preview.selection, Some(sol.clone()));
-    assert!(!preview.pinned);
+    {
+        let b_tabs = manager
+            .stage()
+            .pane_widget_ref::<MockCandle>(&p_candle_b)
+            .expect("b")
+            .tabs();
+        assert_eq!(b_tabs.tab_count(), 3);
+        let preview = b_tabs.active_tab().expect("active preview");
+        assert_eq!(preview.selection, Some(sol.clone()));
+        assert!(!preview.pinned);
+    }
 
     for next_sym in [&avax, &doge] {
         manager
@@ -483,49 +730,62 @@ fn multi_tab_active_only_and_preview_slot_follow_semantics() {
                 ctx.publish_follow(next_sym.clone());
             });
     }
-    let b_tabs_after_browse = manager
-        .stage()
-        .pane_tab_headers(&p_candle_b, &host)
-        .expect("b tabs");
-    assert_eq!(b_tabs_after_browse.len(), 3);
-    let doge_tab = b_tabs_after_browse
-        .iter()
-        .find(|t| t.active)
-        .expect("doge tab");
-    assert_eq!(doge_tab.selection, Some(doge.clone()));
-    assert!(!doge_tab.pinned);
+    let doge_tab_id = {
+        let b_tabs = manager
+            .stage()
+            .pane_widget_ref::<MockCandle>(&p_candle_b)
+            .expect("b")
+            .tabs();
+        assert_eq!(b_tabs.tab_count(), 3);
+        let doge_tab = b_tabs.active_tab().expect("doge tab");
+        assert_eq!(doge_tab.selection, Some(doge.clone()));
+        assert!(!doge_tab.pinned);
+        doge_tab.id.clone()
+    };
 
-    let doge_tab_id = doge_tab.id.clone();
-    assert!(
-        manager
-            .stage_mut()
-            .pin_tab(&p_candle_b, &doge_tab_id, window, reactive, &host)
+    assert_eq!(
+        manager.stage_mut().with_pane_widget(
+            &p_candle_b,
+            window,
+            reactive,
+            &host,
+            |any, ctx| {
+                any.downcast_mut::<MockCandle>()
+                    .expect("candle")
+                    .pin_tab(&doge_tab_id, ctx)
+            }
+        ),
+        Some(true)
     );
     manager
         .stage_mut()
         .with_pane_widget(&p_watch, window, reactive, &host, |_w, ctx| {
             ctx.publish_follow(link.clone());
         });
-    let b_tabs_after_pin = manager
-        .stage()
-        .pane_tab_headers(&p_candle_b, &host)
-        .expect("b tabs");
-    assert_eq!(b_tabs_after_pin.len(), 4);
-    assert!(
-        b_tabs_after_pin
-            .iter()
-            .any(|t| t.selection == Some(doge.clone()) && t.pinned)
-    );
-    assert!(
-        b_tabs_after_pin
-            .iter()
-            .any(|t| t.selection == Some(link.clone()) && !t.pinned && t.active)
-    );
+    {
+        let b_tabs = manager
+            .stage()
+            .pane_widget_ref::<MockCandle>(&p_candle_b)
+            .expect("b")
+            .tabs();
+        assert_eq!(b_tabs.tab_count(), 4);
+        assert!(
+            b_tabs
+                .tabs()
+                .iter()
+                .any(|t| t.selection == Some(doge.clone()) && t.pinned)
+        );
+        let active = b_tabs.active_tab().expect("active link");
+        assert_eq!(active.selection, Some(link.clone()));
+        assert!(!active.pinned);
+    }
 
     let perp_before_spot = manager
         .stage()
-        .pane_tab_headers(&p_perp, &host)
-        .expect("perp tabs");
+        .pane_widget_ref::<MockPerpOnly>(&p_perp)
+        .expect("perp")
+        .tabs()
+        .config();
     manager
         .stage_mut()
         .with_pane_widget(&p_watch, window, reactive, &host, |_w, ctx| {
@@ -533,21 +793,31 @@ fn multi_tab_active_only_and_preview_slot_follow_semantics() {
         });
     let perp_after_spot = manager
         .stage()
-        .pane_tab_headers(&p_perp, &host)
-        .expect("perp tabs");
+        .pane_widget_ref::<MockPerpOnly>(&p_perp)
+        .expect("perp")
+        .tabs()
+        .config();
     assert_eq!(perp_before_spot, perp_after_spot);
 
     let b_before_blank = manager
         .stage()
-        .pane_tab_headers(&p_candle_b, &host)
-        .expect("b tabs");
+        .pane_widget_ref::<MockCandle>(&p_candle_b)
+        .expect("b")
+        .tabs()
+        .config();
     let _blank = manager
         .stage_mut()
-        .add_tab(&p_candle_a, None, true, window, reactive, &host);
+        .with_pane_widget(&p_candle_a, window, reactive, &host, |any, ctx| {
+            any.downcast_mut::<MockCandle>()
+                .expect("candle")
+                .add_tab(None, true, ctx)
+        });
     let b_after_blank = manager
         .stage()
-        .pane_tab_headers(&p_candle_b, &host)
-        .expect("b tabs");
+        .pane_widget_ref::<MockCandle>(&p_candle_b)
+        .expect("b")
+        .tabs()
+        .config();
     assert_eq!(b_before_blank, b_after_blank);
 
     let wl_final = manager
@@ -580,7 +850,7 @@ fn follow_groups_are_strictly_scoped_to_their_own_workspace() {
         test_translate(),
     );
     let mut registry = WidgetRegistry::new();
-    registry.register_tabbed::<MockCandle>().expect("candle");
+    registry.register_widget::<MockCandle>().expect("candle");
 
     let canvas = {
         let th = host.current_theme(headless.reactive());
@@ -601,19 +871,25 @@ fn follow_groups_are_strictly_scoped_to_their_own_workspace() {
     let p1 = manager.stage().pane_ids()[0].clone();
     let cid = WidgetId::new_static("test.candle");
     assert!(manager.set_pane_widget(&p1, &cid, window, reactive, &registry, &host));
-    let t1 = manager.stage().pane_tab_headers(&p1, &host).expect("t1")[0]
-        .id
+    let t1 = manager
+        .stage()
+        .pane_widget_ref::<MockCandle>(&p1)
+        .expect("w")
+        .tabs()
+        .tab_ids()[0]
         .clone();
     let btc = sel("perp", 'a');
     let sol = sel("perp", 'c');
-    assert!(manager.stage_mut().replace_tab_selection(
-        &p1,
-        &t1,
-        btc.clone(),
-        window,
-        reactive,
-        &host
-    ));
+    assert_eq!(
+        manager
+            .stage_mut()
+            .with_pane_widget(&p1, window, reactive, &host, |any, ctx| {
+                any.downcast_mut::<MockCandle>()
+                    .expect("w")
+                    .replace_tab_selection(&t1, btc.clone(), ctx)
+            }),
+        Some(true)
+    );
     assert!(manager.stage_mut().set_pane_follow_group(
         &p1,
         Some(FollowGroup::GROUP_1),
@@ -640,17 +916,23 @@ fn follow_groups_are_strictly_scoped_to_their_own_workspace() {
         reactive,
         &host,
     ));
-    let t2 = manager.stage().pane_tab_headers(&p2, &host).expect("t2")[0]
-        .id
+    let t2 = manager
+        .stage()
+        .pane_widget_ref::<MockCandle>(&p2)
+        .expect("w")
+        .tabs()
+        .tab_ids()[0]
         .clone();
-    assert!(manager.stage_mut().replace_tab_selection(
-        &p2,
-        &t2,
-        sol.clone(),
-        window,
-        reactive,
-        &host
-    ));
+    assert_eq!(
+        manager
+            .stage_mut()
+            .with_pane_widget(&p2, window, reactive, &host, |any, ctx| {
+                any.downcast_mut::<MockCandle>()
+                    .expect("w")
+                    .replace_tab_selection(&t2, sol.clone(), ctx)
+            }),
+        Some(true)
+    );
     assert_eq!(
         manager
             .stage()
@@ -660,8 +942,15 @@ fn follow_groups_are_strictly_scoped_to_their_own_workspace() {
     );
 
     assert!(manager.switch_workspace(&ws1, window, reactive, &registry, &host));
-    let p1_tabs = manager.stage().pane_tab_headers(&p1, &host).expect("p1");
-    assert_eq!(p1_tabs[0].selection, Some(btc.clone()));
+    let p1_sel = manager
+        .stage()
+        .pane_widget_ref::<MockCandle>(&p1)
+        .expect("p1")
+        .tabs()
+        .tabs()[0]
+        .selection
+        .clone();
+    assert_eq!(p1_sel, Some(btc.clone()));
     assert_eq!(
         manager
             .stage()
@@ -700,7 +989,7 @@ fn follow_button_left_placement_icons_coloring_zero_layout_switch_and_popover() 
         Translate::new(store, Locale::En),
     );
     let mut registry = WidgetRegistry::new();
-    registry.register_tabbed::<MockCandle>().expect("candle");
+    registry.register_widget::<MockCandle>().expect("candle");
     registry.register_widget::<MockNews>().expect("news");
 
     let canvas = {
@@ -714,10 +1003,9 @@ fn follow_button_left_placement_icons_coloring_zero_layout_switch_and_popover() 
         head: Box::new(WorkspaceLayout::Pane {
             pane: PaneSpec {
                 id: PaneId::new_static("p-follow"),
-                content: PaneContentSpec::TabbedWidget {
+                content: PaneContentSpec::Widget {
                     widget_id: SmolStr::new_static("test.candle"),
-                    tabs: vec![],
-                    active_tab: 0,
+                    config: None,
                 },
                 follow_group: None,
             },
@@ -734,7 +1022,7 @@ fn follow_button_left_placement_icons_coloring_zero_layout_switch_and_popover() 
         }),
     };
     let doc = WorkspacesDocument {
-        schema_version: 1,
+        schema_version: WORKSPACES_SCHEMA_VERSION,
         entries: vec![WorkspaceEntry {
             id: WorkspaceId::new_static("ws-follow"),
             name: SmolStr::new_static("Follow"),
@@ -789,12 +1077,12 @@ fn follow_button_left_placement_icons_coloring_zero_layout_switch_and_popover() 
             .node_geometry(follow_nodes.follow_button)
             .expect("follow")
             .world_rect;
-        let left_r = w
-            .node_geometry(follow_nodes.left_slot)
-            .expect("left")
+        let header_r = w
+            .node_geometry(follow_nodes.header_slot)
+            .expect("header")
             .world_rect;
         assert!(drag_r.origin.x.0 + drag_r.size.width.0 <= follow_r.origin.x.0 + 0.5);
-        assert!(follow_r.origin.x.0 + follow_r.size.width.0 <= left_r.origin.x.0 + 0.5);
+        assert!(follow_r.origin.x.0 + follow_r.size.width.0 <= header_r.origin.x.0 + 0.5);
 
         let vis = w.visual_style(follow_nodes.follow_button).expect("vis");
         assert!(vis.background.is_transparent());
@@ -898,11 +1186,12 @@ fn follow_button_left_placement_icons_coloring_zero_layout_switch_and_popover() 
         assert!(fvis.background.is_transparent());
         assert_eq!(fvis.border.width.0, 0.0);
         assert_eq!(w.active_tooltip(), None);
-        let add_btn = w
-            .children(follow_nodes.left_slot)
-            .last()
-            .copied()
-            .expect("add tab");
+        let add_btn = manager
+            .stage()
+            .pane_widget_ref::<MockCandle>(&p_follow)
+            .expect("candle")
+            .tab_strip()
+            .add_button_node();
         let add_vis = w.visual_style(add_btn).expect("add vis");
         assert!(add_vis.background.is_transparent());
         assert_eq!(add_vis.border.width.0, 0.0);
@@ -1022,7 +1311,7 @@ fn tab_strip_brand_icons_tinting_active_coins_button_max_width_and_catalog_sync(
         .expect("win");
     let dispatcher = Dispatcher::new();
     let mut registry = WidgetRegistry::new();
-    registry.register_tabbed::<MockCandle>().expect("candle");
+    registry.register_widget::<MockCandle>().expect("candle");
 
     let catalog_loaded = Arc::new(RwLock::new(false));
     let loaded_fmt = Arc::clone(&catalog_loaded);
@@ -1093,6 +1382,47 @@ fn tab_strip_brand_icons_tinting_active_coins_button_max_width_and_catalog_sync(
         "LONG_PREDICTION_TITLE",
     ));
 
+    let tabs_cfg = InstrumentTabsConfig {
+        tabs: vec![
+            InstrumentTabEntry {
+                id: t_binance.clone(),
+                selection: Some(sel_binance.clone()),
+                pinned: true,
+                config: TabCfg::default(),
+            },
+            InstrumentTabEntry {
+                id: t_okx.clone(),
+                selection: Some(sel_okx.clone()),
+                pinned: true,
+                config: TabCfg::default(),
+            },
+            InstrumentTabEntry {
+                id: t_hl.clone(),
+                selection: Some(sel_hl.clone()),
+                pinned: false,
+                config: TabCfg::default(),
+            },
+            InstrumentTabEntry {
+                id: t_lb.clone(),
+                selection: Some(sel_lb.clone()),
+                pinned: true,
+                config: TabCfg::default(),
+            },
+            InstrumentTabEntry {
+                id: t_poly.clone(),
+                selection: Some(sel_poly.clone()),
+                pinned: true,
+                config: TabCfg::default(),
+            },
+            InstrumentTabEntry {
+                id: t_empty.clone(),
+                selection: None,
+                pinned: true,
+                config: TabCfg::default(),
+            },
+        ],
+        active_tab: 0,
+    };
     let doc = WorkspacesDocument {
         schema_version: WORKSPACES_SCHEMA_VERSION,
         active: Some(WorkspaceId::new_static("ws-tabs")),
@@ -1102,47 +1432,9 @@ fn tab_strip_brand_icons_tinting_active_coins_button_max_width_and_catalog_sync(
             layout: WorkspaceLayout::Pane {
                 pane: PaneSpec {
                     id: p_id.clone(),
-                    content: PaneContentSpec::TabbedWidget {
+                    content: PaneContentSpec::Widget {
                         widget_id: SmolStr::new_static("test.candle"),
-                        tabs: vec![
-                            InstrumentTabSpec {
-                                id: t_binance.clone(),
-                                selection: Some(sel_binance.clone()),
-                                pinned: true,
-                                config: None,
-                            },
-                            InstrumentTabSpec {
-                                id: t_okx.clone(),
-                                selection: Some(sel_okx.clone()),
-                                pinned: true,
-                                config: None,
-                            },
-                            InstrumentTabSpec {
-                                id: t_hl.clone(),
-                                selection: Some(sel_hl.clone()),
-                                pinned: false,
-                                config: None,
-                            },
-                            InstrumentTabSpec {
-                                id: t_lb.clone(),
-                                selection: Some(sel_lb.clone()),
-                                pinned: true,
-                                config: None,
-                            },
-                            InstrumentTabSpec {
-                                id: t_poly.clone(),
-                                selection: Some(sel_poly.clone()),
-                                pinned: true,
-                                config: None,
-                            },
-                            InstrumentTabSpec {
-                                id: t_empty.clone(),
-                                selection: None,
-                                pinned: true,
-                                config: None,
-                            },
-                        ],
-                        active_tab: 0,
+                        config: Some(VersionedWidgetConfig::encode(&tabs_cfg).expect("cfg")),
                     },
                     follow_group: None,
                 },
@@ -1185,6 +1477,9 @@ fn tab_strip_brand_icons_tinting_active_coins_button_max_width_and_catalog_sync(
         |window: &ui::app::Window, pill: NodeId, icon: IconName| -> Option<NodeId> {
             let mut stack = vec![pill];
             while let Some(node) = stack.pop() {
+                if window.layout_style(node).is_some_and(|ls| ls.is_display_none()) {
+                    continue;
+                }
                 if let Some(img) = window.image_content(node)
                     && img.resource_id == icon.resource_id()
                 {
@@ -1235,7 +1530,12 @@ fn tab_strip_brand_icons_tinting_active_coins_button_max_width_and_catalog_sync(
         let (_, reactive) = headless.window_and_reactive_mut(win).expect("win");
         host.current_theme(reactive)
     };
-    let chrome = manager.stage().pane_chrome_nodes(&p_id).expect("chrome");
+    let tabs_row = manager
+        .stage()
+        .pane_widget_ref::<MockCandle>(&p_id)
+        .expect("w")
+        .tab_strip()
+        .tabs_row();
     let expected_venues = [
         Some(VenueId::Binance),
         Some(VenueId::Okx),
@@ -1255,9 +1555,9 @@ fn tab_strip_brand_icons_tinting_active_coins_button_max_width_and_catalog_sync(
 
     {
         let w = headless.window(win).expect("win");
-        let children = w.children(chrome.left_slot);
-        assert_eq!(children.len(), 7);
-        for (idx, &pill) in children[..6].iter().enumerate() {
+        let children = w.children(tabs_row);
+        assert_eq!(children.len(), 6);
+        for (idx, &pill) in children.iter().enumerate() {
             let imgs = collect_descendant_images(w, pill);
             let coins_btn = find_button_by_icon(w, pill, IconName::Coins);
             let close_btn = find_button_by_icon(w, pill, IconName::Close).expect("close btn");
@@ -1311,7 +1611,7 @@ fn tab_strip_brand_icons_tinting_active_coins_button_max_width_and_catalog_sync(
     let nodes_before_noop_bump: Vec<NodeId> = headless
         .window(win)
         .expect("win")
-        .children(chrome.left_slot)
+        .children(tabs_row)
         .to_vec();
     host.catalog.bump();
     {
@@ -1322,7 +1622,7 @@ fn tab_strip_brand_icons_tinting_active_coins_button_max_width_and_catalog_sync(
     let nodes_after_noop_bump: Vec<NodeId> = headless
         .window(win)
         .expect("win")
-        .children(chrome.left_slot)
+        .children(tabs_row)
         .to_vec();
     assert_eq!(
         nodes_before_noop_bump, nodes_after_noop_bump,
@@ -1336,25 +1636,31 @@ fn tab_strip_brand_icons_tinting_active_coins_button_max_width_and_catalog_sync(
         manager.tick_pending(window, reactive, &registry, &host);
     }
     headless.step_window(win, 16.0).expect("step");
-    let headers_after_load = manager
+    let labels_after_load = manager
         .stage()
-        .pane_tab_headers(&p_id, &host)
-        .expect("headers");
-    assert_eq!(headers_after_load[0].label, "BTC/USDT:USDT");
+        .pane_widget_ref::<MockCandle>(&p_id)
+        .expect("w")
+        .tab_labels(&host);
+    assert_eq!(labels_after_load[0], "BTC/USDT:USDT");
 
     {
         let (window, reactive) = headless.window_and_reactive_mut(win).expect("win");
-        assert!(
+        assert_eq!(
             manager
                 .stage_mut()
-                .activate_tab(&p_id, &t_hl, window, reactive, &host)
+                .with_pane_widget(&p_id, window, reactive, &host, |any, ctx| {
+                    any.downcast_mut::<MockCandle>()
+                        .expect("w")
+                        .activate_tab_by_id(&t_hl, ctx)
+                }),
+            Some(true)
         );
     }
     headless.step_window(win, 16.0).expect("step");
 
     let hl_coins_pt = {
         let w = headless.window(win).expect("win");
-        let children = w.children(chrome.left_slot);
+        let children = w.children(tabs_row);
         assert_eq!(find_button_by_icon(w, children[0], IconName::Coins), None);
         let hl_pill = children[2];
         let hl_imgs = collect_descendant_images(w, hl_pill);
@@ -1378,12 +1684,14 @@ fn tab_strip_brand_icons_tinting_active_coins_button_max_width_and_catalog_sync(
         assert_eq!(reqs[0].tab_id, Some(t_hl.clone()));
         assert_eq!(reqs[0].current, Some(sel_hl.clone()));
     }
-    let headers_after_cancel = manager
-        .stage()
-        .pane_tab_headers(&p_id, &host)
-        .expect("headers");
     assert!(
-        !headers_after_cancel[2].pinned,
+        !manager
+            .stage()
+            .pane_widget_ref::<MockCandle>(&p_id)
+            .expect("w")
+            .tabs()
+            .tabs()[2]
+            .pinned,
         "clicking coins on unpinned preview tab without selecting must not pin it"
     );
 
@@ -1393,26 +1701,33 @@ fn tab_strip_brand_icons_tinting_active_coins_button_max_width_and_catalog_sync(
     ));
     *next_selection.lock() = Some(sel_new.clone());
     click_at(&mut headless, &mut manager, hl_coins_pt);
-    let headers_after_pick = manager
-        .stage()
-        .pane_tab_headers(&p_id, &host)
-        .expect("headers");
-    assert_eq!(headers_after_pick[2].selection, Some(sel_new));
-    assert!(headers_after_pick[2].pinned);
-    assert_eq!(headers_after_pick[2].label, "ETH/USDT");
+    {
+        let w_ref = manager
+            .stage()
+            .pane_widget_ref::<MockCandle>(&p_id)
+            .expect("w");
+        assert_eq!(w_ref.tabs().tabs()[2].selection, Some(sel_new));
+        assert!(w_ref.tabs().tabs()[2].pinned);
+        assert_eq!(w_ref.tab_labels(&host)[2], "ETH/USDT");
+    }
 
     {
         let (window, reactive) = headless.window_and_reactive_mut(win).expect("win");
-        assert!(
+        assert_eq!(
             manager
                 .stage_mut()
-                .activate_tab(&p_id, &t_empty, window, reactive, &host)
+                .with_pane_widget(&p_id, window, reactive, &host, |any, ctx| {
+                    any.downcast_mut::<MockCandle>()
+                        .expect("w")
+                        .activate_tab_by_id(&t_empty, ctx)
+                }),
+            Some(true)
         );
     }
     headless.step_window(win, 16.0).expect("step");
     {
         let w = headless.window(win).expect("win");
-        let empty_pill = w.children(chrome.left_slot)[5];
+        let empty_pill = w.children(tabs_row)[5];
         assert!(
             find_button_by_icon(w, empty_pill, IconName::Coins).is_some(),
             "active empty tab must show coins button"
@@ -1430,16 +1745,21 @@ fn tab_strip_brand_icons_tinting_active_coins_button_max_width_and_catalog_sync(
 
     {
         let (window, reactive) = headless.window_and_reactive_mut(win).expect("win");
-        assert!(
+        assert_eq!(
             manager
                 .stage_mut()
-                .activate_tab(&p_id, &t_poly, window, reactive, &host)
+                .with_pane_widget(&p_id, window, reactive, &host, |any, ctx| {
+                    any.downcast_mut::<MockCandle>()
+                        .expect("w")
+                        .activate_tab_by_id(&t_poly, ctx)
+                }),
+            Some(true)
         );
     }
     headless.step_window(win, 16.0).expect("step");
     {
         let w = headless.window(win).expect("win");
-        let poly_pill = w.children(chrome.left_slot)[4];
+        let poly_pill = w.children(tabs_row)[4];
         let poly_rect = w.node_geometry(poly_pill).expect("poly rect").world_rect;
         assert!(poly_rect.size.width.0 <= 180.5);
         let pick = find_button_by_icon(w, poly_pill, IconName::Coins).expect("poly coins");
@@ -1450,4 +1770,588 @@ fn tab_strip_brand_icons_tinting_active_coins_button_max_width_and_catalog_sync(
         assert_contained_within(w, close, poly_pill, 1.0);
         assert_no_visible_text_overlap(w);
     }
+}
+
+#[test]
+fn instrument_tab_context_menu_and_in_strip_reorder_and_escape_cancel() {
+    use parking_lot::Mutex;
+    use ui::{
+        event::{InputKind, KeyCode, KeyState, Modifiers, PointerButton},
+        math::LogicalPoint,
+    };
+    use widget::services::PickerHandle;
+
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .expect("rt");
+    let mut headless = HeadlessApp::new(HeadlessBackend::WgpuAuto);
+    let win = headless
+        .create_window(
+            "ctx-menu-and-reorder",
+            LogicalSize::new(px(1200.0), px(720.0)),
+            ScaleFactor::ONE,
+        )
+        .expect("win");
+    let theme = ThemeSignal::new(headless.reactive_mut(), ThemeConfig::default());
+    let host = WidgetHost::new(
+        headless.reactive_mut(),
+        rt.handle().clone(),
+        Dispatcher::new(),
+        theme,
+        test_translate(),
+    );
+    let picked_sel = sel("perp", '9');
+    let next_pick: Arc<Mutex<Option<InstrumentSelection>>> = Arc::new(Mutex::new(None));
+    let np = Arc::clone(&next_pick);
+    host.set_instrument_picker(move |_req, cb| {
+        if let Some(s) = np.lock().take() {
+            cb(s);
+        }
+        PickerHandle::noop()
+    });
+    let mut registry = WidgetRegistry::new();
+    registry.register_widget::<MockCandle>().expect("candle");
+
+    let canvas = {
+        let th = host.current_theme(headless.reactive());
+        let mut ui = UiContext::new(headless.window_mut(win).expect("win"), th);
+        CanvasRoot::mount(&mut ui, LayoutStyle::default().column())
+    };
+    let p_id = PaneId::new_static("p-ctx");
+    let t1 = TabId::new_static("t-1");
+    let t2 = TabId::new_static("t-2");
+    let t3 = TabId::new_static("t-3");
+    let cfg = InstrumentTabsConfig {
+        tabs: vec![
+            InstrumentTabEntry {
+                id: t1.clone(),
+                selection: Some(sel("perp", 'a')),
+                pinned: true,
+                config: TabCfg::default(),
+            },
+            InstrumentTabEntry {
+                id: t2.clone(),
+                selection: Some(sel("perp", 'b')),
+                pinned: false,
+                config: TabCfg::default(),
+            },
+            InstrumentTabEntry {
+                id: t3.clone(),
+                selection: Some(sel("perp", 'c')),
+                pinned: true,
+                config: TabCfg::default(),
+            },
+        ],
+        active_tab: 0,
+    };
+    let doc = WorkspacesDocument {
+        schema_version: WORKSPACES_SCHEMA_VERSION,
+        active: Some(WorkspaceId::new_static("ws-ctx")),
+        entries: vec![WorkspaceEntry {
+            id: WorkspaceId::new_static("ws-ctx"),
+            name: SmolStr::new_static("Ctx"),
+            layout: WorkspaceLayout::Pane {
+                pane: PaneSpec {
+                    id: p_id.clone(),
+                    content: PaneContentSpec::Widget {
+                        widget_id: SmolStr::new_static("test.candle"),
+                        config: Some(VersionedWidgetConfig::encode(&cfg).expect("cfg")),
+                    },
+                    follow_group: None,
+                },
+            },
+        }],
+        widget_defaults: Default::default(),
+    };
+    let mut manager = {
+        let (window, reactive) = headless.window_and_reactive_mut(win).expect("win");
+        WorkspaceManager::mount(
+            window,
+            reactive,
+            canvas,
+            doc,
+            &registry,
+            &host,
+            FollowMissingTabPolicy::PreviewSlot,
+        )
+    };
+    headless.step_window(win, 16.0).expect("step");
+
+    let tick_step = |headless: &mut HeadlessApp, manager: &mut WorkspaceManager| {
+        for _ in 0..2 {
+            {
+                let (window, reactive) = headless.window_and_reactive_mut(win).expect("win");
+                manager.tick_pending(window, reactive, &registry, &host);
+            }
+            headless.step_window(win, 16.0).expect("step");
+        }
+    };
+
+    let click_btn =
+        |headless: &mut HeadlessApp, manager: &mut WorkspaceManager, pt: LogicalPoint, button| {
+            headless.inject_input(
+                win,
+                InputKind::PointerDown {
+                    position: pt,
+                    button,
+                    modifiers: Modifiers::empty(),
+                },
+            );
+            headless.inject_input(
+                win,
+                InputKind::PointerUp {
+                    position: pt,
+                    button,
+                    modifiers: Modifiers::empty(),
+                },
+            );
+            tick_step(headless, manager);
+        };
+
+    let tab_pt = |headless: &HeadlessApp, manager: &WorkspaceManager, idx: usize| -> LogicalPoint {
+        let strip = manager
+            .stage()
+            .pane_widget_ref::<MockCandle>(&p_id)
+            .expect("w")
+            .tab_strip();
+        let pill = strip.tab_node_at(idx).expect("pill");
+        let r = headless
+            .window(win)
+            .expect("win")
+            .node_geometry(pill)
+            .expect("geom")
+            .world_rect;
+        LogicalPoint::new(px(r.origin.x.value() + 14.0), r.center().y)
+    };
+
+    let p0 = tab_pt(&headless, &manager, 0);
+    let p2 = tab_pt(&headless, &manager, 2);
+    let r2 = {
+        let strip = manager
+            .stage()
+            .pane_widget_ref::<MockCandle>(&p_id)
+            .expect("w")
+            .tab_strip();
+        headless
+            .window(win)
+            .expect("win")
+            .node_geometry(strip.tab_node_at(2).expect("p2"))
+            .expect("g")
+            .world_rect
+    };
+    headless.inject_input(
+        win,
+        InputKind::PointerDown {
+            position: p0,
+            button: PointerButton::Primary,
+            modifiers: Modifiers::empty(),
+        },
+    );
+    let drag_end_fwd = LogicalPoint::new(px(r2.origin.x.value() + r2.size.width.value() - 2.0), p0.y);
+    headless.inject_input(
+        win,
+        InputKind::PointerMove {
+            position: drag_end_fwd,
+            modifiers: Modifiers::empty(),
+        },
+    );
+    headless.step_window(win, 16.0).expect("step");
+    assert!(
+        manager
+            .stage()
+            .pane_widget_ref::<MockCandle>(&p_id)
+            .expect("w")
+            .tab_strip()
+            .is_reordering()
+    );
+    headless.inject_input(
+        win,
+        InputKind::PointerUp {
+            position: drag_end_fwd,
+            button: PointerButton::Primary,
+            modifiers: Modifiers::empty(),
+        },
+    );
+    tick_step(&mut headless, &mut manager);
+    {
+        let w = manager
+            .stage()
+            .pane_widget_ref::<MockCandle>(&p_id)
+            .expect("w");
+        assert_eq!(w.tabs().tab_ids(), vec![t2.clone(), t3.clone(), t1.clone()]);
+        let strip = w.tab_strip();
+        let dom_pills = headless.window(win).expect("win").children(strip.tabs_row());
+        assert_eq!(
+            dom_pills,
+            vec![
+                strip.tab_node(&t2).expect("t2"),
+                strip.tab_node(&t3).expect("t3"),
+                strip.tab_node(&t1).expect("t1"),
+            ]
+        );
+    }
+
+    let p2_after = tab_pt(&headless, &manager, 2);
+    let r0_after = {
+        let strip = manager
+            .stage()
+            .pane_widget_ref::<MockCandle>(&p_id)
+            .expect("w")
+            .tab_strip();
+        headless
+            .window(win)
+            .expect("win")
+            .node_geometry(strip.tab_node_at(0).expect("p0"))
+            .expect("g")
+            .world_rect
+    };
+    let drag_end_back = LogicalPoint::new(px(r0_after.origin.x.value() + 2.0), p2_after.y);
+    headless.inject_input(
+        win,
+        InputKind::PointerDown {
+            position: p2_after,
+            button: PointerButton::Primary,
+            modifiers: Modifiers::empty(),
+        },
+    );
+    headless.inject_input(
+        win,
+        InputKind::PointerMove {
+            position: drag_end_back,
+            modifiers: Modifiers::empty(),
+        },
+    );
+    headless.inject_input(
+        win,
+        InputKind::PointerUp {
+            position: drag_end_back,
+            button: PointerButton::Primary,
+            modifiers: Modifiers::empty(),
+        },
+    );
+    tick_step(&mut headless, &mut manager);
+    assert_eq!(
+        manager
+            .stage()
+            .pane_widget_ref::<MockCandle>(&p_id)
+            .expect("w")
+            .tabs()
+            .tab_ids(),
+        vec![t1.clone(), t2.clone(), t3.clone()]
+    );
+
+    let p1_esc = tab_pt(&headless, &manager, 1);
+    headless.inject_input(
+        win,
+        InputKind::PointerDown {
+            position: p1_esc,
+            button: PointerButton::Primary,
+            modifiers: Modifiers::empty(),
+        },
+    );
+    headless.inject_input(
+        win,
+        InputKind::PointerMove {
+            position: LogicalPoint::new(px(p2.x.value()), p1_esc.y),
+            modifiers: Modifiers::empty(),
+        },
+    );
+    headless.inject_input(
+        win,
+        InputKind::Key {
+            code: KeyCode::Escape,
+            state: KeyState::Down,
+            modifiers: Modifiers::empty(),
+            repeat: false,
+            text: None,
+        },
+    );
+    headless.inject_input(
+        win,
+        InputKind::PointerUp {
+            position: LogicalPoint::new(px(p2.x.value()), p1_esc.y),
+            button: PointerButton::Primary,
+            modifiers: Modifiers::empty(),
+        },
+    );
+    tick_step(&mut headless, &mut manager);
+    assert_eq!(
+        manager
+            .stage()
+            .pane_widget_ref::<MockCandle>(&p_id)
+            .expect("w")
+            .tabs()
+            .tab_ids(),
+        vec![t1.clone(), t2.clone(), t3.clone()]
+    );
+
+    let t2_pt = tab_pt(&headless, &manager, 1);
+    click_btn(&mut headless, &mut manager, t2_pt, PointerButton::Secondary);
+    let menu_root = manager
+        .stage()
+        .pane_widget_ref::<MockCandle>(&p_id)
+        .expect("w")
+        .tabs()
+        .context_menu_root()
+        .expect("unpinned context menu open");
+    let pin_pt = {
+        let w = headless.window(win).expect("win");
+        let rows = w.children(menu_root);
+        assert_eq!(rows.len(), 4);
+        assert_eq!(w.a11y_label(rows[0]), Some("Select instrument"));
+        assert_eq!(w.a11y_label(rows[1]), Some("Pin tab"));
+        assert_eq!(w.a11y_label(rows[2]), Some("Close tab"));
+        assert_eq!(w.a11y_label(rows[3]), Some("Close other tabs"));
+        w.node_geometry(rows[1]).expect("pin").world_rect.center()
+    };
+    click_btn(&mut headless, &mut manager, pin_pt, PointerButton::Primary);
+    assert!(
+        manager
+            .stage()
+            .pane_widget_ref::<MockCandle>(&p_id)
+            .expect("w")
+            .tabs()
+            .tabs()[1]
+            .pinned
+    );
+
+    click_btn(&mut headless, &mut manager, t2_pt, PointerButton::Secondary);
+    let menu_root_pinned = manager
+        .stage()
+        .pane_widget_ref::<MockCandle>(&p_id)
+        .expect("w")
+        .tabs()
+        .context_menu_root()
+        .expect("pinned menu open");
+    let pick_pt = {
+        let w = headless.window(win).expect("win");
+        let rows = w.children(menu_root_pinned);
+        assert_eq!(rows.len(), 3);
+        assert_eq!(w.a11y_label(rows[0]), Some("Select instrument"));
+        assert_eq!(w.a11y_label(rows[1]), Some("Close tab"));
+        assert_eq!(w.a11y_label(rows[2]), Some("Close other tabs"));
+        w.node_geometry(rows[0]).expect("pick").world_rect.center()
+    };
+    *next_pick.lock() = Some(picked_sel.clone());
+    click_btn(&mut headless, &mut manager, pick_pt, PointerButton::Primary);
+    assert_eq!(
+        manager
+            .stage()
+            .pane_widget_ref::<MockCandle>(&p_id)
+            .expect("w")
+            .tabs()
+            .tabs()[1]
+            .selection,
+        Some(picked_sel)
+    );
+
+    let t2_pt2 = tab_pt(&headless, &manager, 1);
+    click_btn(&mut headless, &mut manager, t2_pt2, PointerButton::Secondary);
+    let menu_close_others = manager
+        .stage()
+        .pane_widget_ref::<MockCandle>(&p_id)
+        .expect("w")
+        .tabs()
+        .context_menu_root()
+        .expect("menu");
+    let close_others_pt = {
+        let w = headless.window(win).expect("win");
+        let rows = w.children(menu_close_others);
+        w.node_geometry(rows[2]).expect("co").world_rect.center()
+    };
+    click_btn(&mut headless, &mut manager, close_others_pt, PointerButton::Primary);
+    assert_eq!(
+        manager
+            .stage()
+            .pane_widget_ref::<MockCandle>(&p_id)
+            .expect("w")
+            .tabs()
+            .tab_ids(),
+        vec![t2.clone()]
+    );
+
+    let sole_pt = tab_pt(&headless, &manager, 0);
+    click_btn(&mut headless, &mut manager, sole_pt, PointerButton::Secondary);
+    let menu_sole = manager
+        .stage()
+        .pane_widget_ref::<MockCandle>(&p_id)
+        .expect("w")
+        .tabs()
+        .context_menu_root()
+        .expect("sole menu");
+    let close_sole_pt = {
+        let w = headless.window(win).expect("win");
+        let rows = w.children(menu_sole);
+        assert_eq!(rows.len(), 2);
+        assert_eq!(w.a11y_label(rows[0]), Some("Select instrument"));
+        assert_eq!(w.a11y_label(rows[1]), Some("Close tab"));
+        w.node_geometry(rows[1]).expect("close").world_rect.center()
+    };
+    click_btn(&mut headless, &mut manager, close_sole_pt, PointerButton::Primary);
+    {
+        let w = manager
+            .stage()
+            .pane_widget_ref::<MockCandle>(&p_id)
+            .expect("w");
+        assert_eq!(w.tabs().tab_count(), 1);
+        assert_eq!(w.tabs().tabs()[0].selection, None);
+    }
+}
+
+#[test]
+fn plain_header_widgets_render_zero_default_title_and_schema_v2_quarantines_v1() {
+    use tempfile::tempdir;
+
+    struct CustomButtonWidget;
+    impl Widget for CustomButtonWidget {
+        type Config = ();
+        type Warm = ();
+        const DESCRIPTOR: WidgetDescriptor = WidgetDescriptor::new(
+            WidgetId::new_static("test.custom_btn"),
+            "widget.mock.news",
+            WidgetCategory::Intelligence,
+            IconName::Bell,
+            WidgetConfigSchemaVersion::V1,
+        );
+        fn mount(init: WidgetInit<Self::Config, Self::Warm>, ctx: &mut WidgetContext<'_>) -> Self {
+            mount_trailing_header(&mut ctx.ui, init.header_slot);
+            ctx.ui.mount_text(
+                init.header_slot,
+                SmolStr::new_static("Action"),
+                ui::theme::TextRole::Body,
+                ctx.ui.theme.palette.text_primary,
+                LayoutStyle::default(),
+            );
+            Self
+        }
+        fn config(&self) -> Self::Config {}
+    }
+
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .expect("rt");
+    let mut headless = HeadlessApp::new(HeadlessBackend::WgpuAuto);
+    let win = headless
+        .create_window(
+            "plain-header-audit",
+            LogicalSize::new(px(900.0), px(500.0)),
+            ScaleFactor::ONE,
+        )
+        .expect("win");
+    let theme = ThemeSignal::new(headless.reactive_mut(), ThemeConfig::default());
+    let host = WidgetHost::new(
+        headless.reactive_mut(),
+        rt.handle().clone(),
+        Dispatcher::new(),
+        theme,
+        test_translate(),
+    );
+    let mut registry = WidgetRegistry::new();
+    registry.register_widget::<MockNews>().expect("news");
+    registry
+        .register_widget::<CustomButtonWidget>()
+        .expect("btn");
+
+    let canvas = {
+        let th = host.current_theme(headless.reactive());
+        let mut ui = UiContext::new(headless.window_mut(win).expect("win"), th);
+        CanvasRoot::mount(&mut ui, LayoutStyle::default().column())
+    };
+    let p_empty_hdr = PaneId::new_static("p-empty-hdr");
+    let p_btn_hdr = PaneId::new_static("p-btn-hdr");
+    let doc = WorkspacesDocument {
+        schema_version: WORKSPACES_SCHEMA_VERSION,
+        active: Some(WorkspaceId::new_static("ws-hdr")),
+        entries: vec![WorkspaceEntry {
+            id: WorkspaceId::new_static("ws-hdr"),
+            name: SmolStr::new_static("Hdr"),
+            layout: WorkspaceLayout::Split {
+                orientation: SplitOrientation::Horizontal,
+                ratio: SplitRatio::HALF,
+                head: Box::new(WorkspaceLayout::Pane {
+                    pane: PaneSpec {
+                        id: p_empty_hdr.clone(),
+                        content: PaneContentSpec::Widget {
+                            widget_id: SmolStr::new_static("test.news"),
+                            config: None,
+                        },
+                        follow_group: None,
+                    },
+                }),
+                tail: Box::new(WorkspaceLayout::Pane {
+                    pane: PaneSpec {
+                        id: p_btn_hdr.clone(),
+                        content: PaneContentSpec::Widget {
+                            widget_id: SmolStr::new_static("test.custom_btn"),
+                            config: None,
+                        },
+                        follow_group: None,
+                    },
+                }),
+            },
+        }],
+        widget_defaults: Default::default(),
+    };
+    let mut manager = {
+        let (window, reactive) = headless.window_and_reactive_mut(win).expect("win");
+        WorkspaceManager::mount(
+            window,
+            reactive,
+            canvas,
+            doc.clone(),
+            &registry,
+            &host,
+            FollowMissingTabPolicy::PreviewSlot,
+        )
+    };
+    headless.step_window(win, 16.0).expect("step");
+
+    let collect_texts = |w: &ui::app::Window, root: NodeId| -> Vec<String> {
+        let mut out = Vec::new();
+        let mut stack = vec![root];
+        while let Some(n) = stack.pop() {
+            if let Some(t) = w.text_content(n) {
+                out.push(t.text.to_string());
+            }
+            for &ch in w.children(n).iter().rev() {
+                stack.push(ch);
+            }
+        }
+        out
+    };
+
+    let empty_chrome = manager
+        .stage()
+        .pane_chrome_nodes(&p_empty_hdr)
+        .expect("empty");
+    let btn_chrome = manager.stage().pane_chrome_nodes(&p_btn_hdr).expect("btn");
+    {
+        let w = headless.window(win).expect("win");
+        assert!(collect_texts(w, empty_chrome.header_row).is_empty());
+        assert!(w.children(empty_chrome.header_slot).is_empty());
+        let btn_texts = collect_texts(w, btn_chrome.header_row);
+        assert_eq!(btn_texts, vec!["Action".to_string()]);
+        assert!(!btn_texts.iter().any(|t| t == "News"));
+    }
+
+    let snap = manager.snapshot_document();
+    assert_eq!(snap.schema_version, WORKSPACES_SCHEMA_VERSION);
+    let json = serde_json::to_string(&snap).expect("serialize v2");
+    let decoded: WorkspacesDocument = serde_json::from_str(&json).expect("deserialize v2");
+    assert_eq!(decoded, snap);
+
+    let dir = tempdir().expect("tempdir");
+    let v1_path = dir.path().join("workspaces.json");
+    let v1_json = r#"{"schema_version":1,"entries":[{"id":"ws-old","name":"Old","layout":{"type":"pane","pane":{"id":"p1","content":{"type":"empty"}}}}],"active":"ws-old"}"#;
+    std::fs::write(&v1_path, v1_json).expect("write v1");
+    let recovered = load_or_recover(&v1_path, "Fresh").expect("recover v1");
+    assert!(recovered.recovery.is_some());
+    assert_eq!(
+        recovered.document.schema_version,
+        WORKSPACES_SCHEMA_VERSION
+    );
+    let quarantined = recovered.recovery.expect("recovery info").backup_path;
+    assert!(quarantined.exists());
 }

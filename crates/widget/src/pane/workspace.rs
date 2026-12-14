@@ -1,7 +1,6 @@
 use std::{cell::RefCell, rc::Rc, sync::Arc};
 
 use ahash::AHashMap;
-use market_model::InstrumentSelection;
 use smol_str::SmolStr;
 use ui::{
     app::Window,
@@ -21,18 +20,22 @@ use ui::{
 };
 
 use crate::{
-    contract::{ErasedWidget, ExtractedTab, TabHeaderItem, WidgetContext, WidgetOutbox},
+    contract::{
+        DetachDragRequest, DetachDragSink, DetachMode, DetachPreview, ErasedWidget, WidgetContext,
+        WidgetOutbox,
+    },
     descriptor::{DEFAULT_PANE_MIN_HEIGHT, DEFAULT_PANE_MIN_WIDTH},
     follow::{FollowMissingTabPolicy, FollowOutcome, InstrumentFollowHub},
-    identity::{PaneId, SplitId, TabId, WidgetId, WidgetInstanceId, WorkspaceId},
+    identity::{PaneId, SplitId, WidgetId, WidgetInstanceId, WorkspaceId},
     pane::{
         chrome::{
             ChromeAction, ChromeActionQueue, PaneChrome, PaneChromeNodes,
             mount_follow_picker_popover, mount_split_menu_popover,
         },
         drag::{
-            DragOrigin, DropPreviewOverlay, FloatingDragOverlay, PaneDragController, PaneDragPhase,
-            PaneDragStateSnapshot, PaneFlightAnim, SashDragSession,
+            CachedDropPane, DragOrigin, DropPreviewOverlay, FloatingDragOverlay,
+            PaneDragController, PaneDragPhase, PaneDragStateSnapshot, PaneFlightAnim,
+            SashDragSession,
         },
         gallery::{
             GalleryAction, GalleryOverlay, GalleryPhase, GalleryStateSnapshot,
@@ -53,10 +56,7 @@ use crate::{
         WorkspacesDocument, validate_workspace_name,
     },
     registry::{MountPayload, WidgetRegistry},
-    services::{
-        InstrumentPickerPurpose, InstrumentPickerRequest, PickerHandle, WidgetDefaultsStore,
-        WidgetHost,
-    },
+    services::{WidgetDefaultsStore, WidgetHost},
     status::{WidgetSurface, clear_children},
     warm_cache::{WarmKey, WorkspaceWarmCache},
 };
@@ -93,9 +93,8 @@ struct PaneRuntime {
     scope: ScopeId,
     instance_id: WidgetInstanceId,
     follow_group: Option<FollowGroup>,
-    active_picker: Option<PickerHandle>,
     retry_requested: Rc<RefCell<bool>>,
-    pick_requested: Rc<RefCell<bool>>,
+    action_requested: Rc<RefCell<bool>>,
 }
 
 impl PaneRuntime {
@@ -164,6 +163,7 @@ struct ActiveDragState {
     split_anim: Option<SplitFlexAnim>,
     flight_anim: Option<PaneFlightAnim>,
     cached_pane_rects: Vec<(PaneId, LogicalRect)>,
+    cached_drop_panes: Vec<CachedDropPane>,
     pane_rects_dirty: bool,
     last_layout_rect: LogicalRect,
 }
@@ -194,6 +194,7 @@ pub struct WorkspaceStage {
     missing_tab_policy: FollowMissingTabPolicy,
     actions: ChromeActionQueue,
     pointer_events: PointerEventQueue,
+    detach_requests: DetachDragSink,
     drag: PaneDragController,
     drag_state: ActiveDragState,
     lifecycle: PaneLifecycleState<PaneRuntime>,
@@ -202,7 +203,6 @@ pub struct WorkspaceStage {
     gallery: GalleryOverlay,
     gallery_needs_refresh: bool,
     active_popover: Option<ActivePanePopover>,
-    last_catalog_generation: u64,
     document_dirty: bool,
 }
 
@@ -248,6 +248,7 @@ impl WorkspaceStage {
 
         let (tree, pane_specs) = SplitTree::from_layout(layout);
         let actions: ChromeActionQueue = Rc::new(RefCell::new(Vec::new()));
+        let detach_requests: DetachDragSink = Rc::new(RefCell::new(Vec::new()));
         let mut stage = Self {
             workspace_id,
             stage_root,
@@ -261,6 +262,7 @@ impl WorkspaceStage {
             missing_tab_policy,
             actions,
             pointer_events,
+            detach_requests,
             drag: PaneDragController::default(),
             drag_state: ActiveDragState::default(),
             lifecycle: PaneLifecycleState::default(),
@@ -269,7 +271,6 @@ impl WorkspaceStage {
             gallery,
             gallery_needs_refresh: false,
             active_popover: None,
-            last_catalog_generation: env.host.catalog.generation(),
             document_dirty: false,
         };
 
@@ -581,17 +582,6 @@ impl WorkspaceStage {
         self.panes.get(pane_id).and_then(|p| p.follow_group)
     }
 
-    pub fn pane_tab_headers(
-        &self,
-        pane_id: &PaneId,
-        host: &WidgetHost,
-    ) -> Option<Vec<TabHeaderItem>> {
-        self.panes
-            .get(pane_id)
-            .and_then(|p| p.widget.as_ref())
-            .and_then(|w| w.tab_headers(host))
-    }
-
     pub fn pane_widget_ref<T: 'static>(&self, pane_id: &PaneId) -> Option<&T> {
         self.panes
             .get(pane_id)
@@ -643,6 +633,8 @@ impl WorkspaceStage {
                 instance_id: pane.instance_id,
                 surface: &mut pane.surface,
                 outbox: &mut outbox,
+                missing_tab_policy: self.missing_tab_policy,
+                detach_sink: Rc::clone(&self.detach_requests),
             };
             f(widget.as_any_mut(), &mut ctx)
         };
@@ -858,6 +850,16 @@ impl WorkspaceStage {
         warm_cache: &mut WorkspaceWarmCache,
     ) -> bool {
         self.finalize_drag_immediate(env.window, env.reactive, env.host);
+        self.replace_pane_content_in_place(pane_id, content, env, warm_cache)
+    }
+
+    fn replace_pane_content_in_place(
+        &mut self,
+        pane_id: &PaneId,
+        content: PaneContentSpec,
+        env: &mut StageEnv<'_>,
+        warm_cache: &mut WorkspaceWarmCache,
+    ) -> bool {
         if !self.panes.contains_key(pane_id) {
             return false;
         }
@@ -963,6 +965,8 @@ impl WorkspaceStage {
                         instance_id: pane.instance_id,
                         surface: &mut pane.surface,
                         outbox: &mut outbox,
+                        missing_tab_policy: self.missing_tab_policy,
+                        detach_sink: Rc::clone(&self.detach_requests),
                     };
                     let _ = widget.on_follow_instrument(&existing_sel, &mut ctx);
                 }
@@ -1149,187 +1153,10 @@ impl WorkspaceStage {
         }
     }
 
-    pub fn activate_tab(
-        &mut self,
-        pane_id: &PaneId,
-        tab_id: &TabId,
-        window: &mut Window,
-        reactive: &mut ReactiveRuntime,
-        host: &WidgetHost,
-    ) -> bool {
-        let mut outbox = WidgetOutbox::default();
-        let ok = {
-            let Some(pane) = self.panes.get_mut(pane_id) else {
-                return false;
-            };
-            let Some(widget) = pane.widget.as_mut() else {
-                return false;
-            };
-            let theme = host.current_theme(reactive);
-            let mut ctx = WidgetContext {
-                ui: UiContext::new(window, theme),
-                reactive,
-                host,
-                scope: pane.scope,
-                pane_id: pane.id.clone(),
-                instance_id: pane.instance_id,
-                surface: &mut pane.surface,
-                outbox: &mut outbox,
-            };
-            widget.activate_tab_by_id(tab_id, &mut ctx)
-        };
-        if ok {
-            self.handle_pane_outbox(pane_id, outbox, window, reactive, host);
-            self.flush_follow_hub(window, reactive, host);
-        }
-        ok
-    }
-
-    pub fn add_tab(
-        &mut self,
-        pane_id: &PaneId,
-        selection: Option<InstrumentSelection>,
-        pinned: bool,
-        window: &mut Window,
-        reactive: &mut ReactiveRuntime,
-        host: &WidgetHost,
-    ) -> Option<TabId> {
-        let mut outbox = WidgetOutbox::default();
-        let tab_id = {
-            let pane = self.panes.get_mut(pane_id)?;
-            let widget = pane.widget.as_mut()?;
-            let theme = host.current_theme(reactive);
-            let mut ctx = WidgetContext {
-                ui: UiContext::new(window, theme),
-                reactive,
-                host,
-                scope: pane.scope,
-                pane_id: pane.id.clone(),
-                instance_id: pane.instance_id,
-                surface: &mut pane.surface,
-                outbox: &mut outbox,
-            };
-            widget.add_tab(selection, pinned, true, &mut ctx)?
-        };
-        self.handle_pane_outbox(pane_id, outbox, window, reactive, host);
-        self.flush_follow_hub(window, reactive, host);
-        Some(tab_id)
-    }
-
-    pub fn close_tab(
-        &mut self,
-        pane_id: &PaneId,
-        tab_id: &TabId,
-        window: &mut Window,
-        reactive: &mut ReactiveRuntime,
-        host: &WidgetHost,
-        warm_cache: &mut WorkspaceWarmCache,
-    ) -> bool {
-        let mut outbox = WidgetOutbox::default();
-        let ok = {
-            let Some(pane) = self.panes.get_mut(pane_id) else {
-                return false;
-            };
-            let Some(widget) = pane.widget.as_mut() else {
-                return false;
-            };
-            let theme = host.current_theme(reactive);
-            let mut ctx = WidgetContext {
-                ui: UiContext::new(window, theme),
-                reactive,
-                host,
-                scope: pane.scope,
-                pane_id: pane.id.clone(),
-                instance_id: pane.instance_id,
-                surface: &mut pane.surface,
-                outbox: &mut outbox,
-            };
-            widget.close_tab(tab_id, &mut ctx)
-        };
-        if ok {
-            warm_cache.remove_tab(&self.workspace_id, pane_id, tab_id);
-            self.handle_pane_outbox(pane_id, outbox, window, reactive, host);
-            self.flush_follow_hub(window, reactive, host);
-        }
-        ok
-    }
-
-    pub fn pin_tab(
-        &mut self,
-        pane_id: &PaneId,
-        tab_id: &TabId,
-        window: &mut Window,
-        reactive: &mut ReactiveRuntime,
-        host: &WidgetHost,
-    ) -> bool {
-        let mut outbox = WidgetOutbox::default();
-        let ok = {
-            let Some(pane) = self.panes.get_mut(pane_id) else {
-                return false;
-            };
-            let Some(widget) = pane.widget.as_mut() else {
-                return false;
-            };
-            let theme = host.current_theme(reactive);
-            let mut ctx = WidgetContext {
-                ui: UiContext::new(window, theme),
-                reactive,
-                host,
-                scope: pane.scope,
-                pane_id: pane.id.clone(),
-                instance_id: pane.instance_id,
-                surface: &mut pane.surface,
-                outbox: &mut outbox,
-            };
-            widget.pin_tab(tab_id, &mut ctx)
-        };
-        if ok {
-            self.handle_pane_outbox(pane_id, outbox, window, reactive, host);
-        }
-        ok
-    }
-
-    pub fn replace_tab_selection(
-        &mut self,
-        pane_id: &PaneId,
-        tab_id: &TabId,
-        selection: InstrumentSelection,
-        window: &mut Window,
-        reactive: &mut ReactiveRuntime,
-        host: &WidgetHost,
-    ) -> bool {
-        let mut outbox = WidgetOutbox::default();
-        let ok = {
-            let Some(pane) = self.panes.get_mut(pane_id) else {
-                return false;
-            };
-            let Some(widget) = pane.widget.as_mut() else {
-                return false;
-            };
-            let theme = host.current_theme(reactive);
-            let mut ctx = WidgetContext {
-                ui: UiContext::new(window, theme),
-                reactive,
-                host,
-                scope: pane.scope,
-                pane_id: pane.id.clone(),
-                instance_id: pane.instance_id,
-                surface: &mut pane.surface,
-                outbox: &mut outbox,
-            };
-            widget.replace_tab_selection(tab_id, selection, true, &mut ctx)
-        };
-        if ok {
-            self.handle_pane_outbox(pane_id, outbox, window, reactive, host);
-            self.flush_follow_hub(window, reactive, host);
-        }
-        ok
-    }
-
-    pub fn drag_tab_out_to_split(
+    pub fn detach_and_split(
         &mut self,
         source_pane: &PaneId,
-        tab_id: &TabId,
+        token: &str,
         target_pane: &PaneId,
         zone: DockZone,
         env: &mut StageEnv<'_>,
@@ -1344,7 +1171,7 @@ impl WorkspaceStage {
             .to_split()
             .unwrap_or((SplitOrientation::Horizontal, SplitPlacement::After));
         let mut outbox = WidgetOutbox::default();
-        let extracted: ExtractedTab = {
+        let detached = {
             let pane = self.panes.get_mut(source_pane)?;
             let widget = pane.widget.as_mut()?;
             let theme = env.host.current_theme(env.reactive);
@@ -1357,39 +1184,171 @@ impl WorkspaceStage {
                 instance_id: pane.instance_id,
                 surface: &mut pane.surface,
                 outbox: &mut outbox,
+                missing_tab_policy: self.missing_tab_policy,
+                detach_sink: Rc::clone(&self.detach_requests),
             };
-            widget.extract_tab(tab_id, &mut ctx)?
+            widget.detach_item(token, DetachMode::Split, &mut ctx)?
         };
         self.handle_pane_outbox(source_pane, outbox, env.window, env.reactive, env.host);
 
         let new_pane_id = PaneId::generate();
-        if let Some(warm) = extracted.warm {
+        if let Some(warm) = detached.pane_warm {
             warm_cache.store(
-                WarmKey::tab(
-                    self.workspace_id.clone(),
-                    new_pane_id.clone(),
-                    extracted.spec.id.clone(),
-                ),
+                WarmKey::pane(self.workspace_id.clone(), new_pane_id.clone()),
                 warm,
             );
         }
         let new_spec = PaneSpec {
             id: new_pane_id,
-            content: PaneContentSpec::TabbedWidget {
-                widget_id: SmolStr::new(extracted.widget_id.as_str()),
-                tabs: vec![extracted.spec],
-                active_tab: 0,
+            content: PaneContentSpec::Widget {
+                widget_id: SmolStr::new(detached.widget_id.as_str()),
+                config: detached.pane_config,
             },
             follow_group: None,
         };
-        self.complete_new_pane_split(
+        let created = self.complete_new_pane_split(
             target_pane,
             orientation,
             placement,
             new_spec,
             env,
             warm_cache,
-        )
+        );
+        if detached.source_now_empty {
+            self.replace_pane_content_in_place(
+                source_pane,
+                PaneContentSpec::Empty,
+                env,
+                warm_cache,
+            );
+        }
+        self.flush_follow_hub(env.window, env.reactive, env.host);
+        created
+    }
+
+    pub fn detach_and_merge(
+        &mut self,
+        source_pane: &PaneId,
+        token: &str,
+        target_pane: &PaneId,
+        drop_pos: LogicalPoint,
+        env: &mut StageEnv<'_>,
+        warm_cache: &mut WorkspaceWarmCache,
+    ) -> bool {
+        self.cancel_gallery_immediate(env.window, env.reactive, env.host);
+        self.close_active_popover_immediate(env.window, env.reactive, env.host);
+        if source_pane == target_pane
+            || !self.panes.contains_key(source_pane)
+            || !self.panes.contains_key(target_pane)
+        {
+            return false;
+        }
+        let Some(probe) = self
+            .panes
+            .get(source_pane)
+            .and_then(|p| p.widget.as_ref())
+            .and_then(|w| w.peek_detach(token))
+        else {
+            return false;
+        };
+        let accepted = {
+            let Some(target) = self.panes.get_mut(target_pane) else {
+                return false;
+            };
+            let Some(widget) = target.widget.as_ref() else {
+                return false;
+            };
+            if widget.descriptor().id != probe.widget_id {
+                return false;
+            }
+            let mut outbox = WidgetOutbox::default();
+            let theme = env.host.current_theme(env.reactive);
+            let ctx = WidgetContext {
+                ui: UiContext::new(env.window, theme),
+                reactive: env.reactive,
+                host: env.host,
+                scope: target.scope,
+                pane_id: target.id.clone(),
+                instance_id: target.instance_id,
+                surface: &mut target.surface,
+                outbox: &mut outbox,
+                missing_tab_policy: self.missing_tab_policy,
+                detach_sink: Rc::clone(&self.detach_requests),
+            };
+            widget.can_accept_merge(&probe, &ctx)
+        };
+        if !accepted {
+            return false;
+        }
+
+        let mut source_outbox = WidgetOutbox::default();
+        let Some(detached) = ({
+            let Some(pane) = self.panes.get_mut(source_pane) else {
+                return false;
+            };
+            let Some(widget) = pane.widget.as_mut() else {
+                return false;
+            };
+            let theme = env.host.current_theme(env.reactive);
+            let mut ctx = WidgetContext {
+                ui: UiContext::new(env.window, theme),
+                reactive: env.reactive,
+                host: env.host,
+                scope: pane.scope,
+                pane_id: pane.id.clone(),
+                instance_id: pane.instance_id,
+                surface: &mut pane.surface,
+                outbox: &mut source_outbox,
+                missing_tab_policy: self.missing_tab_policy,
+                detach_sink: Rc::clone(&self.detach_requests),
+            };
+            widget.detach_item(token, DetachMode::Merge, &mut ctx)
+        }) else {
+            return false;
+        };
+        self.handle_pane_outbox(source_pane, source_outbox, env.window, env.reactive, env.host);
+
+        let Some(payload) = detached.merge_payload else {
+            return false;
+        };
+        let mut target_outbox = WidgetOutbox::default();
+        let merged = {
+            let Some(target) = self.panes.get_mut(target_pane) else {
+                return false;
+            };
+            let Some(widget) = target.widget.as_mut() else {
+                return false;
+            };
+            let theme = env.host.current_theme(env.reactive);
+            let mut ctx = WidgetContext {
+                ui: UiContext::new(env.window, theme),
+                reactive: env.reactive,
+                host: env.host,
+                scope: target.scope,
+                pane_id: target.id.clone(),
+                instance_id: target.instance_id,
+                surface: &mut target.surface,
+                outbox: &mut target_outbox,
+                missing_tab_policy: self.missing_tab_policy,
+                detach_sink: Rc::clone(&self.detach_requests),
+            };
+            widget.accept_merge(payload, drop_pos, &mut ctx)
+        };
+        self.handle_pane_outbox(target_pane, target_outbox, env.window, env.reactive, env.host);
+
+        if merged && detached.source_now_empty {
+            self.replace_pane_content_in_place(
+                source_pane,
+                PaneContentSpec::Empty,
+                env,
+                warm_cache,
+            );
+        }
+        if merged {
+            self.document_dirty = true;
+            self.flush_follow_hub(env.window, env.reactive, env.host);
+        }
+        merged
     }
 
     pub fn begin_sash_drag(
@@ -1533,8 +1492,15 @@ impl WorkspaceStage {
                     reactive,
                     host,
                 ),
-                DragOrigin::Tab { pane_id, tab_id } => self.activate_tab_drag(
-                    (pane_id, tab_id),
+                DragOrigin::Detach {
+                    source_pane,
+                    token,
+                    preview,
+                    ..
+                } => self.activate_detach_drag(
+                    source_pane,
+                    token,
+                    preview,
                     (start_pos, current_pos),
                     window,
                     reactive,
@@ -1553,11 +1519,18 @@ impl WorkspaceStage {
             self.floating_drag.update_translate(window, dx, dy);
         }
 
-        self.sync_cached_pane_rects(window);
-        let target = self
-            .drag
-            .evaluate_drop_target(current_pos, &self.drag_state.cached_pane_rects)
-            .cloned();
+        let target = match &origin {
+            DragOrigin::Pane(_) => {
+                self.sync_cached_pane_rects(window);
+                self.drag
+                    .evaluate_drop_target(current_pos, &self.drag_state.cached_pane_rects)
+                    .cloned()
+            }
+            DragOrigin::Detach { .. } => self
+                .drag
+                .evaluate_detach_drop_target(current_pos, &self.drag_state.cached_drop_panes)
+                .cloned(),
+        };
         self.drop_overlay.set_target(window, target.as_ref());
     }
 
@@ -1615,13 +1588,27 @@ impl WorkspaceStage {
             self.begin_cancel_settle(session.origin, window, reactive, host);
             return false;
         };
+        let drop_pos = session.last_pos;
         match session.origin {
             DragOrigin::Pane(source_pane) => {
                 self.finish_pane_drop(source_pane, target, window, reactive, host)
             }
-            DragOrigin::Tab { pane_id, tab_id } => {
+            DragOrigin::Detach {
+                source_pane,
+                token,
+                allow_split,
+                ..
+            } => {
                 let mut env = StageEnv::new(window, reactive, registry, host);
-                self.finish_tab_drop(&pane_id, &tab_id, target, &mut env, warm_cache)
+                self.finish_detach_drop(
+                    &source_pane,
+                    &token,
+                    allow_split,
+                    target,
+                    drop_pos,
+                    &mut env,
+                    warm_cache,
+                )
             }
         }
     }
@@ -1729,21 +1716,74 @@ impl WorkspaceStage {
         true
     }
 
-    fn activate_tab_drag(
+    #[allow(clippy::too_many_arguments)]
+    fn activate_detach_drag(
         &mut self,
-        (pane_id, tab_id): (&PaneId, &TabId),
+        source_pane: &PaneId,
+        token: &str,
+        preview: &DetachPreview,
         (start_pos, current_pos): (LogicalPoint, LogicalPoint),
         window: &mut Window,
         reactive: &mut ReactiveRuntime,
         host: &WidgetHost,
     ) -> bool {
         self.finalize_lifecycle_immediate(window, reactive, host);
-        let Some(tab_item) = self
-            .pane_tab_headers(pane_id, host)
-            .and_then(|tabs| tabs.into_iter().find(|t| &t.id == tab_id))
+        let Some(probe) = self
+            .panes
+            .get(source_pane)
+            .and_then(|p| p.widget.as_ref())
+            .and_then(|w| w.peek_detach(token))
         else {
             return false;
         };
+
+        self.drag_state.cached_drop_panes.clear();
+        let pane_ids: Vec<PaneId> = self.panes.keys().cloned().collect();
+        for pid in pane_ids {
+            let Some((pane_rect, header_rect)) = self.panes.get(&pid).and_then(|p| {
+                let pr = window.node_geometry(p.chrome.container)?.world_rect;
+                if pr.size.width.value() <= 1.0 || pr.size.height.value() <= 1.0 {
+                    return None;
+                }
+                let hr = window
+                    .node_geometry(p.chrome.header_row)
+                    .map_or(LogicalRect::ZERO, |g| g.world_rect);
+                Some((pr, hr))
+            }) else {
+                continue;
+            };
+            let can_merge = if &pid == source_pane {
+                false
+            } else if let Some(pane) = self.panes.get_mut(&pid)
+                && let Some(widget) = pane.widget.as_ref()
+                && widget.descriptor().id == probe.widget_id
+            {
+                let mut outbox = WidgetOutbox::default();
+                let theme = host.current_theme(reactive);
+                let ctx = WidgetContext {
+                    ui: UiContext::new(window, theme),
+                    reactive,
+                    host,
+                    scope: pane.scope,
+                    pane_id: pane.id.clone(),
+                    instance_id: pane.instance_id,
+                    surface: &mut pane.surface,
+                    outbox: &mut outbox,
+                    missing_tab_policy: self.missing_tab_policy,
+                    detach_sink: Rc::clone(&self.detach_requests),
+                };
+                widget.can_accept_merge(&probe, &ctx)
+            } else {
+                false
+            };
+            self.drag_state.cached_drop_panes.push(CachedDropPane {
+                pane_id: pid,
+                pane_rect,
+                header_rect,
+                can_merge,
+            });
+        }
+
         let stage_origin = window
             .node_geometry(self.stage_root)
             .map_or(LogicalPoint::ZERO, |g| g.world_rect.origin);
@@ -1759,7 +1799,7 @@ impl WorkspaceStage {
         {
             let mut ui = UiContext::new(window, theme);
             self.floating_drag
-                .activate_tab(&mut ui, &tab_item, local_origin, init_translate);
+                .activate_detach(&mut ui, preview, local_origin, init_translate);
             self.drop_overlay.prepare_for_drag(&mut ui);
         }
         window.capture_pointer_with_cursor(self.floating_drag.capture_node(), Cursor::Grabbing);
@@ -1770,8 +1810,55 @@ impl WorkspaceStage {
         self.drag_state.original_parent = None;
         self.drag_state.split_anim = None;
         self.drag_state.flight_anim = None;
-        self.drag_state.pane_rects_dirty = true;
+        self.drag_state.pane_rects_dirty = false;
         true
+    }
+
+    fn begin_detach_drag(
+        &mut self,
+        pane_id: PaneId,
+        req: DetachDragRequest,
+        window: &mut Window,
+        reactive: &mut ReactiveRuntime,
+        host: &WidgetHost,
+    ) {
+        if self.drag_state.phase.is_visual_active() {
+            self.finalize_drag_immediate(window, reactive, host);
+        }
+        if self.gallery.phase().is_active() || !self.panes.contains_key(&pane_id) {
+            return;
+        }
+        self.close_active_popover_immediate(window, reactive, host);
+        let origin = DragOrigin::Detach {
+            source_pane: pane_id.clone(),
+            token: req.token.clone(),
+            preview: req.preview.clone(),
+            allow_split: req.allow_split,
+        };
+        self.drag.begin_pane_or_tab(origin, req.start_pos);
+        if let Some(session) = self.drag.pane_drag.as_mut() {
+            session.active = true;
+            session.last_pos = req.current_pos;
+        }
+        if !self.activate_detach_drag(
+            &pane_id,
+            &req.token,
+            &req.preview,
+            (req.start_pos, req.current_pos),
+            window,
+            reactive,
+            host,
+        ) {
+            window.release_pointer(self.floating_drag.capture_node());
+            let _ = self.drag.cancel_pane_drag();
+            self.drag_state.phase = PaneDragPhase::Idle;
+            return;
+        }
+        let target = self
+            .drag
+            .evaluate_detach_drop_target(req.current_pos, &self.drag_state.cached_drop_panes)
+            .cloned();
+        self.drop_overlay.set_target(window, target.as_ref());
     }
 
     fn begin_cancel_settle(
@@ -1820,7 +1907,7 @@ impl WorkspaceStage {
                 self.drag_state.flight_anim = Some(PaneFlightAnim::GpuTranslate);
                 self.drag_state.phase = PaneDragPhase::SettlingCancel;
             }
-            DragOrigin::Tab { .. } => {
+            DragOrigin::Detach { .. } => {
                 self.floating_drag.start_tab_fade_out(window);
                 self.drag_state.phase = PaneDragPhase::SettlingTabCancel;
             }
@@ -2017,17 +2104,49 @@ impl WorkspaceStage {
         true
     }
 
-    fn finish_tab_drop(
+    #[allow(clippy::too_many_arguments)]
+    fn finish_detach_drop(
         &mut self,
         source_pane: &PaneId,
-        tab_id: &TabId,
+        token: &str,
+        allow_split: bool,
         target: crate::pane::drag::DropTarget,
+        drop_pos: LogicalPoint,
         env: &mut StageEnv<'_>,
         warm_cache: &mut WorkspaceWarmCache,
     ) -> bool {
-        let Some(_new_pane_id) = self.drag_tab_out_to_split(
+        if target.zone == DockZone::MergeTab {
+            if !self.detach_and_merge(
+                source_pane,
+                token,
+                &target.target_pane,
+                drop_pos,
+                env,
+                warm_cache,
+            ) {
+                self.floating_drag.start_tab_fade_out(env.window);
+                self.drag_state.phase = PaneDragPhase::SettlingTabCancel;
+                return false;
+            }
+            if env.window.reduce_motion() {
+                self.floating_drag.deactivate_immediate(env.window);
+                self.drop_overlay.deactivate_immediate(env.window);
+                self.drag_state.phase = PaneDragPhase::Idle;
+                self.drag_state.cached_drop_panes.clear();
+                return true;
+            }
+            self.floating_drag.start_tab_fade_out(env.window);
+            self.drag_state.phase = PaneDragPhase::SettlingTabMerge;
+            return true;
+        }
+        if !allow_split {
+            self.floating_drag.start_tab_fade_out(env.window);
+            self.drag_state.phase = PaneDragPhase::SettlingTabCancel;
+            return false;
+        }
+        let Some(_new_pane_id) = self.detach_and_split(
             source_pane,
-            tab_id,
+            token,
             &target.target_pane,
             target.zone,
             env,
@@ -2041,6 +2160,7 @@ impl WorkspaceStage {
             self.floating_drag.deactivate_immediate(env.window);
             self.drop_overlay.deactivate_immediate(env.window);
             self.drag_state.phase = PaneDragPhase::Idle;
+            self.drag_state.cached_drop_panes.clear();
             return true;
         }
         self.floating_drag.start_tab_fade_out(env.window);
@@ -2151,7 +2271,9 @@ impl WorkspaceStage {
                     self.complete_pane_settle(window, reactive, host);
                 }
             }
-            PaneDragPhase::SettlingTabCancel | PaneDragPhase::SettlingTabSplit => {
+            PaneDragPhase::SettlingTabCancel
+            | PaneDragPhase::SettlingTabSplit
+            | PaneDragPhase::SettlingTabMerge => {
                 let split_done = self.drag_state.split_anim.is_none();
                 let host_done = !self.floating_drag.is_host_animating(window);
                 let preview_done = !self.drop_overlay.is_animating(window);
@@ -2160,6 +2282,7 @@ impl WorkspaceStage {
                     self.drop_overlay.deactivate_immediate(window);
                     self.drag_state.phase = PaneDragPhase::Idle;
                     self.drag_state.pane_rects_dirty = true;
+                    self.drag_state.cached_drop_panes.clear();
                 }
             }
             _ => {}
@@ -2231,6 +2354,7 @@ impl WorkspaceStage {
         self.drag_state.flight_anim = None;
         self.drag_state.phase = PaneDragPhase::Idle;
         self.drag_state.pane_rects_dirty = true;
+        self.drag_state.cached_drop_panes.clear();
         self.floating_drag.deactivate_immediate(window);
         self.drop_overlay.deactivate_immediate(window);
         if matches!(
@@ -2240,6 +2364,7 @@ impl WorkspaceStage {
                 | PaneDragPhase::SettlingSplit
                 | PaneDragPhase::SettlingSwap
                 | PaneDragPhase::SettlingTabSplit
+                | PaneDragPhase::SettlingTabMerge
         ) {
             self.rebuild_split_dom(window, reactive, host);
         }
@@ -2429,6 +2554,12 @@ impl WorkspaceStage {
             );
         }
 
+        let detach_requests: Vec<(PaneId, DetachDragRequest)> =
+            std::mem::take(&mut *self.detach_requests.borrow_mut());
+        for (pane_id, req) in detach_requests {
+            self.begin_detach_drag(pane_id, req, window, reactive, host);
+        }
+
         let pointer_events: Vec<StagePointerEvent> =
             std::mem::take(&mut *self.pointer_events.borrow_mut());
         for ev in pointer_events {
@@ -2475,45 +2606,6 @@ impl WorkspaceStage {
         let actions: Vec<ChromeAction> = std::mem::take(&mut *self.actions.borrow_mut());
         for action in actions {
             match action {
-                ChromeAction::ActivateTab { pane_id, tab_id } => {
-                    self.activate_tab(&pane_id, &tab_id, window, reactive, host);
-                }
-                ChromeAction::CloseTab { pane_id, tab_id } => {
-                    self.close_tab(&pane_id, &tab_id, window, reactive, host, warm_cache);
-                }
-                ChromeAction::PinTab { pane_id, tab_id } => {
-                    self.pin_tab(&pane_id, &tab_id, window, reactive, host);
-                }
-                ChromeAction::PickTabInstrument { pane_id, tab_id } => {
-                    self.request_instrument_picker(
-                        &pane_id,
-                        Some(tab_id),
-                        InstrumentPickerPurpose::ReplaceTab,
-                        window,
-                        reactive,
-                        host,
-                    );
-                }
-                ChromeAction::RequestAddTab { pane_id } => {
-                    let _ = self.add_tab(&pane_id, None, true, window, reactive, host);
-                }
-                ChromeAction::PickedInstrument {
-                    pane_id,
-                    tab_id,
-                    purpose,
-                    selection,
-                } => match purpose {
-                    InstrumentPickerPurpose::AddTab => {
-                        self.add_tab(&pane_id, Some(selection), true, window, reactive, host);
-                    }
-                    InstrumentPickerPurpose::ReplaceTab => {
-                        if let Some(tid) = tab_id {
-                            self.replace_tab_selection(
-                                &pane_id, &tid, selection, window, reactive, host,
-                            );
-                        }
-                    }
-                },
                 ChromeAction::ToggleFollowPicker { pane_id } => {
                     self.open_follow_picker(&pane_id, window, reactive, host);
                 }
@@ -2559,30 +2651,15 @@ impl WorkspaceStage {
                         );
                     }
                 }
-                ChromeAction::BeginTabDrag {
-                    pane_id,
-                    tab_id,
-                    start_pos,
-                    current_pos,
-                } => {
-                    self.begin_pane_drag(
-                        DragOrigin::Tab { pane_id, tab_id },
-                        start_pos,
-                        window,
-                        reactive,
-                        host,
-                    );
-                    self.update_pane_drag(current_pos, window, reactive, host);
-                }
             }
         }
 
         let pane_ids: Vec<PaneId> = self.panes.keys().cloned().collect();
         for pid in pane_ids {
-            let (retry, pick) = self.panes.get(&pid).map_or((false, false), |p| {
+            let (retry, action) = self.panes.get(&pid).map_or((false, false), |p| {
                 (
                     std::mem::replace(&mut *p.retry_requested.borrow_mut(), false),
-                    std::mem::replace(&mut *p.pick_requested.borrow_mut(), false),
+                    std::mem::replace(&mut *p.action_requested.borrow_mut(), false),
                 )
             });
             let mut outbox = WidgetOutbox::default();
@@ -2599,22 +2676,18 @@ impl WorkspaceStage {
                     instance_id: pane.instance_id,
                     surface: &mut pane.surface,
                     outbox: &mut outbox,
+                    missing_tab_policy: self.missing_tab_policy,
+                    detach_sink: Rc::clone(&self.detach_requests),
                 };
                 if retry {
                     widget.retry(&mut ctx);
                 }
+                if action {
+                    widget.on_surface_action(&mut ctx);
+                }
                 widget.poll_async(&mut ctx);
             }
-            if pick {
-                outbox.request_pick_active_tab = true;
-            }
             self.handle_pane_outbox(&pid, outbox, window, reactive, host);
-        }
-
-        let catalog_gen = host.catalog.generation();
-        if catalog_gen != self.last_catalog_generation {
-            self.last_catalog_generation = catalog_gen;
-            self.sync_tabs_for_catalog_change(window, reactive, host);
         }
 
         let gallery_actions = self.gallery.drain_actions();
@@ -2708,16 +2781,6 @@ impl WorkspaceStage {
                 }
                 pane.surface.refresh_presentation(&mut ui, &host.language);
                 if let Some(widget) = pane.widget.as_mut() {
-                    if let Some(tabs) = widget.tab_headers(host) {
-                        pane.chrome.render_tab_strip(&mut ui, &host.language, tabs);
-                    } else {
-                        let desc = widget.descriptor();
-                        pane.chrome.render_title_header(
-                            &mut ui,
-                            desc.icon,
-                            host.language.text(desc.display_name_key),
-                        );
-                    }
                     let mut ctx = WidgetContext {
                         ui,
                         reactive,
@@ -2727,6 +2790,8 @@ impl WorkspaceStage {
                         instance_id: pane.instance_id,
                         surface: &mut pane.surface,
                         outbox: &mut outbox,
+                        missing_tab_policy: self.missing_tab_policy,
+                        detach_sink: Rc::clone(&self.detach_requests),
                     };
                     widget.on_theme_or_locale(&mut ctx);
                 } else {
@@ -2747,16 +2812,6 @@ impl WorkspaceStage {
                 pane.surface.refresh_presentation(&mut ui, &host.language);
                 let mut outbox = WidgetOutbox::default();
                 if let Some(widget) = pane.widget.as_mut() {
-                    if let Some(tabs) = widget.tab_headers(host) {
-                        pane.chrome.render_tab_strip(&mut ui, &host.language, tabs);
-                    } else {
-                        let desc = widget.descriptor();
-                        pane.chrome.render_title_header(
-                            &mut ui,
-                            desc.icon,
-                            host.language.text(desc.display_name_key),
-                        );
-                    }
                     let mut ctx = WidgetContext {
                         ui,
                         reactive,
@@ -2766,6 +2821,8 @@ impl WorkspaceStage {
                         instance_id: pane.instance_id,
                         surface: &mut pane.surface,
                         outbox: &mut outbox,
+                        missing_tab_policy: self.missing_tab_policy,
+                        detach_sink: Rc::clone(&self.detach_requests),
                     };
                     widget.on_theme_or_locale(&mut ctx);
                 } else {
@@ -2843,75 +2900,17 @@ impl WorkspaceStage {
                     instance_id: pane.instance_id,
                     surface: &mut pane.surface,
                     outbox: &mut outbox,
+                    missing_tab_policy: self.missing_tab_policy,
+                    detach_sink: Rc::clone(&self.detach_requests),
                 };
-                for (tab_id, payload) in widget.dehydrate(&mut ctx) {
-                    let key = match tab_id {
-                        Some(tid) => WarmKey::tab(ws_id.clone(), pane_id.clone(), tid),
-                        None => WarmKey::pane(ws_id.clone(), pane_id.clone()),
-                    };
-                    warm_cache.store(key, payload);
+                if let Some(payload) = widget.dehydrate(&mut ctx) {
+                    warm_cache.store(WarmKey::pane(ws_id.clone(), pane_id.clone()), payload);
                 }
             }
             unmount_pane_runtime(&mut pane, window, reactive, host);
         }
         window.remove_node(self.stage_root);
         snapshot
-    }
-
-    fn request_instrument_picker(
-        &mut self,
-        pane_id: &PaneId,
-        tab_id: Option<TabId>,
-        purpose: InstrumentPickerPurpose,
-        window: &mut Window,
-        reactive: &mut ReactiveRuntime,
-        host: &WidgetHost,
-    ) {
-        let Some(pane) = self.panes.get(pane_id) else {
-            return;
-        };
-        let Some(widget) = pane.widget.as_ref() else {
-            return;
-        };
-        let Some(capability) = widget.descriptor().instrument_role.capability_spec() else {
-            return;
-        };
-        let current = tab_id
-            .as_ref()
-            .and_then(|tid| widget.selection_for_tab(tid))
-            .or_else(|| widget.active_selection());
-        let has_opener = host.actions.open_instrument_picker.borrow().is_some();
-        if !has_opener {
-            if matches!(purpose, InstrumentPickerPurpose::AddTab) {
-                let _ = self.add_tab(pane_id, None, true, window, reactive, host);
-            }
-            return;
-        }
-        let req = InstrumentPickerRequest {
-            pane_id: pane_id.clone(),
-            tab_id: tab_id.clone(),
-            current,
-            capability,
-            purpose,
-        };
-        let actions = Rc::clone(&self.actions);
-        let pid = pane_id.clone();
-        let dispatcher = host.dispatcher.clone();
-        let handle = host.open_instrument_picker(
-            req,
-            Box::new(move |selection| {
-                actions.borrow_mut().push(ChromeAction::PickedInstrument {
-                    pane_id: pid,
-                    tab_id,
-                    purpose,
-                    selection,
-                });
-                dispatcher.wake();
-            }),
-        );
-        if let Some(pane_mut) = self.panes.get_mut(pane_id) {
-            pane_mut.active_picker = Some(handle);
-        }
     }
 
     fn mount_pane_spec(
@@ -2939,7 +2938,7 @@ impl WorkspaceStage {
         };
 
         let retry_requested = Rc::new(RefCell::new(false));
-        let pick_requested = Rc::new(RefCell::new(false));
+        let action_requested = Rc::new(RefCell::new(false));
         let mut surface = {
             let mut ui = UiContext::new(env.window, Arc::clone(&theme));
             let mut s = WidgetSurface::mount(&mut ui, chrome.body_slot);
@@ -2947,17 +2946,16 @@ impl WorkspaceStage {
             s.set_retry_handler(Some(Rc::new(move || {
                 *flag.borrow_mut() = true;
             })));
-            let pick_flag = Rc::clone(&pick_requested);
+            let action_flag = Rc::clone(&action_requested);
             s.set_action_handler(Some(Rc::new(move || {
-                *pick_flag.borrow_mut() = true;
+                *action_flag.borrow_mut() = true;
             })));
             s
         };
 
         let widget_id_str = match &spec.content {
             PaneContentSpec::Empty => None,
-            PaneContentSpec::Widget { widget_id, .. }
-            | PaneContentSpec::TabbedWidget { widget_id, .. } => Some(widget_id.as_str()),
+            PaneContentSpec::Widget { widget_id, .. } => Some(widget_id.as_str()),
         };
 
         let mut outbox = WidgetOutbox::default();
@@ -2966,25 +2964,11 @@ impl WorkspaceStage {
             .map(|reg| {
                 let pane_warm =
                     warm_cache.take(&WarmKey::pane(self.workspace_id.clone(), spec.id.clone()));
-                let mut tab_warm = AHashMap::new();
-                if let PaneContentSpec::TabbedWidget { tabs, .. } = &spec.content {
-                    for tab in tabs {
-                        if let Some(payload) = warm_cache.take(&WarmKey::tab(
-                            self.workspace_id.clone(),
-                            spec.id.clone(),
-                            tab.id.clone(),
-                        )) {
-                            tab_warm.insert(tab.id.clone(), payload);
-                        }
-                    }
-                }
                 let payload = MountPayload {
+                    header_slot: chrome.header_slot,
                     body_slot: surface.content_slot(),
-                    toolbar_slot: chrome.toolbar_slot,
                     content: spec.content.clone(),
                     pane_warm,
-                    tab_warm,
-                    missing_policy: self.missing_tab_policy,
                 };
                 let mut ctx = WidgetContext {
                     ui: UiContext::new(env.window, Arc::clone(&theme)),
@@ -2995,6 +2979,8 @@ impl WorkspaceStage {
                     instance_id,
                     surface: &mut surface,
                     outbox: &mut outbox,
+                    missing_tab_policy: self.missing_tab_policy,
+                    detach_sink: Rc::clone(&self.detach_requests),
                 };
                 reg.mount(payload, &mut ctx)
             });
@@ -3016,18 +3002,7 @@ impl WorkspaceStage {
                 supports_follow,
                 effective_group,
             );
-            if let Some(w) = &widget {
-                if let Some(tabs) = w.tab_headers(env.host) {
-                    chrome.render_tab_strip(&mut ui, &env.host.language, tabs);
-                } else {
-                    let desc = w.descriptor();
-                    chrome.render_title_header(
-                        &mut ui,
-                        desc.icon,
-                        env.host.language.text(desc.display_name_key),
-                    );
-                }
-            } else {
+            if widget.is_none() {
                 chrome.render_empty_body(&mut ui, &env.host.language);
             }
         }
@@ -3043,9 +3018,8 @@ impl WorkspaceStage {
                 scope,
                 instance_id,
                 follow_group: effective_group,
-                active_picker: None,
                 retry_requested,
-                pick_requested,
+                action_requested,
             },
         );
     }
@@ -3054,71 +3028,18 @@ impl WorkspaceStage {
         &mut self,
         pane_id: &PaneId,
         outbox: WidgetOutbox,
-        window: &mut Window,
-        reactive: &mut ReactiveRuntime,
-        host: &WidgetHost,
+        _window: &mut Window,
+        _reactive: &mut ReactiveRuntime,
+        _host: &WidgetHost,
     ) {
         if outbox.config_dirty {
             self.document_dirty = true;
-        }
-        if outbox.tabs_dirty {
-            self.document_dirty = true;
-            if let Some(pane) = self.panes.get_mut(pane_id)
-                && let Some(widget) = pane.widget.as_ref()
-                && let Some(tabs) = widget.tab_headers(host)
-            {
-                let theme = host.current_theme(reactive);
-                let mut ui = UiContext::new(window, theme);
-                pane.chrome.sync_tab_strip(&mut ui, &host.language, tabs);
-            }
         }
         if let Some(selection) = outbox.publish_follow
             && let Some(group) = self.panes.get(pane_id).and_then(|p| p.follow_group)
         {
             self.follow_hub
                 .enqueue_publish(group, pane_id.clone(), selection);
-        }
-        if outbox.request_pick_active_tab {
-            let active_tab_id = self
-                .panes
-                .get(pane_id)
-                .and_then(|p| p.widget.as_ref())
-                .and_then(|w| w.active_tab_id());
-            if let Some(tid) = active_tab_id {
-                self.request_instrument_picker(
-                    pane_id,
-                    Some(tid),
-                    InstrumentPickerPurpose::ReplaceTab,
-                    window,
-                    reactive,
-                    host,
-                );
-            }
-        }
-    }
-
-    fn sync_tabs_for_catalog_change(
-        &mut self,
-        window: &mut Window,
-        reactive: &mut ReactiveRuntime,
-        host: &WidgetHost,
-    ) {
-        let mut theme: Option<Arc<ui::theme::Theme>> = None;
-        for pane in self.panes.values_mut() {
-            let Some(widget) = pane.widget.as_ref() else {
-                continue;
-            };
-            let Some(tabs) = widget.tab_headers(host) else {
-                continue;
-            };
-            if !pane.chrome.tabs_changed(&tabs) {
-                continue;
-            }
-            let t = theme
-                .get_or_insert_with(|| host.current_theme(reactive))
-                .clone();
-            let mut ui = UiContext::new(window, t);
-            pane.chrome.render_tab_strip(&mut ui, &host.language, tabs);
         }
     }
 
@@ -3162,6 +3083,8 @@ impl WorkspaceStage {
                         instance_id: pane.instance_id,
                         surface: &mut pane.surface,
                         outbox: &mut outbox,
+                        missing_tab_policy: self.missing_tab_policy,
+                        detach_sink: Rc::clone(&self.detach_requests),
                     };
                     widget.on_follow_instrument(&broadcast.selection, &mut ctx)
                 };
@@ -4069,7 +3992,6 @@ fn unmount_pane_runtime(
     reactive: &mut ReactiveRuntime,
     host: &WidgetHost,
 ) {
-    pane.active_picker.take();
     if let Some(mut widget) = pane.widget.take() {
         let mut outbox = WidgetOutbox::default();
         let theme = host.current_theme(reactive);
@@ -4082,6 +4004,8 @@ fn unmount_pane_runtime(
             instance_id: pane.instance_id,
             surface: &mut pane.surface,
             outbox: &mut outbox,
+            missing_tab_policy: FollowMissingTabPolicy::PreviewSlot,
+            detach_sink: Rc::new(RefCell::new(Vec::new())),
         };
         widget.unmount(&mut ctx);
     }
@@ -4501,17 +4425,17 @@ impl WorkspaceManager {
         ok
     }
 
-    pub fn drag_tab_out_to_split(
+    pub fn detach_and_split(
         &mut self,
         source_pane: &PaneId,
-        tab_id: &TabId,
+        token: &str,
         target_pane: &PaneId,
         zone: DockZone,
         env: &mut StageEnv<'_>,
     ) -> Option<PaneId> {
-        let id = self.active_stage.drag_tab_out_to_split(
+        let id = self.active_stage.detach_and_split(
             source_pane,
-            tab_id,
+            token,
             target_pane,
             zone,
             env,
@@ -4521,6 +4445,28 @@ impl WorkspaceManager {
             self.emit_save();
         }
         Some(id)
+    }
+
+    pub fn detach_and_merge(
+        &mut self,
+        source_pane: &PaneId,
+        token: &str,
+        target_pane: &PaneId,
+        drop_pos: LogicalPoint,
+        env: &mut StageEnv<'_>,
+    ) -> bool {
+        let ok = self.active_stage.detach_and_merge(
+            source_pane,
+            token,
+            target_pane,
+            drop_pos,
+            env,
+            &mut self.warm_cache,
+        );
+        if ok && self.active_stage.take_document_dirty() {
+            self.emit_save();
+        }
+        ok
     }
 
     fn emit_save(&mut self) {

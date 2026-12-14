@@ -19,14 +19,13 @@ use ui::{
 };
 
 use crate::{
-    contract::{InstrumentTabWidget, Widget},
+    contract::Widget,
     follow::FollowMissingTabPolicy,
     identity::PaneId,
     pane::WorkspaceManager,
     persistence::{
-        InstrumentTabSpec, PaneContentSpec, PaneSpec, VersionedWidgetConfig,
-        WORKSPACES_SCHEMA_VERSION, WorkspaceEntry, WorkspaceId, WorkspaceLayout,
-        WorkspacesDocument,
+        PaneContentSpec, PaneSpec, VersionedWidgetConfig, WORKSPACES_SCHEMA_VERSION,
+        WorkspaceEntry, WorkspaceId, WorkspaceLayout, WorkspacesDocument,
     },
     registry::WidgetRegistry,
     services::{PickerHandle, ServiceMap, WidgetHost},
@@ -60,45 +59,6 @@ impl WidgetTestHarness {
             content: PaneContentSpec::Widget {
                 widget_id: SmolStr::new(W::DESCRIPTOR.id.as_str()),
                 config: Some(encoded),
-            },
-            follow_group: None,
-        };
-        let ws_id = WorkspaceId::generate();
-        let doc = WorkspacesDocument {
-            schema_version: WORKSPACES_SCHEMA_VERSION,
-            active: Some(ws_id.clone()),
-            entries: vec![WorkspaceEntry {
-                id: ws_id,
-                name: SmolStr::new_static("Test"),
-                layout: WorkspaceLayout::Pane { pane },
-            }],
-            widget_defaults: Default::default(),
-        };
-        Self::for_workspace(
-            registry,
-            doc,
-            LogicalSize::new(px(1280.0), px(800.0)),
-            HeadlessBackend::WgpuAuto,
-            setup_services,
-        )
-    }
-
-    pub fn for_tabbed_widget<W: InstrumentTabWidget>(
-        tabs: Vec<InstrumentTabSpec>,
-        active_tab: usize,
-        setup_services: impl FnOnce(&tokio::runtime::Handle, &ServiceMap, &mut WidgetHost),
-    ) -> Self {
-        let mut registry = WidgetRegistry::new();
-        registry
-            .register_tabbed::<W>()
-            .expect("register tabbed widget in harness");
-        let pane_id = PaneId::generate();
-        let pane = PaneSpec {
-            id: pane_id.clone(),
-            content: PaneContentSpec::TabbedWidget {
-                widget_id: SmolStr::new(W::DESCRIPTOR.id.as_str()),
-                tabs,
-                active_tab,
             },
             follow_group: None,
         };
@@ -239,7 +199,7 @@ impl WidgetTestHarness {
     pub fn pump_until_idle(&mut self, max_frames: usize) -> FrameOutcome {
         for _ in 0..max_frames {
             let outcome = self.pump_frame(16.6);
-            if outcome.idle {
+            if outcome.idle && !self.window().has_active_animations() {
                 return outcome;
             }
         }

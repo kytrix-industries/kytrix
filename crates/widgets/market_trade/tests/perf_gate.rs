@@ -400,22 +400,16 @@ fn perf_gate_suite() {
     let sel = InstrumentSelection::new(listing);
     let mut registry = WidgetRegistry::new();
     registry
-        .register_tabbed::<MarketTradeWidget>()
+        .register_widget::<MarketTradeWidget>()
         .expect("register market_trade");
     let pane_id = PaneId::generate();
+    let tabs_cfg =
+        InstrumentTabsConfig::single_with_config(Some(sel), MarketTradeTabConfig::default());
     let pane = widget::persistence::PaneSpec {
         id: pane_id,
-        content: widget::persistence::PaneContentSpec::TabbedWidget {
+        content: widget::persistence::PaneContentSpec::Widget {
             widget_id: SmolStr::new(MarketTradeWidget::DESCRIPTOR.id.as_str()),
-            tabs: vec![widget::persistence::InstrumentTabSpec {
-                id: TabId::generate(),
-                selection: Some(sel),
-                pinned: true,
-                config: Some(
-                    VersionedWidgetConfig::encode(&MarketTradeTabConfig::default()).unwrap(),
-                ),
-            }],
-            active_tab: 0,
+            config: Some(VersionedWidgetConfig::encode(&tabs_cfg).unwrap()),
         },
         follow_group: None,
     };
@@ -563,12 +557,12 @@ fn perf_gate_suite() {
     harness.pump_until_idle(80);
 
     let slot_rect = {
-        let host = harness
+        let w = harness
             .manager
             .stage()
-            .pane_widget_ref::<TabbedInstrumentHost<MarketTradeWidget>>(&harness.primary_pane)
-            .expect("market_trade host");
-        harness.rect_of(host.view().lane_slot_node(StreamLane::Primary))
+            .pane_widget_ref::<MarketTradeWidget>(&harness.primary_pane)
+            .expect("market_trade widget");
+        harness.rect_of(w.lane_slot_node(StreamLane::Primary))
     };
 
     let nodes_before_scroll = harness.dom_nodes().len();
@@ -659,12 +653,12 @@ fn perf_gate_suite() {
     });
 
     let split_btn_rect = {
-        let host = harness
+        let w = harness
             .manager
             .stage()
-            .pane_widget_ref::<TabbedInstrumentHost<MarketTradeWidget>>(&harness.primary_pane)
-            .expect("market_trade host");
-        harness.rect_of(host.view().mode_button_node(MarketTradeDisplayMode::Split))
+            .pane_widget_ref::<MarketTradeWidget>(&harness.primary_pane)
+            .expect("market_trade widget");
+        harness.rect_of(w.mode_button_node(MarketTradeDisplayMode::Split))
     };
     harness.click(
         split_btn_rect.origin.x.value() + split_btn_rect.size.width.value() * 0.5,

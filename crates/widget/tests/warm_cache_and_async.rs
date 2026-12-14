@@ -19,7 +19,6 @@ use ui::{
     runtime::types::Dispatcher,
     style::LayoutStyle,
     theme::{ThemeConfig, ThemeSignal},
-    tree::NodeId,
 };
 use widget::prelude::*;
 
@@ -55,36 +54,18 @@ struct WarmCandleState {
     candle_width: f32,
 }
 
-struct WarmCandleWidget {
+struct WarmCandleBody {
     streaming: bool,
     tracker: Arc<WarmTracker>,
 }
 
-impl InstrumentTabWidget for WarmCandleWidget {
+impl InstrumentTabBehavior for WarmCandleBody {
     type TabConfig = WarmCfg;
     type TabWarm = WarmCandleState;
 
-    const DESCRIPTOR: WidgetDescriptor = WidgetDescriptor::new(
-        WidgetId::new_static("test.warm_candle"),
-        "widget.mock.candle",
-        WidgetCategory::Market,
-        IconName::Terminal,
-        WidgetConfigSchemaVersion::V1,
-    )
-    .with_instrument_role(InstrumentRole::TabbedFollow(InstrumentCapabilitySpec::new(
-        CapabilityId::Candlesticks,
-    )));
-
-    fn mount_view(_body_slot: NodeId, _toolbar_slot: NodeId, ctx: &mut WidgetContext<'_>) -> Self {
-        Self {
-            streaming: false,
-            tracker: ctx.host.service::<WarmTracker>().expect("tracker service"),
-        }
-    }
-
     fn activate_tab(
         &mut self,
-        tab: &mut TabSlot<Self::TabConfig, Self::TabWarm>,
+        tab: &mut InstrumentTabSlot<Self::TabConfig, Self::TabWarm>,
         _ctx: &mut WidgetContext<'_>,
     ) {
         if let Some(warm) = &tab.warm
@@ -106,13 +87,114 @@ impl InstrumentTabWidget for WarmCandleWidget {
 
     fn deactivate_tab(
         &mut self,
-        _tab: &mut TabSlot<Self::TabConfig, Self::TabWarm>,
+        _tab: &mut InstrumentTabSlot<Self::TabConfig, Self::TabWarm>,
         _ctx: &mut WidgetContext<'_>,
     ) {
         if self.streaming {
             self.streaming = false;
             self.tracker.active_streams.fetch_sub(1, Ordering::SeqCst);
         }
+    }
+}
+
+struct WarmCandleWidget {
+    tabs: InstrumentTabs<WarmCfg, WarmCandleState>,
+    body: WarmCandleBody,
+}
+
+impl WarmCandleWidget {
+    const CAPABILITY: InstrumentCapabilitySpec =
+        InstrumentCapabilitySpec::new(CapabilityId::Candlesticks);
+
+    fn tabs(&self) -> &InstrumentTabs<WarmCfg, WarmCandleState> {
+        &self.tabs
+    }
+
+    fn replace_tab_selection(
+        &mut self,
+        tab_id: &TabId,
+        selection: InstrumentSelection,
+        ctx: &mut WidgetContext<'_>,
+    ) -> bool {
+        self.tabs
+            .replace_tab_selection(tab_id, selection, true, &mut self.body, ctx)
+    }
+
+    fn add_tab(
+        &mut self,
+        selection: Option<InstrumentSelection>,
+        pinned: bool,
+        ctx: &mut WidgetContext<'_>,
+    ) -> TabId {
+        self.tabs
+            .add_tab(selection, pinned, true, &mut self.body, ctx)
+    }
+
+    fn activate_tab_by_id(&mut self, tab_id: &TabId, ctx: &mut WidgetContext<'_>) -> bool {
+        self.tabs.activate_tab_by_id(tab_id, &mut self.body, ctx)
+    }
+}
+
+impl Widget for WarmCandleWidget {
+    type Config = InstrumentTabsConfig<WarmCfg>;
+    type Warm = InstrumentTabsWarm<WarmCandleState>;
+
+    const DESCRIPTOR: WidgetDescriptor = WidgetDescriptor::new(
+        WidgetId::new_static("test.warm_candle"),
+        "widget.mock.candle",
+        WidgetCategory::Market,
+        IconName::Terminal,
+        WidgetConfigSchemaVersion::V1,
+    )
+    .with_instrument_role(InstrumentRole::Follow(Self::CAPABILITY));
+
+    fn mount(init: WidgetInit<Self::Config, Self::Warm>, ctx: &mut WidgetContext<'_>) -> Self {
+        let mut body = WarmCandleBody {
+            streaming: false,
+            tracker: ctx.host.service::<WarmTracker>().expect("tracker service"),
+        };
+        let tabs = InstrumentTabs::mount(
+            init.header_slot,
+            init.config,
+            init.warm,
+            InstrumentTabsOptions {
+                widget_id: Self::DESCRIPTOR.id.clone(),
+                capability: Self::CAPABILITY,
+                allow_duplicate_instruments: true,
+            },
+            &mut body,
+            ctx,
+        );
+        Self { tabs, body }
+    }
+
+    fn poll_async(&mut self, ctx: &mut WidgetContext<'_>) {
+        self.tabs.poll_async(&mut self.body, ctx);
+    }
+
+    fn on_theme_or_locale(&mut self, ctx: &mut WidgetContext<'_>) {
+        self.tabs.on_theme_or_locale(&mut self.body, ctx);
+    }
+
+    fn on_follow_instrument(
+        &mut self,
+        selection: &InstrumentSelection,
+        ctx: &mut WidgetContext<'_>,
+    ) -> FollowOutcome {
+        self.tabs
+            .on_follow_instrument(selection, &mut self.body, ctx)
+    }
+
+    fn config(&self) -> Self::Config {
+        self.tabs.config()
+    }
+
+    fn dehydrate(&mut self, ctx: &mut WidgetContext<'_>) -> Option<Self::Warm> {
+        self.tabs.dehydrate(&mut self.body, ctx)
+    }
+
+    fn unmount(&mut self, ctx: &mut WidgetContext<'_>) {
+        self.tabs.unmount(&mut self.body, ctx);
     }
 }
 
@@ -146,7 +228,7 @@ fn background_workspace_warm_cache_stops_streams_and_restores_on_frame_one() {
 
     let mut registry = WidgetRegistry::new();
     registry
-        .register_tabbed::<WarmCandleWidget>()
+        .register_widget::<WarmCandleWidget>()
         .expect("register");
 
     let canvas = {
@@ -168,7 +250,7 @@ fn background_workspace_warm_cache_stops_streams_and_restores_on_frame_one() {
     };
     let ws1 = manager.active_id().clone();
     let p1 = manager.stage().pane_ids()[0].clone();
-    {
+    let (t1, t2) = {
         let (window, reactive) = headless.window_and_reactive_mut(win).expect("win");
         assert!(manager.set_pane_widget(
             &p1,
@@ -178,18 +260,35 @@ fn background_workspace_warm_cache_stops_streams_and_restores_on_frame_one() {
             &registry,
             &host,
         ));
-        let t1 = manager.stage().pane_tab_headers(&p1, &host).expect("t1")[0]
-            .id
+        let t1 = manager
+            .stage()
+            .pane_widget_ref::<WarmCandleWidget>(&p1)
+            .expect("w")
+            .tabs()
+            .tab_ids()[0]
             .clone();
-        assert!(manager.stage_mut().replace_tab_selection(
-            &p1,
-            &t1,
-            sel('a'),
-            window,
-            reactive,
-            &host
-        ));
-    }
+        assert_eq!(
+            manager.stage_mut().with_pane_widget(
+                &p1,
+                window,
+                reactive,
+                &host,
+                |any, ctx| {
+                    let w = any.downcast_mut::<WarmCandleWidget>().expect("w");
+                    w.replace_tab_selection(&t1, sel('a'), ctx)
+                },
+            ),
+            Some(true)
+        );
+        let t2 = manager
+            .stage_mut()
+            .with_pane_widget(&p1, window, reactive, &host, |any, ctx| {
+                let w = any.downcast_mut::<WarmCandleWidget>().expect("w");
+                w.add_tab(Some(sel('b')), true, ctx)
+            })
+            .expect("t2");
+        (t1, t2)
+    };
     assert_eq!(tracker.active_streams.load(Ordering::SeqCst), 1);
     assert_eq!(tracker.warm_hits.load(Ordering::SeqCst), 0);
 
@@ -218,6 +317,29 @@ fn background_workspace_warm_cache_stops_streams_and_restores_on_frame_one() {
         assert!(manager.switch_workspace(&ws1, window, reactive, &registry, &host));
     }
     assert_eq!(tracker.warm_hits.load(Ordering::SeqCst), 1);
+    assert_eq!(tracker.active_streams.load(Ordering::SeqCst), 1);
+    assert_eq!(
+        manager
+            .stage()
+            .pane_widget_ref::<WarmCandleWidget>(&p1)
+            .expect("w")
+            .tabs()
+            .active_tab_id(),
+        Some(t2)
+    );
+    {
+        let (window, reactive) = headless.window_and_reactive_mut(win).expect("win");
+        assert_eq!(
+            manager
+                .stage_mut()
+                .with_pane_widget(&p1, window, reactive, &host, |any, ctx| {
+                    let w = any.downcast_mut::<WarmCandleWidget>().expect("w");
+                    w.activate_tab_by_id(&t1, ctx)
+                }),
+            Some(true)
+        );
+    }
+    assert_eq!(tracker.warm_hits.load(Ordering::SeqCst), 2);
     assert_eq!(tracker.active_streams.load(Ordering::SeqCst), 1);
 }
 
@@ -346,7 +468,7 @@ fn workspace_manager_round_trips_through_debounced_workspace_store() {
     }));
     let mut registry = WidgetRegistry::new();
     registry
-        .register_tabbed::<WarmCandleWidget>()
+        .register_widget::<WarmCandleWidget>()
         .expect("register");
 
     let canvas = {

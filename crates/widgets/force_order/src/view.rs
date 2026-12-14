@@ -310,7 +310,7 @@ struct ActivePopupDom {
 }
 
 pub struct ForceOrderView {
-    toolbar_slot: NodeId,
+    header_slot: NodeId,
     body_root: NodeId,
     audio_btn: IconButtonNodes,
     filter_bar: NodeId,
@@ -388,7 +388,7 @@ pub struct ForceOrderView {
 impl ForceOrderView {
     pub fn mount(
         body_slot: NodeId,
-        toolbar_slot: NodeId,
+        header_slot: NodeId,
         ui: &mut UiContext<'_>,
         lang: &LanguageState,
         config: &ForceOrderConfig,
@@ -400,7 +400,7 @@ impl ForceOrderView {
 
         let audio_btn = mount_pane_toolbar(
             ui,
-            toolbar_slot,
+            header_slot,
             lang,
             config.audio_enabled,
             Rc::clone(&actions),
@@ -876,7 +876,7 @@ impl ForceOrderView {
             });
 
         Self {
-            toolbar_slot,
+            header_slot,
             body_root,
             audio_btn,
             filter_bar,
@@ -960,8 +960,8 @@ impl ForceOrderView {
         self.actions.borrow_mut().clear();
     }
 
-    pub const fn toolbar_slot_node(&self) -> NodeId {
-        self.toolbar_slot
+    pub const fn header_slot_node(&self) -> NodeId {
+        self.header_slot
     }
 
     pub const fn body_root(&self) -> NodeId {
@@ -2440,10 +2440,10 @@ impl ForceOrderView {
         let div = theme.palette.divider;
         let muted = theme.palette.text_muted;
 
-        ui.clear_children(self.toolbar_slot);
+        ui.clear_children(self.header_slot);
         let audio_btn = mount_pane_toolbar(
             ui,
-            self.toolbar_slot,
+            self.header_slot,
             lang,
             config.audio_enabled,
             Rc::clone(&self.actions),
@@ -2677,14 +2677,14 @@ fn make_audio_button_spec(lang: &LanguageState, enabled: bool) -> IconButton {
 
 fn mount_pane_toolbar(
     ui: &mut UiContext<'_>,
-    toolbar_slot: NodeId,
+    header_slot: NodeId,
     lang: &LanguageState,
     audio_enabled: bool,
     actions: Rc<RefCell<Vec<ViewAction>>>,
 ) -> IconButtonNodes {
     let nodes = make_audio_button_spec(lang, audio_enabled).mount_with_nodes(
         ui,
-        toolbar_slot,
+        header_slot,
         move || {
             actions.borrow_mut().push(ViewAction::ToggleAudioMenu);
         },

@@ -522,7 +522,6 @@ fn signed_out_sign_in_silent_initial_snapshot_categories_timezone_and_link_open(
     assert_contains_text(harness.window(), "2023-11-14 22:13:20");
 
     harness.set_language(Locale::ZhCn);
-    assert_contains_text(harness.window(), "新闻");
     assert_contains_text(harness.window(), "综合");
     assert_contains_text(harness.window(), "加密货币");
     assert_contains_text(harness.window(), "政治");

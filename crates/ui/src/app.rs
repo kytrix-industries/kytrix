@@ -267,6 +267,9 @@ impl Window {
     pub fn is_alive(&self, node: NodeId) -> bool {
         self.tree.is_alive(node)
     }
+    pub const fn live_node_count(&self) -> usize {
+        self.tree.live_count()
+    }
     pub fn parent(&self, node: NodeId) -> Option<NodeId> {
         self.tree.parent(node)
     }
@@ -342,6 +345,18 @@ impl Window {
         self.tree.reparent(child, new_parent)?;
         self.mark_scene_dirty();
         Ok(())
+    }
+    pub fn reorder_child(
+        &mut self,
+        parent: NodeId,
+        child: NodeId,
+        target_index: usize,
+    ) -> Result<bool, NodeError> {
+        let moved = self.tree.reorder_child(parent, child, target_index)?;
+        if moved {
+            self.mark_scene_dirty();
+        }
+        Ok(moved)
     }
     pub fn clear_children(&mut self, parent: NodeId) {
         let children = self.children(parent);

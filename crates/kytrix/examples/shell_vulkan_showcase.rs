@@ -47,10 +47,11 @@ use ui::{
 use url::Url;
 use widget::{
     descriptor::{InstrumentCapabilitySpec, InstrumentKindFilter},
+    instrument_tabs::{DefaultTabConfig, InstrumentTabEntry, InstrumentTabsConfig},
     persistence::{
-        FollowGroup, InstrumentTabSpec, PaneContentSpec, PaneId, PaneSpec, SplitOrientation,
-        SplitRatio, WORKSPACES_SCHEMA_VERSION, WorkspaceEntry, WorkspaceId, WorkspaceLayout,
-        WorkspacesDocument,
+        FollowGroup, PaneContentSpec, PaneId, PaneSpec, SplitOrientation, SplitRatio,
+        VersionedWidgetConfig, WORKSPACES_SCHEMA_VERSION, WorkspaceEntry, WorkspaceId,
+        WorkspaceLayout, WorkspacesDocument,
     },
     services::{InstrumentPickerPurpose, InstrumentPickerRequest},
 };
@@ -359,24 +360,27 @@ fn build_workspace_doc(
     btc_perp: InstrumentSelection,
     eth_perp: InstrumentSelection,
 ) -> WorkspacesDocument {
+    let candle_tabs = InstrumentTabsConfig::<DefaultTabConfig>::from_tabs(
+        vec![
+            InstrumentTabEntry::with_selection(btc_perp.clone(), true),
+            InstrumentTabEntry::with_selection(eth_perp, true),
+        ],
+        0,
+    );
     let candle_pane = PaneSpec {
         id: PaneId::generate(),
-        content: PaneContentSpec::TabbedWidget {
+        content: PaneContentSpec::Widget {
             widget_id: SmolStr::new_static("kytrix.candlestick"),
-            tabs: vec![
-                InstrumentTabSpec::with_selection(btc_perp.clone(), true),
-                InstrumentTabSpec::with_selection(eth_perp, true),
-            ],
-            active_tab: 0,
+            config: Some(VersionedWidgetConfig::encode(&candle_tabs).expect("candle tabs")),
         },
         follow_group: Some(FollowGroup::GROUP_1),
     };
+    let book_tabs = InstrumentTabsConfig::<DefaultTabConfig>::single(btc_perp);
     let book_pane = PaneSpec {
         id: PaneId::generate(),
-        content: PaneContentSpec::TabbedWidget {
+        content: PaneContentSpec::Widget {
             widget_id: SmolStr::new_static("kytrix.order_book"),
-            tabs: vec![InstrumentTabSpec::with_selection(btc_perp, true)],
-            active_tab: 0,
+            config: Some(VersionedWidgetConfig::encode(&book_tabs).expect("book tabs")),
         },
         follow_group: Some(FollowGroup::GROUP_1),
     };

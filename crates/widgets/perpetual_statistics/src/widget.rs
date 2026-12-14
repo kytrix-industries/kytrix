@@ -1,4 +1,5 @@
 use std::{
+    any::Any,
     cell::{Cell, RefCell},
     marker::PhantomData,
     rc::Rc,
@@ -133,7 +134,7 @@ enum WaitingKind {
     NoData,
 }
 
-pub struct PerpetualStatisticsWidget<M: PerpetualStatisticsMetric> {
+struct PerpetualStatisticsBody<M: PerpetualStatisticsMetric> {
     toolbar_slot: NodeId,
     body_root: NodeId,
     legend_strip: NodeId,
@@ -173,9 +174,76 @@ pub struct PerpetualStatisticsWidget<M: PerpetualStatisticsMetric> {
     _metric: PhantomData<fn() -> M>,
 }
 
-impl<M: PerpetualStatisticsMetric> InstrumentTabWidget for PerpetualStatisticsWidget<M> {
-    type TabConfig = PerpetualStatisticsTabConfig;
-    type TabWarm = PerpetualStatisticsWarm;
+pub struct PerpetualStatisticsWidget<M: PerpetualStatisticsMetric> {
+    header_slot: NodeId,
+    body_slot: NodeId,
+    tabs: InstrumentTabs<PerpetualStatisticsTabConfig, PerpetualStatisticsWarm>,
+    body: PerpetualStatisticsBody<M>,
+}
+
+impl<M: PerpetualStatisticsMetric> PerpetualStatisticsWidget<M> {
+    pub const fn tabs(
+        &self,
+    ) -> &InstrumentTabs<PerpetualStatisticsTabConfig, PerpetualStatisticsWarm> {
+        &self.tabs
+    }
+
+    pub const fn tab_strip(&self) -> &PaneTabStrip {
+        self.tabs.strip()
+    }
+
+    pub fn tab_labels(&self, host: &WidgetHost) -> Vec<SmolStr> {
+        self.tabs.tab_labels(&self.body, host)
+    }
+
+    pub fn activate_tab_by_id(&mut self, tab_id: &TabId, ctx: &mut WidgetContext<'_>) -> bool {
+        self.tabs.activate_tab_by_id(tab_id, &mut self.body, ctx)
+    }
+
+    pub fn add_tab(
+        &mut self,
+        selection: Option<InstrumentSelection>,
+        pinned: bool,
+        open_picker_if_empty: bool,
+        ctx: &mut WidgetContext<'_>,
+    ) -> TabId {
+        self.tabs
+            .add_tab(selection, pinned, open_picker_if_empty, &mut self.body, ctx)
+    }
+
+    pub fn close_tab(&mut self, tab_id: &TabId, ctx: &mut WidgetContext<'_>) -> bool {
+        self.tabs.close_tab(tab_id, &mut self.body, ctx)
+    }
+
+    pub fn pin_tab(&mut self, tab_id: &TabId, ctx: &mut WidgetContext<'_>) -> bool {
+        self.tabs.pin_tab(tab_id, &mut self.body, ctx)
+    }
+
+    pub fn replace_tab_selection(
+        &mut self,
+        tab_id: &TabId,
+        selection: InstrumentSelection,
+        local_user: bool,
+        ctx: &mut WidgetContext<'_>,
+    ) -> bool {
+        self.tabs
+            .replace_tab_selection(tab_id, selection, local_user, &mut self.body, ctx)
+    }
+
+    pub fn reorder_tab(
+        &mut self,
+        from_index: usize,
+        to_index: usize,
+        ctx: &mut WidgetContext<'_>,
+    ) -> bool {
+        self.tabs
+            .reorder_tab(from_index, to_index, &mut self.body, ctx)
+    }
+}
+
+impl<M: PerpetualStatisticsMetric> Widget for PerpetualStatisticsWidget<M> {
+    type Config = InstrumentTabsConfig<PerpetualStatisticsTabConfig>;
+    type Warm = InstrumentTabsWarm<PerpetualStatisticsWarm>;
 
     const DESCRIPTOR: WidgetDescriptor = WidgetDescriptor::new(
         M::ID,
@@ -185,12 +253,110 @@ impl<M: PerpetualStatisticsMetric> InstrumentTabWidget for PerpetualStatisticsWi
         WidgetConfigSchemaVersion::V1,
     )
     .with_description(M::DESCRIPTION_KEY)
-    .with_instrument_role(InstrumentRole::TabbedFollow(
+    .with_instrument_role(InstrumentRole::Follow(
         InstrumentCapabilitySpec::new(M::METRIC.capability())
             .with_kind_filter(InstrumentKindFilter::PerpetualOnly),
     ))
     .with_min_size(280.0, 220.0);
 
+    fn mount(init: WidgetInit<Self::Config, Self::Warm>, ctx: &mut WidgetContext<'_>) -> Self {
+        let slots = mount_split_header(&mut ctx.ui, init.header_slot);
+        let mut body =
+            PerpetualStatisticsBody::mount_view(init.body_slot, slots.trailing, ctx);
+        let options = InstrumentTabsOptions {
+            widget_id: Self::DESCRIPTOR.id,
+            capability: InstrumentCapabilitySpec::new(M::METRIC.capability())
+                .with_kind_filter(InstrumentKindFilter::PerpetualOnly),
+            allow_duplicate_instruments: false,
+        };
+        let tabs = InstrumentTabs::mount(
+            slots.leading,
+            init.config,
+            init.warm,
+            options,
+            &mut body,
+            ctx,
+        );
+        Self {
+            header_slot: init.header_slot,
+            body_slot: init.body_slot,
+            tabs,
+            body,
+        }
+    }
+
+    fn poll_async(&mut self, ctx: &mut WidgetContext<'_>) {
+        self.tabs.poll_async(&mut self.body, ctx);
+    }
+
+    fn retry(&mut self, ctx: &mut WidgetContext<'_>) {
+        self.tabs.retry(&mut self.body, ctx);
+    }
+
+    fn on_surface_action(&mut self, ctx: &mut WidgetContext<'_>) {
+        self.tabs.on_surface_action(&mut self.body, ctx);
+    }
+
+    fn on_theme_or_locale(&mut self, ctx: &mut WidgetContext<'_>) {
+        self.tabs.on_theme_or_locale(&mut self.body, ctx);
+    }
+
+    fn active_selection(&self) -> Option<InstrumentSelection> {
+        self.tabs.active_selection()
+    }
+
+    fn on_follow_instrument(
+        &mut self,
+        selection: &InstrumentSelection,
+        ctx: &mut WidgetContext<'_>,
+    ) -> FollowOutcome {
+        self.tabs
+            .on_follow_instrument(selection, &mut self.body, ctx)
+    }
+
+    fn peek_detach(&self, token: &str) -> Option<DetachProbe> {
+        self.tabs.peek_detach(token)
+    }
+
+    fn can_accept_merge(&self, probe: &DetachProbe, ctx: &WidgetContext<'_>) -> bool {
+        self.tabs.can_accept_merge(probe, &self.body, ctx)
+    }
+
+    fn detach_item(
+        &mut self,
+        token: &str,
+        mode: DetachMode,
+        ctx: &mut WidgetContext<'_>,
+    ) -> Option<DetachedItem> {
+        self.tabs.detach_item(token, mode, &mut self.body, ctx)
+    }
+
+    fn accept_merge(
+        &mut self,
+        payload: Box<dyn Any>,
+        drop_pos: LogicalPoint,
+        ctx: &mut WidgetContext<'_>,
+    ) -> bool {
+        self.tabs
+            .accept_merge(payload, drop_pos, &mut self.body, ctx)
+    }
+
+    fn config(&self) -> Self::Config {
+        self.tabs.config()
+    }
+
+    fn dehydrate(&mut self, ctx: &mut WidgetContext<'_>) -> Option<Self::Warm> {
+        self.tabs.dehydrate(&mut self.body, ctx)
+    }
+
+    fn unmount(&mut self, ctx: &mut WidgetContext<'_>) {
+        self.tabs.unmount(&mut self.body, ctx);
+        ctx.ui.clear_children(self.header_slot);
+        ctx.ui.clear_children(self.body_slot);
+    }
+}
+
+impl<M: PerpetualStatisticsMetric> PerpetualStatisticsBody<M> {
     fn mount_view(body_slot: NodeId, toolbar_slot: NodeId, ctx: &mut WidgetContext<'_>) -> Self {
         let divider_col = ctx.ui.theme.palette.divider;
 
@@ -410,15 +576,24 @@ impl<M: PerpetualStatisticsMetric> InstrumentTabWidget for PerpetualStatisticsWi
             _metric: PhantomData,
         }
     }
+}
 
-    fn accepts_instrument(&self, selection: &InstrumentSelection, ctx: &WidgetContext<'_>) -> bool {
-        let Some(spec) = Self::DESCRIPTOR.instrument_role.capability_spec() else {
-            return false;
-        };
-        if !spec.accepts_venue(selection.listing.route.venue) {
+impl<M: PerpetualStatisticsMetric> InstrumentTabBehavior for PerpetualStatisticsBody<M> {
+    type TabConfig = PerpetualStatisticsTabConfig;
+    type TabWarm = PerpetualStatisticsWarm;
+
+    fn accepts_instrument(
+        &self,
+        selection: &InstrumentSelection,
+        capability: InstrumentCapabilitySpec,
+        ctx: &WidgetContext<'_>,
+    ) -> bool {
+        if !capability.accepts_venue(selection.listing.route.venue) {
             return false;
         }
-        if !venues_supporting(spec.required_capability).contains(&selection.listing.route.venue) {
+        if !venues_supporting(capability.required_capability)
+            .contains(&selection.listing.route.venue)
+        {
             return false;
         }
         let Some(catalog) = ctx.host.service::<dyn CatalogReader>() else {
@@ -428,12 +603,12 @@ impl<M: PerpetualStatisticsMetric> InstrumentTabWidget for PerpetualStatisticsWi
         let Some(scope) = snapshot.scope(&selection.listing.route) else {
             return false;
         };
-        if !scope.capabilities.contains(spec.required_capability) {
+        if !scope.capabilities.contains(capability.required_capability) {
             return false;
         }
         match snapshot.get(&selection.listing) {
             Some(listing) => {
-                spec.kind_filter.matches(listing.kind) && !listing.status.is_terminal()
+                capability.kind_filter.matches(listing.kind) && !listing.status.is_terminal()
             }
             None => false,
         }
@@ -452,7 +627,7 @@ impl<M: PerpetualStatisticsMetric> InstrumentTabWidget for PerpetualStatisticsWi
 
     fn activate_tab(
         &mut self,
-        tab: &mut TabSlot<Self::TabConfig, Self::TabWarm>,
+        tab: &mut InstrumentTabSlot<Self::TabConfig, Self::TabWarm>,
         ctx: &mut WidgetContext<'_>,
     ) {
         self.streams.stop_all();
@@ -543,7 +718,7 @@ impl<M: PerpetualStatisticsMetric> InstrumentTabWidget for PerpetualStatisticsWi
 
     fn deactivate_tab(
         &mut self,
-        tab: &mut TabSlot<Self::TabConfig, Self::TabWarm>,
+        tab: &mut InstrumentTabSlot<Self::TabConfig, Self::TabWarm>,
         ctx: &mut WidgetContext<'_>,
     ) {
         self.streams.stop_all();
@@ -567,9 +742,9 @@ impl<M: PerpetualStatisticsMetric> InstrumentTabWidget for PerpetualStatisticsWi
         }
     }
 
-    fn poll_async(
+    fn poll_active(
         &mut self,
-        active_tab: &mut TabSlot<Self::TabConfig, Self::TabWarm>,
+        active_tab: &mut InstrumentTabSlot<Self::TabConfig, Self::TabWarm>,
         ctx: &mut WidgetContext<'_>,
     ) {
         if self.pending_config_dirty {
@@ -756,7 +931,7 @@ impl<M: PerpetualStatisticsMetric> InstrumentTabWidget for PerpetualStatisticsWi
 
     fn retry_active(
         &mut self,
-        active_tab: &mut TabSlot<Self::TabConfig, Self::TabWarm>,
+        active_tab: &mut InstrumentTabSlot<Self::TabConfig, Self::TabWarm>,
         ctx: &mut WidgetContext<'_>,
     ) {
         self.activate_tab(active_tab, ctx);
@@ -764,7 +939,7 @@ impl<M: PerpetualStatisticsMetric> InstrumentTabWidget for PerpetualStatisticsWi
 
     fn on_theme_or_locale(
         &mut self,
-        active_tab: &mut TabSlot<Self::TabConfig, Self::TabWarm>,
+        active_tab: &mut InstrumentTabSlot<Self::TabConfig, Self::TabWarm>,
         ctx: &mut WidgetContext<'_>,
     ) {
         self.last_time_zone = ctx.host.current_time_zone(ctx.reactive);
@@ -794,7 +969,7 @@ impl<M: PerpetualStatisticsMetric> InstrumentTabWidget for PerpetualStatisticsWi
     }
 }
 
-impl<M: PerpetualStatisticsMetric> PerpetualStatisticsWidget<M> {
+impl<M: PerpetualStatisticsMetric> PerpetualStatisticsBody<M> {
     fn spawn_poller(
         &mut self,
         market: Arc<dyn MarketDataSource>,
@@ -819,7 +994,7 @@ impl<M: PerpetualStatisticsMetric> PerpetualStatisticsWidget<M> {
 
     fn restart_for_timeframe(
         &mut self,
-        tab: &mut TabSlot<PerpetualStatisticsTabConfig, PerpetualStatisticsWarm>,
+        tab: &mut InstrumentTabSlot<PerpetualStatisticsTabConfig, PerpetualStatisticsWarm>,
         ctx: &mut WidgetContext<'_>,
     ) {
         self.streams.stop_all();
@@ -860,7 +1035,7 @@ impl<M: PerpetualStatisticsMetric> PerpetualStatisticsWidget<M> {
 
     fn trigger_manual_refresh(
         &mut self,
-        tab: &mut TabSlot<PerpetualStatisticsTabConfig, PerpetualStatisticsWarm>,
+        tab: &mut InstrumentTabSlot<PerpetualStatisticsTabConfig, PerpetualStatisticsWarm>,
         ctx: &mut WidgetContext<'_>,
     ) {
         if let Some(tx) = &self.poll_commands
@@ -876,7 +1051,7 @@ impl<M: PerpetualStatisticsMetric> PerpetualStatisticsWidget<M> {
 
     fn set_waiting(
         &mut self,
-        tab: &mut TabSlot<PerpetualStatisticsTabConfig, PerpetualStatisticsWarm>,
+        tab: &mut InstrumentTabSlot<PerpetualStatisticsTabConfig, PerpetualStatisticsWarm>,
         kind: WaitingKind,
         ctx: &mut WidgetContext<'_>,
     ) {
@@ -919,7 +1094,7 @@ impl<M: PerpetualStatisticsMetric> PerpetualStatisticsWidget<M> {
 
     fn set_error(
         &mut self,
-        tab: &mut TabSlot<PerpetualStatisticsTabConfig, PerpetualStatisticsWarm>,
+        tab: &mut InstrumentTabSlot<PerpetualStatisticsTabConfig, PerpetualStatisticsWarm>,
         error: StatisticsError,
         ctx: &mut WidgetContext<'_>,
     ) {
@@ -936,7 +1111,7 @@ impl<M: PerpetualStatisticsMetric> PerpetualStatisticsWidget<M> {
 
     fn render_toolbar(
         &mut self,
-        tab: &TabSlot<PerpetualStatisticsTabConfig, PerpetualStatisticsWarm>,
+        tab: &InstrumentTabSlot<PerpetualStatisticsTabConfig, PerpetualStatisticsWarm>,
         ctx: &mut WidgetContext<'_>,
     ) {
         clear_subtree(&mut ctx.ui, self.toolbar_slot);

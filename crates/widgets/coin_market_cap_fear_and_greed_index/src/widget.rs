@@ -22,7 +22,7 @@ use crate::{
 
 pub struct CoinMarketCapFearAndGreedIndexWidget {
     body_slot: NodeId,
-    toolbar_slot: NodeId,
+    header_slot: NodeId,
     data_source: Option<Arc<dyn KytrixDataSource>>,
     service: Option<FearAndGreedPollService>,
     actions: UiActionQueue,
@@ -234,7 +234,7 @@ impl CoinMarketCapFearAndGreedIndexWidget {
         if self.toolbar_dirty {
             render_toolbar(
                 &mut ctx.ui,
-                self.toolbar_slot,
+                self.header_slot,
                 self.refresh_disabled(),
                 &self.actions,
                 &ctx.host.dispatcher,
@@ -289,9 +289,10 @@ impl Widget for CoinMarketCapFearAndGreedIndexWidget {
         let warm_snapshot = matching_warm.as_ref().map(|w| Arc::clone(&w.snapshot));
         let warm_deadline = matching_warm.and_then(|w| w.next_refresh_at);
 
+        let header_slot = mount_trailing_header(&mut ctx.ui, init.header_slot);
         let mut widget = Self {
             body_slot: init.body_slot,
-            toolbar_slot: init.toolbar_slot,
+            header_slot,
             data_source: None,
             service: None,
             actions: Rc::new(RefCell::new(Vec::new())),
@@ -379,7 +380,7 @@ impl Widget for CoinMarketCapFearAndGreedIndexWidget {
         CoinMarketCapFearAndGreedIndexConfig
     }
 
-    fn dehydrate(&mut self) -> Option<Self::Warm> {
+    fn dehydrate(&mut self, _ctx: &mut WidgetContext<'_>) -> Option<Self::Warm> {
         let account_id = self.account_id.clone()?;
         let snapshot = self.snapshot.as_ref().filter(|s| !s.is_empty())?;
         Some(FearAndGreedWarm {
@@ -393,7 +394,7 @@ impl Widget for CoinMarketCapFearAndGreedIndexWidget {
         if let Some(service) = self.service.as_mut() {
             service.shutdown();
         }
-        clear_children_and_layout_cache(&mut ctx.ui, self.toolbar_slot);
+        clear_children_and_layout_cache(&mut ctx.ui, self.header_slot);
         clear_children_and_layout_cache(&mut ctx.ui, self.body_slot);
     }
 }

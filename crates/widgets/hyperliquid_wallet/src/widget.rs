@@ -88,7 +88,7 @@ struct MountedTimelineSlot {
 
 pub struct HyperliquidWalletWidget {
     body_slot: NodeId,
-    toolbar_slot: NodeId,
+    header_slot: NodeId,
     addresses: Vec<EvmAddress>,
     overviews: AHashMap<EvmAddress, OverviewRowState>,
     details: AHashMap<(EvmAddress, DetailTab), DetailSlotState>,
@@ -217,7 +217,7 @@ impl HyperliquidWalletWidget {
     }
 
     fn mount_toolbar(&mut self, ctx: &mut WidgetContext<'_>) {
-        clear_children_and_cache(&mut ctx.ui, self.toolbar_slot);
+        clear_children_and_cache(&mut ctx.ui, self.header_slot);
 
         if matches!(self.page, WalletPage::Overview) && self.routes_loaded {
             let failed_count = self.failed_overview_count();
@@ -240,7 +240,7 @@ impl HyperliquidWalletWidget {
                 IconButton::new(IconName::Refresh, retry_label)
                     .tone(ButtonTone::Danger)
                     .size(ControlSize::Xs)
-                    .mount_with(&mut ctx.ui, self.toolbar_slot, move || {
+                    .mount_with(&mut ctx.ui, self.header_slot, move || {
                         actions.borrow_mut().push(OverviewUiAction::RetryAllFailed);
                         wake.wake();
                     });
@@ -254,7 +254,7 @@ impl HyperliquidWalletWidget {
             )
             .tone(ButtonTone::Primary)
             .size(ControlSize::Xs)
-            .mount_with(&mut ctx.ui, self.toolbar_slot, move || {
+            .mount_with(&mut ctx.ui, self.header_slot, move || {
                 manage_actions
                     .borrow_mut()
                     .push(OverviewUiAction::OpenManageDialog);
@@ -262,7 +262,7 @@ impl HyperliquidWalletWidget {
             });
         }
 
-        clear_layout_cache_recursive(&mut ctx.ui, self.toolbar_slot);
+        clear_layout_cache_recursive(&mut ctx.ui, self.header_slot);
         self.toolbar_dirty = false;
     }
 
@@ -878,9 +878,10 @@ impl Widget for HyperliquidWalletWidget {
         };
         let last_time_zone = ctx.host.current_time_zone(ctx.reactive);
 
+        let header_slot = mount_trailing_header(&mut ctx.ui, init.header_slot);
         let mut widget = Self {
             body_slot: init.body_slot,
-            toolbar_slot: init.toolbar_slot,
+            header_slot,
             addresses,
             overviews,
             details,
@@ -1018,7 +1019,7 @@ impl Widget for HyperliquidWalletWidget {
         }
     }
 
-    fn dehydrate(&mut self) -> Option<Self::Warm> {
+    fn dehydrate(&mut self, _ctx: &mut WidgetContext<'_>) -> Option<Self::Warm> {
         let mut overviews = AHashMap::with_capacity(self.overviews.len());
         let mut timelines = AHashMap::with_capacity(self.overviews.len());
         for (&addr, row) in &self.overviews {
@@ -1055,7 +1056,7 @@ impl Widget for HyperliquidWalletWidget {
             dialog.close(&mut ctx.ui);
         }
         self.timeline_slots.clear();
-        clear_children_and_cache(&mut ctx.ui, self.toolbar_slot);
+        clear_children_and_cache(&mut ctx.ui, self.header_slot);
         clear_children_and_cache(&mut ctx.ui, self.body_slot);
     }
 }

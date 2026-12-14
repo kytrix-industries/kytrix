@@ -1013,7 +1013,6 @@ fn timezone_locale_warm_cache_resize_and_standard_ui_gates() {
     assert_contains_text(harness.window(), "2023-11-14 22:13:20");
 
     harness.set_language(Locale::ZhCn);
-    assert_contains_text(harness.window(), "Solana 钱包");
     assert_contains_text(harness.window(), "从");
     assert_contains_text(harness.window(), "至");
     assert_has_a11y_role(
@@ -1029,7 +1028,6 @@ fn timezone_locale_warm_cache_resize_and_standard_ui_gates() {
     harness.resize(1280.0, 800.0);
 
     harness.set_language(Locale::En);
-    assert_contains_text(harness.window(), "Solana Wallet");
     assert_contains_text(harness.window(), "From");
     assert_contains_text(harness.window(), "To");
 

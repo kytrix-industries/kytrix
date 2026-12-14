@@ -1264,7 +1264,6 @@ fn standard_ui_gates_warm_cache_restore_and_idle() {
 
     harness.run_standard_ui_gates();
     harness.set_language(Locale::ZhCn);
-    assert_contains_text(harness.window(), "预测市场");
     assert_contains_text(harness.window(), "订单簿");
     assert_no_visible_text_overlap(harness.window());
     harness.set_language(Locale::En);

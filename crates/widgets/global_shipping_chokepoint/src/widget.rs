@@ -27,7 +27,8 @@ use crate::{
 
 pub struct GlobalShippingChokepointWidget {
     body_slot: NodeId,
-    toolbar_slot: NodeId,
+    header_slot: NodeId,
+    header_slots: PaneHeaderSlots,
     stage: MapStageHandles,
     source: Option<Arc<dyn KytrixDataSource>>,
     service: Option<ChokepointStreamService>,
@@ -425,7 +426,7 @@ impl GlobalShippingChokepointWidget {
                 !self.store.has_state() || self.camera.is_default_for(self.viewport_size);
             render_toolbar(
                 &mut ctx.ui,
-                self.toolbar_slot,
+                self.header_slots,
                 &ToolbarRenderInput {
                     filter: self.filter,
                     counts: &self.counts_by_type,
@@ -569,9 +570,11 @@ impl Widget for GlobalShippingChokepointWidget {
             )
         };
 
+        let header_slots = mount_split_header(&mut ctx.ui, init.header_slot);
         let mut widget = Self {
             body_slot: init.body_slot,
-            toolbar_slot: init.toolbar_slot,
+            header_slot: init.header_slot,
+            header_slots,
             stage,
             source: None,
             service: None,
@@ -686,7 +689,7 @@ impl Widget for GlobalShippingChokepointWidget {
         GlobalShippingChokepointConfig::from_filter(self.filter)
     }
 
-    fn dehydrate(&mut self) -> Option<Self::Warm> {
+    fn dehydrate(&mut self, _ctx: &mut WidgetContext<'_>) -> Option<Self::Warm> {
         let account_id = self.account_id.clone()?;
         if !self.store.has_state() {
             return None;
@@ -704,7 +707,7 @@ impl Widget for GlobalShippingChokepointWidget {
         if let Some(service) = self.service.as_mut() {
             service.shutdown();
         }
-        clear_children_and_layout_cache(&mut ctx.ui, self.toolbar_slot);
+        clear_children_and_layout_cache(&mut ctx.ui, self.header_slot);
         clear_children_and_layout_cache(&mut ctx.ui, self.body_slot);
     }
 }

@@ -1353,9 +1353,12 @@ window:
   pane:
     add_tab: Add instrument tab
     close: Close pane
+    close_other_tabs: Close other tabs
+    close_tab: Close tab
     drag_handle: Drag pane
     follow_group: Follow Group
     follow_none: None
+    pin_tab: Pin tab
     select_instrument: Select instrument
     select_widget: Select widget
     split: Split pane

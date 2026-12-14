@@ -361,25 +361,26 @@ fn register_hub(services: &ServiceMap, hub: &Arc<MockOrderBookHub>) {
 fn tab_spec(
     selection: Option<InstrumentSelection>,
     config: &OrderBookTabConfig,
-) -> InstrumentTabSpec {
-    InstrumentTabSpec {
+) -> InstrumentTabEntry<OrderBookTabConfig> {
+    InstrumentTabEntry {
         id: TabId::generate(),
         selection,
         pinned: true,
-        config: Some(VersionedWidgetConfig::encode(config).expect("encode config")),
+        config: config.clone(),
     }
 }
 
-fn raw_tab_spec(selection: Option<InstrumentSelection>, payload_json: &str) -> InstrumentTabSpec {
-    let config = VersionedWidgetConfig {
-        schema_version: WidgetConfigSchemaVersion::V1,
-        payload: payload_json.to_owned(),
-    };
-    InstrumentTabSpec {
+fn raw_tab_spec(
+    selection: Option<InstrumentSelection>,
+    payload_json: &str,
+) -> InstrumentTabEntry<OrderBookTabConfig> {
+    let config: OrderBookTabConfig =
+        serde_json::from_str(payload_json).expect("parse order book tab config");
+    InstrumentTabEntry {
         id: TabId::generate(),
         selection,
         pinned: true,
-        config: Some(config),
+        config,
     }
 }
 
@@ -388,13 +389,14 @@ fn extract_tab_config(doc: &WorkspacesDocument, tab_idx: usize) -> OrderBookTabC
     let WorkspaceLayout::Pane { pane } = &entry.layout else {
         panic!("expected single pane layout");
     };
-    let PaneContentSpec::TabbedWidget { tabs, .. } = &pane.content else {
-        panic!("expected tabbed widget");
+    let PaneContentSpec::Widget { config, .. } = &pane.content else {
+        panic!("expected widget");
     };
-    let encoded = tabs[tab_idx].config.clone().expect("encoded tab config");
-    encoded
-        .decode::<OrderBookTabConfig>()
-        .expect("decode config")
+    let encoded = config.clone().expect("encoded widget config");
+    let tabs_cfg = encoded
+        .decode::<InstrumentTabsConfig<OrderBookTabConfig>>()
+        .expect("decode tabs config");
+    tabs_cfg.tabs[tab_idx].config.clone()
 }
 
 fn make_level(price: &str, qty: &str) -> OrderBookLevel {
@@ -408,9 +410,49 @@ fn order_book_view(harness: &WidgetTestHarness) -> &OrderBookWidget {
     harness
         .manager
         .stage()
-        .pane_widget_ref::<TabbedInstrumentHost<OrderBookWidget>>(&harness.primary_pane)
-        .expect("order book host")
-        .view()
+        .pane_widget_ref::<OrderBookWidget>(&harness.primary_pane)
+        .expect("order book widget")
+}
+
+fn activate_order_book_tab(
+    harness: &mut WidgetTestHarness,
+    pane_id: &PaneId,
+    tab_id: &TabId,
+) -> bool {
+    let (window, reactive) = harness
+        .headless
+        .window_and_reactive_mut(harness.win)
+        .expect("window");
+    harness
+        .manager
+        .stage_mut()
+        .with_pane_widget(pane_id, window, reactive, &harness.host, |any, ctx| {
+            any.downcast_mut::<OrderBookWidget>()
+                .expect("order book widget")
+                .activate_tab_by_id(tab_id, ctx)
+        })
+        .unwrap_or(false)
+}
+
+fn replace_order_book_tab_selection(
+    harness: &mut WidgetTestHarness,
+    pane_id: &PaneId,
+    tab_id: &TabId,
+    selection: InstrumentSelection,
+) -> bool {
+    let (window, reactive) = harness
+        .headless
+        .window_and_reactive_mut(harness.win)
+        .expect("window");
+    harness
+        .manager
+        .stage_mut()
+        .with_pane_widget(pane_id, window, reactive, &harness.host, |any, ctx| {
+            any.downcast_mut::<OrderBookWidget>()
+                .expect("order book widget")
+                .replace_tab_selection(tab_id, selection, true, ctx)
+        })
+        .unwrap_or(false)
 }
 
 fn click_exact_option(harness: &mut WidgetTestHarness, label: &str) {
@@ -832,9 +874,11 @@ fn column_right_alignment_pixel_and_layout_precision() {
     }
 
     let hub_setup = Arc::clone(&hub);
-    let mut harness = WidgetTestHarness::for_tabbed_widget::<OrderBookWidget>(
-        vec![tab_spec(Some(btc_sel), &OrderBookTabConfig::default())],
-        0,
+    let mut harness = WidgetTestHarness::for_widget::<OrderBookWidget>(
+        InstrumentTabsConfig::from_tabs(
+            vec![tab_spec(Some(btc_sel), &OrderBookTabConfig::default())],
+            0,
+        ),
         move |_rt, services, _host| register_hub(services, &hub_setup),
     );
     harness.resize(420.0, 640.0);
@@ -952,9 +996,11 @@ fn depth_bar_only_flash_no_full_row_or_mid_bar_flash_and_cooldown_prevents_strob
     }
 
     let hub_setup = Arc::clone(&hub);
-    let mut harness = WidgetTestHarness::for_tabbed_widget::<OrderBookWidget>(
-        vec![tab_spec(Some(btc_sel), &OrderBookTabConfig::default())],
-        0,
+    let mut harness = WidgetTestHarness::for_widget::<OrderBookWidget>(
+        InstrumentTabsConfig::from_tabs(
+            vec![tab_spec(Some(btc_sel), &OrderBookTabConfig::default())],
+            0,
+        ),
         move |_rt, services, _host| register_hub(services, &hub_setup),
     );
     harness.resize(440.0, 640.0);
@@ -1122,9 +1168,11 @@ fn imbalance_ratio_bar_and_depth_bar_spring_animation_motion_only_and_reduce_mot
     }
 
     let hub_setup = Arc::clone(&hub);
-    let mut harness = WidgetTestHarness::for_tabbed_widget::<OrderBookWidget>(
-        vec![tab_spec(Some(btc_sel), &OrderBookTabConfig::default())],
-        0,
+    let mut harness = WidgetTestHarness::for_widget::<OrderBookWidget>(
+        InstrumentTabsConfig::from_tabs(
+            vec![tab_spec(Some(btc_sel), &OrderBookTabConfig::default())],
+            0,
+        ),
         move |_rt, services, _host| register_hub(services, &hub_setup),
     );
     harness.resize(440.0, 640.0);
@@ -1313,23 +1361,22 @@ fn body_top_toolbar_per_tab_isolation_and_display_modes() {
     let btc_tab_id = TabId::generate();
     let eth_tab_id = TabId::generate();
     let tabs = vec![
-        InstrumentTabSpec {
+        InstrumentTabEntry {
             id: btc_tab_id.clone(),
             selection: Some(btc_sel),
             pinned: true,
-            config: Some(VersionedWidgetConfig::encode(&OrderBookTabConfig::default()).unwrap()),
+            config: OrderBookTabConfig::default(),
         },
-        InstrumentTabSpec {
+        InstrumentTabEntry {
             id: eth_tab_id.clone(),
             selection: Some(eth_sel),
             pinned: true,
-            config: Some(VersionedWidgetConfig::encode(&OrderBookTabConfig::default()).unwrap()),
+            config: OrderBookTabConfig::default(),
         },
     ];
     let hub_setup = Arc::clone(&hub);
-    let mut harness = WidgetTestHarness::for_tabbed_widget::<OrderBookWidget>(
-        tabs,
-        0,
+    let mut harness = WidgetTestHarness::for_widget::<OrderBookWidget>(
+        InstrumentTabsConfig::from_tabs(tabs, 0),
         move |_rt, services, _host| register_hub(services, &hub_setup),
     );
     harness.pump_until(Duration::from_secs(3), |h| {
@@ -1342,9 +1389,10 @@ fn body_top_toolbar_per_tab_isolation_and_display_modes() {
         .stage()
         .pane_chrome_nodes(&harness.primary_pane)
         .expect("pane chrome");
-    assert!(
-        harness.window().children(chrome.toolbar_slot).is_empty(),
-        "PaneChrome toolbar_slot must be empty; controls belong inside WidgetBody top toolbar"
+    assert_eq!(
+        harness.window().children(chrome.header_slot),
+        vec![order_book_view(&harness).tab_strip().root()],
+        "PaneChrome header_slot must contain only the tab strip; controls belong inside WidgetBody top toolbar"
     );
     let top_toolbar = order_book_view(&harness).top_toolbar_node();
     let header_rect = harness.rect_of(chrome.header_row);
@@ -1378,19 +1426,8 @@ fn body_top_toolbar_per_tab_isolation_and_display_modes() {
     click_exact_option(&mut harness, "50 rows");
     harness.pump_frames(2, 16.6);
 
-    {
-        let (window, reactive) = harness
-            .headless
-            .window_and_reactive_mut(harness.win)
-            .expect("window");
-        assert!(harness.manager.stage_mut().activate_tab(
-            &harness.primary_pane,
-            &eth_tab_id,
-            window,
-            reactive,
-            &harness.host,
-        ));
-    }
+    let primary_pane = harness.primary_pane.clone();
+    assert!(activate_order_book_tab(&mut harness, &primary_pane, &eth_tab_id));
     harness.pump_until(Duration::from_secs(3), |h| {
         h.visible_texts().iter().any(|t| t.contains("3201.00"))
     });
@@ -1423,19 +1460,7 @@ fn body_top_toolbar_per_tab_isolation_and_display_modes() {
     assert_eq!(eth_cfg.price_step, None);
     assert_eq!(eth_cfg.window_size, None);
 
-    {
-        let (window, reactive) = harness
-            .headless
-            .window_and_reactive_mut(harness.win)
-            .expect("window");
-        assert!(harness.manager.stage_mut().activate_tab(
-            &harness.primary_pane,
-            &btc_tab_id,
-            window,
-            reactive,
-            &harness.host,
-        ));
-    }
+    assert!(activate_order_book_tab(&mut harness, &primary_pane, &btc_tab_id));
     harness.pump_frames(3, 16.6);
     assert!(find_node_by_a11y(harness.window(), accesskit::Role::List, "Asks").is_none());
     assert!(find_node_by_a11y(harness.window(), accesskit::Role::List, "Bids").is_some());
@@ -1443,7 +1468,13 @@ fn body_top_toolbar_per_tab_isolation_and_display_modes() {
     let before_asia = harness.readback();
     harness.set_market_scheme(MarketColorScheme::Asia);
     let after_asia = harness.readback();
-    assert_region_changed(&before_asia, &after_asia, tb_rect, 0.005);
+    assert_region_changed(&before_asia, &after_asia, tb_rect, 0.0025);
+    for label in ["Order book", "Bids only", "Asks only"] {
+        let btn = find_node_by_a11y(harness.window(), accesskit::Role::RadioButton, label)
+            .unwrap_or_else(|| panic!("mode button {label}"));
+        let btn_rect = LogicalRect::new(px(btn.x), px(btn.y), px(btn.width), px(btn.height));
+        assert_region_changed(&before_asia, &after_asia, btn_rect, 0.05);
+    }
     harness.set_market_scheme(MarketColorScheme::International);
     assert_no_visible_text_overlap(harness.window());
 }
@@ -1518,7 +1549,7 @@ fn range_mirror_hover_stability_under_live_deltas_scroll_rank_and_floating_card(
 
     let mut registry = WidgetRegistry::new();
     registry
-        .register_tabbed::<OrderBookWidget>()
+        .register_widget::<OrderBookWidget>()
         .expect("register");
     let left_pane = PaneId::generate();
     let right_pane = PaneId::generate();
@@ -1542,10 +1573,15 @@ fn range_mirror_hover_stability_under_live_deltas_scroll_rank_and_floating_card(
                 tail: Box::new(WorkspaceLayout::Pane {
                     pane: PaneSpec {
                         id: right_pane.clone(),
-                        content: PaneContentSpec::TabbedWidget {
+                        content: PaneContentSpec::Widget {
                             widget_id: SmolStr::new(OrderBookWidget::DESCRIPTOR.id.as_str()),
-                            tabs: vec![tab_spec(Some(btc_sel), &OrderBookTabConfig::default())],
-                            active_tab: 0,
+                            config: Some(
+                                VersionedWidgetConfig::encode(&InstrumentTabsConfig::from_tabs(
+                                    vec![tab_spec(Some(btc_sel), &OrderBookTabConfig::default())],
+                                    0,
+                                ))
+                                .unwrap(),
+                            ),
                         },
                         follow_group: None,
                     },
@@ -1883,9 +1919,8 @@ fn ws_first_snapshot_sync_buffered_retry_live_delta_gap_resync_and_ui_gates() {
 
     let tabs = vec![tab_spec(Some(btc_sel), &OrderBookTabConfig::default())];
     let hub_setup = Arc::clone(&hub);
-    let mut harness = WidgetTestHarness::for_tabbed_widget::<OrderBookWidget>(
-        tabs,
-        0,
+    let mut harness = WidgetTestHarness::for_widget::<OrderBookWidget>(
+        InstrumentTabsConfig::from_tabs(tabs, 0),
         move |_runtime, services, _host| {
             register_hub(services, &hub_setup);
         },
@@ -2074,9 +2109,8 @@ fn price_step_and_window_select_ui_grouping_and_config_persistence() {
 
     let invalid_tab = raw_tab_spec(Some(btc_sel), r#"{"price_step":"0.015","window_size":999}"#);
     let hub_setup = Arc::clone(&hub);
-    let mut harness = WidgetTestHarness::for_tabbed_widget::<OrderBookWidget>(
-        vec![invalid_tab],
-        0,
+    let mut harness = WidgetTestHarness::for_widget::<OrderBookWidget>(
+        InstrumentTabsConfig::from_tabs(vec![invalid_tab], 0),
         move |_runtime, services, _host| {
             register_hub(services, &hub_setup);
         },
@@ -2197,9 +2231,8 @@ fn shallow_depth_route_adapts_window_options_and_persists() {
 
     let tabs = vec![tab_spec(Some(btc_sel), &OrderBookTabConfig::default())];
     let hub_setup = Arc::clone(&hub);
-    let mut harness = WidgetTestHarness::for_tabbed_widget::<OrderBookWidget>(
-        tabs,
-        0,
+    let mut harness = WidgetTestHarness::for_widget::<OrderBookWidget>(
+        InstrumentTabsConfig::from_tabs(tabs, 0),
         move |_runtime, services, _host| {
             register_hub(services, &hub_setup);
         },
@@ -2302,23 +2335,23 @@ fn multi_tab_warm_cache_workspace_restore_and_follow_group_sync() {
     let btc_tab_id = TabId::generate();
     let eth_tab_id = TabId::generate();
     let initial_tabs = vec![
-        InstrumentTabSpec {
+        InstrumentTabEntry {
             id: btc_tab_id.clone(),
             selection: Some(btc_sel),
             pinned: true,
-            config: Some(VersionedWidgetConfig::encode(&OrderBookTabConfig::default()).unwrap()),
+            config: OrderBookTabConfig::default(),
         },
-        InstrumentTabSpec {
+        InstrumentTabEntry {
             id: eth_tab_id.clone(),
             selection: Some(eth_sel.clone()),
             pinned: true,
-            config: Some(VersionedWidgetConfig::encode(&OrderBookTabConfig::default()).unwrap()),
+            config: OrderBookTabConfig::default(),
         },
     ];
 
     let mut registry = WidgetRegistry::new();
     registry
-        .register_tabbed::<OrderBookWidget>()
+        .register_widget::<OrderBookWidget>()
         .expect("register order_book");
     let primary_pane_id = PaneId::generate();
     let ws1_id = WorkspaceId::generate();
@@ -2331,10 +2364,15 @@ fn multi_tab_warm_cache_workspace_restore_and_follow_group_sync() {
             layout: WorkspaceLayout::Pane {
                 pane: PaneSpec {
                     id: primary_pane_id.clone(),
-                    content: PaneContentSpec::TabbedWidget {
+                    content: PaneContentSpec::Widget {
                         widget_id: SmolStr::new_static("kytrix.order_book"),
-                        tabs: initial_tabs,
-                        active_tab: 0,
+                        config: Some(
+                            VersionedWidgetConfig::encode(&InstrumentTabsConfig::from_tabs(
+                                initial_tabs,
+                                0,
+                            ))
+                            .unwrap(),
+                        ),
                     },
                     follow_group: Some(FollowGroup::GROUP_1),
                 },
@@ -2393,19 +2431,11 @@ fn multi_tab_warm_cache_workspace_restore_and_follow_group_sync() {
     };
     harness.pump_frames(3, 16.6);
 
-    {
-        let (window, reactive) = harness
-            .headless
-            .window_and_reactive_mut(harness.win)
-            .expect("window");
-        assert!(harness.manager.stage_mut().activate_tab(
-            &primary_pane_id,
-            &eth_tab_id,
-            window,
-            reactive,
-            &harness.host,
-        ));
-    }
+    assert!(activate_order_book_tab(
+        &mut harness,
+        &primary_pane_id,
+        &eth_tab_id
+    ));
 
     harness.pump_until(Duration::from_secs(3), |h| {
         h.visible_texts()
@@ -2414,31 +2444,23 @@ fn multi_tab_warm_cache_workspace_restore_and_follow_group_sync() {
             .count()
             >= 2
     });
-    let follower_headers = harness
-        .manager
-        .stage()
-        .pane_tab_headers(&second_pane_id, &harness.host)
-        .expect("follower tabs");
-    assert!(
-        follower_headers
-            .iter()
-            .any(|t| t.active && t.selection.as_ref() == Some(&eth_sel))
+    assert_eq!(
+        harness
+            .manager
+            .stage()
+            .pane_widget_ref::<OrderBookWidget>(&second_pane_id)
+            .expect("follower order book")
+            .tabs()
+            .active_selection(),
+        Some(eth_sel)
     );
 
     block_btc.store(true, Ordering::Release);
-    {
-        let (window, reactive) = harness
-            .headless
-            .window_and_reactive_mut(harness.win)
-            .expect("window");
-        assert!(harness.manager.stage_mut().activate_tab(
-            &primary_pane_id,
-            &btc_tab_id,
-            window,
-            reactive,
-            &harness.host,
-        ));
-    }
+    assert!(activate_order_book_tab(
+        &mut harness,
+        &primary_pane_id,
+        &btc_tab_id
+    ));
     harness.pump_frame(16.6);
     assert_contains_text(harness.window(), "61001.00");
     assert_contains_text(harness.window(), "60999.00");
@@ -2492,9 +2514,8 @@ fn error_retry_empty_waiting_and_unloaded_market_recovery() {
     let btc_sel = InstrumentSelection::new(btc_key.clone());
 
     let empty_harness_tabs = vec![tab_spec(None, &OrderBookTabConfig::default())];
-    let mut waiting_harness = WidgetTestHarness::for_tabbed_widget::<OrderBookWidget>(
-        empty_harness_tabs,
-        0,
+    let mut waiting_harness = WidgetTestHarness::for_widget::<OrderBookWidget>(
+        InstrumentTabsConfig::from_tabs(empty_harness_tabs, 0),
         |_runtime, _services, _host| {},
     );
     waiting_harness.pump_frames(2, 16.6);
@@ -2548,9 +2569,11 @@ fn error_retry_empty_waiting_and_unloaded_market_recovery() {
     }
 
     let hub_setup = Arc::clone(&hub);
-    let mut harness = WidgetTestHarness::for_tabbed_widget::<OrderBookWidget>(
-        vec![tab_spec(Some(btc_sel), &OrderBookTabConfig::default())],
-        0,
+    let mut harness = WidgetTestHarness::for_widget::<OrderBookWidget>(
+        InstrumentTabsConfig::from_tabs(
+            vec![tab_spec(Some(btc_sel), &OrderBookTabConfig::default())],
+            0,
+        ),
         move |_runtime, services, _host| {
             register_hub(services, &hub_setup);
         },
@@ -2679,9 +2702,11 @@ fn fractional_dpi_depth_bars_and_hover_align_with_text_rows_across_all_ranks() {
     }
 
     let hub_setup = Arc::clone(&hub);
-    let mut harness = WidgetTestHarness::for_tabbed_widget::<OrderBookWidget>(
-        vec![tab_spec(Some(btc_sel), &OrderBookTabConfig::default())],
-        0,
+    let mut harness = WidgetTestHarness::for_widget::<OrderBookWidget>(
+        InstrumentTabsConfig::from_tabs(
+            vec![tab_spec(Some(btc_sel), &OrderBookTabConfig::default())],
+            0,
+        ),
         move |_rt, services, _host| register_hub(services, &hub_setup),
     );
     harness.pump_until(Duration::from_secs(3), |h| {
@@ -2917,7 +2942,7 @@ fn pane_resize_maximize_and_mode_switches_keep_asks_bids_and_mid_bar_symmetric()
 
     let mut registry = WidgetRegistry::new();
     registry
-        .register_tabbed::<OrderBookWidget>()
+        .register_widget::<OrderBookWidget>()
         .expect("register");
     let left_pane = PaneId::generate();
     let right_pane = PaneId::generate();
@@ -2941,17 +2966,22 @@ fn pane_resize_maximize_and_mode_switches_keep_asks_bids_and_mid_bar_symmetric()
                 tail: Box::new(WorkspaceLayout::Pane {
                     pane: PaneSpec {
                         id: right_pane.clone(),
-                        content: PaneContentSpec::TabbedWidget {
+                        content: PaneContentSpec::Widget {
                             widget_id: SmolStr::new(OrderBookWidget::DESCRIPTOR.id.as_str()),
-                            tabs: vec![tab_spec(
-                                Some(btc_sel),
-                                &OrderBookTabConfig {
-                                    price_step: None,
-                                    window_size: Some(50),
-                                    display_mode: OrderBookDisplayMode::Both,
-                                },
-                            )],
-                            active_tab: 0,
+                            config: Some(
+                                VersionedWidgetConfig::encode(&InstrumentTabsConfig::from_tabs(
+                                    vec![tab_spec(
+                                        Some(btc_sel),
+                                        &OrderBookTabConfig {
+                                            price_step: None,
+                                            window_size: Some(50),
+                                            display_mode: OrderBookDisplayMode::Both,
+                                        },
+                                    )],
+                                    0,
+                                ))
+                                .unwrap(),
+                            ),
                         },
                         follow_group: None,
                     },
@@ -3573,29 +3603,28 @@ fn headless_adaptive_dropdown_clean_labels_and_hyperliquid_effective_tick() {
     let sol_tab = TabId::generate();
     let usdc_tab = TabId::generate();
     let tabs = vec![
-        InstrumentTabSpec {
+        InstrumentTabEntry {
             id: btc_tab,
             selection: Some(InstrumentSelection::new(btc_key)),
             pinned: true,
-            config: Some(VersionedWidgetConfig::encode(&OrderBookTabConfig::default()).unwrap()),
+            config: OrderBookTabConfig::default(),
         },
-        InstrumentTabSpec {
+        InstrumentTabEntry {
             id: sol_tab.clone(),
             selection: Some(InstrumentSelection::new(sol_key)),
             pinned: true,
-            config: Some(VersionedWidgetConfig::encode(&OrderBookTabConfig::default()).unwrap()),
+            config: OrderBookTabConfig::default(),
         },
-        InstrumentTabSpec {
+        InstrumentTabEntry {
             id: usdc_tab.clone(),
             selection: Some(InstrumentSelection::new(usdc_key)),
             pinned: true,
-            config: Some(VersionedWidgetConfig::encode(&OrderBookTabConfig::default()).unwrap()),
+            config: OrderBookTabConfig::default(),
         },
     ];
     let hub_setup = Arc::clone(&hub);
-    let mut harness = WidgetTestHarness::for_tabbed_widget::<OrderBookWidget>(
-        tabs,
-        0,
+    let mut harness = WidgetTestHarness::for_widget::<OrderBookWidget>(
+        InstrumentTabsConfig::from_tabs(tabs, 0),
         move |_rt, services, _host| register_hub(services, &hub_setup),
     );
     harness.pump_until(Duration::from_secs(3), |h| {
@@ -3626,19 +3655,8 @@ fn headless_adaptive_dropdown_clean_labels_and_hyperliquid_effective_tick() {
     let saved = harness.spy.last_saved_document().expect("saved btc step");
     assert_eq!(extract_tab_config(&saved, 0).price_step, Some(dec("50")));
 
-    {
-        let (window, reactive) = harness
-            .headless
-            .window_and_reactive_mut(harness.win)
-            .expect("win");
-        assert!(harness.manager.stage_mut().activate_tab(
-            &harness.primary_pane,
-            &sol_tab,
-            window,
-            reactive,
-            &harness.host,
-        ));
-    }
+    let primary_pane = harness.primary_pane.clone();
+    assert!(activate_order_book_tab(&mut harness, &primary_pane, &sol_tab));
     harness.pump_until(Duration::from_secs(3), |h| {
         h.visible_texts().iter().any(|t| t.contains("150.01"))
     });
@@ -3658,19 +3676,7 @@ fn headless_adaptive_dropdown_clean_labels_and_hyperliquid_effective_tick() {
     assert_contains_text(harness.window(), "150.05");
     assert_contains_text(harness.window(), "150.10");
 
-    {
-        let (window, reactive) = harness
-            .headless
-            .window_and_reactive_mut(harness.win)
-            .expect("win");
-        assert!(harness.manager.stage_mut().activate_tab(
-            &harness.primary_pane,
-            &usdc_tab,
-            window,
-            reactive,
-            &harness.host,
-        ));
-    }
+    assert!(activate_order_book_tab(&mut harness, &primary_pane, &usdc_tab));
     harness.pump_until(Duration::from_secs(3), |h| {
         h.visible_texts().iter().any(|t| t.contains("1.0001"))
     });
@@ -3751,16 +3757,15 @@ fn headless_same_tab_instrument_replacement_resets_step_and_reload_restores() {
     }
 
     let tab_id = TabId::generate();
-    let initial_tabs = vec![InstrumentTabSpec {
+    let initial_tabs = vec![InstrumentTabEntry {
         id: tab_id.clone(),
         selection: Some(btc_sel.clone()),
         pinned: true,
-        config: Some(VersionedWidgetConfig::encode(&OrderBookTabConfig::default()).unwrap()),
+        config: OrderBookTabConfig::default(),
     }];
     let hub_a = Arc::clone(&hub);
-    let mut harness_a = WidgetTestHarness::for_tabbed_widget::<OrderBookWidget>(
-        initial_tabs,
-        0,
+    let mut harness_a = WidgetTestHarness::for_widget::<OrderBookWidget>(
+        InstrumentTabsConfig::from_tabs(initial_tabs, 0),
         move |_rt, services, _host| register_hub(services, &hub_a),
     );
     harness_a.pump_until(Duration::from_secs(3), |h| {
@@ -3781,7 +3786,7 @@ fn headless_same_tab_instrument_replacement_resets_step_and_reload_restores() {
 
     let mut reg_reload = WidgetRegistry::new();
     reg_reload
-        .register_tabbed::<OrderBookWidget>()
+        .register_widget::<OrderBookWidget>()
         .expect("register");
     let hub_b = Arc::clone(&hub);
     let mut harness_b = WidgetTestHarness::for_workspace(
@@ -3797,20 +3802,13 @@ fn headless_same_tab_instrument_replacement_resets_step_and_reload_restores() {
     harness_b.pump_until_idle(60);
     assert_not_contains_text(harness_b.window(), "60000.01");
 
-    {
-        let (window, reactive) = harness_b
-            .headless
-            .window_and_reactive_mut(harness_b.win)
-            .expect("win");
-        assert!(harness_b.manager.stage_mut().replace_tab_selection(
-            &harness_b.primary_pane,
-            &tab_id,
-            eth_sel.clone(),
-            window,
-            reactive,
-            &harness_b.host,
-        ));
-    }
+    let b_primary = harness_b.primary_pane.clone();
+    assert!(replace_order_book_tab_selection(
+        &mut harness_b,
+        &b_primary,
+        &tab_id,
+        eth_sel.clone(),
+    ));
     harness_b.pump_until(Duration::from_secs(3), |h| {
         h.visible_texts().iter().any(|t| t.contains("3000.01"))
     });
@@ -3829,7 +3827,7 @@ fn headless_same_tab_instrument_replacement_resets_step_and_reload_restores() {
 
     let mut reg_follow = WidgetRegistry::new();
     reg_follow
-        .register_tabbed::<OrderBookWidget>()
+        .register_widget::<OrderBookWidget>()
         .expect("register");
     let left_pane = PaneId::generate();
     let right_pane = PaneId::generate();
@@ -3848,18 +3846,20 @@ fn headless_same_tab_instrument_replacement_resets_step_and_reload_restores() {
                 head: Box::new(WorkspaceLayout::Pane {
                     pane: PaneSpec {
                         id: left_pane.clone(),
-                        content: PaneContentSpec::TabbedWidget {
+                        content: PaneContentSpec::Widget {
                             widget_id: SmolStr::new(OrderBookWidget::DESCRIPTOR.id.as_str()),
-                            tabs: vec![InstrumentTabSpec {
-                                id: left_tab.clone(),
-                                selection: Some(btc_sel.clone()),
-                                pinned: true,
-                                config: Some(
-                                    VersionedWidgetConfig::encode(&OrderBookTabConfig::default())
-                                        .unwrap(),
-                                ),
-                            }],
-                            active_tab: 0,
+                            config: Some(
+                                VersionedWidgetConfig::encode(&InstrumentTabsConfig::from_tabs(
+                                    vec![InstrumentTabEntry {
+                                        id: left_tab.clone(),
+                                        selection: Some(btc_sel.clone()),
+                                        pinned: true,
+                                        config: OrderBookTabConfig::default(),
+                                    }],
+                                    0,
+                                ))
+                                .unwrap(),
+                            ),
                         },
                         follow_group: Some(FollowGroup::GROUP_1),
                     },
@@ -3867,22 +3867,24 @@ fn headless_same_tab_instrument_replacement_resets_step_and_reload_restores() {
                 tail: Box::new(WorkspaceLayout::Pane {
                     pane: PaneSpec {
                         id: right_pane.clone(),
-                        content: PaneContentSpec::TabbedWidget {
+                        content: PaneContentSpec::Widget {
                             widget_id: SmolStr::new(OrderBookWidget::DESCRIPTOR.id.as_str()),
-                            tabs: vec![InstrumentTabSpec {
-                                id: right_tab,
-                                selection: Some(btc_sel),
-                                pinned: false,
-                                config: Some(
-                                    VersionedWidgetConfig::encode(&OrderBookTabConfig {
-                                        price_step: Some(dec("5")),
-                                        window_size: Some(50),
-                                        display_mode: OrderBookDisplayMode::Both,
-                                    })
-                                    .unwrap(),
-                                ),
-                            }],
-                            active_tab: 0,
+                            config: Some(
+                                VersionedWidgetConfig::encode(&InstrumentTabsConfig::from_tabs(
+                                    vec![InstrumentTabEntry {
+                                        id: right_tab,
+                                        selection: Some(btc_sel),
+                                        pinned: false,
+                                        config: OrderBookTabConfig {
+                                            price_step: Some(dec("5")),
+                                            window_size: Some(50),
+                                            display_mode: OrderBookDisplayMode::Both,
+                                        },
+                                    }],
+                                    0,
+                                ))
+                                .unwrap(),
+                            ),
                         },
                         follow_group: Some(FollowGroup::GROUP_1),
                     },
@@ -3905,20 +3907,12 @@ fn headless_same_tab_instrument_replacement_resets_step_and_reload_restores() {
     });
     harness_c.pump_until_idle(60);
 
-    {
-        let (window, reactive) = harness_c
-            .headless
-            .window_and_reactive_mut(harness_c.win)
-            .expect("win");
-        assert!(harness_c.manager.stage_mut().replace_tab_selection(
-            &left_pane,
-            &left_tab,
-            eth_sel,
-            window,
-            reactive,
-            &harness_c.host,
-        ));
-    }
+    assert!(replace_order_book_tab_selection(
+        &mut harness_c,
+        &left_pane,
+        &left_tab,
+        eth_sel,
+    ));
     harness_c.pump_until(Duration::from_secs(3), |h| {
         h.visible_texts().iter().any(|t| t.contains("3000.01"))
     });
@@ -3934,15 +3928,15 @@ fn headless_same_tab_instrument_replacement_resets_step_and_reload_restores() {
     let WorkspaceLayout::Pane { pane } = tail.as_ref() else {
         panic!("expected tail pane");
     };
-    let PaneContentSpec::TabbedWidget { tabs, .. } = &pane.content else {
-        panic!("expected tabbed widget");
+    let PaneContentSpec::Widget { config, .. } = &pane.content else {
+        panic!("expected widget");
     };
-    let right_cfg = tabs[0]
-        .config
+    let right_tabs = config
         .as_ref()
-        .expect("right tab cfg")
-        .decode::<OrderBookTabConfig>()
-        .expect("decode right cfg");
+        .expect("right widget cfg")
+        .decode::<InstrumentTabsConfig<OrderBookTabConfig>>()
+        .expect("decode right tabs cfg");
+    let right_cfg = &right_tabs.tabs[0].config;
     assert_eq!(right_cfg.price_step, None);
     assert_eq!(right_cfg.window_size, Some(50));
 }
@@ -3993,9 +3987,11 @@ fn headless_live_jitter_zero_toolbar_rebuild_and_pinned_step_survives_thinning()
     }
 
     let hub_setup = Arc::clone(&hub);
-    let mut harness = WidgetTestHarness::for_tabbed_widget::<OrderBookWidget>(
-        vec![tab_spec(Some(btc_sel), &OrderBookTabConfig::default())],
-        0,
+    let mut harness = WidgetTestHarness::for_widget::<OrderBookWidget>(
+        InstrumentTabsConfig::from_tabs(
+            vec![tab_spec(Some(btc_sel), &OrderBookTabConfig::default())],
+            0,
+        ),
         move |_rt, services, _host| register_hub(services, &hub_setup),
     );
     harness.pump_until(Duration::from_secs(3), |h| {
@@ -4553,7 +4549,7 @@ fn headless_cross_venue_follow_group_non_destructive_window_clamp() {
     }
 
     let mut reg = WidgetRegistry::new();
-    reg.register_tabbed::<OrderBookWidget>()
+    reg.register_widget::<OrderBookWidget>()
         .expect("register order_book");
     let left_pane = PaneId::generate();
     let right_pane = PaneId::generate();
@@ -4572,18 +4568,20 @@ fn headless_cross_venue_follow_group_non_destructive_window_clamp() {
                 head: Box::new(WorkspaceLayout::Pane {
                     pane: PaneSpec {
                         id: left_pane.clone(),
-                        content: PaneContentSpec::TabbedWidget {
+                        content: PaneContentSpec::Widget {
                             widget_id: SmolStr::new(OrderBookWidget::DESCRIPTOR.id.as_str()),
-                            tabs: vec![InstrumentTabSpec {
-                                id: left_tab.clone(),
-                                selection: Some(btc_sel.clone()),
-                                pinned: true,
-                                config: Some(
-                                    VersionedWidgetConfig::encode(&OrderBookTabConfig::default())
-                                        .unwrap(),
-                                ),
-                            }],
-                            active_tab: 0,
+                            config: Some(
+                                VersionedWidgetConfig::encode(&InstrumentTabsConfig::from_tabs(
+                                    vec![InstrumentTabEntry {
+                                        id: left_tab.clone(),
+                                        selection: Some(btc_sel.clone()),
+                                        pinned: true,
+                                        config: OrderBookTabConfig::default(),
+                                    }],
+                                    0,
+                                ))
+                                .unwrap(),
+                            ),
                         },
                         follow_group: Some(FollowGroup::GROUP_1),
                     },
@@ -4591,18 +4589,20 @@ fn headless_cross_venue_follow_group_non_destructive_window_clamp() {
                 tail: Box::new(WorkspaceLayout::Pane {
                     pane: PaneSpec {
                         id: right_pane.clone(),
-                        content: PaneContentSpec::TabbedWidget {
+                        content: PaneContentSpec::Widget {
                             widget_id: SmolStr::new(OrderBookWidget::DESCRIPTOR.id.as_str()),
-                            tabs: vec![InstrumentTabSpec {
-                                id: right_tab,
-                                selection: Some(btc_sel),
-                                pinned: false,
-                                config: Some(
-                                    VersionedWidgetConfig::encode(&OrderBookTabConfig::default())
-                                        .unwrap(),
-                                ),
-                            }],
-                            active_tab: 0,
+                            config: Some(
+                                VersionedWidgetConfig::encode(&InstrumentTabsConfig::from_tabs(
+                                    vec![InstrumentTabEntry {
+                                        id: right_tab,
+                                        selection: Some(btc_sel),
+                                        pinned: false,
+                                        config: OrderBookTabConfig::default(),
+                                    }],
+                                    0,
+                                ))
+                                .unwrap(),
+                            ),
                         },
                         follow_group: Some(FollowGroup::GROUP_1),
                     },
@@ -4633,15 +4633,17 @@ fn headless_cross_venue_follow_group_non_destructive_window_clamp() {
         let WorkspaceLayout::Pane { pane } = tail.as_ref() else {
             panic!("expected pane");
         };
-        let PaneContentSpec::TabbedWidget { tabs, .. } = &pane.content else {
-            panic!("expected tabbed widget");
+        let PaneContentSpec::Widget { config, .. } = &pane.content else {
+            panic!("expected widget");
         };
-        tabs[0]
-            .config
+        config
             .as_ref()
             .expect("right cfg")
-            .decode::<OrderBookTabConfig>()
+            .decode::<InstrumentTabsConfig<OrderBookTabConfig>>()
             .expect("decode right cfg")
+            .tabs[0]
+            .config
+            .clone()
     };
 
     let click_right_rows_combo = |h: &mut WidgetTestHarness| {
@@ -4685,12 +4687,12 @@ fn headless_cross_venue_follow_group_non_destructive_window_clamp() {
     );
 
     let switch_left = |h: &mut WidgetTestHarness, sel: InstrumentSelection| {
-        let (window, reactive) = h.headless.window_and_reactive_mut(h.win).expect("window");
-        assert!(
-            h.manager
-                .stage_mut()
-                .replace_tab_selection(&left_pane, &left_tab, sel, window, reactive, &h.host,)
-        );
+        assert!(replace_order_book_tab_selection(
+            h,
+            &left_pane,
+            &left_tab,
+            sel,
+        ));
     };
 
     switch_left(&mut harness, aapl_sel);
@@ -4805,9 +4807,11 @@ fn headless_live_thinning_pins_depth_and_hysteresis_prevents_toolbar_churn() {
     }
 
     let hub_setup = Arc::clone(&hub);
-    let mut harness = WidgetTestHarness::for_tabbed_widget::<OrderBookWidget>(
-        vec![tab_spec(Some(coin_sel), &OrderBookTabConfig::default())],
-        0,
+    let mut harness = WidgetTestHarness::for_widget::<OrderBookWidget>(
+        InstrumentTabsConfig::from_tabs(
+            vec![tab_spec(Some(coin_sel), &OrderBookTabConfig::default())],
+            0,
+        ),
         move |_rt, services, _host| register_hub(services, &hub_setup),
     );
     harness.pump_until(Duration::from_secs(3), |h| {
@@ -4971,23 +4975,22 @@ fn headless_warm_cache_preserves_depth_state_and_150_rows_scroll() {
     let btc_tab_id = TabId::generate();
     let sol_tab_id = TabId::generate();
     let tabs = vec![
-        InstrumentTabSpec {
+        InstrumentTabEntry {
             id: btc_tab_id.clone(),
             selection: Some(btc_sel),
             pinned: true,
-            config: Some(VersionedWidgetConfig::encode(&OrderBookTabConfig::default()).unwrap()),
+            config: OrderBookTabConfig::default(),
         },
-        InstrumentTabSpec {
+        InstrumentTabEntry {
             id: sol_tab_id.clone(),
             selection: Some(sol_sel),
             pinned: true,
-            config: Some(VersionedWidgetConfig::encode(&OrderBookTabConfig::default()).unwrap()),
+            config: OrderBookTabConfig::default(),
         },
     ];
     let hub_setup = Arc::clone(&hub);
-    let mut harness = WidgetTestHarness::for_tabbed_widget::<OrderBookWidget>(
-        tabs,
-        0,
+    let mut harness = WidgetTestHarness::for_widget::<OrderBookWidget>(
+        InstrumentTabsConfig::from_tabs(tabs, 0),
         move |_rt, services, _host| register_hub(services, &hub_setup),
     );
     harness.pump_until(Duration::from_secs(3), |h| {
@@ -5028,19 +5031,12 @@ fn headless_warm_cache_preserves_depth_state_and_150_rows_scroll() {
     assert_not_contains_text(harness.window(), "49998.49");
     assert_no_visible_text_overlap(harness.window());
 
-    {
-        let (window, reactive) = harness
-            .headless
-            .window_and_reactive_mut(harness.win)
-            .expect("win");
-        assert!(harness.manager.stage_mut().activate_tab(
-            &harness.primary_pane,
-            &sol_tab_id,
-            window,
-            reactive,
-            &harness.host,
-        ));
-    }
+    let primary_pane = harness.primary_pane.clone();
+    assert!(activate_order_book_tab(
+        &mut harness,
+        &primary_pane,
+        &sol_tab_id
+    ));
     harness.pump_until(Duration::from_secs(3), |h| {
         h.visible_texts().iter().any(|t| t.contains("150.05"))
     });
@@ -5055,19 +5051,11 @@ fn headless_warm_cache_preserves_depth_state_and_150_rows_scroll() {
     assert_contains_text(harness.window(), "20 rows");
 
     block_btc.store(true, Ordering::SeqCst);
-    {
-        let (window, reactive) = harness
-            .headless
-            .window_and_reactive_mut(harness.win)
-            .expect("win");
-        assert!(harness.manager.stage_mut().activate_tab(
-            &harness.primary_pane,
-            &btc_tab_id,
-            window,
-            reactive,
-            &harness.host,
-        ));
-    }
+    assert!(activate_order_book_tab(
+        &mut harness,
+        &primary_pane,
+        &btc_tab_id
+    ));
     harness.pump_frames(4, 16.6);
     assert_eq!(
         order_book_view(&harness)

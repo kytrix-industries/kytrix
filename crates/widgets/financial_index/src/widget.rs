@@ -24,7 +24,8 @@ use crate::{
 
 pub struct FinancialIndexWidget {
     body_slot: NodeId,
-    toolbar_slot: NodeId,
+    header_slot: NodeId,
+    header_slots: PaneHeaderSlots,
     config: FinancialIndexConfig,
     source: Option<Arc<dyn KytrixDataSource>>,
     service: Option<FinancialIndexService>,
@@ -520,7 +521,7 @@ impl FinancialIndexWidget {
         if self.toolbar_dirty {
             render_toolbar(
                 &mut ctx.ui,
-                self.toolbar_slot,
+                self.header_slots,
                 self.config.mode(),
                 self.account_id.is_none(),
                 &self.actions,
@@ -592,9 +593,11 @@ impl Widget for FinancialIndexWidget {
         }
         let has_warm_quotes = !quotes.is_empty();
 
+        let header_slots = mount_split_header(&mut ctx.ui, init.header_slot);
         let mut widget = Self {
             body_slot: init.body_slot,
-            toolbar_slot: init.toolbar_slot,
+            header_slot: init.header_slot,
+            header_slots,
             config: init.config,
             source: None,
             service: None,
@@ -673,7 +676,7 @@ impl Widget for FinancialIndexWidget {
         self.config.clone()
     }
 
-    fn dehydrate(&mut self) -> Option<Self::Warm> {
+    fn dehydrate(&mut self, _ctx: &mut WidgetContext<'_>) -> Option<Self::Warm> {
         let account_id = self.account_id.clone()?;
         if self.catalog.is_none() && self.quotes.is_empty() {
             return None;
@@ -700,7 +703,7 @@ impl Widget for FinancialIndexWidget {
         if let Some(service) = self.service.as_mut() {
             service.shutdown();
         }
-        clear_children_and_layout_cache(&mut ctx.ui, self.toolbar_slot);
+        clear_children_and_layout_cache(&mut ctx.ui, self.header_slot);
         clear_children_and_layout_cache(&mut ctx.ui, self.body_slot);
     }
 }

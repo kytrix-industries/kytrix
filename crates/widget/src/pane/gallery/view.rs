@@ -909,7 +909,7 @@ impl GalleryView {
         }
 
         match desc.instrument_role {
-            InstrumentRole::TabbedFollow(spec) => {
+            InstrumentRole::Follow(spec) => {
                 let (text, bg, fg) =
                     if matches!(spec.kind_filter, InstrumentKindFilter::PerpetualOnly) {
                         (lang.text("widget_gallery.role_perp"), p.info_soft, p.info)

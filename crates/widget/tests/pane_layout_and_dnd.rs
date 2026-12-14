@@ -15,7 +15,6 @@ use ui::{
     runtime::types::Dispatcher,
     style::{Cursor, LayoutStyle},
     theme::{ThemeConfig, ThemeSignal},
-    tree::NodeId,
 };
 use widget::{pane::SASH_THICKNESS_PX, prelude::*};
 
@@ -97,41 +96,17 @@ struct MockCandleWarm {
     zoom: f32,
 }
 
-struct MockCandleView {
+struct MockCandleBody {
     last_warm_loaded: Option<MockCandleWarm>,
 }
 
-impl InstrumentTabWidget for MockCandleView {
+impl InstrumentTabBehavior for MockCandleBody {
     type TabConfig = MockCandleTabConfig;
     type TabWarm = MockCandleWarm;
 
-    const DESCRIPTOR: WidgetDescriptor = WidgetDescriptor::new(
-        WidgetId::new_static("test.candlestick"),
-        "widget.mock.candle",
-        WidgetCategory::Market,
-        IconName::Terminal,
-        WidgetConfigSchemaVersion::V1,
-    )
-    .with_instrument_role(InstrumentRole::TabbedFollow(InstrumentCapabilitySpec::new(
-        CapabilityId::Candlesticks,
-    )));
-
-    fn mount_view(body_slot: NodeId, _toolbar_slot: NodeId, ctx: &mut WidgetContext<'_>) -> Self {
-        ctx.ui.mount_text(
-            body_slot,
-            SmolStr::new_static("candle"),
-            ui::theme::TextRole::Body,
-            ctx.ui.theme.palette.text_primary,
-            LayoutStyle::default(),
-        );
-        Self {
-            last_warm_loaded: None,
-        }
-    }
-
     fn activate_tab(
         &mut self,
-        tab: &mut TabSlot<Self::TabConfig, Self::TabWarm>,
+        tab: &mut InstrumentTabSlot<Self::TabConfig, Self::TabWarm>,
         _ctx: &mut WidgetContext<'_>,
     ) {
         self.last_warm_loaded = tab.warm.clone();
@@ -145,7 +120,7 @@ impl InstrumentTabWidget for MockCandleView {
 
     fn deactivate_tab(
         &mut self,
-        tab: &mut TabSlot<Self::TabConfig, Self::TabWarm>,
+        tab: &mut InstrumentTabSlot<Self::TabConfig, Self::TabWarm>,
         _ctx: &mut WidgetContext<'_>,
     ) {
         if tab.selection.is_some() && tab.warm.is_none() {
@@ -154,6 +129,155 @@ impl InstrumentTabWidget for MockCandleView {
                 zoom: 12.5,
             });
         }
+    }
+}
+
+struct MockCandleWidget<const ALLOW_DUP: bool = true> {
+    tabs: InstrumentTabs<MockCandleTabConfig, MockCandleWarm>,
+    body: MockCandleBody,
+    reject_merge: bool,
+}
+
+impl<const ALLOW_DUP: bool> MockCandleWidget<ALLOW_DUP> {
+    const CAPABILITY: InstrumentCapabilitySpec =
+        InstrumentCapabilitySpec::new(CapabilityId::Candlesticks);
+
+    fn tabs(&self) -> &InstrumentTabs<MockCandleTabConfig, MockCandleWarm> {
+        &self.tabs
+    }
+
+    fn last_warm_loaded(&self) -> Option<&MockCandleWarm> {
+        self.body.last_warm_loaded.as_ref()
+    }
+
+    fn set_reject_merge(&mut self, reject: bool) {
+        self.reject_merge = reject;
+    }
+
+    fn replace_tab_selection(
+        &mut self,
+        tab_id: &TabId,
+        selection: InstrumentSelection,
+        ctx: &mut WidgetContext<'_>,
+    ) -> bool {
+        self.tabs
+            .replace_tab_selection(tab_id, selection, true, &mut self.body, ctx)
+    }
+
+    fn add_tab(
+        &mut self,
+        selection: Option<InstrumentSelection>,
+        pinned: bool,
+        ctx: &mut WidgetContext<'_>,
+    ) -> TabId {
+        self.tabs
+            .add_tab(selection, pinned, true, &mut self.body, ctx)
+    }
+}
+
+impl<const ALLOW_DUP: bool> Widget for MockCandleWidget<ALLOW_DUP> {
+    type Config = InstrumentTabsConfig<MockCandleTabConfig>;
+    type Warm = InstrumentTabsWarm<MockCandleWarm>;
+
+    const DESCRIPTOR: WidgetDescriptor = WidgetDescriptor::new(
+        WidgetId::new_static(if ALLOW_DUP {
+            "test.candlestick"
+        } else {
+            "test.orderbook"
+        }),
+        "widget.mock.candle",
+        WidgetCategory::Market,
+        IconName::Terminal,
+        WidgetConfigSchemaVersion::V1,
+    )
+    .with_instrument_role(InstrumentRole::Follow(Self::CAPABILITY));
+
+    fn mount(init: WidgetInit<Self::Config, Self::Warm>, ctx: &mut WidgetContext<'_>) -> Self {
+        ctx.ui.mount_text(
+            init.body_slot,
+            SmolStr::new_static("candle"),
+            ui::theme::TextRole::Body,
+            ctx.ui.theme.palette.text_primary,
+            LayoutStyle::default(),
+        );
+        let mut body = MockCandleBody {
+            last_warm_loaded: None,
+        };
+        let tabs = InstrumentTabs::mount(
+            init.header_slot,
+            init.config,
+            init.warm,
+            InstrumentTabsOptions {
+                widget_id: Self::DESCRIPTOR.id.clone(),
+                capability: Self::CAPABILITY,
+                allow_duplicate_instruments: ALLOW_DUP,
+            },
+            &mut body,
+            ctx,
+        );
+        Self {
+            tabs,
+            body,
+            reject_merge: false,
+        }
+    }
+
+    fn poll_async(&mut self, ctx: &mut WidgetContext<'_>) {
+        self.tabs.poll_async(&mut self.body, ctx);
+    }
+
+    fn on_theme_or_locale(&mut self, ctx: &mut WidgetContext<'_>) {
+        self.tabs.on_theme_or_locale(&mut self.body, ctx);
+    }
+
+    fn on_follow_instrument(
+        &mut self,
+        selection: &InstrumentSelection,
+        ctx: &mut WidgetContext<'_>,
+    ) -> FollowOutcome {
+        self.tabs
+            .on_follow_instrument(selection, &mut self.body, ctx)
+    }
+
+    fn peek_detach(&self, token: &str) -> Option<DetachProbe> {
+        self.tabs.peek_detach(token)
+    }
+
+    fn can_accept_merge(&self, probe: &DetachProbe, ctx: &WidgetContext<'_>) -> bool {
+        !self.reject_merge && self.tabs.can_accept_merge(probe, &self.body, ctx)
+    }
+
+    fn detach_item(
+        &mut self,
+        token: &str,
+        mode: DetachMode,
+        ctx: &mut WidgetContext<'_>,
+    ) -> Option<DetachedItem> {
+        self.tabs.detach_item(token, mode, &mut self.body, ctx)
+    }
+
+    fn accept_merge(
+        &mut self,
+        payload: Box<dyn std::any::Any>,
+        drop_pos: LogicalPoint,
+        ctx: &mut WidgetContext<'_>,
+    ) -> bool {
+        if self.reject_merge {
+            return false;
+        }
+        self.tabs.accept_merge(payload, drop_pos, &mut self.body, ctx)
+    }
+
+    fn config(&self) -> Self::Config {
+        self.tabs.config()
+    }
+
+    fn dehydrate(&mut self, ctx: &mut WidgetContext<'_>) -> Option<Self::Warm> {
+        self.tabs.dehydrate(&mut self.body, ctx)
+    }
+
+    fn unmount(&mut self, ctx: &mut WidgetContext<'_>) {
+        self.tabs.unmount(&mut self.body, ctx);
     }
 }
 
@@ -320,7 +444,7 @@ fn ratio_is_immutable_under_shrink_and_sash_drag_cancel_restores_exact_ratio() {
     let p3_id = p3.id.clone();
     let ws_id = WorkspaceId::new_static("ws-ratio");
     let doc = WorkspacesDocument {
-        schema_version: 1,
+        schema_version: WORKSPACES_SCHEMA_VERSION,
         entries: vec![WorkspaceEntry {
             id: ws_id.clone(),
             name: SmolStr::new_static("Ratio"),
@@ -441,7 +565,7 @@ fn tab_drag_out_to_split_moves_tab_config_and_warm_snapshot() {
     );
     let mut registry = WidgetRegistry::new();
     registry
-        .register_tabbed::<MockCandleView>()
+        .register_widget::<MockCandleWidget<true>>()
         .expect("register");
 
     let canvas = {
@@ -470,52 +594,50 @@ fn tab_drag_out_to_split_moves_tab_config_and_warm_snapshot() {
         assert!(manager.set_pane_widget(&pane_a, &candle_id, window, reactive, &registry, &host));
         let first_tab = manager
             .stage()
-            .pane_tab_headers(&pane_a, &host)
-            .expect("tabs")[0]
-            .id
+            .pane_widget_ref::<MockCandleWidget<true>>(&pane_a)
+            .expect("w")
+            .tabs()
+            .tab_ids()[0]
             .clone();
-        assert!(manager.stage_mut().replace_tab_selection(
-            &pane_a,
-            &first_tab,
-            sel("perp", 'a'),
-            window,
-            reactive,
-            &host,
-        ));
+        assert_eq!(
+            manager
+                .stage_mut()
+                .with_pane_widget(&pane_a, window, reactive, &host, |any, ctx| {
+                    any.downcast_mut::<MockCandleWidget<true>>()
+                        .expect("w")
+                        .replace_tab_selection(&first_tab, sel("perp", 'a'), ctx)
+                }),
+            Some(true)
+        );
         let eth_tab = manager
             .stage_mut()
-            .add_tab(
-                &pane_a,
-                Some(sel("perp", 'b')),
-                true,
-                window,
-                reactive,
-                &host,
-            )
+            .with_pane_widget(&pane_a, window, reactive, &host, |any, ctx| {
+                any.downcast_mut::<MockCandleWidget<true>>()
+                    .expect("w")
+                    .add_tab(Some(sel("perp", 'b')), true, ctx)
+            })
             .expect("eth tab");
         let _sol_tab = manager
             .stage_mut()
-            .add_tab(
-                &pane_a,
-                Some(sel("perp", 'c')),
-                true,
-                window,
-                reactive,
-                &host,
-            )
+            .with_pane_widget(&pane_a, window, reactive, &host, |any, ctx| {
+                any.downcast_mut::<MockCandleWidget<true>>()
+                    .expect("w")
+                    .add_tab(Some(sel("perp", 'c')), true, ctx)
+            })
             .expect("sol tab");
         assert_eq!(
             manager
                 .stage()
-                .pane_tab_headers(&pane_a, &host)
-                .expect("tabs")
-                .len(),
+                .pane_widget_ref::<MockCandleWidget<true>>(&pane_a)
+                .expect("w")
+                .tabs()
+                .tab_count(),
             3
         );
         manager
-            .drag_tab_out_to_split(
+            .detach_and_split(
                 &pane_a,
-                &eth_tab,
+                eth_tab.as_str(),
                 &pane_a,
                 DockZone::Right,
                 &mut StageEnv::new(window, reactive, &registry, &host),
@@ -527,16 +649,23 @@ fn tab_drag_out_to_split_moves_tab_config_and_warm_snapshot() {
     assert_eq!(manager.stage().pane_follow_group(&new_pane), None);
     let remaining = manager
         .stage()
-        .pane_tab_headers(&pane_a, &host)
+        .pane_widget_ref::<MockCandleWidget<true>>(&pane_a)
         .expect("remaining");
-    assert_eq!(remaining.len(), 2);
+    assert_eq!(remaining.tabs().tab_count(), 2);
     let moved = manager
         .stage()
-        .pane_tab_headers(&new_pane, &host)
+        .pane_widget_ref::<MockCandleWidget<true>>(&new_pane)
         .expect("moved");
-    assert_eq!(moved.len(), 1);
-    assert_eq!(moved[0].selection, Some(sel("perp", 'b')));
-    assert!(moved[0].pinned);
+    assert_eq!(moved.tabs().tab_count(), 1);
+    assert_eq!(moved.tabs().tabs()[0].selection, Some(sel("perp", 'b')));
+    assert!(moved.tabs().tabs()[0].pinned);
+    assert_eq!(
+        moved.last_warm_loaded(),
+        Some(&MockCandleWarm {
+            candle_count: 180,
+            zoom: 12.5,
+        })
+    );
 
     let snapshot = manager.snapshot_document();
     let WorkspaceLayout::Split { tail, .. } = &snapshot.entries[0].layout else {
@@ -546,10 +675,351 @@ fn tab_drag_out_to_split_moves_tab_config_and_warm_snapshot() {
         panic!("expected pane leaf");
     };
     assert_eq!(pane.follow_group, None);
-    assert!(matches!(
-        pane.content,
-        PaneContentSpec::TabbedWidget { ref tabs, .. } if tabs.len() == 1
-    ));
+    let PaneContentSpec::Widget {
+        widget_id,
+        config: Some(cfg),
+    } = &pane.content
+    else {
+        panic!("expected widget content");
+    };
+    assert_eq!(widget_id.as_str(), "test.candlestick");
+    let decoded: InstrumentTabsConfig<MockCandleTabConfig> = cfg.decode().expect("decode");
+    assert_eq!(decoded.tabs.len(), 1);
+}
+
+#[test]
+fn cross_pane_merge_supports_exact_insert_center_append_single_tab_to_empty_and_rejection() {
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .expect("rt");
+    let mut headless = HeadlessApp::new(HeadlessBackend::WgpuAuto);
+    let win = headless
+        .create_window(
+            "Merge Test",
+            LogicalSize::new(px(1200.0), px(800.0)),
+            ScaleFactor::ONE,
+        )
+        .expect("win");
+    let theme = ThemeSignal::new(headless.reactive_mut(), ThemeConfig::default());
+    let host = WidgetHost::new(
+        headless.reactive_mut(),
+        rt.handle().clone(),
+        Dispatcher::new(),
+        theme,
+        test_translate(),
+    );
+    let mut registry = WidgetRegistry::new();
+    registry
+        .register_widget::<MockCandleWidget<true>>()
+        .expect("reg dup");
+    registry
+        .register_widget::<MockCandleWidget<false>>()
+        .expect("reg nodup");
+
+    let canvas = {
+        let th = host.current_theme(headless.reactive());
+        let mut ui = UiContext::new(headless.window_mut(win).expect("win"), th);
+        CanvasRoot::mount(&mut ui, LayoutStyle::default().column())
+    };
+    let p_a = PaneId::new_static("p-a");
+    let p_b = PaneId::new_static("p-b");
+    let ws = WorkspaceId::new_static("ws-merge");
+    let cfg_a = InstrumentTabsConfig::<MockCandleTabConfig>::from_tabs(
+        vec![
+            InstrumentTabEntry::with_selection(sel("perp", 'a'), true),
+            InstrumentTabEntry::with_selection(sel("perp", 'b'), true),
+        ],
+        0,
+    );
+    let cfg_b = InstrumentTabsConfig::<MockCandleTabConfig>::from_tabs(
+        vec![
+            InstrumentTabEntry::with_selection(sel("perp", 'c'), true),
+            InstrumentTabEntry::with_selection(sel("perp", 'd'), true),
+        ],
+        0,
+    );
+    let initial_ratio = SplitRatio::new(0.37).expect("ratio");
+    let doc = WorkspacesDocument {
+        schema_version: WORKSPACES_SCHEMA_VERSION,
+        entries: vec![WorkspaceEntry {
+            id: ws.clone(),
+            name: SmolStr::new_static("Merge"),
+            layout: WorkspaceLayout::Split {
+                orientation: SplitOrientation::Horizontal,
+                ratio: initial_ratio,
+                head: Box::new(WorkspaceLayout::Pane {
+                    pane: PaneSpec {
+                        id: p_a.clone(),
+                        content: PaneContentSpec::Widget {
+                            widget_id: SmolStr::new_static("test.candlestick"),
+                            config: Some(VersionedWidgetConfig::encode(&cfg_a).expect("cfg_a")),
+                        },
+                        follow_group: None,
+                    },
+                }),
+                tail: Box::new(WorkspaceLayout::Pane {
+                    pane: PaneSpec {
+                        id: p_b.clone(),
+                        content: PaneContentSpec::Widget {
+                            widget_id: SmolStr::new_static("test.candlestick"),
+                            config: Some(VersionedWidgetConfig::encode(&cfg_b).expect("cfg_b")),
+                        },
+                        follow_group: None,
+                    },
+                }),
+            },
+        }],
+        active: Some(ws),
+        widget_defaults: Default::default(),
+    };
+
+    let mut manager = {
+        let (window, reactive) = headless.window_and_reactive_mut(win).expect("win");
+        WorkspaceManager::mount(
+            window,
+            reactive,
+            canvas,
+            doc,
+            &registry,
+            &host,
+            FollowMissingTabPolicy::PreviewSlot,
+        )
+    };
+    let root_split = manager.stage().tree().split_ids()[0];
+    headless.step_window(win, 16.0).expect("step");
+
+    let tab_a1 = cfg_a.tabs[0].id.clone();
+    let tab_a2 = cfg_a.tabs[1].id.clone();
+
+    let (header_insert_1_pt, pane_b_center_pt) = {
+        let w = headless.window(win).expect("win");
+        let strip = manager
+            .stage()
+            .pane_widget_ref::<MockCandleWidget<true>>(&p_b)
+            .expect("b")
+            .tabs()
+            .strip();
+        let t0_r = w
+            .node_geometry(strip.tab_node_at(0).expect("t0"))
+            .expect("t0r")
+            .world_rect;
+        let t1_r = w
+            .node_geometry(strip.tab_node_at(1).expect("t1"))
+            .expect("t1r")
+            .world_rect;
+        let mid_pt = LogicalPoint::new(
+            px((t0_r.origin.x.value() + t0_r.size.width.value() + t1_r.origin.x.value()) * 0.5),
+            t0_r.center().y,
+        );
+        let pb_node = manager.stage().pane_container(&p_b).expect("pb");
+        let pb_center = w.node_geometry(pb_node).expect("pbr").world_rect.center();
+        (mid_pt, pb_center)
+    };
+
+    manager
+        .stage_mut()
+        .pane_widget_mut::<MockCandleWidget<true>>(&p_b)
+        .expect("b")
+        .set_reject_merge(true);
+    {
+        let (window, reactive) = headless.window_and_reactive_mut(win).expect("win");
+        assert!(!manager.detach_and_merge(
+            &p_a,
+            tab_a1.as_str(),
+            &p_b,
+            header_insert_1_pt,
+            &mut StageEnv::new(window, reactive, &registry, &host),
+        ));
+    }
+    assert_eq!(
+        manager
+            .stage()
+            .pane_widget_ref::<MockCandleWidget<true>>(&p_a)
+            .expect("a")
+            .tabs()
+            .tab_count(),
+        2
+    );
+    assert_eq!(
+        manager
+            .stage()
+            .pane_widget_ref::<MockCandleWidget<true>>(&p_b)
+            .expect("b")
+            .tabs()
+            .tab_count(),
+        2
+    );
+
+    manager
+        .stage_mut()
+        .pane_widget_mut::<MockCandleWidget<true>>(&p_b)
+        .expect("b")
+        .set_reject_merge(false);
+    {
+        let (window, reactive) = headless.window_and_reactive_mut(win).expect("win");
+        assert!(manager.detach_and_merge(
+            &p_a,
+            tab_a1.as_str(),
+            &p_b,
+            header_insert_1_pt,
+            &mut StageEnv::new(window, reactive, &registry, &host),
+        ));
+    }
+    {
+        let wb = manager
+            .stage()
+            .pane_widget_ref::<MockCandleWidget<true>>(&p_b)
+            .expect("b");
+        let sels: Vec<_> = wb
+            .tabs()
+            .tabs()
+            .iter()
+            .map(|t| t.selection.clone())
+            .collect();
+        assert_eq!(
+            sels,
+            vec![
+                Some(sel("perp", 'c')),
+                Some(sel("perp", 'a')),
+                Some(sel("perp", 'd'))
+            ]
+        );
+        assert_eq!(wb.tabs().active_tab_index(), 1);
+    }
+
+    {
+        let (window, reactive) = headless.window_and_reactive_mut(win).expect("win");
+        assert!(manager.detach_and_merge(
+            &p_a,
+            tab_a2.as_str(),
+            &p_b,
+            pane_b_center_pt,
+            &mut StageEnv::new(window, reactive, &registry, &host),
+        ));
+    }
+    assert_eq!(manager.stage().pane_count(), 2);
+    assert_eq!(manager.stage().tree().ratio(root_split), Some(initial_ratio));
+    assert!(
+        manager
+            .stage()
+            .pane_widget_ref::<MockCandleWidget<true>>(&p_a)
+            .is_none()
+    );
+    let snap = manager.snapshot_document();
+    let WorkspaceLayout::Split { head, .. } = &snap.entries[0].layout else {
+        panic!("expected split");
+    };
+    let WorkspaceLayout::Pane { pane } = head.as_ref() else {
+        panic!("expected pane");
+    };
+    assert!(matches!(pane.content, PaneContentSpec::Empty));
+    {
+        let wb = manager
+            .stage()
+            .pane_widget_ref::<MockCandleWidget<true>>(&p_b)
+            .expect("b");
+        let sels: Vec<_> = wb
+            .tabs()
+            .tabs()
+            .iter()
+            .map(|t| t.selection.clone())
+            .collect();
+        assert_eq!(
+            sels,
+            vec![
+                Some(sel("perp", 'c')),
+                Some(sel("perp", 'a')),
+                Some(sel("perp", 'd')),
+                Some(sel("perp", 'b')),
+            ]
+        );
+        assert_eq!(wb.tabs().active_tab_index(), 3);
+    }
+
+    let dup_a = sel("perp", 'a');
+    let mut temp_warm = WorkspaceWarmCache::default();
+    {
+        let (window, reactive) = headless.window_and_reactive_mut(win).expect("win");
+        let dup_cfg = InstrumentTabsConfig::<MockCandleTabConfig>::single(dup_a.clone());
+        assert!(manager.stage_mut().set_pane_content(
+            &p_a,
+            PaneContentSpec::Widget {
+                widget_id: SmolStr::new_static("test.candlestick"),
+                config: Some(VersionedWidgetConfig::encode(&dup_cfg).expect("dup")),
+            },
+            &mut StageEnv::new(window, reactive, &registry, &host),
+            &mut temp_warm,
+        ));
+        assert!(manager.detach_and_merge(
+            &p_a,
+            dup_cfg.tabs[0].id.as_str(),
+            &p_b,
+            pane_b_center_pt,
+            &mut StageEnv::new(window, reactive, &registry, &host),
+        ));
+    }
+    assert_eq!(
+        manager
+            .stage()
+            .pane_widget_ref::<MockCandleWidget<true>>(&p_b)
+            .expect("b")
+            .tabs()
+            .tab_count(),
+        5
+    );
+
+    let ob_a_cfg = InstrumentTabsConfig::<MockCandleTabConfig>::single(dup_a.clone());
+    let mut ob_b_cfg = InstrumentTabsConfig::<MockCandleTabConfig>::from_tabs(
+        vec![
+            InstrumentTabEntry::with_selection(sel("perp", 'e'), true),
+            InstrumentTabEntry::with_selection(dup_a.clone(), false),
+        ],
+        0,
+    );
+    let existing_b_id = ob_b_cfg.tabs[1].id.clone();
+    ob_b_cfg.active_tab = 0;
+    {
+        let (window, reactive) = headless.window_and_reactive_mut(win).expect("win");
+        assert!(manager.stage_mut().set_pane_content(
+            &p_a,
+            PaneContentSpec::Widget {
+                widget_id: SmolStr::new_static("test.orderbook"),
+                config: Some(VersionedWidgetConfig::encode(&ob_a_cfg).expect("oba")),
+            },
+            &mut StageEnv::new(window, reactive, &registry, &host),
+            &mut temp_warm,
+        ));
+        assert!(manager.stage_mut().set_pane_content(
+            &p_b,
+            PaneContentSpec::Widget {
+                widget_id: SmolStr::new_static("test.orderbook"),
+                config: Some(VersionedWidgetConfig::encode(&ob_b_cfg).expect("obb")),
+            },
+            &mut StageEnv::new(window, reactive, &registry, &host),
+            &mut temp_warm,
+        ));
+        assert!(manager.detach_and_merge(
+            &p_a,
+            ob_a_cfg.tabs[0].id.as_str(),
+            &p_b,
+            pane_b_center_pt,
+            &mut StageEnv::new(window, reactive, &registry, &host),
+        ));
+    }
+    let ob_b = manager
+        .stage()
+        .pane_widget_ref::<MockCandleWidget<false>>(&p_b)
+        .expect("ob_b");
+    assert_eq!(ob_b.tabs().tab_count(), 2);
+    assert_eq!(ob_b.tabs().active_tab_id(), Some(existing_b_id));
+    assert!(ob_b.tabs().tabs()[1].pinned);
+    assert!(
+        manager
+            .stage()
+            .pane_widget_ref::<MockCandleWidget<false>>(&p_a)
+            .is_none()
+    );
 }
 
 #[test]
@@ -585,7 +1055,7 @@ fn sash_visual_states_and_drag_cursor_stay_locked_for_both_orientations() {
 
     let ws_id = WorkspaceId::new_static("ws-sash");
     let doc = WorkspacesDocument {
-        schema_version: 1,
+        schema_version: WORKSPACES_SCHEMA_VERSION,
         entries: vec![WorkspaceEntry {
             id: ws_id.clone(),
             name: SmolStr::new_static("Sash"),

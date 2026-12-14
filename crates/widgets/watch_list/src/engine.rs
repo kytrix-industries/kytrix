@@ -171,6 +171,14 @@ impl SparklineRing {
     }
 }
 
+pub struct ExtractedWatchList {
+    pub group: WatchListGroupConfig,
+    pub snapshots: AHashMap<ListingKey, Ticker>,
+    pub sparklines: AHashMap<ListingKey, SparklineRing>,
+    pub stop_streams: Vec<ListingKey>,
+    pub source_now_empty: bool,
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct WatchListWarm {
     pub snapshots: AHashMap<ListingKey, Ticker>,
@@ -927,6 +935,213 @@ impl WatchListEngine {
         true
     }
 
+    pub fn list_index_by_id(&self, id: &str) -> Option<usize> {
+        self.lists.iter().position(|l| l.id.as_str() == id)
+    }
+
+    pub fn reorder_list(&mut self, from_idx: usize, to_idx: usize) -> bool {
+        if from_idx >= self.lists.len() || to_idx >= self.lists.len() || from_idx == to_idx {
+            return false;
+        }
+        let active_id = self.lists[self.active_list].id.clone();
+        let moved = self.lists.remove(from_idx);
+        self.lists.insert(to_idx, moved);
+        if let Some(next_active) = self.lists.iter().position(|l| l.id == active_id) {
+            self.active_list = next_active;
+        }
+        true
+    }
+
+    pub fn list_keys(&self, list_idx: usize) -> Vec<ListingKey> {
+        let Some(list) = self.lists.get(list_idx) else {
+            return Vec::new();
+        };
+        list.entries
+            .iter()
+            .filter_map(|&id| self.entry(id).map(|e| e.key.clone()))
+            .collect()
+    }
+
+    pub fn can_merge_list(&self, incoming_keys: &[ListingKey]) -> bool {
+        if self.lists.len() >= MAX_WATCH_LISTS {
+            return false;
+        }
+        let mut unseen = AHashSet::with_capacity(incoming_keys.len());
+        for key in incoming_keys {
+            if !self.key_to_id.contains_key(key) {
+                unseen.insert(key);
+            }
+        }
+        self.unique_count + unseen.len() <= MAX_WATCH_LIST_ENTRIES
+    }
+
+    pub fn extract_list(
+        &mut self,
+        list_idx: usize,
+        allow_last: bool,
+        now_s: f64,
+    ) -> Option<ExtractedWatchList> {
+        if list_idx >= self.lists.len() || (!allow_last && self.lists.len() <= 1) {
+            return None;
+        }
+        let list = &self.lists[list_idx];
+        let mut entries = Vec::with_capacity(list.entries.len());
+        let mut pinned = Vec::with_capacity(list.pinned.len());
+        let mut snapshots = AHashMap::with_capacity(list.entries.len());
+        let mut sparklines = AHashMap::with_capacity(list.entries.len());
+        for &id in &list.entries {
+            if let Some(entry) = self.entry(id) {
+                entries.push(entry.key.clone());
+                if list.pinned.contains(&id) {
+                    pinned.push(entry.key.clone());
+                }
+                if let Some(ticker) = &entry.last_ticker {
+                    snapshots.insert(entry.key.clone(), ticker.clone());
+                }
+                if !entry.sparkline.is_empty() {
+                    sparklines.insert(entry.key.clone(), entry.sparkline);
+                }
+            }
+        }
+        let group = WatchListGroupConfig {
+            id: list.id.clone(),
+            name: list.name.clone(),
+            entries,
+            pinned,
+            sort: list.sort,
+        };
+        let removed = self.lists.remove(list_idx);
+        let mut stop_streams = Vec::new();
+        for id in removed.entries {
+            if let Some(key) = self.release_entry_ref(id) {
+                stop_streams.push(key);
+            }
+        }
+        let source_now_empty = self.lists.is_empty();
+        if source_now_empty {
+            self.active_list = 0;
+            self.projected.clear();
+            self.pinned_projected_len = 0;
+            self.breadth = BreadthStats::default();
+        } else {
+            if self.active_list >= self.lists.len() {
+                self.active_list = self.lists.len() - 1;
+            } else if self.active_list > list_idx {
+                self.active_list -= 1;
+            }
+            self.rebuild_projection_and_stats(now_s);
+        }
+        Some(ExtractedWatchList {
+            group,
+            snapshots,
+            sparklines,
+            stop_streams,
+            source_now_empty,
+        })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn insert_merged_list(
+        &mut self,
+        mut group: WatchListGroupConfig,
+        insert_at: Option<usize>,
+        snapshots: AHashMap<ListingKey, Ticker>,
+        sparklines: AHashMap<ListingKey, SparklineRing>,
+        snapshot: Option<&CatalogSnapshot>,
+        host: &WidgetHost,
+        now_s: f64,
+    ) -> Result<Vec<(ListingKey, u64)>, WatchListError> {
+        if self.lists.len() >= MAX_WATCH_LISTS {
+            return Err(WatchListError::ListCapacityExceeded {
+                maximum: MAX_WATCH_LISTS,
+            });
+        }
+        if !self.can_merge_list(&group.entries) {
+            return Err(WatchListError::CapacityExceeded {
+                maximum: MAX_WATCH_LIST_ENTRIES,
+            });
+        }
+        if group.id.is_empty() || self.lists.iter().any(|l| l.id == group.id) {
+            group.id = loop {
+                let candidate = format_smolstr!("list-{}", self.next_list_seq);
+                self.next_list_seq = self.next_list_seq.wrapping_add(1).max(1);
+                if !self.lists.iter().any(|l| l.id == candidate) {
+                    break candidate;
+                }
+            };
+        }
+
+        let mut warm = WatchListWarm {
+            snapshots,
+            sparklines,
+            active_list_id: None,
+            scroll_y: 0.0,
+        };
+        let mut entries = Vec::with_capacity(group.entries.len());
+        let mut local_seen = AHashSet::with_capacity(group.entries.len());
+        let mut start_streams = Vec::new();
+        for key in &group.entries {
+            let existed = self.key_to_id.contains_key(key);
+            let Some(id) = self.get_or_alloc_entry(key, Some(&mut warm), host) else {
+                continue;
+            };
+            if !local_seen.insert(id) {
+                continue;
+            }
+            if let Some(slot) = self.universe[id.0 as usize].as_mut() {
+                slot.ref_count = slot.ref_count.saturating_add(1);
+                if existed {
+                    if slot.sparkline.is_empty()
+                        && let Some(sp) = warm.sparklines.remove(key)
+                    {
+                        slot.sparkline = sp;
+                    }
+                    if slot.last_ticker.is_none()
+                        && let Some(t) = warm.snapshots.remove(key)
+                    {
+                        slot.last_monotonic_id = t.monotonic_id;
+                        slot.metrics =
+                            Some(format_ticker_metrics_with_decimals(&t, slot.tick_decimals));
+                        slot.last_ticker = Some(t);
+                    }
+                } else {
+                    slot.resolve_metadata(snapshot, host);
+                    if slot.route_loaded {
+                        slot.stream_generation = 1;
+                        slot.stream_running = true;
+                        slot.health = StreamHealth::Loading;
+                        start_streams.push((slot.key.clone(), slot.stream_generation));
+                    }
+                }
+            }
+            entries.push(id);
+        }
+
+        let mut pinned = AHashSet::with_capacity(group.pinned.len());
+        for pin_key in &group.pinned {
+            if let Some(&id) = self.key_to_id.get(pin_key)
+                && local_seen.contains(&id)
+            {
+                pinned.insert(id);
+            }
+        }
+
+        let pos = insert_at.unwrap_or(self.lists.len()).min(self.lists.len());
+        self.lists.insert(
+            pos,
+            WatchListTabState {
+                id: group.id,
+                name: group.name,
+                entries,
+                pinned,
+                sort: group.sort,
+            },
+        );
+        self.active_list = pos;
+        self.rebuild_projection_and_stats(now_s);
+        Ok(start_streams)
+    }
+
     pub fn create_list(&mut self, name: SmolStr, now_s: f64) -> Result<usize, WatchListError> {
         if self.lists.len() >= MAX_WATCH_LISTS {
             return Err(WatchListError::ListCapacityExceeded {
@@ -1310,9 +1525,13 @@ impl WatchListEngine {
                 }
             })
             .collect();
+        let active_list_id = self
+            .lists
+            .get(self.active_list)
+            .map_or_else(|| SmolStr::new_static(DEFAULT_LIST_ID), |l| l.id.clone());
         WatchListConfig {
             lists,
-            active_list_id: self.lists[self.active_list].id.clone(),
+            active_list_id,
         }
     }
 

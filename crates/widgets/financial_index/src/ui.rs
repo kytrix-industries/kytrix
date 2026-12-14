@@ -21,7 +21,7 @@ use ui::{
     theme::{ControlSize, TerminalPalette, TextRole, blend_over},
     tree::NodeId,
 };
-use widget::services::LanguageState;
+use widget::{header::PaneHeaderSlots, services::LanguageState};
 
 use crate::{
     config::FinancialIndexDisplayMode,
@@ -78,25 +78,15 @@ pub fn invalidate_ancestors_layout(ctx: &mut UiContext<'_>, _start: NodeId) {
 
 pub fn render_toolbar(
     ctx: &mut UiContext<'_>,
-    toolbar_slot: NodeId,
+    header_slots: PaneHeaderSlots,
     mode: FinancialIndexDisplayMode,
     choose_disabled: bool,
     actions: &UiActionQueue,
     dispatcher: &Dispatcher,
     lang: &LanguageState,
 ) {
-    clear_children_and_layout_cache(ctx, toolbar_slot);
-
-    let choose_actions = Rc::clone(actions);
-    let choose_wake = dispatcher.clone();
-    IconButton::new(IconName::Plus, lang.text("widget.financial_index.choose"))
-        .tone(ButtonTone::Primary)
-        .size(ControlSize::Xs)
-        .disabled(choose_disabled)
-        .mount_with(ctx, toolbar_slot, move || {
-            choose_actions.borrow_mut().push(UiAction::OpenSelector);
-            choose_wake.wake();
-        });
+    clear_children_and_layout_cache(ctx, header_slots.leading);
+    clear_children_and_layout_cache(ctx, header_slots.trailing);
 
     let options = vec![
         SegmentedOption::new("grid", lang.text("widget.financial_index.grid")),
@@ -110,7 +100,7 @@ pub fn render_toolbar(
     let mode_wake = dispatcher.clone();
     SegmentedControl::new(options, selected_idx)
         .size(ControlSize::Xs)
-        .mount_with(ctx, toolbar_slot, move |idx| {
+        .mount_with(ctx, header_slots.leading, move |idx| {
             let next_mode = if idx == 0 {
                 FinancialIndexDisplayMode::Grid
             } else {
@@ -120,7 +110,19 @@ pub fn render_toolbar(
             mode_wake.wake();
         });
 
-    clear_subtree_layout_cache(ctx, toolbar_slot);
+    let choose_actions = Rc::clone(actions);
+    let choose_wake = dispatcher.clone();
+    IconButton::new(IconName::Plus, lang.text("widget.financial_index.choose"))
+        .tone(ButtonTone::Primary)
+        .size(ControlSize::Xs)
+        .disabled(choose_disabled)
+        .mount_with(ctx, header_slots.trailing, move || {
+            choose_actions.borrow_mut().push(UiAction::OpenSelector);
+            choose_wake.wake();
+        });
+
+    clear_subtree_layout_cache(ctx, header_slots.leading);
+    clear_subtree_layout_cache(ctx, header_slots.trailing);
 }
 
 pub struct BodyRenderState<'a> {

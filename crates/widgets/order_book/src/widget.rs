@@ -1,4 +1,4 @@
-use std::cell::Cell;
+use std::{any::Any, cell::Cell};
 
 use data_core::{Decimal, LocalizedError as _, format_decimal_places};
 use i18n::t;
@@ -36,7 +36,7 @@ enum WaitingKind {
     NoData,
 }
 
-pub struct OrderBookWidget {
+struct OrderBookBody {
     view: OrderBookView,
     hover_card: HoverSummaryCard,
     channel: WidgetChannel<SyncEvent>,
@@ -66,79 +66,142 @@ pub struct OrderBookWidget {
     regroup_count: u64,
 }
 
+pub struct OrderBookWidget {
+    header_slot: NodeId,
+    body_slot: NodeId,
+    tabs: InstrumentTabs<OrderBookTabConfig, OrderBookWarm>,
+    body: OrderBookBody,
+}
+
 impl OrderBookWidget {
+    pub const fn tabs(&self) -> &InstrumentTabs<OrderBookTabConfig, OrderBookWarm> {
+        &self.tabs
+    }
+
+    pub const fn tab_strip(&self) -> &PaneTabStrip {
+        self.tabs.strip()
+    }
+
+    pub fn tab_labels(&self, host: &WidgetHost) -> Vec<SmolStr> {
+        self.tabs.tab_labels(&self.body, host)
+    }
+
+    pub fn activate_tab_by_id(&mut self, tab_id: &TabId, ctx: &mut WidgetContext<'_>) -> bool {
+        self.tabs.activate_tab_by_id(tab_id, &mut self.body, ctx)
+    }
+
+    pub fn add_tab(
+        &mut self,
+        selection: Option<InstrumentSelection>,
+        pinned: bool,
+        open_picker_if_empty: bool,
+        ctx: &mut WidgetContext<'_>,
+    ) -> TabId {
+        self.tabs
+            .add_tab(selection, pinned, open_picker_if_empty, &mut self.body, ctx)
+    }
+
+    pub fn close_tab(&mut self, tab_id: &TabId, ctx: &mut WidgetContext<'_>) -> bool {
+        self.tabs.close_tab(tab_id, &mut self.body, ctx)
+    }
+
+    pub fn pin_tab(&mut self, tab_id: &TabId, ctx: &mut WidgetContext<'_>) -> bool {
+        self.tabs.pin_tab(tab_id, &mut self.body, ctx)
+    }
+
+    pub fn replace_tab_selection(
+        &mut self,
+        tab_id: &TabId,
+        selection: InstrumentSelection,
+        local_user: bool,
+        ctx: &mut WidgetContext<'_>,
+    ) -> bool {
+        self.tabs
+            .replace_tab_selection(tab_id, selection, local_user, &mut self.body, ctx)
+    }
+
+    pub fn reorder_tab(
+        &mut self,
+        from_index: usize,
+        to_index: usize,
+        ctx: &mut WidgetContext<'_>,
+    ) -> bool {
+        self.tabs
+            .reorder_tab(from_index, to_index, &mut self.body, ctx)
+    }
+
     pub const fn regroup_count(&self) -> u64 {
-        self.regroup_count
+        self.body.regroup_count
     }
 
     pub const fn toolbar_rebuilds(&self) -> u64 {
-        self.view.toolbar_rebuilds()
+        self.body.view.toolbar_rebuilds()
     }
 
     pub const fn displayed_step_ladder(&self) -> StepLadder {
-        self.grouping.displayed_ladder()
+        self.body.grouping.displayed_ladder()
     }
 
     pub const fn effective_min_step(&self) -> Decimal {
-        self.grouping.effective_min()
+        self.body.grouping.effective_min()
     }
 
     pub const fn displayed_depth_ladder(&self) -> DepthLadder {
-        self.depth.displayed_ladder()
+        self.body.depth.displayed_ladder()
     }
 
     pub fn active_window_size(&self, config_window: Option<usize>) -> usize {
-        self.depth.active_window(config_window)
+        self.body.depth.active_window(config_window)
     }
 
     pub fn flash_triggers_total(&self) -> u64 {
-        self.flash.triggers_total()
+        self.body.flash.triggers_total()
     }
 
     pub fn flash_triggers_for(&self, side: BookSide) -> u64 {
-        self.flash.triggers_for(side)
+        self.body.flash.triggers_for(side)
     }
 
     pub const fn hover_card_node(&self) -> NodeId {
-        self.hover_card.root()
+        self.body.hover_card.root()
     }
 
     pub const fn active_hover(&self) -> Option<HoverTarget> {
-        self.active_hover
+        self.body.active_hover
     }
 
     pub const fn top_toolbar_node(&self) -> NodeId {
-        self.view.top_toolbar()
+        self.body.view.top_toolbar()
     }
 
     pub const fn mid_bar_node(&self) -> NodeId {
-        self.view.mid_bar()
+        self.body.view.mid_bar()
     }
 
     pub const fn imbalance_bid_bar_node(&self) -> NodeId {
-        self.view.imbalance_bid_bar()
+        self.body.view.imbalance_bid_bar()
     }
 
     pub const fn imbalance_ask_bar_node(&self) -> NodeId {
-        self.view.imbalance_ask_bar()
+        self.body.view.imbalance_ask_bar()
     }
 
     pub fn side_bar_node(&self, side: BookSide, slot: usize) -> Option<NodeId> {
-        self.view.side_bar_node(side, slot)
+        self.body.view.side_bar_node(side, slot)
     }
 
     pub fn side_row_node(&self, side: BookSide, slot: usize) -> Option<NodeId> {
-        self.view.side_row_node(side, slot)
+        self.body.view.side_row_node(side, slot)
     }
 
     pub fn hover_nodes(&self, side: BookSide) -> (NodeId, NodeId, NodeId) {
-        self.view.hover_nodes(side)
+        self.body.view.hover_nodes(side)
     }
 }
 
-impl InstrumentTabWidget for OrderBookWidget {
-    type TabConfig = OrderBookTabConfig;
-    type TabWarm = OrderBookWarm;
+impl Widget for OrderBookWidget {
+    type Config = InstrumentTabsConfig<OrderBookTabConfig>;
+    type Warm = InstrumentTabsWarm<OrderBookWarm>;
 
     const DESCRIPTOR: WidgetDescriptor = WidgetDescriptor::new(
         WidgetId::new_static("kytrix.order_book"),
@@ -148,12 +211,107 @@ impl InstrumentTabWidget for OrderBookWidget {
         WidgetConfigSchemaVersion::V1,
     )
     .with_description("widget.descriptions.order_book")
-    .with_instrument_role(InstrumentRole::TabbedFollow(InstrumentCapabilitySpec::new(
+    .with_instrument_role(InstrumentRole::Follow(InstrumentCapabilitySpec::new(
         CapabilityId::OrderBook,
     )))
     .with_min_size(260.0, 220.0);
 
-    fn mount_view(body_slot: NodeId, _toolbar_slot: NodeId, ctx: &mut WidgetContext<'_>) -> Self {
+    fn mount(init: WidgetInit<Self::Config, Self::Warm>, ctx: &mut WidgetContext<'_>) -> Self {
+        let mut body = OrderBookBody::mount_view(init.body_slot, ctx);
+        let options = InstrumentTabsOptions {
+            widget_id: Self::DESCRIPTOR.id,
+            capability: InstrumentCapabilitySpec::new(CapabilityId::OrderBook),
+            allow_duplicate_instruments: false,
+        };
+        let tabs = InstrumentTabs::mount(
+            init.header_slot,
+            init.config,
+            init.warm,
+            options,
+            &mut body,
+            ctx,
+        );
+        Self {
+            header_slot: init.header_slot,
+            body_slot: init.body_slot,
+            tabs,
+            body,
+        }
+    }
+
+    fn poll_async(&mut self, ctx: &mut WidgetContext<'_>) {
+        self.tabs.poll_async(&mut self.body, ctx);
+    }
+
+    fn retry(&mut self, ctx: &mut WidgetContext<'_>) {
+        self.tabs.retry(&mut self.body, ctx);
+    }
+
+    fn on_surface_action(&mut self, ctx: &mut WidgetContext<'_>) {
+        self.tabs.on_surface_action(&mut self.body, ctx);
+    }
+
+    fn on_theme_or_locale(&mut self, ctx: &mut WidgetContext<'_>) {
+        self.tabs.on_theme_or_locale(&mut self.body, ctx);
+    }
+
+    fn active_selection(&self) -> Option<InstrumentSelection> {
+        self.tabs.active_selection()
+    }
+
+    fn on_follow_instrument(
+        &mut self,
+        selection: &InstrumentSelection,
+        ctx: &mut WidgetContext<'_>,
+    ) -> FollowOutcome {
+        self.tabs
+            .on_follow_instrument(selection, &mut self.body, ctx)
+    }
+
+    fn peek_detach(&self, token: &str) -> Option<DetachProbe> {
+        self.tabs.peek_detach(token)
+    }
+
+    fn can_accept_merge(&self, probe: &DetachProbe, ctx: &WidgetContext<'_>) -> bool {
+        self.tabs.can_accept_merge(probe, &self.body, ctx)
+    }
+
+    fn detach_item(
+        &mut self,
+        token: &str,
+        mode: DetachMode,
+        ctx: &mut WidgetContext<'_>,
+    ) -> Option<DetachedItem> {
+        self.tabs.detach_item(token, mode, &mut self.body, ctx)
+    }
+
+    fn accept_merge(
+        &mut self,
+        payload: Box<dyn Any>,
+        drop_pos: LogicalPoint,
+        ctx: &mut WidgetContext<'_>,
+    ) -> bool {
+        self.tabs
+            .accept_merge(payload, drop_pos, &mut self.body, ctx)
+    }
+
+    fn config(&self) -> Self::Config {
+        self.tabs.config()
+    }
+
+    fn dehydrate(&mut self, ctx: &mut WidgetContext<'_>) -> Option<Self::Warm> {
+        self.tabs.dehydrate(&mut self.body, ctx)
+    }
+
+    fn unmount(&mut self, ctx: &mut WidgetContext<'_>) {
+        self.tabs.unmount(&mut self.body, ctx);
+        ctx.ui.clear_children(self.header_slot);
+        ctx.ui.clear_children(self.body_slot);
+    }
+}
+
+impl OrderBookBody {
+    fn mount_view(body_slot: NodeId, ctx: &mut WidgetContext<'_>) -> Self {
         let view = OrderBookView::mount(body_slot, &mut ctx.ui, &ctx.host.language);
         let hover_card = HoverSummaryCard::mount(&mut ctx.ui);
         Self {
@@ -186,12 +344,19 @@ impl InstrumentTabWidget for OrderBookWidget {
             regroup_count: 0,
         }
     }
+}
 
-    fn accepts_instrument(&self, selection: &InstrumentSelection, ctx: &WidgetContext<'_>) -> bool {
-        let Some(spec) = Self::DESCRIPTOR.instrument_role.capability_spec() else {
-            return false;
-        };
-        if !spec.accepts_venue(selection.listing.route.venue) {
+impl InstrumentTabBehavior for OrderBookBody {
+    type TabConfig = OrderBookTabConfig;
+    type TabWarm = OrderBookWarm;
+
+    fn accepts_instrument(
+        &self,
+        selection: &InstrumentSelection,
+        capability: InstrumentCapabilitySpec,
+        ctx: &WidgetContext<'_>,
+    ) -> bool {
+        if !capability.accepts_venue(selection.listing.route.venue) {
             return false;
         }
         if let Some(catalog) = ctx.host.service::<dyn CatalogReader>() {
@@ -237,7 +402,7 @@ impl InstrumentTabWidget for OrderBookWidget {
 
     fn activate_tab(
         &mut self,
-        tab: &mut TabSlot<Self::TabConfig, Self::TabWarm>,
+        tab: &mut InstrumentTabSlot<Self::TabConfig, Self::TabWarm>,
         ctx: &mut WidgetContext<'_>,
     ) {
         self.streams.stop_all();
@@ -390,7 +555,7 @@ impl InstrumentTabWidget for OrderBookWidget {
 
     fn deactivate_tab(
         &mut self,
-        tab: &mut TabSlot<Self::TabConfig, Self::TabWarm>,
+        tab: &mut InstrumentTabSlot<Self::TabConfig, Self::TabWarm>,
         ctx: &mut WidgetContext<'_>,
     ) {
         self.streams.stop_all();
@@ -423,9 +588,9 @@ impl InstrumentTabWidget for OrderBookWidget {
         }
     }
 
-    fn poll_async(
+    fn poll_active(
         &mut self,
-        active_tab: &mut TabSlot<Self::TabConfig, Self::TabWarm>,
+        active_tab: &mut InstrumentTabSlot<Self::TabConfig, Self::TabWarm>,
         ctx: &mut WidgetContext<'_>,
     ) {
         if self.pending_config_dirty {
@@ -737,7 +902,7 @@ impl InstrumentTabWidget for OrderBookWidget {
 
     fn retry_active(
         &mut self,
-        active_tab: &mut TabSlot<Self::TabConfig, Self::TabWarm>,
+        active_tab: &mut InstrumentTabSlot<Self::TabConfig, Self::TabWarm>,
         ctx: &mut WidgetContext<'_>,
     ) {
         self.activate_tab(active_tab, ctx);
@@ -745,7 +910,7 @@ impl InstrumentTabWidget for OrderBookWidget {
 
     fn on_theme_or_locale(
         &mut self,
-        active_tab: &mut TabSlot<Self::TabConfig, Self::TabWarm>,
+        active_tab: &mut InstrumentTabSlot<Self::TabConfig, Self::TabWarm>,
         ctx: &mut WidgetContext<'_>,
     ) {
         if let Some(kind) = self.waiting_kind.clone() {
@@ -775,10 +940,10 @@ impl InstrumentTabWidget for OrderBookWidget {
     }
 }
 
-impl OrderBookWidget {
+impl OrderBookBody {
     fn sync_toolbar_for_tab(
         &mut self,
-        tab: &TabSlot<OrderBookTabConfig, OrderBookWarm>,
+        tab: &InstrumentTabSlot<OrderBookTabConfig, OrderBookWarm>,
         ctx: &mut WidgetContext<'_>,
         force: bool,
     ) {
@@ -810,7 +975,7 @@ impl OrderBookWidget {
     }
     fn current_capacities(
         &self,
-        tab: &TabSlot<OrderBookTabConfig, OrderBookWarm>,
+        tab: &InstrumentTabSlot<OrderBookTabConfig, OrderBookWarm>,
         ctx: &WidgetContext<'_>,
     ) -> (usize, usize) {
         let has_banner = tab.has_content && tab.status.is_failed();
@@ -821,7 +986,7 @@ impl OrderBookWidget {
 
     fn render_body(
         &mut self,
-        tab: &TabSlot<OrderBookTabConfig, OrderBookWarm>,
+        tab: &InstrumentTabSlot<OrderBookTabConfig, OrderBookWarm>,
         ctx: &mut WidgetContext<'_>,
         allow_flash: bool,
         snap_widths: bool,
@@ -858,7 +1023,7 @@ impl OrderBookWidget {
 
     fn sync_hover(
         &mut self,
-        tab: &TabSlot<OrderBookTabConfig, OrderBookWarm>,
+        tab: &InstrumentTabSlot<OrderBookTabConfig, OrderBookWarm>,
         ctx: &mut WidgetContext<'_>,
     ) {
         if !tab.has_content || !self.has_displayed || self.displayed.is_empty {
@@ -979,7 +1144,7 @@ impl OrderBookWidget {
 
     fn set_waiting(
         &mut self,
-        tab: &mut TabSlot<OrderBookTabConfig, OrderBookWarm>,
+        tab: &mut InstrumentTabSlot<OrderBookTabConfig, OrderBookWarm>,
         kind: WaitingKind,
         ctx: &mut WidgetContext<'_>,
     ) {
@@ -1014,7 +1179,7 @@ impl OrderBookWidget {
 
     fn set_error(
         &mut self,
-        tab: &mut TabSlot<OrderBookTabConfig, OrderBookWarm>,
+        tab: &mut InstrumentTabSlot<OrderBookTabConfig, OrderBookWarm>,
         error: OrderBookError,
         ctx: &mut WidgetContext<'_>,
     ) {

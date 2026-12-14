@@ -17,21 +17,27 @@ use ui::{
     runtime::types::Dispatcher,
     style::{LayoutStyle, VisualStyle},
     theme::{PANEL_BACKDROP_BLUR_PX, ThemeConfig, ThemeSignal},
-    tree::{NodeId, WindowId},
+    tree::WindowId,
 };
 use widget::{
-    contract::{InstrumentTabWidget, TabSlot, Widget, WidgetContext, WidgetInit},
+    contract::{
+        DetachMode, DetachPreview, DetachProbe, DetachedItem, Widget, WidgetContext, WidgetInit,
+    },
     descriptor::{InstrumentCapabilitySpec, InstrumentRole, WidgetCategory, WidgetDescriptor},
-    follow::FollowMissingTabPolicy,
+    follow::{FollowMissingTabPolicy, FollowOutcome},
     identity::{PaneId, TabId, WidgetId, WorkspaceId},
+    instrument_tabs::{
+        DefaultTabConfig, InstrumentTabBehavior, InstrumentTabSlot, InstrumentTabs,
+        InstrumentTabsConfig, InstrumentTabsOptions, InstrumentTabsWarm,
+    },
     pane::{
         DragOrigin, PANE_ENTER_SCALE_FROM, PANE_EXIT_SCALE_TO, PaneClosePhase, PaneDragPhase,
         PaneEnterPhase, SASH_THICKNESS_PX, SplitAnimKind, StageEnv, WorkspaceManager,
         tree::{SplitPlacement, SplitTree},
     },
     persistence::{
-        PaneContentSpec, PaneSpec, SplitOrientation, SplitRatio, WidgetConfigSchemaVersion,
-        WorkspaceEntry, WorkspaceLayout, WorkspacesDocument,
+        PaneContentSpec, PaneSpec, SplitOrientation, SplitRatio, WORKSPACES_SCHEMA_VERSION,
+        WidgetConfigSchemaVersion, WorkspaceEntry, WorkspaceLayout, WorkspacesDocument,
     },
     registry::WidgetRegistry,
     services::WidgetHost,
@@ -83,11 +89,64 @@ impl_color_widget!(0x246BCE, "test.blue_block");
 impl_color_widget!(0x2CA36E, "test.green_block");
 impl_color_widget!(0xD69E2E, "test.amber_block");
 
-struct MockTabbedWidget;
+struct MockTabbedBody;
 
-impl InstrumentTabWidget for MockTabbedWidget {
-    type TabConfig = ();
+impl InstrumentTabBehavior for MockTabbedBody {
+    type TabConfig = DefaultTabConfig;
     type TabWarm = ();
+
+    fn activate_tab(
+        &mut self,
+        _slot: &mut InstrumentTabSlot<Self::TabConfig, Self::TabWarm>,
+        _ctx: &mut WidgetContext<'_>,
+    ) {
+    }
+
+    fn deactivate_tab(
+        &mut self,
+        _slot: &mut InstrumentTabSlot<Self::TabConfig, Self::TabWarm>,
+        _ctx: &mut WidgetContext<'_>,
+    ) {
+    }
+}
+
+struct MockTabbedWidget {
+    tabs: InstrumentTabs<DefaultTabConfig, ()>,
+    body: MockTabbedBody,
+}
+
+impl MockTabbedWidget {
+    const CAPABILITY: InstrumentCapabilitySpec =
+        InstrumentCapabilitySpec::new(CapabilityId::Candlesticks);
+
+    fn tabs(&self) -> &InstrumentTabs<DefaultTabConfig, ()> {
+        &self.tabs
+    }
+
+    fn replace_tab_selection(
+        &mut self,
+        tab_id: &TabId,
+        selection: InstrumentSelection,
+        ctx: &mut WidgetContext<'_>,
+    ) -> bool {
+        self.tabs
+            .replace_tab_selection(tab_id, selection, true, &mut self.body, ctx)
+    }
+
+    fn add_tab(
+        &mut self,
+        selection: Option<InstrumentSelection>,
+        pinned: bool,
+        ctx: &mut WidgetContext<'_>,
+    ) -> TabId {
+        self.tabs
+            .add_tab(selection, pinned, true, &mut self.body, ctx)
+    }
+}
+
+impl Widget for MockTabbedWidget {
+    type Config = InstrumentTabsConfig<DefaultTabConfig>;
+    type Warm = InstrumentTabsWarm<()>;
 
     const DESCRIPTOR: WidgetDescriptor = WidgetDescriptor::new(
         WidgetId::new_static("test.tabbed_lifecycle"),
@@ -96,31 +155,83 @@ impl InstrumentTabWidget for MockTabbedWidget {
         IconName::Activity,
         WidgetConfigSchemaVersion::V1,
     )
-    .with_instrument_role(InstrumentRole::TabbedFollow(InstrumentCapabilitySpec::new(
-        CapabilityId::Candlesticks,
-    )));
+    .with_instrument_role(InstrumentRole::Follow(Self::CAPABILITY));
 
-    fn mount_view(body_slot: NodeId, _toolbar_slot: NodeId, ctx: &mut WidgetContext<'_>) -> Self {
+    fn mount(init: WidgetInit<Self::Config, Self::Warm>, ctx: &mut WidgetContext<'_>) -> Self {
         ctx.ui.mount_box(
-            body_slot,
+            init.body_slot,
             LayoutStyle::default().fill(),
             VisualStyle::default().with_background(Color::hex(0x2CA36E)),
         );
-        Self
+        let mut body = MockTabbedBody;
+        let tabs = InstrumentTabs::mount(
+            init.header_slot,
+            init.config,
+            init.warm,
+            InstrumentTabsOptions {
+                widget_id: Self::DESCRIPTOR.id.clone(),
+                capability: Self::CAPABILITY,
+                allow_duplicate_instruments: true,
+            },
+            &mut body,
+            ctx,
+        );
+        Self { tabs, body }
     }
 
-    fn activate_tab(
-        &mut self,
-        _slot: &mut TabSlot<Self::TabConfig, Self::TabWarm>,
-        _ctx: &mut WidgetContext<'_>,
-    ) {
+    fn poll_async(&mut self, ctx: &mut WidgetContext<'_>) {
+        self.tabs.poll_async(&mut self.body, ctx);
     }
 
-    fn deactivate_tab(
+    fn on_theme_or_locale(&mut self, ctx: &mut WidgetContext<'_>) {
+        self.tabs.on_theme_or_locale(&mut self.body, ctx);
+    }
+
+    fn on_follow_instrument(
         &mut self,
-        _slot: &mut TabSlot<Self::TabConfig, Self::TabWarm>,
-        _ctx: &mut WidgetContext<'_>,
-    ) {
+        selection: &InstrumentSelection,
+        ctx: &mut WidgetContext<'_>,
+    ) -> FollowOutcome {
+        self.tabs
+            .on_follow_instrument(selection, &mut self.body, ctx)
+    }
+
+    fn peek_detach(&self, token: &str) -> Option<DetachProbe> {
+        self.tabs.peek_detach(token)
+    }
+
+    fn can_accept_merge(&self, probe: &DetachProbe, ctx: &WidgetContext<'_>) -> bool {
+        self.tabs.can_accept_merge(probe, &self.body, ctx)
+    }
+
+    fn detach_item(
+        &mut self,
+        token: &str,
+        mode: DetachMode,
+        ctx: &mut WidgetContext<'_>,
+    ) -> Option<DetachedItem> {
+        self.tabs.detach_item(token, mode, &mut self.body, ctx)
+    }
+
+    fn accept_merge(
+        &mut self,
+        payload: Box<dyn std::any::Any>,
+        drop_pos: LogicalPoint,
+        ctx: &mut WidgetContext<'_>,
+    ) -> bool {
+        self.tabs.accept_merge(payload, drop_pos, &mut self.body, ctx)
+    }
+
+    fn config(&self) -> Self::Config {
+        self.tabs.config()
+    }
+
+    fn dehydrate(&mut self, ctx: &mut WidgetContext<'_>) -> Option<Self::Warm> {
+        self.tabs.dehydrate(&mut self.body, ctx)
+    }
+
+    fn unmount(&mut self, ctx: &mut WidgetContext<'_>) {
+        self.tabs.unmount(&mut self.body, ctx);
     }
 }
 
@@ -298,7 +409,7 @@ impl LifecycleHarness {
             .register_widget::<ColorBlockWidget<0xD69E2E>>()
             .expect("reg amber");
         registry
-            .register_tabbed::<MockTabbedWidget>()
+            .register_widget::<MockTabbedWidget>()
             .expect("reg tabbed");
 
         let canvas = {
@@ -307,7 +418,7 @@ impl LifecycleHarness {
             CanvasRoot::mount(&mut ui, LayoutStyle::default().column())
         };
         let doc = WorkspacesDocument {
-            schema_version: 1,
+            schema_version: WORKSPACES_SCHEMA_VERSION,
             entries: vec![WorkspaceEntry {
                 id: WorkspaceId::new_static("ws-life"),
                 name: SmolStr::new_static("Lifecycle"),
@@ -711,28 +822,32 @@ fn tab_drag_out_uses_unified_squeeze_then_fade_scale_lifecycle() {
         let first = h
             .manager
             .stage()
-            .pane_tab_headers(&pane_a, &h.host)
-            .expect("tabs")[0]
-            .id
+            .pane_widget_ref::<MockTabbedWidget>(&pane_a)
+            .expect("w")
+            .tabs()
+            .tab_ids()[0]
             .clone();
-        assert!(h.manager.stage_mut().replace_tab_selection(
-            &pane_a,
-            &first,
-            make_selection('a'),
-            window,
-            reactive,
-            &h.host
-        ));
-        h.manager
-            .stage_mut()
-            .add_tab(
+        assert_eq!(
+            h.manager.stage_mut().with_pane_widget(
                 &pane_a,
-                Some(make_selection('b')),
-                true,
                 window,
                 reactive,
                 &h.host,
-            )
+                |any, ctx| {
+                    any.downcast_mut::<MockTabbedWidget>()
+                        .expect("w")
+                        .replace_tab_selection(&first, make_selection('a'), ctx)
+                },
+            ),
+            Some(true)
+        );
+        h.manager
+            .stage_mut()
+            .with_pane_widget(&pane_a, window, reactive, &h.host, |any, ctx| {
+                any.downcast_mut::<MockTabbedWidget>()
+                    .expect("w")
+                    .add_tab(Some(make_selection('b')), true, ctx)
+            })
             .expect("tab b")
     };
     h.step_frame(16.0);
@@ -741,9 +856,16 @@ fn tab_drag_out_uses_unified_squeeze_then_fade_scale_lifecycle() {
     {
         let (window, reactive) = h.headless.window_and_reactive_mut(h.win).expect("win");
         h.manager.stage_mut().begin_pane_drag(
-            DragOrigin::Tab {
-                pane_id: pane_a.clone(),
-                tab_id: second_tab,
+            DragOrigin::Detach {
+                source_pane: pane_a.clone(),
+                token: SmolStr::new(second_tab.as_str()),
+                preview: DetachPreview {
+                    label: SmolStr::new_static("Tab B"),
+                    leading_icon: None,
+                    accented: false,
+                    show_dot: false,
+                },
+                allow_split: true,
             },
             start,
             window,
@@ -1268,8 +1390,7 @@ fn pane_chrome_flat_order_stable_node_ids_and_non_active_maximize_icons() {
             vec![
                 nodes.drag_handle,
                 nodes.follow_button,
-                nodes.left_slot,
-                nodes.toolbar_slot,
+                nodes.header_slot,
                 nodes.chrome_slot,
             ]
         );
@@ -1399,7 +1520,7 @@ fn pane_chrome_flat_order_stable_node_ids_and_non_active_maximize_icons() {
 }
 
 #[test]
-fn empty_pane_header_left_slot_stays_empty_on_mount_and_refresh() {
+fn empty_pane_header_slot_stays_empty_on_mount_and_refresh() {
     let only = PaneId::new_static("empty-only");
     let mut h = LifecycleHarness::build(WorkspaceLayout::Pane {
         pane: PaneSpec {
@@ -1413,7 +1534,7 @@ fn empty_pane_header_left_slot_stays_empty_on_mount_and_refresh() {
         h.headless
             .window(h.win)
             .expect("win")
-            .children(nodes.left_slot)
+            .children(nodes.header_slot)
             .is_empty()
     );
 
@@ -1427,7 +1548,7 @@ fn empty_pane_header_left_slot_stays_empty_on_mount_and_refresh() {
         h.headless
             .window(h.win)
             .expect("win")
-            .children(nodes.left_slot)
+            .children(nodes.header_slot)
             .is_empty()
     );
 }

@@ -31,10 +31,10 @@ use ui::{
 use watch_list::WatchListConfig;
 use widget::{
     identity::{FollowGroup, PaneId, TabId, WorkspaceId},
+    instrument_tabs::{DefaultTabConfig, InstrumentTabEntry, InstrumentTabsConfig},
     persistence::{
-        InstrumentTabSpec, PaneContentSpec, PaneSpec, SplitOrientation, SplitRatio,
-        VersionedWidgetConfig, WORKSPACES_SCHEMA_VERSION, WorkspaceEntry, WorkspaceLayout,
-        WorkspacesDocument,
+        PaneContentSpec, PaneSpec, SplitOrientation, SplitRatio, VersionedWidgetConfig,
+        WORKSPACES_SCHEMA_VERSION, WorkspaceEntry, WorkspaceLayout, WorkspacesDocument,
     },
     test_support::WidgetTestHarness,
 };
@@ -277,68 +277,55 @@ fn render_market_page(out_dir: &Path) {
         indicator: CandlestickIndicatorConfig::default(),
         ..CandlestickTabConfig::default()
     };
-    let candle_pane = PaneSpec {
-        id: PaneId::generate(),
-        content: PaneContentSpec::TabbedWidget {
-            widget_id: SmolStr::new_static("kytrix.candlestick"),
-            tabs: vec![
-                InstrumentTabSpec {
-                    id: TabId::generate(),
-                    selection: Some(btc_sel.clone()),
-                    pinned: true,
-                    config: Some(VersionedWidgetConfig::encode(&candle_cfg).expect("cfg")),
-                },
-                InstrumentTabSpec {
-                    id: TabId::generate(),
-                    selection: Some(eth_sel),
-                    pinned: true,
-                    config: None,
-                },
-            ],
-            active_tab: 0,
-        },
-        follow_group: fg1,
-    };
-    let oi_pane = PaneSpec {
-        id: PaneId::generate(),
-        content: PaneContentSpec::TabbedWidget {
-            widget_id: SmolStr::new_static("kytrix.open_interest"),
-            tabs: vec![InstrumentTabSpec {
+    let candle_tabs = InstrumentTabsConfig::from_tabs(
+        vec![
+            InstrumentTabEntry {
                 id: TabId::generate(),
                 selection: Some(btc_sel.clone()),
                 pinned: true,
-                config: None,
-            }],
-            active_tab: 0,
+                config: candle_cfg,
+            },
+            InstrumentTabEntry {
+                id: TabId::generate(),
+                selection: Some(eth_sel),
+                pinned: true,
+                config: CandlestickTabConfig::default(),
+            },
+        ],
+        0,
+    );
+    let candle_pane = PaneSpec {
+        id: PaneId::generate(),
+        content: PaneContentSpec::Widget {
+            widget_id: SmolStr::new_static("kytrix.candlestick"),
+            config: Some(VersionedWidgetConfig::encode(&candle_tabs).expect("cfg")),
+        },
+        follow_group: fg1,
+    };
+    let single_btc_tabs = InstrumentTabsConfig::<DefaultTabConfig>::single(btc_sel.clone());
+    let single_btc_cfg = VersionedWidgetConfig::encode(&single_btc_tabs).expect("tabs cfg");
+    let oi_pane = PaneSpec {
+        id: PaneId::generate(),
+        content: PaneContentSpec::Widget {
+            widget_id: SmolStr::new_static("kytrix.open_interest"),
+            config: Some(single_btc_cfg.clone()),
         },
         follow_group: fg1,
     };
     let heatmap_pane = PaneSpec::widget("kytrix.volume_heatmap", None);
     let ob_pane = PaneSpec {
         id: PaneId::generate(),
-        content: PaneContentSpec::TabbedWidget {
+        content: PaneContentSpec::Widget {
             widget_id: SmolStr::new_static("kytrix.order_book"),
-            tabs: vec![InstrumentTabSpec {
-                id: TabId::generate(),
-                selection: Some(btc_sel.clone()),
-                pinned: true,
-                config: None,
-            }],
-            active_tab: 0,
+            config: Some(single_btc_cfg.clone()),
         },
         follow_group: fg1,
     };
     let trade_pane = PaneSpec {
         id: PaneId::generate(),
-        content: PaneContentSpec::TabbedWidget {
+        content: PaneContentSpec::Widget {
             widget_id: SmolStr::new_static("kytrix.market_trade"),
-            tabs: vec![InstrumentTabSpec {
-                id: TabId::generate(),
-                selection: Some(btc_sel),
-                pinned: true,
-                config: None,
-            }],
-            active_tab: 0,
+            config: Some(single_btc_cfg),
         },
         follow_group: fg1,
     };

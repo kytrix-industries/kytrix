@@ -1,13 +1,8 @@
-use std::{
-    cell::{Cell, RefCell},
-    rc::Rc,
-    sync::Arc,
-};
+use std::{cell::RefCell, rc::Rc, sync::Arc};
 
 use smol_str::{SmolStr, format_smolstr};
 use ui::{
     app::Window,
-    chart::{ChartContent, ChartLayer, DiscInstance},
     color::Color,
     controls::button::{
         Button, ButtonTone, IconButton, IconButtonNodes, IconButtonStyle, IconTintColors,
@@ -28,14 +23,13 @@ use ui::{
     style::{Cursor, LayoutStyle, NodeStateStyle, VisualStyle},
     text::shaper::TextWrap,
     theme::{ControlSize, SurfaceRole, TextRole, Theme, blend_over},
-    tree::{FocusPolicy, NodeId, ScrollAxes},
+    tree::{FocusPolicy, NodeId},
 };
 
 use crate::{
-    contract::TabHeaderItem,
     follow::{follow_group_colors, follow_group_icon},
-    identity::{FollowGroup, PaneId, TabId},
-    pane::{drag::DRAG_THRESHOLD_PX, tree::SplitPlacement},
+    identity::{FollowGroup, PaneId},
+    pane::tree::SplitPlacement,
     persistence::SplitOrientation,
     services::LanguageState,
     status::clear_children,
@@ -44,10 +38,6 @@ use crate::{
 pub const PANE_POPOVER_Z_INDEX: i32 = 180;
 const SPLIT_MENU_ICON_PX: f32 = 14.0;
 const FOLLOW_PICKER_ICON_PX: f32 = 16.0;
-const TAB_VENUE_ICON_PX: f32 = 12.0;
-const TAB_PICK_ICON_PX: f32 = 11.0;
-const TAB_CLOSE_ICON_PX: f32 = 10.0;
-const TAB_MAX_WIDTH_PX: f32 = 180.0;
 
 pub const fn venue_brand_icon(venue: market_model::VenueId) -> IconName {
     match venue {
@@ -61,31 +51,6 @@ pub const fn venue_brand_icon(venue: market_model::VenueId) -> IconName {
 
 #[derive(Clone, Debug)]
 pub enum ChromeAction {
-    ActivateTab {
-        pane_id: PaneId,
-        tab_id: TabId,
-    },
-    CloseTab {
-        pane_id: PaneId,
-        tab_id: TabId,
-    },
-    PinTab {
-        pane_id: PaneId,
-        tab_id: TabId,
-    },
-    PickTabInstrument {
-        pane_id: PaneId,
-        tab_id: TabId,
-    },
-    RequestAddTab {
-        pane_id: PaneId,
-    },
-    PickedInstrument {
-        pane_id: PaneId,
-        tab_id: Option<TabId>,
-        purpose: crate::services::InstrumentPickerPurpose,
-        selection: market_model::InstrumentSelection,
-    },
     ToggleFollowPicker {
         pane_id: PaneId,
     },
@@ -117,12 +82,6 @@ pub enum ChromeAction {
         pane_id: PaneId,
         start_pos: LogicalPoint,
     },
-    BeginTabDrag {
-        pane_id: PaneId,
-        tab_id: TabId,
-        start_pos: LogicalPoint,
-        current_pos: LogicalPoint,
-    },
 }
 
 pub type ChromeActionQueue = Rc<RefCell<Vec<ChromeAction>>>;
@@ -134,8 +93,7 @@ pub struct PaneChromeNodes {
     pub drag_icon: NodeId,
     pub follow_button: NodeId,
     pub follow_icon: NodeId,
-    pub left_slot: NodeId,
-    pub toolbar_slot: NodeId,
+    pub header_slot: NodeId,
     pub chrome_slot: NodeId,
     pub select_widget_button: NodeId,
     pub select_widget_icon: NodeId,
@@ -154,8 +112,7 @@ pub struct PaneChrome {
     pub drag_handle: NodeId,
     pub drag_icon: NodeId,
     pub follow_button: IconButtonNodes,
-    pub left_slot: NodeId,
-    pub toolbar_slot: NodeId,
+    pub header_slot: NodeId,
     pub chrome_slot: NodeId,
     pub select_widget: IconButtonNodes,
     pub maximize: IconButtonNodes,
@@ -174,7 +131,6 @@ pub struct PaneChrome {
     follow_visible: bool,
     split_visible: bool,
     close_visible: bool,
-    last_rendered_tabs: Option<Vec<TabHeaderItem>>,
 }
 
 fn pane_badge_icon_size(dim: LogicalPx) -> LogicalPx {
@@ -213,6 +169,7 @@ fn header_row_layout(header_h: LogicalPx) -> LayoutStyle {
     LayoutStyle::default()
         .row()
         .width_percent(1.0)
+        .min_width(px(0.0))
         .height(header_h)
         .flex_shrink(0.0)
         .padding(LogicalEdges::xy(px(4.0), px(0.0)))
@@ -358,7 +315,7 @@ impl PaneChrome {
             ctx.set_layout_style(follow_button.button, LayoutStyle::default().display_none());
         }
 
-        let left_slot = ctx.mount_box(
+        let header_slot = ctx.mount_box(
             header_row,
             LayoutStyle::default()
                 .row()
@@ -366,20 +323,7 @@ impl PaneChrome {
                 .min_width(px(0.0))
                 .height_percent(1.0)
                 .align_center()
-                .gap(px(3.0), px(0.0))
                 .overflow_hidden(),
-            VisualStyle::default(),
-        );
-        ctx.enable_scroll(left_slot, ScrollAxes::Horizontal);
-
-        let toolbar_slot = ctx.mount_box(
-            header_row,
-            LayoutStyle::default()
-                .row()
-                .flex_shrink(0.0)
-                .align_center()
-                .padding(LogicalEdges::xy(px(4.0), px(0.0)))
-                .gap(px(4.0), px(0.0)),
             VisualStyle::default(),
         );
 
@@ -460,8 +404,7 @@ impl PaneChrome {
             drag_handle,
             drag_icon,
             follow_button,
-            left_slot,
-            toolbar_slot,
+            header_slot,
             chrome_slot,
             select_widget,
             maximize,
@@ -480,7 +423,6 @@ impl PaneChrome {
             follow_visible: supports_follow,
             split_visible: true,
             close_visible: can_close,
-            last_rendered_tabs: None,
         }
     }
 
@@ -491,8 +433,7 @@ impl PaneChrome {
             drag_icon: self.drag_icon,
             follow_button: self.follow_button.button,
             follow_icon: self.follow_button.icon,
-            left_slot: self.left_slot,
-            toolbar_slot: self.toolbar_slot,
+            header_slot: self.header_slot,
             chrome_slot: self.chrome_slot,
             select_widget_button: self.select_widget.button,
             select_widget_icon: self.select_widget.icon,
@@ -760,329 +701,8 @@ impl PaneChrome {
         }
     }
 
-    pub fn render_title_header(&mut self, ctx: &mut UiContext<'_>, icon: IconName, title: SmolStr) {
-        self.last_rendered_tabs = None;
-        clear_children(ctx, self.left_slot);
-        let title_row = ctx.mount_box(
-            self.left_slot,
-            LayoutStyle::default()
-                .row()
-                .flex_grow(1.0)
-                .height_percent(1.0)
-                .align_center()
-                .gap(px(6.0), px(0.0))
-                .min_width(px(0.0)),
-            VisualStyle::default(),
-        );
-        Icon::new(icon)
-            .size(px(13.0))
-            .color(ctx.theme.palette.text_secondary)
-            .mount(ctx, title_row);
-        ctx.mount_text(
-            title_row,
-            title,
-            TextRole::PanelTitle,
-            ctx.theme.palette.text_primary,
-            LayoutStyle::default(),
-        );
-    }
-
-    pub fn tabs_changed(&self, tabs: &[TabHeaderItem]) -> bool {
-        self.last_rendered_tabs.as_deref() != Some(tabs)
-    }
-
-    pub fn sync_tab_strip(
-        &mut self,
-        ctx: &mut UiContext<'_>,
-        lang: &LanguageState,
-        tabs: Vec<TabHeaderItem>,
-    ) -> bool {
-        if !self.tabs_changed(&tabs) {
-            return false;
-        }
-        self.render_tab_strip(ctx, lang, tabs);
-        true
-    }
-
-    pub fn render_tab_strip(
-        &mut self,
-        ctx: &mut UiContext<'_>,
-        lang: &LanguageState,
-        tabs: Vec<TabHeaderItem>,
-    ) {
-        self.last_rendered_tabs = Some(tabs);
-        clear_children(ctx, self.left_slot);
-        let tab_h = px(22.0);
-        let tabs = self.last_rendered_tabs.as_deref().unwrap_or(&[]);
-        let can_drag_out = tabs.len() > 1;
-        for tab in tabs {
-            let (vis, fg) = if tab.active {
-                (
-                    VisualStyle::default()
-                        .with_background(ctx.theme.palette.control)
-                        .with_radius(ctx.theme.radius.control),
-                    if tab.pinned {
-                        ctx.theme.palette.text_primary
-                    } else {
-                        ctx.theme.palette.accent
-                    },
-                )
-            } else {
-                (
-                    VisualStyle::default().with_radius(ctx.theme.radius.control),
-                    if tab.pinned {
-                        ctx.theme.palette.text_muted
-                    } else {
-                        ctx.theme.palette.accent.with_opacity(0.75)
-                    },
-                )
-            };
-            let pill = ctx.mount_box(
-                self.left_slot,
-                LayoutStyle::default()
-                    .column()
-                    .height(tab_h)
-                    .max_size(px(TAB_MAX_WIDTH_PX), tab_h)
-                    .flex_shrink(0.0)
-                    .justify_between()
-                    .overflow_hidden(),
-                vis,
-            );
-            ctx.set_a11y(pill, accesskit::Role::Tab, tab.label.clone(), None);
-            ctx.set_focusable(pill, FocusPolicy::TabStop);
-            ctx.set_cursor(pill, Cursor::Pointer);
-
-            let row = ctx.mount_box(
-                pill,
-                LayoutStyle::default()
-                    .row()
-                    .flex_grow(1.0)
-                    .min_width(px(0.0))
-                    .padding(LogicalEdges::xy(px(6.0), px(0.0)))
-                    .align_center()
-                    .gap(px(4.0), px(0.0))
-                    .overflow_hidden(),
-                VisualStyle::default(),
-            );
-            ctx.window.set_pointer_transparent(row, true);
-
-            if !tab.pinned {
-                let mut dot_chart = ChartContent::default();
-                dot_chart
-                    .layers
-                    .push(ChartLayer::Discs(vec![DiscInstance::new(
-                        LogicalPoint::new(px(2.5), px(2.5)),
-                        2.0,
-                        ctx.theme.palette.accent,
-                    )]));
-                let dot = ctx.mount_chart(
-                    row,
-                    dot_chart,
-                    LayoutStyle::default()
-                        .size(px(5.0), px(5.0))
-                        .flex_shrink(0.0),
-                );
-                ctx.window.set_pointer_transparent(dot, true);
-            }
-
-            if let Some(sel) = &tab.selection {
-                let venue_icon = Icon::new(venue_brand_icon(sel.listing.route.venue))
-                    .size(px(TAB_VENUE_ICON_PX))
-                    .color(fg)
-                    .mount(ctx, row);
-                ctx.window.set_pointer_transparent(venue_icon, true);
-            }
-
-            let mut ts = ctx.theme.text_style(TextRole::Label, fg);
-            ts.font_size = px(11.0);
-            ts.tabular_nums = true;
-            ts.wrap = ui::text::shaper::TextWrap::NoWrap;
-            ts.overflow = ui::text::shaper::TextOverflow::Ellipsis;
-            ts.max_lines = Some(1);
-            let label_node = ctx.mount_text_styled(
-                row,
-                tab.label.clone(),
-                ts,
-                LayoutStyle::default().flex_shrink(1.0).min_width(px(0.0)),
-            );
-            ctx.window.set_pointer_transparent(label_node, true);
-
-            if tab.active {
-                let q_pick = Rc::clone(&self.actions);
-                let pid_pick = self.pane_id.clone();
-                let tid_pick = tab.id.clone();
-                let pick_label = lang.text("window.pane.select_instrument");
-                let pick_btn = ctx.mount_box(
-                    row,
-                    LayoutStyle::default()
-                        .row()
-                        .size(px(14.0), px(14.0))
-                        .align_center()
-                        .justify_center()
-                        .flex_shrink(0.0),
-                    VisualStyle::default().with_radius(ctx.theme.radius.micro),
-                );
-                ctx.set_cursor(pick_btn, Cursor::Pointer);
-                ctx.set_a11y(pick_btn, accesskit::Role::Button, pick_label.clone(), None);
-                ctx.set_tooltip(pick_btn, pick_label);
-                let pick_colors = IconTintColors::muted(&ctx.theme);
-                let pick_icon = Icon::new(IconName::Coins)
-                    .size(px(TAB_PICK_ICON_PX))
-                    .color(pick_colors.rest)
-                    .mount(ctx, pick_btn);
-                ctx.window.set_pointer_transparent(pick_icon, true);
-                ctx.window.set_state_style(
-                    pick_icon,
-                    icon_tint_state_style(&ctx.theme, pick_btn, pick_colors),
-                );
-                ctx.window
-                    .on_event(pick_btn, EventPhase::Target, move |ev, _| {
-                        if matches!(ev.event, RoutedEvent::PointerDown { .. }) {
-                            Propagation::Stop
-                        } else {
-                            Propagation::Continue
-                        }
-                    });
-                wire_click_handler(ctx, pick_btn, false, move || {
-                    q_pick.borrow_mut().push(ChromeAction::PickTabInstrument {
-                        pane_id: pid_pick.clone(),
-                        tab_id: tid_pick.clone(),
-                    });
-                });
-            }
-
-            let q_close = Rc::clone(&self.actions);
-            let pid_close = self.pane_id.clone();
-            let tid_close = tab.id.clone();
-            let close_x = ctx.mount_box(
-                row,
-                LayoutStyle::default()
-                    .row()
-                    .size(px(14.0), px(14.0))
-                    .align_center()
-                    .justify_center()
-                    .flex_shrink(0.0),
-                VisualStyle::default().with_radius(ctx.theme.radius.micro),
-            );
-            ctx.set_cursor(close_x, Cursor::Pointer);
-            let close_x_colors = IconTintColors::muted(&ctx.theme);
-            let close_x_icon = Icon::new(IconName::Close)
-                .size(px(TAB_CLOSE_ICON_PX))
-                .color(close_x_colors.rest)
-                .mount(ctx, close_x);
-            ctx.window.set_pointer_transparent(close_x_icon, true);
-            ctx.window.set_state_style(
-                close_x_icon,
-                icon_tint_state_style(&ctx.theme, close_x, close_x_colors),
-            );
-            ctx.window
-                .on_event(close_x, EventPhase::Target, move |ev, _| {
-                    if matches!(ev.event, RoutedEvent::PointerDown { .. }) {
-                        Propagation::Stop
-                    } else {
-                        Propagation::Continue
-                    }
-                });
-            wire_click_handler(ctx, close_x, false, move || {
-                q_close.borrow_mut().push(ChromeAction::CloseTab {
-                    pane_id: pid_close.clone(),
-                    tab_id: tid_close.clone(),
-                });
-            });
-
-            if tab.active {
-                let underline = ctx.mount_box(
-                    pill,
-                    LayoutStyle::default()
-                        .width_percent(1.0)
-                        .height(px(1.5))
-                        .flex_shrink(0.0),
-                    VisualStyle::default().with_background(ctx.theme.palette.accent),
-                );
-                ctx.window.set_pointer_transparent(underline, true);
-            }
-
-            let q_act = Rc::clone(&self.actions);
-            let pid_act = self.pane_id.clone();
-            let tid_act = tab.id.clone();
-            let is_unpinned = !tab.pinned;
-            let is_active = tab.active;
-            wire_click_handler(ctx, pill, false, move || {
-                if is_active && is_unpinned {
-                    q_act.borrow_mut().push(ChromeAction::PinTab {
-                        pane_id: pid_act.clone(),
-                        tab_id: tid_act.clone(),
-                    });
-                } else {
-                    q_act.borrow_mut().push(ChromeAction::ActivateTab {
-                        pane_id: pid_act.clone(),
-                        tab_id: tid_act.clone(),
-                    });
-                }
-            });
-
-            if can_drag_out {
-                let q_drag = Rc::clone(&self.actions);
-                let pid_drag = self.pane_id.clone();
-                let tid_drag = tab.id.clone();
-                let drag_start = Rc::new(Cell::new(None::<LogicalPoint>));
-                ctx.window
-                    .on_event(pill, EventPhase::Target, move |ev, win| {
-                        match ev.event {
-                            RoutedEvent::PointerDown {
-                                position,
-                                button: PointerButton::Primary,
-                                ..
-                            } => {
-                                drag_start.set(Some(position));
-                                win.capture_pointer(pill);
-                            }
-                            RoutedEvent::PointerMove { position, .. } => {
-                                if let Some(start) = drag_start.get() {
-                                    let dx = position.x.value() - start.x.value();
-                                    let dy = position.y.value() - start.y.value();
-                                    if dx * dx + dy * dy >= DRAG_THRESHOLD_PX * DRAG_THRESHOLD_PX {
-                                        drag_start.set(None);
-                                        win.capture_pointer_with_cursor(pill, Cursor::Grabbing);
-                                        q_drag.borrow_mut().push(ChromeAction::BeginTabDrag {
-                                            pane_id: pid_drag.clone(),
-                                            tab_id: tid_drag.clone(),
-                                            start_pos: start,
-                                            current_pos: position,
-                                        });
-                                    }
-                                }
-                            }
-                            RoutedEvent::PointerUp {
-                                button: PointerButton::Primary,
-                                ..
-                            }
-                            | RoutedEvent::PointerCancel => {
-                                drag_start.set(None);
-                            }
-                            _ => {}
-                        }
-                        Propagation::Continue
-                    });
-            }
-        }
-
-        let q_add = Rc::clone(&self.actions);
-        let pid_add = self.pane_id.clone();
-        let add_label = lang.text("window.pane.add_tab");
-        IconButton::new(IconName::Plus, add_label.clone())
-            .size(ControlSize::Xs)
-            .style(IconButtonStyle::TintOnly)
-            .tooltip(add_label)
-            .mount_with(ctx, self.left_slot, move || {
-                q_add.borrow_mut().push(ChromeAction::RequestAddTab {
-                    pane_id: pid_add.clone(),
-                });
-            });
-    }
-
     pub fn render_empty_body(&mut self, ctx: &mut UiContext<'_>, lang: &LanguageState) {
-        self.last_rendered_tabs = None;
+        clear_children(ctx, self.header_slot);
         clear_children(ctx, self.body_slot);
         let empty_box = EmptyState::new(lang.text("widget.empty.title"))
             .description(lang.text("widget.empty.hint"))

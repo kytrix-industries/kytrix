@@ -34,6 +34,7 @@ pub enum DockZone {
     Top,
     Bottom,
     CenterSwap,
+    MergeTab,
 }
 
 impl DockZone {
@@ -43,7 +44,7 @@ impl DockZone {
             Self::Right => Some((SplitOrientation::Horizontal, SplitPlacement::After)),
             Self::Top => Some((SplitOrientation::Vertical, SplitPlacement::Before)),
             Self::Bottom => Some((SplitOrientation::Vertical, SplitPlacement::After)),
-            Self::CenterSwap => None,
+            Self::CenterSwap | Self::MergeTab => None,
         }
     }
 }

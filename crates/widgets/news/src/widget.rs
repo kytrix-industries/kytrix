@@ -20,7 +20,7 @@ use crate::{
 
 pub struct NewsWidget {
     body_slot: NodeId,
-    toolbar_slot: NodeId,
+    header_slot: NodeId,
     config: NewsConfig,
     source: Option<Arc<dyn KytrixDataSource>>,
     service: Option<NewsStreamService>,
@@ -261,7 +261,7 @@ impl NewsWidget {
         if self.toolbar_dirty {
             render_toolbar(
                 &mut ctx.ui,
-                self.toolbar_slot,
+                self.header_slot,
                 self.config.sound,
                 &self.actions,
                 &ctx.host.dispatcher,
@@ -329,9 +329,10 @@ impl Widget for NewsWidget {
             (NewsFeed::new(), 0.0, false)
         };
 
+        let header_slot = mount_trailing_header(&mut ctx.ui, init.header_slot);
         let mut widget = Self {
             body_slot: init.body_slot,
-            toolbar_slot: init.toolbar_slot,
+            header_slot,
             config: init.config,
             source: None,
             service: None,
@@ -426,7 +427,7 @@ impl Widget for NewsWidget {
         self.config.clone()
     }
 
-    fn dehydrate(&mut self) -> Option<Self::Warm> {
+    fn dehydrate(&mut self, _ctx: &mut WidgetContext<'_>) -> Option<Self::Warm> {
         let account_id = self.account_id.clone()?;
         if self.feed.is_empty() {
             return None;
@@ -442,7 +443,7 @@ impl Widget for NewsWidget {
         if let Some(service) = self.service.as_mut() {
             service.shutdown();
         }
-        clear_children_and_layout_cache(&mut ctx.ui, self.toolbar_slot);
+        clear_children_and_layout_cache(&mut ctx.ui, self.header_slot);
         clear_children_and_layout_cache(&mut ctx.ui, self.body_slot);
     }
 }

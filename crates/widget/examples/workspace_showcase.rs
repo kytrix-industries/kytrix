@@ -101,38 +101,17 @@ impl WidgetConfig for ShowcaseTabCfg {
     const SCHEMA_VERSION: WidgetConfigSchemaVersion = WidgetConfigSchemaVersion::V1;
 }
 
-struct ShowcaseCandlestick {
+struct ShowcaseCandlestickBody {
     body_slot: NodeId,
 }
 
-impl InstrumentTabWidget for ShowcaseCandlestick {
+impl InstrumentTabBehavior for ShowcaseCandlestickBody {
     type TabConfig = ShowcaseTabCfg;
     type TabWarm = ();
 
-    const DESCRIPTOR: WidgetDescriptor = WidgetDescriptor::new(
-        WidgetId::new_static("kytrix.candlestick"),
-        "widget.showcase.candlestick",
-        WidgetCategory::Market,
-        IconName::Terminal,
-        WidgetConfigSchemaVersion::V1,
-    )
-    .with_instrument_role(InstrumentRole::TabbedFollow(InstrumentCapabilitySpec::new(
-        CapabilityId::Candlesticks,
-    )));
-
-    fn mount_view(body_slot: NodeId, toolbar_slot: NodeId, ctx: &mut WidgetContext<'_>) -> Self {
-        Badge::new("15m")
-            .tone(BadgeTone::Accent)
-            .mount(&mut ctx.ui, toolbar_slot);
-        Badge::new("EMA")
-            .tone(BadgeTone::Neutral)
-            .mount(&mut ctx.ui, toolbar_slot);
-        Self { body_slot }
-    }
-
     fn activate_tab(
         &mut self,
-        tab: &mut TabSlot<Self::TabConfig, Self::TabWarm>,
+        tab: &mut InstrumentTabSlot<Self::TabConfig, Self::TabWarm>,
         ctx: &mut WidgetContext<'_>,
     ) {
         widget::status::clear_children(&mut ctx.ui, self.body_slot);
@@ -204,41 +183,78 @@ impl InstrumentTabWidget for ShowcaseCandlestick {
 
     fn deactivate_tab(
         &mut self,
-        _tab: &mut TabSlot<Self::TabConfig, Self::TabWarm>,
+        _tab: &mut InstrumentTabSlot<Self::TabConfig, Self::TabWarm>,
         _ctx: &mut WidgetContext<'_>,
     ) {
     }
 }
 
-struct ShowcaseOrderBook {
+struct ShowcaseCandlestick {
+    tabs: InstrumentTabs<ShowcaseTabCfg, ()>,
+    body: ShowcaseCandlestickBody,
+}
+
+impl Widget for ShowcaseCandlestick {
+    type Config = InstrumentTabsConfig<ShowcaseTabCfg>;
+    type Warm = InstrumentTabsWarm<()>;
+
+    const DESCRIPTOR: WidgetDescriptor = WidgetDescriptor::new(
+        WidgetId::new_static("kytrix.candlestick"),
+        "widget.showcase.candlestick",
+        WidgetCategory::Market,
+        IconName::Terminal,
+        WidgetConfigSchemaVersion::V1,
+    )
+    .with_instrument_role(InstrumentRole::Follow(InstrumentCapabilitySpec::new(
+        CapabilityId::Candlesticks,
+    )));
+
+    fn mount(init: WidgetInit<Self::Config, Self::Warm>, ctx: &mut WidgetContext<'_>) -> Self {
+        let slots = mount_split_header(&mut ctx.ui, init.header_slot);
+        Badge::new("15m")
+            .tone(BadgeTone::Accent)
+            .mount(&mut ctx.ui, slots.trailing);
+        Badge::new("EMA")
+            .tone(BadgeTone::Neutral)
+            .mount(&mut ctx.ui, slots.trailing);
+        let mut body = ShowcaseCandlestickBody {
+            body_slot: init.body_slot,
+        };
+        let tabs = InstrumentTabs::mount(
+            slots.leading,
+            init.config,
+            init.warm,
+            InstrumentTabsOptions {
+                widget_id: Self::DESCRIPTOR.id.clone(),
+                capability: InstrumentCapabilitySpec::new(CapabilityId::Candlesticks),
+                allow_duplicate_instruments: true,
+            },
+            &mut body,
+            ctx,
+        );
+        Self { tabs, body }
+    }
+
+    fn poll_async(&mut self, ctx: &mut WidgetContext<'_>) {
+        self.tabs.poll_async(&mut self.body, ctx);
+    }
+
+    fn config(&self) -> Self::Config {
+        self.tabs.config()
+    }
+}
+
+struct ShowcaseOrderBookBody {
     body_slot: NodeId,
 }
 
-impl InstrumentTabWidget for ShowcaseOrderBook {
+impl InstrumentTabBehavior for ShowcaseOrderBookBody {
     type TabConfig = ShowcaseTabCfg;
     type TabWarm = ();
 
-    const DESCRIPTOR: WidgetDescriptor = WidgetDescriptor::new(
-        WidgetId::new_static("kytrix.order_book"),
-        "widget.showcase.order_book",
-        WidgetCategory::Market,
-        IconName::Filter,
-        WidgetConfigSchemaVersion::V1,
-    )
-    .with_instrument_role(InstrumentRole::TabbedFollow(InstrumentCapabilitySpec::new(
-        CapabilityId::OrderBook,
-    )));
-
-    fn mount_view(body_slot: NodeId, toolbar_slot: NodeId, ctx: &mut WidgetContext<'_>) -> Self {
-        Badge::new("0.01")
-            .tone(BadgeTone::Neutral)
-            .mount(&mut ctx.ui, toolbar_slot);
-        Self { body_slot }
-    }
-
     fn activate_tab(
         &mut self,
-        _tab: &mut TabSlot<Self::TabConfig, Self::TabWarm>,
+        _tab: &mut InstrumentTabSlot<Self::TabConfig, Self::TabWarm>,
         ctx: &mut WidgetContext<'_>,
     ) {
         widget::status::clear_children(&mut ctx.ui, self.body_slot);
@@ -301,9 +317,61 @@ impl InstrumentTabWidget for ShowcaseOrderBook {
 
     fn deactivate_tab(
         &mut self,
-        _tab: &mut TabSlot<Self::TabConfig, Self::TabWarm>,
+        _tab: &mut InstrumentTabSlot<Self::TabConfig, Self::TabWarm>,
         _ctx: &mut WidgetContext<'_>,
     ) {
+    }
+}
+
+struct ShowcaseOrderBook {
+    tabs: InstrumentTabs<ShowcaseTabCfg, ()>,
+    body: ShowcaseOrderBookBody,
+}
+
+impl Widget for ShowcaseOrderBook {
+    type Config = InstrumentTabsConfig<ShowcaseTabCfg>;
+    type Warm = InstrumentTabsWarm<()>;
+
+    const DESCRIPTOR: WidgetDescriptor = WidgetDescriptor::new(
+        WidgetId::new_static("kytrix.order_book"),
+        "widget.showcase.order_book",
+        WidgetCategory::Market,
+        IconName::Filter,
+        WidgetConfigSchemaVersion::V1,
+    )
+    .with_instrument_role(InstrumentRole::Follow(InstrumentCapabilitySpec::new(
+        CapabilityId::OrderBook,
+    )));
+
+    fn mount(init: WidgetInit<Self::Config, Self::Warm>, ctx: &mut WidgetContext<'_>) -> Self {
+        let slots = mount_split_header(&mut ctx.ui, init.header_slot);
+        Badge::new("0.01")
+            .tone(BadgeTone::Neutral)
+            .mount(&mut ctx.ui, slots.trailing);
+        let mut body = ShowcaseOrderBookBody {
+            body_slot: init.body_slot,
+        };
+        let tabs = InstrumentTabs::mount(
+            slots.leading,
+            init.config,
+            init.warm,
+            InstrumentTabsOptions {
+                widget_id: Self::DESCRIPTOR.id.clone(),
+                capability: InstrumentCapabilitySpec::new(CapabilityId::OrderBook),
+                allow_duplicate_instruments: false,
+            },
+            &mut body,
+            ctx,
+        );
+        Self { tabs, body }
+    }
+
+    fn poll_async(&mut self, ctx: &mut WidgetContext<'_>) {
+        self.tabs.poll_async(&mut self.body, ctx);
+    }
+
+    fn config(&self) -> Self::Config {
+        self.tabs.config()
     }
 }
 
@@ -533,10 +601,10 @@ fn render_workspace(out_path: &str) {
 
     let mut registry = WidgetRegistry::new();
     registry
-        .register_tabbed::<ShowcaseCandlestick>()
+        .register_widget::<ShowcaseCandlestick>()
         .expect("candle");
     registry
-        .register_tabbed::<ShowcaseOrderBook>()
+        .register_widget::<ShowcaseOrderBook>()
         .expect("book");
     registry
         .register_widget::<ShowcaseWatchList>()
@@ -564,24 +632,30 @@ fn render_workspace(out_path: &str) {
         )
     };
 
-    let mut p_candle = PaneSpec::tabbed_widget(
-        "kytrix.candlestick",
+    let candle_cfg = InstrumentTabsConfig::<ShowcaseTabCfg>::from_tabs(
         vec![
-            InstrumentTabSpec::with_selection(sym('a'), true),
-            InstrumentTabSpec::with_selection(sym('b'), true),
-            InstrumentTabSpec::with_selection(sym('c'), false),
+            InstrumentTabEntry::with_selection(sym('a'), true),
+            InstrumentTabEntry::with_selection(sym('b'), true),
+            InstrumentTabEntry::with_selection(sym('c'), false),
         ],
         2,
     );
+    let mut p_candle = PaneSpec::widget(
+        "kytrix.candlestick",
+        VersionedWidgetConfig::encode(&candle_cfg).ok(),
+    );
     p_candle.follow_group = Some(FollowGroup::GROUP_1);
 
-    let mut p_book = PaneSpec::tabbed_widget(
-        "kytrix.order_book",
+    let book_cfg = InstrumentTabsConfig::<ShowcaseTabCfg>::from_tabs(
         vec![
-            InstrumentTabSpec::with_selection(sym('a'), true),
-            InstrumentTabSpec::with_selection(sym('c'), false),
+            InstrumentTabEntry::with_selection(sym('a'), true),
+            InstrumentTabEntry::with_selection(sym('c'), false),
         ],
         1,
+    );
+    let mut p_book = PaneSpec::widget(
+        "kytrix.order_book",
+        VersionedWidgetConfig::encode(&book_cfg).ok(),
     );
     p_book.follow_group = Some(FollowGroup::GROUP_1);
     let book_pane_id = p_book.id.clone();
@@ -594,7 +668,7 @@ fn render_workspace(out_path: &str) {
 
     let ws_id = WorkspaceId::new_static("ws-main");
     let doc = WorkspacesDocument {
-        schema_version: 1,
+        schema_version: WORKSPACES_SCHEMA_VERSION,
         entries: vec![WorkspaceEntry {
             id: ws_id.clone(),
             name: SmolStr::new_static("Perp Trading"),

@@ -4,24 +4,18 @@ use thiserror::Error;
 use ui::tree::NodeId;
 
 use crate::{
-    contract::{
-        ErasedWidget, InstrumentTabWidget, PlainWidgetAdapter, TabbedInstrumentHost, Widget,
-        WidgetContext, WidgetInit,
-    },
+    contract::{ErasedWidget, Widget, WidgetAdapter, WidgetContext, WidgetInit},
     descriptor::{WidgetCategory, WidgetDescriptor},
-    follow::FollowMissingTabPolicy,
-    identity::{TabId, WidgetId},
-    persistence::{InstrumentTabSpec, PaneContentSpec, decode_or_default},
+    identity::WidgetId,
+    persistence::{PaneContentSpec, decode_or_default},
     warm_cache::WarmPayload,
 };
 
 pub(crate) struct MountPayload {
+    pub header_slot: NodeId,
     pub body_slot: NodeId,
-    pub toolbar_slot: NodeId,
     pub content: PaneContentSpec,
     pub pane_warm: Option<WarmPayload>,
-    pub tab_warm: AHashMap<TabId, WarmPayload>,
-    pub missing_policy: FollowMissingTabPolicy,
 }
 
 type FactoryFn = fn(MountPayload, &mut WidgetContext<'_>) -> Box<dyn ErasedWidget>;
@@ -36,14 +30,7 @@ impl WidgetRegistration {
     pub fn for_widget<W: Widget>() -> Self {
         Self {
             descriptor: W::DESCRIPTOR,
-            factory: mount_plain::<W>,
-        }
-    }
-
-    pub fn for_tabbed<W: InstrumentTabWidget>() -> Self {
-        Self {
-            descriptor: W::DESCRIPTOR,
-            factory: mount_tabbed::<W>,
+            factory: mount_widget::<W>,
         }
     }
 
@@ -52,17 +39,9 @@ impl WidgetRegistration {
     }
 
     pub fn default_content(&self) -> PaneContentSpec {
-        if self.descriptor.instrument_role.supports_tabs() {
-            PaneContentSpec::TabbedWidget {
-                widget_id: SmolStr::new(self.descriptor.id.as_str()),
-                tabs: vec![InstrumentTabSpec::empty()],
-                active_tab: 0,
-            }
-        } else {
-            PaneContentSpec::Widget {
-                widget_id: SmolStr::new(self.descriptor.id.as_str()),
-                config: None,
-            }
+        PaneContentSpec::Widget {
+            widget_id: SmolStr::new(self.descriptor.id.as_str()),
+            config: None,
         }
     }
 
@@ -75,13 +54,13 @@ impl WidgetRegistration {
     }
 }
 
-fn mount_plain<W: Widget>(
+fn mount_widget<W: Widget>(
     payload: MountPayload,
     ctx: &mut WidgetContext<'_>,
 ) -> Box<dyn ErasedWidget> {
     let raw_cfg = match payload.content {
         PaneContentSpec::Widget { config, .. } => config,
-        _ => None,
+        PaneContentSpec::Empty => None,
     };
     let config = decode_or_default::<W::Config>(raw_cfg);
     let warm = payload
@@ -89,45 +68,14 @@ fn mount_plain<W: Widget>(
         .and_then(|p| p.downcast::<W::Warm>().ok().map(|b| *b));
     let widget = W::mount(
         WidgetInit {
+            header_slot: payload.header_slot,
             body_slot: payload.body_slot,
-            toolbar_slot: payload.toolbar_slot,
             config,
             warm,
         },
         ctx,
     );
-    Box::new(PlainWidgetAdapter::new(widget))
-}
-
-fn mount_tabbed<W: InstrumentTabWidget>(
-    payload: MountPayload,
-    ctx: &mut WidgetContext<'_>,
-) -> Box<dyn ErasedWidget> {
-    let (tabs, active_tab) = match payload.content {
-        PaneContentSpec::TabbedWidget {
-            tabs, active_tab, ..
-        } => (tabs, active_tab),
-        PaneContentSpec::Widget { config, .. } => (
-            vec![InstrumentTabSpec {
-                id: TabId::generate(),
-                selection: None,
-                pinned: true,
-                config,
-            }],
-            0,
-        ),
-        PaneContentSpec::Empty => (vec![InstrumentTabSpec::empty()], 0),
-    };
-    let host = TabbedInstrumentHost::<W>::mount(
-        payload.body_slot,
-        payload.toolbar_slot,
-        tabs,
-        active_tab,
-        payload.tab_warm,
-        payload.missing_policy,
-        ctx,
-    );
-    Box::new(host)
+    Box::new(WidgetAdapter::new(widget))
 }
 
 #[derive(Clone, Debug, Error, PartialEq, Eq)]
@@ -163,10 +111,6 @@ impl WidgetRegistry {
 
     pub fn register_widget<W: Widget>(&mut self) -> Result<(), WidgetRegistryError> {
         self.register(WidgetRegistration::for_widget::<W>())
-    }
-
-    pub fn register_tabbed<W: InstrumentTabWidget>(&mut self) -> Result<(), WidgetRegistryError> {
-        self.register(WidgetRegistration::for_tabbed::<W>())
     }
 
     pub fn get(&self, id: &WidgetId) -> Option<&WidgetRegistration> {

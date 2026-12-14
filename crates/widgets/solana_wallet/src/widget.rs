@@ -25,7 +25,7 @@ use crate::{
 
 pub struct SolanaWalletWidget {
     body_slot: NodeId,
-    toolbar_slot: NodeId,
+    header_slot: NodeId,
     config: SolanaWalletConfig,
     source: Option<Arc<dyn KytrixDataSource>>,
     service: Option<SolanaWalletService>,
@@ -553,7 +553,7 @@ impl SolanaWalletWidget {
         if self.toolbar_dirty {
             render_toolbar(
                 &mut ctx.ui,
-                self.toolbar_slot,
+                self.header_slot,
                 self.account_id.is_none(),
                 self.monitored_quota_pair(),
                 &self.actions,
@@ -643,9 +643,10 @@ impl Widget for SolanaWalletWidget {
             .map(SelectionData::address_set)
             .unwrap_or_default();
 
+        let header_slot = mount_trailing_header(&mut ctx.ui, init.header_slot);
         let mut widget = Self {
             body_slot: init.body_slot,
-            toolbar_slot: init.toolbar_slot,
+            header_slot,
             config: init.config,
             source: None,
             service: None,
@@ -736,7 +737,7 @@ impl Widget for SolanaWalletWidget {
         self.config.clone()
     }
 
-    fn dehydrate(&mut self) -> Option<Self::Warm> {
+    fn dehydrate(&mut self, _ctx: &mut WidgetContext<'_>) -> Option<Self::Warm> {
         let account_id = self.account_id.clone()?;
         if self.selections.is_none() && self.transfers.is_empty() {
             return None;
@@ -756,7 +757,7 @@ impl Widget for SolanaWalletWidget {
         if let Some(service) = self.service.as_mut() {
             service.shutdown();
         }
-        clear_children_and_layout_cache(&mut ctx.ui, self.toolbar_slot);
+        clear_children_and_layout_cache(&mut ctx.ui, self.header_slot);
         clear_children_and_layout_cache(&mut ctx.ui, self.body_slot);
     }
 }

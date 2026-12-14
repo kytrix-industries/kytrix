@@ -12,7 +12,8 @@ use ui::{
     color::Color,
     controls::{
         button::{
-            ButtonTone, IconButton, SegmentedControl, SegmentedControlHandle, SegmentedOption,
+            Button, ButtonTone, IconButton, IconButtonNodes, SegmentedControl,
+            SegmentedControlHandle, SegmentedOption,
         },
         feedback::{AlertBanner, AlertTone},
         input::TextInput,
@@ -29,10 +30,10 @@ use ui::{
         surface::GlassOverlay,
     },
     math::{
-        LogicalEdges, LogicalPoint, LogicalRect, LogicalSize, px, scale_logical_length,
-        snap_hairline_px,
+        CornerRadii, LogicalEdges, LogicalPoint, LogicalRect, LogicalSize, px,
+        scale_logical_length, snap_hairline_px,
     },
-    style::{Cursor, LayoutStyle, NodeStateStyle, StateStyleTarget, VisualStyle},
+    style::{Clip, Cursor, LayoutStyle, NodeStateStyle, StateStyleTarget, VisualStyle},
     text::shaper::{TextAlign, TextContent, TextOverflow, TextSpan, TextStyle, TextWrap},
     theme::{ControlSize, SurfaceRole, TextRole, Theme},
     tooltip::TooltipContent,
@@ -41,9 +42,7 @@ use ui::{
 use widget::services::LanguageState;
 
 use crate::{
-    config::{
-        MAX_WATCH_LIST_ENTRIES, MAX_WATCH_LISTS, SortDirection, WatchListSort, WatchListSortColumn,
-    },
+    config::{MAX_WATCH_LIST_ENTRIES, SortDirection, WatchListSort, WatchListSortColumn},
     engine::{
         ActiveMarketWindow, BreadthStats, FilterPolarity, SparklineRing, UniverseEntry, UniverseId,
         WatchListEngine,
@@ -53,7 +52,6 @@ use crate::{
     stream::StreamHealth,
 };
 
-pub const TAB_BAR_HEIGHT_PX: f32 = 28.0;
 pub const HEADER_HEIGHT_PX: f32 = 24.0;
 pub const FOOTER_HEIGHT_PX: f32 = 26.0;
 pub const MEDIUM_BREAKPOINT_PX: f32 = 440.0;
@@ -72,14 +70,7 @@ pub fn toolbar_height(theme: &Theme) -> f32 {
 }
 
 fn fixed_chrome_px(theme: &Theme) -> f32 {
-    TAB_BAR_HEIGHT_PX
-        + 1.0
-        + toolbar_height(theme)
-        + 1.0
-        + HEADER_HEIGHT_PX
-        + 1.0
-        + 1.0
-        + FOOTER_HEIGHT_PX
+    toolbar_height(theme) + 1.0 + HEADER_HEIGHT_PX + 1.0 + 1.0 + FOOTER_HEIGHT_PX
 }
 const ROW_PAD_LEFT_PX: f32 = 16.0;
 const ROW_PAD_RIGHT_PX: f32 = 8.0;
@@ -214,13 +205,10 @@ impl WatchColumn {
 pub enum ViewAction {
     OpenPicker,
     DismissBanner,
-    SwitchList(usize),
-    CreateList,
     BeginRenameList(usize),
-    CommitRenameList(SmolStr),
+    CommitRenameList(Option<SmolStr>),
     CancelRenameList,
     DeleteList(usize),
-    OpenTabContextMenu(usize, LogicalPoint),
     SetPolarity(FilterPolarity),
     ToggleSort(WatchListSortColumn),
     HeaderHover(WatchColumn, bool),
@@ -255,15 +243,6 @@ pub struct HoverRowTarget {
     pub visible_slot: usize,
     pub projected_index: usize,
     pub id: UniverseId,
-}
-
-struct TabSlotDom {
-    root: NodeId,
-    label: NodeId,
-    indicator: NodeId,
-    shown: bool,
-    active: bool,
-    last_label: SmolStr,
 }
 
 struct HeaderColDom {
@@ -324,6 +303,7 @@ struct HoverDragDom {
 struct ActivePopupDom {
     popup_id: PopupId,
     root: NodeId,
+    anchor_pos: LogicalPoint,
 }
 
 pub struct WatchListView {
@@ -331,19 +311,13 @@ pub struct WatchListView {
     banner_slot: NodeId,
     banner_shown: bool,
     last_banner_text: Option<SmolStr>,
-    tab_bar: NodeId,
-    tab_scroll: NodeId,
-    tab_slots: Vec<TabSlotDom>,
-    new_list_btn: NodeId,
-    new_list_icon: NodeId,
-    tab_divider: NodeId,
-    rename_bar: NodeId,
-    rename_input_slot: NodeId,
     rename_text_node: Option<NodeId>,
+    rename_confirm_btn: Option<NodeId>,
     rename_cancel_btn: Option<NodeId>,
     rename_active: bool,
     toolbar: NodeId,
     polarity_seg: SegmentedControlHandle,
+    add_btn: IconButtonNodes,
     last_polarity: FilterPolarity,
     toolbar_divider: NodeId,
     header_cols: Vec<HeaderColDom>,
@@ -407,18 +381,11 @@ pub struct WatchListView {
 }
 
 impl WatchListView {
-    pub fn mount(
-        body_slot: NodeId,
-        toolbar_slot: NodeId,
-        ui: &mut UiContext<'_>,
-        lang: &LanguageState,
-    ) -> Self {
+    pub fn mount(body_slot: NodeId, ui: &mut UiContext<'_>, lang: &LanguageState) -> Self {
         let theme = ui.theme.clone();
         let p = theme.palette;
         let actions = Rc::new(RefCell::new(Vec::with_capacity(24)));
         let dragging_active = Rc::new(Cell::new(false));
-
-        mount_pane_toolbar(ui, toolbar_slot, lang, Rc::clone(&actions));
 
         let body_root = ui.mount_box(
             body_slot,
@@ -439,106 +406,6 @@ impl WatchListView {
         let banner_slot =
             ui.mount_box(body_root, banner_slot_layout(false), VisualStyle::default());
 
-        let tab_bar = ui.mount_surface(
-            body_root,
-            SurfaceRole::FlatRow,
-            LayoutStyle::default()
-                .row()
-                .width_percent(1.0)
-                .min_width(px(0.0))
-                .height(px(TAB_BAR_HEIGHT_PX))
-                .flex_shrink(0.0)
-                .padding(LogicalEdges::xy(px(6.0), px(0.0)))
-                .align_center()
-                .justify_between()
-                .gap(px(4.0), px(0.0))
-                .overflow_hidden(),
-        );
-
-        let tab_scroll = ui.mount_box(
-            tab_bar,
-            LayoutStyle::default()
-                .row()
-                .flex_grow(1.0)
-                .flex_basis(px(0.0))
-                .min_width(px(0.0))
-                .height_percent(1.0)
-                .align_center()
-                .gap(px(2.0), px(0.0))
-                .overflow_hidden(),
-            VisualStyle::default(),
-        );
-        ui.set_a11y(
-            tab_scroll,
-            accesskit::Role::TabList,
-            lang.text("widget.names.watch_list"),
-            None,
-        );
-
-        let mut tab_slots = Vec::with_capacity(MAX_WATCH_LISTS);
-        for idx in 0..MAX_WATCH_LISTS {
-            tab_slots.push(mount_tab_slot(
-                ui,
-                tab_scroll,
-                idx,
-                idx == 0,
-                Rc::clone(&actions),
-            ));
-        }
-
-        let new_list_btn = ui.mount_box(
-            tab_bar,
-            LayoutStyle::default()
-                .row()
-                .size(px(20.0), px(20.0))
-                .flex_shrink(0.0)
-                .align_center()
-                .justify_center()
-                .overflow_hidden(),
-            VisualStyle::default().with_radius(theme.radius.control),
-        );
-        ui.set_a11y(
-            new_list_btn,
-            accesskit::Role::Button,
-            lang.text("widget.watch_list.new_list"),
-            None,
-        );
-        ui.set_focusable(new_list_btn, FocusPolicy::TabStop);
-        ui.set_cursor(new_list_btn, Cursor::Pointer);
-        ui.window
-            .set_tooltip(new_list_btn, Some(lang.text("widget.watch_list.new_list")));
-        attach_button_motion(ui, new_list_btn, Color::TRANSPARENT, None, false);
-        let q_new = Rc::clone(&actions);
-        wire_click_handler(ui, new_list_btn, false, move || {
-            q_new.borrow_mut().push(ViewAction::CreateList);
-        });
-        let new_list_icon = Icon::new(IconName::Plus)
-            .size(px(12.0))
-            .color(p.text_secondary)
-            .mount(ui, new_list_btn);
-        ui.window.set_pointer_transparent(new_list_icon, true);
-
-        let tab_divider = mount_divider(ui, body_root, p.divider);
-
-        let rename_bar = ui.mount_surface(
-            body_root,
-            SurfaceRole::FlatRow,
-            rename_bar_layout(&theme, false),
-        );
-        let rename_input_slot = ui.mount_box(
-            rename_bar,
-            LayoutStyle::default()
-                .row()
-                .flex_grow(1.0)
-                .flex_basis(px(0.0))
-                .min_width(px(0.0))
-                .height_percent(1.0)
-                .align_center()
-                .gap(px(4.0), px(0.0))
-                .overflow_hidden(),
-            VisualStyle::default(),
-        );
-
         let toolbar = ui.mount_surface(body_root, SurfaceRole::FlatRow, toolbar_layout(&theme));
         ui.set_a11y(
             toolbar,
@@ -548,6 +415,10 @@ impl WatchListView {
         );
         let polarity_seg =
             mount_polarity_segmented(ui, toolbar, lang, FilterPolarity::All, Rc::clone(&actions));
+        let q_add = Rc::clone(&actions);
+        let add_btn = make_add_instrument_button(lang).mount_with_nodes(ui, toolbar, move || {
+            q_add.borrow_mut().push(ViewAction::OpenPicker);
+        });
 
         let toolbar_divider = mount_divider(ui, body_root, p.divider);
 
@@ -796,19 +667,13 @@ impl WatchListView {
             banner_slot,
             banner_shown: false,
             last_banner_text: None,
-            tab_bar,
-            tab_scroll,
-            tab_slots,
-            new_list_btn,
-            new_list_icon,
-            tab_divider,
-            rename_bar,
-            rename_input_slot,
             rename_text_node: None,
+            rename_confirm_btn: None,
             rename_cancel_btn: None,
             rename_active: false,
             toolbar,
             polarity_seg,
+            add_btn,
             last_polarity: FilterPolarity::All,
             toolbar_divider,
             header_cols,
@@ -872,16 +737,6 @@ impl WatchListView {
         }
     }
 
-    pub fn remount_pane_toolbar(
-        &self,
-        ui: &mut UiContext<'_>,
-        toolbar_slot: NodeId,
-        lang: &LanguageState,
-    ) {
-        ui.clear_children(toolbar_slot);
-        mount_pane_toolbar(ui, toolbar_slot, lang, Rc::clone(&self.actions));
-    }
-
     pub fn drain_actions(&self, out: &mut Vec<ViewAction>) {
         out.clear();
         let mut guard = self.actions.borrow_mut();
@@ -900,12 +755,12 @@ impl WatchListView {
         self.rename_active
     }
 
-    pub const fn rename_bar(&self) -> NodeId {
-        self.rename_bar
-    }
-
     pub const fn rename_text_node(&self) -> Option<NodeId> {
         self.rename_text_node
+    }
+
+    pub const fn rename_confirm_btn(&self) -> Option<NodeId> {
+        self.rename_confirm_btn
     }
 
     pub const fn rename_cancel_btn(&self) -> Option<NodeId> {
@@ -928,8 +783,8 @@ impl WatchListView {
         self.polarity_seg.root()
     }
 
-    pub const fn new_list_btn(&self) -> NodeId {
-        self.new_list_btn
+    pub const fn add_instrument_btn(&self) -> NodeId {
+        self.add_btn.button
     }
 
     pub const fn retry_all_btn(&self) -> NodeId {
@@ -942,10 +797,6 @@ impl WatchListView {
 
     pub const fn hover_drag_icon(&self) -> NodeId {
         self.hover_drag.icon
-    }
-
-    pub fn tab_node(&self, idx: usize) -> Option<NodeId> {
-        self.tab_slots.get(idx).map(|s| s.root)
     }
 
     pub fn header_col_node(&self, col: WatchColumn) -> NodeId {
@@ -1070,18 +921,53 @@ impl WatchListView {
         }
     }
 
-    pub fn begin_rename_input(
+    pub fn switch_context_menu_to_rename(
         &mut self,
         ui: &mut UiContext<'_>,
         lang: &LanguageState,
         current_name: &str,
     ) {
-        ui.clear_children(self.rename_input_slot);
-        self.rename_active = true;
+        let Some(pop) = self.active_popup.as_ref() else {
+            return;
+        };
+        let root = pop.root;
+        if !ui.window.is_alive(root) {
+            return;
+        }
+        let anchor_pos = pop.anchor_pos;
+        ui.clear_children(root);
         let theme = ui.theme.clone();
-        let _ = ui
-            .window
-            .set_layout_style(self.rename_bar, rename_bar_layout(&theme, true));
+        let rename_w = 220.0;
+        let rename_h = theme.density.control_xs.value() * 2.0 + 28.0;
+        let placement = PopupPlacement {
+            anchor: LogicalRect::new(anchor_pos.x, anchor_pos.y, px(1.0), px(1.0)),
+            side: PopupSide::Bottom,
+            align: PopupAlign::Start,
+            offset: 2.0,
+            margin: 6.0,
+        };
+        let origin = placement.compute_origin(
+            LogicalSize::new(px(rename_w), px(rename_h)),
+            ui.window.viewport(),
+        );
+        let mut layout = LayoutStyle::default()
+            .column()
+            .absolute()
+            .inset_xy(origin.x, origin.y)
+            .width(px(rename_w))
+            .padding(LogicalEdges::all(px(8.0)))
+            .gap(px(0.0), px(6.0))
+            .overflow_hidden();
+        layout.clip = Clip::Rounded(CornerRadii::all(theme.radius.overlay));
+        let _ = ui.window.set_layout_style(root, layout);
+        ui.set_visual_style(root, theme.surface_visual(SurfaceRole::GlassOverlay));
+        ui.set_a11y(
+            root,
+            accesskit::Role::Dialog,
+            lang.text("widget.watch_list.rename_list"),
+            None,
+        );
+
         let q_submit = Rc::clone(&self.actions);
         let (box_node, text_node) = TextInput::new(current_name)
             .placeholder(lang.text("widget.watch_list.list_name_placeholder"))
@@ -1089,140 +975,58 @@ impl WatchListView {
             .a11y_label(lang.text("widget.watch_list.rename_list"))
             .mount_with(
                 ui,
-                self.rename_input_slot,
+                root,
                 |_| {},
                 move |val| {
                     q_submit
                         .borrow_mut()
-                        .push(ViewAction::CommitRenameList(val));
+                        .push(ViewAction::CommitRenameList(Some(val)));
                 },
             );
         let _ = ui.window.set_layout_style(
             box_node,
             LayoutStyle::default()
                 .row()
-                .flex_grow(1.0)
-                .flex_basis(px(0.0))
+                .width_percent(1.0)
                 .min_width(px(0.0))
-                .height_percent(1.0)
+                .height(theme.density.control_xs)
                 .padding(LogicalEdges::xy(px(6.0), px(0.0)))
                 .align_center()
                 .overflow_hidden(),
         );
+
+        let actions_row = ui.mount_box(
+            root,
+            LayoutStyle::default()
+                .row()
+                .width_percent(1.0)
+                .justify_end()
+                .align_center()
+                .gap(px(6.0), px(0.0)),
+            VisualStyle::default(),
+        );
         let q_cancel = Rc::clone(&self.actions);
-        let cancel_label = lang.text("common.cancel");
-        let cancel_btn = IconButton::new(IconName::Close, cancel_label.clone())
+        let cancel_btn = Button::new(lang.text("common.cancel"))
             .tone(ButtonTone::Ghost)
             .size(ControlSize::Xs)
-            .tooltip(cancel_label)
-            .mount_with(ui, self.rename_input_slot, move || {
+            .mount_with(ui, actions_row, move || {
                 q_cancel.borrow_mut().push(ViewAction::CancelRenameList);
             });
+        let q_confirm = Rc::clone(&self.actions);
+        let confirm_btn = Button::new(lang.text("common.confirm"))
+            .tone(ButtonTone::Primary)
+            .size(ControlSize::Xs)
+            .mount_with(ui, actions_row, move || {
+                q_confirm
+                    .borrow_mut()
+                    .push(ViewAction::CommitRenameList(None));
+            });
+
+        self.rename_active = true;
         self.rename_text_node = Some(text_node);
+        self.rename_confirm_btn = Some(confirm_btn);
         self.rename_cancel_btn = Some(cancel_btn);
         ui.window.focus_node(text_node, true);
-    }
-
-    pub fn end_rename_input(&mut self, ui: &mut UiContext<'_>) {
-        if !self.rename_active {
-            return;
-        }
-        self.rename_active = false;
-        self.rename_text_node = None;
-        self.rename_cancel_btn = None;
-        ui.clear_children(self.rename_input_slot);
-        let theme = ui.theme.clone();
-        let _ = ui
-            .window
-            .set_layout_style(self.rename_bar, rename_bar_layout(&theme, false));
-    }
-
-    pub fn sync_tabs(
-        &mut self,
-        window: &mut Window,
-        theme: &Theme,
-        lang: &LanguageState,
-        engine: &WatchListEngine,
-        force: bool,
-    ) {
-        let lists = engine.lists();
-        let active_idx = engine.active_list_index();
-        for (idx, slot) in self.tab_slots.iter_mut().enumerate() {
-            let should_show = idx < lists.len();
-            if slot.shown != should_show {
-                slot.shown = should_show;
-                let _ = window.set_layout_style(slot.root, tab_slot_layout(should_show));
-                window.set_a11y_hidden(slot.root, !should_show);
-                window.set_pointer_transparent(slot.root, !should_show);
-            }
-            if !should_show {
-                continue;
-            }
-            let is_active = idx == active_idx;
-            let name = lists[idx].display_name(lang);
-            let label_changed = force || slot.last_label != name;
-            let active_changed = force || slot.active != is_active;
-            if active_changed {
-                slot.active = is_active;
-                let (bg, fg, ind_bg) = if is_active {
-                    (
-                        theme.palette.control_subtle,
-                        theme.palette.text_primary,
-                        theme.palette.accent,
-                    )
-                } else {
-                    (
-                        Color::TRANSPARENT,
-                        theme.palette.text_muted,
-                        Color::TRANSPARENT,
-                    )
-                };
-                let _ = window.set_visual_style(
-                    slot.root,
-                    VisualStyle::default()
-                        .with_background(bg)
-                        .with_radius(theme.radius.control),
-                );
-                let _ = window.set_visual_style(
-                    slot.indicator,
-                    VisualStyle::default()
-                        .with_background(ind_bg)
-                        .with_radius(px(1.0)),
-                );
-                window.set_a11y_selected(slot.root, Some(is_active));
-                window.set_text_content_paint_only(
-                    slot.label,
-                    TextContent::styled(
-                        name.clone(),
-                        micro_text_style(theme, fg, TextAlign::Center),
-                    ),
-                );
-                slot.last_label = name.clone();
-                window.set_a11y(slot.root, accesskit::Role::Tab, name, None);
-            } else if label_changed {
-                let fg = if is_active {
-                    theme.palette.text_primary
-                } else {
-                    theme.palette.text_muted
-                };
-                slot.last_label = name.clone();
-                window.set_text_content_paint_only(
-                    slot.label,
-                    TextContent::styled(
-                        name.clone(),
-                        micro_text_style(theme, fg, TextAlign::Center),
-                    ),
-                );
-                window.set_a11y(slot.root, accesskit::Role::Tab, name, None);
-            }
-        }
-        let can_add = lists.len() < MAX_WATCH_LISTS;
-        window.set_pointer_transparent(self.new_list_btn, !can_add);
-        window.set_motion_scalar(
-            self.new_list_btn,
-            PropertyKind::Opacity,
-            if can_add { 1.0 } else { 0.35 },
-        );
     }
 
     pub fn sync_toolbar(
@@ -2155,10 +1959,18 @@ impl WatchListView {
                 q_dismiss.borrow_mut().push(ViewAction::PopupDismissed);
             })),
         );
-        self.active_popup = Some(ActivePopupDom { popup_id, root });
+        self.active_popup = Some(ActivePopupDom {
+            popup_id,
+            root,
+            anchor_pos,
+        });
     }
 
     pub fn close_popup(&mut self, window: &mut Window) {
+        self.rename_active = false;
+        self.rename_text_node = None;
+        self.rename_confirm_btn = None;
+        self.rename_cancel_btn = None;
         if let Some(pop) = self.active_popup.take() {
             let _ = window.discard_popup(pop.popup_id);
             if window.is_alive(pop.root) {
@@ -2168,6 +1980,10 @@ impl WatchListView {
     }
 
     pub fn handle_popup_dismissed(&mut self, window: &mut Window) {
+        self.rename_active = false;
+        self.rename_text_node = None;
+        self.rename_confirm_btn = None;
+        self.rename_cancel_btn = None;
         if let Some(pop) = self.active_popup.take()
             && window.is_alive(pop.root)
         {
@@ -2189,24 +2005,12 @@ impl WatchListView {
             lang.text("widget.watch_list.table"),
             None,
         );
-        ui.set_a11y(
-            self.tab_scroll,
-            accesskit::Role::TabList,
-            lang.text("widget.names.watch_list"),
-            None,
-        );
-        ui.set_visual_style(self.tab_bar, theme.surface_visual(SurfaceRole::FlatRow));
-        ui.set_visual_style(self.rename_bar, theme.surface_visual(SurfaceRole::FlatRow));
-        let _ = ui.window.set_layout_style(
-            self.rename_bar,
-            rename_bar_layout(&theme, self.rename_active),
-        );
         if self.rename_active {
             let cur_text = self
                 .rename_text_node
                 .and_then(|n| ui.window.editor_text(n))
                 .unwrap_or_default();
-            self.begin_rename_input(ui, lang, &cur_text);
+            self.switch_context_menu_to_rename(ui, lang, &cur_text);
         }
         let _ = ui
             .window
@@ -2219,7 +2023,7 @@ impl WatchListView {
             None,
         );
         ui.set_visual_style(self.footer_bar, theme.surface_visual(SurfaceRole::FlatRow));
-        ui.clear_children(self.toolbar);
+        ui.window.remove_node(self.polarity_seg.root());
         self.polarity_seg = mount_polarity_segmented(
             ui,
             self.toolbar,
@@ -2227,29 +2031,18 @@ impl WatchListView {
             engine.polarity(),
             Rc::clone(&self.actions),
         );
+        let _ = ui
+            .window
+            .reorder_child(self.toolbar, self.polarity_seg.root(), 0);
+        make_add_instrument_button(lang).apply_in_place(ui.window, &theme, self.add_btn);
         self.last_polarity = engine.polarity();
         for div in [
-            self.tab_divider,
             self.toolbar_divider,
             self.header_divider,
             self.footer_divider,
         ] {
             ui.set_visual_style(div, VisualStyle::default().with_background(p.divider));
         }
-        Icon::new(IconName::Plus)
-            .size(px(12.0))
-            .color(p.text_secondary)
-            .update_node(ui.window, self.new_list_icon, p.text_secondary);
-        ui.set_a11y(
-            self.new_list_btn,
-            accesskit::Role::Button,
-            lang.text("widget.watch_list.new_list"),
-            None,
-        );
-        ui.window.set_tooltip(
-            self.new_list_btn,
-            Some(lang.text("widget.watch_list.new_list")),
-        );
         ui.set_visual_style(
             self.hover_edge,
             VisualStyle::default().with_background(p.accent.with_opacity(HOVER_EDGE_OPACITY)),
@@ -2311,7 +2104,6 @@ impl WatchListView {
             slot.last_health_kind = u8::MAX;
         }
         self.last_chart_sig = None;
-        self.sync_tabs(ui.window, &theme, lang, engine, true);
         self.sync_headers(
             ui.window,
             &theme,
@@ -2521,18 +2313,12 @@ impl IconNameExt for IconName {
     }
 }
 
-fn mount_pane_toolbar(
-    ui: &mut UiContext<'_>,
-    toolbar_slot: NodeId,
-    lang: &LanguageState,
-    actions: Rc<RefCell<Vec<ViewAction>>>,
-) {
-    IconButton::new(IconName::Plus, lang.text("widget.watch_list.add"))
+fn make_add_instrument_button(lang: &LanguageState) -> IconButton {
+    let label = lang.text("widget.watch_list.add");
+    IconButton::new(IconName::Plus, label.clone())
         .tone(ButtonTone::Primary)
         .size(ControlSize::Xs)
-        .mount_with(ui, toolbar_slot, move || {
-            actions.borrow_mut().push(ViewAction::OpenPicker);
-        });
+        .tooltip(label)
 }
 
 fn mount_divider(ui: &mut UiContext<'_>, parent: NodeId, color: Color) -> NodeId {
@@ -2603,110 +2389,6 @@ fn banner_slot_layout(shown: bool) -> LayoutStyle {
     if shown { base } else { base.display_none() }
 }
 
-fn rename_bar_layout(theme: &Theme, shown: bool) -> LayoutStyle {
-    let h = theme.density.control_xs.value() + 4.0;
-    let base = LayoutStyle::default()
-        .row()
-        .width_percent(1.0)
-        .height(px(h))
-        .flex_shrink(0.0)
-        .padding(LogicalEdges::xy(px(6.0), px(2.0)))
-        .align_center()
-        .overflow_hidden();
-    if shown { base } else { base.display_none() }
-}
-
-fn tab_slot_layout(shown: bool) -> LayoutStyle {
-    let base = LayoutStyle::default()
-        .column()
-        .height(px(22.0))
-        .padding(LogicalEdges::xy(px(8.0), px(0.0)))
-        .flex_shrink(0.0)
-        .align_center()
-        .justify_center()
-        .relative()
-        .overflow_hidden();
-    if shown { base } else { base.display_none() }
-}
-
-fn mount_tab_slot(
-    ui: &mut UiContext<'_>,
-    parent: NodeId,
-    idx: usize,
-    shown: bool,
-    actions: Rc<RefCell<Vec<ViewAction>>>,
-) -> TabSlotDom {
-    let theme = ui.theme.clone();
-    let root = ui.mount_box(
-        parent,
-        tab_slot_layout(shown),
-        VisualStyle::default().with_radius(theme.radius.control),
-    );
-    ui.set_a11y(root, accesskit::Role::Tab, "", None);
-    ui.set_a11y_hidden(root, !shown);
-    ui.window.set_pointer_transparent(root, !shown);
-    ui.set_focusable(root, FocusPolicy::TabStop);
-    ui.set_cursor(root, Cursor::Pointer);
-
-    let label = ui.mount_text_styled(
-        root,
-        SmolStr::new_static(""),
-        micro_text_style(&theme, theme.palette.text_muted, TextAlign::Center),
-        LayoutStyle::default().overflow_hidden(),
-    );
-    ui.window.set_pointer_transparent(label, true);
-
-    let indicator = ui.mount_box(
-        root,
-        LayoutStyle::default()
-            .absolute()
-            .inset_xy(px(0.0), px(20.0))
-            .width_percent(1.0)
-            .height(px(2.0)),
-        VisualStyle::default()
-            .with_background(Color::TRANSPARENT)
-            .with_radius(px(1.0)),
-    );
-    ui.window.set_pointer_transparent(indicator, true);
-    ui.set_a11y_hidden(indicator, true);
-
-    let q = Rc::clone(&actions);
-    ui.window
-        .on_event(root, EventPhase::Target, move |ev, _| match ev.event {
-            RoutedEvent::PointerDown {
-                button: PointerButton::Primary,
-                click_count,
-                ..
-            } => {
-                if click_count >= 2 {
-                    q.borrow_mut().push(ViewAction::BeginRenameList(idx));
-                } else {
-                    q.borrow_mut().push(ViewAction::SwitchList(idx));
-                }
-                Propagation::Stop
-            }
-            RoutedEvent::PointerDown {
-                button: PointerButton::Secondary,
-                position,
-                ..
-            } => {
-                q.borrow_mut()
-                    .push(ViewAction::OpenTabContextMenu(idx, position));
-                Propagation::Stop
-            }
-            _ => Propagation::Continue,
-        });
-
-    TabSlotDom {
-        root,
-        label,
-        indicator,
-        shown,
-        active: false,
-        last_label: SmolStr::new_static(""),
-    }
-}
-
 fn toolbar_layout(theme: &Theme) -> LayoutStyle {
     LayoutStyle::default()
         .row()
@@ -2716,7 +2398,8 @@ fn toolbar_layout(theme: &Theme) -> LayoutStyle {
         .flex_shrink(0.0)
         .padding(LogicalEdges::xy(px(TOOLBAR_PAD_X_PX), px(TOOLBAR_PAD_Y_PX)))
         .align_center()
-        .justify_end()
+        .justify_between()
+        .gap(px(6.0), px(0.0))
         .overflow_hidden()
 }
 

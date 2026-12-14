@@ -1282,7 +1282,7 @@ fn perf_gate_suite() {
         passed: shortcut_violations == 0,
     });
 
-    let nodes_before_rename = harness.dom_nodes().len();
+    let nodes_before_rename = harness.window().live_node_count();
     let tab0_rect_now = {
         let wl = harness
             .manager
@@ -1291,10 +1291,28 @@ fn perf_gate_suite() {
             .expect("wl");
         harness.rect_of(wl.tab_node(0).expect("tab 0"))
     };
-    harness.double_click(
-        tab0_rect_now.origin.x.value() + tab0_rect_now.size.width.value() * 0.5,
-        tab0_rect_now.origin.y.value() + tab0_rect_now.size.height.value() * 0.5,
+    let tab0_center = LogicalPoint::new(
+        px(tab0_rect_now.origin.x.value() + tab0_rect_now.size.width.value() * 0.5),
+        px(tab0_rect_now.origin.y.value() + tab0_rect_now.size.height.value() * 0.5),
     );
+    harness.headless.inject_input(
+        harness.win,
+        InputKind::PointerDown {
+            position: tab0_center,
+            button: PointerButton::Secondary,
+            modifiers: Modifiers::empty(),
+        },
+    );
+    harness.headless.inject_input(
+        harness.win,
+        InputKind::PointerUp {
+            position: tab0_center,
+            button: PointerButton::Secondary,
+            modifiers: Modifiers::empty(),
+        },
+    );
+    harness.pump_frames(2, 16.6);
+    harness.click_a11y(accesskit::Role::MenuItem, "Rename list");
     harness.pump_frames(2, 16.6);
     let mut rename_violations = 0u64;
     let cancel_btn_opt = {
@@ -1324,7 +1342,10 @@ fn perf_gate_suite() {
             rename_violations += 1;
         }
     }
-    let rename_node_leak = harness.dom_nodes().len().abs_diff(nodes_before_rename) as u64;
+    let rename_node_leak = harness
+        .window()
+        .live_node_count()
+        .abs_diff(nodes_before_rename) as u64;
     rename_violations += rename_node_leak;
     invariants.push(Invariant {
         name: "watch_list_rename_cancel_zero_node_leak",
@@ -1459,7 +1480,7 @@ fn perf_gate_suite() {
 
     harness.hover(4.0, 4.0);
     harness.pump_until_idle(60);
-    let nodes_before_toolbar_matrix = harness.dom_nodes().len();
+    let nodes_before_toolbar_matrix = harness.window().live_node_count();
     let mut toolbar_violations = 0u64;
     for width in [320.0_f32, 640.0, 960.0] {
         harness.headless.resize_window(
@@ -1472,7 +1493,7 @@ fn perf_gate_suite() {
             for locale in [Locale::En, Locale::ZhCn] {
                 harness.set_language(locale);
                 harness.pump_frames(3, 16.6);
-                let (bar_node, seg_node, bar_r, seg_r) = {
+                let (bar_node, seg_node, add_node, bar_r, seg_r, add_r) = {
                     let wl = harness
                         .manager
                         .stage()
@@ -1480,11 +1501,14 @@ fn perf_gate_suite() {
                         .expect("wl");
                     let bar_node = wl.toolbar_node();
                     let seg_node = wl.polarity_control_node();
+                    let add_node = wl.add_instrument_btn_node();
                     (
                         bar_node,
                         seg_node,
+                        add_node,
                         harness.rect_of(bar_node),
                         harness.rect_of(seg_node),
+                        harness.rect_of(add_node),
                     )
                 };
                 let expected_toolbar_label = match locale {
@@ -1496,12 +1520,15 @@ fn perf_gate_suite() {
                 {
                     toolbar_violations += 1;
                 }
-                if harness.window().children(bar_node) != vec![seg_node] {
+                if harness.window().children(bar_node) != vec![seg_node, add_node] {
                     toolbar_violations += 1;
                 }
                 if harness.window().a11y_role(seg_node) != Some(accesskit::Role::RadioGroup)
                     || harness.window().children(seg_node).len() != 3
                 {
+                    toolbar_violations += 1;
+                }
+                if harness.window().a11y_role(add_node) != Some(accesskit::Role::Button) {
                     toolbar_violations += 1;
                 }
                 for node in harness.dom_nodes() {
@@ -1512,12 +1539,17 @@ fn perf_gate_suite() {
                         toolbar_violations += 1;
                     }
                 }
-                let bar_right = bar_r.origin.x.value() + bar_r.size.width.value();
+                let bar_left = bar_r.origin.x.value();
+                let bar_right = bar_left + bar_r.size.width.value();
                 let seg_right = seg_r.origin.x.value() + seg_r.size.width.value();
-                if (bar_right - 6.0 - seg_right).abs() > 1.0 {
+                let add_right = add_r.origin.x.value() + add_r.size.width.value();
+                if (seg_r.origin.x.value() - (bar_left + 6.0)).abs() > 1.0 {
                     toolbar_violations += 1;
                 }
-                if seg_r.origin.x.value() <= bar_r.origin.x.value() + 6.0 {
+                if (bar_right - 6.0 - add_right).abs() > 1.0 {
+                    toolbar_violations += 1;
+                }
+                if seg_right > add_r.origin.x.value() + 0.5 {
                     toolbar_violations += 1;
                 }
                 if seg_r.origin.y.value() < bar_r.origin.y.value() - 0.5
@@ -1526,7 +1558,17 @@ fn perf_gate_suite() {
                 {
                     toolbar_violations += 1;
                 }
-                if seg_r.size.width.value() <= 40.0 || seg_r.size.height.value() < 20.0 {
+                if add_r.origin.y.value() < bar_r.origin.y.value() - 0.5
+                    || add_r.origin.y.value() + add_r.size.height.value()
+                        > bar_r.origin.y.value() + bar_r.size.height.value() + 0.5
+                {
+                    toolbar_violations += 1;
+                }
+                if seg_r.size.width.value() <= 40.0
+                    || seg_r.size.height.value() < 20.0
+                    || add_r.size.width.value() < 18.0
+                    || add_r.size.height.value() < 18.0
+                {
                     toolbar_violations += 1;
                 }
             }
@@ -1541,14 +1583,185 @@ fn perf_gate_suite() {
     harness.set_language(Locale::En);
     harness.pump_frames(3, 16.6);
     toolbar_violations += harness
-        .dom_nodes()
-        .len()
+        .window()
+        .live_node_count()
         .abs_diff(nodes_before_toolbar_matrix) as u64;
     invariants.push(Invariant {
-        name: "watch_list_toolbar_polarity_only_right_aligned",
+        name: "watch_list_toolbar_layout_aligned_zero_leak",
         actual: toolbar_violations,
         limit: 0,
         passed: toolbar_violations == 0,
+    });
+
+    harness.pump_until_idle(60);
+    let nodes_before_wl_reorder = harness.window().live_node_count();
+    let mut wl_reorder_churn = 0u64;
+    for _ in 0..10 {
+        let (r0, r1) = {
+            let wl = harness
+                .manager
+                .stage()
+                .pane_widget_ref::<WatchListWidget>(&pane_id)
+                .expect("wl");
+            (
+                harness.rect_of(wl.tab_node(0).expect("t0")),
+                harness.rect_of(wl.tab_node(1).expect("t1")),
+            )
+        };
+        let drag_start = LogicalPoint::new(px(r0.origin.x.value() + 10.0), r0.center().y);
+        let drag_end = LogicalPoint::new(
+            px(r1.origin.x.value() + r1.size.width.value() - 2.0),
+            r0.center().y,
+        );
+        harness.headless.inject_input(
+            harness.win,
+            InputKind::PointerDown {
+                position: drag_start,
+                button: PointerButton::Primary,
+                modifiers: Modifiers::empty(),
+            },
+        );
+        harness.headless.inject_input(
+            harness.win,
+            InputKind::PointerMove {
+                position: drag_end,
+                modifiers: Modifiers::empty(),
+            },
+        );
+        harness.headless.inject_input(
+            harness.win,
+            InputKind::PointerUp {
+                position: drag_end,
+                button: PointerButton::Primary,
+                modifiers: Modifiers::empty(),
+            },
+        );
+        harness.pump_frames(2, 16.6);
+        wl_reorder_churn = wl_reorder_churn.max(
+            harness
+                .window()
+                .live_node_count()
+                .abs_diff(nodes_before_wl_reorder) as u64,
+        );
+    }
+    invariants.push(Invariant {
+        name: "watch_list_tab_reorder_zero_node_churn",
+        actual: wl_reorder_churn,
+        limit: 0,
+        passed: wl_reorder_churn == 0,
+    });
+
+    harness.pump_until_idle(60);
+    let pane_b = {
+        let (window, reactive) = harness
+            .headless
+            .window_and_reactive_mut(harness.win)
+            .expect("win");
+        harness
+            .manager
+            .detach_and_split(
+                &pane_id,
+                "top",
+                &pane_id,
+                widget::pane::tree::DockZone::Right,
+                &mut StageEnv::new(window, reactive, &harness.registry, &harness.host),
+            )
+            .expect("split top")
+    };
+    harness.pump_until_idle(60);
+    let nodes_before_single_merge = harness.window().live_node_count();
+    let pane_a_center = harness
+        .rect_of(harness.manager.stage().pane_container(&pane_id).expect("a"))
+        .center();
+    let mut single_merge_leak = 0u64;
+    let mut after_empty_nodes = 0usize;
+    for round in 0..3 {
+        let ok = {
+            let (window, reactive) = harness
+                .headless
+                .window_and_reactive_mut(harness.win)
+                .expect("win");
+            harness.manager.detach_and_merge(
+                &pane_b,
+                "top",
+                &pane_id,
+                pane_a_center,
+                &mut StageEnv::new(window, reactive, &harness.registry, &harness.host),
+            )
+        };
+        harness.pump_until_idle(40);
+        if !ok
+            || harness
+                .manager
+                .stage()
+                .pane_widget_ref::<WatchListWidget>(&pane_b)
+                .is_some()
+        {
+            single_merge_leak += 1;
+        }
+        let cur_empty = harness.window().live_node_count();
+        if round == 0 {
+            after_empty_nodes = cur_empty;
+        } else if cur_empty != after_empty_nodes {
+            single_merge_leak += cur_empty.abs_diff(after_empty_nodes) as u64;
+        }
+        let (window, reactive) = harness
+            .headless
+            .window_and_reactive_mut(harness.win)
+            .expect("win");
+        let mut temp_warm = WorkspaceWarmCache::default();
+        let top_cfg = WatchListConfig {
+            lists: vec![WatchListGroupConfig {
+                id: SmolStr::new_static("top"),
+                name: SmolStr::new_static("Top 30"),
+                entries: keys[..30].to_vec(),
+                pinned: vec![keys[0].clone()],
+                sort: Some(WatchListSort::new(
+                    WatchListSortColumn::ChangePercent,
+                    SortDirection::Desc,
+                )),
+            }],
+            active_list_id: SmolStr::new_static("top"),
+        };
+        let main_only_cfg = WatchListConfig {
+            lists: vec![WatchListGroupConfig {
+                id: SmolStr::new_static("main"),
+                name: SmolStr::new_static("All 100"),
+                entries: keys.clone(),
+                pinned: vec![keys[0].clone(), keys[1].clone()],
+                sort: None,
+            }],
+            active_list_id: SmolStr::new_static("main"),
+        };
+        let _ = harness.manager.stage_mut().set_pane_content(
+            &pane_id,
+            PaneContentSpec::Widget {
+                widget_id: SmolStr::new_static("kytrix.watch_list"),
+                config: Some(VersionedWidgetConfig::encode(&main_only_cfg).expect("main")),
+            },
+            &mut StageEnv::new(window, reactive, &harness.registry, &harness.host),
+            &mut temp_warm,
+        );
+        let _ = harness.manager.stage_mut().set_pane_content(
+            &pane_b,
+            PaneContentSpec::Widget {
+                widget_id: SmolStr::new_static("kytrix.watch_list"),
+                config: Some(VersionedWidgetConfig::encode(&top_cfg).expect("top")),
+            },
+            &mut StageEnv::new(window, reactive, &harness.registry, &harness.host),
+            &mut temp_warm,
+        );
+        harness.pump_until_idle(40);
+    }
+    single_merge_leak += harness
+        .window()
+        .live_node_count()
+        .abs_diff(nodes_before_single_merge) as u64;
+    invariants.push(Invariant {
+        name: "watch_list_single_tab_merge_to_empty_zero_leak",
+        actual: single_merge_leak,
+        limit: 0,
+        passed: single_merge_leak == 0,
     });
 
     println!(

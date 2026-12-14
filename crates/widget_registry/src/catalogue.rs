@@ -3,18 +3,18 @@ use widget::registry::{WidgetRegistry, WidgetRegistryError};
 pub fn build_registry() -> Result<WidgetRegistry, WidgetRegistryError> {
     let mut registry = WidgetRegistry::new();
 
-    registry.register_tabbed::<candlestick::CandlestickWidget>()?;
-    registry.register_tabbed::<order_book::OrderBookWidget>()?;
-    registry.register_tabbed::<market_trade::MarketTradeWidget>()?;
+    registry.register_widget::<candlestick::CandlestickWidget>()?;
+    registry.register_widget::<order_book::OrderBookWidget>()?;
+    registry.register_widget::<market_trade::MarketTradeWidget>()?;
     registry.register_widget::<watch_list::WatchListWidget>()?;
     registry.register_widget::<force_order::ForceOrderWidget>()?;
     registry.register_widget::<volume_heatmap::VolumeHeatmapWidget>()?;
 
-    registry.register_tabbed::<perpetual_statistics::OpenInterestWidget>()?;
-    registry.register_tabbed::<perpetual_statistics::TopTraderAccountRatioWidget>()?;
-    registry.register_tabbed::<perpetual_statistics::TopTraderPositionRatioWidget>()?;
-    registry.register_tabbed::<perpetual_statistics::LongShortAccountRatioWidget>()?;
-    registry.register_tabbed::<perpetual_statistics::TakerVolumeWidget>()?;
+    registry.register_widget::<perpetual_statistics::OpenInterestWidget>()?;
+    registry.register_widget::<perpetual_statistics::TopTraderAccountRatioWidget>()?;
+    registry.register_widget::<perpetual_statistics::TopTraderPositionRatioWidget>()?;
+    registry.register_widget::<perpetual_statistics::LongShortAccountRatioWidget>()?;
+    registry.register_widget::<perpetual_statistics::TakerVolumeWidget>()?;
 
     registry.register_widget::<cryptocurrency_etf::CryptocurrencyEtfWidget>()?;
     registry.register_widget::<financial_index::FinancialIndexWidget>()?;

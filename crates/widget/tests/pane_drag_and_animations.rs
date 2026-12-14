@@ -14,24 +14,32 @@ use ui::{
     runtime::types::Dispatcher,
     style::{Cursor, LayoutStyle, VisualStyle},
     theme::{ThemeConfig, ThemeSignal},
-    tree::{NodeId, WindowId},
+    tree::WindowId,
 };
 use widget::{
-    contract::{InstrumentTabWidget, TabSlot, Widget, WidgetContext, WidgetInit},
+    contract::{
+        DetachMode, DetachPreview, DetachProbe, DetachedItem, Widget, WidgetContext, WidgetInit,
+    },
     descriptor::{InstrumentCapabilitySpec, InstrumentRole, WidgetCategory, WidgetDescriptor},
-    follow::FollowMissingTabPolicy,
+    follow::{FollowMissingTabPolicy, FollowOutcome},
     identity::{PaneId, TabId, WidgetId, WorkspaceId},
+    instrument_tabs::{
+        DefaultTabConfig, InstrumentTabBehavior, InstrumentTabEntry, InstrumentTabSlot,
+        InstrumentTabs, InstrumentTabsConfig, InstrumentTabsOptions, InstrumentTabsWarm,
+    },
     pane::{
         DROP_PREVIEW_Z_INDEX, DragOrigin, FLOATING_DRAG_Z_INDEX, FLOATING_PANE_OPACITY,
         PaneDragPhase, SASH_THICKNESS_PX, WorkspaceManager,
         tree::{DockZone, SplitPlacement, SplitTree},
     },
     persistence::{
-        PaneContentSpec, PaneSpec, SplitOrientation, SplitRatio, WidgetConfigSchemaVersion,
-        WorkspaceEntry, WorkspaceLayout, WorkspacesDocument,
+        PaneContentSpec, PaneSpec, SplitOrientation, SplitRatio, VersionedWidgetConfig,
+        WORKSPACES_SCHEMA_VERSION, WidgetConfigSchemaVersion, WorkspaceEntry, WorkspaceLayout,
+        WorkspacesDocument,
     },
     registry::WidgetRegistry,
     services::WidgetHost,
+    tab_strip::PaneTabStrip,
 };
 
 struct ColorBlockWidget<const RGB: u32>;
@@ -71,11 +79,73 @@ impl_color_widget!(0xD93848, "test.red_block");
 impl_color_widget!(0x246BCE, "test.blue_block");
 impl_color_widget!(0x2CA36E, "test.green_block");
 
-struct MockTabbedWidget;
+struct MockTabbedBody;
 
-impl InstrumentTabWidget for MockTabbedWidget {
-    type TabConfig = ();
+impl InstrumentTabBehavior for MockTabbedBody {
+    type TabConfig = DefaultTabConfig;
     type TabWarm = ();
+
+    fn activate_tab(
+        &mut self,
+        _slot: &mut InstrumentTabSlot<Self::TabConfig, Self::TabWarm>,
+        _ctx: &mut WidgetContext<'_>,
+    ) {
+    }
+
+    fn deactivate_tab(
+        &mut self,
+        _slot: &mut InstrumentTabSlot<Self::TabConfig, Self::TabWarm>,
+        _ctx: &mut WidgetContext<'_>,
+    ) {
+    }
+}
+
+struct MockTabbedWidget {
+    tabs: InstrumentTabs<DefaultTabConfig, ()>,
+    body: MockTabbedBody,
+    reject_merge: bool,
+}
+
+impl MockTabbedWidget {
+    const CAPABILITY: InstrumentCapabilitySpec =
+        InstrumentCapabilitySpec::new(CapabilityId::Candlesticks);
+
+    fn tabs(&self) -> &InstrumentTabs<DefaultTabConfig, ()> {
+        &self.tabs
+    }
+
+    fn tab_strip(&self) -> &PaneTabStrip {
+        self.tabs.strip()
+    }
+
+    fn set_reject_merge(&mut self, reject: bool) {
+        self.reject_merge = reject;
+    }
+
+    fn replace_tab_selection(
+        &mut self,
+        tab_id: &TabId,
+        selection: InstrumentSelection,
+        ctx: &mut WidgetContext<'_>,
+    ) -> bool {
+        self.tabs
+            .replace_tab_selection(tab_id, selection, true, &mut self.body, ctx)
+    }
+
+    fn add_tab(
+        &mut self,
+        selection: Option<InstrumentSelection>,
+        pinned: bool,
+        ctx: &mut WidgetContext<'_>,
+    ) -> TabId {
+        self.tabs
+            .add_tab(selection, pinned, true, &mut self.body, ctx)
+    }
+}
+
+impl Widget for MockTabbedWidget {
+    type Config = InstrumentTabsConfig<DefaultTabConfig>;
+    type Warm = InstrumentTabsWarm<()>;
 
     const DESCRIPTOR: WidgetDescriptor = WidgetDescriptor::new(
         WidgetId::new_static("test.tabbed_drag"),
@@ -84,31 +154,106 @@ impl InstrumentTabWidget for MockTabbedWidget {
         IconName::Activity,
         WidgetConfigSchemaVersion::V1,
     )
-    .with_instrument_role(InstrumentRole::TabbedFollow(InstrumentCapabilitySpec::new(
-        CapabilityId::Candlesticks,
-    )));
+    .with_instrument_role(InstrumentRole::Follow(Self::CAPABILITY));
 
-    fn mount_view(body_slot: NodeId, _toolbar_slot: NodeId, ctx: &mut WidgetContext<'_>) -> Self {
+    fn mount(init: WidgetInit<Self::Config, Self::Warm>, ctx: &mut WidgetContext<'_>) -> Self {
         ctx.ui.mount_box(
-            body_slot,
+            init.body_slot,
             LayoutStyle::default().fill(),
             VisualStyle::default().with_background(Color::hex(0x2B3345)),
         );
-        Self
+        let mut body = MockTabbedBody;
+        let tabs = InstrumentTabs::mount(
+            init.header_slot,
+            init.config,
+            init.warm,
+            InstrumentTabsOptions {
+                widget_id: Self::DESCRIPTOR.id.clone(),
+                capability: Self::CAPABILITY,
+                allow_duplicate_instruments: true,
+            },
+            &mut body,
+            ctx,
+        );
+        Self {
+            tabs,
+            body,
+            reject_merge: false,
+        }
     }
 
-    fn activate_tab(
-        &mut self,
-        _slot: &mut TabSlot<Self::TabConfig, Self::TabWarm>,
-        _ctx: &mut WidgetContext<'_>,
-    ) {
+    fn poll_async(&mut self, ctx: &mut WidgetContext<'_>) {
+        self.tabs.poll_async(&mut self.body, ctx);
     }
 
-    fn deactivate_tab(
+    fn on_theme_or_locale(&mut self, ctx: &mut WidgetContext<'_>) {
+        self.tabs.on_theme_or_locale(&mut self.body, ctx);
+    }
+
+    fn on_follow_instrument(
         &mut self,
-        _slot: &mut TabSlot<Self::TabConfig, Self::TabWarm>,
-        _ctx: &mut WidgetContext<'_>,
-    ) {
+        selection: &InstrumentSelection,
+        ctx: &mut WidgetContext<'_>,
+    ) -> FollowOutcome {
+        self.tabs
+            .on_follow_instrument(selection, &mut self.body, ctx)
+    }
+
+    fn peek_detach(&self, token: &str) -> Option<DetachProbe> {
+        self.tabs.peek_detach(token)
+    }
+
+    fn can_accept_merge(&self, probe: &DetachProbe, ctx: &WidgetContext<'_>) -> bool {
+        !self.reject_merge && self.tabs.can_accept_merge(probe, &self.body, ctx)
+    }
+
+    fn detach_item(
+        &mut self,
+        token: &str,
+        mode: DetachMode,
+        ctx: &mut WidgetContext<'_>,
+    ) -> Option<DetachedItem> {
+        self.tabs.detach_item(token, mode, &mut self.body, ctx)
+    }
+
+    fn accept_merge(
+        &mut self,
+        payload: Box<dyn std::any::Any>,
+        drop_pos: LogicalPoint,
+        ctx: &mut WidgetContext<'_>,
+    ) -> bool {
+        if self.reject_merge {
+            return false;
+        }
+        self.tabs.accept_merge(payload, drop_pos, &mut self.body, ctx)
+    }
+
+    fn config(&self) -> Self::Config {
+        self.tabs.config()
+    }
+
+    fn dehydrate(&mut self, ctx: &mut WidgetContext<'_>) -> Option<Self::Warm> {
+        self.tabs.dehydrate(&mut self.body, ctx)
+    }
+
+    fn unmount(&mut self, ctx: &mut WidgetContext<'_>) {
+        self.tabs.unmount(&mut self.body, ctx);
+    }
+}
+
+fn tabbed_pane_spec(
+    id: &'static str,
+    tabs: Vec<InstrumentTabEntry<DefaultTabConfig>>,
+    active_tab: usize,
+) -> PaneSpec {
+    let cfg = InstrumentTabsConfig { tabs, active_tab };
+    PaneSpec {
+        id: PaneId::new_static(id),
+        content: PaneContentSpec::Widget {
+            widget_id: SmolStr::new_static("test.tabbed_drag"),
+            config: Some(VersionedWidgetConfig::encode(&cfg).expect("encode cfg")),
+        },
+        follow_group: None,
     }
 }
 
@@ -167,7 +312,7 @@ impl DragHarness {
             .register_widget::<ColorBlockWidget<0x2CA36E>>()
             .expect("reg green");
         registry
-            .register_tabbed::<MockTabbedWidget>()
+            .register_widget::<MockTabbedWidget>()
             .expect("reg tabbed");
 
         let canvas = {
@@ -176,7 +321,7 @@ impl DragHarness {
             CanvasRoot::mount(&mut ui, LayoutStyle::default().column())
         };
         let doc = WorkspacesDocument {
-            schema_version: 1,
+            schema_version: WORKSPACES_SCHEMA_VERSION,
             entries: vec![WorkspaceEntry {
                 id: WorkspaceId::new_static("ws-drag"),
                 name: SmolStr::new_static("Drag"),
@@ -928,28 +1073,32 @@ fn tab_drag_out_capsule_preview_split_and_cancel() {
         let first = h
             .manager
             .stage()
-            .pane_tab_headers(&pane_a, &h.host)
-            .expect("tabs")[0]
-            .id
+            .pane_widget_ref::<MockTabbedWidget>(&pane_a)
+            .expect("w")
+            .tabs()
+            .tab_ids()[0]
             .clone();
-        assert!(h.manager.stage_mut().replace_tab_selection(
-            &pane_a,
-            &first,
-            make_selection('a'),
-            window,
-            reactive,
-            &h.host
-        ));
-        h.manager
-            .stage_mut()
-            .add_tab(
+        assert_eq!(
+            h.manager.stage_mut().with_pane_widget(
                 &pane_a,
-                Some(make_selection('b')),
-                true,
                 window,
                 reactive,
                 &h.host,
-            )
+                |any, ctx| {
+                    any.downcast_mut::<MockTabbedWidget>()
+                        .expect("w")
+                        .replace_tab_selection(&first, make_selection('a'), ctx)
+                },
+            ),
+            Some(true)
+        );
+        h.manager
+            .stage_mut()
+            .with_pane_widget(&pane_a, window, reactive, &h.host, |any, ctx| {
+                any.downcast_mut::<MockTabbedWidget>()
+                    .expect("w")
+                    .add_tab(Some(make_selection('b')), true, ctx)
+            })
             .expect("tab b")
     };
     h.step_frame(16.0);
@@ -958,9 +1107,16 @@ fn tab_drag_out_capsule_preview_split_and_cancel() {
     {
         let (window, reactive) = h.headless.window_and_reactive_mut(h.win).expect("win");
         h.manager.stage_mut().begin_pane_drag(
-            DragOrigin::Tab {
-                pane_id: pane_a.clone(),
-                tab_id: second_tab.clone(),
+            DragOrigin::Detach {
+                source_pane: pane_a.clone(),
+                token: SmolStr::new(second_tab.as_str()),
+                preview: DetachPreview {
+                    label: SmolStr::new_static("Tab B"),
+                    leading_icon: None,
+                    accented: false,
+                    show_dot: false,
+                },
+                allow_split: true,
             },
             start,
             window,
@@ -1002,9 +1158,16 @@ fn tab_drag_out_capsule_preview_split_and_cancel() {
     {
         let (window, reactive) = h.headless.window_and_reactive_mut(h.win).expect("win");
         h.manager.stage_mut().begin_pane_drag(
-            DragOrigin::Tab {
-                pane_id: pane_a.clone(),
-                tab_id: second_tab,
+            DragOrigin::Detach {
+                source_pane: pane_a.clone(),
+                token: SmolStr::new(second_tab.as_str()),
+                preview: DetachPreview {
+                    label: SmolStr::new_static("Tab B"),
+                    leading_icon: None,
+                    accented: false,
+                    show_dot: false,
+                },
+                allow_split: true,
             },
             start,
             window,
@@ -1166,13 +1329,13 @@ fn pane_drag_only_via_left_handle_with_immediate_grabbing_and_negative_middle_gu
             .node_geometry(left_nodes.drag_handle)
             .expect("h")
             .world_rect;
-        let left_slot_rect = win
-            .node_geometry(left_nodes.left_slot)
-            .expect("l")
+        let header_slot_rect = win
+            .node_geometry(left_nodes.header_slot)
+            .expect("h")
             .world_rect;
         assert!(
             handle_rect.origin.x.value() + handle_rect.size.width.value()
-                <= left_slot_rect.origin.x.value() + 0.5
+                <= header_slot_rect.origin.x.value() + 0.5
         );
         assert_eq!(
             win.image_content(left_nodes.drag_icon)
@@ -1265,7 +1428,7 @@ fn pane_drag_only_via_left_handle_with_immediate_grabbing_and_negative_middle_gu
     let title_mid = {
         let win = h.headless.window(h.win).expect("win");
         let r = win
-            .node_geometry(left_nodes.left_slot)
+            .node_geometry(left_nodes.header_slot)
             .expect("slot")
             .world_rect;
         LogicalPoint::new(
@@ -1301,28 +1464,24 @@ fn pane_drag_only_via_left_handle_with_immediate_grabbing_and_negative_middle_gu
         orientation: SplitOrientation::Horizontal,
         ratio: SplitRatio::HALF,
         head: Box::new(WorkspaceLayout::Pane {
-            pane: PaneSpec {
-                id: PaneId::new_static("p-tab"),
-                content: PaneContentSpec::TabbedWidget {
-                    widget_id: SmolStr::new_static("test.tabbed_drag"),
-                    tabs: vec![
-                        widget::persistence::InstrumentTabSpec {
-                            id: TabId::new_static("t1"),
-                            selection: Some(make_selection('a')),
-                            pinned: true,
-                            config: None,
-                        },
-                        widget::persistence::InstrumentTabSpec {
-                            id: TabId::new_static("t2"),
-                            selection: Some(make_selection('b')),
-                            pinned: true,
-                            config: None,
-                        },
-                    ],
-                    active_tab: 0,
-                },
-                follow_group: None,
-            },
+            pane: tabbed_pane_spec(
+                "p-tab",
+                vec![
+                    InstrumentTabEntry {
+                        id: TabId::new_static("t1"),
+                        selection: Some(make_selection('a')),
+                        pinned: true,
+                        config: DefaultTabConfig {},
+                    },
+                    InstrumentTabEntry {
+                        id: TabId::new_static("t2"),
+                        selection: Some(make_selection('b')),
+                        pinned: true,
+                        config: DefaultTabConfig {},
+                    },
+                ],
+                0,
+            ),
         }),
         tail: Box::new(WorkspaceLayout::Pane {
             pane: pane_spec_with("p-other", "test.blue_block"),
@@ -1337,9 +1496,15 @@ fn pane_drag_only_via_left_handle_with_immediate_grabbing_and_negative_middle_gu
         .expect("tab chrome");
     let tab_empty_pt = {
         let win = th.headless.window(th.win).expect("win");
-        assert_eq!(win.children(tab_nodes.left_slot).len(), 3);
+        let strip = th
+            .manager
+            .stage()
+            .pane_widget_ref::<MockTabbedWidget>(&tab_pane)
+            .expect("w")
+            .tab_strip();
+        assert_eq!(win.children(strip.tabs_row()).len(), 2);
         let r = win
-            .node_geometry(tab_nodes.left_slot)
+            .node_geometry(tab_nodes.header_slot)
             .expect("slot")
             .world_rect;
         LogicalPoint::new(
@@ -1392,34 +1557,29 @@ fn pane_drag_only_via_left_handle_with_immediate_grabbing_and_negative_middle_gu
 #[test]
 fn add_tab_button_appends_blank_tab_and_dragging_tab_label_splits_pane() {
     let layout = WorkspaceLayout::Pane {
-        pane: PaneSpec {
-            id: PaneId::new_static("p-tab"),
-            content: PaneContentSpec::TabbedWidget {
-                widget_id: SmolStr::new_static("test.tabbed_drag"),
-                tabs: vec![widget::persistence::InstrumentTabSpec {
-                    id: TabId::new_static("t1"),
-                    selection: Some(make_selection('a')),
-                    pinned: true,
-                    config: None,
-                }],
-                active_tab: 0,
-            },
-            follow_group: None,
-        },
+        pane: tabbed_pane_spec(
+            "p-tab",
+            vec![InstrumentTabEntry {
+                id: TabId::new_static("t1"),
+                selection: Some(make_selection('a')),
+                pinned: true,
+                config: DefaultTabConfig {},
+            }],
+            0,
+        ),
     };
     let mut h = DragHarness::build(layout);
     let pane_id = PaneId::new_static("p-tab");
 
     let add_pt = {
-        let nodes = h
+        let strip = h
             .manager
             .stage()
-            .pane_chrome_nodes(&pane_id)
-            .expect("chrome");
+            .pane_widget_ref::<MockTabbedWidget>(&pane_id)
+            .expect("w")
+            .tab_strip();
         let win = h.headless.window(h.win).expect("win");
-        let children = win.children(nodes.left_slot);
-        let add_btn = *children.last().expect("add tab button");
-        win.node_geometry(add_btn)
+        win.node_geometry(strip.add_button_node())
             .expect("add btn geom")
             .world_rect
             .center()
@@ -1429,29 +1589,27 @@ fn add_tab_button_appends_blank_tab_and_dragging_tab_label_splits_pane() {
     h.tick_and_render(16.0);
 
     let tab1_center = {
-        let nodes = h
+        let strip = h
             .manager
             .stage()
-            .pane_chrome_nodes(&pane_id)
-            .expect("chrome");
+            .pane_widget_ref::<MockTabbedWidget>(&pane_id)
+            .expect("w")
+            .tab_strip();
         let win = h.headless.window(h.win).expect("win");
-        let children = win.children(nodes.left_slot);
-        assert_eq!(children.len(), 3);
-        win.node_geometry(children[0])
+        assert_eq!(win.children(strip.tabs_row()).len(), 2);
+        win.node_geometry(strip.tab_node_at(0).expect("t0"))
             .expect("tab1 pill geom")
             .world_rect
             .center()
     };
 
     let active_tab_index = |h: &mut DragHarness| -> usize {
-        let doc = h.manager.snapshot_document();
-        match &doc.entries[0].layout {
-            WorkspaceLayout::Pane { pane } => match &pane.content {
-                PaneContentSpec::TabbedWidget { active_tab, .. } => *active_tab,
-                other => panic!("expected tabbed widget, got {other:?}"),
-            },
-            other => panic!("expected single pane, got {other:?}"),
-        }
+        h.manager
+            .stage()
+            .pane_widget_ref::<MockTabbedWidget>(&pane_id)
+            .expect("w")
+            .tabs()
+            .active_tab_index()
     };
     assert_eq!(active_tab_index(&mut h), 1);
 
@@ -1484,14 +1642,14 @@ fn add_tab_button_appends_blank_tab_and_dragging_tab_label_splits_pane() {
     );
 
     let tab2_center = {
-        let nodes = h
+        let strip = h
             .manager
             .stage()
-            .pane_chrome_nodes(&pane_id)
-            .expect("chrome");
+            .pane_widget_ref::<MockTabbedWidget>(&pane_id)
+            .expect("w")
+            .tab_strip();
         let win = h.headless.window(h.win).expect("win");
-        let children = win.children(nodes.left_slot);
-        win.node_geometry(children[1])
+        win.node_geometry(strip.tab_node_at(1).expect("t1"))
             .expect("tab2 pill geom")
             .world_rect
             .center()
@@ -1508,14 +1666,15 @@ fn add_tab_button_appends_blank_tab_and_dragging_tab_label_splits_pane() {
     );
 
     let tab2_label_center = {
-        let nodes = h
+        let strip = h
             .manager
             .stage()
-            .pane_chrome_nodes(&pane_id)
-            .expect("chrome");
+            .pane_widget_ref::<MockTabbedWidget>(&pane_id)
+            .expect("w")
+            .tab_strip();
         let win = h.headless.window(h.win).expect("win");
         let tab2_rect = win
-            .node_geometry(win.children(nodes.left_slot)[1])
+            .node_geometry(strip.tab_node_at(1).expect("t1"))
             .expect("tab2 rect")
             .world_rect;
         LogicalPoint::new(px(tab2_rect.origin.x.value() + 18.0), tab2_rect.center().y)
@@ -1529,7 +1688,7 @@ fn add_tab_button_appends_blank_tab_and_dragging_tab_label_splits_pane() {
     h.pointer_down(tab2_label_center);
     h.pointer_move(LogicalPoint::new(
         px(tab2_label_center.x.value() + 40.0),
-        px(tab2_label_center.y.value() + 30.0),
+        px(tab2_label_center.y.value() + 50.0),
     ));
     assert_eq!(
         h.manager
@@ -1548,40 +1707,37 @@ fn add_tab_button_appends_blank_tab_and_dragging_tab_label_splits_pane() {
 #[test]
 fn coins_button_blocks_tab_drag_and_floating_capsule_shows_venue_icon() {
     let layout = WorkspaceLayout::Pane {
-        pane: PaneSpec {
-            id: PaneId::new_static("p-coins-drag"),
-            content: PaneContentSpec::TabbedWidget {
-                widget_id: SmolStr::new_static("test.tabbed_drag"),
-                tabs: vec![
-                    widget::persistence::InstrumentTabSpec {
-                        id: TabId::new_static("t1"),
-                        selection: Some(make_selection('a')),
-                        pinned: true,
-                        config: None,
-                    },
-                    widget::persistence::InstrumentTabSpec {
-                        id: TabId::new_static("t2"),
-                        selection: Some(make_selection('b')),
-                        pinned: true,
-                        config: None,
-                    },
-                ],
-                active_tab: 0,
-            },
-            follow_group: None,
-        },
+        pane: tabbed_pane_spec(
+            "p-coins-drag",
+            vec![
+                InstrumentTabEntry {
+                    id: TabId::new_static("t1"),
+                    selection: Some(make_selection('a')),
+                    pinned: true,
+                    config: DefaultTabConfig {},
+                },
+                InstrumentTabEntry {
+                    id: TabId::new_static("t2"),
+                    selection: Some(make_selection('b')),
+                    pinned: true,
+                    config: DefaultTabConfig {},
+                },
+            ],
+            0,
+        ),
     };
     let mut h = DragHarness::build(layout);
     let pane_id = PaneId::new_static("p-coins-drag");
 
     let (coins_center, label_pt) = {
-        let nodes = h
+        let strip = h
             .manager
             .stage()
-            .pane_chrome_nodes(&pane_id)
-            .expect("chrome");
+            .pane_widget_ref::<MockTabbedWidget>(&pane_id)
+            .expect("w")
+            .tab_strip();
         let win = h.headless.window(h.win).expect("win");
-        let tab1_pill = win.children(nodes.left_slot)[0];
+        let tab1_pill = strip.tab_node_at(0).expect("t0");
         let mut stack = vec![tab1_pill];
         let mut coins_btn = None;
         while let Some(node) = stack.pop() {
@@ -1609,7 +1765,7 @@ fn coins_button_blocks_tab_drag_and_floating_capsule_shows_venue_icon() {
     h.pointer_down(coins_center);
     h.pointer_move(LogicalPoint::new(
         px(coins_center.x.value() + 40.0),
-        px(coins_center.y.value() + 30.0),
+        px(coins_center.y.value() + 50.0),
     ));
     assert_eq!(
         h.manager
@@ -1624,7 +1780,7 @@ fn coins_button_blocks_tab_drag_and_floating_capsule_shows_venue_icon() {
     h.pointer_down(label_pt);
     h.pointer_move(LogicalPoint::new(
         px(label_pt.x.value() + 40.0),
-        px(label_pt.y.value() + 30.0),
+        px(label_pt.y.value() + 50.0),
     ));
     assert_eq!(
         h.manager
@@ -1655,4 +1811,152 @@ fn coins_button_blocks_tab_drag_and_floating_capsule_shows_venue_icon() {
     }
     h.pointer_up(label_pt);
     h.tick_and_render(16.0);
+}
+
+#[test]
+fn pointer_single_tab_drag_guards_edges_incompatible_and_rejected_targets_then_merges_to_empty() {
+    let layout = WorkspaceLayout::Split {
+        orientation: SplitOrientation::Horizontal,
+        ratio: SplitRatio::new(0.35).expect("r1"),
+        head: Box::new(WorkspaceLayout::Pane {
+            pane: tabbed_pane_spec(
+                "p-src",
+                vec![InstrumentTabEntry {
+                    id: TabId::new_static("t-only"),
+                    selection: Some(make_selection('a')),
+                    pinned: true,
+                    config: DefaultTabConfig {},
+                }],
+                0,
+            ),
+        }),
+        tail: Box::new(WorkspaceLayout::Split {
+            orientation: SplitOrientation::Horizontal,
+            ratio: SplitRatio::HALF,
+            head: Box::new(WorkspaceLayout::Pane {
+                pane: pane_spec_with("p-incompat", "test.blue_block"),
+            }),
+            tail: Box::new(WorkspaceLayout::Pane {
+                pane: tabbed_pane_spec(
+                    "p-dst",
+                    vec![InstrumentTabEntry {
+                        id: TabId::new_static("t-dst"),
+                        selection: Some(make_selection('b')),
+                        pinned: true,
+                        config: DefaultTabConfig {},
+                    }],
+                    0,
+                ),
+            }),
+        }),
+    };
+    let mut h = DragHarness::build(layout);
+    let src = PaneId::new_static("p-src");
+    let incompat = PaneId::new_static("p-incompat");
+    let dst = PaneId::new_static("p-dst");
+    let outer_split = h.manager.stage().tree().split_ids()[0];
+    let outer_ratio_before = h.manager.stage().tree().ratio(outer_split);
+
+    let tab_pt = {
+        let strip = h
+            .manager
+            .stage()
+            .pane_widget_ref::<MockTabbedWidget>(&src)
+            .expect("src")
+            .tab_strip();
+        let win = h.headless.window(h.win).expect("win");
+        let r = win
+            .node_geometry(strip.tab_node_at(0).expect("t0"))
+            .expect("r")
+            .world_rect;
+        LogicalPoint::new(px(r.origin.x.value() + 20.0), r.center().y)
+    };
+
+    h.manager
+        .stage_mut()
+        .pane_widget_mut::<MockTabbedWidget>(&dst)
+        .expect("dst")
+        .set_reject_merge(true);
+
+    let incompat_rect = h.pane_rect(&incompat);
+    let dst_rect = h.pane_rect(&dst);
+    let src_rect = h.pane_rect(&src);
+
+    h.pointer_down(tab_pt);
+    h.pointer_move(LogicalPoint::new(px(tab_pt.x.value()), px(tab_pt.y.value() + 50.0)));
+    assert_eq!(
+        h.manager
+            .drag_state(h.headless.window(h.win).expect("win"))
+            .phase,
+        PaneDragPhase::DraggingTab
+    );
+
+    for probe_pt in [
+        LogicalPoint::new(px(src_rect.origin.x.value() + 20.0), src_rect.center().y),
+        LogicalPoint::new(
+            px(src_rect.origin.x.value() + src_rect.size.width.value() - 20.0),
+            src_rect.center().y,
+        ),
+        incompat_rect.center(),
+        dst_rect.center(),
+    ] {
+        h.pointer_move(probe_pt);
+        let snap = h.manager.drag_state(h.headless.window(h.win).expect("win"));
+        assert_eq!(
+            snap.preview_zone, None,
+            "single-tab drag must not offer split/incompatible/rejected drop zone at {probe_pt:?}"
+        );
+    }
+
+    h.pointer_up(dst_rect.center());
+    h.pump_until_settled(30);
+    assert_eq!(
+        h.manager
+            .stage()
+            .pane_widget_ref::<MockTabbedWidget>(&src)
+            .expect("src still intact")
+            .tabs()
+            .tab_count(),
+        1
+    );
+    assert_eq!(
+        h.manager
+            .stage()
+            .pane_widget_ref::<MockTabbedWidget>(&dst)
+            .expect("dst still intact")
+            .tabs()
+            .tab_count(),
+        1
+    );
+
+    h.manager
+        .stage_mut()
+        .pane_widget_mut::<MockTabbedWidget>(&dst)
+        .expect("dst")
+        .set_reject_merge(false);
+
+    h.pointer_down(tab_pt);
+    h.pointer_move(LogicalPoint::new(px(tab_pt.x.value()), px(tab_pt.y.value() + 50.0)));
+    h.pointer_move(dst_rect.center());
+    let snap = h.manager.drag_state(h.headless.window(h.win).expect("win"));
+    assert_eq!(snap.preview_pane.as_ref(), Some(&dst));
+    assert_eq!(snap.preview_zone, Some(DockZone::MergeTab));
+    h.pointer_up(dst_rect.center());
+    h.pump_until_settled(35);
+
+    assert_eq!(h.manager.stage().pane_count(), 3);
+    assert_eq!(h.manager.stage().tree().ratio(outer_split), outer_ratio_before);
+    assert!(
+        h.manager
+            .stage()
+            .pane_widget_ref::<MockTabbedWidget>(&src)
+            .is_none()
+    );
+    let dst_w = h
+        .manager
+        .stage()
+        .pane_widget_ref::<MockTabbedWidget>(&dst)
+        .expect("dst");
+    assert_eq!(dst_w.tabs().tab_count(), 2);
+    assert_eq!(dst_w.tabs().tabs()[1].selection, Some(make_selection('a')));
 }

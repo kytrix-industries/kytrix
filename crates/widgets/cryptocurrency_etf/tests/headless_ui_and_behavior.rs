@@ -695,7 +695,6 @@ fn theme_market_scheme_locale_warm_cache_resize_and_standard_ui_gates() {
     harness.set_density(Density::Balanced);
 
     harness.set_language(Locale::ZhCn);
-    assert_contains_text(harness.window(), "加密货币 ETF");
     assert_contains_text(harness.window(), "日期");
     assert_contains_text(harness.window(), "总净资产");
     assert_contains_text(harness.window(), "30 天");

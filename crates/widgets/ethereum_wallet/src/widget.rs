@@ -34,7 +34,7 @@ const DEFAULT_FEED_VIEWPORT_HEIGHT_PX: f32 = 420.0;
 
 pub struct EthereumWalletWidget {
     body_slot: NodeId,
-    toolbar_slot: NodeId,
+    header_slot: NodeId,
     source: Option<Arc<dyn KytrixDataSource>>,
     service: Option<EthereumWalletService>,
     actions: UiActionQueue,
@@ -653,7 +653,7 @@ impl EthereumWalletWidget {
             render_toolbar(
                 &mut ctx.ui,
                 ToolbarRenderState {
-                    toolbar_slot: self.toolbar_slot,
+                    toolbar_slot: self.header_slot,
                     signed_in: self.account_id.is_some(),
                     monitored_count: self.selections.as_ref().map(SelectionData::len),
                     effective_limit: self.effective_limit(),
@@ -758,9 +758,10 @@ impl Widget for EthereumWalletWidget {
             warm_restored = true;
         }
 
+        let header_slot = mount_trailing_header(&mut ctx.ui, init.header_slot);
         let mut widget = Self {
             body_slot: init.body_slot,
-            toolbar_slot: init.toolbar_slot,
+            header_slot,
             source: None,
             service: None,
             actions: Rc::new(RefCell::new(Vec::new())),
@@ -859,7 +860,7 @@ impl Widget for EthereumWalletWidget {
         EthereumWalletConfig
     }
 
-    fn dehydrate(&mut self) -> Option<Self::Warm> {
+    fn dehydrate(&mut self, _ctx: &mut WidgetContext<'_>) -> Option<Self::Warm> {
         let account_id = self.account_id.clone()?;
         if self.selections.is_none() && self.feed.is_empty() {
             return None;
@@ -881,7 +882,7 @@ impl Widget for EthereumWalletWidget {
         if let Some(mut dialog) = self.dialog.take() {
             dialog.close(&mut ctx.ui);
         }
-        clear_children_and_layout_cache(&mut ctx.ui, self.toolbar_slot);
+        clear_children_and_layout_cache(&mut ctx.ui, self.header_slot);
         clear_children_and_layout_cache(&mut ctx.ui, self.body_slot);
     }
 }

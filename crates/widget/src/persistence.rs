@@ -8,7 +8,6 @@ use std::{
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
-use market_model::InstrumentSelection;
 use parking_lot::Mutex;
 use serde::{
     Deserialize, Deserializer, Serialize, Serializer,
@@ -24,7 +23,7 @@ use tokio::{
 };
 use uuid::Uuid;
 
-pub const WORKSPACES_SCHEMA_VERSION: u32 = 1;
+pub const WORKSPACES_SCHEMA_VERSION: u32 = 2;
 const MAX_WORKSPACE_NAME_CHARS: usize = 64;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
@@ -236,38 +235,6 @@ impl<'de> Deserialize<'de> for SplitRatio {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct InstrumentTabSpec {
-    #[serde(rename = "id")]
-    pub id: TabId,
-    #[serde(rename = "selection", default)]
-    pub selection: Option<InstrumentSelection>,
-    #[serde(rename = "pinned", default)]
-    pub pinned: bool,
-    #[serde(rename = "config", default)]
-    pub config: Option<VersionedWidgetConfig>,
-}
-
-impl InstrumentTabSpec {
-    pub fn empty() -> Self {
-        Self {
-            id: TabId::generate(),
-            selection: None,
-            pinned: true,
-            config: None,
-        }
-    }
-
-    pub fn with_selection(selection: InstrumentSelection, pinned: bool) -> Self {
-        Self {
-            id: TabId::generate(),
-            selection: Some(selection),
-            pinned,
-            config: None,
-        }
-    }
-}
-
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind")]
 pub enum PaneContentSpec {
     #[serde(rename = "empty")]
@@ -278,15 +245,6 @@ pub enum PaneContentSpec {
         widget_id: SmolStr,
         #[serde(rename = "config", default)]
         config: Option<VersionedWidgetConfig>,
-    },
-    #[serde(rename = "tabbed_widget")]
-    TabbedWidget {
-        #[serde(rename = "widget_id")]
-        widget_id: SmolStr,
-        #[serde(rename = "tabs")]
-        tabs: Vec<InstrumentTabSpec>,
-        #[serde(rename = "active_tab", default)]
-        active_tab: usize,
     },
 }
 
@@ -315,22 +273,6 @@ impl PaneSpec {
             content: PaneContentSpec::Widget {
                 widget_id: widget_id.into(),
                 config,
-            },
-            follow_group: None,
-        }
-    }
-
-    pub fn tabbed_widget(
-        widget_id: impl Into<SmolStr>,
-        tabs: Vec<InstrumentTabSpec>,
-        active_tab: usize,
-    ) -> Self {
-        Self {
-            id: PaneId::generate(),
-            content: PaneContentSpec::TabbedWidget {
-                widget_id: widget_id.into(),
-                tabs,
-                active_tab,
             },
             follow_group: None,
         }

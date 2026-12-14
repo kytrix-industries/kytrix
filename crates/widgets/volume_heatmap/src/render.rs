@@ -20,7 +20,7 @@ use ui::{
     theme::{ControlSize, TextRole},
     tree::NodeId,
 };
-use widget::services::LanguageState;
+use widget::{header::PaneHeaderSlots, services::LanguageState};
 
 use crate::model::{HeatmapTile, PriceDirection, venue_display_name};
 
@@ -101,11 +101,12 @@ fn invalidate_ancestors_layout(ctx: &mut UiContext<'_>, _start: NodeId) {
 
 pub fn render_toolbar(
     ctx: &mut UiContext<'_>,
-    toolbar_slot: NodeId,
+    header_slots: PaneHeaderSlots,
     handles: &mut ToolbarHandles,
     state: &ToolbarRenderState<'_>,
 ) {
-    clear_children_and_layout_cache(ctx, toolbar_slot);
+    clear_children_and_layout_cache(ctx, header_slots.leading);
+    clear_children_and_layout_cache(ctx, header_slots.trailing);
     handles.countdown_node = None;
 
     let options: Vec<SelectOption> = state
@@ -142,7 +143,7 @@ pub fn render_toolbar(
         .width(px(select_width))
         .placeholder(placeholder)
         .disabled(select_disabled)
-        .mount_with(ctx, toolbar_slot, move |idx| {
+        .mount_with(ctx, header_slots.leading, move |idx| {
             q_select.borrow_mut().push(UiAction::SelectVenue(idx));
             d_select.wake();
         });
@@ -166,7 +167,7 @@ pub fn render_toolbar(
         style.wrap = TextWrap::NoWrap;
         style.max_lines = Some(1);
         let node = ctx.mount_text_styled(
-            toolbar_slot,
+            header_slots.trailing,
             countdown.clone(),
             style,
             LayoutStyle::default().flex_shrink(0.0),
@@ -189,12 +190,13 @@ pub fn render_toolbar(
     .tone(ButtonTone::Ghost)
     .size(ControlSize::Xs)
     .disabled(state.refresh_disabled)
-    .mount_with(ctx, toolbar_slot, move || {
+    .mount_with(ctx, header_slots.trailing, move || {
         q_refresh.borrow_mut().push(UiAction::ManualRefresh);
         d_refresh.wake();
     });
 
-    clear_subtree_layout_cache(ctx, toolbar_slot);
+    clear_subtree_layout_cache(ctx, header_slots.leading);
+    clear_subtree_layout_cache(ctx, header_slots.trailing);
 }
 
 pub fn update_countdown_text(

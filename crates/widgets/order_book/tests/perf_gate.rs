@@ -523,22 +523,16 @@ fn perf_gate_suite() {
     let sel = InstrumentSelection::new(listing.clone());
     let mut registry = WidgetRegistry::new();
     registry
-        .register_tabbed::<OrderBookWidget>()
+        .register_widget::<OrderBookWidget>()
         .expect("register order_book");
     let pane_id = PaneId::generate();
+    let tabs_cfg =
+        InstrumentTabsConfig::single_with_config(Some(sel), OrderBookTabConfig::default());
     let pane = widget::persistence::PaneSpec {
         id: pane_id,
-        content: widget::persistence::PaneContentSpec::TabbedWidget {
+        content: widget::persistence::PaneContentSpec::Widget {
             widget_id: SmolStr::new(OrderBookWidget::DESCRIPTOR.id.as_str()),
-            tabs: vec![widget::persistence::InstrumentTabSpec {
-                id: TabId::generate(),
-                selection: Some(sel),
-                pinned: true,
-                config: Some(
-                    VersionedWidgetConfig::encode(&OrderBookTabConfig::default()).unwrap(),
-                ),
-            }],
-            active_tab: 0,
+            config: Some(VersionedWidgetConfig::encode(&tabs_cfg).unwrap()),
         },
         follow_group: None,
     };
@@ -604,9 +598,8 @@ fn perf_gate_suite() {
     let toolbar_rebuilds_before = harness
         .manager
         .stage()
-        .pane_widget_ref::<TabbedInstrumentHost<OrderBookWidget>>(&harness.primary_pane)
-        .expect("order book host")
-        .view()
+        .pane_widget_ref::<OrderBookWidget>(&harness.primary_pane)
+        .expect("order book widget")
         .toolbar_rebuilds();
     let mut seq = 100u64;
     let mut delta_max_churn = 0u64;
@@ -647,9 +640,8 @@ fn perf_gate_suite() {
     let toolbar_rebuilds_delta = harness
         .manager
         .stage()
-        .pane_widget_ref::<TabbedInstrumentHost<OrderBookWidget>>(&harness.primary_pane)
-        .expect("order book host")
-        .view()
+        .pane_widget_ref::<OrderBookWidget>(&harness.primary_pane)
+        .expect("order book widget")
         .toolbar_rebuilds()
         .saturating_sub(toolbar_rebuilds_before);
     invariants.push(Invariant {
@@ -724,12 +716,11 @@ fn perf_gate_suite() {
     harness.pump_until_idle(80);
 
     let bids_slot_rect = {
-        let host = harness
+        let w_view = harness
             .manager
             .stage()
-            .pane_widget_ref::<TabbedInstrumentHost<OrderBookWidget>>(&harness.primary_pane)
-            .expect("order book host");
-        let w_view = host.view();
+            .pane_widget_ref::<OrderBookWidget>(&harness.primary_pane)
+            .expect("order book widget");
         let bar = w_view.side_bar_node(BookSide::Bid, 0).expect("bid bar 0");
         let parent_layer = harness.window().parent(bar).expect("bars layer");
         let bids_slot = harness.window().parent(parent_layer).expect("bids slot");
@@ -788,22 +779,16 @@ fn perf_gate_suite() {
     let thin_sel = InstrumentSelection::new(listing.clone());
     let mut thin_reg = WidgetRegistry::new();
     thin_reg
-        .register_tabbed::<OrderBookWidget>()
+        .register_widget::<OrderBookWidget>()
         .expect("register order_book");
     let thin_pane_id = PaneId::generate();
+    let thin_tabs_cfg =
+        InstrumentTabsConfig::single_with_config(Some(thin_sel), OrderBookTabConfig::default());
     let thin_pane = widget::persistence::PaneSpec {
         id: thin_pane_id,
-        content: widget::persistence::PaneContentSpec::TabbedWidget {
+        content: widget::persistence::PaneContentSpec::Widget {
             widget_id: SmolStr::new(OrderBookWidget::DESCRIPTOR.id.as_str()),
-            tabs: vec![widget::persistence::InstrumentTabSpec {
-                id: TabId::generate(),
-                selection: Some(thin_sel),
-                pinned: true,
-                config: Some(
-                    VersionedWidgetConfig::encode(&OrderBookTabConfig::default()).unwrap(),
-                ),
-            }],
-            active_tab: 0,
+            config: Some(VersionedWidgetConfig::encode(&thin_tabs_cfg).unwrap()),
         },
         follow_group: None,
     };
@@ -840,9 +825,8 @@ fn perf_gate_suite() {
     let thin_rebuilds_before = thin_harness
         .manager
         .stage()
-        .pane_widget_ref::<TabbedInstrumentHost<OrderBookWidget>>(&thin_harness.primary_pane)
-        .expect("thin order book host")
-        .view()
+        .pane_widget_ref::<OrderBookWidget>(&thin_harness.primary_pane)
+        .expect("thin order book widget")
         .toolbar_rebuilds();
     for step in 0..20u64 {
         let count = if step % 2 == 0 { 65 } else { 135 };
@@ -862,9 +846,8 @@ fn perf_gate_suite() {
     let thin_rebuilds_delta = thin_harness
         .manager
         .stage()
-        .pane_widget_ref::<TabbedInstrumentHost<OrderBookWidget>>(&thin_harness.primary_pane)
-        .expect("thin order book host")
-        .view()
+        .pane_widget_ref::<OrderBookWidget>(&thin_harness.primary_pane)
+        .expect("thin order book widget")
         .toolbar_rebuilds()
         .saturating_sub(thin_rebuilds_before);
     invariants.push(Invariant {

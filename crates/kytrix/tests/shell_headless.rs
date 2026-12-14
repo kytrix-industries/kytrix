@@ -2664,7 +2664,7 @@ fn shell_pane_drag_overhangs_titlebar_statusbar_and_handles_global_escape_and_bl
     let (grab, middle_header) = {
         let win = h.headless.window(h.win_id).expect("win");
         let handle_rect = win.node_rect(left_nodes.drag_handle).expect("handle rect");
-        let slot_rect = win.node_rect(left_nodes.left_slot).expect("slot rect");
+        let slot_rect = win.node_rect(left_nodes.header_slot).expect("slot rect");
         if let Some(max_btn) = h.shell.titlebar().maximize_button_node() {
             let max_icon = win.children(max_btn)[0];
             assert_eq!(
@@ -2880,10 +2880,9 @@ fn candlestick_add_tab_picker_stays_open_selects_symbol_and_drags_tab_out() {
             layout: widget::persistence::WorkspaceLayout::Pane {
                 pane: widget::persistence::PaneSpec {
                     id: pane_id.clone(),
-                    content: widget::persistence::PaneContentSpec::TabbedWidget {
+                    content: widget::persistence::PaneContentSpec::Widget {
                         widget_id: SmolStr::new_static("kytrix.candlestick"),
-                        tabs: Vec::new(),
-                        active_tab: 0,
+                        config: None,
                     },
                     follow_group: None,
                 },
@@ -2926,14 +2925,14 @@ fn candlestick_add_tab_picker_stays_open_selects_symbol_and_drags_tab_out() {
 
     let first_pane = h.shell.manager().stage().pane_ids()[0].clone();
     let add_btn = {
-        let chrome = h
-            .shell
-            .manager()
-            .stage()
-            .pane_chrome_nodes(&first_pane)
-            .expect("chrome");
         let win = h.headless.window(h.win_id).expect("win");
-        *win.children(chrome.left_slot).last().expect("add tab btn")
+        widget::test_support::assertions::find_node_by_a11y(
+            win,
+            accesskit::Role::Button,
+            "Add instrument tab",
+        )
+        .expect("add tab btn")
+        .id
     };
     h.click_node(add_btn);
     for _ in 0..4 {
@@ -2985,9 +2984,27 @@ fn candlestick_add_tab_picker_stays_open_selects_symbol_and_drags_tab_out() {
             .pane_chrome_nodes(&first_pane)
             .expect("chrome");
         let win = h.headless.window(h.win_id).expect("win");
-        let children = win.children(chrome.left_slot);
-        assert_eq!(children.len(), 3);
-        let tab2_pill = children[1];
+        let is_desc = |mut node: ui::tree::NodeId, anc: ui::tree::NodeId| -> bool {
+            loop {
+                if node == anc {
+                    return true;
+                }
+                let Some(p) = win.parent(node) else {
+                    return false;
+                };
+                node = p;
+            }
+        };
+        let tabs: Vec<_> = widget::test_support::assertions::dom_nodes(win)
+            .into_iter()
+            .filter(|n| {
+                n.visible
+                    && n.a11y_role == Some(accesskit::Role::Tab)
+                    && is_desc(n.id, chrome.header_slot)
+            })
+            .collect();
+        assert_eq!(tabs.len(), 2);
+        let tab2_pill = tabs[1].id;
         let tab2_rect = win.node_geometry(tab2_pill).expect("tab2 rect").world_rect;
         let pane_node = h
             .shell
@@ -3228,6 +3245,15 @@ fn format_instrument_label_and_tab_header_end_to_end_all_venues() {
     let pane_id = widget::identity::PaneId::new_static("pane-e2e");
     let tab_id = widget::identity::TabId::new_static("tab-e2e");
     let initial_sel = InstrumentSelection::new(ListingKey::new(binance_perp.clone(), "BTCUSDT"));
+    let initial_tabs = widget::instrument_tabs::InstrumentTabsConfig::from_tabs(
+        vec![widget::instrument_tabs::InstrumentTabEntry {
+            id: tab_id,
+            selection: Some(initial_sel),
+            pinned: true,
+            config: widget::instrument_tabs::DefaultTabConfig {},
+        }],
+        0,
+    );
     let doc = widget::persistence::WorkspacesDocument {
         schema_version: widget::persistence::WORKSPACES_SCHEMA_VERSION,
         active: Some(widget::identity::WorkspaceId::new_static("ws-e2e")),
@@ -3237,15 +3263,12 @@ fn format_instrument_label_and_tab_header_end_to_end_all_venues() {
             layout: widget::persistence::WorkspaceLayout::Pane {
                 pane: widget::persistence::PaneSpec {
                     id: pane_id.clone(),
-                    content: widget::persistence::PaneContentSpec::TabbedWidget {
+                    content: widget::persistence::PaneContentSpec::Widget {
                         widget_id: SmolStr::new_static("kytrix.candlestick"),
-                        tabs: vec![widget::persistence::InstrumentTabSpec {
-                            id: tab_id,
-                            selection: Some(initial_sel),
-                            pinned: true,
-                            config: None,
-                        }],
-                        active_tab: 0,
+                        config: Some(
+                            widget::persistence::VersionedWidgetConfig::encode(&initial_tabs)
+                                .expect("initial tabs"),
+                        ),
                     },
                     follow_group: None,
                 },
@@ -3259,13 +3282,37 @@ fn format_instrument_label_and_tab_header_end_to_end_all_venues() {
         h.step_ms(16.0);
     }
 
-    let tabs_before_load = h
-        .shell
-        .manager()
-        .stage()
-        .pane_tab_headers(&pane_id, h.shell.host())
-        .expect("tabs");
-    assert_eq!(tabs_before_load[0].label, "BTCUSDT · 1m");
+    let first_tab_label = |h: &TestHarness| -> String {
+        let chrome = h
+            .shell
+            .manager()
+            .stage()
+            .pane_chrome_nodes(&pane_id)
+            .expect("chrome");
+        let win = h.headless.window(h.win_id).expect("win");
+        let is_desc = |mut node: ui::tree::NodeId, anc: ui::tree::NodeId| -> bool {
+            loop {
+                if node == anc {
+                    return true;
+                }
+                let Some(p) = win.parent(node) else {
+                    return false;
+                };
+                node = p;
+            }
+        };
+        dom_nodes(win)
+            .into_iter()
+            .find(|n| {
+                n.visible
+                    && n.a11y_role == Some(accesskit::Role::Tab)
+                    && is_desc(n.id, chrome.header_slot)
+            })
+            .and_then(|n| n.a11y_label)
+            .expect("tab label")
+    };
+
+    assert_eq!(first_tab_label(&h), "BTCUSDT · 1m");
 
     h.market.set_catalog(scopes, listings);
     for route in [&binance_perp, &okx_swap, &lb_us] {
@@ -3292,15 +3339,9 @@ fn format_instrument_label_and_tab_header_end_to_end_all_venues() {
         h.step_ms(16.0);
     }
 
-    let tabs_after_load = h
-        .shell
-        .manager()
-        .stage()
-        .pane_tab_headers(&pane_id, h.shell.host())
-        .expect("tabs");
-    assert_eq!(tabs_after_load[0].label, "BTC/USDT:USDT · 1m");
+    assert_eq!(first_tab_label(&h), "BTC/USDT:USDT · 1m");
 
-    let (coins_pt, left_slot) = {
+    let (coins_pt, header_slot) = {
         let chrome = h
             .shell
             .manager()
@@ -3328,8 +3369,16 @@ fn format_instrument_label_and_tab_header_end_to_end_all_venues() {
             })
             .collect();
         assert_eq!(pick_btns.len(), 1);
-        assert!(is_desc(pick_btns[0].id, chrome.left_slot));
-        let tab_pill = win.children(chrome.left_slot)[0];
+        assert!(is_desc(pick_btns[0].id, chrome.header_slot));
+        let tab_pill = dom_nodes(win)
+            .into_iter()
+            .find(|n| {
+                n.visible
+                    && n.a11y_role == Some(accesskit::Role::Tab)
+                    && is_desc(n.id, chrome.header_slot)
+            })
+            .expect("tab pill")
+            .id;
         let mut stack = vec![tab_pill];
         let mut saw_binance = false;
         let mut saw_coins = false;
@@ -3353,7 +3402,7 @@ fn format_instrument_label_and_tab_header_end_to_end_all_venues() {
                 px(pick_btns[0].x + pick_btns[0].width * 0.5),
                 px(pick_btns[0].y + pick_btns[0].height * 0.5),
             ),
-            chrome.left_slot,
+            chrome.header_slot,
         )
     };
 
@@ -3376,17 +3425,30 @@ fn format_instrument_label_and_tab_header_end_to_end_all_venues() {
     }
     assert!(!h.shell.selector_modal().is_open());
 
-    let tabs_okx = h
-        .shell
-        .manager()
-        .stage()
-        .pane_tab_headers(&pane_id, h.shell.host())
-        .expect("tabs");
-    assert_eq!(tabs_okx[0].label, "BTC/USD:BTC · 1m");
+    assert_eq!(first_tab_label(&h), "BTC/USD:BTC · 1m");
 
     let coins_pt_2 = {
         let win = h.headless.window(h.win_id).expect("win");
-        let tab_pill = win.children(left_slot)[0];
+        let is_desc = |mut node: ui::tree::NodeId, anc: ui::tree::NodeId| -> bool {
+            loop {
+                if node == anc {
+                    return true;
+                }
+                let Some(p) = win.parent(node) else {
+                    return false;
+                };
+                node = p;
+            }
+        };
+        let tab_pill = dom_nodes(win)
+            .into_iter()
+            .find(|n| {
+                n.visible
+                    && n.a11y_role == Some(accesskit::Role::Tab)
+                    && is_desc(n.id, header_slot)
+            })
+            .expect("tab pill")
+            .id;
         let mut stack = vec![tab_pill];
         let mut saw_okx = false;
         while let Some(node) = stack.pop() {
@@ -3427,13 +3489,7 @@ fn format_instrument_label_and_tab_header_end_to_end_all_venues() {
         h.step_ms(16.0);
     }
 
-    let tabs_lb = h
-        .shell
-        .manager()
-        .stage()
-        .pane_tab_headers(&pane_id, h.shell.host())
-        .expect("tabs");
-    assert_eq!(tabs_lb[0].label, "AAPL.US · 1m");
+    assert_eq!(first_tab_label(&h), "AAPL.US · 1m");
 
     h.shell
         .services()
@@ -3458,7 +3514,26 @@ fn format_instrument_label_and_tab_header_end_to_end_all_venues() {
             .is_some(),
             "coins button a11y label must localize to ZhCn"
         );
-        let tab_pill = win.children(left_slot)[0];
+        let is_desc = |mut node: ui::tree::NodeId, anc: ui::tree::NodeId| -> bool {
+            loop {
+                if node == anc {
+                    return true;
+                }
+                let Some(p) = win.parent(node) else {
+                    return false;
+                };
+                node = p;
+            }
+        };
+        let tab_pill = dom_nodes(win)
+            .into_iter()
+            .find(|n| {
+                n.visible
+                    && n.a11y_role == Some(accesskit::Role::Tab)
+                    && is_desc(n.id, header_slot)
+            })
+            .expect("tab pill")
+            .id;
         let mut stack = vec![tab_pill];
         let mut saw_lb = false;
         while let Some(node) = stack.pop() {

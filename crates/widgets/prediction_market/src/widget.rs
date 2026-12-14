@@ -112,7 +112,8 @@ enum WaitingState {
 }
 
 pub struct PredictionMarketWidget {
-    toolbar_slot: NodeId,
+    header_slot: NodeId,
+    header_slots: PaneHeaderSlots,
     body_root: NodeId,
     market_bar: NodeId,
     legend_bar: NodeId,
@@ -354,8 +355,10 @@ impl Widget for PredictionMarketWidget {
         );
         wire_book_scroll(&mut ctx.ui, book_content, &actions, &ctx.host.dispatcher);
 
+        let header_slots = mount_split_header(&mut ctx.ui, init.header_slot);
         let mut widget = Self {
-            toolbar_slot: init.toolbar_slot,
+            header_slot: init.header_slot,
+            header_slots,
             body_root,
             market_bar,
             legend_bar,
@@ -814,7 +817,7 @@ impl Widget for PredictionMarketWidget {
         self.config.clone()
     }
 
-    fn dehydrate(&mut self) -> Option<Self::Warm> {
+    fn dehydrate(&mut self, _ctx: &mut WidgetContext<'_>) -> Option<Self::Warm> {
         self.snapshot.as_ref()?;
         Some(PredictionMarketWarm {
             event: self.config.event.clone(),
@@ -833,7 +836,7 @@ impl Widget for PredictionMarketWidget {
         self.dialog_rpc.cancel_all();
         self.series_channel.advance_epoch();
         self.book_channel.advance_epoch();
-        clear_children_and_cache(&mut ctx.ui, self.toolbar_slot);
+        clear_children_and_cache(&mut ctx.ui, self.header_slot);
         clear_children_and_cache(&mut ctx.ui, self.market_bar);
         clear_children_and_cache(&mut ctx.ui, self.book_header_bar);
         if let Some(mut dialog) = self.dialog.take() {
@@ -1236,7 +1239,8 @@ impl PredictionMarketWidget {
     }
 
     fn render_toolbar_bar(&mut self, ctx: &mut WidgetContext<'_>) {
-        clear_children_and_cache(&mut ctx.ui, self.toolbar_slot);
+        clear_children_and_cache(&mut ctx.ui, self.header_slots.leading);
+        clear_children_and_cache(&mut ctx.ui, self.header_slots.trailing);
         let is_narrow = ctx.ui.window.viewport().width.value() < NARROW_BREAKPOINT;
         let market_ready = self.has_loaded_prediction_route(ctx);
 
@@ -1261,7 +1265,7 @@ impl PredictionMarketWidget {
             .size(ControlSize::Xs)
             .leading_icon(IconName::Search)
             .disabled(!market_ready)
-            .mount_with(&mut ctx.ui, self.toolbar_slot, move || {
+            .mount_with(&mut ctx.ui, self.header_slots.leading, move || {
                 event_q.borrow_mut().push(WidgetAction::OpenEventDialog);
                 event_wake.wake();
             });
@@ -1292,7 +1296,7 @@ impl PredictionMarketWidget {
             .size(ControlSize::Xs)
             .width(px(range_w))
             .disabled(!market_ready)
-            .mount_with(&mut ctx.ui, self.toolbar_slot, move |idx| {
+            .mount_with(&mut ctx.ui, self.header_slots.leading, move |idx| {
                 q_select_range
                     .borrow_mut()
                     .push(WidgetAction::SelectRange(idx));
@@ -1317,7 +1321,7 @@ impl PredictionMarketWidget {
                     .tone(ButtonTone::Ghost)
                     .size(ControlSize::Xs)
                     .active(self.config.order_book_visible)
-                    .mount_with(&mut ctx.ui, self.toolbar_slot, move || {
+                    .mount_with(&mut ctx.ui, self.header_slots.trailing, move || {
                         q_toggle_book
                             .borrow_mut()
                             .push(WidgetAction::ToggleOrderBook);
@@ -1329,7 +1333,7 @@ impl PredictionMarketWidget {
                     .size(ControlSize::Xs)
                     .leading_icon(IconName::Layers)
                     .active(self.config.order_book_visible)
-                    .mount_with(&mut ctx.ui, self.toolbar_slot, move || {
+                    .mount_with(&mut ctx.ui, self.header_slots.trailing, move || {
                         q_toggle_book
                             .borrow_mut()
                             .push(WidgetAction::ToggleOrderBook);
@@ -1747,7 +1751,7 @@ impl PredictionMarketWidget {
         let vp = ui.window.viewport();
         let header_bottom = ui
             .window
-            .parent(self.toolbar_slot)
+            .parent(self.header_slot)
             .and_then(|hdr| ui.window.node_geometry(hdr))
             .map(|g| g.world_rect.origin.y.value() + g.world_rect.size.height.value())
             .unwrap_or_else(|| ui.theme.density.header_height.value() + 1.0);
@@ -1767,7 +1771,7 @@ impl PredictionMarketWidget {
         };
         let chart_w = ui
             .window
-            .parent(self.toolbar_slot)
+            .parent(self.header_slot)
             .and_then(|hdr| ui.window.node_geometry(hdr))
             .map(|g| g.world_rect.size.width.value())
             .filter(|&w| w > 1.0)

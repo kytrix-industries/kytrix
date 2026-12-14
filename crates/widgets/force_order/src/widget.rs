@@ -57,7 +57,7 @@ struct TrackedRoute {
 
 pub struct ForceOrderWidget {
     body_slot: NodeId,
-    toolbar_slot: NodeId,
+    header_slot: NodeId,
     config: ForceOrderConfig,
     view: ForceOrderView,
     hover_card: ForceOrderHoverCard,
@@ -96,8 +96,8 @@ pub struct ForceOrderWidget {
 }
 
 impl ForceOrderWidget {
-    pub const fn toolbar_slot_node(&self) -> NodeId {
-        self.view.toolbar_slot_node()
+    pub const fn header_slot_node(&self) -> NodeId {
+        self.view.header_slot_node()
     }
 
     pub const fn body_root_node(&self) -> NodeId {
@@ -949,9 +949,10 @@ impl Widget for ForceOrderWidget {
             )
         });
 
+        let header_slot = mount_trailing_header(&mut ctx.ui, init.header_slot);
         let view = ForceOrderView::mount(
             init.body_slot,
-            init.toolbar_slot,
+            header_slot,
             &mut ctx.ui,
             &ctx.host.language,
             &config,
@@ -960,7 +961,7 @@ impl Widget for ForceOrderWidget {
 
         let mut widget = Self {
             body_slot: init.body_slot,
-            toolbar_slot: init.toolbar_slot,
+            header_slot,
             config,
             view,
             hover_card,
@@ -1576,7 +1577,7 @@ impl Widget for ForceOrderWidget {
         self.config.clone()
     }
 
-    fn dehydrate(&mut self) -> Option<Self::Warm> {
+    fn dehydrate(&mut self, _ctx: &mut WidgetContext<'_>) -> Option<Self::Warm> {
         if self.engine.is_raw_empty() && self.engine.stats_rolling_len() == 0 {
             return None;
         }
@@ -1594,7 +1595,7 @@ impl Widget for ForceOrderWidget {
         }
         self.view.unmount(ctx.ui.window);
         self.hover_card.unmount(ctx.ui.window);
-        ctx.ui.clear_children(self.toolbar_slot);
+        ctx.ui.clear_children(self.header_slot);
         ctx.ui.clear_children(self.body_slot);
     }
 }

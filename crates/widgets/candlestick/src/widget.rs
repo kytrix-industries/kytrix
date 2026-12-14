@@ -1,4 +1,5 @@
 use std::{
+    any::Any,
     cell::{Cell, RefCell},
     rc::Rc,
     sync::{
@@ -222,7 +223,7 @@ enum DragState {
     },
 }
 
-pub struct CandlestickWidget {
+struct CandlestickBody {
     body_root: NodeId,
     top_toolbar: NodeId,
     top_right: NodeId,
@@ -300,67 +301,129 @@ pub struct CandlestickWidget {
     stream_closed_reason: Option<StreamCloseReason>,
     countdown_active: bool,
     last_ticker_received_at: Option<Instant>,
+    tabs_dirty: bool,
+}
+
+pub struct CandlestickWidget {
+    header_slot: NodeId,
+    body_slot: NodeId,
+    tabs: InstrumentTabs<CandlestickTabConfig, CandlestickWarm>,
+    body: CandlestickBody,
 }
 
 impl CandlestickWidget {
+    pub const fn tabs(&self) -> &InstrumentTabs<CandlestickTabConfig, CandlestickWarm> {
+        &self.tabs
+    }
+
+    pub const fn tab_strip(&self) -> &PaneTabStrip {
+        self.tabs.strip()
+    }
+
+    pub fn tab_labels(&self, host: &WidgetHost) -> Vec<SmolStr> {
+        self.tabs.tab_labels(&self.body, host)
+    }
+
+    pub fn activate_tab_by_id(&mut self, tab_id: &TabId, ctx: &mut WidgetContext<'_>) -> bool {
+        self.tabs.activate_tab_by_id(tab_id, &mut self.body, ctx)
+    }
+
+    pub fn add_tab(
+        &mut self,
+        selection: Option<InstrumentSelection>,
+        pinned: bool,
+        open_picker_if_empty: bool,
+        ctx: &mut WidgetContext<'_>,
+    ) -> TabId {
+        self.tabs
+            .add_tab(selection, pinned, open_picker_if_empty, &mut self.body, ctx)
+    }
+
+    pub fn close_tab(&mut self, tab_id: &TabId, ctx: &mut WidgetContext<'_>) -> bool {
+        self.tabs.close_tab(tab_id, &mut self.body, ctx)
+    }
+
+    pub fn pin_tab(&mut self, tab_id: &TabId, ctx: &mut WidgetContext<'_>) -> bool {
+        self.tabs.pin_tab(tab_id, &mut self.body, ctx)
+    }
+
+    pub fn replace_tab_selection(
+        &mut self,
+        tab_id: &TabId,
+        selection: InstrumentSelection,
+        local_user: bool,
+        ctx: &mut WidgetContext<'_>,
+    ) -> bool {
+        self.tabs
+            .replace_tab_selection(tab_id, selection, local_user, &mut self.body, ctx)
+    }
+
+    pub fn reorder_tab(
+        &mut self,
+        from_index: usize,
+        to_index: usize,
+        ctx: &mut WidgetContext<'_>,
+    ) -> bool {
+        self.tabs
+            .reorder_tab(from_index, to_index, &mut self.body, ctx)
+    }
+
     pub fn base_chart_builds(&self) -> u64 {
-        self.base_chart_builds
+        self.body.base_chart_builds
     }
 
     pub fn pane_chart_builds(&self) -> u64 {
-        self.pane_chart_builds
+        self.body.pane_chart_builds
     }
 
     pub fn live_chart_builds(&self) -> u64 {
-        self.live_chart_builds
+        self.body.live_chart_builds
     }
 
     pub fn main_last_price_box_node(&self) -> NodeId {
-        self.overlay.main_last_price_box_node()
+        self.body.overlay.main_last_price_box_node()
     }
 
     pub fn store_len(&self) -> usize {
-        self.store.len()
+        self.body.store.len()
     }
 
     pub fn lod_active(&self) -> bool {
-        self.last_lod_active
+        self.body.last_lod_active
     }
 
     pub fn rendered_bars(&self) -> usize {
-        self.last_rendered_bars
+        self.body.last_rendered_bars
     }
 
     pub fn viewport(&self) -> ChartViewport {
-        self.viewport
+        self.body.viewport
     }
 
     pub fn ticker_tooltip_builds(&self) -> u64 {
-        self.top_toolbar_dom.tooltip_builds_total()
+        self.body.top_toolbar_dom.tooltip_builds_total()
     }
 
     pub fn ticker_item_nodes(&self) -> [NodeId; 5] {
-        self.top_toolbar_dom.ticker_item_nodes()
+        self.body.top_toolbar_dom.ticker_item_nodes()
     }
 
     pub fn ticker_strip_node(&self) -> NodeId {
-        self.top_toolbar_dom.ticker_strip_node()
+        self.body.top_toolbar_dom.ticker_strip_node()
     }
 
     pub fn status_holder_node(&self) -> NodeId {
-        self.top_toolbar_dom.status_holder_node()
+        self.body.top_toolbar_dom.status_holder_node()
     }
 
     pub fn top_toolbar_node(&self) -> NodeId {
-        self.top_toolbar
+        self.body.top_toolbar
     }
 }
 
-impl InstrumentTabWidget for CandlestickWidget {
-    type TabConfig = CandlestickTabConfig;
-    type TabWarm = CandlestickWarm;
-
-    const ALLOW_DUPLICATE_INSTRUMENTS: bool = true;
+impl Widget for CandlestickWidget {
+    type Config = InstrumentTabsConfig<CandlestickTabConfig>;
+    type Warm = InstrumentTabsWarm<CandlestickWarm>;
 
     const DESCRIPTOR: WidgetDescriptor = WidgetDescriptor::new(
         WidgetId::new_static("kytrix.candlestick"),
@@ -370,32 +433,106 @@ impl InstrumentTabWidget for CandlestickWidget {
         WidgetConfigSchemaVersion::V1,
     )
     .with_description("widget.descriptions.candlestick")
-    .with_instrument_role(InstrumentRole::TabbedFollow(InstrumentCapabilitySpec::new(
+    .with_instrument_role(InstrumentRole::Follow(InstrumentCapabilitySpec::new(
         CapabilityId::Candlesticks,
     )));
 
-    fn default_new_tab_config(&self, ctx: &WidgetContext<'_>) -> Self::TabConfig {
-        let mut cfg = ctx.default_widget_config::<CandlestickTabConfig>(&Self::DESCRIPTOR.id);
-        cfg.sanitize();
-        cfg
-    }
-
-    fn tab_label(
-        &self,
-        tab: &TabSlot<Self::TabConfig, Self::TabWarm>,
-        host: &WidgetHost,
-    ) -> SmolStr {
-        match &tab.selection {
-            Some(sel) => {
-                let sym = host.format_instrument(sel);
-                let tf = timeframe_label(tab.config.timeframe, &host.language);
-                format_smolstr!("{sym} · {tf}")
-            }
-            None => host.language.text("widget.candlestick.select_instrument"),
+    fn mount(init: WidgetInit<Self::Config, Self::Warm>, ctx: &mut WidgetContext<'_>) -> Self {
+        let mut body = CandlestickBody::mount_view(init.body_slot, ctx);
+        let options = InstrumentTabsOptions {
+            widget_id: Self::DESCRIPTOR.id,
+            capability: InstrumentCapabilitySpec::new(CapabilityId::Candlesticks),
+            allow_duplicate_instruments: true,
+        };
+        let tabs = InstrumentTabs::mount(
+            init.header_slot,
+            init.config,
+            init.warm,
+            options,
+            &mut body,
+            ctx,
+        );
+        Self {
+            header_slot: init.header_slot,
+            body_slot: init.body_slot,
+            tabs,
+            body,
         }
     }
 
-    fn mount_view(body_slot: NodeId, _toolbar_slot: NodeId, ctx: &mut WidgetContext<'_>) -> Self {
+    fn poll_async(&mut self, ctx: &mut WidgetContext<'_>) {
+        self.tabs.poll_async(&mut self.body, ctx);
+    }
+
+    fn retry(&mut self, ctx: &mut WidgetContext<'_>) {
+        self.tabs.retry(&mut self.body, ctx);
+    }
+
+    fn on_surface_action(&mut self, ctx: &mut WidgetContext<'_>) {
+        self.tabs.on_surface_action(&mut self.body, ctx);
+    }
+
+    fn on_theme_or_locale(&mut self, ctx: &mut WidgetContext<'_>) {
+        self.tabs.on_theme_or_locale(&mut self.body, ctx);
+    }
+
+    fn active_selection(&self) -> Option<InstrumentSelection> {
+        self.tabs.active_selection()
+    }
+
+    fn on_follow_instrument(
+        &mut self,
+        selection: &InstrumentSelection,
+        ctx: &mut WidgetContext<'_>,
+    ) -> FollowOutcome {
+        self.tabs
+            .on_follow_instrument(selection, &mut self.body, ctx)
+    }
+
+    fn peek_detach(&self, token: &str) -> Option<DetachProbe> {
+        self.tabs.peek_detach(token)
+    }
+
+    fn can_accept_merge(&self, probe: &DetachProbe, ctx: &WidgetContext<'_>) -> bool {
+        self.tabs.can_accept_merge(probe, &self.body, ctx)
+    }
+
+    fn detach_item(
+        &mut self,
+        token: &str,
+        mode: DetachMode,
+        ctx: &mut WidgetContext<'_>,
+    ) -> Option<DetachedItem> {
+        self.tabs.detach_item(token, mode, &mut self.body, ctx)
+    }
+
+    fn accept_merge(
+        &mut self,
+        payload: Box<dyn Any>,
+        drop_pos: LogicalPoint,
+        ctx: &mut WidgetContext<'_>,
+    ) -> bool {
+        self.tabs
+            .accept_merge(payload, drop_pos, &mut self.body, ctx)
+    }
+
+    fn config(&self) -> Self::Config {
+        self.tabs.config()
+    }
+
+    fn dehydrate(&mut self, ctx: &mut WidgetContext<'_>) -> Option<Self::Warm> {
+        self.tabs.dehydrate(&mut self.body, ctx)
+    }
+
+    fn unmount(&mut self, ctx: &mut WidgetContext<'_>) {
+        self.tabs.unmount(&mut self.body, ctx);
+        ctx.ui.clear_children(self.header_slot);
+        ctx.ui.clear_children(self.body_slot);
+    }
+}
+
+impl CandlestickBody {
+    fn mount_view(body_slot: NodeId, ctx: &mut WidgetContext<'_>) -> Self {
         let actions: Rc<RefCell<Vec<UiAction>>> = Rc::new(RefCell::new(Vec::new()));
         let modal_actions: Rc<RefCell<Vec<IndicatorModalAction>>> =
             Rc::new(RefCell::new(Vec::new()));
@@ -705,14 +842,44 @@ impl InstrumentTabWidget for CandlestickWidget {
             stream_closed_reason: None,
             countdown_active: false,
             last_ticker_received_at: None,
+            tabs_dirty: false,
+        }
+    }
+}
+
+impl InstrumentTabBehavior for CandlestickBody {
+    type TabConfig = CandlestickTabConfig;
+    type TabWarm = CandlestickWarm;
+
+    fn default_new_tab_config(&self, ctx: &WidgetContext<'_>) -> Self::TabConfig {
+        let mut cfg =
+            ctx.default_widget_config::<CandlestickTabConfig>(&CandlestickWidget::DESCRIPTOR.id);
+        cfg.sanitize();
+        cfg
+    }
+
+    fn tab_label(
+        &self,
+        tab: &InstrumentTabSlot<Self::TabConfig, Self::TabWarm>,
+        host: &WidgetHost,
+    ) -> SmolStr {
+        match &tab.selection {
+            Some(sel) => {
+                let sym = host.format_instrument(sel);
+                let tf = timeframe_label(tab.config.timeframe, &host.language);
+                format_smolstr!("{sym} · {tf}")
+            }
+            None => host.language.text("widget.candlestick.select_instrument"),
         }
     }
 
-    fn accepts_instrument(&self, selection: &InstrumentSelection, ctx: &WidgetContext<'_>) -> bool {
-        let Some(spec) = Self::DESCRIPTOR.instrument_role.capability_spec() else {
-            return false;
-        };
-        if !spec.accepts_venue(selection.listing.route.venue) {
+    fn accepts_instrument(
+        &self,
+        selection: &InstrumentSelection,
+        capability: InstrumentCapabilitySpec,
+        ctx: &WidgetContext<'_>,
+    ) -> bool {
+        if !capability.accepts_venue(selection.listing.route.venue) {
             return false;
         }
         if let Some(catalog) = ctx.host.service::<dyn CatalogReader>()
@@ -743,7 +910,7 @@ impl InstrumentTabWidget for CandlestickWidget {
 
     fn activate_tab(
         &mut self,
-        tab: &mut TabSlot<Self::TabConfig, Self::TabWarm>,
+        tab: &mut InstrumentTabSlot<Self::TabConfig, Self::TabWarm>,
         ctx: &mut WidgetContext<'_>,
     ) {
         self.stop_network();
@@ -810,7 +977,7 @@ impl InstrumentTabWidget for CandlestickWidget {
 
     fn deactivate_tab(
         &mut self,
-        tab: &mut TabSlot<Self::TabConfig, Self::TabWarm>,
+        tab: &mut InstrumentTabSlot<Self::TabConfig, Self::TabWarm>,
         ctx: &mut WidgetContext<'_>,
     ) {
         self.stop_network();
@@ -832,9 +999,9 @@ impl InstrumentTabWidget for CandlestickWidget {
         }
     }
 
-    fn poll_async(
+    fn poll_active(
         &mut self,
-        active_tab: &mut TabSlot<Self::TabConfig, Self::TabWarm>,
+        active_tab: &mut InstrumentTabSlot<Self::TabConfig, Self::TabWarm>,
         ctx: &mut WidgetContext<'_>,
     ) {
         let mut needs_top_toolbar = false;
@@ -1045,7 +1212,7 @@ impl InstrumentTabWidget for CandlestickWidget {
                     {
                         active_tab.config.timeframe = tf;
                         self.persist_config(active_tab, ctx);
-                        ctx.mark_tabs_dirty();
+                        self.tabs_dirty = true;
                         self.restart_for_config_change(active_tab, ctx);
                     }
                 }
@@ -1857,7 +2024,7 @@ impl InstrumentTabWidget for CandlestickWidget {
 
     fn retry_active(
         &mut self,
-        active_tab: &mut TabSlot<Self::TabConfig, Self::TabWarm>,
+        active_tab: &mut InstrumentTabSlot<Self::TabConfig, Self::TabWarm>,
         ctx: &mut WidgetContext<'_>,
     ) {
         self.stop_network();
@@ -1870,7 +2037,7 @@ impl InstrumentTabWidget for CandlestickWidget {
 
     fn on_theme_or_locale(
         &mut self,
-        active_tab: &mut TabSlot<Self::TabConfig, Self::TabWarm>,
+        active_tab: &mut InstrumentTabSlot<Self::TabConfig, Self::TabWarm>,
         ctx: &mut WidgetContext<'_>,
     ) {
         self.close_all_popups(ctx);
@@ -1909,6 +2076,10 @@ impl InstrumentTabWidget for CandlestickWidget {
         }
     }
 
+    fn take_tabs_dirty(&mut self) -> bool {
+        std::mem::take(&mut self.tabs_dirty)
+    }
+
     fn unmount(&mut self, ctx: &mut WidgetContext<'_>) {
         self.stop_network();
         self.close_all_popups(ctx);
@@ -1916,7 +2087,7 @@ impl InstrumentTabWidget for CandlestickWidget {
     }
 }
 
-impl CandlestickWidget {
+impl CandlestickBody {
     fn stop_network(&mut self) {
         self.streams.stop_all();
         self.rpc.cancel_all();
@@ -1928,11 +2099,11 @@ impl CandlestickWidget {
 
     fn persist_config(
         &self,
-        tab: &TabSlot<CandlestickTabConfig, CandlestickWarm>,
+        tab: &InstrumentTabSlot<CandlestickTabConfig, CandlestickWarm>,
         ctx: &mut WidgetContext<'_>,
     ) {
         ctx.mark_config_dirty();
-        ctx.save_default_widget_config(&Self::DESCRIPTOR.id, &tab.config);
+        ctx.save_default_widget_config(&CandlestickWidget::DESCRIPTOR.id, &tab.config);
     }
 
     fn release_active_drag(&mut self, ctx: &mut WidgetContext<'_>) {
@@ -2097,7 +2268,7 @@ impl CandlestickWidget {
 
     fn sync_surface_status(
         &self,
-        tab: &mut TabSlot<CandlestickTabConfig, CandlestickWarm>,
+        tab: &mut InstrumentTabSlot<CandlestickTabConfig, CandlestickWarm>,
         ctx: &mut WidgetContext<'_>,
     ) {
         let (status, has_content) = self.surface_state(&ctx.host.language);
@@ -2119,7 +2290,7 @@ impl CandlestickWidget {
 
     fn sync_style_select_meta(
         &self,
-        tab: &TabSlot<CandlestickTabConfig, CandlestickWarm>,
+        tab: &InstrumentTabSlot<CandlestickTabConfig, CandlestickWarm>,
         ctx: &mut WidgetContext<'_>,
     ) {
         let Some(node) = self.style_select_node else {
@@ -2140,7 +2311,7 @@ impl CandlestickWidget {
     fn jump_to_timestamp(
         &mut self,
         target_ts: i64,
-        tab: &TabSlot<CandlestickTabConfig, CandlestickWarm>,
+        tab: &InstrumentTabSlot<CandlestickTabConfig, CandlestickWarm>,
         ctx: &WidgetContext<'_>,
     ) -> bool {
         if let (Some(earliest), Some(latest)) = (
@@ -2199,7 +2370,7 @@ impl CandlestickWidget {
 
     fn activate_or_wait(
         &mut self,
-        tab: &mut TabSlot<CandlestickTabConfig, CandlestickWarm>,
+        tab: &mut InstrumentTabSlot<CandlestickTabConfig, CandlestickWarm>,
         ctx: &mut WidgetContext<'_>,
         warm_restored: bool,
     ) {
@@ -2261,7 +2432,7 @@ impl CandlestickWidget {
         }
         if tab.config.sanitize_for_route(&tfs, &adjs) {
             ctx.mark_config_dirty();
-            ctx.mark_tabs_dirty();
+            self.tabs_dirty = true;
         }
         self.supported_timeframes = tfs;
         self.supported_adjustments = adjs;
@@ -2306,7 +2477,7 @@ impl CandlestickWidget {
 
     fn set_route_unavailable(
         &mut self,
-        tab: &mut TabSlot<CandlestickTabConfig, CandlestickWarm>,
+        tab: &mut InstrumentTabSlot<CandlestickTabConfig, CandlestickWarm>,
         ctx: &mut WidgetContext<'_>,
     ) {
         self.close_all_popups(ctx);
@@ -2334,7 +2505,7 @@ impl CandlestickWidget {
 
     fn reconcile_catalog_change(
         &mut self,
-        tab: &mut TabSlot<CandlestickTabConfig, CandlestickWarm>,
+        tab: &mut InstrumentTabSlot<CandlestickTabConfig, CandlestickWarm>,
         ctx: &mut WidgetContext<'_>,
     ) {
         let catalog = ctx.host.service::<dyn CatalogReader>();
@@ -2379,7 +2550,7 @@ impl CandlestickWidget {
 
     fn restart_for_config_change(
         &mut self,
-        tab: &mut TabSlot<CandlestickTabConfig, CandlestickWarm>,
+        tab: &mut InstrumentTabSlot<CandlestickTabConfig, CandlestickWarm>,
         ctx: &mut WidgetContext<'_>,
     ) {
         self.stop_network();
@@ -2658,7 +2829,7 @@ impl CandlestickWidget {
 
     fn maybe_prefetch_older_history(
         &mut self,
-        tab: &TabSlot<CandlestickTabConfig, CandlestickWarm>,
+        tab: &InstrumentTabSlot<CandlestickTabConfig, CandlestickWarm>,
         ctx: &WidgetContext<'_>,
     ) {
         if self.history_exhausted
@@ -2705,7 +2876,7 @@ impl CandlestickWidget {
 
     fn rebuild_top_toolbar(
         &mut self,
-        tab: &TabSlot<CandlestickTabConfig, CandlestickWarm>,
+        tab: &InstrumentTabSlot<CandlestickTabConfig, CandlestickWarm>,
         ctx: &mut WidgetContext<'_>,
     ) {
         ctx.ui.clear_children(self.top_right);
@@ -2843,7 +3014,7 @@ impl CandlestickWidget {
 
     fn rebuild_bottom_toolbar(
         &mut self,
-        tab: &TabSlot<CandlestickTabConfig, CandlestickWarm>,
+        tab: &InstrumentTabSlot<CandlestickTabConfig, CandlestickWarm>,
         ctx: &mut WidgetContext<'_>,
     ) {
         ctx.ui.clear_children(self.bottom_left);
@@ -3102,7 +3273,7 @@ impl CandlestickWidget {
 
     fn render_panes(
         &mut self,
-        tab: &TabSlot<CandlestickTabConfig, CandlestickWarm>,
+        tab: &InstrumentTabSlot<CandlestickTabConfig, CandlestickWarm>,
         ctx: &mut WidgetContext<'_>,
         dirty: DirtyPanes,
         rebuild_x_ticks: bool,
@@ -3113,7 +3284,7 @@ impl CandlestickWidget {
 
     fn render_panes_with_visual(
         &mut self,
-        tab: &TabSlot<CandlestickTabConfig, CandlestickWarm>,
+        tab: &InstrumentTabSlot<CandlestickTabConfig, CandlestickWarm>,
         ctx: &mut WidgetContext<'_>,
         dirty: DirtyPanes,
         rebuild_x_ticks: bool,
@@ -3213,7 +3384,7 @@ impl CandlestickWidget {
 
     fn update_crosshair_and_legends(
         &mut self,
-        tab: &TabSlot<CandlestickTabConfig, CandlestickWarm>,
+        tab: &InstrumentTabSlot<CandlestickTabConfig, CandlestickWarm>,
         ctx: &mut WidgetContext<'_>,
         force_legend: bool,
     ) {

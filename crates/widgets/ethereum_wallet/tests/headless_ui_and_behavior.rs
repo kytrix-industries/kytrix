@@ -1086,7 +1086,6 @@ fn timezone_locale_reduce_motion_standard_gates_and_warm_cache_restore() {
     assert_no_visible_text_overlap(harness.window());
 
     harness.set_language(Locale::ZhCn);
-    assert_contains_text(harness.window(), "Ethereum 钱包");
     assert_contains_text(harness.window(), "从");
     assert_contains_text(harness.window(), "至");
     assert_has_a11y_role(

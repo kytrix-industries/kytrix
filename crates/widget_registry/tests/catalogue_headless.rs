@@ -53,7 +53,7 @@ fn catalogue_registers_all_23_active_widgets_and_matches_crates_on_disk() {
             desc.id
         );
         match desc.instrument_role {
-            InstrumentRole::TabbedFollow(spec) => {
+            InstrumentRole::Follow(spec) => {
                 tabbed_count += 1;
                 if PERPETUAL_STATS_IDS.contains(&desc.id.as_str()) {
                     assert_eq!(spec.kind_filter, InstrumentKindFilter::PerpetualOnly);
@@ -216,5 +216,118 @@ fn all_23_widgets_mount_render_switch_theme_and_locale_and_settle_idle_headlessl
         harness.set_density(Density::Balanced);
         harness.set_language(Locale::En);
         harness.pump_until_idle(60);
+    }
+}
+
+#[test]
+fn plain_widgets_omit_default_chrome_title_and_split_headers_preserve_left_right_geometry() {
+    let i18n = i18n_locales::load_embedded().expect("embedded locales");
+    let split_header_ids = [
+        "kytrix.financial_index",
+        "kytrix.global_shipping_chokepoint",
+        "kytrix.volume_heatmap",
+        "kytrix.prediction_market",
+    ];
+    let plain_entries: Vec<(WidgetId, &'static str)> = build_registry()
+        .expect("catalogue")
+        .iter()
+        .filter(|reg| matches!(reg.descriptor().instrument_role, InstrumentRole::None))
+        .map(|reg| {
+            let desc = reg.descriptor();
+            (desc.id.clone(), desc.display_name_key)
+        })
+        .collect();
+    assert_eq!(plain_entries.len(), 14);
+
+    let collect_subtree_texts = |w: &ui::app::Window, root: ui::tree::NodeId| -> Vec<String> {
+        let mut out = Vec::new();
+        let mut stack = vec![root];
+        while let Some(node) = stack.pop() {
+            if let Some(tc) = w.text_content(node) {
+                out.push(tc.text.to_string());
+            }
+            for &ch in w.children(node).iter().rev() {
+                stack.push(ch);
+            }
+        }
+        out
+    };
+
+    for (id, name_key) in plain_entries {
+        let registry = build_registry().expect("catalogue");
+        let reg = registry.get(&id).expect("registered");
+        let pane_id = PaneId::generate();
+        let pane = PaneSpec {
+            id: pane_id.clone(),
+            content: reg.default_content(),
+            follow_group: None,
+        };
+        let ws_id = WorkspaceId::generate();
+        let doc = WorkspacesDocument {
+            schema_version: WORKSPACES_SCHEMA_VERSION,
+            active: Some(ws_id.clone()),
+            entries: vec![WorkspaceEntry {
+                id: ws_id,
+                name: SmolStr::new_static("HeaderContractGate"),
+                layout: WorkspaceLayout::Pane { pane },
+            }],
+            widget_defaults: Default::default(),
+        };
+        let mut harness = WidgetTestHarness::for_workspace(
+            registry,
+            doc,
+            LogicalSize::new(px(960.0), px(600.0)),
+            HeadlessBackend::WgpuAuto,
+            |_, _, _| {},
+        );
+        let chrome = harness
+            .manager
+            .stage()
+            .pane_chrome_nodes(&pane_id)
+            .expect("chrome");
+
+        for locale in [Locale::En, Locale::ZhCn] {
+            harness.set_language(locale);
+            harness.pump_frames(3, 16.6);
+            let widget_title = i18n
+                .try_text(locale, name_key)
+                .expect("widget title translation");
+            let header_texts = collect_subtree_texts(harness.window(), chrome.header_row);
+            assert!(
+                !header_texts.iter().any(|t| t == widget_title),
+                "{id} in {locale:?} must not render default widget title `{widget_title}` in header_row: {header_texts:?}"
+            );
+
+            if split_header_ids.contains(&id.as_str()) {
+                let slot_children = harness.window().children(chrome.header_slot);
+                assert_eq!(
+                    slot_children.len(),
+                    2,
+                    "{id} split header must mount leading and trailing boxes inside header_slot"
+                );
+                let leading_r = harness.rect_of(slot_children[0]);
+                let trailing_r = harness.rect_of(slot_children[1]);
+                assert!(
+                    leading_r.origin.x.value() + leading_r.size.width.value()
+                        <= trailing_r.origin.x.value() + 0.5,
+                    "{id} in {locale:?} leading slot must sit strictly left of trailing slot: leading={leading_r:?} trailing={trailing_r:?}"
+                );
+                let leading_children = harness.window().children(slot_children[0]);
+                let trailing_children = harness.window().children(slot_children[1]);
+                if let (Some(&first_l), Some(&first_r)) =
+                    (leading_children.first(), trailing_children.first())
+                {
+                    let lr = harness.rect_of(first_l);
+                    let rr = harness.rect_of(first_r);
+                    if lr.size.width.value() > 0.5 && rr.size.width.value() > 0.5 {
+                        assert!(
+                            lr.origin.x.value() + lr.size.width.value()
+                                <= rr.origin.x.value() + 0.5,
+                            "{id} in {locale:?} leading control must sit left of trailing control: l={lr:?} r={rr:?}"
+                        );
+                    }
+                }
+            }
+        }
     }
 }

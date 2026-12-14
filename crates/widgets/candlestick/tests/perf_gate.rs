@@ -604,20 +604,15 @@ fn perf_gate_suite() {
 
     let mut registry = WidgetRegistry::new();
     registry
-        .register_tabbed::<CandlestickWidget>()
+        .register_widget::<CandlestickWidget>()
         .expect("register candlestick");
     let pane_id = PaneId::generate();
+    let tabs_cfg = InstrumentTabsConfig::single_with_config(Some(sel), tab_cfg);
     let pane = widget::persistence::PaneSpec {
         id: pane_id,
-        content: widget::persistence::PaneContentSpec::TabbedWidget {
+        content: widget::persistence::PaneContentSpec::Widget {
             widget_id: SmolStr::new(CandlestickWidget::DESCRIPTOR.id.as_str()),
-            tabs: vec![widget::persistence::InstrumentTabSpec {
-                id: TabId::generate(),
-                selection: Some(sel),
-                pinned: true,
-                config: Some(VersionedWidgetConfig::encode(&tab_cfg).unwrap()),
-            }],
-            active_tab: 0,
+            config: Some(VersionedWidgetConfig::encode(&tabs_cfg).unwrap()),
         },
         follow_group: None,
     };

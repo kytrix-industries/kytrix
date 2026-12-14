@@ -637,6 +637,41 @@ impl DomTree {
         Ok(())
     }
 
+    pub fn reorder_child(
+        &mut self,
+        parent: NodeId,
+        child: NodeId,
+        target_index: usize,
+    ) -> Result<bool, NodeError> {
+        self.validate(parent)?;
+        self.validate(child)?;
+        if self.parent(child) != Some(parent) {
+            return Err(NodeError::Cycle);
+        }
+        let pc = self.slot_mut(parent).ok_or(NodeError::StaleNode)?;
+        let len = pc.children.len();
+        if len <= 1 {
+            return Ok(false);
+        }
+        let Some(cur_idx) = pc.children.iter().position(|&c| c == child) else {
+            return Err(NodeError::StaleNode);
+        };
+        let clamped = target_index.min(len - 1);
+        if cur_idx == clamped {
+            return Ok(false);
+        }
+        if cur_idx < clamped {
+            pc.children[cur_idx..=clamped].rotate_left(1);
+        } else {
+            pc.children[clamped..=cur_idx].rotate_right(1);
+        }
+        self.mark_dirty(
+            parent,
+            DirtyFlags::LAYOUT | DirtyFlags::PAINT | DirtyFlags::A11Y,
+        );
+        Ok(true)
+    }
+
     pub fn remove_subtree(&mut self, node: NodeId) -> Result<SmallVec<[NodeId; 8]>, NodeError> {
         self.validate(node)?;
         if node == self.root {

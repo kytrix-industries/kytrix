@@ -512,7 +512,6 @@ fn timezone_locale_warm_cache_and_standard_ui_gates() {
     assert_contains_text(harness.window(), "Observed at 2026-10-24 06:00");
 
     harness.set_language(Locale::ZhCn);
-    assert_contains_text(harness.window(), "五角大楼披萨指数");
     assert_contains_text(harness.window(), "等级 3");
     assert_contains_text(harness.window(), "战备等级提升");
     assert_contains_text(harness.window(), "观测于 2026-10-24 06:00");
