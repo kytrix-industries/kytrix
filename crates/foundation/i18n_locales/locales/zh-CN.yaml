@@ -1233,7 +1233,6 @@ widget:
     change_24h: 24h 涨跌额
     change_percent: 涨跌幅
     change_percent_24h: 24h 涨跌幅
-    clear_filter: 清空筛选
     col:
       change: 涨跌额
       change_24h: 24h 涨跌额
@@ -1257,7 +1256,6 @@ widget:
     filter_all: 全部
     filter_down: 下跌
     filter_up: 上涨
-    filter_venue_all: 全部市场
     high: 最高价
     index_price: 指数价
     list_name_placeholder: 输入列表名…
@@ -1278,7 +1276,6 @@ widget:
     remove_from_list: 从当前列表移除
     rename_list: 重命名列表
     retry_all_failed: '重试异常 (%{count})'
-    search_placeholder: 输入标的代码筛选
     sort:
       asc: 升序
       click_to_sort: 点击可排序
@@ -1295,6 +1292,7 @@ widget:
     status_unloaded: 未加载
     table: 已关注标的及其 24 小时统计
     ticker_unavailable: 行情不可用
+    toolbar: 工具栏
     traded_notional: 成交额
     traded_notional_24h: 24h 成交额
     traded_quantity: 成交量

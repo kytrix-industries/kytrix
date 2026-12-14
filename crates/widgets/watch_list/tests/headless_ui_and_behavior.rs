@@ -40,7 +40,7 @@ use ui::{
 use watch_list::{
     ActiveMarketWindow, FilterPolarity, MAX_WATCH_LIST_ENTRIES, MAX_WATCH_LISTS, SortDirection,
     WatchColumn, WatchListConfig, WatchListGroupConfig, WatchListSort, WatchListSortColumn,
-    WatchListWidget, WidthTier, hover_card::RANGE_TRACK_WIDTH_PX, view::SEARCH_BOX_WIDTH_PX,
+    WatchListWidget, WidthTier, hover_card::RANGE_TRACK_WIDTH_PX,
 };
 use widget::{
     prelude::*,
@@ -602,6 +602,110 @@ fn assert_no_row_selection(harness: &WidgetTestHarness, pane_id: &PaneId) {
             );
         }
     }
+}
+
+fn assert_no_legacy_filter_controls(harness: &WidgetTestHarness) {
+    for node in harness.dom_nodes() {
+        assert_ne!(
+            node.a11y_role,
+            Some(accesskit::Role::ComboBox),
+            "watch_list must not contain any ComboBox venue filter: {:?}",
+            node.a11y_label
+        );
+        assert_ne!(
+            node.a11y_role,
+            Some(accesskit::Role::TextInput),
+            "watch_list must not contain any TextInput symbol search when not renaming: {:?}",
+            node.a11y_label
+        );
+    }
+    for forbidden in [
+        "All venues",
+        "全部市场",
+        "Filter by symbol",
+        "输入标的代码筛选",
+        "Clear filter",
+        "清空筛选",
+    ] {
+        assert_not_contains_text(harness.window(), forbidden);
+    }
+}
+
+fn assert_toolbar_polarity_only_right_aligned(
+    harness: &WidgetTestHarness,
+    pane_id: &PaneId,
+    locale: Locale,
+) {
+    let (bar_node, seg_node, bar_r, seg_r) = {
+        let wl = harness
+            .manager
+            .stage()
+            .pane_widget_ref::<WatchListWidget>(pane_id)
+            .expect("wl");
+        let bar_node = wl.toolbar_node();
+        let seg_node = wl.polarity_control_node();
+        (
+            bar_node,
+            seg_node,
+            harness.rect_of(bar_node),
+            harness.rect_of(seg_node),
+        )
+    };
+    assert_eq!(
+        harness.window().a11y_role(bar_node),
+        Some(accesskit::Role::Toolbar)
+    );
+    let expected_toolbar_label = match locale {
+        Locale::En => "Toolbar",
+        Locale::ZhCn => "工具栏",
+    };
+    assert_eq!(
+        harness.window().a11y_label(bar_node),
+        Some(expected_toolbar_label)
+    );
+    assert_eq!(
+        harness.window().children(bar_node),
+        vec![seg_node],
+        "toolbar must contain only polarity SegmentedControl"
+    );
+    assert_eq!(
+        harness.window().a11y_role(seg_node),
+        Some(accesskit::Role::RadioGroup)
+    );
+    let expected_labels = match locale {
+        Locale::En => ["All", "Up", "Down"],
+        Locale::ZhCn => ["全部", "上涨", "下跌"],
+    };
+    let buttons = harness.window().children(seg_node);
+    assert_eq!(buttons.len(), 3);
+    for (btn, expected) in buttons.into_iter().zip(expected_labels) {
+        assert_eq!(
+            harness.window().a11y_role(btn),
+            Some(accesskit::Role::RadioButton)
+        );
+        assert_eq!(harness.window().a11y_label(btn), Some(expected));
+    }
+    let bar_right = bar_r.origin.x.value() + bar_r.size.width.value();
+    let seg_right = seg_r.origin.x.value() + seg_r.size.width.value();
+    assert!(
+        (bar_right - 6.0 - seg_right).abs() <= 1.0,
+        "polarity SegmentedControl must align flush right in toolbar: bar={bar_r:?} seg={seg_r:?}"
+    );
+    assert!(
+        seg_r.origin.x.value() > bar_r.origin.x.value() + 6.0,
+        "left side of toolbar must remain empty: bar={bar_r:?} seg={seg_r:?}"
+    );
+    assert!(
+        seg_r.origin.y.value() >= bar_r.origin.y.value() - 0.5
+            && seg_r.origin.y.value() + seg_r.size.height.value()
+                <= bar_r.origin.y.value() + bar_r.size.height.value() + 0.5,
+        "polarity SegmentedControl clipped vertically: seg={seg_r:?} bar={bar_r:?}"
+    );
+    assert!(
+        seg_r.size.width.value() > 40.0 && seg_r.size.height.value() >= 20.0,
+        "polarity SegmentedControl must have non-degenerate dimensions: seg={seg_r:?}"
+    );
+    assert_no_legacy_filter_controls(harness);
 }
 
 #[derive(Clone, Debug, Default, serde::Serialize, serde::Deserialize)]
@@ -1686,8 +1790,10 @@ fn publish_only_follow_contract_no_selection_and_no_keyboard_shortcuts() {
             .pane_widget_ref::<WatchListWidget>(&watch_pane_id)
             .expect("wl");
         assert_eq!(wl.projected_keys(), vec![btc_key, eth_key, sol_key]);
-        assert_ne!(harness.window().focused_node(), Some(wl.search_text_node()));
+        assert_eq!(wl.polarity(), FilterPolarity::All);
+        assert!(harness.window().focused_node().is_none());
     }
+    assert_no_legacy_filter_controls(&harness);
 }
 
 #[test]
@@ -1913,7 +2019,7 @@ fn sorting_three_state_hover_freeze_and_500ms_throttle() {
 }
 
 #[test]
-fn pinning_inline_search_filters_and_drag_reorder() {
+fn pinning_polarity_filter_and_drag_reorder() {
     let binance_route = VenueRoute::new_static(VenueId::Binance, BINANCE_SPOT);
     let hl_route = VenueRoute::new_static(VenueId::Hyperliquid, HYPERLIQUID_CORE_PERP);
     let btc = spot_entry(&binance_route, "BTC", "USDT", "BTCUSDT");
@@ -2054,6 +2160,73 @@ fn pinning_inline_search_filters_and_drag_reorder() {
         .polarity_btn_node(FilterPolarity::UpOnly);
     harness.click_node(up_btn);
     harness.pump_frames(2, 16.6);
+    {
+        let wl = harness
+            .manager
+            .stage()
+            .pane_widget_ref::<WatchListWidget>(&harness.primary_pane)
+            .expect("wl");
+        assert_eq!(wl.projected_keys(), vec![btc_key.clone(), hype_key.clone()]);
+        assert_eq!(wl.polarity(), FilterPolarity::UpOnly);
+    }
+
+    let pct_hdr = harness
+        .manager
+        .stage()
+        .pane_widget_ref::<WatchListWidget>(&harness.primary_pane)
+        .expect("wl")
+        .header_col_node(WatchColumn::ChangePercent);
+    harness.click_node(pct_hdr);
+    harness.pump_frames(2, 16.6);
+    harness.click_node(pct_hdr);
+    harness.pump_frames(2, 16.6);
+    assert!(
+        harness
+            .manager
+            .stage()
+            .pane_widget_ref::<WatchListWidget>(&harness.primary_pane)
+            .expect("wl")
+            .active_sort()
+            .is_none()
+    );
+
+    let filtered_row0 = {
+        let wl = harness
+            .manager
+            .stage()
+            .pane_widget_ref::<WatchListWidget>(&harness.primary_pane)
+            .expect("wl");
+        harness.rect_of(wl.row_node(0).expect("row 0"))
+    };
+    harness.hover(
+        filtered_row0.origin.x.value() + 60.0,
+        filtered_row0.origin.y.value() + filtered_row0.size.height.value() * 0.5,
+    );
+    harness.pump_frames(2, 16.6);
+    {
+        let wl = harness
+            .manager
+            .stage()
+            .pane_widget_ref::<WatchListWidget>(&harness.primary_pane)
+            .expect("wl");
+        let handle_op = harness
+            .window()
+            .visual_style(wl.hover_drag_handle_node())
+            .map_or(0.0, |v| v.opacity);
+        assert!(
+            handle_op < 0.01,
+            "drag handle must be hidden while polarity filter is active"
+        );
+    }
+
+    let down_btn = harness
+        .manager
+        .stage()
+        .pane_widget_ref::<WatchListWidget>(&harness.primary_pane)
+        .expect("wl")
+        .polarity_btn_node(FilterPolarity::DownOnly);
+    harness.click_node(down_btn);
+    harness.pump_frames(2, 16.6);
     assert_eq!(
         harness
             .manager
@@ -2061,7 +2234,7 @@ fn pinning_inline_search_filters_and_drag_reorder() {
             .pane_widget_ref::<WatchListWidget>(&harness.primary_pane)
             .expect("wl")
             .projected_keys(),
-        vec![btc_key.clone(), hype_key.clone()]
+        vec![eth_key.clone()]
     );
 
     let all_btn = harness
@@ -2072,16 +2245,6 @@ fn pinning_inline_search_filters_and_drag_reorder() {
         .polarity_btn_node(FilterPolarity::All);
     harness.click_node(all_btn);
     harness.pump_frames(2, 16.6);
-
-    let search_node = harness
-        .manager
-        .stage()
-        .pane_widget_ref::<WatchListWidget>(&harness.primary_pane)
-        .expect("wl")
-        .search_text_node();
-    harness.click_node(search_node);
-    harness.type_text("hype");
-    harness.pump_frames(2, 16.6);
     assert_eq!(
         harness
             .manager
@@ -2089,51 +2252,29 @@ fn pinning_inline_search_filters_and_drag_reorder() {
             .pane_widget_ref::<WatchListWidget>(&harness.primary_pane)
             .expect("wl")
             .projected_keys(),
-        vec![hype_key.clone()]
-    );
-    harness.key_tap(KeyCode::Escape, Modifiers::empty());
-    harness.pump_frames(2, 16.6);
-    assert_eq!(
-        harness
-            .manager
-            .stage()
-            .pane_widget_ref::<WatchListWidget>(&harness.primary_pane)
-            .expect("wl")
-            .projected_keys(),
-        vec![hype_key.clone()]
-    );
-    harness.click_a11y(accesskit::Role::Button, "Clear filter");
-    harness.pump_frames(2, 16.6);
-    assert_eq!(
-        harness
-            .manager
-            .stage()
-            .pane_widget_ref::<WatchListWidget>(&harness.primary_pane)
-            .expect("wl")
-            .projected_keys()
-            .len(),
-        3
+        vec![eth_key, hype_key, btc_key]
     );
 
-    let venue_btn = harness
-        .manager
-        .stage()
-        .pane_widget_ref::<WatchListWidget>(&harness.primary_pane)
-        .expect("wl")
-        .venue_filter_btn_node();
-    harness.click_node(venue_btn);
+    harness.hover(
+        filtered_row0.origin.x.value() + 60.0,
+        filtered_row0.origin.y.value() + filtered_row0.size.height.value() * 0.5,
+    );
     harness.pump_frames(2, 16.6);
-    harness.click_a11y(accesskit::Role::MenuItem, "Hyperliquid");
-    harness.pump_frames(2, 16.6);
-    assert_eq!(
-        harness
+    {
+        let wl = harness
             .manager
             .stage()
             .pane_widget_ref::<WatchListWidget>(&harness.primary_pane)
-            .expect("wl")
-            .projected_keys(),
-        vec![hype_key]
-    );
+            .expect("wl");
+        let handle_op = harness
+            .window()
+            .visual_style(wl.hover_drag_handle_node())
+            .map_or(0.0, |v| v.opacity);
+        assert!(
+            handle_op > 0.99,
+            "drag handle must reappear when returning to All polarity without sort"
+        );
+    }
 }
 
 #[test]
@@ -4696,7 +4837,7 @@ fn header_tooltips_full_names_live_sort_status_and_locale_abbreviations() {
 }
 
 #[test]
-fn filter_bar_layout_order_segmented_control_and_search_overflow() {
+fn toolbar_right_aligned_polarity_only_across_densities_locales_and_widths() {
     let rig = Arc::new(FakeMarketRig::new());
     let btc = spot_entry(&rig.binance_spot, "BTC", "USDT", "BTCUSDT");
     let eth = spot_entry(&rig.binance_spot, "ETH", "USDT", "ETHUSDT");
@@ -4734,18 +4875,30 @@ fn filter_bar_layout_order_segmented_control_and_search_overflow() {
         ),
     );
 
-    let cfg =
-        WatchListConfig::from_entries(vec![btc_key.clone(), eth_key.clone(), hype_key.clone()]);
+    let cfg = WatchListConfig {
+        lists: vec![
+            WatchListGroupConfig {
+                id: SmolStr::new_static("mixed"),
+                name: SmolStr::new_static("Mixed"),
+                entries: vec![btc_key.clone(), eth_key.clone(), hype_key.clone()],
+                pinned: Vec::new(),
+                sort: None,
+            },
+            WatchListGroupConfig {
+                id: SmolStr::new_static("all_up"),
+                name: SmolStr::new_static("AllUp"),
+                entries: vec![btc_key.clone(), hype_key.clone()],
+                pinned: Vec::new(),
+                sort: None,
+            },
+        ],
+        active_list_id: SmolStr::new_static("mixed"),
+    };
     let rig_setup = Arc::clone(&rig);
     let mut harness =
         WidgetTestHarness::for_widget::<WatchListWidget>(cfg, move |_, services, _| {
             register_rig(services, &rig_setup);
         });
-    harness.headless.resize_window(
-        harness.win,
-        LogicalSize::new(px(640.0), px(520.0)),
-        ScaleFactor::ONE,
-    );
     harness.pump_until(Duration::from_secs(3), |h| {
         h.visible_texts()
             .iter()
@@ -4753,94 +4906,50 @@ fn filter_bar_layout_order_segmented_control_and_search_overflow() {
     });
     harness.pump_until_idle(60);
 
-    for density in [
-        ui::theme::Density::Compact,
-        ui::theme::Density::Balanced,
-        ui::theme::Density::Comfortable,
-    ] {
-        harness.set_density(density);
-        for locale in [Locale::En, Locale::ZhCn] {
-            harness.set_language(locale);
-            harness.pump_frames(3, 16.6);
-            let (bar_r, venue_r, seg_node, seg_r, search_r, search_text, search_vis) = {
-                let wl = harness
-                    .manager
-                    .stage()
-                    .pane_widget_ref::<WatchListWidget>(&harness.primary_pane)
-                    .expect("wl");
-                (
-                    harness.rect_of(wl.filter_bar_node()),
-                    harness.rect_of(wl.venue_filter_btn_node()),
-                    wl.polarity_control_node(),
-                    harness.rect_of(wl.polarity_control_node()),
-                    harness.rect_of(wl.search_wrap_node()),
-                    wl.search_text_node(),
-                    wl.is_search_visible(),
-                )
-            };
-            assert!(search_vis, "search should be visible at 640px");
-            assert_eq!(
-                harness.window().a11y_role(seg_node),
-                Some(accesskit::Role::RadioGroup)
+    let pane_id = harness.primary_pane.clone();
+    let baseline_nodes = harness.dom_nodes().len();
+
+    for dpr in [1.0_f32, 1.5, 2.0] {
+        for width in [320.0_f32, 360.0, 640.0, 960.0] {
+            harness.headless.resize_window(
+                harness.win,
+                LogicalSize::new(px(width), px(520.0)),
+                ScaleFactor::new(dpr),
             );
-            assert!(
-                venue_r.origin.x.value() + venue_r.size.width.value() < seg_r.origin.x.value(),
-                "venue filter must be to the left of SegmentedControl: venue={venue_r:?} seg={seg_r:?}"
-            );
-            assert!(
-                seg_r.origin.x.value() + seg_r.size.width.value() < search_r.origin.x.value(),
-                "SegmentedControl must be to the left of search box: seg={seg_r:?} search={search_r:?}"
-            );
-            assert!(
-                (search_r.size.width.value() - SEARCH_BOX_WIDTH_PX).abs() <= 0.5,
-                "search box width must be fixed {SEARCH_BOX_WIDTH_PX}, got {:?}",
-                search_r.size.width
-            );
-            let bar_right = bar_r.origin.x.value() + bar_r.size.width.value();
-            let search_right = search_r.origin.x.value() + search_r.size.width.value();
-            assert!(
-                (bar_right - 6.0 - search_right).abs() <= 1.0,
-                "search box must align flush right in filter_bar: bar={bar_r:?} search={search_r:?}"
-            );
-            for (name, r) in [("venue", venue_r), ("seg", seg_r), ("search", search_r)] {
-                assert!(
-                    r.origin.y.value() >= bar_r.origin.y.value() - 0.5
-                        && r.origin.y.value() + r.size.height.value()
-                            <= bar_r.origin.y.value() + bar_r.size.height.value() + 0.5,
-                    "{name} clipped vertically at density={density:?} locale={locale:?}: r={r:?} bar={bar_r:?}"
-                );
-                assert!(
-                    (r.size.height.value() - seg_r.size.height.value()).abs() <= 1.0,
-                    "{name} height mismatch vs SegmentedControl at density={density:?}: r={r:?} seg={seg_r:?}"
-                );
+            for density in [Density::Compact, Density::Balanced, Density::Comfortable] {
+                harness.set_density(density);
+                for locale in [Locale::En, Locale::ZhCn] {
+                    harness.set_language(locale);
+                    harness.pump_frames(3, 16.6);
+                    assert_toolbar_polarity_only_right_aligned(&harness, &pane_id, locale);
+                    assert_no_visible_text_overlap(harness.window());
+                }
             }
-            let expected_ph = match locale {
-                Locale::En => "Filter by symbol",
-                Locale::ZhCn => "输入标的代码筛选",
-            };
-            assert_eq!(
-                harness
-                    .window()
-                    .editor(search_text)
-                    .expect("search editor")
-                    .placeholder
-                    .as_str(),
-                expected_ph
-            );
-            assert_no_visible_text_overlap(harness.window());
         }
     }
 
-    harness.set_density(ui::theme::Density::Balanced);
+    harness.headless.resize_window(
+        harness.win,
+        LogicalSize::new(px(640.0), px(520.0)),
+        ScaleFactor::ONE,
+    );
+    harness.set_density(Density::Balanced);
     harness.set_language(Locale::En);
     harness.pump_frames(3, 16.6);
+    assert_eq!(
+        harness.dom_nodes().len(),
+        baseline_nodes,
+        "cycling widths, densities, and locales must not leak toolbar nodes"
+    );
 
     let (up_btn, down_btn, all_btn) = {
         let wl = harness
             .manager
             .stage()
-            .pane_widget_ref::<WatchListWidget>(&harness.primary_pane)
+            .pane_widget_ref::<WatchListWidget>(&pane_id)
             .expect("wl");
+        assert_eq!(wl.polarity(), FilterPolarity::All);
+        assert!(wl.row_venue_icon_node(0).is_some());
         (
             wl.polarity_btn_node(FilterPolarity::UpOnly),
             wl.polarity_btn_node(FilterPolarity::DownOnly),
@@ -4853,9 +4962,12 @@ fn filter_bar_layout_order_segmented_control_and_search_overflow() {
         let wl = harness
             .manager
             .stage()
-            .pane_widget_ref::<WatchListWidget>(&harness.primary_pane)
+            .pane_widget_ref::<WatchListWidget>(&pane_id)
             .expect("wl");
+        assert_eq!(wl.polarity(), FilterPolarity::UpOnly);
         assert_eq!(wl.projected_keys(), vec![btc_key.clone(), hype_key.clone()]);
+        assert_eq!(wl.breadth().up, 2);
+        assert_eq!(wl.breadth().down, 1);
     }
     let theme = harness.host.current_theme(harness.headless.reactive());
     assert_eq!(
@@ -4866,163 +4978,184 @@ fn filter_bar_layout_order_segmented_control_and_search_overflow() {
             .background,
         theme.palette.control
     );
+    for node in harness.dom_nodes() {
+        if node.id == up_btn {
+            assert_eq!(node.a11y_toggled, Some(accesskit::Toggled::True));
+        } else if node.id == all_btn || node.id == down_btn {
+            assert_eq!(node.a11y_toggled, Some(accesskit::Toggled::False));
+        }
+    }
+
+    let tab1 = harness
+        .manager
+        .stage()
+        .pane_widget_ref::<WatchListWidget>(&pane_id)
+        .expect("wl")
+        .tab_node(1)
+        .expect("tab 1");
+    harness.click_node(tab1);
+    harness.pump_frames(2, 16.6);
+    {
+        let wl = harness
+            .manager
+            .stage()
+            .pane_widget_ref::<WatchListWidget>(&pane_id)
+            .expect("wl");
+        assert_eq!(wl.polarity(), FilterPolarity::UpOnly);
+        assert_eq!(wl.projected_keys(), vec![btc_key.clone(), hype_key.clone()]);
+    }
+
     harness.click_node(down_btn);
     harness.pump_frames(2, 16.6);
     {
         let wl = harness
             .manager
             .stage()
-            .pane_widget_ref::<WatchListWidget>(&harness.primary_pane)
+            .pane_widget_ref::<WatchListWidget>(&pane_id)
             .expect("wl");
-        assert_eq!(wl.projected_keys(), vec![eth_key.clone()]);
+        assert_eq!(wl.polarity(), FilterPolarity::DownOnly);
+        assert!(wl.projected_keys().is_empty());
+        assert_eq!(wl.breadth().up, 2);
+        assert_eq!(wl.breadth().down, 0);
     }
-    harness.click_node(all_btn);
-    harness.pump_frames(2, 16.6);
-
-    let search_node = harness
-        .manager
-        .stage()
-        .pane_widget_ref::<WatchListWidget>(&harness.primary_pane)
-        .expect("wl")
-        .search_text_node();
-    harness.click_node(search_node);
-    harness.type_text("hype");
-    harness.pump_frames(2, 16.6);
-    {
-        let wl = harness
-            .manager
-            .stage()
-            .pane_widget_ref::<WatchListWidget>(&harness.primary_pane)
-            .expect("wl");
-        assert_eq!(wl.projected_keys(), vec![hype_key.clone()]);
-    }
+    assert_contains_text(harness.window(), "No matching instruments");
 
     harness.set_language(Locale::ZhCn);
     harness.pump_frames(3, 16.6);
-    let zh_search_node = harness
-        .manager
-        .stage()
-        .pane_widget_ref::<WatchListWidget>(&harness.primary_pane)
-        .expect("wl")
-        .search_text_node();
-    assert_eq!(
-        harness.window().editor_text(zh_search_node).as_deref(),
-        Some("hype")
-    );
-    assert_eq!(
-        harness
-            .window()
-            .editor(zh_search_node)
-            .expect("zh search editor")
-            .placeholder
-            .as_str(),
-        "输入标的代码筛选"
-    );
-
-    harness.headless.resize_window(
-        harness.win,
-        LogicalSize::new(px(360.0), px(520.0)),
-        ScaleFactor::ONE,
-    );
-    harness.pump_frames(4, 16.6);
+    assert_toolbar_polarity_only_right_aligned(&harness, &pane_id, Locale::ZhCn);
+    assert_contains_text(harness.window(), "未找到匹配的标的");
     {
         let wl = harness
             .manager
             .stage()
-            .pane_widget_ref::<WatchListWidget>(&harness.primary_pane)
+            .pane_widget_ref::<WatchListWidget>(&pane_id)
             .expect("wl");
-        assert!(!wl.is_search_visible());
-        assert!(harness.rect_of(wl.search_wrap_node()).size.width.value() <= 0.1);
-        let bar_r = harness.rect_of(wl.filter_bar_node());
-        let left_r = harness.rect_of(wl.filter_left_node());
-        assert!(
-            left_r.origin.x.value() + left_r.size.width.value()
-                <= bar_r.origin.x.value() + bar_r.size.width.value() + 0.5,
-            "left filter controls overflowed narrow bar: left={left_r:?} bar={bar_r:?}"
-        );
-        assert_eq!(wl.projected_keys(), vec![hype_key.clone()]);
-        assert_ne!(harness.window().focused_node(), Some(wl.search_text_node()));
-    }
-
-    let table_slot = harness
-        .manager
-        .stage()
-        .pane_widget_ref::<WatchListWidget>(&harness.primary_pane)
-        .expect("wl")
-        .table_slot_node();
-    harness.click_node(table_slot);
-    harness.key_tap(KeyCode::Slash, Modifiers::empty());
-    harness.pump_frames(2, 16.6);
-    {
-        let wl = harness
-            .manager
-            .stage()
-            .pane_widget_ref::<WatchListWidget>(&harness.primary_pane)
-            .expect("wl");
-        assert_ne!(harness.window().focused_node(), Some(wl.search_text_node()));
-    }
-
-    harness.headless.resize_window(
-        harness.win,
-        LogicalSize::new(px(520.0), px(520.0)),
-        ScaleFactor::ONE,
-    );
-    harness.pump_frames(4, 16.6);
-    {
-        let wl = harness
-            .manager
-            .stage()
-            .pane_widget_ref::<WatchListWidget>(&harness.primary_pane)
-            .expect("wl");
-        assert!(wl.is_search_visible());
-        assert!(
-            (harness.rect_of(wl.search_wrap_node()).size.width.value() - SEARCH_BOX_WIDTH_PX).abs()
-                <= 0.5
-        );
+        assert_eq!(wl.polarity(), FilterPolarity::DownOnly);
+        let zh_down_btn = wl.polarity_btn_node(FilterPolarity::DownOnly);
+        let zh_theme = harness.host.current_theme(harness.headless.reactive());
         assert_eq!(
             harness
                 .window()
-                .editor_text(wl.search_text_node())
-                .as_deref(),
-            Some("hype")
+                .visual_style(zh_down_btn)
+                .expect("zh down seg visual")
+                .background,
+            zh_theme.palette.control
         );
-        assert_eq!(wl.projected_keys(), vec![hype_key.clone()]);
     }
 
-    harness.headless.resize_window(
-        harness.win,
-        LogicalSize::new(px(360.0), px(520.0)),
-        ScaleFactor::ONE,
-    );
-    harness.pump_frames(4, 16.6);
-    harness.click_node(table_slot);
-    harness.key_tap(KeyCode::Escape, Modifiers::empty());
+    let new_btn = harness
+        .manager
+        .stage()
+        .pane_widget_ref::<WatchListWidget>(&pane_id)
+        .expect("wl")
+        .new_list_btn_node();
+    harness.click_node(new_btn);
     harness.pump_frames(2, 16.6);
     {
         let wl = harness
             .manager
             .stage()
-            .pane_widget_ref::<WatchListWidget>(&harness.primary_pane)
+            .pane_widget_ref::<WatchListWidget>(&pane_id)
             .expect("wl");
-        assert_eq!(wl.projected_keys(), vec![hype_key.clone()]);
+        assert_eq!(wl.list_count(), 3);
+        assert_eq!(wl.polarity(), FilterPolarity::DownOnly);
     }
 
-    harness.headless.resize_window(
-        harness.win,
-        LogicalSize::new(px(520.0), px(520.0)),
-        ScaleFactor::ONE,
+    let tab2 = harness
+        .manager
+        .stage()
+        .pane_widget_ref::<WatchListWidget>(&pane_id)
+        .expect("wl")
+        .tab_node(2)
+        .expect("tab 2");
+    let tab2_rect = harness.rect_of(tab2);
+    right_click(
+        &mut harness,
+        tab2_rect.origin.x.value() + tab2_rect.size.width.value() * 0.5,
+        tab2_rect.origin.y.value() + tab2_rect.size.height.value() * 0.5,
     );
-    harness.pump_frames(4, 16.6);
-    harness.click_a11y(accesskit::Role::Button, "清空筛选");
+    harness.click_a11y(accesskit::Role::MenuItem, "删除列表");
     harness.pump_frames(2, 16.6);
     {
         let wl = harness
             .manager
             .stage()
-            .pane_widget_ref::<WatchListWidget>(&harness.primary_pane)
+            .pane_widget_ref::<WatchListWidget>(&pane_id)
             .expect("wl");
+        assert_eq!(wl.list_count(), 2);
+        assert_eq!(wl.polarity(), FilterPolarity::DownOnly);
+    }
+
+    let tab0 = harness
+        .manager
+        .stage()
+        .pane_widget_ref::<WatchListWidget>(&pane_id)
+        .expect("wl")
+        .tab_node(0)
+        .expect("tab 0");
+    harness.click_node(tab0);
+    harness.pump_frames(2, 16.6);
+    {
+        let wl = harness
+            .manager
+            .stage()
+            .pane_widget_ref::<WatchListWidget>(&pane_id)
+            .expect("wl");
+        assert_eq!(wl.polarity(), FilterPolarity::DownOnly);
+        assert_eq!(wl.projected_keys(), vec![eth_key.clone()]);
+    }
+
+    let saved = decode_saved_watch_list_config(&harness);
+    let saved_val = serde_json::to_value(&saved).expect("serialize saved config");
+    let saved_obj = saved_val.as_object().expect("config object");
+    assert_eq!(saved_obj.len(), 2);
+    assert!(saved_obj.contains_key("lists"));
+    assert!(saved_obj.contains_key("active_list_id"));
+    let saved_json = saved_val.to_string();
+    assert!(!saved_json.contains("polarity"));
+    assert!(!saved_json.contains("venue_filter"));
+    assert!(!saved_json.contains("search"));
+
+    let zh_all_btn = harness
+        .manager
+        .stage()
+        .pane_widget_ref::<WatchListWidget>(&pane_id)
+        .expect("wl")
+        .polarity_btn_node(FilterPolarity::All);
+    harness.click_node(zh_all_btn);
+    harness.pump_frames(2, 16.6);
+    {
+        let wl = harness
+            .manager
+            .stage()
+            .pane_widget_ref::<WatchListWidget>(&pane_id)
+            .expect("wl");
+        assert_eq!(wl.polarity(), FilterPolarity::All);
         assert_eq!(wl.projected_keys(), vec![btc_key, eth_key, hype_key]);
     }
+
+    let row0_rect = {
+        let wl = harness
+            .manager
+            .stage()
+            .pane_widget_ref::<WatchListWidget>(&pane_id)
+            .expect("wl");
+        harness.rect_of(wl.row_node(0).expect("row 0"))
+    };
+    harness.hover(
+        row0_rect.origin.x.value() + 80.0,
+        row0_rect.origin.y.value() + row0_rect.size.height.value() * 0.5,
+    );
+    harness.pump_frames(2, 16.6);
+    assert!(
+        harness
+            .manager
+            .stage()
+            .pane_widget_ref::<WatchListWidget>(&pane_id)
+            .expect("wl")
+            .hover_card_visible()
+    );
+    assert_contains_text(harness.window(), "Spot");
 }
 
 #[test]
@@ -5695,19 +5828,18 @@ fn no_custom_keyboard_shortcuts_anywhere_in_watch_list() {
     });
     harness.pump_until_idle(60);
 
-    let (table_slot, search_node, row0_rect) = {
+    let (table_slot, row0_rect) = {
         let wl = harness
             .manager
             .stage()
             .pane_widget_ref::<WatchListWidget>(&harness.primary_pane)
             .expect("wl");
-        assert!(wl.is_search_visible());
         (
             wl.table_slot_node(),
-            wl.search_text_node(),
             harness.rect_of(wl.row_node(0).expect("row 0")),
         )
     };
+    assert_no_legacy_filter_controls(&harness);
 
     harness.click(
         row0_rect.origin.x.value() + 100.0,
@@ -5715,6 +5847,7 @@ fn no_custom_keyboard_shortcuts_anywhere_in_watch_list() {
     );
     harness.pump_frames(2, 16.6);
     assert_ne!(harness.window().focused_node(), Some(table_slot));
+    assert!(harness.window().focused_node().is_none());
 
     for (code, mods) in [
         (KeyCode::KeyF, Modifiers::CTRL),
@@ -5728,73 +5861,16 @@ fn no_custom_keyboard_shortcuts_anywhere_in_watch_list() {
         harness.key_tap(code, mods);
         harness.pump_frames(2, 16.6);
     }
-    assert_ne!(harness.window().focused_node(), Some(search_node));
+    assert!(harness.window().focused_node().is_none());
     {
         let wl = harness
             .manager
             .stage()
             .pane_widget_ref::<WatchListWidget>(&harness.primary_pane)
             .expect("wl");
-        assert_eq!(wl.projected_keys(), vec![btc_key.clone(), eth_key.clone()]);
+        assert_eq!(wl.polarity(), FilterPolarity::All);
+        assert_eq!(wl.projected_keys(), vec![btc_key, eth_key]);
     }
-
-    harness.click_node(search_node);
-    harness.type_text("btc");
-    harness.pump_frames(2, 16.6);
-    assert_eq!(
-        harness
-            .manager
-            .stage()
-            .pane_widget_ref::<WatchListWidget>(&harness.primary_pane)
-            .expect("wl")
-            .projected_keys(),
-        vec![btc_key.clone()]
-    );
-    harness.key_tap(KeyCode::Escape, Modifiers::empty());
-    harness.pump_frames(2, 16.6);
-    assert_eq!(
-        harness.window().editor_text(search_node).as_deref(),
-        Some("btc")
-    );
-    assert_eq!(
-        harness
-            .manager
-            .stage()
-            .pane_widget_ref::<WatchListWidget>(&harness.primary_pane)
-            .expect("wl")
-            .projected_keys(),
-        vec![btc_key.clone()]
-    );
-
-    harness.click(
-        row0_rect.origin.x.value() + 100.0,
-        row0_rect.origin.y.value() + row0_rect.size.height.value() * 0.5,
-    );
-    harness.pump_frames(2, 16.6);
-    assert_ne!(harness.window().focused_node(), Some(search_node));
-    harness.key_tap(KeyCode::Escape, Modifiers::empty());
-    harness.pump_frames(2, 16.6);
-    assert_eq!(
-        harness
-            .manager
-            .stage()
-            .pane_widget_ref::<WatchListWidget>(&harness.primary_pane)
-            .expect("wl")
-            .projected_keys(),
-        vec![btc_key.clone()]
-    );
-
-    harness.click_a11y(accesskit::Role::Button, "Clear filter");
-    harness.pump_frames(2, 16.6);
-    assert_eq!(
-        harness
-            .manager
-            .stage()
-            .pane_widget_ref::<WatchListWidget>(&harness.primary_pane)
-            .expect("wl")
-            .projected_keys(),
-        vec![btc_key, eth_key]
-    );
 
     right_click(
         &mut harness,

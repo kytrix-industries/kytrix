@@ -1233,7 +1233,6 @@ widget:
     change_24h: 24h Change
     change_percent: 'Change %'
     change_percent_24h: '24h Change %'
-    clear_filter: Clear filter
     col:
       change: Chg
       change_24h: 24h Chg
@@ -1257,7 +1256,6 @@ widget:
     filter_all: All
     filter_down: Down
     filter_up: Up
-    filter_venue_all: All venues
     high: High
     index_price: Index Price
     list_name_placeholder: List name…
@@ -1278,7 +1276,6 @@ widget:
     remove_from_list: Remove from list
     rename_list: Rename list
     retry_all_failed: 'Retry (%{count})'
-    search_placeholder: Filter by symbol
     sort:
       asc: Asc
       click_to_sort: Click to sort
@@ -1295,6 +1292,7 @@ widget:
     status_unloaded: Unloaded
     table: Followed instruments with their 24-hour statistics
     ticker_unavailable: Ticker unavailable
+    toolbar: Toolbar
     traded_notional: Notional
     traded_notional_24h: 24h Traded Notional
     traded_quantity: Volume

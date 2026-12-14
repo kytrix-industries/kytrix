@@ -5,7 +5,7 @@ use data_core::{Decimal, StreamState};
 use i18n::t;
 use market_model::{
     CapabilityId, CatalogSnapshot, InstrumentKind, InstrumentSelection, ListingKey, MarketError,
-    Ticker, VenueId,
+    Ticker,
 };
 use smol_str::{SmolStr, format_smolstr};
 use thiserror::Error;
@@ -228,7 +228,6 @@ pub struct UniverseEntry {
     pub route_label: SmolStr,
     pub unloaded_notice: SmolStr,
     pub instrument_label: SmolStr,
-    pub search_blob: SmolStr,
     pub kind: Option<InstrumentKind>,
     pub table_kind: MarketTableKind,
     pub venue_icon: IconName,
@@ -269,7 +268,6 @@ impl UniverseEntry {
         let metrics = warm_ticker
             .as_ref()
             .map(|t| format_ticker_metrics_with_decimals(t, 2));
-        let search_blob = build_search_blob(&instrument_label, &key.symbol, "", "", &route_label);
         Self {
             id,
             key,
@@ -277,7 +275,6 @@ impl UniverseEntry {
             route_label,
             unloaded_notice,
             instrument_label,
-            search_blob,
             kind: None,
             table_kind,
             venue_icon,
@@ -302,26 +299,12 @@ impl UniverseEntry {
         let Some(snapshot) = snapshot else {
             self.route_loaded = false;
             self.health = StreamHealth::Unloaded;
-            self.search_blob = build_search_blob(
-                &self.instrument_label,
-                &self.key.symbol,
-                "",
-                &self.quote_code,
-                &self.route_label,
-            );
             return;
         };
         let loaded = snapshot.is_route_loaded(&self.key.route);
         self.route_loaded = loaded;
         if !loaded {
             self.health = StreamHealth::Unloaded;
-            self.search_blob = build_search_blob(
-                &self.instrument_label,
-                &self.key.symbol,
-                "",
-                &self.quote_code,
-                &self.route_label,
-            );
             return;
         }
         if matches!(self.health, StreamHealth::Unloaded) {
@@ -338,23 +321,9 @@ impl UniverseEntry {
             self.tick_decimals = tick_decimals_from_opt(self.price_tick);
             self.quote_code = info.quote.clone();
             self.quantity_unit_label = format_quantity_unit(info, &host.language);
-            self.search_blob = build_search_blob(
-                &self.instrument_label,
-                &info.display_name,
-                &info.base,
-                &info.quote,
-                &self.route_label,
-            );
         } else {
             self.instrument_label =
                 host.format_instrument(&InstrumentSelection::new(self.key.clone()));
-            self.search_blob = build_search_blob(
-                &self.instrument_label,
-                &self.key.symbol,
-                "",
-                &self.quote_code,
-                &self.route_label,
-            );
         }
         self.recompute_metrics();
     }
@@ -399,28 +368,6 @@ impl UniverseEntry {
         self.recompute_metrics();
         Some(tick_direction)
     }
-}
-
-fn build_search_blob(
-    unified: &str,
-    secondary: &str,
-    base: &str,
-    quote: &str,
-    route: &str,
-) -> SmolStr {
-    let mut s = String::with_capacity(
-        unified.len() + secondary.len() + base.len() + quote.len() + route.len() + 4,
-    );
-    s.push_str(&unified.to_lowercase());
-    s.push(' ');
-    s.push_str(&secondary.to_lowercase());
-    s.push(' ');
-    s.push_str(&base.to_lowercase());
-    s.push(' ');
-    s.push_str(&quote.to_lowercase());
-    s.push(' ');
-    s.push_str(&route.to_lowercase());
-    SmolStr::from(s)
 }
 
 #[derive(Clone, Debug)]
@@ -476,15 +423,11 @@ pub struct WatchListEngine {
     lists: Vec<WatchListTabState>,
     active_list: usize,
     next_list_seq: u32,
-    search_raw: SmolStr,
-    search_lower: SmolStr,
     polarity: FilterPolarity,
-    venue_filter: Option<VenueId>,
     projected: Vec<UniverseId>,
     pinned_projected_len: usize,
     breadth: BreadthStats,
     active_window: ActiveMarketWindow,
-    available_venues: Vec<VenueId>,
     last_sort_s: f64,
     sort_pending: bool,
     projection_rebuilds: u64,
@@ -504,15 +447,11 @@ impl WatchListEngine {
             lists: Vec::with_capacity(config.lists.len().max(1)),
             active_list: 0,
             next_list_seq: 1,
-            search_raw: SmolStr::new_static(""),
-            search_lower: SmolStr::new_static(""),
             polarity: FilterPolarity::All,
-            venue_filter: None,
             projected: Vec::with_capacity(MAX_WATCH_LIST_ENTRIES),
             pinned_projected_len: 0,
             breadth: BreadthStats::default(),
             active_window: ActiveMarketWindow::AllContinuous,
-            available_venues: Vec::new(),
             last_sort_s: -10.0,
             sort_pending: false,
             projection_rebuilds: 0,
@@ -578,7 +517,7 @@ impl WatchListEngine {
             engine.active_list = idx;
         }
 
-        engine.rebuild_projection(0.0);
+        engine.rebuild_projection_and_stats(0.0);
         engine
     }
 
@@ -678,20 +617,8 @@ impl WatchListEngine {
         self.active_window
     }
 
-    pub fn available_venues(&self) -> &[VenueId] {
-        &self.available_venues
-    }
-
-    pub fn search_query(&self) -> &str {
-        self.search_raw.as_str()
-    }
-
     pub const fn polarity(&self) -> FilterPolarity {
         self.polarity
-    }
-
-    pub const fn venue_filter(&self) -> Option<VenueId> {
-        self.venue_filter
     }
 
     pub const fn sort_pending(&self) -> bool {
@@ -702,10 +629,8 @@ impl WatchListEngine {
         self.projection_rebuilds
     }
 
-    pub fn has_active_filter(&self) -> bool {
-        !self.search_lower.is_empty()
-            || !matches!(self.polarity, FilterPolarity::All)
-            || self.venue_filter.is_some()
+    pub const fn has_active_filter(&self) -> bool {
+        !matches!(self.polarity, FilterPolarity::All)
     }
 
     pub fn can_drag_reorder(&self) -> bool {
@@ -745,7 +670,7 @@ impl WatchListEngine {
                 slot.resolve_metadata(None, host);
                 out.changed = true;
             }
-            self.rebuild_projection(now_s);
+            self.rebuild_projection_and_stats(now_s);
             return out;
         };
 
@@ -804,7 +729,7 @@ impl WatchListEngine {
             }
         }
 
-        self.rebuild_projection(now_s);
+        self.rebuild_projection_and_stats(now_s);
         out
     }
 
@@ -829,7 +754,7 @@ impl WatchListEngine {
                 slot.ref_count = slot.ref_count.saturating_add(1);
             }
             self.lists[self.active_list].entries.push(existing_id);
-            self.rebuild_projection(now_s);
+            self.rebuild_projection_and_stats(now_s);
             return Ok((existing_id, None));
         }
 
@@ -856,7 +781,7 @@ impl WatchListEngine {
             }
         }
         self.lists[self.active_list].entries.push(id);
-        self.rebuild_projection(now_s);
+        self.rebuild_projection_and_stats(now_s);
         Ok((id, start))
     }
 
@@ -866,7 +791,7 @@ impl WatchListEngine {
         list.entries.remove(pos);
         list.pinned.remove(&id);
         let stopped = self.release_entry_ref(id);
-        self.rebuild_projection(now_s);
+        self.rebuild_projection_and_stats(now_s);
         stopped
     }
 
@@ -891,7 +816,7 @@ impl WatchListEngine {
         } else {
             None
         };
-        self.rebuild_projection(now_s);
+        self.rebuild_projection_and_stats(now_s);
         stopped
     }
 
@@ -924,7 +849,7 @@ impl WatchListEngine {
         }
         self.lists[target_list_idx].entries.push(id);
         if target_list_idx == self.active_list {
-            self.rebuild_projection(now_s);
+            self.rebuild_projection_and_stats(now_s);
         }
         Ok(())
     }
@@ -953,7 +878,7 @@ impl WatchListEngine {
                 self.lists[target_list_idx].pinned.insert(id);
             }
         }
-        self.rebuild_projection(now_s);
+        self.rebuild_projection_and_stats(now_s);
         Ok(())
     }
 
@@ -1023,8 +948,7 @@ impl WatchListEngine {
             sort: None,
         });
         self.active_list = self.lists.len() - 1;
-        self.venue_filter = None;
-        self.rebuild_projection(now_s);
+        self.rebuild_projection_and_stats(now_s);
         Ok(self.active_list)
     }
 
@@ -1056,8 +980,7 @@ impl WatchListEngine {
         } else if self.active_list > list_idx {
             self.active_list -= 1;
         }
-        self.venue_filter = None;
-        self.rebuild_projection(now_s);
+        self.rebuild_projection_and_stats(now_s);
         Some(stopped)
     }
 
@@ -1066,17 +989,7 @@ impl WatchListEngine {
             return false;
         }
         self.active_list = list_idx;
-        if let Some(vf) = self.venue_filter {
-            let present = self.lists[self.active_list]
-                .entries
-                .iter()
-                .filter_map(|&id| self.entry(id))
-                .any(|e| e.key.route.venue == vf);
-            if !present {
-                self.venue_filter = None;
-            }
-        }
-        self.rebuild_projection(now_s);
+        self.rebuild_projection_and_stats(now_s);
         true
     }
 
@@ -1091,30 +1004,11 @@ impl WatchListEngine {
         self.rebuild_projection(now_s);
     }
 
-    pub fn set_search(&mut self, query: SmolStr, now_s: f64) -> bool {
-        if self.search_raw == query {
-            return false;
-        }
-        self.search_raw = query;
-        self.search_lower = SmolStr::from(self.search_raw.trim().to_lowercase());
-        self.rebuild_projection(now_s);
-        true
-    }
-
     pub fn set_polarity(&mut self, polarity: FilterPolarity, now_s: f64) -> bool {
         if self.polarity == polarity {
             return false;
         }
         self.polarity = polarity;
-        self.rebuild_projection(now_s);
-        true
-    }
-
-    pub fn set_venue_filter(&mut self, venue: Option<VenueId>, now_s: f64) -> bool {
-        if self.venue_filter == venue {
-            return false;
-        }
-        self.venue_filter = venue;
         self.rebuild_projection(now_s);
         true
     }
@@ -1269,6 +1163,11 @@ impl WatchListEngine {
         true
     }
 
+    fn rebuild_projection_and_stats(&mut self, now_s: f64) {
+        self.recompute_breadth_and_window();
+        self.rebuild_projection(now_s);
+    }
+
     pub fn rebuild_projection(&mut self, now_s: f64) {
         self.projected.clear();
         self.sort_pending = false;
@@ -1276,28 +1175,48 @@ impl WatchListEngine {
         self.projection_rebuilds = self.projection_rebuilds.wrapping_add(1);
 
         let list = &self.lists[self.active_list];
-        let query = self.search_lower.as_str();
         let polarity = self.polarity;
-        let venue_filter = self.venue_filter;
-
-        let mut pinned_count = 0usize;
-        for &id in &list.entries {
-            if !list.pinned.contains(&id) {
-                continue;
+        let pinned_count = if matches!(polarity, FilterPolarity::All) {
+            if list.pinned.is_empty() {
+                self.projected.extend_from_slice(&list.entries);
+                0
+            } else {
+                let mut pinned = 0usize;
+                for &id in &list.entries {
+                    if list.pinned.contains(&id) {
+                        self.projected.push(id);
+                        pinned += 1;
+                    }
+                }
+                for &id in &list.entries {
+                    if !list.pinned.contains(&id) {
+                        self.projected.push(id);
+                    }
+                }
+                pinned
             }
-            if self.matches_filters(id, query, polarity, venue_filter) {
-                self.projected.push(id);
-                pinned_count += 1;
+        } else if list.pinned.is_empty() {
+            for &id in &list.entries {
+                if self.matches_polarity(id, polarity) {
+                    self.projected.push(id);
+                }
             }
-        }
-        for &id in &list.entries {
-            if list.pinned.contains(&id) {
-                continue;
+            0
+        } else {
+            let mut pinned = 0usize;
+            for &id in &list.entries {
+                if list.pinned.contains(&id) && self.matches_polarity(id, polarity) {
+                    self.projected.push(id);
+                    pinned += 1;
+                }
             }
-            if self.matches_filters(id, query, polarity, venue_filter) {
-                self.projected.push(id);
+            for &id in &list.entries {
+                if !list.pinned.contains(&id) && self.matches_polarity(id, polarity) {
+                    self.projected.push(id);
+                }
             }
-        }
+            pinned
+        };
         self.pinned_projected_len = pinned_count;
 
         if let Some(sort) = list.sort {
@@ -1306,50 +1225,20 @@ impl WatchListEngine {
             self.projected[..pinned_count].sort_by(cmp);
             self.projected[pinned_count..].sort_by(cmp);
         }
-
-        self.recompute_breadth_and_window();
     }
 
-    fn matches_filters(
-        &self,
-        id: UniverseId,
-        query_lower: &str,
-        polarity: FilterPolarity,
-        venue_filter: Option<VenueId>,
-    ) -> bool {
+    fn matches_polarity(&self, id: UniverseId, polarity: FilterPolarity) -> bool {
         let Some(entry) = self.entry(id) else {
             return false;
         };
-        if let Some(want_venue) = venue_filter
-            && entry.key.route.venue != want_venue
-        {
+        let Some(metrics) = entry.metrics.as_ref() else {
             return false;
-        }
+        };
         match polarity {
-            FilterPolarity::All => {}
-            FilterPolarity::UpOnly => {
-                if !entry
-                    .metrics
-                    .as_ref()
-                    .is_some_and(|m| matches!(m.direction, PriceDirection::Up))
-                {
-                    return false;
-                }
-            }
-            FilterPolarity::DownOnly => {
-                if !entry
-                    .metrics
-                    .as_ref()
-                    .is_some_and(|m| matches!(m.direction, PriceDirection::Down))
-                {
-                    return false;
-                }
-            }
+            FilterPolarity::All => true,
+            FilterPolarity::UpOnly => matches!(metrics.direction, PriceDirection::Up),
+            FilterPolarity::DownOnly => matches!(metrics.direction, PriceDirection::Down),
         }
-        if !query_lower.is_empty() && !entry.search_blob.contains(query_lower) {
-            return false;
-        }
-        true
     }
 
     fn recompute_breadth_and_window(&mut self) {
@@ -1360,13 +1249,11 @@ impl WatchListEngine {
         let mut failed = 0usize;
         let mut saw_cont = false;
         let mut saw_us = false;
-        let mut venues_mask = 0u8;
 
         for &id in &list.entries {
             let Some(entry) = self.entry(id) else {
                 continue;
             };
-            venues_mask |= 1u8 << (entry.key.route.venue as u8);
             match entry.table_kind {
                 MarketTableKind::Continuous => saw_cont = true,
                 MarketTableKind::UsSession => saw_us = true,
@@ -1396,12 +1283,6 @@ impl WatchListEngine {
             (false, true) => ActiveMarketWindow::AllUsSession,
             _ => ActiveMarketWindow::AllContinuous,
         };
-        self.available_venues.clear();
-        for v in VenueId::ALL {
-            if (venues_mask & (1u8 << (v as u8))) != 0 {
-                self.available_venues.push(v);
-            }
-        }
     }
 
     pub fn export_config(&self) -> WatchListConfig {

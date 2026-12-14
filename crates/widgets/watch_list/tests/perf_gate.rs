@@ -427,6 +427,25 @@ fn perf_gate_suite() {
             median_us: sort_us,
             max_us_redline: 30.0,
         });
+
+        engine.set_sort(None, 2.0);
+        let _ = engine.set_polarity(FilterPolarity::All, 2.0);
+        let mut pol_step = 0usize;
+        let polarity_us = measure_median_us(10, 101, || {
+            pol_step = (pol_step + 1) % 3;
+            let next = match pol_step {
+                1 => FilterPolarity::UpOnly,
+                2 => FilterPolarity::DownOnly,
+                _ => FilterPolarity::All,
+            };
+            let _ = engine.set_polarity(next, black_box(3.0));
+            black_box(engine.projected().len());
+        });
+        metrics.push(Metric {
+            name: "watch_list_engine_100_polarity_filter_us",
+            median_us: polarity_us,
+            max_us_redline: 5.0,
+        });
     }
 
     let cfg = WatchListConfig {
@@ -1211,20 +1230,23 @@ fn perf_gate_suite() {
     });
 
     let nodes_before_keys = harness.dom_nodes().len();
-    let count_before_keys = harness
-        .manager
-        .stage()
-        .pane_widget_ref::<WatchListWidget>(&pane_id)
-        .expect("wl")
-        .projected_keys()
-        .len();
-    let search_node = harness
-        .manager
-        .stage()
-        .pane_widget_ref::<WatchListWidget>(&pane_id)
-        .expect("wl")
-        .search_text_node();
+    let (count_before_keys, polarity_before_keys) = {
+        let wl = harness
+            .manager
+            .stage()
+            .pane_widget_ref::<WatchListWidget>(&pane_id)
+            .expect("wl");
+        (wl.projected_keys().len(), wl.polarity())
+    };
     let mut shortcut_violations = 0u64;
+    for node in harness.dom_nodes() {
+        if matches!(
+            node.a11y_role,
+            Some(accesskit::Role::ComboBox | accesskit::Role::TextInput)
+        ) {
+            shortcut_violations += 1;
+        }
+    }
     for (code, mods) in [
         (KeyCode::ArrowDown, Modifiers::empty()),
         (KeyCode::ArrowUp, Modifiers::empty()),
@@ -1239,20 +1261,19 @@ fn perf_gate_suite() {
         if out.did_layout || out.did_paint || harness.dom_nodes().len() != nodes_before_keys {
             shortcut_violations += 1;
         }
-        if harness.window().focused_node() == Some(search_node) {
+        if harness.window().focused_node().is_some() {
             shortcut_violations += 1;
         }
     }
-    if harness
-        .manager
-        .stage()
-        .pane_widget_ref::<WatchListWidget>(&pane_id)
-        .expect("wl")
-        .projected_keys()
-        .len()
-        != count_before_keys
     {
-        shortcut_violations += 1;
+        let wl = harness
+            .manager
+            .stage()
+            .pane_widget_ref::<WatchListWidget>(&pane_id)
+            .expect("wl");
+        if wl.projected_keys().len() != count_before_keys || wl.polarity() != polarity_before_keys {
+            shortcut_violations += 1;
+        }
     }
     invariants.push(Invariant {
         name: "watch_list_no_custom_keyboard_shortcuts",
@@ -1310,6 +1331,224 @@ fn perf_gate_suite() {
         actual: rename_violations,
         limit: 0,
         passed: rename_violations == 0,
+    });
+
+    harness.hover(4.0, 4.0);
+    harness.pump_until_idle(60);
+    let (all_rect, up_rect, down_rect) = {
+        let wl = harness
+            .manager
+            .stage()
+            .pane_widget_ref::<WatchListWidget>(&pane_id)
+            .expect("wl");
+        (
+            harness.rect_of(wl.polarity_btn_node(FilterPolarity::All)),
+            harness.rect_of(wl.polarity_btn_node(FilterPolarity::UpOnly)),
+            harness.rect_of(wl.polarity_btn_node(FilterPolarity::DownOnly)),
+        )
+    };
+    let pol_rects = [all_rect, up_rect, down_rect];
+    let nodes_before_pol = harness.dom_nodes().len();
+    let mut pol_churn = 0u64;
+    let mut pol_layouts = 0u64;
+    let mut pol_idx = 0usize;
+    let polarity_switch_us = measure_median_us(3, 18, || {
+        pol_idx = (pol_idx + 1) % 3;
+        let r = pol_rects[pol_idx];
+        let pt = LogicalPoint::new(
+            px(r.origin.x.value() + r.size.width.value() * 0.5),
+            px(r.origin.y.value() + r.size.height.value() * 0.5),
+        );
+        harness.headless.inject_input(
+            harness.win,
+            InputKind::PointerDown {
+                position: pt,
+                button: PointerButton::Primary,
+                modifiers: Modifiers::empty(),
+            },
+        );
+        harness.headless.inject_input(
+            harness.win,
+            InputKind::PointerUp {
+                position: pt,
+                button: PointerButton::Primary,
+                modifiers: Modifiers::empty(),
+            },
+        );
+        let out = harness.pump_frame(16.6);
+        if out.did_layout {
+            pol_layouts += 1;
+        }
+        pol_churn = pol_churn.max(harness.dom_nodes().len().abs_diff(nodes_before_pol) as u64);
+    });
+    invariants.push(Invariant {
+        name: "watch_list_polarity_switch_zero_node_churn",
+        actual: pol_churn,
+        limit: 0,
+        passed: pol_churn == 0,
+    });
+    invariants.push(Invariant {
+        name: "watch_list_polarity_switch_zero_layout",
+        actual: pol_layouts,
+        limit: 0,
+        passed: pol_layouts == 0,
+    });
+    metrics.push(Metric {
+        name: "watch_list_polarity_switch_frame_us",
+        median_us: polarity_switch_us,
+        max_us_redline: 2_500.0,
+    });
+
+    let noop_pt = LogicalPoint::new(
+        px(all_rect.origin.x.value() + all_rect.size.width.value() * 0.5),
+        px(all_rect.origin.y.value() + all_rect.size.height.value() * 0.5),
+    );
+    harness.click(noop_pt.x.value(), noop_pt.y.value());
+    harness.pump_until_idle(60);
+    let nodes_before_noop = harness.dom_nodes().len();
+    let rebuilds_before_noop = harness.headless.batch_rebuilds(harness.win);
+    let proj_before_noop = harness
+        .manager
+        .stage()
+        .pane_widget_ref::<WatchListWidget>(&pane_id)
+        .expect("wl")
+        .projection_rebuilds();
+    let mut noop_violations = 0u64;
+    for _ in 0..5 {
+        harness.headless.inject_input(
+            harness.win,
+            InputKind::PointerDown {
+                position: noop_pt,
+                button: PointerButton::Primary,
+                modifiers: Modifiers::empty(),
+            },
+        );
+        harness.headless.inject_input(
+            harness.win,
+            InputKind::PointerUp {
+                position: noop_pt,
+                button: PointerButton::Primary,
+                modifiers: Modifiers::empty(),
+            },
+        );
+        let out = harness.pump_frame(16.6);
+        if out.did_layout || out.did_paint {
+            noop_violations += 1;
+        }
+        if harness.dom_nodes().len() != nodes_before_noop {
+            noop_violations += 1;
+        }
+    }
+    let proj_after_noop = harness
+        .manager
+        .stage()
+        .pane_widget_ref::<WatchListWidget>(&pane_id)
+        .expect("wl")
+        .projection_rebuilds();
+    noop_violations += proj_after_noop.saturating_sub(proj_before_noop);
+    noop_violations += harness
+        .headless
+        .batch_rebuilds(harness.win)
+        .saturating_sub(rebuilds_before_noop);
+    invariants.push(Invariant {
+        name: "watch_list_polarity_noop_click_zero_reproject_and_paint",
+        actual: noop_violations,
+        limit: 0,
+        passed: noop_violations == 0,
+    });
+
+    harness.hover(4.0, 4.0);
+    harness.pump_until_idle(60);
+    let nodes_before_toolbar_matrix = harness.dom_nodes().len();
+    let mut toolbar_violations = 0u64;
+    for width in [320.0_f32, 640.0, 960.0] {
+        harness.headless.resize_window(
+            harness.win,
+            LogicalSize::new(px(width), px(720.0)),
+            ScaleFactor::ONE,
+        );
+        for density in [Density::Compact, Density::Balanced, Density::Comfortable] {
+            harness.set_density(density);
+            for locale in [Locale::En, Locale::ZhCn] {
+                harness.set_language(locale);
+                harness.pump_frames(3, 16.6);
+                let (bar_node, seg_node, bar_r, seg_r) = {
+                    let wl = harness
+                        .manager
+                        .stage()
+                        .pane_widget_ref::<WatchListWidget>(&pane_id)
+                        .expect("wl");
+                    let bar_node = wl.toolbar_node();
+                    let seg_node = wl.polarity_control_node();
+                    (
+                        bar_node,
+                        seg_node,
+                        harness.rect_of(bar_node),
+                        harness.rect_of(seg_node),
+                    )
+                };
+                let expected_toolbar_label = match locale {
+                    Locale::En => "Toolbar",
+                    Locale::ZhCn => "工具栏",
+                };
+                if harness.window().a11y_role(bar_node) != Some(accesskit::Role::Toolbar)
+                    || harness.window().a11y_label(bar_node) != Some(expected_toolbar_label)
+                {
+                    toolbar_violations += 1;
+                }
+                if harness.window().children(bar_node) != vec![seg_node] {
+                    toolbar_violations += 1;
+                }
+                if harness.window().a11y_role(seg_node) != Some(accesskit::Role::RadioGroup)
+                    || harness.window().children(seg_node).len() != 3
+                {
+                    toolbar_violations += 1;
+                }
+                for node in harness.dom_nodes() {
+                    if matches!(
+                        node.a11y_role,
+                        Some(accesskit::Role::ComboBox | accesskit::Role::TextInput)
+                    ) {
+                        toolbar_violations += 1;
+                    }
+                }
+                let bar_right = bar_r.origin.x.value() + bar_r.size.width.value();
+                let seg_right = seg_r.origin.x.value() + seg_r.size.width.value();
+                if (bar_right - 6.0 - seg_right).abs() > 1.0 {
+                    toolbar_violations += 1;
+                }
+                if seg_r.origin.x.value() <= bar_r.origin.x.value() + 6.0 {
+                    toolbar_violations += 1;
+                }
+                if seg_r.origin.y.value() < bar_r.origin.y.value() - 0.5
+                    || seg_r.origin.y.value() + seg_r.size.height.value()
+                        > bar_r.origin.y.value() + bar_r.size.height.value() + 0.5
+                {
+                    toolbar_violations += 1;
+                }
+                if seg_r.size.width.value() <= 40.0 || seg_r.size.height.value() < 20.0 {
+                    toolbar_violations += 1;
+                }
+            }
+        }
+    }
+    harness.headless.resize_window(
+        harness.win,
+        LogicalSize::new(px(1120.0), px(720.0)),
+        ScaleFactor::ONE,
+    );
+    harness.set_density(Density::Balanced);
+    harness.set_language(Locale::En);
+    harness.pump_frames(3, 16.6);
+    toolbar_violations += harness
+        .dom_nodes()
+        .len()
+        .abs_diff(nodes_before_toolbar_matrix) as u64;
+    invariants.push(Invariant {
+        name: "watch_list_toolbar_polarity_only_right_aligned",
+        actual: toolbar_violations,
+        limit: 0,
+        passed: toolbar_violations == 0,
     });
 
     println!(

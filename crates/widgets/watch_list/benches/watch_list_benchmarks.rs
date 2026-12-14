@@ -165,6 +165,42 @@ fn bench_watch_list(c: &mut Criterion) {
         });
     });
 
+    let (pol_keys, _, mut pol_engine) = make_catalog_and_engine(&rt);
+    let mut pol_flashes = Vec::with_capacity(MAX_WATCH_LIST_ENTRIES);
+    for (idx, key) in pol_keys.iter().enumerate() {
+        let open = Decimal::new(10_000 + (idx as i64) * 50, 2);
+        let delta = ((idx as i64) % 3) - 1;
+        let last = open + Decimal::new(delta * 25, 2);
+        let ticker = Ticker {
+            listing: key.clone(),
+            timestamp: UnixMillis::new(1_700_000_000_000).expect("ts"),
+            monotonic_id: Some(2),
+            open,
+            high: Some(last + Decimal::new(250, 2)),
+            low: Some(open - Decimal::new(150, 2)),
+            last,
+            volume: Decimal::new(150_000 + (idx as i64) * 1000, 2),
+            quote_volume: Some(Decimal::new(15_000_000 + (idx as i64) * 90_000, 2)),
+            mark_price: None,
+            index_price: None,
+        };
+        let _ = pol_engine.apply_ticker_update(key, 1, ticker, &[], &mut pol_flashes);
+    }
+    let _ = pol_engine.finish_live_batch(true, 1.0, false);
+    let mut pol_step = 0usize;
+    c.bench_function("watch_list_100_polarity_filter_only", |b| {
+        b.iter(|| {
+            pol_step = (pol_step + 1) % 3;
+            let next = match pol_step {
+                1 => FilterPolarity::UpOnly,
+                2 => FilterPolarity::DownOnly,
+                _ => FilterPolarity::All,
+            };
+            let _ = pol_engine.set_polarity(next, black_box(2.0));
+            black_box(pol_engine.projected().len())
+        });
+    });
+
     let visible: Vec<u16> = (0..30).collect();
     let prev_keys: Vec<Option<u16>> = (1..31).map(Some).collect();
     let mut tracker = WatchListFlashTracker::new();

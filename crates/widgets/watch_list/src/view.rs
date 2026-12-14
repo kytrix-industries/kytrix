@@ -4,7 +4,6 @@ use std::{
 };
 
 use i18n::t;
-use market_model::VenueId;
 use smol_str::{SmolStr, format_smolstr};
 use ui::{
     animation::{Easing, PropertyKind, RepeatMode, SpringConfig, TransitionCurve},
@@ -50,36 +49,32 @@ use crate::{
         WatchListEngine,
     },
     flash::{FlashCandidate, FlashReconcileFlags, SlotFlashAction, WatchListFlashTracker},
-    format::{FormattedSpanText, PriceDirection, venue_display_name},
+    format::{FormattedSpanText, PriceDirection},
     stream::StreamHealth,
 };
 
 pub const TAB_BAR_HEIGHT_PX: f32 = 28.0;
 pub const HEADER_HEIGHT_PX: f32 = 24.0;
 pub const FOOTER_HEIGHT_PX: f32 = 26.0;
-pub const SEARCH_BOX_WIDTH_PX: f32 = 172.0;
 pub const MEDIUM_BREAKPOINT_PX: f32 = 440.0;
 pub const WIDE_BREAKPOINT_PX: f32 = 680.0;
 pub const ULTRA_WIDE_BREAKPOINT_PX: f32 = 820.0;
 
-const FILTER_BAR_PAD_X_PX: f32 = 6.0;
-const FILTER_BAR_PAD_Y_PX: f32 = 3.0;
-const FILTER_LEFT_GAP_PX: f32 = 6.0;
-const FILTER_BAR_MIN_GAP_PX: f32 = 8.0;
-const FILTER_LEFT_FALLBACK_W_PX: f32 = 228.0;
+const TOOLBAR_PAD_X_PX: f32 = 6.0;
+const TOOLBAR_PAD_Y_PX: f32 = 3.0;
 
-fn filter_control_height(theme: &Theme) -> f32 {
+fn toolbar_control_height(theme: &Theme) -> f32 {
     theme.density.control_xs.value() + 4.0
 }
 
-pub fn filter_bar_height(theme: &Theme) -> f32 {
-    filter_control_height(theme) + FILTER_BAR_PAD_Y_PX * 2.0
+pub fn toolbar_height(theme: &Theme) -> f32 {
+    toolbar_control_height(theme) + TOOLBAR_PAD_Y_PX * 2.0
 }
 
 fn fixed_chrome_px(theme: &Theme) -> f32 {
     TAB_BAR_HEIGHT_PX
         + 1.0
-        + filter_bar_height(theme)
+        + toolbar_height(theme)
         + 1.0
         + HEADER_HEIGHT_PX
         + 1.0
@@ -226,11 +221,7 @@ pub enum ViewAction {
     CancelRenameList,
     DeleteList(usize),
     OpenTabContextMenu(usize, LogicalPoint),
-    SetSearch(SmolStr),
-    ClearSearch,
     SetPolarity(FilterPolarity),
-    OpenVenueMenu,
-    SetVenueFilter(Option<VenueId>),
     ToggleSort(WatchListSortColumn),
     HeaderHover(WatchColumn, bool),
     TablePointerMove(LogicalPoint),
@@ -351,21 +342,10 @@ pub struct WatchListView {
     rename_text_node: Option<NodeId>,
     rename_cancel_btn: Option<NodeId>,
     rename_active: bool,
-    filter_bar: NodeId,
-    filter_left: NodeId,
-    venue_btn: NodeId,
-    venue_filter_icon: NodeId,
-    venue_label: NodeId,
-    last_venue_text: SmolStr,
-    polarity_slot: NodeId,
+    toolbar: NodeId,
     polarity_seg: SegmentedControlHandle,
     last_polarity: FilterPolarity,
-    search_wrap: NodeId,
-    search_text_node: NodeId,
-    clear_search_btn: NodeId,
-    clear_search_visible: bool,
-    search_shown: bool,
-    filter_divider: NodeId,
+    toolbar_divider: NodeId,
     header_cols: Vec<HeaderColDom>,
     last_header_window: Option<ActiveMarketWindow>,
     last_header_sort: Option<Option<WatchListSort>>,
@@ -559,99 +539,17 @@ impl WatchListView {
             VisualStyle::default(),
         );
 
-        let control_h = filter_control_height(&theme);
-        let filter_bar =
-            ui.mount_surface(body_root, SurfaceRole::FlatRow, filter_bar_layout(&theme));
-
-        let filter_left = ui.mount_box(
-            filter_bar,
-            LayoutStyle::default()
-                .row()
-                .flex_shrink(0.0)
-                .align_center()
-                .gap(px(FILTER_LEFT_GAP_PX), px(0.0)),
-            VisualStyle::default(),
-        );
-
-        let venue_all_text = lang.text("widget.watch_list.filter_venue_all");
-        let venue_btn = ui.mount_box(
-            filter_left,
-            venue_btn_layout(control_h),
-            VisualStyle::default()
-                .with_background(p.control_subtle)
-                .with_border(px(1.0), p.content_border)
-                .with_radius(theme.radius.control),
-        );
+        let toolbar = ui.mount_surface(body_root, SurfaceRole::FlatRow, toolbar_layout(&theme));
         ui.set_a11y(
-            venue_btn,
-            accesskit::Role::ComboBox,
-            venue_all_text.clone(),
-            Some(venue_all_text.clone()),
+            toolbar,
+            accesskit::Role::Toolbar,
+            lang.text("widget.watch_list.toolbar"),
+            None,
         );
-        ui.set_focusable(venue_btn, FocusPolicy::TabStop);
-        ui.set_cursor(venue_btn, Cursor::Pointer);
-        attach_button_motion(
-            ui,
-            venue_btn,
-            p.control_subtle,
-            Some(p.content_border),
-            false,
-        );
-        let q_venue = Rc::clone(&actions);
-        wire_click_handler(ui, venue_btn, false, move || {
-            q_venue.borrow_mut().push(ViewAction::OpenVenueMenu);
-        });
-        let venue_filter_icon = Icon::new(IconName::Filter)
-            .size(px(10.0))
-            .color(p.text_muted)
-            .mount(ui, venue_btn);
-        ui.window.set_pointer_transparent(venue_filter_icon, true);
-        let venue_label = ui.mount_text_styled(
-            venue_btn,
-            venue_all_text.clone(),
-            micro_text_style(&theme, p.text_secondary, TextAlign::Start),
-            LayoutStyle::default().flex_shrink(0.0).overflow_hidden(),
-        );
-        ui.window.set_pointer_transparent(venue_label, true);
+        let polarity_seg =
+            mount_polarity_segmented(ui, toolbar, lang, FilterPolarity::All, Rc::clone(&actions));
 
-        let polarity_slot = ui.mount_box(
-            filter_left,
-            LayoutStyle::default().row().flex_shrink(0.0).align_center(),
-            VisualStyle::default(),
-        );
-        let polarity_seg = mount_polarity_segmented(
-            ui,
-            polarity_slot,
-            lang,
-            FilterPolarity::All,
-            Rc::clone(&actions),
-        );
-
-        let initial_vp_w = ui.window.viewport().width.value();
-        let initial_search_shown = initial_vp_w + 0.5
-            >= FILTER_BAR_PAD_X_PX * 2.0
-                + FILTER_LEFT_FALLBACK_W_PX
-                + FILTER_BAR_MIN_GAP_PX
-                + SEARCH_BOX_WIDTH_PX;
-        let search_wrap = ui.mount_box(
-            filter_bar,
-            search_wrap_layout(control_h, initial_search_shown),
-            VisualStyle::default(),
-        );
-        ui.set_a11y_hidden(search_wrap, !initial_search_shown);
-        ui.window
-            .set_pointer_transparent(search_wrap, !initial_search_shown);
-        let (search_text_node, clear_search_btn) = mount_search_controls(
-            ui,
-            search_wrap,
-            control_h,
-            lang,
-            "",
-            false,
-            Rc::clone(&actions),
-        );
-
-        let filter_divider = mount_divider(ui, body_root, p.divider);
+        let toolbar_divider = mount_divider(ui, body_root, p.divider);
 
         let initial_tier = WidthTier::from_width(ui.window.viewport().width.value());
         let header_row = ui.mount_box(
@@ -909,21 +807,10 @@ impl WatchListView {
             rename_text_node: None,
             rename_cancel_btn: None,
             rename_active: false,
-            filter_bar,
-            filter_left,
-            venue_btn,
-            venue_filter_icon,
-            venue_label,
-            last_venue_text: venue_all_text,
-            polarity_slot,
+            toolbar,
             polarity_seg,
             last_polarity: FilterPolarity::All,
-            search_wrap,
-            search_text_node,
-            clear_search_btn,
-            clear_search_visible: false,
-            search_shown: initial_search_shown,
-            filter_divider,
+            toolbar_divider,
             header_cols,
             last_header_window: None,
             last_header_sort: None,
@@ -985,7 +872,7 @@ impl WatchListView {
         }
     }
 
-    pub fn remount_toolbar(
+    pub fn remount_pane_toolbar(
         &self,
         ui: &mut UiContext<'_>,
         toolbar_slot: NodeId,
@@ -1007,10 +894,6 @@ impl WatchListView {
 
     pub const fn table_slot(&self) -> NodeId {
         self.table_slot
-    }
-
-    pub const fn search_text_node(&self) -> NodeId {
-        self.search_text_node
     }
 
     pub const fn is_renaming(&self) -> bool {
@@ -1037,28 +920,12 @@ impl WatchListView {
         self.rows.len()
     }
 
-    pub const fn search_wrap_node(&self) -> NodeId {
-        self.search_wrap
-    }
-
-    pub const fn is_search_visible(&self) -> bool {
-        self.search_shown
-    }
-
-    pub const fn filter_bar_node(&self) -> NodeId {
-        self.filter_bar
-    }
-
-    pub const fn filter_left_node(&self) -> NodeId {
-        self.filter_left
+    pub const fn toolbar_node(&self) -> NodeId {
+        self.toolbar
     }
 
     pub const fn polarity_control_node(&self) -> NodeId {
         self.polarity_seg.root()
-    }
-
-    pub const fn venue_btn(&self) -> NodeId {
-        self.venue_btn
     }
 
     pub const fn new_list_btn(&self) -> NodeId {
@@ -1270,10 +1137,6 @@ impl WatchListView {
             .set_layout_style(self.rename_bar, rename_bar_layout(&theme, false));
     }
 
-    pub fn clear_search_editor(&self, window: &mut Window) {
-        window.clear_editor(self.search_text_node, false);
-    }
-
     pub fn sync_tabs(
         &mut self,
         window: &mut Window,
@@ -1362,101 +1225,19 @@ impl WatchListView {
         );
     }
 
-    pub fn sync_filter_bar(
+    pub fn sync_toolbar(
         &mut self,
         window: &mut Window,
         theme: &Theme,
-        lang: &LanguageState,
-        engine: &WatchListEngine,
+        polarity: FilterPolarity,
         force: bool,
     ) {
-        let has_query = !engine.search_query().is_empty();
-        if force || self.clear_search_visible != has_query {
-            self.clear_search_visible = has_query;
-            let _ = window.set_visual_style(
-                self.clear_search_btn,
-                VisualStyle::default()
-                    .with_radius(theme.radius.micro)
-                    .with_opacity(if has_query { 1.0 } else { 0.0 }),
-            );
-            window.set_pointer_transparent(self.clear_search_btn, !has_query);
-            window.set_a11y_hidden(self.clear_search_btn, !has_query);
-        }
-
-        let cur_pol = engine.polarity();
-        if force || self.last_polarity != cur_pol {
-            self.last_polarity = cur_pol;
+        if force || self.last_polarity != polarity {
+            self.last_polarity = polarity;
             let _ = self
                 .polarity_seg
-                .set_selected(window, polarity_index(cur_pol), theme);
+                .set_selected(window, polarity_index(polarity), theme);
         }
-
-        let venue_text = match engine.venue_filter() {
-            Some(v) => venue_display_name(v, lang),
-            None => lang.text("widget.watch_list.filter_venue_all"),
-        };
-        if force || self.last_venue_text != venue_text {
-            self.last_venue_text = venue_text.clone();
-            let fg = if engine.venue_filter().is_some() {
-                theme.palette.accent
-            } else {
-                theme.palette.text_secondary
-            };
-            window.set_text_content(
-                self.venue_label,
-                TextContent::styled(
-                    venue_text.clone(),
-                    micro_text_style(theme, fg, TextAlign::Start),
-                ),
-            );
-            window.set_a11y(
-                self.venue_btn,
-                accesskit::Role::ComboBox,
-                venue_text.clone(),
-                Some(venue_text),
-            );
-        }
-        self.sync_filter_bar_overflow(window, theme);
-    }
-
-    pub fn sync_filter_bar_overflow(&mut self, window: &mut Window, theme: &Theme) -> bool {
-        let bar_w = {
-            let fw = window.node_screen_rect(self.filter_bar).size.width.value();
-            if fw > 1.0 {
-                fw
-            } else {
-                let bw = window.node_screen_rect(self.body_root).size.width.value();
-                if bw > 1.0 {
-                    bw
-                } else {
-                    window.viewport().width.value()
-                }
-            }
-        };
-        let left_w = {
-            let lw = window.node_screen_rect(self.filter_left).size.width.value();
-            if lw > 1.0 {
-                lw
-            } else {
-                FILTER_LEFT_FALLBACK_W_PX
-            }
-        };
-        let needed_w =
-            FILTER_BAR_PAD_X_PX * 2.0 + left_w + FILTER_BAR_MIN_GAP_PX + SEARCH_BOX_WIDTH_PX;
-        let should_show = bar_w + 0.5 >= needed_w;
-        if should_show == self.search_shown {
-            return false;
-        }
-        self.search_shown = should_show;
-        let control_h = filter_control_height(theme);
-        let _ =
-            window.set_layout_style(self.search_wrap, search_wrap_layout(control_h, should_show));
-        window.set_a11y_hidden(self.search_wrap, !should_show);
-        window.set_pointer_transparent(self.search_wrap, !should_show);
-        if !should_show && window.focused_node() == Some(self.search_text_node) {
-            let _ = window.blur_focus();
-        }
-        true
     }
 
     pub fn sync_responsive_width(&mut self, window: &mut Window) -> bool {
@@ -2276,35 +2057,6 @@ impl WatchListView {
         self.mount_menu_popup(ui, pos, items);
     }
 
-    pub fn open_venue_filter_menu(
-        &mut self,
-        ui: &mut UiContext<'_>,
-        lang: &LanguageState,
-        engine: &WatchListEngine,
-    ) {
-        self.close_popup(ui.window);
-        let btn_rect = ui.window.node_screen_rect(self.venue_btn);
-        let pos = LogicalPoint::new(
-            btn_rect.origin.x,
-            px(btn_rect.origin.y.value() + btn_rect.size.height.value()),
-        );
-        let mut items = vec![(
-            IconName::Globe,
-            lang.text("widget.watch_list.filter_venue_all"),
-            false,
-            ViewAction::SetVenueFilter(None),
-        )];
-        for &venue in engine.available_venues() {
-            items.push((
-                crate::format::venue_brand_icon(venue),
-                venue_display_name(venue, lang),
-                false,
-                ViewAction::SetVenueFilter(Some(venue)),
-            ));
-        }
-        self.mount_menu_popup(ui, pos, items);
-    }
-
     fn mount_menu_popup(
         &mut self,
         ui: &mut UiContext<'_>,
@@ -2458,63 +2210,27 @@ impl WatchListView {
         }
         let _ = ui
             .window
-            .set_layout_style(self.filter_bar, filter_bar_layout(&theme));
-        ui.set_visual_style(self.filter_bar, theme.surface_visual(SurfaceRole::FlatRow));
+            .set_layout_style(self.toolbar, toolbar_layout(&theme));
+        ui.set_visual_style(self.toolbar, theme.surface_visual(SurfaceRole::FlatRow));
+        ui.set_a11y(
+            self.toolbar,
+            accesskit::Role::Toolbar,
+            lang.text("widget.watch_list.toolbar"),
+            None,
+        );
         ui.set_visual_style(self.footer_bar, theme.surface_visual(SurfaceRole::FlatRow));
-        let control_h = filter_control_height(&theme);
-        let _ = ui
-            .window
-            .set_layout_style(self.venue_btn, venue_btn_layout(control_h));
-        ui.set_visual_style(
-            self.venue_btn,
-            VisualStyle::default()
-                .with_background(p.control_subtle)
-                .with_border(px(1.0), p.content_border)
-                .with_radius(theme.radius.control),
-        );
-        attach_button_motion(
-            ui,
-            self.venue_btn,
-            p.control_subtle,
-            Some(p.content_border),
-            false,
-        );
-        Icon::new(IconName::Filter)
-            .size(px(10.0))
-            .color(p.text_muted)
-            .update_node(ui.window, self.venue_filter_icon, p.text_muted);
-
-        ui.clear_children(self.polarity_slot);
+        ui.clear_children(self.toolbar);
         self.polarity_seg = mount_polarity_segmented(
             ui,
-            self.polarity_slot,
+            self.toolbar,
             lang,
             engine.polarity(),
             Rc::clone(&self.actions),
         );
         self.last_polarity = engine.polarity();
-
-        let has_query = !engine.search_query().is_empty();
-        let _ = ui.window.set_layout_style(
-            self.search_wrap,
-            search_wrap_layout(control_h, self.search_shown),
-        );
-        ui.clear_children(self.search_wrap);
-        let (search_text_id, clear_search_btn) = mount_search_controls(
-            ui,
-            self.search_wrap,
-            control_h,
-            lang,
-            engine.search_query(),
-            has_query,
-            Rc::clone(&self.actions),
-        );
-        self.search_text_node = search_text_id;
-        self.clear_search_btn = clear_search_btn;
-        self.clear_search_visible = has_query;
         for div in [
             self.tab_divider,
-            self.filter_divider,
+            self.toolbar_divider,
             self.header_divider,
             self.footer_divider,
         ] {
@@ -2596,7 +2312,6 @@ impl WatchListView {
         }
         self.last_chart_sig = None;
         self.sync_tabs(ui.window, &theme, lang, engine, true);
-        self.sync_filter_bar(ui.window, &theme, lang, engine, true);
         self.sync_headers(
             ui.window,
             &theme,
@@ -2992,44 +2707,17 @@ fn mount_tab_slot(
     }
 }
 
-fn filter_bar_layout(theme: &Theme) -> LayoutStyle {
+fn toolbar_layout(theme: &Theme) -> LayoutStyle {
     LayoutStyle::default()
         .row()
         .width_percent(1.0)
         .min_width(px(0.0))
-        .height(px(filter_bar_height(theme)))
+        .height(px(toolbar_height(theme)))
         .flex_shrink(0.0)
-        .padding(LogicalEdges::xy(
-            px(FILTER_BAR_PAD_X_PX),
-            px(FILTER_BAR_PAD_Y_PX),
-        ))
+        .padding(LogicalEdges::xy(px(TOOLBAR_PAD_X_PX), px(TOOLBAR_PAD_Y_PX)))
         .align_center()
-        .justify_between()
-        .gap(px(FILTER_BAR_MIN_GAP_PX), px(0.0))
+        .justify_end()
         .overflow_hidden()
-}
-
-fn venue_btn_layout(control_h: f32) -> LayoutStyle {
-    LayoutStyle::default()
-        .row()
-        .height(px(control_h))
-        .padding(LogicalEdges::xy(px(6.0), px(0.0)))
-        .flex_shrink(0.0)
-        .align_center()
-        .gap(px(3.0), px(0.0))
-        .overflow_hidden()
-}
-
-fn search_wrap_layout(control_h: f32, shown: bool) -> LayoutStyle {
-    let base = LayoutStyle::default()
-        .row()
-        .width(px(SEARCH_BOX_WIDTH_PX))
-        .height(px(control_h))
-        .flex_shrink(0.0)
-        .relative()
-        .align_center()
-        .overflow_hidden();
-    if shown { base } else { base.display_none() }
 }
 
 const fn polarity_index(pol: FilterPolarity) -> usize {
@@ -3067,92 +2755,6 @@ fn mount_polarity_segmented(
                 .borrow_mut()
                 .push(ViewAction::SetPolarity(polarity_from_index(idx)));
         })
-}
-
-fn mount_search_controls(
-    ui: &mut UiContext<'_>,
-    search_wrap: NodeId,
-    control_h: f32,
-    lang: &LanguageState,
-    initial_query: &str,
-    clear_visible: bool,
-    actions: Rc<RefCell<Vec<ViewAction>>>,
-) -> (NodeId, NodeId) {
-    let theme = ui.theme.clone();
-    let p = theme.palette;
-    let q_search_change = Rc::clone(&actions);
-    let q_search_submit = Rc::clone(&actions);
-    let (search_box, search_text_node) = TextInput::new(initial_query)
-        .placeholder(lang.text("widget.watch_list.search_placeholder"))
-        .size(ControlSize::Xs)
-        .leading_icon(IconName::Search)
-        .a11y_label(lang.text("widget.watch_list.search_placeholder"))
-        .mount_with(
-            ui,
-            search_wrap,
-            move |next| {
-                q_search_change
-                    .borrow_mut()
-                    .push(ViewAction::SetSearch(next));
-            },
-            move |val| {
-                q_search_submit
-                    .borrow_mut()
-                    .push(ViewAction::SetSearch(val));
-            },
-        );
-    let _ = ui.window.set_layout_style(
-        search_box,
-        LayoutStyle::default()
-            .row()
-            .fill()
-            .min_width(px(0.0))
-            .padding(LogicalEdges {
-                left: px(6.0),
-                right: px(20.0),
-                top: px(0.0),
-                bottom: px(0.0),
-            })
-            .align_center()
-            .gap(px(4.0), px(0.0))
-            .overflow_hidden(),
-    );
-
-    let clear_top = ((control_h - 18.0) * 0.5).max(1.0);
-    let clear_search_btn = ui.mount_box(
-        search_wrap,
-        LayoutStyle::default()
-            .row()
-            .absolute()
-            .inset_right_top(px(2.0), px(clear_top))
-            .size(px(18.0), px(18.0))
-            .align_center()
-            .justify_center()
-            .overflow_hidden(),
-        VisualStyle::default()
-            .with_radius(theme.radius.micro)
-            .with_opacity(if clear_visible { 1.0 } else { 0.0 }),
-    );
-    ui.set_z_index(clear_search_btn, 4);
-    ui.window
-        .set_pointer_transparent(clear_search_btn, !clear_visible);
-    ui.set_a11y(
-        clear_search_btn,
-        accesskit::Role::Button,
-        lang.text("widget.watch_list.clear_filter"),
-        None,
-    );
-    ui.set_a11y_hidden(clear_search_btn, !clear_visible);
-    ui.set_cursor(clear_search_btn, Cursor::Pointer);
-    let clear_ic = Icon::new(IconName::Close)
-        .size(px(10.0))
-        .color(p.text_muted)
-        .mount(ui, clear_search_btn);
-    ui.window.set_pointer_transparent(clear_ic, true);
-    wire_click_handler(ui, clear_search_btn, false, move || {
-        actions.borrow_mut().push(ViewAction::ClearSearch);
-    });
-    (search_text_node, clear_search_btn)
 }
 
 fn row_bar_layout(height_px: f32) -> LayoutStyle {
