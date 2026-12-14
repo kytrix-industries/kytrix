@@ -30,7 +30,8 @@ use ui::{
     },
     style::{Cursor, LayoutStyle, NodeStateStyle, StateStyleTarget, VisualStyle},
     text::shaper::{TextAlign, TextContent, TextOverflow, TextSpan, TextStyle, TextWrap},
-    theme::{ControlSize, SurfaceRole, TextRole, Theme, blend_over},
+    theme::{ControlSize, SurfaceRole, TextRole, Theme},
+    tooltip::TooltipContent,
     tree::{FocusPolicy, NodeId},
 };
 use widget::services::LanguageState;
@@ -67,21 +68,18 @@ const FIXED_CHROME_PX: f32 = TAB_BAR_HEIGHT_PX
 const ROW_PAD_LEFT_PX: f32 = 16.0;
 const ROW_PAD_RIGHT_PX: f32 = 8.0;
 const COL_GAP_PX: f32 = 6.0;
+const PIN_COL_W_PX: f32 = 14.0;
 const PIN_ICON_SIZE_PX: f32 = 9.0;
 const INSTRUMENT_COL_GAP_PX: f32 = 4.0;
-const INSTRUMENT_PIN_GUTTER_PX: f32 = PIN_ICON_SIZE_PX + INSTRUMENT_COL_GAP_PX;
+const CELL_EDGE_INSET_PX: f32 = 2.0;
 const HEADER_PILL_HEIGHT_PX: f32 = 20.0;
 const SPARKLINE_COL_W_PX: f32 = 60.0;
 const SPARKLINE_W_PX: f32 = 56.0;
 const SPARKLINE_H_PX: f32 = 18.0;
 const PCT_COL_W_PX: f32 = 72.0;
-const PCT_PILL_W_PX: f32 = 68.0;
-const PCT_PILL_H_PX: f32 = 20.0;
 const RANGE_COL_W_PX: f32 = 64.0;
 const RANGE_TRACK_W_PX: f32 = 56.0;
 const RANGE_DOT_PX: f32 = 5.0;
-const HOVER_ACTION_BTN_PX: f32 = 20.0;
-const HOVER_CLUSTER_W_PX: f32 = 68.0;
 const DRAG_HANDLE_W_PX: f32 = 14.0;
 const HOVER_ROW_OPACITY: f32 = 0.045;
 const HOVER_EDGE_OPACITY: f32 = 0.42;
@@ -122,7 +120,10 @@ impl WidthTier {
 
     pub const fn shows_column(self, col: WatchColumn) -> bool {
         match col {
-            WatchColumn::Instrument | WatchColumn::Price | WatchColumn::ChangePercent => true,
+            WatchColumn::Pin
+            | WatchColumn::Instrument
+            | WatchColumn::Price
+            | WatchColumn::ChangePercent => true,
             WatchColumn::Notional => matches!(self, Self::Medium | Self::Wide | Self::UltraWide),
             WatchColumn::Change | WatchColumn::Volume => {
                 matches!(self, Self::Wide | Self::UltraWide)
@@ -135,18 +136,20 @@ impl WidthTier {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 #[repr(u8)]
 pub enum WatchColumn {
-    Instrument = 0,
-    Sparkline = 1,
-    Price = 2,
-    Change = 3,
-    ChangePercent = 4,
-    RangeBar = 5,
-    Volume = 6,
-    Notional = 7,
+    Pin = 0,
+    Instrument = 1,
+    Sparkline = 2,
+    Price = 3,
+    Change = 4,
+    ChangePercent = 5,
+    RangeBar = 6,
+    Volume = 7,
+    Notional = 8,
 }
 
 impl WatchColumn {
-    pub const ALL: [Self; 8] = [
+    pub const ALL: [Self; 9] = [
+        Self::Pin,
         Self::Instrument,
         Self::Sparkline,
         Self::Price,
@@ -165,7 +168,18 @@ impl WatchColumn {
             Self::ChangePercent => Some(WatchListSortColumn::ChangePercent),
             Self::Volume => Some(WatchListSortColumn::Volume),
             Self::Notional => Some(WatchListSortColumn::Notional),
-            Self::Sparkline | Self::RangeBar => None,
+            Self::Pin | Self::Sparkline | Self::RangeBar => None,
+        }
+    }
+
+    pub const fn from_sort_column(sc: WatchListSortColumn) -> Self {
+        match sc {
+            WatchListSortColumn::Instrument => Self::Instrument,
+            WatchListSortColumn::Price => Self::Price,
+            WatchListSortColumn::Change => Self::Change,
+            WatchListSortColumn::ChangePercent => Self::ChangePercent,
+            WatchListSortColumn::Volume => Self::Volume,
+            WatchListSortColumn::Notional => Self::Notional,
         }
     }
 
@@ -210,9 +224,6 @@ pub enum ViewAction {
     StepHighlight(i32),
     RemoveHighlighted,
     EscapePressed,
-    HoverPin,
-    HoverRetry,
-    HoverRemove,
     ContextPin(UniverseId),
     ContextMoveTo(UniverseId, usize),
     ContextCopyTo(UniverseId, usize),
@@ -251,8 +262,8 @@ struct TabSlotDom {
 struct HeaderColDom {
     col: WatchColumn,
     root: NodeId,
-    label: NodeId,
-    sort_icon: NodeId,
+    label: Option<NodeId>,
+    sort_icon: Option<NodeId>,
     last_text: SmolStr,
     last_sort: Option<SortDirection>,
     hovered: bool,
@@ -262,14 +273,13 @@ struct HeaderColDom {
 struct RowSlotDom {
     flash_bar: NodeId,
     row_node: NodeId,
-    cells: [NodeId; 8],
+    cells: [NodeId; 9],
     pin_icon: NodeId,
     venue_icon: NodeId,
     symbol_node: NodeId,
     health_dot: NodeId,
     price_node: NodeId,
     change_node: NodeId,
-    pct_pill: NodeId,
     pct_text: NodeId,
     range_na: NodeId,
     volume_node: NodeId,
@@ -296,21 +306,6 @@ struct RowSlotDom {
     last_flash_up: Option<bool>,
     flash_active: bool,
     last_local_y: f32,
-}
-
-struct HoverActionDom {
-    cluster: NodeId,
-    retry_btn: NodeId,
-    retry_icon: NodeId,
-    pin_btn: NodeId,
-    pin_icon: NodeId,
-    remove_btn: NodeId,
-    remove_icon: NodeId,
-    visible: bool,
-    retry_visible: bool,
-    last_pinned: bool,
-    last_y: f32,
-    last_symbol: SmolStr,
 }
 
 struct HoverDragDom {
@@ -351,6 +346,8 @@ pub struct WatchListView {
     last_venue_text: SmolStr,
     filter_divider: NodeId,
     header_cols: Vec<HeaderColDom>,
+    last_header_window: Option<ActiveMarketWindow>,
+    last_header_sort: Option<Option<WatchListSort>>,
     header_divider: NodeId,
     table_slot: NodeId,
     backdrop_layer: NodeId,
@@ -378,7 +375,6 @@ pub struct WatchListView {
     last_empty_notice: SmolStr,
     rows: Vec<RowSlotDom>,
     hover_drag: HoverDragDom,
-    hover_actions: HoverActionDom,
     footer_divider: NodeId,
     footer_bar: NodeId,
     breadth_up_label: NodeId,
@@ -775,7 +771,6 @@ impl WatchListView {
             VisualStyle::default(),
         );
         ui.set_focusable(table_slot, FocusPolicy::TabStop);
-        ui.set_cursor(table_slot, Cursor::Pointer);
 
         wire_table_slot_events(
             ui,
@@ -882,8 +877,6 @@ impl WatchListView {
             Rc::clone(&actions),
             Rc::clone(&dragging_active),
         );
-        let hover_actions =
-            mount_hover_action_cluster(ui, table_slot, eff_row_h, lang, Rc::clone(&actions));
 
         let footer_divider = mount_divider(ui, body_root, p.divider);
         let footer_bar = ui.mount_surface(
@@ -1029,6 +1022,8 @@ impl WatchListView {
             last_venue_text: venue_all_text,
             filter_divider,
             header_cols,
+            last_header_window: None,
+            last_header_sort: None,
             header_divider,
             table_slot,
             backdrop_layer,
@@ -1056,7 +1051,6 @@ impl WatchListView {
             last_empty_notice: SmolStr::new_static(""),
             rows: Vec::with_capacity(32),
             hover_drag,
-            hover_actions,
             footer_divider,
             footer_bar,
             breadth_up_label,
@@ -1133,18 +1127,6 @@ impl WatchListView {
         self.retry_all_btn
     }
 
-    pub const fn hover_pin_btn(&self) -> NodeId {
-        self.hover_actions.pin_btn
-    }
-
-    pub const fn hover_retry_btn(&self) -> NodeId {
-        self.hover_actions.retry_btn
-    }
-
-    pub const fn hover_remove_btn(&self) -> NodeId {
-        self.hover_actions.remove_btn
-    }
-
     pub const fn hover_drag_handle(&self) -> NodeId {
         self.hover_drag.handle
     }
@@ -1157,8 +1139,12 @@ impl WatchListView {
         self.header_cols[col.index()].root
     }
 
-    pub fn header_label_node(&self, col: WatchColumn) -> NodeId {
+    pub fn header_label_node(&self, col: WatchColumn) -> Option<NodeId> {
         self.header_cols[col.index()].label
+    }
+
+    pub fn header_sort_icon_node(&self, col: WatchColumn) -> Option<NodeId> {
+        self.header_cols[col.index()].sort_icon
     }
 
     pub fn polarity_btn_node(&self, polarity: FilterPolarity) -> NodeId {
@@ -1185,6 +1171,18 @@ impl WatchListView {
         self.rows.get(slot).map(|r| r.venue_icon)
     }
 
+    pub fn row_price_node(&self, slot: usize) -> Option<NodeId> {
+        self.rows.get(slot).map(|r| r.price_node)
+    }
+
+    pub fn row_change_node(&self, slot: usize) -> Option<NodeId> {
+        self.rows.get(slot).map(|r| r.change_node)
+    }
+
+    pub fn row_pct_node(&self, slot: usize) -> Option<NodeId> {
+        self.rows.get(slot).map(|r| r.pct_text)
+    }
+
     pub fn row_volume_node(&self, slot: usize) -> Option<NodeId> {
         self.rows.get(slot).map(|r| r.volume_node)
     }
@@ -1207,14 +1205,6 @@ impl WatchListView {
 
     pub const fn selected_accent_node(&self) -> NodeId {
         self.selected_accent
-    }
-
-    pub const fn hover_pin_icon_node(&self) -> NodeId {
-        self.hover_actions.pin_icon
-    }
-
-    pub const fn hover_action_cluster_node(&self) -> NodeId {
-        self.hover_actions.cluster
     }
 
     pub const fn table_chart_canvas(&self) -> NodeId {
@@ -1534,7 +1524,10 @@ impl WatchListView {
         self.width_tier = next;
         for hcol in &self.header_cols {
             let _ = window.set_layout_style(hcol.root, header_col_layout(hcol.col, next));
-            window.set_a11y_hidden(hcol.root, !next.shows_column(hcol.col));
+            window.set_a11y_hidden(
+                hcol.root,
+                hcol.col == WatchColumn::Pin || !next.shows_column(hcol.col),
+            );
         }
         for slot in &self.rows {
             for col in WatchColumn::ALL {
@@ -1553,44 +1546,22 @@ impl WatchListView {
         sort: Option<WatchListSort>,
         force: bool,
     ) {
-        let (change_key, pct_key, vol_key, notional_key) = match active_window {
-            ActiveMarketWindow::AllContinuous => (
-                "widget.watch_list.change_24h",
-                "widget.watch_list.change_percent_24h",
-                "widget.watch_list.traded_quantity_24h",
-                "widget.watch_list.traded_notional_24h",
-            ),
-            ActiveMarketWindow::AllUsSession => (
-                "widget.watch_list.us.change",
-                "widget.watch_list.us.change_percent",
-                "widget.watch_list.us.traded_quantity",
-                "widget.watch_list.us.traded_notional",
-            ),
-            ActiveMarketWindow::Mixed => (
-                "widget.watch_list.change",
-                "widget.watch_list.change_percent",
-                "widget.watch_list.traded_quantity",
-                "widget.watch_list.traded_notional",
-            ),
-        };
-        let labels = [
-            lang.text("common.instrument"),
-            lang.text("widget.watch_list.sparkline"),
-            lang.text("common.price"),
-            lang.text(change_key),
-            lang.text(pct_key),
-            lang.text("widget.watch_list.range"),
-            lang.text(vol_key),
-            lang.text(notional_key),
-        ];
+        let tooltips_dirty = force
+            || self.last_header_window != Some(active_window)
+            || self.last_header_sort != Some(sort);
+        self.last_header_window = Some(active_window);
+        self.last_header_sort = Some(sort);
 
-        for (idx, hcol) in self.header_cols.iter_mut().enumerate() {
-            let text = &labels[idx];
+        for hcol in &mut self.header_cols {
+            let Some(label_key) = header_display_key(hcol.col, active_window) else {
+                continue;
+            };
+            let text = lang.text(label_key);
             let active_dir = sort
                 .filter(|s| hcol.col.sort_column() == Some(s.column))
                 .map(|s| s.direction);
             let hovered = hcol.col.sort_column().is_some() && hcol.hovered;
-            let text_changed = force || &hcol.last_text != text;
+            let text_changed = force || hcol.last_text != text;
             let sort_changed = force || hcol.last_sort != active_dir;
             let hover_changed = force || hcol.last_hovered != hovered;
             if text_changed || sort_changed || hover_changed {
@@ -1603,14 +1574,16 @@ impl WatchListView {
                     theme.palette.text_muted
                 };
                 let align = header_text_align(hcol.col);
-                window.set_text_content_paint_only(
-                    hcol.label,
-                    TextContent::styled(text.clone(), micro_text_style(theme, col_fg, align)),
-                );
-                if text_changed {
-                    window.set_a11y(hcol.root, accesskit::Role::ColumnHeader, text.clone(), None);
+                if let Some(label_node) = hcol.label {
+                    window.set_text_content_paint_only(
+                        label_node,
+                        TextContent::styled(text.clone(), micro_text_style(theme, col_fg, align)),
+                    );
                 }
-                if sort_changed {
+                if text_changed {
+                    window.set_a11y(hcol.root, accesskit::Role::ColumnHeader, text, None);
+                }
+                if sort_changed && let Some(icon_node) = hcol.sort_icon {
                     if let Some(dir) = active_dir {
                         let icon_name = match dir {
                             SortDirection::Asc => IconName::SortAsc,
@@ -1619,18 +1592,18 @@ impl WatchListView {
                         Icon::new(icon_name)
                             .size(px(10.0))
                             .color(theme.palette.accent)
-                            .update_node(window, hcol.sort_icon, theme.palette.accent);
-                        let _ = window.set_visual_style(
-                            hcol.sort_icon,
-                            VisualStyle::default().with_opacity(1.0),
-                        );
+                            .update_node(window, icon_node, theme.palette.accent);
+                        let _ = window
+                            .set_visual_style(icon_node, VisualStyle::default().with_opacity(1.0));
                     } else {
-                        let _ = window.set_visual_style(
-                            hcol.sort_icon,
-                            VisualStyle::default().with_opacity(0.0),
-                        );
+                        let _ = window
+                            .set_visual_style(icon_node, VisualStyle::default().with_opacity(0.0));
                     }
                 }
+            }
+            if tooltips_dirty {
+                let tip = build_header_tooltip(hcol.col, active_window, sort, theme, lang);
+                window.set_tooltip_content(hcol.root, tip);
             }
         }
     }
@@ -1652,6 +1625,9 @@ impl WatchListView {
             return;
         }
         hcol.last_hovered = hovered;
+        let Some(label_node) = hcol.label else {
+            return;
+        };
         let is_active = sort.is_some_and(|s| col.sort_column() == Some(s.column));
         let col_fg = if is_active || hovered {
             theme.palette.text_primary
@@ -1660,7 +1636,7 @@ impl WatchListView {
         };
         let align = header_text_align(col);
         window.set_text_content_paint_only(
-            hcol.label,
+            label_node,
             TextContent::styled(
                 hcol.last_text.clone(),
                 micro_text_style(theme, col_fg, align),
@@ -2003,10 +1979,6 @@ impl WatchListView {
             }
             let _ = window
                 .set_layout_style(self.hover_drag.handle, hover_drag_handle_layout(eff_row_h));
-            let _ = window.set_layout_style(
-                self.hover_actions.cluster,
-                hover_action_cluster_layout(eff_row_h),
-            );
         }
         if hairline_changed {
             self.last_overlay_hairline = hairline;
@@ -2018,19 +1990,18 @@ impl WatchListView {
         &mut self,
         window: &mut Window,
         theme: &Theme,
-        lang: &LanguageState,
         engine: &WatchListEngine,
         target: Option<HoverRowTarget>,
-        dragging: bool,
+        show_drag_handle: bool,
     ) {
-        let Some(t) = target.filter(|t| !dragging && t.visible_slot < self.visible_count) else {
+        let Some(t) = target.filter(|t| t.visible_slot < self.visible_count) else {
             self.hide_hover_overlays(window);
             return;
         };
-        let Some(entry) = engine.entry(t.id) else {
+        if engine.entry(t.id).is_none() {
             self.hide_hover_overlays(window);
             return;
-        };
+        }
         let slot_rect = window.node_screen_rect(self.table_slot);
         if slot_rect.size.width.value() <= 1.0 || slot_rect.size.height.value() <= 1.0 {
             self.hide_hover_overlays(window);
@@ -2063,7 +2034,7 @@ impl WatchListView {
             self.hover_visible = true;
         }
 
-        let show_drag = engine.can_drag_reorder();
+        let show_drag = show_drag_handle && engine.can_drag_reorder();
         if show_drag {
             if !self.hover_drag.visible || (self.hover_drag.last_y - local_y).abs() > 0.25 {
                 self.hover_drag.last_y = local_y;
@@ -2088,95 +2059,6 @@ impl WatchListView {
             window.set_pointer_transparent(self.hover_drag.handle, true);
             window.set_a11y_hidden(self.hover_drag.handle, true);
         }
-
-        if !self.hover_actions.visible || (self.hover_actions.last_y - local_y).abs() > 0.25 {
-            self.hover_actions.last_y = local_y;
-            window.set_motion_scalar(
-                self.hover_actions.cluster,
-                PropertyKind::TranslateY,
-                local_y,
-            );
-        }
-
-        let is_pinned = engine.is_pinned_in_active(t.id);
-        let show_retry = entry.route_loaded && entry.health.is_failed();
-        let sym_changed = self.hover_actions.last_symbol != entry.instrument_label;
-
-        if !self.hover_actions.visible || self.hover_actions.last_pinned != is_pinned || sym_changed
-        {
-            self.hover_actions.last_pinned = is_pinned;
-            let (pin_icon_name, pin_color) = if is_pinned {
-                (IconName::PinSlash, theme.palette.accent)
-            } else {
-                (IconName::Pin, theme.palette.text_secondary)
-            };
-            Icon::new(pin_icon_name)
-                .size(px(11.0))
-                .color(pin_color)
-                .update_node(window, self.hover_actions.pin_icon, pin_color);
-            let pin_key = if is_pinned {
-                "widget.watch_list.unpin"
-            } else {
-                "widget.watch_list.pin"
-            };
-            let pin_label = format_smolstr!("{} {}", lang.text(pin_key), entry.instrument_label);
-            window.set_a11y(
-                self.hover_actions.pin_btn,
-                accesskit::Role::Button,
-                pin_label,
-                None,
-            );
-        }
-
-        if !self.hover_actions.visible
-            || self.hover_actions.retry_visible != show_retry
-            || sym_changed
-        {
-            self.hover_actions.retry_visible = show_retry;
-            let _ = window.set_visual_style(
-                self.hover_actions.retry_btn,
-                hover_action_pill_visual(theme).with_opacity(if show_retry { 1.0 } else { 0.0 }),
-            );
-            window.set_pointer_transparent(self.hover_actions.retry_btn, !show_retry);
-            window.set_a11y_hidden(self.hover_actions.retry_btn, !show_retry);
-            if show_retry {
-                let retry_label =
-                    format_smolstr!("{} {}", lang.text("common.retry"), entry.instrument_label);
-                window.set_a11y(
-                    self.hover_actions.retry_btn,
-                    accesskit::Role::Button,
-                    retry_label,
-                    None,
-                );
-            }
-        }
-
-        if !self.hover_actions.visible || sym_changed {
-            self.hover_actions.last_symbol = entry.instrument_label.clone();
-            let rm_label = format_smolstr!(
-                "{} {}",
-                lang.text("widget.watch_list.remove"),
-                entry.instrument_label
-            );
-            window.set_a11y(
-                self.hover_actions.remove_btn,
-                accesskit::Role::Button,
-                rm_label,
-                None,
-            );
-        }
-
-        if !self.hover_actions.visible {
-            self.hover_actions.visible = true;
-            let _ = window.set_visual_style(
-                self.hover_actions.cluster,
-                VisualStyle::default().with_opacity(1.0),
-            );
-            window.set_pointer_transparent(self.hover_actions.pin_btn, false);
-            window.set_pointer_transparent(self.hover_actions.remove_btn, false);
-            window.set_a11y_hidden(self.hover_actions.pin_btn, false);
-            window.set_a11y_hidden(self.hover_actions.remove_btn, false);
-        }
     }
 
     pub fn hide_hover_overlays(&mut self, window: &mut Window) {
@@ -2193,20 +2075,6 @@ impl WatchListView {
             );
             window.set_pointer_transparent(self.hover_drag.handle, true);
             window.set_a11y_hidden(self.hover_drag.handle, true);
-        }
-        if self.hover_actions.visible {
-            self.hover_actions.visible = false;
-            self.hover_actions.retry_visible = false;
-            let _ = window.set_visual_style(
-                self.hover_actions.cluster,
-                VisualStyle::default().with_opacity(0.0),
-            );
-            window.set_pointer_transparent(self.hover_actions.retry_btn, true);
-            window.set_pointer_transparent(self.hover_actions.pin_btn, true);
-            window.set_pointer_transparent(self.hover_actions.remove_btn, true);
-            window.set_a11y_hidden(self.hover_actions.retry_btn, true);
-            window.set_a11y_hidden(self.hover_actions.pin_btn, true);
-            window.set_a11y_hidden(self.hover_actions.remove_btn, true);
         }
     }
 
@@ -2746,23 +2614,6 @@ impl WatchListView {
             .size(px(11.0))
             .color(p.text_muted)
             .update_node(ui.window, self.hover_drag.icon, p.text_muted);
-        Icon::new(IconName::Refresh)
-            .size(px(11.0))
-            .color(p.warning)
-            .update_node(ui.window, self.hover_actions.retry_icon, p.warning);
-        Icon::new(IconName::Close)
-            .size(px(11.0))
-            .color(p.text_secondary)
-            .update_node(ui.window, self.hover_actions.remove_icon, p.text_secondary);
-        let (pin_icon_name, pin_color) = if self.hover_actions.last_pinned {
-            (IconName::PinSlash, p.accent)
-        } else {
-            (IconName::Pin, p.text_secondary)
-        };
-        Icon::new(pin_icon_name)
-            .size(px(11.0))
-            .color(pin_color)
-            .update_node(ui.window, self.hover_actions.pin_icon, pin_color);
 
         let hdr_state = header_hover_state_style(&theme);
         for hcol in &self.header_cols {
@@ -2770,24 +2621,6 @@ impl WatchListView {
                 ui.window.set_state_style(hcol.root, hdr_state.clone());
             }
         }
-
-        let pill_vis = hover_action_pill_visual(&theme);
-        let _ = ui.window.set_visual_style(
-            self.hover_actions.retry_btn,
-            pill_vis
-                .clone()
-                .with_opacity(if self.hover_actions.retry_visible {
-                    1.0
-                } else {
-                    0.0
-                }),
-        );
-        let _ = ui
-            .window
-            .set_visual_style(self.hover_actions.pin_btn, pill_vis.clone());
-        let _ = ui
-            .window
-            .set_visual_style(self.hover_actions.remove_btn, pill_vis);
 
         let row_h = logical_row_height(&theme);
         let eff_row_h = effective_row_height(ui.window, &theme);
@@ -3277,11 +3110,28 @@ fn col_track_base(col: WatchColumn) -> LayoutStyle {
         .height_percent(1.0)
         .align_center()
         .overflow_hidden();
+    let left_inset = LogicalEdges {
+        left: px(CELL_EDGE_INSET_PX),
+        right: px(0.0),
+        top: px(0.0),
+        bottom: px(0.0),
+    };
+    let right_inset = LogicalEdges {
+        left: px(0.0),
+        right: px(CELL_EDGE_INSET_PX),
+        top: px(0.0),
+        bottom: px(0.0),
+    };
     match col {
+        WatchColumn::Pin => base
+            .width(px(PIN_COL_W_PX))
+            .flex_shrink(0.0)
+            .justify_center(),
         WatchColumn::Instrument => base
             .flex_grow(2.5)
             .flex_basis(px(0.0))
             .min_width(px(0.0))
+            .padding(left_inset)
             .gap(px(INSTRUMENT_COL_GAP_PX), px(0.0)),
         WatchColumn::Sparkline => base
             .width(px(SPARKLINE_COL_W_PX))
@@ -3291,13 +3141,19 @@ fn col_track_base(col: WatchColumn) -> LayoutStyle {
             .flex_grow(1.15)
             .flex_basis(px(0.0))
             .min_width(px(0.0))
+            .padding(right_inset)
             .justify_end(),
         WatchColumn::Change => base
             .flex_grow(1.0)
             .flex_basis(px(0.0))
             .min_width(px(0.0))
+            .padding(right_inset)
             .justify_end(),
-        WatchColumn::ChangePercent => base.width(px(PCT_COL_W_PX)).flex_shrink(0.0).justify_end(),
+        WatchColumn::ChangePercent => base
+            .width(px(PCT_COL_W_PX))
+            .flex_shrink(0.0)
+            .padding(right_inset)
+            .justify_end(),
         WatchColumn::RangeBar => base
             .width(px(RANGE_COL_W_PX))
             .flex_shrink(0.0)
@@ -3306,19 +3162,157 @@ fn col_track_base(col: WatchColumn) -> LayoutStyle {
             .flex_grow(1.15)
             .flex_basis(px(0.0))
             .min_width(px(0.0))
+            .padding(right_inset)
             .justify_end(),
         WatchColumn::Notional => base
             .flex_grow(1.2)
             .flex_basis(px(0.0))
             .min_width(px(0.0))
+            .padding(right_inset)
             .justify_end(),
     }
+}
+
+fn header_display_key(col: WatchColumn, window: ActiveMarketWindow) -> Option<&'static str> {
+    match col {
+        WatchColumn::Pin => None,
+        WatchColumn::Instrument => Some("common.instrument"),
+        WatchColumn::Sparkline => Some("widget.watch_list.sparkline"),
+        WatchColumn::Price => Some("common.price"),
+        WatchColumn::Change => Some(match window {
+            ActiveMarketWindow::AllContinuous => "widget.watch_list.col.change_24h",
+            ActiveMarketWindow::AllUsSession => "widget.watch_list.col.us_change",
+            ActiveMarketWindow::Mixed => "widget.watch_list.col.change",
+        }),
+        WatchColumn::ChangePercent => Some(match window {
+            ActiveMarketWindow::AllContinuous => "widget.watch_list.col.change_percent_24h",
+            ActiveMarketWindow::AllUsSession => "widget.watch_list.col.us_change_percent",
+            ActiveMarketWindow::Mixed => "widget.watch_list.col.change_percent",
+        }),
+        WatchColumn::RangeBar => Some("widget.watch_list.col.range"),
+        WatchColumn::Volume => Some(match window {
+            ActiveMarketWindow::AllContinuous => "widget.watch_list.col.traded_quantity_24h",
+            ActiveMarketWindow::AllUsSession => "widget.watch_list.col.us_traded_quantity",
+            ActiveMarketWindow::Mixed => "widget.watch_list.col.traded_quantity",
+        }),
+        WatchColumn::Notional => Some(match window {
+            ActiveMarketWindow::AllContinuous => "widget.watch_list.col.traded_notional_24h",
+            ActiveMarketWindow::AllUsSession => "widget.watch_list.col.us_traded_notional",
+            ActiveMarketWindow::Mixed => "widget.watch_list.col.traded_notional",
+        }),
+    }
+}
+
+fn header_full_key(col: WatchColumn, window: ActiveMarketWindow) -> Option<&'static str> {
+    match col {
+        WatchColumn::Pin => None,
+        WatchColumn::Instrument => Some("common.instrument"),
+        WatchColumn::Sparkline => Some("widget.watch_list.sparkline"),
+        WatchColumn::Price => Some("common.price"),
+        WatchColumn::Change => Some(match window {
+            ActiveMarketWindow::AllContinuous => "widget.watch_list.change_24h",
+            ActiveMarketWindow::AllUsSession => "widget.watch_list.us.change",
+            ActiveMarketWindow::Mixed => "widget.watch_list.change",
+        }),
+        WatchColumn::ChangePercent => Some(match window {
+            ActiveMarketWindow::AllContinuous => "widget.watch_list.change_percent_24h",
+            ActiveMarketWindow::AllUsSession => "widget.watch_list.us.change_percent",
+            ActiveMarketWindow::Mixed => "widget.watch_list.change_percent",
+        }),
+        WatchColumn::RangeBar => Some("widget.watch_list.range"),
+        WatchColumn::Volume => Some(match window {
+            ActiveMarketWindow::AllContinuous => "widget.watch_list.traded_quantity_24h",
+            ActiveMarketWindow::AllUsSession => "widget.watch_list.us.traded_quantity",
+            ActiveMarketWindow::Mixed => "widget.watch_list.traded_quantity",
+        }),
+        WatchColumn::Notional => Some(match window {
+            ActiveMarketWindow::AllContinuous => "widget.watch_list.traded_notional_24h",
+            ActiveMarketWindow::AllUsSession => "widget.watch_list.us.traded_notional",
+            ActiveMarketWindow::Mixed => "widget.watch_list.traded_notional",
+        }),
+    }
+}
+
+fn sort_direction_label(dir: SortDirection, lang: &LanguageState) -> SmolStr {
+    match dir {
+        SortDirection::Asc => lang.text("widget.watch_list.sort.asc"),
+        SortDirection::Desc => lang.text("widget.watch_list.sort.desc"),
+    }
+}
+
+fn build_header_tooltip(
+    col: WatchColumn,
+    window: ActiveMarketWindow,
+    sort: Option<WatchListSort>,
+    theme: &Theme,
+    lang: &LanguageState,
+) -> Option<TooltipContent> {
+    let full_key = header_full_key(col, window)?;
+    let title = lang.text(full_key);
+    if col.sort_column().is_none() {
+        return Some(TooltipContent::plain(title));
+    }
+    let click_hint = lang.text("widget.watch_list.sort.click_to_sort");
+    let cur_prefix = lang.text("widget.watch_list.sort.current_prefix");
+    let (sort_desc, is_active_sort) = match sort {
+        None => (lang.text("widget.watch_list.sort.default"), false),
+        Some(active) if col.sort_column() == Some(active.column) => {
+            (sort_direction_label(active.direction, lang), true)
+        }
+        Some(active) => {
+            let active_col = WatchColumn::from_sort_column(active.column);
+            let active_title = header_full_key(active_col, window)
+                .map(|k| lang.text(k))
+                .unwrap_or_default();
+            let dir_lbl = sort_direction_label(active.direction, lang);
+            (format_smolstr!("{active_title} {dir_lbl}"), true)
+        }
+    };
+    let text = format_smolstr!("{title}\n{click_hint} · {cur_prefix}{sort_desc}");
+    let title_end = title.len();
+    let line2_start = title_end + 1;
+    let desc_start = text.len() - sort_desc.len();
+    let p = theme.palette;
+    let spans = vec![
+        TextSpan {
+            start: 0,
+            end: title_end,
+            color: Some(p.text_primary),
+            font_weight: Some(600),
+            font_slant: None,
+            underline: None,
+        },
+        TextSpan {
+            start: line2_start,
+            end: desc_start,
+            color: Some(p.text_muted),
+            font_weight: Some(400),
+            font_slant: None,
+            underline: None,
+        },
+        TextSpan {
+            start: desc_start,
+            end: text.len(),
+            color: Some(if is_active_sort {
+                p.accent
+            } else {
+                p.text_secondary
+            }),
+            font_weight: Some(if is_active_sort { 600 } else { 400 }),
+            font_slant: None,
+            underline: None,
+        },
+    ];
+    Some(TooltipContent::rich(text, spans))
 }
 
 fn header_text_align(col: WatchColumn) -> TextAlign {
     if col.is_right_aligned() {
         TextAlign::End
-    } else if matches!(col, WatchColumn::Sparkline | WatchColumn::RangeBar) {
+    } else if matches!(
+        col,
+        WatchColumn::Pin | WatchColumn::Sparkline | WatchColumn::RangeBar
+    ) {
         TextAlign::Center
     } else {
         TextAlign::Start
@@ -3337,9 +3331,9 @@ fn header_hover_state_style(theme: &Theme) -> NodeStateStyle {
 }
 
 fn header_col_layout(col: WatchColumn, tier: WidthTier) -> LayoutStyle {
-    let mut base = col_track_base(col).gap(px(2.0), px(0.0));
+    let mut base = col_track_base(col);
     if col.sort_column().is_some() {
-        base = base.height(px(HEADER_PILL_HEIGHT_PX));
+        base = base.gap(px(2.0), px(0.0)).height(px(HEADER_PILL_HEIGHT_PX));
     }
     if tier.shows_column(col) {
         base
@@ -3373,7 +3367,20 @@ fn mount_header_col(
     };
     let root = ui.mount_box(parent, header_col_layout(col, tier), root_visual);
     ui.set_a11y(root, accesskit::Role::ColumnHeader, "", None);
-    ui.set_a11y_hidden(root, !tier.shows_column(col));
+    ui.set_a11y_hidden(root, col == WatchColumn::Pin || !tier.shows_column(col));
+
+    if col == WatchColumn::Pin {
+        return HeaderColDom {
+            col,
+            root,
+            label: None,
+            sort_icon: None,
+            last_text: SmolStr::new_static(""),
+            last_sort: None,
+            hovered: false,
+            last_hovered: false,
+        };
+    }
 
     if let Some(sc) = sort_col {
         ui.set_focusable(root, FocusPolicy::TabStop);
@@ -3405,7 +3412,19 @@ fn mount_header_col(
 
     let align = header_text_align(col);
 
-    let (label, sort_icon) = if col.is_right_aligned() {
+    let (label, sort_icon) = if sort_col.is_none() {
+        let lbl = ui.mount_text_styled(
+            root,
+            SmolStr::new_static(""),
+            micro_text_style(&theme, theme.palette.text_muted, align),
+            LayoutStyle::default()
+                .min_width(px(0.0))
+                .flex_shrink(1.0)
+                .overflow_hidden(),
+        );
+        ui.window.set_pointer_transparent(lbl, true);
+        (Some(lbl), None)
+    } else if col.is_right_aligned() {
         let icon = Icon::new(IconName::SortDesc)
             .size(px(10.0))
             .color(theme.palette.accent)
@@ -3426,25 +3445,16 @@ fn mount_header_col(
                 .overflow_hidden(),
         );
         ui.window.set_pointer_transparent(lbl, true);
-        (lbl, icon)
+        (Some(lbl), Some(icon))
     } else {
-        let mut lbl_layout = LayoutStyle::default()
-            .min_width(px(0.0))
-            .flex_shrink(1.0)
-            .overflow_hidden();
-        if col == WatchColumn::Instrument {
-            lbl_layout = lbl_layout.margin(LogicalEdges {
-                left: px(INSTRUMENT_PIN_GUTTER_PX),
-                right: px(0.0),
-                top: px(0.0),
-                bottom: px(0.0),
-            });
-        }
         let lbl = ui.mount_text_styled(
             root,
             SmolStr::new_static(""),
             micro_text_style(&theme, theme.palette.text_muted, align),
-            lbl_layout,
+            LayoutStyle::default()
+                .min_width(px(0.0))
+                .flex_shrink(1.0)
+                .overflow_hidden(),
         );
         ui.window.set_pointer_transparent(lbl, true);
 
@@ -3457,7 +3467,7 @@ fn mount_header_col(
         let _ = ui
             .window
             .set_visual_style(icon, VisualStyle::default().with_opacity(0.0));
-        (lbl, icon)
+        (Some(lbl), Some(icon))
     };
 
     HeaderColDom {
@@ -3608,14 +3618,6 @@ fn wire_table_slot_events(
     }
 }
 
-fn hover_action_pill_visual(theme: &Theme) -> VisualStyle {
-    let p = theme.palette;
-    VisualStyle::default()
-        .with_background(blend_over(p.glass_overlay, p.canvas))
-        .with_border(px(1.0), p.content_border)
-        .with_radius(theme.radius.micro)
-}
-
 fn retry_all_visual(theme: &Theme, visible: bool) -> VisualStyle {
     let p = theme.palette;
     VisualStyle::default()
@@ -3633,18 +3635,6 @@ fn hover_drag_handle_layout(row_h: f32) -> LayoutStyle {
         .size(px(DRAG_HANDLE_W_PX), px(row_h))
         .align_center()
         .justify_center()
-        .overflow_hidden()
-}
-
-fn hover_action_cluster_layout(row_h: f32) -> LayoutStyle {
-    LayoutStyle::default()
-        .row()
-        .absolute()
-        .inset_right_top(px(4.0), px(0.0))
-        .size(px(HOVER_CLUSTER_W_PX), px(row_h))
-        .align_center()
-        .justify_end()
-        .gap(px(3.0), px(0.0))
         .overflow_hidden()
 }
 
@@ -3701,115 +3691,6 @@ fn mount_hover_drag_handle(
     }
 }
 
-fn mount_hover_action_cluster(
-    ui: &mut UiContext<'_>,
-    table_slot: NodeId,
-    row_h: f32,
-    lang: &LanguageState,
-    actions: Rc<RefCell<Vec<ViewAction>>>,
-) -> HoverActionDom {
-    let theme = ui.theme.clone();
-    let cluster = ui.mount_box(
-        table_slot,
-        hover_action_cluster_layout(row_h),
-        VisualStyle::default().with_opacity(0.0),
-    );
-    ui.set_z_index(cluster, OVERLAY_Z_INDEX);
-    ui.window.set_pointer_transparent(cluster, true);
-
-    let (retry_btn, retry_icon) = mount_hover_icon_btn(
-        ui,
-        cluster,
-        IconName::Refresh,
-        theme.palette.warning,
-        lang.text("common.retry"),
-        ViewAction::HoverRetry,
-        Rc::clone(&actions),
-    );
-    let (pin_btn, pin_icon) = mount_hover_icon_btn(
-        ui,
-        cluster,
-        IconName::Pin,
-        theme.palette.text_secondary,
-        lang.text("widget.watch_list.pin"),
-        ViewAction::HoverPin,
-        Rc::clone(&actions),
-    );
-    let (remove_btn, remove_icon) = mount_hover_icon_btn(
-        ui,
-        cluster,
-        IconName::Close,
-        theme.palette.text_secondary,
-        lang.text("widget.watch_list.remove"),
-        ViewAction::HoverRemove,
-        actions,
-    );
-
-    HoverActionDom {
-        cluster,
-        retry_btn,
-        retry_icon,
-        pin_btn,
-        pin_icon,
-        remove_btn,
-        remove_icon,
-        visible: false,
-        retry_visible: false,
-        last_pinned: false,
-        last_y: -1.0,
-        last_symbol: SmolStr::new_static(""),
-    }
-}
-
-fn mount_hover_icon_btn(
-    ui: &mut UiContext<'_>,
-    parent: NodeId,
-    icon_name: IconName,
-    color: Color,
-    a11y_label: SmolStr,
-    action: ViewAction,
-    actions: Rc<RefCell<Vec<ViewAction>>>,
-) -> (NodeId, NodeId) {
-    let theme = ui.theme.clone();
-    let btn = ui.mount_box(
-        parent,
-        LayoutStyle::default()
-            .row()
-            .size(px(HOVER_ACTION_BTN_PX), px(HOVER_ACTION_BTN_PX))
-            .flex_shrink(0.0)
-            .align_center()
-            .justify_center()
-            .overflow_hidden(),
-        hover_action_pill_visual(&theme),
-    );
-    ui.set_a11y(btn, accesskit::Role::Button, a11y_label, None);
-    ui.set_cursor(btn, Cursor::Pointer);
-    ui.window.set_pointer_transparent(btn, true);
-    ui.set_a11y_hidden(btn, true);
-
-    let icon = Icon::new(icon_name)
-        .size(px(11.0))
-        .color(color)
-        .mount(ui, btn);
-    ui.window.set_pointer_transparent(icon, true);
-
-    ui.window.on_event(btn, EventPhase::Target, move |ev, _| {
-        if let RoutedEvent::PointerDown {
-            button: PointerButton::Primary,
-            ..
-        } = ev.event
-        {
-            return Propagation::Stop;
-        }
-        Propagation::Continue
-    });
-    wire_click_handler(ui, btn, false, move || {
-        actions.borrow_mut().push(action.clone());
-    });
-
-    (btn, icon)
-}
-
 fn mount_row_slot(
     ui: &mut UiContext<'_>,
     backdrop_layer: NodeId,
@@ -3844,14 +3725,15 @@ fn mount_row_slot(
     );
     ui.set_a11y_hidden(row_node, true);
 
-    let c0 = mount_row_cell(ui, row_node, WatchColumn::Instrument, tier);
-    let c1 = mount_row_cell(ui, row_node, WatchColumn::Sparkline, tier);
-    let c2 = mount_row_cell(ui, row_node, WatchColumn::Price, tier);
-    let c3 = mount_row_cell(ui, row_node, WatchColumn::Change, tier);
-    let c4 = mount_row_cell(ui, row_node, WatchColumn::ChangePercent, tier);
-    let c5 = mount_row_cell(ui, row_node, WatchColumn::RangeBar, tier);
-    let c6 = mount_row_cell(ui, row_node, WatchColumn::Volume, tier);
-    let c7 = mount_row_cell(ui, row_node, WatchColumn::Notional, tier);
+    let c0 = mount_row_cell(ui, row_node, WatchColumn::Pin, tier);
+    let c1 = mount_row_cell(ui, row_node, WatchColumn::Instrument, tier);
+    let c2 = mount_row_cell(ui, row_node, WatchColumn::Sparkline, tier);
+    let c3 = mount_row_cell(ui, row_node, WatchColumn::Price, tier);
+    let c4 = mount_row_cell(ui, row_node, WatchColumn::Change, tier);
+    let c5 = mount_row_cell(ui, row_node, WatchColumn::ChangePercent, tier);
+    let c6 = mount_row_cell(ui, row_node, WatchColumn::RangeBar, tier);
+    let c7 = mount_row_cell(ui, row_node, WatchColumn::Volume, tier);
+    let c8 = mount_row_cell(ui, row_node, WatchColumn::Notional, tier);
 
     let pin_icon = Icon::new(IconName::Pin)
         .size(px(PIN_ICON_SIZE_PX))
@@ -3866,12 +3748,12 @@ fn mount_row_slot(
     let venue_icon = Icon::new(IconName::BrandBinance)
         .size(px(12.0))
         .color(p.text_secondary)
-        .mount(ui, c0);
+        .mount(ui, c1);
     ui.window.set_pointer_transparent(venue_icon, true);
     ui.set_a11y_hidden(venue_icon, true);
 
     let symbol_node = ui.mount_text_styled(
-        c0,
+        c1,
         SmolStr::new_static(""),
         label_text_style(&theme, p.text_primary),
         LayoutStyle::default()
@@ -3883,7 +3765,7 @@ fn mount_row_slot(
     ui.window.set_pointer_transparent(symbol_node, true);
 
     let health_dot = ui.mount_box(
-        c0,
+        c1,
         LayoutStyle::default()
             .size(px(5.0), px(5.0))
             .flex_shrink(0.0),
@@ -3896,7 +3778,7 @@ fn mount_row_slot(
     ui.set_a11y_hidden(health_dot, true);
 
     let price_node = ui.mount_text_styled(
-        c2,
+        c3,
         SmolStr::new_static(""),
         numeric_cell_style(&theme, p.text_primary),
         LayoutStyle::default()
@@ -3907,7 +3789,7 @@ fn mount_row_slot(
     ui.window.set_pointer_transparent(price_node, true);
 
     let change_node = ui.mount_text_styled(
-        c3,
+        c4,
         SmolStr::new_static(""),
         numeric_cell_style(&theme, p.text_secondary),
         LayoutStyle::default()
@@ -3917,25 +3799,10 @@ fn mount_row_slot(
     );
     ui.window.set_pointer_transparent(change_node, true);
 
-    let pct_pill = ui.mount_box(
-        c4,
-        LayoutStyle::default()
-            .row()
-            .width(px(PCT_PILL_W_PX))
-            .height(px(PCT_PILL_H_PX))
-            .flex_shrink(0.0)
-            .align_center()
-            .justify_center()
-            .overflow_hidden(),
-        VisualStyle::default()
-            .with_background(p.control_subtle)
-            .with_radius(theme.radius.micro),
-    );
-    ui.window.set_pointer_transparent(pct_pill, true);
     let pct_text = ui.mount_text_styled(
-        pct_pill,
+        c5,
         SmolStr::new_static(""),
-        pct_pill_text_style(&theme, p.text_secondary),
+        numeric_cell_style(&theme, p.text_secondary),
         LayoutStyle::default()
             .width_percent(1.0)
             .min_width(px(0.0))
@@ -3944,7 +3811,7 @@ fn mount_row_slot(
     ui.window.set_pointer_transparent(pct_text, true);
 
     let range_na = ui.mount_text_styled(
-        c5,
+        c6,
         SmolStr::new_static(""),
         micro_text_style(&theme, p.text_muted, TextAlign::Center),
         LayoutStyle::default().width_percent(1.0).overflow_hidden(),
@@ -3953,7 +3820,7 @@ fn mount_row_slot(
     ui.set_a11y_hidden(range_na, true);
 
     let volume_node = ui.mount_text_styled(
-        c6,
+        c7,
         SmolStr::new_static(""),
         numeric_cell_style(&theme, p.text_primary),
         LayoutStyle::default()
@@ -3964,7 +3831,7 @@ fn mount_row_slot(
     ui.window.set_pointer_transparent(volume_node, true);
 
     let notional_node = ui.mount_text_styled(
-        c7,
+        c8,
         SmolStr::new_static(""),
         numeric_cell_style(&theme, p.text_primary),
         LayoutStyle::default()
@@ -3985,7 +3852,7 @@ fn mount_row_slot(
             .height_percent(1.0)
             .padding(LogicalEdges {
                 left: px(160.0),
-                right: px(ROW_PAD_RIGHT_PX),
+                right: px(ROW_PAD_RIGHT_PX + CELL_EDGE_INSET_PX),
                 top: px(6.0),
                 bottom: px(0.0),
             })
@@ -3997,14 +3864,13 @@ fn mount_row_slot(
     RowSlotDom {
         flash_bar,
         row_node,
-        cells: [c0, c1, c2, c3, c4, c5, c6, c7],
+        cells: [c0, c1, c2, c3, c4, c5, c6, c7, c8],
         pin_icon,
         venue_icon,
         symbol_node,
         health_dot,
         price_node,
         change_node,
-        pct_pill,
         pct_text,
         range_na,
         volume_node,
@@ -4263,20 +4129,12 @@ fn sync_row_slot(
 
     if dir_changed || slot.last_pct.as_str() != pct_text {
         slot.last_pct = SmolStr::new(pct_text);
-        let (pill_bg, pill_fg) = match dir {
-            PriceDirection::Up => (p.market_up_soft, p.market_up),
-            PriceDirection::Down => (p.market_down_soft, p.market_down),
-            PriceDirection::Flat => (p.control_subtle, p.text_secondary),
-        };
-        let _ = window.set_visual_style(
-            slot.pct_pill,
-            VisualStyle::default()
-                .with_background(pill_bg)
-                .with_radius(theme.radius.micro),
-        );
         window.set_text_content_paint_only(
             slot.pct_text,
-            TextContent::styled(slot.last_pct.clone(), pct_pill_text_style(theme, pill_fg)),
+            TextContent::styled(
+                slot.last_pct.clone(),
+                numeric_cell_style(theme, delta_color),
+            ),
         );
     }
 
@@ -4465,15 +4323,9 @@ fn sync_placeholder_cells(
     }
     if force || slot.last_pct != empty.text {
         slot.last_pct = empty.text.clone();
-        let _ = window.set_visual_style(
-            slot.pct_pill,
-            VisualStyle::default()
-                .with_background(theme.palette.control_subtle)
-                .with_radius(theme.radius.micro),
-        );
         window.set_text_content_paint_only(
             slot.pct_text,
-            TextContent::styled(empty.text.clone(), pct_pill_text_style(theme, muted)),
+            TextContent::styled(empty.text.clone(), numeric_cell_style(theme, muted)),
         );
     }
     if force || slot.last_volume != empty.text {
@@ -4512,7 +4364,6 @@ fn clear_numeric_cells(window: &mut Window, slot: &mut RowSlotDom) {
     window.set_text_paint_only(slot.price_node, "");
     window.set_text_paint_only(slot.change_node, "");
     window.set_text_paint_only(slot.pct_text, "");
-    let _ = window.set_visual_style(slot.pct_pill, VisualStyle::default());
     window.set_text_paint_only(slot.volume_node, "");
     window.set_text_paint_only(slot.notional_node, "");
     window.set_text_paint_only(slot.range_na, "");
@@ -4723,16 +4574,6 @@ fn numeric_cell_style(theme: &Theme, color: Color) -> TextStyle {
     ts.tabular_nums = true;
     ts.wrap = TextWrap::NoWrap;
     ts.overflow = TextOverflow::Ellipsis;
-    ts.max_lines = Some(1);
-    ts
-}
-
-fn pct_pill_text_style(theme: &Theme, color: Color) -> TextStyle {
-    let mut ts = theme.text_style(TextRole::Numeric, color);
-    ts.align = TextAlign::Center;
-    ts.tabular_nums = true;
-    ts.wrap = TextWrap::NoWrap;
-    ts.overflow = TextOverflow::Clip;
     ts.max_lines = Some(1);
     ts
 }

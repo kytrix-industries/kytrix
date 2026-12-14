@@ -59,6 +59,7 @@ pub struct WatchListWidget {
     scroll_row_offset: usize,
     pointer_pos: Option<LogicalPoint>,
     hover_target: Option<HoverRowTarget>,
+    context_menu_row: Option<UniverseId>,
     drag_state: Option<DragReorderState>,
     renaming_list_idx: Option<usize>,
     last_host_catalog_gen: u64,
@@ -127,18 +128,6 @@ impl WatchListWidget {
         self.view.retry_all_btn()
     }
 
-    pub const fn hover_pin_btn_node(&self) -> NodeId {
-        self.view.hover_pin_btn()
-    }
-
-    pub const fn hover_retry_btn_node(&self) -> NodeId {
-        self.view.hover_retry_btn()
-    }
-
-    pub const fn hover_remove_btn_node(&self) -> NodeId {
-        self.view.hover_remove_btn()
-    }
-
     pub const fn hover_drag_handle_node(&self) -> NodeId {
         self.view.hover_drag_handle()
     }
@@ -151,8 +140,12 @@ impl WatchListWidget {
         self.view.header_col_node(col)
     }
 
-    pub fn header_label_node(&self, col: WatchColumn) -> NodeId {
+    pub fn header_label_node(&self, col: WatchColumn) -> Option<NodeId> {
         self.view.header_label_node(col)
+    }
+
+    pub fn header_sort_icon_node(&self, col: WatchColumn) -> Option<NodeId> {
+        self.view.header_sort_icon_node(col)
     }
 
     pub fn polarity_btn_node(&self, polarity: FilterPolarity) -> NodeId {
@@ -173,6 +166,18 @@ impl WatchListWidget {
 
     pub fn row_venue_icon_node(&self, slot: usize) -> Option<NodeId> {
         self.view.row_venue_icon_node(slot)
+    }
+
+    pub fn row_price_node(&self, slot: usize) -> Option<NodeId> {
+        self.view.row_price_node(slot)
+    }
+
+    pub fn row_change_node(&self, slot: usize) -> Option<NodeId> {
+        self.view.row_change_node(slot)
+    }
+
+    pub fn row_pct_node(&self, slot: usize) -> Option<NodeId> {
+        self.view.row_pct_node(slot)
     }
 
     pub fn row_volume_node(&self, slot: usize) -> Option<NodeId> {
@@ -197,14 +202,6 @@ impl WatchListWidget {
 
     pub const fn selected_accent_node(&self) -> NodeId {
         self.view.selected_accent_node()
-    }
-
-    pub const fn hover_pin_icon_node(&self) -> NodeId {
-        self.view.hover_pin_icon_node()
-    }
-
-    pub const fn hover_action_cluster_node(&self) -> NodeId {
-        self.view.hover_action_cluster_node()
     }
 
     pub fn table_chart_canvas_node(&self) -> NodeId {
@@ -279,7 +276,23 @@ impl WatchListWidget {
     }
 
     fn is_hover_frozen(&self) -> bool {
-        self.pointer_pos.is_some() || self.drag_state.is_some()
+        self.pointer_pos.is_some() || self.drag_state.is_some() || self.context_menu_row.is_some()
+    }
+
+    fn close_active_popup(&mut self, window: &mut ui::app::Window) {
+        self.context_menu_row = None;
+        self.view.close_popup(window);
+    }
+
+    fn visible_target_for_id(&self, id: UniverseId) -> Option<HoverRowTarget> {
+        let projected = self.engine.projected();
+        let proj_idx = projected.iter().position(|&pid| pid == id)?;
+        let visible_slot = proj_idx.checked_sub(self.scroll_row_offset)?;
+        (visible_slot < self.view.visible_count()).then_some(HoverRowTarget {
+            visible_slot,
+            projected_index: proj_idx,
+            id,
+        })
     }
 
     fn ensure_service(&mut self, ctx: &WidgetContext<'_>) {
@@ -418,13 +431,21 @@ impl WatchListWidget {
         let dragging = self.drag_state.is_some();
         let popup_open = self.view.active_popup_root().is_some();
         let theme = ctx.ui.theme.clone();
+        let effective_hover = if dragging {
+            None
+        } else if let Some(ctx_id) = self.context_menu_row {
+            self.visible_target_for_id(ctx_id)
+        } else if popup_open {
+            None
+        } else {
+            self.hover_target
+        };
         self.view.sync_hover_overlays(
             ctx.ui.window,
             &theme,
-            &ctx.host.language,
             &self.engine,
-            self.hover_target,
-            dragging || popup_open,
+            effective_hover,
+            !dragging && !popup_open,
         );
 
         if dragging || popup_open {
@@ -523,7 +544,12 @@ impl WatchListWidget {
         self.sync_hover_and_card(ctx);
     }
 
-    fn sync_live_view(&mut self, ctx: &mut WidgetContext<'_>, allow_flash: bool) {
+    fn sync_live_view(
+        &mut self,
+        ctx: &mut WidgetContext<'_>,
+        allow_flash: bool,
+        force_hover_sync: bool,
+    ) {
         let cap = self.clamp_scroll(ctx);
         let theme = ctx.ui.theme.clone();
         self.view.sync_rows(
@@ -548,7 +574,7 @@ impl WatchListWidget {
             false,
             false,
         );
-        if self.hover_target.is_some() {
+        if force_hover_sync || self.hover_target.is_some() || self.context_menu_row.is_some() {
             self.refresh_hover_target(ctx);
             self.sync_hover_and_card(ctx);
         }
@@ -957,6 +983,7 @@ impl Widget for WatchListWidget {
             scroll_row_offset: 0,
             pointer_pos: None,
             hover_target: None,
+            context_menu_row: None,
             drag_state: None,
             renaming_list_idx: None,
             last_host_catalog_gen: ctx.host.catalog.generation(),
@@ -1044,7 +1071,7 @@ impl Widget for WatchListWidget {
                         }
                     }
                     ViewAction::SwitchList(idx) => {
-                        self.view.close_popup(ctx.ui.window);
+                        self.close_active_popup(ctx.ui.window);
                         self.view.end_rename_input(&mut ctx.ui);
                         self.renaming_list_idx = None;
                         if self.engine.switch_list(idx, now_s) {
@@ -1056,7 +1083,7 @@ impl Widget for WatchListWidget {
                         }
                     }
                     ViewAction::CreateList => {
-                        self.view.close_popup(ctx.ui.window);
+                        self.close_active_popup(ctx.ui.window);
                         let num = self.engine.lists().len() + 1;
                         let name = t!(
                             ctx.host.language.translate(),
@@ -1079,7 +1106,7 @@ impl Widget for WatchListWidget {
                         }
                     }
                     ViewAction::BeginRenameList(idx) => {
-                        self.view.close_popup(ctx.ui.window);
+                        self.close_active_popup(ctx.ui.window);
                         if let Some(list) = self.engine.lists().get(idx) {
                             let cur = list.display_name(&ctx.host.language);
                             self.renaming_list_idx = Some(idx);
@@ -1101,7 +1128,7 @@ impl Widget for WatchListWidget {
                         self.view.end_rename_input(&mut ctx.ui);
                     }
                     ViewAction::DeleteList(idx) => {
-                        self.view.close_popup(ctx.ui.window);
+                        self.close_active_popup(ctx.ui.window);
                         if let Some(stopped) = self.engine.delete_list(idx, now_s) {
                             if let Some(service) = &self.service {
                                 for key in stopped {
@@ -1116,6 +1143,7 @@ impl Widget for WatchListWidget {
                         }
                     }
                     ViewAction::OpenTabContextMenu(idx, pos) => {
+                        self.context_menu_row = None;
                         let can_delete = self.engine.lists().len() > 1;
                         self.view.open_tab_context_menu(
                             &mut ctx.ui,
@@ -1152,6 +1180,7 @@ impl Widget for WatchListWidget {
                         }
                     }
                     ViewAction::OpenVenueMenu => {
+                        self.context_menu_row = None;
                         self.view.open_venue_filter_menu(
                             &mut ctx.ui,
                             &ctx.host.language,
@@ -1160,7 +1189,7 @@ impl Widget for WatchListWidget {
                         need_hover_sync = true;
                     }
                     ViewAction::SetVenueFilter(venue) => {
-                        self.view.close_popup(ctx.ui.window);
+                        self.close_active_popup(ctx.ui.window);
                         if self.engine.set_venue_filter(venue, now_s) {
                             self.scroll_offset_px = 0.0;
                             self.scroll_row_offset = 0;
@@ -1198,14 +1227,14 @@ impl Widget for WatchListWidget {
                         self.pointer_pos = None;
                         self.hover_target = None;
                         need_hover_sync = true;
-                        if self.drag_state.is_none()
+                        if !self.is_hover_frozen()
                             && self.engine.flush_pending_sort(now_s, false, true)
                         {
                             need_live_sync = true;
                         }
                     }
                     ViewAction::ClickSlot(slot_hint) => {
-                        self.view.close_popup(ctx.ui.window);
+                        self.close_active_popup(ctx.ui.window);
                         let target_id = if slot_hint != usize::MAX {
                             self.engine
                                 .projected()
@@ -1232,6 +1261,7 @@ impl Widget for WatchListWidget {
                             self.hover_target.map(|t| t.id)
                         };
                         if let Some(id) = target_id {
+                            self.context_menu_row = Some(id);
                             self.view.open_row_context_menu(
                                 &mut ctx.ui,
                                 &ctx.host.language,
@@ -1296,8 +1326,13 @@ impl Widget for WatchListWidget {
                     }
                     ViewAction::EscapePressed => {
                         if self.view.active_popup_root().is_some() {
-                            self.view.close_popup(ctx.ui.window);
+                            self.close_active_popup(ctx.ui.window);
                             need_hover_sync = true;
+                            if !self.is_hover_frozen()
+                                && self.engine.flush_pending_sort(now_s, false, true)
+                            {
+                                need_live_sync = true;
+                            }
                         } else if self.renaming_list_idx.is_some() {
                             self.renaming_list_idx = None;
                             self.view.end_rename_input(&mut ctx.ui);
@@ -1309,30 +1344,8 @@ impl Widget for WatchListWidget {
                             need_full_sync = true;
                         }
                     }
-                    ViewAction::HoverPin => {
-                        if let Some(t) = self.hover_target
-                            && self.engine.toggle_pin_in_active(t.id, now_s)
-                        {
-                            ctx.mark_config_dirty();
-                            need_live_sync = true;
-                            need_hover_sync = true;
-                        }
-                    }
-                    ViewAction::HoverRetry => {
-                        if let Some(t) = self.hover_target {
-                            self.handle_retry_id(t.id, ctx);
-                            need_live_sync = true;
-                            need_hover_sync = true;
-                        }
-                    }
-                    ViewAction::HoverRemove => {
-                        if let Some(t) = self.hover_target {
-                            self.handle_remove_active_id(t.id, ctx);
-                            need_full_sync = true;
-                        }
-                    }
                     ViewAction::ContextPin(id) => {
-                        self.view.close_popup(ctx.ui.window);
+                        self.close_active_popup(ctx.ui.window);
                         if self.engine.toggle_pin_in_active(id, now_s) {
                             ctx.mark_config_dirty();
                             need_live_sync = true;
@@ -1340,14 +1353,14 @@ impl Widget for WatchListWidget {
                         }
                     }
                     ViewAction::ContextMoveTo(id, target_idx) => {
-                        self.view.close_popup(ctx.ui.window);
+                        self.close_active_popup(ctx.ui.window);
                         if self.engine.move_to_list(id, target_idx, now_s).is_ok() {
                             ctx.mark_config_dirty();
                             need_full_sync = true;
                         }
                     }
                     ViewAction::ContextCopyTo(id, target_idx) => {
-                        self.view.close_popup(ctx.ui.window);
+                        self.close_active_popup(ctx.ui.window);
                         match self.engine.copy_to_list(id, target_idx, now_s) {
                             Ok(()) => {
                                 self.feedback_banner = None;
@@ -1361,25 +1374,30 @@ impl Widget for WatchListWidget {
                         }
                     }
                     ViewAction::ContextCopySymbol(id) => {
-                        self.view.close_popup(ctx.ui.window);
+                        self.close_active_popup(ctx.ui.window);
                         if let Some(entry) = self.engine.entry(id) {
                             ctx.host.set_clipboard(entry.instrument_label.as_str());
                         }
                         need_hover_sync = true;
+                        if !self.is_hover_frozen()
+                            && self.engine.flush_pending_sort(now_s, false, true)
+                        {
+                            need_live_sync = true;
+                        }
                     }
                     ViewAction::ContextRetry(id) => {
-                        self.view.close_popup(ctx.ui.window);
+                        self.close_active_popup(ctx.ui.window);
                         self.handle_retry_id(id, ctx);
                         need_live_sync = true;
                         need_hover_sync = true;
                     }
                     ViewAction::ContextRemoveActive(id) => {
-                        self.view.close_popup(ctx.ui.window);
+                        self.close_active_popup(ctx.ui.window);
                         self.handle_remove_active_id(id, ctx);
                         need_full_sync = true;
                     }
                     ViewAction::ContextRemoveAll(id) => {
-                        self.view.close_popup(ctx.ui.window);
+                        self.close_active_popup(ctx.ui.window);
                         self.handle_remove_all_id(id, ctx);
                         need_full_sync = true;
                     }
@@ -1392,8 +1410,14 @@ impl Widget for WatchListWidget {
                         need_hover_sync = true;
                     }
                     ViewAction::PopupDismissed => {
+                        self.context_menu_row = None;
                         self.view.handle_popup_dismissed(ctx.ui.window);
                         need_hover_sync = true;
+                        if !self.is_hover_frozen()
+                            && self.engine.flush_pending_sort(now_s, false, true)
+                        {
+                            need_live_sync = true;
+                        }
                     }
                 }
             }
@@ -1406,7 +1430,7 @@ impl Widget for WatchListWidget {
         if need_full_sync || tier_changed || geom_changed {
             self.sync_all_view(ctx, allow_flash, snap_footer || geom_changed, tier_changed);
         } else if need_live_sync {
-            self.sync_live_view(ctx, allow_flash);
+            self.sync_live_view(ctx, allow_flash, need_hover_sync);
         } else if need_hover_sync {
             self.refresh_hover_target(ctx);
             self.sync_hover_and_card(ctx);
@@ -1456,6 +1480,7 @@ impl Widget for WatchListWidget {
             service.shutdown();
         }
         self.active_picker.take();
+        self.context_menu_row = None;
         self.view.unmount(ctx.ui.window);
         self.hover_card.unmount(ctx.ui.window);
         ctx.ui.clear_children(self.toolbar_slot);

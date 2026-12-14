@@ -21,11 +21,12 @@ use market_model::{
 };
 use smol_str::{SmolStr, format_smolstr};
 use ui::{
-    event::{InputKind, Modifiers, ScrollDelta, ScrollPhase},
+    event::{InputKind, KeyCode, Modifiers, PointerButton, ScrollDelta, ScrollPhase},
     headless::HeadlessBackend,
     math::{LogicalPoint, LogicalSize, ScaleFactor, px},
     reactive::ReactiveRuntime,
     runtime::types::Dispatcher,
+    style::Cursor,
     theme::{ThemeConfig, ThemeSignal},
 };
 use watch_list::{
@@ -881,6 +882,149 @@ fn perf_gate_suite() {
         actual: resize_max_err,
         limit: 1,
         passed: resize_max_err <= 1,
+    });
+
+    let (cur_slot, pin_hdr_rect, price_hdr_rect) = {
+        let wl = harness
+            .manager
+            .stage()
+            .pane_widget_ref::<WatchListWidget>(&pane_id)
+            .expect("wl");
+        (
+            harness.rect_of(wl.table_slot_node()),
+            harness.rect_of(wl.header_col_node(WatchColumn::Pin)),
+            harness.rect_of(wl.header_col_node(WatchColumn::Price)),
+        )
+    };
+    let mut cursor_violations = 0u64;
+    for sample_y in [14.0_f32, 42.0, 98.0] {
+        let out = harness.headless.inject_input(
+            harness.win,
+            InputKind::PointerMove {
+                position: LogicalPoint::new(
+                    px(cur_slot.origin.x.value() + 140.0),
+                    px(cur_slot.origin.y.value() + sample_y),
+                ),
+                modifiers: Modifiers::empty(),
+            },
+        );
+        if out.cursor != Cursor::Default {
+            cursor_violations += 1;
+        }
+    }
+    let pin_hdr_out = harness.headless.inject_input(
+        harness.win,
+        InputKind::PointerMove {
+            position: LogicalPoint::new(
+                px(pin_hdr_rect.origin.x.value() + pin_hdr_rect.size.width.value() * 0.5),
+                px(pin_hdr_rect.origin.y.value() + pin_hdr_rect.size.height.value() * 0.5),
+            ),
+            modifiers: Modifiers::empty(),
+        },
+    );
+    if pin_hdr_out.cursor != Cursor::Default {
+        cursor_violations += 1;
+    }
+    let price_hdr_out = harness.headless.inject_input(
+        harness.win,
+        InputKind::PointerMove {
+            position: LogicalPoint::new(
+                px(price_hdr_rect.origin.x.value() + price_hdr_rect.size.width.value() * 0.5),
+                px(price_hdr_rect.origin.y.value() + price_hdr_rect.size.height.value() * 0.5),
+            ),
+            modifiers: Modifiers::empty(),
+        },
+    );
+    if price_hdr_out.cursor != Cursor::Pointer {
+        cursor_violations += 1;
+    }
+    invariants.push(Invariant {
+        name: "watch_list_table_row_default_cursor",
+        actual: cursor_violations,
+        limit: 0,
+        passed: cursor_violations == 0,
+    });
+
+    let ctx_pt = LogicalPoint::new(
+        px(cur_slot.origin.x.value() + 140.0),
+        px(cur_slot.origin.y.value() + 42.0),
+    );
+    harness.headless.inject_input(
+        harness.win,
+        InputKind::PointerMove {
+            position: ctx_pt,
+            modifiers: Modifiers::empty(),
+        },
+    );
+    harness.pump_frame(16.6);
+    harness.headless.inject_input(
+        harness.win,
+        InputKind::PointerDown {
+            position: ctx_pt,
+            button: PointerButton::Secondary,
+            modifiers: Modifiers::empty(),
+        },
+    );
+    harness.headless.inject_input(
+        harness.win,
+        InputKind::PointerUp {
+            position: ctx_pt,
+            button: PointerButton::Secondary,
+            modifiers: Modifiers::empty(),
+        },
+    );
+    harness.pump_frames(2, 16.6);
+    let (popup_items, hover_veil_node, hover_edge_node) = {
+        let wl = harness
+            .manager
+            .stage()
+            .pane_widget_ref::<WatchListWidget>(&pane_id)
+            .expect("wl");
+        let root = wl.active_popup_root().expect("row context menu popup");
+        let items = harness.window().children(root);
+        (items, wl.hover_veil_node(), wl.hover_edge_node())
+    };
+    let mut ctx_hover_violations = 0u64;
+    if popup_items.is_empty() {
+        ctx_hover_violations += 1;
+    }
+    for item in popup_items.into_iter().take(2) {
+        let r = harness.rect_of(item);
+        harness.headless.inject_input(
+            harness.win,
+            InputKind::PointerMove {
+                position: LogicalPoint::new(
+                    px(r.origin.x.value() + r.size.width.value() * 0.5),
+                    px(r.origin.y.value() + r.size.height.value() * 0.5),
+                ),
+                modifiers: Modifiers::empty(),
+            },
+        );
+        let out = harness.pump_frame(16.6);
+        if out.did_layout {
+            ctx_hover_violations += 1;
+        }
+        let veil_op = harness
+            .window()
+            .node_motion(hover_veil_node)
+            .opacity
+            .unwrap_or(0.0);
+        let edge_op = harness
+            .window()
+            .node_motion(hover_edge_node)
+            .opacity
+            .unwrap_or(0.0);
+        if veil_op < 0.99 || edge_op < 0.99 {
+            ctx_hover_violations += 1;
+        }
+    }
+    harness.key_tap(KeyCode::Escape, Modifiers::empty());
+    harness.pump_frames(2, 16.6);
+    invariants.push(Invariant {
+        name: "watch_list_context_menu_hover_retained",
+        actual: ctx_hover_violations,
+        limit: 0,
+        passed: ctx_hover_violations == 0,
     });
 
     println!(

@@ -1189,6 +1189,20 @@ widget:
     change_percent: 涨跌幅
     change_percent_24h: 24h 涨跌幅
     clear_filter: 清空筛选
+    col:
+      change: 涨跌额
+      change_24h: 24h 涨跌额
+      change_percent: 涨跌幅
+      change_percent_24h: 24h 涨跌幅
+      range: 价格区间
+      traded_notional: 成交额
+      traded_notional_24h: 24h 成交额
+      traded_quantity: 成交量
+      traded_quantity_24h: 24h 成交量
+      us_change: 当日涨跌额
+      us_change_percent: 当日涨跌幅
+      us_traded_notional: 当日成交额
+      us_traded_quantity: 当日成交量
     contracts: 合约
     copy_symbol: 复制代码
     copy_to: 复制到
@@ -1213,13 +1227,19 @@ widget:
     open: 开盘价
     outcome_tokens: 结果代币
     pin: 置顶
-    range: 区间
+    range: 价格区间
     remove: 移除
     remove_from_all: 从全部列表移除
     remove_from_list: 从当前列表移除
     rename_list: 重命名列表
     retry_all_failed: '重试异常 (%{count})'
     search_placeholder: 筛选代码或交易所…
+    sort:
+      asc: 升序
+      click_to_sort: 点击可排序
+      current_prefix: '当前：'
+      default: 默认排序
+      desc: 降序
     sparkline: 走势
     status: 行情状态
     status_failed: 不可用

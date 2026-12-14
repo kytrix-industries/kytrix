@@ -1189,6 +1189,20 @@ widget:
     change_percent: 'Change %'
     change_percent_24h: '24h Change %'
     clear_filter: Clear filter
+    col:
+      change: Chg
+      change_24h: 24h Chg
+      change_percent: 'Chg%'
+      change_percent_24h: '24h %'
+      range: Range
+      traded_notional: Val
+      traded_notional_24h: 24h Val
+      traded_quantity: Vol
+      traded_quantity_24h: 24h Vol
+      us_change: 1D Chg
+      us_change_percent: '1D %'
+      us_traded_notional: 1D Val
+      us_traded_quantity: 1D Vol
     contracts: Contracts
     copy_symbol: Copy symbol
     copy_to: Copy to
@@ -1213,13 +1227,19 @@ widget:
     open: Open
     outcome_tokens: Outcome tokens
     pin: Pin to top
-    range: Range
+    range: Price Range
     remove: Remove
     remove_from_all: Remove from all lists
     remove_from_list: Remove from list
     rename_list: Rename list
     retry_all_failed: 'Retry (%{count})'
     search_placeholder: Filter symbol or venue…
+    sort:
+      asc: Asc
+      click_to_sort: Click to sort
+      current_prefix: 'Current: '
+      default: Default
+      desc: Desc
     sparkline: Trend
     status: Feed
     status_failed: Unavailable
