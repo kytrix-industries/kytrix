@@ -9,7 +9,14 @@ use ui::{
     animation::{Easing, PropertyKind, RepeatMode, SpringConfig, TransitionCurve},
     app::Window,
     color::Color,
-    controls::input::TextInput,
+    controls::{
+        button::{
+            IconButton, IconButtonNodes, IconButtonStyle, SegmentedControl, SegmentedControlHandle,
+            SegmentedOption,
+        },
+        input::TextInput,
+        select::{Select, SelectOption, SelectTone},
+    },
     event::{KeyCode, PointerButton},
     interaction::{
         EventPhase, PopupAlign, PopupId, PopupKind, PopupPlacement, PopupSide, Propagation,
@@ -52,7 +59,6 @@ use crate::{
     },
 };
 
-pub const FILTER_BAR_HEIGHT_PX: f32 = 28.0;
 pub const HEADER_HEIGHT_PX: f32 = 24.0;
 pub const SUMMARY_BAR_HEIGHT_PX: f32 = 28.0;
 pub const MEDIUM_BREAKPOINT_PX: f32 = 440.0;
@@ -60,13 +66,13 @@ pub const WIDE_BREAKPOINT_PX: f32 = 600.0;
 pub const SPLIT_TIME_BREAKPOINT_PX: f32 = 580.0;
 pub const SUMMARY_USD_BREAKPOINT_PX: f32 = 460.0;
 
-const FIXED_BODY_CHROME_PX: f32 =
-    FILTER_BAR_HEIGHT_PX + 1.0 + HEADER_HEIGHT_PX + 1.0 + 1.0 + SUMMARY_BAR_HEIGHT_PX;
+const FILTER_BAR_PAD_X_PX: f32 = 6.0;
+const FILTER_BAR_PAD_Y_PX: f32 = 3.0;
+const FILTER_BAR_GAP_PX: f32 = 4.0;
+const SEARCH_MIN_WIDTH_PX: f32 = 72.0;
 const BANNER_ALLOWANCE_PX: f32 = 44.0;
-const MODE_BUTTON_SIZE_PX: f32 = 22.0;
 const LARGE_ACCENT_WIDTH_PX: f32 = 2.0;
 const WHALE_ACCENT_WIDTH_PX: f32 = 3.0;
-const SELECTED_ACCENT_WIDTH_PX: f32 = 2.0;
 const JUMP_PILL_Z_INDEX: i32 = 12;
 const EMPTY_NOTICE_Z_INDEX: i32 = 8;
 const POPUP_Z_INDEX: i32 = 940;
@@ -75,10 +81,24 @@ const DOMINANCE_GAP_PX: f32 = 1.5;
 const DOMINANCE_SPRING_STIFFNESS: f64 = 300.0;
 const HOVER_ROW_OPACITY: f32 = 0.036;
 const HOVER_EDGE_LINE_OPACITY: f32 = 0.45;
-const SELECTED_ROW_OPACITY: f32 = 0.085;
 const VENUE_BTN_WIDTH_PX: f32 = 76.0;
 const NOTIONAL_BTN_WIDTH_PX: f32 = 66.0;
-const WINDOW_BTN_WIDTH_PX: f32 = 48.0;
+
+pub fn filter_control_height(theme: &Theme) -> f32 {
+    theme.density.control_xs.value() + 4.0
+}
+
+pub fn filter_bar_height(theme: &Theme) -> f32 {
+    filter_control_height(theme) + FILTER_BAR_PAD_Y_PX * 2.0
+}
+
+fn fixed_body_chrome_px(theme: &Theme) -> f32 {
+    filter_bar_height(theme) + 1.0 + HEADER_HEIGHT_PX + 1.0 + 1.0 + SUMMARY_BAR_HEIGHT_PX
+}
+
+fn mode_seg_fallback_width(theme: &Theme) -> f32 {
+    theme.density.control_xs.value() * 4.0 + 10.0
+}
 
 pub const fn split_time_breakpoint_px() -> f32 {
     SPLIT_TIME_BREAKPOINT_PX
@@ -165,13 +185,11 @@ pub enum ViewAction {
     ResetVenueFilter,
     ToggleNotionalMenu,
     SelectMinNotional(MinNotionalFilter),
-    ToggleWindowMenu,
     SelectStatsWindow(StatsTimeWindow),
     Scroll(StreamLane, f32),
     JumpToLatest(StreamLane),
     HoverMove(StreamLane, LogicalPoint),
     HoverLeave(StreamLane),
-    ClickRow(StreamLane, LogicalPoint),
     OpenRowContextMenu(StreamLane, LogicalPoint),
     ContextFilterCoin(SmolStr),
     ContextFilterVenue(VenueId),
@@ -190,9 +208,8 @@ pub struct HoverTarget {
 }
 
 #[derive(Clone, Copy, Debug)]
-struct ModeButtonDom {
+struct ModeGlyphDom {
     mode: ForceOrderDisplayMode,
-    root: NodeId,
     left_bars: [NodeId; 4],
     right_bars: [NodeId; 4],
 }
@@ -257,8 +274,8 @@ struct StreamPool {
     split_mode: bool,
     slot: NodeId,
     bars_layer: NodeId,
-    selected: OverlayQuadPair,
     hover: OverlayQuadPair,
+    hover_slot: Option<usize>,
     rows_layer: NodeId,
     jump_pill: JumpPillDom,
     rows: Vec<RowSlotDom>,
@@ -283,7 +300,6 @@ enum ActivePopupKind {
         thresholds: [(AudioMinNotional, NodeId); 4],
     },
     MinNotional,
-    StatsWindow,
     RowContextMenu,
 }
 
@@ -296,14 +312,17 @@ struct ActivePopupDom {
 pub struct ForceOrderView {
     toolbar_slot: NodeId,
     body_root: NodeId,
-    mode_buttons: [ModeButtonDom; 4],
-    toolbar_sep: NodeId,
-    audio_btn: NodeId,
-    audio_icon: NodeId,
+    audio_btn: IconButtonNodes,
     filter_bar: NodeId,
+    mode_seg_slot: NodeId,
+    mode_seg: SegmentedControlHandle,
+    mode_glyphs: [ModeGlyphDom; 4],
+    search_wrap: NodeId,
     search_text_node: NodeId,
     clear_coin_btn: NodeId,
     clear_coin_visible: bool,
+    search_shown: bool,
+    filter_right: NodeId,
     venue_btn: NodeId,
     venue_icon: NodeId,
     venue_label: NodeId,
@@ -339,9 +358,8 @@ pub struct ForceOrderView {
     last_empty_notice: SmolStr,
     bottom_divider: NodeId,
     summary_bar: NodeId,
+    window_select_slot: NodeId,
     window_btn: NodeId,
-    window_label: NodeId,
-    window_chevron: NodeId,
     short_metric_node: NodeId,
     dominance_track: NodeId,
     dominance_short_bar: NodeId,
@@ -356,7 +374,6 @@ pub struct ForceOrderView {
     last_venue_active: bool,
     last_notional_text: SmolStr,
     last_notional_active: bool,
-    last_window_text: SmolStr,
     last_short_metric_text: SmolStr,
     last_long_metric_text: SmolStr,
     last_dominance_rect: LogicalRect,
@@ -376,15 +393,15 @@ impl ForceOrderView {
         lang: &LanguageState,
         config: &ForceOrderConfig,
     ) -> Self {
-        let p = ui.theme.palette;
+        let theme = ui.theme.clone();
+        let p = theme.palette;
         let divider_color = p.divider;
         let actions = Rc::new(RefCell::new(Vec::with_capacity(24)));
 
-        let (mode_buttons, toolbar_sep, audio_btn, audio_icon) = mount_pane_toolbar(
+        let audio_btn = mount_pane_toolbar(
             ui,
             toolbar_slot,
             lang,
-            config.display_mode,
             config.audio_enabled,
             Rc::clone(&actions),
         );
@@ -400,127 +417,71 @@ impl ForceOrderView {
         );
         ui.set_a11y(body_root, accesskit::Role::Grid, grid_a11y_label(lang), None);
 
+        let control_h = filter_control_height(&theme);
         let filter_bar = ui.mount_surface(
             body_root,
             SurfaceRole::FlatRow,
-            LayoutStyle::default()
-                .row()
-                .width_percent(1.0)
-                .min_width(px(0.0))
-                .height(px(FILTER_BAR_HEIGHT_PX))
-                .flex_shrink(0.0)
-                .padding(LogicalEdges::xy(px(6.0), px(3.0)))
-                .align_center()
-                .gap(px(4.0), px(0.0))
-                .overflow_hidden(),
+            filter_bar_layout(&theme),
         );
+
+        let mode_seg_slot = ui.mount_box(
+            filter_bar,
+            LayoutStyle::default().row().align_center().flex_shrink(0.0),
+            VisualStyle::default(),
+        );
+        let (mode_seg, mode_glyphs) = mount_mode_segmented(
+            ui,
+            mode_seg_slot,
+            lang,
+            config.display_mode,
+            Rc::clone(&actions),
+        );
+
+        let init_width = ui.window.viewport().width.value();
+        let initial_needed_w = FILTER_BAR_PAD_X_PX * 2.0
+            + mode_seg_fallback_width(&theme)
+            + FILTER_BAR_GAP_PX * 2.0
+            + SEARCH_MIN_WIDTH_PX
+            + VENUE_BTN_WIDTH_PX
+            + FILTER_BAR_GAP_PX
+            + NOTIONAL_BTN_WIDTH_PX;
+        let search_shown = init_width + 0.5 >= initial_needed_w;
 
         let search_wrap = ui.mount_box(
             filter_bar,
-            LayoutStyle::default()
-                .row()
-                .flex_grow(1.0)
-                .flex_basis(px(0.0))
-                .min_width(px(72.0))
-                .height(px(22.0))
-                .relative()
-                .align_center()
-                .overflow_hidden(),
+            search_wrap_layout(control_h, search_shown),
             VisualStyle::default(),
         );
-
-        let q_coin_change = Rc::clone(&actions);
-        let q_coin_submit = Rc::clone(&actions);
-        let (search_box, search_text_node) = TextInput::new(config.coin_filter.clone())
-            .placeholder(lang.text("widget.force_order.coin_placeholder"))
-            .size(ControlSize::Xs)
-            .leading_icon(IconName::Search)
-            .a11y_label(lang.text("widget.force_order.coin_placeholder"))
-            .mount_with(
-                ui,
-                search_wrap,
-                move |next| {
-                    q_coin_change
-                        .borrow_mut()
-                        .push(ViewAction::SetCoinFilter(next));
-                },
-                move |val| {
-                    q_coin_submit
-                        .borrow_mut()
-                        .push(ViewAction::SetCoinFilter(val));
-                },
-            );
-        let _ = ui.window.set_layout_style(
-            search_box,
-            LayoutStyle::default()
-                .row()
-                .fill()
-                .min_width(px(0.0))
-                .padding(LogicalEdges {
-                    left: px(6.0),
-                    right: px(20.0),
-                    top: px(0.0),
-                    bottom: px(0.0),
-                })
-                .align_center()
-                .gap(px(4.0), px(0.0))
-                .overflow_hidden(),
-        );
-        let q_esc = Rc::clone(&actions);
-        ui.window
-            .on_event(search_text_node, EventPhase::Target, move |ev, _| {
-                if let RoutedEvent::KeyDown {
-                    key: KeyCode::Escape,
-                    ..
-                } = ev.event
-                {
-                    q_esc.borrow_mut().push(ViewAction::ClearCoinFilter);
-                    return Propagation::Stop;
-                }
-                Propagation::Continue
-            });
+        ui.set_a11y_hidden(search_wrap, !search_shown);
+        ui.window.set_pointer_transparent(search_wrap, !search_shown);
 
         let has_coin = !config.coin_filter.is_empty();
-        let clear_coin_btn = ui.mount_box(
+        let (search_text_node, clear_coin_btn) = mount_search_controls(
+            ui,
             search_wrap,
+            control_h,
+            lang,
+            config.coin_filter.as_str(),
+            has_coin,
+            Rc::clone(&actions),
+        );
+
+        let filter_right = ui.mount_box(
+            filter_bar,
             LayoutStyle::default()
                 .row()
-                .absolute()
-                .inset_right_top(px(2.0), px(2.0))
-                .size(px(18.0), px(18.0))
                 .align_center()
-                .justify_center()
-                .overflow_hidden(),
-            VisualStyle::default()
-                .with_radius(ui.theme.radius.micro)
-                .with_opacity(if has_coin { 1.0 } else { 0.0 }),
+                .flex_shrink(0.0)
+                .gap(px(FILTER_BAR_GAP_PX), px(0.0)),
+            VisualStyle::default(),
         );
-        ui.set_z_index(clear_coin_btn, 4);
-        ui.window.set_pointer_transparent(clear_coin_btn, !has_coin);
-        ui.set_a11y(
-            clear_coin_btn,
-            accesskit::Role::Button,
-            lang.text("widget.force_order.clear_filters"),
-            None,
-        );
-        ui.set_a11y_hidden(clear_coin_btn, !has_coin);
-        ui.set_cursor(clear_coin_btn, Cursor::Pointer);
-        let q_clear = Rc::clone(&actions);
-        wire_click_handler(ui, clear_coin_btn, false, move || {
-            q_clear.borrow_mut().push(ViewAction::ClearCoinFilter);
-        });
-        let clear_ic = Icon::new(IconName::Close)
-            .size(px(10.0))
-            .color(p.text_muted)
-            .mount(ui, clear_coin_btn);
-        ui.window.set_pointer_transparent(clear_ic, true);
-        ui.set_a11y_hidden(clear_ic, true);
 
         let venue_all_text = lang.text("widget.force_order.filter_venue_all");
         let venue_btn = mount_filter_trigger(
             ui,
-            filter_bar,
+            filter_right,
             VENUE_BTN_WIDTH_PX,
+            control_h,
             lang.text("widget.force_order.filter_venue"),
             Rc::clone(&actions),
             ViewAction::ToggleVenueMenu,
@@ -551,8 +512,9 @@ impl ForceOrderView {
             .unwrap_or_else(|| lang.text("widget.force_order.filter_all"));
         let notional_btn = mount_filter_trigger(
             ui,
-            filter_bar,
+            filter_right,
             NOTIONAL_BTN_WIDTH_PX,
+            control_h,
             lang.text("widget.force_order.filter_notional"),
             Rc::clone(&actions),
             ViewAction::ToggleNotionalMenu,
@@ -578,7 +540,6 @@ impl ForceOrderView {
 
         let filter_divider = mount_divider(ui, body_root, divider_color);
 
-        let init_width = ui.window.viewport().width.value();
         let width_tier = UnifiedWidthTier::from_width(init_width);
         let split_show_time = init_width >= SPLIT_TIME_BREAKPOINT_PX;
         let summary_show_usd = init_width >= SUMMARY_USD_BREAKPOINT_PX;
@@ -853,33 +814,18 @@ impl ForceOrderView {
             Some(SmolStr::new_static("50.0% / 50.0%")),
         );
 
-        let window_init_text = lang.text(config.stats_window.label_key());
-        let window_btn = mount_filter_trigger(
-            ui,
+        let window_select_slot = ui.mount_box(
             summary_bar,
-            WINDOW_BTN_WIDTH_PX,
-            lang.text("widget.force_order.window_label"),
+            LayoutStyle::default().row().align_center().flex_shrink(0.0),
+            VisualStyle::default(),
+        );
+        let window_btn = mount_window_select(
+            ui,
+            window_select_slot,
+            lang,
+            config.stats_window,
             Rc::clone(&actions),
-            ViewAction::ToggleWindowMenu,
         );
-        let window_label = ui.mount_text_styled(
-            window_btn,
-            window_init_text.clone(),
-            micro_text_style(&ui.theme, p.text_secondary, TextAlign::Start),
-            LayoutStyle::default()
-                .flex_grow(1.0)
-                .flex_basis(px(0.0))
-                .min_width(px(0.0))
-                .overflow_hidden(),
-        );
-        ui.window.set_pointer_transparent(window_label, true);
-        ui.set_a11y_hidden(window_label, true);
-        let window_chevron = Icon::new(IconName::ChevronUp)
-            .size(px(9.0))
-            .color(p.text_muted)
-            .mount(ui, window_btn);
-        ui.window.set_pointer_transparent(window_chevron, true);
-        ui.set_a11y_hidden(window_chevron, true);
 
         let short_metric_node = ui.mount_text_styled(
             summary_bar,
@@ -932,14 +878,17 @@ impl ForceOrderView {
         Self {
             toolbar_slot,
             body_root,
-            mode_buttons,
-            toolbar_sep,
             audio_btn,
-            audio_icon,
             filter_bar,
+            mode_seg_slot,
+            mode_seg,
+            mode_glyphs,
+            search_wrap,
             search_text_node,
             clear_coin_btn,
             clear_coin_visible: has_coin,
+            search_shown,
+            filter_right,
             venue_btn,
             venue_icon,
             venue_label,
@@ -975,9 +924,8 @@ impl ForceOrderView {
             last_empty_notice: SmolStr::new_static(""),
             bottom_divider,
             summary_bar,
+            window_select_slot,
             window_btn,
-            window_label,
-            window_chevron,
             short_metric_node,
             dominance_track,
             dominance_short_bar,
@@ -992,7 +940,6 @@ impl ForceOrderView {
             last_venue_active: false,
             last_notional_text: notional_init_text,
             last_notional_active: false,
-            last_window_text: window_init_text,
             last_short_metric_text: SmolStr::new_static("50.0%"),
             last_long_metric_text: SmolStr::new_static("50.0%"),
             last_dominance_rect: LogicalRect::ZERO,
@@ -1013,12 +960,28 @@ impl ForceOrderView {
         self.actions.borrow_mut().clear();
     }
 
+    pub const fn toolbar_slot_node(&self) -> NodeId {
+        self.toolbar_slot
+    }
+
     pub const fn body_root(&self) -> NodeId {
         self.body_root
     }
 
     pub const fn filter_bar_node(&self) -> NodeId {
         self.filter_bar
+    }
+
+    pub const fn mode_segmented_node(&self) -> NodeId {
+        self.mode_seg.root()
+    }
+
+    pub const fn search_wrap_node(&self) -> NodeId {
+        self.search_wrap
+    }
+
+    pub const fn is_search_visible(&self) -> bool {
+        self.search_shown
     }
 
     pub const fn search_text_node(&self) -> NodeId {
@@ -1037,12 +1000,20 @@ impl ForceOrderView {
         self.notional_btn
     }
 
+    pub const fn summary_bar_node(&self) -> NodeId {
+        self.summary_bar
+    }
+
     pub const fn window_btn_node(&self) -> NodeId {
         self.window_btn
     }
 
     pub const fn audio_btn_node(&self) -> NodeId {
-        self.audio_btn
+        self.audio_btn.button
+    }
+
+    pub const fn audio_icon_node(&self) -> NodeId {
+        self.audio_btn.icon
     }
 
     pub const fn dominance_bars(&self) -> (NodeId, NodeId) {
@@ -1090,10 +1061,22 @@ impl ForceOrderView {
     }
 
     pub fn mode_button_node(&self, mode: ForceOrderDisplayMode) -> NodeId {
-        self.mode_buttons
-            .iter()
-            .find(|b| b.mode == mode)
-            .map_or(self.mode_buttons[0].root, |b| b.root)
+        let buttons = self.mode_seg.buttons();
+        buttons[mode_index(mode).min(buttons.len().saturating_sub(1))]
+    }
+
+    pub fn mode_glyph_bar_nodes(&self, mode: ForceOrderDisplayMode) -> ([NodeId; 4], [NodeId; 4]) {
+        let g = self.mode_glyphs[mode_index(mode)];
+        (g.left_bars, g.right_bars)
+    }
+
+    pub fn lane_hover_overlay_nodes(&self, lane: StreamLane) -> (NodeId, NodeId) {
+        let pair = self.pool(lane).hover;
+        (pair.row_veil, pair.edge_line)
+    }
+
+    pub fn lane_hover_slot(&self, lane: StreamLane) -> Option<usize> {
+        self.pool(lane).hover_slot
     }
 
     pub fn lane_slot(&self, lane: StreamLane) -> NodeId {
@@ -1174,43 +1157,125 @@ impl ForceOrderView {
         theme: &Theme,
         mode: ForceOrderDisplayMode,
     ) {
-        if self.active_mode != mode {
-            let was_split = self.active_mode.is_split();
-            let now_split = mode.is_split();
-            self.active_mode = mode;
-            if was_split != now_split {
-                let _ = window.set_layout_style(
-                    self.single_header_row,
-                    single_header_row_layout(!now_split),
-                );
-                let _ = window
-                    .set_layout_style(self.split_header_row, split_header_row_layout(now_split));
-                let _ = window
-                    .set_layout_style(self.primary.slot, stream_slot_layout(!now_split));
-                let _ = window
-                    .set_layout_style(self.split_container, split_container_layout(now_split));
-                self.primary.shown = !now_split;
-                self.split_short.shown = now_split;
-                self.split_long.shown = now_split;
-                if now_split {
-                    clear_stream_pool(window, theme, &mut self.primary);
-                } else {
-                    clear_stream_pool(window, theme, &mut self.split_short);
-                    clear_stream_pool(window, theme, &mut self.split_long);
-                }
+        if self.active_mode == mode {
+            return;
+        }
+        let prev_idx = mode_index(self.active_mode);
+        let next_idx = mode_index(mode);
+        let was_split = self.active_mode.is_split();
+        let now_split = mode.is_split();
+        self.active_mode = mode;
+        if was_split != now_split {
+            let _ = window.set_layout_style(
+                self.single_header_row,
+                single_header_row_layout(!now_split),
+            );
+            let _ = window
+                .set_layout_style(self.split_header_row, split_header_row_layout(now_split));
+            let _ = window
+                .set_layout_style(self.primary.slot, stream_slot_layout(!now_split));
+            let _ = window
+                .set_layout_style(self.split_container, split_container_layout(now_split));
+            self.primary.shown = !now_split;
+            self.split_short.shown = now_split;
+            self.split_long.shown = now_split;
+            if now_split {
+                clear_stream_pool(window, theme, &mut self.primary);
+            } else {
+                clear_stream_pool(window, theme, &mut self.split_short);
+                clear_stream_pool(window, theme, &mut self.split_long);
             }
         }
-        for btn in self.mode_buttons {
-            apply_mode_button_style(window, theme, btn, btn.mode == self.active_mode);
+        if self.mode_seg.set_selected(window, next_idx, theme) {
+            apply_mode_glyph_style(window, theme, self.mode_glyphs[prev_idx], false);
+            apply_mode_glyph_style(window, theme, self.mode_glyphs[next_idx], true);
         }
     }
 
-    pub fn sync_audio_button(&mut self, window: &mut Window, theme: &Theme, enabled: bool) {
+    pub fn sync_audio_button(
+        &mut self,
+        window: &mut Window,
+        theme: &Theme,
+        lang: &LanguageState,
+        enabled: bool,
+    ) {
+        if self.audio_enabled == enabled {
+            return;
+        }
         self.audio_enabled = enabled;
-        apply_audio_button_style(window, theme, self.audio_btn, self.audio_icon, enabled);
+        make_audio_button_spec(lang, enabled).apply_in_place(window, theme, self.audio_btn);
+        window.set_a11y_toggled(
+            self.audio_btn.button,
+            Some(if enabled {
+                accesskit::Toggled::True
+            } else {
+                accesskit::Toggled::False
+            }),
+        );
     }
 
-    pub fn sync_responsive_layout(&mut self, window: &mut Window) -> bool {
+    pub fn sync_filter_bar_overflow(&mut self, window: &mut Window, theme: &Theme) -> bool {
+        let bar_w = {
+            let fw = window.node_screen_rect(self.filter_bar).size.width.value();
+            if fw > 1.0 {
+                fw
+            } else {
+                let bw = window.node_screen_rect(self.body_root).size.width.value();
+                if bw > 1.0 {
+                    bw
+                } else {
+                    window.viewport().width.value()
+                }
+            }
+        };
+        let seg_w = {
+            let sw = window
+                .node_screen_rect(self.mode_seg.root())
+                .size
+                .width
+                .value();
+            if sw > 1.0 {
+                sw
+            } else {
+                mode_seg_fallback_width(theme)
+            }
+        };
+        let right_w = {
+            let rw = window
+                .node_screen_rect(self.filter_right)
+                .size
+                .width
+                .value();
+            if rw > 1.0 {
+                rw
+            } else {
+                VENUE_BTN_WIDTH_PX + FILTER_BAR_GAP_PX + NOTIONAL_BTN_WIDTH_PX
+            }
+        };
+        let needed_w = FILTER_BAR_PAD_X_PX * 2.0
+            + seg_w
+            + FILTER_BAR_GAP_PX * 2.0
+            + SEARCH_MIN_WIDTH_PX
+            + right_w;
+        let should_show = bar_w + 0.5 >= needed_w;
+        if should_show == self.search_shown {
+            return false;
+        }
+        self.search_shown = should_show;
+        let control_h = filter_control_height(theme);
+        let _ = window.set_layout_style(
+            self.search_wrap,
+            search_wrap_layout(control_h, should_show),
+        );
+        window.set_a11y_hidden(self.search_wrap, !should_show);
+        window.set_pointer_transparent(self.search_wrap, !should_show);
+        if !should_show && window.focused_node() == Some(self.search_text_node) {
+            let _ = window.blur_focus();
+        }
+        true
+    }
+
+    pub fn sync_responsive_layout(&mut self, window: &mut Window, theme: &Theme) -> bool {
         let w = window.node_screen_rect(self.body_root).size.width.value();
         let eff_w = if w > 1.0 {
             w
@@ -1221,7 +1286,7 @@ impl ForceOrderView {
         let next_split_time = eff_w >= SPLIT_TIME_BREAKPOINT_PX;
         let next_summary_usd = eff_w >= SUMMARY_USD_BREAKPOINT_PX;
 
-        let mut changed = false;
+        let mut changed = self.sync_filter_bar_overflow(window, theme);
         if next_tier != self.width_tier {
             self.width_tier = next_tier;
             self.primary.width_tier = next_tier;
@@ -1386,29 +1451,6 @@ impl ForceOrderView {
                 Some(notional_text),
             );
         }
-
-        let window_text = lang.text(config.stats_window.label_key());
-        if force || self.last_window_text != window_text {
-            self.last_window_text = window_text.clone();
-            apply_trigger_style(window, theme, self.window_btn, false);
-            window.set_text_content_paint_only(
-                self.window_label,
-                TextContent::styled(
-                    window_text.clone(),
-                    micro_text_style(theme, theme.palette.text_secondary, TextAlign::Start),
-                ),
-            );
-            Icon::new(IconName::ChevronUp)
-                .size(px(9.0))
-                .color(theme.palette.text_muted)
-                .update_node(window, self.window_chevron, theme.palette.text_muted);
-            window.set_a11y(
-                self.window_btn,
-                accesskit::Role::ComboBox,
-                lang.text("widget.force_order.window_label"),
-                Some(window_text),
-            );
-        }
     }
 
     pub fn sync_empty_notice(
@@ -1463,7 +1505,7 @@ impl ForceOrderView {
         let viewport = window.viewport();
         let banner_pad = if has_banner { BANNER_ALLOWANCE_PX } else { 0.0 };
         let pane_header = theme.density.header_height.value() + 1.0;
-        let est_body = (viewport.height.value() - pane_header - FIXED_BODY_CHROME_PX - banner_pad)
+        let est_body = (viewport.height.value() - pane_header - fixed_body_chrome_px(theme) - banner_pad)
             .max(eff_row_h);
         ((est_body / eff_row_h).floor() as usize).max(1)
     }
@@ -1769,28 +1811,39 @@ impl ForceOrderView {
         );
     }
 
-    pub fn sync_selected_overlays(
+    pub fn sync_context_menu_highlight(
         &mut self,
         window: &mut Window,
         theme: &Theme,
-        selected_row_id: Option<u64>,
+        target: Option<(StreamLane, u64)>,
     ) {
-        let eff_row_h = effective_row_height(window, theme);
-        sync_lane_selected_overlay(window, theme, &mut self.primary, selected_row_id, eff_row_h);
-        sync_lane_selected_overlay(
-            window,
-            theme,
-            &mut self.split_short,
-            selected_row_id,
-            eff_row_h,
-        );
-        sync_lane_selected_overlay(
-            window,
-            theme,
-            &mut self.split_long,
-            selected_row_id,
-            eff_row_h,
-        );
+        let found = target.and_then(|(lane, order_id)| {
+            let pool = self.pool(lane);
+            if !pool.shown || pool.visible_count == 0 {
+                return None;
+            }
+            pool.rows
+                .iter()
+                .take(pool.visible_count)
+                .enumerate()
+                .find_map(|(visible_slot, slot)| {
+                    if slot.bound_id == Some(order_id) {
+                        let side = slot.last_side.unwrap_or(PositionSide::Short);
+                        Some((
+                            HoverTarget {
+                                lane,
+                                index: visible_slot,
+                                visible_slot,
+                                order_id,
+                            },
+                            side,
+                        ))
+                    } else {
+                        None
+                    }
+                })
+        });
+        self.sync_hover_overlays(window, theme, found);
     }
 
     pub fn is_venue_popup_open(&self) -> bool {
@@ -1814,10 +1867,10 @@ impl ForceOrderView {
         )
     }
 
-    pub fn is_window_popup_open(&self) -> bool {
+    pub fn is_context_menu_popup_open(&self) -> bool {
         matches!(
             self.active_popup.as_ref().map(|p| &p.kind),
-            Some(ActivePopupKind::StatsWindow)
+            Some(ActivePopupKind::RowContextMenu)
         )
     }
 
@@ -1955,7 +2008,7 @@ impl ForceOrderView {
         threshold: AudioMinNotional,
     ) {
         self.close_popup(ui.window);
-        let btn_rect = ui.window.node_screen_rect(self.audio_btn);
+        let btn_rect = ui.window.node_screen_rect(self.audio_btn.button);
         let menu_w = 172.0;
         let item_h = 24.0;
         let menu_h = 6.0 * item_h + 14.0;
@@ -2243,77 +2296,6 @@ impl ForceOrderView {
         self.register_popup(ui, root, placement, ActivePopupKind::MinNotional);
     }
 
-    pub fn open_window_popup(
-        &mut self,
-        ui: &mut UiContext<'_>,
-        lang: &LanguageState,
-        current: StatsTimeWindow,
-    ) {
-        self.close_popup(ui.window);
-        let btn_rect = ui.window.node_screen_rect(self.window_btn);
-        let menu_w = 104.0;
-        let item_h = 24.0;
-        let menu_h = (StatsTimeWindow::ALL.len() as f32) * item_h + 10.0;
-        let placement = PopupPlacement {
-            anchor: btn_rect,
-            side: PopupSide::Top,
-            align: PopupAlign::Start,
-            offset: 2.0,
-            margin: 6.0,
-        };
-        let origin = placement.compute_origin(
-            LogicalSize::new(px(menu_w), px(menu_h)),
-            ui.window.viewport(),
-        );
-        let root = mount_popup_shell(
-            ui,
-            origin,
-            menu_w,
-            lang.text("widget.force_order.window_label"),
-        );
-        let theme = ui.theme.clone();
-
-        for &opt in &StatsTimeWindow::ALL {
-            let active = opt == current;
-            let label = lang.text(opt.label_key());
-            let row = mount_popup_item_box(ui, root, item_h, label.clone());
-            let check = Icon::new(IconName::Check)
-                .size(px(11.0))
-                .color(if active {
-                    theme.palette.accent
-                } else {
-                    Color::TRANSPARENT
-                })
-                .mount(ui, row);
-            ui.window.set_pointer_transparent(check, true);
-            let txt = ui.mount_text_styled(
-                row,
-                label,
-                micro_text_style(
-                    &theme,
-                    if active {
-                        theme.palette.accent
-                    } else {
-                        theme.palette.text_primary
-                    },
-                    TextAlign::Start,
-                ),
-                LayoutStyle::default()
-                    .flex_grow(1.0)
-                    .flex_basis(px(0.0))
-                    .min_width(px(0.0))
-                    .overflow_hidden(),
-            );
-            ui.window.set_pointer_transparent(txt, true);
-            let q = Rc::clone(&self.actions);
-            wire_click_handler(ui, row, false, move || {
-                q.borrow_mut().push(ViewAction::SelectStatsWindow(opt));
-            });
-        }
-
-        self.register_popup(ui, root, placement, ActivePopupKind::StatsWindow);
-    }
-
     pub fn open_row_context_menu(
         &mut self,
         ui: &mut UiContext<'_>,
@@ -2459,23 +2441,72 @@ impl ForceOrderView {
         let muted = theme.palette.text_muted;
 
         ui.clear_children(self.toolbar_slot);
-        let (mode_buttons, toolbar_sep, audio_btn, audio_icon) = mount_pane_toolbar(
+        let audio_btn = mount_pane_toolbar(
             ui,
             self.toolbar_slot,
             lang,
-            config.display_mode,
             config.audio_enabled,
             Rc::clone(&self.actions),
         );
-        self.mode_buttons = mode_buttons;
-        self.toolbar_sep = toolbar_sep;
         self.audio_btn = audio_btn;
-        self.audio_icon = audio_icon;
         self.active_mode = config.display_mode;
         self.audio_enabled = config.audio_enabled;
 
+        let control_h = filter_control_height(&theme);
         ui.set_a11y(self.body_root, accesskit::Role::Grid, grid_a11y_label(lang), None);
+        let _ = ui
+            .window
+            .set_layout_style(self.filter_bar, filter_bar_layout(&theme));
         ui.set_visual_style(self.filter_bar, theme.surface_visual(SurfaceRole::FlatRow));
+
+        ui.clear_children(self.mode_seg_slot);
+        let (mode_seg, mode_glyphs) = mount_mode_segmented(
+            ui,
+            self.mode_seg_slot,
+            lang,
+            config.display_mode,
+            Rc::clone(&self.actions),
+        );
+        self.mode_seg = mode_seg;
+        self.mode_glyphs = mode_glyphs;
+
+        let _ = ui.window.set_layout_style(
+            self.search_wrap,
+            search_wrap_layout(control_h, self.search_shown),
+        );
+        ui.clear_children(self.search_wrap);
+        let has_coin = !config.coin_filter.is_empty();
+        let (search_text_node, clear_coin_btn) = mount_search_controls(
+            ui,
+            self.search_wrap,
+            control_h,
+            lang,
+            config.coin_filter.as_str(),
+            has_coin,
+            Rc::clone(&self.actions),
+        );
+        self.search_text_node = search_text_node;
+        self.clear_coin_btn = clear_coin_btn;
+        self.clear_coin_visible = has_coin;
+
+        let _ = ui.window.set_layout_style(
+            self.venue_btn,
+            filter_trigger_layout(VENUE_BTN_WIDTH_PX, control_h),
+        );
+        let _ = ui.window.set_layout_style(
+            self.notional_btn,
+            filter_trigger_layout(NOTIONAL_BTN_WIDTH_PX, control_h),
+        );
+        let _ = self.sync_filter_bar_overflow(ui.window, &theme);
+
+        ui.clear_children(self.window_select_slot);
+        self.window_btn = mount_window_select(
+            ui,
+            self.window_select_slot,
+            lang,
+            config.stats_window,
+            Rc::clone(&self.actions),
+        );
         for d in [
             self.filter_divider,
             self.header_divider,
@@ -2612,135 +2643,362 @@ impl ForceOrderView {
     }
 }
 
+const fn mode_index(mode: ForceOrderDisplayMode) -> usize {
+    match mode {
+        ForceOrderDisplayMode::Unified => 0,
+        ForceOrderDisplayMode::Split => 1,
+        ForceOrderDisplayMode::ShortsOnly => 2,
+        ForceOrderDisplayMode::LongsOnly => 3,
+    }
+}
+
+const fn mode_from_index(idx: usize) -> ForceOrderDisplayMode {
+    match idx {
+        1 => ForceOrderDisplayMode::Split,
+        2 => ForceOrderDisplayMode::ShortsOnly,
+        3 => ForceOrderDisplayMode::LongsOnly,
+        _ => ForceOrderDisplayMode::Unified,
+    }
+}
+
+fn make_audio_button_spec(lang: &LanguageState, enabled: bool) -> IconButton {
+    let icon = if enabled {
+        IconName::VolumeOn
+    } else {
+        IconName::VolumeOff
+    };
+    let tip = lang.text("widget.force_order.audio_tooltip");
+    IconButton::new(icon, tip.clone())
+        .size(ControlSize::Xs)
+        .style(IconButtonStyle::TintOnly)
+        .active(false)
+        .tooltip(tip)
+}
+
 fn mount_pane_toolbar(
     ui: &mut UiContext<'_>,
     toolbar_slot: NodeId,
     lang: &LanguageState,
-    active_mode: ForceOrderDisplayMode,
     audio_enabled: bool,
     actions: Rc<RefCell<Vec<ViewAction>>>,
-) -> ([ModeButtonDom; 4], NodeId, NodeId, NodeId) {
-    let group = ui.mount_box(
+) -> IconButtonNodes {
+    let nodes = make_audio_button_spec(lang, audio_enabled).mount_with_nodes(
+        ui,
         toolbar_slot,
+        move || {
+            actions.borrow_mut().push(ViewAction::ToggleAudioMenu);
+        },
+    );
+    ui.set_a11y_toggled(
+        nodes.button,
+        Some(if audio_enabled {
+            accesskit::Toggled::True
+        } else {
+            accesskit::Toggled::False
+        }),
+    );
+    nodes
+}
+
+fn mount_mode_segmented(
+    ui: &mut UiContext<'_>,
+    parent: NodeId,
+    lang: &LanguageState,
+    active_mode: ForceOrderDisplayMode,
+    actions: Rc<RefCell<Vec<ViewAction>>>,
+) -> (SegmentedControlHandle, [ModeGlyphDom; 4]) {
+    let options: Vec<SegmentedOption> = ForceOrderDisplayMode::ALL
+        .iter()
+        .map(|&mode| {
+            let label = lang.text(mode.label_key());
+            SegmentedOption::new(mode.label_key(), label.clone()).tooltip(label)
+        })
+        .collect();
+    let (handle, glyphs_vec) = SegmentedControl::new(options, mode_index(active_mode))
+        .size(ControlSize::Xs)
+        .a11y_label(lang.text("widget.force_order.mode_unified"))
+        .mount_custom_with(
+            ui,
+            parent,
+            |ui, btn, idx, active| {
+                let mode = mode_from_index(idx);
+                mount_mode_glyph(ui, btn, mode, active)
+            },
+            move |idx| {
+                actions
+                    .borrow_mut()
+                    .push(ViewAction::SelectDisplayMode(mode_from_index(idx)));
+            },
+        );
+    let glyphs = [glyphs_vec[0], glyphs_vec[1], glyphs_vec[2], glyphs_vec[3]];
+    (handle, glyphs)
+}
+
+fn mount_mode_glyph(
+    ui: &mut UiContext<'_>,
+    parent: NodeId,
+    mode: ForceOrderDisplayMode,
+    active: bool,
+) -> ModeGlyphDom {
+    let wrap = ui.mount_box(
+        parent,
         LayoutStyle::default()
-            .row()
+            .column()
             .align_center()
-            .flex_shrink(0.0)
-            .gap(px(3.0), px(0.0)),
+            .justify_center()
+            .gap(px(0.0), px(1.5)),
         VisualStyle::default(),
     );
-    ui.set_a11y(
-        group,
-        accesskit::Role::RadioGroup,
-        lang.text("widget.force_order.mode_unified"),
-        None,
-    );
+    ui.window.set_pointer_transparent(wrap, true);
+    ui.set_a11y_hidden(wrap, true);
 
-    let mode_buttons = [
-        mount_mode_button(
-            ui,
-            group,
-            ForceOrderDisplayMode::Unified,
-            active_mode == ForceOrderDisplayMode::Unified,
-            lang,
-            Rc::clone(&actions),
-        ),
-        mount_mode_button(
-            ui,
-            group,
-            ForceOrderDisplayMode::Split,
-            active_mode == ForceOrderDisplayMode::Split,
-            lang,
-            Rc::clone(&actions),
-        ),
-        mount_mode_button(
-            ui,
-            group,
-            ForceOrderDisplayMode::ShortsOnly,
-            active_mode == ForceOrderDisplayMode::ShortsOnly,
-            lang,
-            Rc::clone(&actions),
-        ),
-        mount_mode_button(
-            ui,
-            group,
-            ForceOrderDisplayMode::LongsOnly,
-            active_mode == ForceOrderDisplayMode::LongsOnly,
-            lang,
-            Rc::clone(&actions),
-        ),
-    ];
+    let mut left_bars = [wrap; 4];
+    let mut right_bars = [wrap; 4];
+    let (lw, rw) = if mode.is_split() {
+        (6.0, 6.0)
+    } else {
+        (5.0, 7.0)
+    };
+    for idx in 0..4 {
+        let row = ui.mount_box(
+            wrap,
+            LayoutStyle::default()
+                .row()
+                .align_center()
+                .gap(px(2.0), px(0.0)),
+            VisualStyle::default(),
+        );
+        ui.window.set_pointer_transparent(row, true);
+        ui.set_a11y_hidden(row, true);
+        let left = ui.mount_box(
+            row,
+            LayoutStyle::default()
+                .size(px(lw), px(2.0))
+                .flex_shrink(0.0),
+            VisualStyle::default().with_radius(px(0.5)),
+        );
+        ui.window.set_pointer_transparent(left, true);
+        ui.set_a11y_hidden(left, true);
+        let right = ui.mount_box(
+            row,
+            LayoutStyle::default()
+                .size(px(rw), px(2.0))
+                .flex_shrink(0.0),
+            VisualStyle::default().with_radius(px(0.5)),
+        );
+        ui.window.set_pointer_transparent(right, true);
+        ui.set_a11y_hidden(right, true);
+        left_bars[idx] = left;
+        right_bars[idx] = right;
+    }
 
-    let sep = ui.mount_box(
-        toolbar_slot,
-        LayoutStyle::default()
-            .width(px(1.0))
-            .height(px(14.0))
-            .flex_shrink(0.0),
-        VisualStyle::default().with_background(ui.theme.palette.divider),
-    );
-    ui.window.set_pointer_transparent(sep, true);
-    ui.set_a11y_hidden(sep, true);
+    let dom = ModeGlyphDom {
+        mode,
+        left_bars,
+        right_bars,
+    };
+    let theme = ui.theme.clone();
+    apply_mode_glyph_style(ui.window, &theme, dom, active);
+    dom
+}
 
-    let audio_tip = lang.text("widget.force_order.audio_tooltip");
-    let audio_btn = ui.mount_box(
-        toolbar_slot,
+fn mount_search_controls(
+    ui: &mut UiContext<'_>,
+    search_wrap: NodeId,
+    control_h: f32,
+    lang: &LanguageState,
+    initial_query: &str,
+    clear_visible: bool,
+    actions: Rc<RefCell<Vec<ViewAction>>>,
+) -> (NodeId, NodeId) {
+    let theme = ui.theme.clone();
+    let p = theme.palette;
+    let q_coin_change = Rc::clone(&actions);
+    let q_coin_submit = Rc::clone(&actions);
+    let (search_box, search_text_node) = TextInput::new(initial_query)
+        .placeholder(lang.text("widget.force_order.coin_placeholder"))
+        .size(ControlSize::Xs)
+        .leading_icon(IconName::Search)
+        .a11y_label(lang.text("widget.force_order.coin_placeholder"))
+        .mount_with(
+            ui,
+            search_wrap,
+            move |next| {
+                q_coin_change
+                    .borrow_mut()
+                    .push(ViewAction::SetCoinFilter(next));
+            },
+            move |val| {
+                q_coin_submit
+                    .borrow_mut()
+                    .push(ViewAction::SetCoinFilter(val));
+            },
+        );
+    let _ = ui.window.set_layout_style(
+        search_box,
         LayoutStyle::default()
             .row()
-            .size(px(MODE_BUTTON_SIZE_PX), px(MODE_BUTTON_SIZE_PX))
-            .flex_shrink(0.0)
+            .fill()
+            .min_width(px(0.0))
+            .padding(LogicalEdges {
+                left: px(6.0),
+                right: px(20.0),
+                top: px(0.0),
+                bottom: px(0.0),
+            })
+            .align_center()
+            .gap(px(4.0), px(0.0))
+            .overflow_hidden(),
+    );
+    let q_esc = Rc::clone(&actions);
+    ui.window
+        .on_event(search_text_node, EventPhase::Target, move |ev, _| {
+            if let RoutedEvent::KeyDown {
+                key: KeyCode::Escape,
+                ..
+            } = ev.event
+            {
+                q_esc.borrow_mut().push(ViewAction::ClearCoinFilter);
+                return Propagation::Stop;
+            }
+            Propagation::Continue
+        });
+
+    let clear_top = ((control_h - 18.0) * 0.5).max(1.0);
+    let clear_coin_btn = ui.mount_box(
+        search_wrap,
+        LayoutStyle::default()
+            .row()
+            .absolute()
+            .inset_right_top(px(2.0), px(clear_top))
+            .size(px(18.0), px(18.0))
             .align_center()
             .justify_center()
             .overflow_hidden(),
-        VisualStyle::default().with_radius(ui.theme.radius.control),
+        VisualStyle::default()
+            .with_radius(theme.radius.micro)
+            .with_opacity(if clear_visible { 1.0 } else { 0.0 }),
     );
-    ui.set_a11y(audio_btn, accesskit::Role::Button, audio_tip.clone(), None);
-    ui.set_focusable(audio_btn, FocusPolicy::TabStop);
-    ui.set_cursor(audio_btn, Cursor::Pointer);
-    ui.window.set_tooltip(audio_btn, Some(audio_tip));
-    wire_click_handler(ui, audio_btn, false, move || {
-        actions.borrow_mut().push(ViewAction::ToggleAudioMenu);
+    ui.set_z_index(clear_coin_btn, 4);
+    ui.window
+        .set_pointer_transparent(clear_coin_btn, !clear_visible);
+    ui.set_a11y(
+        clear_coin_btn,
+        accesskit::Role::Button,
+        lang.text("widget.force_order.clear_filters"),
+        None,
+    );
+    ui.set_a11y_hidden(clear_coin_btn, !clear_visible);
+    ui.set_cursor(clear_coin_btn, Cursor::Pointer);
+    let q_clear = Rc::clone(&actions);
+    wire_click_handler(ui, clear_coin_btn, false, move || {
+        q_clear.borrow_mut().push(ViewAction::ClearCoinFilter);
     });
+    let clear_ic = Icon::new(IconName::Close)
+        .size(px(10.0))
+        .color(p.text_muted)
+        .mount(ui, clear_coin_btn);
+    ui.window.set_pointer_transparent(clear_ic, true);
+    ui.set_a11y_hidden(clear_ic, true);
+    (search_text_node, clear_coin_btn)
+}
 
-    let audio_icon = Icon::new(if audio_enabled {
-        IconName::VolumeOn
-    } else {
-        IconName::VolumeOff
-    })
-    .size(px(13.0))
-    .color(if audio_enabled {
-        ui.theme.palette.accent
-    } else {
-        ui.theme.palette.text_secondary
-    })
-    .mount(ui, audio_btn);
-    ui.window.set_pointer_transparent(audio_icon, true);
-    ui.set_a11y_hidden(audio_icon, true);
+fn mount_window_select(
+    ui: &mut UiContext<'_>,
+    parent: NodeId,
+    lang: &LanguageState,
+    active: StatsTimeWindow,
+    actions: Rc<RefCell<Vec<ViewAction>>>,
+) -> NodeId {
+    let options: Vec<SelectOption> = StatsTimeWindow::ALL
+        .iter()
+        .map(|&w| {
+            let lbl = lang.text(w.label_key());
+            SelectOption::new(lbl.clone(), lbl)
+        })
+        .collect();
+    let selected = StatsTimeWindow::ALL
+        .iter()
+        .position(|&w| w == active)
+        .or(Some(0));
+    let cur_label = lang.text(active.label_key());
+    let trigger = Select::new(options, selected)
+        .size(ControlSize::Xs)
+        .tone(SelectTone::Ghost)
+        .fit_content(true)
+        .popup_min_width(px(96.0))
+        .popup_side(PopupSide::Top)
+        .popup_align(PopupAlign::Start)
+        .mount_with(ui, parent, move |idx| {
+            if let Some(&w) = StatsTimeWindow::ALL.get(idx) {
+                actions
+                    .borrow_mut()
+                    .push(ViewAction::SelectStatsWindow(w));
+            }
+        });
+    ui.set_a11y(
+        trigger,
+        accesskit::Role::ComboBox,
+        lang.text("widget.force_order.window_label"),
+        Some(cur_label),
+    );
+    trigger
+}
 
-    let theme = ui.theme.clone();
-    apply_audio_button_style(ui.window, &theme, audio_btn, audio_icon, audio_enabled);
-    (mode_buttons, sep, audio_btn, audio_icon)
+fn filter_bar_layout(theme: &Theme) -> LayoutStyle {
+    LayoutStyle::default()
+        .row()
+        .width_percent(1.0)
+        .min_width(px(0.0))
+        .height(px(filter_bar_height(theme)))
+        .flex_shrink(0.0)
+        .padding(LogicalEdges::xy(
+            px(FILTER_BAR_PAD_X_PX),
+            px(FILTER_BAR_PAD_Y_PX),
+        ))
+        .align_center()
+        .justify_between()
+        .gap(px(FILTER_BAR_GAP_PX), px(0.0))
+        .overflow_hidden()
+}
+
+fn search_wrap_layout(control_h: f32, shown: bool) -> LayoutStyle {
+    let base = LayoutStyle::default()
+        .row()
+        .flex_grow(1.0)
+        .flex_basis(px(0.0))
+        .min_width(px(SEARCH_MIN_WIDTH_PX))
+        .height(px(control_h))
+        .relative()
+        .align_center()
+        .overflow_hidden();
+    if shown { base } else { base.display_none() }
+}
+
+fn filter_trigger_layout(width: f32, control_h: f32) -> LayoutStyle {
+    LayoutStyle::default()
+        .row()
+        .width(px(width))
+        .height(px(control_h))
+        .flex_shrink(0.0)
+        .padding(LogicalEdges::xy(px(6.0), px(0.0)))
+        .align_center()
+        .gap(px(4.0), px(0.0))
+        .overflow_hidden()
 }
 
 fn mount_filter_trigger(
     ui: &mut UiContext<'_>,
     parent: NodeId,
     width: f32,
+    control_h: f32,
     a11y_label: SmolStr,
     actions: Rc<RefCell<Vec<ViewAction>>>,
     action: ViewAction,
 ) -> NodeId {
     let btn = ui.mount_box(
         parent,
-        LayoutStyle::default()
-            .row()
-            .width(px(width))
-            .height(px(22.0))
-            .flex_shrink(0.0)
-            .padding(LogicalEdges::xy(px(6.0), px(0.0)))
-            .align_center()
-            .gap(px(4.0), px(0.0))
-            .overflow_hidden(),
+        filter_trigger_layout(width, control_h),
         VisualStyle::default()
             .with_background(ui.theme.palette.control_subtle)
             .with_border(px(1.0), ui.theme.palette.divider)
@@ -2917,16 +3175,6 @@ fn mount_stream_pool(
             }
             RoutedEvent::PointerDown {
                 position,
-                button: PointerButton::Primary,
-                ..
-            } => {
-                act_target
-                    .borrow_mut()
-                    .push(ViewAction::ClickRow(lane, position));
-                Propagation::Stop
-            }
-            RoutedEvent::PointerDown {
-                position,
                 button: PointerButton::Secondary,
                 ..
             } => {
@@ -2979,7 +3227,6 @@ fn mount_stream_pool(
     ui.window.set_pointer_transparent(overlay_layer, true);
     ui.set_a11y_hidden(overlay_layer, true);
 
-    let selected = mount_selected_overlay(ui, overlay_layer);
     let hover = mount_hover_overlay(ui, overlay_layer);
 
     let rows_layer = ui.mount_box(
@@ -3000,8 +3247,8 @@ fn mount_stream_pool(
         split_mode,
         slot,
         bars_layer,
-        selected,
         hover,
+        hover_slot: None,
         rows_layer,
         jump_pill,
         rows: Vec::with_capacity(32),
@@ -3097,30 +3344,6 @@ fn mount_jump_pill(
         label,
         visible: false,
         last_text: SmolStr::new_static(""),
-    }
-}
-
-fn mount_selected_overlay(ui: &mut UiContext<'_>, parent: NodeId) -> OverlayQuadPair {
-    let row_veil = mount_motion_quad(
-        ui,
-        parent,
-        VisualStyle::default().with_background(
-            ui.theme
-                .palette
-                .accent
-                .with_opacity(SELECTED_ROW_OPACITY),
-        ),
-    );
-    let edge_line = mount_motion_quad(
-        ui,
-        parent,
-        VisualStyle::default().with_background(ui.theme.palette.accent),
-    );
-    OverlayQuadPair {
-        row_veil,
-        edge_line,
-        visible: false,
-        last_positive: None,
     }
 }
 
@@ -3888,7 +4111,7 @@ fn clear_stream_pool(window: &mut Window, theme: &Theme, pool: &mut StreamPool) 
         deactivate_row_slot(window, slot);
     }
     hide_overlay_pair(window, &mut pool.hover);
-    hide_overlay_pair(window, &mut pool.selected);
+    pool.hover_slot = None;
     hide_jump_pill(window, theme, &mut pool.jump_pill);
 }
 
@@ -3901,14 +4124,6 @@ fn restyle_stream_pool(window: &mut Window, theme: &Theme, pool: &mut StreamPool
         slot.last_venue_icon = None;
     }
     pool.hover.last_positive = None;
-    let _ = window.set_visual_style(
-        pool.selected.row_veil,
-        VisualStyle::default().with_background(theme.palette.accent.with_opacity(SELECTED_ROW_OPACITY)),
-    );
-    let _ = window.set_visual_style(
-        pool.selected.edge_line,
-        VisualStyle::default().with_background(theme.palette.accent),
-    );
     if pool.jump_pill.visible {
         let _ = window.set_visual_style(pool.jump_pill.button, jump_pill_visual(theme, true));
         Icon::new(IconName::ArrowLineUp)
@@ -3928,15 +4143,18 @@ fn sync_lane_hover_overlay(
 ) {
     let Some((t, side)) = target.filter(|(t, _)| t.lane == pool.lane) else {
         hide_overlay_pair(window, &mut pool.hover);
+        pool.hover_slot = None;
         return;
     };
     if !pool.shown || pool.visible_count == 0 || t.visible_slot >= pool.visible_count {
         hide_overlay_pair(window, &mut pool.hover);
+        pool.hover_slot = None;
         return;
     }
     let rect = window.node_screen_rect(pool.slot);
     if rect.size.width.value() <= 1.0 || rect.size.height.value() <= 1.0 {
         hide_overlay_pair(window, &mut pool.hover);
+        pool.hover_slot = None;
         return;
     }
 
@@ -3975,63 +4193,7 @@ fn sync_lane_hover_overlay(
     );
     window.set_motion_scalar(pool.hover.edge_line, PropertyKind::Opacity, 1.0);
     pool.hover.visible = true;
-}
-
-fn sync_lane_selected_overlay(
-    window: &mut Window,
-    _theme: &Theme,
-    pool: &mut StreamPool,
-    selected_row_id: Option<u64>,
-    eff_row_h: f32,
-) {
-    let Some(sel_id) = selected_row_id else {
-        hide_overlay_pair(window, &mut pool.selected);
-        return;
-    };
-    if !pool.shown || pool.visible_count == 0 {
-        hide_overlay_pair(window, &mut pool.selected);
-        return;
-    }
-    let Some(visible_slot) = pool
-        .rows
-        .iter()
-        .take(pool.visible_count)
-        .position(|s| s.bound_id == Some(sel_id))
-    else {
-        hide_overlay_pair(window, &mut pool.selected);
-        return;
-    };
-    let rect = window.node_screen_rect(pool.slot);
-    if rect.size.width.value() <= 1.0 || rect.size.height.value() <= 1.0 {
-        hide_overlay_pair(window, &mut pool.selected);
-        return;
-    }
-    let (row_y, row_h) = row_node_vertical_span(
-        window,
-        pool.rows.get(visible_slot).map(|s| s.row_node),
-        rect,
-        eff_row_h,
-        visible_slot,
-    );
-    set_motion_rect(
-        window,
-        pool.selected.row_veil,
-        rect.origin.x.value(),
-        row_y,
-        rect.size.width.value(),
-        row_h,
-    );
-    window.set_motion_scalar(pool.selected.row_veil, PropertyKind::Opacity, 1.0);
-    set_motion_rect(
-        window,
-        pool.selected.edge_line,
-        rect.origin.x.value(),
-        row_y,
-        SELECTED_ACCENT_WIDTH_PX,
-        row_h,
-    );
-    window.set_motion_scalar(pool.selected.edge_line, PropertyKind::Opacity, 1.0);
-    pool.selected.visible = true;
+    pool.hover_slot = Some(t.visible_slot);
 }
 
 fn hide_overlay_pair(window: &mut Window, pair: &mut OverlayQuadPair) {
@@ -4052,134 +4214,8 @@ fn set_motion_rect(window: &mut Window, node: NodeId, x: f32, y: f32, w: f32, h:
     window.set_motion_scalar(node, PropertyKind::RectH, h);
 }
 
-fn mount_mode_button(
-    ui: &mut UiContext<'_>,
-    parent: NodeId,
-    mode: ForceOrderDisplayMode,
-    active: bool,
-    lang: &LanguageState,
-    actions: Rc<RefCell<Vec<ViewAction>>>,
-) -> ModeButtonDom {
-    let label = lang.text(mode.label_key());
-    let root = ui.mount_box(
-        parent,
-        LayoutStyle::default()
-            .column()
-            .size(px(MODE_BUTTON_SIZE_PX), px(MODE_BUTTON_SIZE_PX))
-            .flex_shrink(0.0)
-            .align_center()
-            .justify_center()
-            .gap(px(0.0), px(1.5)),
-        VisualStyle::default().with_radius(ui.theme.radius.control),
-    );
-    ui.set_a11y(root, accesskit::Role::RadioButton, label.clone(), None);
-    ui.set_a11y_toggled(
-        root,
-        Some(if active {
-            accesskit::Toggled::True
-        } else {
-            accesskit::Toggled::False
-        }),
-    );
-    ui.set_focusable(root, FocusPolicy::TabStop);
-    ui.set_cursor(root, Cursor::Pointer);
-    ui.window.set_tooltip(root, Some(label));
-    wire_click_handler(ui, root, false, move || {
-        actions
-            .borrow_mut()
-            .push(ViewAction::SelectDisplayMode(mode));
-    });
-
-    let mut left_bars = [root; 4];
-    let mut right_bars = [root; 4];
-    let (lw, rw) = if mode.is_split() {
-        (6.0, 6.0)
-    } else {
-        (5.0, 7.0)
-    };
-    for idx in 0..4 {
-        let row = ui.mount_box(
-            root,
-            LayoutStyle::default()
-                .row()
-                .align_center()
-                .gap(px(2.0), px(0.0)),
-            VisualStyle::default(),
-        );
-        ui.window.set_pointer_transparent(row, true);
-        ui.set_a11y_hidden(row, true);
-        let left = ui.mount_box(
-            row,
-            LayoutStyle::default()
-                .size(px(lw), px(2.0))
-                .flex_shrink(0.0),
-            VisualStyle::default().with_radius(px(0.5)),
-        );
-        ui.window.set_pointer_transparent(left, true);
-        ui.set_a11y_hidden(left, true);
-        let right = ui.mount_box(
-            row,
-            LayoutStyle::default()
-                .size(px(rw), px(2.0))
-                .flex_shrink(0.0),
-            VisualStyle::default().with_radius(px(0.5)),
-        );
-        ui.window.set_pointer_transparent(right, true);
-        ui.set_a11y_hidden(right, true);
-        left_bars[idx] = left;
-        right_bars[idx] = right;
-    }
-
-    let dom = ModeButtonDom {
-        mode,
-        root,
-        left_bars,
-        right_bars,
-    };
-    let theme = ui.theme.clone();
-    apply_mode_button_style(ui.window, &theme, dom, active);
-    let rest_bg = if active {
-        theme.palette.control_subtle
-    } else {
-        Color::TRANSPARENT
-    };
-    let rest_border = if active {
-        Some(theme.palette.accent_border)
-    } else {
-        Some(Color::TRANSPARENT)
-    };
-    attach_button_motion(ui, root, rest_bg, rest_border, false);
-    dom
-}
-
-fn apply_mode_button_style(window: &mut Window, theme: &Theme, dom: ModeButtonDom, active: bool) {
+fn apply_mode_glyph_style(window: &mut Window, theme: &Theme, dom: ModeGlyphDom, active: bool) {
     let p = theme.palette;
-    let bg = if active {
-        p.control_subtle
-    } else {
-        Color::TRANSPARENT
-    };
-    let border = if active {
-        p.accent_border
-    } else {
-        Color::TRANSPARENT
-    };
-    let _ = window.set_visual_style(
-        dom.root,
-        VisualStyle::default()
-            .with_background(bg)
-            .with_border(px(1.0), border)
-            .with_radius(theme.radius.control),
-    );
-    window.set_a11y_toggled(
-        dom.root,
-        Some(if active {
-            accesskit::Toggled::True
-        } else {
-            accesskit::Toggled::False
-        }),
-    );
-
     let up = theme.market_color(true);
     let down = theme.market_color(false);
     let neutral = if active { p.text_secondary } else { p.text_dim };
@@ -4207,108 +4243,6 @@ fn apply_mode_button_style(window: &mut Window, theme: &Theme, dom: ModeButtonDo
                 .with_radius(px(0.5)),
         );
     }
-
-    let hover_bg = if active {
-        blend_over(p.hover_veil, bg)
-    } else {
-        p.hover_veil
-    };
-    let press_bg = blend_over(p.active_veil, bg);
-    let st = NodeStateStyle::default()
-        .with_rest(
-            StateStyleTarget::default()
-                .with_fill(bg)
-                .with_border_color(border)
-                .with_scale(1.0),
-        )
-        .with_hover(
-            StateStyleTarget::default()
-                .with_fill(hover_bg)
-                .with_border_color(border)
-                .with_scale(1.0),
-        )
-        .with_pressed(
-            StateStyleTarget::default()
-                .with_fill(press_bg)
-                .with_border_color(border)
-                .with_scale(theme.motion.press_scale),
-        )
-        .with_focus_ring(theme.focus_ring())
-        .with_durations(theme.motion.hover_duration_s, theme.motion.press_duration_s);
-    window.set_state_style(dom.root, st);
-}
-
-fn apply_audio_button_style(
-    window: &mut Window,
-    theme: &Theme,
-    btn: NodeId,
-    icon_node: NodeId,
-    enabled: bool,
-) {
-    let p = theme.palette;
-    let bg = if enabled {
-        p.accent_soft
-    } else {
-        Color::TRANSPARENT
-    };
-    let border = if enabled {
-        p.accent_border
-    } else {
-        Color::TRANSPARENT
-    };
-    let fg = if enabled {
-        p.accent
-    } else {
-        p.text_secondary
-    };
-    let _ = window.set_visual_style(
-        btn,
-        VisualStyle::default()
-            .with_background(bg)
-            .with_border(px(1.0), border)
-            .with_radius(theme.radius.control),
-    );
-    Icon::new(if enabled {
-        IconName::VolumeOn
-    } else {
-        IconName::VolumeOff
-    })
-    .size(px(13.0))
-    .color(fg)
-    .update_node(window, icon_node, fg);
-    window.set_a11y_toggled(
-        btn,
-        Some(if enabled {
-            accesskit::Toggled::True
-        } else {
-            accesskit::Toggled::False
-        }),
-    );
-
-    let hover_bg = blend_over(p.hover_veil, bg);
-    let press_bg = blend_over(p.active_veil, bg);
-    let st = NodeStateStyle::default()
-        .with_rest(
-            StateStyleTarget::default()
-                .with_fill(bg)
-                .with_border_color(border)
-                .with_scale(1.0),
-        )
-        .with_hover(
-            StateStyleTarget::default()
-                .with_fill(hover_bg)
-                .with_border_color(border)
-                .with_scale(1.0),
-        )
-        .with_pressed(
-            StateStyleTarget::default()
-                .with_fill(press_bg)
-                .with_border_color(border)
-                .with_scale(theme.motion.press_scale),
-        )
-        .with_focus_ring(theme.focus_ring())
-        .with_durations(theme.motion.hover_duration_s, theme.motion.press_duration_s);
-    window.set_state_style(btn, st);
 }
 
 fn volume_bar_visual(side_col: Color, tier: LiquidationTier) -> VisualStyle {

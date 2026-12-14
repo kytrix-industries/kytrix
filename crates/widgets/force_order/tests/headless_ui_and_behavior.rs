@@ -12,6 +12,7 @@ use force_order::{
     MinNotionalFilter, NORMAL_SOUND_THROTTLE, StatsTimeWindow, StreamLane, UnifiedWidthTier,
     WHALE_SOUND_THROTTLE,
     engine::normalize_order_quantities,
+    filter_control_height,
     format::{
         format_order_base_qty, format_order_price, format_time_ms, format_time_sec,
         format_usd_notional_compact, format_usd_notional_exact,
@@ -38,7 +39,8 @@ use ui::{
     kit::icon::IconName,
     math::{LogicalPoint, LogicalSize, px},
     text::shaper::TextAlign,
-    theme::MarketColorScheme,
+    theme::{Density, MarketColorScheme},
+    tree::NodeId,
 };
 use widget::{
     prelude::*,
@@ -1175,19 +1177,94 @@ fn scroll_anchor_jump_pill_hover_card_context_menu_and_clipboard() {
 
     h.click(cx, cy);
     h.pump_until_idle(40);
-    assert!(widget_ref(&h).selected_row_id().is_some());
+    assert!(widget_ref(&h).context_menu_target().is_none());
+    h.hover(4.0, 4.0);
+    h.pump_until_idle(30);
+    assert!(widget_ref(&h).lane_hover_slot(StreamLane::Primary).is_none());
+    let (veil_node, edge_node) = widget_ref(&h).lane_hover_overlay_nodes(StreamLane::Primary);
+    assert_eq!(h.window().node_motion(veil_node).opacity.unwrap_or(0.0), 0.0);
+    assert_eq!(h.window().node_motion(edge_node).opacity.unwrap_or(0.0), 0.0);
+
+    h.hover(cx, cy);
+    h.pump_until_idle(30);
+    assert!(widget_ref(&h).hover_card_visible());
+    assert_eq!(widget_ref(&h).lane_hover_slot(StreamLane::Primary), Some(0));
+
+    right_click(&mut h, cx, cy);
+    h.pump_until_idle(40);
+    assert!(widget_ref(&h).active_popup_root().is_some());
+    assert!(!widget_ref(&h).hover_card_visible());
+    assert!(widget_ref(&h).context_menu_target().is_some());
+    assert_eq!(widget_ref(&h).lane_hover_slot(StreamLane::Primary), Some(0));
+    assert_eq!(h.window().node_motion(veil_node).opacity.unwrap_or(0.0), 1.0);
+    assert_eq!(h.window().node_motion(edge_node).opacity.unwrap_or(0.0), 1.0);
+
+    h.hover(cx, slot_rect.origin.y.value() + 90.0);
+    h.pump_until_idle(20);
+    assert!(!widget_ref(&h).hover_card_visible());
+    assert_eq!(widget_ref(&h).lane_hover_slot(StreamLane::Primary), Some(0));
+
+    rig.push_force_order(
+        &rig.binance_perp_route,
+        &bin_btc.key,
+        PositionSide::Long,
+        "66100.0",
+        "1.500",
+        1_700_000_012_000,
+    );
+    rig.push_force_order(
+        &rig.binance_perp_route,
+        &bin_btc.key,
+        PositionSide::Long,
+        "66200.0",
+        "1.500",
+        1_700_000_013_000,
+    );
+    h.pump_until(Duration::from_secs(3), |harness| {
+        widget_ref(harness).lane_hover_slot(StreamLane::Primary) == Some(2)
+    });
+    assert!(!widget_ref(&h).hover_card_visible());
+
+    h.hover(4.0, 4.0);
+    h.key_tap(KeyCode::Escape, Modifiers::empty());
+    h.pump_until_idle(40);
+    assert!(widget_ref(&h).active_popup_root().is_none());
+    assert!(widget_ref(&h).context_menu_target().is_none());
+    assert!(widget_ref(&h).lane_hover_slot(StreamLane::Primary).is_none());
+    assert_eq!(h.window().node_motion(veil_node).opacity.unwrap_or(0.0), 0.0);
+
+    rig.push_force_order(
+        &rig.okx_swap_route,
+        &okx_eth.key,
+        PositionSide::Short,
+        "3260.00",
+        "1000",
+        1_700_000_014_000,
+    );
+    h.pump_until(Duration::from_secs(3), |harness| {
+        let (sym, _, _, _, _) = widget_ref(harness)
+            .lane_row_cells(StreamLane::Primary, 0)
+            .expect("row 0");
+        harness
+            .window()
+            .text_content(sym)
+            .is_some_and(|c| c.text.contains("ETH/USDT:USDT"))
+    });
+    h.pump_until_idle(30);
 
     right_click(&mut h, cx, cy);
     h.pump_until_idle(40);
     assert!(widget_ref(&h).active_popup_root().is_some());
     h.click_text("Copy symbol");
     h.pump_until_idle(40);
+    assert!(widget_ref(&h).context_menu_target().is_none());
     assert_eq!(h.spy.clipboard(), vec![SmolStr::new_static("ETH/USDT:USDT")]);
 
     right_click(&mut h, cx, cy);
     h.pump_until_idle(40);
     h.click_text("Filter coin: ETH");
     h.pump_frames(6, 16.6);
+    assert!(widget_ref(&h).context_menu_target().is_none());
     assert_eq!(widget_ref(&h).config().coin_filter, "ETH");
     assert_not_contains_text(h.window(), "BTC/USDT:USDT");
 
@@ -1195,6 +1272,7 @@ fn scroll_anchor_jump_pill_hover_card_context_menu_and_clipboard() {
     h.pump_frames(6, 16.6);
     h.click_text("Clear all filters");
     h.pump_frames(6, 16.6);
+    assert!(widget_ref(&h).context_menu_target().is_none());
     assert!(widget_ref(&h).config().coin_filter.is_empty());
     assert_contains_text(h.window(), "BTC/USDT:USDT");
 
@@ -1202,6 +1280,7 @@ fn scroll_anchor_jump_pill_hover_card_context_menu_and_clipboard() {
     h.pump_frames(6, 16.6);
     h.click_text("Only venue: OKX");
     h.pump_frames(6, 16.6);
+    assert!(widget_ref(&h).context_menu_target().is_none());
     assert_eq!(widget_ref(&h).config().excluded_venues, vec![VenueId::Binance]);
     assert_not_contains_text(h.window(), "BTC/USDT:USDT");
     assert_contains_text(h.window(), "ETH/USDT:USDT");
@@ -1240,13 +1319,58 @@ fn audio_alerts_respect_toggle_threshold_filters_and_side_tones() {
     h.pump_until_idle(80);
     assert!(sound.snapshot().is_empty());
 
+    let toolbar_children = h.window().children(widget_ref(&h).toolbar_slot_node());
     let audio_btn = widget_ref(&h).audio_btn_node();
+    let audio_icon = widget_ref(&h).audio_icon_node();
+    assert_eq!(toolbar_children, vec![audio_btn]);
+    let dark_theme = {
+        let (_, reactive) = h.headless.window_and_reactive_mut(h.win).unwrap();
+        h.host.current_theme(reactive)
+    };
+    let disabled_btn_vis = h.window().visual_style(audio_btn).expect("audio btn vis");
+    assert!(disabled_btn_vis.background.is_transparent());
+    assert_eq!(disabled_btn_vis.border.width.value(), 0.0);
+    let disabled_icon_img = h.window().image_content(audio_icon).expect("audio icon");
+    assert_eq!(
+        disabled_icon_img.resource_id,
+        IconName::VolumeOff.resource_id()
+    );
+    assert_eq!(disabled_icon_img.tint, dark_theme.palette.text_secondary);
+
     h.click_node(audio_btn);
     h.pump_until_idle(40);
     h.click_text("Sound off");
     h.pump_until_idle(40);
     assert!(widget_ref(&h).config().audio_enabled);
+    let enabled_btn_vis = h.window().visual_style(audio_btn).expect("audio btn vis");
+    assert_eq!(enabled_btn_vis, disabled_btn_vis);
+    let enabled_icon_img = h.window().image_content(audio_icon).expect("audio icon");
+    assert_eq!(
+        enabled_icon_img.resource_id,
+        IconName::VolumeOn.resource_id()
+    );
+    assert_eq!(enabled_icon_img.tint, dark_theme.palette.text_secondary);
     h.key_tap(KeyCode::Escape, Modifiers::empty());
+    h.pump_until_idle(40);
+
+    h.set_density(Density::Comfortable);
+    h.set_market_scheme(MarketColorScheme::Asia);
+    h.pump_until_idle(40);
+    let refreshed_theme = {
+        let (_, reactive) = h.headless.window_and_reactive_mut(h.win).unwrap();
+        h.host.current_theme(reactive)
+    };
+    let refreshed_audio_btn = widget_ref(&h).audio_btn_node();
+    let refreshed_audio_icon = widget_ref(&h).audio_icon_node();
+    let refreshed_vis = h.window().visual_style(refreshed_audio_btn).unwrap();
+    assert!(refreshed_vis.background.is_transparent());
+    assert_eq!(refreshed_vis.border.width.value(), 0.0);
+    let refreshed_img = h.window().image_content(refreshed_audio_icon).unwrap();
+    assert_eq!(refreshed_img.resource_id, IconName::VolumeOn.resource_id());
+    assert_eq!(refreshed_img.tint, refreshed_theme.palette.text_secondary);
+
+    h.set_density(Density::Balanced);
+    h.set_market_scheme(MarketColorScheme::International);
     h.pump_until_idle(40);
 
     rig.push_force_order(
@@ -1416,4 +1540,336 @@ fn unloaded_retry_spot_isolation_locale_timezone_and_warm_cache() {
         harness.visible_texts().iter().any(|t| t.contains("62000.0"))
     });
     assert_eq!(widget_ref(&h).flash_triggers_total(), triggers_before);
+}
+
+fn is_descendant(window: &ui::app::Window, mut node: NodeId, ancestor: NodeId) -> bool {
+    loop {
+        if node == ancestor {
+            return true;
+        }
+        let Some(parent) = window.parent(node) else {
+            return false;
+        };
+        node = parent;
+    }
+}
+
+#[test]
+fn mode_segmented_in_body_toolbar_and_narrow_search_collapse_matrix() {
+    let rig = Arc::new(FakeForceOrderRig::new());
+    let bin_btc = binance_perp_listing("BTCUSDT", "BTC", "USDT", "0.1", "0.001");
+    let bin_eth = binance_perp_listing("ETHUSDT", "ETH", "USDT", "0.01", "0.01");
+    rig.load_binance(vec![bin_btc.clone(), bin_eth.clone()]);
+
+    let mut h = make_harness(Arc::clone(&rig), None, ForceOrderConfig::default(), (560.0, 480.0));
+    h.pump_until(Duration::from_secs(3), |_| {
+        rig.has_channel(&rig.binance_perp_route)
+    });
+    rig.push_force_order(
+        &rig.binance_perp_route,
+        &bin_btc.key,
+        PositionSide::Short,
+        "68000.0",
+        "1.000",
+        1_700_000_001_000,
+    );
+    rig.push_force_order(
+        &rig.binance_perp_route,
+        &bin_eth.key,
+        PositionSide::Long,
+        "3200.00",
+        "10.00",
+        1_700_000_002_000,
+    );
+    h.pump_until(Duration::from_secs(3), |harness| {
+        harness.visible_texts().iter().any(|t| t.contains("ETH/USDT:USDT"))
+    });
+    h.pump_until_idle(60);
+
+    for density in [Density::Compact, Density::Balanced, Density::Comfortable] {
+        h.set_density(density);
+        for locale in [Locale::En, Locale::ZhCn] {
+            h.set_language(locale);
+            h.resize(560.0, 480.0);
+            h.pump_until_idle(60);
+
+            let theme = {
+                let (_, reactive) = h.headless.window_and_reactive_mut(h.win).unwrap();
+                h.host.current_theme(reactive)
+            };
+            let w = widget_ref(&h);
+            let toolbar_slot = w.toolbar_slot_node();
+            let filter_bar = w.filter_bar_node();
+            let seg_node = w.mode_segmented_node();
+            let search_wrap = w.search_wrap_node();
+            let search_text = w.search_text_node();
+            let venue_btn = w.venue_btn_node();
+            let notional_btn = w.notional_btn_node();
+
+            assert_eq!(h.window().children(toolbar_slot), vec![w.audio_btn_node()]);
+            assert!(is_descendant(h.window(), seg_node, filter_bar));
+            assert!(!is_descendant(h.window(), seg_node, toolbar_slot));
+            assert_eq!(
+                h.window().a11y_role(seg_node),
+                Some(accesskit::Role::RadioGroup)
+            );
+            for mode in ForceOrderDisplayMode::ALL {
+                let btn = w.mode_button_node(mode);
+                assert_eq!(
+                    h.window().a11y_role(btn),
+                    Some(accesskit::Role::RadioButton)
+                );
+                assert!(h.window().tooltip(btn).is_some());
+            }
+
+            assert!(w.is_search_visible());
+            let bar_r = h.rect_of(filter_bar);
+            let seg_r = h.rect_of(seg_node);
+            let search_r = h.rect_of(search_wrap);
+            let venue_r = h.rect_of(venue_btn);
+            let notional_r = h.rect_of(notional_btn);
+
+            assert!(seg_r.origin.x.value() + seg_r.size.width.value() < search_r.origin.x.value());
+            assert!(
+                search_r.origin.x.value() + search_r.size.width.value() < venue_r.origin.x.value()
+            );
+            assert!(
+                venue_r.origin.x.value() + venue_r.size.width.value() < notional_r.origin.x.value()
+            );
+            assert!(
+                notional_r.origin.x.value() + notional_r.size.width.value()
+                    <= bar_r.origin.x.value() + bar_r.size.width.value() + 0.5
+            );
+
+            let expected_h = filter_control_height(&theme);
+            for (name, r) in [
+                ("seg", seg_r),
+                ("search", search_r),
+                ("venue", venue_r),
+                ("notional", notional_r),
+            ] {
+                assert!(
+                    (r.size.height.value() - expected_h).abs() <= 1.0,
+                    "{name} height mismatch at density={density:?} locale={locale:?}: r={r:?} expected={expected_h}"
+                );
+                assert!(
+                    r.origin.y.value() >= bar_r.origin.y.value() - 0.5
+                        && r.origin.y.value() + r.size.height.value()
+                            <= bar_r.origin.y.value() + bar_r.size.height.value() + 0.5,
+                    "{name} clipped vertically at density={density:?}: r={r:?} bar={bar_r:?}"
+                );
+            }
+
+            let expected_ph = match locale {
+                Locale::En => "Filter coin (BTC, ETH)",
+                Locale::ZhCn => "筛选币种 (BTC, ETH)",
+            };
+            assert_eq!(
+                h.window()
+                    .editor(search_text)
+                    .expect("search editor")
+                    .placeholder
+                    .as_str(),
+                expected_ph
+            );
+            assert_no_visible_text_overlap(h.window());
+
+            h.click_node(search_text);
+            h.pump_frames(4, 16.6);
+            assert_eq!(h.window().focused_node(), Some(search_text));
+
+            h.resize(320.0, 480.0);
+            h.pump_until_idle(40);
+            let w_narrow = widget_ref(&h);
+            assert!(
+                !w_narrow.is_search_visible(),
+                "search must collapse at 320px density={density:?} locale={locale:?}"
+            );
+            assert_ne!(h.window().focused_node(), Some(w_narrow.search_text_node()));
+            let bar_n = h.rect_of(w_narrow.filter_bar_node());
+            let seg_n = h.rect_of(w_narrow.mode_segmented_node());
+            let venue_n = h.rect_of(w_narrow.venue_btn_node());
+            let notional_n = h.rect_of(w_narrow.notional_btn_node());
+            assert!(seg_n.origin.x.value() + seg_n.size.width.value() < venue_n.origin.x.value());
+            assert!(
+                venue_n.origin.x.value() + venue_n.size.width.value() < notional_n.origin.x.value()
+            );
+            assert!(
+                notional_n.origin.x.value() + notional_n.size.width.value()
+                    <= bar_n.origin.x.value() + bar_n.size.width.value() + 0.5
+            );
+            assert_no_visible_text_overlap(h.window());
+        }
+    }
+
+    h.set_density(Density::Balanced);
+    h.set_language(Locale::En);
+    h.resize(560.0, 480.0);
+    h.pump_until_idle(40);
+
+    let search_node = widget_ref(&h).search_text_node();
+    h.click_node(search_node);
+    h.type_text("btc");
+    h.pump_frames(6, 16.6);
+    h.resize(320.0, 480.0);
+    h.pump_until_idle(40);
+    assert!(!widget_ref(&h).is_search_visible());
+    h.resize(560.0, 480.0);
+    h.pump_until_idle(40);
+    assert!(widget_ref(&h).is_search_visible());
+    assert_eq!(widget_ref(&h).config().coin_filter.as_str(), "btc");
+    h.click_node(widget_ref(&h).clear_coin_btn_node());
+    h.pump_until_idle(80);
+
+    let unified_btn = widget_ref(&h).mode_button_node(ForceOrderDisplayMode::Unified);
+    let _ = h.headless.window_mut(h.win).unwrap().focus_node(unified_btn, true);
+    h.key_tap(KeyCode::ArrowRight, Modifiers::empty());
+    h.pump_until_idle(40);
+    assert_eq!(widget_ref(&h).config().display_mode, ForceOrderDisplayMode::Split);
+    let theme = {
+        let (_, reactive) = h.headless.window_and_reactive_mut(h.win).unwrap();
+        h.host.current_theme(reactive)
+    };
+    let split_btn = widget_ref(&h).mode_button_node(ForceOrderDisplayMode::Split);
+    assert_eq!(
+        h.window().visual_style(split_btn).unwrap().background,
+        theme.palette.control
+    );
+    assert!(
+        h.window()
+            .visual_style(unified_btn)
+            .unwrap()
+            .background
+            .is_transparent()
+    );
+    let (split_left_bars, _) = widget_ref(&h).mode_glyph_bar_nodes(ForceOrderDisplayMode::Split);
+    let (uni_left_bars, _) = widget_ref(&h).mode_glyph_bar_nodes(ForceOrderDisplayMode::Unified);
+    assert_eq!(
+        h.window()
+            .visual_style(split_left_bars[0])
+            .unwrap()
+            .background,
+        theme.market_color(true).with_opacity(1.0)
+    );
+    assert_eq!(
+        h.window()
+            .visual_style(uni_left_bars[0])
+            .unwrap()
+            .background,
+        theme.market_color(true).with_opacity(0.65)
+    );
+
+    h.key_tap(KeyCode::End, Modifiers::empty());
+    h.pump_until_idle(40);
+    assert_eq!(
+        widget_ref(&h).config().display_mode,
+        ForceOrderDisplayMode::LongsOnly
+    );
+    h.key_tap(KeyCode::Home, Modifiers::empty());
+    h.pump_until_idle(40);
+    assert_eq!(
+        widget_ref(&h).config().display_mode,
+        ForceOrderDisplayMode::Unified
+    );
+}
+
+#[test]
+fn bottom_left_stats_window_standard_ghost_select_contract() {
+    let rig = Arc::new(FakeForceOrderRig::new());
+    let bin_btc = binance_perp_listing("BTCUSDT", "BTC", "USDT", "0.1", "0.001");
+    rig.load_binance(vec![bin_btc.clone()]);
+
+    let mut h = make_harness(Arc::clone(&rig), None, ForceOrderConfig::default(), (520.0, 440.0));
+    h.pump_until(Duration::from_secs(3), |_| {
+        rig.has_channel(&rig.binance_perp_route)
+    });
+    rig.push_force_order(
+        &rig.binance_perp_route,
+        &bin_btc.key,
+        PositionSide::Short,
+        "65000.0",
+        "1.000",
+        1_700_000_001_000,
+    );
+    h.pump_until(Duration::from_secs(3), |harness| {
+        harness.visible_texts().iter().any(|t| t.contains("65000.0"))
+    });
+    h.pump_until_idle(60);
+
+    let summary_bar = widget_ref(&h).summary_bar_node();
+    let window_btn = widget_ref(&h).window_btn_node();
+    let (short_metric, _) = widget_ref(&h).summary_metric_nodes();
+    assert!(is_descendant(h.window(), window_btn, summary_bar));
+    let btn_r = h.rect_of(window_btn);
+    let short_r = h.rect_of(short_metric);
+    assert!(btn_r.origin.x.value() + btn_r.size.width.value() <= short_r.origin.x.value() + 0.5);
+
+    assert_eq!(
+        h.window().a11y_role(window_btn),
+        Some(accesskit::Role::ComboBox)
+    );
+    assert_eq!(h.window().a11y_label(window_btn), Some("Statistics window"));
+    let btn_vis = h.window().visual_style(window_btn).expect("select vis");
+    assert!(btn_vis.background.is_transparent());
+    assert_eq!(btn_vis.border.width.value(), 0.0);
+
+    let children = h.window().children(window_btn);
+    assert_eq!(children.len(), 2);
+    assert!(h.window().text_content(children[0]).is_some());
+    assert_eq!(
+        h.window().image_content(children[1]).unwrap().resource_id,
+        IconName::ChevronUp.resource_id()
+    );
+
+    let slot_rect = h.rect_of(widget_ref(&h).lane_slot_node(StreamLane::Primary));
+    h.hover(
+        slot_rect.origin.x.value() + slot_rect.size.width.value() * 0.5,
+        slot_rect.origin.y.value() + 12.0,
+    );
+    h.pump_until_idle(30);
+    assert!(widget_ref(&h).hover_card_visible());
+
+    h.click_node(window_btn);
+    h.pump_until_idle(40);
+    assert!(!widget_ref(&h).hover_card_visible());
+    assert!(h.window().has_open_popups());
+    assert_eq!(
+        h.window().image_content(children[1]).unwrap().resource_id,
+        IconName::ChevronDown.resource_id()
+    );
+    let popup_root = h.window().top_popup_root().expect("select popup");
+    assert_eq!(
+        h.window().a11y_role(popup_root),
+        Some(accesskit::Role::ListBox)
+    );
+    let pop_r = h.rect_of(popup_root);
+    assert!(pop_r.origin.y.value() + pop_r.size.height.value() <= btn_r.origin.y.value() + 1.0);
+    assert!((pop_r.origin.x.value() - btn_r.origin.x.value()).abs() <= 6.0);
+
+    h.key_tap(KeyCode::ArrowDown, Modifiers::empty());
+    h.pump_until_idle(20);
+    assert_eq!(widget_ref(&h).config().stats_window, StatsTimeWindow::Hour1);
+    h.key_tap(KeyCode::Escape, Modifiers::empty());
+    h.pump_until_idle(40);
+    assert!(!h.window().has_open_popups());
+    assert_eq!(
+        h.window().image_content(children[1]).unwrap().resource_id,
+        IconName::ChevronUp.resource_id()
+    );
+
+    h.set_language(Locale::ZhCn);
+    h.pump_until_idle(40);
+    let zh_btn = widget_ref(&h).window_btn_node();
+    assert_eq!(h.window().a11y_label(zh_btn), Some("统计时间窗"));
+    h.click_node(zh_btn);
+    h.pump_until_idle(40);
+    let zh_all_opt = find_node_by_a11y(h.window(), accesskit::Role::ListBoxOption, "全部")
+        .expect("zh all option");
+    h.click(
+        zh_all_opt.x + zh_all_opt.width * 0.5,
+        zh_all_opt.y + zh_all_opt.height * 0.5,
+    );
+    h.pump_until_idle(40);
+    assert_eq!(widget_ref(&h).config().stats_window, StatsTimeWindow::All);
+    assert!(!h.window().has_open_popups());
 }

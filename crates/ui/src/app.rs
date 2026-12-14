@@ -502,7 +502,9 @@ impl Window {
         }
     }
     pub fn set_a11y_toggled(&mut self, node: NodeId, toggled: Option<Toggled>) {
-        if let Ok(r) = self.tree.rare_mut(node) {
+        if let Ok(r) = self.tree.rare_mut(node)
+            && r.a11y_toggled != toggled
+        {
             r.a11y_toggled = toggled;
             self.tree.mark_dirty(node, DirtyFlags::A11Y);
         }

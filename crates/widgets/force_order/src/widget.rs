@@ -79,7 +79,8 @@ pub struct ForceOrderWidget {
     last_primary_cap: usize,
     last_split_short_cap: usize,
     last_split_long_cap: usize,
-    selected_row_id: Option<u64>,
+    context_menu_target: Option<(StreamLane, u64)>,
+    last_any_popup_open: bool,
     pointer_hover: Option<(StreamLane, LogicalPoint)>,
     active_hover: Option<HoverTarget>,
     last_host_catalog_gen: u64,
@@ -95,12 +96,28 @@ pub struct ForceOrderWidget {
 }
 
 impl ForceOrderWidget {
+    pub const fn toolbar_slot_node(&self) -> NodeId {
+        self.view.toolbar_slot_node()
+    }
+
     pub const fn body_root_node(&self) -> NodeId {
         self.view.body_root()
     }
 
     pub const fn filter_bar_node(&self) -> NodeId {
         self.view.filter_bar_node()
+    }
+
+    pub const fn mode_segmented_node(&self) -> NodeId {
+        self.view.mode_segmented_node()
+    }
+
+    pub const fn search_wrap_node(&self) -> NodeId {
+        self.view.search_wrap_node()
+    }
+
+    pub const fn is_search_visible(&self) -> bool {
+        self.view.is_search_visible()
     }
 
     pub const fn search_text_node(&self) -> NodeId {
@@ -119,12 +136,20 @@ impl ForceOrderWidget {
         self.view.notional_btn_node()
     }
 
+    pub const fn summary_bar_node(&self) -> NodeId {
+        self.view.summary_bar_node()
+    }
+
     pub const fn window_btn_node(&self) -> NodeId {
         self.view.window_btn_node()
     }
 
     pub const fn audio_btn_node(&self) -> NodeId {
         self.view.audio_btn_node()
+    }
+
+    pub const fn audio_icon_node(&self) -> NodeId {
+        self.view.audio_icon_node()
     }
 
     pub const fn hover_card_node(&self) -> NodeId {
@@ -143,8 +168,8 @@ impl ForceOrderWidget {
         self.active_hover
     }
 
-    pub const fn selected_row_id(&self) -> Option<u64> {
-        self.selected_row_id
+    pub const fn context_menu_target(&self) -> Option<(StreamLane, u64)> {
+        self.context_menu_target
     }
 
     pub const fn dominance_bar_nodes(&self) -> (NodeId, NodeId) {
@@ -173,6 +198,18 @@ impl ForceOrderWidget {
 
     pub fn mode_button_node(&self, mode: ForceOrderDisplayMode) -> NodeId {
         self.view.mode_button_node(mode)
+    }
+
+    pub fn mode_glyph_bar_nodes(&self, mode: ForceOrderDisplayMode) -> ([NodeId; 4], [NodeId; 4]) {
+        self.view.mode_glyph_bar_nodes(mode)
+    }
+
+    pub fn lane_hover_overlay_nodes(&self, lane: StreamLane) -> (NodeId, NodeId) {
+        self.view.lane_hover_overlay_nodes(lane)
+    }
+
+    pub fn lane_hover_slot(&self, lane: StreamLane) -> Option<usize> {
+        self.view.lane_hover_slot(lane)
     }
 
     pub fn lane_slot_node(&self, lane: StreamLane) -> NodeId {
@@ -468,7 +505,9 @@ impl ForceOrderWidget {
 
         self.view
             .set_display_mode(ctx.ui.window, &ctx.ui.theme, self.config.display_mode);
-        let responsive_changed = self.view.sync_responsive_layout(ctx.ui.window);
+        let responsive_changed = self
+            .view
+            .sync_responsive_layout(ctx.ui.window, &ctx.ui.theme);
         let eff_force = force_styles || responsive_changed;
         let tz = self.last_time_zone;
         let scale = self.engine.scale_metrics();
@@ -545,8 +584,6 @@ impl ForceOrderWidget {
         let notice = self.empty_notice_text(&ctx.host.language);
         self.view
             .sync_empty_notice(ctx.ui.window, &ctx.ui.theme, notice, eff_force);
-        self.view
-            .sync_selected_overlays(ctx.ui.window, &ctx.ui.theme, self.selected_row_id);
 
         let summary = self.engine.window_summary(self.config.stats_window);
         let reduce_motion = ctx.ui.theme.config.reduce_motion || ctx.ui.window.reduce_motion();
@@ -561,8 +598,28 @@ impl ForceOrderWidget {
     }
 
     fn sync_hover(&mut self, ctx: &mut WidgetContext<'_>) {
+        self.last_any_popup_open = ctx.ui.window.has_open_popups();
         let has_content = self.last_status.as_ref().is_none_or(|(_, c)| *c);
-        if !has_content || self.view.active_popup_root().is_some() {
+        if !has_content {
+            self.active_hover = None;
+            self.context_menu_target = None;
+            self.view
+                .sync_hover_overlays(ctx.ui.window, &ctx.ui.theme, None);
+            self.hover_card.hide(ctx.ui.window, &ctx.ui.theme);
+            return;
+        }
+        if self.view.is_context_menu_popup_open() && self.context_menu_target.is_some() {
+            self.active_hover = None;
+            self.hover_card.hide(ctx.ui.window, &ctx.ui.theme);
+            self.view.sync_context_menu_highlight(
+                ctx.ui.window,
+                &ctx.ui.theme,
+                self.context_menu_target,
+            );
+            return;
+        }
+        self.context_menu_target = None;
+        if ctx.ui.window.has_open_popups() || self.view.active_popup_root().is_some() {
             self.active_hover = None;
             self.view
                 .sync_hover_overlays(ctx.ui.window, &ctx.ui.theme, None);
@@ -861,23 +918,20 @@ impl Widget for ForceOrderWidget {
         let mut config = init.config;
         config.normalize();
 
-        let (mut engine, primary_scroll, split_short_scroll, split_long_scroll, selected_row_id) =
-            match init.warm {
-                Some(warm) => (
-                    warm.engine,
-                    warm.primary_scroll,
-                    warm.split_short_scroll,
-                    warm.split_long_scroll,
-                    warm.selected_row_id,
-                ),
-                None => (
-                    ForceOrderEngine::from_config(&config),
-                    StreamScrollState::default(),
-                    StreamScrollState::default(),
-                    StreamScrollState::default(),
-                    None,
-                ),
-            };
+        let (mut engine, primary_scroll, split_short_scroll, split_long_scroll) = match init.warm {
+            Some(warm) => (
+                warm.engine,
+                warm.primary_scroll,
+                warm.split_short_scroll,
+                warm.split_long_scroll,
+            ),
+            None => (
+                ForceOrderEngine::from_config(&config),
+                StreamScrollState::default(),
+                StreamScrollState::default(),
+                StreamScrollState::default(),
+            ),
+        };
         let _ = engine.apply_filters(
             &config.excluded_venues,
             config.coin_filter.as_str(),
@@ -928,7 +982,8 @@ impl Widget for ForceOrderWidget {
             last_primary_cap: 0,
             last_split_short_cap: 0,
             last_split_long_cap: 0,
-            selected_row_id,
+            context_menu_target: None,
+            last_any_popup_open: false,
             pointer_hover: None,
             active_hover: None,
             last_host_catalog_gen: ctx.host.catalog.generation(),
@@ -981,7 +1036,6 @@ impl Widget for ForceOrderWidget {
         let mut force_styles = false;
         let mut summary_only_dirty = false;
         let mut hover_dirty = false;
-        let mut selected_dirty = false;
 
         let current_tz = ctx.host.current_time_zone(ctx.reactive);
         if current_tz != self.last_time_zone {
@@ -1038,6 +1092,7 @@ impl Widget for ForceOrderWidget {
                         ctx.mark_config_dirty();
                         self.reset_all_scrolls();
                         self.flash.clear_gates();
+                        self.context_menu_target = None;
                         self.pointer_hover = None;
                         self.active_hover = None;
                         body_dirty = true;
@@ -1048,8 +1103,10 @@ impl Widget for ForceOrderWidget {
                         .set_display_mode(ctx.ui.window, &ctx.ui.theme, self.config.display_mode);
                 }
                 ViewAction::ToggleAudioMenu => {
+                    self.context_menu_target = None;
                     if self.view.is_audio_popup_open() {
                         self.view.close_popup(ctx.ui.window);
+                        hover_dirty = true;
                     } else {
                         self.view.open_audio_popup(
                             &mut ctx.ui,
@@ -1067,6 +1124,7 @@ impl Widget for ForceOrderWidget {
                     self.view.sync_audio_button(
                         ctx.ui.window,
                         &ctx.ui.theme,
+                        &ctx.host.language,
                         self.config.audio_enabled,
                     );
                     self.view.sync_open_audio_popup(
@@ -1125,8 +1183,10 @@ impl Widget for ForceOrderWidget {
                     }
                 }
                 ViewAction::ToggleVenueMenu => {
+                    self.context_menu_target = None;
                     if self.view.is_venue_popup_open() {
                         self.view.close_popup(ctx.ui.window);
+                        hover_dirty = true;
                     } else {
                         let available = self.engine.available_venues().to_vec();
                         self.view.open_venue_popup(
@@ -1185,8 +1245,10 @@ impl Widget for ForceOrderWidget {
                     }
                 }
                 ViewAction::ToggleNotionalMenu => {
+                    self.context_menu_target = None;
                     if self.view.is_notional_popup_open() {
                         self.view.close_popup(ctx.ui.window);
+                        hover_dirty = true;
                     } else {
                         self.view.open_notional_popup(
                             &mut ctx.ui,
@@ -1213,29 +1275,16 @@ impl Widget for ForceOrderWidget {
                         hover_dirty = true;
                     }
                 }
-                ViewAction::ToggleWindowMenu => {
-                    if self.view.is_window_popup_open() {
-                        self.view.close_popup(ctx.ui.window);
-                    } else {
-                        self.view.open_window_popup(
-                            &mut ctx.ui,
-                            &ctx.host.language,
-                            self.config.stats_window,
-                        );
-                        hover_dirty = true;
-                    }
-                }
                 ViewAction::SelectStatsWindow(window_sel) => {
-                    self.view.close_popup(ctx.ui.window);
                     if self.config.stats_window != window_sel {
                         self.config.stats_window = window_sel;
                         ctx.mark_config_dirty();
                         if let Some(now_ms) = self.engine.effective_now_ms(frame_s) {
                             let _ = self.engine.advance_stats_clock(now_ms, window_sel);
                         }
-                        filter_bar_dirty = true;
                         summary_only_dirty = true;
                     }
+                    hover_dirty = true;
                 }
                 ViewAction::Scroll(lane, delta_y) => {
                     let delta_rows = scroll_delta_to_rows(delta_y, row_h);
@@ -1287,36 +1336,6 @@ impl Widget for ForceOrderWidget {
                         hover_dirty = true;
                     }
                 }
-                ViewAction::ClickRow(lane, pos) => {
-                    let (rows, scroll_offset) = match lane {
-                        StreamLane::Primary => (
-                            self.engine
-                                .rows_for_filter(self.config.display_mode.side_filter()),
-                            self.primary_scroll.offset,
-                        ),
-                        StreamLane::SplitShort => {
-                            (self.engine.short_rows(), self.split_short_scroll.offset)
-                        }
-                        StreamLane::SplitLong => {
-                            (self.engine.long_rows(), self.split_long_scroll.offset)
-                        }
-                    };
-                    if let Some((target, _)) = self.view.hit_test_row(
-                        ctx.ui.window,
-                        &ctx.ui.theme,
-                        lane,
-                        pos,
-                        scroll_offset,
-                        rows,
-                    ) {
-                        self.selected_row_id = if self.selected_row_id == Some(target.order_id) {
-                            None
-                        } else {
-                            Some(target.order_id)
-                        };
-                        selected_dirty = true;
-                    }
-                }
                 ViewAction::OpenRowContextMenu(lane, pos) => {
                     let (rows, scroll_offset) = match lane {
                         StreamLane::Primary => (
@@ -1340,8 +1359,7 @@ impl Widget for ForceOrderWidget {
                         rows,
                     ) && let Some(row) = self.row_at(lane, target.index)
                     {
-                        self.selected_row_id = Some(row.id);
-                        selected_dirty = true;
+                        self.context_menu_target = Some((lane, row.id));
                         let (base_coin, unified_symbol) = match self.engine.listing(row.listing_id)
                         {
                             Some(l) => (l.base.clone(), l.unified_symbol.clone()),
@@ -1363,6 +1381,8 @@ impl Widget for ForceOrderWidget {
                 }
                 ViewAction::ContextFilterCoin(coin) => {
                     self.view.close_popup(ctx.ui.window);
+                    self.context_menu_target = None;
+                    hover_dirty = true;
                     if !coin.is_empty() && self.config.coin_filter != coin {
                         self.config.coin_filter = coin.clone();
                         self.config.normalize();
@@ -1377,11 +1397,12 @@ impl Widget for ForceOrderWidget {
                         self.flash.clear_gates();
                         filter_bar_dirty = true;
                         body_dirty = true;
-                        hover_dirty = true;
                     }
                 }
                 ViewAction::ContextFilterVenue(venue) => {
                     self.view.close_popup(ctx.ui.window);
+                    self.context_menu_target = None;
+                    hover_dirty = true;
                     let excluded: Vec<VenueId> = self
                         .engine
                         .available_venues()
@@ -1402,17 +1423,20 @@ impl Widget for ForceOrderWidget {
                         self.flash.clear_gates();
                         filter_bar_dirty = true;
                         body_dirty = true;
-                        hover_dirty = true;
                     }
                 }
                 ViewAction::ContextCopySymbol(symbol) => {
                     self.view.close_popup(ctx.ui.window);
+                    self.context_menu_target = None;
+                    hover_dirty = true;
                     if !symbol.is_empty() {
                         ctx.host.set_clipboard(symbol.as_str());
                     }
                 }
                 ViewAction::ContextClearFilters => {
                     self.view.close_popup(ctx.ui.window);
+                    self.context_menu_target = None;
+                    hover_dirty = true;
                     if self.config.has_active_filters() {
                         self.config.excluded_venues.clear();
                         self.config.coin_filter = SmolStr::new_static("");
@@ -1424,26 +1448,37 @@ impl Widget for ForceOrderWidget {
                         self.flash.clear_gates();
                         filter_bar_dirty = true;
                         body_dirty = true;
-                        hover_dirty = true;
                     }
                 }
                 ViewAction::EscapePressed => {
                     if self.view.active_popup_root().is_some() {
                         self.view.close_popup(ctx.ui.window);
+                        self.context_menu_target = None;
                         hover_dirty = true;
-                    } else if self.selected_row_id.is_some() {
-                        self.selected_row_id = None;
-                        selected_dirty = true;
                     }
                 }
                 ViewAction::PopupDismissed => {
                     self.view.handle_popup_dismissed(ctx.ui.window);
+                    self.context_menu_target = None;
                     hover_dirty = true;
                 }
             }
         }
 
-        if self.view.sync_responsive_layout(ctx.ui.window) {
+        let any_popup_open = ctx.ui.window.has_open_popups();
+        if any_popup_open != self.last_any_popup_open {
+            self.last_any_popup_open = any_popup_open;
+            hover_dirty = true;
+        }
+        if self.context_menu_target.is_some() && !self.view.is_context_menu_popup_open() {
+            self.context_menu_target = None;
+            hover_dirty = true;
+        }
+
+        if self
+            .view
+            .sync_responsive_layout(ctx.ui.window, &ctx.ui.theme)
+        {
             body_dirty = true;
             force_styles = true;
             snap_summary = true;
@@ -1466,27 +1501,18 @@ impl Widget for ForceOrderWidget {
 
         if body_dirty {
             self.render_body(ctx, allow_flash, snap_summary, force_styles);
-        } else {
-            if summary_only_dirty {
-                let summary = self.engine.window_summary(self.config.stats_window);
-                let reduce_motion =
-                    ctx.ui.theme.config.reduce_motion || ctx.ui.window.reduce_motion();
-                self.view.sync_summary_bar(
-                    ctx.ui.window,
-                    &ctx.ui.theme,
-                    &ctx.host.language,
-                    summary,
-                    reduce_motion,
-                    false,
-                );
-            }
-            if selected_dirty {
-                self.view.sync_selected_overlays(
-                    ctx.ui.window,
-                    &ctx.ui.theme,
-                    self.selected_row_id,
-                );
-            }
+        } else if summary_only_dirty {
+            let summary = self.engine.window_summary(self.config.stats_window);
+            let reduce_motion =
+                ctx.ui.theme.config.reduce_motion || ctx.ui.window.reduce_motion();
+            self.view.sync_summary_bar(
+                ctx.ui.window,
+                &ctx.ui.theme,
+                &ctx.host.language,
+                summary,
+                reduce_motion,
+                false,
+            );
         }
 
         if hover_dirty || body_dirty {
@@ -1530,6 +1556,7 @@ impl Widget for ForceOrderWidget {
 
     fn on_theme_or_locale(&mut self, ctx: &mut WidgetContext<'_>) {
         self.last_time_zone = ctx.host.current_time_zone(ctx.reactive);
+        self.context_menu_target = None;
         let available = self.engine.available_venues().to_vec();
         self.view.apply_theme_and_locale(
             &mut ctx.ui,
@@ -1558,7 +1585,6 @@ impl Widget for ForceOrderWidget {
             primary_scroll: self.primary_scroll,
             split_short_scroll: self.split_short_scroll,
             split_long_scroll: self.split_long_scroll,
-            selected_row_id: self.selected_row_id,
         })
     }
 

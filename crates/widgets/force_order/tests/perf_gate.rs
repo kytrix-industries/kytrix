@@ -906,6 +906,326 @@ fn perf_gate_suite() {
         passed: split_live_layouts == 0 && split_live_churn == 0,
     });
 
+    let unified_btn_rect = {
+        let w = harness
+            .manager
+            .stage()
+            .pane_widget_ref::<ForceOrderWidget>(&pane_id)
+            .expect("force_order");
+        harness.rect_of(w.mode_button_node(ForceOrderDisplayMode::Unified))
+    };
+    harness.click(
+        unified_btn_rect.origin.x.value() + unified_btn_rect.size.width.value() * 0.5,
+        unified_btn_rect.origin.y.value() + unified_btn_rect.size.height.value() * 0.5,
+    );
+    harness.pump_until_idle(60);
+
+    let click_slot_rect = {
+        let w = harness
+            .manager
+            .stage()
+            .pane_widget_ref::<ForceOrderWidget>(&pane_id)
+            .expect("force_order");
+        harness.rect_of(w.lane_slot_node(StreamLane::Primary))
+    };
+    let click_pt = LogicalPoint::new(
+        px(click_slot_rect.origin.x.value() + click_slot_rect.size.width.value() * 0.5),
+        px(click_slot_rect.origin.y.value() + 14.0),
+    );
+    let _ = harness.headless.window_mut(harness.win).unwrap().blur_focus();
+    harness.hover(click_pt.x.value(), click_pt.y.value());
+    harness.pump_until_idle(40);
+    let nodes_before_left_click = harness.dom_nodes().len();
+    let mut left_click_layouts = 0u64;
+    let mut left_click_churn = 0u64;
+    let mut left_click_paints = 0u64;
+    let mut left_click_non_idle = 0u64;
+    for _ in 0..6 {
+        harness.headless.inject_input(
+            harness.win,
+            InputKind::PointerDown {
+                position: click_pt,
+                button: PointerButton::Primary,
+                modifiers: Modifiers::empty(),
+            },
+        );
+        harness.headless.inject_input(
+            harness.win,
+            InputKind::PointerUp {
+                position: click_pt,
+                button: PointerButton::Primary,
+                modifiers: Modifiers::empty(),
+            },
+        );
+        let out = harness.pump_frame(16.6);
+        if out.did_layout {
+            left_click_layouts += 1;
+        }
+        if out.did_paint {
+            left_click_paints += 1;
+        }
+        if !out.idle {
+            left_click_non_idle += 1;
+        }
+        left_click_churn = left_click_churn
+            .max(harness.dom_nodes().len().abs_diff(nodes_before_left_click) as u64);
+    }
+    harness.hover(4.0, 4.0);
+    harness.pump_until_idle(40);
+    invariants.push(Invariant {
+        name: "force_order_left_click_noop_zero_layout_zero_churn",
+        actual: left_click_layouts + left_click_paints + left_click_churn + left_click_non_idle,
+        limit: 0,
+        passed: left_click_layouts == 0
+            && left_click_paints == 0
+            && left_click_churn == 0
+            && left_click_non_idle == 0,
+    });
+
+    let mode_pts = {
+        let w = harness
+            .manager
+            .stage()
+            .pane_widget_ref::<ForceOrderWidget>(&pane_id)
+            .expect("force_order");
+        [
+            ForceOrderDisplayMode::ShortsOnly,
+            ForceOrderDisplayMode::LongsOnly,
+            ForceOrderDisplayMode::Unified,
+        ]
+        .map(|m| {
+            let r = harness.rect_of(w.mode_button_node(m));
+            LogicalPoint::new(
+                px(r.origin.x.value() + r.size.width.value() * 0.5),
+                px(r.origin.y.value() + r.size.height.value() * 0.5),
+            )
+        })
+    };
+    let nodes_before_seg = harness.dom_nodes().len();
+    let mut seg_layouts = 0u64;
+    let mut seg_churn = 0u64;
+    let mut seg_step = 0usize;
+    let mode_switch_us = measure_median_us(2, 15, || {
+        let pt = mode_pts[seg_step % mode_pts.len()];
+        seg_step += 1;
+        harness.headless.inject_input(
+            harness.win,
+            InputKind::PointerDown {
+                position: pt,
+                button: PointerButton::Primary,
+                modifiers: Modifiers::empty(),
+            },
+        );
+        harness.headless.inject_input(
+            harness.win,
+            InputKind::PointerUp {
+                position: pt,
+                button: PointerButton::Primary,
+                modifiers: Modifiers::empty(),
+            },
+        );
+        let out = harness.pump_frame(16.6);
+        if out.did_layout {
+            seg_layouts += 1;
+        }
+        seg_churn = seg_churn.max(harness.dom_nodes().len().abs_diff(nodes_before_seg) as u64);
+    });
+    harness.click(mode_pts[2].x.value(), mode_pts[2].y.value());
+    harness.pump_until_idle(60);
+    invariants.push(Invariant {
+        name: "force_order_mode_segmented_single_lane_switch_zero_layout",
+        actual: seg_layouts + seg_churn,
+        limit: 0,
+        passed: seg_layouts == 0 && seg_churn == 0,
+    });
+    metrics.push(Metric {
+        name: "force_order_mode_segmented_switch_frame_us",
+        median_us: mode_switch_us,
+        max_us_redline: 2_500.0,
+    });
+
+    let audio_btn_rect = {
+        let w = harness
+            .manager
+            .stage()
+            .pane_widget_ref::<ForceOrderWidget>(&pane_id)
+            .expect("force_order");
+        harness.rect_of(w.audio_btn_node())
+    };
+    harness.click(
+        audio_btn_rect.origin.x.value() + audio_btn_rect.size.width.value() * 0.5,
+        audio_btn_rect.origin.y.value() + audio_btn_rect.size.height.value() * 0.5,
+    );
+    harness.pump_until_idle(40);
+    let sound_row = widget::test_support::find_node_by_text(harness.window(), "Sound off")
+        .expect("sound toggle row");
+    let sound_pt = LogicalPoint::new(
+        px(sound_row.x + sound_row.width * 0.5),
+        px(sound_row.y + sound_row.height * 0.5),
+    );
+    let nodes_with_audio_popup = harness.dom_nodes().len();
+    let mut audio_layouts = 0u64;
+    let mut audio_churn = 0u64;
+    for _ in 0..6 {
+        harness.headless.inject_input(
+            harness.win,
+            InputKind::PointerDown {
+                position: sound_pt,
+                button: PointerButton::Primary,
+                modifiers: Modifiers::empty(),
+            },
+        );
+        harness.headless.inject_input(
+            harness.win,
+            InputKind::PointerUp {
+                position: sound_pt,
+                button: PointerButton::Primary,
+                modifiers: Modifiers::empty(),
+            },
+        );
+        let out = harness.pump_frame(16.6);
+        if out.did_layout {
+            audio_layouts += 1;
+        }
+        audio_churn = audio_churn
+            .max(harness.dom_nodes().len().abs_diff(nodes_with_audio_popup) as u64);
+    }
+    harness.key_tap(ui::event::KeyCode::Escape, Modifiers::empty());
+    harness.pump_until_idle(40);
+    invariants.push(Invariant {
+        name: "force_order_audio_toggle_zero_layout_zero_churn",
+        actual: audio_layouts + audio_churn,
+        limit: 0,
+        passed: audio_layouts == 0 && audio_churn == 0,
+    });
+
+    let nodes_before_win_select = harness.dom_nodes().len();
+    let win_btn_rect = {
+        let w = harness
+            .manager
+            .stage()
+            .pane_widget_ref::<ForceOrderWidget>(&pane_id)
+            .expect("force_order");
+        harness.rect_of(w.window_btn_node())
+    };
+    harness.click(
+        win_btn_rect.origin.x.value() + win_btn_rect.size.width.value() * 0.5,
+        win_btn_rect.origin.y.value() + win_btn_rect.size.height.value() * 0.5,
+    );
+    harness.pump_until_idle(60);
+    harness.click_text("1h");
+    harness.pump_until_idle(80);
+    let win_select_leak = harness
+        .dom_nodes()
+        .len()
+        .abs_diff(nodes_before_win_select) as u64;
+    let mut win_select_idle_redraw = 0u64;
+    for _ in 0..10 {
+        if !harness.pump_frame(16.6).idle {
+            win_select_idle_redraw += 1;
+        }
+    }
+    invariants.push(Invariant {
+        name: "force_order_window_select_zero_leak_zero_idle_redraw",
+        actual: win_select_leak + win_select_idle_redraw,
+        limit: 0,
+        passed: win_select_leak == 0 && win_select_idle_redraw == 0,
+    });
+
+    let nodes_before_narrow = harness.dom_nodes().len();
+    harness.resize(320.0, 760.0);
+    harness.pump_until_idle(60);
+    let narrow_baseline = harness.dom_nodes().len();
+    let mut narrow_layouts = 0u64;
+    let mut narrow_churn = 0u64;
+    for _ in 0..12 {
+        live_ts += 20;
+        hub.push(
+            false,
+            ForceOrder {
+                listing: hub.bin_keys[0].clone(),
+                position_side: PositionSide::Short,
+                price: dec("68400.00"),
+                quantity: dec("1.500"),
+                timestamp: ts(live_ts),
+            },
+        );
+        let out = harness.pump_frame(16.6);
+        if out.did_layout {
+            narrow_layouts += 1;
+        }
+        narrow_churn =
+            narrow_churn.max(harness.dom_nodes().len().abs_diff(narrow_baseline) as u64);
+    }
+    harness.resize(720.0, 760.0);
+    harness.pump_until_idle(60);
+    let narrow_restore_leak = harness.dom_nodes().len().abs_diff(nodes_before_narrow) as u64;
+    invariants.push(Invariant {
+        name: "force_order_narrow_320_live_zero_layout_zero_churn",
+        actual: narrow_layouts + narrow_churn + narrow_restore_leak,
+        limit: 0,
+        passed: narrow_layouts == 0 && narrow_churn == 0 && narrow_restore_leak == 0,
+    });
+
+    let ctx_slot_rect = {
+        let w = harness
+            .manager
+            .stage()
+            .pane_widget_ref::<ForceOrderWidget>(&pane_id)
+            .expect("force_order");
+        harness.rect_of(w.lane_slot_node(StreamLane::Primary))
+    };
+    let ctx_pt = LogicalPoint::new(
+        px(ctx_slot_rect.origin.x.value() + ctx_slot_rect.size.width.value() * 0.5),
+        px(ctx_slot_rect.origin.y.value() + 14.0),
+    );
+    harness.headless.inject_input(
+        harness.win,
+        InputKind::PointerDown {
+            position: ctx_pt,
+            button: PointerButton::Secondary,
+            modifiers: Modifiers::empty(),
+        },
+    );
+    harness.headless.inject_input(
+        harness.win,
+        InputKind::PointerUp {
+            position: ctx_pt,
+            button: PointerButton::Secondary,
+            modifiers: Modifiers::empty(),
+        },
+    );
+    harness.pump_until_idle(40);
+    let ctx_nodes = harness.dom_nodes().len();
+    let mut ctx_live_layouts = 0u64;
+    let mut ctx_live_churn = 0u64;
+    for _ in 0..8 {
+        live_ts += 20;
+        hub.push(
+            true,
+            ForceOrder {
+                listing: hub.okx_keys[0].clone(),
+                position_side: PositionSide::Long,
+                price: dec("68350.00"),
+                quantity: dec("100"),
+                timestamp: ts(live_ts),
+            },
+        );
+        let out = harness.pump_frame(16.6);
+        if out.did_layout {
+            ctx_live_layouts += 1;
+        }
+        ctx_live_churn = ctx_live_churn.max(harness.dom_nodes().len().abs_diff(ctx_nodes) as u64);
+    }
+    harness.key_tap(ui::event::KeyCode::Escape, Modifiers::empty());
+    harness.pump_until_idle(40);
+    invariants.push(Invariant {
+        name: "force_order_context_menu_live_shift_zero_layout_zero_churn",
+        actual: ctx_live_layouts + ctx_live_churn,
+        limit: 0,
+        passed: ctx_live_layouts == 0 && ctx_live_churn == 0,
+    });
+
     println!(
         "PERF_GATE_JSON:{}",
         format_json(backend_name, &invariants, &metrics)

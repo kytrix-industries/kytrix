@@ -23,6 +23,6 @@ pub use crate::{
         ForceOrderSoundPlayerHandle, NORMAL_SOUND_THROTTLE, WHALE_SOUND_THROTTLE,
     },
     stream::ForceOrderError,
-    view::{UnifiedWidthTier, split_time_breakpoint_px},
+    view::{UnifiedWidthTier, filter_bar_height, filter_control_height, split_time_breakpoint_px},
     widget::ForceOrderWidget,
 };

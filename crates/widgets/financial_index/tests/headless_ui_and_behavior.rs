@@ -862,7 +862,7 @@ fn grid_table_mode_toggle_config_dirty_and_table_virtual_wheel_scroll() {
     let img_grid = harness.readback();
     assert_no_visible_text_overlap(harness.window());
 
-    harness.click_a11y(accesskit::Role::Button, "Table");
+    harness.click_a11y(accesskit::Role::RadioButton, "Table");
     harness.pump_frames(3, 16.6);
     assert_has_a11y_role(harness.window(), accesskit::Role::Grid, "data grid");
     assert_has_a11y_role(harness.window(), accesskit::Role::Row, "row 0");
@@ -905,7 +905,7 @@ fn grid_table_mode_toggle_config_dirty_and_table_virtual_wheel_scroll() {
     assert_no_visible_text_overlap(harness.window());
 
     harness.resize(1280.0, 800.0);
-    harness.click_a11y(accesskit::Role::Button, "Grid");
+    harness.click_a11y(accesskit::Role::RadioButton, "Grid");
     harness.pump_frames(3, 16.6);
     let saved_grid = harness
         .spy

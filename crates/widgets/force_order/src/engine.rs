@@ -827,7 +827,6 @@ pub struct ForceOrderWarm {
     pub(crate) primary_scroll: StreamScrollState,
     pub(crate) split_short_scroll: StreamScrollState,
     pub(crate) split_long_scroll: StreamScrollState,
-    pub(crate) selected_row_id: Option<u64>,
 }
 
 #[derive(Clone, Debug)]

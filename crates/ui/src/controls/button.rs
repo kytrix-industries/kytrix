@@ -455,30 +455,101 @@ impl IconButton {
 
 widget_struct! {
     #[derive(Clone, Debug)]
-    pub struct SegmentedOption {}
+    pub struct SegmentedOption {
+        icon: Option<IconName> = None,
+        tooltip: Option<SmolStr> = None,
+    }
     new(id: impl Into<SmolStr> => id: SmolStr = id.into(), label: impl Into<SmolStr> => label: SmolStr = label.into())
-    setters {}
+    setters {
+        into_some tooltip: SmolStr;
+    }
+}
+
+impl SegmentedOption {
+    pub fn icon(
+        id: impl Into<SmolStr>,
+        icon: IconName,
+        a11y_label: impl Into<SmolStr>,
+    ) -> Self {
+        let mut opt = Self::new(id, a11y_label);
+        opt.icon = Some(icon);
+        opt
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+enum SegmentSlot {
+    Label(NodeId),
+    Icon {
+        node: NodeId,
+        icon: IconName,
+        size: LogicalPx,
+    },
+    Custom,
+}
+
+const fn segment_toggled(selected: bool) -> accesskit::Toggled {
+    if selected {
+        accesskit::Toggled::True
+    } else {
+        accesskit::Toggled::False
+    }
+}
+
+fn segment_button_visual(theme: &Theme, selected: bool) -> (VisualStyle, Color) {
+    let tone = if selected {
+        ButtonTone::Default
+    } else {
+        ButtonTone::Ghost
+    };
+    resolve_visual(theme, tone, selected)
+}
+
+fn mount_segment_shell(
+    ctx: &mut UiContext<'_>,
+    parent: NodeId,
+    layout: LayoutStyle,
+    opt: &SegmentedOption,
+    selected: bool,
+    on_click: Option<Box<dyn FnMut()>>,
+) -> (NodeId, Color) {
+    let (vis, fg) = segment_button_visual(&ctx.theme, selected);
+    let (rest_bg, rest_b) = (vis.background, rest_border_of(&vis));
+    let node = ctx.mount_box(parent, layout, vis);
+    ctx.configure_interactive(
+        node,
+        accesskit::Role::RadioButton,
+        opt.label.clone(),
+        None,
+        false,
+        Cursor::Pointer,
+    );
+    ctx.set_a11y_toggled(node, Some(segment_toggled(selected)));
+    if let Some(tip) = &opt.tooltip {
+        ctx.window.set_tooltip(node, Some(tip.clone()));
+    }
+    attach_button_motion(ctx, node, rest_bg, rest_b, false);
+    if let Some(cb) = on_click {
+        wire_click_handler(ctx, node, false, cb);
+    }
+    (node, fg)
 }
 
 fn apply_segment_button(
     window: &mut Window,
     theme: &Theme,
     btn: NodeId,
-    label: NodeId,
+    slot: SegmentSlot,
     size: ControlSize,
     selected: bool,
 ) {
     if !window.is_alive(btn) {
         return;
     }
-    let tone = if selected {
-        ButtonTone::Default
-    } else {
-        ButtonTone::Ghost
-    };
-    let (vis, fg) = resolve_visual(theme, tone, selected);
+    let (vis, fg) = segment_button_visual(theme, selected);
     let (rest_bg, rest_b) = (vis.background, rest_border_of(&vis));
     let _ = window.set_visual_style(btn, vis);
+    window.set_a11y_toggled(btn, Some(segment_toggled(selected)));
     let cur = window.node_motion(btn);
     let st = build_button_state_style(theme, rest_bg, rest_b);
     window.set_state_style(btn, st);
@@ -492,11 +563,27 @@ fn apply_segment_button(
         RepeatMode::Once,
         0.0,
     );
-    if let Some(mut c) = window.text_content(label).cloned() {
-        let font_sz = theme.density.control_font_size(size);
-        c.style_override = Some(mono_ts(font_sz, 500, fg, true));
-        c.version = c.version.wrapping_add(1);
-        window.set_text_content(label, c);
+    match slot {
+        SegmentSlot::Label(label) => {
+            if let Some(mut c) = window.text_content(label).cloned() {
+                let font_sz = theme.density.control_font_size(size);
+                c.style_override = Some(mono_ts(font_sz, 500, fg, true));
+                window.set_text_content_paint_only(label, c);
+            }
+        }
+        SegmentSlot::Icon {
+            node,
+            icon,
+            size: icon_sz,
+        } => {
+            if window.is_alive(node) {
+                Icon::new(icon)
+                    .size(icon_sz)
+                    .color(fg)
+                    .update_node(window, node, fg);
+            }
+        }
+        SegmentSlot::Custom => {}
     }
 }
 
@@ -504,7 +591,7 @@ fn apply_segment_button(
 pub struct SegmentedControlHandle {
     root: NodeId,
     buttons: Vec<NodeId>,
-    labels: Vec<NodeId>,
+    slots: Vec<SegmentSlot>,
     size: ControlSize,
     selected: Rc<Cell<usize>>,
 }
@@ -534,7 +621,7 @@ impl SegmentedControlHandle {
             window,
             theme,
             self.buttons[prev],
-            self.labels[prev],
+            self.slots[prev],
             self.size,
             false,
         );
@@ -542,7 +629,7 @@ impl SegmentedControlHandle {
             window,
             theme,
             self.buttons[next],
-            self.labels[next],
+            self.slots[next],
             self.size,
             true,
         );
@@ -551,27 +638,49 @@ impl SegmentedControlHandle {
 }
 
 widget_struct! {
-    pub struct SegmentedControl { size: ControlSize = ControlSize::Xs }
+    pub struct SegmentedControl {
+        size: ControlSize = ControlSize::Xs,
+        a11y_label: Option<SmolStr> = None,
+    }
     new(options: Vec<SegmentedOption> => options: Vec<SegmentedOption> = options, selected: usize => selected: usize = selected)
-    setters { const size: ControlSize; }
+    setters {
+        const size: ControlSize;
+        into_some a11y_label: SmolStr;
+    }
 }
 
 impl SegmentedControl {
     mount_opt!(rc SegmentedControlHandle, FnMut(usize));
 
-    fn mount_boxed(
+    pub fn mount_custom<T>(
         &self,
         ctx: &mut UiContext<'_>,
         parent: NodeId,
-        shared: Option<Rc<RefCell<dyn FnMut(usize)>>>,
-    ) -> SegmentedControlHandle {
+        mount_content: impl FnMut(&mut UiContext<'_>, NodeId, usize, bool) -> T,
+    ) -> (SegmentedControlHandle, Vec<T>) {
+        self.mount_custom_boxed(ctx, parent, mount_content, None)
+    }
+
+    pub fn mount_custom_with<T>(
+        &self,
+        ctx: &mut UiContext<'_>,
+        parent: NodeId,
+        mount_content: impl FnMut(&mut UiContext<'_>, NodeId, usize, bool) -> T,
+        on_select: impl FnMut(usize) + 'static,
+    ) -> (SegmentedControlHandle, Vec<T>) {
+        self.mount_custom_boxed(ctx, parent, mount_content, Some(Rc::new(RefCell::new(on_select))))
+    }
+
+    fn mount_track(&self, ctx: &mut UiContext<'_>, parent: NodeId) -> (NodeId, usize) {
         let track = ContentBox::new()
             .layout(row_c(2.0).padding(LogicalEdges::all(px(2.0))))
             .mount(ctx, parent);
         ctx.set_a11y(
             track,
             accesskit::Role::RadioGroup,
-            "segmented control",
+            self.a11y_label
+                .clone()
+                .unwrap_or_else(|| SmolStr::new_static("segmented control")),
             None,
         );
         let sel_idx = if self.options.is_empty() {
@@ -579,26 +688,50 @@ impl SegmentedControl {
         } else {
             self.selected.min(self.options.len() - 1)
         };
+        (track, sel_idx)
+    }
+
+    fn mount_boxed(
+        &self,
+        ctx: &mut UiContext<'_>,
+        parent: NodeId,
+        shared: Option<Rc<RefCell<dyn FnMut(usize)>>>,
+    ) -> SegmentedControlHandle {
+        let (track, sel_idx) = self.mount_track(ctx, parent);
+        let d = ctx.theme.density;
+        let dim = d.control_height(self.size);
+        let font_sz = d.control_font_size(self.size);
+        let icon_sz = px((((dim.0 * 0.60) / 2.0).round() * 2.0).clamp(12.0, 18.0));
         let mut buttons = Vec::with_capacity(self.options.len());
-        let mut labels = Vec::with_capacity(self.options.len());
+        let mut slots = Vec::with_capacity(self.options.len());
         for (idx, opt) in self.options.iter().enumerate() {
             let is_sel = idx == sel_idx;
-            let b = Button::new(opt.label.clone())
-                .tone(if is_sel {
-                    ButtonTone::Default
-                } else {
-                    ButtonTone::Ghost
-                })
-                .size(self.size)
-                .active(is_sel)
-                .tabular(true);
             let cb = shared.as_ref().map(|cb| {
                 let cb = Rc::clone(cb);
                 Box::new(move || (cb.borrow_mut())(idx)) as Box<dyn FnMut()>
             });
-            let (btn, lbl) = b.mount_boxed_with_label(ctx, track, cb);
-            buttons.push(btn);
-            labels.push(lbl);
+            if let Some(icon) = opt.icon {
+                let layout = IconButton::button_layout(dim);
+                let (btn, fg) = mount_segment_shell(ctx, track, layout, opt, is_sel, cb);
+                let icon_node = ctx.icon(btn, icon, icon_sz.0, fg);
+                ctx.set_pointer_transparent(icon_node);
+                ctx.set_a11y_hidden(icon_node, true);
+                buttons.push(btn);
+                slots.push(SegmentSlot::Icon {
+                    node: icon_node,
+                    icon,
+                    size: icon_sz,
+                });
+            } else {
+                let layout = row_c(5.0)
+                    .height(dim)
+                    .padding(LogicalEdges::xy(d.control_pad_x(self.size), px(0.0)))
+                    .justify_center();
+                let (btn, fg) = mount_segment_shell(ctx, track, layout, opt, is_sel, cb);
+                let lbl = ctx.text_plain(btn, opt.label.clone(), mono_ts(font_sz, 500, fg, true));
+                buttons.push(btn);
+                slots.push(SegmentSlot::Label(lbl));
+            }
         }
         let selected = Rc::new(Cell::new(sel_idx));
         if let Some(cb) = shared {
@@ -607,9 +740,50 @@ impl SegmentedControl {
         SegmentedControlHandle {
             root: track,
             buttons,
-            labels,
+            slots,
             size: self.size,
             selected,
         }
+    }
+
+    fn mount_custom_boxed<T>(
+        &self,
+        ctx: &mut UiContext<'_>,
+        parent: NodeId,
+        mut mount_content: impl FnMut(&mut UiContext<'_>, NodeId, usize, bool) -> T,
+        shared: Option<Rc<RefCell<dyn FnMut(usize)>>>,
+    ) -> (SegmentedControlHandle, Vec<T>) {
+        let (track, sel_idx) = self.mount_track(ctx, parent);
+        let dim = ctx.theme.density.control_height(self.size);
+        let mut buttons = Vec::with_capacity(self.options.len());
+        let mut slots = Vec::with_capacity(self.options.len());
+        let mut items = Vec::with_capacity(self.options.len());
+        for (idx, opt) in self.options.iter().enumerate() {
+            let is_sel = idx == sel_idx;
+            let cb = shared.as_ref().map(|cb| {
+                let cb = Rc::clone(cb);
+                Box::new(move || (cb.borrow_mut())(idx)) as Box<dyn FnMut()>
+            });
+            let layout = IconButton::button_layout(dim);
+            let (btn, _) = mount_segment_shell(ctx, track, layout, opt, is_sel, cb);
+            let item = mount_content(ctx, btn, idx, is_sel);
+            buttons.push(btn);
+            slots.push(SegmentSlot::Custom);
+            items.push(item);
+        }
+        let selected = Rc::new(Cell::new(sel_idx));
+        if let Some(cb) = shared {
+            wire_roving_keys(ctx, track, self.options.len(), Rc::clone(&selected), cb);
+        }
+        (
+            SegmentedControlHandle {
+                root: track,
+                buttons,
+                slots,
+                size: self.size,
+                selected,
+            },
+            items,
+        )
     }
 }

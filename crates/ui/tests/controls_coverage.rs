@@ -908,3 +908,249 @@ fn virtual_list_scroll_target_area_and_horizontal_passthrough() {
     assert!(seen_dy.borrow().is_empty());
     assert!((app.window(win).unwrap().scroll_offset(h_vp).x.0 - 80.0).abs() < 0.5);
 }
+
+fn count_window_nodes(w: &ui::app::Window) -> usize {
+    let mut stack = vec![w.root()];
+    let mut total = 0usize;
+    while let Some(node) = stack.pop() {
+        total += 1;
+        stack.extend(w.children(node));
+    }
+    total
+}
+
+#[test]
+fn segmented_control_icon_and_custom_segments_zero_layout_and_a11y() {
+    let mut app = HeadlessApp::new(HeadlessBackend::WgpuAuto);
+    let win = app
+        .create_window(
+            "seg-ext",
+            LogicalSize::new(px(480.0), px(320.0)),
+            ScaleFactor::ONE,
+        )
+        .expect("window");
+    let theme = Theme::dark();
+    let icon_events = Rc::new(RefCell::new(Vec::<usize>::new()));
+    let custom_events = Rc::new(RefCell::new(Vec::<usize>::new()));
+
+    let (mut icon_seg, mut custom_seg, custom_bars, readonly_custom) = {
+        let w = app.window_mut(win).unwrap();
+        let mut ctx = UiContext::new(w, Arc::clone(&theme));
+        let root = ctx.root();
+        let col = ctx.mount_box(
+            root,
+            LayoutStyle::default()
+                .column()
+                .padding(LogicalEdges::all(px(12.0)))
+                .gap(px(0.0), px(10.0)),
+            VisualStyle::default(),
+        );
+
+        let ie = Rc::clone(&icon_events);
+        let icon_seg = SegmentedControl::new(
+            vec![
+                SegmentedOption::icon("grid", IconName::Grid, "Grid view").tooltip("Grid tip"),
+                SegmentedOption::icon("layers", IconName::Layers, "Layers view")
+                    .tooltip("Layers tip"),
+                SegmentedOption::icon("flame", IconName::Flame, "Flame view").tooltip("Flame tip"),
+            ],
+            0,
+        )
+        .size(ControlSize::Xs)
+        .a11y_label("View switcher")
+        .mount_with(&mut ctx, col, move |idx| ie.borrow_mut().push(idx));
+
+        let ce = Rc::clone(&custom_events);
+        let (custom_seg, custom_bars) = SegmentedControl::new(
+            vec![
+                SegmentedOption::new("m0", "Mode 0").tooltip("Tip 0"),
+                SegmentedOption::new("m1", "Mode 1").tooltip("Tip 1"),
+                SegmentedOption::new("m2", "Mode 2").tooltip("Tip 2"),
+            ],
+            1,
+        )
+        .size(ControlSize::Sm)
+        .a11y_label("Custom modes")
+        .mount_custom_with(
+            &mut ctx,
+            col,
+            |ctx, btn, _idx, active| {
+                let bar = ctx.mount_box(
+                    btn,
+                    LayoutStyle::default().size(px(10.0), px(4.0)),
+                    VisualStyle::default().with_background(if active {
+                        ctx.theme.palette.market_up
+                    } else {
+                        ctx.theme.palette.text_dim
+                    }),
+                );
+                ctx.window.set_pointer_transparent(bar, true);
+                bar
+            },
+            move |idx| ce.borrow_mut().push(idx),
+        );
+
+        let (readonly_custom, _) = SegmentedControl::new(
+            vec![SegmentedOption::new("r0", "Readonly 0")],
+            0,
+        )
+        .mount_custom(&mut ctx, col, |ctx, btn, _, _| {
+            ctx.mount_box(
+                btn,
+                LayoutStyle::default().size(px(8.0), px(8.0)),
+                VisualStyle::default(),
+            )
+        });
+
+        (icon_seg, custom_seg, custom_bars, readonly_custom)
+    };
+
+    app.step_window(win, 16.0).expect("initial layout");
+    let baseline_nodes = count_window_nodes(app.window(win).unwrap());
+
+    {
+        let w = app.window(win).unwrap();
+        assert_eq!(w.a11y_role(icon_seg.root()), Some(accesskit::Role::RadioGroup));
+        assert_eq!(w.a11y_label(icon_seg.root()), Some("View switcher"));
+        assert_eq!(
+            w.a11y_role(custom_seg.root()),
+            Some(accesskit::Role::RadioGroup)
+        );
+        assert_eq!(w.a11y_label(custom_seg.root()), Some("Custom modes"));
+        assert_eq!(readonly_custom.selected(), 0);
+
+        let dim_xs = theme.density.control_height(ControlSize::Xs).0;
+        let dim_sm = theme.density.control_height(ControlSize::Sm).0;
+        for (idx, &btn) in icon_seg.buttons().iter().enumerate() {
+            assert_eq!(w.a11y_role(btn), Some(accesskit::Role::RadioButton));
+            let r = w.node_screen_rect(btn);
+            assert!((r.size.width.0 - dim_xs).abs() <= 0.5);
+            assert!((r.size.height.0 - dim_xs).abs() <= 0.5);
+            let expected_tip = ["Grid tip", "Layers tip", "Flame tip"][idx];
+            assert_eq!(w.tooltip(btn), Some(expected_tip));
+            let ic = w.first_child(btn).expect("icon child");
+            let tint = w.image_content(ic).expect("icon img").tint;
+            assert_eq!(
+                tint,
+                if idx == 0 {
+                    theme.palette.text_primary
+                } else {
+                    theme.palette.text_secondary
+                }
+            );
+        }
+        for (idx, &btn) in custom_seg.buttons().iter().enumerate() {
+            assert_eq!(w.a11y_role(btn), Some(accesskit::Role::RadioButton));
+            let r = w.node_screen_rect(btn);
+            assert!((r.size.width.0 - dim_sm).abs() <= 0.5);
+            assert!((r.size.height.0 - dim_sm).abs() <= 0.5);
+            assert_eq!(w.first_child(btn), Some(custom_bars[idx]));
+        }
+    }
+
+    let b2_rect = app
+        .window(win)
+        .unwrap()
+        .node_screen_rect(icon_seg.buttons()[2]);
+    let b2_pt = LogicalPoint::new(
+        px(b2_rect.origin.x.0 + b2_rect.size.width.0 * 0.5),
+        px(b2_rect.origin.y.0 + b2_rect.size.height.0 * 0.5),
+    );
+    app.inject_input(
+        win,
+        InputKind::PointerDown {
+            position: b2_pt,
+            button: PointerButton::Primary,
+            modifiers: Modifiers::empty(),
+        },
+    );
+    app.inject_input(
+        win,
+        InputKind::PointerUp {
+            position: b2_pt,
+            button: PointerButton::Primary,
+            modifiers: Modifiers::empty(),
+        },
+    );
+    assert_eq!(icon_events.borrow().as_slice(), &[2]);
+
+    {
+        let w = app.window_mut(win).unwrap();
+        assert!(!icon_seg.set_selected(w, 0, &theme));
+        assert!(icon_seg.set_selected(w, 2, &theme));
+        assert!(!icon_seg.set_selected(w, 2, &theme));
+        assert!(custom_seg.set_selected(w, 0, &theme));
+    }
+    let step = app.step_window(win, 16.0).expect("switch step");
+    assert!(!step.did_layout);
+    assert_eq!(count_window_nodes(app.window(win).unwrap()), baseline_nodes);
+
+    {
+        let w = app.window(win).unwrap();
+        assert_eq!(icon_seg.selected(), 2);
+        assert_eq!(
+            w.visual_style(icon_seg.buttons()[2]).unwrap().background,
+            theme.palette.control
+        );
+        assert!(
+            w.visual_style(icon_seg.buttons()[0])
+                .unwrap()
+                .background
+                .is_transparent()
+        );
+        let ic0 = w.first_child(icon_seg.buttons()[0]).unwrap();
+        let ic2 = w.first_child(icon_seg.buttons()[2]).unwrap();
+        assert_eq!(
+            w.image_content(ic0).unwrap().tint,
+            theme.palette.text_secondary
+        );
+        assert_eq!(
+            w.image_content(ic2).unwrap().tint,
+            theme.palette.text_primary
+        );
+        assert_eq!(custom_seg.selected(), 0);
+        assert_eq!(
+            w.visual_style(custom_seg.buttons()[0]).unwrap().background,
+            theme.palette.control
+        );
+        assert!(
+            w.visual_style(custom_seg.buttons()[1])
+                .unwrap()
+                .background
+                .is_transparent()
+        );
+    }
+
+    let _ = app
+        .window_mut(win)
+        .unwrap()
+        .focus_node(custom_seg.buttons()[0], true);
+    app.inject_input(
+        win,
+        InputKind::Key {
+            code: KeyCode::ArrowRight,
+            state: ui::event::KeyState::Down,
+            modifiers: Modifiers::empty(),
+            repeat: false,
+            text: None,
+        },
+    );
+    app.inject_input(
+        win,
+        InputKind::Key {
+            code: KeyCode::End,
+            state: ui::event::KeyState::Down,
+            modifiers: Modifiers::empty(),
+            repeat: false,
+            text: None,
+        },
+    );
+    assert_eq!(custom_events.borrow().as_slice(), &[1, 2]);
+
+    {
+        let w = app.window_mut(win).unwrap();
+        let root_node = custom_seg.root();
+        w.remove_node(root_node);
+        assert!(!custom_seg.set_selected(w, 1, &theme));
+    }
+}

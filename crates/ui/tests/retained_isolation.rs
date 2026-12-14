@@ -453,3 +453,98 @@ fn paint_only_text_skips_layout_and_consecutive_rect_motion_quads_batch() {
     assert!(update.did_paint);
     assert!(update.did_render);
 }
+
+fn count_nodes(w: &ui::app::Window) -> usize {
+    let mut stack = vec![w.root()];
+    let mut total = 0usize;
+    while let Some(node) = stack.pop() {
+        total += 1;
+        stack.extend(w.children(node));
+    }
+    total
+}
+
+#[test]
+fn segmented_control_switch_is_zero_layout_and_preserves_spinner_isolation() {
+    let mut headless = HeadlessApp::new(HeadlessBackend::WgpuAuto);
+    let win = headless
+        .create_window(
+            "seg-isolation",
+            LogicalSize::new(px(720.0), px(420.0)),
+            ScaleFactor::ONE,
+        )
+        .expect("window");
+
+    let theme = Theme::dark();
+    let (mut text_seg, mut icon_seg, mut custom_seg, spinner_node) = {
+        let w = headless.window_mut(win).expect("win");
+        let mut ctx = UiContext::new(w, Arc::clone(&theme));
+        let root = CanvasRoot::mount(
+            &mut ctx,
+            LayoutStyle::default()
+                .column()
+                .padding(LogicalEdges::all(px(16.0)))
+                .gap(px(0.0), px(12.0)),
+        );
+        let text_seg = SegmentedControl::new(
+            vec![
+                SegmentedOption::new("a", "All"),
+                SegmentedOption::new("b", "Split"),
+            ],
+            0,
+        )
+        .mount(&mut ctx, root);
+        let icon_seg = SegmentedControl::new(
+            vec![
+                SegmentedOption::icon("i0", ui::kit::icon::IconName::Grid, "Grid"),
+                SegmentedOption::icon("i1", ui::kit::icon::IconName::Layers, "Layers"),
+            ],
+            0,
+        )
+        .mount(&mut ctx, root);
+        let (custom_seg, _) = SegmentedControl::new(
+            vec![
+                SegmentedOption::new("c0", "C0"),
+                SegmentedOption::new("c1", "C1"),
+            ],
+            0,
+        )
+        .mount_custom(&mut ctx, root, |ctx, btn, _, _| {
+            let dot = ctx.mount_box(
+                btn,
+                LayoutStyle::default().size(px(8.0), px(4.0)),
+                VisualStyle::default().with_background(ctx.theme.palette.accent),
+            );
+            ctx.window.set_pointer_transparent(dot, true);
+            dot
+        });
+        let spinner_node = Spinner::new(px(18.0)).mount(&mut ctx, root);
+        (text_seg, icon_seg, custom_seg, spinner_node)
+    };
+
+    headless.step_window(win, 16.0).expect("initial");
+    let baseline_nodes = count_nodes(headless.window(win).unwrap());
+
+    for next in [1usize, 0usize] {
+        let angle_before = headless
+            .window(win)
+            .unwrap()
+            .node_motion(spinner_node)
+            .rotate_rad;
+        {
+            let w = headless.window_mut(win).unwrap();
+            assert!(text_seg.set_selected(w, next, &theme));
+            assert!(icon_seg.set_selected(w, next, &theme));
+            assert!(custom_seg.set_selected(w, next, &theme));
+        }
+        let out = headless.step_window(win, 16.0).expect("seg switch");
+        assert!(!out.did_layout);
+        assert_eq!(count_nodes(headless.window(win).unwrap()), baseline_nodes);
+        let angle_after = headless
+            .window(win)
+            .unwrap()
+            .node_motion(spinner_node)
+            .rotate_rad;
+        assert!(angle_after != angle_before);
+    }
+}
