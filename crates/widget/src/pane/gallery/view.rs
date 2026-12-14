@@ -922,7 +922,7 @@ impl GalleryView {
                     };
                 mount_role_badge(ctx, badges_row, text, bg, fg);
             }
-            InstrumentRole::PublishAndHighlight(_) => {
+            InstrumentRole::PublishOnly(_) => {
                 mount_role_badge(
                     ctx,
                     badges_row,

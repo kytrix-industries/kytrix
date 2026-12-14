@@ -497,6 +497,7 @@ error:
     capacity: The watch list already follows %{maximum} instruments
     duplicate_entry: The instrument is already in the watch list
     entry_not_active: The instrument is no longer in the watch list
+    list_capacity: Watch lists support at most %{maximum} sub-lists
   x:
     account_changed: The X account session changed
     closed: The X account session is closed
@@ -1181,22 +1182,67 @@ widget:
     unavailable: Solana wallet monitoring is not configured or is unavailable
   watch_list:
     add: Add instrument
+    amplitude: Amplitude
+    breadth_summary: Market breadth
+    change: Change
     change_24h: 24h Change
+    change_percent: 'Change %'
     change_percent_24h: '24h Change %'
+    clear_filter: Clear filter
     contracts: Contracts
+    copy_symbol: Copy symbol
+    copy_to: Copy to
+    default_list_name: Default
+    delete_list: Delete list
+    drag_reorder: Drag to reorder
+    filter_all: All
+    filter_down: Down
+    filter_up: Up
+    filter_venue_all: All venues
+    high: High
+    index_price: Index Price
+    list_name_placeholder: List name…
     loading_snapshot: Loading ticker
+    low: Low
+    mark_price: Mark Price
     market_metadata_not_loaded: <p align="center">Load the metadata of **%{market}** ![](file://%{logo}?size=16) first</p>
+    move_to: Move to
+    new_list: New list
+    new_list_numbered: 'List %{index}'
+    no_matches: No matching instruments
+    open: Open
     outcome_tokens: Outcome tokens
+    pin: Pin to top
+    range: Range
     remove: Remove
+    remove_from_all: Remove from all lists
+    remove_from_list: Remove from list
+    rename_list: Rename list
+    retry_all_failed: 'Retry (%{count})'
+    search_placeholder: Filter symbol or venue…
+    sparkline: Trend
+    status: Feed
+    status_failed: Unavailable
+    status_live: Live
+    status_loading: Loading
+    status_reconnecting: 'Reconnecting #%{attempt}'
+    status_resyncing: Resyncing
+    status_unloaded: Unloaded
     table: Followed instruments with their 24-hour statistics
     ticker_unavailable: Ticker unavailable
+    traded_notional: Notional
     traded_notional_24h: 24h Traded Notional
+    traded_quantity: Volume
     traded_quantity_24h: 24h Traded Quantity
+    unpin: Unpin
+    updated_at: Updated
     us:
       change: Session Change
       change_percent: 'Session Change %'
       traded_notional: Session Traded Notional
       traded_quantity: Session Traded Quantity
+    window_24h: 24h
+    window_session: Session
   x_monitor:
     account_not_found: The X account was not found
     authentication_failed: Your login has expired. Please log in again.

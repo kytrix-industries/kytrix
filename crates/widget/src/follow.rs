@@ -75,7 +75,6 @@ pub enum FollowMissingTabPolicy {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum FollowOutcome {
     Accepted,
-    Highlighted,
     RejectedIncompatible,
     Ignored,
 }

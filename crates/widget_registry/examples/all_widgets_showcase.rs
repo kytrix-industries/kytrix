@@ -342,9 +342,7 @@ fn render_market_page(out_dir: &Path) {
         },
         follow_group: fg1,
     };
-    let watch_cfg = WatchListConfig {
-        entries: watch_keys,
-    };
+    let watch_cfg = WatchListConfig::from_entries(watch_keys);
     let watch_pane = PaneSpec {
         id: PaneId::generate(),
         content: PaneContentSpec::Widget {

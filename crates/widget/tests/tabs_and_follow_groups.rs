@@ -162,7 +162,7 @@ impl WidgetConfig for WatchCfg {
 
 struct MockWatchList {
     config: WatchCfg,
-    highlighted: Option<InstrumentSelection>,
+    follow_received: usize,
 }
 
 impl Widget for MockWatchList {
@@ -176,9 +176,9 @@ impl Widget for MockWatchList {
         IconName::Eye,
         WidgetConfigSchemaVersion::V1,
     )
-    .with_instrument_role(InstrumentRole::PublishAndHighlight(
-        InstrumentCapabilitySpec::new(CapabilityId::Tickers),
-    ));
+    .with_instrument_role(InstrumentRole::PublishOnly(InstrumentCapabilitySpec::new(
+        CapabilityId::Tickers,
+    )));
 
     fn mount(init: WidgetInit<Self::Config, Self::Warm>, _ctx: &mut WidgetContext<'_>) -> Self {
         let mut config = init.config;
@@ -187,21 +187,17 @@ impl Widget for MockWatchList {
         }
         Self {
             config,
-            highlighted: None,
+            follow_received: 0,
         }
     }
 
     fn on_follow_instrument(
         &mut self,
-        selection: &InstrumentSelection,
+        _selection: &InstrumentSelection,
         _ctx: &mut WidgetContext<'_>,
     ) -> FollowOutcome {
-        if self.config.entries.contains(selection) {
-            self.highlighted = Some(selection.clone());
-        } else {
-            self.highlighted = None;
-        }
-        FollowOutcome::Highlighted
+        self.follow_received += 1;
+        FollowOutcome::Ignored
     }
 
     fn config(&self) -> Self::Config {
@@ -454,7 +450,7 @@ fn multi_tab_active_only_and_preview_slot_follow_semantics() {
         .stage()
         .pane_widget_ref::<MockWatchList>(&p_watch)
         .expect("watch list");
-    assert_eq!(wl.highlighted, Some(eth.clone()));
+    assert_eq!(wl.follow_received, 0);
     assert_eq!(wl.config.entries.len(), 2);
 
     let _a_sol_tab = manager

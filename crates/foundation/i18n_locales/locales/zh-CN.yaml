@@ -497,6 +497,7 @@ error:
     capacity: 自选列表最多只能关注 %{maximum} 个标的
     duplicate_entry: 该标的已在自选列表中
     entry_not_active: 该标的已不在自选列表中
+    list_capacity: 自选列表最多支持 %{maximum} 个子列表
   x:
     account_changed: X 账户会话已变更
     closed: X 账户会话已关闭
@@ -1181,22 +1182,67 @@ widget:
     unavailable: Solana 钱包监控尚未配置或暂不可用
   watch_list:
     add: 添加标的
+    amplitude: 振幅
+    breadth_summary: 涨跌分布
+    change: 涨跌额
     change_24h: 24h 涨跌额
+    change_percent: 涨跌幅
     change_percent_24h: 24h 涨跌幅
+    clear_filter: 清空筛选
     contracts: 合约
+    copy_symbol: 复制代码
+    copy_to: 复制到
+    default_list_name: 默认
+    delete_list: 删除列表
+    drag_reorder: 拖拽排序
+    filter_all: 全部
+    filter_down: 下跌
+    filter_up: 上涨
+    filter_venue_all: 全部市场
+    high: 最高价
+    index_price: 指数价
+    list_name_placeholder: 输入列表名…
     loading_snapshot: 正在加载行情
+    low: 最低价
+    mark_price: 标记价
     market_metadata_not_loaded: <p align="center">请先加载 ![](file://%{logo}?size=16) **%{market}** 的元数据</p>
+    move_to: 移动到
+    new_list: 新建列表
+    new_list_numbered: '列表 %{index}'
+    no_matches: 未找到匹配的标的
+    open: 开盘价
     outcome_tokens: 结果代币
+    pin: 置顶
+    range: 区间
     remove: 移除
+    remove_from_all: 从全部列表移除
+    remove_from_list: 从当前列表移除
+    rename_list: 重命名列表
+    retry_all_failed: '重试异常 (%{count})'
+    search_placeholder: 筛选代码或交易所…
+    sparkline: 走势
+    status: 行情状态
+    status_failed: 不可用
+    status_live: 实时
+    status_loading: 加载中
+    status_reconnecting: '重连中 #%{attempt}'
+    status_resyncing: 同步中
+    status_unloaded: 未加载
     table: 已关注标的及其 24 小时统计
     ticker_unavailable: 行情不可用
+    traded_notional: 成交额
     traded_notional_24h: 24h 成交额
+    traded_quantity: 成交量
     traded_quantity_24h: 24h 成交量
+    unpin: 取消置顶
+    updated_at: 更新时间
     us:
       change: 当日涨跌额
       change_percent: 当日涨跌幅
       traded_notional: 当日成交额
       traded_quantity: 当日成交量
+    window_24h: 24h
+    window_session: 当日
   x_monitor:
     account_not_found: 未找到该 X 账号
     authentication_failed: 登录状态已失效，请重新登录
@@ -1213,7 +1259,7 @@ widget_gallery:
   no_matches_hint: 尝试清空关键词或切换其他分区。
   return_to_pane: 返回面板
   role_perp: 永续 · 多标签
-  role_publish: 广播 · 跟随
+  role_publish: 仅广播
   role_tabbed: 多标签 · 跟随
   search_placeholder: 搜索部件名称、说明或功能…
   subtitle: 正在为当前面板选择部件

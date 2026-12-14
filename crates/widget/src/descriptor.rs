@@ -116,12 +116,16 @@ pub enum InstrumentRole {
     #[default]
     None,
     TabbedFollow(InstrumentCapabilitySpec),
-    PublishAndHighlight(InstrumentCapabilitySpec),
+    PublishOnly(InstrumentCapabilitySpec),
 }
 
 impl InstrumentRole {
     pub const fn supports_follow(self) -> bool {
         !matches!(self, Self::None)
+    }
+
+    pub const fn accepts_follow(self) -> bool {
+        matches!(self, Self::TabbedFollow(_))
     }
 
     pub const fn supports_tabs(self) -> bool {
@@ -131,7 +135,7 @@ impl InstrumentRole {
     pub const fn capability_spec(self) -> Option<InstrumentCapabilitySpec> {
         match self {
             Self::None => None,
-            Self::TabbedFollow(spec) | Self::PublishAndHighlight(spec) => Some(spec),
+            Self::TabbedFollow(spec) | Self::PublishOnly(spec) => Some(spec),
         }
     }
 }

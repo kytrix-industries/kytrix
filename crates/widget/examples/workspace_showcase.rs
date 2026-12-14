@@ -323,9 +323,9 @@ impl Widget for ShowcaseWatchList {
         IconName::Eye,
         WidgetConfigSchemaVersion::V1,
     )
-    .with_instrument_role(InstrumentRole::PublishAndHighlight(
-        InstrumentCapabilitySpec::new(CapabilityId::Tickers),
-    ));
+    .with_instrument_role(InstrumentRole::PublishOnly(InstrumentCapabilitySpec::new(
+        CapabilityId::Tickers,
+    )));
 
     fn mount(init: WidgetInit<Self::Config, Self::Warm>, ctx: &mut WidgetContext<'_>) -> Self {
         let mut this = Self {
@@ -338,12 +338,10 @@ impl Widget for ShowcaseWatchList {
 
     fn on_follow_instrument(
         &mut self,
-        selection: &InstrumentSelection,
-        ctx: &mut WidgetContext<'_>,
+        _selection: &InstrumentSelection,
+        _ctx: &mut WidgetContext<'_>,
     ) -> FollowOutcome {
-        self.highlighted = Some(selection.clone());
-        self.render(ctx);
-        FollowOutcome::Highlighted
+        FollowOutcome::Ignored
     }
 
     fn config(&self) -> Self::Config {

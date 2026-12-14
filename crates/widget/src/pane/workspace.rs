@@ -105,6 +105,12 @@ impl PaneRuntime {
             .is_some_and(|w| w.descriptor().instrument_role.supports_follow())
     }
 
+    fn accepts_follow(&self) -> bool {
+        self.widget
+            .as_ref()
+            .is_some_and(|w| w.descriptor().instrument_role.accepts_follow())
+    }
+
     fn min_size(&self) -> LogicalSize {
         self.widget.as_ref().map_or_else(
             || LogicalSize::new(px(DEFAULT_PANE_MIN_WIDTH), px(DEFAULT_PANE_MIN_HEIGHT)),
@@ -936,7 +942,13 @@ impl WorkspaceStage {
             self.document_dirty = true;
         }
         if let Some(target_group) = group {
-            if let Some(existing_sel) = self.follow_hub.current_selection(target_group).cloned() {
+            let accepts_follow = self
+                .panes
+                .get(pane_id)
+                .is_some_and(PaneRuntime::accepts_follow);
+            if accepts_follow
+                && let Some(existing_sel) = self.follow_hub.current_selection(target_group).cloned()
+            {
                 let mut outbox = WidgetOutbox::default();
                 if let Some(pane) = self.panes.get_mut(pane_id)
                     && let Some(widget) = pane.widget.as_mut()
@@ -956,11 +968,12 @@ impl WorkspaceStage {
                 }
                 outbox.publish_follow = None;
                 self.handle_pane_outbox(pane_id, outbox, window, reactive, host);
-            } else if let Some(sel) = self
-                .panes
-                .get(pane_id)
-                .and_then(|p| p.widget.as_ref())
-                .and_then(|w| w.active_selection())
+            } else if self.follow_hub.current_selection(target_group).is_none()
+                && let Some(sel) = self
+                    .panes
+                    .get(pane_id)
+                    .and_then(|p| p.widget.as_ref())
+                    .and_then(|w| w.active_selection())
             {
                 self.follow_hub.seed_silent(target_group, sel);
             }
@@ -3123,7 +3136,11 @@ impl WorkspaceStage {
             let targets: Vec<PaneId> = self
                 .panes
                 .values()
-                .filter(|p| p.follow_group == Some(broadcast.group) && p.id != broadcast.origin)
+                .filter(|p| {
+                    p.follow_group == Some(broadcast.group)
+                        && p.id != broadcast.origin
+                        && p.accepts_follow()
+                })
                 .map(|p| p.id.clone())
                 .collect();
             for target_id in targets {
@@ -3149,10 +3166,7 @@ impl WorkspaceStage {
                     widget.on_follow_instrument(&broadcast.selection, &mut ctx)
                 };
                 outbox.publish_follow = None;
-                if matches!(
-                    outcome,
-                    FollowOutcome::Accepted | FollowOutcome::Highlighted
-                ) {
+                if matches!(outcome, FollowOutcome::Accepted) {
                     self.handle_pane_outbox(&target_id, outbox, window, reactive, host);
                 }
             }

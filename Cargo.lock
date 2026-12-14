@@ -6981,7 +6981,9 @@ version = "0.0.3"
 dependencies = [
  "accesskit",
  "ahash",
+ "criterion",
  "data_core",
+ "futures",
  "i18n",
  "i18n_locales",
  "market_model",

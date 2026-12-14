@@ -1097,9 +1097,17 @@ impl Painter<'_> {
                 (dr, [u0, v0, u0 + us, v0 + vs])
             }
         };
-        let idx = self.w.display_list().images.len() as u32;
-        self.w.display_list_mut().images.push((rid, dec));
-        self.w.display_list_mut().emit_tex_quad(
+        let dl = self.w.display_list_mut();
+        let idx = if let Some(pos) = dl.images.iter().position(|(r, d)| {
+            *r == rid && (Arc::ptr_eq(d, &dec) || (d.width == dec.width && d.height == dec.height))
+        }) {
+            pos as u32
+        } else {
+            let idx = dl.images.len() as u32;
+            dl.images.push((rid, dec));
+            idx
+        };
+        dl.emit_tex_quad(
             TexQuad {
                 rect,
                 uv,

@@ -40,7 +40,7 @@ fn catalogue_registers_all_23_active_widgets_and_matches_crates_on_disk() {
     );
 
     let mut tabbed_count = 0usize;
-    let mut publish_highlight_count = 0usize;
+    let mut publish_only_count = 0usize;
     let mut none_count = 0usize;
     let mut registered_crates = BTreeSet::new();
 
@@ -59,8 +59,8 @@ fn catalogue_registers_all_23_active_widgets_and_matches_crates_on_disk() {
                     assert_eq!(spec.kind_filter, InstrumentKindFilter::PerpetualOnly);
                 }
             }
-            InstrumentRole::PublishAndHighlight(_) => {
-                publish_highlight_count += 1;
+            InstrumentRole::PublishOnly(_) => {
+                publish_only_count += 1;
                 assert_eq!(desc.id.as_str(), "kytrix.watch_list");
             }
             InstrumentRole::None => {
@@ -80,7 +80,7 @@ fn catalogue_registers_all_23_active_widgets_and_matches_crates_on_disk() {
     }
 
     assert_eq!(tabbed_count, 8);
-    assert_eq!(publish_highlight_count, 1);
+    assert_eq!(publish_only_count, 1);
     assert_eq!(none_count, 14);
     assert_eq!(registered_crates.len(), 19);
 

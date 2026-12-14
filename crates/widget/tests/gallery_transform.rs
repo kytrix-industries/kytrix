@@ -69,7 +69,7 @@ impl_mock_widget!(
     "widget.descriptions.watch_list",
     WidgetCategory::Market,
     IconName::Eye,
-    InstrumentRole::PublishAndHighlight(InstrumentCapabilitySpec::new(CapabilityId::Tickers))
+    InstrumentRole::PublishOnly(InstrumentCapabilitySpec::new(CapabilityId::Tickers))
 );
 impl_mock_widget!(
     3,
