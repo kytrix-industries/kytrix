@@ -2052,8 +2052,28 @@ fn empty_unloaded_no_selection_gap_resync_and_error_retry_recovery() {
         unloaded_harness.window(),
         "Select an instrument to view market trades",
     );
+    assert_eq!(
+        unloaded_harness
+            .manager
+            .stage()
+            .pane_widget_ref::<MarketTradeWidget>(&unloaded_harness.primary_pane)
+            .expect("market trade widget")
+            .tab_labels(&unloaded_harness.host),
+        vec![SmolStr::new_static("New tab")]
+    );
+    assert_not_contains_text(unloaded_harness.window(), "widget.tab.new");
     unloaded_harness.set_language(Locale::ZhCn);
     assert_contains_text(unloaded_harness.window(), "请选择标的以查看实时成交");
+    assert_eq!(
+        unloaded_harness
+            .manager
+            .stage()
+            .pane_widget_ref::<MarketTradeWidget>(&unloaded_harness.primary_pane)
+            .expect("market trade widget")
+            .tab_labels(&unloaded_harness.host),
+        vec![SmolStr::new_static("新标签页")]
+    );
+    assert_not_contains_text(unloaded_harness.window(), "widget.tab.new");
     let idle = unloaded_harness.pump_until_idle(30);
     assert!(idle.idle);
 

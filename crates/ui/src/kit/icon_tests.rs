@@ -67,6 +67,7 @@ fn all_phosphor_icons_parse_rasterize_with_unique_resource_ids() {
         IconName::ChartOhlcBars,
         IconName::ChartLine,
         IconName::ChartStepLine,
+        IconName::PencilSimpleLine,
     ];
     let mut svgs = AHashSet::with_capacity(brand_and_coins.len());
     for icon in brand_and_coins {
@@ -115,6 +116,7 @@ fn icon_dynamically_rerasterizes_on_dpi_change_and_matches_physical_size() {
             IconName::ChartOhlcBars,
             IconName::ChartLine,
             IconName::ChartStepLine,
+            IconName::PencilSimpleLine,
         ]
         .map(|name| {
             let btn = ctx.mount_box_plain(

@@ -700,6 +700,15 @@ fn assert_toolbar_layout_aligned(
         harness.window().a11y_label(add_node),
         Some(expected_add_label)
     );
+    assert_eq!(
+        harness
+            .window()
+            .visual_style(add_node)
+            .expect("add btn visual")
+            .background,
+        Color::TRANSPARENT,
+        "add instrument button must use Ghost tone at rest"
+    );
     let bar_left = bar_r.origin.x.value();
     let bar_right = bar_left + bar_r.size.width.value();
     let seg_right = seg_r.origin.x.value() + seg_r.size.width.value();
@@ -4651,7 +4660,7 @@ fn header_tooltips_full_names_live_sort_status_and_locale_abbreviations() {
             Locale::ZhCn => {
                 assert_header_text(&harness, WatchColumn::Change, "24h 涨跌额");
                 assert_header_text(&harness, WatchColumn::ChangePercent, "24h 涨跌幅");
-                assert_header_text(&harness, WatchColumn::RangeBar, "价格区间");
+                assert_header_text(&harness, WatchColumn::RangeBar, "区间");
                 assert_header_text(&harness, WatchColumn::Volume, "24h 成交量");
                 assert_header_text(&harness, WatchColumn::Notional, "24h 成交额");
             }
@@ -4684,11 +4693,11 @@ fn header_tooltips_full_names_live_sort_status_and_locale_abbreviations() {
             .expect("spark tip");
         match locale {
             Locale::En => {
-                assert_eq!(range_tip.text.as_str(), "Price Range");
+                assert_eq!(range_tip.text.as_str(), "Range");
                 assert_eq!(spark_tip.text.as_str(), "Trend");
             }
             Locale::ZhCn => {
-                assert_eq!(range_tip.text.as_str(), "价格区间");
+                assert_eq!(range_tip.text.as_str(), "区间");
                 assert_eq!(spark_tip.text.as_str(), "走势");
             }
         }
@@ -4792,8 +4801,8 @@ fn header_tooltips_full_names_live_sort_status_and_locale_abbreviations() {
             .text
             .as_str();
         match locale {
-            Locale::En => assert_eq!(card_range_text, "Price Range"),
-            Locale::ZhCn => assert_eq!(card_range_text, "价格区间"),
+            Locale::En => assert_eq!(card_range_text, "Range"),
+            Locale::ZhCn => assert_eq!(card_range_text, "区间"),
         }
 
         harness.click_node(tab1);
@@ -5645,6 +5654,23 @@ fn header_tab_in_popover_rename_double_click_guard_and_cancel_commit_paths() {
         .expect("wl")
         .active_popup_root()
         .expect("context menu popup open");
+    {
+        let w = harness.window();
+        let rename_row = w
+            .children(popup_before)
+            .iter()
+            .copied()
+            .find(|&n| w.a11y_label(n) == Some("Rename list"))
+            .expect("rename list menu row");
+        let has_pencil = w.children(rename_row).iter().any(|&ch| {
+            w.image_content(ch)
+                .is_some_and(|img| img.resource_id == IconName::PencilSimpleLine.resource_id())
+        });
+        assert!(
+            has_pencil,
+            "watch list tab context menu rename row must use PencilSimpleLine icon"
+        );
+    }
     harness.click_a11y(accesskit::Role::MenuItem, "Rename list");
     harness.pump_frames(2, 16.6);
     {

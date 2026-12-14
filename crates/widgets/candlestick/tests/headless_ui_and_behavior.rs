@@ -2050,6 +2050,15 @@ fn candlestick_top_toolbar_omits_symbol_picker_and_tab_coins_replaces_instrument
         .find(|n| !is_descendant(h.window(), n.id, chrome.header_slot))
         .expect("centered empty CTA button");
 
+    assert_eq!(
+        h.manager
+            .stage()
+            .pane_widget_ref::<CandlestickWidget>(&pane_id)
+            .expect("candlestick widget")
+            .tab_labels(&h.host),
+        vec![SmolStr::new_static("New tab")]
+    );
+
     let btc_sel = InstrumentSelection::new(btc_perp_key);
     let okx_sel = InstrumentSelection::new(okx_inv_key);
     h.spy.queue_picker_selection(btc_sel.clone());

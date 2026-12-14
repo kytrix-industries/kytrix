@@ -1225,6 +1225,8 @@ widget:
     to: To
     transfer: '%{amount} transfer at %{time}'
     unavailable: Solana wallet monitoring is not configured or is unavailable
+  tab:
+    new: New tab
   watch_list:
     add: Add instrument
     amplitude: Amplitude
@@ -1238,7 +1240,6 @@ widget:
       change_24h: 24h Chg
       change_percent: 'Chg%'
       change_percent_24h: '24h %'
-      range: Range
       traded_notional: Val
       traded_notional_24h: 24h Val
       traded_quantity: Vol
@@ -1270,7 +1271,7 @@ widget:
     open: Open
     outcome_tokens: Outcome tokens
     pin: Pin to top
-    range: Price Range
+    range: Range
     remove: Remove
     remove_from_all: Remove from all lists
     remove_from_list: Remove from list

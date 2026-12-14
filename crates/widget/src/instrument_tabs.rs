@@ -588,6 +588,9 @@ impl<C: WidgetConfig, W: 'static> InstrumentTabs<C, W> {
             return false;
         };
         if self.tabs.len() <= 1 {
+            if self.tabs[0].selection.is_none() {
+                return false;
+            }
             body.deactivate_tab(&mut self.tabs[0], ctx);
             self.tabs[0].selection = None;
             self.tabs[0].pinned = true;
@@ -1050,13 +1053,17 @@ impl<C: WidgetConfig, W: 'static> InstrumentTabs<C, W> {
                 accented: !tab.pinned,
                 show_dot: !tab.pinned,
                 active,
-                closable: true,
+                closable: self.is_tab_closable(tab),
                 inline_action,
             });
         }
         let cfg = strip_config(ctx);
         self.strip
             .sync(&mut ctx.ui, &self.items_scratch, &cfg, force_theme);
+    }
+
+    fn is_tab_closable(&self, tab: &InstrumentTabSlot<C, W>) -> bool {
+        self.tabs.len() > 1 || tab.selection.is_some()
     }
 
     fn sync_active_surface(&self, ctx: &mut WidgetContext<'_>) {
@@ -1237,6 +1244,7 @@ impl<C: WidgetConfig, W: 'static> InstrumentTabs<C, W> {
             .tab_node(&tab_id)
             .unwrap_or_else(|| self.strip.root());
         let is_unpinned = !tab.pinned;
+        let can_close = self.is_tab_closable(tab);
         let has_multiple = self.tabs.len() > 1;
         let root = ctx.ui.window.root();
         let overlay = GlassOverlay::new()
@@ -1282,14 +1290,16 @@ impl<C: WidgetConfig, W: 'static> InstrumentTabs<C, W> {
                 Rc::clone(&self.pending_menu_actions),
             );
         }
-        mount_context_menu_row(
-            &mut ctx.ui,
-            overlay,
-            IconName::Close,
-            close_label,
-            ContextMenuAction::CloseTab(tab_id.clone()),
-            Rc::clone(&self.pending_menu_actions),
-        );
+        if can_close {
+            mount_context_menu_row(
+                &mut ctx.ui,
+                overlay,
+                IconName::Close,
+                close_label,
+                ContextMenuAction::CloseTab(tab_id.clone()),
+                Rc::clone(&self.pending_menu_actions),
+            );
+        }
         if has_multiple {
             mount_context_menu_row(
                 &mut ctx.ui,

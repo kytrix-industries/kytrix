@@ -81,6 +81,7 @@ define_icons! {
         RowsPlusBottom => "rows-plus-bottom", RowsPlusTop => "rows-plus-top",
         LightningA => "lightning-a", Coins => "coins", CaretLineRight => "caret-line-right",
         ArrowLineUp => "arrow-line-up", ArrowLineDown => "arrow-line-down", Coin => "coin",
+        PencilSimpleLine => "pencil-simple-line",
     }
     chart {
         ChartCandles => "candles",

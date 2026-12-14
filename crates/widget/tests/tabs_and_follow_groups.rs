@@ -127,6 +127,10 @@ impl MockCandle {
         self.tabs.pin_tab(tab_id, &mut self.body, ctx)
     }
 
+    fn close_tab(&mut self, tab_id: &TabId, ctx: &mut WidgetContext<'_>) -> bool {
+        self.tabs.close_tab(tab_id, &mut self.body, ctx)
+    }
+
     fn replace_tab_selection(
         &mut self,
         tab_id: &TabId,
@@ -2196,6 +2200,104 @@ fn instrument_tab_context_menu_and_in_strip_reorder_and_escape_cancel() {
             .expect("w");
         assert_eq!(w.tabs().tab_count(), 1);
         assert_eq!(w.tabs().tabs()[0].selection, None);
+        assert_eq!(
+            w.tab_strip().tab_close_button(&t2),
+            None,
+            "sole empty instrument tab must hide close button"
+        );
+    }
+
+    let sole_empty_pt = tab_pt(&headless, &manager, 0);
+    click_btn(
+        &mut headless,
+        &mut manager,
+        sole_empty_pt,
+        PointerButton::Middle,
+    );
+    {
+        let (window, reactive) = headless.window_and_reactive_mut(win).expect("win");
+        let closed = manager.stage_mut().with_pane_widget(
+            &p_id,
+            window,
+            reactive,
+            &host,
+            |any, ctx| {
+                let w = any.downcast_mut::<MockCandle>().expect("w");
+                w.close_tab(&t2, ctx)
+            },
+        );
+        assert_eq!(closed, Some(false));
+    }
+    headless.step_window(win, 16.0).expect("step");
+
+    click_btn(
+        &mut headless,
+        &mut manager,
+        sole_empty_pt,
+        PointerButton::Secondary,
+    );
+    let menu_sole_empty = manager
+        .stage()
+        .pane_widget_ref::<MockCandle>(&p_id)
+        .expect("w")
+        .tabs()
+        .context_menu_root()
+        .expect("sole empty menu");
+    {
+        let w = headless.window(win).expect("win");
+        let rows = w.children(menu_sole_empty);
+        assert_eq!(
+            rows.len(),
+            1,
+            "sole empty tab context menu must omit Close tab"
+        );
+        assert_eq!(w.a11y_label(rows[0]), Some("Select instrument"));
+    }
+
+    let added_empty_id = {
+        let (window, reactive) = headless.window_and_reactive_mut(win).expect("win");
+        manager
+            .stage_mut()
+            .with_pane_widget(&p_id, window, reactive, &host, |any, ctx| {
+                let w = any.downcast_mut::<MockCandle>().expect("w");
+                w.add_tab(None, true, ctx)
+            })
+            .expect("added empty tab")
+    };
+    headless.step_window(win, 16.0).expect("step");
+    {
+        let w = manager
+            .stage()
+            .pane_widget_ref::<MockCandle>(&p_id)
+            .expect("w");
+        assert_eq!(w.tabs().tab_count(), 2);
+        assert!(w.tab_strip().tab_close_button(&t2).is_some());
+        assert!(w.tab_strip().tab_close_button(&added_empty_id).is_some());
+    }
+
+    {
+        let (window, reactive) = headless.window_and_reactive_mut(win).expect("win");
+        let closed = manager.stage_mut().with_pane_widget(
+            &p_id,
+            window,
+            reactive,
+            &host,
+            |any, ctx| {
+                let w = any.downcast_mut::<MockCandle>().expect("w");
+                w.close_tab(&added_empty_id, ctx)
+            },
+        );
+        assert_eq!(closed, Some(true));
+    }
+    headless.step_window(win, 16.0).expect("step");
+    {
+        let w = manager
+            .stage()
+            .pane_widget_ref::<MockCandle>(&p_id)
+            .expect("w");
+        assert_eq!(w.tabs().tab_count(), 1);
+        assert_eq!(w.tabs().tabs()[0].selection, None);
+        assert_eq!(w.tab_strip().tab_close_button(&t2), None);
     }
 }
 

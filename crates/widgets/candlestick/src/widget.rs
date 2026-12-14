@@ -869,7 +869,7 @@ impl InstrumentTabBehavior for CandlestickBody {
                 let tf = timeframe_label(tab.config.timeframe, &host.language);
                 format_smolstr!("{sym} · {tf}")
             }
-            None => host.language.text("widget.candlestick.select_instrument"),
+            None => host.language.text("widget.tab.new"),
         }
     }
 

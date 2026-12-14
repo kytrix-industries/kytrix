@@ -909,14 +909,17 @@ fn mount_workspace_row(
     let ev_ren = Rc::clone(events);
     let ren_id = entry.id.clone();
     let ren_name = entry.name.clone();
-    IconButton::new(IconName::Sliders, tr.text("shell.workspace.rename"))
-        .size(ControlSize::Xs)
-        .tone(ButtonTone::Ghost)
-        .mount_with(ctx, actions_row, move || {
-            ev_ren
-                .borrow_mut()
-                .push(InternalEvent::BeginRename(ren_id.clone(), ren_name.clone()));
-        });
+    IconButton::new(
+        IconName::PencilSimpleLine,
+        tr.text("shell.workspace.rename"),
+    )
+    .size(ControlSize::Xs)
+    .tone(ButtonTone::Ghost)
+    .mount_with(ctx, actions_row, move || {
+        ev_ren
+            .borrow_mut()
+            .push(InternalEvent::BeginRename(ren_id.clone(), ren_name.clone()));
+    });
 
     if allow_delete {
         let ev_del = Rc::clone(events);

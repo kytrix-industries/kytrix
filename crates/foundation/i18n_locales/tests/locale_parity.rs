@@ -132,6 +132,14 @@ fn embedded_locales_have_complete_key_and_placeholder_parity() {
             .as_deref(),
         Some("Select instrument")
     );
+    assert_eq!(
+        catalog.try_text(Locale::ZhCn, "widget.tab.new").as_deref(),
+        Some("新标签页")
+    );
+    assert_eq!(
+        catalog.try_text(Locale::En, "widget.tab.new").as_deref(),
+        Some("New tab")
+    );
     for key in [
         "widget.market_trade.select_instrument_prompt",
         "widget.order_book.select_instrument_prompt",

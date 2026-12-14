@@ -1225,6 +1225,8 @@ widget:
     to: 至
     transfer: '%{amount} 转账，时间 %{time}'
     unavailable: Solana 钱包监控尚未配置或暂不可用
+  tab:
+    new: 新标签页
   watch_list:
     add: 添加标的
     amplitude: 振幅
@@ -1238,7 +1240,6 @@ widget:
       change_24h: 24h 涨跌额
       change_percent: 涨跌幅
       change_percent_24h: 24h 涨跌幅
-      range: 价格区间
       traded_notional: 成交额
       traded_notional_24h: 24h 成交额
       traded_quantity: 成交量
@@ -1270,7 +1271,7 @@ widget:
     open: 开盘价
     outcome_tokens: 结果代币
     pin: 置顶
-    range: 价格区间
+    range: 区间
     remove: 移除
     remove_from_all: 从全部列表移除
     remove_from_list: 从当前列表移除

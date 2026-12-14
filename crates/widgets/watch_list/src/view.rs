@@ -1845,7 +1845,7 @@ impl WatchListView {
     ) {
         self.close_popup(ui.window);
         let mut items = vec![(
-            IconName::Sliders,
+            IconName::PencilSimpleLine,
             lang.text("widget.watch_list.rename_list"),
             false,
             ViewAction::BeginRenameList(list_idx),
@@ -2316,7 +2316,7 @@ impl IconNameExt for IconName {
 fn make_add_instrument_button(lang: &LanguageState) -> IconButton {
     let label = lang.text("widget.watch_list.add");
     IconButton::new(IconName::Plus, label.clone())
-        .tone(ButtonTone::Primary)
+        .tone(ButtonTone::Ghost)
         .size(ControlSize::Xs)
         .tooltip(label)
 }
@@ -2543,7 +2543,7 @@ fn header_display_key(col: WatchColumn, window: ActiveMarketWindow) -> Option<&'
             ActiveMarketWindow::AllUsSession => "widget.watch_list.col.us_change_percent",
             ActiveMarketWindow::Mixed => "widget.watch_list.col.change_percent",
         }),
-        WatchColumn::RangeBar => Some("widget.watch_list.col.range"),
+        WatchColumn::RangeBar => Some("widget.watch_list.range"),
         WatchColumn::Volume => Some(match window {
             ActiveMarketWindow::AllContinuous => "widget.watch_list.col.traded_quantity_24h",
             ActiveMarketWindow::AllUsSession => "widget.watch_list.col.us_traded_quantity",

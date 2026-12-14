@@ -743,6 +743,25 @@ fn workspace_popover_anchor_crud_escape_and_mutual_exclusion() {
             (card_rect.size.width.0 - WORKSPACE_POPOVER_WIDTH).abs() < 1.0,
             "unexpected popover width: {card_rect:?}"
         );
+        let mut stack = vec![card0];
+        let mut saw_rename_pencil = false;
+        while let Some(node) = stack.pop() {
+            if win.a11y_label(node) == Some("Rename") {
+                saw_rename_pencil = win.children(node).iter().any(|&ch| {
+                    win.image_content(ch).is_some_and(|img| {
+                        img.resource_id == ui::kit::icon::IconName::PencilSimpleLine.resource_id()
+                    })
+                });
+                break;
+            }
+            for ch in win.children(node) {
+                stack.push(ch);
+            }
+        }
+        assert!(
+            saw_rename_pencil,
+            "workspace popover rename button must use PencilSimpleLine icon"
+        );
     }
 
     let texts = h.collect_subtree_texts(card0);
