@@ -112,8 +112,28 @@ impl WatchListWidget {
         self.hover_card.range_dot_node()
     }
 
-    pub const fn search_text_node(&self) -> NodeId {
+    pub fn search_text_node(&self) -> NodeId {
         self.view.search_text_node()
+    }
+
+    pub const fn search_wrap_node(&self) -> NodeId {
+        self.view.search_wrap_node()
+    }
+
+    pub const fn is_search_visible(&self) -> bool {
+        self.view.is_search_visible()
+    }
+
+    pub const fn filter_bar_node(&self) -> NodeId {
+        self.view.filter_bar_node()
+    }
+
+    pub const fn filter_left_node(&self) -> NodeId {
+        self.view.filter_left_node()
+    }
+
+    pub const fn polarity_control_node(&self) -> NodeId {
+        self.view.polarity_control_node()
     }
 
     pub const fn venue_filter_btn_node(&self) -> NodeId {
@@ -1425,6 +1445,8 @@ impl Widget for WatchListWidget {
         self.actions_scratch = actions;
 
         let tier_changed = self.view.sync_responsive_width(ctx.ui.window);
+        let theme = ctx.ui.theme.clone();
+        self.view.sync_filter_bar_overflow(ctx.ui.window, &theme);
         let geom_changed = self.view.geometry_changed(ctx.ui.window, &ctx.ui.theme);
 
         if need_full_sync || tier_changed || geom_changed {

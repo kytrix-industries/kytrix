@@ -1233,7 +1233,7 @@ widget:
     remove_from_list: Remove from list
     rename_list: Rename list
     retry_all_failed: 'Retry (%{count})'
-    search_placeholder: Filter symbol or venue…
+    search_placeholder: Filter by symbol
     sort:
       asc: Asc
       click_to_sort: Click to sort
