@@ -10,6 +10,11 @@ production = ["kytrix_client/production"]
 ai = ["dep:local_ai"]
 audio = ["widget_registry/audio"]
 
+[[bin]]
+name="Kytrix"
+path="src/main.rs"
+
+
 [dependencies]
 accesskit = { workspace = true }
 ahash = { workspace = true }

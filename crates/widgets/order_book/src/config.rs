@@ -2,12 +2,10 @@ use data_core::Decimal;
 use serde::{Deserialize, Serialize};
 use widget::prelude::{WidgetConfig, WidgetConfigSchemaVersion};
 
-use crate::grouping::is_exact_multiple;
-
-pub const STANDARD_WINDOW_SIZES: [usize; 3] = [25, 50, 100];
-pub const SHALLOW_WINDOW_SIZES: [usize; 3] = [5, 10, 20];
-pub const DEFAULT_WINDOW_SIZE: usize = 25;
-pub const SHALLOW_DEPTH_THRESHOLD: u16 = 25;
+use crate::{
+    depth::{TARGET_DEFAULT_DEPTH, UI_MAX_DEPTH},
+    grouping::is_exact_multiple,
+};
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -38,7 +36,7 @@ impl OrderBookDisplayMode {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct OrderBookTabConfig {
     #[serde(
         rename = "price_step",
@@ -46,24 +44,14 @@ pub struct OrderBookTabConfig {
         skip_serializing_if = "Option::is_none"
     )]
     pub price_step: Option<Decimal>,
-    #[serde(rename = "window_size", default = "default_window_size")]
-    pub window_size: usize,
+    #[serde(
+        rename = "window_size",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub window_size: Option<usize>,
     #[serde(rename = "display_mode", default)]
     pub display_mode: OrderBookDisplayMode,
-}
-
-const fn default_window_size() -> usize {
-    DEFAULT_WINDOW_SIZE
-}
-
-impl Default for OrderBookTabConfig {
-    fn default() -> Self {
-        Self {
-            price_step: None,
-            window_size: DEFAULT_WINDOW_SIZE,
-            display_mode: OrderBookDisplayMode::Both,
-        }
-    }
 }
 
 impl WidgetConfig for OrderBookTabConfig {
@@ -71,29 +59,7 @@ impl WidgetConfig for OrderBookTabConfig {
 }
 
 impl OrderBookTabConfig {
-    pub const fn allowed_window_sizes(route_depth: Option<u16>) -> &'static [usize] {
-        match route_depth {
-            Some(depth) if depth < SHALLOW_DEPTH_THRESHOLD => &SHALLOW_WINDOW_SIZES,
-            _ => &STANDARD_WINDOW_SIZES,
-        }
-    }
-
-    pub fn default_window_for_depth(route_depth: Option<u16>) -> usize {
-        match route_depth {
-            Some(depth) if depth < SHALLOW_DEPTH_THRESHOLD => {
-                let limit = usize::from(depth);
-                SHALLOW_WINDOW_SIZES
-                    .iter()
-                    .copied()
-                    .rev()
-                    .find(|&size| size <= limit)
-                    .unwrap_or(SHALLOW_WINDOW_SIZES[0])
-            }
-            _ => DEFAULT_WINDOW_SIZE,
-        }
-    }
-
-    pub fn normalize(&mut self, price_tick: Option<Decimal>, route_depth: Option<u16>) -> bool {
+    pub fn normalize(&mut self, price_tick: Option<Decimal>) -> bool {
         let mut changed = false;
         if let Some(step) = self.price_step {
             if step <= Decimal::ZERO {
@@ -113,9 +79,10 @@ impl OrderBookTabConfig {
                 }
             }
         }
-        let allowed = Self::allowed_window_sizes(route_depth);
-        if !allowed.contains(&self.window_size) {
-            self.window_size = Self::default_window_for_depth(route_depth);
+        if let Some(window) = self.window_size
+            && (window == 0 || window > UI_MAX_DEPTH || window == TARGET_DEFAULT_DEPTH)
+        {
+            self.window_size = None;
             changed = true;
         }
         changed

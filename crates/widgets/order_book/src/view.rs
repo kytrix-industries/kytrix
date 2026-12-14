@@ -28,6 +28,7 @@ use crate::{
         TickDirection, format_ratio_percent,
     },
     config::{OrderBookDisplayMode, OrderBookTabConfig},
+    depth::DepthLadder,
     flash::{
         DEPTH_BAR_FLASH_PEAK_OPACITY, DEPTH_BAR_REST_OPACITY, DEPTH_FLASH_DURATION_S,
         DepthFlashTracker, SlotFlashAction,
@@ -79,9 +80,10 @@ pub enum ViewAction {
 #[derive(Clone, Copy)]
 pub struct ToolbarSyncParams<'a> {
     pub config: &'a OrderBookTabConfig,
-    pub meta: Option<&'a ListingDisplayMeta>,
     pub ladder: StepLadder,
     pub active_step: Option<Decimal>,
+    pub depth_ladder: DepthLadder,
+    pub active_window: usize,
     pub disabled: bool,
     pub force: bool,
 }
@@ -150,8 +152,8 @@ struct ToolbarSignature {
     disabled: bool,
     ladder: StepLadder,
     active_step: Option<Decimal>,
-    route_depth: Option<u16>,
-    window_size: usize,
+    depth_ladder: DepthLadder,
+    active_window: usize,
     locale: i18n::Locale,
 }
 
@@ -628,14 +630,13 @@ impl OrderBookView {
         params: ToolbarSyncParams<'_>,
     ) {
         self.set_display_mode(ui.window, &ui.theme, params.config.display_mode);
-        let route_depth = params.meta.map(|m| m.route_depth);
         let active_step = params.active_step.map(|s| s.normalize());
         let sig = ToolbarSignature {
             disabled: params.disabled,
             ladder: params.ladder,
             active_step,
-            route_depth,
-            window_size: params.config.window_size,
+            depth_ladder: params.depth_ladder,
+            active_window: params.active_window,
             locale: lang.current(),
         };
         if !params.force && self.last_toolbar_sig == Some(sig) {
@@ -694,22 +695,27 @@ impl OrderBookView {
             Some(price_current_label),
         );
 
-        let allowed_windows = OrderBookTabConfig::allowed_window_sizes(route_depth);
-        let window_options: Vec<SelectOption> = allowed_windows
-            .iter()
-            .map(|&count| {
-                let label = t!(lang.translate(), "widget.order_book.rows", count = count);
-                SelectOption::new(format_smolstr!("{count}"), label)
-            })
-            .collect();
-        let window_selected = allowed_windows
-            .iter()
-            .position(|&w| w == params.config.window_size)
-            .or(Some(0));
+        let depth_ladder = params.depth_ladder;
+        let window_options: Vec<SelectOption> = if depth_ladder.is_empty() {
+            vec![SelectOption::new("--", "--")]
+        } else {
+            depth_ladder
+                .iter()
+                .map(|count| {
+                    let label = t!(lang.translate(), "widget.order_book.rows", count = count);
+                    SelectOption::new(format_smolstr!("{count}"), label)
+                })
+                .collect()
+        };
+        let window_selected = if depth_ladder.is_empty() {
+            Some(0)
+        } else {
+            depth_ladder.position(params.active_window).or(Some(0))
+        };
         let window_current_label = window_selected
             .and_then(|idx| window_options.get(idx))
             .map(|o| o.label.clone())
-            .unwrap_or_else(|| SmolStr::new_static("25"));
+            .unwrap_or_else(|| SmolStr::new_static("--"));
 
         let q_window = Rc::clone(&self.actions);
         let window_trigger = Select::new(window_options, window_selected)
@@ -719,11 +725,13 @@ impl OrderBookView {
             .popup_min_width(px(88.0))
             .popup_side(PopupSide::Bottom)
             .popup_align(PopupAlign::End)
-            .disabled(params.disabled)
+            .disabled(params.disabled || depth_ladder.is_empty())
             .mount_with(ui, self.top_right, move |idx| {
-                q_window
-                    .borrow_mut()
-                    .push(ViewAction::SelectWindowSize(idx));
+                if let Some(count) = depth_ladder.get(idx) {
+                    q_window
+                        .borrow_mut()
+                        .push(ViewAction::SelectWindowSize(count));
+                }
             });
         ui.set_a11y(
             window_trigger,

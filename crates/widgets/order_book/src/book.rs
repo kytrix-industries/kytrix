@@ -5,7 +5,7 @@ use market_model::{OrderBookLevel, OrderBookSnapshot, OrderBookUpdate, VenueId};
 use rust_decimal::prelude::ToPrimitive as _;
 use smol_str::{SmolStr, format_smolstr};
 
-use crate::grouping::AdaptiveGroupingState;
+use crate::{depth::AdaptiveDepthState, grouping::AdaptiveGroupingState};
 
 pub const MAX_RAW_LEVELS_PER_SIDE: usize = 5_000;
 
@@ -183,6 +183,7 @@ pub struct OrderBookWarm {
     pub grouped: GroupedBookSnapshot,
     pub meta: ListingDisplayMeta,
     pub grouping: AdaptiveGroupingState,
+    pub depth: AdaptiveDepthState,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -221,6 +222,10 @@ impl OrderBookEngine {
 
     pub fn raw_bid_count(&self) -> usize {
         self.bids.len()
+    }
+
+    pub fn raw_depth(&self) -> usize {
+        self.asks.len().max(self.bids.len())
     }
 
     pub fn best_ask(&self) -> Option<Decimal> {

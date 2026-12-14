@@ -1,5 +1,6 @@
 pub mod book;
 pub mod config;
+pub mod depth;
 pub mod flash;
 pub mod grouping;
 pub mod hover_card;

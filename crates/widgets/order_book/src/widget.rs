@@ -19,6 +19,7 @@ use crate::{
         QuantityUnitLabel, format_mid_price_places, format_notional,
     },
     config::OrderBookTabConfig,
+    depth::{AdaptiveDepthState, DepthLadder},
     flash::DepthFlashTracker,
     grouping::{AdaptiveGroupingState, StepLadder},
     hover_card::{
@@ -43,6 +44,7 @@ pub struct OrderBookWidget {
     book: OrderBookEngine,
     flash: DepthFlashTracker,
     grouping: AdaptiveGroupingState,
+    depth: AdaptiveDepthState,
     active_meta: Option<ListingDisplayMeta>,
     displayed: GroupedBookSnapshot,
     has_displayed: bool,
@@ -79,6 +81,14 @@ impl OrderBookWidget {
 
     pub const fn effective_min_step(&self) -> Decimal {
         self.grouping.effective_min()
+    }
+
+    pub const fn displayed_depth_ladder(&self) -> DepthLadder {
+        self.depth.displayed_ladder()
+    }
+
+    pub fn active_window_size(&self, config_window: Option<usize>) -> usize {
+        self.depth.active_window(config_window)
     }
 
     pub fn flash_triggers_total(&self) -> u64 {
@@ -154,6 +164,7 @@ impl InstrumentTabWidget for OrderBookWidget {
             book: OrderBookEngine::new(),
             flash: DepthFlashTracker::new(),
             grouping: AdaptiveGroupingState::default(),
+            depth: AdaptiveDepthState::default(),
             active_meta: None,
             displayed: GroupedBookSnapshot::default(),
             has_displayed: false,
@@ -219,10 +230,7 @@ impl InstrumentTabWidget for OrderBookWidget {
         let price_tick = catalog
             .as_ref()
             .and_then(|c| c.snapshot().get(&selection.listing).map(|i| i.price_tick));
-        let route_depth = catalog
-            .as_ref()
-            .and_then(|c| c.order_book_depth(&selection.listing.route).ok());
-        if config.normalize(price_tick, route_depth) {
+        if config.normalize(price_tick) {
             self.sanitized_dirty.set(true);
         }
     }
@@ -238,6 +246,7 @@ impl InstrumentTabWidget for OrderBookWidget {
         self.book.clear();
         self.flash.clear();
         self.grouping = AdaptiveGroupingState::default();
+        self.depth = AdaptiveDepthState::default();
         self.active_meta = None;
         self.displayed = GroupedBookSnapshot::default();
         self.has_displayed = false;
@@ -256,7 +265,7 @@ impl InstrumentTabWidget for OrderBookWidget {
         let mut config_changed = self.sanitized_dirty.replace(false);
 
         let Some(selection) = tab.selection.clone() else {
-            if tab.config.normalize(None, None) {
+            if tab.config.normalize(None) {
                 config_changed = true;
             }
             if config_changed {
@@ -274,14 +283,12 @@ impl InstrumentTabWidget for OrderBookWidget {
 
         let mut restored_warm = false;
         if let Some(warm) = tab.warm.take() {
-            if tab.config.normalize(
-                Some(warm.meta.precision.price_tick),
-                Some(warm.meta.route_depth),
-            ) {
+            if tab.config.normalize(Some(warm.meta.precision.price_tick)) {
                 config_changed = true;
             }
             self.flash.seed(&warm.grouped.asks, &warm.grouped.bids);
             self.grouping = warm.grouping;
+            self.depth = warm.depth;
             self.active_meta = Some(warm.meta.clone());
             self.displayed = warm.grouped.clone();
             self.has_displayed = true;
@@ -293,10 +300,10 @@ impl InstrumentTabWidget for OrderBookWidget {
             ctx.host.service::<dyn CatalogReader>(),
             ctx.host.service::<dyn MarketDataSource>(),
         ) else {
-            if tab.config.normalize(
-                self.active_meta.as_ref().map(|m| m.precision.price_tick),
-                self.active_meta.as_ref().map(|m| m.route_depth),
-            ) {
+            if tab
+                .config
+                .normalize(self.active_meta.as_ref().map(|m| m.precision.price_tick))
+            {
                 config_changed = true;
             }
             if config_changed {
@@ -312,10 +319,7 @@ impl InstrumentTabWidget for OrderBookWidget {
 
         match resolve_listing_meta(catalog.as_ref(), &selection) {
             Ok(meta) => {
-                if tab
-                    .config
-                    .normalize(Some(meta.precision.price_tick), Some(meta.route_depth))
-                {
+                if tab.config.normalize(Some(meta.precision.price_tick)) {
                     config_changed = true;
                 }
                 if config_changed {
@@ -328,6 +332,7 @@ impl InstrumentTabWidget for OrderBookWidget {
                         meta.precision.price_tick,
                         tab.config.price_step,
                     );
+                    self.depth.reset(meta.route_depth);
                 }
                 let route_depth = meta.route_depth;
                 self.active_meta = Some(meta);
@@ -359,10 +364,10 @@ impl InstrumentTabWidget for OrderBookWidget {
                 });
             }
             Err(err) => {
-                if tab.config.normalize(
-                    self.active_meta.as_ref().map(|m| m.precision.price_tick),
-                    self.active_meta.as_ref().map(|m| m.route_depth),
-                ) {
+                if tab
+                    .config
+                    .normalize(self.active_meta.as_ref().map(|m| m.precision.price_tick))
+                {
                     config_changed = true;
                 }
                 if config_changed {
@@ -411,6 +416,7 @@ impl InstrumentTabWidget for OrderBookWidget {
                 grouped: self.displayed.clone(),
                 meta,
                 grouping: self.grouping,
+                depth: self.depth,
             });
         } else if let Some(warm) = self.warm_fallback.take() {
             tab.warm = Some(warm);
@@ -480,13 +486,11 @@ impl InstrumentTabWidget for OrderBookWidget {
                     }
                     toolbar_dirty = true;
                 }
-                ViewAction::SelectWindowSize(idx) => {
-                    let route_depth = self.active_meta.as_ref().map(|m| m.route_depth);
-                    let allowed = OrderBookTabConfig::allowed_window_sizes(route_depth);
-                    if let Some(&size) = allowed.get(idx)
-                        && active_tab.config.window_size != size
+                ViewAction::SelectWindowSize(chosen) => {
+                    if self
+                        .depth
+                        .select_window(chosen, &mut active_tab.config.window_size)
                     {
-                        active_tab.config.window_size = size;
                         ctx.mark_config_dirty();
                         self.asks_scroll_offset = 0;
                         self.bids_scroll_offset = 0;
@@ -559,8 +563,9 @@ impl InstrumentTabWidget for OrderBookWidget {
         }
 
         let events = self.channel.drain_events();
+        let active_window_before = self.depth.active_window(active_tab.config.window_size);
         let (ask_cutoff, bid_cutoff) = if self.live_synced && self.has_displayed {
-            self.displayed.window_cutoffs(active_tab.config.window_size)
+            self.displayed.window_cutoffs(active_window_before)
         } else {
             (None, None)
         };
@@ -649,6 +654,20 @@ impl InstrumentTabWidget for OrderBookWidget {
                     self.flash.clear_gates();
                 }
             }
+            let raw_depth = self.book.raw_depth();
+            let depth_outcome = if !self.depth.is_anchored() {
+                self.depth
+                    .on_initial_sync(raw_depth, active_tab.config.window_size)
+            } else {
+                self.depth
+                    .on_live_book(raw_depth, active_tab.config.window_size)
+            };
+            if depth_outcome.ladder_changed || depth_outcome.active_window_changed {
+                toolbar_dirty = true;
+            }
+            if depth_outcome.active_window_changed {
+                regroup_dirty = true;
+            }
         }
 
         let mut body_rendered = false;
@@ -658,11 +677,12 @@ impl InstrumentTabWidget for OrderBookWidget {
             {
                 let active_step = self.grouping.active_step(active_tab.config.price_step);
                 let effective_tick = self.grouping.effective_min();
+                let active_window = self.depth.active_window(active_tab.config.window_size);
                 self.book.group_into(
                     meta.precision,
                     active_step,
                     effective_tick,
-                    active_tab.config.window_size,
+                    active_window,
                     &mut self.displayed,
                 );
                 self.regroup_count = self.regroup_count.wrapping_add(1);
@@ -763,22 +783,26 @@ impl OrderBookWidget {
         force: bool,
     ) {
         let disabled = tab.selection.is_none();
-        let (ladder, active_step) = if disabled || self.active_meta.is_none() {
-            (StepLadder::empty(), None)
-        } else {
-            (
-                self.grouping.displayed_ladder(),
-                Some(self.grouping.active_step(tab.config.price_step)),
-            )
-        };
+        let (ladder, active_step, depth_ladder, active_window) =
+            if disabled || self.active_meta.is_none() {
+                (StepLadder::empty(), None, DepthLadder::empty(), 0)
+            } else {
+                (
+                    self.grouping.displayed_ladder(),
+                    Some(self.grouping.active_step(tab.config.price_step)),
+                    self.depth.displayed_ladder(),
+                    self.depth.active_window(tab.config.window_size),
+                )
+            };
         self.view.sync_toolbar(
             &mut ctx.ui,
             &ctx.host.language,
             ToolbarSyncParams {
                 config: &tab.config,
-                meta: self.active_meta.as_ref(),
                 ladder,
                 active_step,
+                depth_ladder,
+                active_window,
                 disabled,
                 force,
             },
@@ -790,12 +814,9 @@ impl OrderBookWidget {
         ctx: &WidgetContext<'_>,
     ) -> (usize, usize) {
         let has_banner = tab.has_content && tab.status.is_failed();
-        self.view.compute_side_capacities(
-            ctx.ui.window,
-            &ctx.ui.theme,
-            tab.config.window_size,
-            has_banner,
-        )
+        let active_window = self.depth.active_window(tab.config.window_size);
+        self.view
+            .compute_side_capacities(ctx.ui.window, &ctx.ui.theme, active_window, has_banner)
     }
 
     fn render_body(

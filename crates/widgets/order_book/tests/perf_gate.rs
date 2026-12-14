@@ -20,6 +20,7 @@ use market_model::{
 use order_book::{
     OrderBookTabConfig, OrderBookWidget,
     book::{BookSide, GroupedBookSnapshot, ListingPrecision, OrderBookEngine},
+    depth::{AdaptiveDepthState, build_depth_ladder},
     grouping::{AdaptiveGroupingState, build_adaptive_ladder, effective_min_step},
 };
 use smol_str::SmolStr;
@@ -101,10 +102,10 @@ fn ts(ms: i64) -> UnixMillis {
     UnixMillis::new(ms).expect("ts")
 }
 
-fn make_5k_snapshot(listing: ListingKey) -> OrderBookSnapshot {
-    let mut asks = Vec::with_capacity(5_000);
-    let mut bids = Vec::with_capacity(5_000);
-    for i in 1..=5_000u64 {
+fn make_depth_snapshot(listing: ListingKey, count: u64, sequence: u64) -> OrderBookSnapshot {
+    let mut asks = Vec::with_capacity(count as usize);
+    let mut bids = Vec::with_capacity(count as usize);
+    for i in 1..=count {
         let ask_p = Decimal::new(5_000_000 + i as i64, 2);
         let bid_p = Decimal::new(5_000_000 - i as i64, 2);
         let qty = Decimal::new(100 + (i % 900) as i64, 3);
@@ -119,11 +120,15 @@ fn make_5k_snapshot(listing: ListingKey) -> OrderBookSnapshot {
     }
     OrderBookSnapshot {
         listing,
-        sequence: 100,
-        timestamp: ts(1_700_000_000_000),
+        sequence,
+        timestamp: ts(1_700_000_000_000 + sequence as i64 * 10),
         bids,
         asks,
     }
+}
+
+fn make_5k_snapshot(listing: ListingKey) -> OrderBookSnapshot {
+    make_depth_snapshot(listing, 5_000, 100)
 }
 
 struct PerfOrderBookHub {
@@ -364,6 +369,72 @@ fn perf_gate_suite() {
         name: "order_book_5k_early_exit_group_us",
         median_us: group_5k_us,
         max_us_redline: 150.0,
+    });
+
+    let group_150_us = measure_median_us(10, 101, || {
+        engine.group_into(
+            black_box(precision),
+            black_box(precision.price_tick),
+            black_box(precision.price_tick),
+            150,
+            &mut grouped,
+        );
+        black_box(grouped.asks.len());
+    });
+    metrics.push(Metric {
+        name: "order_book_5k_group_150_rows_us",
+        median_us: group_150_us,
+        max_us_redline: 250.0,
+    });
+    engine.group_into(
+        precision,
+        precision.price_tick,
+        precision.price_tick,
+        25,
+        &mut grouped,
+    );
+
+    let depth_cases: [(u16, Option<usize>, Option<usize>); 12] = [
+        (10, Some(10), None),
+        (10, Some(4), Some(50)),
+        (20, Some(20), Some(50)),
+        (20, Some(12), None),
+        (400, Some(400), Some(100)),
+        (1_000, Some(1_000), None),
+        (5_000, Some(5_000), Some(150)),
+        (5_000, Some(80), Some(50)),
+        (5_000, Some(42), Some(20)),
+        (5_000, Some(18), Some(50)),
+        (5_000, Some(3), None),
+        (12, Some(12), Some(25)),
+    ];
+    let depth_ladder_us = measure_median_us(20, 201, || {
+        let mut acc = 0usize;
+        for &(route_depth, raw_depth, pref) in &depth_cases {
+            let ladder = build_depth_ladder(black_box(route_depth), black_box(raw_depth));
+            acc = acc
+                .wrapping_add(ladder.len())
+                .wrapping_add(ladder.default_option())
+                .wrapping_add(ladder.resolve_preference(black_box(pref)));
+        }
+        black_box(acc);
+    });
+    metrics.push(Metric {
+        name: "order_book_adaptive_depth_ladder_build_us",
+        median_us: depth_ladder_us,
+        max_us_redline: 2.0,
+    });
+
+    let mut depth_hysteresis_state = AdaptiveDepthState::new(5_000);
+    depth_hysteresis_state.on_initial_sync(engine.raw_depth(), None);
+    let depth_hysteresis_us = measure_median_us(20, 201, || {
+        let raw = engine.raw_depth();
+        black_box(depth_hysteresis_state.on_live_book(black_box(raw), None));
+    });
+    metrics.push(Metric {
+        name: "order_book_live_depth_hysteresis_check_us",
+        median_us: depth_hysteresis_us,
+        max_us_redline: 1.0,
     });
 
     let ladder_cases = [
@@ -710,6 +781,97 @@ fn perf_gate_suite() {
         name: "order_book_hover_sweep_frame_us",
         median_us: hover_us,
         max_us_redline: 2_500.0,
+    });
+
+    let thin_snap = make_depth_snapshot(listing.clone(), 100, 1);
+    let thin_hub = Arc::new(PerfOrderBookHub::new(listing.clone(), thin_snap));
+    let thin_sel = InstrumentSelection::new(listing.clone());
+    let mut thin_reg = WidgetRegistry::new();
+    thin_reg
+        .register_tabbed::<OrderBookWidget>()
+        .expect("register order_book");
+    let thin_pane_id = PaneId::generate();
+    let thin_pane = widget::persistence::PaneSpec {
+        id: thin_pane_id,
+        content: widget::persistence::PaneContentSpec::TabbedWidget {
+            widget_id: SmolStr::new(OrderBookWidget::DESCRIPTOR.id.as_str()),
+            tabs: vec![widget::persistence::InstrumentTabSpec {
+                id: TabId::generate(),
+                selection: Some(thin_sel),
+                pinned: true,
+                config: Some(
+                    VersionedWidgetConfig::encode(&OrderBookTabConfig::default()).unwrap(),
+                ),
+            }],
+            active_tab: 0,
+        },
+        follow_group: None,
+    };
+    let thin_ws_id = widget::persistence::WorkspaceId::generate();
+    let thin_doc = widget::persistence::WorkspacesDocument {
+        schema_version: widget::persistence::WORKSPACES_SCHEMA_VERSION,
+        active: Some(thin_ws_id.clone()),
+        entries: vec![widget::persistence::WorkspaceEntry {
+            id: thin_ws_id,
+            name: SmolStr::new_static("PerfOrderBookThinDepth"),
+            layout: widget::persistence::WorkspaceLayout::Pane { pane: thin_pane },
+        }],
+        widget_defaults: Default::default(),
+    };
+    let thin_hub_setup = Arc::clone(&thin_hub);
+    let mut thin_harness = WidgetTestHarness::for_workspace(
+        thin_reg,
+        thin_doc,
+        LogicalSize::new(px(420.0), px(760.0)),
+        HeadlessBackend::WgpuAuto,
+        move |_, services, _| {
+            services
+                .insert::<dyn CatalogReader>(Arc::clone(&thin_hub_setup) as Arc<dyn CatalogReader>);
+            services.insert::<dyn MarketDataSource>(
+                Arc::clone(&thin_hub_setup) as Arc<dyn MarketDataSource>
+            );
+        },
+    );
+    thin_harness.pump_until(Duration::from_secs(3), |h| {
+        h.visible_texts().iter().any(|t| t.contains("50000.01"))
+    });
+    thin_harness.pump_until_idle(60);
+
+    let thin_rebuilds_before = thin_harness
+        .manager
+        .stage()
+        .pane_widget_ref::<TabbedInstrumentHost<OrderBookWidget>>(&thin_harness.primary_pane)
+        .expect("thin order book host")
+        .view()
+        .toolbar_rebuilds();
+    for step in 0..20u64 {
+        let count = if step % 2 == 0 { 65 } else { 135 };
+        let snap = make_depth_snapshot(listing.clone(), count, step + 2);
+        thin_hub.push_delta(OrderBookUpdate {
+            listing: listing.clone(),
+            is_snapshot: true,
+            first_sequence: snap.sequence,
+            last_sequence: snap.sequence,
+            previous_sequence: None,
+            timestamp: snap.timestamp,
+            bids: snap.bids,
+            asks: snap.asks,
+        });
+        let _ = thin_harness.pump_frame(16.6);
+    }
+    let thin_rebuilds_delta = thin_harness
+        .manager
+        .stage()
+        .pane_widget_ref::<TabbedInstrumentHost<OrderBookWidget>>(&thin_harness.primary_pane)
+        .expect("thin order book host")
+        .view()
+        .toolbar_rebuilds()
+        .saturating_sub(thin_rebuilds_before);
+    invariants.push(Invariant {
+        name: "order_book_thin_depth_hysteresis_zero_toolbar_rebuild",
+        actual: thin_rebuilds_delta,
+        limit: 0,
+        passed: thin_rebuilds_delta == 0,
     });
 
     println!(

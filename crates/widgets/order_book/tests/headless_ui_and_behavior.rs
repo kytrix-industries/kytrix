@@ -14,16 +14,20 @@ use i18n::Locale;
 use market_model::{
     Adjustment, BINANCE_SPOT, Candle, CandleQuery, CapabilityId, CapabilitySet, CatalogReader,
     CatalogSnapshot, ForceOrder, HYPERLIQUID_CORE_PERP, InstrumentKind, InstrumentSelection,
-    ListingInfo, ListingKey, ListingStatus, LongShortRatioPoint, MarketDataSource, MarketError,
-    MarketTrade, OpenInterestPoint, OrderBookLevel, OrderBookSnapshot, OrderBookUpdate,
-    PredictionEventDetail, PredictionEventRef, PredictionEventsPage, PredictionEventsQuery,
-    PredictionLegRef, PredictionOrderBook, PredictionOrderBookUpdate, PredictionRange,
-    PredictionSeries, QuantityKind, ScopeDescriptor, StatsQuery, TakerVolumePoint, Ticker,
-    TimeFrame, VenueId, VenueRoute, test_support::FakeMarketHub,
+    LONGBRIDGE_US, ListingInfo, ListingKey, ListingStatus, LongShortRatioPoint, MarketDataSource,
+    MarketError, MarketTrade, OpenInterestPoint, OrderBookLevel, OrderBookSnapshot,
+    OrderBookUpdate, PredictionEventDetail, PredictionEventRef, PredictionEventsPage,
+    PredictionEventsQuery, PredictionLegRef, PredictionOrderBook, PredictionOrderBookUpdate,
+    PredictionRange, PredictionSeries, QuantityKind, ScopeDescriptor, StatsQuery, TakerVolumePoint,
+    Ticker, TimeFrame, VenueId, VenueRoute, test_support::FakeMarketHub,
 };
 use order_book::{
     OrderBookDisplayMode, OrderBookTabConfig, OrderBookWidget,
     book::{BookSide, GroupedLevel, ListingPrecision, OrderBookEngine, TickDirection},
+    depth::{
+        AdaptiveDepthState, TARGET_DEFAULT_DEPTH, TARGET_MAX_DEPTH_OPTIONS, UI_MAX_DEPTH,
+        build_depth_ladder,
+    },
     flash::{
         DEPTH_BAR_REST_OPACITY, DEPTH_FLASH_COOLDOWN_S, DEPTH_FLASH_DURATION_S, DepthFlashTracker,
         SlotFlashAction,
@@ -604,22 +608,29 @@ fn pure_book_engine_grouping_cap_mid_spread_tick_imbalance_and_deep_noise_skip()
     );
     let mut cfg = OrderBookTabConfig {
         price_step: Some(dec("0.015")),
-        window_size: 42,
+        window_size: Some(999),
         display_mode: OrderBookDisplayMode::BidsOnly,
     };
-    assert!(cfg.normalize(Some(dec("0.01")), None));
+    assert!(cfg.normalize(Some(dec("0.01"))));
     assert_eq!(cfg.price_step, None);
-    assert_eq!(cfg.window_size, 25);
+    assert_eq!(cfg.window_size, None);
     assert_eq!(cfg.display_mode, OrderBookDisplayMode::BidsOnly);
-    assert!(cfg.normalize(Some(dec("0.01")), Some(20)));
-    assert_eq!(cfg.window_size, 20);
-    assert!(!cfg.normalize(Some(dec("0.01")), Some(20)));
+    cfg.window_size = Some(0);
+    assert!(cfg.normalize(Some(dec("0.01"))));
+    assert_eq!(cfg.window_size, None);
+    cfg.window_size = Some(TARGET_DEFAULT_DEPTH);
+    assert!(cfg.normalize(Some(dec("0.01"))));
+    assert_eq!(cfg.window_size, None);
+    cfg.window_size = Some(50);
+    assert!(!cfg.normalize(Some(dec("0.01"))));
+    assert_eq!(cfg.window_size, Some(50));
     cfg.price_step = Some(dec("0.01"));
-    assert!(cfg.normalize(Some(dec("0.01")), Some(20)));
+    assert!(cfg.normalize(Some(dec("0.01"))));
     assert_eq!(cfg.price_step, None);
     cfg.price_step = Some(dec("5.00"));
-    assert!(!cfg.normalize(Some(dec("0.01")), Some(20)));
+    assert!(!cfg.normalize(Some(dec("0.01"))));
     assert_eq!(cfg.price_step, Some(dec("5")));
+    assert_eq!(cfg.window_size, Some(50));
 }
 
 #[test]
@@ -1260,20 +1271,32 @@ fn body_top_toolbar_per_tab_isolation_and_display_modes() {
         let ek = eth_key.clone();
         hub.set_on_order_book(move |listing, _depth| {
             if listing == bk {
+                let mut asks = levels(&[
+                    ("50001.00", "2.000"),
+                    ("50002.00", "3.000"),
+                    ("50020.00", "4.000"),
+                ]);
+                let mut bids = levels(&[
+                    ("49999.00", "4.000"),
+                    ("49998.00", "5.000"),
+                    ("49980.00", "6.000"),
+                ]);
+                for i in 1..=60u64 {
+                    asks.push(make_level(
+                        &format!("{:.2}", 50020.0 + i as f64 * 0.50),
+                        "1.000",
+                    ));
+                    bids.push(make_level(
+                        &format!("{:.2}", 49980.0 - i as f64 * 0.50),
+                        "1.000",
+                    ));
+                }
                 Ok(OrderBookSnapshot {
                     listing: bk.clone(),
                     sequence: 1,
                     timestamp: ts(1_700_000_000_000),
-                    asks: levels(&[
-                        ("50001.00", "2.000"),
-                        ("50002.00", "3.000"),
-                        ("50020.00", "4.000"),
-                    ]),
-                    bids: levels(&[
-                        ("49999.00", "4.000"),
-                        ("49998.00", "5.000"),
-                        ("49980.00", "6.000"),
-                    ]),
+                    asks,
+                    bids,
                 })
             } else {
                 Ok(OrderBookSnapshot {
@@ -1395,10 +1418,10 @@ fn body_top_toolbar_per_tab_isolation_and_display_modes() {
     let eth_cfg = extract_tab_config(&saved, 1);
     assert_eq!(btc_cfg.display_mode, OrderBookDisplayMode::BidsOnly);
     assert_eq!(btc_cfg.price_step, Some(dec("1")));
-    assert_eq!(btc_cfg.window_size, 50);
+    assert_eq!(btc_cfg.window_size, Some(50));
     assert_eq!(eth_cfg.display_mode, OrderBookDisplayMode::AsksOnly);
     assert_eq!(eth_cfg.price_step, None);
-    assert_eq!(eth_cfg.window_size, 25);
+    assert_eq!(eth_cfg.window_size, None);
 
     {
         let (window, reactive) = harness
@@ -2017,22 +2040,34 @@ fn price_step_and_window_select_ui_grouping_and_config_persistence() {
     }
     {
         hub.set_on_order_book(move |_listing, _depth| {
+            let mut asks = levels(&[
+                ("500.01", "2.000"),
+                ("500.45", "3.000"),
+                ("501.05", "1.000"),
+                ("505.00", "2.000"),
+            ]);
+            let mut bids = levels(&[
+                ("499.95", "4.000"),
+                ("499.10", "6.000"),
+                ("498.80", "3.000"),
+                ("495.00", "2.000"),
+            ]);
+            for i in 1..=60u64 {
+                asks.push(make_level(
+                    &format!("{:.2}", 505.0 + i as f64 * 0.10),
+                    "1.000",
+                ));
+                bids.push(make_level(
+                    &format!("{:.2}", 495.0 - i as f64 * 0.10),
+                    "1.000",
+                ));
+            }
             Ok(OrderBookSnapshot {
                 listing: btc_key.clone(),
                 sequence: 50,
                 timestamp: ts(1_700_000_000_000),
-                asks: levels(&[
-                    ("500.01", "2.000"),
-                    ("500.45", "3.000"),
-                    ("501.05", "1.000"),
-                    ("505.00", "2.000"),
-                ]),
-                bids: levels(&[
-                    ("499.95", "4.000"),
-                    ("499.10", "6.000"),
-                    ("498.80", "3.000"),
-                    ("495.00", "2.000"),
-                ]),
+                asks,
+                bids,
             })
         });
     }
@@ -2058,7 +2093,7 @@ fn price_step_and_window_select_ui_grouping_and_config_persistence() {
         .expect("invalid config on load should mark config_dirty");
     let normalized_cfg = extract_tab_config(&normalized_doc, 0);
     assert_eq!(normalized_cfg.price_step, None);
-    assert_eq!(normalized_cfg.window_size, 25);
+    assert_eq!(normalized_cfg.window_size, None);
 
     assert_contains_text(harness.window(), "500.01");
     assert_contains_text(harness.window(), "500.45");
@@ -2102,7 +2137,7 @@ fn price_step_and_window_select_ui_grouping_and_config_persistence() {
         .expect("saved doc after window select");
     let cfg_after_window = extract_tab_config(&saved_after_window, 0);
     assert_eq!(cfg_after_window.price_step, Some(dec("1")));
-    assert_eq!(cfg_after_window.window_size, 50);
+    assert_eq!(cfg_after_window.window_size, Some(50));
 
     assert_no_visible_text_overlap(harness.window());
     harness.pump_until_idle(60);
@@ -2130,9 +2165,9 @@ fn shallow_depth_route_adapts_window_options_and_persists() {
     }
     {
         hub.set_on_order_book(move |_listing, _depth| {
-            let mut ask_pairs = Vec::with_capacity(10);
-            let mut bid_pairs = Vec::with_capacity(10);
-            for i in 0..10 {
+            let mut ask_pairs = Vec::with_capacity(20);
+            let mut bid_pairs = Vec::with_capacity(20);
+            for i in 0..20 {
                 ask_pairs.push((
                     format!("{:.1}", 200.1 + (i as f64) * 0.1),
                     "1.00".to_owned(),
@@ -2175,17 +2210,24 @@ fn shallow_depth_route_adapts_window_options_and_persists() {
     });
     harness.pump_until_idle(60);
 
-    let normalized_doc = harness
-        .spy
-        .last_saved_document()
-        .expect("shallow depth should normalize window_size and mark config_dirty");
-    assert_eq!(extract_tab_config(&normalized_doc, 0).window_size, 20);
+    assert!(
+        harness.spy.last_saved_document().is_none(),
+        "default config on shallow venue must adapt to 20 rows without dirty rewrite"
+    );
+    assert_eq!(
+        order_book_view(&harness)
+            .displayed_depth_ladder()
+            .iter()
+            .collect::<Vec<_>>(),
+        vec![5, 10, 15, 20]
+    );
     assert_contains_text(harness.window(), "20 rows");
 
     harness.click_a11y(accesskit::Role::ComboBox, "Order book visible rows");
     harness.pump_frames(2, 16.6);
     assert_contains_text(harness.window(), "5 rows");
     assert_contains_text(harness.window(), "10 rows");
+    assert_contains_text(harness.window(), "15 rows");
     assert_contains_text(harness.window(), "20 rows");
     assert_not_contains_text(harness.window(), "25 rows");
     assert_not_contains_text(harness.window(), "50 rows");
@@ -2198,7 +2240,7 @@ fn shallow_depth_route_adapts_window_options_and_persists() {
         .spy
         .last_saved_document()
         .expect("saved shallow window");
-    assert_eq!(extract_tab_config(&saved, 0).window_size, 5);
+    assert_eq!(extract_tab_config(&saved, 0).window_size, Some(5));
     assert_contains_text(harness.window(), "200.5");
     assert_not_contains_text(harness.window(), "200.6");
     assert_no_visible_text_overlap(harness.window());
@@ -2905,7 +2947,7 @@ fn pane_resize_maximize_and_mode_switches_keep_asks_bids_and_mid_bar_symmetric()
                                 Some(btc_sel),
                                 &OrderBookTabConfig {
                                     price_step: None,
-                                    window_size: 50,
+                                    window_size: Some(50),
                                     display_mode: OrderBookDisplayMode::Both,
                                 },
                             )],
@@ -3834,7 +3876,7 @@ fn headless_same_tab_instrument_replacement_resets_step_and_reload_restores() {
                                 config: Some(
                                     VersionedWidgetConfig::encode(&OrderBookTabConfig {
                                         price_step: Some(dec("5")),
-                                        window_size: 25,
+                                        window_size: Some(50),
                                         display_mode: OrderBookDisplayMode::Both,
                                     })
                                     .unwrap(),
@@ -3902,6 +3944,7 @@ fn headless_same_tab_instrument_replacement_resets_step_and_reload_restores() {
         .decode::<OrderBookTabConfig>()
         .expect("decode right cfg");
     assert_eq!(right_cfg.price_step, None);
+    assert_eq!(right_cfg.window_size, Some(50));
 }
 
 #[test]
@@ -4056,4 +4099,984 @@ fn headless_live_jitter_zero_toolbar_rebuild_and_pinned_step_survives_thinning()
     );
     assert_contains_text(harness.window(), "60005");
     assert_no_visible_text_overlap(harness.window());
+}
+
+fn make_linear_snapshot(
+    listing: ListingKey,
+    sequence: u64,
+    mid_base: f64,
+    step: f64,
+    count: usize,
+    decimals: usize,
+) -> OrderBookSnapshot {
+    let mut asks = Vec::with_capacity(count);
+    let mut bids = Vec::with_capacity(count);
+    for i in 1..=count {
+        let ask_p = format!("{:.*}", decimals, mid_base + i as f64 * step);
+        let bid_p = format!("{:.*}", decimals, mid_base - i as f64 * step);
+        asks.push(make_level(&ask_p, "1.000"));
+        bids.push(make_level(&bid_p, "1.000"));
+    }
+    OrderBookSnapshot {
+        listing,
+        sequence,
+        timestamp: ts(1_700_000_000_000 + sequence as i64 * 100),
+        bids,
+        asks,
+    }
+}
+
+fn visible_listbox_option_labels(harness: &WidgetTestHarness) -> Vec<String> {
+    harness
+        .dom_nodes()
+        .into_iter()
+        .filter(|n| n.visible && n.a11y_role == Some(accesskit::Role::ListBoxOption))
+        .filter_map(|n| n.a11y_label)
+        .collect()
+}
+
+#[test]
+fn adaptive_depth_ladder_matrix_and_universal_invariants() {
+    struct DepthCase<'a> {
+        name: &'a str,
+        route_depth: u16,
+        raw_depth: Option<usize>,
+        expected: &'a [usize],
+        expected_default: usize,
+    }
+
+    let cases = [
+        DepthCase {
+            name: "longbridge_us_full",
+            route_depth: 10,
+            raw_depth: Some(10),
+            expected: &[5, 10],
+            expected_default: 10,
+        },
+        DepthCase {
+            name: "longbridge_us_premarket_thin",
+            route_depth: 10,
+            raw_depth: Some(4),
+            expected: &[5],
+            expected_default: 5,
+        },
+        DepthCase {
+            name: "hyperliquid_full",
+            route_depth: 20,
+            raw_depth: Some(20),
+            expected: &[5, 10, 15, 20],
+            expected_default: 20,
+        },
+        DepthCase {
+            name: "hyperliquid_thin",
+            route_depth: 20,
+            raw_depth: Some(12),
+            expected: &[5, 10, 15],
+            expected_default: 15,
+        },
+        DepthCase {
+            name: "okx_deep",
+            route_depth: 400,
+            raw_depth: Some(400),
+            expected: &[5, 10, 25, 50, 100, 150],
+            expected_default: 25,
+        },
+        DepthCase {
+            name: "binance_perp_deep",
+            route_depth: 1_000,
+            raw_depth: Some(1_000),
+            expected: &[5, 10, 25, 50, 100, 150],
+            expected_default: 25,
+        },
+        DepthCase {
+            name: "binance_spot_deep",
+            route_depth: 5_000,
+            raw_depth: Some(5_000),
+            expected: &[5, 10, 25, 50, 100, 150],
+            expected_default: 25,
+        },
+        DepthCase {
+            name: "binance_medium_80",
+            route_depth: 5_000,
+            raw_depth: Some(80),
+            expected: &[5, 10, 25, 50, 100],
+            expected_default: 25,
+        },
+        DepthCase {
+            name: "binance_shallow_42",
+            route_depth: 5_000,
+            raw_depth: Some(42),
+            expected: &[5, 10, 15, 20, 25, 50],
+            expected_default: 25,
+        },
+        DepthCase {
+            name: "binance_thin_18",
+            route_depth: 5_000,
+            raw_depth: Some(18),
+            expected: &[5, 10, 15, 20],
+            expected_default: 20,
+        },
+        DepthCase {
+            name: "binance_ultra_thin_3",
+            route_depth: 5_000,
+            raw_depth: Some(3),
+            expected: &[5],
+            expected_default: 5,
+        },
+        DepthCase {
+            name: "non_standard_route_12",
+            route_depth: 12,
+            raw_depth: Some(12),
+            expected: &[5, 10, 12],
+            expected_default: 12,
+        },
+        DepthCase {
+            name: "non_standard_route_30",
+            route_depth: 30,
+            raw_depth: Some(30),
+            expected: &[5, 10, 15, 20, 25, 30],
+            expected_default: 25,
+        },
+        DepthCase {
+            name: "ultra_shallow_route_3",
+            route_depth: 3,
+            raw_depth: Some(1),
+            expected: &[3],
+            expected_default: 3,
+        },
+        DepthCase {
+            name: "defensive_zero_route",
+            route_depth: 0,
+            raw_depth: None,
+            expected: &[1],
+            expected_default: 1,
+        },
+    ];
+
+    for case in &cases {
+        let ladder = build_depth_ladder(case.route_depth, case.raw_depth);
+        let actual: Vec<usize> = ladder.iter().collect();
+        assert_eq!(actual, case.expected, "ladder mismatch for {}", case.name);
+        assert_eq!(
+            ladder.default_option(),
+            case.expected_default,
+            "default mismatch for {}",
+            case.name
+        );
+    }
+
+    let raw_samples = [
+        None,
+        Some(0),
+        Some(1),
+        Some(3),
+        Some(5),
+        Some(10),
+        Some(12),
+        Some(18),
+        Some(20),
+        Some(25),
+        Some(42),
+        Some(50),
+        Some(80),
+        Some(100),
+        Some(150),
+        Some(500),
+    ];
+    for route_depth in (1u16..=200).chain([400, 1_000, 5_000]) {
+        let route_cap = usize::from(route_depth).clamp(1, UI_MAX_DEPTH);
+        for raw_depth in raw_samples {
+            let ladder = build_depth_ladder(route_depth, raw_depth);
+            assert!(
+                !ladder.is_empty() && ladder.len() <= TARGET_MAX_DEPTH_OPTIONS,
+                "len {} out of bounds for route={route_depth} raw={raw_depth:?}",
+                ladder.len()
+            );
+            let items: Vec<usize> = ladder.iter().collect();
+            for pair in items.windows(2) {
+                assert!(
+                    pair[0] < pair[1],
+                    "ladder not strictly ascending: {items:?}"
+                );
+            }
+            let max_opt = ladder.last().expect("non-empty");
+            assert!(
+                max_opt <= route_cap,
+                "max option {max_opt} exceeded route_cap {route_cap}"
+            );
+            if let Some(raw) = raw_depth.filter(|&r| r > 0) {
+                let needed = raw.min(route_cap);
+                assert!(
+                    max_opt >= needed,
+                    "max option {max_opt} truncated real depth {needed} (route={route_depth} raw={raw})"
+                );
+            }
+            let def = ladder.default_option();
+            assert!(ladder.contains(def));
+            assert_eq!(ladder.resolve_preference(None), def);
+            assert_eq!(ladder.resolve_preference(Some(TARGET_DEFAULT_DEPTH)), def);
+            for pref in [1, 5, 10, 15, 20, 25, 30, 50, 100, 150] {
+                let resolved = ladder.resolve_preference(Some(pref));
+                assert!(
+                    ladder.contains(resolved),
+                    "resolved {resolved} not in {items:?}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn adaptive_depth_hysteresis_saturation_and_pinning_state_machine() {
+    let mut deep = AdaptiveDepthState::new(5_000);
+    assert_eq!(
+        deep.displayed_ladder().iter().collect::<Vec<_>>(),
+        vec![5, 10, 25, 50, 100, 150]
+    );
+    let init_deep = deep.on_initial_sync(5_000, None);
+    assert!(!init_deep.ladder_changed);
+    assert!(!init_deep.active_window_changed);
+    for raw in [5_000, 1_000, 400, 150, 2_500] {
+        let out = deep.on_live_book(raw, None);
+        assert!(!out.ladder_changed);
+        assert!(!out.active_window_changed);
+    }
+
+    let mut thin = AdaptiveDepthState::new(5_000);
+    let mut cfg: Option<usize> = None;
+    let init_thin = thin.on_initial_sync(18, cfg);
+    assert!(init_thin.ladder_changed);
+    assert!(init_thin.active_window_changed);
+    assert_eq!(
+        thin.displayed_ladder().iter().collect::<Vec<_>>(),
+        vec![5, 10, 15, 20]
+    );
+    assert_eq!(thin.active_window(cfg), 20);
+    for raw in 9..=26 {
+        let out = thin.on_live_book(raw, cfg);
+        assert!(
+            !out.ladder_changed && !out.active_window_changed,
+            "raw={raw} must stay inside hysteresis band for anchor=18"
+        );
+    }
+    let expand = thin.on_live_book(27, cfg);
+    assert!(expand.ladder_changed);
+    assert!(expand.active_window_changed);
+    assert_eq!(
+        thin.displayed_ladder().iter().collect::<Vec<_>>(),
+        vec![5, 10, 15, 20, 25, 50]
+    );
+    assert_eq!(thin.active_window(cfg), 25);
+
+    let mut hl = AdaptiveDepthState::new(20);
+    hl.on_initial_sync(14, None);
+    assert_eq!(
+        hl.displayed_ladder().iter().collect::<Vec<_>>(),
+        vec![5, 10, 15]
+    );
+    assert_eq!(hl.active_window(None), 15);
+    let hl_sat = hl.on_live_book(20, None);
+    assert!(hl_sat.ladder_changed);
+    assert!(hl_sat.active_window_changed);
+    assert_eq!(
+        hl.displayed_ladder().iter().collect::<Vec<_>>(),
+        vec![5, 10, 15, 20]
+    );
+    assert_eq!(hl.active_window(None), 20);
+    let hl_dip = hl.on_live_book(14, None);
+    assert!(!hl_dip.ladder_changed);
+    assert!(!hl_dip.active_window_changed);
+
+    let mut lb = AdaptiveDepthState::new(10);
+    lb.on_initial_sync(4, None);
+    assert_eq!(lb.displayed_ladder().iter().collect::<Vec<_>>(), vec![5]);
+    assert_eq!(lb.active_window(None), 5);
+    let lb_open = lb.on_live_book(10, None);
+    assert!(lb_open.ladder_changed);
+    assert!(lb_open.active_window_changed);
+    assert_eq!(
+        lb.displayed_ladder().iter().collect::<Vec<_>>(),
+        vec![5, 10]
+    );
+    assert_eq!(lb.active_window(None), 10);
+
+    let mut pin_state = AdaptiveDepthState::new(5_000);
+    pin_state.on_initial_sync(100, cfg);
+    assert!(pin_state.select_window(50, &mut cfg));
+    assert_eq!(cfg, Some(50));
+    let thin1 = pin_state.on_live_book(18, cfg);
+    assert!(thin1.ladder_changed);
+    assert!(!thin1.active_window_changed);
+    assert_eq!(pin_state.pinned_window(), Some(50));
+    assert_eq!(
+        pin_state.displayed_ladder().iter().collect::<Vec<_>>(),
+        vec![5, 10, 15, 20, 50]
+    );
+    assert_eq!(pin_state.active_window(cfg), 50);
+
+    let thin2 = pin_state.on_live_book(4, cfg);
+    assert!(thin2.ladder_changed);
+    assert!(!thin2.active_window_changed);
+    assert_eq!(pin_state.pinned_window(), Some(50));
+    assert_eq!(
+        pin_state.displayed_ladder().iter().collect::<Vec<_>>(),
+        vec![5, 50]
+    );
+    assert_eq!(pin_state.active_window(cfg), 50);
+
+    let recover = pin_state.on_live_book(80, cfg);
+    assert!(recover.ladder_changed);
+    assert!(!recover.active_window_changed);
+    assert_eq!(pin_state.pinned_window(), None);
+    assert_eq!(
+        pin_state.displayed_ladder().iter().collect::<Vec<_>>(),
+        vec![5, 10, 25, 50, 100]
+    );
+
+    let thin3 = pin_state.on_live_book(14, cfg);
+    assert!(thin3.ladder_changed);
+    assert_eq!(
+        pin_state.displayed_ladder().iter().collect::<Vec<_>>(),
+        vec![5, 10, 15, 50]
+    );
+    assert!(pin_state.select_window(10, &mut cfg));
+    assert_eq!(cfg, Some(10));
+    assert_eq!(pin_state.pinned_window(), None);
+    assert_eq!(
+        pin_state.displayed_ladder().iter().collect::<Vec<_>>(),
+        vec![5, 10, 15]
+    );
+    assert!(pin_state.select_window(15, &mut cfg));
+    assert_eq!(cfg, None);
+
+    let mut tier_pin = AdaptiveDepthState::new(5_000);
+    let mut tier_cfg = None;
+    tier_pin.on_initial_sync(42, tier_cfg);
+    assert!(tier_pin.select_window(15, &mut tier_cfg));
+    assert_eq!(tier_cfg, Some(15));
+    let deepen = tier_pin.on_live_book(150, tier_cfg);
+    assert!(deepen.ladder_changed);
+    assert!(!deepen.active_window_changed);
+    assert_eq!(tier_pin.pinned_window(), Some(15));
+    assert_eq!(
+        tier_pin.displayed_ladder().iter().collect::<Vec<_>>(),
+        vec![5, 10, 15, 25, 50, 100, 150]
+    );
+    assert!(tier_pin.select_window(25, &mut tier_cfg));
+    assert_eq!(tier_cfg, None);
+    assert_eq!(tier_pin.pinned_window(), None);
+    assert_eq!(
+        tier_pin.displayed_ladder().iter().collect::<Vec<_>>(),
+        vec![5, 10, 25, 50, 100, 150]
+    );
+
+    let mut no_phantom = AdaptiveDepthState::new(5_000);
+    let pref = Some(50);
+    no_phantom.on_initial_sync(18, pref);
+    assert_eq!(no_phantom.active_window(pref), 20);
+    assert_eq!(no_phantom.pinned_window(), None);
+    no_phantom.on_live_book(4, pref);
+    assert_eq!(no_phantom.pinned_window(), None);
+    assert_eq!(
+        no_phantom.displayed_ladder().iter().collect::<Vec<_>>(),
+        vec![5]
+    );
+    assert_eq!(no_phantom.active_window(pref), 5);
+    no_phantom.on_live_book(80, pref);
+    assert_eq!(no_phantom.pinned_window(), None);
+    assert_eq!(no_phantom.active_window(pref), 50);
+}
+
+#[test]
+fn headless_cross_venue_follow_group_non_destructive_window_clamp() {
+    let binance_route = spot_route();
+    let lb_route = VenueRoute::new_static(VenueId::Longbridge, LONGBRIDGE_US);
+    let hl_route = VenueRoute::new_static(VenueId::Hyperliquid, HYPERLIQUID_CORE_PERP);
+
+    let (btc_key, btc_info) =
+        spot_listing(&binance_route, "BTC", "USDT", "BTCUSDT", "0.01", "0.001");
+    let (eth_key, eth_info) =
+        spot_listing(&binance_route, "ETH", "USDT", "ETHUSDT", "0.01", "0.01");
+    let (thin_key, thin_info) =
+        spot_listing(&binance_route, "THIN", "USDT", "THINUSDT", "0.01", "1");
+    let (aapl_key, aapl_info) = spot_listing(&lb_route, "AAPL", "USD", "AAPL.US", "0.01", "1");
+    let (sol_key, sol_info) = spot_listing(&hl_route, "SOL", "USDC", "SOL", "0.01", "0.1");
+
+    let btc_sel = InstrumentSelection::new(btc_key.clone());
+    let eth_sel = InstrumentSelection::new(eth_key.clone());
+    let thin_sel = InstrumentSelection::new(thin_key.clone());
+    let aapl_sel = InstrumentSelection::new(aapl_key.clone());
+    let sol_sel = InstrumentSelection::new(sol_key.clone());
+
+    let hub = Arc::new(MockOrderBookHub::new());
+    hub.set_catalog(
+        vec![
+            spot_scope(&binance_route),
+            spot_scope(&lb_route),
+            spot_scope(&hl_route),
+        ],
+        vec![btc_info, eth_info, thin_info, aapl_info, sol_info],
+    );
+    hub.set_order_book_depth(binance_route, 5_000);
+    hub.set_order_book_depth(lb_route, 10);
+    hub.set_order_book_depth(hl_route, 20);
+
+    let ws_hold: Arc<Mutex<Vec<StreamProducer<OrderBookUpdate>>>> =
+        Arc::new(Mutex::new(Vec::new()));
+    {
+        let hold = Arc::clone(&ws_hold);
+        hub.set_on_subscribe_order_book(move |_listing, _depth| {
+            let (prod, stream) = data_stream_channel(64);
+            hold.lock().unwrap().push(prod);
+            Ok(stream)
+        });
+    }
+    {
+        let bk = btc_key.clone();
+        let ek = eth_key.clone();
+        let tk = thin_key.clone();
+        let ak = aapl_key.clone();
+        let sk = sol_key.clone();
+        hub.set_on_order_book(move |listing, _depth| {
+            if listing == bk {
+                Ok(make_linear_snapshot(bk.clone(), 1, 60_000.0, 0.50, 200, 2))
+            } else if listing == ek {
+                Ok(make_linear_snapshot(ek.clone(), 1, 3_000.0, 0.10, 200, 2))
+            } else if listing == tk {
+                Ok(make_linear_snapshot(tk.clone(), 1, 10.0, 0.05, 18, 2))
+            } else if listing == ak {
+                Ok(make_linear_snapshot(ak.clone(), 1, 200.0, 0.05, 10, 2))
+            } else {
+                Ok(make_linear_snapshot(sk.clone(), 1, 150.0, 0.05, 20, 2))
+            }
+        });
+    }
+
+    let mut reg = WidgetRegistry::new();
+    reg.register_tabbed::<OrderBookWidget>()
+        .expect("register order_book");
+    let left_pane = PaneId::generate();
+    let right_pane = PaneId::generate();
+    let left_tab = TabId::generate();
+    let right_tab = TabId::generate();
+    let ws_id = widget::persistence::WorkspaceId::generate();
+    let doc = WorkspacesDocument {
+        schema_version: widget::persistence::WORKSPACES_SCHEMA_VERSION,
+        active: Some(ws_id.clone()),
+        entries: vec![widget::persistence::WorkspaceEntry {
+            id: ws_id,
+            name: SmolStr::new_static("CrossVenueDepth"),
+            layout: WorkspaceLayout::Split {
+                orientation: SplitOrientation::Vertical,
+                ratio: widget::persistence::SplitRatio::clamped(0.45),
+                head: Box::new(WorkspaceLayout::Pane {
+                    pane: PaneSpec {
+                        id: left_pane.clone(),
+                        content: PaneContentSpec::TabbedWidget {
+                            widget_id: SmolStr::new(OrderBookWidget::DESCRIPTOR.id.as_str()),
+                            tabs: vec![InstrumentTabSpec {
+                                id: left_tab.clone(),
+                                selection: Some(btc_sel.clone()),
+                                pinned: true,
+                                config: Some(
+                                    VersionedWidgetConfig::encode(&OrderBookTabConfig::default())
+                                        .unwrap(),
+                                ),
+                            }],
+                            active_tab: 0,
+                        },
+                        follow_group: Some(FollowGroup::GROUP_1),
+                    },
+                }),
+                tail: Box::new(WorkspaceLayout::Pane {
+                    pane: PaneSpec {
+                        id: right_pane.clone(),
+                        content: PaneContentSpec::TabbedWidget {
+                            widget_id: SmolStr::new(OrderBookWidget::DESCRIPTOR.id.as_str()),
+                            tabs: vec![InstrumentTabSpec {
+                                id: right_tab,
+                                selection: Some(btc_sel),
+                                pinned: false,
+                                config: Some(
+                                    VersionedWidgetConfig::encode(&OrderBookTabConfig::default())
+                                        .unwrap(),
+                                ),
+                            }],
+                            active_tab: 0,
+                        },
+                        follow_group: Some(FollowGroup::GROUP_1),
+                    },
+                }),
+            },
+        }],
+        widget_defaults: Default::default(),
+    };
+
+    let hub_setup = Arc::clone(&hub);
+    let mut harness = WidgetTestHarness::for_workspace(
+        reg,
+        doc,
+        LogicalSize::new(px(960.0), px(720.0)),
+        HeadlessBackend::WgpuAuto,
+        move |_rt, services, _host| register_hub(services, &hub_setup),
+    );
+    harness.primary_pane = right_pane.clone();
+    harness.pump_until(Duration::from_secs(3), |h| {
+        h.visible_texts().iter().any(|t| t.contains("60000.50"))
+    });
+    harness.pump_until_idle(60);
+
+    let extract_right_cfg = |doc: &WorkspacesDocument| -> OrderBookTabConfig {
+        let WorkspaceLayout::Split { tail, .. } = &doc.entries[0].layout else {
+            panic!("expected split");
+        };
+        let WorkspaceLayout::Pane { pane } = tail.as_ref() else {
+            panic!("expected pane");
+        };
+        let PaneContentSpec::TabbedWidget { tabs, .. } = &pane.content else {
+            panic!("expected tabbed widget");
+        };
+        tabs[0]
+            .config
+            .as_ref()
+            .expect("right cfg")
+            .decode::<OrderBookTabConfig>()
+            .expect("decode right cfg")
+    };
+
+    let click_right_rows_combo = |h: &mut WidgetTestHarness| {
+        let pane_rect = h.rect_of(
+            h.manager
+                .stage()
+                .pane_container(&right_pane)
+                .expect("right pane container"),
+        );
+        let combo = h
+            .dom_nodes()
+            .into_iter()
+            .find(|n| {
+                n.visible
+                    && n.a11y_role == Some(accesskit::Role::ComboBox)
+                    && n.a11y_label
+                        .as_deref()
+                        .is_some_and(|l| l.contains("Order book visible rows"))
+                    && n.x >= pane_rect.origin.x.value() - 1.0
+                    && n.x <= pane_rect.origin.x.value() + pane_rect.size.width.value() + 1.0
+                    && n.y >= pane_rect.origin.y.value() - 1.0
+                    && n.y <= pane_rect.origin.y.value() + pane_rect.size.height.value() + 1.0
+            })
+            .expect("right pane visible rows combo");
+        h.click(combo.x + combo.width * 0.5, combo.y + combo.height * 0.5);
+        h.pump_frames(2, 16.6);
+    };
+
+    click_right_rows_combo(&mut harness);
+    assert_eq!(
+        visible_listbox_option_labels(&harness),
+        vec![
+            "5 rows", "10 rows", "25 rows", "50 rows", "100 rows", "150 rows"
+        ]
+    );
+    click_exact_option(&mut harness, "50 rows");
+    harness.pump_frames(3, 16.6);
+    assert_eq!(
+        extract_right_cfg(&harness.spy.last_saved_document().expect("saved 50")).window_size,
+        Some(50)
+    );
+
+    let switch_left = |h: &mut WidgetTestHarness, sel: InstrumentSelection| {
+        let (window, reactive) = h.headless.window_and_reactive_mut(h.win).expect("window");
+        assert!(
+            h.manager
+                .stage_mut()
+                .replace_tab_selection(&left_pane, &left_tab, sel, window, reactive, &h.host,)
+        );
+    };
+
+    switch_left(&mut harness, aapl_sel);
+    harness.pump_until(Duration::from_secs(3), |h| {
+        h.visible_texts().iter().any(|t| t.contains("200.05"))
+    });
+    harness.pump_until_idle(60);
+    assert_eq!(
+        order_book_view(&harness)
+            .displayed_depth_ladder()
+            .iter()
+            .collect::<Vec<_>>(),
+        vec![5, 10]
+    );
+    assert_eq!(order_book_view(&harness).active_window_size(Some(50)), 10);
+    click_right_rows_combo(&mut harness);
+    assert_eq!(
+        visible_listbox_option_labels(&harness),
+        vec!["5 rows", "10 rows"]
+    );
+    click_right_rows_combo(&mut harness);
+    assert_eq!(
+        extract_right_cfg(&harness.spy.last_saved_document().expect("saved")).window_size,
+        Some(50)
+    );
+
+    switch_left(&mut harness, sol_sel);
+    harness.pump_until(Duration::from_secs(3), |h| {
+        h.visible_texts().iter().any(|t| t.contains("150.05"))
+    });
+    harness.pump_until_idle(60);
+    assert_eq!(
+        order_book_view(&harness)
+            .displayed_depth_ladder()
+            .iter()
+            .collect::<Vec<_>>(),
+        vec![5, 10, 15, 20]
+    );
+    assert_eq!(order_book_view(&harness).active_window_size(Some(50)), 20);
+    assert_eq!(
+        extract_right_cfg(&harness.spy.last_saved_document().expect("saved")).window_size,
+        Some(50)
+    );
+
+    switch_left(&mut harness, thin_sel);
+    harness.pump_until(Duration::from_secs(3), |h| {
+        h.visible_texts().iter().any(|t| t.contains("10.05"))
+    });
+    harness.pump_until_idle(60);
+    assert_eq!(
+        order_book_view(&harness)
+            .displayed_depth_ladder()
+            .iter()
+            .collect::<Vec<_>>(),
+        vec![5, 10, 15, 20]
+    );
+    assert_eq!(order_book_view(&harness).active_window_size(Some(50)), 20);
+
+    switch_left(&mut harness, eth_sel);
+    harness.pump_until(Duration::from_secs(3), |h| {
+        h.visible_texts().iter().any(|t| t.contains("3000.10"))
+    });
+    harness.pump_until_idle(60);
+    assert_eq!(
+        order_book_view(&harness)
+            .displayed_depth_ladder()
+            .iter()
+            .collect::<Vec<_>>(),
+        vec![5, 10, 25, 50, 100, 150]
+    );
+    assert_eq!(order_book_view(&harness).active_window_size(Some(50)), 50);
+    assert_eq!(
+        extract_right_cfg(&harness.spy.last_saved_document().expect("saved")).window_size,
+        Some(50)
+    );
+
+    click_right_rows_combo(&mut harness);
+    click_exact_option(&mut harness, "25 rows");
+    harness.pump_frames(3, 16.6);
+    assert_eq!(
+        extract_right_cfg(&harness.spy.last_saved_document().expect("saved default")).window_size,
+        None
+    );
+    assert_no_visible_text_overlap(harness.window());
+}
+
+#[test]
+fn headless_live_thinning_pins_depth_and_hysteresis_prevents_toolbar_churn() {
+    let route = spot_route();
+    let (coin_key, coin_info) = spot_listing(&route, "COIN", "USDT", "COINUSDT", "0.01", "0.1");
+    let coin_sel = InstrumentSelection::new(coin_key.clone());
+
+    let hub = Arc::new(MockOrderBookHub::new());
+    hub.set_catalog(vec![spot_scope(&route)], vec![coin_info]);
+    hub.set_order_book_depth(route, 5_000);
+
+    let producer_slot: Arc<Mutex<Option<StreamProducer<OrderBookUpdate>>>> =
+        Arc::new(Mutex::new(None));
+    {
+        let slot = Arc::clone(&producer_slot);
+        hub.set_on_subscribe_order_book(move |_listing, _depth| {
+            let (prod, stream) = data_stream_channel(256);
+            *slot.lock().unwrap() = Some(prod);
+            Ok(stream)
+        });
+    }
+    {
+        let ck = coin_key.clone();
+        hub.set_on_order_book(move |_listing, _depth| {
+            Ok(make_linear_snapshot(ck.clone(), 100, 100.0, 0.01, 100, 2))
+        });
+    }
+
+    let hub_setup = Arc::clone(&hub);
+    let mut harness = WidgetTestHarness::for_tabbed_widget::<OrderBookWidget>(
+        vec![tab_spec(Some(coin_sel), &OrderBookTabConfig::default())],
+        0,
+        move |_rt, services, _host| register_hub(services, &hub_setup),
+    );
+    harness.pump_until(Duration::from_secs(3), |h| {
+        h.visible_texts().iter().any(|t| t.contains("100.01"))
+    });
+    harness.pump_until_idle(60);
+
+    assert_eq!(
+        order_book_view(&harness)
+            .displayed_depth_ladder()
+            .iter()
+            .collect::<Vec<_>>(),
+        vec![5, 10, 25, 50, 100]
+    );
+
+    harness.click_a11y(accesskit::Role::ComboBox, "Order book visible rows");
+    harness.pump_frames(2, 16.6);
+    click_exact_option(&mut harness, "50 rows");
+    harness.pump_frames(3, 16.6);
+    harness.pump_until_idle(60);
+    assert_eq!(
+        extract_tab_config(&harness.spy.last_saved_document().expect("saved 50"), 0).window_size,
+        Some(50)
+    );
+
+    let rebuilds_before = order_book_view(&harness).toolbar_rebuilds();
+    let baseline_nodes = harness.dom_nodes().len();
+    let mut seq = 100u64;
+    for step in 0..20usize {
+        seq += 1;
+        let depth = if step % 2 == 0 { 65 } else { 135 };
+        let snap = make_linear_snapshot(coin_key.clone(), seq, 100.0, 0.01, depth, 2);
+        let _ = producer_slot
+            .lock()
+            .unwrap()
+            .as_ref()
+            .unwrap()
+            .try_push(OrderBookUpdate {
+                listing: coin_key.clone(),
+                is_snapshot: true,
+                first_sequence: seq,
+                last_sequence: seq,
+                previous_sequence: None,
+                timestamp: snap.timestamp,
+                bids: snap.bids,
+                asks: snap.asks,
+            });
+        let out = harness.pump_frame(16.6);
+        assert!(!out.did_layout, "hysteresis oscillation must not re-layout");
+        assert_eq!(
+            harness.dom_nodes().len(),
+            baseline_nodes,
+            "hysteresis oscillation must have zero node churn"
+        );
+    }
+    assert_eq!(
+        order_book_view(&harness).toolbar_rebuilds(),
+        rebuilds_before,
+        "depth oscillating within [50, 150) must trigger 0 toolbar rebuilds"
+    );
+
+    seq += 1;
+    let thin_snap = make_linear_snapshot(coin_key.clone(), seq, 100.0, 0.01, 14, 2);
+    let _ = producer_slot
+        .lock()
+        .unwrap()
+        .as_ref()
+        .unwrap()
+        .try_push(OrderBookUpdate {
+            listing: coin_key,
+            is_snapshot: true,
+            first_sequence: seq,
+            last_sequence: seq,
+            previous_sequence: None,
+            timestamp: thin_snap.timestamp,
+            bids: thin_snap.bids,
+            asks: thin_snap.asks,
+        });
+    harness.pump_frames(4, 16.6);
+
+    assert_eq!(
+        order_book_view(&harness)
+            .displayed_depth_ladder()
+            .iter()
+            .collect::<Vec<_>>(),
+        vec![5, 10, 15, 50]
+    );
+    assert_eq!(order_book_view(&harness).active_window_size(Some(50)), 50);
+    assert_contains_text(harness.window(), "50 rows");
+
+    harness.click_a11y(accesskit::Role::ComboBox, "Order book visible rows");
+    harness.pump_frames(2, 16.6);
+    assert_eq!(
+        visible_listbox_option_labels(&harness),
+        vec!["5 rows", "10 rows", "15 rows", "50 rows"]
+    );
+    click_exact_option(&mut harness, "10 rows");
+    harness.pump_frames(3, 16.6);
+
+    assert_eq!(
+        order_book_view(&harness)
+            .displayed_depth_ladder()
+            .iter()
+            .collect::<Vec<_>>(),
+        vec![5, 10, 15]
+    );
+    assert_eq!(
+        extract_tab_config(&harness.spy.last_saved_document().expect("saved 10"), 0).window_size,
+        Some(10)
+    );
+    assert_contains_text(harness.window(), "100.10");
+    assert_not_contains_text(harness.window(), "100.11");
+    assert_no_visible_text_overlap(harness.window());
+}
+
+#[test]
+fn headless_warm_cache_preserves_depth_state_and_150_rows_scroll() {
+    let binance_route = spot_route();
+    let hl_route = VenueRoute::new_static(VenueId::Hyperliquid, HYPERLIQUID_CORE_PERP);
+    let (btc_key, btc_info) =
+        spot_listing(&binance_route, "BTC", "USDT", "BTCUSDT", "0.01", "0.001");
+    let (sol_key, sol_info) = spot_listing(&hl_route, "SOL", "USDC", "SOL", "0.01", "0.1");
+    let btc_sel = InstrumentSelection::new(btc_key.clone());
+    let sol_sel = InstrumentSelection::new(sol_key.clone());
+
+    let block_btc = Arc::new(AtomicBool::new(false));
+    let hub = Arc::new(MockOrderBookHub::new());
+    hub.set_catalog(
+        vec![spot_scope(&binance_route), spot_scope(&hl_route)],
+        vec![btc_info, sol_info],
+    );
+    hub.set_order_book_depth(binance_route, 5_000);
+    hub.set_order_book_depth(hl_route, 20);
+
+    let ws_hold: Arc<Mutex<Vec<StreamProducer<OrderBookUpdate>>>> =
+        Arc::new(Mutex::new(Vec::new()));
+    {
+        let hold = Arc::clone(&ws_hold);
+        hub.set_on_subscribe_order_book(move |_listing, _depth| {
+            let (prod, stream) = data_stream_channel(64);
+            hold.lock().unwrap().push(prod);
+            Ok(stream)
+        });
+    }
+    {
+        let bk = btc_key.clone();
+        let sk = sol_key.clone();
+        let flag = Arc::clone(&block_btc);
+        hub.set_on_order_book(move |listing, _depth| {
+            if listing == bk {
+                if flag.load(Ordering::SeqCst) {
+                    return Err(MarketError::Timeout);
+                }
+                Ok(make_linear_snapshot(bk.clone(), 1, 50_000.0, 0.01, 200, 2))
+            } else {
+                Ok(make_linear_snapshot(sk.clone(), 1, 150.0, 0.05, 20, 2))
+            }
+        });
+    }
+
+    let btc_tab_id = TabId::generate();
+    let sol_tab_id = TabId::generate();
+    let tabs = vec![
+        InstrumentTabSpec {
+            id: btc_tab_id.clone(),
+            selection: Some(btc_sel),
+            pinned: true,
+            config: Some(VersionedWidgetConfig::encode(&OrderBookTabConfig::default()).unwrap()),
+        },
+        InstrumentTabSpec {
+            id: sol_tab_id.clone(),
+            selection: Some(sol_sel),
+            pinned: true,
+            config: Some(VersionedWidgetConfig::encode(&OrderBookTabConfig::default()).unwrap()),
+        },
+    ];
+    let hub_setup = Arc::clone(&hub);
+    let mut harness = WidgetTestHarness::for_tabbed_widget::<OrderBookWidget>(
+        tabs,
+        0,
+        move |_rt, services, _host| register_hub(services, &hub_setup),
+    );
+    harness.pump_until(Duration::from_secs(3), |h| {
+        h.visible_texts().iter().any(|t| t.contains("50000.01"))
+    });
+    harness.pump_until_idle(60);
+
+    harness.click_a11y(accesskit::Role::ComboBox, "Order book visible rows");
+    harness.pump_frames(2, 16.6);
+    click_exact_option(&mut harness, "150 rows");
+    harness.pump_frames(3, 16.6);
+    assert_eq!(
+        extract_tab_config(&harness.spy.last_saved_document().expect("saved 150"), 0).window_size,
+        Some(150)
+    );
+
+    let bids_node =
+        find_node_by_a11y(harness.window(), accesskit::Role::List, "Bids").expect("bids list");
+    for _ in 0..8 {
+        harness.headless.inject_input(
+            harness.win,
+            ui::event::InputKind::Scroll {
+                position: ui::math::LogicalPoint::new(
+                    px(bids_node.x + bids_node.width * 0.5),
+                    px(bids_node.y + bids_node.height * 0.5),
+                ),
+                delta: ui::event::ScrollDelta::Pixels(ui::math::LogicalPoint::new(
+                    px(0.0),
+                    px(800.0),
+                )),
+                phase: ui::event::ScrollPhase::Update,
+                modifiers: Modifiers::empty(),
+            },
+        );
+        harness.pump_frames(2, 16.6);
+    }
+    assert_contains_text(harness.window(), "49998.50");
+    assert_not_contains_text(harness.window(), "49998.49");
+    assert_no_visible_text_overlap(harness.window());
+
+    {
+        let (window, reactive) = harness
+            .headless
+            .window_and_reactive_mut(harness.win)
+            .expect("win");
+        assert!(harness.manager.stage_mut().activate_tab(
+            &harness.primary_pane,
+            &sol_tab_id,
+            window,
+            reactive,
+            &harness.host,
+        ));
+    }
+    harness.pump_until(Duration::from_secs(3), |h| {
+        h.visible_texts().iter().any(|t| t.contains("150.05"))
+    });
+    harness.pump_until_idle(60);
+    assert_eq!(
+        order_book_view(&harness)
+            .displayed_depth_ladder()
+            .iter()
+            .collect::<Vec<_>>(),
+        vec![5, 10, 15, 20]
+    );
+    assert_contains_text(harness.window(), "20 rows");
+
+    block_btc.store(true, Ordering::SeqCst);
+    {
+        let (window, reactive) = harness
+            .headless
+            .window_and_reactive_mut(harness.win)
+            .expect("win");
+        assert!(harness.manager.stage_mut().activate_tab(
+            &harness.primary_pane,
+            &btc_tab_id,
+            window,
+            reactive,
+            &harness.host,
+        ));
+    }
+    harness.pump_frames(4, 16.6);
+    assert_eq!(
+        order_book_view(&harness)
+            .displayed_depth_ladder()
+            .iter()
+            .collect::<Vec<_>>(),
+        vec![5, 10, 25, 50, 100, 150]
+    );
+    assert_eq!(order_book_view(&harness).active_window_size(Some(150)), 150);
+    assert_contains_text(harness.window(), "150 rows");
+    assert_contains_text(harness.window(), "50000.01");
 }

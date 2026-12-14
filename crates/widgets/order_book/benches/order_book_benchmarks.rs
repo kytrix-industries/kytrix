@@ -8,6 +8,7 @@ use market_model::{
 };
 use order_book::{
     book::{BookSide, GroupedBookSnapshot, ListingPrecision, OrderBookEngine},
+    depth::{AdaptiveDepthState, build_depth_ladder},
     flash::DepthFlashTracker,
     grouping::{AdaptiveGroupingState, build_adaptive_ladder, effective_min_step},
 };
@@ -80,6 +81,57 @@ fn bench_order_book(c: &mut Criterion) {
                 &mut grouped,
             );
             black_box(grouped.asks.len())
+        });
+    });
+
+    c.bench_function("order_book_5k_group_1x_150", |b| {
+        b.iter(|| {
+            engine.group_into(
+                black_box(precision),
+                black_box(step_1x),
+                black_box(precision.price_tick),
+                150,
+                &mut grouped,
+            );
+            black_box(grouped.asks.len())
+        });
+    });
+
+    let depth_cases: [(u16, Option<usize>, Option<usize>); 12] = [
+        (10, Some(10), None),
+        (10, Some(4), Some(50)),
+        (20, Some(20), Some(50)),
+        (20, Some(12), None),
+        (400, Some(400), Some(100)),
+        (1_000, Some(1_000), None),
+        (5_000, Some(5_000), Some(150)),
+        (5_000, Some(80), Some(50)),
+        (5_000, Some(42), Some(20)),
+        (5_000, Some(18), Some(50)),
+        (5_000, Some(3), None),
+        (12, Some(12), Some(25)),
+    ];
+    c.bench_function("order_book_adaptive_depth_ladder_matrix", |b| {
+        b.iter(|| {
+            let mut acc = 0usize;
+            for &(route_depth, raw_depth, pref) in &depth_cases {
+                let ladder = build_depth_ladder(black_box(route_depth), black_box(raw_depth));
+                acc = acc
+                    .wrapping_add(ladder.len())
+                    .wrapping_add(ladder.default_option())
+                    .wrapping_add(ladder.resolve_preference(black_box(pref)));
+            }
+            black_box(acc)
+        });
+    });
+
+    let mut depth_state = AdaptiveDepthState::new(5_000);
+    depth_state.on_initial_sync(engine.raw_depth(), None);
+    c.bench_function("order_book_5k_live_depth_hysteresis_check", |b| {
+        b.iter(|| {
+            let raw = engine.raw_depth();
+            let out = depth_state.on_live_book(black_box(raw), None);
+            black_box(out.ladder_changed)
         });
     });
 
