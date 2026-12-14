@@ -1,26 +1,46 @@
-use std::{cell::RefCell, rc::Rc, sync::Arc};
+use std::{sync::Arc, time::Instant};
 
-use ahash::AHashMap;
-use market_model::{CatalogReader, ListingKey, MarketDataSource, PositionSide, VenueRoute};
+use ahash::{AHashMap, AHashSet};
+use i18n::t;
+use market_model::{
+    CatalogReader, ForceOrder, ListingKey, MarketDataSource, PositionSide, QuantityKind, VenueId,
+    VenueRoute,
+};
+use smol_str::{SmolStr, format_smolstr};
 use time::UtcOffset;
-use ui::{finance::data_grid::DataGridModel, kit::icon::IconName, math::px, tree::NodeId};
+use ui::{
+    kit::icon::IconName,
+    math::{LogicalPoint, LogicalSize, px},
+    tree::NodeId,
+};
 use widget::prelude::*;
 
 use crate::{
-    config::ForceOrderConfig,
-    format::{format_route_failures, market_unloaded_notice},
-    model::{
-        ForceOrderError, ForceOrderInsertOutcome, ForceOrderStore, ForceOrderWarm,
-        collect_perpetual_listings, discover_force_order_routes,
+    config::{ForceOrderConfig, ForceOrderDisplayMode, MinNotionalFilter, StatsTimeWindow},
+    engine::{
+        AudioCandidate, ForceOrderEngine, ForceOrderWarm, LiquidationTier, RawOrder, StreamLane,
+        StreamScrollState, WindowSummary, collect_perpetual_listing_keys,
+        discover_force_order_routes,
     },
-    service::{ForceOrderStreamEvent, ForceOrderStreamService},
-    table::{
-        BodyRenderContext, GRID_HEADER_HEIGHT_PX, UiAction, UiActionQueue, apply_row_visual_states,
-        clear_children_and_layout_cache, render_body,
+    flash::{FlashCandidate, ForceOrderFlashTracker},
+    format::{
+        format_order_base_qty, format_order_price, format_raw_contracts, format_route_failures,
+        format_time_ms, format_usd_notional_exact, market_unloaded_notice, venue_display_name,
+    },
+    hover_card::{
+        ForceOrderHoverCard, HOVER_CARD_HEIGHT_PX, HOVER_CARD_WIDTH_PX, HoverCardLabels,
+        HoverCardPayload, compute_card_origin,
+    },
+    sound::{
+        AlertToneKind, CascadeSoundThrottle, DefaultForceOrderSoundPlayer, ForceOrderSoundPlayer,
+        ForceOrderSoundPlayerHandle,
+    },
+    stream::{ForceOrderError, ForceOrderStreamEvent, ForceOrderStreamService},
+    view::{
+        ForceOrderView, HoverTarget, RowContextMenuParams, SyncLaneParams, UnifiedWidthTier,
+        ViewAction, effective_row_height,
     },
 };
-
-const DEFAULT_VIEWPORT_HEIGHT_PX: f32 = 480.0;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum RouteStatus {
@@ -32,38 +52,202 @@ enum RouteStatus {
 struct TrackedRoute {
     generation: u64,
     status: RouteStatus,
-    listing_keys: Vec<ListingKey>,
+    listing_keys: AHashSet<ListingKey>,
 }
 
 pub struct ForceOrderWidget {
     body_slot: NodeId,
+    toolbar_slot: NodeId,
+    config: ForceOrderConfig,
+    view: ForceOrderView,
+    hover_card: ForceOrderHoverCard,
+    engine: ForceOrderEngine,
+    flash: ForceOrderFlashTracker,
     catalog: Option<Arc<dyn CatalogReader>>,
     market: Option<Arc<dyn MarketDataSource>>,
     service: Option<ForceOrderStreamService>,
+    sound_handle: Option<Arc<ForceOrderSoundPlayerHandle>>,
+    default_sound: DefaultForceOrderSoundPlayer,
+    sound_throttle: CascadeSoundThrottle,
     routes: AHashMap<VenueRoute, TrackedRoute>,
     has_loaded_routes: bool,
     has_catalog_entries: bool,
     has_perpetual_listings: bool,
-    store: ForceOrderStore,
-    scroll_y: f32,
-    viewport_height: f32,
+    primary_scroll: StreamScrollState,
+    split_short_scroll: StreamScrollState,
+    split_long_scroll: StreamScrollState,
+    last_primary_cap: usize,
+    last_split_short_cap: usize,
+    last_split_long_cap: usize,
     selected_row_id: Option<u64>,
-    hovered_row_id: Option<u64>,
-    mounted_rows: Vec<(u64, NodeId)>,
-    actions: UiActionQueue,
+    pointer_hover: Option<(StreamLane, LogicalPoint)>,
+    active_hover: Option<HoverTarget>,
     last_host_catalog_gen: u64,
     last_catalog_gen: Option<u64>,
     last_time_zone: UtcOffset,
-    ui_dirty: bool,
+    last_stats_tick_sec: Option<i64>,
+    last_status: Option<(WidgetStatusState, bool)>,
+    events_scratch: Vec<ForceOrderStreamEvent>,
+    batch_orders_scratch: Vec<ForceOrder>,
+    actions_scratch: Vec<ViewAction>,
+    flash_candidates_scratch: Vec<FlashCandidate>,
+    audio_candidates_scratch: Vec<AudioCandidate>,
 }
 
 impl ForceOrderWidget {
-    fn ensure_service(&mut self, ctx: &WidgetContext<'_>) {
+    pub const fn body_root_node(&self) -> NodeId {
+        self.view.body_root()
+    }
+
+    pub const fn filter_bar_node(&self) -> NodeId {
+        self.view.filter_bar_node()
+    }
+
+    pub const fn search_text_node(&self) -> NodeId {
+        self.view.search_text_node()
+    }
+
+    pub const fn clear_coin_btn_node(&self) -> NodeId {
+        self.view.clear_coin_btn_node()
+    }
+
+    pub const fn venue_btn_node(&self) -> NodeId {
+        self.view.venue_btn_node()
+    }
+
+    pub const fn notional_btn_node(&self) -> NodeId {
+        self.view.notional_btn_node()
+    }
+
+    pub const fn window_btn_node(&self) -> NodeId {
+        self.view.window_btn_node()
+    }
+
+    pub const fn audio_btn_node(&self) -> NodeId {
+        self.view.audio_btn_node()
+    }
+
+    pub const fn hover_card_node(&self) -> NodeId {
+        self.hover_card.root()
+    }
+
+    pub const fn hover_card_visible(&self) -> bool {
+        self.hover_card.is_visible()
+    }
+
+    pub const fn hover_card_value_nodes(&self) -> &[NodeId; 5] {
+        self.hover_card.value_nodes()
+    }
+
+    pub const fn active_hover(&self) -> Option<HoverTarget> {
+        self.active_hover
+    }
+
+    pub const fn selected_row_id(&self) -> Option<u64> {
+        self.selected_row_id
+    }
+
+    pub const fn dominance_bar_nodes(&self) -> (NodeId, NodeId) {
+        self.view.dominance_bars()
+    }
+
+    pub const fn summary_metric_nodes(&self) -> (NodeId, NodeId) {
+        self.view.summary_metric_nodes()
+    }
+
+    pub const fn single_header_nodes(&self) -> (NodeId, NodeId, NodeId, NodeId, NodeId) {
+        self.view.single_header_nodes()
+    }
+
+    pub const fn split_header_nodes(&self, is_short: bool) -> (NodeId, NodeId, NodeId, NodeId) {
+        self.view.split_header_nodes(is_short)
+    }
+
+    pub const fn width_tier(&self) -> UnifiedWidthTier {
+        self.view.width_tier()
+    }
+
+    pub const fn split_show_time(&self) -> bool {
+        self.view.split_show_time()
+    }
+
+    pub fn mode_button_node(&self, mode: ForceOrderDisplayMode) -> NodeId {
+        self.view.mode_button_node(mode)
+    }
+
+    pub fn lane_slot_node(&self, lane: StreamLane) -> NodeId {
+        self.view.lane_slot(lane)
+    }
+
+    pub fn lane_jump_pill_node(&self, lane: StreamLane) -> NodeId {
+        self.view.lane_jump_pill(lane)
+    }
+
+    pub fn lane_row_node(&self, lane: StreamLane, slot: usize) -> Option<NodeId> {
+        self.view.lane_row_node(lane, slot)
+    }
+
+    pub fn lane_row_venue_icon(&self, lane: StreamLane, slot: usize) -> Option<NodeId> {
+        self.view.lane_row_venue_icon(lane, slot)
+    }
+
+    pub fn lane_row_cells(
+        &self,
+        lane: StreamLane,
+        slot: usize,
+    ) -> Option<(NodeId, NodeId, NodeId, NodeId, NodeId)> {
+        self.view.lane_row_cells(lane, slot)
+    }
+
+    pub fn lane_flash_node(&self, lane: StreamLane, slot: usize) -> Option<NodeId> {
+        self.view.lane_flash_node(lane, slot)
+    }
+
+    pub fn lane_volume_bar_node(&self, lane: StreamLane, slot: usize) -> Option<NodeId> {
+        self.view.lane_volume_bar_node(lane, slot)
+    }
+
+    pub fn lane_tier_accent_node(&self, lane: StreamLane, slot: usize) -> Option<NodeId> {
+        self.view.lane_tier_accent_node(lane, slot)
+    }
+
+    pub fn active_popup_root(&self) -> Option<NodeId> {
+        self.view.active_popup_root()
+    }
+
+    pub const fn scroll_state(&self, lane: StreamLane) -> StreamScrollState {
+        match lane {
+            StreamLane::Primary => self.primary_scroll,
+            StreamLane::SplitShort => self.split_short_scroll,
+            StreamLane::SplitLong => self.split_long_scroll,
+        }
+    }
+
+    pub fn flash_triggers_total(&self) -> u64 {
+        self.flash.triggers_total()
+    }
+
+    pub fn flash_attenuated_total(&self) -> u64 {
+        self.flash.attenuated_triggers_total()
+    }
+
+    pub const fn projection_rebuild_count(&self) -> u64 {
+        self.engine.projection_rebuild_count()
+    }
+
+    pub fn window_summary(&self) -> WindowSummary {
+        self.engine.window_summary(self.config.stats_window)
+    }
+
+    fn ensure_services(&mut self, ctx: &WidgetContext<'_>) {
         if self.catalog.is_none() {
             self.catalog = ctx.host.service::<dyn CatalogReader>();
         }
         if self.market.is_none() {
             self.market = ctx.host.service::<dyn MarketDataSource>();
+        }
+        if self.sound_handle.is_none() {
+            self.sound_handle = ctx.host.service::<ForceOrderSoundPlayerHandle>();
         }
         if self.service.is_none()
             && let Some(market) = &self.market
@@ -77,7 +261,7 @@ impl ForceOrderWidget {
     }
 
     fn reconcile_catalog(&mut self, ctx: &WidgetContext<'_>) {
-        self.ensure_service(ctx);
+        self.ensure_services(ctx);
         let (Some(catalog), Some(_market)) = (self.catalog.clone(), self.market.as_ref()) else {
             self.has_loaded_routes = false;
             self.has_catalog_entries = false;
@@ -85,22 +269,23 @@ impl ForceOrderWidget {
             self.routes.clear();
             self.last_host_catalog_gen = ctx.host.catalog.generation();
             self.last_catalog_gen = None;
-            self.ui_dirty = true;
             return;
         };
 
         let snapshot = catalog.snapshot();
+        let _ = self.engine.reconcile_catalog(&snapshot);
         let discovered = discover_force_order_routes(&snapshot);
         self.has_loaded_routes = !discovered.is_empty();
         self.has_catalog_entries = discovered
             .iter()
             .any(|route| snapshot.listings_for_route(route).next().is_some());
 
-        let mut desired: AHashMap<VenueRoute, _> = AHashMap::with_capacity(discovered.len());
+        let mut desired: AHashMap<VenueRoute, AHashSet<ListingKey>> =
+            AHashMap::with_capacity(discovered.len());
         for route in discovered {
-            let listings = collect_perpetual_listings(&snapshot, &route);
-            if !listings.is_empty() {
-                desired.insert(route, listings);
+            let keys = collect_perpetual_listing_keys(&snapshot, &route);
+            if !keys.is_empty() {
+                desired.insert(route, keys);
             }
         }
         self.has_perpetual_listings = !desired.is_empty();
@@ -122,22 +307,19 @@ impl ForceOrderWidget {
         sorted_routes.sort();
 
         for route in sorted_routes {
-            let listings = desired
+            let keys = desired
                 .remove(&route)
                 .expect("route was collected from desired keys");
-            let mut keys: Vec<ListingKey> = listings.keys().cloned().collect();
-            keys.sort();
-
             let needs_start = match self.routes.get(&route) {
                 None => true,
                 Some(tracked) => tracked.listing_keys != keys,
             };
-
             if needs_start {
                 let next_gen = self
                     .routes
                     .get(&route)
                     .map_or(1, |tracked| tracked.generation.wrapping_add(1).max(1));
+                let shared_keys = Arc::new(keys.clone());
                 self.routes.insert(
                     route.clone(),
                     TrackedRoute {
@@ -147,30 +329,17 @@ impl ForceOrderWidget {
                     },
                 );
                 if let Some(service) = &self.service {
-                    service.start_route(route, next_gen, Arc::new(listings));
+                    service.start_route(route, next_gen, shared_keys);
                 }
             }
         }
 
-        self.store.refresh_metadata(&snapshot);
         self.last_host_catalog_gen = ctx.host.catalog.generation();
         self.last_catalog_gen = Some(snapshot.generation());
-        self.ui_dirty = true;
-    }
-
-    fn measured_viewport_height(&self, ctx: &WidgetContext<'_>) -> f32 {
-        let row_h = ctx.ui.theme.density.row_height.value().max(1.0);
-        ctx.ui
-            .window
-            .node_geometry(self.body_slot)
-            .map(|geom| geom.world_rect.size.height.value())
-            .filter(|h| *h > GRID_HEADER_HEIGHT_PX + row_h)
-            .map(|h| (h - GRID_HEADER_HEIGHT_PX).max(row_h))
-            .unwrap_or(self.viewport_height)
     }
 
     fn compute_surface_status(&self, lang: &LanguageState) -> (WidgetStatusState, bool) {
-        let has_rows = !self.store.is_empty();
+        let has_rows = !self.engine.is_raw_empty();
         if self.catalog.is_none() || self.market.is_none() || !self.has_loaded_routes {
             return (
                 WidgetStatusState::Waiting(market_unloaded_notice(lang)),
@@ -188,24 +357,31 @@ impl ForceOrderWidget {
             return (WidgetStatusState::Ready, true);
         }
 
-        let mut failures: Vec<(VenueRoute, ForceOrderError)> = self
+        let enabled_routes: Vec<(&VenueRoute, &TrackedRoute)> = self
             .routes
             .iter()
+            .filter(|(route, _)| self.engine.venue_mask().allows(route.venue))
+            .collect();
+
+        if enabled_routes.is_empty() {
+            return (WidgetStatusState::Ready, true);
+        }
+
+        let mut failures: Vec<(VenueRoute, ForceOrderError)> = enabled_routes
+            .iter()
             .filter_map(|(route, tracked)| match &tracked.status {
-                RouteStatus::Failed(error) => Some((route.clone(), error.clone())),
+                RouteStatus::Failed(error) => Some(((*route).clone(), error.clone())),
                 RouteStatus::Connecting | RouteStatus::Connected => None,
             })
             .collect();
         failures.sort_by(|a, b| a.0.cmp(&b.0));
 
-        let any_connected = self
-            .routes
-            .values()
-            .any(|tracked| matches!(tracked.status, RouteStatus::Connected));
-        let any_connecting = self
-            .routes
-            .values()
-            .any(|tracked| matches!(tracked.status, RouteStatus::Connecting));
+        let any_connected = enabled_routes
+            .iter()
+            .any(|(_, tracked)| matches!(tracked.status, RouteStatus::Connected));
+        let any_connecting = enabled_routes
+            .iter()
+            .any(|(_, tracked)| matches!(tracked.status, RouteStatus::Connecting));
 
         if !failures.is_empty() {
             let spec = format_route_failures(&failures, lang);
@@ -223,70 +399,389 @@ impl ForceOrderWidget {
         (WidgetStatusState::Ready, true)
     }
 
-    fn flush_render(&mut self, ctx: &mut WidgetContext<'_>, flash_top_side: Option<PositionSide>) {
-        let (status, has_content) = self.compute_surface_status(&ctx.host.language);
-        ctx.set_status(status, has_content);
+    fn sync_surface_status(&mut self, ctx: &mut WidgetContext<'_>) -> bool {
+        let next = self.compute_surface_status(&ctx.host.language);
+        let has_content = next.1;
+        if self.last_status.as_ref() != Some(&next) {
+            self.last_status = Some(next.clone());
+            ctx.set_status(next.0, next.1);
+        }
+        has_content
+    }
 
+    fn has_failure_banner(&self) -> bool {
+        self.last_status
+            .as_ref()
+            .is_some_and(|(st, has_content)| *has_content && st.is_failed())
+    }
+
+    fn lane_capacity(&self, ctx: &WidgetContext<'_>, lane: StreamLane) -> usize {
+        self.view.compute_lane_capacity(
+            ctx.ui.window,
+            &ctx.ui.theme,
+            lane,
+            self.has_failure_banner(),
+        )
+    }
+
+    fn empty_notice_text(&self, lang: &LanguageState) -> Option<SmolStr> {
+        let any_visible = if self.config.display_mode.is_split() {
+            !self.engine.short_rows().is_empty() || !self.engine.long_rows().is_empty()
+        } else {
+            !self
+                .engine
+                .rows_for_filter(self.config.display_mode.side_filter())
+                .is_empty()
+        };
+        if any_visible {
+            return None;
+        }
+        let all_excluded = !self.engine.available_venues().is_empty()
+            && self
+                .engine
+                .available_venues()
+                .iter()
+                .all(|&v| !self.engine.venue_mask().allows(v));
+        if all_excluded {
+            return Some(lang.text("widget.force_order.empty_all_excluded"));
+        }
+        if !self.engine.is_raw_empty() || self.config.has_active_filters() {
+            return Some(lang.text("widget.force_order.empty_no_matches"));
+        }
+        Some(lang.text("common.no_data"))
+    }
+
+    fn render_body(
+        &mut self,
+        ctx: &mut WidgetContext<'_>,
+        allow_flash: bool,
+        snap_summary: bool,
+        force_styles: bool,
+    ) {
+        let has_content = self.sync_surface_status(ctx);
         if !has_content {
-            self.mounted_rows.clear();
-            clear_children_and_layout_cache(&mut ctx.ui, self.body_slot);
-            self.ui_dirty = false;
+            self.view
+                .clear_content(ctx.ui.window, &ctx.ui.theme, &ctx.host.language);
+            self.hover_card.hide(ctx.ui.window, &ctx.ui.theme);
             return;
         }
 
-        let viewport_h = self.measured_viewport_height(ctx);
-        self.viewport_height = viewport_h;
-        let offset = ctx.host.current_time_zone(ctx.reactive);
-        self.last_time_zone = offset;
+        self.view
+            .set_display_mode(ctx.ui.window, &ctx.ui.theme, self.config.display_mode);
+        let responsive_changed = self.view.sync_responsive_layout(ctx.ui.window);
+        let eff_force = force_styles || responsive_changed;
+        let tz = self.last_time_zone;
+        let scale = self.engine.scale_metrics();
 
-        let mut render_ctx = BodyRenderContext {
-            store: &self.store,
-            scroll_y: &mut self.scroll_y,
-            viewport_height: px(viewport_h),
-            selected_row_id: self.selected_row_id,
-            hovered_row_id: self.hovered_row_id,
-            flash_top_side,
-            time_zone: offset,
-            actions: &self.actions,
-            dispatcher: &ctx.host.dispatcher,
-            lang: &ctx.host.language,
-        };
-        self.mounted_rows = render_body(&mut ctx.ui, self.body_slot, &mut render_ctx);
-        self.ui_dirty = false;
+        if self.config.display_mode.is_split() {
+            let short_cap = self.lane_capacity(ctx, StreamLane::SplitShort);
+            let long_cap = self.lane_capacity(ctx, StreamLane::SplitLong);
+            self.last_split_short_cap = short_cap;
+            self.last_split_long_cap = long_cap;
+            self.split_short_scroll
+                .clamp_to(self.engine.short_rows(), short_cap);
+            self.split_long_scroll
+                .clamp_to(self.engine.long_rows(), long_cap);
+            self.view.sync_lane(
+                &mut ctx.ui,
+                &ctx.host.language,
+                &self.engine,
+                SyncLaneParams {
+                    lane: StreamLane::SplitShort,
+                    scroll_offset: self.split_short_scroll.offset,
+                    missed_live_count: self.split_short_scroll.missed_live_count,
+                    cap: short_cap,
+                    tz_offset: tz,
+                    scale,
+                    allow_flash,
+                    force_styles: eff_force,
+                },
+                &mut self.flash,
+                &self.flash_candidates_scratch,
+            );
+            self.view.sync_lane(
+                &mut ctx.ui,
+                &ctx.host.language,
+                &self.engine,
+                SyncLaneParams {
+                    lane: StreamLane::SplitLong,
+                    scroll_offset: self.split_long_scroll.offset,
+                    missed_live_count: self.split_long_scroll.missed_live_count,
+                    cap: long_cap,
+                    tz_offset: tz,
+                    scale,
+                    allow_flash,
+                    force_styles: eff_force,
+                },
+                &mut self.flash,
+                &self.flash_candidates_scratch,
+            );
+        } else {
+            let cap = self.lane_capacity(ctx, StreamLane::Primary);
+            self.last_primary_cap = cap;
+            let rows = self
+                .engine
+                .rows_for_filter(self.config.display_mode.side_filter());
+            self.primary_scroll.clamp_to(rows, cap);
+            self.view.sync_lane(
+                &mut ctx.ui,
+                &ctx.host.language,
+                &self.engine,
+                SyncLaneParams {
+                    lane: StreamLane::Primary,
+                    scroll_offset: self.primary_scroll.offset,
+                    missed_live_count: self.primary_scroll.missed_live_count,
+                    cap,
+                    tz_offset: tz,
+                    scale,
+                    allow_flash,
+                    force_styles: eff_force,
+                },
+                &mut self.flash,
+                &self.flash_candidates_scratch,
+            );
+        }
+
+        let notice = self.empty_notice_text(&ctx.host.language);
+        self.view
+            .sync_empty_notice(ctx.ui.window, &ctx.ui.theme, notice, eff_force);
+        self.view
+            .sync_selected_overlays(ctx.ui.window, &ctx.ui.theme, self.selected_row_id);
+
+        let summary = self.engine.window_summary(self.config.stats_window);
+        let reduce_motion = ctx.ui.theme.config.reduce_motion || ctx.ui.window.reduce_motion();
+        self.view.sync_summary_bar(
+            ctx.ui.window,
+            &ctx.ui.theme,
+            &ctx.host.language,
+            summary,
+            snap_summary || reduce_motion,
+            eff_force,
+        );
     }
 
-    fn drain_stream_events(&mut self) -> Option<PositionSide> {
-        let service = self.service.as_mut()?;
-        let mut flash_top: Option<PositionSide> = None;
-        for event in service.drain_events() {
+    fn sync_hover(&mut self, ctx: &mut WidgetContext<'_>) {
+        let has_content = self.last_status.as_ref().is_none_or(|(_, c)| *c);
+        if !has_content || self.view.active_popup_root().is_some() {
+            self.active_hover = None;
+            self.view
+                .sync_hover_overlays(ctx.ui.window, &ctx.ui.theme, None);
+            self.hover_card.hide(ctx.ui.window, &ctx.ui.theme);
+            return;
+        }
+
+        let hit = self.pointer_hover.and_then(|(lane, pos)| {
+            let (rows, scroll_offset) = match lane {
+                StreamLane::Primary => (
+                    self.engine
+                        .rows_for_filter(self.config.display_mode.side_filter()),
+                    self.primary_scroll.offset,
+                ),
+                StreamLane::SplitShort => (self.engine.short_rows(), self.split_short_scroll.offset),
+                StreamLane::SplitLong => (self.engine.long_rows(), self.split_long_scroll.offset),
+            };
+            self.view
+                .hit_test_row(ctx.ui.window, &ctx.ui.theme, lane, pos, scroll_offset, rows)
+        });
+
+        let Some((target, row_rect)) = hit else {
+            self.active_hover = None;
+            self.view
+                .sync_hover_overlays(ctx.ui.window, &ctx.ui.theme, None);
+            self.hover_card.hide(ctx.ui.window, &ctx.ui.theme);
+            return;
+        };
+
+        let row = self.row_at(target.lane, target.index);
+        let Some(row) = row else {
+            self.active_hover = None;
+            self.view
+                .sync_hover_overlays(ctx.ui.window, &ctx.ui.theme, None);
+            self.hover_card.hide(ctx.ui.window, &ctx.ui.theme);
+            return;
+        };
+
+        self.active_hover = Some(target);
+        self.view.sync_hover_overlays(
+            ctx.ui.window,
+            &ctx.ui.theme,
+            Some((target, row.position_side)),
+        );
+
+        self.update_hover_card_labels(ctx);
+        let lang = &ctx.host.language;
+        let listing = self.engine.listing(row.listing_id);
+        let tier = self.engine.scale_metrics().tier_for(row.notional_f64);
+        let side_text = match row.position_side {
+            PositionSide::Short => lang.text("widget.force_order.side_short_liq"),
+            PositionSide::Long => lang.text("widget.force_order.side_long_liq"),
+        };
+        let tier_badge_text = match tier {
+            LiquidationTier::Normal => SmolStr::new_static(""),
+            LiquidationTier::Large => lang.text("widget.force_order.badge_large"),
+            LiquidationTier::Whale => lang.text("widget.force_order.badge_whale"),
+        };
+        let (venue_icon, symbol, price_dec, qty_dec, base_unit, contracts_text) = match listing {
+            Some(l) => {
+                let contracts = if l.quantity_kind == QuantityKind::Contracts {
+                    let count = format_raw_contracts(row.raw_quantity);
+                    let size = l.contract_unit_label();
+                    t!(
+                        lang.translate(),
+                        "widget.force_order.contracts_value",
+                        count = count,
+                        size = size
+                    )
+                } else {
+                    SmolStr::new_static("--")
+                };
+                (
+                    l.venue_icon,
+                    l.unified_symbol.clone(),
+                    Some(l.price_decimals),
+                    Some(l.qty_decimals),
+                    l.base.clone(),
+                    contracts,
+                )
+            }
+            None => (
+                crate::format::venue_brand_icon(row.venue),
+                SmolStr::new_static("--"),
+                None,
+                None,
+                SmolStr::new_static(""),
+                SmolStr::new_static("--"),
+            ),
+        };
+        let base_qty_fmt = format_order_base_qty(row.base_quantity, qty_dec);
+        let qty_display = if base_unit.is_empty() {
+            base_qty_fmt
+        } else {
+            format_smolstr!("{base_qty_fmt} {base_unit}")
+        };
+
+        let payload = HoverCardPayload {
+            venue_icon,
+            venue_name: venue_display_name(row.venue, lang),
+            symbol,
+            position_side: row.position_side,
+            side_text,
+            tier,
+            tier_badge_text,
+            price: format_order_price(row.price, price_dec),
+            notional: format_usd_notional_exact(row.notional),
+            quantity: qty_display,
+            contracts: contracts_text,
+            time: format_time_ms(row.timestamp, self.last_time_zone),
+        };
+        let pane_rect = ctx.ui.window.node_screen_rect(self.view.body_root());
+        let viewport = ctx.ui.window.viewport();
+        let origin = compute_card_origin(
+            pane_rect,
+            row_rect,
+            viewport,
+            LogicalSize::new(px(HOVER_CARD_WIDTH_PX), px(HOVER_CARD_HEIGHT_PX)),
+        );
+        self.hover_card
+            .show(ctx.ui.window, &ctx.ui.theme, payload, origin);
+    }
+
+    fn update_hover_card_labels(&mut self, ctx: &mut WidgetContext<'_>) {
+        let lang = &ctx.host.language;
+        self.hover_card.update_labels(
+            ctx.ui.window,
+            &ctx.ui.theme,
+            HoverCardLabels {
+                price: lang.text("common.price"),
+                notional: lang.text("widget.force_order.notional_usd"),
+                quantity: lang.text("widget.force_order.quantity"),
+                contracts: lang.text("widget.force_order.contracts_label"),
+                time: lang.text("common.time"),
+            },
+        );
+    }
+
+    fn row_at(&self, lane: StreamLane, index: usize) -> Option<RawOrder> {
+        match lane {
+            StreamLane::Primary => self
+                .engine
+                .rows_for_filter(self.config.display_mode.side_filter())
+                .get(index)
+                .copied(),
+            StreamLane::SplitShort => self.engine.short_rows().get(index).copied(),
+            StreamLane::SplitLong => self.engine.long_rows().get(index).copied(),
+        }
+    }
+
+    fn maybe_play_batch_audio(&mut self) {
+        if !self.config.audio_enabled || self.audio_candidates_scratch.is_empty() {
+            return;
+        }
+        let min_usd = self.config.audio_min_notional.threshold_f64();
+        let mut best: Option<AudioCandidate> = None;
+        for &cand in &self.audio_candidates_scratch {
+            if cand.notional_f64 < min_usd {
+                continue;
+            }
+            let replace = match best {
+                None => true,
+                Some(prev) => {
+                    cand.tier > prev.tier
+                        || (cand.tier == prev.tier && cand.notional_f64 > prev.notional_f64)
+                }
+            };
+            if replace {
+                best = Some(cand);
+            }
+        }
+        let Some(chosen) = best else {
+            return;
+        };
+        let tone = AlertToneKind::from_order(chosen.position_side, chosen.tier);
+        let now = Instant::now();
+        if self.sound_throttle.allows(now, tone) {
+            if let Some(handle) = &self.sound_handle {
+                handle.play(tone);
+            } else {
+                self.default_sound.play(tone);
+            }
+        }
+    }
+
+    fn drain_stream_batch(&mut self, frame_s: f64) -> (bool, bool, bool) {
+        let Some(service) = self.service.as_mut() else {
+            return (false, false, false);
+        };
+        service.drain_events(&mut self.events_scratch);
+        if self.events_scratch.is_empty() {
+            return (false, false, false);
+        }
+
+        let mut status_dirty = false;
+        self.batch_orders_scratch.clear();
+        for event in self.events_scratch.drain(..) {
             match event {
                 ForceOrderStreamEvent::RouteConnected { route, generation } => {
                     if let Some(tracked) = self.routes.get_mut(&route)
                         && tracked.generation == generation
                     {
                         tracked.status = RouteStatus::Connected;
-                        self.ui_dirty = true;
+                        status_dirty = true;
                     }
                 }
                 ForceOrderStreamEvent::Order {
                     route,
                     generation,
-                    entry,
+                    order,
                 } => {
                     if let Some(tracked) = self.routes.get_mut(&route)
                         && tracked.generation == generation
                     {
-                        tracked.status = RouteStatus::Connected;
-                        match self.store.insert(*entry) {
-                            ForceOrderInsertOutcome::InsertedTop(side) => {
-                                flash_top = Some(side);
-                                self.ui_dirty = true;
-                            }
-                            ForceOrderInsertOutcome::Inserted => {
-                                self.ui_dirty = true;
-                            }
-                            ForceOrderInsertOutcome::DroppedOlder => {}
+                        if !matches!(tracked.status, RouteStatus::Connected) {
+                            tracked.status = RouteStatus::Connected;
+                            status_dirty = true;
                         }
+                        self.batch_orders_scratch.push(order);
                     }
                 }
                 ForceOrderStreamEvent::RouteFailed {
@@ -298,12 +793,52 @@ impl ForceOrderWidget {
                         && tracked.generation == generation
                     {
                         tracked.status = RouteStatus::Failed(error);
-                        self.ui_dirty = true;
+                        status_dirty = true;
                     }
                 }
             }
         }
-        flash_top
+
+        if self.batch_orders_scratch.is_empty() {
+            return (status_dirty, false, false);
+        }
+
+        let outcome = self.engine.ingest_live_batch(
+            &self.batch_orders_scratch,
+            frame_s,
+            &mut self.flash_candidates_scratch,
+            &mut self.audio_candidates_scratch,
+        );
+        self.maybe_play_batch_audio();
+
+        if outcome.changed {
+            let p_cap = self.last_primary_cap.max(1);
+            let s_cap = self.last_split_short_cap.max(1);
+            let l_cap = self.last_split_long_cap.max(1);
+            let primary_delta = match self.config.display_mode.side_filter() {
+                None => outcome.unified,
+                Some(PositionSide::Short) => outcome.shorts,
+                Some(PositionSide::Long) => outcome.longs,
+            };
+            self.primary_scroll.reconcile_after_batch(
+                self.engine
+                    .rows_for_filter(self.config.display_mode.side_filter()),
+                p_cap,
+                primary_delta,
+            );
+            self.split_short_scroll
+                .reconcile_after_batch(self.engine.short_rows(), s_cap, outcome.shorts);
+            self.split_long_scroll
+                .reconcile_after_batch(self.engine.long_rows(), l_cap, outcome.longs);
+        }
+
+        (status_dirty, outcome.changed, outcome.stats_changed)
+    }
+
+    fn reset_all_scrolls(&mut self) {
+        self.primary_scroll.reset();
+        self.split_short_scroll.reset();
+        self.split_long_scroll.reset();
     }
 }
 
@@ -320,16 +855,38 @@ impl Widget for ForceOrderWidget {
     )
     .with_description("widget.descriptions.force_order")
     .with_instrument_role(InstrumentRole::None)
-    .with_min_size(320.0, 180.0);
+    .with_min_size(320.0, 220.0);
 
     fn mount(init: WidgetInit<Self::Config, Self::Warm>, ctx: &mut WidgetContext<'_>) -> Self {
-        let (store, scroll_y, selected_row_id) = match init.warm {
-            Some(warm) => (warm.store, warm.scroll_y, warm.selected_row_id),
-            None => (ForceOrderStore::default(), 0.0, None),
-        };
+        let mut config = init.config;
+        config.normalize();
+
+        let (mut engine, primary_scroll, split_short_scroll, split_long_scroll, selected_row_id) =
+            match init.warm {
+                Some(warm) => (
+                    warm.engine,
+                    warm.primary_scroll,
+                    warm.split_short_scroll,
+                    warm.split_long_scroll,
+                    warm.selected_row_id,
+                ),
+                None => (
+                    ForceOrderEngine::from_config(&config),
+                    StreamScrollState::default(),
+                    StreamScrollState::default(),
+                    StreamScrollState::default(),
+                    None,
+                ),
+            };
+        let _ = engine.apply_filters(
+            &config.excluded_venues,
+            config.coin_filter.as_str(),
+            config.min_notional,
+        );
 
         let catalog = ctx.host.service::<dyn CatalogReader>();
         let market = ctx.host.service::<dyn MarketDataSource>();
+        let sound_handle = ctx.host.service::<ForceOrderSoundPlayerHandle>();
         let service = market.as_ref().map(|source| {
             ForceOrderStreamService::new(
                 Arc::clone(source),
@@ -338,38 +895,75 @@ impl Widget for ForceOrderWidget {
             )
         });
 
+        let view = ForceOrderView::mount(
+            init.body_slot,
+            init.toolbar_slot,
+            &mut ctx.ui,
+            &ctx.host.language,
+            &config,
+        );
+        let hover_card = ForceOrderHoverCard::mount(&mut ctx.ui);
+
         let mut widget = Self {
             body_slot: init.body_slot,
+            toolbar_slot: init.toolbar_slot,
+            config,
+            view,
+            hover_card,
+            engine,
+            flash: ForceOrderFlashTracker::new(),
             catalog,
             market,
             service,
+            sound_handle,
+            default_sound: DefaultForceOrderSoundPlayer::new(),
+            sound_throttle: CascadeSoundThrottle::new(),
             routes: AHashMap::with_capacity(4),
             has_loaded_routes: false,
             has_catalog_entries: false,
             has_perpetual_listings: false,
-            store,
-            scroll_y,
-            viewport_height: DEFAULT_VIEWPORT_HEIGHT_PX,
+            primary_scroll,
+            split_short_scroll,
+            split_long_scroll,
+            last_primary_cap: 0,
+            last_split_short_cap: 0,
+            last_split_long_cap: 0,
             selected_row_id,
-            hovered_row_id: None,
-            mounted_rows: Vec::new(),
-            actions: Rc::new(RefCell::new(Vec::new())),
+            pointer_hover: None,
+            active_hover: None,
             last_host_catalog_gen: ctx.host.catalog.generation(),
             last_catalog_gen: None,
             last_time_zone: ctx.host.current_time_zone(ctx.reactive),
-            ui_dirty: true,
+            last_stats_tick_sec: None,
+            last_status: None,
+            events_scratch: Vec::with_capacity(128),
+            batch_orders_scratch: Vec::with_capacity(128),
+            actions_scratch: Vec::with_capacity(16),
+            flash_candidates_scratch: Vec::with_capacity(64),
+            audio_candidates_scratch: Vec::with_capacity(64),
         };
 
         widget.reconcile_catalog(ctx);
-        widget.flush_render(ctx, None);
+        widget.view.sync_filter_bar(
+            ctx.ui.window,
+            &ctx.ui.theme,
+            &ctx.host.language,
+            &widget.config,
+            widget.engine.available_venues(),
+            true,
+        );
+        widget.render_body(ctx, false, true, true);
         widget
     }
 
     fn poll_async(&mut self, ctx: &mut WidgetContext<'_>) {
-        if self.catalog.is_none() || self.market.is_none() {
-            self.ensure_service(ctx);
-            if self.catalog.is_some() && self.market.is_some() {
+        let mut catalog_dirty = false;
+        if self.catalog.is_none() || self.market.is_none() || self.sound_handle.is_none() {
+            let had_core = self.catalog.is_some() && self.market.is_some();
+            self.ensure_services(ctx);
+            if !had_core && self.catalog.is_some() && self.market.is_some() {
                 self.reconcile_catalog(ctx);
+                catalog_dirty = true;
             }
         }
 
@@ -377,89 +971,533 @@ impl Widget for ForceOrderWidget {
         let catalog_gen = self.catalog.as_ref().map(|c| c.snapshot().generation());
         if host_gen != self.last_host_catalog_gen || catalog_gen != self.last_catalog_gen {
             self.reconcile_catalog(ctx);
+            catalog_dirty = true;
         }
+
+        let mut filter_bar_dirty = catalog_dirty;
+        let mut body_dirty = catalog_dirty;
+        let mut allow_flash = false;
+        let mut snap_summary = catalog_dirty;
+        let mut force_styles = false;
+        let mut summary_only_dirty = false;
+        let mut hover_dirty = false;
+        let mut selected_dirty = false;
 
         let current_tz = ctx.host.current_time_zone(ctx.reactive);
         if current_tz != self.last_time_zone {
             self.last_time_zone = current_tz;
-            if !self.store.is_empty() {
-                self.ui_dirty = true;
+            if !self.engine.is_raw_empty() {
+                body_dirty = true;
+                hover_dirty = true;
             }
         }
 
-        let measured_viewport = self.measured_viewport_height(ctx);
-        if (measured_viewport - self.viewport_height).abs() > 1.0 && !self.mounted_rows.is_empty() {
-            self.viewport_height = measured_viewport;
-            self.ui_dirty = true;
+        let frame_s = ctx.ui.window.clock_s();
+        self.flash_candidates_scratch.clear();
+        self.audio_candidates_scratch.clear();
+        let (stream_status_dirty, stream_rows_changed, stream_stats_changed) =
+            self.drain_stream_batch(frame_s);
+        if stream_status_dirty {
+            let _ = self.sync_surface_status(ctx);
+            body_dirty = true;
+        }
+        if stream_rows_changed {
+            body_dirty = true;
+            allow_flash = true;
+            hover_dirty = self.pointer_hover.is_some();
+        } else if stream_stats_changed {
+            summary_only_dirty = true;
         }
 
-        let flash_top_side = self.drain_stream_events();
-
-        let mut scroll_delta = 0.0_f32;
-        let mut visual_dirty = false;
-        loop {
-            let pending = std::mem::take(&mut *self.actions.borrow_mut());
-            if pending.is_empty() {
-                break;
-            }
-            for action in pending {
-                match action {
-                    UiAction::ScrollDelta(delta) => {
-                        scroll_delta += delta;
-                    }
-                    UiAction::HoverRow(id) => {
-                        if self.hovered_row_id != Some(id) {
-                            self.hovered_row_id = Some(id);
-                            visual_dirty = true;
-                        }
-                    }
-                    UiAction::LeaveRow(id) => {
-                        if self.hovered_row_id == Some(id) {
-                            self.hovered_row_id = None;
-                            visual_dirty = true;
-                        }
-                    }
-                    UiAction::ToggleSelectRow(id) => {
-                        self.selected_row_id = if self.selected_row_id == Some(id) {
-                            None
-                        } else {
-                            Some(id)
-                        };
-                        visual_dirty = true;
-                    }
+        if self.config.stats_window != StatsTimeWindow::All
+            && self.engine.stats_rolling_len() > 0
+            && let Some(now_ms) = self.engine.effective_now_ms(frame_s)
+        {
+            let sec = now_ms.div_euclid(1_000);
+            if self.last_stats_tick_sec != Some(sec) {
+                self.last_stats_tick_sec = Some(sec);
+                if self
+                    .engine
+                    .advance_stats_clock(now_ms, self.config.stats_window)
+                {
+                    summary_only_dirty = true;
                 }
             }
         }
 
-        if scroll_delta.abs() > 1e-3 && !self.store.is_empty() {
-            let prev_scroll = self.scroll_y;
-            let row_h = ctx.ui.theme.density.row_height;
-            let viewport_h = self.measured_viewport_height(ctx);
-            self.viewport_height = viewport_h;
-            let mut model = DataGridModel::uniform(self.store.len(), row_h, px(viewport_h));
-            model.scroll_to(px(self.scroll_y + scroll_delta));
-            self.scroll_y = model.scroll_y.value();
-            if (self.scroll_y - prev_scroll).abs() > 1e-3 {
-                self.ui_dirty = true;
+        self.actions_scratch.clear();
+        self.view.drain_actions(&mut self.actions_scratch);
+        let actions = std::mem::take(&mut self.actions_scratch);
+        let row_h = effective_row_height(ctx.ui.window, &ctx.ui.theme);
+
+        for action in actions {
+            match action {
+                ViewAction::SelectDisplayMode(mode) => {
+                    if self.config.display_mode != mode {
+                        self.config.display_mode = mode;
+                        ctx.mark_config_dirty();
+                        self.reset_all_scrolls();
+                        self.flash.clear_gates();
+                        self.pointer_hover = None;
+                        self.active_hover = None;
+                        body_dirty = true;
+                        force_styles = true;
+                        hover_dirty = true;
+                    }
+                    self.view
+                        .set_display_mode(ctx.ui.window, &ctx.ui.theme, self.config.display_mode);
+                }
+                ViewAction::ToggleAudioMenu => {
+                    if self.view.is_audio_popup_open() {
+                        self.view.close_popup(ctx.ui.window);
+                    } else {
+                        self.view.open_audio_popup(
+                            &mut ctx.ui,
+                            &ctx.host.language,
+                            self.config.audio_enabled,
+                            self.config.audio_min_notional,
+                        );
+                        hover_dirty = true;
+                    }
+                }
+                ViewAction::ToggleAudioEnabled => {
+                    self.config.audio_enabled = !self.config.audio_enabled;
+                    self.sound_throttle.reset();
+                    ctx.mark_config_dirty();
+                    self.view.sync_audio_button(
+                        ctx.ui.window,
+                        &ctx.ui.theme,
+                        self.config.audio_enabled,
+                    );
+                    self.view.sync_open_audio_popup(
+                        ctx.ui.window,
+                        &ctx.ui.theme,
+                        &ctx.host.language,
+                        self.config.audio_enabled,
+                        self.config.audio_min_notional,
+                    );
+                }
+                ViewAction::SelectAudioThreshold(threshold) => {
+                    if self.config.audio_min_notional != threshold {
+                        self.config.audio_min_notional = threshold;
+                        ctx.mark_config_dirty();
+                    }
+                    self.view.sync_open_audio_popup(
+                        ctx.ui.window,
+                        &ctx.ui.theme,
+                        &ctx.host.language,
+                        self.config.audio_enabled,
+                        self.config.audio_min_notional,
+                    );
+                }
+                ViewAction::SetCoinFilter(query) => {
+                    if self.config.coin_filter != query {
+                        self.config.coin_filter = query;
+                        self.config.normalize();
+                        ctx.mark_config_dirty();
+                        let _ = self.engine.apply_filters(
+                            &self.config.excluded_venues,
+                            self.config.coin_filter.as_str(),
+                            self.config.min_notional,
+                        );
+                        self.reset_all_scrolls();
+                        self.flash.clear_gates();
+                        filter_bar_dirty = true;
+                        body_dirty = true;
+                        hover_dirty = true;
+                    }
+                }
+                ViewAction::ClearCoinFilter => {
+                    if !self.config.coin_filter.is_empty() {
+                        self.config.coin_filter = SmolStr::new_static("");
+                        ctx.mark_config_dirty();
+                        self.view.set_search_editor_text(ctx.ui.window, "");
+                        let _ = self.engine.apply_filters(
+                            &self.config.excluded_venues,
+                            "",
+                            self.config.min_notional,
+                        );
+                        self.reset_all_scrolls();
+                        self.flash.clear_gates();
+                        filter_bar_dirty = true;
+                        body_dirty = true;
+                        hover_dirty = true;
+                    }
+                }
+                ViewAction::ToggleVenueMenu => {
+                    if self.view.is_venue_popup_open() {
+                        self.view.close_popup(ctx.ui.window);
+                    } else {
+                        let available = self.engine.available_venues().to_vec();
+                        self.view.open_venue_popup(
+                            &mut ctx.ui,
+                            &ctx.host.language,
+                            &available,
+                            &self.config.excluded_venues,
+                        );
+                        hover_dirty = true;
+                    }
+                }
+                ViewAction::ToggleVenueExclusion(venue) => {
+                    if let Some(pos) = self.config.excluded_venues.iter().position(|&v| v == venue)
+                    {
+                        self.config.excluded_venues.remove(pos);
+                    } else {
+                        self.config.excluded_venues.push(venue);
+                    }
+                    self.config.normalize();
+                    ctx.mark_config_dirty();
+                    let _ = self.engine.apply_filters(
+                        &self.config.excluded_venues,
+                        self.config.coin_filter.as_str(),
+                        self.config.min_notional,
+                    );
+                    self.reset_all_scrolls();
+                    self.flash.clear_gates();
+                    self.view.sync_open_venue_popup(
+                        ctx.ui.window,
+                        &ctx.ui.theme,
+                        &self.config.excluded_venues,
+                    );
+                    filter_bar_dirty = true;
+                    body_dirty = true;
+                    hover_dirty = true;
+                }
+                ViewAction::ResetVenueFilter => {
+                    if !self.config.excluded_venues.is_empty() {
+                        self.config.excluded_venues.clear();
+                        ctx.mark_config_dirty();
+                        let _ = self.engine.apply_filters(
+                            &self.config.excluded_venues,
+                            self.config.coin_filter.as_str(),
+                            self.config.min_notional,
+                        );
+                        self.reset_all_scrolls();
+                        self.flash.clear_gates();
+                        self.view.sync_open_venue_popup(
+                            ctx.ui.window,
+                            &ctx.ui.theme,
+                            &self.config.excluded_venues,
+                        );
+                        filter_bar_dirty = true;
+                        body_dirty = true;
+                        hover_dirty = true;
+                    }
+                }
+                ViewAction::ToggleNotionalMenu => {
+                    if self.view.is_notional_popup_open() {
+                        self.view.close_popup(ctx.ui.window);
+                    } else {
+                        self.view.open_notional_popup(
+                            &mut ctx.ui,
+                            &ctx.host.language,
+                            self.config.min_notional,
+                        );
+                        hover_dirty = true;
+                    }
+                }
+                ViewAction::SelectMinNotional(filter) => {
+                    self.view.close_popup(ctx.ui.window);
+                    if self.config.min_notional != filter {
+                        self.config.min_notional = filter;
+                        ctx.mark_config_dirty();
+                        let _ = self.engine.apply_filters(
+                            &self.config.excluded_venues,
+                            self.config.coin_filter.as_str(),
+                            self.config.min_notional,
+                        );
+                        self.reset_all_scrolls();
+                        self.flash.clear_gates();
+                        filter_bar_dirty = true;
+                        body_dirty = true;
+                        hover_dirty = true;
+                    }
+                }
+                ViewAction::ToggleWindowMenu => {
+                    if self.view.is_window_popup_open() {
+                        self.view.close_popup(ctx.ui.window);
+                    } else {
+                        self.view.open_window_popup(
+                            &mut ctx.ui,
+                            &ctx.host.language,
+                            self.config.stats_window,
+                        );
+                        hover_dirty = true;
+                    }
+                }
+                ViewAction::SelectStatsWindow(window_sel) => {
+                    self.view.close_popup(ctx.ui.window);
+                    if self.config.stats_window != window_sel {
+                        self.config.stats_window = window_sel;
+                        ctx.mark_config_dirty();
+                        if let Some(now_ms) = self.engine.effective_now_ms(frame_s) {
+                            let _ = self.engine.advance_stats_clock(now_ms, window_sel);
+                        }
+                        filter_bar_dirty = true;
+                        summary_only_dirty = true;
+                    }
+                }
+                ViewAction::Scroll(lane, delta_y) => {
+                    let delta_rows = scroll_delta_to_rows(delta_y, row_h);
+                    if delta_rows != 0 {
+                        let cap = self.lane_capacity(ctx, lane);
+                        let moved = match lane {
+                            StreamLane::Primary => {
+                                let rows = self
+                                    .engine
+                                    .rows_for_filter(self.config.display_mode.side_filter());
+                                self.primary_scroll.scroll_by(rows, cap, delta_rows)
+                            }
+                            StreamLane::SplitShort => self.split_short_scroll.scroll_by(
+                                self.engine.short_rows(),
+                                cap,
+                                delta_rows,
+                            ),
+                            StreamLane::SplitLong => self.split_long_scroll.scroll_by(
+                                self.engine.long_rows(),
+                                cap,
+                                delta_rows,
+                            ),
+                        };
+                        if moved {
+                            body_dirty = true;
+                            hover_dirty = true;
+                        }
+                    }
+                }
+                ViewAction::JumpToLatest(lane) => {
+                    let scroll = match lane {
+                        StreamLane::Primary => &mut self.primary_scroll,
+                        StreamLane::SplitShort => &mut self.split_short_scroll,
+                        StreamLane::SplitLong => &mut self.split_long_scroll,
+                    };
+                    if scroll.is_paused() || scroll.missed_live_count > 0 {
+                        scroll.reset();
+                        body_dirty = true;
+                        hover_dirty = true;
+                    }
+                }
+                ViewAction::HoverMove(lane, pos) => {
+                    self.pointer_hover = Some((lane, pos));
+                    hover_dirty = true;
+                }
+                ViewAction::HoverLeave(lane) => {
+                    if self.pointer_hover.is_some_and(|(l, _)| l == lane) {
+                        self.pointer_hover = None;
+                        hover_dirty = true;
+                    }
+                }
+                ViewAction::ClickRow(lane, pos) => {
+                    let (rows, scroll_offset) = match lane {
+                        StreamLane::Primary => (
+                            self.engine
+                                .rows_for_filter(self.config.display_mode.side_filter()),
+                            self.primary_scroll.offset,
+                        ),
+                        StreamLane::SplitShort => {
+                            (self.engine.short_rows(), self.split_short_scroll.offset)
+                        }
+                        StreamLane::SplitLong => {
+                            (self.engine.long_rows(), self.split_long_scroll.offset)
+                        }
+                    };
+                    if let Some((target, _)) = self.view.hit_test_row(
+                        ctx.ui.window,
+                        &ctx.ui.theme,
+                        lane,
+                        pos,
+                        scroll_offset,
+                        rows,
+                    ) {
+                        self.selected_row_id = if self.selected_row_id == Some(target.order_id) {
+                            None
+                        } else {
+                            Some(target.order_id)
+                        };
+                        selected_dirty = true;
+                    }
+                }
+                ViewAction::OpenRowContextMenu(lane, pos) => {
+                    let (rows, scroll_offset) = match lane {
+                        StreamLane::Primary => (
+                            self.engine
+                                .rows_for_filter(self.config.display_mode.side_filter()),
+                            self.primary_scroll.offset,
+                        ),
+                        StreamLane::SplitShort => {
+                            (self.engine.short_rows(), self.split_short_scroll.offset)
+                        }
+                        StreamLane::SplitLong => {
+                            (self.engine.long_rows(), self.split_long_scroll.offset)
+                        }
+                    };
+                    if let Some((target, _)) = self.view.hit_test_row(
+                        ctx.ui.window,
+                        &ctx.ui.theme,
+                        lane,
+                        pos,
+                        scroll_offset,
+                        rows,
+                    ) && let Some(row) = self.row_at(lane, target.index)
+                    {
+                        self.selected_row_id = Some(row.id);
+                        selected_dirty = true;
+                        let (base_coin, unified_symbol) = match self.engine.listing(row.listing_id)
+                        {
+                            Some(l) => (l.base.clone(), l.unified_symbol.clone()),
+                            None => (SmolStr::new_static(""), SmolStr::new_static("")),
+                        };
+                        self.view.open_row_context_menu(
+                            &mut ctx.ui,
+                            &ctx.host.language,
+                            RowContextMenuParams {
+                                position: pos,
+                                base_coin,
+                                venue: row.venue,
+                                unified_symbol,
+                                has_active_filters: self.config.has_active_filters(),
+                            },
+                        );
+                        hover_dirty = true;
+                    }
+                }
+                ViewAction::ContextFilterCoin(coin) => {
+                    self.view.close_popup(ctx.ui.window);
+                    if !coin.is_empty() && self.config.coin_filter != coin {
+                        self.config.coin_filter = coin.clone();
+                        self.config.normalize();
+                        ctx.mark_config_dirty();
+                        self.view.set_search_editor_text(ctx.ui.window, coin.as_str());
+                        let _ = self.engine.apply_filters(
+                            &self.config.excluded_venues,
+                            self.config.coin_filter.as_str(),
+                            self.config.min_notional,
+                        );
+                        self.reset_all_scrolls();
+                        self.flash.clear_gates();
+                        filter_bar_dirty = true;
+                        body_dirty = true;
+                        hover_dirty = true;
+                    }
+                }
+                ViewAction::ContextFilterVenue(venue) => {
+                    self.view.close_popup(ctx.ui.window);
+                    let excluded: Vec<VenueId> = self
+                        .engine
+                        .available_venues()
+                        .iter()
+                        .copied()
+                        .filter(|&v| v != venue)
+                        .collect();
+                    if self.config.excluded_venues != excluded {
+                        self.config.excluded_venues = excluded;
+                        self.config.normalize();
+                        ctx.mark_config_dirty();
+                        let _ = self.engine.apply_filters(
+                            &self.config.excluded_venues,
+                            self.config.coin_filter.as_str(),
+                            self.config.min_notional,
+                        );
+                        self.reset_all_scrolls();
+                        self.flash.clear_gates();
+                        filter_bar_dirty = true;
+                        body_dirty = true;
+                        hover_dirty = true;
+                    }
+                }
+                ViewAction::ContextCopySymbol(symbol) => {
+                    self.view.close_popup(ctx.ui.window);
+                    if !symbol.is_empty() {
+                        ctx.host.set_clipboard(symbol.as_str());
+                    }
+                }
+                ViewAction::ContextClearFilters => {
+                    self.view.close_popup(ctx.ui.window);
+                    if self.config.has_active_filters() {
+                        self.config.excluded_venues.clear();
+                        self.config.coin_filter = SmolStr::new_static("");
+                        self.config.min_notional = MinNotionalFilter::All;
+                        ctx.mark_config_dirty();
+                        self.view.set_search_editor_text(ctx.ui.window, "");
+                        let _ = self.engine.apply_filters(&[], "", MinNotionalFilter::All);
+                        self.reset_all_scrolls();
+                        self.flash.clear_gates();
+                        filter_bar_dirty = true;
+                        body_dirty = true;
+                        hover_dirty = true;
+                    }
+                }
+                ViewAction::EscapePressed => {
+                    if self.view.active_popup_root().is_some() {
+                        self.view.close_popup(ctx.ui.window);
+                        hover_dirty = true;
+                    } else if self.selected_row_id.is_some() {
+                        self.selected_row_id = None;
+                        selected_dirty = true;
+                    }
+                }
+                ViewAction::PopupDismissed => {
+                    self.view.handle_popup_dismissed(ctx.ui.window);
+                    hover_dirty = true;
+                }
             }
         }
 
-        if self.ui_dirty {
-            self.flush_render(ctx, flash_top_side);
-        } else if visual_dirty && !self.mounted_rows.is_empty() {
-            apply_row_visual_states(
-                &mut ctx.ui,
-                &self.mounted_rows,
-                self.selected_row_id,
-                self.hovered_row_id,
+        if self.view.sync_responsive_layout(ctx.ui.window) {
+            body_dirty = true;
+            force_styles = true;
+            snap_summary = true;
+        }
+        if self.view.geometry_changed(ctx.ui.window, &ctx.ui.theme) {
+            body_dirty = true;
+            snap_summary = true;
+        }
+
+        if filter_bar_dirty {
+            self.view.sync_filter_bar(
+                ctx.ui.window,
+                &ctx.ui.theme,
+                &ctx.host.language,
+                &self.config,
+                self.engine.available_venues(),
+                false,
             );
+        }
+
+        if body_dirty {
+            self.render_body(ctx, allow_flash, snap_summary, force_styles);
+        } else {
+            if summary_only_dirty {
+                let summary = self.engine.window_summary(self.config.stats_window);
+                let reduce_motion =
+                    ctx.ui.theme.config.reduce_motion || ctx.ui.window.reduce_motion();
+                self.view.sync_summary_bar(
+                    ctx.ui.window,
+                    &ctx.ui.theme,
+                    &ctx.host.language,
+                    summary,
+                    reduce_motion,
+                    false,
+                );
+            }
+            if selected_dirty {
+                self.view.sync_selected_overlays(
+                    ctx.ui.window,
+                    &ctx.ui.theme,
+                    self.selected_row_id,
+                );
+            }
+        }
+
+        if hover_dirty || body_dirty {
+            self.sync_hover(ctx);
         }
     }
 
     fn retry(&mut self, ctx: &mut WidgetContext<'_>) {
         self.reconcile_catalog(ctx);
         let Some(catalog) = self.catalog.clone() else {
-            self.flush_render(ctx, None);
+            self.render_body(ctx, false, true, false);
             return;
         };
         let snapshot = catalog.snapshot();
@@ -472,41 +1510,54 @@ impl Widget for ForceOrderWidget {
             .collect();
 
         for route in failed_routes {
-            let listings = collect_perpetual_listings(&snapshot, &route);
-            if listings.is_empty() {
+            let keys = collect_perpetual_listing_keys(&snapshot, &route);
+            if keys.is_empty() {
                 continue;
             }
             if let Some(tracked) = self.routes.get_mut(&route) {
-                let mut keys: Vec<ListingKey> = listings.keys().cloned().collect();
-                keys.sort();
+                let shared = Arc::new(keys.clone());
                 tracked.listing_keys = keys;
                 tracked.generation = tracked.generation.wrapping_add(1).max(1);
                 tracked.status = RouteStatus::Connecting;
                 if let Some(service) = &self.service {
-                    service.start_route(route, tracked.generation, Arc::new(listings));
+                    service.start_route(route, tracked.generation, shared);
                 }
             }
         }
 
-        self.flush_render(ctx, None);
+        self.render_body(ctx, false, true, false);
     }
 
     fn on_theme_or_locale(&mut self, ctx: &mut WidgetContext<'_>) {
         self.last_time_zone = ctx.host.current_time_zone(ctx.reactive);
-        self.flush_render(ctx, None);
+        let available = self.engine.available_venues().to_vec();
+        self.view.apply_theme_and_locale(
+            &mut ctx.ui,
+            &ctx.host.language,
+            &self.config,
+            &available,
+        );
+        let theme = ctx.ui.theme.clone();
+        self.hover_card.apply_theme(ctx.ui.window, &theme);
+        self.update_hover_card_labels(ctx);
+        self.last_status = None;
+        self.render_body(ctx, false, true, true);
+        self.sync_hover(ctx);
     }
 
     fn config(&self) -> Self::Config {
-        ForceOrderConfig
+        self.config.clone()
     }
 
     fn dehydrate(&mut self) -> Option<Self::Warm> {
-        if self.store.is_empty() {
+        if self.engine.is_raw_empty() && self.engine.stats_rolling_len() == 0 {
             return None;
         }
         Some(ForceOrderWarm {
-            store: self.store.clone(),
-            scroll_y: self.scroll_y,
+            engine: self.engine.clone(),
+            primary_scroll: self.primary_scroll,
+            split_short_scroll: self.split_short_scroll,
+            split_long_scroll: self.split_long_scroll,
             selected_row_id: self.selected_row_id,
         })
     }
@@ -515,7 +1566,23 @@ impl Widget for ForceOrderWidget {
         if let Some(service) = self.service.as_mut() {
             service.shutdown();
         }
-        self.mounted_rows.clear();
-        clear_children_and_layout_cache(&mut ctx.ui, self.body_slot);
+        self.view.unmount(ctx.ui.window);
+        self.hover_card.unmount(ctx.ui.window);
+        ctx.ui.clear_children(self.toolbar_slot);
+        ctx.ui.clear_children(self.body_slot);
+    }
+}
+
+fn scroll_delta_to_rows(delta_y: f32, row_h: f32) -> isize {
+    if !delta_y.is_finite() || delta_y.abs() < 1e-3 {
+        return 0;
+    }
+    let step = (delta_y / row_h.max(1.0)).round() as isize;
+    if step != 0 {
+        step
+    } else if delta_y > 0.0 {
+        1
+    } else {
+        -1
     }
 }

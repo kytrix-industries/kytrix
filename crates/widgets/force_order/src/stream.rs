@@ -1,18 +1,93 @@
 use std::{collections::VecDeque, sync::Arc};
 
-use ahash::AHashMap;
-use data_core::{StreamCloseReason, StreamEvent, StreamState};
+use ahash::{AHashMap, AHashSet};
+use data_core::{LocalizedError as _, StreamCloseReason, StreamEvent, StreamState};
 use futures::future::select_all;
-use market_model::{ListingKey, MarketDataSource, MarketError, VenueRoute};
+use market_model::{ForceOrder, ListingKey, MarketDataSource, MarketError, VenueRoute};
+use smol_str::{SmolStr, format_smolstr};
+use thiserror::Error;
 use tokio::{runtime::Handle, sync::mpsc, task::JoinSet};
 use tokio_util::sync::CancellationToken;
 use ui::runtime::types::Dispatcher;
-use widget::async_bridge::{ChannelSender, WidgetChannel};
+use widget::{
+    async_bridge::{ChannelSender, WidgetChannel},
+    prelude::{FailureSpec, LanguageState, LocalizedText},
+};
 
-use crate::model::{ForceOrderEntry, ForceOrderError, ForceOrderListingMeta};
+use crate::format::{route_display_label, venue_display_name};
 
-const CHANNEL_CAPACITY: usize = 512;
-const PER_ROUTE_QUEUE_CAPACITY: usize = 64;
+const CHANNEL_CAPACITY: usize = 2_048;
+const PER_ROUTE_QUEUE_CAPACITY: usize = 128;
+
+#[derive(Clone, Debug, Error, PartialEq, Eq)]
+pub enum ForceOrderError {
+    #[error(transparent)]
+    Market(#[from] MarketError),
+    #[error("force order stream closed: {0:?}")]
+    StreamClosed(StreamCloseReason),
+}
+
+impl ForceOrderError {
+    pub const fn code(&self) -> &'static str {
+        match self {
+            Self::Market(MarketError::VenueNotLoaded(_)) => "market_not_loaded",
+            Self::Market(MarketError::CredentialsRequired(_)) => "credentials_required",
+            Self::Market(MarketError::UnsupportedCapability { .. }) => "unsupported_capability",
+            Self::Market(MarketError::ListingNotFound(_)) => "listing_not_found",
+            Self::Market(MarketError::NoOrderBook) => "no_order_book",
+            Self::Market(MarketError::RateLimited) => "rate_limited",
+            Self::Market(MarketError::Network { .. }) => "network",
+            Self::Market(MarketError::Timeout) => "timeout",
+            Self::Market(MarketError::Protocol { .. }) => "protocol",
+            Self::Market(MarketError::InvalidRequest { .. }) => "invalid_request",
+            Self::Market(MarketError::Cancelled) => "cancelled",
+            Self::Market(MarketError::ServiceClosed) => "service_closed",
+            Self::StreamClosed(_) => "disconnected",
+        }
+    }
+
+    pub fn localized_message(&self, lang: &LanguageState) -> SmolStr {
+        match self {
+            Self::Market(error) => localize_market_error(error, lang),
+            Self::StreamClosed(reason) => {
+                if let Some(text) = lang.translate().try_text(reason.i18n_key()) {
+                    text
+                } else {
+                    let cause = format_smolstr!("{reason:?}");
+                    lang.translate()
+                        .format("error.market.disconnected", &[("cause", &cause)])
+                }
+            }
+        }
+    }
+
+    pub fn to_failure_spec(&self, lang: &LanguageState) -> FailureSpec {
+        FailureSpec::new(
+            SmolStr::new_static(self.code()),
+            LocalizedText::literal(self.localized_message(lang)),
+        )
+    }
+}
+
+fn localize_market_error(error: &MarketError, lang: &LanguageState) -> SmolStr {
+    let key = error.i18n_key();
+    match error {
+        MarketError::VenueNotLoaded(_) => lang.text("instrument_selector.market_not_loaded"),
+        MarketError::CredentialsRequired(venue) => {
+            let market = venue_display_name(*venue, lang);
+            lang.translate().format(key, &[("market", &market)])
+        }
+        MarketError::UnsupportedCapability { route, capability } => {
+            let route_label = route_display_label(route, lang);
+            let cap_label = format_smolstr!("{capability:?}");
+            lang.translate()
+                .format(key, &[("capability", &cap_label), ("route", &route_label)])
+        }
+        MarketError::Network { reason, .. } => lang.translate().format(key, &[("cause", reason)]),
+        MarketError::Protocol { reason } => lang.translate().format(key, &[("operation", reason)]),
+        _ => lang.text(key),
+    }
+}
 
 #[derive(Clone, Debug)]
 pub enum ForceOrderStreamEvent {
@@ -23,7 +98,7 @@ pub enum ForceOrderStreamEvent {
     Order {
         route: VenueRoute,
         generation: u64,
-        entry: Box<ForceOrderEntry>,
+        order: ForceOrder,
     },
     RouteFailed {
         route: VenueRoute,
@@ -34,7 +109,7 @@ pub enum ForceOrderStreamEvent {
 
 enum RouteWorkerMessage {
     Connected,
-    Order(Box<ForceOrderEntry>),
+    Order(ForceOrder),
     Failed(ForceOrderError),
 }
 
@@ -42,7 +117,7 @@ enum StreamCommand {
     StartRoute {
         route: VenueRoute,
         generation: u64,
-        listings: Arc<AHashMap<ListingKey, ForceOrderListingMeta>>,
+        allowed_listings: Arc<AHashSet<ListingKey>>,
     },
     StopRoute {
         route: VenueRoute,
@@ -82,12 +157,12 @@ impl ForceOrderStreamService {
         &self,
         route: VenueRoute,
         generation: u64,
-        listings: Arc<AHashMap<ListingKey, ForceOrderListingMeta>>,
+        allowed_listings: Arc<AHashSet<ListingKey>>,
     ) {
         let _ = self.commands.send(StreamCommand::StartRoute {
             route,
             generation,
-            listings,
+            allowed_listings,
         });
     }
 
@@ -97,8 +172,9 @@ impl ForceOrderStreamService {
         });
     }
 
-    pub fn drain_events(&mut self) -> Vec<ForceOrderStreamEvent> {
-        self.channel.drain_events()
+    pub fn drain_events(&mut self, out: &mut Vec<ForceOrderStreamEvent>) {
+        out.clear();
+        out.extend(self.channel.drain_events());
     }
 
     pub fn shutdown(&mut self) {
@@ -135,7 +211,7 @@ async fn run_supervisor(
                     Some(StreamCommand::StartRoute {
                         route,
                         generation,
-                        listings,
+                        allowed_listings,
                     }) => {
                         stop_worker(&mut workers, &mut queues, &route);
                         let token = root_token.child_token();
@@ -148,7 +224,7 @@ async fn run_supervisor(
                         });
                         let worker_market = Arc::clone(&market);
                         join_set.spawn(async move {
-                            run_route_worker(worker_market, route, listings, tx, token).await;
+                            run_route_worker(worker_market, route, allowed_listings, tx, token).await;
                         });
                     }
                     Some(StreamCommand::StopRoute { route }) => {
@@ -169,10 +245,10 @@ async fn run_supervisor(
                     RouteWorkerMessage::Connected => {
                         ForceOrderStreamEvent::RouteConnected { route, generation }
                     }
-                    RouteWorkerMessage::Order(entry) => ForceOrderStreamEvent::Order {
+                    RouteWorkerMessage::Order(order) => ForceOrderStreamEvent::Order {
                         route,
                         generation,
-                        entry,
+                        order,
                     },
                     RouteWorkerMessage::Failed(error) => {
                         workers.remove(&route);
@@ -258,7 +334,7 @@ async fn recv_fair(
 async fn run_route_worker(
     market: Arc<dyn MarketDataSource>,
     route: VenueRoute,
-    listings: Arc<AHashMap<ListingKey, ForceOrderListingMeta>>,
+    allowed_listings: Arc<AHashSet<ListingKey>>,
     tx: mpsc::Sender<RouteWorkerMessage>,
     cancel: CancellationToken,
 ) {
@@ -291,17 +367,10 @@ async fn run_route_worker(
             next = stream.recv() => {
                 match next {
                     Some(StreamEvent::Item(order)) => {
-                        let Some(meta) = listings.get(&order.listing).cloned() else {
+                        if !allowed_listings.contains(&order.listing) {
                             continue;
-                        };
-                        if tx
-                            .send(RouteWorkerMessage::Order(Box::new(ForceOrderEntry {
-                                order,
-                                meta,
-                            })))
-                            .await
-                            .is_err()
-                        {
+                        }
+                        if tx.send(RouteWorkerMessage::Order(order)).await.is_err() {
                             return;
                         }
                     }

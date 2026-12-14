@@ -1,0 +1,932 @@
+use std::{
+    hint::black_box,
+    sync::{Arc, Mutex},
+    time::{Duration, Instant},
+};
+
+use ahash::AHashMap;
+use data_core::{
+    BoxFuture, DataStream, Decimal, StreamProducer, UnixMillis, data_stream_channel, parse_decimal,
+};
+use force_order::{
+    ForceOrderConfig, ForceOrderDisplayMode, ForceOrderEngine, ForceOrderWidget, MAX_RAW_ORDERS,
+    MinNotionalFilter, StatsTimeWindow, StreamLane,
+};
+use market_model::{
+    Adjustment, BINANCE_USD_M_PERP, Candle, CandleQuery, CapabilityId, CapabilitySet,
+    CatalogReader, CatalogSnapshot, ForceOrder, InstrumentKind, ListingInfo, ListingKey,
+    ListingStatus, LongShortRatioPoint, MarketDataSource, MarketError, MarketTrade, OKX_SWAP,
+    OpenInterestPoint, OrderBookSnapshot, OrderBookUpdate, PositionSide, PredictionEventDetail,
+    PredictionEventRef, PredictionEventsPage, PredictionEventsQuery, PredictionLegRef,
+    PredictionOrderBook, PredictionOrderBookUpdate, PredictionRange, PredictionSeries,
+    QuantityKind, ScopeDescriptor, StatsQuery, TakerVolumePoint, Ticker, TimeFrame, VenueId,
+    VenueRoute, test_support::FakeMarketHub,
+};
+use smol_str::{SmolStr, format_smolstr};
+use ui::{
+    event::{InputKind, Modifiers, PointerButton, ScrollDelta, ScrollPhase},
+    headless::HeadlessBackend,
+    math::{LogicalPoint, LogicalSize, px},
+};
+use widget::{prelude::*, test_support::WidgetTestHarness};
+
+struct Invariant {
+    name: &'static str,
+    actual: u64,
+    limit: u64,
+    passed: bool,
+}
+
+struct Metric {
+    name: &'static str,
+    median_us: f64,
+    max_us_redline: f64,
+}
+
+fn measure_median_us(warmup: usize, iters: usize, mut f: impl FnMut()) -> f64 {
+    let (w, n) = if cfg!(debug_assertions) {
+        (1, 3)
+    } else {
+        (warmup, iters)
+    };
+    for _ in 0..w {
+        f();
+    }
+    let mut samples: Vec<Duration> = Vec::with_capacity(n);
+    for _ in 0..n {
+        let t0 = Instant::now();
+        f();
+        samples.push(t0.elapsed());
+    }
+    samples.sort();
+    samples[samples.len() / 2].as_secs_f64() * 1_000_000.0
+}
+
+fn format_json(backend: &str, invariants: &[Invariant], metrics: &[Metric]) -> String {
+    let mut out = String::with_capacity(2048);
+    out.push_str("{\"os\":\"");
+    out.push_str(std::env::consts::OS);
+    out.push_str("\",\"arch\":\"");
+    out.push_str(std::env::consts::ARCH);
+    out.push_str("\",\"backend\":\"");
+    out.push_str(backend);
+    out.push_str("\",\"invariants\":[");
+    for (i, inv) in invariants.iter().enumerate() {
+        if i > 0 {
+            out.push(',');
+        }
+        out.push_str(&format!(
+            "{{\"name\":\"{}\",\"actual\":{},\"limit\":{},\"passed\":{}}}",
+            inv.name, inv.actual, inv.limit, inv.passed
+        ));
+    }
+    out.push_str("],\"metrics\":[");
+    for (i, m) in metrics.iter().enumerate() {
+        if i > 0 {
+            out.push(',');
+        }
+        out.push_str(&format!(
+            "{{\"name\":\"{}\",\"median_us\":{:.3},\"max_us_redline\":{:.3}}}",
+            m.name, m.median_us, m.max_us_redline
+        ));
+    }
+    out.push_str("]}");
+    out
+}
+
+fn dec(s: &str) -> Decimal {
+    parse_decimal(s).expect("decimal")
+}
+
+fn ts(ms: i64) -> UnixMillis {
+    UnixMillis::new(ms).expect("ts")
+}
+
+fn make_catalog_pair() -> (
+    VenueRoute,
+    VenueRoute,
+    Vec<ListingInfo>,
+    Vec<ListingKey>,
+    Vec<ListingKey>,
+) {
+    let caps = CapabilitySet::EMPTY.with(CapabilityId::ForceOrder);
+    let bin_route = VenueRoute::new_static(VenueId::Binance, BINANCE_USD_M_PERP);
+    let okx_route = VenueRoute::new_static(VenueId::Okx, OKX_SWAP);
+    let coins = [
+        "BTC", "ETH", "SOL", "DOGE", "XRP", "BNB", "ADA", "AVAX", "LINK", "SUI",
+    ];
+    let mut infos = Vec::with_capacity(coins.len() * 2);
+    let mut bin_keys = Vec::with_capacity(coins.len());
+    let mut okx_keys = Vec::with_capacity(coins.len());
+    for coin in coins {
+        let bin_sym = format_smolstr!("{coin}USDT");
+        let bin_key = ListingKey::new(bin_route.clone(), bin_sym.clone());
+        infos.push(ListingInfo {
+            key: bin_key.clone(),
+            kind: InstrumentKind::Perpetual,
+            status: ListingStatus::Trading,
+            base: SmolStr::new(coin),
+            quote: SmolStr::new_static("USDT"),
+            settle: Some(SmolStr::new_static("USDT")),
+            display_name: format_smolstr!("{coin}/USDT"),
+            native_symbol: bin_sym,
+            price_tick: dec("0.01"),
+            qty_step: dec("0.001"),
+            contract_size: None,
+            quantity_kind: QuantityKind::BaseUnits,
+            capabilities: caps,
+        });
+        bin_keys.push(bin_key);
+
+        let okx_sym = format_smolstr!("{coin}-USDT-SWAP");
+        let okx_key = ListingKey::new(okx_route.clone(), okx_sym.clone());
+        infos.push(ListingInfo {
+            key: okx_key.clone(),
+            kind: InstrumentKind::Perpetual,
+            status: ListingStatus::Trading,
+            base: SmolStr::new(coin),
+            quote: SmolStr::new_static("USDT"),
+            settle: Some(SmolStr::new_static("USDT")),
+            display_name: format_smolstr!("{coin}/USDT PERP"),
+            native_symbol: okx_sym,
+            price_tick: dec("0.01"),
+            qty_step: dec("1"),
+            contract_size: Some(dec("0.01")),
+            quantity_kind: QuantityKind::Contracts,
+            capabilities: caps,
+        });
+        okx_keys.push(okx_key);
+    }
+    (bin_route, okx_route, infos, bin_keys, okx_keys)
+}
+
+struct PerfForceOrderHub {
+    inner: FakeMarketHub,
+    bin_route: VenueRoute,
+    okx_route: VenueRoute,
+    bin_keys: Vec<ListingKey>,
+    okx_keys: Vec<ListingKey>,
+    producers: Mutex<AHashMap<VenueRoute, StreamProducer<ForceOrder>>>,
+}
+
+impl PerfForceOrderHub {
+    fn new() -> Self {
+        let inner = FakeMarketHub::new();
+        let (bin_route, okx_route, infos, bin_keys, okx_keys) = make_catalog_pair();
+        let caps = CapabilitySet::EMPTY.with(CapabilityId::ForceOrder);
+        inner.set_catalog(
+            vec![
+                ScopeDescriptor {
+                    route: bin_route.clone(),
+                    capabilities: caps,
+                    has_catalog: true,
+                },
+                ScopeDescriptor {
+                    route: okx_route.clone(),
+                    capabilities: caps,
+                    has_catalog: true,
+                },
+            ],
+            infos,
+        );
+        Self {
+            inner,
+            bin_route,
+            okx_route,
+            bin_keys,
+            okx_keys,
+            producers: Mutex::new(AHashMap::with_capacity(2)),
+        }
+    }
+
+    fn ready(&self) -> bool {
+        let g = self.producers.lock().unwrap();
+        g.contains_key(&self.bin_route) && g.contains_key(&self.okx_route)
+    }
+
+    fn push(&self, is_okx: bool, order: ForceOrder) {
+        let route = if is_okx {
+            &self.okx_route
+        } else {
+            &self.bin_route
+        };
+        if let Some(prod) = self.producers.lock().unwrap().get(route) {
+            let _ = prod.try_push(order);
+        }
+    }
+}
+
+impl CatalogReader for PerfForceOrderHub {
+    fn snapshot(&self) -> Arc<CatalogSnapshot> {
+        self.inner.snapshot()
+    }
+    fn subscribe_generation(&self) -> tokio::sync::watch::Receiver<u64> {
+        self.inner.subscribe_generation()
+    }
+    fn supported_timeframes(&self, route: &VenueRoute) -> Result<Vec<TimeFrame>, MarketError> {
+        self.inner.supported_timeframes(route)
+    }
+    fn supported_adjustments(&self, route: &VenueRoute) -> Result<Vec<Adjustment>, MarketError> {
+        self.inner.supported_adjustments(route)
+    }
+    fn order_book_depth(&self, route: &VenueRoute) -> Result<u16, MarketError> {
+        self.inner.order_book_depth(route)
+    }
+}
+
+impl MarketDataSource for PerfForceOrderHub {
+    fn candles(&self, q: CandleQuery) -> BoxFuture<'_, Result<Vec<Candle>, MarketError>> {
+        self.inner.candles(q)
+    }
+    fn subscribe_candles(
+        &self,
+        l: ListingKey,
+        tf: TimeFrame,
+        adj: Adjustment,
+    ) -> BoxFuture<'_, Result<DataStream<Candle>, MarketError>> {
+        self.inner.subscribe_candles(l, tf, adj)
+    }
+    fn order_book(
+        &self,
+        l: ListingKey,
+        d: u16,
+    ) -> BoxFuture<'_, Result<OrderBookSnapshot, MarketError>> {
+        self.inner.order_book(l, d)
+    }
+    fn subscribe_order_book(
+        &self,
+        l: ListingKey,
+        d: u16,
+    ) -> BoxFuture<'_, Result<DataStream<OrderBookUpdate>, MarketError>> {
+        self.inner.subscribe_order_book(l, d)
+    }
+    fn trades(
+        &self,
+        l: ListingKey,
+        lim: usize,
+    ) -> BoxFuture<'_, Result<Vec<MarketTrade>, MarketError>> {
+        self.inner.trades(l, lim)
+    }
+    fn subscribe_trades(
+        &self,
+        l: ListingKey,
+    ) -> BoxFuture<'_, Result<DataStream<MarketTrade>, MarketError>> {
+        self.inner.subscribe_trades(l)
+    }
+    fn subscribe_force_orders(
+        &self,
+        route: VenueRoute,
+    ) -> BoxFuture<'_, Result<DataStream<ForceOrder>, MarketError>> {
+        let (prod, stream) = data_stream_channel(1_024);
+        self.producers.lock().unwrap().insert(route, prod);
+        Box::pin(async move { Ok(stream) })
+    }
+    fn ticker(&self, l: ListingKey) -> BoxFuture<'_, Result<Ticker, MarketError>> {
+        self.inner.ticker(l)
+    }
+    fn all_tickers(&self, r: VenueRoute) -> BoxFuture<'_, Result<Vec<Ticker>, MarketError>> {
+        self.inner.all_tickers(r)
+    }
+    fn subscribe_ticker(
+        &self,
+        l: ListingKey,
+    ) -> BoxFuture<'_, Result<DataStream<Ticker>, MarketError>> {
+        self.inner.subscribe_ticker(l)
+    }
+    fn open_interest(
+        &self,
+        q: StatsQuery,
+    ) -> BoxFuture<'_, Result<Vec<OpenInterestPoint>, MarketError>> {
+        self.inner.open_interest(q)
+    }
+    fn top_trader_account_ratio(
+        &self,
+        q: StatsQuery,
+    ) -> BoxFuture<'_, Result<Vec<LongShortRatioPoint>, MarketError>> {
+        self.inner.top_trader_account_ratio(q)
+    }
+    fn top_trader_position_ratio(
+        &self,
+        q: StatsQuery,
+    ) -> BoxFuture<'_, Result<Vec<LongShortRatioPoint>, MarketError>> {
+        self.inner.top_trader_position_ratio(q)
+    }
+    fn long_short_account_ratio(
+        &self,
+        q: StatsQuery,
+    ) -> BoxFuture<'_, Result<Vec<LongShortRatioPoint>, MarketError>> {
+        self.inner.long_short_account_ratio(q)
+    }
+    fn taker_volume(
+        &self,
+        q: StatsQuery,
+    ) -> BoxFuture<'_, Result<Vec<TakerVolumePoint>, MarketError>> {
+        self.inner.taker_volume(q)
+    }
+    fn prediction_events(
+        &self,
+        q: PredictionEventsQuery,
+    ) -> BoxFuture<'_, Result<PredictionEventsPage, MarketError>> {
+        self.inner.prediction_events(q)
+    }
+    fn prediction_event(
+        &self,
+        e: PredictionEventRef,
+    ) -> BoxFuture<'_, Result<PredictionEventDetail, MarketError>> {
+        self.inner.prediction_event(e)
+    }
+    fn prediction_series(
+        &self,
+        e: PredictionEventRef,
+        legs: Vec<PredictionLegRef>,
+        r: PredictionRange,
+    ) -> BoxFuture<'_, Result<Vec<PredictionSeries>, MarketError>> {
+        self.inner.prediction_series(e, legs, r)
+    }
+    fn subscribe_prediction_series(
+        &self,
+        e: PredictionEventRef,
+        legs: Vec<PredictionLegRef>,
+    ) -> BoxFuture<'_, Result<DataStream<Vec<PredictionSeries>>, MarketError>> {
+        self.inner.subscribe_prediction_series(e, legs)
+    }
+    fn prediction_order_book(
+        &self,
+        e: PredictionEventRef,
+        legs: Vec<PredictionLegRef>,
+        leg: PredictionLegRef,
+    ) -> BoxFuture<'_, Result<PredictionOrderBook, MarketError>> {
+        self.inner.prediction_order_book(e, legs, leg)
+    }
+    fn subscribe_prediction_order_book(
+        &self,
+        e: PredictionEventRef,
+        legs: Vec<PredictionLegRef>,
+        leg: PredictionLegRef,
+    ) -> BoxFuture<'_, Result<DataStream<Vec<PredictionOrderBookUpdate>>, MarketError>> {
+        self.inner.subscribe_prediction_order_book(e, legs, leg)
+    }
+}
+
+fn make_order(key: &ListingKey, seq: u64, ts_ms: i64, is_okx: bool) -> ForceOrder {
+    let side = if seq.is_multiple_of(2) {
+        PositionSide::Short
+    } else {
+        PositionSide::Long
+    };
+    let price = Decimal::new(6_500_000 + ((seq % 200) as i64) * 10, 2);
+    let quantity = if is_okx {
+        Decimal::from(10 + (seq % 400))
+    } else {
+        Decimal::new(100 + ((seq * 17) % 3_500) as i64, 3)
+    };
+    ForceOrder {
+        listing: key.clone(),
+        position_side: side,
+        price,
+        quantity,
+        timestamp: ts(ts_ms),
+    }
+}
+
+#[test]
+fn perf_gate_suite() {
+    let mut invariants = Vec::new();
+    let mut metrics = Vec::new();
+
+    let hub = Arc::new(PerfForceOrderHub::new());
+    let snap = hub.snapshot();
+
+    {
+        let mut engine = ForceOrderEngine::new();
+        let _ = engine.reconcile_catalog(&snap);
+        let mut flash = Vec::with_capacity(64);
+        let mut audio = Vec::with_capacity(64);
+        let mut seed = Vec::with_capacity(MAX_RAW_ORDERS);
+        for i in 0..MAX_RAW_ORDERS as u64 {
+            let is_okx = i.is_multiple_of(2);
+            let key = if is_okx {
+                &hub.okx_keys[(i as usize) % hub.okx_keys.len()]
+            } else {
+                &hub.bin_keys[(i as usize) % hub.bin_keys.len()]
+            };
+            seed.push(make_order(key, i, 1_700_000_000_000 + (i as i64) * 50, is_okx));
+        }
+        engine.ingest_live_batch(&seed, 0.0, &mut flash, &mut audio);
+
+        let mut seq = MAX_RAW_ORDERS as u64 + 1;
+        let mut cur_ts = 1_700_000_500_000_i64;
+        let live_single_us = measure_median_us(20, 201, || {
+            seq += 1;
+            cur_ts += 25;
+            let is_okx = seq.is_multiple_of(2);
+            let key = if is_okx {
+                &hub.okx_keys[(seq as usize) % hub.okx_keys.len()]
+            } else {
+                &hub.bin_keys[(seq as usize) % hub.bin_keys.len()]
+            };
+            let order = make_order(key, seq, cur_ts, is_okx);
+            let out = engine.ingest_live_batch(
+                black_box(std::slice::from_ref(&order)),
+                1.0,
+                &mut flash,
+                &mut audio,
+            );
+            black_box(out.changed);
+        });
+        metrics.push(Metric {
+            name: "force_order_engine_2k_live_single_us",
+            median_us: live_single_us,
+            max_us_redline: 15.0,
+        });
+
+        let mut toggle = false;
+        let filter_rebuild_us = measure_median_us(10, 101, || {
+            toggle = !toggle;
+            if toggle {
+                engine.apply_filters(
+                    black_box(&[VenueId::Okx]),
+                    black_box("BTC, ETH, SOL"),
+                    black_box(MinNotionalFilter::N10K),
+                );
+            } else {
+                engine.apply_filters(
+                    black_box(&[]),
+                    black_box(""),
+                    black_box(MinNotionalFilter::All),
+                );
+            }
+            black_box(engine.unified_rows().len());
+        });
+        metrics.push(Metric {
+            name: "force_order_engine_2k_filter_rebuild_us",
+            median_us: filter_rebuild_us,
+            max_us_redline: 150.0,
+        });
+
+        let mut stats_engine = ForceOrderEngine::new();
+        let _ = stats_engine.reconcile_catalog(&snap);
+        let mut bulk = Vec::with_capacity(10_000);
+        for i in 0..10_000_u64 {
+            let is_okx = i.is_multiple_of(2);
+            let key = if is_okx {
+                &hub.okx_keys[(i as usize) % hub.okx_keys.len()]
+            } else {
+                &hub.bin_keys[(i as usize) % hub.bin_keys.len()]
+            };
+            bulk.push(make_order(key, i, 1_700_000_000_000 + (i as i64) * 300, is_okx));
+        }
+        stats_engine.ingest_live_batch(&bulk, 0.0, &mut flash, &mut audio);
+        let mut st_toggle = false;
+        let stats_recalc_us = measure_median_us(5, 51, || {
+            st_toggle = !st_toggle;
+            if st_toggle {
+                stats_engine.apply_filters(
+                    black_box(&[VenueId::Binance]),
+                    black_box("BTC, SOL"),
+                    black_box(MinNotionalFilter::N1K),
+                );
+            } else {
+                stats_engine.apply_filters(
+                    black_box(&[]),
+                    black_box(""),
+                    black_box(MinNotionalFilter::All),
+                );
+            }
+            black_box(stats_engine.window_summary(StatsTimeWindow::Hour1).total_usd);
+        });
+        metrics.push(Metric {
+            name: "force_order_engine_stats_window_recalc_10k_us",
+            median_us: stats_recalc_us,
+            max_us_redline: 200.0,
+        });
+    }
+
+    let mut registry = WidgetRegistry::new();
+    registry
+        .register_widget::<ForceOrderWidget>()
+        .expect("register force_order");
+    let pane_id = PaneId::generate();
+    let pane = PaneSpec {
+        id: pane_id.clone(),
+        content: PaneContentSpec::Widget {
+            widget_id: SmolStr::new(ForceOrderWidget::DESCRIPTOR.id.as_str()),
+            config: Some(VersionedWidgetConfig::encode(&ForceOrderConfig::default()).unwrap()),
+        },
+        follow_group: None,
+    };
+    let ws_id = WorkspaceId::generate();
+    let doc = WorkspacesDocument {
+        schema_version: WORKSPACES_SCHEMA_VERSION,
+        active: Some(ws_id.clone()),
+        entries: vec![WorkspaceEntry {
+            id: ws_id,
+            name: SmolStr::new_static("PerfForceOrder"),
+            layout: WorkspaceLayout::Pane { pane },
+        }],
+        widget_defaults: Default::default(),
+    };
+    let hub_setup = Arc::clone(&hub);
+    let mut harness = WidgetTestHarness::for_workspace(
+        registry,
+        doc,
+        LogicalSize::new(px(720.0), px(760.0)),
+        HeadlessBackend::WgpuAuto,
+        move |_, services, _| {
+            services.insert::<dyn CatalogReader>(Arc::clone(&hub_setup) as Arc<dyn CatalogReader>);
+            services.insert::<dyn MarketDataSource>(
+                Arc::clone(&hub_setup) as Arc<dyn MarketDataSource>,
+            );
+        },
+    );
+
+    harness.pump_until(Duration::from_secs(3), |_| hub.ready());
+    for i in 0..80_u64 {
+        let is_okx = i.is_multiple_of(2);
+        let key = if is_okx {
+            &hub.okx_keys[(i as usize) % hub.okx_keys.len()]
+        } else {
+            &hub.bin_keys[(i as usize) % hub.bin_keys.len()]
+        };
+        hub.push(is_okx, make_order(key, i, 1_700_000_000_000 + (i as i64) * 50, is_okx));
+    }
+    harness.pump_until(Duration::from_secs(3), |h| {
+        h.visible_texts().iter().any(|t| t.contains("BTC/USDT:USDT"))
+    });
+    harness.pump_until_idle(80);
+
+    let last_stats = harness.window().last_render_stats();
+    let backend_name = if last_stats.backend_name.is_empty() {
+        "wgpu"
+    } else {
+        last_stats.backend_name
+    };
+    let draw_calls = last_stats.draw_calls as u64;
+    invariants.push(Invariant {
+        name: "force_order_draw_calls_bounded",
+        actual: draw_calls,
+        limit: 28,
+        passed: draw_calls > 0 && draw_calls <= 28,
+    });
+
+    let alignment_drift = {
+        let w = harness
+            .manager
+            .stage()
+            .pane_widget_ref::<ForceOrderWidget>(&pane_id)
+            .expect("force_order");
+        let (_, hp, hq, hn, ht) = w.single_header_nodes();
+        let (_, cp, cq, cn, ct) = w.lane_row_cells(StreamLane::Primary, 0).expect("row 0");
+        let mut max_drift = 0.0_f32;
+        for (hdr, cell) in [(hp, cp), (hq, cq), (hn, cn), (ht, ct)] {
+            let hr = harness.rect_of(hdr);
+            let cr = harness.rect_of(cell);
+            let diff = ((hr.origin.x.value() + hr.size.width.value())
+                - (cr.origin.x.value() + cr.size.width.value()))
+            .abs();
+            max_drift = max_drift.max(diff);
+        }
+        max_drift.ceil() as u64
+    };
+    invariants.push(Invariant {
+        name: "force_order_header_row_column_alignment_drift",
+        actual: alignment_drift,
+        limit: 1,
+        passed: alignment_drift <= 1,
+    });
+
+    let mut non_idle = 0u64;
+    for _ in 0..10 {
+        let out = harness.pump_frame(16.6);
+        if !out.idle {
+            non_idle += 1;
+        }
+    }
+    invariants.push(Invariant {
+        name: "force_order_idle_frames_zero_redraw",
+        actual: non_idle,
+        limit: 0,
+        passed: non_idle == 0,
+    });
+
+    let baseline_nodes = harness.dom_nodes().len();
+    let mut live_seq = 10_000_u64;
+    let mut live_ts = 1_700_001_000_000_i64;
+    let mut live_max_churn = 0u64;
+    let mut live_layouts = 0u64;
+    let live_batch_us = measure_median_us(3, 21, || {
+        for _ in 0..4 {
+            live_seq += 1;
+            live_ts += 20;
+            let is_okx = live_seq.is_multiple_of(2);
+            let key = if is_okx {
+                &hub.okx_keys[(live_seq as usize) % hub.okx_keys.len()]
+            } else {
+                &hub.bin_keys[(live_seq as usize) % hub.bin_keys.len()]
+            };
+            hub.push(is_okx, make_order(key, live_seq, live_ts, is_okx));
+        }
+        let out = harness.pump_frame(16.6);
+        if out.did_layout {
+            live_layouts += 1;
+        }
+        live_max_churn =
+            live_max_churn.max(harness.dom_nodes().len().abs_diff(baseline_nodes) as u64);
+    });
+    invariants.push(Invariant {
+        name: "force_order_live_batch_zero_node_churn",
+        actual: live_max_churn,
+        limit: 0,
+        passed: live_max_churn == 0,
+    });
+    invariants.push(Invariant {
+        name: "force_order_live_batch_zero_layout",
+        actual: live_layouts,
+        limit: 0,
+        passed: live_layouts == 0,
+    });
+    metrics.push(Metric {
+        name: "force_order_live_batch_frame_us",
+        median_us: live_batch_us,
+        max_us_redline: 4_000.0,
+    });
+
+    live_ts += 50;
+    hub.push(
+        false,
+        ForceOrder {
+            listing: hub.bin_keys[0].clone(),
+            position_side: PositionSide::Short,
+            price: dec("68500.00"),
+            quantity: dec("10.000"),
+            timestamp: ts(live_ts),
+        },
+    );
+    let _ = harness.pump_frame(16.6);
+    let _ = harness.pump_frame(16.6);
+
+    let rebuilds_before_anim = harness.headless.batch_rebuilds(harness.win);
+    let mut anim_paint_or_layout = 0u64;
+    let anim_motion_us = measure_median_us(1, 7, || {
+        let out = harness.pump_frame(16.6);
+        if !out.idle && (out.did_paint || out.did_layout || !out.motion_only_update) {
+            anim_paint_or_layout += 1;
+        }
+        black_box(out.motion_only_update);
+    });
+    let anim_rebuilds = harness
+        .headless
+        .batch_rebuilds(harness.win)
+        .saturating_sub(rebuilds_before_anim);
+    invariants.push(Invariant {
+        name: "force_order_anim_motion_only_zero_paint",
+        actual: anim_paint_or_layout + anim_rebuilds,
+        limit: 0,
+        passed: anim_paint_or_layout == 0 && anim_rebuilds == 0,
+    });
+    metrics.push(Metric {
+        name: "force_order_motion_only_anim_frame_us",
+        median_us: anim_motion_us,
+        max_us_redline: 2_000.0,
+    });
+
+    harness.pump_until_idle(80);
+
+    let slot_rect = {
+        let w = harness
+            .manager
+            .stage()
+            .pane_widget_ref::<ForceOrderWidget>(&pane_id)
+            .expect("force_order");
+        harness.rect_of(w.lane_slot_node(StreamLane::Primary))
+    };
+
+    let nodes_before_scroll = harness.dom_nodes().len();
+    let mut scroll_max_churn = 0u64;
+    let mut scroll_layouts = 0u64;
+    for i in 0..8 {
+        let dy = if i < 4 { 120.0 } else { -120.0 };
+        harness.headless.inject_input(
+            harness.win,
+            InputKind::Scroll {
+                position: LogicalPoint::new(
+                    px(slot_rect.origin.x.value() + slot_rect.size.width.value() * 0.5),
+                    px(slot_rect.origin.y.value() + slot_rect.size.height.value() * 0.5),
+                ),
+                delta: ScrollDelta::Pixels(LogicalPoint::new(px(0.0), px(dy))),
+                phase: ScrollPhase::Update,
+                modifiers: Modifiers::empty(),
+            },
+        );
+        let out = harness.pump_frame(16.6);
+        if out.did_layout {
+            scroll_layouts += 1;
+        }
+        scroll_max_churn =
+            scroll_max_churn.max(harness.dom_nodes().len().abs_diff(nodes_before_scroll) as u64);
+    }
+    invariants.push(Invariant {
+        name: "force_order_scroll_zero_node_churn",
+        actual: scroll_max_churn,
+        limit: 0,
+        passed: scroll_max_churn == 0,
+    });
+    invariants.push(Invariant {
+        name: "force_order_scroll_zero_layout",
+        actual: scroll_layouts,
+        limit: 0,
+        passed: scroll_layouts == 0,
+    });
+
+    harness.pump_until_idle(60);
+
+    let nodes_before_hover = harness.dom_nodes().len();
+    harness.hover(
+        slot_rect.origin.x.value() + slot_rect.size.width.value() * 0.5,
+        slot_rect.origin.y.value() + 10.0,
+    );
+    let mut hover_max_churn = 0u64;
+    let mut hover_layouts = 0u64;
+    let mut step = 0usize;
+    let hover_us = measure_median_us(3, 21, || {
+        step += 1;
+        let row_y = slot_rect.origin.y.value()
+            + 8.0
+            + ((step % 8) as f32 * 26.0).min((slot_rect.size.height.value() - 16.0).max(8.0));
+        harness.headless.inject_input(
+            harness.win,
+            InputKind::PointerMove {
+                position: LogicalPoint::new(
+                    px(slot_rect.origin.x.value() + slot_rect.size.width.value() * 0.5),
+                    px(row_y),
+                ),
+                modifiers: Modifiers::empty(),
+            },
+        );
+        let out = harness.pump_frame(16.6);
+        if out.did_layout {
+            hover_layouts += 1;
+        }
+        hover_max_churn =
+            hover_max_churn.max(harness.dom_nodes().len().abs_diff(nodes_before_hover) as u64);
+    });
+    harness.hover(4.0, 4.0);
+    harness.pump_until_idle(60);
+
+    invariants.push(Invariant {
+        name: "force_order_hover_zero_node_churn",
+        actual: hover_max_churn,
+        limit: 0,
+        passed: hover_max_churn == 0,
+    });
+    invariants.push(Invariant {
+        name: "force_order_hover_zero_layout",
+        actual: hover_layouts,
+        limit: 0,
+        passed: hover_layouts == 0,
+    });
+    metrics.push(Metric {
+        name: "force_order_hover_sweep_frame_us",
+        median_us: hover_us,
+        max_us_redline: 2_500.0,
+    });
+
+    let venue_btn_rect = {
+        let w = harness
+            .manager
+            .stage()
+            .pane_widget_ref::<ForceOrderWidget>(&pane_id)
+            .expect("force_order");
+        harness.rect_of(w.venue_btn_node())
+    };
+    harness.click(
+        venue_btn_rect.origin.x.value() + venue_btn_rect.size.width.value() * 0.5,
+        venue_btn_rect.origin.y.value() + venue_btn_rect.size.height.value() * 0.5,
+    );
+    harness.pump_until_idle(30);
+    let okx_node = widget::test_support::find_node_by_text(harness.window(), "OKX")
+        .expect("OKX menu item");
+    let okx_pt = LogicalPoint::new(
+        px(okx_node.x + okx_node.width * 0.5),
+        px(okx_node.y + okx_node.height * 0.5),
+    );
+    let nodes_with_popup = harness.dom_nodes().len();
+    let mut filter_churn = 0u64;
+    let mut filter_layouts = 0u64;
+    for _ in 0..6 {
+        harness.headless.inject_input(
+            harness.win,
+            InputKind::PointerDown {
+                position: okx_pt,
+                button: PointerButton::Primary,
+                modifiers: Modifiers::empty(),
+            },
+        );
+        harness.headless.inject_input(
+            harness.win,
+            InputKind::PointerUp {
+                position: okx_pt,
+                button: PointerButton::Primary,
+                modifiers: Modifiers::empty(),
+            },
+        );
+        let out = harness.pump_frame(16.6);
+        if out.did_layout {
+            filter_layouts += 1;
+        }
+        filter_churn =
+            filter_churn.max(harness.dom_nodes().len().abs_diff(nodes_with_popup) as u64);
+    }
+    harness.key_tap(ui::event::KeyCode::Escape, Modifiers::empty());
+    harness.pump_until_idle(40);
+    invariants.push(Invariant {
+        name: "force_order_filter_switch_zero_node_churn",
+        actual: filter_churn,
+        limit: 0,
+        passed: filter_churn == 0,
+    });
+    invariants.push(Invariant {
+        name: "force_order_filter_switch_zero_layout",
+        actual: filter_layouts,
+        limit: 0,
+        passed: filter_layouts == 0,
+    });
+
+    let split_btn_rect = {
+        let w = harness
+            .manager
+            .stage()
+            .pane_widget_ref::<ForceOrderWidget>(&pane_id)
+            .expect("force_order");
+        harness.rect_of(w.mode_button_node(ForceOrderDisplayMode::Split))
+    };
+    harness.click(
+        split_btn_rect.origin.x.value() + split_btn_rect.size.width.value() * 0.5,
+        split_btn_rect.origin.y.value() + split_btn_rect.size.height.value() * 0.5,
+    );
+    harness.pump_until_idle(60);
+
+    let split_baseline_nodes = harness.dom_nodes().len();
+    let mut split_live_layouts = 0u64;
+    let mut split_live_churn = 0u64;
+    for _ in 0..12 {
+        live_ts += 20;
+        hub.push(
+            false,
+            ForceOrder {
+                listing: hub.bin_keys[0].clone(),
+                position_side: PositionSide::Short,
+                price: dec("68300.10"),
+                quantity: dec("1.200"),
+                timestamp: ts(live_ts),
+            },
+        );
+        live_ts += 5;
+        hub.push(
+            true,
+            ForceOrder {
+                listing: hub.okx_keys[1].clone(),
+                position_side: PositionSide::Long,
+                price: dec("3200.50"),
+                quantity: dec("120"),
+                timestamp: ts(live_ts),
+            },
+        );
+        let out = harness.pump_frame(16.6);
+        if out.did_layout {
+            split_live_layouts += 1;
+        }
+        split_live_churn =
+            split_live_churn.max(harness.dom_nodes().len().abs_diff(split_baseline_nodes) as u64);
+    }
+    invariants.push(Invariant {
+        name: "force_order_split_live_zero_layout",
+        actual: split_live_layouts + split_live_churn,
+        limit: 0,
+        passed: split_live_layouts == 0 && split_live_churn == 0,
+    });
+
+    println!(
+        "PERF_GATE_JSON:{}",
+        format_json(backend_name, &invariants, &metrics)
+    );
+
+    for inv in &invariants {
+        assert!(
+            inv.passed,
+            "perf_gate invariant {} failed: actual={} limit={}",
+            inv.name, inv.actual, inv.limit
+        );
+    }
+    if !cfg!(debug_assertions) {
+        for m in &metrics {
+            assert!(
+                m.median_us <= m.max_us_redline,
+                "perf_gate redline {} failed: median={:.2}us > {:.2}us",
+                m.name,
+                m.median_us,
+                m.max_us_redline
+            );
+        }
+    }
+}

@@ -705,7 +705,52 @@ widget:
       tuesday: Tuesday
       wednesday: Wednesday
   force_order:
+    audio_disable: Sound off
+    audio_enable: Sound on
+    audio_threshold: Alert threshold
+    audio_tooltip: Large liquidation sound alerts
+    badge_large: Large
+    badge_long: L
+    badge_short: S
+    badge_whale: Whale
+    clear_filters: Clear filters
+    coin_placeholder: Filter coin (BTC, ETH)
+    context_clear_filters: Clear all filters
+    context_copy_symbol: Copy symbol
+    context_filter_coin: 'Filter coin: %{coin}'
+    context_filter_venue: 'Only venue: %{venue}'
+    contracts_label: Contracts
+    contracts_value: '%{count} contracts (%{size})'
+    dominance_meter: Short vs long liquidation dominance
+    empty_all_excluded: All venues excluded by filter
+    empty_no_matches: No matching liquidations
+    filter_all: All
+    filter_notional: Minimum notional filter
+    filter_venue: Venue filter
+    filter_venue_all: All venues
+    filter_venue_count: '%{enabled}/%{total} venues'
+    filter_venue_none: No venues
+    filter_venue_reset: Select all venues
+    jump_latest: Latest
+    jump_latest_count: 'Latest (+%{count})'
+    longs_stream: Long liquidations
+    mode_longs: Long liquidations only
+    mode_shorts: Short liquidations only
+    mode_split: Split short & long liquidations
+    mode_unified: All liquidations
+    notional: Value
+    notional_usd: Notional (USD)
+    quantity: Qty
+    shorts_stream: Short liquidations
+    side_long_liq: Long liquidated (Sell)
+    side_short_liq: Short liquidated (Buy)
     table: Live force orders from %{markets}
+    venue: Venue
+    window_15m: 15m
+    window_1h: 1h
+    window_5m: 5m
+    window_all: All
+    window_label: Statistics window
   global_shipping_chokepoint:
     attribution: © OpenStreetMap contributors
     entitlement_required: This account does not include the AIS vessel feed

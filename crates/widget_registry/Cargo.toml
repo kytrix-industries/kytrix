@@ -6,7 +6,7 @@ edition.workspace = true
 
 [features]
 default = ["audio"]
-audio = ["news/audio"]
+audio = ["news/audio", "force_order/audio"]
 
 [dependencies]
 widget = { workspace = true }

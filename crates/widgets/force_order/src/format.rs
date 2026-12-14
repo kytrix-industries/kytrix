@@ -1,59 +1,24 @@
 use data_core::{Decimal, UnixMillis, format_decimal_places};
-use market_model::{CapabilityId, ForceOrder, VenueId, VenueRoute, venues_supporting};
+use market_model::{CapabilityId, VenueId, VenueRoute, venues_supporting};
+use rust_decimal::prelude::ToPrimitive as _;
 use smol_str::{SmolStr, format_smolstr};
-use time::{OffsetDateTime, UtcOffset};
-use ui::kit::icon::IconName;
+use time::UtcOffset;
+use ui::kit::{
+    format::{format_compact_volume, format_percent, format_price},
+    icon::IconName,
+};
 use widget::prelude::{FailureSpec, LanguageState, LocalizedText, NoticeSpec};
 
-use crate::model::{ForceOrderError, ForceOrderPrecision};
+use crate::stream::ForceOrderError;
 
-fn format_with_tick(value: Decimal, tick: Decimal) -> SmolStr {
-    if tick <= Decimal::ZERO {
-        return format_smolstr!("{value}");
+pub const fn venue_brand_icon(venue: VenueId) -> IconName {
+    match venue {
+        VenueId::Binance => IconName::BrandBinance,
+        VenueId::Okx => IconName::BrandOkx,
+        VenueId::Hyperliquid => IconName::BrandHyperliquid,
+        VenueId::Longbridge => IconName::BrandLongbridge,
+        VenueId::Polymarket => IconName::BrandPolymarket,
     }
-    let places = tick.normalize().scale();
-    let rounded = value
-        .checked_div(tick)
-        .and_then(|ratio| ratio.round().checked_mul(tick))
-        .unwrap_or(value);
-    format_decimal_places(rounded, places)
-}
-
-pub fn format_force_order_price(
-    order: &ForceOrder,
-    precision: Option<ForceOrderPrecision>,
-) -> SmolStr {
-    match precision {
-        Some(precision) => format_with_tick(order.price, precision.price_tick),
-        None => format_smolstr!("{}", order.price),
-    }
-}
-
-pub fn format_force_order_amount(
-    order: &ForceOrder,
-    precision: Option<ForceOrderPrecision>,
-) -> SmolStr {
-    match precision {
-        Some(precision) => format_with_tick(order.quantity, precision.qty_step),
-        None => format_smolstr!("{}", order.quantity),
-    }
-}
-
-pub fn format_force_order_time(timestamp: UnixMillis, offset: UtcOffset) -> SmolStr {
-    let nanos = i128::from(timestamp.as_i64()) * 1_000_000;
-    let Ok(utc) = OffsetDateTime::from_unix_timestamp_nanos(nanos) else {
-        return SmolStr::new_static("--:--:--.---");
-    };
-    let Some(local) = utc.checked_to_offset(offset) else {
-        return SmolStr::new_static("--:--:--.---");
-    };
-    format_smolstr!(
-        "{:02}:{:02}:{:02}.{:03}",
-        local.hour(),
-        local.minute(),
-        local.second(),
-        local.millisecond(),
-    )
 }
 
 pub fn venue_display_name(venue: VenueId, lang: &LanguageState) -> SmolStr {
@@ -137,6 +102,135 @@ pub fn format_route_failures(
         SmolStr::new_static("multi_route_error"),
         LocalizedText::literal(SmolStr::new(joined)),
     )
+}
+
+pub fn format_order_price(price: Decimal, decimals: Option<u32>) -> SmolStr {
+    match decimals {
+        Some(places) => format_decimal_places(price, places.min(8)),
+        None => format_decimal_places(price, price.normalize().scale().clamp(2, 8)),
+    }
+}
+
+pub fn format_order_base_qty(qty: Decimal, decimals: Option<u32>) -> SmolStr {
+    let val = qty.to_f64().unwrap_or(0.0);
+    if val >= 10_000.0 {
+        return format_compact_volume(val);
+    }
+    let places = match decimals {
+        Some(p) => p.min(6),
+        None => qty.normalize().scale().clamp(0, 6),
+    };
+    format_decimal_places(qty, places)
+}
+
+pub fn format_raw_contracts(qty: Decimal) -> SmolStr {
+    let places = qty.normalize().scale().min(6);
+    format_decimal_places(qty, places)
+}
+
+pub fn format_usd_notional_compact(value_f64: f64) -> SmolStr {
+    if !value_f64.is_finite() || value_f64 <= 0.0 {
+        return SmolStr::new_static("$0");
+    }
+    if value_f64 < 100.0 {
+        let num = format_price(value_f64, 2);
+        return prefix_dollar(&num);
+    }
+    if value_f64 < 1_000.0 {
+        let num = format_price(value_f64, 0);
+        return prefix_dollar(&num);
+    }
+    let compact = format_compact_volume(value_f64);
+    prefix_dollar(&compact)
+}
+
+pub fn format_usd_notional_exact(value: Decimal) -> SmolStr {
+    let f = value.to_f64().unwrap_or(0.0);
+    if !f.is_finite() || f < 0.0 {
+        return SmolStr::new_static("$0.00");
+    }
+    let num = format_price(f, 2);
+    prefix_dollar(&num)
+}
+
+pub fn format_ratio_percent(ratio: f32) -> SmolStr {
+    let pct = (f64::from(ratio.clamp(0.0, 1.0)) * 100.0).clamp(0.0, 100.0);
+    format_percent(pct, 1, false)
+}
+
+pub fn format_time_sec(ts: UnixMillis, tz: UtcOffset) -> SmolStr {
+    let Some(local_ms) = ts
+        .as_i64()
+        .checked_add(i64::from(tz.whole_seconds()) * 1_000)
+    else {
+        return SmolStr::new_static("--:--:--");
+    };
+    let day_ms = local_ms.rem_euclid(86_400_000) as u32;
+    let total_sec = day_ms / 1_000;
+    let h = (total_sec / 3_600) as u8;
+    let m = ((total_sec / 60) % 60) as u8;
+    let s = (total_sec % 60) as u8;
+    let buf = [
+        b'0' + (h / 10),
+        b'0' + (h % 10),
+        b':',
+        b'0' + (m / 10),
+        b'0' + (m % 10),
+        b':',
+        b'0' + (s / 10),
+        b'0' + (s % 10),
+    ];
+    SmolStr::new(std::str::from_utf8(&buf).expect("ascii hh:mm:ss"))
+}
+
+pub fn format_time_ms(ts: UnixMillis, tz: UtcOffset) -> SmolStr {
+    let Some(local_ms) = ts
+        .as_i64()
+        .checked_add(i64::from(tz.whole_seconds()) * 1_000)
+    else {
+        return SmolStr::new_static("--:--:--.---");
+    };
+    let day_ms = local_ms.rem_euclid(86_400_000) as u32;
+    let ms = day_ms % 1_000;
+    let total_sec = day_ms / 1_000;
+    let h = (total_sec / 3_600) as u8;
+    let m = ((total_sec / 60) % 60) as u8;
+    let s = (total_sec % 60) as u8;
+    let buf = [
+        b'0' + (h / 10),
+        b'0' + (h % 10),
+        b':',
+        b'0' + (m / 10),
+        b'0' + (m % 10),
+        b':',
+        b'0' + (s / 10),
+        b'0' + (s % 10),
+        b'.',
+        b'0' + ((ms / 100) as u8),
+        b'0' + (((ms / 10) % 10) as u8),
+        b'0' + ((ms % 10) as u8),
+    ];
+    SmolStr::new(std::str::from_utf8(&buf).expect("ascii hh:mm:ss.mmm"))
+}
+
+pub fn find_trailing_zero_start(text: &str) -> Option<usize> {
+    let dot = text.find('.')?;
+    let frac = &text[dot + 1..];
+    if !frac.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let trimmed = frac.trim_end_matches('0').len();
+    (trimmed < frac.len()).then_some(dot + 1 + trimmed)
+}
+
+fn prefix_dollar(num: &str) -> SmolStr {
+    let mut buf = [0u8; 40];
+    if num.len() < buf.len() {
+        buf[0] = b'$';
+        buf[1..1 + num.len()].copy_from_slice(num.as_bytes());
+        return SmolStr::new(std::str::from_utf8(&buf[..1 + num.len()]).expect("ascii usd"));
+    }
+    format_smolstr!("${num}")
 }
 
 fn strip_paragraph_markup(raw: &str) -> SmolStr {

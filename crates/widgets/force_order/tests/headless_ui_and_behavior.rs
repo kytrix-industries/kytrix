@@ -6,10 +6,16 @@ use data_core::{
     data_stream_channel, parse_decimal,
 };
 use force_order::{
-    ForceOrderConfig, ForceOrderEntry, ForceOrderPrecision, ForceOrderStore, ForceOrderWidget,
-    MAX_FORCE_ORDERS,
-    format::{format_force_order_amount, format_force_order_price, format_force_order_time},
-    model::ForceOrderListingMeta,
+    AlertToneKind, AudioMinNotional, CascadeSoundThrottle, DefaultForceOrderSoundPlayer,
+    ForceOrderConfig, ForceOrderDisplayMode, ForceOrderEngine, ForceOrderSoundPlayer,
+    ForceOrderSoundPlayerHandle, ForceOrderWidget, LiquidationTier, MAX_RAW_ORDERS,
+    MinNotionalFilter, NORMAL_SOUND_THROTTLE, StatsTimeWindow, StreamLane, UnifiedWidthTier,
+    WHALE_SOUND_THROTTLE,
+    engine::normalize_order_quantities,
+    format::{
+        format_order_base_qty, format_order_price, format_time_ms, format_time_sec,
+        format_usd_notional_compact, format_usd_notional_exact,
+    },
 };
 use i18n::Locale;
 use market_model::{
@@ -23,22 +29,22 @@ use market_model::{
     VenueRoute, test_support::FakeMarketHub,
 };
 use parking_lot::Mutex;
-use smol_str::{SmolStr, format_smolstr};
+use smol_str::SmolStr;
 use time::UtcOffset;
 use tokio::sync::watch;
 use ui::{
-    event::Modifiers,
+    event::{InputKind, KeyCode, Modifiers, PointerButton},
     headless::HeadlessBackend,
     kit::icon::IconName,
-    math::{LogicalSize, px},
+    math::{LogicalPoint, LogicalSize, px},
+    text::shaper::TextAlign,
     theme::MarketColorScheme,
 };
 use widget::{
     prelude::*,
     test_support::{
         WidgetTestHarness, assert_contained_within, assert_contains_text, assert_has_a11y_role,
-        assert_no_visible_text_overlap, assert_non_zero_area, assert_not_blank,
-        assert_not_contains_text, assert_region_changed, assert_region_non_uniform,
+        assert_no_visible_text_overlap, assert_not_blank, assert_not_contains_text,
         find_node_by_a11y, find_node_by_text,
     },
 };
@@ -51,6 +57,35 @@ const PERP_CAPS: CapabilitySet = CapabilitySet::EMPTY
 const SPOT_CAPS: CapabilitySet = CapabilitySet::EMPTY
     .with(CapabilityId::Tickers)
     .with(CapabilityId::AllTickers);
+
+fn dec(s: &str) -> Decimal {
+    parse_decimal(s).expect("valid decimal")
+}
+
+fn ts(ms: i64) -> UnixMillis {
+    UnixMillis::new(ms).expect("valid ts")
+}
+
+#[derive(Default)]
+struct SpySoundPlayer {
+    played: Mutex<Vec<AlertToneKind>>,
+}
+
+impl SpySoundPlayer {
+    fn snapshot(&self) -> Vec<AlertToneKind> {
+        self.played.lock().clone()
+    }
+
+    fn clear(&self) {
+        self.played.lock().clear();
+    }
+}
+
+impl ForceOrderSoundPlayer for SpySoundPlayer {
+    fn play(&self, tone: AlertToneKind) {
+        self.played.lock().push(tone);
+    }
+}
 
 struct FakeForceOrderRig {
     hub: FakeMarketHub,
@@ -181,9 +216,9 @@ impl FakeForceOrderRig {
         let _ = last.try_push(ForceOrder {
             listing: listing.clone(),
             position_side,
-            price: parse_decimal(price).expect("valid price"),
-            quantity: parse_decimal(quantity).expect("valid quantity"),
-            timestamp: UnixMillis::new(timestamp).expect("valid timestamp"),
+            price: dec(price),
+            quantity: dec(quantity),
+            timestamp: ts(timestamp),
         });
     }
 
@@ -202,69 +237,59 @@ impl CatalogReader for FakeForceOrderRig {
     fn snapshot(&self) -> Arc<CatalogSnapshot> {
         self.hub.snapshot()
     }
-
     fn subscribe_generation(&self) -> watch::Receiver<u64> {
         self.hub.subscribe_generation()
     }
-
     fn supported_timeframes(&self, route: &VenueRoute) -> Result<Vec<TimeFrame>, MarketError> {
         self.hub.supported_timeframes(route)
     }
-
     fn supported_adjustments(&self, route: &VenueRoute) -> Result<Vec<Adjustment>, MarketError> {
         self.hub.supported_adjustments(route)
     }
-
     fn order_book_depth(&self, route: &VenueRoute) -> Result<u16, MarketError> {
         self.hub.order_book_depth(route)
     }
 }
 
 impl MarketDataSource for FakeForceOrderRig {
-    fn candles(&self, query: CandleQuery) -> BoxFuture<'_, Result<Vec<Candle>, MarketError>> {
-        self.hub.candles(query)
+    fn candles(&self, q: CandleQuery) -> BoxFuture<'_, Result<Vec<Candle>, MarketError>> {
+        self.hub.candles(q)
     }
-
     fn subscribe_candles(
         &self,
-        listing: ListingKey,
-        timeframe: TimeFrame,
-        adjustment: Adjustment,
+        l: ListingKey,
+        tf: TimeFrame,
+        adj: Adjustment,
     ) -> BoxFuture<'_, Result<DataStream<Candle>, MarketError>> {
-        self.hub.subscribe_candles(listing, timeframe, adjustment)
+        self.hub.subscribe_candles(l, tf, adj)
     }
-
     fn order_book(
         &self,
-        listing: ListingKey,
-        depth: u16,
+        l: ListingKey,
+        d: u16,
     ) -> BoxFuture<'_, Result<OrderBookSnapshot, MarketError>> {
-        self.hub.order_book(listing, depth)
+        self.hub.order_book(l, d)
     }
-
     fn subscribe_order_book(
         &self,
-        listing: ListingKey,
-        depth: u16,
+        l: ListingKey,
+        d: u16,
     ) -> BoxFuture<'_, Result<DataStream<OrderBookUpdate>, MarketError>> {
-        self.hub.subscribe_order_book(listing, depth)
+        self.hub.subscribe_order_book(l, d)
     }
-
     fn trades(
         &self,
-        listing: ListingKey,
-        limit: usize,
+        l: ListingKey,
+        lim: usize,
     ) -> BoxFuture<'_, Result<Vec<MarketTrade>, MarketError>> {
-        self.hub.trades(listing, limit)
+        self.hub.trades(l, lim)
     }
-
     fn subscribe_trades(
         &self,
-        listing: ListingKey,
+        l: ListingKey,
     ) -> BoxFuture<'_, Result<DataStream<MarketTrade>, MarketError>> {
-        self.hub.subscribe_trades(listing)
+        self.hub.subscribe_trades(l)
     }
-
     fn subscribe_force_orders(
         &self,
         route: VenueRoute,
@@ -281,1032 +306,1114 @@ impl MarketDataSource for FakeForceOrderRig {
         self.producers.lock().entry(route).or_default().push(prod);
         Box::pin(async move { Ok(stream) })
     }
-
-    fn ticker(&self, listing: ListingKey) -> BoxFuture<'_, Result<Ticker, MarketError>> {
-        self.hub.ticker(listing)
+    fn ticker(&self, l: ListingKey) -> BoxFuture<'_, Result<Ticker, MarketError>> {
+        self.hub.ticker(l)
     }
-
-    fn all_tickers(&self, route: VenueRoute) -> BoxFuture<'_, Result<Vec<Ticker>, MarketError>> {
-        self.hub.all_tickers(route)
+    fn all_tickers(&self, r: VenueRoute) -> BoxFuture<'_, Result<Vec<Ticker>, MarketError>> {
+        self.hub.all_tickers(r)
     }
-
     fn subscribe_ticker(
         &self,
-        listing: ListingKey,
+        l: ListingKey,
     ) -> BoxFuture<'_, Result<DataStream<Ticker>, MarketError>> {
-        self.hub.subscribe_ticker(listing)
+        self.hub.subscribe_ticker(l)
     }
-
     fn open_interest(
         &self,
-        query: StatsQuery,
+        q: StatsQuery,
     ) -> BoxFuture<'_, Result<Vec<OpenInterestPoint>, MarketError>> {
-        self.hub.open_interest(query)
+        self.hub.open_interest(q)
     }
-
     fn top_trader_account_ratio(
         &self,
-        query: StatsQuery,
+        q: StatsQuery,
     ) -> BoxFuture<'_, Result<Vec<LongShortRatioPoint>, MarketError>> {
-        self.hub.top_trader_account_ratio(query)
+        self.hub.top_trader_account_ratio(q)
     }
-
     fn top_trader_position_ratio(
         &self,
-        query: StatsQuery,
+        q: StatsQuery,
     ) -> BoxFuture<'_, Result<Vec<LongShortRatioPoint>, MarketError>> {
-        self.hub.top_trader_position_ratio(query)
+        self.hub.top_trader_position_ratio(q)
     }
-
     fn long_short_account_ratio(
         &self,
-        query: StatsQuery,
+        q: StatsQuery,
     ) -> BoxFuture<'_, Result<Vec<LongShortRatioPoint>, MarketError>> {
-        self.hub.long_short_account_ratio(query)
+        self.hub.long_short_account_ratio(q)
     }
-
     fn taker_volume(
         &self,
-        query: StatsQuery,
+        q: StatsQuery,
     ) -> BoxFuture<'_, Result<Vec<TakerVolumePoint>, MarketError>> {
-        self.hub.taker_volume(query)
+        self.hub.taker_volume(q)
     }
-
     fn prediction_events(
         &self,
-        query: PredictionEventsQuery,
+        q: PredictionEventsQuery,
     ) -> BoxFuture<'_, Result<PredictionEventsPage, MarketError>> {
-        self.hub.prediction_events(query)
+        self.hub.prediction_events(q)
     }
-
     fn prediction_event(
         &self,
-        event: PredictionEventRef,
+        e: PredictionEventRef,
     ) -> BoxFuture<'_, Result<PredictionEventDetail, MarketError>> {
-        self.hub.prediction_event(event)
+        self.hub.prediction_event(e)
     }
-
     fn prediction_series(
         &self,
-        event: PredictionEventRef,
+        e: PredictionEventRef,
         legs: Vec<PredictionLegRef>,
-        range: PredictionRange,
+        r: PredictionRange,
     ) -> BoxFuture<'_, Result<Vec<PredictionSeries>, MarketError>> {
-        self.hub.prediction_series(event, legs, range)
+        self.hub.prediction_series(e, legs, r)
     }
-
     fn subscribe_prediction_series(
         &self,
-        event: PredictionEventRef,
+        e: PredictionEventRef,
         legs: Vec<PredictionLegRef>,
     ) -> BoxFuture<'_, Result<DataStream<Vec<PredictionSeries>>, MarketError>> {
-        self.hub.subscribe_prediction_series(event, legs)
+        self.hub.subscribe_prediction_series(e, legs)
     }
-
     fn prediction_order_book(
         &self,
-        event: PredictionEventRef,
+        e: PredictionEventRef,
         legs: Vec<PredictionLegRef>,
         leg: PredictionLegRef,
     ) -> BoxFuture<'_, Result<PredictionOrderBook, MarketError>> {
-        self.hub.prediction_order_book(event, legs, leg)
+        self.hub.prediction_order_book(e, legs, leg)
     }
-
     fn subscribe_prediction_order_book(
         &self,
-        event: PredictionEventRef,
+        e: PredictionEventRef,
         legs: Vec<PredictionLegRef>,
         leg: PredictionLegRef,
     ) -> BoxFuture<'_, Result<DataStream<Vec<PredictionOrderBookUpdate>>, MarketError>> {
-        self.hub.subscribe_prediction_order_book(event, legs, leg)
+        self.hub.subscribe_prediction_order_book(e, legs, leg)
     }
 }
 
-fn register_rig(services: &ServiceMap, rig: &Arc<FakeForceOrderRig>) {
-    services.insert::<dyn CatalogReader>(Arc::clone(rig) as Arc<dyn CatalogReader>);
-    services.insert::<dyn MarketDataSource>(Arc::clone(rig) as Arc<dyn MarketDataSource>);
-}
-
-fn listing_info(
-    route: &VenueRoute,
-    kind: InstrumentKind,
+fn binance_perp_listing(
+    symbol: &str,
     base: &str,
     quote: &str,
-    symbol: &str,
-    ticks: (&str, &str),
-    capabilities: CapabilitySet,
+    price_tick: &str,
+    qty_step: &str,
 ) -> ListingInfo {
+    let route = VenueRoute::new_static(VenueId::Binance, BINANCE_USD_M_PERP);
     ListingInfo {
-        key: ListingKey::new(route.clone(), symbol),
-        kind,
+        key: ListingKey::new(route, symbol),
+        kind: InstrumentKind::Perpetual,
         status: ListingStatus::Trading,
         base: SmolStr::new(base),
         quote: SmolStr::new(quote),
-        settle: (kind == InstrumentKind::Perpetual).then(|| SmolStr::new(quote)),
-        display_name: format_smolstr!("{base}/{quote}"),
+        settle: Some(SmolStr::new(quote)),
+        display_name: SmolStr::new(format!("{base}/{quote}")),
         native_symbol: SmolStr::new(symbol),
-        price_tick: parse_decimal(ticks.0).expect("price tick"),
-        qty_step: parse_decimal(ticks.1).expect("qty step"),
+        price_tick: dec(price_tick),
+        qty_step: dec(qty_step),
         contract_size: None,
         quantity_kind: QuantityKind::BaseUnits,
-        capabilities,
+        capabilities: PERP_CAPS,
     }
 }
 
-fn binance_perp_entry(
-    route: &VenueRoute,
+fn okx_linear_swap_listing(
+    inst_id: &str,
     base: &str,
     quote: &str,
-    symbol: &str,
     price_tick: &str,
     qty_step: &str,
+    ct_val: &str,
 ) -> ListingInfo {
-    listing_info(
-        route,
-        InstrumentKind::Perpetual,
-        base,
-        quote,
-        symbol,
-        (price_tick, qty_step),
-        PERP_CAPS,
-    )
+    let route = VenueRoute::new_static(VenueId::Okx, OKX_SWAP);
+    ListingInfo {
+        key: ListingKey::new(route, inst_id),
+        kind: InstrumentKind::Perpetual,
+        status: ListingStatus::Trading,
+        base: SmolStr::new(base),
+        quote: SmolStr::new(quote),
+        settle: Some(SmolStr::new(quote)),
+        display_name: SmolStr::new(format!("{base}/{quote} PERP")),
+        native_symbol: SmolStr::new(inst_id),
+        price_tick: dec(price_tick),
+        qty_step: dec(qty_step),
+        contract_size: Some(dec(ct_val)),
+        quantity_kind: QuantityKind::Contracts,
+        capabilities: PERP_CAPS,
+    }
 }
 
-fn okx_swap_entry(
-    route: &VenueRoute,
+fn okx_inverse_swap_listing(
+    inst_id: &str,
     base: &str,
     quote: &str,
-    symbol: &str,
     price_tick: &str,
     qty_step: &str,
+    ct_val: &str,
 ) -> ListingInfo {
-    listing_info(
-        route,
-        InstrumentKind::Perpetual,
-        base,
-        quote,
-        symbol,
-        (price_tick, qty_step),
-        PERP_CAPS,
-    )
-}
-
-#[test]
-fn config_round_trip_descriptor_and_store_formatting_rules() {
-    let cfg = ForceOrderConfig;
-    let encoded = VersionedWidgetConfig::encode(&cfg).expect("encode config");
-    assert_eq!(encoded.schema_version, WidgetConfigSchemaVersion::V1);
-    assert_eq!(encoded.decode::<ForceOrderConfig>(), Some(cfg.clone()));
-    assert_eq!(decode_or_default::<ForceOrderConfig>(None), cfg);
-    assert_eq!(decode_or_default::<ForceOrderConfig>(Some(encoded)), cfg);
-
-    let desc = ForceOrderWidget::DESCRIPTOR;
-    assert_eq!(desc.id.as_str(), "kytrix.force_order");
-    assert_eq!(desc.display_name_key, "widget.names.force_order");
-    assert_eq!(
-        desc.description_key,
-        Some("widget.descriptions.force_order")
-    );
-    assert_eq!(desc.category, WidgetCategory::Market);
-    assert_eq!(desc.icon, IconName::Flame);
-    assert_eq!(desc.instrument_role, InstrumentRole::None);
-
-    let route = VenueRoute::new_static(VenueId::Binance, BINANCE_USD_M_PERP);
-    let listing = ListingKey::new(route, "BTCUSDT");
-    let precision = ForceOrderPrecision {
-        price_tick: parse_decimal("0.01").expect("tick"),
-        qty_step: parse_decimal("0.001").expect("step"),
-    };
-    let make_entry = |ts: i64, price: u64, qty: u64, side: PositionSide, prec| ForceOrderEntry {
-        order: ForceOrder {
-            listing: listing.clone(),
-            price: Decimal::from(price),
-            quantity: Decimal::from(qty),
-            position_side: side,
-            timestamp: UnixMillis::new(ts).expect("ts"),
-        },
-        meta: ForceOrderListingMeta {
-            label: Some(SmolStr::new_static("BTC/USDT")),
-            precision: prec,
-        },
-    };
-
-    let mut store = ForceOrderStore::new(2);
-    store.insert(make_entry(
-        100,
-        64000,
-        2,
-        PositionSide::Long,
-        Some(precision),
-    ));
-    store.insert(make_entry(
-        300,
-        64500,
-        5,
-        PositionSide::Short,
-        Some(precision),
-    ));
-    store.insert(make_entry(
-        200,
-        64200,
-        3,
-        PositionSide::Long,
-        Some(precision),
-    ));
-    assert_eq!(store.len(), 2);
-    assert_eq!(
-        store
-            .get_newest_first(0)
-            .expect("row 0")
-            .order
-            .timestamp
-            .as_i64(),
-        300
-    );
-    assert_eq!(
-        store
-            .get_newest_first(1)
-            .expect("row 1")
-            .order
-            .timestamp
-            .as_i64(),
-        200
-    );
-
-    let stale = store.insert(make_entry(50, 61000, 1, PositionSide::Short, None));
-    assert_eq!(
-        stale,
-        force_order::model::ForceOrderInsertOutcome::DroppedOlder
-    );
-
-    let top = store.get_newest_first(0).expect("top");
-    assert_eq!(
-        format_force_order_price(&top.order, top.meta.precision),
-        "64500.00"
-    );
-    assert_eq!(
-        format_force_order_amount(&top.order, top.meta.precision),
-        "5.000"
-    );
-    assert_eq!(format_force_order_price(&top.order, None), "64500");
-    assert_eq!(format_force_order_amount(&top.order, None), "5");
-
-    assert_eq!(
-        format_force_order_time(
-            UnixMillis::new(1_700_000_000_123).expect("ts"),
-            UtcOffset::UTC
-        ),
-        "22:13:20.123"
-    );
-    assert_eq!(
-        format_force_order_time(
-            UnixMillis::new(1_700_000_000_123).expect("ts"),
-            UtcOffset::from_hms(8, 0, 0).expect("utc+8")
-        ),
-        "06:13:20.123"
-    );
-    let max_ts = i64::try_from(
-        time::Date::MAX
-            .with_hms(23, 0, 0)
-            .expect("date max")
-            .assume_utc()
-            .unix_timestamp_nanos()
-            / 1_000_000,
-    )
-    .expect("millis");
-    assert_eq!(
-        format_force_order_time(
-            UnixMillis::new(max_ts).expect("max ts"),
-            UtcOffset::from_hms(14, 0, 0).expect("utc+14")
-        ),
-        "--:--:--.---"
-    );
-}
-
-#[test]
-fn waiting_dynamic_load_multiplexed_two_venues_cap_and_non_perpetual_filtering() {
-    let rig_slot: Arc<Mutex<Option<Arc<FakeForceOrderRig>>>> = Arc::new(Mutex::new(None));
-    let rig_init = Arc::clone(&rig_slot);
-
-    let mut harness = WidgetTestHarness::for_widget::<ForceOrderWidget>(
-        ForceOrderConfig,
-        move |_rt, services, _host| {
-            let rig = Arc::new(FakeForceOrderRig::new());
-            register_rig(services, &rig);
-            *rig_init.lock() = Some(rig);
-        },
-    );
-
-    assert_contains_text(
-        harness.window(),
-        "metadata of a supported market participant",
-    );
-    assert_contains_text(harness.window(), "Binance, OKX");
-    assert_not_blank(&harness.readback());
-    assert_no_visible_text_overlap(harness.window());
-    assert!(harness.pump_until_idle(60).idle);
-
-    let rig = rig_slot.lock().clone().expect("rig");
-    let btc_perp = binance_perp_entry(
-        &rig.binance_perp_route,
-        "BTC",
-        "USDT",
-        "BTCUSDT",
-        "0.01",
-        "0.001",
-    );
-    let non_perp_on_perp_route = listing_info(
-        &rig.binance_perp_route,
-        InstrumentKind::Spot,
-        "SOL",
-        "USDT",
-        "SOLUSDT",
-        ("0.01", "0.001"),
-        PERP_CAPS,
-    );
-    let spot_only_entry = listing_info(
-        &rig.binance_spot_route,
-        InstrumentKind::Spot,
-        "BTC",
-        "USDT",
-        "BTCUSDT",
-        ("0.01", "0.001"),
-        SPOT_CAPS,
-    );
-    let btc_perp_key = btc_perp.key.clone();
-    let non_perp_key = non_perp_on_perp_route.key.clone();
-
-    rig.load_binance_mixed_perp_and_spot(
-        vec![btc_perp, non_perp_on_perp_route],
-        vec![spot_only_entry],
-    );
-    harness.bump_catalog();
-
-    harness.pump_until(Duration::from_secs(3), |h| {
-        rig.has_channel(&rig.binance_perp_route)
-            && h.visible_texts().iter().any(|t| t.contains("No data"))
-    });
-    assert_eq!(rig.subscribe_count(&rig.binance_spot_route), 0);
-    assert_contains_text(harness.window(), "Route");
-    assert_contains_text(harness.window(), "Pair");
-    assert_contains_text(harness.window(), "Price");
-    assert_contains_text(harness.window(), "Amount");
-    assert_contains_text(harness.window(), "Time");
-
-    let pane_node = harness
-        .manager
-        .stage()
-        .pane_container(&harness.primary_pane)
-        .expect("pane container");
-    assert_non_zero_area(harness.window(), pane_node);
-    let pane_rect = harness.rect_of(pane_node);
-    let before_orders = harness.readback();
-
-    rig.push_force_order(
-        &rig.binance_perp_route,
-        &non_perp_key,
-        PositionSide::Long,
-        "199.99",
-        "77.777",
-        1_700_000_000_050,
-    );
-    harness.pump_frames(8, 16.6);
-    assert_not_contains_text(harness.window(), "199.99");
-    assert_contains_text(harness.window(), "No data");
-
-    let eth_okx = okx_swap_entry(
-        &rig.okx_swap_route,
-        "ETH",
-        "USDT",
-        "ETH-USDT-SWAP",
-        "0.01",
-        "0.01",
-    );
-    let eth_okx_key = eth_okx.key.clone();
-    rig.load_okx(vec![eth_okx]);
-    harness.bump_catalog();
-
-    harness.pump_until(Duration::from_secs(3), |_| {
-        rig.has_channel(&rig.okx_swap_route)
-    });
-
-    rig.push_force_order(
-        &rig.binance_perp_route,
-        &btc_perp_key,
-        PositionSide::Long,
-        "65432.10",
-        "1.250",
-        1_700_000_001_000,
-    );
-    rig.push_force_order(
-        &rig.okx_swap_route,
-        &eth_okx_key,
-        PositionSide::Short,
-        "3456.70",
-        "12.50",
-        1_700_000_002_000,
-    );
-
-    harness.pump_until(Duration::from_secs(3), |h| {
-        let texts = h.visible_texts();
-        texts.iter().any(|t| t.contains("65432.10")) && texts.iter().any(|t| t.contains("3456.70"))
-    });
-
-    assert_contains_text(harness.window(), "Binance · Perp");
-    assert_contains_text(harness.window(), "OKX · Swap");
-    assert_contains_text(harness.window(), "1.250");
-    assert_contains_text(harness.window(), "12.50");
-    assert_not_contains_text(harness.window(), "No data");
-
-    let newest_node = find_node_by_text(harness.window(), "3456.70").expect("newest node");
-    let older_node = find_node_by_text(harness.window(), "65432.10").expect("older node");
-    assert!(
-        newest_node.y < older_node.y,
-        "newest order must render above older order: {} vs {}",
-        newest_node.y,
-        older_node.y
-    );
-
-    let grid_node = find_node_by_a11y(
-        harness.window(),
-        accesskit::Role::Grid,
-        "Live force orders from Binance, OKX",
-    )
-    .expect("grid a11y node");
-    assert_non_zero_area(harness.window(), grid_node.id);
-    assert_contained_within(harness.window(), grid_node.id, pane_node, 2.0);
-    assert_contained_within(harness.window(), newest_node.id, pane_node, 2.0);
-    assert_has_a11y_role(harness.window(), accesskit::Role::Row, "row 0");
-    assert_has_a11y_role(harness.window(), accesskit::Role::Row, "row 1");
-
-    let after_orders = harness.readback();
-    assert_region_changed(&before_orders, &after_orders, pane_rect, 0.001);
-    assert_region_non_uniform(&after_orders, pane_rect);
-
-    for i in 1..=(MAX_FORCE_ORDERS + 10) {
-        let ts = 1_700_000_010_000 + (i as i64) * 100;
-        let price = format!("{}.00", 70000 + i);
-        if i % 2 == 0 {
-            rig.push_force_order(
-                &rig.binance_perp_route,
-                &btc_perp_key,
-                PositionSide::Long,
-                &price,
-                "0.500",
-                ts,
-            );
-        } else {
-            rig.push_force_order(
-                &rig.okx_swap_route,
-                &eth_okx_key,
-                PositionSide::Short,
-                &price,
-                "2.00",
-                ts,
-            );
-        }
+    let route = VenueRoute::new_static(VenueId::Okx, OKX_SWAP);
+    ListingInfo {
+        key: ListingKey::new(route, inst_id),
+        kind: InstrumentKind::Perpetual,
+        status: ListingStatus::Trading,
+        base: SmolStr::new(base),
+        quote: SmolStr::new(quote),
+        settle: Some(SmolStr::new(base)),
+        display_name: SmolStr::new(format!("{base}/{quote} PERP")),
+        native_symbol: SmolStr::new(inst_id),
+        price_tick: dec(price_tick),
+        qty_step: dec(qty_step),
+        contract_size: Some(dec(ct_val)),
+        quantity_kind: QuantityKind::Contracts,
+        capabilities: PERP_CAPS,
     }
-
-    let newest_expected = format!("{}.00", 70000 + MAX_FORCE_ORDERS + 10);
-    harness.pump_until(Duration::from_secs(4), |h| {
-        h.visible_texts().iter().any(|t| t == &newest_expected)
-    });
-
-    let updated_grid_node = find_node_by_a11y(
-        harness.window(),
-        accesskit::Role::Grid,
-        "Live force orders from Binance, OKX",
-    )
-    .expect("updated grid a11y node");
-    let grid_rect = harness.rect_of(updated_grid_node.id);
-    let cx = grid_rect.origin.x.value() + grid_rect.size.width.value() * 0.5;
-    let cy = grid_rect.origin.y.value() + grid_rect.size.height.value() * 0.5;
-    harness.wheel_px(cx, cy, 0.0, 20_000.0, Modifiers::empty());
-    harness.pump_frames(3, 16.6);
-
-    let oldest_kept = format!("{}.00", 70000 + 11);
-    let dropped_oldest = format!("{}.00", 70000 + 10);
-    assert_contains_text(harness.window(), &oldest_kept);
-    assert_not_contains_text(harness.window(), &dropped_oldest);
-    assert_not_contains_text(harness.window(), "65432.10");
-
-    assert_no_visible_text_overlap(harness.window());
-    assert!(harness.pump_until_idle(120).idle);
 }
 
-#[test]
-fn stream_error_resilience_total_failure_retry_and_partial_venue_isolation() {
-    let rig_slot: Arc<Mutex<Option<Arc<FakeForceOrderRig>>>> = Arc::new(Mutex::new(None));
-    let rig_init = Arc::clone(&rig_slot);
-    let btc_key_slot: Arc<Mutex<Option<ListingKey>>> = Arc::new(Mutex::new(None));
-    let btc_key_init = Arc::clone(&btc_key_slot);
-
-    let mut harness = WidgetTestHarness::for_widget::<ForceOrderWidget>(
-        ForceOrderConfig,
-        move |_rt, services, _host| {
-            let rig = Arc::new(FakeForceOrderRig::new());
-            let btc = binance_perp_entry(
-                &rig.binance_perp_route,
-                "BTC",
-                "USDT",
-                "BTCUSDT",
-                "0.01",
-                "0.001",
-            );
-            *btc_key_init.lock() = Some(btc.key.clone());
-            rig.set_subscribe_err(rig.binance_perp_route.clone(), MarketError::ServiceClosed);
-            rig.load_binance(vec![btc]);
-            register_rig(services, &rig);
-            *rig_init.lock() = Some(rig);
-        },
-    );
-
-    let rig = rig_slot.lock().clone().expect("rig");
-    let btc_key = btc_key_slot.lock().clone().expect("btc key");
-
-    harness.pump_until(Duration::from_secs(3), |h| {
-        h.visible_texts()
-            .iter()
-            .any(|t| t.contains("Binance · Perp") && t.contains("service is closed"))
-    });
-    assert_has_a11y_role(harness.window(), accesskit::Role::Button, "Retry");
-    assert_no_visible_text_overlap(harness.window());
-
-    let sub_before_retry = rig.subscribe_count(&rig.binance_perp_route);
-    rig.clear_subscribe_err(&rig.binance_perp_route);
-    harness.click_a11y(accesskit::Role::Button, "Retry");
-
-    harness.pump_until(Duration::from_secs(3), |h| {
-        rig.subscribe_count(&rig.binance_perp_route) > sub_before_retry
-            && h.visible_texts().iter().any(|t| t.contains("No data"))
-    });
-
-    rig.push_force_order(
-        &rig.binance_perp_route,
-        &btc_key,
-        PositionSide::Long,
-        "61000.00",
-        "0.750",
-        1_700_000_100_000,
-    );
-    harness.pump_until(Duration::from_secs(3), |h| {
-        h.visible_texts().iter().any(|t| t.contains("61000.00"))
-    });
-
-    let eth = okx_swap_entry(
-        &rig.okx_swap_route,
-        "ETH",
-        "USDT",
-        "ETH-USDT-SWAP",
-        "0.01",
-        "0.01",
-    );
-    let eth_key = eth.key.clone();
-    rig.load_okx(vec![eth]);
-    harness.bump_catalog();
-    harness.pump_until(Duration::from_secs(3), |_| {
-        rig.has_channel(&rig.okx_swap_route)
-    });
-
-    rig.push_force_order(
-        &rig.okx_swap_route,
-        &eth_key,
-        PositionSide::Short,
-        "3100.50",
-        "4.00",
-        1_700_000_101_000,
-    );
-    harness.pump_until(Duration::from_secs(3), |h| {
-        h.visible_texts().iter().any(|t| t.contains("3100.50"))
-    });
-
-    let binance_subs_before_partial = rig.subscribe_count(&rig.binance_perp_route);
-    let okx_subs_before_partial = rig.subscribe_count(&rig.okx_swap_route);
-    rig.close_stream(&rig.okx_swap_route, StreamCloseReason::ServiceClosed);
-
-    harness.pump_until(Duration::from_secs(3), |h| {
-        h.visible_texts()
-            .iter()
-            .any(|t| t.contains("OKX · Swap") && t.contains("service is closed"))
-    });
-    assert_has_a11y_role(harness.window(), accesskit::Role::Alert, "OKX · Swap");
-    assert_has_a11y_role(harness.window(), accesskit::Role::Button, "Retry");
-    assert_contains_text(harness.window(), "61000.00");
-    assert_contains_text(harness.window(), "3100.50");
-
-    rig.push_force_order(
-        &rig.binance_perp_route,
-        &btc_key,
-        PositionSide::Long,
-        "62222.25",
-        "1.500",
-        1_700_000_102_000,
-    );
-    harness.pump_until(Duration::from_secs(3), |h| {
-        h.visible_texts().iter().any(|t| t.contains("62222.25"))
-    });
-    assert_no_visible_text_overlap(harness.window());
-
-    harness.click_a11y(accesskit::Role::Button, "Retry");
-    harness.pump_until(Duration::from_secs(3), |h| {
-        rig.subscribe_count(&rig.okx_swap_route) > okx_subs_before_partial
-            && !h
-                .visible_texts()
-                .iter()
-                .any(|t| t.contains("service is closed"))
-    });
-    assert_eq!(
-        rig.subscribe_count(&rig.binance_perp_route),
-        binance_subs_before_partial
-    );
-
-    rig.push_force_order(
-        &rig.okx_swap_route,
-        &eth_key,
-        PositionSide::Short,
-        "3222.75",
-        "6.50",
-        1_700_000_103_000,
-    );
-    harness.pump_until(Duration::from_secs(3), |h| {
-        h.visible_texts().iter().any(|t| t.contains("3222.75"))
-    });
-
-    assert_no_visible_text_overlap(harness.window());
-    assert!(harness.pump_until_idle(120).idle);
-}
-
-#[test]
-fn virtualized_wheel_scrolling_pointer_hover_and_row_selection() {
-    let rig_slot: Arc<Mutex<Option<Arc<FakeForceOrderRig>>>> = Arc::new(Mutex::new(None));
-    let rig_init = Arc::clone(&rig_slot);
-    let btc_key_slot: Arc<Mutex<Option<ListingKey>>> = Arc::new(Mutex::new(None));
-    let btc_key_init = Arc::clone(&btc_key_slot);
-
-    let mut harness = WidgetTestHarness::for_widget::<ForceOrderWidget>(
-        ForceOrderConfig,
-        move |_rt, services, _host| {
-            let rig = Arc::new(FakeForceOrderRig::new());
-            let btc = binance_perp_entry(
-                &rig.binance_perp_route,
-                "BTC",
-                "USDT",
-                "BTCUSDT",
-                "0.01",
-                "0.001",
-            );
-            *btc_key_init.lock() = Some(btc.key.clone());
-            rig.load_binance(vec![btc]);
-            register_rig(services, &rig);
-            *rig_init.lock() = Some(rig);
-        },
-    );
-
-    let rig = rig_slot.lock().clone().expect("rig");
-    let btc_key = btc_key_slot.lock().clone().expect("btc key");
-
-    harness.pump_until(Duration::from_secs(3), |_| {
-        rig.has_channel(&rig.binance_perp_route)
-    });
-
-    for i in 1..=60 {
-        let price = format!("{}.00", 50000 + i);
-        rig.push_force_order(
-            &rig.binance_perp_route,
-            &btc_key,
-            if i % 2 == 0 {
-                PositionSide::Long
-            } else {
-                PositionSide::Short
-            },
-            &price,
-            "1.000",
-            1_700_000_200_000 + (i as i64) * 500,
-        );
+fn binance_spot_listing(symbol: &str, base: &str, quote: &str) -> ListingInfo {
+    let route = VenueRoute::new_static(VenueId::Binance, BINANCE_SPOT);
+    ListingInfo {
+        key: ListingKey::new(route, symbol),
+        kind: InstrumentKind::Spot,
+        status: ListingStatus::Trading,
+        base: SmolStr::new(base),
+        quote: SmolStr::new(quote),
+        settle: None,
+        display_name: SmolStr::new(format!("{base}/{quote}")),
+        native_symbol: SmolStr::new(symbol),
+        price_tick: dec("0.01"),
+        qty_step: dec("0.001"),
+        contract_size: None,
+        quantity_kind: QuantityKind::BaseUnits,
+        capabilities: SPOT_CAPS,
     }
-
-    harness.pump_until(Duration::from_secs(3), |h| {
-        h.visible_texts().iter().any(|t| t == "50060.00")
-    });
-    assert_not_contains_text(harness.window(), "50001.00");
-    assert!(harness.pump_until_idle(120).idle);
-
-    let grid_node = find_node_by_a11y(
-        harness.window(),
-        accesskit::Role::Grid,
-        "Live force orders from Binance, OKX",
-    )
-    .expect("grid node");
-    let grid_rect = harness.rect_of(grid_node.id);
-    let cx = grid_rect.origin.x.value() + grid_rect.size.width.value() * 0.5;
-    let cy = grid_rect.origin.y.value() + grid_rect.size.height.value() * 0.5;
-
-    let before_scroll = harness.readback();
-    harness.wheel_px(cx, cy, 0.0, 900.0, Modifiers::empty());
-    harness.pump_frames(3, 16.6);
-    assert_not_contains_text(harness.window(), "50060.00");
-    let after_scroll = harness.readback();
-    assert_region_changed(&before_scroll, &after_scroll, grid_rect, 0.005);
-
-    harness.wheel_px(cx, cy, 0.0, -1500.0, Modifiers::empty());
-    harness.pump_frames(3, 16.6);
-    assert_contains_text(harness.window(), "50060.00");
-    assert!(harness.pump_until_idle(120).idle);
-
-    let row0 = find_node_by_a11y(harness.window(), accesskit::Role::Row, "row 0").expect("row 0");
-    let row0_rect = harness.rect_of(row0.id);
-    let row0_cx = row0_rect.origin.x.value() + row0_rect.size.width.value() * 0.5;
-    let row0_cy = row0_rect.origin.y.value() + row0_rect.size.height.value() * 0.5;
-
-    let before_hover = harness.readback();
-    harness.hover(row0_cx, row0_cy);
-    harness.pump_frames(2, 16.6);
-    let after_hover = harness.readback();
-    assert_region_changed(&before_hover, &after_hover, row0_rect, 0.01);
-
-    harness.click(row0_cx, row0_cy);
-    harness.pump_frames(2, 16.6);
-    let after_select = harness.readback();
-    assert_region_changed(&after_hover, &after_select, row0_rect, 0.01);
-
-    harness.click(row0_cx, row0_cy);
-    harness.pump_frames(2, 16.6);
-    let after_deselect = harness.readback();
-    assert_region_changed(&after_select, &after_deselect, row0_rect, 0.01);
-
-    assert_no_visible_text_overlap(harness.window());
-    assert!(harness.pump_until_idle(120).idle);
 }
 
-#[test]
-fn timezone_market_color_scheme_warm_cache_and_standard_ui_gates() {
+fn make_harness(
+    rig: Arc<FakeForceOrderRig>,
+    sound: Option<Arc<SpySoundPlayer>>,
+    config: ForceOrderConfig,
+    size: (f32, f32),
+) -> WidgetTestHarness {
     let mut registry = WidgetRegistry::new();
     registry
         .register_widget::<ForceOrderWidget>()
         .expect("register force_order");
-
-    let ws_a = WorkspaceId::generate();
-    let ws_b = WorkspaceId::generate();
-    let pane_a = PaneId::generate();
-    let encoded_cfg = VersionedWidgetConfig::encode(&ForceOrderConfig).expect("encode config");
-
-    let document = WorkspacesDocument {
+    let pane_id = PaneId::generate();
+    let pane = PaneSpec {
+        id: pane_id,
+        content: PaneContentSpec::Widget {
+            widget_id: SmolStr::new(ForceOrderWidget::DESCRIPTOR.id.as_str()),
+            config: Some(VersionedWidgetConfig::encode(&config).expect("encode config")),
+        },
+        follow_group: None,
+    };
+    let ws_id = WorkspaceId::generate();
+    let doc = WorkspacesDocument {
         schema_version: WORKSPACES_SCHEMA_VERSION,
-        active: Some(ws_a.clone()),
-        entries: vec![
-            WorkspaceEntry {
-                id: ws_a.clone(),
-                name: SmolStr::new_static("Liquidations"),
-                layout: WorkspaceLayout::Pane {
-                    pane: PaneSpec {
-                        id: pane_a.clone(),
-                        content: PaneContentSpec::Widget {
-                            widget_id: SmolStr::new_static("kytrix.force_order"),
-                            config: Some(encoded_cfg),
-                        },
-                        follow_group: None,
-                    },
-                },
-            },
-            WorkspaceEntry {
-                id: ws_b.clone(),
-                name: SmolStr::new_static("Other"),
-                layout: WorkspaceLayout::single_empty_pane(),
-            },
-        ],
+        active: Some(ws_id.clone()),
+        entries: vec![WorkspaceEntry {
+            id: ws_id,
+            name: SmolStr::new_static("ForceOrderTest"),
+            layout: WorkspaceLayout::Pane { pane },
+        }],
         widget_defaults: Default::default(),
     };
-
-    let rig_slot: Arc<Mutex<Option<Arc<FakeForceOrderRig>>>> = Arc::new(Mutex::new(None));
-    let rig_init = Arc::clone(&rig_slot);
-    let keys_slot: Arc<Mutex<Option<(ListingKey, ListingKey)>>> = Arc::new(Mutex::new(None));
-    let keys_init = Arc::clone(&keys_slot);
-
-    let mut harness = WidgetTestHarness::for_workspace(
+    WidgetTestHarness::for_workspace(
         registry,
-        document,
-        LogicalSize::new(px(1280.0), px(800.0)),
+        doc,
+        LogicalSize::new(px(size.0), px(size.1)),
         HeadlessBackend::WgpuAuto,
-        move |_rt, services, _host| {
-            let rig = Arc::new(FakeForceOrderRig::new());
-            let btc = binance_perp_entry(
-                &rig.binance_perp_route,
-                "BTC",
-                "USDT",
-                "BTCUSDT",
-                "0.01",
-                "0.001",
-            );
-            let eth = okx_swap_entry(
-                &rig.okx_swap_route,
-                "ETH",
-                "USDT",
-                "ETH-USDT-SWAP",
-                "0.01",
-                "0.01",
-            );
-            *keys_init.lock() = Some((btc.key.clone(), eth.key.clone()));
-            rig.load_binance(vec![btc]);
-            rig.load_okx(vec![eth]);
-            register_rig(services, &rig);
-            *rig_init.lock() = Some(rig);
+        move |_, services, _| {
+            services.insert::<dyn CatalogReader>(Arc::clone(&rig) as Arc<dyn CatalogReader>);
+            services.insert::<dyn MarketDataSource>(Arc::clone(&rig) as Arc<dyn MarketDataSource>);
+            if let Some(spy) = &sound {
+                services.insert(Arc::new(ForceOrderSoundPlayerHandle::from_arc(
+                    Arc::clone(spy) as Arc<dyn ForceOrderSoundPlayer>,
+                )));
+            }
+        },
+    )
+}
+
+fn widget_ref(h: &WidgetTestHarness) -> &ForceOrderWidget {
+    h.manager
+        .stage()
+        .pane_widget_ref::<ForceOrderWidget>(&h.primary_pane)
+        .expect("force_order widget mounted")
+}
+
+fn right_click(h: &mut WidgetTestHarness, x: f32, y: f32) {
+    let pos = LogicalPoint::new(px(x), px(y));
+    h.headless.inject_input(
+        h.win,
+        InputKind::PointerMove {
+            position: pos,
+            modifiers: Modifiers::empty(),
         },
     );
+    h.headless.inject_input(
+        h.win,
+        InputKind::PointerDown {
+            position: pos,
+            button: PointerButton::Secondary,
+            modifiers: Modifiers::empty(),
+        },
+    );
+    h.headless.inject_input(
+        h.win,
+        InputKind::PointerUp {
+            position: pos,
+            button: PointerButton::Secondary,
+            modifiers: Modifiers::empty(),
+        },
+    );
+    h.pump_frame(16.6);
+}
 
-    let rig = rig_slot.lock().clone().expect("rig");
-    let (btc_key, eth_key) = keys_slot.lock().clone().expect("listing keys");
+#[test]
+fn engine_normalizes_base_linear_inverse_and_quote_quantities() {
+    let mut engine = ForceOrderEngine::new();
+    let bin_btc = binance_perp_listing("BTCUSDT", "BTC", "USDT", "0.1", "0.001");
+    let okx_lin = okx_linear_swap_listing("BTC-USDT-SWAP", "BTC", "USDT", "0.1", "1", "0.01");
+    let okx_inv = okx_inverse_swap_listing("BTC-USD-SWAP", "BTC", "USD", "0.1", "1", "100");
+    let mut quote_info = binance_perp_listing("ETHUSDT", "ETH", "USDT", "0.01", "1");
+    quote_info.quantity_kind = QuantityKind::QuoteNotional;
 
-    harness.pump_until(Duration::from_secs(3), |_| {
+    let id_bin = engine.intern_listing(&bin_btc);
+    let id_lin = engine.intern_listing(&okx_lin);
+    let id_inv = engine.intern_listing(&okx_inv);
+    let id_q = engine.intern_listing(&quote_info);
+
+    let (b_qty, b_notional, _) =
+        normalize_order_quantities(dec("50000"), dec("2.5"), engine.listing(id_bin).unwrap());
+    assert_eq!(b_qty, dec("2.5"));
+    assert_eq!(b_notional, dec("125000"));
+
+    let (l_qty, l_notional, _) =
+        normalize_order_quantities(dec("50000"), dec("250"), engine.listing(id_lin).unwrap());
+    assert_eq!(l_qty, dec("2.50"));
+    assert_eq!(l_notional, dec("125000.00"));
+
+    let (i_qty, i_notional, _) =
+        normalize_order_quantities(dec("50000"), dec("1250"), engine.listing(id_inv).unwrap());
+    assert_eq!(i_notional, dec("125000"));
+    assert_eq!(i_qty, dec("2.5"));
+
+    let (q_qty, q_notional, _) =
+        normalize_order_quantities(dec("2500"), dec("5000"), engine.listing(id_q).unwrap());
+    assert_eq!(q_notional, dec("5000"));
+    assert_eq!(q_qty, dec("2"));
+}
+
+#[test]
+fn engine_preserves_raw_orders_without_aggregation_and_evicts_at_2k() {
+    let mut engine = ForceOrderEngine::new();
+    let bin_btc = binance_perp_listing("BTCUSDT", "BTC", "USDT", "0.1", "0.001");
+    let _ = engine.intern_listing(&bin_btc);
+    let mut flash = Vec::new();
+    let mut audio = Vec::new();
+
+    let identical: Vec<ForceOrder> = (0..5)
+        .map(|_| ForceOrder {
+            listing: bin_btc.key.clone(),
+            position_side: PositionSide::Long,
+            price: dec("60000.0"),
+            quantity: dec("0.500"),
+            timestamp: ts(1_700_000_000_000),
+        })
+        .collect();
+    engine.ingest_live_batch(&identical, 0.0, &mut flash, &mut audio);
+    assert_eq!(engine.raw_len(), 5);
+    assert_eq!(engine.unified_rows().len(), 5);
+
+    let batch: Vec<ForceOrder> = (1..=2_500_i64)
+        .map(|i| ForceOrder {
+            listing: bin_btc.key.clone(),
+            position_side: if i % 2 == 0 {
+                PositionSide::Short
+            } else {
+                PositionSide::Long
+            },
+            price: dec("60000.0"),
+            quantity: dec("0.100"),
+            timestamp: ts(1_700_000_000_000 + i * 10),
+        })
+        .collect();
+    engine.ingest_live_batch(&batch, 1.0, &mut flash, &mut audio);
+    assert_eq!(engine.raw_len(), MAX_RAW_ORDERS);
+    assert_eq!(engine.unified_rows().len(), MAX_RAW_ORDERS);
+    assert_eq!(
+        engine.unified_rows().front().unwrap().timestamp,
+        ts(1_700_000_000_000 + 2_500 * 10)
+    );
+    assert_eq!(
+        engine.unified_rows().back().unwrap().timestamp,
+        ts(1_700_000_000_000 + 501 * 10)
+    );
+}
+
+#[test]
+fn engine_hybrid_whale_tier_rules_and_rolling_window_stats_accuracy() {
+    let mut engine = ForceOrderEngine::new();
+    let bin_btc = binance_perp_listing("BTCUSDT", "BTC", "USDT", "0.1", "0.001");
+    let okx_sol = okx_linear_swap_listing("SOL-USDT-SWAP", "SOL", "USDT", "0.01", "1", "1");
+    let _ = engine.intern_listing(&bin_btc);
+    let _ = engine.intern_listing(&okx_sol);
+
+    let mut flash = Vec::new();
+    let mut audio = Vec::new();
+    let base_ts = 1_700_000_000_000_i64;
+
+    let mut orders = Vec::new();
+    for i in 0..20_i64 {
+        orders.push(ForceOrder {
+            listing: bin_btc.key.clone(),
+            position_side: PositionSide::Long,
+            price: dec("50000"),
+            quantity: dec("0.200"),
+            timestamp: ts(base_ts + i * 1_000),
+        });
+    }
+    engine.ingest_live_batch(&orders, 0.0, &mut flash, &mut audio);
+    let scale = engine.scale_metrics();
+    assert!((scale.mean_notional - 10_000.0).abs() < 1.0);
+    assert_eq!(scale.tier_for(45_000.0), LiquidationTier::Normal);
+    assert_eq!(scale.tier_for(60_000.0), LiquidationTier::Large);
+    assert_eq!(scale.tier_for(100_000.0), LiquidationTier::Large);
+    assert_eq!(scale.tier_for(500_000.0), LiquidationTier::Whale);
+
+    let mut engine2 = ForceOrderEngine::new();
+    let _ = engine2.intern_listing(&bin_btc);
+    let _ = engine2.intern_listing(&okx_sol);
+    let t0 = 1_700_000_000_000_i64;
+    let timed = vec![
+        ForceOrder {
+            listing: bin_btc.key.clone(),
+            position_side: PositionSide::Short,
+            price: dec("10000"),
+            quantity: dec("1"),
+            timestamp: ts(t0),
+        },
+        ForceOrder {
+            listing: bin_btc.key.clone(),
+            position_side: PositionSide::Long,
+            price: dec("20000"),
+            quantity: dec("1"),
+            timestamp: ts(t0 + 60 * 60_000),
+        },
+        ForceOrder {
+            listing: okx_sol.key.clone(),
+            position_side: PositionSide::Short,
+            price: dec("100"),
+            quantity: dec("300"),
+            timestamp: ts(t0 + 80 * 60_000),
+        },
+        ForceOrder {
+            listing: bin_btc.key.clone(),
+            position_side: PositionSide::Long,
+            price: dec("40000"),
+            quantity: dec("1"),
+            timestamp: ts(t0 + 88 * 60_000),
+        },
+    ];
+    engine2.ingest_live_batch(&timed, 10.0, &mut flash, &mut audio);
+
+    let w5 = engine2.window_summary(StatsTimeWindow::Minute5);
+    assert!((w5.short_usd - 0.0).abs() < 1e-3);
+    assert!((w5.long_usd - 40_000.0).abs() < 1e-3);
+
+    let w15 = engine2.window_summary(StatsTimeWindow::Minute15);
+    assert!((w15.short_usd - 30_000.0).abs() < 1e-3);
+    assert!((w15.long_usd - 40_000.0).abs() < 1e-3);
+
+    let w1h = engine2.window_summary(StatsTimeWindow::Hour1);
+    assert!((w1h.short_usd - 30_000.0).abs() < 1e-3);
+    assert!((w1h.long_usd - 60_000.0).abs() < 1e-3);
+
+    let wall = engine2.window_summary(StatsTimeWindow::All);
+    assert!((wall.short_usd - 40_000.0).abs() < 1e-3);
+    assert!((wall.long_usd - 60_000.0).abs() < 1e-3);
+
+    engine2.apply_filters(&[VenueId::Okx], "", MinNotionalFilter::All);
+    let w15_no_okx = engine2.window_summary(StatsTimeWindow::Minute15);
+    assert!((w15_no_okx.short_usd - 0.0).abs() < 1e-3);
+    assert!((w15_no_okx.long_usd - 40_000.0).abs() < 1e-3);
+
+    engine2.apply_filters(&[], "SOL", MinNotionalFilter::All);
+    let wall_sol = engine2.window_summary(StatsTimeWindow::All);
+    assert!((wall_sol.short_usd - 30_000.0).abs() < 1e-3);
+    assert!((wall_sol.long_usd - 0.0).abs() < 1e-3);
+
+    let expired = engine2.advance_stats_clock(t0 + 96 * 60_000, StatsTimeWindow::Minute15);
+    assert!(expired);
+    let w15_after_expiry = engine2.window_summary(StatsTimeWindow::Minute15);
+    assert!((w15_after_expiry.short_usd - 0.0).abs() < 1e-3);
+}
+
+#[test]
+fn formatting_and_sound_throttle_helpers_behave_accurately() {
+    assert_eq!(format_order_price(dec("68123.45"), Some(1)), "68123.5");
+    assert_eq!(format_order_base_qty(dec("1.500"), Some(3)), "1.500");
+    assert_eq!(format_usd_notional_compact(42.5), "$42.50");
+    assert_eq!(format_usd_notional_compact(420.0), "$420");
+    assert_eq!(format_usd_notional_compact(128_500.0), "$128.50K");
+    assert_eq!(format_usd_notional_compact(2_450_000.0), "$2.45M");
+    assert_eq!(format_usd_notional_exact(dec("128450.25")), "$128,450.25");
+
+    let utc = UtcOffset::UTC;
+    let t = ts(1_700_000_123_456);
+    assert_eq!(format_time_sec(t, utc).len(), 8);
+    assert_eq!(format_time_ms(t, utc).len(), 12);
+    assert!(format_time_ms(t, utc).ends_with(".456"));
+
+    let mut throttle = CascadeSoundThrottle::new();
+    let t0 = std::time::Instant::now();
+    assert!(throttle.allows(t0, AlertToneKind::ShortLiquidated));
+    assert!(!throttle.allows(
+        t0 + Duration::from_millis(100),
+        AlertToneKind::ShortLiquidated
+    ));
+    assert!(throttle.allows(
+        t0 + Duration::from_millis(100),
+        AlertToneKind::LongLiquidated
+    ));
+    assert!(throttle.allows(t0 + Duration::from_millis(100), AlertToneKind::ShortWhale));
+    assert!(!throttle.allows(t0 + Duration::from_millis(200), AlertToneKind::ShortWhale));
+    assert!(throttle.allows(
+        t0 + Duration::from_millis(100) + WHALE_SOUND_THROTTLE,
+        AlertToneKind::ShortWhale
+    ));
+    assert!(throttle.allows(
+        t0 + Duration::from_millis(100) + NORMAL_SOUND_THROTTLE,
+        AlertToneKind::LongLiquidated
+    ));
+
+    let default_player = DefaultForceOrderSoundPlayer::new();
+    let _ = &default_player as &dyn ForceOrderSoundPlayer;
+}
+
+#[test]
+fn config_roundtrip_and_descriptor_contract() {
+    assert_eq!(ForceOrderWidget::DESCRIPTOR.instrument_role, InstrumentRole::None);
+    let mut cfg = ForceOrderConfig {
+        display_mode: ForceOrderDisplayMode::Split,
+        excluded_venues: vec![VenueId::Okx, VenueId::Binance, VenueId::Okx],
+        coin_filter: SmolStr::new_static("BTC, ETH"),
+        min_notional: MinNotionalFilter::N50K,
+        stats_window: StatsTimeWindow::Hour1,
+        audio_enabled: true,
+        audio_min_notional: AudioMinNotional::N500K,
+    };
+    cfg.normalize();
+    assert_eq!(cfg.excluded_venues, vec![VenueId::Binance, VenueId::Okx]);
+    let json = serde_json::to_string(&cfg).expect("serialize");
+    let decoded: ForceOrderConfig = serde_json::from_str(&json).expect("deserialize");
+    assert_eq!(decoded, cfg);
+}
+
+#[test]
+fn right_alignment_unified_symbol_venue_icon_and_color_semantics() {
+    let rig = Arc::new(FakeForceOrderRig::new());
+    let bin_btc = binance_perp_listing("BTCUSDT", "BTC", "USDT", "0.1", "0.001");
+    let okx_btc_inv = okx_inverse_swap_listing("BTC-USD-SWAP", "BTC", "USD", "0.1", "1", "100");
+    rig.load_binance(vec![bin_btc.clone()]);
+    rig.load_okx(vec![okx_btc_inv.clone()]);
+
+    let mut h = make_harness(Arc::clone(&rig), None, ForceOrderConfig::default(), (760.0, 520.0));
+    h.pump_until(Duration::from_secs(3), |_| {
         rig.has_channel(&rig.binance_perp_route) && rig.has_channel(&rig.okx_swap_route)
     });
 
     rig.push_force_order(
         &rig.binance_perp_route,
-        &btc_key,
-        PositionSide::Long,
-        "68000.50",
-        "2.500",
-        1_700_000_000_123,
+        &bin_btc.key,
+        PositionSide::Short,
+        "68000.0",
+        "2.000",
+        1_700_000_001_000,
     );
     rig.push_force_order(
         &rig.okx_swap_route,
-        &eth_key,
-        PositionSide::Short,
-        "3600.25",
-        "15.00",
-        1_700_000_001_456,
+        &okx_btc_inv.key,
+        PositionSide::Long,
+        "67500.0",
+        "1350",
+        1_700_000_002_000,
     );
 
-    harness.pump_until(Duration::from_secs(3), |h| {
-        let texts = h.visible_texts();
-        texts.iter().any(|t| t == "22:13:20.123") && texts.iter().any(|t| t == "22:13:21.456")
+    h.pump_until(Duration::from_secs(3), |harness| {
+        let texts = harness.visible_texts();
+        texts.iter().any(|t| t.contains("BTC/USDT:USDT"))
+            && texts.iter().any(|t| t.contains("BTC/USD:BTC"))
     });
-    assert!(harness.pump_until_idle(120).idle);
+    h.pump_until_idle(60);
 
-    harness.set_time_zone(UtcOffset::from_hms(8, 0, 0).expect("utc+8"));
-    assert_contains_text(harness.window(), "06:13:20.123");
-    assert_contains_text(harness.window(), "06:13:21.456");
-    assert_not_contains_text(harness.window(), "22:13:20.123");
-    harness.set_time_zone(UtcOffset::UTC);
-    assert_contains_text(harness.window(), "22:13:20.123");
+    let img = h.readback();
+    assert_not_blank(&img);
+    assert_no_visible_text_overlap(h.window());
+    assert_not_contains_text(h.window(), "Binance · Perp");
+    assert_not_contains_text(h.window(), "OKX · Swap");
+    assert_contains_text(h.window(), "BTC/USDT:USDT");
+    assert_contains_text(h.window(), "BTC/USD:BTC");
+    assert_contains_text(h.window(), "$135.00K");
+    assert_contains_text(h.window(), "$136.00K");
 
-    let intl_theme = harness.host.current_theme(harness.headless.reactive());
-    let btc_pair_node = find_node_by_text(harness.window(), "BTC").expect("btc pair node");
-    let eth_pair_node = find_node_by_text(harness.window(), "ETH").expect("eth pair node");
-    let text_color_of = |w: &ui::app::Window, id: ui::tree::NodeId| {
-        w.text_content(id)
-            .and_then(|c| c.style_override.as_ref())
-            .map(|s| s.color)
-            .expect("text style color")
-    };
-    assert_eq!(
-        text_color_of(harness.window(), btc_pair_node.id),
-        intl_theme.palette.market_up
-    );
-    assert_eq!(
-        text_color_of(harness.window(), eth_pair_node.id),
-        intl_theme.palette.market_down
-    );
+    let w = widget_ref(&h);
+    assert_eq!(w.width_tier(), UnifiedWidthTier::Wide);
+    let body_root = w.body_root_node();
+    let (_, h_price, h_qty, h_notional, h_time) = w.single_header_nodes();
+    let (_, c_price, c_qty, c_notional, c_time) = w.lane_row_cells(StreamLane::Primary, 0).unwrap();
 
-    let pane_node = harness
-        .manager
-        .stage()
-        .pane_container(&pane_a)
-        .expect("pane container");
-    let pane_rect = harness.rect_of(pane_node);
-    let before_scheme_swap = harness.readback();
-
-    {
-        let (window, reactive) = harness
-            .headless
-            .window_and_reactive_mut(harness.win)
-            .expect("window");
-        let mut cfg = harness.host.theme.get_untracked(reactive).config;
-        cfg.market_scheme = MarketColorScheme::Asia;
-        harness.host.theme.set_config(reactive, cfg);
-        harness
-            .manager
-            .refresh_theme_or_locale(window, reactive, &harness.host);
+    for (hdr, cell) in [
+        (h_price, c_price),
+        (h_qty, c_qty),
+        (h_notional, c_notional),
+        (h_time, c_time),
+    ] {
+        let hr = h.rect_of(hdr);
+        let cr = h.rect_of(cell);
+        assert_contained_within(h.window(), cell, body_root, 1.0);
+        let h_right = hr.origin.x.value() + hr.size.width.value();
+        let c_right = cr.origin.x.value() + cr.size.width.value();
+        assert!(
+            (h_right - c_right).abs() <= 1.0,
+            "right edge mismatch: hdr={h_right} cell={c_right}"
+        );
+        let tc = h.window().text_content(cell).expect("cell text");
+        assert_eq!(tc.style_override.as_ref().unwrap().align, TextAlign::End);
     }
-    harness.pump_frame(16.6);
 
-    let asia_theme = harness.host.current_theme(harness.headless.reactive());
-    assert_ne!(asia_theme.palette.market_up, intl_theme.palette.market_up);
-    let btc_asia = find_node_by_text(harness.window(), "BTC").expect("btc asia");
-    let eth_asia = find_node_by_text(harness.window(), "ETH").expect("eth asia");
-    assert_eq!(
-        text_color_of(harness.window(), btc_asia.id),
-        asia_theme.palette.market_up
-    );
-    assert_eq!(
-        text_color_of(harness.window(), eth_asia.id),
-        asia_theme.palette.market_down
-    );
-    let after_scheme_swap = harness.readback();
-    assert_region_changed(&before_scheme_swap, &after_scheme_swap, pane_rect, 0.0005);
+    let icon0 = h
+        .window()
+        .image_content(w.lane_row_venue_icon(StreamLane::Primary, 0).unwrap())
+        .unwrap();
+    let icon1 = h
+        .window()
+        .image_content(w.lane_row_venue_icon(StreamLane::Primary, 1).unwrap())
+        .unwrap();
+    assert_eq!(icon0.resource_id, IconName::BrandOkx.resource_id());
+    assert_eq!(icon1.resource_id, IconName::BrandBinance.resource_id());
 
-    {
-        let (window, reactive) = harness
-            .headless
-            .window_and_reactive_mut(harness.win)
-            .expect("window");
-        let mut cfg = harness.host.theme.get_untracked(reactive).config;
-        cfg.market_scheme = MarketColorScheme::International;
-        harness.host.theme.set_config(reactive, cfg);
-        harness
-            .manager
-            .refresh_theme_or_locale(window, reactive, &harness.host);
+    for scheme in [MarketColorScheme::International, MarketColorScheme::Asia] {
+        h.set_market_scheme(scheme);
+        h.pump_until_idle(40);
+        let theme = {
+            let (_, reactive) = h.headless.window_and_reactive_mut(h.win).unwrap();
+            h.host.current_theme(reactive)
+        };
+        let w = widget_ref(&h);
+        let (_, long_price_node, _, _, _) = w.lane_row_cells(StreamLane::Primary, 0).unwrap();
+        let (_, short_price_node, _, _, _) = w.lane_row_cells(StreamLane::Primary, 1).unwrap();
+        let long_col = h
+            .window()
+            .text_content(long_price_node)
+            .unwrap()
+            .style_override
+            .as_ref()
+            .unwrap()
+            .color;
+        let short_col = h
+            .window()
+            .text_content(short_price_node)
+            .unwrap()
+            .style_override
+            .as_ref()
+            .unwrap()
+            .color;
+        assert_eq!(short_col, theme.market_color(true));
+        assert_eq!(long_col, theme.market_color(false));
     }
-    harness.pump_frame(16.6);
 
-    {
-        let (window, reactive) = harness
-            .headless
-            .window_and_reactive_mut(harness.win)
-            .expect("window");
-        assert!(harness.manager.switch_workspace(
-            &ws_b,
-            window,
-            reactive,
-            &harness.registry,
-            &harness.host,
-        ));
-    }
-    harness.pump_frame(16.6);
-    assert_not_contains_text(harness.window(), "68000.50");
+    h.resize(340.0, 480.0);
+    h.pump_until_idle(40);
+    assert_eq!(widget_ref(&h).width_tier(), UnifiedWidthTier::Narrow);
+    assert_no_visible_text_overlap(h.window());
+}
 
-    {
-        let (window, reactive) = harness
-            .headless
-            .window_and_reactive_mut(harness.win)
-            .expect("window");
-        assert!(harness.manager.switch_workspace(
-            &ws_a,
-            window,
-            reactive,
-            &harness.registry,
-            &harness.host,
-        ));
-    }
-    harness.pump_frame(16.6);
+#[test]
+fn display_modes_split_lanes_and_responsive_collapse() {
+    let rig = Arc::new(FakeForceOrderRig::new());
+    let bin_btc = binance_perp_listing("BTCUSDT", "BTC", "USDT", "0.1", "0.001");
+    let bin_eth = binance_perp_listing("ETHUSDT", "ETH", "USDT", "0.01", "0.01");
+    rig.load_binance(vec![bin_btc.clone(), bin_eth.clone()]);
 
-    assert_contains_text(harness.window(), "68000.50");
-    assert_contains_text(harness.window(), "3600.25");
-    assert!(harness.pump_until_idle(120).idle);
+    let mut h = make_harness(Arc::clone(&rig), None, ForceOrderConfig::default(), (680.0, 500.0));
+    h.pump_until(Duration::from_secs(3), |_| rig.has_channel(&rig.binance_perp_route));
 
-    harness.set_language(Locale::ZhCn);
-    assert_contains_text(harness.window(), "路由");
-    assert_contains_text(harness.window(), "交易对");
-    assert_contains_text(harness.window(), "价格");
-    assert_contains_text(harness.window(), "数量");
-    assert_contains_text(harness.window(), "时间");
-    assert_contains_text(harness.window(), "币安");
-    assert_contains_text(harness.window(), "欧易");
-    assert_no_visible_text_overlap(harness.window());
-    harness.set_language(Locale::En);
-
-    harness.run_standard_ui_gates();
-
-    let pane_node = harness
-        .manager
-        .stage()
-        .pane_container(&pane_a)
-        .expect("pane container");
-    let pane_rect = harness.rect_of(pane_node);
-    assert_region_non_uniform(&harness.readback(), pane_rect);
-
-    assert_has_a11y_role(
-        harness.window(),
-        accesskit::Role::Grid,
-        "Live force orders from Binance, OKX",
-    );
-    assert_has_a11y_role(harness.window(), accesskit::Role::Row, "row 0");
-
-    harness.set_reduce_motion(true);
     rig.push_force_order(
         &rig.binance_perp_route,
-        &btc_key,
-        PositionSide::Long,
-        "69000.00",
-        "3.000",
-        1_700_000_005_000,
+        &bin_btc.key,
+        PositionSide::Short,
+        "68000.0",
+        "1.000",
+        1_700_000_001_000,
     );
-    harness.pump_until(Duration::from_secs(3), |h| {
-        h.visible_texts().iter().any(|t| t == "69000.00")
+    rig.push_force_order(
+        &rig.binance_perp_route,
+        &bin_eth.key,
+        PositionSide::Long,
+        "3200.00",
+        "10.00",
+        1_700_000_002_000,
+    );
+    h.pump_until(Duration::from_secs(3), |harness| {
+        harness.visible_texts().iter().any(|t| t.contains("ETH/USDT:USDT"))
     });
-    assert!(harness.pump_until_idle(10).idle);
+    h.pump_until_idle(80);
 
-    harness.set_reduce_motion(false);
+    let split_btn = widget_ref(&h).mode_button_node(ForceOrderDisplayMode::Split);
+    h.click_node(split_btn);
+    h.pump_until_idle(80);
+    assert!(widget_ref(&h).split_show_time());
+    let left_rect = h.rect_of(widget_ref(&h).lane_slot_node(StreamLane::SplitShort));
+    let right_rect = h.rect_of(widget_ref(&h).lane_slot_node(StreamLane::SplitLong));
+    assert!(left_rect.origin.x.value() < right_rect.origin.x.value());
+    let (s_sym, _, _, _, _) = widget_ref(&h).lane_row_cells(StreamLane::SplitShort, 0).unwrap();
+    let (l_sym, _, _, _, _) = widget_ref(&h).lane_row_cells(StreamLane::SplitLong, 0).unwrap();
+    assert!(h.window().text_content(s_sym).unwrap().text.contains("BTC"));
+    assert!(h.window().text_content(l_sym).unwrap().text.contains("ETH"));
+    assert_no_visible_text_overlap(h.window());
+
+    h.resize(360.0, 480.0);
+    h.pump_until_idle(40);
+    assert!(!widget_ref(&h).split_show_time());
+    assert_no_visible_text_overlap(h.window());
+
+    let shorts_btn = widget_ref(&h).mode_button_node(ForceOrderDisplayMode::ShortsOnly);
+    h.click_node(shorts_btn);
+    h.pump_until_idle(40);
+    assert_contains_text(h.window(), "BTC/USDT");
+    assert_not_contains_text(h.window(), "ETH/USDT");
+
+    let longs_btn = widget_ref(&h).mode_button_node(ForceOrderDisplayMode::LongsOnly);
+    h.click_node(longs_btn);
+    h.pump_until_idle(40);
+    assert_contains_text(h.window(), "ETH/USDT");
+    assert_not_contains_text(h.window(), "BTC/USDT");
+}
+
+#[test]
+fn multi_venue_multi_coin_min_notional_filtering_and_no_reconnect() {
+    let rig = Arc::new(FakeForceOrderRig::new());
+    let bin_btc = binance_perp_listing("BTCUSDT", "BTC", "USDT", "0.1", "0.001");
+    let bin_eth = binance_perp_listing("ETHUSDT", "ETH", "USDT", "0.01", "0.01");
+    let okx_sol = okx_linear_swap_listing("SOL-USDT-SWAP", "SOL", "USDT", "0.01", "1", "1");
+    rig.load_binance(vec![bin_btc.clone(), bin_eth.clone()]);
+    rig.load_okx(vec![okx_sol.clone()]);
+
+    let mut h = make_harness(Arc::clone(&rig), None, ForceOrderConfig::default(), (520.0, 500.0));
+    h.pump_until(Duration::from_secs(3), |_| {
+        rig.has_channel(&rig.binance_perp_route) && rig.has_channel(&rig.okx_swap_route)
+    });
+    let initial_bin_subs = rig.subscribe_count(&rig.binance_perp_route);
+    let initial_okx_subs = rig.subscribe_count(&rig.okx_swap_route);
+
+    rig.push_force_order(
+        &rig.binance_perp_route,
+        &bin_btc.key,
+        PositionSide::Long,
+        "60000.0",
+        "1.000",
+        1_700_000_001_000,
+    );
+    rig.push_force_order(
+        &rig.binance_perp_route,
+        &bin_eth.key,
+        PositionSide::Short,
+        "3000.00",
+        "0.20",
+        1_700_000_002_000,
+    );
     rig.push_force_order(
         &rig.okx_swap_route,
-        &eth_key,
+        &okx_sol.key,
         PositionSide::Short,
-        "3700.00",
-        "8.00",
-        1_700_000_006_000,
+        "150.00",
+        "100",
+        1_700_000_003_000,
     );
-    harness.pump_until(Duration::from_secs(3), |h| {
-        h.visible_texts().iter().any(|t| t == "3700.00")
+    h.pump_until(Duration::from_secs(3), |harness| {
+        harness.visible_texts().iter().any(|t| t.contains("SOL/USDT:USDT"))
     });
-    assert!(harness.pump_until_idle(120).idle);
+    h.pump_until_idle(80);
+
+    let venue_btn = widget_ref(&h).venue_btn_node();
+    h.click_node(venue_btn);
+    h.pump_until_idle(40);
+    assert!(widget_ref(&h).active_popup_root().is_some());
+    h.click_text("OKX");
+    h.pump_until_idle(40);
+    assert!(widget_ref(&h).active_popup_root().is_some());
+    assert_not_contains_text(h.window(), "SOL/USDT:USDT");
+    assert_contains_text(h.window(), "BTC/USDT:USDT");
+    assert_eq!(rig.subscribe_count(&rig.binance_perp_route), initial_bin_subs);
+    assert_eq!(rig.subscribe_count(&rig.okx_swap_route), initial_okx_subs);
+
+    rig.close_stream(&rig.okx_swap_route, StreamCloseReason::Disconnected);
+    h.pump_frames(6, 16.6);
+    assert_contains_text(h.window(), "BTC/USDT:USDT");
+
+    h.click_text("Select all venues");
+    h.pump_until_idle(40);
+    assert_contains_text(h.window(), "SOL/USDT:USDT");
+    h.key_tap(KeyCode::Escape, Modifiers::empty());
+    h.pump_until_idle(40);
+
+    let search_node = widget_ref(&h).search_text_node();
+    h.click_node(search_node);
+    h.type_text("btc, sol");
+    h.pump_frames(6, 16.6);
+    assert_contains_text(h.window(), "BTC/USDT:USDT");
+    assert_contains_text(h.window(), "SOL/USDT:USDT");
+    assert_not_contains_text(h.window(), "ETH/USDT:USDT");
+
+    let clear_btn = widget_ref(&h).clear_coin_btn_node();
+    h.click_node(clear_btn);
+    h.pump_frames(6, 16.6);
+    assert_contains_text(h.window(), "ETH/USDT:USDT");
+
+    let notional_btn = widget_ref(&h).notional_btn_node();
+    h.click_node(notional_btn);
+    h.pump_frames(6, 16.6);
+    h.click_text("≥$10K");
+    h.pump_frames(6, 16.6);
+    assert_contains_text(h.window(), "BTC/USDT:USDT");
+    assert_contains_text(h.window(), "SOL/USDT:USDT");
+    assert_not_contains_text(h.window(), "ETH/USDT:USDT");
+}
+
+#[test]
+fn scroll_anchor_jump_pill_hover_card_context_menu_and_clipboard() {
+    let rig = Arc::new(FakeForceOrderRig::new());
+    let bin_btc = binance_perp_listing("BTCUSDT", "BTC", "USDT", "0.1", "0.001");
+    let okx_eth = okx_linear_swap_listing("ETH-USDT-SWAP", "ETH", "USDT", "0.01", "1", "0.1");
+    rig.load_binance(vec![bin_btc.clone()]);
+    rig.load_okx(vec![okx_eth.clone()]);
+
+    let mut h = make_harness(Arc::clone(&rig), None, ForceOrderConfig::default(), (520.0, 360.0));
+    h.pump_until(Duration::from_secs(3), |_| {
+        rig.has_channel(&rig.binance_perp_route) && rig.has_channel(&rig.okx_swap_route)
+    });
+
+    for i in 0..40_i64 {
+        let is_okx = i % 2 == 0;
+        if is_okx {
+            rig.push_force_order(
+                &rig.okx_swap_route,
+                &okx_eth.key,
+                PositionSide::Short,
+                "3200.00",
+                "400",
+                1_700_000_000_000 + i * 100,
+            );
+        } else {
+            rig.push_force_order(
+                &rig.binance_perp_route,
+                &bin_btc.key,
+                PositionSide::Long,
+                "65000.0",
+                "1.000",
+                1_700_000_000_000 + i * 100,
+            );
+        }
+    }
+    h.pump_until(Duration::from_secs(3), |harness| {
+        harness.visible_texts().iter().any(|t| t.contains("BTC/USDT:USDT"))
+    });
+    h.pump_until_idle(60);
+
+    let slot_rect = h.rect_of(widget_ref(&h).lane_slot_node(StreamLane::Primary));
+    let cx = slot_rect.origin.x.value() + slot_rect.size.width.value() * 0.5;
+    let cy = slot_rect.origin.y.value() + 14.0;
+
+    h.hover(cx, cy);
+    h.pump_until_idle(30);
+    assert!(widget_ref(&h).hover_card_visible());
+    let card_rect = h.rect_of(widget_ref(&h).hover_card_node());
+    let vp = h.window().viewport();
+    assert!(card_rect.origin.x.value() >= 0.0);
+    assert!(card_rect.origin.y.value() >= 0.0);
+    assert!(card_rect.origin.x.value() + card_rect.size.width.value() <= vp.width.value() + 1.0);
+
+    h.wheel_px(cx, slot_rect.origin.y.value() + 80.0, 0.0, 140.0, Modifiers::empty());
+    h.pump_until_idle(30);
+    let paused_before = widget_ref(&h).scroll_state(StreamLane::Primary);
+    assert!(paused_before.is_paused());
+    let anchor = paused_before.anchor_id.expect("anchor id");
+
+    rig.push_force_order(
+        &rig.binance_perp_route,
+        &bin_btc.key,
+        PositionSide::Long,
+        "66000.0",
+        "2.000",
+        1_700_000_010_000,
+    );
+    rig.push_force_order(
+        &rig.okx_swap_route,
+        &okx_eth.key,
+        PositionSide::Short,
+        "3250.00",
+        "1000",
+        1_700_000_011_000,
+    );
+    h.pump_until(Duration::from_secs(3), |harness| {
+        widget_ref(harness)
+            .scroll_state(StreamLane::Primary)
+            .missed_live_count
+            == 2
+    });
+    let paused_after = widget_ref(&h).scroll_state(StreamLane::Primary);
+    assert_eq!(paused_after.anchor_id, Some(anchor));
+    assert_eq!(paused_after.missed_live_count, 2);
+
+    let jump_pill = widget_ref(&h).lane_jump_pill_node(StreamLane::Primary);
+    h.click_node(jump_pill);
+    h.pump_until_idle(80);
+    assert!(!widget_ref(&h).scroll_state(StreamLane::Primary).is_paused());
+
+    h.click(cx, cy);
+    h.pump_until_idle(40);
+    assert!(widget_ref(&h).selected_row_id().is_some());
+
+    right_click(&mut h, cx, cy);
+    h.pump_until_idle(40);
+    assert!(widget_ref(&h).active_popup_root().is_some());
+    h.click_text("Copy symbol");
+    h.pump_until_idle(40);
+    assert_eq!(h.spy.clipboard(), vec![SmolStr::new_static("ETH/USDT:USDT")]);
+
+    right_click(&mut h, cx, cy);
+    h.pump_until_idle(40);
+    h.click_text("Filter coin: ETH");
+    h.pump_frames(6, 16.6);
+    assert_eq!(widget_ref(&h).config().coin_filter, "ETH");
+    assert_not_contains_text(h.window(), "BTC/USDT:USDT");
+
+    right_click(&mut h, cx, cy);
+    h.pump_frames(6, 16.6);
+    h.click_text("Clear all filters");
+    h.pump_frames(6, 16.6);
+    assert!(widget_ref(&h).config().coin_filter.is_empty());
+    assert_contains_text(h.window(), "BTC/USDT:USDT");
+
+    right_click(&mut h, cx, cy);
+    h.pump_frames(6, 16.6);
+    h.click_text("Only venue: OKX");
+    h.pump_frames(6, 16.6);
+    assert_eq!(widget_ref(&h).config().excluded_venues, vec![VenueId::Binance]);
+    assert_not_contains_text(h.window(), "BTC/USDT:USDT");
+    assert_contains_text(h.window(), "ETH/USDT:USDT");
+}
+
+#[test]
+fn audio_alerts_respect_toggle_threshold_filters_and_side_tones() {
+    let rig = Arc::new(FakeForceOrderRig::new());
+    let bin_btc = binance_perp_listing("BTCUSDT", "BTC", "USDT", "0.1", "0.001");
+    let okx_sol = okx_linear_swap_listing("SOL-USDT-SWAP", "SOL", "USDT", "0.01", "1", "1");
+    rig.load_binance(vec![bin_btc.clone()]);
+    rig.load_okx(vec![okx_sol.clone()]);
+
+    let sound = Arc::new(SpySoundPlayer::default());
+    let mut h = make_harness(
+        Arc::clone(&rig),
+        Some(Arc::clone(&sound)),
+        ForceOrderConfig::default(),
+        (520.0, 480.0),
+    );
+    h.pump_until(Duration::from_secs(3), |_| {
+        rig.has_channel(&rig.binance_perp_route) && rig.has_channel(&rig.okx_swap_route)
+    });
+
+    rig.push_force_order(
+        &rig.binance_perp_route,
+        &bin_btc.key,
+        PositionSide::Short,
+        "100000.0",
+        "10.000",
+        1_700_000_001_000,
+    );
+    h.pump_until(Duration::from_secs(3), |harness| {
+        harness.visible_texts().iter().any(|t| t.contains("$1.00M"))
+    });
+    h.pump_until_idle(80);
+    assert!(sound.snapshot().is_empty());
+
+    let audio_btn = widget_ref(&h).audio_btn_node();
+    h.click_node(audio_btn);
+    h.pump_until_idle(40);
+    h.click_text("Sound off");
+    h.pump_until_idle(40);
+    assert!(widget_ref(&h).config().audio_enabled);
+    h.key_tap(KeyCode::Escape, Modifiers::empty());
+    h.pump_until_idle(40);
+
+    rig.push_force_order(
+        &rig.binance_perp_route,
+        &bin_btc.key,
+        PositionSide::Short,
+        "50000.0",
+        "1.000",
+        1_700_000_002_000,
+    );
+    h.pump_until(Duration::from_secs(3), |harness| {
+        harness.visible_texts().iter().any(|t| t.contains("$50.00K"))
+    });
+    assert!(sound.snapshot().is_empty());
+
+    rig.push_force_order(
+        &rig.binance_perp_route,
+        &bin_btc.key,
+        PositionSide::Short,
+        "50000.0",
+        "3.000",
+        1_700_000_003_000,
+    );
+    h.pump_until(Duration::from_secs(3), |_| !sound.snapshot().is_empty());
+    assert_eq!(sound.snapshot(), vec![AlertToneKind::ShortLiquidated]);
+
+    rig.push_force_order(
+        &rig.binance_perp_route,
+        &bin_btc.key,
+        PositionSide::Long,
+        "100000.0",
+        "6.000",
+        1_700_000_004_000,
+    );
+    h.pump_until(Duration::from_secs(3), |_| sound.snapshot().len() == 2);
+    assert_eq!(
+        sound.snapshot(),
+        vec![AlertToneKind::ShortLiquidated, AlertToneKind::LongWhale]
+    );
+
+    sound.clear();
+    h.pump_until_idle(80);
+    let audio_btn2 = widget_ref(&h).audio_btn_node();
+    h.click_node(audio_btn2);
+    h.pump_until_idle(40);
+    h.click_text("≥$500K");
+    h.pump_until_idle(40);
+    assert_eq!(widget_ref(&h).config().audio_min_notional, AudioMinNotional::N500K);
+    h.key_tap(KeyCode::Escape, Modifiers::empty());
+    h.pump_until_idle(40);
+
+    rig.push_force_order(
+        &rig.binance_perp_route,
+        &bin_btc.key,
+        PositionSide::Short,
+        "50000.0",
+        "4.000",
+        1_700_000_004_500,
+    );
+    h.pump_until(Duration::from_secs(3), |harness| {
+        harness.visible_texts().iter().any(|t| t.contains("$200.00K"))
+    });
+    assert!(sound.snapshot().is_empty());
+
+    let venue_btn = widget_ref(&h).venue_btn_node();
+    h.click_node(venue_btn);
+    h.pump_until_idle(80);
+    h.click_text("OKX");
+    h.pump_until_idle(80);
+    h.key_tap(KeyCode::Escape, Modifiers::empty());
+    h.pump_until_idle(80);
+
+    rig.push_force_order(
+        &rig.okx_swap_route,
+        &okx_sol.key,
+        PositionSide::Short,
+        "1000.00",
+        "600",
+        1_700_000_005_000,
+    );
+    std::thread::sleep(Duration::from_millis(30));
+    h.pump_frames(6, 16.6);
+    assert!(sound.snapshot().is_empty());
+}
+
+#[test]
+fn unloaded_retry_spot_isolation_locale_timezone_and_warm_cache() {
+    let rig = Arc::new(FakeForceOrderRig::new());
+    let mut h = make_harness(Arc::clone(&rig), None, ForceOrderConfig::default(), (520.0, 480.0));
+    h.pump_until_idle(80);
+    assert_contains_text(h.window(), "Binance");
+
+    rig.set_subscribe_err(
+        rig.binance_perp_route.clone(),
+        MarketError::Network {
+            reason: SmolStr::new_static("dns failed"),
+            retryable: true,
+        },
+    );
+    let bin_btc = binance_perp_listing("BTCUSDT", "BTC", "USDT", "0.1", "0.001");
+    rig.load_binance(vec![bin_btc.clone()]);
+    h.pump_until(Duration::from_secs(3), |harness| {
+        harness.visible_texts().iter().any(|t| t.contains("dns failed"))
+    });
+
+    rig.clear_subscribe_err(&rig.binance_perp_route);
+    let retry_node = find_node_by_a11y(h.window(), accesskit::Role::Button, "Retry")
+        .or_else(|| find_node_by_text(h.window(), "Retry"))
+        .expect("retry button");
+    h.click(
+        retry_node.x + retry_node.width * 0.5,
+        retry_node.y + retry_node.height * 0.5,
+    );
+    h.pump_until(Duration::from_secs(3), |_| rig.has_channel(&rig.binance_perp_route));
+
+    let subs_before_spot = rig.subscribe_count(&rig.binance_perp_route);
+    rig.load_binance_mixed_perp_and_spot(
+        vec![bin_btc.clone()],
+        vec![binance_spot_listing("BTCUSDT", "BTC", "USDT")],
+    );
+    h.pump_frames(6, 16.6);
+    assert_eq!(rig.subscribe_count(&rig.binance_perp_route), subs_before_spot);
+
+    rig.push_force_order(
+        &rig.binance_perp_route,
+        &bin_btc.key,
+        PositionSide::Long,
+        "61000.0",
+        "1.000",
+        1_700_000_000_000,
+    );
+    h.pump_until(Duration::from_secs(3), |harness| {
+        harness.visible_texts().iter().any(|t| t.contains("61000.0"))
+    });
+    assert_has_a11y_role(h.window(), accesskit::Role::Grid, "force orders");
+
+    h.set_language(Locale::ZhCn);
+    h.pump_until_idle(80);
+    assert_contains_text(h.window(), "价值");
+    assert_contains_text(h.window(), "全部所");
+    h.run_standard_ui_gates();
+
+    h.set_time_zone(UtcOffset::from_hms(8, 0, 0).expect("utc+8"));
+    h.pump_until_idle(80);
+    let expected_time = format_time_sec(ts(1_700_000_000_000), UtcOffset::from_hms(8, 0, 0).unwrap());
+    assert_contains_text(h.window(), expected_time.as_str());
+
+    let window_btn = widget_ref(&h).window_btn_node();
+    h.click_node(window_btn);
+    h.pump_until_idle(40);
+    h.click_text("1h");
+    h.pump_until_idle(40);
+    assert_eq!(widget_ref(&h).config().stats_window, StatsTimeWindow::Hour1);
+
+    h.set_reduce_motion(true);
+    h.pump_until_idle(40);
+    let triggers_before = widget_ref(&h).flash_triggers_total();
+    rig.push_force_order(
+        &rig.binance_perp_route,
+        &bin_btc.key,
+        PositionSide::Short,
+        "62000.0",
+        "1.000",
+        1_700_000_010_000,
+    );
+    h.pump_until(Duration::from_secs(3), |harness| {
+        harness.visible_texts().iter().any(|t| t.contains("62000.0"))
+    });
+    assert_eq!(widget_ref(&h).flash_triggers_total(), triggers_before);
 }

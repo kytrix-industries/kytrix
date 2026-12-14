@@ -705,7 +705,52 @@ widget:
       tuesday: 星期二
       wednesday: 星期三
   force_order:
+    audio_disable: 声音关闭
+    audio_enable: 声音开启
+    audio_threshold: 触发阈值
+    audio_tooltip: 大额强平声音提醒
+    badge_large: 大额
+    badge_long: 多
+    badge_short: 空
+    badge_whale: 巨鲸
+    clear_filters: 清除筛选
+    coin_placeholder: 筛选币种 (BTC, ETH)
+    context_clear_filters: 清除全部筛选
+    context_copy_symbol: 复制标的代码
+    context_filter_coin: '仅看该币种：%{coin}'
+    context_filter_venue: '仅看该交易所：%{venue}'
+    contracts_label: 原始张数
+    contracts_value: '%{count} 张 (%{size})'
+    dominance_meter: 爆空与爆多金额占比
+    empty_all_excluded: 已排除全部交易所，请调整筛选
+    empty_no_matches: 无匹配的强平订单
+    filter_all: 全部
+    filter_notional: 最小名义价值过滤
+    filter_venue: 交易所筛选
+    filter_venue_all: 全部所
+    filter_venue_count: '%{enabled}/%{total} 所'
+    filter_venue_none: 未选所
+    filter_venue_reset: 全选交易所
+    jump_latest: 最新
+    jump_latest_count: '最新 (+%{count})'
+    longs_stream: 爆多（强平卖）
+    mode_longs: 仅看爆多
+    mode_shorts: 仅看爆空
+    mode_split: 爆空/爆多双列
+    mode_unified: 全部强平
+    notional: 价值
+    notional_usd: 名义价值 (USD)
+    quantity: 数量
+    shorts_stream: 爆空（强平买）
+    side_long_liq: 爆多（强平卖出）
+    side_short_liq: 爆空（强平买入）
     table: 来自 %{markets} 的实时强平订单
+    venue: 交易所
+    window_15m: 15m
+    window_1h: 1h
+    window_5m: 5m
+    window_all: 全部
+    window_label: 统计时间窗
   global_shipping_chokepoint:
     attribution: © OpenStreetMap 贡献者
     entitlement_required: 当前账户不包含 AIS 船舶数据订阅
