@@ -20,6 +20,7 @@ use market_model::{
 use order_book::{
     OrderBookTabConfig, OrderBookWidget,
     book::{BookSide, GroupedBookSnapshot, ListingPrecision, OrderBookEngine},
+    grouping::{AdaptiveGroupingState, build_adaptive_ladder, effective_min_step},
 };
 use smol_str::SmolStr;
 use ui::{
@@ -341,16 +342,80 @@ fn perf_gate_suite() {
     let mut engine = OrderBookEngine::new();
     engine.apply_snapshot(&snap_5k);
     let mut grouped = GroupedBookSnapshot::default();
-    engine.group_into(precision, 1, 25, &mut grouped);
+    engine.group_into(
+        precision,
+        precision.price_tick,
+        precision.price_tick,
+        25,
+        &mut grouped,
+    );
 
     let group_5k_us = measure_median_us(10, 101, || {
-        engine.group_into(black_box(precision), 1, 25, &mut grouped);
+        engine.group_into(
+            black_box(precision),
+            black_box(precision.price_tick),
+            black_box(precision.price_tick),
+            25,
+            &mut grouped,
+        );
         black_box(grouped.asks.len());
     });
     metrics.push(Metric {
         name: "order_book_5k_early_exit_group_us",
         median_us: group_5k_us,
         max_us_redline: 150.0,
+    });
+
+    let ladder_cases = [
+        (VenueId::Binance, dec("0.01"), dec("60000"), dec("1000")),
+        (VenueId::Binance, dec("0.1"), dec("47600"), dec("200")),
+        (VenueId::Binance, dec("0.01"), dec("3000"), dec("150")),
+        (VenueId::Binance, dec("0.01"), dec("150"), dec("15")),
+        (
+            VenueId::Binance,
+            dec("0.00000001"),
+            dec("0.00001234"),
+            dec("0.000003"),
+        ),
+        (VenueId::Binance, dec("0.0001"), dec("1.0000"), dec("0.004")),
+        (VenueId::Hyperliquid, dec("0.1"), dec("60000"), dec("19")),
+        (VenueId::Hyperliquid, dec("0.0001"), dec("150"), dec("0.19")),
+    ];
+    let adaptive_ladder_us = measure_median_us(20, 201, || {
+        let mut total = 0usize;
+        for &(venue, tick, mid, span) in &ladder_cases {
+            let eff = effective_min_step(black_box(venue), black_box(tick), Some(black_box(mid)));
+            let ladder = build_adaptive_ladder(eff, Some(mid), black_box(span));
+            total += ladder.len();
+        }
+        black_box(total);
+    });
+    metrics.push(Metric {
+        name: "order_book_adaptive_ladder_build_us",
+        median_us: adaptive_ladder_us,
+        max_us_redline: 10.0,
+    });
+
+    let mut hysteresis_state = AdaptiveGroupingState::new(VenueId::Binance, precision.price_tick);
+    let mut hysteresis_cfg = None;
+    hysteresis_state.on_initial_sync(
+        engine.mid_price(),
+        engine.raw_book_span(),
+        &mut hysteresis_cfg,
+    );
+    let hysteresis_check_us = measure_median_us(20, 201, || {
+        let mid = engine.mid_price();
+        let span = engine.raw_book_span();
+        black_box(hysteresis_state.on_live_book(
+            black_box(mid),
+            black_box(span),
+            &mut hysteresis_cfg,
+        ));
+    });
+    metrics.push(Metric {
+        name: "order_book_live_hysteresis_check_us",
+        median_us: hysteresis_check_us,
+        max_us_redline: 5.0,
     });
 
     let (ask_cutoff, bid_cutoff) = grouped.window_cutoffs(25);
@@ -465,12 +530,20 @@ fn perf_gate_suite() {
     });
 
     let baseline_nodes = harness.dom_nodes().len();
+    let toolbar_rebuilds_before = harness
+        .manager
+        .stage()
+        .pane_widget_ref::<TabbedInstrumentHost<OrderBookWidget>>(&harness.primary_pane)
+        .expect("order book host")
+        .view()
+        .toolbar_rebuilds();
     let mut seq = 100u64;
     let mut delta_max_churn = 0u64;
     let mut delta_layouts = 0u64;
     let live_delta_us = measure_median_us(3, 21, || {
         seq += 1;
         let qty = Decimal::new(150 + (seq % 700) as i64, 3);
+        let far_jitter = Decimal::new(5_005_000 + ((seq % 20) as i64 * 10), 2);
         hub.push_delta(OrderBookUpdate {
             listing: listing.clone(),
             is_snapshot: false,
@@ -478,10 +551,16 @@ fn perf_gate_suite() {
             last_sequence: seq,
             previous_sequence: Some(seq - 1),
             timestamp: ts(1_700_000_001_000 + seq as i64 * 20),
-            asks: vec![OrderBookLevel {
-                price: Decimal::new(5_000_002, 2),
-                quantity: qty,
-            }],
+            asks: vec![
+                OrderBookLevel {
+                    price: Decimal::new(5_000_002, 2),
+                    quantity: qty,
+                },
+                OrderBookLevel {
+                    price: far_jitter,
+                    quantity: qty,
+                },
+            ],
             bids: vec![OrderBookLevel {
                 price: Decimal::new(4_999_998, 2),
                 quantity: qty,
@@ -493,6 +572,20 @@ fn perf_gate_suite() {
         }
         let cur = harness.dom_nodes().len();
         delta_max_churn = delta_max_churn.max(cur.abs_diff(baseline_nodes) as u64);
+    });
+    let toolbar_rebuilds_delta = harness
+        .manager
+        .stage()
+        .pane_widget_ref::<TabbedInstrumentHost<OrderBookWidget>>(&harness.primary_pane)
+        .expect("order book host")
+        .view()
+        .toolbar_rebuilds()
+        .saturating_sub(toolbar_rebuilds_before);
+    invariants.push(Invariant {
+        name: "order_book_live_jitter_zero_toolbar_rebuild",
+        actual: toolbar_rebuilds_delta,
+        limit: 0,
+        passed: toolbar_rebuilds_delta == 0,
     });
     invariants.push(Invariant {
         name: "order_book_live_delta_zero_node_churn",

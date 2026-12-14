@@ -111,6 +111,7 @@ pub fn resolve_listing_meta(
     };
 
     Ok(ListingDisplayMeta {
+        venue: route.venue,
         precision: ListingPrecision {
             price_tick: info.price_tick,
             quantity_tick: info.qty_step,

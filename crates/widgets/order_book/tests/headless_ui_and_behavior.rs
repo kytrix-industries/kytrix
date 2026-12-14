@@ -13,13 +13,13 @@ use data_core::{
 use i18n::Locale;
 use market_model::{
     Adjustment, BINANCE_SPOT, Candle, CandleQuery, CapabilityId, CapabilitySet, CatalogReader,
-    CatalogSnapshot, ForceOrder, InstrumentKind, InstrumentSelection, ListingInfo, ListingKey,
-    ListingStatus, LongShortRatioPoint, MarketDataSource, MarketError, MarketTrade,
-    OpenInterestPoint, OrderBookLevel, OrderBookSnapshot, OrderBookUpdate, PredictionEventDetail,
-    PredictionEventRef, PredictionEventsPage, PredictionEventsQuery, PredictionLegRef,
-    PredictionOrderBook, PredictionOrderBookUpdate, PredictionRange, PredictionSeries,
-    QuantityKind, ScopeDescriptor, StatsQuery, TakerVolumePoint, Ticker, TimeFrame, VenueId,
-    VenueRoute, test_support::FakeMarketHub,
+    CatalogSnapshot, ForceOrder, HYPERLIQUID_CORE_PERP, InstrumentKind, InstrumentSelection,
+    ListingInfo, ListingKey, ListingStatus, LongShortRatioPoint, MarketDataSource, MarketError,
+    MarketTrade, OpenInterestPoint, OrderBookLevel, OrderBookSnapshot, OrderBookUpdate,
+    PredictionEventDetail, PredictionEventRef, PredictionEventsPage, PredictionEventsQuery,
+    PredictionLegRef, PredictionOrderBook, PredictionOrderBookUpdate, PredictionRange,
+    PredictionSeries, QuantityKind, ScopeDescriptor, StatsQuery, TakerVolumePoint, Ticker,
+    TimeFrame, VenueId, VenueRoute, test_support::FakeMarketHub,
 };
 use order_book::{
     OrderBookDisplayMode, OrderBookTabConfig, OrderBookWidget,
@@ -27,6 +27,10 @@ use order_book::{
     flash::{
         DEPTH_BAR_REST_OPACITY, DEPTH_FLASH_COOLDOWN_S, DEPTH_FLASH_DURATION_S, DepthFlashTracker,
         SlotFlashAction,
+    },
+    grouping::{
+        AdaptiveGroupingState, TARGET_MAX_OPTIONS, build_adaptive_ladder, effective_min_step,
+        format_step_text, is_exact_multiple,
     },
     hover_card::{HOVER_CARD_HEIGHT_PX, HOVER_CARD_WIDTH_PX, compute_card_origin},
 };
@@ -447,7 +451,7 @@ fn pure_book_engine_grouping_cap_mid_spread_tick_imbalance_and_deep_noise_skip()
     };
 
     let mut engine = OrderBookEngine::new();
-    let empty = engine.group(precision, 1, 25);
+    let empty = engine.group(precision, dec("0.01"), dec("0.01"), 25);
     assert!(empty.is_empty);
     assert_eq!(empty.mid_price, None);
     assert_eq!(empty.spread, None);
@@ -477,7 +481,7 @@ fn pure_book_engine_grouping_cap_mid_spread_tick_imbalance_and_deep_noise_skip()
     assert_eq!(engine.best_ask(), Some(dec("100.01")));
     assert_eq!(engine.best_bid(), Some(dec("99.995")));
 
-    let g25 = engine.group(precision, 1, 25);
+    let g25 = engine.group(precision, dec("0.01"), dec("0.01"), 25);
     assert_eq!(g25.asks.len(), 25);
     assert_eq!(g25.bids.len(), 25);
     let (ask_cut, bid_cut) = g25.window_cutoffs(25);
@@ -526,7 +530,7 @@ fn pure_book_engine_grouping_cap_mid_spread_tick_imbalance_and_deep_noise_skip()
     engine.apply_snapshot(&grouped_snap);
     assert_eq!(engine.tick_direction(), TickDirection::Flat);
 
-    let grouped = engine.group(precision, 100, 25);
+    let grouped = engine.group(precision, dec("1"), dec("0.01"), 25);
     assert_eq!(grouped.asks.len(), 2);
     assert_eq!(grouped.asks[0].price, dec("101"));
     assert_eq!(grouped.asks[0].amount, dec("10"));
@@ -599,17 +603,23 @@ fn pure_book_engine_grouping_cap_mid_spread_tick_imbalance_and_deep_noise_skip()
         WidgetConfigSchemaVersion::V1
     );
     let mut cfg = OrderBookTabConfig {
-        price_multiplier: 3,
+        price_step: Some(dec("0.015")),
         window_size: 42,
         display_mode: OrderBookDisplayMode::BidsOnly,
     };
-    assert!(cfg.normalize(None));
-    assert_eq!(cfg.price_multiplier, 1);
+    assert!(cfg.normalize(Some(dec("0.01")), None));
+    assert_eq!(cfg.price_step, None);
     assert_eq!(cfg.window_size, 25);
     assert_eq!(cfg.display_mode, OrderBookDisplayMode::BidsOnly);
-    assert!(cfg.normalize(Some(20)));
+    assert!(cfg.normalize(Some(dec("0.01")), Some(20)));
     assert_eq!(cfg.window_size, 20);
-    assert!(!cfg.normalize(Some(20)));
+    assert!(!cfg.normalize(Some(dec("0.01")), Some(20)));
+    cfg.price_step = Some(dec("0.01"));
+    assert!(cfg.normalize(Some(dec("0.01")), Some(20)));
+    assert_eq!(cfg.price_step, None);
+    cfg.price_step = Some(dec("5.00"));
+    assert!(!cfg.normalize(Some(dec("0.01")), Some(20)));
+    assert_eq!(cfg.price_step, Some(dec("5")));
 }
 
 #[test]
@@ -1254,8 +1264,16 @@ fn body_top_toolbar_per_tab_isolation_and_display_modes() {
                     listing: bk.clone(),
                     sequence: 1,
                     timestamp: ts(1_700_000_000_000),
-                    asks: levels(&[("50001.00", "2.000"), ("50002.00", "3.000")]),
-                    bids: levels(&[("49999.00", "4.000"), ("49998.00", "5.000")]),
+                    asks: levels(&[
+                        ("50001.00", "2.000"),
+                        ("50002.00", "3.000"),
+                        ("50020.00", "4.000"),
+                    ]),
+                    bids: levels(&[
+                        ("49999.00", "4.000"),
+                        ("49998.00", "5.000"),
+                        ("49980.00", "6.000"),
+                    ]),
                 })
             } else {
                 Ok(OrderBookSnapshot {
@@ -1376,10 +1394,10 @@ fn body_top_toolbar_per_tab_isolation_and_display_modes() {
     let btc_cfg = extract_tab_config(&saved, 0);
     let eth_cfg = extract_tab_config(&saved, 1);
     assert_eq!(btc_cfg.display_mode, OrderBookDisplayMode::BidsOnly);
-    assert_eq!(btc_cfg.price_multiplier, 100);
+    assert_eq!(btc_cfg.price_step, Some(dec("1")));
     assert_eq!(btc_cfg.window_size, 50);
     assert_eq!(eth_cfg.display_mode, OrderBookDisplayMode::AsksOnly);
-    assert_eq!(eth_cfg.price_multiplier, 1);
+    assert_eq!(eth_cfg.price_step, None);
     assert_eq!(eth_cfg.window_size, 25);
 
     {
@@ -1980,7 +1998,7 @@ fn ws_first_snapshot_sync_buffered_retry_live_delta_gap_resync_and_ui_gates() {
 }
 
 #[test]
-fn price_multiplier_and_window_select_ui_grouping_and_config_persistence() {
+fn price_step_and_window_select_ui_grouping_and_config_persistence() {
     let route = spot_route();
     let (btc_key, btc_info) = spot_listing(&route, "BTC", "USDT", "BTCUSDT", "0.01", "0.001");
     let btc_sel = InstrumentSelection::new(btc_key.clone());
@@ -2004,16 +2022,22 @@ fn price_multiplier_and_window_select_ui_grouping_and_config_persistence() {
                 sequence: 50,
                 timestamp: ts(1_700_000_000_000),
                 asks: levels(&[
-                    ("100.01", "2.000"),
-                    ("100.45", "3.000"),
-                    ("101.05", "1.000"),
+                    ("500.01", "2.000"),
+                    ("500.45", "3.000"),
+                    ("501.05", "1.000"),
+                    ("505.00", "2.000"),
                 ]),
-                bids: levels(&[("99.95", "4.000"), ("99.10", "6.000"), ("98.80", "3.000")]),
+                bids: levels(&[
+                    ("499.95", "4.000"),
+                    ("499.10", "6.000"),
+                    ("498.80", "3.000"),
+                    ("495.00", "2.000"),
+                ]),
             })
         });
     }
 
-    let invalid_tab = raw_tab_spec(Some(btc_sel), r#"{"price_multiplier":7,"window_size":999}"#);
+    let invalid_tab = raw_tab_spec(Some(btc_sel), r#"{"price_step":"0.015","window_size":999}"#);
     let hub_setup = Arc::clone(&hub);
     let mut harness = WidgetTestHarness::for_tabbed_widget::<OrderBookWidget>(
         vec![invalid_tab],
@@ -2024,7 +2048,7 @@ fn price_multiplier_and_window_select_ui_grouping_and_config_persistence() {
     );
 
     harness.pump_until(Duration::from_secs(3), |h| {
-        h.visible_texts().iter().any(|t| t.contains("100.01"))
+        h.visible_texts().iter().any(|t| t.contains("500.01"))
     });
     harness.pump_until_idle(60);
 
@@ -2033,13 +2057,13 @@ fn price_multiplier_and_window_select_ui_grouping_and_config_persistence() {
         .last_saved_document()
         .expect("invalid config on load should mark config_dirty");
     let normalized_cfg = extract_tab_config(&normalized_doc, 0);
-    assert_eq!(normalized_cfg.price_multiplier, 1);
+    assert_eq!(normalized_cfg.price_step, None);
     assert_eq!(normalized_cfg.window_size, 25);
 
-    assert_contains_text(harness.window(), "100.01");
-    assert_contains_text(harness.window(), "100.45");
-    assert_contains_text(harness.window(), "99.95");
-    assert_contains_text(harness.window(), "99.10");
+    assert_contains_text(harness.window(), "500.01");
+    assert_contains_text(harness.window(), "500.45");
+    assert_contains_text(harness.window(), "499.95");
+    assert_contains_text(harness.window(), "499.10");
 
     harness.click_a11y(accesskit::Role::ComboBox, "Order book price grouping");
     harness.pump_frames(2, 16.6);
@@ -2049,23 +2073,23 @@ fn price_multiplier_and_window_select_ui_grouping_and_config_persistence() {
     click_exact_option(&mut harness, "1");
     harness.pump_frames(3, 16.6);
 
-    assert_contains_text(harness.window(), "101");
+    assert_contains_text(harness.window(), "501");
     assert_contains_text(harness.window(), "5.000");
-    assert_contains_text(harness.window(), "102");
-    assert_contains_text(harness.window(), "99");
+    assert_contains_text(harness.window(), "502");
+    assert_contains_text(harness.window(), "499");
     assert_contains_text(harness.window(), "10.000");
-    assert_contains_text(harness.window(), "98");
-    assert_contains_text(harness.window(), "99.98");
+    assert_contains_text(harness.window(), "498");
+    assert_contains_text(harness.window(), "499.98");
     assert_contains_text(harness.window(), "Spread 0.06");
-    assert_not_contains_text(harness.window(), "100.01");
-    assert_not_contains_text(harness.window(), "99.95");
+    assert_not_contains_text(harness.window(), "500.01");
+    assert_not_contains_text(harness.window(), "499.95");
 
-    let saved_after_mult = harness
+    let saved_after_step = harness
         .spy
         .last_saved_document()
-        .expect("saved doc after multiplier select");
-    let cfg_after_mult = extract_tab_config(&saved_after_mult, 0);
-    assert_eq!(cfg_after_mult.price_multiplier, 100);
+        .expect("saved doc after step select");
+    let cfg_after_step = extract_tab_config(&saved_after_step, 0);
+    assert_eq!(cfg_after_step.price_step, Some(dec("1")));
 
     harness.click_a11y(accesskit::Role::ComboBox, "Order book visible rows");
     harness.pump_frames(2, 16.6);
@@ -2077,7 +2101,7 @@ fn price_multiplier_and_window_select_ui_grouping_and_config_persistence() {
         .last_saved_document()
         .expect("saved doc after window select");
     let cfg_after_window = extract_tab_config(&saved_after_window, 0);
-    assert_eq!(cfg_after_window.price_multiplier, 100);
+    assert_eq!(cfg_after_window.price_step, Some(dec("1")));
     assert_eq!(cfg_after_window.window_size, 50);
 
     assert_no_visible_text_overlap(harness.window());
@@ -2880,7 +2904,7 @@ fn pane_resize_maximize_and_mode_switches_keep_asks_bids_and_mid_bar_symmetric()
                             tabs: vec![tab_spec(
                                 Some(btc_sel),
                                 &OrderBookTabConfig {
-                                    price_multiplier: 1,
+                                    price_step: None,
                                     window_size: 50,
                                     display_mode: OrderBookDisplayMode::Both,
                                 },
@@ -3017,4 +3041,1019 @@ fn pane_resize_maximize_and_mode_switches_keep_asks_bids_and_mid_bar_symmetric()
     harness.pump_frames(6, 16.6);
     harness.pump_until_idle(60);
     assert_symmetric(&harness, "after pane restore");
+}
+
+#[test]
+fn adaptive_grouping_ladder_matrix_and_invariants() {
+    struct LadderCase<'a> {
+        name: &'a str,
+        venue: VenueId,
+        catalog_tick: &'a str,
+        mid: &'a str,
+        span: &'a str,
+        expected_min: &'a str,
+        expected_steps: &'a [&'a str],
+    }
+
+    let cases: &[LadderCase<'_>] = &[
+        LadderCase {
+            name: "binance_btc_spot_60k",
+            venue: VenueId::Binance,
+            catalog_tick: "0.01",
+            mid: "60000",
+            span: "1000",
+            expected_min: "0.01",
+            expected_steps: &["0.01", "0.1", "1", "5", "10", "50", "100"],
+        },
+        LadderCase {
+            name: "binance_btc_spot_100k",
+            venue: VenueId::Binance,
+            catalog_tick: "0.01",
+            mid: "100000",
+            span: "2000",
+            expected_min: "0.01",
+            expected_steps: &["0.01", "0.1", "1", "10", "50", "100", "500"],
+        },
+        LadderCase {
+            name: "binance_btc_perp_47k",
+            venue: VenueId::Binance,
+            catalog_tick: "0.1",
+            mid: "47600",
+            span: "200",
+            expected_min: "0.1",
+            expected_steps: &["0.1", "0.5", "1", "5", "10", "50"],
+        },
+        LadderCase {
+            name: "binance_eth_spot",
+            venue: VenueId::Binance,
+            catalog_tick: "0.01",
+            mid: "3000",
+            span: "150",
+            expected_min: "0.01",
+            expected_steps: &["0.01", "0.05", "0.1", "0.5", "1", "5", "10"],
+        },
+        LadderCase {
+            name: "binance_sol_spot",
+            venue: VenueId::Binance,
+            catalog_tick: "0.01",
+            mid: "150",
+            span: "15",
+            expected_min: "0.01",
+            expected_steps: &["0.01", "0.02", "0.05", "0.1", "0.2", "0.5", "1"],
+        },
+        LadderCase {
+            name: "binance_pepe_spot",
+            venue: VenueId::Binance,
+            catalog_tick: "0.00000001",
+            mid: "0.00001234",
+            span: "0.000003",
+            expected_min: "0.00000001",
+            expected_steps: &["0.00000001", "0.00000002", "0.00000005"],
+        },
+        LadderCase {
+            name: "binance_usdc_usdt",
+            venue: VenueId::Binance,
+            catalog_tick: "0.0001",
+            mid: "1.0000",
+            span: "0.0040",
+            expected_min: "0.0001",
+            expected_steps: &["0.0001", "0.0002", "0.0005", "0.001"],
+        },
+        LadderCase {
+            name: "hyperliquid_btc_60k",
+            venue: VenueId::Hyperliquid,
+            catalog_tick: "0.1",
+            mid: "60000",
+            span: "19",
+            expected_min: "1",
+            expected_steps: &["1", "2", "5"],
+        },
+        LadderCase {
+            name: "hyperliquid_btc_123456_integer_exception",
+            venue: VenueId::Hyperliquid,
+            catalog_tick: "0.1",
+            mid: "123456",
+            span: "25",
+            expected_min: "1",
+            expected_steps: &["1", "2", "5"],
+        },
+        LadderCase {
+            name: "hyperliquid_sol_150",
+            venue: VenueId::Hyperliquid,
+            catalog_tick: "0.0001",
+            mid: "150",
+            span: "0.19",
+            expected_min: "0.01",
+            expected_steps: &["0.01", "0.02", "0.05"],
+        },
+        LadderCase {
+            name: "hyperliquid_hype_25",
+            venue: VenueId::Hyperliquid,
+            catalog_tick: "0.0001",
+            mid: "25",
+            span: "0.05",
+            expected_min: "0.001",
+            expected_steps: &["0.001", "0.002", "0.005", "0.01"],
+        },
+        LadderCase {
+            name: "hyperliquid_low_price_pepe",
+            venue: VenueId::Hyperliquid,
+            catalog_tick: "0.00001",
+            mid: "0.01234",
+            span: "0.0005",
+            expected_min: "0.00001",
+            expected_steps: &["0.00001", "0.00002", "0.00005"],
+        },
+        LadderCase {
+            name: "longbridge_aapl_shallow",
+            venue: VenueId::Longbridge,
+            catalog_tick: "0.01",
+            mid: "200.00",
+            span: "0.16",
+            expected_min: "0.01",
+            expected_steps: &["0.01", "0.02", "0.05"],
+        },
+        LadderCase {
+            name: "non_power_of_10_tick_0_05",
+            venue: VenueId::Okx,
+            catalog_tick: "0.05",
+            mid: "3000",
+            span: "60",
+            expected_min: "0.05",
+            expected_steps: &["0.05", "0.1", "0.5", "1", "5", "10"],
+        },
+        LadderCase {
+            name: "non_power_of_10_tick_0_25",
+            venue: VenueId::Okx,
+            catalog_tick: "0.25",
+            mid: "500",
+            span: "15",
+            expected_min: "0.25",
+            expected_steps: &["0.25", "0.5", "1", "2"],
+        },
+        LadderCase {
+            name: "non_power_of_10_tick_0_02",
+            venue: VenueId::Okx,
+            catalog_tick: "0.02",
+            mid: "150",
+            span: "6",
+            expected_min: "0.02",
+            expected_steps: &["0.02", "0.1", "0.2", "0.5", "1"],
+        },
+        LadderCase {
+            name: "exotic_prime_factor_tick_0_03",
+            venue: VenueId::Okx,
+            catalog_tick: "0.03",
+            mid: "200",
+            span: "3",
+            expected_min: "0.03",
+            expected_steps: &["0.03", "0.06", "0.15", "0.3", "0.6"],
+        },
+    ];
+
+    for case in cases {
+        let name = case.name;
+        let catalog_tick = dec(case.catalog_tick);
+        let mid = dec(case.mid);
+        let span = dec(case.span);
+        let eff_min = effective_min_step(case.venue, catalog_tick, Some(mid));
+        assert_eq!(
+            eff_min,
+            dec(case.expected_min),
+            "{name}: unexpected effective_min_step"
+        );
+        let ladder = build_adaptive_ladder(eff_min, Some(mid), span);
+        let actual_strs: Vec<String> = ladder
+            .as_slice()
+            .iter()
+            .map(|&s| format_step_text(s).to_string())
+            .collect();
+        let expected_vec: Vec<String> = case
+            .expected_steps
+            .iter()
+            .map(|s| (*s).to_owned())
+            .collect();
+        assert_eq!(actual_strs, expected_vec, "{name}: ladder mismatch");
+
+        assert!(!ladder.is_empty(), "{name}: empty ladder");
+        assert!(
+            ladder.len() <= TARGET_MAX_OPTIONS,
+            "{name}: exceeded TARGET_MAX_OPTIONS ({})",
+            ladder.len()
+        );
+        assert_eq!(ladder.first(), Some(eff_min), "{name}: first != eff_min");
+        let max_price = mid * dec("0.008");
+        let max_span = span / dec("3");
+        for pair in ladder.as_slice().windows(2) {
+            assert!(pair[0] < pair[1], "{name}: not strictly increasing");
+        }
+        for &step in ladder.as_slice() {
+            assert!(
+                is_exact_multiple(step, eff_min),
+                "{name}: {step} not multiple of eff_min {eff_min}"
+            );
+            assert!(
+                is_exact_multiple(step, catalog_tick),
+                "{name}: {step} not multiple of catalog_tick {catalog_tick}"
+            );
+            if step > eff_min {
+                assert!(
+                    step <= max_price && step <= max_span,
+                    "{name}: step {step} exceeded upper bound"
+                );
+            }
+            let text = format_step_text(step);
+            assert!(
+                !text.contains('e') && !text.contains('E'),
+                "{name}: scientific notation in {text}"
+            );
+        }
+    }
+
+    assert_eq!(
+        build_adaptive_ladder(dec("0.01"), None, dec("100")).as_slice(),
+        &[dec("0.01")]
+    );
+    assert_eq!(
+        build_adaptive_ladder(dec("0.01"), Some(dec("100")), Decimal::ZERO).as_slice(),
+        &[dec("0.01")]
+    );
+    assert_eq!(
+        build_adaptive_ladder(dec("0.01"), Some(dec("0.50")), dec("0.20")).as_slice(),
+        &[dec("0.01")]
+    );
+    let extreme = build_adaptive_ladder(dec("0.000000000001"), Some(dec("1000000")), dec("100000"));
+    assert!(extreme.len() >= 2 && extreme.len() <= TARGET_MAX_OPTIONS);
+    assert_eq!(extreme.first(), Some(dec("0.000000000001")));
+
+    let route = spot_route();
+    let listing = ListingKey::new(route, "AAPL");
+    let mut engine = OrderBookEngine::new();
+    let mut asks = Vec::new();
+    let mut bids = Vec::new();
+    for i in 1..=9u64 {
+        asks.push(make_level(&format!("200.{i:02}"), "10"));
+        bids.push(make_level(&format!("199.{:02}", 100 - i), "10"));
+    }
+    asks.push(make_level("350.00", "1"));
+    bids.push(make_level("50.00", "1"));
+    engine.apply_snapshot(&OrderBookSnapshot {
+        listing,
+        sequence: 1,
+        timestamp: ts(1_700_000_000_000),
+        bids,
+        asks,
+    });
+    assert_eq!(engine.raw_book_span(), dec("0.08"));
+}
+
+#[test]
+fn adaptive_grouping_hysteresis_pinning_and_hl_boundary() {
+    let mut state = AdaptiveGroupingState::new(VenueId::Binance, dec("0.01"));
+    let mut cfg = Some(dec("50"));
+    state.reset(VenueId::Binance, dec("0.01"), cfg);
+    assert_eq!(
+        state.displayed_ladder().as_slice(),
+        &[dec("0.01"), dec("50")]
+    );
+
+    let init = state.on_initial_sync(Some(dec("60000")), dec("1000"), &mut cfg);
+    assert!(!init.config_changed);
+    assert!(init.ladder_changed);
+    assert_eq!(cfg, Some(dec("50")));
+    assert_eq!(
+        state.displayed_ladder().as_slice(),
+        &[
+            dec("0.01"),
+            dec("0.1"),
+            dec("1"),
+            dec("5"),
+            dec("10"),
+            dec("50"),
+            dec("100"),
+        ]
+    );
+
+    let jitter = state.on_live_book(Some(dec("63000")), dec("750"), &mut cfg);
+    assert!(!jitter.ladder_changed);
+    assert!(!jitter.config_changed);
+    assert!(!jitter.effective_min_changed);
+
+    let transient_zero = state.on_live_book(Some(dec("61000")), Decimal::ZERO, &mut cfg);
+    assert!(!transient_zero.ladder_changed);
+    assert!(!transient_zero.config_changed);
+    assert_eq!(cfg, Some(dec("50")));
+
+    let thinned = state.on_live_book(Some(dec("60000")), dec("20"), &mut cfg);
+    assert!(thinned.ladder_changed);
+    assert!(!thinned.config_changed);
+    assert_eq!(cfg, Some(dec("50")));
+    assert_eq!(state.active_step(cfg), dec("50"));
+    assert!(
+        state.displayed_ladder().contains(dec("50")),
+        "selected coarse step 50 must remain pinned when liquidity thins"
+    );
+    assert!(
+        !state.base_ladder().contains(dec("50")),
+        "base ladder must reflect thinned span"
+    );
+    assert_eq!(state.displayed_ladder().last(), Some(dec("50")));
+
+    assert!(state.select_step(dec("5"), &mut cfg));
+    assert_eq!(cfg, Some(dec("5")));
+    assert!(
+        !state.displayed_ladder().contains(dec("50")),
+        "temporary pin must clear once user chooses an in-range step"
+    );
+
+    let mut zero_init_state = AdaptiveGroupingState::new(VenueId::Binance, dec("0.01"));
+    let mut zero_cfg = None;
+    let first = zero_init_state.on_initial_sync(Some(dec("3000")), Decimal::ZERO, &mut zero_cfg);
+    assert!(!first.config_changed);
+    assert_eq!(
+        zero_init_state.displayed_ladder().as_slice(),
+        &[dec("0.01")]
+    );
+    let populated = zero_init_state.on_live_book(Some(dec("3000")), dec("150"), &mut zero_cfg);
+    assert!(populated.ladder_changed);
+    assert!(zero_init_state.displayed_ladder().len() > 1);
+
+    let mut stale_state = AdaptiveGroupingState::new(VenueId::Binance, dec("0.0001"));
+    let mut stale_cfg = Some(dec("50"));
+    stale_state.reset(VenueId::Binance, dec("0.0001"), stale_cfg);
+    let settled = stale_state.on_initial_sync(Some(dec("1.0000")), dec("0.0040"), &mut stale_cfg);
+    assert!(settled.config_changed);
+    assert_eq!(stale_cfg, None);
+
+    let mut hl_default = AdaptiveGroupingState::new(VenueId::Hyperliquid, dec("0.1"));
+    let mut hl_default_cfg = None;
+    hl_default.on_initial_sync(Some(dec("9500")), dec("20"), &mut hl_default_cfg);
+    assert_eq!(hl_default.effective_min(), dec("0.1"));
+    let hl_up = hl_default.on_live_book(Some(dec("10500")), dec("20"), &mut hl_default_cfg);
+    assert!(hl_up.effective_min_changed);
+    assert_eq!(hl_default.effective_min(), dec("1"));
+    assert_eq!(hl_default_cfg, None);
+
+    let mut hl_valid = AdaptiveGroupingState::new(VenueId::Hyperliquid, dec("0.1"));
+    let mut hl_valid_cfg = Some(dec("5"));
+    hl_valid.on_initial_sync(Some(dec("9500")), dec("20"), &mut hl_valid_cfg);
+    assert_eq!(hl_valid_cfg, Some(dec("5")));
+    let hl_valid_up = hl_valid.on_live_book(Some(dec("10500")), dec("20"), &mut hl_valid_cfg);
+    assert!(hl_valid_up.effective_min_changed);
+    assert!(!hl_valid_up.config_changed);
+    assert_eq!(hl_valid_cfg, Some(dec("5")));
+
+    let mut hl_invalid = AdaptiveGroupingState::new(VenueId::Hyperliquid, dec("0.1"));
+    let mut hl_invalid_cfg = Some(dec("0.5"));
+    hl_invalid.on_initial_sync(Some(dec("9500")), dec("20"), &mut hl_invalid_cfg);
+    assert_eq!(hl_invalid_cfg, Some(dec("0.5")));
+    let hl_invalid_up = hl_invalid.on_live_book(Some(dec("10500")), dec("20"), &mut hl_invalid_cfg);
+    assert!(hl_invalid_up.effective_min_changed);
+    assert!(hl_invalid_up.config_changed);
+    assert_eq!(hl_invalid_cfg, None);
+    assert_eq!(hl_invalid.active_step(hl_invalid_cfg), dec("1"));
+}
+
+#[test]
+fn headless_adaptive_dropdown_clean_labels_and_hyperliquid_effective_tick() {
+    let binance_route = spot_route();
+    let hl_route = VenueRoute::new_static(VenueId::Hyperliquid, HYPERLIQUID_CORE_PERP);
+    let (btc_key, btc_info) =
+        spot_listing(&binance_route, "BTC", "USDT", "BTCUSDT", "0.01", "0.001");
+    let (usdc_key, usdc_info) =
+        spot_listing(&binance_route, "USDC", "USDT", "USDCUSDT", "0.0001", "1");
+    let sol_key = ListingKey::new(hl_route.clone(), "SOL");
+    let sol_info = ListingInfo {
+        key: sol_key.clone(),
+        kind: InstrumentKind::Perpetual,
+        status: ListingStatus::Trading,
+        base: SmolStr::new_static("SOL"),
+        quote: SmolStr::new_static("USDC"),
+        settle: Some(SmolStr::new_static("USDC")),
+        display_name: SmolStr::new_static("SOL/USDC"),
+        native_symbol: SmolStr::new_static("SOL"),
+        price_tick: dec("0.0001"),
+        qty_step: dec("0.01"),
+        contract_size: None,
+        quantity_kind: QuantityKind::BaseUnits,
+        capabilities: CapabilitySet::EMPTY.with(CapabilityId::OrderBook),
+    };
+
+    let hub = Arc::new(MockOrderBookHub::new());
+    hub.set_catalog(
+        vec![spot_scope(&binance_route), spot_scope(&hl_route)],
+        vec![btc_info, usdc_info, sol_info],
+    );
+    hub.set_order_book_depth(hl_route.clone(), 20);
+
+    let ws_hold: Arc<Mutex<Vec<StreamProducer<OrderBookUpdate>>>> =
+        Arc::new(Mutex::new(Vec::new()));
+    {
+        let hold = Arc::clone(&ws_hold);
+        hub.set_on_subscribe_order_book(move |_listing, _depth| {
+            let (prod, stream) = data_stream_channel(64);
+            hold.lock().unwrap().push(prod);
+            Ok(stream)
+        });
+    }
+    {
+        let bk = btc_key.clone();
+        let uk = usdc_key.clone();
+        let sk = sol_key.clone();
+        hub.set_on_order_book(move |listing, _depth| {
+            if listing == bk {
+                let mut asks = Vec::new();
+                let mut bids = Vec::new();
+                for i in 1..=20u64 {
+                    asks.push(make_level(
+                        &format!("{:.2}", 60000.0 + i as f64 * 50.0),
+                        "1.000",
+                    ));
+                    bids.push(make_level(
+                        &format!("{:.2}", 60000.0 - i as f64 * 50.0),
+                        "1.000",
+                    ));
+                }
+                asks.insert(0, make_level("60000.01", "2.000"));
+                bids.insert(0, make_level("59999.99", "2.000"));
+                Ok(OrderBookSnapshot {
+                    listing: bk.clone(),
+                    sequence: 1,
+                    timestamp: ts(1_700_000_000_000),
+                    bids,
+                    asks,
+                })
+            } else if listing == sk {
+                let mut asks = Vec::new();
+                let mut bids = Vec::new();
+                for i in 1..=20u64 {
+                    asks.push(make_level(
+                        &format!("{:.2}", 150.00 + i as f64 * 0.01),
+                        "5.00",
+                    ));
+                    bids.push(make_level(
+                        &format!("{:.2}", 150.00 - i as f64 * 0.01),
+                        "5.00",
+                    ));
+                }
+                Ok(OrderBookSnapshot {
+                    listing: sk.clone(),
+                    sequence: 1,
+                    timestamp: ts(1_700_000_000_000),
+                    bids,
+                    asks,
+                })
+            } else {
+                let mut asks = Vec::new();
+                let mut bids = Vec::new();
+                for i in 1..=40u64 {
+                    asks.push(make_level(
+                        &format!("{:.4}", 1.0000 + i as f64 * 0.0001),
+                        "1000",
+                    ));
+                    bids.push(make_level(
+                        &format!("{:.4}", 1.0000 - i as f64 * 0.0001),
+                        "1000",
+                    ));
+                }
+                Ok(OrderBookSnapshot {
+                    listing: uk.clone(),
+                    sequence: 1,
+                    timestamp: ts(1_700_000_000_000),
+                    bids,
+                    asks,
+                })
+            }
+        });
+    }
+
+    let btc_tab = TabId::generate();
+    let sol_tab = TabId::generate();
+    let usdc_tab = TabId::generate();
+    let tabs = vec![
+        InstrumentTabSpec {
+            id: btc_tab,
+            selection: Some(InstrumentSelection::new(btc_key)),
+            pinned: true,
+            config: Some(VersionedWidgetConfig::encode(&OrderBookTabConfig::default()).unwrap()),
+        },
+        InstrumentTabSpec {
+            id: sol_tab.clone(),
+            selection: Some(InstrumentSelection::new(sol_key)),
+            pinned: true,
+            config: Some(VersionedWidgetConfig::encode(&OrderBookTabConfig::default()).unwrap()),
+        },
+        InstrumentTabSpec {
+            id: usdc_tab.clone(),
+            selection: Some(InstrumentSelection::new(usdc_key)),
+            pinned: true,
+            config: Some(VersionedWidgetConfig::encode(&OrderBookTabConfig::default()).unwrap()),
+        },
+    ];
+    let hub_setup = Arc::clone(&hub);
+    let mut harness = WidgetTestHarness::for_tabbed_widget::<OrderBookWidget>(
+        tabs,
+        0,
+        move |_rt, services, _host| register_hub(services, &hub_setup),
+    );
+    harness.pump_until(Duration::from_secs(3), |h| {
+        h.visible_texts().iter().any(|t| t.contains("60000.01"))
+    });
+    harness.pump_until_idle(60);
+
+    assert_eq!(
+        order_book_view(&harness).displayed_step_ladder().as_slice(),
+        &[
+            dec("0.01"),
+            dec("0.1"),
+            dec("1"),
+            dec("5"),
+            dec("10"),
+            dec("50"),
+            dec("100"),
+        ]
+    );
+    harness.click_a11y(accesskit::Role::ComboBox, "Order book price grouping");
+    harness.pump_frames(2, 16.6);
+    assert_not_contains_text(harness.window(), "1x");
+    assert_not_contains_text(harness.window(), "10x");
+    assert_not_contains_text(harness.window(), "100x");
+    assert_not_contains_text(harness.window(), "10000x");
+    click_exact_option(&mut harness, "50");
+    harness.pump_frames(3, 16.6);
+    let saved = harness.spy.last_saved_document().expect("saved btc step");
+    assert_eq!(extract_tab_config(&saved, 0).price_step, Some(dec("50")));
+
+    {
+        let (window, reactive) = harness
+            .headless
+            .window_and_reactive_mut(harness.win)
+            .expect("win");
+        assert!(harness.manager.stage_mut().activate_tab(
+            &harness.primary_pane,
+            &sol_tab,
+            window,
+            reactive,
+            &harness.host,
+        ));
+    }
+    harness.pump_until(Duration::from_secs(3), |h| {
+        h.visible_texts().iter().any(|t| t.contains("150.01"))
+    });
+    harness.pump_until_idle(60);
+
+    assert_eq!(order_book_view(&harness).effective_min_step(), dec("0.01"));
+    assert_eq!(
+        order_book_view(&harness).displayed_step_ladder().as_slice(),
+        &[dec("0.01"), dec("0.02"), dec("0.05")]
+    );
+    assert_not_contains_text(harness.window(), "150.0100");
+    harness.click_a11y(accesskit::Role::ComboBox, "Order book price grouping");
+    harness.pump_frames(2, 16.6);
+    assert_not_contains_text(harness.window(), "0.0001");
+    click_exact_option(&mut harness, "0.05");
+    harness.pump_frames(3, 16.6);
+    assert_contains_text(harness.window(), "150.05");
+    assert_contains_text(harness.window(), "150.10");
+
+    {
+        let (window, reactive) = harness
+            .headless
+            .window_and_reactive_mut(harness.win)
+            .expect("win");
+        assert!(harness.manager.stage_mut().activate_tab(
+            &harness.primary_pane,
+            &usdc_tab,
+            window,
+            reactive,
+            &harness.host,
+        ));
+    }
+    harness.pump_until(Duration::from_secs(3), |h| {
+        h.visible_texts().iter().any(|t| t.contains("1.0001"))
+    });
+    harness.pump_until_idle(60);
+
+    assert_eq!(
+        order_book_view(&harness).displayed_step_ladder().as_slice(),
+        &[dec("0.0001"), dec("0.0002"), dec("0.0005"), dec("0.001")]
+    );
+    harness.click_a11y(accesskit::Role::ComboBox, "Order book price grouping");
+    harness.pump_frames(2, 16.6);
+    click_exact_option(&mut harness, "0.001");
+    harness.pump_frames(3, 16.6);
+    assert_contains_text(harness.window(), "1.001");
+    assert_contains_text(harness.window(), "1.002");
+    assert_contains_text(harness.window(), "1.003");
+    assert_no_visible_text_overlap(harness.window());
+}
+
+#[test]
+fn headless_same_tab_instrument_replacement_resets_step_and_reload_restores() {
+    let route = spot_route();
+    let (btc_key, btc_info) = spot_listing(&route, "BTC", "USDT", "BTCUSDT", "0.01", "0.001");
+    let (eth_key, eth_info) = spot_listing(&route, "ETH", "USDT", "ETHUSDT", "0.01", "0.01");
+    let btc_sel = InstrumentSelection::new(btc_key.clone());
+    let eth_sel = InstrumentSelection::new(eth_key.clone());
+
+    let hub = Arc::new(MockOrderBookHub::new());
+    hub.set_catalog(vec![spot_scope(&route)], vec![btc_info, eth_info]);
+    let ws_hold: Arc<Mutex<Vec<StreamProducer<OrderBookUpdate>>>> =
+        Arc::new(Mutex::new(Vec::new()));
+    {
+        let hold = Arc::clone(&ws_hold);
+        hub.set_on_subscribe_order_book(move |_listing, _depth| {
+            let (prod, stream) = data_stream_channel(64);
+            hold.lock().unwrap().push(prod);
+            Ok(stream)
+        });
+    }
+    {
+        let bk = btc_key.clone();
+        let ek = eth_key.clone();
+        hub.set_on_order_book(move |listing, _depth| {
+            if listing == bk {
+                Ok(OrderBookSnapshot {
+                    listing: bk.clone(),
+                    sequence: 1,
+                    timestamp: ts(1_700_000_000_000),
+                    asks: levels(&[
+                        ("60000.01", "2.000"),
+                        ("60004.00", "3.000"),
+                        ("60500.00", "4.000"),
+                    ]),
+                    bids: levels(&[
+                        ("59999.99", "2.000"),
+                        ("59996.00", "3.000"),
+                        ("59500.00", "4.000"),
+                    ]),
+                })
+            } else {
+                Ok(OrderBookSnapshot {
+                    listing: ek.clone(),
+                    sequence: 1,
+                    timestamp: ts(1_700_000_000_000),
+                    asks: levels(&[
+                        ("3000.01", "5.00"),
+                        ("3004.00", "6.00"),
+                        ("3100.00", "7.00"),
+                    ]),
+                    bids: levels(&[
+                        ("2999.99", "5.00"),
+                        ("2996.00", "6.00"),
+                        ("2900.00", "7.00"),
+                    ]),
+                })
+            }
+        });
+    }
+
+    let tab_id = TabId::generate();
+    let initial_tabs = vec![InstrumentTabSpec {
+        id: tab_id.clone(),
+        selection: Some(btc_sel.clone()),
+        pinned: true,
+        config: Some(VersionedWidgetConfig::encode(&OrderBookTabConfig::default()).unwrap()),
+    }];
+    let hub_a = Arc::clone(&hub);
+    let mut harness_a = WidgetTestHarness::for_tabbed_widget::<OrderBookWidget>(
+        initial_tabs,
+        0,
+        move |_rt, services, _host| register_hub(services, &hub_a),
+    );
+    harness_a.pump_until(Duration::from_secs(3), |h| {
+        h.visible_texts().iter().any(|t| t.contains("60000.01"))
+    });
+    harness_a.pump_until_idle(60);
+
+    harness_a.click_a11y(accesskit::Role::ComboBox, "Order book price grouping");
+    harness_a.pump_frames(2, 16.6);
+    click_exact_option(&mut harness_a, "5");
+    harness_a.pump_frames(3, 16.6);
+    assert_contains_text(harness_a.window(), "60005");
+    let saved_doc = harness_a
+        .spy
+        .last_saved_document()
+        .expect("saved doc with step 5");
+    assert_eq!(extract_tab_config(&saved_doc, 0).price_step, Some(dec("5")));
+
+    let mut reg_reload = WidgetRegistry::new();
+    reg_reload
+        .register_tabbed::<OrderBookWidget>()
+        .expect("register");
+    let hub_b = Arc::clone(&hub);
+    let mut harness_b = WidgetTestHarness::for_workspace(
+        reg_reload,
+        saved_doc,
+        LogicalSize::new(px(420.0), px(760.0)),
+        HeadlessBackend::WgpuAuto,
+        move |_rt, services, _host| register_hub(services, &hub_b),
+    );
+    harness_b.pump_until(Duration::from_secs(3), |h| {
+        h.visible_texts().iter().any(|t| t.contains("60005"))
+    });
+    harness_b.pump_until_idle(60);
+    assert_not_contains_text(harness_b.window(), "60000.01");
+
+    {
+        let (window, reactive) = harness_b
+            .headless
+            .window_and_reactive_mut(harness_b.win)
+            .expect("win");
+        assert!(harness_b.manager.stage_mut().replace_tab_selection(
+            &harness_b.primary_pane,
+            &tab_id,
+            eth_sel.clone(),
+            window,
+            reactive,
+            &harness_b.host,
+        ));
+    }
+    harness_b.pump_until(Duration::from_secs(3), |h| {
+        h.visible_texts().iter().any(|t| t.contains("3000.01"))
+    });
+    harness_b.pump_until_idle(60);
+    assert!(
+        order_book_view(&harness_b)
+            .displayed_step_ladder()
+            .contains(dec("5")),
+        "ETH also supports step 5, proving reset happened on replacement rather than clamping"
+    );
+    let after_replace = harness_b
+        .spy
+        .last_saved_document()
+        .expect("saved after replace");
+    assert_eq!(extract_tab_config(&after_replace, 0).price_step, None);
+
+    let mut reg_follow = WidgetRegistry::new();
+    reg_follow
+        .register_tabbed::<OrderBookWidget>()
+        .expect("register");
+    let left_pane = PaneId::generate();
+    let right_pane = PaneId::generate();
+    let left_tab = TabId::generate();
+    let right_tab = TabId::generate();
+    let ws_id = widget::persistence::WorkspaceId::generate();
+    let follow_doc = WorkspacesDocument {
+        schema_version: WORKSPACES_SCHEMA_VERSION,
+        active: Some(ws_id.clone()),
+        entries: vec![WorkspaceEntry {
+            id: ws_id,
+            name: SmolStr::new_static("FollowReset"),
+            layout: WorkspaceLayout::Split {
+                orientation: SplitOrientation::Vertical,
+                ratio: widget::persistence::SplitRatio::clamped(0.5),
+                head: Box::new(WorkspaceLayout::Pane {
+                    pane: PaneSpec {
+                        id: left_pane.clone(),
+                        content: PaneContentSpec::TabbedWidget {
+                            widget_id: SmolStr::new(OrderBookWidget::DESCRIPTOR.id.as_str()),
+                            tabs: vec![InstrumentTabSpec {
+                                id: left_tab.clone(),
+                                selection: Some(btc_sel.clone()),
+                                pinned: true,
+                                config: Some(
+                                    VersionedWidgetConfig::encode(&OrderBookTabConfig::default())
+                                        .unwrap(),
+                                ),
+                            }],
+                            active_tab: 0,
+                        },
+                        follow_group: Some(FollowGroup::GROUP_1),
+                    },
+                }),
+                tail: Box::new(WorkspaceLayout::Pane {
+                    pane: PaneSpec {
+                        id: right_pane.clone(),
+                        content: PaneContentSpec::TabbedWidget {
+                            widget_id: SmolStr::new(OrderBookWidget::DESCRIPTOR.id.as_str()),
+                            tabs: vec![InstrumentTabSpec {
+                                id: right_tab,
+                                selection: Some(btc_sel),
+                                pinned: false,
+                                config: Some(
+                                    VersionedWidgetConfig::encode(&OrderBookTabConfig {
+                                        price_step: Some(dec("5")),
+                                        window_size: 25,
+                                        display_mode: OrderBookDisplayMode::Both,
+                                    })
+                                    .unwrap(),
+                                ),
+                            }],
+                            active_tab: 0,
+                        },
+                        follow_group: Some(FollowGroup::GROUP_1),
+                    },
+                }),
+            },
+        }],
+        widget_defaults: Default::default(),
+    };
+    let hub_c = Arc::clone(&hub);
+    let mut harness_c = WidgetTestHarness::for_workspace(
+        reg_follow,
+        follow_doc,
+        LogicalSize::new(px(900.0), px(720.0)),
+        HeadlessBackend::WgpuAuto,
+        move |_rt, services, _host| register_hub(services, &hub_c),
+    );
+    harness_c.primary_pane = right_pane.clone();
+    harness_c.pump_until(Duration::from_secs(3), |h| {
+        h.visible_texts().iter().any(|t| t.contains("60005"))
+    });
+    harness_c.pump_until_idle(60);
+
+    {
+        let (window, reactive) = harness_c
+            .headless
+            .window_and_reactive_mut(harness_c.win)
+            .expect("win");
+        assert!(harness_c.manager.stage_mut().replace_tab_selection(
+            &left_pane,
+            &left_tab,
+            eth_sel,
+            window,
+            reactive,
+            &harness_c.host,
+        ));
+    }
+    harness_c.pump_until(Duration::from_secs(3), |h| {
+        h.visible_texts().iter().any(|t| t.contains("3000.01"))
+    });
+    harness_c.pump_until_idle(60);
+
+    let follow_saved = harness_c
+        .spy
+        .last_saved_document()
+        .expect("saved after follow preview switch");
+    let WorkspaceLayout::Split { tail, .. } = &follow_saved.entries[0].layout else {
+        panic!("expected split layout");
+    };
+    let WorkspaceLayout::Pane { pane } = tail.as_ref() else {
+        panic!("expected tail pane");
+    };
+    let PaneContentSpec::TabbedWidget { tabs, .. } = &pane.content else {
+        panic!("expected tabbed widget");
+    };
+    let right_cfg = tabs[0]
+        .config
+        .as_ref()
+        .expect("right tab cfg")
+        .decode::<OrderBookTabConfig>()
+        .expect("decode right cfg");
+    assert_eq!(right_cfg.price_step, None);
+}
+
+#[test]
+fn headless_live_jitter_zero_toolbar_rebuild_and_pinned_step_survives_thinning() {
+    let route = spot_route();
+    let (btc_key, btc_info) = spot_listing(&route, "BTC", "USDT", "BTCUSDT", "0.01", "0.001");
+    let btc_sel = InstrumentSelection::new(btc_key.clone());
+
+    let hub = Arc::new(MockOrderBookHub::new());
+    hub.set_catalog(vec![spot_scope(&route)], vec![btc_info]);
+    let producer_slot: Arc<Mutex<Option<StreamProducer<OrderBookUpdate>>>> =
+        Arc::new(Mutex::new(None));
+    {
+        let slot = Arc::clone(&producer_slot);
+        hub.set_on_subscribe_order_book(move |_listing, _depth| {
+            let (prod, stream) = data_stream_channel(256);
+            *slot.lock().unwrap() = Some(prod);
+            Ok(stream)
+        });
+    }
+    {
+        let bk = btc_key.clone();
+        hub.set_on_order_book(move |_listing, _depth| {
+            let mut asks = Vec::new();
+            let mut bids = Vec::new();
+            for i in 1..=20u64 {
+                asks.push(make_level(
+                    &format!("{:.2}", 60000.0 + i as f64 * 50.0),
+                    "1.000",
+                ));
+                bids.push(make_level(
+                    &format!("{:.2}", 60000.0 - i as f64 * 50.0),
+                    "1.000",
+                ));
+            }
+            asks.insert(0, make_level("60000.01", "2.000"));
+            bids.insert(0, make_level("59999.99", "2.000"));
+            Ok(OrderBookSnapshot {
+                listing: bk.clone(),
+                sequence: 100,
+                timestamp: ts(1_700_000_000_000),
+                bids,
+                asks,
+            })
+        });
+    }
+
+    let hub_setup = Arc::clone(&hub);
+    let mut harness = WidgetTestHarness::for_tabbed_widget::<OrderBookWidget>(
+        vec![tab_spec(Some(btc_sel), &OrderBookTabConfig::default())],
+        0,
+        move |_rt, services, _host| register_hub(services, &hub_setup),
+    );
+    harness.pump_until(Duration::from_secs(3), |h| {
+        h.visible_texts().iter().any(|t| t.contains("60000.01"))
+    });
+    harness.pump_until_idle(60);
+
+    let baseline_rebuilds = order_book_view(&harness).toolbar_rebuilds();
+    let baseline_nodes = harness.dom_nodes().len();
+    let mut seq = 100u64;
+    for step in 1..=40u64 {
+        seq += 1;
+        let ask_far = format!("{:.2}", 60800.0 + (step % 10) as f64 * 25.0);
+        let qty = format!("{:.3}", 1.5 + (step % 7) as f64 * 0.25);
+        let _ = producer_slot
+            .lock()
+            .unwrap()
+            .as_ref()
+            .unwrap()
+            .try_push(OrderBookUpdate {
+                listing: btc_key.clone(),
+                is_snapshot: false,
+                first_sequence: seq,
+                last_sequence: seq,
+                previous_sequence: Some(seq - 1),
+                timestamp: ts(1_700_000_000_000 + seq as i64 * 20),
+                asks: vec![make_level("60000.01", &qty), make_level(&ask_far, &qty)],
+                bids: vec![make_level("59999.99", &qty)],
+            });
+        let out = harness.pump_frame(16.6);
+        assert!(!out.did_layout, "live jitter must not trigger layout");
+        assert_eq!(
+            harness.dom_nodes().len(),
+            baseline_nodes,
+            "live jitter must have zero node churn"
+        );
+    }
+    assert_eq!(
+        order_book_view(&harness).toolbar_rebuilds(),
+        baseline_rebuilds,
+        "40 live jitter deltas inside hysteresis band must cause 0 toolbar rebuilds"
+    );
+
+    harness.click_a11y(accesskit::Role::ComboBox, "Order book price grouping");
+    harness.pump_frames(2, 16.6);
+    click_exact_option(&mut harness, "50");
+    harness.pump_frames(3, 16.6);
+    assert_contains_text(harness.window(), "60050");
+
+    seq += 1;
+    let _ = producer_slot
+        .lock()
+        .unwrap()
+        .as_ref()
+        .unwrap()
+        .try_push(OrderBookUpdate {
+            listing: btc_key,
+            is_snapshot: true,
+            first_sequence: seq,
+            last_sequence: seq,
+            previous_sequence: None,
+            timestamp: ts(1_700_000_010_000),
+            asks: levels(&[
+                ("60001.00", "2.000"),
+                ("60006.00", "3.000"),
+                ("60018.00", "4.000"),
+            ]),
+            bids: levels(&[
+                ("59999.00", "2.000"),
+                ("59994.00", "3.000"),
+                ("59982.00", "4.000"),
+            ]),
+        });
+    harness.pump_frames(4, 16.6);
+
+    assert!(
+        order_book_view(&harness)
+            .displayed_step_ladder()
+            .contains(dec("50")),
+        "selected step 50 must remain pinned in dropdown after liquidity thinning"
+    );
+    assert_contains_text(harness.window(), "60050");
+    let saved_pinned = harness
+        .spy
+        .last_saved_document()
+        .expect("saved pinned config");
+    assert_eq!(
+        extract_tab_config(&saved_pinned, 0).price_step,
+        Some(dec("50"))
+    );
+
+    harness.click_a11y(accesskit::Role::ComboBox, "Order book price grouping");
+    harness.pump_frames(2, 16.6);
+    click_exact_option(&mut harness, "5");
+    harness.pump_frames(3, 16.6);
+    assert!(
+        !order_book_view(&harness)
+            .displayed_step_ladder()
+            .contains(dec("50")),
+        "temporary pin 50 must disappear once user selects in-range step 5"
+    );
+    assert_contains_text(harness.window(), "60005");
+    assert_no_visible_text_overlap(harness.window());
 }

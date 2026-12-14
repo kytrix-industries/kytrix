@@ -1,9 +1,11 @@
 use std::collections::BTreeMap;
 
 use data_core::{Decimal, decimal_ceil_to_tick, decimal_floor_to_tick, format_decimal_places};
-use market_model::{OrderBookLevel, OrderBookSnapshot, OrderBookUpdate};
+use market_model::{OrderBookLevel, OrderBookSnapshot, OrderBookUpdate, VenueId};
 use rust_decimal::prelude::ToPrimitive as _;
 use smol_str::{SmolStr, format_smolstr};
+
+use crate::grouping::AdaptiveGroupingState;
 
 pub const MAX_RAW_LEVELS_PER_SIDE: usize = 5_000;
 
@@ -169,6 +171,7 @@ pub enum QuantityUnitLabel {
 
 #[derive(Clone, Debug)]
 pub struct ListingDisplayMeta {
+    pub venue: VenueId,
     pub precision: ListingPrecision,
     pub quote_label: SmolStr,
     pub amount_unit: QuantityUnitLabel,
@@ -179,6 +182,7 @@ pub struct ListingDisplayMeta {
 pub struct OrderBookWarm {
     pub grouped: GroupedBookSnapshot,
     pub meta: ListingDisplayMeta,
+    pub grouping: AdaptiveGroupingState,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -240,6 +244,10 @@ impl OrderBookEngine {
         let bid = self.best_bid()?;
         let ask = self.best_ask()?;
         ask.checked_sub(bid).filter(|s| *s >= Decimal::ZERO)
+    }
+
+    pub fn raw_book_span(&self) -> Decimal {
+        side_span_asks(&self.asks).max(side_span_bids(&self.bids))
     }
 
     pub const fn tick_direction(&self) -> TickDirection {
@@ -338,25 +346,36 @@ impl OrderBookEngine {
     pub fn group(
         &self,
         precision: ListingPrecision,
-        price_multiplier: u32,
+        price_step: Decimal,
+        effective_tick: Decimal,
         window_size: usize,
     ) -> GroupedBookSnapshot {
         let mut out = GroupedBookSnapshot::default();
-        self.group_into(precision, price_multiplier, window_size, &mut out);
+        self.group_into(precision, price_step, effective_tick, window_size, &mut out);
         out
     }
 
     pub fn group_into(
         &self,
         precision: ListingPrecision,
-        price_multiplier: u32,
+        price_step: Decimal,
+        effective_tick: Decimal,
         window_size: usize,
         out: &mut GroupedBookSnapshot,
     ) {
-        let step = effective_price_step(precision.price_tick, price_multiplier);
-        let step_places = step.normalize().scale();
+        let tick = if effective_tick > Decimal::ZERO {
+            effective_tick.normalize()
+        } else {
+            precision.price_tick.normalize()
+        };
+        let step = if price_step > Decimal::ZERO {
+            price_step.normalize()
+        } else {
+            tick
+        };
+        let step_places = step.scale();
         let qty_places = precision.quantity_tick.normalize().scale();
-        let tick_places = precision.price_tick.normalize().scale();
+        let tick_places = tick.scale();
 
         let ask_max = group_side_stream(
             self.asks.iter().map(|(&p, &q)| (p, q)),
@@ -489,11 +508,6 @@ fn group_side_stream(
     max_total
 }
 
-pub fn effective_price_step(base_tick: Decimal, multiplier: u32) -> Decimal {
-    let mult = Decimal::from(multiplier.max(1));
-    base_tick.checked_mul(mult).unwrap_or(base_tick).normalize()
-}
-
 pub fn ceil_to_step(price: Decimal, step: Decimal) -> Decimal {
     decimal_ceil_to_tick(price, step).unwrap_or(price)
 }
@@ -502,9 +516,32 @@ pub fn floor_to_step(price: Decimal, step: Decimal) -> Decimal {
     decimal_floor_to_tick(price, step).unwrap_or(price)
 }
 
-pub fn format_step_label(base_tick: Decimal, multiplier: u32) -> SmolStr {
-    let step = effective_price_step(base_tick, multiplier);
-    format_smolstr!("{}", step.normalize())
+fn side_span_asks(asks: &BTreeMap<Decimal, Decimal>) -> Decimal {
+    let Some(&best) = asks.keys().next() else {
+        return Decimal::ZERO;
+    };
+    let far = if asks.len() >= 8 {
+        asks.keys().rev().nth(1).copied()
+    } else {
+        asks.keys().next_back().copied()
+    };
+    far.and_then(|f| f.checked_sub(best))
+        .filter(|d| *d > Decimal::ZERO)
+        .unwrap_or(Decimal::ZERO)
+}
+
+fn side_span_bids(bids: &BTreeMap<Decimal, Decimal>) -> Decimal {
+    let Some(&best) = bids.keys().next_back() else {
+        return Decimal::ZERO;
+    };
+    let far = if bids.len() >= 8 {
+        bids.keys().nth(1).copied()
+    } else {
+        bids.keys().next().copied()
+    };
+    far.and_then(|f| best.checked_sub(f))
+        .filter(|d| *d > Decimal::ZERO)
+        .unwrap_or(Decimal::ZERO)
 }
 
 pub fn format_mid_price(price: Decimal, base_tick: Decimal) -> SmolStr {

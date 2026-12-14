@@ -1,10 +1,11 @@
+use data_core::Decimal;
 use serde::{Deserialize, Serialize};
 use widget::prelude::{WidgetConfig, WidgetConfigSchemaVersion};
 
-pub const PRICE_MULTIPLIERS: [u32; 5] = [1, 10, 100, 1_000, 10_000];
+use crate::grouping::is_exact_multiple;
+
 pub const STANDARD_WINDOW_SIZES: [usize; 3] = [25, 50, 100];
 pub const SHALLOW_WINDOW_SIZES: [usize; 3] = [5, 10, 20];
-pub const DEFAULT_PRICE_MULTIPLIER: u32 = 1;
 pub const DEFAULT_WINDOW_SIZE: usize = 25;
 pub const SHALLOW_DEPTH_THRESHOLD: u16 = 25;
 
@@ -39,16 +40,16 @@ impl OrderBookDisplayMode {
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct OrderBookTabConfig {
-    #[serde(rename = "price_multiplier", default = "default_price_multiplier")]
-    pub price_multiplier: u32,
+    #[serde(
+        rename = "price_step",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub price_step: Option<Decimal>,
     #[serde(rename = "window_size", default = "default_window_size")]
     pub window_size: usize,
     #[serde(rename = "display_mode", default)]
     pub display_mode: OrderBookDisplayMode,
-}
-
-const fn default_price_multiplier() -> u32 {
-    DEFAULT_PRICE_MULTIPLIER
 }
 
 const fn default_window_size() -> usize {
@@ -58,7 +59,7 @@ const fn default_window_size() -> usize {
 impl Default for OrderBookTabConfig {
     fn default() -> Self {
         Self {
-            price_multiplier: DEFAULT_PRICE_MULTIPLIER,
+            price_step: None,
             window_size: DEFAULT_WINDOW_SIZE,
             display_mode: OrderBookDisplayMode::Both,
         }
@@ -92,11 +93,25 @@ impl OrderBookTabConfig {
         }
     }
 
-    pub fn normalize(&mut self, route_depth: Option<u16>) -> bool {
+    pub fn normalize(&mut self, price_tick: Option<Decimal>, route_depth: Option<u16>) -> bool {
         let mut changed = false;
-        if !PRICE_MULTIPLIERS.contains(&self.price_multiplier) {
-            self.price_multiplier = DEFAULT_PRICE_MULTIPLIER;
-            changed = true;
+        if let Some(step) = self.price_step {
+            if step <= Decimal::ZERO {
+                self.price_step = None;
+                changed = true;
+            } else {
+                let norm = step.normalize();
+                if let Some(tick) = price_tick.filter(|&t| t > Decimal::ZERO) {
+                    if !is_exact_multiple(norm, tick) || norm == tick.normalize() {
+                        self.price_step = None;
+                        changed = true;
+                    } else if norm.scale() != step.scale() {
+                        self.price_step = Some(norm);
+                    }
+                } else if norm.scale() != step.scale() {
+                    self.price_step = Some(norm);
+                }
+            }
         }
         let allowed = Self::allowed_window_sizes(route_depth);
         if !allowed.contains(&self.window_size) {

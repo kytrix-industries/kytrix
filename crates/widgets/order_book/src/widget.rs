@@ -1,6 +1,6 @@
 use std::cell::Cell;
 
-use data_core::{LocalizedError as _, format_decimal_places};
+use data_core::{Decimal, LocalizedError as _, format_decimal_places};
 use i18n::t;
 use market_model::{
     CapabilityId, CatalogReader, InstrumentSelection, MarketDataSource, MarketError,
@@ -18,13 +18,14 @@ use crate::{
         BookSide, GroupedBookSnapshot, ListingDisplayMeta, OrderBookEngine, OrderBookWarm,
         QuantityUnitLabel, format_mid_price_places, format_notional,
     },
-    config::{OrderBookTabConfig, PRICE_MULTIPLIERS},
+    config::OrderBookTabConfig,
     flash::DepthFlashTracker,
+    grouping::{AdaptiveGroupingState, StepLadder},
     hover_card::{
         HOVER_CARD_HEIGHT_PX, HOVER_CARD_WIDTH_PX, HoverSummaryCard, compute_card_origin,
     },
     sync::{OrderBookError, SyncEvent, resolve_listing_meta, run_order_book_stream},
-    view::{HoverTarget, OrderBookView, ViewAction},
+    view::{HoverTarget, OrderBookView, ToolbarSyncParams, ViewAction},
 };
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -41,6 +42,7 @@ pub struct OrderBookWidget {
     streams: StreamScope<()>,
     book: OrderBookEngine,
     flash: DepthFlashTracker,
+    grouping: AdaptiveGroupingState,
     active_meta: Option<ListingDisplayMeta>,
     displayed: GroupedBookSnapshot,
     has_displayed: bool,
@@ -65,6 +67,18 @@ pub struct OrderBookWidget {
 impl OrderBookWidget {
     pub const fn regroup_count(&self) -> u64 {
         self.regroup_count
+    }
+
+    pub const fn toolbar_rebuilds(&self) -> u64 {
+        self.view.toolbar_rebuilds()
+    }
+
+    pub const fn displayed_step_ladder(&self) -> StepLadder {
+        self.grouping.displayed_ladder()
+    }
+
+    pub const fn effective_min_step(&self) -> Decimal {
+        self.grouping.effective_min()
     }
 
     pub fn flash_triggers_total(&self) -> u64 {
@@ -139,6 +153,7 @@ impl InstrumentTabWidget for OrderBookWidget {
             streams: StreamScope::new(ctx.host.runtime.clone()),
             book: OrderBookEngine::new(),
             flash: DepthFlashTracker::new(),
+            grouping: AdaptiveGroupingState::default(),
             active_meta: None,
             displayed: GroupedBookSnapshot::default(),
             has_displayed: false,
@@ -182,17 +197,32 @@ impl InstrumentTabWidget for OrderBookWidget {
         true
     }
 
+    fn on_tab_selection_changed(
+        &self,
+        _previous: Option<&InstrumentSelection>,
+        _next: &InstrumentSelection,
+        config: &mut Self::TabConfig,
+        _ctx: &WidgetContext<'_>,
+    ) {
+        if config.price_step.take().is_some() {
+            self.sanitized_dirty.set(true);
+        }
+    }
+
     fn sanitize_tab_config(
         &self,
         selection: &InstrumentSelection,
         config: &mut Self::TabConfig,
         ctx: &WidgetContext<'_>,
     ) {
-        let route_depth = ctx
-            .host
-            .service::<dyn CatalogReader>()
+        let catalog = ctx.host.service::<dyn CatalogReader>();
+        let price_tick = catalog
+            .as_ref()
+            .and_then(|c| c.snapshot().get(&selection.listing).map(|i| i.price_tick));
+        let route_depth = catalog
+            .as_ref()
             .and_then(|c| c.order_book_depth(&selection.listing.route).ok());
-        if config.normalize(route_depth) {
+        if config.normalize(price_tick, route_depth) {
             self.sanitized_dirty.set(true);
         }
     }
@@ -207,6 +237,7 @@ impl InstrumentTabWidget for OrderBookWidget {
         self.view.clear_actions();
         self.book.clear();
         self.flash.clear();
+        self.grouping = AdaptiveGroupingState::default();
         self.active_meta = None;
         self.displayed = GroupedBookSnapshot::default();
         self.has_displayed = false;
@@ -225,7 +256,7 @@ impl InstrumentTabWidget for OrderBookWidget {
         let mut config_changed = self.sanitized_dirty.replace(false);
 
         let Some(selection) = tab.selection.clone() else {
-            if tab.config.normalize(None) {
+            if tab.config.normalize(None, None) {
                 config_changed = true;
             }
             if config_changed {
@@ -233,14 +264,7 @@ impl InstrumentTabWidget for OrderBookWidget {
                 self.pending_config_dirty = true;
             }
             self.set_waiting(tab, WaitingKind::SelectInstrument, ctx);
-            self.view.sync_toolbar(
-                &mut ctx.ui,
-                &ctx.host.language,
-                &tab.config,
-                None,
-                true,
-                true,
-            );
+            self.sync_toolbar_for_tab(tab, ctx, true);
             self.view
                 .clear_content(ctx.ui.window, &ctx.ui.theme, &ctx.host.language);
             self.view
@@ -248,25 +272,31 @@ impl InstrumentTabWidget for OrderBookWidget {
             return;
         };
 
+        let mut restored_warm = false;
         if let Some(warm) = tab.warm.take() {
-            if tab.config.normalize(Some(warm.meta.route_depth)) {
+            if tab.config.normalize(
+                Some(warm.meta.precision.price_tick),
+                Some(warm.meta.route_depth),
+            ) {
                 config_changed = true;
             }
             self.flash.seed(&warm.grouped.asks, &warm.grouped.bids);
+            self.grouping = warm.grouping;
             self.active_meta = Some(warm.meta.clone());
             self.displayed = warm.grouped.clone();
             self.has_displayed = true;
             self.warm_fallback = Some(warm);
+            restored_warm = true;
         }
 
         let (Some(catalog), Some(source)) = (
             ctx.host.service::<dyn CatalogReader>(),
             ctx.host.service::<dyn MarketDataSource>(),
         ) else {
-            if tab
-                .config
-                .normalize(self.active_meta.as_ref().map(|m| m.route_depth))
-            {
+            if tab.config.normalize(
+                self.active_meta.as_ref().map(|m| m.precision.price_tick),
+                self.active_meta.as_ref().map(|m| m.route_depth),
+            ) {
                 config_changed = true;
             }
             if config_changed {
@@ -275,26 +305,29 @@ impl InstrumentTabWidget for OrderBookWidget {
             }
             let err = OrderBookError::Market(MarketError::ServiceClosed);
             self.set_error(tab, err, ctx);
-            self.view.sync_toolbar(
-                &mut ctx.ui,
-                &ctx.host.language,
-                &tab.config,
-                self.active_meta.as_ref(),
-                false,
-                true,
-            );
+            self.sync_toolbar_for_tab(tab, ctx, true);
             self.render_body(tab, ctx, false, true, false);
             return;
         };
 
         match resolve_listing_meta(catalog.as_ref(), &selection) {
             Ok(meta) => {
-                if tab.config.normalize(Some(meta.route_depth)) {
+                if tab
+                    .config
+                    .normalize(Some(meta.precision.price_tick), Some(meta.route_depth))
+                {
                     config_changed = true;
                 }
                 if config_changed {
                     ctx.mark_config_dirty();
                     self.pending_config_dirty = true;
+                }
+                if !restored_warm {
+                    self.grouping.reset(
+                        meta.venue,
+                        meta.precision.price_tick,
+                        tab.config.price_step,
+                    );
                 }
                 let route_depth = meta.route_depth;
                 self.active_meta = Some(meta);
@@ -316,14 +349,7 @@ impl InstrumentTabWidget for OrderBookWidget {
                     ctx.set_status(tab.status.clone(), tab.has_content);
                 }
 
-                self.view.sync_toolbar(
-                    &mut ctx.ui,
-                    &ctx.host.language,
-                    &tab.config,
-                    self.active_meta.as_ref(),
-                    false,
-                    true,
-                );
+                self.sync_toolbar_for_tab(tab, ctx, true);
                 self.render_body(tab, ctx, false, true, false);
 
                 let sender = self.channel.sender();
@@ -333,10 +359,10 @@ impl InstrumentTabWidget for OrderBookWidget {
                 });
             }
             Err(err) => {
-                if tab
-                    .config
-                    .normalize(self.active_meta.as_ref().map(|m| m.route_depth))
-                {
+                if tab.config.normalize(
+                    self.active_meta.as_ref().map(|m| m.precision.price_tick),
+                    self.active_meta.as_ref().map(|m| m.route_depth),
+                ) {
                     config_changed = true;
                 }
                 if config_changed {
@@ -351,14 +377,7 @@ impl InstrumentTabWidget for OrderBookWidget {
                         self.set_error(tab, other, ctx);
                     }
                 }
-                self.view.sync_toolbar(
-                    &mut ctx.ui,
-                    &ctx.host.language,
-                    &tab.config,
-                    self.active_meta.as_ref(),
-                    false,
-                    true,
-                );
+                self.sync_toolbar_for_tab(tab, ctx, true);
                 self.render_body(tab, ctx, false, true, false);
             }
         }
@@ -391,6 +410,7 @@ impl InstrumentTabWidget for OrderBookWidget {
             tab.warm = Some(OrderBookWarm {
                 grouped: self.displayed.clone(),
                 meta,
+                grouping: self.grouping,
             });
         } else if let Some(warm) = self.warm_fallback.take() {
             tab.warm = Some(warm);
@@ -446,11 +466,11 @@ impl InstrumentTabWidget for OrderBookWidget {
                     }
                     toolbar_dirty = true;
                 }
-                ViewAction::SelectPriceMultiplier(idx) => {
-                    if let Some(&multiplier) = PRICE_MULTIPLIERS.get(idx)
-                        && active_tab.config.price_multiplier != multiplier
+                ViewAction::SelectPriceStep(step) => {
+                    if self
+                        .grouping
+                        .select_step(step, &mut active_tab.config.price_step)
                     {
-                        active_tab.config.price_multiplier = multiplier;
                         ctx.mark_config_dirty();
                         self.asks_scroll_offset = 0;
                         self.bids_scroll_offset = 0;
@@ -547,6 +567,7 @@ impl InstrumentTabWidget for OrderBookWidget {
         let mut window_touched = false;
         let mut live_delta_flash = false;
         let mut fresh_sync = false;
+        let mut received_book_event = false;
 
         for event in events {
             match event {
@@ -557,6 +578,7 @@ impl InstrumentTabWidget for OrderBookWidget {
                     self.warm_fallback = None;
                     self.last_error = None;
                     window_touched = true;
+                    received_book_event = true;
                     if !was_live {
                         fresh_sync = true;
                     }
@@ -570,6 +592,7 @@ impl InstrumentTabWidget for OrderBookWidget {
                     self.live_synced = true;
                     self.warm_fallback = None;
                     self.last_error = None;
+                    received_book_event = true;
                     if affects {
                         window_touched = true;
                         live_delta_flash = true;
@@ -598,14 +621,47 @@ impl InstrumentTabWidget for OrderBookWidget {
             }
         }
 
+        if received_book_event && self.live_synced {
+            let mid = self.book.mid_price();
+            let span = self.book.raw_book_span();
+            if !self.grouping.is_anchored() {
+                let outcome =
+                    self.grouping
+                        .on_initial_sync(mid, span, &mut active_tab.config.price_step);
+                if outcome.config_changed {
+                    ctx.mark_config_dirty();
+                }
+                if outcome.ladder_changed || outcome.config_changed {
+                    toolbar_dirty = true;
+                }
+            } else {
+                let outcome =
+                    self.grouping
+                        .on_live_book(mid, span, &mut active_tab.config.price_step);
+                if outcome.config_changed {
+                    ctx.mark_config_dirty();
+                }
+                if outcome.ladder_changed || outcome.config_changed {
+                    toolbar_dirty = true;
+                }
+                if outcome.effective_min_changed || outcome.config_changed {
+                    regroup_dirty = true;
+                    self.flash.clear_gates();
+                }
+            }
+        }
+
         let mut body_rendered = false;
         if window_touched || regroup_dirty {
             if self.live_synced
                 && let Some(meta) = &self.active_meta
             {
+                let active_step = self.grouping.active_step(active_tab.config.price_step);
+                let effective_tick = self.grouping.effective_min();
                 self.book.group_into(
                     meta.precision,
-                    active_tab.config.price_multiplier,
+                    active_step,
+                    effective_tick,
                     active_tab.config.window_size,
                     &mut self.displayed,
                 );
@@ -651,14 +707,7 @@ impl InstrumentTabWidget for OrderBookWidget {
         }
 
         if toolbar_dirty {
-            self.view.sync_toolbar(
-                &mut ctx.ui,
-                &ctx.host.language,
-                &active_tab.config,
-                self.active_meta.as_ref(),
-                active_tab.selection.is_none(),
-                false,
-            );
+            self.sync_toolbar_for_tab(active_tab, ctx, false);
         }
 
         if hover_dirty || geom_changed {
@@ -694,14 +743,7 @@ impl InstrumentTabWidget for OrderBookWidget {
         );
         self.hover_card.apply_theme(ctx.ui.window, &ctx.ui.theme);
         self.update_hover_card_labels(ctx);
-        self.view.sync_toolbar(
-            &mut ctx.ui,
-            &ctx.host.language,
-            &active_tab.config,
-            self.active_meta.as_ref(),
-            active_tab.selection.is_none(),
-            true,
-        );
+        self.sync_toolbar_for_tab(active_tab, ctx, true);
         self.render_body(active_tab, ctx, false, true, true);
         self.sync_hover(active_tab, ctx);
     }
@@ -714,6 +756,34 @@ impl InstrumentTabWidget for OrderBookWidget {
 }
 
 impl OrderBookWidget {
+    fn sync_toolbar_for_tab(
+        &mut self,
+        tab: &TabSlot<OrderBookTabConfig, OrderBookWarm>,
+        ctx: &mut WidgetContext<'_>,
+        force: bool,
+    ) {
+        let disabled = tab.selection.is_none();
+        let (ladder, active_step) = if disabled || self.active_meta.is_none() {
+            (StepLadder::empty(), None)
+        } else {
+            (
+                self.grouping.displayed_ladder(),
+                Some(self.grouping.active_step(tab.config.price_step)),
+            )
+        };
+        self.view.sync_toolbar(
+            &mut ctx.ui,
+            &ctx.host.language,
+            ToolbarSyncParams {
+                config: &tab.config,
+                meta: self.active_meta.as_ref(),
+                ladder,
+                active_step,
+                disabled,
+                force,
+            },
+        );
+    }
     fn current_capacities(
         &self,
         tab: &TabSlot<OrderBookTabConfig, OrderBookWarm>,

@@ -25,13 +25,14 @@ use widget::services::LanguageState;
 use crate::{
     book::{
         BookSide, GroupedBookSnapshot, GroupedLevel, ListingDisplayMeta, QuantityUnitLabel,
-        TickDirection, format_ratio_percent, format_step_label,
+        TickDirection, format_ratio_percent,
     },
-    config::{OrderBookDisplayMode, OrderBookTabConfig, PRICE_MULTIPLIERS},
+    config::{OrderBookDisplayMode, OrderBookTabConfig},
     flash::{
         DEPTH_BAR_FLASH_PEAK_OPACITY, DEPTH_BAR_REST_OPACITY, DEPTH_FLASH_DURATION_S,
         DepthFlashTracker, SlotFlashAction,
     },
+    grouping::{StepLadder, format_step_text},
 };
 
 pub const TOP_TOOLBAR_HEIGHT_PX: f32 = 30.0;
@@ -68,11 +69,21 @@ fn pixel_spring(stiffness: f64) -> TransitionCurve {
 #[derive(Clone, Copy, Debug)]
 pub enum ViewAction {
     SelectDisplayMode(OrderBookDisplayMode),
-    SelectPriceMultiplier(usize),
+    SelectPriceStep(Decimal),
     SelectWindowSize(usize),
     Scroll(BookSide, f32),
     HoverMove(BookSide, LogicalPoint),
     HoverLeave(BookSide),
+}
+
+#[derive(Clone, Copy)]
+pub struct ToolbarSyncParams<'a> {
+    pub config: &'a OrderBookTabConfig,
+    pub meta: Option<&'a ListingDisplayMeta>,
+    pub ladder: StepLadder,
+    pub active_step: Option<Decimal>,
+    pub disabled: bool,
+    pub force: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -137,8 +148,8 @@ struct SidePool {
 #[derive(Clone, Copy, PartialEq, Eq)]
 struct ToolbarSignature {
     disabled: bool,
-    price_tick: Option<Decimal>,
-    price_multiplier: u32,
+    ladder: StepLadder,
+    active_step: Option<Decimal>,
     route_depth: Option<u16>,
     window_size: usize,
     locale: i18n::Locale,
@@ -182,6 +193,7 @@ pub struct OrderBookView {
     imbalance_ask_x: f32,
     imbalance_ask_w: f32,
     last_toolbar_sig: Option<ToolbarSignature>,
+    toolbar_rebuilds: u64,
     actions: Rc<RefCell<Vec<ViewAction>>>,
 }
 
@@ -506,8 +518,13 @@ impl OrderBookView {
             imbalance_ask_x: 0.0,
             imbalance_ask_w: 0.0,
             last_toolbar_sig: None,
+            toolbar_rebuilds: 0,
             actions,
         }
+    }
+
+    pub const fn toolbar_rebuilds(&self) -> u64 {
+        self.toolbar_rebuilds
     }
 
     pub fn drain_actions(&self, out: &mut Vec<ViewAction>) {
@@ -608,65 +625,64 @@ impl OrderBookView {
         &mut self,
         ui: &mut UiContext<'_>,
         lang: &LanguageState,
-        config: &OrderBookTabConfig,
-        meta: Option<&ListingDisplayMeta>,
-        disabled: bool,
-        force: bool,
+        params: ToolbarSyncParams<'_>,
     ) {
-        self.set_display_mode(ui.window, &ui.theme, config.display_mode);
-        let tick = meta.map(|m| m.precision.price_tick);
-        let route_depth = meta.map(|m| m.route_depth);
+        self.set_display_mode(ui.window, &ui.theme, params.config.display_mode);
+        let route_depth = params.meta.map(|m| m.route_depth);
+        let active_step = params.active_step.map(|s| s.normalize());
         let sig = ToolbarSignature {
-            disabled,
-            price_tick: tick,
-            price_multiplier: config.price_multiplier,
+            disabled: params.disabled,
+            ladder: params.ladder,
+            active_step,
             route_depth,
-            window_size: config.window_size,
+            window_size: params.config.window_size,
             locale: lang.current(),
         };
-        if !force && self.last_toolbar_sig == Some(sig) {
+        if !params.force && self.last_toolbar_sig == Some(sig) {
             return;
         }
         self.last_toolbar_sig = Some(sig);
+        self.toolbar_rebuilds = self.toolbar_rebuilds.wrapping_add(1);
         ui.clear_children(self.top_right);
 
-        let price_options: Vec<SelectOption> = PRICE_MULTIPLIERS
-            .iter()
-            .map(|&mult| match meta {
-                Some(m) => {
-                    let step_text = format_step_label(m.precision.price_tick, mult);
-                    let mut option =
-                        SelectOption::new(format_smolstr!("{mult}"), step_text.clone());
-                    if step_text.len() <= 7 {
-                        option = option.meta(format_smolstr!("{mult}x"));
-                    }
-                    option
-                }
-                None => SelectOption::new(format_smolstr!("{mult}"), format_smolstr!("{mult}x")),
-            })
-            .collect();
-        let price_selected = PRICE_MULTIPLIERS
-            .iter()
-            .position(|&m| m == config.price_multiplier)
-            .or(Some(0));
+        let ladder = params.ladder;
+        let price_options: Vec<SelectOption> = if ladder.is_empty() {
+            vec![SelectOption::new("--", "--")]
+        } else {
+            ladder
+                .as_slice()
+                .iter()
+                .map(|&step| {
+                    let label = format_step_text(step);
+                    SelectOption::new(label.clone(), label)
+                })
+                .collect()
+        };
+        let price_selected = if ladder.is_empty() {
+            Some(0)
+        } else {
+            active_step
+                .and_then(|step| ladder.position(step))
+                .or(Some(0))
+        };
         let price_current_label = price_selected
             .and_then(|idx| price_options.get(idx))
             .map(|o| o.label.clone())
-            .unwrap_or_else(|| SmolStr::new_static("1x"));
+            .unwrap_or_else(|| SmolStr::new_static("--"));
 
         let q_price = Rc::clone(&self.actions);
         let price_trigger = Select::new(price_options, price_selected)
             .size(ControlSize::Xs)
             .tone(SelectTone::Default)
             .fit_content(true)
-            .popup_min_width(px(96.0))
+            .popup_min_width(px(84.0))
             .popup_side(PopupSide::Bottom)
             .popup_align(PopupAlign::End)
-            .disabled(disabled)
+            .disabled(params.disabled || ladder.is_empty())
             .mount_with(ui, self.top_right, move |idx| {
-                q_price
-                    .borrow_mut()
-                    .push(ViewAction::SelectPriceMultiplier(idx));
+                if let Some(step) = ladder.get(idx) {
+                    q_price.borrow_mut().push(ViewAction::SelectPriceStep(step));
+                }
             });
         ui.set_a11y(
             price_trigger,
@@ -688,7 +704,7 @@ impl OrderBookView {
             .collect();
         let window_selected = allowed_windows
             .iter()
-            .position(|&w| w == config.window_size)
+            .position(|&w| w == params.config.window_size)
             .or(Some(0));
         let window_current_label = window_selected
             .and_then(|idx| window_options.get(idx))
@@ -703,7 +719,7 @@ impl OrderBookView {
             .popup_min_width(px(88.0))
             .popup_side(PopupSide::Bottom)
             .popup_align(PopupAlign::End)
-            .disabled(disabled)
+            .disabled(params.disabled)
             .mount_with(ui, self.top_right, move |idx| {
                 q_window
                     .borrow_mut()

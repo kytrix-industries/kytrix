@@ -9,6 +9,7 @@ use market_model::{
 use order_book::{
     book::{BookSide, GroupedBookSnapshot, ListingPrecision, OrderBookEngine},
     flash::DepthFlashTracker,
+    grouping::{AdaptiveGroupingState, build_adaptive_ladder, effective_min_step},
 };
 
 fn dec(s: &str) -> Decimal {
@@ -52,19 +53,73 @@ fn seed_5k_engine() -> (ListingKey, ListingPrecision, OrderBookEngine) {
 fn bench_order_book(c: &mut Criterion) {
     let (listing, precision, mut engine) = seed_5k_engine();
     let mut grouped = GroupedBookSnapshot::default();
-    engine.group_into(precision, 1, 25, &mut grouped);
+    let step_1x = dec("0.01");
+    let step_100x = dec("1");
+    engine.group_into(precision, step_1x, precision.price_tick, 25, &mut grouped);
 
     c.bench_function("order_book_5k_group_1x_25", |b| {
         b.iter(|| {
-            engine.group_into(black_box(precision), 1, 25, &mut grouped);
+            engine.group_into(
+                black_box(precision),
+                black_box(step_1x),
+                black_box(precision.price_tick),
+                25,
+                &mut grouped,
+            );
             black_box(grouped.asks.len())
         });
     });
 
     c.bench_function("order_book_5k_group_100x_100", |b| {
         b.iter(|| {
-            engine.group_into(black_box(precision), 100, 100, &mut grouped);
+            engine.group_into(
+                black_box(precision),
+                black_box(step_100x),
+                black_box(precision.price_tick),
+                100,
+                &mut grouped,
+            );
             black_box(grouped.asks.len())
+        });
+    });
+
+    let ladder_cases = [
+        (VenueId::Binance, dec("0.01"), dec("60000"), dec("1000")),
+        (VenueId::Binance, dec("0.1"), dec("47600"), dec("200")),
+        (VenueId::Binance, dec("0.01"), dec("3000"), dec("150")),
+        (VenueId::Binance, dec("0.01"), dec("150"), dec("15")),
+        (
+            VenueId::Binance,
+            dec("0.00000001"),
+            dec("0.00001234"),
+            dec("0.000003"),
+        ),
+        (VenueId::Binance, dec("0.0001"), dec("1.0000"), dec("0.004")),
+        (VenueId::Hyperliquid, dec("0.1"), dec("60000"), dec("19")),
+        (VenueId::Hyperliquid, dec("0.0001"), dec("150"), dec("0.19")),
+    ];
+    c.bench_function("order_book_adaptive_ladder_matrix", |b| {
+        b.iter(|| {
+            let mut total_len = 0usize;
+            for &(venue, tick, mid, span) in &ladder_cases {
+                let eff =
+                    effective_min_step(black_box(venue), black_box(tick), Some(black_box(mid)));
+                let ladder = build_adaptive_ladder(eff, Some(mid), black_box(span));
+                total_len += ladder.len();
+            }
+            black_box(total_len)
+        });
+    });
+
+    let mut grouping_state = AdaptiveGroupingState::new(VenueId::Binance, precision.price_tick);
+    let mut cfg_step = None;
+    grouping_state.on_initial_sync(engine.mid_price(), engine.raw_book_span(), &mut cfg_step);
+    c.bench_function("order_book_5k_raw_span_and_hysteresis_check", |b| {
+        b.iter(|| {
+            let mid = engine.mid_price();
+            let span = engine.raw_book_span();
+            let out = grouping_state.on_live_book(black_box(mid), black_box(span), &mut cfg_step);
+            black_box(out.ladder_changed)
         });
     });
 
@@ -122,7 +177,7 @@ fn bench_order_book(c: &mut Criterion) {
                 }],
             };
             engine.apply_update(&upd);
-            engine.group_into(precision, 1, 25, &mut grouped);
+            engine.group_into(precision, step_1x, precision.price_tick, 25, &mut grouped);
             flash.reconcile_side(
                 BookSide::Ask,
                 &grouped.asks,

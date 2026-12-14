@@ -205,6 +205,15 @@ pub trait InstrumentTabWidget: Sized + 'static {
         }
     }
 
+    fn on_tab_selection_changed(
+        &self,
+        _previous: Option<&InstrumentSelection>,
+        _next: &InstrumentSelection,
+        _config: &mut Self::TabConfig,
+        _ctx: &WidgetContext<'_>,
+    ) {
+    }
+
     fn sanitize_tab_config(
         &self,
         _selection: &InstrumentSelection,
@@ -502,9 +511,17 @@ impl<W: InstrumentTabWidget> TabbedInstrumentHost<W> {
         if is_active {
             self.view.deactivate_tab(&mut self.tabs[pos], ctx);
         }
-        self.tabs[pos].selection = Some(selection.clone());
+        let previous = self.tabs[pos].selection.replace(selection.clone());
         self.tabs[pos].pinned = true;
         self.tabs[pos].warm = None;
+        if previous.as_ref() != Some(&selection) {
+            self.view.on_tab_selection_changed(
+                previous.as_ref(),
+                &selection,
+                &mut self.tabs[pos].config,
+                ctx,
+            );
+        }
         self.view
             .sanitize_tab_config(&selection, &mut self.tabs[pos].config, ctx);
         if is_active {
@@ -590,10 +607,18 @@ impl<W: InstrumentTabWidget> TabbedInstrumentHost<W> {
                 let prev = self.active_tab;
                 self.view.deactivate_tab(&mut self.tabs[prev], ctx);
             }
-            self.tabs[empty_idx].selection = Some(selection.clone());
+            let previous = self.tabs[empty_idx].selection.replace(selection.clone());
             self.tabs[empty_idx].pinned =
                 matches!(self.missing_policy, FollowMissingTabPolicy::AlwaysAppend);
             self.tabs[empty_idx].warm = None;
+            if previous.as_ref() != Some(selection) {
+                self.view.on_tab_selection_changed(
+                    previous.as_ref(),
+                    selection,
+                    &mut self.tabs[empty_idx].config,
+                    ctx,
+                );
+            }
             self.view
                 .sanitize_tab_config(selection, &mut self.tabs[empty_idx].config, ctx);
             self.active_tab = empty_idx;
@@ -609,8 +634,16 @@ impl<W: InstrumentTabWidget> TabbedInstrumentHost<W> {
                 if let Some(preview_idx) = self.tabs.iter().position(|t| !t.pinned) {
                     let prev = self.active_tab;
                     self.view.deactivate_tab(&mut self.tabs[prev], ctx);
-                    self.tabs[preview_idx].selection = Some(selection.clone());
+                    let previous = self.tabs[preview_idx].selection.replace(selection.clone());
                     self.tabs[preview_idx].warm = None;
+                    if previous.as_ref() != Some(selection) {
+                        self.view.on_tab_selection_changed(
+                            previous.as_ref(),
+                            selection,
+                            &mut self.tabs[preview_idx].config,
+                            ctx,
+                        );
+                    }
                     self.view.sanitize_tab_config(
                         selection,
                         &mut self.tabs[preview_idx].config,
