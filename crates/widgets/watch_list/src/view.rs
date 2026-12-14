@@ -18,7 +18,7 @@ use ui::{
         feedback::{AlertBanner, AlertTone},
         input::TextInput,
     },
-    event::{KeyCode, Modifiers, PointerButton},
+    event::PointerButton,
     interaction::{
         EventPhase, PopupAlign, PopupId, PopupKind, PopupPlacement, PopupSide, Propagation,
         RoutedEvent,
@@ -104,7 +104,6 @@ const RANGE_DOT_PX: f32 = 5.0;
 const DRAG_HANDLE_W_PX: f32 = 14.0;
 const HOVER_ROW_OPACITY: f32 = 0.045;
 const HOVER_EDGE_OPACITY: f32 = 0.42;
-const SELECTED_ACCENT_W_PX: f32 = 2.0;
 const BREADTH_TRACK_W_PX: f32 = 64.0;
 const BREADTH_BAR_H_PX: f32 = 5.0;
 const BREADTH_SPRING_STIFFNESS: f64 = 300.0;
@@ -229,7 +228,6 @@ pub enum ViewAction {
     OpenTabContextMenu(usize, LogicalPoint),
     SetSearch(SmolStr),
     ClearSearch,
-    FocusSearch,
     SetPolarity(FilterPolarity),
     OpenVenueMenu,
     SetVenueFilter(Option<VenueId>),
@@ -237,14 +235,11 @@ pub enum ViewAction {
     HeaderHover(WatchColumn, bool),
     TablePointerMove(LogicalPoint),
     TablePointerLeave,
-    ClickSlot(usize),
-    OpenRowContextMenu(usize, LogicalPoint),
-    BeginDrag(usize),
+    ClickAt(LogicalPoint),
+    OpenRowContextMenu(LogicalPoint),
+    BeginDrag,
     FinishDrag(LogicalPoint),
     Scroll(f32),
-    StepHighlight(i32),
-    RemoveHighlighted,
-    EscapePressed,
     ContextPin(UniverseId),
     ContextMoveTo(UniverseId, usize),
     ContextCopyTo(UniverseId, usize),
@@ -308,7 +303,6 @@ struct RowSlotDom {
     unloaded_notice: NodeId,
     active: bool,
     bound_id: Option<UniverseId>,
-    last_selected: bool,
     last_pinned: bool,
     last_loaded: bool,
     last_icon: Option<IconName>,
@@ -355,6 +349,7 @@ pub struct WatchListView {
     rename_bar: NodeId,
     rename_input_slot: NodeId,
     rename_text_node: Option<NodeId>,
+    rename_cancel_btn: Option<NodeId>,
     rename_active: bool,
     filter_bar: NodeId,
     filter_left: NodeId,
@@ -366,7 +361,7 @@ pub struct WatchListView {
     polarity_seg: SegmentedControlHandle,
     last_polarity: FilterPolarity,
     search_wrap: NodeId,
-    search_text_node: Rc<Cell<NodeId>>,
+    search_text_node: NodeId,
     clear_search_btn: NodeId,
     clear_search_visible: bool,
     search_shown: bool,
@@ -377,10 +372,6 @@ pub struct WatchListView {
     header_divider: NodeId,
     table_slot: NodeId,
     backdrop_layer: NodeId,
-    selected_veil: NodeId,
-    selected_accent: NodeId,
-    selected_visible: bool,
-    last_selected_local_y: f32,
     hover_veil: NodeId,
     hover_edge: NodeId,
     hover_visible: bool,
@@ -429,8 +420,7 @@ pub struct WatchListView {
     last_overlay_hairline: f32,
     active_popup: Option<ActivePopupDom>,
     actions: Rc<RefCell<Vec<ViewAction>>>,
-    pressed_slot: Rc<RefCell<Option<usize>>>,
-    dragging_active: Rc<RefCell<bool>>,
+    dragging_active: Rc<Cell<bool>>,
     prev_keys_scratch: Vec<Option<u16>>,
     visible_keys_scratch: Vec<u16>,
     flash_actions_scratch: Vec<SlotFlashAction>,
@@ -446,8 +436,7 @@ impl WatchListView {
         let theme = ui.theme.clone();
         let p = theme.palette;
         let actions = Rc::new(RefCell::new(Vec::with_capacity(24)));
-        let pressed_slot: Rc<RefCell<Option<usize>>> = Rc::new(RefCell::new(None));
-        let dragging_active: Rc<RefCell<bool>> = Rc::new(RefCell::new(false));
+        let dragging_active = Rc::new(Cell::new(false));
 
         mount_pane_toolbar(ui, toolbar_slot, lang, Rc::clone(&actions));
 
@@ -551,8 +540,11 @@ impl WatchListView {
 
         let tab_divider = mount_divider(ui, body_root, p.divider);
 
-        let rename_bar =
-            ui.mount_surface(body_root, SurfaceRole::FlatRow, rename_bar_layout(false));
+        let rename_bar = ui.mount_surface(
+            body_root,
+            SurfaceRole::FlatRow,
+            rename_bar_layout(&theme, false),
+        );
         let rename_input_slot = ui.mount_box(
             rename_bar,
             LayoutStyle::default()
@@ -562,6 +554,7 @@ impl WatchListView {
                 .min_width(px(0.0))
                 .height_percent(1.0)
                 .align_center()
+                .gap(px(4.0), px(0.0))
                 .overflow_hidden(),
             VisualStyle::default(),
         );
@@ -648,7 +641,7 @@ impl WatchListView {
         ui.set_a11y_hidden(search_wrap, !initial_search_shown);
         ui.window
             .set_pointer_transparent(search_wrap, !initial_search_shown);
-        let (search_text_id, clear_search_btn) = mount_search_controls(
+        let (search_text_node, clear_search_btn) = mount_search_controls(
             ui,
             search_wrap,
             control_h,
@@ -657,7 +650,6 @@ impl WatchListView {
             false,
             Rc::clone(&actions),
         );
-        let search_text_node = Rc::new(Cell::new(search_text_id));
 
         let filter_divider = mount_divider(ui, body_root, p.divider);
 
@@ -693,15 +685,11 @@ impl WatchListView {
                 .overflow_hidden(),
             VisualStyle::default(),
         );
-        ui.set_focusable(table_slot, FocusPolicy::TabStop);
 
         wire_table_slot_events(
             ui,
-            body_root,
             table_slot,
-            Rc::clone(&search_text_node),
             Rc::clone(&actions),
-            Rc::clone(&pressed_slot),
             Rc::clone(&dragging_active),
         );
 
@@ -719,20 +707,6 @@ impl WatchListView {
         let eff_row_h = effective_row_height(ui.window, &theme);
         let hairline = snap_hairline_px(1.0, ui.window.scale().value().max(1.0));
 
-        let selected_veil = mount_row_overlay_node(
-            ui,
-            backdrop_layer,
-            None,
-            eff_row_h,
-            VisualStyle::default().with_background(p.accent_soft),
-        );
-        let selected_accent = mount_row_overlay_node(
-            ui,
-            backdrop_layer,
-            Some(SELECTED_ACCENT_W_PX),
-            eff_row_h,
-            VisualStyle::default().with_background(p.accent),
-        );
         let hover_veil = mount_row_overlay_node(
             ui,
             backdrop_layer,
@@ -933,6 +907,7 @@ impl WatchListView {
             rename_bar,
             rename_input_slot,
             rename_text_node: None,
+            rename_cancel_btn: None,
             rename_active: false,
             filter_bar,
             filter_left,
@@ -955,10 +930,6 @@ impl WatchListView {
             header_divider,
             table_slot,
             backdrop_layer,
-            selected_veil,
-            selected_accent,
-            selected_visible: false,
-            last_selected_local_y: -1.0,
             hover_veil,
             hover_edge,
             hover_visible: false,
@@ -1007,7 +978,6 @@ impl WatchListView {
             last_overlay_hairline: hairline,
             active_popup: None,
             actions,
-            pressed_slot,
             dragging_active,
             prev_keys_scratch: Vec::with_capacity(32),
             visible_keys_scratch: Vec::with_capacity(32),
@@ -1039,8 +1009,32 @@ impl WatchListView {
         self.table_slot
     }
 
-    pub fn search_text_node(&self) -> NodeId {
-        self.search_text_node.get()
+    pub const fn search_text_node(&self) -> NodeId {
+        self.search_text_node
+    }
+
+    pub const fn is_renaming(&self) -> bool {
+        self.rename_active
+    }
+
+    pub const fn rename_bar(&self) -> NodeId {
+        self.rename_bar
+    }
+
+    pub const fn rename_text_node(&self) -> Option<NodeId> {
+        self.rename_text_node
+    }
+
+    pub const fn rename_cancel_btn(&self) -> Option<NodeId> {
+        self.rename_cancel_btn
+    }
+
+    pub const fn backdrop_layer(&self) -> NodeId {
+        self.backdrop_layer
+    }
+
+    pub fn mounted_row_slots(&self) -> usize {
+        self.rows.len()
     }
 
     pub const fn search_wrap_node(&self) -> NodeId {
@@ -1077,6 +1071,10 @@ impl WatchListView {
 
     pub const fn hover_drag_handle(&self) -> NodeId {
         self.hover_drag.handle
+    }
+
+    pub const fn hover_drag_icon(&self) -> NodeId {
+        self.hover_drag.icon
     }
 
     pub fn tab_node(&self, idx: usize) -> Option<NodeId> {
@@ -1143,14 +1141,6 @@ impl WatchListView {
         self.hover_edge
     }
 
-    pub const fn selected_veil_node(&self) -> NodeId {
-        self.selected_veil
-    }
-
-    pub const fn selected_accent_node(&self) -> NodeId {
-        self.selected_accent
-    }
-
     pub const fn table_chart_canvas(&self) -> NodeId {
         self.table_chart_canvas
     }
@@ -1172,11 +1162,7 @@ impl WatchListView {
     }
 
     pub fn set_dragging_flag(&self, dragging: bool) {
-        *self.dragging_active.borrow_mut() = dragging;
-    }
-
-    pub fn clear_pressed_slot(&self) {
-        *self.pressed_slot.borrow_mut() = None;
+        self.dragging_active.set(dragging);
     }
 
     pub fn sync_banner(
@@ -1225,11 +1211,11 @@ impl WatchListView {
     ) {
         ui.clear_children(self.rename_input_slot);
         self.rename_active = true;
+        let theme = ui.theme.clone();
         let _ = ui
             .window
-            .set_layout_style(self.rename_bar, rename_bar_layout(true));
+            .set_layout_style(self.rename_bar, rename_bar_layout(&theme, true));
         let q_submit = Rc::clone(&self.actions);
-        let q_cancel = Rc::clone(&self.actions);
         let (box_node, text_node) = TextInput::new(current_name)
             .placeholder(lang.text("widget.watch_list.list_name_placeholder"))
             .size(ControlSize::Xs)
@@ -1248,25 +1234,25 @@ impl WatchListView {
             box_node,
             LayoutStyle::default()
                 .row()
-                .fill()
+                .flex_grow(1.0)
+                .flex_basis(px(0.0))
                 .min_width(px(0.0))
+                .height_percent(1.0)
                 .padding(LogicalEdges::xy(px(6.0), px(0.0)))
                 .align_center()
                 .overflow_hidden(),
         );
-        ui.window
-            .on_event(text_node, EventPhase::Target, move |ev, _| {
-                if let RoutedEvent::KeyDown {
-                    key: KeyCode::Escape,
-                    ..
-                } = ev.event
-                {
-                    q_cancel.borrow_mut().push(ViewAction::CancelRenameList);
-                    return Propagation::Stop;
-                }
-                Propagation::Continue
+        let q_cancel = Rc::clone(&self.actions);
+        let cancel_label = lang.text("common.cancel");
+        let cancel_btn = IconButton::new(IconName::Close, cancel_label.clone())
+            .tone(ButtonTone::Ghost)
+            .size(ControlSize::Xs)
+            .tooltip(cancel_label)
+            .mount_with(ui, self.rename_input_slot, move || {
+                q_cancel.borrow_mut().push(ViewAction::CancelRenameList);
             });
         self.rename_text_node = Some(text_node);
+        self.rename_cancel_btn = Some(cancel_btn);
         ui.window.focus_node(text_node, true);
     }
 
@@ -1276,20 +1262,16 @@ impl WatchListView {
         }
         self.rename_active = false;
         self.rename_text_node = None;
+        self.rename_cancel_btn = None;
         ui.clear_children(self.rename_input_slot);
+        let theme = ui.theme.clone();
         let _ = ui
             .window
-            .set_layout_style(self.rename_bar, rename_bar_layout(false));
+            .set_layout_style(self.rename_bar, rename_bar_layout(&theme, false));
     }
 
     pub fn clear_search_editor(&self, window: &mut Window) {
-        window.clear_editor(self.search_text_node.get(), false);
-    }
-
-    pub fn focus_search_editor(&self, window: &mut Window) {
-        if self.search_shown {
-            window.focus_node(self.search_text_node.get(), true);
-        }
+        window.clear_editor(self.search_text_node, false);
     }
 
     pub fn sync_tabs(
@@ -1471,7 +1453,7 @@ impl WatchListView {
             window.set_layout_style(self.search_wrap, search_wrap_layout(control_h, should_show));
         window.set_a11y_hidden(self.search_wrap, !should_show);
         window.set_pointer_transparent(self.search_wrap, !should_show);
-        if !should_show && window.focused_node() == Some(self.search_text_node.get()) {
+        if !should_show && window.focused_node() == Some(self.search_text_node) {
             let _ = window.blur_focus();
         }
         true
@@ -1838,17 +1820,10 @@ impl WatchListView {
             &mut self.flash_actions_scratch,
         );
 
-        let highlighted = engine.highlighted();
-        let mut selected_slot: Option<usize> = None;
-
         for (slot_idx, &id) in slice.iter().enumerate() {
             let Some(entry) = engine.entry(id) else {
                 continue;
             };
-            let is_selected = highlighted == Some(id);
-            if is_selected {
-                selected_slot = Some(slot_idx);
-            }
             let is_pinned = engine.is_pinned_in_active(id);
             let flash_action = self
                 .flash_actions_scratch
@@ -1862,7 +1837,6 @@ impl WatchListView {
                 slot,
                 slot_idx,
                 entry,
-                is_selected,
                 is_pinned,
                 self.width_tier,
                 slot_rect,
@@ -1887,42 +1861,6 @@ impl WatchListView {
             has_rect,
             force_styles,
         );
-
-        if let Some(sel_idx) = selected_slot
-            && has_rect
-        {
-            let (row_y, _row_h) = row_vertical_span(
-                ui.window,
-                self.rows.get(sel_idx).map(|r| r.row_node),
-                slot_rect,
-                eff_row_h,
-                sel_idx,
-            );
-            let local_y = row_y - slot_rect.origin.y.value();
-            if !self.selected_visible || (self.last_selected_local_y - local_y).abs() > 0.25 {
-                self.last_selected_local_y = local_y;
-                ui.window
-                    .set_motion_scalar(self.selected_veil, PropertyKind::TranslateY, local_y);
-                ui.window.set_motion_scalar(
-                    self.selected_accent,
-                    PropertyKind::TranslateY,
-                    local_y,
-                );
-            }
-            if !self.selected_visible {
-                ui.window
-                    .set_motion_scalar(self.selected_veil, PropertyKind::Opacity, 1.0);
-                ui.window
-                    .set_motion_scalar(self.selected_accent, PropertyKind::Opacity, 1.0);
-                self.selected_visible = true;
-            }
-        } else if self.selected_visible {
-            self.selected_visible = false;
-            ui.window
-                .set_motion_scalar(self.selected_veil, PropertyKind::Opacity, 0.0);
-            ui.window
-                .set_motion_scalar(self.selected_accent, PropertyKind::Opacity, 0.0);
-        }
     }
 
     fn sync_overlay_heights(&mut self, window: &mut Window, eff_row_h: f32, hairline: f32) {
@@ -1933,12 +1871,6 @@ impl WatchListView {
         }
         if row_h_changed {
             self.last_overlay_row_h = eff_row_h;
-            let _ =
-                window.set_layout_style(self.selected_veil, row_overlay_layout(None, eff_row_h));
-            let _ = window.set_layout_style(
-                self.selected_accent,
-                row_overlay_layout(Some(SELECTED_ACCENT_W_PX), eff_row_h),
-            );
             let _ = window.set_layout_style(self.hover_veil, row_overlay_layout(None, eff_row_h));
             for slot in &self.rows {
                 let _ =
@@ -2005,7 +1937,6 @@ impl WatchListView {
         if show_drag {
             if !self.hover_drag.visible || (self.hover_drag.last_y - local_y).abs() > 0.25 {
                 self.hover_drag.last_y = local_y;
-                window.set_motion_scalar(self.hover_drag.handle, PropertyKind::TranslateX, 2.0);
                 window.set_motion_scalar(self.hover_drag.handle, PropertyKind::TranslateY, local_y);
             }
             if !self.hover_drag.visible {
@@ -2513,6 +2444,18 @@ impl WatchListView {
             None,
         );
         ui.set_visual_style(self.tab_bar, theme.surface_visual(SurfaceRole::FlatRow));
+        ui.set_visual_style(self.rename_bar, theme.surface_visual(SurfaceRole::FlatRow));
+        let _ = ui.window.set_layout_style(
+            self.rename_bar,
+            rename_bar_layout(&theme, self.rename_active),
+        );
+        if self.rename_active {
+            let cur_text = self
+                .rename_text_node
+                .and_then(|n| ui.window.editor_text(n))
+                .unwrap_or_default();
+            self.begin_rename_input(ui, lang, &cur_text);
+        }
         let _ = ui
             .window
             .set_layout_style(self.filter_bar, filter_bar_layout(&theme));
@@ -2566,7 +2509,7 @@ impl WatchListView {
             has_query,
             Rc::clone(&self.actions),
         );
-        self.search_text_node.set(search_text_id);
+        self.search_text_node = search_text_id;
         self.clear_search_btn = clear_search_btn;
         self.clear_search_visible = has_query;
         for div in [
@@ -2590,14 +2533,6 @@ impl WatchListView {
         ui.window.set_tooltip(
             self.new_list_btn,
             Some(lang.text("widget.watch_list.new_list")),
-        );
-        ui.set_visual_style(
-            self.selected_veil,
-            VisualStyle::default().with_background(p.accent_soft),
-        );
-        ui.set_visual_style(
-            self.selected_accent,
-            VisualStyle::default().with_background(p.accent),
         );
         ui.set_visual_style(
             self.hover_edge,
@@ -2633,8 +2568,8 @@ impl WatchListView {
         );
         Icon::new(IconName::DotsSixVertical)
             .size(px(11.0))
-            .color(p.text_muted)
-            .update_node(ui.window, self.hover_drag.icon, p.text_muted);
+            .color(p.text_primary)
+            .update_node(ui.window, self.hover_drag.icon, p.text_primary);
 
         let hdr_state = header_hover_state_style(&theme);
         for hcol in &self.header_cols {
@@ -2953,11 +2888,12 @@ fn banner_slot_layout(shown: bool) -> LayoutStyle {
     if shown { base } else { base.display_none() }
 }
 
-fn rename_bar_layout(shown: bool) -> LayoutStyle {
+fn rename_bar_layout(theme: &Theme, shown: bool) -> LayoutStyle {
+    let h = theme.density.control_xs.value() + 4.0;
     let base = LayoutStyle::default()
         .row()
         .width_percent(1.0)
-        .height(px(26.0))
+        .height(px(h))
         .flex_shrink(0.0)
         .padding(LogicalEdges::xy(px(6.0), px(2.0)))
         .align_center()
@@ -3181,19 +3117,6 @@ fn mount_search_controls(
             .gap(px(4.0), px(0.0))
             .overflow_hidden(),
     );
-    let q_search_esc = Rc::clone(&actions);
-    ui.window
-        .on_event(search_text_node, EventPhase::Target, move |ev, _| {
-            if let RoutedEvent::KeyDown {
-                key: KeyCode::Escape,
-                ..
-            } = ev.event
-            {
-                q_search_esc.borrow_mut().push(ViewAction::ClearSearch);
-                return Propagation::Stop;
-            }
-            Propagation::Continue
-        });
 
     let clear_top = ((control_h - 18.0) * 0.5).max(1.0);
     let clear_search_btn = ui.mount_box(
@@ -3630,37 +3553,14 @@ fn mount_header_col(
 
 fn wire_table_slot_events(
     ui: &mut UiContext<'_>,
-    body_root: NodeId,
     table_slot: NodeId,
-    search_text_node: Rc<Cell<NodeId>>,
     actions: Rc<RefCell<Vec<ViewAction>>>,
-    pressed_slot: Rc<RefCell<Option<usize>>>,
-    dragging_active: Rc<RefCell<bool>>,
+    dragging_active: Rc<Cell<bool>>,
 ) {
-    let q_global_key = Rc::clone(&actions);
-    ui.window
-        .on_event(body_root, EventPhase::Bubble, move |ev, win| {
-            if win.focused_node() == Some(search_text_node.get()) {
-                return Propagation::Continue;
-            }
-            if let RoutedEvent::KeyDown { key, modifiers, .. } = ev.event {
-                if (modifiers.contains(Modifiers::CTRL) && key == KeyCode::KeyF)
-                    || (modifiers.is_empty() && key == KeyCode::Slash)
-                {
-                    q_global_key.borrow_mut().push(ViewAction::FocusSearch);
-                    return Propagation::Stop;
-                }
-                if key == KeyCode::Escape {
-                    q_global_key.borrow_mut().push(ViewAction::EscapePressed);
-                    return Propagation::Stop;
-                }
-            }
-            Propagation::Continue
-        });
-
+    let pressed_in_table = Rc::new(Cell::new(false));
     for phase in [EventPhase::Target, EventPhase::Bubble] {
         let q = Rc::clone(&actions);
-        let pressed = Rc::clone(&pressed_slot);
+        let pressed = Rc::clone(&pressed_in_table);
         let dragging = Rc::clone(&dragging_active);
         ui.window
             .on_event(table_slot, phase, move |ev, win| match ev.event {
@@ -3669,7 +3569,7 @@ fn wire_table_slot_events(
                     Propagation::Continue
                 }
                 RoutedEvent::PointerLeave if phase == EventPhase::Target => {
-                    *pressed.borrow_mut() = None;
+                    pressed.set(false);
                     q.borrow_mut().push(ViewAction::TablePointerLeave);
                     Propagation::Continue
                 }
@@ -3678,14 +3578,13 @@ fn wire_table_slot_events(
                     button: PointerButton::Primary,
                     ..
                 } if phase == EventPhase::Target => {
-                    win.focus_node(table_slot, false);
+                    if win.focused_node().is_some() {
+                        let _ = win.blur_focus();
+                    }
                     let rect = win.node_screen_rect(table_slot);
                     let rel_y = position.y.value() - rect.origin.y.value();
                     if rel_y >= 0.0 && rect.size.height.value() > 1.0 {
-                        let dpr = win.scale().value().max(1.0);
-                        let row_h = scale_logical_length(28.0, dpr) / dpr;
-                        let approx = (rel_y / row_h.max(1.0)).floor() as usize;
-                        *pressed.borrow_mut() = Some(approx);
+                        pressed.set(true);
                     }
                     Propagation::Stop
                 }
@@ -3694,19 +3593,18 @@ fn wire_table_slot_events(
                     button: PointerButton::Primary,
                     ..
                 } => {
-                    if *dragging.borrow() {
+                    if dragging.get() {
                         win.release_pointer(table_slot);
-                        *dragging.borrow_mut() = false;
-                        *pressed.borrow_mut() = None;
+                        dragging.set(false);
+                        pressed.set(false);
                         q.borrow_mut().push(ViewAction::FinishDrag(position));
                         return Propagation::Stop;
                     }
-                    if phase == EventPhase::Target && pressed.borrow_mut().take().is_some() {
+                    if phase == EventPhase::Target && pressed.replace(false) {
                         let rect = win.node_screen_rect(table_slot);
                         let rel_y = position.y.value() - rect.origin.y.value();
                         if rel_y >= 0.0 && rel_y < rect.size.height.value() {
-                            q.borrow_mut().push(ViewAction::TablePointerMove(position));
-                            q.borrow_mut().push(ViewAction::ClickSlot(usize::MAX));
+                            q.borrow_mut().push(ViewAction::ClickAt(position));
                         }
                         return Propagation::Stop;
                     }
@@ -3717,10 +3615,11 @@ fn wire_table_slot_events(
                     button: PointerButton::Secondary,
                     ..
                 } if phase == EventPhase::Target => {
-                    win.focus_node(table_slot, false);
-                    q.borrow_mut().push(ViewAction::TablePointerMove(position));
+                    if win.focused_node().is_some() {
+                        let _ = win.blur_focus();
+                    }
                     q.borrow_mut()
-                        .push(ViewAction::OpenRowContextMenu(usize::MAX, position));
+                        .push(ViewAction::OpenRowContextMenu(position));
                     Propagation::Stop
                 }
                 RoutedEvent::Scroll { delta_y, .. } => {
@@ -3729,35 +3628,6 @@ fn wire_table_slot_events(
                         return Propagation::Stop;
                     }
                     Propagation::Continue
-                }
-                RoutedEvent::KeyDown { key, modifiers, .. } if phase == EventPhase::Target => {
-                    match key {
-                        KeyCode::ArrowDown => {
-                            q.borrow_mut().push(ViewAction::StepHighlight(1));
-                            Propagation::Stop
-                        }
-                        KeyCode::ArrowUp => {
-                            q.borrow_mut().push(ViewAction::StepHighlight(-1));
-                            Propagation::Stop
-                        }
-                        KeyCode::Delete | KeyCode::Backspace => {
-                            q.borrow_mut().push(ViewAction::RemoveHighlighted);
-                            Propagation::Stop
-                        }
-                        KeyCode::KeyF if modifiers.contains(Modifiers::CTRL) => {
-                            q.borrow_mut().push(ViewAction::FocusSearch);
-                            Propagation::Stop
-                        }
-                        KeyCode::Slash if modifiers.is_empty() => {
-                            q.borrow_mut().push(ViewAction::FocusSearch);
-                            Propagation::Stop
-                        }
-                        KeyCode::Escape => {
-                            q.borrow_mut().push(ViewAction::EscapePressed);
-                            Propagation::Stop
-                        }
-                        _ => Propagation::Continue,
-                    }
                 }
                 _ => Propagation::Continue,
             });
@@ -3777,7 +3647,7 @@ fn hover_drag_handle_layout(row_h: f32) -> LayoutStyle {
     LayoutStyle::default()
         .row()
         .absolute()
-        .inset_xy(px(0.0), px(0.0))
+        .inset_xy(px(2.0), px(0.0))
         .size(px(DRAG_HANDLE_W_PX), px(row_h))
         .align_center()
         .justify_center()
@@ -3790,7 +3660,7 @@ fn mount_hover_drag_handle(
     row_h: f32,
     lang: &LanguageState,
     actions: Rc<RefCell<Vec<ViewAction>>>,
-    dragging_active: Rc<RefCell<bool>>,
+    dragging_active: Rc<Cell<bool>>,
 ) -> HoverDragDom {
     let handle = ui.mount_box(
         table_slot,
@@ -3810,7 +3680,7 @@ fn mount_hover_drag_handle(
 
     let icon = Icon::new(IconName::DotsSixVertical)
         .size(px(11.0))
-        .color(ui.theme.palette.text_muted)
+        .color(ui.theme.palette.text_primary)
         .mount(ui, handle);
     ui.window.set_pointer_transparent(icon, true);
 
@@ -3821,9 +3691,9 @@ fn mount_hover_drag_handle(
                 ..
             } = ev.event
             {
-                *dragging_active.borrow_mut() = true;
+                dragging_active.set(true);
                 win.capture_pointer_with_cursor(table_slot, Cursor::Grabbing);
-                actions.borrow_mut().push(ViewAction::BeginDrag(usize::MAX));
+                actions.borrow_mut().push(ViewAction::BeginDrag);
                 return Propagation::Stop;
             }
             Propagation::Continue
@@ -4024,7 +3894,6 @@ fn mount_row_slot(
         unloaded_notice,
         active: false,
         bound_id: None,
-        last_selected: false,
         last_pinned: false,
         last_loaded: true,
         last_icon: None,
@@ -4064,7 +3933,6 @@ fn sync_row_slot(
     slot: &mut RowSlotDom,
     slot_idx: usize,
     entry: &UniverseEntry,
-    is_selected: bool,
     is_pinned: bool,
     tier: WidthTier,
     slot_rect: LogicalRect,
@@ -4081,11 +3949,6 @@ fn sync_row_slot(
         window.set_a11y_hidden(slot.row_node, false);
     }
     slot.bound_id = Some(entry.id);
-
-    if rebind || slot.last_selected != is_selected {
-        slot.last_selected = is_selected;
-        window.set_a11y_selected(slot.row_node, Some(is_selected));
-    }
 
     if rebind || force || slot.last_pinned != is_pinned {
         slot.last_pinned = is_pinned;
@@ -4619,7 +4482,6 @@ fn deactivate_row_slot(window: &mut Window, slot: &mut RowSlotDom) {
     }
     slot.active = false;
     slot.bound_id = None;
-    slot.last_selected = false;
     slot.last_pinned = false;
     slot.last_symbol = SmolStr::new_static("");
     slot.last_unloaded_text = SmolStr::new_static("");

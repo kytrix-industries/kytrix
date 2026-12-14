@@ -112,8 +112,32 @@ impl WatchListWidget {
         self.hover_card.range_dot_node()
     }
 
-    pub fn search_text_node(&self) -> NodeId {
+    pub const fn search_text_node(&self) -> NodeId {
         self.view.search_text_node()
+    }
+
+    pub const fn is_renaming(&self) -> bool {
+        self.view.is_renaming()
+    }
+
+    pub const fn rename_bar_node(&self) -> NodeId {
+        self.view.rename_bar()
+    }
+
+    pub const fn rename_text_node(&self) -> Option<NodeId> {
+        self.view.rename_text_node()
+    }
+
+    pub const fn rename_cancel_btn_node(&self) -> Option<NodeId> {
+        self.view.rename_cancel_btn()
+    }
+
+    pub const fn backdrop_layer_node(&self) -> NodeId {
+        self.view.backdrop_layer()
+    }
+
+    pub fn mounted_row_slots(&self) -> usize {
+        self.view.mounted_row_slots()
     }
 
     pub const fn search_wrap_node(&self) -> NodeId {
@@ -150,6 +174,10 @@ impl WatchListWidget {
 
     pub const fn hover_drag_handle_node(&self) -> NodeId {
         self.view.hover_drag_handle()
+    }
+
+    pub const fn hover_drag_icon_node(&self) -> NodeId {
+        self.view.hover_drag_icon()
     }
 
     pub fn tab_node(&self, idx: usize) -> Option<NodeId> {
@@ -216,14 +244,6 @@ impl WatchListWidget {
         self.view.hover_edge_node()
     }
 
-    pub const fn selected_veil_node(&self) -> NodeId {
-        self.view.selected_veil_node()
-    }
-
-    pub const fn selected_accent_node(&self) -> NodeId {
-        self.view.selected_accent_node()
-    }
-
     pub fn table_chart_canvas_node(&self) -> NodeId {
         self.view.table_chart_canvas()
     }
@@ -266,10 +286,6 @@ impl WatchListWidget {
             .iter()
             .filter_map(|&id| self.engine.entry(id).map(|e| e.key.clone()))
             .collect()
-    }
-
-    pub fn highlighted_key(&self) -> Option<ListingKey> {
-        self.engine.highlighted_key()
     }
 
     pub const fn flash_triggers_total(&self) -> u64 {
@@ -409,21 +425,6 @@ impl WatchListWidget {
         self.scroll_offset_px = self.scroll_offset_px.clamp(0.0, max_px);
         self.scroll_row_offset = ((self.scroll_offset_px / eff_h).round() as usize).min(max_rows);
         cap
-    }
-
-    fn scroll_row_into_view(&mut self, projected_idx: usize, ctx: &WidgetContext<'_>) {
-        let cap = self
-            .view
-            .compute_row_capacity(ctx.ui.window, &ctx.ui.theme)
-            .max(1);
-        let eff_h = effective_row_height(ctx.ui.window, &ctx.ui.theme).max(1.0);
-        if projected_idx < self.scroll_row_offset {
-            self.scroll_row_offset = projected_idx;
-            self.scroll_offset_px = (self.scroll_row_offset as f32) * eff_h;
-        } else if projected_idx >= self.scroll_row_offset + cap {
-            self.scroll_row_offset = projected_idx + 1 - cap;
-            self.scroll_offset_px = (self.scroll_row_offset as f32) * eff_h;
-        }
     }
 
     fn refresh_hover_target(&mut self, ctx: &WidgetContext<'_>) {
@@ -604,7 +605,7 @@ impl WatchListWidget {
         let request = InstrumentPickerRequest {
             pane_id: ctx.pane_id.clone(),
             tab_id: None,
-            current: self.engine.highlighted_key().map(InstrumentSelection::new),
+            current: None,
             capability: InstrumentCapabilitySpec::new(CapabilityId::Tickers),
             purpose: InstrumentPickerPurpose::AddTab,
         };
@@ -646,43 +647,15 @@ impl WatchListWidget {
         }
     }
 
-    fn select_and_publish(&mut self, id: UniverseId, ctx: &mut WidgetContext<'_>) {
+    fn publish_row(&mut self, id: UniverseId, ctx: &mut WidgetContext<'_>) -> bool {
         let Some(entry) = self.engine.entry(id) else {
-            return;
+            return false;
         };
         if !entry.route_loaded {
-            return;
+            return false;
         }
-        let key = entry.key.clone();
-        self.feedback_banner = None;
-        self.engine.set_highlighted(Some(id));
-        ctx.publish_follow(InstrumentSelection::new(key));
-    }
-
-    fn handle_step_highlight(&mut self, delta: i32, ctx: &mut WidgetContext<'_>) {
-        let projected = self.engine.projected();
-        if projected.is_empty() {
-            return;
-        }
-        let cur_idx = self
-            .engine
-            .highlighted()
-            .and_then(|id| projected.iter().position(|&pid| pid == id));
-        let next_idx = match cur_idx {
-            Some(idx) if delta > 0 => (idx + 1).min(projected.len() - 1),
-            Some(idx) if delta < 0 => idx.saturating_sub(1),
-            Some(idx) => idx,
-            None if delta < 0 => projected.len() - 1,
-            None => 0,
-        };
-        let next_id = projected[next_idx];
-        self.engine.set_highlighted(Some(next_id));
-        self.scroll_row_into_view(next_idx, ctx);
-        if let Some(entry) = self.engine.entry(next_id)
-            && entry.route_loaded
-        {
-            ctx.publish_follow(InstrumentSelection::new(entry.key.clone()));
-        }
+        ctx.publish_follow(InstrumentSelection::new(entry.key.clone()));
+        self.feedback_banner.take().is_some()
     }
 
     fn handle_retry_id(&mut self, id: UniverseId, ctx: &mut WidgetContext<'_>) {
@@ -1104,6 +1077,8 @@ impl Widget for WatchListWidget {
                     }
                     ViewAction::CreateList => {
                         self.close_active_popup(ctx.ui.window);
+                        self.view.end_rename_input(&mut ctx.ui);
+                        self.renaming_list_idx = None;
                         let num = self.engine.lists().len() + 1;
                         let name = t!(
                             ctx.host.language.translate(),
@@ -1149,6 +1124,8 @@ impl Widget for WatchListWidget {
                     }
                     ViewAction::DeleteList(idx) => {
                         self.close_active_popup(ctx.ui.window);
+                        self.view.end_rename_input(&mut ctx.ui);
+                        self.renaming_list_idx = None;
                         if let Some(stopped) = self.engine.delete_list(idx, now_s) {
                             if let Some(service) = &self.service {
                                 for key in stopped {
@@ -1160,6 +1137,8 @@ impl Widget for WatchListWidget {
                             ctx.mark_config_dirty();
                             need_full_sync = true;
                             snap_footer = true;
+                        } else {
+                            need_hover_sync = true;
                         }
                     }
                     ViewAction::OpenTabContextMenu(idx, pos) => {
@@ -1188,9 +1167,6 @@ impl Widget for WatchListWidget {
                             self.scroll_row_offset = 0;
                             need_full_sync = true;
                         }
-                    }
-                    ViewAction::FocusSearch => {
-                        self.view.focus_search_editor(ctx.ui.window);
                     }
                     ViewAction::SetPolarity(pol) => {
                         if self.engine.set_polarity(pol, now_s) {
@@ -1253,62 +1229,45 @@ impl Widget for WatchListWidget {
                             need_live_sync = true;
                         }
                     }
-                    ViewAction::ClickSlot(slot_hint) => {
-                        self.close_active_popup(ctx.ui.window);
-                        let target_id = if slot_hint != usize::MAX {
-                            self.engine
-                                .projected()
-                                .get(self.scroll_row_offset + slot_hint)
-                                .copied()
-                        } else {
-                            self.refresh_hover_target(ctx);
-                            self.hover_target.map(|t| t.id)
-                        };
-                        if let Some(id) = target_id {
-                            self.select_and_publish(id, ctx);
-                            need_live_sync = true;
+                    ViewAction::ClickAt(pos) => {
+                        if self.view.active_popup_root().is_some() {
+                            self.close_active_popup(ctx.ui.window);
+                            need_hover_sync = true;
+                        }
+                        self.pointer_pos = Some(pos);
+                        let prev = self.hover_target;
+                        self.refresh_hover_target(ctx);
+                        if prev != self.hover_target {
+                            need_hover_sync = true;
+                        }
+                        if let Some(target) = self.hover_target
+                            && self.publish_row(target.id, ctx)
+                        {
+                            need_full_sync = true;
                         }
                     }
-                    ViewAction::OpenRowContextMenu(slot_hint, pos) => {
+                    ViewAction::OpenRowContextMenu(pos) => {
                         self.pointer_pos = Some(pos);
                         self.refresh_hover_target(ctx);
-                        let target_id = if slot_hint != usize::MAX {
-                            self.engine
-                                .projected()
-                                .get(self.scroll_row_offset + slot_hint)
-                                .copied()
-                        } else {
-                            self.hover_target.map(|t| t.id)
-                        };
-                        if let Some(id) = target_id {
-                            self.context_menu_row = Some(id);
+                        if let Some(target) = self.hover_target {
+                            self.context_menu_row = Some(target.id);
                             self.view.open_row_context_menu(
                                 &mut ctx.ui,
                                 &ctx.host.language,
                                 &self.engine,
-                                id,
+                                target.id,
                                 pos,
                             );
                             need_hover_sync = true;
                         }
                     }
-                    ViewAction::BeginDrag(slot_hint) => {
+                    ViewAction::BeginDrag => {
                         if self.engine.can_drag_reorder() {
-                            let target = if slot_hint != usize::MAX {
-                                let proj = self.scroll_row_offset + slot_hint;
-                                self.engine
-                                    .projected()
-                                    .get(proj)
-                                    .copied()
-                                    .map(|id| (id, proj))
-                            } else {
-                                self.hover_target.map(|t| (t.id, t.projected_index))
-                            };
-                            if let Some((source_id, proj_idx)) = target {
+                            if let Some(target) = self.hover_target {
                                 self.drag_state = Some(DragReorderState {
-                                    source_id,
-                                    source_pinned: self.engine.is_pinned_in_active(source_id),
-                                    target_projected: proj_idx,
+                                    source_id: target.id,
+                                    source_pinned: self.engine.is_pinned_in_active(target.id),
+                                    target_projected: target.projected_index,
                                 });
                                 need_hover_sync = true;
                             } else {
@@ -1331,37 +1290,6 @@ impl Widget for WatchListWidget {
                         if self.scroll_row_offset != prev_row {
                             need_live_sync = true;
                             need_hover_sync = true;
-                        }
-                    }
-                    ViewAction::StepHighlight(delta) => {
-                        self.handle_step_highlight(delta, ctx);
-                        need_live_sync = true;
-                        need_hover_sync = true;
-                    }
-                    ViewAction::RemoveHighlighted => {
-                        if let Some(id) = self.engine.highlighted() {
-                            self.handle_remove_active_id(id, ctx);
-                            need_full_sync = true;
-                        }
-                    }
-                    ViewAction::EscapePressed => {
-                        if self.view.active_popup_root().is_some() {
-                            self.close_active_popup(ctx.ui.window);
-                            need_hover_sync = true;
-                            if !self.is_hover_frozen()
-                                && self.engine.flush_pending_sort(now_s, false, true)
-                            {
-                                need_live_sync = true;
-                            }
-                        } else if self.renaming_list_idx.is_some() {
-                            self.renaming_list_idx = None;
-                            self.view.end_rename_input(&mut ctx.ui);
-                        } else if self.engine.has_active_filter() {
-                            self.view.clear_search_editor(ctx.ui.window);
-                            let _ = self.engine.clear_filters(now_s);
-                            self.scroll_offset_px = 0.0;
-                            self.scroll_row_offset = 0;
-                            need_full_sync = true;
                         }
                     }
                     ViewAction::ContextPin(id) => {

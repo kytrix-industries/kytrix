@@ -176,7 +176,6 @@ pub struct WatchListWarm {
     pub snapshots: AHashMap<ListingKey, Ticker>,
     pub sparklines: AHashMap<ListingKey, SparklineRing>,
     pub active_list_id: Option<SmolStr>,
-    pub highlighted: Option<ListingKey>,
     pub scroll_y: f32,
 }
 
@@ -477,7 +476,6 @@ pub struct WatchListEngine {
     lists: Vec<WatchListTabState>,
     active_list: usize,
     next_list_seq: u32,
-    highlighted: Option<UniverseId>,
     search_raw: SmolStr,
     search_lower: SmolStr,
     polarity: FilterPolarity,
@@ -506,7 +504,6 @@ impl WatchListEngine {
             lists: Vec::with_capacity(config.lists.len().max(1)),
             active_list: 0,
             next_list_seq: 1,
-            highlighted: None,
             search_raw: SmolStr::new_static(""),
             search_lower: SmolStr::new_static(""),
             polarity: FilterPolarity::All,
@@ -581,12 +578,6 @@ impl WatchListEngine {
             engine.active_list = idx;
         }
 
-        if let Some(hl_key) = warm.as_ref().and_then(|w| w.highlighted.as_ref())
-            && let Some(&id) = engine.key_to_id.get(hl_key)
-        {
-            engine.highlighted = Some(id);
-        }
-
         engine.rebuild_projection(0.0);
         engine
     }
@@ -634,9 +625,6 @@ impl WatchListEngine {
         self.key_to_id.remove(&removed.key);
         self.free_ids.push(id);
         self.unique_count = self.unique_count.saturating_sub(1);
-        if self.highlighted == Some(id) {
-            self.highlighted = None;
-        }
         Some(removed.key)
     }
 
@@ -672,20 +660,6 @@ impl WatchListEngine {
 
     pub const fn unique_count(&self) -> usize {
         self.unique_count
-    }
-
-    pub fn highlighted(&self) -> Option<UniverseId> {
-        self.highlighted
-    }
-
-    pub fn set_highlighted(&mut self, id: Option<UniverseId>) {
-        self.highlighted = id;
-    }
-
-    pub fn highlighted_key(&self) -> Option<ListingKey> {
-        self.highlighted
-            .and_then(|id| self.entry(id))
-            .map(|e| e.key.clone())
     }
 
     pub fn projected(&self) -> &[UniverseId] {
@@ -803,9 +777,6 @@ impl WatchListEngine {
                     self.key_to_id.remove(&removed.key);
                     self.free_ids.push(id);
                     self.unique_count = self.unique_count.saturating_sub(1);
-                    if self.highlighted == Some(id) {
-                        self.highlighted = None;
-                    }
                 }
             }
         }
@@ -916,9 +887,6 @@ impl WatchListEngine {
             self.key_to_id.remove(&removed.key);
             self.free_ids.push(id);
             self.unique_count = self.unique_count.saturating_sub(1);
-            if self.highlighted == Some(id) {
-                self.highlighted = None;
-            }
             Some(removed.key)
         } else {
             None
@@ -1147,18 +1115,6 @@ impl WatchListEngine {
             return false;
         }
         self.venue_filter = venue;
-        self.rebuild_projection(now_s);
-        true
-    }
-
-    pub fn clear_filters(&mut self, now_s: f64) -> bool {
-        if !self.has_active_filter() {
-            return false;
-        }
-        self.search_raw = SmolStr::new_static("");
-        self.search_lower = SmolStr::new_static("");
-        self.polarity = FilterPolarity::All;
-        self.venue_filter = None;
         self.rebuild_projection(now_s);
         true
     }
@@ -1490,15 +1446,13 @@ impl WatchListEngine {
                 sparklines.insert(entry.key.clone(), entry.sparkline);
             }
         }
-        let highlighted = self.highlighted_key();
-        if snapshots.is_empty() && sparklines.is_empty() && highlighted.is_none() {
+        if snapshots.is_empty() && sparklines.is_empty() {
             return None;
         }
         Some(WatchListWarm {
             snapshots,
             sparklines,
             active_list_id: Some(self.lists[self.active_list].id.clone()),
-            highlighted,
             scroll_y,
         })
     }

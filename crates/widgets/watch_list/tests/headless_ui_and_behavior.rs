@@ -35,6 +35,7 @@ use ui::{
     math::{LogicalPoint, LogicalSize, ScaleFactor, px},
     style::Cursor,
     text::shaper::TextAlign,
+    theme::{Density, MarketColorScheme},
 };
 use watch_list::{
     ActiveMarketWindow, FilterPolarity, MAX_WATCH_LIST_ENTRIES, MAX_WATCH_LISTS, SortDirection,
@@ -44,9 +45,10 @@ use watch_list::{
 use widget::{
     prelude::*,
     test_support::{
-        WidgetTestHarness, assert_contains_text, assert_has_a11y_role,
+        WidgetTestHarness, assert_contained_within, assert_contains_text, assert_has_a11y_role,
         assert_no_visible_text_overlap, assert_not_blank, assert_not_contains_text,
         assert_region_changed, assert_region_non_uniform, find_node_by_a11y, find_node_by_text,
+        region_diff_ratio,
     },
 };
 
@@ -573,6 +575,33 @@ fn right_click(harness: &mut WidgetTestHarness, x: f32, y: f32) {
         },
     );
     harness.pump_frames(2, 16.6);
+}
+
+fn assert_no_row_selection(harness: &WidgetTestHarness, pane_id: &PaneId) {
+    let (backdrop_children, expected_children) = {
+        let wl = harness
+            .manager
+            .stage()
+            .pane_widget_ref::<WatchListWidget>(pane_id)
+            .expect("wl");
+        (
+            harness.window().children(wl.backdrop_layer_node()).len(),
+            3 + wl.mounted_row_slots(),
+        )
+    };
+    assert_eq!(
+        backdrop_children, expected_children,
+        "backdrop_layer must contain only hover_veil, hover_edge, drag_indicator, and row flash bars"
+    );
+    for node in harness.dom_nodes() {
+        if node.a11y_role == Some(accesskit::Role::Row) {
+            assert_eq!(
+                node.a11y_selected, None,
+                "watch_list rows must never expose a11y_selected: {:?}",
+                node.a11y_label
+            );
+        }
+    }
 }
 
 #[derive(Clone, Debug, Default, serde::Serialize, serde::Deserialize)]
@@ -1458,7 +1487,7 @@ fn hover_and_high_freq_ticks_never_block_click_publish_follow() {
 }
 
 #[test]
-fn publish_only_follow_contract_and_keyboard_chart_scanning() {
+fn publish_only_follow_contract_no_selection_and_no_keyboard_shortcuts() {
     let binance_route = VenueRoute::new_static(VenueId::Binance, BINANCE_SPOT);
     let btc = spot_entry(&binance_route, "BTC", "USDT", "BTCUSDT");
     let eth = spot_entry(&binance_route, "ETH", "USDT", "ETHUSDT");
@@ -1576,34 +1605,38 @@ fn publish_only_follow_contract_and_keyboard_chart_scanning() {
     harness.pump_until(Duration::from_secs(3), |h| {
         h.visible_texts().iter().any(|s| s.contains("65,000"))
     });
+    harness.pump_until_idle(60);
+
+    let table_rect = {
+        let wl = harness
+            .manager
+            .stage()
+            .pane_widget_ref::<WatchListWidget>(&watch_pane_id)
+            .expect("wl");
+        harness.rect_of(wl.table_slot_node())
+    };
+    let idle_img = harness.readback();
 
     harness.click_text("BTC/USDT");
     harness.pump_frames(2, 16.6);
     assert_eq!(
-        harness
-            .manager
-            .stage()
-            .pane_widget_ref::<WatchListWidget>(&watch_pane_id)
-            .expect("wl")
-            .highlighted_key(),
-        Some(btc_key.clone())
-    );
-    assert_eq!(
         spy_shared.received.lock().last(),
         Some(&InstrumentSelection::new(btc_key.clone()))
+    );
+    assert_no_row_selection(&harness, &watch_pane_id);
+
+    harness.hover(4.0, 4.0);
+    harness.pump_until_idle(30);
+    let after_leave_img = harness.readback();
+    assert_eq!(
+        region_diff_ratio(&idle_img, &after_leave_img, table_rect, 0),
+        0.0,
+        "clicking a row must not leave any persistent selection highlight after pointer leaves"
     );
 
     *spy_shared.outbound.lock() = Some(InstrumentSelection::new(sol_key.clone()));
     harness.pump_frames(3, 16.6);
-    assert_eq!(
-        harness
-            .manager
-            .stage()
-            .pane_widget_ref::<WatchListWidget>(&watch_pane_id)
-            .expect("wl")
-            .highlighted_key(),
-        Some(btc_key.clone())
-    );
+    assert_no_row_selection(&harness, &watch_pane_id);
 
     let direct_outcome = {
         let (window, reactive) = harness
@@ -1628,47 +1661,33 @@ fn publish_only_follow_contract_and_keyboard_chart_scanning() {
             .expect("with_pane_widget")
     };
     assert_eq!(direct_outcome, FollowOutcome::Ignored);
-    assert_eq!(
-        harness
-            .manager
-            .stage()
-            .pane_widget_ref::<WatchListWidget>(&watch_pane_id)
-            .expect("wl")
-            .highlighted_key(),
-        Some(btc_key)
-    );
 
-    harness.key_tap(KeyCode::ArrowDown, Modifiers::empty());
-    harness.pump_frames(2, 16.6);
+    let received_before_keys = spy_shared.received_count.load(Ordering::Acquire);
+    for (code, mods) in [
+        (KeyCode::ArrowDown, Modifiers::empty()),
+        (KeyCode::ArrowUp, Modifiers::empty()),
+        (KeyCode::Delete, Modifiers::empty()),
+        (KeyCode::Backspace, Modifiers::empty()),
+        (KeyCode::KeyF, Modifiers::CTRL),
+        (KeyCode::Slash, Modifiers::empty()),
+        (KeyCode::Escape, Modifiers::empty()),
+    ] {
+        harness.key_tap(code, mods);
+        harness.pump_frames(2, 16.6);
+    }
     assert_eq!(
-        harness
+        spy_shared.received_count.load(Ordering::Acquire),
+        received_before_keys
+    );
+    {
+        let wl = harness
             .manager
             .stage()
             .pane_widget_ref::<WatchListWidget>(&watch_pane_id)
-            .expect("wl")
-            .highlighted_key(),
-        Some(eth_key.clone())
-    );
-    assert_eq!(
-        spy_shared.received.lock().last(),
-        Some(&InstrumentSelection::new(eth_key))
-    );
-
-    harness.key_tap(KeyCode::ArrowDown, Modifiers::empty());
-    harness.pump_frames(2, 16.6);
-    assert_eq!(
-        harness
-            .manager
-            .stage()
-            .pane_widget_ref::<WatchListWidget>(&watch_pane_id)
-            .expect("wl")
-            .highlighted_key(),
-        Some(sol_key.clone())
-    );
-    assert_eq!(
-        spy_shared.received.lock().last(),
-        Some(&InstrumentSelection::new(sol_key))
-    );
+            .expect("wl");
+        assert_eq!(wl.projected_keys(), vec![btc_key, eth_key, sol_key]);
+        assert_ne!(harness.window().focused_node(), Some(wl.search_text_node()));
+    }
 }
 
 #[test]
@@ -2073,6 +2092,17 @@ fn pinning_inline_search_filters_and_drag_reorder() {
         vec![hype_key.clone()]
     );
     harness.key_tap(KeyCode::Escape, Modifiers::empty());
+    harness.pump_frames(2, 16.6);
+    assert_eq!(
+        harness
+            .manager
+            .stage()
+            .pane_widget_ref::<WatchListWidget>(&harness.primary_pane)
+            .expect("wl")
+            .projected_keys(),
+        vec![hype_key.clone()]
+    );
+    harness.click_a11y(accesskit::Role::Button, "Clear filter");
     harness.pump_frames(2, 16.6);
     assert_eq!(
         harness
@@ -2755,6 +2785,7 @@ fn workspace_switch_warm_cache_locale_timezone_reduce_motion_and_a11y_gates() {
     assert!(harness.pump_until_idle(15).idle);
 
     harness.run_standard_ui_gates();
+    harness.pump_until_idle(30);
 
     let pane_node = harness
         .manager
@@ -2762,13 +2793,30 @@ fn workspace_switch_warm_cache_locale_timezone_reduce_motion_and_a11y_gates() {
         .pane_container(&pane_a)
         .expect("pane container");
     let pane_rect = harness.rect_of(pane_node);
+    let table_rect = {
+        let wl = harness
+            .manager
+            .stage()
+            .pane_widget_ref::<WatchListWidget>(&pane_a)
+            .expect("wl");
+        harness.rect_of(wl.table_slot_node())
+    };
     let before = harness.readback();
     assert_region_non_uniform(&before, pane_rect);
 
     harness.click_text("BTC/USDT");
     harness.pump_frames(2, 16.6);
     let after = harness.readback();
-    assert_region_changed(&before, &after, pane_rect, 0.0005);
+    assert_region_changed(&before, &after, table_rect, 0.0005);
+    assert_no_row_selection(&harness, &pane_a);
+
+    harness.hover(4.0, 4.0);
+    harness.pump_until_idle(30);
+    let after_leave = harness.readback();
+    assert_eq!(
+        region_diff_ratio(&before, &after_leave, table_rect, 0),
+        0.0
+    );
 
     assert_has_a11y_role(harness.window(), accesskit::Role::Button, "Add instrument");
     assert!(find_node_by_a11y(harness.window(), accesskit::Role::Row, "row 0").is_some());
@@ -3193,8 +3241,12 @@ fn pane_resize_and_origin_shift_realigns_all_row_overlays_immediately() {
             .pane_widget_ref::<WatchListWidget>(&watch_pane_id)
             .expect("wl");
         let slot = h.rect_of(wl.table_slot_node());
+        assert_eq!(
+            h.window().children(wl.backdrop_layer_node()).len(),
+            3 + wl.mounted_row_slots(),
+            "{phase}: unexpected backdrop overlay count"
+        );
         for (name, node) in [
-            ("selected_veil", wl.selected_veil_node()),
             ("hover_veil", wl.hover_veil_node()),
             ("hover_edge", wl.hover_edge_node()),
             ("flash_bar_0", wl.row_flash_node(0).expect("flash 0")),
@@ -3207,10 +3259,10 @@ fn pane_resize_and_origin_shift_realigns_all_row_overlays_immediately() {
                 "{phase}: {name} misaligned rect={r:?} vs slot={slot:?}"
             );
         }
-        let accent = h.rect_of(wl.selected_accent_node());
+        let drag_r = h.rect_of(wl.hover_drag_handle_node());
         assert!(
-            (accent.origin.x.value() - slot.origin.x.value()).abs() <= 0.5,
-            "{phase}: selected_accent misaligned rect={accent:?} vs slot={slot:?}"
+            (drag_r.origin.x.value() - (slot.origin.x.value() + 2.0)).abs() <= 0.5,
+            "{phase}: hover_drag_handle misaligned rect={drag_r:?} vs slot={slot:?}"
         );
     };
 
@@ -4258,9 +4310,20 @@ fn standalone_pin_column_insets_plain_change_percent_and_centered_headers() {
             .stage()
             .pane_widget_ref::<WatchListWidget>(&harness.primary_pane)
             .expect("wl");
-        assert_eq!(wl.projected_keys(), vec![btc_key, eth_key.clone()]);
-        assert_eq!(wl.highlighted_key(), Some(eth_key));
+        assert_eq!(wl.projected_keys(), vec![btc_key, eth_key]);
     }
+    assert_no_row_selection(&harness, &harness.primary_pane);
+    harness.click_a11y(accesskit::Role::Button, "Add instrument");
+    harness.pump_frames(2, 16.6);
+    assert_eq!(
+        harness
+            .spy
+            .picker_requests()
+            .last()
+            .expect("picker request")
+            .current,
+        None
+    );
 }
 
 #[test]
@@ -4941,6 +5004,822 @@ fn filter_bar_layout_order_segmented_control_and_search_overflow() {
             .stage()
             .pane_widget_ref::<WatchListWidget>(&harness.primary_pane)
             .expect("wl");
+        assert_eq!(wl.projected_keys(), vec![hype_key.clone()]);
+    }
+
+    harness.headless.resize_window(
+        harness.win,
+        LogicalSize::new(px(520.0), px(520.0)),
+        ScaleFactor::ONE,
+    );
+    harness.pump_frames(4, 16.6);
+    harness.click_a11y(accesskit::Role::Button, "清空筛选");
+    harness.pump_frames(2, 16.6);
+    {
+        let wl = harness
+            .manager
+            .stage()
+            .pane_widget_ref::<WatchListWidget>(&harness.primary_pane)
+            .expect("wl");
         assert_eq!(wl.projected_keys(), vec![btc_key, eth_key, hype_key]);
     }
+}
+
+#[test]
+fn row_click_publishes_follow_without_selection_state_or_redraw() {
+    let rig = Arc::new(FakeMarketRig::new());
+    let btc = spot_entry(&rig.binance_spot, "BTC", "USDT", "BTCUSDT");
+    let eth = spot_entry(&rig.binance_spot, "ETH", "USDT", "ETHUSDT");
+    let unloaded = ListingKey::new(rig.longbridge_us.clone(), "AAPL.US");
+    let btc_key = btc.key.clone();
+    let eth_key = eth.key.clone();
+    rig.load_binance(vec![btc, eth]);
+    rig.set_fetch_ok(
+        btc_key.clone(),
+        make_ticker(
+            btc_key.clone(),
+            Some(1),
+            "60000",
+            "61000",
+            "100",
+            Some("6100000"),
+        ),
+    );
+    rig.set_fetch_ok(
+        eth_key.clone(),
+        make_ticker(
+            eth_key.clone(),
+            Some(1),
+            "3000",
+            "3060",
+            "500",
+            Some("1530000"),
+        ),
+    );
+
+    let cfg = WatchListConfig::from_entries(vec![btc_key.clone(), eth_key.clone(), unloaded]);
+    let rig_setup = Arc::clone(&rig);
+    let mut standalone =
+        WidgetTestHarness::for_widget::<WatchListWidget>(cfg.clone(), move |_, services, _| {
+            register_rig(services, &rig_setup);
+        });
+    standalone.pump_until(Duration::from_secs(3), |h| {
+        h.visible_texts().iter().any(|t| t.contains("61,000"))
+    });
+    standalone.pump_until_idle(60);
+
+    let (table_rect, row0_rect, row1_rect) = {
+        let wl = standalone
+            .manager
+            .stage()
+            .pane_widget_ref::<WatchListWidget>(&standalone.primary_pane)
+            .expect("wl");
+        (
+            standalone.rect_of(wl.table_slot_node()),
+            standalone.rect_of(wl.row_node(0).expect("row 0")),
+            standalone.rect_of(wl.row_node(1).expect("row 1")),
+        )
+    };
+    let idle_img = standalone.readback();
+
+    let pt0 = LogicalPoint::new(
+        px(row0_rect.origin.x.value() + 120.0),
+        px(row0_rect.origin.y.value() + row0_rect.size.height.value() * 0.5),
+    );
+    standalone.hover(pt0.x.value(), pt0.y.value());
+    standalone.pump_until_idle(30);
+
+    let nodes_before = standalone.dom_nodes().len();
+    let rebuilds_before = standalone.headless.batch_rebuilds(standalone.win);
+    for _ in 0..5 {
+        standalone.headless.inject_input(
+            standalone.win,
+            InputKind::PointerDown {
+                position: pt0,
+                button: PointerButton::Primary,
+                modifiers: Modifiers::empty(),
+            },
+        );
+        standalone.headless.inject_input(
+            standalone.win,
+            InputKind::PointerUp {
+                position: pt0,
+                button: PointerButton::Primary,
+                modifiers: Modifiers::empty(),
+            },
+        );
+        let out = standalone.pump_frame(16.6);
+        assert!(!out.did_layout, "clicking hovered row must not relayout");
+        assert!(!out.did_paint, "clicking hovered row must not repaint");
+        assert!(out.idle, "standalone hovered row click must stay idle");
+    }
+    assert_eq!(standalone.dom_nodes().len(), nodes_before);
+    assert_eq!(
+        standalone.headless.batch_rebuilds(standalone.win),
+        rebuilds_before
+    );
+    assert_no_row_selection(&standalone, &standalone.primary_pane);
+
+    standalone.click(
+        row1_rect.origin.x.value() + 120.0,
+        row1_rect.origin.y.value() + row1_rect.size.height.value() * 0.5,
+    );
+    standalone.pump_frames(2, 16.6);
+    assert_no_row_selection(&standalone, &standalone.primary_pane);
+
+    standalone.hover(4.0, 4.0);
+    standalone.pump_until_idle(30);
+    let after_img = standalone.readback();
+    assert_eq!(
+        region_diff_ratio(&idle_img, &after_img, table_rect, 0),
+        0.0
+    );
+
+    let mut registry = WidgetRegistry::new();
+    registry
+        .register_widget::<WatchListWidget>()
+        .expect("register watch_list");
+    registry
+        .register_widget::<FollowSpyWidget>()
+        .expect("register spy");
+    let watch_pane_id = PaneId::generate();
+    let spy_pane_id = PaneId::generate();
+    let group_1 = FollowGroup::new(1).expect("group 1");
+    let ws_id = WorkspaceId::generate();
+    let document = WorkspacesDocument {
+        schema_version: WORKSPACES_SCHEMA_VERSION,
+        active: Some(ws_id.clone()),
+        entries: vec![WorkspaceEntry {
+            id: ws_id,
+            name: SmolStr::new_static("FollowUnloaded"),
+            layout: WorkspaceLayout::Split {
+                orientation: SplitOrientation::Horizontal,
+                ratio: SplitRatio::new(0.75).expect("ratio"),
+                head: Box::new(WorkspaceLayout::Pane {
+                    pane: PaneSpec {
+                        id: watch_pane_id.clone(),
+                        content: PaneContentSpec::Widget {
+                            widget_id: SmolStr::new_static("kytrix.watch_list"),
+                            config: Some(VersionedWidgetConfig::encode(&cfg).expect("encode")),
+                        },
+                        follow_group: Some(group_1),
+                    },
+                }),
+                tail: Box::new(WorkspaceLayout::Pane {
+                    pane: PaneSpec {
+                        id: spy_pane_id,
+                        content: PaneContentSpec::Widget {
+                            widget_id: SmolStr::new_static("kytrix.test_follow_spy"),
+                            config: Some(
+                                VersionedWidgetConfig::encode(&FollowSpyConfig).expect("encode"),
+                            ),
+                        },
+                        follow_group: Some(group_1),
+                    },
+                }),
+            },
+        }],
+        widget_defaults: Default::default(),
+    };
+    let spy_shared = Arc::new(FollowSpyShared::new());
+    let spy_setup = Arc::clone(&spy_shared);
+    let rig_setup2 = Arc::clone(&rig);
+    let mut linked = WidgetTestHarness::for_workspace(
+        registry,
+        document,
+        LogicalSize::new(px(1200.0), px(640.0)),
+        HeadlessBackend::WgpuAuto,
+        move |_, services, _| {
+            register_rig(services, &rig_setup2);
+            services.insert(spy_setup);
+        },
+    );
+    linked.pump_until(Duration::from_secs(3), |h| {
+        h.visible_texts().iter().any(|t| t.contains("61,000"))
+    });
+    let (r0, r2) = {
+        let wl = linked
+            .manager
+            .stage()
+            .pane_widget_ref::<WatchListWidget>(&watch_pane_id)
+            .expect("wl");
+        (
+            linked.rect_of(wl.row_node(0).expect("row 0")),
+            linked.rect_of(wl.row_node(2).expect("row 2")),
+        )
+    };
+    linked.click(
+        r0.origin.x.value() + 100.0,
+        r0.origin.y.value() + r0.size.height.value() * 0.5,
+    );
+    linked.pump_frames(2, 16.6);
+    assert_eq!(spy_shared.received_count.load(Ordering::Acquire), 1);
+    assert_eq!(
+        spy_shared.received.lock().last(),
+        Some(&InstrumentSelection::new(btc_key))
+    );
+
+    linked.click(
+        r2.origin.x.value() + 100.0,
+        r2.origin.y.value() + r2.size.height.value() * 0.5,
+    );
+    linked.pump_frames(2, 16.6);
+    assert_eq!(
+        spy_shared.received_count.load(Ordering::Acquire),
+        1,
+        "clicking an unloaded route row must not publish follow"
+    );
+    assert_no_row_selection(&linked, &watch_pane_id);
+}
+
+#[test]
+fn hover_drag_handle_uses_text_primary_color_across_theme_and_locale() {
+    let rig = Arc::new(FakeMarketRig::new());
+    let btc = spot_entry(&rig.binance_spot, "BTC", "USDT", "BTCUSDT");
+    let eth = spot_entry(&rig.binance_spot, "ETH", "USDT", "ETHUSDT");
+    let btc_key = btc.key.clone();
+    let eth_key = eth.key.clone();
+    rig.load_binance(vec![btc, eth]);
+    rig.set_fetch_ok(
+        btc_key.clone(),
+        make_ticker(
+            btc_key.clone(),
+            Some(1),
+            "60000",
+            "61000",
+            "100",
+            Some("6100000"),
+        ),
+    );
+    rig.set_fetch_ok(
+        eth_key.clone(),
+        make_ticker(
+            eth_key.clone(),
+            Some(1),
+            "3000",
+            "2950",
+            "500",
+            Some("1475000"),
+        ),
+    );
+
+    let cfg = WatchListConfig::from_entries(vec![btc_key, eth_key]);
+    let rig_setup = Arc::clone(&rig);
+    let mut harness =
+        WidgetTestHarness::for_widget::<WatchListWidget>(cfg, move |_, services, _| {
+            register_rig(services, &rig_setup);
+        });
+    harness.headless.resize_window(
+        harness.win,
+        LogicalSize::new(px(960.0), px(520.0)),
+        ScaleFactor::ONE,
+    );
+    harness.pump_until(Duration::from_secs(3), |h| {
+        h.visible_texts().iter().any(|t| t.contains("BTC/USDT"))
+    });
+    harness.pump_until_idle(60);
+
+    let assert_icon_is_text_primary = |h: &WidgetTestHarness, phase: &str| {
+        let theme = h.host.current_theme(h.headless.reactive());
+        let icon_node = h
+            .manager
+            .stage()
+            .pane_widget_ref::<WatchListWidget>(&h.primary_pane)
+            .expect("wl")
+            .hover_drag_icon_node();
+        let img = h
+            .window()
+            .image_content(icon_node)
+            .expect("hover drag icon image");
+        assert_eq!(
+            img.resource_id,
+            IconName::DotsSixVertical.resource_id(),
+            "{phase}: wrong icon resource"
+        );
+        assert_eq!(
+            img.tint, theme.palette.text_primary,
+            "{phase}: drag handle icon must use text_primary"
+        );
+        assert_ne!(
+            img.tint, theme.palette.text_muted,
+            "{phase}: drag handle icon must not use text_muted"
+        );
+    };
+
+    assert_icon_is_text_primary(&harness, "initial");
+
+    let (drag_handle, row0_rect) = {
+        let wl = harness
+            .manager
+            .stage()
+            .pane_widget_ref::<WatchListWidget>(&harness.primary_pane)
+            .expect("wl");
+        (
+            wl.hover_drag_handle_node(),
+            harness.rect_of(wl.row_node(0).expect("row 0")),
+        )
+    };
+    let gutter_rect = ui::math::LogicalRect::new(
+        row0_rect.origin.x,
+        row0_rect.origin.y,
+        px(16.0),
+        row0_rect.size.height,
+    );
+    let idle_img = harness.readback();
+    assert!(
+        harness
+            .window()
+            .visual_style(drag_handle)
+            .map_or(0.0, |v| v.opacity)
+            <= 0.01
+    );
+
+    harness.hover(
+        row0_rect.origin.x.value() + 120.0,
+        row0_rect.origin.y.value() + row0_rect.size.height.value() * 0.5,
+    );
+    harness.pump_frames(2, 16.6);
+    assert!(
+        harness
+            .window()
+            .visual_style(drag_handle)
+            .map_or(0.0, |v| v.opacity)
+            >= 0.99
+    );
+    let hovered_img = harness.readback();
+    assert_region_changed(&idle_img, &hovered_img, gutter_rect, 0.01);
+
+    harness.set_market_scheme(MarketColorScheme::Asia);
+    harness.pump_frames(2, 16.6);
+    assert_icon_is_text_primary(&harness, "asia-scheme");
+
+    for density in [Density::Compact, Density::Comfortable, Density::Balanced] {
+        harness.set_density(density);
+        harness.pump_frames(2, 16.6);
+        assert_icon_is_text_primary(&harness, "density-switch");
+    }
+
+    harness.set_language(Locale::ZhCn);
+    harness.pump_frames(2, 16.6);
+    assert_icon_is_text_primary(&harness, "zh-locale");
+
+    harness.set_language(Locale::En);
+    harness.set_market_scheme(MarketColorScheme::International);
+    harness.pump_frames(2, 16.6);
+    assert_icon_is_text_primary(&harness, "restored-theme");
+
+    let price_hdr = harness
+        .manager
+        .stage()
+        .pane_widget_ref::<WatchListWidget>(&harness.primary_pane)
+        .expect("wl")
+        .header_col_node(WatchColumn::Price);
+    harness.click_node(price_hdr);
+    harness.pump_frames(2, 16.6);
+    harness.hover(
+        row0_rect.origin.x.value() + 120.0,
+        row0_rect.origin.y.value() + row0_rect.size.height.value() * 0.5,
+    );
+    harness.pump_frames(2, 16.6);
+    assert!(
+        harness
+            .window()
+            .visual_style(drag_handle)
+            .map_or(0.0, |v| v.opacity)
+            <= 0.01,
+        "drag handle must stay hidden when sorted"
+    );
+}
+
+#[test]
+fn rename_bar_cancel_button_cancels_without_escape_and_survives_theme_locale() {
+    let rig = Arc::new(FakeMarketRig::new());
+    let btc = spot_entry(&rig.binance_spot, "BTC", "USDT", "BTCUSDT");
+    let btc_key = btc.key.clone();
+    rig.load_binance(vec![btc]);
+    rig.set_fetch_ok(
+        btc_key.clone(),
+        make_ticker(
+            btc_key.clone(),
+            Some(1),
+            "60000",
+            "61000",
+            "100",
+            Some("6100000"),
+        ),
+    );
+
+    let cfg = WatchListConfig {
+        lists: vec![
+            WatchListGroupConfig {
+                id: SmolStr::new_static("main"),
+                name: SmolStr::new_static("Core"),
+                entries: vec![btc_key.clone()],
+                pinned: Vec::new(),
+                sort: None,
+            },
+            WatchListGroupConfig {
+                id: SmolStr::new_static("alt"),
+                name: SmolStr::new_static("Alt"),
+                entries: vec![btc_key],
+                pinned: Vec::new(),
+                sort: None,
+            },
+        ],
+        active_list_id: SmolStr::new_static("main"),
+    };
+    let rig_setup = Arc::clone(&rig);
+    let mut harness =
+        WidgetTestHarness::for_widget::<WatchListWidget>(cfg, move |_, services, _| {
+            register_rig(services, &rig_setup);
+        });
+    harness.pump_until(Duration::from_secs(3), |h| {
+        h.visible_texts().iter().any(|t| t.contains("61,000"))
+    });
+    harness.pump_until_idle(60);
+
+    let baseline_nodes = harness.dom_nodes().len();
+    let saves_before = harness.spy.saved_documents().len();
+
+    let tab0_rect = {
+        let wl = harness
+            .manager
+            .stage()
+            .pane_widget_ref::<WatchListWidget>(&harness.primary_pane)
+            .expect("wl");
+        assert!(!wl.is_renaming());
+        assert!(wl.rename_cancel_btn_node().is_none());
+        harness.rect_of(wl.tab_node(0).expect("tab 0"))
+    };
+    harness.double_click(
+        tab0_rect.origin.x.value() + tab0_rect.size.width.value() * 0.5,
+        tab0_rect.origin.y.value() + tab0_rect.size.height.value() * 0.5,
+    );
+    harness.pump_frames(2, 16.6);
+    {
+        let wl = harness
+            .manager
+            .stage()
+            .pane_widget_ref::<WatchListWidget>(&harness.primary_pane)
+            .expect("wl");
+        assert!(wl.is_renaming());
+        assert!(wl.rename_cancel_btn_node().is_some());
+    }
+
+    harness.key_tap(KeyCode::KeyA, Modifiers::CTRL);
+    harness.type_text("DraftName");
+    harness.pump_frames(2, 16.6);
+
+    harness.key_tap(KeyCode::Escape, Modifiers::empty());
+    harness.pump_frames(2, 16.6);
+    {
+        let wl = harness
+            .manager
+            .stage()
+            .pane_widget_ref::<WatchListWidget>(&harness.primary_pane)
+            .expect("wl");
+        assert!(
+            wl.is_renaming(),
+            "Escape must not cancel rename without custom keyboard listeners"
+        );
+        let rename_text = wl.rename_text_node().expect("rename text node");
+        assert_eq!(
+            harness.window().editor_text(rename_text).as_deref(),
+            Some("DraftName")
+        );
+    }
+
+    for density in [Density::Compact, Density::Balanced, Density::Comfortable] {
+        harness.set_density(density);
+        for dpr in [1.0_f32, 1.25, 1.5, 2.0] {
+            harness.headless.resize_window(
+                harness.win,
+                LogicalSize::new(px(420.0), px(520.0)),
+                ScaleFactor::new(dpr),
+            );
+            harness.pump_frames(2, 16.6);
+            let (bar, text_node, cancel_btn) = {
+                let wl = harness
+                    .manager
+                    .stage()
+                    .pane_widget_ref::<WatchListWidget>(&harness.primary_pane)
+                    .expect("wl");
+                assert!(wl.is_renaming());
+                (
+                    wl.rename_bar_node(),
+                    wl.rename_text_node().expect("rename text"),
+                    wl.rename_cancel_btn_node().expect("rename cancel btn"),
+                )
+            };
+            assert_eq!(
+                harness.window().editor_text(text_node).as_deref(),
+                Some("DraftName")
+            );
+            assert_contained_within(harness.window(), text_node, bar, 1.0);
+            assert_contained_within(harness.window(), cancel_btn, bar, 1.0);
+            assert_no_visible_text_overlap(harness.window());
+        }
+    }
+
+    harness.set_language(Locale::ZhCn);
+    harness.pump_frames(2, 16.6);
+    {
+        let wl = harness
+            .manager
+            .stage()
+            .pane_widget_ref::<WatchListWidget>(&harness.primary_pane)
+            .expect("wl");
+        let cancel_btn = wl.rename_cancel_btn_node().expect("zh cancel btn");
+        assert_eq!(harness.window().a11y_label(cancel_btn), Some("取消"));
+        assert_eq!(
+            harness
+                .window()
+                .editor_text(wl.rename_text_node().expect("zh text"))
+                .as_deref(),
+            Some("DraftName")
+        );
+    }
+
+    harness.set_language(Locale::En);
+    harness.pump_frames(2, 16.6);
+    let cancel_btn = {
+        let wl = harness
+            .manager
+            .stage()
+            .pane_widget_ref::<WatchListWidget>(&harness.primary_pane)
+            .expect("wl");
+        let btn = wl.rename_cancel_btn_node().expect("en cancel btn");
+        assert_eq!(harness.window().a11y_label(btn), Some("Cancel"));
+        btn
+    };
+
+    harness.click_node(cancel_btn);
+    harness.pump_frames(2, 16.6);
+    {
+        let wl = harness
+            .manager
+            .stage()
+            .pane_widget_ref::<WatchListWidget>(&harness.primary_pane)
+            .expect("wl");
+        assert!(!wl.is_renaming());
+        assert!(wl.rename_cancel_btn_node().is_none());
+        assert!(wl.rename_text_node().is_none());
+    }
+    assert_contains_text(harness.window(), "Core");
+    assert_not_contains_text(harness.window(), "DraftName");
+    assert_eq!(harness.spy.saved_documents().len(), saves_before);
+    assert_eq!(harness.dom_nodes().len(), baseline_nodes);
+
+    let tab1_rect = {
+        let wl = harness
+            .manager
+            .stage()
+            .pane_widget_ref::<WatchListWidget>(&harness.primary_pane)
+            .expect("wl");
+        harness.rect_of(wl.tab_node(1).expect("tab 1"))
+    };
+    right_click(
+        &mut harness,
+        tab1_rect.origin.x.value() + tab1_rect.size.width.value() * 0.5,
+        tab1_rect.origin.y.value() + tab1_rect.size.height.value() * 0.5,
+    );
+    harness.click_a11y(accesskit::Role::MenuItem, "Rename list");
+    harness.pump_frames(2, 16.6);
+    assert!(
+        harness
+            .manager
+            .stage()
+            .pane_widget_ref::<WatchListWidget>(&harness.primary_pane)
+            .expect("wl")
+            .is_renaming()
+    );
+    let new_list_btn = harness
+        .manager
+        .stage()
+        .pane_widget_ref::<WatchListWidget>(&harness.primary_pane)
+        .expect("wl")
+        .new_list_btn_node();
+    harness.click_node(new_list_btn);
+    harness.pump_frames(2, 16.6);
+    assert!(
+        !harness
+            .manager
+            .stage()
+            .pane_widget_ref::<WatchListWidget>(&harness.primary_pane)
+            .expect("wl")
+            .is_renaming()
+    );
+
+    let tab2_rect = {
+        let wl = harness
+            .manager
+            .stage()
+            .pane_widget_ref::<WatchListWidget>(&harness.primary_pane)
+            .expect("wl");
+        harness.rect_of(wl.tab_node(2).expect("tab 2"))
+    };
+    harness.double_click(
+        tab2_rect.origin.x.value() + tab2_rect.size.width.value() * 0.5,
+        tab2_rect.origin.y.value() + tab2_rect.size.height.value() * 0.5,
+    );
+    harness.pump_frames(2, 16.6);
+    assert!(
+        harness
+            .manager
+            .stage()
+            .pane_widget_ref::<WatchListWidget>(&harness.primary_pane)
+            .expect("wl")
+            .is_renaming()
+    );
+    right_click(
+        &mut harness,
+        tab2_rect.origin.x.value() + tab2_rect.size.width.value() * 0.5,
+        tab2_rect.origin.y.value() + tab2_rect.size.height.value() * 0.5,
+    );
+    harness.click_a11y(accesskit::Role::MenuItem, "Delete list");
+    harness.pump_frames(2, 16.6);
+    assert!(
+        !harness
+            .manager
+            .stage()
+            .pane_widget_ref::<WatchListWidget>(&harness.primary_pane)
+            .expect("wl")
+            .is_renaming()
+    );
+}
+
+#[test]
+fn no_custom_keyboard_shortcuts_anywhere_in_watch_list() {
+    let rig = Arc::new(FakeMarketRig::new());
+    let btc = spot_entry(&rig.binance_spot, "BTC", "USDT", "BTCUSDT");
+    let eth = spot_entry(&rig.binance_spot, "ETH", "USDT", "ETHUSDT");
+    let btc_key = btc.key.clone();
+    let eth_key = eth.key.clone();
+    rig.load_binance(vec![btc, eth]);
+    rig.set_fetch_ok(
+        btc_key.clone(),
+        make_ticker(
+            btc_key.clone(),
+            Some(1),
+            "60000",
+            "61000",
+            "100",
+            Some("6100000"),
+        ),
+    );
+    rig.set_fetch_ok(
+        eth_key.clone(),
+        make_ticker(
+            eth_key.clone(),
+            Some(1),
+            "3000",
+            "2950",
+            "500",
+            Some("1475000"),
+        ),
+    );
+
+    let cfg = WatchListConfig::from_entries(vec![btc_key.clone(), eth_key.clone()]);
+    let rig_setup = Arc::clone(&rig);
+    let mut harness =
+        WidgetTestHarness::for_widget::<WatchListWidget>(cfg, move |_, services, _| {
+            register_rig(services, &rig_setup);
+        });
+    harness.headless.resize_window(
+        harness.win,
+        LogicalSize::new(px(960.0), px(520.0)),
+        ScaleFactor::ONE,
+    );
+    harness.pump_until(Duration::from_secs(3), |h| {
+        h.visible_texts().iter().any(|t| t.contains("BTC/USDT"))
+    });
+    harness.pump_until_idle(60);
+
+    let (table_slot, search_node, row0_rect) = {
+        let wl = harness
+            .manager
+            .stage()
+            .pane_widget_ref::<WatchListWidget>(&harness.primary_pane)
+            .expect("wl");
+        assert!(wl.is_search_visible());
+        (
+            wl.table_slot_node(),
+            wl.search_text_node(),
+            harness.rect_of(wl.row_node(0).expect("row 0")),
+        )
+    };
+
+    harness.click(
+        row0_rect.origin.x.value() + 100.0,
+        row0_rect.origin.y.value() + row0_rect.size.height.value() * 0.5,
+    );
+    harness.pump_frames(2, 16.6);
+    assert_ne!(harness.window().focused_node(), Some(table_slot));
+
+    for (code, mods) in [
+        (KeyCode::KeyF, Modifiers::CTRL),
+        (KeyCode::Slash, Modifiers::empty()),
+        (KeyCode::ArrowDown, Modifiers::empty()),
+        (KeyCode::ArrowUp, Modifiers::empty()),
+        (KeyCode::Delete, Modifiers::empty()),
+        (KeyCode::Backspace, Modifiers::empty()),
+        (KeyCode::Escape, Modifiers::empty()),
+    ] {
+        harness.key_tap(code, mods);
+        harness.pump_frames(2, 16.6);
+    }
+    assert_ne!(harness.window().focused_node(), Some(search_node));
+    {
+        let wl = harness
+            .manager
+            .stage()
+            .pane_widget_ref::<WatchListWidget>(&harness.primary_pane)
+            .expect("wl");
+        assert_eq!(wl.projected_keys(), vec![btc_key.clone(), eth_key.clone()]);
+    }
+
+    harness.click_node(search_node);
+    harness.type_text("btc");
+    harness.pump_frames(2, 16.6);
+    assert_eq!(
+        harness
+            .manager
+            .stage()
+            .pane_widget_ref::<WatchListWidget>(&harness.primary_pane)
+            .expect("wl")
+            .projected_keys(),
+        vec![btc_key.clone()]
+    );
+    harness.key_tap(KeyCode::Escape, Modifiers::empty());
+    harness.pump_frames(2, 16.6);
+    assert_eq!(
+        harness.window().editor_text(search_node).as_deref(),
+        Some("btc")
+    );
+    assert_eq!(
+        harness
+            .manager
+            .stage()
+            .pane_widget_ref::<WatchListWidget>(&harness.primary_pane)
+            .expect("wl")
+            .projected_keys(),
+        vec![btc_key.clone()]
+    );
+
+    harness.click(
+        row0_rect.origin.x.value() + 100.0,
+        row0_rect.origin.y.value() + row0_rect.size.height.value() * 0.5,
+    );
+    harness.pump_frames(2, 16.6);
+    assert_ne!(harness.window().focused_node(), Some(search_node));
+    harness.key_tap(KeyCode::Escape, Modifiers::empty());
+    harness.pump_frames(2, 16.6);
+    assert_eq!(
+        harness
+            .manager
+            .stage()
+            .pane_widget_ref::<WatchListWidget>(&harness.primary_pane)
+            .expect("wl")
+            .projected_keys(),
+        vec![btc_key.clone()]
+    );
+
+    harness.click_a11y(accesskit::Role::Button, "Clear filter");
+    harness.pump_frames(2, 16.6);
+    assert_eq!(
+        harness
+            .manager
+            .stage()
+            .pane_widget_ref::<WatchListWidget>(&harness.primary_pane)
+            .expect("wl")
+            .projected_keys(),
+        vec![btc_key, eth_key]
+    );
+
+    right_click(
+        &mut harness,
+        row0_rect.origin.x.value() + 100.0,
+        row0_rect.origin.y.value() + row0_rect.size.height.value() * 0.5,
+    );
+    assert!(
+        harness
+            .manager
+            .stage()
+            .pane_widget_ref::<WatchListWidget>(&harness.primary_pane)
+            .expect("wl")
+            .active_popup_root()
+            .is_some()
+    );
+    harness.key_tap(KeyCode::Escape, Modifiers::empty());
+    harness.pump_frames(2, 16.6);
+    assert!(
+        harness
+            .manager
+            .stage()
+            .pane_widget_ref::<WatchListWidget>(&harness.primary_pane)
+            .expect("wl")
+            .active_popup_root()
+            .is_none(),
+        "UI framework popup Escape dismissal must remain functional"
+    );
 }

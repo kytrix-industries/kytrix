@@ -23,11 +23,12 @@ use smol_str::{SmolStr, format_smolstr};
 use ui::{
     event::{InputKind, KeyCode, Modifiers, PointerButton, ScrollDelta, ScrollPhase},
     headless::HeadlessBackend,
+    kit::icon::IconName,
     math::{LogicalPoint, LogicalSize, ScaleFactor, px},
     reactive::ReactiveRuntime,
     runtime::types::Dispatcher,
     style::Cursor,
-    theme::{ThemeConfig, ThemeSignal},
+    theme::{Density, MarketColorScheme, ThemeConfig, ThemeSignal},
 };
 use watch_list::{
     FilterPolarity, MAX_WATCH_LIST_ENTRIES, SortDirection, WatchColumn, WatchListConfig,
@@ -865,7 +866,6 @@ fn perf_gate_suite() {
         let cur_slot = harness.rect_of(wl.table_slot_node());
         let mut max_err = 0.0_f32;
         for node in [
-            wl.selected_veil_node(),
             wl.hover_veil_node(),
             wl.hover_edge_node(),
             wl.row_flash_node(1).expect("flash 1"),
@@ -875,6 +875,8 @@ fn perf_gate_suite() {
                 .max((r.origin.x.value() - cur_slot.origin.x.value()).abs())
                 .max((r.size.width.value() - cur_slot.size.width.value()).abs());
         }
+        let drag_r = harness.rect_of(wl.hover_drag_handle_node());
+        max_err = max_err.max((drag_r.origin.x.value() - (cur_slot.origin.x.value() + 2.0)).abs());
         max_err.round() as u64
     };
     invariants.push(Invariant {
@@ -1025,6 +1027,289 @@ fn perf_gate_suite() {
         actual: ctx_hover_violations,
         limit: 0,
         passed: ctx_hover_violations == 0,
+    });
+
+    let active_tab_now = harness
+        .manager
+        .stage()
+        .pane_widget_ref::<WatchListWidget>(&pane_id)
+        .expect("wl")
+        .active_list_index();
+    if active_tab_now != 0 {
+        let t0 = {
+            let wl = harness
+                .manager
+                .stage()
+                .pane_widget_ref::<WatchListWidget>(&pane_id)
+                .expect("wl");
+            wl.tab_node(0).expect("tab 0")
+        };
+        harness.click_node(t0);
+        harness.pump_until_idle(60);
+    }
+    harness.hover(4.0, 4.0);
+    harness.pump_until_idle(60);
+
+    let (cur_slot, row0_rect) = {
+        let wl = harness
+            .manager
+            .stage()
+            .pane_widget_ref::<WatchListWidget>(&pane_id)
+            .expect("wl");
+        (
+            harness.rect_of(wl.table_slot_node()),
+            harness.rect_of(wl.row_node(0).expect("row 0")),
+        )
+    };
+    let click_pt = LogicalPoint::new(
+        px(cur_slot.origin.x.value() + 140.0),
+        px(row0_rect.origin.y.value() + row0_rect.size.height.value() * 0.5),
+    );
+    harness.click(click_pt.x.value(), click_pt.y.value());
+    harness.pump_until_idle(60);
+
+    let nodes_before_click = harness.dom_nodes().len();
+    let rebuilds_before_click = harness.headless.batch_rebuilds(harness.win);
+    let mut click_redraw_violations = u64::from(harness.window().focused_node().is_some());
+    let row_click_us = measure_median_us(3, 21, || {
+        harness.headless.inject_input(
+            harness.win,
+            InputKind::PointerDown {
+                position: click_pt,
+                button: PointerButton::Primary,
+                modifiers: Modifiers::empty(),
+            },
+        );
+        harness.headless.inject_input(
+            harness.win,
+            InputKind::PointerUp {
+                position: click_pt,
+                button: PointerButton::Primary,
+                modifiers: Modifiers::empty(),
+            },
+        );
+        let out = harness.pump_frame(16.6);
+        if out.did_layout || out.did_paint || !out.idle {
+            click_redraw_violations += 1;
+        }
+        if harness.dom_nodes().len() != nodes_before_click {
+            click_redraw_violations += 1;
+        }
+    });
+    let click_rebuilds = harness
+        .headless
+        .batch_rebuilds(harness.win)
+        .saturating_sub(rebuilds_before_click);
+    click_redraw_violations += click_rebuilds;
+    invariants.push(Invariant {
+        name: "watch_list_row_click_zero_redraw",
+        actual: click_redraw_violations,
+        limit: 0,
+        passed: click_redraw_violations == 0,
+    });
+    metrics.push(Metric {
+        name: "watch_list_row_click_frame_us",
+        median_us: row_click_us,
+        max_us_redline: 500.0,
+    });
+
+    let mut selection_violations = 0u64;
+    {
+        let wl = harness
+            .manager
+            .stage()
+            .pane_widget_ref::<WatchListWidget>(&pane_id)
+            .expect("wl");
+        let expected_backdrop = 3 + wl.mounted_row_slots();
+        if harness.window().children(wl.backdrop_layer_node()).len() != expected_backdrop {
+            selection_violations += 1;
+        }
+    }
+    for node in harness.dom_nodes() {
+        if node.a11y_role == Some(accesskit::Role::Row) && node.a11y_selected.is_some() {
+            selection_violations += 1;
+        }
+    }
+    invariants.push(Invariant {
+        name: "watch_list_no_selection_overlay_nodes",
+        actual: selection_violations,
+        limit: 0,
+        passed: selection_violations == 0,
+    });
+
+    let mut drag_handle_violations = 0u64;
+    let check_drag_icon = |h: &WidgetTestHarness, pid: &PaneId| -> u64 {
+        let theme = h.host.current_theme(h.headless.reactive());
+        let wl = h
+            .manager
+            .stage()
+            .pane_widget_ref::<WatchListWidget>(pid)
+            .expect("wl");
+        let mut errs = 0u64;
+        match h.window().image_content(wl.hover_drag_icon_node()) {
+            Some(img) => {
+                if img.resource_id != IconName::DotsSixVertical.resource_id() {
+                    errs += 1;
+                }
+                if img.tint != theme.palette.text_primary {
+                    errs += 1;
+                }
+            }
+            None => errs += 1,
+        }
+        errs
+    };
+    {
+        let drag_handle = harness
+            .manager
+            .stage()
+            .pane_widget_ref::<WatchListWidget>(&pane_id)
+            .expect("wl")
+            .hover_drag_handle_node();
+        if harness
+            .window()
+            .visual_style(drag_handle)
+            .map_or(0.0, |v| v.opacity)
+            < 0.99
+        {
+            drag_handle_violations += 1;
+        }
+    }
+    drag_handle_violations += check_drag_icon(&harness, &pane_id);
+    harness.set_market_scheme(MarketColorScheme::Asia);
+    harness.set_density(Density::Compact);
+    harness.set_language(Locale::ZhCn);
+    harness.pump_frames(2, 16.6);
+    drag_handle_violations += check_drag_icon(&harness, &pane_id);
+    harness.set_market_scheme(MarketColorScheme::International);
+    harness.set_density(Density::Balanced);
+    harness.set_language(Locale::En);
+    harness.hover(4.0, 4.0);
+    harness.pump_until_idle(60);
+    drag_handle_violations += check_drag_icon(&harness, &pane_id);
+    {
+        let drag_handle = harness
+            .manager
+            .stage()
+            .pane_widget_ref::<WatchListWidget>(&pane_id)
+            .expect("wl")
+            .hover_drag_handle_node();
+        if harness
+            .window()
+            .visual_style(drag_handle)
+            .map_or(0.0, |v| v.opacity)
+            > 0.01
+        {
+            drag_handle_violations += 1;
+        }
+    }
+    invariants.push(Invariant {
+        name: "watch_list_drag_handle_text_primary",
+        actual: drag_handle_violations,
+        limit: 0,
+        passed: drag_handle_violations == 0,
+    });
+
+    let nodes_before_keys = harness.dom_nodes().len();
+    let count_before_keys = harness
+        .manager
+        .stage()
+        .pane_widget_ref::<WatchListWidget>(&pane_id)
+        .expect("wl")
+        .projected_keys()
+        .len();
+    let search_node = harness
+        .manager
+        .stage()
+        .pane_widget_ref::<WatchListWidget>(&pane_id)
+        .expect("wl")
+        .search_text_node();
+    let mut shortcut_violations = 0u64;
+    for (code, mods) in [
+        (KeyCode::ArrowDown, Modifiers::empty()),
+        (KeyCode::ArrowUp, Modifiers::empty()),
+        (KeyCode::Delete, Modifiers::empty()),
+        (KeyCode::Backspace, Modifiers::empty()),
+        (KeyCode::KeyF, Modifiers::CTRL),
+        (KeyCode::Slash, Modifiers::empty()),
+        (KeyCode::Escape, Modifiers::empty()),
+    ] {
+        harness.key_tap(code, mods);
+        let out = harness.pump_frame(16.6);
+        if out.did_layout || out.did_paint || harness.dom_nodes().len() != nodes_before_keys {
+            shortcut_violations += 1;
+        }
+        if harness.window().focused_node() == Some(search_node) {
+            shortcut_violations += 1;
+        }
+    }
+    if harness
+        .manager
+        .stage()
+        .pane_widget_ref::<WatchListWidget>(&pane_id)
+        .expect("wl")
+        .projected_keys()
+        .len()
+        != count_before_keys
+    {
+        shortcut_violations += 1;
+    }
+    invariants.push(Invariant {
+        name: "watch_list_no_custom_keyboard_shortcuts",
+        actual: shortcut_violations,
+        limit: 0,
+        passed: shortcut_violations == 0,
+    });
+
+    let nodes_before_rename = harness.dom_nodes().len();
+    let tab0_rect_now = {
+        let wl = harness
+            .manager
+            .stage()
+            .pane_widget_ref::<WatchListWidget>(&pane_id)
+            .expect("wl");
+        harness.rect_of(wl.tab_node(0).expect("tab 0"))
+    };
+    harness.double_click(
+        tab0_rect_now.origin.x.value() + tab0_rect_now.size.width.value() * 0.5,
+        tab0_rect_now.origin.y.value() + tab0_rect_now.size.height.value() * 0.5,
+    );
+    harness.pump_frames(2, 16.6);
+    let mut rename_violations = 0u64;
+    let cancel_btn_opt = {
+        let wl = harness
+            .manager
+            .stage()
+            .pane_widget_ref::<WatchListWidget>(&pane_id)
+            .expect("wl");
+        if !wl.is_renaming() {
+            rename_violations += 1;
+        }
+        wl.rename_cancel_btn_node()
+    };
+    if let Some(cancel_btn) = cancel_btn_opt {
+        harness.click_node(cancel_btn);
+        harness.pump_until_idle(60);
+    } else {
+        rename_violations += 1;
+    }
+    {
+        let wl = harness
+            .manager
+            .stage()
+            .pane_widget_ref::<WatchListWidget>(&pane_id)
+            .expect("wl");
+        if wl.is_renaming() || wl.rename_cancel_btn_node().is_some() {
+            rename_violations += 1;
+        }
+    }
+    let rename_node_leak = harness.dom_nodes().len().abs_diff(nodes_before_rename) as u64;
+    rename_violations += rename_node_leak;
+    invariants.push(Invariant {
+        name: "watch_list_rename_cancel_zero_node_leak",
+        actual: rename_violations,
+        limit: 0,
+        passed: rename_violations == 0,
     });
 
     println!(
