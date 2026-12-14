@@ -211,12 +211,7 @@ fn bench_watch_list(c: &mut Criterion) {
     let tz = UtcOffset::from_hms(8, 0, 0).expect("offset");
     c.bench_function("watch_list_format_ticker_metrics", |b| {
         b.iter(|| {
-            let m = format_ticker_metrics(
-                black_box(&sample_ticker),
-                Some(Decimal::new(1, 2)),
-                "USDT",
-                "BTC",
-            );
+            let m = format_ticker_metrics(black_box(&sample_ticker), Some(Decimal::new(1, 2)));
             let t = format_updated_time(sample_ticker.timestamp, tz);
             black_box((m.price.text, t))
         });

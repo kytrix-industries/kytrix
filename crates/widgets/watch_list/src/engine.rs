@@ -19,10 +19,9 @@ use crate::{
     },
     flash::FlashCandidate,
     format::{
-        FormattedTickerMetrics, MarketTableKind, PriceDirection, compact_kind_badge,
-        decimal_to_f64, format_quantity_unit, format_ticker_metrics_with_decimals,
-        market_table_kind, route_display_label, tick_decimals_from_opt, unloaded_route_notice,
-        venue_brand_icon,
+        FormattedTickerMetrics, MarketTableKind, PriceDirection, decimal_to_f64,
+        format_quantity_unit, format_ticker_metrics_with_decimals, market_table_kind,
+        route_display_label, tick_decimals_from_opt, unloaded_route_notice, venue_brand_icon,
     },
     stream::{RowError, StreamHealth, accept_monotonic, format_market_error},
 };
@@ -232,7 +231,6 @@ pub struct UniverseEntry {
     pub instrument_label: SmolStr,
     pub search_blob: SmolStr,
     pub kind: Option<InstrumentKind>,
-    pub kind_badge: &'static str,
     pub table_kind: MarketTableKind,
     pub venue_icon: IconName,
     pub quote_code: SmolStr,
@@ -262,7 +260,6 @@ impl UniverseEntry {
         let unloaded_notice = unloaded_route_notice(&key.route, &host.language);
         let instrument_label = host.format_instrument(&InstrumentSelection::new(key.clone()));
         let table_kind = market_table_kind(&key.route);
-        let kind_badge = compact_kind_badge(&key.route, None);
         let venue_icon = venue_brand_icon(key.route.venue);
         let mut sparkline = warm_sparkline.unwrap_or_default();
         if sparkline.is_empty()
@@ -272,7 +269,7 @@ impl UniverseEntry {
         }
         let metrics = warm_ticker
             .as_ref()
-            .map(|t| format_ticker_metrics_with_decimals(t, 2, "", ""));
+            .map(|t| format_ticker_metrics_with_decimals(t, 2));
         let search_blob = build_search_blob(&instrument_label, &key.symbol, "", "", &route_label);
         Self {
             id,
@@ -283,7 +280,6 @@ impl UniverseEntry {
             instrument_label,
             search_blob,
             kind: None,
-            kind_badge,
             table_kind,
             venue_icon,
             quote_code: SmolStr::new_static(""),
@@ -338,7 +334,6 @@ impl UniverseEntry {
         }
         if let Some(info) = snapshot.get(&self.key) {
             self.kind = Some(info.kind);
-            self.kind_badge = compact_kind_badge(&self.key.route, Some(info.kind));
             self.instrument_label = info.unified_symbol();
             self.price_tick = (info.price_tick > Decimal::ZERO).then_some(info.price_tick);
             self.tick_decimals = tick_decimals_from_opt(self.price_tick);
@@ -366,14 +361,10 @@ impl UniverseEntry {
     }
 
     pub fn recompute_metrics(&mut self) {
-        self.metrics = self.last_ticker.as_ref().map(|t| {
-            format_ticker_metrics_with_decimals(
-                t,
-                self.tick_decimals,
-                &self.quote_code,
-                &self.quantity_unit_label,
-            )
-        });
+        self.metrics = self
+            .last_ticker
+            .as_ref()
+            .map(|t| format_ticker_metrics_with_decimals(t, self.tick_decimals));
     }
 
     pub fn apply_ticker(&mut self, ticker: Ticker, samples: &[f32]) -> Option<PriceDirection> {

@@ -23,7 +23,7 @@ use smol_str::{SmolStr, format_smolstr};
 use ui::{
     event::{InputKind, Modifiers, ScrollDelta, ScrollPhase},
     headless::HeadlessBackend,
-    math::{LogicalPoint, LogicalSize, px},
+    math::{LogicalPoint, LogicalSize, ScaleFactor, px},
     reactive::ReactiveRuntime,
     runtime::types::Dispatcher,
     theme::{ThemeConfig, ThemeSignal},
@@ -794,6 +794,93 @@ fn perf_gate_suite() {
         actual: sort_layouts,
         limit: 0,
         passed: sort_layouts == 0,
+    });
+
+    harness.pump_until_idle(60);
+    let hdr_rects: Vec<_> = WatchColumn::ALL
+        .iter()
+        .map(|&col| {
+            let wl = harness
+                .manager
+                .stage()
+                .pane_widget_ref::<WatchListWidget>(&pane_id)
+                .expect("wl");
+            harness.rect_of(wl.header_col_node(col))
+        })
+        .collect();
+    let nodes_before_hdr_hover = harness.dom_nodes().len();
+    let mut hdr_hover_churn = 0u64;
+    let mut hdr_hover_layouts = 0u64;
+    for r in hdr_rects {
+        harness.headless.inject_input(
+            harness.win,
+            InputKind::PointerMove {
+                position: LogicalPoint::new(
+                    px(r.origin.x.value() + r.size.width.value() * 0.5),
+                    px(r.origin.y.value() + r.size.height.value() * 0.5),
+                ),
+                modifiers: Modifiers::empty(),
+            },
+        );
+        let out = harness.pump_frame(16.6);
+        if out.did_layout {
+            hdr_hover_layouts += 1;
+        }
+        hdr_hover_churn =
+            hdr_hover_churn.max(harness.dom_nodes().len().abs_diff(nodes_before_hdr_hover) as u64);
+    }
+    harness.hover(4.0, 4.0);
+    harness.pump_until_idle(60);
+    invariants.push(Invariant {
+        name: "watch_list_header_hover_zero_layout",
+        actual: hdr_hover_layouts + hdr_hover_churn,
+        limit: 0,
+        passed: hdr_hover_layouts == 0 && hdr_hover_churn == 0,
+    });
+
+    harness.click(
+        slot_rect.origin.x.value() + 100.0,
+        slot_rect.origin.y.value() + 14.0,
+    );
+    harness.hover(
+        slot_rect.origin.x.value() + 100.0,
+        slot_rect.origin.y.value() + 14.0,
+    );
+    live_seq += 1;
+    hub.push_ticker(&keys[1], make_ticker(&keys[1], live_seq + 9, 1));
+    harness.pump_frames(2, 16.6);
+    harness.headless.resize_window(
+        harness.win,
+        LogicalSize::new(px(1120.0), px(720.0)),
+        ScaleFactor::ONE,
+    );
+    harness.pump_frame(16.6);
+    let resize_max_err = {
+        let wl = harness
+            .manager
+            .stage()
+            .pane_widget_ref::<WatchListWidget>(&pane_id)
+            .expect("wl");
+        let cur_slot = harness.rect_of(wl.table_slot_node());
+        let mut max_err = 0.0_f32;
+        for node in [
+            wl.selected_veil_node(),
+            wl.hover_veil_node(),
+            wl.hover_edge_node(),
+            wl.row_flash_node(1).expect("flash 1"),
+        ] {
+            let r = harness.rect_of(node);
+            max_err = max_err
+                .max((r.origin.x.value() - cur_slot.origin.x.value()).abs())
+                .max((r.size.width.value() - cur_slot.size.width.value()).abs());
+        }
+        max_err.round() as u64
+    };
+    invariants.push(Invariant {
+        name: "watch_list_resize_overlay_aligned",
+        actual: resize_max_err,
+        limit: 1,
+        passed: resize_max_err <= 1,
     });
 
     println!(

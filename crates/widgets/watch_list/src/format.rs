@@ -2,9 +2,7 @@ use std::cmp::Ordering;
 
 use data_core::{Decimal, UnixMillis};
 use i18n::t;
-use market_model::{
-    InstrumentKind, LONGBRIDGE_US, ListingInfo, QuantityKind, Ticker, VenueId, VenueRoute,
-};
+use market_model::{LONGBRIDGE_US, ListingInfo, QuantityKind, Ticker, VenueId, VenueRoute};
 use smol_str::{SmolStr, format_smolstr};
 use time::UtcOffset;
 use ui::kit::{
@@ -52,21 +50,13 @@ impl FormattedSpanText {
         let dim_start = find_trailing_zero_start(text.as_str());
         Self { text, dim_start }
     }
+}
 
-    pub fn value_with_unit(value: SmolStr, unit: Option<&str>) -> Self {
-        match unit.filter(|u| !u.is_empty()) {
-            Some(u) if value != "--" => {
-                let dim_start = value.len();
-                Self {
-                    text: format_smolstr!("{value} {u}"),
-                    dim_start: Some(dim_start),
-                }
-            }
-            _ => Self {
-                text: value,
-                dim_start: None,
-            },
-        }
+pub fn format_value_with_unit(value: &str, unit: &str) -> SmolStr {
+    if value == "--" || unit.is_empty() {
+        SmolStr::new(value)
+    } else {
+        format_smolstr!("{value} {unit}")
     }
 }
 
@@ -83,8 +73,8 @@ pub struct FormattedTickerMetrics {
     pub price: FormattedSpanText,
     pub change: FormattedSpanText,
     pub change_percent: SmolStr,
-    pub volume: FormattedSpanText,
-    pub notional: FormattedSpanText,
+    pub volume: SmolStr,
+    pub notional: SmolStr,
     pub price_decimals: usize,
     pub last_f64: f64,
     pub change_f64: f64,
@@ -97,9 +87,11 @@ pub struct FormattedTickerMetrics {
 #[derive(Clone, Debug)]
 pub struct HoverTickerDetails {
     pub open_text: SmolStr,
-    pub high_low_text: SmolStr,
+    pub high_text: SmolStr,
+    pub low_text: SmolStr,
     pub amplitude_text: SmolStr,
-    pub mark_index_text: SmolStr,
+    pub mark_price_text: SmolStr,
+    pub index_price_text: SmolStr,
 }
 
 pub fn decimal_to_f64(value: Decimal) -> f64 {
@@ -124,22 +116,13 @@ fn effective_scale(value: Decimal, min_decimals: usize) -> usize {
 pub fn format_ticker_metrics(
     ticker: &Ticker,
     price_tick: Option<Decimal>,
-    quote_code: &str,
-    quantity_unit_label: &str,
 ) -> FormattedTickerMetrics {
-    format_ticker_metrics_with_decimals(
-        ticker,
-        tick_decimals_from_opt(price_tick),
-        quote_code,
-        quantity_unit_label,
-    )
+    format_ticker_metrics_with_decimals(ticker, tick_decimals_from_opt(price_tick))
 }
 
 pub fn format_ticker_metrics_with_decimals(
     ticker: &Ticker,
     tick_decimals: usize,
-    quote_code: &str,
-    quantity_unit_label: &str,
 ) -> FormattedTickerMetrics {
     let open = ticker.open;
     let last = ticker.last;
@@ -176,16 +159,10 @@ pub fn format_ticker_metrics_with_decimals(
     };
 
     let volume_f64 = decimal_to_f64(ticker.volume);
-    let volume = FormattedSpanText::value_with_unit(
-        format_quantity_value(ticker.volume),
-        Some(quantity_unit_label),
-    );
+    let volume = format_quantity_value(ticker.volume);
     let (notional, notional_f64) = match ticker.quote_volume {
-        Some(amt) => (
-            FormattedSpanText::value_with_unit(format_quantity_value(amt), Some(quote_code)),
-            Some(decimal_to_f64(amt)),
-        ),
-        None => (FormattedSpanText::empty_placeholder(), None),
+        Some(amt) => (format_quantity_value(amt), Some(decimal_to_f64(amt))),
+        None => (SmolStr::new_static("--"), None),
     };
 
     let range_ratio = match (ticker.high, ticker.low) {
@@ -226,18 +203,14 @@ pub fn format_hover_ticker_details(ticker: &Ticker, price_decimals: usize) -> Ho
     } else {
         format_price(open_f64, price_decimals)
     };
-    let high_low_text = match (ticker.high, ticker.low) {
-        (None, None) => SmolStr::new_static("--"),
-        (hi, lo) => {
-            let h = hi
-                .map(|v| format_price(decimal_to_f64(v), price_decimals))
-                .unwrap_or_else(|| SmolStr::new_static("--"));
-            let l = lo
-                .map(|v| format_price(decimal_to_f64(v), price_decimals))
-                .unwrap_or_else(|| SmolStr::new_static("--"));
-            format_smolstr!("{h} / {l}")
-        }
-    };
+    let high_text = ticker
+        .high
+        .map(|v| format_price(decimal_to_f64(v), price_decimals))
+        .unwrap_or_else(|| SmolStr::new_static("--"));
+    let low_text = ticker
+        .low
+        .map(|v| format_price(decimal_to_f64(v), price_decimals))
+        .unwrap_or_else(|| SmolStr::new_static("--"));
     let amplitude_text = match (ticker.high, ticker.low) {
         (Some(high), Some(low)) if high >= low => {
             let hi = decimal_to_f64(high);
@@ -253,23 +226,21 @@ pub fn format_hover_ticker_details(ticker: &Ticker, price_decimals: usize) -> Ho
         }
         _ => SmolStr::new_static("--"),
     };
-    let mark_index_text = match (ticker.mark_price, ticker.index_price) {
-        (None, None) => SmolStr::new_static("--"),
-        (mp, ip) => {
-            let m = mp
-                .map(|v| format_price(decimal_to_f64(v), price_decimals))
-                .unwrap_or_else(|| SmolStr::new_static("--"));
-            let i = ip
-                .map(|v| format_price(decimal_to_f64(v), price_decimals))
-                .unwrap_or_else(|| SmolStr::new_static("--"));
-            format_smolstr!("{m} / {i}")
-        }
-    };
+    let mark_price_text = ticker
+        .mark_price
+        .map(|v| format_price(decimal_to_f64(v), price_decimals))
+        .unwrap_or_else(|| SmolStr::new_static("--"));
+    let index_price_text = ticker
+        .index_price
+        .map(|v| format_price(decimal_to_f64(v), price_decimals))
+        .unwrap_or_else(|| SmolStr::new_static("--"));
     HoverTickerDetails {
         open_text,
-        high_low_text,
+        high_text,
+        low_text,
         amplitude_text,
-        mark_index_text,
+        mark_price_text,
+        index_price_text,
     }
 }
 
@@ -315,22 +286,6 @@ pub fn route_display_label(route: &VenueRoute, lang: &LanguageState) -> SmolStr 
         other => other,
     };
     format_smolstr!("{venue} · {scope}")
-}
-
-pub fn compact_kind_badge(route: &VenueRoute, kind: Option<InstrumentKind>) -> &'static str {
-    if route.venue == VenueId::Longbridge && route.scope.as_str() == LONGBRIDGE_US {
-        return "US";
-    }
-    match kind {
-        Some(InstrumentKind::Perpetual) => "PERP",
-        Some(InstrumentKind::Spot) => "SPOT",
-        Some(InstrumentKind::Outcome) => "OUT",
-        None => match route.scope.as_str() {
-            "usd-m-perp" | "core-perp" | "swap" => "PERP",
-            "us" => "US",
-            _ => "SPOT",
-        },
-    }
 }
 
 pub fn unloaded_route_notice(route: &VenueRoute, lang: &LanguageState) -> SmolStr {

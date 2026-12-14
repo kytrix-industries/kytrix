@@ -7,8 +7,8 @@ use ui::{
         context::UiContext,
         icon::{Icon, IconName},
     },
-    math::{LogicalEdges, LogicalPoint, LogicalRect, LogicalSize, px},
-    style::{LayoutStyle, VisualStyle},
+    math::{CornerRadii, LogicalEdges, LogicalPoint, LogicalRect, LogicalSize, px},
+    style::{Clip, LayoutStyle, VisualStyle},
     text::shaper::{TextAlign, TextContent, TextOverflow, TextStyle, TextWrap},
     theme::{TextRole, Theme, blend_over},
     tree::NodeId,
@@ -16,14 +16,34 @@ use ui::{
 
 use crate::format::PriceDirection;
 
-pub const HOVER_CARD_WIDTH_PX: f32 = 256.0;
-pub const HOVER_CARD_HEIGHT_PX: f32 = 228.0;
+pub const HOVER_CARD_WIDTH_PX: f32 = 264.0;
+const CARD_PAD_X_PX: f32 = 10.0;
+const CARD_PAD_Y_PX: f32 = 8.0;
+const CARD_BORDER_PX: f32 = 1.0;
+const CARD_ROW_GAP_PX: f32 = 2.0;
+const HEAD_HEIGHT_PX: f32 = 18.0;
+const ROUTE_HEIGHT_PX: f32 = 14.0;
+const DIVIDER_HEIGHT_PX: f32 = 1.0;
+const KV_ROW_HEIGHT_PX: f32 = 16.0;
+const KV_ROW_COUNT: usize = 12;
+const CARD_CHILD_COUNT: usize = 3 + KV_ROW_COUNT;
+const CARD_BOTTOM_SLACK_PX: f32 = 3.0;
+pub const HOVER_CARD_HEIGHT_PX: f32 = CARD_PAD_Y_PX * 2.0
+    + CARD_BORDER_PX * 2.0
+    + HEAD_HEIGHT_PX
+    + ROUTE_HEIGHT_PX
+    + DIVIDER_HEIGHT_PX
+    + (KV_ROW_COUNT as f32) * KV_ROW_HEIGHT_PX
+    + ((CARD_CHILD_COUNT - 1) as f32) * CARD_ROW_GAP_PX
+    + CARD_BOTTOM_SLACK_PX;
+const LABEL_COL_WIDTH_PX: f32 = 80.0;
+pub const RANGE_TRACK_WIDTH_PX: f32 = 136.0;
+const RANGE_TRACK_HEIGHT_PX: f32 = 3.0;
+const RANGE_DOT_SIZE_PX: f32 = 6.0;
 const HOVER_CARD_Z_INDEX: i32 = 960;
 const HOVER_CARD_MARGIN_PX: f32 = 6.0;
 const HOVER_CARD_OUTSIDE_GAP_PX: f32 = 8.0;
 const HOVER_CARD_INSIDE_GAP_PX: f32 = 6.0;
-const RANGE_TRACK_WIDTH_PX: f32 = 128.0;
-const RANGE_DOT_SIZE_PX: f32 = 6.0;
 
 pub fn compute_card_origin(
     pane_rect: LogicalRect,
@@ -71,12 +91,14 @@ pub fn compute_card_origin(
 pub struct HoverCardLabels {
     pub price: SmolStr,
     pub open: SmolStr,
-    pub high_low: SmolStr,
+    pub high: SmolStr,
+    pub low: SmolStr,
     pub amplitude: SmolStr,
     pub range: SmolStr,
     pub volume: SmolStr,
     pub notional: SmolStr,
-    pub mark_index: SmolStr,
+    pub mark_price: SmolStr,
+    pub index_price: SmolStr,
     pub updated: SmolStr,
     pub status: SmolStr,
 }
@@ -89,12 +111,14 @@ pub struct HoverCardPayload {
     pub direction: PriceDirection,
     pub price_and_pct: SmolStr,
     pub open: SmolStr,
-    pub high_low: SmolStr,
+    pub high: SmolStr,
+    pub low: SmolStr,
     pub amplitude: SmolStr,
     pub range_ratio: Option<f32>,
     pub volume: SmolStr,
     pub notional: SmolStr,
-    pub mark_index: SmolStr,
+    pub mark_price: SmolStr,
+    pub index_price: SmolStr,
     pub updated: SmolStr,
     pub status_text: SmolStr,
     pub status_is_error: bool,
@@ -105,7 +129,7 @@ fn card_visual(theme: &Theme, visible: bool) -> VisualStyle {
     let p = theme.palette;
     VisualStyle::default()
         .with_background(blend_over(p.glass_overlay, p.canvas))
-        .with_border(px(1.0), Color::srgb(1.0, 1.0, 1.0, 0.09))
+        .with_border(px(CARD_BORDER_PX), Color::srgb(1.0, 1.0, 1.0, 0.09))
         .with_radius(theme.radius.overlay)
         .with_shadow(p.overlay_shadow)
         .with_opacity(if visible { 1.0 } else { 0.0 })
@@ -153,9 +177,10 @@ pub struct WatchListHoverCard {
     symbol_node: NodeId,
     route_node: NodeId,
     divider_node: NodeId,
-    label_nodes: [NodeId; 10],
-    value_nodes: [NodeId; 9],
+    label_nodes: [NodeId; KV_ROW_COUNT],
+    value_nodes: [NodeId; 11],
     range_track: NodeId,
+    range_fill_clip: NodeId,
     range_fill: NodeId,
     range_dot: NodeId,
     range_na: NodeId,
@@ -167,8 +192,8 @@ pub struct WatchListHoverCard {
     last_dir: Option<PriceDirection>,
     last_status_tone: u8,
     last_range: Option<f32>,
-    last_labels: [SmolStr; 10],
-    last_values: [SmolStr; 9],
+    last_labels: [SmolStr; KV_ROW_COUNT],
+    last_values: [SmolStr; 11],
 }
 
 impl WatchListHoverCard {
@@ -183,8 +208,8 @@ impl WatchListHoverCard {
                 .inset_xy(px(0.0), px(0.0))
                 .width(px(HOVER_CARD_WIDTH_PX))
                 .height(px(HOVER_CARD_HEIGHT_PX))
-                .padding(LogicalEdges::xy(px(10.0), px(8.0)))
-                .gap(px(0.0), px(2.0))
+                .padding(LogicalEdges::xy(px(CARD_PAD_X_PX), px(CARD_PAD_Y_PX)))
+                .gap(px(0.0), px(CARD_ROW_GAP_PX))
                 .overflow_hidden(),
             card_visual(&theme, false),
         );
@@ -201,7 +226,7 @@ impl WatchListHoverCard {
             LayoutStyle::default()
                 .row()
                 .width_percent(1.0)
-                .height(px(18.0))
+                .height(px(HEAD_HEIGHT_PX))
                 .flex_shrink(0.0)
                 .align_center()
                 .gap(px(6.0), px(0.0))
@@ -237,7 +262,7 @@ impl WatchListHoverCard {
             meta_style(&theme, theme.palette.text_muted, TextAlign::Start),
             LayoutStyle::default()
                 .width_percent(1.0)
-                .height(px(14.0))
+                .height(px(ROUTE_HEIGHT_PX))
                 .flex_shrink(0.0)
                 .overflow_hidden(),
         );
@@ -248,7 +273,7 @@ impl WatchListHoverCard {
             root,
             LayoutStyle::default()
                 .width_percent(1.0)
-                .height(px(1.0))
+                .height(px(DIVIDER_HEIGHT_PX))
                 .flex_shrink(0.0),
             VisualStyle::default().with_background(theme.palette.divider),
         );
@@ -262,13 +287,14 @@ impl WatchListHoverCard {
         let (l1, v1) = mount_kv_row(ui, root, &lbl_ts, &val_ts);
         let (l2, v2) = mount_kv_row(ui, root, &lbl_ts, &val_ts);
         let (l3, v3) = mount_kv_row(ui, root, &lbl_ts, &val_ts);
+        let (l4, v4) = mount_kv_row(ui, root, &lbl_ts, &val_ts);
 
         let range_row = ui.mount_box(
             root,
             LayoutStyle::default()
                 .row()
                 .width_percent(1.0)
-                .height(px(16.0))
+                .height(px(KV_ROW_HEIGHT_PX))
                 .flex_shrink(0.0)
                 .align_center()
                 .justify_between()
@@ -279,17 +305,17 @@ impl WatchListHoverCard {
         ui.window.set_pointer_transparent(range_row, true);
         ui.set_a11y_hidden(range_row, true);
 
-        let l4 = ui.mount_text_styled(
+        let l5 = ui.mount_text_styled(
             range_row,
             SmolStr::new_static(""),
             lbl_ts.clone(),
             LayoutStyle::default()
-                .width(px(74.0))
+                .width(px(LABEL_COL_WIDTH_PX))
                 .flex_shrink(0.0)
                 .overflow_hidden(),
         );
-        ui.window.set_pointer_transparent(l4, true);
-        ui.set_a11y_hidden(l4, true);
+        ui.window.set_pointer_transparent(l5, true);
+        ui.set_a11y_hidden(l5, true);
 
         let range_box = ui.mount_box(
             range_row,
@@ -307,41 +333,56 @@ impl WatchListHoverCard {
         ui.window.set_pointer_transparent(range_box, true);
         ui.set_a11y_hidden(range_box, true);
 
+        let track_top = (12.0 - RANGE_TRACK_HEIGHT_PX) * 0.5;
+        let track_radius = RANGE_TRACK_HEIGHT_PX * 0.5;
         let range_track = ui.mount_box(
             range_box,
             LayoutStyle::default()
                 .absolute()
-                .inset_xy(px(0.0), px(4.5))
+                .inset_xy(px(0.0), px(track_top))
                 .width(px(RANGE_TRACK_WIDTH_PX))
-                .height(px(3.0)),
+                .height(px(RANGE_TRACK_HEIGHT_PX)),
             VisualStyle::default()
                 .with_background(theme.palette.divider)
-                .with_radius(px(1.5)),
+                .with_radius(px(track_radius)),
         );
         ui.window.set_pointer_transparent(range_track, true);
         ui.set_a11y_hidden(range_track, true);
 
-        let range_fill = ui.mount_box(
+        let range_fill_clip = ui.mount_box(
             range_box,
             LayoutStyle::default()
                 .absolute()
-                .inset_xy(px(0.0), px(4.5))
+                .inset_xy(px(0.0), px(track_top))
                 .width(px(RANGE_TRACK_WIDTH_PX))
-                .height(px(3.0)),
-            VisualStyle::default()
-                .with_background(theme.palette.accent)
-                .with_radius(px(1.5)),
+                .height(px(RANGE_TRACK_HEIGHT_PX))
+                .clip(Clip::Rounded(CornerRadii::all(px(track_radius)))),
+            VisualStyle::default(),
+        );
+        ui.window.set_pointer_transparent(range_fill_clip, true);
+        ui.set_a11y_hidden(range_fill_clip, true);
+
+        let range_fill = ui.mount_box(
+            range_fill_clip,
+            LayoutStyle::default()
+                .absolute()
+                .inset_xy(px(0.0), px(0.0))
+                .width(px(RANGE_TRACK_WIDTH_PX))
+                .height(px(RANGE_TRACK_HEIGHT_PX)),
+            VisualStyle::default().with_background(theme.palette.accent),
         );
         ui.window.set_pointer_transparent(range_fill, true);
         ui.set_a11y_hidden(range_fill, true);
         ui.window
             .set_motion_scalar(range_fill, PropertyKind::Opacity, 0.0);
+        ui.window
+            .set_motion_scalar(range_fill, PropertyKind::TranslateX, -RANGE_TRACK_WIDTH_PX);
 
         let range_dot = ui.mount_box(
             range_box,
             LayoutStyle::default()
                 .absolute()
-                .inset_xy(px(0.0), px(3.0))
+                .inset_xy(px(0.0), px((12.0 - RANGE_DOT_SIZE_PX) * 0.5))
                 .size(px(RANGE_DOT_SIZE_PX), px(RANGE_DOT_SIZE_PX)),
             VisualStyle::default()
                 .with_background(theme.palette.text_primary)
@@ -364,11 +405,12 @@ impl WatchListHoverCard {
         ui.window.set_pointer_transparent(range_na, true);
         ui.set_a11y_hidden(range_na, true);
 
-        let (l5, v4) = mount_kv_row(ui, root, &lbl_ts, &val_ts);
         let (l6, v5) = mount_kv_row(ui, root, &lbl_ts, &val_ts);
         let (l7, v6) = mount_kv_row(ui, root, &lbl_ts, &val_ts);
         let (l8, v7) = mount_kv_row(ui, root, &lbl_ts, &val_ts);
         let (l9, v8) = mount_kv_row(ui, root, &lbl_ts, &val_ts);
+        let (l10, v9) = mount_kv_row(ui, root, &lbl_ts, &val_ts);
+        let (l11, v10) = mount_kv_row(ui, root, &lbl_ts, &val_ts);
 
         Self {
             root,
@@ -376,9 +418,10 @@ impl WatchListHoverCard {
             symbol_node,
             route_node,
             divider_node,
-            label_nodes: [l0, l1, l2, l3, l4, l5, l6, l7, l8, l9],
-            value_nodes: [v0, v1, v2, v3, v4, v5, v6, v7, v8],
+            label_nodes: [l0, l1, l2, l3, l4, l5, l6, l7, l8, l9, l10, l11],
+            value_nodes: [v0, v1, v2, v3, v4, v5, v6, v7, v8, v9, v10],
             range_track,
+            range_fill_clip,
             range_fill,
             range_dot,
             range_na,
@@ -403,6 +446,30 @@ impl WatchListHoverCard {
         self.visible
     }
 
+    pub const fn label_nodes(&self) -> &[NodeId; KV_ROW_COUNT] {
+        &self.label_nodes
+    }
+
+    pub const fn value_nodes(&self) -> &[NodeId; 11] {
+        &self.value_nodes
+    }
+
+    pub const fn range_track_node(&self) -> NodeId {
+        self.range_track
+    }
+
+    pub const fn range_fill_clip_node(&self) -> NodeId {
+        self.range_fill_clip
+    }
+
+    pub const fn range_fill_node(&self) -> NodeId {
+        self.range_fill
+    }
+
+    pub const fn range_dot_node(&self) -> NodeId {
+        self.range_dot
+    }
+
     pub fn update_labels(&mut self, window: &mut Window, theme: &Theme, labels: HoverCardLabels) {
         if !window.is_alive(self.root) {
             return;
@@ -411,12 +478,14 @@ impl WatchListHoverCard {
         let next = [
             labels.price,
             labels.open,
-            labels.high_low,
+            labels.high,
+            labels.low,
             labels.amplitude,
             labels.range,
             labels.volume,
             labels.notional,
-            labels.mark_index,
+            labels.mark_price,
+            labels.index_price,
             labels.updated,
             labels.status,
         ];
@@ -444,7 +513,7 @@ impl WatchListHoverCard {
             self.range_track,
             VisualStyle::default()
                 .with_background(theme.palette.divider)
-                .with_radius(px(1.5)),
+                .with_radius(px(RANGE_TRACK_HEIGHT_PX * 0.5)),
         );
         let _ = window.set_visual_style(
             self.range_dot,
@@ -545,9 +614,7 @@ impl WatchListHoverCard {
             self.last_dir = Some(payload.direction);
             let _ = window.set_visual_style(
                 self.range_fill,
-                VisualStyle::default()
-                    .with_background(dir_col)
-                    .with_radius(px(1.5)),
+                VisualStyle::default().with_background(dir_col),
             );
         }
 
@@ -563,12 +630,14 @@ impl WatchListHoverCard {
         let sec_ts = value_style(theme, theme.palette.text_secondary);
         let middle = [
             (1, payload.open, &sec_ts),
-            (2, payload.high_low, &sec_ts),
-            (3, payload.amplitude, &sec_ts),
-            (4, payload.volume, &prim_ts),
-            (5, payload.notional, &prim_ts),
-            (6, payload.mark_index, &sec_ts),
-            (7, payload.updated, &sec_ts),
+            (2, payload.high, &sec_ts),
+            (3, payload.low, &sec_ts),
+            (4, payload.amplitude, &sec_ts),
+            (5, payload.volume, &prim_ts),
+            (6, payload.notional, &prim_ts),
+            (7, payload.mark_price, &sec_ts),
+            (8, payload.index_price, &sec_ts),
+            (9, payload.updated, &sec_ts),
         ];
         for (idx, text, ts) in middle {
             if self.last_values[idx] != text {
@@ -589,16 +658,13 @@ impl WatchListHoverCard {
             self.last_range = payload.range_ratio;
             if let Some(ratio) = payload.range_ratio {
                 let r = ratio.clamp(0.0, 1.0);
-                let fill_w = (RANGE_TRACK_WIDTH_PX * r).max(2.0);
+                let fill_w = (RANGE_TRACK_WIDTH_PX * r).clamp(2.0, RANGE_TRACK_WIDTH_PX);
+                let fill_tx = fill_w - RANGE_TRACK_WIDTH_PX;
                 let dot_x = ((RANGE_TRACK_WIDTH_PX - RANGE_DOT_SIZE_PX) * r)
                     .clamp(0.0, RANGE_TRACK_WIDTH_PX - RANGE_DOT_SIZE_PX);
                 window.set_motion_scalar(self.range_track, PropertyKind::Opacity, 1.0);
                 window.set_motion_scalar(self.range_fill, PropertyKind::Opacity, 1.0);
-                window.set_motion_scalar(
-                    self.range_fill,
-                    PropertyKind::ScaleX,
-                    (fill_w / RANGE_TRACK_WIDTH_PX).clamp(0.02, 1.0),
-                );
+                window.set_motion_scalar(self.range_fill, PropertyKind::TranslateX, fill_tx);
                 window.set_motion_scalar(self.range_dot, PropertyKind::TranslateX, dot_x);
                 window.set_motion_scalar(self.range_dot, PropertyKind::Opacity, 1.0);
                 window.set_text_paint_only(self.range_na, "");
@@ -623,16 +689,16 @@ impl WatchListHoverCard {
         } else {
             0
         };
-        if self.last_status_tone != status_tone || self.last_values[8] != payload.status_text {
+        if self.last_status_tone != status_tone || self.last_values[10] != payload.status_text {
             self.last_status_tone = status_tone;
-            self.last_values[8] = payload.status_text.clone();
+            self.last_values[10] = payload.status_text.clone();
             let col = match status_tone {
                 2 => theme.palette.danger,
                 1 => theme.palette.warning,
                 _ => theme.palette.market_up,
             };
             window.set_text_content_paint_only(
-                self.value_nodes[8],
+                self.value_nodes[10],
                 TextContent::styled(payload.status_text, value_style(theme, col)),
             );
         }
@@ -666,7 +732,7 @@ fn mount_kv_row(
         LayoutStyle::default()
             .row()
             .width_percent(1.0)
-            .height(px(16.0))
+            .height(px(KV_ROW_HEIGHT_PX))
             .flex_shrink(0.0)
             .align_center()
             .justify_between()
@@ -682,7 +748,7 @@ fn mount_kv_row(
         SmolStr::new_static(""),
         lbl_ts.clone(),
         LayoutStyle::default()
-            .width(px(74.0))
+            .width(px(LABEL_COL_WIDTH_PX))
             .flex_shrink(0.0)
             .overflow_hidden(),
     );

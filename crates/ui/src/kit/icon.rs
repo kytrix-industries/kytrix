@@ -60,7 +60,7 @@ define_icons! {
         Close => "x", Search => "magnifying-glass", Filter => "funnel",
         Sliders => "sliders-horizontal", SortAsc => "sort-ascending", SortDesc => "sort-descending",
         ArrowUp => "arrow-up", ArrowDown => "arrow-down", Refresh => "arrows-clockwise",
-        Copy => "copy", Pin => "push-pin", Lock => "lock", Eye => "eye", EyeOff => "eye-slash",
+        Copy => "copy", Pin => "push-pin", PinSlash => "push-pin-slash", Lock => "lock", Eye => "eye", EyeOff => "eye-slash",
         AlertTriangle => "warning", Info => "info", CheckCircle => "check-circle",
         XCircle => "x-circle", Settings => "gear-six", Bell => "bell", Maximize => "square",
         Restore => "copy-simple", Minimize => "minus", ExternalLink => "arrow-square-out",

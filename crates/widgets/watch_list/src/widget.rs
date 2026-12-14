@@ -22,7 +22,7 @@ use crate::{
     flash::{FlashCandidate, WatchListFlashTracker},
     format::{
         MarketTableKind, PriceDirection, format_hover_ticker_details, format_updated_time,
-        unloaded_route_notice,
+        format_value_with_unit, unloaded_route_notice,
     },
     hover_card::{
         HOVER_CARD_HEIGHT_PX, HOVER_CARD_WIDTH_PX, HoverCardLabels, HoverCardPayload,
@@ -87,6 +87,30 @@ impl WatchListWidget {
         self.hover_card.is_visible()
     }
 
+    pub const fn hover_card_label_nodes(&self) -> &[NodeId; 12] {
+        self.hover_card.label_nodes()
+    }
+
+    pub const fn hover_card_value_nodes(&self) -> &[NodeId; 11] {
+        self.hover_card.value_nodes()
+    }
+
+    pub const fn hover_card_range_track_node(&self) -> NodeId {
+        self.hover_card.range_track_node()
+    }
+
+    pub const fn hover_card_range_fill_clip_node(&self) -> NodeId {
+        self.hover_card.range_fill_clip_node()
+    }
+
+    pub const fn hover_card_range_fill_node(&self) -> NodeId {
+        self.hover_card.range_fill_node()
+    }
+
+    pub const fn hover_card_range_dot_node(&self) -> NodeId {
+        self.hover_card.range_dot_node()
+    }
+
     pub const fn search_text_node(&self) -> NodeId {
         self.view.search_text_node()
     }
@@ -127,6 +151,10 @@ impl WatchListWidget {
         self.view.header_col_node(col)
     }
 
+    pub fn header_label_node(&self, col: WatchColumn) -> NodeId {
+        self.view.header_label_node(col)
+    }
+
     pub fn polarity_btn_node(&self, polarity: FilterPolarity) -> NodeId {
         self.view.polarity_btn_node(polarity)
     }
@@ -137,6 +165,46 @@ impl WatchListWidget {
 
     pub fn row_cell_node(&self, slot: usize, col: WatchColumn) -> Option<NodeId> {
         self.view.row_cell_node(slot, col)
+    }
+
+    pub fn row_pin_icon_node(&self, slot: usize) -> Option<NodeId> {
+        self.view.row_pin_icon_node(slot)
+    }
+
+    pub fn row_venue_icon_node(&self, slot: usize) -> Option<NodeId> {
+        self.view.row_venue_icon_node(slot)
+    }
+
+    pub fn row_volume_node(&self, slot: usize) -> Option<NodeId> {
+        self.view.row_volume_node(slot)
+    }
+
+    pub fn row_notional_node(&self, slot: usize) -> Option<NodeId> {
+        self.view.row_notional_node(slot)
+    }
+
+    pub const fn hover_veil_node(&self) -> NodeId {
+        self.view.hover_veil_node()
+    }
+
+    pub const fn hover_edge_node(&self) -> NodeId {
+        self.view.hover_edge_node()
+    }
+
+    pub const fn selected_veil_node(&self) -> NodeId {
+        self.view.selected_veil_node()
+    }
+
+    pub const fn selected_accent_node(&self) -> NodeId {
+        self.view.selected_accent_node()
+    }
+
+    pub const fn hover_pin_icon_node(&self) -> NodeId {
+        self.view.hover_pin_icon_node()
+    }
+
+    pub const fn hover_action_cluster_node(&self) -> NodeId {
+        self.view.hover_action_cluster_node()
     }
 
     pub fn table_chart_canvas_node(&self) -> NodeId {
@@ -729,20 +797,14 @@ impl WatchListWidget {
             HoverCardLabels {
                 price: lang.text("common.price"),
                 open: lang.text("widget.watch_list.open"),
-                high_low: format_smolstr!(
-                    "{} / {}",
-                    lang.text("widget.watch_list.high"),
-                    lang.text("widget.watch_list.low")
-                ),
+                high: lang.text("widget.watch_list.high"),
+                low: lang.text("widget.watch_list.low"),
                 amplitude: lang.text("widget.watch_list.amplitude"),
                 range: lang.text("widget.watch_list.range"),
                 volume: lang.text("widget.watch_list.traded_quantity"),
                 notional: lang.text("widget.watch_list.traded_notional"),
-                mark_index: format_smolstr!(
-                    "{} / {}",
-                    lang.text("widget.watch_list.mark_price"),
-                    lang.text("widget.watch_list.index_price")
-                ),
+                mark_price: lang.text("widget.watch_list.mark_price"),
+                index_price: lang.text("widget.watch_list.index_price"),
                 updated: lang.text("widget.watch_list.updated_at"),
                 status: lang.text("widget.watch_list.status"),
             },
@@ -774,12 +836,14 @@ fn build_hover_payload(
         direction,
         price_and_pct,
         open,
-        high_low,
+        high,
+        low,
         amplitude,
         range_ratio,
         volume,
         notional,
-        mark_index,
+        mark_price,
+        index_price,
         updated,
     ) = match (&entry.last_ticker, &entry.metrics) {
         (Some(ticker), Some(m)) => {
@@ -788,12 +852,14 @@ fn build_hover_payload(
                 m.direction,
                 format_smolstr!("{} ({})", m.price.text, m.change_percent),
                 details.open_text,
-                details.high_low_text,
+                details.high_text,
+                details.low_text,
                 details.amplitude_text,
                 m.range_ratio,
-                m.volume.text.clone(),
-                m.notional.text.clone(),
-                details.mark_index_text,
+                format_value_with_unit(&m.volume, &entry.quantity_unit_label),
+                format_value_with_unit(&m.notional, &entry.quote_code),
+                details.mark_price_text,
+                details.index_price_text,
                 format_updated_time(ticker.timestamp, tz),
             )
         }
@@ -803,7 +869,9 @@ fn build_hover_payload(
             SmolStr::new_static("--"),
             SmolStr::new_static("--"),
             SmolStr::new_static("--"),
+            SmolStr::new_static("--"),
             None,
+            SmolStr::new_static("--"),
             SmolStr::new_static("--"),
             SmolStr::new_static("--"),
             SmolStr::new_static("--"),
@@ -818,12 +886,14 @@ fn build_hover_payload(
         direction,
         price_and_pct,
         open,
-        high_low,
+        high,
+        low,
         amplitude,
         range_ratio,
         volume,
         notional,
-        mark_index,
+        mark_price,
+        index_price,
         updated,
         status_text,
         status_is_error,
@@ -1101,6 +1171,16 @@ impl Widget for WatchListWidget {
                         self.engine.toggle_sort_column(col, now_s);
                         ctx.mark_config_dirty();
                         need_full_sync = true;
+                    }
+                    ViewAction::HeaderHover(col, hovered) => {
+                        let theme = ctx.ui.theme.clone();
+                        self.view.set_header_hovered(
+                            ctx.ui.window,
+                            &theme,
+                            col,
+                            hovered,
+                            self.engine.active_list().sort,
+                        );
                     }
                     ViewAction::TablePointerMove(pos) => {
                         self.pointer_pos = Some(pos);

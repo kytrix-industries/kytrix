@@ -28,7 +28,7 @@ use ui::{
         LogicalEdges, LogicalPoint, LogicalRect, LogicalSize, px, scale_logical_length,
         snap_hairline_px,
     },
-    style::{Cursor, LayoutStyle, VisualStyle},
+    style::{Cursor, LayoutStyle, NodeStateStyle, StateStyleTarget, VisualStyle},
     text::shaper::{TextAlign, TextContent, TextOverflow, TextSpan, TextStyle, TextWrap},
     theme::{ControlSize, SurfaceRole, TextRole, Theme, blend_over},
     tree::{FocusPolicy, NodeId},
@@ -67,6 +67,10 @@ const FIXED_CHROME_PX: f32 = TAB_BAR_HEIGHT_PX
 const ROW_PAD_LEFT_PX: f32 = 16.0;
 const ROW_PAD_RIGHT_PX: f32 = 8.0;
 const COL_GAP_PX: f32 = 6.0;
+const PIN_ICON_SIZE_PX: f32 = 9.0;
+const INSTRUMENT_COL_GAP_PX: f32 = 4.0;
+const INSTRUMENT_PIN_GUTTER_PX: f32 = PIN_ICON_SIZE_PX + INSTRUMENT_COL_GAP_PX;
+const HEADER_PILL_HEIGHT_PX: f32 = 20.0;
 const SPARKLINE_COL_W_PX: f32 = 60.0;
 const SPARKLINE_W_PX: f32 = 56.0;
 const SPARKLINE_H_PX: f32 = 18.0;
@@ -195,6 +199,7 @@ pub enum ViewAction {
     OpenVenueMenu,
     SetVenueFilter(Option<VenueId>),
     ToggleSort(WatchListSortColumn),
+    HeaderHover(WatchColumn, bool),
     TablePointerMove(LogicalPoint),
     TablePointerLeave,
     ClickSlot(usize),
@@ -250,6 +255,8 @@ struct HeaderColDom {
     sort_icon: NodeId,
     last_text: SmolStr,
     last_sort: Option<SortDirection>,
+    hovered: bool,
+    last_hovered: bool,
 }
 
 struct RowSlotDom {
@@ -259,8 +266,6 @@ struct RowSlotDom {
     pin_icon: NodeId,
     venue_icon: NodeId,
     symbol_node: NodeId,
-    kind_badge_box: NodeId,
-    kind_badge_text: NodeId,
     health_dot: NodeId,
     price_node: NodeId,
     change_node: NodeId,
@@ -277,7 +282,6 @@ struct RowSlotDom {
     last_loaded: bool,
     last_icon: Option<IconName>,
     last_symbol: SmolStr,
-    last_kind_badge: &'static str,
     last_health_kind: u8,
     last_price: SmolStr,
     last_price_dim: Option<usize>,
@@ -287,14 +291,11 @@ struct RowSlotDom {
     last_pct: SmolStr,
     last_range_na: bool,
     last_volume: SmolStr,
-    last_volume_dim: Option<usize>,
     last_notional: SmolStr,
-    last_notional_dim: Option<usize>,
     last_unloaded_text: SmolStr,
     last_flash_up: Option<bool>,
     flash_active: bool,
-    last_y: f32,
-    last_h: f32,
+    last_local_y: f32,
 }
 
 struct HoverActionDom {
@@ -309,7 +310,6 @@ struct HoverActionDom {
     retry_visible: bool,
     last_pinned: bool,
     last_y: f32,
-    last_x: f32,
     last_symbol: SmolStr,
 }
 
@@ -341,7 +341,6 @@ pub struct WatchListView {
     rename_text_node: Option<NodeId>,
     rename_active: bool,
     filter_bar: NodeId,
-    search_box: NodeId,
     search_text_node: NodeId,
     clear_search_btn: NodeId,
     clear_search_visible: bool,
@@ -358,9 +357,12 @@ pub struct WatchListView {
     selected_veil: NodeId,
     selected_accent: NodeId,
     selected_visible: bool,
+    last_selected_local_y: f32,
     hover_veil: NodeId,
     hover_edge: NodeId,
     hover_visible: bool,
+    last_hover_local_y: f32,
+    last_hover_edge_y: f32,
     drag_indicator: NodeId,
     drag_indicator_visible: bool,
     table_chart_canvas: NodeId,
@@ -401,6 +403,8 @@ pub struct WatchListView {
     last_slot_rect: LogicalRect,
     last_eff_row_h: f32,
     last_logical_row_h: f32,
+    last_overlay_row_h: f32,
+    last_overlay_hairline: f32,
     active_popup: Option<ActivePopupDom>,
     actions: Rc<RefCell<Vec<ViewAction>>>,
     pressed_slot: Rc<RefCell<Option<usize>>>,
@@ -625,7 +629,7 @@ impl WatchListView {
             LayoutStyle::default()
                 .row()
                 .absolute()
-                .inset_xy(px(0.0), px(2.0))
+                .inset_right_top(px(2.0), px(2.0))
                 .size(px(18.0), px(18.0))
                 .align_center()
                 .justify_center()
@@ -794,29 +798,42 @@ impl WatchListView {
         ui.window.set_pointer_transparent(backdrop_layer, true);
         ui.set_a11y_hidden(backdrop_layer, true);
 
-        let selected_veil = mount_motion_rect_node(
+        let eff_row_h = effective_row_height(ui.window, &theme);
+        let hairline = snap_hairline_px(1.0, ui.window.scale().value().max(1.0));
+
+        let selected_veil = mount_row_overlay_node(
             ui,
             backdrop_layer,
+            None,
+            eff_row_h,
             VisualStyle::default().with_background(p.accent_soft),
         );
-        let selected_accent = mount_motion_rect_node(
+        let selected_accent = mount_row_overlay_node(
             ui,
             backdrop_layer,
+            Some(SELECTED_ACCENT_W_PX),
+            eff_row_h,
             VisualStyle::default().with_background(p.accent),
         );
-        let hover_veil = mount_motion_rect_node(
+        let hover_veil = mount_row_overlay_node(
             ui,
             backdrop_layer,
+            None,
+            eff_row_h,
             VisualStyle::default().with_background(Color::srgb(1.0, 1.0, 1.0, HOVER_ROW_OPACITY)),
         );
-        let hover_edge = mount_motion_rect_node(
+        let hover_edge = mount_row_overlay_node(
             ui,
             backdrop_layer,
+            None,
+            hairline,
             VisualStyle::default().with_background(p.accent.with_opacity(HOVER_EDGE_OPACITY)),
         );
-        let drag_indicator = mount_motion_rect_node(
+        let drag_indicator = mount_row_overlay_node(
             ui,
             backdrop_layer,
+            None,
+            2.0,
             VisualStyle::default().with_background(p.accent),
         );
         ui.set_z_index(drag_indicator, OVERLAY_Z_INDEX + 2);
@@ -857,7 +874,6 @@ impl WatchListView {
         ui.window.set_pointer_transparent(empty_notice, true);
         ui.set_a11y_hidden(empty_notice, true);
 
-        let eff_row_h = effective_row_height(ui.window, &theme);
         let hover_drag = mount_hover_drag_handle(
             ui,
             table_slot,
@@ -1003,7 +1019,6 @@ impl WatchListView {
             rename_text_node: None,
             rename_active: false,
             filter_bar,
-            search_box,
             search_text_node,
             clear_search_btn,
             clear_search_visible: false,
@@ -1020,9 +1035,12 @@ impl WatchListView {
             selected_veil,
             selected_accent,
             selected_visible: false,
+            last_selected_local_y: -1.0,
             hover_veil,
             hover_edge,
             hover_visible: false,
+            last_hover_local_y: -1.0,
+            last_hover_edge_y: -1.0,
             drag_indicator,
             drag_indicator_visible: false,
             table_chart_canvas,
@@ -1063,6 +1081,8 @@ impl WatchListView {
             last_slot_rect: LogicalRect::ZERO,
             last_eff_row_h: eff_row_h,
             last_logical_row_h: logical_row_height(&theme),
+            last_overlay_row_h: eff_row_h,
+            last_overlay_hairline: hairline,
             active_popup: None,
             actions,
             pressed_slot,
@@ -1137,6 +1157,10 @@ impl WatchListView {
         self.header_cols[col.index()].root
     }
 
+    pub fn header_label_node(&self, col: WatchColumn) -> NodeId {
+        self.header_cols[col.index()].label
+    }
+
     pub fn polarity_btn_node(&self, polarity: FilterPolarity) -> NodeId {
         self.polarity_btns
             .iter()
@@ -1151,6 +1175,46 @@ impl WatchListView {
 
     pub fn row_cell_node(&self, slot: usize, col: WatchColumn) -> Option<NodeId> {
         self.rows.get(slot).map(|r| r.cells[col.index()])
+    }
+
+    pub fn row_pin_icon_node(&self, slot: usize) -> Option<NodeId> {
+        self.rows.get(slot).map(|r| r.pin_icon)
+    }
+
+    pub fn row_venue_icon_node(&self, slot: usize) -> Option<NodeId> {
+        self.rows.get(slot).map(|r| r.venue_icon)
+    }
+
+    pub fn row_volume_node(&self, slot: usize) -> Option<NodeId> {
+        self.rows.get(slot).map(|r| r.volume_node)
+    }
+
+    pub fn row_notional_node(&self, slot: usize) -> Option<NodeId> {
+        self.rows.get(slot).map(|r| r.notional_node)
+    }
+
+    pub const fn hover_veil_node(&self) -> NodeId {
+        self.hover_veil
+    }
+
+    pub const fn hover_edge_node(&self) -> NodeId {
+        self.hover_edge
+    }
+
+    pub const fn selected_veil_node(&self) -> NodeId {
+        self.selected_veil
+    }
+
+    pub const fn selected_accent_node(&self) -> NodeId {
+        self.selected_accent
+    }
+
+    pub const fn hover_pin_icon_node(&self) -> NodeId {
+        self.hover_actions.pin_icon
+    }
+
+    pub const fn hover_action_cluster_node(&self) -> NodeId {
+        self.hover_actions.cluster
     }
 
     pub const fn table_chart_canvas(&self) -> NodeId {
@@ -1389,11 +1453,6 @@ impl WatchListView {
         force: bool,
     ) {
         let has_query = !engine.search_query().is_empty();
-        let search_rect = window.node_screen_rect(self.search_box);
-        if search_rect.size.width.value() > 24.0 {
-            let x = (search_rect.size.width.value() - 20.0).max(0.0);
-            window.set_motion_scalar(self.clear_search_btn, PropertyKind::TranslateX, x);
-        }
         if force || self.clear_search_visible != has_query {
             self.clear_search_visible = has_query;
             let _ = window.set_visual_style(
@@ -1530,45 +1589,83 @@ impl WatchListView {
             let active_dir = sort
                 .filter(|s| hcol.col.sort_column() == Some(s.column))
                 .map(|s| s.direction);
+            let hovered = hcol.col.sort_column().is_some() && hcol.hovered;
             let text_changed = force || &hcol.last_text != text;
             let sort_changed = force || hcol.last_sort != active_dir;
-            if text_changed || sort_changed {
+            let hover_changed = force || hcol.last_hovered != hovered;
+            if text_changed || sort_changed || hover_changed {
                 hcol.last_text = text.clone();
                 hcol.last_sort = active_dir;
-                let col_fg = if active_dir.is_some() {
+                hcol.last_hovered = hovered;
+                let col_fg = if active_dir.is_some() || hovered {
                     theme.palette.text_primary
                 } else {
                     theme.palette.text_muted
                 };
-                let align = if hcol.col.is_right_aligned() {
-                    TextAlign::End
-                } else if matches!(hcol.col, WatchColumn::Sparkline | WatchColumn::RangeBar) {
-                    TextAlign::Center
-                } else {
-                    TextAlign::Start
-                };
+                let align = header_text_align(hcol.col);
                 window.set_text_content_paint_only(
                     hcol.label,
                     TextContent::styled(text.clone(), micro_text_style(theme, col_fg, align)),
                 );
-                window.set_a11y(hcol.root, accesskit::Role::ColumnHeader, text.clone(), None);
-                if let Some(dir) = active_dir {
-                    let icon_name = match dir {
-                        SortDirection::Asc => IconName::SortAsc,
-                        SortDirection::Desc => IconName::SortDesc,
-                    };
-                    Icon::new(icon_name)
-                        .size(px(10.0))
-                        .color(theme.palette.accent)
-                        .update_node(window, hcol.sort_icon, theme.palette.accent);
-                    let _ = window
-                        .set_visual_style(hcol.sort_icon, VisualStyle::default().with_opacity(1.0));
-                } else {
-                    let _ = window
-                        .set_visual_style(hcol.sort_icon, VisualStyle::default().with_opacity(0.0));
+                if text_changed {
+                    window.set_a11y(hcol.root, accesskit::Role::ColumnHeader, text.clone(), None);
+                }
+                if sort_changed {
+                    if let Some(dir) = active_dir {
+                        let icon_name = match dir {
+                            SortDirection::Asc => IconName::SortAsc,
+                            SortDirection::Desc => IconName::SortDesc,
+                        };
+                        Icon::new(icon_name)
+                            .size(px(10.0))
+                            .color(theme.palette.accent)
+                            .update_node(window, hcol.sort_icon, theme.palette.accent);
+                        let _ = window.set_visual_style(
+                            hcol.sort_icon,
+                            VisualStyle::default().with_opacity(1.0),
+                        );
+                    } else {
+                        let _ = window.set_visual_style(
+                            hcol.sort_icon,
+                            VisualStyle::default().with_opacity(0.0),
+                        );
+                    }
                 }
             }
         }
+    }
+
+    pub fn set_header_hovered(
+        &mut self,
+        window: &mut Window,
+        theme: &Theme,
+        col: WatchColumn,
+        hovered: bool,
+        sort: Option<WatchListSort>,
+    ) {
+        if col.sort_column().is_none() {
+            return;
+        }
+        let hcol = &mut self.header_cols[col.index()];
+        hcol.hovered = hovered;
+        if hcol.last_hovered == hovered {
+            return;
+        }
+        hcol.last_hovered = hovered;
+        let is_active = sort.is_some_and(|s| col.sort_column() == Some(s.column));
+        let col_fg = if is_active || hovered {
+            theme.palette.text_primary
+        } else {
+            theme.palette.text_muted
+        };
+        let align = header_text_align(col);
+        window.set_text_content_paint_only(
+            hcol.label,
+            TextContent::styled(
+                hcol.last_text.clone(),
+                micro_text_style(theme, col_fg, align),
+            ),
+        );
     }
 
     pub fn compute_row_capacity(&self, window: &Window, theme: &Theme) -> usize {
@@ -1653,8 +1750,13 @@ impl WatchListView {
         if rect.size.width.value() <= 1.0 || rect.size.height.value() <= 1.0 {
             return None;
         }
+        let rel_x = pt.x.value() - rect.origin.x.value();
         let rel_y = pt.y.value() - rect.origin.y.value();
-        if rel_y < 0.0 || rel_y >= rect.size.height.value() {
+        if rel_x < 0.0
+            || rel_x >= rect.size.width.value()
+            || rel_y < 0.0
+            || rel_y >= rect.size.height.value()
+        {
             return None;
         }
         let eff_h = effective_row_height(window, theme).max(1.0);
@@ -1706,12 +1808,14 @@ impl WatchListView {
         let theme = ui.theme.clone();
         let logical_h = logical_row_height(&theme);
         let eff_row_h = effective_row_height(ui.window, &theme);
+        let hairline = snap_hairline_px(1.0, ui.window.scale().value().max(1.0));
         let slot_rect = ui.window.node_screen_rect(self.table_slot);
         let has_rect = slot_rect.size.width.value() > 1.0 && slot_rect.size.height.value() > 1.0;
 
         self.last_slot_rect = slot_rect;
         self.last_eff_row_h = eff_row_h;
         self.last_logical_row_h = logical_h;
+        self.sync_overlay_heights(ui.window, eff_row_h, hairline);
 
         let target_slots = cap.max(1);
         while self.rows.len() < target_slots {
@@ -1722,6 +1826,7 @@ impl WatchListView {
                 self.rows_layer,
                 slot_idx,
                 logical_h,
+                eff_row_h,
                 self.width_tier,
             );
             self.rows.push(dom);
@@ -1843,44 +1948,69 @@ impl WatchListView {
         if let Some(sel_idx) = selected_slot
             && has_rect
         {
-            let (row_y, row_h) = row_vertical_span(
+            let (row_y, _row_h) = row_vertical_span(
                 ui.window,
                 self.rows.get(sel_idx).map(|r| r.row_node),
                 slot_rect,
                 eff_row_h,
                 sel_idx,
             );
-            set_motion_rect(
-                ui.window,
-                self.selected_veil,
-                slot_rect.origin.x.value(),
-                row_y,
-                slot_rect.size.width.value(),
-                row_h,
-            );
-            ui.window
-                .set_motion_scalar(self.selected_veil, PropertyKind::Opacity, 1.0);
-            set_motion_rect(
-                ui.window,
-                self.selected_accent,
-                slot_rect.origin.x.value(),
-                row_y,
-                SELECTED_ACCENT_W_PX,
-                row_h,
-            );
-            ui.window
-                .set_motion_scalar(self.selected_accent, PropertyKind::Opacity, 1.0);
-            self.selected_visible = true;
+            let local_y = row_y - slot_rect.origin.y.value();
+            if !self.selected_visible || (self.last_selected_local_y - local_y).abs() > 0.25 {
+                self.last_selected_local_y = local_y;
+                ui.window
+                    .set_motion_scalar(self.selected_veil, PropertyKind::TranslateY, local_y);
+                ui.window.set_motion_scalar(
+                    self.selected_accent,
+                    PropertyKind::TranslateY,
+                    local_y,
+                );
+            }
+            if !self.selected_visible {
+                ui.window
+                    .set_motion_scalar(self.selected_veil, PropertyKind::Opacity, 1.0);
+                ui.window
+                    .set_motion_scalar(self.selected_accent, PropertyKind::Opacity, 1.0);
+                self.selected_visible = true;
+            }
         } else if self.selected_visible {
             self.selected_visible = false;
             ui.window
                 .set_motion_scalar(self.selected_veil, PropertyKind::Opacity, 0.0);
             ui.window
-                .set_motion_scalar(self.selected_veil, PropertyKind::RectW, 0.0);
-            ui.window
                 .set_motion_scalar(self.selected_accent, PropertyKind::Opacity, 0.0);
-            ui.window
-                .set_motion_scalar(self.selected_accent, PropertyKind::RectW, 0.0);
+        }
+    }
+
+    fn sync_overlay_heights(&mut self, window: &mut Window, eff_row_h: f32, hairline: f32) {
+        let row_h_changed = (self.last_overlay_row_h - eff_row_h).abs() > 0.01;
+        let hairline_changed = (self.last_overlay_hairline - hairline).abs() > 0.01;
+        if !row_h_changed && !hairline_changed {
+            return;
+        }
+        if row_h_changed {
+            self.last_overlay_row_h = eff_row_h;
+            let _ =
+                window.set_layout_style(self.selected_veil, row_overlay_layout(None, eff_row_h));
+            let _ = window.set_layout_style(
+                self.selected_accent,
+                row_overlay_layout(Some(SELECTED_ACCENT_W_PX), eff_row_h),
+            );
+            let _ = window.set_layout_style(self.hover_veil, row_overlay_layout(None, eff_row_h));
+            for slot in &self.rows {
+                let _ =
+                    window.set_layout_style(slot.flash_bar, row_overlay_layout(None, eff_row_h));
+            }
+            let _ = window
+                .set_layout_style(self.hover_drag.handle, hover_drag_handle_layout(eff_row_h));
+            let _ = window.set_layout_style(
+                self.hover_actions.cluster,
+                hover_action_cluster_layout(eff_row_h),
+            );
+        }
+        if hairline_changed {
+            self.last_overlay_hairline = hairline;
+            let _ = window.set_layout_style(self.hover_edge, row_overlay_layout(None, hairline));
         }
     }
 
@@ -1908,6 +2038,7 @@ impl WatchListView {
         }
         let eff_h = effective_row_height(window, theme);
         let hairline = snap_hairline_px(1.0, window.scale().value().max(1.0));
+        self.sync_overlay_heights(window, eff_h, hairline);
         let (row_y, row_h) = row_vertical_span(
             window,
             self.rows.get(t.visible_slot).map(|r| r.row_node),
@@ -1916,26 +2047,21 @@ impl WatchListView {
             t.visible_slot,
         );
         let local_y = row_y - slot_rect.origin.y.value();
+        let edge_y = local_y + row_h - hairline;
 
-        set_motion_rect(
-            window,
-            self.hover_veil,
-            slot_rect.origin.x.value(),
-            row_y,
-            slot_rect.size.width.value(),
-            row_h,
-        );
-        window.set_motion_scalar(self.hover_veil, PropertyKind::Opacity, 1.0);
-        set_motion_rect(
-            window,
-            self.hover_edge,
-            slot_rect.origin.x.value(),
-            row_y + row_h - hairline,
-            slot_rect.size.width.value(),
-            hairline,
-        );
-        window.set_motion_scalar(self.hover_edge, PropertyKind::Opacity, 1.0);
-        self.hover_visible = true;
+        if !self.hover_visible || (self.last_hover_local_y - local_y).abs() > 0.25 {
+            self.last_hover_local_y = local_y;
+            window.set_motion_scalar(self.hover_veil, PropertyKind::TranslateY, local_y);
+        }
+        if !self.hover_visible || (self.last_hover_edge_y - edge_y).abs() > 0.25 {
+            self.last_hover_edge_y = edge_y;
+            window.set_motion_scalar(self.hover_edge, PropertyKind::TranslateY, edge_y);
+        }
+        if !self.hover_visible {
+            window.set_motion_scalar(self.hover_veil, PropertyKind::Opacity, 1.0);
+            window.set_motion_scalar(self.hover_edge, PropertyKind::Opacity, 1.0);
+            self.hover_visible = true;
+        }
 
         let show_drag = engine.can_drag_reorder();
         if show_drag {
@@ -1963,18 +2089,8 @@ impl WatchListView {
             window.set_a11y_hidden(self.hover_drag.handle, true);
         }
 
-        let cluster_x = (slot_rect.size.width.value() - HOVER_CLUSTER_W_PX - 4.0).max(0.0);
-        if !self.hover_actions.visible
-            || (self.hover_actions.last_y - local_y).abs() > 0.25
-            || (self.hover_actions.last_x - cluster_x).abs() > 0.25
-        {
+        if !self.hover_actions.visible || (self.hover_actions.last_y - local_y).abs() > 0.25 {
             self.hover_actions.last_y = local_y;
-            self.hover_actions.last_x = cluster_x;
-            window.set_motion_scalar(
-                self.hover_actions.cluster,
-                PropertyKind::TranslateX,
-                cluster_x,
-            );
             window.set_motion_scalar(
                 self.hover_actions.cluster,
                 PropertyKind::TranslateY,
@@ -1989,12 +2105,12 @@ impl WatchListView {
         if !self.hover_actions.visible || self.hover_actions.last_pinned != is_pinned || sym_changed
         {
             self.hover_actions.last_pinned = is_pinned;
-            let pin_color = if is_pinned {
-                theme.palette.accent
+            let (pin_icon_name, pin_color) = if is_pinned {
+                (IconName::PinSlash, theme.palette.accent)
             } else {
-                theme.palette.text_secondary
+                (IconName::Pin, theme.palette.text_secondary)
             };
-            Icon::new(IconName::Pin)
+            Icon::new(pin_icon_name)
                 .size(px(11.0))
                 .color(pin_color)
                 .update_node(window, self.hover_actions.pin_icon, pin_color);
@@ -2067,9 +2183,7 @@ impl WatchListView {
         if self.hover_visible {
             self.hover_visible = false;
             window.set_motion_scalar(self.hover_veil, PropertyKind::Opacity, 0.0);
-            window.set_motion_scalar(self.hover_veil, PropertyKind::RectW, 0.0);
             window.set_motion_scalar(self.hover_edge, PropertyKind::Opacity, 0.0);
-            window.set_motion_scalar(self.hover_edge, PropertyKind::RectW, 0.0);
         }
         if self.hover_drag.visible {
             self.hover_drag.visible = false;
@@ -2106,7 +2220,6 @@ impl WatchListView {
             if self.drag_indicator_visible {
                 self.drag_indicator_visible = false;
                 window.set_motion_scalar(self.drag_indicator, PropertyKind::Opacity, 0.0);
-                window.set_motion_scalar(self.drag_indicator, PropertyKind::RectW, 0.0);
             }
             return;
         };
@@ -2115,15 +2228,8 @@ impl WatchListView {
             return;
         }
         let eff_h = effective_row_height(window, theme);
-        let y = slot_rect.origin.y.value() + (slot_idx as f32) * eff_h;
-        set_motion_rect(
-            window,
-            self.drag_indicator,
-            slot_rect.origin.x.value(),
-            y,
-            slot_rect.size.width.value(),
-            2.0,
-        );
+        let local_y = (slot_idx as f32) * eff_h;
+        window.set_motion_scalar(self.drag_indicator, PropertyKind::TranslateY, local_y);
         window.set_motion_scalar(self.drag_indicator, PropertyKind::Opacity, 1.0);
         self.drag_indicator_visible = true;
     }
@@ -2313,7 +2419,11 @@ impl WatchListView {
 
         let mut items: Vec<(IconName, SmolStr, bool, ViewAction)> = Vec::new();
         items.push((
-            IconName::Pin,
+            if is_pinned {
+                IconName::PinSlash
+            } else {
+                IconName::Pin
+            },
             lang.text(if is_pinned {
                 "widget.watch_list.unpin"
             } else {
@@ -2644,6 +2754,22 @@ impl WatchListView {
             .size(px(11.0))
             .color(p.text_secondary)
             .update_node(ui.window, self.hover_actions.remove_icon, p.text_secondary);
+        let (pin_icon_name, pin_color) = if self.hover_actions.last_pinned {
+            (IconName::PinSlash, p.accent)
+        } else {
+            (IconName::Pin, p.text_secondary)
+        };
+        Icon::new(pin_icon_name)
+            .size(px(11.0))
+            .color(pin_color)
+            .update_node(ui.window, self.hover_actions.pin_icon, pin_color);
+
+        let hdr_state = header_hover_state_style(&theme);
+        for hcol in &self.header_cols {
+            if hcol.col.sort_column().is_some() {
+                ui.window.set_state_style(hcol.root, hdr_state.clone());
+            }
+        }
 
         let pill_vis = hover_action_pill_visual(&theme);
         let _ = ui.window.set_visual_style(
@@ -2664,16 +2790,17 @@ impl WatchListView {
             .set_visual_style(self.hover_actions.remove_btn, pill_vis);
 
         let row_h = logical_row_height(&theme);
+        let eff_row_h = effective_row_height(ui.window, &theme);
+        let hairline = snap_hairline_px(1.0, ui.window.scale().value().max(1.0));
+        self.sync_overlay_heights(ui.window, eff_row_h, hairline);
         for slot in &mut self.rows {
             let _ = ui
                 .window
                 .set_layout_style(slot.row_node, row_bar_layout(row_h));
-            let _ = ui.window.set_visual_style(
-                slot.kind_badge_box,
-                VisualStyle::default()
-                    .with_background(p.control_subtle)
-                    .with_radius(theme.radius.micro),
-            );
+            Icon::new(IconName::Pin)
+                .size(px(PIN_ICON_SIZE_PX))
+                .color(p.accent)
+                .update_node(ui.window, slot.pin_icon, p.accent);
             slot.last_flash_up = None;
             slot.last_price_dir = None;
             slot.last_health_kind = u8::MAX;
@@ -2918,6 +3045,34 @@ fn mount_divider(ui: &mut UiContext<'_>, parent: NodeId, color: Color) -> NodeId
     div
 }
 
+fn row_overlay_layout(width_px: Option<f32>, height_px: f32) -> LayoutStyle {
+    let base = LayoutStyle::default()
+        .absolute()
+        .inset_xy(px(0.0), px(0.0))
+        .height(px(height_px));
+    match width_px {
+        Some(w) => base.width(px(w)),
+        None => base.width_percent(1.0),
+    }
+}
+
+fn mount_row_overlay_node(
+    ui: &mut UiContext<'_>,
+    parent: NodeId,
+    width_px: Option<f32>,
+    height_px: f32,
+    visual: VisualStyle,
+) -> NodeId {
+    let node = ui.mount_box(parent, row_overlay_layout(width_px, height_px), visual);
+    ui.window.set_pointer_transparent(node, true);
+    ui.set_a11y_hidden(node, true);
+    ui.window
+        .set_motion_scalar(node, PropertyKind::Opacity, 0.0);
+    ui.window
+        .set_motion_scalar(node, PropertyKind::TranslateY, 0.0);
+    node
+}
+
 fn mount_motion_rect_node(ui: &mut UiContext<'_>, parent: NodeId, visual: VisualStyle) -> NodeId {
     let node = ui.mount_box(
         parent,
@@ -3127,7 +3282,7 @@ fn col_track_base(col: WatchColumn) -> LayoutStyle {
             .flex_grow(2.5)
             .flex_basis(px(0.0))
             .min_width(px(0.0))
-            .gap(px(4.0), px(0.0)),
+            .gap(px(INSTRUMENT_COL_GAP_PX), px(0.0)),
         WatchColumn::Sparkline => base
             .width(px(SPARKLINE_COL_W_PX))
             .flex_shrink(0.0)
@@ -3160,8 +3315,32 @@ fn col_track_base(col: WatchColumn) -> LayoutStyle {
     }
 }
 
+fn header_text_align(col: WatchColumn) -> TextAlign {
+    if col.is_right_aligned() {
+        TextAlign::End
+    } else if matches!(col, WatchColumn::Sparkline | WatchColumn::RangeBar) {
+        TextAlign::Center
+    } else {
+        TextAlign::Start
+    }
+}
+
+fn header_hover_state_style(theme: &Theme) -> NodeStateStyle {
+    let p = theme.palette;
+    let m = theme.motion;
+    NodeStateStyle::default()
+        .with_rest(StateStyleTarget::default().with_fill(Color::TRANSPARENT))
+        .with_hover(StateStyleTarget::default().with_fill(p.hover_veil))
+        .with_pressed(StateStyleTarget::default().with_fill(p.active_veil))
+        .with_focus_ring(theme.focus_ring())
+        .with_durations(m.hover_duration_s, m.press_duration_s)
+}
+
 fn header_col_layout(col: WatchColumn, tier: WidthTier) -> LayoutStyle {
-    let base = col_track_base(col).gap(px(2.0), px(0.0));
+    let mut base = col_track_base(col).gap(px(2.0), px(0.0));
+    if col.sort_column().is_some() {
+        base = base.height(px(HEADER_PILL_HEIGHT_PX));
+    }
     if tier.shows_column(col) {
         base
     } else {
@@ -3186,26 +3365,45 @@ fn mount_header_col(
     actions: Rc<RefCell<Vec<ViewAction>>>,
 ) -> HeaderColDom {
     let theme = ui.theme.clone();
-    let root = ui.mount_box(parent, header_col_layout(col, tier), VisualStyle::default());
+    let sort_col = col.sort_column();
+    let root_visual = if sort_col.is_some() {
+        VisualStyle::default().with_radius(theme.radius.micro)
+    } else {
+        VisualStyle::default()
+    };
+    let root = ui.mount_box(parent, header_col_layout(col, tier), root_visual);
     ui.set_a11y(root, accesskit::Role::ColumnHeader, "", None);
     ui.set_a11y_hidden(root, !tier.shows_column(col));
 
-    let sort_col = col.sort_column();
     if let Some(sc) = sort_col {
         ui.set_focusable(root, FocusPolicy::TabStop);
         ui.set_cursor(root, Cursor::Pointer);
+        ui.window
+            .set_state_style(root, header_hover_state_style(&theme));
+        let q_click = Rc::clone(&actions);
         wire_click_handler(ui, root, false, move || {
-            actions.borrow_mut().push(ViewAction::ToggleSort(sc));
+            q_click.borrow_mut().push(ViewAction::ToggleSort(sc));
         });
+        let q_hover = actions;
+        ui.window
+            .on_event(root, EventPhase::Target, move |ev, _| match ev.event {
+                RoutedEvent::PointerEnter { .. } => {
+                    q_hover
+                        .borrow_mut()
+                        .push(ViewAction::HeaderHover(col, true));
+                    Propagation::Continue
+                }
+                RoutedEvent::PointerLeave => {
+                    q_hover
+                        .borrow_mut()
+                        .push(ViewAction::HeaderHover(col, false));
+                    Propagation::Continue
+                }
+                _ => Propagation::Continue,
+            });
     }
 
-    let align = if col.is_right_aligned() {
-        TextAlign::End
-    } else if matches!(col, WatchColumn::Sparkline | WatchColumn::RangeBar) {
-        TextAlign::Center
-    } else {
-        TextAlign::Start
-    };
+    let align = header_text_align(col);
 
     let (label, sort_icon) = if col.is_right_aligned() {
         let icon = Icon::new(IconName::SortDesc)
@@ -3230,14 +3428,23 @@ fn mount_header_col(
         ui.window.set_pointer_transparent(lbl, true);
         (lbl, icon)
     } else {
+        let mut lbl_layout = LayoutStyle::default()
+            .min_width(px(0.0))
+            .flex_shrink(1.0)
+            .overflow_hidden();
+        if col == WatchColumn::Instrument {
+            lbl_layout = lbl_layout.margin(LogicalEdges {
+                left: px(INSTRUMENT_PIN_GUTTER_PX),
+                right: px(0.0),
+                top: px(0.0),
+                bottom: px(0.0),
+            });
+        }
         let lbl = ui.mount_text_styled(
             root,
             SmolStr::new_static(""),
             micro_text_style(&theme, theme.palette.text_muted, align),
-            LayoutStyle::default()
-                .min_width(px(0.0))
-                .flex_shrink(1.0)
-                .overflow_hidden(),
+            lbl_layout,
         );
         ui.window.set_pointer_transparent(lbl, true);
 
@@ -3260,6 +3467,8 @@ fn mount_header_col(
         sort_icon,
         last_text: SmolStr::new_static(""),
         last_sort: None,
+        hovered: false,
+        last_hovered: false,
     }
 }
 
@@ -3416,6 +3625,29 @@ fn retry_all_visual(theme: &Theme, visible: bool) -> VisualStyle {
         .with_opacity(if visible { 1.0 } else { 0.0 })
 }
 
+fn hover_drag_handle_layout(row_h: f32) -> LayoutStyle {
+    LayoutStyle::default()
+        .row()
+        .absolute()
+        .inset_xy(px(0.0), px(0.0))
+        .size(px(DRAG_HANDLE_W_PX), px(row_h))
+        .align_center()
+        .justify_center()
+        .overflow_hidden()
+}
+
+fn hover_action_cluster_layout(row_h: f32) -> LayoutStyle {
+    LayoutStyle::default()
+        .row()
+        .absolute()
+        .inset_right_top(px(4.0), px(0.0))
+        .size(px(HOVER_CLUSTER_W_PX), px(row_h))
+        .align_center()
+        .justify_end()
+        .gap(px(3.0), px(0.0))
+        .overflow_hidden()
+}
+
 fn mount_hover_drag_handle(
     ui: &mut UiContext<'_>,
     table_slot: NodeId,
@@ -3426,14 +3658,7 @@ fn mount_hover_drag_handle(
 ) -> HoverDragDom {
     let handle = ui.mount_box(
         table_slot,
-        LayoutStyle::default()
-            .row()
-            .absolute()
-            .inset_xy(px(0.0), px(0.0))
-            .size(px(DRAG_HANDLE_W_PX), px(row_h))
-            .align_center()
-            .justify_center()
-            .overflow_hidden(),
+        hover_drag_handle_layout(row_h),
         VisualStyle::default().with_opacity(0.0),
     );
     ui.set_z_index(handle, OVERLAY_Z_INDEX);
@@ -3486,15 +3711,7 @@ fn mount_hover_action_cluster(
     let theme = ui.theme.clone();
     let cluster = ui.mount_box(
         table_slot,
-        LayoutStyle::default()
-            .row()
-            .absolute()
-            .inset_xy(px(0.0), px(0.0))
-            .size(px(HOVER_CLUSTER_W_PX), px(row_h))
-            .align_center()
-            .justify_end()
-            .gap(px(3.0), px(0.0))
-            .overflow_hidden(),
+        hover_action_cluster_layout(row_h),
         VisualStyle::default().with_opacity(0.0),
     );
     ui.set_z_index(cluster, OVERLAY_Z_INDEX);
@@ -3540,7 +3757,6 @@ fn mount_hover_action_cluster(
         retry_visible: false,
         last_pinned: false,
         last_y: -1.0,
-        last_x: -1.0,
         last_symbol: SmolStr::new_static(""),
     }
 }
@@ -3600,14 +3816,17 @@ fn mount_row_slot(
     rows_layer: NodeId,
     slot_idx: usize,
     row_h: f32,
+    eff_row_h: f32,
     tier: WidthTier,
 ) -> RowSlotDom {
     let theme = ui.theme.clone();
     let p = theme.palette;
 
-    let flash_bar = mount_motion_rect_node(
+    let flash_bar = mount_row_overlay_node(
         ui,
         backdrop_layer,
+        None,
+        eff_row_h,
         VisualStyle::default().with_background(p.market_up),
     );
 
@@ -3635,7 +3854,7 @@ fn mount_row_slot(
     let c7 = mount_row_cell(ui, row_node, WatchColumn::Notional, tier);
 
     let pin_icon = Icon::new(IconName::Pin)
-        .size(px(9.0))
+        .size(px(PIN_ICON_SIZE_PX))
         .color(p.accent)
         .mount(ui, c0);
     ui.window.set_pointer_transparent(pin_icon, true);
@@ -3662,32 +3881,6 @@ fn mount_row_slot(
             .overflow_hidden(),
     );
     ui.window.set_pointer_transparent(symbol_node, true);
-
-    let kind_badge_box = ui.mount_box(
-        c0,
-        LayoutStyle::default()
-            .row()
-            .width(px(30.0))
-            .height(px(15.0))
-            .flex_shrink(0.0)
-            .align_center()
-            .justify_center()
-            .overflow_hidden(),
-        VisualStyle::default()
-            .with_background(p.control_subtle)
-            .with_radius(theme.radius.micro),
-    );
-    ui.window.set_pointer_transparent(kind_badge_box, true);
-    ui.set_a11y_hidden(kind_badge_box, true);
-
-    let kind_badge_text = ui.mount_text_styled(
-        kind_badge_box,
-        SmolStr::new_static(""),
-        badge_micro_style(&theme, p.text_muted),
-        LayoutStyle::default().overflow_hidden(),
-    );
-    ui.window.set_pointer_transparent(kind_badge_text, true);
-    ui.set_a11y_hidden(kind_badge_text, true);
 
     let health_dot = ui.mount_box(
         c0,
@@ -3808,8 +4001,6 @@ fn mount_row_slot(
         pin_icon,
         venue_icon,
         symbol_node,
-        kind_badge_box,
-        kind_badge_text,
         health_dot,
         price_node,
         change_node,
@@ -3826,7 +4017,6 @@ fn mount_row_slot(
         last_loaded: true,
         last_icon: None,
         last_symbol: SmolStr::new_static(""),
-        last_kind_badge: "",
         last_health_kind: u8::MAX,
         last_price: SmolStr::new_static(""),
         last_price_dim: None,
@@ -3836,14 +4026,11 @@ fn mount_row_slot(
         last_pct: SmolStr::new_static(""),
         last_range_na: false,
         last_volume: SmolStr::new_static(""),
-        last_volume_dim: None,
         last_notional: SmolStr::new_static(""),
-        last_notional_dim: None,
         last_unloaded_text: SmolStr::new_static(""),
         last_flash_up: None,
         flash_active: false,
-        last_y: -1.0,
-        last_h: -1.0,
+        last_local_y: -1.0,
     }
 }
 
@@ -3930,17 +4117,6 @@ fn sync_row_slot(
         );
     }
 
-    if rebind || force || slot.last_kind_badge != entry.kind_badge {
-        slot.last_kind_badge = entry.kind_badge;
-        window.set_text_content_paint_only(
-            slot.kind_badge_text,
-            TextContent::styled(
-                SmolStr::new_static(entry.kind_badge),
-                badge_micro_style(theme, p.text_muted),
-            ),
-        );
-    }
-
     let health_kind = match entry.health {
         StreamHealth::Live => 0,
         StreamHealth::Loading | StreamHealth::Reconnecting(_) | StreamHealth::Resyncing => 1,
@@ -4009,7 +4185,7 @@ fn sync_row_slot(
         window.set_a11y_hidden(slot.unloaded_notice, true);
     }
 
-    let (dir, price_span, change_span, pct_text, range_ratio, vol_span, not_span) =
+    let (dir, price_span, change_span, pct_text, range_ratio, vol_text, not_text) =
         match &entry.metrics {
             Some(m) => (
                 m.direction,
@@ -4104,41 +4280,32 @@ fn sync_row_slot(
         );
     }
 
-    if tier.shows_column(WatchColumn::Volume)
-        && (rebind
-            || force
-            || slot.last_volume != vol_span.text
-            || slot.last_volume_dim != vol_span.dim_start)
+    if tier.shows_column(WatchColumn::Volume) && (rebind || force || &slot.last_volume != vol_text)
     {
-        slot.last_volume = vol_span.text.clone();
-        slot.last_volume_dim = vol_span.dim_start;
-        let col = if vol_span.text == "--" {
+        slot.last_volume = vol_text.clone();
+        let col = if vol_text == "--" {
             p.text_muted
         } else {
             p.text_primary
         };
         window.set_text_content_paint_only(
             slot.volume_node,
-            build_dimmed_text(vol_span, numeric_cell_style(theme, col), p.text_muted),
+            TextContent::styled(vol_text.clone(), numeric_cell_style(theme, col)),
         );
     }
 
     if tier.shows_column(WatchColumn::Notional)
-        && (rebind
-            || force
-            || slot.last_notional != not_span.text
-            || slot.last_notional_dim != not_span.dim_start)
+        && (rebind || force || &slot.last_notional != not_text)
     {
-        slot.last_notional = not_span.text.clone();
-        slot.last_notional_dim = not_span.dim_start;
-        let col = if not_span.text == "--" {
+        slot.last_notional = not_text.clone();
+        let col = if not_text == "--" {
             p.text_muted
         } else {
             p.text_primary
         };
         window.set_text_content_paint_only(
             slot.notional_node,
-            build_dimmed_text(not_span, numeric_cell_style(theme, col), p.text_muted),
+            TextContent::styled(not_text.clone(), numeric_cell_style(theme, col)),
         );
     }
 
@@ -4311,7 +4478,6 @@ fn sync_placeholder_cells(
     }
     if force || slot.last_volume != empty.text {
         slot.last_volume = empty.text.clone();
-        slot.last_volume_dim = None;
         window.set_text_content_paint_only(
             slot.volume_node,
             TextContent::styled(empty.text.clone(), numeric_cell_style(theme, muted)),
@@ -4319,7 +4485,6 @@ fn sync_placeholder_cells(
     }
     if force || slot.last_notional != empty.text {
         slot.last_notional = empty.text.clone();
-        slot.last_notional_dim = None;
         window.set_text_content_paint_only(
             slot.notional_node,
             TextContent::styled(empty.text.clone(), numeric_cell_style(theme, muted)),
@@ -4366,19 +4531,12 @@ fn sync_flash_geometry_and_action(
     force: bool,
 ) {
     if has_rect {
-        let (row_y, row_h) =
+        let (row_y, _row_h) =
             row_vertical_span(window, Some(slot.row_node), slot_rect, eff_row_h, slot_idx);
-        if force || (slot.last_y - row_y).abs() > 0.25 || (slot.last_h - row_h).abs() > 0.25 {
-            slot.last_y = row_y;
-            slot.last_h = row_h;
-            set_motion_rect(
-                window,
-                slot.flash_bar,
-                slot_rect.origin.x.value(),
-                row_y,
-                slot_rect.size.width.value(),
-                row_h,
-            );
+        let local_y = row_y - slot_rect.origin.y.value();
+        if force || (slot.last_local_y - local_y).abs() > 0.25 {
+            slot.last_local_y = local_y;
+            window.set_motion_scalar(slot.flash_bar, PropertyKind::TranslateY, local_y);
         }
         apply_slot_flash(window, theme, slot, action, force);
     } else {
@@ -4467,14 +4625,12 @@ fn deactivate_row_slot(window: &mut Window, slot: &mut RowSlotDom) {
     slot.last_selected = false;
     slot.last_pinned = false;
     slot.last_symbol = SmolStr::new_static("");
-    slot.last_kind_badge = "";
     slot.last_unloaded_text = SmolStr::new_static("");
     slot.flash_active = false;
     let _ = window.set_visual_style(slot.row_node, VisualStyle::default().with_opacity(0.0));
     window.set_a11y_hidden(slot.row_node, true);
     window.set_a11y_hidden(slot.unloaded_notice, true);
     window.set_text_paint_only(slot.symbol_node, "");
-    window.set_text_paint_only(slot.kind_badge_text, "");
     window.set_text_paint_only(slot.unloaded_notice, "");
     let _ = window.set_visual_style(slot.pin_icon, VisualStyle::default().with_opacity(0.0));
     let _ = window.set_visual_style(slot.health_dot, VisualStyle::default().with_opacity(0.0));
@@ -4497,13 +4653,6 @@ fn build_dimmed_text(val: &FormattedSpanText, style: TextStyle, dim_color: Color
         });
     }
     content
-}
-
-fn set_motion_rect(window: &mut Window, node: NodeId, x: f32, y: f32, w: f32, h: f32) {
-    window.set_motion_scalar(node, PropertyKind::RectX, x);
-    window.set_motion_scalar(node, PropertyKind::RectY, y);
-    window.set_motion_scalar(node, PropertyKind::RectW, w);
-    window.set_motion_scalar(node, PropertyKind::RectH, h);
 }
 
 pub fn logical_row_height(theme: &Theme) -> f32 {
@@ -4564,16 +4713,6 @@ fn micro_text_style(theme: &Theme, color: Color, align: TextAlign) -> TextStyle 
     ts.align = align;
     ts.wrap = TextWrap::NoWrap;
     ts.overflow = TextOverflow::Ellipsis;
-    ts.max_lines = Some(1);
-    ts
-}
-
-fn badge_micro_style(theme: &Theme, color: Color) -> TextStyle {
-    let mut ts = theme.text_style(TextRole::Micro, color);
-    ts.font_size = px((ts.font_size.value() - 1.0).max(9.0));
-    ts.align = TextAlign::Center;
-    ts.wrap = TextWrap::NoWrap;
-    ts.overflow = TextOverflow::Clip;
     ts.max_lines = Some(1);
     ts
 }
