@@ -1,14 +1,12 @@
-mod config;
-mod format;
-mod model;
-mod stream;
-mod widget;
+pub mod config;
+pub mod engine;
+pub mod flash;
+pub mod hover_card;
+pub mod stream;
+pub mod view;
+pub mod widget;
 
 pub use crate::{
-    config::MarketTradeTabConfig,
+    config::{MarketTradeDisplayMode, MarketTradeTabConfig, MinNotionalFilter},
     widget::{MarketTradeWarm, MarketTradeWidget},
 };
-
-pub mod view {
-    pub use crate::{MarketTradeTabConfig as MarketTradeConfig, MarketTradeWidget};
-}

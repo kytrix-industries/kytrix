@@ -910,13 +910,35 @@ widget:
       selection_count: 'Added/Limit: %{current}/%{limit}'
     table: Table
   market_trade:
+    aggregate_short: Agg
+    aggregate_tooltip: Aggregate consecutive same-price trades within 50ms
     amount_with_unit: Amount (%{unit})
+    buy_short: Buy
+    buys_stream: Buy trades
     contracts: Contracts
+    fills: Fills
+    fills_count: '%{count} fills'
+    filter_all: All
+    filter_notional: Minimum trade notional
+    jump_latest: Latest
+    jump_latest_count: 'Latest (+%{count})'
+    mode_buys: Buys only
+    mode_sells: Sells only
+    mode_split: Split buy / sell
+    mode_unified: All trades
+    notional: Value
+    notional_with_unit: Value (%{unit})
     outcome_tokens: Outcome tokens
     price_with_unit: Price (%{unit})
     select_instrument: Select instrument
     select_instrument_prompt: Select an instrument to view market trades
+    sell_short: Sell
+    sells_stream: Sell trades
+    side_buy: Taker Buy
+    side_sell: Taker Sell
     table: Recent market trades
+    taker_pressure: Taker buy / sell ratio
+    whale_badge: Large
   prediction_market:
     book:
       last: 'Last: %{price}'

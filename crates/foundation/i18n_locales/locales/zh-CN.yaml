@@ -910,13 +910,35 @@ widget:
       selection_count: '已添加/限额：%{current}/%{limit}'
     table: 表格
   market_trade:
+    aggregate_short: 聚合
+    aggregate_tooltip: 合并 50ms 内连续同价同向成交
     amount_with_unit: 数量（%{unit}）
+    buy_short: 买
+    buys_stream: 主动买入
     contracts: 合约
+    fills: 合并笔数
+    fills_count: '%{count} 笔'
+    filter_all: 全部
+    filter_notional: 最小成交额过滤
+    jump_latest: 最新
+    jump_latest_count: '最新 (+%{count})'
+    mode_buys: 仅看买单
+    mode_sells: 仅看卖单
+    mode_split: 买卖双列
+    mode_unified: 全部成交
+    notional: 成交额
+    notional_with_unit: 成交额（%{unit}）
     outcome_tokens: 结果代币
     price_with_unit: 价格（%{unit}）
     select_instrument: 选择标的
     select_instrument_prompt: 请选择标的以查看实时成交
+    sell_short: 卖
+    sells_stream: 主动卖出
+    side_buy: 主动买入
+    side_sell: 主动卖出
     table: 最近市场成交
+    taker_pressure: 主动买卖成交占比
+    whale_badge: 大单
   prediction_market:
     book:
       last: '最新: %{price}'

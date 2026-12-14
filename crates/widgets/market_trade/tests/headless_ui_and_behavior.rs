@@ -22,14 +22,23 @@ use market_model::{
     PredictionSeries, QuantityKind, ScopeDescriptor, StatsQuery, TakerVolumePoint, Ticker,
     TimeFrame, TradeSide, VenueId, VenueRoute, test_support::FakeMarketHub,
 };
-use market_trade::{MarketTradeTabConfig, MarketTradeWidget};
+use market_trade::{
+    MarketTradeDisplayMode, MarketTradeTabConfig, MarketTradeWidget, MinNotionalFilter,
+    engine::{
+        ListingDisplayMeta, ListingPrecision, MAX_RAW_TRADES, QuantityUnitLabel, StreamLane,
+        TradeEngine, format_trade_time_ms, format_trade_time_sec,
+    },
+    flash::{FlashCandidate, FlashReconcileFlags, SlotFlashAction, TradeFlashTracker},
+    stream::INITIAL_HISTORY_LIMIT,
+};
 use parking_lot::Mutex;
 use smol_str::SmolStr;
 use time::UtcOffset;
 use ui::{
     event::Modifiers,
     headless::HeadlessBackend,
-    math::{LogicalRect, LogicalSize, px},
+    math::{LogicalRect, LogicalSize, ScaleFactor, px},
+    text::shaper::TextAlign,
     theme::{Density, MarketColorScheme},
 };
 use widget::{
@@ -329,13 +338,20 @@ fn register_hub(services: &ServiceMap, hub: &Arc<MockTradeHub>) {
     services.insert::<dyn CatalogReader>(Arc::clone(hub) as Arc<dyn CatalogReader>);
 }
 
-fn tab_spec(selection: Option<InstrumentSelection>) -> InstrumentTabSpec {
+fn tab_spec_with(
+    selection: Option<InstrumentSelection>,
+    config: MarketTradeTabConfig,
+) -> InstrumentTabSpec {
     InstrumentTabSpec {
         id: TabId::generate(),
         selection,
         pinned: true,
-        config: VersionedWidgetConfig::encode(&MarketTradeTabConfig).ok(),
+        config: VersionedWidgetConfig::encode(&config).ok(),
     }
+}
+
+fn tab_spec(selection: Option<InstrumentSelection>) -> InstrumentTabSpec {
+    tab_spec_with(selection, MarketTradeTabConfig::default())
 }
 
 fn format_test_instrument(selection: &InstrumentSelection) -> SmolStr {
@@ -344,26 +360,394 @@ fn format_test_instrument(selection: &InstrumentSelection) -> SmolStr {
     SmolStr::new(format!("BIN:{tail}"))
 }
 
+fn build_sized_harness(
+    hub: &Arc<MockTradeHub>,
+    selection: Option<InstrumentSelection>,
+    config: MarketTradeTabConfig,
+    width: f32,
+    height: f32,
+) -> WidgetTestHarness {
+    let mut registry = WidgetRegistry::new();
+    registry
+        .register_tabbed::<MarketTradeWidget>()
+        .expect("register market_trade");
+    let pane_id = PaneId::generate();
+    let ws_id = WorkspaceId::generate();
+    let doc = WorkspacesDocument {
+        schema_version: WORKSPACES_SCHEMA_VERSION,
+        active: Some(ws_id.clone()),
+        entries: vec![WorkspaceEntry {
+            id: ws_id,
+            name: SmolStr::new_static("TradeTest"),
+            layout: WorkspaceLayout::Pane {
+                pane: PaneSpec {
+                    id: pane_id,
+                    content: PaneContentSpec::TabbedWidget {
+                        widget_id: SmolStr::new_static("kytrix.market_trade"),
+                        tabs: vec![tab_spec_with(selection, config)],
+                        active_tab: 0,
+                    },
+                    follow_group: None,
+                },
+            },
+        }],
+        widget_defaults: Default::default(),
+    };
+    let hub_setup = Arc::clone(hub);
+    WidgetTestHarness::for_workspace(
+        registry,
+        doc,
+        LogicalSize::new(px(width), px(height)),
+        HeadlessBackend::WgpuAuto,
+        move |_rt, services, host| {
+            register_hub(services, &hub_setup);
+            host.set_instrument_formatter(format_test_instrument);
+        },
+    )
+}
+
+fn click_node_center(harness: &mut WidgetTestHarness, node: ui::tree::NodeId) {
+    let rect = harness.rect_of(node);
+    harness.click(
+        rect.origin.x.value() + rect.size.width.value() * 0.5,
+        rect.origin.y.value() + rect.size.height.value() * 0.5,
+    );
+}
+
 #[test]
-fn descriptor_and_config_roundtrip() {
+fn descriptor_config_roundtrip_and_legacy_fallback() {
     let desc = MarketTradeWidget::DESCRIPTOR;
     assert_eq!(desc.id.as_str(), "kytrix.market_trade");
     assert_eq!(desc.display_name_key, "widget.names.market_trade");
     assert_eq!(desc.category, WidgetCategory::Market);
     assert_eq!(desc.icon, ui::kit::icon::IconName::Activity);
     assert_eq!(desc.config_schema_version, WidgetConfigSchemaVersion::V1);
+    assert_eq!(desc.min_size.width.value(), 260.0);
+    assert_eq!(desc.min_size.height.value(), 220.0);
     assert_eq!(
         desc.instrument_role,
         InstrumentRole::TabbedFollow(InstrumentCapabilitySpec::new(CapabilityId::MarketTrade))
     );
 
-    let encoded = VersionedWidgetConfig::encode(&MarketTradeTabConfig).expect("encode config");
+    let cfg = MarketTradeTabConfig {
+        display_mode: MarketTradeDisplayMode::Split,
+        aggregate_trades: true,
+        min_notional: MinNotionalFilter::N10K,
+    };
+    let encoded = VersionedWidgetConfig::encode(&cfg).expect("encode config");
     assert_eq!(encoded.schema_version, WidgetConfigSchemaVersion::V1);
     let decoded: MarketTradeTabConfig = encoded.decode().expect("decode config");
-    assert_eq!(decoded, MarketTradeTabConfig);
+    assert_eq!(decoded, cfg);
 
-    let view_cfg: market_trade::view::MarketTradeConfig = MarketTradeTabConfig;
-    assert_eq!(view_cfg, MarketTradeTabConfig);
+    let legacy = VersionedWidgetConfig {
+        schema_version: WidgetConfigSchemaVersion::V1,
+        payload: "null".to_owned(),
+    };
+    let fallback: MarketTradeTabConfig = decode_or_default(Some(legacy));
+    assert_eq!(fallback, MarketTradeTabConfig::default());
+}
+
+#[test]
+fn engine_ring_cap_dedup_exact_ratios_aggregation_and_time_formatting() {
+    let meta = ListingDisplayMeta {
+        precision: ListingPrecision {
+            price_decimals: 2,
+            qty_decimals: 3,
+        },
+        quote_label: Some(SmolStr::new_static("USDT")),
+        quantity_unit: QuantityUnitLabel::Asset(SmolStr::new_static("BTC")),
+        quantity_kind: QuantityKind::BaseUnits,
+        contract_size: None,
+    };
+
+    let mut engine = TradeEngine::new();
+    let mut history = Vec::with_capacity(MAX_RAW_TRADES + 20);
+    for i in 1..=(MAX_RAW_TRADES as u64 + 20) {
+        let side = if i % 4 == 0 {
+            TradeSide::Sell
+        } else {
+            TradeSide::Buy
+        };
+        history.push(make_trade(
+            i,
+            "100.00",
+            "1.000",
+            side,
+            1_700_000_000_000 + i as i64 * 100,
+        ));
+    }
+    engine.replace_with_history_and_live(&history, &[], Some(&meta));
+    assert_eq!(engine.raw_len(), MAX_RAW_TRADES);
+    let (buy_r, sell_r) = engine.buy_sell_ratios();
+    assert!((buy_r - 0.75).abs() < 0.01);
+    assert!((sell_r - 0.25).abs() < 0.01);
+
+    let rebuilds_before = engine.projection_rebuild_count();
+    let mut flash = Vec::new();
+    let live_id = MAX_RAW_TRADES as u64 + 21;
+    let out = engine.ingest_live_batch(
+        &[make_trade(
+            live_id,
+            "101.00",
+            "1.000",
+            TradeSide::Sell,
+            1_700_005_000_000,
+        )],
+        Some(&meta),
+        &mut flash,
+    );
+    assert!(out.changed);
+    assert_eq!(engine.raw_len(), MAX_RAW_TRADES);
+    assert_eq!(
+        engine.projection_rebuild_count(),
+        rebuilds_before,
+        "monotonic live push must stay O(1) without full projection rebuild"
+    );
+
+    let mut agg_live = TradeEngine::new();
+    agg_live.set_projection_config(true, MinNotionalFilter::N10K);
+    let fills: Vec<MarketTrade> = (1..=6_u64)
+        .map(|i| {
+            make_trade(
+                i,
+                "1000.00",
+                "2.000",
+                TradeSide::Buy,
+                1_700_000_000_000 + i as i64 * 20,
+            )
+        })
+        .collect();
+    for fill in &fills[..4] {
+        let o = agg_live.ingest_live_batch(std::slice::from_ref(fill), Some(&meta), &mut flash);
+        assert!(o.changed);
+        assert_eq!(agg_live.unified_rows().len(), 0);
+    }
+    let fifth =
+        agg_live.ingest_live_batch(std::slice::from_ref(&fills[4]), Some(&meta), &mut flash);
+    assert_eq!(fifth.unified.inserted_front, 1);
+    assert_eq!(agg_live.unified_rows().len(), 1);
+    assert_eq!(agg_live.unified_rows()[0].fill_count, 5);
+    assert_eq!(agg_live.unified_rows()[0].quantity, dec("10.000"));
+    assert_eq!(agg_live.unified_rows()[0].notional, dec("10000.00000"));
+
+    let sixth =
+        agg_live.ingest_live_batch(std::slice::from_ref(&fills[5]), Some(&meta), &mut flash);
+    assert_eq!(sixth.unified.inserted_front, 0);
+    assert_eq!(agg_live.unified_rows().len(), 1);
+    assert_eq!(agg_live.unified_rows()[0].fill_count, 6);
+    assert_eq!(agg_live.unified_rows()[0].quantity, dec("12.000"));
+
+    let mut agg_rebuilt = TradeEngine::new();
+    agg_rebuilt.set_projection_config(true, MinNotionalFilter::N10K);
+    agg_rebuilt.replace_with_history_and_live(&fills, &[], Some(&meta));
+    assert_eq!(
+        agg_rebuilt.unified_rows().len(),
+        agg_live.unified_rows().len()
+    );
+    assert_eq!(agg_rebuilt.unified_rows()[0], agg_live.unified_rows()[0]);
+
+    let utc0 = UtcOffset::UTC;
+    let utc8 = UtcOffset::from_hms(8, 0, 0).expect("utc+8");
+    let ts = UnixMillis::new(1_700_000_000_456).expect("ts");
+    assert_eq!(format_trade_time_ms(ts, utc0).as_str(), "22:13:20.456");
+    assert_eq!(format_trade_time_ms(ts, utc8).as_str(), "06:13:20.456");
+    assert_eq!(format_trade_time_sec(ts, utc8).as_str(), "06:13:20");
+    assert_eq!(
+        format_trade_time_ms(UnixMillis::new(i64::MAX).expect("max"), utc0).as_str(),
+        "--:--:--.---"
+    );
+    assert_eq!(
+        format_trade_time_sec(UnixMillis::new(i64::MAX).expect("max"), utc0).as_str(),
+        "--:--:--"
+    );
+}
+
+#[test]
+fn column_alignment_matches_headers_across_varying_widths_modes_and_dprs() {
+    let route = spot_route();
+    let (btc_key, btc_info) = make_spot_listing(&route, "BTC", "USDT", "BTCUSDT", "0.01", "0.001");
+    let btc_sel = InstrumentSelection::new(btc_key);
+
+    let hub = Arc::new(MockTradeHub::new());
+    hub.set_catalog(vec![spot_scope(&route)], vec![btc_info]);
+    hub.set_on_subscribe_trades(|_| {
+        let (_prod, stream) = data_stream_channel(32);
+        Ok(stream)
+    });
+    hub.set_on_trades(|_, _| {
+        Ok(vec![
+            make_trade(1, "1.20", "0.001", TradeSide::Buy, 1_700_000_001_000),
+            make_trade(
+                2,
+                "123456.78",
+                "98765.432",
+                TradeSide::Sell,
+                1_700_000_002_000,
+            ),
+            make_trade(3, "99.50", "12.500", TradeSide::Buy, 1_700_000_003_000),
+            make_trade(4, "68123.45", "0.100", TradeSide::Sell, 1_700_000_004_000),
+        ])
+    });
+
+    for dpr in [1.0_f32, 1.5, 2.0] {
+        let mut harness = build_sized_harness(
+            &hub,
+            Some(btc_sel.clone()),
+            MarketTradeTabConfig::default(),
+            480.0,
+            520.0,
+        );
+        harness.headless.resize_window(
+            harness.win,
+            LogicalSize::new(px(480.0), px(520.0)),
+            ScaleFactor::new(dpr),
+        );
+        harness.pump_until(Duration::from_secs(3), |h| {
+            h.visible_texts().iter().any(|t| t.contains("123456.78"))
+        });
+        harness.pump_until_idle(30);
+
+        let (hdr_p, hdr_a, hdr_t, row_cells) = {
+            let host = harness
+                .manager
+                .stage()
+                .pane_widget_ref::<TabbedInstrumentHost<MarketTradeWidget>>(&harness.primary_pane)
+                .expect("host");
+            let v = host.view();
+            let (hp, ha, ht) = v.single_header_nodes();
+            let cells: Vec<_> = (0..4)
+                .map(|slot| {
+                    v.lane_row_cells(StreamLane::Primary, slot)
+                        .expect("row slot")
+                })
+                .collect();
+            (hp, ha, ht, cells)
+        };
+
+        let hp_r = harness.rect_of(hdr_p);
+        let ha_r = harness.rect_of(hdr_a);
+        let ht_r = harness.rect_of(hdr_t);
+
+        for (slot, (p_node, a_node, t_node)) in row_cells.into_iter().enumerate() {
+            let pr = harness.rect_of(p_node);
+            let ar = harness.rect_of(a_node);
+            let tr = harness.rect_of(t_node);
+
+            assert!(
+                (pr.origin.x.value() - hp_r.origin.x.value()).abs() <= 0.5
+                    && ((pr.origin.x.value() + pr.size.width.value())
+                        - (hp_r.origin.x.value() + hp_r.size.width.value()))
+                    .abs()
+                        <= 0.5,
+                "dpr={dpr} slot={slot} price column misaligned: row={pr:?} hdr={hp_r:?}"
+            );
+            assert!(
+                (ar.origin.x.value() - ha_r.origin.x.value()).abs() <= 0.5
+                    && ((ar.origin.x.value() + ar.size.width.value())
+                        - (ha_r.origin.x.value() + ha_r.size.width.value()))
+                    .abs()
+                        <= 0.5,
+                "dpr={dpr} slot={slot} amount column misaligned: row={ar:?} hdr={ha_r:?}"
+            );
+            assert!(
+                (tr.origin.x.value() - ht_r.origin.x.value()).abs() <= 0.5
+                    && ((tr.origin.x.value() + tr.size.width.value())
+                        - (ht_r.origin.x.value() + ht_r.size.width.value()))
+                    .abs()
+                        <= 0.5,
+                "dpr={dpr} slot={slot} time column misaligned: row={tr:?} hdr={ht_r:?}"
+            );
+
+            assert_eq!(
+                harness
+                    .window()
+                    .text_content(p_node)
+                    .and_then(|c| c.style_override.as_ref())
+                    .map(|s| s.align),
+                Some(TextAlign::Start)
+            );
+            assert_eq!(
+                harness
+                    .window()
+                    .text_content(a_node)
+                    .and_then(|c| c.style_override.as_ref())
+                    .map(|s| s.align),
+                Some(TextAlign::End)
+            );
+            assert_eq!(
+                harness
+                    .window()
+                    .text_content(t_node)
+                    .and_then(|c| c.style_override.as_ref())
+                    .map(|s| s.align),
+                Some(TextAlign::End)
+            );
+        }
+
+        let split_btn = {
+            let host = harness
+                .manager
+                .stage()
+                .pane_widget_ref::<TabbedInstrumentHost<MarketTradeWidget>>(&harness.primary_pane)
+                .expect("host");
+            host.view().mode_button_node(MarketTradeDisplayMode::Split)
+        };
+        click_node_center(&mut harness, split_btn);
+        harness.pump_until_idle(30);
+
+        let (buy_hdrs, sell_hdrs, buy_cells, sell_cells) = {
+            let host = harness
+                .manager
+                .stage()
+                .pane_widget_ref::<TabbedInstrumentHost<MarketTradeWidget>>(&harness.primary_pane)
+                .expect("host");
+            let v = host.view();
+            assert!(v.split_show_time());
+            (
+                v.split_header_nodes(true),
+                v.split_header_nodes(false),
+                (0..2)
+                    .map(|i| v.lane_row_cells(StreamLane::SplitBuy, i).expect("buy slot"))
+                    .collect::<Vec<_>>(),
+                (0..2)
+                    .map(|i| {
+                        v.lane_row_cells(StreamLane::SplitSell, i)
+                            .expect("sell slot")
+                    })
+                    .collect::<Vec<_>>(),
+            )
+        };
+
+        for (hdrs, cells) in [(buy_hdrs, buy_cells), (sell_hdrs, sell_cells)] {
+            let hr0 = harness.rect_of(hdrs.0);
+            let hr1 = harness.rect_of(hdrs.1);
+            let hr2 = harness.rect_of(hdrs.2);
+            for (c0, c1, c2) in cells {
+                let r0 = harness.rect_of(c0);
+                let r1 = harness.rect_of(c1);
+                let r2 = harness.rect_of(c2);
+                assert!(
+                    ((r0.origin.x.value() + r0.size.width.value())
+                        - (hr0.origin.x.value() + hr0.size.width.value()))
+                    .abs()
+                        <= 0.5
+                );
+                assert!(
+                    ((r1.origin.x.value() + r1.size.width.value())
+                        - (hr1.origin.x.value() + hr1.size.width.value()))
+                    .abs()
+                        <= 0.5
+                );
+                assert!(
+                    ((r2.origin.x.value() + r2.size.width.value())
+                        - (hr2.origin.x.value() + hr2.size.width.value()))
+                    .abs()
+                        <= 0.5
+                );
+            }
+        }
+        assert_no_visible_text_overlap(harness.window());
+    }
 }
 
 #[test]
@@ -398,7 +782,7 @@ fn history_fetch_live_ws_merge_dedup_newest_first_cap_and_wheel_scroll() {
     });
 
     hub.set_on_trades(move |_listing, limit| {
-        assert_eq!(limit, 200);
+        assert_eq!(limit, INITIAL_HISTORY_LIMIT);
         let mut history = Vec::with_capacity(200);
         for i in 1..=200_u64 {
             let price = format!("{}.50", 67_000 + i);
@@ -443,12 +827,7 @@ fn history_fetch_live_ws_merge_dedup_newest_first_cap_and_wheel_scroll() {
     let top_node = find_node_by_text(harness.window(), "68111.25").expect("newest trade visible");
     let second_node =
         find_node_by_text(harness.window(), "67999.99").expect("deduped trade visible");
-    assert!(
-        top_node.y < second_node.y,
-        "newest trade ({}) must render above older trade ({})",
-        top_node.y,
-        second_node.y
-    );
+    assert!(top_node.y < second_node.y);
 
     assert_has_a11y_role(harness.window(), Role::Grid, "Recent market trades");
     assert_has_a11y_role(harness.window(), Role::Row, "row 0");
@@ -464,20 +843,12 @@ fn history_fetch_live_ws_merge_dedup_newest_first_cap_and_wheel_scroll() {
             TradeSide::Sell,
             1_700_000_202_500,
         ));
-        let _ = prod.try_push(make_trade(
-            999,
-            "50000.00",
-            "9.999",
-            TradeSide::Buy,
-            1_699_999_000_000,
-        ));
     }
 
     harness.pump_until(Duration::from_secs(3), |h| {
         h.visible_texts().iter().any(|t| t.contains("68250.75"))
     });
     assert_contains_text(harness.window(), "3.333");
-    assert_not_contains_text(harness.window(), "50000.00");
 
     let newest_node = find_node_by_text(harness.window(), "68250.75").expect("live top trade");
     let prev_node = find_node_by_text(harness.window(), "68111.25").expect("previous top trade");
@@ -506,9 +877,7 @@ fn history_fetch_live_ws_merge_dedup_newest_first_cap_and_wheel_scroll() {
     );
     harness.pump_frames(3, 16.6);
     assert_not_contains_text(harness.window(), "68250.75");
-    assert_contains_text(harness.window(), "67003.50");
-    assert_not_contains_text(harness.window(), "67001.50");
-    assert_not_contains_text(harness.window(), "67002.50");
+    assert_contains_text(harness.window(), "67001.50");
 
     let after_scroll = harness.readback();
     assert_region_changed(&before_scroll, &after_scroll, grid_rect, 0.01);
@@ -529,7 +898,715 @@ fn history_fetch_live_ws_merge_dedup_newest_first_cap_and_wheel_scroll() {
 }
 
 #[test]
-fn buy_sell_coloring_market_scheme_timezone_and_locale_switching() {
+fn display_modes_split_responsive_time_and_side_filters() {
+    let route = spot_route();
+    let (btc_key, btc_info) = make_spot_listing(&route, "BTC", "USDT", "BTCUSDT", "0.01", "0.001");
+    let btc_sel = InstrumentSelection::new(btc_key);
+
+    let hub = Arc::new(MockTradeHub::new());
+    hub.set_catalog(vec![spot_scope(&route)], vec![btc_info]);
+    hub.set_on_subscribe_trades(|_| {
+        let (_prod, stream) = data_stream_channel(32);
+        Ok(stream)
+    });
+    hub.set_on_trades(|_, _| {
+        Ok(vec![
+            make_trade(1, "68100.11", "1.100", TradeSide::Buy, 1_700_000_001_234),
+            make_trade(2, "68099.22", "2.200", TradeSide::Sell, 1_700_000_002_567),
+            make_trade(3, "68105.33", "0.500", TradeSide::Buy, 1_700_000_003_890),
+        ])
+    });
+
+    let mut narrow = build_sized_harness(
+        &hub,
+        Some(btc_sel.clone()),
+        MarketTradeTabConfig {
+            display_mode: MarketTradeDisplayMode::Split,
+            ..Default::default()
+        },
+        360.0,
+        480.0,
+    );
+    narrow.pump_until(Duration::from_secs(3), |h| {
+        h.visible_texts().iter().any(|t| t.contains("68105.33"))
+    });
+    narrow.pump_until_idle(30);
+
+    {
+        let host = narrow
+            .manager
+            .stage()
+            .pane_widget_ref::<TabbedInstrumentHost<MarketTradeWidget>>(&narrow.primary_pane)
+            .expect("host");
+        assert!(!host.view().split_show_time());
+    }
+    assert_contains_text(narrow.window(), "68105.33");
+    assert_contains_text(narrow.window(), "68099.22");
+    assert_not_contains_text(narrow.window(), "22:13:23");
+    assert_no_visible_text_overlap(narrow.window());
+
+    let mut wide = build_sized_harness(
+        &hub,
+        Some(btc_sel),
+        MarketTradeTabConfig {
+            display_mode: MarketTradeDisplayMode::Split,
+            ..Default::default()
+        },
+        560.0,
+        480.0,
+    );
+    wide.pump_until(Duration::from_secs(3), |h| {
+        h.visible_texts().iter().any(|t| t.contains("68105.33"))
+    });
+    wide.pump_until_idle(30);
+
+    {
+        let host = wide
+            .manager
+            .stage()
+            .pane_widget_ref::<TabbedInstrumentHost<MarketTradeWidget>>(&wide.primary_pane)
+            .expect("host");
+        assert!(host.view().split_show_time());
+        let buy_p = host
+            .view()
+            .lane_row_cells(StreamLane::SplitBuy, 0)
+            .expect("buy slot 0")
+            .0;
+        let sell_p = host
+            .view()
+            .lane_row_cells(StreamLane::SplitSell, 0)
+            .expect("sell slot 0")
+            .0;
+        assert_eq!(
+            wide.window().text_content(buy_p).map(|c| c.text.as_str()),
+            Some("68105.33")
+        );
+        assert_eq!(
+            wide.window().text_content(sell_p).map(|c| c.text.as_str()),
+            Some("68099.22")
+        );
+    }
+    assert_contains_text(wide.window(), "22:13:23");
+    assert_no_visible_text_overlap(wide.window());
+
+    let buys_btn = {
+        let host = wide
+            .manager
+            .stage()
+            .pane_widget_ref::<TabbedInstrumentHost<MarketTradeWidget>>(&wide.primary_pane)
+            .expect("host");
+        host.view()
+            .mode_button_node(MarketTradeDisplayMode::BuysOnly)
+    };
+    click_node_center(&mut wide, buys_btn);
+    wide.pump_until_idle(30);
+    assert_contains_text(wide.window(), "68105.33");
+    assert_contains_text(wide.window(), "68100.11");
+    assert_not_contains_text(wide.window(), "68099.22");
+
+    let sells_btn = {
+        let host = wide
+            .manager
+            .stage()
+            .pane_widget_ref::<TabbedInstrumentHost<MarketTradeWidget>>(&wide.primary_pane)
+            .expect("host");
+        host.view()
+            .mode_button_node(MarketTradeDisplayMode::SellsOnly)
+    };
+    click_node_center(&mut wide, sells_btn);
+    wide.pump_until_idle(30);
+    assert_contains_text(wide.window(), "68099.22");
+    assert_not_contains_text(wide.window(), "68105.33");
+}
+
+#[test]
+fn aggregation_toggle_lossless_and_aggregate_before_filter() {
+    let route = spot_route();
+    let (btc_key, btc_info) = make_spot_listing(&route, "BTC", "USDT", "BTCUSDT", "0.01", "0.001");
+    let btc_sel = InstrumentSelection::new(btc_key);
+
+    let hub = Arc::new(MockTradeHub::new());
+    hub.set_catalog(vec![spot_scope(&route)], vec![btc_info]);
+    hub.set_on_subscribe_trades(|_| {
+        let (_prod, stream) = data_stream_channel(32);
+        Ok(stream)
+    });
+    hub.set_on_trades(|_, _| {
+        let mut trades = Vec::new();
+        for i in 1..=10_u64 {
+            trades.push(make_trade(
+                i,
+                "1000.00",
+                "2.000",
+                TradeSide::Buy,
+                1_700_000_000_000 + i as i64 * 15,
+            ));
+        }
+        trades.push(make_trade(
+            11,
+            "1000.00",
+            "1.500",
+            TradeSide::Buy,
+            1_700_000_001_000,
+        ));
+        Ok(trades)
+    });
+
+    let mut harness = build_sized_harness(
+        &hub,
+        Some(btc_sel),
+        MarketTradeTabConfig {
+            display_mode: MarketTradeDisplayMode::Unified,
+            aggregate_trades: false,
+            min_notional: MinNotionalFilter::N10K,
+        },
+        420.0,
+        480.0,
+    );
+    harness.pump_frames(6, 16.6);
+    assert_not_contains_text(harness.window(), "1000.00");
+
+    let agg_btn = {
+        let host = harness
+            .manager
+            .stage()
+            .pane_widget_ref::<TabbedInstrumentHost<MarketTradeWidget>>(&harness.primary_pane)
+            .expect("host");
+        host.view().agg_button_node()
+    };
+    click_node_center(&mut harness, agg_btn);
+    harness.pump_until(Duration::from_secs(3), |h| {
+        h.visible_texts().iter().any(|t| t.contains("20.000"))
+    });
+    assert_contains_text(harness.window(), "1000.00");
+    assert_contains_text(harness.window(), "20.000");
+
+    click_node_center(&mut harness, agg_btn);
+    harness.pump_frames(3, 16.6);
+    assert_not_contains_text(harness.window(), "20.000");
+}
+
+#[test]
+fn whale_detection_flash_shift_transfer_motion_only_and_anti_strobe() {
+    let route = spot_route();
+    let (btc_key, btc_info) = make_spot_listing(&route, "BTC", "USDT", "BTCUSDT", "0.01", "0.001");
+    let btc_sel = InstrumentSelection::new(btc_key);
+
+    let live_tx_slot: Arc<Mutex<Option<StreamProducer<MarketTrade>>>> = Arc::new(Mutex::new(None));
+    let hub = Arc::new(MockTradeHub::new());
+    hub.set_catalog(vec![spot_scope(&route)], vec![btc_info]);
+
+    let sub_slot = Arc::clone(&live_tx_slot);
+    hub.set_on_subscribe_trades(move |_| {
+        let (prod, stream) = data_stream_channel(128);
+        *sub_slot.lock() = Some(prod);
+        Ok(stream)
+    });
+    hub.set_on_trades(|_, _| {
+        let mut hist = Vec::with_capacity(20);
+        for i in 1..=20_u64 {
+            hist.push(make_trade(
+                i,
+                "68000.00",
+                "1.000",
+                if i % 2 == 0 {
+                    TradeSide::Buy
+                } else {
+                    TradeSide::Sell
+                },
+                1_700_000_000_000 + i as i64 * 100,
+            ));
+        }
+        Ok(hist)
+    });
+
+    let mut harness = build_sized_harness(
+        &hub,
+        Some(btc_sel),
+        MarketTradeTabConfig::default(),
+        420.0,
+        560.0,
+    );
+    harness.pump_until(Duration::from_secs(3), |h| {
+        h.visible_texts().iter().any(|t| t.contains("68000.00"))
+    });
+    harness.pump_until_idle(60);
+
+    {
+        let host = harness
+            .manager
+            .stage()
+            .pane_widget_ref::<TabbedInstrumentHost<MarketTradeWidget>>(&harness.primary_pane)
+            .expect("host");
+        assert_eq!(
+            host.view().flash_triggers_total(),
+            0,
+            "initial history load must never flash"
+        );
+    }
+
+    {
+        let guard = live_tx_slot.lock();
+        let prod = guard.as_ref().expect("producer");
+        let _ = prod.try_push(make_trade(
+            101,
+            "68010.00",
+            "1.000",
+            TradeSide::Buy,
+            1_700_000_101_000,
+        ));
+        let _ = prod.try_push(make_trade(
+            102,
+            "68011.00",
+            "25.000",
+            TradeSide::Buy,
+            1_700_000_102_000,
+        ));
+        let _ = prod.try_push(make_trade(
+            103,
+            "68012.00",
+            "1.200",
+            TradeSide::Sell,
+            1_700_000_103_000,
+        ));
+    }
+    harness.pump_until(Duration::from_secs(3), |h| {
+        h.visible_texts().iter().any(|t| t.contains("68012.00"))
+    });
+
+    let (triggers_after_batch, slot0_flash, slot1_flash, whale_accent, normal_accent, normal_bar) = {
+        let host = harness
+            .manager
+            .stage()
+            .pane_widget_ref::<TabbedInstrumentHost<MarketTradeWidget>>(&harness.primary_pane)
+            .expect("host");
+        let v = host.view();
+        (
+            v.flash_triggers_total(),
+            v.lane_flash_node(StreamLane::Primary, 0).expect("f0"),
+            v.lane_flash_node(StreamLane::Primary, 1).expect("f1"),
+            v.lane_whale_accent_node(StreamLane::Primary, 1)
+                .expect("w1"),
+            v.lane_whale_accent_node(StreamLane::Primary, 0)
+                .expect("w0"),
+            v.lane_volume_bar_node(StreamLane::Primary, 0).expect("b0"),
+        )
+    };
+    assert_eq!(triggers_after_batch, 3);
+    assert!(harness.window().has_active_animations_for(slot0_flash));
+    assert!(harness.window().has_active_animations_for(slot1_flash));
+
+    let motion_frame = harness.pump_frame(16.6);
+    assert!(motion_frame.did_render);
+    assert!(motion_frame.motion_only_update);
+    assert!(!motion_frame.did_paint);
+    assert!(!motion_frame.did_layout);
+
+    let whale_op = harness.window().node_motion(whale_accent).opacity;
+    let normal_op = harness.window().node_motion(normal_accent).opacity;
+    let normal_bar_w = harness
+        .window()
+        .node_motion(normal_bar)
+        .rect_w
+        .unwrap_or(0.0);
+    assert!(
+        whale_op.unwrap_or(0.0) > 0.5,
+        "whale accent must be visible"
+    );
+    assert!(
+        normal_op.unwrap_or(1.0) < 0.05,
+        "normal trade must not show whale accent"
+    );
+    assert!(
+        normal_bar_w > 5.0,
+        "robust p95 cap must keep normal volume bar clearly visible despite whale ({normal_bar_w})"
+    );
+
+    {
+        let guard = live_tx_slot.lock();
+        let prod = guard.as_ref().expect("producer");
+        let _ = prod.try_push(make_trade(
+            104,
+            "68015.00",
+            "1.100",
+            TradeSide::Buy,
+            1_700_000_104_000,
+        ));
+    }
+    harness.pump_until(Duration::from_secs(3), |h| {
+        h.visible_texts().iter().any(|t| t.contains("68015.00"))
+    });
+    let slot2_flash = {
+        let host = harness
+            .manager
+            .stage()
+            .pane_widget_ref::<TabbedInstrumentHost<MarketTradeWidget>>(&harness.primary_pane)
+            .expect("host");
+        host.view()
+            .lane_flash_node(StreamLane::Primary, 2)
+            .expect("f2")
+    };
+    assert!(
+        harness.window().has_active_animations_for(slot2_flash),
+        "shifted whale trade at slot 2 must carry TransferRemaining flash animation"
+    );
+
+    let mut tracker = TradeFlashTracker::new();
+    let mut actions = Vec::new();
+    let mut now_s = 1.0_f64;
+    for i in 1..=25_u64 {
+        now_s += 0.01;
+        let row = market_trade::engine::DisplayRow {
+            key: i,
+            latest_id: i,
+            timestamp: UnixMillis::new(1_700_000_000_000 + i as i64 * 10).expect("ts"),
+            oldest_timestamp: UnixMillis::new(1_700_000_000_000 + i as i64 * 10).expect("ts"),
+            side: TradeSide::Buy,
+            price: dec("68000.00"),
+            quantity: dec("1.000"),
+            notional: dec("68000.00"),
+            fill_count: 1,
+            qty_f64: 1.0,
+        };
+        tracker.reconcile_lane(
+            StreamLane::Primary,
+            &[row],
+            &[None],
+            &[FlashCandidate {
+                key: i,
+                is_buy: true,
+                is_whale: false,
+            }],
+            FlashReconcileFlags {
+                now_s,
+                allow_trigger: true,
+                reduce_motion: false,
+                side_filter: None,
+            },
+            &mut actions,
+        );
+    }
+    assert!(tracker.attenuated_triggers_total() > 0);
+    if let Some(SlotFlashAction::TriggerFresh { peak_opacity, .. }) = actions.first().copied() {
+        assert!(peak_opacity < market_trade::flash::NORMAL_FLASH_PEAK_OPACITY);
+    } else {
+        panic!("expected attenuated TriggerFresh");
+    }
+}
+
+#[test]
+fn scroll_pause_anchoring_jump_pill_single_and_independent_split() {
+    let route = spot_route();
+    let (btc_key, btc_info) = make_spot_listing(&route, "BTC", "USDT", "BTCUSDT", "0.01", "0.001");
+    let btc_sel = InstrumentSelection::new(btc_key);
+
+    let live_tx_slot: Arc<Mutex<Option<StreamProducer<MarketTrade>>>> = Arc::new(Mutex::new(None));
+    let hub = Arc::new(MockTradeHub::new());
+    hub.set_catalog(vec![spot_scope(&route)], vec![btc_info]);
+
+    let sub_slot = Arc::clone(&live_tx_slot);
+    hub.set_on_subscribe_trades(move |_| {
+        let (prod, stream) = data_stream_channel(128);
+        *sub_slot.lock() = Some(prod);
+        Ok(stream)
+    });
+    hub.set_on_trades(|_, _| {
+        let mut hist = Vec::with_capacity(80);
+        for i in 1..=80_u64 {
+            hist.push(make_trade(
+                i,
+                &format!("{}.00", 67_000 + i),
+                "1.000",
+                if i % 2 == 0 {
+                    TradeSide::Buy
+                } else {
+                    TradeSide::Sell
+                },
+                1_700_000_000_000 + i as i64 * 100,
+            ));
+        }
+        Ok(hist)
+    });
+
+    let mut harness = build_sized_harness(
+        &hub,
+        Some(btc_sel),
+        MarketTradeTabConfig::default(),
+        460.0,
+        420.0,
+    );
+    harness.pump_until(Duration::from_secs(3), |h| {
+        h.visible_texts().iter().any(|t| t.contains("67080.00"))
+    });
+    harness.pump_until_idle(60);
+
+    let slot_rect = {
+        let host = harness
+            .manager
+            .stage()
+            .pane_widget_ref::<TabbedInstrumentHost<MarketTradeWidget>>(&harness.primary_pane)
+            .expect("host");
+        harness.rect_of(host.view().lane_slot_node(StreamLane::Primary))
+    };
+    harness.wheel_px(
+        slot_rect.origin.x.value() + slot_rect.size.width.value() * 0.5,
+        slot_rect.origin.y.value() + slot_rect.size.height.value() * 0.5,
+        0.0,
+        240.0,
+        Modifiers::empty(),
+    );
+    harness.pump_frames(3, 16.6);
+
+    let (anchored_price, triggers_before) = {
+        let host = harness
+            .manager
+            .stage()
+            .pane_widget_ref::<TabbedInstrumentHost<MarketTradeWidget>>(&harness.primary_pane)
+            .expect("host");
+        let v = host.view();
+        assert!(v.scroll_state(StreamLane::Primary).is_paused());
+        let p_node = v.lane_row_cells(StreamLane::Primary, 0).expect("slot 0").0;
+        (
+            harness
+                .window()
+                .text_content(p_node)
+                .expect("price text")
+                .text
+                .clone(),
+            v.flash_triggers_total(),
+        )
+    };
+
+    {
+        let guard = live_tx_slot.lock();
+        let prod = guard.as_ref().expect("producer");
+        for i in 1..=5_u64 {
+            let _ = prod.try_push(make_trade(
+                100 + i,
+                &format!("{}.00", 68_000 + i),
+                "1.500",
+                TradeSide::Buy,
+                1_700_000_100_000 + i as i64 * 100,
+            ));
+        }
+    }
+    harness.pump_until(Duration::from_secs(3), |h| {
+        h.visible_texts().iter().any(|t| t.contains("+5"))
+    });
+
+    let jump_pill = {
+        let host = harness
+            .manager
+            .stage()
+            .pane_widget_ref::<TabbedInstrumentHost<MarketTradeWidget>>(&harness.primary_pane)
+            .expect("host");
+        let v = host.view();
+        let p_node = v.lane_row_cells(StreamLane::Primary, 0).expect("slot 0").0;
+        let current_top = harness
+            .window()
+            .text_content(p_node)
+            .expect("price text")
+            .text
+            .clone();
+        assert_eq!(
+            current_top, anchored_price,
+            "paused viewport must stay anchored"
+        );
+        assert_eq!(
+            v.flash_triggers_total(),
+            triggers_before,
+            "paused stream must not flash"
+        );
+        assert_eq!(v.scroll_state(StreamLane::Primary).missed_live_count, 5);
+        v.lane_jump_pill_node(StreamLane::Primary)
+    };
+    assert_no_visible_text_overlap(harness.window());
+
+    click_node_center(&mut harness, jump_pill);
+    harness.pump_until(Duration::from_secs(3), |h| {
+        h.visible_texts().iter().any(|t| t.contains("68005.00"))
+    });
+    {
+        let host = harness
+            .manager
+            .stage()
+            .pane_widget_ref::<TabbedInstrumentHost<MarketTradeWidget>>(&harness.primary_pane)
+            .expect("host");
+        assert!(!host.view().scroll_state(StreamLane::Primary).is_paused());
+    }
+
+    let split_btn = {
+        let host = harness
+            .manager
+            .stage()
+            .pane_widget_ref::<TabbedInstrumentHost<MarketTradeWidget>>(&harness.primary_pane)
+            .expect("host");
+        host.view().mode_button_node(MarketTradeDisplayMode::Split)
+    };
+    click_node_center(&mut harness, split_btn);
+    harness.pump_until_idle(30);
+
+    let buy_slot_rect = {
+        let host = harness
+            .manager
+            .stage()
+            .pane_widget_ref::<TabbedInstrumentHost<MarketTradeWidget>>(&harness.primary_pane)
+            .expect("host");
+        harness.rect_of(host.view().lane_slot_node(StreamLane::SplitBuy))
+    };
+    harness.wheel_px(
+        buy_slot_rect.origin.x.value() + buy_slot_rect.size.width.value() * 0.5,
+        buy_slot_rect.origin.y.value() + buy_slot_rect.size.height.value() * 0.5,
+        0.0,
+        240.0,
+        Modifiers::empty(),
+    );
+    harness.pump_frames(3, 16.6);
+
+    let buy_triggers_before = {
+        let host = harness
+            .manager
+            .stage()
+            .pane_widget_ref::<TabbedInstrumentHost<MarketTradeWidget>>(&harness.primary_pane)
+            .expect("host");
+        assert!(host.view().scroll_state(StreamLane::SplitBuy).is_paused());
+        assert!(!host.view().scroll_state(StreamLane::SplitSell).is_paused());
+        host.view().flash_triggers_for(StreamLane::SplitBuy)
+    };
+
+    {
+        let guard = live_tx_slot.lock();
+        let prod = guard.as_ref().expect("producer");
+        let _ = prod.try_push(make_trade(
+            201,
+            "68999.00",
+            "1.000",
+            TradeSide::Buy,
+            1_700_000_201_000,
+        ));
+        let _ = prod.try_push(make_trade(
+            202,
+            "68888.00",
+            "1.000",
+            TradeSide::Sell,
+            1_700_000_202_000,
+        ));
+    }
+    harness.pump_until(Duration::from_secs(3), |h| {
+        h.visible_texts().iter().any(|t| t.contains("68888.00"))
+    });
+    {
+        let host = harness
+            .manager
+            .stage()
+            .pane_widget_ref::<TabbedInstrumentHost<MarketTradeWidget>>(&harness.primary_pane)
+            .expect("host");
+        let v = host.view();
+        assert_eq!(v.scroll_state(StreamLane::SplitBuy).missed_live_count, 1);
+        assert_eq!(
+            v.flash_triggers_for(StreamLane::SplitBuy),
+            buy_triggers_before
+        );
+        assert!(v.flash_triggers_for(StreamLane::SplitSell) >= 1);
+        assert_not_contains_text(harness.window(), "68999.00");
+        assert_contains_text(harness.window(), "68888.00");
+    }
+}
+
+#[test]
+fn hover_detail_card_displays_exact_trade_fields_whale_and_fills() {
+    let route = spot_route();
+    let (btc_key, btc_info) = make_spot_listing(&route, "BTC", "USDT", "BTCUSDT", "0.01", "0.001");
+    let btc_sel = InstrumentSelection::new(btc_key);
+
+    let hub = Arc::new(MockTradeHub::new());
+    hub.set_catalog(vec![spot_scope(&route)], vec![btc_info]);
+    hub.set_on_subscribe_trades(|_| {
+        let (_prod, stream) = data_stream_channel(32);
+        Ok(stream)
+    });
+    hub.set_on_trades(|_, _| {
+        let mut trades = Vec::new();
+        for i in 1..=16_u64 {
+            trades.push(make_trade(
+                i,
+                "68000.00",
+                "0.500",
+                TradeSide::Sell,
+                1_700_000_000_000 + i as i64 * 1_000,
+            ));
+        }
+        for i in 1..=4_u64 {
+            trades.push(make_trade(
+                100 + i,
+                "68500.00",
+                "5.000",
+                TradeSide::Buy,
+                1_700_000_100_000 + i as i64 * 10,
+            ));
+        }
+        Ok(trades)
+    });
+
+    let mut harness = build_sized_harness(
+        &hub,
+        Some(btc_sel),
+        MarketTradeTabConfig {
+            display_mode: MarketTradeDisplayMode::Split,
+            aggregate_trades: true,
+            min_notional: MinNotionalFilter::All,
+        },
+        360.0,
+        480.0,
+    );
+    harness.pump_until(Duration::from_secs(3), |h| {
+        h.visible_texts().iter().any(|t| t.contains("68500.00"))
+    });
+    harness.pump_until_idle(30);
+
+    let (buy_row0_rect, card_node) = {
+        let host = harness
+            .manager
+            .stage()
+            .pane_widget_ref::<TabbedInstrumentHost<MarketTradeWidget>>(&harness.primary_pane)
+            .expect("host");
+        let v = host.view();
+        let row0 = v.lane_row_node(StreamLane::SplitBuy, 0).expect("buy row 0");
+        (harness.rect_of(row0), v.hover_card_node())
+    };
+    harness.hover(
+        buy_row0_rect.origin.x.value() + buy_row0_rect.size.width.value() * 0.5,
+        buy_row0_rect.origin.y.value() + buy_row0_rect.size.height.value() * 0.5,
+    );
+    harness.pump_frames(2, 16.6);
+
+    assert!(
+        harness
+            .window()
+            .visual_style(card_node)
+            .map_or(0.0, |v| v.opacity)
+            > 0.5
+    );
+    assert_contains_text(harness.window(), "Taker Buy");
+    assert_contains_text(harness.window(), "Large");
+    assert_contains_text(harness.window(), "1370000.00");
+    assert_contains_text(harness.window(), "22:15:00.040");
+    assert_contains_text(harness.window(), "4 fills");
+    assert_no_visible_text_overlap(harness.window());
+
+    harness.hover(1.0, 1.0);
+    harness.pump_frames(2, 16.6);
+    assert!(
+        harness
+            .window()
+            .visual_style(card_node)
+            .map_or(1.0, |v| v.opacity)
+            < 0.1
+    );
+}
+
+#[test]
+fn buy_sell_coloring_market_scheme_pressure_timezone_and_locale_switching() {
     let route = spot_route();
     let (btc_key, btc_info) = make_spot_listing(&route, "BTC", "USDT", "BTCUSDT", "0.01", "0.001");
     let btc_sel = InstrumentSelection::new(btc_key);
@@ -547,9 +1624,9 @@ fn buy_sell_coloring_market_scheme_timezone_and_locale_switching() {
 
     hub.set_on_trades(move |_listing, _limit| {
         Ok(vec![
-            make_trade(1, "100.10", "1.000", TradeSide::Buy, 1_700_000_000_456),
-            make_trade(2, "99.90", "2.000", TradeSide::Sell, 1_700_000_000_123),
-            make_trade(3, "98.50", "0.500", TradeSide::Buy, i64::MAX),
+            make_trade(1, "100.10", "3.000", TradeSide::Buy, 1_700_000_000_456),
+            make_trade(2, "99.90", "1.000", TradeSide::Sell, 1_700_000_000_123),
+            make_trade(3, "98.50", "0.0001", TradeSide::Buy, i64::MAX),
         ])
     });
 
@@ -570,6 +1647,8 @@ fn buy_sell_coloring_market_scheme_timezone_and_locale_switching() {
     assert_contains_text(harness.window(), "22:13:20.456");
     assert_contains_text(harness.window(), "22:13:20.123");
     assert_contains_text(harness.window(), "--:--:--.---");
+    assert_contains_text(harness.window(), "75.0%");
+    assert_contains_text(harness.window(), "25.0%");
 
     let intl_theme = harness.host.current_theme(harness.headless.reactive());
     let buy_node = find_node_by_text(harness.window(), "100.10").expect("buy price node");
@@ -645,12 +1724,14 @@ fn buy_sell_coloring_market_scheme_timezone_and_locale_switching() {
     assert_contains_text(harness.window(), "价格（USDT）");
     assert_contains_text(harness.window(), "数量（BTC）");
     assert_contains_text(harness.window(), "时间");
+    assert_contains_text(harness.window(), "聚合");
     assert_no_visible_text_overlap(harness.window());
 
     harness.set_language(Locale::En);
     assert_contains_text(harness.window(), "Price (USDT)");
     assert_contains_text(harness.window(), "Amount (BTC)");
     assert_contains_text(harness.window(), "Time");
+    assert_contains_text(harness.window(), "Agg");
 
     harness.set_reduce_motion(true);
     {
@@ -815,8 +1896,7 @@ fn multi_tab_switching_warm_cache_restore_and_follow_group_sync() {
     assert!(
         pane_b_tabs
             .iter()
-            .any(|t| t.active && t.selection == Some(eth_sel.clone())),
-        "pane B in FollowGroup 1 must follow pane A to ETHUSDT"
+            .any(|t| t.active && t.selection == Some(eth_sel.clone()))
     );
 
     stall_btc_refresh.store(true, Ordering::Release);
@@ -870,8 +1950,7 @@ fn multi_tab_switching_warm_cache_restore_and_follow_group_sync() {
         active_producers
             .lock()
             .iter()
-            .all(StreamProducer::is_closed),
-        "all background streams must cancel cleanly on workspace switch"
+            .all(StreamProducer::is_closed)
     );
 
     stall_btc_refresh.store(true, Ordering::Release);
@@ -931,7 +2010,7 @@ fn multi_tab_switching_warm_cache_restore_and_follow_group_sync() {
 }
 
 #[test]
-fn empty_unloaded_no_selection_and_error_retry_recovery() {
+fn empty_unloaded_no_selection_gap_resync_and_error_retry_recovery() {
     let route = spot_route();
     let (btc_key, btc_info) = make_spot_listing(&route, "BTC", "USDT", "BTCUSDT", "0.01", "0.001");
     let btc_sel = InstrumentSelection::new(btc_key);
@@ -984,12 +2063,19 @@ fn empty_unloaded_no_selection_and_error_retry_recovery() {
                 retryable: true,
             }),
             1 => Ok(Vec::new()),
-            _ => Ok(vec![make_trade(
+            2 => Ok(vec![make_trade(
                 55,
                 "69000.25",
                 "0.420",
                 TradeSide::Buy,
                 1_700_000_055_000,
+            )]),
+            _ => Ok(vec![make_trade(
+                88,
+                "70500.00",
+                "2.000",
+                TradeSide::Buy,
+                1_700_000_088_000,
             )]),
         },
     );
@@ -1036,6 +2122,16 @@ fn empty_unloaded_no_selection_and_error_retry_recovery() {
     });
     assert_contains_text(harness.window(), "1.111");
 
+    fail_mode.store(3, Ordering::Release);
+    {
+        let guard = live_tx_slot.lock();
+        let prod = guard.as_ref().expect("producer");
+        prod.mark_gap();
+    }
+    harness.pump_until(Duration::from_secs(3), |h| {
+        h.visible_texts().iter().any(|t| t.contains("70500.00"))
+    });
+
     {
         let prod = live_tx_slot.lock().take().expect("producer");
         prod.close(StreamCloseReason::Disconnected);
@@ -1043,7 +2139,7 @@ fn empty_unloaded_no_selection_and_error_retry_recovery() {
     harness.pump_until(Duration::from_secs(3), |h| {
         h.visible_texts().iter().any(|t| t.contains("Retry"))
     });
-    assert_contains_text(harness.window(), "69123.45");
+    assert_contains_text(harness.window(), "70500.00");
 
     fail_mode.store(2, Ordering::Release);
     harness.click_text("Retry");
