@@ -1,16 +1,16 @@
 <div align="center">
 
 <picture>
-  <source media="(prefers-color-scheme: dark)" srcset="assets/branding/kytrix_stacked_dark.svg" />
-  <source media="(prefers-color-scheme: light)" srcset="assets/branding/kytrix_stacked_color.svg" />
-  <img src="assets/branding/kytrix_stacked_color.svg" alt="Kytrix" width="210" />
+  <source media="(prefers-color-scheme: dark)" srcset="assets/branding/kytrix_horizontal_dark.svg" />
+  <source media="(prefers-color-scheme: light)" srcset="assets/branding/kytrix_horizontal_color.svg" />
+  <img src="assets/branding/kytrix_horizontal_color.svg" alt="Kytrix" width="280" />
 </picture>
 
 <br />
 
 <strong><em>Striving to be the most user-friendly financial terminal</em></strong>
 
-![GitHub Release](https://img.shields.io/github/v/release/kytrix-industries/kytrix?color=3472F6)
+![GitHub Release](https://img.shields.io/github/v/release/kytrix-industries/kytrix?color=2EC08B)
 ![GitHub License](https://img.shields.io/github/license/kytrix-industries/kytrix)
 ![Discord](https://img.shields.io/discord/1561993194793603084?logo=discord&logoColor=white&label=discord&color=5662F6&link=https%3A%2F%2Fdiscord.gg%2FUj2TUKpG8D)
 
