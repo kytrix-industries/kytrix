@@ -1,5 +1,7 @@
 use std::sync::OnceLock;
 
+#[cfg(test)]
+use windows::Win32::UI::WindowsAndMessaging::SetCursor;
 use windows::{
     Win32::{
         Graphics::Gdi::{
@@ -11,7 +13,7 @@ use windows::{
             WindowsAndMessaging::{
                 CreateIconIndirect, DestroyIcon, HCURSOR, HICON, ICONINFO, IDC_ARROW, IDC_CROSS,
                 IDC_HAND, IDC_IBEAM, IDC_NO, IDC_SIZEALL, IDC_SIZENESW, IDC_SIZENS, IDC_SIZENWSE,
-                IDC_SIZEWE, LoadCursorW, SM_CXCURSOR, SetCursor,
+                IDC_SIZEWE, LoadCursorW, SM_CXCURSOR,
             },
         },
     },
@@ -20,7 +22,12 @@ use windows::{
 
 #[cfg(test)]
 use crate::resources::DecodedImage;
-use crate::{math::ScaleFactor, resources::ParsedSvg, style::Cursor};
+use crate::{
+    color::{linear_to_srgb_u8, srgb_u8_to_linear},
+    math::ScaleFactor,
+    resources::ParsedSvg,
+    style::Cursor,
+};
 
 const STANDARD_IDS: [PCWSTR; 13] = [
     IDC_ARROW,
@@ -93,6 +100,36 @@ pub(crate) fn rasterize_row_resize_cursor(size_px: u32) -> DecodedImage {
         .expect("row-resize cursor raster")
 }
 
+pub(crate) fn linear_premul_rgba_to_srgb_premul_bgra(src: &[u8], dst: &mut [u8]) {
+    for (d, s) in dst
+        .as_chunks_mut::<4>()
+        .0
+        .iter_mut()
+        .zip(src.as_chunks::<4>().0)
+    {
+        let a = s[3];
+        if a == 0 {
+            d.fill(0);
+        } else if a == 255 {
+            d[0] = s[2];
+            d[1] = s[1];
+            d[2] = s[0];
+            d[3] = 255;
+        } else {
+            let af = a as f32 / 255.0;
+            let convert = |c: u8| -> u8 {
+                let lin = (srgb_u8_to_linear(c) / af).clamp(0.0, 1.0);
+                let srgb = linear_to_srgb_u8(lin) as f32;
+                (srgb * af).round().clamp(0.0, a as f32) as u8
+            };
+            d[0] = convert(s[2]);
+            d[1] = convert(s[1]);
+            d[2] = convert(s[0]);
+            d[3] = a;
+        }
+    }
+}
+
 fn build_argb_cursor(svg: &ParsedSvg, size_px: u32) -> HCURSOR {
     let decoded = svg
         .rasterize(size_px, size_px)
@@ -117,18 +154,10 @@ fn build_argb_cursor(svg: &ParsedSvg, size_px: u32) -> HCURSOR {
             .expect("create cursor dib section");
     let byte_len = decoded.pixels.len();
     let dst = unsafe { std::slice::from_raw_parts_mut(bits_ptr.cast::<u8>(), byte_len) };
-    for (d, s) in dst
-        .as_chunks_mut::<4>()
-        .0
-        .iter_mut()
-        .zip(decoded.pixels.as_chunks::<4>().0)
-    {
-        d[0] = s[2];
-        d[1] = s[1];
-        d[2] = s[0];
-        d[3] = s[3];
-    }
-    let hbm_mask: HBITMAP = unsafe { CreateBitmap(w, h, 1, 1, None) };
+    linear_premul_rgba_to_srgb_premul_bgra(&decoded.pixels, dst);
+    let mask_stride = (w as usize).div_ceil(16) * 2;
+    let mask_bits = vec![0u8; mask_stride * h as usize];
+    let hbm_mask: HBITMAP = unsafe { CreateBitmap(w, h, 1, 1, Some(mask_bits.as_ptr().cast())) };
     let hotspot = size_px / 2;
     let info = ICONINFO {
         fIcon: BOOL(0),
@@ -160,9 +189,22 @@ pub(crate) struct Win32CursorBank {
     grab: HCURSOR,
     grabbing: HCURSOR,
     row_resize: HCURSOR,
+    retired: Vec<HCURSOR>,
 }
 
 impl Win32CursorBank {
+    fn retire(&mut self, handle: HCURSOR) {
+        if !handle.is_invalid() {
+            self.retired.push(handle);
+        }
+    }
+
+    pub(crate) fn drain_retired(&mut self) {
+        for handle in self.retired.drain(..) {
+            destroy_custom(handle);
+        }
+    }
+
     fn standard_handle(&mut self, cursor: Cursor) -> HCURSOR {
         let idx = cursor as usize;
         if self.standard[idx].is_invalid() {
@@ -186,9 +228,9 @@ impl Win32CursorBank {
             let prev_grabbing = std::mem::replace(&mut self.grabbing, next_grabbing);
             let prev_row_resize = std::mem::replace(&mut self.row_resize, next_row_resize);
             self.custom_size_px = target_px;
-            destroy_custom(prev_grab);
-            destroy_custom(prev_grabbing);
-            destroy_custom(prev_row_resize);
+            self.retire(prev_grab);
+            self.retire(prev_grabbing);
+            self.retire(prev_row_resize);
         }
         (self.grab, self.grabbing, self.row_resize)
     }
@@ -202,21 +244,29 @@ impl Win32CursorBank {
         }
     }
 
+    #[cfg(test)]
     pub(crate) fn apply(&mut self, cursor: Cursor, scale: ScaleFactor) {
         let handle = self.resolve(cursor, scale);
         unsafe {
             SetCursor(Some(handle));
         }
+        self.drain_retired();
     }
 
     #[cfg(test)]
     pub(crate) const fn cached_custom_size_px(&self) -> u32 {
         self.custom_size_px
     }
+
+    #[cfg(test)]
+    pub(crate) fn retired_count(&self) -> usize {
+        self.retired.len()
+    }
 }
 
 impl Drop for Win32CursorBank {
     fn drop(&mut self) {
+        self.drain_retired();
         destroy_custom(std::mem::take(&mut self.grab));
         destroy_custom(std::mem::take(&mut self.grabbing));
         destroy_custom(std::mem::take(&mut self.row_resize));

@@ -22,7 +22,7 @@ fn eval_clip(world_pos: vec2<f32>, start_clip: u32) -> f32 {
     var cov = 1.0;
     var cid = i32(start_clip);
     var guard = 0u;
-    while cid > 0 && guard < 32u {
+    while cid > 0 && guard < 64u {
         let c = clips[u32(cid)];
         if c.rect.z <= 0.0 || c.rect.w <= 0.0 { return 0.0; }
         let half = c.rect.zw * 0.5;
@@ -30,10 +30,9 @@ fn eval_clip(world_pos: vec2<f32>, start_clip: u32) -> f32 {
         if c.motion_id != 0u {
             let cm = motions[c.motion_id];
             let det = cm.affine_row0.x * cm.affine_row1.y - cm.affine_row0.y * cm.affine_row1.x;
-            if abs(det) > 0.00001 {
-                let d = world_pos - vec2<f32>(cm.affine_row0.z, cm.affine_row1.z);
-                p = vec2<f32>(cm.affine_row1.y * d.x - cm.affine_row0.y * d.y, -cm.affine_row1.x * d.x + cm.affine_row0.x * d.y) / det;
-            }
+            if abs(det) <= 0.00001 { return 0.0; }
+            let d = world_pos - vec2<f32>(cm.affine_row0.z, cm.affine_row1.z);
+            p = vec2<f32>(cm.affine_row1.y * d.x - cm.affine_row0.y * d.y, -cm.affine_row1.x * d.x + cm.affine_row0.x * d.y) / det;
         }
         cov *= clamp(0.5 - sd_rounded_rect(p - (c.rect.xy + half), half, c.radii), 0.0, 1.0);
         if cov <= 0.0001 { return 0.0; }

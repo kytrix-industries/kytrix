@@ -63,7 +63,7 @@ float eval_clip(float2 world_pos, uint start_clip) {
     float cov = 1.0;
     int cid = int(start_clip);
     uint guard = 0u;
-    while (cid > 0 && guard < 32u) {
+    while (cid > 0 && guard < 64u) {
         ClipEntry c = clips[uint(cid)];
         if (c.rect.z <= 0.0 || c.rect.w <= 0.0) {
             return 0.0;
@@ -73,13 +73,14 @@ float eval_clip(float2 world_pos, uint start_clip) {
         if (c.motion_id != 0u) {
             MotionSlot cm = motions[c.motion_id];
             float det = cm.affine_row0.x * cm.affine_row1.y - cm.affine_row0.y * cm.affine_row1.x;
-            if (abs(det) > 0.00001) {
-                float2 d = world_pos - float2(cm.affine_row0.z, cm.affine_row1.z);
-                p = float2(
-                    cm.affine_row1.y * d.x - cm.affine_row0.y * d.y,
-                    -cm.affine_row1.x * d.x + cm.affine_row0.x * d.y
-                ) / det;
+            if (abs(det) <= 0.00001) {
+                return 0.0;
             }
+            float2 d = world_pos - float2(cm.affine_row0.z, cm.affine_row1.z);
+            p = float2(
+                cm.affine_row1.y * d.x - cm.affine_row0.y * d.y,
+                -cm.affine_row1.x * d.x + cm.affine_row0.x * d.y
+            ) / det;
         }
         cov *= saturate(0.5 - sd_rounded_rect(p - (c.rect.xy + half_sz), half_sz, c.radii));
         if (cov <= 0.0001) {

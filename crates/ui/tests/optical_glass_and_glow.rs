@@ -1497,3 +1497,148 @@ fn hollow_candle_and_ohlc_bar_physical_pixel_crispness_across_dprs() {
         );
     }
 }
+
+#[test]
+fn shader_clip_depth_64_singular_transform_layer_backdrop_and_dark_dither() {
+    use ui::animation::PropertyKind;
+
+    let mut app = HeadlessApp::new(HeadlessBackend::Auto);
+    let win = app
+        .create_window(
+            "shader-edge-cases",
+            LogicalSize::new(px(240.0), px(200.0)),
+            ScaleFactor::ONE,
+        )
+        .expect("win");
+
+    let singular_clip = {
+        let w = app.window_mut(win).expect("w");
+        w.set_clear_color(Color::hex(0x090A0C));
+        let root = w.root();
+        let _ = w.set_layout_style(root, LayoutStyle::default().fill());
+
+        let mut parent = root;
+        for i in 0..40 {
+            let x = if i == 39 { 10.0 } else { 0.0 };
+            let sz = if i == 39 { 20.0 } else { 120.0 };
+            parent = w
+                .create_box(
+                    parent,
+                    LayoutStyle::default()
+                        .absolute()
+                        .inset_xy(px(x), px(x))
+                        .size(px(sz), px(sz))
+                        .clip(Clip::Bounds),
+                    VisualStyle::default(),
+                )
+                .expect("clip");
+        }
+        w.create_box(
+            parent,
+            LayoutStyle::default()
+                .absolute()
+                .inset_xy(px(0.0), px(0.0))
+                .size(px(60.0), px(60.0)),
+            VisualStyle::default().with_background(Color::hex(0xEF4444)),
+        )
+        .expect("clipped fill");
+
+        let sing = w
+            .create_box(
+                root,
+                LayoutStyle::default()
+                    .absolute()
+                    .inset_xy(px(90.0), px(10.0))
+                    .size(px(40.0), px(40.0))
+                    .clip(Clip::Bounds),
+                VisualStyle::default(),
+            )
+            .expect("sing");
+        w.create_box(
+            sing,
+            LayoutStyle::default().fill(),
+            VisualStyle::default().with_background(Color::hex(0x22C55E)),
+        )
+        .expect("sing child");
+        w.set_motion_scalar(sing, PropertyKind::ScaleX, 0.0);
+
+        w.create_box(
+            root,
+            LayoutStyle::default()
+                .absolute()
+                .inset_xy(px(140.0), px(10.0))
+                .size(px(90.0), px(80.0)),
+            VisualStyle::default().with_background(Color::hex(0x38BDF8)),
+        )
+        .expect("underlay");
+        let layer = w
+            .create_box(
+                root,
+                LayoutStyle::default()
+                    .absolute()
+                    .inset_xy(px(140.0), px(10.0))
+                    .size(px(90.0), px(80.0)),
+                VisualStyle::default().with_opacity(0.6),
+            )
+            .expect("layer");
+        w.create_box(
+            layer,
+            LayoutStyle::default()
+                .absolute()
+                .inset_xy(px(10.0), px(10.0))
+                .size(px(70.0), px(60.0)),
+            VisualStyle::default()
+                .with_backdrop_blur(px(8.0))
+                .with_background(Color::srgb(0.1, 0.1, 0.12, 0.25)),
+        )
+        .expect("layer glass");
+
+        w.create_box(
+            root,
+            LayoutStyle::default()
+                .absolute()
+                .inset_xy(px(10.0), px(100.0))
+                .size(px(100.0), px(80.0)),
+            VisualStyle::default()
+                .with_backdrop_blur(px(10.0))
+                .with_background(Color::srgb(0.035, 0.039, 0.047, 0.5)),
+        )
+        .expect("dark glass");
+
+        sing
+    };
+    let _ = singular_clip;
+
+    app.step_window(win, 16.0).expect("step");
+    let img = app.readback(win).expect("readback");
+
+    let inside_40 = img.pixel_at(20, 20);
+    let outside_40 = img.pixel_at(40, 40);
+    assert!(
+        inside_40[0] > 180 && outside_40[0] < 25,
+        "40-deep clip failed: inside={inside_40:?} outside={outside_40:?}"
+    );
+
+    let sing_px = img.pixel_at(110, 30);
+    assert!(
+        sing_px[1] < 25,
+        "singular det=0 clip must not leak child fill: {sing_px:?}"
+    );
+
+    let layer_bd_px = img.pixel_at(185, 50);
+    assert!(
+        layer_bd_px[2] > 120,
+        "backdrop inside opacity<1.0 layer must sample root underlay: {layer_bd_px:?}"
+    );
+
+    let mut max_dark_luma = 0.0f32;
+    for y in 115..165u32 {
+        for x in 25..95u32 {
+            max_dark_luma = max_dark_luma.max(luma_at(&img, x, y));
+        }
+    }
+    assert!(
+        max_dark_luma < 24.0,
+        "dark backdrop dither must not amplify noise: max_luma={max_dark_luma}"
+    );
+}

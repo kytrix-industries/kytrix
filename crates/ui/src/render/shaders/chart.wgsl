@@ -14,7 +14,14 @@ fn vs_chart(in: ChartVsIn, @builtin(instance_index) ii: u32) -> ChartVsOut {
 @fragment
 fn fs_chart(in: ChartVsOut) -> @location(0) vec4<f32> {
     let d = abs(in.aa_coord);
-    let edge = select(1.0 - smoothstep(max(0.0, 1.0 - in.aa_feather), 1.0, d), exp(in.aa_feather * d * d) * (1.0 - smoothstep(0.85, 1.0, d)), in.aa_feather < 0.0);
+    var edge = 0.0;
+    if in.aa_feather < 0.0 {
+        edge = exp(in.aa_feather * d * d) * (1.0 - smoothstep(0.85, 1.0, d));
+    } else if in.aa_feather > 0.0 {
+        edge = 1.0 - smoothstep(min(max(0.0, 1.0 - in.aa_feather), 0.9999), 1.0, d);
+    } else if d <= 1.0 {
+        edge = 1.0;
+    }
     if edge <= 0.0001 { discard; }
     let cov = edge * eval_clip(in.world_pos, in.clip_id);
     if cov <= 0.0001 { discard; }

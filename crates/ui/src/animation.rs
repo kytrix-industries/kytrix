@@ -6,6 +6,7 @@ use crate::{
     color::Color,
     math::{Affine2D, Vec2, fin_f32},
     reactive::GenSlab,
+    scene::DisplayList,
     tree::NodeId,
 };
 
@@ -996,6 +997,8 @@ struct SlotMeta {
     affine_animated: bool,
     base_rect: [f32; 4],
     static_tf: Affine2D,
+    outset: [f32; 4],
+    extra_rect: Option<[f32; 4]>,
 }
 
 impl SlotMeta {
@@ -1008,6 +1011,8 @@ impl SlotMeta {
         affine_animated: false,
         base_rect: [0.0; 4],
         static_tf: Affine2D::IDENTITY,
+        outset: [0.0; 4],
+        extra_rect: None,
     };
 }
 
@@ -1137,6 +1142,8 @@ impl MotionTable {
             affine_animated: eff_affine,
             base_rect,
             static_tf,
+            outset: [0.0; 4],
+            extra_rect: None,
         };
         if is_layer {
             let (o, i, l) = match self.node_slots.get(&node).copied() {
@@ -1163,6 +1170,8 @@ impl MotionTable {
                     affine_animated: eff_affine,
                     base_rect,
                     static_tf: Affine2D::IDENTITY,
+                    outset: [0.0; 4],
+                    extra_rect: None,
                 },
             );
             (self.slots[i as usize], self.meta[i as usize]) = (
@@ -1176,6 +1185,8 @@ impl MotionTable {
                     affine_animated: eff_affine,
                     base_rect,
                     static_tf: Affine2D::IDENTITY,
+                    outset: [0.0; 4],
+                    extra_rect: None,
                 },
             );
             self.generation = self.generation.wrapping_add(1);
@@ -1203,6 +1214,8 @@ impl MotionTable {
                 affine_animated: eff_affine,
                 base_rect,
                 static_tf: Affine2D::IDENTITY,
+                outset: [0.0; 4],
+                extra_rect: None,
             },
         );
         self.generation = self.generation.wrapping_add(1);
@@ -1239,6 +1252,179 @@ impl MotionTable {
         a.tx /= s;
         a.ty /= s;
         a
+    }
+
+    fn own_slot_for(&self, id: u32) -> u32 {
+        let Some(m) = self.meta.get(id as usize) else {
+            return 0;
+        };
+        match m.role {
+            SlotRole::Own => id,
+            SlotRole::Inherit | SlotRole::LayerOwn | SlotRole::LayerInherit => {
+                let p = m.parent_slot;
+                if self
+                    .meta
+                    .get(p as usize)
+                    .is_some_and(|pm| pm.role == SlotRole::Own)
+                {
+                    p
+                } else {
+                    0
+                }
+            }
+        }
+    }
+
+    fn clamp_to_same_motion_clip(
+        &self,
+        dl: &DisplayList,
+        own: u32,
+        clip_id: u32,
+        mut r: [f32; 4],
+    ) -> [f32; 4] {
+        let mut cid = clip_id as i32;
+        for _ in 0..64 {
+            if cid <= 0 {
+                break;
+            }
+            let Some(c) = dl.clips.get(cid as usize) else {
+                break;
+            };
+            if self.own_slot_for(c.motion_id) != own {
+                break;
+            }
+            let cr = outset_rect_raw(c.rect, [2.0; 4]);
+            let x0 = r[0].max(cr[0]);
+            let y0 = r[1].max(cr[1]);
+            let x1 = (r[0] + r[2]).min(cr[0] + cr[2]);
+            let y1 = (r[1] + r[3]).min(cr[1] + cr[3]);
+            r = if x1 > x0 && y1 > y0 {
+                [x0, y0, x1 - x0, y1 - y0]
+            } else {
+                [0.0; 4]
+            };
+            cid = c.parent;
+        }
+        r
+    }
+
+    pub(crate) fn sync_bounds_from_display_list(&mut self, dl: &DisplayList) {
+        for m in &mut self.meta {
+            m.outset = [0.0; 4];
+            m.extra_rect = None;
+        }
+        for q in &dl.quads {
+            let own = self.own_slot_for(q.meta[2]);
+            if own == 0 {
+                continue;
+            }
+            let pad = if q.flags() == 0 {
+                [2.0; 4]
+            } else {
+                let bw = fin_f32(q.metrics[0], 0.0).max(0.0);
+                let blur = fin_f32(q.metrics[1], 0.0).max(0.0) * 2.5;
+                let spread = fin_f32(q.metrics[2], 0.0).abs();
+                let ox = fin_f32(q.metrics[4], 0.0);
+                let oy = fin_f32(q.metrics[5], 0.0);
+                [
+                    (blur + spread + (-ox).max(0.0) + bw + 2.0).max(2.0),
+                    (blur + spread + (-oy).max(0.0) + bw + 2.0).max(2.0),
+                    (blur + spread + ox.max(0.0) + bw + 2.0).max(2.0),
+                    (blur + spread + oy.max(0.0) + bw + 2.0).max(2.0),
+                ]
+            };
+            let base = self.meta[own as usize].base_rect;
+            let same_base = (q.rect[0] - base[0]).abs() <= 0.5
+                && (q.rect[1] - base[1]).abs() <= 0.5
+                && (q.rect[2] - base[2]).abs() <= 0.5
+                && (q.rect[3] - base[3]).abs() <= 0.5;
+            if same_base {
+                for (dst, src) in self.meta[own as usize].outset.iter_mut().zip(pad) {
+                    *dst = dst.max(src);
+                }
+            } else {
+                let r = self.clamp_to_same_motion_clip(
+                    dl,
+                    own,
+                    q.meta[1],
+                    outset_rect_raw(q.rect, pad),
+                );
+                self.meta[own as usize].extra_rect =
+                    union_phys_rect(self.meta[own as usize].extra_rect, r);
+            }
+        }
+        for tq in &dl.tex_quads {
+            let own = self.own_slot_for(tq.meta[1]);
+            if own != 0 {
+                let r = self.clamp_to_same_motion_clip(
+                    dl,
+                    own,
+                    tq.meta[0],
+                    outset_rect_raw(tq.rect, [2.0; 4]),
+                );
+                self.meta[own as usize].extra_rect =
+                    union_phys_rect(self.meta[own as usize].extra_rect, r);
+            }
+        }
+        for c in &dl.charts {
+            let own = self.own_slot_for(c.motion_id);
+            if own != 0 && !c.tess.vertices.is_empty() {
+                let (mut x0, mut y0, mut x1, mut y1) = (
+                    f32::INFINITY,
+                    f32::INFINITY,
+                    f32::NEG_INFINITY,
+                    f32::NEG_INFINITY,
+                );
+                for v in &c.tess.vertices {
+                    x0 = x0.min(v.pos[0]);
+                    y0 = y0.min(v.pos[1]);
+                    x1 = x1.max(v.pos[0]);
+                    y1 = y1.max(v.pos[1]);
+                }
+                let r = self.clamp_to_same_motion_clip(
+                    dl,
+                    own,
+                    c.clip_id,
+                    outset_rect_raw([x0, y0, (x1 - x0).max(0.0), (y1 - y0).max(0.0)], [2.0; 4]),
+                );
+                self.meta[own as usize].extra_rect =
+                    union_phys_rect(self.meta[own as usize].extra_rect, r);
+            }
+        }
+        for g in &dl.chart_glows {
+            let own = self.own_slot_for(g.motion_id);
+            if own != 0 {
+                let raw = [
+                    g.bounds[0],
+                    g.bounds[1],
+                    (g.bounds[2] - g.bounds[0]).max(0.0),
+                    (g.bounds[3] - g.bounds[1]).max(0.0),
+                ];
+                let pad = fin_f32(g.max_r, 0.0).max(2.0);
+                let r = self.clamp_to_same_motion_clip(
+                    dl,
+                    own,
+                    g.clip_id,
+                    outset_rect_raw(raw, [pad; 4]),
+                );
+                self.meta[own as usize].extra_rect =
+                    union_phys_rect(self.meta[own as usize].extra_rect, r);
+            }
+        }
+        for bd in &dl.backdrop_blurs {
+            let own = self.own_slot_for(bd.motion_id);
+            if own != 0 {
+                let pad = (fin_f32(bd.blur_px, 0.0).max(0.0) * 2.5).ceil().max(16.0);
+                let r = self.clamp_to_same_motion_clip(
+                    dl,
+                    own,
+                    bd.clip_id,
+                    outset_rect_raw(bd.rect, [pad; 4]),
+                );
+                self.meta[own as usize].extra_rect =
+                    union_phys_rect(self.meta[own as usize].extra_rect, r);
+            }
+        }
     }
 
     pub fn refresh_from_timeline(&mut self, tl: &AnimationTimeline) -> bool {
@@ -1280,8 +1466,18 @@ impl MotionTable {
                     } else {
                         m.base_rect
                     };
-                    let old_r = transform_phys_rect(old_base, self.slots[idx].affine());
-                    let new_r = transform_phys_rect(new_base, next.affine());
+                    let old_local =
+                        union_phys_rect(m.extra_rect, outset_rect_raw(old_base, m.outset))
+                            .unwrap_or([0.0; 4]);
+                    let new_local =
+                        union_phys_rect(m.extra_rect, outset_rect_raw(new_base, m.outset))
+                            .unwrap_or([0.0; 4]);
+                    let old_r = outset_rect_raw(
+                        transform_phys_rect(old_local, self.slots[idx].affine()),
+                        [2.0; 4],
+                    );
+                    let new_r =
+                        outset_rect_raw(transform_phys_rect(new_local, next.affine()), [2.0; 4]);
                     dmg = union_phys_rect(union_phys_rect(dmg, old_r), new_r);
                 }
                 self.slots[idx] = next;
@@ -1310,6 +1506,18 @@ impl MotionTable {
     pub fn generation(&self) -> u64 {
         self.generation
     }
+}
+
+fn outset_rect_raw(r: [f32; 4], outset: [f32; 4]) -> [f32; 4] {
+    if r[2] <= 0.0 || r[3] <= 0.0 {
+        return [0.0; 4];
+    }
+    [
+        r[0] - outset[0],
+        r[1] - outset[1],
+        r[2] + outset[0] + outset[2],
+        r[3] + outset[1] + outset[3],
+    ]
 }
 
 fn transform_phys_rect(r: [f32; 4], aff: Affine2D) -> [f32; 4] {

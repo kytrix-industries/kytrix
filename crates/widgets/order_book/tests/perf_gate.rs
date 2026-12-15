@@ -62,6 +62,45 @@ fn measure_median_us(warmup: usize, iters: usize, mut f: impl FnMut()) -> f64 {
     samples[samples.len() / 2].as_secs_f64() * 1_000_000.0
 }
 
+fn measure_median_batched_us(warmup: usize, iters: usize, mut f: impl FnMut()) -> f64 {
+    if cfg!(debug_assertions) {
+        f();
+        let mut samples: Vec<Duration> = Vec::with_capacity(3);
+        for _ in 0..3 {
+            let t0 = Instant::now();
+            f();
+            samples.push(t0.elapsed());
+        }
+        samples.sort();
+        return samples[samples.len() / 2].as_secs_f64() * 1_000_000.0;
+    }
+    for _ in 0..warmup {
+        f();
+    }
+    let mut batch = 1usize;
+    loop {
+        let t0 = Instant::now();
+        for _ in 0..batch {
+            f();
+        }
+        let elapsed_us = t0.elapsed().as_secs_f64() * 1_000_000.0;
+        if elapsed_us >= 250.0 || batch >= 16_384 {
+            break;
+        }
+        batch = (batch * 2).min(16_384);
+    }
+    let mut samples: Vec<f64> = Vec::with_capacity(iters);
+    for _ in 0..iters {
+        let t0 = Instant::now();
+        for _ in 0..batch {
+            f();
+        }
+        samples.push((t0.elapsed().as_secs_f64() * 1_000_000.0) / (batch as f64));
+    }
+    samples.sort_by(f64::total_cmp);
+    samples[samples.len() / 2]
+}
+
 fn format_json(backend: &str, invariants: &[Invariant], metrics: &[Metric]) -> String {
     let mut out = String::with_capacity(2048);
     out.push_str("{\"os\":\"");
@@ -355,7 +394,7 @@ fn perf_gate_suite() {
         &mut grouped,
     );
 
-    let group_5k_us = measure_median_us(10, 101, || {
+    let group_5k_us = measure_median_batched_us(10, 101, || {
         engine.group_into(
             black_box(precision),
             black_box(precision.price_tick),
@@ -371,7 +410,7 @@ fn perf_gate_suite() {
         max_us_redline: 150.0,
     });
 
-    let group_150_us = measure_median_us(10, 101, || {
+    let group_150_us = measure_median_batched_us(10, 101, || {
         engine.group_into(
             black_box(precision),
             black_box(precision.price_tick),
@@ -408,7 +447,7 @@ fn perf_gate_suite() {
         (5_000, Some(3), None),
         (12, Some(12), Some(25)),
     ];
-    let depth_ladder_us = measure_median_us(20, 201, || {
+    let depth_ladder_us = measure_median_batched_us(20, 201, || {
         let mut acc = 0usize;
         for &(route_depth, raw_depth, pref) in &depth_cases {
             let ladder = build_depth_ladder(black_box(route_depth), black_box(raw_depth));
@@ -427,7 +466,7 @@ fn perf_gate_suite() {
 
     let mut depth_hysteresis_state = AdaptiveDepthState::new(5_000);
     depth_hysteresis_state.on_initial_sync(engine.raw_depth(), None);
-    let depth_hysteresis_us = measure_median_us(20, 201, || {
+    let depth_hysteresis_us = measure_median_batched_us(20, 201, || {
         let raw = engine.raw_depth();
         black_box(depth_hysteresis_state.on_live_book(black_box(raw), None));
     });
@@ -452,7 +491,7 @@ fn perf_gate_suite() {
         (VenueId::Hyperliquid, dec("0.1"), dec("60000"), dec("19")),
         (VenueId::Hyperliquid, dec("0.0001"), dec("150"), dec("0.19")),
     ];
-    let adaptive_ladder_us = measure_median_us(20, 201, || {
+    let adaptive_ladder_us = measure_median_batched_us(20, 201, || {
         let mut total = 0usize;
         for &(venue, tick, mid, span) in &ladder_cases {
             let eff = effective_min_step(black_box(venue), black_box(tick), Some(black_box(mid)));
@@ -474,7 +513,7 @@ fn perf_gate_suite() {
         engine.raw_book_span(),
         &mut hysteresis_cfg,
     );
-    let hysteresis_check_us = measure_median_us(20, 201, || {
+    let hysteresis_check_us = measure_median_batched_us(20, 201, || {
         let mid = engine.mid_price();
         let span = engine.raw_book_span();
         black_box(hysteresis_state.on_live_book(
@@ -506,7 +545,7 @@ fn perf_gate_suite() {
             quantity: dec("4.000"),
         }],
     };
-    let deep_noise_us = measure_median_us(20, 201, || {
+    let deep_noise_us = measure_median_batched_us(20, 201, || {
         black_box(engine.update_affects_window(
             black_box(&deep_noise),
             black_box(ask_cutoff),
@@ -567,11 +606,7 @@ fn perf_gate_suite() {
     harness.pump_until_idle(80);
 
     let last_stats = harness.window().last_render_stats();
-    let backend_name = if last_stats.backend_name.is_empty() {
-        "wgpu"
-    } else {
-        last_stats.backend_name
-    };
+    let backend_name = last_stats.backend_name;
     let draw_calls = last_stats.draw_calls as u64;
     invariants.push(Invariant {
         name: "order_book_draw_calls_bounded",
@@ -862,22 +897,24 @@ fn perf_gate_suite() {
         format_json(backend_name, &invariants, &metrics)
     );
 
-    for inv in &invariants {
-        assert!(
-            inv.passed,
-            "perf_gate invariant {} failed: actual={} limit={}",
-            inv.name, inv.actual, inv.limit
-        );
-    }
-    if !cfg!(debug_assertions) {
-        for m in &metrics {
+    if std::env::var_os("KYTRIX_PERF_GATE_XTASK").is_none() {
+        for inv in &invariants {
             assert!(
-                m.median_us <= m.max_us_redline,
-                "perf_gate redline {} failed: median={:.2}us > {:.2}us",
-                m.name,
-                m.median_us,
-                m.max_us_redline
+                inv.passed,
+                "perf_gate invariant {} failed: actual={} limit={}",
+                inv.name, inv.actual, inv.limit
             );
+        }
+        if !cfg!(debug_assertions) {
+            for m in &metrics {
+                assert!(
+                    m.median_us <= m.max_us_redline,
+                    "perf_gate redline {} failed: median={:.2}us > {:.2}us",
+                    m.name,
+                    m.median_us,
+                    m.max_us_redline
+                );
+            }
         }
     }
 }

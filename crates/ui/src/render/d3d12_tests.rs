@@ -4,29 +4,31 @@ use bytes::Bytes;
 use windows::{
     Win32::{
         Foundation::{
-            CloseHandle, DXGI_STATUS_OCCLUDED, E_FAIL, HWND, INVALID_HANDLE_VALUE, S_FALSE, S_OK,
+            CloseHandle, DXGI_STATUS_OCCLUDED, E_FAIL, HWND, INVALID_HANDLE_VALUE, RECT, S_FALSE,
+            S_OK,
         },
         Graphics::{
+            Direct3D::ID3DBlob,
             Direct3D12::{
-                D3D_SHADER_MODEL_6_5, D3D_SHADER_MODEL_6_6, D3D12_RESOURCE_BINDING_TIER_2,
-                D3D12_RESOURCE_BINDING_TIER_3, D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET,
-                D3D12_RESOURCE_STATE_PRESENT, ID3D12Device,
+                D3D_SHADER_MODEL_6_5, D3D_SHADER_MODEL_6_6, D3D12_HEAP_TYPE_DEFAULT,
+                D3D12_RESOURCE_BINDING_TIER_2, D3D12_RESOURCE_BINDING_TIER_3,
+                D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET, D3D12_RESOURCE_STATE_COMMON,
+                D3D12_RESOURCE_STATE_PRESENT, D3D12SerializeVersionedRootSignature, ID3D12Device,
+                ID3D12Resource,
             },
             Dxgi::{
                 Common::DXGI_FORMAT_R8G8B8A8_UNORM_SRGB, DXGI_ERROR_DEVICE_REMOVED,
-                DXGI_ERROR_DEVICE_RESET, DXGI_PRESENT, DXGI_PRESENT_ALLOW_TEARING,
-                DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING,
-                DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT,
+                DXGI_ERROR_DEVICE_RESET,
             },
         },
-        System::Threading::{CreateEventW, SetEvent},
+        System::Threading::{CreateEventW, CreateSemaphoreW, SetEvent},
     },
     core::HRESULT,
 };
 
 use crate::{
     animation::{MotionTable, NodeMotionSnapshot},
-    app::{App, quantize_damage_px},
+    app::{App, DamageState, quantize_damage_px},
     chart::{GpuChartGlow, GpuChartVertex, TessellatedChart},
     color::Color,
     error::RenderError,
@@ -35,7 +37,7 @@ use crate::{
     platform::windows::window::{WIN32_GUI_TEST_LOCK, Win32Window},
     render::{
         capacity::{
-            AUX_TARGET_QUANTUM, BackendMode, BufferDamage, DamageTracker, SURFACE_CAPACITY_QUANTUM,
+            AUX_TARGET_QUANTUM, BackendMode, DamageTracker, SURFACE_CAPACITY_QUANTUM,
             clamp_u32_rect, device_init_err, expand_u32_rect_for_f32, quantize_aux_capacity,
             quantize_surface_capacity, readback_err, rect_u32_overlaps_f32_padded,
             rects_overlap_padded, select_adapter_mode, should_trim_capacity, surface_err,
@@ -44,22 +46,37 @@ use crate::{
         d3d12::{
             device::{
                 acquire_context_slot, acquire_shared_context, check_sm66_and_tier3,
-                create_context_with, enum_adapter_with_flag, find_first_hardware_adapter,
-                open_d3d12_device_with,
+                create_context_with, create_context_with_full_ops, create_context_with_ops,
+                d3d_init_err, enum_adapter_with_flag, enum_adapter_with_flag_ops,
+                evict_shared_context, find_first_hardware_adapter, open_d3d12_device_with,
+                open_system_device_with,
             },
             memory::{
-                DescriptorTable, FrameRing, FrameUploadArena, GpuMemoryTracker, TrackedResource,
-                create_committed_texture2d, transition_resource,
+                DescriptorTable, FrameRing, FrameUploadArena, GpuMemoryTracker,
+                PERSISTENT_SRV_CAPACITY, RTV_CAPACITY, TRANSIENT_SRV_PER_FRAME, TrackedResource,
+                alloc_mapped_upload, begin_frame_reset_with, checked_rgba8_upload_layout,
+                create_committed_buffer, create_committed_texture2d, create_direct_cmd_list_with,
+                create_query_heap_with, create_query_readback_with, map_write_only_with,
+                require_com, submit_cmd_list_with, transition_resource,
             },
-            renderer::D3d12Renderer,
+            pipeline::{
+                create_all_pipelines_with, create_universal_root_signature,
+                create_universal_root_signature_with, pipeline_err, serialize_root_sig_with,
+            },
+            renderer::{
+                D3d12Renderer, backdrop_world_rect, d3d_readback_err, evict_on_removed,
+                expand_rect_over_backdrops,
+            },
             swapchain::{
-                D3d12Presenter, PresentAcquire, PresentStatus, SwapFrame, acquire_from_wait_result,
-                acquire_waitable_slot, classify_present_hr, close_waitable_handle,
-                finish_dcomp_present_hr, finish_present_hr, handle_present_status,
-                select_direct_flip_present_flags, select_direct_flip_swapchain_flags,
+                D3d12Presenter, DCompSwapChainPresenter, PresentAcquire, PresentStatus,
+                SWAPCHAIN_BUFFER_COUNT, SwapFrame, acquire_back_buffers_with,
+                acquire_from_wait_result, acquire_waitable_slot, alloc_rtv_slots,
+                checked_dirty_rect, classify_present_hr, close_waitable_handle,
+                create_dcomp_swapchain_with, drain_waitable_tokens, finish_dcomp_present_hr,
+                finish_present_hr, handle_present_status,
             },
         },
-        types::RendererBackend,
+        types::{RenderDamage, RendererBackend},
     },
     resources::{DecodedImage, ResourceId},
     runtime::types::{Dispatcher, WindowConfig},
@@ -116,10 +133,11 @@ fn backend_trait_defaults_capacity_helpers_and_damage_tracker_covered() {
     let dl = DisplayList::default();
     let mot = MotionTable::default();
     let mut atl = GlyphAtlas::default();
-    mb.set_frame_damage(Some([0, 0, 8, 8]));
+    mb.set_frame_damage(RenderDamage::Partial([0, 0, 8, 8]));
     mb.set_in_modal_loop(true);
-    mb.resize_surface(10, 10);
-    mb.trim_idle_resources();
+    mb.resize_surface(10, 10).unwrap();
+    mb.trim_idle_resources().unwrap();
+    assert_eq!(mb.last_gpu_time_us(), 0.0);
     assert!(mb.render_motion_only(&dl, &mot, &mut atl).is_ok());
     assert_eq!(mb.completed_fence(), 1);
     assert_eq!(mb.backend_name(), "minimal");
@@ -214,63 +232,53 @@ fn backend_trait_defaults_capacity_helpers_and_damage_tracker_covered() {
         expand_u32_rect_for_f32([10, 10, 10, 10], [20.0, 20.0, 10.0, 10.0], 4.0, (100, 100)),
         [10, 10, 24, 24]
     );
-    assert_eq!(quantize_damage_px(None, [100, 100]), None);
     assert_eq!(
-        quantize_damage_px(Some([0.0, 0.0, 100.0, 100.0]), [100, 100]),
-        None
+        quantize_damage_px(DamageState::Empty, [100, 100]),
+        RenderDamage::Empty
     );
     assert_eq!(
-        quantize_damage_px(Some([100.0, 100.0, 0.0, 0.0]), [100, 100]),
-        None
+        quantize_damage_px(DamageState::Full, [100, 100]),
+        RenderDamage::Full
     );
     assert_eq!(
-        quantize_damage_px(Some([10.4, 20.2, 30.1, 40.3]), [100, 100]),
-        Some([10, 20, 31, 41])
+        quantize_damage_px(DamageState::Partial([0.0, 0.0, 100.0, 100.0]), [100, 100]),
+        RenderDamage::Full
     );
-
-    let mut bd = BufferDamage::Clean;
-    bd.union_with(Some([10, 10, 20, 20]));
-    assert_eq!(bd.into_render_rect((100, 100)), Some([10, 10, 20, 20]));
-    bd.union_with(Some([20, 20, 20, 20]));
-    assert_eq!(bd.into_render_rect((100, 100)), Some([10, 10, 30, 30]));
-    bd.union_with(Some([0, 0, 95, 95]));
-    assert_eq!(bd.into_render_rect((100, 100)), None);
-    bd.union_with(None);
-    assert_eq!(bd.into_render_rect((100, 100)), None);
-    assert_eq!(BufferDamage::Clean.into_render_rect((100, 100)), None);
     assert_eq!(
-        BufferDamage::Rect([200, 200, 10, 10]).into_render_rect((100, 100)),
-        None
+        quantize_damage_px(DamageState::Partial([100.0, 100.0, 0.0, 0.0]), [100, 100]),
+        RenderDamage::Empty
+    );
+    assert_eq!(
+        quantize_damage_px(DamageState::Partial([10.4, 20.2, 30.1, 40.3]), [100, 100]),
+        RenderDamage::Partial([10, 20, 31, 41])
     );
 
     let mut tracker = DamageTracker::new(3);
-    tracker.record_frame_damage(Some([10, 10, 20, 20]));
-    assert_eq!(tracker.render_rect_for(0, (200, 200)), None);
-    assert_eq!(
-        tracker.present_rect_for(Some([10, 10, 20, 20]), (200, 200)),
-        None
-    );
+    tracker.record_frame_damage(RenderDamage::Partial([10, 10, 20, 20]));
+    assert_eq!(tracker.render_rect_for(0, (200, 200)), RenderDamage::Full);
+    assert_eq!(tracker.present_rect_for((200, 200)), RenderDamage::Full);
     tracker.mark_rendered(0);
-    tracker.record_frame_damage(Some([30, 10, 20, 20]));
+    tracker.mark_presented();
+    tracker.record_frame_damage(RenderDamage::Partial([30, 10, 20, 20]));
     tracker.mark_rendered(1);
-    tracker.record_frame_damage(Some([50, 10, 20, 20]));
+    tracker.record_frame_damage(RenderDamage::Partial([50, 10, 20, 20]));
     tracker.mark_rendered(2);
-    tracker.record_frame_damage(Some([70, 10, 20, 20]));
+    tracker.record_frame_damage(RenderDamage::Partial([70, 10, 20, 20]));
     assert_eq!(
         tracker.render_rect_for(0, (200, 200)),
-        Some([30, 10, 60, 20])
+        RenderDamage::Partial([30, 10, 60, 20])
     );
     assert_eq!(
-        tracker.present_rect_for(Some([70, 10, 20, 20]), (200, 200)),
-        Some([70, 10, 20, 20])
+        tracker.present_rect_for((200, 200)),
+        RenderDamage::Partial([30, 10, 60, 20])
     );
-    assert_eq!(
-        tracker.present_rect_for(Some([250, 250, 20, 20]), (200, 200)),
-        None
-    );
-    assert_eq!(tracker.present_rect_for(None, (200, 200)), None);
+    tracker.mark_rendered(0);
+    tracker.mark_presented();
+    tracker.record_frame_damage(RenderDamage::Empty);
+    assert_eq!(tracker.render_rect_for(0, (200, 200)), RenderDamage::Empty);
+    assert_eq!(tracker.present_rect_for((200, 200)), RenderDamage::Empty);
     tracker.invalidate_all();
-    assert_eq!(tracker.render_rect_for(0, (200, 200)), None);
+    assert_eq!(tracker.render_rect_for(0, (200, 200)), RenderDamage::Full);
 }
 
 #[test]
@@ -311,18 +319,106 @@ fn d3d12_device_capability_and_present_hr_classification_covered() {
     let ctx_ok = acquire_shared_context(BackendMode::Software).expect("warp ctx");
     assert!(enum_adapter_with_flag(&ctx_ok.factory, 999).is_err());
     assert!(
+        enum_adapter_with_flag_ops(
+            &mut || Err(windows::core::Error::from_hresult(E_FAIL)),
+            &mut |_| unreachable!(),
+        )
+        .is_err()
+    );
+    assert!(
+        enum_adapter_with_flag_ops(
+            &mut || unsafe { ctx_ok.factory.EnumWarpAdapter() },
+            &mut |_| { Err(windows::core::Error::from_hresult(E_FAIL)) },
+        )
+        .is_err()
+    );
+    assert!(
+        open_system_device_with(&ctx_ok.factory, true, &mut |_| {
+            Err(windows::core::Error::from_hresult(E_FAIL))
+        })
+        .is_err()
+    );
+    assert!(
         open_d3d12_device_with(&mut || Err(windows::core::Error::from_hresult(E_FAIL))).is_none()
     );
     assert!(open_d3d12_device_with(&mut || Ok(None)).is_none());
+
     let mut cache_slot = None;
-    assert!(acquire_context_slot(&mut cache_slot, &mut || Err(RenderError::NoAdapter)).is_err());
-    assert!(acquire_context_slot(&mut cache_slot, &mut || Ok(Arc::clone(&ctx_ok))).is_ok());
-    assert!(acquire_context_slot(&mut cache_slot, &mut || Err(RenderError::NoAdapter)).is_ok());
+    assert!(
+        acquire_context_slot(&mut cache_slot, &mut |_| true, &mut || {
+            Err(RenderError::NoAdapter)
+        })
+        .is_err()
+    );
+    assert!(
+        acquire_context_slot(&mut cache_slot, &mut |_| true, &mut || {
+            Ok(Arc::clone(&ctx_ok))
+        })
+        .is_ok()
+    );
+    assert!(
+        acquire_context_slot(&mut cache_slot, &mut |_| true, &mut || {
+            Err(RenderError::NoAdapter)
+        })
+        .is_ok()
+    );
+    assert!(
+        acquire_context_slot(&mut cache_slot, &mut |_| false, &mut || {
+            Ok(Arc::clone(&ctx_ok))
+        })
+        .is_ok()
+    );
+    evict_shared_context(&ctx_ok);
+    let ctx_rebuilt = acquire_shared_context(BackendMode::Software).expect("warp ctx rebuilt");
+    assert!(!Arc::ptr_eq(&ctx_ok, &ctx_rebuilt));
 
     let err_ctx = create_context_with(BackendMode::Hardware, &mut |_, _| {
         Err(RenderError::NoAdapter)
     });
     assert!(matches!(err_ctx, Err(RenderError::NoAdapter)));
+    assert!(
+        create_context_with_ops(
+            BackendMode::Software,
+            &mut || Err(RenderError::DeviceInit("factory fail".into())),
+            &mut |_, _| unreachable!(),
+            &mut |_, _| unreachable!(),
+        )
+        .is_err()
+    );
+    assert!(
+        create_context_with_ops(
+            BackendMode::Software,
+            &mut || Ok(ctx_rebuilt.factory.clone()),
+            &mut |_, _| Ok(ctx_rebuilt.device.clone()),
+            &mut |_, _| Err(RenderError::DeviceInit("queue fail".into())),
+        )
+        .is_err()
+    );
+    assert!(
+        create_universal_root_signature_with(
+            &mut |_| Err(RenderError::DeviceInit("ser fail".into())),
+            &mut |_| unreachable!(),
+        )
+        .is_err()
+    );
+    assert!(
+        create_universal_root_signature_with(
+            &mut |desc| {
+                let mut blob: Option<ID3DBlob> = None;
+                unsafe { D3D12SerializeVersionedRootSignature(desc, &mut blob, None) }.unwrap();
+                Ok(blob.unwrap())
+            },
+            &mut |_| Err(RenderError::DeviceInit("create rs fail".into())),
+        )
+        .is_err()
+    );
+    let rs = create_universal_root_signature(&ctx_rebuilt.device).expect("root sig");
+    assert!(
+        create_all_pipelines_with(&rs, &mut |_| {
+            Err(RenderError::DeviceInit("pso fail".into()))
+        })
+        .is_err()
+    );
 
     assert!(classify_present_hr(S_OK) == PresentStatus::Presented);
     assert!(classify_present_hr(S_FALSE) == PresentStatus::Presented);
@@ -335,29 +431,17 @@ fn d3d12_device_capability_and_present_hr_classification_covered() {
     assert!(handle_present_status(PresentStatus::DeviceLost).is_err());
     assert!(handle_present_status(PresentStatus::Error(HRESULT(-1))).is_err());
 
-    assert_eq!(
-        select_direct_flip_swapchain_flags(true),
-        DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT | DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING
-    );
-    assert_eq!(
-        select_direct_flip_swapchain_flags(false),
-        DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT
-    );
-    assert_eq!(
-        select_direct_flip_present_flags(true),
-        DXGI_PRESENT_ALLOW_TEARING
-    );
-    assert_eq!(select_direct_flip_present_flags(false), DXGI_PRESENT(0));
-
     let mut wn = false;
     assert!(finish_present_hr(&mut wn, S_OK).unwrap());
     assert!(wn);
     assert!(!finish_present_hr(&mut wn, DXGI_STATUS_OCCLUDED).unwrap());
+    assert!(!wn);
     assert!(finish_present_hr(&mut wn, DXGI_ERROR_DEVICE_REMOVED).is_err());
 
     let mut committed = 0u32;
     let mut pending = true;
     assert!(finish_dcomp_present_hr(&mut wn, &mut pending, S_OK, &mut || committed += 1).unwrap());
+    assert!(wn);
     assert_eq!(committed, 1);
     assert!(!pending);
     pending = true;
@@ -367,6 +451,7 @@ fn d3d12_device_capability_and_present_hr_classification_covered() {
         })
         .unwrap()
     );
+    assert!(!wn);
     assert_eq!(committed, 1);
     assert!(pending);
     assert!(
@@ -398,10 +483,75 @@ fn d3d12_device_capability_and_present_hr_classification_covered() {
     unsafe {
         let _ = CloseHandle(ev);
     }
+
+    let mut pend_invalid = 2u32;
+    assert_eq!(
+        drain_waitable_tokens(INVALID_HANDLE_VALUE, &mut pend_invalid),
+        0
+    );
+    assert_eq!(pend_invalid, 0);
+    let sem = unsafe { CreateSemaphoreW(None, 2, 2, None) }.expect("sem");
+    let mut pend = 3u32;
+    assert_eq!(drain_waitable_tokens(sem, &mut pend), 2);
+    assert_eq!(pend, 1);
+    unsafe {
+        let _ = CloseHandle(sem);
+    }
+
+    assert_eq!(checked_dirty_rect(None, (100, 100)), None);
+    assert_eq!(
+        checked_dirty_rect(Some([0, 0, 10, 10]), (u32::MAX, 100)),
+        None
+    );
+    assert_eq!(
+        checked_dirty_rect(Some([u32::MAX, 0, 10, 10]), (100, 100)),
+        None
+    );
+    assert_eq!(
+        checked_dirty_rect(Some([10, 10, u32::MAX, 10]), (100, 100)),
+        None
+    );
+    assert_eq!(
+        checked_dirty_rect(Some([120, 10, 10, 10]), (100, 100)),
+        None
+    );
+    assert_eq!(
+        checked_dirty_rect(Some([50, 50, 80, 80]), (100, 100)),
+        Some(RECT {
+            left: 50,
+            top: 50,
+            right: 100,
+            bottom: 100,
+        })
+    );
+
     assert!(matches!(
         acquire_from_wait_result(false, &mut || unreachable!()),
         PresentAcquire::Skip
     ));
+
+    let desc_ok = DescriptorTable::new(&ctx_rebuilt.device).expect("desc");
+    let tracker_sw = Arc::new(GpuMemoryTracker::default());
+    let slots = [0u32; SWAPCHAIN_BUFFER_COUNT];
+    assert!(
+        acquire_back_buffers_with(
+            &ctx_rebuilt.device,
+            &tracker_sw,
+            &desc_ok,
+            &slots,
+            &mut |_| Err(RenderError::Surface("get buffer fail".into())),
+        )
+        .is_err()
+    );
+    assert!(
+        create_dcomp_swapchain_with(
+            &mut || Err(RenderError::Surface("sc fail".into())),
+            &mut |_| unreachable!(),
+            &mut |_| unreachable!(),
+            &mut |_| unreachable!(),
+        )
+        .is_err()
+    );
 }
 
 #[test]
@@ -409,27 +559,312 @@ fn d3d12_upload_arena_growth_and_descriptor_recycling_covered() {
     let ctx = acquire_shared_context(BackendMode::Software).expect("warp context");
     assert_eq!(ctx.backend_label, "D3D12(WARP)");
     let tracker = Arc::new(GpuMemoryTracker::default());
-    let mut arena = FrameUploadArena::new(&ctx.device, &tracker, 256);
+    assert!(
+        create_committed_buffer(
+            &ctx.device,
+            &tracker,
+            u64::MAX,
+            D3D12_HEAP_TYPE_DEFAULT,
+            D3D12_RESOURCE_STATE_COMMON,
+        )
+        .is_err()
+    );
+    assert!(require_com::<ID3D12Resource>(None, "missing").is_err());
+    assert!(map_write_only_with(&mut |_| Err(RenderError::Surface("map fail".into()))).is_err());
+
+    assert!(checked_rgba8_upload_layout(0, 4, 0).is_err());
+    assert!(checked_rgba8_upload_layout(4, 0, 0).is_err());
+    assert!(checked_rgba8_upload_layout(u32::MAX, 1, 0).is_err());
+    assert!(checked_rgba8_upload_layout(1_000_000_000, u32::MAX, 0).is_err());
+    assert!(checked_rgba8_upload_layout(16385, 1, 16385 * 4).is_err());
+    assert!(checked_rgba8_upload_layout(2, 2, 4).is_err());
+    assert!(checked_rgba8_upload_layout(2, 2, 16).is_ok());
+
+    let mut arena = FrameUploadArena::new(&ctx.device, &tracker, 256).expect("arena");
     let mut retired: Vec<TrackedResource> = Vec::new();
     let big = vec![42u8; 3 * 1024 * 1024];
-    let (_, off0) = arena.write_bytes(&ctx.device, &tracker, &mut retired, 16, &big);
+    let (_, off0) = arena
+        .write_bytes(&ctx.device, &tracker, &mut retired, 16, &big)
+        .expect("big write");
     assert_eq!(off0, 0);
     assert_eq!(retired.len(), 1);
-    let (_, off_empty) = arena.write_bytes(&ctx.device, &tracker, &mut retired, 16, &[]);
+    let (_, off_empty) = arena
+        .write_bytes(&ctx.device, &tracker, &mut retired, 16, &[])
+        .expect("empty write");
     assert!(off_empty >= big.len() as u64);
+    assert!(
+        arena
+            .alloc_rgba8_upload(
+                &ctx.device,
+                &tracker,
+                &mut retired,
+                2,
+                2,
+                DXGI_FORMAT_R8G8B8A8_UNORM_SRGB,
+                &[0u8; 4],
+            )
+            .is_err()
+    );
+    assert!(
+        arena
+            .write_bytes(&ctx.device, &tracker, &mut retired, 16, &[])
+            .is_ok()
+    );
+    assert!(
+        arena
+            .alloc_rgba8_upload(
+                &ctx.device,
+                &tracker,
+                &mut retired,
+                2,
+                2,
+                DXGI_FORMAT_R8G8B8A8_UNORM_SRGB,
+                &[0u8; 16],
+            )
+            .is_ok()
+    );
     arena.reset();
     retired.clear();
 
-    let mut desc = DescriptorTable::new(&ctx.device);
-    let s0 = desc.alloc_persistent_srv();
-    desc.free_persistent_srv(s0);
-    assert_eq!(desc.alloc_persistent_srv(), s0);
-    let r0 = desc.alloc_rtv();
+    assert!(
+        DescriptorTable::new_with(
+            &ctx.device,
+            &mut |_| Err(RenderError::Surface("srv heap fail".into())),
+            &mut |_| unreachable!(),
+        )
+        .is_err()
+    );
+    assert!(
+        DescriptorTable::new_with(
+            &ctx.device,
+            &mut |d| unsafe { ctx.device.CreateDescriptorHeap(d) }.map_err(surface_err),
+            &mut |_| Err(RenderError::Surface("rtv heap fail".into())),
+        )
+        .is_err()
+    );
+
+    let mut desc = DescriptorTable::new(&ctx.device).expect("desc table");
+    let s0 = desc.alloc_persistent_srv(0).unwrap();
+    desc.defer_free_persistent_srv(s0, 0);
+    desc.recycle_retired_srvs(0);
+    assert_eq!(desc.alloc_persistent_srv(0).unwrap(), s0);
+    desc.defer_free_persistent_srv(s0, 5);
+    assert_ne!(desc.alloc_persistent_srv(4).unwrap(), s0);
+    desc.recycle_retired_srvs(4);
+    desc.recycle_retired_srvs(5);
+    assert_eq!(desc.alloc_persistent_srv(5).unwrap(), s0);
+    for _ in 2..PERSISTENT_SRV_CAPACITY {
+        let _ = desc.alloc_persistent_srv(5).unwrap();
+    }
+    assert!(desc.alloc_persistent_srv(5).is_err());
+    desc.defer_free_persistent_srv(s0, 10);
+    assert!(desc.alloc_persistent_srv(9).is_err());
+    assert_eq!(desc.alloc_persistent_srv(10).unwrap(), s0);
+
+    let r0 = desc.alloc_rtv().unwrap();
     desc.free_rtv(r0);
-    assert_eq!(desc.alloc_rtv(), r0);
-    let t0 = desc.alloc_transient_srv(0);
+    assert_eq!(desc.alloc_rtv().unwrap(), r0);
+    for _ in 1..RTV_CAPACITY {
+        let _ = desc.alloc_rtv().unwrap();
+    }
+    assert!(desc.alloc_rtv().is_err());
+
+    let t0 = desc.alloc_transient_srv(0).unwrap();
+    for _ in 1..TRANSIENT_SRV_PER_FRAME {
+        let _ = desc.alloc_transient_srv(0).unwrap();
+    }
+    assert!(desc.alloc_transient_srv(0).is_err());
     desc.reset_transient_srv(0);
-    assert_eq!(desc.alloc_transient_srv(0), t0);
+    assert_eq!(desc.alloc_transient_srv(0).unwrap(), t0);
+
+    assert!(
+        FrameRing::new_with(
+            &ctx.device,
+            &tracker,
+            &mut || Err(RenderError::Surface("alloc fail".into())),
+            &mut |_| unreachable!(),
+            &mut || unreachable!(),
+            &mut || unreachable!(),
+            &mut || unreachable!(),
+            &mut || unreachable!(),
+        )
+        .is_err()
+    );
+    assert!(
+        FrameRing::new_with(
+            &ctx.device,
+            &tracker,
+            &mut || unsafe {
+                ctx.device.CreateCommandAllocator(
+                    windows::Win32::Graphics::Direct3D12::D3D12_COMMAND_LIST_TYPE_DIRECT,
+                )
+            }
+            .map_err(surface_err),
+            &mut |_| Err(RenderError::Surface("cmd fail".into())),
+            &mut || unreachable!(),
+            &mut || unreachable!(),
+            &mut || unreachable!(),
+            &mut || unreachable!(),
+        )
+        .is_err()
+    );
+    assert!(
+        FrameRing::new_with(
+            &ctx.device,
+            &tracker,
+            &mut || unsafe {
+                ctx.device.CreateCommandAllocator(
+                    windows::Win32::Graphics::Direct3D12::D3D12_COMMAND_LIST_TYPE_DIRECT,
+                )
+            }
+            .map_err(surface_err),
+            &mut |a| unsafe {
+                ctx.device.CreateCommandList(
+                    0,
+                    windows::Win32::Graphics::Direct3D12::D3D12_COMMAND_LIST_TYPE_DIRECT,
+                    a,
+                    None,
+                )
+            }
+            .map_err(surface_err),
+            &mut || Err(RenderError::Surface("fence fail".into())),
+            &mut || unreachable!(),
+            &mut || unreachable!(),
+            &mut || unreachable!(),
+        )
+        .is_err()
+    );
+    assert!(
+        FrameRing::new_with(
+            &ctx.device,
+            &tracker,
+            &mut || unsafe {
+                ctx.device.CreateCommandAllocator(
+                    windows::Win32::Graphics::Direct3D12::D3D12_COMMAND_LIST_TYPE_DIRECT,
+                )
+            }
+            .map_err(surface_err),
+            &mut |a| unsafe {
+                ctx.device.CreateCommandList(
+                    0,
+                    windows::Win32::Graphics::Direct3D12::D3D12_COMMAND_LIST_TYPE_DIRECT,
+                    a,
+                    None,
+                )
+            }
+            .map_err(surface_err),
+            &mut || unsafe {
+                ctx.device.CreateFence(
+                    0,
+                    windows::Win32::Graphics::Direct3D12::D3D12_FENCE_FLAG_NONE,
+                )
+            }
+            .map_err(surface_err),
+            &mut || Err(RenderError::Surface("event fail".into())),
+            &mut || unreachable!(),
+            &mut || unreachable!(),
+        )
+        .is_err()
+    );
+    assert!(
+        FrameRing::new_with(
+            &ctx.device,
+            &tracker,
+            &mut || unsafe {
+                ctx.device.CreateCommandAllocator(
+                    windows::Win32::Graphics::Direct3D12::D3D12_COMMAND_LIST_TYPE_DIRECT,
+                )
+            }
+            .map_err(surface_err),
+            &mut |a| unsafe {
+                ctx.device.CreateCommandList(
+                    0,
+                    windows::Win32::Graphics::Direct3D12::D3D12_COMMAND_LIST_TYPE_DIRECT,
+                    a,
+                    None,
+                )
+            }
+            .map_err(surface_err),
+            &mut || unsafe {
+                ctx.device.CreateFence(
+                    0,
+                    windows::Win32::Graphics::Direct3D12::D3D12_FENCE_FLAG_NONE,
+                )
+            }
+            .map_err(surface_err),
+            &mut || unsafe { CreateEventW(None, false, false, None) }.map_err(surface_err),
+            &mut || Err(RenderError::Surface("qh fail".into())),
+            &mut || unreachable!(),
+        )
+        .is_err()
+    );
+    assert!(
+        FrameRing::new_with(
+            &ctx.device,
+            &tracker,
+            &mut || unsafe {
+                ctx.device.CreateCommandAllocator(
+                    windows::Win32::Graphics::Direct3D12::D3D12_COMMAND_LIST_TYPE_DIRECT,
+                )
+            }
+            .map_err(surface_err),
+            &mut |a| unsafe {
+                ctx.device.CreateCommandList(
+                    0,
+                    windows::Win32::Graphics::Direct3D12::D3D12_COMMAND_LIST_TYPE_DIRECT,
+                    a,
+                    None,
+                )
+            }
+            .map_err(surface_err),
+            &mut || unsafe {
+                ctx.device.CreateFence(
+                    0,
+                    windows::Win32::Graphics::Direct3D12::D3D12_FENCE_FLAG_NONE,
+                )
+            }
+            .map_err(surface_err),
+            &mut || unsafe { CreateEventW(None, false, false, None) }.map_err(surface_err),
+            &mut || {
+                let qd = windows::Win32::Graphics::Direct3D12::D3D12_QUERY_HEAP_DESC {
+                    Type: windows::Win32::Graphics::Direct3D12::D3D12_QUERY_HEAP_TYPE_TIMESTAMP,
+                    Count: 4,
+                    NodeMask: 0,
+                };
+                let mut qh: Option<windows::Win32::Graphics::Direct3D12::ID3D12QueryHeap> = None;
+                unsafe { ctx.device.CreateQueryHeap(&qd, &mut qh) }.map_err(surface_err)?;
+                require_com(qh, "query heap")
+            },
+            &mut || Err(RenderError::Surface("qrb fail".into())),
+        )
+        .is_err()
+    );
+    assert!(
+        begin_frame_reset_with(
+            &mut || Err(RenderError::Surface("reset alloc fail".into())),
+            &mut || Ok(()),
+        )
+        .is_err()
+    );
+    assert!(
+        begin_frame_reset_with(&mut || Ok(()), &mut || Err(RenderError::Surface(
+            "reset cmd fail".into()
+        )),)
+        .is_err()
+    );
+    assert!(
+        submit_cmd_list_with(
+            &mut || Err(RenderError::Surface("close fail".into())),
+            &mut || Ok(()),
+        )
+        .is_err()
+    );
+    assert!(
+        submit_cmd_list_with(&mut || Ok(()), &mut || Err(RenderError::Surface(
+            "signal fail".into()
+        )),)
+        .is_err()
+    );
 }
 
 #[test]
@@ -780,7 +1215,7 @@ fn d3d12_partial_damage_scissor_matches_full_frame_bitwise_and_handles_backdrop_
     assert_eq!(partial.partial_scissor_frames(), 0);
 
     let dl1 = build_dl(2, Color::hex(0xF43F5E), false);
-    partial.set_frame_damage(Some([158, 158, 68, 52]));
+    partial.set_frame_damage(RenderDamage::Partial([158, 158, 68, 52]));
     partial.render_frame(&dl1, &motion, &mut atlas_p).unwrap();
     full.render_frame(&dl1, &motion, &mut atlas_f).unwrap();
     assert_eq!(partial.partial_scissor_frames(), 1);
@@ -792,12 +1227,18 @@ fn d3d12_partial_damage_scissor_matches_full_frame_bitwise_and_handles_backdrop_
     assert_eq!(diff.differing_pixels, 0);
 
     let dl2 = build_dl(3, Color::hex(0xF59E0B), true);
-    partial.set_frame_damage(Some([160, 160, 64, 48]));
+    partial.set_frame_damage(RenderDamage::Partial([160, 160, 64, 48]));
     partial.render_frame(&dl2, &motion, &mut atlas_p).unwrap();
     full.render_frame(&dl2, &motion, &mut atlas_f).unwrap();
     let img_p2 = partial.readback().unwrap();
     let img_f2 = full.readback().unwrap();
     assert_eq!(img_p2.diff(&img_f2, 1).unwrap().differing_pixels, 0);
+
+    let dl3 = build_dl(4, Color::hex(0xF59E0B), true);
+    partial.set_frame_damage(RenderDamage::Empty);
+    let empty_stats = partial.render_frame(&dl3, &motion, &mut atlas_p).unwrap();
+    assert!(!empty_stats.skipped);
+    assert_eq!(empty_stats.draw_calls, 0);
 }
 
 #[test]
@@ -860,7 +1301,7 @@ fn d3d12_pooled_margin_clear_image_cache_eviction_unclosed_layer_and_trim() {
     dl_small.reset([120, 80], bg);
     dl_small.generation = 5;
     hr.render_frame(&dl_small, &motion, &mut atlas).unwrap();
-    hr.trim_idle_resources();
+    hr.trim_idle_resources().unwrap();
     assert!(hr.committed_gpu_bytes() < bytes_peak);
     assert!(hr.backdrop_capacity().is_none());
 
@@ -872,18 +1313,54 @@ fn d3d12_pooled_margin_clear_image_cache_eviction_unclosed_layer_and_trim() {
         1,
         vec![255, 255, 255, 255],
     ));
-    for i in 0..514u32 {
+    for i in 0..512u32 {
         dl_imgs
             .images
             .push((ResourceId(10_000 + i), Arc::clone(&px1)));
     }
     hr.render_frame(&dl_imgs, &motion, &mut atlas).unwrap();
-    dl_imgs.generation = 7;
-    hr.render_frame(&dl_imgs, &motion, &mut atlas).unwrap();
+    assert_eq!(hr.image_cache_len(), 512);
+
+    let mut dl_touch = DisplayList::default();
+    dl_touch.reset([120, 80], bg);
+    dl_touch.generation = 7;
+    dl_touch.images.push((ResourceId(10_000), Arc::clone(&px1)));
+    dl_touch.images.push((ResourceId(10_001), Arc::clone(&px1)));
+    hr.render_frame(&dl_touch, &motion, &mut atlas).unwrap();
+    assert_eq!(hr.image_cache_len(), 512);
+
+    let mut dl_lru = DisplayList::default();
+    dl_lru.reset([120, 80], bg);
+    dl_lru.generation = 8;
+    dl_lru.images.push((ResourceId(20_000), Arc::clone(&px1)));
+    dl_lru.images.push((ResourceId(20_001), Arc::clone(&px1)));
+    dl_lru.images.push((ResourceId(20_002), Arc::clone(&px1)));
+    dl_lru.emit_tex_quad(
+        TexQuad {
+            rect: [0.0, 0.0, 8.0, 8.0],
+            uv: [0.0, 0.0, 1.0, 1.0],
+            color: Color::WHITE.to_premul_linear(),
+            radii: [0.0; 4],
+            meta: [0, 0, TexQuad::MODE_IMAGE, 0],
+        },
+        TexSource::Image(0),
+    );
+    hr.render_frame(&dl_lru, &motion, &mut atlas).unwrap();
+    assert_eq!(hr.image_cache_len(), 512);
+    assert!(hr.has_cached_image(ResourceId(10_000)));
+    assert!(hr.has_cached_image(ResourceId(10_001)));
+    assert!(!hr.has_cached_image(ResourceId(10_002)));
+    assert!(!hr.has_cached_image(ResourceId(10_003)));
+    assert!(!hr.has_cached_image(ResourceId(10_004)));
+    assert!(hr.has_cached_image(ResourceId(10_005)));
+    assert!(hr.has_cached_image(ResourceId(20_000)));
+    assert!(hr.has_cached_image(ResourceId(20_001)));
+    assert!(hr.has_cached_image(ResourceId(20_002)));
+    assert!(hr.render_motion_only(&dl_lru, &motion, &mut atlas).is_ok());
 }
 
 #[test]
-fn d3d12_presenter_mock_skip_occluded_device_lost_and_live_dcomp_direct_flip() {
+fn d3d12_presenter_mock_skip_occluded_device_lost_and_live_dcomp() {
     struct MockPresenter {
         tex: TrackedResource,
         rtv_slot: u32,
@@ -891,8 +1368,12 @@ fn d3d12_presenter_mock_skip_occluded_device_lost_and_live_dcomp_direct_flip() {
         cap: (u32, u32),
         acquire_actions: VecDeque<u8>,
         present_results: VecDeque<Result<bool, RenderError>>,
+        dirty_seen: Arc<std::sync::Mutex<Vec<Option<[u32; 4]>>>>,
         modal_seen: Vec<bool>,
         trimmed: bool,
+        supports_dirty: bool,
+        fail_resize: bool,
+        fail_trim: bool,
     }
 
     impl D3d12Presenter for MockPresenter {
@@ -918,6 +1399,9 @@ fn d3d12_presenter_mock_skip_occluded_device_lost_and_live_dcomp_direct_flip() {
             width: u32,
             height: u32,
         ) -> Result<bool, RenderError> {
+            if self.fail_resize {
+                return Err(RenderError::Surface("mock resize fail".into()));
+            }
             self.active = (width.max(1), height.max(1));
             Ok(true)
         }
@@ -926,6 +1410,9 @@ fn d3d12_presenter_mock_skip_occluded_device_lost_and_live_dcomp_direct_flip() {
             _device: &ID3D12Device,
             _descriptors: &DescriptorTable,
         ) -> Result<bool, RenderError> {
+            if self.fail_trim {
+                return Err(RenderError::Surface("mock trim fail".into()));
+            }
             self.trimmed = true;
             Ok(true)
         }
@@ -941,11 +1428,12 @@ fn d3d12_presenter_mock_skip_occluded_device_lost_and_live_dcomp_direct_flip() {
                 _ => PresentAcquire::DeviceLost("mock lost".into()),
             }
         }
-        fn present(&mut self, _dirty_rect: Option<[u32; 4]>) -> Result<bool, RenderError> {
+        fn present(&mut self, dirty_rect: Option<[u32; 4]>) -> Result<bool, RenderError> {
+            self.dirty_seen.lock().unwrap().push(dirty_rect);
             self.present_results.pop_front().unwrap_or(Ok(true))
         }
         fn supports_dirty_rect_present(&self) -> bool {
-            true
+            self.supports_dirty
         }
         fn swapchain_recreate_count(&self) -> u64 {
             0
@@ -961,19 +1449,18 @@ fn d3d12_presenter_mock_skip_occluded_device_lost_and_live_dcomp_direct_flip() {
         }
     }
 
-    let mut r = D3d12Renderer::new_with_presenter(BackendMode::Auto, &mut |ctx, desc| {
-        let tracker = Arc::new(GpuMemoryTracker::default());
+    let mut r = D3d12Renderer::new_with_presenter(BackendMode::Auto, &mut |ctx, tracker, desc| {
         let tex = create_committed_texture2d(
             &ctx.device,
-            &tracker,
+            tracker,
             64,
             64,
             DXGI_FORMAT_R8G8B8A8_UNORM_SRGB,
             D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET,
             D3D12_RESOURCE_STATE_PRESENT,
             None,
-        );
-        let rtv_slot = desc.alloc_rtv();
+        )?;
+        let rtv_slot = desc.alloc_rtv()?;
         desc.write_rtv(
             &ctx.device,
             rtv_slot,
@@ -985,45 +1472,253 @@ fn d3d12_presenter_mock_skip_occluded_device_lost_and_live_dcomp_direct_flip() {
             rtv_slot,
             active: (64, 64),
             cap: (64, 64),
-            acquire_actions: VecDeque::from([1, 0, 0, 0, 2]),
+            acquire_actions: VecDeque::from([1, 0, 0, 0, 0, 2]),
             present_results: VecDeque::from([
                 Ok(false),
                 Ok(true),
                 Err(RenderError::Surface("mock present fail".into())),
             ]),
+            dirty_seen: Arc::new(std::sync::Mutex::new(Vec::new())),
             modal_seen: Vec::new(),
             trimmed: false,
+            supports_dirty: true,
+            fail_resize: false,
+            fail_trim: false,
         }))
     })
     .expect("mock presenter renderer");
     assert!(
-        D3d12Renderer::build_with_context(Err(RenderError::NoAdapter), &mut |_, _| {
+        D3d12Renderer::build_with_context(Err(RenderError::NoAdapter), &mut |_, _, _| {
             Ok((None, None))
         })
         .is_err()
     );
     assert!(
-        D3d12Renderer::new_with_presenter(BackendMode::Auto, &mut |_, _| {
+        D3d12Renderer::new_with_presenter(BackendMode::Auto, &mut |_, _, _| {
             Err(RenderError::Surface("mock init fail".into()))
         })
         .is_err()
     );
+    let ctx_sw = acquire_shared_context(BackendMode::Software).expect("sw ctx");
+    let mut missing_off =
+        D3d12Renderer::build_with_context(Ok(ctx_sw), &mut |_, _, _| Ok((None, None)))
+            .expect("missing offscreen");
     let mut atlas = GlyphAtlas::default();
     let mot = MotionTable::default();
     let mut dl = DisplayList::default();
     dl.reset([64, 64], Color::hex(0x18181C));
+    assert!(missing_off.render_frame(&dl, &mot, &mut atlas).is_err());
+    assert!(missing_off.readback().is_err());
 
     assert!(r.readback().is_err());
     assert!(r.readback_full_target().is_err());
     r.set_in_modal_loop(true);
-    r.resize_surface(128, 128);
-    r.trim_idle_resources();
+    r.resize_surface(128, 128).unwrap();
+    r.trim_idle_resources().unwrap();
 
+    r.set_frame_damage(RenderDamage::Partial([4, 4, 16, 16]));
     assert!(r.render_frame(&dl, &mot, &mut atlas).unwrap().skipped);
+    r.set_frame_damage(RenderDamage::Empty);
     assert!(r.render_frame(&dl, &mot, &mut atlas).unwrap().skipped);
+    r.set_frame_damage(RenderDamage::Partial([24, 24, 16, 16]));
     assert!(!r.render_frame(&dl, &mot, &mut atlas).unwrap().skipped);
+    r.set_frame_damage(RenderDamage::Empty);
+    let empty_mock = r.render_frame(&dl, &mot, &mut atlas).unwrap();
+    assert!(!empty_mock.skipped);
+    assert_eq!(empty_mock.draw_calls, 0);
     assert!(r.render_frame(&dl, &mot, &mut atlas).is_err());
     assert!(r.render_frame(&dl, &mot, &mut atlas).is_err());
+
+    let mut r_discard =
+        D3d12Renderer::new_with_presenter(BackendMode::Auto, &mut |ctx, tracker, desc| {
+            let tex = create_committed_texture2d(
+                &ctx.device,
+                tracker,
+                64,
+                64,
+                DXGI_FORMAT_R8G8B8A8_UNORM_SRGB,
+                D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET,
+                D3D12_RESOURCE_STATE_PRESENT,
+                None,
+            )?;
+            let rtv_slot = desc.alloc_rtv()?;
+            desc.write_rtv(
+                &ctx.device,
+                rtv_slot,
+                &tex.resource,
+                DXGI_FORMAT_R8G8B8A8_UNORM_SRGB,
+            );
+            Ok(Box::new(MockPresenter {
+                tex,
+                rtv_slot,
+                active: (64, 64),
+                cap: (64, 64),
+                acquire_actions: VecDeque::new(),
+                present_results: VecDeque::new(),
+                dirty_seen: Arc::new(std::sync::Mutex::new(Vec::new())),
+                modal_seen: Vec::new(),
+                trimmed: false,
+                supports_dirty: false,
+                fail_resize: true,
+                fail_trim: true,
+            }))
+        })
+        .expect("discard mock");
+    r_discard.render_frame(&dl, &mot, &mut atlas).unwrap();
+    r_discard.set_frame_damage(RenderDamage::Partial([8, 8, 12, 12]));
+    r_discard.render_frame(&dl, &mot, &mut atlas).unwrap();
+    assert_eq!(r_discard.full_render_frames(), 2);
+    assert_eq!(r_discard.partial_scissor_frames(), 0);
+    assert!(r_discard.resize_surface(128, 128).is_err());
+    assert!(r_discard.trim_idle_resources().is_err());
+
+    let mut r_bd_skip =
+        D3d12Renderer::new_with_presenter(BackendMode::Auto, &mut |ctx, tracker, desc| {
+            let tex = create_committed_texture2d(
+                &ctx.device,
+                tracker,
+                64,
+                64,
+                DXGI_FORMAT_R8G8B8A8_UNORM_SRGB,
+                D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET,
+                D3D12_RESOURCE_STATE_PRESENT,
+                None,
+            )?;
+            let rtv_slot = desc.alloc_rtv()?;
+            desc.write_rtv(
+                &ctx.device,
+                rtv_slot,
+                &tex.resource,
+                DXGI_FORMAT_R8G8B8A8_UNORM_SRGB,
+            );
+            Ok(Box::new(MockPresenter {
+                tex,
+                rtv_slot,
+                active: (64, 64),
+                cap: (64, 64),
+                acquire_actions: VecDeque::from([0, 1, 0]),
+                present_results: VecDeque::from([Ok(true), Ok(true)]),
+                dirty_seen: Arc::new(std::sync::Mutex::new(Vec::new())),
+                modal_seen: Vec::new(),
+                trimmed: false,
+                supports_dirty: true,
+                fail_resize: false,
+                fail_trim: false,
+            }))
+        })
+        .expect("bd skip mock");
+    r_bd_skip.render_frame(&dl, &mot, &mut atlas).unwrap();
+    r_bd_skip.set_frame_damage(RenderDamage::Partial([10, 10, 10, 10]));
+    assert!(
+        r_bd_skip
+            .render_frame(&dl, &mot, &mut atlas)
+            .unwrap()
+            .skipped
+    );
+    let mut dl_bd_mock = DisplayList::default();
+    dl_bd_mock.reset([64, 64], Color::hex(0x18181C));
+    dl_bd_mock.emit_backdrop_blur(BackdropBlurItem {
+        rect: [0.0, 0.0, 64.0, 64.0],
+        radii: [0.0; 4],
+        blur_px: 8.0,
+        clip_id: 0,
+        motion_id: 0,
+        pad: 0,
+    });
+    r_bd_skip.set_frame_damage(RenderDamage::Empty);
+    assert!(
+        !r_bd_skip
+            .render_frame(&dl_bd_mock, &mot, &mut atlas)
+            .unwrap()
+            .skipped
+    );
+    assert_eq!(r_bd_skip.partial_scissor_frames(), 0);
+
+    let dirty_log = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let dirty_log_ref = Arc::clone(&dirty_log);
+    let mut r_bd_partial =
+        D3d12Renderer::new_with_presenter(BackendMode::Auto, &mut |ctx, tracker, desc| {
+            let tex = create_committed_texture2d(
+                &ctx.device,
+                tracker,
+                128,
+                128,
+                DXGI_FORMAT_R8G8B8A8_UNORM_SRGB,
+                D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET,
+                D3D12_RESOURCE_STATE_PRESENT,
+                None,
+            )?;
+            let rtv_slot = desc.alloc_rtv()?;
+            desc.write_rtv(
+                &ctx.device,
+                rtv_slot,
+                &tex.resource,
+                DXGI_FORMAT_R8G8B8A8_UNORM_SRGB,
+            );
+            Ok(Box::new(MockPresenter {
+                tex,
+                rtv_slot,
+                active: (128, 128),
+                cap: (128, 128),
+                acquire_actions: VecDeque::from([0, 1, 0, 1, 0]),
+                present_results: VecDeque::from([Ok(true), Ok(true), Ok(true)]),
+                dirty_seen: Arc::clone(&dirty_log_ref),
+                modal_seen: Vec::new(),
+                trimmed: false,
+                supports_dirty: true,
+                fail_resize: false,
+                fail_trim: false,
+            }))
+        })
+        .expect("bd partial mock");
+    let mut dl_128 = DisplayList::default();
+    dl_128.reset([128, 128], Color::hex(0x18181C));
+    let mut dl_bd_partial = DisplayList::default();
+    dl_bd_partial.reset([128, 128], Color::hex(0x18181C));
+    dl_bd_partial.emit_backdrop_blur(BackdropBlurItem {
+        rect: [16.0, 16.0, 40.0, 40.0],
+        radii: [0.0; 4],
+        blur_px: 8.0,
+        clip_id: 0,
+        motion_id: 0,
+        pad: 0,
+    });
+    r_bd_partial
+        .render_frame(&dl_bd_partial, &mot, &mut atlas)
+        .unwrap();
+    r_bd_partial.set_frame_damage(RenderDamage::Partial([20, 20, 8, 8]));
+    assert!(
+        r_bd_partial
+            .render_frame(&dl_bd_partial, &mot, &mut atlas)
+            .unwrap()
+            .skipped
+    );
+    r_bd_partial.set_frame_damage(RenderDamage::Empty);
+    assert!(
+        !r_bd_partial
+            .render_frame(&dl_bd_partial, &mot, &mut atlas)
+            .unwrap()
+            .skipped
+    );
+    r_bd_partial.set_frame_damage(RenderDamage::Partial([24, 24, 8, 8]));
+    assert!(
+        r_bd_partial
+            .render_frame(&dl_128, &mot, &mut atlas)
+            .unwrap()
+            .skipped
+    );
+    r_bd_partial.set_frame_damage(RenderDamage::Empty);
+    assert!(
+        !r_bd_partial
+            .render_frame(&dl_bd_partial, &mot, &mut atlas)
+            .unwrap()
+            .skipped
+    );
+    assert_eq!(r_bd_partial.partial_scissor_frames(), 2);
+    assert_eq!(
+        *dirty_log.lock().unwrap(),
+        vec![None, Some([0, 0, 76, 76]), Some([0, 0, 76, 76])]
+    );
 
     let _lock = WIN32_GUI_TEST_LOCK.lock();
     assert!(
@@ -1032,17 +1727,6 @@ fn d3d12_presenter_mock_skip_occluded_device_lost_and_live_dcomp_direct_flip() {
             LogicalSize::new(px(120.0), px(80.0)),
             ScaleFactor::ONE,
             BackendMode::Auto,
-            false,
-        )
-        .is_err()
-    );
-    assert!(
-        D3d12Renderer::new_for_win32_window(
-            HWND::default(),
-            LogicalSize::new(px(120.0), px(80.0)),
-            ScaleFactor::ONE,
-            BackendMode::Auto,
-            true,
         )
         .is_err()
     );
@@ -1056,44 +1740,19 @@ fn d3d12_presenter_mock_skip_occluded_device_lost_and_live_dcomp_direct_flip() {
         borderless_chrome: true,
         dark_mode: true,
     };
-    let win_a = Win32Window::create_hidden(&cfg, Dispatcher::new()).expect("hwnd track a");
-    let mut df = D3d12Renderer::new_for_win32_window(
-        win_a.hwnd(),
-        cfg.size,
-        ScaleFactor::ONE,
-        BackendMode::Auto,
-        true,
-    )
-    .expect("direct flip renderer");
-    assert_eq!(df.surface_capacity_dimensions(), Some((320, 200)));
-    assert_eq!(df.current_max_latency(), 1);
-    assert_eq!(df.swapchain_recreate_count(), 0);
-    assert_eq!(df.dirty_present_count(), 0);
-    df.set_in_modal_loop(true);
-    df.resize_surface(320, 200);
-    assert_eq!(df.resize_buffers_count(), 0);
-    df.resize_surface(400, 260);
-    assert_eq!(df.resize_buffers_count(), 1);
-    assert_eq!(df.surface_capacity_dimensions(), Some((400, 260)));
-    df.trim_idle_resources();
-    let mut dl_a = DisplayList::default();
-    dl_a.reset([400, 260], Color::hex(0x18181C));
-    let _ = df
-        .render_frame(&dl_a, &mot, &mut atlas)
-        .expect("render track a");
-    drop(df);
-    drop(win_a);
-
     let win_b = Win32Window::create_hidden(&cfg, Dispatcher::new()).expect("hwnd track b");
     let mut dc = D3d12Renderer::new_for_win32_window(
         win_b.hwnd(),
         cfg.size,
         ScaleFactor::ONE,
         BackendMode::Auto,
-        false,
     )
     .expect("dcomp renderer");
+    let initial_bytes = dc.committed_gpu_bytes();
+    assert!(dc.surface_capacity_dimensions().is_some());
+    assert!(initial_bytes > 0);
     assert_eq!(dc.current_max_latency(), 1);
+    dc.set_in_modal_loop(false);
     dc.set_in_modal_loop(true);
     assert_eq!(dc.current_max_latency(), 2);
     dc.set_in_modal_loop(false);
@@ -1103,17 +1762,25 @@ fn d3d12_presenter_mock_skip_occluded_device_lost_and_live_dcomp_direct_flip() {
     for gen_i in 1..=5u64 {
         dl_b.generation = gen_i;
         if gen_i >= 4 {
-            dc.set_frame_damage(Some([10, 10, 40, 20]));
+            dc.set_frame_damage(RenderDamage::Partial([10, 10, 40, 20]));
         }
         let _ = dc
             .render_frame(&dl_b, &mot, &mut atlas)
             .expect("render track b");
     }
     assert!(dc.dirty_present_count() >= 1);
-    dc.resize_surface(1600, 1100);
+    dc.resize_surface(1600, 1100).unwrap();
+    dc.resize_surface(1600, 1100).unwrap();
+    dl_b.reset([1600, 1100], Color::hex(0x18181C));
+    dl_b.generation = 6;
+    let _ = dc
+        .render_frame(&dl_b, &mot, &mut atlas)
+        .expect("render after dcomp resize");
     assert!(dc.resize_buffers_count() >= 1);
-    dc.resize_surface(320, 200);
-    dc.trim_idle_resources();
+    assert!(dc.committed_gpu_bytes() > initial_bytes);
+    dc.resize_surface(320, 200).unwrap();
+    dc.trim_idle_resources().unwrap();
+    dc.trim_idle_resources().unwrap();
     assert_eq!(dc.swapchain_recreate_count(), 0);
     drop(dc);
     drop(win_b);
@@ -1163,10 +1830,10 @@ fn d3d12_blend_over_consistency_with_rendered_alpha_quad() {
     assert!(tel.full_render_frames >= 1);
     assert_eq!(tel, tel.clone());
     assert_ne!(format!("{tel:?}"), format!("{:?}", GpuTelemetry::default()));
-    headless.trim_idle_resources(wid);
+    headless.trim_idle_resources(wid).unwrap();
     assert!(headless.close_window(wid));
     assert!(headless.gpu_telemetry(wid).is_none());
-    headless.trim_idle_resources(wid);
+    assert!(headless.trim_idle_resources(wid).is_ok());
 }
 
 #[test]
@@ -1178,7 +1845,8 @@ fn d3d12_edge_paths_unpremul_atlas_growth_layers_charts_and_skip_backend() {
 
     let ctx = acquire_shared_context(BackendMode::Software).expect("warp");
     let tracker = Arc::new(GpuMemoryTracker::default());
-    let mut ring = FrameRing::new(&ctx.device, &tracker);
+    let mut ring = FrameRing::new(&ctx.device, &tracker).expect("ring");
+    let mut desc = DescriptorTable::new(&ctx.device).expect("desc");
     let tex = create_committed_texture2d(
         &ctx.device,
         &tracker,
@@ -1188,21 +1856,22 @@ fn d3d12_edge_paths_unpremul_atlas_growth_layers_charts_and_skip_backend() {
         D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET,
         D3D12_RESOURCE_STATE_PRESENT,
         None,
-    );
-    let _ = ring.begin_frame(0);
+    )
+    .expect("tex");
+    let _ = ring.begin_frame(&mut desc, 0).expect("begin");
     transition_resource(
         &ring.cmd_list,
         &tex.resource,
         D3D12_RESOURCE_STATE_PRESENT,
         D3D12_RESOURCE_STATE_PRESENT,
     );
-    let _ = ring.end_and_submit(&ctx.queue);
-    ring.drain(0);
+    let _ = ring.end_and_submit(&ctx.queue).expect("submit");
+    ring.drain(&mut desc, 0);
 
     let mut hr = D3d12Renderer::new_headless(64, 64, BackendMode::Auto).expect("headless");
     let backend_ref: &mut dyn RendererBackend = &mut hr;
     backend_ref.set_in_modal_loop(true);
-    backend_ref.trim_idle_resources();
+    backend_ref.trim_idle_resources().unwrap();
 
     let mut atlas = GlyphAtlas::new(64, 4);
     let mot = MotionTable::default();
@@ -1248,7 +1917,7 @@ fn d3d12_edge_paths_unpremul_atlas_growth_layers_charts_and_skip_backend() {
     dl_big.items.push(RenderBatch::PopLayer);
     hr.render_frame(&dl_big, &mot, &mut atlas).unwrap();
 
-    hr.set_frame_damage(Some([60, 60, 20, 20]));
+    hr.set_frame_damage(RenderDamage::Partial([60, 60, 20, 20]));
     hr.render_frame(&dl_big, &mot, &mut atlas).unwrap();
 
     let mut mot_bd = MotionTable::new();
@@ -1265,10 +1934,72 @@ fn d3d12_edge_paths_unpremul_atlas_growth_layers_charts_and_skip_backend() {
         Vec2::new(20.0, 20.0),
         1.0,
         NodeMotionSnapshot {
-            translate: Vec2::new(2.0, 1.0),
+            translate: Vec2::new(40.0, 0.0),
             ..NodeMotionSnapshot::IDENTITY
         },
     );
+    let bds = [
+        BackdropBlurItem {
+            rect: [8.0, 8.0, 32.0, 32.0],
+            radii: [4.0; 4],
+            blur_px: 8.0,
+            clip_id: 0,
+            motion_id: slot_bd,
+            pad: 0,
+        },
+        BackdropBlurItem {
+            rect: [72.0, 8.0, 32.0, 32.0],
+            radii: [4.0; 4],
+            blur_px: 8.0,
+            clip_id: 0,
+            motion_id: 0,
+            pad: 0,
+        },
+    ];
+    let wr0 = backdrop_world_rect(&bds[0], &mot_bd);
+    assert!((wr0[0] - 48.0).abs() < 1e-3);
+    assert_eq!(
+        expand_rect_over_backdrops([44, 12, 10, 10], &bds, &mot_bd, (256, 256)),
+        RenderDamage::Partial([28, 0, 96, 60])
+    );
+    assert_eq!(
+        expand_rect_over_backdrops([0, 0, 230, 230], &bds, &mot_bd, (256, 256)),
+        RenderDamage::Full
+    );
+
+    let mut dl_layer_bd = DisplayList::default();
+    dl_layer_bd.reset([128, 128], Color::hex(0x18181C));
+    dl_layer_bd.emit_quad(EffectQuad::solid(
+        [0.0, 0.0, 128.0, 128.0],
+        [0.0; 4],
+        Color::hex(0xEF4444).to_premul_linear(),
+        0,
+        0,
+    ));
+    dl_layer_bd.push_layer([0.0, 0.0, 128.0, 128.0], 0.5, 0);
+    dl_layer_bd.emit_backdrop_blur(BackdropBlurItem {
+        rect: [16.0, 16.0, 48.0, 48.0],
+        radii: [0.0; 4],
+        blur_px: 6.0,
+        clip_id: 0,
+        motion_id: 0,
+        pad: 0,
+    });
+    dl_layer_bd.pop_layer();
+    let mut hr_layer = D3d12Renderer::new_headless(128, 128, BackendMode::Auto).expect("layer bd");
+    hr_layer
+        .render_frame(&dl_layer_bd, &mot_bd, &mut atlas)
+        .unwrap();
+    let l_img = hr_layer.readback().unwrap();
+    let l_px = l_img.pixel_at(40, 40);
+    assert!(l_px[0] > 100);
+    hr_layer.set_frame_damage(RenderDamage::Partial([80, 80, 16, 16]));
+    dl_layer_bd.generation += 1;
+    hr_layer
+        .render_frame(&dl_layer_bd, &mot_bd, &mut atlas)
+        .unwrap();
+    assert!(hr_layer.partial_scissor_frames() >= 1);
+
     let mut dl_bd_mot = DisplayList::default();
     dl_bd_mot.reset([96, 96], Color::hex(0x18181C));
     dl_bd_mot.emit_backdrop_blur(BackdropBlurItem {
@@ -1305,6 +2036,19 @@ fn d3d12_edge_paths_unpremul_atlas_growth_layers_charts_and_skip_backend() {
         .unwrap();
     let _ = atl_b.drain_dirty_uploads();
     hr.render_frame(&dl_bd_mot, &mot_bd, &mut atl_b).unwrap();
+
+    let mut dl_buf_grow = DisplayList::default();
+    dl_buf_grow.reset([96, 96], Color::hex(0x18181C));
+    for i in 0..300u32 {
+        dl_buf_grow.emit_quad(EffectQuad::solid(
+            [(i % 10) as f32, (i / 10) as f32, 4.0, 4.0],
+            [0.0; 4],
+            [0.2, 0.4, 0.6, 1.0],
+            0,
+            0,
+        ));
+    }
+    hr.render_frame(&dl_buf_grow, &mot_bd, &mut atl_b).unwrap();
 
     struct SkipBackend {
         skips: VecDeque<bool>,
@@ -1445,4 +2189,988 @@ fn d3d12_edge_paths_unpremul_atlas_growth_layers_charts_and_skip_backend() {
     assert!(f6.did_render);
     assert!(f6.motion_only_update);
     assert_eq!(backend.motion_renders, 1);
+}
+
+#[test]
+fn d3d12_m1_error_seams_and_exhaustion_paths_covered() {
+    use crate::render::d3d12::memory::{DefaultBuffer, SceneGpuBuffers};
+
+    let _ = d3d_init_err(E_FAIL.into());
+    let _ = pipeline_err(E_FAIL.into());
+    let _ = d3d_readback_err(E_FAIL.into());
+
+    assert!(serialize_root_sig_with(&mut |_| Err(E_FAIL.into())).is_err());
+    assert!(serialize_root_sig_with(&mut |_| Ok(())).is_err());
+
+    let ctx = acquire_shared_context(BackendMode::Software).expect("warp ctx");
+    evict_on_removed(&ctx, false);
+    evict_on_removed(&ctx, true);
+    let ctx = acquire_shared_context(BackendMode::Software).expect("warp ctx 2");
+
+    assert!(
+        enum_adapter_with_flag_ops(&mut || Err(windows::core::Error::from(E_FAIL)), &mut |_| {
+            unreachable!()
+        })
+        .is_err()
+    );
+    assert!(
+        find_first_hardware_adapter::<
+            windows::Win32::Graphics::Dxgi::IDXGIAdapter1,
+            ID3D12Device,
+            windows::core::Error,
+        >(
+            &mut |i| {
+                if i == 0 {
+                    enum_adapter_with_flag_ops(
+                        &mut || {
+                            unsafe {
+                                ctx.factory.EnumAdapterByGpuPreference(
+                                    0,
+                                    windows::Win32::Graphics::Dxgi::DXGI_GPU_PREFERENCE_HIGH_PERFORMANCE,
+                                )
+                            }
+                        },
+                        &mut |_| {
+                            Ok(windows::Win32::Graphics::Dxgi::DXGI_ADAPTER_DESC1 {
+                                Flags: windows::Win32::Graphics::Dxgi::DXGI_ADAPTER_FLAG_SOFTWARE.0
+                                    as u32,
+                                ..Default::default()
+                            })
+                        },
+                    )
+                } else {
+                    Err(E_FAIL.into())
+                }
+            },
+            &mut |_| unreachable!(),
+        )
+        .is_none()
+    );
+    assert!(
+        find_first_hardware_adapter::<
+            windows::Win32::Graphics::Dxgi::IDXGIAdapter1,
+            ID3D12Device,
+            windows::core::Error,
+        >(
+            &mut |i| {
+                if i == 0 {
+                    enum_adapter_with_flag_ops(
+                        &mut || {
+                            unsafe {
+                                ctx.factory.EnumAdapterByGpuPreference(
+                                    0,
+                                    windows::Win32::Graphics::Dxgi::DXGI_GPU_PREFERENCE_HIGH_PERFORMANCE,
+                                )
+                            }
+                        },
+                        &mut |_| Ok(windows::Win32::Graphics::Dxgi::DXGI_ADAPTER_DESC1::default()),
+                    )
+                } else {
+                    Err(E_FAIL.into())
+                }
+            },
+            &mut |_| None,
+        )
+        .is_none()
+    );
+
+    assert!(
+        create_context_with_full_ops(
+            BackendMode::Software,
+            &mut || Ok(ctx.factory.clone()),
+            &mut |_, _| Ok(ctx.device.clone()),
+            &mut |_, _| Ok(ctx.queue.clone()),
+            &mut |_| Err(RenderError::DeviceInit("rs fail".into())),
+            &mut |_, _| unreachable!(),
+        )
+        .is_err()
+    );
+    assert!(
+        create_context_with_full_ops(
+            BackendMode::Software,
+            &mut || Ok(ctx.factory.clone()),
+            &mut |_, _| Ok(ctx.device.clone()),
+            &mut |_, _| Ok(ctx.queue.clone()),
+            &mut |_| Ok(ctx.root_sig.clone()),
+            &mut |_, _| Err(RenderError::DeviceInit("pso fail".into())),
+        )
+        .is_err()
+    );
+
+    assert!(checked_dirty_rect(Some([0, 0, 10, 10]), (100, u32::MAX)).is_none());
+    assert!(checked_dirty_rect(Some([0, u32::MAX, 10, 10]), (100, 100)).is_none());
+    assert!(checked_dirty_rect(Some([0, 10, u32::MAX, 10]), (100, 100)).is_none());
+    assert!(checked_dirty_rect(Some([0, 10, 10, u32::MAX]), (100, 100)).is_none());
+    assert!(checked_dirty_rect(Some([0, 10, 10, i32::MAX as u32]), (100, 100)).is_none());
+    assert_eq!(
+        checked_dirty_rect(Some([0, 10, 10, (i32::MAX as u32) - 10]), (100, 100)),
+        Some(RECT {
+            left: 0,
+            top: 10,
+            right: 10,
+            bottom: 100,
+        })
+    );
+
+    let mut desc_rtv_full = DescriptorTable::new(&ctx.device).expect("desc");
+    for _ in 0..RTV_CAPACITY {
+        desc_rtv_full.alloc_rtv().unwrap();
+    }
+    assert!(alloc_rtv_slots(&mut desc_rtv_full).is_err());
+
+    let make_sc1 = || {
+        let sc_desc = windows::Win32::Graphics::Dxgi::DXGI_SWAP_CHAIN_DESC1 {
+            Width: 64,
+            Height: 64,
+            Format: windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_R8G8B8A8_UNORM,
+            Stereo: false.into(),
+            SampleDesc: windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC {
+                Count: 1,
+                Quality: 0,
+            },
+            BufferUsage: windows::Win32::Graphics::Dxgi::DXGI_USAGE_RENDER_TARGET_OUTPUT,
+            BufferCount: SWAPCHAIN_BUFFER_COUNT as u32,
+            Scaling: windows::Win32::Graphics::Dxgi::DXGI_SCALING_STRETCH,
+            SwapEffect: windows::Win32::Graphics::Dxgi::DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL,
+            AlphaMode: windows::Win32::Graphics::Dxgi::Common::DXGI_ALPHA_MODE_IGNORE,
+            Flags:
+                windows::Win32::Graphics::Dxgi::DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT.0
+                    as u32,
+        };
+        unsafe {
+            ctx.factory
+                .CreateSwapChainForComposition(&ctx.queue, &sc_desc, None)
+        }
+        .map_err(surface_err)
+    };
+    assert!(
+        create_dcomp_swapchain_with(
+            &mut || make_sc1(),
+            &mut |_| Err(RenderError::Surface("sc3 fail".into())),
+            &mut |_| unreachable!(),
+            &mut |_| unreachable!(),
+        )
+        .is_err()
+    );
+    assert!(
+        create_dcomp_swapchain_with(
+            &mut || make_sc1(),
+            &mut |sc1| windows::core::Interface::cast(sc1).map_err(surface_err),
+            &mut |_| Err(RenderError::Surface("unk fail".into())),
+            &mut |_| unreachable!(),
+        )
+        .is_err()
+    );
+    assert!(
+        create_dcomp_swapchain_with(
+            &mut || make_sc1(),
+            &mut |sc1| windows::core::Interface::cast(sc1).map_err(surface_err),
+            &mut |sc3| windows::core::Interface::cast(sc3).map_err(surface_err),
+            &mut |_| Err(RenderError::Surface("content fail".into())),
+        )
+        .is_err()
+    );
+
+    let tracker = Arc::new(GpuMemoryTracker::default());
+    assert!(require_com::<ID3D12Resource>(None, "missing").is_err());
+    assert!(
+        alloc_mapped_upload(&ctx.device, &tracker, 256, &mut |_| Err(surface_err(
+            "map fail"
+        )))
+        .is_err()
+    );
+    assert!(FrameUploadArena::new(&ctx.device, &tracker, 1u64 << 48).is_err());
+    let mut arena = FrameUploadArena::new(&ctx.device, &tracker, 256).unwrap();
+    let mut retired = Vec::new();
+    assert!(
+        arena
+            .reserve_structured::<u8>(&ctx.device, &tracker, &mut retired, 1usize << 48)
+            .is_err()
+    );
+    let _ = arena
+        .reserve_structured::<u8>(&ctx.device, &tracker, &mut retired, 1)
+        .unwrap();
+
+    assert!(
+        create_direct_cmd_list_with(&mut || Err(surface_err("cl fail")), &mut |_| unreachable!())
+            .is_err()
+    );
+    assert!(
+        create_direct_cmd_list_with(
+            &mut || {
+                let alloc: windows::Win32::Graphics::Direct3D12::ID3D12CommandAllocator = unsafe {
+                    ctx.device.CreateCommandAllocator(
+                        windows::Win32::Graphics::Direct3D12::D3D12_COMMAND_LIST_TYPE_DIRECT,
+                    )
+                }
+                .map_err(surface_err)?;
+                unsafe {
+                    ctx.device.CreateCommandList(
+                        0,
+                        windows::Win32::Graphics::Direct3D12::D3D12_COMMAND_LIST_TYPE_DIRECT,
+                        &alloc,
+                        None,
+                    )
+                }
+                .map_err(surface_err)
+            },
+            &mut |_| Err(surface_err("close fail")),
+        )
+        .is_err()
+    );
+    assert!(create_query_heap_with(&mut |_| Err(surface_err("qh fail"))).is_err());
+    assert!(create_query_heap_with(&mut |_| Ok(())).is_err());
+    assert!(
+        create_query_readback_with(&mut || Err(surface_err("rb fail")), &mut |_| unreachable!())
+            .is_err()
+    );
+    assert!(
+        create_query_readback_with(
+            &mut || {
+                create_committed_buffer(
+                    &ctx.device,
+                    &tracker,
+                    256,
+                    windows::Win32::Graphics::Direct3D12::D3D12_HEAP_TYPE_READBACK,
+                    windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_STATE_COPY_DEST,
+                )
+            },
+            &mut |_| Err(surface_err("map rb fail")),
+        )
+        .is_err()
+    );
+
+    tracker.set_fail_on_op(1);
+    assert!(FrameRing::new(&ctx.device, &tracker).is_err());
+    tracker.set_fail_on_op(0);
+
+    let mut ring = FrameRing::new(&ctx.device, &tracker).unwrap();
+    let mut desc = DescriptorTable::new(&ctx.device).unwrap();
+    ring.set_test_faults(true, false);
+    assert!(ring.begin_frame(&mut desc, ctx.timestamp_freq).is_err());
+    ring.set_test_faults(false, true);
+    let _ = ring.begin_frame(&mut desc, ctx.timestamp_freq).unwrap();
+    assert!(ring.end_and_submit(&ctx.queue).is_err());
+    unsafe {
+        let _ = ring.cmd_list.Close();
+    }
+    ring.set_test_faults(false, false);
+
+    let mut db = DefaultBuffer::new(
+        &ctx.device,
+        &tracker,
+        &mut desc,
+        16,
+        16,
+        true,
+        windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_STATE_COMMON,
+    )
+    .unwrap();
+    let _ = ring.begin_frame(&mut desc, ctx.timestamp_freq).unwrap();
+    let big_bytes = vec![0u8; 512];
+    let mut db_no_srv = DefaultBuffer::new(
+        &ctx.device,
+        &tracker,
+        &mut desc,
+        16,
+        16,
+        false,
+        windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_STATE_COMMON,
+    )
+    .unwrap();
+    db_no_srv
+        .upload_bytes(
+            &ctx.device,
+            &tracker,
+            &mut desc,
+            &ring.cmd_list,
+            &mut arena,
+            &mut retired,
+            2,
+            1,
+            &big_bytes,
+        )
+        .unwrap();
+    db.upload_bytes(
+        &ctx.device,
+        &tracker,
+        &mut desc,
+        &ring.cmd_list,
+        &mut arena,
+        &mut retired,
+        2,
+        1,
+        &big_bytes,
+    )
+    .unwrap();
+    tracker.set_fail_on_op(1);
+    assert!(
+        db.upload_bytes(
+            &ctx.device,
+            &tracker,
+            &mut desc,
+            &ring.cmd_list,
+            &mut arena,
+            &mut retired,
+            3,
+            1,
+            &[0u8; 1024],
+        )
+        .is_err()
+    );
+    for _ in 0..PERSISTENT_SRV_CAPACITY {
+        if desc.alloc_persistent_srv(0).is_err() {
+            break;
+        }
+    }
+    assert!(
+        db.upload_bytes(
+            &ctx.device,
+            &tracker,
+            &mut desc,
+            &ring.cmd_list,
+            &mut arena,
+            &mut retired,
+            4,
+            1,
+            &[0u8; 1024],
+        )
+        .is_err()
+    );
+    tracker.set_fail_on_op(1);
+    assert!(
+        db.upload_bytes(
+            &ctx.device,
+            &tracker,
+            &mut desc,
+            &ring.cmd_list,
+            &mut arena,
+            &mut retired,
+            5,
+            1,
+            &[0u8; 16],
+        )
+        .is_err()
+    );
+    let _ = ring.end_and_submit(&ctx.queue).unwrap();
+    ring.drain(&mut desc, ctx.timestamp_freq);
+
+    {
+        let mut d_few = DescriptorTable::new(&ctx.device).unwrap();
+        for _ in 0..(PERSISTENT_SRV_CAPACITY - 2) {
+            d_few.alloc_persistent_srv(0).unwrap();
+        }
+        assert!(SceneGpuBuffers::new(&ctx.device, &tracker, &mut d_few).is_err());
+        let mut d_ok = DescriptorTable::new(&ctx.device).unwrap();
+        tracker.set_fail_on_op(4);
+        assert!(SceneGpuBuffers::new(&ctx.device, &tracker, &mut d_ok).is_err());
+        tracker.set_fail_on_op(0);
+    }
+
+    assert!(
+        D3d12Renderer::build_with_ops(
+            Ok(Arc::clone(&ctx)),
+            &mut |_| Err(surface_err("desc fail")),
+            &mut |_, _| unreachable!(),
+            &mut |_, _| unreachable!(),
+            &mut |_, _, _| unreachable!(),
+        )
+        .is_err()
+    );
+    assert!(
+        D3d12Renderer::build_with_ops(
+            Ok(Arc::clone(&ctx)),
+            &mut |c| DescriptorTable::new(&c.device),
+            &mut |_, _| Err(surface_err("ring fail")),
+            &mut |_, _| unreachable!(),
+            &mut |_, _, _| unreachable!(),
+        )
+        .is_err()
+    );
+    assert!(
+        D3d12Renderer::build_with_ops(
+            Ok(Arc::clone(&ctx)),
+            &mut |c| DescriptorTable::new(&c.device),
+            &mut |c, t| FrameRing::new(&c.device, t),
+            &mut |_, _| Err(surface_err("fb fail")),
+            &mut |_, _, _| unreachable!(),
+        )
+        .is_err()
+    );
+    assert!(
+        D3d12Renderer::build_with_ops(
+            Ok(Arc::clone(&ctx)),
+            &mut |c| {
+                let mut d = DescriptorTable::new(&c.device)?;
+                for _ in 0..(PERSISTENT_SRV_CAPACITY - 2) {
+                    d.alloc_persistent_srv(0)?;
+                }
+                Ok(d)
+            },
+            &mut |c, t| FrameRing::new(&c.device, t),
+            &mut |c, t| {
+                create_committed_texture2d(
+                    &c.device,
+                    t,
+                    1,
+                    1,
+                    DXGI_FORMAT_R8G8B8A8_UNORM_SRGB,
+                    windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_FLAG_NONE,
+                    windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_STATE_COPY_DEST,
+                    None,
+                )
+            },
+            &mut |_, _, _| Ok((None, None)),
+        )
+        .is_err()
+    );
+    assert!(
+        D3d12Renderer::build_with_ops(
+            Ok(Arc::clone(&ctx)),
+            &mut |c| {
+                let mut d = DescriptorTable::new(&c.device)?;
+                for _ in 0..(PERSISTENT_SRV_CAPACITY - 5) {
+                    d.alloc_persistent_srv(0)?;
+                }
+                Ok(d)
+            },
+            &mut |c, t| FrameRing::new(&c.device, t),
+            &mut |c, t| {
+                create_committed_texture2d(
+                    &c.device,
+                    t,
+                    1,
+                    1,
+                    DXGI_FORMAT_R8G8B8A8_UNORM_SRGB,
+                    windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_FLAG_NONE,
+                    windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_STATE_COPY_DEST,
+                    None,
+                )
+            },
+            &mut |_, _, _| Ok((None, None)),
+        )
+        .is_err()
+    );
+    assert!(
+        D3d12Renderer::build_with_ops(
+            Ok(Arc::clone(&ctx)),
+            &mut |c| {
+                let mut d = DescriptorTable::new(&c.device)?;
+                for _ in 0..RTV_CAPACITY {
+                    d.alloc_rtv()?;
+                }
+                Ok(d)
+            },
+            &mut |c, t| FrameRing::new(&c.device, t),
+            &mut |c, t| {
+                create_committed_texture2d(
+                    &c.device,
+                    t,
+                    1,
+                    1,
+                    DXGI_FORMAT_R8G8B8A8_UNORM_SRGB,
+                    windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_FLAG_NONE,
+                    windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_STATE_COPY_DEST,
+                    None,
+                )
+            },
+            &mut |_, _, _| Ok((None, Some((64, 64, 64, 64)))),
+        )
+        .is_err()
+    );
+
+    {
+        let _lock = WIN32_GUI_TEST_LOCK.lock();
+        let cfg = WindowConfig {
+            title: String::from("DCompSeamTest"),
+            size: LogicalSize::new(px(120.0), px(80.0)),
+            min_size: None,
+            max_size: None,
+            resizable: true,
+            borderless_chrome: true,
+            dark_mode: true,
+        };
+        let win_c = Win32Window::create_hidden(&cfg, Dispatcher::new()).expect("win c");
+        let mut dcomp =
+            crate::platform::windows::dcomp::Win32DCompPresenter::new(win_c.hwnd()).unwrap();
+        let mut d_sc = DescriptorTable::new(&ctx.device).unwrap();
+        assert!(
+            DCompSwapChainPresenter::new_with(
+                &ctx,
+                &tracker,
+                &mut d_sc,
+                dcomp,
+                (120, 80),
+                (128, 128),
+                &mut |_| Err(surface_err("create_sc fail")),
+                &mut |_, _| unreachable!(),
+            )
+            .is_err()
+        );
+        dcomp = crate::platform::windows::dcomp::Win32DCompPresenter::new(win_c.hwnd()).unwrap();
+        for _ in 0..RTV_CAPACITY {
+            d_sc.alloc_rtv().unwrap();
+        }
+        let make_sc = |dc: &crate::platform::windows::dcomp::Win32DCompPresenter| {
+            let sc_desc = windows::Win32::Graphics::Dxgi::DXGI_SWAP_CHAIN_DESC1 {
+                Width: 128,
+                Height: 128,
+                Format: windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_R8G8B8A8_UNORM,
+                Stereo: false.into(),
+                SampleDesc: windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC {
+                    Count: 1,
+                    Quality: 0,
+                },
+                BufferUsage: windows::Win32::Graphics::Dxgi::DXGI_USAGE_RENDER_TARGET_OUTPUT,
+                BufferCount: SWAPCHAIN_BUFFER_COUNT as u32,
+                Scaling: windows::Win32::Graphics::Dxgi::DXGI_SCALING_STRETCH,
+                SwapEffect: windows::Win32::Graphics::Dxgi::DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL,
+                AlphaMode: windows::Win32::Graphics::Dxgi::Common::DXGI_ALPHA_MODE_IGNORE,
+                Flags: windows::Win32::Graphics::Dxgi::DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT.0 as u32,
+            };
+            let sc1 = unsafe {
+                ctx.factory
+                    .CreateSwapChainForComposition(&ctx.queue, &sc_desc, None)
+            }
+            .map_err(surface_err)?;
+            let sc3: windows::Win32::Graphics::Dxgi::IDXGISwapChain3 =
+                windows::core::Interface::cast(&sc1).map_err(surface_err)?;
+            let unk: windows::core::IUnknown =
+                windows::core::Interface::cast(&sc3).map_err(surface_err)?;
+            dc.set_content(&unk)?;
+            Ok(sc3)
+        };
+        assert!(
+            DCompSwapChainPresenter::new_with(
+                &ctx,
+                &tracker,
+                &mut d_sc,
+                dcomp,
+                (120, 80),
+                (128, 128),
+                &mut |dc| make_sc(dc),
+                &mut |_, _| unreachable!(),
+            )
+            .is_err()
+        );
+        let mut d_sc2 = DescriptorTable::new(&ctx.device).unwrap();
+        let dcomp2 =
+            crate::platform::windows::dcomp::Win32DCompPresenter::new(win_c.hwnd()).unwrap();
+        assert!(
+            DCompSwapChainPresenter::new_with(
+                &ctx,
+                &tracker,
+                &mut d_sc2,
+                dcomp2,
+                (120, 80),
+                (128, 128),
+                &mut |dc| make_sc(dc),
+                &mut |_, _| Err(surface_err("get_buf fail")),
+            )
+            .is_err()
+        );
+        let dcomp3 =
+            crate::platform::windows::dcomp::Win32DCompPresenter::new(win_c.hwnd()).unwrap();
+        let mut pres = DCompSwapChainPresenter::new_with(
+            &ctx,
+            &tracker,
+            &mut d_sc2,
+            dcomp3,
+            (120, 80),
+            (128, 128),
+            &mut |dc| make_sc(dc),
+            &mut |sc, i| unsafe { sc.GetBuffer(i) }.map_err(surface_err),
+        )
+        .unwrap();
+        assert!(
+            pres.resize_buffers_in_place_with(
+                &ctx.device,
+                &d_sc2,
+                (256, 256),
+                &mut |_, _| Err(surface_err("do_resize fail")),
+                &mut |_, _| unreachable!(),
+            )
+            .is_err()
+        );
+        assert!(
+            pres.resize_buffers_in_place_with(
+                &ctx.device,
+                &d_sc2,
+                (1024, 1024),
+                &mut |sc, (w, h)| unsafe {
+                    sc.ResizeBuffers(
+                        SWAPCHAIN_BUFFER_COUNT as u32,
+                        w,
+                        h,
+                        windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_R8G8B8A8_UNORM,
+                        windows::Win32::Graphics::Dxgi::DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT,
+                    )
+                }
+                .map_err(surface_err),
+                &mut |_, _| Err(surface_err("resize get_buf fail")),
+            )
+            .is_err()
+        );
+        assert!(
+            pres.resize_with(2048, 2048, &mut |_, _| Err(surface_err("resize_with fail")))
+                .is_err()
+        );
+        let _ = pres
+            .resize_with(64, 64, &mut |_, _| unreachable!())
+            .unwrap();
+        assert!(
+            pres.trim_capacity_with(&mut |_, _| Err(surface_err("trim_with fail")))
+                .is_err()
+        );
+        drop(pres);
+        drop(win_c);
+    }
+
+    let mut hr = D3d12Renderer::new_headless(64, 64, BackendMode::Software).unwrap();
+    let backend_dyn: &dyn RendererBackend = &hr;
+    let _ = backend_dyn.last_gpu_time_us();
+
+    let dummy_tex = create_committed_texture2d(
+        &ctx.device,
+        hr.tracker_ref(),
+        4,
+        4,
+        DXGI_FORMAT_R8G8B8A8_UNORM_SRGB,
+        D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET,
+        windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_STATE_RENDER_TARGET,
+        None,
+    )
+    .unwrap();
+    assert!(
+        hr.readback_texture_region_with(
+            &dummy_tex.resource,
+            4,
+            4,
+            &mut |_, _, _| Err(surface_err("rb fail")),
+            &mut |_, _, _| unreachable!(),
+            &mut |_, _| unreachable!(),
+            &mut |_| unreachable!(),
+        )
+        .is_err()
+    );
+    assert!(
+        hr.readback_texture_region_with(
+            &dummy_tex.resource,
+            4,
+            4,
+            &mut |d, t, b| {
+                create_committed_buffer(
+                    d,
+                    t,
+                    b,
+                    windows::Win32::Graphics::Direct3D12::D3D12_HEAP_TYPE_READBACK,
+                    windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_STATE_COPY_DEST,
+                )
+            },
+            &mut |_, _, _| Err(surface_err("rb begin fail")),
+            &mut |_, _| unreachable!(),
+            &mut |_| unreachable!(),
+        )
+        .is_err()
+    );
+    assert!(
+        hr.readback_texture_region_with(
+            &dummy_tex.resource,
+            4,
+            4,
+            &mut |d, t, b| {
+                create_committed_buffer(
+                    d,
+                    t,
+                    b,
+                    windows::Win32::Graphics::Direct3D12::D3D12_HEAP_TYPE_READBACK,
+                    windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_STATE_COPY_DEST,
+                )
+            },
+            &mut |r, d, f| r.begin_frame(d, f),
+            &mut |_, _| Err(surface_err("rb submit fail")),
+            &mut |_| unreachable!(),
+        )
+        .is_err()
+    );
+    unsafe {
+        let _ = hr.ring_mut().cmd_list.Close();
+    }
+    assert!(
+        hr.readback_texture_region_with(
+            &dummy_tex.resource,
+            4,
+            4,
+            &mut |d, t, b| {
+                create_committed_buffer(
+                    d,
+                    t,
+                    b,
+                    windows::Win32::Graphics::Direct3D12::D3D12_HEAP_TYPE_READBACK,
+                    windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_STATE_COPY_DEST,
+                )
+            },
+            &mut |r, d, f| r.begin_frame(d, f),
+            &mut |r, q| r.end_and_submit(q),
+            &mut |_| Err(surface_err("rb map fail")),
+        )
+        .is_err()
+    );
+
+    let mut atlas = GlyphAtlas::new(64, 4);
+    let mot = MotionTable::default();
+    let dl_empty = DisplayList::default();
+    hr.render_frame(&dl_empty, &mot, &mut atlas).unwrap();
+    hr.touch_cached_image((ResourceId(999_999), 1, 1));
+
+    let mut dl_bd = DisplayList::default();
+    dl_bd.reset([64, 64], Color::hex(0x18181C));
+    dl_bd.emit_backdrop_blur(BackdropBlurItem {
+        rect: [0.0, 0.0, 64.0, 64.0],
+        radii: [0.0; 4],
+        blur_px: 8.0,
+        clip_id: 0,
+        motion_id: 0,
+        pad: 0,
+    });
+    hr.resize_surface(64, 64).unwrap();
+    hr.render_frame(&dl_bd, &mot, &mut atlas).unwrap();
+    hr.render_frame(&dl_bd, &mot, &mut atlas).unwrap();
+    hr.set_frame_damage(RenderDamage::Partial([9999, 9999, 10, 10]));
+    hr.render_frame(&dl_bd, &mot, &mut atlas).unwrap();
+    hr.render_frame(&dl_bd, &mot, &mut atlas).unwrap();
+    hr.set_frame_damage(RenderDamage::Partial([8, 8, 16, 16]));
+    hr.render_frame(&dl_bd, &mot, &mut atlas).unwrap();
+    dl_bd.reset([700, 700], Color::hex(0x18181C));
+    dl_bd.emit_backdrop_blur(BackdropBlurItem {
+        rect: [0.0, 0.0, 700.0, 700.0],
+        radii: [0.0; 4],
+        blur_px: 8.0,
+        clip_id: 0,
+        motion_id: 0,
+        pad: 0,
+    });
+    hr.render_frame(&dl_bd, &mot, &mut atlas).unwrap();
+
+    let mut dl_bad_img = DisplayList::default();
+    dl_bad_img.reset([64, 64], Color::hex(0x18181C));
+    dl_bad_img.images.push((
+        ResourceId(777),
+        Arc::new(DecodedImage {
+            width: 2,
+            height: 2,
+            pixels: Bytes::from_static(&[1, 2, 3, 4]),
+        }),
+    ));
+    dl_bad_img.emit_tex_quad(
+        TexQuad {
+            rect: [0.0, 0.0, 4.0, 4.0],
+            uv: [0.0, 0.0, 1.0, 1.0],
+            color: Color::WHITE.to_premul_linear(),
+            radii: [0.0; 4],
+            meta: [0, 0, 2, 0],
+        },
+        TexSource::Image(0),
+    );
+    hr.render_frame(&dl_bad_img, &mot, &mut atlas).unwrap();
+
+    let mut hr_fault = D3d12Renderer::new_headless(64, 64, BackendMode::Auto).unwrap();
+    hr_fault.ring_mut().set_test_faults(true, false);
+    assert!(hr_fault.render_frame(&dl_empty, &mot, &mut atlas).is_err());
+    hr_fault.ring_mut().set_test_faults(false, false);
+
+    hr_fault.tracker_ref().set_fail_on_op(1);
+    assert!(hr_fault.render_frame(&dl_empty, &mot, &mut atlas).is_err());
+    unsafe {
+        let _ = hr_fault.ring_mut().cmd_list.Close();
+    }
+    hr_fault.tracker_ref().set_fail_on_op(0);
+    hr_fault.render_frame(&dl_empty, &mot, &mut atlas).unwrap();
+
+    hr_fault.ring_mut().set_test_faults(false, true);
+    assert!(hr_fault.render_frame(&dl_empty, &mot, &mut atlas).is_err());
+    hr_fault.ring_mut().set_test_faults(false, false);
+
+    let mut atlas2 = GlyphAtlas::new(64, 4);
+    let _ = atlas2.alloc_upload_for_test(AtlasKind::Mask, 4, 4).unwrap();
+    hr_fault.tracker_ref().set_fail_on_op(1);
+    assert!(hr_fault.render_frame(&dl_empty, &mot, &mut atlas2).is_err());
+    unsafe {
+        let _ = hr_fault.ring_mut().cmd_list.Close();
+    }
+    hr_fault.tracker_ref().set_fail_on_op(2);
+    assert!(hr_fault.render_frame(&dl_empty, &mot, &mut atlas2).is_err());
+    unsafe {
+        let _ = hr_fault.ring_mut().cmd_list.Close();
+    }
+    hr_fault.tracker_ref().set_fail_on_op(0);
+    hr_fault.render_frame(&dl_empty, &mot, &mut atlas2).unwrap();
+    let _ = atlas2.alloc_upload_for_test(AtlasKind::Mask, 4, 4).unwrap();
+    hr_fault.tracker_ref().set_fail_on_op(1);
+    assert!(hr_fault.render_frame(&dl_empty, &mot, &mut atlas2).is_err());
+    unsafe {
+        let _ = hr_fault.ring_mut().cmd_list.Close();
+    }
+    hr_fault.tracker_ref().set_fail_on_op(0);
+    hr_fault.render_frame(&dl_empty, &mot, &mut atlas2).unwrap();
+
+    hr_fault.tracker_ref().set_fail_on_op(1);
+    assert!(hr_fault.render_frame(&dl_empty, &mot, &mut atlas2).is_err());
+    hr_fault.tracker_ref().set_fail_on_op(0);
+
+    let mut dl_full = DisplayList::default();
+    dl_full.reset([64, 64], Color::hex(0x18181C));
+    dl_full.ambient_backdrop = Some(GpuAmbientBackdrop::default());
+    let mut big_tess = TessellatedChart::default();
+    big_tess.vertices.resize(
+        3,
+        GpuChartVertex {
+            pos: [0.0, 0.0],
+            color: [1.0; 4],
+            aa_coord: 0.0,
+            aa_feather: 1.0,
+        },
+    );
+    big_tess.indices.extend_from_slice(&[0, 1, 2]);
+    dl_full.emit_chart(ChartDrawItem {
+        tess: Arc::new(big_tess),
+        clip_id: 0,
+        motion_id: 0,
+    });
+    dl_full.images.push((
+        ResourceId(888),
+        Arc::new(DecodedImage {
+            width: 2,
+            height: 2,
+            pixels: Bytes::from_static(&[255; 16]),
+        }),
+    ));
+    dl_full.emit_tex_quad(
+        TexQuad {
+            rect: [0.0, 0.0, 4.0, 4.0],
+            uv: [0.0, 0.0, 1.0, 1.0],
+            color: Color::WHITE.to_premul_linear(),
+            radii: [0.0; 4],
+            meta: [0, 0, 2, 0],
+        },
+        TexSource::Image(0),
+    );
+    dl_full.push_layer([0.0, 0.0, 64.0, 64.0], 0.5, 0);
+    dl_full.emit_backdrop_blur(BackdropBlurItem {
+        rect: [0.0, 0.0, 32.0, 32.0],
+        radii: [0.0; 4],
+        blur_px: 4.0,
+        clip_id: 0,
+        motion_id: 0,
+        pad: 0,
+    });
+    dl_full.pop_layer();
+
+    for op in 1..=22u64 {
+        let mut h_step = D3d12Renderer::new_headless(64, 64, BackendMode::Auto).unwrap();
+        let mut a_step = GlyphAtlas::new(64, 4);
+        let _ = a_step.alloc_upload_for_test(AtlasKind::Mask, 4, 4).unwrap();
+        let _ = h_step.render_frame(&dl_empty, &mot, &mut a_step).unwrap();
+        let _ = dl_full.generation;
+        let mut dl_run = dl_full.clone();
+        dl_run.generation = 100 + op;
+        h_step.tracker_ref().set_fail_on_op(op);
+        let _ = h_step.render_frame(&dl_run, &mot, &mut a_step);
+        h_step.tracker_ref().set_fail_on_op(0);
+    }
+
+    let mut h_off = D3d12Renderer::new_headless(64, 64, BackendMode::Auto).unwrap();
+    let mut dl_big_vp = DisplayList::default();
+    dl_big_vp.reset([300, 300], Color::hex(0x18181C));
+    h_off.tracker_ref().set_fail_on_op(1);
+    assert!(h_off.render_frame(&dl_big_vp, &mot, &mut atlas).is_err());
+    h_off.tracker_ref().set_fail_on_op(0);
+
+    {
+        let mut h_rtv2 = D3d12Renderer::new_headless(64, 64, BackendMode::Auto).unwrap();
+        while h_rtv2.descriptors_mut().alloc_rtv().is_ok() {}
+        assert!(h_rtv2.render_frame(&dl_full, &mot, &mut atlas).is_err());
+    }
+    {
+        let mut h_rtv3 = D3d12Renderer::new_headless(64, 64, BackendMode::Auto).unwrap();
+        while h_rtv3.descriptors_mut().alloc_rtv().is_ok() {}
+        let mut dl_layer_only = DisplayList::default();
+        dl_layer_only.reset([64, 64], Color::hex(0x18181C));
+        dl_layer_only.push_layer([0.0, 0.0, 64.0, 64.0], 0.5, 0);
+        dl_layer_only.pop_layer();
+        assert!(
+            h_rtv3
+                .render_frame(&dl_layer_only, &mot, &mut atlas)
+                .is_err()
+        );
+    }
+    {
+        let mut h_srv1 = D3d12Renderer::new_headless(64, 64, BackendMode::Auto).unwrap();
+        let mut a_srv = GlyphAtlas::new(64, 4);
+        let _ = a_srv.alloc_upload_for_test(AtlasKind::Mask, 4, 4).unwrap();
+        while h_srv1.descriptors_mut().alloc_persistent_srv(0).is_ok() {}
+        assert!(h_srv1.render_frame(&dl_empty, &mot, &mut a_srv).is_err());
+    }
+    {
+        let mut h_srv2 = D3d12Renderer::new_headless(64, 64, BackendMode::Auto).unwrap();
+        while h_srv2.descriptors_mut().alloc_persistent_srv(0).is_ok() {}
+        assert!(h_srv2.render_frame(&dl_full, &mot, &mut atlas).is_err());
+    }
+    {
+        let mut h_srv3 = D3d12Renderer::new_headless(64, 64, BackendMode::Auto).unwrap();
+        let _ = h_srv3.render_frame(&dl_empty, &mot, &mut atlas).unwrap();
+        while h_srv3.descriptors_mut().alloc_persistent_srv(0).is_ok() {}
+        assert!(h_srv3.render_frame(&dl_bd, &mot, &mut atlas).is_err());
+    }
+    {
+        let mut h_srv4 = D3d12Renderer::new_headless(64, 64, BackendMode::Auto).unwrap();
+        while h_srv4.descriptors_mut().alloc_persistent_srv(0).is_ok() {}
+        let mut dl_layer_only = DisplayList::default();
+        dl_layer_only.reset([64, 64], Color::hex(0x18181C));
+        dl_layer_only.push_layer([0.0, 0.0, 64.0, 64.0], 0.5, 0);
+        dl_layer_only.pop_layer();
+        assert!(
+            h_srv4
+                .render_frame(&dl_layer_only, &mot, &mut atlas)
+                .is_err()
+        );
+    }
+    {
+        let mut h_tsrv = D3d12Renderer::new_headless(64, 64, BackendMode::Auto).unwrap();
+        h_tsrv.descriptors_mut().set_lock_transient(true);
+        for s in 0..2 {
+            while h_tsrv.descriptors_mut().alloc_transient_srv(s).is_ok() {}
+        }
+        assert!(h_tsrv.render_frame(&dl_full, &mot, &mut atlas).is_err());
+    }
+    {
+        let mut h_tsrv2 = D3d12Renderer::new_headless(64, 64, BackendMode::Auto).unwrap();
+        h_tsrv2.descriptors_mut().set_lock_transient(true);
+        for s in 0..2 {
+            for _ in 0..(TRANSIENT_SRV_PER_FRAME - 2) {
+                h_tsrv2.descriptors_mut().alloc_transient_srv(s).unwrap();
+            }
+        }
+        assert!(h_tsrv2.render_frame(&dl_full, &mot, &mut atlas).is_err());
+    }
+
+    let mut mot_id = MotionTable::new();
+    let mut app_id = App::new();
+    let wid_id = app_id.create_window(
+        "id-mot",
+        LogicalSize::new(px(64.0), px(64.0)),
+        ScaleFactor::ONE,
+    );
+    let root_id = app_id.window(wid_id).unwrap().root();
+    let (id_slot, _) =
+        mot_id.bind_node_with_parent(root_id, 0, Vec2::ZERO, 1.0, NodeMotionSnapshot::IDENTITY);
+    let bd_id = BackdropBlurItem {
+        rect: [4.0, 4.0, 12.0, 12.0],
+        radii: [0.0; 4],
+        blur_px: 4.0,
+        clip_id: 0,
+        motion_id: id_slot,
+        pad: 0,
+    };
+    assert_eq!(backdrop_world_rect(&bd_id, &mot_id), bd_id.rect);
 }

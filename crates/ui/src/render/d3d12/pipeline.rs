@@ -1,4 +1,4 @@
-use std::mem::size_of;
+use std::mem::{ManuallyDrop, size_of};
 
 use windows::{
     Win32::{
@@ -38,7 +38,11 @@ use windows::{
     core::s,
 };
 
-use crate::chart::GpuChartVertex;
+use crate::{chart::GpuChartVertex, error::RenderError};
+
+pub(crate) fn pipeline_err(e: windows::core::Error) -> RenderError {
+    RenderError::DeviceInit(e.to_string().into())
+}
 
 pub(crate) const P_QUAD: usize = 0;
 pub(crate) const P_TEX: usize = 1;
@@ -67,7 +71,33 @@ const FS_BACKDROP_COMPOSITE: &[u8] = include_bytes!("shaders/fs_backdrop_composi
 const VS_AMBIENT: &[u8] = include_bytes!("shaders/vs_ambient.dxil");
 const FS_AMBIENT: &[u8] = include_bytes!("shaders/fs_ambient.dxil");
 
-pub(crate) fn create_universal_root_signature(device: &ID3D12Device) -> ID3D12RootSignature {
+pub(crate) fn serialize_root_sig_with(
+    ser: &mut dyn FnMut(&mut Option<ID3DBlob>) -> windows::core::Result<()>,
+) -> Result<ID3DBlob, RenderError> {
+    let mut blob: Option<ID3DBlob> = None;
+    ser(&mut blob).map_err(pipeline_err)?;
+    blob.ok_or_else(|| RenderError::DeviceInit("missing root signature blob".into()))
+}
+
+pub(crate) fn create_universal_root_signature(
+    device: &ID3D12Device,
+) -> Result<ID3D12RootSignature, RenderError> {
+    create_universal_root_signature_with(
+        &mut |desc| {
+            serialize_root_sig_with(&mut |blob| unsafe {
+                D3D12SerializeVersionedRootSignature(desc, blob, None)
+            })
+        },
+        &mut |bytes| unsafe { device.CreateRootSignature(0, bytes) }.map_err(pipeline_err),
+    )
+}
+
+pub(crate) fn create_universal_root_signature_with(
+    serialize: &mut dyn FnMut(
+        &D3D12_VERSIONED_ROOT_SIGNATURE_DESC,
+    ) -> Result<ID3DBlob, RenderError>,
+    create: &mut dyn FnMut(&[u8]) -> Result<ID3D12RootSignature, RenderError>,
+) -> Result<ID3D12RootSignature, RenderError> {
     let param = D3D12_ROOT_PARAMETER1 {
         ParameterType: D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS,
         Anonymous: D3D12_ROOT_PARAMETER1_0 {
@@ -111,17 +141,11 @@ pub(crate) fn create_universal_root_signature(device: &ID3D12Device) -> ID3D12Ro
             },
         },
     };
-    let mut blob: Option<ID3DBlob> = None;
-    unsafe {
-        D3D12SerializeVersionedRootSignature(&desc, &mut blob, None)
-            .expect("serialize universal root signature");
-        let blob = blob.expect("root signature blob");
-        let bytes =
-            std::slice::from_raw_parts(blob.GetBufferPointer().cast::<u8>(), blob.GetBufferSize());
-        device
-            .CreateRootSignature(0, bytes)
-            .expect("create universal root signature")
-    }
+    let blob = serialize(&desc)?;
+    let bytes = unsafe {
+        std::slice::from_raw_parts(blob.GetBufferPointer().cast::<u8>(), blob.GetBufferSize())
+    };
+    create(bytes)
 }
 
 fn shader_bytecode(bytes: &[u8]) -> D3D12_SHADER_BYTECODE {
@@ -157,7 +181,18 @@ fn rt_blend(premultiplied: bool) -> D3D12_RENDER_TARGET_BLEND_DESC {
 pub(crate) fn create_all_pipelines(
     device: &ID3D12Device,
     root_sig: &ID3D12RootSignature,
-) -> [ID3D12PipelineState; 8] {
+) -> Result<[ID3D12PipelineState; 8], RenderError> {
+    create_all_pipelines_with(root_sig, &mut |desc| {
+        unsafe { device.CreateGraphicsPipelineState(desc) }.map_err(pipeline_err)
+    })
+}
+
+pub(crate) fn create_all_pipelines_with(
+    root_sig: &ID3D12RootSignature,
+    create_pso: &mut dyn FnMut(
+        &D3D12_GRAPHICS_PIPELINE_STATE_DESC,
+    ) -> Result<ID3D12PipelineState, RenderError>,
+) -> Result<[ID3D12PipelineState; 8], RenderError> {
     const _: () = assert!(size_of::<GpuChartVertex>() == 32);
     let chart_elems = [
         D3D12_INPUT_ELEMENT_DESC {
@@ -207,12 +242,12 @@ pub(crate) fn create_all_pipelines(
         (VS_BACKDROP_COMPOSITE, FS_BACKDROP_COMPOSITE, false, true),
         (VS_AMBIENT, FS_AMBIENT, false, false),
     ];
-    std::array::from_fn(|i| {
-        let (vs, ps, has_vb, premul) = specs[i];
+    let mut created = Vec::with_capacity(specs.len());
+    for &(vs, ps, has_vb, premul) in &specs {
         let mut rtv_formats = [DXGI_FORMAT_UNKNOWN; 8];
         rtv_formats[0] = DXGI_FORMAT_R8G8B8A8_UNORM_SRGB;
         let mut desc = D3D12_GRAPHICS_PIPELINE_STATE_DESC {
-            pRootSignature: std::mem::ManuallyDrop::new(Some(root_sig.clone())),
+            pRootSignature: ManuallyDrop::new(Some(root_sig.clone())),
             VS: shader_bytecode(vs),
             PS: shader_bytecode(ps),
             SampleMask: u32::MAX,
@@ -252,12 +287,12 @@ pub(crate) fn create_all_pipelines(
             ..Default::default()
         };
         desc.BlendState.RenderTarget[0] = rt_blend(premul);
+        let pso = create_pso(&desc);
         unsafe {
-            let created = device
-                .CreateGraphicsPipelineState(&desc)
-                .expect("create d3d12 graphics pipeline state");
-            std::mem::ManuallyDrop::drop(&mut desc.pRootSignature);
-            created
+            ManuallyDrop::drop(&mut desc.pRootSignature);
         }
-    })
+        created.push(pso?);
+    }
+    let mut iter = created.into_iter();
+    Ok(std::array::from_fn(|_| iter.next().expect("8 psos")))
 }

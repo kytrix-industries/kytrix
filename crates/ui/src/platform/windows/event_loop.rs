@@ -65,10 +65,47 @@ pub(crate) fn signal_wake_handle(ev_raw: usize) {
     }
 }
 
-pub(crate) fn signal_wake_slot(slot: &Mutex<Option<usize>>) {
-    let guard = slot.lock();
-    if let Some(ev) = *guard {
-        signal_wake_handle(ev);
+pub(crate) struct EventHandleSlot {
+    raw: Mutex<Option<usize>>,
+}
+
+impl EventHandleSlot {
+    pub(crate) fn new(handle: HANDLE) -> Self {
+        Self {
+            raw: Mutex::new(Some(handle.0 as usize)),
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn empty() -> Self {
+        Self {
+            raw: Mutex::new(None),
+        }
+    }
+
+    pub(crate) fn signal(&self) {
+        let guard = self.raw.lock();
+        if let Some(ev) = *guard {
+            signal_wake_handle(ev);
+        }
+    }
+
+    pub(crate) fn reset(&self) {
+        let guard = self.raw.lock();
+        if let Some(ev) = *guard {
+            unsafe {
+                let _ = ResetEvent(HANDLE(ev as *mut _));
+            }
+        }
+    }
+
+    pub(crate) fn invalidate_and_close(&self) {
+        let mut guard = self.raw.lock();
+        if let Some(ev) = guard.take() {
+            unsafe {
+                let _ = CloseHandle(HANDLE(ev as *mut _));
+            }
+        }
     }
 }
 
@@ -91,7 +128,8 @@ pub struct Win32EventLoop {
     timer: HANDLE,
     wake_event: HANDLE,
     close_event: HANDLE,
-    wake_target: Arc<Mutex<Option<usize>>>,
+    wake_slot: Arc<EventHandleSlot>,
+    close_slot: Arc<EventHandleSlot>,
     dispatcher: Dispatcher,
 }
 
@@ -120,16 +158,18 @@ impl Win32EventLoop {
             }
             init_err(e)
         })?;
-        let wake_target = Arc::new(Mutex::new(Some(wake_event.0 as usize)));
-        let wt = Arc::clone(&wake_target);
+        let wake_slot = Arc::new(EventHandleSlot::new(wake_event));
+        let close_slot = Arc::new(EventHandleSlot::new(close_event));
+        let wt = Arc::clone(&wake_slot);
         dispatcher.attach_waker(Arc::new(move || {
-            signal_wake_slot(&wt);
+            wt.signal();
         }));
         Ok(Self {
             timer,
             wake_event,
             close_event,
-            wake_target,
+            wake_slot,
+            close_slot,
             dispatcher,
         })
     }
@@ -138,12 +178,26 @@ impl Win32EventLoop {
         &self.dispatcher
     }
 
+    #[cfg(test)]
     pub fn wake_event_raw(&self) -> usize {
         self.wake_event.0 as usize
     }
 
+    #[cfg(test)]
     pub fn close_event_raw(&self) -> usize {
         self.close_event.0 as usize
+    }
+
+    pub(crate) fn wake_slot(&self) -> Arc<EventHandleSlot> {
+        Arc::clone(&self.wake_slot)
+    }
+
+    pub(crate) fn close_slot(&self) -> Arc<EventHandleSlot> {
+        Arc::clone(&self.close_slot)
+    }
+
+    pub(crate) fn reset_wake(&self) {
+        self.wake_slot.reset();
     }
 
     pub fn arm_high_res_timer_ms(&self, delay_ms: f64) {
@@ -219,11 +273,10 @@ impl Win32EventLoop {
 impl Drop for Win32EventLoop {
     fn drop(&mut self) {
         self.dispatcher.detach_waker();
-        *self.wake_target.lock() = None;
+        self.wake_slot.invalidate_and_close();
+        self.close_slot.invalidate_and_close();
         unsafe {
             let _ = CloseHandle(self.timer);
-            let _ = CloseHandle(self.wake_event);
-            let _ = CloseHandle(self.close_event);
         }
     }
 }

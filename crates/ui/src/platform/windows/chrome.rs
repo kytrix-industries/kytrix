@@ -111,22 +111,26 @@ pub fn handle_nccalcsize(hwnd: HWND, wparam: WPARAM, lparam: LPARAM) -> LRESULT 
             top_border_thickness_y(dpi)
         };
         if wparam.0 == 0 {
-            let rect = &mut *(lparam.0 as *mut RECT);
-            let orig_top = rect.top;
+            let rect_ptr = lparam.0 as *mut RECT;
+            let orig_top = (*rect_ptr).top;
             let res = DefWindowProcW(hwnd, WM_NCCALCSIZE, wparam, lparam);
-            rect.top = orig_top.saturating_add(top_inset);
+            let mut r = *rect_ptr;
+            r.top = orig_top.saturating_add(top_inset);
             if zoomed {
-                apply_autohide_taskbar_inset(rect, autohide_taskbar_edge(hwnd));
+                apply_autohide_taskbar_inset(&mut r, autohide_taskbar_edge(hwnd));
             }
+            *rect_ptr = r;
             res
         } else {
-            let params = &mut *(lparam.0 as *mut NCCALCSIZE_PARAMS);
-            let orig_top = params.rgrc[0].top;
+            let params_ptr = lparam.0 as *mut NCCALCSIZE_PARAMS;
+            let orig_top = (*params_ptr).rgrc[0].top;
             let res = DefWindowProcW(hwnd, WM_NCCALCSIZE, wparam, lparam);
-            params.rgrc[0].top = orig_top.saturating_add(top_inset);
+            let mut r = (*params_ptr).rgrc[0];
+            r.top = orig_top.saturating_add(top_inset);
             if zoomed {
-                apply_autohide_taskbar_inset(&mut params.rgrc[0], autohide_taskbar_edge(hwnd));
+                apply_autohide_taskbar_inset(&mut r, autohide_taskbar_edge(hwnd));
             }
+            (*params_ptr).rgrc[0] = r;
             res
         }
     }

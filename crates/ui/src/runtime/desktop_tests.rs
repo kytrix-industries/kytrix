@@ -32,6 +32,9 @@ struct MockHost {
     is_minimized: bool,
     in_modal: bool,
     close_requested: bool,
+    refresh_hz: f64,
+    refresh_hz_steps: VecDeque<f64>,
+    close_steps: VecDeque<bool>,
     dispatcher: Dispatcher,
     pump_steps: VecDeque<bool>,
     minimized_steps: VecDeque<bool>,
@@ -49,6 +52,7 @@ struct MockHost {
     toggled_maximize: usize,
     closed: usize,
     waits: Vec<(bool, f64)>,
+    hold_samples: Vec<f64>,
 }
 
 impl MockHost {
@@ -60,6 +64,9 @@ impl MockHost {
             is_minimized: false,
             in_modal: false,
             close_requested: false,
+            refresh_hz: 60.0,
+            refresh_hz_steps: VecDeque::new(),
+            close_steps: VecDeque::new(),
             dispatcher: Dispatcher::new(),
             pump_steps: VecDeque::new(),
             minimized_steps: VecDeque::new(),
@@ -77,6 +84,7 @@ impl MockHost {
             toggled_maximize: 0,
             closed: 0,
             waits: Vec::new(),
+            hold_samples: Vec::new(),
         }
     }
 }
@@ -89,7 +97,7 @@ impl PlatformHost for MockHost {
         self.scale
     }
     fn refresh_rate_hz(&self) -> f64 {
-        60.0
+        self.refresh_hz
     }
     fn is_maximized(&self) -> bool {
         self.maximized
@@ -139,11 +147,18 @@ impl PlatformHost for MockHost {
         self.a11y_batches.pop_front().unwrap_or_default()
     }
     fn pump(&mut self) -> bool {
+        self.dispatcher.run_pending();
         if let Some(min) = self.minimized_steps.pop_front() {
             self.is_minimized = min;
         }
         if let Some(modal) = self.modal_steps.pop_front() {
             self.in_modal = modal;
+        }
+        if let Some(hz) = self.refresh_hz_steps.pop_front() {
+            self.refresh_hz = hz;
+        }
+        if let Some(cr) = self.close_steps.pop_front() {
+            self.close_requested = cr;
         }
         self.pump_steps.pop_front().unwrap_or(false)
     }
@@ -161,6 +176,9 @@ impl PlatformHost for MockHost {
     fn is_in_modal_loop(&self) -> bool {
         self.in_modal
     }
+    fn hold_before_input_sample(&mut self, ewma_frame_ms: f64) {
+        self.hold_samples.push(ewma_frame_ms);
+    }
     fn wait_for_next_frame(&mut self, active: bool, wait_ms: f64) {
         self.waits.push((active, wait_ms));
         if self.sleep_per_wait_ms > 0 {
@@ -175,6 +193,9 @@ struct MockRenderer {
     trim_calls: usize,
     fence: u64,
     fail_render: bool,
+    fail_resize: bool,
+    fail_trim: bool,
+    gpu_time_us: f64,
 }
 
 impl MockRenderer {
@@ -185,6 +206,9 @@ impl MockRenderer {
             trim_calls: 0,
             fence: 0,
             fail_render: false,
+            fail_resize: false,
+            fail_trim: false,
+            gpu_time_us: 0.0,
         }
     }
 }
@@ -193,11 +217,22 @@ impl RendererBackend for MockRenderer {
     fn backend_name(&self) -> &'static str {
         "mock"
     }
-    fn resize_surface(&mut self, w: u32, h: u32) {
+    fn resize_surface(&mut self, w: u32, h: u32) -> Result<(), RenderError> {
+        if self.fail_resize {
+            return Err(RenderError::Surface("resize fail".into()));
+        }
         self.resizes.push((w, h));
+        Ok(())
     }
-    fn trim_idle_resources(&mut self) {
+    fn trim_idle_resources(&mut self) -> Result<(), RenderError> {
+        if self.fail_trim {
+            return Err(RenderError::Surface("trim fail".into()));
+        }
         self.trim_calls += 1;
+        Ok(())
+    }
+    fn last_gpu_time_us(&self) -> f64 {
+        self.gpu_time_us
     }
     fn render_frame(
         &mut self,
@@ -494,7 +529,7 @@ fn desktop_app_coalesces_resize_burst_and_skips_minimized_rendering() {
             .iter()
             .filter(|&&(active, ms)| !active && (ms - 250.0).abs() < 1e-6)
             .count(),
-        3
+        4
     );
 }
 
@@ -840,5 +875,215 @@ fn desktop_app_idle_wait_respects_tooltip_timer_deadline_and_standalone_scale_ch
         host.waits
             .iter()
             .any(|&(active, ms)| !active && ms <= 250.0)
+    );
+}
+
+#[test]
+fn desktop_app_delivers_close_requested_and_propagates_resize_trim_errors() {
+    let mut host = MockHost::new();
+    host.pump_steps.extend([true, true]);
+    host.close_steps.extend([false, true]);
+    host.input_batches.push_back(vec![]);
+    host.input_batches.push_back(vec![
+        InputKind::Key {
+            code: KeyCode::Tab,
+            state: KeyState::Down,
+            modifiers: Modifiers::empty(),
+            repeat: false,
+            text: None,
+        },
+        InputKind::CloseRequested,
+    ]);
+    let mut delegate = MockDelegate::new();
+    delegate.animating_batches.push_back(true);
+    let mut renderer = MockRenderer::new();
+    DesktopApp::run_with_host(
+        &mut host,
+        &mut renderer,
+        &WindowConfig::default(),
+        &mut delegate,
+    )
+    .unwrap();
+    assert!(delegate.shutdown_called);
+    assert_eq!(delegate.inputs_seen, 2);
+    assert!(host.hold_samples.is_empty());
+
+    let mut host_empty_close = MockHost::new();
+    host_empty_close.pump_steps.push_back(true);
+    host_empty_close.close_requested = true;
+    let mut delegate_ec = MockDelegate::new();
+    let mut renderer_ec = MockRenderer::new();
+    DesktopApp::run_with_host(
+        &mut host_empty_close,
+        &mut renderer_ec,
+        &WindowConfig::default(),
+        &mut delegate_ec,
+    )
+    .unwrap();
+    assert!(delegate_ec.shutdown_called);
+    assert_eq!(renderer_ec.renders, 0);
+
+    let mut host_rs = MockHost::new();
+    host_rs.pump_steps.push_back(true);
+    host_rs
+        .input_batches
+        .push_back(vec![InputKind::WindowResized {
+            size: LogicalSize::new(px(800.0), px(500.0)),
+            scale: ScaleFactor::ONE,
+        }]);
+    let mut delegate_rs = MockDelegate::new();
+    let mut renderer_rs = MockRenderer::new();
+    renderer_rs.fail_resize = true;
+    assert!(
+        DesktopApp::run_with_host(
+            &mut host_rs,
+            &mut renderer_rs,
+            &WindowConfig::default(),
+            &mut delegate_rs,
+        )
+        .is_err()
+    );
+
+    let mut host_tr = MockHost::new();
+    host_tr.sleep_per_wait_ms = 20;
+    host_tr.pump_steps.extend([true, true]);
+    host_tr
+        .input_batches
+        .push_back(vec![InputKind::WindowResized {
+            size: LogicalSize::new(px(900.0), px(500.0)),
+            scale: ScaleFactor::ONE,
+        }]);
+    host_tr.input_batches.push_back(Vec::new());
+    let mut delegate_tr = MockDelegate::new();
+    let mut renderer_tr = MockRenderer::new();
+    renderer_tr.fail_trim = true;
+    assert!(
+        DesktopApp::run_with_host_trim(
+            &mut host_tr,
+            &mut renderer_tr,
+            &WindowConfig::default(),
+            &mut delegate_tr,
+            std::time::Duration::from_millis(10),
+        )
+        .is_err()
+    );
+}
+
+#[test]
+fn desktop_app_updates_refresh_rate_gpu_ewma_caret_wake_and_dispatcher() {
+    use crate::{
+        text::{edit::TextEditor, shaper::TextContent},
+        tree::TextNodeId,
+    };
+
+    struct CaretAndDispatchDelegate {
+        dispatcher: Option<Dispatcher>,
+        tick_count: usize,
+        dispatched_ran: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    }
+
+    impl WindowDelegate for CaretAndDispatchDelegate {
+        fn mount(
+            &mut self,
+            window: &mut Window,
+            _reactive: &mut ReactiveRuntime,
+            ctx: &RuntimeContext,
+        ) {
+            self.dispatcher = Some(ctx.dispatcher().clone());
+            let r = window.root();
+            let ed = window
+                .create_text(
+                    r,
+                    TextNodeId(1),
+                    LayoutStyle::default().size(px(160.0), px(24.0)),
+                    VisualStyle::default(),
+                    TextContent::plain("abc"),
+                )
+                .unwrap();
+            window.set_focus_policy(ed, FocusPolicy::TabStop);
+            window.insert_editor(ed, TextEditor::with_text("abc"));
+            window.focus_node(ed, false);
+        }
+        fn handle_input(
+            &mut self,
+            window: &mut Window,
+            _reactive: &mut ReactiveRuntime,
+            input: &InputKind,
+        ) -> bool {
+            window.handle_input(input).handled
+        }
+        fn tick(
+            &mut self,
+            _window: &mut Window,
+            _reactive: &mut ReactiveRuntime,
+            _dt_s: f64,
+        ) -> bool {
+            self.tick_count += 1;
+            if self.tick_count == 2
+                && let Some(d) = self.dispatcher.as_ref()
+            {
+                let flag = std::sync::Arc::clone(&self.dispatched_ran);
+                d.post(move || {
+                    flag.store(true, std::sync::atomic::Ordering::SeqCst);
+                });
+            }
+            self.tick_count <= 3
+        }
+        fn chrome_regions(&self, _window: &Window) -> ChromeRegions {
+            ChromeRegions::default()
+        }
+        fn current_cursor(&self) -> Cursor {
+            Cursor::Default
+        }
+        fn set_maximized(&mut self, _maximized: bool) {}
+        fn drain_host_commands(&mut self) -> Vec<HostCommand> {
+            Vec::new()
+        }
+        fn shutdown(&mut self) {}
+    }
+
+    let mut host = MockHost::new();
+    host.pump_steps
+        .extend([true, true, true, true, true, false]);
+    host.refresh_hz_steps
+        .extend([60.0, 120.0, 120.0, 120.0, 120.0]);
+    host.input_batches.resize(5, Vec::new());
+
+    let flag = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let mut delegate = CaretAndDispatchDelegate {
+        dispatcher: None,
+        tick_count: 0,
+        dispatched_ran: std::sync::Arc::clone(&flag),
+    };
+    let mut renderer = MockRenderer::new();
+    renderer.gpu_time_us = 12_000.0;
+
+    DesktopApp::run_with_host(
+        &mut host,
+        &mut renderer,
+        &WindowConfig::default(),
+        &mut delegate,
+    )
+    .unwrap();
+
+    assert!(flag.load(std::sync::atomic::Ordering::SeqCst));
+    assert!(
+        host.hold_samples.iter().any(|&ewma| ewma > 2.5),
+        "expected gpu time to raise ewma_frame_ms: {:?}",
+        host.hold_samples
+    );
+    assert!(
+        host.waits
+            .iter()
+            .any(|&(active, ms)| active && ms <= 1000.0 / 120.0 + 0.5),
+        "expected dynamic 120Hz active wait <= 8.8ms: {:?}",
+        host.waits
+    );
+    assert!(
+        host.waits
+            .iter()
+            .any(|&(active, ms)| !active && ms <= 250.0),
+        "expected idle caret wake wait: {:?}",
+        host.waits
     );
 }

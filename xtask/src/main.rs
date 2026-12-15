@@ -1,6 +1,13 @@
 mod bump;
+#[cfg(test)]
+mod bump_tests;
 mod coverage;
+mod dxil;
+#[cfg(test)]
+mod dxil_tests;
 mod perf_gate;
+#[cfg(test)]
+mod perf_gate_tests;
 
 use std::{io, path::PathBuf, process::ExitCode};
 
@@ -36,6 +43,11 @@ fn run_cli(args: Vec<String>) -> Result<ExitCode, CliError> {
 
         "perf-gate" => {
             run_perf_gate(args)?;
+            Ok(ExitCode::SUCCESS)
+        }
+
+        "verify-dxil" => {
+            run_verify_dxil(args)?;
             Ok(ExitCode::SUCCESS)
         }
 
@@ -126,6 +138,15 @@ fn run_perf_gate(args: impl Iterator<Item = String>) -> Result<(), CliError> {
     Ok(())
 }
 
+fn run_verify_dxil(mut args: impl Iterator<Item = String>) -> Result<(), CliError> {
+    if let Some(extra) = args.next() {
+        return Err(CliError::UnexpectedArgument(extra));
+    }
+    let root = repository_root()?;
+    dxil::run(&root)?;
+    Ok(())
+}
+
 fn repository_root() -> Result<PathBuf, CliError> {
     let current_dir = std::env::current_dir().map_err(CliError::CurrentDirectory)?;
     Ok(find_repository_root(&current_dir)?)
@@ -158,6 +179,7 @@ fn print_usage() {
         "  cargo xtask bump-version <major|minor|patch>\n",
         "  cargo xtask coverage [--group foundation|data|ui | --crate <name>]\n",
         "  cargo xtask perf-gate [--baseline <path>] [--save-baseline <path>] [--max-regression-pct <pct>]\n",
+        "  cargo xtask verify-dxil\n",
         "\n",
         "bump-version bumps [workspace.package] version in Cargo.toml and the top-level\n",
         "version in Packager.toml, and creates release_notes/vX.Y.Z/en.md and zh-CN.md\n",
@@ -169,14 +191,19 @@ fn print_usage() {
         "\n",
         "perf-gate validates ui structural invariants, latency redlines, Criterion bench\n",
         "compilation, and optional baseline regression comparisons.\n",
+        "\n",
+        "verify-dxil recompiles all 15 D3D12 HLSL entry points via dxc.exe and compares\n",
+        "each output byte-for-byte against the committed .dxil files.\n",
     ));
 }
 
 #[derive(Debug, Error)]
 enum CliError {
-    #[error("missing command (expected `bump-version`, `coverage`, or `perf-gate`)")]
+    #[error("missing command (expected `bump-version`, `coverage`, `perf-gate`, or `verify-dxil`)")]
     MissingCommand,
-    #[error("unknown command `{0}` (expected `bump-version`, `coverage`, or `perf-gate`)")]
+    #[error(
+        "unknown command `{0}` (expected `bump-version`, `coverage`, `perf-gate`, or `verify-dxil`)"
+    )]
     UnknownCommand(String),
     #[error("missing version bump kind (expected `major`, `minor`, or `patch`)")]
     MissingKind,
@@ -196,4 +223,6 @@ enum CliError {
     Coverage(#[from] coverage::CoverageError),
     #[error(transparent)]
     PerfGate(#[from] perf_gate::PerfGateError),
+    #[error(transparent)]
+    Dxil(#[from] dxil::DxilError),
 }

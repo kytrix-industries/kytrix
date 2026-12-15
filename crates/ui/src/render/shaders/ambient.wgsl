@@ -24,7 +24,10 @@ fn eval_spotlight(uv: vec2<f32>, spread_scale: f32) -> f32 {
     let e = vec2<f32>(d.x * 2.0 * inv_s.x, dy * inv_s.y);
     let r = length(e);
     let dome_t = 1.0 - smoothstep(0.0, 1.0, r);
-    let dome = select(0.0, pow(dome_t, amb.spot_curve.z), dome_t > 0.0001) * amb.spot_curve.y;
+    var dome = 0.0;
+    if dome_t > 0.0001 {
+        dome = pow(max(dome_t, 0.0001), amb.spot_curve.z) * amb.spot_curve.y;
+    }
     let ce = vec2<f32>(d.x * 2.4 * inv_s.x, dy * 1.9 * inv_s.y);
     let core = exp(-dot(ce, ce) * 4.5) * amb.spot_curve.x;
     return hemi * (core + dome);
@@ -60,7 +63,10 @@ fn fs_ambient(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
     let noise = ign_noise(floor(pos.xy));
     let x_dist = (uv.x - 0.5) * 2.0;
     let arch_base = max(0.0, 1.0 - x_dist * x_dist);
-    let arch = select(0.0, pow(arch_base, 0.85), arch_base > 0.0001);
+    var arch = 0.0;
+    if arch_base > 0.0001 {
+        arch = pow(max(arch_base, 0.0001), 0.85);
+    }
     let rim_w = max(amb.rim_params.z, 0.5);
     if w_top > 0.0001 {
         let frost_a = amb.top_tint.a * w_top;

@@ -1,7 +1,7 @@
 use std::time::{Duration, Instant};
 
 use crate::{
-    app::{App, FramePacer, Window},
+    app::{App, Window},
     error::EngineError,
     event::InputKind,
     platform::types::{ChromeLayout, PlatformHost},
@@ -63,11 +63,13 @@ impl DesktopApp {
         {
             let (window, reactive) = app.window_and_reactive_mut(win_id).expect("desktop window");
             window.set_clipboard(host.take_clipboard());
+            window
+                .pacer_mut()
+                .set_refresh_rate_hz(host.refresh_rate_hz());
             delegate.mount(window, reactive, &rt_ctx);
         }
         let _ = app.flush_window_layout(win_id);
 
-        let mut pacer = FramePacer::new(host.refresh_rate_hz());
         let start = Instant::now();
         let mut last_tick = start;
         let mut last_resize_at: Option<Instant> = None;
@@ -75,12 +77,14 @@ impl DesktopApp {
         let mut was_active_wait = false;
 
         loop {
-            if !host.pump() || host.close_requested() {
+            if !host.pump() {
                 break;
             }
             if was_active_wait {
-                host.hold_before_input_sample(ewma_frame_ms);
                 was_active_wait = false;
+                if !host.close_requested() {
+                    host.hold_before_input_sample(ewma_frame_ms);
+                }
             }
 
             let inputs = host.drain_inputs();
@@ -88,9 +92,11 @@ impl DesktopApp {
             let input_now_s = start.elapsed().as_secs_f64();
             let mut close_from_input = false;
             let host_size = host.size();
+            let host_hz = host.refresh_rate_hz();
             let (final_geom, final_scale_event, final_resize_event) = {
                 let (window, reactive) =
                     app.window_and_reactive_mut(win_id).expect("desktop window");
+                window.pacer_mut().set_refresh_rate_hz(host_hz);
                 window.set_clock(input_now_s);
                 let mut final_geom = None;
                 let mut final_scale_event = None;
@@ -123,7 +129,7 @@ impl DesktopApp {
                     let dpr = scale.value().max(1.0);
                     let phys_w = (size.width.value() * dpr).round().max(1.0) as u32;
                     let phys_h = (size.height.value() * dpr).round().max(1.0) as u32;
-                    renderer.resize_surface(phys_w, phys_h);
+                    renderer.resize_surface(phys_w, phys_h)?;
                     last_resize_at = Some(Instant::now());
                 }
                 for req in a11y_actions {
@@ -151,7 +157,7 @@ impl DesktopApp {
                 }
                 let _ = app.flush_window_layout(win_id);
             }
-            if close_from_input {
+            if close_from_input || host.close_requested() {
                 break;
             }
 
@@ -165,7 +171,7 @@ impl DesktopApp {
                 && let Some(resized_at) = last_resize_at
                 && now.saturating_duration_since(resized_at) >= trim_settle_delay
             {
-                renderer.trim_idle_resources();
+                renderer.trim_idle_resources()?;
                 last_resize_at = None;
             }
 
@@ -206,9 +212,15 @@ impl DesktopApp {
             renderer.set_in_modal_loop(host.is_in_modal_loop());
             let outcome = app.step_window_with(win_id, now_s, dt_s, renderer)?;
             if outcome.did_render {
-                let frame_ms = (outcome.render_stats.frame_time_us as f64 / 1000.0).max(0.1);
+                let cpu_ms = outcome.render_stats.frame_time_us as f64 / 1000.0;
+                let gpu_ms = renderer.last_gpu_time_us() / 1000.0;
+                let total_ms = (start.elapsed().as_secs_f64() - now_s) * 1000.0;
+                let frame_ms = cpu_ms.max(gpu_ms).max(total_ms).max(0.1);
                 ewma_frame_ms = ewma_frame_ms * 0.8 + frame_ms * 0.2;
-                pacer.record_rendered(now_s, dt_s * 1000.0);
+                app.window_mut(win_id)
+                    .expect("desktop window")
+                    .pacer_mut()
+                    .record_rendered(now_s, frame_ms);
             }
 
             let window = app.window_mut(win_id).expect("desktop window");
@@ -219,16 +231,34 @@ impl DesktopApp {
             host.sync_ime_state(window.focused_editor_ime_snapshot().as_ref());
             host.sync_a11y(window);
 
-            let active = animating || !outcome.idle || app.window_needs_work(win_id);
+            if host.dispatcher().has_pending() {
+                continue;
+            }
+            let active = animating || app.window_needs_work(win_id);
             let now_after = start.elapsed().as_secs_f64();
-            if let Some(deadline) = pacer.next_deadline_s(now_after, active) {
-                let wait_ms = ((deadline - now_after) * 1000.0).clamp(1.0, 16.0);
+            let window = app.window(win_id).expect("desktop window");
+            let pacer_dl = window.pacer().next_deadline_s(now_after, active);
+            if let Some(deadline) = pacer_dl {
+                let max_frame_ms = (1000.0 / window.pacer().refresh_rate_hz()).clamp(1.0, 42.0);
+                let mut wait_ms = ((deadline - now_after) * 1000.0).clamp(1.0, max_frame_ms);
+                if let Some(wake_dl) = window.next_wake_deadline_s(now_after) {
+                    wait_ms =
+                        wait_ms.min(((wake_dl - now_after) * 1000.0).clamp(1.0, max_frame_ms));
+                }
+                if !host.is_in_modal_loop()
+                    && let Some(resized_at) = last_resize_at
+                {
+                    let rem = trim_settle_delay
+                        .saturating_sub(resized_at.elapsed())
+                        .as_secs_f64()
+                        * 1000.0;
+                    wait_ms = wait_ms.min(rem.clamp(1.0, max_frame_ms));
+                }
                 host.wait_for_next_frame(true, wait_ms);
                 was_active_wait = true;
             } else {
-                let mut wait_ms = app
-                    .window(win_id)
-                    .and_then(Window::next_timer_deadline_s)
+                let mut wait_ms = window
+                    .next_wake_deadline_s(now_after)
                     .map_or(250.0, |deadline| {
                         ((deadline - now_after) * 1000.0).clamp(1.0, 250.0)
                     });

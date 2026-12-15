@@ -83,6 +83,38 @@ CompositeOut vs_backdrop_composite(uint vi : SV_VertexID) {
     return res;
 }
 
+float linear_to_srgb_ch(float c) {
+    float x = saturate(c);
+    if (x <= 0.0031308) {
+        return x * 12.92;
+    }
+    return 1.055 * pow(x, 1.0 / 2.4) - 0.055;
+}
+
+float3 linear_to_srgb(float3 c) {
+    return float3(
+        linear_to_srgb_ch(c.x),
+        linear_to_srgb_ch(c.y),
+        linear_to_srgb_ch(c.z)
+    );
+}
+
+float srgb_to_linear_ch(float c) {
+    float x = saturate(c);
+    if (x <= 0.04045) {
+        return x / 12.92;
+    }
+    return pow((x + 0.055) / 1.055, 2.4);
+}
+
+float3 srgb_to_linear(float3 c) {
+    return float3(
+        srgb_to_linear_ch(c.x),
+        srgb_to_linear_ch(c.y),
+        srgb_to_linear_ch(c.z)
+    );
+}
+
 float4 fs_backdrop_composite(CompositeOut input) : SV_Target0 {
     BackdropUniform bd = load_bd();
     float cov = saturate(0.5 - sd_rounded_rect(input.local_pos, bd.rect.zw * 0.5, bd.radii));
@@ -97,6 +129,8 @@ float4 fs_backdrop_composite(CompositeOut input) : SV_Target0 {
     Texture2D<float4> src_tex = ResourceDescriptorHeap[tex_idx];
     float4 s = sample_clamped(src_tex, bd, input.screen_uv * bd.uv_scale);
     float n = frac(sin(dot(floor(input.world_pos), float2(12.9898, 78.233))) * 43758.5453) - 0.5;
-    float3 rgb = saturate(s.rgb + float3(n * (0.6 / 255.0), n * (0.6 / 255.0), n * (0.6 / 255.0)));
+    float dither = n * (0.6 / 255.0);
+    float3 srgb = saturate(linear_to_srgb(s.rgb) + float3(dither, dither, dither));
+    float3 rgb = srgb_to_linear(srgb);
     return float4(rgb, 1.0) * mask;
 }

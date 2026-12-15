@@ -383,10 +383,10 @@ impl HeadlessApp {
     pub fn gpu_telemetry(&self, id: WindowId) -> Option<GpuTelemetry> {
         self.renderers.get(&id).map(HeadlessRenderer::gpu_telemetry)
     }
-    pub fn trim_idle_resources(&mut self, id: WindowId) {
-        if let Some(r) = self.renderers.get_mut(&id) {
-            r.trim_idle_resources();
-        }
+    pub fn trim_idle_resources(&mut self, id: WindowId) -> Result<(), RenderError> {
+        self.renderers
+            .get_mut(&id)
+            .map_or(Ok(()), RendererBackend::trim_idle_resources)
     }
     pub fn create_window(
         &mut self,

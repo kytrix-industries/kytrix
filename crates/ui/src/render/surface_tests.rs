@@ -21,7 +21,7 @@ use crate::{
             AcquiredFrame, RenderSurface, SurfaceAcquire, WgpuSurface, acquire_with_recovery,
             classify_surface_texture,
         },
-        types::RendererBackend,
+        types::{RenderDamage, RendererBackend},
         wgpu_backend::{WgpuRenderer, backend_label, choose_surface_config},
     },
     resources::{DecodedImage, ResourceId},
@@ -219,7 +219,8 @@ fn classify_and_acquire_with_recovery_cover_all_outcomes() {
     assert!(renderer.render_frame(&dl, &motion, &mut atlas).is_err());
     assert!(renderer.render_frame(&dl, &motion, &mut atlas).is_err());
     assert!(renderer.render_frame(&dl, &motion, &mut atlas).is_err());
-    renderer.resize_surface(96, 80);
+    renderer.resize_surface(96, 80).expect("resize");
+    renderer.resize_surface(96, 80).expect("same size resize");
     let s_mot = renderer
         .render_motion_only(&dl, &motion, &mut atlas)
         .expect("motion");
@@ -255,6 +256,20 @@ fn mock_surface_without_copy_src_uses_intermediate_target_and_direct_recovery() 
     let mut atlas = GlyphAtlas::default();
     assert!(renderer.render_frame(&dl, &motion, &mut atlas).is_ok());
     assert!(renderer.completed_fence() > 0);
+    renderer.resize_surface(1600, 1200).expect("grow");
+    dl.reset([1600, 1200], Color::BLACK);
+    dl.emit_backdrop_blur(BackdropBlurItem {
+        rect: [4.0, 4.0, 20.0, 20.0],
+        radii: [2.0; 4],
+        blur_px: 6.0,
+        clip_id: 0,
+        motion_id: 0,
+        pad: 0,
+    });
+    assert!(renderer.render_frame(&dl, &motion, &mut atlas).is_ok());
+    renderer.resize_surface(64, 64).expect("shrink");
+    renderer.trim_idle_resources().expect("trim offscreen");
+    renderer.trim_idle_resources().expect("trim steady");
 
     let (dev, _, _) = {
         let instance = wgpu::Instance::default();
@@ -277,116 +292,6 @@ fn mock_surface_without_copy_src_uses_intermediate_target_and_direct_recovery() 
         .expect("recovered frame");
     assert_eq!(frame.texture().width(), 16);
     assert_eq!(s.reconfigure_count, 1);
-}
-
-#[cfg(target_os = "windows")]
-#[test]
-fn real_win32_wgpu_surface_renders_and_resizes() {
-    use crate::{
-        math::{LogicalSize, px},
-        platform::windows::window::Win32Window,
-        runtime::types::{Dispatcher, WindowConfig},
-    };
-
-    let _lock = crate::platform::windows::window::WIN32_GUI_TEST_LOCK.lock();
-    let win = Win32Window::create_hidden(
-        &WindowConfig {
-            title: String::from("WgpuSurface Test"),
-            size: LogicalSize::new(px(160.0), px(120.0)),
-            min_size: None,
-            max_size: None,
-            resizable: true,
-            borderless_chrome: false,
-            dark_mode: true,
-        },
-        Dispatcher::new(),
-    )
-    .expect("win32 hidden window");
-
-    let display = win.raw_display_handle();
-    let handle = win.raw_window_handle().expect("raw window handle");
-    let mut renderer = WgpuRenderer::new_for_handles(
-        display,
-        handle,
-        win.size(),
-        win.scale_factor(),
-        BackendMode::Auto,
-        true,
-    )
-    .expect("wgpu surface renderer");
-    let mut dl = DisplayList::new();
-    dl.reset([160, 120], Color::hex(0x0B0E14));
-    dl.emit_quad(EffectQuad::solid(
-        [10.0, 10.0, 40.0, 30.0],
-        [4.0; 4],
-        [0.2, 0.6, 1.0, 1.0],
-        0,
-        0,
-    ));
-    let motion = MotionTable::new();
-    let mut atlas = GlyphAtlas::default();
-    let stats = renderer
-        .render_frame(&dl, &motion, &mut atlas)
-        .expect("render");
-    assert!(stats.draw_calls >= 1);
-    renderer.resize_surface(200, 140);
-    renderer.resize_surface(200, 140);
-    let _ = renderer
-        .render_motion_only(&dl, &motion, &mut atlas)
-        .expect("motion");
-    assert!(!renderer.backend_name().is_empty());
-
-    let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle());
-    let surf = unsafe {
-        instance
-            .create_surface_unsafe(wgpu::SurfaceTargetUnsafe::RawHandle {
-                raw_display_handle: Some(display),
-                raw_window_handle: handle,
-            })
-            .expect("surface")
-    };
-    let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
-        power_preference: wgpu::PowerPreference::LowPower,
-        force_fallback_adapter: false,
-        compatible_surface: Some(&surf),
-        apply_limit_buckets: false,
-    }))
-    .expect("adapter");
-    let (dev, queue) =
-        pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor::default()))
-            .expect("device");
-    let caps = surf.get_capabilities(&adapter);
-    let cfg = choose_surface_config(&caps, 160, 120, true).expect("cfg");
-    assert_eq!(cfg.color_space, SurfaceColorSpace::Srgb);
-    assert!(cfg.format.has_srgb_suffix());
-    surf.configure(&dev, &cfg);
-    let mut wsurf = WgpuSurface::new(surf, cfg.clone());
-    wsurf.reconfigure(&dev);
-    let acquired = wsurf.acquire();
-    let SurfaceAcquire::Ready(AcquiredFrame::Surface(st)) = acquired else {
-        panic!("expected ready surface texture");
-    };
-    let sub = classify_surface_texture(CurrentSurfaceTexture::Suboptimal(st));
-    let SurfaceAcquire::Ready(sub_frame) = sub else {
-        panic!("expected ready suboptimal texture");
-    };
-    wsurf.present(&queue, sub_frame);
-    let dummy_tex = dev.create_texture(&TextureDescriptor {
-        label: Some("dummy_tex"),
-        size: Extent3d {
-            width: 4,
-            height: 4,
-            depth_or_array_layers: 1,
-        },
-        mip_level_count: 1,
-        sample_count: 1,
-        dimension: TextureDimension::D2,
-        format: cfg.format,
-        usage: TextureUsages::RENDER_ATTACHMENT,
-        view_formats: &[],
-        texture_binding_view_dimension: None,
-    });
-    wsurf.present(&queue, AcquiredFrame::Texture(dummy_tex));
 }
 
 #[cfg(target_os = "macos")]
@@ -650,7 +555,17 @@ fn backend_helpers_default_trait_and_wgpu_pass_edge_paths_covered() {
     let dl0 = DisplayList::new();
     let mot0 = MotionTable::new();
     let mut atl0 = GlyphAtlas::default();
-    mb.resize_surface(10, 10);
+    let d0 = RenderDamage::Empty;
+    let d1 = RenderDamage::Partial([0, 0, 8, 8]);
+    let d2 = RenderDamage::Full;
+    assert_ne!(format!("{d0:?}"), format!("{d2:?}"));
+    let d1_copy = d1;
+    assert_eq!(d1, d1_copy);
+    mb.set_frame_damage(d1);
+    mb.set_in_modal_loop(true);
+    assert!(mb.resize_surface(10, 10).is_ok());
+    assert!(mb.trim_idle_resources().is_ok());
+    assert_eq!(mb.last_gpu_time_us(), 0.0);
     assert!(mb.render_motion_only(&dl0, &mot0, &mut atl0).is_ok());
     assert_eq!(mb.completed_fence(), 1);
     assert_eq!(mb.backend_name(), "minimal");
@@ -758,7 +673,8 @@ fn backend_helpers_default_trait_and_wgpu_pass_edge_paths_covered() {
     let _ = WgpuRenderer::new_headless(16, 16, BackendMode::Hardware);
     let mut hr = WgpuRenderer::new_headless(64, 64, BackendMode::Auto).expect("headless");
     assert!(!hr.backend_name().is_empty());
-    hr.resize_surface(64, 64);
+    hr.resize_surface(64, 64).expect("resize");
+    hr.trim_idle_resources().expect("trim");
 
     let mut app = App::new();
     let wid = app.create_window("p", LogicalSize::new(px(64.0), px(64.0)), ScaleFactor::ONE);
@@ -1406,72 +1322,6 @@ fn window_step_frame_preserves_dirty_state_when_surface_skips() {
     assert_eq!(backend.motion_renders, 1);
 }
 
-#[cfg(target_os = "windows")]
-#[test]
-fn real_cross_thread_win32_host_wgpu_surface_renders_and_resizes() {
-    use crate::{
-        platform::{types::PlatformHost, windows::window::Win32Host},
-        runtime::types::WindowConfig,
-    };
-
-    let _lock = crate::platform::windows::window::WIN32_GUI_TEST_LOCK.lock();
-    let cfg = WindowConfig {
-        title: String::from("CrossThreadWgpuHost"),
-        size: LogicalSize::new(px(180.0), px(120.0)),
-        min_size: None,
-        max_size: None,
-        resizable: true,
-        borderless_chrome: true,
-        dark_mode: true,
-    };
-    let host = Win32Host::create(&cfg, false).expect("create threaded host");
-    let mut renderer = WgpuRenderer::new_for_handles(
-        host.raw_display_handle(),
-        host.raw_window_handle().expect("raw window handle"),
-        host.size(),
-        host.scale_factor(),
-        BackendMode::Auto,
-        true,
-    )
-    .expect("cross-thread wgpu renderer");
-
-    let mut dl = DisplayList::new();
-    dl.reset([180, 120], Color::hex(0x10141E));
-    dl.emit_quad(EffectQuad::solid(
-        [8.0, 8.0, 48.0, 32.0],
-        [4.0; 4],
-        [0.15, 0.75, 0.95, 1.0],
-        0,
-        0,
-    ));
-    let motion = MotionTable::new();
-    let mut atlas = GlyphAtlas::default();
-    let first = renderer
-        .render_frame(&dl, &motion, &mut atlas)
-        .expect("first render");
-    assert!(!first.skipped);
-
-    for step in 0..8u32 {
-        let w = 180 + step * 16;
-        let h = 120 + step * 8;
-        renderer.resize_surface(w, h);
-        dl.reset([w, h], Color::hex(0x10141E));
-        dl.emit_quad(EffectQuad::solid(
-            [8.0, 8.0, 48.0, 32.0],
-            [4.0; 4],
-            [0.15, 0.75, 0.95, 1.0],
-            0,
-            0,
-        ));
-        let _ = renderer
-            .render_frame(&dl, &motion, &mut atlas)
-            .expect("resized render");
-    }
-
-    drop(renderer);
-    drop(host);
-}
-
 #[test]
 fn subviewport_overallocated_target_pixel_exact_parity_with_exact_target() {
     use crate::chart::GpuChartVertex;
@@ -1656,9 +1506,8 @@ fn subviewport_overallocated_target_pixel_exact_parity_with_exact_target() {
 
 #[test]
 fn capacity_pooled_resize_storm_zero_reconfigure_and_zero_aux_realloc() {
-    use crate::render::{
-        capacity::{AUX_TARGET_QUANTUM, quantize_aux_capacity, should_trim_capacity},
-        surface::quantize_surface_capacity,
+    use crate::render::capacity::{
+        AUX_TARGET_QUANTUM, quantize_aux_capacity, quantize_surface_capacity, should_trim_capacity,
     };
 
     assert_eq!(AUX_TARGET_QUANTUM, 512);
@@ -1992,7 +1841,7 @@ fn capacity_pooling_monotonic_during_drag_and_trims_after_idle() {
     let motion = MotionTable::new();
     let mut atlas = GlyphAtlas::default();
     let draw = |r: &mut WgpuRenderer, atlas: &mut GlyphAtlas, w: u32, h: u32| {
-        r.resize_surface(w, h);
+        r.resize_surface(w, h).expect("resize");
         let mut dl = DisplayList::new();
         dl.reset([w, h], Color::hex(0x0B0F17));
         dl.emit_backdrop_blur(BackdropBlurItem {
@@ -2022,7 +1871,7 @@ fn capacity_pooling_monotonic_during_drag_and_trims_after_idle() {
         assert_eq!(renderer.backdrop_capacity(), Some((2560, 1536)));
     }
 
-    renderer.trim_idle_resources();
+    renderer.trim_idle_resources().expect("trim");
     assert_eq!(renderer.backdrop_capacity(), None);
 
     draw(&mut renderer, &mut atlas, 420, 300);

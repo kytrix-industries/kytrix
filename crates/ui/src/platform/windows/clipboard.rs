@@ -24,27 +24,49 @@ fn clipboard_err(e: windows::core::Error) -> PlatformError {
     PlatformError::Clipboard(e.to_string().into())
 }
 
+struct ScopeUnlock<'a>(&'a mut dyn FnMut());
+
+impl Drop for ScopeUnlock<'_> {
+    fn drop(&mut self) {
+        (self.0)();
+    }
+}
+
+struct GlobalAllocGuard(Option<HGLOBAL>);
+
+impl Drop for GlobalAllocGuard {
+    fn drop(&mut self) {
+        if let Some(hg) = self.0.take() {
+            unsafe {
+                let _ = GlobalFree(Some(hg));
+            }
+        }
+    }
+}
+
 pub(crate) fn alloc_and_write_unicode_text(
     bytes: usize,
     wide: &[u16],
     commit: &mut dyn FnMut(HGLOBAL) -> Result<(), PlatformError>,
 ) -> Result<(), PlatformError> {
+    if bytes == 0 {
+        return Err(PlatformError::Clipboard(
+            "empty clipboard allocation".into(),
+        ));
+    }
     let hg = unsafe { GlobalAlloc(GMEM_MOVEABLE, bytes) }.map_err(clipboard_err)?;
+    let mut guard = GlobalAllocGuard(Some(hg));
     let dst = unsafe { GlobalLock(hg) } as *mut u16;
-    let res = write_locked_utf16(
+    write_locked_utf16(
         dst,
         wide,
         &mut || unsafe {
             let _ = GlobalUnlock(hg);
         },
         &mut || commit(hg),
-    );
-    if res.is_err() {
-        unsafe {
-            let _ = GlobalFree(Some(hg));
-        }
-    }
-    res
+    )?;
+    guard.0 = None;
+    Ok(())
 }
 
 impl ClipboardApi for RealWin32ClipboardApi {
@@ -68,7 +90,7 @@ impl ClipboardApi for RealWin32ClipboardApi {
         })
     }
     fn set_unicode_text(&self, wide: &[u16]) -> Result<(), PlatformError> {
-        alloc_and_write_unicode_text(wide.len() * 2, wide, &mut |hg| {
+        alloc_and_write_unicode_text(std::mem::size_of_val(wide), wide, &mut |hg| {
             unsafe { SetClipboardData(CF_UNICODETEXT.0 as u32, Some(HANDLE(hg.0))) }
                 .map(|_| ())
                 .map_err(clipboard_err)
@@ -84,11 +106,11 @@ pub(crate) fn decode_locked_utf16(
     if p.is_null() {
         return Err(PlatformError::Clipboard("failed to lock clipboard".into()));
     }
+    let _unlock = ScopeUnlock(unlock);
     let text = unsafe {
         let len = (0..max).take_while(|&i| *p.add(i) != 0).count();
         String::from_utf16_lossy(std::slice::from_raw_parts(p, len))
     };
-    unlock();
     Ok(text)
 }
 
@@ -103,10 +125,11 @@ pub(crate) fn write_locked_utf16(
             "failed to lock global alloc".into(),
         ));
     }
+    let unlock_guard = ScopeUnlock(unlock);
     unsafe {
         ptr::copy_nonoverlapping(wide.as_ptr(), dst, wide.len());
     }
-    unlock();
+    drop(unlock_guard);
     commit()
 }
 

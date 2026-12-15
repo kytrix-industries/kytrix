@@ -62,7 +62,7 @@ fn get_comp_str(himc: HIMC, flag: IME_COMPOSITION_STRING) -> Option<String> {
 
 pub fn build_ime_clauses(text: &str, attrs: &[u8]) -> SmallVec<[ImeClause; 4]> {
     let mut out = SmallVec::new();
-    let (mut cur, mut start) = (None, 0usize);
+    let (mut cur, mut start, mut u16_idx) = (None, 0usize, 0usize);
     let mut flush = |prev: Option<ImeClauseKind>, s: usize, e: usize| {
         if let Some(kind) = prev
             && s < e
@@ -70,8 +70,8 @@ pub fn build_ime_clauses(text: &str, attrs: &[u8]) -> SmallVec<[ImeClause; 4]> {
             out.push(ImeClause { range: s..e, kind });
         }
     };
-    for (ci, (bi, _)) in text.char_indices().enumerate() {
-        let kind = match attrs.get(ci).copied().unwrap_or(0) as u32 {
+    for (bi, ch) in text.char_indices() {
+        let kind = match attrs.get(u16_idx).copied().unwrap_or(0) as u32 {
             ATTR_TARGET_CONVERTED | ATTR_TARGET_NOTCONVERTED => ImeClauseKind::Target,
             ATTR_CONVERTED => ImeClauseKind::Converted,
             _ => ImeClauseKind::Raw,
@@ -80,15 +80,21 @@ pub fn build_ime_clauses(text: &str, attrs: &[u8]) -> SmallVec<[ImeClause; 4]> {
             flush(cur, start, bi);
             (cur, start) = (Some(kind), bi);
         }
+        u16_idx += ch.len_utf16();
     }
     flush(cur, start, text.len());
     out
 }
 
-pub fn char_index_to_byte(text: &str, char_off: usize) -> usize {
-    text.char_indices()
-        .nth(char_off)
-        .map_or(text.len(), |(b, _)| b)
+pub fn utf16_unit_to_byte(text: &str, utf16_off: usize) -> usize {
+    let mut units = 0usize;
+    for (bi, ch) in text.char_indices() {
+        if units >= utf16_off {
+            return bi;
+        }
+        units += ch.len_utf16();
+    }
+    text.len()
 }
 
 pub(crate) fn compute_ime_spot(rect: LogicalRect, dpr: f32) -> POINT {
@@ -103,7 +109,7 @@ pub(crate) fn compose_ime_events(
     flags: u32,
     result_str: Option<String>,
     comp_str: Option<String>,
-    cursor_chars: i32,
+    cursor_utf16: i32,
     attrs: &[u8],
     out: &mut Vec<ImeEvent>,
 ) {
@@ -117,7 +123,7 @@ pub(crate) fn compose_ime_events(
     }
     if (flags & GCS_COMPSTR.0) != 0 {
         let text = comp_str.unwrap_or_default();
-        let cur_b = char_index_to_byte(&text, cursor_chars.max(0) as usize);
+        let cur_b = utf16_unit_to_byte(&text, cursor_utf16.max(0) as usize);
         out.push(ImeEvent::Preedit(Box::new(ImePreedit {
             clauses: build_ime_clauses(&text, attrs),
             cursor: Some(cur_b..cur_b),

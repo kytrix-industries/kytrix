@@ -1,10 +1,8 @@
-#[cfg(test)]
-use std::num::NonZeroIsize;
 use std::{
     ffi::c_void,
     sync::{
         Arc, OnceLock,
-        atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering},
+        atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering},
         mpsc,
     },
     thread::{self, JoinHandle},
@@ -14,16 +12,17 @@ use std::{
 use accesskit::{ActionRequest, TreeUpdate};
 use arc_swap::ArcSwap;
 use parking_lot::Mutex;
-#[cfg(test)]
-use raw_window_handle::{
-    RawDisplayHandle, RawWindowHandle, Win32WindowHandle, WindowsDisplayHandle,
-};
 use smol_str::SmolStr;
 use windows::{
     Win32::{
         Foundation::*,
         Graphics::Gdi::*,
-        System::{LibraryLoader::GetModuleHandleW, Registry::*, Threading::GetCurrentThreadId},
+        System::{
+            Com::{COINIT_APARTMENTTHREADED, CoInitializeEx, CoUninitialize},
+            LibraryLoader::GetModuleHandleW,
+            Registry::*,
+            Threading::GetCurrentThreadId,
+        },
         UI::{
             Controls::WM_MOUSELEAVE,
             HiDpi::{
@@ -58,7 +57,7 @@ use crate::{
             clipboard::Win32Clipboard,
             cursor::Win32CursorBank,
             dcomp::set_compositor_clock_boost,
-            event_loop::{Win32EventLoop, compute_jit_sample_hold_ms, signal_wake_handle},
+            event_loop::{EventHandleSlot, Win32EventLoop, compute_jit_sample_hold_ms},
             ime::{cancel_ime, handle_ime_composition, sync_ime_snapshot},
         },
     },
@@ -73,12 +72,20 @@ use crate::{
 pub(crate) const WM_UI_CMD: u32 = WM_APP + 0x42;
 pub(crate) const WM_UI_SHUTDOWN: u32 = WM_APP + 0x43;
 pub(crate) const KYTRIX_CANVAS_BG_COLORREF: u32 = 0x001C_1818;
+pub(crate) const KYTRIX_CANVAS_LIGHT_BG_COLORREF: u32 = 0x00F6_F4F4;
 static DARK_BG_BRUSH: OnceLock<usize> = OnceLock::new();
+static LIGHT_BG_BRUSH: OnceLock<usize> = OnceLock::new();
 
-fn dark_canvas_brush() -> HBRUSH {
-    let raw = *DARK_BG_BRUSH.get_or_init(
-        || unsafe { CreateSolidBrush(COLORREF(KYTRIX_CANVAS_BG_COLORREF)) }.0 as usize,
-    );
+fn canvas_brush(dark_mode: bool) -> HBRUSH {
+    let raw = if dark_mode {
+        *DARK_BG_BRUSH.get_or_init(|| {
+            unsafe { CreateSolidBrush(COLORREF(KYTRIX_CANVAS_BG_COLORREF)) }.0 as usize
+        })
+    } else {
+        *LIGHT_BG_BRUSH.get_or_init(|| {
+            unsafe { CreateSolidBrush(COLORREF(KYTRIX_CANVAS_LIGHT_BG_COLORREF)) }.0 as usize
+        })
+    };
     HBRUSH(raw as *mut c_void)
 }
 
@@ -136,7 +143,7 @@ pub(crate) fn init_dpi_and_class(
         lpfnWndProc: wnd_proc,
         hInstance: hinst.into(),
         hIcon: hicon,
-        hbrBackground: dark_canvas_brush(),
+        hbrBackground: HBRUSH::default(),
         lpszClassName: PCWSTR(cls.as_ptr()),
         ..Default::default()
     };
@@ -174,8 +181,9 @@ pub(crate) struct Win32SharedBridge {
     close_requested: AtomicBool,
     modal_depth: AtomicU32,
     alive: AtomicBool,
-    wake_event: AtomicUsize,
-    close_event: AtomicUsize,
+    refresh_rate_bits: AtomicU64,
+    wake_slot: Arc<EventHandleSlot>,
+    close_slot: Arc<EventHandleSlot>,
     wake_signaled: AtomicBool,
     a11y_activated: Arc<AtomicBool>,
     a11y_actions: Arc<Mutex<Vec<ActionRequest>>>,
@@ -185,8 +193,8 @@ impl Win32SharedBridge {
     pub(crate) fn new(
         initial_size: LogicalSize,
         initial_scale: ScaleFactor,
-        wake_event: usize,
-        close_event: usize,
+        wake_slot: Arc<EventHandleSlot>,
+        close_slot: Arc<EventHandleSlot>,
     ) -> Self {
         Self {
             chrome: ArcSwap::from_pointee(ChromeLayout::default()),
@@ -203,8 +211,9 @@ impl Win32SharedBridge {
             close_requested: AtomicBool::new(false),
             modal_depth: AtomicU32::new(0),
             alive: AtomicBool::new(true),
-            wake_event: AtomicUsize::new(wake_event),
-            close_event: AtomicUsize::new(close_event),
+            refresh_rate_bits: AtomicU64::new(60.0f64.to_bits()),
+            wake_slot,
+            close_slot,
             wake_signaled: AtomicBool::new(false),
             a11y_activated: Arc::new(AtomicBool::new(false)),
             a11y_actions: Arc::new(Mutex::new(Vec::new())),
@@ -212,18 +221,36 @@ impl Win32SharedBridge {
     }
 
     fn detach_events(&self) {
-        self.wake_event.store(0, Ordering::Release);
-        self.close_event.store(0, Ordering::Release);
+        self.wake_slot.invalidate_and_close();
+        self.close_slot.invalidate_and_close();
     }
 
     fn signal_wake(&self) {
         if !self.wake_signaled.swap(true, Ordering::AcqRel) {
-            signal_wake_handle(self.wake_event.load(Ordering::Acquire));
+            self.wake_slot.signal();
         }
     }
 
     fn signal_close(&self) {
-        signal_wake_handle(self.close_event.load(Ordering::Acquire));
+        self.close_slot.signal();
+    }
+
+    pub(crate) fn update_refresh_rate(&self, hz: f64) {
+        let valid = if hz.is_finite() && hz >= 24.0 {
+            hz
+        } else {
+            60.0
+        };
+        self.refresh_rate_bits
+            .store(valid.to_bits(), Ordering::Release);
+    }
+
+    pub(crate) fn refresh_rate_hz(&self) -> f64 {
+        f64::from_bits(self.refresh_rate_bits.load(Ordering::Acquire))
+    }
+
+    pub(crate) fn has_pending_work(&self, last_geom_gen: u64) -> bool {
+        !self.pending_inputs.lock().is_empty() || self.geometry.lock().generation != last_geom_gen
     }
 
     fn enter_modal_loop(&self) {
@@ -394,6 +421,7 @@ fn drain_inputs_from_bridge(
 struct Win32WindowState {
     bridge: Arc<Win32SharedBridge>,
     borderless_chrome: bool,
+    dark_mode: bool,
     min_size: Option<LogicalSize>,
     max_size: Option<LogicalSize>,
     size: LogicalSize,
@@ -423,8 +451,6 @@ struct Win32WindowState {
 
 pub struct Win32Window {
     hwnd: HWND,
-    #[cfg(test)]
-    hinstance: isize,
     state_ptr: *mut Win32WindowState,
     #[cfg(test)]
     bridge: Arc<Win32SharedBridge>,
@@ -452,7 +478,12 @@ impl Win32Window {
         dispatcher: Dispatcher,
         show: bool,
     ) -> Result<Self, PlatformError> {
-        let bridge = Arc::new(Win32SharedBridge::new(cfg.size, ScaleFactor::ONE, 0, 0));
+        let bridge = Arc::new(Win32SharedBridge::new(
+            cfg.size,
+            ScaleFactor::ONE,
+            Arc::new(EventHandleSlot::empty()),
+            Arc::new(EventHandleSlot::empty()),
+        ));
         let (hinst, cls) = init_dpi_and_class(
             "KytrixWindowClass",
             WNDCLASS_STYLES::default(),
@@ -483,7 +514,12 @@ impl Win32Window {
         hinst: HMODULE,
         cls: &[u16],
     ) -> Result<Self, PlatformError> {
-        let bridge = Arc::new(Win32SharedBridge::new(cfg.size, ScaleFactor::ONE, 0, 0));
+        let bridge = Arc::new(Win32SharedBridge::new(
+            cfg.size,
+            ScaleFactor::ONE,
+            Arc::new(EventHandleSlot::empty()),
+            Arc::new(EventHandleSlot::empty()),
+        ));
         Self::create_with_class_and_bridge(cfg, dispatcher, bridge, show, false, hinst, cls)
     }
 
@@ -504,6 +540,7 @@ impl Win32Window {
         let state_ptr = Box::into_raw(Box::new(Win32WindowState {
             bridge: Arc::clone(&bridge),
             borderless_chrome: cfg.borderless_chrome,
+            dark_mode: cfg.dark_mode,
             min_size: cfg.min_size,
             max_size: cfg.max_size,
             size: cfg.size,
@@ -584,7 +621,7 @@ impl Win32Window {
             ));
         }
         if cfg.borderless_chrome {
-            configure_borderless_frame(hwnd, dark);
+            configure_borderless_frame(hwnd, cfg.dark_mode);
         }
         unsafe {
             let _ = SetWindowPos(
@@ -613,6 +650,7 @@ impl Win32Window {
             (*state_ptr).size = client_size;
             (IsZoomed(hwnd).as_bool(), IsIconic(hwnd).as_bool())
         };
+        bridge.update_refresh_rate(monitor_refresh_rate_hz(hwnd));
         let (last_geom_gen, last_geom_scale) =
             bridge.reset_after_create(client_size, scale, maximized, minimized);
         if show {
@@ -620,8 +658,6 @@ impl Win32Window {
         }
         Ok(Self {
             hwnd,
-            #[cfg(test)]
-            hinstance: hinst.0 as isize,
             state_ptr,
             #[cfg(test)]
             bridge,
@@ -631,22 +667,13 @@ impl Win32Window {
     }
 
     #[cfg(test)]
-    pub fn raw_display_handle(&self) -> RawDisplayHandle {
-        RawDisplayHandle::Windows(WindowsDisplayHandle::new())
-    }
-
-    #[cfg(test)]
-    pub fn raw_window_handle(&self) -> Result<RawWindowHandle, PlatformError> {
-        win32_raw_window_handle(self.hwnd, self.hinstance)
-    }
-
-    #[cfg(test)]
     pub fn scale_factor(&self) -> ScaleFactor {
         dpi_scale(self.hwnd)
     }
 
+    #[cfg(test)]
     pub fn refresh_rate_hz(&self) -> f64 {
-        display_refresh_rate_hz(PCWSTR::null(), 24)
+        monitor_refresh_rate_hz(self.hwnd)
     }
 
     #[cfg(test)]
@@ -659,12 +686,13 @@ impl Win32Window {
 
     #[cfg(test)]
     pub fn set_cursor(&mut self, cursor: Cursor) {
-        unsafe {
+        let apply = unsafe {
             let st = &mut *self.state_ptr;
-            if std::mem::replace(&mut st.cursor, cursor) != cursor && st.last_hittest == HTCLIENT {
-                let scale = st.scale;
-                st.cursors.apply(cursor, scale);
-            }
+            (std::mem::replace(&mut st.cursor, cursor) != cursor && st.last_hittest == HTCLIENT)
+                .then_some(st.scale)
+        };
+        if let Some(scale) = apply {
+            apply_cursor_state(self.state_ptr, cursor, scale);
         }
     }
 
@@ -674,7 +702,10 @@ impl Win32Window {
     }
 
     #[cfg(test)]
-    pub fn set_dark_mode(&self, dark: bool) {
+    pub fn set_dark_mode(&mut self, dark: bool) {
+        unsafe {
+            (*self.state_ptr).dark_mode = dark;
+        }
         apply_immersive_dark_mode(self.hwnd, dark);
     }
 
@@ -724,7 +755,11 @@ impl Win32Window {
 
     #[cfg(test)]
     pub fn sync_a11y(&mut self, window: &mut Window) {
-        unsafe { (*self.state_ptr).a11y.as_mut().expect("a11y adapter") }.sync_window(window);
+        let mut a11y = unsafe { (*self.state_ptr).a11y.take() };
+        a11y.as_mut().expect("a11y adapter").sync_window(window);
+        unsafe {
+            (*self.state_ptr).a11y = a11y;
+        }
     }
 
     #[cfg(test)]
@@ -764,10 +799,39 @@ impl Drop for Win32Window {
     }
 }
 
+pub(crate) struct ComStaGuard {
+    uninit: bool,
+}
+
+impl ComStaGuard {
+    pub(crate) fn enter() -> Self {
+        let hr = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) };
+        Self::from_hresult(hr)
+    }
+
+    pub(crate) fn from_hresult(hr: windows::core::HRESULT) -> Self {
+        Self {
+            uninit: hr == S_OK || hr == S_FALSE,
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) const fn will_uninit(&self) -> bool {
+        self.uninit
+    }
+}
+
+impl Drop for ComStaGuard {
+    fn drop(&mut self) {
+        if self.uninit {
+            unsafe { CoUninitialize() };
+        }
+    }
+}
+
 struct HwndInit {
     hwnd_raw: usize,
     thread_id: u32,
-    refresh_rate_hz: f64,
     geom_gen: u64,
     geom_scale: ScaleFactor,
 }
@@ -775,7 +839,6 @@ struct HwndInit {
 pub(crate) struct Win32Host {
     hwnd: HWND,
     thread_id: u32,
-    refresh_rate_hz: f64,
     bridge: Arc<Win32SharedBridge>,
     hwnd_thread: Option<JoinHandle<()>>,
     event_loop: Win32EventLoop,
@@ -806,8 +869,8 @@ impl Win32Host {
         let bridge = Arc::new(Win32SharedBridge::new(
             config.size,
             ScaleFactor::ONE,
-            event_loop.wake_event_raw(),
-            event_loop.close_event_raw(),
+            event_loop.wake_slot(),
+            event_loop.close_slot(),
         ));
         let (tx, rx) = mpsc::sync_channel::<Result<HwndInit, PlatformError>>(1);
         let cfg_owned = config.clone();
@@ -815,6 +878,7 @@ impl Win32Host {
         let hwnd_thread = thread::Builder::new()
             .name(String::from("kytrix-win32-hwnd"))
             .spawn(move || {
+                let _com_sta = ComStaGuard::enter();
                 let win =
                     match make_window(&cfg_owned, dispatcher, Arc::clone(&bridge_thread), show) {
                         Ok(win) => win,
@@ -826,7 +890,6 @@ impl Win32Host {
                 let init = HwndInit {
                     hwnd_raw: win.hwnd().0 as usize,
                     thread_id: unsafe { GetCurrentThreadId() },
-                    refresh_rate_hz: win.refresh_rate_hz(),
                     geom_gen: win.last_geom_gen,
                     geom_scale: win.last_geom_scale,
                 };
@@ -860,7 +923,6 @@ impl Win32Host {
         Ok(Self {
             hwnd,
             thread_id: init.thread_id,
-            refresh_rate_hz: init.refresh_rate_hz,
             bridge,
             hwnd_thread: Some(hwnd_thread),
             event_loop,
@@ -916,7 +978,7 @@ impl PlatformHost for Win32Host {
         self.bridge.geometry.lock().scale
     }
     fn refresh_rate_hz(&self) -> f64 {
-        self.refresh_rate_hz
+        self.bridge.refresh_rate_hz()
     }
     fn is_maximized(&self) -> bool {
         self.bridge.maximized.load(Ordering::Acquire)
@@ -1019,7 +1081,7 @@ impl PlatformHost for Win32Host {
             .last_vblank_wake
             .map_or(0.0, |t| t.elapsed().as_secs_f64() * 1000.0);
         let hold_ms = compute_jit_sample_hold_ms(
-            self.refresh_rate_hz,
+            self.bridge.refresh_rate_hz(),
             ewma_frame_ms,
             elapsed_ms,
             self.is_in_modal_loop(),
@@ -1028,6 +1090,16 @@ impl PlatformHost for Win32Host {
         self.event_loop.hold_high_res_ms(hold_ms);
     }
     fn wait_for_next_frame(&mut self, active: bool, timeout_ms: f64) {
+        if !active {
+            self.bridge.wake_signaled.store(false, Ordering::SeqCst);
+            self.event_loop.reset_wake();
+            if self.bridge.has_pending_work(self.last_geom_gen)
+                || self.event_loop.dispatcher().has_pending()
+                || self.bridge.close_requested.load(Ordering::Acquire)
+            {
+                return;
+            }
+        }
         self.event_loop.wait_for_next_frame(active, timeout_ms);
         if active {
             self.last_vblank_wake = Some(Instant::now());
@@ -1062,21 +1134,9 @@ pub(crate) fn run_desktop<D: WindowDelegate>(
         delegate,
         &mut |cfg| Win32Host::create(cfg, true),
         &mut |hwnd, size, scale| {
-            D3d12Renderer::new_for_win32_window(hwnd, size, scale, BackendMode::Auto, false)
+            D3d12Renderer::new_for_win32_window(hwnd, size, scale, BackendMode::Auto)
         },
     )
-}
-
-#[cfg(test)]
-pub(crate) fn win32_raw_window_handle(
-    hwnd: HWND,
-    hinstance: isize,
-) -> Result<RawWindowHandle, PlatformError> {
-    let hwnd = NonZeroIsize::new(hwnd.0 as isize)
-        .ok_or_else(|| PlatformError::WindowCreate("null HWND".into()))?;
-    let mut h = Win32WindowHandle::new(hwnd);
-    h.hinstance = NonZeroIsize::new(hinstance);
-    Ok(RawWindowHandle::Win32(h))
 }
 
 pub(crate) fn measure_nc_size_delta(hwnd: HWND) -> (i32, i32) {
@@ -1091,10 +1151,14 @@ pub(crate) fn measure_nc_size_delta(hwnd: HWND) -> (i32, i32) {
     }
 }
 
-pub(crate) fn client_logical_size(hwnd: HWND, fallback: LogicalSize) -> LogicalSize {
+pub(crate) fn client_logical_size_with_scale(
+    hwnd: HWND,
+    scale: ScaleFactor,
+    fallback: LogicalSize,
+) -> LogicalSize {
     let mut rc = RECT::default();
     if unsafe { GetClientRect(hwnd, &mut rc) }.is_ok() {
-        let dpr = dpi_scale(hwnd).value().max(1.0);
+        let dpr = scale.value().max(1.0);
         LogicalSize::new(
             px((rc.right - rc.left).max(1) as f32 / dpr),
             px((rc.bottom - rc.top).max(1) as f32 / dpr),
@@ -1102,6 +1166,26 @@ pub(crate) fn client_logical_size(hwnd: HWND, fallback: LogicalSize) -> LogicalS
     } else {
         fallback
     }
+}
+
+pub(crate) fn client_logical_size(hwnd: HWND, fallback: LogicalSize) -> LogicalSize {
+    client_logical_size_with_scale(hwnd, dpi_scale(hwnd), fallback)
+}
+
+pub(crate) fn resolve_monitor_refresh_rate(has_info: bool, sz_device: &[u16]) -> f64 {
+    if has_info {
+        display_refresh_rate_hz(PCWSTR(sz_device.as_ptr()), 24)
+    } else {
+        display_refresh_rate_hz(PCWSTR::null(), 24)
+    }
+}
+
+pub(crate) fn monitor_refresh_rate_hz(hwnd: HWND) -> f64 {
+    let hmon = unsafe { MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST) };
+    let mut mi = MONITORINFOEXW::default();
+    mi.monitorInfo.cbSize = std::mem::size_of::<MONITORINFOEXW>() as u32;
+    let has_info = unsafe { GetMonitorInfoW(hmon, &mut mi.monitorInfo) }.as_bool();
+    resolve_monitor_refresh_rate(has_info, &mi.szDevice)
 }
 
 pub(crate) fn display_refresh_rate_hz(device: PCWSTR, min_hz: u32) -> f64 {
@@ -1282,6 +1366,20 @@ pub(crate) fn map_vk_to_keycode(vk: u16) -> KeyCode {
     )
 }
 
+fn apply_cursor_state(ptr: *mut Win32WindowState, cursor: Cursor, scale: ScaleFactor) {
+    let handle = unsafe { (*ptr).cursors.resolve(cursor, scale) };
+    unsafe {
+        SetCursor(Some(handle));
+    }
+    unsafe {
+        (*ptr).cursors.drain_retired();
+    }
+}
+
+fn is_state_destroyed(hwnd: HWND, ptr: *mut Win32WindowState) -> bool {
+    unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut Win32WindowState != ptr }
+}
+
 fn execute_hwnd_command(hwnd: HWND, ptr: *mut Win32WindowState, cmd: HwndCommand) {
     match cmd {
         HwndCommand::SetTitle(title) => {
@@ -1291,15 +1389,21 @@ fn execute_hwnd_command(hwnd: HWND, ptr: *mut Win32WindowState, cmd: HwndCommand
             }
         }
         HwndCommand::SetDarkMode(dark) => {
+            unsafe {
+                (*ptr).dark_mode = dark;
+            }
             apply_immersive_dark_mode(hwnd, dark);
         }
-        HwndCommand::SetCursor(cursor) => unsafe {
-            let st = &mut *ptr;
-            if std::mem::replace(&mut st.cursor, cursor) != cursor && st.last_hittest == HTCLIENT {
-                let scale = st.scale;
-                st.cursors.apply(cursor, scale);
+        HwndCommand::SetCursor(cursor) => {
+            let apply = unsafe {
+                let st = &mut *ptr;
+                (std::mem::replace(&mut st.cursor, cursor) != cursor && st.last_hittest == HTCLIENT)
+                    .then_some(st.scale)
+            };
+            if let Some(scale) = apply {
+                apply_cursor_state(ptr, cursor, scale);
             }
-        },
+        }
         HwndCommand::SyncIme(snapshot) => {
             let (mut active, mut editor_id, dpr) = unsafe {
                 let st = &*ptr;
@@ -1313,7 +1417,11 @@ fn execute_hwnd_command(hwnd: HWND, ptr: *mut Win32WindowState, cmd: HwndCommand
             }
         }
         HwndCommand::PushA11yUpdate(update) => {
-            let events = unsafe { (*ptr).a11y.as_mut().and_then(|a| a.prepare_update(update)) };
+            let mut a11y = unsafe { (*ptr).a11y.take() };
+            let events = a11y.as_mut().and_then(|a| a.prepare_update(update));
+            unsafe {
+                (*ptr).a11y = a11y;
+            }
             if let Some(ev) = events {
                 ev.raise();
             }
@@ -1327,9 +1435,17 @@ fn execute_hwnd_command(hwnd: HWND, ptr: *mut Win32WindowState, cmd: HwndCommand
     }
 }
 
-unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+pub(crate) unsafe extern "system" fn window_proc(
+    hwnd: HWND,
+    msg: u32,
+    wp: WPARAM,
+    lp: LPARAM,
+) -> LRESULT {
     let def = || unsafe { DefWindowProcW(hwnd, msg, wp, lp) };
     if msg == WM_NCCREATE {
+        if lp.0 == 0 {
+            return LRESULT(0);
+        }
         let cs = unsafe { &*(lp.0 as *const CREATESTRUCTW) };
         if !cs.lpCreateParams.is_null() {
             unsafe { SetWindowLongPtrW(hwnd, GWLP_USERDATA, cs.lpCreateParams as isize) };
@@ -1375,19 +1491,22 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
     let push = |ev| st!(s => s.bridge.push_input(ev));
     match msg {
         WM_GETOBJECT => {
-            if let Some(res) = st!(s => s.a11y.as_mut().and_then(|a| a.handle_wm_getobject(wp, lp)))
-            {
+            let mut a11y = st!(s => s.a11y.take());
+            let res = a11y.as_mut().and_then(|a| a.handle_wm_getobject(wp, lp));
+            st!(s => s.a11y = a11y);
+            if let Some(res) = res {
                 return res;
             }
             return def();
         }
         WM_ERASEBKGND => {
+            let dark_mode = st!(s => s.dark_mode);
             if wp.0 != 0 {
                 let hdc = HDC(wp.0 as *mut c_void);
                 let mut rc = RECT::default();
                 let _ = unsafe { GetClientRect(hwnd, &mut rc) };
                 unsafe {
-                    let _ = FillRect(hdc, &rc, dark_canvas_brush());
+                    let _ = FillRect(hdc, &rc, canvas_brush(dark_mode));
                 }
             }
             return LRESULT(1);
@@ -1446,9 +1565,31 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
             return def();
         }
         WM_NCLBUTTONDOWN | WM_NCLBUTTONUP if borderless && wp.0 as u32 == HTMAXBUTTON => {
-            if msg == WM_NCLBUTTONDOWN {
-                st!(s => s.nc_max_pressed = true);
-            } else if st!(s => std::mem::take(&mut s.nc_max_pressed)) {
+            let (x, y) = lparam_xy(lp);
+            let mut pt = POINT { x, y };
+            let _ = unsafe { ScreenToClient(hwnd, &mut pt) };
+            let modifiers = current_modifiers();
+            let toggle = st!(s => {
+                let dpr = s.scale.value().max(1.0);
+                let position = LogicalPoint::new(px(pt.x as f32 / dpr), px(pt.y as f32 / dpr));
+                if msg == WM_NCLBUTTONDOWN {
+                    s.nc_max_pressed = true;
+                    s.bridge.push_input(InputKind::PointerDown {
+                        position,
+                        button: PointerButton::Primary,
+                        modifiers,
+                    });
+                    false
+                } else {
+                    s.bridge.push_input(InputKind::PointerUp {
+                        position,
+                        button: PointerButton::Primary,
+                        modifiers,
+                    });
+                    std::mem::take(&mut s.nc_max_pressed)
+                }
+            });
+            if toggle {
                 toggle_zoom(hwnd);
             }
         }
@@ -1504,22 +1645,28 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
         WM_WINDOWPOSCHANGED => {
             let zoomed = unsafe { IsZoomed(hwnd).as_bool() };
             let iconic = unsafe { IsIconic(hwnd).as_bool() };
-            st!(s => {
-                s.bridge.maximized.store(zoomed, Ordering::Release);
-                if iconic {
-                    s.bridge.minimized.store(true, Ordering::Release);
-                }
-            });
+            let bridge = st!(s => Arc::clone(&s.bridge));
+            bridge.maximized.store(zoomed, Ordering::Release);
+            bridge.minimized.store(iconic, Ordering::Release);
+            bridge.update_refresh_rate(monitor_refresh_rate_hz(hwnd));
+            return def();
+        }
+        WM_DISPLAYCHANGE => {
+            let bridge = st!(s => Arc::clone(&s.bridge));
+            bridge.update_refresh_rate(monitor_refresh_rate_hz(hwnd));
             return def();
         }
         WM_GETMINMAXINFO => {
+            if lp.0 == 0 {
+                return LRESULT(0);
+            }
             let (dpr, min_sz, max_sz, (nc_w, nc_h)) =
                 st!(s => (s.scale.value().max(1.0), s.min_size, s.max_size, s.nc_size_delta));
-            let mmi = unsafe { &mut *(lp.0 as *mut MINMAXINFO) };
             let pt = |s: LogicalSize| POINT {
                 x: (s.width.0 * dpr).round() as i32 + nc_w,
                 y: (s.height.0 * dpr).round() as i32 + nc_h,
             };
+            let mmi = unsafe { &mut *(lp.0 as *mut MINMAXINFO) };
             if let Some(s) = min_sz {
                 mmi.ptMinTrackSize = pt(s);
             }
@@ -1529,53 +1676,62 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
         }
         WM_SETCURSOR => {
             let ht = (lp.0 & 0xFFFF) as u32;
-            let handled = st!(s => {
+            let apply = st!(s => {
                 s.last_hittest = ht;
-                if ht == HTCLIENT {
-                    let (cursor, scale) = (s.cursor, s.scale);
-                    s.cursors.apply(cursor, scale);
-                    true
-                } else {
-                    false
-                }
+                (ht == HTCLIENT).then_some((s.cursor, s.scale))
             });
-            return if handled { LRESULT(1) } else { def() };
+            if let Some((cursor, scale)) = apply {
+                apply_cursor_state(ptr, cursor, scale);
+                return LRESULT(1);
+            }
+            return def();
         }
         WM_DPICHANGED => {
             let dpi = (wp.0 & 0xFFFF) as u32;
             let bridge = st!(s => Arc::clone(&s.bridge));
-            if dpi > 0 {
-                let scale = ScaleFactor::new(dpi as f32 / 96.0);
-                let size = st!(s => {
-                    s.scale = scale;
-                    if s.last_hittest == HTCLIENT
-                        && matches!(s.cursor, Cursor::Grab | Cursor::Grabbing | Cursor::RowResize)
-                    {
-                        let cursor = s.cursor;
-                        s.cursors.apply(cursor, scale);
-                    }
-                    s.size
-                });
-                bridge.update_geometry(size, scale);
-            }
-            let zoomed = unsafe {
-                let r = *(lp.0 as *const RECT);
-                let _ = SetWindowPos(
-                    hwnd,
-                    None,
-                    r.left,
-                    r.top,
-                    r.right - r.left,
-                    r.bottom - r.top,
-                    SWP_NOZORDER | SWP_NOACTIVATE,
-                );
-                IsZoomed(hwnd).as_bool()
+            let scale = if dpi > 0 {
+                ScaleFactor::new(dpi as f32 / 96.0)
+            } else {
+                st!(s => s.scale)
             };
+            let need_cursor = if dpi > 0 {
+                st!(s => {
+                    s.scale = scale;
+                    (s.last_hittest == HTCLIENT
+                        && matches!(s.cursor, Cursor::Grab | Cursor::Grabbing | Cursor::RowResize))
+                    .then_some(s.cursor)
+                })
+            } else {
+                None
+            };
+            if let Some(cursor) = need_cursor {
+                apply_cursor_state(ptr, cursor, scale);
+            }
+            if lp.0 != 0 {
+                let r = unsafe { *(lp.0 as *const RECT) };
+                unsafe {
+                    let _ = SetWindowPos(
+                        hwnd,
+                        None,
+                        r.left,
+                        r.top,
+                        r.right - r.left,
+                        r.bottom - r.top,
+                        SWP_NOZORDER | SWP_NOACTIVATE,
+                    );
+                }
+            }
+            let zoomed = unsafe { IsZoomed(hwnd).as_bool() };
             bridge.maximized.store(zoomed, Ordering::Release);
             if !zoomed {
                 let nc_delta = measure_nc_size_delta(hwnd);
                 st!(s => s.nc_size_delta = nc_delta);
             }
+            let fallback = st!(s => s.size);
+            let actual_size = client_logical_size_with_scale(hwnd, scale, fallback);
+            st!(s => s.size = actual_size);
+            bridge.update_geometry(actual_size, scale);
+            bridge.update_refresh_rate(monitor_refresh_rate_hz(hwnd));
         }
         WM_SIZE => {
             let (w_px, h_px) = ((lp.0 & 0xFFFF) as u32, ((lp.0 >> 16) & 0xFFFF) as u32);
@@ -1601,15 +1757,19 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
         }
         WM_SETFOCUS | WM_KILLFOCUS => {
             let focused = msg == WM_SETFOCUS;
-            let a11y_events = st!(s => {
+            let mut a11y = st!(s => {
                 s.window_focused = focused;
                 if !focused {
                     s.nc_max_pressed = false;
                     s.nc_max_hovered = false;
                 }
                 s.bridge.push_input(InputKind::WindowFocusChanged { focused });
-                s.a11y.as_mut().and_then(|a| a.update_window_focus_events(focused))
+                s.a11y.take()
             });
+            let a11y_events = a11y
+                .as_mut()
+                .and_then(|a| a.update_window_focus_events(focused));
+            st!(s => s.a11y = a11y);
             if !focused {
                 cancel_ime(hwnd);
             }
@@ -1731,6 +1891,9 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
                     modifiers: current_modifiers(),
                 });
             }
+            if matches!(msg, WM_SYSKEYDOWN | WM_SYSKEYUP) {
+                return def();
+            }
         }
         WM_CHAR => {
             let (unit, modifiers) = ((wp.0 & 0xFFFF) as u16, current_modifiers());
@@ -1763,13 +1926,16 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
         }
         WM_UI_CMD => {
             let bridge = st!(s => Arc::clone(&s.bridge));
-            loop {
+            'cmd_loop: loop {
                 bridge.cmd_posted.store(false, Ordering::SeqCst);
                 let cmds = std::mem::take(&mut *bridge.pending_commands.lock());
                 if cmds.is_empty() {
                     break;
                 }
                 for cmd in cmds {
+                    if is_state_destroyed(hwnd, ptr) {
+                        break 'cmd_loop;
+                    }
                     execute_hwnd_command(hwnd, ptr, cmd);
                 }
             }

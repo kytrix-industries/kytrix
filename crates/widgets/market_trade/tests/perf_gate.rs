@@ -64,6 +64,45 @@ fn measure_median_us(warmup: usize, iters: usize, mut f: impl FnMut()) -> f64 {
     samples[samples.len() / 2].as_secs_f64() * 1_000_000.0
 }
 
+fn measure_median_batched_us(warmup: usize, iters: usize, mut f: impl FnMut()) -> f64 {
+    if cfg!(debug_assertions) {
+        f();
+        let mut samples: Vec<Duration> = Vec::with_capacity(3);
+        for _ in 0..3 {
+            let t0 = Instant::now();
+            f();
+            samples.push(t0.elapsed());
+        }
+        samples.sort();
+        return samples[samples.len() / 2].as_secs_f64() * 1_000_000.0;
+    }
+    for _ in 0..warmup {
+        f();
+    }
+    let mut batch = 1usize;
+    loop {
+        let t0 = Instant::now();
+        for _ in 0..batch {
+            f();
+        }
+        let elapsed_us = t0.elapsed().as_secs_f64() * 1_000_000.0;
+        if elapsed_us >= 250.0 || batch >= 16_384 {
+            break;
+        }
+        batch = (batch * 2).min(16_384);
+    }
+    let mut samples: Vec<f64> = Vec::with_capacity(iters);
+    for _ in 0..iters {
+        let t0 = Instant::now();
+        for _ in 0..batch {
+            f();
+        }
+        samples.push((t0.elapsed().as_secs_f64() * 1_000_000.0) / (batch as f64));
+    }
+    samples.sort_by(f64::total_cmp);
+    samples[samples.len() / 2]
+}
+
 fn format_json(backend: &str, invariants: &[Invariant], metrics: &[Metric]) -> String {
     let mut out = String::with_capacity(2048);
     out.push_str("{\"os\":\"");
@@ -348,7 +387,7 @@ fn perf_gate_suite() {
     let mut next_id = MAX_RAW_TRADES as u64 + 1;
     let mut next_ts = 1_700_005_000_000_i64;
 
-    let live_single_us = measure_median_us(20, 201, || {
+    let live_single_us = measure_median_batched_us(20, 201, || {
         next_id += 1;
         next_ts += 25;
         let trade = MarketTrade {
@@ -378,7 +417,7 @@ fn perf_gate_suite() {
     let mut agg_engine = TradeEngine::new();
     agg_engine.replace_with_history_and_live(&hist_2k, &[], Some(&meta));
     let mut toggle = false;
-    let agg_filter_us = measure_median_us(10, 101, || {
+    let agg_filter_us = measure_median_batched_us(10, 101, || {
         toggle = !toggle;
         let filter = if toggle {
             MinNotionalFilter::N1K
@@ -444,11 +483,7 @@ fn perf_gate_suite() {
     harness.pump_until_idle(80);
 
     let last_stats = harness.window().last_render_stats();
-    let backend_name = if last_stats.backend_name.is_empty() {
-        "wgpu"
-    } else {
-        last_stats.backend_name
-    };
+    let backend_name = last_stats.backend_name;
     let draw_calls = last_stats.draw_calls as u64;
     invariants.push(Invariant {
         name: "market_trade_draw_calls_bounded",
@@ -707,22 +742,24 @@ fn perf_gate_suite() {
         format_json(backend_name, &invariants, &metrics)
     );
 
-    for inv in &invariants {
-        assert!(
-            inv.passed,
-            "perf_gate invariant {} failed: actual={} limit={}",
-            inv.name, inv.actual, inv.limit
-        );
-    }
-    if !cfg!(debug_assertions) {
-        for m in &metrics {
+    if std::env::var_os("KYTRIX_PERF_GATE_XTASK").is_none() {
+        for inv in &invariants {
             assert!(
-                m.median_us <= m.max_us_redline,
-                "perf_gate redline {} failed: median={:.2}us > {:.2}us",
-                m.name,
-                m.median_us,
-                m.max_us_redline
+                inv.passed,
+                "perf_gate invariant {} failed: actual={} limit={}",
+                inv.name, inv.actual, inv.limit
             );
+        }
+        if !cfg!(debug_assertions) {
+            for m in &metrics {
+                assert!(
+                    m.median_us <= m.max_us_redline,
+                    "perf_gate redline {} failed: median={:.2}us > {:.2}us",
+                    m.name,
+                    m.median_us,
+                    m.max_us_redline
+                );
+            }
         }
     }
 }

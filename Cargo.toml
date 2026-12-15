@@ -268,7 +268,6 @@ wayland-protocols = { version = "0.32.13", features = [
 ] }
 wgpu = { version = "31.0.1", default-features = false, features = [
     "std",
-    "dx12",
     "metal",
     "vulkan",
     "wgsl",

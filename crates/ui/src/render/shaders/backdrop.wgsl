@@ -44,6 +44,26 @@ fn vs_backdrop_composite(@builtin(vertex_index) vi: u32) -> CompositeOut {
     let world = apply_motion(local_abs, bd.motion_id);
     return CompositeOut(to_ndc(world), local_abs - (bd.rect.xy + bd.rect.zw * 0.5), world, clamp(world * frame.inv_viewport, vec2<f32>(0.0), vec2<f32>(1.0)));
 }
+fn linear_to_srgb_ch(c: f32) -> f32 {
+    let x = clamp(c, 0.0, 1.0);
+    if x <= 0.0031308 {
+        return x * 12.92;
+    }
+    return 1.055 * pow(x, 1.0 / 2.4) - 0.055;
+}
+fn linear_to_srgb(c: vec3<f32>) -> vec3<f32> {
+    return vec3<f32>(linear_to_srgb_ch(c.x), linear_to_srgb_ch(c.y), linear_to_srgb_ch(c.z));
+}
+fn srgb_to_linear_ch(c: f32) -> f32 {
+    let x = clamp(c, 0.0, 1.0);
+    if x <= 0.04045 {
+        return x / 12.92;
+    }
+    return pow((x + 0.055) / 1.055, 2.4);
+}
+fn srgb_to_linear(c: vec3<f32>) -> vec3<f32> {
+    return vec3<f32>(srgb_to_linear_ch(c.x), srgb_to_linear_ch(c.y), srgb_to_linear_ch(c.z));
+}
 @fragment
 fn fs_backdrop_composite(in: CompositeOut) -> @location(0) vec4<f32> {
     let cov = clamp(0.5 - sd_rounded_rect(in.local_pos, bd.rect.zw * 0.5, bd.radii), 0.0, 1.0);
@@ -52,5 +72,7 @@ fn fs_backdrop_composite(in: CompositeOut) -> @location(0) vec4<f32> {
     if mask <= 0.0001 { discard; }
     let s = sample_clamped(in.screen_uv * bd.uv_scale);
     let n = fract(sin(dot(floor(in.world_pos), vec2<f32>(12.9898, 78.233))) * 43758.5453) - 0.5;
-    return vec4<f32>(clamp(s.rgb + vec3<f32>(n * (0.6 / 255.0)), vec3<f32>(0.0), vec3<f32>(1.0)), 1.0) * mask;
+    let srgb = clamp(linear_to_srgb(s.rgb) + vec3<f32>(n * (0.6 / 255.0)), vec3<f32>(0.0), vec3<f32>(1.0));
+    let rgb = srgb_to_linear(srgb);
+    return vec4<f32>(rgb, 1.0) * mask;
 }

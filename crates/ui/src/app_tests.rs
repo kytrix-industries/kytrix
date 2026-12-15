@@ -5,8 +5,8 @@ use bytes::Bytes;
 
 use crate::{
     animation::{Easing, MotionTable, PropertyKind, RepeatMode, TransitionCurve},
-    app::{App, FramePacer, clamp_damage, measure_leaf},
-    chart::ChartContent,
+    app::{App, DamageState, FramePacer, clamp_damage, measure_leaf, quantize_damage_px},
+    chart::{ChartContent, GpuChartGlow},
     color::Color,
     error::RenderError,
     event::{InputKind, Modifiers, PointerButton},
@@ -15,9 +15,9 @@ use crate::{
     },
     interaction::{PopupAlign, PopupKind, PopupPlacement, PopupSide},
     math::{LogicalPoint, LogicalRect, LogicalSize, ScaleFactor, Vec2, px},
-    render::types::RendererBackend,
+    render::types::{RenderDamage, RendererBackend},
     resources::{DecodedImage, ImageContent, ResourceId},
-    scene::DisplayList,
+    scene::{BackdropBlurItem, ChartDrawItem, DisplayList, EffectQuad, TexQuad, TexSource},
     style::{
         AmbientSpotlight, CanvasBackdrop, FocusRingStyle, InheritValue, InheritedPatch,
         LayoutStyle, NodeStateStyle, ProgressiveFrost, StateStyleTarget, VisualStyle,
@@ -181,8 +181,16 @@ fn headless_utilities_closed_window_and_error_paths_covered() {
 #[test]
 fn app_and_window_facade_dead_nodes_a11y_actions_and_editor_paths_covered() {
     let mut pacer = FramePacer::new(60.0);
+    assert!(pacer.is_active());
+    assert_eq!(pacer.refresh_rate_hz(), 60.0);
+    pacer.set_refresh_rate_hz(144.0);
+    assert_eq!(pacer.refresh_rate_hz(), 144.0);
+    pacer.set_refresh_rate_hz(f64::NAN);
+    assert_eq!(pacer.refresh_rate_hz(), 60.0);
     pacer.record_rendered(1.0, 4.0);
+    assert!(!pacer.is_active());
     pacer.request_redraw();
+    assert!(pacer.is_active());
     assert_eq!(pacer.next_deadline_s(1.05, true), Some(1.05));
     assert!(pacer.next_deadline_s(1.002, true).unwrap() > 1.002);
 
@@ -782,7 +790,7 @@ fn app_and_window_facade_dead_nodes_a11y_actions_and_editor_paths_covered() {
     assert!(headless.window(rim_win).unwrap().is_hovered(rim_node));
     headless.step_window(rim_win, 16.0).unwrap();
     headless.step_window(wid, 600.0).unwrap();
-    assert!(clamp_damage(None, [100, 100]).is_none());
+    assert_eq!(clamp_damage(None, [100, 100]), DamageState::Empty);
     let img_bad = RgbaImage {
         width: 1,
         height: 1,
@@ -2775,4 +2783,542 @@ fn app_layout_and_scene_remaining_edge_branches_covered() {
         assert!(w.active_tooltip().is_none());
     }
     let _ = tip1;
+}
+
+#[test]
+fn damage_state_three_state_and_damage_loss_fixes_covered() {
+    use std::collections::VecDeque;
+
+    let d_empty = DamageState::Empty;
+    let d_part = DamageState::Partial([10.4, 20.2, 30.1, 40.3]);
+    let d_full = DamageState::Full;
+    let d_copy = d_part;
+    assert_eq!(d_copy, d_part);
+    assert_ne!(d_empty, d_full);
+    assert!(!format!("{d_empty:?}{d_part:?}{d_full:?}").is_empty());
+
+    assert_eq!(clamp_damage(None, [100, 100]), DamageState::Empty);
+    assert_eq!(
+        clamp_damage(Some([200.0, 200.0, 20.0, 20.0]), [100, 100]),
+        DamageState::Empty
+    );
+    assert_eq!(
+        clamp_damage(Some([10.0, 20.0, 30.0, 40.0]), [100, 100]),
+        DamageState::Partial([10.0, 20.0, 30.0, 40.0])
+    );
+
+    assert_eq!(
+        quantize_damage_px(DamageState::Empty, [100, 100]),
+        RenderDamage::Empty
+    );
+    assert_eq!(
+        quantize_damage_px(DamageState::Full, [100, 100]),
+        RenderDamage::Full
+    );
+    assert_eq!(
+        quantize_damage_px(DamageState::Partial([0.0, 0.0, 100.0, 100.0]), [100, 100]),
+        RenderDamage::Full
+    );
+    assert_eq!(
+        quantize_damage_px(DamageState::Partial([100.0, 100.0, 0.0, 0.0]), [100, 100]),
+        RenderDamage::Empty
+    );
+    assert_eq!(
+        quantize_damage_px(d_part, [100, 100]),
+        RenderDamage::Partial([10, 20, 31, 41])
+    );
+
+    struct RecBackend {
+        pending: RenderDamage,
+        recorded: Vec<RenderDamage>,
+        skips: VecDeque<bool>,
+        fence: u64,
+    }
+    impl RendererBackend for RecBackend {
+        fn backend_name(&self) -> &'static str {
+            "rec"
+        }
+        fn completed_fence(&self) -> u64 {
+            self.fence
+        }
+        fn set_frame_damage(&mut self, damage: RenderDamage) {
+            self.pending = damage;
+        }
+        fn render_frame(
+            &mut self,
+            _dl: &DisplayList,
+            _motion: &MotionTable,
+            _atlas: &mut GlyphAtlas,
+        ) -> Result<RenderStats, RenderError> {
+            self.recorded.push(self.pending);
+            self.fence += 1;
+            let skipped = self.skips.pop_front().unwrap_or(false);
+            Ok(RenderStats {
+                backend_name: "rec",
+                skipped,
+                ..Default::default()
+            })
+        }
+        fn render_motion_only(
+            &mut self,
+            _dl: &DisplayList,
+            _motion: &MotionTable,
+            _atlas: &mut GlyphAtlas,
+        ) -> Result<RenderStats, RenderError> {
+            self.recorded.push(self.pending);
+            self.fence += 1;
+            let skipped = self.skips.pop_front().unwrap_or(false);
+            Ok(RenderStats {
+                backend_name: "rec",
+                skipped,
+                ..Default::default()
+            })
+        }
+        fn readback(&mut self) -> Result<RgbaImage, RenderError> {
+            Err(RenderError::Readback("rec".into()))
+        }
+    }
+
+    let mut app = App::new();
+    let wid = app.create_window(
+        "dmg-fixes",
+        LogicalSize::new(px(200.0), px(200.0)),
+        ScaleFactor::ONE,
+    );
+    let (vis_box, off_box) = {
+        let w = app.window_mut(wid).unwrap();
+        let r = w.root();
+        let vis = w
+            .create_box(
+                r,
+                LayoutStyle::default()
+                    .absolute()
+                    .inset_xy(px(10.0), px(10.0))
+                    .size(px(20.0), px(20.0)),
+                VisualStyle::default().with_background(Color::WHITE),
+            )
+            .unwrap();
+        let off = w
+            .create_box(
+                r,
+                LayoutStyle::default()
+                    .absolute()
+                    .inset_xy(px(400.0), px(400.0))
+                    .size(px(20.0), px(20.0)),
+                VisualStyle::default().with_background(Color::WHITE),
+            )
+            .unwrap();
+        (vis, off)
+    };
+    let mut rb = RecBackend {
+        pending: RenderDamage::Full,
+        recorded: Vec::new(),
+        skips: VecDeque::new(),
+        fence: 0,
+    };
+
+    let init = app.step_window_with(wid, 0.016, 0.016, &mut rb).unwrap();
+    assert!(init.did_render);
+    assert_eq!(rb.recorded.pop(), Some(RenderDamage::Full));
+
+    app.window_mut(wid).unwrap().mark_paint_dirty(off_box);
+    let off_out = app.step_window_with(wid, 0.032, 0.016, &mut rb).unwrap();
+    assert_eq!(off_out.damage_rect, None);
+    assert_eq!(rb.recorded.pop(), Some(RenderDamage::Empty));
+
+    let _ = app
+        .window_mut(wid)
+        .unwrap()
+        .set_layout_style(
+            vis_box,
+            LayoutStyle::default()
+                .absolute()
+                .inset_xy(px(20.0), px(10.0))
+                .size(px(20.0), px(20.0)),
+        )
+        .unwrap();
+    assert!(app.flush_window_layout(wid));
+    assert!(app.window(wid).unwrap().tree().dirty.full_paint);
+    let post_flush = app.step_window_with(wid, 0.048, 0.016, &mut rb).unwrap();
+    assert_eq!(post_flush.damage_rect, Some([0.0, 0.0, 200.0, 200.0]));
+    assert_eq!(rb.recorded.pop(), Some(RenderDamage::Full));
+
+    rb.skips.push_back(true);
+    app.window_mut(wid).unwrap().mark_paint_dirty(vis_box);
+    let skip_struct = app.step_window_with(wid, 0.064, 0.016, &mut rb).unwrap();
+    assert!(skip_struct.render_stats.skipped);
+    assert!(app.window(wid).unwrap().tree().dirty.full_paint);
+    let retry_struct = app.step_window_with(wid, 0.080, 0.016, &mut rb).unwrap();
+    assert!(retry_struct.did_render);
+    assert_eq!(retry_struct.damage_rect, Some([0.0, 0.0, 200.0, 200.0]));
+    assert_eq!(rb.recorded.pop(), Some(RenderDamage::Full));
+
+    app.window_mut(wid)
+        .unwrap()
+        .set_motion_scalar(vis_box, PropertyKind::Opacity, 0.8);
+    let bind_mot = app.step_window_with(wid, 0.096, 0.016, &mut rb).unwrap();
+    assert!(bind_mot.did_render);
+
+    rb.skips.push_back(true);
+    app.window_mut(wid)
+        .unwrap()
+        .set_motion_scalar(vis_box, PropertyKind::Opacity, 0.5);
+    let skip_mot = app.step_window_with(wid, 0.112, 0.016, &mut rb).unwrap();
+    assert!(skip_mot.render_stats.skipped);
+    assert!(app.window(wid).unwrap().tree().dirty.full_paint);
+    let retry_mot = app.step_window_with(wid, 0.128, 0.016, &mut rb).unwrap();
+    assert!(retry_mot.motion_only_update);
+    assert!(retry_mot.did_render);
+    assert!(!app.window(wid).unwrap().tree().dirty.full_paint);
+    assert_eq!(rb.recorded.pop(), Some(RenderDamage::Full));
+
+    rb.skips.push_back(true);
+    app.window_mut(wid)
+        .unwrap()
+        .set_motion_scalar(vis_box, PropertyKind::Opacity, 0.25);
+    let skip_mot2 = app.step_window_with(wid, 0.144, 0.016, &mut rb).unwrap();
+    assert!(skip_mot2.render_stats.skipped);
+    app.window_mut(wid).unwrap().mark_paint_dirty(vis_box);
+    let trans_struct = app.step_window_with(wid, 0.160, 0.016, &mut rb).unwrap();
+    assert!(!trans_struct.motion_only_update);
+    assert_eq!(trans_struct.damage_rect, Some([0.0, 0.0, 200.0, 200.0]));
+    assert_eq!(rb.recorded.pop(), Some(RenderDamage::Full));
+}
+
+#[test]
+fn motion_table_refresh_expands_aa_shadow_focus_ring_chart_glow_and_clip_none_overflow() {
+    use crate::{
+        animation::AnimationTimeline,
+        chart::{GpuChartVertex, TessellatedChart},
+        style::{Clip, ShadowStyle},
+    };
+
+    let mut app = App::new();
+    let wid = app.create_window(
+        "motion-bounds",
+        LogicalSize::new(px(400.0), px(400.0)),
+        ScaleFactor::ONE,
+    );
+    let (parent_box, shadow_box, empty_node) = {
+        let w = app.window_mut(wid).unwrap();
+        let r = w.root();
+        let parent_box = w
+            .create_box(
+                r,
+                LayoutStyle::default()
+                    .absolute()
+                    .inset_xy(px(40.0), px(40.0))
+                    .size(px(40.0), px(40.0)),
+                VisualStyle::default()
+                    .with_background(Color::WHITE)
+                    .with_focus_ring(FocusRingStyle {
+                        width: px(3.0),
+                        offset: px(4.0),
+                        color: Color::hex(0x38BDF8),
+                    }),
+            )
+            .unwrap();
+        let _overflow_child = w
+            .create_box(
+                parent_box,
+                LayoutStyle::default()
+                    .absolute()
+                    .inset_xy(px(70.0), px(0.0))
+                    .size(px(30.0), px(20.0)),
+                VisualStyle::default().with_background(Color::hex(0xF43F5E)),
+            )
+            .unwrap();
+        let shadow_box = w
+            .create_box(
+                r,
+                LayoutStyle::default()
+                    .absolute()
+                    .inset_xy(px(200.0), px(200.0))
+                    .size(px(30.0), px(30.0)),
+                VisualStyle::default()
+                    .with_background(Color::WHITE)
+                    .with_shadow(ShadowStyle {
+                        color: Color::BLACK,
+                        offset: LogicalPoint::new(px(-6.0), px(8.0)),
+                        blur: px(10.0),
+                        spread: px(2.0),
+                    }),
+            )
+            .unwrap();
+        let empty_node = w
+            .create_box(
+                r,
+                LayoutStyle::default()
+                    .absolute()
+                    .inset_xy(px(300.0), px(300.0))
+                    .size(px(0.0), px(0.0)),
+                VisualStyle::default(),
+            )
+            .unwrap();
+        let _ = Clip::None;
+        (parent_box, shadow_box, empty_node)
+    };
+
+    let mut mt = MotionTable::new();
+    let (o_parent, i_parent, _) = mt.bind_node_full(
+        parent_box,
+        0,
+        Vec2::ZERO,
+        1.0,
+        Default::default(),
+        true,
+        [40.0, 40.0, 40.0, 40.0],
+        crate::math::Affine2D::IDENTITY,
+        false,
+    );
+    let (_, i_layer, l_shadow) = mt.bind_node_full(
+        shadow_box,
+        0,
+        Vec2::ZERO,
+        1.0,
+        Default::default(),
+        true,
+        [200.0, 200.0, 30.0, 30.0],
+        crate::math::Affine2D::IDENTITY,
+        true,
+    );
+    let _ = mt.bind_node_full(
+        empty_node,
+        0,
+        Vec2::ZERO,
+        1.0,
+        Default::default(),
+        true,
+        [0.0; 4],
+        crate::math::Affine2D::IDENTITY,
+        false,
+    );
+
+    let mut dl = DisplayList::default();
+    dl.reset([400, 400], Color::BLACK);
+    let inner_clip = dl.push_clip([30.0, 30.0, 160.0, 160.0], [0.0; 4], i_parent);
+    let nested_clip = dl.push_clip([35.0, 35.0, 150.0, 150.0], [0.0; 4], i_parent);
+    let _ = (inner_clip, nested_clip);
+    dl.emit_quad(EffectQuad::solid(
+        [40.0, 40.0, 40.0, 40.0],
+        [0.0; 4],
+        [1.0; 4],
+        0,
+        o_parent,
+    ));
+    dl.emit_quad(EffectQuad {
+        rect: [33.0, 33.0, 54.0, 54.0],
+        radii: [0.0; 4],
+        fills: [[0.0; 4]; 2],
+        border_shadow: [[1.0; 4], [0.0; 4]],
+        metrics: [3.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+        meta: [0, 0, i_parent, 1, 0, 0],
+    });
+    dl.emit_quad(EffectQuad::solid(
+        [110.0, 40.0, 30.0, 20.0],
+        [0.0; 4],
+        [1.0; 4],
+        0,
+        i_parent,
+    ));
+    dl.emit_quad(EffectQuad::solid(
+        [250.0, 250.0, 10.0, 10.0],
+        [0.0; 4],
+        [1.0; 4],
+        0,
+        i_parent,
+    ));
+    dl.emit_quad(EffectQuad::solid(
+        [0.0, 0.0, 10.0, 10.0],
+        [0.0; 4],
+        [1.0; 4],
+        0,
+        0,
+    ));
+    dl.emit_quad(EffectQuad {
+        rect: [200.0, 200.0, 30.0, 30.0],
+        radii: [0.0; 4],
+        fills: [[1.0; 4], [0.0; 4]],
+        border_shadow: [[0.0; 4], [1.0; 4]],
+        metrics: [2.0, 10.0, 2.0, 0.0, -6.0, 8.0],
+        meta: [0, 0, l_shadow, 1, 0, 0],
+    });
+    dl.emit_tex_quad(
+        TexQuad {
+            rect: [120.0, 42.0, 18.0, 16.0],
+            uv: [0.0, 0.0, 1.0, 1.0],
+            color: [1.0; 4],
+            radii: [0.0; 4],
+            meta: [0, i_parent, TexQuad::MODE_MASK, 0],
+        },
+        TexSource::Atlas(0),
+    );
+    dl.emit_chart(ChartDrawItem {
+        clip_id: 0,
+        motion_id: i_parent,
+        tess: Arc::new(TessellatedChart {
+            vertices: vec![
+                GpuChartVertex {
+                    pos: [45.0, 95.0],
+                    color: [1.0; 4],
+                    aa_coord: 0.0,
+                    aa_feather: 1.0,
+                },
+                GpuChartVertex {
+                    pos: [150.0, 110.0],
+                    color: [1.0; 4],
+                    aa_coord: 0.0,
+                    aa_feather: 1.0,
+                },
+            ],
+            indices: vec![0, 1, 0],
+            glows: Vec::new(),
+        }),
+    });
+    dl.emit_chart(ChartDrawItem {
+        clip_id: 0,
+        motion_id: i_parent,
+        tess: Arc::new(TessellatedChart::default()),
+    });
+    dl.emit_chart_glow(GpuChartGlow {
+        bounds: [145.0, 105.0, 165.0, 125.0],
+        motion_id: i_parent,
+        max_r: 12.0,
+        ..Default::default()
+    });
+    dl.emit_backdrop_blur(BackdropBlurItem {
+        rect: [42.0, 42.0, 36.0, 36.0],
+        radii: [0.0; 4],
+        blur_px: 8.0,
+        clip_id: 0,
+        motion_id: i_layer,
+        pad: 0,
+    });
+    dl.pop_clip();
+    dl.push_clip([0.0, 0.0, 10.0, 10.0], [0.0; 4], 999);
+    dl.emit_quad(EffectQuad::solid(
+        [110.0, 40.0, 20.0, 20.0],
+        [0.0; 4],
+        [1.0; 4],
+        0,
+        i_parent,
+    ));
+    dl.pop_clip();
+    dl.emit_quad(EffectQuad::solid(
+        [0.0, 0.0, 5.0, 5.0],
+        [0.0; 4],
+        [1.0; 4],
+        0,
+        999,
+    ));
+    let mut bad_clip_q =
+        EffectQuad::solid([110.0, 40.0, 20.0, 20.0], [0.0; 4], [1.0; 4], 0, i_parent);
+    bad_clip_q.meta[1] = 999;
+    dl.quads.push(bad_clip_q);
+
+    mt.sync_bounds_from_display_list(&dl);
+
+    let mut tl = AnimationTimeline::new();
+    tl.set_scalar(parent_box, PropertyKind::TranslateX, 10.0);
+    tl.set_scalar(shadow_box, PropertyKind::TranslateY, 5.0);
+    tl.set_scalar(empty_node, PropertyKind::TranslateX, 4.0);
+    let res = mt.refresh_from_timeline_damage(&tl);
+    assert!(res.changed && res.affine_changed);
+    let dmg = res.damage.expect("expanded damage");
+    assert!(dmg[0] <= 31.0, "left focus ring + AA feather: {dmg:?}");
+    assert!(dmg[1] <= 31.0, "top focus ring + AA feather: {dmg:?}");
+    assert!(
+        dmg[0] + dmg[2] >= 180.0,
+        "right overflowing child + glow + translation: {dmg:?}"
+    );
+    assert!(
+        dmg[1] + dmg[3] >= 247.0,
+        "bottom shadow blur+spread+offset + translation: {dmg:?}"
+    );
+
+    let mut headless = HeadlessApp::new(HeadlessBackend::Auto);
+    let hwid = headless
+        .create_window(
+            "wake-caret",
+            LogicalSize::new(px(200.0), px(120.0)),
+            ScaleFactor::ONE,
+        )
+        .unwrap();
+    assert!(headless.step_window(hwid, 16.0).is_ok());
+    let (ed, reset_s) = {
+        let w = headless.window_mut(hwid).unwrap();
+        assert!(w.next_wake_deadline_s(f64::NAN).is_none());
+        assert!(w.next_wake_deadline_s(0.1).is_none());
+        let r = w.root();
+        let ed = w
+            .create_text(
+                r,
+                TextNodeId(88),
+                LayoutStyle::default().size(px(120.0), px(24.0)),
+                VisualStyle::default(),
+                TextContent::plain("abc"),
+            )
+            .unwrap();
+        w.set_focus_policy(ed, FocusPolicy::TabStop);
+        w.set_tooltip(ed, Some("tip".into()));
+        w.insert_editor(ed, TextEditor::with_text("abc"));
+        w.focus_node(ed, false);
+        (ed, w.clock_s())
+    };
+    assert!(headless.step_window(hwid, 16.0).is_ok());
+    {
+        let w = headless.window(hwid).unwrap();
+        let d0 = w
+            .next_wake_deadline_s(reset_s + 0.1)
+            .expect("caret blink wake");
+        assert!((d0 - (reset_s + 0.53)).abs() < 1e-6);
+        let d1 = w
+            .next_wake_deadline_s(reset_s + 0.6)
+            .expect("second blink wake");
+        assert!((d1 - (reset_s + 1.06)).abs() < 1e-6);
+    }
+    let ed_center = headless
+        .window(hwid)
+        .unwrap()
+        .node_rect(ed)
+        .unwrap()
+        .center();
+    headless.inject_input(
+        hwid,
+        InputKind::PointerMove {
+            position: ed_center,
+            modifiers: Modifiers::empty(),
+        },
+    );
+    {
+        let w = headless.window_mut(hwid).unwrap();
+        w.mark_paint_dirty(ed);
+        let now = w.clock_s();
+        assert!(w.next_timer_deadline_s().is_some());
+        let d_active_tip = w
+            .next_wake_deadline_s(now + 0.001)
+            .expect("pacer + tooltip + caret wake");
+        assert!(d_active_tip <= now + 0.53);
+    }
+    assert!(headless.step_window(hwid, 16.0).is_ok());
+    {
+        let w = headless.window(hwid).unwrap();
+        let now = w.clock_s();
+        let tip_dl = w.next_timer_deadline_s().expect("tooltip dwell timer");
+        let d_tip_caret = w
+            .next_wake_deadline_s(now + 0.001)
+            .expect("tooltip + caret wake");
+        assert!(d_tip_caret <= tip_dl);
+    }
+    headless.window_mut(hwid).unwrap().set_reduce_motion(true);
+    headless.inject_input(hwid, InputKind::PointerLeave);
+    assert!(headless.step_window(hwid, 16.0).is_ok());
+    assert!(
+        headless
+            .window(hwid)
+            .unwrap()
+            .next_wake_deadline_s(0.1)
+            .is_none()
+    );
+    let _ = ed;
 }

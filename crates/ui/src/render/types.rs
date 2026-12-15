@@ -6,6 +6,13 @@ use crate::{
     text::atlas::GlyphAtlas,
 };
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RenderDamage {
+    Empty,
+    Partial([u32; 4]),
+    Full,
+}
+
 pub trait RendererBackend {
     fn backend_name(&self) -> &'static str;
     fn completed_fence(&self) -> u64;
@@ -23,9 +30,16 @@ pub trait RendererBackend {
     ) -> Result<RenderStats, RenderError> {
         self.render_frame(dl, motion, atlas)
     }
-    fn set_frame_damage(&mut self, _damage_px: Option<[u32; 4]>) {}
+    fn set_frame_damage(&mut self, _damage: RenderDamage) {}
     fn set_in_modal_loop(&mut self, _in_modal: bool) {}
-    fn resize_surface(&mut self, _width: u32, _height: u32) {}
-    fn trim_idle_resources(&mut self) {}
+    fn resize_surface(&mut self, _width: u32, _height: u32) -> Result<(), RenderError> {
+        Ok(())
+    }
+    fn trim_idle_resources(&mut self) -> Result<(), RenderError> {
+        Ok(())
+    }
+    fn last_gpu_time_us(&self) -> f64 {
+        0.0
+    }
     fn readback(&mut self) -> Result<RgbaImage, RenderError>;
 }

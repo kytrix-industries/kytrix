@@ -9,7 +9,7 @@
 
 ## 2. Headless 与性能门禁
 
-* `ui::headless` 是零特征门控的确定性测试引擎，统一跑在 WGPU Headless 管线上，覆盖绘制（`DisplayList`/几何/像素 ROI 采样）、动画（虚拟时钟、`motion-only` 零重排/零合批重建）、IME（Preedit/Clause/Caret 坐标/Commit/Cancel）与双向 A11y（AccessKit `TreeUpdate` 增量投影 + `ActionRequest` 回流）。
+* `ui::headless` 是零特征门控的确定性测试引擎，在 Windows 上跑在 D3D12 WARP / Headless 管线上、在非 Windows 平台上跑在 WGPU Headless 管线上，覆盖绘制（`DisplayList`/几何/像素 ROI 采样）、动画（虚拟时钟、`motion-only` 零重排/零合批重建）、IME（Preedit/Clause/Caret 坐标/Commit/Cancel）与双向 A11y（AccessKit `TreeUpdate` 增量投影 + `ActionRequest` 回流）。
 * 长期性能门禁由 `crates/ui/benches/`（Criterion）与 `cargo xtask perf-gate` 共同承担，三端 CI 硬阻断零抖动结构/分配红线，参考机验收强制 5% 回归门禁。
 
 ## 3. 架构封装与代码规范

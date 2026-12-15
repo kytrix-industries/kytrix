@@ -23,40 +23,127 @@ use windows::Win32::{
 };
 
 use crate::{
-    animation::{GpuMotionSlot, MotionTable},
+    animation::MotionTable,
     chart::GpuChartVertex,
     color::{linear_to_srgb_u8, srgb_u8_to_linear},
     error::RenderError,
     headless::{GpuTelemetry, RenderStats, RgbaImage},
-    math::{LogicalSize, ScaleFactor},
+    math::{LogicalRect, LogicalSize, ScaleFactor, px},
     render::{
         capacity::{
-            AUX_TARGET_QUANTUM, BackendMode, DamageTracker, expand_u32_rect_for_f32,
-            quantize_aux_capacity, rect_u32_overlaps_f32_padded, rects_overlap_padded,
-            should_trim_capacity, uv_subregion_params,
+            AUX_TARGET_QUANTUM, BackendMode, DamageTracker, clamp_u32_rect,
+            expand_u32_rect_for_f32, quantize_aux_capacity, rect_u32_overlaps_f32_padded,
+            rects_overlap_padded, should_trim_capacity, surface_err, uv_subregion_params,
         },
         d3d12::{
-            device::{SharedD3d12Context, acquire_shared_context},
+            device::{SharedD3d12Context, acquire_shared_context, evict_shared_context},
             memory::{
-                DescriptorTable, FrameRing, GpuMemoryTracker, SceneGpuBuffers, TrackedResource,
-                copy_texture_subrect, copy_texture_to_readback, copy_upload_to_texture,
-                create_committed_buffer, create_committed_texture2d, fallback_rgba8_format,
-                transition_resource,
+                DescriptorTable, FrameRing, GpuMemoryTracker, MAX_SURFACE_DIM, SceneGpuBuffers,
+                TrackedResource, copy_texture_subrect, copy_texture_to_readback,
+                copy_upload_to_texture, create_committed_buffer, create_committed_texture2d,
+                fallback_rgba8_format, map_write_only_with, transition_resource,
             },
             pipeline::{
                 P_AMBIENT, P_BD_COMP, P_CHART, P_CHART_GLOW, P_KAWASE_DOWN, P_LAYER, P_QUAD, P_TEX,
                 ROOT_CONSTANT_DWORDS,
             },
-            swapchain::{
-                D3d12Presenter, DCompSwapChainPresenter, DirectFlipHwndPresenter, PresentAcquire,
-            },
+            swapchain::{D3d12Presenter, DCompSwapChainPresenter, PresentAcquire},
         },
-        types::RendererBackend,
+        types::{RenderDamage, RendererBackend},
     },
     resources::ResourceId,
     scene::{BackdropBlurItem, BatchPlan, DisplayList, RenderBatch, TexSource},
     text::atlas::{AtlasKind, GlyphAtlas},
 };
+
+const IMAGE_CACHE_MAX_ENTRIES: usize = 512;
+
+pub(crate) fn d3d_readback_err(e: windows::core::Error) -> RenderError {
+    RenderError::Readback(e.to_string().into())
+}
+
+pub(crate) fn evict_on_removed(ctx: &Arc<SharedD3d12Context>, removed: bool) {
+    if removed {
+        evict_shared_context(ctx);
+    }
+}
+
+fn quantize_aux_capacity_clamped(active: (u32, u32), current_cap: (u32, u32)) -> (u32, u32) {
+    let clamped_active = (
+        active.0.clamp(1, MAX_SURFACE_DIM),
+        active.1.clamp(1, MAX_SURFACE_DIM),
+    );
+    let (w, h) = quantize_aux_capacity(clamped_active, current_cap);
+    (w.min(MAX_SURFACE_DIM), h.min(MAX_SURFACE_DIM))
+}
+
+pub(crate) fn backdrop_world_rect(bd: &BackdropBlurItem, motion: &MotionTable) -> [f32; 4] {
+    if bd.motion_id == 0 {
+        return bd.rect;
+    }
+    let aff = motion.get(bd.motion_id).affine();
+    if aff.is_identity() {
+        return bd.rect;
+    }
+    let tr = aff.transform_rect(LogicalRect::new(
+        px(bd.rect[0]),
+        px(bd.rect[1]),
+        px(bd.rect[2]),
+        px(bd.rect[3]),
+    ));
+    [
+        tr.origin.x.0,
+        tr.origin.y.0,
+        tr.size.width.0,
+        tr.size.height.0,
+    ]
+}
+
+pub(crate) fn expand_rect_over_backdrops(
+    mut r: [u32; 4],
+    backdrops: &[BackdropBlurItem],
+    motion: &MotionTable,
+    bounds: (u32, u32),
+) -> RenderDamage {
+    let (bw, bh) = (bounds.0.max(1), bounds.1.max(1));
+    loop {
+        let prev = r;
+        for bd in backdrops {
+            let world_rect = backdrop_world_rect(bd, motion);
+            let pad = (bd.blur_px * 2.5).ceil().max(16.0);
+            if rect_u32_overlaps_f32_padded(r, world_rect, pad) {
+                r = expand_u32_rect_for_f32(r, world_rect, pad, (bw, bh));
+            }
+        }
+        if r == prev {
+            break;
+        }
+    }
+    let area = r[2] as u64 * r[3] as u64;
+    let total = bw as u64 * bh as u64;
+    if area.saturating_mul(4) < total.saturating_mul(3) {
+        RenderDamage::Partial(r)
+    } else {
+        RenderDamage::Full
+    }
+}
+
+fn expand_damage_over_backdrops(
+    damage: RenderDamage,
+    backdrops: &[BackdropBlurItem],
+    motion: &MotionTable,
+    bounds: (u32, u32),
+) -> RenderDamage {
+    match damage {
+        RenderDamage::Empty => RenderDamage::Empty,
+        RenderDamage::Full => RenderDamage::Full,
+        RenderDamage::Partial(r) => match clamp_u32_rect(r, bounds) {
+            None => RenderDamage::Empty,
+            Some(clamped) if backdrops.is_empty() => RenderDamage::Partial(clamped),
+            Some(clamped) => expand_rect_over_backdrops(clamped, backdrops, motion, bounds),
+        },
+    }
+}
 
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable)]
@@ -121,6 +208,12 @@ struct AtlasPageGpu {
     rev: u64,
 }
 
+struct ImageGpuEntry {
+    tex: TrackedResource,
+    srv_slot: u32,
+    last_used_frame: u64,
+}
+
 #[derive(Clone, Copy)]
 enum DrawBatch {
     Quads {
@@ -168,13 +261,14 @@ pub struct D3d12Renderer {
     presenter: Option<Box<dyn D3d12Presenter>>,
     offscreen: Option<OffscreenTarget>,
     damage_tracker: DamageTracker,
-    pending_damage: Option<[u32; 4]>,
+    pending_damage: RenderDamage,
     atlas_pages: Vec<AtlasPageGpu>,
     atlas_seq: u64,
     fallback_tex: (TrackedResource, u32),
     fallback_initialized: bool,
-    image_cache: AHashMap<(ResourceId, u32, u32), (TrackedResource, u32)>,
+    image_cache: AHashMap<(ResourceId, u32, u32), ImageGpuEntry>,
     image_keys: Vec<Option<(ResourceId, u32, u32)>>,
+    frame_seq: u64,
     backdrop: Option<BackdropTargets>,
     layers: (u32, u32, Vec<AuxTexture>),
     plan: BatchPlan,
@@ -193,38 +287,37 @@ pub struct D3d12Renderer {
 }
 
 impl D3d12Renderer {
-    fn from_context(
+    fn from_context_parts(
         ctx: Arc<SharedD3d12Context>,
+        tracker: Arc<GpuMemoryTracker>,
+        ring: FrameRing,
+        mut descriptors: DescriptorTable,
+        fb_tex: TrackedResource,
         presenter: Option<Box<dyn D3d12Presenter>>,
         off: Option<(u32, u32, u32, u32)>,
-        descriptors: DescriptorTable,
-    ) -> Self {
-        let tracker = Arc::new(GpuMemoryTracker::default());
-        let ring = FrameRing::new(&ctx.device, &tracker);
-        let mut descriptors = descriptors;
-        let scene_bufs = SceneGpuBuffers::new(&ctx.device, &tracker, &mut descriptors);
-        let fb_tex = create_committed_texture2d(
-            &ctx.device,
-            &tracker,
-            1,
-            1,
-            fallback_rgba8_format(),
-            D3D12_RESOURCE_FLAG_NONE,
-            D3D12_RESOURCE_STATE_COPY_DEST,
-            None,
-        );
-        let fb_srv = descriptors.alloc_persistent_srv();
+    ) -> Result<Self, RenderError> {
+        let scene_bufs = SceneGpuBuffers::new(&ctx.device, &tracker, &mut descriptors)?;
+        let fb_srv = descriptors.alloc_persistent_srv(0)?;
         descriptors.write_tex2d_srv(
             &ctx.device,
             fb_srv,
             &fb_tex.resource,
             fallback_rgba8_format(),
         );
-        let offscreen = off.map(|(cw, ch, aw, ah)| {
-            make_offscreen(&ctx.device, &tracker, &mut descriptors, cw, ch, aw, ah)
-        });
+        let offscreen = match off {
+            Some((cw, ch, aw, ah)) => Some(make_offscreen(
+                &ctx.device,
+                &tracker,
+                &mut descriptors,
+                cw,
+                ch,
+                aw,
+                ah,
+            )?),
+            None => None,
+        };
         let buf_count = presenter.as_ref().map_or(1, |p| p.buffer_count());
-        Self {
+        Ok(Self {
             ctx,
             tracker,
             ring,
@@ -233,13 +326,14 @@ impl D3d12Renderer {
             presenter,
             offscreen,
             damage_tracker: DamageTracker::new(buf_count),
-            pending_damage: None,
+            pending_damage: RenderDamage::Full,
             atlas_pages: Vec::with_capacity(4),
             atlas_seq: 0,
             fallback_tex: (fb_tex, fb_srv),
             fallback_initialized: false,
             image_cache: AHashMap::new(),
             image_keys: Vec::new(),
+            frame_seq: 0,
             backdrop: None,
             layers: (0, 0, Vec::new()),
             plan: BatchPlan::default(),
@@ -255,13 +349,58 @@ impl D3d12Renderer {
             kawase_pass_count: 0,
             partial_scissor_frames: 0,
             full_render_frames: 0,
-        }
+        })
     }
 
     pub(crate) fn build_with_context(
         ctx: Result<Arc<SharedD3d12Context>, RenderError>,
         make_target: &mut dyn FnMut(
             &Arc<SharedD3d12Context>,
+            &Arc<GpuMemoryTracker>,
+            &mut DescriptorTable,
+        ) -> Result<
+            (
+                Option<Box<dyn D3d12Presenter>>,
+                Option<(u32, u32, u32, u32)>,
+            ),
+            RenderError,
+        >,
+    ) -> Result<Self, RenderError> {
+        Self::build_with_ops(
+            ctx,
+            &mut |c| DescriptorTable::new(&c.device),
+            &mut |c, tr| FrameRing::new(&c.device, tr),
+            &mut |c, tr| {
+                create_committed_texture2d(
+                    &c.device,
+                    tr,
+                    1,
+                    1,
+                    fallback_rgba8_format(),
+                    D3D12_RESOURCE_FLAG_NONE,
+                    D3D12_RESOURCE_STATE_COPY_DEST,
+                    None,
+                )
+            },
+            make_target,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn build_with_ops(
+        ctx: Result<Arc<SharedD3d12Context>, RenderError>,
+        make_desc: &mut dyn FnMut(&Arc<SharedD3d12Context>) -> Result<DescriptorTable, RenderError>,
+        make_ring: &mut dyn FnMut(
+            &Arc<SharedD3d12Context>,
+            &Arc<GpuMemoryTracker>,
+        ) -> Result<FrameRing, RenderError>,
+        make_fb_tex: &mut dyn FnMut(
+            &Arc<SharedD3d12Context>,
+            &Arc<GpuMemoryTracker>,
+        ) -> Result<TrackedResource, RenderError>,
+        make_target: &mut dyn FnMut(
+            &Arc<SharedD3d12Context>,
+            &Arc<GpuMemoryTracker>,
             &mut DescriptorTable,
         ) -> Result<
             (
@@ -272,19 +411,25 @@ impl D3d12Renderer {
         >,
     ) -> Result<Self, RenderError> {
         let ctx = ctx?;
-        let mut descriptors = DescriptorTable::new(&ctx.device);
-        let (presenter, offscreen_spec) = make_target(&ctx, &mut descriptors)?;
-        Ok(Self::from_context(
+        let tracker = Arc::new(GpuMemoryTracker::default());
+        let mut descriptors = make_desc(&ctx)?;
+        let ring = make_ring(&ctx, &tracker)?;
+        let fb_tex = make_fb_tex(&ctx, &tracker)?;
+        let (presenter, offscreen_spec) = make_target(&ctx, &tracker, &mut descriptors)?;
+        Self::from_context_parts(
             ctx,
+            tracker,
+            ring,
+            descriptors,
+            fb_tex,
             presenter,
             offscreen_spec,
-            descriptors,
-        ))
+        )
     }
 
     pub fn new_headless(w: u32, h: u32, mode: BackendMode) -> Result<Self, RenderError> {
-        let (w, h) = (w.max(1), h.max(1));
-        Self::build_with_context(acquire_shared_context(mode), &mut |_, _| {
+        let (w, h) = (w.clamp(1, MAX_SURFACE_DIM), h.clamp(1, MAX_SURFACE_DIM));
+        Self::build_with_context(acquire_shared_context(mode), &mut |_, _, _| {
             Ok((None, Some((w, h, w, h))))
         })
     }
@@ -297,11 +442,11 @@ impl D3d12Renderer {
         cap_h: u32,
         mode: BackendMode,
     ) -> Result<Self, RenderError> {
-        let aw = active_w.max(1);
-        let ah = active_h.max(1);
-        let cw = cap_w.max(aw);
-        let ch = cap_h.max(ah);
-        Self::build_with_context(acquire_shared_context(mode), &mut |_, _| {
+        let aw = active_w.clamp(1, MAX_SURFACE_DIM);
+        let ah = active_h.clamp(1, MAX_SURFACE_DIM);
+        let cw = cap_w.clamp(aw, MAX_SURFACE_DIM);
+        let ch = cap_h.clamp(ah, MAX_SURFACE_DIM);
+        Self::build_with_context(acquire_shared_context(mode), &mut |_, _, _| {
             Ok((None, Some((cw, ch, aw, ah))))
         })
     }
@@ -311,31 +456,28 @@ impl D3d12Renderer {
         size: LogicalSize,
         scale: ScaleFactor,
         mode: BackendMode,
-        direct_flip: bool,
     ) -> Result<Self, RenderError> {
         let dpr = scale.value().max(1.0);
-        let pw = (size.width.0 * dpr).round().max(1.0) as u32;
-        let ph = (size.height.0 * dpr).round().max(1.0) as u32;
-        Self::build_with_context(acquire_shared_context(mode), &mut |ctx, descriptors| {
-            let pres: Box<dyn D3d12Presenter> = if direct_flip {
-                Box::new(DirectFlipHwndPresenter::new(
+        let pw = (size.width.0 * dpr)
+            .round()
+            .clamp(1.0, MAX_SURFACE_DIM as f32) as u32;
+        let ph = (size.height.0 * dpr)
+            .round()
+            .clamp(1.0, MAX_SURFACE_DIM as f32) as u32;
+        Self::build_with_context(
+            acquire_shared_context(mode),
+            &mut |ctx, tracker, descriptors| {
+                let pres: Box<dyn D3d12Presenter> = Box::new(DCompSwapChainPresenter::new(
                     ctx,
+                    tracker,
                     descriptors,
                     hwnd,
                     pw,
                     ph,
-                )?)
-            } else {
-                Box::new(DCompSwapChainPresenter::new(
-                    ctx,
-                    descriptors,
-                    hwnd,
-                    pw,
-                    ph,
-                )?)
-            };
-            Ok((Some(pres), None))
-        })
+                )?);
+                Ok((Some(pres), None))
+            },
+        )
     }
 
     #[cfg(test)]
@@ -343,13 +485,17 @@ impl D3d12Renderer {
         mode: BackendMode,
         make_presenter: &mut dyn FnMut(
             &Arc<SharedD3d12Context>,
+            &Arc<GpuMemoryTracker>,
             &mut DescriptorTable,
         ) -> Result<Box<dyn D3d12Presenter>, RenderError>,
     ) -> Result<Self, RenderError> {
-        Self::build_with_context(acquire_shared_context(mode), &mut |ctx, descriptors| {
-            let pres = make_presenter(ctx, descriptors)?;
-            Ok((Some(pres), None))
-        })
+        Self::build_with_context(
+            acquire_shared_context(mode),
+            &mut |ctx, tracker, descriptors| {
+                let pres = make_presenter(ctx, tracker, descriptors)?;
+                Ok((Some(pres), None))
+            },
+        )
     }
 
     pub fn batch_rebuilds(&self) -> u64 {
@@ -449,41 +595,100 @@ impl D3d12Renderer {
         self.backdrop.as_ref().map(|b| b.cap)
     }
 
-    pub fn resize(&mut self, width: u32, height: u32) {
-        if self
-            .presenter
-            .as_ref()
-            .is_some_and(|p| p.will_reconfigure_on_resize(width, height))
-        {
-            self.ring.drain(self.ctx.timestamp_freq);
-        }
-        if let Some(pres) = self.presenter.as_mut()
-            && let Ok(changed) = pres.resize(&self.ctx.device, &self.descriptors, width, height)
-            && changed
-        {
-            self.damage_tracker.invalidate_all();
+    #[cfg(test)]
+    pub(crate) fn descriptors_mut(&mut self) -> &mut DescriptorTable {
+        &mut self.descriptors
+    }
+
+    #[cfg(test)]
+    pub(crate) fn tracker_ref(&self) -> &Arc<GpuMemoryTracker> {
+        &self.tracker
+    }
+
+    #[cfg(test)]
+    pub(crate) fn ring_mut(&mut self) -> &mut FrameRing {
+        &mut self.ring
+    }
+
+    #[cfg(test)]
+    pub(crate) fn image_cache_len(&self) -> usize {
+        self.image_cache.len()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn has_cached_image(&self, id: ResourceId) -> bool {
+        self.image_cache.keys().any(|k| k.0 == id)
+    }
+
+    pub(crate) fn touch_cached_image(&mut self, key: (ResourceId, u32, u32)) {
+        if let Some(entry) = self.image_cache.get_mut(&key) {
+            entry.last_used_frame = self.frame_seq;
         }
     }
 
-    pub fn trim_idle_resources(&mut self) {
-        self.ring.drain(self.ctx.timestamp_freq);
+    pub fn resize(&mut self, width: u32, height: u32) -> Result<(), RenderError> {
+        let (w, h) = (
+            width.clamp(1, MAX_SURFACE_DIM),
+            height.clamp(1, MAX_SURFACE_DIM),
+        );
+        if self
+            .presenter
+            .as_ref()
+            .is_some_and(|p| p.will_reconfigure_on_resize(w, h))
+        {
+            self.ring
+                .drain(&mut self.descriptors, self.ctx.timestamp_freq);
+        }
+        if let Some(pres) = self.presenter.as_mut() {
+            let changed = match pres.resize(&self.ctx.device, &self.descriptors, w, h) {
+                Ok(changed) => changed,
+                Err(e) => {
+                    evict_on_removed(
+                        &self.ctx,
+                        unsafe { self.ctx.device.GetDeviceRemovedReason() }.is_err(),
+                    );
+                    return Err(e);
+                }
+            };
+            if changed {
+                self.damage_tracker.invalidate_all();
+            }
+        }
+        Ok(())
+    }
+
+    pub fn trim_idle_resources(&mut self) -> Result<(), RenderError> {
+        self.ring
+            .drain(&mut self.descriptors, self.ctx.timestamp_freq);
         let active = self.presenter.as_ref().map_or_else(
             || self.offscreen.as_ref().map_or((1, 1), |o| o.active),
             |p| p.active_dimensions(),
         );
-        if let Some(pres) = self.presenter.as_mut()
-            && let Ok(true) = pres.trim_capacity(&self.ctx.device, &self.descriptors)
-        {
-            self.damage_tracker.invalidate_all();
+        if let Some(pres) = self.presenter.as_mut() {
+            let trimmed = match pres.trim_capacity(&self.ctx.device, &self.descriptors) {
+                Ok(t) => t,
+                Err(e) => {
+                    evict_on_removed(
+                        &self.ctx,
+                        unsafe { self.ctx.device.GetDeviceRemovedReason() }.is_err(),
+                    );
+                    return Err(e);
+                }
+            };
+            if trimmed {
+                self.damage_tracker.invalidate_all();
+            }
         }
-        let target = quantize_aux_capacity(active, (0, 0));
+        let completed = self.ring.completed_fence();
+        let target = quantize_aux_capacity_clamped(active, (0, 0));
         if let Some(bd) = self.backdrop.as_ref()
             && should_trim_capacity(bd.cap, target, AUX_TARGET_QUANTUM)
             && let Some(old) = self.backdrop.take()
         {
             for t in old.targets {
                 self.descriptors.free_rtv(t.rtv_slot);
-                self.descriptors.free_persistent_srv(t.srv_slot);
+                self.descriptors
+                    .defer_free_persistent_srv(t.srv_slot, completed);
             }
         }
         if !self.layers.2.is_empty()
@@ -492,9 +697,12 @@ impl D3d12Renderer {
             let (_, _, old_layers) = std::mem::take(&mut self.layers);
             for l in old_layers {
                 self.descriptors.free_rtv(l.rtv_slot);
-                self.descriptors.free_persistent_srv(l.srv_slot);
+                self.descriptors
+                    .defer_free_persistent_srv(l.srv_slot, completed);
             }
         }
+        self.descriptors.recycle_retired_srvs(completed);
+        Ok(())
     }
 
     #[cfg(test)]
@@ -515,18 +723,60 @@ impl D3d12Renderer {
         width: u32,
         height: u32,
     ) -> Result<RgbaImage, RenderError> {
-        let (w, h) = (width.max(1), height.max(1));
-        let unpadded = w * 4;
-        let row_pitch = unpadded.div_ceil(D3D12_TEXTURE_DATA_PITCH_ALIGNMENT)
-            * D3D12_TEXTURE_DATA_PITCH_ALIGNMENT;
-        let total = row_pitch as u64 * h as u64;
-        let readback = create_committed_buffer(
-            &self.ctx.device,
-            &self.tracker,
-            total,
-            D3D12_HEAP_TYPE_READBACK,
-            D3D12_RESOURCE_STATE_COPY_DEST,
+        self.readback_texture_region_with(
+            tex,
+            width,
+            height,
+            &mut |dev, tr, total| {
+                create_committed_buffer(
+                    dev,
+                    tr,
+                    total,
+                    D3D12_HEAP_TYPE_READBACK,
+                    D3D12_RESOURCE_STATE_COPY_DEST,
+                )
+            },
+            &mut |ring, desc, freq| ring.begin_frame(desc, freq),
+            &mut |ring, queue| ring.end_and_submit(queue),
+            &mut |res| {
+                map_write_only_with(&mut |p| {
+                    unsafe { res.Map(0, None, Some(p)) }.map_err(d3d_readback_err)
+                })
+            },
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn readback_texture_region_with(
+        &mut self,
+        tex: &ID3D12Resource,
+        width: u32,
+        height: u32,
+        make_rb: &mut dyn FnMut(
+            &windows::Win32::Graphics::Direct3D12::ID3D12Device,
+            &Arc<GpuMemoryTracker>,
+            u64,
+        ) -> Result<TrackedResource, RenderError>,
+        begin_fn: &mut dyn FnMut(
+            &mut FrameRing,
+            &mut DescriptorTable,
+            u64,
+        ) -> Result<usize, RenderError>,
+        submit_fn: &mut dyn FnMut(
+            &mut FrameRing,
+            &windows::Win32::Graphics::Direct3D12::ID3D12CommandQueue,
+        ) -> Result<u64, RenderError>,
+        map_fn: &mut dyn FnMut(&ID3D12Resource) -> Result<*mut u8, RenderError>,
+    ) -> Result<RgbaImage, RenderError> {
+        let (w, h) = (
+            width.clamp(1, MAX_SURFACE_DIM),
+            height.clamp(1, MAX_SURFACE_DIM),
         );
+        let unpadded = u64::from(w) * 4;
+        let align = u64::from(D3D12_TEXTURE_DATA_PITCH_ALIGNMENT);
+        let row_pitch = (unpadded.div_ceil(align) * align) as u32;
+        let total = u64::from(row_pitch) * u64::from(h);
+        let readback = make_rb(&self.ctx.device, &self.tracker, total)?;
         let footprint = D3D12_PLACED_SUBRESOURCE_FOOTPRINT {
             Offset: 0,
             Footprint: D3D12_SUBRESOURCE_FOOTPRINT {
@@ -537,7 +787,11 @@ impl D3d12Renderer {
                 RowPitch: row_pitch,
             },
         };
-        let _slot = self.ring.begin_frame(self.ctx.timestamp_freq);
+        let _slot = begin_fn(
+            &mut self.ring,
+            &mut self.descriptors,
+            self.ctx.timestamp_freq,
+        )?;
         let cmd = self.ring.cmd_list.clone();
         transition_resource(
             &cmd,
@@ -552,13 +806,13 @@ impl D3d12Renderer {
             D3D12_RESOURCE_STATE_COPY_SOURCE,
             D3D12_RESOURCE_STATE_RENDER_TARGET,
         );
-        self.ring.end_and_submit(&self.ctx.queue);
-        self.ring.drain(self.ctx.timestamp_freq);
-        let mut ptr: *mut c_void = std::ptr::null_mut();
-        unsafe { readback.resource.Map(0, None, Some(&mut ptr)) }.expect("map readback buffer");
+        submit_fn(&mut self.ring, &self.ctx.queue)?;
+        self.ring
+            .drain(&mut self.descriptors, self.ctx.timestamp_freq);
+        let ptr = map_fn(&readback.resource)?;
         let mapped = unsafe { std::slice::from_raw_parts(ptr.cast::<u8>(), total as usize) };
         let (u, p) = (unpadded as usize, row_pitch as usize);
-        let mut pixels = vec![0u8; w as usize * h as usize * 4];
+        let mut pixels = vec![0u8; (w as usize) * (h as usize) * 4];
         for r in 0..h as usize {
             pixels[r * u..(r + 1) * u].copy_from_slice(&mapped[r * p..r * p + u]);
         }
@@ -578,14 +832,16 @@ impl D3d12Renderer {
         })
     }
 
-    fn sync_atlas(&mut self, slot: usize, atlas: &mut GlyphAtlas) -> u64 {
+    fn sync_atlas(&mut self, slot: usize, atlas: &mut GlyphAtlas) -> Result<u64, RenderError> {
         if self.atlas_seq == atlas.current_seq() && self.atlas_pages.len() == atlas.page_count() {
-            return 0;
+            return Ok(0);
         }
-        let (mut uploaded, sz) = (0u64, atlas.page_size() as u32);
+        let (mut uploaded, sz) = (0u64, (atlas.page_size() as u32).clamp(1, MAX_SURFACE_DIM));
         let mut full_pages = vec![false; atlas.page_count()];
         let inc_ok = atlas.dirty_since(self.atlas_seq).is_some();
         let cmd = self.ring.cmd_list.clone();
+        let pending_fence = self.ring.pending_submit_fence();
+        let completed_fence = self.ring.completed_fence();
         for (idx, full) in full_pages.iter_mut().enumerate() {
             let (kind, s, ep, rev, px) = atlas.page_info(idx as u16).expect("valid atlas page");
             let fmt = match kind {
@@ -603,23 +859,23 @@ impl D3d12Renderer {
                     D3D12_RESOURCE_FLAG_NONE,
                     D3D12_RESOURCE_STATE_COPY_DEST,
                     None,
-                );
-                let srv_slot = if idx < self.atlas_pages.len() {
-                    let prev_slot = self.atlas_pages[idx].srv_slot;
+                )?;
+                let srv_slot = self.descriptors.alloc_persistent_srv(completed_fence)?;
+                if idx < self.atlas_pages.len() {
                     let old_page = std::mem::replace(
                         &mut self.atlas_pages[idx],
                         AtlasPageGpu {
                             tex,
-                            srv_slot: prev_slot,
+                            srv_slot,
                             kind,
                             epoch: 0,
                             rev: 0,
                         },
                     );
                     self.ring.slots[slot].retired.push(old_page.tex);
-                    prev_slot
+                    self.descriptors
+                        .defer_free_persistent_srv(old_page.srv_slot, pending_fence);
                 } else {
-                    let srv_slot = self.descriptors.alloc_persistent_srv();
                     self.atlas_pages.push(AtlasPageGpu {
                         tex,
                         srv_slot,
@@ -627,8 +883,7 @@ impl D3d12Renderer {
                         epoch: 0,
                         rev: 0,
                     });
-                    srv_slot
-                };
+                }
                 self.descriptors.write_tex2d_srv(
                     &self.ctx.device,
                     srv_slot,
@@ -647,7 +902,7 @@ impl D3d12Renderer {
                     s as u32,
                     fmt,
                     px,
-                );
+                )?;
                 if !need_new {
                     transition_resource(
                         &cmd,
@@ -691,7 +946,7 @@ impl D3d12Renderer {
                         r.height as u32,
                         fmt,
                         &r.pixels,
-                    );
+                    )?;
                     transition_resource(
                         &cmd,
                         &p.tex.resource,
@@ -710,10 +965,10 @@ impl D3d12Renderer {
             }
         }
         self.atlas_seq = atlas.current_seq();
-        uploaded
+        Ok(uploaded)
     }
 
-    fn upload_charts(&mut self, slot: usize, dl: &DisplayList) {
+    fn upload_charts(&mut self, slot: usize, dl: &DisplayList) -> Result<(), RenderError> {
         self.chart_ranges.clear();
         self.chart_tris = 0;
         self.chart_scratch.0.clear();
@@ -732,76 +987,79 @@ impl D3d12Renderer {
             self.chart_ranges.push((fi, ic, bv));
         }
         let cmd = self.ring.cmd_list.clone();
+        let pending_fence = self.ring.pending_submit_fence();
+        let completed_fence = self.ring.completed_fence();
         let frame_slot = &mut self.ring.slots[slot];
-        self.scene_bufs.chart_vb.upload_bytes(
-            &self.ctx.device,
-            &self.tracker,
-            &self.descriptors,
-            &cmd,
-            &mut frame_slot.upload,
-            &mut frame_slot.retired,
-            bytemuck::cast_slice(&self.chart_scratch.0),
-        );
-        self.scene_bufs.chart_ib.upload_bytes(
-            &self.ctx.device,
-            &self.tracker,
-            &self.descriptors,
-            &cmd,
-            &mut frame_slot.upload,
-            &mut frame_slot.retired,
-            bytemuck::cast_slice(&self.chart_scratch.1),
-        );
-        self.scene_bufs.chart_metas.upload_slice(
-            &self.ctx.device,
-            &self.tracker,
-            &self.descriptors,
-            &cmd,
-            &mut frame_slot.upload,
-            &mut frame_slot.retired,
-            &cmeta,
-        );
-        self.scene_bufs.chart_glows.upload_slice(
-            &self.ctx.device,
-            &self.tracker,
-            &self.descriptors,
-            &cmd,
-            &mut frame_slot.upload,
-            &mut frame_slot.retired,
-            &dl.chart_glows,
-        );
+        let vb_bytes: &[u8] = bytemuck::cast_slice(&self.chart_scratch.0);
+        let ib_bytes: &[u8] = bytemuck::cast_slice(&self.chart_scratch.1);
+        let meta_fb = [[0u32; 4]];
+        let meta_bytes: &[u8] = bytemuck::cast_slice(if cmeta.is_empty() {
+            &meta_fb[..]
+        } else {
+            &cmeta[..]
+        });
+        let glow_fb = [crate::chart::GpuChartGlow::default()];
+        let glow_bytes: &[u8] = bytemuck::cast_slice(if dl.chart_glows.is_empty() {
+            &glow_fb[..]
+        } else {
+            &dl.chart_glows[..]
+        });
+        for (buf, bytes) in [
+            (&mut self.scene_bufs.chart_vb, vb_bytes),
+            (&mut self.scene_bufs.chart_ib, ib_bytes),
+            (&mut self.scene_bufs.chart_metas, meta_bytes),
+            (&mut self.scene_bufs.chart_glows, glow_bytes),
+        ] {
+            buf.upload_bytes(
+                &self.ctx.device,
+                &self.tracker,
+                &mut self.descriptors,
+                &cmd,
+                &mut frame_slot.upload,
+                &mut frame_slot.retired,
+                pending_fence,
+                completed_fence,
+                bytes,
+            )?;
+        }
+        Ok(())
     }
 
-    fn upload_images(&mut self, slot: usize, dl: &DisplayList) {
-        if self.image_cache.len() > 512 {
-            let drained: Vec<_> = self.image_cache.drain().collect();
-            for (_, (tex, srv)) in drained {
-                self.ring.slots[slot].retired.push(tex);
-                self.descriptors.free_persistent_srv(srv);
-            }
-        }
+    fn upload_images(&mut self, slot: usize, dl: &DisplayList) -> Result<(), RenderError> {
         let cmd = self.ring.cmd_list.clone();
+        let pending_fence = self.ring.pending_submit_fence();
+        let completed_fence = self.ring.completed_fence();
+        let frame_seq = self.frame_seq;
         self.image_keys.clear();
         for (rid, img) in &dl.images {
-            let need = (img.width as usize)
-                .saturating_mul(img.height as usize)
-                .saturating_mul(4);
-            if need == 0 || img.pixels.len() < need {
+            if img.width == 0 || img.height == 0 {
                 self.image_keys.push(None);
                 continue;
             }
-            let key = (*rid, img.width, img.height);
-            if !self.image_cache.contains_key(&key) {
+            let (w, h) = (
+                img.width.min(MAX_SURFACE_DIM),
+                img.height.min(MAX_SURFACE_DIM),
+            );
+            let need = (w as usize).saturating_mul(h as usize).saturating_mul(4);
+            if img.pixels.len() < need {
+                self.image_keys.push(None);
+                continue;
+            }
+            let key = (*rid, w, h);
+            if let Some(entry) = self.image_cache.get_mut(&key) {
+                entry.last_used_frame = frame_seq;
+            } else {
                 let tex = create_committed_texture2d(
                     &self.ctx.device,
                     &self.tracker,
-                    img.width,
-                    img.height,
+                    w,
+                    h,
                     DXGI_FORMAT_R8G8B8A8_UNORM_SRGB,
                     D3D12_RESOURCE_FLAG_NONE,
                     D3D12_RESOURCE_STATE_COPY_DEST,
                     None,
-                );
-                let srv = self.descriptors.alloc_persistent_srv();
+                )?;
+                let srv = self.descriptors.alloc_persistent_srv(completed_fence)?;
                 self.descriptors.write_tex2d_srv(
                     &self.ctx.device,
                     srv,
@@ -813,11 +1071,11 @@ impl D3d12Renderer {
                     &self.ctx.device,
                     &self.tracker,
                     &mut frame_slot.retired,
-                    img.width,
-                    img.height,
+                    w,
+                    h,
                     DXGI_FORMAT_R8G8B8A8_UNORM_SRGB,
                     &img.pixels[..need],
-                );
+                )?;
                 copy_upload_to_texture(&cmd, &tex.resource, 0, 0, &src, fp);
                 transition_resource(
                     &cmd,
@@ -825,10 +1083,72 @@ impl D3d12Renderer {
                     D3D12_RESOURCE_STATE_COPY_DEST,
                     D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE,
                 );
-                self.image_cache.insert(key, (tex, srv));
+                self.image_cache.insert(
+                    key,
+                    ImageGpuEntry {
+                        tex,
+                        srv_slot: srv,
+                        last_used_frame: frame_seq,
+                    },
+                );
             }
             self.image_keys.push(Some(key));
         }
+        if self.image_cache.len() > IMAGE_CACHE_MAX_ENTRIES {
+            let excess = self.image_cache.len() - IMAGE_CACHE_MAX_ENTRIES;
+            let mut candidates: Vec<(u64, (ResourceId, u32, u32))> = self
+                .image_cache
+                .iter()
+                .filter(|(_, entry)| entry.last_used_frame < frame_seq)
+                .map(|(&key, entry)| (entry.last_used_frame, key))
+                .collect();
+            candidates.sort_unstable_by_key(|&(used, key)| (used, key.0.0, key.1, key.2));
+            for (_, key) in candidates.into_iter().take(excess) {
+                let entry = self.image_cache.remove(&key).expect("cached image");
+                self.ring.slots[slot].retired.push(entry.tex);
+                self.descriptors
+                    .defer_free_persistent_srv(entry.srv_slot, pending_fence);
+            }
+        }
+        Ok(())
+    }
+
+    fn create_aux_tex(
+        &mut self,
+        w: u32,
+        h: u32,
+        completed_fence: u64,
+        clear_rgba: Option<[f32; 4]>,
+    ) -> Result<AuxTexture, RenderError> {
+        let tex = create_committed_texture2d(
+            &self.ctx.device,
+            &self.tracker,
+            w,
+            h,
+            DXGI_FORMAT_R8G8B8A8_UNORM_SRGB,
+            D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET,
+            D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE,
+            clear_rgba,
+        )?;
+        let rtv_slot = self.descriptors.alloc_rtv()?;
+        let srv_slot = self.descriptors.alloc_persistent_srv(completed_fence)?;
+        self.descriptors.write_rtv(
+            &self.ctx.device,
+            rtv_slot,
+            &tex.resource,
+            DXGI_FORMAT_R8G8B8A8_UNORM_SRGB,
+        );
+        self.descriptors.write_tex2d_srv(
+            &self.ctx.device,
+            srv_slot,
+            &tex.resource,
+            DXGI_FORMAT_R8G8B8A8_UNORM_SRGB,
+        );
+        Ok(AuxTexture {
+            tex,
+            rtv_slot,
+            srv_slot,
+        })
     }
 
     fn ensure_aux_targets(
@@ -838,53 +1158,35 @@ impl D3d12Renderer {
         th: u32,
         has_bd: bool,
         batches: &[RenderBatch],
-    ) {
+    ) -> Result<(), RenderError> {
+        let (tw, th) = (tw.clamp(1, MAX_SURFACE_DIM), th.clamp(1, MAX_SURFACE_DIM));
+        let pending_fence = self.ring.pending_submit_fence();
+        let completed_fence = self.ring.completed_fence();
         if has_bd {
             let cur_cap = self.backdrop.as_ref().map_or((0, 0), |t| t.cap);
-            let (cw, ch) = quantize_aux_capacity((tw, th), cur_cap);
+            let (cw, ch) = quantize_aux_capacity_clamped((tw, th), cur_cap);
             if (cw, ch) != cur_cap {
                 if let Some(old) = self.backdrop.take() {
                     for t in old.targets {
                         self.ring.slots[slot].retired.push(t.tex);
                         self.descriptors.free_rtv(t.rtv_slot);
-                        self.descriptors.free_persistent_srv(t.srv_slot);
+                        self.descriptors
+                            .defer_free_persistent_srv(t.srv_slot, pending_fence);
                     }
                 }
-                let mk = |w: u32, h: u32, d: &mut DescriptorTable| -> AuxTexture {
-                    let tex = create_committed_texture2d(
-                        &self.ctx.device,
-                        &self.tracker,
-                        w,
-                        h,
-                        DXGI_FORMAT_R8G8B8A8_UNORM_SRGB,
-                        D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET,
-                        D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE,
-                        None,
-                    );
-                    let rtv_slot = d.alloc_rtv();
-                    let srv_slot = d.alloc_persistent_srv();
-                    d.write_rtv(
-                        &self.ctx.device,
-                        rtv_slot,
-                        &tex.resource,
-                        DXGI_FORMAT_R8G8B8A8_UNORM_SRGB,
-                    );
-                    d.write_tex2d_srv(
-                        &self.ctx.device,
-                        srv_slot,
-                        &tex.resource,
-                        DXGI_FORMAT_R8G8B8A8_UNORM_SRGB,
-                    );
-                    AuxTexture {
-                        tex,
-                        rtv_slot,
-                        srv_slot,
-                    }
-                };
+                let mut targets = Vec::with_capacity(3);
+                for (w, h) in [
+                    (cw, ch),
+                    ((cw / 2).max(1), (ch / 2).max(1)),
+                    ((cw / 4).max(1), (ch / 4).max(1)),
+                ] {
+                    targets.push(self.create_aux_tex(w, h, completed_fence, None)?);
+                }
+                let mut iter = targets.into_iter();
                 let targets = [
-                    mk(cw, ch, &mut self.descriptors),
-                    mk((cw / 2).max(1), (ch / 2).max(1), &mut self.descriptors),
-                    mk((cw / 4).max(1), (ch / 4).max(1), &mut self.descriptors),
+                    iter.next().expect("bd0"),
+                    iter.next().expect("bd1"),
+                    iter.next().expect("bd2"),
                 ];
                 self.backdrop = Some(BackdropTargets {
                     cap: (cw, ch),
@@ -905,48 +1207,51 @@ impl D3d12Renderer {
         });
         if md > 0 {
             let cur_cap = (self.layers.0, self.layers.1);
-            let (cw, ch) = quantize_aux_capacity((tw, th), cur_cap);
+            let (cw, ch) = quantize_aux_capacity_clamped((tw, th), cur_cap);
             if (cw, ch) != cur_cap {
                 let (_, _, old_layers) = std::mem::replace(&mut self.layers, (cw, ch, Vec::new()));
                 for l in old_layers {
                     self.ring.slots[slot].retired.push(l.tex);
                     self.descriptors.free_rtv(l.rtv_slot);
-                    self.descriptors.free_persistent_srv(l.srv_slot);
+                    self.descriptors
+                        .defer_free_persistent_srv(l.srv_slot, pending_fence);
                 }
             }
             while self.layers.2.len() < md {
-                let tex = create_committed_texture2d(
-                    &self.ctx.device,
-                    &self.tracker,
-                    cw,
-                    ch,
-                    DXGI_FORMAT_R8G8B8A8_UNORM_SRGB,
-                    D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET,
-                    D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE,
-                    Some([0.0; 4]),
-                );
-                let rtv_slot = self.descriptors.alloc_rtv();
-                let srv_slot = self.descriptors.alloc_persistent_srv();
-                self.descriptors.write_rtv(
-                    &self.ctx.device,
-                    rtv_slot,
-                    &tex.resource,
-                    DXGI_FORMAT_R8G8B8A8_UNORM_SRGB,
-                );
-                self.descriptors.write_tex2d_srv(
-                    &self.ctx.device,
-                    srv_slot,
-                    &tex.resource,
-                    DXGI_FORMAT_R8G8B8A8_UNORM_SRGB,
-                );
-                self.layers.2.push(AuxTexture {
-                    tex,
-                    rtv_slot,
-                    srv_slot,
-                });
+                let aux = self.create_aux_tex(cw, ch, completed_fence, Some([0.0; 4]))?;
+                self.layers.2.push(aux);
                 self.aux_alloc_gen += 1;
             }
         }
+        Ok(())
+    }
+
+    fn upload_transient_slice_srv(
+        &mut self,
+        slot: usize,
+        stride: u32,
+        count: u32,
+        raw: &[u8],
+    ) -> Result<u32, RenderError> {
+        let frame_slot = &mut self.ring.slots[slot];
+        let stride_u64 = u64::from(stride.max(1));
+        let (res, off) = frame_slot.upload.write_bytes(
+            &self.ctx.device,
+            &self.tracker,
+            &mut frame_slot.retired,
+            stride_u64,
+            raw,
+        )?;
+        let srv = self.descriptors.alloc_transient_srv(slot)?;
+        self.descriptors.write_structured_srv(
+            &self.ctx.device,
+            srv,
+            &res,
+            off / stride_u64,
+            count,
+            stride,
+        );
+        Ok(srv)
     }
 
     fn render_impl(
@@ -957,7 +1262,7 @@ impl D3d12Renderer {
         motion_only: bool,
     ) -> Result<RenderStats, RenderError> {
         let t0 = Instant::now();
-        let req_damage = self.pending_damage.take();
+        let req_damage = std::mem::replace(&mut self.pending_damage, RenderDamage::Full);
         let (target_res, target_rtv, target_cap, active_vp, bb_idx, is_swapchain) =
             match self.presenter.as_mut() {
                 Some(pres) => match pres.acquire(&self.descriptors) {
@@ -973,6 +1278,18 @@ impl D3d12Renderer {
                         )
                     }
                     PresentAcquire::Skip => {
+                        let active = pres.active_dimensions();
+                        let skip_vp = (
+                            dl.viewport_px[0].clamp(1, MAX_SURFACE_DIM).min(active.0),
+                            dl.viewport_px[1].clamp(1, MAX_SURFACE_DIM).min(active.1),
+                        );
+                        let expanded_skip = expand_damage_over_backdrops(
+                            req_damage,
+                            &dl.backdrop_blurs,
+                            motion,
+                            skip_vp,
+                        );
+                        self.damage_tracker.record_frame_damage(expanded_skip);
                         return Ok(RenderStats {
                             backend_name: self.ctx.backend_label,
                             skipped: true,
@@ -981,15 +1298,21 @@ impl D3d12Renderer {
                     }
                     #[cfg(test)]
                     PresentAcquire::DeviceLost(msg) => {
+                        evict_shared_context(&self.ctx);
                         return Err(RenderError::Surface(msg.into()));
                     }
                 },
                 None => {
-                    let (w, h) = (dl.viewport_px[0].max(1), dl.viewport_px[1].max(1));
-                    let cur_cap = self.offscreen.as_ref().map_or((0, 0), |o| o.cap);
-                    if w > cur_cap.0 || h > cur_cap.1 {
-                        self.ring.drain(self.ctx.timestamp_freq);
-                        let old = self.offscreen.take().expect("headless offscreen");
+                    let (w, h) = (
+                        dl.viewport_px[0].clamp(1, MAX_SURFACE_DIM),
+                        dl.viewport_px[1].clamp(1, MAX_SURFACE_DIM),
+                    );
+                    if let Some(off) = self.offscreen.as_ref()
+                        && (w > off.cap.0 || h > off.cap.1)
+                    {
+                        self.ring
+                            .drain(&mut self.descriptors, self.ctx.timestamp_freq);
+                        let old = self.offscreen.take().expect("offscreen");
                         self.descriptors.free_rtv(old.rtv_slot);
                         self.offscreen = Some(make_offscreen(
                             &self.ctx.device,
@@ -999,7 +1322,7 @@ impl D3d12Renderer {
                             h,
                             w,
                             h,
-                        ));
+                        )?);
                         self.damage_tracker.invalidate_all();
                     } else if let Some(off) = self.offscreen.as_mut()
                         && off.active != (w, h)
@@ -1007,7 +1330,10 @@ impl D3d12Renderer {
                         off.active = (w, h);
                         self.damage_tracker.invalidate_all();
                     }
-                    let off = self.offscreen.as_ref().expect("headless offscreen");
+                    let off = self
+                        .offscreen
+                        .as_ref()
+                        .ok_or_else(|| surface_err("missing headless offscreen target"))?;
                     (
                         off.tex.resource.clone(),
                         self.descriptors.rtv_cpu(off.rtv_slot),
@@ -1024,42 +1350,43 @@ impl D3d12Renderer {
             self.plan_dl_gen = dl.generation;
             self.batch_rebuilds += 1;
         }
-        let has_layers = self
-            .plan
-            .batches
-            .iter()
-            .any(|b| matches!(b, RenderBatch::PushLayer { .. }));
-        let has_animated_shadow = self
-            .plan
-            .quads
-            .iter()
-            .any(|q| q.meta[2] != 0 && q.border_shadow[1][3] > 0.0001);
-        let effective_req_dmg = if has_layers || has_animated_shadow {
-            None
-        } else {
-            req_damage
-        };
-        self.damage_tracker.record_frame_damage(effective_req_dmg);
         let root_vp = (
-            dl.viewport_px[0].max(1).min(active_vp.0).min(target_cap.0),
-            dl.viewport_px[1].max(1).min(active_vp.1).min(target_cap.1),
+            dl.viewport_px[0]
+                .clamp(1, MAX_SURFACE_DIM)
+                .min(active_vp.0)
+                .min(target_cap.0),
+            dl.viewport_px[1]
+                .clamp(1, MAX_SURFACE_DIM)
+                .min(active_vp.1)
+                .min(target_cap.1),
         );
-        let mut scissor_rect = self.damage_tracker.render_rect_for(bb_idx, root_vp);
-        if let Some(mut r) = scissor_rect
-            && !dl.backdrop_blurs.is_empty()
-        {
-            for bd in &dl.backdrop_blurs {
-                let pad = (bd.blur_px * 2.5).ceil().max(16.0);
-                if rect_u32_overlaps_f32_padded(r, bd.rect, pad) {
-                    r = expand_u32_rect_for_f32(r, bd.rect, pad, root_vp);
+        let expanded_req =
+            expand_damage_over_backdrops(req_damage, &dl.backdrop_blurs, motion, root_vp);
+        self.damage_tracker.record_frame_damage(expanded_req);
+        let render_dmg = self.damage_tracker.render_rect_for(bb_idx, root_vp);
+        let mut scissor_rect =
+            match expand_damage_over_backdrops(render_dmg, &dl.backdrop_blurs, motion, root_vp) {
+                RenderDamage::Empty => {
+                    return Ok(RenderStats {
+                        backend_name: self.ctx.backend_label,
+                        ..Default::default()
+                    });
                 }
-            }
-            let area = r[2] as u64 * r[3] as u64;
-            let total = root_vp.0 as u64 * root_vp.1 as u64;
-            scissor_rect = (area.saturating_mul(4) < total.saturating_mul(3)).then_some(r);
+                RenderDamage::Full => None,
+                RenderDamage::Partial(rx) => Some(rx),
+            };
+        let supports_dirty = self
+            .presenter
+            .as_ref()
+            .is_none_or(|p| p.supports_dirty_rect_present());
+        if !supports_dirty {
+            scissor_rect = None;
         }
 
-        let slot = self.ring.begin_frame(self.ctx.timestamp_freq);
+        self.frame_seq += 1;
+        let slot = self
+            .ring
+            .begin_frame(&mut self.descriptors, self.ctx.timestamp_freq)?;
         self.descriptors.reset_transient_srv(slot);
         let cmd = self.ring.cmd_list.clone();
 
@@ -1073,7 +1400,7 @@ impl D3d12Renderer {
                 1,
                 fallback_rgba8_format(),
                 &[0u8; 4],
-            );
+            )?;
             copy_upload_to_texture(&cmd, &self.fallback_tex.0.resource, 0, 0, &src, fp);
             transition_resource(
                 &cmd,
@@ -1087,85 +1414,78 @@ impl D3d12Renderer {
         let upload_bytes = if motion_only {
             0
         } else {
-            self.sync_atlas(slot, atlas)
+            self.sync_atlas(slot, atlas)?
         };
 
-        let motions_srv = {
-            let frame_slot = &mut self.ring.slots[slot];
-            let data = motion.slots();
-            let (res, first, count) = frame_slot.upload.alloc_structured(
-                &self.ctx.device,
-                &self.tracker,
-                &mut frame_slot.retired,
-                data,
-            );
-            let srv = self.descriptors.alloc_transient_srv(slot);
-            self.descriptors.write_structured_srv(
-                &self.ctx.device,
-                srv,
-                &res,
-                first,
-                count,
-                size_of::<GpuMotionSlot>() as u32,
-            );
-            srv
-        };
+        let motions_srv = self.upload_transient_slice_srv(
+            slot,
+            size_of::<crate::animation::GpuMotionSlot>() as u32,
+            motion.slots().len() as u32,
+            bytemuck::cast_slice(motion.slots()),
+        )?;
 
-        let ambient_srv = dl.ambient_backdrop.map(|amb| {
-            let frame_slot = &mut self.ring.slots[slot];
-            let (res, first, count) = frame_slot.upload.alloc_structured(
-                &self.ctx.device,
-                &self.tracker,
-                &mut frame_slot.retired,
-                &[amb],
-            );
-            let srv = self.descriptors.alloc_transient_srv(slot);
-            self.descriptors.write_structured_srv(
-                &self.ctx.device,
-                srv,
-                &res,
-                first,
-                count,
+        let ambient_srv = match dl.ambient_backdrop {
+            Some(amb) => Some(self.upload_transient_slice_srv(
+                slot,
                 size_of::<crate::scene::GpuAmbientBackdrop>() as u32,
-            );
-            srv
-        });
+                1,
+                bytemuck::bytes_of(&amb),
+            )?),
+            None => None,
+        };
 
         if !(can_reuse && self.uploaded_gen == dl.generation && dl.generation != 0) {
-            let frame_slot = &mut self.ring.slots[slot];
-            self.scene_bufs.clips.upload_slice(
-                &self.ctx.device,
-                &self.tracker,
-                &self.descriptors,
-                &cmd,
-                &mut frame_slot.upload,
-                &mut frame_slot.retired,
-                &dl.clips,
-            );
-            self.scene_bufs.quads.upload_slice(
-                &self.ctx.device,
-                &self.tracker,
-                &self.descriptors,
-                &cmd,
-                &mut frame_slot.upload,
-                &mut frame_slot.retired,
-                &self.plan.quads,
-            );
-            self.scene_bufs.tex_quads.upload_slice(
-                &self.ctx.device,
-                &self.tracker,
-                &self.descriptors,
-                &cmd,
-                &mut frame_slot.upload,
-                &mut frame_slot.retired,
-                &self.plan.tex_quads,
-            );
-            self.upload_charts(slot, dl);
-            self.upload_images(slot, dl);
+            let pending_fence = self.ring.pending_submit_fence();
+            let completed_fence = self.ring.completed_fence();
+            {
+                let frame_slot = &mut self.ring.slots[slot];
+                let clip_fb = [crate::scene::GpuClipEntry::default()];
+                let clip_bytes: &[u8] = bytemuck::cast_slice(if dl.clips.is_empty() {
+                    &clip_fb[..]
+                } else {
+                    &dl.clips[..]
+                });
+                let quad_fb = [crate::scene::EffectQuad::default()];
+                let quad_bytes: &[u8] = bytemuck::cast_slice(if self.plan.quads.is_empty() {
+                    &quad_fb[..]
+                } else {
+                    &self.plan.quads[..]
+                });
+                let tq_fb = [crate::scene::TexQuad::default()];
+                let tq_bytes: &[u8] = bytemuck::cast_slice(if self.plan.tex_quads.is_empty() {
+                    &tq_fb[..]
+                } else {
+                    &self.plan.tex_quads[..]
+                });
+                for (buf, bytes) in [
+                    (&mut self.scene_bufs.clips, clip_bytes),
+                    (&mut self.scene_bufs.quads, quad_bytes),
+                    (&mut self.scene_bufs.tex_quads, tq_bytes),
+                ] {
+                    buf.upload_bytes(
+                        &self.ctx.device,
+                        &self.tracker,
+                        &mut self.descriptors,
+                        &cmd,
+                        &mut frame_slot.upload,
+                        &mut frame_slot.retired,
+                        pending_fence,
+                        completed_fence,
+                        bytes,
+                    )?;
+                }
+            }
+            self.upload_charts(slot, dl)?;
+            self.upload_images(slot, dl)?;
             self.uploaded_gen = dl.generation;
+        } else {
+            for idx in 0..self.image_keys.len() {
+                if let Some(key) = self.image_keys[idx] {
+                    self.touch_cached_image(key);
+                }
+            }
         }
 
-        let (tw, th) = (dl.viewport_px[0].max(1), dl.viewport_px[1].max(1));
         let mut max_bd_slots = 0usize;
         for b in &self.plan.batches {
             match b {
@@ -1181,8 +1501,8 @@ impl D3d12Renderer {
                 &self.tracker,
                 &mut frame_slot.retired,
                 max_bd_slots,
-            );
-            let srv = self.descriptors.alloc_transient_srv(slot);
+            )?;
+            let srv = self.descriptors.alloc_transient_srv(slot)?;
             self.descriptors.write_structured_srv(
                 &self.ctx.device,
                 srv,
@@ -1198,7 +1518,13 @@ impl D3d12Renderer {
         let mut bd_cursor = 0u32;
 
         let plan_batches: Vec<RenderBatch> = self.plan.batches.clone();
-        self.ensure_aux_targets(slot, tw, th, !dl.backdrop_blurs.is_empty(), &plan_batches);
+        self.ensure_aux_targets(
+            slot,
+            root_vp.0,
+            root_vp.1,
+            !dl.backdrop_blurs.is_empty(),
+            &plan_batches,
+        )?;
 
         if is_swapchain {
             transition_resource(
@@ -1215,7 +1541,7 @@ impl D3d12Renderer {
             cmd.IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
         }
 
-        let (vp_w, vp_h) = (tw as f32, th as f32);
+        let (vp_w, vp_h) = (root_vp.0 as f32, root_vp.1 as f32);
         let base_rc = RootConstants {
             viewport: [vp_w, vp_h],
             inv_viewport: [1.0 / vp_w, 1.0 / vp_h],
@@ -1232,7 +1558,10 @@ impl D3d12Renderer {
 
         let clear_premul = dl.clear_color.to_premul_linear();
         let root_needs_full_clear = target_cap.0 > root_vp.0 || target_cap.1 > root_vp.1;
-        let layer_vp = (tw.min(self.layers.0.max(1)), th.min(self.layers.1.max(1)));
+        let layer_vp = (
+            root_vp.0.min(self.layers.0.max(1)),
+            root_vp.1.min(self.layers.1.max(1)),
+        );
         let (mut lstack, mut cleared, mut cur) = (Vec::<(usize, f32)>::new(), false, 0usize);
         let mut bd_cache: Option<BackdropSnapshotState> = None;
 
@@ -1360,26 +1689,28 @@ impl D3d12Renderer {
                     cur += 1;
                 }
                 RenderBatch::BackdropBlur(idx) => {
-                    if lstack.is_empty() && !cleared {
+                    if !cleared {
                         bind_root(self, &cmd, &mut cleared);
                     }
                     if let Some(bd) = dl.backdrop_blurs.get(idx as usize) {
                         let target_slot = lstack.last().map(|&(i, _)| i);
-                        let (active_vp, dst_scissor) = if target_slot.is_some() {
-                            (layer_vp, None)
+                        let dst_vp = if target_slot.is_some() {
+                            layer_vp
                         } else {
-                            (root_vp, scissor_rect)
+                            root_vp
                         };
                         self.record_backdrop(
                             &cmd,
                             &target_res,
                             target_rtv,
                             target_cap,
+                            root_vp,
                             target_slot,
                             lstack.len(),
-                            active_vp,
-                            dst_scissor,
+                            dst_vp,
+                            scissor_rect,
                             bd,
+                            motion,
                             bd_srv,
                             bd_ptr,
                             &mut bd_cursor,
@@ -1461,16 +1792,38 @@ impl D3d12Renderer {
             );
         }
 
-        let _submitted_fv = self.ring.end_and_submit(&self.ctx.queue);
+        if let Err(e) = self.ring.end_and_submit(&self.ctx.queue) {
+            evict_on_removed(
+                &self.ctx,
+                unsafe { self.ctx.device.GetDeviceRemovedReason() }.is_err(),
+            );
+            return Err(e);
+        }
 
         if let Some(pres) = self.presenter.as_mut() {
             let present_dirty = if pres.supports_dirty_rect_present() {
-                self.damage_tracker
-                    .present_rect_for(effective_req_dmg, root_vp)
+                match expand_damage_over_backdrops(
+                    self.damage_tracker.present_rect_for(root_vp),
+                    &dl.backdrop_blurs,
+                    motion,
+                    root_vp,
+                ) {
+                    RenderDamage::Partial(r) => Some(r),
+                    RenderDamage::Full | RenderDamage::Empty => None,
+                }
             } else {
                 None
             };
-            let presented = pres.present(present_dirty)?;
+            let presented = match pres.present(present_dirty) {
+                Ok(p) => p,
+                Err(e) => {
+                    evict_on_removed(
+                        &self.ctx,
+                        unsafe { self.ctx.device.GetDeviceRemovedReason() }.is_err(),
+                    );
+                    return Err(e);
+                }
+            };
             if !presented {
                 return Ok(RenderStats {
                     backend_name: self.ctx.backend_label,
@@ -1480,6 +1833,7 @@ impl D3d12Renderer {
             }
         }
         self.damage_tracker.mark_rendered(bb_idx);
+        self.damage_tracker.mark_presented();
         self.fence += 1;
         let mut stats = self.plan.stats(
             self.chart_tris,
@@ -1498,34 +1852,37 @@ impl D3d12Renderer {
         root_res: &ID3D12Resource,
         root_rtv: D3D12_CPU_DESCRIPTOR_HANDLE,
         root_cap: (u32, u32),
+        root_vp: (u32, u32),
         target_slot: Option<usize>,
         target_depth: usize,
-        active_vp: (u32, u32),
+        dst_vp: (u32, u32),
         dst_scissor: Option<[u32; 4]>,
         bd: &BackdropBlurItem,
+        motion: &MotionTable,
         bd_srv: u32,
         bd_ptr: *mut BackdropUniform,
         bd_cursor: &mut u32,
         cache: &mut Option<BackdropSnapshotState>,
     ) {
+        let blur_pad = (bd.blur_px * 2.5).ceil().max(16.0);
+        if let Some(sr) = dst_scissor {
+            let world_rect = backdrop_world_rect(bd, motion);
+            if !rect_u32_overlaps_f32_padded(sr, world_rect, blur_pad) {
+                return;
+            }
+        }
         let (c0, at_w, at_h) = {
             let b = self.backdrop.as_ref().expect("backdrop target");
-            let (w, h) = if target_slot.is_some() {
-                (self.layers.0, self.layers.1)
-            } else {
-                root_cap
-            };
-            ((b.cap.0.max(1), b.cap.1.max(1)), w, h)
+            ((b.cap.0.max(1), b.cap.1.max(1)), root_cap.0, root_cap.1)
         };
         let c1 = ((c0.0 / 2).max(1), (c0.1 / 2).max(1));
         let c2 = ((c0.0 / 4).max(1), (c0.1 / 4).max(1));
         let a0 = (
-            active_vp.0.min(at_w).min(c0.0).max(1),
-            active_vp.1.min(at_h).min(c0.1).max(1),
+            root_vp.0.min(at_w).min(c0.0).max(1),
+            root_vp.1.min(at_h).min(c0.1).max(1),
         );
         let a1 = ((a0.0 / 2).max(1).min(c1.0), (a0.1 / 2).max(1).min(c1.1));
         let a2 = ((a0.0 / 4).max(1).min(c2.0), (a0.1 / 4).max(1).min(c2.1));
-        let blur_pad = (bd.blur_px * 2.5).ceil().max(16.0);
         let can_reuse_snap = bd.motion_id == 0
             && cache.as_ref().is_some_and(|st| {
                 st.target_depth == target_depth
@@ -1543,13 +1900,12 @@ impl D3d12Renderer {
                 })
             });
         if !can_reuse_snap {
-            let src_res = target_slot.map_or(root_res, |i| &self.layers.2[i].tex.resource);
             let snap_res = &self.backdrop.as_ref().expect("backdrop").targets[0]
                 .tex
                 .resource;
             transition_resource(
                 cmd,
-                src_res,
+                root_res,
                 D3D12_RESOURCE_STATE_RENDER_TARGET,
                 D3D12_RESOURCE_STATE_COPY_SOURCE,
             );
@@ -1559,7 +1915,7 @@ impl D3d12Renderer {
                 D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE,
                 D3D12_RESOURCE_STATE_COPY_DEST,
             );
-            copy_texture_subrect(cmd, snap_res, 0, 0, src_res, a0.0, a0.1);
+            copy_texture_subrect(cmd, snap_res, 0, 0, root_res, a0.0, a0.1);
             transition_resource(
                 cmd,
                 snap_res,
@@ -1568,7 +1924,7 @@ impl D3d12Renderer {
             );
             transition_resource(
                 cmd,
-                src_res,
+                root_res,
                 D3D12_RESOURCE_STATE_COPY_SOURCE,
                 D3D12_RESOURCE_STATE_RENDER_TARGET,
             );
@@ -1658,7 +2014,7 @@ impl D3d12Renderer {
             self.descriptors.rtv_cpu(self.layers.2[i].rtv_slot)
         });
         let src_srv = self.backdrop.as_ref().expect("backdrop").targets[final_idx].srv_slot;
-        bind_render_target(cmd, dst_rtv, a0, dst_scissor);
+        bind_render_target(cmd, dst_rtv, dst_vp, dst_scissor);
         unsafe {
             cmd.SetPipelineState(&self.ctx.psos[P_BD_COMP]);
             cmd.SetGraphicsRoot32BitConstant(0, bd_srv, 6);
@@ -1707,7 +2063,7 @@ impl D3d12Renderer {
                             .map_or(self.fallback_tex.1, |x| x.srv_slot),
                     ),
                     TexSource::Image(i) => self.image_keys.get(i as usize).and_then(|k| {
-                        k.and_then(|k| self.image_cache.get(&k).map(|&(_, srv)| srv))
+                        k.and_then(|k| self.image_cache.get(&k).map(|entry| entry.srv_slot))
                     }),
                 };
                 if let Some(t_srv) = tex_srv {
@@ -1773,7 +2129,8 @@ impl D3d12Renderer {
 
 impl Drop for D3d12Renderer {
     fn drop(&mut self) {
-        self.ring.drain(self.ctx.timestamp_freq);
+        self.ring
+            .drain(&mut self.descriptors, self.ctx.timestamp_freq);
     }
 }
 
@@ -1804,8 +2161,8 @@ impl RendererBackend for D3d12Renderer {
         self.render_impl(dl, motion, atlas, true)
     }
 
-    fn set_frame_damage(&mut self, damage_px: Option<[u32; 4]>) {
-        self.pending_damage = damage_px;
+    fn set_frame_damage(&mut self, damage: RenderDamage) {
+        self.pending_damage = damage;
     }
 
     fn set_in_modal_loop(&mut self, in_modal: bool) {
@@ -1814,12 +2171,16 @@ impl RendererBackend for D3d12Renderer {
         }
     }
 
-    fn resize_surface(&mut self, width: u32, height: u32) {
-        self.resize(width, height);
+    fn resize_surface(&mut self, width: u32, height: u32) -> Result<(), RenderError> {
+        self.resize(width, height)
     }
 
-    fn trim_idle_resources(&mut self) {
-        Self::trim_idle_resources(self);
+    fn trim_idle_resources(&mut self) -> Result<(), RenderError> {
+        Self::trim_idle_resources(self)
+    }
+
+    fn last_gpu_time_us(&self) -> f64 {
+        self.ring.last_gpu_time_us()
     }
 
     fn readback(&mut self) -> Result<RgbaImage, RenderError> {
@@ -1829,7 +2190,10 @@ impl RendererBackend for D3d12Renderer {
             ));
         }
         let (res, aw, ah) = {
-            let off = self.offscreen.as_ref().expect("headless offscreen");
+            let off = self
+                .offscreen
+                .as_ref()
+                .ok_or_else(|| RenderError::Readback("missing headless offscreen target".into()))?;
             (off.tex.resource.clone(), off.active.0, off.active.1)
         };
         self.readback_texture_region(&res, aw, ah)
@@ -1892,8 +2256,11 @@ fn make_offscreen(
     cap_h: u32,
     active_w: u32,
     active_h: u32,
-) -> OffscreenTarget {
-    let (cw, ch) = (cap_w.max(1), cap_h.max(1));
+) -> Result<OffscreenTarget, RenderError> {
+    let (cw, ch) = (
+        cap_w.clamp(1, MAX_SURFACE_DIM),
+        cap_h.clamp(1, MAX_SURFACE_DIM),
+    );
     let tex = create_committed_texture2d(
         device,
         tracker,
@@ -1903,18 +2270,18 @@ fn make_offscreen(
         D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET,
         D3D12_RESOURCE_STATE_RENDER_TARGET,
         None,
-    );
-    let rtv_slot = descriptors.alloc_rtv();
+    )?;
+    let rtv_slot = descriptors.alloc_rtv()?;
     descriptors.write_rtv(
         device,
         rtv_slot,
         &tex.resource,
         DXGI_FORMAT_R8G8B8A8_UNORM_SRGB,
     );
-    OffscreenTarget {
+    Ok(OffscreenTarget {
         tex,
         rtv_slot,
         cap: (cw, ch),
-        active: (active_w.max(1).min(cw), active_h.max(1).min(ch)),
-    }
+        active: (active_w.clamp(1, cw), active_h.clamp(1, ch)),
+    })
 }

@@ -16,8 +16,8 @@ use proptest::prelude::*;
 use windows::{
     Win32::{
         Foundation::{
-            E_FAIL, HWND, LPARAM, LRESULT, POINT, RECT, WAIT_FAILED, WAIT_OBJECT_0, WAIT_TIMEOUT,
-            WPARAM,
+            E_FAIL, HWND, LPARAM, LRESULT, POINT, RECT, RPC_E_CHANGED_MODE, S_FALSE, S_OK,
+            WAIT_FAILED, WAIT_OBJECT_0, WAIT_TIMEOUT, WPARAM,
         },
         Graphics::Gdi::ClientToScreen,
         System::LibraryLoader::GetModuleHandleW,
@@ -64,33 +64,38 @@ use crate::{
                 open_clipboard_with_retry, write_locked_utf16,
             },
             cursor::{
-                Win32CursorBank, cursor_pixel_size, rasterize_custom_cursors,
-                rasterize_row_resize_cursor,
+                Win32CursorBank, cursor_pixel_size, linear_premul_rgba_to_srgb_premul_bgra,
+                rasterize_custom_cursors, rasterize_row_resize_cursor,
             },
             dcomp::Win32DCompPresenter,
             event_loop::{
-                CompositorWaitResult, Win32EventLoop, clamp_timer_due_100ns,
+                CompositorWaitResult, EventHandleSlot, Win32EventLoop, clamp_timer_due_100ns,
                 classify_compositor_wait, compute_jit_sample_hold_ms, create_event,
                 create_high_res_timer, signal_wake_handle,
             },
             ime::{
-                build_ime_clauses, cancel_ime, char_index_to_byte, compose_ime_events,
-                compute_ime_spot, decode_utf16_le_bytes, handle_ime_composition,
-                query_imm_comp_string, read_comp_bytes, set_ime_spot_client, sync_ime_snapshot,
+                build_ime_clauses, cancel_ime, compose_ime_events, compute_ime_spot,
+                decode_utf16_le_bytes, handle_ime_composition, query_imm_comp_string,
+                read_comp_bytes, set_ime_spot_client, sync_ime_snapshot, utf16_unit_to_byte,
                 with_imc,
             },
             window::{
-                WIN32_GUI_TEST_LOCK as HOOK_LOCK, Win32Host, Win32SharedBridge, Win32Window,
-                client_logical_size, decode_utf16_unit, display_refresh_rate_hz, dpi_scale,
-                map_vk_to_keycode, modifiers_from_key_state, pointer_btn, read_hkcu_dword_is_dark,
-                real_show_window, real_system_wheel_scroll_settings, replace_dark_mode_reader,
-                replace_show_window, replace_wheel_settings_reader, run_desktop_with, to_wide,
-                win32_raw_window_handle,
+                ComStaGuard, KYTRIX_CANVAS_LIGHT_BG_COLORREF, WIN32_GUI_TEST_LOCK as HOOK_LOCK,
+                Win32Host, Win32SharedBridge, Win32Window, client_logical_size, decode_utf16_unit,
+                display_refresh_rate_hz, dpi_scale, map_vk_to_keycode, modifiers_from_key_state,
+                pointer_btn, read_hkcu_dword_is_dark, real_show_window,
+                real_system_wheel_scroll_settings, replace_dark_mode_reader, replace_show_window,
+                replace_wheel_settings_reader, resolve_monitor_refresh_rate, run_desktop_with,
+                to_wide, window_proc,
             },
         },
     },
     reactive::ReactiveRuntime,
-    render::{capacity::BackendMode, d3d12::renderer::D3d12Renderer, types::RendererBackend},
+    render::{
+        capacity::BackendMode,
+        d3d12::renderer::D3d12Renderer,
+        types::{RenderDamage, RendererBackend},
+    },
     runtime::{
         desktop::DesktopApp,
         types::{
@@ -267,13 +272,16 @@ impl ClipboardApi for MockClipboardApi {
 #[test]
 fn ime_clauses_and_char_index_mapping_handle_cjk_and_emoji() {
     let text = "三沙😀ab";
-    assert_eq!(char_index_to_byte(text, 0), 0);
-    assert_eq!(char_index_to_byte(text, 1), 3);
-    assert_eq!(char_index_to_byte(text, 2), 6);
-    assert_eq!(char_index_to_byte(text, 3), 10);
-    assert_eq!(char_index_to_byte(text, 99), text.len());
+    assert_eq!(utf16_unit_to_byte(text, 0), 0);
+    assert_eq!(utf16_unit_to_byte(text, 1), 3);
+    assert_eq!(utf16_unit_to_byte(text, 2), 6);
+    assert_eq!(utf16_unit_to_byte(text, 3), 10);
+    assert_eq!(utf16_unit_to_byte(text, 4), 10);
+    assert_eq!(utf16_unit_to_byte(text, 5), 11);
+    assert_eq!(utf16_unit_to_byte(text, 6), 12);
+    assert_eq!(utf16_unit_to_byte(text, 99), text.len());
 
-    let clauses = build_ime_clauses(text, &[1, 1, 2, 0, 0]);
+    let clauses = build_ime_clauses(text, &[1, 1, 2, 2, 0, 0]);
     assert_eq!(
         clauses.as_slice(),
         &[
@@ -292,6 +300,20 @@ fn ime_clauses_and_char_index_mapping_handle_cjk_and_emoji() {
         ]
     );
     assert!(build_ime_clauses("", &[1, 2]).is_empty());
+
+    let mut evs = Vec::new();
+    compose_ime_events(
+        GCS_COMPSTR.0,
+        None,
+        Some(String::from(text)),
+        4,
+        &[1, 1, 2, 2, 0, 0],
+        &mut evs,
+    );
+    assert!(matches!(
+        evs.as_slice(),
+        [ImeEvent::Preedit(p)] if p.text == text && p.cursor == Some(10..10) && p.clauses.len() == 3
+    ));
 }
 
 #[cfg(target_os = "windows")]
@@ -839,6 +861,7 @@ fn clipboard_real_and_mock_api_all_branches() {
     };
     assert!(clipboard_set_text(&set_fail_api, HWND::default(), "x").is_err());
 
+    assert!(alloc_and_write_unicode_text(0, &[], &mut |_| Ok(())).is_err());
     assert!(alloc_and_write_unicode_text(usize::MAX, &[], &mut |_| Ok(())).is_err());
 
     let real_api = RealWin32ClipboardApi;
@@ -1032,7 +1055,6 @@ fn window_helpers_and_wndproc_complete() {
     let _show_guard = ShowWindowGuard(replace_show_window(record_show));
     let _dark_guard = DarkModeGuard(replace_dark_mode_reader(|| true));
 
-    assert!(win32_raw_window_handle(HWND::default(), 0).is_err());
     let fallback = LogicalSize::new(px(123.0), px(45.0));
     assert_eq!(client_logical_size(HWND::default(), fallback), fallback);
     assert_eq!(dpi_scale(HWND::default()), ScaleFactor::ONE);
@@ -1228,8 +1250,6 @@ fn window_helpers_and_wndproc_complete() {
     };
 
     assert!(win.refresh_rate_hz() >= 24.0);
-    let _ = win.raw_display_handle();
-    assert!(win.raw_window_handle().is_ok());
     win.set_title("Updated Title");
     win.set_dark_mode(false);
     win.minimize();
@@ -1759,7 +1779,7 @@ proptest! {
             cursor = cl.range.end;
         }
         prop_assert_eq!(cursor, text.len());
-        let b = char_index_to_byte(&text, char_off);
+        let b = utf16_unit_to_byte(&text, char_off);
         prop_assert!(b <= text.len() && text.is_char_boundary(b));
     }
 }
@@ -2493,15 +2513,15 @@ fn win32_host_coalesces_resize_storm_and_renders_across_threads_with_real_d3d12(
         fn backend_name(&self) -> &'static str {
             self.inner.backend_name()
         }
-        fn set_frame_damage(&mut self, damage_px: Option<[u32; 4]>) {
-            self.inner.set_frame_damage(damage_px);
+        fn set_frame_damage(&mut self, damage: RenderDamage) {
+            self.inner.set_frame_damage(damage);
         }
         fn set_in_modal_loop(&mut self, in_modal: bool) {
             self.inner.set_in_modal_loop(in_modal);
         }
-        fn resize_surface(&mut self, width: u32, height: u32) {
+        fn resize_surface(&mut self, width: u32, height: u32) -> Result<(), RenderError> {
             self.resizes.push((width, height));
-            self.inner.resize_surface(width, height);
+            self.inner.resize_surface(width, height)
         }
         fn render_frame(
             &mut self,
@@ -2613,7 +2633,6 @@ fn win32_host_coalesces_resize_storm_and_renders_across_threads_with_real_d3d12(
         host.size(),
         host.scale_factor(),
         BackendMode::Auto,
-        false,
     )
     .expect("create D3d12Renderer");
     let mut renderer = ResizeCountingD3d12 {
@@ -2760,8 +2779,8 @@ fn win32_bridge_wait_free_chrome_pointer_move_coalescing_and_clock_fallback() {
     let bridge = Win32SharedBridge::new(
         LogicalSize::new(px(100.0), px(100.0)),
         ScaleFactor::ONE,
-        0,
-        0,
+        Arc::new(EventHandleSlot::empty()),
+        Arc::new(EventHandleSlot::empty()),
     );
     bridge.push_input(InputKind::PointerMove {
         position: LogicalPoint::new(px(1.0), px(2.0)),
@@ -2928,7 +2947,6 @@ fn win32_dcomp_dx12_pooled_surface_modal_live_resize_zero_reconfigure_and_vblank
         host.size(),
         host.scale_factor(),
         BackendMode::Auto,
-        false,
     )
     .expect("create D3D12 DComp renderer");
 
@@ -3102,18 +3120,18 @@ fn win32_modal_resize_wm_size_never_stalls_hwnd_thread() {
         fn completed_fence(&self) -> u64 {
             self.inner.completed_fence()
         }
-        fn set_frame_damage(&mut self, damage_px: Option<[u32; 4]>) {
-            self.inner.set_frame_damage(damage_px);
+        fn set_frame_damage(&mut self, damage: RenderDamage) {
+            self.inner.set_frame_damage(damage);
         }
         fn set_in_modal_loop(&mut self, in_modal: bool) {
             self.inner.set_in_modal_loop(in_modal);
         }
-        fn resize_surface(&mut self, width: u32, height: u32) {
+        fn resize_surface(&mut self, width: u32, height: u32) -> Result<(), RenderError> {
             self.resizes.push((width, height));
-            self.inner.resize_surface(width, height);
+            self.inner.resize_surface(width, height)
         }
-        fn trim_idle_resources(&mut self) {
-            self.inner.trim_idle_resources();
+        fn trim_idle_resources(&mut self) -> Result<(), RenderError> {
+            self.inner.trim_idle_resources()
         }
         fn render_frame(
             &mut self,
@@ -3219,7 +3237,6 @@ fn win32_modal_resize_wm_size_never_stalls_hwnd_thread() {
         host.size(),
         host.scale_factor(),
         BackendMode::Auto,
-        false,
     )
     .expect("create D3D12 DComp renderer");
     let mut renderer = CountingRenderer {
@@ -3337,17 +3354,17 @@ fn win32_dcomp_dx12_resize_storm_memory_and_backpressure_gate() {
         fn completed_fence(&self) -> u64 {
             self.inner.completed_fence()
         }
-        fn set_frame_damage(&mut self, damage_px: Option<[u32; 4]>) {
-            self.inner.set_frame_damage(damage_px);
+        fn set_frame_damage(&mut self, damage: RenderDamage) {
+            self.inner.set_frame_damage(damage);
         }
         fn set_in_modal_loop(&mut self, in_modal: bool) {
             self.inner.set_in_modal_loop(in_modal);
         }
-        fn resize_surface(&mut self, width: u32, height: u32) {
-            self.inner.resize_surface(width, height);
+        fn resize_surface(&mut self, width: u32, height: u32) -> Result<(), RenderError> {
+            self.inner.resize_surface(width, height)
         }
-        fn trim_idle_resources(&mut self) {
-            self.inner.trim_idle_resources();
+        fn trim_idle_resources(&mut self) -> Result<(), RenderError> {
+            self.inner.trim_idle_resources()
         }
         fn render_frame(
             &mut self,
@@ -3503,7 +3520,6 @@ fn win32_dcomp_dx12_resize_storm_memory_and_backpressure_gate() {
         host.size(),
         host.scale_factor(),
         BackendMode::Auto,
-        false,
     )
     .expect("create D3D12 DComp renderer");
     assert!(d3d12.backend_name().starts_with("D3D12("));
@@ -3587,7 +3603,10 @@ fn win32_dcomp_dx12_resize_storm_memory_and_backpressure_gate() {
         Duration::from_millis(30),
     );
     driver.join().expect("storm driver joined");
-    renderer.inner.trim_idle_resources();
+    renderer
+        .inner
+        .trim_idle_resources()
+        .expect("trim idle resources");
     let settled_private = process_private_bytes();
     let peak_delta = renderer.peak_private.saturating_sub(baseline_private);
     let settled_delta = settled_private.saturating_sub(baseline_private);
@@ -3700,8 +3719,8 @@ fn win32_dcomp_seams_scroll_coalescing_wake_dedup_and_jit_sampling_covered() {
     let bridge = Win32SharedBridge::new(
         LogicalSize::new(px(100.0), px(100.0)),
         ScaleFactor::ONE,
-        0,
-        0,
+        Arc::new(EventHandleSlot::empty()),
+        Arc::new(EventHandleSlot::empty()),
     );
     bridge.exit_modal_loop();
     bridge.extend_inputs(Vec::new());
@@ -3801,8 +3820,10 @@ fn win32_dcomp_seams_scroll_coalescing_wake_dedup_and_jit_sampling_covered() {
     ev_loop.hold_high_res_ms(0.0);
     ev_loop.hold_high_res_ms(1.0);
     ev_loop.wait_for_next_frame_with(true, 1.0, &mut |_| CompositorWaitResult::Unavailable);
-    let empty_slot = parking_lot::Mutex::new(None);
-    crate::platform::windows::event_loop::signal_wake_slot(&empty_slot);
+    let empty_slot = EventHandleSlot::empty();
+    empty_slot.signal();
+    empty_slot.reset();
+    empty_slot.invalidate_and_close();
 }
 
 #[cfg(target_os = "windows")]
@@ -4060,4 +4081,248 @@ fn win32_chrome_and_wndproc_remaining_branches_covered() {
         std::thread::sleep(Duration::from_millis(5));
     }
     drop(host);
+}
+
+#[cfg(target_os = "windows")]
+#[test]
+fn win32_cursor_srgb_premul_and_deferred_destroy_after_set_cursor() {
+    let _lock = HOOK_LOCK.lock();
+    let src = [0u8, 0, 0, 0, 12, 34, 56, 255, 188, 188, 188, 128];
+    let mut dst = [0u8; 12];
+    linear_premul_rgba_to_srgb_premul_bgra(&src, &mut dst);
+    assert_eq!(&dst[0..4], &[0, 0, 0, 0]);
+    assert_eq!(&dst[4..8], &[56, 34, 12, 255]);
+    assert_eq!(dst[11], 128);
+    assert!(dst[8] <= dst[11] && dst[9] <= dst[11] && dst[10] <= dst[11]);
+    assert!((dst[8] as i32 - 128).abs() <= 2);
+
+    let mut bank = Win32CursorBank::default();
+    let _ = bank.resolve(Cursor::Grab, ScaleFactor::ONE);
+    assert_eq!(bank.retired_count(), 0);
+    let _ = bank.resolve(Cursor::Grab, ScaleFactor::new(1.5));
+    assert_eq!(bank.retired_count(), 3);
+    bank.apply(Cursor::Grab, ScaleFactor::new(1.5));
+    assert_eq!(bank.retired_count(), 0);
+}
+
+#[cfg(target_os = "windows")]
+#[test]
+fn win32_event_handle_slot_synchronization_and_stale_wake_cleanup() {
+    let _lock = HOOK_LOCK.lock();
+    let ev = create_event(false).expect("create event");
+    let slot = EventHandleSlot::new(ev);
+    slot.signal();
+    slot.reset();
+    slot.invalidate_and_close();
+    slot.signal();
+    slot.reset();
+    slot.invalidate_and_close();
+
+    let bridge = Win32SharedBridge::new(
+        LogicalSize::new(px(100.0), px(100.0)),
+        ScaleFactor::ONE,
+        Arc::new(EventHandleSlot::empty()),
+        Arc::new(EventHandleSlot::empty()),
+    );
+    bridge.update_refresh_rate(144.0);
+    assert_eq!(bridge.refresh_rate_hz(), 144.0);
+    bridge.update_refresh_rate(10.0);
+    assert_eq!(bridge.refresh_rate_hz(), 60.0);
+    bridge.update_refresh_rate(f64::NAN);
+    assert_eq!(bridge.refresh_rate_hz(), 60.0);
+    assert!(!bridge.has_pending_work(0));
+    bridge.push_input(InputKind::PointerLeave);
+    assert!(bridge.has_pending_work(0));
+    let _ = bridge.drain_pending_inputs();
+    assert!(bridge.has_pending_work(1));
+    assert_eq!(resolve_monitor_refresh_rate(false, &[]), 60.0);
+
+    let mut host = Win32Host::create(&test_config(true, true), false).expect("host wake test");
+    let _ = host.drain_inputs();
+    assert!(host.pump());
+
+    let stale_loop = Win32EventLoop::new(Dispatcher::new()).expect("stale loop");
+    signal_wake_handle(stale_loop.wake_event_raw());
+    stale_loop.reset_wake();
+    let t_reset = Instant::now();
+    stale_loop.wait_for_events(Some(25.0));
+    assert!(t_reset.elapsed() >= Duration::from_millis(12));
+    drop(stale_loop);
+
+    let disp = host.dispatcher();
+    let t_idle = Instant::now();
+    host.wait_for_next_frame(false, 25.0);
+    assert!(t_idle.elapsed() >= Duration::from_millis(12));
+
+    disp.post(|| {});
+    let t_pending = Instant::now();
+    host.wait_for_next_frame(false, 200.0);
+    assert!(t_pending.elapsed() < Duration::from_millis(50));
+    assert!(host.pump());
+}
+
+#[cfg(target_os = "windows")]
+#[test]
+fn win32_com_sta_guard_and_light_dark_erasebkgnd() {
+    use windows::Win32::Graphics::Gdi::{
+        CreateCompatibleBitmap, CreateCompatibleDC, DeleteDC, DeleteObject, GetPixel, SelectObject,
+    };
+
+    let _lock = HOOK_LOCK.lock();
+    std::thread::spawn(|| {
+        let g1 = ComStaGuard::enter();
+        assert!(g1.will_uninit());
+        let g2 = ComStaGuard::enter();
+        assert!(g2.will_uninit());
+        let g3 = ComStaGuard::from_hresult(RPC_E_CHANGED_MODE);
+        assert!(!g3.will_uninit());
+        let g_ok = ComStaGuard::from_hresult(S_OK);
+        assert!(g_ok.will_uninit());
+        std::mem::forget(g_ok);
+        let g_false = ComStaGuard::from_hresult(S_FALSE);
+        assert!(g_false.will_uninit());
+        std::mem::forget(g_false);
+    })
+    .join()
+    .expect("com sta thread");
+
+    let mut light_cfg = test_config(true, true);
+    light_cfg.dark_mode = false;
+    let mut win = Win32Window::create_hidden(&light_cfg, Dispatcher::new()).expect("light window");
+    let hwnd = win.hwnd();
+    let send = |msg: u32, wp: WPARAM, lp: LPARAM| -> LRESULT {
+        unsafe { SendMessageW(hwnd, msg, Some(wp), Some(lp)) }
+    };
+
+    unsafe {
+        let screen_dc = windows::Win32::Graphics::Gdi::GetDC(Some(hwnd));
+        let mem_dc = CreateCompatibleDC(Some(screen_dc));
+        let bmp = CreateCompatibleBitmap(screen_dc, 16, 16);
+        let old = SelectObject(mem_dc, bmp.into());
+        assert_eq!(
+            send(WM_ERASEBKGND, WPARAM(mem_dc.0 as usize), LPARAM(0)),
+            LRESULT(1)
+        );
+        assert_eq!(GetPixel(mem_dc, 4, 4).0, KYTRIX_CANVAS_LIGHT_BG_COLORREF);
+        win.set_dark_mode(true);
+        assert_eq!(
+            send(WM_ERASEBKGND, WPARAM(mem_dc.0 as usize), LPARAM(0)),
+            LRESULT(1)
+        );
+        assert_eq!(
+            GetPixel(mem_dc, 4, 4).0,
+            crate::platform::windows::window::KYTRIX_CANVAS_BG_COLORREF
+        );
+        SelectObject(mem_dc, old);
+        let _ = DeleteObject(bmp.into());
+        let _ = DeleteDC(mem_dc);
+        let _ = windows::Win32::Graphics::Gdi::ReleaseDC(Some(hwnd), screen_dc);
+    }
+}
+
+#[cfg(target_os = "windows")]
+#[test]
+fn win32_null_lparam_displaychange_restore_htmax_and_syskey() {
+    let _lock = HOOK_LOCK.lock();
+    RECORDED_SHOWS.lock().clear();
+    let _show_guard = ShowWindowGuard(replace_show_window(record_show));
+
+    let mut win =
+        Win32Window::create_hidden(&test_config(true, true), Dispatcher::new()).expect("window");
+    let hwnd = win.hwnd();
+    let send = |msg: u32, wp: WPARAM, lp: LPARAM| -> LRESULT {
+        unsafe { SendMessageW(hwnd, msg, Some(wp), Some(lp)) }
+    };
+
+    assert_eq!(
+        unsafe { window_proc(hwnd, WM_NCCREATE, WPARAM(0), LPARAM(0)) },
+        LRESULT(0)
+    );
+    assert_eq!(
+        unsafe { window_proc(hwnd, WM_GETMINMAXINFO, WPARAM(0), LPARAM(0)) },
+        LRESULT(0)
+    );
+    assert_eq!(
+        unsafe { window_proc(hwnd, WM_DPICHANGED, WPARAM((120 << 16) | 120), LPARAM(0)) },
+        LRESULT(0)
+    );
+    let _ = send(WM_DISPLAYCHANGE, WPARAM(0), LPARAM(0));
+
+    real_show_window(hwnd, SW_MINIMIZE);
+    assert!(win.is_minimized());
+    real_show_window(hwnd, SW_RESTORE);
+    assert!(!win.is_minimized());
+
+    let _ = win.drain_inputs();
+    let _ = send(
+        WM_NCLBUTTONDOWN,
+        WPARAM(HTMAXBUTTON as usize),
+        pack_pt(300, 12),
+    );
+    let _ = send(
+        WM_NCLBUTTONUP,
+        WPARAM(HTMAXBUTTON as usize),
+        pack_pt(300, 12),
+    );
+    let nc_evs = win.drain_inputs();
+    assert!(nc_evs.iter().any(|e| matches!(
+        e,
+        InputKind::PointerDown {
+            button: PointerButton::Primary,
+            ..
+        }
+    )));
+    assert!(nc_evs.iter().any(|e| matches!(
+        e,
+        InputKind::PointerUp {
+            button: PointerButton::Primary,
+            ..
+        }
+    )));
+
+    let _ = send(WM_MOUSEMOVE, WPARAM(0), pack_pt(12, 12));
+    let _ = send(WM_SYSKEYDOWN, WPARAM(VK_F4.0 as usize), LPARAM(1 << 29));
+    let _ = send(WM_SYSKEYUP, WPARAM(VK_F4.0 as usize), LPARAM(1 << 29));
+    let mut msg = MSG::default();
+    unsafe {
+        while PeekMessageW(&mut msg, Some(hwnd), 0, 0, PM_REMOVE).as_bool() {
+            let _ = TranslateMessage(&msg);
+            let _ = DispatchMessageW(&msg);
+        }
+    }
+    assert!(win.close_requested());
+    let close_evs = win.drain_inputs();
+    assert!(
+        close_evs
+            .iter()
+            .any(|e| matches!(e, InputKind::PointerMove { .. }))
+    );
+    assert!(
+        close_evs
+            .iter()
+            .any(|e| matches!(e, InputKind::CloseRequested))
+    );
+}
+
+#[cfg(target_os = "windows")]
+#[test]
+fn win32_ui_cmd_stops_cleanly_after_destroy() {
+    let _lock = HOOK_LOCK.lock();
+    fn destroy_on_show(hwnd: HWND, _cmd: SHOW_WINDOW_CMD) {
+        unsafe {
+            let _ = DestroyWindow(hwnd);
+        }
+    }
+    let _show_guard = ShowWindowGuard(replace_show_window(destroy_on_show));
+    let mut cmd_host =
+        Win32Host::create(&test_config(true, true), false).expect("host cmd destroy test");
+    let cmd_hwnd = cmd_host.hwnd();
+    cmd_host.minimize();
+    cmd_host.set_title("After Destroy");
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while cmd_host.pump() && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert!(!unsafe { IsWindow(Some(cmd_hwnd)).as_bool() });
+    drop(cmd_host);
 }

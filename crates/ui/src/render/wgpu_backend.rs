@@ -178,11 +178,6 @@ impl WgpuRenderer {
     }
 
     #[cfg(test)]
-    pub(crate) fn surface_capacity_dimensions(&self) -> Option<(u32, u32)> {
-        self.surface.as_ref().map(|s| s.capacity_dimensions())
-    }
-
-    #[cfg(test)]
     pub(crate) fn aux_alloc_generation(&self) -> u64 {
         self.pipelines.aux_alloc_generation()
     }
@@ -266,15 +261,12 @@ impl WgpuRenderer {
         }
     }
 
-    pub fn trim_idle_resources(&mut self) {
+    pub fn trim_idle_resources(&mut self) -> Result<(), RenderError> {
         self.drain_in_flight();
         let active = self.surface.as_ref().map_or_else(
             || self.offscreen.as_ref().map_or((1, 1), |o| (o.2, o.3)),
             |s| s.dimensions(),
         );
-        if let Some(surf) = self.surface.as_mut() {
-            let _ = surf.trim_capacity(&self.device);
-        }
         let _ = self.pipelines.trim_idle_targets(active);
         if self.surface.is_some()
             && let Some(off) = self.offscreen.as_ref()
@@ -286,6 +278,7 @@ impl WgpuRenderer {
             }
         }
         let _ = self.device.poll(PollType::Poll);
+        Ok(())
     }
 
     fn render_impl(
@@ -297,12 +290,11 @@ impl WgpuRenderer {
     ) -> Result<RenderStats, RenderError> {
         let t0 = Instant::now();
         while self.in_flight.len() >= MAX_IN_FLIGHT_FRAMES {
-            if let Some(oldest) = self.in_flight.pop_front() {
-                let _ = self.device.poll(PollType::Wait {
-                    submission_index: Some(oldest),
-                    timeout: Some(IN_FLIGHT_WAIT_TIMEOUT),
-                });
-            }
+            let oldest = self.in_flight.pop_front().expect("in-flight submission");
+            let _ = self.device.poll(PollType::Wait {
+                submission_index: Some(oldest),
+                timeout: Some(IN_FLIGHT_WAIT_TIMEOUT),
+            });
         }
         let _ = self.device.poll(PollType::Poll);
         let (surf_frame, use_inter, (sw, sh)) = match self.surface.as_mut() {
@@ -448,11 +440,12 @@ impl RendererBackend for WgpuRenderer {
     ) -> Result<RenderStats, RenderError> {
         self.render_impl(dl, m, a, true)
     }
-    fn resize_surface(&mut self, width: u32, height: u32) {
+    fn resize_surface(&mut self, width: u32, height: u32) -> Result<(), RenderError> {
         self.resize(width, height);
+        Ok(())
     }
-    fn trim_idle_resources(&mut self) {
-        Self::trim_idle_resources(self);
+    fn trim_idle_resources(&mut self) -> Result<(), RenderError> {
+        Self::trim_idle_resources(self)
     }
     fn readback(&mut self) -> Result<RgbaImage, RenderError> {
         if self.surface.is_some() {
@@ -598,22 +591,11 @@ pub(crate) fn backend_label(backend: Backend) -> &'static str {
     }
 }
 
-#[cfg(test)]
 pub(crate) fn choose_surface_config(
     caps: &SurfaceCapabilities,
     w: u32,
     h: u32,
     low_lat: bool,
-) -> Result<SurfaceConfiguration, RenderError> {
-    choose_surface_config_with(caps, w, h, low_lat, false)
-}
-
-pub(crate) fn choose_surface_config_with(
-    caps: &SurfaceCapabilities,
-    w: u32,
-    h: u32,
-    low_lat: bool,
-    prefer_opaque: bool,
 ) -> Result<SurfaceConfiguration, RenderError> {
     let format = caps
         .format_capabilities
@@ -635,16 +617,11 @@ pub(crate) fn choose_surface_config_with(
         .find_map(|(ok, m)| (ok && caps.present_modes.contains(&m)).then_some(m))
         .or_else(|| caps.present_modes.first().copied())
         .unwrap_or(PresentMode::Fifo);
-    let target_alpha = if prefer_opaque {
-        CompositeAlphaMode::Opaque
-    } else {
-        CompositeAlphaMode::PreMultiplied
-    };
     let alpha_mode = caps
         .alpha_modes
         .iter()
         .copied()
-        .find(|&m| m == target_alpha)
+        .find(|&m| m == CompositeAlphaMode::PreMultiplied)
         .or_else(|| caps.alpha_modes.first().copied())
         .unwrap_or(CompositeAlphaMode::Auto);
     Ok(SurfaceConfiguration {
@@ -680,19 +657,8 @@ fn build_surface_config(
     h: u32,
     low_lat: bool,
 ) -> Result<SurfaceConfiguration, RenderError> {
-    build_surface_config_with(surface, adapter, w, h, low_lat, false)
-}
-
-fn build_surface_config_with(
-    surface: &Surface<'_>,
-    adapter: &Adapter,
-    w: u32,
-    h: u32,
-    low_lat: bool,
-    prefer_opaque: bool,
-) -> Result<SurfaceConfiguration, RenderError> {
     let caps = surface.get_capabilities(adapter);
-    choose_surface_config_with(&caps, w, h, low_lat, prefer_opaque)
+    choose_surface_config(&caps, w, h, low_lat)
 }
 
 fn select_adapter(

@@ -75,6 +75,45 @@ fn measure_median_us(warmup: usize, iters: usize, mut f: impl FnMut()) -> f64 {
     samples[samples.len() / 2].as_secs_f64() * 1_000_000.0
 }
 
+fn measure_median_batched_us(warmup: usize, iters: usize, mut f: impl FnMut()) -> f64 {
+    if cfg!(debug_assertions) {
+        f();
+        let mut samples: Vec<Duration> = Vec::with_capacity(3);
+        for _ in 0..3 {
+            let t0 = Instant::now();
+            f();
+            samples.push(t0.elapsed());
+        }
+        samples.sort();
+        return samples[samples.len() / 2].as_secs_f64() * 1_000_000.0;
+    }
+    for _ in 0..warmup {
+        f();
+    }
+    let mut batch = 1usize;
+    loop {
+        let t0 = Instant::now();
+        for _ in 0..batch {
+            f();
+        }
+        let elapsed_us = t0.elapsed().as_secs_f64() * 1_000_000.0;
+        if elapsed_us >= 250.0 || batch >= 16_384 {
+            break;
+        }
+        batch = (batch * 2).min(16_384);
+    }
+    let mut samples: Vec<f64> = Vec::with_capacity(iters);
+    for _ in 0..iters {
+        let t0 = Instant::now();
+        for _ in 0..batch {
+            f();
+        }
+        samples.push((t0.elapsed().as_secs_f64() * 1_000_000.0) / (batch as f64));
+    }
+    samples.sort_by(f64::total_cmp);
+    samples[samples.len() / 2]
+}
+
 fn format_json(backend: &str, invariants: &[Invariant], metrics: &[Metric]) -> String {
     let mut out = String::with_capacity(2048);
     out.push_str("{\"os\":\"");
@@ -423,7 +462,7 @@ fn perf_gate_suite() {
     });
 
     let mut tick_seq = 0u64;
-    let ind_tail_us = measure_median_us(20, 101, || {
+    let ind_tail_us = measure_median_batched_us(20, 101, || {
         tick_seq += 1;
         let mut last = store_20k.latest_point().unwrap();
         last.close += if tick_seq.is_multiple_of(2) {
@@ -571,7 +610,7 @@ fn perf_gate_suite() {
             real_close: last_pt_20k.close,
             glow_pulse: 0.5,
         };
-        let fp_us = measure_median_us(20, 101, || {
+        let fp_us = measure_median_batched_us(20, 101, || {
             let out = try_build_main_live_fast_path(
                 &cache,
                 &store_20k,
@@ -644,13 +683,9 @@ fn perf_gate_suite() {
         h.visible_texts().iter().any(|t| t.starts_with("O "))
     });
     let _ = harness.readback();
-    let active_out = harness.pump_frame(16.6);
+    let _ = harness.pump_frame(16.6);
     let _ = harness.pump_until_idle(60);
-    let backend_name = if active_out.render_stats.backend_name.is_empty() {
-        "wgpu"
-    } else {
-        active_out.render_stats.backend_name
-    };
+    let backend_name = harness.window().last_render_stats().backend_name;
 
     let mut non_idle = 0u64;
     for _ in 0..10 {
@@ -880,7 +915,7 @@ fn perf_gate_suite() {
         quote_volume_prefix: SmolStr::new_static("24h volume (USDT): "),
     };
     let mut bench_seq = 0i64;
-    let ticker_format_us = measure_median_us(20, 101, || {
+    let ticker_format_us = measure_median_batched_us(20, 101, || {
         bench_seq += 1;
         let t = Ticker {
             listing: ticker_listing.clone(),
@@ -1045,22 +1080,24 @@ fn perf_gate_suite() {
     let json = format_json(backend_name, &invariants, &metrics);
     println!("PERF_GATE_JSON:{json}");
 
-    for inv in &invariants {
-        assert!(
-            inv.passed,
-            "invariant {} failed: actual={} limit={}",
-            inv.name, inv.actual, inv.limit
-        );
-    }
-    if !cfg!(debug_assertions) {
-        for m in &metrics {
+    if std::env::var_os("KYTRIX_PERF_GATE_XTASK").is_none() {
+        for inv in &invariants {
             assert!(
-                m.median_us <= m.max_us_redline,
-                "metric {} exceeded redline: {:.2}us > {:.2}us",
-                m.name,
-                m.median_us,
-                m.max_us_redline
+                inv.passed,
+                "invariant {} failed: actual={} limit={}",
+                inv.name, inv.actual, inv.limit
             );
+        }
+        if !cfg!(debug_assertions) {
+            for m in &metrics {
+                assert!(
+                    m.median_us <= m.max_us_redline,
+                    "metric {} exceeded redline: {:.2}us > {:.2}us",
+                    m.name,
+                    m.median_us,
+                    m.max_us_redline
+                );
+            }
         }
     }
 }

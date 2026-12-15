@@ -10,6 +10,8 @@ pub mod wgpu_backend;
 pub mod wgpu_pass;
 
 #[cfg(all(test, target_os = "windows"))]
+mod capacity_tests;
+#[cfg(all(test, target_os = "windows"))]
 mod d3d12_tests;
 #[cfg(all(test, not(target_os = "windows")))]
 mod surface_tests;

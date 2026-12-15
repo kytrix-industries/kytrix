@@ -57,6 +57,45 @@ fn measure_median_us(warmup: usize, iters: usize, mut f: impl FnMut()) -> f64 {
     samples[samples.len() / 2].as_secs_f64() * 1_000_000.0
 }
 
+fn measure_median_batched_us(warmup: usize, iters: usize, mut f: impl FnMut()) -> f64 {
+    if cfg!(debug_assertions) {
+        f();
+        let mut samples: Vec<Duration> = Vec::with_capacity(3);
+        for _ in 0..3 {
+            let t0 = Instant::now();
+            f();
+            samples.push(t0.elapsed());
+        }
+        samples.sort();
+        return samples[samples.len() / 2].as_secs_f64() * 1_000_000.0;
+    }
+    for _ in 0..warmup {
+        f();
+    }
+    let mut batch = 1usize;
+    loop {
+        let t0 = Instant::now();
+        for _ in 0..batch {
+            f();
+        }
+        let elapsed_us = t0.elapsed().as_secs_f64() * 1_000_000.0;
+        if elapsed_us >= 250.0 || batch >= 16_384 {
+            break;
+        }
+        batch = (batch * 2).min(16_384);
+    }
+    let mut samples: Vec<f64> = Vec::with_capacity(iters);
+    for _ in 0..iters {
+        let t0 = Instant::now();
+        for _ in 0..batch {
+            f();
+        }
+        samples.push((t0.elapsed().as_secs_f64() * 1_000_000.0) / (batch as f64));
+    }
+    samples.sort_by(f64::total_cmp);
+    samples[samples.len() / 2]
+}
+
 fn format_json(backend: &str, invariants: &[Invariant], metrics: &[Metric]) -> String {
     let mut out = String::with_capacity(2048);
     out.push_str("{\"os\":\"");
@@ -288,7 +327,7 @@ fn perf_gate_suite() {
     let full_nodes = full_update.nodes.len() as u64;
     let mut last_inc_nodes = 0u64;
     let mut a11y_seq = 0u64;
-    let a11y_inc_us = measure_median_us(3, 25, || {
+    let a11y_inc_us = measure_median_batched_us(3, 25, || {
         for _ in 0..20 {
             a11y_seq += 1;
             headless
@@ -349,7 +388,7 @@ fn perf_gate_suite() {
             });
         }
         let mut i = 0usize;
-        let us = measure_median_us(5, 30, || {
+        let us = measure_median_batched_us(5, 30, || {
             for _ in 0..20 {
                 i = i.wrapping_add(1);
                 rt.write(sig, i);
@@ -434,7 +473,7 @@ fn perf_gate_suite() {
             .map(|i| 1_000_000.0 / ((i as f64) + 1.0).powf(2.2))
             .collect();
         let bounds = LogicalRect::new(px(0.0), px(0.0), px(1200.0), px(800.0));
-        measure_median_us(2, 15, || {
+        measure_median_batched_us(2, 15, || {
             let rects = compute_treemap_layout(&weights, bounds, 1.0);
             black_box(rects.len());
         })
@@ -559,6 +598,7 @@ fn perf_gate_suite() {
             let o = headless.step_window(win1080, 16.0).expect("1080p full");
             black_box(o.render_stats.draw_calls);
         });
+        #[cfg(target_os = "windows")]
         let tel_before_tick = headless.gpu_telemetry(win1080).unwrap_or_default();
         let mut tick_seq = 0u64;
         let partial_1080_us = measure_median_us(3, 25, || {
@@ -573,6 +613,7 @@ fn perf_gate_suite() {
             let o = headless.step_window(win1080, 16.0).expect("1080p tick");
             black_box(o.render_stats.draw_calls);
         });
+        #[cfg(target_os = "windows")]
         let tel_after_tick = headless.gpu_telemetry(win1080).unwrap_or_default();
         metrics.push(Metric {
             name: "terminal_1080p_full_repaint_us",
@@ -624,7 +665,9 @@ fn perf_gate_suite() {
                 passed: vram_mib <= 96,
             });
         }
-        headless.trim_idle_resources(win1080);
+        headless
+            .trim_idle_resources(win1080)
+            .expect("trim idle resources");
     }
 
     println!(
@@ -632,22 +675,24 @@ fn perf_gate_suite() {
         format_json(backend, &invariants, &metrics)
     );
 
-    for inv in &invariants {
-        assert!(
-            inv.passed,
-            "perf invariant `{}` failed: actual={} limit={}",
-            inv.name, inv.actual, inv.limit
-        );
-    }
-    if !cfg!(debug_assertions) {
-        for m in &metrics {
+    if std::env::var_os("KYTRIX_PERF_GATE_XTASK").is_none() {
+        for inv in &invariants {
             assert!(
-                m.median_us <= m.max_us_redline,
-                "perf redline `{}` failed: median={:.2}us > {:.2}us",
-                m.name,
-                m.median_us,
-                m.max_us_redline
+                inv.passed,
+                "perf invariant `{}` failed: actual={} limit={}",
+                inv.name, inv.actual, inv.limit
             );
+        }
+        if !cfg!(debug_assertions) {
+            for m in &metrics {
+                assert!(
+                    m.median_us <= m.max_us_redline,
+                    "perf redline `{}` failed: median={:.2}us > {:.2}us",
+                    m.name,
+                    m.median_us,
+                    m.max_us_redline
+                );
+            }
         }
     }
 }

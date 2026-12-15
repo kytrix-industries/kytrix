@@ -27,7 +27,7 @@ use crate::{
     math::{LogicalPoint, LogicalRect, LogicalSize, ScaleFactor, px},
     platform::types::Clipboard,
     reactive::{GenSlab, ReactiveRuntime, ScopeId},
-    render::types::RendererBackend,
+    render::types::{RenderDamage, RendererBackend},
     resources::{ImageContent, ResourceManager},
     scene::{DisplayList, GpuAmbientBackdrop, paint_scene},
     style::{
@@ -49,6 +49,13 @@ use crate::{
         NodeId, NodeKind, ScrollAxes, ScrollStore, TextNodeId, WindowId,
     },
 };
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum DamageState {
+    Empty,
+    Partial([f32; 4]),
+    Full,
+}
 
 #[derive(Clone, Debug)]
 pub struct FramePacer {
@@ -74,6 +81,19 @@ impl FramePacer {
             last_frame_s: None,
             redraw_requested: true,
         }
+    }
+    pub fn refresh_rate_hz(&self) -> f64 {
+        self.refresh_hz
+    }
+    pub fn set_refresh_rate_hz(&mut self, hz: f64) {
+        self.refresh_hz = if hz.is_finite() && hz >= 24.0 {
+            hz
+        } else {
+            60.0
+        };
+    }
+    pub fn is_active(&self) -> bool {
+        self.redraw_requested
     }
     pub fn request_redraw(&mut self) {
         self.redraw_requested = true;
@@ -630,6 +650,27 @@ impl Window {
     pub fn next_timer_deadline_s(&self) -> Option<f64> {
         self.tooltip.next_deadline_s()
     }
+    pub fn next_wake_deadline_s(&self, now_s: f64) -> Option<f64> {
+        if !now_s.is_finite() {
+            return None;
+        }
+        let mut earliest = self.pacer.next_deadline_s(now_s, self.needs_work());
+        if let Some(td) = self.tooltip.next_deadline_s() {
+            earliest = Some(earliest.map_or(td, |e| e.min(td)));
+        }
+        let has_focused_editor = self
+            .interaction
+            .focus
+            .focused()
+            .is_some_and(|f| self.editors.contains_key(&f));
+        if has_focused_editor && !self.timeline.reduce_motion() {
+            let elapsed = (now_s - self.caret_reset_s).max(0.0);
+            let step = (elapsed / 0.53) as u64;
+            let caret_dl = self.caret_reset_s + (step + 1) as f64 * 0.53;
+            earliest = Some(earliest.map_or(caret_dl, |e| e.min(caret_dl)));
+        }
+        earliest
+    }
     pub fn mark_layout_dirty(&mut self, node: NodeId) {
         self.tree.mark_dirty(
             node,
@@ -1020,6 +1061,12 @@ impl Window {
     }
     pub(crate) fn motion_mut(&mut self) -> &mut MotionTable {
         &mut self.motion
+    }
+    pub fn pacer(&self) -> &FramePacer {
+        &self.pacer
+    }
+    pub(crate) fn pacer_mut(&mut self) -> &mut FramePacer {
+        &mut self.pacer
     }
     pub(crate) fn interaction(&self) -> &InteractionEngine {
         &self.interaction
@@ -1571,6 +1618,8 @@ impl Window {
         );
         self.apply_popups();
         self.position_tooltip();
+        self.tree.dirty.full_paint = true;
+        self.mark_scene_dirty();
         true
     }
 
@@ -2165,24 +2214,26 @@ impl Window {
                     .canvas_backdrop
                     .map(|b| GpuAmbientBackdrop::from_style(b, dpr));
             }
-            let damage_rect = if bd_dirty {
-                Some([0.0, 0.0, vp[0] as f32, vp[1] as f32])
+            let damage_state = if bd_dirty || retry_motion {
+                DamageState::Full
             } else {
                 clamp_damage(refresh.damage, vp)
             };
-            let render_dmg = if bd_dirty || retry_motion || refresh.affine_changed {
-                None
+            let damage_rect = damage_rect_for(damage_state, vp);
+            let render_dmg = if bd_dirty || retry_motion {
+                RenderDamage::Full
             } else {
-                quantize_damage_px(damage_rect, vp)
+                quantize_damage_px(damage_state, vp)
             };
             renderer.set_frame_damage(render_dmg);
             let stats = renderer.render_motion_only(&self.display_list, &self.motion, atlas);
-            renderer.set_frame_damage(None);
+            renderer.set_frame_damage(RenderDamage::Full);
             let stats = stats?;
             self.last_render_stats = stats;
             if stats.skipped {
                 self.backdrop_dirty = bd_dirty;
                 self.motion_present_pending = refresh.changed || retry_motion;
+                self.tree.dirty.full_paint = true;
                 self.pacer.request_redraw();
                 return Ok(FrameOutcome {
                     frame_index: self.frame_index,
@@ -2190,6 +2241,7 @@ impl Window {
                     ..Default::default()
                 });
             }
+            self.tree.dirty.full_paint = false;
             self.pacer
                 .record_rendered(now_s, stats.frame_time_us as f64 / 1000.0);
             if refresh.affine_changed && sync_hover_from_hitboxes(self) {
@@ -2209,6 +2261,7 @@ impl Window {
         let dpr = self.scale.value().max(1.0);
         let full_damage = !self.has_ever_painted
             || self.tree.dirty.full_paint
+            || self.motion_present_pending
             || bd_dirty
             || (self.scene_dirty
                 && self.tree.dirty.paint_nodes.is_empty()
@@ -2260,29 +2313,33 @@ impl Window {
                 }
             }
         }
-        let frame_damage = if full_damage {
-            Some([0.0, 0.0, vp[0] as f32, vp[1] as f32])
+        let frame_damage_state = if full_damage {
+            DamageState::Full
         } else {
-            clamp_damage(damage, vp).or(Some([0.0, 0.0, vp[0] as f32, vp[1] as f32]))
+            clamp_damage(damage, vp)
         };
+        let frame_damage = damage_rect_for(frame_damage_state, vp);
         self.text_to_editor.clear();
         for (&id, ed) in &self.editors {
             self.text_to_editor
                 .insert(ed.target_text_node.unwrap_or(id), id);
         }
         paint_scene(self, shaper, atlas, caret_vis, renderer.completed_fence());
+        self.motion
+            .sync_bounds_from_display_list(&self.display_list);
         let render_dmg = if full_damage || did_layout || did_cascade || motion_pending {
-            None
+            RenderDamage::Full
         } else {
-            quantize_damage_px(frame_damage, vp)
+            quantize_damage_px(frame_damage_state, vp)
         };
         renderer.set_frame_damage(render_dmg);
         let stats = renderer.render_frame(&self.display_list, &self.motion, atlas);
-        renderer.set_frame_damage(None);
+        renderer.set_frame_damage(RenderDamage::Full);
         let stats = stats?;
         self.last_render_stats = stats;
         if stats.skipped {
             self.scene_dirty = true;
+            self.tree.dirty.full_paint = true;
             self.pacer.request_redraw();
             return Ok(FrameOutcome {
                 frame_index: self.frame_index,
@@ -2533,26 +2590,46 @@ impl App {
     }
 }
 
-pub(crate) fn clamp_damage(rect: Option<[f32; 4]>, vp: [u32; 2]) -> Option<[f32; 4]> {
-    let r = rect?;
+fn damage_rect_for(state: DamageState, vp: [u32; 2]) -> Option<[f32; 4]> {
+    match state {
+        DamageState::Empty => None,
+        DamageState::Partial(r) => Some(r),
+        DamageState::Full => Some([0.0, 0.0, vp[0] as f32, vp[1] as f32]),
+    }
+}
+
+pub(crate) fn clamp_damage(rect: Option<[f32; 4]>, vp: [u32; 2]) -> DamageState {
+    let Some(r) = rect else {
+        return DamageState::Empty;
+    };
     let (vw, vh) = (vp[0] as f32, vp[1] as f32);
     let x0 = r[0].clamp(0.0, vw);
     let y0 = r[1].clamp(0.0, vh);
     let x1 = (r[0] + r[2]).clamp(0.0, vw);
     let y1 = (r[1] + r[3]).clamp(0.0, vh);
-    (x1 > x0 && y1 > y0).then_some([x0, y0, x1 - x0, y1 - y0])
+    if x1 > x0 && y1 > y0 {
+        DamageState::Partial([x0, y0, x1 - x0, y1 - y0])
+    } else {
+        DamageState::Empty
+    }
 }
 
-pub(crate) fn quantize_damage_px(rect: Option<[f32; 4]>, vp: [u32; 2]) -> Option<[u32; 4]> {
-    let r = rect?;
+pub(crate) fn quantize_damage_px(damage: DamageState, vp: [u32; 2]) -> RenderDamage {
+    let r = match damage {
+        DamageState::Empty => return RenderDamage::Empty,
+        DamageState::Full => return RenderDamage::Full,
+        DamageState::Partial(r) => r,
+    };
     let (vw, vh) = (vp[0].max(1), vp[1].max(1));
     let x0 = (r[0].floor().max(0.0) as u32).min(vw);
     let y0 = (r[1].floor().max(0.0) as u32).min(vh);
     let x1 = ((r[0] + r[2]).ceil().max(0.0) as u32).min(vw);
     let y1 = ((r[1] + r[3]).ceil().max(0.0) as u32).min(vh);
-    if x1 <= x0 || y1 <= y0 || (x0 == 0 && y0 == 0 && x1 == vw && y1 == vh) {
-        None
+    if x1 <= x0 || y1 <= y0 {
+        RenderDamage::Empty
+    } else if x0 == 0 && y0 == 0 && x1 == vw && y1 == vh {
+        RenderDamage::Full
     } else {
-        Some([x0, y0, x1 - x0, y1 - y0])
+        RenderDamage::Partial([x0, y0, x1 - x0, y1 - y0])
     }
 }

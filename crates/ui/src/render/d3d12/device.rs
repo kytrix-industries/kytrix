@@ -4,25 +4,22 @@ use std::{
     sync::{Arc, Mutex},
 };
 
-use windows::{
-    Win32::Graphics::{
-        Direct3D::D3D_FEATURE_LEVEL_12_0,
-        Direct3D12::{
-            D3D_SHADER_MODEL, D3D_SHADER_MODEL_6_6, D3D12_COMMAND_LIST_TYPE_DIRECT,
-            D3D12_COMMAND_QUEUE_DESC, D3D12_COMMAND_QUEUE_FLAG_NONE,
-            D3D12_COMMAND_QUEUE_PRIORITY_NORMAL, D3D12_FEATURE_D3D12_OPTIONS,
-            D3D12_FEATURE_DATA_D3D12_OPTIONS, D3D12_FEATURE_DATA_SHADER_MODEL,
-            D3D12_FEATURE_SHADER_MODEL, D3D12_RESOURCE_BINDING_TIER, D3D12_RESOURCE_BINDING_TIER_3,
-            D3D12CreateDevice, ID3D12CommandQueue, ID3D12Device, ID3D12PipelineState,
-            ID3D12RootSignature,
-        },
-        Dxgi::{
-            CreateDXGIFactory2, DXGI_ADAPTER_FLAG_SOFTWARE, DXGI_CREATE_FACTORY_FLAGS,
-            DXGI_FEATURE_PRESENT_ALLOW_TEARING, DXGI_GPU_PREFERENCE_HIGH_PERFORMANCE,
-            IDXGIAdapter1, IDXGIFactory5, IDXGIFactory6,
-        },
+use windows::Win32::Graphics::{
+    Direct3D::D3D_FEATURE_LEVEL_12_0,
+    Direct3D12::{
+        D3D_SHADER_MODEL, D3D_SHADER_MODEL_6_6, D3D12_COMMAND_LIST_TYPE_DIRECT,
+        D3D12_COMMAND_QUEUE_DESC, D3D12_COMMAND_QUEUE_FLAG_NONE,
+        D3D12_COMMAND_QUEUE_PRIORITY_NORMAL, D3D12_FEATURE_D3D12_OPTIONS,
+        D3D12_FEATURE_DATA_D3D12_OPTIONS, D3D12_FEATURE_DATA_SHADER_MODEL,
+        D3D12_FEATURE_SHADER_MODEL, D3D12_RESOURCE_BINDING_TIER, D3D12_RESOURCE_BINDING_TIER_3,
+        D3D12CreateDevice, ID3D12CommandQueue, ID3D12Device, ID3D12PipelineState,
+        ID3D12RootSignature,
     },
-    core::{BOOL, Interface},
+    Dxgi::{
+        CreateDXGIFactory2, DXGI_ADAPTER_DESC1, DXGI_ADAPTER_FLAG_SOFTWARE,
+        DXGI_CREATE_FACTORY_FLAGS, DXGI_GPU_PREFERENCE_HIGH_PERFORMANCE, IDXGIAdapter1,
+        IDXGIFactory6,
+    },
 };
 
 use crate::{
@@ -33,6 +30,10 @@ use crate::{
     },
 };
 
+pub(crate) fn d3d_init_err(e: windows::core::Error) -> RenderError {
+    RenderError::DeviceInit(e.to_string().into())
+}
+
 pub(crate) struct SharedD3d12Context {
     pub factory: IDXGIFactory6,
     pub device: ID3D12Device,
@@ -40,7 +41,6 @@ pub(crate) struct SharedD3d12Context {
     pub root_sig: ID3D12RootSignature,
     pub psos: [ID3D12PipelineState; 8],
     pub backend_label: &'static str,
-    pub allow_tearing: bool,
     pub timestamp_freq: u64,
 }
 
@@ -112,26 +112,52 @@ fn try_open_d3d12_device(adapter: &IDXGIAdapter1) -> Option<ID3D12Device> {
     })
 }
 
-fn probe_allow_tearing(factory: &IDXGIFactory6) -> bool {
-    let f5: IDXGIFactory5 = factory.cast().expect("dxgi factory5");
-    let mut allow = BOOL(0);
-    let ok = unsafe {
-        f5.CheckFeatureSupport(
-            DXGI_FEATURE_PRESENT_ALLOW_TEARING,
-            (&raw mut allow).cast::<c_void>(),
-            size_of::<BOOL>() as u32,
-        )
-    }
-    .is_ok();
-    ok && allow.as_bool()
-}
-
 pub(crate) fn create_context_with(
     mode: BackendMode,
     make_device: &mut dyn FnMut(&IDXGIFactory6, bool) -> Result<ID3D12Device, RenderError>,
 ) -> Result<Arc<SharedD3d12Context>, RenderError> {
-    let factory: IDXGIFactory6 =
-        unsafe { CreateDXGIFactory2(DXGI_CREATE_FACTORY_FLAGS(0)) }.expect("create dxgi factory");
+    create_context_with_ops(
+        mode,
+        &mut || unsafe { CreateDXGIFactory2(DXGI_CREATE_FACTORY_FLAGS(0)) }.map_err(d3d_init_err),
+        make_device,
+        &mut |device, desc| unsafe { device.CreateCommandQueue(desc) }.map_err(d3d_init_err),
+    )
+}
+
+pub(crate) fn create_context_with_ops(
+    mode: BackendMode,
+    make_factory: &mut dyn FnMut() -> Result<IDXGIFactory6, RenderError>,
+    make_device: &mut dyn FnMut(&IDXGIFactory6, bool) -> Result<ID3D12Device, RenderError>,
+    make_queue: &mut dyn FnMut(
+        &ID3D12Device,
+        &D3D12_COMMAND_QUEUE_DESC,
+    ) -> Result<ID3D12CommandQueue, RenderError>,
+) -> Result<Arc<SharedD3d12Context>, RenderError> {
+    create_context_with_full_ops(
+        mode,
+        make_factory,
+        make_device,
+        make_queue,
+        &mut create_universal_root_signature,
+        &mut create_all_pipelines,
+    )
+}
+
+pub(crate) fn create_context_with_full_ops(
+    mode: BackendMode,
+    make_factory: &mut dyn FnMut() -> Result<IDXGIFactory6, RenderError>,
+    make_device: &mut dyn FnMut(&IDXGIFactory6, bool) -> Result<ID3D12Device, RenderError>,
+    make_queue: &mut dyn FnMut(
+        &ID3D12Device,
+        &D3D12_COMMAND_QUEUE_DESC,
+    ) -> Result<ID3D12CommandQueue, RenderError>,
+    make_root_sig: &mut dyn FnMut(&ID3D12Device) -> Result<ID3D12RootSignature, RenderError>,
+    make_psos: &mut dyn FnMut(
+        &ID3D12Device,
+        &ID3D12RootSignature,
+    ) -> Result<[ID3D12PipelineState; 8], RenderError>,
+) -> Result<Arc<SharedD3d12Context>, RenderError> {
+    let factory = make_factory()?;
     let (device, is_warp) = select_adapter_mode(mode, |use_warp| {
         make_device(&factory, use_warp).map(|d| (d, use_warp))
     })?;
@@ -141,12 +167,10 @@ pub(crate) fn create_context_with(
         Flags: D3D12_COMMAND_QUEUE_FLAG_NONE,
         NodeMask: 0,
     };
-    let queue: ID3D12CommandQueue =
-        unsafe { device.CreateCommandQueue(&queue_desc) }.expect("create direct command queue");
+    let queue = make_queue(&device, &queue_desc)?;
     let timestamp_freq = unsafe { queue.GetTimestampFrequency() }.unwrap_or(0);
-    let root_sig = create_universal_root_signature(&device);
-    let psos = create_all_pipelines(&device, &root_sig);
-    let allow_tearing = probe_allow_tearing(&factory);
+    let root_sig = make_root_sig(&device)?;
+    let psos = make_psos(&device, &root_sig)?;
     let backend_label = if is_warp {
         "D3D12(WARP)"
     } else {
@@ -159,28 +183,39 @@ pub(crate) fn create_context_with(
         root_sig,
         psos,
         backend_label,
-        allow_tearing,
         timestamp_freq,
     }))
+}
+
+pub(crate) fn enum_adapter_with_flag_ops(
+    enum_adapter: &mut dyn FnMut() -> windows::core::Result<IDXGIAdapter1>,
+    get_desc: &mut dyn FnMut(&IDXGIAdapter1) -> windows::core::Result<DXGI_ADAPTER_DESC1>,
+) -> windows::core::Result<(IDXGIAdapter1, bool)> {
+    let adapter = enum_adapter()?;
+    let desc = get_desc(&adapter)?;
+    let sw = (desc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE.0 as u32) != 0;
+    Ok((adapter, sw))
 }
 
 pub(crate) fn enum_adapter_with_flag(
     factory: &IDXGIFactory6,
     idx: u32,
 ) -> windows::core::Result<(IDXGIAdapter1, bool)> {
-    let adapter: IDXGIAdapter1 =
-        unsafe { factory.EnumAdapterByGpuPreference(idx, DXGI_GPU_PREFERENCE_HIGH_PERFORMANCE) }?;
-    let desc = unsafe { adapter.GetDesc1() }.expect("dxgi adapter desc");
-    let sw = (desc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE.0 as u32) != 0;
-    Ok((adapter, sw))
+    enum_adapter_with_flag_ops(
+        &mut || unsafe {
+            factory.EnumAdapterByGpuPreference(idx, DXGI_GPU_PREFERENCE_HIGH_PERFORMANCE)
+        },
+        &mut |adapter| unsafe { adapter.GetDesc1() },
+    )
 }
 
-fn open_system_device(
+pub(crate) fn open_system_device_with(
     factory: &IDXGIFactory6,
     use_warp: bool,
+    enum_warp: &mut dyn FnMut(&IDXGIFactory6) -> windows::core::Result<IDXGIAdapter1>,
 ) -> Result<ID3D12Device, RenderError> {
     if use_warp {
-        let adapter: IDXGIAdapter1 = unsafe { factory.EnumWarpAdapter() }.expect("warp adapter");
+        let adapter = enum_warp(factory).map_err(|_| RenderError::NoAdapter)?;
         try_open_d3d12_device(&adapter).ok_or(RenderError::NoAdapter)
     } else {
         find_first_hardware_adapter(
@@ -191,16 +226,44 @@ fn open_system_device(
     }
 }
 
+fn open_system_device(
+    factory: &IDXGIFactory6,
+    use_warp: bool,
+) -> Result<ID3D12Device, RenderError> {
+    open_system_device_with(factory, use_warp, &mut |f| unsafe { f.EnumWarpAdapter() })
+}
+
+pub(crate) fn is_context_alive(ctx: &SharedD3d12Context) -> bool {
+    unsafe { ctx.device.GetDeviceRemovedReason() }.is_ok()
+}
+
 pub(crate) fn acquire_context_slot(
     slot: &mut Option<Arc<SharedD3d12Context>>,
+    is_alive: &mut dyn FnMut(&SharedD3d12Context) -> bool,
     init: &mut dyn FnMut() -> Result<Arc<SharedD3d12Context>, RenderError>,
 ) -> Result<Arc<SharedD3d12Context>, RenderError> {
     if let Some(ctx) = slot.as_ref() {
-        return Ok(Arc::clone(ctx));
+        if is_alive(ctx) {
+            return Ok(Arc::clone(ctx));
+        }
+        *slot = None;
     }
     let ctx = init()?;
     *slot = Some(Arc::clone(&ctx));
     Ok(ctx)
+}
+
+pub(crate) fn evict_shared_context(ctx: &Arc<SharedD3d12Context>) {
+    let mut guard = SHARED_CONTEXTS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    for slot in guard.iter_mut() {
+        if let Some(cached) = slot.as_ref()
+            && Arc::ptr_eq(cached, ctx)
+        {
+            *slot = None;
+        }
+    }
 }
 
 pub(crate) fn acquire_shared_context(
@@ -210,7 +273,7 @@ pub(crate) fn acquire_shared_context(
     let mut guard = SHARED_CONTEXTS
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
-    acquire_context_slot(&mut guard[slot], &mut || {
+    acquire_context_slot(&mut guard[slot], &mut is_context_alive, &mut || {
         create_context_with(mode, &mut open_system_device)
     })
 }

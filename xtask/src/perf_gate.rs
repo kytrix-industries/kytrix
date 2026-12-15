@@ -1,5 +1,5 @@
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, HashSet},
     fs,
     hint::black_box,
     io,
@@ -16,8 +16,9 @@ const BASELINE_WARMUP_ROUNDS: usize = 1;
 const BASELINE_SAMPLE_ROUNDS: usize = 9;
 const CPU_SPIN_WARMUP_MS: u64 = 50;
 const MIN_REGRESSION_DELTA_US: f64 = 5.0;
-const PERF_GATE_PACKAGES: [&str; 6] = [
+pub(crate) const PERF_GATE_PACKAGES: [&str; 7] = [
     "ui",
+    "widget",
     "candlestick",
     "order_book",
     "market_trade",
@@ -102,6 +103,12 @@ pub enum PerfGateError {
     MissingPayload,
     #[error("failed to locate compiled perf_gate test binary for package `{package}`")]
     MissingExecutable { package: String },
+    #[error("invalid perf_gate report: {0}")]
+    InvalidReport(String),
+    #[error("baseline metric `{name}` is missing from the current perf_gate report")]
+    MissingMetric { name: String },
+    #[error("invalid perf-gate options: {0}")]
+    InvalidOptions(String),
     #[error("failed to parse perf gate JSON: {0}")]
     Json(#[from] serde_json::Error),
     #[error("io error on {path:?}: {source}")]
@@ -115,6 +122,13 @@ pub enum PerfGateError {
 }
 
 pub fn run(root: &Path, options: &PerfGateOptions) -> Result<PerfGateReport, PerfGateError> {
+    if !options.max_regression_pct.is_finite() || options.max_regression_pct < 0.0 {
+        return Err(PerfGateError::InvalidOptions(format!(
+            "max_regression_pct must be finite and non-negative, got {}",
+            options.max_regression_pct
+        )));
+    }
+
     if !options.skip_bench_compile {
         for pkg in PERF_GATE_PACKAGES {
             let bench_out = Command::new("cargo")
@@ -143,6 +157,7 @@ pub fn run(root: &Path, options: &PerfGateOptions) -> Result<PerfGateReport, Per
             source,
         })?;
         let base: PerfGateReport = serde_json::from_str(&raw)?;
+        validate_report(&base)?;
         Some(base)
     } else {
         None
@@ -167,61 +182,27 @@ pub fn run(root: &Path, options: &PerfGateOptions) -> Result<PerfGateReport, Per
         match &mut combined_report {
             None => combined_report = Some(pkg_report),
             Some(acc) => {
+                if pkg_report.backend != acc.backend {
+                    return Err(PerfGateError::InvalidReport(format!(
+                        "inconsistent backend across packages: `{}` vs `{}` (package `{pkg}`)",
+                        acc.backend, pkg_report.backend
+                    )));
+                }
                 acc.invariants.extend(pkg_report.invariants);
                 acc.metrics.extend(pkg_report.metrics);
             }
         }
     }
     let report = combined_report.ok_or(PerfGateError::MissingPayload)?;
+    validate_report(&report)?;
 
     print_report(&report);
 
-    let mut failures = 0usize;
-    for inv in &report.invariants {
-        if !inv.passed {
-            eprintln!(
-                "[FAIL INVARIANT] {}: actual={} limit={}",
-                inv.name, inv.actual, inv.limit
-            );
-            failures += 1;
-        }
-    }
-    for metric in &report.metrics {
-        if metric.median_us > metric.max_us_redline {
-            eprintln!(
-                "[FAIL REDLINE] {}: median={:.2}us > redline={:.2}us",
-                metric.name, metric.median_us, metric.max_us_redline
-            );
-            failures += 1;
-        }
-    }
-
-    if let Some(base) = &loaded_baseline {
-        let base_map: BTreeMap<&str, &PerfMetricSample> =
-            base.metrics.iter().map(|m| (m.name.as_str(), m)).collect();
-        for metric in &report.metrics {
-            if let Some(&prev) = base_map.get(metric.name.as_str())
-                && let Some((delta_pct, regressed)) =
-                    evaluate_metric_regression(metric, prev, options.max_regression_pct)
-            {
-                println!(
-                    "  [BASELINE] {:<38} cur={:>9.2}us base={:>9.2}us delta={:>+6.2}%",
-                    metric.name, metric.median_us, prev.median_us, delta_pct
-                );
-                if regressed {
-                    eprintln!(
-                        "[FAIL REGRESSION] {}: +{:.2}% exceeds max {:.2}% (cur_ci_low={:.2}us > base_ci_high={:.2}us)",
-                        metric.name,
-                        delta_pct,
-                        options.max_regression_pct,
-                        metric.ci_low_us.unwrap_or(metric.median_us),
-                        prev.ci_high_us.unwrap_or(prev.median_us),
-                    );
-                    failures += 1;
-                }
-            }
-        }
-    }
+    let failures = evaluate_report(
+        &report,
+        loaded_baseline.as_ref(),
+        options.max_regression_pct,
+    )?;
 
     if let Some(save_path) = &options.save_baseline {
         if let Some(parent) = save_path.parent()
@@ -245,6 +226,169 @@ pub fn run(root: &Path, options: &PerfGateOptions) -> Result<PerfGateReport, Per
     }
 
     Ok(report)
+}
+
+pub(crate) fn validate_report(report: &PerfGateReport) -> Result<(), PerfGateError> {
+    let backend = report.backend.trim();
+    if backend.is_empty() {
+        return Err(PerfGateError::InvalidReport(
+            "backend must not be empty".to_owned(),
+        ));
+    }
+    if (report.os.eq_ignore_ascii_case("windows") || cfg!(target_os = "windows"))
+        && backend.eq_ignore_ascii_case("wgpu")
+    {
+        return Err(PerfGateError::InvalidReport(
+            "wgpu backend is not allowed on Windows".to_owned(),
+        ));
+    }
+    if report.metrics.is_empty() {
+        return Err(PerfGateError::InvalidReport(
+            "report must contain at least one metric".to_owned(),
+        ));
+    }
+
+    let mut inv_names = HashSet::with_capacity(report.invariants.len());
+    for inv in &report.invariants {
+        if inv.name.trim().is_empty() {
+            return Err(PerfGateError::InvalidReport(
+                "invariant name must not be empty".to_owned(),
+            ));
+        }
+        if !inv_names.insert(inv.name.as_str()) {
+            return Err(PerfGateError::InvalidReport(format!(
+                "duplicate invariant `{}`",
+                inv.name
+            )));
+        }
+    }
+
+    let mut metric_names = HashSet::with_capacity(report.metrics.len());
+    for m in &report.metrics {
+        if m.name.trim().is_empty() {
+            return Err(PerfGateError::InvalidReport(
+                "metric name must not be empty".to_owned(),
+            ));
+        }
+        if !metric_names.insert(m.name.as_str()) {
+            return Err(PerfGateError::InvalidReport(format!(
+                "duplicate metric `{}`",
+                m.name
+            )));
+        }
+        if !m.median_us.is_finite() || m.median_us < 0.0 {
+            return Err(PerfGateError::InvalidReport(format!(
+                "metric `{}` has invalid median_us: {}",
+                m.name, m.median_us
+            )));
+        }
+        if !m.max_us_redline.is_finite() || m.max_us_redline <= 0.0 {
+            return Err(PerfGateError::InvalidReport(format!(
+                "metric `{}` has invalid max_us_redline: {}",
+                m.name, m.max_us_redline
+            )));
+        }
+        match (m.ci_low_us, m.ci_high_us) {
+            (Some(lo), Some(hi)) => {
+                if !lo.is_finite()
+                    || !hi.is_finite()
+                    || lo < 0.0
+                    || lo > hi
+                    || m.median_us < lo
+                    || m.median_us > hi
+                {
+                    return Err(PerfGateError::InvalidReport(format!(
+                        "metric `{}` has invalid confidence interval [{lo}, {hi}] for median {}",
+                        m.name, m.median_us
+                    )));
+                }
+            }
+            (None, None) => {}
+            _ => {
+                return Err(PerfGateError::InvalidReport(format!(
+                    "metric `{}` must provide both ci_low_us and ci_high_us or neither",
+                    m.name
+                )));
+            }
+        }
+    }
+    Ok(())
+}
+
+pub(crate) fn evaluate_report(
+    report: &PerfGateReport,
+    baseline: Option<&PerfGateReport>,
+    max_regression_pct: f64,
+) -> Result<usize, PerfGateError> {
+    validate_report(report)?;
+    if !max_regression_pct.is_finite() || max_regression_pct < 0.0 {
+        return Err(PerfGateError::InvalidOptions(format!(
+            "max_regression_pct must be finite and non-negative, got {max_regression_pct}"
+        )));
+    }
+
+    let mut failures = 0usize;
+    for inv in &report.invariants {
+        if !inv.passed {
+            eprintln!(
+                "[FAIL INVARIANT] {}: actual={} limit={}",
+                inv.name, inv.actual, inv.limit
+            );
+            failures += 1;
+        }
+    }
+    for metric in &report.metrics {
+        if !metric.median_us.is_finite() || metric.median_us > metric.max_us_redline {
+            eprintln!(
+                "[FAIL REDLINE] {}: median={:.2}us > redline={:.2}us",
+                metric.name, metric.median_us, metric.max_us_redline
+            );
+            failures += 1;
+        }
+    }
+
+    if let Some(base) = baseline {
+        validate_report(base)?;
+        let cur_map: BTreeMap<&str, &PerfMetricSample> = report
+            .metrics
+            .iter()
+            .map(|m| (m.name.as_str(), m))
+            .collect();
+        for prev in &base.metrics {
+            if !cur_map.contains_key(prev.name.as_str()) {
+                return Err(PerfGateError::MissingMetric {
+                    name: prev.name.clone(),
+                });
+            }
+        }
+
+        let base_map: BTreeMap<&str, &PerfMetricSample> =
+            base.metrics.iter().map(|m| (m.name.as_str(), m)).collect();
+        for metric in &report.metrics {
+            if let Some(&prev) = base_map.get(metric.name.as_str())
+                && let Some((delta_pct, regressed)) =
+                    evaluate_metric_regression(metric, prev, max_regression_pct)
+            {
+                println!(
+                    "  [BASELINE] {:<38} cur={:>9.2}us base={:>9.2}us delta={:>+6.2}%",
+                    metric.name, metric.median_us, prev.median_us, delta_pct
+                );
+                if regressed {
+                    eprintln!(
+                        "[FAIL REGRESSION] {}: +{:.2}% exceeds max {:.2}% (cur_ci_low={:.2}us > base_ci_high={:.2}us)",
+                        metric.name,
+                        delta_pct,
+                        max_regression_pct,
+                        metric.ci_low_us.unwrap_or(metric.median_us),
+                        prev.ci_high_us.unwrap_or(prev.median_us),
+                    );
+                    failures += 1;
+                }
+            }
+        }
+    }
+
+    Ok(failures)
 }
 
 fn spin_warmup_cpu(duration_ms: u64) {
@@ -321,6 +465,7 @@ fn execute_perf_gate_binary(
 ) -> Result<PerfGateReport, PerfGateError> {
     let out = Command::new(binary)
         .current_dir(root)
+        .env("KYTRIX_PERF_GATE_XTASK", "1")
         .args(["--nocapture", "--test-threads=1"])
         .output()
         .map_err(|source| PerfGateError::Spawn {
@@ -345,6 +490,7 @@ fn execute_perf_gate_binary(
         .find_map(|line| line.split_once(JSON_PREFIX).map(|(_, rest)| rest.trim()))
         .ok_or(PerfGateError::MissingPayload)?;
     let report: PerfGateReport = serde_json::from_str(payload)?;
+    validate_report(&report)?;
     Ok(report)
 }
 
@@ -385,10 +531,15 @@ fn has_baseline_regression(
     })
 }
 
-fn merge_sampled_reports(samples: Vec<PerfGateReport>) -> Result<PerfGateReport, PerfGateError> {
+pub(crate) fn merge_sampled_reports(
+    samples: Vec<PerfGateReport>,
+) -> Result<PerfGateReport, PerfGateError> {
     let Some(first) = samples.first() else {
         return Err(PerfGateError::MissingPayload);
     };
+    for sample in &samples {
+        validate_report(sample)?;
+    }
     let mut merged = first.clone();
     for inv in &mut merged.invariants {
         for sample in &samples[1..] {
@@ -412,6 +563,18 @@ fn merge_sampled_reports(samples: Vec<PerfGateReport>) -> Result<PerfGateReport,
                     .map(|item| item.median_us)
             })
             .collect();
+        if vals.len() != samples.len() || vals.is_empty() {
+            return Err(PerfGateError::InvalidReport(format!(
+                "metric `{}` missing from one or more sampled reports",
+                metric.name
+            )));
+        }
+        if vals.iter().any(|v| !v.is_finite() || *v < 0.0) {
+            return Err(PerfGateError::InvalidReport(format!(
+                "metric `{}` contains non-finite or negative sample value",
+                metric.name
+            )));
+        }
         vals.sort_by(f64::total_cmp);
         let mid = vals.len() / 2;
         metric.median_us = if vals.len() % 2 == 1 {
@@ -430,18 +593,60 @@ fn merge_sampled_reports(samples: Vec<PerfGateReport>) -> Result<PerfGateReport,
     Ok(merged)
 }
 
-fn evaluate_metric_regression(
+pub(crate) fn evaluate_metric_regression(
     cur: &PerfMetricSample,
     base: &PerfMetricSample,
     max_regression_pct: f64,
 ) -> Option<(f64, bool)> {
-    if base.median_us <= 0.0 {
+    if !cur.median_us.is_finite()
+        || !base.median_us.is_finite()
+        || !max_regression_pct.is_finite()
+        || cur.median_us < 0.0
+        || base.median_us <= 0.0
+        || max_regression_pct < 0.0
+    {
         return None;
     }
+
+    let cur_low = match (cur.ci_low_us, cur.ci_high_us) {
+        (Some(lo), Some(hi)) => {
+            if !lo.is_finite()
+                || !hi.is_finite()
+                || lo < 0.0
+                || lo > hi
+                || cur.median_us < lo
+                || cur.median_us > hi
+            {
+                return None;
+            }
+            lo
+        }
+        (None, None) => cur.median_us,
+        _ => return None,
+    };
+
+    let base_high = match (base.ci_low_us, base.ci_high_us) {
+        (Some(lo), Some(hi)) => {
+            if !lo.is_finite()
+                || !hi.is_finite()
+                || lo < 0.0
+                || lo > hi
+                || base.median_us < lo
+                || base.median_us > hi
+            {
+                return None;
+            }
+            hi
+        }
+        (None, None) => base.median_us,
+        _ => return None,
+    };
+
     let delta_us = cur.median_us - base.median_us;
     let delta_pct = (delta_us / base.median_us) * 100.0;
-    let cur_low = cur.ci_low_us.unwrap_or(cur.median_us);
-    let base_high = base.ci_high_us.unwrap_or(base.median_us);
+    if !delta_pct.is_finite() {
+        return None;
+    }
     let regressed =
         delta_us > MIN_REGRESSION_DELTA_US && delta_pct > max_regression_pct && cur_low > base_high;
     Some((delta_pct, regressed))
@@ -460,7 +665,7 @@ fn print_report(report: &PerfGateReport) {
         );
     }
     for metric in &report.metrics {
-        let tag = if metric.median_us <= metric.max_us_redline {
+        let tag = if metric.median_us.is_finite() && metric.median_us <= metric.max_us_redline {
             "PASS"
         } else {
             "FAIL"
@@ -469,128 +674,5 @@ fn print_report(report: &PerfGateReport) {
             "  [{tag}] metric    {:<40} median={:>9.2}us redline={:>9.2}us",
             metric.name, metric.median_us, metric.max_us_redline
         );
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn metric(median_us: f64, ci_low_us: Option<f64>, ci_high_us: Option<f64>) -> PerfMetricSample {
-        PerfMetricSample {
-            name: "frame_us".to_owned(),
-            median_us,
-            ci_low_us,
-            ci_high_us,
-            max_us_redline: 1000.0,
-        }
-    }
-
-    fn sample_report(inv_passed: bool, inv_actual: u64, metric_us: f64) -> PerfGateReport {
-        PerfGateReport {
-            os: "windows".to_owned(),
-            arch: "x86_64".to_owned(),
-            backend: "D3D12(Hardware)".to_owned(),
-            invariants: vec![PerfInvariantSample {
-                name: "allocs".to_owned(),
-                actual: inv_actual,
-                limit: 0,
-                passed: inv_passed,
-            }],
-            metrics: vec![metric(metric_us, None, None)],
-        }
-    }
-
-    #[test]
-    fn evaluate_metric_regression_enforces_floor_percentage_and_ci_separation() {
-        assert_eq!(
-            evaluate_metric_regression(&metric(10.0, None, None), &metric(0.0, None, None), 5.0),
-            None
-        );
-        assert_eq!(
-            evaluate_metric_regression(&metric(10.0, None, None), &metric(-1.0, None, None), 5.0),
-            None
-        );
-
-        let (sub_floor_pct, sub_floor_reg) = evaluate_metric_regression(
-            &metric(0.7, Some(0.65), Some(0.75)),
-            &metric(0.4, Some(0.35), Some(0.45)),
-            5.0,
-        )
-        .expect("positive base");
-        assert!(sub_floor_pct > 50.0);
-        assert!(!sub_floor_reg);
-
-        let (bimodal_pct, bimodal_reg) = evaluate_metric_regression(
-            &metric(96.0, Some(84.0), Some(102.0)),
-            &metric(84.0, Some(81.0), Some(101.0)),
-            5.0,
-        )
-        .expect("positive base");
-        assert!(bimodal_pct > 14.0);
-        assert!(!bimodal_reg);
-
-        let (tight_pct, tight_reg) = evaluate_metric_regression(
-            &metric(102.0, Some(101.2), Some(103.0)),
-            &metric(95.0, Some(94.5), Some(95.8)),
-            5.0,
-        )
-        .expect("positive base");
-        assert!(tight_pct > 7.0);
-        assert!(tight_reg);
-
-        let (legacy_ok_pct, legacy_ok_reg) =
-            evaluate_metric_regression(&metric(520.0, None, None), &metric(500.0, None, None), 5.0)
-                .expect("positive base");
-        assert!((legacy_ok_pct - 4.0).abs() < 1e-6);
-        assert!(!legacy_ok_reg);
-
-        let (legacy_bad_pct, legacy_bad_reg) =
-            evaluate_metric_regression(&metric(530.0, None, None), &metric(500.0, None, None), 5.0)
-                .expect("positive base");
-        assert!((legacy_bad_pct - 6.0).abs() < 1e-6);
-        assert!(legacy_bad_reg);
-    }
-
-    #[test]
-    fn merge_sampled_reports_computes_order_statistic_ci_and_propagates_invariant_failure() {
-        assert!(matches!(
-            merge_sampled_reports(Vec::new()),
-            Err(PerfGateError::MissingPayload)
-        ));
-
-        let merged_nine = merge_sampled_reports(vec![
-            sample_report(true, 0, 139.1),
-            sample_report(true, 0, 87.3),
-            sample_report(true, 0, 98.2),
-            sample_report(false, 3, 80.9),
-            sample_report(true, 0, 88.9),
-            sample_report(true, 0, 83.6),
-            sample_report(true, 0, 101.7),
-            sample_report(true, 0, 97.6),
-            sample_report(true, 0, 87.4),
-        ])
-        .expect("nine merge succeeds");
-
-        assert_eq!(merged_nine.invariants.len(), 1);
-        assert!(!merged_nine.invariants[0].passed);
-        assert_eq!(merged_nine.invariants[0].actual, 3);
-        assert_eq!(merged_nine.metrics.len(), 1);
-        assert!((merged_nine.metrics[0].median_us - 88.9).abs() < 1e-6);
-        assert_eq!(merged_nine.metrics[0].ci_low_us, Some(83.6));
-        assert_eq!(merged_nine.metrics[0].ci_high_us, Some(101.7));
-
-        let merged_even = merge_sampled_reports(vec![
-            sample_report(true, 0, 120.0),
-            sample_report(true, 0, 95.0),
-            sample_report(true, 0, 108.0),
-            sample_report(true, 0, 112.0),
-        ])
-        .expect("even merge succeeds");
-
-        assert!(merged_even.invariants[0].passed);
-        assert!((merged_even.metrics[0].median_us - 110.0).abs() < 1e-6);
-        assert_eq!(merged_even.metrics[0].ci_low_us, Some(108.0));
-        assert_eq!(merged_even.metrics[0].ci_high_us, Some(112.0));
     }
 }

@@ -41,9 +41,14 @@ ChartVsOut vs_chart(ChartVsIn input, uint sv_ii : SV_InstanceID) {
 
 float4 fs_chart(ChartVsOut input) : SV_Target0 {
     float d = abs(input.aa_coord);
-    float edge = (input.aa_feather < 0.0)
-        ? (exp(input.aa_feather * d * d) * (1.0 - smoothstep(0.85, 1.0, d)))
-        : (1.0 - smoothstep(max(0.0, 1.0 - input.aa_feather), 1.0, d));
+    float edge = 0.0;
+    if (input.aa_feather < 0.0) {
+        edge = exp(input.aa_feather * d * d) * (1.0 - smoothstep(0.85, 1.0, d));
+    } else if (input.aa_feather > 0.0) {
+        edge = 1.0 - smoothstep(min(max(0.0, 1.0 - input.aa_feather), 0.9999), 1.0, d);
+    } else {
+        edge = (d <= 1.0) ? 1.0 : 0.0;
+    }
     if (edge <= 0.0001) {
         discard;
     }

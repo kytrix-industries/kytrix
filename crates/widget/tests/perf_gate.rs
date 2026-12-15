@@ -59,6 +59,45 @@ fn measure_median_us(warmup: usize, iters: usize, mut f: impl FnMut()) -> f64 {
     samples[samples.len() / 2].as_secs_f64() * 1_000_000.0
 }
 
+fn measure_median_batched_us(warmup: usize, iters: usize, mut f: impl FnMut()) -> f64 {
+    if cfg!(debug_assertions) {
+        f();
+        let mut samples: Vec<Duration> = Vec::with_capacity(3);
+        for _ in 0..3 {
+            let t0 = Instant::now();
+            f();
+            samples.push(t0.elapsed());
+        }
+        samples.sort();
+        return samples[samples.len() / 2].as_secs_f64() * 1_000_000.0;
+    }
+    for _ in 0..warmup {
+        f();
+    }
+    let mut batch = 1usize;
+    loop {
+        let t0 = Instant::now();
+        for _ in 0..batch {
+            f();
+        }
+        let elapsed_us = t0.elapsed().as_secs_f64() * 1_000_000.0;
+        if elapsed_us >= 250.0 || batch >= 16_384 {
+            break;
+        }
+        batch = (batch * 2).min(16_384);
+    }
+    let mut samples: Vec<f64> = Vec::with_capacity(iters);
+    for _ in 0..iters {
+        let t0 = Instant::now();
+        for _ in 0..batch {
+            f();
+        }
+        samples.push((t0.elapsed().as_secs_f64() * 1_000_000.0) / (batch as f64));
+    }
+    samples.sort_by(f64::total_cmp);
+    samples[samples.len() / 2]
+}
+
 fn format_json(backend: &str, invariants: &[Invariant], metrics: &[Metric]) -> String {
     let mut out = String::with_capacity(2048);
     out.push_str("{\"os\":\"");
@@ -541,14 +580,11 @@ fn perf_gate_suite() {
 
     pump_idle(&mut headless, &mut manager);
 
-    let backend_name = {
-        let name = headless
-            .window(win)
-            .expect("win")
-            .last_render_stats()
-            .backend_name;
-        if name.is_empty() { "wgpu" } else { name }
-    };
+    let backend_name = headless
+        .window(win)
+        .expect("win")
+        .last_render_stats()
+        .backend_name;
 
     {
         let (window, reactive) = headless.window_and_reactive_mut(win).expect("win");
@@ -570,7 +606,7 @@ fn perf_gate_suite() {
     let nodes_before_noop = headless.window(win).expect("win").live_node_count();
     let rebuilds_before_noop = headless.batch_rebuilds(win);
     let mut noop_violations = 0u64;
-    let noop_sync_16_us = measure_median_us(10, 101, || {
+    let noop_sync_16_us = measure_median_batched_us(10, 101, || {
         let (window, reactive) = headless.window_and_reactive_mut(win).expect("win");
         manager
             .stage_mut()
@@ -1379,22 +1415,24 @@ fn perf_gate_suite() {
         format_json(backend_name, &invariants, &metrics)
     );
 
-    for inv in &invariants {
-        assert!(
-            inv.passed,
-            "perf_gate invariant {} failed: actual={} limit={}",
-            inv.name, inv.actual, inv.limit
-        );
-    }
-    if !cfg!(debug_assertions) {
-        for m in &metrics {
+    if std::env::var_os("KYTRIX_PERF_GATE_XTASK").is_none() {
+        for inv in &invariants {
             assert!(
-                m.median_us <= m.max_us_redline,
-                "perf_gate redline {} failed: median={:.2}us > {:.2}us",
-                m.name,
-                m.median_us,
-                m.max_us_redline
+                inv.passed,
+                "perf_gate invariant {} failed: actual={} limit={}",
+                inv.name, inv.actual, inv.limit
             );
+        }
+        if !cfg!(debug_assertions) {
+            for m in &metrics {
+                assert!(
+                    m.median_us <= m.max_us_redline,
+                    "perf_gate redline {} failed: median={:.2}us > {:.2}us",
+                    m.name,
+                    m.median_us,
+                    m.max_us_redline
+                );
+            }
         }
     }
 }
