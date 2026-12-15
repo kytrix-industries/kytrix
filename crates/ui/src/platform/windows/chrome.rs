@@ -65,28 +65,37 @@ pub(crate) fn apply_autohide_taskbar_inset(rect: &mut RECT, edge: Option<u32>) {
     }
 }
 
+pub(crate) fn resolve_autohide_edge(
+    state: usize,
+    has_mon_info: bool,
+    work_eq_mon: bool,
+    taskbar_pos_ok: bool,
+    edge: u32,
+) -> Option<u32> {
+    if (state & (ABS_AUTOHIDE as usize)) == 0 || !has_mon_info || !work_eq_mon {
+        return None;
+    }
+    if taskbar_pos_ok {
+        Some(edge)
+    } else {
+        Some(ABE_BOTTOM)
+    }
+}
+
 fn autohide_taskbar_edge(hwnd: HWND) -> Option<u32> {
     let mut abd = APPBARDATA {
         cbSize: std::mem::size_of::<APPBARDATA>() as u32,
         ..Default::default()
     };
     let state = unsafe { SHAppBarMessage(ABM_GETSTATE, &mut abd) };
-    if (state & (ABS_AUTOHIDE as usize)) == 0 {
-        return None;
-    }
     let hmon = unsafe { MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST) };
     let mut mi = MONITORINFO {
         cbSize: std::mem::size_of::<MONITORINFO>() as u32,
         ..Default::default()
     };
-    if !unsafe { GetMonitorInfoW(hmon, &mut mi).as_bool() } || mi.rcWork != mi.rcMonitor {
-        return None;
-    }
-    if unsafe { SHAppBarMessage(ABM_GETTASKBARPOS, &mut abd) } != 0 {
-        Some(abd.uEdge)
-    } else {
-        Some(ABE_BOTTOM)
-    }
+    let has_mon = unsafe { GetMonitorInfoW(hmon, &mut mi).as_bool() };
+    let pos_ok = unsafe { SHAppBarMessage(ABM_GETTASKBARPOS, &mut abd) } != 0;
+    resolve_autohide_edge(state, has_mon, mi.rcWork == mi.rcMonitor, pos_ok, abd.uEdge)
 }
 
 pub fn handle_nccalcsize(hwnd: HWND, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
@@ -171,16 +180,12 @@ pub fn handle_nchittest(hwnd: HWND, lp: LPARAM, chrome: &ChromeLayout) -> LRESUL
         return def_hit;
     }
     let mut cr = RECT::default();
-    if unsafe { GetClientRect(hwnd, &mut cr) }.is_err() {
-        return def_hit;
-    }
+    let _ = unsafe { GetClientRect(hwnd, &mut cr) };
     let mut cp = POINT {
         x: (lp.0 & 0xFFFF) as i16 as i32,
         y: ((lp.0 >> 16) & 0xFFFF) as i16 as i32,
     };
-    if !unsafe { ScreenToClient(hwnd, &mut cp).as_bool() } {
-        return def_hit;
-    }
+    let _ = unsafe { ScreenToClient(hwnd, &mut cp) };
     let zoomed = unsafe { IsZoomed(hwnd).as_bool() };
     LRESULT(compute_client_nchittest_code(cr, cp, zoomed, chrome) as isize)
 }

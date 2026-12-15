@@ -919,7 +919,7 @@ fn visual_gates_market_color_scheme_locale_resize_and_warm_cache_restore() {
         registry,
         doc,
         LogicalSize::new(px(1280.0), px(800.0)),
-        HeadlessBackend::WgpuAuto,
+        HeadlessBackend::Auto,
         move |_rt, services, _host| {
             let rig = Arc::new(FakeHeatmapRig::new());
             let coins = [

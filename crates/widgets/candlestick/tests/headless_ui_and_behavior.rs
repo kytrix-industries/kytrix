@@ -1420,7 +1420,7 @@ fn duplicate_symbol_tabs_isolation_and_restart_template_inheritance() {
         fresh_reg,
         fresh_doc,
         LogicalSize::new(px(1280.0), px(800.0)),
-        HeadlessBackend::WgpuAuto,
+        HeadlessBackend::Auto,
         move |_, services, _| {
             services.insert::<dyn CatalogReader>(Arc::clone(&hub2) as Arc<dyn CatalogReader>);
             services.insert::<dyn MarketDataSource>(Arc::clone(&hub2) as Arc<dyn MarketDataSource>);
@@ -2467,7 +2467,7 @@ fn build_two_pane_split_harness(
         registry,
         doc,
         LogicalSize::new(px(1400.0), px(800.0)),
-        HeadlessBackend::WgpuAuto,
+        HeadlessBackend::Auto,
         move |_, services, _| {
             services.insert::<dyn CatalogReader>(Arc::clone(&hub) as Arc<dyn CatalogReader>);
             services.insert::<dyn MarketDataSource>(Arc::clone(&hub) as Arc<dyn MarketDataSource>);
@@ -3303,8 +3303,12 @@ fn top_toolbar_layout_order_secondary_indicators_and_right_aligned_popups() {
     let item_e_rect = h.rect_of(tb.ticker_items[4]);
 
     let adj_text = find_node_by_text(h.window(), "No adjustment").expect("adjustment trigger");
-    let tf_btn = find_node_by_a11y(h.window(), accesskit::Role::ComboBox, "Candlestick interval")
-        .expect("timeframe select");
+    let tf_btn = find_node_by_a11y(
+        h.window(),
+        accesskit::Role::ComboBox,
+        "Candlestick interval",
+    )
+    .expect("timeframe select");
     let ind_btn = find_node_by_a11y(h.window(), accesskit::Role::Button, "Indicators")
         .expect("indicators button");
 
@@ -3349,7 +3353,10 @@ fn top_toolbar_ticker_multi_venue_cold_start_missing_fields_and_fusion_isolation
     let expected_last_close = candles.last().unwrap().close;
 
     let hub_no_ticker = Arc::new(MockCandlestickHub::new());
-    let no_ticker_key = ListingKey::new(VenueRoute::new_static(VenueId::Binance, BINANCE_SPOT), "NO_TICK");
+    let no_ticker_key = ListingKey::new(
+        VenueRoute::new_static(VenueId::Binance, BINANCE_SPOT),
+        "NO_TICK",
+    );
     let no_ticker_sel = hub_no_ticker.setup_single_listing(
         ListingInfo {
             key: no_ticker_key,
@@ -3438,7 +3445,10 @@ fn top_toolbar_ticker_multi_venue_cold_start_missing_fields_and_fusion_isolation
     assert_contains_text(h_hl.window(), "2.78M");
 
     let hub_okx = Arc::new(MockCandlestickHub::new());
-    let okx_key = ListingKey::new(VenueRoute::new_static(VenueId::Okx, OKX_SWAP), "BTC-USDT-SWAP");
+    let okx_key = ListingKey::new(
+        VenueRoute::new_static(VenueId::Okx, OKX_SWAP),
+        "BTC-USDT-SWAP",
+    );
     let okx_sel = hub_okx.setup_single_listing(
         ListingInfo {
             key: okx_key.clone(),
@@ -3490,7 +3500,10 @@ fn top_toolbar_ticker_multi_venue_cold_start_missing_fields_and_fusion_isolation
     );
 
     let hub_us = Arc::new(MockCandlestickHub::new());
-    let us_key = ListingKey::new(VenueRoute::new_static(VenueId::Longbridge, LONGBRIDGE_US), "AAPL");
+    let us_key = ListingKey::new(
+        VenueRoute::new_static(VenueId::Longbridge, LONGBRIDGE_US),
+        "AAPL",
+    );
     let us_sel = hub_us.setup_single_listing(
         ListingInfo {
             key: us_key.clone(),
@@ -3600,7 +3613,14 @@ fn top_toolbar_ticker_colors_live_rich_tooltip_and_theme_locale_switch() {
     })
     .palette;
 
-    push("67000.00", "68000.00", "69120.50", "66400.00", "12345.678", "845231900.12");
+    push(
+        "67000.00",
+        "68000.00",
+        "69120.50",
+        "66400.00",
+        "12345.678",
+        "845231900.12",
+    );
     h.pump_until(Duration::from_secs(2), |harness| {
         harness.visible_texts().iter().any(|t| t == "68,000.00")
     });
@@ -3621,8 +3641,7 @@ fn top_toolbar_ticker_colors_live_rich_tooltip_and_theme_locale_switch() {
         .into_iter()
         .filter(|n| {
             n.visible
-                && n.parent
-                    .is_some_and(|p| tb.ticker_items[1..5].contains(&p))
+                && n.parent.is_some_and(|p| tb.ticker_items[1..5].contains(&p))
                 && h.window().image_content(n.id).is_some()
         })
         .collect();
@@ -3634,7 +3653,14 @@ fn top_toolbar_ticker_colors_live_rich_tooltip_and_theme_locale_switch() {
         );
     }
 
-    push("67000.00", "68888.88", "69120.50", "66400.00", "12345.678", "845231900.12");
+    push(
+        "67000.00",
+        "68888.88",
+        "69120.50",
+        "66400.00",
+        "12345.678",
+        "845231900.12",
+    );
     h.pump_until(Duration::from_secs(2), |harness| {
         harness.visible_texts().iter().any(|t| t == "68,888.88")
     });
@@ -3667,7 +3693,14 @@ fn top_toolbar_ticker_colors_live_rich_tooltip_and_theme_locale_switch() {
         assert_eq!(tc.spans[2].color, Some(intl_palette.market_up));
     }
 
-    push("67000.00", "68888.88", "69120.50", "66400.00", "12500.000", "855000000.00");
+    push(
+        "67000.00",
+        "68888.88",
+        "69120.50",
+        "66400.00",
+        "12500.000",
+        "855000000.00",
+    );
     h.pump_frames(4, 16.6);
     assert_eq!(
         h.window()
@@ -3680,16 +3713,29 @@ fn top_toolbar_ticker_colors_live_rich_tooltip_and_theme_locale_switch() {
         intl_palette.text_primary
     );
     {
-        let tc = h.window().text_content(tip_label).expect("equal tick live tip");
+        let tc = h
+            .window()
+            .text_content(tip_label)
+            .expect("equal tick live tip");
         assert_eq!(tc.spans[0].color, Some(intl_palette.text_primary));
     }
 
-    push("67000.00", "66500.00", "69120.50", "66400.00", "12600.5", "860000000.25");
+    push(
+        "67000.00",
+        "66500.00",
+        "69120.50",
+        "66400.00",
+        "12600.5",
+        "860000000.25",
+    );
     h.pump_until(Duration::from_secs(2), |harness| {
         harness.visible_texts().iter().any(|t| t == "66,500.00")
     });
     {
-        let tc = h.window().text_content(tip_label).expect("down tick live tip");
+        let tc = h
+            .window()
+            .text_content(tip_label)
+            .expect("down tick live tip");
         assert_eq!(
             tc.text.as_str(),
             "最新成交价：66,500.00\n24小时价差：-500.00\n24小时涨跌幅：-0.75%"
@@ -3824,15 +3870,20 @@ fn top_toolbar_narrow_width_progressive_hiding_no_clip_and_tooltip_dismiss() {
                 );
                 let r = harness.rect_of(tb.ticker_items[idx]);
                 assert!(
-                    r.origin.x.0 + r.size.width.0 <= strip_r.origin.x.0 + strip_r.size.width.0 + 1.0,
+                    r.origin.x.0 + r.size.width.0
+                        <= strip_r.origin.x.0 + strip_r.size.width.0 + 1.0,
                     "visible ticker item {idx} must never be half-clipped"
                 );
             }
         }
         assert!(node_visible(harness.window(), tb.status_holder));
         assert!(
-            find_node_by_a11y(harness.window(), accesskit::Role::ComboBox, "Candlestick interval")
-                .is_some()
+            find_node_by_a11y(
+                harness.window(),
+                accesskit::Role::ComboBox,
+                "Candlestick interval"
+            )
+            .is_some()
         );
         assert!(
             find_node_by_a11y(harness.window(), accesskit::Role::Button, "Indicators").is_some()
@@ -3853,7 +3904,10 @@ fn top_toolbar_narrow_width_progressive_hiding_no_clip_and_tooltip_dismiss() {
     for width in [650.0f32, 540.0, 460.0, 390.0, 300.0, 240.0] {
         h.resize(width, 640.0);
         let settled = h.pump_until_idle(10);
-        assert!(settled.idle, "resize to {width} must settle without oscillation");
+        assert!(
+            settled.idle,
+            "resize to {width} must settle without oscillation"
+        );
         let c = visible_count_and_assert_prefix(&h);
         counts.push(c);
         if c < 5 {
@@ -3864,7 +3918,10 @@ fn top_toolbar_narrow_width_progressive_hiding_no_clip_and_tooltip_dismiss() {
         }
     }
     for pair in counts.windows(2) {
-        assert!(pair[0] >= pair[1], "counts must decrease monotonically: {counts:?}");
+        assert!(
+            pair[0] >= pair[1],
+            "counts must decrease monotonically: {counts:?}"
+        );
     }
     assert_eq!(*counts.last().unwrap(), 0);
 
@@ -3977,11 +4034,10 @@ fn top_toolbar_ticker_persists_across_timeframe_switch_and_tab_warm_cache() {
                     .map(ListingInfo::unified_symbol)
                     .unwrap_or_else(|| sel.listing.symbol.clone())
             });
-            services.insert::<dyn CatalogReader>(
-                Arc::clone(&hub_for_setup) as Arc<dyn CatalogReader>,
-            );
+            services
+                .insert::<dyn CatalogReader>(Arc::clone(&hub_for_setup) as Arc<dyn CatalogReader>);
             services.insert::<dyn MarketDataSource>(
-                Arc::clone(&hub_for_setup) as Arc<dyn MarketDataSource>,
+                Arc::clone(&hub_for_setup) as Arc<dyn MarketDataSource>
             );
         },
     );
@@ -4196,9 +4252,8 @@ fn chart_style_selector_placement_localization_switching_and_persistence() {
         "Candlestick interval",
     )
     .expect("timeframe combobox");
-    let style_node =
-        find_node_by_a11y(h.window(), accesskit::Role::ComboBox, "Chart style")
-            .expect("chart style combobox");
+    let style_node = find_node_by_a11y(h.window(), accesskit::Role::ComboBox, "Chart style")
+        .expect("chart style combobox");
     let ind_node = find_node_by_a11y(h.window(), accesskit::Role::Button, "Indicators")
         .expect("indicators button");
 
@@ -4225,7 +4280,9 @@ fn chart_style_selector_placement_localization_switching_and_persistence() {
         assert_eq!(children.len(), 2);
         assert!(w.text_content(children[0]).is_none());
         assert_eq!(
-            w.image_content(children[0]).expect("style icon").resource_id,
+            w.image_content(children[0])
+                .expect("style icon")
+                .resource_id,
             IconName::ChartCandles.resource_id()
         );
         assert_eq!(w.a11y_value(style_node.id), Some("Candles"));
@@ -4269,7 +4326,11 @@ fn chart_style_selector_placement_localization_switching_and_persistence() {
     let mut prev_img = h.readback();
 
     let sequence = [
-        ("Hollow candles", IconName::ChartHollowCandles, ChartStyle::HollowCandles),
+        (
+            "Hollow candles",
+            IconName::ChartHollowCandles,
+            ChartStyle::HollowCandles,
+        ),
         ("Bars", IconName::ChartOhlcBars, ChartStyle::Bars),
         ("Line", IconName::ChartLine, ChartStyle::Line),
         ("Step line", IconName::ChartStepLine, ChartStyle::StepLine),
@@ -4312,7 +4373,10 @@ fn chart_style_selector_placement_localization_switching_and_persistence() {
         assert_eq!(h.window().a11y_value(updated.id), Some(label));
         let icon_node = h.window().children(updated.id)[0];
         assert_eq!(
-            h.window().image_content(icon_node).expect("icon").resource_id,
+            h.window()
+                .image_content(icon_node)
+                .expect("icon")
+                .resource_id,
             expected_icon.resource_id()
         );
 
@@ -4439,7 +4503,12 @@ fn live_candle_and_ticker_animation_zero_overshoot_breakout_new_bar_and_reduce_m
             "zero overshoot violated: ty={ty} outside [{end_ty}, {start_ty}]"
         );
     }
-    assert_region_changed(&start_img, mid_img.as_ref().unwrap(), main.plot_rect, 0.0002);
+    assert_region_changed(
+        &start_img,
+        mid_img.as_ref().unwrap(),
+        main.plot_rect,
+        0.0002,
+    );
     assert_region_changed(mid_img.as_ref().unwrap(), &end_img, main.plot_rect, 0.0002);
     assert_eq!(
         base_chart_builds_total(),

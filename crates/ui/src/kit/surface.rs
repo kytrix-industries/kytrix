@@ -15,6 +15,7 @@ pub struct CanvasRoot;
 
 impl CanvasRoot {
     pub fn mount(ctx: &mut UiContext<'_>, layout: LayoutStyle) -> NodeId {
+        ctx.window.set_clear_color(ctx.theme.palette.canvas);
         let root = ctx.root();
         ctx.set_layout_style(root, LayoutStyle::default().fill());
         ctx.mount_surface(root, SurfaceRole::Canvas, layout.fill())

@@ -430,7 +430,7 @@ fn render_market_page(out_dir: &Path) {
         build_registry().expect("registry"),
         doc,
         LogicalSize::new(px(1440.0), px(900.0)),
-        HeadlessBackend::WgpuAuto,
+        HeadlessBackend::Auto,
         move |_rt, services, host| {
             host.actions.format_instrument = Arc::new(move |sel| {
                 if sel.listing == btc_key_fmt {
@@ -884,7 +884,7 @@ fn render_intel_page(out_dir: &Path) {
         build_registry().expect("registry"),
         doc,
         LogicalSize::new(px(1440.0), px(900.0)),
-        HeadlessBackend::WgpuAuto,
+        HeadlessBackend::Auto,
         move |_rt, services, host| {
             services
                 .insert::<dyn KytrixDataSource>(Arc::clone(&hub_init) as Arc<dyn KytrixDataSource>);

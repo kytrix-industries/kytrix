@@ -125,11 +125,8 @@ impl InternedListing {
             )
             .to_ascii_uppercase(),
         );
-        let matches_coin_filter = listing_matches_tokens(
-            base_upper.as_str(),
-            search_haystack_upper.as_str(),
-            tokens,
-        );
+        let matches_coin_filter =
+            listing_matches_tokens(base_upper.as_str(), search_haystack_upper.as_str(), tokens);
         let price_decimals = if info.price_tick > Decimal::ZERO {
             info.price_decimals()
         } else {
@@ -370,7 +367,10 @@ impl StatsTracker {
         let base_ts = self.latest_event_ts_ms?;
         let elapsed_ms = ((frame_s - self.anchor_frame_s).max(0.0) * 1_000.0) as i64;
         let derived = base_ts.saturating_add(elapsed_ms);
-        Some(self.latest_clock_ms.map_or(derived, |prev| prev.max(derived)))
+        Some(
+            self.latest_clock_ms
+                .map_or(derived, |prev| prev.max(derived)),
+        )
     }
 
     fn record_event(
@@ -968,11 +968,7 @@ impl ForceOrderEngine {
         self.stats.effective_now_ms(frame_s)
     }
 
-    pub fn advance_stats_clock(
-        &mut self,
-        now_ms: i64,
-        active_window: StatsTimeWindow,
-    ) -> bool {
+    pub fn advance_stats_clock(&mut self, now_ms: i64, active_window: StatsTimeWindow) -> bool {
         self.stats.advance_clock(
             now_ms,
             active_window,

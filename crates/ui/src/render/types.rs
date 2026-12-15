@@ -23,6 +23,9 @@ pub trait RendererBackend {
     ) -> Result<RenderStats, RenderError> {
         self.render_frame(dl, motion, atlas)
     }
+    fn set_frame_damage(&mut self, _damage_px: Option<[u32; 4]>) {}
+    fn set_in_modal_loop(&mut self, _in_modal: bool) {}
     fn resize_surface(&mut self, _width: u32, _height: u32) {}
+    fn trim_idle_resources(&mut self) {}
     fn readback(&mut self) -> Result<RgbaImage, RenderError>;
 }

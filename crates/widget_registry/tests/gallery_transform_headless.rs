@@ -86,7 +86,7 @@ fn all_23_real_widgets_gallery_transform_sections_two_column_geometry_and_commit
         build_registry().expect("registry"),
         doc,
         LogicalSize::new(px(1360.0), px(860.0)),
-        HeadlessBackend::WgpuAuto,
+        HeadlessBackend::Auto,
         |_, _, _| {},
     );
     h.pump_until_idle(20);

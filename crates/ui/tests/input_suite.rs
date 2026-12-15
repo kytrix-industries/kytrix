@@ -39,7 +39,7 @@ fn type_str(app: &mut HeadlessApp, win: ui::tree::WindowId, text: &str) {
 
 #[test]
 fn placeholder_vertical_centering_and_live_clearing_at_125_dpi() {
-    let mut app = HeadlessApp::new(HeadlessBackend::WgpuAuto);
+    let mut app = HeadlessApp::new(HeadlessBackend::Auto);
     let win = app
         .create_window(
             "input-placeholder-125",
@@ -154,7 +154,7 @@ fn placeholder_vertical_centering_and_live_clearing_at_125_dpi() {
 
 #[test]
 fn middle_insertion_backspace_delete_selection_clipboard_and_submit() {
-    let mut app = HeadlessApp::new(HeadlessBackend::WgpuAuto);
+    let mut app = HeadlessApp::new(HeadlessBackend::Auto);
     let win = app
         .create_window(
             "input-editing",
@@ -250,7 +250,7 @@ fn middle_insertion_backspace_delete_selection_clipboard_and_submit() {
 
 #[test]
 fn hover_and_focused_border_priority_and_variants() {
-    let mut app = HeadlessApp::new(HeadlessBackend::WgpuAuto);
+    let mut app = HeadlessApp::new(HeadlessBackend::Auto);
     let win = app
         .create_window(
             "focus-priority",
@@ -423,8 +423,8 @@ fn render_input_showcase(backend: HeadlessBackend) -> RgbaImage {
 
 #[test]
 fn input_refactor_wgpu_125_dpi_visual_parity() {
-    let cpu = render_input_showcase(HeadlessBackend::WgpuAuto);
-    let gpu = render_input_showcase(HeadlessBackend::WgpuAuto);
+    let cpu = render_input_showcase(HeadlessBackend::Auto);
+    let gpu = render_input_showcase(HeadlessBackend::Auto);
     assert_eq!(cpu.width, 550);
     assert_eq!(cpu.height, 275);
     let diff = cpu.diff(&gpu, 12).expect("parity");

@@ -42,7 +42,7 @@ use crate::{
 
 #[test]
 fn popup_modal_dismissible_and_submenu_cascade_and_pointer_capture_cleanup() {
-    let mut headless = HeadlessApp::new(HeadlessBackend::WgpuAuto);
+    let mut headless = HeadlessApp::new(HeadlessBackend::Auto);
     let win = headless
         .create_window(
             "interaction",
@@ -151,7 +151,7 @@ fn popup_modal_dismissible_and_submenu_cascade_and_pointer_capture_cleanup() {
 
 #[test]
 fn a11y_zero_cost_gate_and_accesskit_consumer_validation() {
-    let mut headless = HeadlessApp::new(HeadlessBackend::WgpuAuto);
+    let mut headless = HeadlessApp::new(HeadlessBackend::Auto);
     let win = headless
         .create_window(
             "Kytrix A11y Window",
@@ -192,7 +192,7 @@ fn a11y_zero_cost_gate_and_accesskit_consumer_validation() {
 
 #[test]
 fn wgpu_showcase_zero_idle_and_motion_only_gates() {
-    let mut app = HeadlessApp::new(HeadlessBackend::WgpuAuto);
+    let mut app = HeadlessApp::new(HeadlessBackend::Auto);
     let win = app
         .create_window(
             "Showcase WGPU",
@@ -218,7 +218,7 @@ fn wgpu_showcase_zero_idle_and_motion_only_gates() {
     img.save_png(&tmp_png).unwrap();
     let _ = std::fs::remove_file(&tmp_png);
 
-    let mut sw_app = HeadlessApp::new(HeadlessBackend::WgpuSoftware);
+    let mut sw_app = HeadlessApp::new(HeadlessBackend::Software);
     if let Ok(sw_win) = sw_app.create_window(
         "Showcase SW",
         LogicalSize::new(px(640.0), px(400.0)),
@@ -482,7 +482,7 @@ fn build_showcase_scene(headless: &mut HeadlessApp, win: WindowId) -> NodeId {
 
 #[test]
 fn direct_window_event_mutation_capture_release_hover_and_self_removal() {
-    let mut app = HeadlessApp::new(HeadlessBackend::WgpuAuto);
+    let mut app = HeadlessApp::new(HeadlessBackend::Auto);
     let win = app
         .create_window(
             "direct-window-dispatch",
@@ -637,7 +637,7 @@ fn direct_window_event_mutation_capture_release_hover_and_self_removal() {
 
 #[test]
 fn popup_exit_freezes_position_clears_a11y_and_owner_lifecycle() {
-    let mut app = HeadlessApp::new(HeadlessBackend::WgpuAuto);
+    let mut app = HeadlessApp::new(HeadlessBackend::Auto);
     let win = app
         .create_window(
             "popup-freeze-test",
@@ -796,7 +796,7 @@ fn popup_exit_freezes_position_clears_a11y_and_owner_lifecycle() {
 }
 
 fn build_focus_app() -> (HeadlessApp, WindowId, Vec<NodeId>, NodeId, NodeId, NodeId) {
-    let mut app = HeadlessApp::new(HeadlessBackend::WgpuAuto);
+    let mut app = HeadlessApp::new(HeadlessBackend::Auto);
     let win = app
         .create_window(
             "focus-prop",
@@ -1021,7 +1021,7 @@ fn bounded_model_check_popup_stack_modal_protection_bfs() {
     visited.insert(Vec::new());
     queue.push_back(Vec::new());
 
-    let mut app = HeadlessApp::new(HeadlessBackend::WgpuAuto);
+    let mut app = HeadlessApp::new(HeadlessBackend::Auto);
     let win = app
         .create_window(
             "popup-bfs",
@@ -1196,7 +1196,7 @@ fn bounded_model_check_popup_stack_modal_protection_bfs() {
 
 #[test]
 fn a11y_structural_axioms_dispatcher_and_pacer_invariants() {
-    let mut app = HeadlessApp::new(HeadlessBackend::WgpuAuto);
+    let mut app = HeadlessApp::new(HeadlessBackend::Auto);
     let win = app
         .create_window(
             "a11y-axioms",
@@ -1560,7 +1560,7 @@ fn a11y_incremental_pruning_scroll_chart_disabled_and_defaults() {
 
 #[test]
 fn interaction_complete_routing_focus_popups_scroll_and_lca() {
-    let mut app = HeadlessApp::new(HeadlessBackend::WgpuAuto);
+    let mut app = HeadlessApp::new(HeadlessBackend::Auto);
     let win = app
         .create_window(
             "interaction-cov",
@@ -2089,7 +2089,7 @@ fn a11y_incremental_nested_subtrees_reparent_and_hide_consumer_invariants() {
             .is_some()
     };
 
-    let mut headless = HeadlessApp::new(HeadlessBackend::WgpuAuto);
+    let mut headless = HeadlessApp::new(HeadlessBackend::Auto);
     let win = headless
         .create_window(
             "a11y-incremental",
@@ -2298,7 +2298,7 @@ fn popup_placement_align_start_and_end_with_clamp_and_flip() {
 
 #[test]
 fn scroll_pages_shift_horizontal_and_horizontal_fallback_routing() {
-    let mut app = HeadlessApp::new(HeadlessBackend::WgpuAuto);
+    let mut app = HeadlessApp::new(HeadlessBackend::Auto);
     let win = app
         .create_window(
             "scroll-routing",
@@ -2554,4 +2554,143 @@ fn scroll_pages_shift_horizontal_and_horizontal_fallback_routing() {
     );
     assert!(nested_shift.scroll_changed);
     assert!((app.window(win).unwrap().scroll_offset(nested_h).x.0 - 90.0).abs() < 0.5);
+
+    let zero_scroll = app.inject_input(
+        win,
+        InputKind::Scroll {
+            position: LogicalPoint::new(px(50.0), px(50.0)),
+            delta: ScrollDelta::Pixels(LogicalPoint::ZERO),
+            phase: ScrollPhase::Update,
+            modifiers: Modifiers::empty(),
+        },
+    );
+    assert!(!zero_scroll.handled);
+    assert!(zero_scroll.target.is_some());
+
+    let shift_lines_y = app.inject_input(
+        win,
+        InputKind::Scroll {
+            position: LogicalPoint::new(px(160.0), px(20.0)),
+            delta: ScrollDelta::Lines { x: 0.0, y: 1.0 },
+            phase: ScrollPhase::Update,
+            modifiers: Modifiers::SHIFT,
+        },
+    );
+    assert!(shift_lines_y.scroll_changed);
+    let _shift_lines_xy = app.inject_input(
+        win,
+        InputKind::Scroll {
+            position: LogicalPoint::new(px(160.0), px(20.0)),
+            delta: ScrollDelta::Lines { x: 1.0, y: 1.0 },
+            phase: ScrollPhase::Update,
+            modifiers: Modifiers::SHIFT,
+        },
+    );
+
+    let (both_box, outer_h, inner_h) = {
+        let w = app.window_mut(win).unwrap();
+        let root = w.root();
+        let both_box = w
+            .create_box(
+                root,
+                LayoutStyle::default()
+                    .absolute()
+                    .inset_xy(px(240.0), px(10.0))
+                    .size(px(100.0), px(100.0))
+                    .overflow_scroll(),
+                VisualStyle::default(),
+            )
+            .unwrap();
+        w.enable_scroll(both_box, ScrollAxes::Both);
+        let _ = w
+            .create_box(
+                both_box,
+                LayoutStyle::default()
+                    .size(px(400.0), px(400.0))
+                    .flex_shrink(0.0),
+                VisualStyle::default(),
+            )
+            .unwrap();
+
+        let outer_h = w
+            .create_box(
+                root,
+                LayoutStyle::default()
+                    .absolute()
+                    .inset_xy(px(10.0), px(300.0))
+                    .size(px(120.0), px(60.0))
+                    .overflow_scroll(),
+                VisualStyle::default(),
+            )
+            .unwrap();
+        w.enable_scroll(outer_h, ScrollAxes::Horizontal);
+        let mid = w
+            .create_box(
+                outer_h,
+                LayoutStyle::default()
+                    .size(px(400.0), px(60.0))
+                    .flex_shrink(0.0),
+                VisualStyle::default(),
+            )
+            .unwrap();
+        let inner_h = w
+            .create_box(
+                mid,
+                LayoutStyle::default()
+                    .size(px(100.0), px(60.0))
+                    .flex_shrink(0.0)
+                    .overflow_scroll(),
+                VisualStyle::default(),
+            )
+            .unwrap();
+        w.enable_scroll(inner_h, ScrollAxes::Horizontal);
+        let _ = w
+            .create_box(
+                inner_h,
+                LayoutStyle::default()
+                    .size(px(150.0), px(60.0))
+                    .flex_shrink(0.0),
+                VisualStyle::default(),
+            )
+            .unwrap();
+        (both_box, outer_h, inner_h)
+    };
+    app.step_window(win, 16.0).unwrap();
+
+    let both_page = app.inject_input(
+        win,
+        InputKind::Scroll {
+            position: LogicalPoint::new(px(280.0), px(50.0)),
+            delta: ScrollDelta::Pages { x: 0.5, y: 0.5 },
+            phase: ScrollPhase::Update,
+            modifiers: Modifiers::empty(),
+        },
+    );
+    assert!(both_page.scroll_changed);
+    let _ = both_box;
+
+    let _ = app
+        .window_mut(win)
+        .unwrap()
+        .set_scroll_offset(inner_h, LogicalPoint::new(px(50.0), px(0.0)));
+    let chained_h = app.inject_input(
+        win,
+        InputKind::Scroll {
+            position: LogicalPoint::new(px(50.0), px(330.0)),
+            delta: ScrollDelta::Pixels(LogicalPoint::new(px(0.0), px(120.0))),
+            phase: ScrollPhase::Update,
+            modifiers: Modifiers::empty(),
+        },
+    );
+    assert!(chained_h.scroll_changed);
+    assert!(app.window(win).unwrap().scroll_offset(outer_h).x.0 > 0.0);
+    let _ = app.inject_input(
+        win,
+        InputKind::Scroll {
+            position: LogicalPoint::new(px(50.0), px(330.0)),
+            delta: ScrollDelta::Pixels(LogicalPoint::new(px(0.0), px(999.0))),
+            phase: ScrollPhase::Update,
+            modifiers: Modifiers::empty(),
+        },
+    );
 }

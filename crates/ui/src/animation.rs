@@ -463,29 +463,25 @@ impl AnimationTimeline {
             .get(&node)
             .and_then(|list| list.iter().find_map(|&(p, h)| (p == prop).then_some(h)))
         {
-            let mut unchanged = false;
-            let mut was_running = false;
-            if let Some(e) = self.tracks.get_mut(h.index, h.generation) {
-                if e.finished && (e.current.as_scalar() - v).abs() <= 1e-5 {
-                    unchanged = true;
-                } else {
-                    was_running = !e.finished;
-                    e.start_s = self.now_s;
-                    e.delay_s = 0.0;
-                    e.current = AnimationValue::Scalar(v);
-                    e.velocity = 0.0;
-                    e.finished = true;
-                    e.state = TrackState::Timed(
-                        0.0,
-                        Easing::Linear,
-                        RepeatMode::Once,
-                        TimedKind::Scalar(v, v),
-                    );
-                }
-            }
-            if unchanged {
+            let e = self
+                .tracks
+                .get_mut(h.index, h.generation)
+                .expect("bound animation track");
+            if e.finished && (e.current.as_scalar() - v).abs() <= 1e-5 {
                 return false;
             }
+            let was_running = !e.finished;
+            e.start_s = self.now_s;
+            e.delay_s = 0.0;
+            e.current = AnimationValue::Scalar(v);
+            e.velocity = 0.0;
+            e.finished = true;
+            e.state = TrackState::Timed(
+                0.0,
+                Easing::Linear,
+                RepeatMode::Once,
+                TimedKind::Scalar(v, v),
+            );
             if was_running && let Some(pos) = self.active_running.iter().position(|&i| i == h.index)
             {
                 self.active_running.swap_remove(pos);
@@ -753,7 +749,8 @@ impl AnimationTimeline {
                             e.current = AnimationValue::Scalar(from + (to - from) * et);
                         }
                         TimedKind::Color(from, to) => {
-                            (e.current, e.velocity) = (AnimationValue::Color(from.lerp(to, et)), 0.0);
+                            (e.current, e.velocity) =
+                                (AnimationValue::Color(from.lerp(to, et)), 0.0);
                         }
                     }
                     e.finished = done;

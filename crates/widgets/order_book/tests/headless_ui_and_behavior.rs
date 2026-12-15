@@ -1427,7 +1427,11 @@ fn body_top_toolbar_per_tab_isolation_and_display_modes() {
     harness.pump_frames(2, 16.6);
 
     let primary_pane = harness.primary_pane.clone();
-    assert!(activate_order_book_tab(&mut harness, &primary_pane, &eth_tab_id));
+    assert!(activate_order_book_tab(
+        &mut harness,
+        &primary_pane,
+        &eth_tab_id
+    ));
     harness.pump_until(Duration::from_secs(3), |h| {
         h.visible_texts().iter().any(|t| t.contains("3201.00"))
     });
@@ -1460,7 +1464,11 @@ fn body_top_toolbar_per_tab_isolation_and_display_modes() {
     assert_eq!(eth_cfg.price_step, None);
     assert_eq!(eth_cfg.window_size, None);
 
-    assert!(activate_order_book_tab(&mut harness, &primary_pane, &btc_tab_id));
+    assert!(activate_order_book_tab(
+        &mut harness,
+        &primary_pane,
+        &btc_tab_id
+    ));
     harness.pump_frames(3, 16.6);
     assert!(find_node_by_a11y(harness.window(), accesskit::Role::List, "Asks").is_none());
     assert!(find_node_by_a11y(harness.window(), accesskit::Role::List, "Bids").is_some());
@@ -1596,7 +1604,7 @@ fn range_mirror_hover_stability_under_live_deltas_scroll_rank_and_floating_card(
         registry,
         doc,
         LogicalSize::new(px(1200.0), px(780.0)),
-        HeadlessBackend::WgpuAuto,
+        HeadlessBackend::Auto,
         move |_rt, services, _host| register_hub(services, &hub_setup),
     );
     harness.primary_pane = right_pane;
@@ -2386,7 +2394,7 @@ fn multi_tab_warm_cache_workspace_restore_and_follow_group_sync() {
         registry,
         doc,
         LogicalSize::new(px(1280.0), px(800.0)),
-        HeadlessBackend::WgpuAuto,
+        HeadlessBackend::Auto,
         move |_runtime, services, _host| {
             register_hub(services, &hub_setup);
         },
@@ -2996,7 +3004,7 @@ fn pane_resize_maximize_and_mode_switches_keep_asks_bids_and_mid_bar_symmetric()
         registry,
         doc,
         LogicalSize::new(px(900.0), px(720.0)),
-        HeadlessBackend::WgpuAuto,
+        HeadlessBackend::Auto,
         move |_rt, services, _host| register_hub(services, &hub_setup),
     );
     harness.primary_pane = right_pane.clone();
@@ -3656,7 +3664,11 @@ fn headless_adaptive_dropdown_clean_labels_and_hyperliquid_effective_tick() {
     assert_eq!(extract_tab_config(&saved, 0).price_step, Some(dec("50")));
 
     let primary_pane = harness.primary_pane.clone();
-    assert!(activate_order_book_tab(&mut harness, &primary_pane, &sol_tab));
+    assert!(activate_order_book_tab(
+        &mut harness,
+        &primary_pane,
+        &sol_tab
+    ));
     harness.pump_until(Duration::from_secs(3), |h| {
         h.visible_texts().iter().any(|t| t.contains("150.01"))
     });
@@ -3676,7 +3688,11 @@ fn headless_adaptive_dropdown_clean_labels_and_hyperliquid_effective_tick() {
     assert_contains_text(harness.window(), "150.05");
     assert_contains_text(harness.window(), "150.10");
 
-    assert!(activate_order_book_tab(&mut harness, &primary_pane, &usdc_tab));
+    assert!(activate_order_book_tab(
+        &mut harness,
+        &primary_pane,
+        &usdc_tab
+    ));
     harness.pump_until(Duration::from_secs(3), |h| {
         h.visible_texts().iter().any(|t| t.contains("1.0001"))
     });
@@ -3793,7 +3809,7 @@ fn headless_same_tab_instrument_replacement_resets_step_and_reload_restores() {
         reg_reload,
         saved_doc,
         LogicalSize::new(px(420.0), px(760.0)),
-        HeadlessBackend::WgpuAuto,
+        HeadlessBackend::Auto,
         move |_rt, services, _host| register_hub(services, &hub_b),
     );
     harness_b.pump_until(Duration::from_secs(3), |h| {
@@ -3898,7 +3914,7 @@ fn headless_same_tab_instrument_replacement_resets_step_and_reload_restores() {
         reg_follow,
         follow_doc,
         LogicalSize::new(px(900.0), px(720.0)),
-        HeadlessBackend::WgpuAuto,
+        HeadlessBackend::Auto,
         move |_rt, services, _host| register_hub(services, &hub_c),
     );
     harness_c.primary_pane = right_pane.clone();
@@ -4617,7 +4633,7 @@ fn headless_cross_venue_follow_group_non_destructive_window_clamp() {
         reg,
         doc,
         LogicalSize::new(px(960.0), px(720.0)),
-        HeadlessBackend::WgpuAuto,
+        HeadlessBackend::Auto,
         move |_rt, services, _host| register_hub(services, &hub_setup),
     );
     harness.primary_pane = right_pane.clone();
@@ -4688,10 +4704,7 @@ fn headless_cross_venue_follow_group_non_destructive_window_clamp() {
 
     let switch_left = |h: &mut WidgetTestHarness, sel: InstrumentSelection| {
         assert!(replace_order_book_tab_selection(
-            h,
-            &left_pane,
-            &left_tab,
-            sel,
+            h, &left_pane, &left_tab, sel,
         ));
     };
 

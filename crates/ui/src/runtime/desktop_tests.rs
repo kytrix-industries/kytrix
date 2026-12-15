@@ -29,9 +29,14 @@ struct MockHost {
     size: LogicalSize,
     scale: ScaleFactor,
     maximized: bool,
+    is_minimized: bool,
+    in_modal: bool,
     close_requested: bool,
     dispatcher: Dispatcher,
-    pump_steps: VecDeque<(bool, Option<(LogicalSize, ScaleFactor)>)>,
+    pump_steps: VecDeque<bool>,
+    minimized_steps: VecDeque<bool>,
+    modal_steps: VecDeque<bool>,
+    sleep_per_wait_ms: u64,
     input_batches: VecDeque<Vec<InputKind>>,
     a11y_batches: VecDeque<Vec<ActionRequest>>,
     opened_urls: Vec<String>,
@@ -52,9 +57,14 @@ impl MockHost {
             size: LogicalSize::new(px(640.0), px(400.0)),
             scale: ScaleFactor::new(1.25),
             maximized: false,
+            is_minimized: false,
+            in_modal: false,
             close_requested: false,
             dispatcher: Dispatcher::new(),
             pump_steps: VecDeque::new(),
+            minimized_steps: VecDeque::new(),
+            modal_steps: VecDeque::new(),
+            sleep_per_wait_ms: 0,
             input_batches: VecDeque::new(),
             a11y_batches: VecDeque::new(),
             opened_urls: Vec::new(),
@@ -83,6 +93,9 @@ impl PlatformHost for MockHost {
     }
     fn is_maximized(&self) -> bool {
         self.maximized
+    }
+    fn is_minimized(&self) -> bool {
+        self.is_minimized
     }
     fn close_requested(&self) -> bool {
         self.close_requested
@@ -125,21 +138,14 @@ impl PlatformHost for MockHost {
     fn drain_a11y_actions(&mut self) -> Vec<ActionRequest> {
         self.a11y_batches.pop_front().unwrap_or_default()
     }
-    fn pump_with_live_resize(
-        &mut self,
-        on_resize: &mut dyn FnMut(LogicalSize, ScaleFactor) -> ChromeLayout,
-    ) -> bool {
-        if let Some((alive, resize)) = self.pump_steps.pop_front() {
-            if let Some((sz, sc)) = resize {
-                self.size = sz;
-                self.scale = sc;
-                let chrome = on_resize(sz, sc);
-                self.chrome_layouts.push(chrome);
-            }
-            alive
-        } else {
-            false
+    fn pump(&mut self) -> bool {
+        if let Some(min) = self.minimized_steps.pop_front() {
+            self.is_minimized = min;
         }
+        if let Some(modal) = self.modal_steps.pop_front() {
+            self.in_modal = modal;
+        }
+        self.pump_steps.pop_front().unwrap_or(false)
     }
     fn minimize(&mut self) {
         self.minimized += 1;
@@ -152,14 +158,21 @@ impl PlatformHost for MockHost {
         self.closed += 1;
         self.close_requested = true;
     }
+    fn is_in_modal_loop(&self) -> bool {
+        self.in_modal
+    }
     fn wait_for_next_frame(&mut self, active: bool, wait_ms: f64) {
         self.waits.push((active, wait_ms));
+        if self.sleep_per_wait_ms > 0 {
+            std::thread::sleep(std::time::Duration::from_millis(self.sleep_per_wait_ms));
+        }
     }
 }
 
 struct MockRenderer {
     renders: usize,
     resizes: Vec<(u32, u32)>,
+    trim_calls: usize,
     fence: u64,
     fail_render: bool,
 }
@@ -169,6 +182,7 @@ impl MockRenderer {
         Self {
             renders: 0,
             resizes: Vec::new(),
+            trim_calls: 0,
             fence: 0,
             fail_render: false,
         }
@@ -181,6 +195,9 @@ impl RendererBackend for MockRenderer {
     }
     fn resize_surface(&mut self, w: u32, h: u32) {
         self.resizes.push((w, h));
+    }
+    fn trim_idle_resources(&mut self) {
+        self.trim_calls += 1;
     }
     fn render_frame(
         &mut self,
@@ -314,16 +331,14 @@ impl WindowDelegate for MockDelegate {
 #[test]
 fn desktop_app_run_with_host_exercises_commands_inputs_resize_and_pacing() {
     let mut host = MockHost::new();
-    host.pump_steps.push_back((
-        true,
-        Some((
-            LogicalSize::new(px(700.0), px(420.0)),
-            ScaleFactor::new(1.5),
-        )),
-    ));
-    host.pump_steps.push_back((true, None));
-    host.pump_steps.push_back((true, None));
-    host.pump_steps.push_back((true, None));
+    host.pump_steps.push_back(true);
+    host.pump_steps.push_back(true);
+    host.pump_steps.push_back(true);
+    host.pump_steps.push_back(true);
+    host.input_batches.push_back(vec![InputKind::WindowResized {
+        size: LogicalSize::new(px(700.0), px(420.0)),
+        scale: ScaleFactor::new(1.5),
+    }]);
     host.input_batches.push_back(vec![
         InputKind::WindowResized {
             size: LogicalSize::new(px(720.0), px(440.0)),
@@ -360,6 +375,7 @@ fn desktop_app_run_with_host_exercises_commands_inputs_resize_and_pacing() {
         HostCommand::SetDarkMode(false),
     ]);
     delegate.command_batches.push_back(vec![]);
+    delegate.command_batches.push_back(vec![]);
     delegate
         .command_batches
         .push_back(vec![HostCommand::CloseWindow]);
@@ -377,7 +393,7 @@ fn desktop_app_run_with_host_exercises_commands_inputs_resize_and_pacing() {
     assert_eq!(host.minimized, 1);
     assert_eq!(host.toggled_maximize, 1);
     assert_eq!(host.closed, 1);
-    assert!(renderer.resizes.len() >= 3);
+    assert_eq!(renderer.resizes, vec![(1050, 630), (1440, 880)]);
     assert!(host.waits.iter().any(|&(active, _)| active));
     assert!(host.waits.iter().any(|&(active, _)| !active));
     assert!(!host.chrome_layouts.is_empty());
@@ -389,9 +405,103 @@ fn desktop_app_run_with_host_exercises_commands_inputs_resize_and_pacing() {
 }
 
 #[test]
+fn desktop_app_coalesces_resize_burst_and_skips_minimized_rendering() {
+    let mut host = MockHost::new();
+    host.pump_steps
+        .extend([true, true, true, true, true, false]);
+    host.minimized_steps
+        .extend([false, true, true, false, false]);
+    let burst: Vec<InputKind> = (0..50)
+        .map(|i| InputKind::WindowResized {
+            size: LogicalSize::new(px(300.0 + i as f32), px(200.0 + i as f32)),
+            scale: ScaleFactor::ONE,
+        })
+        .collect();
+    host.input_batches.push_back(burst);
+    host.input_batches.push_back(vec![]);
+    host.input_batches.push_back(vec![]);
+    host.input_batches.push_back(vec![]);
+    host.input_batches.push_back(vec![]);
+
+    struct MutatingDelegate {
+        ticks: usize,
+        resizes_seen: usize,
+    }
+
+    impl WindowDelegate for MutatingDelegate {
+        fn mount(
+            &mut self,
+            _window: &mut Window,
+            _reactive: &mut ReactiveRuntime,
+            _ctx: &RuntimeContext,
+        ) {
+        }
+        fn handle_input(
+            &mut self,
+            window: &mut Window,
+            _reactive: &mut ReactiveRuntime,
+            input: &InputKind,
+        ) -> bool {
+            if matches!(input, InputKind::WindowResized { .. }) {
+                self.resizes_seen += 1;
+            }
+            window.handle_input(input).handled
+        }
+        fn tick(
+            &mut self,
+            window: &mut Window,
+            _reactive: &mut ReactiveRuntime,
+            _dt_s: f64,
+        ) -> bool {
+            self.ticks += 1;
+            if self.ticks == 2 {
+                window.set_clear_color(crate::color::Color::hex(0x112233));
+            }
+            self.ticks <= 3
+        }
+        fn chrome_regions(&self, _window: &Window) -> ChromeRegions {
+            ChromeRegions::default()
+        }
+        fn current_cursor(&self) -> Cursor {
+            Cursor::Default
+        }
+        fn set_maximized(&mut self, _maximized: bool) {}
+        fn drain_host_commands(&mut self) -> Vec<HostCommand> {
+            Vec::new()
+        }
+        fn shutdown(&mut self) {}
+    }
+
+    let mut delegate = MutatingDelegate {
+        ticks: 0,
+        resizes_seen: 0,
+    };
+    let mut renderer = MockRenderer::new();
+    DesktopApp::run_with_host(
+        &mut host,
+        &mut renderer,
+        &WindowConfig::default(),
+        &mut delegate,
+    )
+    .unwrap();
+
+    assert_eq!(renderer.resizes, vec![(349, 249)]);
+    assert_eq!(delegate.resizes_seen, 1);
+    assert_eq!(delegate.ticks, 5);
+    assert_eq!(renderer.renders, 2);
+    assert_eq!(
+        host.waits
+            .iter()
+            .filter(|&&(active, ms)| !active && (ms - 250.0).abs() < 1e-6)
+            .count(),
+        3
+    );
+}
+
+#[test]
 fn desktop_app_exits_on_close_input_and_pump_exit() {
     let mut host = MockHost::new();
-    host.pump_steps.push_back((true, None));
+    host.pump_steps.push_back(true);
     host.input_batches
         .push_back(vec![InputKind::CloseRequested]);
     let mut delegate = MockDelegate::new();
@@ -407,7 +517,7 @@ fn desktop_app_exits_on_close_input_and_pump_exit() {
     assert_eq!(delegate.inputs_seen, 1);
 
     let mut host2 = MockHost::new();
-    host2.pump_steps.push_back((false, None));
+    host2.pump_steps.push_back(false);
     let mut delegate2 = MockDelegate::new();
     let mut renderer2 = MockRenderer::new();
     DesktopApp::run_with_host(
@@ -435,7 +545,7 @@ fn desktop_app_exits_on_close_input_and_pump_exit() {
     assert_eq!(disp.run_pending(), 2);
 
     let mut host3 = MockHost::new();
-    host3.pump_steps.push_back((true, None));
+    host3.pump_steps.push_back(true);
     let mut delegate3 = MockDelegate::new();
     let mut fail_renderer = MockRenderer::new();
     fail_renderer.fail_render = true;
@@ -492,7 +602,243 @@ fn desktop_app_exits_on_close_input_and_pump_exit() {
         ..WindowConfig::default()
     };
     #[cfg(target_os = "windows")]
-    DesktopApp::run(cfg_close, CloseNowDelegate).unwrap();
+    {
+        let _lock = crate::platform::windows::window::WIN32_GUI_TEST_LOCK.lock();
+        DesktopApp::run(cfg_close, CloseNowDelegate).unwrap();
+    }
     #[cfg(not(target_os = "windows"))]
     let _ = DesktopApp::run(cfg_close, CloseNowDelegate);
+}
+
+#[test]
+fn desktop_app_flushes_layout_before_resize_input_and_tick_on_same_frame() {
+    struct SameFrameLayoutDelegate {
+        chart_pane: Option<NodeId>,
+        rects_in_resize_input: Vec<f32>,
+        rects_in_tick: Vec<(f32, f32)>,
+    }
+
+    impl WindowDelegate for SameFrameLayoutDelegate {
+        fn mount(
+            &mut self,
+            window: &mut Window,
+            _reactive: &mut ReactiveRuntime,
+            _ctx: &RuntimeContext,
+        ) {
+            let root = window.root();
+            let _ = window.set_layout_style(root, LayoutStyle::default().row().fill());
+            let _sidebar = window
+                .create_box(
+                    root,
+                    LayoutStyle::default().width(px(240.0)).height_percent(1.0),
+                    VisualStyle::default(),
+                )
+                .expect("sidebar");
+            let chart = window
+                .create_box(
+                    root,
+                    LayoutStyle::default().flex_grow(1.0).height_percent(1.0),
+                    VisualStyle::default(),
+                )
+                .expect("chart pane");
+            self.chart_pane = Some(chart);
+        }
+
+        fn handle_input(
+            &mut self,
+            window: &mut Window,
+            _reactive: &mut ReactiveRuntime,
+            input: &InputKind,
+        ) -> bool {
+            if matches!(input, InputKind::WindowResized { .. }) {
+                let rect = window
+                    .node_geometry(self.chart_pane.expect("chart pane"))
+                    .expect("chart geom")
+                    .world_rect;
+                self.rects_in_resize_input.push(rect.size.width.value());
+            }
+            window.handle_input(input).handled
+        }
+
+        fn tick(
+            &mut self,
+            window: &mut Window,
+            _reactive: &mut ReactiveRuntime,
+            _dt_s: f64,
+        ) -> bool {
+            let rect = window
+                .node_geometry(self.chart_pane.expect("chart pane"))
+                .expect("chart geom")
+                .world_rect;
+            self.rects_in_tick
+                .push((rect.size.width.value(), rect.size.height.value()));
+            false
+        }
+
+        fn chrome_regions(&self, _window: &Window) -> ChromeRegions {
+            ChromeRegions::default()
+        }
+
+        fn current_cursor(&self) -> Cursor {
+            Cursor::Default
+        }
+
+        fn set_maximized(&mut self, _maximized: bool) {}
+
+        fn drain_host_commands(&mut self) -> Vec<HostCommand> {
+            Vec::new()
+        }
+
+        fn shutdown(&mut self) {}
+    }
+
+    let mut host = MockHost::new();
+    host.size = LogicalSize::new(px(800.0), px(600.0));
+    host.pump_steps.extend([true, true, true]);
+    host.input_batches.push_back(vec![InputKind::WindowResized {
+        size: LogicalSize::new(px(800.0), px(600.0)),
+        scale: ScaleFactor::ONE,
+    }]);
+    host.input_batches.push_back(vec![InputKind::WindowResized {
+        size: LogicalSize::new(px(1200.0), px(760.0)),
+        scale: ScaleFactor::ONE,
+    }]);
+    host.input_batches.push_back(vec![InputKind::WindowResized {
+        size: LogicalSize::new(px(640.0), px(480.0)),
+        scale: ScaleFactor::ONE,
+    }]);
+
+    let mut renderer = MockRenderer::new();
+    let mut delegate = SameFrameLayoutDelegate {
+        chart_pane: None,
+        rects_in_resize_input: Vec::new(),
+        rects_in_tick: Vec::new(),
+    };
+    let cfg = WindowConfig {
+        size: LogicalSize::new(px(800.0), px(600.0)),
+        ..WindowConfig::default()
+    };
+
+    DesktopApp::run_with_host(&mut host, &mut renderer, &cfg, &mut delegate).expect("run");
+
+    assert_eq!(delegate.rects_in_resize_input, vec![560.0, 960.0, 400.0]);
+    assert_eq!(
+        delegate.rects_in_tick,
+        vec![(560.0, 600.0), (960.0, 760.0), (400.0, 480.0)]
+    );
+}
+
+#[test]
+fn desktop_app_defers_idle_trim_until_modal_ends_and_settle_delay_elapses() {
+    use std::time::Duration;
+
+    let mut host = MockHost::new();
+    host.sleep_per_wait_ms = 20;
+    host.pump_steps.extend([true, true, true, true]);
+    host.modal_steps.extend([true, true, false, false]);
+    host.input_batches.push_back(vec![InputKind::WindowResized {
+        size: LogicalSize::new(px(1400.0), px(900.0)),
+        scale: ScaleFactor::ONE,
+    }]);
+    host.input_batches.push_back(Vec::new());
+    host.input_batches.push_back(Vec::new());
+    host.input_batches.push_back(Vec::new());
+
+    let mut renderer = MockRenderer::new();
+    let mut delegate = MockDelegate::new();
+    let cfg = WindowConfig::default();
+
+    DesktopApp::run_with_host_trim(
+        &mut host,
+        &mut renderer,
+        &cfg,
+        &mut delegate,
+        Duration::from_millis(15),
+    )
+    .expect("run with trim");
+
+    assert_eq!(renderer.resizes, vec![(1400, 900)]);
+    assert_eq!(renderer.trim_calls, 1);
+}
+
+#[test]
+fn desktop_app_idle_wait_respects_tooltip_timer_deadline_and_standalone_scale_change() {
+    use crate::{event::Modifiers, math::LogicalPoint};
+
+    struct TimerDelegate {
+        target: Option<NodeId>,
+    }
+
+    impl WindowDelegate for TimerDelegate {
+        fn mount(
+            &mut self,
+            window: &mut Window,
+            _reactive: &mut ReactiveRuntime,
+            _ctx: &RuntimeContext,
+        ) {
+            let root = window.root();
+            let node = window
+                .create_box(
+                    root,
+                    LayoutStyle::default().size(px(120.0), px(80.0)),
+                    VisualStyle::default(),
+                )
+                .expect("tooltip target");
+            window.set_tooltip(node, Some(SmolStr::new_static("hello")));
+            self.target = Some(node);
+        }
+        fn handle_input(
+            &mut self,
+            window: &mut Window,
+            _reactive: &mut ReactiveRuntime,
+            input: &InputKind,
+        ) -> bool {
+            window.handle_input(input).handled
+        }
+        fn tick(
+            &mut self,
+            _window: &mut Window,
+            _reactive: &mut ReactiveRuntime,
+            _dt_s: f64,
+        ) -> bool {
+            false
+        }
+        fn chrome_regions(&self, _window: &Window) -> ChromeRegions {
+            ChromeRegions::default()
+        }
+        fn current_cursor(&self) -> Cursor {
+            Cursor::Default
+        }
+        fn set_maximized(&mut self, _maximized: bool) {}
+        fn drain_host_commands(&mut self) -> Vec<HostCommand> {
+            Vec::new()
+        }
+        fn shutdown(&mut self) {}
+    }
+
+    let mut host = MockHost::new();
+    host.pump_steps.extend([true, true, true, true, false]);
+    host.input_batches.push_back(vec![
+        InputKind::WindowScaleChanged {
+            scale: ScaleFactor::new(1.5),
+        },
+        InputKind::PointerMove {
+            position: LogicalPoint::new(px(20.0), px(20.0)),
+            modifiers: Modifiers::empty(),
+        },
+    ]);
+    host.input_batches.push_back(Vec::new());
+    host.input_batches.push_back(Vec::new());
+    host.input_batches.push_back(Vec::new());
+
+    let mut renderer = MockRenderer::new();
+    let mut delegate = TimerDelegate { target: None };
+    let cfg = WindowConfig::default();
+
+    DesktopApp::run_with_host(&mut host, &mut renderer, &cfg, &mut delegate).expect("timer run");
+    assert!(
+        host.waits
+            .iter()
+            .any(|&(active, ms)| !active && ms <= 250.0)
+    );
 }

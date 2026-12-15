@@ -497,12 +497,7 @@ impl ChartViewport {
         self.apply_y_scale_factor(pane, current_range, factor)
     }
 
-    fn apply_y_scale_factor(
-        &mut self,
-        pane: PaneId,
-        base_range: (f64, f64),
-        factor: f64,
-    ) -> bool {
+    fn apply_y_scale_factor(&mut self, pane: PaneId, base_range: (f64, f64), factor: f64) -> bool {
         if !(base_range.0.is_finite() && base_range.1.is_finite() && factor.is_finite()) {
             return false;
         }

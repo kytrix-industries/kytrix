@@ -546,6 +546,7 @@ impl BatchPlan {
             atlas_upload_bytes,
             frame_time_us,
             backend_name,
+            skipped: false,
         }
     }
 }

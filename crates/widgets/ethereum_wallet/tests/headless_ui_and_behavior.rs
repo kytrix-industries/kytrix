@@ -1037,7 +1037,7 @@ fn timezone_locale_reduce_motion_standard_gates_and_warm_cache_restore() {
         registry,
         doc,
         LogicalSize::new(px(1280.0), px(800.0)),
-        HeadlessBackend::WgpuAuto,
+        HeadlessBackend::Auto,
         move |_rt, services, host| {
             let source = Arc::new(TestSource::new(
                 vec![wallet_selection(ADDR_CANON_A, 1)],

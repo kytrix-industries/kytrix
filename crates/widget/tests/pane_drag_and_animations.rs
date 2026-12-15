@@ -225,7 +225,8 @@ impl Widget for MockTabbedWidget {
         if self.reject_merge {
             return false;
         }
-        self.tabs.accept_merge(payload, drop_pos, &mut self.body, ctx)
+        self.tabs
+            .accept_merge(payload, drop_pos, &mut self.body, ctx)
     }
 
     fn config(&self) -> Self::Config {
@@ -285,7 +286,7 @@ impl DragHarness {
             .enable_all()
             .build()
             .expect("rt");
-        let mut headless = HeadlessApp::new(HeadlessBackend::WgpuAuto);
+        let mut headless = HeadlessApp::new(HeadlessBackend::Auto);
         let win = headless
             .create_window(
                 "Pane Drag Test",
@@ -1095,9 +1096,11 @@ fn tab_drag_out_capsule_preview_split_and_cancel() {
         h.manager
             .stage_mut()
             .with_pane_widget(&pane_a, window, reactive, &h.host, |any, ctx| {
-                any.downcast_mut::<MockTabbedWidget>()
-                    .expect("w")
-                    .add_tab(Some(make_selection('b')), true, ctx)
+                any.downcast_mut::<MockTabbedWidget>().expect("w").add_tab(
+                    Some(make_selection('b')),
+                    true,
+                    ctx,
+                )
             })
             .expect("tab b")
     };
@@ -1883,7 +1886,10 @@ fn pointer_single_tab_drag_guards_edges_incompatible_and_rejected_targets_then_m
     let src_rect = h.pane_rect(&src);
 
     h.pointer_down(tab_pt);
-    h.pointer_move(LogicalPoint::new(px(tab_pt.x.value()), px(tab_pt.y.value() + 50.0)));
+    h.pointer_move(LogicalPoint::new(
+        px(tab_pt.x.value()),
+        px(tab_pt.y.value() + 50.0),
+    ));
     assert_eq!(
         h.manager
             .drag_state(h.headless.window(h.win).expect("win"))
@@ -1936,7 +1942,10 @@ fn pointer_single_tab_drag_guards_edges_incompatible_and_rejected_targets_then_m
         .set_reject_merge(false);
 
     h.pointer_down(tab_pt);
-    h.pointer_move(LogicalPoint::new(px(tab_pt.x.value()), px(tab_pt.y.value() + 50.0)));
+    h.pointer_move(LogicalPoint::new(
+        px(tab_pt.x.value()),
+        px(tab_pt.y.value() + 50.0),
+    ));
     h.pointer_move(dst_rect.center());
     let snap = h.manager.drag_state(h.headless.window(h.win).expect("win"));
     assert_eq!(snap.preview_pane.as_ref(), Some(&dst));
@@ -1945,7 +1954,10 @@ fn pointer_single_tab_drag_guards_edges_incompatible_and_rejected_targets_then_m
     h.pump_until_settled(35);
 
     assert_eq!(h.manager.stage().pane_count(), 3);
-    assert_eq!(h.manager.stage().tree().ratio(outer_split), outer_ratio_before);
+    assert_eq!(
+        h.manager.stage().tree().ratio(outer_split),
+        outer_ratio_before
+    );
     assert!(
         h.manager
             .stage()

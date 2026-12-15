@@ -410,7 +410,12 @@ fn perf_gate_suite() {
             } else {
                 &hub.bin_keys[(i as usize) % hub.bin_keys.len()]
             };
-            seed.push(make_order(key, i, 1_700_000_000_000 + (i as i64) * 50, is_okx));
+            seed.push(make_order(
+                key,
+                i,
+                1_700_000_000_000 + (i as i64) * 50,
+                is_okx,
+            ));
         }
         engine.ingest_live_batch(&seed, 0.0, &mut flash, &mut audio);
 
@@ -474,7 +479,12 @@ fn perf_gate_suite() {
             } else {
                 &hub.bin_keys[(i as usize) % hub.bin_keys.len()]
             };
-            bulk.push(make_order(key, i, 1_700_000_000_000 + (i as i64) * 300, is_okx));
+            bulk.push(make_order(
+                key,
+                i,
+                1_700_000_000_000 + (i as i64) * 300,
+                is_okx,
+            ));
         }
         stats_engine.ingest_live_batch(&bulk, 0.0, &mut flash, &mut audio);
         let mut st_toggle = false;
@@ -493,7 +503,11 @@ fn perf_gate_suite() {
                     black_box(MinNotionalFilter::All),
                 );
             }
-            black_box(stats_engine.window_summary(StatsTimeWindow::Hour1).total_usd);
+            black_box(
+                stats_engine
+                    .window_summary(StatsTimeWindow::Hour1)
+                    .total_usd,
+            );
         });
         metrics.push(Metric {
             name: "force_order_engine_stats_window_recalc_10k_us",
@@ -531,7 +545,7 @@ fn perf_gate_suite() {
         registry,
         doc,
         LogicalSize::new(px(720.0), px(760.0)),
-        HeadlessBackend::WgpuAuto,
+        HeadlessBackend::Auto,
         move |_, services, _| {
             services.insert::<dyn CatalogReader>(Arc::clone(&hub_setup) as Arc<dyn CatalogReader>);
             services.insert::<dyn MarketDataSource>(
@@ -548,10 +562,15 @@ fn perf_gate_suite() {
         } else {
             &hub.bin_keys[(i as usize) % hub.bin_keys.len()]
         };
-        hub.push(is_okx, make_order(key, i, 1_700_000_000_000 + (i as i64) * 50, is_okx));
+        hub.push(
+            is_okx,
+            make_order(key, i, 1_700_000_000_000 + (i as i64) * 50, is_okx),
+        );
     }
     harness.pump_until(Duration::from_secs(3), |h| {
-        h.visible_texts().iter().any(|t| t.contains("BTC/USDT:USDT"))
+        h.visible_texts()
+            .iter()
+            .any(|t| t.contains("BTC/USDT:USDT"))
     });
     harness.pump_until_idle(80);
 
@@ -804,8 +823,8 @@ fn perf_gate_suite() {
         venue_btn_rect.origin.y.value() + venue_btn_rect.size.height.value() * 0.5,
     );
     harness.pump_until_idle(30);
-    let okx_node = widget::test_support::find_node_by_text(harness.window(), "OKX")
-        .expect("OKX menu item");
+    let okx_node =
+        widget::test_support::find_node_by_text(harness.window(), "OKX").expect("OKX menu item");
     let okx_pt = LogicalPoint::new(
         px(okx_node.x + okx_node.width * 0.5),
         px(okx_node.y + okx_node.height * 0.5),
@@ -932,7 +951,11 @@ fn perf_gate_suite() {
         px(click_slot_rect.origin.x.value() + click_slot_rect.size.width.value() * 0.5),
         px(click_slot_rect.origin.y.value() + 14.0),
     );
-    let _ = harness.headless.window_mut(harness.win).unwrap().blur_focus();
+    let _ = harness
+        .headless
+        .window_mut(harness.win)
+        .unwrap()
+        .blur_focus();
     harness.hover(click_pt.x.value(), click_pt.y.value());
     harness.pump_until_idle(40);
     let nodes_before_left_click = harness.dom_nodes().len();
@@ -1087,8 +1110,8 @@ fn perf_gate_suite() {
         if out.did_layout {
             audio_layouts += 1;
         }
-        audio_churn = audio_churn
-            .max(harness.dom_nodes().len().abs_diff(nodes_with_audio_popup) as u64);
+        audio_churn =
+            audio_churn.max(harness.dom_nodes().len().abs_diff(nodes_with_audio_popup) as u64);
     }
     harness.key_tap(ui::event::KeyCode::Escape, Modifiers::empty());
     harness.pump_until_idle(40);
@@ -1115,10 +1138,7 @@ fn perf_gate_suite() {
     harness.pump_until_idle(60);
     harness.click_text("1h");
     harness.pump_until_idle(80);
-    let win_select_leak = harness
-        .dom_nodes()
-        .len()
-        .abs_diff(nodes_before_win_select) as u64;
+    let win_select_leak = harness.dom_nodes().len().abs_diff(nodes_before_win_select) as u64;
     let mut win_select_idle_redraw = 0u64;
     for _ in 0..10 {
         if !harness.pump_frame(16.6).idle {
@@ -1154,8 +1174,7 @@ fn perf_gate_suite() {
         if out.did_layout {
             narrow_layouts += 1;
         }
-        narrow_churn =
-            narrow_churn.max(harness.dom_nodes().len().abs_diff(narrow_baseline) as u64);
+        narrow_churn = narrow_churn.max(harness.dom_nodes().len().abs_diff(narrow_baseline) as u64);
     }
     harness.resize(720.0, 760.0);
     harness.pump_until_idle(60);

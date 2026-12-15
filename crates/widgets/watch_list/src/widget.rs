@@ -1557,17 +1557,17 @@ impl Widget for WatchListWidget {
                     active_list_id: active_id.clone(),
                 };
                 let pane_config = VersionedWidgetConfig::encode(&cfg).ok();
-                let pane_warm =
-                    if extracted.snapshots.is_empty() && extracted.sparklines.is_empty() {
-                        None
-                    } else {
-                        Some(Box::new(WatchListWarm {
-                            snapshots: extracted.snapshots,
-                            sparklines: extracted.sparklines,
-                            active_list_id: Some(active_id),
-                            scroll_y: 0.0,
-                        }) as WarmPayload)
-                    };
+                let pane_warm = if extracted.snapshots.is_empty() && extracted.sparklines.is_empty()
+                {
+                    None
+                } else {
+                    Some(Box::new(WatchListWarm {
+                        snapshots: extracted.snapshots,
+                        sparklines: extracted.sparklines,
+                        active_list_id: Some(active_id),
+                        scroll_y: 0.0,
+                    }) as WarmPayload)
+                };
                 Some(DetachedItem {
                     widget_id: Self::DESCRIPTOR.id,
                     pane_config,

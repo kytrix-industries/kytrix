@@ -637,7 +637,9 @@ fn model_normalization_and_formatting_invariants() {
     );
 }
 
-fn verify_widget_end_to_end<W: Widget<Config = InstrumentTabsConfig<PerpetualStatisticsTabConfig>>>(
+fn verify_widget_end_to_end<
+    W: Widget<Config = InstrumentTabsConfig<PerpetualStatisticsTabConfig>>,
+>(
     expected_legend: &[&str],
     expected_stat_fragment: &str,
     expected_tooltip_fragment: &str,
@@ -675,11 +677,10 @@ fn verify_widget_end_to_end<W: Widget<Config = InstrumentTabsConfig<PerpetualSta
         )],
         0,
     );
-    let mut harness =
-        WidgetTestHarness::for_widget::<W>(cfg, move |_runtime, services, _host| {
-            services.insert::<dyn CatalogReader>(Arc::clone(&hub) as Arc<dyn CatalogReader>);
-            services.insert::<dyn MarketDataSource>(hub as Arc<dyn MarketDataSource>);
-        });
+    let mut harness = WidgetTestHarness::for_widget::<W>(cfg, move |_runtime, services, _host| {
+        services.insert::<dyn CatalogReader>(Arc::clone(&hub) as Arc<dyn CatalogReader>);
+        services.insert::<dyn MarketDataSource>(hub as Arc<dyn MarketDataSource>);
+    });
 
     harness.pump_until(Duration::from_secs(3), |h| {
         h.visible_texts()
@@ -1146,7 +1147,7 @@ fn multi_tab_warm_cache_workspace_restore_follow_sync_and_spot_rejection() {
         registry,
         doc,
         LogicalSize::new(px(1280.0), px(800.0)),
-        HeadlessBackend::WgpuAuto,
+        HeadlessBackend::Auto,
         move |_runtime, services, _host| {
             services.insert::<dyn CatalogReader>(hub as Arc<dyn CatalogReader>);
             services.insert::<dyn MarketDataSource>(scripted as Arc<dyn MarketDataSource>);

@@ -501,7 +501,7 @@ fn perf_gate_suite() {
         registry,
         doc,
         LogicalSize::new(px(960.0), px(720.0)),
-        HeadlessBackend::WgpuAuto,
+        HeadlessBackend::Auto,
         move |_, services, _| {
             services.insert::<dyn CatalogReader>(Arc::clone(&hub_setup) as Arc<dyn CatalogReader>);
             services.insert::<dyn MarketDataSource>(

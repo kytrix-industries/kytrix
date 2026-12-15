@@ -190,7 +190,7 @@ fn bench_layout_and_scene(c: &mut Criterion) {
     let mut g = c.benchmark_group("layout_and_scene");
 
     {
-        let mut headless = HeadlessApp::new(HeadlessBackend::WgpuAuto);
+        let mut headless = HeadlessApp::new(HeadlessBackend::Auto);
         let win = headless
             .create_window(
                 "bench-layout",
@@ -252,7 +252,7 @@ fn bench_layout_and_scene(c: &mut Criterion) {
     }
 
     {
-        let mut headless = HeadlessApp::new(HeadlessBackend::WgpuAuto);
+        let mut headless = HeadlessApp::new(HeadlessBackend::Auto);
         let win = headless
             .create_window(
                 "bench-motion-only",
@@ -332,7 +332,7 @@ fn bench_layout_and_scene(c: &mut Criterion) {
     }
 
     {
-        let mut headless = HeadlessApp::new(HeadlessBackend::WgpuAuto);
+        let mut headless = HeadlessApp::new(HeadlessBackend::Auto);
         let win = headless
             .create_window(
                 "bench-a11y",
@@ -492,7 +492,7 @@ fn bench_render_and_finance(c: &mut Criterion) {
     let mut g = c.benchmark_group("render_and_finance");
 
     {
-        let mut headless = HeadlessApp::new(HeadlessBackend::WgpuAuto);
+        let mut headless = HeadlessApp::new(HeadlessBackend::Auto);
         let win = headless
             .create_window(
                 "bench-chart",
@@ -581,7 +581,7 @@ fn bench_render_and_finance(c: &mut Criterion) {
     });
 
     {
-        let mut headless = HeadlessApp::new(HeadlessBackend::WgpuAuto);
+        let mut headless = HeadlessApp::new(HeadlessBackend::Auto);
         let win = headless
             .create_window(
                 "bench-grid",
@@ -638,11 +638,112 @@ fn bench_render_and_finance(c: &mut Criterion) {
     g.finish();
 }
 
+fn bench_gpu_pipeline(c: &mut Criterion) {
+    let mut g = c.benchmark_group("gpu_pipeline");
+    let mut headless = HeadlessApp::new(HeadlessBackend::Auto);
+    let win = headless
+        .create_window(
+            "bench-gpu-1080p",
+            LogicalSize::new(px(1920.0), px(1080.0)),
+            ScaleFactor::ONE,
+        )
+        .expect("1080p bench window");
+    let (quote_node, anim_node) = {
+        let w = headless.window_mut(win).expect("w");
+        let mut ctx = UiContext::new(w, Theme::dark());
+        let root = CanvasRoot::mount(&mut ctx, LayoutStyle::default().column());
+        let header = ctx.mount_box(
+            root,
+            LayoutStyle::default()
+                .row()
+                .width(px(1920.0))
+                .height(px(48.0)),
+            VisualStyle::default()
+                .with_background(Color::hex(0x18181C))
+                .with_backdrop_blur(px(10.0)),
+        );
+        let quote = ctx.mount_text(
+            header,
+            "BTC-USDT 98,432.50",
+            TextRole::Label,
+            ctx.theme.palette.text_primary,
+            LayoutStyle::default().width(px(220.0)).height(px(24.0)),
+        );
+        let mut first_cell = header;
+        for r in 0..40 {
+            let row = ctx.mount_box(
+                root,
+                LayoutStyle::default()
+                    .row()
+                    .width(px(1920.0))
+                    .height(px(22.0))
+                    .clip(Clip::Bounds),
+                VisualStyle::default().with_background(Color::hex(0x141923)),
+            );
+            for c_idx in 0..8 {
+                let cell = ctx.mount_box(
+                    row,
+                    LayoutStyle::default().width(px(220.0)).height(px(18.0)),
+                    VisualStyle::default().with_background(Color::hex(0x1C2331)),
+                );
+                if r == 0 && c_idx == 0 {
+                    first_cell = cell;
+                }
+            }
+        }
+        (quote, first_cell)
+    };
+    let _ = headless.step_window(win, 16.0).expect("init");
+
+    g.bench_function("terminal_1080p_full_repaint", |b| {
+        b.iter(|| {
+            headless.window_mut(win).expect("w").mark_scene_dirty();
+            let out = headless.step_window(win, 16.0).expect("full");
+            black_box(out.render_stats.draw_calls);
+        });
+    });
+
+    let mut tick_seq = 0u64;
+    g.bench_function("terminal_1080p_partial_quote_tick", |b| {
+        b.iter(|| {
+            tick_seq += 1;
+            let _ = headless.window_mut(win).expect("w").set_text_paint_only(
+                quote_node,
+                format!("BTC-USDT {:.2}", 98_400.0 + (tick_seq % 99) as f64),
+            );
+            let out = headless.step_window(win, 16.0).expect("partial");
+            black_box(out.render_stats.draw_calls);
+        });
+    });
+
+    headless.window_mut(win).expect("w").animate_scalar(
+        Some(anim_node),
+        PropertyKind::Opacity,
+        0.3,
+        1.0,
+        TransitionCurve::Timed {
+            duration_s: 60.0,
+            easing: Easing::Linear,
+            repeat: RepeatMode::Infinite,
+        },
+        0.0,
+    );
+    let _ = headless.step_window(win, 16.0).expect("prime motion");
+    g.bench_function("terminal_1080p_motion_only", |b| {
+        b.iter(|| {
+            let out = headless.step_window(win, 16.0).expect("motion");
+            black_box(out.motion_only_update);
+        });
+    });
+    g.finish();
+}
+
 criterion_group!(
     ui_benches,
     bench_reactive,
     bench_layout_and_scene,
     bench_text_and_animation,
-    bench_render_and_finance
+    bench_render_and_finance,
+    bench_gpu_pipeline
 );
 criterion_main!(ui_benches);

@@ -28,7 +28,7 @@ fn mean_abs_diff(a: &[u8], b: &[u8]) -> f32 {
 
 #[test]
 fn interactive_state_hover_press_focus_ring_and_exit_lifecycle() {
-    let mut app = HeadlessApp::new(HeadlessBackend::WgpuAuto);
+    let mut app = HeadlessApp::new(HeadlessBackend::Auto);
     let win_id = app
         .create_window(
             "state-lifecycle",
@@ -242,7 +242,7 @@ fn interactive_state_hover_press_focus_ring_and_exit_lifecycle() {
 
 #[test]
 fn text_editor_caret_selection_mask_and_change_callback() {
-    let mut app = HeadlessApp::new(HeadlessBackend::WgpuAuto);
+    let mut app = HeadlessApp::new(HeadlessBackend::Auto);
     let win_id = app
         .create_window(
             "editor-caret",
@@ -406,7 +406,7 @@ fn gpu_motion_slot_pivot_rotation_scale_and_composition_math() {
 
 #[test]
 fn state_style_focused_beats_hovered_when_cursor_is_over_input() {
-    let mut app = HeadlessApp::new(HeadlessBackend::WgpuAuto);
+    let mut app = HeadlessApp::new(HeadlessBackend::Auto);
     let win_id = app
         .create_window(
             "focus-over-hover",
@@ -532,7 +532,7 @@ fn state_style_focused_beats_hovered_when_cursor_is_over_input() {
 
 #[test]
 fn editor_ops_clear_counter_clipboard_first_click_and_ime_snapshot() {
-    let mut app = HeadlessApp::new(HeadlessBackend::WgpuAuto);
+    let mut app = HeadlessApp::new(HeadlessBackend::Auto);
     let win_id = app
         .create_window(
             "editor-ops",

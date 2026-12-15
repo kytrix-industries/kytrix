@@ -632,7 +632,7 @@ fn perf_gate_suite() {
         registry,
         doc,
         LogicalSize::new(px(1280.0), px(800.0)),
-        HeadlessBackend::WgpuAuto,
+        HeadlessBackend::Auto,
         move |_, services, _| {
             services.insert::<dyn CatalogReader>(Arc::clone(&hub_setup) as Arc<dyn CatalogReader>);
             services.insert::<dyn MarketDataSource>(
@@ -821,10 +821,14 @@ fn perf_gate_suite() {
     let blank_builds_before = base_chart_builds_total();
     let mut blank_churn = 0u64;
     for step_i in 0..15usize {
-        let bx = main_canvas.x + main_canvas.width * 0.4 + ((step_i * 23) as f32 % (main_canvas.width * 0.5).max(40.0));
-        let by = main_canvas.y + 30.0 + ((step_i * 19) as f32 % (main_canvas.height - 60.0).max(20.0));
+        let bx = main_canvas.x
+            + main_canvas.width * 0.4
+            + ((step_i * 23) as f32 % (main_canvas.width * 0.5).max(40.0));
+        let by =
+            main_canvas.y + 30.0 + ((step_i * 19) as f32 % (main_canvas.height - 60.0).max(20.0));
         harness.hover(bx, by);
-        blank_churn = blank_churn.max(harness.dom_nodes().len().abs_diff(blank_nodes_before) as u64);
+        blank_churn =
+            blank_churn.max(harness.dom_nodes().len().abs_diff(blank_nodes_before) as u64);
     }
     let blank_rebuilds = base_chart_builds_total().saturating_sub(blank_builds_before);
     invariants.push(Invariant {

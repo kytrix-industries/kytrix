@@ -261,8 +261,7 @@ impl<M: PerpetualStatisticsMetric> Widget for PerpetualStatisticsWidget<M> {
 
     fn mount(init: WidgetInit<Self::Config, Self::Warm>, ctx: &mut WidgetContext<'_>) -> Self {
         let slots = mount_split_header(&mut ctx.ui, init.header_slot);
-        let mut body =
-            PerpetualStatisticsBody::mount_view(init.body_slot, slots.trailing, ctx);
+        let mut body = PerpetualStatisticsBody::mount_view(init.body_slot, slots.trailing, ctx);
         let options = InstrumentTabsOptions {
             widget_id: Self::DESCRIPTOR.id,
             capability: InstrumentCapabilitySpec::new(M::METRIC.capability())

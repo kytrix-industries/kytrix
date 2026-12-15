@@ -77,7 +77,7 @@ impl WidgetTestHarness {
             registry,
             doc,
             LogicalSize::new(px(1280.0), px(800.0)),
-            HeadlessBackend::WgpuAuto,
+            HeadlessBackend::Auto,
             setup_services,
         )
     }

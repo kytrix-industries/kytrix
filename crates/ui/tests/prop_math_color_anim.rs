@@ -83,7 +83,12 @@ fn color_layout_const_and_constructor_equivalence() {
     const C_HEX: Color = Color::hex(0x46C98E);
     const C_RGB8: Color = Color::rgb8(0x46, 0xC9, 0x8E);
     const C_RGBA8: Color = Color::rgba8(0x46, 0xC9, 0x8E, 255);
-    const C_SRGB: Color = Color::srgb(0x46 as f32 / 255.0, 0xC9 as f32 / 255.0, 0x8E as f32 / 255.0, 1.0);
+    const C_SRGB: Color = Color::srgb(
+        0x46 as f32 / 255.0,
+        0xC9 as f32 / 255.0,
+        0x8E as f32 / 255.0,
+        1.0,
+    );
     const C_OP: Color = Color::WHITE.with_opacity(0.016);
     const C_PREMUL: [f32; 4] = C_OP.to_premul_linear();
     assert_eq!(C_HEX, C_RGB8);
@@ -104,15 +109,29 @@ fn color_layout_const_and_constructor_equivalence() {
             k as f32 / 255.0,
         );
         assert_eq!(a, h);
-        assert_eq!(a.to_premul_linear().map(f32::to_bits), h.to_premul_linear().map(f32::to_bits));
+        assert_eq!(
+            a.to_premul_linear().map(f32::to_bits),
+            h.to_premul_linear().map(f32::to_bits)
+        );
         assert_eq!(ra, sf);
-        assert_eq!(ra.to_premul_linear().map(f32::to_bits), sf.to_premul_linear().map(f32::to_bits));
+        assert_eq!(
+            ra.to_premul_linear().map(f32::to_bits),
+            sf.to_premul_linear().map(f32::to_bits)
+        );
         assert_eq!(ra.to_srgb_u8(), [k, g, b, k]);
     }
 
     let neg_zero = Color::srgb(-0.0, f32::NAN, f32::NEG_INFINITY, f32::INFINITY);
     let bits = neg_zero.to_premul_linear().map(f32::to_bits);
-    assert_eq!(bits, [0.0f32.to_bits(), 0.0f32.to_bits(), 0.0f32.to_bits(), 1.0f32.to_bits()]);
+    assert_eq!(
+        bits,
+        [
+            0.0f32.to_bits(),
+            0.0f32.to_bits(),
+            0.0f32.to_bits(),
+            1.0f32.to_bits()
+        ]
+    );
     assert_eq!(format!("{C_HEX:?}"), "Color(#46C98E)");
     assert_eq!(format!("{C_OP:?}"), "Color(#FFFFFF04, a=0.0160)");
 }
@@ -146,7 +165,10 @@ fn srgb_f32_to_linear_accuracy_and_monotonicity_proof() {
     assert_eq!(srgb_f32_to_linear(-1.0).to_bits(), 0.0f32.to_bits());
     assert_eq!(srgb_f32_to_linear(-0.0).to_bits(), 0.0f32.to_bits());
     assert_eq!(srgb_f32_to_linear(f32::NAN).to_bits(), 0.0f32.to_bits());
-    assert_eq!(srgb_f32_to_linear(f32::NEG_INFINITY).to_bits(), 0.0f32.to_bits());
+    assert_eq!(
+        srgb_f32_to_linear(f32::NEG_INFINITY).to_bits(),
+        0.0f32.to_bits()
+    );
     assert_eq!(srgb_f32_to_linear(1.0), 1.0);
     assert_eq!(srgb_f32_to_linear(2.0), 1.0);
     assert_eq!(srgb_f32_to_linear(f32::INFINITY), 1.0);
@@ -160,7 +182,10 @@ fn color_linear_premul_lerp_and_blend_over_identity_proof() {
     assert_eq!(blend_over(green, Color::BLACK), green);
     assert_eq!(green.lerp(accent, 0.0), green);
     assert_eq!(green.lerp(accent, 1.0), accent);
-    assert_eq!(Color::BLACK.lerp(Color::WHITE, 0.5).to_srgb_u8(), [188, 188, 188, 255]);
+    assert_eq!(
+        Color::BLACK.lerp(Color::WHITE, 0.5).to_srgb_u8(),
+        [188, 188, 188, 255]
+    );
 
     let peak = green.with_opacity(0.28);
     let green_lin = green.to_premul_linear();
@@ -258,9 +283,7 @@ fn core_engine_edge_paths_color_math_anim_chart_tree_and_scene() {
         .lerp(Color::srgb(0.0, 0.0, 0.0, f32::from_bits(1)), 0.5)
         .to_premul_linear();
     assert!(subnormal_lerp.iter().all(|v| v.is_finite()));
-    let overflow_lerp = Color::WHITE
-        .lerp(Color::BLACK, f32::MAX)
-        .to_premul_linear();
+    let overflow_lerp = Color::WHITE.lerp(Color::BLACK, f32::MAX).to_premul_linear();
     assert!(overflow_lerp.iter().all(|v| v.is_finite()));
     assert_eq!(Color::WHITE.lerp(Color::BLACK, f32::MAX), Color::BLACK);
     assert_eq!(Color::WHITE.lerp(Color::BLACK, f32::NAN), Color::WHITE);
@@ -325,7 +348,7 @@ fn core_engine_edge_paths_color_math_anim_chart_tree_and_scene() {
     let slot0 = GpuMotionSlot::from_snapshot_scaled(NodeMotionSnapshot::IDENTITY, Vec2::ZERO, 0.0);
     assert_eq!(slot0.affine(), ui::math::Affine2D::IDENTITY);
 
-    let mut headless = HeadlessApp::new(HeadlessBackend::WgpuAuto);
+    let mut headless = HeadlessApp::new(HeadlessBackend::Auto);
     let hwin = headless
         .create_window(
             "scene-edge",

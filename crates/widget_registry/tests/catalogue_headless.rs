@@ -175,7 +175,7 @@ fn all_23_widgets_mount_render_switch_theme_and_locale_and_settle_idle_headlessl
             registry,
             doc,
             LogicalSize::new(px(960.0), px(600.0)),
-            HeadlessBackend::WgpuAuto,
+            HeadlessBackend::Auto,
             |_, _, _| {},
         );
         harness.pump_frames(3, 16.6);
@@ -277,7 +277,7 @@ fn plain_widgets_omit_default_chrome_title_and_split_headers_preserve_left_right
             registry,
             doc,
             LogicalSize::new(px(960.0), px(600.0)),
-            HeadlessBackend::WgpuAuto,
+            HeadlessBackend::Auto,
             |_, _, _| {},
         );
         let chrome = harness

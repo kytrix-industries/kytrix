@@ -270,7 +270,10 @@ impl PaneTabStrip {
             LayoutStyle::default()
                 .absolute()
                 .inset_xy(px(0.0), px(indicator_top))
-                .size(px(REORDER_INDICATOR_WIDTH_PX), px(REORDER_INDICATOR_HEIGHT_PX)),
+                .size(
+                    px(REORDER_INDICATOR_WIDTH_PX),
+                    px(REORDER_INDICATOR_HEIGHT_PX),
+                ),
             VisualStyle::default()
                 .with_background(ctx.theme.palette.accent)
                 .with_radius(px(1.0)),
@@ -341,10 +344,7 @@ impl PaneTabStrip {
     }
 
     pub fn tab_node(&self, tab_id: &TabId) -> Option<NodeId> {
-        self.slots
-            .iter()
-            .find(|s| &s.id == tab_id)
-            .map(|s| s.pill)
+        self.slots.iter().find(|s| &s.id == tab_id).map(|s| s.pill)
     }
 
     pub fn tab_node_at(&self, index: usize) -> Option<NodeId> {
@@ -382,7 +382,9 @@ impl PaneTabStrip {
         let strip_rect = window.node_geometry(self.strip_root)?.world_rect;
         if pos.y.value() < strip_rect.origin.y.value() - DETACH_BAND_MARGIN_PX
             || pos.y.value()
-                > strip_rect.origin.y.value() + strip_rect.size.height.value() + DETACH_BAND_MARGIN_PX
+                > strip_rect.origin.y.value()
+                    + strip_rect.size.height.value()
+                    + DETACH_BAND_MARGIN_PX
         {
             return None;
         }
@@ -390,7 +392,8 @@ impl PaneTabStrip {
         let mut idx = 0usize;
         for slot in &self.slots {
             if let Some(geom) = window.node_geometry(slot.pill) {
-                let mid = geom.world_rect.origin.x.value() + geom.world_rect.size.width.value() * 0.5;
+                let mid =
+                    geom.world_rect.origin.x.value() + geom.world_rect.size.width.value() * 0.5;
                 if x >= mid {
                     idx += 1;
                 }
@@ -431,7 +434,10 @@ impl PaneTabStrip {
                 LayoutStyle::default()
                     .absolute()
                     .inset_xy(px(0.0), px(indicator_top))
-                    .size(px(REORDER_INDICATOR_WIDTH_PX), px(REORDER_INDICATOR_HEIGHT_PX)),
+                    .size(
+                        px(REORDER_INDICATOR_WIDTH_PX),
+                        px(REORDER_INDICATOR_HEIGHT_PX),
+                    ),
             );
             ctx.set_visual_style(
                 self.reorder_indicator,
@@ -940,10 +946,8 @@ fn update_tab_slot_in_place(
 
     if prev.label != next.label || force_theme {
         let ts = tab_label_text_style(&ctx.theme, fg);
-        ctx.window.set_text_content(
-            slot.label,
-            TextContent::styled(next.label.clone(), ts),
-        );
+        ctx.window
+            .set_text_content(slot.label, TextContent::styled(next.label.clone(), ts));
         if prev.label != next.label {
             ctx.window.set_a11y_label(slot.pill, next.label.clone());
         }
@@ -1080,238 +1084,237 @@ fn wire_tab_pill_events(
     tab_id: TabId,
     runtime: Rc<RefCell<StripRuntimeState>>,
 ) {
-    window.on_event(pill, EventPhase::Target, move |ev, win| {
-        match ev.event {
-            RoutedEvent::PointerDown {
-                position,
-                button: PointerButton::Primary,
-                ..
-            } => {
-                let mut st = runtime.borrow_mut();
-                st.cancel_drag(win);
-                st.drag = Some(StripDragState::Pending {
-                    tab_id: tab_id.clone(),
-                    pill,
-                    start_pos: position,
-                });
-                win.capture_pointer(pill);
-                Propagation::Continue
+    window.on_event(pill, EventPhase::Target, move |ev, win| match ev.event {
+        RoutedEvent::PointerDown {
+            position,
+            button: PointerButton::Primary,
+            ..
+        } => {
+            let mut st = runtime.borrow_mut();
+            st.cancel_drag(win);
+            st.drag = Some(StripDragState::Pending {
+                tab_id: tab_id.clone(),
+                pill,
+                start_pos: position,
+            });
+            win.capture_pointer(pill);
+            Propagation::Continue
+        }
+        RoutedEvent::PointerDown {
+            button: PointerButton::Middle,
+            ..
+        } => {
+            let mut st = runtime.borrow_mut();
+            if st.tab_meta(&tab_id).is_some_and(|m| m.closable) {
+                st.events.push(TabStripEvent::Close(tab_id.clone()));
             }
-            RoutedEvent::PointerDown {
-                button: PointerButton::Middle,
-                ..
-            } => {
-                let mut st = runtime.borrow_mut();
-                if st.tab_meta(&tab_id).is_some_and(|m| m.closable) {
-                    st.events.push(TabStripEvent::Close(tab_id.clone()));
-                }
-                Propagation::Stop
-            }
-            RoutedEvent::PointerDown {
-                position,
-                button: PointerButton::Secondary,
-                ..
-            } => {
-                let anchor_rect = win.node_screen_rect(pill);
-                runtime.borrow_mut().events.push(TabStripEvent::ContextMenu {
+            Propagation::Stop
+        }
+        RoutedEvent::PointerDown {
+            position,
+            button: PointerButton::Secondary,
+            ..
+        } => {
+            let anchor_rect = win.node_screen_rect(pill);
+            runtime
+                .borrow_mut()
+                .events
+                .push(TabStripEvent::ContextMenu {
                     tab_id: tab_id.clone(),
                     anchor_rect,
                     pointer_pos: position,
                 });
-                Propagation::Stop
-            }
-            RoutedEvent::PointerMove { position, .. } => {
-                let mut st = runtime.borrow_mut();
-                let strip_root = st.strip_root;
-                let indicator = st.reorder_indicator;
-                let can_detach = st.can_detach_current();
-                let allow_reorder = st.config.allow_reorder;
-                let tab_count = st.tabs.len();
-                let mut transition_to_detach: Option<(LogicalPoint, bool)> = None;
-                let mut transition_to_reorder: Option<(LogicalPoint, usize)> = None;
+            Propagation::Stop
+        }
+        RoutedEvent::PointerMove { position, .. } => {
+            let mut st = runtime.borrow_mut();
+            let strip_root = st.strip_root;
+            let indicator = st.reorder_indicator;
+            let can_detach = st.can_detach_current();
+            let allow_reorder = st.config.allow_reorder;
+            let tab_count = st.tabs.len();
+            let mut transition_to_detach: Option<(LogicalPoint, bool)> = None;
+            let mut transition_to_reorder: Option<(LogicalPoint, usize)> = None;
 
-                let mut pending_from_idx = None;
-                if let Some(StripDragState::Pending {
-                    tab_id: active_id,
-                    start_pos,
-                    ..
-                }) = &st.drag
-                    && active_id == &tab_id
-                {
-                    let start = *start_pos;
-                    let dx = position.x.value() - start.x.value();
-                    let dy = position.y.value() - start.y.value();
-                    if dx * dx + dy * dy >= DRAG_THRESHOLD_PX * DRAG_THRESHOLD_PX {
-                        let in_band = is_inside_strip_band(win, strip_root, position);
-                        let multi_tab = tab_count > 1;
-                        if allow_reorder && multi_tab && in_band {
-                            pending_from_idx = Some(start);
-                        } else if can_detach {
-                            transition_to_detach = Some((start, multi_tab));
-                        }
+            let mut pending_from_idx = None;
+            if let Some(StripDragState::Pending {
+                tab_id: active_id,
+                start_pos,
+                ..
+            }) = &st.drag
+                && active_id == &tab_id
+            {
+                let start = *start_pos;
+                let dx = position.x.value() - start.x.value();
+                let dy = position.y.value() - start.y.value();
+                if dx * dx + dy * dy >= DRAG_THRESHOLD_PX * DRAG_THRESHOLD_PX {
+                    let in_band = is_inside_strip_band(win, strip_root, position);
+                    let multi_tab = tab_count > 1;
+                    if allow_reorder && multi_tab && in_band {
+                        pending_from_idx = Some(start);
+                    } else if can_detach {
+                        transition_to_detach = Some((start, multi_tab));
                     }
-                } else if let Some(StripDragState::Reordering {
-                    tab_id: active_id,
+                }
+            } else if let Some(StripDragState::Reordering {
+                tab_id: active_id,
+                from_index,
+                target_index,
+                start_pos,
+                cached_bounds,
+                strip_origin_x,
+                ..
+            }) = st.drag.as_mut()
+                && active_id == &tab_id
+            {
+                let in_band = is_inside_strip_band(win, strip_root, position);
+                if !in_band && can_detach {
+                    transition_to_detach = Some((*start_pos, tab_count > 1));
+                } else {
+                    let (next_target, local_x) = compute_reorder_target(
+                        cached_bounds,
+                        *from_index,
+                        position.x.value(),
+                        *strip_origin_x,
+                    );
+                    *target_index = next_target;
+                    win.set_motion_scalar(indicator, PropertyKind::TranslateX, local_x);
+                    win.set_motion_scalar(indicator, PropertyKind::Opacity, 1.0);
+                }
+            }
+            if let Some(start) = pending_from_idx
+                && let Some(from_index) = st.tab_index(&tab_id)
+            {
+                transition_to_reorder = Some((start, from_index));
+            }
+
+            if let Some((start_pos, from_index)) = transition_to_reorder {
+                let strip_origin_x = win
+                    .node_geometry(st.strip_root)
+                    .map_or(0.0, |g| g.world_rect.origin.x.value());
+                let cached_bounds: Vec<(f32, f32, f32)> = st
+                    .tabs
+                    .iter()
+                    .map(|m| {
+                        win.node_geometry(m.pill).map_or((0.0, 0.0, 0.0), |g| {
+                            let l = g.world_rect.origin.x.value();
+                            let w = g.world_rect.size.width.value();
+                            (l, l + w * 0.5, l + w)
+                        })
+                    })
+                    .collect();
+                let (target_index, local_x) = compute_reorder_target(
+                    &cached_bounds,
+                    from_index,
+                    position.x.value(),
+                    strip_origin_x,
+                );
+                let indicator = st.reorder_indicator;
+                win.set_motion_scalar(indicator, PropertyKind::TranslateX, local_x);
+                win.set_motion_scalar(indicator, PropertyKind::Opacity, 1.0);
+                win.capture_pointer_with_cursor(pill, Cursor::Grabbing);
+                st.drag = Some(StripDragState::Reordering {
+                    tab_id: tab_id.clone(),
+                    pill,
                     from_index,
                     target_index,
                     start_pos,
                     cached_bounds,
                     strip_origin_x,
-                    ..
-                }) = st.drag.as_mut()
-                    && active_id == &tab_id
-                {
-                    let in_band = is_inside_strip_band(win, strip_root, position);
-                    if !in_band && can_detach {
-                        transition_to_detach = Some((*start_pos, tab_count > 1));
-                    } else {
-                        let (next_target, local_x) = compute_reorder_target(
-                            cached_bounds,
-                            *from_index,
-                            position.x.value(),
-                            *strip_origin_x,
-                        );
-                        *target_index = next_target;
-                        win.set_motion_scalar(indicator, PropertyKind::TranslateX, local_x);
-                        win.set_motion_scalar(indicator, PropertyKind::Opacity, 1.0);
-                    }
-                }
-                if let Some(start) = pending_from_idx
-                    && let Some(from_index) = st.tab_index(&tab_id)
-                {
-                    transition_to_reorder = Some((start, from_index));
-                }
-
-                if let Some((start_pos, from_index)) = transition_to_reorder {
-                    let strip_origin_x = win
-                        .node_geometry(st.strip_root)
-                        .map_or(0.0, |g| g.world_rect.origin.x.value());
-                    let cached_bounds: Vec<(f32, f32, f32)> = st
-                        .tabs
-                        .iter()
-                        .map(|m| {
-                            win.node_geometry(m.pill).map_or((0.0, 0.0, 0.0), |g| {
-                                let l = g.world_rect.origin.x.value();
-                                let w = g.world_rect.size.width.value();
-                                (l, l + w * 0.5, l + w)
-                            })
-                        })
-                        .collect();
-                    let (target_index, local_x) = compute_reorder_target(
-                        &cached_bounds,
-                        from_index,
-                        position.x.value(),
-                        strip_origin_x,
-                    );
-                    let indicator = st.reorder_indicator;
-                    win.set_motion_scalar(indicator, PropertyKind::TranslateX, local_x);
-                    win.set_motion_scalar(indicator, PropertyKind::Opacity, 1.0);
-                    win.capture_pointer_with_cursor(pill, Cursor::Grabbing);
-                    st.drag = Some(StripDragState::Reordering {
-                        tab_id: tab_id.clone(),
-                        pill,
-                        from_index,
-                        target_index,
+                });
+            } else if let Some((start_pos, allow_split)) = transition_to_detach {
+                let indicator = st.reorder_indicator;
+                win.set_motion_scalar(indicator, PropertyKind::Opacity, 0.0);
+                win.release_pointer(pill);
+                st.drag = None;
+                if let Some(meta) = st.tab_meta(&tab_id) {
+                    let req = DetachDragRequest {
+                        token: SmolStr::new(tab_id.as_str()),
+                        preview: meta.preview.clone(),
+                        allow_split,
                         start_pos,
-                        cached_bounds,
-                        strip_origin_x,
-                    });
-                } else if let Some((start_pos, allow_split)) = transition_to_detach {
-                    let indicator = st.reorder_indicator;
-                    win.set_motion_scalar(indicator, PropertyKind::Opacity, 0.0);
-                    win.release_pointer(pill);
-                    st.drag = None;
-                    if let Some(meta) = st.tab_meta(&tab_id) {
-                        let req = DetachDragRequest {
-                            token: SmolStr::new(tab_id.as_str()),
-                            preview: meta.preview.clone(),
-                            allow_split,
-                            start_pos,
-                            current_pos: position,
-                        };
-                        st.detach_sink
-                            .borrow_mut()
-                            .push((st.pane_id.clone(), req));
-                    }
+                        current_pos: position,
+                    };
+                    st.detach_sink.borrow_mut().push((st.pane_id.clone(), req));
                 }
-                Propagation::Continue
             }
-            RoutedEvent::PointerUp {
-                position,
-                button: PointerButton::Primary,
-                ..
-            } => {
-                let mut st = runtime.borrow_mut();
-                let matches_tab = match &st.drag {
-                    Some(StripDragState::Pending { tab_id: id, .. })
-                    | Some(StripDragState::Reordering { tab_id: id, .. }) => id == &tab_id,
-                    None => false,
-                };
-                if !matches_tab {
-                    return Propagation::Continue;
-                }
-                match st.drag.take() {
-                    Some(StripDragState::Pending { pill, .. }) => {
-                        win.release_pointer(pill);
-                        let hit = win.node_geometry(pill).is_none_or(|g| {
-                            let r = g.world_rect;
-                            let x = position.x.value();
-                            let y = position.y.value();
-                            x >= r.origin.x.value()
-                                && x <= r.origin.x.value() + r.size.width.value()
-                                && y >= r.origin.y.value()
-                                && y <= r.origin.y.value() + r.size.height.value()
-                        });
-                        if hit {
-                            st.events.push(TabStripEvent::Click(tab_id.clone()));
-                        }
-                    }
-                    Some(StripDragState::Reordering {
-                        from_index,
-                        target_index,
-                        pill,
-                        ..
-                    }) => {
-                        win.release_pointer(pill);
-                        win.set_motion_scalar(st.reorder_indicator, PropertyKind::Opacity, 0.0);
-                        if from_index != target_index {
-                            st.events.push(TabStripEvent::Reorder {
-                                tab_id: tab_id.clone(),
-                                from_index,
-                                to_index: target_index,
-                            });
-                        }
-                    }
-                    None => {}
-                }
-                Propagation::Continue
-            }
-            RoutedEvent::PointerCancel => {
-                runtime.borrow_mut().cancel_drag(win);
-                Propagation::Continue
-            }
-            RoutedEvent::KeyDown {
-                key: KeyCode::Escape,
-                ..
-            } => {
-                let mut st = runtime.borrow_mut();
-                if st.drag.is_some() {
-                    st.cancel_drag(win);
-                    return Propagation::Stop;
-                }
-                Propagation::Continue
-            }
-            RoutedEvent::KeyDown {
-                key: KeyCode::Enter | KeyCode::Space,
-                ..
-            } => {
-                runtime
-                    .borrow_mut()
-                    .events
-                    .push(TabStripEvent::Click(tab_id.clone()));
-                Propagation::Stop
-            }
-            _ => Propagation::Continue,
+            Propagation::Continue
         }
+        RoutedEvent::PointerUp {
+            position,
+            button: PointerButton::Primary,
+            ..
+        } => {
+            let mut st = runtime.borrow_mut();
+            let matches_tab = match &st.drag {
+                Some(StripDragState::Pending { tab_id: id, .. })
+                | Some(StripDragState::Reordering { tab_id: id, .. }) => id == &tab_id,
+                None => false,
+            };
+            if !matches_tab {
+                return Propagation::Continue;
+            }
+            match st.drag.take() {
+                Some(StripDragState::Pending { pill, .. }) => {
+                    win.release_pointer(pill);
+                    let hit = win.node_geometry(pill).is_none_or(|g| {
+                        let r = g.world_rect;
+                        let x = position.x.value();
+                        let y = position.y.value();
+                        x >= r.origin.x.value()
+                            && x <= r.origin.x.value() + r.size.width.value()
+                            && y >= r.origin.y.value()
+                            && y <= r.origin.y.value() + r.size.height.value()
+                    });
+                    if hit {
+                        st.events.push(TabStripEvent::Click(tab_id.clone()));
+                    }
+                }
+                Some(StripDragState::Reordering {
+                    from_index,
+                    target_index,
+                    pill,
+                    ..
+                }) => {
+                    win.release_pointer(pill);
+                    win.set_motion_scalar(st.reorder_indicator, PropertyKind::Opacity, 0.0);
+                    if from_index != target_index {
+                        st.events.push(TabStripEvent::Reorder {
+                            tab_id: tab_id.clone(),
+                            from_index,
+                            to_index: target_index,
+                        });
+                    }
+                }
+                None => {}
+            }
+            Propagation::Continue
+        }
+        RoutedEvent::PointerCancel => {
+            runtime.borrow_mut().cancel_drag(win);
+            Propagation::Continue
+        }
+        RoutedEvent::KeyDown {
+            key: KeyCode::Escape,
+            ..
+        } => {
+            let mut st = runtime.borrow_mut();
+            if st.drag.is_some() {
+                st.cancel_drag(win);
+                return Propagation::Stop;
+            }
+            Propagation::Continue
+        }
+        RoutedEvent::KeyDown {
+            key: KeyCode::Enter | KeyCode::Space,
+            ..
+        } => {
+            runtime
+                .borrow_mut()
+                .events
+                .push(TabStripEvent::Click(tab_id.clone()));
+            Propagation::Stop
+        }
+        _ => Propagation::Continue,
     });
 }

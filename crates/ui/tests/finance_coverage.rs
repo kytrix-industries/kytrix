@@ -127,7 +127,7 @@ fn finance_charts_gauge_metrics_numeric_plot_frame_and_treemap_full_coverage() {
     );
     assert_eq!(mixed.len(), 2);
 
-    let mut app = HeadlessApp::new(HeadlessBackend::WgpuAuto);
+    let mut app = HeadlessApp::new(HeadlessBackend::Auto);
     let win = app
         .create_window(
             "finance-cov",
@@ -316,7 +316,7 @@ fn finance_charts_gauge_metrics_numeric_plot_frame_and_treemap_full_coverage() {
 
 #[test]
 fn data_grid_all_variants_and_callbacks_full_coverage() {
-    let mut app = HeadlessApp::new(HeadlessBackend::WgpuAuto);
+    let mut app = HeadlessApp::new(HeadlessBackend::Auto);
     let win = app
         .create_window(
             "grid-cov",

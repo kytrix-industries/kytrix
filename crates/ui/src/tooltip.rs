@@ -208,7 +208,7 @@ impl TooltipController {
         }
     }
 
-    pub(crate) fn on_nodes_removed(&mut self, pred: impl Fn(NodeId) -> bool) -> Option<NodeId> {
+    pub(crate) fn on_nodes_removed(&mut self, pred: &dyn Fn(NodeId) -> bool) -> Option<NodeId> {
         match self.state {
             TooltipState::Pending { anchor, .. } if pred(anchor) => {
                 self.state = TooltipState::Idle { last_hide_s: None };
@@ -323,9 +323,7 @@ fn mount_tooltip_nodes(
         .row()
         .align_center()
         .padding(LogicalEdges::new(px(7.0), px(4.0), px(7.0), px(4.0)));
-    let Ok(tip_root) = window.create_box(win_root, lay, vis) else {
-        return;
-    };
+    let tip_root = window.create_box(win_root, lay, vis).expect("tooltip root");
     window.set_z_index(tip_root, TOOLTIP_Z_INDEX);
     window.set_pointer_transparent(tip_root, true);
     let _ = window.set_inherited_patch(
@@ -343,21 +341,20 @@ fn mount_tooltip_nodes(
     );
 
     let ts = tooltip_text_style(style, content.tabular_nums);
-    let Ok(label) = window.create_text(
-        tip_root,
-        TOOLTIP_TEXT_ID,
-        LayoutStyle::default().flex_shrink(0.0),
-        VisualStyle::default(),
-        TextContent {
-            text: content.text.clone(),
-            spans: content.spans.clone(),
-            style_override: Some(ts),
-            version: 1,
-        },
-    ) else {
-        window.remove_node(tip_root);
-        return;
-    };
+    let label = window
+        .create_text(
+            tip_root,
+            TOOLTIP_TEXT_ID,
+            LayoutStyle::default().flex_shrink(0.0),
+            VisualStyle::default(),
+            TextContent {
+                text: content.text.clone(),
+                spans: content.spans.clone(),
+                style_override: Some(ts),
+                version: 1,
+            },
+        )
+        .expect("tooltip label");
     window.set_pointer_transparent(label, true);
 
     if animate_fade && !window.reduce_motion() {
@@ -385,21 +382,17 @@ fn mount_tooltip_nodes(
 
 fn apply_visible_tooltip_content(
     window: &mut Window,
+    anchor: NodeId,
     root: NodeId,
     label: NodeId,
+    prev: &TooltipContent,
     next: TooltipContent,
 ) {
     let style = window.tooltip_controller().style();
-    let (same_all, same_metrics) = match &window.tooltip_controller().state {
-        TooltipState::Visible { content, .. } => (
-            *content == next,
-            content.text == next.text && content.tabular_nums == next.tabular_nums,
-        ),
-        _ => return,
-    };
-    if same_all {
+    if *prev == next {
         return;
     }
+    let same_metrics = prev.text == next.text && prev.tabular_nums == next.tabular_nums;
     if same_metrics {
         window.update_text_spans_paint_only(label, next.spans.clone());
     } else {
@@ -417,9 +410,12 @@ fn apply_visible_tooltip_content(
         );
         window.set_a11y_label(root, next.text.clone());
     }
-    if let TooltipState::Visible { content, .. } = &mut window.tooltip_controller_mut().state {
-        *content = next;
-    }
+    window.tooltip_controller_mut().state = TooltipState::Visible {
+        anchor,
+        root,
+        label,
+        content: next,
+    };
 }
 
 pub(crate) fn sync_tooltip_style_change(window: &mut Window) {
@@ -433,23 +429,19 @@ pub(crate) fn sync_tooltip_style_change(window: &mut Window) {
     else {
         return;
     };
-    if window.is_alive(root) {
-        let _ = window.set_visual_style(root, tooltip_box_visual(style));
-    }
-    if window.is_alive(label) {
-        let next_ver = window
-            .text_content(label)
-            .map_or(1, |c| c.version.wrapping_add(1));
-        window.set_text_content(
-            label,
-            TextContent {
-                text: content.text,
-                spans: content.spans,
-                style_override: Some(tooltip_text_style(style, content.tabular_nums)),
-                version: next_ver,
-            },
-        );
-    }
+    let _ = window.set_visual_style(root, tooltip_box_visual(style));
+    let next_ver = window
+        .text_content(label)
+        .map_or(1, |c| c.version.wrapping_add(1));
+    window.set_text_content(
+        label,
+        TextContent {
+            text: content.text,
+            spans: content.spans,
+            style_override: Some(tooltip_text_style(style, content.tabular_nums)),
+            version: next_ver,
+        },
+    );
 }
 
 pub(crate) fn sync_tooltip_after_hover(window: &mut Window) {
@@ -463,16 +455,18 @@ pub(crate) fn sync_tooltip_after_hover(window: &mut Window) {
             );
             dismiss_tooltip(window, was_visible);
         }
-        Some(anchor) => match window.tooltip_controller().state {
+        Some(anchor) => match window.tooltip_controller().state.clone() {
             TooltipState::Visible {
                 anchor: cur_anchor,
                 root,
                 label,
-                ..
+                content: prev,
             } => {
                 if cur_anchor == anchor {
                     match resolve_tooltip_content(window, anchor) {
-                        Some(next) => apply_visible_tooltip_content(window, root, label, next),
+                        Some(next) => {
+                            apply_visible_tooltip_content(window, anchor, root, label, &prev, next)
+                        }
                         None => dismiss_tooltip(window, false),
                     }
                 } else {
@@ -509,14 +503,14 @@ pub(crate) fn sync_tooltip_after_hover(window: &mut Window) {
 }
 
 pub(crate) fn sync_tooltip_source_change(window: &mut Window, node: NodeId) {
-    match window.tooltip_controller().state {
+    match window.tooltip_controller().state.clone() {
         TooltipState::Visible {
             anchor,
             root,
             label,
-            ..
+            content: prev,
         } if anchor == node => match resolve_tooltip_content(window, anchor) {
-            Some(next) => apply_visible_tooltip_content(window, root, label, next),
+            Some(next) => apply_visible_tooltip_content(window, anchor, root, label, &prev, next),
             None => dismiss_tooltip(window, false),
         },
         TooltipState::Pending { anchor, .. }
@@ -538,8 +532,8 @@ pub(crate) fn refresh_active_tooltip(window: &mut Window) {
         anchor,
         root,
         label,
-        ..
-    } = window.tooltip_controller().state
+        content: prev,
+    } = window.tooltip_controller().state.clone()
     else {
         return;
     };
@@ -548,7 +542,7 @@ pub(crate) fn refresh_active_tooltip(window: &mut Window) {
         return;
     }
     match resolve_tooltip_content(window, anchor) {
-        Some(next) => apply_visible_tooltip_content(window, root, label, next),
+        Some(next) => apply_visible_tooltip_content(window, anchor, root, label, &prev, next),
         None => dismiss_tooltip(window, false),
     }
 }

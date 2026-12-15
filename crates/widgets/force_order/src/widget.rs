@@ -634,7 +634,9 @@ impl ForceOrderWidget {
                         .rows_for_filter(self.config.display_mode.side_filter()),
                     self.primary_scroll.offset,
                 ),
-                StreamLane::SplitShort => (self.engine.short_rows(), self.split_short_scroll.offset),
+                StreamLane::SplitShort => {
+                    (self.engine.short_rows(), self.split_short_scroll.offset)
+                }
                 StreamLane::SplitLong => (self.engine.long_rows(), self.split_long_scroll.offset),
             };
             self.view
@@ -883,10 +885,16 @@ impl ForceOrderWidget {
                 p_cap,
                 primary_delta,
             );
-            self.split_short_scroll
-                .reconcile_after_batch(self.engine.short_rows(), s_cap, outcome.shorts);
-            self.split_long_scroll
-                .reconcile_after_batch(self.engine.long_rows(), l_cap, outcome.longs);
+            self.split_short_scroll.reconcile_after_batch(
+                self.engine.short_rows(),
+                s_cap,
+                outcome.shorts,
+            );
+            self.split_long_scroll.reconcile_after_batch(
+                self.engine.long_rows(),
+                l_cap,
+                outcome.longs,
+            );
         }
 
         (status_dirty, outcome.changed, outcome.stats_changed)
@@ -1100,8 +1108,11 @@ impl Widget for ForceOrderWidget {
                         force_styles = true;
                         hover_dirty = true;
                     }
-                    self.view
-                        .set_display_mode(ctx.ui.window, &ctx.ui.theme, self.config.display_mode);
+                    self.view.set_display_mode(
+                        ctx.ui.window,
+                        &ctx.ui.theme,
+                        self.config.display_mode,
+                    );
                 }
                 ViewAction::ToggleAudioMenu => {
                     self.context_menu_target = None;
@@ -1388,7 +1399,8 @@ impl Widget for ForceOrderWidget {
                         self.config.coin_filter = coin.clone();
                         self.config.normalize();
                         ctx.mark_config_dirty();
-                        self.view.set_search_editor_text(ctx.ui.window, coin.as_str());
+                        self.view
+                            .set_search_editor_text(ctx.ui.window, coin.as_str());
                         let _ = self.engine.apply_filters(
                             &self.config.excluded_venues,
                             self.config.coin_filter.as_str(),
@@ -1504,8 +1516,7 @@ impl Widget for ForceOrderWidget {
             self.render_body(ctx, allow_flash, snap_summary, force_styles);
         } else if summary_only_dirty {
             let summary = self.engine.window_summary(self.config.stats_window);
-            let reduce_motion =
-                ctx.ui.theme.config.reduce_motion || ctx.ui.window.reduce_motion();
+            let reduce_motion = ctx.ui.theme.config.reduce_motion || ctx.ui.window.reduce_motion();
             self.view.sync_summary_bar(
                 ctx.ui.window,
                 &ctx.ui.theme,
@@ -1559,12 +1570,8 @@ impl Widget for ForceOrderWidget {
         self.last_time_zone = ctx.host.current_time_zone(ctx.reactive);
         self.context_menu_target = None;
         let available = self.engine.available_venues().to_vec();
-        self.view.apply_theme_and_locale(
-            &mut ctx.ui,
-            &ctx.host.language,
-            &self.config,
-            &available,
-        );
+        self.view
+            .apply_theme_and_locale(&mut ctx.ui, &ctx.host.language, &self.config, &available);
         let theme = ctx.ui.theme.clone();
         self.hover_card.apply_theme(ctx.ui.window, &theme);
         self.update_hover_card_labels(ctx);

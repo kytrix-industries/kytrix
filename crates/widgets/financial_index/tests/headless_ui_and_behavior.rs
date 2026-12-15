@@ -1058,7 +1058,7 @@ fn locale_warm_cache_resize_and_standard_ui_gates() {
         registry,
         document,
         LogicalSize::new(px(1280.0), px(800.0)),
-        HeadlessBackend::WgpuAuto,
+        HeadlessBackend::Auto,
         move |_rt, services, host| {
             let source = Arc::new(TestSource::new(Ok(sample_manifest()), 5, None));
             let user_id = SmolStr::new_static("test-user-01");

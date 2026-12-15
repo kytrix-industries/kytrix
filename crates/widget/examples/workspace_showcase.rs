@@ -580,7 +580,7 @@ fn render_workspace(out_path: &str) {
         .enable_all()
         .build()
         .expect("rt");
-    let mut headless = HeadlessApp::new(HeadlessBackend::WgpuAuto);
+    let mut headless = HeadlessApp::new(HeadlessBackend::Auto);
     let win = headless
         .create_window(
             "Kytrix Widget Pane Workspace Showcase",

@@ -10,7 +10,7 @@ use ui::{
 
 #[test]
 fn reactive_signal_effect_graph_diamond_branch_tx_and_scope_disposal() {
-    let mut headless = HeadlessApp::new(HeadlessBackend::WgpuAuto);
+    let mut headless = HeadlessApp::new(HeadlessBackend::Auto);
     let win = headless
         .create_window(
             "reactive-graph",
@@ -135,7 +135,7 @@ fn reactive_signal_effect_graph_diamond_branch_tx_and_scope_disposal() {
 
 #[test]
 fn animation_clock_sync_after_idle_prevents_swallowed_transitions() {
-    let mut headless = HeadlessApp::new(HeadlessBackend::WgpuAuto);
+    let mut headless = HeadlessApp::new(HeadlessBackend::Auto);
     let win = headless
         .create_window(
             "clock-sync",
@@ -187,7 +187,7 @@ fn animation_clock_sync_after_idle_prevents_swallowed_transitions() {
 
 #[test]
 fn hidden_phase_locked_animation_zero_idle_wakeup_and_continuous_resume() {
-    let mut headless = HeadlessApp::new(HeadlessBackend::WgpuAuto);
+    let mut headless = HeadlessApp::new(HeadlessBackend::Auto);
     let win = headless
         .create_window(
             "hidden-spinner",

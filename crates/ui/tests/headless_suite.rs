@@ -53,7 +53,7 @@ fn a11y_id(node: NodeId) -> A11yNodeId {
 #[test]
 fn headless_rendering_roi_dpi_and_primitives() {
     for scale in [1.0f32, 1.25, 2.0] {
-        let mut h = HeadlessApp::new(HeadlessBackend::WgpuAuto);
+        let mut h = HeadlessApp::new(HeadlessBackend::Auto);
         let win = h
             .create_window(
                 "render-roi",
@@ -180,7 +180,7 @@ fn headless_rendering_roi_dpi_and_primitives() {
 
 #[test]
 fn headless_animation_virtual_clock_and_motion_only_fast_path() {
-    let mut h = HeadlessApp::new(HeadlessBackend::WgpuAuto);
+    let mut h = HeadlessApp::new(HeadlessBackend::Auto);
     let win = h
         .create_window(
             "anim-clock",
@@ -272,7 +272,7 @@ fn headless_animation_virtual_clock_and_motion_only_fast_path() {
 
 #[test]
 fn headless_ime_composition_clauses_caret_and_commit_flow() {
-    let mut h = HeadlessApp::new(HeadlessBackend::WgpuAuto);
+    let mut h = HeadlessApp::new(HeadlessBackend::Auto);
     let win = h
         .create_window(
             "ime-flow",
@@ -378,7 +378,7 @@ fn headless_ime_composition_clauses_caret_and_commit_flow() {
 
 #[test]
 fn headless_bidirectional_a11y_incremental_and_actions() {
-    let mut h = HeadlessApp::new(HeadlessBackend::WgpuAuto);
+    let mut h = HeadlessApp::new(HeadlessBackend::Auto);
     let win = h
         .create_window(
             "a11y-bidir",
@@ -637,7 +637,8 @@ fn headless_bidirectional_a11y_incremental_and_actions() {
                 ..Default::default()
             },
         );
-        let zero_img = std::sync::Arc::new(DecodedImage::from_linear_premul_srgba8(0, 0, Bytes::new()));
+        let zero_img =
+            std::sync::Arc::new(DecodedImage::from_linear_premul_srgba8(0, 0, Bytes::new()));
         let _ = w.create_image(
             root,
             ImageNodeId(78),

@@ -104,7 +104,7 @@ struct IconLruEntry {
     last_access: u64,
 }
 
-struct IconRasterCache {
+pub(crate) struct IconRasterCache {
     entries: AHashMap<(IconName, u32), IconLruEntry>,
     used_bytes: usize,
     budget_bytes: usize,
@@ -112,7 +112,7 @@ struct IconRasterCache {
 }
 
 impl IconRasterCache {
-    fn new(budget_bytes: usize) -> Self {
+    pub(crate) fn new(budget_bytes: usize) -> Self {
         Self {
             entries: AHashMap::with_capacity(64),
             used_bytes: 0,
@@ -120,10 +120,10 @@ impl IconRasterCache {
             clock: 0,
         }
     }
-    fn get_or_insert(
+    pub(crate) fn get_or_insert(
         &mut self,
         key: (IconName, u32),
-        build: impl FnOnce() -> Arc<DecodedImage>,
+        build: &mut dyn FnMut() -> Arc<DecodedImage>,
     ) -> Arc<DecodedImage> {
         self.clock = self.clock.wrapping_add(1).max(1);
         let tick = self.clock;
@@ -170,7 +170,7 @@ pub(crate) fn rasterize_icon_with_budget(
         RASTER_CACHE.get_or_init(|| RwLock::new(IconRasterCache::new(ICON_CACHE_MAX_BYTES)));
     let mut guard = cache.write().expect("icon cache write");
     guard.budget_bytes = budget_bytes.max(1);
-    guard.get_or_insert((name, size), || {
+    guard.get_or_insert((name, size), &mut || {
         let parsed = PARSED_SVGS[name as usize].get_or_init(|| {
             let mut tpl = name
                 .svg_source()

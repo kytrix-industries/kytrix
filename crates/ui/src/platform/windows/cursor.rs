@@ -93,13 +93,12 @@ pub(crate) fn rasterize_row_resize_cursor(size_px: u32) -> DecodedImage {
         .expect("row-resize cursor raster")
 }
 
-fn build_argb_cursor(svg: &ParsedSvg, size_px: u32) -> Option<HCURSOR> {
-    let decoded = svg.rasterize(size_px, size_px).ok()?;
+fn build_argb_cursor(svg: &ParsedSvg, size_px: u32) -> HCURSOR {
+    let decoded = svg
+        .rasterize(size_px, size_px)
+        .expect("cursor svg rasterize");
     let w = decoded.width as i32;
     let h = decoded.height as i32;
-    if w <= 0 || h <= 0 {
-        return None;
-    }
     let bmi = BITMAPINFO {
         bmiHeader: BITMAPINFOHEADER {
             biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
@@ -114,13 +113,8 @@ fn build_argb_cursor(svg: &ParsedSvg, size_px: u32) -> Option<HCURSOR> {
     };
     let mut bits_ptr: *mut core::ffi::c_void = std::ptr::null_mut();
     let hbm_color: HBITMAP =
-        unsafe { CreateDIBSection(None, &bmi, DIB_RGB_COLORS, &mut bits_ptr, None, 0) }.ok()?;
-    if bits_ptr.is_null() {
-        unsafe {
-            let _ = DeleteObject(hbm_color.into());
-        }
-        return None;
-    }
+        unsafe { CreateDIBSection(None, &bmi, DIB_RGB_COLORS, &mut bits_ptr, None, 0) }
+            .expect("create cursor dib section");
     let byte_len = decoded.pixels.len();
     let dst = unsafe { std::slice::from_raw_parts_mut(bits_ptr.cast::<u8>(), byte_len) };
     for (d, s) in dst
@@ -135,12 +129,6 @@ fn build_argb_cursor(svg: &ParsedSvg, size_px: u32) -> Option<HCURSOR> {
         d[3] = s[3];
     }
     let hbm_mask: HBITMAP = unsafe { CreateBitmap(w, h, 1, 1, None) };
-    if hbm_mask.is_invalid() {
-        unsafe {
-            let _ = DeleteObject(hbm_color.into());
-        }
-        return None;
-    }
     let hotspot = size_px / 2;
     let info = ICONINFO {
         fIcon: BOOL(0),
@@ -149,12 +137,12 @@ fn build_argb_cursor(svg: &ParsedSvg, size_px: u32) -> Option<HCURSOR> {
         hbmMask: hbm_mask,
         hbmColor: hbm_color,
     };
-    let hicon = unsafe { CreateIconIndirect(&info) }.ok();
+    let hicon = unsafe { CreateIconIndirect(&info) }.expect("create indirect cursor icon");
     unsafe {
         let _ = DeleteObject(hbm_color.into());
         let _ = DeleteObject(hbm_mask.into());
     }
-    hicon.map(|icon| HCURSOR(icon.0))
+    HCURSOR(hicon.0)
 }
 
 fn destroy_custom(handle: HCURSOR) {
@@ -177,10 +165,9 @@ pub(crate) struct Win32CursorBank {
 impl Win32CursorBank {
     fn standard_handle(&mut self, cursor: Cursor) -> HCURSOR {
         let idx = cursor as usize;
-        if self.standard[idx].is_invalid()
-            && let Ok(h) = unsafe { LoadCursorW(None, STANDARD_IDS[idx]) }
-        {
-            self.standard[idx] = h;
+        if self.standard[idx].is_invalid() {
+            self.standard[idx] =
+                unsafe { LoadCursorW(None, STANDARD_IDS[idx]) }.expect("load stock cursor");
         }
         self.standard[idx]
     }
@@ -192,11 +179,9 @@ impl Win32CursorBank {
             || self.grabbing.is_invalid()
             || self.row_resize.is_invalid()
         {
-            let next_grab = build_argb_cursor(parsed_grab_svg(), target_px).unwrap_or_default();
-            let next_grabbing =
-                build_argb_cursor(parsed_grabbing_svg(), target_px).unwrap_or_default();
-            let next_row_resize =
-                build_argb_cursor(parsed_row_resize_svg(), target_px).unwrap_or_default();
+            let next_grab = build_argb_cursor(parsed_grab_svg(), target_px);
+            let next_grabbing = build_argb_cursor(parsed_grabbing_svg(), target_px);
+            let next_row_resize = build_argb_cursor(parsed_row_resize_svg(), target_px);
             let prev_grab = std::mem::replace(&mut self.grab, next_grab);
             let prev_grabbing = std::mem::replace(&mut self.grabbing, next_grabbing);
             let prev_row_resize = std::mem::replace(&mut self.row_resize, next_row_resize);
@@ -210,40 +195,17 @@ impl Win32CursorBank {
 
     pub(crate) fn resolve(&mut self, cursor: Cursor, scale: ScaleFactor) -> HCURSOR {
         match cursor {
-            Cursor::Grab => {
-                let (grab, _, _) = self.ensure_custom(scale);
-                if grab.is_invalid() {
-                    self.standard_handle(Cursor::Move)
-                } else {
-                    grab
-                }
-            }
-            Cursor::Grabbing => {
-                let (_, grabbing, _) = self.ensure_custom(scale);
-                if grabbing.is_invalid() {
-                    self.standard_handle(Cursor::Move)
-                } else {
-                    grabbing
-                }
-            }
-            Cursor::RowResize => {
-                let (_, _, row_resize) = self.ensure_custom(scale);
-                if row_resize.is_invalid() {
-                    self.standard_handle(Cursor::ResizeNs)
-                } else {
-                    row_resize
-                }
-            }
+            Cursor::Grab => self.ensure_custom(scale).0,
+            Cursor::Grabbing => self.ensure_custom(scale).1,
+            Cursor::RowResize => self.ensure_custom(scale).2,
             other => self.standard_handle(other),
         }
     }
 
     pub(crate) fn apply(&mut self, cursor: Cursor, scale: ScaleFactor) {
         let handle = self.resolve(cursor, scale);
-        if !handle.is_invalid() {
-            unsafe {
-                SetCursor(Some(handle));
-            }
+        unsafe {
+            SetCursor(Some(handle));
         }
     }
 

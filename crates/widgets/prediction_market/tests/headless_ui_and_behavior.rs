@@ -1250,7 +1250,7 @@ fn standard_ui_gates_warm_cache_restore_and_idle() {
         registry,
         doc,
         LogicalSize::new(px(1280.0), px(800.0)),
-        HeadlessBackend::WgpuAuto,
+        HeadlessBackend::Auto,
         move |_rt, services, _host| {
             services.insert::<dyn CatalogReader>(hub as Arc<dyn CatalogReader>);
             services.insert::<dyn MarketDataSource>(scripted as Arc<dyn MarketDataSource>);

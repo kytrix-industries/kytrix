@@ -160,6 +160,7 @@ pub struct Window {
     last_caret_visible: bool,
     scene_dirty: bool,
     motion_dirty: bool,
+    motion_present_pending: bool,
     has_ever_painted: bool,
     reconcile_dirty: bool,
 }
@@ -210,6 +211,7 @@ impl Window {
             last_caret_visible: true,
             scene_dirty: true,
             motion_dirty: false,
+            motion_present_pending: false,
             has_ever_painted: false,
             reconcile_dirty: true,
         }
@@ -242,6 +244,7 @@ impl Window {
     pub fn set_clear_color(&mut self, color: Color) {
         if self.clear_color != color {
             self.clear_color = color;
+            self.tree.dirty.full_paint = true;
             self.mark_scene_dirty();
         }
     }
@@ -343,6 +346,7 @@ impl Window {
     }
     pub fn reparent(&mut self, child: NodeId, new_parent: NodeId) -> Result<(), NodeError> {
         self.tree.reparent(child, new_parent)?;
+        self.tree.dirty.full_paint = true;
         self.mark_scene_dirty();
         Ok(())
     }
@@ -354,6 +358,7 @@ impl Window {
     ) -> Result<bool, NodeError> {
         let moved = self.tree.reorder_child(parent, child, target_index)?;
         if moved {
+            self.tree.dirty.full_paint = true;
             self.mark_scene_dirty();
         }
         Ok(moved)
@@ -576,8 +581,11 @@ impl Window {
         node: NodeId,
         builder: impl Fn() -> Option<TooltipContent> + 'static,
     ) {
+        self.set_dynamic_tooltip_rc(node, Rc::new(builder));
+    }
+    fn set_dynamic_tooltip_rc(&mut self, node: NodeId, builder: crate::tooltip::TooltipBuilder) {
         if let Ok(r) = self.tree.rare_mut(node) {
-            r.tooltip = Some(TooltipSource::Dynamic(Rc::new(builder)));
+            r.tooltip = Some(TooltipSource::Dynamic(builder));
         } else {
             return;
         }
@@ -840,6 +848,7 @@ impl Window {
         on_dismiss: Option<PopupDismissHandler>,
     ) -> PopupId {
         dismiss_tooltip(self, false);
+        self.tree.dirty.full_paint = true;
         self.mark_scene_dirty();
         self.interaction
             .popups
@@ -854,12 +863,14 @@ impl Window {
         on_dismiss: Option<PopupDismissHandler>,
     ) -> PopupId {
         dismiss_tooltip(self, false);
+        self.tree.dirty.full_paint = true;
         self.mark_scene_dirty();
         self.interaction
             .popups
             .open_owned(root, owner, kind, placement, on_dismiss)
     }
     pub fn discard_popup(&mut self, id: PopupId) -> Vec<PopupId> {
+        self.tree.dirty.full_paint = true;
         self.mark_scene_dirty();
         self.interaction.popups.discard(id)
     }
@@ -1147,6 +1158,7 @@ impl Window {
                 let changed = reveal_node(&self.tree, &mut self.scroll, node);
                 if changed {
                     self.tree.mark_dirty(node, DirtyFlags::A11Y);
+                    self.tree.dirty.full_paint = true;
                     self.mark_scene_dirty();
                 }
                 changed
@@ -1165,6 +1177,7 @@ impl Window {
                 let changed = route_scroll(&self.tree, &mut self.scroll, Some(node), dx, dy);
                 if changed {
                     self.tree.mark_dirty(node, DirtyFlags::A11Y);
+                    self.tree.dirty.full_paint = true;
                     self.mark_scene_dirty();
                 }
                 changed
@@ -1536,6 +1549,31 @@ impl Window {
         }
     }
 
+    pub fn flush_layout(&mut self, shaper: &mut TextShaper) -> bool {
+        if !self.tree.dirty.style_cascade.is_empty() {
+            resolve_dirty_subtrees(&mut self.tree);
+            self.reconcile_interactive_states();
+        } else if self.reconcile_dirty {
+            self.reconcile_interactive_states();
+        }
+        if !self.tree.dirty.layout_dirty && self.has_ever_painted {
+            return false;
+        }
+        let (texts, images) = (&self.texts, &self.images);
+        let _ = self.layout.compute(
+            &mut self.tree,
+            &mut self.scroll,
+            self.viewport,
+            self.scale,
+            |tree, node, kind, known, avail| {
+                measure_leaf(tree, texts, images, shaper, node, kind, known, avail)
+            },
+        );
+        self.apply_popups();
+        self.position_tooltip();
+        true
+    }
+
     fn purge_removed(&mut self, nodes: &[NodeId], pred: impl Fn(NodeId) -> bool) {
         self.interaction.clear_matching(&pred, nodes);
         if !self.interaction.popups.is_empty() {
@@ -1562,11 +1600,11 @@ impl Window {
         let mut stale_tip = None;
         if let Ok(nodes) = self.tree.remove_subtree(node) {
             if nodes.len() <= 16 {
-                stale_tip = self.tooltip.on_nodes_removed(|n| nodes.contains(&n));
+                stale_tip = self.tooltip.on_nodes_removed(&|n| nodes.contains(&n));
                 self.purge_removed(&nodes, |n| nodes.contains(&n));
             } else {
                 let set: AHashSet<NodeId> = nodes.iter().copied().collect();
-                stale_tip = self.tooltip.on_nodes_removed(|n| set.contains(&n));
+                stale_tip = self.tooltip.on_nodes_removed(&|n| set.contains(&n));
                 self.purge_removed(&nodes, |n| set.contains(&n));
             }
             let (has_ed, has_st, has_sc) = (
@@ -1704,6 +1742,7 @@ impl Window {
             }
         }
         if out.scroll_changed || out.focus_changed {
+            self.tree.dirty.full_paint = true;
             self.mark_scene_dirty();
         } else if out.hovered_changed || out.handled {
             self.pacer.request_redraw();
@@ -1996,9 +2035,10 @@ impl Window {
     }
 
     fn node_needs_layer_slot(&self, node: NodeId) -> bool {
-        let Some(vis) = self.tree.visual_style(node) else {
-            return false;
-        };
+        let vis = self
+            .tree
+            .visual_style(node)
+            .expect("paintable node visual style");
         if vis.backdrop_blur.0 > 0.0 || self.tree.child_count(node) == 0 {
             return false;
         }
@@ -2011,6 +2051,7 @@ impl Window {
     pub fn needs_work(&self) -> bool {
         self.scene_dirty
             || self.motion_dirty
+            || self.motion_present_pending
             || self.backdrop_dirty
             || !self.has_ever_painted
             || self.tree.dirty.paint_dirty
@@ -2061,7 +2102,7 @@ impl Window {
             self.last_caret_visible = caret_vis;
             self.tree.mark_dirty(en, DirtyFlags::PAINT);
         }
-        let motion_pending = anim > 0 || self.motion_dirty;
+        let motion_pending = anim > 0 || self.motion_dirty || self.motion_present_pending;
         if motion_pending
             && self.timeline.any_animated_node(|n| {
                 if !self.is_paintable(n) {
@@ -2087,6 +2128,7 @@ impl Window {
             || !self.tree.dirty.style_cascade.is_empty();
         let bd_dirty = self.backdrop_dirty;
         if !structural && !motion_pending && !bd_dirty {
+            self.pacer.redraw_requested = false;
             return Ok(FrameOutcome {
                 frame_index: self.frame_index,
                 idle: true,
@@ -2097,6 +2139,7 @@ impl Window {
         self.frame_index += 1;
         atlas.begin_frame(self.frame_index, renderer.completed_fence());
         if !structural {
+            let retry_motion = self.motion_present_pending;
             let refresh = if motion_pending {
                 self.motion.refresh_from_timeline_damage(&self.timeline)
             } else {
@@ -2104,7 +2147,9 @@ impl Window {
             };
             self.backdrop_dirty = false;
             self.motion_dirty = false;
-            if !refresh.changed && !bd_dirty {
+            self.motion_present_pending = false;
+            if !refresh.changed && !retry_motion && !bd_dirty {
+                self.pacer.redraw_requested = false;
                 return Ok(FrameOutcome {
                     frame_index: self.frame_index,
                     idle: true,
@@ -2120,8 +2165,31 @@ impl Window {
                     .canvas_backdrop
                     .map(|b| GpuAmbientBackdrop::from_style(b, dpr));
             }
-            let stats = renderer.render_motion_only(&self.display_list, &self.motion, atlas)?;
+            let damage_rect = if bd_dirty {
+                Some([0.0, 0.0, vp[0] as f32, vp[1] as f32])
+            } else {
+                clamp_damage(refresh.damage, vp)
+            };
+            let render_dmg = if bd_dirty || retry_motion || refresh.affine_changed {
+                None
+            } else {
+                quantize_damage_px(damage_rect, vp)
+            };
+            renderer.set_frame_damage(render_dmg);
+            let stats = renderer.render_motion_only(&self.display_list, &self.motion, atlas);
+            renderer.set_frame_damage(None);
+            let stats = stats?;
             self.last_render_stats = stats;
+            if stats.skipped {
+                self.backdrop_dirty = bd_dirty;
+                self.motion_present_pending = refresh.changed || retry_motion;
+                self.pacer.request_redraw();
+                return Ok(FrameOutcome {
+                    frame_index: self.frame_index,
+                    render_stats: stats,
+                    ..Default::default()
+                });
+            }
             self.pacer
                 .record_rendered(now_s, stats.frame_time_us as f64 / 1000.0);
             if refresh.affine_changed && sync_hover_from_hitboxes(self) {
@@ -2129,11 +2197,6 @@ impl Window {
                 sync_tooltip_after_hover(self);
                 self.pacer.request_redraw();
             }
-            let damage_rect = if bd_dirty {
-                Some([0.0, 0.0, vp[0] as f32, vp[1] as f32])
-            } else {
-                clamp_damage(refresh.damage, vp)
-            };
             return Ok(FrameOutcome {
                 frame_index: self.frame_index,
                 did_render: true,
@@ -2146,6 +2209,7 @@ impl Window {
         let dpr = self.scale.value().max(1.0);
         let full_damage = !self.has_ever_painted
             || self.tree.dirty.full_paint
+            || bd_dirty
             || (self.scene_dirty
                 && self.tree.dirty.paint_nodes.is_empty()
                 && self.tree.dirty.removed_rects.is_empty()
@@ -2207,17 +2271,42 @@ impl Window {
                 .insert(ed.target_text_node.unwrap_or(id), id);
         }
         paint_scene(self, shaper, atlas, caret_vis, renderer.completed_fence());
-        let stats = renderer.render_frame(&self.display_list, &self.motion, atlas)?;
+        let render_dmg = if full_damage || did_layout || did_cascade || motion_pending {
+            None
+        } else {
+            quantize_damage_px(frame_damage, vp)
+        };
+        renderer.set_frame_damage(render_dmg);
+        let stats = renderer.render_frame(&self.display_list, &self.motion, atlas);
+        renderer.set_frame_damage(None);
+        let stats = stats?;
         self.last_render_stats = stats;
+        if stats.skipped {
+            self.scene_dirty = true;
+            self.pacer.request_redraw();
+            return Ok(FrameOutcome {
+                frame_index: self.frame_index,
+                did_cascade,
+                did_layout,
+                did_paint: true,
+                did_render: false,
+                motion_only_update: false,
+                idle: false,
+                damage_rect: frame_damage,
+                layout_report,
+                render_stats: stats,
+            });
+        }
         self.pacer
             .record_rendered(now_s, stats.frame_time_us as f64 / 1000.0);
         self.tree.clear_all_dirty_queues();
         (
             self.scene_dirty,
             self.motion_dirty,
+            self.motion_present_pending,
             self.backdrop_dirty,
             self.has_ever_painted,
-        ) = (false, false, false, true);
+        ) = (false, false, false, false, true);
         if sync_hover_from_hitboxes(self) {
             self.reconcile_interactive_states();
             sync_tooltip_after_hover(self);
@@ -2262,16 +2351,11 @@ impl Window {
         let Some((anchor, root)) = self.tooltip.active() else {
             return;
         };
-        if !self.tree.is_alive(anchor) || !self.tree.is_alive(root) {
-            return;
-        }
         if !self.is_paintable(anchor) {
             dismiss_tooltip(self, false);
             return;
         }
-        let Some(tip_geom) = self.tree.geometry(root) else {
-            return;
-        };
+        let tip_geom = self.tree.geometry(root).expect("tooltip root geometry");
         let anchor_rect = self.node_screen_rect(anchor);
         let origin = self
             .tooltip
@@ -2426,6 +2510,13 @@ impl App {
     pub fn window_needs_work(&self, id: WindowId) -> bool {
         self.reactive.has_pending_work() || self.window(id).is_some_and(Window::needs_work)
     }
+    pub fn flush_window_layout(&mut self, id: WindowId) -> bool {
+        let _ = self.flush_reactive(id);
+        let Some(w) = self.windows.get_mut(id.index(), id.generation()) else {
+            return false;
+        };
+        w.flush_layout(&mut self.shaper)
+    }
     pub fn step_window_with(
         &mut self,
         id: WindowId,
@@ -2450,4 +2541,18 @@ pub(crate) fn clamp_damage(rect: Option<[f32; 4]>, vp: [u32; 2]) -> Option<[f32;
     let x1 = (r[0] + r[2]).clamp(0.0, vw);
     let y1 = (r[1] + r[3]).clamp(0.0, vh);
     (x1 > x0 && y1 > y0).then_some([x0, y0, x1 - x0, y1 - y0])
+}
+
+pub(crate) fn quantize_damage_px(rect: Option<[f32; 4]>, vp: [u32; 2]) -> Option<[u32; 4]> {
+    let r = rect?;
+    let (vw, vh) = (vp[0].max(1), vp[1].max(1));
+    let x0 = (r[0].floor().max(0.0) as u32).min(vw);
+    let y0 = (r[1].floor().max(0.0) as u32).min(vh);
+    let x1 = ((r[0] + r[2]).ceil().max(0.0) as u32).min(vw);
+    let y1 = ((r[1] + r[3]).ceil().max(0.0) as u32).min(vh);
+    if x1 <= x0 || y1 <= y0 || (x0 == 0 && y0 == 0 && x1 == vw && y1 == vh) {
+        None
+    } else {
+        Some([x0, y0, x1 - x0, y1 - y0])
+    }
 }

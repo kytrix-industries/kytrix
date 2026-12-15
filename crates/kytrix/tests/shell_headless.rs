@@ -365,7 +365,7 @@ impl TestHarness {
             kytrix_ws_metrics,
         };
 
-        let mut headless = HeadlessApp::new(HeadlessBackend::WgpuAuto);
+        let mut headless = HeadlessApp::new(HeadlessBackend::Auto);
         let win_id = headless
             .create_window(
                 "Kytrix Test",
@@ -1771,7 +1771,7 @@ fn circadian_backdrop_schedule_transparent_chrome_and_floating_workspace() {
         kytrix_ws_metrics,
     };
 
-    let mut headless = HeadlessApp::new(HeadlessBackend::WgpuAuto);
+    let mut headless = HeadlessApp::new(HeadlessBackend::Auto);
     let win_id = headless
         .create_window(
             "Kytrix Circadian",
@@ -3462,9 +3462,7 @@ fn format_instrument_label_and_tab_header_end_to_end_all_venues() {
         let tab_pill = dom_nodes(win)
             .into_iter()
             .find(|n| {
-                n.visible
-                    && n.a11y_role == Some(accesskit::Role::Tab)
-                    && is_desc(n.id, header_slot)
+                n.visible && n.a11y_role == Some(accesskit::Role::Tab) && is_desc(n.id, header_slot)
             })
             .expect("tab pill")
             .id;
@@ -3547,9 +3545,7 @@ fn format_instrument_label_and_tab_header_end_to_end_all_venues() {
         let tab_pill = dom_nodes(win)
             .into_iter()
             .find(|n| {
-                n.visible
-                    && n.a11y_role == Some(accesskit::Role::Tab)
-                    && is_desc(n.id, header_slot)
+                n.visible && n.a11y_role == Some(accesskit::Role::Tab) && is_desc(n.id, header_slot)
             })
             .expect("tab pill")
             .id;

@@ -219,7 +219,8 @@ impl Widget for MockCandle {
         drop_pos: ui::math::LogicalPoint,
         ctx: &mut WidgetContext<'_>,
     ) -> bool {
-        self.tabs.accept_merge(payload, drop_pos, &mut self.body, ctx)
+        self.tabs
+            .accept_merge(payload, drop_pos, &mut self.body, ctx)
     }
 
     fn config(&self) -> Self::Config {
@@ -460,7 +461,7 @@ fn multi_tab_active_only_and_preview_slot_follow_semantics() {
         .enable_all()
         .build()
         .expect("rt");
-    let mut headless = HeadlessApp::new(HeadlessBackend::WgpuAuto);
+    let mut headless = HeadlessApp::new(HeadlessBackend::Auto);
     let win = headless
         .create_window(
             "Follow Test",
@@ -590,17 +591,13 @@ fn multi_tab_active_only_and_preview_slot_follow_semantics() {
             .tab_ids()[0]
             .clone();
         assert_eq!(
-            manager.stage_mut().with_pane_widget(
-                &p_perp,
-                window,
-                reactive,
-                &host,
-                |any, ctx| {
+            manager
+                .stage_mut()
+                .with_pane_widget(&p_perp, window, reactive, &host, |any, ctx| {
                     any.downcast_mut::<MockPerpOnly>()
                         .expect("perp")
                         .replace_tab_selection(&initial_tab, btc.clone(), ctx)
-                }
-            ),
+                }),
             Some(true)
         );
     }
@@ -628,17 +625,13 @@ fn multi_tab_active_only_and_preview_slot_follow_semantics() {
         })
         .expect("b eth");
     assert_eq!(
-        manager.stage_mut().with_pane_widget(
-            &p_candle_b,
-            window,
-            reactive,
-            &host,
-            |any, ctx| {
+        manager
+            .stage_mut()
+            .with_pane_widget(&p_candle_b, window, reactive, &host, |any, ctx| {
                 any.downcast_mut::<MockCandle>()
                     .expect("candle")
                     .activate_tab_by_id(&b_btc_tab, ctx)
-            }
-        ),
+            }),
         Some(true)
     );
     assert_eq!(streams.0.load(Ordering::SeqCst), 2);
@@ -661,31 +654,23 @@ fn multi_tab_active_only_and_preview_slot_follow_semantics() {
         .tab_ids()[0]
         .clone();
     assert_eq!(
-        manager.stage_mut().with_pane_widget(
-            &p_candle_a,
-            window,
-            reactive,
-            &host,
-            |any, ctx| {
+        manager
+            .stage_mut()
+            .with_pane_widget(&p_candle_a, window, reactive, &host, |any, ctx| {
                 any.downcast_mut::<MockCandle>()
                     .expect("candle")
                     .activate_tab_by_id(&a_btc_tab, ctx)
-            }
-        ),
+            }),
         Some(true)
     );
     assert_eq!(
-        manager.stage_mut().with_pane_widget(
-            &p_candle_a,
-            window,
-            reactive,
-            &host,
-            |any, ctx| {
+        manager
+            .stage_mut()
+            .with_pane_widget(&p_candle_a, window, reactive, &host, |any, ctx| {
                 any.downcast_mut::<MockCandle>()
                     .expect("candle")
                     .activate_tab_by_id(&a_eth_tab, ctx)
-            }
-        ),
+            }),
         Some(true)
     );
 
@@ -748,17 +733,13 @@ fn multi_tab_active_only_and_preview_slot_follow_semantics() {
     };
 
     assert_eq!(
-        manager.stage_mut().with_pane_widget(
-            &p_candle_b,
-            window,
-            reactive,
-            &host,
-            |any, ctx| {
+        manager
+            .stage_mut()
+            .with_pane_widget(&p_candle_b, window, reactive, &host, |any, ctx| {
                 any.downcast_mut::<MockCandle>()
                     .expect("candle")
                     .pin_tab(&doge_tab_id, ctx)
-            }
-        ),
+            }),
         Some(true)
     );
     manager
@@ -809,13 +790,14 @@ fn multi_tab_active_only_and_preview_slot_follow_semantics() {
         .expect("b")
         .tabs()
         .config();
-    let _blank = manager
-        .stage_mut()
-        .with_pane_widget(&p_candle_a, window, reactive, &host, |any, ctx| {
-            any.downcast_mut::<MockCandle>()
-                .expect("candle")
-                .add_tab(None, true, ctx)
-        });
+    let _blank =
+        manager
+            .stage_mut()
+            .with_pane_widget(&p_candle_a, window, reactive, &host, |any, ctx| {
+                any.downcast_mut::<MockCandle>()
+                    .expect("candle")
+                    .add_tab(None, true, ctx)
+            });
     let b_after_blank = manager
         .stage()
         .pane_widget_ref::<MockCandle>(&p_candle_b)
@@ -837,7 +819,7 @@ fn follow_groups_are_strictly_scoped_to_their_own_workspace() {
         .enable_all()
         .build()
         .expect("rt");
-    let mut headless = HeadlessApp::new(HeadlessBackend::WgpuAuto);
+    let mut headless = HeadlessApp::new(HeadlessBackend::Auto);
     let win = headless
         .create_window(
             "Workspace Scope Test",
@@ -975,7 +957,7 @@ fn follow_button_left_placement_icons_coloring_zero_layout_switch_and_popover() 
         .enable_all()
         .build()
         .expect("rt");
-    let mut headless = HeadlessApp::new(HeadlessBackend::WgpuAuto);
+    let mut headless = HeadlessApp::new(HeadlessBackend::Auto);
     let win = headless
         .create_window(
             "Follow Chrome Test",
@@ -1305,7 +1287,7 @@ fn tab_strip_brand_icons_tinting_active_coins_button_max_width_and_catalog_sync(
         .enable_all()
         .build()
         .expect("rt");
-    let mut headless = HeadlessApp::new(HeadlessBackend::WgpuAuto);
+    let mut headless = HeadlessApp::new(HeadlessBackend::Auto);
     let win = headless
         .create_window(
             "tab-strip-audit",
@@ -1481,7 +1463,10 @@ fn tab_strip_brand_icons_tinting_active_coins_button_max_width_and_catalog_sync(
         |window: &ui::app::Window, pill: NodeId, icon: IconName| -> Option<NodeId> {
             let mut stack = vec![pill];
             while let Some(node) = stack.pop() {
-                if window.layout_style(node).is_some_and(|ls| ls.is_display_none()) {
+                if window
+                    .layout_style(node)
+                    .is_some_and(|ls| ls.is_display_none())
+                {
                     continue;
                 }
                 if let Some(img) = window.image_content(node)
@@ -1789,7 +1774,7 @@ fn instrument_tab_context_menu_and_in_strip_reorder_and_escape_cancel() {
         .enable_all()
         .build()
         .expect("rt");
-    let mut headless = HeadlessApp::new(HeadlessBackend::WgpuAuto);
+    let mut headless = HeadlessApp::new(HeadlessBackend::Auto);
     let win = headless
         .create_window(
             "ctx-menu-and-reorder",
@@ -1952,7 +1937,8 @@ fn instrument_tab_context_menu_and_in_strip_reorder_and_escape_cancel() {
             modifiers: Modifiers::empty(),
         },
     );
-    let drag_end_fwd = LogicalPoint::new(px(r2.origin.x.value() + r2.size.width.value() - 2.0), p0.y);
+    let drag_end_fwd =
+        LogicalPoint::new(px(r2.origin.x.value() + r2.size.width.value() - 2.0), p0.y);
     headless.inject_input(
         win,
         InputKind::PointerMove {
@@ -1985,7 +1971,10 @@ fn instrument_tab_context_menu_and_in_strip_reorder_and_escape_cancel() {
             .expect("w");
         assert_eq!(w.tabs().tab_ids(), vec![t2.clone(), t3.clone(), t1.clone()]);
         let strip = w.tab_strip();
-        let dom_pills = headless.window(win).expect("win").children(strip.tabs_row());
+        let dom_pills = headless
+            .window(win)
+            .expect("win")
+            .children(strip.tabs_row());
         assert_eq!(
             dom_pills,
             vec![
@@ -2151,7 +2140,12 @@ fn instrument_tab_context_menu_and_in_strip_reorder_and_escape_cancel() {
     );
 
     let t2_pt2 = tab_pt(&headless, &manager, 1);
-    click_btn(&mut headless, &mut manager, t2_pt2, PointerButton::Secondary);
+    click_btn(
+        &mut headless,
+        &mut manager,
+        t2_pt2,
+        PointerButton::Secondary,
+    );
     let menu_close_others = manager
         .stage()
         .pane_widget_ref::<MockCandle>(&p_id)
@@ -2164,7 +2158,12 @@ fn instrument_tab_context_menu_and_in_strip_reorder_and_escape_cancel() {
         let rows = w.children(menu_close_others);
         w.node_geometry(rows[2]).expect("co").world_rect.center()
     };
-    click_btn(&mut headless, &mut manager, close_others_pt, PointerButton::Primary);
+    click_btn(
+        &mut headless,
+        &mut manager,
+        close_others_pt,
+        PointerButton::Primary,
+    );
     assert_eq!(
         manager
             .stage()
@@ -2176,7 +2175,12 @@ fn instrument_tab_context_menu_and_in_strip_reorder_and_escape_cancel() {
     );
 
     let sole_pt = tab_pt(&headless, &manager, 0);
-    click_btn(&mut headless, &mut manager, sole_pt, PointerButton::Secondary);
+    click_btn(
+        &mut headless,
+        &mut manager,
+        sole_pt,
+        PointerButton::Secondary,
+    );
     let menu_sole = manager
         .stage()
         .pane_widget_ref::<MockCandle>(&p_id)
@@ -2192,7 +2196,12 @@ fn instrument_tab_context_menu_and_in_strip_reorder_and_escape_cancel() {
         assert_eq!(w.a11y_label(rows[1]), Some("Close tab"));
         w.node_geometry(rows[1]).expect("close").world_rect.center()
     };
-    click_btn(&mut headless, &mut manager, close_sole_pt, PointerButton::Primary);
+    click_btn(
+        &mut headless,
+        &mut manager,
+        close_sole_pt,
+        PointerButton::Primary,
+    );
     {
         let w = manager
             .stage()
@@ -2216,16 +2225,13 @@ fn instrument_tab_context_menu_and_in_strip_reorder_and_escape_cancel() {
     );
     {
         let (window, reactive) = headless.window_and_reactive_mut(win).expect("win");
-        let closed = manager.stage_mut().with_pane_widget(
-            &p_id,
-            window,
-            reactive,
-            &host,
-            |any, ctx| {
-                let w = any.downcast_mut::<MockCandle>().expect("w");
-                w.close_tab(&t2, ctx)
-            },
-        );
+        let closed =
+            manager
+                .stage_mut()
+                .with_pane_widget(&p_id, window, reactive, &host, |any, ctx| {
+                    let w = any.downcast_mut::<MockCandle>().expect("w");
+                    w.close_tab(&t2, ctx)
+                });
         assert_eq!(closed, Some(false));
     }
     headless.step_window(win, 16.0).expect("step");
@@ -2277,16 +2283,13 @@ fn instrument_tab_context_menu_and_in_strip_reorder_and_escape_cancel() {
 
     {
         let (window, reactive) = headless.window_and_reactive_mut(win).expect("win");
-        let closed = manager.stage_mut().with_pane_widget(
-            &p_id,
-            window,
-            reactive,
-            &host,
-            |any, ctx| {
-                let w = any.downcast_mut::<MockCandle>().expect("w");
-                w.close_tab(&added_empty_id, ctx)
-            },
-        );
+        let closed =
+            manager
+                .stage_mut()
+                .with_pane_widget(&p_id, window, reactive, &host, |any, ctx| {
+                    let w = any.downcast_mut::<MockCandle>().expect("w");
+                    w.close_tab(&added_empty_id, ctx)
+                });
         assert_eq!(closed, Some(true));
     }
     headless.step_window(win, 16.0).expect("step");
@@ -2334,7 +2337,7 @@ fn plain_header_widgets_render_zero_default_title_and_schema_v2_quarantines_v1()
         .enable_all()
         .build()
         .expect("rt");
-    let mut headless = HeadlessApp::new(HeadlessBackend::WgpuAuto);
+    let mut headless = HeadlessApp::new(HeadlessBackend::Auto);
     let win = headless
         .create_window(
             "plain-header-audit",
@@ -2450,10 +2453,7 @@ fn plain_header_widgets_render_zero_default_title_and_schema_v2_quarantines_v1()
     std::fs::write(&v1_path, v1_json).expect("write v1");
     let recovered = load_or_recover(&v1_path, "Fresh").expect("recover v1");
     assert!(recovered.recovery.is_some());
-    assert_eq!(
-        recovered.document.schema_version,
-        WORKSPACES_SCHEMA_VERSION
-    );
+    assert_eq!(recovered.document.schema_version, WORKSPACES_SCHEMA_VERSION);
     let quarantined = recovered.recovery.expect("recovery info").backup_path;
     assert!(quarantined.exists());
 }

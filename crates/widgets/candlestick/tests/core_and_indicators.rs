@@ -1,3 +1,5 @@
+use std::sync::Arc;
+
 use candlestick::{
     CandlePoint, CandleStore, CandlestickIndicatorConfig, CandlestickTabConfig, ChartStyle,
     ChartTimeZone, IndicatorKind, LiveBarAnimator, LiveBarVisual, PaneId, PaneWeights,
@@ -47,7 +49,6 @@ use market_model::{
 };
 use proptest::prelude::*;
 use smol_str::SmolStr;
-use std::sync::Arc;
 use time::UtcOffset;
 use ui::{
     chart::{ActiveBarGlowShape, BarStyle, ChartLayer},
@@ -885,14 +886,30 @@ fn allocate_panes_exact_sum_min_heights_and_adjacent_resize_invariance() {
 
 #[test]
 fn nice_scale_ticks_across_linear_percent_log_and_tight_subplot_zoom() {
-    let lin = YTransform::new(PriceScaleMode::Linear, 60_123.4, 64_987.6, 60_500.0, 40.0, 360.0, false);
+    let lin = YTransform::new(
+        PriceScaleMode::Linear,
+        60_123.4,
+        64_987.6,
+        60_500.0,
+        40.0,
+        360.0,
+        false,
+    );
     let lin_ticks = lin.nice_ticks(PaneId::Main, 420.0, 2);
     assert!(lin_ticks.len() >= 3);
     for pair in lin_ticks.windows(2) {
         assert!(pair[1].y - pair[0].y >= 18.0);
     }
 
-    let pct = YTransform::new(PriceScaleMode::Percent, 98.0, 107.0, 100.0, 40.0, 360.0, false);
+    let pct = YTransform::new(
+        PriceScaleMode::Percent,
+        98.0,
+        107.0,
+        100.0,
+        40.0,
+        360.0,
+        false,
+    );
     let pct_ticks = pct.nice_ticks(PaneId::Main, 420.0, 2);
     assert!(pct_ticks.len() >= 3);
     assert!(pct_ticks.iter().all(|t| t.label.ends_with('%')));
@@ -919,7 +936,15 @@ fn nice_scale_ticks_across_linear_percent_log_and_tight_subplot_zoom() {
     );
     assert!(log_wide.nice_ticks(PaneId::Main, 420.0, 2).len() >= 3);
 
-    let vol = YTransform::new(PriceScaleMode::Linear, 0.0, 15_000.0, 1.0, 20.0, 100.0, false);
+    let vol = YTransform::new(
+        PriceScaleMode::Linear,
+        0.0,
+        15_000.0,
+        1.0,
+        20.0,
+        100.0,
+        false,
+    );
     let vol_ticks = vol.nice_ticks(PaneId::Vol, 124.0, 2);
     assert!(vol_ticks.len() >= 2);
     assert!(vol_ticks.iter().all(|t| t.domain >= 0.0));
@@ -927,9 +952,21 @@ fn nice_scale_ticks_across_linear_percent_log_and_tight_subplot_zoom() {
     let rsi_tight = YTransform::new(PriceScaleMode::Linear, 48.0, 52.0, 1.0, 20.0, 110.0, false);
     let rsi_ticks = rsi_tight.nice_ticks(PaneId::Rsi, 134.0, 2);
     assert!(rsi_ticks.len() >= 2);
-    assert!(rsi_ticks.iter().all(|t| t.domain >= 47.0 && t.domain <= 53.0));
+    assert!(
+        rsi_ticks
+            .iter()
+            .all(|t| t.domain >= 47.0 && t.domain <= 53.0)
+    );
 
-    let kdj_high = YTransform::new(PriceScaleMode::Linear, 110.0, 130.0, 1.0, 20.0, 110.0, false);
+    let kdj_high = YTransform::new(
+        PriceScaleMode::Linear,
+        110.0,
+        130.0,
+        1.0,
+        20.0,
+        110.0,
+        false,
+    );
     let kdj_ticks = kdj_high.nice_ticks(PaneId::Kdj, 134.0, 2);
     assert!(kdj_ticks.len() >= 2);
 }
@@ -1619,7 +1656,10 @@ fn make_test_ticker(
 
 #[test]
 fn toolbar_ticker_state_direction_monotonic_and_warm_restore() {
-    let listing = ListingKey::new(VenueRoute::new_static(VenueId::Binance, BINANCE_SPOT), "BTCUSDT");
+    let listing = ListingKey::new(
+        VenueRoute::new_static(VenueId::Binance, BINANCE_SPOT),
+        "BTCUSDT",
+    );
     let mut state = TickerState::default();
     assert!(state.last_ticker().is_none());
     assert_eq!(state.price_direction(), TickerDirection::Flat);
@@ -1659,7 +1699,10 @@ fn toolbar_ticker_state_direction_monotonic_and_warm_restore() {
         Some(9),
     )));
     assert_eq!(state.price_direction(), TickerDirection::Up);
-    assert_eq!(state.last_ticker().unwrap().last, parse_decimal("61250.5").unwrap());
+    assert_eq!(
+        state.last_ticker().unwrap().last,
+        parse_decimal("61250.5").unwrap()
+    );
 
     assert!(state.apply_ticker(make_test_ticker(
         listing.clone(),
@@ -1692,7 +1735,10 @@ fn toolbar_ticker_state_direction_monotonic_and_warm_restore() {
 
     state.restore_warm(saved);
     assert_eq!(state.price_direction(), TickerDirection::Flat);
-    assert_eq!(state.last_ticker().unwrap().last, parse_decimal("61100").unwrap());
+    assert_eq!(
+        state.last_ticker().unwrap().last,
+        parse_decimal("61100").unwrap()
+    );
 
     let mut mono = Some(5);
     assert!(!accept_monotonic(&mut mono, Some(4)));
@@ -1704,8 +1750,14 @@ fn toolbar_ticker_state_direction_monotonic_and_warm_restore() {
 
 #[test]
 fn toolbar_decimal_formatting_compact_and_full_precision() {
-    assert_eq!(format_full_decimal_grouped(parse_decimal("0").unwrap(), 8), "0");
-    assert_eq!(format_full_decimal_grouped(parse_decimal("-0.000").unwrap(), 8), "0");
+    assert_eq!(
+        format_full_decimal_grouped(parse_decimal("0").unwrap(), 8),
+        "0"
+    );
+    assert_eq!(
+        format_full_decimal_grouped(parse_decimal("-0.000").unwrap(), 8),
+        "0"
+    );
     assert_eq!(
         format_full_decimal_grouped(parse_decimal("45678900").unwrap(), 8),
         "45,678,900"
@@ -1723,34 +1775,64 @@ fn toolbar_decimal_formatting_compact_and_full_precision() {
         "845,231,900.12345679"
     );
 
-    assert_eq!(format_compact_quantity(parse_decimal("0.0456").unwrap()), "0.0456");
-    assert_eq!(format_compact_quantity(parse_decimal("12345.678").unwrap()), "12.35K");
-    assert_eq!(format_compact_quantity(parse_decimal("845231900.12").unwrap()), "845.23M");
-    assert_eq!(format_compact_quantity(parse_decimal("2500000000").unwrap()), "2.50B");
+    assert_eq!(
+        format_compact_quantity(parse_decimal("0.0456").unwrap()),
+        "0.0456"
+    );
+    assert_eq!(
+        format_compact_quantity(parse_decimal("12345.678").unwrap()),
+        "12.35K"
+    );
+    assert_eq!(
+        format_compact_quantity(parse_decimal("845231900.12").unwrap()),
+        "845.23M"
+    );
+    assert_eq!(
+        format_compact_quantity(parse_decimal("2500000000").unwrap()),
+        "2.50B"
+    );
 
-    assert_eq!(format_price_decimal(parse_decimal("68888.8").unwrap(), 2), "68,888.80");
-    assert_eq!(format_price_decimal(parse_decimal("68888.875").unwrap(), 2), "68,888.875");
+    assert_eq!(
+        format_price_decimal(parse_decimal("68888.8").unwrap(), 2),
+        "68,888.80"
+    );
+    assert_eq!(
+        format_price_decimal(parse_decimal("68888.875").unwrap(), 2),
+        "68,888.875"
+    );
 
-    let (dir_up, chg_up, pct_up) =
-        format_change_and_percent(parse_decimal("105").unwrap(), parse_decimal("100").unwrap(), 2);
+    let (dir_up, chg_up, pct_up) = format_change_and_percent(
+        parse_decimal("105").unwrap(),
+        parse_decimal("100").unwrap(),
+        2,
+    );
     assert_eq!(dir_up, TickerDirection::Up);
     assert_eq!(chg_up, "+5.00");
     assert_eq!(pct_up, "+5.00%");
 
-    let (dir_down, chg_down, pct_down) =
-        format_change_and_percent(parse_decimal("95").unwrap(), parse_decimal("100").unwrap(), 2);
+    let (dir_down, chg_down, pct_down) = format_change_and_percent(
+        parse_decimal("95").unwrap(),
+        parse_decimal("100").unwrap(),
+        2,
+    );
     assert_eq!(dir_down, TickerDirection::Down);
     assert_eq!(chg_down, "-5.00");
     assert_eq!(pct_down, "-5.00%");
 
-    let (dir_flat, chg_flat, pct_flat) =
-        format_change_and_percent(parse_decimal("100").unwrap(), parse_decimal("100").unwrap(), 2);
+    let (dir_flat, chg_flat, pct_flat) = format_change_and_percent(
+        parse_decimal("100").unwrap(),
+        parse_decimal("100").unwrap(),
+        2,
+    );
     assert_eq!(dir_flat, TickerDirection::Flat);
     assert_eq!(chg_flat, "0.00");
     assert_eq!(pct_flat, "0.00%");
 
-    let (dir_zero_open, chg_zero_open, pct_zero_open) =
-        format_change_and_percent(parse_decimal("100").unwrap(), parse_decimal("0").unwrap(), 2);
+    let (dir_zero_open, chg_zero_open, pct_zero_open) = format_change_and_percent(
+        parse_decimal("100").unwrap(),
+        parse_decimal("0").unwrap(),
+        2,
+    );
     assert_eq!(dir_zero_open, TickerDirection::Up);
     assert_eq!(chg_zero_open, "+100.00");
     assert_eq!(pct_zero_open, "--");
@@ -1764,21 +1846,22 @@ fn toolbar_unit_resolution_and_rich_tooltip_spans_zh_and_en() {
         .with(CapabilityId::Candlesticks)
         .with(CapabilityId::Tickers);
 
-    let make_info = |route: VenueRoute, sym: &str, base: &str, quote: &str, kind: QuantityKind| ListingInfo {
-        key: ListingKey::new(route, sym),
-        kind: InstrumentKind::Perpetual,
-        status: ListingStatus::Trading,
-        base: SmolStr::new(base),
-        quote: SmolStr::new(quote),
-        settle: None,
-        display_name: SmolStr::new(sym),
-        native_symbol: SmolStr::new(sym),
-        price_tick: parse_decimal("0.01").unwrap(),
-        qty_step: parse_decimal("0.001").unwrap(),
-        contract_size: None,
-        quantity_kind: kind,
-        capabilities: caps,
-    };
+    let make_info =
+        |route: VenueRoute, sym: &str, base: &str, quote: &str, kind: QuantityKind| ListingInfo {
+            key: ListingKey::new(route, sym),
+            kind: InstrumentKind::Perpetual,
+            status: ListingStatus::Trading,
+            base: SmolStr::new(base),
+            quote: SmolStr::new(quote),
+            settle: None,
+            display_name: SmolStr::new(sym),
+            native_symbol: SmolStr::new(sym),
+            price_tick: parse_decimal("0.01").unwrap(),
+            qty_step: parse_decimal("0.001").unwrap(),
+            contract_size: None,
+            quantity_kind: kind,
+            capabilities: caps,
+        };
 
     let btc_spot = make_info(
         VenueRoute::new_static(VenueId::Binance, BINANCE_SPOT),
@@ -1865,25 +1948,46 @@ fn toolbar_unit_resolution_and_rich_tooltip_spans_zh_and_en() {
         "最新成交价：68,888.88\n24小时价差：+1,888.88\n24小时涨跌幅：+2.82%"
     );
     assert_eq!(tip_a.spans.len(), 3);
-    assert_eq!(&tip_a.text[tip_a.spans[0].start..tip_a.spans[0].end], "68,888.88");
+    assert_eq!(
+        &tip_a.text[tip_a.spans[0].start..tip_a.spans[0].end],
+        "68,888.88"
+    );
     assert_eq!(tip_a.spans[0].color, Some(theme.palette.market_up));
-    assert_eq!(&tip_a.text[tip_a.spans[1].start..tip_a.spans[1].end], "+1,888.88");
+    assert_eq!(
+        &tip_a.text[tip_a.spans[1].start..tip_a.spans[1].end],
+        "+1,888.88"
+    );
     assert_eq!(tip_a.spans[1].color, Some(theme.palette.market_up));
-    assert_eq!(&tip_a.text[tip_a.spans[2].start..tip_a.spans[2].end], "+2.82%");
+    assert_eq!(
+        &tip_a.text[tip_a.spans[2].start..tip_a.spans[2].end],
+        "+2.82%"
+    );
     assert_eq!(tip_a.spans[2].color, Some(theme.palette.market_up));
 
     assert_eq!(
-        build_item_tooltip(TickerSlot::High, &state, &btc_meta_zh, &btc_labels_zh, theme.palette)
-            .unwrap()
-            .text
-            .as_str(),
+        build_item_tooltip(
+            TickerSlot::High,
+            &state,
+            &btc_meta_zh,
+            &btc_labels_zh,
+            theme.palette
+        )
+        .unwrap()
+        .text
+        .as_str(),
         "24小时最高价：69,120.50"
     );
     assert_eq!(
-        build_item_tooltip(TickerSlot::Low, &state, &btc_meta_zh, &btc_labels_zh, theme.palette)
-            .unwrap()
-            .text
-            .as_str(),
+        build_item_tooltip(
+            TickerSlot::Low,
+            &state,
+            &btc_meta_zh,
+            &btc_labels_zh,
+            theme.palette
+        )
+        .unwrap()
+        .text
+        .as_str(),
         "24小时最低价：66,400.00"
     );
     assert_eq!(
@@ -1968,10 +2072,16 @@ fn toolbar_unit_resolution_and_rich_tooltip_spans_zh_and_en() {
     assert_eq!(us_tip_a.spans[1].color, Some(theme.palette.market_down));
     assert_eq!(us_tip_a.spans[2].color, Some(theme.palette.market_down));
     assert_eq!(
-        build_item_tooltip(TickerSlot::High, &us_state, &us_meta_zh, &us_labels_zh, theme.palette)
-            .unwrap()
-            .text
-            .as_str(),
+        build_item_tooltip(
+            TickerSlot::High,
+            &us_state,
+            &us_meta_zh,
+            &us_labels_zh,
+            theme.palette
+        )
+        .unwrap()
+        .text
+        .as_str(),
         "当日最高价：137.20"
     );
     assert_eq!(
@@ -2040,12 +2150,24 @@ fn toolbar_unit_resolution_and_rich_tooltip_spans_zh_and_en() {
     let mut partial = TickerState::default();
     partial.apply_ticker(missing_fields_ticker);
     assert!(
-        build_item_tooltip(TickerSlot::High, &partial, &btc_meta_zh, &btc_labels_zh, theme.palette)
-            .is_none()
+        build_item_tooltip(
+            TickerSlot::High,
+            &partial,
+            &btc_meta_zh,
+            &btc_labels_zh,
+            theme.palette
+        )
+        .is_none()
     );
     assert!(
-        build_item_tooltip(TickerSlot::Low, &partial, &btc_meta_zh, &btc_labels_zh, theme.palette)
-            .is_none()
+        build_item_tooltip(
+            TickerSlot::Low,
+            &partial,
+            &btc_meta_zh,
+            &btc_labels_zh,
+            theme.palette
+        )
+        .is_none()
     );
     assert!(
         build_item_tooltip(
@@ -2509,16 +2631,18 @@ fn scene_all_five_chart_styles_semantics_glow_and_fast_path_equivalence() {
         })
         .expect("ohlc base bars");
     assert!(ohlc_bars.iter().all(|b| b.style == BarStyle::Ohlc));
-    assert!(bars_main
-        .live_content
-        .as_ref()
-        .unwrap()
-        .layers
-        .iter()
-        .any(|l| matches!(
-            l,
-            ChartLayer::ActiveGlow(g) if matches!(g.shape, ActiveBarGlowShape::OhlcBar { .. })
-        )));
+    assert!(
+        bars_main
+            .live_content
+            .as_ref()
+            .unwrap()
+            .layers
+            .iter()
+            .any(|l| matches!(
+                l,
+                ChartLayer::ActiveGlow(g) if matches!(g.shape, ActiveBarGlowShape::OhlcBar { .. })
+            ))
+    );
 
     for line_style in [ChartStyle::Line, ChartStyle::StepLine] {
         let mut lcfg = cfg.clone();
@@ -2571,10 +2695,7 @@ fn scene_all_five_chart_styles_semantics_glow_and_fast_path_equivalence() {
             _ => None,
         });
         assert!(dashed_price_line.is_some());
-        assert_eq!(
-            dashed_price_line.unwrap().color,
-            up_col.with_opacity(0.65)
-        );
+        assert_eq!(dashed_price_line.unwrap().color, up_col.with_opacity(0.65));
         assert!(lmain.last_price_marker.as_ref().unwrap().is_up);
 
         if line_style == ChartStyle::StepLine {

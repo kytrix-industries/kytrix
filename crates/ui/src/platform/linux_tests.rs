@@ -605,13 +605,13 @@ fn wayland_host_mock_server_events_lifecycle_and_errors() {
     assert_eq!(host.refresh_rate_hz(), 60.0);
     assert!(host.raw_display_handle().is_ok());
     assert!(host.raw_window_handle().is_ok());
-    assert!(host.pump_with_live_resize(&mut |_, _| ChromeLayout::default()));
+    assert!(host.pump());
     host.wait_for_next_frame(true, 10.0);
     host.wait_for_next_frame(true, 1.0);
     host.wait_for_next_frame(false, 10.0);
     let mut inputs = Vec::new();
     for _ in 0..8 {
-        let _ = host.pump_with_live_resize(&mut |_, _| ChromeLayout::default());
+        let _ = host.pump();
         inputs.extend(host.drain_inputs());
         if inputs.iter().any(|i| matches!(i, InputKind::Ime(_))) {
             break;
@@ -660,7 +660,7 @@ fn wayland_host_mock_server_events_lifecycle_and_errors() {
 
     let disp = host.dispatcher();
     disp.wake();
-    let _ = host.pump_with_live_resize(&mut |_, _| {});
+    let _ = host.pump();
     let mut cb = host.take_clipboard();
     host.set_clipboard_text("wl-clip").unwrap();
     assert_eq!(cb.get_text().unwrap(), "wl-clip");

@@ -1,21 +1,33 @@
+use std::sync::Arc;
+
 use ahash::AHashSet;
+use bytes::Bytes;
 
 use crate::{
-    kit::icon::{IconName, rasterize_icon_with_budget},
+    kit::icon::{IconName, IconRasterCache, rasterize_icon_with_budget},
     math::px,
+    resources::DecodedImage,
 };
 
 #[test]
 fn icon_raster_cache_evicts_lru_under_tight_budget() {
-    let a = rasterize_icon_with_budget(IconName::Search, 16, 1500);
-    let a_hit = rasterize_icon_with_budget(IconName::Search, 16, 1500);
-    assert!(std::sync::Arc::ptr_eq(&a, &a_hit));
-    let b = rasterize_icon_with_budget(IconName::Settings, 16, 1500);
-    let c = rasterize_icon_with_budget(IconName::Wallet, 16, 1500);
-    let _ = rasterize_icon_with_budget(IconName::Restore, 16, 8 * 1024 * 1024);
+    let mut make_img = || {
+        Arc::new(DecodedImage::from_linear_premul_srgba8(
+            16,
+            16,
+            Bytes::from(vec![255u8; 16 * 16 * 4]),
+        ))
+    };
+    let mut cache = IconRasterCache::new(1500);
+    let a = cache.get_or_insert((IconName::Search, 16), &mut make_img);
+    let a_hit = cache.get_or_insert((IconName::Search, 16), &mut make_img);
+    assert!(Arc::ptr_eq(&a, &a_hit));
+    let b = cache.get_or_insert((IconName::Settings, 16), &mut make_img);
+    let c = cache.get_or_insert((IconName::Wallet, 16), &mut make_img);
     assert_eq!(a.width, 16);
     assert_eq!(b.width, 16);
     assert_eq!(c.width, 16);
+    let _ = rasterize_icon_with_budget(IconName::Restore, 16, 8 * 1024 * 1024);
     assert_eq!(px(16.0).value(), 16.0);
 }
 
@@ -88,7 +100,7 @@ fn icon_dynamically_rerasterizes_on_dpi_change_and_matches_physical_size() {
         theme::Theme,
     };
 
-    let mut app = HeadlessApp::new(HeadlessBackend::WgpuAuto);
+    let mut app = HeadlessApp::new(HeadlessBackend::Auto);
     let win = app
         .create_window(
             "dpi-icon",

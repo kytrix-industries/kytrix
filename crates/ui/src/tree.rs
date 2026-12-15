@@ -648,14 +648,16 @@ impl DomTree {
         if self.parent(child) != Some(parent) {
             return Err(NodeError::Cycle);
         }
-        let pc = self.slot_mut(parent).ok_or(NodeError::StaleNode)?;
+        let pc = self.slot_mut(parent).expect("validated parent");
         let len = pc.children.len();
         if len <= 1 {
             return Ok(false);
         }
-        let Some(cur_idx) = pc.children.iter().position(|&c| c == child) else {
-            return Err(NodeError::StaleNode);
-        };
+        let cur_idx = pc
+            .children
+            .iter()
+            .position(|&c| c == child)
+            .expect("child present in parent");
         let clamped = target_index.min(len - 1);
         if cur_idx == clamped {
             return Ok(false);

@@ -421,10 +421,7 @@ impl<C: WidgetConfig, W: 'static> InstrumentTabs<C, W> {
         body: &B,
         host: &WidgetHost,
     ) -> Vec<SmolStr> {
-        self.tabs
-            .iter()
-            .map(|t| body.tab_label(t, host))
-            .collect()
+        self.tabs.iter().map(|t| body.tab_label(t, host)).collect()
     }
 
     pub fn context_menu_root(&self) -> Option<NodeId> {

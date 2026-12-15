@@ -35,7 +35,7 @@ use crate::{
         scroll::normalize_wayland_axis,
         types::{ChromeLayout, Clipboard, PlatformHost},
     },
-    render::wgpu_backend::{WgpuBackendMode, WgpuRenderer},
+    render::{capacity::BackendMode, wgpu_backend::WgpuRenderer},
     runtime::{
         desktop::DesktopApp,
         types::{Dispatcher, WindowConfig, WindowDelegate},
@@ -732,6 +732,9 @@ impl PlatformHost for WaylandHost {
     fn is_maximized(&self) -> bool {
         self.state.maximized
     }
+    fn is_minimized(&self) -> bool {
+        false
+    }
     fn close_requested(&self) -> bool {
         self.state.close_requested
     }
@@ -788,10 +791,7 @@ impl PlatformHost for WaylandHost {
     fn drain_a11y_actions(&mut self) -> Vec<ActionRequest> {
         self.state.a11y.drain_actions()
     }
-    fn pump_with_live_resize(
-        &mut self,
-        _on_resize: &mut dyn FnMut(LogicalSize, ScaleFactor) -> ChromeLayout,
-    ) -> bool {
+    fn pump(&mut self) -> bool {
         self.event_loop.pump(&mut self.state)
     }
     fn minimize(&mut self) {
@@ -832,7 +832,7 @@ pub(crate) fn run_desktop<D: WindowDelegate>(
                         wh,
                         host.size(),
                         host.scale_factor(),
-                        WgpuBackendMode::Auto,
+                        BackendMode::Auto,
                         true,
                     )
                     .map_err(EngineError::from)

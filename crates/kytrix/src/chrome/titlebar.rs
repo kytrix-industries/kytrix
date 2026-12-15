@@ -625,7 +625,7 @@ mod tests {
 
     #[test]
     fn titlebar_omits_brand_logo_and_keeps_venues_trigger_strictly_centered() {
-        let mut headless = HeadlessApp::new(HeadlessBackend::WgpuAuto);
+        let mut headless = HeadlessApp::new(HeadlessBackend::Auto);
         let win_id = headless
             .create_window(
                 "TitleBar Center Test",

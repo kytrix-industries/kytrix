@@ -391,7 +391,10 @@ impl ForceOrderHoverCard {
             return;
         }
         let _ = window.set_visual_style(self.root, card_visual(theme, self.visible));
-        let is_pos = matches!(self.last_side.unwrap_or(PositionSide::Short), PositionSide::Short);
+        let is_pos = matches!(
+            self.last_side.unwrap_or(PositionSide::Short),
+            PositionSide::Short
+        );
         let side_col = theme.market_color(is_pos);
         if let Some(icon) = self.last_icon {
             Icon::new(icon)
@@ -412,7 +415,10 @@ impl ForceOrderHoverCard {
         );
         window.set_text_content_paint_only(
             self.tier_badge_text,
-            TextContent::styled(self.last_tier_text.clone(), badge_text_style(theme, side_col)),
+            TextContent::styled(
+                self.last_tier_text.clone(),
+                badge_text_style(theme, side_col),
+            ),
         );
         window.set_text_content_paint_only(
             self.side_node,

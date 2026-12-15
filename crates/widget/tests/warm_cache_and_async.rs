@@ -204,7 +204,7 @@ fn background_workspace_warm_cache_stops_streams_and_restores_on_frame_one() {
         .enable_all()
         .build()
         .expect("rt");
-    let mut headless = HeadlessApp::new(HeadlessBackend::WgpuAuto);
+    let mut headless = HeadlessApp::new(HeadlessBackend::Auto);
     let win = headless
         .create_window(
             "Warm Cache Test",
@@ -268,16 +268,12 @@ fn background_workspace_warm_cache_stops_streams_and_restores_on_frame_one() {
             .tab_ids()[0]
             .clone();
         assert_eq!(
-            manager.stage_mut().with_pane_widget(
-                &p1,
-                window,
-                reactive,
-                &host,
-                |any, ctx| {
+            manager
+                .stage_mut()
+                .with_pane_widget(&p1, window, reactive, &host, |any, ctx| {
                     let w = any.downcast_mut::<WarmCandleWidget>().expect("w");
                     w.replace_tab_selection(&t1, sel('a'), ctx)
-                },
-            ),
+                },),
             Some(true)
         );
         let t2 = manager
@@ -446,7 +442,7 @@ fn workspace_manager_round_trips_through_debounced_workspace_store() {
     assert!(recovery.is_none());
     let store = Rc::new(store);
 
-    let mut headless = HeadlessApp::new(HeadlessBackend::WgpuAuto);
+    let mut headless = HeadlessApp::new(HeadlessBackend::Auto);
     let win = headless
         .create_window(
             "Store Roundtrip Test",

@@ -285,7 +285,15 @@ pub fn build_chart_panes_scene(
                 pane: rect.pane,
                 content: ChartContent::new(),
                 live_content: rect.pane.is_main().then(ChartContent::new),
-                transform: YTransform::new(mode, 0.0, 1.0, 1.0, rect.draw_top, rect.draw_height, false),
+                transform: YTransform::new(
+                    mode,
+                    0.0,
+                    1.0,
+                    1.0,
+                    rect.draw_top,
+                    rect.draw_height,
+                    false,
+                ),
                 y_ticks: Vec::new(),
                 last_price_marker: None,
                 sub_value_badges: Vec::new(),
@@ -625,9 +633,21 @@ fn compute_auto_main_transform(
     let (mut dmin, mut dmax) = base_domain.unwrap_or((f64::INFINITY, f64::NEG_INFINITY));
     if last_idx >= vis.data_start && last_idx < vis.data_end {
         if style.uses_close_extrema() {
-            extend_domain(&mut dmin, &mut dmax, live_visual.close, live_visual.close, mode);
+            extend_domain(
+                &mut dmin,
+                &mut dmax,
+                live_visual.close,
+                live_visual.close,
+                mode,
+            );
         } else {
-            extend_domain(&mut dmin, &mut dmax, live_visual.low, live_visual.high, mode);
+            extend_domain(
+                &mut dmin,
+                &mut dmax,
+                live_visual.low,
+                live_visual.high,
+                mode,
+            );
         }
         if config.indicator.ma.enabled {
             for s in &indicators.ma {
@@ -682,9 +702,8 @@ fn build_main_pane_scene(
     let len = store.len();
     let last_idx = len - 1;
     let is_historical_anchor = store.historical_anchor().is_some();
-    let live_visual = live_visual_opt.unwrap_or_else(|| {
-        LiveBarVisual::settled(store.latest_point().expect("non-empty store"))
-    });
+    let live_visual = live_visual_opt
+        .unwrap_or_else(|| LiveBarVisual::settled(store.latest_point().expect("non-empty store")));
 
     let style = config.chart_style;
     let mode = config.price_scale;
@@ -719,14 +738,18 @@ fn build_main_pane_scene(
         let (mut dmin, mut dmax) = domain.unwrap_or((f64::INFINITY, f64::NEG_INFINITY));
         if config.indicator.ma.enabled {
             for s in &indicators.ma {
-                if let Some((lo, hi)) = simd_kernels::min_max_f64(&s.values[data_start..base_data_end]) {
+                if let Some((lo, hi)) =
+                    simd_kernels::min_max_f64(&s.values[data_start..base_data_end])
+                {
                     extend_domain(&mut dmin, &mut dmax, lo, hi, mode);
                 }
             }
         }
         if config.indicator.ema.enabled {
             for s in &indicators.ema {
-                if let Some((lo, hi)) = simd_kernels::min_max_f64(&s.values[data_start..base_data_end]) {
+                if let Some((lo, hi)) =
+                    simd_kernels::min_max_f64(&s.values[data_start..base_data_end])
+                {
                     extend_domain(&mut dmin, &mut dmax, lo, hi, mode);
                 }
             }
@@ -793,9 +816,8 @@ fn build_main_pane_scene(
     if lod_active {
         let lod_len = scratch.lod_bars.len();
         rendered_bars = lod_len;
-        let has_live_lod_bucket = !is_historical_anchor
-            && lod_len > 0
-            && scratch.lod_bars[lod_len - 1].end_idx == len;
+        let has_live_lod_bucket =
+            !is_historical_anchor && lod_len > 0 && scratch.lod_bars[lod_len - 1].end_idx == len;
         let base_lod_end = if has_live_lod_bucket {
             lod_len - 1
         } else {
@@ -909,10 +931,34 @@ fn build_main_pane_scene(
                 scratch.y_high.resize(base_count, 0.0);
                 scratch.y_low.resize(base_count, 0.0);
                 scratch.y_close.resize(base_count, 0.0);
-                simd_kernels::project_linear_y_to_f32(src_o, dmax, scale_y, draw_y, &mut scratch.y_open);
-                simd_kernels::project_linear_y_to_f32(src_h, dmax, scale_y, draw_y, &mut scratch.y_high);
-                simd_kernels::project_linear_y_to_f32(src_l, dmax, scale_y, draw_y, &mut scratch.y_low);
-                simd_kernels::project_linear_y_to_f32(src_c, dmax, scale_y, draw_y, &mut scratch.y_close);
+                simd_kernels::project_linear_y_to_f32(
+                    src_o,
+                    dmax,
+                    scale_y,
+                    draw_y,
+                    &mut scratch.y_open,
+                );
+                simd_kernels::project_linear_y_to_f32(
+                    src_h,
+                    dmax,
+                    scale_y,
+                    draw_y,
+                    &mut scratch.y_high,
+                );
+                simd_kernels::project_linear_y_to_f32(
+                    src_l,
+                    dmax,
+                    scale_y,
+                    draw_y,
+                    &mut scratch.y_low,
+                );
+                simd_kernels::project_linear_y_to_f32(
+                    src_c,
+                    dmax,
+                    scale_y,
+                    draw_y,
+                    &mut scratch.y_close,
+                );
 
                 let open_raw = store.open();
                 let close_raw = store.close();
@@ -1262,16 +1308,7 @@ fn push_lod_base_series(
                 let hy = transform.price_to_y(lb.agg.high);
                 let ly = transform.price_to_y(lb.agg.low);
                 let bar = if style == ChartStyle::Bars {
-                    BarInstance::ohlc_bar(
-                        lb.x_center,
-                        LOD_BAR_WIDTH,
-                        oy,
-                        cy,
-                        hy,
-                        ly,
-                        1.0,
-                        color,
-                    )
+                    BarInstance::ohlc_bar(lb.x_center, LOD_BAR_WIDTH, oy, cy, hy, ly, 1.0, color)
                 } else {
                     BarInstance::candle(lb.x_center, LOD_BAR_WIDTH, oy, cy, hy, ly, color)
                 };
@@ -1309,51 +1346,63 @@ fn build_main_live_content(
     let p = theme.palette;
     let g = p.glow;
 
-    let (eff_open, eff_high, eff_low, eff_close, live_x, live_bw, prev_close_for_color, live_visible) =
-        if lod_active {
-            if let Some(pre) = last_lod_pre_tail {
-                let o = if pre.has_preceding_bar_in_bucket {
-                    pre.open
-                } else {
-                    live_visual.open
-                };
-                let h = pre.pre_high.map_or(live_visual.high, |v| v.max(live_visual.high));
-                let l = pre.pre_low.map_or(live_visual.low, |v| v.min(live_visual.low));
-                (
-                    o,
-                    h,
-                    l,
-                    live_visual.close,
-                    pre.x_center,
-                    LOD_BAR_WIDTH,
-                    pre.prev_close,
-                    true,
-                )
+    let (
+        eff_open,
+        eff_high,
+        eff_low,
+        eff_close,
+        live_x,
+        live_bw,
+        prev_close_for_color,
+        live_visible,
+    ) = if lod_active {
+        if let Some(pre) = last_lod_pre_tail {
+            let o = if pre.has_preceding_bar_in_bucket {
+                pre.open
             } else {
-                (
-                    live_visual.open,
-                    live_visual.high,
-                    live_visual.low,
-                    live_visual.close,
-                    proj.index_to_x(last_idx),
-                    LOD_BAR_WIDTH,
-                    last_idx.checked_sub(1).map(|pi| store.close()[pi]),
-                    false,
-                )
-            }
+                live_visual.open
+            };
+            let h = pre
+                .pre_high
+                .map_or(live_visual.high, |v| v.max(live_visual.high));
+            let l = pre
+                .pre_low
+                .map_or(live_visual.low, |v| v.min(live_visual.low));
+            (
+                o,
+                h,
+                l,
+                live_visual.close,
+                pre.x_center,
+                LOD_BAR_WIDTH,
+                pre.prev_close,
+                true,
+            )
         } else {
-            let visible = last_idx >= vis.render_start && last_idx < vis.render_end;
             (
                 live_visual.open,
                 live_visual.high,
                 live_visual.low,
                 live_visual.close,
                 proj.index_to_x(last_idx),
-                body_width,
+                LOD_BAR_WIDTH,
                 last_idx.checked_sub(1).map(|pi| store.close()[pi]),
-                visible,
+                false,
             )
-        };
+        }
+    } else {
+        let visible = last_idx >= vis.render_start && last_idx < vis.render_end;
+        (
+            live_visual.open,
+            live_visual.high,
+            live_visual.low,
+            live_visual.close,
+            proj.index_to_x(last_idx),
+            body_width,
+            last_idx.checked_sub(1).map(|pi| store.close()[pi]),
+            visible,
+        )
+    };
 
     let live_is_up = if style == ChartStyle::HollowCandles {
         hollow_is_up(eff_close, eff_open, prev_close_for_color)
@@ -2144,7 +2193,8 @@ fn build_kdj_pane_scene(
         let mut lo = 0.0f64;
         let mut hi = 100.0f64;
         if config.indicator.kdj.j
-            && let Some((jlo, jhi)) = simd_kernels::min_max_f64(&kdj.j[vis.data_start..vis.data_end])
+            && let Some((jlo, jhi)) =
+                simd_kernels::min_max_f64(&kdj.j[vis.data_start..vis.data_end])
         {
             lo = lo.min(jlo);
             hi = hi.max(jhi);

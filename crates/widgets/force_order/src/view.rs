@@ -415,14 +415,16 @@ impl ForceOrderView {
                 .overflow_hidden(),
             VisualStyle::default(),
         );
-        ui.set_a11y(body_root, accesskit::Role::Grid, grid_a11y_label(lang), None);
+        ui.set_a11y(
+            body_root,
+            accesskit::Role::Grid,
+            grid_a11y_label(lang),
+            None,
+        );
 
         let control_h = filter_control_height(&theme);
-        let filter_bar = ui.mount_surface(
-            body_root,
-            SurfaceRole::FlatRow,
-            filter_bar_layout(&theme),
-        );
+        let filter_bar =
+            ui.mount_surface(body_root, SurfaceRole::FlatRow, filter_bar_layout(&theme));
 
         let mode_seg_slot = ui.mount_box(
             filter_bar,
@@ -453,7 +455,8 @@ impl ForceOrderView {
             VisualStyle::default(),
         );
         ui.set_a11y_hidden(search_wrap, !search_shown);
-        ui.window.set_pointer_transparent(search_wrap, !search_shown);
+        ui.window
+            .set_pointer_transparent(search_wrap, !search_shown);
 
         let has_coin = !config.coin_filter.is_empty();
         let (search_text_node, clear_coin_btn) = mount_search_controls(
@@ -1166,16 +1169,13 @@ impl ForceOrderView {
         let now_split = mode.is_split();
         self.active_mode = mode;
         if was_split != now_split {
-            let _ = window.set_layout_style(
-                self.single_header_row,
-                single_header_row_layout(!now_split),
-            );
             let _ = window
-                .set_layout_style(self.split_header_row, split_header_row_layout(now_split));
-            let _ = window
-                .set_layout_style(self.primary.slot, stream_slot_layout(!now_split));
-            let _ = window
-                .set_layout_style(self.split_container, split_container_layout(now_split));
+                .set_layout_style(self.single_header_row, single_header_row_layout(!now_split));
+            let _ =
+                window.set_layout_style(self.split_header_row, split_header_row_layout(now_split));
+            let _ = window.set_layout_style(self.primary.slot, stream_slot_layout(!now_split));
+            let _ =
+                window.set_layout_style(self.split_container, split_container_layout(now_split));
             self.primary.shown = !now_split;
             self.split_short.shown = now_split;
             self.split_long.shown = now_split;
@@ -1263,10 +1263,8 @@ impl ForceOrderView {
         }
         self.search_shown = should_show;
         let control_h = filter_control_height(theme);
-        let _ = window.set_layout_style(
-            self.search_wrap,
-            search_wrap_layout(control_h, should_show),
-        );
+        let _ =
+            window.set_layout_style(self.search_wrap, search_wrap_layout(control_h, should_show));
         window.set_a11y_hidden(self.search_wrap, !should_show);
         window.set_pointer_transparent(self.search_wrap, !should_show);
         if !should_show && window.focused_node() == Some(self.search_text_node) {
@@ -1294,8 +1292,8 @@ impl ForceOrderView {
                 self.single_header_price,
                 unified_price_col_layout(next_tier),
             );
-            let _ = window
-                .set_layout_style(self.single_header_qty, unified_qty_col_layout(next_tier));
+            let _ =
+                window.set_layout_style(self.single_header_qty, unified_qty_col_layout(next_tier));
             window.set_a11y_hidden(self.single_header_qty, !next_tier.shows_qty());
             let _ = window.set_layout_style(
                 self.single_header_notional,
@@ -1304,13 +1302,12 @@ impl ForceOrderView {
             let _ = window
                 .set_layout_style(self.single_header_time, unified_time_col_layout(next_tier));
             for slot in &self.primary.rows {
-                let _ = window
-                    .set_layout_style(slot.price_node, unified_price_col_layout(next_tier));
+                let _ =
+                    window.set_layout_style(slot.price_node, unified_price_col_layout(next_tier));
                 let _ = window.set_layout_style(slot.qty_node, unified_qty_col_layout(next_tier));
                 let _ = window
                     .set_layout_style(slot.notional_node, unified_notional_col_layout(next_tier));
-                let _ =
-                    window.set_layout_style(slot.time_node, unified_time_col_layout(next_tier));
+                let _ = window.set_layout_style(slot.time_node, unified_time_col_layout(next_tier));
             }
             changed = true;
         }
@@ -1401,7 +1398,10 @@ impl ForceOrderView {
                 .update_node(window, self.venue_icon, fg);
             window.set_text_content_paint_only(
                 self.venue_label,
-                TextContent::styled(venue_text.clone(), micro_text_style(theme, fg, TextAlign::Start)),
+                TextContent::styled(
+                    venue_text.clone(),
+                    micro_text_style(theme, fg, TextAlign::Start),
+                ),
             );
             window.set_a11y(
                 self.venue_btn,
@@ -1505,8 +1505,9 @@ impl ForceOrderView {
         let viewport = window.viewport();
         let banner_pad = if has_banner { BANNER_ALLOWANCE_PX } else { 0.0 };
         let pane_header = theme.density.header_height.value() + 1.0;
-        let est_body = (viewport.height.value() - pane_header - fixed_body_chrome_px(theme) - banner_pad)
-            .max(eff_row_h);
+        let est_body =
+            (viewport.height.value() - pane_header - fixed_body_chrome_px(theme) - banner_pad)
+                .max(eff_row_h);
         ((est_body / eff_row_h).floor() as usize).max(1)
     }
 
@@ -1706,7 +1707,14 @@ impl ForceOrderView {
         clear_stream_pool(window, theme, &mut self.primary);
         clear_stream_pool(window, theme, &mut self.split_short);
         clear_stream_pool(window, theme, &mut self.split_long);
-        self.sync_summary_bar(window, theme, lang, WindowSummary::from_totals(0.0, 0.0), true, true);
+        self.sync_summary_bar(
+            window,
+            theme,
+            lang,
+            WindowSummary::from_totals(0.0, 0.0),
+            true,
+            true,
+        );
     }
 
     pub fn hit_test_row(
@@ -1898,7 +1906,12 @@ impl ForceOrderView {
             LogicalSize::new(px(menu_w), px(menu_h)),
             ui.window.viewport(),
         );
-        let root = mount_popup_shell(ui, origin, menu_w, lang.text("widget.force_order.filter_venue"));
+        let root = mount_popup_shell(
+            ui,
+            origin,
+            menu_w,
+            lang.text("widget.force_order.filter_venue"),
+        );
         let theme = ui.theme.clone();
         let mut check_nodes = Vec::with_capacity(available_venues.len());
 
@@ -1973,12 +1986,7 @@ impl ForceOrderView {
         );
     }
 
-    pub fn sync_open_venue_popup(
-        &self,
-        window: &mut Window,
-        theme: &Theme,
-        excluded: &[VenueId],
-    ) {
+    pub fn sync_open_venue_popup(&self, window: &mut Window, theme: &Theme, excluded: &[VenueId]) {
         let Some(ActivePopupDom {
             kind: ActivePopupKind::VenueMultiSelect(items),
             ..
@@ -2023,7 +2031,12 @@ impl ForceOrderView {
             LogicalSize::new(px(menu_w), px(menu_h)),
             ui.window.viewport(),
         );
-        let root = mount_popup_shell(ui, origin, menu_w, lang.text("widget.force_order.audio_tooltip"));
+        let root = mount_popup_shell(
+            ui,
+            origin,
+            menu_w,
+            lang.text("widget.force_order.audio_tooltip"),
+        );
         let theme = ui.theme.clone();
 
         let toggle_text = if enabled {
@@ -2453,7 +2466,12 @@ impl ForceOrderView {
         self.audio_enabled = config.audio_enabled;
 
         let control_h = filter_control_height(&theme);
-        ui.set_a11y(self.body_root, accesskit::Role::Grid, grid_a11y_label(lang), None);
+        ui.set_a11y(
+            self.body_root,
+            accesskit::Role::Grid,
+            grid_a11y_label(lang),
+            None,
+        );
         let _ = ui
             .window
             .set_layout_style(self.filter_bar, filter_bar_layout(&theme));
@@ -2682,13 +2700,10 @@ fn mount_pane_toolbar(
     audio_enabled: bool,
     actions: Rc<RefCell<Vec<ViewAction>>>,
 ) -> IconButtonNodes {
-    let nodes = make_audio_button_spec(lang, audio_enabled).mount_with_nodes(
-        ui,
-        header_slot,
-        move || {
+    let nodes =
+        make_audio_button_spec(lang, audio_enabled).mount_with_nodes(ui, header_slot, move || {
             actions.borrow_mut().push(ViewAction::ToggleAudioMenu);
-        },
-    );
+        });
     ui.set_a11y_toggled(
         nodes.button,
         Some(if audio_enabled {
@@ -2931,9 +2946,7 @@ fn mount_window_select(
         .popup_align(PopupAlign::Start)
         .mount_with(ui, parent, move |idx| {
             if let Some(&w) = StatsTimeWindow::ALL.get(idx) {
-                actions
-                    .borrow_mut()
-                    .push(ViewAction::SelectStatsWindow(w));
+                actions.borrow_mut().push(ViewAction::SelectStatsWindow(w));
             }
         });
     ui.set_a11y(
@@ -3683,7 +3696,9 @@ fn sync_stream_pool(
     let show_time = !pool.split_mode || pool.split_show_time;
     let ms_time = !pool.split_mode && pool.width_tier.uses_ms_time();
     let icon_px = if pool.split_mode { 11.0 } else { 12.0 };
-    let narrow_split_base_only = pool.split_mode && slot_rect.size.width.value() > 1.0 && slot_rect.size.width.value() < 210.0;
+    let narrow_split_base_only = pool.split_mode
+        && slot_rect.size.width.value() > 1.0
+        && slot_rect.size.width.value() < 210.0;
 
     let has_rect = slot_rect.size.width.value() > 1.0 && slot_rect.size.height.value() > 1.0;
     let left_edge = slot_rect.origin.x.value();
@@ -3729,8 +3744,10 @@ fn sync_stream_pool(
         };
         if force_styles || slot.last_symbol_text != sym_text {
             slot.last_symbol_text = sym_text.clone();
-            ui.window
-                .set_text_content_paint_only(slot.symbol_node, TextContent::styled(sym_text, sym_ts.clone()));
+            ui.window.set_text_content_paint_only(
+                slot.symbol_node,
+                TextContent::styled(sym_text, sym_ts.clone()),
+            );
         }
 
         if !pool.split_mode && (force_styles || slot.last_side != Some(row.position_side)) {
@@ -3818,8 +3835,10 @@ fn sync_stream_pool(
             } else {
                 format_time_sec(row.timestamp, tz_offset)
             };
-            ui.window
-                .set_text_content_paint_only(slot.time_node, TextContent::styled(text, time_ts.clone()));
+            ui.window.set_text_content_paint_only(
+                slot.time_node,
+                TextContent::styled(text, time_ts.clone()),
+            );
             slot.last_ts = Some(row.timestamp);
             slot.last_tz_secs = tz_secs;
             slot.last_ms_time = ms_time;
@@ -3851,7 +3870,8 @@ fn sync_stream_pool(
             };
             let target_x = right_edge - target_w;
 
-            if force_styles || slot.last_bar_positive != Some(is_pos) || slot.last_bar_tier != tier {
+            if force_styles || slot.last_bar_positive != Some(is_pos) || slot.last_bar_tier != tier
+            {
                 let _ = ui
                     .window
                     .set_visual_style(slot.volume_bar, volume_bar_visual(side_col, tier));
@@ -3970,10 +3990,8 @@ fn apply_slot_flash(
         } => {
             if force_styles || slot.last_flash_positive != Some(is_positive_impact) {
                 let col = theme.market_color(is_positive_impact);
-                let _ = window.set_visual_style(
-                    slot.flash_bar,
-                    VisualStyle::default().with_background(col),
-                );
+                let _ = window
+                    .set_visual_style(slot.flash_bar, VisualStyle::default().with_background(col));
                 slot.last_flash_positive = Some(is_positive_impact);
             }
             window.clear_motion_property(slot.flash_bar, PropertyKind::Opacity);
@@ -3999,10 +4017,8 @@ fn apply_slot_flash(
         } => {
             if force_styles || slot.last_flash_positive != Some(is_positive_impact) {
                 let col = theme.market_color(is_positive_impact);
-                let _ = window.set_visual_style(
-                    slot.flash_bar,
-                    VisualStyle::default().with_background(col),
-                );
+                let _ = window
+                    .set_visual_style(slot.flash_bar, VisualStyle::default().with_background(col));
                 slot.last_flash_positive = Some(is_positive_impact);
             }
             if from_opacity > 0.004 && remaining_s > 0.01 {
@@ -4040,7 +4056,8 @@ fn deactivate_row_slot(window: &mut Window, slot: &mut RowSlotDom) {
         let _ = window.set_visual_style(slot.row_node, VisualStyle::default().with_opacity(0.0));
         window.set_a11y_hidden(slot.row_node, true);
     }
-    if slot.bar_initialized || slot.last_bar_w > 0.0 || slot.flash_active || slot.accent_width > 0.0 {
+    if slot.bar_initialized || slot.last_bar_w > 0.0 || slot.flash_active || slot.accent_width > 0.0
+    {
         window.set_motion_scalar(slot.volume_bar, PropertyKind::Opacity, 0.0);
         window.set_motion_scalar(slot.volume_bar, PropertyKind::RectW, 0.0);
         window.set_motion_scalar(slot.flash_bar, PropertyKind::Opacity, 0.0);
@@ -4561,7 +4578,10 @@ fn row_node_vertical_span(
             return (r.origin.y.value(), r.size.height.value());
         }
     }
-    (slot_rect.origin.y.value() + (idx as f32) * eff_row_h, eff_row_h)
+    (
+        slot_rect.origin.y.value() + (idx as f32) * eff_row_h,
+        eff_row_h,
+    )
 }
 
 fn pool_geometry_changed(

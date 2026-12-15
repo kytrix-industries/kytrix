@@ -38,10 +38,11 @@ impl BrandAsset {
     }
 }
 
+type BrandRasterMap = AHashMap<(BrandAsset, u32, u32), Arc<DecodedImage>>;
+
 static PARSED_SVGS: [OnceLock<ParsedSvg>; BrandAsset::ALL.len()] =
     [const { OnceLock::new() }; BrandAsset::ALL.len()];
-static RASTER_CACHE: OnceLock<RwLock<AHashMap<(BrandAsset, u32, u32), Arc<DecodedImage>>>> =
-    OnceLock::new();
+static RASTER_CACHE: OnceLock<RwLock<BrandRasterMap>> = OnceLock::new();
 
 fn physical_dim(logical: LogicalPx, scale: ScaleFactor) -> u32 {
     (logical.0.max(1.0) * scale.value().max(1.0))
@@ -133,7 +134,7 @@ mod tests {
             };
             let img = rasterize_brand(*asset, w, h);
             assert_eq!((img.width, img.height), (w, h));
-            assert!(img.pixels.chunks_exact(4).any(|px| px[3] > 0));
+            assert!(img.pixels.as_chunks::<4>().0.iter().any(|px| px[3] > 0));
         }
     }
 }

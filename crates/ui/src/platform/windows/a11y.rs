@@ -4,11 +4,13 @@ use std::sync::{
 };
 
 use accesskit::{ActionHandler, ActionRequest, ActivationHandler, TreeUpdate};
-use accesskit_windows::Adapter;
+use accesskit_windows::{Adapter, QueuedEvents};
 use parking_lot::Mutex;
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
 
-use crate::{app::Window, runtime::types::Dispatcher};
+#[cfg(test)]
+use crate::app::Window;
+use crate::runtime::types::Dispatcher;
 
 struct DeferredActivation {
     activated: Arc<AtomicBool>,
@@ -44,14 +46,31 @@ impl ActionHandler for QueuedActionHandler {
 pub struct Win32A11yAdapter {
     adapter: Adapter,
     activation: DeferredActivation,
+    #[cfg(test)]
     activated: Arc<AtomicBool>,
+    #[cfg(test)]
     actions: Arc<Mutex<Vec<ActionRequest>>>,
 }
 
 impl Win32A11yAdapter {
+    #[cfg(test)]
     pub fn new(hwnd: HWND, is_focused: bool, dispatcher: Dispatcher) -> Self {
-        let activated = Arc::new(AtomicBool::new(false));
-        let actions = Arc::new(Mutex::new(Vec::new()));
+        Self::with_shared(
+            hwnd,
+            is_focused,
+            dispatcher,
+            Arc::new(AtomicBool::new(false)),
+            Arc::new(Mutex::new(Vec::new())),
+        )
+    }
+
+    pub fn with_shared(
+        hwnd: HWND,
+        is_focused: bool,
+        dispatcher: Dispatcher,
+        activated: Arc<AtomicBool>,
+        actions: Arc<Mutex<Vec<ActionRequest>>>,
+    ) -> Self {
         let adapter = Adapter::new(
             hwnd,
             is_focused,
@@ -63,7 +82,9 @@ impl Win32A11yAdapter {
                 activated: Arc::clone(&activated),
                 dispatcher,
             },
+            #[cfg(test)]
             activated,
+            #[cfg(test)]
             actions,
         }
     }
@@ -74,26 +95,37 @@ impl Win32A11yAdapter {
             .map(Into::into)
     }
 
+    pub fn update_window_focus_events(&mut self, focused: bool) -> Option<QueuedEvents> {
+        self.adapter.update_window_focus_state(focused)
+    }
+
+    #[cfg(test)]
     pub fn update_window_focus(&mut self, focused: bool) {
-        if let Some(events) = self.adapter.update_window_focus_state(focused) {
+        if let Some(events) = self.update_window_focus_events(focused) {
             events.raise();
         }
     }
 
+    pub fn prepare_update(&mut self, update: TreeUpdate) -> Option<QueuedEvents> {
+        self.adapter.update_if_active(|| update)
+    }
+
+    #[cfg(test)]
     pub fn sync_window(&mut self, window: &mut Window) {
-        if !self.activated.load(Ordering::SeqCst) {
+        if !self.activated.load(Ordering::Acquire) {
             return;
         }
         if !window.is_a11y_active() {
             window.activate_a11y();
         }
         if let Some(update) = window.build_a11y_update()
-            && let Some(events) = self.adapter.update_if_active(|| update)
+            && let Some(events) = self.prepare_update(update)
         {
             events.raise();
         }
     }
 
+    #[cfg(test)]
     pub fn drain_actions(&mut self) -> Vec<ActionRequest> {
         std::mem::take(&mut *self.actions.lock())
     }

@@ -857,7 +857,7 @@ fn locale_dark_light_resize_standard_gates_and_warm_cache_workspace_switch() {
         registry,
         doc,
         LogicalSize::new(px(1280.0), px(800.0)),
-        HeadlessBackend::WgpuAuto,
+        HeadlessBackend::Auto,
         move |_rt, services, host| {
             let hub = Arc::new(FakeKytrixHub::new());
             hub.state.write().calendar = Ok(model_calendar(sample_diverse_events()));

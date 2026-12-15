@@ -11,7 +11,7 @@ use ui::{
 };
 
 fn main() {
-    let mut headless = HeadlessApp::new(HeadlessBackend::WgpuAuto);
+    let mut headless = HeadlessApp::new(HeadlessBackend::Auto);
     let win = headless
         .create_window(
             "Kytrix Financial Terminal Demo",

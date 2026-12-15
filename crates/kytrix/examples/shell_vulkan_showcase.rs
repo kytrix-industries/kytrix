@@ -691,7 +691,7 @@ fn main() {
         kytrix_ws_metrics,
     };
 
-    let mut headless = HeadlessApp::new(HeadlessBackend::WgpuAuto);
+    let mut headless = HeadlessApp::new(HeadlessBackend::Auto);
     let win_id = headless
         .create_window(
             "Kytrix",

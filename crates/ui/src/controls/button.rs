@@ -316,6 +316,15 @@ impl IconButton {
         parent: NodeId,
         on_click: impl FnMut() + 'static,
     ) -> IconButtonNodes {
+        self.mount_with_nodes_boxed(ctx, parent, Box::new(on_click))
+    }
+
+    fn mount_with_nodes_boxed(
+        &self,
+        ctx: &mut UiContext<'_>,
+        parent: NodeId,
+        on_click: Box<dyn FnMut()>,
+    ) -> IconButtonNodes {
         let dim = ctx.theme.density.control_height(self.size);
         let icon_sz = self.resolved_icon_px(dim);
         let layout = Self::button_layout(dim);
@@ -329,7 +338,7 @@ impl IconButton {
                     self.tone,
                     self.active,
                     self.disabled,
-                    Some(Box::new(on_click)),
+                    Some(on_click),
                 );
                 if self.cursor != Cursor::Pointer && !self.disabled {
                     ctx.set_cursor(button, self.cursor);
@@ -466,11 +475,7 @@ widget_struct! {
 }
 
 impl SegmentedOption {
-    pub fn icon(
-        id: impl Into<SmolStr>,
-        icon: IconName,
-        a11y_label: impl Into<SmolStr>,
-    ) -> Self {
+    pub fn icon(id: impl Into<SmolStr>, icon: IconName, a11y_label: impl Into<SmolStr>) -> Self {
         let mut opt = Self::new(id, a11y_label);
         opt.icon = Some(icon);
         opt
@@ -656,19 +661,24 @@ impl SegmentedControl {
         &self,
         ctx: &mut UiContext<'_>,
         parent: NodeId,
-        mount_content: impl FnMut(&mut UiContext<'_>, NodeId, usize, bool) -> T,
+        mut mount_content: impl FnMut(&mut UiContext<'_>, NodeId, usize, bool) -> T,
     ) -> (SegmentedControlHandle, Vec<T>) {
-        self.mount_custom_boxed(ctx, parent, mount_content, None)
+        self.mount_custom_boxed(ctx, parent, &mut mount_content, None)
     }
 
     pub fn mount_custom_with<T>(
         &self,
         ctx: &mut UiContext<'_>,
         parent: NodeId,
-        mount_content: impl FnMut(&mut UiContext<'_>, NodeId, usize, bool) -> T,
+        mut mount_content: impl FnMut(&mut UiContext<'_>, NodeId, usize, bool) -> T,
         on_select: impl FnMut(usize) + 'static,
     ) -> (SegmentedControlHandle, Vec<T>) {
-        self.mount_custom_boxed(ctx, parent, mount_content, Some(Rc::new(RefCell::new(on_select))))
+        self.mount_custom_boxed(
+            ctx,
+            parent,
+            &mut mount_content,
+            Some(Rc::new(RefCell::new(on_select))),
+        )
     }
 
     fn mount_track(&self, ctx: &mut UiContext<'_>, parent: NodeId) -> (NodeId, usize) {
@@ -750,7 +760,7 @@ impl SegmentedControl {
         &self,
         ctx: &mut UiContext<'_>,
         parent: NodeId,
-        mut mount_content: impl FnMut(&mut UiContext<'_>, NodeId, usize, bool) -> T,
+        mount_content: &mut dyn FnMut(&mut UiContext<'_>, NodeId, usize, bool) -> T,
         shared: Option<Rc<RefCell<dyn FnMut(usize)>>>,
     ) -> (SegmentedControlHandle, Vec<T>) {
         let (track, sel_idx) = self.mount_track(ctx, parent);

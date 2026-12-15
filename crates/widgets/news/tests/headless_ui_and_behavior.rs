@@ -895,7 +895,7 @@ fn warm_cache_frame_one_restore_theme_resize_and_standard_ui_gates() {
         registry,
         document,
         LogicalSize::new(px(1280.0), px(800.0)),
-        HeadlessBackend::WgpuAuto,
+        HeadlessBackend::Auto,
         move |_rt, services, host| {
             let source = Arc::new(TestSource::new(None));
             let user_id = SmolStr::new_static("news-test-user");

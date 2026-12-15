@@ -127,14 +127,15 @@ fn svg_vs_png_semitransparent_premul_parity_and_resource_dedupe() {
 
     let mut rm = ResourceManager::new(1024);
     let raw = Bytes::from(vec![255u8; 16]);
-    let id_4x1 = rm.register_decoded_image(DecodedImage::from_linear_premul_srgba8(4, 1, raw.clone()));
+    let id_4x1 =
+        rm.register_decoded_image(DecodedImage::from_linear_premul_srgba8(4, 1, raw.clone()));
     let id_2x2 = rm.register_decoded_image(DecodedImage::from_linear_premul_srgba8(2, 2, raw));
     assert_ne!(id_4x1, id_2x2);
 }
 
 #[test]
 fn zero_size_clip_blocks_all_pixels_and_multi_window_shared_atlas_renders() {
-    let mut app = HeadlessApp::new(HeadlessBackend::WgpuAuto);
+    let mut app = HeadlessApp::new(HeadlessBackend::Auto);
     let w1 = app
         .create_window(
             "win1",
@@ -264,8 +265,8 @@ fn warp_vs_auto_visual_parity() {
         app.step_window(win, 16.0)?;
         app.readback(win)
     };
-    let auto = render(HeadlessBackend::WgpuAuto).unwrap();
-    if let Ok(sw) = render(HeadlessBackend::WgpuSoftware) {
+    let auto = render(HeadlessBackend::Auto).unwrap();
+    if let Ok(sw) = render(HeadlessBackend::Software) {
         let diff = sw.diff(&auto, 2).unwrap();
         assert!(diff.differing_ratio() < 0.01, "diff={diff:?}");
     }
@@ -1082,7 +1083,7 @@ fn scene_batch_plan_transforms_shadows_images_and_text_editor_align() {
     plan.rebuild(&dl2, Some(&mt));
     assert!(plan.draw_call_count >= 1);
 
-    let mut app = HeadlessApp::new(HeadlessBackend::WgpuAuto);
+    let mut app = HeadlessApp::new(HeadlessBackend::Auto);
     let win = app
         .create_window(
             "scene-cov",
@@ -1382,7 +1383,7 @@ fn image_node_animates_tint_via_motion_slot_without_background_quad() {
         style::{NodeStateStyle, StateStyleTarget},
     };
 
-    let mut app = HeadlessApp::new(HeadlessBackend::WgpuAuto);
+    let mut app = HeadlessApp::new(HeadlessBackend::Auto);
     let win = app
         .create_window(
             "icon-tint",
@@ -1519,7 +1520,7 @@ proptest! {
 
 #[test]
 fn motion_only_set_scalar_and_rect_override_gpu_readback() {
-    let mut app = HeadlessApp::new(HeadlessBackend::WgpuAuto);
+    let mut app = HeadlessApp::new(HeadlessBackend::Auto);
     let win = app
         .create_window(
             "motion-rect-override",
@@ -1642,7 +1643,7 @@ fn motion_only_set_scalar_and_rect_override_gpu_readback() {
 
 #[test]
 fn animated_push_layer_single_opacity_gpu_readback() {
-    let mut app = HeadlessApp::new(HeadlessBackend::WgpuAuto);
+    let mut app = HeadlessApp::new(HeadlessBackend::Auto);
     let win = app
         .create_window(
             "push-layer-single-opacity",
@@ -1714,7 +1715,7 @@ fn animated_push_layer_single_opacity_gpu_readback() {
 
 #[test]
 fn push_layer_zero_opacity_skip_and_scale_fade_motion_only_gpu_readback() {
-    let mut app = HeadlessApp::new(HeadlessBackend::WgpuAuto);
+    let mut app = HeadlessApp::new(HeadlessBackend::Auto);
     let win = app
         .create_window(
             "push-layer-zero-skip-scale",
@@ -1790,7 +1791,7 @@ fn translated_text_fractional_dpi_matches_static_bitmap_across_full_sweep() {
     };
 
     for dpr in [1.25f32, 1.5f32] {
-        let mut app = HeadlessApp::new(HeadlessBackend::WgpuAuto);
+        let mut app = HeadlessApp::new(HeadlessBackend::Auto);
         let win = app
             .create_window(
                 "translated-text-parity",
@@ -1913,4 +1914,359 @@ fn translated_text_fractional_dpi_matches_static_bitmap_across_full_sweep() {
             }
         }
     }
+}
+
+#[test]
+fn animation_chart_and_scene_batch_remaining_branches_in_lib() {
+    use crate::{
+        animation::{
+            AnimationTimeline, Easing, MotionTable, NodeMotionSnapshot, PropertyKind, RepeatMode,
+            SpringConfig, TransitionCurve,
+        },
+        app::App,
+        chart::{
+            ActiveBarGlow, ActiveBarGlowShape, BarInstance, BarStyle, ChartContent,
+            TessellatedChart,
+        },
+        color::Color,
+        headless::{HeadlessApp, HeadlessBackend},
+        math::{Affine2D, LogicalPoint, LogicalSize, ScaleFactor, Vec2, px},
+        scene::{BatchPlan, DisplayList, TexQuad, TexSource},
+        style::{LayoutStyle, VisualStyle},
+        tree::ChartNodeId,
+    };
+
+    let bad_spring = SpringConfig::critical(0.0, -1.0);
+    assert!(bad_spring.stiffness > 0.0 && bad_spring.mass > 0.0);
+
+    let mut app_tmp = App::new();
+    let wid = app_tmp.create_window(
+        "anim-cov",
+        LogicalSize::new(px(120.0), px(80.0)),
+        ScaleFactor::ONE,
+    );
+    let root = app_tmp.window(wid).unwrap().root();
+
+    let mut tl = AnimationTimeline::new();
+    tl.start_scalar(
+        Some(root),
+        PropertyKind::TranslateX,
+        0.0,
+        10.0,
+        TransitionCurve::Timed {
+            duration_s: 1.0,
+            easing: Easing::Linear,
+            repeat: RepeatMode::Once,
+        },
+        0.0,
+    );
+    assert!(tl.set_scalar(root, PropertyKind::TranslateX, 5.0));
+    assert!(!tl.set_scalar(root, PropertyKind::TranslateX, 5.0));
+    assert!(tl.set_scalar(root, PropertyKind::TranslateX, 7.0));
+
+    let mut mt = MotionTable::new();
+    let (o1, _, l1) = mt.bind_node_full(
+        root,
+        0,
+        Vec2::ZERO,
+        1.0,
+        NodeMotionSnapshot::IDENTITY,
+        false,
+        [0.0; 4],
+        Affine2D::IDENTITY,
+        false,
+    );
+    let (o2, _, l2) = mt.bind_node_full(
+        root,
+        0,
+        Vec2::ZERO,
+        1.0,
+        NodeMotionSnapshot::IDENTITY,
+        false,
+        [0.0; 4],
+        Affine2D::IDENTITY,
+        false,
+    );
+    assert_eq!((o1, l1), (o2, l2));
+    let child = app_tmp
+        .window_mut(wid)
+        .unwrap()
+        .create_box(root, LayoutStyle::default(), VisualStyle::default())
+        .unwrap();
+    let (lo1, _, ll1) = mt.bind_node_full(
+        child,
+        0,
+        Vec2::ZERO,
+        1.0,
+        NodeMotionSnapshot::IDENTITY,
+        false,
+        [0.0; 4],
+        Affine2D::IDENTITY,
+        true,
+    );
+    let (lo2, _, ll2) = mt.bind_node_full(
+        child,
+        0,
+        Vec2::ZERO,
+        1.0,
+        NodeMotionSnapshot::IDENTITY,
+        false,
+        [0.0; 4],
+        Affine2D::IDENTITY,
+        true,
+    );
+    assert_eq!((lo1, ll1), (lo2, ll2));
+
+    let mut cc = ChartContent::new();
+    cc.push_bars(vec![
+        BarInstance {
+            style: BarStyle::Solid,
+            x_center: f32::NAN,
+            body_width: 6.0,
+            open_y: 10.0,
+            close_y: 20.0,
+            wick_width: 1.0,
+            wick_top: 10.0,
+            wick_bottom: 20.0,
+            stroke_width: 1.0,
+            body_color: Color::WHITE,
+            wick_color: Color::WHITE,
+            glow: None,
+        },
+        BarInstance {
+            style: BarStyle::Solid,
+            x_center: 10.0,
+            body_width: 6.0,
+            open_y: 10.0,
+            close_y: 20.0,
+            wick_width: 1.0,
+            wick_top: 10.0,
+            wick_bottom: 20.0,
+            stroke_width: 1.0,
+            body_color: Color::WHITE,
+            wick_color: Color::WHITE,
+            glow: None,
+        },
+        BarInstance {
+            style: BarStyle::Hollow,
+            x_center: 24.0,
+            body_width: 8.0,
+            open_y: 12.0,
+            close_y: 12.0,
+            wick_width: 0.0,
+            wick_top: 8.0,
+            wick_bottom: 24.0,
+            stroke_width: 1.0,
+            body_color: Color::WHITE,
+            wick_color: Color::WHITE,
+            glow: None,
+        },
+        BarInstance {
+            style: BarStyle::Hollow,
+            x_center: 36.0,
+            body_width: 8.0,
+            open_y: 12.0,
+            close_y: 24.0,
+            wick_width: 1.0,
+            wick_top: 12.0,
+            wick_bottom: 24.0,
+            stroke_width: 1.0,
+            body_color: Color::TRANSPARENT,
+            wick_color: Color::WHITE,
+            glow: None,
+        },
+        BarInstance {
+            style: BarStyle::Ohlc,
+            x_center: 48.0,
+            body_width: 1.0,
+            open_y: 10.0,
+            close_y: 20.0,
+            wick_width: 1.0,
+            wick_top: 5.0,
+            wick_bottom: 25.0,
+            stroke_width: 2.0,
+            body_color: Color::TRANSPARENT,
+            wick_color: Color::WHITE,
+            glow: None,
+        },
+        BarInstance {
+            style: BarStyle::Ohlc,
+            x_center: 60.0,
+            body_width: 8.0,
+            open_y: 10.0,
+            close_y: 20.0,
+            wick_width: 1.0,
+            wick_top: 5.0,
+            wick_bottom: 25.0,
+            stroke_width: 1.0,
+            body_color: Color::TRANSPARENT,
+            wick_color: Color::TRANSPARENT,
+            glow: None,
+        },
+    ]);
+    cc.push_active_glow(ActiveBarGlow {
+        shape: ActiveBarGlowShape::SolidCandle {
+            x_center: 10.0,
+            body_width: 6.0,
+            open_y: 10.0,
+            close_y: 20.0,
+            wick_width: 0.0,
+            wick_top: 8.0,
+            wick_bottom: 22.0,
+        },
+        color: Color::TRANSPARENT,
+        inner_sigma: 2.0,
+        outer_sigma: 6.0,
+        inner_alpha: 0.5,
+        outer_alpha: 0.3,
+    });
+    cc.push_active_glow(ActiveBarGlow {
+        shape: ActiveBarGlowShape::SolidCandle {
+            x_center: 10.0,
+            body_width: 6.0,
+            open_y: 10.0,
+            close_y: 20.0,
+            wick_width: 0.0,
+            wick_top: 8.0,
+            wick_bottom: 22.0,
+        },
+        color: Color::WHITE,
+        inner_sigma: 2.0,
+        outer_sigma: 6.0,
+        inner_alpha: 0.0,
+        outer_alpha: 0.0,
+    });
+    cc.push_active_glow(ActiveBarGlow {
+        shape: ActiveBarGlowShape::SolidCandle {
+            x_center: 10.0,
+            body_width: 6.0,
+            open_y: 10.0,
+            close_y: 20.0,
+            wick_width: 0.0,
+            wick_top: 8.0,
+            wick_bottom: 22.0,
+        },
+        color: Color::WHITE,
+        inner_sigma: 2.0,
+        outer_sigma: 6.0,
+        inner_alpha: 0.5,
+        outer_alpha: 0.3,
+    });
+    cc.push_active_glow(ActiveBarGlow {
+        shape: ActiveBarGlowShape::HollowCandle {
+            x_center: 20.0,
+            body_width: 6.0,
+            open_y: 10.0,
+            close_y: 20.0,
+            wick_width: 0.0,
+            wick_top: 8.0,
+            wick_bottom: 22.0,
+            stroke_width: 1.0,
+        },
+        color: Color::WHITE,
+        inner_sigma: 2.0,
+        outer_sigma: 6.0,
+        inner_alpha: 0.5,
+        outer_alpha: 0.3,
+    });
+    cc.push_active_glow(ActiveBarGlow {
+        shape: ActiveBarGlowShape::SegmentTip {
+            tip: LogicalPoint::new(px(f32::MAX), px(0.0)),
+            tip_radius: 2.0,
+            stroke_width: 1.0,
+            seg1_start: None,
+            seg2_start: None,
+        },
+        color: Color::WHITE,
+        inner_sigma: 2.0,
+        outer_sigma: 6.0,
+        inner_alpha: 0.5,
+        outer_alpha: 0.3,
+    });
+    let mut tess = TessellatedChart::default();
+    tess.build_from_content(&cc, LogicalPoint::ZERO, ScaleFactor::new(2.0));
+    assert!(!tess.is_empty());
+
+    let mut dl = DisplayList::default();
+    dl.reset([64, 64], Color::BLACK);
+    dl.emit_tex_quad(
+        TexQuad {
+            rect: [0.0, 0.0, 0.0, 0.0],
+            uv: [0.0, 0.0, 1.0, 1.0],
+            color: [1.0; 4],
+            radii: [0.0; 4],
+            meta: [0, 0, TexQuad::MODE_IMAGE, 0],
+        },
+        TexSource::Atlas(0),
+    );
+    let mut bp = BatchPlan::default();
+    bp.rebuild(&dl, None);
+
+    let (anim_slot, _, _) = mt.bind_node_full(
+        root,
+        0,
+        Vec2::ZERO,
+        1.0,
+        NodeMotionSnapshot::IDENTITY,
+        true,
+        [0.0; 4],
+        Affine2D::IDENTITY,
+        false,
+    );
+    let mut dl_flush = DisplayList::default();
+    dl_flush.reset([64, 64], Color::BLACK);
+    dl_flush.emit_tex_quad(
+        TexQuad {
+            rect: [4.0, 4.0, 12.0, 12.0],
+            uv: [0.0, 0.0, 1.0, 1.0],
+            color: [1.0; 4],
+            radii: [0.0; 4],
+            meta: [0, 0, TexQuad::MODE_IMAGE, 0],
+        },
+        TexSource::Atlas(0),
+    );
+    dl_flush.emit_quad(crate::scene::EffectQuad::solid(
+        [20.0, 20.0, 16.0, 16.0],
+        [0.0; 4],
+        [1.0, 1.0, 1.0, 1.0],
+        0,
+        anim_slot,
+    ));
+    bp.rebuild(&dl_flush, Some(&mt));
+
+    let mut headless = HeadlessApp::new(HeadlessBackend::Auto);
+    let hwin = headless
+        .create_window(
+            "glow-only",
+            LogicalSize::new(px(80.0), px(80.0)),
+            ScaleFactor::ONE,
+        )
+        .unwrap();
+    {
+        let w = headless.window_mut(hwin).unwrap();
+        let r = w.root();
+        let mut glow_only = ChartContent::new();
+        glow_only.push_active_glow(ActiveBarGlow {
+            shape: ActiveBarGlowShape::SegmentTip {
+                tip: LogicalPoint::new(px(10.0), px(10.0)),
+                tip_radius: 2.0,
+                stroke_width: 1.0,
+                seg1_start: None,
+                seg2_start: None,
+            },
+            color: Color::WHITE,
+            inner_sigma: 2.0,
+            outer_sigma: 6.0,
+            inner_alpha: 0.5,
+            outer_alpha: 0.3,
+        });
+        let _ = w.create_chart(
+            r,
+            ChartNodeId(8888),
+            LayoutStyle::default().size(px(40.0), px(40.0)),
+            VisualStyle::default(),
+            glow_only,
+        );
+    }
+    headless.step_window(hwin, 16.0).unwrap();
 }

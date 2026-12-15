@@ -5,6 +5,10 @@ use ahash::AHashMap;
 use smallvec::SmallVec;
 use smol_str::SmolStr;
 
+#[cfg(target_os = "windows")]
+use crate::render::d3d12::renderer::D3d12Renderer as HeadlessRenderer;
+#[cfg(not(target_os = "windows"))]
+use crate::render::wgpu_backend::WgpuRenderer as HeadlessRenderer;
 use crate::{
     animation::NodeMotionSnapshot,
     app::{App, FrameOutcome, Window},
@@ -17,12 +21,24 @@ use crate::{
     interaction::DispatchOutcome,
     math::{LogicalPoint, LogicalSize, ScaleFactor, px},
     reactive::ReactiveRuntime,
-    render::{
-        types::RendererBackend,
-        wgpu_backend::{WgpuBackendMode, WgpuRenderer},
-    },
+    render::{capacity::BackendMode, types::RendererBackend},
     tree::{NodeId, NodeKind, WindowId},
 };
+
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct GpuTelemetry {
+    pub command_allocators: usize,
+    pub max_in_flight: usize,
+    pub committed_gpu_bytes: u64,
+    pub gpu_alloc_count: u64,
+    pub partial_scissor_frames: u64,
+    pub full_render_frames: u64,
+    pub swapchain_recreate_count: u64,
+    pub resize_buffers_count: u64,
+    pub dirty_present_count: u64,
+    pub current_max_latency: u32,
+    pub last_gpu_time_us: f64,
+}
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct RenderStats {
@@ -34,6 +50,7 @@ pub struct RenderStats {
     pub atlas_upload_bytes: u64,
     pub frame_time_us: u64,
     pub backend_name: &'static str,
+    pub skipped: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -304,21 +321,21 @@ fn collect_node(
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum HeadlessBackend {
     #[default]
-    WgpuAuto,
-    WgpuSoftware,
-    WgpuHardware,
+    Auto,
+    Software,
+    Hardware,
 }
 
 pub struct HeadlessApp {
     app: App,
     now_s: f64,
     backend_kind: HeadlessBackend,
-    renderers: AHashMap<WindowId, WgpuRenderer>,
+    renderers: AHashMap<WindowId, HeadlessRenderer>,
 }
 
 impl Default for HeadlessApp {
     fn default() -> Self {
-        Self::new(HeadlessBackend::WgpuAuto)
+        Self::new(HeadlessBackend::Auto)
     }
 }
 
@@ -361,7 +378,15 @@ impl HeadlessApp {
     pub fn batch_rebuilds(&self, id: WindowId) -> u64 {
         self.renderers
             .get(&id)
-            .map_or(0, WgpuRenderer::batch_rebuilds)
+            .map_or(0, HeadlessRenderer::batch_rebuilds)
+    }
+    pub fn gpu_telemetry(&self, id: WindowId) -> Option<GpuTelemetry> {
+        self.renderers.get(&id).map(HeadlessRenderer::gpu_telemetry)
+    }
+    pub fn trim_idle_resources(&mut self, id: WindowId) {
+        if let Some(r) = self.renderers.get_mut(&id) {
+            r.trim_idle_resources();
+        }
     }
     pub fn create_window(
         &mut self,
@@ -381,16 +406,16 @@ impl HeadlessApp {
         let id = self.app.create_window(title, vp, scale);
         let [w, h] = self.app.window(id).map_or([1, 1], Window::viewport_px);
         let mode = match self.backend_kind {
-            HeadlessBackend::WgpuAuto => WgpuBackendMode::Auto,
-            HeadlessBackend::WgpuSoftware => WgpuBackendMode::Software,
-            HeadlessBackend::WgpuHardware => WgpuBackendMode::Hardware,
+            HeadlessBackend::Auto => BackendMode::Auto,
+            HeadlessBackend::Software => BackendMode::Software,
+            HeadlessBackend::Hardware => BackendMode::Hardware,
         };
-        self.attach_renderer(id, WgpuRenderer::new_headless(w, h, mode))
+        self.attach_renderer(id, HeadlessRenderer::new_headless(w, h, mode))
     }
     pub(crate) fn attach_renderer(
         &mut self,
         id: WindowId,
-        res: Result<WgpuRenderer, RenderError>,
+        res: Result<HeadlessRenderer, RenderError>,
     ) -> Result<WindowId, RenderError> {
         match res {
             Ok(r) => {

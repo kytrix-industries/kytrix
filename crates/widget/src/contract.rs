@@ -309,7 +309,9 @@ impl<W: Widget> ErasedWidget for WidgetAdapter<W> {
     }
 
     fn dehydrate(&mut self, ctx: &mut WidgetContext<'_>) -> Option<WarmPayload> {
-        self.inner.dehydrate(ctx).map(|w| Box::new(w) as WarmPayload)
+        self.inner
+            .dehydrate(ctx)
+            .map(|w| Box::new(w) as WarmPayload)
     }
 
     fn unmount(&mut self, ctx: &mut WidgetContext<'_>) {

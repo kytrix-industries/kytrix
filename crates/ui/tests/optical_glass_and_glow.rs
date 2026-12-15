@@ -64,8 +64,8 @@ fn render_shadows_with_rounded_clip(backend: HeadlessBackend) -> RgbaImage {
 
 #[test]
 fn rounded_clip_preserves_outer_shadow_with_parity() {
-    let cpu = render_shadows_with_rounded_clip(HeadlessBackend::WgpuAuto);
-    let gpu = render_shadows_with_rounded_clip(HeadlessBackend::WgpuAuto);
+    let cpu = render_shadows_with_rounded_clip(HeadlessBackend::Auto);
+    let gpu = render_shadows_with_rounded_clip(HeadlessBackend::Auto);
 
     for (name, img) in [("cpu", &cpu), ("gpu", &gpu)] {
         let far_bg = luma_at(img, 10, 10);
@@ -144,8 +144,8 @@ fn render_glow_chart(backend: HeadlessBackend) -> RgbaImage {
 
 #[test]
 fn chart_analytic_phosphor_glow_and_parity() {
-    let cpu = render_glow_chart(HeadlessBackend::WgpuAuto);
-    let gpu = render_glow_chart(HeadlessBackend::WgpuAuto);
+    let cpu = render_glow_chart(HeadlessBackend::Auto);
+    let gpu = render_glow_chart(HeadlessBackend::Auto);
 
     for img in [&cpu, &gpu] {
         let body = luma_at(img, 60, 68);
@@ -217,8 +217,8 @@ fn render_backdrop_scene(backend: HeadlessBackend) -> RgbaImage {
 
 #[test]
 fn backdrop_blur_softens_stripes_on_cpu_and_gpu() {
-    let cpu = render_backdrop_scene(HeadlessBackend::WgpuAuto);
-    let gpu = render_backdrop_scene(HeadlessBackend::WgpuAuto);
+    let cpu = render_backdrop_scene(HeadlessBackend::Auto);
+    let gpu = render_backdrop_scene(HeadlessBackend::Auto);
 
     let row_contrast = |img: &RgbaImage, y: u32, x0: u32, x1: u32| -> f32 {
         let mut min_l = f32::INFINITY;
@@ -265,9 +265,7 @@ fn render_image_scene(backend: HeadlessBackend) -> RgbaImage {
             rgba[off + 3] = 255;
         }
     }
-    let decoded = Arc::new(ui::resources::DecodedImage::from_srgb_rgba8(
-        32, 32, rgba,
-    ));
+    let decoded = Arc::new(ui::resources::DecodedImage::from_srgb_rgba8(32, 32, rgba));
     {
         let w = app.window_mut(win).expect("w");
         w.set_clear_color(Color::hex(0x0B0E14));
@@ -291,8 +289,8 @@ fn render_image_scene(backend: HeadlessBackend) -> RgbaImage {
 
 #[test]
 fn image_pipeline_cpu_vs_wgpu_parity_and_cover_fit() {
-    let cpu = render_image_scene(HeadlessBackend::WgpuAuto);
-    let gpu = render_image_scene(HeadlessBackend::WgpuAuto);
+    let cpu = render_image_scene(HeadlessBackend::Auto);
+    let gpu = render_image_scene(HeadlessBackend::Auto);
     let diff = cpu.diff(&gpu, 6).expect("diff");
     assert!(
         diff.differing_ratio() < 0.02,
@@ -315,7 +313,7 @@ fn dashed_polyline_keyboard_editor_double_click_and_pointer_transparent() {
         tree::FocusPolicy,
     };
 
-    let mut app = HeadlessApp::new(HeadlessBackend::WgpuAuto);
+    let mut app = HeadlessApp::new(HeadlessBackend::Auto);
     let win = app
         .create_window(
             "interact",
@@ -534,8 +532,8 @@ fn render_layered_opacity_sequence(backend: HeadlessBackend) -> (RgbaImage, Rgba
 
 #[test]
 fn offscreen_layer_pool_opacity_and_resize_parity() {
-    let (cpu1, cpu2) = render_layered_opacity_sequence(HeadlessBackend::WgpuAuto);
-    let (gpu1, gpu2) = render_layered_opacity_sequence(HeadlessBackend::WgpuAuto);
+    let (cpu1, cpu2) = render_layered_opacity_sequence(HeadlessBackend::Auto);
+    let (gpu1, gpu2) = render_layered_opacity_sequence(HeadlessBackend::Auto);
     let diff1 = cpu1.diff(&gpu1, 6).expect("diff1");
     let diff2 = cpu2.diff(&gpu2, 6).expect("diff2");
     assert!(
@@ -562,7 +560,7 @@ fn offscreen_layer_pool_opacity_and_resize_parity() {
 fn physical_pixel_layout_hairline_sharpness_and_chart_wicks_across_dprs() {
     for dpr in [1.0f32, 1.25, 1.5, 2.0] {
         let expected_hairline = (1.0 * dpr).floor().max(1.0) as i32;
-        let mut app = HeadlessApp::new(HeadlessBackend::WgpuAuto);
+        let mut app = HeadlessApp::new(HeadlessBackend::Auto);
         let win = app
             .create_window(
                 "multi-dpi",
@@ -808,7 +806,7 @@ fn canvas_backdrop_spotlight_frost_and_dpr_scaling() {
     assert!(!format!("{glacier:?}").is_empty());
 
     for dpr in [1.0f32, 1.5, 2.0] {
-        let mut app = HeadlessApp::new(HeadlessBackend::WgpuAuto);
+        let mut app = HeadlessApp::new(HeadlessBackend::Auto);
         let win = app
             .create_window(
                 "backdrop-dpr",
@@ -873,7 +871,7 @@ fn canvas_backdrop_spotlight_frost_and_dpr_scaling() {
     no_bottom.frost.bottom_bounce_intensity = 0.0;
     no_bottom.frost.bottom_rim = 0.0;
     no_bottom.frost.grain = 0.0;
-    let mut app = HeadlessApp::new(HeadlessBackend::WgpuAuto);
+    let mut app = HeadlessApp::new(HeadlessBackend::Auto);
     let win = app
         .create_window(
             "backdrop-decoupled",
@@ -924,7 +922,7 @@ fn canvas_backdrop_fast_path_multi_window_and_layer_interactions() {
         },
     };
 
-    let mut app = HeadlessApp::new(HeadlessBackend::WgpuAuto);
+    let mut app = HeadlessApp::new(HeadlessBackend::Auto);
     let win_a = app
         .create_window(
             "win-a",
@@ -1069,7 +1067,7 @@ fn canvas_backdrop_fast_path_multi_window_and_layer_interactions() {
 
 #[test]
 fn gpu_srgb_linear_blending_matches_cpu_blend_over_for_micro_alpha_theme() {
-    let mut app = HeadlessApp::new(HeadlessBackend::WgpuAuto);
+    let mut app = HeadlessApp::new(HeadlessBackend::Auto);
     let win = app
         .create_window(
             "linear-blend",
@@ -1109,7 +1107,7 @@ fn gpu_srgb_linear_blending_matches_cpu_blend_over_for_micro_alpha_theme() {
 
 #[test]
 fn gpu_hardware_srgb_image_and_svg_tint_match_linear_blend_with_zero_dark_fringe() {
-    let mut app = HeadlessApp::new(HeadlessBackend::WgpuAuto);
+    let mut app = HeadlessApp::new(HeadlessBackend::Auto);
     let win = app
         .create_window(
             "srgb-tex",
@@ -1231,7 +1229,7 @@ fn render_chart_once(
     clear: Color,
     content: ChartContent,
 ) -> RgbaImage {
-    let mut app = HeadlessApp::new(HeadlessBackend::WgpuAuto);
+    let mut app = HeadlessApp::new(HeadlessBackend::Auto);
     let win = app
         .create_window(
             "sdf-glow-test",
@@ -1426,7 +1424,10 @@ fn chart_sdf_active_bar_glow_all_shapes_and_pulse_pixel_verified() {
     let tip_r12 = luma_at(&tip_calm, 152, 100);
     let tip_r26 = luma_at(&tip_calm, 166, 100);
     assert!(
-        tip_core > tip_r5 + 40.0 && tip_r5 > tip_r12 + 2.0 && tip_r12 > tip_r26 && tip_r5 > t_bg + 8.0,
+        tip_core > tip_r5 + 40.0
+            && tip_r5 > tip_r12 + 2.0
+            && tip_r12 > tip_r26
+            && tip_r5 > t_bg + 8.0,
         "segment tip must emit smooth monotonic radial bloom: core={tip_core} r5={tip_r5} r12={tip_r12} r26={tip_r26} bg={t_bg}"
     );
     let trail_near_tip = luma_at(&tip_calm, 130, 104);

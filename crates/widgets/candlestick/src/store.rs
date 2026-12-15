@@ -168,10 +168,8 @@ impl CandleStore {
     }
 
     pub fn record_live_timestamp(&mut self, ts: i64) {
-        self.live_latest_timestamp = Some(
-            self.live_latest_timestamp
-                .map_or(ts, |prev| prev.max(ts)),
-        );
+        self.live_latest_timestamp =
+            Some(self.live_latest_timestamp.map_or(ts, |prev| prev.max(ts)));
     }
 
     pub fn live_latest_index(&self) -> Option<usize> {

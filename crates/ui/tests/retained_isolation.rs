@@ -21,7 +21,7 @@ use ui::{
 
 #[test]
 fn retained_controls_preserve_sibling_spinner_damage_rect_and_zero_batch_rebuilds() {
-    let mut headless = HeadlessApp::new(HeadlessBackend::WgpuAuto);
+    let mut headless = HeadlessApp::new(HeadlessBackend::Auto);
     let win = headless
         .create_window(
             "retained-isolation",
@@ -333,7 +333,7 @@ fn retained_controls_preserve_sibling_spinner_damage_rect_and_zero_batch_rebuild
 
 #[test]
 fn paint_only_text_skips_layout_and_consecutive_rect_motion_quads_batch() {
-    let mut headless = HeadlessApp::new(HeadlessBackend::WgpuAuto);
+    let mut headless = HeadlessApp::new(HeadlessBackend::Auto);
     let win = headless
         .create_window(
             "paint-only-and-batch",
@@ -466,7 +466,7 @@ fn count_nodes(w: &ui::app::Window) -> usize {
 
 #[test]
 fn segmented_control_switch_is_zero_layout_and_preserves_spinner_isolation() {
-    let mut headless = HeadlessApp::new(HeadlessBackend::WgpuAuto);
+    let mut headless = HeadlessApp::new(HeadlessBackend::Auto);
     let win = headless
         .create_window(
             "seg-isolation",

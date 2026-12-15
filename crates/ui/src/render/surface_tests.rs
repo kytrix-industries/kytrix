@@ -16,15 +16,13 @@ use crate::{
     headless::{RenderStats, RgbaImage},
     math::{LogicalSize, ScaleFactor, Vec2, px},
     render::{
+        capacity::{BackendMode, device_init_err, readback_err, select_adapter_mode, surface_err},
         surface::{
             AcquiredFrame, RenderSurface, SurfaceAcquire, WgpuSurface, acquire_with_recovery,
             classify_surface_texture,
         },
         types::RendererBackend,
-        wgpu_backend::{
-            WgpuBackendMode, WgpuRenderer, backend_label, choose_surface_config, device_init_err,
-            readback_err, select_adapter_with, surface_err,
-        },
+        wgpu_backend::{WgpuRenderer, backend_label, choose_surface_config},
     },
     resources::{DecodedImage, ResourceId},
     scene::{
@@ -37,7 +35,9 @@ use crate::{
 
 enum AcquireAction {
     Ready,
-    Recoverable,
+    Skip,
+    Outdated,
+    Lost,
     Fatal(&'static str),
 }
 
@@ -107,7 +107,9 @@ impl RenderSurface for MockSurface {
             AcquireAction::Ready => {
                 SurfaceAcquire::Ready(AcquiredFrame::Texture(self.make_texture()))
             }
-            AcquireAction::Recoverable => SurfaceAcquire::Recoverable,
+            AcquireAction::Skip => SurfaceAcquire::Skip,
+            AcquireAction::Outdated => SurfaceAcquire::Recoverable { lost: false },
+            AcquireAction::Lost => SurfaceAcquire::Recoverable { lost: true },
             AcquireAction::Fatal(msg) => SurfaceAcquire::Fatal(msg.to_owned()),
         }
     }
@@ -120,18 +122,26 @@ impl RenderSurface for MockSurface {
 fn classify_and_acquire_with_recovery_cover_all_outcomes() {
     assert!(matches!(
         classify_surface_texture(CurrentSurfaceTexture::Lost),
-        SurfaceAcquire::Recoverable
+        SurfaceAcquire::Recoverable { lost: true }
     ));
     assert!(matches!(
         classify_surface_texture(CurrentSurfaceTexture::Outdated),
-        SurfaceAcquire::Recoverable
+        SurfaceAcquire::Recoverable { lost: false }
     ));
     assert!(matches!(
         classify_surface_texture(CurrentSurfaceTexture::Timeout),
+        SurfaceAcquire::Skip
+    ));
+    assert!(matches!(
+        classify_surface_texture(CurrentSurfaceTexture::Occluded),
+        SurfaceAcquire::Skip
+    ));
+    assert!(matches!(
+        classify_surface_texture(CurrentSurfaceTexture::Validation),
         SurfaceAcquire::Fatal(_)
     ));
 
-    let mut renderer = WgpuRenderer::new_with_surface(WgpuBackendMode::Auto, |dev| {
+    let mut renderer = WgpuRenderer::new_with_surface(BackendMode::Auto, |dev| {
         let mut s = MockSurface::new(
             dev.clone(),
             64,
@@ -139,11 +149,16 @@ fn classify_and_acquire_with_recovery_cover_all_outcomes() {
             TextureUsages::RENDER_ATTACHMENT | TextureUsages::COPY_SRC,
         );
         s.actions.push_back(AcquireAction::Ready);
-        s.actions.push_back(AcquireAction::Recoverable);
+        s.actions.push_back(AcquireAction::Skip);
+        s.actions.push_back(AcquireAction::Outdated);
         s.actions.push_back(AcquireAction::Ready);
-        s.actions.push_back(AcquireAction::Recoverable);
-        s.actions.push_back(AcquireAction::Recoverable);
-        s.actions.push_back(AcquireAction::Recoverable);
+        s.actions.push_back(AcquireAction::Outdated);
+        s.actions.push_back(AcquireAction::Outdated);
+        s.actions.push_back(AcquireAction::Lost);
+        s.actions.push_back(AcquireAction::Skip);
+        s.actions.push_back(AcquireAction::Lost);
+        s.actions.push_back(AcquireAction::Lost);
+        s.actions.push_back(AcquireAction::Outdated);
         s.actions
             .push_back(AcquireAction::Fatal("boom-after-reconfig"));
         s.actions.push_back(AcquireAction::Fatal("boom-direct"));
@@ -171,23 +186,50 @@ fn classify_and_acquire_with_recovery_cover_all_outcomes() {
     let motion = MotionTable::new();
     let mut atlas = GlyphAtlas::default();
 
-    assert!(renderer.render_frame(&dl, &motion, &mut atlas).is_ok());
-    assert!(renderer.render_frame(&dl, &motion, &mut atlas).is_ok());
+    let s1 = renderer
+        .render_frame(&dl, &motion, &mut atlas)
+        .expect("ready");
+    assert!(!s1.skipped);
+    assert_eq!(renderer.completed_fence(), 1);
+
+    let s2 = renderer
+        .render_frame(&dl, &motion, &mut atlas)
+        .expect("skip");
+    assert!(s2.skipped);
+    assert_eq!(renderer.completed_fence(), 1);
+
+    let s3 = renderer
+        .render_frame(&dl, &motion, &mut atlas)
+        .expect("outdated then ready");
+    assert!(!s3.skipped);
+    assert_eq!(renderer.completed_fence(), 2);
+
+    let s4 = renderer
+        .render_frame(&dl, &motion, &mut atlas)
+        .expect("double outdated skips");
+    assert!(s4.skipped);
+    assert_eq!(renderer.completed_fence(), 2);
+
+    let s5 = renderer
+        .render_frame(&dl, &motion, &mut atlas)
+        .expect("lost then skip");
+    assert!(s5.skipped);
+    assert_eq!(renderer.completed_fence(), 2);
+
     assert!(renderer.render_frame(&dl, &motion, &mut atlas).is_err());
     assert!(renderer.render_frame(&dl, &motion, &mut atlas).is_err());
     assert!(renderer.render_frame(&dl, &motion, &mut atlas).is_err());
     renderer.resize_surface(96, 80);
-    assert!(
-        renderer
-            .render_motion_only(&dl, &motion, &mut atlas)
-            .is_ok()
-    );
+    let s_mot = renderer
+        .render_motion_only(&dl, &motion, &mut atlas)
+        .expect("motion");
+    assert!(!s_mot.skipped);
     assert!(renderer.readback().is_err());
 }
 
 #[test]
 fn mock_surface_without_copy_src_uses_intermediate_target_and_direct_recovery() {
-    let mut renderer = WgpuRenderer::new_with_surface(WgpuBackendMode::Auto, |dev| {
+    let mut renderer = WgpuRenderer::new_with_surface(BackendMode::Auto, |dev| {
         let mut s = MockSurface::new(
             dev.clone(),
             48,
@@ -228,9 +270,11 @@ fn mock_surface_without_copy_src_uses_intermediate_target_and_direct_recovery() 
         (d, q, ())
     };
     let mut s = MockSurface::new(dev.clone(), 16, 16, TextureUsages::RENDER_ATTACHMENT);
-    s.actions.push_back(AcquireAction::Recoverable);
+    s.actions.push_back(AcquireAction::Outdated);
     s.actions.push_back(AcquireAction::Ready);
-    let frame = acquire_with_recovery(&mut s, &dev).unwrap();
+    let frame = acquire_with_recovery(&mut s, &dev)
+        .unwrap()
+        .expect("recovered frame");
     assert_eq!(frame.texture().width(), 16);
     assert_eq!(s.reconfigure_count, 1);
 }
@@ -244,6 +288,7 @@ fn real_win32_wgpu_surface_renders_and_resizes() {
         runtime::types::{Dispatcher, WindowConfig},
     };
 
+    let _lock = crate::platform::windows::window::WIN32_GUI_TEST_LOCK.lock();
     let win = Win32Window::create_hidden(
         &WindowConfig {
             title: String::from("WgpuSurface Test"),
@@ -265,7 +310,7 @@ fn real_win32_wgpu_surface_renders_and_resizes() {
         handle,
         win.size(),
         win.scale_factor(),
-        WgpuBackendMode::Auto,
+        BackendMode::Auto,
         true,
     )
     .expect("wgpu surface renderer");
@@ -471,7 +516,7 @@ fn wgpu_renderer_new_for_handles_and_surface_lifecycle_on_linux_wayland() {
         handle1,
         host1.size(),
         host1.scale_factor(),
-        WgpuBackendMode::Auto,
+        BackendMode::Auto,
         true,
     )
     .expect("wgpu wayland renderer");
@@ -619,17 +664,12 @@ fn backend_helpers_default_trait_and_wgpu_pass_edge_paths_covered() {
     assert!(matches!(surface_err("e"), RenderError::Surface(_)));
     assert!(matches!(readback_err("e"), RenderError::Readback(_)));
 
-    assert!(!select_adapter_with(WgpuBackendMode::Hardware, Ok::<bool, ()>).unwrap());
-    assert!(select_adapter_with(WgpuBackendMode::Software, Ok::<bool, ()>).unwrap());
+    assert!(!select_adapter_mode(BackendMode::Hardware, Ok::<bool, ()>).unwrap());
+    assert!(select_adapter_mode(BackendMode::Software, Ok::<bool, ()>).unwrap());
     assert!(
-        select_adapter_with(WgpuBackendMode::Auto, |fb| if fb {
-            Ok(true)
-        } else {
-            Err(())
-        })
-        .unwrap()
+        select_adapter_mode(BackendMode::Auto, |fb| if fb { Ok(true) } else { Err(()) }).unwrap()
     );
-    assert!(select_adapter_with(WgpuBackendMode::Auto, |_| Err::<(), ()>(())).is_err());
+    assert!(select_adapter_mode(BackendMode::Auto, |_| Err::<(), ()>(())).is_err());
 
     let empty_caps = SurfaceCapabilities {
         usages: TextureUsages::RENDER_ATTACHMENT,
@@ -715,8 +755,8 @@ fn backend_helpers_default_trait_and_wgpu_pass_edge_paths_covered() {
     assert_eq!(cfg_def.present_mode, PresentMode::Fifo);
     assert_eq!(cfg_def.alpha_mode, CompositeAlphaMode::Auto);
 
-    let _ = WgpuRenderer::new_headless(16, 16, WgpuBackendMode::Hardware);
-    let mut hr = WgpuRenderer::new_headless(64, 64, WgpuBackendMode::Auto).expect("headless");
+    let _ = WgpuRenderer::new_headless(16, 16, BackendMode::Hardware);
+    let mut hr = WgpuRenderer::new_headless(64, 64, BackendMode::Auto).expect("headless");
     assert!(!hr.backend_name().is_empty());
     hr.resize_surface(64, 64);
 
@@ -845,7 +885,7 @@ fn backend_helpers_default_trait_and_wgpu_pass_edge_paths_covered() {
 
 #[test]
 fn mode_image_unscaled_1to1_texel_exact_no_pad_stretch_or_edge_crop() {
-    let mut hr = WgpuRenderer::new_headless(64, 64, WgpuBackendMode::Auto).expect("renderer");
+    let mut hr = WgpuRenderer::new_headless(64, 64, BackendMode::Auto).expect("renderer");
     let mut atlas = GlyphAtlas::new(256, 2);
     let motion = MotionTable::new();
     let mut dl = DisplayList::new();
@@ -915,7 +955,7 @@ fn mode_image_unscaled_1to1_texel_exact_no_pad_stretch_or_edge_crop() {
 
 #[test]
 fn mode_image_cover_uv_subrect_clamps_without_bleed_and_rounded_aa_works() {
-    let mut hr = WgpuRenderer::new_headless(64, 64, WgpuBackendMode::Auto).expect("renderer");
+    let mut hr = WgpuRenderer::new_headless(64, 64, BackendMode::Auto).expect("renderer");
     let mut atlas = GlyphAtlas::new(256, 2);
     let motion = MotionTable::new();
     let mut dl = DisplayList::new();
@@ -932,7 +972,11 @@ fn mode_image_cover_uv_subrect_clamps_without_bleed_and_rounded_aa_works() {
             }
         }
     }
-    let decoded = Arc::new(DecodedImage::from_linear_premul_srgba8(8, 8, Bytes::from(px_buf)));
+    let decoded = Arc::new(DecodedImage::from_linear_premul_srgba8(
+        8,
+        8,
+        Bytes::from(px_buf),
+    ));
     let idx = dl.images.len() as u32;
     dl.images.push((ResourceId(777_002), decoded));
     dl.emit_tex_quad(
@@ -966,7 +1010,7 @@ fn mode_image_cover_uv_subrect_clamps_without_bleed_and_rounded_aa_works() {
 
 #[test]
 fn mode_mask_subpixel_pure_translate_is_exact_without_duplication_or_truncation() {
-    let run_backend = |mode: WgpuBackendMode| {
+    let run_backend = |mode: BackendMode| {
         let mut hr = WgpuRenderer::new_headless(64, 64, mode).ok()?;
         let mut atlas = GlyphAtlas::new(256, 2);
         atlas.begin_frame(1, 0);
@@ -1068,13 +1112,13 @@ fn mode_mask_subpixel_pure_translate_is_exact_without_duplication_or_truncation(
         Some(())
     };
 
-    assert!(run_backend(WgpuBackendMode::Auto).is_some());
-    let _ = run_backend(WgpuBackendMode::Software);
+    assert!(run_backend(BackendMode::Auto).is_some());
+    let _ = run_backend(BackendMode::Software);
 }
 
 #[test]
 fn mode_mask_and_color_scaled_linear_have_zero_atlas_bleed() {
-    let mut hr = WgpuRenderer::new_headless(64, 64, WgpuBackendMode::Auto).expect("renderer");
+    let mut hr = WgpuRenderer::new_headless(64, 64, BackendMode::Auto).expect("renderer");
     let mut atlas = GlyphAtlas::new(256, 2);
     atlas.begin_frame(1, 0);
 
@@ -1176,7 +1220,7 @@ fn mode_mask_and_color_scaled_linear_have_zero_atlas_bleed() {
 
 #[test]
 fn mode_color_glyph_linear_blend_matches_cpu() {
-    let mut hr = WgpuRenderer::new_headless(64, 64, WgpuBackendMode::Auto).expect("renderer");
+    let mut hr = WgpuRenderer::new_headless(64, 64, BackendMode::Auto).expect("renderer");
     let mut atlas = GlyphAtlas::new(256, 2);
     atlas.begin_frame(1, 0);
     let motion = MotionTable::new();
@@ -1216,6 +1260,782 @@ fn mode_color_glyph_linear_blend_matches_cpu() {
         assert!(
             got_glyph[ch].abs_diff(exp_glyph[ch]) <= 2,
             "color glyph ch={ch}: got={got_glyph:?} expected={exp_glyph:?}"
+        );
+    }
+}
+
+#[test]
+fn window_step_frame_preserves_dirty_state_when_surface_skips() {
+    use crate::{
+        animation::{Easing, PropertyKind, RepeatMode, TransitionCurve},
+        style::{LayoutStyle, VisualStyle},
+    };
+
+    struct SkipBackend {
+        skips: VecDeque<bool>,
+        structural_renders: usize,
+        motion_renders: usize,
+        fence: u64,
+    }
+
+    impl RendererBackend for SkipBackend {
+        fn backend_name(&self) -> &'static str {
+            "skip-mock"
+        }
+        fn render_frame(
+            &mut self,
+            _dl: &DisplayList,
+            _motion: &MotionTable,
+            _atlas: &mut GlyphAtlas,
+        ) -> Result<RenderStats, RenderError> {
+            let skipped = self.skips.pop_front().unwrap_or(false);
+            if !skipped {
+                self.structural_renders += 1;
+                self.fence += 1;
+            }
+            Ok(RenderStats {
+                draw_calls: usize::from(!skipped),
+                backend_name: "skip-mock",
+                skipped,
+                ..Default::default()
+            })
+        }
+        fn render_motion_only(
+            &mut self,
+            _dl: &DisplayList,
+            _motion: &MotionTable,
+            _atlas: &mut GlyphAtlas,
+        ) -> Result<RenderStats, RenderError> {
+            let skipped = self.skips.pop_front().unwrap_or(false);
+            if !skipped {
+                self.motion_renders += 1;
+                self.fence += 1;
+            }
+            Ok(RenderStats {
+                draw_calls: usize::from(!skipped),
+                backend_name: "skip-mock",
+                skipped,
+                ..Default::default()
+            })
+        }
+        fn completed_fence(&self) -> u64 {
+            self.fence
+        }
+        fn readback(&mut self) -> Result<RgbaImage, RenderError> {
+            Err(RenderError::Readback("mock".into()))
+        }
+    }
+
+    let mut app = App::new();
+    let wid = app.create_window(
+        "skip-test",
+        LogicalSize::new(px(160.0), px(120.0)),
+        ScaleFactor::ONE,
+    );
+    let node = {
+        let w = app.window_mut(wid).expect("window");
+        let root = w.root();
+        w.create_box(
+            root,
+            LayoutStyle::default().size(px(40.0), px(40.0)),
+            VisualStyle::default().with_background(Color::hex(0x224466)),
+        )
+        .expect("box")
+    };
+    let mut backend = SkipBackend {
+        skips: VecDeque::from([true, false]),
+        structural_renders: 0,
+        motion_renders: 0,
+        fence: 0,
+    };
+
+    let f1 = app
+        .step_window_with(wid, 0.016, 0.016, &mut backend)
+        .expect("f1");
+    assert!(f1.render_stats.skipped);
+    assert!(!f1.did_render);
+    assert!(!f1.idle);
+    assert!(app.window_needs_work(wid));
+    assert_eq!(backend.structural_renders, 0);
+
+    let f2 = app
+        .step_window_with(wid, 0.032, 0.016, &mut backend)
+        .expect("f2");
+    assert!(!f2.render_stats.skipped);
+    assert!(f2.did_render);
+    assert_eq!(backend.structural_renders, 1);
+
+    let f3 = app
+        .step_window_with(wid, 0.048, 0.016, &mut backend)
+        .expect("f3");
+    assert!(f3.idle);
+
+    let w = app.window_mut(wid).expect("window");
+    let _ = w.animate_scalar(
+        Some(node),
+        PropertyKind::TranslateX,
+        0.0,
+        10.0,
+        TransitionCurve::Timed {
+            duration_s: 0.05,
+            easing: Easing::Linear,
+            repeat: RepeatMode::Once,
+        },
+        0.0,
+    );
+    backend.skips = VecDeque::from([false, true, false]);
+    let f4 = app
+        .step_window_with(wid, 0.064, 0.016, &mut backend)
+        .expect("bind motion slot");
+    assert!(f4.did_render);
+
+    let f5 = app
+        .step_window_with(wid, 0.200, 0.136, &mut backend)
+        .expect("final motion skipped");
+    assert!(f5.render_stats.skipped);
+    assert!(!f5.did_render);
+    assert!(!f5.idle);
+    assert!(app.window_needs_work(wid));
+
+    let f6 = app
+        .step_window_with(wid, 0.216, 0.016, &mut backend)
+        .expect("final motion retried");
+    assert!(!f6.render_stats.skipped);
+    assert!(f6.did_render);
+    assert!(f6.motion_only_update);
+    assert_eq!(backend.motion_renders, 1);
+}
+
+#[cfg(target_os = "windows")]
+#[test]
+fn real_cross_thread_win32_host_wgpu_surface_renders_and_resizes() {
+    use crate::{
+        platform::{types::PlatformHost, windows::window::Win32Host},
+        runtime::types::WindowConfig,
+    };
+
+    let _lock = crate::platform::windows::window::WIN32_GUI_TEST_LOCK.lock();
+    let cfg = WindowConfig {
+        title: String::from("CrossThreadWgpuHost"),
+        size: LogicalSize::new(px(180.0), px(120.0)),
+        min_size: None,
+        max_size: None,
+        resizable: true,
+        borderless_chrome: true,
+        dark_mode: true,
+    };
+    let host = Win32Host::create(&cfg, false).expect("create threaded host");
+    let mut renderer = WgpuRenderer::new_for_handles(
+        host.raw_display_handle(),
+        host.raw_window_handle().expect("raw window handle"),
+        host.size(),
+        host.scale_factor(),
+        BackendMode::Auto,
+        true,
+    )
+    .expect("cross-thread wgpu renderer");
+
+    let mut dl = DisplayList::new();
+    dl.reset([180, 120], Color::hex(0x10141E));
+    dl.emit_quad(EffectQuad::solid(
+        [8.0, 8.0, 48.0, 32.0],
+        [4.0; 4],
+        [0.15, 0.75, 0.95, 1.0],
+        0,
+        0,
+    ));
+    let motion = MotionTable::new();
+    let mut atlas = GlyphAtlas::default();
+    let first = renderer
+        .render_frame(&dl, &motion, &mut atlas)
+        .expect("first render");
+    assert!(!first.skipped);
+
+    for step in 0..8u32 {
+        let w = 180 + step * 16;
+        let h = 120 + step * 8;
+        renderer.resize_surface(w, h);
+        dl.reset([w, h], Color::hex(0x10141E));
+        dl.emit_quad(EffectQuad::solid(
+            [8.0, 8.0, 48.0, 32.0],
+            [4.0; 4],
+            [0.15, 0.75, 0.95, 1.0],
+            0,
+            0,
+        ));
+        let _ = renderer
+            .render_frame(&dl, &motion, &mut atlas)
+            .expect("resized render");
+    }
+
+    drop(renderer);
+    drop(host);
+}
+
+#[test]
+fn subviewport_overallocated_target_pixel_exact_parity_with_exact_target() {
+    use crate::chart::GpuChartVertex;
+
+    let build_scene = |w: u32, h: u32| -> DisplayList {
+        let mut dl = DisplayList::new();
+        dl.reset([w, h], Color::hex(0x0B0F17));
+        dl.ambient_backdrop = Some(GpuAmbientBackdrop::default());
+        dl.emit_quad(EffectQuad::solid(
+            [12.0, 14.0, 140.0, 96.0],
+            [8.0; 4],
+            [0.16, 0.42, 0.86, 1.0],
+            0,
+            0,
+        ));
+        dl.emit_quad(EffectQuad::solid(
+            [180.0, 40.0, 136.0, 152.0],
+            [6.0; 4],
+            [0.88, 0.32, 0.22, 0.9],
+            0,
+            0,
+        ));
+        let checker = {
+            let mut px_buf = Vec::with_capacity(16 * 16 * 4);
+            for y in 0..16u32 {
+                for x in 0..16u32 {
+                    if ((x / 4) ^ (y / 4)) & 1 == 0 {
+                        px_buf.extend_from_slice(&[240, 200, 64, 255]);
+                    } else {
+                        px_buf.extend_from_slice(&[32, 168, 196, 255]);
+                    }
+                }
+            }
+            Arc::new(DecodedImage::from_linear_premul_srgba8(
+                16,
+                16,
+                Bytes::from(px_buf),
+            ))
+        };
+        let img_idx = dl.images.len() as u32;
+        dl.images.push((ResourceId(902_101), checker));
+        dl.emit_tex_quad(
+            TexQuad {
+                rect: [272.0, 156.0, 48.0, 44.0],
+                uv: [0.0, 0.0, 1.0, 1.0],
+                color: [1.0; 4],
+                radii: [4.0; 4],
+                meta: [0, 0, TexQuad::MODE_IMAGE, 0],
+            },
+            TexSource::Image(img_idx),
+        );
+        let chart_idx = dl.charts.len() as u32;
+        dl.charts.push(ChartDrawItem {
+            tess: Arc::new(TessellatedChart {
+                vertices: vec![
+                    GpuChartVertex {
+                        pos: [24.0, 170.0],
+                        color: [0.1, 0.85, 0.55, 0.95],
+                        aa_coord: 1.0,
+                        aa_feather: 1.0,
+                    },
+                    GpuChartVertex {
+                        pos: [150.0, 64.0],
+                        color: [0.1, 0.85, 0.55, 0.95],
+                        aa_coord: 1.0,
+                        aa_feather: 1.0,
+                    },
+                    GpuChartVertex {
+                        pos: [260.0, 180.0],
+                        color: [0.1, 0.55, 0.95, 0.85],
+                        aa_coord: 1.0,
+                        aa_feather: 1.0,
+                    },
+                ],
+                indices: vec![0, 1, 2],
+                ..Default::default()
+            }),
+            clip_id: 0,
+            motion_id: 0,
+        });
+        dl.items.push(RenderBatch::Chart(chart_idx));
+        dl.emit_backdrop_blur(BackdropBlurItem {
+            rect: [40.0, 30.0, 160.0, 110.0],
+            radii: [10.0; 4],
+            blur_px: 3.6,
+            clip_id: 0,
+            motion_id: 0,
+            pad: 0,
+        });
+        dl.emit_backdrop_blur(BackdropBlurItem {
+            rect: [164.0, 96.0, 156.0, 104.0],
+            radii: [8.0; 4],
+            blur_px: 10.5,
+            clip_id: 0,
+            motion_id: 0,
+            pad: 0,
+        });
+        dl.push_layer([0.0, 0.0, w as f32, h as f32], 0.72, 0);
+        dl.emit_quad(EffectQuad::solid(
+            [80.0, 52.0, 224.0, 132.0],
+            [12.0; 4],
+            [0.95, 0.85, 0.25, 0.8],
+            0,
+            0,
+        ));
+        dl.pop_layer();
+        dl
+    };
+
+    let motion = MotionTable::new();
+    let mut exact_atlas = GlyphAtlas::default();
+    let mut exact_renderer =
+        WgpuRenderer::new_headless(320, 200, BackendMode::Auto).expect("exact renderer");
+    let dl = build_scene(320, 200);
+    exact_renderer
+        .render_frame(&dl, &motion, &mut exact_atlas)
+        .expect("exact render");
+    let exact_img = exact_renderer.readback().expect("exact readback");
+
+    let mut pooled_atlas = GlyphAtlas::default();
+    let mut pooled_renderer =
+        WgpuRenderer::new_headless_with_capacity(320, 200, 640, 512, BackendMode::Auto)
+            .expect("pooled renderer");
+    let mut poison_dl = DisplayList::new();
+    poison_dl.reset([640, 512], Color::srgb(1.0, 0.0, 1.0, 1.0));
+    poison_dl.emit_quad(EffectQuad::solid(
+        [0.0, 0.0, 640.0, 512.0],
+        [0.0; 4],
+        [1.0, 0.0, 1.0, 1.0],
+        0,
+        0,
+    ));
+    pooled_renderer
+        .render_frame(&poison_dl, &motion, &mut pooled_atlas)
+        .expect("poison render");
+
+    pooled_renderer
+        .render_frame(&dl, &motion, &mut pooled_atlas)
+        .expect("pooled subviewport render");
+    let pooled_img = pooled_renderer
+        .readback()
+        .expect("pooled subviewport readback");
+    assert_eq!((pooled_img.width, pooled_img.height), (320, 200));
+
+    let mut max_diff = 0u8;
+    for y in 0..200u32 {
+        for x in 0..320u32 {
+            let a = exact_img.pixel_at(x, y);
+            let b = pooled_img.pixel_at(x, y);
+            for ch in 0..4 {
+                max_diff = max_diff.max(a[ch].abs_diff(b[ch]));
+            }
+            assert!(
+                max_diff <= 1,
+                "subviewport pixel mismatch at ({x}, {y}): exact={a:?}, pooled={b:?}"
+            );
+        }
+    }
+
+    let full_img = pooled_renderer
+        .readback_full_target()
+        .expect("full target readback");
+    assert_eq!((full_img.width, full_img.height), (640, 512));
+    let clear_u8 = Color::hex(0x0B0F17).to_srgb_u8();
+    for (x, y) in [
+        (320, 0),
+        (320, 199),
+        (639, 100),
+        (0, 200),
+        (319, 200),
+        (639, 511),
+    ] {
+        let got = full_img.pixel_at(x, y);
+        for ch in 0..4 {
+            assert!(
+                got[ch].abs_diff(clear_u8[ch]) <= 1,
+                "expected cleared outside subviewport at ({x}, {y}), got {got:?} vs {clear_u8:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn capacity_pooled_resize_storm_zero_reconfigure_and_zero_aux_realloc() {
+    use crate::render::{
+        capacity::{AUX_TARGET_QUANTUM, quantize_aux_capacity, should_trim_capacity},
+        surface::quantize_surface_capacity,
+    };
+
+    assert_eq!(AUX_TARGET_QUANTUM, 512);
+    assert_eq!(
+        quantize_surface_capacity((800, 600), (2560, 1440), 16384),
+        (2560, 1536)
+    );
+    assert_eq!(
+        quantize_surface_capacity((1024, 1024), (1024, 1024), 16384),
+        (1536, 1536)
+    );
+    assert_eq!(
+        quantize_surface_capacity((2700, 1600), (2560, 1536), 16384),
+        (3072, 2048)
+    );
+    assert_eq!(
+        quantize_surface_capacity((5000, 3000), (2560, 1440), 4096),
+        (4096, 3584)
+    );
+    assert_eq!(quantize_aux_capacity((800, 600), (0, 0)), (1024, 1024));
+    assert_eq!(
+        quantize_aux_capacity((520, 360), (1024, 1024)),
+        (1024, 1024)
+    );
+    assert_eq!(
+        quantize_aux_capacity((1024, 1024), (1024, 1024)),
+        (1024, 1024)
+    );
+    assert_eq!(
+        quantize_aux_capacity((1025, 1024), (1024, 1024)),
+        (1536, 1024)
+    );
+    assert_eq!(
+        quantize_aux_capacity((320, 200), (2048, 1536)),
+        (2048, 1536)
+    );
+    assert!(should_trim_capacity((2048, 1536), (512, 512), 512));
+    assert!(!should_trim_capacity((1024, 1024), (1024, 1024), 512));
+
+    let mut renderer = WgpuRenderer::new_with_surface(BackendMode::Auto, |dev| {
+        Box::new(MockSurface::new(
+            dev.clone(),
+            1536,
+            1024,
+            TextureUsages::RENDER_ATTACHMENT | TextureUsages::COPY_SRC,
+        ))
+    })
+    .expect("renderer");
+
+    let motion = MotionTable::new();
+    let mut atlas = GlyphAtlas::default();
+    let render_at = |r: &mut WgpuRenderer, atlas: &mut GlyphAtlas, w: u32, h: u32| {
+        let mut dl = DisplayList::new();
+        dl.reset([w, h], Color::hex(0x0B0F17));
+        dl.emit_quad(EffectQuad::solid(
+            [8.0, 8.0, (w / 2) as f32, (h / 2) as f32],
+            [4.0; 4],
+            [0.2, 0.5, 0.9, 1.0],
+            0,
+            0,
+        ));
+        dl.emit_backdrop_blur(BackdropBlurItem {
+            rect: [16.0, 16.0, 120.0, 80.0],
+            radii: [6.0; 4],
+            blur_px: 8.0,
+            clip_id: 0,
+            motion_id: 0,
+            pad: 0,
+        });
+        dl.push_layer([0.0, 0.0, w as f32, h as f32], 0.85, 0);
+        dl.emit_quad(EffectQuad::solid(
+            [24.0, 24.0, 64.0, 48.0],
+            [4.0; 4],
+            [0.9, 0.4, 0.2, 0.8],
+            0,
+            0,
+        ));
+        dl.pop_layer();
+        r.render_frame(&dl, &motion, atlas).expect("render resized");
+    };
+
+    render_at(&mut renderer, &mut atlas, 960, 700);
+    let baseline_allocs = renderer.aux_alloc_generation();
+    let baseline_ubo_allocs = renderer.layer_ubo_alloc_generation();
+    assert!(baseline_allocs >= 2);
+
+    for step in 0..120u32 {
+        let w = if step % 2 == 0 {
+            1024 - (step * 4) % 700
+        } else {
+            320 + (step * 5) % 704
+        };
+        let h = if step % 3 == 0 {
+            1024 - (step * 3) % 700
+        } else {
+            240 + (step * 4) % 784
+        };
+        render_at(&mut renderer, &mut atlas, w, h);
+        assert_eq!(
+            renderer.aux_alloc_generation(),
+            baseline_allocs,
+            "unexpected auxiliary GPU texture reallocation at step {step} ({w}x{h})"
+        );
+        assert_eq!(
+            renderer.layer_ubo_alloc_generation(),
+            baseline_ubo_allocs,
+            "unexpected layer UBO reallocation at step {step}"
+        );
+    }
+    assert!(renderer.max_observed_in_flight() <= 2);
+
+    render_at(&mut renderer, &mut atlas, 1480, 960);
+    let grown_allocs = renderer.aux_alloc_generation();
+    assert!(grown_allocs > baseline_allocs);
+    for (w, h) in [(1536, 1024), (420, 300), (1100, 820), (360, 260)] {
+        render_at(&mut renderer, &mut atlas, w, h);
+        assert_eq!(renderer.aux_alloc_generation(), grown_allocs);
+        assert_eq!(renderer.layer_ubo_alloc_generation(), baseline_ubo_allocs);
+    }
+}
+
+#[test]
+fn render_pass_zero_transient_gpu_allocs_for_backdrop_and_layers() {
+    let mut renderer = WgpuRenderer::new_with_surface(BackendMode::Auto, |dev| {
+        Box::new(MockSurface::new(
+            dev.clone(),
+            1024,
+            1024,
+            TextureUsages::RENDER_ATTACHMENT | TextureUsages::COPY_SRC,
+        ))
+    })
+    .expect("renderer");
+    let motion = MotionTable::new();
+    let mut atlas = GlyphAtlas::default();
+    let make_dl = |w: u32, h: u32| {
+        let mut dl = DisplayList::new();
+        dl.reset([w, h], Color::hex(0x0B0F17));
+        dl.emit_quad(EffectQuad::solid(
+            [0.0, 0.0, w as f32, h as f32],
+            [0.0; 4],
+            [0.12, 0.2, 0.35, 1.0],
+            0,
+            0,
+        ));
+        for i in 0..4u32 {
+            let x = 16.0 + i as f32 * 220.0;
+            dl.emit_backdrop_blur(BackdropBlurItem {
+                rect: [x, 24.0, 140.0, 90.0],
+                radii: [8.0; 4],
+                blur_px: 14.0,
+                clip_id: 0,
+                motion_id: 0,
+                pad: 0,
+            });
+        }
+        dl.push_layer([0.0, 0.0, w as f32, h as f32], 0.8, 0);
+        dl.push_layer([0.0, 0.0, w as f32, h as f32], 0.75, 0);
+        dl.emit_quad(EffectQuad::solid(
+            [40.0, 140.0, 200.0, 80.0],
+            [6.0; 4],
+            [0.9, 0.5, 0.2, 0.9],
+            0,
+            0,
+        ));
+        dl.pop_layer();
+        dl.pop_layer();
+        dl
+    };
+
+    let first = make_dl(960, 720);
+    renderer
+        .render_frame(&first, &motion, &mut atlas)
+        .expect("warmup");
+    let aux_gen = renderer.aux_alloc_generation();
+    let ubo_gen = renderer.layer_ubo_alloc_generation();
+
+    for i in 0..100u32 {
+        let w = 640 + (i * 7) % 360;
+        let h = 480 + (i * 5) % 480;
+        let dl = make_dl(w, h);
+        renderer
+            .render_frame(&dl, &motion, &mut atlas)
+            .expect("steady frame");
+    }
+
+    assert_eq!(renderer.aux_alloc_generation(), aux_gen);
+    assert_eq!(renderer.layer_ubo_alloc_generation(), ubo_gen);
+    assert!(renderer.max_observed_in_flight() <= 2);
+}
+
+#[test]
+fn backdrop_blur_sibling_coalescing_and_overlap_pixel_parity() {
+    let motion = MotionTable::new();
+    let mut atlas = GlyphAtlas::default();
+
+    let mut disjoint_dl = DisplayList::new();
+    disjoint_dl.reset([640, 200], Color::hex(0x0B0F17));
+    disjoint_dl.emit_quad(EffectQuad::solid(
+        [0.0, 0.0, 320.0, 200.0],
+        [0.0; 4],
+        [0.15, 0.45, 0.85, 1.0],
+        0,
+        0,
+    ));
+    disjoint_dl.emit_quad(EffectQuad::solid(
+        [320.0, 0.0, 320.0, 200.0],
+        [0.0; 4],
+        [0.85, 0.35, 0.2, 1.0],
+        0,
+        0,
+    ));
+    let rects = [
+        [20.0, 30.0, 120.0, 120.0],
+        [240.0, 30.0, 120.0, 120.0],
+        [480.0, 30.0, 120.0, 120.0],
+    ];
+    for rect in rects {
+        disjoint_dl.emit_backdrop_blur(BackdropBlurItem {
+            rect,
+            radii: [8.0; 4],
+            blur_px: 14.0,
+            clip_id: 0,
+            motion_id: 0,
+            pad: 0,
+        });
+    }
+
+    let mut coalesced_r =
+        WgpuRenderer::new_headless(640, 200, BackendMode::Auto).expect("coalesced renderer");
+    coalesced_r
+        .render_frame(&disjoint_dl, &motion, &mut atlas)
+        .expect("render disjoint");
+    assert_eq!(coalesced_r.backdrop_copy_count(), 1);
+    assert_eq!(coalesced_r.kawase_pass_count(), 2);
+    let coalesced_img = coalesced_r.readback().expect("coalesced readback");
+
+    for rect in rects {
+        let mut ref_dl = DisplayList::new();
+        ref_dl.reset([640, 200], Color::hex(0x0B0F17));
+        ref_dl.emit_quad(EffectQuad::solid(
+            [0.0, 0.0, 320.0, 200.0],
+            [0.0; 4],
+            [0.15, 0.45, 0.85, 1.0],
+            0,
+            0,
+        ));
+        ref_dl.emit_quad(EffectQuad::solid(
+            [320.0, 0.0, 320.0, 200.0],
+            [0.0; 4],
+            [0.85, 0.35, 0.2, 1.0],
+            0,
+            0,
+        ));
+        ref_dl.emit_backdrop_blur(BackdropBlurItem {
+            rect,
+            radii: [8.0; 4],
+            blur_px: 14.0,
+            clip_id: 0,
+            motion_id: 0,
+            pad: 0,
+        });
+        let mut ref_r =
+            WgpuRenderer::new_headless(640, 200, BackendMode::Auto).expect("ref renderer");
+        ref_r
+            .render_frame(&ref_dl, &motion, &mut atlas)
+            .expect("render ref");
+        let ref_img = ref_r.readback().expect("ref readback");
+        let x0 = rect[0] as u32;
+        let y0 = rect[1] as u32;
+        let x1 = (rect[0] + rect[2]) as u32;
+        let y1 = (rect[1] + rect[3]) as u32;
+        for y in y0..y1 {
+            for x in x0..x1 {
+                let a = coalesced_img.pixel_at(x, y);
+                let b = ref_img.pixel_at(x, y);
+                for ch in 0..4 {
+                    assert!(
+                        a[ch].abs_diff(b[ch]) <= 1,
+                        "coalesced blur mismatch at ({x}, {y}): got={a:?}, ref={b:?}"
+                    );
+                }
+            }
+        }
+    }
+
+    let mut overlap_dl = DisplayList::new();
+    overlap_dl.reset([320, 200], Color::hex(0x0B0F17));
+    overlap_dl.emit_quad(EffectQuad::solid(
+        [0.0, 0.0, 320.0, 200.0],
+        [0.0; 4],
+        [0.3, 0.6, 0.9, 1.0],
+        0,
+        0,
+    ));
+    overlap_dl.emit_backdrop_blur(BackdropBlurItem {
+        rect: [40.0, 30.0, 140.0, 100.0],
+        radii: [8.0; 4],
+        blur_px: 10.0,
+        clip_id: 0,
+        motion_id: 0,
+        pad: 0,
+    });
+    overlap_dl.emit_backdrop_blur(BackdropBlurItem {
+        rect: [120.0, 60.0, 140.0, 100.0],
+        radii: [8.0; 4],
+        blur_px: 10.0,
+        clip_id: 0,
+        motion_id: 0,
+        pad: 0,
+    });
+    let mut overlap_r =
+        WgpuRenderer::new_headless(320, 200, BackendMode::Auto).expect("overlap renderer");
+    overlap_r
+        .render_frame(&overlap_dl, &motion, &mut atlas)
+        .expect("render overlap");
+    assert_eq!(overlap_r.backdrop_copy_count(), 2);
+    assert_eq!(overlap_r.kawase_pass_count(), 4);
+}
+
+#[test]
+fn capacity_pooling_monotonic_during_drag_and_trims_after_idle() {
+    let mut renderer = WgpuRenderer::new_with_surface(BackendMode::Auto, |dev| {
+        Box::new(MockSurface::new(
+            dev.clone(),
+            2560,
+            1536,
+            TextureUsages::RENDER_ATTACHMENT | TextureUsages::COPY_SRC,
+        ))
+    })
+    .expect("renderer");
+    let motion = MotionTable::new();
+    let mut atlas = GlyphAtlas::default();
+    let draw = |r: &mut WgpuRenderer, atlas: &mut GlyphAtlas, w: u32, h: u32| {
+        r.resize_surface(w, h);
+        let mut dl = DisplayList::new();
+        dl.reset([w, h], Color::hex(0x0B0F17));
+        dl.emit_backdrop_blur(BackdropBlurItem {
+            rect: [16.0, 16.0, (w / 2).max(16) as f32, (h / 2).max(16) as f32],
+            radii: [6.0; 4],
+            blur_px: 12.0,
+            clip_id: 0,
+            motion_id: 0,
+            pad: 0,
+        });
+        r.render_frame(&dl, &motion, atlas).expect("render");
+    };
+
+    draw(&mut renderer, &mut atlas, 900, 640);
+    assert_eq!(renderer.backdrop_capacity(), Some((1024, 1024)));
+
+    draw(&mut renderer, &mut atlas, 2200, 1400);
+    assert_eq!(renderer.backdrop_capacity(), Some((2560, 1536)));
+    let high_gen = renderer.aux_alloc_generation();
+    let high_alloc_bytes = renderer
+        .allocator_report()
+        .map(|rep| rep.total_allocated_bytes);
+
+    for (w, h) in [(480, 320), (700, 500), (2200, 1400), (420, 300)] {
+        draw(&mut renderer, &mut atlas, w, h);
+        assert_eq!(renderer.aux_alloc_generation(), high_gen);
+        assert_eq!(renderer.backdrop_capacity(), Some((2560, 1536)));
+    }
+
+    renderer.trim_idle_resources();
+    assert_eq!(renderer.backdrop_capacity(), None);
+
+    draw(&mut renderer, &mut atlas, 420, 300);
+    assert_eq!(renderer.backdrop_capacity(), Some((512, 512)));
+    if let (Some(high), Some(after)) = (
+        high_alloc_bytes,
+        renderer
+            .allocator_report()
+            .map(|rep| rep.total_allocated_bytes),
+    ) {
+        assert!(
+            after < high,
+            "expected trim_idle_resources to reduce GPU allocated bytes: before={high}, after={after}"
         );
     }
 }

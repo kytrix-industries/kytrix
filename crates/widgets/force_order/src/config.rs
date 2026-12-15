@@ -46,7 +46,9 @@ impl ForceOrderDisplayMode {
     }
 }
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+#[derive(
+    Clone, Copy, Debug, Default, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize,
+)]
 #[serde(rename_all = "snake_case")]
 pub enum MinNotionalFilter {
     #[default]
@@ -133,7 +135,9 @@ impl MinNotionalFilter {
     }
 }
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+#[derive(
+    Clone, Copy, Debug, Default, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize,
+)]
 #[serde(rename_all = "snake_case")]
 pub enum AudioMinNotional {
     N50K,
@@ -224,11 +228,7 @@ impl ForceOrderConfig {
         self.excluded_venues.sort_unstable();
         self.excluded_venues.dedup();
         if self.coin_filter.len() > MAX_COIN_FILTER_LEN {
-            let truncated: String = self
-                .coin_filter
-                .chars()
-                .take(MAX_COIN_FILTER_LEN)
-                .collect();
+            let truncated: String = self.coin_filter.chars().take(MAX_COIN_FILTER_LEN).collect();
             self.coin_filter = SmolStr::new(truncated);
         }
     }

@@ -37,7 +37,7 @@ fn center_of(app: &HeadlessApp, win: ui::tree::WindowId, node: NodeId) -> Logica
 
 #[test]
 fn buttons_icon_buttons_segmented_and_feedback_full_coverage() {
-    let mut app = HeadlessApp::new(HeadlessBackend::WgpuAuto);
+    let mut app = HeadlessApp::new(HeadlessBackend::Auto);
     let win = app
         .create_window(
             "btn-feedback-cov",
@@ -195,7 +195,7 @@ fn buttons_icon_buttons_segmented_and_feedback_full_coverage() {
 
 #[test]
 fn menu_tabs_select_and_virtual_list_full_coverage() {
-    let mut app = HeadlessApp::new(HeadlessBackend::WgpuAuto);
+    let mut app = HeadlessApp::new(HeadlessBackend::Auto);
     let win = app
         .create_window(
             "menu-select-tabs-cov",
@@ -431,7 +431,7 @@ fn menu_tabs_select_and_virtual_list_full_coverage() {
 
 #[test]
 fn navigation_overlays_toggles_and_markdown_full_coverage() {
-    let mut app = HeadlessApp::new(HeadlessBackend::WgpuAuto);
+    let mut app = HeadlessApp::new(HeadlessBackend::Auto);
     let win = app
         .create_window(
             "nav-ov-tog-md",
@@ -657,7 +657,7 @@ fn navigation_overlays_toggles_and_markdown_full_coverage() {
 
 #[test]
 fn select_ghost_top_scrollable_and_hidpi_popup_no_drift() {
-    let mut app = HeadlessApp::new(HeadlessBackend::WgpuAuto);
+    let mut app = HeadlessApp::new(HeadlessBackend::Auto);
     let win = app
         .create_window(
             "select-hidpi-no-drift",
@@ -819,7 +819,7 @@ fn select_ghost_top_scrollable_and_hidpi_popup_no_drift() {
 
 #[test]
 fn virtual_list_scroll_target_area_and_horizontal_passthrough() {
-    let mut app = HeadlessApp::new(HeadlessBackend::WgpuAuto);
+    let mut app = HeadlessApp::new(HeadlessBackend::Auto);
     let win = app
         .create_window(
             "vl-scroll-target-passthrough",
@@ -921,7 +921,7 @@ fn count_window_nodes(w: &ui::app::Window) -> usize {
 
 #[test]
 fn segmented_control_icon_and_custom_segments_zero_layout_and_a11y() {
-    let mut app = HeadlessApp::new(HeadlessBackend::WgpuAuto);
+    let mut app = HeadlessApp::new(HeadlessBackend::Auto);
     let win = app
         .create_window(
             "seg-ext",
@@ -1010,7 +1010,10 @@ fn segmented_control_icon_and_custom_segments_zero_layout_and_a11y() {
 
     {
         let w = app.window(win).unwrap();
-        assert_eq!(w.a11y_role(icon_seg.root()), Some(accesskit::Role::RadioGroup));
+        assert_eq!(
+            w.a11y_role(icon_seg.root()),
+            Some(accesskit::Role::RadioGroup)
+        );
         assert_eq!(w.a11y_label(icon_seg.root()), Some("View switcher"));
         assert_eq!(
             w.a11y_role(custom_seg.root()),

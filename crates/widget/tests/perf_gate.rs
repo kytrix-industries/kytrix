@@ -109,7 +109,8 @@ struct HeavyStripWidget {
 
 impl HeavyStripWidget {
     fn sync_items(&mut self, ctx: &mut WidgetContext<'_>) {
-        self.strip.sync(&mut ctx.ui, &self.items, &self.config, false);
+        self.strip
+            .sync(&mut ctx.ui, &self.items, &self.config, false);
     }
 
     fn strip(&self) -> &PaneTabStrip {
@@ -288,7 +289,8 @@ impl PerfInstrumentWidget {
         selection: Option<InstrumentSelection>,
         ctx: &mut WidgetContext<'_>,
     ) -> TabId {
-        self.tabs.add_tab(selection, true, true, &mut self.body, ctx)
+        self.tabs
+            .add_tab(selection, true, true, &mut self.body, ctx)
     }
 
     fn close_tab(&mut self, id: &TabId, ctx: &mut WidgetContext<'_>) -> bool {
@@ -388,7 +390,8 @@ impl Widget for PerfInstrumentWidget {
         drop_pos: LogicalPoint,
         ctx: &mut WidgetContext<'_>,
     ) -> bool {
-        self.tabs.accept_merge(payload, drop_pos, &mut self.body, ctx)
+        self.tabs
+            .accept_merge(payload, drop_pos, &mut self.body, ctx)
     }
 
     fn config(&self) -> Self::Config {
@@ -404,11 +407,7 @@ impl Widget for PerfInstrumentWidget {
     }
 }
 
-fn instrument_pane_spec(
-    id: &'static str,
-    selections: &[usize],
-    active_tab: usize,
-) -> PaneSpec {
+fn instrument_pane_spec(id: &'static str, selections: &[usize], active_tab: usize) -> PaneSpec {
     let tabs = selections
         .iter()
         .map(|&i| InstrumentTabEntry {
@@ -438,7 +437,7 @@ fn perf_gate_suite() {
         .enable_all()
         .build()
         .expect("rt");
-    let mut headless = HeadlessApp::new(HeadlessBackend::WgpuAuto);
+    let mut headless = HeadlessApp::new(HeadlessBackend::Auto);
     let win = headless
         .create_window(
             "Widget Engine Perf Gate",
@@ -543,7 +542,11 @@ fn perf_gate_suite() {
     pump_idle(&mut headless, &mut manager);
 
     let backend_name = {
-        let name = headless.window(win).expect("win").last_render_stats().backend_name;
+        let name = headless
+            .window(win)
+            .expect("win")
+            .last_render_stats()
+            .backend_name;
         if name.is_empty() { "wgpu" } else { name }
     };
 
@@ -741,10 +744,16 @@ fn perf_gate_suite() {
                     .node_geometry(strip.tab_node_at(i).expect("pi"))
                     .expect("ri")
                     .world_rect;
-                LogicalPoint::new(px(r.origin.x.value() + r.size.width.value() - 2.0), r0.center().y)
+                LogicalPoint::new(
+                    px(r.origin.x.value() + r.size.width.value() - 2.0),
+                    r0.center().y,
+                )
             })
             .collect();
-        (LogicalPoint::new(px(r0.origin.x.value() + 14.0), r0.center().y), targets)
+        (
+            LogicalPoint::new(px(r0.origin.x.value() + 14.0), r0.center().y),
+            targets,
+        )
     };
     headless.inject_input(
         win,
@@ -824,7 +833,10 @@ fn perf_gate_suite() {
             .pane_widget_ref::<HeavyStripWidget>(&p_strip)
             .expect("w")
             .strip();
-        let mut v = headless.window(win).expect("win").children(strip.tabs_row());
+        let mut v = headless
+            .window(win)
+            .expect("win")
+            .children(strip.tabs_row());
         v.sort_by_key(|n| n.index());
         v
     };
@@ -857,7 +869,10 @@ fn perf_gate_suite() {
             .pane_widget_ref::<HeavyStripWidget>(&p_strip)
             .expect("w")
             .strip();
-        let mut v = headless.window(win).expect("win").children(strip.tabs_row());
+        let mut v = headless
+            .window(win)
+            .expect("win")
+            .children(strip.tabs_row());
         v.sort_by_key(|n| n.index());
         v
     };
@@ -879,11 +894,13 @@ fn perf_gate_suite() {
             manager
                 .stage_mut()
                 .with_pane_widget(&p_strip, window, reactive, &host, |any, ctx| {
-                    any.downcast_mut::<HeavyStripWidget>().expect("w").push_item(
-                        TabId::new(format_smolstr!("tmp-{round}-{i}")),
-                        format_smolstr!("Tmp {i}"),
-                        ctx,
-                    );
+                    any.downcast_mut::<HeavyStripWidget>()
+                        .expect("w")
+                        .push_item(
+                            TabId::new(format_smolstr!("tmp-{round}-{i}")),
+                            format_smolstr!("Tmp {i}"),
+                            ctx,
+                        );
                 });
         }
         let _ = tick_and_step(&mut headless, &mut manager, 16.6);
@@ -931,7 +948,11 @@ fn perf_gate_suite() {
             .node_geometry(manager.stage().pane_container(&p_inst_b).expect("b"))
             .expect("rb")
             .world_rect;
-        (LogicalPoint::new(px(t0.origin.x.value() + 18.0), t0.center().y), ra, rb)
+        (
+            LogicalPoint::new(px(t0.origin.x.value() + 18.0), t0.center().y),
+            ra,
+            rb,
+        )
     };
     merge_checks.0.store(0, Ordering::SeqCst);
     headless.inject_input(
@@ -963,7 +984,10 @@ fn perf_gate_suite() {
             px(rect_a.origin.y.value() + rect_a.size.height.value() - 24.0),
         ),
         rect_b.center(),
-        LogicalPoint::new(px(rect_b.origin.x.value() + 60.0), px(rect_b.origin.y.value() + 14.0)),
+        LogicalPoint::new(
+            px(rect_b.origin.x.value() + 60.0),
+            px(rect_b.origin.y.value() + 14.0),
+        ),
     ];
     let mut sweep_violations = 0u64;
     let mut sweep_idx = 0usize;
@@ -990,7 +1014,9 @@ fn perf_gate_suite() {
     }
     {
         let (window, reactive) = headless.window_and_reactive_mut(win).expect("win");
-        let _ = manager.stage_mut().cancel_pane_drag(window, reactive, &host);
+        let _ = manager
+            .stage_mut()
+            .cancel_pane_drag(window, reactive, &host);
     }
     headless.inject_input(
         win,
@@ -1159,16 +1185,12 @@ fn perf_gate_suite() {
 
         {
             let (window, reactive) = headless.window_and_reactive_mut(win).expect("win");
-            manager.stage_mut().with_pane_widget(
-                &p_inst_b,
-                window,
-                reactive,
-                &host,
-                |any, ctx| {
+            manager
+                .stage_mut()
+                .with_pane_widget(&p_inst_b, window, reactive, &host, |any, ctx| {
                     let w = any.downcast_mut::<PerfInstrumentWidget>().expect("b");
                     let _ = w.close_tab(&sole_id, ctx);
-                },
-            );
+                });
             let mut temp_warm = WorkspaceWarmCache::default();
             let single_cfg = InstrumentTabsConfig::<DefaultTabConfig>::single(make_selection(50));
             let _ = manager.stage_mut().set_pane_content(
@@ -1295,18 +1317,14 @@ fn perf_gate_suite() {
         let target_id = &b_ids[step % b_ids.len()];
         {
             let (window, reactive) = headless.window_and_reactive_mut(win).expect("win");
-            manager.stage_mut().with_pane_widget(
-                &p_inst_b,
-                window,
-                reactive,
-                &host,
-                |any, ctx| {
+            manager
+                .stage_mut()
+                .with_pane_widget(&p_inst_b, window, reactive, &host, |any, ctx| {
                     let _ = any
                         .downcast_mut::<PerfInstrumentWidget>()
                         .expect("b")
                         .activate_tab(target_id, ctx);
-                },
-            );
+                });
         }
         let out = tick_and_step(&mut headless, &mut manager, 16.6);
         if out.did_layout

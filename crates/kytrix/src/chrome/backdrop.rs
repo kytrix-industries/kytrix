@@ -216,6 +216,7 @@ impl CircadianBackdropController {
         }
         self.last_bucket = Some(bucket);
         self.last_base = Some(base);
+        window.set_clear_color(base);
         window.set_canvas_backdrop(Some(evaluate_circadian_backdrop(now, &self.tz, base)));
     }
 }

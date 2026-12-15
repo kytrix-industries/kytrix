@@ -1,7 +1,20 @@
-use std::{ffi::c_void, num::NonZeroIsize};
+#[cfg(test)]
+use std::num::NonZeroIsize;
+use std::{
+    ffi::c_void,
+    sync::{
+        Arc, OnceLock,
+        atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering},
+        mpsc,
+    },
+    thread::{self, JoinHandle},
+    time::Instant,
+};
 
-use accesskit::ActionRequest;
+use accesskit::{ActionRequest, TreeUpdate};
+use arc_swap::ArcSwap;
 use parking_lot::Mutex;
+#[cfg(test)]
 use raw_window_handle::{
     RawDisplayHandle, RawWindowHandle, Win32WindowHandle, WindowsDisplayHandle,
 };
@@ -10,7 +23,7 @@ use windows::{
     Win32::{
         Foundation::*,
         Graphics::Gdi::*,
-        System::{LibraryLoader::GetModuleHandleW, Registry::*},
+        System::{LibraryLoader::GetModuleHandleW, Registry::*, Threading::GetCurrentThreadId},
         UI::{
             Controls::WM_MOUSELEAVE,
             HiDpi::{
@@ -29,7 +42,7 @@ use crate::{
     error::{EngineError, PlatformError, RenderError},
     event::{
         Appearance, EditorImeSnapshot, ImeEvent, InputKind, KeyCode, KeyState, Modifiers,
-        PointerButton, ScrollPhase,
+        PointerButton, ScrollDelta, ScrollPhase,
     },
     math::{LogicalPoint, LogicalSize, ScaleFactor, px},
     platform::{
@@ -44,17 +57,33 @@ use crate::{
             },
             clipboard::Win32Clipboard,
             cursor::Win32CursorBank,
-            event_loop::Win32EventLoop,
+            dcomp::set_compositor_clock_boost,
+            event_loop::{Win32EventLoop, compute_jit_sample_hold_ms, signal_wake_handle},
             ime::{cancel_ime, handle_ime_composition, sync_ime_snapshot},
         },
     },
-    render::wgpu_backend::{WgpuBackendMode, WgpuRenderer},
+    render::{capacity::BackendMode, d3d12::renderer::D3d12Renderer},
     runtime::{
         desktop::DesktopApp,
         types::{Dispatcher, WindowConfig, WindowDelegate},
     },
     style::Cursor,
 };
+
+pub(crate) const WM_UI_CMD: u32 = WM_APP + 0x42;
+pub(crate) const WM_UI_SHUTDOWN: u32 = WM_APP + 0x43;
+pub(crate) const KYTRIX_CANVAS_BG_COLORREF: u32 = 0x001C_1818;
+static DARK_BG_BRUSH: OnceLock<usize> = OnceLock::new();
+
+fn dark_canvas_brush() -> HBRUSH {
+    let raw = *DARK_BG_BRUSH.get_or_init(
+        || unsafe { CreateSolidBrush(COLORREF(KYTRIX_CANVAS_BG_COLORREF)) }.0 as usize,
+    );
+    HBRUSH(raw as *mut c_void)
+}
+
+#[cfg(test)]
+pub(crate) static WIN32_GUI_TEST_LOCK: Mutex<()> = Mutex::new(());
 
 static SHOW_WINDOW_FN: Mutex<fn(HWND, SHOW_WINDOW_CMD)> = Mutex::new(real_show_window);
 static DARK_MODE_FN: Mutex<fn() -> bool> = Mutex::new(real_is_system_dark_mode);
@@ -99,13 +128,15 @@ pub(crate) fn init_dpi_and_class(
         let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
     }
     let hinst = unsafe { GetModuleHandleW(None) }.unwrap_or_default();
-    let hicon = unsafe { LoadIconW(Some(hinst.into()), PCWSTR(1 as *const u16)) }.unwrap_or_default();
+    let hicon = unsafe { LoadIconW(Some(hinst.into()), PCWSTR(std::ptr::without_provenance(1))) }
+        .unwrap_or_default();
     let cls = to_wide(cls_name);
     let wc = WNDCLASSW {
         style,
         lpfnWndProc: wnd_proc,
         hInstance: hinst.into(),
         hIcon: hicon,
+        hbrBackground: dark_canvas_brush(),
         lpszClassName: PCWSTR(cls.as_ptr()),
         ..Default::default()
     };
@@ -115,13 +146,256 @@ pub(crate) fn init_dpi_and_class(
     (hinst, cls)
 }
 
-#[derive(Default)]
+#[derive(Clone, Copy, Debug)]
+struct Win32Geometry {
+    size: LogicalSize,
+    scale: ScaleFactor,
+    generation: u64,
+}
+
+pub(crate) enum HwndCommand {
+    SetTitle(String),
+    SetDarkMode(bool),
+    SetCursor(Cursor),
+    SyncIme(Option<EditorImeSnapshot>),
+    PushA11yUpdate(TreeUpdate),
+    Minimize,
+    ToggleMaximize,
+}
+
+pub(crate) struct Win32SharedBridge {
+    chrome: ArcSwap<ChromeLayout>,
+    geometry: Mutex<Win32Geometry>,
+    pending_inputs: Mutex<Vec<InputKind>>,
+    pending_commands: Mutex<Vec<HwndCommand>>,
+    cmd_posted: AtomicBool,
+    maximized: AtomicBool,
+    minimized: AtomicBool,
+    close_requested: AtomicBool,
+    modal_depth: AtomicU32,
+    alive: AtomicBool,
+    wake_event: AtomicUsize,
+    close_event: AtomicUsize,
+    wake_signaled: AtomicBool,
+    a11y_activated: Arc<AtomicBool>,
+    a11y_actions: Arc<Mutex<Vec<ActionRequest>>>,
+}
+
+impl Win32SharedBridge {
+    pub(crate) fn new(
+        initial_size: LogicalSize,
+        initial_scale: ScaleFactor,
+        wake_event: usize,
+        close_event: usize,
+    ) -> Self {
+        Self {
+            chrome: ArcSwap::from_pointee(ChromeLayout::default()),
+            geometry: Mutex::new(Win32Geometry {
+                size: initial_size,
+                scale: initial_scale,
+                generation: 0,
+            }),
+            pending_inputs: Mutex::new(Vec::with_capacity(64)),
+            pending_commands: Mutex::new(Vec::with_capacity(16)),
+            cmd_posted: AtomicBool::new(false),
+            maximized: AtomicBool::new(false),
+            minimized: AtomicBool::new(false),
+            close_requested: AtomicBool::new(false),
+            modal_depth: AtomicU32::new(0),
+            alive: AtomicBool::new(true),
+            wake_event: AtomicUsize::new(wake_event),
+            close_event: AtomicUsize::new(close_event),
+            wake_signaled: AtomicBool::new(false),
+            a11y_activated: Arc::new(AtomicBool::new(false)),
+            a11y_actions: Arc::new(Mutex::new(Vec::new())),
+        }
+    }
+
+    fn detach_events(&self) {
+        self.wake_event.store(0, Ordering::Release);
+        self.close_event.store(0, Ordering::Release);
+    }
+
+    fn signal_wake(&self) {
+        if !self.wake_signaled.swap(true, Ordering::AcqRel) {
+            signal_wake_handle(self.wake_event.load(Ordering::Acquire));
+        }
+    }
+
+    fn signal_close(&self) {
+        signal_wake_handle(self.close_event.load(Ordering::Acquire));
+    }
+
+    fn enter_modal_loop(&self) {
+        self.modal_depth.fetch_add(1, Ordering::AcqRel);
+    }
+
+    pub(crate) fn exit_modal_loop(&self) {
+        if self.modal_depth.load(Ordering::Acquire) > 0 {
+            self.modal_depth.fetch_sub(1, Ordering::AcqRel);
+        }
+    }
+
+    pub(crate) fn is_in_modal_loop(&self) -> bool {
+        self.modal_depth.load(Ordering::Acquire) > 0
+    }
+
+    fn is_alive(&self) -> bool {
+        self.alive.load(Ordering::Acquire)
+    }
+
+    pub(crate) fn push_input(&self, input: InputKind) {
+        let mut q = self.pending_inputs.lock();
+        let mut merged = false;
+        if let Some(last) = q.last_mut() {
+            match (last, &input) {
+                (
+                    InputKind::PointerMove {
+                        position: prev_pos,
+                        modifiers: prev_mod,
+                    },
+                    InputKind::PointerMove {
+                        position,
+                        modifiers,
+                    },
+                ) if *prev_mod == *modifiers => {
+                    *prev_pos = *position;
+                    merged = true;
+                }
+                (
+                    InputKind::Scroll {
+                        position: prev_pos,
+                        delta: prev_delta,
+                        phase: ScrollPhase::Update,
+                        modifiers: prev_mod,
+                    },
+                    InputKind::Scroll {
+                        position,
+                        delta,
+                        phase: ScrollPhase::Update,
+                        modifiers,
+                    },
+                ) if *prev_mod == *modifiers => {
+                    if try_coalesce_scroll_delta(prev_delta, *delta) {
+                        *prev_pos = *position;
+                        merged = true;
+                    }
+                }
+                _ => {}
+            }
+        }
+        if !merged {
+            q.push(input);
+        }
+        drop(q);
+        self.signal_wake();
+    }
+
+    pub(crate) fn extend_inputs(&self, items: Vec<InputKind>) {
+        if items.is_empty() {
+            return;
+        }
+        self.pending_inputs.lock().extend(items);
+        self.signal_wake();
+    }
+
+    fn update_geometry(&self, size: LogicalSize, scale: ScaleFactor) {
+        let mut g = self.geometry.lock();
+        if g.size != size || g.scale != scale {
+            g.size = size;
+            g.scale = scale;
+            g.generation = g.generation.wrapping_add(1).max(1);
+            drop(g);
+            self.signal_wake();
+        }
+    }
+
+    fn reset_after_create(
+        &self,
+        size: LogicalSize,
+        scale: ScaleFactor,
+        maximized: bool,
+        minimized: bool,
+    ) -> (u64, ScaleFactor) {
+        self.pending_inputs.lock().clear();
+        self.maximized.store(maximized, Ordering::Release);
+        self.minimized.store(minimized, Ordering::Release);
+        let mut g = self.geometry.lock();
+        g.size = size;
+        g.scale = scale;
+        g.generation = 0;
+        (g.generation, g.scale)
+    }
+
+    pub(crate) fn set_chrome_layout(&self, chrome: ChromeLayout) {
+        self.chrome.store(Arc::new(chrome));
+    }
+
+    #[cfg(test)]
+    pub(crate) fn drain_pending_inputs(&self) -> Vec<InputKind> {
+        self.wake_signaled.store(false, Ordering::Release);
+        std::mem::take(&mut *self.pending_inputs.lock())
+    }
+
+    pub(crate) fn post_command(&self, hwnd: HWND, cmd: HwndCommand) {
+        self.pending_commands.lock().push(cmd);
+        if !self.cmd_posted.swap(true, Ordering::SeqCst) {
+            let posted =
+                unsafe { PostMessageW(Some(hwnd), WM_UI_CMD, WPARAM(0), LPARAM(0)).is_ok() };
+            if !posted {
+                self.cmd_posted.store(false, Ordering::SeqCst);
+            }
+        }
+    }
+}
+
+fn try_coalesce_scroll_delta(dst: &mut ScrollDelta, add: ScrollDelta) -> bool {
+    match (dst, add) {
+        (ScrollDelta::Pixels(a), ScrollDelta::Pixels(b)) => {
+            *a = LogicalPoint::new(px(a.x.0 + b.x.0), px(a.y.0 + b.y.0));
+            true
+        }
+        (ScrollDelta::Lines { x: ax, y: ay }, ScrollDelta::Lines { x: bx, y: by }) => {
+            *ax += bx;
+            *ay += by;
+            true
+        }
+        (ScrollDelta::Pages { x: ax, y: ay }, ScrollDelta::Pages { x: bx, y: by }) => {
+            *ax += bx;
+            *ay += by;
+            true
+        }
+        _ => false,
+    }
+}
+
+fn drain_inputs_from_bridge(
+    bridge: &Win32SharedBridge,
+    last_geom_gen: &mut u64,
+    last_geom_scale: &mut ScaleFactor,
+) -> Vec<InputKind> {
+    bridge.wake_signaled.store(false, Ordering::Release);
+    let mut out = std::mem::take(&mut *bridge.pending_inputs.lock());
+    let geom = *bridge.geometry.lock();
+    if geom.generation != *last_geom_gen {
+        *last_geom_gen = geom.generation;
+        if geom.scale != *last_geom_scale {
+            *last_geom_scale = geom.scale;
+            out.push(InputKind::WindowScaleChanged { scale: geom.scale });
+        }
+        out.push(InputKind::WindowResized {
+            size: geom.size,
+            scale: geom.scale,
+        });
+    }
+    out
+}
+
 struct Win32WindowState {
+    bridge: Arc<Win32SharedBridge>,
     borderless_chrome: bool,
-    chrome: ChromeLayout,
     min_size: Option<LogicalSize>,
     max_size: Option<LogicalSize>,
-    pending_inputs: Vec<InputKind>,
     size: LogicalSize,
     scale: ScaleFactor,
     nc_size_delta: (i32, i32),
@@ -139,61 +413,86 @@ struct Win32WindowState {
     last_dark_mode: bool,
     wheel_scroll_lines: u32,
     wheel_scroll_chars: u32,
-    close_requested: bool,
-    live_resize_cb: Option<*mut dyn FnMut(LogicalSize, ScaleFactor) -> ChromeLayout>,
-    in_live_resize: bool,
+    ime_active: bool,
+    ime_editor_id: Option<u64>,
+    clock_boosted: bool,
+    post_quit_on_destroy: bool,
+    destroyed: bool,
     a11y: Option<Win32A11yAdapter>,
-}
-
-struct StateResetGuard(*mut Win32WindowState, bool);
-impl Drop for StateResetGuard {
-    fn drop(&mut self) {
-        unsafe {
-            if self.1 {
-                (*self.0).live_resize_cb = None;
-            } else {
-                (*self.0).in_live_resize = false;
-            }
-        }
-    }
 }
 
 pub struct Win32Window {
     hwnd: HWND,
+    #[cfg(test)]
     hinstance: isize,
     state_ptr: *mut Win32WindowState,
-    ime_active: bool,
-    ime_editor_id: Option<u64>,
+    #[cfg(test)]
+    bridge: Arc<Win32SharedBridge>,
+    last_geom_gen: u64,
+    last_geom_scale: ScaleFactor,
 }
 
 impl Win32Window {
+    #[cfg(test)]
     pub fn create(config: &WindowConfig, dispatcher: Dispatcher) -> Result<Self, PlatformError> {
-        Self::create_inner(config, dispatcher, true)
+        Self::create_standalone(config, dispatcher, true)
     }
+
+    #[cfg(test)]
     pub fn create_hidden(
         config: &WindowConfig,
         dispatcher: Dispatcher,
     ) -> Result<Self, PlatformError> {
-        Self::create_inner(config, dispatcher, false)
+        Self::create_standalone(config, dispatcher, false)
     }
 
-    fn create_inner(
+    #[cfg(test)]
+    fn create_standalone(
         cfg: &WindowConfig,
         dispatcher: Dispatcher,
         show: bool,
     ) -> Result<Self, PlatformError> {
+        let bridge = Arc::new(Win32SharedBridge::new(cfg.size, ScaleFactor::ONE, 0, 0));
         let (hinst, cls) = init_dpi_and_class(
             "KytrixWindowClass",
-            CS_HREDRAW | CS_VREDRAW,
+            WNDCLASS_STYLES::default(),
             Some(window_proc),
         );
-        Self::create_with_class(cfg, dispatcher, show, hinst, &cls)
+        Self::create_with_class_and_bridge(cfg, dispatcher, bridge, show, false, hinst, &cls)
     }
 
+    pub(crate) fn create_for_host(
+        cfg: &WindowConfig,
+        dispatcher: Dispatcher,
+        bridge: Arc<Win32SharedBridge>,
+        show: bool,
+    ) -> Result<Self, PlatformError> {
+        let (hinst, cls) = init_dpi_and_class(
+            "KytrixWindowClass",
+            WNDCLASS_STYLES::default(),
+            Some(window_proc),
+        );
+        Self::create_with_class_and_bridge(cfg, dispatcher, bridge, show, true, hinst, &cls)
+    }
+
+    #[cfg(test)]
     pub(crate) fn create_with_class(
         cfg: &WindowConfig,
         dispatcher: Dispatcher,
         show: bool,
+        hinst: HMODULE,
+        cls: &[u16],
+    ) -> Result<Self, PlatformError> {
+        let bridge = Arc::new(Win32SharedBridge::new(cfg.size, ScaleFactor::ONE, 0, 0));
+        Self::create_with_class_and_bridge(cfg, dispatcher, bridge, show, false, hinst, cls)
+    }
+
+    fn create_with_class_and_bridge(
+        cfg: &WindowConfig,
+        dispatcher: Dispatcher,
+        bridge: Arc<Win32SharedBridge>,
+        show: bool,
+        post_quit_on_destroy: bool,
         hinst: HMODULE,
         cls: &[u16],
     ) -> Result<Self, PlatformError> {
@@ -203,16 +502,33 @@ impl Win32Window {
             system_wheel_scroll_settings(),
         );
         let state_ptr = Box::into_raw(Box::new(Win32WindowState {
+            bridge: Arc::clone(&bridge),
             borderless_chrome: cfg.borderless_chrome,
             min_size: cfg.min_size,
             max_size: cfg.max_size,
-            pending_inputs: Vec::with_capacity(64),
             size: cfg.size,
+            scale: ScaleFactor::ONE,
+            nc_size_delta: (0, 0),
+            cursor: Cursor::Default,
+            cursors: Win32CursorBank::default(),
             last_hittest: HTCLIENT,
+            nc_max_pressed: false,
+            nc_max_hovered: false,
+            nc_mouse_tracked: false,
+            mouse_inside: false,
+            mouse_captured: false,
+            pressed_buttons: 0,
+            window_focused: false,
+            high_surrogate: None,
             last_dark_mode: dark,
             wheel_scroll_lines,
             wheel_scroll_chars,
-            ..Default::default()
+            ime_active: true,
+            ime_editor_id: None,
+            clock_boosted: false,
+            post_quit_on_destroy,
+            destroyed: false,
+            a11y: None,
         }));
         let style = if cfg.resizable {
             WS_OVERLAPPEDWINDOW
@@ -241,18 +557,31 @@ impl Win32Window {
         })?;
         let scale = dpi_scale(hwnd);
         let dpr = scale.value();
-        unsafe {
-            let st = &mut *state_ptr;
-            st.scale = scale;
-            st.chrome.resize_border = if cfg.resizable {
+        let initial_chrome = ChromeLayout {
+            titlebar_height: if cfg.borderless_chrome {
+                (34.0 * dpr).round() as i32
+            } else {
+                0
+            },
+            resize_border: if cfg.resizable {
                 (8.0 * dpr).round() as i32
             } else {
                 0
-            };
-            if cfg.borderless_chrome {
-                st.chrome.titlebar_height = (34.0 * dpr).round() as i32;
-            }
-            st.a11y = Some(Win32A11yAdapter::new(hwnd, false, dispatcher));
+            },
+            maximize_button_rect: None,
+            drag_rects: Vec::new(),
+        };
+        bridge.set_chrome_layout(initial_chrome);
+        unsafe {
+            let st = &mut *state_ptr;
+            st.scale = scale;
+            st.a11y = Some(Win32A11yAdapter::with_shared(
+                hwnd,
+                false,
+                dispatcher,
+                Arc::clone(&bridge.a11y_activated),
+                Arc::clone(&bridge.a11y_actions),
+            ));
         }
         if cfg.borderless_chrome {
             configure_borderless_frame(hwnd, dark);
@@ -278,32 +607,40 @@ impl Win32Window {
                 (cfg.size.height.0 * dpr).round().max(1.0) as i32 + nc_delta.1,
                 SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED,
             );
-            (*state_ptr).pending_inputs.clear();
         }
+        let client_size = client_logical_size(hwnd, cfg.size);
+        let (maximized, minimized) = unsafe {
+            (*state_ptr).size = client_size;
+            (IsZoomed(hwnd).as_bool(), IsIconic(hwnd).as_bool())
+        };
+        let (last_geom_gen, last_geom_scale) =
+            bridge.reset_after_create(client_size, scale, maximized, minimized);
         if show {
             show_window(hwnd, SW_SHOW);
         }
         Ok(Self {
             hwnd,
+            #[cfg(test)]
             hinstance: hinst.0 as isize,
             state_ptr,
-            ime_active: true,
-            ime_editor_id: None,
+            #[cfg(test)]
+            bridge,
+            last_geom_gen,
+            last_geom_scale,
         })
     }
 
+    #[cfg(test)]
     pub fn raw_display_handle(&self) -> RawDisplayHandle {
         RawDisplayHandle::Windows(WindowsDisplayHandle::new())
     }
 
+    #[cfg(test)]
     pub fn raw_window_handle(&self) -> Result<RawWindowHandle, PlatformError> {
         win32_raw_window_handle(self.hwnd, self.hinstance)
     }
 
-    pub fn size(&self) -> LogicalSize {
-        client_logical_size(self.hwnd, unsafe { (*self.state_ptr).size })
-    }
-
+    #[cfg(test)]
     pub fn scale_factor(&self) -> ScaleFactor {
         dpi_scale(self.hwnd)
     }
@@ -312,6 +649,7 @@ impl Win32Window {
         display_refresh_rate_hz(PCWSTR::null(), 24)
     }
 
+    #[cfg(test)]
     pub fn set_title(&self, title: &str) {
         let wide = to_wide(title);
         unsafe {
@@ -319,6 +657,7 @@ impl Win32Window {
         }
     }
 
+    #[cfg(test)]
     pub fn set_cursor(&mut self, cursor: Cursor) {
         unsafe {
             let st = &mut *self.state_ptr;
@@ -329,10 +668,12 @@ impl Win32Window {
         }
     }
 
+    #[cfg(test)]
     pub fn close(&mut self) {
-        unsafe { (*self.state_ptr).close_requested = true };
+        self.bridge.close_requested.store(true, Ordering::Release);
     }
 
+    #[cfg(test)]
     pub fn set_dark_mode(&self, dark: bool) {
         apply_immersive_dark_mode(self.hwnd, dark);
     }
@@ -341,136 +682,250 @@ impl Win32Window {
         self.hwnd
     }
 
+    #[cfg(test)]
     pub fn minimize(&self) {
         show_window(self.hwnd, SW_MINIMIZE);
     }
 
+    #[cfg(test)]
     pub fn toggle_maximize(&self) {
         toggle_zoom(self.hwnd);
     }
 
+    #[cfg(test)]
     pub fn is_maximized(&self) -> bool {
         unsafe { IsZoomed(self.hwnd).as_bool() }
     }
 
+    #[cfg(test)]
+    pub fn is_minimized(&self) -> bool {
+        self.bridge.minimized.load(Ordering::Acquire)
+    }
+
+    #[cfg(test)]
     pub fn close_requested(&self) -> bool {
-        unsafe { (*self.state_ptr).close_requested }
+        self.bridge.close_requested.load(Ordering::Acquire)
     }
 
-    pub fn pump_with_live_resize(
-        &mut self,
-        event_loop: &Win32EventLoop,
-        on_resize: &mut dyn FnMut(LogicalSize, ScaleFactor) -> ChromeLayout,
-    ) -> bool {
-        let cb: *mut dyn FnMut(LogicalSize, ScaleFactor) -> ChromeLayout = unsafe {
-            std::mem::transmute::<
-                *mut (dyn FnMut(LogicalSize, ScaleFactor) -> ChromeLayout + '_),
-                *mut (dyn FnMut(LogicalSize, ScaleFactor) -> ChromeLayout + 'static),
-            >(on_resize as *mut _)
-        };
-        unsafe { (*self.state_ptr).live_resize_cb = Some(cb) };
-        let _g = StateResetGuard(self.state_ptr, true);
-        event_loop.pump_messages()
-    }
-
+    #[cfg(test)]
     pub fn sync_ime_state(&mut self, snapshot: Option<&EditorImeSnapshot>) {
         let dpr = self.scale_factor().value().max(1.0);
-        sync_ime_snapshot(
-            self.hwnd,
-            &mut self.ime_active,
-            &mut self.ime_editor_id,
-            snapshot,
-            dpr,
-        );
+        let (mut active, mut editor_id) = unsafe {
+            let st = &*self.state_ptr;
+            (st.ime_active, st.ime_editor_id)
+        };
+        sync_ime_snapshot(self.hwnd, &mut active, &mut editor_id, snapshot, dpr);
+        unsafe {
+            let st = &mut *self.state_ptr;
+            st.ime_active = active;
+            st.ime_editor_id = editor_id;
+        }
     }
 
+    #[cfg(test)]
     pub fn sync_a11y(&mut self, window: &mut Window) {
         unsafe { (*self.state_ptr).a11y.as_mut().expect("a11y adapter") }.sync_window(window);
     }
 
+    #[cfg(test)]
     pub fn drain_a11y_actions(&mut self) -> Vec<ActionRequest> {
         unsafe { (*self.state_ptr).a11y.as_mut().expect("a11y adapter") }.drain_actions()
     }
 
+    #[cfg(test)]
     pub fn set_chrome_layout(&mut self, chrome: ChromeLayout) {
-        unsafe { (*self.state_ptr).chrome = chrome };
+        self.bridge.set_chrome_layout(chrome);
     }
 
+    #[cfg(test)]
     pub fn drain_inputs(&mut self) -> Vec<InputKind> {
-        let out = unsafe { std::mem::take(&mut (*self.state_ptr).pending_inputs) };
-        if out
-            .iter()
-            .any(|ev| matches!(ev, InputKind::WindowFocusChanged { focused: false }))
-        {
-            cancel_ime(self.hwnd);
-        }
-        out
+        drain_inputs_from_bridge(
+            &self.bridge,
+            &mut self.last_geom_gen,
+            &mut self.last_geom_scale,
+        )
     }
 }
 
 impl Drop for Win32Window {
     fn drop(&mut self) {
         unsafe {
-            SetWindowLongPtrW(self.hwnd, GWLP_USERDATA, 0);
-            let _ = DestroyWindow(self.hwnd);
+            let destroyed = (*self.state_ptr).destroyed;
+            if !destroyed {
+                if std::mem::replace(&mut (*self.state_ptr).clock_boosted, false) {
+                    set_compositor_clock_boost(false);
+                }
+                SetWindowLongPtrW(self.hwnd, GWLP_USERDATA, 0);
+                let _ = DestroyWindow(self.hwnd);
+            }
             drop(Box::from_raw(self.state_ptr));
             self.state_ptr = std::ptr::null_mut();
         }
     }
 }
 
+struct HwndInit {
+    hwnd_raw: usize,
+    thread_id: u32,
+    refresh_rate_hz: f64,
+    geom_gen: u64,
+    geom_scale: ScaleFactor,
+}
+
 pub(crate) struct Win32Host {
+    hwnd: HWND,
+    thread_id: u32,
+    refresh_rate_hz: f64,
+    bridge: Arc<Win32SharedBridge>,
+    hwnd_thread: Option<JoinHandle<()>>,
     event_loop: Win32EventLoop,
-    window: Win32Window,
     clipboard: Win32Clipboard,
+    last_geom_gen: u64,
+    last_geom_scale: ScaleFactor,
+    last_chrome: Arc<ChromeLayout>,
+    last_cursor: Cursor,
+    last_ime: Option<EditorImeSnapshot>,
+    ime_synced: bool,
+    last_vblank_wake: Option<Instant>,
 }
 
 impl Win32Host {
     pub(crate) fn create_with(
+        config: &WindowConfig,
+        show: bool,
         make_loop: &mut dyn FnMut(Dispatcher) -> Result<Win32EventLoop, PlatformError>,
-        make_window: &mut dyn FnMut(Dispatcher) -> Result<Win32Window, PlatformError>,
+        make_window: fn(
+            &WindowConfig,
+            Dispatcher,
+            Arc<Win32SharedBridge>,
+            bool,
+        ) -> Result<Win32Window, PlatformError>,
     ) -> Result<Self, PlatformError> {
         let dispatcher = Dispatcher::new();
         let event_loop = make_loop(dispatcher.clone())?;
-        let window = make_window(dispatcher)?;
-        let clipboard = Win32Clipboard::new(window.hwnd());
+        let bridge = Arc::new(Win32SharedBridge::new(
+            config.size,
+            ScaleFactor::ONE,
+            event_loop.wake_event_raw(),
+            event_loop.close_event_raw(),
+        ));
+        let (tx, rx) = mpsc::sync_channel::<Result<HwndInit, PlatformError>>(1);
+        let cfg_owned = config.clone();
+        let bridge_thread = Arc::clone(&bridge);
+        let hwnd_thread = thread::Builder::new()
+            .name(String::from("kytrix-win32-hwnd"))
+            .spawn(move || {
+                let win =
+                    match make_window(&cfg_owned, dispatcher, Arc::clone(&bridge_thread), show) {
+                        Ok(win) => win,
+                        Err(e) => {
+                            let _ = tx.send(Err(e));
+                            return;
+                        }
+                    };
+                let init = HwndInit {
+                    hwnd_raw: win.hwnd().0 as usize,
+                    thread_id: unsafe { GetCurrentThreadId() },
+                    refresh_rate_hz: win.refresh_rate_hz(),
+                    geom_gen: win.last_geom_gen,
+                    geom_scale: win.last_geom_scale,
+                };
+                let _ = tx.send(Ok(init));
+                let mut msg = MSG::default();
+                while unsafe { GetMessageW(&mut msg, None, 0, 0) }.0 > 0 {
+                    unsafe {
+                        let _ = TranslateMessage(&msg);
+                        let _ = DispatchMessageW(&msg);
+                    }
+                }
+                bridge_thread.alive.store(false, Ordering::Release);
+                bridge_thread.signal_close();
+                bridge_thread.signal_wake();
+                drop(win);
+            })
+            .expect("spawn win32 hwnd thread");
+
+        let init = match rx.recv().expect("hwnd thread init channel") {
+            Ok(init) => init,
+            Err(e) => {
+                let _ = hwnd_thread.join();
+                bridge.detach_events();
+                return Err(e);
+            }
+        };
+
+        let hwnd = HWND(init.hwnd_raw as *mut _);
+        let clipboard = Win32Clipboard::new(hwnd);
+        let last_chrome = bridge.chrome.load_full();
         Ok(Self {
+            hwnd,
+            thread_id: init.thread_id,
+            refresh_rate_hz: init.refresh_rate_hz,
+            bridge,
+            hwnd_thread: Some(hwnd_thread),
             event_loop,
-            window,
             clipboard,
+            last_geom_gen: init.geom_gen,
+            last_geom_scale: init.geom_scale,
+            last_chrome,
+            last_cursor: Cursor::Default,
+            last_ime: None,
+            ime_synced: false,
+            last_vblank_wake: None,
         })
     }
 
     pub(crate) fn create(config: &WindowConfig, show: bool) -> Result<Self, PlatformError> {
-        Self::create_with(&mut Win32EventLoop::new, &mut |d| {
-            if show {
-                Win32Window::create(config, d)
-            } else {
-                Win32Window::create_hidden(config, d)
-            }
-        })
+        Self::create_with(
+            config,
+            show,
+            &mut Win32EventLoop::new,
+            Win32Window::create_for_host,
+        )
     }
 
-    pub(crate) fn window(&self) -> &Win32Window {
-        &self.window
+    pub(crate) fn hwnd(&self) -> HWND {
+        self.hwnd
+    }
+
+    pub(crate) fn has_pending_geometry_change(&self) -> bool {
+        self.bridge.geometry.lock().generation != self.last_geom_gen
+    }
+}
+
+impl Drop for Win32Host {
+    fn drop(&mut self) {
+        self.bridge.signal_close();
+        let handle = self.hwnd_thread.take().expect("hwnd thread");
+        unsafe {
+            let _ = PostMessageW(Some(self.hwnd), WM_CANCELMODE, WPARAM(0), LPARAM(0));
+            if PostMessageW(Some(self.hwnd), WM_UI_SHUTDOWN, WPARAM(0), LPARAM(0)).is_err() {
+                let _ = PostThreadMessageW(self.thread_id, WM_QUIT, WPARAM(0), LPARAM(0));
+            }
+        }
+        let _ = handle.join();
+        self.bridge.detach_events();
     }
 }
 
 impl PlatformHost for Win32Host {
     fn size(&self) -> LogicalSize {
-        self.window.size()
+        self.bridge.geometry.lock().size
     }
     fn scale_factor(&self) -> ScaleFactor {
-        self.window.scale_factor()
+        self.bridge.geometry.lock().scale
     }
     fn refresh_rate_hz(&self) -> f64 {
-        self.window.refresh_rate_hz()
+        self.refresh_rate_hz
     }
     fn is_maximized(&self) -> bool {
-        self.window.is_maximized()
+        self.bridge.maximized.load(Ordering::Acquire)
+    }
+    fn is_minimized(&self) -> bool {
+        self.bridge.minimized.load(Ordering::Acquire)
     }
     fn close_requested(&self) -> bool {
-        self.window.close_requested()
+        self.bridge.close_requested.load(Ordering::Acquire)
     }
     fn uses_macos_chrome(&self) -> bool {
         false
@@ -479,7 +934,7 @@ impl PlatformHost for Win32Host {
         self.event_loop.dispatcher().clone()
     }
     fn take_clipboard(&mut self) -> Box<dyn Clipboard> {
-        Box::new(Win32Clipboard::new(self.window.hwnd()))
+        Box::new(Win32Clipboard::new(self.hwnd))
     }
     fn set_clipboard_text(&mut self, text: &str) -> Result<(), PlatformError> {
         self.clipboard.set_text(text)
@@ -488,47 +943,95 @@ impl PlatformHost for Win32Host {
         open_external_url(url);
     }
     fn set_title(&mut self, title: &str) {
-        self.window.set_title(title);
+        self.bridge
+            .post_command(self.hwnd, HwndCommand::SetTitle(title.to_owned()));
     }
     fn set_dark_mode(&mut self, dark: bool) {
-        self.window.set_dark_mode(dark);
+        self.bridge
+            .post_command(self.hwnd, HwndCommand::SetDarkMode(dark));
     }
     fn set_cursor(&mut self, cursor: Cursor) {
-        self.window.set_cursor(cursor);
+        if self.last_cursor != cursor {
+            self.last_cursor = cursor;
+            self.bridge
+                .post_command(self.hwnd, HwndCommand::SetCursor(cursor));
+        }
     }
     fn set_chrome_layout(&mut self, chrome: ChromeLayout) {
-        self.window.set_chrome_layout(chrome);
+        if *self.last_chrome != chrome {
+            let next = Arc::new(chrome);
+            self.bridge.chrome.store(Arc::clone(&next));
+            self.last_chrome = next;
+        }
     }
     fn sync_ime_state(&mut self, snapshot: Option<&EditorImeSnapshot>) {
-        self.window.sync_ime_state(snapshot);
+        if !self.ime_synced || self.last_ime.as_ref() != snapshot {
+            self.ime_synced = true;
+            let next = snapshot.cloned();
+            self.last_ime = next.clone();
+            self.bridge
+                .post_command(self.hwnd, HwndCommand::SyncIme(next));
+        }
     }
     fn sync_a11y(&mut self, window: &mut Window) {
-        self.window.sync_a11y(window);
+        if !self.bridge.a11y_activated.load(Ordering::Acquire) {
+            return;
+        }
+        if !window.is_a11y_active() {
+            window.activate_a11y();
+        }
+        if let Some(update) = window.build_a11y_update() {
+            self.bridge
+                .post_command(self.hwnd, HwndCommand::PushA11yUpdate(update));
+        }
     }
     fn drain_inputs(&mut self) -> Vec<InputKind> {
-        self.window.drain_inputs()
+        drain_inputs_from_bridge(
+            &self.bridge,
+            &mut self.last_geom_gen,
+            &mut self.last_geom_scale,
+        )
     }
     fn drain_a11y_actions(&mut self) -> Vec<ActionRequest> {
-        self.window.drain_a11y_actions()
+        std::mem::take(&mut *self.bridge.a11y_actions.lock())
     }
-    fn pump_with_live_resize(
-        &mut self,
-        on_resize: &mut dyn FnMut(LogicalSize, ScaleFactor) -> ChromeLayout,
-    ) -> bool {
-        self.window
-            .pump_with_live_resize(&self.event_loop, on_resize)
+    fn pump(&mut self) -> bool {
+        self.event_loop.drain_dispatcher();
+        self.bridge.is_alive()
     }
     fn minimize(&mut self) {
-        self.window.minimize();
+        self.bridge.post_command(self.hwnd, HwndCommand::Minimize);
     }
     fn toggle_maximize(&mut self) {
-        self.window.toggle_maximize();
+        self.bridge
+            .post_command(self.hwnd, HwndCommand::ToggleMaximize);
     }
     fn close(&mut self) {
-        self.window.close();
+        self.bridge.close_requested.store(true, Ordering::Release);
+        self.bridge.signal_close();
+        self.bridge.signal_wake();
+    }
+    fn is_in_modal_loop(&self) -> bool {
+        self.bridge.is_in_modal_loop()
+    }
+    fn hold_before_input_sample(&mut self, ewma_frame_ms: f64) {
+        let elapsed_ms = self
+            .last_vblank_wake
+            .map_or(0.0, |t| t.elapsed().as_secs_f64() * 1000.0);
+        let hold_ms = compute_jit_sample_hold_ms(
+            self.refresh_rate_hz,
+            ewma_frame_ms,
+            elapsed_ms,
+            self.is_in_modal_loop(),
+            self.has_pending_geometry_change(),
+        );
+        self.event_loop.hold_high_res_ms(hold_ms);
     }
     fn wait_for_next_frame(&mut self, active: bool, timeout_ms: f64) {
         self.event_loop.wait_for_next_frame(active, timeout_ms);
+        if active {
+            self.last_vblank_wake = Some(Instant::now());
+        }
     }
 }
 
@@ -536,22 +1039,18 @@ pub(crate) fn run_desktop_with<D: WindowDelegate>(
     config: WindowConfig,
     delegate: &mut D,
     make_host: &mut dyn FnMut(&WindowConfig) -> Result<Win32Host, PlatformError>,
-    make_handle: &mut dyn FnMut(&Win32Window) -> Result<RawWindowHandle, PlatformError>,
     make_renderer: &mut dyn FnMut(
-        RawDisplayHandle,
-        RawWindowHandle,
+        HWND,
         LogicalSize,
         ScaleFactor,
-    ) -> Result<WgpuRenderer, RenderError>,
+    ) -> Result<D3d12Renderer, RenderError>,
 ) -> Result<(), EngineError> {
     let mut host = make_host(&config)?;
-    let mut renderer = make_renderer(
-        host.window().raw_display_handle(),
-        make_handle(host.window())?,
-        host.size(),
-        host.scale_factor(),
-    )?;
-    DesktopApp::run_with_host(&mut host, &mut renderer, &config, delegate)
+    let mut renderer = make_renderer(host.hwnd(), host.size(), host.scale_factor())?;
+    let res = DesktopApp::run_with_host(&mut host, &mut renderer, &config, delegate);
+    drop(renderer);
+    drop(host);
+    res
 }
 
 pub(crate) fn run_desktop<D: WindowDelegate>(
@@ -562,13 +1061,13 @@ pub(crate) fn run_desktop<D: WindowDelegate>(
         config,
         delegate,
         &mut |cfg| Win32Host::create(cfg, true),
-        &mut Win32Window::raw_window_handle,
-        &mut |display, window, size, scale| {
-            WgpuRenderer::new_for_handles(display, window, size, scale, WgpuBackendMode::Auto, true)
+        &mut |hwnd, size, scale| {
+            D3d12Renderer::new_for_win32_window(hwnd, size, scale, BackendMode::Auto, false)
         },
     )
 }
 
+#[cfg(test)]
 pub(crate) fn win32_raw_window_handle(
     hwnd: HWND,
     hinstance: isize,
@@ -648,7 +1147,7 @@ fn is_system_dark_mode() -> bool {
     f()
 }
 
-fn query_spi_u32(action: SYSTEM_PARAMETERS_INFO_ACTION, fallback: u32) -> u32 {
+pub(crate) fn query_spi_u32(action: SYSTEM_PARAMETERS_INFO_ACTION, fallback: u32) -> u32 {
     let mut value = fallback;
     let ok = unsafe {
         SystemParametersInfoW(
@@ -783,6 +1282,51 @@ pub(crate) fn map_vk_to_keycode(vk: u16) -> KeyCode {
     )
 }
 
+fn execute_hwnd_command(hwnd: HWND, ptr: *mut Win32WindowState, cmd: HwndCommand) {
+    match cmd {
+        HwndCommand::SetTitle(title) => {
+            let wide = to_wide(&title);
+            unsafe {
+                let _ = SetWindowTextW(hwnd, PCWSTR(wide.as_ptr()));
+            }
+        }
+        HwndCommand::SetDarkMode(dark) => {
+            apply_immersive_dark_mode(hwnd, dark);
+        }
+        HwndCommand::SetCursor(cursor) => unsafe {
+            let st = &mut *ptr;
+            if std::mem::replace(&mut st.cursor, cursor) != cursor && st.last_hittest == HTCLIENT {
+                let scale = st.scale;
+                st.cursors.apply(cursor, scale);
+            }
+        },
+        HwndCommand::SyncIme(snapshot) => {
+            let (mut active, mut editor_id, dpr) = unsafe {
+                let st = &*ptr;
+                (st.ime_active, st.ime_editor_id, st.scale.value().max(1.0))
+            };
+            sync_ime_snapshot(hwnd, &mut active, &mut editor_id, snapshot.as_ref(), dpr);
+            unsafe {
+                let st = &mut *ptr;
+                st.ime_active = active;
+                st.ime_editor_id = editor_id;
+            }
+        }
+        HwndCommand::PushA11yUpdate(update) => {
+            let events = unsafe { (*ptr).a11y.as_mut().and_then(|a| a.prepare_update(update)) };
+            if let Some(ev) = events {
+                ev.raise();
+            }
+        }
+        HwndCommand::Minimize => {
+            show_window(hwnd, SW_MINIMIZE);
+        }
+        HwndCommand::ToggleMaximize => {
+            toggle_zoom(hwnd);
+        }
+    }
+}
+
 unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
     let def = || unsafe { DefWindowProcW(hwnd, msg, wp, lp) };
     if msg == WM_NCCREATE {
@@ -794,6 +1338,25 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
     }
     let ptr = unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut Win32WindowState };
     if msg == WM_NCDESTROY {
+        if !ptr.is_null() {
+            let (bridge, post_quit, was_boosted) = unsafe {
+                let s = &mut *ptr;
+                s.destroyed = true;
+                let boosted = std::mem::replace(&mut s.clock_boosted, false);
+                (Arc::clone(&s.bridge), s.post_quit_on_destroy, boosted)
+            };
+            if was_boosted {
+                set_compositor_clock_boost(false);
+            }
+            bridge.modal_depth.store(0, Ordering::Release);
+            bridge.alive.store(false, Ordering::Release);
+            bridge.close_requested.store(true, Ordering::Release);
+            bridge.signal_close();
+            bridge.signal_wake();
+            if post_quit {
+                unsafe { PostQuitMessage(0) };
+            }
+        }
         unsafe { SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0) };
         return def();
     }
@@ -809,7 +1372,7 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
         };
     }
     let borderless = st!(s => s.borderless_chrome);
-    let push = |ev| st!(s => s.pending_inputs.push(ev));
+    let push = |ev| st!(s => s.bridge.push_input(ev));
     match msg {
         WM_GETOBJECT => {
             if let Some(res) = st!(s => s.a11y.as_mut().and_then(|a| a.handle_wm_getobject(wp, lp)))
@@ -818,10 +1381,20 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
             }
             return def();
         }
-        WM_ERASEBKGND => return LRESULT(1),
+        WM_ERASEBKGND => {
+            if wp.0 != 0 {
+                let hdc = HDC(wp.0 as *mut c_void);
+                let mut rc = RECT::default();
+                let _ = unsafe { GetClientRect(hwnd, &mut rc) };
+                unsafe {
+                    let _ = FillRect(hdc, &rc, dark_canvas_brush());
+                }
+            }
+            return LRESULT(1);
+        }
         WM_NCCALCSIZE if borderless => return handle_nccalcsize(hwnd, wp, lp),
         WM_NCHITTEST if borderless => {
-            let chrome = st!(s => s.chrome.clone());
+            let chrome = st!(s => s.bridge.chrome.load_full());
             let hit = handle_nchittest(hwnd, lp, &chrome);
             st!(s => s.last_hittest = hit.0 as u32);
             return hit;
@@ -830,33 +1403,31 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
             let need_track = if wp.0 as u32 == HTMAXBUTTON {
                 let (x, y) = lparam_xy(lp);
                 let mut pt = POINT { x, y };
-                let ok = unsafe { ScreenToClient(hwnd, &mut pt).as_bool() };
+                let _ = unsafe { ScreenToClient(hwnd, &mut pt) };
                 let modifiers = current_modifiers();
                 st!(s => {
-                    if ok {
-                        let dpr = s.scale.value().max(1.0);
-                        let position =
-                            LogicalPoint::new(px(pt.x as f32 / dpr), px(pt.y as f32 / dpr));
-                        let was_any = s.mouse_inside || s.nc_max_hovered;
-                        s.nc_max_hovered = true;
-                        if !was_any {
-                            s.pending_inputs.push(InputKind::PointerEnter {
-                                position,
-                                modifiers,
-                            });
-                        }
-                        s.pending_inputs.push(InputKind::PointerMove {
+                    let dpr = s.scale.value().max(1.0);
+                    let position =
+                        LogicalPoint::new(px(pt.x as f32 / dpr), px(pt.y as f32 / dpr));
+                    let was_any = s.mouse_inside || s.nc_max_hovered;
+                    s.nc_max_hovered = true;
+                    if !was_any {
+                        s.bridge.push_input(InputKind::PointerEnter {
                             position,
                             modifiers,
                         });
                     }
+                    s.bridge.push_input(InputKind::PointerMove {
+                        position,
+                        modifiers,
+                    });
                     !std::mem::replace(&mut s.nc_mouse_tracked, true)
                 })
             } else {
                 st!(s => {
                     s.nc_max_pressed = false;
                     if std::mem::take(&mut s.nc_max_hovered) && !s.mouse_inside {
-                        s.pending_inputs.push(InputKind::PointerLeave);
+                        s.bridge.push_input(InputKind::PointerLeave);
                     }
                     false
                 })
@@ -886,7 +1457,7 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
                 s.nc_max_pressed = false;
                 s.nc_mouse_tracked = false;
                 if std::mem::take(&mut s.nc_max_hovered) && !s.mouse_inside {
-                    s.pending_inputs.push(InputKind::PointerLeave);
+                    s.bridge.push_input(InputKind::PointerLeave);
                 }
             });
             return def();
@@ -895,7 +1466,48 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
             st!(s => {
                 (s.nc_max_pressed, s.pressed_buttons) = (false, 0);
                 if std::mem::take(&mut s.mouse_captured) {
-                    s.pending_inputs.push(InputKind::PointerCancel);
+                    s.bridge.push_input(InputKind::PointerCancel);
+                }
+            });
+            return def();
+        }
+        WM_ENTERSIZEMOVE | WM_ENTERMENULOOP => {
+            let boost = st!(s => {
+                s.bridge.enter_modal_loop();
+                if !s.clock_boosted {
+                    s.clock_boosted = true;
+                    true
+                } else {
+                    false
+                }
+            });
+            if boost {
+                set_compositor_clock_boost(true);
+            }
+            return def();
+        }
+        WM_EXITSIZEMOVE | WM_EXITMENULOOP => {
+            let unboost = st!(s => {
+                s.bridge.exit_modal_loop();
+                if !s.bridge.is_in_modal_loop() && s.clock_boosted {
+                    s.clock_boosted = false;
+                    true
+                } else {
+                    false
+                }
+            });
+            if unboost {
+                set_compositor_clock_boost(false);
+            }
+            return def();
+        }
+        WM_WINDOWPOSCHANGED => {
+            let zoomed = unsafe { IsZoomed(hwnd).as_bool() };
+            let iconic = unsafe { IsIconic(hwnd).as_bool() };
+            st!(s => {
+                s.bridge.maximized.store(zoomed, Ordering::Release);
+                if iconic {
+                    s.bridge.minimized.store(true, Ordering::Release);
                 }
             });
             return def();
@@ -931,18 +1543,20 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
         }
         WM_DPICHANGED => {
             let dpi = (wp.0 & 0xFFFF) as u32;
+            let bridge = st!(s => Arc::clone(&s.bridge));
             if dpi > 0 {
                 let scale = ScaleFactor::new(dpi as f32 / 96.0);
-                st!(s => {
+                let size = st!(s => {
                     s.scale = scale;
-                    s.pending_inputs.push(InputKind::WindowScaleChanged { scale });
                     if s.last_hittest == HTCLIENT
                         && matches!(s.cursor, Cursor::Grab | Cursor::Grabbing | Cursor::RowResize)
                     {
                         let cursor = s.cursor;
                         s.cursors.apply(cursor, scale);
                     }
+                    s.size
                 });
+                bridge.update_geometry(size, scale);
             }
             let zoomed = unsafe {
                 let r = *(lp.0 as *const RECT);
@@ -957,6 +1571,7 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
                 );
                 IsZoomed(hwnd).as_bool()
             };
+            bridge.maximized.store(zoomed, Ordering::Release);
             if !zoomed {
                 let nc_delta = measure_nc_size_delta(hwnd);
                 st!(s => s.nc_size_delta = nc_delta);
@@ -964,35 +1579,41 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
         }
         WM_SIZE => {
             let (w_px, h_px) = ((lp.0 & 0xFFFF) as u32, ((lp.0 >> 16) & 0xFFFF) as u32);
-            if wp.0 as u32 == SIZE_MINIMIZED || w_px == 0 || h_px == 0 {
+            let kind = wp.0 as u32;
+            let bridge = st!(s => Arc::clone(&s.bridge));
+            if kind == SIZE_MINIMIZED || w_px == 0 || h_px == 0 {
+                bridge.minimized.store(true, Ordering::Release);
+                bridge.signal_wake();
                 return LRESULT(0);
             }
-            let live = st!(s => {
+            let zoomed = kind == SIZE_MAXIMIZED || unsafe { IsZoomed(hwnd).as_bool() };
+            bridge.maximized.store(zoomed, Ordering::Release);
+            let was_minimized = bridge.minimized.swap(false, Ordering::AcqRel);
+            let (size, scale) = st!(s => {
                 let dpr = s.scale.value().max(1.0);
                 s.size = LogicalSize::new(px(w_px as f32 / dpr), px(h_px as f32 / dpr));
-                s.pending_inputs.push(InputKind::WindowResized { size: s.size, scale: s.scale });
-                (!s.in_live_resize).then_some(s.live_resize_cb).flatten().map(|cb| {
-                    s.in_live_resize = true;
-                    (cb, s.size, s.scale)
-                })
+                (s.size, s.scale)
             });
-            if let Some((cb, size, scale)) = live {
-                let _g = StateResetGuard(ptr, false);
-                let next_chrome = unsafe { (*cb)(size, scale) };
-                st!(s => s.chrome = next_chrome);
+            bridge.update_geometry(size, scale);
+            if was_minimized {
+                bridge.signal_wake();
             }
         }
         WM_SETFOCUS | WM_KILLFOCUS => {
             let focused = msg == WM_SETFOCUS;
-            st!(s => {
+            let a11y_events = st!(s => {
                 s.window_focused = focused;
                 if !focused {
                     s.nc_max_pressed = false;
                     s.nc_max_hovered = false;
                 }
-                s.pending_inputs.push(InputKind::WindowFocusChanged { focused });
-                s.a11y.iter_mut().for_each(|a| a.update_window_focus(focused));
+                s.bridge.push_input(InputKind::WindowFocusChanged { focused });
+                s.a11y.as_mut().and_then(|a| a.update_window_focus_events(focused))
             });
+            if !focused {
+                cancel_ime(hwnd);
+            }
+            let _ = a11y_events.map(accesskit_windows::QueuedEvents::raise);
         }
         WM_SETTINGCHANGE => {
             let dark = is_system_dark_mode();
@@ -1002,7 +1623,11 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
                 s.wheel_scroll_chars = wheel_chars;
                 if dark != s.last_dark_mode {
                     s.last_dark_mode = dark;
-                    s.pending_inputs.push(InputKind::AppearanceChanged(if dark { Appearance::Dark } else { Appearance::Light }));
+                    s.bridge.push_input(InputKind::AppearanceChanged(if dark {
+                        Appearance::Dark
+                    } else {
+                        Appearance::Light
+                    }));
                 }
             });
             return def();
@@ -1015,9 +1640,9 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
                 let entered = !std::mem::replace(&mut s.mouse_inside, true);
                 s.nc_max_hovered = false;
                 if !was_any {
-                    s.pending_inputs.push(InputKind::PointerEnter { position, modifiers });
+                    s.bridge.push_input(InputKind::PointerEnter { position, modifiers });
                 }
-                s.pending_inputs.push(InputKind::PointerMove { position, modifiers });
+                s.bridge.push_input(InputKind::PointerMove { position, modifiers });
                 entered
             });
             if entered {
@@ -1036,7 +1661,7 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
             st!(s => {
                 s.mouse_inside = false;
                 if !s.nc_max_hovered {
-                    s.pending_inputs.push(InputKind::PointerLeave);
+                    s.bridge.push_input(InputKind::PointerLeave);
                 }
             });
         }
@@ -1051,11 +1676,11 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
                 let position = lparam_pt(lp, s.scale);
                 if down {
                     s.pressed_buttons |= mask;
-                    s.pending_inputs.push(InputKind::PointerDown { position, button, modifiers });
+                    s.bridge.push_input(InputKind::PointerDown { position, button, modifiers });
                     !std::mem::replace(&mut s.mouse_captured, true)
                 } else {
                     s.pressed_buttons &= !mask;
-                    s.pending_inputs.push(InputKind::PointerUp { position, button, modifiers });
+                    s.bridge.push_input(InputKind::PointerUp { position, button, modifiers });
                     let rel = s.mouse_captured && s.pressed_buttons == 0;
                     if rel { s.mouse_captured = false; }
                     rel
@@ -1086,7 +1711,7 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
             let modifiers = current_modifiers();
             st!(s => {
                 let dpr = s.scale.value().max(1.0);
-                s.pending_inputs.push(InputKind::Scroll {
+                s.bridge.push_input(InputKind::Scroll {
                     position: LogicalPoint::new(px(pt.x as f32 / dpr), px(pt.y as f32 / dpr)),
                     delta,
                     phase: ScrollPhase::Update,
@@ -1113,7 +1738,7 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
                 let ch = decode_utf16_unit(&mut s.high_surrogate, unit);
                 if let Some(c) = ch && !c.is_control() && !modifiers.primary_command() && !modifiers.contains(Modifiers::ALT) {
                     let mut buf = [0u8; 4];
-                    s.pending_inputs.push(InputKind::Key {
+                    s.bridge.push_input(InputKind::Key {
                         code: KeyCode::Unknown(0),
                         state: KeyState::Down,
                         repeat: false,
@@ -1127,12 +1752,34 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
         WM_IME_COMPOSITION => {
             let mut evs = Vec::new();
             handle_ime_composition(hwnd, lp, &mut evs);
-            st!(s => s.pending_inputs.extend(evs.into_iter().map(InputKind::Ime)));
+            st!(s => s.bridge.extend_inputs(evs.into_iter().map(InputKind::Ime).collect()));
         }
         WM_IME_ENDCOMPOSITION => push(InputKind::Ime(ImeEvent::Cancel)),
         WM_CLOSE => {
-            st!(s => { s.close_requested = true; s.pending_inputs.push(InputKind::CloseRequested); });
+            let bridge = st!(s => Arc::clone(&s.bridge));
+            bridge.close_requested.store(true, Ordering::Release);
+            bridge.push_input(InputKind::CloseRequested);
+            bridge.signal_close();
         }
+        WM_UI_CMD => {
+            let bridge = st!(s => Arc::clone(&s.bridge));
+            loop {
+                bridge.cmd_posted.store(false, Ordering::SeqCst);
+                let cmds = std::mem::take(&mut *bridge.pending_commands.lock());
+                if cmds.is_empty() {
+                    break;
+                }
+                for cmd in cmds {
+                    execute_hwnd_command(hwnd, ptr, cmd);
+                }
+            }
+        }
+        WM_UI_SHUTDOWN => unsafe {
+            if GetCapture() == hwnd {
+                let _ = ReleaseCapture();
+            }
+            let _ = DestroyWindow(hwnd);
+        },
         _ => return def(),
     }
     LRESULT(0)

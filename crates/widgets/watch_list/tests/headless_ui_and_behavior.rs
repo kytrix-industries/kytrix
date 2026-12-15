@@ -631,11 +631,7 @@ fn assert_no_legacy_filter_controls(harness: &WidgetTestHarness) {
     }
 }
 
-fn assert_toolbar_layout_aligned(
-    harness: &WidgetTestHarness,
-    pane_id: &PaneId,
-    locale: Locale,
-) {
+fn assert_toolbar_layout_aligned(harness: &WidgetTestHarness, pane_id: &PaneId, locale: Locale) {
     let (bar_node, seg_node, add_node, bar_r, seg_r, add_r) = {
         let wl = harness
             .manager
@@ -1484,7 +1480,7 @@ fn hover_and_high_freq_ticks_never_block_click_publish_follow() {
         registry,
         document,
         LogicalSize::new(px(1280.0), px(800.0)),
-        HeadlessBackend::WgpuAuto,
+        HeadlessBackend::Auto,
         move |_rt, services, _host| {
             let rig = Arc::new(FakeMarketRig::new());
             rig.set_fetch_ok(
@@ -1703,7 +1699,7 @@ fn publish_only_follow_contract_no_selection_and_no_keyboard_shortcuts() {
         registry,
         document,
         LogicalSize::new(px(1280.0), px(800.0)),
-        HeadlessBackend::WgpuAuto,
+        HeadlessBackend::Auto,
         move |_rt, services, _host| {
             let rig = Arc::new(FakeMarketRig::new());
             rig.set_fetch_ok(
@@ -2818,7 +2814,7 @@ fn workspace_switch_warm_cache_locale_timezone_reduce_motion_and_a11y_gates() {
         registry,
         document,
         LogicalSize::new(px(1280.0), px(800.0)),
-        HeadlessBackend::WgpuAuto,
+        HeadlessBackend::Auto,
         move |_rt, services, _host| {
             let rig = Arc::new(FakeMarketRig::new());
             rig.set_fetch_ok(
@@ -2993,10 +2989,7 @@ fn workspace_switch_warm_cache_locale_timezone_reduce_motion_and_a11y_gates() {
     harness.hover(4.0, 4.0);
     harness.pump_until_idle(30);
     let after_leave = harness.readback();
-    assert_eq!(
-        region_diff_ratio(&before, &after_leave, table_rect, 0),
-        0.0
-    );
+    assert_eq!(region_diff_ratio(&before, &after_leave, table_rect, 0), 0.0);
 
     assert_has_a11y_role(harness.window(), accesskit::Role::Button, "Add instrument");
     assert!(find_node_by_a11y(harness.window(), accesskit::Role::Row, "row 0").is_some());
@@ -3368,7 +3361,7 @@ fn pane_resize_and_origin_shift_realigns_all_row_overlays_immediately() {
         registry,
         doc,
         LogicalSize::new(px(1280.0), px(640.0)),
-        HeadlessBackend::WgpuAuto,
+        HeadlessBackend::Auto,
         move |_, services, _| {
             services.insert::<dyn CatalogReader>(Arc::clone(&rig_setup) as Arc<dyn CatalogReader>);
             services
@@ -5302,10 +5295,7 @@ fn row_click_publishes_follow_without_selection_state_or_redraw() {
     standalone.hover(4.0, 4.0);
     standalone.pump_until_idle(30);
     let after_img = standalone.readback();
-    assert_eq!(
-        region_diff_ratio(&idle_img, &after_img, table_rect, 0),
-        0.0
-    );
+    assert_eq!(region_diff_ratio(&idle_img, &after_img, table_rect, 0), 0.0);
 
     let mut registry = WidgetRegistry::new();
     registry
@@ -5360,7 +5350,7 @@ fn row_click_publishes_follow_without_selection_state_or_redraw() {
         registry,
         document,
         LogicalSize::new(px(1200.0), px(640.0)),
-        HeadlessBackend::WgpuAuto,
+        HeadlessBackend::Auto,
         move |_, services, _| {
             register_rig(services, &rig_setup2);
             services.insert(spy_setup);
@@ -5877,15 +5867,16 @@ fn header_tabs_location_close_button_reorder_split_merge_and_capacity_guards() {
     }
     rig.load_binance(infos);
 
-    let is_descendant = |w: &ui::app::Window, mut node: ui::tree::NodeId, ancestor: ui::tree::NodeId| {
-        while let Some(p) = w.parent(node) {
-            if p == ancestor {
-                return true;
+    let is_descendant =
+        |w: &ui::app::Window, mut node: ui::tree::NodeId, ancestor: ui::tree::NodeId| {
+            while let Some(p) = w.parent(node) {
+                if p == ancestor {
+                    return true;
+                }
+                node = p;
             }
-            node = p;
-        }
-        false
-    };
+            false
+        };
 
     let single_cfg = WatchListConfig {
         lists: vec![WatchListGroupConfig {
@@ -5992,7 +5983,10 @@ fn header_tabs_location_close_button_reorder_split_merge_and_capacity_guards() {
         )
     };
     let drag_start = LogicalPoint::new(px(r0.origin.x.value() + 10.0), r0.center().y);
-    let drag_end = LogicalPoint::new(px(r1.origin.x.value() + r1.size.width.value() - 2.0), r0.center().y);
+    let drag_end = LogicalPoint::new(
+        px(r1.origin.x.value() + r1.size.width.value() - 2.0),
+        r0.center().y,
+    );
     harness.headless.inject_input(
         harness.win,
         InputKind::PointerDown {
@@ -6055,7 +6049,10 @@ fn header_tabs_location_close_button_reorder_split_merge_and_capacity_guards() {
         let cfg_b = wl_b.config();
         assert_eq!(cfg_b.lists.len(), 1);
         assert_eq!(cfg_b.lists[0].name, "Solo");
-        assert_eq!(cfg_b.lists[0].entries, vec![keys[0].clone(), keys[1].clone()]);
+        assert_eq!(
+            cfg_b.lists[0].entries,
+            vec![keys[0].clone(), keys[1].clone()]
+        );
         assert_eq!(cfg_b.lists[0].pinned, vec![keys[0].clone()]);
         assert_eq!(
             cfg_b.lists[0].sort,

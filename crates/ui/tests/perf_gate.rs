@@ -89,12 +89,30 @@ fn format_json(backend: &str, invariants: &[Invariant], metrics: &[Metric]) -> S
     out
 }
 
+fn spin_warmup_cpu() {
+    if cfg!(debug_assertions) {
+        return;
+    }
+    let start = Instant::now();
+    let mut acc = 0x9E37_79B9_7F4A_7C15u64;
+    while start.elapsed() < Duration::from_millis(40) {
+        for _ in 0..1024 {
+            acc = black_box(
+                acc.wrapping_mul(6_364_136_223_846_793_005)
+                    .wrapping_add(1_442_695_040_888_963_407),
+            );
+        }
+    }
+    black_box(acc);
+}
+
 #[test]
 fn perf_gate_suite() {
+    spin_warmup_cpu();
     let mut invariants = Vec::new();
     let mut metrics = Vec::new();
 
-    let mut headless = HeadlessApp::new(HeadlessBackend::WgpuAuto);
+    let mut headless = HeadlessApp::new(HeadlessBackend::Auto);
     let win = headless
         .create_window(
             "perf-gate-dashboard",
@@ -271,15 +289,17 @@ fn perf_gate_suite() {
     let mut last_inc_nodes = 0u64;
     let mut a11y_seq = 0u64;
     let a11y_inc_us = measure_median_us(3, 25, || {
-        a11y_seq += 1;
-        headless
-            .window_mut(win)
-            .expect("w")
-            .set_a11y_value(a11y_target, Some(SmolStr::from(format!("v{a11y_seq}"))));
-        let upd = headless.take_a11y_update(win).expect("inc a11y");
-        last_inc_nodes = upd.nodes.len() as u64;
-        black_box(last_inc_nodes);
-    });
+        for _ in 0..20 {
+            a11y_seq += 1;
+            headless
+                .window_mut(win)
+                .expect("w")
+                .set_a11y_value(a11y_target, Some(SmolStr::from(format!("v{a11y_seq}"))));
+            let upd = headless.take_a11y_update(win).expect("inc a11y");
+            last_inc_nodes = upd.nodes.len() as u64;
+            black_box(last_inc_nodes);
+        }
+    }) / 20.0;
     invariants.push(Invariant {
         name: "a11y_incremental_dirty_nodes",
         actual: last_inc_nodes,
@@ -479,6 +499,133 @@ fn perf_gate_suite() {
         median_us: grid_us,
         max_us_redline: 50_000.0,
     });
+
+    {
+        let win1080 = headless
+            .create_window(
+                "perf-terminal-1080p",
+                LogicalSize::new(px(1920.0), px(1080.0)),
+                ScaleFactor::ONE,
+            )
+            .expect("1080p terminal window");
+        let quote_node = {
+            let w = headless.window_mut(win1080).expect("w");
+            let mut ctx = UiContext::new(w, Theme::dark());
+            let root = CanvasRoot::mount(&mut ctx, LayoutStyle::default().column());
+            let header = ctx.mount_box(
+                root,
+                LayoutStyle::default()
+                    .row()
+                    .width(px(1920.0))
+                    .height(px(48.0)),
+                VisualStyle::default()
+                    .with_background(Color::hex(0x18181C))
+                    .with_backdrop_blur(px(10.0)),
+            );
+            let quote = ctx.mount_text(
+                header,
+                "BTC-USDT 98,432.50",
+                TextRole::Label,
+                ctx.theme.palette.text_primary,
+                LayoutStyle::default().width(px(220.0)).height(px(24.0)),
+            );
+            for r in 0..40 {
+                let row = ctx.mount_box(
+                    root,
+                    LayoutStyle::default()
+                        .row()
+                        .width(px(1920.0))
+                        .height(px(22.0))
+                        .clip(Clip::Bounds),
+                    VisualStyle::default().with_background(Color::hex(0x141923)),
+                );
+                for c in 0..8 {
+                    let _ = ctx.mount_box(
+                        row,
+                        LayoutStyle::default().width(px(220.0)).height(px(18.0)),
+                        VisualStyle::default().with_background(if (r + c) % 2 == 0 {
+                            Color::hex(0x1C2331)
+                        } else {
+                            Color::hex(0x18202D)
+                        }),
+                    );
+                }
+            }
+            quote
+        };
+        let _ = headless.step_window(win1080, 16.0).expect("1080p init");
+        let full_1080_us = measure_median_us(2, 15, || {
+            headless.window_mut(win1080).expect("w").mark_scene_dirty();
+            let o = headless.step_window(win1080, 16.0).expect("1080p full");
+            black_box(o.render_stats.draw_calls);
+        });
+        let tel_before_tick = headless.gpu_telemetry(win1080).unwrap_or_default();
+        let mut tick_seq = 0u64;
+        let partial_1080_us = measure_median_us(3, 25, || {
+            tick_seq += 1;
+            let _ = headless
+                .window_mut(win1080)
+                .expect("w")
+                .set_text_paint_only(
+                    quote_node,
+                    format!("BTC-USDT {:.2}", 98_400.0 + (tick_seq % 99) as f64),
+                );
+            let o = headless.step_window(win1080, 16.0).expect("1080p tick");
+            black_box(o.render_stats.draw_calls);
+        });
+        let tel_after_tick = headless.gpu_telemetry(win1080).unwrap_or_default();
+        metrics.push(Metric {
+            name: "terminal_1080p_full_repaint_us",
+            median_us: full_1080_us,
+            max_us_redline: 50_000.0,
+        });
+        metrics.push(Metric {
+            name: "terminal_1080p_partial_quote_tick_us",
+            median_us: partial_1080_us,
+            max_us_redline: 35_000.0,
+        });
+        #[cfg(target_os = "windows")]
+        {
+            let allocs_delta = tel_after_tick
+                .gpu_alloc_count
+                .saturating_sub(tel_before_tick.gpu_alloc_count);
+            let partial_delta = tel_after_tick
+                .partial_scissor_frames
+                .saturating_sub(tel_before_tick.partial_scissor_frames);
+            let vram_mib = tel_after_tick.committed_gpu_bytes / (1024 * 1024);
+            invariants.push(Invariant {
+                name: "d3d12_command_allocator_count",
+                actual: tel_after_tick.command_allocators as u64,
+                limit: 2,
+                passed: tel_after_tick.command_allocators == 2,
+            });
+            invariants.push(Invariant {
+                name: "d3d12_max_in_flight_frames",
+                actual: tel_after_tick.max_in_flight as u64,
+                limit: 2,
+                passed: tel_after_tick.max_in_flight <= 2,
+            });
+            invariants.push(Invariant {
+                name: "d3d12_partial_scissor_active",
+                actual: partial_delta,
+                limit: 1,
+                passed: partial_delta >= 1,
+            });
+            invariants.push(Invariant {
+                name: "d3d12_steady_quote_tick_gpu_allocs",
+                actual: allocs_delta,
+                limit: 0,
+                passed: allocs_delta == 0,
+            });
+            invariants.push(Invariant {
+                name: "d3d12_committed_vram_mib",
+                actual: vram_mib,
+                limit: 96,
+                passed: vram_mib <= 96,
+            });
+        }
+        headless.trim_idle_resources(win1080);
+    }
 
     println!(
         "\nPERF_GATE_JSON:{}",

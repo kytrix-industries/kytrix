@@ -1556,7 +1556,7 @@ fn theme_locale_timezone_resize_standard_gates_and_warm_cache_restore() {
         registry,
         doc,
         LogicalSize::new(px(1280.0), px(800.0)),
-        HeadlessBackend::WgpuAuto,
+        HeadlessBackend::Auto,
         move |_rt, services, host| {
             services.insert::<dyn KytrixDataSource>(source_for_host);
             services.insert::<dyn MediaStore>(media_for_host);

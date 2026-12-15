@@ -36,6 +36,7 @@ tempfile = { workspace = true }
 [dependencies]
 accesskit = { workspace = true }
 ahash = { workspace = true }
+arc-swap = { workspace = true }
 bitflags = { workspace = true }
 bytemuck = { workspace = true }
 bytes = { workspace = true }
@@ -44,7 +45,6 @@ image = { workspace = true }
 moxcms = { workspace = true }
 parking_lot = { workspace = true }
 parley = { workspace = true }
-pollster = { workspace = true }
 pulldown-cmark = { workspace = true }
 raw-window-handle = { workspace = true }
 resvg = { workspace = true }
@@ -56,15 +56,26 @@ taffy = { workspace = true }
 thiserror = { workspace = true }
 unicode-segmentation = { workspace = true }
 usvg = { workspace = true }
+
+[target.'cfg(not(target_os = "windows"))'.dependencies]
+pollster = { workspace = true }
 wgpu = { workspace = true }
+
+[target.'cfg(windows)'.dev-dependencies]
+windows = { workspace = true, features = ["Win32_System_ProcessStatus"] }
 
 [target.'cfg(windows)'.dependencies]
 accesskit_windows = { workspace = true }
 windows = { workspace = true, features = [
     "Win32_Foundation",
+    "Win32_Graphics_Direct3D",
+    "Win32_Graphics_Direct3D12",
     "Win32_Graphics_DirectComposition",
     "Win32_Graphics_Dwm",
+    "Win32_Graphics_Dxgi",
+    "Win32_Graphics_Dxgi_Common",
     "Win32_Graphics_Gdi",
+    "Win32_Security",
     "Win32_System_DataExchange",
     "Win32_System_LibraryLoader",
     "Win32_System_Memory",

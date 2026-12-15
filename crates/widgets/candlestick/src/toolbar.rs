@@ -380,11 +380,8 @@ pub fn build_item_tooltip(
             let qvol = ticker.quote_volume?;
             let formatted = format_full_decimal_grouped(qvol, FULL_VOLUME_MAX_DECIMALS);
             Some(
-                TooltipContent::plain(format_smolstr!(
-                    "{}{formatted}",
-                    labels.quote_volume_prefix
-                ))
-                .with_tabular_nums(true),
+                TooltipContent::plain(format_smolstr!("{}{formatted}", labels.quote_volume_prefix))
+                    .with_tabular_nums(true),
             )
         }
     }
@@ -589,7 +586,13 @@ impl TopToolbarDom {
                     return None;
                 }
                 guard.tooltip_builds = guard.tooltip_builds.wrapping_add(1);
-                build_item_tooltip(slot, &guard.state, &guard.meta, &guard.labels, guard.palette)
+                build_item_tooltip(
+                    slot,
+                    &guard.state,
+                    &guard.meta,
+                    &guard.labels,
+                    guard.palette,
+                )
             });
         }
 
@@ -776,7 +779,12 @@ impl TopToolbarDom {
             window.set_text(self.price_text, format_price_decimal(last, tick_decimals));
         }
         let price_col = direction_color(price_dir, palette.text_primary, palette);
-        set_cached_text_color(window, self.price_text, &mut self.cache.price_color, price_col);
+        set_cached_text_color(
+            window,
+            self.price_text,
+            &mut self.cache.price_color,
+            price_col,
+        );
 
         let change_key = (last, open, tick_decimals);
         let change_dir = match last.cmp(&open) {
@@ -796,7 +804,12 @@ impl TopToolbarDom {
         } else {
             change_col
         };
-        set_cached_text_color(window, self.change_text, &mut self.cache.change_color, change_col);
+        set_cached_text_color(
+            window,
+            self.change_text,
+            &mut self.cache.change_color,
+            change_col,
+        );
         set_cached_text_color(window, self.pct_text, &mut self.cache.pct_color, pct_col);
 
         match high {
@@ -1038,7 +1051,12 @@ fn apply_text_style_preserve_text(window: &mut Window, node: NodeId, style: Text
 }
 
 #[inline]
-fn set_cached_text_color(window: &mut Window, node: NodeId, cached: &mut Option<Color>, color: Color) {
+fn set_cached_text_color(
+    window: &mut Window,
+    node: NodeId,
+    cached: &mut Option<Color>,
+    color: Color,
+) {
     if *cached != Some(color) {
         *cached = Some(color);
         window.set_text_color(node, color);

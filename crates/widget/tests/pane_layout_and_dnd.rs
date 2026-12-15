@@ -265,7 +265,8 @@ impl<const ALLOW_DUP: bool> Widget for MockCandleWidget<ALLOW_DUP> {
         if self.reject_merge {
             return false;
         }
-        self.tabs.accept_merge(payload, drop_pos, &mut self.body, ctx)
+        self.tabs
+            .accept_merge(payload, drop_pos, &mut self.body, ctx)
     }
 
     fn config(&self) -> Self::Config {
@@ -287,7 +288,7 @@ fn split_dock_swap_maximize_preserve_live_widgets_without_remount() {
         .enable_all()
         .build()
         .expect("rt");
-    let mut headless = HeadlessApp::new(HeadlessBackend::WgpuAuto);
+    let mut headless = HeadlessApp::new(HeadlessBackend::Auto);
     let win = headless
         .create_window(
             "Pane Layout Test",
@@ -413,7 +414,7 @@ fn ratio_is_immutable_under_shrink_and_sash_drag_cancel_restores_exact_ratio() {
         .enable_all()
         .build()
         .expect("rt");
-    let mut headless = HeadlessApp::new(HeadlessBackend::WgpuAuto);
+    let mut headless = HeadlessApp::new(HeadlessBackend::Auto);
     let win = headless
         .create_window(
             "Ratio Test",
@@ -547,7 +548,7 @@ fn tab_drag_out_to_split_moves_tab_config_and_warm_snapshot() {
         .enable_all()
         .build()
         .expect("rt");
-    let mut headless = HeadlessApp::new(HeadlessBackend::WgpuAuto);
+    let mut headless = HeadlessApp::new(HeadlessBackend::Auto);
     let win = headless
         .create_window(
             "Tabs Drag Test",
@@ -693,7 +694,7 @@ fn cross_pane_merge_supports_exact_insert_center_append_single_tab_to_empty_and_
         .enable_all()
         .build()
         .expect("rt");
-    let mut headless = HeadlessApp::new(HeadlessBackend::WgpuAuto);
+    let mut headless = HeadlessApp::new(HeadlessBackend::Auto);
     let win = headless
         .create_window(
             "Merge Test",
@@ -899,7 +900,10 @@ fn cross_pane_merge_supports_exact_insert_center_append_single_tab_to_empty_and_
         ));
     }
     assert_eq!(manager.stage().pane_count(), 2);
-    assert_eq!(manager.stage().tree().ratio(root_split), Some(initial_ratio));
+    assert_eq!(
+        manager.stage().tree().ratio(root_split),
+        Some(initial_ratio)
+    );
     assert!(
         manager
             .stage()
@@ -1030,7 +1034,7 @@ fn sash_visual_states_and_drag_cursor_stay_locked_for_both_orientations() {
         .enable_all()
         .build()
         .expect("rt");
-    let mut headless = HeadlessApp::new(HeadlessBackend::WgpuAuto);
+    let mut headless = HeadlessApp::new(HeadlessBackend::Auto);
     let win = headless
         .create_window(
             "Sash Visual & Cursor Test",

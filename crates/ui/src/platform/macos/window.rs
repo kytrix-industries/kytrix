@@ -33,7 +33,7 @@ use crate::{
         scroll::normalize_macos_wheel,
         types::{ChromeLayout, Clipboard, PlatformHost},
     },
-    render::wgpu_backend::{WgpuBackendMode, WgpuRenderer},
+    render::{capacity::BackendMode, wgpu_backend::WgpuRenderer},
     runtime::{
         desktop::DesktopApp,
         types::{Dispatcher, WindowConfig, WindowDelegate},
@@ -343,6 +343,10 @@ impl MacOsWindow {
         self.window.isZoomed()
     }
 
+    pub fn is_minimized(&self) -> bool {
+        self.window.isMiniaturized()
+    }
+
     pub fn close(&mut self) {
         self.close_requested = true;
         self.window.close();
@@ -459,10 +463,7 @@ impl MacOsWindow {
         }
     }
 
-    pub fn poll_geometry_changes(
-        &mut self,
-        on_resize: &mut dyn FnMut(LogicalSize, ScaleFactor) -> ChromeLayout,
-    ) {
+    pub fn poll_geometry_changes(&mut self) {
         let size = self.size();
         let scale = self.scale_factor();
         if size != self.last_size || scale != self.last_scale {
@@ -470,7 +471,6 @@ impl MacOsWindow {
             self.last_scale = scale;
             self.pending_inputs
                 .push(InputKind::WindowResized { size, scale });
-            self.chrome = on_resize(size, scale);
         }
         let focused = self.window.isKeyWindow();
         if focused != self.last_focused {
@@ -530,6 +530,9 @@ impl PlatformHost for MacOsHost {
     fn is_maximized(&self) -> bool {
         self.window.is_maximized()
     }
+    fn is_minimized(&self) -> bool {
+        self.window.is_minimized()
+    }
     fn close_requested(&self) -> bool {
         self.window.close_requested()
     }
@@ -572,14 +575,11 @@ impl PlatformHost for MacOsHost {
     fn drain_a11y_actions(&mut self) -> Vec<ActionRequest> {
         self.window.drain_a11y_actions()
     }
-    fn pump_with_live_resize(
-        &mut self,
-        on_resize: &mut dyn FnMut(LogicalSize, ScaleFactor) -> ChromeLayout,
-    ) -> bool {
+    fn pump(&mut self) -> bool {
         let alive = self
             .event_loop
             .pump_events(&mut |ev| self.window.handle_ns_event(ev));
-        self.window.poll_geometry_changes(on_resize);
+        self.window.poll_geometry_changes();
         alive
     }
     fn minimize(&mut self) {
@@ -608,7 +608,7 @@ pub(crate) fn run_desktop<D: WindowDelegate>(
                 host.window().raw_window_handle(),
                 host.size(),
                 host.scale_factor(),
-                WgpuBackendMode::Auto,
+                BackendMode::Auto,
                 true,
             )
             .map_err(EngineError::from)

@@ -56,7 +56,7 @@ fn any_f64() -> impl Strategy<Value = f64> {
 
 #[test]
 fn markdown_adversarial_nesting_and_nested_lists_preserve_text() {
-    let mut app = HeadlessApp::new(HeadlessBackend::WgpuAuto);
+    let mut app = HeadlessApp::new(HeadlessBackend::Auto);
     let win = app
         .create_window(
             "md-prop",
@@ -89,7 +89,7 @@ fn markdown_adversarial_nesting_and_nested_lists_preserve_text() {
 
 #[test]
 fn selection_controls_usize_max_dialog_trap_and_toggle_dpr_invariants() {
-    let mut app = HeadlessApp::new(HeadlessBackend::WgpuAuto);
+    let mut app = HeadlessApp::new(HeadlessBackend::Auto);
     let win = app
         .create_window(
             "ctrl-prop",
@@ -209,7 +209,7 @@ fn theme_contrast_floors_and_monochrome_icon_white_matte_proof() {
         }
     }
 
-    let mut app = HeadlessApp::new(HeadlessBackend::WgpuAuto);
+    let mut app = HeadlessApp::new(HeadlessBackend::Auto);
     let win = app
         .create_window(
             "gauge",

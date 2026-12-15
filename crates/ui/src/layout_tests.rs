@@ -2311,9 +2311,10 @@ fn centered_icon_margins_zero_error_and_invariant_under_subpixel_offsets() {
 #[test]
 fn window_reorder_child_updates_geometry_a11y_and_preserves_node_count() {
     use accesskit::NodeId as A11yNodeId;
+
     use crate::headless::{HeadlessApp, HeadlessBackend};
 
-    let mut headless = HeadlessApp::new(HeadlessBackend::WgpuAuto);
+    let mut headless = HeadlessApp::new(HeadlessBackend::Auto);
     let wid = headless
         .create_window(
             "reorder",
@@ -2415,4 +2416,21 @@ fn window_reorder_child_updates_geometry_a11y_and_preserves_node_count() {
     let cx2 = win.node_geometry(c).unwrap().world_rect.origin.x.0;
     assert_eq!((ax2, bx2, cx2), (ax0, bx0, cx0));
     assert_eq!(win.live_node_count(), baseline_nodes);
+
+    let win = headless.window_mut(wid).unwrap();
+    let root = win.root();
+    let solo_parent = win
+        .create_box(root, LayoutStyle::default(), VisualStyle::default())
+        .unwrap();
+    let solo_child = win
+        .create_box(solo_parent, LayoutStyle::default(), VisualStyle::default())
+        .unwrap();
+    let dead = win
+        .create_box(root, LayoutStyle::default(), VisualStyle::default())
+        .unwrap();
+    win.remove_node(dead);
+    assert!(win.reorder_child(dead, solo_child, 0).is_err());
+    assert!(win.reorder_child(solo_parent, dead, 0).is_err());
+    assert!(win.reorder_child(root, solo_child, 0).is_err());
+    assert!(!win.reorder_child(solo_parent, solo_child, 0).unwrap());
 }

@@ -83,14 +83,10 @@ pub fn snap_centered_icon_px(container_px: u32, desired_px: f32) -> u32 {
     if ((cap ^ raw) & 1) == 0 {
         return raw;
     }
-    if d >= raw as f32 && raw < cap {
-        raw + 1
-    } else if raw > 1 {
-        raw - 1
-    } else if raw < cap {
+    if d >= raw as f32 || raw <= 1 {
         raw + 1
     } else {
-        raw
+        raw - 1
     }
 }
 

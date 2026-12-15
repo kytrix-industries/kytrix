@@ -1306,7 +1306,13 @@ impl WorkspaceStage {
         }) else {
             return false;
         };
-        self.handle_pane_outbox(source_pane, source_outbox, env.window, env.reactive, env.host);
+        self.handle_pane_outbox(
+            source_pane,
+            source_outbox,
+            env.window,
+            env.reactive,
+            env.host,
+        );
 
         let Some(payload) = detached.merge_payload else {
             return false;
@@ -1334,7 +1340,13 @@ impl WorkspaceStage {
             };
             widget.accept_merge(payload, drop_pos, &mut ctx)
         };
-        self.handle_pane_outbox(target_pane, target_outbox, env.window, env.reactive, env.host);
+        self.handle_pane_outbox(
+            target_pane,
+            target_outbox,
+            env.window,
+            env.reactive,
+            env.host,
+        );
 
         if merged && detached.source_now_empty {
             self.replace_pane_content_in_place(

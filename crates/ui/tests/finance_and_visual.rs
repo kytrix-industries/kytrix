@@ -27,7 +27,7 @@ fn luma_at(img: &RgbaImage, x: u32, y: u32) -> f32 {
 
 #[test]
 fn virtual_data_grid_scales_to_50k_rows_and_tick_flash_uses_motion_only() {
-    let mut headless = HeadlessApp::new(HeadlessBackend::WgpuAuto);
+    let mut headless = HeadlessApp::new(HeadlessBackend::Auto);
     let win = headless
         .create_window(
             "finance-perf",
@@ -172,8 +172,8 @@ fn render_graphite_panel_scene(backend: HeadlessBackend) -> RgbaImage {
 
 #[test]
 fn graphite_glass_panel_cpu_vs_wgpu_parity_and_flat_edges() {
-    let cpu = render_graphite_panel_scene(HeadlessBackend::WgpuAuto);
-    let gpu = render_graphite_panel_scene(HeadlessBackend::WgpuAuto);
+    let cpu = render_graphite_panel_scene(HeadlessBackend::Auto);
+    let gpu = render_graphite_panel_scene(HeadlessBackend::Auto);
 
     let diff = cpu.diff(&gpu, 10).expect("diff");
     let ratio = diff.differing_pixels as f32 / diff.total_pixels.max(1) as f32;
@@ -294,8 +294,8 @@ fn phosphor_icons_multi_size_tint_cpu_vs_wgpu_parity() {
         headless.readback(win).expect("readback")
     };
 
-    let cpu = render(HeadlessBackend::WgpuAuto);
-    let gpu = render(HeadlessBackend::WgpuAuto);
+    let cpu = render(HeadlessBackend::Auto);
+    let gpu = render(HeadlessBackend::Auto);
     let diff = cpu.diff(&gpu, 8).expect("diff");
     let ratio = diff.differing_pixels as f32 / diff.total_pixels.max(1) as f32;
     assert!(
@@ -335,7 +335,7 @@ fn phosphor_icons_multi_size_tint_cpu_vs_wgpu_parity() {
 fn switch_and_radio_symmetric_centering_across_dprs() {
     for dpr in [1.0f32, 1.25, 1.5, 2.0] {
         for checked in [false, true] {
-            let mut headless = HeadlessApp::new(HeadlessBackend::WgpuAuto);
+            let mut headless = HeadlessApp::new(HeadlessBackend::Auto);
             let win = headless
                 .create_window(
                     "symmetry-check",
@@ -425,7 +425,7 @@ fn checkbox_equal_size_centered_symbols_and_whole_row_hover_press() {
     };
 
     for dpr in [1.0f32, 1.25, 1.5, 2.0] {
-        let mut headless = HeadlessApp::new(HeadlessBackend::WgpuAuto);
+        let mut headless = HeadlessApp::new(HeadlessBackend::Auto);
         let win = headless
             .create_window(
                 "checkbox-symmetry",
@@ -558,7 +558,7 @@ fn checkbox_equal_size_centered_symbols_and_whole_row_hover_press() {
         );
     }
 
-    let mut headless = HeadlessApp::new(HeadlessBackend::WgpuAuto);
+    let mut headless = HeadlessApp::new(HeadlessBackend::Auto);
     let win = headless
         .create_window(
             "label-hover-press",
@@ -682,7 +682,7 @@ fn checkbox_equal_size_centered_symbols_and_whole_row_hover_press() {
 
 #[test]
 fn depth_row_columns_keep_identical_right_alignment_across_digit_widths() {
-    let mut headless = HeadlessApp::new(HeadlessBackend::WgpuAuto);
+    let mut headless = HeadlessApp::new(HeadlessBackend::Auto);
     let win = headless
         .create_window(
             "depth-row-align",

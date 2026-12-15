@@ -2,11 +2,16 @@ use std::mem::size_of;
 
 use ahash::AHashMap;
 use bytemuck::Pod;
+use smallvec::SmallVec;
 use wgpu::*;
 
 use crate::{
     animation::{GpuMotionSlot, MotionTable},
     chart::{GpuChartGlow, GpuChartVertex},
+    render::capacity::{
+        AUX_TARGET_QUANTUM, quantize_aux_capacity, rects_overlap_padded, should_trim_capacity,
+        uv_subregion_params,
+    },
     resources::ResourceId,
     scene::{
         BackdropBlurItem, BatchPlan, DisplayList, EffectQuad, GpuAmbientBackdrop, GpuClipEntry,
@@ -14,6 +19,15 @@ use crate::{
     },
     text::atlas::{AtlasKind, GlyphAtlas},
 };
+
+const LAYER_UBO_BYTES: u64 = 80;
+const INITIAL_LAYER_UBO_SLOTS: u64 = 64;
+
+fn set_pass_subviewport(pass: &mut RenderPass<'_>, vp: (u32, u32)) {
+    let (w, h) = (vp.0.max(1), vp.1.max(1));
+    pass.set_viewport(0.0, 0.0, w as f32, h as f32, 0.0, 1.0);
+    pass.set_scissor_rect(0, 0, w, h);
+}
 
 pub(crate) fn tex_copy_info(texture: &Texture, x: u32, y: u32) -> TexelCopyTextureInfo<'_> {
     TexelCopyTextureInfo {
@@ -92,6 +106,27 @@ fn mk_bg<'a>(
 }
 fn buf_bg(dev: &Device, layout: &BindGroupLayout, bufs: &[&Buffer]) -> BindGroup {
     mk_bg(dev, layout, bufs.iter().map(|b| b.as_entire_binding()))
+}
+fn layer_bg(
+    dev: &Device,
+    layout: &BindGroupLayout,
+    ubo: &Buffer,
+    src: &TextureView,
+    sampler: &Sampler,
+) -> BindGroup {
+    mk_bg(
+        dev,
+        layout,
+        [
+            BindingResource::Buffer(BufferBinding {
+                buffer: ubo,
+                offset: 0,
+                size: BufferSize::new(LAYER_UBO_BYTES),
+            }),
+            BindingResource::TextureView(src),
+            BindingResource::Sampler(sampler),
+        ],
+    )
 }
 fn rgba_tex_bg(
     dev: &Device,
@@ -196,7 +231,13 @@ const_idx!(
     B_CMETA = 6,
     B_CGLOW = 7
 );
-const_idx!(BG_FRAME = 0, BG_QUAD = 1, BG_TEX = 2, BG_CHART = 3, BG_CGLOW = 4);
+const_idx!(
+    BG_FRAME = 0,
+    BG_QUAD = 1,
+    BG_TEX = 2,
+    BG_CHART = 3,
+    BG_CGLOW = 4
+);
 const_idx!(
     P_QUAD = 0,
     P_TEX = 1,
@@ -207,6 +248,20 @@ const_idx!(
     P_BD_COMP = 6,
     P_AMBIENT = 7
 );
+
+struct BackdropTargets {
+    cap: (u32, u32),
+    snap_tex: Texture,
+    views: [TextureView; 3],
+    bgs: [BindGroup; 3],
+}
+
+struct BackdropSnapshotState {
+    target_depth: usize,
+    active_vp: (u32, u32),
+    blur_px: Option<f32>,
+    composited_rects: SmallVec<[[f32; 4]; 8]>,
+}
 
 pub(crate) struct RenderPipelines {
     pub format: TextureFormat,
@@ -219,14 +274,23 @@ pub(crate) struct RenderPipelines {
     frame_uniform: Buffer,
     ambient_uniform: Buffer,
     ambient_bg: BindGroup,
+    layer_ubo: DynBuf,
+    layer_ubo_stride: u32,
+    layer_ubo_staging: Vec<u8>,
+    layer_ubo_alloc_gen: u64,
     bufs: [DynBuf; 8],
     bgs: [BindGroup; 5],
     chart_ranges: Vec<(u32, u32, i32)>,
     chart_tris: usize,
     image_keys: Vec<Option<(ResourceId, u32, u32)>>,
     uploaded_gen: u64,
-    backdrop: Option<(u32, u32, Texture, [TextureView; 3])>,
-    layers: (u32, u32, Vec<(Texture, TextureView)>),
+    backdrop: Option<BackdropTargets>,
+    layers: (u32, u32, Vec<(Texture, TextureView, BindGroup)>),
+    aux_alloc_gen: u64,
+    #[cfg(test)]
+    backdrop_copy_count: u64,
+    #[cfg(test)]
+    kawase_pass_count: u64,
     image_cache: AHashMap<(ResourceId, u32, u32), (Texture, BindGroup)>,
     chart_scratch: (Vec<GpuChartVertex>, Vec<u32>),
 }
@@ -247,6 +311,16 @@ impl RenderPipelines {
             |b| be(b, BufferBindingType::Storage { read_only: true }),
             |b| be(b, BufferBindingType::Uniform),
         );
+        let dyn_uni = BindGroupLayoutEntry {
+            binding: 0,
+            visibility: ShaderStages::VERTEX_FRAGMENT,
+            ty: BindingType::Buffer {
+                ty: BufferBindingType::Uniform,
+                has_dynamic_offset: true,
+                min_binding_size: BufferSize::new(LAYER_UBO_BYTES),
+            },
+            count: None,
+        };
         let mk_bgl = |entries: &[BindGroupLayoutEntry]| {
             dev.create_bind_group_layout(&BindGroupLayoutDescriptor {
                 label: None,
@@ -257,7 +331,7 @@ impl RenderPipelines {
         let bgls = [
             mk_bgl(&[uni(0), ro(1), ro(2)]),
             mk_bgl(&[ro(0)]),
-            mk_bgl(&[uni(0), t1, s2]),
+            mk_bgl(&[dyn_uni, t1, s2]),
             mk_bgl(&tex_samp_entries(0, 1)),
             mk_bgl(&[uni(0)]),
         ];
@@ -369,6 +443,12 @@ impl RenderPipelines {
             BufferUsages::UNIFORM | BufferUsages::COPY_DST,
         );
         let ambient_bg = buf_bg(dev, &bgls[4], &[&ambient_uniform]);
+        let layer_ubo_stride = dev.limits().min_uniform_buffer_offset_alignment.max(256);
+        let layer_ubo = DynBuf::new(
+            dev,
+            layer_ubo_stride as u64 * INITIAL_LAYER_UBO_SLOTS,
+            BufferUsages::UNIFORM,
+        );
         let su = BufferUsages::STORAGE;
         let bufs = [
             (64, size_of::<GpuClipEntry>(), su),
@@ -403,6 +483,10 @@ impl RenderPipelines {
             frame_uniform,
             ambient_uniform,
             ambient_bg,
+            layer_ubo,
+            layer_ubo_stride,
+            layer_ubo_staging: Vec::with_capacity(layer_ubo_stride as usize * 16),
+            layer_ubo_alloc_gen: 0,
             bufs,
             bgs,
             chart_ranges: Vec::new(),
@@ -411,9 +495,109 @@ impl RenderPipelines {
             uploaded_gen: 0,
             backdrop: None,
             layers: (0, 0, Vec::new()),
+            aux_alloc_gen: 0,
+            #[cfg(test)]
+            backdrop_copy_count: 0,
+            #[cfg(test)]
+            kawase_pass_count: 0,
             image_cache: AHashMap::new(),
             chart_scratch: (Vec::new(), Vec::new()),
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn aux_alloc_generation(&self) -> u64 {
+        self.aux_alloc_gen
+    }
+
+    #[cfg(test)]
+    pub(crate) fn layer_ubo_alloc_generation(&self) -> u64 {
+        self.layer_ubo_alloc_gen
+    }
+
+    #[cfg(test)]
+    pub(crate) fn backdrop_copy_count(&self) -> u64 {
+        self.backdrop_copy_count
+    }
+
+    #[cfg(test)]
+    pub(crate) fn kawase_pass_count(&self) -> u64 {
+        self.kawase_pass_count
+    }
+
+    #[cfg(test)]
+    pub(crate) fn backdrop_capacity(&self) -> Option<(u32, u32)> {
+        self.backdrop.as_ref().map(|b| b.cap)
+    }
+
+    pub(crate) fn trim_idle_targets(&mut self, active: (u32, u32)) -> bool {
+        let target = quantize_aux_capacity(active, (0, 0));
+        let mut trimmed = false;
+        if self
+            .backdrop
+            .as_ref()
+            .is_some_and(|b| should_trim_capacity(b.cap, target, AUX_TARGET_QUANTUM))
+        {
+            self.backdrop = None;
+            trimmed = true;
+        }
+        if !self.layers.2.is_empty()
+            && should_trim_capacity((self.layers.0, self.layers.1), target, AUX_TARGET_QUANTUM)
+        {
+            self.layers = (0, 0, Vec::new());
+            trimmed = true;
+        }
+        trimmed
+    }
+
+    fn rebuild_layer_bind_groups(&mut self, dev: &Device) {
+        if let Some(bd) = self.backdrop.as_mut() {
+            bd.bgs = std::array::from_fn(|i| {
+                layer_bg(
+                    dev,
+                    &self.bgls[2],
+                    &self.layer_ubo.0,
+                    &bd.views[i],
+                    &self.linear_sampler,
+                )
+            });
+        }
+        for slot in &mut self.layers.2 {
+            slot.2 = layer_bg(
+                dev,
+                &self.bgls[2],
+                &self.layer_ubo.0,
+                &slot.1,
+                &self.linear_sampler,
+            );
+        }
+    }
+
+    fn ensure_layer_ubo_slots(&mut self, dev: &Device, slots: usize) {
+        if slots == 0 {
+            return;
+        }
+        let needed = (slots as u64).saturating_mul(self.layer_ubo_stride as u64);
+        if needed > self.layer_ubo.1 {
+            let next_cap = needed.next_power_of_two();
+            self.layer_ubo.1 = next_cap;
+            self.layer_ubo.0 = mk_buf(
+                dev,
+                next_cap,
+                BufferUsages::UNIFORM | BufferUsages::COPY_DST,
+            );
+            self.layer_ubo_alloc_gen += 1;
+            self.rebuild_layer_bind_groups(dev);
+        }
+    }
+
+    fn stage_layer_uniform(&mut self, val: &[f32; 20]) -> u32 {
+        let offset = self.layer_ubo_staging.len();
+        self.layer_ubo_staging
+            .extend_from_slice(bytemuck::bytes_of(val));
+        self.layer_ubo_staging
+            .resize(offset + self.layer_ubo_stride as usize, 0);
+        offset as u32
     }
 
     pub(crate) fn sync_atlas(&mut self, dev: &Device, q: &Queue, atlas: &mut GlyphAtlas) -> u64 {
@@ -431,8 +615,7 @@ impl RenderPipelines {
                     AtlasKind::Mask => TextureFormat::Rgba8Unorm,
                     AtlasKind::Color => TextureFormat::Rgba8UnormSrgb,
                 };
-                let (tex, bg) =
-                    rgba_tex_bg(dev, &self.bgls[3], &self.linear_sampler, fmt, sz, sz);
+                let (tex, bg) = rgba_tex_bg(dev, &self.bgls[3], &self.linear_sampler, fmt, sz, sz);
                 if idx < self.atlas_pages.len() {
                     self.atlas_pages[idx] = (tex, bg, kind, 0, 0);
                 } else {
@@ -487,6 +670,7 @@ impl RenderPipelines {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn record_frame(
         &mut self,
         dev: &Device,
@@ -535,24 +719,52 @@ impl RenderPipelines {
             a: cp[3] as f64,
         };
         let has_ambient = dl.ambient_backdrop.is_some();
+        let root_vp = (
+            tw.min(target_tex.width().max(1)),
+            th.min(target_tex.height().max(1)),
+        );
+        let root_needs_full_clear =
+            target_tex.width() > root_vp.0 || target_tex.height() > root_vp.1;
+        let mut max_ubo_slots = 0usize;
+        for b in &plan.batches {
+            match b {
+                RenderBatch::PushLayer { .. } => max_ubo_slots += 1,
+                RenderBatch::BackdropBlur(_) => max_ubo_slots += 3,
+                _ => {}
+            }
+        }
+        self.ensure_layer_ubo_slots(dev, max_ubo_slots);
         self.ensure_aux_targets(dev, tw, th, !dl.backdrop_blurs.is_empty(), &plan.batches);
+        self.layer_ubo_staging.clear();
+        let layer_vp = (tw.min(self.layers.0.max(1)), th.min(self.layers.1.max(1)));
         let (mut lstack, mut cleared, mut cur) = (Vec::<(usize, f32)>::new(), false, 0usize);
-        let pop_layer = |s: &Self,
+        let mut bd_cache: Option<BackdropSnapshotState> = None;
+        let pop_layer = |s: &mut Self,
                          enc: &mut CommandEncoder,
                          st: &[(usize, f32)],
                          cl: &mut bool,
                          slot: usize,
                          op: f32| {
-            let dst = st.last().map_or(target_view, |&(i, _)| &s.layers.2[i].1);
-            let mut u = [0.0f32; 12];
+            let dst_vp = if st.is_empty() { root_vp } else { layer_vp };
+            let (uv_scale, uv_min, uv_max) =
+                uv_subregion_params(layer_vp, (s.layers.0, s.layers.1));
+            let mut u = [0.0f32; 20];
             u[8] = op;
+            (u[10], u[11]) = (uv_scale[0], uv_scale[1]);
+            (u[12], u[13]) = (uv_min[0], uv_min[1]);
+            (u[14], u[15]) = (uv_max[0], uv_max[1]);
+            let dyn_off = s.stage_layer_uniform(&u);
+            let dst = st.last().map_or(target_view, |&(i, _)| &s.layers.2[i].1);
             s.draw_layer_quad(
-                (dev, q, enc),
+                enc,
                 dst,
-                st.is_empty().then_some((cl, clear, has_ambient)),
+                dst_vp,
+                st.is_empty()
+                    .then_some((cl, clear, has_ambient, root_needs_full_clear)),
+                LoadOp::Load,
                 P_LAYER,
-                &u,
-                &s.layers.2[slot].1,
+                &s.layers.2[slot].2,
+                dyn_off,
                 3,
             );
         };
@@ -561,6 +773,7 @@ impl RenderPipelines {
                 RenderBatch::PushLayer {
                     opacity, motion_id, ..
                 } => {
+                    bd_cache = None;
                     let op = if motion_id != 0 {
                         (opacity * motion.get(motion_id).opacity()).clamp(0.0, 1.0)
                     } else {
@@ -589,6 +802,7 @@ impl RenderPipelines {
                     cur += 1;
                 }
                 RenderBatch::PopLayer => {
+                    bd_cache = None;
                     if let Some((slot, op)) = lstack.pop() {
                         pop_layer(self, enc, &lstack, &mut cleared, slot, op);
                     }
@@ -599,32 +813,48 @@ impl RenderPipelines {
                         let _ = self.open_target_pass(
                             enc,
                             target_view,
+                            root_vp,
                             true,
                             &mut cleared,
                             clear,
                             has_ambient,
+                            root_needs_full_clear,
                         );
                     }
                     if let Some(bd) = dl.backdrop_blurs.get(idx as usize) {
-                        let (at, av) =
-                            lstack.last().map_or((target_tex, target_view), |&(i, _)| {
-                                (&self.layers.2[i].0, &self.layers.2[i].1)
-                            });
-                        self.record_backdrop((dev, q, enc), at, av, bd, vp_w, vp_h);
+                        let target_slot = lstack.last().map(|&(i, _)| i);
+                        let active_vp = if target_slot.is_some() {
+                            layer_vp
+                        } else {
+                            root_vp
+                        };
+                        self.record_backdrop(
+                            enc,
+                            target_tex,
+                            target_view,
+                            target_slot,
+                            lstack.len(),
+                            active_vp,
+                            bd,
+                            &mut bd_cache,
+                        );
                     }
                     cur += 1;
                 }
                 first => {
-                    let dst = lstack
-                        .last()
-                        .map_or(target_view, |&(i, _)| &self.layers.2[i].1);
+                    bd_cache = None;
+                    let (dst, dst_vp) = lstack.last().map_or((target_view, root_vp), |&(i, _)| {
+                        (&self.layers.2[i].1, layer_vp)
+                    });
                     let mut pass = self.open_target_pass(
                         enc,
                         dst,
+                        dst_vp,
                         lstack.is_empty(),
                         &mut cleared,
                         clear,
                         has_ambient,
+                        root_needs_full_clear,
                     );
                     let mut next = Some(first);
                     while let Some(draw) = next.and_then(as_draw_batch) {
@@ -639,19 +869,34 @@ impl RenderPipelines {
             pop_layer(self, enc, &lstack, &mut cleared, slot, op);
         }
         if !cleared {
-            let _ = self.open_target_pass(enc, target_view, true, &mut cleared, clear, has_ambient);
+            let _ = self.open_target_pass(
+                enc,
+                target_view,
+                root_vp,
+                true,
+                &mut cleared,
+                clear,
+                has_ambient,
+                root_needs_full_clear,
+            );
+        }
+        if !self.layer_ubo_staging.is_empty() {
+            q.write_buffer(&self.layer_ubo.0, 0, &self.layer_ubo_staging);
         }
         self.chart_tris
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn open_target_pass<'a>(
         &'a self,
         enc: &'a mut CommandEncoder,
         dst: &'a TextureView,
+        dst_vp: (u32, u32),
         is_root: bool,
         cleared: &mut bool,
         clear: Color,
         has_ambient: bool,
+        needs_full_clear: bool,
     ) -> RenderPass<'a> {
         let init_root = is_root && !*cleared;
         if init_root {
@@ -659,12 +904,13 @@ impl RenderPipelines {
         }
         let load = if !init_root {
             LoadOp::Load
-        } else if has_ambient {
+        } else if has_ambient && !needs_full_clear {
             LoadOp::DontCare(unsafe { LoadOpDontCare::enabled() })
         } else {
             LoadOp::Clear(clear)
         };
         let mut pass = begin_pass(enc, dst, load);
+        set_pass_subviewport(&mut pass, dst_vp);
         pass.set_bind_group(0, &self.bgs[BG_FRAME], &[]);
         if init_root && has_ambient {
             pass.set_pipeline(&self.pipes[P_AMBIENT]);
@@ -682,21 +928,35 @@ impl RenderPipelines {
         has_bd: bool,
         batches: &[RenderBatch],
     ) {
-        if has_bd
-            && self
-                .backdrop
-                .as_ref()
-                .is_none_or(|t| (t.0, t.1) != (tw, th))
-        {
-            let base = TextureUsages::RENDER_ATTACHMENT | TextureUsages::TEXTURE_BINDING;
-            let (snap_tex, snap) =
-                create_tex2d(dev, tw, th, self.format, base | TextureUsages::COPY_DST);
-            let views = [
-                snap,
-                create_tex2d(dev, tw / 2, th / 2, self.format, base).1,
-                create_tex2d(dev, tw / 4, th / 4, self.format, base).1,
-            ];
-            self.backdrop = Some((tw, th, snap_tex, views));
+        if has_bd {
+            let cur_cap = self.backdrop.as_ref().map_or((0, 0), |t| t.cap);
+            let (cw, ch) = quantize_aux_capacity((tw, th), cur_cap);
+            if (cw, ch) != cur_cap {
+                let base = TextureUsages::RENDER_ATTACHMENT | TextureUsages::TEXTURE_BINDING;
+                let (snap_tex, snap) =
+                    create_tex2d(dev, cw, ch, self.format, base | TextureUsages::COPY_DST);
+                let views = [
+                    snap,
+                    create_tex2d(dev, (cw / 2).max(1), (ch / 2).max(1), self.format, base).1,
+                    create_tex2d(dev, (cw / 4).max(1), (ch / 4).max(1), self.format, base).1,
+                ];
+                let bgs = std::array::from_fn(|i| {
+                    layer_bg(
+                        dev,
+                        &self.bgls[2],
+                        &self.layer_ubo.0,
+                        &views[i],
+                        &self.linear_sampler,
+                    )
+                });
+                self.backdrop = Some(BackdropTargets {
+                    cap: (cw, ch),
+                    snap_tex,
+                    views,
+                    bgs,
+                });
+                self.aux_alloc_gen += 1;
+            }
         }
         let mut md = 0usize;
         batches.iter().fold(0usize, |d, b| {
@@ -709,63 +969,129 @@ impl RenderPipelines {
             n
         });
         if md > 0 {
-            if (self.layers.0, self.layers.1) != (tw, th) {
-                self.layers = (tw, th, Vec::new());
+            let cur_cap = (self.layers.0, self.layers.1);
+            let (cw, ch) = quantize_aux_capacity((tw, th), cur_cap);
+            if (cw, ch) != cur_cap {
+                self.layers = (cw, ch, Vec::new());
             }
             let u = TextureUsages::RENDER_ATTACHMENT
                 | TextureUsages::TEXTURE_BINDING
                 | TextureUsages::COPY_SRC;
             while self.layers.2.len() < md {
-                self.layers
-                    .2
-                    .push(create_tex2d(dev, tw, th, self.format, u));
+                let (tex, view) = create_tex2d(dev, cw, ch, self.format, u);
+                let bg = layer_bg(
+                    dev,
+                    &self.bgls[2],
+                    &self.layer_ubo.0,
+                    &view,
+                    &self.linear_sampler,
+                );
+                self.layers.2.push((tex, view, bg));
+                self.aux_alloc_gen += 1;
             }
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn record_backdrop(
-        &self,
-        (dev, q, enc): (&Device, &Queue, &mut CommandEncoder),
-        at: &Texture,
-        av: &TextureView,
+        &mut self,
+        enc: &mut CommandEncoder,
+        root_tex: &Texture,
+        root_view: &TextureView,
+        target_slot: Option<usize>,
+        target_depth: usize,
+        active_vp: (u32, u32),
         bd: &BackdropBlurItem,
-        vp_w: f32,
-        vp_h: f32,
+        cache: &mut Option<BackdropSnapshotState>,
     ) {
-        let (bw, bh, snap_tex, views) = self.backdrop.as_ref().expect("backdrop target");
-        let (cw, ch) = ((*bw).min(at.width()), (*bh).min(at.height()));
-        enc.copy_texture_to_texture(
-            tex_copy_info(at, 0, 0),
-            tex_copy_info(snap_tex, 0, 0),
-            extent2d(cw, ch),
+        let (c0, at_w, at_h) = {
+            let b = self.backdrop.as_ref().expect("backdrop target");
+            let at = target_slot.map_or(root_tex, |i| &self.layers.2[i].0);
+            ((b.cap.0.max(1), b.cap.1.max(1)), at.width(), at.height())
+        };
+        let c1 = ((c0.0 / 2).max(1), (c0.1 / 2).max(1));
+        let c2 = ((c0.0 / 4).max(1), (c0.1 / 4).max(1));
+        let a0 = (
+            active_vp.0.min(at_w).min(c0.0).max(1),
+            active_vp.1.min(at_h).min(c0.1).max(1),
         );
+        let a1 = ((a0.0 / 2).max(1).min(c1.0), (a0.1 / 2).max(1).min(c1.1));
+        let a2 = ((a0.0 / 4).max(1).min(c2.0), (a0.1 / 4).max(1).min(c2.1));
+        let blur_pad = (bd.blur_px * 2.5).ceil().max(16.0);
+        let can_reuse_snap = bd.motion_id == 0
+            && cache.as_ref().is_some_and(|st| {
+                st.target_depth == target_depth
+                    && st.active_vp == a0
+                    && !st
+                        .composited_rects
+                        .iter()
+                        .any(|&prev| rects_overlap_padded(prev, bd.rect, blur_pad))
+            });
+        let can_reuse_blur = can_reuse_snap
+            && cache.as_ref().is_some_and(|st| {
+                st.blur_px.is_some_and(|prev_blur| {
+                    (prev_blur - bd.blur_px).abs() <= 1e-3
+                        && (prev_blur > 5.0) == (bd.blur_px > 5.0)
+                })
+            });
+        if !can_reuse_snap {
+            let at = target_slot.map_or(root_tex, |i| &self.layers.2[i].0);
+            let snap_tex = &self.backdrop.as_ref().expect("backdrop target").snap_tex;
+            enc.copy_texture_to_texture(
+                tex_copy_info(at, 0, 0),
+                tex_copy_info(snap_tex, 0, 0),
+                extent2d(a0.0, a0.1),
+            );
+            #[cfg(test)]
+            {
+                self.backdrop_copy_count += 1;
+            }
+        }
         let off = (bd.blur_px * 0.28).clamp(0.6, 3.5);
-        let run_k = |enc: &mut CommandEncoder, s: usize, d: usize, ox, oy| {
-            let mut u = [0.0f32; 12];
-            (u[8], u[9]) = (ox, oy);
-            self.draw_layer_quad(
-                (dev, q, enc),
-                &views[d],
-                None,
-                P_KAWASE_DOWN,
-                &u,
-                &views[s],
-                3,
-            );
-        };
-        run_k(enc, 0, 1, off / vp_w, off / vp_h);
-        let fv = if bd.blur_px > 5.0 {
-            run_k(
-                enc,
-                1,
-                2,
-                off / (bw / 2).max(1) as f32,
-                off / (bh / 2).max(1) as f32,
-            );
-            &views[2]
+        let use_quarter = bd.blur_px > 5.0;
+        if !can_reuse_blur {
+            let run_k = |s: &mut Self,
+                         enc: &mut CommandEncoder,
+                         src_idx: usize,
+                         dst_idx: usize,
+                         src_active: (u32, u32),
+                         src_cap: (u32, u32),
+                         dst_active: (u32, u32)| {
+                let (uv_scale, uv_min, uv_max) = uv_subregion_params(src_active, src_cap);
+                let mut u = [0.0f32; 20];
+                (u[8], u[9]) = (off / src_cap.0 as f32, off / src_cap.1 as f32);
+                (u[10], u[11]) = (uv_scale[0], uv_scale[1]);
+                (u[12], u[13]) = (uv_min[0], uv_min[1]);
+                (u[14], u[15]) = (uv_max[0], uv_max[1]);
+                let dyn_off = s.stage_layer_uniform(&u);
+                let bd_t = s.backdrop.as_ref().expect("backdrop target");
+                s.draw_layer_quad(
+                    enc,
+                    &bd_t.views[dst_idx],
+                    dst_active,
+                    None,
+                    LoadOp::DontCare(unsafe { LoadOpDontCare::enabled() }),
+                    P_KAWASE_DOWN,
+                    &bd_t.bgs[src_idx],
+                    dyn_off,
+                    3,
+                );
+                #[cfg(test)]
+                {
+                    s.kawase_pass_count += 1;
+                }
+            };
+            run_k(self, enc, 0, 1, a0, c0, a1);
+            if use_quarter {
+                run_k(self, enc, 1, 2, a1, c1, a2);
+            }
+        }
+        let (final_idx, f_active, f_cap) = if use_quarter {
+            (2usize, a2, c2)
         } else {
-            &views[1]
+            (1usize, a1, c1)
         };
+        let (uv_scale, uv_min, uv_max) = uv_subregion_params(f_active, f_cap);
         let (r, rd) = (bd.rect, bd.radii);
         let u = [
             r[0],
@@ -778,10 +1104,48 @@ impl RenderPipelines {
             rd[3],
             0.0,
             0.0,
+            uv_scale[0],
+            uv_scale[1],
+            uv_min[0],
+            uv_min[1],
+            uv_max[0],
+            uv_max[1],
             f32::from_bits(bd.clip_id),
             f32::from_bits(bd.motion_id),
+            0.0,
+            0.0,
         ];
-        self.draw_layer_quad((dev, q, enc), av, None, P_BD_COMP, &u, fv, 6);
+        let dyn_off = self.stage_layer_uniform(&u);
+        let av = target_slot.map_or(root_view, |i| &self.layers.2[i].1);
+        let src_bg = &self.backdrop.as_ref().expect("backdrop target").bgs[final_idx];
+        self.draw_layer_quad(
+            enc,
+            av,
+            a0,
+            None,
+            LoadOp::Load,
+            P_BD_COMP,
+            src_bg,
+            dyn_off,
+            6,
+        );
+        if bd.motion_id != 0 {
+            *cache = None;
+        } else if can_reuse_snap {
+            if let Some(st) = cache.as_mut() {
+                st.blur_px = Some(bd.blur_px);
+                st.composited_rects.push(bd.rect);
+            }
+        } else {
+            let mut rects = SmallVec::new();
+            rects.push(bd.rect);
+            *cache = Some(BackdropSnapshotState {
+                target_depth,
+                active_vp: a0,
+                blur_px: Some(bd.blur_px),
+                composited_rects: rects,
+            });
+        }
     }
 
     fn upload_charts(&mut self, dev: &Device, q: &Queue, dl: &DisplayList) {
@@ -838,37 +1202,32 @@ impl RenderPipelines {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn draw_layer_quad(
         &self,
-        (dev, q, enc): (&Device, &Queue, &mut CommandEncoder),
+        enc: &mut CommandEncoder,
         dst: &TextureView,
-        init: Option<(&mut bool, Color, bool)>,
+        dst_vp: (u32, u32),
+        init: Option<(&mut bool, Color, bool, bool)>,
+        load_op: LoadOp<Color>,
         pipe: usize,
-        val: &[f32; 12],
-        src: &TextureView,
+        src_bg: &BindGroup,
+        dyn_offset: u32,
         verts: u32,
     ) {
-        let ubuf = mk_buf(dev, 48, BufferUsages::UNIFORM | BufferUsages::COPY_DST);
-        q.write_buffer(&ubuf, 0, bytemuck::bytes_of(val));
-        let bg = mk_bg(
-            dev,
-            &self.bgls[2],
-            [
-                ubuf.as_entire_binding(),
-                BindingResource::TextureView(src),
-                BindingResource::Sampler(&self.linear_sampler),
-            ],
-        );
         let mut pass = match init {
-            Some((cl, clear, has_amb)) => self.open_target_pass(enc, dst, true, cl, clear, has_amb),
+            Some((cl, clear, has_amb, needs_full_clear)) => {
+                self.open_target_pass(enc, dst, dst_vp, true, cl, clear, has_amb, needs_full_clear)
+            }
             None => {
-                let mut pass = begin_pass(enc, dst, LoadOp::Load);
+                let mut pass = begin_pass(enc, dst, load_op);
+                set_pass_subviewport(&mut pass, dst_vp);
                 pass.set_bind_group(0, &self.bgs[BG_FRAME], &[]);
                 pass
             }
         };
         pass.set_pipeline(&self.pipes[pipe]);
-        pass.set_bind_group(1, &bg, &[]);
+        pass.set_bind_group(1, src_bg, &[dyn_offset]);
         pass.draw(0..verts, 0..1);
     }
 

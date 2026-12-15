@@ -398,7 +398,7 @@ fn build_sized_harness(
         registry,
         doc,
         LogicalSize::new(px(width), px(height)),
-        HeadlessBackend::WgpuAuto,
+        HeadlessBackend::Auto,
         move |_rt, services, host| {
             register_hub(services, &hub_setup);
             host.set_instrument_formatter(format_test_instrument);
@@ -992,8 +992,7 @@ fn display_modes_split_responsive_time_and_side_filters() {
             .stage()
             .pane_widget_ref::<MarketTradeWidget>(&wide.primary_pane)
             .expect("host");
-        host
-            .mode_button_node(MarketTradeDisplayMode::BuysOnly)
+        host.mode_button_node(MarketTradeDisplayMode::BuysOnly)
     };
     click_node_center(&mut wide, buys_btn);
     wide.pump_until_idle(30);
@@ -1007,8 +1006,7 @@ fn display_modes_split_responsive_time_and_side_filters() {
             .stage()
             .pane_widget_ref::<MarketTradeWidget>(&wide.primary_pane)
             .expect("host");
-        host
-            .mode_button_node(MarketTradeDisplayMode::SellsOnly)
+        host.mode_button_node(MarketTradeDisplayMode::SellsOnly)
     };
     click_node_center(&mut wide, sells_btn);
     wide.pump_until_idle(30);
@@ -1239,9 +1237,7 @@ fn whale_detection_flash_shift_transfer_motion_only_and_anti_strobe() {
             .stage()
             .pane_widget_ref::<MarketTradeWidget>(&harness.primary_pane)
             .expect("host");
-        host
-            .lane_flash_node(StreamLane::Primary, 2)
-            .expect("f2")
+        host.lane_flash_node(StreamLane::Primary, 2).expect("f2")
     };
     assert!(
         harness.window().has_active_animations_for(slot2_flash),
@@ -1852,7 +1848,7 @@ fn multi_tab_switching_warm_cache_restore_and_follow_group_sync() {
         registry,
         doc,
         LogicalSize::new(px(1280.0), px(800.0)),
-        HeadlessBackend::WgpuAuto,
+        HeadlessBackend::Auto,
         move |_rt, services, host| {
             register_hub(services, &hub_setup);
             host.set_instrument_formatter(format_test_instrument);

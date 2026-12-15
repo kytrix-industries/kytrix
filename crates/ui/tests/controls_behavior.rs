@@ -22,7 +22,7 @@ use ui::{
 
 #[test]
 fn buttons_checkbox_switch_and_gpu_spring_settle() {
-    let mut headless = HeadlessApp::new(HeadlessBackend::WgpuAuto);
+    let mut headless = HeadlessApp::new(HeadlessBackend::Auto);
     let win = headless
         .create_window(
             "controls-test",
@@ -113,7 +113,7 @@ fn buttons_checkbox_switch_and_gpu_spring_settle() {
 
 #[test]
 fn text_input_ime_select_menu_dialog_and_markdown_a11y() {
-    let mut headless = HeadlessApp::new(HeadlessBackend::WgpuAuto);
+    let mut headless = HeadlessApp::new(HeadlessBackend::Auto);
     let win = headless
         .create_window(
             "overlay-test",
@@ -205,7 +205,7 @@ fn text_input_ime_select_menu_dialog_and_markdown_a11y() {
 
 #[test]
 fn select_icon_only_trigger_option_icons_tooltip_and_keyboard_sync() {
-    let mut headless = HeadlessApp::new(HeadlessBackend::WgpuAuto);
+    let mut headless = HeadlessApp::new(HeadlessBackend::Auto);
     let win = headless
         .create_window(
             "icon-select-test",
@@ -264,7 +264,11 @@ fn select_icon_only_trigger_option_icons_tooltip_and_keyboard_sync() {
         let ir = w.node_rect(trigger).expect("icon trigger rect");
         let tr = w.node_rect(text_select_trigger).expect("text trigger rect");
         let children = w.children(trigger);
-        assert_eq!(children.len(), 2, "icon-only trigger must have icon + chevron only");
+        assert_eq!(
+            children.len(),
+            2,
+            "icon-only trigger must have icon + chevron only"
+        );
         assert!(w.text_content(children[0]).is_none());
         let img = w.image_content(children[0]).expect("trigger icon image");
         assert_eq!(w.a11y_value(trigger), Some("Candles"));

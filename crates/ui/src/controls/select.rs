@@ -591,7 +591,8 @@ fn select_option(rt: &Rc<SelectRt>, window: &mut Window, idx: usize, close: bool
             .cloned()
             .expect("live select label");
         (c.text, c.version) = (label.clone(), c.version.wrapping_add(1));
-        c.style_override.as_mut().expect("select label style").color = rt.theme.palette.text_primary;
+        c.style_override.as_mut().expect("select label style").color =
+            rt.theme.palette.text_primary;
         window.set_text_content(label_node, c);
     }
     if let Some(icon_node) = rt.trigger_icon_node

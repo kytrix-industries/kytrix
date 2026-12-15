@@ -475,7 +475,7 @@ fn timezone_locale_warm_cache_and_standard_ui_gates() {
         registry,
         document,
         LogicalSize::new(px(1280.0), px(800.0)),
-        HeadlessBackend::WgpuAuto,
+        HeadlessBackend::Auto,
         move |_rt, services, host| {
             let hub = Arc::new(FakeKytrixHub::new());
             hub.state.write().pizza =

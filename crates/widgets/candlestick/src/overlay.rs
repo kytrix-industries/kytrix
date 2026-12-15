@@ -6,7 +6,9 @@ use ui::{
     app::Window,
     chart::ChartContent,
     color::Color,
-    controls::button::{IconButton, IconButtonNodes, IconButtonStyle, IconTintColors, icon_tint_state_style},
+    controls::button::{
+        IconButton, IconButtonNodes, IconButtonStyle, IconTintColors, icon_tint_state_style,
+    },
     event::PointerButton,
     interaction::{EventPhase, Propagation, RoutedEvent},
     kit::{
@@ -212,18 +214,20 @@ impl PersistentChartOverlay {
             {
                 let pe = Rc::clone(&pane_events);
                 ctx.window
-                    .on_event(plot_wrapper, EventPhase::Target, move |ev, _| match ev.event {
-                        RoutedEvent::PointerEnter { .. } => {
-                            pe.borrow_mut()
-                                .push(PaneOverlayEvent::WrapperHover(slot, true));
-                            Propagation::Continue
+                    .on_event(plot_wrapper, EventPhase::Target, move |ev, _| {
+                        match ev.event {
+                            RoutedEvent::PointerEnter { .. } => {
+                                pe.borrow_mut()
+                                    .push(PaneOverlayEvent::WrapperHover(slot, true));
+                                Propagation::Continue
+                            }
+                            RoutedEvent::PointerLeave => {
+                                pe.borrow_mut()
+                                    .push(PaneOverlayEvent::WrapperHover(slot, false));
+                                Propagation::Continue
+                            }
+                            _ => Propagation::Continue,
                         }
-                        RoutedEvent::PointerLeave => {
-                            pe.borrow_mut()
-                                .push(PaneOverlayEvent::WrapperHover(slot, false));
-                            Propagation::Continue
-                        }
-                        _ => Propagation::Continue,
                     });
             }
 
@@ -497,11 +501,7 @@ impl PersistentChartOverlay {
                 })
             };
 
-            let auto_y_panel = ctx.mount_box(
-                action_bar,
-                auto_y_panel_layout(false),
-                group_vis,
-            );
+            let auto_y_panel = ctx.mount_box(action_bar, auto_y_panel_layout(false), group_vis);
             let pe_auto = Rc::clone(&pane_events);
             let auto_y_btn = IconButton::new(IconName::LightningA, reset_y_label.clone())
                 .size(ControlSize::Xs)
@@ -509,7 +509,9 @@ impl PersistentChartOverlay {
                 .icon_size(px(12.0))
                 .tooltip(reset_y_label.clone())
                 .mount_with_nodes(ctx, auto_y_panel, move || {
-                    pe_auto.borrow_mut().push(PaneOverlayEvent::ResetAutoY(slot));
+                    pe_auto
+                        .borrow_mut()
+                        .push(PaneOverlayEvent::ResetAutoY(slot));
                 });
             let _ = ctx
                 .window
@@ -702,10 +704,7 @@ impl PersistentChartOverlay {
                 is_last: false,
             });
         }
-        let panes: [PaneDomSlot; MAX_PANES] = panes_vec
-            .try_into()
-            .ok()
-            .expect("fixed pane slots");
+        let panes: [PaneDomSlot; MAX_PANES] = panes_vec.try_into().ok().expect("fixed pane slots");
 
         let mut splitters_vec = Vec::with_capacity(MAX_SPLITTERS);
         for idx in 0..MAX_SPLITTERS {
@@ -793,10 +792,8 @@ impl PersistentChartOverlay {
                 y: f32::NAN,
             });
         }
-        let splitters: [SplitterDomSlot; MAX_SPLITTERS] = splitters_vec
-            .try_into()
-            .ok()
-            .expect("fixed splitter slots");
+        let splitters: [SplitterDomSlot; MAX_SPLITTERS] =
+            splitters_vec.try_into().ok().expect("fixed splitter slots");
 
         let mut tick_x_ts = mono_legend_style(&ctx.theme, p.text_primary);
         tick_x_ts.align = TextAlign::Center;
@@ -995,11 +992,7 @@ impl PersistentChartOverlay {
         self.hovered_wrapper_slot = next;
     }
 
-    pub fn apply_theme_and_locale(
-        &mut self,
-        ctx: &mut UiContext<'_>,
-        lang: &LanguageState,
-    ) {
+    pub fn apply_theme_and_locale(&mut self, ctx: &mut UiContext<'_>, lang: &LanguageState) {
         let p = ctx.theme.palette;
         let ch_vis = VisualStyle::default().with_background(p.text_muted.with_opacity(0.45));
         let div_vis = VisualStyle::default().with_background(p.divider);
@@ -1020,8 +1013,12 @@ impl PersistentChartOverlay {
         let close_label = lang.text("widget.candlestick.pane_close");
 
         for (slot, pane) in self.panes.iter_mut().enumerate() {
-            let _ = ctx.window.set_visual_style(pane.crosshair_v, ch_vis.clone());
-            let _ = ctx.window.set_visual_style(pane.crosshair_h, ch_vis.clone());
+            let _ = ctx
+                .window
+                .set_visual_style(pane.crosshair_v, ch_vis.clone());
+            let _ = ctx
+                .window
+                .set_visual_style(pane.crosshair_h, ch_vis.clone());
             let _ = ctx
                 .window
                 .set_visual_style(pane.yaxis_divider, div_vis.clone());
@@ -1034,7 +1031,8 @@ impl PersistentChartOverlay {
             }
 
             if slot == 0 {
-                ctx.window.set_a11y_label(pane.plot_box, chart_label.clone());
+                ctx.window
+                    .set_a11y_label(pane.plot_box, chart_label.clone());
             }
             let _ = ctx
                 .window
@@ -1049,9 +1047,7 @@ impl PersistentChartOverlay {
             );
 
             if let Some(ha) = &mut pane.hover_actions {
-                let _ = ctx
-                    .window
-                    .set_visual_style(ha.container, group_vis.clone());
+                let _ = ctx.window.set_visual_style(ha.container, group_vis.clone());
                 ctx.window
                     .set_a11y_label(ha.move_up.button, move_up_label.clone());
                 ctx.window
@@ -1207,8 +1203,10 @@ impl PersistentChartOverlay {
                     for b in badges.iter_mut() {
                         if b.y.is_finite() {
                             b.y = f32::NAN;
-                            let _ = window
-                                .set_layout_style(b.box_node, LayoutStyle::default().display_none());
+                            let _ = window.set_layout_style(
+                                b.box_node,
+                                LayoutStyle::default().display_none(),
+                            );
                         }
                     }
                 }
@@ -1306,8 +1304,8 @@ impl PersistentChartOverlay {
                     let can_down = slot + 1 < layout.count;
                     if ha.can_move_up != can_up {
                         ha.can_move_up = can_up;
-                        let _ = window
-                            .set_layout_style(ha.move_up.button, action_icon_layout(can_up));
+                        let _ =
+                            window.set_layout_style(ha.move_up.button, action_icon_layout(can_up));
                     }
                     if ha.can_move_down != can_down {
                         ha.can_move_down = can_down;
@@ -1344,7 +1342,8 @@ impl PersistentChartOverlay {
                         },
                     );
                 }
-                let _ = window.set_layout_style(pane_dom.row, LayoutStyle::default().display_none());
+                let _ =
+                    window.set_layout_style(pane_dom.row, LayoutStyle::default().display_none());
             }
         }
 
@@ -1376,7 +1375,13 @@ impl PersistentChartOverlay {
         }
     }
 
-    pub fn sync_auto_y_buttons(&mut self, window: &mut Window, layout: &PaneLayout, viewport: &ChartViewport, has_data: bool) {
+    pub fn sync_auto_y_buttons(
+        &mut self,
+        window: &mut Window,
+        layout: &PaneLayout,
+        viewport: &ChartViewport,
+        has_data: bool,
+    ) {
         for slot in 0..layout.count {
             let pane_dom = &mut self.panes[slot];
             let want_auto = has_data && viewport.has_manual_y(layout.panes[slot].pane);
@@ -1440,7 +1445,8 @@ impl PersistentChartOverlay {
             window.set_chart(live_node, scene.live_content.unwrap_or_default());
         }
 
-        let mut occupied_spans: [(f32, f32); MAX_INDICATOR_LINES] = [(0.0, 0.0); MAX_INDICATOR_LINES];
+        let mut occupied_spans: [(f32, f32); MAX_INDICATOR_LINES] =
+            [(0.0, 0.0); MAX_INDICATOR_LINES];
         let mut occupied_count = 0usize;
         let is_main_slot = matches!(pane_dom.badges, PaneBadgeDom::Main { .. });
         let main_occ_span = if is_main_slot {
@@ -2022,7 +2028,12 @@ fn snap_clamped_physical(logical: f32, max_logical: f32, dpr: f32) -> f32 {
 }
 
 #[inline]
-fn set_cached_text_color(window: &mut Window, node: NodeId, cached: &mut Option<Color>, color: Color) {
+fn set_cached_text_color(
+    window: &mut Window,
+    node: NodeId,
+    cached: &mut Option<Color>,
+    color: Color,
+) {
     if *cached != Some(color) {
         *cached = Some(color);
         window.set_text_color(node, color);
@@ -2107,8 +2118,7 @@ fn sync_main_last_price_badge(
             *last_price_shown = false;
             *last_price_y = f32::NAN;
             window.set_motion_scalar(*last_price_box, PropertyKind::TranslateY, 0.0);
-            let _ =
-                window.set_layout_style(*last_price_box, LayoutStyle::default().display_none());
+            let _ = window.set_layout_style(*last_price_box, LayoutStyle::default().display_none());
         }
         None
     }

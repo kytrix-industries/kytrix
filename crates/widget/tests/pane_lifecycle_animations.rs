@@ -219,7 +219,8 @@ impl Widget for MockTabbedWidget {
         drop_pos: LogicalPoint,
         ctx: &mut WidgetContext<'_>,
     ) -> bool {
-        self.tabs.accept_merge(payload, drop_pos, &mut self.body, ctx)
+        self.tabs
+            .accept_merge(payload, drop_pos, &mut self.body, ctx)
     }
 
     fn config(&self) -> Self::Config {
@@ -380,7 +381,7 @@ impl LifecycleHarness {
             .enable_all()
             .build()
             .expect("rt");
-        let mut headless = HeadlessApp::new(HeadlessBackend::WgpuAuto);
+        let mut headless = HeadlessApp::new(HeadlessBackend::Auto);
         let win = headless
             .create_window("Pane Lifecycle Test", size, ScaleFactor::ONE)
             .expect("win");
@@ -844,9 +845,11 @@ fn tab_drag_out_uses_unified_squeeze_then_fade_scale_lifecycle() {
         h.manager
             .stage_mut()
             .with_pane_widget(&pane_a, window, reactive, &h.host, |any, ctx| {
-                any.downcast_mut::<MockTabbedWidget>()
-                    .expect("w")
-                    .add_tab(Some(make_selection('b')), true, ctx)
+                any.downcast_mut::<MockTabbedWidget>().expect("w").add_tab(
+                    Some(make_selection('b')),
+                    true,
+                    ctx,
+                )
             })
             .expect("tab b")
     };

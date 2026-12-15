@@ -209,7 +209,11 @@ fn bench_force_order(c: &mut Criterion) {
                     black_box(MinNotionalFilter::All),
                 );
             }
-            black_box(stats_engine.window_summary(StatsTimeWindow::Hour1).total_usd)
+            black_box(
+                stats_engine
+                    .window_summary(StatsTimeWindow::Hour1)
+                    .total_usd,
+            )
         });
     });
 

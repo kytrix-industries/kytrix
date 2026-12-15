@@ -6505,6 +6505,7 @@ dependencies = [
  "accesskit_unix",
  "accesskit_windows",
  "ahash",
+ "arc-swap",
  "bitflags 2.13.2",
  "block2 0.6.2",
  "bytemuck",

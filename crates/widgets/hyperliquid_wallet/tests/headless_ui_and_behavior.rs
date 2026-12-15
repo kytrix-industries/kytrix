@@ -1127,7 +1127,7 @@ fn visual_gates_market_scheme_locale_resize_warm_cache_and_idle() {
         registry,
         doc,
         LogicalSize::new(px(1280.0), px(800.0)),
-        HeadlessBackend::WgpuAuto,
+        HeadlessBackend::Auto,
         move |_rt, services, _host| {
             let rig = Arc::new(FakeHyperliquidRig::new());
             rig.seed_default_wallet(addr, now);

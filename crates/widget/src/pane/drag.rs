@@ -251,12 +251,8 @@ impl PaneDragController {
         else {
             return None;
         };
-        session.drop_target = evaluate_detach_drop_target(
-            current_pos,
-            source_pane,
-            *allow_split,
-            cached_panes,
-        );
+        session.drop_target =
+            evaluate_detach_drop_target(current_pos, source_pane, *allow_split, cached_panes);
         session.drop_target.as_ref()
     }
 
@@ -336,8 +332,10 @@ pub fn evaluate_detach_drop_target(
             }
             let w = pane.pane_rect.size.width.value().max(1.0);
             let h = pane.pane_rect.size.height.value().max(1.0);
-            let rx = ((current_pos.x.value() - pane.pane_rect.origin.x.value()) / w).clamp(0.0, 1.0);
-            let ry = ((current_pos.y.value() - pane.pane_rect.origin.y.value()) / h).clamp(0.0, 1.0);
+            let rx =
+                ((current_pos.x.value() - pane.pane_rect.origin.x.value()) / w).clamp(0.0, 1.0);
+            let ry =
+                ((current_pos.y.value() - pane.pane_rect.origin.y.value()) / h).clamp(0.0, 1.0);
             if (0.20..=0.80).contains(&rx) && (0.20..=0.80).contains(&ry) {
                 return None;
             }
@@ -358,8 +356,10 @@ pub fn evaluate_detach_drop_target(
             }
             let w = pane.pane_rect.size.width.value().max(1.0);
             let h = pane.pane_rect.size.height.value().max(1.0);
-            let rx = ((current_pos.x.value() - pane.pane_rect.origin.x.value()) / w).clamp(0.0, 1.0);
-            let ry = ((current_pos.y.value() - pane.pane_rect.origin.y.value()) / h).clamp(0.0, 1.0);
+            let rx =
+                ((current_pos.x.value() - pane.pane_rect.origin.x.value()) / w).clamp(0.0, 1.0);
+            let ry =
+                ((current_pos.y.value() - pane.pane_rect.origin.y.value()) / h).clamp(0.0, 1.0);
             if !allow_split || ((0.20..=0.80).contains(&rx) && (0.20..=0.80).contains(&ry)) {
                 return Some(DropTarget {
                     target_pane: pane.pane_id.clone(),

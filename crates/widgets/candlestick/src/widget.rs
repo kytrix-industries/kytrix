@@ -120,7 +120,9 @@ enum WaitingReason {
 #[derive(Clone, Debug)]
 enum FeedEvent {
     Connected,
-    Reconnecting { attempt: u32 },
+    Reconnecting {
+        attempt: u32,
+    },
     InitialHistory(Vec<Candle>),
     LiveCandle(Box<Candle>),
     LiveTicker {
@@ -1935,9 +1937,8 @@ impl InstrumentTabBehavior for CandlestickBody {
                 self.rebuild_status_overlay(ctx);
             }
 
-            let full_main_needed = dirty_panes.contains(PaneId::Main)
-                || relayout_panes
-                || rebuild_x_ticks;
+            let full_main_needed =
+                dirty_panes.contains(PaneId::Main) || relayout_panes || rebuild_x_ticks;
             if full_main_needed {
                 self.render_panes(
                     active_tab,
@@ -2278,7 +2279,8 @@ impl CandlestickBody {
     }
 
     fn clear_toolbar_children(&mut self, ctx: &mut WidgetContext<'_>) {
-        self.top_toolbar_dom.set_surface_visible(ctx.ui.window, false);
+        self.top_toolbar_dom
+            .set_surface_visible(ctx.ui.window, false);
         ctx.ui.clear_children(self.top_right);
         ctx.ui.clear_children(self.bottom_left);
         ctx.ui.clear_children(self.bottom_right);
@@ -3005,7 +3007,8 @@ impl CandlestickBody {
             Some(format_smolstr!("{active_count}")),
         );
 
-        self.top_toolbar_dom.set_surface_visible(ctx.ui.window, true);
+        self.top_toolbar_dom
+            .set_surface_visible(ctx.ui.window, true);
         self.top_toolbar_dom
             .sync_status(ctx.ui.window, &ctx.ui.theme, self.feed_status);
         self.top_toolbar_dom
@@ -3305,7 +3308,8 @@ impl CandlestickBody {
                 Some(v)
             } else if self.store.historical_anchor().is_none() {
                 let now_s = ctx.ui.window.clock_s();
-                let reduce_motion = ctx.ui.theme.config.reduce_motion || ctx.ui.window.reduce_motion();
+                let reduce_motion =
+                    ctx.ui.theme.config.reduce_motion || ctx.ui.window.reduce_motion();
                 self.store
                     .latest_point()
                     .map(|last| self.live_anim.sample(last, now_s, reduce_motion))

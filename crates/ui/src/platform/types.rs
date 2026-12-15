@@ -38,6 +38,7 @@ pub(crate) trait PlatformHost {
     fn scale_factor(&self) -> ScaleFactor;
     fn refresh_rate_hz(&self) -> f64;
     fn is_maximized(&self) -> bool;
+    fn is_minimized(&self) -> bool;
     fn close_requested(&self) -> bool;
     fn uses_macos_chrome(&self) -> bool;
     fn dispatcher(&self) -> Dispatcher;
@@ -52,12 +53,13 @@ pub(crate) trait PlatformHost {
     fn sync_a11y(&mut self, window: &mut Window);
     fn drain_inputs(&mut self) -> Vec<InputKind>;
     fn drain_a11y_actions(&mut self) -> Vec<ActionRequest>;
-    fn pump_with_live_resize(
-        &mut self,
-        on_resize: &mut dyn FnMut(LogicalSize, ScaleFactor) -> ChromeLayout,
-    ) -> bool;
+    fn pump(&mut self) -> bool;
     fn minimize(&mut self);
     fn toggle_maximize(&mut self);
     fn close(&mut self);
+    fn is_in_modal_loop(&self) -> bool {
+        false
+    }
+    fn hold_before_input_sample(&mut self, _ewma_frame_ms: f64) {}
     fn wait_for_next_frame(&mut self, active: bool, timeout_ms: f64);
 }

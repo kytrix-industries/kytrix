@@ -198,7 +198,7 @@ fn container_transform_expands_from_exact_pane_rect_and_commits_new_widget_on_co
         build_mock_registry(),
         doc,
         LogicalSize::new(px(1200.0), px(760.0)),
-        HeadlessBackend::WgpuAuto,
+        HeadlessBackend::Auto,
         |_, _, _| {},
     );
     h.pump_until_idle(20);
@@ -322,7 +322,7 @@ fn interrupt_opening_cancel_with_escape_and_window_resize_retargets_slot() {
         build_mock_registry(),
         doc,
         LogicalSize::new(px(1200.0), px(760.0)),
-        HeadlessBackend::WgpuAuto,
+        HeadlessBackend::Auto,
         |_, _, _| {},
     );
     h.pump_until_idle(20);
@@ -383,7 +383,7 @@ fn search_filter_pills_narrow_layout_and_theme_locale_live_switch() {
         build_mock_registry(),
         doc,
         LogicalSize::new(px(1200.0), px(760.0)),
-        HeadlessBackend::WgpuAuto,
+        HeadlessBackend::Auto,
         |_, _, _| {},
     );
     h.pump_until_idle(20);

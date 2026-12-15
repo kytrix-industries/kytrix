@@ -52,7 +52,7 @@ fn center_of(app: &HeadlessApp, win: ui::tree::WindowId, node: NodeId) -> Logica
 
 #[test]
 fn button_hover_press_focus_visible_and_reduce_motion_gates() {
-    let mut app = HeadlessApp::new(HeadlessBackend::WgpuAuto);
+    let mut app = HeadlessApp::new(HeadlessBackend::Auto);
     let win = app
         .create_window(
             "button-motion",
@@ -190,7 +190,7 @@ fn button_hover_press_focus_visible_and_reduce_motion_gates() {
 
 #[test]
 fn overlay_enter_mid_opacity_and_exit_pointer_transparent_autoremove() {
-    let mut app = HeadlessApp::new(HeadlessBackend::WgpuAuto);
+    let mut app = HeadlessApp::new(HeadlessBackend::Auto);
     let win = app
         .create_window(
             "overlay-lifecycle",
@@ -292,7 +292,7 @@ fn overlay_enter_mid_opacity_and_exit_pointer_transparent_autoremove() {
 
 #[test]
 fn text_input_ime_undo_and_scroll_area_interaction() {
-    let mut app = HeadlessApp::new(HeadlessBackend::WgpuAuto);
+    let mut app = HeadlessApp::new(HeadlessBackend::Auto);
     let win = app
         .create_window(
             "controls-interactive",
@@ -396,7 +396,7 @@ fn text_input_ime_undo_and_scroll_area_interaction() {
 
 #[test]
 fn select_in_place_exit_no_scale_and_125dpi_wgpu_snapshots() {
-    let mut app = HeadlessApp::new(HeadlessBackend::WgpuAuto);
+    let mut app = HeadlessApp::new(HeadlessBackend::Auto);
     let win = app
         .create_window(
             "select-in-place-125dpi",
@@ -662,7 +662,7 @@ fn find_descendant_by_label(win: &ui::app::Window, root: NodeId, label: &str) ->
 #[test]
 fn overlay_enter_multiframe_syncs_hitboxes_clips_and_stationary_hover() {
     for scale in [ScaleFactor::ONE, ScaleFactor::new(1.5)] {
-        let mut app = HeadlessApp::new(HeadlessBackend::WgpuAuto);
+        let mut app = HeadlessApp::new(HeadlessBackend::Auto);
         let win = app
             .create_window(
                 "overlay-enter-hitbox-sync",
@@ -760,7 +760,7 @@ fn overlay_enter_multiframe_syncs_hitboxes_clips_and_stationary_hover() {
 
 #[test]
 fn press_scale_button_edge_hold_does_not_oscillate() {
-    let mut app = HeadlessApp::new(HeadlessBackend::WgpuAuto);
+    let mut app = HeadlessApp::new(HeadlessBackend::Auto);
     let win = app
         .create_window(
             "press-scale-edge",

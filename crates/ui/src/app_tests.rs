@@ -97,7 +97,7 @@ fn headless_utilities_closed_window_and_error_paths_covered() {
     };
     assert_eq!(zero.diff(&zero, 0).unwrap().mean_abs_diff, 0.0);
 
-    let mut hw = HeadlessApp::new(HeadlessBackend::WgpuHardware);
+    let mut hw = HeadlessApp::new(HeadlessBackend::Hardware);
     let _ = hw.create_window("hw", LogicalSize::new(px(32.0), px(32.0)), ScaleFactor::ONE);
 
     let mut app = HeadlessApp::default();
@@ -186,7 +186,7 @@ fn app_and_window_facade_dead_nodes_a11y_actions_and_editor_paths_covered() {
     assert_eq!(pacer.next_deadline_s(1.05, true), Some(1.05));
     assert!(pacer.next_deadline_s(1.002, true).unwrap() > 1.002);
 
-    let mut headless = HeadlessApp::new(HeadlessBackend::WgpuAuto);
+    let mut headless = HeadlessApp::new(HeadlessBackend::Auto);
     let wid = headless
         .create_window(
             "app-cov",
@@ -1148,7 +1148,7 @@ fn app_and_window_facade_dead_nodes_a11y_actions_and_editor_paths_covered() {
 
 #[test]
 fn stationary_pointer_hover_syncs_after_node_rebuild_and_ignores_never_entered_window() {
-    let mut app = HeadlessApp::new(HeadlessBackend::WgpuAuto);
+    let mut app = HeadlessApp::new(HeadlessBackend::Auto);
     let wid = app
         .create_window(
             "hover-sync",
@@ -1239,7 +1239,7 @@ fn stationary_pointer_hover_syncs_after_node_rebuild_and_ignores_never_entered_w
 
 #[test]
 fn set_image_identical_content_is_noop_and_keeps_frame_idle() {
-    let mut app = HeadlessApp::new(HeadlessBackend::WgpuAuto);
+    let mut app = HeadlessApp::new(HeadlessBackend::Auto);
     let wid = app
         .create_window(
             "image-noop",
@@ -1291,7 +1291,7 @@ fn capture_pointer_with_cursor_is_immediate_zero_cascade_and_clears_atomically()
         style::{Cursor, InheritValue, InheritedPatch},
     };
 
-    let mut app = HeadlessApp::new(HeadlessBackend::WgpuAuto);
+    let mut app = HeadlessApp::new(HeadlessBackend::Auto);
     let wid = app
         .create_window(
             "capture-cursor",
@@ -1417,7 +1417,7 @@ fn tooltip_delay_zero_idle_frames_warm_handoff_clamping_and_dismissal() {
         theme::{ControlSize, Theme},
     };
 
-    let mut app = HeadlessApp::new(HeadlessBackend::WgpuAuto);
+    let mut app = HeadlessApp::new(HeadlessBackend::Auto);
     let wid = app
         .create_window(
             "tooltip-test",
@@ -1656,7 +1656,7 @@ fn tint_only_icon_button_motion_only_fast_path_and_no_stale_color_override() {
         theme::{ControlSize, Theme},
     };
 
-    let mut app = HeadlessApp::new(HeadlessBackend::WgpuAuto);
+    let mut app = HeadlessApp::new(HeadlessBackend::Auto);
     let wid = app
         .create_window(
             "tint-btn",
@@ -1756,13 +1756,10 @@ fn rich_dynamic_tooltip_zero_unhovered_cost_live_updates_and_paint_only_recolor(
     use smol_str::SmolStr;
 
     use crate::{
-        kit::context::UiContext,
-        text::shaper::TextSpan,
-        theme::Theme,
-        tooltip::TooltipContent,
+        kit::context::UiContext, text::shaper::TextSpan, theme::Theme, tooltip::TooltipContent,
     };
 
-    let mut app = HeadlessApp::new(HeadlessBackend::WgpuAuto);
+    let mut app = HeadlessApp::new(HeadlessBackend::Auto);
     let wid = app
         .create_window(
             "rich-dyn-tip",
@@ -1893,14 +1890,11 @@ fn rich_dynamic_tooltip_zero_unhovered_cost_live_updates_and_paint_only_recolor(
 #[test]
 fn hide_overflow_children_single_pass_monotonic_no_oscillation_and_tooltip_dismiss() {
     use crate::{
-        headless::dump_dom_nodes,
-        kit::context::UiContext,
-        math::LogicalEdges,
-        theme::Theme,
+        headless::dump_dom_nodes, kit::context::UiContext, math::LogicalEdges, theme::Theme,
     };
 
     for scale in [1.0f32, 1.5f32] {
-        let mut app = HeadlessApp::new(HeadlessBackend::WgpuAuto);
+        let mut app = HeadlessApp::new(HeadlessBackend::Auto);
         let wid = app
             .create_window(
                 "overflow-hide",
@@ -1947,12 +1941,7 @@ fn hide_overflow_children_single_pass_monotonic_no_oscillation_and_tooltip_dismi
                         .align_center(),
                 );
                 ctx.set_tooltip(item, format!("Item {idx}"));
-                ctx.set_a11y(
-                    item,
-                    Role::GenericContainer,
-                    format!("Item {idx}"),
-                    None,
-                );
+                ctx.set_a11y(item, Role::GenericContainer, format!("Item {idx}"), None);
                 items.push(item);
             }
             let right = ctx.mount_box_plain(
@@ -1978,7 +1967,12 @@ fn hide_overflow_children_single_pass_monotonic_no_oscillation_and_tooltip_dismi
             assert!(app.step_window(wid, 16.0).unwrap().idle);
         }
 
-        let item2_pt = app.window(wid).unwrap().node_rect(items[2]).unwrap().center();
+        let item2_pt = app
+            .window(wid)
+            .unwrap()
+            .node_rect(items[2])
+            .unwrap()
+            .center();
         app.inject_input(
             wid,
             InputKind::PointerMove {
@@ -2009,7 +2003,9 @@ fn hide_overflow_children_single_pass_monotonic_no_oscillation_and_tooltip_dismi
         let strip_r = app.window(wid).unwrap().node_rect(strip).unwrap();
         for &id in &items[..2] {
             let r = app.window(wid).unwrap().node_rect(id).unwrap();
-            assert!(r.origin.x.0 + r.size.width.0 <= strip_r.origin.x.0 + strip_r.size.width.0 + 1.0);
+            assert!(
+                r.origin.x.0 + r.size.width.0 <= strip_r.origin.x.0 + strip_r.size.width.0 + 1.0
+            );
         }
         assert!(
             dump_dom_nodes(app.window(wid).unwrap())
@@ -2043,4 +2039,740 @@ fn hide_overflow_children_single_pass_monotonic_no_oscillation_and_tooltip_dismi
         app.step_window(wid, 16.0).unwrap();
         assert_eq!(vis_mask(&app), vec![true, true, true, true]);
     }
+}
+
+#[test]
+fn app_layout_and_scene_remaining_edge_branches_covered() {
+    use crate::{
+        animation::{Easing, MotionTable, PropertyKind, RepeatMode},
+        app::App,
+        chart::{ActiveBarGlow, ActiveBarGlowShape, ChartContent},
+        error::RenderError,
+        headless::{RenderStats, RgbaImage},
+        math::{LogicalPoint, LogicalSize, ScaleFactor, px},
+        render::types::RendererBackend,
+        resources::{DecodedImage, ImageContent, ResourceId},
+        scene::{BatchPlan, DisplayList, TexQuad, TexSource},
+        style::{LayoutStyle, NodeStateStyle, StateStyleTarget, VisualStyle},
+        text::{
+            atlas::GlyphAtlas,
+            edit::TextEditor,
+            shaper::{TextContent, TextShaper, TextSpan},
+        },
+        tree::{ChartNodeId, FocusPolicy, ImageNodeId, TextNodeId, WindowId},
+    };
+
+    struct FailBackend {
+        fail_motion: bool,
+    }
+    impl RendererBackend for FailBackend {
+        fn backend_name(&self) -> &'static str {
+            "fail"
+        }
+        fn completed_fence(&self) -> u64 {
+            0
+        }
+        fn render_frame(
+            &mut self,
+            _dl: &DisplayList,
+            _motion: &MotionTable,
+            _atlas: &mut GlyphAtlas,
+        ) -> Result<RenderStats, RenderError> {
+            if self.fail_motion {
+                Ok(RenderStats::default())
+            } else {
+                Err(RenderError::Surface("fail frame".into()))
+            }
+        }
+        fn render_motion_only(
+            &mut self,
+            _dl: &DisplayList,
+            _motion: &MotionTable,
+            _atlas: &mut GlyphAtlas,
+        ) -> Result<RenderStats, RenderError> {
+            Err(RenderError::Surface("fail motion".into()))
+        }
+        fn readback(&mut self) -> Result<RgbaImage, RenderError> {
+            Err(RenderError::Readback("fail".into()))
+        }
+    }
+
+    let mut app = App::new();
+    assert!(!app.flush_window_layout(WindowId::new(999_999, 1)));
+    let wid = app.create_window(
+        "edges",
+        LogicalSize::new(px(240.0), px(160.0)),
+        ScaleFactor::ONE,
+    );
+    let (node, dead, ed) = {
+        let w = app.window_mut(wid).unwrap();
+        let root = w.root();
+        let dead = w
+            .create_box(root, LayoutStyle::default(), VisualStyle::default())
+            .unwrap();
+        w.remove_node(dead);
+
+        let node = w
+            .create_box(
+                root,
+                LayoutStyle::default().size(px(40.0), px(40.0)),
+                VisualStyle::default().with_radius(px(20.0)),
+            )
+            .unwrap();
+
+        let _ = w.animate_scalar_phase_locked(
+            None,
+            PropertyKind::Opacity,
+            0.0,
+            1.0,
+            1.0,
+            Easing::Linear,
+        );
+        let _ = w.animate_color(
+            None,
+            PropertyKind::Fill,
+            Color::BLACK,
+            Color::WHITE,
+            0.2,
+            Easing::Linear,
+            RepeatMode::Once,
+            0.0,
+        );
+        assert!(!w.set_motion_scalar(dead, PropertyKind::TranslateX, 1.0));
+        assert!(w.set_motion_scalar(node, PropertyKind::TranslateX, 2.0));
+        assert!(!w.set_motion_scalar(node, PropertyKind::TranslateX, 2.0));
+        assert!(w.clear_motion_property(node, PropertyKind::TranslateX));
+        assert!(!w.clear_motion_property(node, PropertyKind::TranslateX));
+        w.cancel_node_animations(node);
+
+        let txt = w
+            .create_text(
+                root,
+                TextNodeId(7001),
+                LayoutStyle::default().size(px(60.0), px(20.0)),
+                VisualStyle::default(),
+                TextContent::plain("abc"),
+            )
+            .unwrap();
+        w.update_text_spans_paint_only(txt, vec![]);
+        w.update_text_spans_paint_only(
+            txt,
+            vec![TextSpan {
+                start: 0,
+                end: 3,
+                color: Some(Color::WHITE),
+                font_weight: None,
+                font_slant: None,
+                underline: None,
+            }],
+        );
+        w.update_text_spans_paint_only(node, vec![]);
+
+        let st_hover = NodeStateStyle::default().with_hover(StateStyleTarget {
+            fill: Some(Color::WHITE),
+            ..Default::default()
+        });
+        w.set_state_style(node, st_hover.clone());
+        w.set_state_style(node, st_hover);
+
+        let col_clip = w
+            .create_box(
+                root,
+                LayoutStyle::default()
+                    .column()
+                    .size(px(80.0), px(30.0))
+                    .hide_overflow_children(),
+                VisualStyle::default(),
+            )
+            .unwrap();
+        let _ = w.create_box(
+            col_clip,
+            LayoutStyle::default().display_none(),
+            VisualStyle::default(),
+        );
+        let _ = w.create_box(
+            col_clip,
+            LayoutStyle::default()
+                .absolute()
+                .inset_xy(px(0.0), px(0.0))
+                .size(px(10.0), px(10.0)),
+            VisualStyle::default(),
+        );
+        let _ = w.create_box(
+            col_clip,
+            LayoutStyle::default().size(px(40.0), px(20.0)),
+            VisualStyle::default(),
+        );
+        let _ = w.create_box(
+            col_clip,
+            LayoutStyle::default().size(px(40.0), px(20.0)),
+            VisualStyle::default(),
+        );
+
+        let zero_parent = w
+            .create_box(
+                root,
+                LayoutStyle::default().size(px(0.0), px(0.0)),
+                VisualStyle::default(),
+            )
+            .unwrap();
+        let img_a = Arc::new(DecodedImage::from_linear_premul_srgba8(
+            4,
+            4,
+            Bytes::from(vec![255u8; 4 * 4 * 4]),
+        ));
+        let img_b = Arc::new(DecodedImage::from_linear_premul_srgba8(
+            4,
+            4,
+            Bytes::from(vec![255u8; 4 * 4 * 4]),
+        ));
+        let _ = w.create_image(
+            zero_parent,
+            ImageNodeId(7002),
+            LayoutStyle::default().size(px(4.0), px(4.0)),
+            VisualStyle::default(),
+            ImageContent::new(ResourceId(7701), Arc::clone(&img_a)),
+        );
+        let _ = w.create_image(
+            root,
+            ImageNodeId(7003),
+            LayoutStyle::default().size(px(12.0), px(12.0)),
+            VisualStyle::default(),
+            ImageContent::new(ResourceId(7702), img_a),
+        );
+        let _ = w.create_image(
+            root,
+            ImageNodeId(7004),
+            LayoutStyle::default().size(px(12.0), px(12.0)),
+            VisualStyle::default(),
+            ImageContent::new(ResourceId(7702), img_b),
+        );
+        let orphan_img = w
+            .create_image(
+                root,
+                ImageNodeId(7005),
+                LayoutStyle::default().size(px(12.0), px(12.0)),
+                VisualStyle::default(),
+                ImageContent::new(
+                    ResourceId(7703),
+                    Arc::new(DecodedImage::from_linear_premul_srgba8(
+                        2,
+                        2,
+                        Bytes::from(vec![255u8; 16]),
+                    )),
+                ),
+            )
+            .unwrap();
+        w.images_mut().remove(&orphan_img);
+
+        let mut glow_only = ChartContent::new();
+        glow_only.push_active_glow(ActiveBarGlow {
+            shape: ActiveBarGlowShape::SegmentTip {
+                tip: LogicalPoint::new(px(10.0), px(10.0)),
+                tip_radius: 2.0,
+                stroke_width: 1.0,
+                seg1_start: None,
+                seg2_start: None,
+            },
+            color: Color::WHITE,
+            inner_sigma: 2.0,
+            outer_sigma: 6.0,
+            inner_alpha: 0.5,
+            outer_alpha: 0.3,
+        });
+        let _ = w.create_chart(
+            root,
+            ChartNodeId(7006),
+            LayoutStyle::default().size(px(40.0), px(40.0)),
+            VisualStyle::default(),
+            glow_only,
+        );
+
+        let ed = w
+            .create_text(
+                root,
+                TextNodeId(7007),
+                LayoutStyle::default().size(px(80.0), px(20.0)),
+                VisualStyle::default(),
+                TextContent::plain("hi"),
+            )
+            .unwrap();
+        w.set_focus_policy(ed, FocusPolicy::TabStop);
+        w.insert_editor(ed, TextEditor::new());
+        w.focus_node(ed, true);
+        assert!(w.interaction().pointer_capture_cursor().is_none());
+        let _ = w.interaction().last_pointer_pos();
+        (node, dead, ed)
+    };
+    let _ = dead;
+
+    let mut sh = TextShaper::new();
+    {
+        let w = app.window_mut(wid).unwrap();
+        w.flush_layout(&mut sh);
+        w.capture_pointer(node);
+        w.release_pointer(node);
+        let _ = w.flush_layout(&mut sh);
+    }
+
+    let mut fail_frame = FailBackend { fail_motion: false };
+    assert!(
+        app.step_window_with(wid, 0.016, 0.016, &mut fail_frame)
+            .is_err()
+    );
+
+    let mut fail_motion = FailBackend { fail_motion: true };
+    app.step_window_with(wid, 0.032, 0.016, &mut fail_motion)
+        .unwrap();
+    {
+        let w = app.window_mut(wid).unwrap();
+        w.handle_input(&InputKind::PointerMove {
+            position: LogicalPoint::new(px(10.0), px(10.0)),
+            modifiers: Modifiers::empty(),
+        });
+        w.reconcile_interactive_states();
+        w.set_state_style(node, NodeStateStyle::default());
+        let _ = w.set_motion_scalar(node, PropertyKind::TranslateX, 3.0);
+        let _ = ed;
+    }
+    let _ = app.step_window_with(wid, 0.700, 0.668, &mut fail_motion);
+    app.window_mut(wid)
+        .unwrap()
+        .set_motion_scalar(node, PropertyKind::TranslateX, 6.0);
+    assert!(
+        app.step_window_with(wid, 0.716, 0.016, &mut fail_motion)
+            .is_err()
+    );
+
+    let mut dl = DisplayList::default();
+    dl.reset([64, 64], Color::BLACK);
+    dl.emit_tex_quad(
+        TexQuad {
+            rect: [0.0, 0.0, 0.0, 0.0],
+            uv: [0.0, 0.0, 1.0, 1.0],
+            color: [1.0; 4],
+            radii: [0.0; 4],
+            meta: [0, 0, TexQuad::MODE_IMAGE, 0],
+        },
+        TexSource::Atlas(0),
+    );
+    let mut bp = BatchPlan::default();
+    bp.rebuild(&dl, None);
+
+    let mut happ = HeadlessApp::new(HeadlessBackend::Auto);
+    let hwid = happ
+        .create_window(
+            "app-tooltip-lib-cov",
+            LogicalSize::new(px(320.0), px(240.0)),
+            ScaleFactor::ONE,
+        )
+        .unwrap();
+    let dyn_tip: std::rc::Rc<std::cell::RefCell<Option<crate::tooltip::TooltipContent>>> =
+        std::rc::Rc::new(std::cell::RefCell::new(Some(
+            crate::tooltip::TooltipContent::plain("D1"),
+        )));
+    let (hnode, tip1, tip2, tip_dyn, mover, hdead, dirty_rm) = {
+        let w = happ.window_mut(hwid).unwrap();
+        let r = w.root();
+        let hdead = w
+            .create_box(r, LayoutStyle::default(), VisualStyle::default())
+            .unwrap();
+        w.remove_node(hdead);
+        w.set_tooltip_content(hdead, Some(crate::tooltip::TooltipContent::plain("dead")));
+
+        let hnode = w
+            .create_box(
+                r,
+                LayoutStyle::default()
+                    .absolute()
+                    .inset_xy(px(10.0), px(10.0))
+                    .size(px(40.0), px(30.0)),
+                VisualStyle::default().with_background(Color::hex(0x223344)),
+            )
+            .unwrap();
+        w.set_state_style(
+            hnode,
+            NodeStateStyle::default().with_hover(StateStyleTarget {
+                fill: Some(Color::WHITE),
+                ..Default::default()
+            }),
+        );
+        let _ = w.animate_scalar_phase_locked(
+            Some(hnode),
+            PropertyKind::Opacity,
+            0.5,
+            1.0,
+            1.0,
+            Easing::Linear,
+        );
+        let _ = w.animate_color(
+            Some(hnode),
+            PropertyKind::BorderColor,
+            Color::BLACK,
+            Color::WHITE,
+            0.2,
+            Easing::Linear,
+            RepeatMode::Once,
+            0.0,
+        );
+        w.cancel_node_animations(hnode);
+
+        let tip1 = w
+            .create_box(
+                r,
+                LayoutStyle::default()
+                    .absolute()
+                    .inset_xy(px(10.0), px(60.0))
+                    .size(px(60.0), px(30.0)),
+                VisualStyle::default(),
+            )
+            .unwrap();
+        let tip2 = w
+            .create_box(
+                r,
+                LayoutStyle::default()
+                    .absolute()
+                    .inset_xy(px(90.0), px(60.0))
+                    .size(px(60.0), px(30.0)),
+                VisualStyle::default(),
+            )
+            .unwrap();
+        let tip_dyn = w
+            .create_box(
+                r,
+                LayoutStyle::default()
+                    .absolute()
+                    .inset_xy(px(170.0), px(60.0))
+                    .size(px(60.0), px(30.0)),
+                VisualStyle::default(),
+            )
+            .unwrap();
+        w.set_tooltip(tip1, Some(smol_str::SmolStr::new_static("T1")));
+        w.set_tooltip(tip2, Some(smol_str::SmolStr::new_static("T2")));
+        let dt = std::rc::Rc::clone(&dyn_tip);
+        w.set_dynamic_tooltip(tip_dyn, move || dt.borrow().clone());
+
+        let mover = w
+            .create_box(
+                r,
+                LayoutStyle::default()
+                    .absolute()
+                    .inset_xy(px(10.0), px(150.0))
+                    .size(px(40.0), px(30.0)),
+                VisualStyle::default().with_background(Color::hex(0x334455)),
+            )
+            .unwrap();
+        let dirty_rm = w
+            .create_box(
+                r,
+                LayoutStyle::default()
+                    .absolute()
+                    .inset_xy(px(260.0), px(150.0))
+                    .size(px(20.0), px(20.0)),
+                VisualStyle::default(),
+            )
+            .unwrap();
+        (hnode, tip1, tip2, tip_dyn, mover, hdead, dirty_rm)
+    };
+    let _ = hdead;
+    happ.step_window(hwid, 16.0).unwrap();
+
+    happ.inject_input(
+        hwid,
+        InputKind::PointerMove {
+            position: LogicalPoint::new(px(20.0), px(20.0)),
+            modifiers: Modifiers::empty(),
+        },
+    );
+    happ.step_window(hwid, 16.0).unwrap();
+    {
+        let w = happ.window_mut(hwid).unwrap();
+        w.set_state_style(hnode, NodeStateStyle::default());
+        w.mark_paint_dirty(dirty_rm);
+        w.remove_node(dirty_rm);
+        w.mark_paint_dirty(hnode);
+    }
+    happ.step_window(hwid, 16.0).unwrap();
+
+    happ.inject_input(
+        hwid,
+        InputKind::PointerMove {
+            position: LogicalPoint::new(px(70.0), px(165.0)),
+            modifiers: Modifiers::empty(),
+        },
+    );
+    {
+        let w = happ.window_mut(hwid).unwrap();
+        let _ = w.animate_scalar(
+            Some(mover),
+            PropertyKind::TranslateX,
+            0.0,
+            60.0,
+            TransitionCurve::Timed {
+                duration_s: 0.05,
+                easing: Easing::Linear,
+                repeat: RepeatMode::Once,
+            },
+            0.0,
+        );
+    }
+    happ.step_window(hwid, 16.0).unwrap();
+    happ.step_window(hwid, 60.0).unwrap();
+
+    happ.inject_input(
+        hwid,
+        InputKind::PointerMove {
+            position: LogicalPoint::new(px(30.0), px(75.0)),
+            modifiers: Modifiers::empty(),
+        },
+    );
+    happ.inject_input(
+        hwid,
+        InputKind::PointerMove {
+            position: LogicalPoint::new(px(110.0), px(75.0)),
+            modifiers: Modifiers::empty(),
+        },
+    );
+    happ.step_window(hwid, 500.0).unwrap();
+    let (_, tip2_root) = happ
+        .window(hwid)
+        .unwrap()
+        .active_tooltip()
+        .expect("t2 visible");
+    {
+        let w = happ.window_mut(hwid).unwrap();
+        w.refresh_active_tooltip();
+        assert!(w.resolve_tooltip(hnode).is_none());
+        let dis_child = w
+            .create_box(
+                tip1,
+                LayoutStyle::default().size(px(20.0), px(20.0)),
+                VisualStyle::default(),
+            )
+            .unwrap();
+        let _ = w.set_inherited_patch(
+            dis_child,
+            InheritedPatch {
+                enabled: InheritValue::Value(false),
+                ..Default::default()
+            },
+        );
+        let hide_child = w
+            .create_box(
+                tip2,
+                LayoutStyle::default().size(px(20.0), px(20.0)),
+                VisualStyle::default(),
+            )
+            .unwrap();
+        let _ = (dis_child, hide_child);
+    }
+    happ.step_window(hwid, 16.0).unwrap();
+    happ.window_mut(hwid).unwrap().remove_node(tip2_root);
+    assert!(happ.window(hwid).unwrap().active_tooltip().is_none());
+    happ.step_window(hwid, 400.0).unwrap();
+
+    happ.inject_input(
+        hwid,
+        InputKind::PointerMove {
+            position: LogicalPoint::new(px(15.0), px(65.0)),
+            modifiers: Modifiers::empty(),
+        },
+    );
+    happ.step_window(hwid, 500.0).unwrap();
+    let (_, tip_root) = happ
+        .window(hwid)
+        .unwrap()
+        .active_tooltip()
+        .expect("t1 visible");
+    {
+        let w = happ.window_mut(hwid).unwrap();
+        let st = crate::tooltip::TooltipStyle {
+            font_size: px(13.0),
+            ..Default::default()
+        };
+        w.set_tooltip_style(st);
+        w.set_tooltip_content(tip1, Some(crate::tooltip::TooltipContent::plain("T1")));
+        w.set_pointer_transparent(tip_root, false);
+        let _ = w.set_inherited_patch(
+            tip_root,
+            InheritedPatch {
+                pointer_events: InheritValue::Value(true),
+                ..Default::default()
+            },
+        );
+    }
+    happ.step_window(hwid, 16.0).unwrap();
+    let tip_r = happ.window(hwid).unwrap().node_rect(tip_root).unwrap();
+    happ.inject_input(
+        hwid,
+        InputKind::PointerMove {
+            position: LogicalPoint::new(px(tip_r.origin.x.0 + 4.0), px(tip_r.origin.y.0 + 4.0)),
+            modifiers: Modifiers::empty(),
+        },
+    );
+    happ.step_window(hwid, 400.0).unwrap();
+
+    happ.inject_input(
+        hwid,
+        InputKind::PointerMove {
+            position: LogicalPoint::new(px(95.0), px(65.0)),
+            modifiers: Modifiers::empty(),
+        },
+    );
+    happ.step_window(hwid, 500.0).unwrap();
+    assert!(happ.window(hwid).unwrap().active_tooltip().is_some());
+    {
+        let w = happ.window_mut(hwid).unwrap();
+        let hide_child = w.first_child(tip2).unwrap();
+        let _ = w.set_layout_style(hide_child, LayoutStyle::default().display_none());
+    }
+    happ.step_window(hwid, 16.0).unwrap();
+
+    *dyn_tip.borrow_mut() = None;
+    happ.inject_input(
+        hwid,
+        InputKind::PointerMove {
+            position: LogicalPoint::new(px(190.0), px(75.0)),
+            modifiers: Modifiers::empty(),
+        },
+    );
+    assert!(happ.window(hwid).unwrap().active_tooltip().is_none());
+
+    happ.step_window(hwid, 400.0).unwrap();
+    *dyn_tip.borrow_mut() = Some(crate::tooltip::TooltipContent::plain("D1"));
+    happ.inject_input(
+        hwid,
+        InputKind::PointerMove {
+            position: LogicalPoint::new(px(190.0), px(75.0)),
+            modifiers: Modifiers::empty(),
+        },
+    );
+    happ.step_window(hwid, 500.0).unwrap();
+    assert!(happ.window(hwid).unwrap().active_tooltip().is_some());
+    *dyn_tip.borrow_mut() = Some(crate::tooltip::TooltipContent::plain("D1-updated"));
+    happ.inject_input(
+        hwid,
+        InputKind::PointerMove {
+            position: LogicalPoint::new(px(192.0), px(75.0)),
+            modifiers: Modifiers::empty(),
+        },
+    );
+    assert!(happ.window(hwid).unwrap().active_tooltip().is_some());
+    *dyn_tip.borrow_mut() = None;
+    happ.inject_input(
+        hwid,
+        InputKind::PointerMove {
+            position: LogicalPoint::new(px(194.0), px(75.0)),
+            modifiers: Modifiers::empty(),
+        },
+    );
+    assert!(happ.window(hwid).unwrap().active_tooltip().is_none());
+
+    happ.step_window(hwid, 400.0).unwrap();
+    happ.inject_input(
+        hwid,
+        InputKind::PointerMove {
+            position: LogicalPoint::new(px(190.0), px(75.0)),
+            modifiers: Modifiers::empty(),
+        },
+    );
+    happ.step_window(hwid, 500.0).unwrap();
+    assert!(happ.window(hwid).unwrap().active_tooltip().is_none());
+
+    *dyn_tip.borrow_mut() = Some(crate::tooltip::TooltipContent::plain("D2"));
+    happ.inject_input(
+        hwid,
+        InputKind::PointerMove {
+            position: LogicalPoint::new(px(110.0), px(75.0)),
+            modifiers: Modifiers::empty(),
+        },
+    );
+    happ.step_window(hwid, 500.0).unwrap();
+    assert!(happ.window(hwid).unwrap().active_tooltip().is_some());
+
+    happ.inject_input(
+        hwid,
+        InputKind::PointerMove {
+            position: LogicalPoint::new(px(300.0), px(10.0)),
+            modifiers: Modifiers::empty(),
+        },
+    );
+    happ.step_window(hwid, 50.0).unwrap();
+    *dyn_tip.borrow_mut() = None;
+    happ.inject_input(
+        hwid,
+        InputKind::PointerMove {
+            position: LogicalPoint::new(px(190.0), px(75.0)),
+            modifiers: Modifiers::empty(),
+        },
+    );
+    assert!(happ.window(hwid).unwrap().active_tooltip().is_none());
+    *dyn_tip.borrow_mut() = Some(crate::tooltip::TooltipContent::plain("DWarm"));
+    happ.inject_input(
+        hwid,
+        InputKind::PointerMove {
+            position: LogicalPoint::new(px(192.0), px(75.0)),
+            modifiers: Modifiers::empty(),
+        },
+    );
+    assert!(happ.window(hwid).unwrap().active_tooltip().is_some());
+
+    {
+        let w = happ.window_mut(hwid).unwrap();
+        let _ = w.set_layout_style(tip_dyn, LayoutStyle::default().display_none());
+    }
+    happ.step_window(hwid, 16.0).unwrap();
+    assert!(happ.window(hwid).unwrap().active_tooltip().is_none());
+
+    {
+        let w = happ.window_mut(hwid).unwrap();
+        let _ = w.set_layout_style(
+            tip_dyn,
+            LayoutStyle::default()
+                .absolute()
+                .inset_xy(px(170.0), px(60.0))
+                .size(px(60.0), px(30.0)),
+        );
+    }
+    happ.step_window(hwid, 16.0).unwrap();
+    {
+        let w = happ.window_mut(hwid).unwrap();
+        w.handle_input(&InputKind::PointerMove {
+            position: LogicalPoint::new(px(190.0), px(75.0)),
+            modifiers: Modifiers::empty(),
+        });
+        w.remove_node(tip_dyn);
+        w.handle_input(&InputKind::PointerMove {
+            position: LogicalPoint::new(px(110.0), px(75.0)),
+            modifiers: Modifiers::empty(),
+        });
+        w.clear_tooltip(tip2);
+        w.set_tooltip(tip2, Some(smol_str::SmolStr::new_static("T2")));
+        w.handle_input(&InputKind::PointerMove {
+            position: LogicalPoint::new(px(111.0), px(75.0)),
+            modifiers: Modifiers::empty(),
+        });
+    }
+    happ.step_window(hwid, 500.0).unwrap();
+    {
+        let w = happ.window_mut(hwid).unwrap();
+        assert!(w.active_tooltip().is_some());
+        w.set_tooltip(tip2, Some(smol_str::SmolStr::new_static("T2-changed")));
+        assert!(w.active_tooltip().is_some());
+        w.clear_tooltip(tip2);
+        assert!(w.active_tooltip().is_none());
+        w.set_tooltip(tip2, Some(smol_str::SmolStr::new_static("T2-again")));
+        w.handle_input(&InputKind::PointerMove {
+            position: LogicalPoint::new(px(112.0), px(75.0)),
+            modifiers: Modifiers::empty(),
+        });
+    }
+    happ.step_window(hwid, 500.0).unwrap();
+    {
+        let w = happ.window_mut(hwid).unwrap();
+        let _ = w.set_layout_style(tip2, LayoutStyle::default().display_none());
+        w.refresh_active_tooltip();
+        assert!(w.active_tooltip().is_none());
+    }
+    let _ = tip1;
 }

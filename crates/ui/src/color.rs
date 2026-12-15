@@ -98,12 +98,8 @@ pub const fn srgb_f32_to_linear(x: f32) -> f32 {
     } else if x > 0.0 {
         let pos = x * 255.0;
         let idx = pos as usize;
-        if idx >= 255 {
-            1.0
-        } else {
-            let lo = SRGB_TO_LINEAR_LUT[idx];
-            lo + (SRGB_TO_LINEAR_LUT[idx + 1] - lo) * (pos - idx as f32)
-        }
+        let lo = SRGB_TO_LINEAR_LUT[idx];
+        lo + (SRGB_TO_LINEAR_LUT[idx + 1] - lo) * (pos - idx as f32)
     } else {
         0.0
     }
