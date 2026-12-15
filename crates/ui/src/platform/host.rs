@@ -1,10 +1,30 @@
+use parking_lot::Mutex;
+
 use crate::{
     error::EngineError,
     runtime::types::{WindowConfig, WindowDelegate},
 };
 
-pub(crate) fn spawn_detached(program: &str, args: &[&str]) {
+static SPAWN_DETACHED_FN: Mutex<fn(&str, &[&str])> = Mutex::new(real_spawn_detached);
+
+pub(crate) fn real_spawn_detached(program: &str, args: &[&str]) {
     let _ = std::process::Command::new(program).args(args).spawn();
+}
+
+pub(crate) fn replace_spawn_detached(f: fn(&str, &[&str])) -> fn(&str, &[&str]) {
+    std::mem::replace(&mut *SPAWN_DETACHED_FN.lock(), f)
+}
+
+pub(crate) fn spawn_detached(program: &str, args: &[&str]) {
+    let f = *SPAWN_DETACHED_FN.lock();
+    f(program, args);
+}
+
+pub(crate) fn is_allowed_external_url(url: &str) -> bool {
+    let trimmed = url.trim();
+    !trimmed.is_empty()
+        && !trimmed.chars().any(char::is_control)
+        && (trimmed.starts_with("http://") || trimmed.starts_with("https://"))
 }
 
 pub(crate) fn open_external_url_cmd(url: &str) -> (&'static str, Vec<&str>) {
@@ -23,7 +43,11 @@ pub(crate) fn open_external_url_cmd(url: &str) -> (&'static str, Vec<&str>) {
 }
 
 pub(crate) fn open_external_url(url: &str) {
-    let (program, args) = open_external_url_cmd(url);
+    let trimmed = url.trim();
+    if !is_allowed_external_url(trimmed) {
+        return;
+    }
+    let (program, args) = open_external_url_cmd(trimmed);
     spawn_detached(program, &args);
 }
 

@@ -9,8 +9,26 @@ use objc2_app_kit::{
     NSEventType,
 };
 use objc2_foundation::{MainThreadMarker, NSDate, NSDefaultRunLoopMode, NSPoint};
+use parking_lot::Mutex;
 
 use crate::{error::PlatformError, runtime::types::Dispatcher};
+
+static ACTIVATION_POLICY_FN: Mutex<fn() -> NSApplicationActivationPolicy> =
+    Mutex::new(default_activation_policy);
+
+pub(crate) fn default_activation_policy() -> NSApplicationActivationPolicy {
+    NSApplicationActivationPolicy::Regular
+}
+
+pub(crate) fn stealth_activation_policy() -> NSApplicationActivationPolicy {
+    NSApplicationActivationPolicy::Accessory
+}
+
+pub(crate) fn replace_activation_policy(
+    f: fn() -> NSApplicationActivationPolicy,
+) -> fn() -> NSApplicationActivationPolicy {
+    std::mem::replace(&mut *ACTIVATION_POLICY_FN.lock(), f)
+}
 
 pub struct MacOsEventLoop {
     app: Retained<NSApplication>,
@@ -24,7 +42,7 @@ impl MacOsEventLoop {
             .ok_or_else(|| PlatformError::Init("macOS event loop requires main thread".into()))
             .map(|mtm| {
                 let app = NSApplication::sharedApplication(mtm);
-                app.setActivationPolicy(NSApplicationActivationPolicy::Regular);
+                app.setActivationPolicy((*ACTIVATION_POLICY_FN.lock())());
                 app.finishLaunching();
                 let woken = Arc::new(AtomicBool::new(false));
                 let woken_flag = Arc::clone(&woken);

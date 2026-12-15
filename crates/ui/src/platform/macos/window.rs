@@ -174,6 +174,32 @@ pub fn apply_macos_cursor(cursor: Cursor) {
     c.set();
 }
 
+static WINDOW_ORIGIN_FN: Mutex<fn() -> NSPoint> = Mutex::new(default_window_origin);
+static POST_CREATE_FN: Mutex<fn(&NSWindow)> = Mutex::new(noop_post_create);
+
+pub(crate) fn default_window_origin() -> NSPoint {
+    NSPoint::new(0.0, 0.0)
+}
+
+pub(crate) fn stealth_window_origin() -> NSPoint {
+    NSPoint::new(-20000.0, -20000.0)
+}
+
+pub(crate) fn replace_window_origin(f: fn() -> NSPoint) -> fn() -> NSPoint {
+    std::mem::replace(&mut *WINDOW_ORIGIN_FN.lock(), f)
+}
+
+pub(crate) fn noop_post_create(_window: &NSWindow) {}
+
+pub(crate) fn stealth_post_create(window: &NSWindow) {
+    window.setAlphaValue(0.0);
+    window.setIgnoresMouseEvents(true);
+}
+
+pub(crate) fn replace_post_create(f: fn(&NSWindow)) -> fn(&NSWindow) {
+    std::mem::replace(&mut *POST_CREATE_FN.lock(), f)
+}
+
 pub struct MacOsWindow {
     window: Retained<NSWindow>,
     view: Retained<KytrixView>,
@@ -207,7 +233,7 @@ impl MacOsWindow {
                     mask |= NSWindowStyleMask::FullSizeContentView;
                 }
                 let rect = NSRect::new(
-                    NSPoint::new(0.0, 0.0),
+                    (*WINDOW_ORIGIN_FN.lock())(),
                     NSSize::new(
                         f64::from(config.size.width.0.max(1.0)),
                         f64::from(config.size.height.0.max(1.0)),
@@ -251,6 +277,7 @@ impl MacOsWindow {
                 view.setWantsLayer(true);
                 let scale = ScaleFactor::new(window.backingScaleFactor() as f32);
                 window.setContentView(Some(&view));
+                (*POST_CREATE_FN.lock())(&window);
                 window.makeKeyAndOrderFront(None);
                 let view_ptr = Retained::as_ptr(&view) as *mut c_void;
                 let a11y = unsafe { MacOsA11yAdapter::new(view_ptr, true, dispatcher) };

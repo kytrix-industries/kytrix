@@ -1,26 +1,27 @@
-use objc2_app_kit::{NSPasteboard, NSPasteboardTypeString};
-use objc2_foundation::NSString;
+use parking_lot::Mutex;
 
-use crate::{error::PlatformError, platform::types::Clipboard};
+use crate::{
+    error::PlatformError,
+    platform::{macos::clipboard_ffi::real_pasteboard_ops, types::Clipboard},
+};
 
-pub(crate) trait PasteboardOps {
+pub(crate) trait PasteboardOps: Sync {
     fn read_string(&self) -> Option<String>;
     fn write_string(&self, text: &str) -> bool;
 }
 
-pub(crate) struct RealPasteboardOps;
+static PASTEBOARD_OPS_FN: Mutex<fn() -> &'static dyn PasteboardOps> =
+    Mutex::new(real_pasteboard_ops);
 
-impl PasteboardOps for RealPasteboardOps {
-    fn read_string(&self) -> Option<String> {
-        let pb = NSPasteboard::generalPasteboard();
-        unsafe { pb.stringForType(NSPasteboardTypeString) }.map(|s| s.to_string())
-    }
-    fn write_string(&self, text: &str) -> bool {
-        let pb = NSPasteboard::generalPasteboard();
-        pb.clearContents();
-        let ns = NSString::from_str(text);
-        unsafe { pb.setString_forType(&ns, NSPasteboardTypeString) }
-    }
+pub(crate) fn replace_pasteboard_ops(
+    f: fn() -> &'static dyn PasteboardOps,
+) -> fn() -> &'static dyn PasteboardOps {
+    std::mem::replace(&mut *PASTEBOARD_OPS_FN.lock(), f)
+}
+
+fn active_pasteboard_ops() -> &'static dyn PasteboardOps {
+    let f = *PASTEBOARD_OPS_FN.lock();
+    f()
 }
 
 pub(crate) fn clipboard_get_text(ops: &dyn PasteboardOps) -> Result<String, PlatformError> {
@@ -48,9 +49,9 @@ impl MacOsClipboard {
 
 impl Clipboard for MacOsClipboard {
     fn get_text(&mut self) -> Result<String, PlatformError> {
-        clipboard_get_text(&RealPasteboardOps)
+        clipboard_get_text(active_pasteboard_ops())
     }
     fn set_text(&mut self, text: &str) -> Result<(), PlatformError> {
-        clipboard_set_text(&RealPasteboardOps, text)
+        clipboard_set_text(active_pasteboard_ops(), text)
     }
 }

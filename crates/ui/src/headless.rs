@@ -4925,13 +4925,205 @@ pub fn verify_window_interaction_headless() {
     }
 }
 
+static HOST_ISOLATION_LOCK: parking_lot::Mutex<()> = parking_lot::Mutex::new(());
+static CAPTURED_SPAWNS: parking_lot::Mutex<Vec<(String, Vec<String>)>> =
+    parking_lot::Mutex::new(Vec::new());
+
+fn record_spawn_detached(program: &str, args: &[&str]) {
+    CAPTURED_SPAWNS.lock().push((
+        program.to_owned(),
+        args.iter().map(|s| (*s).to_owned()).collect(),
+    ));
+}
+
+#[cfg(target_os = "windows")]
+static MEMORY_WIN32_CLIPBOARD: parking_lot::Mutex<String> = parking_lot::Mutex::new(String::new());
+
+#[cfg(target_os = "windows")]
+struct MemoryWin32ClipboardApi;
+
+#[cfg(target_os = "windows")]
+impl crate::platform::windows::clipboard::ClipboardApi for MemoryWin32ClipboardApi {
+    fn open(&self, _: windows::Win32::Foundation::HWND) -> bool {
+        true
+    }
+    fn close(&self) {}
+    fn empty(&self) -> Result<(), crate::error::PlatformError> {
+        MEMORY_WIN32_CLIPBOARD.lock().clear();
+        Ok(())
+    }
+    fn get_unicode_text(&self) -> Result<String, crate::error::PlatformError> {
+        Ok(MEMORY_WIN32_CLIPBOARD.lock().clone())
+    }
+    fn set_unicode_text(&self, wide: &[u16]) -> Result<(), crate::error::PlatformError> {
+        let len = wide.iter().take_while(|&&c| c != 0).count();
+        *MEMORY_WIN32_CLIPBOARD.lock() = String::from_utf16_lossy(&wide[..len]);
+        Ok(())
+    }
+}
+
+#[cfg(target_os = "windows")]
+fn memory_win32_clipboard_api() -> &'static dyn crate::platform::windows::clipboard::ClipboardApi {
+    &MemoryWin32ClipboardApi
+}
+
+#[cfg(target_os = "macos")]
+static MEMORY_MACOS_PASTEBOARD: parking_lot::Mutex<Option<String>> = parking_lot::Mutex::new(None);
+
+#[cfg(target_os = "macos")]
+struct MemoryMacOsPasteboardOps;
+
+#[cfg(target_os = "macos")]
+impl crate::platform::macos::clipboard::PasteboardOps for MemoryMacOsPasteboardOps {
+    fn read_string(&self) -> Option<String> {
+        MEMORY_MACOS_PASTEBOARD.lock().clone()
+    }
+    fn write_string(&self, text: &str) -> bool {
+        *MEMORY_MACOS_PASTEBOARD.lock() = Some(text.to_owned());
+        true
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn memory_macos_pasteboard_ops() -> &'static dyn crate::platform::macos::clipboard::PasteboardOps {
+    &MemoryMacOsPasteboardOps
+}
+
+#[doc(hidden)]
+pub struct HostIsolationGuard {
+    prev_spawn: fn(&str, &[&str]),
+    #[cfg(target_os = "windows")]
+    prev_clipboard: fn() -> &'static dyn crate::platform::windows::clipboard::ClipboardApi,
+    #[cfg(target_os = "windows")]
+    prev_show_window: fn(
+        windows::Win32::Foundation::HWND,
+        windows::Win32::UI::WindowsAndMessaging::SHOW_WINDOW_CMD,
+    ),
+    #[cfg(target_os = "windows")]
+    prev_create_config: crate::platform::windows::window::Win32CreateConfigFn,
+    #[cfg(target_os = "windows")]
+    prev_post_create: crate::platform::windows::window::Win32PostCreateFn,
+    #[cfg(target_os = "macos")]
+    prev_pasteboard: fn() -> &'static dyn crate::platform::macos::clipboard::PasteboardOps,
+    #[cfg(target_os = "macos")]
+    prev_activation_policy: fn() -> objc2_app_kit::NSApplicationActivationPolicy,
+    #[cfg(target_os = "macos")]
+    prev_window_origin: fn() -> objc2_foundation::NSPoint,
+    #[cfg(target_os = "macos")]
+    prev_post_create: fn(&objc2_app_kit::NSWindow),
+    lock_guard: Option<parking_lot::MutexGuard<'static, ()>>,
+}
+
+impl HostIsolationGuard {
+    pub fn enter() -> Self {
+        let lock_guard = HOST_ISOLATION_LOCK.lock();
+        CAPTURED_SPAWNS.lock().clear();
+        let prev_spawn = crate::platform::host::replace_spawn_detached(record_spawn_detached);
+        #[cfg(target_os = "windows")]
+        let (prev_clipboard, prev_show_window, prev_create_config, prev_post_create) = {
+            MEMORY_WIN32_CLIPBOARD.lock().clear();
+            (
+                crate::platform::windows::clipboard::replace_clipboard_api(
+                    memory_win32_clipboard_api,
+                ),
+                crate::platform::windows::window::replace_show_window(
+                    crate::platform::windows::window::stealth_show_window,
+                ),
+                crate::platform::windows::window::replace_create_config(
+                    crate::platform::windows::window::stealth_create_config,
+                ),
+                crate::platform::windows::window::replace_post_create(
+                    crate::platform::windows::window::stealth_post_create,
+                ),
+            )
+        };
+        #[cfg(target_os = "macos")]
+        let (prev_pasteboard, prev_activation_policy, prev_window_origin, prev_post_create) = {
+            *MEMORY_MACOS_PASTEBOARD.lock() = None;
+            (
+                crate::platform::macos::clipboard::replace_pasteboard_ops(
+                    memory_macos_pasteboard_ops,
+                ),
+                crate::platform::macos::event_loop::replace_activation_policy(
+                    crate::platform::macos::event_loop::stealth_activation_policy,
+                ),
+                crate::platform::macos::window::replace_window_origin(
+                    crate::platform::macos::window::stealth_window_origin,
+                ),
+                crate::platform::macos::window::replace_post_create(
+                    crate::platform::macos::window::stealth_post_create,
+                ),
+            )
+        };
+        Self {
+            prev_spawn,
+            #[cfg(target_os = "windows")]
+            prev_clipboard,
+            #[cfg(target_os = "windows")]
+            prev_show_window,
+            #[cfg(target_os = "windows")]
+            prev_create_config,
+            #[cfg(target_os = "windows")]
+            prev_post_create,
+            #[cfg(target_os = "macos")]
+            prev_pasteboard,
+            #[cfg(target_os = "macos")]
+            prev_activation_policy,
+            #[cfg(target_os = "macos")]
+            prev_window_origin,
+            #[cfg(target_os = "macos")]
+            prev_post_create,
+            lock_guard: Some(lock_guard),
+        }
+    }
+
+    pub fn take_captured_spawns(&self) -> Vec<(String, Vec<String>)> {
+        std::mem::take(&mut *CAPTURED_SPAWNS.lock())
+    }
+}
+
+impl Drop for HostIsolationGuard {
+    fn drop(&mut self) {
+        #[cfg(target_os = "windows")]
+        {
+            let _ = crate::platform::windows::window::replace_post_create(self.prev_post_create);
+            let _ =
+                crate::platform::windows::window::replace_create_config(self.prev_create_config);
+            let _ = crate::platform::windows::window::replace_show_window(self.prev_show_window);
+            let _ = crate::platform::windows::clipboard::replace_clipboard_api(self.prev_clipboard);
+        }
+        #[cfg(target_os = "macos")]
+        {
+            let _ = crate::platform::macos::window::replace_post_create(self.prev_post_create);
+            let _ = crate::platform::macos::window::replace_window_origin(self.prev_window_origin);
+            let _ = crate::platform::macos::event_loop::replace_activation_policy(
+                self.prev_activation_policy,
+            );
+            let _ = crate::platform::macos::clipboard::replace_pasteboard_ops(self.prev_pasteboard);
+        }
+        let _ = crate::platform::host::replace_spawn_detached(self.prev_spawn);
+        drop(self.lock_guard.take());
+    }
+}
+
+#[cfg(target_os = "macos")]
+#[doc(hidden)]
+pub fn verify_macos_isolation_defaults(window: &objc2_app_kit::NSWindow) {
+    crate::platform::macos::window::noop_post_create(window);
+    let _ = crate::platform::macos::window::default_window_origin();
+    let _ = crate::platform::macos::event_loop::default_activation_policy();
+}
+
 #[doc(hidden)]
 pub fn verify_platform_and_runtime() {
     use std::time::Duration;
 
     use crate::{
         platform::{
-            host::{open_external_url, open_external_url_cmd, spawn_detached},
+            host::{
+                is_allowed_external_url, open_external_url, open_external_url_cmd,
+                real_spawn_detached,
+            },
             scroll::{
                 WIN32_WHEEL_PAGESCROLL, normalize_macos_wheel, normalize_wayland_axis,
                 normalize_win32_wheel,
@@ -4944,6 +5136,8 @@ pub fn verify_platform_and_runtime() {
             types::{ChromeRegions, Dispatcher, HostCommand, WindowConfig, WindowDelegate},
         },
     };
+
+    let isolation = HostIsolationGuard::enter();
 
     let _ = (
         normalize_win32_wheel(false, 0, 3, 3),
@@ -4961,9 +5155,27 @@ pub fn verify_platform_and_runtime() {
         normalize_wayland_axis(false, 4.0),
         normalize_wayland_axis(false, f64::NAN),
     );
-    let _ = open_external_url_cmd("https://example.invalid");
-    spawn_detached("__kytrix_nonexistent_cmd__", &[]);
+    assert!(!is_allowed_external_url(""));
+    assert!(!is_allowed_external_url("   "));
+    assert!(!is_allowed_external_url("https://example.invalid/a\nb"));
+    assert!(!is_allowed_external_url("file:///etc/passwd"));
+    assert!(is_allowed_external_url("http://example.invalid"));
+    assert!(is_allowed_external_url("https://example.invalid"));
+    let (expected_prog, expected_args) = open_external_url_cmd("https://example.invalid");
+    real_spawn_detached("__kytrix_nonexistent_cmd__", &[]);
     open_external_url("");
+    assert!(isolation.take_captured_spawns().is_empty());
+    open_external_url("https://example.invalid");
+    let captured = isolation.take_captured_spawns();
+    assert_eq!(captured.len(), 1);
+    assert_eq!(captured[0].0, expected_prog);
+    assert_eq!(
+        captured[0].1,
+        expected_args
+            .iter()
+            .map(|s| (*s).to_owned())
+            .collect::<Vec<_>>()
+    );
 
     let cfg = WindowConfig::default();
     let disp = Dispatcher::new();
@@ -5388,18 +5600,45 @@ pub fn verify_platform_and_runtime() {
     let _ = DesktopApp::run_with_host_trim(&mut host3, &mut r, &cfg, &mut del3, Duration::ZERO);
 
     #[cfg(target_os = "windows")]
-    verify_windows_platform_internals();
+    verify_windows_platform_internals(&isolation);
+    #[cfg(target_os = "macos")]
+    verify_macos_platform_internals();
+}
+
+#[cfg(target_os = "macos")]
+fn verify_macos_platform_internals() {
+    use crate::platform::{
+        macos::clipboard::{MacOsClipboard, PasteboardOps, clipboard_get_text, clipboard_set_text},
+        types::Clipboard,
+    };
+
+    struct FailPasteboard;
+    impl PasteboardOps for FailPasteboard {
+        fn read_string(&self) -> Option<String> {
+            None
+        }
+        fn write_string(&self, _: &str) -> bool {
+            false
+        }
+    }
+    assert!(clipboard_get_text(&FailPasteboard).is_err());
+    assert!(clipboard_set_text(&FailPasteboard, "x").is_err());
+
+    let mut cb = MacOsClipboard::new();
+    assert!(cb.get_text().is_err());
+    cb.set_text("isolated-macos").expect("set isolated macos");
+    assert_eq!(cb.get_text().expect("get isolated macos"), "isolated-macos");
 }
 
 #[cfg(target_os = "windows")]
-fn verify_windows_platform_internals() {
+fn verify_windows_platform_internals(isolation: &HostIsolationGuard) {
     use std::sync::Arc;
 
     use accesskit::ActionHandler;
     use parking_lot::Mutex;
     use windows::{
         Win32::{
-            Foundation::{E_FAIL, HWND, LPARAM, POINT, RECT, WAIT_OBJECT_0, WPARAM},
+            Foundation::{E_FAIL, GlobalFree, HWND, LPARAM, POINT, RECT, WAIT_OBJECT_0, WPARAM},
             Graphics::{
                 DirectComposition::DCompositionCreateDevice2,
                 Gdi::{GetDC, ReleaseDC},
@@ -5425,10 +5664,9 @@ fn verify_windows_platform_internals() {
                     top_border_thickness_y,
                 },
                 clipboard::{
-                    ClipboardApi, RealWin32ClipboardApi, Win32Clipboard,
-                    alloc_and_write_unicode_text, clipboard_err, clipboard_get_text,
-                    clipboard_set_text, decode_locked_utf16, open_clipboard_with_retry,
-                    write_locked_utf16,
+                    ClipboardApi, Win32Clipboard, alloc_and_write_unicode_text, clipboard_err,
+                    clipboard_get_text, clipboard_set_text, decode_locked_utf16,
+                    open_clipboard_with_retry, write_locked_utf16,
                 },
                 cursor::Win32CursorBank,
                 dcomp::{Win32DCompPresenter, set_compositor_clock_boost},
@@ -5443,7 +5681,7 @@ fn verify_windows_platform_internals() {
                     sync_ime_snapshot, utf16_unit_to_byte, with_imc,
                 },
                 window::{
-                    WIN32_GUI_TEST_LOCK, WM_UI_SHUTDOWN, Win32Host, Win32SharedBridge, Win32Window,
+                    WM_UI_CMD, WM_UI_SHUTDOWN, Win32Host, Win32SharedBridge, Win32Window,
                     apply_dark_mode_update, client_logical_size, decode_utf16_unit,
                     display_refresh_rate_hz, dpi_scale, map_vk_to_keycode, measure_nc_size_delta,
                     modifiers_from_key_state, pointer_btn, query_spi_u32, run_desktop_with,
@@ -5454,8 +5692,6 @@ fn verify_windows_platform_internals() {
         runtime::types::{Dispatcher, WindowConfig},
         style::Cursor,
     };
-
-    let _gui_lock = WIN32_GUI_TEST_LOCK.lock();
     let q = Arc::new(Mutex::new(Vec::new()));
     let mut qa = QueuedActionHandler::new(Arc::clone(&q), Dispatcher::new());
     qa.do_action(ActionRequest {
@@ -5522,6 +5758,15 @@ fn verify_windows_platform_internals() {
     let _ = alloc_and_write_unicode_text(4, &[65, 0], &mut |_| {
         Err(crate::error::PlatformError::Clipboard("fail".into()))
     });
+    assert!(
+        alloc_and_write_unicode_text(4, &[65, 0], &mut |hg| {
+            unsafe {
+                let _ = GlobalFree(Some(hg));
+            }
+            Ok(())
+        })
+        .is_ok()
+    );
     let mut unlock_cb = || {};
     let mut ok_commit = || Ok(());
     let buf = [b'A' as u16, 0];
@@ -5573,8 +5818,9 @@ fn verify_windows_platform_internals() {
         let fe = FailEmptyClip;
         let _ = (fe.get_unicode_text(), fe.set_unicode_text(&[]));
     }
-    let _ = RealWin32ClipboardApi.get_unicode_text();
-    let _ = Win32Clipboard::new(HWND::default()).get_text();
+    let mut mem_cb = Win32Clipboard::new(HWND::default());
+    mem_cb.set_text("isolated-win32").expect("set isolated");
+    assert_eq!(mem_cb.get_text().expect("get isolated"), "isolated-win32");
 
     let mut bank = Win32CursorBank::default();
     bank.apply(Cursor::Default, ScaleFactor::ONE);
@@ -5627,6 +5873,8 @@ fn verify_windows_platform_internals() {
     el.wait_for_events(Some(1.0));
     el.wait_for_next_frame_with(true, 1.0, &mut |_| CompositorWaitResult::Unavailable);
     el.wait_for_next_frame_with(false, 1.0, &mut |_| CompositorWaitResult::Timeout);
+    el.hold_high_res_ms(0.0);
+    el.hold_high_res_ms(1.0);
 
     let _ = with_imc(HWND::default(), |_| ());
     cancel_ime(HWND::default());
@@ -5969,8 +6217,11 @@ fn verify_windows_platform_internals() {
         wp_call(cur_hwnd, WM_DPICHANGED, 120, &raw const dpr_rc as isize);
         wp_call(cur_hwnd, WM_DPICHANGED, 96, &raw const dpr_rc as isize);
         toggle_zoom(cur_hwnd);
+        let cur_style = GetWindowLongPtrW(cur_hwnd, GWL_STYLE);
+        let _ = SetWindowLongPtrW(cur_hwnd, GWL_STYLE, cur_style | WS_MAXIMIZE.0 as isize);
         wp_call(cur_hwnd, WM_DPICHANGED, 120, &raw const dpr_rc as isize);
         toggle_zoom(cur_hwnd);
+        let _ = SetWindowLongPtrW(cur_hwnd, GWL_STYLE, cur_style);
         wp_call(cur_hwnd, WM_SETTINGCHANGE, 0, 0);
         wp_call(cur_hwnd, WM_ENTERSIZEMOVE, 0, 0);
         wp_call(cur_hwnd, WM_CLOSE, 0, 0);
@@ -5999,12 +6250,22 @@ fn verify_windows_platform_internals() {
     }
     let _ = host.pump();
     let _ = host.drain_inputs();
+    unsafe {
+        let _ = SendMessageW(
+            host.hwnd(),
+            WM_SIZE,
+            Some(WPARAM(SIZE_RESTORED as usize)),
+            Some(LPARAM((140 << 16) | 180)),
+        );
+    }
+    let _ = host.drain_inputs();
     host.set_title("x");
     host.set_dark_mode(true);
     host.set_chrome_layout(cl.clone());
     host.minimize();
     host.toggle_maximize();
-    host.open_external_url("");
+    host.open_external_url("https://example.invalid");
+    assert_eq!(isolation.take_captured_spawns().len(), 1);
     let mut a11y_win = Window::new(
         WindowId::new(2, 1),
         "a11y",
@@ -6120,6 +6381,17 @@ fn verify_windows_platform_internals() {
             send(WM_ERASEBKGND, hdc.0 as usize, 0);
             let _ = ReleaseDC(Some(hwnd), hdc);
             send(WM_GETOBJECT, 0, OBJID_CLIENT.0 as isize);
+            let mut a11y_win_active = Window::new(
+                WindowId::new(2, 2),
+                "a11y-active",
+                LogicalSize::new(px(100.0), px(100.0)),
+                ScaleFactor::ONE,
+            );
+            host.sync_a11y(&mut a11y_win_active);
+            send(WM_UI_CMD, 0, 0);
+            a11y_win_active.set_title("a11y-updated");
+            host.sync_a11y(&mut a11y_win_active);
+            send(WM_UI_CMD, 0, 0);
             send(WM_NCHITTEST, 0, 0);
             send(WM_NCMOUSEMOVE, HTMAXBUTTON as usize, 0);
             send(WM_NCMOUSEMOVE, HTMAXBUTTON as usize, 0);
@@ -6151,10 +6423,10 @@ fn verify_windows_platform_internals() {
             host.set_cursor(Cursor::Grab);
             send(WM_SETCURSOR, 0, HTCLIENT as isize);
             let dpr_rc = RECT {
-                left: 0,
-                top: 0,
-                right: 240,
-                bottom: 200,
+                left: -30000,
+                top: -30000,
+                right: -29760,
+                bottom: -29800,
             };
             send(WM_DPICHANGED, 120, &raw const dpr_rc as isize);
             send(WM_SIZE, SIZE_MINIMIZED as usize, 0);
@@ -7478,10 +7750,10 @@ pub fn verify_win32_hardening() {
             ReleaseDC, SelectObject,
         },
         UI::{
-            Input::KeyboardAndMouse::VK_F4,
+            Input::KeyboardAndMouse::{SetActiveWindow, VK_F4},
             WindowsAndMessaging::{
                 DestroyWindow, DispatchMessageW, HTMAXBUTTON, IsWindow, MSG, PM_REMOVE,
-                PeekMessageW, SHOW_WINDOW_CMD, SW_MINIMIZE, SW_RESTORE, SendMessageW,
+                PeekMessageW, SHOW_WINDOW_CMD, SW_SHOWMINNOACTIVE, SW_SHOWNOACTIVATE, SendMessageW,
                 TranslateMessage, WM_DISPLAYCHANGE, WM_DPICHANGED, WM_ERASEBKGND, WM_GETMINMAXINFO,
                 WM_MOUSEMOVE, WM_NCCREATE, WM_NCLBUTTONDOWN, WM_NCLBUTTONUP, WM_SYSKEYDOWN,
                 WM_SYSKEYUP,
@@ -7497,9 +7769,9 @@ pub fn verify_win32_hardening() {
                 event_loop::{EventHandleSlot, Win32EventLoop, create_event, signal_wake_handle},
                 window::{
                     ComStaGuard, KYTRIX_CANVAS_BG_COLORREF, KYTRIX_CANVAS_LIGHT_BG_COLORREF,
-                    WIN32_GUI_TEST_LOCK, Win32Host, Win32SharedBridge, Win32Window,
-                    real_show_window, replace_show_window, resolve_monitor_refresh_rate,
-                    window_proc,
+                    Win32Host, Win32SharedBridge, Win32Window, default_create_config,
+                    noop_post_create, real_show_window, replace_show_window,
+                    resolve_monitor_refresh_rate, window_proc,
                 },
             },
         },
@@ -7532,7 +7804,9 @@ pub fn verify_win32_hardening() {
         }
     }
 
-    let _lock = WIN32_GUI_TEST_LOCK.lock();
+    let _isolation = HostIsolationGuard::enter();
+    let _ = default_create_config();
+    noop_post_create(HWND::default());
 
     let src = [0u8, 0, 0, 0, 12, 34, 56, 255, 188, 188, 188, 128];
     let mut dst = [0u8; 12];
@@ -7683,9 +7957,9 @@ pub fn verify_win32_hardening() {
         };
         let _ = send(WM_DISPLAYCHANGE, WPARAM(0), LPARAM(0));
 
-        real_show_window(hwnd, SW_MINIMIZE);
+        real_show_window(hwnd, SW_SHOWMINNOACTIVE);
         assert!(win.is_minimized());
-        real_show_window(hwnd, SW_RESTORE);
+        real_show_window(hwnd, SW_SHOWNOACTIVATE);
         assert!(!win.is_minimized());
 
         let _ = win.drain_inputs();
@@ -7716,6 +7990,9 @@ pub fn verify_win32_hardening() {
         )));
 
         let _ = send(WM_MOUSEMOVE, WPARAM(0), pack_pt(12, 12));
+        unsafe {
+            let _ = SetActiveWindow(hwnd);
+        }
         let _ = send(WM_SYSKEYDOWN, WPARAM(VK_F4.0 as usize), LPARAM(1 << 29));
         let _ = send(WM_SYSKEYUP, WPARAM(VK_F4.0 as usize), LPARAM(1 << 29));
         let mut msg = MSG::default();
@@ -7801,7 +8078,7 @@ pub fn verify_d3d12_device_and_presenter_hardening() {
 
     use crate::{
         animation::MotionTable,
-        platform::windows::window::{WIN32_GUI_TEST_LOCK, Win32Window},
+        platform::windows::window::Win32Window,
         render::{
             d3d12::{
                 device::{
@@ -8469,7 +8746,7 @@ pub fn verify_d3d12_device_and_presenter_hardening() {
         vec![None, Some([0, 0, 76, 76]), Some([0, 0, 76, 76])]
     );
 
-    let _lock = WIN32_GUI_TEST_LOCK.lock();
+    let _isolation = HostIsolationGuard::enter();
     assert!(
         D3d12Renderer::new_for_win32_window(
             HWND::default(),
@@ -9732,10 +10009,7 @@ pub fn verify_d3d12_error_seams_hardening() {
         animation::MotionTable,
         chart::{GpuChartVertex, TessellatedChart},
         math::Vec2,
-        platform::windows::{
-            dcomp::Win32DCompPresenter,
-            window::{WIN32_GUI_TEST_LOCK, Win32Window},
-        },
+        platform::windows::{dcomp::Win32DCompPresenter, window::Win32Window},
         render::{
             capacity::surface_err,
             d3d12::{
@@ -10167,7 +10441,7 @@ pub fn verify_d3d12_error_seams_hardening() {
     }
 
     {
-        let _lock = WIN32_GUI_TEST_LOCK.lock();
+        let _isolation = HostIsolationGuard::enter();
         let cfg = WindowConfig {
             title: String::from("DCompSeamTest"),
             size: LogicalSize::new(px(120.0), px(80.0)),

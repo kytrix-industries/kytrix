@@ -51,8 +51,8 @@ use crate::{
         windows::{
             a11y::Win32A11yAdapter,
             chrome::{
-                apply_immersive_dark_mode, configure_borderless_frame, handle_nccalcsize,
-                handle_nchittest,
+                apply_immersive_dark_mode, apply_window_cloak, configure_borderless_frame,
+                handle_nccalcsize, handle_nchittest,
             },
             clipboard::Win32Clipboard,
             cursor::Win32CursorBank,
@@ -89,14 +89,26 @@ fn canvas_brush(dark_mode: bool) -> HBRUSH {
     HBRUSH(raw as *mut c_void)
 }
 
-pub(crate) static WIN32_GUI_TEST_LOCK: Mutex<()> = Mutex::new(());
+pub(crate) type Win32CreateConfigFn = fn() -> (WINDOW_EX_STYLE, i32, i32);
+pub(crate) type Win32PostCreateFn = fn(HWND);
 
 static SHOW_WINDOW_FN: Mutex<fn(HWND, SHOW_WINDOW_CMD)> = Mutex::new(real_show_window);
+static CREATE_CONFIG_FN: Mutex<Win32CreateConfigFn> = Mutex::new(default_create_config);
+static POST_CREATE_FN: Mutex<Win32PostCreateFn> = Mutex::new(noop_post_create);
 
 pub(crate) fn real_show_window(hwnd: HWND, cmd: SHOW_WINDOW_CMD) {
     unsafe {
         let _ = ShowWindow(hwnd, cmd);
     }
+}
+
+pub(crate) fn stealth_show_window(hwnd: HWND, cmd: SHOW_WINDOW_CMD) {
+    let safe_cmd = if cmd == SW_MINIMIZE {
+        SW_SHOWMINNOACTIVE
+    } else {
+        SW_SHOWNOACTIVATE
+    };
+    real_show_window(hwnd, safe_cmd);
 }
 
 fn show_window(hwnd: HWND, cmd: SHOW_WINDOW_CMD) {
@@ -106,6 +118,28 @@ fn show_window(hwnd: HWND, cmd: SHOW_WINDOW_CMD) {
 
 pub(crate) fn replace_show_window(f: fn(HWND, SHOW_WINDOW_CMD)) -> fn(HWND, SHOW_WINDOW_CMD) {
     std::mem::replace(&mut *SHOW_WINDOW_FN.lock(), f)
+}
+
+pub(crate) fn default_create_config() -> (WINDOW_EX_STYLE, i32, i32) {
+    (WINDOW_EX_STYLE::default(), CW_USEDEFAULT, CW_USEDEFAULT)
+}
+
+pub(crate) fn stealth_create_config() -> (WINDOW_EX_STYLE, i32, i32) {
+    (WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE, -32000, -32000)
+}
+
+pub(crate) fn replace_create_config(f: Win32CreateConfigFn) -> Win32CreateConfigFn {
+    std::mem::replace(&mut *CREATE_CONFIG_FN.lock(), f)
+}
+
+pub(crate) fn noop_post_create(_hwnd: HWND) {}
+
+pub(crate) fn stealth_post_create(hwnd: HWND) {
+    apply_window_cloak(hwnd, true);
+}
+
+pub(crate) fn replace_post_create(f: Win32PostCreateFn) -> Win32PostCreateFn {
+    std::mem::replace(&mut *POST_CREATE_FN.lock(), f)
 }
 
 pub(crate) fn to_wide(s: &str) -> Vec<u16> {
@@ -528,14 +562,15 @@ impl Win32Window {
         } else {
             WS_OVERLAPPEDWINDOW & !(WS_THICKFRAME | WS_MAXIMIZEBOX)
         };
+        let (ex_style, pos_x, pos_y) = (*CREATE_CONFIG_FN.lock())();
         let hwnd = unsafe {
             CreateWindowExW(
-                Default::default(),
+                ex_style,
                 PCWSTR(cls.as_ptr()),
                 PCWSTR(title_w.as_ptr()),
                 style,
-                CW_USEDEFAULT,
-                CW_USEDEFAULT,
+                pos_x,
+                pos_y,
                 cfg.size.width.0.round().max(1.0) as i32,
                 cfg.size.height.0.round().max(1.0) as i32,
                 None,
@@ -548,6 +583,7 @@ impl Win32Window {
             unsafe { drop(Box::from_raw(state_ptr)) };
             PlatformError::WindowCreate(e.to_string().into())
         })?;
+        (*POST_CREATE_FN.lock())(hwnd);
         let scale = dpi_scale(hwnd);
         let dpr = scale.value();
         let initial_chrome = ChromeLayout {

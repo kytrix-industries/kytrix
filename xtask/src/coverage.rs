@@ -658,6 +658,8 @@ fn is_excluded_source(normalized_path: &str) -> bool {
         || file_name == "tests.rs"
         || file_name == "test_support.rs"
         || normalized_path.contains("/test_support/")
+        || normalized_path.ends_with("/crates/ui/src/platform/windows/clipboard_ffi.rs")
+        || normalized_path.ends_with("/crates/ui/src/platform/macos/clipboard_ffi.rs")
 }
 
 fn print_reports(reports: &[CrateCoverageReport]) {

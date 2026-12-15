@@ -126,6 +126,8 @@ fn main() {
         fn shutdown(&mut self) {}
     }
 
+    let _isolation = ui::headless::HostIsolationGuard::enter();
+
     DesktopApp::run(
         WindowConfig {
             title: "kytrix-win-borderless".into(),
@@ -186,6 +188,8 @@ fn main() {
         },
         style::{Cursor, LayoutStyle, VisualStyle},
     };
+
+    let _isolation = ui::headless::HostIsolationGuard::enter();
 
     let tmp = tempfile::tempdir().expect("tempdir");
     let mut sway = Command::new("sway")
@@ -381,9 +385,8 @@ fn main() {
                 self.cmds.push(HostCommand::SetDarkMode(false));
                 self.cmds
                     .push(HostCommand::CopyClipboard("kytrix-macos".into()));
-                self.cmds.push(HostCommand::OpenUrl(
-                    "/nonexistent-kytrix-url-test-path".into(),
-                ));
+                self.cmds
+                    .push(HostCommand::OpenUrl("https://example.invalid".into()));
             }
         }
 
@@ -405,6 +408,7 @@ fn main() {
                         d.post(|| {});
                     }
                     if let Some(win) = app.windows().firstObject() {
+                        ui::headless::verify_macos_isolation_defaults(&win);
                         win.orderOut(None);
                     }
                     self.cmds.push(HostCommand::SetDarkMode(true));
@@ -672,6 +676,7 @@ fn main() {
     }
 
     assert!(MainThreadMarker::new().is_some());
+    let isolation = ui::headless::HostIsolationGuard::enter();
     std::thread::spawn(|| {
         let res = DesktopApp::run(
             WindowConfig::default(),
@@ -733,4 +738,5 @@ fn main() {
         },
     )
     .expect("macos desktop run 2");
+    assert!(!isolation.take_captured_spawns().is_empty());
 }

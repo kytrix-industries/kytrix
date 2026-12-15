@@ -42,6 +42,10 @@ pub fn apply_immersive_dark_mode(hwnd: HWND, dark_mode: bool) {
     set_dwm_attr(hwnd, DWMWA_USE_IMMERSIVE_DARK_MODE, &BOOL::from(dark_mode));
 }
 
+pub(crate) fn apply_window_cloak(hwnd: HWND, cloaked: bool) {
+    set_dwm_attr(hwnd, DWMWA_CLOAK, &BOOL::from(cloaked));
+}
+
 pub(crate) fn frame_thickness_y(dpi: u32) -> i32 {
     let dpi = if dpi > 0 { dpi } else { 96 };
     unsafe {
