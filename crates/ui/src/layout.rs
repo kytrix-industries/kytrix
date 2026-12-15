@@ -90,13 +90,33 @@ pub fn snap_centered_icon_px(container_px: u32, desired_px: f32) -> u32 {
     }
 }
 
-fn snap_image_box(
+fn is_fixed_small_indicator(st: &LayoutStyle) -> bool {
+    match (st.taffy.size.width.expand(), st.taffy.size.height.expand()) {
+        (ExpandedDimension::Length(w), ExpandedDimension::Length(h)) => {
+            w.is_finite()
+                && h.is_finite()
+                && w > 0.5
+                && h > 0.5
+                && (w - h).abs() <= 0.05
+                && w <= 24.0
+        }
+        _ => false,
+    }
+}
+
+fn snap_parity_box(
     tree: &DomTree,
     node: NodeId,
     l: Layout,
     p_snap: [f32; 4],
 ) -> Option<([f32; 4], [i32; 4])> {
-    if !matches!(tree.kind(node), Some(NodeKind::Image(_))) {
+    let is_image = matches!(tree.kind(node), Some(NodeKind::Image(_)));
+    let st = tree.layout_style(node);
+    let eligible_row_item = is_image
+        || st
+            .as_ref()
+            .is_some_and(|s| s.parity_align || is_fixed_small_indicator(s));
+    if !is_image && !eligible_row_item {
         return None;
     }
     let (w, h) = (l.size.width, l.size.height);
@@ -108,44 +128,90 @@ fn snap_image_box(
         return None;
     }
     let parent_centered_single = tree.parent(node).is_some_and(|p| {
-        tree.child_count(p) == 1
-            && tree.layout_style(p).is_some_and(|st| {
-                st.taffy.justify_content == JustifyContent::CENTER
-                    && st.taffy.align_items == AlignItems::CENTER
+        tree.children(p)
+            .filter(|&c| {
+                tree.layout_style(c)
+                    .is_none_or(|cs| cs.taffy.display != Display::None)
+            })
+            .count()
+            == 1
+            && tree.layout_style(p).is_some_and(|pst| {
+                let align = st
+                    .as_ref()
+                    .and_then(|s| s.taffy.align_self)
+                    .unwrap_or(pst.taffy.align_items);
+                pst.taffy.justify_content == JustifyContent::CENTER && align == AlignItems::CENTER
             })
     });
     let sym_center =
-        (l.location.x * 2.0 + w - pw).abs() <= 1.0 && (l.location.y * 2.0 + h - ph).abs() <= 1.0;
-    if parent_centered_single
-        && sym_center
-        && (w - h).abs() <= 0.5
-        && w <= pw + 0.5
-        && h <= ph + 0.5
-    {
+        (l.location.x * 2.0 + w - pw).abs() <= 1.5 && (l.location.y * 2.0 + h - ph).abs() <= 1.5;
+    if parent_centered_single && sym_center && w <= pw + 0.5 && h <= ph + 0.5 {
         let (pw_u, ph_u) = (pw.round().max(1.0) as u32, ph.round().max(1.0) as u32);
-        let sz = if ((pw_u ^ ph_u) & 1) == 0 {
-            snap_centered_icon_px(pw_u.min(ph_u), w)
+        let (sw, sh) = if (w - h).abs() <= 0.5 {
+            let sz = if ((pw_u ^ ph_u) & 1) == 0 {
+                snap_centered_icon_px(pw_u.min(ph_u), w)
+            } else {
+                (w.round() as u32).clamp(1, pw_u.min(ph_u))
+            };
+            (sz, sz)
         } else {
-            (w.round() as u32).clamp(1, pw_u.min(ph_u))
+            (
+                snap_centered_icon_px(pw_u, w),
+                snap_centered_icon_px(ph_u, h),
+            )
         };
-        let ox = p_snap[0].round() as i32 + ((pw_u.saturating_sub(sz)) / 2) as i32;
-        let oy = p_snap[1].round() as i32 + ((ph_u.saturating_sub(sz)) / 2) as i32;
-        let sz_i = sz as i32;
+        let ox = p_snap[0].round() as i32 + ((pw_u.saturating_sub(sw)) / 2) as i32;
+        let oy = p_snap[1].round() as i32 + ((ph_u.saturating_sub(sh)) / 2) as i32;
+        let (sw_i, sh_i) = (sw as i32, sh as i32);
         return Some((
-            [ox as f32, oy as f32, sz as f32, sz as f32],
-            [ox, oy, ox.saturating_add(sz_i), oy.saturating_add(sz_i)],
+            [ox as f32, oy as f32, sw as f32, sh as f32],
+            [ox, oy, ox.saturating_add(sw_i), oy.saturating_add(sh_i)],
         ));
     }
-    let is_inset = l.location.x > 0.0 || l.location.y > 0.0 || w + 0.5 < pw || h + 0.5 < ph;
-    if is_inset {
-        let ix = (p_snap[0] + fin_f32(l.location.x, 0.0)).round() as i32;
-        let iy = (p_snap[1] + fin_f32(l.location.y, 0.0)).round() as i32;
-        let iw = w.round().max(1.0) as i32;
-        let ih = h.round().max(1.0) as i32;
-        return Some((
-            [ix as f32, iy as f32, iw as f32, ih as f32],
-            [ix, iy, ix.saturating_add(iw), iy.saturating_add(ih)],
-        ));
+    if eligible_row_item
+        && let Some(p) = tree.parent(node)
+        && let Some(pst) = tree.layout_style(p)
+        && pst.taffy.display == Display::Flex
+        && matches!(
+            pst.taffy.flex_direction,
+            FlexDirection::Row | FlexDirection::RowReverse
+        )
+    {
+        let row_centered = st
+            .as_ref()
+            .and_then(|s| s.taffy.align_self)
+            .unwrap_or(pst.taffy.align_items)
+            == AlignItems::CENTER;
+        let sym_y = (l.location.y * 2.0 + h - ph).abs() <= 1.5;
+        if row_centered && sym_y && h <= ph + 0.5 {
+            let ph_u = ph.round().max(1.0) as u32;
+            let sh = snap_centered_icon_px(ph_u, h);
+            let sw = if (w - h).abs() <= 0.5 {
+                sh
+            } else {
+                w.round().max(1.0) as u32
+            };
+            let ox = (p_snap[0] + fin_f32(l.location.x, 0.0)).round() as i32;
+            let oy = p_snap[1].round() as i32 + ((ph_u.saturating_sub(sh)) / 2) as i32;
+            let (sw_i, sh_i) = (sw as i32, sh as i32);
+            return Some((
+                [ox as f32, oy as f32, sw as f32, sh as f32],
+                [ox, oy, ox.saturating_add(sw_i), oy.saturating_add(sh_i)],
+            ));
+        }
+    }
+    if is_image {
+        let is_inset = l.location.x > 0.0 || l.location.y > 0.0 || w + 0.5 < pw || h + 0.5 < ph;
+        if is_inset {
+            let ix = (p_snap[0] + fin_f32(l.location.x, 0.0)).round() as i32;
+            let iy = (p_snap[1] + fin_f32(l.location.y, 0.0)).round() as i32;
+            let iw = w.round().max(1.0) as i32;
+            let ih = h.round().max(1.0) as i32;
+            return Some((
+                [ix as f32, iy as f32, iw as f32, ih as f32],
+                [ix, iy, ix.saturating_add(iw), iy.saturating_add(ih)],
+            ));
+        }
     }
     None
 }
@@ -418,6 +484,27 @@ impl LayoutStore {
                     cur = (c != root_id).then(|| tree.parent(c)).flatten();
                 }
             }
+            let dropped: Vec<NodeId> = if use_root {
+                std::mem::take(&mut sub_roots)
+            } else if sub_roots.len() > 1 {
+                let all = sub_roots.clone();
+                sub_roots.retain(|&b| !all.iter().any(|&a| a != b && tree.is_ancestor(a, b)));
+                all.into_iter().filter(|b| !sub_roots.contains(b)).collect()
+            } else {
+                Vec::new()
+            };
+            for b in dropped {
+                let mut c = b;
+                loop {
+                    let p = tree.parent(c).expect("boundary has parent");
+                    let s = &mut self.slots[p.index() as usize];
+                    if s.dirty_gen == self.epoch {
+                        break;
+                    }
+                    s.invalidate(self.epoch);
+                    c = p;
+                }
+            }
         }
         self.sync_scaled(tree, &raw, full, dpr);
         let def_s = LayoutStyle::default_rc();
@@ -436,41 +523,15 @@ impl LayoutStore {
             misses: 0,
         };
         use_root |= sub_roots.is_empty();
-        if !use_root {
-            if sub_roots.len() > 1 {
-                let all = sub_roots.clone();
-                sub_roots.retain(|&b| !all.iter().any(|&a| a != b && tree.is_ancestor(a, b)));
-            }
-            let ok = sub_roots.iter().all(|&b| {
-                let bi = b.index() as usize;
-                let old_sz = ad.slots[bi].taffy_layout.size;
-                ad.slots[bi].last_input.is_some_and(|inp| {
-                    ad.compute_child_layout(b.to_taffy(), inp).size == old_sz
-                        && ad.slots[bi].hoisted.is_empty()
-                })
-            });
-            if !ok {
-                for &b in &sub_roots {
-                    for c in std::iter::successors(tree.parent(b), |&n| {
-                        (n != root_id).then(|| tree.parent(n)).flatten()
-                    }) {
-                        ad.slots[c.index() as usize].invalidate(ad.epoch);
-                    }
-                }
-                use_root = true;
-            }
-        }
         if use_root {
-            if !full && !sub_roots.is_empty() {
-                for &b in &sub_roots {
-                    let mut cur = tree.parent(b);
-                    while let Some(c) = cur {
-                        ad.slots[c.index() as usize].invalidate(ad.epoch);
-                        cur = (c != root_id).then(|| tree.parent(c)).flatten();
-                    }
-                }
-            }
             compute_root_layout(&mut ad, root_id.to_taffy(), avail);
+        } else {
+            for &b in &sub_roots {
+                let inp = ad.slots[b.index() as usize]
+                    .last_input
+                    .expect("boundary input");
+                ad.compute_child_layout(b.to_taffy(), inp);
+            }
         }
         let (cache_hits, cache_misses) = (ad.hits, ad.misses);
         let seeds: Vec<_> = if use_root {
@@ -537,7 +598,7 @@ impl LayoutStore {
                 )
             });
             let unr = [p_unr[0] + l.location.x, p_unr[1] + l.location.y];
-            let (phys, dev) = if let Some(snapped) = snap_image_box(tree, node, l, p_snap) {
+            let (phys, dev) = if let Some(snapped) = snap_parity_box(tree, node, l, p_snap) {
                 snapped
             } else {
                 let circle = is_pure_circle(tree, node, l.size.width, l.size.height, dpr);
@@ -583,12 +644,22 @@ impl LayoutStore {
                 tree.mark_dirty(node, DirtyFlags::PAINT | DirtyFlags::A11Y);
             }
             if let Some(sc) = scroll.get_mut(node) {
+                let prev_vp = sc.viewport;
+                let prev_ct = sc.content;
+                let prev_off = sc.offset;
                 sc.viewport = geom.local_rect.size;
                 sc.content = LogicalSize::new(
                     geom.content_size.width.max(geom.local_rect.size.width),
                     geom.content_size.height.max(geom.local_rect.size.height),
                 );
-                sc.clamp();
+                let clamped = sc.clamp();
+                if clamped
+                    || sc.viewport != prev_vp
+                    || sc.content != prev_ct
+                    || sc.offset != prev_off
+                {
+                    scroll.mark_mutated(node);
+                }
             }
             let sn = phys;
             if !hidden {
@@ -612,7 +683,7 @@ impl LayoutStore {
                 let mut tail_clipped = anc_ov_hidden;
                 for &c in children {
                     let st = tree.layout_style(c);
-                    let is_display_none = st.is_some_and(|s| s.taffy.display == Display::None);
+                    let is_display_none = st.is_some_and(|s| s.is_display_none());
                     let is_oof = st.is_some_and(|s| s.taffy.position.is_out_of_flow());
                     if is_display_none || is_oof {
                         child_ov.push(anc_ov_hidden);

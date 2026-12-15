@@ -8,11 +8,7 @@ use market_model::{
 };
 use smol_str::{SmolStr, format_smolstr};
 use time::UtcOffset;
-use ui::{
-    kit::icon::IconName,
-    math::{LogicalPoint, LogicalSize, px},
-    tree::NodeId,
-};
+use ui::{kit::icon::IconName, math::LogicalPoint, tree::NodeId};
 use widget::prelude::*;
 
 use crate::{
@@ -27,18 +23,14 @@ use crate::{
         format_order_base_qty, format_order_price, format_raw_contracts, format_route_failures,
         format_time_ms, format_usd_notional_exact, market_unloaded_notice, venue_display_name,
     },
-    hover_card::{
-        ForceOrderHoverCard, HOVER_CARD_HEIGHT_PX, HOVER_CARD_WIDTH_PX, HoverCardLabels,
-        HoverCardPayload, compute_card_origin,
-    },
     sound::{
         AlertToneKind, CascadeSoundThrottle, DefaultForceOrderSoundPlayer, ForceOrderSoundPlayer,
         ForceOrderSoundPlayerHandle,
     },
     stream::{ForceOrderError, ForceOrderStreamEvent, ForceOrderStreamService},
     view::{
-        ForceOrderView, HoverTarget, RowContextMenuParams, SyncLaneParams, UnifiedWidthTier,
-        ViewAction, effective_row_height,
+        ForceOrderHoverCard, ForceOrderView, HoverCardLabels, HoverCardPayload, HoverTarget,
+        RowContextMenuParams, SyncLaneParams, UnifiedWidthTier, ViewAction, effective_row_height,
     },
 };
 
@@ -144,15 +136,15 @@ impl ForceOrderWidget {
         self.view.window_btn_node()
     }
 
-    pub const fn audio_btn_node(&self) -> NodeId {
+    pub fn audio_btn_node(&self) -> NodeId {
         self.view.audio_btn_node()
     }
 
-    pub const fn audio_icon_node(&self) -> NodeId {
+    pub fn audio_icon_node(&self) -> NodeId {
         self.view.audio_icon_node()
     }
 
-    pub const fn hover_card_node(&self) -> NodeId {
+    pub fn hover_card_node(&self) -> Option<NodeId> {
         self.hover_card.root()
     }
 
@@ -160,7 +152,7 @@ impl ForceOrderWidget {
         self.hover_card.is_visible()
     }
 
-    pub const fn hover_card_value_nodes(&self) -> &[NodeId; 5] {
+    pub const fn hover_card_value_nodes(&self) -> Option<&[NodeId; 5]> {
         self.hover_card.value_nodes()
     }
 
@@ -598,6 +590,9 @@ impl ForceOrderWidget {
     }
 
     fn sync_hover(&mut self, ctx: &mut WidgetContext<'_>) {
+        if self.view.sync_popup_dismissed(ctx.ui.window) {
+            self.context_menu_target = None;
+        }
         self.last_any_popup_open = ctx.ui.window.has_open_popups();
         let has_content = self.last_status.as_ref().is_none_or(|(_, c)| *c);
         if !has_content {
@@ -643,7 +638,7 @@ impl ForceOrderWidget {
                 .hit_test_row(ctx.ui.window, &ctx.ui.theme, lane, pos, scroll_offset, rows)
         });
 
-        let Some((target, row_rect)) = hit else {
+        let Some((target, _row_rect)) = hit else {
             self.active_hover = None;
             self.view
                 .sync_hover_overlays(ctx.ui.window, &ctx.ui.theme, None);
@@ -733,16 +728,11 @@ impl ForceOrderWidget {
             contracts: contracts_text,
             time: format_time_ms(row.timestamp, self.last_time_zone),
         };
-        let pane_rect = ctx.ui.window.node_screen_rect(self.view.body_root());
-        let viewport = ctx.ui.window.viewport();
-        let origin = compute_card_origin(
-            pane_rect,
-            row_rect,
-            viewport,
-            LogicalSize::new(px(HOVER_CARD_WIDTH_PX), px(HOVER_CARD_HEIGHT_PX)),
-        );
-        self.hover_card
-            .show(ctx.ui.window, &ctx.ui.theme, payload, origin);
+        let anchor = self
+            .view
+            .lane_row_node(target.lane, target.index)
+            .unwrap_or_else(|| self.view.lane_slot(target.lane));
+        self.hover_card.show(&mut ctx.ui, anchor, payload);
     }
 
     fn update_hover_card_labels(&mut self, ctx: &mut WidgetContext<'_>) {
@@ -1478,6 +1468,10 @@ impl Widget for ForceOrderWidget {
             }
         }
 
+        if self.view.sync_popup_dismissed(ctx.ui.window) {
+            self.context_menu_target = None;
+            hover_dirty = true;
+        }
         let any_popup_open = ctx.ui.window.has_open_popups();
         if any_popup_open != self.last_any_popup_open {
             self.last_any_popup_open = any_popup_open;

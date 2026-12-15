@@ -1,5 +1,171 @@
 #[cfg(target_os = "windows")]
-fn main() {}
+fn main() {
+    use ui::{
+        app::Window,
+        color::Color,
+        event::InputKind,
+        math::{LogicalSize, px},
+        reactive::ReactiveRuntime,
+        runtime::{
+            desktop::DesktopApp,
+            types::{ChromeRegions, HostCommand, RuntimeContext, WindowConfig, WindowDelegate},
+        },
+        style::{Cursor, LayoutStyle, VisualStyle},
+        text::{edit::TextEditor, shaper::TextContent},
+        tree::{FocusPolicy, NodeId, TextNodeId},
+    };
+
+    const CURSORS: [Cursor; 14] = [
+        Cursor::Pointer,
+        Cursor::Text,
+        Cursor::Grab,
+        Cursor::Move,
+        Cursor::Grabbing,
+        Cursor::NotAllowed,
+        Cursor::ResizeEw,
+        Cursor::ResizeNs,
+        Cursor::RowResize,
+        Cursor::ResizeNwse,
+        Cursor::ResizeNesw,
+        Cursor::Crosshair,
+        Cursor::Default,
+        Cursor::Default,
+    ];
+
+    struct WinDesktopTestDelegate {
+        ticks: usize,
+        cmds: Vec<HostCommand>,
+        drag_node: Option<NodeId>,
+        max_node: Option<NodeId>,
+        borderless: bool,
+    }
+
+    impl WindowDelegate for WinDesktopTestDelegate {
+        fn mount(&mut self, window: &mut Window, _: &mut ReactiveRuntime, ctx: &RuntimeContext) {
+            assert!(!ctx.uses_macos_chrome());
+            let root = window.root();
+            let drag = window
+                .create_box(
+                    root,
+                    LayoutStyle::default()
+                        .absolute()
+                        .inset_xy(px(0.0), px(0.0))
+                        .size(px(200.0), px(32.0)),
+                    VisualStyle::default().with_background(Color::hex(0x1E293B)),
+                )
+                .unwrap();
+            let max_b = window
+                .create_box(
+                    root,
+                    LayoutStyle::default()
+                        .absolute()
+                        .inset_xy(px(210.0), px(4.0))
+                        .size(px(24.0), px(24.0)),
+                    VisualStyle::default().with_background(Color::hex(0x334155)),
+                )
+                .unwrap();
+            let ed = window
+                .create_text(
+                    root,
+                    TextNodeId(1),
+                    LayoutStyle::default()
+                        .absolute()
+                        .inset_xy(px(12.0), px(48.0))
+                        .size(px(160.0), px(28.0)),
+                    VisualStyle::default(),
+                    TextContent::plain("win-ime"),
+                )
+                .unwrap();
+            window.set_focus_policy(ed, FocusPolicy::TabStop);
+            window.insert_editor(ed, TextEditor::with_text("win-ime"));
+            let _ = window.focus_node(ed, true);
+            window.activate_a11y();
+            self.drag_node = Some(drag);
+            self.max_node = Some(max_b);
+            ctx.dispatcher().wake();
+            self.cmds
+                .push(HostCommand::SetTitle("kytrix-win-live".into()));
+            self.cmds.push(HostCommand::SetDarkMode(!self.borderless));
+            self.cmds
+                .push(HostCommand::CopyClipboard("kytrix-win".into()));
+            if self.borderless {
+                self.cmds.push(HostCommand::ToggleMaximize);
+            }
+        }
+        fn handle_input(&mut self, _: &mut Window, _: &mut ReactiveRuntime, _: &InputKind) -> bool {
+            true
+        }
+        fn tick(&mut self, _: &mut Window, _: &mut ReactiveRuntime, _: f64) -> bool {
+            self.ticks += 1;
+            if self.ticks == 1 && self.borderless {
+                self.cmds.push(HostCommand::Minimize);
+            } else if self.ticks >= CURSORS.len() {
+                self.cmds.push(HostCommand::CloseWindow);
+            }
+            self.ticks <= CURSORS.len()
+        }
+        fn chrome_regions(&self, _: &Window) -> ChromeRegions {
+            if self.borderless {
+                ChromeRegions {
+                    titlebar_height: 36.0,
+                    resize_border: 6.0,
+                    maximize_button: self.max_node,
+                    drag_nodes: self.drag_node.into_iter().collect(),
+                }
+            } else {
+                ChromeRegions::default()
+            }
+        }
+        fn current_cursor(&self) -> Cursor {
+            CURSORS[self.ticks.min(CURSORS.len() - 1)]
+        }
+        fn set_maximized(&mut self, _: bool) {}
+        fn drain_host_commands(&mut self) -> Vec<HostCommand> {
+            std::mem::take(&mut self.cmds)
+        }
+        fn shutdown(&mut self) {}
+    }
+
+    DesktopApp::run(
+        WindowConfig {
+            title: "kytrix-win-borderless".into(),
+            size: LogicalSize::new(px(260.0), px(180.0)),
+            min_size: Some(LogicalSize::new(px(120.0), px(80.0))),
+            max_size: Some(LogicalSize::new(px(900.0), px(700.0))),
+            resizable: true,
+            borderless_chrome: true,
+            dark_mode: true,
+        },
+        WinDesktopTestDelegate {
+            ticks: 0,
+            cmds: Vec::new(),
+            drag_node: None,
+            max_node: None,
+            borderless: true,
+        },
+    )
+    .expect("win desktop borderless");
+
+    DesktopApp::run(
+        WindowConfig {
+            title: "kytrix-win-plain".into(),
+            size: LogicalSize::new(px(220.0), px(150.0)),
+            min_size: None,
+            max_size: None,
+            resizable: false,
+            borderless_chrome: false,
+            dark_mode: false,
+        },
+        WinDesktopTestDelegate {
+            ticks: 0,
+            cmds: Vec::new(),
+            drag_node: None,
+            max_node: None,
+            borderless: false,
+        },
+    )
+    .expect("win desktop plain");
+}
 
 #[cfg(target_os = "linux")]
 fn main() {

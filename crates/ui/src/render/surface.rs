@@ -7,7 +7,6 @@ use crate::error::RenderError;
 
 pub(crate) enum AcquiredFrame {
     Surface(wgpu::SurfaceTexture),
-    #[cfg(test)]
     Texture(Texture),
 }
 
@@ -15,7 +14,6 @@ impl AcquiredFrame {
     pub(crate) fn texture(&self) -> &Texture {
         match self {
             Self::Surface(st) => &st.texture,
-            #[cfg(test)]
             Self::Texture(t) => t,
         }
     }
@@ -83,7 +81,6 @@ impl RenderSurface for WgpuSurface {
             AcquiredFrame::Surface(st) => {
                 queue.present(st);
             }
-            #[cfg(test)]
             AcquiredFrame::Texture(_) => {}
         }
     }

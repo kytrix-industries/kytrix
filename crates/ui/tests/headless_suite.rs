@@ -16,7 +16,7 @@ use ui::{
         feedback::ProgressBar,
         input::TextInput,
         navigation::ScrollArea,
-        overlay::Dialog,
+        overlay::ConfirmDialog,
         select::{Select, SelectOption},
         tabs::{TabBar, TabItem, TabStyle},
         toggle::{CheckState, Checkbox, Switch},
@@ -99,7 +99,7 @@ fn headless_rendering_roi_dpi_and_primitives() {
             ctx.mount_text(
                 card,
                 "BTC 98,500.00",
-                TextRole::Heading,
+                TextRole::SectionTitle,
                 ctx.theme.palette.text_primary,
                 LayoutStyle::default(),
             );
@@ -283,7 +283,7 @@ fn headless_ime_composition_clauses_caret_and_commit_flow() {
 
     let changes: Rc<RefCell<Vec<SmolStr>>> = Rc::new(RefCell::new(Vec::new()));
     let c_clone = Rc::clone(&changes);
-    let (_container, text_node) = {
+    let text_node = {
         let w = h.window_mut(win).expect("w");
         let mut ctx = UiContext::new(w, Theme::dark());
         let root = CanvasRoot::mount(
@@ -301,6 +301,7 @@ fn headless_ime_composition_clauses_caret_and_commit_flow() {
                 move |s| c_clone.borrow_mut().push(s),
                 |_| {},
             )
+            .text_node()
     };
 
     let _ = h.step_window(win, 16.0).expect("init");
@@ -408,15 +409,16 @@ fn headless_bidirectional_a11y_incremental_and_actions() {
                 .padding(LogicalEdges::all(px(12.0)))
                 .gap(px(8.0), px(8.0)),
         );
-        let btn_node =
-            Button::new("Execute")
-                .tone(ButtonTone::Buy)
-                .mount_with(&mut ctx, root, move || {
-                    clicks_cb.set(clicks_cb.get() + 1);
-                });
-        let (_, input_node) = TextInput::new("init")
+        let btn_node = Button::new("Execute")
+            .tone(ButtonTone::Buy)
+            .mount_with(&mut ctx, root, move || {
+                clicks_cb.set(clicks_cb.get() + 1);
+            })
+            .root();
+        let input_node = TextInput::new("init")
             .a11y_label("order qty")
-            .mount(&mut ctx, root);
+            .mount(&mut ctx, root)
+            .text_node();
         let cb_handle =
             Checkbox::new("Post Only", CheckState::Unchecked).mount_with(&mut ctx, root, || {});
         let sw_handle = Switch::new(false)
@@ -436,7 +438,8 @@ fn headless_bidirectional_a11y_incremental_and_actions() {
             ],
             Some(0),
         )
-        .mount(&mut ctx, root);
+        .mount(&mut ctx, root)
+        .root();
         let (_, scroll_vp) = ScrollArea::new()
             .layout(LayoutStyle::default().width(px(240.0)).height(px(80.0)))
             .axes(ScrollAxes::Vertical)
@@ -583,14 +586,10 @@ fn headless_bidirectional_a11y_incremental_and_actions() {
     ));
     assert!(h.window(win).expect("w").scroll_offset(scroll_vp).y.value() > 0.0);
 
-    let (scrim, modal, pid) = {
+    let modal_handle = {
         let w = h.window_mut(win).expect("w");
-        let root = w.root();
         let mut ctx = UiContext::new(w, Theme::dark());
-        let (scrim, body, pid) =
-            Dialog::new("Modal Gate").mount_with(&mut ctx, root, || {}, || {}, None);
-        let modal = ctx.window.parent(body).expect("modal");
-        (scrim, modal, pid)
+        ConfirmDialog::new("Modal Gate").mount_with(&mut ctx, || {}, || {}, None)
     };
     let _ = h.step_window(win, 16.0).expect("modal step");
     assert!(!h.dispatch_a11y_action(
@@ -603,13 +602,7 @@ fn headless_bidirectional_a11y_incremental_and_actions() {
         }
     ));
     assert_eq!(clicks.get(), 1);
-    Dialog::dismiss(
-        h.window_mut(win).expect("w"),
-        scrim,
-        Some(modal),
-        pid,
-        &theme,
-    );
+    modal_handle.dismiss(h.window_mut(win).expect("w"));
 
     let (fr_box, ed_for_drag) = {
         let w = h.window_mut(win).expect("w");
@@ -760,9 +753,10 @@ fn headless_bidirectional_a11y_incremental_and_actions() {
         let w = h.window_mut(drag_win).expect("dw");
         let root = w.root();
         let mut ctx = UiContext::new(w, Theme::dark());
-        let (_, drag_ed) = TextInput::new("alpha beta gamma")
+        let drag_ed = TextInput::new("alpha beta gamma")
             .width(px(180.0))
-            .mount(&mut ctx, root);
+            .mount(&mut ctx, root)
+            .text_node();
         let detach_ed = ctx
             .window
             .create_box(

@@ -27,12 +27,3 @@ pub mod text;
 pub mod theme;
 pub mod tooltip;
 pub mod tree;
-
-#[cfg(test)]
-mod a11y_tests;
-#[cfg(test)]
-mod app_tests;
-#[cfg(test)]
-mod layout_tests;
-#[cfg(test)]
-mod scene_tests;

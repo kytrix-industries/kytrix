@@ -72,7 +72,7 @@ fn build_gauge_chart(
     discs.push(DiscInstance::new(
         dot_pt,
         (dot_r + 3.0).clamp(6.0, 14.0),
-        p.content,
+        p.input_well,
     ));
     discs.push(
         DiscInstance::new(dot_pt, dot_r, p.text_primary)
@@ -141,7 +141,7 @@ impl ArcGaugeHandle {
             .text_content(self.label_node)
             .cloned()
             .expect("gauge label");
-        c.style_override = Some(theme.text_style(TextRole::Label, lbl_col));
+        c.style_override = Some(theme.text_style(TextRole::ControlLabel, lbl_col));
         c.version = c.version.wrapping_add(1);
         window.set_text_content(self.label_node, c);
         changed || txt_chg
@@ -200,13 +200,13 @@ impl ArcGauge {
         let score_node = ctx.text(
             readout,
             format_smolstr!("{}", self.score),
-            TextRole::Kpi,
+            TextRole::DisplayKpi,
             ctx.theme.palette.text_primary,
         );
         let label_node = ctx.text(
             readout,
             self.label.clone(),
-            TextRole::Label,
+            TextRole::ControlLabel,
             self.band_colors[((self.score as usize) / 20).min(4)],
         );
         ArcGaugeHandle {

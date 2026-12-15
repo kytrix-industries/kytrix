@@ -84,6 +84,7 @@ struct MountedTimelineSlot {
     container: NodeId,
     canvas: NodeId,
     tooltip_slot: NodeId,
+    hover_card: Option<NodeId>,
 }
 
 pub struct HyperliquidWalletWidget {
@@ -109,6 +110,7 @@ pub struct HyperliquidWalletWidget {
     dialog: Option<ManageWalletsDialog>,
     timeline_slots: AHashMap<EvmAddress, MountedTimelineSlot>,
     hovered_timeline: Option<(EvmAddress, LogicalPoint)>,
+    active_hover_card: Option<NodeId>,
     pending_config_dirty: bool,
     ui_dirty: bool,
     toolbar_dirty: bool,
@@ -266,11 +268,20 @@ impl HyperliquidWalletWidget {
         self.toolbar_dirty = false;
     }
 
+    fn clear_active_hover_card(&mut self, ui: &mut UiContext<'_>) {
+        if let Some(card) = self.active_hover_card.take()
+            && ui.window.is_alive(card)
+        {
+            ui.remove_node(card);
+        }
+    }
+
     fn flush_render(&mut self, ctx: &mut WidgetContext<'_>) {
         self.sync_surface_status(ctx);
         if self.toolbar_dirty {
             self.mount_toolbar(ctx);
         }
+        self.clear_active_hover_card(&mut ctx.ui);
         clear_children_and_cache(&mut ctx.ui, self.body_slot);
         self.timeline_slots.clear();
 
@@ -413,6 +424,9 @@ impl HyperliquidWalletWidget {
                         dispatcher,
                     },
                 ) {
+                    if tl_slot.hover_card.is_some() {
+                        self.active_hover_card = tl_slot.hover_card;
+                    }
                     mounted_slots.insert(address, tl_slot);
                 }
             });
@@ -468,9 +482,12 @@ impl HyperliquidWalletWidget {
         });
 
         ctx.ui.window.set_chart(slot.canvas, built.content);
+        self.clear_active_hover_card(&mut ctx.ui);
         clear_children_and_cache(&mut ctx.ui, slot.tooltip_slot);
         if let Some(tooltip) = &built.tooltip {
-            mount_timeline_tooltip(&mut ctx.ui, slot.tooltip_slot, canvas_w, canvas_h, tooltip);
+            let card =
+                mount_timeline_tooltip(&mut ctx.ui, slot.tooltip_slot, canvas_w, canvas_h, tooltip);
+            self.active_hover_card = Some(card);
             clear_layout_cache_recursive(&mut ctx.ui, slot.tooltip_slot);
         }
         ctx.ui.window.mark_scene_dirty();
@@ -902,6 +919,7 @@ impl Widget for HyperliquidWalletWidget {
             dialog: None,
             timeline_slots: AHashMap::new(),
             hovered_timeline: None,
+            active_hover_card: None,
             pending_config_dirty: config_changed,
             ui_dirty: true,
             toolbar_dirty: true,
@@ -1055,6 +1073,7 @@ impl Widget for HyperliquidWalletWidget {
         if let Some(mut dialog) = self.dialog.take() {
             dialog.close(&mut ctx.ui);
         }
+        self.clear_active_hover_card(&mut ctx.ui);
         self.timeline_slots.clear();
         clear_children_and_cache(&mut ctx.ui, self.header_slot);
         clear_children_and_cache(&mut ctx.ui, self.body_slot);
@@ -1337,7 +1356,7 @@ fn mount_overview_card(
             .flex_shrink(0.0)
             .relative()
             .overflow_hidden(),
-        VisualStyle::default().with_background(palette.content.with_opacity(0.65)),
+        VisualStyle::default().with_background(palette.section_card.with_opacity(0.65)),
     );
     ui.set_a11y(
         timeline_box,
@@ -1423,9 +1442,12 @@ fn mount_overview_card(
         VisualStyle::default(),
     );
     ui.window.set_pointer_transparent(tooltip_slot, true);
-    if let Some(tooltip) = built.as_ref().and_then(|b| b.tooltip.as_ref()) {
-        mount_timeline_tooltip(ui, tooltip_slot, card_width, TIMELINE_HEIGHT, tooltip);
-    }
+    let hover_card = built
+        .as_ref()
+        .and_then(|b| b.tooltip.as_ref())
+        .map(|tooltip| {
+            mount_timeline_tooltip(ui, tooltip_slot, card_width, TIMELINE_HEIGHT, tooltip)
+        });
 
     for phase in [EventPhase::Target, EventPhase::Bubble] {
         let hover_q = Rc::clone(actions);
@@ -1463,6 +1485,7 @@ fn mount_overview_card(
         container: timeline_box,
         canvas: canvas_node,
         tooltip_slot,
+        hover_card,
     })
 }
 
@@ -1485,7 +1508,7 @@ fn mount_metric_column(
     );
     let mut lbl_style = ui
         .theme
-        .text_style(TextRole::Micro, ui.theme.palette.text_muted);
+        .text_style(TextRole::Meta, ui.theme.palette.text_muted);
     lbl_style.wrap = TextWrap::NoWrap;
     lbl_style.overflow = TextOverflow::Ellipsis;
     lbl_style.max_lines = Some(1);
@@ -1523,7 +1546,7 @@ fn mount_positioned_label(
     parent: NodeId,
     label: PositionedLabel,
 ) -> NodeId {
-    let mut style = ui.theme.text_style(TextRole::Micro, label.color);
+    let mut style = ui.theme.text_style(TextRole::Meta, label.color);
     style.align = label.align;
     style.wrap = TextWrap::NoWrap;
     style.overflow = TextOverflow::Ellipsis;

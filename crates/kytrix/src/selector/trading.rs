@@ -1,6 +1,6 @@
 use std::{cell::RefCell, rc::Rc, sync::Arc};
 
-use i18n::Translate;
+use i18n::{Locale, Translate};
 use market_model::{
     CatalogSnapshot, InstrumentKind, InstrumentSelection, ListingInfo, ListingStatus,
     ScopeDescriptor, VenueId, VenueRoute,
@@ -13,22 +13,23 @@ use smol_str::{SmolStr, format_smolstr};
 use ui::{
     app::Window,
     controls::{
-        button::{Button, ButtonTone, IconButton},
+        button::{Button, ButtonTone},
         feedback::{Badge, BadgeTone},
-        input::TextInput,
+        input::{SearchInput, SearchInputHandle},
+        overlay::{ModalHandle, ModalPreset, ModalShell},
     },
     event::{KeyCode, PointerButton},
-    interaction::{EventPhase, Propagation, RoutedEvent},
+    interaction::{EventPhase, PopupId, Propagation, RoutedEvent},
     kit::{
         context::UiContext,
         icon::IconName,
-        interactive::{OverlayDirection, OverlayTransition, wire_click_handler},
-        surface::{EmptyState, GlassOverlay, Separator},
+        interactive::wire_click_handler,
+        surface::{EmptyState, Separator},
     },
-    math::{LogicalEdges, px},
+    math::{LogicalEdges, LogicalSize, px},
     style::{Cursor, LayoutStyle, VisualStyle},
     text::shaper::{TextOverflow, TextWrap},
-    theme::{ControlSize, SurfaceRole, TextRole, Theme},
+    theme::{ControlSize, SurfaceRole, TextRole, Theme, ThemeConfig},
     tree::{FocusPolicy, NodeId},
 };
 use widget::{
@@ -38,14 +39,11 @@ use widget::{
 
 use crate::app::services::venue_display_name;
 
-const MODAL_WIDTH: f32 = 720.0;
+const MODAL_WIDTH: f32 = 760.0;
 const MODAL_HEIGHT: f32 = 520.0;
 const LEFT_PANE_WIDTH: f32 = 188.0;
-const FOOTER_HEIGHT: f32 = 40.0;
 const ROW_HEIGHT: f32 = 26.0;
 const VISIBLE_ROWS: usize = 14;
-const SCRIM_Z_INDEX: i32 = 229;
-const MODAL_Z_INDEX: i32 = 230;
 
 #[derive(Clone, Debug)]
 enum TradingAction {
@@ -77,9 +75,13 @@ pub struct TradingSelector {
     on_pick: Option<InstrumentPickedCallback>,
     closed: bool,
     dirty: bool,
-    mounted_scrim: Option<NodeId>,
-    mounted_modal: Option<NodeId>,
-    search_text_node: Option<NodeId>,
+    mounted_modal: Option<ModalHandle>,
+    left_pane: Option<NodeId>,
+    search_input: Option<SearchInputHandle>,
+    list_host: Option<NodeId>,
+    last_theme_config: Option<ThemeConfig>,
+    last_locale: Option<Locale>,
+    last_viewport: LogicalSize,
     has_mounted_once: bool,
     actions: TradingActionQueue,
 }
@@ -115,9 +117,13 @@ impl TradingSelector {
             on_pick: Some(on_pick),
             closed: false,
             dirty: true,
-            mounted_scrim: None,
             mounted_modal: None,
-            search_text_node: None,
+            left_pane: None,
+            search_input: None,
+            list_host: None,
+            last_theme_config: None,
+            last_locale: None,
+            last_viewport: LogicalSize::ZERO,
             has_mounted_once: false,
             actions: Rc::new(RefCell::new(Vec::with_capacity(8))),
         };
@@ -239,11 +245,15 @@ impl TradingSelector {
     }
 
     pub fn mounted_node(&self) -> Option<NodeId> {
-        self.mounted_scrim
+        self.mounted_modal.as_ref().map(ModalHandle::scrim)
     }
 
     pub fn mounted_modal(&self) -> Option<NodeId> {
-        self.mounted_modal
+        self.mounted_modal.as_ref().map(ModalHandle::panel)
+    }
+
+    pub fn mounted_overlay(&self) -> Option<PopupId> {
+        self.mounted_modal.as_ref().map(ModalHandle::id)
     }
 
     pub fn update_catalog(&mut self, catalog: Arc<CatalogSnapshot>) {
@@ -383,50 +393,82 @@ impl TradingSelector {
     }
 
     pub fn unmount(&mut self, window: &mut Window) {
-        if let Some(scrim) = self.mounted_scrim.take()
-            && window.is_alive(scrim)
-        {
-            window.remove_node(scrim);
+        if let Some(handle) = self.mounted_modal.take() {
+            let _ = window.close_overlay_immediately(handle.id());
         }
-        self.mounted_modal = None;
-        self.search_text_node = None;
+        self.left_pane = None;
+        self.search_input = None;
+        self.list_host = None;
     }
 
-    pub fn unmount_animated(&mut self, window: &mut Window, theme: &Theme) {
-        if let Some(scrim) = self.mounted_scrim.take()
-            && window.is_alive(scrim)
-        {
-            OverlayTransition::animate_scrim_exit_and_remove(
-                window,
-                scrim,
-                self.mounted_modal.take(),
-                theme,
-                OverlayDirection::Center,
-            );
-        } else {
-            self.mounted_modal = None;
+    pub fn unmount_animated(&mut self, window: &mut Window, _theme: &Theme) {
+        if let Some(handle) = self.mounted_modal.take() {
+            let _ = handle.dismiss(window);
         }
-        self.search_text_node = None;
+        self.left_pane = None;
+        self.search_input = None;
+        self.list_host = None;
     }
 
     pub fn rebuild(&mut self, window: &mut Window, theme: &Arc<Theme>, tr: &Translate) {
         self.translate = tr.clone();
-        let should_focus_search = if !self.has_mounted_once {
-            true
-        } else {
-            self.search_text_node
-                .is_some_and(|node| window.focused_node() == Some(node))
-        };
-
-        self.unmount(window);
         if self.closed {
+            self.unmount(window);
             self.dirty = false;
             return;
         }
 
         let viewport = window.viewport();
+        let can_patch_in_place = self
+            .mounted_modal
+            .as_ref()
+            .is_some_and(|handle| window.is_alive(handle.panel()))
+            && self.left_pane.is_some_and(|node| window.is_alive(node))
+            && self.list_host.is_some_and(|node| window.is_alive(node))
+            && self
+                .mounted_modal
+                .as_ref()
+                .and_then(ModalHandle::footer)
+                .is_some_and(|node| window.is_alive(node))
+            && self.last_theme_config == Some(theme.config)
+            && self.last_locale == Some(tr.locale())
+            && self.last_viewport == viewport;
+
+        if can_patch_in_place {
+            if let Some(search) = &mut self.search_input
+                && search.value(window) != self.query.as_str()
+            {
+                search.set_value(window, self.query.as_str(), false);
+            }
+            if let Some(left_pane) = self.left_pane {
+                for child in window.children(left_pane) {
+                    window.remove_node(child);
+                }
+                let mut ctx = UiContext::new(window, Arc::clone(theme));
+                self.mount_left_pane_contents(&mut ctx, left_pane, tr);
+            }
+            if let Some(list_host) = self.list_host {
+                for child in window.children(list_host) {
+                    window.remove_node(child);
+                }
+                let mut ctx = UiContext::new(window, Arc::clone(theme));
+                self.mount_list_contents(&mut ctx, list_host, tr);
+            }
+            if let Some(footer) = self.mounted_modal.as_ref().and_then(ModalHandle::footer) {
+                for child in window.children(footer) {
+                    window.remove_node(child);
+                }
+                let mut ctx = UiContext::new(window, Arc::clone(theme));
+                self.mount_footer(&mut ctx, footer, tr);
+            }
+            self.dirty = false;
+            return;
+        }
+
+        self.unmount(window);
+
         let modal_w = if viewport.width.value() > 0.0 {
-            (viewport.width.value() - 24.0).clamp(360.0, MODAL_WIDTH)
+            (viewport.width.value() - 24.0).clamp(MODAL_WIDTH, 960.0)
         } else {
             MODAL_WIDTH
         };
@@ -437,46 +479,53 @@ impl TradingSelector {
         };
 
         let mut ctx = UiContext::new(window, Arc::clone(theme));
-        let root = ctx.root();
-        let palette = ctx.theme.palette;
+        let dismiss_q = Rc::clone(&self.actions);
+        let modal_handle = ModalShell::new(tr.text("shell.selector.trading_title"))
+            .preset(ModalPreset::SplitPicker)
+            .width(px(modal_w))
+            .max_height(px(modal_h))
+            .show_footer(true)
+            .animate_enter(!self.has_mounted_once)
+            .mount(
+                &mut ctx,
+                Some(Box::new(move |_, _| {
+                    dismiss_q.borrow_mut().push(TradingAction::Cancel);
+                })),
+            );
+        let modal = modal_handle.panel();
+        let body = modal_handle.body();
+        let footer = modal_handle
+            .footer()
+            .expect("trading selector modal has footer");
 
-        let scrim = ctx.mount_box(
-            root,
+        let _ = ctx.window.set_layout_style(
+            modal,
             LayoutStyle::default()
-                .absolute()
-                .inset_all(px(0.0))
-                .align_center()
-                .justify_center(),
-            VisualStyle::default().with_background(palette.scrim),
+                .column()
+                .size(px(modal_w), px(modal_h))
+                .overflow_hidden(),
         );
-        ctx.set_z_index(scrim, SCRIM_Z_INDEX);
-
-        let scrim_actions = Rc::clone(&self.actions);
-        ctx.window
-            .on_event(scrim, EventPhase::Target, move |ev, _| {
-                if let RoutedEvent::Click {
-                    button: PointerButton::Primary,
-                    ..
-                } = ev.event
-                {
-                    scrim_actions.borrow_mut().push(TradingAction::Cancel);
-                    return Propagation::Stop;
-                }
-                Propagation::Continue
-            });
-
-        let modal = GlassOverlay::new()
-            .layout(
-                LayoutStyle::default()
-                    .column()
-                    .size(px(modal_w), px(modal_h))
-                    .overflow_hidden(),
-            )
-            .z_index(MODAL_Z_INDEX)
-            .mount(&mut ctx, scrim);
-        ctx.set_popup_root(modal, true);
-        ctx.window
-            .set_a11y_label(modal, tr.text("shell.selector.trading_title"));
+        let _ = ctx.window.set_layout_style(
+            body,
+            LayoutStyle::default()
+                .row()
+                .width_percent(1.0)
+                .flex_grow(1.0)
+                .min_size(px(0.0), px(0.0))
+                .overflow_hidden(),
+        );
+        let _ = ctx.window.set_layout_style(
+            footer,
+            LayoutStyle::default()
+                .row()
+                .width_percent(1.0)
+                .height(ctx.theme.chrome.modal_footer)
+                .flex_shrink(0.0)
+                .padding(LogicalEdges::xy(ctx.theme.spacing.lg, px(0.0)))
+                .align_center()
+                .justify_between()
+                .gap(ctx.theme.spacing.md, px(0.0)),
+        );
 
         let key_actions = Rc::clone(&self.actions);
         ctx.window
@@ -511,89 +560,45 @@ impl TradingSelector {
                             key_actions.borrow_mut().push(TradingAction::Confirm);
                             return Propagation::Stop;
                         }
-                        KeyCode::Escape => {
-                            key_actions.borrow_mut().push(TradingAction::Cancel);
-                            return Propagation::Stop;
-                        }
                         _ => {}
                     }
                 }
                 Propagation::Continue
             });
 
-        let header = ctx.mount_box(
-            modal,
-            LayoutStyle::default()
-                .row()
-                .width_percent(1.0)
-                .height(px(40.0))
-                .flex_shrink(0.0)
-                .padding(LogicalEdges::xy(px(14.0), px(0.0)))
-                .align_center()
-                .justify_between(),
-            VisualStyle::default(),
-        );
-        ctx.mount_text(
-            header,
-            tr.text("shell.selector.trading_title"),
-            TextRole::Heading,
-            palette.text_primary,
-            LayoutStyle::default(),
-        );
-        let close_actions = Rc::clone(&self.actions);
-        IconButton::new(IconName::Close, tr.text("common.close"))
-            .size(ControlSize::Xs)
-            .mount_with(&mut ctx, header, move || {
-                close_actions.borrow_mut().push(TradingAction::Cancel);
-            });
-        Separator::horizontal().mount(&mut ctx, modal);
-
-        let body = ctx.mount_box(
-            modal,
-            LayoutStyle::default()
-                .row()
-                .width_percent(1.0)
-                .flex_grow(1.0)
-                .min_size(px(0.0), px(0.0))
-                .overflow_hidden(),
-            VisualStyle::default(),
-        );
-
-        self.mount_left_pane(&mut ctx, body, tr);
+        let left_pane = self.mount_left_pane(&mut ctx, body, tr);
         Separator::vertical().mount(&mut ctx, body);
-        let search_node = self.mount_right_pane(&mut ctx, body, should_focus_search, tr);
+        let (search_handle, list_host) = self.mount_right_pane(&mut ctx, body, true, tr);
+        self.mount_footer(&mut ctx, footer, tr);
 
-        Separator::horizontal().mount(&mut ctx, modal);
-        self.mount_footer(&mut ctx, modal, tr);
-
-        self.mounted_scrim = Some(scrim);
-        self.mounted_modal = Some(modal);
-        self.search_text_node = Some(search_node);
-        if !self.has_mounted_once {
-            OverlayTransition::animate_scrim_enter(&mut ctx, scrim);
-            OverlayTransition::animate_enter(&mut ctx, modal, OverlayDirection::Center);
-        }
+        let search_node = search_handle.text_node();
+        self.mounted_modal = Some(modal_handle);
+        self.left_pane = Some(left_pane);
+        self.search_input = Some(search_handle);
+        self.list_host = Some(list_host);
+        self.last_theme_config = Some(theme.config);
+        self.last_locale = Some(tr.locale());
+        self.last_viewport = viewport;
         self.has_mounted_once = true;
         self.dirty = false;
 
-        if should_focus_search {
-            let _ = ctx.window.focus_node(search_node, false);
-        }
+        let _ = ctx.window.focus_node(search_node, false);
     }
 
-    fn mount_left_pane(&self, ctx: &mut UiContext<'_>, parent: NodeId, tr: &Translate) {
+    fn mount_left_pane(&self, ctx: &mut UiContext<'_>, parent: NodeId, tr: &Translate) -> NodeId {
         let palette = ctx.theme.palette;
-        let left_pane = ctx.mount_surface(
+        let sp = ctx.theme.spacing;
+        let left_pane = ctx.mount_box(
             parent,
-            SurfaceRole::Content,
             LayoutStyle::default()
                 .column()
                 .width(px(LEFT_PANE_WIDTH))
                 .height_percent(1.0)
                 .flex_shrink(0.0)
-                .padding(LogicalEdges::all(px(8.0)))
-                .gap(px(0.0), px(4.0))
+                .padding(LogicalEdges::all(sp.sm))
+                .gap(px(0.0), sp.xs)
                 .overflow_hidden(),
+            VisualStyle::default().with_background(palette.section_card),
         );
         let scope_scroll_actions = Rc::clone(&self.actions);
         for phase in [EventPhase::Target, EventPhase::Bubble] {
@@ -609,14 +614,20 @@ impl TradingSelector {
                 Propagation::Continue
             });
         }
+        self.mount_left_pane_contents(ctx, left_pane, tr);
+        left_pane
+    }
 
+    fn mount_left_pane_contents(&self, ctx: &mut UiContext<'_>, left_pane: NodeId, tr: &Translate) {
+        let palette = ctx.theme.palette;
+        let sp = ctx.theme.spacing;
         ctx.mount_text(
             left_pane,
             tr.text("shell.selector.scopes"),
-            TextRole::Micro,
+            TextRole::Meta,
             palette.text_muted,
             LayoutStyle::default()
-                .padding(LogicalEdges::xy(px(6.0), px(2.0)))
+                .padding(LogicalEdges::xy(sp.sm, sp.xxs))
                 .flex_shrink(0.0),
         );
 
@@ -626,7 +637,7 @@ impl TradingSelector {
                 tr.text("shell.selector.unloaded_market"),
                 TextRole::Meta,
                 palette.text_muted,
-                LayoutStyle::default().padding(LogicalEdges::xy(px(6.0), px(8.0))),
+                LayoutStyle::default().padding(LogicalEdges::xy(sp.sm, sp.sm)),
             );
             return;
         }
@@ -638,10 +649,10 @@ impl TradingSelector {
                 ctx.mount_text(
                     left_pane,
                     venue_display_name(scope.route.venue, tr),
-                    TextRole::Label,
+                    TextRole::ControlLabel,
                     palette.text_secondary,
                     LayoutStyle::default()
-                        .padding(LogicalEdges::new(px(6.0), px(6.0), px(6.0), px(2.0)))
+                        .padding(LogicalEdges::new(sp.sm, sp.sm, sp.sm, sp.xxs))
                         .flex_shrink(0.0),
                 );
             }
@@ -650,10 +661,10 @@ impl TradingSelector {
             let row_vis = if is_active {
                 VisualStyle::default()
                     .with_background(palette.accent_soft)
-                    .with_radius(ctx.theme.radius.control)
+                    .with_radius(ctx.theme.radius.sm)
                     .with_border(px(1.0), palette.accent_border)
             } else {
-                VisualStyle::default().with_radius(ctx.theme.radius.control)
+                VisualStyle::default().with_radius(ctx.theme.radius.sm)
             };
 
             let row = ctx.mount_box(
@@ -661,12 +672,12 @@ impl TradingSelector {
                 LayoutStyle::default()
                     .row()
                     .width_percent(1.0)
-                    .height(px(26.0))
+                    .height(px(ROW_HEIGHT))
                     .flex_shrink(0.0)
-                    .padding(LogicalEdges::new(px(14.0), px(0.0), px(6.0), px(0.0)))
+                    .padding(LogicalEdges::new(sp.lg, px(0.0), sp.sm, px(0.0)))
                     .align_center()
                     .justify_between()
-                    .gap(px(4.0), px(0.0))
+                    .gap(sp.xs, px(0.0))
                     .overflow_hidden(),
                 row_vis,
             );
@@ -702,7 +713,7 @@ impl TradingSelector {
             ctx.mount_text(
                 row,
                 format_smolstr!("{count}"),
-                TextRole::Micro,
+                TextRole::NumericCompact,
                 palette.text_muted,
                 LayoutStyle::default().flex_shrink(0.0),
             );
@@ -715,7 +726,8 @@ impl TradingSelector {
         parent: NodeId,
         search_focused: bool,
         tr: &Translate,
-    ) -> NodeId {
+    ) -> (SearchInputHandle, NodeId) {
+        let sp = ctx.theme.spacing;
         let right_pane = ctx.mount_box(
             parent,
             LayoutStyle::default()
@@ -723,8 +735,8 @@ impl TradingSelector {
                 .flex_grow(1.0)
                 .height_percent(1.0)
                 .min_size(px(0.0), px(0.0))
-                .padding(LogicalEdges::all(px(10.0)))
-                .gap(px(0.0), px(8.0))
+                .padding(LogicalEdges::all(sp.md))
+                .gap(px(0.0), sp.sm)
                 .overflow_hidden(),
             VisualStyle::default(),
         );
@@ -734,9 +746,8 @@ impl TradingSelector {
             .unwrap_or_else(|| SmolStr::new_static("Filter symbols..."));
         let change_q = Rc::clone(&self.actions);
         let submit_q = Rc::clone(&self.actions);
-        let (_, search_text_node) = TextInput::new(self.query.clone())
+        let search_handle = SearchInput::new(self.query.clone())
             .placeholder(placeholder.clone())
-            .leading_icon(IconName::Search)
             .size(ControlSize::Sm)
             .focused(search_focused)
             .a11y_label(placeholder)
@@ -778,7 +789,11 @@ impl TradingSelector {
                 Propagation::Continue
             });
         }
+        self.mount_list_contents(ctx, list_host, tr);
+        (search_handle, list_host)
+    }
 
+    fn mount_list_contents(&self, ctx: &mut UiContext<'_>, list_host: NodeId, tr: &Translate) {
         if self.offered_scopes.is_empty() {
             EmptyState::new(tr.text("shell.selector.unloaded_market"))
                 .icon(Some(IconName::Info))
@@ -798,8 +813,6 @@ impl TradingSelector {
                 self.mount_listing_row(ctx, list_host, idx, listing, is_selected);
             }
         }
-
-        search_text_node
     }
 
     fn mount_listing_row(
@@ -811,10 +824,11 @@ impl TradingSelector {
         is_selected: bool,
     ) {
         let palette = ctx.theme.palette;
+        let sp = ctx.theme.spacing;
         let row_visual = if is_selected {
             VisualStyle::default()
                 .with_background(palette.accent_soft)
-                .with_radius(ctx.theme.radius.control)
+                .with_radius(ctx.theme.radius.sm)
                 .with_border(px(1.0), palette.accent_border)
         } else {
             ctx.theme.surface_visual(SurfaceRole::FlatRow)
@@ -827,10 +841,10 @@ impl TradingSelector {
                 .width_percent(1.0)
                 .height(px(ROW_HEIGHT))
                 .flex_shrink(0.0)
-                .padding(LogicalEdges::xy(px(8.0), px(0.0)))
+                .padding(LogicalEdges::xy(sp.sm, px(0.0)))
                 .align_center()
                 .justify_between()
-                .gap(px(8.0), px(0.0))
+                .gap(sp.sm, px(0.0))
                 .overflow_hidden(),
             row_visual,
         );
@@ -865,13 +879,13 @@ impl TradingSelector {
                 .flex_grow(1.0)
                 .min_width(px(0.0))
                 .align_center()
-                .gap(px(8.0), px(0.0))
+                .gap(sp.sm, px(0.0))
                 .overflow_hidden(),
             VisualStyle::default(),
         );
 
         let mut name_style = ctx.theme.text_style(
-            TextRole::Label,
+            TextRole::ControlLabel,
             if is_selected {
                 palette.accent
             } else {
@@ -889,7 +903,7 @@ impl TradingSelector {
         );
 
         if listing.native_symbol != listing.display_name {
-            let mut native_style = ctx.theme.text_style(TextRole::Micro, palette.text_muted);
+            let mut native_style = ctx.theme.text_style(TextRole::Meta, palette.text_muted);
             native_style.wrap = TextWrap::NoWrap;
             native_style.overflow = TextOverflow::Ellipsis;
             native_style.max_lines = Some(1);
@@ -907,7 +921,7 @@ impl TradingSelector {
                 .row()
                 .flex_shrink(0.0)
                 .align_center()
-                .gap(px(6.0), px(0.0)),
+                .gap(sp.sm, px(0.0)),
             VisualStyle::default(),
         );
 
@@ -915,7 +929,7 @@ impl TradingSelector {
             ctx.mount_text(
                 right,
                 format_smolstr!("{}/{}", listing.base, listing.quote),
-                TextRole::Micro,
+                TextRole::Meta,
                 palette.text_secondary,
                 LayoutStyle::default().flex_shrink(0.0),
             );
@@ -935,22 +949,9 @@ impl TradingSelector {
             .mount(ctx, right);
     }
 
-    fn mount_footer(&self, ctx: &mut UiContext<'_>, parent: NodeId, tr: &Translate) {
+    fn mount_footer(&self, ctx: &mut UiContext<'_>, footer: NodeId, tr: &Translate) {
         let palette = ctx.theme.palette;
-        let footer = ctx.mount_box(
-            parent,
-            LayoutStyle::default()
-                .row()
-                .width_percent(1.0)
-                .height(px(FOOTER_HEIGHT))
-                .flex_shrink(0.0)
-                .padding(LogicalEdges::xy(px(14.0), px(0.0)))
-                .align_center()
-                .justify_between()
-                .gap(px(10.0), px(0.0)),
-            VisualStyle::default(),
-        );
-
+        let sp = ctx.theme.spacing;
         let summary = self.selection_summary();
 
         let mut summary_style = ctx.theme.text_style(TextRole::Meta, palette.text_secondary);
@@ -970,7 +971,7 @@ impl TradingSelector {
                 .row()
                 .flex_shrink(0.0)
                 .align_center()
-                .gap(px(8.0), px(0.0)),
+                .gap(sp.sm, px(0.0)),
             VisualStyle::default(),
         );
 

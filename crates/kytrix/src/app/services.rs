@@ -3,7 +3,7 @@ use std::{path::PathBuf, sync::Arc};
 use ahash::AHashMap;
 use config::{
     AppConfig, ConfigHub, KeyringSecretStore, MarketColorScheme, NetworkSettings, ProxyProtocol,
-    ProxyRoute, RecoveryInfo, SecretKey, SecretStore, UiDensity,
+    ProxyRoute, RecoveryInfo, SecretKey, SecretStore,
 };
 use data_core::{DownloadManager, ReleaseFetcher, WsConnectionMetrics};
 use download::{DownloadProvider, HttpReleaseFetcher};
@@ -24,7 +24,7 @@ use transport::{
     ProxyAuth, ProxyEndpoint, ProxyRule, ProxyTable, RouteKey, Socks5Endpoint, TransportHub,
     TransportPolicy,
 };
-use ui::theme::{Density as KitDensity, MarketColorScheme as KitMarketColorScheme, ThemeConfig};
+use ui::theme::{MarketColorScheme as KitMarketColorScheme, ThemeConfig};
 use venue_binance::BinanceAdapter;
 use venue_hyperliquid::HyperliquidAdapter;
 use venue_longbridge::LongbridgeAdapter;
@@ -248,14 +248,8 @@ pub fn theme_config_from_app_config(cfg: &AppConfig) -> ThemeConfig {
         MarketColorScheme::International => KitMarketColorScheme::International,
         MarketColorScheme::Asia => KitMarketColorScheme::Asia,
     };
-    let density = match cfg.density {
-        UiDensity::Compact => KitDensity::Compact,
-        UiDensity::Balanced => KitDensity::Balanced,
-        UiDensity::Comfortable => KitDensity::Comfortable,
-    };
     ThemeConfig {
         market_scheme,
-        density,
         reduce_motion: cfg.reduce_motion,
     }
 }

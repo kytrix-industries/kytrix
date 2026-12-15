@@ -39,9 +39,9 @@ pub fn indicator_color(theme: &Theme, color_index: u8) -> Color {
     theme.palette.chart_series[usize::from(color_index) % INDICATOR_PALETTE_LEN]
 }
 
-pub fn contrast_fg_for_bg(bg: Color) -> Color {
+pub fn contrast_fg_for_bg(theme: &Theme, bg: Color) -> Color {
     if relative_luminance(bg) > 0.36 {
-        Color::rgb8(16, 18, 22)
+        theme.palette.chart_canvas
     } else {
         Color::WHITE
     }
@@ -1809,7 +1809,7 @@ fn build_vol_pane_scene(
             y_raw: tr.domain_to_y(last.volume),
             label: tr.format_pane_value(PaneId::Vol, last.volume, 2),
             bg,
-            fg: contrast_fg_for_bg(bg),
+            fg: contrast_fg_for_bg(theme, bg),
         });
     }
     let sub_value_badges = resolve_subplot_badges(&candidates, rect.height);
@@ -1996,7 +1996,7 @@ fn build_macd_pane_scene(
                 y_raw: tr.domain_to_y(v),
                 label: tr.format_pane_value(PaneId::Macd, v, price_decimals),
                 bg,
-                fg: contrast_fg_for_bg(bg),
+                fg: contrast_fg_for_bg(theme, bg),
             });
         }
         if config.indicator.macd.dea
@@ -2008,7 +2008,7 @@ fn build_macd_pane_scene(
                 y_raw: tr.domain_to_y(v),
                 label: tr.format_pane_value(PaneId::Macd, v, price_decimals),
                 bg,
-                fg: contrast_fg_for_bg(bg),
+                fg: contrast_fg_for_bg(theme, bg),
             });
         }
         if let Some(&v) = macd.hist.get(last_idx)
@@ -2019,7 +2019,7 @@ fn build_macd_pane_scene(
                 y_raw: tr.domain_to_y(v),
                 label: tr.format_pane_value(PaneId::Macd, v, price_decimals),
                 bg,
-                fg: contrast_fg_for_bg(bg),
+                fg: contrast_fg_for_bg(theme, bg),
             });
         }
     }
@@ -2124,7 +2124,7 @@ fn build_rsi_pane_scene(
                 y_raw: tr.domain_to_y(v),
                 label: tr.format_pane_value(PaneId::Rsi, v, 2),
                 bg: color,
-                fg: contrast_fg_for_bg(color),
+                fg: contrast_fg_for_bg(theme, color),
             });
         }
     }
@@ -2261,7 +2261,7 @@ fn build_kdj_pane_scene(
                 y_raw: tr.domain_to_y(v),
                 label: tr.format_pane_value(PaneId::Kdj, v, 2),
                 bg: color,
-                fg: contrast_fg_for_bg(color),
+                fg: contrast_fg_for_bg(theme, color),
             });
         }
     }
@@ -2287,7 +2287,7 @@ fn build_kdj_pane_scene(
                 y_raw: tr.domain_to_y(v),
                 label: tr.format_pane_value(PaneId::Kdj, v, 2),
                 bg: color,
-                fg: contrast_fg_for_bg(color),
+                fg: contrast_fg_for_bg(theme, color),
             });
         }
     }
@@ -2313,7 +2313,7 @@ fn build_kdj_pane_scene(
                 y_raw: tr.domain_to_y(v),
                 label: tr.format_pane_value(PaneId::Kdj, v, 2),
                 bg: color,
-                fg: contrast_fg_for_bg(color),
+                fg: contrast_fg_for_bg(theme, color),
             });
         }
     }

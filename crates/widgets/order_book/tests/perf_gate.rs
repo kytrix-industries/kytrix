@@ -761,11 +761,13 @@ fn perf_gate_suite() {
         let bids_slot = harness.window().parent(parent_layer).expect("bids slot");
         harness.rect_of(bids_slot)
     };
-    let nodes_before_hover = harness.dom_nodes().len();
+    let nodes_idle_before_hover = harness.dom_nodes().len();
     harness.hover(
         bids_slot_rect.origin.x.value() + bids_slot_rect.size.width.value() * 0.5,
         bids_slot_rect.origin.y.value() + 10.0,
     );
+    harness.pump_frame(16.6);
+    let nodes_before_hover = harness.dom_nodes().len();
     let mut hover_max_churn = 0u64;
     let mut hover_layouts = 0u64;
     let mut step = 0usize;
@@ -791,6 +793,9 @@ fn perf_gate_suite() {
         let cur = harness.dom_nodes().len();
         hover_max_churn = hover_max_churn.max(cur.abs_diff(nodes_before_hover) as u64);
     });
+    harness.hover(4.0, 4.0);
+    harness.pump_until_idle(60);
+    hover_max_churn += harness.dom_nodes().len().abs_diff(nodes_idle_before_hover) as u64;
     invariants.push(Invariant {
         name: "order_book_hover_zero_node_churn",
         actual: hover_max_churn,

@@ -3,10 +3,13 @@ use std::{cell::RefCell, rc::Rc};
 use i18n::Locale;
 use smol_str::{SmolStr, format_smolstr};
 use ui::{
+    app::LocalLayer,
     chart::ChartContent,
     controls::{
         button::{ButtonTone, IconButton},
+        overlay::HoverCard,
         select::{Select, SelectOption},
+        tooltip::Tooltip,
     },
     event::PointerButton,
     interaction::{EventPhase, Propagation, RoutedEvent},
@@ -15,7 +18,7 @@ use ui::{
     runtime::types::Dispatcher,
     style::{Cursor, FontSlant, InheritValue, InheritedPatch, LayoutStyle, VisualStyle},
     text::shaper::{TextAlign, TextOverflow, TextStyle, TextWrap},
-    theme::{ControlSize, TextRole, blend_over},
+    theme::{ControlSize, TextRole, Theme, blend_over},
     tree::{FocusPolicy, NodeId},
 };
 use widget::{header::PaneHeaderSlots, services::LanguageState};
@@ -43,9 +46,9 @@ const HUD_MARGIN_PX: f32 = 10.0;
 const LEGEND_MAX_WIDTH_PX: f32 = 244.0;
 const LEGEND_MIN_HEIGHT_PX: f32 = 270.0;
 
-const COUNTRY_LABEL_SIZE_PX: f32 = 16.0;
-const CITY_LABEL_SIZE_PX: f32 = 11.5;
-const WATER_LABEL_SIZE_PX: f32 = 11.5;
+const COUNTRY_LABEL_SIZE_PX: f32 = 15.0;
+const CITY_LABEL_SIZE_PX: f32 = 11.0;
+const WATER_LABEL_SIZE_PX: f32 = 11.0;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum UiAction {
@@ -71,7 +74,6 @@ pub struct MapStageHandles {
     pub chart_node: NodeId,
     pub labels_layer: NodeId,
     pub hud_layer: NodeId,
-    pub hover_card_layer: NodeId,
 }
 
 pub struct ToolbarRenderInput<'a> {
@@ -193,7 +195,7 @@ pub fn render_toolbar(
         });
 
     ctx.set_a11y(
-        trigger,
+        trigger.root(),
         accesskit::Role::ComboBox,
         format_smolstr!(
             "{}: {current_label}",
@@ -252,7 +254,7 @@ pub fn mount_map_stage(
         ChartContent::new(),
         LayoutStyle::default().absolute().inset_all(px(0.0)),
     );
-    ctx.set_z_index(chart_node, 0);
+    ctx.set_local_layer(chart_node, LocalLayer::Base);
 
     let labels_layer = ctx.mount_box(
         map_root,
@@ -262,7 +264,7 @@ pub fn mount_map_stage(
             .overflow_hidden(),
         VisualStyle::default(),
     );
-    ctx.set_z_index(labels_layer, 2);
+    ctx.set_local_layer(labels_layer, LocalLayer::Raised);
     set_pointer_events(ctx, labels_layer, false);
 
     let hud_layer = ctx.mount_box(
@@ -273,19 +275,8 @@ pub fn mount_map_stage(
             .overflow_hidden(),
         VisualStyle::default(),
     );
-    ctx.set_z_index(hud_layer, 20);
+    ctx.set_local_layer(hud_layer, LocalLayer::Overlay);
     set_pointer_events(ctx, hud_layer, false);
-
-    let hover_card_layer = ctx.mount_box(
-        map_root,
-        LayoutStyle::default()
-            .absolute()
-            .inset_all(px(0.0))
-            .overflow_hidden(),
-        VisualStyle::default(),
-    );
-    ctx.set_z_index(hover_card_layer, 40);
-    set_pointer_events(ctx, hover_card_layer, false);
 
     clear_subtree_layout_cache(ctx, body_slot);
     MapStageHandles {
@@ -293,7 +284,6 @@ pub fn mount_map_stage(
         chart_node,
         labels_layer,
         hud_layer,
-        hover_card_layer,
     }
 }
 
@@ -351,7 +341,7 @@ pub fn render_map_labels(
 
     for label in placed {
         let text = localized_label_text(lang, label.key, label.kind);
-        let style = label_text_style(label.kind, palette);
+        let style = label_text_style(label.kind, palette, &ctx.theme);
         let left = (label.at[0] - label.size.width * 0.5).round();
         let top = (label.at[1] - label.size.height * 0.5).round();
         ctx.mount_text_styled(
@@ -398,8 +388,9 @@ pub fn render_hud(ctx: &mut UiContext<'_>, stage: MapStageHandles, input: &HudRe
             .overflow_hidden(),
         VisualStyle::default()
             .with_background(credit_bg)
-            .with_radius(ctx.theme.radius.control),
+            .with_radius(ctx.theme.radius.sm),
     );
+    Tooltip::plain(model::ATTRIBUTION_URL).attach(ctx, credit_btn);
     let _ = ctx.window.set_inherited_patch(
         credit_btn,
         InheritedPatch {
@@ -414,7 +405,7 @@ pub fn render_hud(ctx: &mut UiContext<'_>, stage: MapStageHandles, input: &HudRe
 
     let mut credit_style = ctx
         .theme
-        .text_style(TextRole::Micro, ctx.theme.palette.text_secondary);
+        .text_style(TextRole::Meta, ctx.theme.palette.text_secondary);
     credit_style.wrap = TextWrap::NoWrap;
     ctx.mount_text_styled(
         credit_btn,
@@ -467,8 +458,9 @@ pub fn render_hud(ctx: &mut UiContext<'_>, stage: MapStageHandles, input: &HudRe
     );
     let hud_visual = VisualStyle::default()
         .with_background(hud_bg)
-        .with_radius(ctx.theme.radius.panel)
-        .with_shadow(ctx.theme.palette.overlay_shadow);
+        .with_border(px(1.0), ctx.theme.palette.border_panel)
+        .with_radius(ctx.theme.radius.md)
+        .with_shadow(ctx.theme.palette.shadow_floating);
 
     let count_label = input
         .lang
@@ -496,7 +488,7 @@ pub fn render_hud(ctx: &mut UiContext<'_>, stage: MapStageHandles, input: &HudRe
     );
     let mut count_label_style = ctx
         .theme
-        .text_style(TextRole::Micro, ctx.theme.palette.text_muted);
+        .text_style(TextRole::Meta, ctx.theme.palette.text_muted);
     count_label_style.wrap = TextWrap::NoWrap;
     count_label_style.overflow = TextOverflow::Ellipsis;
     count_label_style.max_lines = Some(1);
@@ -540,7 +532,7 @@ pub fn render_hud(ctx: &mut UiContext<'_>, stage: MapStageHandles, input: &HudRe
         );
         let mut title_style = ctx
             .theme
-            .text_style(TextRole::Micro, ctx.theme.palette.text_muted);
+            .text_style(TextRole::CompactLabel, ctx.theme.palette.text_muted);
         title_style.font_weight = 600;
         title_style.wrap = TextWrap::NoWrap;
         ctx.mount_text_styled(
@@ -591,9 +583,9 @@ pub fn render_hud(ctx: &mut UiContext<'_>, stage: MapStageHandles, input: &HudRe
                         .flex_shrink(0.0),
                     VisualStyle::default()
                         .with_background(swatch_color)
-                        .with_radius(px(2.0)),
+                        .with_radius(ctx.theme.radius.xs),
                 );
-                let mut item_style = ctx.theme.text_style(TextRole::Micro, label_color);
+                let mut item_style = ctx.theme.text_style(TextRole::Meta, label_color);
                 item_style.wrap = TextWrap::NoWrap;
                 item_style.overflow = TextOverflow::Ellipsis;
                 item_style.max_lines = Some(1);
@@ -620,12 +612,14 @@ pub fn render_hud(ctx: &mut UiContext<'_>, stage: MapStageHandles, input: &HudRe
 pub fn render_hover_card(
     ctx: &mut UiContext<'_>,
     stage: MapStageHandles,
+    hover_card: &mut Option<NodeId>,
     details: Option<(&VesselDetails, [f32; 2])>,
     viewport: [f32; 2],
-    palette: &MapPalette,
     lang: &LanguageState,
 ) {
-    clear_children_and_layout_cache(ctx, stage.hover_card_layer);
+    if let Some(prev) = hover_card.take() {
+        remove_node_and_clear_layout(ctx, prev);
+    }
 
     let Some((details, anchor)) = details else {
         return;
@@ -648,123 +642,133 @@ pub fn render_hover_card(
         (anchor[0] - HOVER_CARD_MARGIN_PX - card_w).clamp(6.0, (vw - card_w - 6.0).max(6.0))
     };
     let top = (anchor[1] - card_h * 0.5).clamp(6.0, (vh - card_h - 6.0).max(6.0));
+    let map_rect = ctx.window.node_screen_rect(stage.map_root);
+    let pad = LogicalEdges::xy(px(HOVER_CARD_PADDING_X_PX), px(HOVER_CARD_PADDING_Y_PX));
+    let a11y_label = details.name.clone().unwrap_or_else(|| details.mmsi.clone());
+    let rows = details.hover_rows(lang);
 
-    let card_bg = blend_over(
-        ctx.theme.palette.glass_overlay.with_opacity(0.95),
-        palette.ocean,
-    );
-    let card = ctx.mount_box(
-        stage.hover_card_layer,
+    let handle = HoverCard::new()
+        .width(px(card_w))
+        .padding(pad)
+        .animate_enter(false)
+        .open_anchored(ctx, stage.map_root, |ctx, card| {
+            for (index, (label, value)) in rows.into_iter().enumerate() {
+                let is_stacked = index >= 14;
+                if is_stacked {
+                    let row = ctx.mount_box(
+                        card,
+                        LayoutStyle::default()
+                            .column()
+                            .width_percent(1.0)
+                            .height(px(HOVER_STACKED_ROW_HEIGHT_PX))
+                            .gap(px(0.0), px(1.0))
+                            .flex_shrink(0.0)
+                            .overflow_hidden(),
+                        VisualStyle::default(),
+                    );
+                    let mut label_style = ctx
+                        .theme
+                        .text_style(TextRole::Meta, ctx.theme.palette.text_muted);
+                    label_style.wrap = TextWrap::NoWrap;
+                    label_style.overflow = TextOverflow::Ellipsis;
+                    label_style.max_lines = Some(1);
+                    ctx.mount_text_styled(
+                        row,
+                        label,
+                        label_style,
+                        LayoutStyle::default().width_percent(1.0).height(px(13.0)),
+                    );
+
+                    let mut value_style = ctx
+                        .theme
+                        .text_style(TextRole::NumericCompact, ctx.theme.palette.text_primary);
+                    value_style.wrap = TextWrap::NoWrap;
+                    value_style.overflow = TextOverflow::Ellipsis;
+                    value_style.max_lines = Some(1);
+                    ctx.mount_text_styled(
+                        row,
+                        value,
+                        value_style,
+                        LayoutStyle::default().width_percent(1.0).height(px(14.0)),
+                    );
+                } else {
+                    let row = ctx.mount_box(
+                        card,
+                        LayoutStyle::default()
+                            .row()
+                            .width_percent(1.0)
+                            .height(px(HOVER_SINGLE_ROW_HEIGHT_PX))
+                            .align_center()
+                            .justify_between()
+                            .gap(px(8.0), px(0.0))
+                            .flex_shrink(0.0)
+                            .overflow_hidden(),
+                        VisualStyle::default(),
+                    );
+                    let mut label_style = ctx
+                        .theme
+                        .text_style(TextRole::Meta, ctx.theme.palette.text_muted);
+                    label_style.wrap = TextWrap::NoWrap;
+                    ctx.mount_text_styled(
+                        row,
+                        label,
+                        label_style,
+                        LayoutStyle::default().flex_shrink(0.0),
+                    );
+
+                    let mut value_style = ctx
+                        .theme
+                        .text_style(TextRole::Meta, ctx.theme.palette.text_primary)
+                        .tabular();
+                    value_style.align = TextAlign::End;
+                    value_style.wrap = TextWrap::NoWrap;
+                    value_style.overflow = TextOverflow::Ellipsis;
+                    value_style.max_lines = Some(1);
+                    if index == 0 {
+                        value_style.font_weight = 600;
+                    }
+                    ctx.mount_text_styled(
+                        row,
+                        value,
+                        value_style,
+                        LayoutStyle::default()
+                            .flex_grow(1.0)
+                            .flex_shrink(1.0)
+                            .min_width(px(0.0)),
+                    );
+                }
+            }
+        });
+
+    let card = handle.root();
+    let vp = ctx.window.viewport();
+    let origin_x = if map_rect.size.width.0 > 1.0 {
+        map_rect.origin.x.0
+    } else {
+        0.0
+    };
+    let origin_y = if map_rect.size.height.0 > 1.0 {
+        map_rect.origin.y.0
+    } else {
+        0.0
+    };
+    let sx = (origin_x + left.round()).clamp(6.0, (vp.width.0 - card_w - 6.0).max(6.0));
+    let sy = (origin_y + top.round()).clamp(6.0, (vp.height.0 - card_h - 6.0).max(6.0));
+    ctx.set_layout_style(
+        card,
         LayoutStyle::default()
-            .absolute()
-            .inset_xy(px(left.round()), px(top.round()))
             .column()
+            .absolute()
+            .inset_xy(px(sx), px(sy))
             .size(px(card_w), px(card_h))
-            .padding(LogicalEdges::xy(
-                px(HOVER_CARD_PADDING_X_PX),
-                px(HOVER_CARD_PADDING_Y_PX),
-            ))
+            .padding(pad)
             .gap(px(0.0), px(HOVER_ROW_GAP_PX))
             .overflow_hidden(),
-        VisualStyle::default()
-            .with_background(card_bg)
-            .with_radius(ctx.theme.radius.overlay)
-            .with_shadow(ctx.theme.palette.overlay_shadow),
     );
-    set_pointer_events(ctx, card, false);
-
-    let a11y_label = details.name.clone().unwrap_or_else(|| details.mmsi.clone());
+    ctx.window.set_pointer_transparent(card, true);
     ctx.set_a11y(card, accesskit::Role::Tooltip, a11y_label, None);
-
-    let rows = details.hover_rows(lang);
-    for (index, (label, value)) in rows.into_iter().enumerate() {
-        let is_stacked = index >= 14;
-        if is_stacked {
-            let row = ctx.mount_box(
-                card,
-                LayoutStyle::default()
-                    .column()
-                    .width_percent(1.0)
-                    .height(px(HOVER_STACKED_ROW_HEIGHT_PX))
-                    .gap(px(0.0), px(1.0))
-                    .flex_shrink(0.0)
-                    .overflow_hidden(),
-                VisualStyle::default(),
-            );
-            let mut label_style = ctx
-                .theme
-                .text_style(TextRole::Micro, ctx.theme.palette.text_muted);
-            label_style.wrap = TextWrap::NoWrap;
-            label_style.overflow = TextOverflow::Ellipsis;
-            label_style.max_lines = Some(1);
-            ctx.mount_text_styled(
-                row,
-                label,
-                label_style,
-                LayoutStyle::default().width_percent(1.0).height(px(13.0)),
-            );
-
-            let mut value_style = ctx
-                .theme
-                .text_style(TextRole::Micro, ctx.theme.palette.text_primary);
-            value_style.tabular_nums = true;
-            value_style.wrap = TextWrap::NoWrap;
-            value_style.overflow = TextOverflow::Ellipsis;
-            value_style.max_lines = Some(1);
-            ctx.mount_text_styled(
-                row,
-                value,
-                value_style,
-                LayoutStyle::default().width_percent(1.0).height(px(14.0)),
-            );
-        } else {
-            let row = ctx.mount_box(
-                card,
-                LayoutStyle::default()
-                    .row()
-                    .width_percent(1.0)
-                    .height(px(HOVER_SINGLE_ROW_HEIGHT_PX))
-                    .align_center()
-                    .justify_between()
-                    .gap(px(8.0), px(0.0))
-                    .flex_shrink(0.0)
-                    .overflow_hidden(),
-                VisualStyle::default(),
-            );
-            let mut label_style = ctx
-                .theme
-                .text_style(TextRole::Micro, ctx.theme.palette.text_muted);
-            label_style.wrap = TextWrap::NoWrap;
-            ctx.mount_text_styled(
-                row,
-                label,
-                label_style,
-                LayoutStyle::default().flex_shrink(0.0),
-            );
-
-            let mut value_style = ctx
-                .theme
-                .text_style(TextRole::Micro, ctx.theme.palette.text_primary);
-            value_style.align = TextAlign::End;
-            value_style.wrap = TextWrap::NoWrap;
-            value_style.overflow = TextOverflow::Ellipsis;
-            value_style.max_lines = Some(1);
-            if index == 0 {
-                value_style.font_weight = 600;
-            }
-            ctx.mount_text_styled(
-                row,
-                value,
-                value_style,
-                LayoutStyle::default()
-                    .flex_grow(1.0)
-                    .flex_shrink(1.0)
-                    .min_width(px(0.0)),
-            );
-        }
-    }
-
-    clear_subtree_layout_cache(ctx, stage.hover_card_layer);
+    clear_subtree_layout_cache(ctx, card);
+    *hover_card = Some(card);
 }
 
 fn localized_label_text(lang: &LanguageState, key: &str, kind: LabelKind) -> SmolStr {
@@ -795,32 +799,24 @@ fn estimate_label_size(text: &str, kind: LabelKind) -> LabelSize {
     }
 }
 
-fn label_text_style(kind: LabelKind, palette: &MapPalette) -> TextStyle {
-    let (size, weight, slant, color) = match kind {
+fn label_text_style(kind: LabelKind, palette: &MapPalette, theme: &Theme) -> TextStyle {
+    let (role, weight, slant, color) = match kind {
         LabelKind::Country => (
-            px(COUNTRY_LABEL_SIZE_PX),
+            TextRole::ModalTitle,
             700,
             FontSlant::Italic,
             palette.country_label,
         ),
         LabelKind::City => (
-            px(CITY_LABEL_SIZE_PX),
+            TextRole::CompactLabel,
             500,
             FontSlant::Normal,
             palette.city_label,
         ),
-        LabelKind::Water => (
-            px(WATER_LABEL_SIZE_PX),
-            400,
-            FontSlant::Italic,
-            palette.water_label,
-        ),
+        LabelKind::Water => (TextRole::Meta, 400, FontSlant::Italic, palette.water_label),
     };
-    let mut style = TextStyle::default()
-        .with_size(size)
-        .with_weight(weight)
-        .with_color(color)
-        .with_wrap(TextWrap::NoWrap);
+    let mut style = theme.text_style(role, color).with_wrap(TextWrap::NoWrap);
+    style.font_weight = weight;
     style.font_slant = slant;
     style.align = TextAlign::Center;
     style.overflow = TextOverflow::Clip;

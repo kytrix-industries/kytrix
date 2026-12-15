@@ -7,9 +7,12 @@ use smol_str::{SmolStr, format_smolstr};
 use time::UtcOffset;
 use ui::{
     animation::{Easing, PropertyKind, RepeatMode, SpringConfig, TransitionCurve},
-    app::Window,
+    app::{LocalLayer, Window},
     color::Color,
-    controls::select::{Select, SelectOption, SelectTone},
+    controls::{
+        overlay::{HoverCard, PersistentHoverCardHandle},
+        select::{Select, SelectOption, SelectTone},
+    },
     interaction::{EventPhase, PopupAlign, PopupSide, Propagation, RoutedEvent},
     kit::{
         context::UiContext,
@@ -22,7 +25,7 @@ use ui::{
         VisualStyle,
     },
     text::shaper::{TextAlign, TextContent, TextOverflow, TextSpan, TextStyle, TextWrap},
-    theme::{ControlSize, SurfaceRole, TextRole, Theme, blend_over},
+    theme::{ControlSize, IconSize, SurfaceRole, TextRole, Theme, blend_over},
     tree::{FocusPolicy, NodeId},
 };
 use widget::services::LanguageState;
@@ -37,16 +40,16 @@ use crate::{
     flash::{FlashCandidate, FlashReconcileFlags, SlotFlashAction, TradeFlashTracker},
 };
 
-pub const TOP_TOOLBAR_HEIGHT_PX: f32 = 30.0;
+pub const TOP_TOOLBAR_HEIGHT_PX: f32 = 32.0;
 pub const HEADER_HEIGHT_PX: f32 = 24.0;
 pub const PRESSURE_BAR_HEIGHT_PX: f32 = 28.0;
 pub const SPLIT_TIME_BREAKPOINT_PX: f32 = 420.0;
 const FIXED_BODY_CHROME_PX: f32 =
     TOP_TOOLBAR_HEIGHT_PX + 1.0 + HEADER_HEIGHT_PX + 1.0 + 1.0 + PRESSURE_BAR_HEIGHT_PX;
 const BANNER_ALLOWANCE_PX: f32 = 44.0;
-const MODE_BUTTON_SIZE_PX: f32 = 22.0;
+const MODE_BUTTON_SIZE_PX: f32 = 24.0;
 const WHALE_ACCENT_WIDTH_PX: f32 = 2.0;
-const JUMP_PILL_Z_INDEX: i32 = 12;
+const HOVER_CARD_WIDTH_PX: f32 = 236.0;
 const PRESSURE_BAR_HEIGHT_INNER_PX: f32 = 6.0;
 const PRESSURE_GAP_PX: f32 = 1.5;
 const PRESSURE_LABEL_WIDTH_PX: f32 = 44.0;
@@ -336,7 +339,7 @@ impl MarketTradeView {
                 .align_center()
                 .justify_center()
                 .overflow_hidden(),
-            VisualStyle::default().with_radius(ui.theme.radius.control),
+            VisualStyle::default().with_radius(ui.theme.radius.sm),
         );
         ui.set_a11y(
             agg_button,
@@ -644,7 +647,7 @@ impl MarketTradeView {
                 .overflow_hidden(),
             VisualStyle::default()
                 .with_background(ui.theme.palette.divider)
-                .with_radius(px(2.0)),
+                .with_radius(ui.theme.radius.xs),
         );
         ui.window.set_pointer_transparent(pressure_track, true);
         let pressure_buy_bar =
@@ -977,7 +980,7 @@ impl MarketTradeView {
                     .push(ViewAction::SelectMinNotional(idx));
             });
         ui.set_a11y(
-            trigger,
+            trigger.root(),
             accesskit::Role::ComboBox,
             format_smolstr!(
                 "{}: {cur_label}",
@@ -1144,19 +1147,19 @@ impl MarketTradeView {
             self.pressure_track,
             VisualStyle::default()
                 .with_background(divider_color)
-                .with_radius(px(2.0)),
+                .with_radius(theme.radius.xs),
         );
         ui.set_visual_style(
             self.pressure_buy_bar,
             VisualStyle::default()
                 .with_background(theme.market_color(true))
-                .with_radius(px(2.0)),
+                .with_radius(theme.radius.xs),
         );
         ui.set_visual_style(
             self.pressure_sell_bar,
             VisualStyle::default()
                 .with_background(theme.market_color(false))
-                .with_radius(px(2.0)),
+                .with_radius(theme.radius.xs),
         );
         for btn in self.mode_buttons {
             let label = lang.text(btn.mode.label_key());
@@ -1227,7 +1230,7 @@ impl MarketTradeView {
         }
         let viewport = window.viewport();
         let banner_pad = if has_banner { BANNER_ALLOWANCE_PX } else { 0.0 };
-        let pane_header = theme.density.header_height.value() + 1.0;
+        let pane_header = theme.chrome.pane_header.value() + 1.0;
         let est_body = (viewport.height.value() - pane_header - FIXED_BODY_CHROME_PX - banner_pad)
             .max(eff_row_h);
         ((est_body / eff_row_h).floor() as usize).max(1)
@@ -1655,7 +1658,7 @@ fn mount_jump_pill(
             .overflow_hidden(),
         VisualStyle::default(),
     );
-    ui.set_z_index(wrap, JUMP_PILL_Z_INDEX);
+    ui.set_local_layer(wrap, LocalLayer::Hud);
     ui.window.set_pointer_transparent(wrap, true);
     ui.set_a11y_hidden(wrap, true);
 
@@ -1665,7 +1668,7 @@ fn mount_jump_pill(
         LayoutStyle::default()
             .row()
             .width(px(pill_w))
-            .height(px(22.0))
+            .height(ControlSize::Xs.height())
             .flex_shrink(0.0)
             .align_center()
             .justify_center()
@@ -1674,7 +1677,7 @@ fn mount_jump_pill(
             .overflow_hidden(),
         jump_pill_visual(&ui.theme, false),
     );
-    ui.set_z_index(button, JUMP_PILL_Z_INDEX);
+    ui.set_local_layer(button, LocalLayer::Hud);
     ui.set_cursor(button, Cursor::Pointer);
     ui.set_focusable(button, FocusPolicy::TabStop);
     ui.window.set_pointer_transparent(button, true);
@@ -1690,7 +1693,7 @@ fn mount_jump_pill(
     });
 
     let icon = Icon::new(IconName::ArrowLineUp)
-        .size(px(11.0))
+        .size(IconSize::Xs.px())
         .color(ui.theme.palette.accent)
         .mount(ui, button);
     ui.window.set_pointer_transparent(icon, true);
@@ -1767,7 +1770,7 @@ fn mount_pressure_segment(ui: &mut UiContext<'_>, parent: NodeId, color: Color) 
         parent,
         VisualStyle::default()
             .with_background(color)
-            .with_radius(px(2.0)),
+            .with_radius(ui.theme.radius.xs),
     )
 }
 
@@ -2465,7 +2468,7 @@ fn mount_mode_button(
             .align_center()
             .justify_center()
             .gap(px(0.0), px(1.5)),
-        VisualStyle::default().with_radius(ui.theme.radius.control),
+        VisualStyle::default().with_radius(ui.theme.radius.sm),
     );
     ui.set_a11y(root, accesskit::Role::RadioButton, label.clone(), None);
     ui.set_a11y_toggled(
@@ -2508,7 +2511,7 @@ fn mount_mode_button(
             LayoutStyle::default()
                 .size(px(lw), px(2.0))
                 .flex_shrink(0.0),
-            VisualStyle::default().with_radius(px(0.5)),
+            VisualStyle::default().with_radius(ui.theme.radius.none),
         );
         ui.window.set_pointer_transparent(left, true);
         ui.set_a11y_hidden(left, true);
@@ -2517,7 +2520,7 @@ fn mount_mode_button(
             LayoutStyle::default()
                 .size(px(rw), px(2.0))
                 .flex_shrink(0.0),
-            VisualStyle::default().with_radius(px(0.5)),
+            VisualStyle::default().with_radius(ui.theme.radius.none),
         );
         ui.window.set_pointer_transparent(right, true);
         ui.set_a11y_hidden(right, true);
@@ -2564,7 +2567,7 @@ fn apply_mode_button_style(window: &mut Window, theme: &Theme, dom: ModeButtonDo
         VisualStyle::default()
             .with_background(bg)
             .with_border(px(1.0), border)
-            .with_radius(theme.radius.control),
+            .with_radius(theme.radius.sm),
     );
     window.set_a11y_toggled(
         dom.root,
@@ -2593,13 +2596,13 @@ fn apply_mode_button_style(window: &mut Window, theme: &Theme, dom: ModeButtonDo
             dom.left_bars[idx],
             VisualStyle::default()
                 .with_background(left_col)
-                .with_radius(px(0.5)),
+                .with_radius(theme.radius.none),
         );
         let _ = window.set_visual_style(
             dom.right_bars[idx],
             VisualStyle::default()
                 .with_background(right_col)
-                .with_radius(px(0.5)),
+                .with_radius(theme.radius.none),
         );
     }
 
@@ -2654,7 +2657,7 @@ fn apply_agg_button_style(
         VisualStyle::default()
             .with_background(bg)
             .with_border(px(1.0), border)
-            .with_radius(theme.radius.control),
+            .with_radius(theme.radius.sm),
     );
     window.set_a11y_toggled(
         button,
@@ -2763,7 +2766,7 @@ pub fn effective_row_height(window: &Window, theme: &Theme) -> f32 {
 }
 
 fn logical_row_height(theme: &Theme) -> f32 {
-    theme.density.row_height.value().max(16.0)
+    theme.chrome.compact_row_height.value().max(16.0)
 }
 
 fn row_inset_logical(window: &Window) -> f32 {
@@ -2783,10 +2786,10 @@ fn volume_bar_visual(side_col: Color, is_whale: bool) -> VisualStyle {
 fn jump_pill_visual(theme: &Theme, visible: bool) -> VisualStyle {
     let p = theme.palette;
     VisualStyle::default()
-        .with_background(blend_over(p.glass_overlay, p.canvas))
+        .with_background(blend_over(p.glass_floating, p.canvas))
         .with_border(px(1.0), p.accent_border)
-        .with_radius(theme.radius.overlay)
-        .with_shadow(p.overlay_shadow)
+        .with_radius(theme.radius.pill)
+        .with_shadow(p.shadow_floating)
         .with_opacity(if visible { 1.0 } else { 0.0 })
 }
 
@@ -2924,7 +2927,7 @@ fn split_time_col_layout(shown: bool) -> LayoutStyle {
 }
 
 fn header_text_style(theme: &Theme, color: Color, align: TextAlign) -> TextStyle {
-    let mut ts = theme.text_style(TextRole::Micro, color);
+    let mut ts = theme.text_style(TextRole::Meta, color);
     ts.align = align;
     ts.wrap = TextWrap::NoWrap;
     ts.overflow = TextOverflow::Clip;
@@ -2941,9 +2944,8 @@ fn numeric_text_style(theme: &Theme, color: Color, align: TextAlign) -> TextStyl
 }
 
 fn pressure_text_style(theme: &Theme, color: Color, align: TextAlign) -> TextStyle {
-    let mut ts = theme.text_style(TextRole::Micro, color);
+    let mut ts = theme.text_style(TextRole::NumericCompact, color);
     ts.align = align;
-    ts.tabular_nums = true;
     ts.wrap = TextWrap::NoWrap;
     ts.overflow = TextOverflow::Clip;
     ts
@@ -3007,4 +3009,435 @@ fn rects_close(a: LogicalRect, b: LogicalRect) -> bool {
         && (a.origin.y.value() - b.origin.y.value()).abs() <= 0.25
         && (a.size.width.value() - b.size.width.value()).abs() <= 0.25
         && (a.size.height.value() - b.size.height.value()).abs() <= 0.25
+}
+
+#[derive(Clone, Debug)]
+pub struct HoverCardLabels {
+    pub price: SmolStr,
+    pub amount: SmolStr,
+    pub notional: SmolStr,
+    pub time: SmolStr,
+    pub fills: SmolStr,
+}
+
+#[derive(Clone, Debug)]
+pub struct HoverCardPayload {
+    pub side: TradeSide,
+    pub side_text: SmolStr,
+    pub is_whale: bool,
+    pub whale_badge_text: SmolStr,
+    pub price: SmolStr,
+    pub amount: SmolStr,
+    pub notional: SmolStr,
+    pub time: SmolStr,
+    pub fills: SmolStr,
+}
+
+fn hover_badge_visual(theme: &Theme, side: TradeSide, shown: bool) -> VisualStyle {
+    let col = theme.market_color(side == TradeSide::Buy);
+    VisualStyle::default()
+        .with_background(col.with_opacity(0.18))
+        .with_border(px(1.0), col.with_opacity(0.42))
+        .with_radius(theme.radius.xs)
+        .with_opacity(if shown { 1.0 } else { 0.0 })
+}
+
+fn hover_header_style(theme: &Theme, color: Color) -> TextStyle {
+    let mut ts = theme.text_style(TextRole::CompactLabel, color);
+    ts.align = TextAlign::Start;
+    ts.wrap = TextWrap::NoWrap;
+    ts.overflow = TextOverflow::Clip;
+    ts
+}
+
+fn hover_badge_text_style(theme: &Theme, color: Color) -> TextStyle {
+    let mut ts = theme.text_style(TextRole::CompactLabel, color);
+    ts.align = TextAlign::Center;
+    ts.wrap = TextWrap::NoWrap;
+    ts.overflow = TextOverflow::Clip;
+    ts
+}
+
+fn hover_label_style(theme: &Theme) -> TextStyle {
+    let mut ts = theme.text_style(TextRole::Meta, theme.palette.text_muted);
+    ts.align = TextAlign::Start;
+    ts.wrap = TextWrap::NoWrap;
+    ts.overflow = TextOverflow::Clip;
+    ts
+}
+
+fn hover_value_style(theme: &Theme, color: Color) -> TextStyle {
+    let mut ts = theme.text_style(TextRole::NumericCompact, color);
+    ts.align = TextAlign::End;
+    ts.wrap = TextWrap::NoWrap;
+    ts.overflow = TextOverflow::Clip;
+    ts
+}
+
+fn mount_hover_metric_row(
+    ui: &mut UiContext<'_>,
+    parent: NodeId,
+    label_text: SmolStr,
+    value_text: SmolStr,
+    lbl_ts: &TextStyle,
+    val_ts: &TextStyle,
+) -> (NodeId, NodeId) {
+    let row = ui.mount_box(
+        parent,
+        LayoutStyle::default()
+            .row()
+            .width_percent(1.0)
+            .height(px(18.0))
+            .flex_shrink(0.0)
+            .align_center()
+            .justify_between()
+            .gap(ui.theme.spacing.sm, px(0.0))
+            .overflow_hidden(),
+        VisualStyle::default(),
+    );
+    ui.window.set_pointer_transparent(row, true);
+    ui.set_a11y_hidden(row, true);
+
+    let label = ui.mount_text_styled(
+        row,
+        label_text,
+        lbl_ts.clone(),
+        LayoutStyle::default()
+            .width(px(88.0))
+            .flex_shrink(0.0)
+            .overflow_hidden(),
+    );
+    ui.window.set_pointer_transparent(label, true);
+    ui.set_a11y_hidden(label, true);
+
+    let value = ui.mount_text_styled(
+        row,
+        value_text,
+        val_ts.clone(),
+        LayoutStyle::default()
+            .flex_grow(1.0)
+            .flex_basis(px(0.0))
+            .min_width(px(0.0))
+            .overflow_hidden(),
+    );
+    ui.window.set_pointer_transparent(value, true);
+    ui.set_a11y_hidden(value, true);
+
+    (label, value)
+}
+
+pub struct MarketTradeHoverCard {
+    handle: PersistentHoverCardHandle,
+    side_node: NodeId,
+    whale_badge_box: NodeId,
+    whale_badge_text: NodeId,
+    label_nodes: [NodeId; 5],
+    value_nodes: [NodeId; 5],
+    last_side: Option<TradeSide>,
+    last_side_text: SmolStr,
+    last_whale: bool,
+    last_whale_text: SmolStr,
+    last_labels: [SmolStr; 5],
+    applied_labels: [SmolStr; 5],
+    last_values: [SmolStr; 5],
+}
+
+impl MarketTradeHoverCard {
+    pub fn mount(ui: &mut UiContext<'_>) -> Self {
+        let theme = ui.theme.clone();
+        let sp = theme.spacing;
+        let side_col = theme.market_color(true);
+        let lbl_ts = hover_label_style(&theme);
+        let prim_ts = hover_value_style(&theme, theme.palette.text_primary);
+        let sec_ts = hover_value_style(&theme, theme.palette.text_secondary);
+        let price_ts = hover_value_style(&theme, side_col);
+
+        let mut side_node_out = None;
+        let mut badge_box_out = None;
+        let mut badge_txt_out = None;
+        let mut label_nodes_out = None;
+        let mut value_nodes_out = None;
+
+        let handle = HoverCard::new()
+            .side(PopupSide::Left)
+            .align(PopupAlign::Center)
+            .offset(8.0)
+            .margin(6.0)
+            .width(px(HOVER_CARD_WIDTH_PX))
+            .padding(LogicalEdges::xy(sp.md, sp.xs))
+            .mount_persistent(ui, |c, root| {
+                let head = c.mount_box(
+                    root,
+                    LayoutStyle::default()
+                        .row()
+                        .width_percent(1.0)
+                        .height(px(20.0))
+                        .flex_shrink(0.0)
+                        .align_center()
+                        .justify_between()
+                        .gap(sp.xs, px(0.0))
+                        .overflow_hidden(),
+                    VisualStyle::default(),
+                );
+                c.window.set_pointer_transparent(head, true);
+                c.set_a11y_hidden(head, true);
+
+                let side_node = c.mount_text_styled(
+                    head,
+                    SmolStr::new_static(""),
+                    hover_header_style(&theme, side_col),
+                    LayoutStyle::default()
+                        .flex_grow(1.0)
+                        .flex_basis(px(0.0))
+                        .min_width(px(0.0))
+                        .overflow_hidden(),
+                );
+                c.window.set_pointer_transparent(side_node, true);
+                c.set_a11y_hidden(side_node, true);
+
+                let whale_badge_box = c.mount_box(
+                    head,
+                    LayoutStyle::default()
+                        .row()
+                        .width(px(48.0))
+                        .height(px(16.0))
+                        .flex_shrink(0.0)
+                        .align_center()
+                        .justify_center()
+                        .overflow_hidden(),
+                    hover_badge_visual(&theme, TradeSide::Buy, false),
+                );
+                c.window.set_pointer_transparent(whale_badge_box, true);
+                c.set_a11y_hidden(whale_badge_box, true);
+
+                let whale_badge_text = c.mount_text_styled(
+                    whale_badge_box,
+                    SmolStr::new_static(""),
+                    hover_badge_text_style(&theme, side_col),
+                    LayoutStyle::default()
+                        .width_percent(1.0)
+                        .min_width(px(0.0))
+                        .overflow_hidden(),
+                );
+                c.window.set_pointer_transparent(whale_badge_text, true);
+                c.set_a11y_hidden(whale_badge_text, true);
+
+                let empty = SmolStr::new_static("");
+                let (l0, v0) = mount_hover_metric_row(
+                    c,
+                    root,
+                    empty.clone(),
+                    empty.clone(),
+                    &lbl_ts,
+                    &price_ts,
+                );
+                let (l1, v1) = mount_hover_metric_row(
+                    c,
+                    root,
+                    empty.clone(),
+                    empty.clone(),
+                    &lbl_ts,
+                    &prim_ts,
+                );
+                let (l2, v2) = mount_hover_metric_row(
+                    c,
+                    root,
+                    empty.clone(),
+                    empty.clone(),
+                    &lbl_ts,
+                    &prim_ts,
+                );
+                let (l3, v3) =
+                    mount_hover_metric_row(c, root, empty.clone(), empty.clone(), &lbl_ts, &sec_ts);
+                let (l4, v4) =
+                    mount_hover_metric_row(c, root, empty.clone(), empty, &lbl_ts, &sec_ts);
+
+                side_node_out = Some(side_node);
+                badge_box_out = Some(whale_badge_box);
+                badge_txt_out = Some(whale_badge_text);
+                label_nodes_out = Some([l0, l1, l2, l3, l4]);
+                value_nodes_out = Some([v0, v1, v2, v3, v4]);
+            });
+
+        Self {
+            handle,
+            side_node: side_node_out.expect("side node"),
+            whale_badge_box: badge_box_out.expect("whale badge box"),
+            whale_badge_text: badge_txt_out.expect("whale badge text"),
+            label_nodes: label_nodes_out.expect("label nodes"),
+            value_nodes: value_nodes_out.expect("value nodes"),
+            last_side: None,
+            last_side_text: SmolStr::new_static(""),
+            last_whale: false,
+            last_whale_text: SmolStr::new_static(""),
+            last_labels: std::array::from_fn(|_| SmolStr::new_static("")),
+            applied_labels: std::array::from_fn(|_| SmolStr::new_static("")),
+            last_values: std::array::from_fn(|_| SmolStr::new_static("")),
+        }
+    }
+
+    pub const fn root(&self) -> Option<NodeId> {
+        if self.handle.is_visible() {
+            Some(self.handle.root())
+        } else {
+            None
+        }
+    }
+
+    pub fn update_labels(&mut self, window: &mut Window, theme: &Theme, labels: HoverCardLabels) {
+        let next = [
+            labels.price,
+            labels.amount,
+            labels.notional,
+            labels.time,
+            labels.fills,
+        ];
+        let lbl_ts = hover_label_style(theme);
+        let visible = self.handle.is_visible() && window.is_alive(self.handle.root());
+        for (idx, text) in next.into_iter().enumerate() {
+            if self.last_labels[idx] != text {
+                self.last_labels[idx] = text.clone();
+            }
+            if visible && self.applied_labels[idx] != text {
+                self.applied_labels[idx] = text.clone();
+                window.set_text_content_paint_only(
+                    self.label_nodes[idx],
+                    TextContent::styled(text, lbl_ts.clone()),
+                );
+            }
+        }
+    }
+
+    pub fn apply_theme(&mut self, window: &mut Window, theme: &Theme) {
+        if !window.is_alive(self.handle.root()) {
+            return;
+        }
+        self.handle.apply_theme(window, theme);
+        let side = self.last_side.unwrap_or(TradeSide::Buy);
+        let side_col = theme.market_color(side == TradeSide::Buy);
+        let _ = window.set_visual_style(
+            self.whale_badge_box,
+            hover_badge_visual(theme, side, self.last_whale),
+        );
+        window.set_text_content_paint_only(
+            self.side_node,
+            TextContent::styled(
+                self.last_side_text.clone(),
+                hover_header_style(theme, side_col),
+            ),
+        );
+        window.set_text_content_paint_only(
+            self.whale_badge_text,
+            TextContent::styled(
+                self.last_whale_text.clone(),
+                hover_badge_text_style(theme, side_col),
+            ),
+        );
+        let lbl_ts = hover_label_style(theme);
+        for (idx, node) in self.label_nodes.into_iter().enumerate() {
+            if self.handle.is_visible() {
+                self.applied_labels[idx] = self.last_labels[idx].clone();
+                window.set_text_content_paint_only(
+                    node,
+                    TextContent::styled(self.last_labels[idx].clone(), lbl_ts.clone()),
+                );
+            } else {
+                self.applied_labels[idx] = SmolStr::new_static("");
+                window.set_text_paint_only(node, "");
+            }
+        }
+        let prim_ts = hover_value_style(theme, theme.palette.text_primary);
+        let sec_ts = hover_value_style(theme, theme.palette.text_secondary);
+        let price_ts = hover_value_style(theme, side_col);
+        window.set_text_content_paint_only(
+            self.value_nodes[0],
+            TextContent::styled(self.last_values[0].clone(), price_ts),
+        );
+        window.set_text_content_paint_only(
+            self.value_nodes[1],
+            TextContent::styled(self.last_values[1].clone(), prim_ts.clone()),
+        );
+        window.set_text_content_paint_only(
+            self.value_nodes[2],
+            TextContent::styled(self.last_values[2].clone(), prim_ts),
+        );
+        window.set_text_content_paint_only(
+            self.value_nodes[3],
+            TextContent::styled(self.last_values[3].clone(), sec_ts.clone()),
+        );
+        window.set_text_content_paint_only(
+            self.value_nodes[4],
+            TextContent::styled(self.last_values[4].clone(), sec_ts),
+        );
+    }
+
+    pub fn show(&mut self, ui: &mut UiContext<'_>, anchor: NodeId, payload: HoverCardPayload) {
+        let theme = ui.theme.clone();
+        let lbl_ts = hover_label_style(&theme);
+        for (idx, node) in self.label_nodes.into_iter().enumerate() {
+            if self.applied_labels[idx] != self.last_labels[idx] {
+                self.applied_labels[idx] = self.last_labels[idx].clone();
+                ui.window.set_text_content_paint_only(
+                    node,
+                    TextContent::styled(self.last_labels[idx].clone(), lbl_ts.clone()),
+                );
+            }
+        }
+        let badge_text = if payload.is_whale {
+            payload.whale_badge_text
+        } else {
+            SmolStr::new_static("")
+        };
+
+        let side_changed = self.last_side != Some(payload.side);
+        let side_col = theme.market_color(payload.side == TradeSide::Buy);
+        if side_changed || self.last_side_text != payload.side_text {
+            self.last_side = Some(payload.side);
+            self.last_side_text = payload.side_text.clone();
+            ui.window.set_text_content_paint_only(
+                self.side_node,
+                TextContent::styled(payload.side_text, hover_header_style(&theme, side_col)),
+            );
+        }
+        if side_changed || self.last_whale != payload.is_whale {
+            self.last_whale = payload.is_whale;
+            let _ = ui.window.set_visual_style(
+                self.whale_badge_box,
+                hover_badge_visual(&theme, payload.side, payload.is_whale),
+            );
+        }
+        if side_changed || self.last_whale_text != badge_text {
+            self.last_whale_text = badge_text.clone();
+            ui.window.set_text_content_paint_only(
+                self.whale_badge_text,
+                TextContent::styled(badge_text, hover_badge_text_style(&theme, side_col)),
+            );
+        }
+        let vals = [
+            (payload.price, side_col),
+            (payload.amount, theme.palette.text_primary),
+            (payload.notional, theme.palette.text_primary),
+            (payload.time, theme.palette.text_secondary),
+            (payload.fills, theme.palette.text_secondary),
+        ];
+        for (idx, (text, col)) in vals.into_iter().enumerate() {
+            if (idx == 0 && side_changed) || self.last_values[idx] != text {
+                self.last_values[idx] = text.clone();
+                ui.window.set_text_content_paint_only(
+                    self.value_nodes[idx],
+                    TextContent::styled(text, hover_value_style(&theme, col)),
+                );
+            }
+        }
+
+        self.handle.show_anchored(ui.window, anchor, &theme);
+    }
+
+    pub fn hide(&mut self, window: &mut Window, theme: &Theme) {
+        self.handle.hide(window, theme);
+    }
+
+    pub fn unmount(&mut self, window: &mut Window) {
+        self.handle.unmount(window);
+    }
 }

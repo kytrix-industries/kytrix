@@ -115,10 +115,10 @@ pub fn series_color(theme: &Theme, index: usize) -> Color {
     let extra = [
         theme.palette.market_up,
         theme.palette.market_down,
-        Color::hex(0xFB923C),
-        Color::hex(0x38BDF8),
-        Color::hex(0xC084FC),
-        Color::hex(0xA3E635),
+        theme.palette.follow_groups[5].foreground,
+        theme.palette.follow_groups[0].foreground,
+        theme.palette.follow_groups[4].foreground,
+        theme.palette.follow_groups[1].foreground,
     ];
     extra[(index - base.len()) % extra.len()]
 }

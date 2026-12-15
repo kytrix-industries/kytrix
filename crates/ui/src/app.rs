@@ -18,9 +18,9 @@ use crate::{
     event::{EditorImeSnapshot, InputKind, KeyState, Modifiers, PointerButton},
     headless::RenderStats,
     interaction::{
-        DispatchOutcome, DispatchedEvent, EventPhase, InteractionEngine, PopupDismissHandler,
-        PopupId, PopupKind, PopupPlacement, Propagation, RoutedEvent, dispatch_path,
-        dispatch_window_input, emit_focus_diff, reveal_node, route_scroll,
+        DispatchOutcome, DispatchedEvent, EventPhase, InteractionEngine, OverlayLayer,
+        PopupDismissHandler, PopupId, PopupKind, PopupPlacement, Propagation, RoutedEvent,
+        dispatch_path, dispatch_window_input, emit_focus_diff, reveal_node, route_scroll,
         sync_hover_from_hitboxes,
     },
     layout::LayoutStore,
@@ -31,8 +31,8 @@ use crate::{
     resources::{ImageContent, ResourceManager},
     scene::{DisplayList, GpuAmbientBackdrop, paint_scene},
     style::{
-        CanvasBackdrop, Cursor, InheritedPatch, LayoutStyle, NodeStateStyle, StateStyleTarget,
-        VisualStyle, resolve_dirty_subtrees,
+        CanvasBackdrop, Cursor, InheritedPatch, LayoutStyle, NodeStateStyle, ShadowStyle,
+        StateStyleTarget, VisualStyle, resolve_dirty_subtrees,
     },
     text::{
         atlas::GlyphAtlas,
@@ -46,7 +46,7 @@ use crate::{
     },
     tree::{
         ChartNodeId, DirtyFlags, DomTree, FocusPolicy, HitboxList, ImageNodeId, LayoutGeometry,
-        NodeId, NodeKind, ScrollAxes, ScrollStore, TextNodeId, WindowId,
+        NodeId, NodeKind, ScrollAxes, ScrollState, ScrollStore, TextNodeId, WindowId,
     },
 };
 
@@ -57,6 +57,19 @@ pub enum DamageState {
     Full,
 }
 
+#[repr(u8)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum LocalLayer {
+    #[default]
+    Base = 0,
+    Raised = 1,
+    Overlay = 2,
+    Hud = 3,
+}
+
+pub type ScrollObserver = Box<dyn FnMut(&ScrollState, &mut Window)>;
+
+const PORTAL_ROOT_Z_INDEX: i32 = 100_000;
 #[derive(Clone, Debug)]
 pub struct FramePacer {
     refresh_hz: f64,
@@ -147,8 +160,11 @@ pub struct Window {
     id: WindowId,
     title: String,
     tree: DomTree,
+    portal_root: NodeId,
+    portal_seq: i32,
     layout: LayoutStore,
     scroll: ScrollStore,
+    scroll_observers: AHashMap<NodeId, Vec<ScrollObserver>>,
     texts: TextStore,
     charts: ChartStore,
     images: AHashMap<NodeId, ImageContent>,
@@ -194,12 +210,28 @@ impl Window {
     ) -> Self {
         let title = title.into();
         let a11y = A11yProjector::new(title.clone());
+        let mut tree = DomTree::new(id);
+        let root = tree.root();
+        let portal_root = tree
+            .create_node(
+                root,
+                NodeKind::Box,
+                Rc::new(LayoutStyle::default().absolute().inset_all(px(0.0)).fill()),
+                VisualStyle::default_arc(),
+            )
+            .expect("portal root");
+        let r = tree.rare_mut(portal_root).expect("portal root rare");
+        r.z_index = PORTAL_ROOT_Z_INDEX;
+        r.pointer_transparent = true;
         Self {
             id,
             title,
-            tree: DomTree::new(id),
+            tree,
+            portal_root,
+            portal_seq: 0,
             layout: LayoutStore::default(),
             scroll: ScrollStore::default(),
+            scroll_observers: AHashMap::new(),
             texts: TextStore::default(),
             charts: ChartStore::default(),
             images: AHashMap::new(),
@@ -286,6 +318,9 @@ impl Window {
     }
     pub const fn root(&self) -> NodeId {
         self.tree.root()
+    }
+    pub const fn portal_root(&self) -> NodeId {
+        self.portal_root
     }
     pub fn is_alive(&self, node: NodeId) -> bool {
         self.tree.is_alive(node)
@@ -386,7 +421,9 @@ impl Window {
     pub fn clear_children(&mut self, parent: NodeId) {
         let children = self.children(parent);
         for child in children {
-            self.remove_node(child);
+            if child != self.portal_root {
+                self.remove_node(child);
+            }
         }
     }
     pub fn set_layout_style(
@@ -452,7 +489,13 @@ impl Window {
         let h = dev[3] - dev[1];
         (w > 0 && h > 0).then_some([dev[0], dev[1], w, h])
     }
-    pub fn set_z_index(&mut self, node: NodeId, z: i32) {
+    pub fn set_local_layer(&mut self, node: NodeId, layer: LocalLayer) {
+        if node == self.portal_root {
+            return;
+        }
+        self.set_z_index(node, layer as i32);
+    }
+    pub(crate) fn set_z_index(&mut self, node: NodeId, z: i32) {
         if let Ok(r) = self.tree.rare_mut(node) {
             r.z_index = z;
             self.tree.mark_dirty(node, DirtyFlags::PAINT);
@@ -484,13 +527,10 @@ impl Window {
     pub fn is_popup_root(&self, node: NodeId) -> bool {
         self.tree.rare(node).is_some_and(|r| r.is_popup_root)
     }
-    pub fn z_index(&self, node: NodeId) -> i32 {
-        self.tree.rare(node).map_or(0, |r| r.z_index)
-    }
     pub fn is_same_or_ancestor(&self, ancestor: NodeId, node: NodeId) -> bool {
         self.tree.is_same_or_ancestor(ancestor, node)
     }
-    pub fn set_popup_root(&mut self, node: NodeId, is_popup_root: bool) {
+    pub(crate) fn set_popup_root(&mut self, node: NodeId, is_popup_root: bool) {
         if let Ok(r) = self.tree.rare_mut(node) {
             r.is_popup_root = is_popup_root;
             self.tree
@@ -810,18 +850,62 @@ impl Window {
         let changed =
             (st.offset.x.0 - prev.x.0).abs() > 1e-4 || (st.offset.y.0 - prev.y.0).abs() > 1e-4;
         if changed {
+            self.scroll.mark_mutated(node);
             self.tree
                 .mark_dirty(node, DirtyFlags::PAINT | DirtyFlags::A11Y);
             self.mark_scene_dirty();
+            self.flush_scroll_observers();
         }
         changed
     }
     pub fn restore_scroll_offset(&mut self, node: NodeId, offset: LogicalPoint) {
         if let Some(st) = self.scroll.get_mut(node) {
             st.offset = offset;
+            self.scroll.mark_mutated(node);
             self.tree
                 .mark_dirty(node, DirtyFlags::PAINT | DirtyFlags::A11Y);
             self.mark_scene_dirty();
+            self.flush_scroll_observers();
+        }
+    }
+    pub fn on_scroll_change(
+        &mut self,
+        node: NodeId,
+        observer: impl FnMut(&ScrollState, &mut Window) + 'static,
+    ) {
+        self.register_scroll_observer(node, Box::new(observer));
+    }
+    fn register_scroll_observer(&mut self, node: NodeId, observer: ScrollObserver) {
+        if self.tree.is_alive(node) {
+            self.scroll_observers
+                .entry(node)
+                .or_default()
+                .push(observer);
+        }
+    }
+    pub(crate) fn flush_scroll_observers(&mut self) {
+        let mutated = self.scroll.take_mutated();
+        if mutated.is_empty() || self.scroll_observers.is_empty() {
+            return;
+        }
+        for node in mutated {
+            let Some(state) = self.scroll.get(node).cloned() else {
+                continue;
+            };
+            let Some(mut list) = self.scroll_observers.remove(&node) else {
+                continue;
+            };
+            for obs in &mut list {
+                obs(&state, self);
+            }
+            if self.tree.is_alive(node) {
+                if let Some(existing) = self.scroll_observers.get_mut(&node) {
+                    list.append(existing);
+                    *existing = list;
+                } else {
+                    self.scroll_observers.insert(node, list);
+                }
+            }
         }
     }
     pub fn scroll_max_offset(&self, node: NodeId) -> LogicalPoint {
@@ -866,11 +950,22 @@ impl Window {
         self.touch_caret();
         true
     }
-    pub fn set_focus_trap(&mut self, trap_root: Option<NodeId>) {
-        self.interaction.focus.set_trap(trap_root);
-    }
-    pub fn active_focus_trap(&self) -> Option<NodeId> {
+    pub(crate) fn active_focus_trap(&self) -> Option<NodeId> {
         self.interaction.focus.active_trap()
+    }
+    pub fn focus_trap_depth(&self) -> usize {
+        self.interaction.focus.trap_depth()
+    }
+    pub fn open_overlay_count(&self) -> usize {
+        self.interaction.popups.entries().len()
+    }
+    pub(crate) fn pop_focus_trap_for(&mut self, trap_root: NodeId) {
+        let (prev, next) = self.interaction.focus.pop_trap(trap_root, &self.tree);
+        if prev != next {
+            emit_focus_diff(self, prev, next);
+            self.reconcile_dirty = true;
+            self.touch_caret();
+        }
     }
     pub fn pointer_capture(&self) -> Option<NodeId> {
         self.interaction.pointer_capture()
@@ -881,39 +976,143 @@ impl Window {
     pub fn hit_test(&self, point: LogicalPoint) -> Option<NodeId> {
         self.hitboxes.hit_test(point).map(|h| h.node)
     }
-    pub fn open_popup(
+    fn next_portal_z(&mut self, layer: OverlayLayer) -> i32 {
+        self.portal_seq = self.portal_seq.wrapping_add(1).clamp(1, 999);
+        (layer as i32) * 1000 + self.portal_seq
+    }
+    pub fn mount_in_portal(
         &mut self,
-        root: NodeId,
+        layer: OverlayLayer,
+        layout: LayoutStyle,
+        visual: VisualStyle,
+    ) -> NodeId {
+        let node = self
+            .create_box(self.portal_root, layout, visual)
+            .expect("portal root is live box");
+        let z = self.next_portal_z(layer);
+        self.set_z_index(node, z);
+        node
+    }
+    #[allow(clippy::too_many_arguments)]
+    pub fn open_floating_overlay(
+        &mut self,
+        owner: Option<NodeId>,
+        anchor_node: Option<NodeId>,
         kind: PopupKind,
         placement: Option<PopupPlacement>,
+        trap_focus: bool,
+        layout: LayoutStyle,
+        visual: VisualStyle,
         on_dismiss: Option<PopupDismissHandler>,
-    ) -> PopupId {
+    ) -> (PopupId, NodeId) {
         dismiss_tooltip(self, false);
+        let layer = if matches!(kind, PopupKind::Modal { .. })
+            || self.interaction.popups.top_modal().is_some()
+        {
+            OverlayLayer::Modal
+        } else {
+            OverlayLayer::Floating
+        };
+        let panel = self.mount_in_portal(layer, layout, visual);
+        self.set_popup_root(panel, true);
+        if trap_focus {
+            self.interaction.focus.push_trap(panel);
+        }
         self.tree.dirty.full_paint = true;
         self.mark_scene_dirty();
-        self.interaction
-            .popups
-            .open(root, kind, placement, on_dismiss)
+        let pid = self.interaction.popups.push_entry(
+            panel,
+            None,
+            owner,
+            anchor_node,
+            layer,
+            kind,
+            placement,
+            trap_focus,
+            on_dismiss,
+        );
+        (pid, panel)
     }
-    pub fn open_owned_popup(
+    pub fn open_modal_overlay(
         &mut self,
-        root: NodeId,
-        owner: NodeId,
-        kind: PopupKind,
-        placement: Option<PopupPlacement>,
+        dismissible: bool,
+        scrim_color: Color,
+        panel_layout: LayoutStyle,
+        panel_visual: VisualStyle,
         on_dismiss: Option<PopupDismissHandler>,
-    ) -> PopupId {
+    ) -> (PopupId, NodeId, NodeId) {
         dismiss_tooltip(self, false);
+        let scrim = self.mount_in_portal(
+            OverlayLayer::Modal,
+            LayoutStyle::default()
+                .absolute()
+                .inset_all(px(0.0))
+                .align_center()
+                .justify_center(),
+            VisualStyle::default().with_background(scrim_color),
+        );
+        let panel = self
+            .create_box(scrim, panel_layout, panel_visual)
+            .expect("scrim is live box");
+        self.set_popup_root(panel, true);
+        self.interaction.focus.push_trap(panel);
         self.tree.dirty.full_paint = true;
         self.mark_scene_dirty();
+        let pid = self.interaction.popups.push_entry(
+            panel,
+            Some(scrim),
+            None,
+            None,
+            OverlayLayer::Modal,
+            PopupKind::Modal { dismissible },
+            None,
+            true,
+            on_dismiss,
+        );
+        (pid, scrim, panel)
+    }
+    pub fn set_overlay_placement(
+        &mut self,
+        id: PopupId,
+        anchor_node: Option<NodeId>,
+        placement: Option<PopupPlacement>,
+    ) {
         self.interaction
             .popups
-            .open_owned(root, owner, kind, placement, on_dismiss)
+            .set_placement(id, anchor_node, placement);
+        self.mark_scene_dirty();
     }
-    pub fn discard_popup(&mut self, id: PopupId) -> Vec<PopupId> {
+    pub fn dismiss_overlay(&mut self, id: PopupId) -> bool {
+        let closed = self.interaction.popups.take_closed(id);
+        if closed.is_empty() {
+            return false;
+        }
         self.tree.dirty.full_paint = true;
         self.mark_scene_dirty();
-        self.interaction.popups.discard(id)
+        for c in closed {
+            self.pop_focus_trap_for(c.root);
+            if let Some(mut f) = c.on_dismiss {
+                f(c.id, self);
+            } else {
+                let rm = c.container.unwrap_or(c.root);
+                self.remove_node(rm);
+            }
+        }
+        true
+    }
+    pub fn close_overlay_immediately(&mut self, id: PopupId) -> bool {
+        let closed = self.interaction.popups.take_closed(id);
+        if closed.is_empty() {
+            return false;
+        }
+        self.tree.dirty.full_paint = true;
+        self.mark_scene_dirty();
+        for c in closed {
+            self.pop_focus_trap_for(c.root);
+            let rm = c.container.unwrap_or(c.root);
+            self.remove_node(rm);
+        }
+        true
     }
     pub fn has_open_popups(&self) -> bool {
         !self.interaction.popups.is_empty()
@@ -1037,10 +1236,6 @@ impl Window {
     pub(crate) fn charts_mut(&mut self) -> &mut ChartStore {
         &mut self.charts
     }
-    #[cfg(test)]
-    pub(crate) fn images(&self) -> &AHashMap<NodeId, ImageContent> {
-        &self.images
-    }
     pub(crate) fn images_mut(&mut self) -> &mut AHashMap<NodeId, ImageContent> {
         &mut self.images
     }
@@ -1117,7 +1312,7 @@ impl Window {
         self.timeline.is_finished(handle)
     }
     pub fn has_active_animations(&self) -> bool {
-        self.timeline.has_active()
+        self.timeline.has_active_matching(|n| self.is_paintable(n))
     }
     pub fn has_active_animations_for(&self, node: NodeId) -> bool {
         self.timeline.has_active_for(node)
@@ -1161,8 +1356,8 @@ impl Window {
         if self
             .interaction
             .popups
-            .top_modal()
-            .is_some_and(|m| !self.tree.is_same_or_ancestor(m.root, node))
+            .modal_gate_root()
+            .is_some_and(|gate| !self.tree.is_same_or_ancestor(gate, node))
         {
             return false;
         }
@@ -1207,6 +1402,7 @@ impl Window {
                     self.tree.mark_dirty(node, DirtyFlags::A11Y);
                     self.tree.dirty.full_paint = true;
                     self.mark_scene_dirty();
+                    self.flush_scroll_observers();
                 }
                 changed
             }
@@ -1226,6 +1422,7 @@ impl Window {
                     self.tree.mark_dirty(node, DirtyFlags::A11Y);
                     self.tree.dirty.full_paint = true;
                     self.mark_scene_dirty();
+                    self.flush_scroll_observers();
                 }
                 changed
             }
@@ -1377,6 +1574,11 @@ impl Window {
     pub fn state_style(&self, node: NodeId) -> Option<&NodeStateStyle> {
         self.state_styles.get(&node)
     }
+    pub(crate) fn resolved_state_shadow(&self, node: NodeId) -> Option<ShadowStyle> {
+        let style = self.state_styles.get(&node)?;
+        let key = self.applied_states.get(&node).copied().unwrap_or(0);
+        resolve_target(style, key).shadow
+    }
     pub fn set_state_style(&mut self, node: NodeId, style: NodeStateStyle) {
         if !self.tree.is_alive(node) {
             return;
@@ -1440,19 +1642,6 @@ impl Window {
         self.tree.mark_dirty(node, DirtyFlags::PAINT);
         self.pacer.request_redraw();
     }
-    pub fn close_popup(&mut self, id: PopupId) -> Vec<PopupId> {
-        self.interaction
-            .popups
-            .take_closed(id)
-            .into_iter()
-            .map(|(pid, _, cb)| {
-                if let Some(mut f) = cb {
-                    f(pid, self);
-                }
-                pid
-            })
-            .collect()
-    }
 
     fn set_world_origin(&mut self, node: NodeId, origin: LogicalPoint) {
         let po = self
@@ -1472,10 +1661,12 @@ impl Window {
         );
     }
 
-    fn shift_positioned_subtree(&mut self, node: NodeId, origin: LogicalPoint) {
+    pub(crate) fn shift_positioned_subtree(&mut self, node: NodeId, origin: LogicalPoint) {
         self.set_world_origin(node, origin);
+        let Some(g) = self.tree.geometry(node) else {
+            return;
+        };
         let dpr = self.scale.value().max(1.0);
-        let g = self.tree.geometry(node).expect("positioned root geometry");
         let (dx, dy) = (
             (origin.x.0 * dpr).round() - g.physical_rect[0],
             (origin.y.0 * dpr).round() - g.physical_rect[1],
@@ -1548,7 +1739,12 @@ impl Window {
             return;
         };
         let target = e.target_text_node.unwrap_or(node);
-        let ((display, spans), raw) = (e.display_text_and_spans(), SmolStr::from(e.text()));
+        let (display, spans) = e.display_text_and_spans();
+        let a11y_val = if e.is_masked() {
+            SmolStr::from(&display)
+        } else {
+            SmolStr::from(e.text())
+        };
         let mut c = self.texts.get(target).cloned().unwrap_or_default();
         (c.text, c.spans, c.version) = (display.into(), spans, c.version.wrapping_add(1));
         self.texts.set(target, c);
@@ -1557,7 +1753,7 @@ impl Window {
             DirtyFlags::LAYOUT | DirtyFlags::PAINT | DirtyFlags::A11Y,
         );
         if let Ok(r) = self.tree.rare_mut(target) {
-            r.a11y_value = Some(raw);
+            r.a11y_value = Some(a11y_val);
         }
     }
 
@@ -1580,7 +1776,11 @@ impl Window {
         );
         Some(EditorImeSnapshot {
             editor_id: focused.to_bits(),
-            text: ed.text(),
+            text: if ed.is_masked() {
+                ed.display_text()
+            } else {
+                ed.text()
+            },
             caret_rect,
         })
     }
@@ -1616,6 +1816,19 @@ impl Window {
                 measure_leaf(tree, texts, images, shaper, node, kind, known, avail)
             },
         );
+        self.flush_scroll_observers();
+        if self.tree.dirty.layout_dirty {
+            let (texts, images) = (&self.texts, &self.images);
+            let _ = self.layout.compute(
+                &mut self.tree,
+                &mut self.scroll,
+                self.viewport,
+                self.scale,
+                |tree, node, kind, known, avail| {
+                    measure_leaf(tree, texts, images, shaper, node, kind, known, avail)
+                },
+            );
+        }
         self.apply_popups();
         self.position_tooltip();
         self.tree.dirty.full_paint = true;
@@ -1633,7 +1846,11 @@ impl Window {
     }
 
     pub fn remove_node(&mut self, node: NodeId) {
-        if !self.tree.is_alive(node) {
+        if node == self.portal_root {
+            self.clear_children(self.portal_root);
+            return;
+        }
+        if node == self.tree.root() || !self.tree.is_alive(node) {
             return;
         }
         let dpr = self.scale.value().max(1.0);
@@ -1646,40 +1863,44 @@ impl Window {
                 .popups
                 .take_owned_in_subtree(&self.tree, node)
         };
-        let mut stale_tip = None;
-        if let Ok(nodes) = self.tree.remove_subtree(node) {
-            if nodes.len() <= 16 {
-                stale_tip = self.tooltip.on_nodes_removed(&|n| nodes.contains(&n));
-                self.purge_removed(&nodes, |n| nodes.contains(&n));
-            } else {
-                let set: AHashSet<NodeId> = nodes.iter().copied().collect();
-                stale_tip = self.tooltip.on_nodes_removed(&|n| set.contains(&n));
-                self.purge_removed(&nodes, |n| set.contains(&n));
+        let has_sc_obs = !self.scroll_observers.is_empty();
+        let nodes = self.tree.remove_subtree(node).expect("live non-root");
+        let stale_tip = if nodes.len() <= 16 {
+            let tip = self.tooltip.on_nodes_removed(&|n| nodes.contains(&n));
+            self.purge_removed(&nodes, |n| nodes.contains(&n));
+            tip
+        } else {
+            let set: AHashSet<NodeId> = nodes.iter().copied().collect();
+            let tip = self.tooltip.on_nodes_removed(&|n| set.contains(&n));
+            self.purge_removed(&nodes, |n| set.contains(&n));
+            tip
+        };
+        let (has_ed, has_st, has_sc) = (
+            !self.editors.is_empty(),
+            !self.state_styles.is_empty(),
+            !self.node_scopes.is_empty(),
+        );
+        for n in nodes {
+            self.timeline.cancel_node(n);
+            self.motion.remove_node(n);
+            self.layout.remove_node(n);
+            self.texts.remove(n);
+            self.charts.remove(n);
+            self.images.remove(&n);
+            self.scroll.remove_node(n);
+            if has_sc_obs {
+                self.scroll_observers.remove(&n);
             }
-            let (has_ed, has_st, has_sc) = (
-                !self.editors.is_empty(),
-                !self.state_styles.is_empty(),
-                !self.node_scopes.is_empty(),
-            );
-            for n in nodes {
-                self.timeline.cancel_node(n);
-                self.motion.remove_node(n);
-                self.layout.remove_node(n);
-                self.texts.remove(n);
-                self.charts.remove(n);
-                self.images.remove(&n);
-                self.scroll.remove_node(n);
-                if has_ed {
-                    self.editors.remove(&n);
-                    self.editor_layouts.remove(&n);
-                }
-                if has_st {
-                    self.state_styles.remove(&n);
-                    self.applied_states.remove(&n);
-                }
-                if has_sc && let Some(sc) = self.node_scopes.remove(&n) {
-                    self.pending_disposed_scopes.push(sc);
-                }
+            if has_ed {
+                self.editors.remove(&n);
+                self.editor_layouts.remove(&n);
+            }
+            if has_st {
+                self.state_styles.remove(&n);
+                self.applied_states.remove(&n);
+            }
+            if has_sc && let Some(sc) = self.node_scopes.remove(&n) {
+                self.pending_disposed_scopes.push(sc);
             }
         }
         for (_, root) in owned {
@@ -1727,10 +1948,10 @@ impl Window {
                 ed_handled = true;
             }
         }
-        let mut out = dispatch_window_input(self, input);
         if let Some((n, next)) = ed_emit {
             self.interaction.emit_editor_change(n, &next);
         }
+        let mut out = dispatch_window_input(self, input);
         if let Some(f) = self.interaction.focus.focused()
             && self.editors.contains_key(&f)
         {
@@ -2009,6 +2230,7 @@ impl Window {
                 }
             }
             if ((prev ^ next) & SK_FOCUS_VIS != 0 && style.focus_ring.is_some())
+                || pt.shadow != tgt.shadow
                 || !self.motion.has_slot(node)
             {
                 self.tree.mark_dirty(node, DirtyFlags::PAINT);
@@ -2053,28 +2275,30 @@ impl Window {
         let Some(g) = self.tree.geometry(node) else {
             return [0.0; 4];
         };
+        let shadow_ext = |s: ShadowStyle| {
+            s.blur.0.max(0.0) * 2.5 + s.spread.0.abs() + s.offset.x.0.abs().max(s.offset.y.0.abs())
+        };
         let (sx, sy) = self.ancestor_scroll(node);
-        let pad = self
-            .tree
-            .visual_style(node)
-            .map_or(0.0, |v| {
-                let sh = v.shadow.map_or(0.0, |s| {
-                    s.blur.0.max(0.0) * 2.5
-                        + s.spread.0.abs()
-                        + s.offset.x.0.abs().max(s.offset.y.0.abs())
-                });
-                let fr = v
-                    .focus_ring
-                    .map_or(0.0, |r| r.offset.0.max(0.0) + r.width.0.max(0.0));
-                sh.max(fr) * dpr
-            })
-            .max(
-                self.state_styles
-                    .get(&node)
-                    .and_then(|s| s.focus_ring)
-                    .map_or(0.0, |r| (r.offset.0.max(0.0) + r.width.0.max(0.0)) * dpr),
-            )
-            + 2.0 * dpr;
+        let vis_pad = self.tree.visual_style(node).map_or(0.0, |v| {
+            let sh = v.shadow.map_or(0.0, shadow_ext);
+            let fr = v
+                .focus_ring
+                .map_or(0.0, |r| r.offset.0.max(0.0) + r.width.0.max(0.0));
+            sh.max(fr) * dpr
+        });
+        let state_pad = self.state_styles.get(&node).map_or(0.0, |s| {
+            let fr = s
+                .focus_ring
+                .map_or(0.0, |r| (r.offset.0.max(0.0) + r.width.0.max(0.0)) * dpr);
+            let sh = s
+                .targets()
+                .filter_map(|t| t.shadow)
+                .map(shadow_ext)
+                .fold(0.0f32, f32::max)
+                * dpr;
+            fr.max(sh)
+        });
+        let pad = vis_pad.max(state_pad) + 2.0 * dpr;
         [
             g.physical_rect[0] - (sx * dpr).round() - pad,
             g.physical_rect[1] - (sy * dpr).round() - pad,
@@ -2285,7 +2509,7 @@ impl Window {
             self.reconcile_interactive_states();
         }
         let did_layout = self.tree.dirty.layout_dirty || !self.has_ever_painted;
-        let layout_report = if did_layout {
+        let mut layout_report = if did_layout {
             let (texts, images) = (&self.texts, &self.images);
             self.layout.compute(
                 &mut self.tree,
@@ -2299,6 +2523,23 @@ impl Window {
         } else {
             LayoutReport::default()
         };
+        self.flush_scroll_observers();
+        if self.tree.dirty.layout_dirty {
+            let (texts, images) = (&self.texts, &self.images);
+            let extra = self.layout.compute(
+                &mut self.tree,
+                &mut self.scroll,
+                self.viewport,
+                self.scale,
+                |tree, node, kind, known, avail| {
+                    measure_leaf(tree, texts, images, shaper, node, kind, known, avail)
+                },
+            );
+            layout_report.roots_computed += extra.roots_computed;
+            layout_report.nodes_snapped += extra.nodes_snapped;
+            layout_report.cache_hits += extra.cache_hits;
+            layout_report.cache_misses += extra.cache_misses;
+        }
         self.apply_popups();
         self.position_tooltip();
         if !full_damage {
@@ -2383,20 +2624,26 @@ impl Window {
         })
     }
 
-    fn apply_popups(&mut self) {
+    pub(crate) fn apply_popups(&mut self) {
         let ups: Vec<_> = self
             .interaction
             .popups
             .entries()
             .iter()
             .filter_map(|p| {
+                let mut pl = p.placement?;
+                if let Some(anchor_node) = p.anchor_node
+                    && self.tree.is_alive(anchor_node)
+                {
+                    pl.anchor = self.node_screen_rect(anchor_node);
+                }
                 let sz = self
                     .tree
                     .geometry(p.root)
-                    .expect("popup root geometry")
+                    .expect("live popup root")
                     .local_rect
                     .size;
-                Some((p.root, p.placement?.compute_origin(sz, self.viewport)))
+                Some((p.root, pl.compute_origin(sz, self.viewport)))
             })
             .collect();
         for (node, origin) in ups {

@@ -8,7 +8,7 @@ use ui::{
         button::{Button, ButtonTone},
         input::TextInput,
         markdown::MarkdownView,
-        overlay::Dialog,
+        overlay::ConfirmDialog,
         select::{Select, SelectOption},
         toggle::{CheckState, Checkbox, Switch},
     },
@@ -46,19 +46,20 @@ fn buttons_checkbox_switch_and_gpu_spring_settle() {
                 .gap(px(0.0), px(8.0)),
         );
         let c1 = Arc::clone(&enabled_clicks);
-        let b1 =
-            Button::new("Execute")
-                .tone(ButtonTone::Buy)
-                .mount_with(&mut ctx, root, move || {
-                    c1.fetch_add(1, Ordering::SeqCst);
-                });
+        let b1 = Button::new("Execute")
+            .tone(ButtonTone::Buy)
+            .mount_with(&mut ctx, root, move || {
+                c1.fetch_add(1, Ordering::SeqCst);
+            })
+            .root();
         let c2 = Arc::clone(&disabled_clicks);
         let b2 = Button::new("Locked")
             .tone(ButtonTone::Default)
             .disabled(true)
             .mount_with(&mut ctx, root, move || {
                 c2.fetch_add(1, Ordering::SeqCst);
-            });
+            })
+            .root();
         let c3 = Arc::clone(&check_toggles);
         let chk = Checkbox::new("Whale Filter", CheckState::Unchecked).mount_with(
             &mut ctx,
@@ -108,7 +109,7 @@ fn buttons_checkbox_switch_and_gpu_spring_settle() {
         .node_motion(switch_thumb)
         .translate
         .x;
-    assert!((tx - 14.0).abs() < 0.1);
+    assert!((tx - 16.0).abs() < 0.1);
 }
 
 #[test]
@@ -132,9 +133,10 @@ fn text_input_ime_select_menu_dialog_and_markdown_a11y() {
                 .padding(LogicalEdges::all(px(12.0)))
                 .gap(px(0.0), px(8.0)),
         );
-        let (_, input) = TextInput::new("BTC")
+        let input = TextInput::new("BTC")
             .placeholder("Search")
-            .mount(&mut ctx, root);
+            .mount(&mut ctx, root)
+            .text_node();
         Select::new(
             vec![
                 SelectOption::new("btc", "BTC-PERP"),
@@ -176,14 +178,12 @@ fn text_input_ime_select_menu_dialog_and_markdown_a11y() {
     {
         let w = headless.window_mut(win).expect("window");
         let mut ctx = UiContext::new(w, Theme::dark());
-        let win_root = ctx.root();
         let md = Arc::clone(&modal_dismissed);
-        Dialog::new("Confirm Order")
+        ConfirmDialog::new("Confirm Order")
             .description("Submit 0.25 BTC limit order?")
             .confirm_label("Submit", ButtonTone::Buy)
             .mount_with(
                 &mut ctx,
-                win_root,
                 || {},
                 || {},
                 Some(Box::new(move |_, _| {
@@ -254,7 +254,7 @@ fn select_icon_only_trigger_option_icons_tooltip_and_keyboard_sync() {
         .fit_content(true)
         .mount(&mut ctx, root);
 
-        (icon_trigger, text_trigger)
+        (icon_trigger.root(), text_trigger.root())
     };
 
     headless.step_window(win, 16.0).expect("initial step");
@@ -293,6 +293,9 @@ fn select_icon_only_trigger_option_icons_tooltip_and_keyboard_sync() {
 
     headless.key_tap(win, KeyCode::ArrowDown, Modifiers::default());
     headless.step_window(win, 16.0).expect("arrow down");
+    assert_eq!(selected_idx.load(Ordering::SeqCst), 0);
+    headless.key_tap(win, KeyCode::Enter, Modifiers::default());
+    headless.step_window(win, 160.0).expect("enter commit");
     assert_eq!(selected_idx.load(Ordering::SeqCst), 1);
     {
         let w = headless.window(win).unwrap();
@@ -302,9 +305,18 @@ fn select_icon_only_trigger_option_icons_tooltip_and_keyboard_sync() {
         assert_eq!(w.a11y_value(trigger), Some("Hollow Candles"));
     }
 
+    headless.click(
+        win,
+        icon_rect.origin.x.value() + icon_rect.size.width.value() * 0.5,
+        icon_rect.origin.y.value() + icon_rect.size.height.value() * 0.5,
+    );
+    headless.step_window(win, 16.0).expect("reopen popup");
     headless.key_tap(win, KeyCode::ArrowDown, Modifiers::default());
     headless.key_tap(win, KeyCode::ArrowDown, Modifiers::default());
-    headless.step_window(win, 16.0).expect("arrow down x2");
+    headless.key_tap(win, KeyCode::Enter, Modifiers::default());
+    headless
+        .step_window(win, 160.0)
+        .expect("arrow down x2 enter");
     assert_eq!(selected_idx.load(Ordering::SeqCst), 3);
     {
         let w = headless.window(win).unwrap();
@@ -314,8 +326,15 @@ fn select_icon_only_trigger_option_icons_tooltip_and_keyboard_sync() {
         assert_eq!(w.a11y_value(trigger), Some("Line"));
     }
 
+    headless.click(
+        win,
+        icon_rect.origin.x.value() + icon_rect.size.width.value() * 0.5,
+        icon_rect.origin.y.value() + icon_rect.size.height.value() * 0.5,
+    );
+    headless.step_window(win, 16.0).expect("reopen popup 2");
     headless.key_tap(win, KeyCode::ArrowUp, Modifiers::default());
-    headless.step_window(win, 16.0).expect("arrow up");
+    headless.key_tap(win, KeyCode::Enter, Modifiers::default());
+    headless.step_window(win, 160.0).expect("arrow up enter");
     assert_eq!(selected_idx.load(Ordering::SeqCst), 2);
     {
         let w = headless.window(win).unwrap();
@@ -325,6 +344,12 @@ fn select_icon_only_trigger_option_icons_tooltip_and_keyboard_sync() {
         assert_eq!(w.a11y_value(trigger), Some("OHLC Bars"));
     }
 
+    headless.click(
+        win,
+        icon_rect.origin.x.value() + icon_rect.size.width.value() * 0.5,
+        icon_rect.origin.y.value() + icon_rect.size.height.value() * 0.5,
+    );
+    headless.step_window(win, 16.0).expect("reopen for esc");
     headless.key_tap(win, KeyCode::Escape, Modifiers::default());
     headless.step_window(win, 16.0).expect("close popup");
 }

@@ -444,7 +444,7 @@ fn follow_group_contrast_gate_all_nine_groups() {
     let theme = Theme::from_config(ThemeConfig::default());
     let panel_bg = blend_over(theme.palette.glass_panel, theme.palette.canvas);
     for group in FollowGroup::ALL {
-        let colors = follow_group_colors(group);
+        let colors = follow_group_colors(&theme, group);
         let pill_bg = blend_over(colors.background, panel_bg);
         let ratio = wcag_contrast_ratio(colors.foreground, pill_bg);
         assert!(
@@ -1111,10 +1111,11 @@ fn follow_button_left_placement_icons_coloring_zero_layout_switch_and_popover() 
             manager.stage().pane_chrome_nodes(&p_follow),
             Some(follow_nodes)
         );
+        let cur_theme = host.current_theme(headless.reactive());
         let w = headless.window(win).expect("win");
         let ic = w.image_content(follow_nodes.follow_icon).expect("ic");
         assert_eq!(ic.resource_id, expected_icons[idx].resource_id());
-        assert_eq!(ic.tint, follow_group_colors(group).foreground);
+        assert_eq!(ic.tint, follow_group_colors(&cur_theme, group).foreground);
         assert_eq!(
             w.tooltip(follow_nodes.follow_button),
             Some(format!("Follow Group {}", group.number()).as_str())
@@ -1183,6 +1184,7 @@ fn follow_button_left_placement_icons_coloring_zero_layout_switch_and_popover() 
         assert_eq!(add_vis.border.width.0, 0.0);
         assert_eq!(w.tooltip(add_btn), Some("Add instrument tab"));
     }
+    let cur_theme = host.current_theme(headless.reactive());
     let (none_pt, btn_rect, pop_rect) = {
         let w = headless.window(win).expect("win");
         let children = w.children(pop_root);
@@ -1203,7 +1205,7 @@ fn follow_button_left_placement_icons_coloring_zero_layout_switch_and_popover() 
                 assert_eq!(ic.resource_id, expected_icons[g_idx].resource_id());
                 assert_eq!(
                     ic.tint,
-                    follow_group_colors(FollowGroup::ALL[g_idx]).foreground
+                    follow_group_colors(&cur_theme, FollowGroup::ALL[g_idx]).foreground
                 );
             }
         }
@@ -1241,10 +1243,16 @@ fn follow_button_left_placement_icons_coloring_zero_layout_switch_and_popover() 
         .world_rect
         .center();
     click_at(&mut headless, &mut manager, split_pt);
+    assert_eq!(
+        manager.stage().active_popover_root(),
+        None,
+        "first outside click must dismiss follow picker and swallow click"
+    );
+    click_at(&mut headless, &mut manager, split_pt);
     let split_pop = manager
         .stage()
         .active_popover_root()
-        .expect("split menu replaces follow picker");
+        .expect("second click opens split menu");
     assert_eq!(
         headless.window(win).expect("win").children(split_pop).len(),
         4

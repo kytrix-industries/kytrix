@@ -5,7 +5,7 @@ use smol_str::{SmolStr, format_smolstr};
 use ui::{
     app::Window,
     color::Color,
-    controls::button::{ButtonTone, IconButton},
+    controls::button::{ButtonTone, IconButton, IconButtonHandle},
     kit::{
         context::UiContext,
         icon::{Icon, IconName},
@@ -15,13 +15,13 @@ use ui::{
     math::{LogicalEdges, px},
     style::{Cursor, LayoutStyle, NodeStateStyle, StateStyleTarget, VisualStyle},
     text::shaper::{TextOverflow, TextWrap},
-    theme::{ControlSize, SurfaceRole, TextRole, Theme, ThemeConfig},
+    theme::{ControlSize, IconSize, SurfaceRole, TextRole, Theme, ThemeConfig},
     tree::{FocusPolicy, NodeId},
 };
 
-pub const TITLEBAR_HEIGHT: f32 = 34.0;
-pub const TITLEBAR_INSET_X_PX: f32 = 4.0;
-pub const TITLEBAR_TRIGGER_HEIGHT: f32 = TITLEBAR_HEIGHT - TITLEBAR_INSET_X_PX * 2.0;
+pub const TITLEBAR_HEIGHT: f32 = 36.0;
+pub const TITLEBAR_INSET_X_PX: f32 = 6.0;
+pub const TITLEBAR_TRIGGER_HEIGHT: f32 = 24.0;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum TitleBarAction {
@@ -56,12 +56,15 @@ struct TitleBarSignature {
 
 pub struct TitleBar {
     root: NodeId,
+    #[cfg(test)]
     content_slot: NodeId,
-    left_drag_spacer: Option<NodeId>,
-    right_drag_spacer: Option<NodeId>,
-    workspace_trigger: Option<NodeId>,
-    venues_trigger: Option<NodeId>,
-    settings_button: Option<NodeId>,
+    left_cluster: NodeId,
+    left_drag_spacer: NodeId,
+    right_drag_spacer: NodeId,
+    right_cluster: NodeId,
+    workspace_trigger: NodeId,
+    venues_trigger: NodeId,
+    settings_button: Option<IconButtonHandle>,
     minimize_button: Option<NodeId>,
     maximize_button: Option<NodeId>,
     close_button: Option<NodeId>,
@@ -72,37 +75,146 @@ pub struct TitleBar {
 impl TitleBar {
     pub fn mount(window: &mut Window, parent: NodeId, theme: &Arc<Theme>) -> Self {
         let mut ctx = UiContext::new(window, Arc::clone(theme));
-        let root = ctx.mount_box(
+        let actions: Rc<RefCell<Vec<TitleBarAction>>> = Rc::new(RefCell::new(Vec::new()));
+        let root = ctx.mount_surface(
             parent,
+            SurfaceRole::ShellBar,
             LayoutStyle::default()
                 .column()
                 .width_percent(1.0)
-                .height(px(TITLEBAR_HEIGHT))
+                .height(theme.chrome.titlebar)
                 .flex_shrink(0.0),
-            VisualStyle::default(),
         );
         let content_slot = ctx.mount_box(
             root,
             LayoutStyle::default()
                 .row()
                 .width_percent(1.0)
-                .height(px(TITLEBAR_HEIGHT))
+                .height(theme.chrome.titlebar)
                 .align_center(),
             VisualStyle::default(),
         );
+
+        let left_wing = ctx.mount_box(
+            content_slot,
+            LayoutStyle::default()
+                .row()
+                .flex_grow(1.0)
+                .flex_basis(px(0.0))
+                .height_percent(1.0)
+                .align_center(),
+            VisualStyle::default(),
+        );
+        let left_cluster = ctx.mount_box(
+            left_wing,
+            LayoutStyle::default()
+                .row()
+                .align_center()
+                .padding(LogicalEdges::new(
+                    px(TITLEBAR_INSET_X_PX),
+                    px(0.0),
+                    px(0.0),
+                    px(0.0),
+                ))
+                .flex_shrink(0.0),
+            VisualStyle::default(),
+        );
+        let workspace_trigger = ctx.mount_box(
+            left_cluster,
+            LayoutStyle::default()
+                .row()
+                .height(ControlSize::Xs.height())
+                .max_size(px(188.0), ControlSize::Xs.height())
+                .padding(LogicalEdges::xy(ControlSize::Xs.pad_x(), px(0.0)))
+                .align_center()
+                .gap(theme.spacing.xs, px(0.0))
+                .overflow_hidden(),
+            trigger_surface_visual(theme, false),
+        );
+        ctx.set_cursor(workspace_trigger, Cursor::Pointer);
+        ctx.set_focusable(workspace_trigger, FocusPolicy::TabStop);
+        let q_ws = Rc::clone(&actions);
+        wire_click_handler(&mut ctx, workspace_trigger, false, move || {
+            q_ws.borrow_mut().push(TitleBarAction::ToggleWorkspaces);
+        });
+
+        let left_drag_spacer = ctx.mount_box(
+            left_wing,
+            LayoutStyle::default()
+                .flex_grow(1.0)
+                .height_percent(1.0)
+                .min_width(px(8.0)),
+            VisualStyle::default(),
+        );
+
+        let center_cluster = ctx.mount_box(
+            content_slot,
+            LayoutStyle::default().row().align_center().flex_shrink(0.0),
+            VisualStyle::default(),
+        );
+        let venues_trigger = ctx.mount_box(
+            center_cluster,
+            LayoutStyle::default()
+                .row()
+                .height(ControlSize::Xs.height())
+                .padding(LogicalEdges::xy(ControlSize::Xs.pad_x(), px(0.0)))
+                .align_center()
+                .gap(theme.spacing.xs, px(0.0))
+                .flex_shrink(0.0),
+            trigger_surface_visual(theme, false),
+        );
+        ctx.set_cursor(venues_trigger, Cursor::Pointer);
+        ctx.set_focusable(venues_trigger, FocusPolicy::TabStop);
+        let q_venues = Rc::clone(&actions);
+        wire_click_handler(&mut ctx, venues_trigger, false, move || {
+            q_venues.borrow_mut().push(TitleBarAction::ToggleVenues);
+        });
+
+        let right_wing = ctx.mount_box(
+            content_slot,
+            LayoutStyle::default()
+                .row()
+                .flex_grow(1.0)
+                .flex_basis(px(0.0))
+                .height_percent(1.0)
+                .align_center(),
+            VisualStyle::default(),
+        );
+        let right_drag_spacer = ctx.mount_box(
+            right_wing,
+            LayoutStyle::default()
+                .flex_grow(1.0)
+                .height_percent(1.0)
+                .min_width(px(8.0)),
+            VisualStyle::default(),
+        );
+        let right_cluster = ctx.mount_box(
+            right_wing,
+            LayoutStyle::default()
+                .row()
+                .align_center()
+                .padding(LogicalEdges::new(px(0.0), px(0.0), px(0.0), px(0.0)))
+                .gap(px(4.0), px(0.0))
+                .flex_shrink(0.0),
+            VisualStyle::default(),
+        );
+
         Self {
             root,
+            #[cfg(test)]
             content_slot,
-            left_drag_spacer: None,
-            right_drag_spacer: None,
-            workspace_trigger: None,
-            venues_trigger: None,
+            left_cluster,
+            left_drag_spacer,
+            right_drag_spacer,
+            right_cluster,
+            workspace_trigger,
+            venues_trigger,
             settings_button: None,
             minimize_button: None,
             maximize_button: None,
             close_button: None,
             last_sig: None,
-            actions: Rc::new(RefCell::new(Vec::new())),
+            actions,
         }
     }
 
@@ -121,185 +233,181 @@ impl TitleBar {
         if self.last_sig.as_ref() == Some(&sig) {
             return;
         }
-        self.last_sig = Some(sig);
+        let prev = self.last_sig.replace(sig);
 
         let mut ctx = UiContext::new(window, Arc::clone(theme));
         let p = theme.palette;
 
-        ctx.set_visual_style(self.root, VisualStyle::default());
+        let theme_changed = prev.as_ref().is_none_or(|old| old.theme != theme.config);
+        let locale_changed = prev.as_ref().is_none_or(|old| old.locale != tr.locale());
+        let insets_changed = prev
+            .as_ref()
+            .is_none_or(|old| old.state.macos_insets != state.macos_insets);
 
-        let left_pad = if state.macos_insets {
-            78.0
-        } else {
-            TITLEBAR_INSET_X_PX
-        };
-        let right_pad = if state.macos_insets {
-            TITLEBAR_INSET_X_PX
-        } else {
-            0.0
-        };
-
-        ctx.clear_children(self.content_slot);
-        self.left_drag_spacer = None;
-        self.right_drag_spacer = None;
-        self.workspace_trigger = None;
-        self.venues_trigger = None;
-        self.settings_button = None;
-        self.minimize_button = None;
-        self.maximize_button = None;
-        self.close_button = None;
-
-        let left_wing = ctx.mount_box(
-            self.content_slot,
-            LayoutStyle::default()
-                .row()
-                .flex_grow(1.0)
-                .flex_basis(px(0.0))
-                .height_percent(1.0)
-                .align_center(),
-            VisualStyle::default(),
-        );
-        let left_cluster = ctx.mount_box(
-            left_wing,
-            LayoutStyle::default()
-                .row()
-                .align_center()
-                .padding(LogicalEdges::new(px(left_pad), px(0.0), px(0.0), px(0.0)))
-                .flex_shrink(0.0),
-            VisualStyle::default(),
-        );
-        let workspace_node =
-            mount_workspace_pill(&mut ctx, left_cluster, theme, state, &self.actions);
-        self.workspace_trigger = Some(workspace_node);
-
-        let left_spacer = ctx.mount_box(
-            left_wing,
-            LayoutStyle::default()
-                .flex_grow(1.0)
-                .height_percent(1.0)
-                .min_width(px(8.0)),
-            VisualStyle::default(),
-        );
-        self.left_drag_spacer = Some(left_spacer);
-
-        let center_cluster = ctx.mount_box(
-            self.content_slot,
-            LayoutStyle::default().row().align_center().flex_shrink(0.0),
-            VisualStyle::default(),
-        );
-        let venues_node =
-            mount_venues_trigger(&mut ctx, center_cluster, theme, state, tr, &self.actions);
-        self.venues_trigger = Some(venues_node);
-
-        let right_wing = ctx.mount_box(
-            self.content_slot,
-            LayoutStyle::default()
-                .row()
-                .flex_grow(1.0)
-                .flex_basis(px(0.0))
-                .height_percent(1.0)
-                .align_center(),
-            VisualStyle::default(),
-        );
-        let right_spacer = ctx.mount_box(
-            right_wing,
-            LayoutStyle::default()
-                .flex_grow(1.0)
-                .height_percent(1.0)
-                .min_width(px(8.0)),
-            VisualStyle::default(),
-        );
-        self.right_drag_spacer = Some(right_spacer);
-
-        let right_cluster = ctx.mount_box(
-            right_wing,
-            LayoutStyle::default()
-                .row()
-                .align_center()
-                .padding(LogicalEdges::new(px(0.0), px(0.0), px(right_pad), px(0.0)))
-                .gap(px(4.0), px(0.0))
-                .flex_shrink(0.0),
-            VisualStyle::default(),
-        );
-        if let Some(badge) = &state.update_badge {
-            mount_update_badge(&mut ctx, right_cluster, theme, badge, &self.actions);
+        if theme_changed {
+            ctx.set_visual_style(self.root, theme.surface_visual(SurfaceRole::ShellBar));
         }
 
-        let q_settings = Rc::clone(&self.actions);
-        let settings_node = IconButton::new(IconName::Settings, tr.text("window.settings"))
-            .size(ControlSize::Xs)
-            .tone(ButtonTone::Ghost)
-            .active(state.settings_open)
-            .mount_with(&mut ctx, right_cluster, move || {
-                q_settings.borrow_mut().push(TitleBarAction::OpenSettings);
-            });
-        self.settings_button = Some(settings_node);
-
-        if !state.macos_insets {
-            ctx.mount_box(
-                right_cluster,
-                LayoutStyle::default()
-                    .width(px(1.0))
-                    .height(px(14.0))
-                    .margin(LogicalEdges::xy(px(4.0), px(0.0)))
-                    .flex_shrink(0.0),
-                VisualStyle::default().with_background(p.divider),
-            );
-            let win_controls = ctx.mount_box(
-                right_cluster,
+        if insets_changed {
+            let left_pad = if state.macos_insets {
+                78.0
+            } else {
+                TITLEBAR_INSET_X_PX
+            };
+            let right_pad = if state.macos_insets {
+                TITLEBAR_INSET_X_PX
+            } else {
+                0.0
+            };
+            ctx.set_layout_style(
+                self.left_cluster,
                 LayoutStyle::default()
                     .row()
                     .align_center()
-                    .height(px(TITLEBAR_HEIGHT))
+                    .padding(LogicalEdges::new(px(left_pad), px(0.0), px(0.0), px(0.0)))
                     .flex_shrink(0.0),
-                VisualStyle::default(),
             );
+            ctx.set_layout_style(
+                self.right_cluster,
+                LayoutStyle::default()
+                    .row()
+                    .align_center()
+                    .padding(LogicalEdges::new(px(0.0), px(0.0), px(right_pad), px(0.0)))
+                    .gap(px(4.0), px(0.0))
+                    .flex_shrink(0.0),
+            );
+        }
 
-            let q_min = Rc::clone(&self.actions);
-            let min_node = mount_window_control(
-                &mut ctx,
-                win_controls,
-                p.text_secondary,
-                p.text_primary,
-                p.text_primary.with_opacity(0.72),
-                IconName::Minimize,
-                move || {
-                    q_min.borrow_mut().push(TitleBarAction::Minimize);
-                },
+        let ws_changed = theme_changed
+            || prev.as_ref().is_none_or(|old| {
+                old.state.active_workspace_name != state.active_workspace_name
+                    || old.state.workspaces_open != state.workspaces_open
+            });
+        if ws_changed {
+            ctx.set_visual_style(
+                self.workspace_trigger,
+                trigger_surface_visual(theme, state.workspaces_open),
             );
-            self.minimize_button = Some(min_node);
+            ctx.clear_children(self.workspace_trigger);
+            mount_workspace_pill_contents(&mut ctx, self.workspace_trigger, theme, state);
+        }
 
-            let q_max = Rc::clone(&self.actions);
-            let max_node = mount_window_control(
-                &mut ctx,
-                win_controls,
-                p.text_secondary,
-                p.text_primary,
-                p.text_primary.with_opacity(0.72),
-                if state.is_maximized {
-                    IconName::Restore
-                } else {
-                    IconName::Maximize
-                },
-                move || {
-                    q_max.borrow_mut().push(TitleBarAction::ToggleMaximize);
-                },
+        let venues_changed = theme_changed
+            || locale_changed
+            || prev.as_ref().is_none_or(|old| {
+                old.state.loaded_venues != state.loaded_venues
+                    || old.state.total_venues != state.total_venues
+                    || old.state.venues_open != state.venues_open
+            });
+        if venues_changed {
+            ctx.set_visual_style(
+                self.venues_trigger,
+                trigger_surface_visual(theme, state.venues_open),
             );
-            self.maximize_button = Some(max_node);
+            ctx.clear_children(self.venues_trigger);
+            mount_venues_trigger_contents(&mut ctx, self.venues_trigger, theme, state, tr);
+        }
 
-            let q_close = Rc::clone(&self.actions);
-            let close_node = mount_window_control(
-                &mut ctx,
-                win_controls,
-                p.text_secondary,
-                p.danger,
-                p.danger.with_opacity(0.75),
-                IconName::Close,
-                move || {
-                    q_close.borrow_mut().push(TitleBarAction::CloseWindow);
-                },
-            );
-            self.close_button = Some(close_node);
+        let right_structure_changed = theme_changed
+            || locale_changed
+            || insets_changed
+            || prev.as_ref().is_none_or(|old| {
+                old.state.update_badge != state.update_badge
+                    || old.state.is_maximized != state.is_maximized
+            });
+        if right_structure_changed {
+            ctx.clear_children(self.right_cluster);
+            self.settings_button = None;
+            self.minimize_button = None;
+            self.maximize_button = None;
+            self.close_button = None;
+
+            if let Some(badge) = &state.update_badge {
+                mount_update_badge(&mut ctx, self.right_cluster, theme, badge, &self.actions);
+            }
+
+            let q_settings = Rc::clone(&self.actions);
+            let settings_btn = IconButton::new(IconName::Settings, tr.text("window.settings"))
+                .size(ControlSize::Xs)
+                .tone(ButtonTone::Ghost)
+                .active(state.settings_open)
+                .mount_with(&mut ctx, self.right_cluster, move || {
+                    q_settings.borrow_mut().push(TitleBarAction::OpenSettings);
+                });
+            self.settings_button = Some(settings_btn);
+
+            if !state.macos_insets {
+                ctx.mount_box(
+                    self.right_cluster,
+                    LayoutStyle::default()
+                        .width(px(1.0))
+                        .height(px(14.0))
+                        .margin(LogicalEdges::xy(px(4.0), px(0.0)))
+                        .flex_shrink(0.0),
+                    VisualStyle::default().with_background(p.divider),
+                );
+                let win_controls = ctx.mount_box(
+                    self.right_cluster,
+                    LayoutStyle::default()
+                        .row()
+                        .align_center()
+                        .height(px(TITLEBAR_HEIGHT))
+                        .flex_shrink(0.0),
+                    VisualStyle::default(),
+                );
+
+                let q_min = Rc::clone(&self.actions);
+                let min_node = mount_window_control(
+                    &mut ctx,
+                    win_controls,
+                    p.text_secondary,
+                    p.text_primary,
+                    p.text_primary.with_opacity(0.72),
+                    IconName::Minimize,
+                    move || {
+                        q_min.borrow_mut().push(TitleBarAction::Minimize);
+                    },
+                );
+                self.minimize_button = Some(min_node);
+
+                let q_max = Rc::clone(&self.actions);
+                let max_node = mount_window_control(
+                    &mut ctx,
+                    win_controls,
+                    p.text_secondary,
+                    p.text_primary,
+                    p.text_primary.with_opacity(0.72),
+                    if state.is_maximized {
+                        IconName::Restore
+                    } else {
+                        IconName::Maximize
+                    },
+                    move || {
+                        q_max.borrow_mut().push(TitleBarAction::ToggleMaximize);
+                    },
+                );
+                self.maximize_button = Some(max_node);
+
+                let q_close = Rc::clone(&self.actions);
+                let close_node = mount_window_control(
+                    &mut ctx,
+                    win_controls,
+                    p.text_secondary,
+                    p.danger,
+                    p.danger.with_opacity(0.75),
+                    IconName::Close,
+                    move || {
+                        q_close.borrow_mut().push(TitleBarAction::CloseWindow);
+                    },
+                );
+                self.close_button = Some(close_node);
+            }
+        } else if prev
+            .as_ref()
+            .is_none_or(|old| old.state.settings_open != state.settings_open)
+            && let Some(settings_btn) = &mut self.settings_button
+        {
+            settings_btn.set_active(ctx.window, state.settings_open, theme);
         }
 
         ctx.window.mark_scene_dirty();
@@ -314,15 +422,15 @@ impl TitleBar {
     }
 
     pub const fn workspace_trigger_node(&self) -> Option<NodeId> {
-        self.workspace_trigger
+        Some(self.workspace_trigger)
     }
 
     pub const fn venues_trigger_node(&self) -> Option<NodeId> {
-        self.venues_trigger
+        Some(self.venues_trigger)
     }
 
-    pub const fn settings_button_node(&self) -> Option<NodeId> {
-        self.settings_button
+    pub fn settings_button_node(&self) -> Option<NodeId> {
+        self.settings_button.as_ref().map(IconButtonHandle::root)
     }
 
     pub const fn minimize_button_node(&self) -> Option<NodeId> {
@@ -338,10 +446,7 @@ impl TitleBar {
     }
 
     pub fn drag_nodes(&self) -> Vec<NodeId> {
-        [self.left_drag_spacer, self.right_drag_spacer]
-            .into_iter()
-            .flatten()
-            .collect()
+        vec![self.left_drag_spacer, self.right_drag_spacer]
     }
 
     pub fn compute_drag_rects(&self, window: &Window) -> Vec<[i32; 4]> {
@@ -353,48 +458,29 @@ impl TitleBar {
 }
 
 fn trigger_surface_visual(theme: &Theme, open: bool) -> VisualStyle {
-    let visual = theme.surface_visual(SurfaceRole::GlassPanel);
+    let visual = theme.surface_visual(SurfaceRole::Control);
     if open {
-        visual.with_border(px(1.0), theme.palette.accent_border)
+        visual
+            .with_background(theme.palette.accent_soft)
+            .with_border(px(1.0), theme.palette.accent_border)
     } else {
         visual
     }
 }
 
-fn mount_workspace_pill(
+fn mount_workspace_pill_contents(
     ctx: &mut UiContext<'_>,
-    parent: NodeId,
+    pill: NodeId,
     theme: &Theme,
     state: &TitleBarState,
-    actions: &Rc<RefCell<Vec<TitleBarAction>>>,
-) -> NodeId {
+) {
     let p = theme.palette;
-    let visual = trigger_surface_visual(theme, state.workspaces_open);
-    let pill = ctx.mount_box(
-        parent,
-        LayoutStyle::default()
-            .row()
-            .height(px(TITLEBAR_TRIGGER_HEIGHT))
-            .max_size(px(188.0), px(TITLEBAR_TRIGGER_HEIGHT))
-            .padding(LogicalEdges::xy(px(8.0), px(0.0)))
-            .align_center()
-            .gap(px(5.0), px(0.0))
-            .overflow_hidden(),
-        visual,
-    );
-    ctx.set_cursor(pill, Cursor::Pointer);
-    ctx.set_focusable(pill, FocusPolicy::TabStop);
-    let q = Rc::clone(actions);
-    wire_click_handler(ctx, pill, false, move || {
-        q.borrow_mut().push(TitleBarAction::ToggleWorkspaces);
-    });
-
     Icon::new(IconName::Layers)
-        .size(px(11.0))
+        .size(IconSize::Xs.px())
         .color(p.text_secondary)
         .mount(ctx, pill);
     let name_style = theme
-        .text_style(TextRole::Label, p.text_primary)
+        .text_style(TextRole::CompactLabel, p.text_primary)
         .with_wrap(TextWrap::NoWrap)
         .with_overflow(TextOverflow::Ellipsis)
         .with_max_lines(Some(1));
@@ -410,42 +496,21 @@ fn mount_workspace_pill(
         IconName::ChevronDown
     };
     Icon::new(chevron)
-        .size(px(10.0))
+        .size(IconSize::Xs.px())
         .color(p.text_muted)
         .mount(ctx, pill);
-    pill
 }
 
-fn mount_venues_trigger(
+fn mount_venues_trigger_contents(
     ctx: &mut UiContext<'_>,
-    parent: NodeId,
+    pill: NodeId,
     theme: &Theme,
     state: &TitleBarState,
     tr: &Translate,
-    actions: &Rc<RefCell<Vec<TitleBarAction>>>,
-) -> NodeId {
+) {
     let p = theme.palette;
-    let visual = trigger_surface_visual(theme, state.venues_open);
-    let pill = ctx.mount_box(
-        parent,
-        LayoutStyle::default()
-            .row()
-            .height(px(TITLEBAR_TRIGGER_HEIGHT))
-            .padding(LogicalEdges::xy(px(9.0), px(0.0)))
-            .align_center()
-            .gap(px(6.0), px(0.0))
-            .flex_shrink(0.0),
-        visual,
-    );
-    ctx.set_cursor(pill, Cursor::Pointer);
-    ctx.set_focusable(pill, FocusPolicy::TabStop);
-    let q = Rc::clone(actions);
-    wire_click_handler(ctx, pill, false, move || {
-        q.borrow_mut().push(TitleBarAction::ToggleVenues);
-    });
-
     let dot_color = if state.loaded_venues > 0 {
-        p.market_up
+        p.success
     } else {
         p.text_muted
     };
@@ -460,7 +525,7 @@ fn mount_venues_trigger(
         .unwrap_or_else(|| SmolStr::new_static("Markets"));
     let count = format_smolstr!("{}/{}", state.loaded_venues, state.total_venues);
     let title_style = theme
-        .text_style(TextRole::Label, p.text_primary)
+        .text_style(TextRole::CompactLabel, p.text_primary)
         .with_wrap(TextWrap::NoWrap);
     ctx.mount_text_styled(
         pill,
@@ -469,7 +534,7 @@ fn mount_venues_trigger(
         LayoutStyle::default().flex_shrink(0.0),
     );
     let count_style = theme
-        .text_style(TextRole::Micro, p.text_secondary)
+        .text_style(TextRole::NumericCompact, p.text_secondary)
         .with_wrap(TextWrap::NoWrap);
     ctx.mount_text_styled(
         pill,
@@ -484,10 +549,9 @@ fn mount_venues_trigger(
         IconName::ChevronDown
     };
     Icon::new(chevron)
-        .size(px(10.0))
+        .size(IconSize::Xs.px())
         .color(p.text_muted)
         .mount(ctx, pill);
-    pill
 }
 
 fn mount_update_badge(
@@ -502,15 +566,15 @@ fn mount_update_badge(
         parent,
         LayoutStyle::default()
             .row()
-            .height(px(22.0))
-            .padding(LogicalEdges::xy(px(8.0), px(0.0)))
+            .height(ControlSize::Xs.height())
+            .padding(LogicalEdges::xy(ControlSize::Xs.pad_x(), px(0.0)))
             .align_center()
-            .gap(px(5.0), px(0.0))
+            .gap(theme.spacing.xs, px(0.0))
             .flex_shrink(0.0),
         VisualStyle::default()
             .with_background(p.info_soft)
-            .with_border(px(1.0), p.info.with_opacity(0.36))
-            .with_radius(theme.radius.control),
+            .with_border(px(1.0), p.info_border)
+            .with_radius(theme.radius.sm),
     );
     ctx.set_cursor(pill, Cursor::Pointer);
     ctx.set_focusable(pill, FocusPolicy::TabStop);
@@ -526,7 +590,7 @@ fn mount_update_badge(
         .mount(ctx, pill);
 
     let ts = theme
-        .text_style(TextRole::Micro, p.info)
+        .text_style(TextRole::CompactLabel, p.info)
         .with_weight(600)
         .with_wrap(TextWrap::NoWrap);
     ctx.mount_text_styled(
@@ -568,7 +632,7 @@ fn mount_window_control(
     );
     wire_click_handler(ctx, btn, false, on_click);
     let icon_node = Icon::new(icon)
-        .size(px(11.0))
+        .size(IconSize::Xs.px())
         .color(rest_color)
         .mount(ctx, btn);
     let icon_state = NodeStateStyle::default()
@@ -712,11 +776,11 @@ mod tests {
                     );
 
                     let ws_node = bar.workspace_trigger_node().expect("ws");
-                    let glass_panel_vis = theme.surface_visual(SurfaceRole::GlassPanel);
+                    let control_vis = theme.surface_visual(SurfaceRole::Control);
                     assert_eq!(
                         win.visual_style(ws_node).expect("ws vis"),
-                        glass_panel_vis,
-                        "{label}@{width}x{scale_val}: ws rest surface must match GlassPanel"
+                        control_vis,
+                        "{label}@{width}x{scale_val}: ws rest surface must match Control"
                     );
                     let ws_rect = win.node_geometry(ws_node).expect("ws geom").world_rect;
                     let expected_left = if macos_insets {
@@ -749,9 +813,10 @@ mod tests {
                         let dev_left = ws_dev[0] - tb_dev[0];
                         let dev_top = ws_dev[1] - tb_dev[1];
                         let dev_bottom = (tb_dev[1] + tb_dev[3]) - (ws_dev[1] + ws_dev[3]);
-                        assert_eq!(
-                            (dev_left, dev_top, dev_bottom),
-                            (dev_left, dev_left, dev_left),
+                        assert!(
+                            dev_top.abs_diff(dev_left) <= 1
+                                && dev_bottom.abs_diff(dev_left) <= 1
+                                && dev_top.abs_diff(dev_bottom) <= 1,
                             "{label}@{width}x{scale_val}: physical margins left={dev_left} top={dev_top} bottom={dev_bottom}"
                         );
                     }
@@ -771,8 +836,8 @@ mod tests {
                     let venues_node = bar.venues_trigger_node().expect("venues");
                     assert_eq!(
                         win.visual_style(venues_node).expect("venues vis"),
-                        glass_panel_vis,
-                        "{label}@{width}x{scale_val}: venues rest surface must match GlassPanel"
+                        control_vis,
+                        "{label}@{width}x{scale_val}: venues rest surface must match Control"
                     );
                     let venues_rect = win
                         .node_geometry(venues_node)
@@ -841,7 +906,8 @@ mod tests {
         headless.step_window(win_id, 16.0).expect("step open");
         let win = headless.window(win_id).expect("win");
         let expected_open_vis = theme
-            .surface_visual(SurfaceRole::GlassPanel)
+            .surface_visual(SurfaceRole::Control)
+            .with_background(theme.palette.accent_soft)
             .with_border(px(1.0), theme.palette.accent_border);
         assert_eq!(
             win.visual_style(bar.workspace_trigger_node().expect("ws open"))

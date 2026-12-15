@@ -1,6 +1,6 @@
 use std::sync::OnceLock;
 
-use ui::color::Color;
+use ui::{color::Color, theme::Theme};
 
 pub const SHIP_TYPES: [ShipType; 20] = [
     ShipType::Tanker,
@@ -209,51 +209,39 @@ const LABEL_KEYS: [&str; SHIP_TYPE_COUNT] = [
     "widget.global_shipping_chokepoint.ship_type.unknown",
 ];
 
-fn hsl_to_color(hue_degrees: f32, saturation: f32, lightness: f32) -> Color {
-    let hue = hue_degrees.rem_euclid(360.0) / 60.0;
-    let chroma = (1.0 - (2.0 * lightness - 1.0).abs()) * saturation;
-    let second = chroma * (1.0 - (hue % 2.0 - 1.0).abs());
-    let (red, green, blue) = match hue as u32 {
-        0 => (chroma, second, 0.0),
-        1 => (second, chroma, 0.0),
-        2 => (0.0, chroma, second),
-        3 => (0.0, second, chroma),
-        4 => (second, 0.0, chroma),
-        _ => (chroma, 0.0, second),
-    };
-    let base = lightness - chroma / 2.0;
-    Color::srgb(red + base, green + base, blue + base, 1.0)
+fn build_palette(theme: &Theme) -> [Color; SHIP_TYPE_COUNT] {
+    let p = theme.palette;
+    [
+        p.chart_series[0],
+        p.follow_groups[0].foreground,
+        p.follow_groups[4].foreground,
+        p.follow_groups[1].foreground,
+        p.danger,
+        p.follow_groups[2].foreground,
+        p.severity_scale[2],
+        p.chart_series[3],
+        p.follow_groups[3].foreground,
+        p.sentiment_scale[3],
+        p.chart_series[2],
+        p.follow_groups[5].foreground,
+        p.follow_groups[6].foreground,
+        p.success,
+        p.info,
+        p.follow_groups[7].foreground,
+        p.chart_series[4],
+        p.follow_groups[0]
+            .foreground
+            .lerp(p.follow_groups[1].foreground, 0.5),
+        p.chart_series[5],
+        p.text_primary,
+    ]
 }
-
-fn build_palette(hsl: &[(f32, f32, f32); SHIP_TYPE_COUNT]) -> [Color; SHIP_TYPE_COUNT] {
-    hsl.map(|(hue, saturation, lightness)| hsl_to_color(hue, saturation, lightness))
-}
-
-const DARK_HSL: [(f32, f32, f32); SHIP_TYPE_COUNT] = [
-    (30.0, 0.82, 0.74),
-    (215.0, 0.70, 0.70),
-    (275.0, 0.62, 0.78),
-    (145.0, 0.68, 0.64),
-    (0.0, 0.72, 0.72),
-    (50.0, 0.78, 0.76),
-    (350.0, 0.56, 0.62),
-    (190.0, 0.68, 0.68),
-    (320.0, 0.70, 0.76),
-    (85.0, 0.76, 0.70),
-    (240.0, 0.64, 0.78),
-    (15.0, 0.78, 0.74),
-    (170.0, 0.56, 0.66),
-    (100.0, 0.58, 0.68),
-    (225.0, 0.60, 0.62),
-    (335.0, 0.54, 0.80),
-    (260.0, 0.35, 0.74),
-    (120.0, 0.48, 0.74),
-    (30.0, 0.18, 0.66),
-    (0.0, 0.00, 0.82),
-];
 
 static DARK_PALETTE: OnceLock<[Color; SHIP_TYPE_COUNT]> = OnceLock::new();
 
 pub fn ship_colors() -> &'static [Color; SHIP_TYPE_COUNT] {
-    DARK_PALETTE.get_or_init(|| build_palette(&DARK_HSL))
+    DARK_PALETTE.get_or_init(|| {
+        let theme = Theme::dark();
+        build_palette(&theme)
+    })
 }

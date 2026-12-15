@@ -776,12 +776,15 @@ fn perf_gate_suite() {
         passed: single_y_churn == 0,
     });
 
+    let dom = ui::headless::dump_dom_nodes(harness.window());
     let mut splitters: Vec<_> = harness
         .window()
         .children(panes_stack)
         .into_iter()
         .filter(|&n| {
-            harness.window().z_index(n) == 12
+            dom.iter()
+                .find(|d| d.id == n)
+                .is_some_and(|d| d.z_index == ui::app::LocalLayer::Overlay as i32)
                 && harness
                     .window()
                     .layout_style(n)

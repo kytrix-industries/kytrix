@@ -20,7 +20,7 @@ use ui::{
     runtime::types::Dispatcher,
     style::{LayoutStyle, VisualStyle},
     text::shaper::{TextOverflow, TextWrap},
-    theme::{ControlSize, TextRole, Theme},
+    theme::{ControlSize, IconSize, TextRole, Theme},
     tree::NodeId,
 };
 use widget::services::LanguageState;
@@ -43,7 +43,6 @@ const COL_TIME_WIDTH_PX: f32 = 54.0;
 const COL_COUNTRY_WIDTH_PX: f32 = 58.0;
 
 const DOT_DIAMETER_PX: f32 = 6.0;
-const DOT_RADIUS_PX: f32 = 3.0;
 
 const COL_IMPORTANCE: usize = 0;
 const COL_TIME: usize = 1;
@@ -80,7 +79,7 @@ pub fn importance_color(importance: Importance, theme: &Theme) -> Color {
     match importance {
         Importance::High => theme.palette.danger,
         Importance::Medium => theme.palette.warning,
-        Importance::Low => Color::hex(0x46C98E),
+        Importance::Low => theme.palette.success,
         Importance::Unspecified => theme.palette.text_dim,
     }
 }
@@ -177,7 +176,7 @@ pub fn render_toolbar(
             .layout(
                 LayoutStyle::default()
                     .row()
-                    .height(ctx.theme.density.control_height(ControlSize::Xs))
+                    .height(ControlSize::Xs.height())
                     .padding(LogicalEdges::xy(px(6.0), px(0.0)))
                     .align_center()
                     .gap(px(4.0), px(0.0))
@@ -191,12 +190,12 @@ pub fn render_toolbar(
             Some(label.clone()),
         );
         Icon::new(IconName::Clock)
-            .size(px(11.0))
+            .icon_size(IconSize::Xs)
             .color(ctx.theme.palette.text_muted)
             .mount(ctx, pill);
         let mut style = ctx
             .theme
-            .text_style(TextRole::Micro, ctx.theme.palette.text_secondary);
+            .text_style(TextRole::NumericCompact, ctx.theme.palette.text_secondary);
         style.wrap = TextWrap::NoWrap;
         let text_node =
             ctx.mount_text_styled(pill, label, style, LayoutStyle::default().flex_shrink(0.0));
@@ -360,7 +359,7 @@ pub fn render_filter_bar(ctx: &mut UiContext<'_>, state: FilterBarRender<'_>) {
             wake_select_imp.wake();
         });
     ctx.set_a11y(
-        imp_trigger,
+        imp_trigger.root(),
         accesskit::Role::ComboBox,
         imp_a11y,
         Some(imp_value),
@@ -409,7 +408,7 @@ pub fn render_filter_bar(ctx: &mut UiContext<'_>, state: FilterBarRender<'_>) {
             wake_select_date.wake();
         });
     ctx.set_a11y(
-        date_trigger,
+        date_trigger.root(),
         accesskit::Role::ComboBox,
         date_a11y,
         Some(date_value),
@@ -453,7 +452,7 @@ pub fn render_filter_bar(ctx: &mut UiContext<'_>, state: FilterBarRender<'_>) {
             wake_select_country.wake();
         });
     ctx.set_a11y(
-        country_trigger,
+        country_trigger.root(),
         accesskit::Role::ComboBox,
         country_a11y,
         Some(country_value),
@@ -488,7 +487,7 @@ pub fn render_filter_bar(ctx: &mut UiContext<'_>, state: FilterBarRender<'_>) {
         };
         let mut count_style = ctx
             .theme
-            .text_style(TextRole::Micro, ctx.theme.palette.text_muted);
+            .text_style(TextRole::NumericCompact, ctx.theme.palette.text_muted);
         count_style.wrap = TextWrap::NoWrap;
         ctx.mount_text_styled(
             row,
@@ -533,7 +532,7 @@ pub fn render_grid(ctx: &mut UiContext<'_>, state: GridRender<'_>) {
 
     let empty = table.is_empty();
     let row_count = if empty { 1 } else { table.len() };
-    let row_height = ctx.theme.density.row_height;
+    let row_height = ctx.theme.chrome.row_height;
     let mut model = DataGridModel::uniform(row_count, row_height, viewport_height);
     if empty {
         *scroll_y = 0.0;
@@ -626,7 +625,7 @@ fn render_event_cell(
                         .flex_shrink(0.0),
                     VisualStyle::default()
                         .with_background(color)
-                        .with_radius(px(DOT_RADIUS_PX)),
+                        .with_radius(ctx.theme.radius.pill),
                 );
             }
         }
@@ -651,7 +650,7 @@ fn render_event_cell(
             } else {
                 (event.country.clone(), ctx.theme.palette.text_secondary)
             };
-            let mut style = ctx.theme.text_style(TextRole::Label, color);
+            let mut style = ctx.theme.text_style(TextRole::ControlLabel, color);
             style.wrap = TextWrap::NoWrap;
             ctx.mount_text_styled(cell, text, style, LayoutStyle::default().flex_shrink(0.0));
         }
@@ -682,7 +681,7 @@ fn render_event_cell(
             if let Some(reference) = &event.reference {
                 let mut ref_style = ctx
                     .theme
-                    .text_style(TextRole::Micro, ctx.theme.palette.text_muted);
+                    .text_style(TextRole::Meta, ctx.theme.palette.text_muted);
                 ref_style.wrap = TextWrap::NoWrap;
                 ctx.mount_text_styled(
                     row,

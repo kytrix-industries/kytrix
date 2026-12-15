@@ -40,7 +40,6 @@ pub struct WgpuRenderer {
     batch_rebuilds: u64,
     fence: u64,
     in_flight: VecDeque<SubmissionIndex>,
-    #[cfg(test)]
     max_observed_in_flight: usize,
     backend_label: &'static str,
     queue: Queue,
@@ -77,7 +76,6 @@ impl WgpuRenderer {
             batch_rebuilds: 0,
             fence: 0,
             in_flight: VecDeque::with_capacity(MAX_IN_FLIGHT_FRAMES),
-            #[cfg(test)]
             max_observed_in_flight: 0,
             backend_label,
         }
@@ -120,7 +118,6 @@ impl WgpuRenderer {
         })
     }
 
-    #[cfg(test)]
     pub(crate) fn new_headless_with_capacity(
         active_w: u32,
         active_h: u32,
@@ -166,7 +163,6 @@ impl WgpuRenderer {
         )
     }
 
-    #[cfg(test)]
     pub(crate) fn new_with_surface(
         mode: BackendMode,
         make_surface: impl FnOnce(&Device) -> Box<dyn RenderSurface>,
@@ -177,42 +173,34 @@ impl WgpuRenderer {
         })
     }
 
-    #[cfg(test)]
     pub(crate) fn aux_alloc_generation(&self) -> u64 {
         self.pipelines.aux_alloc_generation()
     }
 
-    #[cfg(test)]
     pub(crate) fn layer_ubo_alloc_generation(&self) -> u64 {
         self.pipelines.layer_ubo_alloc_generation()
     }
 
-    #[cfg(test)]
     pub(crate) fn backdrop_copy_count(&self) -> u64 {
         self.pipelines.backdrop_copy_count()
     }
 
-    #[cfg(test)]
     pub(crate) fn kawase_pass_count(&self) -> u64 {
         self.pipelines.kawase_pass_count()
     }
 
-    #[cfg(test)]
     pub(crate) fn backdrop_capacity(&self) -> Option<(u32, u32)> {
         self.pipelines.backdrop_capacity()
     }
 
-    #[cfg(test)]
     pub(crate) fn max_observed_in_flight(&self) -> usize {
         self.max_observed_in_flight
     }
 
-    #[cfg(test)]
     pub(crate) fn allocator_report(&self) -> Option<AllocatorReport> {
         self.device.generate_allocator_report()
     }
 
-    #[cfg(test)]
     pub(crate) fn readback_full_target(&self) -> Result<RgbaImage, RenderError> {
         let off = self
             .offscreen
@@ -391,7 +379,6 @@ impl WgpuRenderer {
         }
         if let Some(idx) = self.queue.submit(std::iter::once(enc.finish())) {
             self.in_flight.push_back(idx);
-            #[cfg(test)]
             {
                 self.max_observed_in_flight = self.max_observed_in_flight.max(self.in_flight.len());
             }

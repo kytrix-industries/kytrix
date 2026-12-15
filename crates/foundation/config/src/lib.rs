@@ -14,8 +14,7 @@ pub use paths::{cache_dir, config_dir, config_file, default_models_dir, workspac
 pub use schema::{
     AccountMeta, AccountWalletKind, AppConfig, BinanceSpotHttpOrigin, BinanceSpotWsOrigin,
     DataTimeZone, DownloadSite, LongbridgeRegion, MarketColorScheme, NamedProxyConfig,
-    NetworkSettings, OkxRegion, ProxyProtocol, ProxyRoute, TranslationSettings, UiDensity,
-    VenueSettings,
+    NetworkSettings, OkxRegion, ProxyProtocol, ProxyRoute, TranslationSettings, VenueSettings,
 };
 pub use secret::{
     DEFAULT_KEYRING_SERVICE, InMemorySecretStore, KeyringBackend, KeyringSecretStore,

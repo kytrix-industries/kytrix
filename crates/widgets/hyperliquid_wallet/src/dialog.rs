@@ -10,10 +10,10 @@ use ui::{
         button::{Button, ButtonTone, IconButton},
         feedback::{AlertBanner, AlertTone},
         input::TextInput,
-        overlay::Dialog,
+        overlay::{ModalHandle, ModalPreset, ModalShell},
         virtual_list::{ScrollCallback, VirtualList, VirtualListModel},
     },
-    interaction::PopupId,
+    interaction::{EventPhase, Propagation},
     kit::{
         context::UiContext,
         icon::IconName,
@@ -44,9 +44,7 @@ pub enum DialogAction {
 pub type DialogActionQueue = Rc<RefCell<Vec<DialogAction>>>;
 
 struct MountedDialog {
-    scrim_node: NodeId,
-    body_slot: NodeId,
-    popup_id: PopupId,
+    handle: ModalHandle,
     input_text_node: Option<NodeId>,
     ignore_dismiss: Rc<Cell<bool>>,
     dismissed: Rc<Cell<bool>>,
@@ -129,7 +127,7 @@ impl ManageWalletsDialog {
         self.mounted.as_ref().is_some_and(|mounted| {
             mounted.dismissed.get()
                 || !ui.window.has_open_popups()
-                || !ui.window.is_alive(mounted.scrim_node)
+                || !ui.window.is_alive(mounted.handle.scrim())
         })
     }
 
@@ -138,10 +136,7 @@ impl ManageWalletsDialog {
             return;
         };
         mounted.ignore_dismiss.set(true);
-        ui.window.discard_popup(mounted.popup_id);
-        if ui.window.is_alive(mounted.scrim_node) {
-            remove_subtree_and_cache(ui, mounted.scrim_node);
-        }
+        ui.window.close_overlay_immediately(mounted.handle.id());
         ui.window.mark_scene_dirty();
     }
 
@@ -165,8 +160,6 @@ impl ManageWalletsDialog {
             let win_w = ui.window.viewport().width.value().max(340.0);
             let dialog_w = (win_w - 40.0).clamp(320.0, 560.0);
 
-            let cancel_q = Rc::clone(actions);
-            let cancel_wake = dispatcher.clone();
             let ignore_dismiss = Rc::new(Cell::new(false));
             let dismiss_flag = Rc::clone(&ignore_dismiss);
             let dismissed = Rc::new(Cell::new(false));
@@ -174,35 +167,41 @@ impl ManageWalletsDialog {
             let dismiss_q = Rc::clone(actions);
             let dismiss_wake = dispatcher.clone();
 
-            let root = ui.root();
-            let (scrim_node, body_slot, popup_id) =
-                Dialog::new(lang.text("widget.hyperliquid_wallet.manage_addresses"))
-                    .width(px(dialog_w))
-                    .cancel_label(lang.text("common.close"))
-                    .show_confirm(false)
-                    .dismissible(true)
-                    .mount_with(
-                        ui,
-                        root,
-                        || {},
-                        move || {
-                            cancel_q.borrow_mut().push(DialogAction::Close);
-                            cancel_wake.wake();
-                        },
-                        Some(Box::new(move |_, _| {
-                            dismissed_flag.set(true);
-                            if !dismiss_flag.get() {
-                                dismiss_q.borrow_mut().push(DialogAction::Close);
-                                dismiss_wake.wake();
-                            }
-                        })),
-                    );
-            clear_layout_cache_recursive(ui, scrim_node);
+            let handle = ModalShell::new(lang.text("widget.hyperliquid_wallet.manage_addresses"))
+                .preset(ModalPreset::Form)
+                .width(px(dialog_w))
+                .show_footer(true)
+                .dismissible(true)
+                .mount(
+                    ui,
+                    Some(Box::new(move |_, _| {
+                        dismissed_flag.set(true);
+                        if !dismiss_flag.get() {
+                            dismiss_q.borrow_mut().push(DialogAction::Close);
+                            dismiss_wake.wake();
+                        }
+                    })),
+                );
+            if let Some(footer) = handle.footer() {
+                let pid = handle.id();
+                let close_flag = Rc::new(Cell::new(false));
+                let cf = Rc::clone(&close_flag);
+                let close_btn = Button::new(lang.text("common.close"))
+                    .tone(ButtonTone::Default)
+                    .size(ControlSize::Sm)
+                    .mount_with(ui, footer, move || cf.set(true));
+                ui.window
+                    .on_event(close_btn.root(), EventPhase::Target, move |_, win| {
+                        if close_flag.replace(false) {
+                            win.dismiss_overlay(pid);
+                        }
+                        Propagation::Continue
+                    });
+            }
+            clear_layout_cache_recursive(ui, handle.scrim());
 
             self.mounted = Some(MountedDialog {
-                scrim_node,
-                body_slot,
-                popup_id,
+                handle,
                 input_text_node: None,
                 ignore_dismiss,
                 dismissed,
@@ -220,7 +219,7 @@ impl ManageWalletsDialog {
                     .input_text_node
                     .is_some_and(|node| ui.window.focused_node() == Some(node));
             }
-            let body_slot = mounted.body_slot;
+            let body_slot = mounted.handle.body();
             let input_node = self.render_body(
                 ui,
                 DialogBodyRender {
@@ -320,7 +319,7 @@ impl ManageWalletsDialog {
         let change_wake = dispatcher.clone();
         let submit_q = Rc::clone(actions);
         let submit_wake = dispatcher.clone();
-        let (_, input_text_node) = TextInput::new(self.input_text.clone())
+        let input_handle = TextInput::new(self.input_text.clone())
             .placeholder(placeholder.clone())
             .size(ControlSize::Sm)
             .invalid(self.validation_error.is_some())
@@ -338,6 +337,7 @@ impl ManageWalletsDialog {
                     submit_wake.wake();
                 },
             );
+        let input_text_node = input_handle.text_node();
 
         let add_q = Rc::clone(actions);
         let add_wake = dispatcher.clone();

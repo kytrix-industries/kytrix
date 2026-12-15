@@ -7,11 +7,7 @@ use market_model::{
 };
 use smol_str::{SmolStr, format_smolstr};
 use time::UtcOffset;
-use ui::{
-    kit::icon::IconName,
-    math::{LogicalPoint, LogicalSize, px},
-    tree::NodeId,
-};
+use ui::{kit::icon::IconName, math::LogicalPoint, tree::NodeId};
 use widget::prelude::*;
 
 use crate::{
@@ -25,14 +21,10 @@ use crate::{
         MarketTableKind, PriceDirection, format_hover_ticker_details, format_updated_time,
         format_value_with_unit, unloaded_route_notice,
     },
-    hover_card::{
-        HOVER_CARD_HEIGHT_PX, HOVER_CARD_WIDTH_PX, HoverCardLabels, HoverCardPayload,
-        WatchListHoverCard, compute_card_origin,
-    },
     stream::{StreamHealth, WatchListStreamEvent, WatchListStreamService},
     view::{
-        HoverRowTarget, RowSyncOptions, ViewAction, WatchColumn, WatchListView, WidthTier,
-        effective_row_height,
+        HoverCardLabels, HoverCardPayload, HoverRowTarget, RowSyncOptions, ViewAction, WatchColumn,
+        WatchListHoverCard, WatchListView, WidthTier, effective_row_height,
     },
 };
 
@@ -93,7 +85,7 @@ impl WatchListWidget {
         self.view.table_slot()
     }
 
-    pub const fn hover_card_node(&self) -> NodeId {
+    pub const fn hover_card_node(&self) -> Option<NodeId> {
         self.hover_card.root()
     }
 
@@ -101,27 +93,27 @@ impl WatchListWidget {
         self.hover_card.is_visible()
     }
 
-    pub const fn hover_card_label_nodes(&self) -> &[NodeId; 12] {
+    pub const fn hover_card_label_nodes(&self) -> Option<&[NodeId; 12]> {
         self.hover_card.label_nodes()
     }
 
-    pub const fn hover_card_value_nodes(&self) -> &[NodeId; 11] {
+    pub const fn hover_card_value_nodes(&self) -> Option<&[NodeId; 11]> {
         self.hover_card.value_nodes()
     }
 
-    pub const fn hover_card_range_track_node(&self) -> NodeId {
+    pub const fn hover_card_range_track_node(&self) -> Option<NodeId> {
         self.hover_card.range_track_node()
     }
 
-    pub const fn hover_card_range_fill_clip_node(&self) -> NodeId {
+    pub const fn hover_card_range_fill_clip_node(&self) -> Option<NodeId> {
         self.hover_card.range_fill_clip_node()
     }
 
-    pub const fn hover_card_range_fill_node(&self) -> NodeId {
+    pub const fn hover_card_range_fill_node(&self) -> Option<NodeId> {
         self.hover_card.range_fill_node()
     }
 
-    pub const fn hover_card_range_dot_node(&self) -> NodeId {
+    pub const fn hover_card_range_dot_node(&self) -> Option<NodeId> {
         self.hover_card.range_dot_node()
     }
 
@@ -496,7 +488,7 @@ impl WatchListWidget {
             self.hover_card.hide(ctx.ui.window, &theme);
             return;
         };
-        let Some(row_rect) = self
+        let Some(_row_rect) = self
             .view
             .row_screen_rect(ctx.ui.window, &theme, target.visible_slot)
         else {
@@ -504,15 +496,12 @@ impl WatchListWidget {
             return;
         };
 
-        let pane_rect = ctx.ui.window.node_screen_rect(self.body_slot);
-        let origin = compute_card_origin(
-            pane_rect,
-            row_rect,
-            ctx.ui.window.viewport(),
-            LogicalSize::new(px(HOVER_CARD_WIDTH_PX), px(HOVER_CARD_HEIGHT_PX)),
-        );
+        let anchor = self
+            .view
+            .row_node(target.visible_slot)
+            .unwrap_or(self.body_slot);
         let payload = build_hover_payload(entry, &ctx.host.language, self.last_time_zone);
-        self.hover_card.show(ctx.ui.window, &theme, payload, origin);
+        self.hover_card.show(&mut ctx.ui, anchor, payload);
     }
 
     fn sync_header_tabs(&mut self, ctx: &mut WidgetContext<'_>, force: bool) {
@@ -1097,6 +1086,14 @@ impl Widget for WatchListWidget {
         }
 
         let mut actions = std::mem::take(&mut self.actions_scratch);
+        if self.view.sync_popup_dismissed(ctx.ui.window) {
+            self.context_menu_row = None;
+            self.renaming_list_idx = None;
+            need_hover_sync = true;
+            if !self.is_hover_frozen() && self.engine.flush_pending_sort(now_s, false, true) {
+                need_live_sync = true;
+            }
+        }
         loop {
             let strip_events = self.tab_strip.drain_events();
             let has_strip = !strip_events.is_empty();
@@ -1170,10 +1167,15 @@ impl Widget for WatchListWidget {
                             self.context_menu_row = None;
                             self.renaming_list_idx = None;
                             let can_delete = self.engine.lists().len() > 1;
+                            let anchor = self
+                                .tab_strip
+                                .tab_node_at(idx)
+                                .unwrap_or_else(|| self.view.body_root());
                             self.view.open_tab_context_menu(
                                 &mut ctx.ui,
                                 &ctx.host.language,
                                 idx,
+                                anchor,
                                 can_delete,
                                 pointer_pos,
                             );
@@ -1217,10 +1219,15 @@ impl Widget for WatchListWidget {
                         if let Some(list) = self.engine.lists().get(idx) {
                             let cur = list.display_name(&ctx.host.language);
                             self.renaming_list_idx = Some(idx);
+                            let fallback_anchor = self
+                                .tab_strip
+                                .tab_node_at(idx)
+                                .unwrap_or_else(|| self.view.body_root());
                             self.view.switch_context_menu_to_rename(
                                 &mut ctx.ui,
                                 &ctx.host.language,
                                 &cur,
+                                fallback_anchor,
                             );
                         }
                     }
@@ -1441,10 +1448,11 @@ impl Widget for WatchListWidget {
                         need_footer_sync = true;
                         need_hover_sync = true;
                     }
-                    ViewAction::PopupDismissed => {
-                        self.context_menu_row = None;
-                        self.renaming_list_idx = None;
-                        self.view.handle_popup_dismissed(ctx.ui.window);
+                    ViewAction::PopupDismissed(id) => {
+                        if self.view.handle_popup_dismissed(id) {
+                            self.context_menu_row = None;
+                            self.renaming_list_idx = None;
+                        }
                         need_hover_sync = true;
                         if !self.is_hover_frozen()
                             && self.engine.flush_pending_sort(now_s, false, true)

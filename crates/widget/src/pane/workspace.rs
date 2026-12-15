@@ -6,10 +6,7 @@ use ui::{
     app::Window,
     event::{KeyCode, PointerButton},
     interaction::{EventPhase, PopupId, Propagation, RoutedEvent},
-    kit::{
-        context::UiContext,
-        interactive::{OverlayDirection, OverlayTransition},
-    },
+    kit::context::UiContext,
     math::{LogicalPoint, LogicalRect, LogicalSize, px},
     reactive::{ReactiveRuntime, ScopeId},
     style::{
@@ -992,6 +989,7 @@ impl WorkspaceStage {
         reactive: &mut ReactiveRuntime,
         host: &WidgetHost,
     ) -> bool {
+        self.sync_dismissed_popover(window, reactive, host);
         if self
             .active_popover
             .as_ref()
@@ -1042,6 +1040,7 @@ impl WorkspaceStage {
         reactive: &mut ReactiveRuntime,
         host: &WidgetHost,
     ) -> bool {
+        self.sync_dismissed_popover(window, reactive, host);
         if self
             .active_popover
             .as_ref()
@@ -1088,14 +1087,7 @@ impl WorkspaceStage {
         host: &WidgetHost,
     ) {
         if let Some(pop) = self.active_popover.take() {
-            window.discard_popup(pop.popup_id);
-            let theme = host.current_theme(reactive);
-            OverlayTransition::animate_exit_and_remove(
-                window,
-                pop.root,
-                &theme,
-                OverlayDirection::FromTop,
-            );
+            let _ = window.dismiss_overlay(pop.popup_id);
             self.reset_popover_trigger(&pop.pane_id, pop.kind, window, reactive, host);
         }
     }
@@ -1107,8 +1099,21 @@ impl WorkspaceStage {
         host: &WidgetHost,
     ) {
         if let Some(pop) = self.active_popover.take() {
-            window.discard_popup(pop.popup_id);
-            window.remove_node(pop.root);
+            let _ = window.close_overlay_immediately(pop.popup_id);
+            self.reset_popover_trigger(&pop.pane_id, pop.kind, window, reactive, host);
+        }
+    }
+
+    fn sync_dismissed_popover(
+        &mut self,
+        window: &mut Window,
+        reactive: &ReactiveRuntime,
+        host: &WidgetHost,
+    ) {
+        if let Some(pop) = &self.active_popover
+            && (!window.has_open_popups() || !window.is_alive(pop.root))
+            && let Some(pop) = self.active_popover.take()
+        {
             self.reset_popover_trigger(&pop.pane_id, pop.kind, window, reactive, host);
         }
     }
@@ -2199,7 +2204,7 @@ impl WorkspaceStage {
                 .start_pane_gpu_flight(window, target_dx, target_dy);
             self.drag_state.flight_anim = Some(PaneFlightAnim::GpuTranslate);
         } else {
-            let panel_radius = host.current_theme(reactive).radius.panel.value();
+            let panel_radius = host.current_theme(reactive).radius.md;
             self.floating_drag.update_translate(window, 0.0, 0.0);
             self.floating_drag
                 .set_pane_local_rect(window, cur_local, panel_radius);
@@ -2263,7 +2268,7 @@ impl WorkspaceStage {
         if let Some(ref mut flight) = self.drag_state.flight_anim
             && let Some((rect, _)) = flight.sample_morph(now_s, reduce)
         {
-            let panel_radius = host.current_theme(reactive).radius.panel.value();
+            let panel_radius = host.current_theme(reactive).radius.md;
             self.floating_drag
                 .set_pane_local_rect(window, rect, panel_radius);
         }
@@ -2565,6 +2570,7 @@ impl WorkspaceStage {
                 &host.language,
             );
         }
+        self.sync_dismissed_popover(window, reactive, host);
 
         let detach_requests: Vec<(PaneId, DetachDragRequest)> =
             std::mem::take(&mut *self.detach_requests.borrow_mut());
@@ -3281,7 +3287,7 @@ impl WorkspaceStage {
         let sash = ctx.mount_box(
             container,
             sash_layout,
-            VisualStyle::default().with_radius(ctx.theme.radius.panel),
+            VisualStyle::default().with_radius(ctx.theme.radius.xs),
         );
         ctx.set_cursor(sash, cursor);
         ctx.window.set_state_style(

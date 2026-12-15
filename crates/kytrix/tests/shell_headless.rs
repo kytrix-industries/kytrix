@@ -10,7 +10,7 @@ use std::{
 
 use config::{
     AppConfig, ConfigHub, DataTimeZone, InMemorySecretStore, MarketColorScheme, NamedProxyConfig,
-    ProxyProtocol, ProxyRoute, SecretKey, SecretStore, UiDensity,
+    ProxyProtocol, ProxyRoute, SecretKey, SecretStore,
 };
 use data_core::{
     BoxFuture, DownloadFailure, DownloadId, DownloadManager, DownloadRequest, DownloadStatus,
@@ -22,7 +22,7 @@ use i18n::{Locale, Translate};
 use jiff::{Timestamp, tz::TimeZone};
 use kytrix::{
     app::{
-        ShellApp, ShellHostCommand, WORKSPACE_DRAG_Z_INDEX, WORKSPACE_INSET_X_PX,
+        ShellApp, ShellHostCommand, WORKSPACE_INSET_X_PX,
         ai_runtime::SwappableLocalTranslator,
         services::{ShellServices, build_proxy_table, format_instrument_label},
     },
@@ -63,12 +63,13 @@ use tokio::sync::watch;
 use tokio_util::sync::CancellationToken;
 use transport::{ProxyRule, RouteKey};
 use ui::{
+    app::LocalLayer,
     event::{InputKind, KeyCode, KeyState, Modifiers, PointerButton},
-    headless::{HeadlessApp, HeadlessBackend},
+    headless::{HeadlessApp, HeadlessBackend, dump_dom_nodes},
     math::{LogicalPoint, LogicalSize, ScaleFactor, px},
     runtime::types::Dispatcher,
     style::{Clip, Cursor},
-    theme::{Density as KitDensity, MarketColorScheme as KitMarketColorScheme},
+    theme::MarketColorScheme as KitMarketColorScheme,
     tree::{NodeId, WindowId},
 };
 use url::Url;
@@ -736,8 +737,8 @@ fn workspace_popover_anchor_crud_escape_and_mutual_exclusion() {
             "workspace popover must align with top workspace pill: card={card_rect:?}, trigger={trigger_rect:?}"
         );
         assert!(
-            card_rect.origin.y.0 >= TITLEBAR_HEIGHT + 3.0,
-            "workspace popover must sit below titlebar: {card_rect:?}"
+            card_rect.origin.y.0 >= trigger_rect.origin.y.0 + trigger_rect.size.height.0 + 3.0,
+            "workspace popover must sit below trigger: {card_rect:?}, trigger={trigger_rect:?}"
         );
         assert!(
             (card_rect.size.width.0 - WORKSPACE_POPOVER_WIDTH).abs() < 1.0,
@@ -962,7 +963,7 @@ fn settings_antigravity_search_live_theme_proxy_venues_and_account() {
     assert!(proxy_hits.contains(&SettingsPageId::ProxyServers));
     assert!(proxy_hits.contains(&SettingsPageId::ProxyRoutes));
 
-    assert!(filter_nav_items("密度", &tr_zh).contains(&SettingsPageId::Appearance));
+    assert!(filter_nav_items("动效", &tr_zh).contains(&SettingsPageId::Appearance));
     assert!(filter_nav_items("时区", &tr_zh).contains(&SettingsPageId::TimeZone));
     assert!(filter_nav_items("长桥", &tr_zh).contains(&SettingsPageId::MarketSources));
     assert!(filter_nav_items("xyz_no_match", &tr_en).is_empty());
@@ -978,7 +979,6 @@ fn settings_antigravity_search_live_theme_proxy_venues_and_account() {
         .config
         .update(|cfg: &mut AppConfig| {
             cfg.market_color_scheme = MarketColorScheme::Asia;
-            cfg.density = UiDensity::Compact;
             cfg.reduce_motion = true;
             cfg.locale = Locale::ZhCn;
             cfg.data_time_zone = DataTimeZone::new(8).expect("utc+8");
@@ -990,7 +990,6 @@ fn settings_antigravity_search_live_theme_proxy_venues_and_account() {
 
     let theme = h.shell.host().current_theme(h.headless.reactive());
     assert_eq!(theme.config.market_scheme, KitMarketColorScheme::Asia);
-    assert_eq!(theme.config.density, KitDensity::Compact);
     assert!(theme.config.reduce_motion);
     assert_eq!(h.shell.host().language.translate().locale(), Locale::ZhCn);
     assert_eq!(
@@ -1678,21 +1677,21 @@ fn settings_modal_retained_shell_and_about_spinner() {
 #[test]
 fn circadian_backdrop_schedule_transparent_chrome_and_floating_workspace() {
     let tz = TimeZone::UTC;
-    let base = ui::color::Color::hex(0x18181C);
+    let theme = ui::theme::Theme::from_config(ui::theme::ThemeConfig::default());
     let ts_at = |iso: &str| iso.parse::<Timestamp>().expect("timestamp");
 
-    let night = evaluate_circadian_backdrop(ts_at("2026-06-15T03:00:00Z"), &tz, base);
-    let pre_day = evaluate_circadian_backdrop(ts_at("2026-06-15T08:45:00Z"), &tz, base);
-    let mid_day = evaluate_circadian_backdrop(ts_at("2026-06-15T09:00:00Z"), &tz, base);
-    let post_day = evaluate_circadian_backdrop(ts_at("2026-06-15T09:15:00Z"), &tz, base);
-    let day_a = evaluate_circadian_backdrop(ts_at("2026-06-15T13:00:00Z"), &tz, base);
-    let day_b = evaluate_circadian_backdrop(ts_at("2026-06-15T15:00:00Z"), &tz, base);
-    let pre_eve = evaluate_circadian_backdrop(ts_at("2026-06-15T17:45:00Z"), &tz, base);
-    let mid_eve = evaluate_circadian_backdrop(ts_at("2026-06-15T18:00:00Z"), &tz, base);
-    let eve = evaluate_circadian_backdrop(ts_at("2026-06-15T21:00:00Z"), &tz, base);
-    let pre_mid = evaluate_circadian_backdrop(ts_at("2026-06-15T23:45:00Z"), &tz, base);
-    let at_mid = evaluate_circadian_backdrop(ts_at("2026-06-16T00:00:00Z"), &tz, base);
-    let post_mid = evaluate_circadian_backdrop(ts_at("2026-06-16T00:15:00Z"), &tz, base);
+    let night = evaluate_circadian_backdrop(ts_at("2026-06-15T03:00:00Z"), &tz, &theme);
+    let pre_day = evaluate_circadian_backdrop(ts_at("2026-06-15T08:45:00Z"), &tz, &theme);
+    let mid_day = evaluate_circadian_backdrop(ts_at("2026-06-15T09:00:00Z"), &tz, &theme);
+    let post_day = evaluate_circadian_backdrop(ts_at("2026-06-15T09:15:00Z"), &tz, &theme);
+    let day_a = evaluate_circadian_backdrop(ts_at("2026-06-15T13:00:00Z"), &tz, &theme);
+    let day_b = evaluate_circadian_backdrop(ts_at("2026-06-15T15:00:00Z"), &tz, &theme);
+    let pre_eve = evaluate_circadian_backdrop(ts_at("2026-06-15T17:45:00Z"), &tz, &theme);
+    let mid_eve = evaluate_circadian_backdrop(ts_at("2026-06-15T18:00:00Z"), &tz, &theme);
+    let eve = evaluate_circadian_backdrop(ts_at("2026-06-15T21:00:00Z"), &tz, &theme);
+    let pre_mid = evaluate_circadian_backdrop(ts_at("2026-06-15T23:45:00Z"), &tz, &theme);
+    let at_mid = evaluate_circadian_backdrop(ts_at("2026-06-16T00:00:00Z"), &tz, &theme);
+    let post_mid = evaluate_circadian_backdrop(ts_at("2026-06-16T00:15:00Z"), &tz, &theme);
 
     assert_eq!(day_a, day_b);
     assert_eq!(day_a, post_day);
@@ -1788,20 +1787,18 @@ fn circadian_backdrop_schedule_transparent_chrome_and_floating_workspace() {
     headless.step_window(win_id, 16.0).expect("day frame");
 
     {
+        let shell_theme = shell.host().current_theme(headless.reactive());
+        let expected_shell_bar = shell_theme.surface_visual(ui::theme::SurfaceRole::ShellBar);
         let win = headless.window(win_id).expect("win");
         let tb_root = shell.titlebar().root_node();
         let sb_root = shell.statusbar().root_node();
-        assert!(
-            win.visual_style(tb_root)
-                .expect("tb vis")
-                .background
-                .is_transparent()
+        assert_eq!(
+            win.visual_style(tb_root).expect("tb vis"),
+            expected_shell_bar
         );
-        assert!(
-            win.visual_style(sb_root)
-                .expect("sb vis")
-                .background
-                .is_transparent()
+        assert_eq!(
+            win.visual_style(sb_root).expect("sb vis"),
+            expected_shell_bar
         );
         assert_eq!(win.children(tb_root).len(), 1);
         assert_eq!(win.children(sb_root).len(), 1);
@@ -1821,10 +1818,10 @@ fn circadian_backdrop_schedule_transparent_chrome_and_floating_workspace() {
         let pane_vis = win.visual_style(pane_node).expect("pane vis");
         assert!(pane_vis.shadow.is_none());
         assert!(pane_vis.gradient.is_none());
-        assert_eq!(pane_vis.border.width, px(0.0));
+        assert_eq!(pane_vis.border.width, px(1.0));
         assert_eq!(WORKSPACE_INSET_X_PX, 4.0);
         assert_eq!(STATUSBAR_INSET_X_PX, 4.0);
-        assert_eq!(TITLEBAR_INSET_X_PX, 4.0);
+        assert_eq!(TITLEBAR_INSET_X_PX, 6.0);
         let stage_rect = win
             .node_geometry(stage_node)
             .expect("stage geom")
@@ -1839,8 +1836,11 @@ fn circadian_backdrop_schedule_transparent_chrome_and_floating_workspace() {
             .node_geometry(tb_ws_node)
             .expect("tb ws geom")
             .world_rect;
-        assert_eq!(win.visual_style(tb_ws_node).expect("tb ws vis"), pane_vis);
-        assert!((tb_ws_rect.origin.x.0 - stage_rect.origin.x.0).abs() < 1.0);
+        assert_eq!(
+            win.visual_style(tb_ws_node).expect("tb ws vis"),
+            shell_theme.surface_visual(ui::theme::SurfaceRole::Control)
+        );
+        assert!((tb_ws_rect.origin.x.0 - TITLEBAR_INSET_X_PX).abs() < 1.0);
         assert!((tb_ws_rect.size.height.0 - TITLEBAR_TRIGGER_HEIGHT).abs() < 1.0);
         assert!((tb_ws_rect.origin.y.0 - tb_ws_rect.origin.x.0).abs() < 1.0);
         let ws_to_stage_gap =
@@ -1856,7 +1856,7 @@ fn circadian_backdrop_schedule_transparent_chrome_and_floating_workspace() {
             .world_rect;
         assert_eq!(
             win.visual_style(tb_venues_node).expect("tb venues vis"),
-            pane_vis
+            shell_theme.surface_visual(ui::theme::SurfaceRole::Control)
         );
         assert!((tb_venues_rect.size.height.0 - tb_ws_rect.size.height.0).abs() < 1.0);
         assert!((tb_venues_rect.origin.y.0 - tb_ws_rect.origin.y.0).abs() < 1.0);
@@ -2028,11 +2028,6 @@ fn titlebar_and_popovers_survive_clock_ticks_ws_updates_and_cross_second_clicks(
     h.shell.statusbar_mut().toggle_sessions_popover();
     h.step_ms(16.0);
     assert!(h.shell.statusbar().sessions_popover_open());
-    let sb_scrim0 = h
-        .shell
-        .statusbar()
-        .active_scrim_node()
-        .expect("sessions scrim");
     let sb_card0 = h
         .shell
         .statusbar()
@@ -2059,7 +2054,6 @@ fn titlebar_and_popovers_survive_clock_ticks_ws_updates_and_cross_second_clicks(
     h.step_ms(16.0);
     h.set_clock("2026-07-15T14:30:05Z".parse().expect("ts"));
     h.step_ms(16.0);
-    assert_eq!(h.shell.statusbar().active_scrim_node(), Some(sb_scrim0));
     assert_eq!(h.shell.statusbar().active_card_node(), Some(sb_card0));
     assert_eq!(h.shell.statusbar().sessions_utc_node(), Some(utc_node0));
     assert_eq!(
@@ -2103,11 +2097,6 @@ fn titlebar_and_popovers_survive_clock_ticks_ws_updates_and_cross_second_clicks(
     h.step_ms(16.0);
     assert!(h.shell.venues_popover().is_open());
 
-    let v_scrim0 = h
-        .shell
-        .venues_popover()
-        .active_scrim_node()
-        .expect("venues scrim");
     let v_card0 = h
         .shell
         .venues_popover()
@@ -2118,7 +2107,6 @@ fn titlebar_and_popovers_survive_clock_ticks_ws_updates_and_cross_second_clicks(
         h.set_clock(ts);
         send_ws(&h, 50 + sec);
         h.step_ms(16.0);
-        assert_eq!(h.shell.venues_popover().active_scrim_node(), Some(v_scrim0));
         assert_eq!(h.shell.venues_popover().active_card_node(), Some(v_card0));
     }
     h.key_down(KeyCode::Escape, Modifiers::default());
@@ -2470,10 +2458,8 @@ fn overlays_first_open_multiframe_hitboxes_align_without_prior_click() {
             .settings_modal()
             .active_modal_node()
             .expect("settings modal");
-        let close_label = h.shell.host().language.translate().text("common.close");
         let win = h.headless.window(h.win_id).expect("win");
-        let btn =
-            find_node_by_a11y_label(win, modal, close_label.as_str()).expect("settings close btn");
+        let btn = find_node_by_a11y_label(win, modal, "Close modal").expect("settings close btn");
         let rect = win.node_rect(btn).expect("close rect");
         (btn, rect)
     };
@@ -2628,7 +2614,7 @@ fn overlays_first_open_multiframe_hitboxes_align_without_prior_click() {
         let rect = win.node_rect(card).expect("ws card rect");
         (card, rect)
     };
-    let ws_top_left = LogicalPoint::new(px(ws_rect.origin.x.0 + 2.0), px(ws_rect.origin.y.0 + 2.0));
+    let ws_top_left = LogicalPoint::new(px(ws_rect.origin.x.0 + 4.0), px(ws_rect.origin.y.0 + 4.0));
     let ws_hit = h
         .headless
         .window(h.win_id)
@@ -2694,10 +2680,13 @@ fn shell_pane_drag_overhangs_titlebar_statusbar_and_handles_global_escape_and_bl
         (handle_rect.center(), slot_rect.center())
     };
     let ws_slot = h.shell.workspace_slot_node();
-    assert_eq!(
-        h.headless.window(h.win_id).expect("win").z_index(ws_slot),
-        0
-    );
+    let ws_z = |h: &TestHarness| -> i32 {
+        dump_dom_nodes(h.headless.window(h.win_id).expect("win"))
+            .into_iter()
+            .find(|n| n.id == ws_slot)
+            .map_or(0, |n| n.z_index)
+    };
+    assert_eq!(ws_z(&h), LocalLayer::Base as i32);
 
     h.move_pointer(middle_header);
     assert_ne!(h.shell.current_cursor(), Cursor::Grab);
@@ -2734,10 +2723,7 @@ fn shell_pane_drag_overhangs_titlebar_statusbar_and_handles_global_escape_and_bl
     h.move_pointer(over_titlebar);
     let anim_after_lift = h.step_ms(16.0);
     assert!(anim_after_lift);
-    assert_eq!(
-        h.headless.window(h.win_id).expect("win").z_index(ws_slot),
-        WORKSPACE_DRAG_Z_INDEX
-    );
+    assert_eq!(ws_z(&h), LocalLayer::Overlay as i32);
     assert_eq!(h.shell.current_cursor(), Cursor::Grabbing);
 
     for _ in 0..20 {
@@ -2781,20 +2767,14 @@ fn shell_pane_drag_overhangs_titlebar_statusbar_and_handles_global_escape_and_bl
         }
     }
     assert!(settled);
-    assert_eq!(
-        h.headless.window(h.win_id).expect("win").z_index(ws_slot),
-        0
-    );
+    assert_eq!(ws_z(&h), LocalLayer::Base as i32);
     assert!(!h.shell.manager().is_drag_visual_active());
 
     h.pointer_down(grab);
     h.step_ms(16.0);
     h.move_pointer(LogicalPoint::new(px(grab.x.0 + 160.0), px(845.0)));
     h.step_ms(16.0);
-    assert_eq!(
-        h.headless.window(h.win_id).expect("win").z_index(ws_slot),
-        WORKSPACE_DRAG_Z_INDEX
-    );
+    assert_eq!(ws_z(&h), LocalLayer::Overlay as i32);
     {
         let (win, reactive) = h.headless.window_and_reactive_mut(h.win_id).expect("win");
         let _ = h.shell.handle_input(
@@ -2808,10 +2788,7 @@ fn shell_pane_drag_overhangs_titlebar_statusbar_and_handles_global_escape_and_bl
             break;
         }
     }
-    assert_eq!(
-        h.headless.window(h.win_id).expect("win").z_index(ws_slot),
-        0
-    );
+    assert_eq!(ws_z(&h), LocalLayer::Base as i32);
     assert!(!h.shell.manager().is_drag_visual_active());
 }
 
@@ -3565,4 +3542,126 @@ fn format_instrument_label_and_tab_header_end_to_end_all_venues() {
         assert!(saw_lb);
         assert_no_visible_text_overlap(win);
     }
+}
+
+#[test]
+fn updater_dialog_blocks_escape_during_downloading_and_ready_to_install() {
+    let fixed: Timestamp = "2026-07-15T14:30:00Z".parse().expect("ts");
+    let mut platforms = BTreeMap::new();
+    platforms.insert(
+        SmolStr::new_static(current_platform_key()),
+        ReleasePlatformAsset {
+            url: Url::parse("https://releases.kytrix.xyz/kytrix-0.1.0-setup.exe").expect("url"),
+            format: ReleaseFormat::Nsis,
+        },
+    );
+    let mut notes = BTreeMap::new();
+    notes.insert(
+        SmolStr::new_static("en"),
+        "Release notes for escape guard verification.".to_owned(),
+    );
+    let manifest = ReleaseManifest {
+        version: Version::new(0, 1, 0),
+        notes,
+        pub_date: Some(SmolStr::new_static("2026-07-15")),
+        platforms,
+    };
+
+    let mut h = TestHarness::build(false, Some(manifest.clone()), fixed);
+
+    h.shell.services().updater.check_now();
+    h.wait_until(Duration::from_secs(3), |h| {
+        matches!(
+            h.shell.services().updater.phase(),
+            UpdaterPhase::Available(_)
+        )
+    });
+
+    h.shell.updater_dialog_mut().open();
+    h.step_ms(16.0);
+    assert!(h.shell.updater_dialog().is_open());
+    assert_eq!(
+        h.headless
+            .window(h.win_id)
+            .expect("win")
+            .open_overlay_count(),
+        1
+    );
+
+    assert!(h.key_down(KeyCode::Escape, Modifiers::default()));
+    h.step_ms(16.0);
+    assert!(!h.shell.updater_dialog().is_open());
+    h.step_ms(180.0);
+
+    h.shell.updater_dialog_mut().open();
+    h.step_ms(16.0);
+    assert!(h.shell.updater_dialog().is_open());
+
+    h.shell.services().updater.start_download(manifest);
+    h.wait_until(Duration::from_secs(3), |h| !h.downloads.tasks().is_empty());
+    let task_id = h.downloads.tasks()[0].id;
+    h.downloads.set_progress(task_id, 500_000, 1_000_000, 18.4);
+    h.wait_until(Duration::from_secs(3), |h| {
+        matches!(
+            h.shell.services().updater.phase(),
+            UpdaterPhase::Downloading {
+                percent: Some(50),
+                ..
+            }
+        )
+    });
+    h.step_ms(16.0);
+
+    assert_eq!(
+        h.headless
+            .window(h.win_id)
+            .expect("win")
+            .open_overlay_count(),
+        1
+    );
+    assert!(h.key_down(KeyCode::Escape, Modifiers::default()));
+    h.step_ms(16.0);
+    h.step_ms(180.0);
+    assert!(
+        h.shell.updater_dialog().is_open(),
+        "Esc must not close UpdaterDialog during Downloading"
+    );
+    assert_eq!(
+        h.headless
+            .window(h.win_id)
+            .expect("win")
+            .open_overlay_count(),
+        1
+    );
+
+    h.downloads.complete(task_id);
+    h.wait_until(Duration::from_secs(3), |h| {
+        matches!(
+            h.shell.services().updater.phase(),
+            UpdaterPhase::ReadyToInstall { .. }
+        )
+    });
+    h.step_ms(16.0);
+
+    assert_eq!(
+        h.headless
+            .window(h.win_id)
+            .expect("win")
+            .open_overlay_count(),
+        1
+    );
+    assert!(h.key_down(KeyCode::Escape, Modifiers::default()));
+    h.step_ms(16.0);
+    h.step_ms(180.0);
+    assert!(
+        h.shell.updater_dialog().is_open(),
+        "Esc must not close UpdaterDialog during ReadyToInstall"
+    );
+    assert_eq!(
+        h.headless
+            .window(h.win_id)
+            .expect("win")
+            .open_overlay_count(),
+        1
+    );
 }

@@ -20,7 +20,7 @@ use ui::{
     math::{LogicalEdges, LogicalPoint, px},
     runtime::types::Dispatcher,
     style::{LayoutStyle, VisualStyle},
-    text::shaper::{TextAlign, TextOverflow, TextStyle, TextWrap},
+    text::shaper::{TextAlign, TextOverflow, TextWrap},
     theme::{ControlSize, SurfaceRole, TextRole, Theme, blend_over},
     tree::NodeId,
 };
@@ -66,13 +66,7 @@ struct SectionHeaderArgs<'a> {
 }
 
 pub fn band_colors(theme: &Theme) -> [Color; 5] {
-    [
-        theme.palette.danger,
-        Color::hex(0xF97316),
-        theme.palette.warning,
-        Color::hex(0x84CC16),
-        Color::hex(0x46C98E),
-    ]
+    theme.palette.sentiment_scale
 }
 
 pub fn sentiment_color(level: SentimentLevel, theme: &Theme) -> Color {
@@ -177,7 +171,7 @@ pub fn render_body(ctx: &mut UiContext<'_>, body_slot: NodeId, args: BodyRenderA
     let level = snapshot.current_level();
     let accent = colors[level.index()];
     let level_label = level.localized_label(args.lang);
-    let card_bg = blend_over(accent.with_opacity(0.014), palette.content);
+    let card_bg = blend_over(accent.with_opacity(0.014), palette.section_card);
 
     let card = ctx.mount_box(
         wrap,
@@ -189,7 +183,7 @@ pub fn render_body(ctx: &mut UiContext<'_>, body_slot: NodeId, args: BodyRenderA
             .overflow_hidden(),
         VisualStyle::default()
             .with_background(card_bg)
-            .with_radius(ctx.theme.radius.panel)
+            .with_radius(ctx.theme.radius.md)
             .with_border(px(1.0), accent.with_opacity(0.28)),
     );
     let summary_value = format_smolstr!("{}/100 {}", snapshot.current, level_label);
@@ -320,13 +314,9 @@ fn mount_gauge_hero(
             .flex_shrink(0.0),
     );
 
-    let mut pill_style = TextStyle::default()
-        .with_size(px(11.0))
-        .with_weight(600)
-        .with_color(accent)
-        .with_tabular_nums(true)
-        .with_wrap(TextWrap::NoWrap);
-    pill_style.font_family = SmolStr::new_static("monospace");
+    let mut pill_style = ctx.theme.text_style(TextRole::NumericCompact, accent);
+    pill_style.font_weight = 600;
+    pill_style.wrap = TextWrap::NoWrap;
     ctx.mount_text_styled(
         pill,
         format_smolstr!("{score}/100 · {}", level.range_label()),
@@ -350,8 +340,7 @@ fn mount_section_header(ctx: &mut UiContext<'_>, parent: NodeId, args: SectionHe
 
     let mut title_style = ctx
         .theme
-        .text_style(TextRole::Label, ctx.theme.palette.text_muted);
-    title_style.font_weight = 600;
+        .text_style(TextRole::PanelTitle, ctx.theme.palette.text_muted);
     title_style.wrap = TextWrap::NoWrap;
     title_style.overflow = TextOverflow::Ellipsis;
     title_style.max_lines = Some(1);
@@ -549,7 +538,7 @@ fn mount_data_row(
     let row_visual = if striped {
         VisualStyle::default()
             .with_background(palette.hover_veil)
-            .with_radius(ctx.theme.radius.control)
+            .with_radius(ctx.theme.radius.sm)
     } else {
         ctx.theme.surface_visual(SurfaceRole::FlatRow)
     };
@@ -662,7 +651,10 @@ fn mount_footer(
         lang.text("common.time"),
         format_observed_timestamp(collected_at, time_zone)
     );
-    let mut time_style = ctx.theme.text_style(TextRole::Micro, palette.text_muted);
+    let mut time_style = ctx
+        .theme
+        .text_style(TextRole::Meta, palette.text_muted)
+        .tabular();
     time_style.wrap = TextWrap::NoWrap;
     time_style.overflow = TextOverflow::Ellipsis;
     time_style.max_lines = Some(1);

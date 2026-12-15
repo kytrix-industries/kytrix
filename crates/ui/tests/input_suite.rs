@@ -57,11 +57,12 @@ fn placeholder_vertical_centering_and_live_clearing_at_125_dpi() {
                 .column()
                 .padding(LogicalEdges::all(px(16.0))),
         );
-        TextInput::new("")
+        let h = TextInput::new("")
             .placeholder("Type symbol or Chinese IME...")
             .leading_icon(IconName::Search)
             .width(px(280.0))
-            .mount(&mut ctx, root)
+            .mount(&mut ctx, root);
+        (h.root(), h.text_node())
     };
 
     app.step_window(win, 16.0).expect("placeholder frame");
@@ -72,7 +73,7 @@ fn placeholder_vertical_centering_and_live_clearing_at_125_dpi() {
         .node_geometry(text_node)
         .unwrap()
         .device_rect;
-    let bg_u8 = Theme::dark().palette.content.to_srgb_u8();
+    let bg_u8 = Theme::dark().palette.input_well.to_srgb_u8();
 
     let mut sum_y = 0.0f64;
     let mut weight = 0.0f64;
@@ -177,7 +178,7 @@ fn middle_insertion_backspace_delete_selection_clipboard_and_submit() {
                 .column()
                 .padding(LogicalEdges::all(px(12.0))),
         );
-        let (_, tn) = TextInput::new("Hi三沙😀end")
+        TextInput::new("Hi三沙😀end")
             .size(ControlSize::Md)
             .a11y_label("symbol")
             .mount_with(
@@ -185,8 +186,8 @@ fn middle_insertion_backspace_delete_selection_clipboard_and_submit() {
                 root,
                 move |v| ch_c.borrow_mut().push(v),
                 move |v| sb_c.borrow_mut().push(v),
-            );
-        tn
+            )
+            .text_node()
     };
 
     app.step_window(win, 16.0).expect("initial unfocused");
@@ -270,16 +271,18 @@ fn hover_and_focused_border_priority_and_variants() {
                 .padding(LogicalEdges::all(px(16.0)))
                 .gap(px(0.0), px(8.0)),
         );
-        let (c, tn) = TextInput::default()
+        let h_main = TextInput::default()
             .placeholder("Search...")
             .leading_icon(IconName::Search)
             .width(px(260.0))
             .mount_with(&mut ctx, root, |_| {}, |_| {});
-        let (_, dn) = TextInput::new("locked")
+        let (c, tn) = (h_main.root(), h_main.text_node());
+        let dn = TextInput::new("locked")
             .disabled(true)
             .invalid(true)
             .focused(true)
-            .mount_with(&mut ctx, root, |_| {}, |_| {});
+            .mount_with(&mut ctx, root, |_| {}, |_| {})
+            .text_node();
         let _ = TextInput::new("focused")
             .focused(true)
             .mount(&mut ctx, root);
@@ -379,11 +382,12 @@ fn render_input_showcase(backend: HeadlessBackend) -> RgbaImage {
             .width(px(376.0))
             .mount(&mut ctx, card);
 
-        let (fb, fn_id) = TextInput::new("")
+        let fh = TextInput::new("")
             .placeholder("Type symbol or Chinese IME...")
             .leading_icon(IconName::Search)
             .width(px(376.0))
             .mount(&mut ctx, card);
+        let (fb, fn_id) = (fh.root(), fh.text_node());
 
         TextInput::new("BTCUSDT")
             .width(px(376.0))

@@ -3,7 +3,7 @@ use std::{cell::RefCell, rc::Rc};
 use smol_str::SmolStr;
 use ui::{
     animation::{AnimationHandle, Easing, PropertyKind, RepeatMode, TransitionCurve},
-    app::Window,
+    app::{LocalLayer, Window},
     color::Color,
     event::PointerButton,
     interaction::{EventPhase, Propagation, RoutedEvent},
@@ -84,7 +84,7 @@ impl GalleryOverlay {
                 .display_none(),
             VisualStyle::default().with_background(Color::TRANSPARENT),
         );
-        ctx.set_z_index(scrim, 180);
+        ctx.set_local_layer(scrim, LocalLayer::Overlay);
         let q_scrim = Rc::clone(&actions);
         ctx.window
             .on_event(scrim, EventPhase::Target, move |ev, _| {
@@ -104,13 +104,13 @@ impl GalleryOverlay {
             .inset_xy(px(0.0), px(0.0))
             .size(px(0.0), px(0.0))
             .display_none();
-        morph_layout.clip = Clip::Rounded(CornerRadii::all(ctx.theme.radius.overlay));
+        morph_layout.clip = Clip::Rounded(CornerRadii::all(ctx.theme.radius.md));
         let morph_container = ctx.mount_box(
             stage_root,
             morph_layout,
-            ctx.theme.surface_visual(SurfaceRole::GlassOverlay),
+            ctx.theme.surface_visual(SurfaceRole::GlassPanel),
         );
-        ctx.set_z_index(morph_container, 185);
+        ctx.set_local_layer(morph_container, LocalLayer::Hud);
         ctx.set_focusable(morph_container, FocusPolicy::PointerOnly);
 
         let morph_pane_layer = ctx.mount_box(
@@ -177,17 +177,13 @@ impl GalleryOverlay {
     }
 
     pub fn mount_placeholder_well(&mut self, ctx: &mut UiContext<'_>, parent: NodeId) -> NodeId {
-        let p = ctx.theme.palette;
         let well = ctx.mount_box(
             parent,
             LayoutStyle::default()
                 .column()
                 .fill()
                 .min_size(px(0.0), px(0.0)),
-            VisualStyle::default()
-                .with_background(p.content)
-                .with_border(px(1.0), p.content_border)
-                .with_radius(ctx.theme.radius.panel),
+            ctx.theme.surface_visual(SurfaceRole::SectionCard),
         );
         self.placeholder_well = Some(well);
         well
@@ -570,7 +566,7 @@ impl GalleryOverlay {
         }
         ctx.set_visual_style(
             self.morph_container,
-            ctx.theme.surface_visual(SurfaceRole::GlassOverlay),
+            ctx.theme.surface_visual(SurfaceRole::GlassPanel),
         );
         if self.phase == GalleryPhase::Open {
             ctx.set_visual_style(
@@ -802,7 +798,7 @@ fn apply_morph_rect(
             .inset_xy(rect.origin.x, rect.origin.y)
             .size(rect.size.width, rect.size.height)
     };
-    layout.clip = Clip::Rounded(CornerRadii::all(theme.radius.overlay));
+    layout.clip = Clip::Rounded(CornerRadii::all(theme.radius.md));
     let _ = window.set_layout_style(morph, layout);
-    let _ = window.set_visual_style(morph, theme.surface_visual(SurfaceRole::GlassOverlay));
+    let _ = window.set_visual_style(morph, theme.surface_visual(SurfaceRole::GlassPanel));
 }

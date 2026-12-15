@@ -11,7 +11,7 @@ use crate::{
     kit::icon::{IconName, rasterize_icon},
     math::{Affine2D, CornerRadii, LogicalRect, Vec2, fin_f32, nn_f32, px, snap_hairline_px},
     resources::{DecodedImage, ImageFit, ResourceId},
-    style::{CanvasBackdrop, Clip, GradientKind, NodeStateStyle, VisualStyle},
+    style::{CanvasBackdrop, Clip, GradientKind, NodeStateStyle, ShadowStyle, VisualStyle},
     text::{
         atlas::{AtlasKind, GlyphAtlas, GlyphKey},
         shaper::{ShapedLine, ShapedParagraph, TextAlign, TextShaper},
@@ -788,7 +788,9 @@ impl Painter<'_> {
         let on_screen = !untr || snap.rect_override().is_some() || hits_aabb(dr, w.clip_aabb);
         let has_out = vis.shadow.is_some()
             || vis.focus_ring.is_some()
-            || st.as_ref().is_some_and(|s| s.focus_ring.is_some());
+            || st
+                .as_ref()
+                .is_some_and(|s| s.focus_ring.is_some() || s.targets().any(|t| t.shadow.is_some()));
         if untr && !on_screen && !has_out && clip != Clip::None && self.w.editors().is_empty() {
             return;
         }
@@ -799,7 +801,19 @@ impl Painter<'_> {
                 .push_layer(dr, node_op * w.op, layer_slot);
         }
         let radii = vis.corner_radius;
-        let dev_r = radii.to_array().map(|r| r * dpr);
+        let min_half = dr[2].min(dr[3]) * 0.5;
+        let dev_r = radii.to_array().map(|r| {
+            if r <= 0.0 {
+                0.0
+            } else {
+                let scaled = r * dpr;
+                if scaled >= min_half {
+                    scaled
+                } else {
+                    scaled.round().max(1.0)
+                }
+            }
+        });
         if ptr_ev {
             self.w.hitboxes_mut().push(Hitbox {
                 node,
@@ -820,9 +834,13 @@ impl Painter<'_> {
         }
         let is_image = matches!(kind, NodeKind::Image(_));
         if on_screen || has_out || has_bd {
+            let active_shadow = (!is_image)
+                .then(|| self.w.resolved_state_shadow(node))
+                .flatten();
             self.emit_box_visual(
                 &vis,
                 (!is_image).then_some(st.as_ref()).flatten(),
+                active_shadow,
                 &snap,
                 dr,
                 dev_r,
@@ -848,7 +866,18 @@ impl Painter<'_> {
                 };
                 self.w.display_list_mut().push_clip(
                     dr,
-                    r.to_array().map(|v| v * dpr),
+                    r.to_array().map(|v| {
+                        if v <= 0.0 {
+                            0.0
+                        } else {
+                            let scaled = v * dpr;
+                            if scaled >= min_half {
+                                scaled
+                            } else {
+                                scaled.round().max(1.0)
+                            }
+                        }
+                    }),
                     inherit_slot,
                 );
                 let hc = self
@@ -954,11 +983,25 @@ impl Painter<'_> {
             && dr[2] > 0.5
             && dr[3] > 0.5
         {
-            let o = (ring.offset.0 + ring.width.0) * dpr;
+            let ring_w = snap_hairline_px(ring.width.0, dpr);
+            let ring_o = (ring.offset.0 * dpr).round() + ring_w;
             let mut q = EffectQuad {
-                rect: [dr[0] - o, dr[1] - o, dr[2] + o * 2.0, dr[3] + o * 2.0],
-                radii: dev_r.map(|r| r + o),
-                metrics: [ring.width.0 * dpr, 0.0, 0.0, 0.0, 0.0, 0.0],
+                rect: [
+                    dr[0] - ring_o,
+                    dr[1] - ring_o,
+                    dr[2] + ring_o * 2.0,
+                    dr[3] + ring_o * 2.0,
+                ],
+                radii: dev_r.map(|r| {
+                    if r >= min_half && min_half > 0.0 {
+                        r + ring_o
+                    } else if r > 0.0 {
+                        (r + ring_o).round()
+                    } else {
+                        ring_o
+                    }
+                }),
+                metrics: [ring_w, 0.0, 0.0, 0.0, 0.0, 0.0],
                 meta: [
                     0,
                     self.w.display_list().current_clip(),
@@ -977,10 +1020,12 @@ impl Painter<'_> {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn emit_box_visual(
         &mut self,
         vis: &VisualStyle,
         st: Option<&NodeStateStyle>,
+        active_shadow: Option<ShadowStyle>,
         snap: &NodeMotionSnapshot,
         dr: [f32; 4],
         dev_r: [f32; 4],
@@ -1001,7 +1046,7 @@ impl Painter<'_> {
                     pad: 0,
                 });
         }
-        let sh = vis.shadow.unwrap_or_default();
+        let sh = active_shadow.or(vis.shadow).unwrap_or_default();
         let has_sh = !sh.color.is_transparent() && (sh.blur.0 > 0.0 || sh.spread.0 != 0.0);
         let has_bd = vis.border.width.0 > 0.0 && !vis.border.color.is_transparent();
         let anim_bd =
@@ -1168,11 +1213,11 @@ impl Painter<'_> {
                 });
                 (
                     focused,
-                    ed.buffer.clamp_grapheme_boundary(lo),
-                    ed.buffer.clamp_grapheme_boundary(hi),
+                    ed.buffer_byte_to_display_byte(lo),
+                    ed.buffer_byte_to_display_byte(hi),
                     ed.scroll_offset,
                     ed.selection.affinity,
-                    ed.effective_caret_byte(),
+                    ed.effective_display_caret_byte(),
                     ed.caret_color,
                     ed.selection_color,
                     ph_shaped,
@@ -1250,7 +1295,7 @@ impl Painter<'_> {
             if let [l] = shaped.lines.as_slice()
                 && (dr[3] - (l.bottom - l.top).max(1.0) * dpr).abs() <= 2.0 * dpr
             {
-                tr[1] += (dr[3] * 0.5 - opt_center(l, style.font_size.0) * dpr).round();
+                tr[1] += dr[3] * 0.5 - opt_center(l, style.font_size.0) * dpr;
             }
             self.emit_glyphs(&shaped, tr, op, mid);
         }

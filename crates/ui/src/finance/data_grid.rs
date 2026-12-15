@@ -155,7 +155,7 @@ impl DataGrid {
         let p = ctx.theme.palette;
         if self.sticky_header {
             let hdr = ctx.mount_box_plain(root, row_bar(px(24.0), px(8.0), 6.0).flex_shrink(0.0));
-            let cvis = Arc::new(VisualStyle::default().with_radius(ctx.theme.radius.micro));
+            let cvis = Arc::new(VisualStyle::default().with_radius(ctx.theme.radius.xs));
             for col in &self.columns {
                 let lay = col.apply_sizing(
                     row_c(3.0)
@@ -164,7 +164,7 @@ impl DataGrid {
                         .min_width(px(0.0)),
                 );
                 let cell = ctx.mount_box_rc(hdr, Rc::new(lay), Arc::clone(&cvis));
-                let mut ts = ctx.theme.text_style(TextRole::Micro, p.text_muted);
+                let mut ts = ctx.theme.text_style(TextRole::Meta, p.text_muted);
                 ts.align = match col.align {
                     ColumnAlign::Left => TextAlign::Start,
                     ColumnAlign::Center => TextAlign::Center,
@@ -176,7 +176,7 @@ impl DataGrid {
         }
         let range = model.visible_range();
         let body = ctx.mount_box_plain(root, fill_col().flex_grow(1.0));
-        let row_h = ctx.theme.density.row_height;
+        let row_h = ctx.theme.chrome.row_height;
         let row_lay = Rc::new(row_bar(row_h, px(8.0), 6.0).flex_shrink(0.0));
         let col_lays: Vec<Rc<LayoutStyle>> = self
             .columns
@@ -189,7 +189,7 @@ impl DataGrid {
                 .surface_visual(SurfaceRole::FlatRow)
                 .with_background(p.accent_soft)
                 .with_border(px(1.0), p.accent_border)
-                .with_radius(ctx.theme.radius.control),
+                .with_radius(ctx.theme.radius.sm),
         );
         let def_vis = VisualStyle::default_arc();
         let mut mounted = Vec::with_capacity(range.len());
@@ -198,9 +198,9 @@ impl DataGrid {
                 let mut lay = row_bar(row_h, px(8.0), 0.0).flex_shrink(0.0);
                 let (vis, role, tr, col) = if hdr {
                     (
-                        Arc::new(VisualStyle::default().with_background(p.content)),
+                        Arc::new(VisualStyle::default().with_background(p.section_card)),
                         accesskit::Role::RowHeader,
-                        TextRole::Label,
+                        TextRole::ControlLabel,
                         p.text_secondary,
                     )
                 } else {

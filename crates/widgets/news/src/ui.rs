@@ -20,7 +20,7 @@ use ui::{
     runtime::types::Dispatcher,
     style::{Cursor, LayoutStyle, VisualStyle},
     text::shaper::TextWrap,
-    theme::{ControlSize, TextRole},
+    theme::{ControlSize, IconSize, TextRole},
     tree::{FocusPolicy, NodeId},
 };
 use widget::prelude::LanguageState;
@@ -100,7 +100,12 @@ pub fn render_toolbar(
             q.borrow_mut().push(UiAction::ToggleSound);
             wake.wake();
         });
-    ctx.set_a11y(button, accesskit::Role::Button, label, Some(state_value));
+    ctx.set_a11y(
+        button.root(),
+        accesskit::Role::Button,
+        label,
+        Some(state_value),
+    );
     clear_subtree_layout_cache(ctx, toolbar_slot);
 }
 
@@ -237,7 +242,7 @@ fn render_news_row(ctx: &mut UiContext<'_>, slot: NodeId, item: &NewsItem, env: 
     ctx.mount_text(
         meta,
         time_text,
-        TextRole::Micro,
+        TextRole::NumericCompact,
         ctx.theme.palette.text_muted,
         LayoutStyle::default().flex_shrink(0.0),
     );
@@ -285,7 +290,7 @@ fn render_news_row(ctx: &mut UiContext<'_>, slot: NodeId, item: &NewsItem, env: 
         ctx.set_cursor(link_row, Cursor::Pointer);
         ctx.set_focusable(link_row, FocusPolicy::TabStop);
         Icon::new(IconName::ExternalLink)
-            .size(px(11.0))
+            .icon_size(IconSize::Xs)
             .color(ctx.theme.palette.info)
             .mount(ctx, link_row);
         let mut link_style = ctx

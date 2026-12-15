@@ -5,6 +5,7 @@ use i18n::t;
 use smol_str::{SmolStr, format_smolstr};
 use time::UtcOffset;
 use ui::{
+    app::LocalLayer,
     color::Color,
     controls::{
         button::{Button, ButtonTone, IconButton},
@@ -23,7 +24,7 @@ use ui::{
     runtime::types::Dispatcher,
     style::{Cursor, LayoutStyle, VisualStyle},
     text::shaper::{TextContent, TextOverflow, TextSpan, TextWrap},
-    theme::{ControlSize, SurfaceRole, TextRole},
+    theme::{ControlSize, IconSize, SurfaceRole, TextRole},
     tree::{NodeId, VirtualListState},
 };
 use widget::services::LanguageState;
@@ -86,7 +87,7 @@ pub fn render_avatar(
     size: f32,
     media: &AHashMap<SmolStr, MediaEntry>,
 ) -> NodeId {
-    let radius = px(size * 0.5);
+    let radius = ctx.theme.radius.pill;
     if !avatar_url.is_empty()
         && let Some(MediaEntry::Ready { resource_id, image }) = media.get(avatar_url)
     {
@@ -132,7 +133,7 @@ pub fn render_avatar(
     );
     let mut style = ctx
         .theme
-        .text_style(TextRole::Micro, ctx.theme.palette.accent)
+        .text_style(TextRole::CompactLabel, ctx.theme.palette.accent)
         .with_weight(600);
     style.wrap = TextWrap::NoWrap;
     ctx.mount_text_styled(
@@ -172,7 +173,7 @@ pub fn render_toolbar(ctx: &mut UiContext<'_>, state: ToolbarRenderState<'_>) {
             .layout(
                 LayoutStyle::default()
                     .row()
-                    .height(ctx.theme.density.control_height(ControlSize::Xs))
+                    .height(ControlSize::Xs.height())
                     .padding(LogicalEdges::xy(px(6.0), px(0.0)))
                     .align_center()
                     .gap(px(4.0), px(0.0))
@@ -192,7 +193,7 @@ pub fn render_toolbar(ctx: &mut UiContext<'_>, state: ToolbarRenderState<'_>) {
             Some(label.clone()),
         );
         Icon::new(IconName::Globe)
-            .size(px(11.0))
+            .icon_size(IconSize::Xs)
             .color(if count >= limit && limit > 0 {
                 ctx.theme.palette.warning
             } else {
@@ -201,7 +202,7 @@ pub fn render_toolbar(ctx: &mut UiContext<'_>, state: ToolbarRenderState<'_>) {
             .mount(ctx, pill);
         let mut style = ctx
             .theme
-            .text_style(TextRole::Micro, ctx.theme.palette.text_secondary);
+            .text_style(TextRole::NumericCompact, ctx.theme.palette.text_secondary);
         style.wrap = TextWrap::NoWrap;
         ctx.mount_text_styled(pill, label, style, LayoutStyle::default().flex_shrink(0.0));
     }
@@ -484,7 +485,7 @@ fn render_repost_banner(
         VisualStyle::default(),
     );
     Icon::new(IconName::Repeat)
-        .size(px(12.0))
+        .icon_size(IconSize::Xs)
         .color(ctx.theme.palette.text_muted)
         .mount(ctx, banner);
     let label = t!(
@@ -494,7 +495,7 @@ fn render_repost_banner(
     );
     let mut style = ctx
         .theme
-        .text_style(TextRole::Micro, ctx.theme.palette.text_muted);
+        .text_style(TextRole::Meta, ctx.theme.palette.text_muted);
     style.wrap = TextWrap::NoWrap;
     style.overflow = TextOverflow::Ellipsis;
     style.max_lines = Some(1);
@@ -618,7 +619,7 @@ fn render_author_header(
 
     let mut name_style = ctx
         .theme
-        .text_style(TextRole::Label, ctx.theme.palette.text_primary)
+        .text_style(TextRole::ControlLabel, ctx.theme.palette.text_primary)
         .with_weight(600);
     name_style.wrap = TextWrap::NoWrap;
     name_style.overflow = TextOverflow::Ellipsis;
@@ -632,7 +633,7 @@ fn render_author_header(
 
     if author.verified {
         Icon::new(IconName::CheckCircle)
-            .size(px(12.0))
+            .icon_size(IconSize::Xs)
             .color(ctx.theme.palette.accent)
             .mount(ctx, header);
     }
@@ -655,8 +656,7 @@ fn render_author_header(
 
     let mut time_style = ctx
         .theme
-        .text_style(TextRole::Micro, ctx.theme.palette.text_muted)
-        .with_tabular_nums(true);
+        .text_style(TextRole::NumericCompact, ctx.theme.palette.text_muted);
     time_style.wrap = TextWrap::NoWrap;
     ctx.mount_text_styled(
         header,
@@ -801,7 +801,7 @@ fn render_media_tile(
     height: f32,
     env: &TweetRowEnv<'_>,
 ) {
-    let radius = ctx.theme.radius.control;
+    let radius = ctx.theme.radius.sm;
     let tile = ctx.mount_box(
         parent,
         LayoutStyle::default()
@@ -813,7 +813,7 @@ fn render_media_tile(
             .flex_shrink(0.0)
             .overflow_hidden(),
         VisualStyle::default()
-            .with_background(ctx.theme.palette.content)
+            .with_background(ctx.theme.palette.section_card)
             .with_border(px(1.0), ctx.theme.palette.divider)
             .with_radius(radius),
     );
@@ -852,12 +852,12 @@ fn render_media_tile(
                 VisualStyle::default(),
             );
             Icon::new(IconName::AlertTriangle)
-                .size(px(15.0))
+                .icon_size(IconSize::Sm)
                 .color(ctx.theme.palette.danger)
                 .mount(ctx, col);
             let mut msg_style = ctx
                 .theme
-                .text_style(TextRole::Micro, ctx.theme.palette.text_muted);
+                .text_style(TextRole::Meta, ctx.theme.palette.text_muted);
             msg_style.wrap = TextWrap::NoWrap;
             msg_style.overflow = TextOverflow::Ellipsis;
             msg_style.max_lines = Some(1);
@@ -886,7 +886,7 @@ fn render_media_tile(
         }
         Some(MediaEntry::Loading) | None => {
             Icon::new(IconName::Clock)
-                .size(px(16.0))
+                .icon_size(IconSize::Sm)
                 .color(ctx.theme.palette.text_muted)
                 .mount(ctx, tile);
         }
@@ -905,11 +905,11 @@ fn render_media_tile(
                 .align_center()
                 .justify_center(),
             VisualStyle::default()
-                .with_background(Color::rgba8(10, 14, 22, 196))
-                .with_border(px(1.0), Color::rgba8(255, 255, 255, 84))
-                .with_radius(px(badge_dim * 0.5)),
+                .with_background(ctx.theme.palette.media_badge_bg)
+                .with_border(px(1.0), ctx.theme.palette.media_badge_border)
+                .with_radius(ctx.theme.radius.pill),
         );
-        ctx.set_z_index(badge, 2);
+        ctx.set_local_layer(badge, LocalLayer::Overlay);
         ctx.set_a11y(
             badge,
             accesskit::Role::Image,
@@ -917,8 +917,8 @@ fn render_media_tile(
             None,
         );
         Icon::new(IconName::Play)
-            .size(px(14.0))
-            .color(Color::WHITE)
+            .icon_size(IconSize::Sm)
+            .color(ctx.theme.palette.text_primary)
             .mount(ctx, badge);
     } else if item.kind == TweetMediaKind::Gif && item.poster_only {
         let gif_badge = ctx.mount_box(
@@ -931,11 +931,14 @@ fn render_media_tile(
                 .padding(LogicalEdges::xy(px(5.0), px(0.0)))
                 .align_center(),
             VisualStyle::default()
-                .with_background(Color::rgba8(10, 14, 22, 196))
-                .with_radius(px(4.0)),
+                .with_background(ctx.theme.palette.media_badge_bg)
+                .with_border(px(1.0), ctx.theme.palette.media_badge_border)
+                .with_radius(ctx.theme.radius.sm),
         );
-        ctx.set_z_index(gif_badge, 2);
-        let mut ts = ctx.theme.text_style(TextRole::Micro, Color::WHITE);
+        ctx.set_local_layer(gif_badge, LocalLayer::Overlay);
+        let mut ts = ctx
+            .theme
+            .text_style(TextRole::CompactLabel, ctx.theme.palette.text_primary);
         ts.wrap = TextWrap::NoWrap;
         ctx.mount_text_styled(
             gif_badge,
@@ -967,9 +970,9 @@ fn render_quote_card(
             .min_width(px(0.0))
             .overflow_hidden(),
         VisualStyle::default()
-            .with_background(ctx.theme.palette.content)
+            .with_background(ctx.theme.palette.section_card)
             .with_border(px(1.0), ctx.theme.palette.divider)
-            .with_radius(ctx.theme.radius.panel),
+            .with_radius(ctx.theme.radius.md),
     );
     ctx.set_cursor(card, Cursor::Pointer);
     ctx.set_a11y(

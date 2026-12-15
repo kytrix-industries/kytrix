@@ -7,7 +7,7 @@ use crate::{
         context::{UiContext, ls, row_bar},
         interactive::{attach_row_motion, wire_click_handler},
     },
-    math::px,
+    math::{LogicalEdges, px},
     style::{Cursor, GradientKind, GradientStyle, VisualStyle},
     text::shaper::TextAlign,
     theme::{SurfaceRole, clamp01},
@@ -35,11 +35,14 @@ widget_struct! {
 impl DepthRow {
     pub fn mount(&self, ctx: &mut UiContext<'_>, parent: NodeId) -> NodeId {
         let side_col = ctx.theme.market_color(matches!(self.side, DepthSide::Bid));
-        let row_h = ctx.theme.density.row_height;
+        let row_h = ctx.theme.chrome.compact_row_height;
         let row = ctx.mount_surface(
             parent,
             SurfaceRole::FlatRow,
-            row_bar(row_h, px(8.0), 4.0).relative().overflow_hidden(),
+            row_bar(row_h, px(8.0), 4.0)
+                .padding(LogicalEdges::new(px(8.0), px(0.0), px(12.0), px(0.0)))
+                .relative()
+                .overflow_hidden(),
         );
         attach_row_motion(ctx, row, Color::TRANSPARENT, false);
         let pct = clamp01(self.depth_ratio);

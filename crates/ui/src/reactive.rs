@@ -104,6 +104,9 @@ impl<T> GenSlab<T> {
     pub(crate) fn get_mut_by_index(&mut self, i: u32) -> Option<&mut T> {
         self.slots.get_mut(i as usize)?.as_mut()
     }
+    pub(crate) fn active_mut(&mut self, i: u32) -> &mut T {
+        self.slots[i as usize].as_mut().expect("active slot")
+    }
     pub(crate) fn remove(&mut self, i: u32, g: u32) -> Option<T> {
         if !self.alive(i, g) {
             return None;

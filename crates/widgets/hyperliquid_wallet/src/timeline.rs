@@ -9,7 +9,8 @@ use time::UtcOffset;
 use ui::{
     chart::{BarInstance, ChartContent, PolylineLayer},
     color::Color,
-    kit::{context::UiContext, surface::GlassOverlay},
+    controls::overlay::HoverCard,
+    kit::context::UiContext,
     math::{LogicalEdges, LogicalPoint, LogicalRect, px},
     style::{LayoutStyle, VisualStyle},
     text::shaper::{TextAlign, TextOverflow, TextWrap},
@@ -312,77 +313,86 @@ pub fn mount_timeline_tooltip(
     let y = tooltip
         .anchor_y
         .clamp(4.0, (container_h - tip_h - 4.0).max(4.0));
+    let parent_rect = ctx.window.node_screen_rect(parent);
 
-    let card = GlassOverlay::new()
-        .layout(
+    let handle = HoverCard::new()
+        .width(px(tip_w))
+        .padding(LogicalEdges::all(px(7.0)))
+        .animate_enter(false)
+        .open_anchored(ctx, parent, |ctx, card| {
+            let mut title_style = ctx
+                .theme
+                .text_style(TextRole::Meta, ctx.theme.palette.text_muted);
+            title_style.wrap = TextWrap::NoWrap;
+            title_style.overflow = TextOverflow::Ellipsis;
+            title_style.max_lines = Some(1);
+            ctx.mount_text_styled(
+                card,
+                tooltip.title.clone(),
+                title_style,
+                LayoutStyle::default().width_percent(1.0).min_width(px(0.0)),
+            );
+
+            for line in &tooltip.lines {
+                let row = ctx.mount_box(
+                    card,
+                    LayoutStyle::default()
+                        .row()
+                        .width_percent(1.0)
+                        .justify_between()
+                        .align_center()
+                        .gap(px(6.0), px(0.0))
+                        .overflow_hidden(),
+                    VisualStyle::default(),
+                );
+                let mut left_style = ctx.theme.text_style(TextRole::Meta, line.color);
+                left_style.wrap = TextWrap::NoWrap;
+                left_style.overflow = TextOverflow::Ellipsis;
+                left_style.max_lines = Some(1);
+                ctx.mount_text_styled(
+                    row,
+                    line.left.clone(),
+                    left_style,
+                    LayoutStyle::default()
+                        .flex_grow(1.0)
+                        .min_width(px(0.0))
+                        .flex_shrink(1.0),
+                );
+
+                let mut right_style = ctx
+                    .theme
+                    .text_style(TextRole::Numeric, ctx.theme.palette.text_primary);
+                right_style.align = TextAlign::End;
+                right_style.wrap = TextWrap::NoWrap;
+                right_style.overflow = TextOverflow::Ellipsis;
+                right_style.max_lines = Some(1);
+                ctx.mount_text_styled(
+                    row,
+                    line.right.clone(),
+                    right_style,
+                    LayoutStyle::default().flex_shrink(0.0),
+                );
+            }
+        });
+    let card = handle.root();
+    if parent_rect.size.width.0 > 1.0 && parent_rect.size.height.0 > 1.0 {
+        let vp = ctx.window.viewport();
+        let sx = (parent_rect.origin.x.0 + x).clamp(4.0, (vp.width.0 - tip_w - 4.0).max(4.0));
+        let sy = (parent_rect.origin.y.0 + y).clamp(4.0, (vp.height.0 - tip_h - 4.0).max(4.0));
+        ctx.set_layout_style(
+            card,
             LayoutStyle::default()
                 .column()
                 .absolute()
-                .inset_xy(px(x), px(y))
+                .inset_xy(px(sx), px(sy))
                 .width(px(tip_w))
                 .padding(LogicalEdges::all(px(7.0)))
                 .gap(px(0.0), px(3.0))
                 .overflow_hidden(),
-        )
-        .z_index(110)
-        .mount(ctx, parent);
-    ctx.window.set_pointer_transparent(card, true);
-    ctx.set_a11y(card, accesskit::Role::Tooltip, tooltip.title.clone(), None);
-
-    let mut title_style = ctx
-        .theme
-        .text_style(TextRole::Micro, ctx.theme.palette.text_muted);
-    title_style.wrap = TextWrap::NoWrap;
-    title_style.overflow = TextOverflow::Ellipsis;
-    title_style.max_lines = Some(1);
-    ctx.mount_text_styled(
-        card,
-        tooltip.title.clone(),
-        title_style,
-        LayoutStyle::default().width_percent(1.0).min_width(px(0.0)),
-    );
-
-    for line in &tooltip.lines {
-        let row = ctx.mount_box(
-            card,
-            LayoutStyle::default()
-                .row()
-                .width_percent(1.0)
-                .justify_between()
-                .align_center()
-                .gap(px(6.0), px(0.0))
-                .overflow_hidden(),
-            VisualStyle::default(),
-        );
-        let mut left_style = ctx.theme.text_style(TextRole::Micro, line.color);
-        left_style.wrap = TextWrap::NoWrap;
-        left_style.overflow = TextOverflow::Ellipsis;
-        left_style.max_lines = Some(1);
-        ctx.mount_text_styled(
-            row,
-            line.left.clone(),
-            left_style,
-            LayoutStyle::default()
-                .flex_grow(1.0)
-                .min_width(px(0.0))
-                .flex_shrink(1.0),
-        );
-
-        let mut right_style = ctx
-            .theme
-            .text_style(TextRole::Numeric, ctx.theme.palette.text_primary);
-        right_style.align = TextAlign::End;
-        right_style.wrap = TextWrap::NoWrap;
-        right_style.overflow = TextOverflow::Ellipsis;
-        right_style.max_lines = Some(1);
-        ctx.mount_text_styled(
-            row,
-            line.right.clone(),
-            right_style,
-            LayoutStyle::default().flex_shrink(0.0),
         );
     }
-
+    ctx.window.set_pointer_transparent(card, true);
+    ctx.set_a11y(card, accesskit::Role::Tooltip, tooltip.title.clone(), None);
     card
 }
 

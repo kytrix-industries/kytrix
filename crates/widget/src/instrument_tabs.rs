@@ -1,4 +1,4 @@
-use std::{any::Any, cell::RefCell, rc::Rc, sync::Arc};
+use std::{any::Any, cell::RefCell, rc::Rc};
 
 use ahash::AHashMap;
 use market_model::InstrumentSelection;
@@ -6,19 +6,10 @@ use serde::{Deserialize, Serialize};
 use smol_str::SmolStr;
 use ui::{
     app::Window,
-    color::Color,
-    interaction::{PopupAlign, PopupId, PopupKind, PopupPlacement, PopupSide},
-    kit::{
-        context::UiContext,
-        icon::{Icon, IconName},
-        interactive::{OverlayDirection, OverlayTransition, attach_row_motion, wire_click_handler},
-        surface::GlassOverlay,
-    },
-    math::{LogicalEdges, LogicalPoint, LogicalRect, px},
-    style::{Cursor, LayoutStyle, VisualStyle},
-    text::shaper::TextWrap,
-    theme::TextRole,
-    tree::{FocusPolicy, NodeId},
+    controls::menu::{ContextMenu, MenuEntry, MenuHandle, MenuItem},
+    kit::icon::IconName,
+    math::{LogicalPoint, px},
+    tree::NodeId,
 };
 
 use crate::{
@@ -26,15 +17,13 @@ use crate::{
     descriptor::InstrumentCapabilitySpec,
     follow::{FollowMissingTabPolicy, FollowOutcome},
     identity::{TabId, WidgetId},
-    pane::chrome::{PANE_POPOVER_Z_INDEX, venue_brand_icon},
+    pane::chrome::venue_brand_icon,
     persistence::{VersionedWidgetConfig, WidgetConfig, WidgetConfigSchemaVersion},
     services::{InstrumentPickerPurpose, InstrumentPickerRequest, PickerHandle, WidgetHost},
     status::WidgetStatusState,
     tab_strip::{PaneTabItem, PaneTabStrip, PaneTabStripConfig, TabInlineAction, TabStripEvent},
     warm_cache::WarmPayload,
 };
-
-const CONTEXT_MENU_ICON_PX: f32 = 13.0;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DefaultTabConfig {}
@@ -280,11 +269,6 @@ enum ContextMenuAction {
     CloseOtherTabs(TabId),
 }
 
-struct ActiveTabContextMenu {
-    root: NodeId,
-    popup_id: PopupId,
-}
-
 pub struct InstrumentTabs<C, W> {
     options: InstrumentTabsOptions,
     strip: PaneTabStrip,
@@ -294,9 +278,8 @@ pub struct InstrumentTabs<C, W> {
     last_catalog_generation: u64,
     active_picker: Option<PickerHandle>,
     pending_pick: Rc<RefCell<Option<(TabId, InstrumentSelection)>>>,
-    context_menu: Option<ActiveTabContextMenu>,
+    context_menu: Option<MenuHandle>,
     pending_menu_actions: Rc<RefCell<Vec<ContextMenuAction>>>,
-    dismissed_popups: Rc<RefCell<Vec<PopupId>>>,
     items_scratch: Vec<PaneTabItem>,
 }
 
@@ -367,7 +350,6 @@ impl<C: WidgetConfig, W: 'static> InstrumentTabs<C, W> {
             pending_pick: Rc::new(RefCell::new(None)),
             context_menu: None,
             pending_menu_actions: Rc::new(RefCell::new(Vec::new())),
-            dismissed_popups: Rc::new(RefCell::new(Vec::new())),
             items_scratch: Vec::with_capacity(8),
         };
         this.sync_strip(body, ctx, false);
@@ -425,7 +407,7 @@ impl<C: WidgetConfig, W: 'static> InstrumentTabs<C, W> {
     }
 
     pub fn context_menu_root(&self) -> Option<NodeId> {
-        self.context_menu.as_ref().map(|m| m.root)
+        self.context_menu.map(|m| m.panel())
     }
 
     pub fn config(&self) -> InstrumentTabsConfig<C> {
@@ -450,7 +432,7 @@ impl<C: WidgetConfig, W: 'static> InstrumentTabs<C, W> {
         body: &mut B,
         ctx: &mut WidgetContext<'_>,
     ) {
-        self.drain_dismissed_popups();
+        self.drain_dismissed_popups(ctx.ui.window);
         self.drain_context_menu_actions(body, ctx);
         self.drain_strip_events(body, ctx);
         self.drain_pending_pick(body, ctx);
@@ -1181,10 +1163,9 @@ impl<C: WidgetConfig, W: 'static> InstrumentTabs<C, W> {
         }
     }
 
-    fn drain_dismissed_popups(&mut self) {
-        let dismissed = std::mem::take(&mut *self.dismissed_popups.borrow_mut());
-        if let Some(menu) = &self.context_menu
-            && dismissed.contains(&menu.popup_id)
+    fn drain_dismissed_popups(&mut self, window: &Window) {
+        if let Some(menu) = self.context_menu
+            && (!window.is_alive(menu.panel()) || !window.has_open_popups())
         {
             self.context_menu = None;
         }
@@ -1220,15 +1201,14 @@ impl<C: WidgetConfig, W: 'static> InstrumentTabs<C, W> {
 
     fn close_context_menu_immediate(&mut self, window: &mut Window) {
         if let Some(menu) = self.context_menu.take() {
-            window.discard_popup(menu.popup_id);
-            window.remove_node(menu.root);
+            let _ = window.close_overlay_immediately(menu.id());
         }
     }
 
     fn open_tab_context_menu(
         &mut self,
         tab_id: TabId,
-        _anchor_rect: LogicalRect,
+        _anchor_rect: ui::math::LogicalRect,
         pointer_pos: LogicalPoint,
         ctx: &mut WidgetContext<'_>,
     ) {
@@ -1236,106 +1216,50 @@ impl<C: WidgetConfig, W: 'static> InstrumentTabs<C, W> {
         let Some(tab) = self.tabs.iter().find(|t| t.id == tab_id) else {
             return;
         };
-        let trigger = self
-            .strip
-            .tab_node(&tab_id)
-            .unwrap_or_else(|| self.strip.root());
         let is_unpinned = !tab.pinned;
         let can_close = self.is_tab_closable(tab);
         let has_multiple = self.tabs.len() > 1;
-        let root = ctx.ui.window.root();
-        let overlay = GlassOverlay::new()
-            .z_index(PANE_POPOVER_Z_INDEX)
-            .layout(
-                LayoutStyle::default()
-                    .absolute()
-                    .inset_xy(pointer_pos.x, px(pointer_pos.y.0 + 2.0))
-                    .column()
-                    .min_width(px(164.0))
-                    .padding(LogicalEdges::all(px(4.0)))
-                    .gap(px(0.0), px(2.0)),
-            )
-            .mount(&mut ctx.ui, root);
-        OverlayTransition::animate_enter(&mut ctx.ui, overlay, OverlayDirection::FromTop);
-        ctx.ui.set_a11y(
-            overlay,
-            accesskit::Role::Menu,
-            ctx.text("window.pane.select_instrument"),
-            None,
-        );
-        ctx.ui.set_popup_root(overlay, true);
 
-        let select_label = ctx.text("window.pane.select_instrument");
-        let pin_label = ctx.text("window.pane.pin_tab");
-        let close_label = ctx.text("window.pane.close_tab");
-        let close_other_label = ctx.text("window.pane.close_other_tabs");
-        mount_context_menu_row(
-            &mut ctx.ui,
-            overlay,
-            IconName::Coins,
-            select_label,
-            ContextMenuAction::PickInstrument(tab_id.clone()),
-            Rc::clone(&self.pending_menu_actions),
-        );
+        let mut entries = Vec::with_capacity(4);
+        entries.push(MenuEntry::Item(
+            MenuItem::new("pick", ctx.text("window.pane.select_instrument")).icon(IconName::Coins),
+        ));
         if is_unpinned {
-            mount_context_menu_row(
-                &mut ctx.ui,
-                overlay,
-                IconName::Pin,
-                pin_label,
-                ContextMenuAction::PinTab(tab_id.clone()),
-                Rc::clone(&self.pending_menu_actions),
-            );
+            entries.push(MenuEntry::Item(
+                MenuItem::new("pin", ctx.text("window.pane.pin_tab")).icon(IconName::Pin),
+            ));
         }
         if can_close {
-            mount_context_menu_row(
-                &mut ctx.ui,
-                overlay,
-                IconName::Close,
-                close_label,
-                ContextMenuAction::CloseTab(tab_id.clone()),
-                Rc::clone(&self.pending_menu_actions),
-            );
+            entries.push(MenuEntry::Item(
+                MenuItem::new("close", ctx.text("window.pane.close_tab")).icon(IconName::Close),
+            ));
         }
         if has_multiple {
-            mount_context_menu_row(
-                &mut ctx.ui,
-                overlay,
-                IconName::XCircle,
-                close_other_label,
-                ContextMenuAction::CloseOtherTabs(tab_id),
-                Rc::clone(&self.pending_menu_actions),
-            );
+            entries.push(MenuEntry::Item(
+                MenuItem::new("close_other", ctx.text("window.pane.close_other_tabs"))
+                    .icon(IconName::XCircle),
+            ));
         }
 
-        let dismiss_theme = Arc::clone(&ctx.ui.theme);
-        let dismissed = Rc::clone(&self.dismissed_popups);
-        let anchor = LogicalRect::new(pointer_pos.x, pointer_pos.y, px(1.0), px(1.0));
-        let popup_id = ctx.ui.window.open_owned_popup(
-            overlay,
-            trigger,
-            PopupKind::Popover,
-            Some(PopupPlacement {
-                anchor,
-                side: PopupSide::Bottom,
-                align: PopupAlign::Start,
-                offset: 2.0,
-                margin: 6.0,
-            }),
-            Some(Box::new(move |pid, win: &mut Window| {
-                OverlayTransition::animate_exit_and_remove(
-                    win,
-                    overlay,
-                    &dismiss_theme,
-                    OverlayDirection::FromTop,
-                );
-                dismissed.borrow_mut().push(pid);
-            })),
+        let queue = Rc::clone(&self.pending_menu_actions);
+        let tid = tab_id;
+        let handle = ContextMenu::new(entries).min_width(px(164.0)).open_at(
+            &mut ctx.ui,
+            pointer_pos,
+            move |id| {
+                let action = match id.as_str() {
+                    "pick" => Some(ContextMenuAction::PickInstrument(tid.clone())),
+                    "pin" => Some(ContextMenuAction::PinTab(tid.clone())),
+                    "close" => Some(ContextMenuAction::CloseTab(tid.clone())),
+                    "close_other" => Some(ContextMenuAction::CloseOtherTabs(tid.clone())),
+                    _ => None,
+                };
+                if let Some(act) = action {
+                    queue.borrow_mut().push(act);
+                }
+            },
         );
-        self.context_menu = Some(ActiveTabContextMenu {
-            root: overlay,
-            popup_id,
-        });
+        self.context_menu = Some(handle);
     }
 }
 
@@ -1348,46 +1272,4 @@ fn strip_config(ctx: &WidgetContext<'_>) -> PaneTabStripConfig {
         allow_detach: true,
         allow_single_detach: true,
     }
-}
-
-fn mount_context_menu_row(
-    ctx: &mut UiContext<'_>,
-    parent: NodeId,
-    icon: IconName,
-    label: SmolStr,
-    action: ContextMenuAction,
-    queue: Rc<RefCell<Vec<ContextMenuAction>>>,
-) {
-    let row_h = ctx.theme.density.row_height;
-    let p = ctx.theme.palette;
-    let row = ctx.mount_box(
-        parent,
-        LayoutStyle::default()
-            .row()
-            .width_percent(1.0)
-            .height(row_h)
-            .padding(LogicalEdges::xy(px(8.0), px(0.0)))
-            .align_center()
-            .gap(px(8.0), px(0.0)),
-        VisualStyle::default().with_radius(ctx.theme.radius.control),
-    );
-    ctx.set_cursor(row, Cursor::Pointer);
-    ctx.set_focusable(row, FocusPolicy::TabStop);
-    ctx.set_a11y(row, accesskit::Role::MenuItem, label.clone(), None);
-    attach_row_motion(ctx, row, Color::TRANSPARENT, false);
-
-    let item_icon = Icon::new(icon)
-        .size(px(CONTEXT_MENU_ICON_PX))
-        .color(p.text_secondary)
-        .mount(ctx, row);
-    ctx.window.set_pointer_transparent(item_icon, true);
-
-    let mut ts = ctx.theme.text_style(TextRole::Body, p.text_primary);
-    ts.wrap = TextWrap::NoWrap;
-    let item_text = ctx.mount_text_styled(row, label, ts, LayoutStyle::default().flex_shrink(0.0));
-    ctx.window.set_pointer_transparent(item_text, true);
-
-    wire_click_handler(ctx, row, false, move || {
-        queue.borrow_mut().push(action.clone());
-    });
 }

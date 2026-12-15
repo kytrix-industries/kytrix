@@ -5,7 +5,7 @@ use smol_str::SmolStr;
 use ui::{
     headless::HeadlessBackend,
     math::{LogicalRect, LogicalSize, px},
-    theme::{Density, MarketColorScheme},
+    theme::MarketColorScheme,
 };
 use widget::{
     descriptor::{InstrumentKindFilter, InstrumentRole, WidgetCategory},
@@ -198,7 +198,6 @@ fn all_23_widgets_mount_render_switch_theme_and_locale_and_settle_idle_headlessl
         assert_not_blank(&en_frame);
 
         harness.set_market_scheme(MarketColorScheme::Asia);
-        harness.set_density(Density::Compact);
         harness.set_language(Locale::ZhCn);
         harness.pump_frames(2, 16.6);
         let zh_frame = harness.readback();
@@ -213,7 +212,6 @@ fn all_23_widgets_mount_render_switch_theme_and_locale_and_settle_idle_headlessl
         assert_no_visible_text_overlap(harness.window());
 
         harness.set_market_scheme(MarketColorScheme::International);
-        harness.set_density(Density::Balanced);
         harness.set_language(Locale::En);
         harness.pump_until_idle(60);
     }

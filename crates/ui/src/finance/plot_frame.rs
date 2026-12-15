@@ -1,14 +1,12 @@
 use smol_str::SmolStr;
 
 use crate::{
+    app::LocalLayer,
     chart::{ChartContent, ChartLayer, PolylineLayer},
     color::Color,
-    kit::{
-        context::{UiContext, col_g, row_c},
-        surface::GlassOverlay,
-    },
+    kit::context::{UiContext, col_g, row_c},
     math::{LogicalEdges, LogicalPoint, px},
-    theme::{TextRole, clamp_f32, clamp_f64},
+    theme::{OverlaySurfaceRole, TextRole, clamp_f32, clamp_f64},
     tree::NodeId,
 };
 
@@ -196,22 +194,22 @@ pub fn mount_clamped_tooltip(
         (pl.anchor_x - 12.0 - tip_w).max(6.0)
     };
     let y = clamp_f32(pl.anchor_y, 6.0, (pl.container_h - tip_h - 6.0).max(6.0));
-    let card = GlassOverlay::new()
-        .layout(
-            col_g(3.0)
-                .absolute()
-                .inset_xy(px(x), px(y))
-                .width(px(tip_w))
-                .padding(LogicalEdges::all(px(8.0))),
-        )
-        .z_index(110)
-        .mount(ctx, parent);
+    let card = ctx.mount_overlay_surface(
+        parent,
+        OverlaySurfaceRole::GlassFloating,
+        col_g(3.0)
+            .absolute()
+            .inset_xy(px(x), px(y))
+            .width(px(tip_w))
+            .padding(LogicalEdges::all(px(8.0))),
+    );
+    ctx.set_local_layer(card, LocalLayer::Hud);
     ctx.set_pointer_transparent(card);
     let p = ctx.theme.palette;
-    ctx.text(card, title, TextRole::Micro, p.text_muted);
+    ctx.text(card, title, TextRole::Meta, p.text_muted);
     for line in lines {
         let row = ctx.mount_box_plain(card, row_c(0.0).width_percent(1.0).justify_between());
-        ctx.text(row, line.label.clone(), TextRole::Micro, p.text_secondary);
+        ctx.text(row, line.label.clone(), TextRole::Meta, p.text_secondary);
         ctx.text(row, line.value.clone(), TextRole::Numeric, line.color);
     }
     card

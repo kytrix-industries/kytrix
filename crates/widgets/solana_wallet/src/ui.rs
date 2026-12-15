@@ -13,10 +13,10 @@ use ui::{
         virtual_list::{ScrollCallback, VirtualList, VirtualListModel},
     },
     kit::{context::UiContext, icon::IconName, surface::EmptyState},
-    math::{LogicalEdges, LogicalPx, px},
+    math::{LogicalEdges, px},
     runtime::types::Dispatcher,
     style::{LayoutStyle, VisualStyle},
-    text::shaper::{TextAlign, TextOverflow, TextStyle, TextWrap},
+    text::shaper::{TextAlign, TextOverflow, TextWrap},
     theme::{ControlSize, SurfaceRole, TextRole},
     tree::NodeId,
 };
@@ -178,13 +178,20 @@ pub fn render_body(ctx: &mut UiContext<'_>, body_slot: NodeId, state: &mut BodyR
     };
     let transfers = state.transfers;
 
+    let visible_range = model.visible_range();
+    let max_on_screen = (model.viewport_height.value() / TRANSFER_ROW_HEIGHT).ceil() as usize;
+    let flash_end = visible_range
+        .start
+        .saturating_add(max_on_screen)
+        .min(visible_range.end);
     VirtualList::new(state.lang.text("widget.solana_wallet.scroll_transfers"))
         .separators(false)
         .mount(ctx, root, &model, on_scroll, |ctx, slot, idx| {
             let Some(transfer) = transfers.get(idx) else {
                 return;
             };
-            mount_transfer_row(ctx, slot, transfer, &env);
+            let row_visible = idx >= visible_range.start && idx < flash_end;
+            mount_transfer_row(ctx, slot, transfer, row_visible, &env);
         });
 
     clear_subtree_layout_cache(ctx, body_slot);
@@ -203,6 +210,7 @@ fn mount_transfer_row(
     ctx: &mut UiContext<'_>,
     slot: NodeId,
     transfer: &WalletTransfer,
+    row_visible: bool,
     env: &TransferRenderEnv<'_>,
 ) {
     let palette = ctx.theme.palette;
@@ -245,7 +253,10 @@ fn mount_transfer_row(
         VisualStyle::default(),
     );
 
-    if env.pending_flashes.contains(&transfer.event_id) && !ctx.theme.config.reduce_motion {
+    if row_visible
+        && env.pending_flashes.contains(&transfer.event_id)
+        && !ctx.theme.config.reduce_motion
+    {
         ctx.trigger_tick_flash(content, direction != TransferDirection::Outgoing);
     }
 
@@ -299,7 +310,7 @@ fn mount_transfer_row(
         left_group,
         amount_text,
         MonoTextSpec {
-            size: px(12.5),
+            role: TextRole::Numeric,
             weight: 600,
             color: amount_color,
             align: TextAlign::Start,
@@ -321,7 +332,7 @@ fn mount_transfer_row(
         right_group,
         time_text,
         MonoTextSpec {
-            size: px(10.5),
+            role: TextRole::NumericCompact,
             weight: 400,
             color: palette.text_muted,
             align: TextAlign::End,
@@ -431,7 +442,7 @@ fn mount_address_line(
         line,
         spec.address.clone(),
         MonoTextSpec {
-            size: px(11.0),
+            role: TextRole::Code,
             weight: if spec.is_monitored { 600 } else { 400 },
             color: if spec.is_monitored {
                 palette.text_primary
@@ -488,7 +499,7 @@ fn mount_address_line(
 }
 
 pub struct MonoTextSpec {
-    pub size: LogicalPx,
+    pub role: TextRole,
     pub weight: u16,
     pub color: Color,
     pub align: TextAlign,
@@ -501,14 +512,10 @@ pub fn mount_mono_text(
     text: SmolStr,
     spec: MonoTextSpec,
 ) -> NodeId {
-    let mut style = TextStyle::default()
-        .with_size(spec.size)
-        .with_weight(spec.weight)
-        .with_color(spec.color)
-        .with_tabular_nums(true)
-        .with_wrap(TextWrap::NoWrap);
-    style.font_family = SmolStr::new_static("monospace");
+    let mut style = ctx.theme.text_style(spec.role, spec.color);
+    style.font_weight = spec.weight;
     style.align = spec.align;
+    style.wrap = TextWrap::NoWrap;
     style.overflow = TextOverflow::Ellipsis;
     style.max_lines = Some(1);
     let layout = if spec.grow {

@@ -84,7 +84,12 @@ pub fn assert_contained_within(window: &Window, child: NodeId, container: NodeId
 }
 
 pub fn assert_no_visible_text_overlap(window: &Window) {
-    let texts: Vec<(DomDumpNode, [f32; 4])> = dump_dom_nodes(window)
+    let all_nodes = dump_dom_nodes(window);
+    let node_map: ahash::AHashMap<NodeId, (Option<NodeId>, i32)> = all_nodes
+        .iter()
+        .map(|n| (n.id, (n.parent, n.z_index)))
+        .collect();
+    let texts: Vec<(DomDumpNode, [f32; 4])> = all_nodes
         .into_iter()
         .filter(|n| {
             n.visible
@@ -103,7 +108,7 @@ pub fn assert_no_visible_text_overlap(window: &Window) {
             if a.z_index != b.z_index {
                 continue;
             }
-            if has_higher_z_ancestor(window, a.id) != has_higher_z_ancestor(window, b.id) {
+            if has_higher_z_ancestor(&node_map, a.id) != has_higher_z_ancestor(&node_map, b.id) {
                 continue;
             }
             let ox = ar[2].min(br[2]) - ar[0].max(br[0]);
@@ -148,14 +153,16 @@ fn clipped_text_rect(window: &Window, node: &DomDumpNode) -> Option<[f32; 4]> {
     ((x1 - x0) > 1.0 && (y1 - y0) > 1.0).then_some([x0, y0, x1, y1])
 }
 
-fn has_higher_z_ancestor(window: &Window, mut node: NodeId) -> i32 {
+fn has_higher_z_ancestor(
+    node_map: &ahash::AHashMap<NodeId, (Option<NodeId>, i32)>,
+    mut node: NodeId,
+) -> i32 {
     let mut best = 0i32;
-    loop {
-        let z = window.z_index(node);
+    while let Some(&(parent, z)) = node_map.get(&node) {
         if z > best {
             best = z;
         }
-        let Some(p) = window.parent(node) else {
+        let Some(p) = parent else {
             break;
         };
         node = p;

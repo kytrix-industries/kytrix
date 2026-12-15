@@ -362,6 +362,7 @@ impl VirtualListState {
 #[derive(Default)]
 pub struct ScrollStore {
     containers: AHashMap<NodeId, ScrollState>,
+    mutated: Vec<NodeId>,
 }
 
 impl ScrollStore {
@@ -376,6 +377,7 @@ impl ScrollStore {
     }
     pub fn remove_node(&mut self, node: NodeId) {
         self.containers.remove(&node);
+        self.mutated.retain(|&n| n != node);
     }
     pub fn get(&self, node: NodeId) -> Option<&ScrollState> {
         self.containers.get(&node)
@@ -387,6 +389,14 @@ impl ScrollStore {
         self.containers
             .get(&node)
             .map_or(LogicalPoint::ZERO, |s| s.offset)
+    }
+    pub(crate) fn mark_mutated(&mut self, node: NodeId) {
+        if !self.mutated.contains(&node) {
+            self.mutated.push(node);
+        }
+    }
+    pub(crate) fn take_mutated(&mut self) -> Vec<NodeId> {
+        std::mem::take(&mut self.mutated)
     }
 }
 

@@ -10,10 +10,10 @@ use ui::{
         button::{Button, ButtonTone, IconButton},
         feedback::{AlertBanner, Badge, BadgeTone, Spinner},
         input::TextInput,
-        overlay::Dialog,
+        overlay::{ModalHandle, ModalPreset, ModalShell},
         virtual_list::{ScrollCallback, VirtualList, VirtualListModel},
     },
-    interaction::PopupId,
+    interaction::{EventPhase, Propagation},
     kit::{
         context::UiContext,
         icon::IconName,
@@ -56,9 +56,7 @@ struct DialogRenderEnv<'a> {
 }
 
 struct MountedManageDialog {
-    scrim_node: NodeId,
-    body_slot: NodeId,
-    popup_id: PopupId,
+    handle: ModalHandle,
     input_text_node: Option<NodeId>,
     ignore_dismiss: Rc<Cell<bool>>,
 }
@@ -141,11 +139,7 @@ impl ManageAddressesDialog {
             return;
         };
         mounted.ignore_dismiss.set(true);
-        ctx.window.discard_popup(mounted.popup_id);
-        if ctx.window.is_alive(mounted.scrim_node) {
-            clear_subtree_layout_cache(ctx, mounted.scrim_node);
-            ctx.window.remove_node(mounted.scrim_node);
-        }
+        ctx.window.close_overlay_immediately(mounted.handle.id());
         ctx.window.mark_scene_dirty();
     }
 
@@ -170,45 +164,47 @@ impl ManageAddressesDialog {
             let (win_w, _win_h) = root_window_size(ctx);
             let dialog_w = (win_w - 40.0).clamp(360.0, 620.0);
 
-            let cancel_actions = Rc::clone(actions);
-            let cancel_wake = dispatcher.clone();
             let ignore_dismiss = Rc::new(Cell::new(false));
             let dismiss_flag = Rc::clone(&ignore_dismiss);
             let dismiss_actions = Rc::clone(actions);
             let dismiss_wake = dispatcher.clone();
 
-            let root = ctx.root();
-            let (scrim_node, body_slot, popup_id) =
-                Dialog::new(lang.text("widget.solana_wallet.dialog_title"))
-                    .width(px(dialog_w))
-                    .cancel_label(lang.text("common.close"))
-                    .show_confirm(false)
-                    .dismissible(true)
-                    .mount_with(
-                        ctx,
-                        root,
-                        || {},
-                        move || {
-                            cancel_actions
+            let handle = ModalShell::new(lang.text("widget.solana_wallet.dialog_title"))
+                .preset(ModalPreset::Form)
+                .width(px(dialog_w))
+                .show_footer(true)
+                .dismissible(true)
+                .mount(
+                    ctx,
+                    Some(Box::new(move |_, _| {
+                        if !dismiss_flag.get() {
+                            dismiss_actions
                                 .borrow_mut()
                                 .push(UiAction::CloseManageDialog);
-                            cancel_wake.wake();
-                        },
-                        Some(Box::new(move |_, _| {
-                            if !dismiss_flag.get() {
-                                dismiss_actions
-                                    .borrow_mut()
-                                    .push(UiAction::CloseManageDialog);
-                                dismiss_wake.wake();
-                            }
-                        })),
-                    );
-            clear_subtree_layout_cache(ctx, scrim_node);
+                            dismiss_wake.wake();
+                        }
+                    })),
+                );
+            if let Some(footer) = handle.footer() {
+                let pid = handle.id();
+                let close_flag = Rc::new(Cell::new(false));
+                let cf = Rc::clone(&close_flag);
+                let close_btn = Button::new(lang.text("common.close"))
+                    .tone(ButtonTone::Default)
+                    .size(ControlSize::Sm)
+                    .mount_with(ctx, footer, move || cf.set(true));
+                ctx.window
+                    .on_event(close_btn.root(), EventPhase::Target, move |_, win| {
+                        if close_flag.replace(false) {
+                            win.dismiss_overlay(pid);
+                        }
+                        Propagation::Continue
+                    });
+            }
+            clear_subtree_layout_cache(ctx, handle.scrim());
 
             self.mounted = Some(MountedManageDialog {
-                scrim_node,
-                body_slot,
-                popup_id,
+                handle,
                 input_text_node: None,
                 ignore_dismiss,
             });
@@ -224,7 +220,7 @@ impl ManageAddressesDialog {
                     .input_text_node
                     .is_some_and(|node| ctx.window.focused_node() == Some(node));
             }
-            let body_slot = mounted.body_slot;
+            let body_slot = mounted.handle.body();
             let env = DialogRenderEnv {
                 snapshot,
                 actions,
@@ -310,7 +306,7 @@ impl ManageAddressesDialog {
             ctx.mount_text(
                 header,
                 lang.text("widget.solana_wallet.dialog_title"),
-                TextRole::Label,
+                TextRole::SectionTitle,
                 ctx.theme.palette.text_secondary,
                 LayoutStyle::default().flex_grow(1.0).min_width(px(0.0)),
             );
@@ -365,7 +361,7 @@ impl ManageAddressesDialog {
             .as_ref()
             .is_some_and(SelectionFeedback::is_validation_error);
         let input_disabled = !snapshot.signed_in || snapshot.mutating;
-        let (_, input_text_node) = TextInput::new(self.input_text.clone())
+        let input_handle = TextInput::new(self.input_text.clone())
             .placeholder(placeholder.clone())
             .size(ControlSize::Sm)
             .a11y_label(placeholder)
@@ -386,6 +382,7 @@ impl ManageAddressesDialog {
                     submit_wake.wake();
                 },
             );
+        let input_text_node = input_handle.text_node();
         if let Some(mut content) = ctx.window.text_content(input_text_node).cloned()
             && let Some(style) = content.style_override.as_mut()
         {
@@ -563,7 +560,7 @@ impl ManageAddressesDialog {
                             inner,
                             selection.address.clone(),
                             MonoTextSpec {
-                                size: px(11.5),
+                                role: TextRole::Code,
                                 weight: 500,
                                 color: palette.text_primary,
                                 align: TextAlign::Start,

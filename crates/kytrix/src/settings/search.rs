@@ -39,7 +39,7 @@ pub const SETTINGS_NAV_ITEMS: [SettingsNavItem; 7] = [
         title_key: "settings_ui.appearance.title",
         fallback_en: "Appearance",
         fallback_zh: "外观与界面",
-        keywords: "appearance theme language market color green red asia international density compact balanced comfortable reduce motion 外观 主题 语言 涨跌 颜色 密度 紧凑 平衡 舒适 动效",
+        keywords: "appearance theme language market color green red asia international reduce motion 外观 主题 语言 涨跌 颜色 动效",
     },
     SettingsNavItem {
         id: SettingsPageId::TimeZone,

@@ -11,13 +11,13 @@ use ui::{
         feedback::{AlertBanner, AlertTone, Badge, BadgeTone, ProgressBar, RatioBar, Spinner},
         markdown::MarkdownView,
         navigation::ScrollArea,
-        overlay::Dialog,
-        select::{Select, SelectOption, SelectTone},
+        overlay::{ConfirmDialog, HoverCard, Popover},
+        select::{Combobox, Select, SelectOption, SelectTone},
         tabs::{TabBar, TabItem, TabStyle},
         toggle::{CheckState, Checkbox, Switch},
         virtual_list::{VirtualList, VirtualListModel},
     },
-    event::{InputKind, KeyCode, Modifiers, PointerButton, ScrollDelta, ScrollPhase},
+    event::{InputKind, KeyCode, KeyState, Modifiers, PointerButton, ScrollDelta, ScrollPhase},
     headless::{HeadlessApp, HeadlessBackend},
     interaction::{PopupAlign, PopupSide},
     kit::{context::UiContext, icon::IconName, surface::CanvasRoot},
@@ -67,7 +67,8 @@ fn buttons_icon_buttons_segmented_and_feedback_full_coverage() {
             .trailing_icon(IconName::ChevronDown)
             .full_width(true)
             .tabular(true)
-            .mount(&mut ctx, root);
+            .mount(&mut ctx, root)
+            .root();
         for tone in [
             ButtonTone::Primary,
             ButtonTone::Default,
@@ -258,7 +259,8 @@ fn menu_tabs_select_and_virtual_list_full_coverage() {
             .width(px(120.0))
             .popup_min_width(px(160.0))
             .animate_enter(false)
-            .mount(&mut ctx, root);
+            .mount(&mut ctx, root)
+            .root();
         Select::new(vec![SelectOption::new("x", "X")], None)
             .disabled(true)
             .mount(&mut ctx, root);
@@ -270,7 +272,8 @@ fn menu_tabs_select_and_virtual_list_full_coverage() {
             Some(0),
         )
         .animate_enter(false)
-        .mount(&mut ctx, root);
+        .mount(&mut ctx, root)
+        .root();
         let s_trig = Select::new(
             vec![
                 SelectOption::new("a", "Alpha").meta("m1"),
@@ -278,7 +281,8 @@ fn menu_tabs_select_and_virtual_list_full_coverage() {
             ],
             None,
         )
-        .mount_with(&mut ctx, root, move |i| sp.borrow_mut().push(i));
+        .mount_with(&mut ctx, root, move |i| sp.borrow_mut().push(i))
+        .root();
         let s_custom_trig = Select::new(
             vec![
                 SelectOption::new("c1", "One"),
@@ -286,7 +290,8 @@ fn menu_tabs_select_and_virtual_list_full_coverage() {
             ],
             Some(0),
         )
-        .mount(&mut ctx, root);
+        .mount(&mut ctx, root)
+        .root();
         ctx.set_a11y(
             s_custom_trig,
             accesskit::Role::ComboBox,
@@ -362,6 +367,13 @@ fn menu_tabs_select_and_virtual_list_full_coverage() {
     assert!(app.window(win).unwrap().has_open_popups());
     app.key_tap(win, KeyCode::ArrowDown, Modifiers::empty());
     app.key_tap(win, KeyCode::ArrowUp, Modifiers::empty());
+    app.key_tap(win, KeyCode::Enter, Modifiers::empty());
+    app.step_window(win, 160.0).expect("sel enter commit");
+    assert!(!app.window(win).unwrap().has_open_popups());
+
+    app.click(win, stp.x.value(), stp.y.value());
+    app.step_window(win, 16.0).expect("sel reopen");
+    assert!(app.window(win).unwrap().has_open_popups());
     app.key_tap(win, KeyCode::KeyQ, Modifiers::empty());
     {
         let w = app.window_mut(win).unwrap();
@@ -373,7 +385,7 @@ fn menu_tabs_select_and_virtual_list_full_coverage() {
     assert!(!app.window(win).unwrap().has_open_popups());
 
     app.click(win, stp.x.value(), stp.y.value());
-    app.step_window(win, 16.0).expect("sel reopen");
+    app.step_window(win, 16.0).expect("sel reopen 2");
     assert!(app.window(win).unwrap().has_open_popups());
     app.click(win, stp.x.value(), stp.y.value());
     app.step_window(win, 160.0)
@@ -383,29 +395,35 @@ fn menu_tabs_select_and_virtual_list_full_coverage() {
     app.click(win, stp.x.value(), stp.y.value());
     app.step_window(win, 16.0).expect("sel reopen pick");
     let open_list = app.window(win).unwrap().top_popup_root().unwrap();
-    let first_opt = app.window(win).unwrap().first_child(open_list).unwrap();
+    let first_opt = {
+        let w = app.window(win).unwrap();
+        let outer = w.first_child(open_list).unwrap();
+        let vp = w.first_child(outer).unwrap();
+        let items_col = w.first_child(vp).unwrap();
+        w.first_child(items_col).unwrap()
+    };
     let fop = center_of(&app, win, first_opt);
     app.click(win, fop.x.value(), fop.y.value());
     app.step_window(win, 160.0).expect("sel pick exit");
-    assert_eq!(sel_picks.borrow().as_slice(), &[1, 0, 0]);
+    assert_eq!(sel_picks.borrow().as_slice(), &[0, 0, 0]);
 
     let sc_pt = center_of(&app, win, sel_custom_a11y_trigger);
     app.click(win, sc_pt.x.value(), sc_pt.y.value());
     app.step_window(win, 16.0).expect("custom select open");
     let custom_list = app.window(win).unwrap().top_popup_root().unwrap();
-    let second_opt = app
-        .window(win)
-        .unwrap()
-        .children(custom_list)
-        .last()
-        .copied()
-        .unwrap();
+    let second_opt = {
+        let w = app.window(win).unwrap();
+        let outer = w.first_child(custom_list).unwrap();
+        let vp = w.first_child(outer).unwrap();
+        let items_col = w.first_child(vp).unwrap();
+        w.children(items_col).last().copied().unwrap()
+    };
     let sop = center_of(&app, win, second_opt);
     app.click(win, sop.x.value(), sop.y.value());
     app.step_window(win, 160.0).expect("custom select exit");
     {
         let w = app.window(win).unwrap();
-        assert_eq!(w.a11y_label(sel_custom_a11y_trigger), Some("Custom Label"));
+        assert_eq!(w.a11y_label(sel_custom_a11y_trigger), Some("Two"));
         assert_eq!(w.a11y_value(sel_custom_a11y_trigger), Some("Two"));
     }
 
@@ -483,50 +501,82 @@ fn navigation_overlays_toggles_and_markdown_full_coverage() {
 
     app.step_window(win, 16.0).expect("step");
 
-    let (dlg_scrim, dlg_modal, dlg_pid) = {
+    let dlg_handle = {
         let w = app.window_mut(win).expect("win");
         let mut ctx = UiContext::new(w, Arc::clone(&theme));
-        let win_root = ctx.root();
 
-        let (_, _, nd_pid) = Dialog::new("NonDismiss")
-            .width(px(300.0))
+        let nd_handle = ConfirmDialog::new("NonDismiss")
             .dismissible(false)
             .show_confirm(false)
             .animate_enter(false)
             .cancel_label("Close")
-            .mount_with(&mut ctx, win_root, || {}, || {}, None);
-        ctx.window.discard_popup(nd_pid);
-        let (scrim, _, pid) = Dialog::new("FullDlg")
+            .mount_with(&mut ctx, || {}, || {}, None);
+        ctx.window.close_overlay_immediately(nd_handle.id());
+        ConfirmDialog::new("FullDlg")
             .description("Desc")
             .confirm_label("Yes", ButtonTone::Primary)
             .cancel_label("No")
-            .width(px(320.0))
             .dismissible(true)
             .mount_with(
                 &mut ctx,
-                win_root,
                 move || de1.borrow_mut().push("confirm"),
                 move || de2.borrow_mut().push("cancel"),
                 None,
-            );
-        let modal = ctx.window.first_child(scrim).unwrap();
-        (scrim, modal, pid)
+            )
     };
-    app.step_window(win, 16.0).expect("overlays mounted");
+    let dlg_modal = dlg_handle.panel();
+    app.step_window(win, 200.0).expect("overlays mounted");
 
-    let (hdr_close, cancel_btn, confirm_btn) = {
+    let confirm_btn = {
         let w = app.window(win).unwrap();
-        let hdr = w.first_child(dlg_modal).unwrap();
-        let hdr_last = w.children(hdr).last().copied().unwrap();
         let footer = w.children(dlg_modal).last().copied().unwrap();
         let c_btn = w.first_child(footer).unwrap();
-        let ok_btn = w.next_sibling(c_btn).unwrap();
-        (hdr_last, c_btn, ok_btn)
+        w.next_sibling(c_btn).unwrap()
     };
-    for btn in [hdr_close, cancel_btn, confirm_btn] {
-        let p = center_of(&app, win, btn);
-        app.click(win, p.x.value(), p.y.value());
-    }
+    let p_confirm = center_of(&app, win, confirm_btn);
+    app.click(win, p_confirm.x.value(), p_confirm.y.value());
+    app.step_window(win, 200.0).expect("confirm close");
+
+    let de3 = Rc::clone(&dialog_events);
+    let dlg_cancel = {
+        let w = app.window_mut(win).expect("win");
+        let mut ctx = UiContext::new(w, Arc::clone(&theme));
+        ConfirmDialog::new("CancelDlg")
+            .cancel_label("No")
+            .animate_enter(false)
+            .mount_with(
+                &mut ctx,
+                || {},
+                move || de3.borrow_mut().push("cancel"),
+                None,
+            )
+    };
+    app.step_window(win, 16.0).expect("cancel dlg mounted");
+    let cancel_btn = {
+        let w = app.window(win).unwrap();
+        let footer = w.children(dlg_cancel.panel()).last().copied().unwrap();
+        w.first_child(footer).unwrap()
+    };
+    let p_cancel = center_of(&app, win, cancel_btn);
+    app.click(win, p_cancel.x.value(), p_cancel.y.value());
+    app.step_window(win, 200.0).expect("cancel close");
+
+    let dlg_hdr = {
+        let w = app.window_mut(win).expect("win");
+        let mut ctx = UiContext::new(w, Arc::clone(&theme));
+        ConfirmDialog::new("HdrDlg")
+            .dismissible(true)
+            .animate_enter(false)
+            .mount_with(&mut ctx, || {}, || {}, None)
+    };
+    app.step_window(win, 16.0).expect("hdr dlg mounted");
+    let hdr_close = {
+        let w = app.window(win).unwrap();
+        let hdr = w.first_child(dlg_hdr.panel()).unwrap();
+        w.children(hdr).last().copied().unwrap()
+    };
+    let p_hdr = center_of(&app, win, hdr_close);
+    app.click(win, p_hdr.x.value(), p_hdr.y.value());
     app.inject_input(
         win,
         InputKind::PointerDown {
@@ -548,8 +598,10 @@ fn navigation_overlays_toggles_and_markdown_full_coverage() {
 
     {
         let w = app.window_mut(win).unwrap();
-        Dialog::dismiss(w, dlg_scrim, Some(dlg_modal), dlg_pid, &theme);
-        Dialog::dismiss(w, dlg_scrim, None, dlg_pid, &theme);
+        dlg_hdr.dismiss(w);
+        dlg_hdr.dismiss(w);
+        dlg_cancel.dismiss(w);
+        dlg_handle.dismiss(w);
     }
     app.step_window(win, 200.0).expect("dismissed");
 
@@ -705,7 +757,8 @@ fn select_ghost_top_scrollable_and_hidpi_popup_no_drift() {
             .popup_side(PopupSide::Bottom)
             .popup_align(PopupAlign::Start)
             .animate_enter(false)
-            .mount_with(&mut ctx, top_bar, move |i| p_top.borrow_mut().push(i));
+            .mount_with(&mut ctx, top_bar, move |i| p_top.borrow_mut().push(i))
+            .root();
 
         let ticker = ctx.mount_text(
             root,
@@ -737,7 +790,8 @@ fn select_ghost_top_scrollable_and_hidpi_popup_no_drift() {
             .popup_side(PopupSide::Top)
             .popup_align(PopupAlign::End)
             .animate_enter(false)
-            .mount_with(&mut ctx, bot_bar, move |i| p_bot.borrow_mut().push(i));
+            .mount_with(&mut ctx, bot_bar, move |i| p_bot.borrow_mut().push(i))
+            .root();
 
         (top_s, bot_s, ticker)
     };
@@ -754,7 +808,13 @@ fn select_ghost_top_scrollable_and_hidpi_popup_no_drift() {
             .unwrap()
             .top_popup_root()
             .expect("popup open");
-        let first_row = app.window(win).unwrap().first_child(popup).unwrap();
+        let (vp, first_row) = {
+            let w = app.window(win).unwrap();
+            let outer = w.first_child(popup).unwrap();
+            let vp = w.first_child(outer).unwrap();
+            let items_col = w.first_child(vp).unwrap();
+            (vp, w.first_child(items_col).unwrap())
+        };
         let initial_popup_y = app
             .window(win)
             .unwrap()
@@ -801,16 +861,15 @@ fn select_ghost_top_scrollable_and_hidpi_popup_no_drift() {
             );
         }
 
-        let max_scroll_y = app.window(win).unwrap().scroll_max_offset(popup).y.value();
+        let max_scroll_y = app.window(win).unwrap().scroll_max_offset(vp).y.value();
         assert!(
             max_scroll_y > 20.0,
             "{label} long select menu should be vertically scrollable, got max_scroll_y={max_scroll_y}"
         );
 
         app.key_tap(win, KeyCode::ArrowDown, Modifiers::empty());
-        app.step_window(win, 16.0).expect("arrow down");
-        app.click(win, pt.x.value(), pt.y.value());
-        app.step_window(win, 16.0).expect("close");
+        app.key_tap(win, KeyCode::Enter, Modifiers::empty());
+        app.step_window(win, 16.0).expect("arrow down enter");
         assert!(!app.window(win).unwrap().has_open_popups());
     }
 
@@ -1022,8 +1081,8 @@ fn segmented_control_icon_and_custom_segments_zero_layout_and_a11y() {
         assert_eq!(w.a11y_label(custom_seg.root()), Some("Custom modes"));
         assert_eq!(readonly_custom.selected(), 0);
 
-        let dim_xs = theme.density.control_height(ControlSize::Xs).0;
-        let dim_sm = theme.density.control_height(ControlSize::Sm).0;
+        let dim_xs = ControlSize::Xs.height().0;
+        let dim_sm = ControlSize::Sm.height().0;
         for (idx, &btn) in icon_seg.buttons().iter().enumerate() {
             assert_eq!(w.a11y_role(btn), Some(accesskit::Role::RadioButton));
             let r = w.node_screen_rect(btn);
@@ -1156,4 +1215,378 @@ fn segmented_control_icon_and_custom_segments_zero_layout_and_a11y() {
         w.remove_node(root_node);
         assert!(!custom_seg.set_selected(w, 1, &theme));
     }
+}
+
+#[test]
+fn button_and_icon_button_loading_spinner_lifecycle() {
+    let mut app = HeadlessApp::new(HeadlessBackend::Auto);
+    let win = app
+        .create_window(
+            "btn-loading-spinner",
+            LogicalSize::new(px(480.0), px(320.0)),
+            ScaleFactor::ONE,
+        )
+        .expect("window");
+    let theme = Theme::dark();
+
+    let (mut btn_icon, mut btn_plain, mut ib_surf, mut ib_tint) = {
+        let w = app.window_mut(win).expect("win");
+        let mut ctx = UiContext::new(w, Arc::clone(&theme));
+        let root = CanvasRoot::mount(
+            &mut ctx,
+            LayoutStyle::default()
+                .column()
+                .padding(LogicalEdges::all(px(8.0)))
+                .gap(px(0.0), px(6.0)),
+        );
+        let bi = Button::new("Save")
+            .leading_icon(IconName::Check)
+            .loading(true)
+            .mount(&mut ctx, root);
+        let bp = Button::new("Plain").mount(&mut ctx, root);
+        let is = IconButton::new(IconName::Refresh, "Reload")
+            .loading(true)
+            .mount(&mut ctx, root);
+        let it = IconButton::new(IconName::Refresh, "ReloadTint")
+            .style(IconButtonStyle::TintOnly)
+            .loading(true)
+            .mount(&mut ctx, root);
+        (bi, bp, is, it)
+    };
+
+    app.step_window(win, 16.0).expect("step");
+
+    let w = app.window_mut(win).expect("win");
+    let bi_slot = w.first_child(btn_icon.root()).unwrap();
+    assert!(btn_icon.loading());
+    assert!(w.first_child(bi_slot).is_some());
+
+    assert!(btn_icon.set_tone(w, ButtonTone::Primary, &theme));
+    assert!(btn_icon.set_active(w, true, &theme));
+    assert!(btn_icon.set_disabled(w, true, &theme));
+    assert!(btn_icon.set_disabled(w, false, &theme));
+    assert!(w.first_child(bi_slot).is_some());
+
+    assert!(btn_icon.set_loading(w, false, &theme));
+    assert!(!btn_icon.loading());
+    assert!(w.first_child(bi_slot).is_none());
+
+    let bp_slot = w.first_child(btn_plain.root()).unwrap();
+    assert!(btn_plain.set_loading(w, true, &theme));
+    assert!(w.first_child(bp_slot).is_some());
+    assert!(btn_plain.set_loading(w, false, &theme));
+    assert!(w.first_child(bp_slot).is_none());
+
+    w.create_box(bp_slot, LayoutStyle::default(), VisualStyle::default())
+        .unwrap();
+    assert!(w.first_child(bp_slot).is_some());
+    assert!(btn_plain.set_tone(w, ButtonTone::Danger, &theme));
+    assert!(w.first_child(bp_slot).is_none());
+
+    let is_slot = w.children(ib_surf.root())[1];
+    assert!(ib_surf.loading());
+    assert!(w.first_child(is_slot).is_some());
+    assert!(ib_surf.set_tone(w, ButtonTone::Buy, &theme));
+    assert!(ib_surf.set_active(w, true, &theme));
+    assert!(ib_surf.set_disabled(w, true, &theme));
+    assert!(ib_surf.set_loading(w, false, &theme));
+    assert!(w.first_child(is_slot).is_none());
+    assert!(ib_surf.set_loading(w, true, &theme));
+    assert!(w.first_child(is_slot).is_some());
+    assert!(ib_surf.set_loading(w, false, &theme));
+
+    let it_slot = w.children(ib_tint.root())[1];
+    assert!(ib_tint.loading());
+    assert!(w.first_child(it_slot).is_some());
+    assert!(ib_tint.set_tone(w, ButtonTone::Danger, &theme));
+    assert!(ib_tint.set_active(w, true, &theme));
+    assert!(ib_tint.set_disabled(w, true, &theme));
+    assert!(ib_tint.set_loading(w, false, &theme));
+    assert!(w.first_child(it_slot).is_none());
+    w.create_box(it_slot, LayoutStyle::default(), VisualStyle::default())
+        .unwrap();
+    assert!(ib_tint.set_active(w, false, &theme));
+    assert!(w.first_child(it_slot).is_none());
+}
+
+fn mount_card_body(c: &mut UiContext<'_>, p: NodeId) {
+    c.mount_box(
+        p,
+        LayoutStyle::default().size(px(120.0), px(40.0)),
+        VisualStyle::default(),
+    );
+}
+
+#[test]
+fn persistent_hover_card_and_popover_lifecycle() {
+    let mut app = HeadlessApp::new(HeadlessBackend::Auto);
+    let win = app
+        .create_window(
+            "persistent-hover-card",
+            LogicalSize::new(px(640.0), px(480.0)),
+            ScaleFactor::ONE,
+        )
+        .expect("window");
+    let theme = Theme::dark();
+    let mut reduced_theme = (*theme).clone();
+    reduced_theme.config.reduce_motion = true;
+
+    let (
+        anchor_a,
+        anchor_b,
+        dead_anchor,
+        mut pop_default,
+        mut pop_sized,
+        mut hc_default,
+        mut hc_sized,
+    ) = {
+        let w = app.window_mut(win).expect("win");
+        let mut ctx = UiContext::new(w, Arc::clone(&theme));
+        let root = CanvasRoot::mount(
+            &mut ctx,
+            LayoutStyle::default()
+                .row()
+                .padding(LogicalEdges::all(px(16.0)))
+                .gap(px(24.0), px(0.0)),
+        );
+        let aa = Button::new("AnchorA").mount(&mut ctx, root).root();
+        let ab = Button::new("AnchorB").mount(&mut ctx, root).root();
+        let da = ctx.mount_box(
+            root,
+            LayoutStyle::default().size(px(20.0), px(20.0)),
+            VisualStyle::default(),
+        );
+        ctx.remove_node(da);
+
+        let pd = Popover::new().mount_persistent(&mut ctx, mount_card_body);
+        let ps = Popover::new()
+            .width(px(220.0))
+            .padding(LogicalEdges::all(px(10.0)))
+            .animate_enter(false)
+            .mount_persistent(&mut ctx, mount_card_body);
+        let hd = HoverCard::new().mount_persistent(&mut ctx, mount_card_body);
+        let hs = HoverCard::new()
+            .width(px(200.0))
+            .padding(LogicalEdges::all(px(8.0)))
+            .animate_enter(false)
+            .mount_persistent(&mut ctx, mount_card_body);
+        (aa, ab, da, pd, ps, hd, hs)
+    };
+
+    {
+        let w = app.window_mut(win).expect("win");
+        assert!(w.is_alive(hc_default.root()));
+        assert!(!hc_default.is_visible());
+        assert!(w.is_alive(pop_default.root()));
+        assert!(!pop_default.is_visible());
+
+        hc_default.hide(w, &theme);
+        hc_default.show_anchored(w, dead_anchor, &theme);
+        assert!(!hc_default.is_visible());
+
+        hc_default.show_anchored(w, anchor_a, &theme);
+        assert!(hc_default.is_visible());
+        pop_default.show_anchored(w, anchor_a, &theme);
+        assert!(pop_default.is_visible());
+    }
+
+    app.step_window(win, 16.0).expect("layout persistent cards");
+
+    {
+        let w = app.window_mut(win).expect("win");
+        hc_default.show_anchored(w, anchor_b, &theme);
+        assert!(hc_default.is_visible());
+        hc_default.hide(w, &theme);
+        assert!(!hc_default.is_visible());
+
+        hc_default.show_anchored(w, anchor_a, &reduced_theme);
+        assert!(hc_default.is_visible());
+        hc_default.hide(w, &reduced_theme);
+        assert!(!hc_default.is_visible());
+
+        w.set_reduce_motion(true);
+        hc_default.show_anchored(w, anchor_a, &theme);
+        assert!(hc_default.is_visible());
+        hc_default.hide(w, &theme);
+        assert!(!hc_default.is_visible());
+        w.set_reduce_motion(false);
+
+        hc_default.apply_theme(w, &reduced_theme);
+        hc_default.show_anchored(w, anchor_a, &theme);
+        assert!(hc_default.is_visible());
+        let hd_root = hc_default.root();
+        w.remove_node(hd_root);
+        hc_default.hide(w, &theme);
+        hc_default.show_anchored(w, anchor_a, &theme);
+        hc_default.apply_theme(w, &theme);
+        hc_default.unmount(w);
+        assert!(!hc_default.is_visible());
+
+        hc_sized.show_anchored(w, anchor_a, &theme);
+        assert!(hc_sized.is_visible());
+        hc_sized.hide(w, &theme);
+        assert!(!hc_sized.is_visible());
+        let hs_root = hc_sized.root();
+        hc_sized.unmount(w);
+        assert!(!w.is_alive(hs_root));
+        assert!(!hc_sized.is_visible());
+        hc_sized.unmount(w);
+
+        pop_default.hide(w, &theme);
+        pop_default.apply_theme(w, &theme);
+        pop_default.unmount(w);
+        pop_sized.show_anchored(w, anchor_b, &theme);
+        pop_sized.hide(w, &theme);
+        pop_sized.unmount(w);
+    }
+}
+
+#[test]
+fn combobox_query_edge_paths_and_virtual_list_hover_scrollbar() {
+    let mut app = HeadlessApp::new(HeadlessBackend::Auto);
+    let win = app
+        .create_window(
+            "combo-vl-edge",
+            LogicalSize::new(px(640.0), px(480.0)),
+            ScaleFactor::ONE,
+        )
+        .expect("window");
+    let theme = Theme::dark();
+
+    let (mut combo_h, vl_root) = {
+        let w = app.window_mut(win).expect("win");
+        let mut ctx = UiContext::new(w, Arc::clone(&theme));
+        let root = CanvasRoot::mount(
+            &mut ctx,
+            LayoutStyle::default()
+                .column()
+                .padding(LogicalEdges::all(px(16.0)))
+                .gap(px(0.0), px(12.0)),
+        );
+        let ch = Combobox::new(
+            vec![
+                SelectOption::new("btc", "Bitcoin"),
+                SelectOption::new("eth", "Ethereum"),
+                SelectOption::new("sol", "Solana"),
+            ],
+            Some(0),
+        )
+        .mount(&mut ctx, root);
+
+        let vl_model = VirtualListModel::uniform(20, px(24.0), px(72.0));
+        let (vr, _, _) = VirtualList::new("hover-sb").mount(
+            &mut ctx,
+            root,
+            &vl_model,
+            None,
+            |ctx, slot, idx| {
+                ctx.mount_text(
+                    slot,
+                    SmolStr::new(format!("row {idx}")),
+                    TextRole::Body,
+                    ctx.theme.palette.text_primary,
+                    LayoutStyle::default(),
+                );
+            },
+        );
+        (ch, vr)
+    };
+
+    app.step_window(win, 16.0).expect("layout");
+
+    let vl_thumb = *app.window(win).unwrap().children(vl_root).last().unwrap();
+    let vl_pt = center_of(&app, win, vl_root);
+    app.inject_input(
+        win,
+        InputKind::PointerMove {
+            position: vl_pt,
+            modifiers: Modifiers::empty(),
+        },
+    );
+    assert_eq!(
+        app.window(win).unwrap().node_motion(vl_thumb).opacity,
+        Some(1.0)
+    );
+    app.inject_input(
+        win,
+        InputKind::PointerDown {
+            position: vl_pt,
+            button: PointerButton::Primary,
+            modifiers: Modifiers::empty(),
+        },
+    );
+    app.inject_input(
+        win,
+        InputKind::PointerMove {
+            position: LogicalPoint::new(px(1.0), px(1.0)),
+            modifiers: Modifiers::empty(),
+        },
+    );
+    assert_eq!(
+        app.window(win).unwrap().node_motion(vl_thumb).opacity,
+        Some(0.0)
+    );
+
+    let st_node = {
+        let w = app.window_mut(win).unwrap();
+        assert!(combo_h.open(w, false));
+        w.focused_node().unwrap()
+    };
+    app.step_window(win, 16.0).expect("combo open");
+    {
+        let w = app.window_mut(win).unwrap();
+        w.set_editor_text(st_node, "eth");
+    }
+    app.key_tap(win, KeyCode::ArrowDown, Modifiers::empty());
+    app.step_window(win, 16.0).expect("combo sync editor diff");
+
+    {
+        let w = app.window_mut(win).unwrap();
+        let root_node = w.root();
+        w.reparent(st_node, root_node).unwrap();
+        assert!(combo_h.close(w));
+        assert!(w.is_alive(st_node));
+        assert_eq!(w.focused_node(), Some(st_node));
+    }
+    app.inject_input(
+        win,
+        InputKind::Key {
+            code: KeyCode::KeyS,
+            state: KeyState::Down,
+            modifiers: Modifiers::empty(),
+            repeat: false,
+            text: Some(SmolStr::new_static("s")),
+        },
+    );
+    {
+        let w = app.window_mut(win).unwrap();
+        w.remove_node(st_node);
+    }
+    app.step_window(win, 200.0).expect("combo exit settle");
+
+    let (panel2, st_node2) = {
+        let w = app.window_mut(win).unwrap();
+        assert!(combo_h.open(w, false));
+        (w.top_popup_root().unwrap(), w.focused_node().unwrap())
+    };
+    app.step_window(win, 16.0).expect("combo reopen");
+    let scroll_child = app.window(win).unwrap().children(panel2)[1];
+    let panel_pt = center_of(&app, win, scroll_child);
+    {
+        let w = app.window_mut(win).unwrap();
+        w.remove_node(st_node2);
+    }
+    app.inject_input(
+        win,
+        InputKind::PointerDown {
+            position: panel_pt,
+            button: PointerButton::Primary,
+            modifiers: Modifiers::empty(),
+        },
+    );
+    {
+        let w = app.window_mut(win).unwrap();
+        let _ = combo_h.close(w);
+    }
+    app.step_window(win, 200.0).expect("combo close2");
 }

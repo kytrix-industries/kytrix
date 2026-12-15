@@ -17,17 +17,6 @@ pub enum MarketColorScheme {
     Asia,
 }
 
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
-pub enum UiDensity {
-    #[serde(rename = "compact")]
-    Compact,
-    #[default]
-    #[serde(rename = "balanced")]
-    Balanced,
-    #[serde(rename = "comfortable")]
-    Comfortable,
-}
-
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct DataTimeZone(i8);
 
@@ -310,7 +299,6 @@ pub struct TranslationSettings {
 #[serde(default)]
 pub struct AppConfig {
     pub market_color_scheme: MarketColorScheme,
-    pub density: UiDensity,
     pub reduce_motion: bool,
     pub locale: Locale,
     pub data_time_zone: DataTimeZone,

@@ -88,7 +88,7 @@ impl VolumeHeatmapWidget {
         {
             return geom.world_rect.size;
         }
-        let header_h = ctx.ui.theme.density.header_height.value() + 1.0;
+        let header_h = ctx.ui.theme.chrome.pane_header.value() + 1.0;
         let banner_h = if self.has_loaded_snapshot && self.last_error.is_some() {
             ERROR_BANNER_ALLOWANCE_PX
         } else {

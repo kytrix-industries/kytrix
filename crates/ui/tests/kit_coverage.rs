@@ -2,6 +2,7 @@ use std::{cell::Cell, rc::Rc, sync::Arc};
 
 use bytes::Bytes;
 use ui::{
+    app::LocalLayer,
     color::Color,
     event::{InputKind, KeyCode, KeyState, Modifiers},
     headless::{HeadlessApp, HeadlessBackend},
@@ -13,17 +14,15 @@ use ui::{
             OverlayDirection, OverlayTransition, attach_button_motion, attach_input_motion,
             attach_row_motion, wire_click_handler,
         },
-        surface::{
-            CanvasRoot, ContentBox, EmptyState, GlassOverlay, GlassPanel, Separator, StatusBeacon,
-        },
+        surface::{CanvasRoot, ContentBox, EmptyState, GlassPanel, Separator, StatusBeacon},
     },
     math::{LogicalSize, ScaleFactor, px},
     reactive::ReactiveRuntime,
     resources::{DecodedImage, ImageContent, ResourceId},
     style::{LayoutStyle, VisualStyle},
     theme::{
-        ControlSize, Density, DensityMetrics, MarketColorScheme, SurfaceRole, TextRole, Theme,
-        ThemeConfig, ThemeSignal, blend_over, relative_luminance, wcag_contrast_ratio,
+        ControlSize, IconSize, MarketColorScheme, SurfaceRole, TextRole, Theme, ThemeConfig,
+        ThemeSignal, blend_over, relative_luminance, wcag_contrast_ratio,
     },
 };
 
@@ -47,9 +46,10 @@ fn theme_contrast_tokens_and_signal_full_coverage() {
     let theme = Theme::dark();
     for role in [
         SurfaceRole::Canvas,
+        SurfaceRole::ShellBar,
         SurfaceRole::GlassPanel,
-        SurfaceRole::GlassOverlay,
-        SurfaceRole::Content,
+        SurfaceRole::SectionCard,
+        SurfaceRole::InputWell,
         SurfaceRole::Control,
         SurfaceRole::FlatRow,
     ] {
@@ -59,23 +59,25 @@ fn theme_contrast_tokens_and_signal_full_coverage() {
     assert_ne!(theme.market_color(true), theme.market_color(false));
     assert_eq!(theme.series_color(0), theme.series_color(6));
 
-    for density in [Density::Compact, Density::Balanced, Density::Comfortable] {
-        let m = DensityMetrics::for_density(density);
-        for sz in [ControlSize::Xs, ControlSize::Sm, ControlSize::Md] {
-            assert!(m.control_height(sz).value() > 0.0);
-            assert!(m.control_pad_x(sz).value() > 0.0);
-            assert!(m.control_font_size(sz).value() > 0.0);
-        }
+    for sz in [ControlSize::Xs, ControlSize::Sm, ControlSize::Md] {
+        assert!(sz.height().value() > 0.0);
+        assert!(sz.pad_x().value() > 0.0);
+        assert!(sz.icon_size().px().value() > 0.0);
+    }
+    for isz in [IconSize::Xs, IconSize::Sm, IconSize::Md, IconSize::Lg] {
+        assert!(isz.px().value() > 0.0);
     }
     for role in [
-        TextRole::Kpi,
-        TextRole::Heading,
+        TextRole::DisplayKpi,
+        TextRole::ModalTitle,
+        TextRole::SectionTitle,
         TextRole::PanelTitle,
         TextRole::Body,
+        TextRole::ControlLabel,
+        TextRole::CompactLabel,
         TextRole::Numeric,
-        TextRole::Label,
+        TextRole::NumericCompact,
         TextRole::Meta,
-        TextRole::Micro,
         TextRole::Code,
     ] {
         let ts = theme.text_style(role, theme.palette.text_primary);
@@ -180,7 +182,7 @@ fn kit_context_icons_surfaces_and_interactive_full_coverage() {
         ctx.window.remove_node(dead);
         ctx.set_a11y(dead, accesskit::Role::GenericContainer, "dead", None);
         ctx.set_focusable(dead, ui::tree::FocusPolicy::TabStop);
-        ctx.set_z_index(dead, 1);
+        ctx.set_local_layer(dead, LocalLayer::Hud);
 
         Icon::new(IconName::Info).mount(&mut ctx, root);
         Icon::new(IconName::Restore).update_node(ctx.window, dead, theme.palette.text_primary);
@@ -193,7 +195,7 @@ fn kit_context_icons_surfaces_and_interactive_full_coverage() {
         let tmp_txt = ctx.mount_text(
             tmp_parent,
             "a",
-            TextRole::Label,
+            TextRole::ControlLabel,
             theme.palette.text_primary,
             LayoutStyle::default(),
         );
@@ -207,7 +209,6 @@ fn kit_context_icons_surfaces_and_interactive_full_coverage() {
         ctx.remove_node(tmp_parent);
 
         let _ = GlassPanel::default().mount(&mut ctx, root);
-        let _ = GlassOverlay::default().mount(&mut ctx, root);
         let _ = ContentBox::default().mount(&mut ctx, root);
 
         let sep_h = Separator::horizontal().margin(px(2.0));
@@ -232,14 +233,14 @@ fn kit_context_icons_surfaces_and_interactive_full_coverage() {
         attach_button_motion(&mut ctx, btn, Color::TRANSPARENT, None, false);
         attach_button_motion(&mut ctx, btn, theme.palette.control, None, false);
         attach_button_motion(&mut ctx, btn, theme.palette.accent, None, false);
-        attach_button_motion(&mut ctx, btn, theme.palette.content, None, false);
+        attach_button_motion(&mut ctx, btn, theme.palette.input_well, None, false);
         attach_button_motion(&mut ctx, btn, Color::TRANSPARENT, None, true);
         attach_row_motion(&mut ctx, btn, Color::TRANSPARENT, true);
-        attach_row_motion(&mut ctx, btn, theme.palette.content, false);
+        attach_row_motion(&mut ctx, btn, theme.palette.input_well, false);
         attach_input_motion(
             &mut ctx,
             btn,
-            theme.palette.content,
+            theme.palette.input_well,
             theme.palette.danger,
             true,
             false,
@@ -247,8 +248,8 @@ fn kit_context_icons_surfaces_and_interactive_full_coverage() {
         attach_input_motion(
             &mut ctx,
             btn,
-            theme.palette.content,
-            theme.palette.content_border,
+            theme.palette.input_well,
+            theme.palette.border_default,
             false,
             true,
         );
@@ -702,55 +703,39 @@ fn ui_remaining_public_api_full_coverage() {
         beacon.update_node(w, &theme, dead);
 
         let mut ctx = UiContext::new(w, Arc::clone(&theme));
-        let surf_nodes = IconButton::new(IconName::Search, "S")
+        let mut surf_h = IconButton::new(IconName::Search, "S")
             .style(IconButtonStyle::Surface)
             .cursor(Cursor::Grab)
             .icon_color(Color::WHITE)
             .tooltip("search")
-            .mount_with_nodes(&mut ctx, root, || {});
-        IconButton::new(IconName::Search, "S2")
-            .style(IconButtonStyle::Surface)
-            .disabled(true)
-            .apply_in_place(ctx.window, &theme, surf_nodes);
-        IconButton::new(IconName::Search, "S3")
-            .style(IconButtonStyle::Surface)
-            .disabled(false)
-            .apply_in_place(ctx.window, &theme, surf_nodes);
-        let _ = ctx
-            .window
-            .set_layout_style(surf_nodes.button, LayoutStyle::default().display_none());
-        IconButton::new(IconName::Search, "S4")
-            .style(IconButtonStyle::Surface)
-            .apply_in_place(ctx.window, &theme, surf_nodes);
+            .mount_with(&mut ctx, root, || {});
+        let _ = surf_h.nodes();
+        assert!(surf_h.set_disabled(ctx.window, true, &theme));
+        assert!(!surf_h.set_disabled(ctx.window, true, &theme));
+        assert!(surf_h.set_disabled(ctx.window, false, &theme));
+        assert!(surf_h.set_loading(ctx.window, true, &theme));
+        assert!(!surf_h.set_loading(ctx.window, true, &theme));
+        assert!(surf_h.set_loading(ctx.window, false, &theme));
+        assert!(surf_h.set_icon(ctx.window, IconName::Settings, &theme));
+        assert!(!surf_h.set_icon(ctx.window, IconName::Settings, &theme));
+        assert!(surf_h.set_active(ctx.window, true, &theme));
+        assert!(!surf_h.set_active(ctx.window, true, &theme));
+        assert!(surf_h.set_tone(ctx.window, ButtonTone::Primary, &theme));
+        assert!(!surf_h.set_tone(ctx.window, ButtonTone::Primary, &theme));
         let _tint_active = IconButton::new(IconName::Search, "Act")
             .style(IconButtonStyle::TintOnly)
             .active(true)
             .mount_with_nodes(&mut ctx, root, || {});
-        let tint_danger = IconButton::new(IconName::Close, "D")
+        let mut tint_danger = IconButton::new(IconName::Close, "D")
             .style(IconButtonStyle::TintOnly)
             .tone(ButtonTone::Danger)
             .disabled(true)
-            .mount_with_nodes(&mut ctx, root, || {});
-        IconButton::new(IconName::Close, "D2")
-            .style(IconButtonStyle::TintOnly)
-            .icon_color(Color::WHITE)
-            .disabled(true)
-            .apply_in_place(ctx.window, &theme, tint_danger);
-        IconButton::new(IconName::Close, "D3")
-            .style(IconButtonStyle::TintOnly)
-            .tint_colors(IconTintColors::muted(&theme))
-            .disabled(false)
-            .apply_in_place(ctx.window, &theme, tint_danger);
-        IconButton::new(IconName::Close, "D4")
-            .style(IconButtonStyle::TintOnly)
-            .apply_in_place(
-                ctx.window,
-                &theme,
-                ui::controls::button::IconButtonNodes {
-                    button: dead,
-                    icon: dead,
-                },
-            );
+            .mount_with(&mut ctx, root, || {});
+        assert!(tint_danger.set_disabled(ctx.window, false, &theme));
+        assert!(tint_danger.set_icon(ctx.window, IconName::Check, &theme));
+        let tint_btn = tint_danger.button();
+        ctx.window.remove_node(tint_btn);
+        assert!(!tint_danger.set_disabled(ctx.window, true, &theme));
 
         let mut icon_seg = SegmentedControl::new(
             vec![

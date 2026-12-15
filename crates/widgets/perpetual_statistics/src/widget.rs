@@ -1152,9 +1152,7 @@ impl<M: PerpetualStatisticsMetric> PerpetualStatisticsBody<M> {
             let mut style = ctx
                 .ui
                 .theme
-                .text_style(TextRole::Micro, ctx.ui.theme.palette.text_muted);
-            style.tabular_nums = true;
-            style.font_family = SmolStr::new_static("monospace");
+                .text_style(TextRole::NumericCompact, ctx.ui.theme.palette.text_muted);
             style.align = TextAlign::Center;
             let text_node =
                 ctx.ui
@@ -1195,7 +1193,7 @@ impl<M: PerpetualStatisticsMetric> PerpetualStatisticsBody<M> {
                     .push(ToolbarAction::SelectTimeframe(idx));
             });
         ctx.ui.set_a11y(
-            trigger,
+            trigger.root(),
             accesskit::Role::ComboBox,
             format_smolstr!(
                 "{}: {current_label}",
@@ -1220,9 +1218,7 @@ impl<M: PerpetualStatisticsMetric> PerpetualStatisticsBody<M> {
         self.last_countdown_text = next.clone();
         let mut style = ui
             .theme
-            .text_style(TextRole::Micro, ui.theme.palette.text_muted);
-        style.tabular_nums = true;
-        style.font_family = SmolStr::new_static("monospace");
+            .text_style(TextRole::NumericCompact, ui.theme.palette.text_muted);
         style.align = TextAlign::Center;
         let next_version = ui
             .window
@@ -1405,12 +1401,12 @@ impl<M: PerpetualStatisticsMetric> PerpetualStatisticsBody<M> {
                 swatch_layout,
                 VisualStyle::default()
                     .with_background(item.color)
-                    .with_radius(px(1.5)),
+                    .with_radius(ctx.ui.theme.radius.xs),
             );
             ctx.ui.mount_text(
                 entry,
                 item.label.clone(),
-                TextRole::Micro,
+                TextRole::Meta,
                 ctx.ui.theme.palette.text_secondary,
                 LayoutStyle::default().flex_shrink(0.0),
             );
@@ -1440,14 +1436,15 @@ impl<M: PerpetualStatisticsMetric> PerpetualStatisticsBody<M> {
                     ctx.ui.mount_text(
                         pill,
                         stat.label.clone(),
-                        TextRole::Micro,
+                        TextRole::Meta,
                         ctx.ui.theme.palette.text_muted,
                         LayoutStyle::default().flex_shrink(0.0),
                     );
                 }
-                let mut val_style = ctx.ui.theme.text_style(TextRole::Micro, stat.color);
-                val_style.tabular_nums = true;
-                val_style.font_family = SmolStr::new_static("monospace");
+                let val_style = ctx
+                    .ui
+                    .theme
+                    .text_style(TextRole::NumericCompact, stat.color);
                 ctx.ui.mount_text_styled(
                     pill,
                     stat.value.clone(),
@@ -1493,8 +1490,7 @@ impl<M: PerpetualStatisticsMetric> PerpetualStatisticsBody<M> {
             let mut style = ctx
                 .ui
                 .theme
-                .text_style(TextRole::Micro, ctx.ui.theme.palette.text_muted);
-            style.tabular_nums = true;
+                .text_style(TextRole::NumericCompact, ctx.ui.theme.palette.text_muted);
             style.align = TextAlign::Center;
             ctx.ui.mount_text_styled(
                 self.x_axis_row,
@@ -1590,8 +1586,7 @@ fn mount_y_axis_labels(
         last_bottom = top + label_h;
         let mut style = ui
             .theme
-            .text_style(TextRole::Micro, ui.theme.palette.text_muted);
-        style.tabular_nums = true;
+            .text_style(TextRole::NumericCompact, ui.theme.palette.text_muted);
         style.align = align;
         ui.mount_text_styled(
             parent,

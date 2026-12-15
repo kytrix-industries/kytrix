@@ -323,6 +323,7 @@ pub struct TextEditor {
     pub selection: Selection,
     history: EditHistory,
     pub ime: ImeSession,
+    pub masked: bool,
     pub placeholder: SmolStr,
     pub placeholder_color: Color,
     pub scroll_offset: LogicalPoint,
@@ -346,6 +347,7 @@ impl TextEditor {
             selection: Selection::collapsed(0),
             history: EditHistory::default(),
             ime: ImeSession::default(),
+            masked: false,
             placeholder: SmolStr::new_static(""),
             placeholder_color: Color::hex(0x858380),
             scroll_offset: LogicalPoint::ZERO,
@@ -361,6 +363,26 @@ impl TextEditor {
         let mut ed = Self::new();
         ed.set_text(text);
         ed
+    }
+
+    pub const fn with_masked(mut self, masked: bool) -> Self {
+        self.masked = masked;
+        self
+    }
+
+    pub const fn is_masked(&self) -> bool {
+        self.masked
+    }
+
+    pub fn set_masked(&mut self, masked: bool) {
+        if self.masked != masked {
+            self.masked = masked;
+            self.bump();
+        }
+    }
+
+    pub fn display_text(&self) -> String {
+        self.display_text_and_spans().0
     }
 
     pub fn set_placeholder(&mut self, placeholder: impl Into<SmolStr>, color: Color) {
@@ -464,9 +486,26 @@ impl TextEditor {
     pub fn display_text_and_spans(&self) -> (String, Vec<TextSpan>) {
         let base = self.buffer.as_str();
         let Some((pre, a)) = self.active_preedit() else {
-            return (base.to_owned(), Vec::new());
+            return (
+                if self.masked {
+                    mask_str(base)
+                } else {
+                    base.to_owned()
+                },
+                Vec::new(),
+            );
         };
-        let out = format!("{}{}{}", &base[..a], pre.text.as_str(), &base[a..]);
+        let (out, da) = if self.masked {
+            let pfx = mask_str(&base[..a]);
+            let sfx = mask_str(&base[a..]);
+            let da = pfx.len();
+            (format!("{pfx}{}{sfx}", pre.text.as_str()), da)
+        } else {
+            (
+                format!("{}{}{}", &base[..a], pre.text.as_str(), &base[a..]),
+                a,
+            )
+        };
         let span = |s, e, tgt: bool| TextSpan {
             start: s,
             end: e,
@@ -476,14 +515,14 @@ impl TextEditor {
             underline: Some(true),
         };
         let spans = if pre.clauses.is_empty() {
-            vec![span(a, a + pre.text.len(), false)]
+            vec![span(da, da + pre.text.len(), false)]
         } else {
             pre.clauses
                 .iter()
                 .filter_map(|cl| {
                     let (s, e) = (
-                        a + floor_boundary(&pre.text, cl.range.start),
-                        a + floor_boundary(&pre.text, cl.range.end),
+                        da + floor_boundary(&pre.text, cl.range.start),
+                        da + floor_boundary(&pre.text, cl.range.end),
                     );
                     (s < e).then(|| span(s, e, cl.kind == ImeClauseKind::Target))
                 })
@@ -492,13 +531,42 @@ impl TextEditor {
         (out, spans)
     }
 
-    pub fn display_byte_to_buffer_byte(&self, db: usize) -> usize {
-        let adj = match self.active_preedit() {
-            Some((pre, a)) if db > a && db <= a.saturating_add(pre.text.len()) => a,
-            Some((pre, a)) if db > a => db - pre.text.len(),
-            _ => db,
+    pub fn buffer_byte_to_display_byte(&self, buf_byte: usize) -> usize {
+        let clamped = self.buffer.clamp_char_boundary(buf_byte);
+        let base = self.buffer.as_str();
+        let mapped = if self.masked {
+            masked_offset(base, clamped)
+        } else {
+            clamped
         };
-        self.buffer.clamp_grapheme_boundary(adj)
+        match self.active_preedit() {
+            Some((pre, a)) if clamped > a => mapped + pre.text.len(),
+            _ => mapped,
+        }
+    }
+
+    pub fn display_byte_to_buffer_byte(&self, db: usize) -> usize {
+        let base = self.buffer.as_str();
+        let adj = match self.active_preedit() {
+            Some((pre, a)) => {
+                let da = if self.masked {
+                    masked_offset(base, a)
+                } else {
+                    a
+                };
+                if db > da && db <= da.saturating_add(pre.text.len()) {
+                    return a;
+                }
+                if db > da { db - pre.text.len() } else { db }
+            }
+            None => db,
+        };
+        let raw = if self.masked {
+            unmasked_offset(base, adj)
+        } else {
+            adj
+        };
+        self.buffer.clamp_grapheme_boundary(raw)
     }
 
     pub fn select_all(&mut self) {
@@ -536,6 +604,9 @@ impl TextEditor {
     }
 
     fn step_boundary(&self, pos: usize, fwd: bool, word: bool) -> usize {
+        if self.masked && word {
+            return if fwd { self.buffer.len() } else { 0 };
+        }
         match (fwd, word) {
             (false, true) => self.buffer.prev_word_boundary(pos),
             (false, false) => self.buffer.prev_grapheme_boundary(pos),
@@ -685,9 +756,11 @@ impl TextEditor {
                 self.update_caret(self.buffer.len(), shift, CaretAffinity::Upstream);
             }
             KeyCode::KeyA if cmd => self.select_all(),
+            KeyCode::KeyC if cmd && self.masked => {}
             KeyCode::KeyC if cmd && !self.selection.is_collapsed() => {
                 let _ = clip.set_text(&self.selected_text());
             }
+            KeyCode::KeyX if cmd && self.masked => {}
             KeyCode::KeyX if cmd => {
                 if let Some(cut) = self.cut_selection(ts) {
                     let _ = clip.set_text(&cut);
@@ -791,6 +864,11 @@ impl TextEditor {
         self.update_caret(self.display_byte_to_buffer_byte(byte_index), ext, affinity);
     }
     pub fn select_word_at(&mut self, pt: LogicalPoint, lay: &ShapedParagraph) {
+        if self.masked {
+            self.select_all();
+            self.history.broken = true;
+            return;
+        }
         let pos = self.display_byte_to_buffer_byte(lay.hit_test(pt).0);
         self.set_selection(
             self.buffer.prev_word_boundary(pos),
@@ -800,11 +878,14 @@ impl TextEditor {
         self.history.broken = true;
     }
     pub fn caret_rect(&self, lay: &ShapedParagraph) -> LogicalRect {
-        lay.caret_rect(self.effective_caret_byte(), self.selection.affinity)
+        lay.caret_rect(self.effective_display_caret_byte(), self.selection.affinity)
     }
     pub fn selection_rects(&self, lay: &ShapedParagraph) -> Vec<LogicalRect> {
         let (lo, hi) = self.selection.range();
-        lay.selection_rects(lo, hi)
+        lay.selection_rects(
+            self.buffer_byte_to_display_byte(lo),
+            self.buffer_byte_to_display_byte(hi),
+        )
     }
     pub fn effective_caret_byte(&self) -> usize {
         if let Some((pre, a)) = self.active_preedit() {
@@ -814,6 +895,21 @@ impl TextEditor {
                 .map_or(pre.text.len(), |r| floor_boundary(&pre.text, r.end));
         }
         self.buffer.clamp_grapheme_boundary(self.selection.focus)
+    }
+    pub fn effective_display_caret_byte(&self) -> usize {
+        if let Some((pre, a)) = self.active_preedit() {
+            let da = if self.masked {
+                masked_offset(self.buffer.as_str(), a)
+            } else {
+                a
+            };
+            return da
+                + pre
+                    .cursor
+                    .as_ref()
+                    .map_or(pre.text.len(), |r| floor_boundary(&pre.text, r.end));
+        }
+        self.buffer_byte_to_display_byte(self.selection.focus)
     }
     fn update_caret(&mut self, next: usize, ext: bool, aff: CaretAffinity) {
         self.ime.clear();
@@ -839,4 +935,20 @@ pub(crate) fn floor_boundary(text: &str, idx: usize) -> usize {
         i -= 1;
     }
     i
+}
+
+fn mask_str(s: &str) -> String {
+    "\u{2022}".repeat(s.chars().count())
+}
+
+fn masked_offset(base: &str, byte: usize) -> usize {
+    let b = floor_boundary(base, byte);
+    base[..b].chars().count() * '\u{2022}'.len_utf8()
+}
+
+fn unmasked_offset(base: &str, disp_byte: usize) -> usize {
+    let char_idx = disp_byte / '\u{2022}'.len_utf8();
+    base.char_indices()
+        .nth(char_idx)
+        .map_or(base.len(), |(i, _)| i)
 }

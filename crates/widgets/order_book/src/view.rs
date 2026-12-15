@@ -7,7 +7,10 @@ use ui::{
     animation::{Easing, PropertyKind, RepeatMode, SpringConfig, TransitionCurve},
     app::Window,
     color::Color,
-    controls::select::{Select, SelectOption, SelectTone},
+    controls::{
+        overlay::{HoverCard, PersistentHoverCardHandle},
+        select::{Select, SelectOption, SelectTone},
+    },
     interaction::{EventPhase, PopupAlign, PopupSide, Propagation, RoutedEvent},
     kit::{
         context::UiContext,
@@ -17,7 +20,7 @@ use ui::{
     math::{LogicalEdges, LogicalPoint, LogicalRect, px, scale_logical_length, snap_hairline_px},
     style::{Cursor, GradientKind, GradientStyle, LayoutStyle, VisualStyle},
     text::shaper::{TextAlign, TextContent, TextOverflow, TextSpan, TextStyle, TextWrap},
-    theme::{ControlSize, SurfaceRole, TextRole, Theme, blend_over},
+    theme::{ControlSize, IconSize, SurfaceRole, TextRole, Theme, blend_over},
     tree::{FocusPolicy, NodeId},
 };
 use widget::services::LanguageState;
@@ -36,9 +39,9 @@ use crate::{
     grouping::{StepLadder, format_step_text},
 };
 
-pub const TOP_TOOLBAR_HEIGHT_PX: f32 = 30.0;
+pub const TOP_TOOLBAR_HEIGHT_PX: f32 = 32.0;
 pub const HEADER_HEIGHT_PX: f32 = 24.0;
-pub const MID_BAR_HEIGHT_PX: f32 = 34.0;
+pub const MID_BAR_HEIGHT_PX: f32 = 32.0;
 pub const IMBALANCE_BAR_HEIGHT_PX: f32 = 28.0;
 const FIXED_BODY_CHROME_PX: f32 = TOP_TOOLBAR_HEIGHT_PX
     + 1.0
@@ -53,7 +56,8 @@ const BANNER_ALLOWANCE_PX: f32 = 44.0;
 const IMBALANCE_BAR_HEIGHT_INNER_PX: f32 = 6.0;
 const IMBALANCE_GAP_PX: f32 = 1.5;
 const IMBALANCE_LABEL_WIDTH_PX: f32 = 44.0;
-const MODE_BUTTON_SIZE_PX: f32 = 22.0;
+const MODE_BUTTON_SIZE_PX: f32 = 24.0;
+const HOVER_CARD_WIDTH_PX: f32 = 224.0;
 const DEPTH_SPRING_STIFFNESS: f64 = 340.0;
 const IMBALANCE_SPRING_STIFFNESS: f64 = 300.0;
 const HOVER_RANGE_OPACITY: f32 = 0.018;
@@ -391,7 +395,7 @@ impl OrderBookView {
             LayoutStyle::default().flex_shrink(0.0),
         );
         let mid_arrow_node = Icon::new(IconName::Minus)
-            .size(px(13.0))
+            .size(IconSize::Xs.px())
             .color(ui.theme.palette.text_muted)
             .mount(ui, mid_left);
         let spread_node = ui.mount_text_styled(
@@ -460,7 +464,7 @@ impl OrderBookView {
                 .overflow_hidden(),
             VisualStyle::default()
                 .with_background(ui.theme.palette.divider)
-                .with_radius(px(2.0)),
+                .with_radius(ui.theme.radius.xs),
         );
         ui.window.set_pointer_transparent(imbalance_track, true);
         let imbalance_bid_bar =
@@ -686,7 +690,7 @@ impl OrderBookView {
                 }
             });
         ui.set_a11y(
-            price_trigger,
+            price_trigger.root(),
             accesskit::Role::ComboBox,
             format_smolstr!(
                 "{}: {price_current_label}",
@@ -734,7 +738,7 @@ impl OrderBookView {
                 }
             });
         ui.set_a11y(
-            window_trigger,
+            window_trigger.root(),
             accesskit::Role::ComboBox,
             format_smolstr!(
                 "{}: {window_current_label}",
@@ -869,19 +873,19 @@ impl OrderBookView {
             self.imbalance_track,
             VisualStyle::default()
                 .with_background(divider_color)
-                .with_radius(px(2.0)),
+                .with_radius(theme.radius.xs),
         );
         ui.set_visual_style(
             self.imbalance_bid_bar,
             VisualStyle::default()
                 .with_background(theme.market_color(true))
-                .with_radius(px(2.0)),
+                .with_radius(theme.radius.xs),
         );
         ui.set_visual_style(
             self.imbalance_ask_bar,
             VisualStyle::default()
                 .with_background(theme.market_color(false))
-                .with_radius(px(2.0)),
+                .with_radius(theme.radius.xs),
         );
         for btn in self.mode_buttons {
             let label = lang.text(btn.mode.label_key());
@@ -950,7 +954,7 @@ impl OrderBookView {
 
         let viewport = window.viewport();
         let banner_pad = if has_banner { BANNER_ALLOWANCE_PX } else { 0.0 };
-        let pane_header = theme.density.header_height.value() + 1.0;
+        let pane_header = theme.chrome.pane_header.value() + 1.0;
         let est_body =
             (viewport.height.value() - pane_header - FIXED_BODY_CHROME_PX - banner_pad).max(0.0);
         match self.active_mode {
@@ -1234,7 +1238,7 @@ impl OrderBookView {
                 _ => mid_color,
             };
             Icon::new(icon_name)
-                .size(px(13.0))
+                .size(IconSize::Xs.px())
                 .color(icon_color)
                 .update_node(window, self.mid_arrow_node, icon_color);
         }
@@ -1535,7 +1539,7 @@ fn mount_imbalance_segment(ui: &mut UiContext<'_>, parent: NodeId, color: Color)
         parent,
         VisualStyle::default()
             .with_background(color)
-            .with_radius(px(2.0)),
+            .with_radius(ui.theme.radius.xs),
     )
 }
 
@@ -2062,7 +2066,7 @@ fn mount_mode_button(
             .align_center()
             .justify_center()
             .gap(px(0.0), px(1.5)),
-        VisualStyle::default().with_radius(ui.theme.radius.control),
+        VisualStyle::default().with_radius(ui.theme.radius.sm),
     );
     ui.set_a11y(root, accesskit::Role::RadioButton, label.clone(), None);
     ui.set_a11y_toggled(
@@ -2100,7 +2104,7 @@ fn mount_mode_button(
             LayoutStyle::default()
                 .size(px(5.0), px(2.0))
                 .flex_shrink(0.0),
-            VisualStyle::default().with_radius(px(0.5)),
+            VisualStyle::default().with_radius(ui.theme.radius.none),
         );
         ui.window.set_pointer_transparent(left, true);
         ui.set_a11y_hidden(left, true);
@@ -2109,7 +2113,7 @@ fn mount_mode_button(
             LayoutStyle::default()
                 .size(px(7.0), px(2.0))
                 .flex_shrink(0.0),
-            VisualStyle::default().with_radius(px(0.5)),
+            VisualStyle::default().with_radius(ui.theme.radius.none),
         );
         ui.window.set_pointer_transparent(right, true);
         ui.set_a11y_hidden(right, true);
@@ -2156,7 +2160,7 @@ fn apply_mode_button_style(window: &mut Window, theme: &Theme, dom: ModeButtonDo
         VisualStyle::default()
             .with_background(bg)
             .with_border(px(1.0), border)
-            .with_radius(theme.radius.control),
+            .with_radius(theme.radius.sm),
     );
     window.set_a11y_toggled(
         dom.root,
@@ -2188,13 +2192,13 @@ fn apply_mode_button_style(window: &mut Window, theme: &Theme, dom: ModeButtonDo
             dom.left_bars[idx],
             VisualStyle::default()
                 .with_background(left_col)
-                .with_radius(px(0.5)),
+                .with_radius(theme.radius.none),
         );
         let _ = window.set_visual_style(
             dom.right_bars[idx],
             VisualStyle::default()
                 .with_background(neutral)
-                .with_radius(px(0.5)),
+                .with_radius(theme.radius.none),
         );
     }
 
@@ -2239,7 +2243,7 @@ fn side_row_y(side: BookSide, slot_rect: LogicalRect, eff_row_h: f32, slot_idx: 
 }
 
 fn logical_row_height(theme: &Theme) -> f32 {
-    theme.density.row_height.value().max(16.0)
+    theme.chrome.compact_row_height.value().max(16.0)
 }
 
 pub fn effective_row_height(window: &Window, theme: &Theme) -> f32 {
@@ -2369,7 +2373,7 @@ fn total_col_layout() -> LayoutStyle {
 }
 
 fn header_text_style(theme: &Theme, color: Color, align: TextAlign) -> TextStyle {
-    let mut ts = theme.text_style(TextRole::Micro, color);
+    let mut ts = theme.text_style(TextRole::Meta, color);
     ts.align = align;
     ts.wrap = TextWrap::NoWrap;
     ts.overflow = TextOverflow::Clip;
@@ -2386,7 +2390,7 @@ fn numeric_text_style(theme: &Theme, color: Color, align: TextAlign) -> TextStyl
 }
 
 fn mid_price_style(theme: &Theme, color: Color) -> TextStyle {
-    let mut ts = theme.text_style(TextRole::Heading, color);
+    let mut ts = theme.text_style(TextRole::Numeric, color).with_weight(600);
     ts.align = TextAlign::Start;
     ts.tabular_nums = true;
     ts.wrap = TextWrap::NoWrap;
@@ -2395,18 +2399,18 @@ fn mid_price_style(theme: &Theme, color: Color) -> TextStyle {
 }
 
 fn spread_style(theme: &Theme) -> TextStyle {
-    let mut ts = theme.text_style(TextRole::Meta, theme.palette.text_muted);
+    let mut ts = theme
+        .text_style(TextRole::Meta, theme.palette.text_muted)
+        .tabular();
     ts.align = TextAlign::End;
-    ts.tabular_nums = true;
     ts.wrap = TextWrap::NoWrap;
     ts.overflow = TextOverflow::Clip;
     ts
 }
 
 fn imbalance_text_style(theme: &Theme, color: Color, align: TextAlign) -> TextStyle {
-    let mut ts = theme.text_style(TextRole::Micro, color);
+    let mut ts = theme.text_style(TextRole::NumericCompact, color);
     ts.align = align;
-    ts.tabular_nums = true;
     ts.wrap = TextWrap::NoWrap;
     ts.overflow = TextOverflow::Clip;
     ts
@@ -2437,4 +2441,294 @@ fn rects_close(a: LogicalRect, b: LogicalRect) -> bool {
         && (a.origin.y.value() - b.origin.y.value()).abs() <= 0.25
         && (a.size.width.value() - b.size.width.value()).abs() <= 0.25
         && (a.size.height.value() - b.size.height.value()).abs() <= 0.25
+}
+
+fn hover_card_label_style(theme: &Theme) -> TextStyle {
+    let mut ts = theme.text_style(TextRole::Meta, theme.palette.text_muted);
+    ts.align = TextAlign::Start;
+    ts.wrap = TextWrap::NoWrap;
+    ts.overflow = TextOverflow::Clip;
+    ts
+}
+
+fn hover_card_value_style(theme: &Theme, color: Color) -> TextStyle {
+    let mut ts = theme.text_style(TextRole::NumericCompact, color);
+    ts.align = TextAlign::End;
+    ts.wrap = TextWrap::NoWrap;
+    ts.overflow = TextOverflow::Clip;
+    ts
+}
+
+fn mount_hover_metric_row(
+    ui: &mut UiContext<'_>,
+    parent: NodeId,
+    label_text: SmolStr,
+    value_text: SmolStr,
+    lbl_ts: &TextStyle,
+    val_ts: &TextStyle,
+) -> (NodeId, NodeId) {
+    let row = ui.mount_box(
+        parent,
+        LayoutStyle::default()
+            .row()
+            .width_percent(1.0)
+            .height(px(20.0))
+            .flex_shrink(0.0)
+            .align_center()
+            .justify_between()
+            .gap(ui.theme.spacing.sm, px(0.0))
+            .overflow_hidden(),
+        VisualStyle::default(),
+    );
+    ui.window.set_pointer_transparent(row, true);
+    ui.set_a11y_hidden(row, true);
+
+    let label = ui.mount_text_styled(
+        row,
+        label_text,
+        lbl_ts.clone(),
+        LayoutStyle::default()
+            .width(px(86.0))
+            .flex_shrink(0.0)
+            .overflow_hidden(),
+    );
+    ui.window.set_pointer_transparent(label, true);
+    ui.set_a11y_hidden(label, true);
+
+    let value = ui.mount_text_styled(
+        row,
+        value_text,
+        val_ts.clone(),
+        LayoutStyle::default()
+            .flex_grow(1.0)
+            .flex_basis(px(0.0))
+            .min_width(px(0.0))
+            .overflow_hidden(),
+    );
+    ui.window.set_pointer_transparent(value, true);
+    ui.set_a11y_hidden(value, true);
+
+    (label, value)
+}
+
+pub struct OrderBookHoverCard {
+    handle: PersistentHoverCardHandle,
+    nodes: [NodeId; 6],
+    last_avg_side: Option<BookSide>,
+    last_labels: (SmolStr, SmolStr, SmolStr),
+    applied_labels: (SmolStr, SmolStr, SmolStr),
+    last_values: (SmolStr, SmolStr, SmolStr),
+}
+
+impl OrderBookHoverCard {
+    pub fn mount(ui: &mut UiContext<'_>) -> Self {
+        let theme = ui.theme.clone();
+        let sp = theme.spacing;
+        let lbl_ts = hover_card_label_style(&theme);
+        let prim_ts = hover_card_value_style(&theme, theme.palette.text_primary);
+        let mut built_nodes = None;
+        let empty = SmolStr::new_static("");
+
+        let handle = HoverCard::new()
+            .side(PopupSide::Left)
+            .align(PopupAlign::Center)
+            .offset(8.0)
+            .margin(6.0)
+            .width(px(HOVER_CARD_WIDTH_PX))
+            .padding(LogicalEdges::xy(sp.md, sp.xs))
+            .mount_persistent(ui, |c, root| {
+                let (l0, v0) = mount_hover_metric_row(
+                    c,
+                    root,
+                    empty.clone(),
+                    empty.clone(),
+                    &lbl_ts,
+                    &prim_ts,
+                );
+                let (l1, v1) = mount_hover_metric_row(
+                    c,
+                    root,
+                    empty.clone(),
+                    empty.clone(),
+                    &lbl_ts,
+                    &prim_ts,
+                );
+                let (l2, v2) =
+                    mount_hover_metric_row(c, root, empty.clone(), empty, &lbl_ts, &prim_ts);
+                built_nodes = Some([l0, v0, l1, v1, l2, v2]);
+            });
+
+        Self {
+            handle,
+            nodes: built_nodes.expect("order book hover card nodes"),
+            last_avg_side: None,
+            last_labels: (
+                SmolStr::new_static(""),
+                SmolStr::new_static(""),
+                SmolStr::new_static(""),
+            ),
+            applied_labels: (
+                SmolStr::new_static(""),
+                SmolStr::new_static(""),
+                SmolStr::new_static(""),
+            ),
+            last_values: (
+                SmolStr::new_static(""),
+                SmolStr::new_static(""),
+                SmolStr::new_static(""),
+            ),
+        }
+    }
+
+    pub const fn root(&self) -> Option<NodeId> {
+        if self.handle.is_visible() {
+            Some(self.handle.root())
+        } else {
+            None
+        }
+    }
+
+    pub fn update_labels(
+        &mut self,
+        window: &mut Window,
+        theme: &Theme,
+        avg: SmolStr,
+        sum: SmolStr,
+        total: SmolStr,
+    ) {
+        self.last_labels = (avg, sum, total);
+        if !self.handle.is_visible() || !window.is_alive(self.handle.root()) {
+            return;
+        }
+        self.sync_label_nodes(window, theme);
+    }
+
+    fn sync_label_nodes(&mut self, window: &mut Window, theme: &Theme) {
+        let lbl_ts = hover_card_label_style(theme);
+        if self.applied_labels.0 != self.last_labels.0 {
+            self.applied_labels.0 = self.last_labels.0.clone();
+            window.set_text_content_paint_only(
+                self.nodes[0],
+                TextContent::styled(self.last_labels.0.clone(), lbl_ts.clone()),
+            );
+        }
+        if self.applied_labels.1 != self.last_labels.1 {
+            self.applied_labels.1 = self.last_labels.1.clone();
+            window.set_text_content_paint_only(
+                self.nodes[2],
+                TextContent::styled(self.last_labels.1.clone(), lbl_ts.clone()),
+            );
+        }
+        if self.applied_labels.2 != self.last_labels.2 {
+            self.applied_labels.2 = self.last_labels.2.clone();
+            window.set_text_content_paint_only(
+                self.nodes[4],
+                TextContent::styled(self.last_labels.2.clone(), lbl_ts),
+            );
+        }
+    }
+
+    pub fn apply_theme(&mut self, window: &mut Window, theme: &Theme) {
+        if !window.is_alive(self.handle.root()) {
+            return;
+        }
+        self.handle.apply_theme(window, theme);
+        let lbl_ts = hover_card_label_style(theme);
+        let prim_ts = hover_card_value_style(theme, theme.palette.text_primary);
+        let avg_col = match self.last_avg_side {
+            Some(side) => theme.market_color(matches!(side, BookSide::Bid)),
+            None => theme.palette.text_primary,
+        };
+        let avg_ts = hover_card_value_style(theme, avg_col);
+        if self.handle.is_visible() {
+            self.applied_labels = self.last_labels.clone();
+            window.set_text_content_paint_only(
+                self.nodes[0],
+                TextContent::styled(self.last_labels.0.clone(), lbl_ts.clone()),
+            );
+            window.set_text_content_paint_only(
+                self.nodes[2],
+                TextContent::styled(self.last_labels.1.clone(), lbl_ts.clone()),
+            );
+            window.set_text_content_paint_only(
+                self.nodes[4],
+                TextContent::styled(self.last_labels.2.clone(), lbl_ts),
+            );
+        } else {
+            self.applied_labels = (
+                SmolStr::new_static(""),
+                SmolStr::new_static(""),
+                SmolStr::new_static(""),
+            );
+            window.set_text_paint_only(self.nodes[0], "");
+            window.set_text_paint_only(self.nodes[2], "");
+            window.set_text_paint_only(self.nodes[4], "");
+        }
+        window.set_text_content_paint_only(
+            self.nodes[1],
+            TextContent::styled(self.last_values.0.clone(), avg_ts),
+        );
+        window.set_text_content_paint_only(
+            self.nodes[3],
+            TextContent::styled(self.last_values.1.clone(), prim_ts.clone()),
+        );
+        window.set_text_content_paint_only(
+            self.nodes[5],
+            TextContent::styled(self.last_values.2.clone(), prim_ts),
+        );
+    }
+
+    pub fn show(
+        &mut self,
+        ui: &mut UiContext<'_>,
+        anchor: NodeId,
+        side: BookSide,
+        avg: SmolStr,
+        sum: SmolStr,
+        total: SmolStr,
+    ) {
+        let theme = ui.theme.clone();
+        self.sync_label_nodes(ui.window, &theme);
+
+        let side_changed = self.last_avg_side != Some(side);
+        if self.last_values.0 != avg || side_changed {
+            self.last_values.0 = avg.clone();
+            self.last_avg_side = Some(side);
+            let avg_col = theme.market_color(matches!(side, BookSide::Bid));
+            ui.window.set_text_content_paint_only(
+                self.nodes[1],
+                TextContent::styled(avg, hover_card_value_style(&theme, avg_col)),
+            );
+        }
+        if self.last_values.1 != sum {
+            self.last_values.1 = sum.clone();
+            ui.window.set_text_content_paint_only(
+                self.nodes[3],
+                TextContent::styled(
+                    sum,
+                    hover_card_value_style(&theme, theme.palette.text_primary),
+                ),
+            );
+        }
+        if self.last_values.2 != total {
+            self.last_values.2 = total.clone();
+            ui.window.set_text_content_paint_only(
+                self.nodes[5],
+                TextContent::styled(
+                    total,
+                    hover_card_value_style(&theme, theme.palette.text_primary),
+                ),
+            );
+        }
+
+        self.handle.show_anchored(ui.window, anchor, &theme);
+    }
+
+    pub fn hide(&mut self, window: &mut Window, theme: &Theme) {
+        self.handle.hide(window, theme);
+    }
+
+    pub fn unmount(&mut self, window: &mut Window) {
+        self.handle.unmount(window);
+    }
 }

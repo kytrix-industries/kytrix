@@ -10,10 +10,10 @@ use ui::{
         button::{Button, ButtonTone, IconButton},
         feedback::{AlertBanner, AlertTone, Badge, BadgeTone, Spinner},
         input::TextInput,
-        overlay::Dialog,
+        overlay::{ModalHandle, ModalPreset, ModalShell},
         virtual_list::{ScrollCallback, VirtualList, VirtualListModel},
     },
-    interaction::PopupId,
+    interaction::{EventPhase, Propagation},
     kit::{
         context::UiContext,
         icon::IconName,
@@ -51,9 +51,7 @@ pub struct DialogRenderContext<'a> {
 }
 
 struct MountedDialog {
-    scrim_node: NodeId,
-    body_slot: NodeId,
-    popup_id: PopupId,
+    handle: ModalHandle,
     input_text_node: Option<NodeId>,
     ignore_dismiss: Rc<Cell<bool>>,
     dismissed: Rc<Cell<bool>>,
@@ -135,7 +133,7 @@ impl ManageAddressesDialog {
         };
         mounted.dismissed.get()
             || !ctx.window.has_open_popups()
-            || !ctx.window.is_alive(mounted.scrim_node)
+            || !ctx.window.is_alive(mounted.handle.scrim())
     }
 
     pub fn close(&mut self, ctx: &mut UiContext<'_>) {
@@ -143,11 +141,7 @@ impl ManageAddressesDialog {
             return;
         };
         mounted.ignore_dismiss.set(true);
-        ctx.window.discard_popup(mounted.popup_id);
-        if ctx.window.is_alive(mounted.scrim_node) {
-            clear_subtree_layout_cache(ctx, mounted.scrim_node);
-            ctx.window.remove_node(mounted.scrim_node);
-        }
+        ctx.window.close_overlay_immediately(mounted.handle.id());
         ctx.window.mark_scene_dirty();
     }
 
@@ -164,8 +158,6 @@ impl ManageAddressesDialog {
             let (win_w, _win_h) = root_window_size(ctx);
             let dialog_w = (win_w - 40.0).clamp(340.0, 620.0);
 
-            let close_actions = Rc::clone(state.actions);
-            let close_wake = state.dispatcher.clone();
             let ignore_dismiss = Rc::new(Cell::new(false));
             let dismiss_flag = Rc::clone(&ignore_dismiss);
             let dismissed = Rc::new(Cell::new(false));
@@ -173,37 +165,43 @@ impl ManageAddressesDialog {
             let dismiss_actions = Rc::clone(state.actions);
             let dismiss_wake = state.dispatcher.clone();
 
-            let root = ctx.root();
-            let (scrim_node, body_slot, popup_id) =
-                Dialog::new(state.lang.text("widget.ethereum_wallet.dialog_title"))
-                    .width(px(dialog_w))
-                    .cancel_label(state.lang.text("common.close"))
-                    .show_confirm(false)
-                    .dismissible(true)
-                    .mount_with(
-                        ctx,
-                        root,
-                        || {},
-                        move || {
-                            close_actions.borrow_mut().push(UiAction::CloseManageDialog);
-                            close_wake.wake();
-                        },
-                        Some(Box::new(move |_, _| {
-                            dismissed_flag.set(true);
-                            if !dismiss_flag.get() {
-                                dismiss_actions
-                                    .borrow_mut()
-                                    .push(UiAction::CloseManageDialog);
-                                dismiss_wake.wake();
-                            }
-                        })),
-                    );
-            clear_subtree_layout_cache(ctx, scrim_node);
+            let handle = ModalShell::new(state.lang.text("widget.ethereum_wallet.dialog_title"))
+                .preset(ModalPreset::Form)
+                .width(px(dialog_w))
+                .show_footer(true)
+                .dismissible(true)
+                .mount(
+                    ctx,
+                    Some(Box::new(move |_, _| {
+                        dismissed_flag.set(true);
+                        if !dismiss_flag.get() {
+                            dismiss_actions
+                                .borrow_mut()
+                                .push(UiAction::CloseManageDialog);
+                            dismiss_wake.wake();
+                        }
+                    })),
+                );
+            if let Some(footer) = handle.footer() {
+                let pid = handle.id();
+                let close_flag = Rc::new(Cell::new(false));
+                let cf = Rc::clone(&close_flag);
+                let close_btn = Button::new(state.lang.text("common.close"))
+                    .tone(ButtonTone::Default)
+                    .size(ControlSize::Sm)
+                    .mount_with(ctx, footer, move || cf.set(true));
+                ctx.window
+                    .on_event(close_btn.root(), EventPhase::Target, move |_, win| {
+                        if close_flag.replace(false) {
+                            win.dismiss_overlay(pid);
+                        }
+                        Propagation::Continue
+                    });
+            }
+            clear_subtree_layout_cache(ctx, handle.scrim());
 
             self.mounted = Some(MountedDialog {
-                scrim_node,
-                body_slot,
-                popup_id,
+                handle,
                 input_text_node: None,
                 ignore_dismiss,
                 dismissed,
@@ -220,7 +218,7 @@ impl ManageAddressesDialog {
                     .input_text_node
                     .is_some_and(|node| ctx.window.focused_node() == Some(node));
             }
-            let body_slot = mounted.body_slot;
+            let body_slot = mounted.handle.body();
             let input_node = self.render_body(ctx, body_slot, restore_input_focus, state);
             if let Some(mounted) = self.mounted.as_mut() {
                 mounted.input_text_node = input_node;
@@ -290,7 +288,7 @@ impl ManageAddressesDialog {
 
         let mut heading_style = ctx
             .theme
-            .text_style(TextRole::Label, ctx.theme.palette.text_primary);
+            .text_style(TextRole::SectionTitle, ctx.theme.palette.text_primary);
         heading_style.wrap = TextWrap::NoWrap;
         heading_style.overflow = TextOverflow::Ellipsis;
         heading_style.max_lines = Some(1);
@@ -383,7 +381,7 @@ impl ManageAddressesDialog {
         let change_wake = state.dispatcher.clone();
         let submit_queue = Rc::clone(state.actions);
         let submit_wake = state.dispatcher.clone();
-        let (_, input_text_node) = TextInput::new(self.draft_address.clone())
+        let input_handle = TextInput::new(self.draft_address.clone())
             .placeholder(placeholder.clone())
             .size(ControlSize::Sm)
             .a11y_label(placeholder)
@@ -404,6 +402,7 @@ impl ManageAddressesDialog {
                     submit_wake.wake();
                 },
             );
+        let input_text_node = input_handle.text_node();
 
         let add_wrap = ctx.mount_box(
             input_row,

@@ -18,16 +18,17 @@ pub struct MapPalette {
 
 impl MapPalette {
     pub fn resolve(theme: &Theme) -> Self {
+        let mp = theme.palette.map_palette;
         Self {
-            ocean: Color::hex(0x0B1320),
-            land: Color::hex(0x1D2430),
-            border: Color::hex(0x4E607A),
-            road: Color::hex(0x323D4E),
-            road_minor: Color::hex(0x283242),
-            hover_ring: theme.palette.info,
-            country_label: Color::srgb(0.88, 0.91, 0.96, 0.78),
-            city_label: Color::srgb(0.74, 0.79, 0.86, 0.86),
-            water_label: Color::srgb(0.49, 0.63, 0.80, 0.72),
+            ocean: mp.ocean,
+            land: mp.land,
+            border: mp.border,
+            road: mp.road,
+            road_minor: mp.road_minor,
+            hover_ring: mp.vessel_highlight_base,
+            country_label: mp.country_label,
+            city_label: mp.city_label,
+            water_label: mp.water_label,
             ships: ship_colors(),
         }
     }

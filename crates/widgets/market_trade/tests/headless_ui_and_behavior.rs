@@ -39,7 +39,7 @@ use ui::{
     headless::HeadlessBackend,
     math::{LogicalRect, LogicalSize, ScaleFactor, px},
     text::shaper::TextAlign,
-    theme::{Density, MarketColorScheme},
+    theme::MarketColorScheme,
 };
 use widget::{
     prelude::*,
@@ -1557,15 +1557,16 @@ fn hover_detail_card_displays_exact_trade_fields_whale_and_fills() {
     });
     harness.pump_until_idle(30);
 
-    let (buy_row0_rect, card_node) = {
+    let buy_row0_rect = {
         let host = harness
             .manager
             .stage()
             .pane_widget_ref::<MarketTradeWidget>(&harness.primary_pane)
             .expect("host");
-        let v = host;
-        let row0 = v.lane_row_node(StreamLane::SplitBuy, 0).expect("buy row 0");
-        (harness.rect_of(row0), v.hover_card_node())
+        let row0 = host
+            .lane_row_node(StreamLane::SplitBuy, 0)
+            .expect("buy row 0");
+        harness.rect_of(row0)
     };
     harness.hover(
         buy_row0_rect.origin.x.value() + buy_row0_rect.size.width.value() * 0.5,
@@ -1573,6 +1574,13 @@ fn hover_detail_card_displays_exact_trade_fields_whale_and_fills() {
     );
     harness.pump_frames(2, 16.6);
 
+    let card_node = harness
+        .manager
+        .stage()
+        .pane_widget_ref::<MarketTradeWidget>(&harness.primary_pane)
+        .expect("host")
+        .hover_card_node()
+        .expect("hover card node");
     assert!(
         harness
             .window()
@@ -1588,12 +1596,27 @@ fn hover_detail_card_displays_exact_trade_fields_whale_and_fills() {
     assert_no_visible_text_overlap(harness.window());
 
     harness.hover(1.0, 1.0);
-    harness.pump_frames(2, 16.6);
+    harness.pump_frames(15, 16.6);
+    assert!(
+        harness
+            .manager
+            .stage()
+            .pane_widget_ref::<MarketTradeWidget>(&harness.primary_pane)
+            .expect("host")
+            .hover_card_node()
+            .is_none()
+    );
     assert!(
         harness
             .window()
-            .visual_style(card_node)
-            .map_or(1.0, |v| v.opacity)
+            .node_motion(card_node)
+            .opacity
+            .unwrap_or_else(|| {
+                harness
+                    .window()
+                    .visual_style(card_node)
+                    .map_or(0.0, |v| v.opacity)
+            })
             < 0.1
     );
 }
@@ -1701,10 +1724,6 @@ fn buy_sell_coloring_market_scheme_pressure_timezone_and_locale_switching() {
         px(buy_node.height + 8.0),
     );
     assert_region_changed(&before_scheme, &after_scheme, buy_rect, 0.05);
-
-    harness.set_density(Density::Compact);
-    assert_no_visible_text_overlap(harness.window());
-    harness.set_density(Density::Balanced);
 
     let utc_plus_8 = UtcOffset::from_hms(8, 0, 0).expect("valid utc+8");
     harness.set_time_zone(utc_plus_8);

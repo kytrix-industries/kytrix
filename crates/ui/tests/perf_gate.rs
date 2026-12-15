@@ -201,7 +201,7 @@ fn perf_gate_suite() {
         let text_node = ctx.mount_text(
             boundary,
             "BTC-USDT 98,432.50",
-            TextRole::Label,
+            TextRole::ControlLabel,
             ctx.theme.palette.text_primary,
             LayoutStyle::default(),
         );
@@ -501,7 +501,7 @@ fn perf_gate_suite() {
             GridColumn::new("c4", "Low", 1.0).numeric(),
             GridColumn::new("c5", "Vol", 1.1).numeric(),
         ];
-        let mut model = DataGridModel::uniform(50_000, theme.density.row_height, px(840.0));
+        let mut model = DataGridModel::uniform(50_000, theme.chrome.row_height, px(840.0));
         model.scroll_to(px(500_000.0));
         measure_median_us(2, 15, || {
             let w = headless.window_mut(gwin).expect("w");
@@ -519,7 +519,7 @@ fn perf_gate_suite() {
                         ctx.mount_text(
                             cell,
                             "BTC-USDT",
-                            TextRole::Label,
+                            TextRole::ControlLabel,
                             ctx.theme.palette.text_primary,
                             LayoutStyle::default(),
                         );
@@ -564,7 +564,7 @@ fn perf_gate_suite() {
             let quote = ctx.mount_text(
                 header,
                 "BTC-USDT 98,432.50",
-                TextRole::Label,
+                TextRole::ControlLabel,
                 ctx.theme.palette.text_primary,
                 LayoutStyle::default().width(px(220.0)).height(px(24.0)),
             );

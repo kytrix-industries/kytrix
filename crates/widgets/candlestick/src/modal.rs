@@ -6,16 +6,15 @@ use ui::{
     color::Color,
     controls::{
         button::{Button, ButtonTone, IconButton},
-        input::TextInput,
+        input::{SearchInput, TextInput},
+        overlay::{ModalHandle, ModalPreset, ModalShell},
         toggle::{CheckState, Checkbox},
     },
-    event::PointerButton,
-    interaction::{EventPhase, PopupId, PopupKind, Propagation, RoutedEvent},
+    interaction::{EventPhase, Propagation, RoutedEvent},
     kit::{
         context::UiContext,
         icon::IconName,
-        interactive::{OverlayDirection, OverlayTransition, attach_row_motion, wire_click_handler},
-        surface::GlassOverlay,
+        interactive::{attach_row_motion, wire_click_handler},
     },
     math::{LogicalEdges, px},
     style::{Cursor, LayoutStyle, VisualStyle},
@@ -90,9 +89,7 @@ pub enum IndicatorModalAction {
 
 #[derive(Clone, Debug)]
 pub struct IndicatorModal {
-    pub scrim: NodeId,
-    pub modal: NodeId,
-    pub popup_id: PopupId,
+    pub shell: ModalHandle,
     pub list_slot: NodeId,
     pub detail_slot: NodeId,
     pub error_node: Option<NodeId>,
@@ -110,101 +107,32 @@ impl IndicatorModal {
     ) -> Self {
         let p = ctx.theme.palette;
         let vp = ctx.window.viewport();
-        let modal_w = (vp.width.0 - 48.0).clamp(400.0, 580.0);
-        let modal_h = (vp.height.0 - 48.0).clamp(320.0, 420.0);
-        let root = ctx.window.root();
+        let modal_h = (vp.height.0 - 48.0).clamp(320.0, 520.0);
+        let body_h = (modal_h - 48.0).max(260.0);
 
-        let scrim = ctx.mount_box(
-            root,
-            LayoutStyle::default()
-                .absolute()
-                .inset_all(px(0.0))
-                .align_center()
-                .justify_center(),
-            VisualStyle::default().with_background(p.scrim),
-        );
-        ctx.set_z_index(scrim, 220);
+        let dismiss_act = Rc::clone(&actions);
+        let shell = ModalShell::new(lang.text("widget.candlestick.indicator.settings"))
+            .preset(ModalPreset::SplitPicker)
+            .max_height(px(modal_h))
+            .dismissible(true)
+            .show_close_button(true)
+            .show_footer(false)
+            .mount(
+                ctx,
+                Some(Box::new(move |_, _| {
+                    dismiss_act.borrow_mut().push(IndicatorModalAction::Dismiss);
+                })),
+            );
 
-        let modal = GlassOverlay::new()
-            .layout(
-                LayoutStyle::default()
-                    .column()
-                    .size(px(modal_w), px(modal_h))
-                    .overflow_hidden(),
-            )
-            .z_index(221)
-            .mount(ctx, scrim);
-
-        OverlayTransition::animate_scrim_enter(ctx, scrim);
-        OverlayTransition::animate_enter(ctx, modal, OverlayDirection::Center);
-        ctx.set_a11y(
-            modal,
-            accesskit::Role::Dialog,
-            lang.text("widget.candlestick.indicator.settings"),
-            None,
-        );
-        ctx.set_a11y_modal(modal, true);
-        ctx.set_popup_root(modal, true);
-        ctx.window.set_focus_trap(Some(modal));
-
-        let scrim_act = Rc::clone(&actions);
-        ctx.window
-            .on_event(scrim, EventPhase::Target, move |ev, _| {
-                if let RoutedEvent::PointerDown {
-                    button: PointerButton::Primary,
-                    ..
-                } = ev.event
-                {
-                    scrim_act.borrow_mut().push(IndicatorModalAction::Dismiss);
-                    return Propagation::Stop;
-                }
-                Propagation::Continue
-            });
-
-        let header = ctx.mount_box(
-            modal,
+        let split = shell.body();
+        let _ = ctx.window.set_layout_style(
+            split,
             LayoutStyle::default()
                 .row()
                 .width_percent(1.0)
-                .height(px(40.0))
-                .flex_shrink(0.0)
-                .padding(LogicalEdges::xy(px(14.0), px(0.0)))
-                .align_center()
-                .justify_between(),
-            VisualStyle::default(),
-        );
-        ctx.mount_text(
-            header,
-            lang.text("widget.candlestick.indicator.settings"),
-            TextRole::Heading,
-            p.text_primary,
-            LayoutStyle::default(),
-        );
-        let close_act = Rc::clone(&actions);
-        IconButton::new(IconName::Close, lang.text("common.close"))
-            .size(ControlSize::Sm)
-            .mount_with(ctx, header, move || {
-                close_act.borrow_mut().push(IndicatorModalAction::Dismiss);
-            });
-
-        ctx.mount_box(
-            modal,
-            LayoutStyle::default()
-                .width_percent(1.0)
-                .height(px(1.0))
-                .flex_shrink(0.0),
-            VisualStyle::default().with_background(p.divider),
-        );
-
-        let split = ctx.mount_box(
-            modal,
-            LayoutStyle::default()
-                .row()
-                .flex_grow(1.0)
-                .width_percent(1.0)
+                .height(px(body_h))
                 .min_size(px(0.0), px(0.0))
                 .overflow_hidden(),
-            VisualStyle::default(),
         );
 
         let left_col = ctx.mount_box(
@@ -221,9 +149,8 @@ impl IndicatorModal {
         );
 
         let search_act = Rc::clone(&actions);
-        let _ = TextInput::new("")
+        let _ = SearchInput::new("")
             .size(ControlSize::Sm)
-            .leading_icon(IconName::Search)
             .placeholder(lang.text("widget.candlestick.indicator.search_placeholder"))
             .a11y_label(lang.text("widget.candlestick.indicator.search_placeholder"))
             .mount_with(
@@ -273,20 +200,8 @@ impl IndicatorModal {
         );
         ctx.enable_scroll(detail_slot, ScrollAxes::Vertical);
 
-        let dismiss_act = Rc::clone(&actions);
-        let popup_id = ctx.window.open_popup(
-            modal,
-            PopupKind::Modal { dismissible: true },
-            None,
-            Some(Box::new(move |_, _| {
-                dismiss_act.borrow_mut().push(IndicatorModalAction::Dismiss);
-            })),
-        );
-
         let mut instance = Self {
-            scrim,
-            modal,
-            popup_id,
+            shell,
             list_slot,
             detail_slot,
             error_node: None,
@@ -298,20 +213,10 @@ impl IndicatorModal {
         instance
     }
 
-    pub fn dismiss(self, window: &mut Window, theme: &Theme, discard_popup: bool) {
-        if window.active_focus_trap() == Some(self.modal) {
-            window.set_focus_trap(None);
-        }
+    pub fn dismiss(self, window: &mut Window, _theme: &Theme, discard_popup: bool) {
         if discard_popup {
-            window.discard_popup(self.popup_id);
+            self.shell.dismiss(window);
         }
-        OverlayTransition::animate_scrim_exit_and_remove(
-            window,
-            self.scrim,
-            Some(self.modal),
-            theme,
-            OverlayDirection::Center,
-        );
     }
 
     pub fn refresh_list(
@@ -354,7 +259,7 @@ impl IndicatorModal {
             ctx.mount_text(
                 self.list_slot,
                 lang.text("widget.candlestick.indicator.main"),
-                TextRole::Micro,
+                TextRole::Meta,
                 p.text_muted,
                 LayoutStyle::default().padding(LogicalEdges::xy(px(6.0), px(2.0))),
             );
@@ -373,7 +278,7 @@ impl IndicatorModal {
             ctx.mount_text(
                 self.list_slot,
                 lang.text("widget.candlestick.indicator.sub"),
-                TextRole::Micro,
+                TextRole::Meta,
                 p.text_muted,
                 LayoutStyle::default().padding(LogicalEdges::xy(px(6.0), px(4.0))),
             );
@@ -417,7 +322,7 @@ impl IndicatorModal {
                 .overflow_hidden(),
             VisualStyle::default()
                 .with_background(bg)
-                .with_radius(ctx.theme.radius.control),
+                .with_radius(ctx.theme.radius.sm),
         );
         attach_row_motion(ctx, row, bg, false);
         ctx.set_cursor(row, Cursor::Pointer);
@@ -532,7 +437,7 @@ impl IndicatorModal {
                     .push(IndicatorModalAction::ResetDefaults(kind));
             });
 
-        let mut err_ts = ctx.theme.text_style(TextRole::Micro, p.danger);
+        let mut err_ts = ctx.theme.text_style(TextRole::Meta, p.danger);
         err_ts.wrap = TextWrap::Word;
         let error_node = ctx.mount_text_styled(
             self.detail_slot,
@@ -1044,7 +949,7 @@ fn mount_line_series_editor(
         let change_act = Rc::clone(&actions);
         let input_val = format_smolstr!("{period}");
         let label = format_smolstr!("{} {}", kind.code(), index + 1);
-        let (_, text_node) = TextInput::new(input_val)
+        let text_node = TextInput::new(input_val)
             .size(ControlSize::Xs)
             .width(px(58.0))
             .a11y_label(label)
@@ -1068,7 +973,8 @@ fn mount_line_series_editor(
                     }
                 },
                 |_| {},
-            );
+            )
+            .text_node();
         let _ = (text_node, error_node);
 
         let inc_act = Rc::clone(&actions);
@@ -1097,13 +1003,13 @@ fn mount_line_series_editor(
         for ci in 0..(INDICATOR_PALETTE_LEN as u8) {
             let col = indicator_color(&ctx.theme, ci);
             let active = line.color_index == ci;
-            let border = if active { p.accent } else { p.content_border };
+            let border = if active { p.accent } else { p.divider };
             let sw = ctx.mount_box(
                 swatches,
                 LayoutStyle::default().size(px(16.0), px(16.0)),
                 VisualStyle::default()
                     .with_background(col)
-                    .with_radius(ctx.theme.radius.control)
+                    .with_radius(ctx.theme.radius.xs)
                     .with_border(px(if active { 2.0 } else { 1.0 }), border),
             );
             ctx.set_a11y(

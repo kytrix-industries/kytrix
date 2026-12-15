@@ -11,32 +11,24 @@ use smol_str::{SmolStr, format_smolstr};
 use ui::{
     app::Window,
     controls::{
-        button::{Button, ButtonTone, IconButton},
-        feedback::{AlertBanner, AlertTone, Badge, BadgeTone, ProgressBar, Spinner},
+        button::{Button, ButtonTone},
+        feedback::{AlertBanner, AlertTone, BadgeTone, ProgressBar, ProgressBarHandle, Spinner},
         markdown::MarkdownView,
         navigation::ScrollArea,
+        overlay::{ModalHandle, ModalPreset, ModalShell},
     },
-    event::PointerButton,
-    interaction::{EventPhase, Propagation, RoutedEvent},
-    kit::{
-        context::UiContext,
-        icon::IconName,
-        interactive::{OverlayDirection, OverlayTransition},
-        surface::{GlassOverlay, Separator},
-    },
+    kit::{context::UiContext, icon::IconName},
     math::{LogicalEdges, LogicalSize, px},
     style::{LayoutStyle, VisualStyle},
-    theme::{ControlSize, TextRole, Theme},
+    theme::{ControlSize, SurfaceRole, TextRole, Theme},
     tree::{NodeId, ScrollAxes},
 };
 
 use crate::updater::{UpdaterController, UpdaterPhase};
 
-const AVAILABLE_MAX_WIDTH: f32 = 1040.0;
+const AVAILABLE_MAX_WIDTH: f32 = 960.0;
 const COMPACT_WIDTH: f32 = 640.0;
 const NOTES_MAX_HEIGHT: f32 = 480.0;
-const SCRIM_Z_INDEX: i32 = 239;
-const MODAL_Z_INDEX: i32 = 240;
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum UpdaterDialogEvent {
@@ -44,28 +36,30 @@ pub enum UpdaterDialogEvent {
     Closed,
 }
 
-struct DownloadingViewSpec<'a> {
-    manifest: &'a ReleaseManifest,
+struct DownloadingViewSpec {
     percent: Option<u8>,
     speed_mb_s: f64,
     paused: bool,
     pausing: bool,
 }
 
-struct HeaderSpec {
-    title: SmolStr,
-    version_badge: Option<SmolStr>,
-    show_close: bool,
-    reset_updater_on_close: Option<Arc<UpdaterController>>,
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum DownloadProgressKind {
+    Indeterminate,
+    Determinate { paused_or_pausing: bool },
+}
+
+struct ActiveDownloadUi {
+    kind: DownloadProgressKind,
+    caption_node: NodeId,
+    progress_bar: Option<ProgressBarHandle>,
 }
 
 type EventQueue = Rc<RefCell<Vec<UpdaterDialogEvent>>>;
 
 pub struct UpdaterDialog {
-    parent_node: Option<NodeId>,
-    host_node: Option<NodeId>,
-    active_scrim: Option<NodeId>,
-    active_modal: Option<NodeId>,
+    mounted_modal: Option<ModalHandle>,
+    download_ui: Option<ActiveDownloadUi>,
     open: Rc<Cell<bool>>,
     non_cancellable: bool,
     events: EventQueue,
@@ -80,36 +74,12 @@ impl Default for UpdaterDialog {
 impl UpdaterDialog {
     pub fn new() -> Self {
         Self {
-            parent_node: None,
-            host_node: None,
-            active_scrim: None,
-            active_modal: None,
+            mounted_modal: None,
+            download_ui: None,
             open: Rc::new(Cell::new(false)),
             non_cancellable: false,
             events: Rc::new(RefCell::new(Vec::with_capacity(4))),
         }
-    }
-
-    pub fn mount(&mut self, window: &mut Window, parent: NodeId) {
-        if let Some(prev) = self.host_node.take()
-            && window.is_alive(prev)
-        {
-            window.remove_node(prev);
-        }
-        self.parent_node = Some(parent);
-        let host = window
-            .create_box(
-                parent,
-                LayoutStyle::default().absolute().inset_all(px(0.0)),
-                VisualStyle::default(),
-            )
-            .expect("updater dialog mount requires live parent");
-        window.set_z_index(host, SCRIM_Z_INDEX);
-        window.set_pointer_transparent(host, true);
-        self.host_node = Some(host);
-        self.active_scrim = None;
-        self.active_modal = None;
-        window.mark_scene_dirty();
     }
 
     pub fn is_open(&self) -> bool {
@@ -150,137 +120,156 @@ impl UpdaterDialog {
         viewport: LogicalSize,
         tr: &Translate,
     ) {
-        self.non_cancellable = matches!(phase, UpdaterPhase::Installing(_));
-        let host = self.ensure_host(window);
-
-        if !self.open.get() {
-            if let Some(scrim) = self.active_scrim.take() {
-                OverlayTransition::animate_scrim_exit_and_remove(
-                    window,
-                    scrim,
-                    self.active_modal.take(),
-                    theme,
-                    OverlayDirection::Center,
-                );
-            }
-            return;
-        }
-
-        let is_entering = self.active_scrim.is_none();
-        if let Some(prev) = self.active_scrim.take()
-            && window.is_alive(prev)
-        {
-            window.remove_node(prev);
-        }
-        self.active_modal = None;
-        window.set_z_index(host, SCRIM_Z_INDEX);
-        window.set_pointer_transparent(host, true);
-
-        let mut ctx = UiContext::new(window, Arc::clone(theme));
-        let palette = ctx.theme.palette;
-
-        let scrim = ctx.mount_box(
-            host,
-            LayoutStyle::default()
-                .absolute()
-                .inset_all(px(0.0))
-                .align_center()
-                .justify_center(),
-            VisualStyle::default().with_background(palette.scrim),
-        );
-        ctx.set_z_index(scrim, SCRIM_Z_INDEX);
-
-        let scrim_dismissible = !matches!(
+        self.non_cancellable = matches!(
             phase,
             UpdaterPhase::Installing(_)
                 | UpdaterPhase::Downloading { .. }
                 | UpdaterPhase::ReadyToInstall { .. }
         );
-        if scrim_dismissible {
-            let open_flag = Rc::clone(&self.open);
-            let events = Rc::clone(&self.events);
-            let reset_on_failed = matches!(phase, UpdaterPhase::Failed { .. });
-            let updater_ref = Arc::clone(updater);
-            ctx.window
-                .on_event(scrim, EventPhase::Target, move |ev, _| {
-                    if let RoutedEvent::Click {
-                        button: PointerButton::Primary,
-                        ..
-                    } = ev.event
-                    {
-                        if reset_on_failed {
-                            updater_ref.cancel_download_or_ready();
-                        }
-                        if open_flag.replace(false) {
-                            events.borrow_mut().push(UpdaterDialogEvent::Closed);
-                        }
-                        return Propagation::Stop;
-                    }
-                    Propagation::Continue
-                });
+
+        if !self.open.get() {
+            if let Some(handle) = self.mounted_modal.take() {
+                let _ = handle.dismiss(window);
+            }
+            self.download_ui = None;
+            return;
         }
 
-        let modal_w = compute_modal_width(phase, viewport);
-        let modal = GlassOverlay::new()
-            .layout(
-                LayoutStyle::default()
-                    .column()
-                    .width(px(modal_w))
-                    .padding(LogicalEdges::all(px(18.0)))
-                    .gap(px(0.0), px(14.0))
-                    .overflow_hidden(),
-            )
-            .z_index(MODAL_Z_INDEX)
-            .mount(&mut ctx, scrim);
-        if is_entering {
-            OverlayTransition::animate_scrim_enter(&mut ctx, scrim);
-            OverlayTransition::animate_enter(&mut ctx, modal, OverlayDirection::Center);
+        if let UpdaterPhase::Downloading {
+            percent,
+            speed_mb_s,
+            paused,
+            pausing,
+            ..
+        } = phase
+        {
+            let desired_kind = if percent.is_some() {
+                DownloadProgressKind::Determinate {
+                    paused_or_pausing: *paused || *pausing,
+                }
+            } else {
+                DownloadProgressKind::Indeterminate
+            };
+            if let Some(modal_handle) = self.mounted_modal
+                && window.is_alive(modal_handle.panel())
+                && let Some(dl_ui) = &mut self.download_ui
+                && dl_ui.kind == desired_kind
+                && window.is_alive(dl_ui.caption_node)
+            {
+                let caption = format_download_caption(*percent, *speed_mb_s, *paused, *pausing, tr);
+                let _ = window.set_text(dl_ui.caption_node, caption);
+                if let (Some(bar), Some(pct)) = (&mut dl_ui.progress_bar, *percent) {
+                    let _ = bar.set_value(window, f32::from(pct) / 100.0);
+                }
+                return;
+            }
         }
-        self.active_scrim = Some(scrim);
-        self.active_modal = Some(modal);
-        ctx.set_popup_root(modal, true);
-        ctx.window
-            .set_a11y_label(modal, tr.text("window.updater.available"));
+
+        let is_entering = self.mounted_modal.is_none();
+        if let Some(prev) = self.mounted_modal.take() {
+            let _ = window.close_overlay_immediately(prev.id());
+        }
+        self.download_ui = None;
+
+        let modal_w = compute_modal_width(phase, viewport);
+        let preset = match phase {
+            UpdaterPhase::Available(_) => ModalPreset::SplitPicker,
+            _ => ModalPreset::Form,
+        };
+        let dismissible = !self.non_cancellable;
+        let show_footer = !matches!(phase, UpdaterPhase::Installing(_));
+        let (title, version_badge) = header_meta(phase, tr);
+
+        let mut ctx = UiContext::new(window, Arc::clone(theme));
+        let open_flag = Rc::clone(&self.open);
+        let events = Rc::clone(&self.events);
+        let reset_on_failed = matches!(phase, UpdaterPhase::Failed { .. });
+        let updater_ref = Arc::clone(updater);
+        let mut shell = ModalShell::new(title)
+            .preset(preset)
+            .width(px(modal_w))
+            .dismissible(dismissible)
+            .show_close_button(dismissible)
+            .show_footer(show_footer)
+            .animate_enter(is_entering);
+        if let Some(ver) = version_badge {
+            shell = shell.subtitle(ver);
+        }
+        let modal_handle = shell.mount(
+            &mut ctx,
+            Some(Box::new(move |_, _| {
+                if reset_on_failed {
+                    updater_ref.cancel_download_or_ready();
+                }
+                if open_flag.replace(false) {
+                    events.borrow_mut().push(UpdaterDialogEvent::Closed);
+                }
+            })),
+        );
+
+        let body = modal_handle.body();
+        let footer = modal_handle.footer();
 
         match phase {
             UpdaterPhase::Available(manifest) => {
-                self.mount_available(&mut ctx, modal, updater, manifest, viewport, tr);
+                self.mount_available(
+                    &mut ctx,
+                    body,
+                    footer.expect("available updater dialog has footer"),
+                    updater,
+                    manifest,
+                    viewport,
+                    tr,
+                );
             }
             UpdaterPhase::Downloading {
-                manifest,
                 percent,
                 speed_mb_s,
                 paused,
                 pausing,
                 ..
             } => {
-                self.mount_downloading(
+                self.download_ui = Some(self.mount_downloading(
                     &mut ctx,
-                    modal,
+                    body,
+                    footer.expect("downloading updater dialog has footer"),
                     updater,
                     DownloadingViewSpec {
-                        manifest,
                         percent: *percent,
                         speed_mb_s: *speed_mb_s,
                         paused: *paused,
                         pausing: *pausing,
                     },
                     tr,
+                ));
+            }
+            UpdaterPhase::ReadyToInstall { .. } => {
+                self.mount_ready_to_install(
+                    &mut ctx,
+                    body,
+                    footer.expect("ready updater dialog has footer"),
+                    updater,
+                    tr,
                 );
             }
-            UpdaterPhase::ReadyToInstall { manifest, .. } => {
-                self.mount_ready_to_install(&mut ctx, modal, updater, manifest, tr);
+            UpdaterPhase::Installing(_) => {
+                self.mount_installing(&mut ctx, body, tr);
             }
-            UpdaterPhase::Installing(manifest) => {
-                self.mount_installing(&mut ctx, modal, manifest, tr);
-            }
-            UpdaterPhase::Failed { manifest, reason } => {
-                self.mount_failed(&mut ctx, modal, updater, manifest.as_ref(), reason, tr);
+            UpdaterPhase::Failed { reason, .. } => {
+                self.mount_failed(
+                    &mut ctx,
+                    body,
+                    footer.expect("failed updater dialog has footer"),
+                    updater,
+                    reason,
+                    tr,
+                );
             }
             UpdaterPhase::Checking => {
                 self.mount_status_dialog(
                     &mut ctx,
-                    modal,
+                    body,
+                    footer.expect("status updater dialog has footer"),
                     tr.text("shell.settings.checking_updates"),
                     true,
                     tr,
@@ -289,7 +278,8 @@ impl UpdaterDialog {
             UpdaterPhase::UpToDate => {
                 self.mount_status_dialog(
                     &mut ctx,
-                    modal,
+                    body,
+                    footer.expect("status updater dialog has footer"),
                     tr.text("shell.settings.up_to_date"),
                     false,
                     tr,
@@ -298,55 +288,45 @@ impl UpdaterDialog {
             UpdaterPhase::Idle => {
                 self.mount_status_dialog(
                     &mut ctx,
-                    modal,
+                    body,
+                    footer.expect("status updater dialog has footer"),
                     tr.text("window.updater.available"),
                     false,
                     tr,
                 );
             }
         }
+
+        self.mounted_modal = Some(modal_handle);
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn mount_available(
         &self,
         ctx: &mut UiContext<'_>,
-        modal: NodeId,
+        body: NodeId,
+        footer: NodeId,
         updater: &Arc<UpdaterController>,
         manifest: &ReleaseManifest,
         viewport: LogicalSize,
         tr: &Translate,
     ) {
-        let palette = ctx.theme.palette;
-        self.mount_header(
-            ctx,
-            modal,
-            HeaderSpec {
-                title: tr.text("window.updater.available"),
-                version_badge: Some(format_smolstr!("v{}", manifest.version)),
-                show_close: true,
-                reset_updater_on_close: None,
-            },
-            tr,
-        );
-
+        let sp = ctx.theme.spacing;
         let notes_h = if viewport.height.value() > 0.0 {
             (viewport.height.value() * 0.60).clamp(180.0, NOTES_MAX_HEIGHT)
         } else {
             NOTES_MAX_HEIGHT
         };
 
-        let notes_frame = ctx.mount_box(
-            modal,
+        let notes_frame = ctx.mount_surface(
+            body,
+            SurfaceRole::SectionCard,
             LayoutStyle::default()
                 .column()
                 .width_percent(1.0)
                 .height(px(notes_h))
-                .padding(LogicalEdges::all(px(12.0)))
+                .padding(LogicalEdges::all(sp.md))
                 .overflow_hidden(),
-            VisualStyle::default()
-                .with_background(palette.content)
-                .with_radius(ctx.theme.radius.panel)
-                .with_border(px(1.0), palette.divider),
         );
         let (_, scroll_vp) = ScrollArea::new()
             .layout(LayoutStyle::default().column().fill())
@@ -358,7 +338,7 @@ impl UpdaterDialog {
             LayoutStyle::default()
                 .column()
                 .width_percent(1.0)
-                .padding(LogicalEdges::new(px(0.0), px(0.0), px(10.0), px(0.0))),
+                .padding(LogicalEdges::new(px(0.0), px(0.0), sp.sm, px(0.0))),
             VisualStyle::default(),
         );
         let fallback_note = format_smolstr!("Kytrix v{}", manifest.version);
@@ -376,12 +356,9 @@ impl UpdaterDialog {
                 tr.text("shell.updater.unsupported_platform"),
                 AlertTone::Warning,
             )
-            .mount(ctx, modal);
+            .mount(ctx, body);
         }
 
-        Separator::horizontal().mount(ctx, modal);
-
-        let footer = mount_footer_row(ctx, modal);
         let cancel_open = Rc::clone(&self.open);
         let cancel_events = Rc::clone(&self.events);
         Button::new(tr.text("common.cancel"))
@@ -421,79 +398,47 @@ impl UpdaterDialog {
     fn mount_downloading(
         &self,
         ctx: &mut UiContext<'_>,
-        modal: NodeId,
+        body: NodeId,
+        footer: NodeId,
         updater: &Arc<UpdaterController>,
-        spec: DownloadingViewSpec<'_>,
+        spec: DownloadingViewSpec,
         tr: &Translate,
-    ) {
+    ) -> ActiveDownloadUi {
         let DownloadingViewSpec {
-            manifest,
             percent,
             speed_mb_s,
             paused,
             pausing,
         } = spec;
         let palette = ctx.theme.palette;
-        self.mount_header(
-            ctx,
-            modal,
-            HeaderSpec {
-                title: tr.text("window.updater.available"),
-                version_badge: Some(format_smolstr!("v{}", manifest.version)),
-                show_close: false,
-                reset_updater_on_close: None,
-            },
-            tr,
-        );
+        let sp = ctx.theme.spacing;
 
-        let body = ctx.mount_box(
-            modal,
-            LayoutStyle::default()
-                .column()
-                .width_percent(1.0)
-                .gap(px(0.0), px(10.0)),
-            VisualStyle::default(),
-        );
+        let caption = format_download_caption(percent, speed_mb_s, paused, pausing, tr);
 
-        let caption = if pausing {
-            tr.text("window.updater.pausing")
-        } else if paused {
-            match percent {
-                Some(pct) => i18n::t!(tr, "shell.updater.paused", percent = pct),
-                None => tr.text("window.updater.paused"),
-            }
-        } else {
-            match percent {
-                Some(pct) => {
-                    let speed = format_smolstr!("{:.2} MB/s", speed_mb_s.max(0.0));
-                    i18n::t!(
-                        tr,
-                        "shell.updater.downloading",
-                        percent = pct,
-                        speed = speed
-                    )
-                }
-                None => tr.text("window.updater.downloading"),
-            }
-        };
-
-        if let Some(pct) = percent {
+        let download_ui = if let Some(pct) = percent {
             let tone = if paused || pausing {
                 BadgeTone::Warning
             } else {
                 BadgeTone::Accent
             };
-            ProgressBar::new(f32::from(pct) / 100.0)
+            let bar = ProgressBar::new(f32::from(pct) / 100.0)
                 .height(px(6.0))
                 .tone(tone)
                 .mount(ctx, body);
-            ctx.mount_text(
+            let caption_node = ctx.mount_text(
                 body,
                 caption,
                 TextRole::Meta,
                 palette.text_secondary,
                 LayoutStyle::default(),
             );
+            ActiveDownloadUi {
+                kind: DownloadProgressKind::Determinate {
+                    paused_or_pausing: paused || pausing,
+                },
+                caption_node,
+                progress_bar: Some(bar),
+            }
         } else {
             let spin_row = ctx.mount_box(
                 body,
@@ -501,22 +446,24 @@ impl UpdaterDialog {
                     .row()
                     .width_percent(1.0)
                     .align_center()
-                    .gap(px(8.0), px(0.0)),
+                    .gap(sp.sm, px(0.0)),
                 VisualStyle::default(),
             );
             Spinner::new(px(16.0)).mount(ctx, spin_row);
-            ctx.mount_text(
+            let caption_node = ctx.mount_text(
                 spin_row,
                 caption,
                 TextRole::Meta,
                 palette.text_secondary,
                 LayoutStyle::default(),
             );
-        }
+            ActiveDownloadUi {
+                kind: DownloadProgressKind::Indeterminate,
+                caption_node,
+                progress_bar: None,
+            }
+        };
 
-        Separator::horizontal().mount(ctx, modal);
-
-        let footer = mount_footer_row(ctx, modal);
         let cancel_updater = Arc::clone(updater);
         let cancel_open = Rc::clone(&self.open);
         let cancel_events = Rc::clone(&self.events);
@@ -553,37 +500,19 @@ impl UpdaterDialog {
                     toggle_updater.pause_download();
                 });
         }
+
+        download_ui
     }
 
     fn mount_ready_to_install(
         &self,
         ctx: &mut UiContext<'_>,
-        modal: NodeId,
+        body: NodeId,
+        footer: NodeId,
         updater: &Arc<UpdaterController>,
-        manifest: &ReleaseManifest,
         tr: &Translate,
     ) {
         let palette = ctx.theme.palette;
-        self.mount_header(
-            ctx,
-            modal,
-            HeaderSpec {
-                title: tr.text("shell.updater.ready_title"),
-                version_badge: Some(format_smolstr!("v{}", manifest.version)),
-                show_close: false,
-                reset_updater_on_close: None,
-            },
-            tr,
-        );
-
-        let body = ctx.mount_box(
-            modal,
-            LayoutStyle::default()
-                .column()
-                .width_percent(1.0)
-                .gap(px(0.0), px(8.0)),
-            VisualStyle::default(),
-        );
         ctx.mount_text(
             body,
             tr.text("shell.updater.ready_message"),
@@ -599,9 +528,6 @@ impl UpdaterDialog {
             LayoutStyle::default().width_percent(1.0),
         );
 
-        Separator::horizontal().mount(ctx, modal);
-
-        let footer = mount_footer_row(ctx, modal);
         let cancel_updater = Arc::clone(updater);
         let cancel_open = Rc::clone(&self.open);
         let cancel_events = Rc::clone(&self.events);
@@ -624,44 +550,27 @@ impl UpdaterDialog {
             });
     }
 
-    fn mount_installing(
-        &self,
-        ctx: &mut UiContext<'_>,
-        modal: NodeId,
-        manifest: &ReleaseManifest,
-        tr: &Translate,
-    ) {
+    fn mount_installing(&self, ctx: &mut UiContext<'_>, body: NodeId, tr: &Translate) {
         let palette = ctx.theme.palette;
-        self.mount_header(
-            ctx,
-            modal,
-            HeaderSpec {
-                title: tr.text("shell.updater.installing"),
-                version_badge: Some(format_smolstr!("v{}", manifest.version)),
-                show_close: false,
-                reset_updater_on_close: None,
-            },
-            tr,
-        );
-
-        let body = ctx.mount_box(
-            modal,
+        let sp = ctx.theme.spacing;
+        let row = ctx.mount_box(
+            body,
             LayoutStyle::default()
                 .row()
                 .width_percent(1.0)
-                .padding(LogicalEdges::xy(px(0.0), px(12.0)))
+                .padding(LogicalEdges::xy(px(0.0), sp.md))
                 .align_center()
-                .gap(px(12.0), px(0.0)),
+                .gap(sp.md, px(0.0)),
             VisualStyle::default(),
         );
-        Spinner::new(px(20.0)).mount(ctx, body);
+        Spinner::new(px(20.0)).mount(ctx, row);
 
         let texts = ctx.mount_box(
-            body,
+            row,
             LayoutStyle::default()
                 .column()
                 .flex_grow(1.0)
-                .gap(px(0.0), px(4.0)),
+                .gap(px(0.0), sp.xs),
             VisualStyle::default(),
         );
         ctx.mount_text(
@@ -683,32 +592,16 @@ impl UpdaterDialog {
     fn mount_failed(
         &self,
         ctx: &mut UiContext<'_>,
-        modal: NodeId,
+        body: NodeId,
+        footer: NodeId,
         updater: &Arc<UpdaterController>,
-        manifest: Option<&ReleaseManifest>,
         reason: &SmolStr,
         tr: &Translate,
     ) {
-        let version_badge = manifest.map(|m| format_smolstr!("v{}", m.version));
-        self.mount_header(
-            ctx,
-            modal,
-            HeaderSpec {
-                title: tr.text("error.updater.download"),
-                version_badge,
-                show_close: true,
-                reset_updater_on_close: Some(Arc::clone(updater)),
-            },
-            tr,
-        );
-
         AlertBanner::new(tr.text("error.updater.download"), AlertTone::Danger)
             .detail(reason.clone())
-            .mount(ctx, modal);
+            .mount(ctx, body);
 
-        Separator::horizontal().mount(ctx, modal);
-
-        let footer = mount_footer_row(ctx, modal);
         let reset_updater = Arc::clone(updater);
         let close_open = Rc::clone(&self.open);
         let close_events = Rc::clone(&self.events);
@@ -726,47 +619,34 @@ impl UpdaterDialog {
     fn mount_status_dialog(
         &self,
         ctx: &mut UiContext<'_>,
-        modal: NodeId,
+        body: NodeId,
+        footer: NodeId,
         message: SmolStr,
         show_spinner: bool,
         tr: &Translate,
     ) {
         let palette = ctx.theme.palette;
-        self.mount_header(
-            ctx,
-            modal,
-            HeaderSpec {
-                title: tr.text("window.updater.available"),
-                version_badge: None,
-                show_close: true,
-                reset_updater_on_close: None,
-            },
-            tr,
-        );
-
-        let body = ctx.mount_box(
-            modal,
+        let sp = ctx.theme.spacing;
+        let row = ctx.mount_box(
+            body,
             LayoutStyle::default()
                 .row()
                 .width_percent(1.0)
                 .align_center()
-                .gap(px(10.0), px(0.0)),
+                .gap(sp.sm, px(0.0)),
             VisualStyle::default(),
         );
         if show_spinner {
-            Spinner::new(px(18.0)).mount(ctx, body);
+            Spinner::new(px(18.0)).mount(ctx, row);
         }
         ctx.mount_text(
-            body,
+            row,
             message,
             TextRole::Body,
             palette.text_primary,
             LayoutStyle::default(),
         );
 
-        Separator::horizontal().mount(ctx, modal);
-
-        let footer = mount_footer_row(ctx, modal);
         let close_open = Rc::clone(&self.open);
         let close_events = Rc::clone(&self.events);
         Button::new(tr.text("common.close"))
@@ -778,86 +658,58 @@ impl UpdaterDialog {
                 }
             });
     }
+}
 
-    fn mount_header(
-        &self,
-        ctx: &mut UiContext<'_>,
-        modal: NodeId,
-        spec: HeaderSpec,
-        tr: &Translate,
-    ) {
-        let HeaderSpec {
-            title,
-            version_badge,
-            show_close,
-            reset_updater_on_close,
-        } = spec;
-        let palette = ctx.theme.palette;
-        let hdr = ctx.mount_box(
-            modal,
-            LayoutStyle::default()
-                .row()
-                .width_percent(1.0)
-                .align_center()
-                .justify_between()
-                .gap(px(10.0), px(0.0)),
-            VisualStyle::default(),
-        );
-        let left = ctx.mount_box(
-            hdr,
-            LayoutStyle::default()
-                .row()
-                .align_center()
-                .gap(px(8.0), px(0.0)),
-            VisualStyle::default(),
-        );
-        ctx.mount_text(
-            left,
-            title,
-            TextRole::Heading,
-            palette.text_primary,
-            LayoutStyle::default(),
-        );
-        if let Some(badge) = version_badge {
-            Badge::new(badge).tone(BadgeTone::Accent).mount(ctx, left);
+fn header_meta(phase: &UpdaterPhase, tr: &Translate) -> (SmolStr, Option<SmolStr>) {
+    match phase {
+        UpdaterPhase::Available(m)
+        | UpdaterPhase::Downloading { manifest: m, .. }
+        | UpdaterPhase::ReadyToInstall { manifest: m, .. }
+        | UpdaterPhase::Installing(m) => {
+            let title = match phase {
+                UpdaterPhase::ReadyToInstall { .. } => tr.text("shell.updater.ready_title"),
+                UpdaterPhase::Installing(_) => tr.text("shell.updater.installing"),
+                _ => tr.text("window.updater.available"),
+            };
+            (title, Some(format_smolstr!("v{}", m.version)))
         }
-        if show_close {
-            let close_open = Rc::clone(&self.open);
-            let close_events = Rc::clone(&self.events);
-            IconButton::new(IconName::Close, tr.text("common.close"))
-                .size(ControlSize::Xs)
-                .mount_with(ctx, hdr, move || {
-                    if let Some(upd) = &reset_updater_on_close {
-                        upd.cancel_download_or_ready();
-                    }
-                    if close_open.replace(false) {
-                        close_events.borrow_mut().push(UpdaterDialogEvent::Closed);
-                    }
-                });
+        UpdaterPhase::Failed { manifest, .. } => (
+            tr.text("error.updater.download"),
+            manifest.as_ref().map(|m| format_smolstr!("v{}", m.version)),
+        ),
+        UpdaterPhase::Checking | UpdaterPhase::UpToDate | UpdaterPhase::Idle => {
+            (tr.text("window.updater.available"), None)
         }
     }
+}
 
-    fn ensure_host(&mut self, window: &mut Window) -> NodeId {
-        if let Some(host) = self.host_node
-            && window.is_alive(host)
-        {
-            return host;
+fn format_download_caption(
+    percent: Option<u8>,
+    speed_mb_s: f64,
+    paused: bool,
+    pausing: bool,
+    tr: &Translate,
+) -> SmolStr {
+    if pausing {
+        tr.text("window.updater.pausing")
+    } else if paused {
+        match percent {
+            Some(pct) => i18n::t!(tr, "shell.updater.paused", percent = pct),
+            None => tr.text("window.updater.paused"),
         }
-        let parent = self
-            .parent_node
-            .filter(|&node| window.is_alive(node))
-            .unwrap_or_else(|| window.root());
-        let host = window
-            .create_box(
-                parent,
-                LayoutStyle::default().absolute().inset_all(px(0.0)),
-                VisualStyle::default(),
-            )
-            .expect("updater dialog host node requires live parent");
-        window.set_z_index(host, SCRIM_Z_INDEX);
-        window.set_pointer_transparent(host, true);
-        self.host_node = Some(host);
-        host
+    } else {
+        match percent {
+            Some(pct) => {
+                let speed = format_smolstr!("{:.2} MB/s", speed_mb_s.max(0.0));
+                i18n::t!(
+                    tr,
+                    "shell.updater.downloading",
+                    percent = pct,
+                    speed = speed
+                )
+            }
+            None => tr.text("window.updater.downloading"),
+        }
     }
 }
 
@@ -866,30 +718,17 @@ fn compute_modal_width(phase: &UpdaterPhase, viewport: LogicalSize) -> f32 {
     match phase {
         UpdaterPhase::Available(_) => {
             if vw > 0.0 {
-                (vw * 0.92).min(AVAILABLE_MAX_WIDTH)
+                (vw * 0.92).clamp(760.0, AVAILABLE_MAX_WIDTH)
             } else {
                 AVAILABLE_MAX_WIDTH
             }
         }
         _ => {
             if vw > 0.0 {
-                (vw * 0.92).min(COMPACT_WIDTH)
+                (vw * 0.92).clamp(520.0, COMPACT_WIDTH)
             } else {
                 COMPACT_WIDTH
             }
         }
     }
-}
-
-fn mount_footer_row(ctx: &mut UiContext<'_>, parent: NodeId) -> NodeId {
-    ctx.mount_box(
-        parent,
-        LayoutStyle::default()
-            .row()
-            .width_percent(1.0)
-            .justify_end()
-            .align_center()
-            .gap(px(8.0), px(0.0)),
-        VisualStyle::default(),
-    )
 }

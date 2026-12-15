@@ -1,4 +1,8 @@
-use std::{cell::RefCell, rc::Rc, sync::Arc};
+use std::{
+    cell::{Cell, RefCell},
+    rc::Rc,
+    sync::Arc,
+};
 
 use i18n::{Locale, Translate};
 use market_model::{VenueId, VenueLoadState};
@@ -9,13 +13,12 @@ use ui::{
     controls::{
         button::{Button, ButtonTone},
         feedback::{Badge, BadgeTone},
+        overlay::{Popover, PopoverHandle},
     },
-    event::PointerButton,
-    interaction::{EventPhase, Propagation, RoutedEvent},
+    interaction::{PopupAlign, PopupSide},
     kit::{
         context::UiContext,
-        interactive::{OverlayDirection, OverlayTransition},
-        surface::{GlassOverlay, Separator, StatusBeacon},
+        surface::{Separator, StatusBeacon},
     },
     math::{LogicalEdges, px},
     style::{LayoutStyle, VisualStyle},
@@ -27,8 +30,6 @@ use ui::{
 use crate::app::services::venue_display_name;
 
 const POPOVER_WIDTH: f32 = 304.0;
-const POPOVER_TOP_OFFSET: f32 = 38.0;
-const POPOVER_Z_INDEX: i32 = 195;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum VenuesPopoverAction {
@@ -46,134 +47,117 @@ struct VenuesPopoverSignature {
 }
 
 pub struct VenuesPopover {
-    overlay_root: NodeId,
-    active_scrim: Option<NodeId>,
-    active_card: Option<NodeId>,
-    open: bool,
+    popover_handle: Option<PopoverHandle>,
+    popover_gen: Rc<Cell<u64>>,
+    open: Rc<Cell<bool>>,
     last_sig: Option<VenuesPopoverSignature>,
     last_shell_theme: Option<ThemeConfig>,
     actions: Rc<RefCell<Vec<VenuesPopoverAction>>>,
 }
 
 impl VenuesPopover {
-    pub fn mount(_window: &mut Window, root: NodeId, _theme: &Arc<Theme>) -> Self {
-        let actions: Rc<RefCell<Vec<VenuesPopoverAction>>> = Rc::new(RefCell::new(Vec::new()));
+    pub fn mount(_window: &mut Window, _theme: &Arc<Theme>) -> Self {
         Self {
-            overlay_root: root,
-            active_scrim: None,
-            active_card: None,
-            open: false,
+            popover_handle: None,
+            popover_gen: Rc::new(Cell::new(0)),
+            open: Rc::new(Cell::new(false)),
             last_sig: None,
             last_shell_theme: None,
-            actions,
+            actions: Rc::new(RefCell::new(Vec::new())),
         }
     }
 
-    pub const fn is_open(&self) -> bool {
-        self.open
+    pub fn is_open(&self) -> bool {
+        self.open.get()
     }
 
     pub fn set_open(&mut self, open: bool) {
-        self.open = open;
+        self.open.set(open);
     }
 
-    pub const fn active_scrim_node(&self) -> Option<NodeId> {
-        self.active_scrim
-    }
-
-    pub const fn active_card_node(&self) -> Option<NodeId> {
-        self.active_card
+    pub fn active_card_node(&self) -> Option<NodeId> {
+        self.popover_handle.map(|h| h.panel())
     }
 
     pub fn sync(
         &mut self,
         window: &mut Window,
         theme: &Arc<Theme>,
+        anchor: Option<NodeId>,
         states: &[(VenueId, VenueLoadState)],
         needs_creds: &dyn Fn(VenueId) -> bool,
         tr: &Translate,
     ) {
-        if !self.open {
-            if let Some(scrim) = self.active_scrim.take() {
-                OverlayTransition::animate_scrim_exit_and_remove(
-                    window,
-                    scrim,
-                    self.active_card.take(),
-                    theme,
-                    OverlayDirection::FromTop,
-                );
+        if !self.open.get() {
+            if let Some(handle) = self.popover_handle.take() {
+                self.popover_gen
+                    .set(self.popover_gen.get().wrapping_add(1).max(1));
+                handle.dismiss(window);
             }
-            self.active_card = None;
             self.last_sig = None;
             self.last_shell_theme = None;
             return;
         }
 
-        let shell_missing = self.active_scrim.is_none_or(|s| !window.is_alive(s))
-            || self.active_card.is_none_or(|c| !window.is_alive(c));
+        let shell_missing = self
+            .popover_handle
+            .is_none_or(|h| !window.is_alive(h.panel()));
 
         let card = if shell_missing {
-            if let Some(prev) = self.active_scrim.take()
-                && window.is_alive(prev)
-            {
-                window.remove_node(prev);
-            }
-            let mut ctx = UiContext::new(window, Arc::clone(theme));
-            let scrim = ctx.mount_box(
-                self.overlay_root,
-                LayoutStyle::default()
-                    .absolute()
-                    .inset_all(px(0.0))
-                    .column()
-                    .align_center()
-                    .padding(LogicalEdges::new(
-                        px(0.0),
-                        px(POPOVER_TOP_OFFSET),
-                        px(0.0),
-                        px(0.0),
-                    )),
-                VisualStyle::default().with_background(Color::TRANSPARENT),
-            );
-            ctx.set_z_index(scrim, POPOVER_Z_INDEX);
+            let Some(anchor_node) = anchor.filter(|&n| window.is_alive(n)) else {
+                return;
+            };
+            let my_gen = self.popover_gen.get().wrapping_add(1).max(1);
+            self.popover_gen.set(my_gen);
+            let gen_ref = Rc::clone(&self.popover_gen);
+            let open_ref = Rc::clone(&self.open);
             let q_dismiss = Rc::clone(&self.actions);
-            ctx.window
-                .on_event(scrim, EventPhase::Target, move |ev, _| {
-                    if let RoutedEvent::PointerDown {
-                        button: PointerButton::Primary,
-                        ..
-                    } = ev.event
-                    {
-                        q_dismiss.borrow_mut().push(VenuesPopoverAction::Dismiss);
-                        return Propagation::Stop;
-                    }
-                    Propagation::Continue
-                });
 
-            let card = GlassOverlay::new()
-                .layout(
-                    LayoutStyle::default()
-                        .column()
-                        .width(px(POPOVER_WIDTH))
-                        .padding(LogicalEdges::all(px(10.0)))
-                        .gap(px(0.0), px(8.0)),
-                )
-                .z_index(POPOVER_Z_INDEX)
-                .mount(&mut ctx, scrim);
-            OverlayTransition::animate_enter(&mut ctx, card, OverlayDirection::FromTop);
-            self.active_scrim = Some(scrim);
-            self.active_card = Some(card);
+            let mut ctx = UiContext::new(window, Arc::clone(theme));
+            let handle = Popover::new()
+                .side(PopupSide::Bottom)
+                .align(PopupAlign::Center)
+                .offset(4.0)
+                .margin(8.0)
+                .width(px(POPOVER_WIDTH))
+                .padding(LogicalEdges::all(theme.spacing.md))
+                .a11y_label(tr.text("shell.venues.title"))
+                .open_anchored(
+                    &mut ctx,
+                    anchor_node,
+                    |_, _| {},
+                    Some(Box::new(move |_, _| {
+                        if gen_ref.get() == my_gen {
+                            open_ref.set(false);
+                            q_dismiss.borrow_mut().push(VenuesPopoverAction::Dismiss);
+                        }
+                    })),
+                );
+            self.popover_handle = Some(handle);
             self.last_shell_theme = Some(theme.config);
             self.last_sig = None;
-            card
+            handle.panel()
         } else {
-            let card = self.active_card.expect("alive card");
+            let handle = self.popover_handle.expect("alive popover");
+            if let Some(anchor_node) = anchor.filter(|&n| window.is_alive(n)) {
+                let anchor_rect = window.node_screen_rect(anchor_node);
+                window.set_overlay_placement(
+                    handle.id(),
+                    Some(anchor_node),
+                    Some(ui::interaction::PopupPlacement {
+                        anchor: anchor_rect,
+                        side: PopupSide::Bottom,
+                        align: PopupAlign::Center,
+                        offset: 4.0,
+                        margin: 8.0,
+                    }),
+                );
+            }
             if self.last_shell_theme != Some(theme.config) {
-                let _ =
-                    window.set_visual_style(card, theme.surface_visual(SurfaceRole::GlassOverlay));
                 self.last_shell_theme = Some(theme.config);
                 window.mark_scene_dirty();
             }
-            card
+            handle.panel()
         };
 
         let rows: Vec<(VenueId, VenueLoadState, bool)> = VenueId::ALL
@@ -207,6 +191,7 @@ impl VenuesPopover {
             .count();
         let total_count = VenueId::ALL.len();
         let p = theme.palette;
+        let sp = theme.spacing;
 
         let header = ctx.mount_box(
             card,
@@ -215,13 +200,13 @@ impl VenuesPopover {
                 .width_percent(1.0)
                 .align_center()
                 .justify_between()
-                .gap(px(8.0), px(0.0)),
+                .gap(sp.sm, px(0.0)),
             VisualStyle::default(),
         );
         ctx.mount_text(
             header,
             tr.text("shell.venues.title"),
-            TextRole::PanelTitle,
+            TextRole::SectionTitle,
             p.text_primary,
             LayoutStyle::default(),
         );
@@ -231,7 +216,7 @@ impl VenuesPopover {
         );
         Badge::new(count_text)
             .tone(if loaded_count > 0 {
-                BadgeTone::Up
+                BadgeTone::Success
             } else {
                 BadgeTone::Neutral
             })
@@ -244,7 +229,7 @@ impl VenuesPopover {
             LayoutStyle::default()
                 .column()
                 .width_percent(1.0)
-                .gap(px(0.0), px(5.0)),
+                .gap(px(0.0), sp.xs),
             VisualStyle::default(),
         );
 
@@ -279,20 +264,17 @@ fn mount_venue_row(
     actions: &Rc<RefCell<Vec<VenuesPopoverAction>>>,
 ) {
     let p = ctx.theme.palette;
-    let radius = ctx.theme.radius.control;
-    let row = ctx.mount_box(
+    let sp = ctx.theme.spacing;
+    let row = ctx.mount_surface(
         parent,
+        SurfaceRole::SectionCard,
         LayoutStyle::default()
             .row()
             .width_percent(1.0)
-            .padding(LogicalEdges::xy(px(8.0), px(6.0)))
+            .padding(LogicalEdges::xy(sp.sm, sp.xs))
             .align_center()
             .justify_between()
-            .gap(px(8.0), px(0.0)),
-        VisualStyle::default()
-            .with_background(p.content)
-            .with_border(px(1.0), p.divider)
-            .with_radius(radius),
+            .gap(sp.sm, px(0.0)),
     );
 
     let left = ctx.mount_box(
@@ -300,7 +282,7 @@ fn mount_venue_row(
         LayoutStyle::default()
             .row()
             .align_center()
-            .gap(px(8.0), px(0.0))
+            .gap(sp.sm, px(0.0))
             .flex_grow(1.0)
             .min_width(px(0.0)),
         VisualStyle::default(),
@@ -320,12 +302,12 @@ fn mount_venue_row(
             .column()
             .flex_grow(1.0)
             .min_width(px(0.0))
-            .gap(px(0.0), px(1.0)),
+            .gap(px(0.0), sp.xxs),
         VisualStyle::default(),
     );
     let name_style = ctx
         .theme
-        .text_style(TextRole::Label, p.text_primary)
+        .text_style(TextRole::ControlLabel, p.text_primary)
         .with_wrap(TextWrap::NoWrap)
         .with_overflow(TextOverflow::Ellipsis)
         .with_max_lines(Some(1));
@@ -337,7 +319,7 @@ fn mount_venue_row(
     );
     let status_style = ctx
         .theme
-        .text_style(TextRole::Micro, status_color)
+        .text_style(TextRole::Meta, status_color)
         .with_wrap(TextWrap::NoWrap)
         .with_overflow(TextOverflow::Ellipsis)
         .with_max_lines(Some(1));
@@ -353,7 +335,7 @@ fn mount_venue_row(
         LayoutStyle::default()
             .row()
             .align_center()
-            .gap(px(4.0), px(0.0))
+            .gap(sp.xs, px(0.0))
             .flex_shrink(0.0),
         VisualStyle::default(),
     );
@@ -425,13 +407,13 @@ fn venue_status_presentation(
     let p = theme.palette;
     match state {
         VenueLoadState::Loaded => (
-            p.market_up,
+            p.success,
             true,
             match tr.locale() {
                 Locale::En => SmolStr::new_static("Loaded"),
                 Locale::ZhCn => SmolStr::new_static("已加载"),
             },
-            p.market_up,
+            p.success,
         ),
         VenueLoadState::Loading => (p.warning, true, tr.text("shell.venues.loading"), p.warning),
         VenueLoadState::Failed(_) => (p.danger, false, tr.text("shell.venues.failed"), p.danger),

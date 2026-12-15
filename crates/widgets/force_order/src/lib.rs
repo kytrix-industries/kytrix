@@ -2,7 +2,6 @@ pub mod config;
 pub mod engine;
 pub mod flash;
 pub mod format;
-pub mod hover_card;
 pub mod sound;
 pub mod stream;
 pub mod view;

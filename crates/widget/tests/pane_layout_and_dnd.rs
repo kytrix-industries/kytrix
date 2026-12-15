@@ -1113,7 +1113,7 @@ fn sash_visual_states_and_drag_cursor_stay_locked_for_both_orientations() {
             assert!(w.children(sash).is_empty());
             let vis = w.visual_style(sash).expect("sash vis");
             assert!(vis.background.is_transparent());
-            assert_eq!(vis.corner_radius, CornerRadii::all(theme.radius.panel));
+            assert_eq!(vis.corner_radius, CornerRadii::all(theme.radius.xs));
             let st = w.state_style(sash).expect("sash state style");
             assert_eq!(st.rest.fill.expect("rest fill").alpha(), 0.0);
             assert!(

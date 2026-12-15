@@ -12,10 +12,9 @@ use smol_str::SmolStr;
 use ui::{
     app::Window,
     event::KeyCode,
-    kit::interactive::{OverlayDirection, OverlayTransition},
+    interaction::PopupId,
     math::LogicalSize,
     theme::{Theme, ThemeConfig},
-    tree::NodeId,
 };
 use widget::{
     descriptor::InstrumentKindFilter,
@@ -60,17 +59,10 @@ impl ActiveSelector {
         }
     }
 
-    fn mounted_node(&self) -> Option<NodeId> {
+    fn mounted_overlay(&self) -> Option<PopupId> {
         match self {
-            Self::Trading(sel) => sel.mounted_node(),
-            Self::Prediction(sel) => sel.mounted_node(),
-        }
-    }
-
-    fn mounted_modal(&self) -> Option<NodeId> {
-        match self {
-            Self::Trading(sel) => sel.mounted_modal(),
-            Self::Prediction(sel) => sel.mounted_modal(),
+            Self::Trading(sel) => sel.mounted_overlay(),
+            Self::Prediction(sel) => sel.mounted_overlay(),
         }
     }
 
@@ -93,7 +85,7 @@ pub struct InstrumentSelectorModal {
     active: Option<ActiveSelector>,
     generation: u64,
     active_generation: Arc<AtomicU64>,
-    pending_unmount: Vec<(NodeId, Option<NodeId>)>,
+    pending_unmount: Vec<PopupId>,
     last_catalog_gen: u64,
     last_locale: Option<Locale>,
     last_theme_config: Option<ThemeConfig>,
@@ -175,8 +167,8 @@ impl InstrumentSelectorModal {
         self.active_generation.store(0, Ordering::Release);
         if let Some(mut active) = self.active.take() {
             active.cancel();
-            if let Some(node) = active.mounted_node() {
-                self.pending_unmount.push((node, active.mounted_modal()));
+            if let Some(pid) = active.mounted_overlay() {
+                self.pending_unmount.push(pid);
             }
         }
     }
@@ -202,9 +194,9 @@ impl InstrumentSelectorModal {
         tr: &Translate,
         dt_s: f64,
     ) {
-        self.flush_pending_unmounts(window, theme);
+        self.flush_pending_unmounts(window);
         self.reconcile_closed();
-        self.flush_pending_unmounts(window, theme);
+        self.flush_pending_unmounts(window);
 
         if self.active.is_none() {
             return;
@@ -266,9 +258,9 @@ impl InstrumentSelectorModal {
         services: &ShellServices,
         tr: &Translate,
     ) {
-        self.flush_pending_unmounts(window, theme);
+        self.flush_pending_unmounts(window);
         self.reconcile_closed();
-        self.flush_pending_unmounts(window, theme);
+        self.flush_pending_unmounts(window);
 
         self.last_locale = Some(tr.locale());
         self.last_theme_config = Some(theme.config);
@@ -331,17 +323,9 @@ impl InstrumentSelectorModal {
         }
     }
 
-    fn flush_pending_unmounts(&mut self, window: &mut Window, theme: &Theme) {
-        for (scrim, modal) in self.pending_unmount.drain(..) {
-            if window.is_alive(scrim) {
-                OverlayTransition::animate_scrim_exit_and_remove(
-                    window,
-                    scrim,
-                    modal,
-                    theme,
-                    OverlayDirection::Center,
-                );
-            }
+    fn flush_pending_unmounts(&mut self, window: &mut Window) {
+        for pid in self.pending_unmount.drain(..) {
+            let _ = window.dismiss_overlay(pid);
         }
     }
 }

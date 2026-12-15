@@ -10,7 +10,8 @@ use crate::{
     event::KeyCode,
     interaction::{EventPhase, Propagation, RoutedEvent},
     kit::context::UiContext,
-    style::{NodeStateStyle, StateStyleTarget},
+    math::{LogicalPoint, px},
+    style::{NodeStateStyle, ShadowStyle, StateStyleTarget},
     theme::{Theme, blend_over},
     tree::NodeId,
 };
@@ -33,10 +34,18 @@ pub fn wire_click_handler(
     disabled: bool,
     on_activate: impl FnMut() + 'static,
 ) {
+    wire_click_dyn(ctx, node, disabled, Rc::new(RefCell::new(on_activate)));
+}
+
+fn wire_click_dyn(
+    ctx: &mut UiContext<'_>,
+    node: NodeId,
+    disabled: bool,
+    cb: Rc<RefCell<dyn FnMut()>>,
+) {
     if disabled {
         return;
     }
-    let cb: Rc<RefCell<dyn FnMut()>> = Rc::new(RefCell::new(on_activate));
     for phase in [EventPhase::Target, EventPhase::Bubble] {
         let cb = Rc::clone(&cb);
         ctx.window.on_event(node, phase, move |ev, _| {
@@ -138,7 +147,7 @@ pub(crate) fn build_button_state_style(
     let (hbg, pbg) = if rest_bg == p.accent {
         (p.accent_hover, p.accent_press)
     } else if rest_bg == p.control {
-        (Color::hex(0x4B4A57), Color::hex(0x34333D))
+        (p.control_hover, p.control_press)
     } else {
         (
             blend_veil(p.hover_veil, rest_bg),
@@ -200,14 +209,19 @@ pub fn attach_input_motion(
         p.text_muted.with_opacity(0.48)
     };
     let fb = if invalid { p.danger } else { p.accent };
+    let glow = ShadowStyle {
+        offset: LogicalPoint::ZERO,
+        blur: px(6.0),
+        spread: px(1.0),
+        color: fb.with_opacity(0.18),
+    };
     let st = NodeStateStyle::default()
         .with_rest(st_b(rest_bg, rest_border))
         .with_hover(st_b(
             blend_over(Color::srgb(1.0, 1.0, 1.0, 0.012), rest_bg),
             hb,
         ))
-        .with_focused(st_b(rest_bg, fb))
-        .with_focus_ring(ctx.theme.focus_ring())
+        .with_focused(st_b(rest_bg, fb).with_shadow(glow))
         .with_focus_within(true);
     ctx.set_state(node, st);
 }

@@ -1,18 +1,27 @@
+use std::{
+    cell::{Cell, RefCell},
+    rc::Rc,
+    sync::Arc,
+};
+
 use smol_str::{SmolStr, format_smolstr};
+use taffy::style::LengthPercentageAuto;
 
 use crate::{
     animation::{Easing, PropertyKind},
     app::Window,
     chart::{ChartContent, ChartLayer, PolylineLayer},
     color::Color,
+    interaction::{EventPhase, OverlayLayer, Propagation},
     kit::{
-        context::{UiContext, bg_vis, border_vis, col_g, ls, mono_ts, row_c, row_w},
+        context::{UiContext, bg_vis, border_vis, col_g, ls, row_c, row_w},
         icon::{Icon, IconName},
+        interactive::{OverlayDirection, OverlayTransition, is_activate},
     },
     math::{LogicalEdges, LogicalPoint, LogicalPx, px},
-    style::VisualStyle,
-    theme::{TextRole, Theme, clamp01},
-    tree::NodeId,
+    style::{Cursor, LayoutStyle, VisualStyle},
+    theme::{IconSize, OverlaySurfaceRole, TextRole, Theme, clamp01},
+    tree::{FocusPolicy, NodeId},
 };
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -20,6 +29,7 @@ pub enum BadgeTone {
     #[default]
     Neutral,
     Accent,
+    Success,
     Up,
     Down,
     Warning,
@@ -32,12 +42,18 @@ fn badge_colors(theme: &Theme, tone: BadgeTone) -> (Color, Color, Color) {
     match tone {
         BadgeTone::Neutral => (p.text_secondary, p.hover_veil, p.divider),
         BadgeTone::Accent => (p.accent, p.accent_soft, p.accent_border),
+        BadgeTone::Success => (p.success, p.success_soft, p.success_border),
         BadgeTone::Up => (p.market_up, p.market_up_soft, p.market_up_border),
         BadgeTone::Down => (p.market_down, p.market_down_soft, p.market_down_border),
-        BadgeTone::Warning => (p.warning, p.warning_soft, p.warning.with_opacity(0.32)),
-        BadgeTone::Danger => (p.danger, p.danger_soft, p.danger.with_opacity(0.34)),
-        BadgeTone::Info => (p.info, p.info_soft, p.info.with_opacity(0.32)),
+        BadgeTone::Warning => (p.warning, p.warning_soft, p.warning_border),
+        BadgeTone::Danger => (p.danger, p.danger_soft, p.danger_border),
+        BadgeTone::Info => (p.info, p.info_soft, p.info_border),
     }
+}
+
+fn badge_text_style(theme: &Theme, fg: Color, tabular: bool) -> crate::text::shaper::TextStyle {
+    let ts = theme.text_style(TextRole::CompactLabel, fg);
+    if tabular { ts.tabular() } else { ts }
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -52,6 +68,10 @@ pub struct BadgeHandle {
 impl BadgeHandle {
     pub const fn root(&self) -> NodeId {
         self.root
+    }
+
+    pub const fn tone(&self) -> BadgeTone {
+        self.tone
     }
 
     pub fn set_content(
@@ -78,10 +98,9 @@ impl BadgeHandle {
         let tone_changed = self.tone != tone;
         self.tone = tone;
         if tone_changed {
-            let _ =
-                window.set_visual_style(self.root, border_vis(bg, theme.radius.control, border));
+            let _ = window.set_visual_style(self.root, border_vis(bg, theme.radius.sm, border));
             if let Some(dot) = self.dot_node {
-                let _ = window.set_visual_style(dot, bg_vis(fg, px(999.0)));
+                let _ = window.set_visual_style(dot, bg_vis(fg, theme.radius.pill));
             }
         }
         let _ = window.set_text(self.label_node, next_text);
@@ -90,7 +109,7 @@ impl BadgeHandle {
                 .text_content(self.label_node)
                 .cloned()
                 .expect("badge label");
-            c.style_override = Some(mono_ts(px(10.5), 500, fg, self.tabular));
+            c.style_override = Some(badge_text_style(theme, fg, self.tabular));
             c.version = c.version.wrapping_add(1);
             window.set_text_content(self.label_node, c);
         }
@@ -107,6 +126,7 @@ widget_struct! {
     setters {
         const tone: BadgeTone;
         const live_dot: bool;
+        const tabular: bool;
     }
 }
 
@@ -115,12 +135,12 @@ impl Badge {
         let (fg, bg, border) = badge_colors(&ctx.theme, self.tone);
         let node = ctx.box_bordered(
             parent,
-            row_c(4.0)
-                .height(px(18.0))
+            row_c(ctx.theme.spacing.xs.0)
+                .height(px(20.0))
                 .padding(LogicalEdges::xy(px(6.0), px(0.0)))
                 .flex_shrink(0.0),
             bg,
-            ctx.theme.radius.control,
+            ctx.theme.radius.sm,
             border,
         );
         let dot_node = self.live_dot.then(|| {
@@ -128,13 +148,13 @@ impl Badge {
                 node,
                 ls().size(px(6.0), px(6.0)).flex_shrink(0.0),
                 fg,
-                px(999.0),
+                ctx.theme.radius.pill,
             )
         });
         let label_node = ctx.text_plain(
             node,
             self.label.clone(),
-            mono_ts(px(10.5), 500, fg, self.tabular),
+            badge_text_style(&ctx.theme, fg, self.tabular),
         );
         BadgeHandle {
             root: node,
@@ -155,13 +175,23 @@ pub enum AlertTone {
     Danger,
 }
 
-fn alert_spec(theme: &Theme, tone: AlertTone) -> (Color, Color, IconName) {
+fn alert_spec(theme: &Theme, tone: AlertTone) -> (Color, Color, Color, IconName) {
     let p = theme.palette;
     match tone {
-        AlertTone::Info => (p.info, p.info_soft, IconName::Info),
-        AlertTone::Success => (p.market_up, p.market_up_soft, IconName::CheckCircle),
-        AlertTone::Warning => (p.warning, p.warning_soft, IconName::AlertTriangle),
-        AlertTone::Danger => (p.danger, p.danger_soft, IconName::XCircle),
+        AlertTone::Info => (p.info, p.info_soft, p.info_border, IconName::Info),
+        AlertTone::Success => (
+            p.success,
+            p.success_soft,
+            p.success_border,
+            IconName::CheckCircle,
+        ),
+        AlertTone::Warning => (
+            p.warning,
+            p.warning_soft,
+            p.warning_border,
+            IconName::AlertTriangle,
+        ),
+        AlertTone::Danger => (p.danger, p.danger_soft, p.danger_border, IconName::XCircle),
     }
 }
 
@@ -177,6 +207,10 @@ pub struct AlertBannerHandle {
 impl AlertBannerHandle {
     pub const fn root(&self) -> NodeId {
         self.root
+    }
+
+    pub const fn tone(&self) -> AlertTone {
+        self.tone
     }
 
     pub fn set_content(
@@ -203,13 +237,10 @@ impl AlertBannerHandle {
         }
         if self.tone != tone {
             self.tone = tone;
-            let (fg, bg, icon) = alert_spec(theme, tone);
-            let _ = window.set_visual_style(
-                self.root,
-                border_vis(bg, theme.radius.control, fg.with_opacity(0.32)),
-            );
+            let (fg, bg, border, icon) = alert_spec(theme, tone);
+            let _ = window.set_visual_style(self.root, border_vis(bg, theme.radius.sm, border));
             Icon::new(icon)
-                .size(px(14.0))
+                .icon_size(IconSize::Sm)
                 .color(fg)
                 .update_node(window, self.icon_node, fg);
         }
@@ -235,21 +266,26 @@ widget_struct! {
 
 impl AlertBanner {
     pub fn mount(&self, ctx: &mut UiContext<'_>, parent: NodeId) -> AlertBannerHandle {
-        let p = ctx.theme.palette;
-        let (fg, bg, icon) = alert_spec(&ctx.theme, self.tone);
+        let (p, sp) = (ctx.theme.palette, ctx.theme.spacing);
+        let (fg, bg, border, icon) = alert_spec(&ctx.theme, self.tone);
         let node = ctx.box_bordered(
             parent,
-            row_c(8.0)
+            row_c(sp.sm.0)
                 .width_percent(1.0)
-                .padding(LogicalEdges::xy(px(10.0), px(7.0))),
+                .padding(LogicalEdges::xy(sp.md, sp.sm)),
             bg,
-            ctx.theme.radius.control,
-            fg.with_opacity(0.32),
+            ctx.theme.radius.sm,
+            border,
         );
         ctx.set_a11y(node, accesskit::Role::Alert, self.title.clone(), None);
-        let icon_node = ctx.icon(node, icon, 14.0, fg);
-        let col = ctx.mount_box_plain(node, col_g(2.0).flex_grow(1.0));
-        let title_node = ctx.text(col, self.title.clone(), TextRole::Label, p.text_primary);
+        let icon_node = ctx.icon(node, icon, IconSize::Sm.px().0, fg);
+        let col = ctx.mount_box_plain(node, col_g(sp.xxs.0).flex_grow(1.0).min_width(px(0.0)));
+        let title_node = ctx.text(
+            col,
+            self.title.clone(),
+            TextRole::ControlLabel,
+            p.text_primary,
+        );
         let (detail_txt, detail_lay) = match &self.detail {
             Some(d) => (d.clone(), ls()),
             None => (SmolStr::new_static(""), ls().display_none()),
@@ -312,10 +348,12 @@ widget_struct! {
 
 impl ProgressBar {
     pub fn mount(&self, ctx: &mut UiContext<'_>, parent: NodeId) -> ProgressBarHandle {
-        let p = ctx.theme.palette;
+        let (p, r) = (ctx.theme.palette, ctx.theme.radius.xs);
         let fill = match self.tone {
+            BadgeTone::Success => p.success,
+            BadgeTone::Danger => p.danger,
             BadgeTone::Up => p.market_up,
-            BadgeTone::Down | BadgeTone::Danger => p.market_down,
+            BadgeTone::Down => p.market_down,
             BadgeTone::Warning => p.warning,
             BadgeTone::Info => p.info,
             BadgeTone::Neutral | BadgeTone::Accent => p.accent,
@@ -325,7 +363,7 @@ impl ProgressBar {
             parent,
             row_w(0.0).height(self.height).overflow_hidden(),
             p.divider,
-            px(2.0),
+            r,
         );
         ctx.set_a11y(
             track,
@@ -339,7 +377,7 @@ impl ProgressBar {
         } else {
             ls().width_percent(0.0).height_percent(1.0).display_none()
         };
-        let fill_node = ctx.box_bg(track, fill_lay, fill, px(2.0));
+        let fill_node = ctx.box_bg(track, fill_lay, fill, r);
         ProgressBarHandle {
             root: track,
             fill_node,
@@ -359,6 +397,10 @@ pub struct RatioBarHandle {
 impl RatioBarHandle {
     pub const fn root(&self) -> NodeId {
         self.root
+    }
+
+    pub const fn up_ratio(&self) -> f32 {
+        self.up_ratio
     }
 
     pub fn set_ratio(&mut self, window: &mut Window, up_ratio: f32) -> bool {
@@ -381,7 +423,7 @@ impl RatioBarHandle {
 }
 
 widget_struct! {
-    pub struct RatioBar { height: LogicalPx = px(5.0) }
+    pub struct RatioBar { height: LogicalPx = px(4.0) }
     const new(up_ratio: f32 => up_ratio: f32 = up_ratio)
     setters { const height: LogicalPx; }
 }
@@ -391,8 +433,8 @@ impl RatioBar {
         let r = clamp01(self.up_ratio);
         let track = ctx.mount_box(
             parent,
-            row_w(1.5).height(self.height).overflow_hidden(),
-            VisualStyle::default().with_radius(px(2.0)),
+            row_w(2.0).height(self.height).overflow_hidden(),
+            VisualStyle::default().with_radius(ctx.theme.radius.xs),
         );
         let seg_lay = |frac: f32| {
             if frac > 0.001 {
@@ -456,4 +498,245 @@ impl Spinner {
         );
         node
     }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ToastTone {
+    #[default]
+    Info,
+    Success,
+    Warning,
+    Danger,
+}
+
+fn toast_spec(theme: &Theme, tone: ToastTone) -> (Color, IconName) {
+    let p = theme.palette;
+    match tone {
+        ToastTone::Info => (p.info, IconName::Info),
+        ToastTone::Success => (p.success, IconName::CheckCircle),
+        ToastTone::Warning => (p.warning, IconName::AlertTriangle),
+        ToastTone::Danger => (p.danger, IconName::XCircle),
+    }
+}
+
+widget_struct! {
+    #[derive(Clone, Debug, PartialEq)]
+    pub struct ToastItem {
+        id: u64 = 0,
+        detail: Option<SmolStr> = None,
+        duration_s: f64 = 4.0,
+    }
+    new(tone: ToastTone => tone: ToastTone = tone, title: impl Into<SmolStr> => title: SmolStr = title.into())
+    setters {
+        const id: u64;
+        into_some detail: SmolStr;
+        const duration_s: f64;
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+struct ToastEntry {
+    id: u64,
+    node: NodeId,
+    expires_at_s: Option<f64>,
+}
+
+const MAX_VISIBLE_TOASTS: usize = 3;
+
+#[derive(Clone)]
+pub struct ToastHost {
+    root: NodeId,
+    entries: Rc<RefCell<Vec<ToastEntry>>>,
+    next_id: Rc<Cell<u64>>,
+}
+
+impl ToastHost {
+    pub const fn root(&self) -> NodeId {
+        self.root
+    }
+
+    pub fn len(&self) -> usize {
+        self.entries.borrow().len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.entries.borrow().is_empty()
+    }
+
+    pub fn mount(ctx: &mut UiContext<'_>) -> Self {
+        let sp = ctx.theme.spacing;
+        let mut lay = LayoutStyle::default()
+            .absolute()
+            .column_reverse()
+            .width(px(320.0))
+            .gap(px(0.0), sp.xs);
+        lay.taffy.inset.right = LengthPercentageAuto::length(sp.md.0);
+        lay.taffy.inset.bottom =
+            LengthPercentageAuto::length(ctx.theme.chrome.status_bar.0 + sp.sm.0);
+        let root = ctx.mount_in_portal(OverlayLayer::Toast, lay, VisualStyle::default());
+        ctx.set_pointer_transparent(root);
+        Self {
+            root,
+            entries: Rc::new(RefCell::new(Vec::new())),
+            next_id: Rc::new(Cell::new(1)),
+        }
+    }
+
+    pub fn push(&mut self, window: &mut Window, item: ToastItem, theme: &Arc<Theme>) -> u64 {
+        if !window.is_alive(self.root) {
+            return 0;
+        }
+        let id = if item.id != 0 {
+            item.id
+        } else {
+            let cur = self.next_id.get();
+            self.next_id.set(cur.wrapping_add(1).max(1));
+            cur
+        };
+        while self.entries.borrow().len() >= MAX_VISIBLE_TOASTS {
+            let oldest = self.entries.borrow_mut().remove(0);
+            OverlayTransition::animate_exit_and_remove(
+                window,
+                oldest.node,
+                theme,
+                OverlayDirection::FromRight,
+            );
+        }
+        let now_s = window.clock_s();
+        let expires_at_s = (item.duration_s.is_finite() && item.duration_s > 0.0)
+            .then_some(now_s + item.duration_s);
+        let sp = theme.spacing;
+        let p = theme.palette;
+        let (fg, icon) = toast_spec(theme, item.tone);
+        let card_vis = theme.overlay_surface_visual(OverlaySurfaceRole::GlassFloating);
+        let card = {
+            let mut ctx = UiContext::new(window, Arc::clone(theme));
+            let card = ctx.mount_box(
+                self.root,
+                row_c(sp.sm.0)
+                    .width_percent(1.0)
+                    .padding(LogicalEdges::xy(sp.md, sp.sm)),
+                card_vis,
+            );
+            ctx.set_a11y(card, accesskit::Role::Status, item.title.clone(), None);
+            ctx.box_bg(
+                card,
+                ls().width(px(3.0)).height(px(20.0)).flex_shrink(0.0),
+                fg,
+                theme.radius.pill,
+            );
+            ctx.icon(card, icon, IconSize::Sm.px().0, fg);
+            let col = ctx.mount_box_plain(card, col_g(sp.xxs.0).flex_grow(1.0).min_width(px(0.0)));
+            ctx.text(
+                col,
+                item.title.clone(),
+                TextRole::ControlLabel,
+                p.text_primary,
+            );
+            if let Some(detail) = &item.detail {
+                ctx.text(col, detail.clone(), TextRole::Meta, p.text_secondary);
+            }
+            let close_btn = ctx.mount_box(
+                card,
+                row_c(0.0)
+                    .size(px(20.0), px(20.0))
+                    .justify_center()
+                    .flex_shrink(0.0),
+                VisualStyle::default().with_radius(theme.radius.sm),
+            );
+            ctx.set_a11y(
+                close_btn,
+                accesskit::Role::Button,
+                "Dismiss notification",
+                None,
+            );
+            ctx.set_focusable(close_btn, FocusPolicy::None);
+            ctx.set_cursor(close_btn, Cursor::Pointer);
+            let close_ic = ctx.icon(
+                close_btn,
+                IconName::Close,
+                IconSize::Xs.px().0,
+                p.text_muted,
+            );
+            ctx.set_pointer_transparent(close_ic);
+            let entries_ref = Rc::clone(&self.entries);
+            let th_ref = Arc::clone(theme);
+            ctx.window
+                .on_event(close_btn, EventPhase::Target, move |ev, win| {
+                    if is_activate(&ev.event) {
+                        remove_toast_entry(&entries_ref, win, id, &th_ref);
+                        Propagation::Stop
+                    } else {
+                        Propagation::Continue
+                    }
+                });
+            OverlayTransition::animate_enter(&mut ctx, card, OverlayDirection::FromRight);
+            card
+        };
+        self.entries.borrow_mut().push(ToastEntry {
+            id,
+            node: card,
+            expires_at_s,
+        });
+        id
+    }
+
+    pub fn dismiss(&mut self, window: &mut Window, id: u64, theme: &Theme) -> bool {
+        remove_toast_entry(&self.entries, window, id, theme)
+    }
+
+    pub fn tick(&mut self, window: &mut Window, now_s: f64, theme: &Theme) {
+        let expired: Vec<ToastEntry> = {
+            let mut list = self.entries.borrow_mut();
+            let mut out = Vec::new();
+            list.retain(|e| {
+                let exp = e.expires_at_s.is_some_and(|t| now_s >= t) || !window.is_alive(e.node);
+                if exp {
+                    out.push(*e);
+                }
+                !exp
+            });
+            out
+        };
+        for e in expired {
+            OverlayTransition::animate_exit_and_remove(
+                window,
+                e.node,
+                theme,
+                OverlayDirection::FromRight,
+            );
+        }
+    }
+
+    pub fn clear(&mut self, window: &mut Window, theme: &Theme) {
+        let old = std::mem::take(&mut *self.entries.borrow_mut());
+        for e in old {
+            OverlayTransition::animate_exit_and_remove(
+                window,
+                e.node,
+                theme,
+                OverlayDirection::FromRight,
+            );
+        }
+    }
+}
+
+fn remove_toast_entry(
+    entries: &Rc<RefCell<Vec<ToastEntry>>>,
+    window: &mut Window,
+    id: u64,
+    theme: &Theme,
+) -> bool {
+    let pos = entries.borrow().iter().position(|e| e.id == id);
+    let Some(idx) = pos else {
+        return false;
+    };
+    let entry = entries.borrow_mut().remove(idx);
+    OverlayTransition::animate_exit_and_remove(
+        window,
+        entry.node,
+        theme,
+        OverlayDirection::FromRight,
+    );
+    true
 }

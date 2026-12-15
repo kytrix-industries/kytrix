@@ -11,11 +11,11 @@ use ui::{
     controls::{
         button::{Button, ButtonTone},
         feedback::{Badge, BadgeTone, Spinner},
-        input::TextInput,
-        overlay::Dialog,
+        input::SearchInput,
+        overlay::{ModalHandle, ModalPreset, ModalShell},
         virtual_list::{ScrollCallback, VirtualList, VirtualListModel},
     },
-    interaction::PopupId,
+    interaction::{EventPhase, Propagation},
     kit::{
         context::UiContext,
         icon::IconName,
@@ -64,9 +64,7 @@ pub enum DialogPageState {
 }
 
 struct MountedDialog {
-    scrim_node: NodeId,
-    body_slot: NodeId,
-    popup_id: PopupId,
+    handle: ModalHandle,
     search_text_node: Option<NodeId>,
     ignore_dismiss: Rc<Cell<bool>>,
 }
@@ -215,10 +213,7 @@ impl PredictionEventDialog {
             return;
         };
         mounted.ignore_dismiss.set(true);
-        ui.window.discard_popup(mounted.popup_id);
-        if ui.window.is_alive(mounted.scrim_node) {
-            remove_subtree_and_cache(ui, mounted.scrim_node);
-        }
+        ui.window.close_overlay_immediately(mounted.handle.id());
         ui.window.mark_scene_dirty();
     }
 
@@ -238,44 +233,48 @@ impl PredictionEventDialog {
 
         if needs_shell {
             self.close(ui);
-            let win_w = ui.window.viewport().width.value().max(320.0);
-            let dialog_w = (win_w - 40.0).clamp(320.0, 580.0);
+            let win_w = ui.window.viewport().width.value().max(520.0);
+            let dialog_w = (win_w - 40.0).clamp(520.0, 640.0);
 
-            let cancel_q = Rc::clone(actions);
-            let cancel_wake = dispatcher.clone();
             let ignore_dismiss = Rc::new(Cell::new(false));
             let dismiss_flag = Rc::clone(&ignore_dismiss);
             let dismiss_q = Rc::clone(actions);
             let dismiss_wake = dispatcher.clone();
 
-            let root = ui.root();
-            let (scrim_node, body_slot, popup_id) =
-                Dialog::new(lang.text("widget.prediction_market.select_event"))
-                    .width(px(dialog_w))
-                    .cancel_label(lang.text("common.cancel"))
-                    .show_confirm(false)
-                    .dismissible(true)
-                    .mount_with(
-                        ui,
-                        root,
-                        || {},
-                        move || {
-                            cancel_q.borrow_mut().push(DialogAction::Close);
-                            cancel_wake.wake();
-                        },
-                        Some(Box::new(move |_, _| {
-                            if !dismiss_flag.get() {
-                                dismiss_q.borrow_mut().push(DialogAction::Close);
-                                dismiss_wake.wake();
-                            }
-                        })),
-                    );
-            clear_layout_cache_recursive(ui, scrim_node);
+            let handle = ModalShell::new(lang.text("widget.prediction_market.select_event"))
+                .preset(ModalPreset::Form)
+                .width(px(dialog_w))
+                .show_footer(true)
+                .dismissible(true)
+                .mount(
+                    ui,
+                    Some(Box::new(move |_, _| {
+                        if !dismiss_flag.get() {
+                            dismiss_q.borrow_mut().push(DialogAction::Close);
+                            dismiss_wake.wake();
+                        }
+                    })),
+                );
+            if let Some(footer) = handle.footer() {
+                let pid = handle.id();
+                let cancel_flag = Rc::new(Cell::new(false));
+                let cf = Rc::clone(&cancel_flag);
+                let cancel_btn = Button::new(lang.text("common.cancel"))
+                    .tone(ButtonTone::Default)
+                    .size(ControlSize::Sm)
+                    .mount_with(ui, footer, move || cf.set(true));
+                ui.window
+                    .on_event(cancel_btn.root(), EventPhase::Target, move |_, win| {
+                        if cancel_flag.replace(false) {
+                            win.dismiss_overlay(pid);
+                        }
+                        Propagation::Continue
+                    });
+            }
+            clear_layout_cache_recursive(ui, handle.scrim());
 
             self.mounted = Some(MountedDialog {
-                scrim_node,
-                body_slot,
-                popup_id,
+                handle,
                 search_text_node: None,
                 ignore_dismiss,
             });
@@ -291,7 +290,7 @@ impl PredictionEventDialog {
                     .search_text_node
                     .is_some_and(|node| ui.window.focused_node() == Some(node));
             }
-            let body_slot = mounted.body_slot;
+            let body_slot = mounted.handle.body();
             let search_node =
                 self.render_body(ui, body_slot, restore_focus, actions, dispatcher, lang);
             if let Some(mounted) = self.mounted.as_mut() {
@@ -359,9 +358,8 @@ impl PredictionEventDialog {
         let placeholder = lang.text("prediction_selector.search_placeholder");
         let search_q = Rc::clone(actions);
         let search_wake = dispatcher.clone();
-        let (_, search_text_node) = TextInput::new(self.search_query.clone())
+        let search_handle = SearchInput::new(self.search_query.clone())
             .placeholder(placeholder.clone())
-            .leading_icon(IconName::Search)
             .size(ControlSize::Sm)
             .a11y_label(placeholder)
             .focused(search_focused)
@@ -376,6 +374,7 @@ impl PredictionEventDialog {
                 },
                 |_submitted| {},
             );
+        let search_text_node = search_handle.text_node();
 
         if let DialogPageState::Ready(page) = &self.page_state
             && !page.categories.is_empty()
@@ -547,15 +546,18 @@ impl PredictionEventDialog {
                 });
 
             let page_num = self.cursor_stack.len() + 1;
-            ui.mount_text(
+            let page_style = ui
+                .theme
+                .text_style(TextRole::Meta, ui.theme.palette.text_muted)
+                .tabular();
+            ui.mount_text_styled(
                 pager,
                 i18n::t!(
                     lang.translate(),
                     "prediction_selector.page",
                     page = page_num
                 ),
-                TextRole::Micro,
-                ui.theme.palette.text_muted,
+                page_style,
                 LayoutStyle::default(),
             );
 
@@ -588,7 +590,7 @@ fn mount_event_card_row(
     let visual = if is_selected {
         VisualStyle::default()
             .with_background(palette.accent_soft)
-            .with_radius(ui.theme.radius.control)
+            .with_radius(ui.theme.radius.sm)
             .with_border(px(1.0), palette.accent_border)
     } else {
         ui.theme.surface_visual(SurfaceRole::FlatRow)
@@ -640,7 +642,7 @@ fn mount_event_card_row(
     );
 
     let mut title_style = ui.theme.text_style(
-        TextRole::Label,
+        TextRole::ControlLabel,
         if is_selected {
             palette.accent
         } else {
@@ -664,7 +666,7 @@ fn mount_event_card_row(
     ui.mount_text(
         top,
         cat_text,
-        TextRole::Micro,
+        TextRole::Meta,
         palette.text_muted,
         LayoutStyle::default().flex_shrink(0.0),
     );

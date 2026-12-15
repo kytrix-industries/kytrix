@@ -378,8 +378,7 @@ fn build_single_node(
 }
 
 fn is_hidden(tree: &DomTree, node: NodeId) -> bool {
-    tree.layout_style(node)
-        .is_some_and(|s| s.taffy.display == taffy::style::Display::None)
+    tree.layout_style(node).is_some_and(|s| s.is_display_none())
         || tree.geometry(node).is_some_and(|g| g.overflow_hidden)
         || tree.inherited_style(node).is_some_and(|s| !s.visible)
         || tree.rare(node).is_some_and(|r| r.a11y_hidden)

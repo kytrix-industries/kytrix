@@ -21,7 +21,7 @@ fn run_gallery() -> Result<(), ui::error::EngineError> {
             input::TextInput,
             markdown::MarkdownView,
             navigation::ScrollArea,
-            overlay::Dialog,
+            overlay::ConfirmDialog,
             select::{Select, SelectOption},
             tabs::{TabBar, TabItem, TabStyle},
             toggle::{CheckState, Checkbox, Switch},
@@ -35,7 +35,6 @@ fn run_gallery() -> Result<(), ui::error::EngineError> {
             numeric::NumericText,
             treemap::{TreemapItem, TreemapTone, TreemapView},
         },
-        interaction::PopupId,
         kit::{
             context::UiContext,
             format::{format_compact_volume, format_percent, format_price, format_signed_delta},
@@ -49,7 +48,7 @@ fn run_gallery() -> Result<(), ui::error::EngineError> {
             types::{ChromeRegions, HostCommand, RuntimeContext, WindowConfig, WindowDelegate},
         },
         style::{Cursor, LayoutStyle, VisualStyle},
-        theme::{ControlSize, Density, MarketColorScheme, TextRole, Theme, ThemeConfig},
+        theme::{ControlSize, MarketColorScheme, TextRole, Theme, ThemeConfig},
         tree::NodeId,
     };
 
@@ -67,7 +66,6 @@ fn run_gallery() -> Result<(), ui::error::EngineError> {
     #[derive(Clone, Copy)]
     struct GallerySignals {
         market: Signal<MarketColorScheme>,
-        density: Signal<Density>,
         reduce_motion: Signal<bool>,
         segment: Signal<usize>,
         active_tab: Signal<usize>,
@@ -90,8 +88,8 @@ fn run_gallery() -> Result<(), ui::error::EngineError> {
         left_vp: Option<NodeId>,
         right_vp: Option<NodeId>,
         stats_node: Option<NodeId>,
-        active_dialog: Option<(NodeId, NodeId, PopupId)>,
-        mounted_theme: (MarketColorScheme, Density),
+        active_dialog: Option<ui::controls::overlay::ModalHandle>,
+        mounted_theme: MarketColorScheme,
         last_dialog_seq: u32,
         click_count: u32,
     }
@@ -133,17 +131,12 @@ fn run_gallery() -> Result<(), ui::error::EngineError> {
             .read_untracked(sigs.market)
             .copied()
             .unwrap_or(MarketColorScheme::International);
-        let density = rt
-            .read_untracked(sigs.density)
-            .copied()
-            .unwrap_or(Density::Balanced);
         let reduce_motion = rt
             .read_untracked(sigs.reduce_motion)
             .copied()
             .unwrap_or(false);
         Theme::from_config(ThemeConfig {
             market_scheme: market,
-            density,
             reduce_motion,
         })
     }
@@ -219,7 +212,7 @@ fn run_gallery() -> Result<(), ui::error::EngineError> {
         scroll_y: f32,
         selected_row: Option<usize>,
     ) -> std::ops::Range<usize> {
-        let mut model = DataGridModel::uniform(50_000, ctx.theme.density.row_height, px(220.0));
+        let mut model = DataGridModel::uniform(50_000, ctx.theme.chrome.row_height, px(220.0));
         model.scroll_to(px(scroll_y));
         model.selected_row = selected_row;
         let max_y = (model.list.total_height().0 - model.viewport_height.0).max(0.0);
@@ -269,7 +262,7 @@ fn run_gallery() -> Result<(), ui::error::EngineError> {
                         ctx.mount_text(
                             cell,
                             format_smolstr!("PERP-{row:05}"),
-                            TextRole::Label,
+                            TextRole::ControlLabel,
                             pal.text_primary,
                             LayoutStyle::default(),
                         );
@@ -311,7 +304,6 @@ fn run_gallery() -> Result<(), ui::error::EngineError> {
         };
         let theme = current_theme(rt, sigs);
         let market = *rt.read_untracked(sigs.market).expect("market");
-        let density = *rt.read_untracked(sigs.density).expect("density");
         let reduce_motion = *rt.read_untracked(sigs.reduce_motion).expect("rm");
         let segment = *rt.read_untracked(sigs.segment).expect("segment");
         let active_tab = *rt.read_untracked(sigs.active_tab).expect("tab");
@@ -387,7 +379,7 @@ fn run_gallery() -> Result<(), ui::error::EngineError> {
             ctx.mount_text(
                 title_group,
                 "Kytrix UI Kit Gallery",
-                TextRole::Heading,
+                TextRole::ModalTitle,
                 p.text_primary,
                 LayoutStyle::default(),
             );
@@ -439,30 +431,6 @@ fn run_gallery() -> Result<(), ui::error::EngineError> {
                         format_smolstr!("Market Scheme: {name}"),
                         SmolStr::new_static(
                             "Market colors updated across all controls and charts.",
-                        ),
-                    ),
-                );
-            });
-
-            let tx_den = tx.clone();
-            SegmentedControl::new(
-                vec![
-                    SegmentedOption::new("compact", "Compact"),
-                    SegmentedOption::new("balanced", "Balanced"),
-                    SegmentedOption::new("comfy", "Comfy"),
-                ],
-                density as usize,
-            )
-            .mount_with(&mut ctx, header_controls, move |idx| {
-                let den = [Density::Compact, Density::Balanced, Density::Comfortable][idx.min(2)];
-                tx_den.write(sigs.density, den);
-                tx_den.write(
-                    sigs.status,
-                    (
-                        AlertTone::Info,
-                        format_smolstr!("Density: {den:?}"),
-                        SmolStr::new_static(
-                            "Row heights, control sizes, and font metrics updated.",
                         ),
                     ),
                 );
@@ -764,7 +732,8 @@ fn run_gallery() -> Result<(), ui::error::EngineError> {
                     .gap(px(6.0), px(6.0)),
             );
             for (lbl, tone, dot) in [
-                ("LIVE", BadgeTone::Up, true),
+                ("LIVE", BadgeTone::Success, true),
+                ("UP", BadgeTone::Up, false),
                 ("SHORT", BadgeTone::Down, false),
                 ("PRO", BadgeTone::Accent, false),
                 ("WARN", BadgeTone::Warning, false),
@@ -925,7 +894,7 @@ fn run_gallery() -> Result<(), ui::error::EngineError> {
                     .gap(px(16.0), px(6.0)),
             );
             NumericText::raw(format_price(94_284.50, 2))
-                .role(TextRole::Kpi)
+                .role(TextRole::DisplayKpi)
                 .unit("USDT")
                 .dim_trailing_zeros(true)
                 .mount(&mut ctx, kpi_row, LayoutStyle::default());
@@ -1081,7 +1050,7 @@ fn run_gallery() -> Result<(), ui::error::EngineError> {
             sh.right_vp = Some(right_vp);
             sh.stats_node = Some(stats_node);
             sh.active_dialog = None;
-            sh.mounted_theme = (market, density);
+            sh.mounted_theme = market;
         }
 
         let th_rm = Arc::clone(&theme);
@@ -1208,9 +1177,8 @@ fn run_gallery() -> Result<(), ui::error::EngineError> {
         confirmed: bool,
     ) {
         let act = shell.borrow_mut().active_dialog.take();
-        if let Some((sc, mo, id)) = act {
-            let theme = current_theme(rt, sigs);
-            Dialog::dismiss(window, sc, Some(mo), id, &theme);
+        if let Some(handle) = act {
+            handle.dismiss(window);
             let msg = if confirmed {
                 (
                     AlertTone::Success,
@@ -1236,36 +1204,29 @@ fn run_gallery() -> Result<(), ui::error::EngineError> {
         sigs: GallerySignals,
         shell: &Rc<RefCell<ShellNodes>>,
     ) {
-        let root = {
+        {
             let sh = shell.borrow();
-            if sh.active_dialog.is_some() {
+            if sh.active_dialog.is_some() || sh.canvas_root.is_none() {
                 return;
             }
-            let Some(r) = sh.canvas_root else {
-                return;
-            };
-            r
-        };
+        }
         let theme = current_theme(rt, sigs);
         let tx_cf = rt.tx();
         let tx_cn = rt.tx();
         let tx_esc = rt.tx();
         let sh_dis = Rc::clone(shell);
-        let th_dis = Arc::clone(&theme);
         let mut ctx = UiContext::new(window, theme);
-        let (scrim, body, pid) = Dialog::new("Confirm Live Order")
+        let handle = ConfirmDialog::new("Confirm Live Order")
             .description(
                 "Verify glass overlay backdrop blur, focus trapping (Tab), Esc dismiss, and scrim click.",
             )
             .confirm_label("Confirm Order", ButtonTone::Buy)
             .mount_with(
                 &mut ctx,
-                root,
                 move || tx_cf.write(sigs.dialog_action, Some(true)),
                 move || tx_cn.write(sigs.dialog_action, Some(false)),
-                Some(Box::new(move |_, win| {
-                    if let Some((sc, mo, id)) = sh_dis.borrow_mut().active_dialog.take() {
-                        Dialog::dismiss(win, sc, Some(mo), id, &th_dis);
+                Some(Box::new(move |_, _win| {
+                    if sh_dis.borrow_mut().active_dialog.take().is_some() {
                         tx_esc.write(
                             sigs.status,
                             (
@@ -1277,8 +1238,7 @@ fn run_gallery() -> Result<(), ui::error::EngineError> {
                     }
                 })),
             );
-        let modal = ctx.window.parent(body).unwrap_or(scrim);
-        shell.borrow_mut().active_dialog = Some((scrim, modal, pid));
+        shell.borrow_mut().active_dialog = Some(handle);
     }
 
     struct GalleryDelegate {
@@ -1297,7 +1257,6 @@ fn run_gallery() -> Result<(), ui::error::EngineError> {
             let vp_w = window.viewport().width.0;
             let sigs = GallerySignals {
                 market: reactive.create_signal(MarketColorScheme::International),
-                density: reactive.create_signal(Density::Balanced),
                 reduce_motion: reactive.create_signal(false),
                 segment: reactive.create_signal(1usize),
                 active_tab: reactive.create_signal(0usize),
@@ -1364,10 +1323,7 @@ fn run_gallery() -> Result<(), ui::error::EngineError> {
                 return false;
             };
             reactive.drain_tx();
-            let next_theme = (
-                *reactive.read_untracked(sigs.market).expect("market"),
-                *reactive.read_untracked(sigs.density).expect("density"),
-            );
+            let next_theme = *reactive.read_untracked(sigs.market).expect("market");
             if self.shell.borrow().mounted_theme != next_theme {
                 mount_gallery_tree(window, reactive, sigs, &self.shell);
             }
@@ -1438,7 +1394,7 @@ fn run_gallery() -> Result<(), ui::error::EngineError> {
             right_vp: None,
             stats_node: None,
             active_dialog: None,
-            mounted_theme: (MarketColorScheme::International, Density::Balanced),
+            mounted_theme: MarketColorScheme::International,
             last_dialog_seq: 0,
             click_count: 0,
         })),

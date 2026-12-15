@@ -28,7 +28,7 @@ use ui::{
     reactive::ReactiveRuntime,
     runtime::types::Dispatcher,
     style::Cursor,
-    theme::{Density, MarketColorScheme, ThemeConfig, ThemeSignal},
+    theme::{MarketColorScheme, ThemeConfig, ThemeSignal},
 };
 use watch_list::{
     FilterPolarity, MAX_WATCH_LIST_ENTRIES, SortDirection, WatchColumn, WatchListConfig,
@@ -691,11 +691,13 @@ fn perf_gate_suite() {
 
     harness.pump_until_idle(60);
 
-    let nodes_before_hover = harness.dom_nodes().len();
+    let nodes_idle_before_hover = harness.dom_nodes().len();
     harness.hover(
         slot_rect.origin.x.value() + 100.0,
         slot_rect.origin.y.value() + 12.0,
     );
+    harness.pump_frame(16.6);
+    let nodes_before_hover = harness.dom_nodes().len();
     let mut hover_churn = 0u64;
     let mut hover_layouts = 0u64;
     let mut step = 0usize;
@@ -720,6 +722,7 @@ fn perf_gate_suite() {
     });
     harness.hover(4.0, 4.0);
     harness.pump_until_idle(60);
+    hover_churn += harness.dom_nodes().len().abs_diff(nodes_idle_before_hover) as u64;
 
     invariants.push(Invariant {
         name: "watch_list_hover_zero_node_churn",
@@ -1231,12 +1234,10 @@ fn perf_gate_suite() {
     }
     drag_handle_violations += check_drag_icon(&harness, &pane_id);
     harness.set_market_scheme(MarketColorScheme::Asia);
-    harness.set_density(Density::Compact);
     harness.set_language(Locale::ZhCn);
     harness.pump_frames(2, 16.6);
     drag_handle_violations += check_drag_icon(&harness, &pane_id);
     harness.set_market_scheme(MarketColorScheme::International);
-    harness.set_density(Density::Balanced);
     harness.set_language(Locale::En);
     harness.hover(4.0, 4.0);
     harness.pump_until_idle(60);
@@ -1523,89 +1524,86 @@ fn perf_gate_suite() {
             LogicalSize::new(px(width), px(720.0)),
             ScaleFactor::ONE,
         );
-        for density in [Density::Compact, Density::Balanced, Density::Comfortable] {
-            harness.set_density(density);
-            for locale in [Locale::En, Locale::ZhCn] {
-                harness.set_language(locale);
-                harness.pump_frames(3, 16.6);
-                let (bar_node, seg_node, add_node, bar_r, seg_r, add_r) = {
-                    let wl = harness
-                        .manager
-                        .stage()
-                        .pane_widget_ref::<WatchListWidget>(&pane_id)
-                        .expect("wl");
-                    let bar_node = wl.toolbar_node();
-                    let seg_node = wl.polarity_control_node();
-                    let add_node = wl.add_instrument_btn_node();
-                    (
-                        bar_node,
-                        seg_node,
-                        add_node,
-                        harness.rect_of(bar_node),
-                        harness.rect_of(seg_node),
-                        harness.rect_of(add_node),
-                    )
-                };
-                let expected_toolbar_label = match locale {
-                    Locale::En => "Toolbar",
-                    Locale::ZhCn => "工具栏",
-                };
-                if harness.window().a11y_role(bar_node) != Some(accesskit::Role::Toolbar)
-                    || harness.window().a11y_label(bar_node) != Some(expected_toolbar_label)
-                {
+        for locale in [Locale::En, Locale::ZhCn] {
+            harness.set_language(locale);
+            harness.pump_frames(3, 16.6);
+            let (bar_node, seg_node, add_node, bar_r, seg_r, add_r) = {
+                let wl = harness
+                    .manager
+                    .stage()
+                    .pane_widget_ref::<WatchListWidget>(&pane_id)
+                    .expect("wl");
+                let bar_node = wl.toolbar_node();
+                let seg_node = wl.polarity_control_node();
+                let add_node = wl.add_instrument_btn_node();
+                (
+                    bar_node,
+                    seg_node,
+                    add_node,
+                    harness.rect_of(bar_node),
+                    harness.rect_of(seg_node),
+                    harness.rect_of(add_node),
+                )
+            };
+            let expected_toolbar_label = match locale {
+                Locale::En => "Toolbar",
+                Locale::ZhCn => "工具栏",
+            };
+            if harness.window().a11y_role(bar_node) != Some(accesskit::Role::Toolbar)
+                || harness.window().a11y_label(bar_node) != Some(expected_toolbar_label)
+            {
+                toolbar_violations += 1;
+            }
+            if harness.window().children(bar_node) != vec![seg_node, add_node] {
+                toolbar_violations += 1;
+            }
+            if harness.window().a11y_role(seg_node) != Some(accesskit::Role::RadioGroup)
+                || harness.window().children(seg_node).len() != 3
+            {
+                toolbar_violations += 1;
+            }
+            if harness.window().a11y_role(add_node) != Some(accesskit::Role::Button) {
+                toolbar_violations += 1;
+            }
+            for node in harness.dom_nodes() {
+                if matches!(
+                    node.a11y_role,
+                    Some(accesskit::Role::ComboBox | accesskit::Role::TextInput)
+                ) {
                     toolbar_violations += 1;
                 }
-                if harness.window().children(bar_node) != vec![seg_node, add_node] {
-                    toolbar_violations += 1;
-                }
-                if harness.window().a11y_role(seg_node) != Some(accesskit::Role::RadioGroup)
-                    || harness.window().children(seg_node).len() != 3
-                {
-                    toolbar_violations += 1;
-                }
-                if harness.window().a11y_role(add_node) != Some(accesskit::Role::Button) {
-                    toolbar_violations += 1;
-                }
-                for node in harness.dom_nodes() {
-                    if matches!(
-                        node.a11y_role,
-                        Some(accesskit::Role::ComboBox | accesskit::Role::TextInput)
-                    ) {
-                        toolbar_violations += 1;
-                    }
-                }
-                let bar_left = bar_r.origin.x.value();
-                let bar_right = bar_left + bar_r.size.width.value();
-                let seg_right = seg_r.origin.x.value() + seg_r.size.width.value();
-                let add_right = add_r.origin.x.value() + add_r.size.width.value();
-                if (seg_r.origin.x.value() - (bar_left + 6.0)).abs() > 1.0 {
-                    toolbar_violations += 1;
-                }
-                if (bar_right - 6.0 - add_right).abs() > 1.0 {
-                    toolbar_violations += 1;
-                }
-                if seg_right > add_r.origin.x.value() + 0.5 {
-                    toolbar_violations += 1;
-                }
-                if seg_r.origin.y.value() < bar_r.origin.y.value() - 0.5
-                    || seg_r.origin.y.value() + seg_r.size.height.value()
-                        > bar_r.origin.y.value() + bar_r.size.height.value() + 0.5
-                {
-                    toolbar_violations += 1;
-                }
-                if add_r.origin.y.value() < bar_r.origin.y.value() - 0.5
-                    || add_r.origin.y.value() + add_r.size.height.value()
-                        > bar_r.origin.y.value() + bar_r.size.height.value() + 0.5
-                {
-                    toolbar_violations += 1;
-                }
-                if seg_r.size.width.value() <= 40.0
-                    || seg_r.size.height.value() < 20.0
-                    || add_r.size.width.value() < 18.0
-                    || add_r.size.height.value() < 18.0
-                {
-                    toolbar_violations += 1;
-                }
+            }
+            let bar_left = bar_r.origin.x.value();
+            let bar_right = bar_left + bar_r.size.width.value();
+            let seg_right = seg_r.origin.x.value() + seg_r.size.width.value();
+            let add_right = add_r.origin.x.value() + add_r.size.width.value();
+            if (seg_r.origin.x.value() - (bar_left + 8.0)).abs() > 1.0 {
+                toolbar_violations += 1;
+            }
+            if (bar_right - 8.0 - add_right).abs() > 1.0 {
+                toolbar_violations += 1;
+            }
+            if seg_right > add_r.origin.x.value() + 0.5 {
+                toolbar_violations += 1;
+            }
+            if seg_r.origin.y.value() < bar_r.origin.y.value() - 0.5
+                || seg_r.origin.y.value() + seg_r.size.height.value()
+                    > bar_r.origin.y.value() + bar_r.size.height.value() + 0.5
+            {
+                toolbar_violations += 1;
+            }
+            if add_r.origin.y.value() < bar_r.origin.y.value() - 0.5
+                || add_r.origin.y.value() + add_r.size.height.value()
+                    > bar_r.origin.y.value() + bar_r.size.height.value() + 0.5
+            {
+                toolbar_violations += 1;
+            }
+            if seg_r.size.width.value() <= 40.0
+                || seg_r.size.height.value() < 20.0
+                || add_r.size.width.value() < 18.0
+                || add_r.size.height.value() < 18.0
+            {
+                toolbar_violations += 1;
             }
         }
     }
@@ -1614,7 +1612,6 @@ fn perf_gate_suite() {
         LogicalSize::new(px(1120.0), px(720.0)),
         ScaleFactor::ONE,
     );
-    harness.set_density(Density::Balanced);
     harness.set_language(Locale::En);
     harness.pump_frames(3, 16.6);
     toolbar_violations += harness

@@ -41,6 +41,7 @@ macro_rules! def_enum {
 def_enum! {
     Cursor { #[default] Default, Pointer, Text, Move, Grab, Grabbing, NotAllowed, ResizeEw, ResizeNs, ResizeNwse, ResizeNesw, Crosshair, RowResize }
     FontSlant { #[default] Normal, Italic }
+    FontFamilyRole { #[default] Sans, Mono }
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -107,7 +108,8 @@ macro_rules! define_inherited {
                 if next == **parent { Arc::clone(parent) } else { Arc::new(next) }
             }
             pub fn text_metrics_changed(&self, o: &Self) -> bool {
-                self.font_family != o.font_family
+                self.font_family_role != o.font_family_role
+                    || self.font_family != o.font_family
                     || self.font_size.0.to_bits() != o.font_size.0.to_bits()
                     || self.font_weight != o.font_weight
                     || self.font_slant != o.font_slant
@@ -121,6 +123,7 @@ macro_rules! define_inherited {
 define_inherited! {
     resolve {
         foreground: Color = Color::WHITE,
+        font_family_role: FontFamilyRole = FontFamilyRole::Sans,
         font_family: Option<SmolStr> = None,
         font_size: LogicalPx = px(13.0),
         font_weight: u16 = 400,
@@ -148,7 +151,7 @@ copy_structs! {
     AmbientSpotlight { origin_norm: Vec2, spread_norm: Vec2, color: Color, core_intensity: f32, glow_intensity: f32, falloff_power: f32 }
     ProgressiveFrost { top_height: LogicalPx, bottom_height: LogicalPx, top_tint: Color, top_diffusion: f32, bottom_bounce: Color, bottom_bounce_intensity: f32, bottom_arch: f32, top_rim: f32, bottom_rim: f32, rim_width: LogicalPx, grain: f32 }
     CanvasBackdrop { base: Color, spotlight: AmbientSpotlight, frost: ProgressiveFrost }
-    #[derive(Default)] StateStyleTarget { fill: Option<Color>, border_color: Option<Color>, scale: Option<f32>, translate_y: Option<f32>, opacity: Option<f32> }
+    #[derive(Default)] StateStyleTarget { fill: Option<Color>, border_color: Option<Color>, shadow: Option<ShadowStyle>, scale: Option<f32>, translate_y: Option<f32>, opacity: Option<f32> }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -278,6 +281,7 @@ pub struct LayoutStyle {
     pub taffy: taffy::Style<SmolStr>,
     pub clip: Clip,
     pub hide_overflow_children: bool,
+    pub parity_align: bool,
 }
 
 impl Default for LayoutStyle {
@@ -290,6 +294,7 @@ impl Default for LayoutStyle {
             },
             clip: Clip::None,
             hide_overflow_children: false,
+            parity_align: false,
         }
     }
 }
@@ -301,6 +306,10 @@ impl LayoutStyle {
     }
     pub const fn is_display_none(&self) -> bool {
         matches!(self.taffy.display, Display::None)
+    }
+    pub const fn parity_align(mut self) -> Self {
+        self.parity_align = true;
+        self
     }
     taffy_builders! {
         const row => flex_direction = FlexDirection::Row;
@@ -355,6 +364,7 @@ impl StateStyleTarget {
     builder_methods! {
         opt with_fill(c: Color) => fill;
         opt with_border_color(c: Color) => border_color;
+        opt with_shadow(s: ShadowStyle) => shadow;
         opt with_scale(s: f32) => scale;
         opt with_opacity(o: f32) => opacity;
     }
@@ -362,6 +372,7 @@ impl StateStyleTarget {
         Self {
             fill: o.fill.or(self.fill),
             border_color: o.border_color.or(self.border_color),
+            shadow: o.shadow.or(self.shadow),
             scale: o.scale.or(self.scale),
             translate_y: o.translate_y.or(self.translate_y),
             opacity: o.opacity.or(self.opacity),

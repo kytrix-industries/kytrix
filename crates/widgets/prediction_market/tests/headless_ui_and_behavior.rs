@@ -31,7 +31,6 @@ use ui::{
     event::InputKind,
     headless::HeadlessBackend,
     math::{LogicalPoint, LogicalRect, LogicalSize, px},
-    theme::Density,
 };
 use widget::{
     identity::{PaneId, WorkspaceId},
@@ -1267,13 +1266,6 @@ fn standard_ui_gates_warm_cache_restore_and_idle() {
     assert_contains_text(harness.window(), "订单簿");
     assert_no_visible_text_overlap(harness.window());
     harness.set_language(Locale::En);
-
-    let balanced_img = harness.readback();
-    assert_not_blank(&balanced_img);
-    harness.set_density(Density::Compact);
-    let compact_img = harness.readback();
-    assert_not_blank(&compact_img);
-    harness.set_density(Density::Balanced);
 
     {
         let (window, reactive) = harness

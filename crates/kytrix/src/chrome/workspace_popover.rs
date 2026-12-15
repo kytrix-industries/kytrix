@@ -1,4 +1,8 @@
-use std::{cell::RefCell, rc::Rc, sync::Arc};
+use std::{
+    cell::{Cell, RefCell},
+    rc::Rc,
+    sync::Arc,
+};
 
 use i18n::{Locale, Translate};
 use smol_str::{SmolStr, format_smolstr};
@@ -7,20 +11,21 @@ use ui::{
     color::Color,
     controls::{
         button::{Button, ButtonTone, IconButton},
-        feedback::{Badge, BadgeTone},
+        feedback::{AlertBanner, AlertTone, Badge, BadgeTone},
         input::TextInput,
         navigation::ScrollArea,
+        overlay::{Popover, PopoverHandle},
     },
-    event::{KeyCode, PointerButton},
-    interaction::{EventPhase, Propagation, RoutedEvent},
+    event::KeyCode,
+    interaction::{EventPhase, PopupAlign, PopupPlacement, PopupSide, Propagation, RoutedEvent},
     kit::{
         context::UiContext,
         icon::IconName,
-        interactive::{OverlayDirection, OverlayTransition, attach_row_motion, wire_click_handler},
-        surface::{GlassOverlay, Separator},
+        interactive::{attach_row_motion, wire_click_handler},
+        surface::Separator,
     },
-    math::{CornerRadii, LogicalEdges, LogicalSize, px},
-    style::{Clip, Cursor, LayoutStyle, VisualStyle},
+    math::{LogicalEdges, LogicalSize, px},
+    style::{Cursor, LayoutStyle, VisualStyle},
     text::shaper::{TextOverflow, TextWrap},
     theme::{ControlSize, SurfaceRole, TextRole, Theme, ThemeConfig},
     tree::{FocusPolicy, NodeId},
@@ -30,15 +35,12 @@ use widget::{
     status::clear_children,
 };
 
-use crate::chrome::{TITLEBAR_HEIGHT, TITLEBAR_INSET_X_PX};
+use crate::chrome::TITLEBAR_INSET_X_PX;
 
 pub const WORKSPACE_POPOVER_WIDTH: f32 = 264.0;
 
-const POPOVER_TOP_OFFSET: f32 = TITLEBAR_HEIGHT + 4.0;
-const POPOVER_EDGE_MARGIN: f32 = TITLEBAR_INSET_X_PX;
-const POPOVER_Z_INDEX: i32 = 195;
-const WORKSPACE_ROW_HEIGHT: f32 = 30.0;
-const WORKSPACE_ROW_GAP: f32 = 3.0;
+const WORKSPACE_ROW_HEIGHT: f32 = 28.0;
+const WORKSPACE_ROW_GAP: f32 = 4.0;
 const MAX_LIST_VIEWPORT_HEIGHT: f32 = 280.0;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -51,7 +53,7 @@ pub enum WorkspacePopoverAction {
 
 pub struct WorkspacePopoverInput<'a> {
     pub viewport: LogicalSize,
-    pub anchor_x: Option<f32>,
+    pub anchor: Option<NodeId>,
     pub entries: &'a [WorkspaceEntry],
     pub active_id: Option<&'a WorkspaceId>,
     pub tr: &'a Translate,
@@ -66,7 +68,6 @@ enum InlineForm {
 }
 
 enum InternalEvent {
-    Dismiss,
     BeginAdd,
     BeginRename(WorkspaceId, SmolStr),
     BeginDelete(WorkspaceId),
@@ -88,44 +89,46 @@ struct PopoverSignature {
 }
 
 pub struct WorkspacePopover {
-    overlay_root: NodeId,
-    active_scrim: Option<NodeId>,
-    active_card: Option<NodeId>,
-    open: bool,
+    popover_handle: Option<PopoverHandle>,
+    popover_gen: Rc<Cell<u64>>,
+    open: Rc<Cell<bool>>,
     form_mode: InlineForm,
     form_draft: SmolStr,
     form_error: Option<SmolStr>,
     form_text_node: Option<NodeId>,
     pending_focus_input: bool,
     last_sig: Option<PopoverSignature>,
-    last_anchor_left: Option<f32>,
     last_shell_theme: Option<ThemeConfig>,
     internal_events: Rc<RefCell<Vec<InternalEvent>>>,
     actions: Rc<RefCell<Vec<WorkspacePopoverAction>>>,
 }
 
+impl Default for WorkspacePopover {
+    fn default() -> Self {
+        Self::mount()
+    }
+}
+
 impl WorkspacePopover {
-    pub fn mount(overlay_root: NodeId) -> Self {
+    pub fn mount() -> Self {
         Self {
-            overlay_root,
-            active_scrim: None,
-            active_card: None,
-            open: false,
+            popover_handle: None,
+            popover_gen: Rc::new(Cell::new(0)),
+            open: Rc::new(Cell::new(false)),
             form_mode: InlineForm::None,
             form_draft: SmolStr::new_static(""),
             form_error: None,
             form_text_node: None,
             pending_focus_input: false,
             last_sig: None,
-            last_anchor_left: None,
             last_shell_theme: None,
             internal_events: Rc::new(RefCell::new(Vec::new())),
             actions: Rc::new(RefCell::new(Vec::new())),
         }
     }
 
-    pub const fn is_open(&self) -> bool {
-        self.open
+    pub fn is_open(&self) -> bool {
+        self.open.get()
     }
 
     pub const fn has_active_form(&self) -> bool {
@@ -133,11 +136,11 @@ impl WorkspacePopover {
     }
 
     pub fn open(&mut self) {
-        self.open = true;
+        self.open.set(true);
     }
 
     pub fn close(&mut self) {
-        self.open = false;
+        self.open.set(false);
         self.clear_form();
     }
 
@@ -150,7 +153,7 @@ impl WorkspacePopover {
     }
 
     pub fn toggle(&mut self) {
-        if self.open {
+        if self.open.get() {
             self.close();
         } else {
             self.open();
@@ -158,7 +161,7 @@ impl WorkspacePopover {
     }
 
     pub fn handle_escape(&mut self) -> bool {
-        if !self.open {
+        if !self.open.get() {
             return false;
         }
         if self.has_active_form() {
@@ -170,7 +173,7 @@ impl WorkspacePopover {
     }
 
     pub fn begin_add(&mut self) {
-        self.open = true;
+        self.open.set(true);
         self.form_mode = InlineForm::Add;
         self.form_draft = SmolStr::new_static("");
         self.form_error = None;
@@ -178,7 +181,7 @@ impl WorkspacePopover {
     }
 
     pub fn begin_rename(&mut self, id: WorkspaceId, current_name: impl Into<SmolStr>) {
-        self.open = true;
+        self.open.set(true);
         self.form_mode = InlineForm::Rename(id);
         self.form_draft = current_name.into();
         self.form_error = None;
@@ -186,19 +189,15 @@ impl WorkspacePopover {
     }
 
     pub fn begin_delete_confirm(&mut self, id: WorkspaceId) {
-        self.open = true;
+        self.open.set(true);
         self.form_mode = InlineForm::DeleteConfirm(id);
         self.form_error = None;
         self.form_text_node = None;
         self.pending_focus_input = false;
     }
 
-    pub const fn active_scrim_node(&self) -> Option<NodeId> {
-        self.active_scrim
-    }
-
-    pub const fn active_card_node(&self) -> Option<NodeId> {
-        self.active_card
+    pub fn active_card_node(&self) -> Option<NodeId> {
+        self.popover_handle.map(|h| h.panel())
     }
 
     pub const fn form_text_node(&self) -> Option<NodeId> {
@@ -223,12 +222,6 @@ impl WorkspacePopover {
         let mut changed = false;
         for ev in events {
             match ev {
-                InternalEvent::Dismiss => {
-                    if self.open {
-                        self.close();
-                        changed = true;
-                    }
-                }
                 InternalEvent::BeginAdd => {
                     self.begin_add();
                     changed = true;
@@ -284,22 +277,15 @@ impl WorkspacePopover {
         theme: &Arc<Theme>,
         input: WorkspacePopoverInput<'_>,
     ) {
-        if !self.open {
-            if let Some(scrim) = self.active_scrim.take() {
-                OverlayTransition::animate_scrim_exit_and_remove(
-                    window,
-                    scrim,
-                    self.active_card.take(),
-                    theme,
-                    OverlayDirection::FromTop,
-                );
+        if !self.open.get() {
+            if let Some(handle) = self.popover_handle.take() {
+                self.popover_gen
+                    .set(self.popover_gen.get().wrapping_add(1).max(1));
+                handle.dismiss(window);
             }
-            self.active_card = None;
             self.last_sig = None;
-            self.last_anchor_left = None;
             self.last_shell_theme = None;
-            self.form_text_node = None;
-            self.pending_focus_input = false;
+            self.clear_form();
             return;
         }
 
@@ -314,42 +300,63 @@ impl WorkspacePopover {
             self.clear_form();
         }
 
-        let anchor_left = compute_anchor_left(input.anchor_x, input.viewport.width.value());
         let shell_missing = self
-            .active_scrim
-            .is_none_or(|scrim| !window.is_alive(scrim))
-            || self.active_card.is_none_or(|card| !window.is_alive(card));
+            .popover_handle
+            .is_none_or(|h| !window.is_alive(h.panel()));
 
         let card = if shell_missing {
-            if let Some(prev) = self.active_scrim.take()
-                && window.is_alive(prev)
-            {
-                window.remove_node(prev);
-            }
-            let (scrim, card) = self.mount_shell(window, theme, anchor_left);
-            self.active_scrim = Some(scrim);
-            self.active_card = Some(card);
-            self.last_anchor_left = Some(anchor_left);
+            let Some(anchor_node) = input.anchor.filter(|&n| window.is_alive(n)) else {
+                return;
+            };
+            let my_gen = self.popover_gen.get().wrapping_add(1).max(1);
+            self.popover_gen.set(my_gen);
+            let gen_ref = Rc::clone(&self.popover_gen);
+            let open_ref = Rc::clone(&self.open);
+
+            let mut ctx = UiContext::new(window, Arc::clone(theme));
+            let handle = Popover::new()
+                .side(PopupSide::Bottom)
+                .align(PopupAlign::Start)
+                .offset(4.0)
+                .margin(TITLEBAR_INSET_X_PX)
+                .width(px(WORKSPACE_POPOVER_WIDTH))
+                .padding(LogicalEdges::all(theme.spacing.md))
+                .a11y_label(input.tr.text("shell.workspace.title"))
+                .open_anchored(
+                    &mut ctx,
+                    anchor_node,
+                    |_, _| {},
+                    Some(Box::new(move |_, _| {
+                        if gen_ref.get() == my_gen {
+                            open_ref.set(false);
+                        }
+                    })),
+                );
+            self.popover_handle = Some(handle);
             self.last_shell_theme = Some(theme.config);
             self.last_sig = None;
-            card
+            handle.panel()
         } else {
-            let card = self.active_card.expect("alive card");
-            let anchor_changed = self
-                .last_anchor_left
-                .is_none_or(|prev| (prev - anchor_left).abs() > 0.5);
-            let theme_changed = self.last_shell_theme != Some(theme.config);
-            if anchor_changed || theme_changed {
-                let mut layout = card_layout_style(anchor_left);
-                layout.clip = Clip::Rounded(CornerRadii::all(theme.radius.overlay));
-                let _ = window.set_layout_style(card, layout);
-                let _ =
-                    window.set_visual_style(card, theme.surface_visual(SurfaceRole::GlassOverlay));
-                self.last_anchor_left = Some(anchor_left);
+            let handle = self.popover_handle.expect("alive popover");
+            if let Some(anchor_node) = input.anchor.filter(|&n| window.is_alive(n)) {
+                let anchor_rect = window.node_screen_rect(anchor_node);
+                window.set_overlay_placement(
+                    handle.id(),
+                    Some(anchor_node),
+                    Some(PopupPlacement {
+                        anchor: anchor_rect,
+                        side: PopupSide::Bottom,
+                        align: PopupAlign::Start,
+                        offset: 4.0,
+                        margin: TITLEBAR_INSET_X_PX,
+                    }),
+                );
+            }
+            if self.last_shell_theme != Some(theme.config) {
                 self.last_shell_theme = Some(theme.config);
                 window.mark_scene_dirty();
             }
-            card
+            handle.panel()
         };
 
         let scroll_height =
@@ -380,42 +387,6 @@ impl WorkspacePopover {
         }
     }
 
-    fn mount_shell(
-        &self,
-        window: &mut Window,
-        theme: &Arc<Theme>,
-        anchor_left: f32,
-    ) -> (NodeId, NodeId) {
-        let mut ctx = UiContext::new(window, Arc::clone(theme));
-        let scrim = ctx.mount_box(
-            self.overlay_root,
-            LayoutStyle::default().absolute().inset_all(px(0.0)),
-            VisualStyle::default().with_background(Color::TRANSPARENT),
-        );
-        ctx.set_z_index(scrim, POPOVER_Z_INDEX);
-        let ev_dismiss = Rc::clone(&self.internal_events);
-        ctx.window
-            .on_event(scrim, EventPhase::Target, move |ev, _| {
-                if let RoutedEvent::PointerDown {
-                    button: PointerButton::Primary,
-                    ..
-                } = ev.event
-                {
-                    ev_dismiss.borrow_mut().push(InternalEvent::Dismiss);
-                    return Propagation::Stop;
-                }
-                Propagation::Continue
-            });
-
-        let card = GlassOverlay::new()
-            .layout(card_layout_style(anchor_left))
-            .z_index(POPOVER_Z_INDEX + 1)
-            .mount(&mut ctx, scrim);
-        OverlayTransition::animate_enter(&mut ctx, card, OverlayDirection::FromTop);
-        ctx.window.mark_scene_dirty();
-        (scrim, card)
-    }
-
     fn rebuild_body(
         &mut self,
         window: &mut Window,
@@ -432,6 +403,7 @@ impl WorkspacePopover {
         self.form_text_node = None;
 
         let p = theme.palette;
+        let sp = theme.spacing;
         let header = ctx.mount_box(
             card,
             LayoutStyle::default()
@@ -439,7 +411,7 @@ impl WorkspacePopover {
                 .width_percent(1.0)
                 .align_center()
                 .justify_between()
-                .gap(px(6.0), px(0.0))
+                .gap(sp.xs, px(0.0))
                 .flex_shrink(0.0),
             VisualStyle::default(),
         );
@@ -448,13 +420,13 @@ impl WorkspacePopover {
             LayoutStyle::default()
                 .row()
                 .align_center()
-                .gap(px(6.0), px(0.0)),
+                .gap(sp.xs, px(0.0)),
             VisualStyle::default(),
         );
         ctx.mount_text(
             header_left,
             tr.text("shell.workspace.title"),
-            TextRole::PanelTitle,
+            TextRole::SectionTitle,
             p.text_primary,
             LayoutStyle::default(),
         );
@@ -483,7 +455,7 @@ impl WorkspacePopover {
                     .find(|e| e.id == target_id)
                     .map(|e| e.name.clone())
                     .unwrap_or_else(|| SmolStr::new_static(""));
-                self.mount_delete_confirm_banner(&mut ctx, card, theme, target_id, &ws_name, tr);
+                self.mount_delete_confirm_banner(&mut ctx, card, target_id, &ws_name, tr);
             }
         }
 
@@ -532,10 +504,10 @@ impl WorkspacePopover {
         ctx.mount_text(
             card,
             tr.text("shell.workspace.shortcut_hint"),
-            TextRole::Micro,
+            TextRole::Meta,
             p.text_dim,
             LayoutStyle::default()
-                .padding(LogicalEdges::new(px(4.0), px(2.0), px(4.0), px(0.0)))
+                .padding(LogicalEdges::new(sp.xs, sp.xxs, sp.xs, px(0.0)))
                 .flex_shrink(0.0),
         );
 
@@ -550,15 +522,16 @@ impl WorkspacePopover {
         tr: &Translate,
     ) {
         let p = theme.palette;
-        let card = ctx.mount_box(
+        let sp = theme.spacing;
+        let card = ctx.mount_surface(
             parent,
+            SurfaceRole::SectionCard,
             LayoutStyle::default()
                 .column()
                 .width_percent(1.0)
-                .padding(LogicalEdges::all(px(8.0)))
-                .gap(px(0.0), px(6.0))
+                .padding(LogicalEdges::all(sp.sm))
+                .gap(px(0.0), sp.xs)
                 .flex_shrink(0.0),
-            theme.surface_visual(SurfaceRole::Content),
         );
         let title_key = match self.form_mode {
             InlineForm::Add => "shell.workspace.add",
@@ -567,19 +540,20 @@ impl WorkspacePopover {
         ctx.mount_text(
             card,
             tr.text(title_key),
-            TextRole::Micro,
+            TextRole::CompactLabel,
             p.text_secondary,
             LayoutStyle::default(),
         );
 
         let placeholder = tr.text("shell.workspace.name_placeholder");
-        let (_, text_node) = TextInput::new(self.form_draft.clone())
+        let input_handle = TextInput::new(self.form_draft.clone())
             .placeholder(placeholder.clone())
             .size(ControlSize::Xs)
             .invalid(self.form_error.is_some())
             .focused(true)
             .a11y_label(placeholder)
             .mount(ctx, card);
+        let text_node = input_handle.text_node();
         self.form_text_node = Some(text_node);
 
         let ev_key = Rc::clone(&self.internal_events);
@@ -605,7 +579,7 @@ impl WorkspacePopover {
             ctx.mount_text(
                 card,
                 err.clone(),
-                TextRole::Micro,
+                TextRole::Meta,
                 p.danger,
                 LayoutStyle::default().width_percent(1.0),
             );
@@ -617,7 +591,7 @@ impl WorkspacePopover {
                 .row()
                 .width_percent(1.0)
                 .justify_end()
-                .gap(px(4.0), px(0.0)),
+                .gap(sp.xs, px(0.0)),
             VisualStyle::default(),
         );
         let ev_cancel = Rc::clone(&self.internal_events);
@@ -640,40 +614,29 @@ impl WorkspacePopover {
         &self,
         ctx: &mut UiContext<'_>,
         parent: NodeId,
-        theme: &Theme,
         target_id: WorkspaceId,
         ws_name: &SmolStr,
         tr: &Translate,
     ) {
-        let p = theme.palette;
-        let banner = ctx.mount_box(
+        let sp = ctx.theme.spacing;
+        let wrap = ctx.mount_box(
             parent,
             LayoutStyle::default()
                 .column()
                 .width_percent(1.0)
-                .padding(LogicalEdges::all(px(8.0)))
-                .gap(px(0.0), px(6.0))
+                .gap(px(0.0), sp.xs)
                 .flex_shrink(0.0),
-            VisualStyle::default()
-                .with_background(p.danger_soft)
-                .with_border(px(1.0), p.danger.with_opacity(0.38))
-                .with_radius(theme.radius.control),
+            VisualStyle::default(),
         );
         let msg = tr.format("shell.workspace.delete_confirm", &[("name", ws_name)]);
-        ctx.mount_text(
-            banner,
-            msg,
-            TextRole::Meta,
-            p.text_primary,
-            LayoutStyle::default().width_percent(1.0),
-        );
+        AlertBanner::new(msg, AlertTone::Danger).mount(ctx, wrap);
         let btn_row = ctx.mount_box(
-            banner,
+            wrap,
             LayoutStyle::default()
                 .row()
                 .width_percent(1.0)
                 .justify_end()
-                .gap(px(4.0), px(0.0)),
+                .gap(sp.xs, px(0.0)),
             VisualStyle::default(),
         );
         let ev_cancel = Rc::clone(&self.internal_events);
@@ -797,6 +760,7 @@ fn mount_workspace_row(
     } = spec;
     let theme = Arc::clone(&ctx.theme);
     let p = theme.palette;
+    let sp = theme.spacing;
     let rest_bg = if is_active {
         p.accent_soft
     } else {
@@ -806,11 +770,11 @@ fn mount_workspace_row(
         VisualStyle::default()
             .with_background(rest_bg)
             .with_border(px(1.0), p.accent_border)
-            .with_radius(theme.radius.control)
+            .with_radius(theme.radius.sm)
     } else {
         VisualStyle::default()
             .with_border(px(1.0), Color::TRANSPARENT)
-            .with_radius(theme.radius.control)
+            .with_radius(theme.radius.sm)
     };
     let row = ctx.mount_box(
         parent,
@@ -818,10 +782,10 @@ fn mount_workspace_row(
             .row()
             .width_percent(1.0)
             .height(px(WORKSPACE_ROW_HEIGHT))
-            .padding(LogicalEdges::xy(px(6.0), px(0.0)))
+            .padding(LogicalEdges::xy(sp.xs, px(0.0)))
             .align_center()
             .justify_between()
-            .gap(px(4.0), px(0.0))
+            .gap(sp.xs, px(0.0))
             .flex_shrink(0.0),
         visual,
     );
@@ -832,7 +796,7 @@ fn mount_workspace_row(
         LayoutStyle::default()
             .row()
             .align_center()
-            .gap(px(7.0), px(0.0))
+            .gap(sp.sm, px(0.0))
             .flex_grow(1.0)
             .min_width(px(0.0))
             .height_percent(1.0)
@@ -857,7 +821,7 @@ fn mount_workspace_row(
     let (badge_bg, badge_fg) = if is_active {
         (p.accent, p.on_accent)
     } else {
-        (p.content, p.text_muted)
+        (p.section_card, p.text_muted)
     };
     let idx_badge = ctx.mount_box(
         select_area,
@@ -868,19 +832,19 @@ fn mount_workspace_row(
             .flex_shrink(0.0),
         VisualStyle::default()
             .with_background(badge_bg)
-            .with_radius(theme.radius.micro),
+            .with_radius(theme.radius.xs),
     );
     ctx.mount_text(
         idx_badge,
         badge_text,
-        TextRole::Micro,
+        TextRole::NumericCompact,
         badge_fg,
         LayoutStyle::default(),
     );
 
     let name_style = theme
         .text_style(
-            TextRole::Label,
+            TextRole::ControlLabel,
             if is_active {
                 p.text_primary
             } else {
@@ -902,7 +866,7 @@ fn mount_workspace_row(
         LayoutStyle::default()
             .row()
             .align_center()
-            .gap(px(2.0), px(0.0))
+            .gap(sp.xxs, px(0.0))
             .flex_shrink(0.0),
         VisualStyle::default(),
     );
@@ -935,32 +899,12 @@ fn mount_workspace_row(
     }
 }
 
-fn card_layout_style(anchor_left: f32) -> LayoutStyle {
-    LayoutStyle::default()
-        .absolute()
-        .inset_xy(px(anchor_left), px(POPOVER_TOP_OFFSET))
-        .column()
-        .width(px(WORKSPACE_POPOVER_WIDTH))
-        .padding(LogicalEdges::all(px(10.0)))
-        .gap(px(0.0), px(8.0))
-}
-
-fn compute_anchor_left(anchor_x: Option<f32>, viewport_width: f32) -> f32 {
-    let max_left =
-        (viewport_width - WORKSPACE_POPOVER_WIDTH - POPOVER_EDGE_MARGIN).max(POPOVER_EDGE_MARGIN);
-    anchor_x
-        .filter(|x| x.is_finite())
-        .unwrap_or(POPOVER_EDGE_MARGIN)
-        .clamp(POPOVER_EDGE_MARGIN, max_left)
-}
-
 fn compute_scroll_height(entry_count: usize, viewport_height: f32) -> Option<f32> {
     if entry_count == 0 {
         return None;
     }
     let natural_h = entry_count as f32 * WORKSPACE_ROW_HEIGHT
         + (entry_count.saturating_sub(1)) as f32 * WORKSPACE_ROW_GAP;
-    let max_h =
-        (viewport_height - POPOVER_TOP_OFFSET - 150.0).clamp(96.0, MAX_LIST_VIEWPORT_HEIGHT);
+    let max_h = (viewport_height - 190.0).clamp(96.0, MAX_LIST_VIEWPORT_HEIGHT);
     (natural_h > max_h).then_some(max_h)
 }

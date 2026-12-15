@@ -169,13 +169,11 @@ pub(crate) struct SwapFrame {
 pub(crate) enum PresentAcquire {
     Ready(SwapFrame),
     Skip,
-    #[cfg(test)]
     DeviceLost(String),
 }
 
 pub(crate) trait D3d12Presenter {
     fn active_dimensions(&self) -> (u32, u32);
-    #[cfg(test)]
     fn capacity_dimensions(&self) -> (u32, u32);
     fn buffer_count(&self) -> usize;
     fn will_reconfigure_on_resize(&self, width: u32, height: u32) -> bool;
@@ -458,7 +456,6 @@ impl D3d12Presenter for DCompSwapChainPresenter {
         self.active
     }
 
-    #[cfg(test)]
     fn capacity_dimensions(&self) -> (u32, u32) {
         self.cap
     }

@@ -6,7 +6,7 @@ use ui::{
     controls::{
         button::{ButtonTone, SegmentedControl, SegmentedOption},
         markdown::MarkdownView,
-        overlay::Dialog,
+        overlay::ConfirmDialog,
         select::{Select, SelectOption},
         tabs::{TabBar, TabItem},
         toggle::{CheckState, Checkbox, Switch},
@@ -29,8 +29,7 @@ use ui::{
     math::{LogicalRect, LogicalSize, ScaleFactor, px},
     style::LayoutStyle,
     theme::{
-        Density, MarketColorScheme, Theme, ThemeConfig, blend_over, relative_luminance,
-        wcag_contrast_ratio,
+        MarketColorScheme, Theme, ThemeConfig, blend_over, relative_luminance, wcag_contrast_ratio,
     },
 };
 
@@ -103,7 +102,7 @@ fn selection_controls_usize_max_dialog_trap_and_toggle_dpr_invariants() {
     let p2 = Rc::clone(&picked);
     let c1 = Rc::clone(&confirmed);
 
-    let (tab_first, seg_first, sel_trig, modal_root) = {
+    let (tab_first, seg_first, sel_trig, _modal_root) = {
         let w = app.window_mut(win).unwrap();
         let mut ctx = UiContext::new(w, Theme::dark());
         let root = CanvasRoot::mount(&mut ctx, LayoutStyle::default().column());
@@ -129,23 +128,16 @@ fn selection_controls_usize_max_dialog_trap_and_toggle_dpr_invariants() {
             Some(usize::MAX),
         )
         .width(px(120.0))
-        .mount(&mut ctx, root);
+        .mount(&mut ctx, root)
+        .root();
         Checkbox::new("Opt", CheckState::Checked).mount_with(&mut ctx, root, || {});
         Switch::new(true)
             .label("Live")
             .mount_with(&mut ctx, root, || {});
-        let win_root = ctx.root();
-        let (scrim, _, _) = Dialog::new("Confirm")
+        let mh = ConfirmDialog::new("Confirm")
             .confirm_label("Delete", ButtonTone::Danger)
-            .mount_with(
-                &mut ctx,
-                win_root,
-                move || c1.set(c1.get() + 1),
-                || {},
-                None,
-            );
-        let modal = ctx.window.first_child(scrim).unwrap();
-        (tnodes[0], snodes[0], st, modal)
+            .mount_with(&mut ctx, move || c1.set(c1.get() + 1), || {}, None);
+        (tnodes[0], snodes[0], st, mh.panel())
     };
     app.step_window(win, 16.0).unwrap();
     let sel_w = app
@@ -157,15 +149,12 @@ fn selection_controls_usize_max_dialog_trap_and_toggle_dpr_invariants() {
         .width
         .0;
     assert!(sel_w <= 122.0);
-    assert_eq!(
-        app.window(win).unwrap().active_focus_trap(),
-        Some(modal_root)
-    );
+    assert_eq!(app.window(win).unwrap().focus_trap_depth(), 1);
     app.key_tap(win, KeyCode::Escape, Modifiers::empty());
     assert_eq!(confirmed.get(), 0);
+    assert_eq!(app.window(win).unwrap().focus_trap_depth(), 0);
     {
         let w = app.window_mut(win).unwrap();
-        w.set_focus_trap(None);
         w.focus_node(tab_first, true);
     }
     app.key_tap(win, KeyCode::ArrowRight, Modifiers::empty());
@@ -181,18 +170,15 @@ fn selection_controls_usize_max_dialog_trap_and_toggle_dpr_invariants() {
 #[test]
 fn theme_contrast_floors_and_monochrome_icon_white_matte_proof() {
     for scheme in [MarketColorScheme::International, MarketColorScheme::Asia] {
-        for density in [Density::Compact, Density::Balanced, Density::Comfortable] {
-            let theme = Theme::from_config(ThemeConfig {
-                market_scheme: scheme,
-                density,
-                reduce_motion: false,
-            });
-            let p = theme.palette;
-            assert!(wcag_contrast_ratio(p.text_primary, p.canvas) >= 7.0);
-            assert!(wcag_contrast_ratio(p.text_primary, p.content) >= 7.0);
-            assert!(wcag_contrast_ratio(p.text_secondary, p.canvas) >= 4.0);
-            assert!(wcag_contrast_ratio(p.on_accent, p.accent) >= 4.5);
-        }
+        let theme = Theme::from_config(ThemeConfig {
+            market_scheme: scheme,
+            reduce_motion: false,
+        });
+        let p = theme.palette;
+        assert!(wcag_contrast_ratio(p.text_primary, p.canvas) >= 7.0);
+        assert!(wcag_contrast_ratio(p.text_primary, p.input_well) >= 7.0);
+        assert!(wcag_contrast_ratio(p.text_secondary, p.canvas) >= 4.0);
+        assert!(wcag_contrast_ratio(p.on_accent, p.accent) >= 4.5);
     }
     for &name in IconName::ALL {
         let img = Icon::new(name).size(px(16.0)).rasterize(ScaleFactor::ONE);

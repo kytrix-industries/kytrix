@@ -9,7 +9,7 @@ use ui::{
         button::{Button, ButtonTone},
         input::TextInput,
         navigation::ScrollArea,
-        overlay::Dialog,
+        overlay::{ConfirmDialog, ModalPreset, ModalShell},
         select::{Select, SelectOption},
     },
     event::{
@@ -79,14 +79,16 @@ fn button_hover_press_focus_visible_and_reduce_motion_gates() {
             .size(ControlSize::Md)
             .mount_with(&mut ctx, root, move || {
                 clicks_cb.set(clicks_cb.get() + 1);
-            });
+            })
+            .root();
         let c_dis = Rc::clone(&clicks);
         let disabled_btn = Button::new("Locked")
             .tone(ButtonTone::Primary)
             .disabled(true)
             .mount_with(&mut ctx, root, move || {
                 c_dis.set(c_dis.get() + 100);
-            });
+            })
+            .root();
         (default_btn, disabled_btn)
     };
 
@@ -202,9 +204,9 @@ fn overlay_enter_mid_opacity_and_exit_pointer_transparent_autoremove() {
     let theme = Theme::dark();
     let bg_clicks = Rc::new(Cell::new(0u32));
     let bg_cb = Rc::clone(&bg_clicks);
-    let (bg_btn, scrim, modal, pid) = {
+    let (bg_btn, modal_h) = {
         let w = app.window_mut(win).expect("win");
-        let mut ctx = UiContext::new(w, theme.clone());
+        let mut ctx = UiContext::new(w, theme);
         let root = CanvasRoot::mount(
             &mut ctx,
             LayoutStyle::default()
@@ -216,14 +218,14 @@ fn overlay_enter_mid_opacity_and_exit_pointer_transparent_autoremove() {
             .tone(ButtonTone::Primary)
             .mount_with(&mut ctx, root, move || {
                 bg_cb.set(bg_cb.get() + 1);
-            });
-        let win_root = ctx.root();
-        let (scrim, _, pid) = Dialog::new("Glass Modal")
+            })
+            .root();
+        let modal_h = ConfirmDialog::new("Glass Modal")
             .description("Testing enter and exit frosted lifecycle")
-            .mount_with(&mut ctx, win_root, || {}, || {}, None);
-        let modal = ctx.window.first_child(scrim).unwrap();
-        (bg_btn, scrim, modal, pid)
+            .mount_with(&mut ctx, || {}, || {}, None);
+        (bg_btn, modal_h)
     };
+    let (scrim, modal) = (modal_h.scrim(), modal_h.panel());
 
     app.step_window(win, 0.0).expect("frame 0");
     app.step_window(win, 60.0).expect("enter mid");
@@ -246,7 +248,7 @@ fn overlay_enter_mid_opacity_and_exit_pointer_transparent_autoremove() {
 
     {
         let w = app.window_mut(win).expect("win");
-        Dialog::dismiss(w, scrim, Some(modal), pid, &theme);
+        modal_h.dismiss(w);
     }
     assert!(app.window(win).expect("win").is_alive(scrim));
     app.step_window(win, 50.0).expect("exit mid");
@@ -270,19 +272,17 @@ fn overlay_enter_mid_opacity_and_exit_pointer_transparent_autoremove() {
         reduce_motion: true,
         ..ThemeConfig::default()
     });
-    let (r_scrim, r_modal, r_pid) = {
+    let r_modal = {
         let w = app.window_mut(win).expect("win");
-        let mut ctx = UiContext::new(w, reduced_theme.clone());
-        let root = ctx.root();
-        let (s, _, p) = Dialog::new("Reduced").mount_with(&mut ctx, root, || {}, || {}, None);
-        let m = ctx.window.first_child(s).unwrap();
-        (s, m, p)
+        let mut ctx = UiContext::new(w, reduced_theme);
+        ConfirmDialog::new("Reduced").mount_with(&mut ctx, || {}, || {}, None)
     };
+    let r_scrim = r_modal.scrim();
     app.step_window(win, 16.0).expect("dialog mounted");
     assert!(app.window(win).expect("win").is_alive(r_scrim));
     {
         let w = app.window_mut(win).expect("win");
-        Dialog::dismiss(w, r_scrim, Some(r_modal), r_pid, &reduced_theme);
+        r_modal.dismiss(w);
     }
     assert!(
         !app.window(win).expect("win").is_alive(r_scrim),
@@ -315,10 +315,11 @@ fn text_input_ime_undo_and_scroll_area_interaction() {
                 .gap(px(0.0), px(8.0)),
         );
 
-        let (_, text_node) = TextInput::new("")
+        let text_node = TextInput::new("")
             .placeholder("Type here")
             .width(px(240.0))
-            .mount_with(&mut ctx, root, move |next| *tv.borrow_mut() = next, |_| {});
+            .mount_with(&mut ctx, root, move |next| *tv.borrow_mut() = next, |_| {})
+            .text_node();
 
         let scroll_host = ctx.mount_box(
             root,
@@ -450,7 +451,8 @@ fn select_in_place_exit_no_scale_and_125dpi_wgpu_snapshots() {
         .width(px(210.0))
         .mount_with(&mut ctx, row, move |idx| {
             picked_cb.borrow_mut().push(idx);
-        });
+        })
+        .root();
 
         Select::new(
             vec![
@@ -508,7 +510,8 @@ fn select_in_place_exit_no_scale_and_125dpi_wgpu_snapshots() {
             Some(0),
         )
         .width(px(180.0))
-        .mount(&mut ctx, scroll_inner);
+        .mount(&mut ctx, scroll_inner)
+        .root();
         ctx.mount_box(
             scroll_inner,
             LayoutStyle::default()
@@ -566,13 +569,16 @@ fn select_in_place_exit_no_scale_and_125dpi_wgpu_snapshots() {
         "popup must sit flush beneath trigger: popup={open_rect:?}, trig={trig_rect:?}"
     );
 
-    let third_opt = app
-        .window(win)
-        .unwrap()
-        .children(popup_node)
-        .into_iter()
-        .nth(2)
-        .expect("Hyperliquid option");
+    let third_opt = {
+        let w = app.window(win).unwrap();
+        let outer = w.first_child(popup_node).expect("scroll outer");
+        let vp = w.first_child(outer).expect("scroll vp");
+        let items_col = w.first_child(vp).expect("items col");
+        w.children(items_col)
+            .into_iter()
+            .nth(2)
+            .expect("Hyperliquid option")
+    };
     let opt_pt = center_of(&app, win, third_opt);
     app.click(win, opt_pt.x.value(), opt_pt.y.value());
     assert_eq!(picked.borrow().as_slice(), &[2]);
@@ -676,18 +682,19 @@ fn overlay_enter_multiframe_syncs_hitboxes_clips_and_stationary_hover() {
         let (scrim, close_btn) = {
             let w = app.window_mut(win).expect("win");
             let mut ctx = UiContext::new(w, Theme::dark());
-            let root = CanvasRoot::mount(&mut ctx, LayoutStyle::default().fill());
-            let (scrim, _, _) = Dialog::new("Settings Test").width(px(800.0)).mount_with(
-                &mut ctx,
-                root,
-                || {},
-                move || {
-                    cancel_cb.set(cancel_cb.get() + 1);
-                },
-                None,
-            );
+            let _root = CanvasRoot::mount(&mut ctx, LayoutStyle::default().fill());
+            let mh = ModalShell::new("Settings Test")
+                .preset(ModalPreset::SplitPicker)
+                .width(px(800.0))
+                .mount(
+                    &mut ctx,
+                    Some(Box::new(move |_, _| {
+                        cancel_cb.set(cancel_cb.get() + 1);
+                    })),
+                );
+            let scrim = mh.scrim();
             let close_btn =
-                find_descendant_by_label(ctx.window, scrim, "Close dialog").expect("close button");
+                find_descendant_by_label(ctx.window, scrim, "Close modal").expect("close button");
             (scrim, close_btn)
         };
 
@@ -783,6 +790,7 @@ fn press_scale_button_edge_hold_does_not_oscillate() {
             .tone(ButtonTone::Default)
             .size(ControlSize::Md)
             .mount(&mut ctx, root)
+            .root()
     };
 
     app.step_window(win, 16.0).expect("initial");

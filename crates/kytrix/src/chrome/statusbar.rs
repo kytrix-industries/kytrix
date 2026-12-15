@@ -17,19 +17,21 @@ use tokio_util::sync::CancellationToken;
 use ui::{
     app::Window,
     color::Color,
-    controls::feedback::{Badge, BadgeTone},
-    event::PointerButton,
-    interaction::{EventPhase, Propagation, RoutedEvent},
+    controls::{
+        feedback::{Badge, BadgeTone},
+        overlay::{Popover, PopoverHandle},
+    },
+    interaction::{PopupAlign, PopupSide},
     kit::{
         context::UiContext,
-        interactive::{OverlayDirection, OverlayTransition, wire_click_handler},
-        surface::{GlassOverlay, Separator, StatusBeacon},
+        interactive::wire_click_handler,
+        surface::{Separator, StatusBeacon},
     },
     math::{LogicalEdges, px},
     runtime::types::Dispatcher,
     style::{Cursor, LayoutStyle, VisualStyle},
     text::shaper::{TextOverflow, TextWrap},
-    theme::{TextRole, Theme, ThemeConfig},
+    theme::{SurfaceRole, TextRole, Theme, ThemeConfig},
     tree::{FocusPolicy, NodeId},
 };
 
@@ -42,9 +44,6 @@ pub const STATUSBAR_HEIGHT: f32 = 24.0;
 pub const STATUSBAR_INSET_X_PX: f32 = 4.0;
 
 const POPOVER_WIDTH: f32 = 328.0;
-const POPOVER_BOTTOM_OFFSET: f32 = 28.0;
-const POPOVER_EDGE_MARGIN: f32 = STATUSBAR_INSET_X_PX;
-const POPOVER_Z_INDEX: i32 = 190;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum ActivePopover {
@@ -105,9 +104,8 @@ pub struct StatusBar {
     root: NodeId,
     left_slot: NodeId,
     right_slot: NodeId,
-    overlay_root: NodeId,
-    active_scrim: Option<NodeId>,
-    active_card: Option<NodeId>,
+    popover_handle: Option<PopoverHandle>,
+    popover_gen: Rc<Cell<u64>>,
     sessions_utc_node: Option<NodeId>,
     last_popover: ActivePopover,
     active_popover: Rc<Cell<ActivePopover>>,
@@ -129,7 +127,6 @@ impl StatusBar {
     pub fn mount(
         window: &mut Window,
         bar_parent: NodeId,
-        overlay_root: NodeId,
         theme: &Arc<Theme>,
         sources: StatusBarSources,
     ) -> Self {
@@ -143,25 +140,25 @@ impl StatusBar {
         let mut ctx = UiContext::new(window, Arc::clone(theme));
         let active_popover = Rc::new(Cell::new(ActivePopover::None));
 
-        let root = ctx.mount_box(
+        let root = ctx.mount_surface(
             bar_parent,
+            SurfaceRole::ShellBar,
             LayoutStyle::default()
                 .column()
                 .width_percent(1.0)
-                .height(px(STATUSBAR_HEIGHT))
+                .height(theme.chrome.status_bar)
                 .flex_shrink(0.0),
-            VisualStyle::default(),
         );
         let row = ctx.mount_box(
             root,
             LayoutStyle::default()
                 .row()
                 .width_percent(1.0)
-                .height(px(STATUSBAR_HEIGHT))
+                .height(theme.chrome.status_bar)
                 .padding(LogicalEdges::xy(px(STATUSBAR_INSET_X_PX), px(0.0)))
                 .align_center()
                 .justify_between()
-                .gap(px(8.0), px(0.0)),
+                .gap(theme.spacing.sm, px(0.0)),
             VisualStyle::default(),
         );
         let left_slot = ctx.mount_box(
@@ -169,7 +166,7 @@ impl StatusBar {
             LayoutStyle::default()
                 .row()
                 .align_center()
-                .gap(px(4.0), px(0.0))
+                .gap(theme.spacing.xs, px(0.0))
                 .flex_shrink(0.0),
             VisualStyle::default(),
         );
@@ -178,7 +175,7 @@ impl StatusBar {
             LayoutStyle::default()
                 .row()
                 .align_center()
-                .gap(px(4.0), px(0.0))
+                .gap(theme.spacing.xs, px(0.0))
                 .flex_shrink(0.0),
             VisualStyle::default(),
         );
@@ -252,9 +249,8 @@ impl StatusBar {
             root,
             left_slot,
             right_slot,
-            overlay_root,
-            active_scrim: None,
-            active_card: None,
+            popover_handle: None,
+            popover_gen: Rc::new(Cell::new(0)),
             sessions_utc_node: None,
             last_popover: ActivePopover::None,
             active_popover,
@@ -305,7 +301,7 @@ impl StatusBar {
         if self.last_sessions_bar_sig.as_ref() != Some(&sessions_sig) {
             self.last_sessions_bar_sig = Some(sessions_sig);
             let mut ctx = UiContext::new(window, Arc::clone(theme));
-            ctx.set_visual_style(self.root, VisualStyle::default());
+            ctx.set_visual_style(self.root, theme.surface_visual(SurfaceRole::ShellBar));
             ctx.clear_children(self.left_slot);
             let sessions_open = current_popover == ActivePopover::Sessions;
             for snap in [&sessions.americas, &sessions.europe, &sessions.asia] {
@@ -373,12 +369,8 @@ impl StatusBar {
         self.left_slot
     }
 
-    pub const fn active_scrim_node(&self) -> Option<NodeId> {
-        self.active_scrim
-    }
-
-    pub const fn active_card_node(&self) -> Option<NodeId> {
-        self.active_card
+    pub fn active_card_node(&self) -> Option<NodeId> {
+        self.popover_handle.map(|h| h.panel())
     }
 
     pub const fn sessions_utc_node(&self) -> Option<NodeId> {
@@ -433,106 +425,77 @@ impl StatusBar {
             self.last_ws_popover_sig = None;
             self.last_utc_clock = None;
             self.sessions_utc_node = None;
-            if let Some(scrim) = self.active_scrim.take() {
-                OverlayTransition::animate_scrim_exit_and_remove(
-                    window,
-                    scrim,
-                    self.active_card.take(),
-                    theme,
-                    OverlayDirection::FromBottom,
-                );
+            if let Some(handle) = self.popover_handle.take() {
+                self.popover_gen
+                    .set(self.popover_gen.get().wrapping_add(1).max(1));
+                handle.dismiss(window);
                 return true;
             }
-            self.active_card = None;
             return false;
         }
 
         let shell_missing = changed_kind
-            || self.active_scrim.is_none_or(|s| !window.is_alive(s))
-            || self.active_card.is_none_or(|c| !window.is_alive(c));
+            || self
+                .popover_handle
+                .is_none_or(|h| !window.is_alive(h.panel()));
 
         let mut dirty = false;
         let card = if shell_missing {
-            if let Some(old_scrim) = self.active_scrim.take() {
-                if changed_kind {
-                    OverlayTransition::animate_scrim_exit_and_remove(
-                        window,
-                        old_scrim,
-                        self.active_card.take(),
-                        theme,
-                        OverlayDirection::FromBottom,
-                    );
-                } else if window.is_alive(old_scrim) {
-                    window.remove_node(old_scrim);
-                }
+            if let Some(prev) = self.popover_handle.take() {
+                self.popover_gen
+                    .set(self.popover_gen.get().wrapping_add(1).max(1));
+                prev.dismiss(window);
             }
-            self.active_card = None;
             self.sessions_utc_node = None;
             self.last_sessions_popover_sig = None;
             self.last_ws_popover_sig = None;
             self.last_utc_clock = None;
 
-            let mut ctx = UiContext::new(window, Arc::clone(theme));
-            let scrim = ctx.mount_box(
-                self.overlay_root,
-                LayoutStyle::default()
-                    .absolute()
-                    .inset_all(px(0.0))
-                    .column()
-                    .justify_end()
-                    .padding(LogicalEdges::new(
-                        px(POPOVER_EDGE_MARGIN),
-                        px(0.0),
-                        px(POPOVER_EDGE_MARGIN),
-                        px(POPOVER_BOTTOM_OFFSET),
-                    )),
-                VisualStyle::default().with_background(Color::TRANSPARENT),
-            );
-            ctx.set_z_index(scrim, POPOVER_Z_INDEX);
-            let pop_dismiss = Rc::clone(&self.active_popover);
-            ctx.window
-                .on_event(scrim, EventPhase::Target, move |ev, _| {
-                    if let RoutedEvent::PointerDown {
-                        button: PointerButton::Primary,
-                        ..
-                    } = ev.event
-                    {
-                        pop_dismiss.set(ActivePopover::None);
-                        return Propagation::Stop;
-                    }
-                    Propagation::Continue
-                });
+            let my_gen = self.popover_gen.get().wrapping_add(1).max(1);
+            self.popover_gen.set(my_gen);
+            let gen_ref = Rc::clone(&self.popover_gen);
+            let active_ref = Rc::clone(&self.active_popover);
 
-            let anchor_layout = match popover {
-                ActivePopover::Sessions => LayoutStyle::default().row().width_percent(1.0),
-                ActivePopover::Ws => LayoutStyle::default()
-                    .row()
-                    .width_percent(1.0)
-                    .justify_end(),
+            let (anchor, align, a11y_label) = match popover {
+                ActivePopover::Sessions => (
+                    self.left_slot,
+                    PopupAlign::Start,
+                    tr.text("shell.market_hours.title"),
+                ),
+                ActivePopover::Ws => (
+                    self.right_slot,
+                    PopupAlign::End,
+                    tr.text("shell.ws_status.title"),
+                ),
                 ActivePopover::None => return false,
             };
-            let anchor_row = ctx.mount_box(scrim, anchor_layout, VisualStyle::default());
-            ctx.window.set_pointer_transparent(anchor_row, true);
 
-            let card = GlassOverlay::new()
-                .layout(
-                    LayoutStyle::default()
-                        .column()
-                        .width(px(POPOVER_WIDTH))
-                        .padding(LogicalEdges::all(px(10.0)))
-                        .gap(px(0.0), px(8.0)),
-                )
-                .z_index(POPOVER_Z_INDEX + 1)
-                .mount(&mut ctx, anchor_row);
-            if changed_kind {
-                OverlayTransition::animate_enter(&mut ctx, card, OverlayDirection::FromBottom);
-            }
-            self.active_scrim = Some(scrim);
-            self.active_card = Some(card);
+            let mut ctx = UiContext::new(window, Arc::clone(theme));
+            let handle = Popover::new()
+                .side(PopupSide::Top)
+                .align(align)
+                .offset(4.0)
+                .margin(STATUSBAR_INSET_X_PX)
+                .width(px(POPOVER_WIDTH))
+                .padding(LogicalEdges::all(theme.spacing.md))
+                .trap_focus(false)
+                .animate_enter(changed_kind)
+                .a11y_label(a11y_label)
+                .open_anchored(
+                    &mut ctx,
+                    anchor,
+                    |_, _| {},
+                    Some(Box::new(move |_, _| {
+                        if gen_ref.get() == my_gen {
+                            active_ref.set(ActivePopover::None);
+                        }
+                    })),
+                );
+            self.popover_handle = Some(handle);
             dirty = true;
-            card
+            handle.panel()
         } else {
-            self.active_card.expect("alive card")
+            self.popover_handle.expect("alive popover").panel()
         };
 
         match popover {
@@ -601,18 +564,18 @@ fn mount_session_chip(
         VisualStyle::default()
             .with_background(p.accent_soft)
             .with_border(px(1.0), p.accent_border)
-            .with_radius(theme.radius.micro)
+            .with_radius(theme.radius.xs)
     } else {
-        VisualStyle::default().with_radius(theme.radius.micro)
+        VisualStyle::default().with_radius(theme.radius.xs)
     };
     let chip = ctx.mount_box(
         parent,
         LayoutStyle::default()
             .row()
             .height(px(18.0))
-            .padding(LogicalEdges::xy(px(5.0), px(0.0)))
+            .padding(LogicalEdges::xy(px(6.0), px(0.0)))
             .align_center()
-            .gap(px(4.0), px(0.0))
+            .gap(theme.spacing.xs, px(0.0))
             .flex_shrink(0.0),
         visual,
     );
@@ -628,7 +591,7 @@ fn mount_session_chip(
     });
 
     let (dot_color, glow) = session_dot_color(snap.status, theme);
-    mount_status_dot(ctx, chip, theme, dot_color, glow);
+    mount_status_dot(ctx, chip, dot_color, glow);
 
     let region_key = match snap.region {
         EquityRegion::Americas => "shell.market_hours.americas",
@@ -636,7 +599,7 @@ fn mount_session_chip(
         EquityRegion::Asia => "shell.market_hours.asia",
     };
     let region_style = theme
-        .text_style(TextRole::Micro, p.text_primary)
+        .text_style(TextRole::CompactLabel, p.text_primary)
         .with_weight(600)
         .with_wrap(TextWrap::NoWrap);
     ctx.mount_text_styled(
@@ -652,7 +615,7 @@ fn mount_session_chip(
         dot_color
     };
     let status_style = theme
-        .text_style(TextRole::Micro, status_color)
+        .text_style(TextRole::CompactLabel, status_color)
         .with_wrap(TextWrap::NoWrap);
     ctx.mount_text_styled(
         chip,
@@ -675,18 +638,18 @@ fn mount_idle_ws_chip(
         VisualStyle::default()
             .with_background(p.accent_soft)
             .with_border(px(1.0), p.accent_border)
-            .with_radius(theme.radius.micro)
+            .with_radius(theme.radius.xs)
     } else {
-        VisualStyle::default().with_radius(theme.radius.micro)
+        VisualStyle::default().with_radius(theme.radius.xs)
     };
     let chip = ctx.mount_box(
         parent,
         LayoutStyle::default()
             .row()
             .height(px(18.0))
-            .padding(LogicalEdges::xy(px(5.0), px(0.0)))
+            .padding(LogicalEdges::xy(px(6.0), px(0.0)))
             .align_center()
-            .gap(px(4.0), px(0.0))
+            .gap(theme.spacing.xs, px(0.0))
             .flex_shrink(0.0),
         visual,
     );
@@ -701,9 +664,9 @@ fn mount_idle_ws_chip(
         state_ref.set(next);
     });
 
-    mount_status_dot(ctx, chip, theme, p.text_dim, false);
+    mount_status_dot(ctx, chip, p.text_dim, false);
     let label_style = theme
-        .text_style(TextRole::Micro, p.text_muted)
+        .text_style(TextRole::CompactLabel, p.text_muted)
         .with_wrap(TextWrap::NoWrap);
     ctx.mount_text_styled(
         chip,
@@ -726,18 +689,18 @@ fn mount_ws_chip(
         VisualStyle::default()
             .with_background(p.accent_soft)
             .with_border(px(1.0), p.accent_border)
-            .with_radius(theme.radius.micro)
+            .with_radius(theme.radius.xs)
     } else {
-        VisualStyle::default().with_radius(theme.radius.micro)
+        VisualStyle::default().with_radius(theme.radius.xs)
     };
     let chip = ctx.mount_box(
         parent,
         LayoutStyle::default()
             .row()
             .height(px(18.0))
-            .padding(LogicalEdges::xy(px(5.0), px(0.0)))
+            .padding(LogicalEdges::xy(px(6.0), px(0.0)))
             .align_center()
-            .gap(px(4.0), px(0.0))
+            .gap(theme.spacing.xs, px(0.0))
             .flex_shrink(0.0),
         visual,
     );
@@ -753,14 +716,14 @@ fn mount_ws_chip(
     });
 
     let (dot_color, glow) = ws_metric_dot_color(metric, theme);
-    mount_status_dot(ctx, chip, theme, dot_color, glow);
+    mount_status_dot(ctx, chip, dot_color, glow);
 
     let rtt_text = match metric.rtt_ms {
         Some(ms) => format_smolstr!("{} {}ms", metric.short_label, ms),
         None => format_smolstr!("{} ...", metric.short_label),
     };
     let text_style = theme
-        .text_style(TextRole::Micro, p.text_secondary)
+        .text_style(TextRole::NumericCompact, p.text_secondary)
         .with_wrap(TextWrap::NoWrap);
     ctx.mount_text_styled(
         chip,
@@ -778,6 +741,7 @@ fn mount_sessions_popover_body(
     tr: &Translate,
 ) -> NodeId {
     let p = theme.palette;
+    let sp = theme.spacing;
     let header = ctx.mount_box(
         card,
         LayoutStyle::default()
@@ -785,20 +749,20 @@ fn mount_sessions_popover_body(
             .width_percent(1.0)
             .align_center()
             .justify_between()
-            .gap(px(8.0), px(0.0)),
+            .gap(sp.sm, px(0.0)),
         VisualStyle::default(),
     );
     ctx.mount_text(
         header,
         tr.text("shell.market_hours.title"),
-        TextRole::PanelTitle,
+        TextRole::SectionTitle,
         p.text_primary,
         LayoutStyle::default(),
     );
     let utc_node = ctx.mount_text(
         header,
         sessions.utc_clock.clone(),
-        TextRole::Micro,
+        TextRole::NumericCompact,
         p.text_secondary,
         LayoutStyle::default().flex_shrink(0.0),
     );
@@ -810,7 +774,7 @@ fn mount_sessions_popover_body(
         LayoutStyle::default()
             .column()
             .width_percent(1.0)
-            .gap(px(0.0), px(6.0)),
+            .gap(px(0.0), sp.xs),
         VisualStyle::default(),
     );
 
@@ -819,17 +783,14 @@ fn mount_sessions_popover_body(
         ("shell.market_hours.lse_xetra", &sessions.europe),
         ("shell.market_hours.tse_hkex_sse", &sessions.asia),
     ] {
-        let row = ctx.mount_box(
+        let row = ctx.mount_surface(
             list,
+            SurfaceRole::SectionCard,
             LayoutStyle::default()
                 .column()
                 .width_percent(1.0)
-                .padding(LogicalEdges::xy(px(8.0), px(6.0)))
-                .gap(px(0.0), px(4.0)),
-            VisualStyle::default()
-                .with_background(p.content)
-                .with_border(px(1.0), p.content_border)
-                .with_radius(theme.radius.control),
+                .padding(LogicalEdges::xy(sp.sm, sp.xs))
+                .gap(px(0.0), sp.xs),
         );
 
         let top = ctx.mount_box(
@@ -839,7 +800,7 @@ fn mount_sessions_popover_body(
                 .width_percent(1.0)
                 .align_center()
                 .justify_between()
-                .gap(px(8.0), px(0.0)),
+                .gap(sp.sm, px(0.0)),
             VisualStyle::default(),
         );
         let top_left = ctx.mount_box(
@@ -847,15 +808,15 @@ fn mount_sessions_popover_body(
             LayoutStyle::default()
                 .row()
                 .align_center()
-                .gap(px(6.0), px(0.0))
+                .gap(sp.xs, px(0.0))
                 .flex_grow(1.0)
                 .min_width(px(0.0)),
             VisualStyle::default(),
         );
         let (dot_color, glow) = session_dot_color(snap.status, theme);
-        mount_status_dot(ctx, top_left, theme, dot_color, glow);
+        mount_status_dot(ctx, top_left, dot_color, glow);
         let name_style = theme
-            .text_style(TextRole::Label, p.text_primary)
+            .text_style(TextRole::ControlLabel, p.text_primary)
             .with_wrap(TextWrap::NoWrap)
             .with_overflow(TextOverflow::Ellipsis)
             .with_max_lines(Some(1));
@@ -876,13 +837,13 @@ fn mount_sessions_popover_body(
                 .width_percent(1.0)
                 .align_center()
                 .justify_between()
-                .gap(px(8.0), px(0.0)),
+                .gap(sp.sm, px(0.0)),
             VisualStyle::default(),
         );
         ctx.mount_text(
             bottom,
             format_smolstr!("{} {}", snap.local_time, snap.tz_abbr),
-            TextRole::Micro,
+            TextRole::NumericCompact,
             p.text_secondary,
             LayoutStyle::default(),
         );
@@ -890,7 +851,7 @@ fn mount_sessions_popover_body(
             ctx.mount_text(
                 bottom,
                 format_countdown(mins),
-                TextRole::Micro,
+                TextRole::NumericCompact,
                 p.text_muted,
                 LayoutStyle::default().flex_shrink(0.0),
             );
@@ -907,6 +868,7 @@ fn mount_ws_popover_body(
     tr: &Translate,
 ) {
     let p = theme.palette;
+    let sp = theme.spacing;
     let header = ctx.mount_box(
         card,
         LayoutStyle::default()
@@ -914,13 +876,13 @@ fn mount_ws_popover_body(
             .width_percent(1.0)
             .align_center()
             .justify_between()
-            .gap(px(8.0), px(0.0)),
+            .gap(sp.sm, px(0.0)),
         VisualStyle::default(),
     );
     ctx.mount_text(
         header,
         tr.text("shell.ws_status.title"),
-        TextRole::PanelTitle,
+        TextRole::SectionTitle,
         p.text_primary,
         LayoutStyle::default(),
     );
@@ -931,7 +893,7 @@ fn mount_ws_popover_body(
     } else {
         let count = ws_metrics.len();
         Badge::new(tr.format("shell.ws_status.active_count", &[("count", &count)]))
-            .tone(BadgeTone::Up)
+            .tone(BadgeTone::Success)
             .mount(ctx, header);
     }
 
@@ -943,7 +905,7 @@ fn mount_ws_popover_body(
             tr.text("shell.ws_status.no_connections"),
             TextRole::Meta,
             p.text_muted,
-            LayoutStyle::default().padding(LogicalEdges::xy(px(2.0), px(6.0))),
+            LayoutStyle::default().padding(LogicalEdges::xy(sp.xxs, sp.xs)),
         );
         return;
     }
@@ -953,37 +915,34 @@ fn mount_ws_popover_body(
         LayoutStyle::default()
             .column()
             .width_percent(1.0)
-            .gap(px(0.0), px(5.0)),
+            .gap(px(0.0), sp.xs),
         VisualStyle::default(),
     );
 
     for metric in ws_metrics {
-        let row = ctx.mount_box(
+        let row = ctx.mount_surface(
             list,
+            SurfaceRole::SectionCard,
             LayoutStyle::default()
                 .row()
                 .width_percent(1.0)
-                .padding(LogicalEdges::xy(px(8.0), px(6.0)))
+                .padding(LogicalEdges::xy(sp.sm, sp.xs))
                 .align_center()
                 .justify_between()
-                .gap(px(8.0), px(0.0)),
-            VisualStyle::default()
-                .with_background(p.content)
-                .with_border(px(1.0), p.content_border)
-                .with_radius(theme.radius.control),
+                .gap(sp.sm, px(0.0)),
         );
         let left = ctx.mount_box(
             row,
             LayoutStyle::default()
                 .row()
                 .align_center()
-                .gap(px(7.0), px(0.0))
+                .gap(sp.sm, px(0.0))
                 .flex_grow(1.0)
                 .min_width(px(0.0)),
             VisualStyle::default(),
         );
         let (dot_color, glow) = ws_metric_dot_color(metric, theme);
-        mount_status_dot(ctx, left, theme, dot_color, glow);
+        mount_status_dot(ctx, left, dot_color, glow);
 
         let text_col = ctx.mount_box(
             left,
@@ -991,11 +950,11 @@ fn mount_ws_popover_body(
                 .column()
                 .flex_grow(1.0)
                 .min_width(px(0.0))
-                .gap(px(0.0), px(1.0)),
+                .gap(px(0.0), sp.xxs),
             VisualStyle::default(),
         );
         let label_style = theme
-            .text_style(TextRole::Label, p.text_primary)
+            .text_style(TextRole::ControlLabel, p.text_primary)
             .with_wrap(TextWrap::NoWrap)
             .with_overflow(TextOverflow::Ellipsis)
             .with_max_lines(Some(1));
@@ -1016,7 +975,7 @@ fn mount_ws_popover_body(
             format_smolstr!("{} · {}", metric.scope, state_label)
         };
         let sub_style = theme
-            .text_style(TextRole::Micro, p.text_muted)
+            .text_style(TextRole::Meta, p.text_muted)
             .with_wrap(TextWrap::NoWrap)
             .with_overflow(TextOverflow::Ellipsis)
             .with_max_lines(Some(1));
@@ -1034,20 +993,14 @@ fn mount_ws_popover_body(
         ctx.mount_text(
             row,
             rtt_display,
-            TextRole::Numeric,
+            TextRole::NumericCompact,
             dot_color,
             LayoutStyle::default().flex_shrink(0.0),
         );
     }
 }
 
-fn mount_status_dot(
-    ctx: &mut UiContext<'_>,
-    parent: NodeId,
-    _theme: &Theme,
-    color: Color,
-    glow: bool,
-) {
+fn mount_status_dot(ctx: &mut UiContext<'_>, parent: NodeId, color: Color, glow: bool) {
     StatusBeacon::new(color)
         .diameter(px(7.0))
         .radius(2.3)
@@ -1058,7 +1011,7 @@ fn mount_status_dot(
 fn session_dot_color(status: MarketSessionStatus, theme: &Theme) -> (Color, bool) {
     let p = theme.palette;
     match status {
-        MarketSessionStatus::Open => (p.market_up, true),
+        MarketSessionStatus::Open => (p.success, true),
         MarketSessionStatus::Pre
         | MarketSessionStatus::Post
         | MarketSessionStatus::Overnight
@@ -1069,7 +1022,7 @@ fn session_dot_color(status: MarketSessionStatus, theme: &Theme) -> (Color, bool
 
 const fn session_badge_tone(status: MarketSessionStatus) -> BadgeTone {
     match status {
-        MarketSessionStatus::Open => BadgeTone::Up,
+        MarketSessionStatus::Open => BadgeTone::Success,
         MarketSessionStatus::Pre
         | MarketSessionStatus::Post
         | MarketSessionStatus::Overnight
@@ -1084,10 +1037,10 @@ fn ws_metric_dot_color(metric: &WsConnectionMetrics, theme: &Theme) -> (Color, b
         WsConnectionState::Reconnecting => (p.danger, true),
         WsConnectionState::Connecting => (p.warning, true),
         WsConnectionState::Connected => match metric.rtt_ms {
-            Some(ms) if ms < 60 => (p.market_up, true),
+            Some(ms) if ms < 60 => (p.success, true),
             Some(ms) if ms < 140 => (p.warning, true),
             Some(_) => (p.danger, true),
-            None => (p.market_up, true),
+            None => (p.success, true),
         },
     }
 }

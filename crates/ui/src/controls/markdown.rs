@@ -9,7 +9,7 @@ use crate::{
     },
     math::{LogicalEdges, px},
     style::{FontSlant, VisualStyle},
-    text::shaper::{TextSpan, TextStyle},
+    text::shaper::TextSpan,
     theme::{SurfaceRole, TextRole},
     tree::NodeId,
 };
@@ -44,17 +44,15 @@ impl MdBuilder {
         }
         let p = ctx.theme.palette;
         let mut base = if let Some(lvl) = self.heading_level {
-            let sz = match lvl {
-                HeadingLevel::H1 => px(15.0),
-                HeadingLevel::H2 => px(13.5),
-                _ => px(12.5),
+            let role = match lvl {
+                HeadingLevel::H1 => TextRole::ModalTitle,
+                HeadingLevel::H2 => TextRole::SectionTitle,
+                _ => TextRole::PanelTitle,
             };
-            TextStyle::default()
-                .with_size(sz)
-                .with_weight(600)
-                .with_color(p.text_primary)
+            ctx.theme.text_style(role, p.text_primary)
         } else if is_head {
-            ctx.theme.text_style(TextRole::Label, p.text_secondary)
+            ctx.theme
+                .text_style(TextRole::ControlLabel, p.text_secondary)
         } else {
             ctx.theme.text_style(TextRole::Body, p.text_primary)
         };
@@ -75,7 +73,8 @@ widget_struct! {
 
 impl MarkdownView<'_> {
     pub fn mount(&self, ctx: &mut UiContext<'_>, parent: NodeId) -> NodeId {
-        let root = ctx.mount_box_plain(parent, col_w(if self.compact { 5.0 } else { 8.0 }));
+        let sp = ctx.theme.spacing;
+        let root = ctx.mount_box_plain(parent, col_w(if self.compact { sp.xs.0 } else { sp.sm.0 }));
         ctx.set_a11y(root, accesskit::Role::Document, "markdown", None);
         let mut md = MdBuilder {
             containers: vec![root],
@@ -94,13 +93,13 @@ impl MarkdownView<'_> {
                     }
                     Tag::Paragraph if !md.pending_list_marker => md.reset_inline(),
                     Tag::BlockQuote(_) => {
-                        let q = ctx.mount_box_plain(cur, row_w(8.0));
+                        let q = ctx.mount_box_plain(cur, row_w(sp.sm.0));
                         ctx.mount_box(
                             q,
                             ls().width(px(2.0)).height_percent(1.0),
                             VisualStyle::default().with_background(ctx.theme.palette.accent_border),
                         );
-                        let inner = ctx.mount_box_plain(q, col_g(4.0).flex_grow(1.0));
+                        let inner = ctx.mount_box_plain(q, col_g(sp.xs.0).flex_grow(1.0));
                         md.containers.push(inner);
                     }
                     Tag::CodeBlock(_) => {
@@ -112,8 +111,8 @@ impl MarkdownView<'_> {
                         md.list_ordered_next.push(first);
                         let list = ctx.mount_box_plain(
                             cur,
-                            col_w(3.0).padding(LogicalEdges::new(
-                                px(10.0),
+                            col_w(sp.xs.0).padding(LogicalEdges::new(
+                                sp.md,
                                 px(0.0),
                                 px(0.0),
                                 px(0.0),
@@ -134,17 +133,17 @@ impl MarkdownView<'_> {
                     Tag::Table(_) => {
                         let tbl = ctx.mount_surface(
                             cur,
-                            SurfaceRole::Content,
-                            col_w(2.0).padding(LogicalEdges::all(px(4.0))),
+                            SurfaceRole::SectionCard,
+                            col_w(sp.xxs.0).padding(LogicalEdges::all(sp.xs)),
                         );
                         md.containers.push(tbl);
                     }
                     Tag::TableHead | Tag::TableRow => {
                         md.table_is_head = matches!(tag, Tag::TableHead);
-                        let py = px(if md.table_is_head { 4.0 } else { 3.0 });
+                        let py = if md.table_is_head { sp.xs } else { sp.xxs };
                         md.table_row = Some(ctx.mount_box_plain(
                             cur,
-                            row_w(8.0).padding(LogicalEdges::xy(px(6.0), py)),
+                            row_w(sp.sm.0).padding(LogicalEdges::xy(sp.sm, py)),
                         ));
                     }
                     Tag::TableCell => md.reset_inline(),
@@ -167,8 +166,8 @@ impl MarkdownView<'_> {
                         md.in_code_block = false;
                         let code_box = ctx.mount_surface(
                             cur,
-                            SurfaceRole::Content,
-                            col_w(0.0).padding(LogicalEdges::xy(px(8.0), px(6.0))),
+                            SurfaceRole::InputWell,
+                            col_w(0.0).padding(LogicalEdges::xy(sp.sm, sp.xs)),
                         );
                         let code = std::mem::take(&mut md.text_buf);
                         md.spans.clear();
@@ -234,7 +233,7 @@ impl MarkdownView<'_> {
                 Event::HardBreak => md.text_buf.push('\n'),
                 Event::Rule => {
                     md.flush(ctx, cur, false);
-                    Separator::horizontal().margin(px(3.0)).mount(ctx, cur);
+                    Separator::horizontal().margin(sp.xs).mount(ctx, cur);
                 }
                 _ => {}
             }

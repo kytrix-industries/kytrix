@@ -295,7 +295,7 @@ pub fn render_detail_page(
     let data_rows = row_count(state.tab, snapshot);
     let is_empty = data_rows == 0;
     let grid_rows = if is_empty { 1 } else { data_rows };
-    let row_height = ctx.theme.density.row_height;
+    let row_height = ctx.theme.chrome.row_height;
     let viewport_h = (state.body_height - 108.0).max(160.0);
 
     let mut model = DataGridModel::uniform(grid_rows, row_height, px(viewport_h));

@@ -16,23 +16,19 @@ use tokio_util::sync::CancellationToken;
 use ui::{
     app::Window,
     controls::{
-        button::{Button, ButtonTone, IconButton},
+        button::{Button, ButtonTone},
         feedback::{AlertBanner, AlertTone, Badge, BadgeTone, RatioBar, Spinner},
-        input::TextInput,
+        input::{SearchInput, SearchInputHandle},
         navigation::ScrollArea,
+        overlay::{ModalHandle, ModalPreset, ModalShell},
     },
     event::{KeyCode, PointerButton},
-    interaction::{EventPhase, Propagation, RoutedEvent},
-    kit::{
-        context::UiContext,
-        icon::IconName,
-        interactive::{OverlayDirection, OverlayTransition},
-        surface::{EmptyState, GlassOverlay, Separator},
-    },
-    math::{LogicalEdges, px},
+    interaction::{EventPhase, PopupId, Propagation, RoutedEvent},
+    kit::{context::UiContext, icon::IconName, surface::EmptyState},
+    math::{LogicalEdges, LogicalSize, px},
     style::{Cursor, LayoutStyle, VisualStyle},
     text::shaper::{TextAlign, TextOverflow, TextWrap},
-    theme::{ControlSize, SurfaceRole, TextRole, Theme},
+    theme::{ControlSize, SurfaceRole, TextRole, Theme, ThemeConfig},
     tree::{FocusPolicy, NodeId, ScrollAxes},
 };
 use widget::{
@@ -47,8 +43,6 @@ use crate::app::{
 
 const MODAL_WIDTH: f32 = 960.0;
 const MODAL_HEIGHT: f32 = 680.0;
-const SCRIM_Z_INDEX: i32 = 229;
-const MODAL_Z_INDEX: i32 = 230;
 const GRID_COLUMNS: usize = 4;
 const PAGE_SIZE: usize = 12;
 const MAX_CARD_OPTIONS: usize = 3;
@@ -172,9 +166,14 @@ pub struct PredictionSelector {
     on_pick: Option<InstrumentPickedCallback>,
     closed: bool,
     dirty: bool,
-    mounted_scrim: Option<NodeId>,
-    mounted_modal: Option<NodeId>,
-    search_text_node: Option<NodeId>,
+    mounted_modal: Option<ModalHandle>,
+    venues_host: Option<NodeId>,
+    search_input: Option<SearchInputHandle>,
+    second_row: Option<NodeId>,
+    body_host: Option<NodeId>,
+    last_theme_config: Option<ThemeConfig>,
+    last_locale: Option<Locale>,
+    last_viewport: LogicalSize,
     has_mounted_once: bool,
     actions: PredictionActionQueue,
 }
@@ -234,9 +233,14 @@ impl PredictionSelector {
             on_pick: Some(on_pick),
             closed: false,
             dirty: true,
-            mounted_scrim: None,
             mounted_modal: None,
-            search_text_node: None,
+            venues_host: None,
+            search_input: None,
+            second_row: None,
+            body_host: None,
+            last_theme_config: None,
+            last_locale: None,
+            last_viewport: LogicalSize::ZERO,
             has_mounted_once: false,
             actions: Rc::new(RefCell::new(Vec::with_capacity(8))),
         };
@@ -305,11 +309,15 @@ impl PredictionSelector {
     }
 
     pub fn mounted_node(&self) -> Option<NodeId> {
-        self.mounted_scrim
+        self.mounted_modal.as_ref().map(ModalHandle::scrim)
     }
 
     pub fn mounted_modal(&self) -> Option<NodeId> {
-        self.mounted_modal
+        self.mounted_modal.as_ref().map(ModalHandle::panel)
+    }
+
+    pub fn mounted_overlay(&self) -> Option<PopupId> {
+        self.mounted_modal.as_ref().map(ModalHandle::id)
     }
 
     pub fn translate_button_state(&self, services: &ShellServices) -> TranslateButtonState {
@@ -727,30 +735,23 @@ impl PredictionSelector {
     }
 
     pub fn unmount(&mut self, window: &mut Window) {
-        if let Some(scrim) = self.mounted_scrim.take()
-            && window.is_alive(scrim)
-        {
-            window.remove_node(scrim);
+        if let Some(handle) = self.mounted_modal.take() {
+            let _ = window.close_overlay_immediately(handle.id());
         }
-        self.mounted_modal = None;
-        self.search_text_node = None;
+        self.venues_host = None;
+        self.search_input = None;
+        self.second_row = None;
+        self.body_host = None;
     }
 
-    pub fn unmount_animated(&mut self, window: &mut Window, theme: &Theme) {
-        if let Some(scrim) = self.mounted_scrim.take()
-            && window.is_alive(scrim)
-        {
-            OverlayTransition::animate_scrim_exit_and_remove(
-                window,
-                scrim,
-                self.mounted_modal.take(),
-                theme,
-                OverlayDirection::Center,
-            );
-        } else {
-            self.mounted_modal = None;
+    pub fn unmount_animated(&mut self, window: &mut Window, _theme: &Theme) {
+        if let Some(handle) = self.mounted_modal.take() {
+            let _ = handle.dismiss(window);
         }
-        self.search_text_node = None;
+        self.venues_host = None;
+        self.search_input = None;
+        self.second_row = None;
+        self.body_host = None;
     }
 
     pub fn rebuild(
@@ -760,22 +761,75 @@ impl PredictionSelector {
         services: &ShellServices,
         tr: &Translate,
     ) {
-        let should_focus_search = if !self.has_mounted_once {
-            true
-        } else {
-            self.search_text_node
-                .is_some_and(|node| window.focused_node() == Some(node))
-        };
-
-        self.unmount(window);
         if self.closed {
+            self.unmount(window);
             self.dirty = false;
             return;
         }
 
         let viewport = window.viewport();
+        let data_tz = services.config.current().data_time_zone;
+        let translate_state = self.translate_button_state(services);
+
+        let can_patch_in_place = self
+            .mounted_modal
+            .as_ref()
+            .is_some_and(|handle| window.is_alive(handle.panel()))
+            && self.venues_host.is_some_and(|node| window.is_alive(node))
+            && self.second_row.is_some_and(|node| window.is_alive(node))
+            && self.body_host.is_some_and(|node| window.is_alive(node))
+            && self
+                .mounted_modal
+                .as_ref()
+                .and_then(ModalHandle::footer)
+                .is_some_and(|node| window.is_alive(node))
+            && self.last_theme_config == Some(theme.config)
+            && self.last_locale == Some(tr.locale())
+            && self.last_viewport == viewport;
+
+        if can_patch_in_place {
+            if let Some(search) = &mut self.search_input {
+                if search.value(window) != self.search_query.as_str() {
+                    search.set_value(window, self.search_query.as_str(), false);
+                }
+                search.set_disabled(window, self.venues.is_empty(), theme);
+            }
+            if let Some(venues_host) = self.venues_host {
+                for child in window.children(venues_host) {
+                    window.remove_node(child);
+                }
+                let mut ctx = UiContext::new(window, Arc::clone(theme));
+                self.mount_venues_bar(&mut ctx, venues_host, tr);
+            }
+            if let Some(second_row) = self.second_row {
+                for child in window.children(second_row) {
+                    window.remove_node(child);
+                }
+                let mut ctx = UiContext::new(window, Arc::clone(theme));
+                self.mount_second_row_contents(&mut ctx, second_row, translate_state, tr);
+            }
+            if let Some(body_host) = self.body_host {
+                for child in window.children(body_host) {
+                    window.remove_node(child);
+                }
+                let mut ctx = UiContext::new(window, Arc::clone(theme));
+                self.mount_body_contents(&mut ctx, body_host, data_tz, tr);
+            }
+            if let Some(footer) = self.mounted_modal.as_ref().and_then(ModalHandle::footer) {
+                for child in window.children(footer) {
+                    window.remove_node(child);
+                }
+                let mut ctx = UiContext::new(window, Arc::clone(theme));
+                self.mount_footer(&mut ctx, footer, tr);
+            }
+            self.dirty = false;
+            return;
+        }
+
+        self.unmount(window);
+
         let modal_w = if viewport.width.value() > 0.0 {
-            (viewport.width.value() - 24.0).clamp(480.0, MODAL_WIDTH)
+            (viewport.width.value() - 24.0).clamp(760.0, MODAL_WIDTH)
         } else {
             MODAL_WIDTH
         };
@@ -785,130 +839,111 @@ impl PredictionSelector {
             MODAL_HEIGHT
         };
 
-        let data_tz = services.config.current().data_time_zone;
-        let translate_state = self.translate_button_state(services);
-
         let mut ctx = UiContext::new(window, Arc::clone(theme));
-        let root = ctx.root();
-        let palette = ctx.theme.palette;
+        let dismiss_q = Rc::clone(&self.actions);
+        let modal_handle = ModalShell::new(tr.text("shell.selector.prediction_title"))
+            .preset(ModalPreset::SplitPicker)
+            .width(px(modal_w))
+            .max_height(px(modal_h))
+            .show_footer(true)
+            .animate_enter(!self.has_mounted_once)
+            .mount(
+                &mut ctx,
+                Some(Box::new(move |_, _| {
+                    dismiss_q.borrow_mut().push(PredictionAction::Cancel);
+                })),
+            );
+        let modal = modal_handle.panel();
+        let body = modal_handle.body();
+        let footer = modal_handle
+            .footer()
+            .expect("prediction selector modal has footer");
 
-        let scrim = ctx.mount_box(
-            root,
-            LayoutStyle::default()
-                .absolute()
-                .inset_all(px(0.0))
-                .align_center()
-                .justify_center(),
-            VisualStyle::default().with_background(palette.scrim),
-        );
-        ctx.set_z_index(scrim, SCRIM_Z_INDEX);
-
-        let scrim_q = Rc::clone(&self.actions);
-        ctx.window
-            .on_event(scrim, EventPhase::Target, move |ev, _| {
-                if let RoutedEvent::Click {
-                    button: PointerButton::Primary,
-                    ..
-                } = ev.event
-                {
-                    scrim_q.borrow_mut().push(PredictionAction::Cancel);
-                    return Propagation::Stop;
-                }
-                Propagation::Continue
-            });
-
-        let modal = GlassOverlay::new()
-            .layout(
-                LayoutStyle::default()
-                    .column()
-                    .size(px(modal_w), px(modal_h))
-                    .overflow_hidden(),
-            )
-            .z_index(MODAL_Z_INDEX)
-            .mount(&mut ctx, scrim);
-        ctx.set_popup_root(modal, true);
-        ctx.window
-            .set_a11y_label(modal, tr.text("shell.selector.prediction_title"));
-
-        let key_q = Rc::clone(&self.actions);
-        ctx.window
-            .on_event(modal, EventPhase::Bubble, move |ev, _| {
-                if let RoutedEvent::KeyDown { key, .. } = ev.event {
-                    match key {
-                        KeyCode::Escape => {
-                            key_q.borrow_mut().push(PredictionAction::Cancel);
-                            return Propagation::Stop;
-                        }
-                        KeyCode::Enter => {
-                            key_q.borrow_mut().push(PredictionAction::Confirm);
-                            return Propagation::Stop;
-                        }
-                        _ => {}
-                    }
-                }
-                Propagation::Continue
-            });
-
-        let header = ctx.mount_box(
+        let sp = ctx.theme.spacing;
+        let _ = ctx.window.set_layout_style(
             modal,
             LayoutStyle::default()
-                .row()
-                .width_percent(1.0)
-                .height(px(42.0))
-                .flex_shrink(0.0)
-                .padding(LogicalEdges::xy(px(16.0), px(0.0)))
-                .align_center()
-                .justify_between(),
-            VisualStyle::default(),
+                .column()
+                .size(px(modal_w), px(modal_h))
+                .overflow_hidden(),
         );
-        ctx.mount_text(
-            header,
-            tr.text("shell.selector.prediction_title"),
-            TextRole::Heading,
-            palette.text_primary,
-            LayoutStyle::default(),
-        );
-        let close_q = Rc::clone(&self.actions);
-        IconButton::new(IconName::Close, tr.text("common.close"))
-            .size(ControlSize::Xs)
-            .mount_with(&mut ctx, header, move || {
-                close_q.borrow_mut().push(PredictionAction::Cancel);
-            });
-        Separator::horizontal().mount(&mut ctx, modal);
-
-        let content = ctx.mount_box(
-            modal,
+        let _ = ctx.window.set_layout_style(
+            body,
             LayoutStyle::default()
                 .column()
                 .width_percent(1.0)
                 .flex_grow(1.0)
                 .min_size(px(0.0), px(0.0))
-                .padding(LogicalEdges::xy(px(14.0), px(10.0)))
-                .gap(px(0.0), px(8.0))
+                .padding(LogicalEdges::xy(sp.lg, sp.md))
+                .gap(px(0.0), sp.sm)
+                .overflow_hidden(),
+        );
+        let _ = ctx.window.set_layout_style(
+            footer,
+            LayoutStyle::default()
+                .row()
+                .width_percent(1.0)
+                .height(ctx.theme.chrome.modal_footer)
+                .flex_shrink(0.0)
+                .padding(LogicalEdges::xy(sp.lg, px(0.0)))
+                .align_center()
+                .justify_between(),
+        );
+
+        let key_q = Rc::clone(&self.actions);
+        ctx.window
+            .on_event(modal, EventPhase::Bubble, move |ev, _| {
+                if let RoutedEvent::KeyDown {
+                    key: KeyCode::Enter,
+                    ..
+                } = ev.event
+                {
+                    key_q.borrow_mut().push(PredictionAction::Confirm);
+                    return Propagation::Stop;
+                }
+                Propagation::Continue
+            });
+
+        let (venues_host, search_handle) = self.mount_top_row(&mut ctx, body, true, tr);
+        let second_row = ctx.mount_box(
+            body,
+            LayoutStyle::default()
+                .row()
+                .width_percent(1.0)
+                .flex_shrink(0.0)
+                .align_center()
+                .justify_between()
+                .gap(sp.sm, px(0.0)),
+            VisualStyle::default(),
+        );
+        self.mount_second_row_contents(&mut ctx, second_row, translate_state, tr);
+
+        let body_host = ctx.mount_box(
+            body,
+            LayoutStyle::default()
+                .column()
+                .width_percent(1.0)
+                .flex_grow(1.0)
+                .min_size(px(0.0), px(0.0))
                 .overflow_hidden(),
             VisualStyle::default(),
         );
+        self.mount_body_contents(&mut ctx, body_host, data_tz, tr);
+        self.mount_footer(&mut ctx, footer, tr);
 
-        let search_node = self.mount_top_row(&mut ctx, content, should_focus_search, tr);
-        self.mount_second_row(&mut ctx, content, translate_state, tr);
-        self.mount_body(&mut ctx, content, data_tz, tr);
-
-        Separator::horizontal().mount(&mut ctx, modal);
-        self.mount_footer(&mut ctx, modal, tr);
-
-        self.mounted_scrim = Some(scrim);
-        self.mounted_modal = Some(modal);
-        self.search_text_node = Some(search_node);
-        if !self.has_mounted_once {
-            OverlayTransition::animate_scrim_enter(&mut ctx, scrim);
-            OverlayTransition::animate_enter(&mut ctx, modal, OverlayDirection::Center);
-        }
+        let search_node = search_handle.text_node();
+        self.mounted_modal = Some(modal_handle);
+        self.venues_host = Some(venues_host);
+        self.search_input = Some(search_handle);
+        self.second_row = Some(second_row);
+        self.body_host = Some(body_host);
+        self.last_theme_config = Some(theme.config);
+        self.last_locale = Some(tr.locale());
+        self.last_viewport = viewport;
         self.has_mounted_once = true;
         self.dirty = false;
 
-        if should_focus_search {
-            let _ = ctx.window.focus_node(search_node, false);
-        }
+        let _ = ctx.window.focus_node(search_node, false);
     }
 
     fn mount_top_row(
@@ -917,7 +952,8 @@ impl PredictionSelector {
         parent: NodeId,
         search_focused: bool,
         tr: &Translate,
-    ) -> NodeId {
+    ) -> (NodeId, SearchInputHandle) {
+        let sp = ctx.theme.spacing;
         let top_row = ctx.mount_box(
             parent,
             LayoutStyle::default()
@@ -925,33 +961,16 @@ impl PredictionSelector {
                 .width_percent(1.0)
                 .flex_shrink(0.0)
                 .align_center()
-                .gap(px(10.0), px(0.0)),
+                .gap(sp.md, px(0.0)),
             VisualStyle::default(),
         );
 
-        if !self.venues.is_empty() {
-            let venue_bar = ctx.mount_surface(
-                top_row,
-                SurfaceRole::Content,
-                LayoutStyle::default()
-                    .row()
-                    .flex_shrink(0.0)
-                    .padding(LogicalEdges::all(px(2.0)))
-                    .align_center()
-                    .gap(px(2.0), px(0.0)),
-            );
-            for &venue in &self.venues {
-                let is_active = self.active_venue == Some(venue);
-                let q = Rc::clone(&self.actions);
-                Button::new(venue_display_name(venue, tr))
-                    .tone(ButtonTone::Ghost)
-                    .size(ControlSize::Xs)
-                    .active(is_active)
-                    .mount_with(ctx, venue_bar, move || {
-                        q.borrow_mut().push(PredictionAction::SelectVenue(venue));
-                    });
-            }
-        }
+        let venues_host = ctx.mount_box(
+            top_row,
+            LayoutStyle::default().row().flex_shrink(0.0).align_center(),
+            VisualStyle::default(),
+        );
+        self.mount_venues_bar(ctx, venues_host, tr);
 
         let search_wrap = ctx.mount_box(
             top_row,
@@ -964,9 +983,8 @@ impl PredictionSelector {
         let placeholder = tr.text("prediction_selector.search_placeholder");
         let change_q = Rc::clone(&self.actions);
         let submit_q = Rc::clone(&self.actions);
-        let (_, text_node) = TextInput::new(self.search_query.clone())
+        let search_handle = SearchInput::new(self.search_query.clone())
             .placeholder(placeholder.clone())
-            .leading_icon(IconName::Search)
             .size(ControlSize::Sm)
             .disabled(self.venues.is_empty())
             .focused(search_focused)
@@ -985,33 +1003,50 @@ impl PredictionSelector {
                         .push(PredictionAction::SearchSubmitted);
                 },
             );
-        text_node
+        (venues_host, search_handle)
     }
 
-    fn mount_second_row(
+    fn mount_venues_bar(&self, ctx: &mut UiContext<'_>, venues_host: NodeId, tr: &Translate) {
+        if self.venues.is_empty() {
+            return;
+        }
+        let sp = ctx.theme.spacing;
+        let venue_bar = ctx.mount_surface(
+            venues_host,
+            SurfaceRole::SectionCard,
+            LayoutStyle::default()
+                .row()
+                .flex_shrink(0.0)
+                .padding(LogicalEdges::all(sp.xxs))
+                .align_center()
+                .gap(sp.xxs, px(0.0)),
+        );
+        for &venue in &self.venues {
+            let is_active = self.active_venue == Some(venue);
+            let q = Rc::clone(&self.actions);
+            Button::new(venue_display_name(venue, tr))
+                .tone(ButtonTone::Ghost)
+                .size(ControlSize::Xs)
+                .active(is_active)
+                .mount_with(ctx, venue_bar, move || {
+                    q.borrow_mut().push(PredictionAction::SelectVenue(venue));
+                });
+        }
+    }
+
+    fn mount_second_row_contents(
         &self,
         ctx: &mut UiContext<'_>,
-        parent: NodeId,
+        row: NodeId,
         translate_state: TranslateButtonState,
         tr: &Translate,
     ) {
         let palette = ctx.theme.palette;
+        let sp = ctx.theme.spacing;
         let show_translate = tr.locale() != Locale::En;
         if self.categories.is_empty() && !show_translate {
             return;
         }
-
-        let row = ctx.mount_box(
-            parent,
-            LayoutStyle::default()
-                .row()
-                .width_percent(1.0)
-                .flex_shrink(0.0)
-                .align_center()
-                .justify_between()
-                .gap(px(8.0), px(0.0)),
-            VisualStyle::default(),
-        );
 
         let cats_row = ctx.mount_box(
             row,
@@ -1020,7 +1055,7 @@ impl PredictionSelector {
                 .flex_grow(1.0)
                 .min_width(px(0.0))
                 .align_center()
-                .gap(px(4.0), px(0.0))
+                .gap(sp.xs, px(0.0))
                 .overflow_hidden(),
             VisualStyle::default(),
         );
@@ -1059,7 +1094,7 @@ impl PredictionSelector {
                     .row()
                     .flex_shrink(0.0)
                     .align_center()
-                    .gap(px(6.0), px(0.0)),
+                    .gap(sp.sm, px(0.0)),
                 VisualStyle::default(),
             );
 
@@ -1091,7 +1126,7 @@ impl PredictionSelector {
                 ctx.mount_text(
                     right,
                     truncate_chars(&hint, 36),
-                    TextRole::Micro,
+                    TextRole::Meta,
                     hint_color,
                     LayoutStyle::default().flex_shrink(0.0),
                 );
@@ -1119,25 +1154,15 @@ impl PredictionSelector {
         }
     }
 
-    fn mount_body(
+    fn mount_body_contents(
         &self,
         ctx: &mut UiContext<'_>,
-        parent: NodeId,
+        body: NodeId,
         data_tz: DataTimeZone,
         tr: &Translate,
     ) {
         let palette = ctx.theme.palette;
-        let body = ctx.mount_box(
-            parent,
-            LayoutStyle::default()
-                .column()
-                .width_percent(1.0)
-                .flex_grow(1.0)
-                .min_size(px(0.0), px(0.0))
-                .overflow_hidden(),
-            VisualStyle::default(),
-        );
-
+        let sp = ctx.theme.spacing;
         if self.venues.is_empty() {
             EmptyState::new(tr.text("shell.selector.unloaded_market"))
                 .icon(Some(IconName::Info))
@@ -1154,7 +1179,7 @@ impl PredictionSelector {
                         .fill()
                         .align_center()
                         .justify_center()
-                        .gap(px(0.0), px(10.0)),
+                        .gap(px(0.0), sp.md),
                     VisualStyle::default(),
                 );
                 Spinner::new(px(20.0)).mount(ctx, loading);
@@ -1174,8 +1199,8 @@ impl PredictionSelector {
                         .fill()
                         .align_center()
                         .justify_center()
-                        .padding(LogicalEdges::all(px(24.0)))
-                        .gap(px(0.0), px(12.0)),
+                        .padding(LogicalEdges::all(sp.xl))
+                        .gap(px(0.0), sp.md),
                     VisualStyle::default(),
                 );
                 let banner_wrap = ctx.mount_box(
@@ -1216,8 +1241,8 @@ impl PredictionSelector {
                     LayoutStyle::default()
                         .column()
                         .width_percent(1.0)
-                        .padding(LogicalEdges::new(px(0.0), px(2.0), px(8.0), px(2.0)))
-                        .gap(px(0.0), px(8.0)),
+                        .padding(LogicalEdges::new(px(0.0), sp.xxs, sp.sm, sp.xxs))
+                        .gap(px(0.0), sp.sm),
                     VisualStyle::default(),
                 );
 
@@ -1228,7 +1253,7 @@ impl PredictionSelector {
                             .row()
                             .width_percent(1.0)
                             .flex_shrink(0.0)
-                            .gap(px(8.0), px(0.0)),
+                            .gap(sp.sm, px(0.0)),
                         VisualStyle::default(),
                     );
                     for card in row_cards {
@@ -1258,17 +1283,15 @@ impl PredictionSelector {
         tr: &Translate,
     ) {
         let palette = ctx.theme.palette;
+        let sp = ctx.theme.spacing;
         let is_selected = self.selected_event.as_ref() == Some(&card.event);
         let card_visual = if is_selected {
             VisualStyle::default()
                 .with_background(palette.accent_soft)
-                .with_radius(ctx.theme.radius.panel)
+                .with_radius(ctx.theme.radius.md)
                 .with_border(px(1.0), palette.accent_border)
         } else {
-            VisualStyle::default()
-                .with_background(palette.content)
-                .with_radius(ctx.theme.radius.panel)
-                .with_border(px(1.0), palette.divider)
+            ctx.theme.surface_visual(SurfaceRole::SectionCard)
         };
 
         let box_node = ctx.mount_box(
@@ -1279,9 +1302,9 @@ impl PredictionSelector {
                 .flex_basis(px(0.0))
                 .min_width(px(0.0))
                 .height(px(152.0))
-                .padding(LogicalEdges::all(px(10.0)))
+                .padding(LogicalEdges::all(sp.md))
                 .justify_between()
-                .gap(px(0.0), px(6.0))
+                .gap(px(0.0), sp.sm)
                 .overflow_hidden(),
             card_visual,
         );
@@ -1318,7 +1341,7 @@ impl PredictionSelector {
             LayoutStyle::default()
                 .column()
                 .width_percent(1.0)
-                .gap(px(0.0), px(5.0))
+                .gap(px(0.0), sp.xs)
                 .overflow_hidden(),
             VisualStyle::default(),
         );
@@ -1333,7 +1356,7 @@ impl PredictionSelector {
             card.title.clone()
         };
         let mut title_style = ctx.theme.text_style(
-            TextRole::Label,
+            TextRole::ControlLabel,
             if is_selected {
                 palette.accent
             } else {
@@ -1359,7 +1382,7 @@ impl PredictionSelector {
                 .width_percent(1.0)
                 .align_center()
                 .justify_between()
-                .gap(px(6.0), px(0.0))
+                .gap(sp.sm, px(0.0))
                 .overflow_hidden(),
             VisualStyle::default(),
         );
@@ -1375,7 +1398,7 @@ impl PredictionSelector {
             ctx.mount_text(
                 meta_row,
                 date_str,
-                TextRole::Micro,
+                TextRole::Meta,
                 palette.text_muted,
                 LayoutStyle::default().flex_shrink(0.0),
             );
@@ -1386,7 +1409,7 @@ impl PredictionSelector {
             LayoutStyle::default()
                 .column()
                 .width_percent(1.0)
-                .gap(px(0.0), px(4.0))
+                .gap(px(0.0), sp.xs)
                 .overflow_hidden(),
             VisualStyle::default(),
         );
@@ -1415,7 +1438,7 @@ impl PredictionSelector {
                     .row()
                     .width_percent(1.0)
                     .align_center()
-                    .gap(px(6.0), px(0.0))
+                    .gap(sp.sm, px(0.0))
                     .overflow_hidden(),
                 VisualStyle::default(),
             );
@@ -1442,7 +1465,9 @@ impl PredictionSelector {
             );
             RatioBar::new(ratio).height(px(4.0)).mount(ctx, bar_wrap);
 
-            let mut pct_style = ctx.theme.text_style(TextRole::Micro, palette.text_primary);
+            let mut pct_style = ctx
+                .theme
+                .text_style(TextRole::NumericCompact, palette.text_primary);
             pct_style.align = TextAlign::End;
             ctx.mount_text_styled(
                 opt_row,
@@ -1457,15 +1482,16 @@ impl PredictionSelector {
             ctx.mount_text(
                 options_col,
                 i18n::t!(tr, "prediction_selector.more_options", count = extra),
-                TextRole::Micro,
+                TextRole::Meta,
                 palette.text_muted,
                 LayoutStyle::default(),
             );
         }
     }
 
-    fn mount_footer(&self, ctx: &mut UiContext<'_>, parent: NodeId, tr: &Translate) {
+    fn mount_footer(&self, ctx: &mut UiContext<'_>, footer: NodeId, tr: &Translate) {
         let palette = ctx.theme.palette;
+        let sp = ctx.theme.spacing;
         let is_loading = self.is_loading();
         let has_prev = !self.cursor_stack.is_empty();
         let has_next = match &self.page_state {
@@ -1473,25 +1499,12 @@ impl PredictionSelector {
             _ => false,
         };
 
-        let footer = ctx.mount_box(
-            parent,
-            LayoutStyle::default()
-                .row()
-                .width_percent(1.0)
-                .height(px(44.0))
-                .flex_shrink(0.0)
-                .padding(LogicalEdges::xy(px(16.0), px(0.0)))
-                .align_center()
-                .justify_between(),
-            VisualStyle::default(),
-        );
-
         let pager = ctx.mount_box(
             footer,
             LayoutStyle::default()
                 .row()
                 .align_center()
-                .gap(px(8.0), px(0.0)),
+                .gap(sp.sm, px(0.0)),
             VisualStyle::default(),
         );
 
@@ -1529,7 +1542,7 @@ impl PredictionSelector {
             LayoutStyle::default()
                 .row()
                 .align_center()
-                .gap(px(8.0), px(0.0)),
+                .gap(sp.sm, px(0.0)),
             VisualStyle::default(),
         );
 

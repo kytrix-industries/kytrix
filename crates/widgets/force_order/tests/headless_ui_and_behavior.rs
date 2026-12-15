@@ -39,7 +39,7 @@ use ui::{
     kit::icon::IconName,
     math::{LogicalPoint, LogicalSize, px},
     text::shaper::TextAlign,
-    theme::{Density, MarketColorScheme},
+    theme::MarketColorScheme,
     tree::NodeId,
 };
 use widget::{
@@ -1173,7 +1173,7 @@ fn scroll_anchor_jump_pill_hover_card_context_menu_and_clipboard() {
     h.hover(cx, cy);
     h.pump_until_idle(30);
     assert!(widget_ref(&h).hover_card_visible());
-    let card_rect = h.rect_of(widget_ref(&h).hover_card_node());
+    let card_rect = h.rect_of(widget_ref(&h).hover_card_node().expect("hover card node"));
     let vp = h.window().viewport();
     assert!(card_rect.origin.x.value() >= 0.0);
     assert!(card_rect.origin.y.value() >= 0.0);
@@ -1429,7 +1429,6 @@ fn audio_alerts_respect_toggle_threshold_filters_and_side_tones() {
     h.key_tap(KeyCode::Escape, Modifiers::empty());
     h.pump_until_idle(40);
 
-    h.set_density(Density::Comfortable);
     h.set_market_scheme(MarketColorScheme::Asia);
     h.pump_until_idle(40);
     let refreshed_theme = {
@@ -1445,7 +1444,6 @@ fn audio_alerts_respect_toggle_threshold_filters_and_side_tones() {
     assert_eq!(refreshed_img.resource_id, IconName::VolumeOn.resource_id());
     assert_eq!(refreshed_img.tint, refreshed_theme.palette.text_secondary);
 
-    h.set_density(Density::Balanced);
     h.set_market_scheme(MarketColorScheme::International);
     h.pump_until_idle(40);
 
@@ -1699,123 +1697,118 @@ fn mode_segmented_in_body_toolbar_and_narrow_search_collapse_matrix() {
     });
     h.pump_until_idle(60);
 
-    for density in [Density::Compact, Density::Balanced, Density::Comfortable] {
-        h.set_density(density);
-        for locale in [Locale::En, Locale::ZhCn] {
-            h.set_language(locale);
-            h.resize(560.0, 480.0);
-            h.pump_until_idle(60);
+    for locale in [Locale::En, Locale::ZhCn] {
+        h.set_language(locale);
+        h.resize(560.0, 480.0);
+        h.pump_until_idle(60);
 
-            let theme = {
-                let (_, reactive) = h.headless.window_and_reactive_mut(h.win).unwrap();
-                h.host.current_theme(reactive)
-            };
-            let w = widget_ref(&h);
-            let header_slot = w.header_slot_node();
-            let filter_bar = w.filter_bar_node();
-            let seg_node = w.mode_segmented_node();
-            let search_wrap = w.search_wrap_node();
-            let search_text = w.search_text_node();
-            let venue_btn = w.venue_btn_node();
-            let notional_btn = w.notional_btn_node();
+        let theme = {
+            let (_, reactive) = h.headless.window_and_reactive_mut(h.win).unwrap();
+            h.host.current_theme(reactive)
+        };
+        let w = widget_ref(&h);
+        let header_slot = w.header_slot_node();
+        let filter_bar = w.filter_bar_node();
+        let seg_node = w.mode_segmented_node();
+        let search_wrap = w.search_wrap_node();
+        let search_text = w.search_text_node();
+        let venue_btn = w.venue_btn_node();
+        let notional_btn = w.notional_btn_node();
 
-            assert_eq!(h.window().children(header_slot), vec![w.audio_btn_node()]);
-            assert!(is_descendant(h.window(), seg_node, filter_bar));
-            assert!(!is_descendant(h.window(), seg_node, header_slot));
+        assert_eq!(h.window().children(header_slot), vec![w.audio_btn_node()]);
+        assert!(is_descendant(h.window(), seg_node, filter_bar));
+        assert!(!is_descendant(h.window(), seg_node, header_slot));
+        assert_eq!(
+            h.window().a11y_role(seg_node),
+            Some(accesskit::Role::RadioGroup)
+        );
+        for mode in ForceOrderDisplayMode::ALL {
+            let btn = w.mode_button_node(mode);
             assert_eq!(
-                h.window().a11y_role(seg_node),
-                Some(accesskit::Role::RadioGroup)
+                h.window().a11y_role(btn),
+                Some(accesskit::Role::RadioButton)
             );
-            for mode in ForceOrderDisplayMode::ALL {
-                let btn = w.mode_button_node(mode);
-                assert_eq!(
-                    h.window().a11y_role(btn),
-                    Some(accesskit::Role::RadioButton)
-                );
-                assert!(h.window().tooltip(btn).is_some());
-            }
-
-            assert!(w.is_search_visible());
-            let bar_r = h.rect_of(filter_bar);
-            let seg_r = h.rect_of(seg_node);
-            let search_r = h.rect_of(search_wrap);
-            let venue_r = h.rect_of(venue_btn);
-            let notional_r = h.rect_of(notional_btn);
-
-            assert!(seg_r.origin.x.value() + seg_r.size.width.value() < search_r.origin.x.value());
-            assert!(
-                search_r.origin.x.value() + search_r.size.width.value() < venue_r.origin.x.value()
-            );
-            assert!(
-                venue_r.origin.x.value() + venue_r.size.width.value() < notional_r.origin.x.value()
-            );
-            assert!(
-                notional_r.origin.x.value() + notional_r.size.width.value()
-                    <= bar_r.origin.x.value() + bar_r.size.width.value() + 0.5
-            );
-
-            let expected_h = filter_control_height(&theme);
-            for (name, r) in [
-                ("seg", seg_r),
-                ("search", search_r),
-                ("venue", venue_r),
-                ("notional", notional_r),
-            ] {
-                assert!(
-                    (r.size.height.value() - expected_h).abs() <= 1.0,
-                    "{name} height mismatch at density={density:?} locale={locale:?}: r={r:?} expected={expected_h}"
-                );
-                assert!(
-                    r.origin.y.value() >= bar_r.origin.y.value() - 0.5
-                        && r.origin.y.value() + r.size.height.value()
-                            <= bar_r.origin.y.value() + bar_r.size.height.value() + 0.5,
-                    "{name} clipped vertically at density={density:?}: r={r:?} bar={bar_r:?}"
-                );
-            }
-
-            let expected_ph = match locale {
-                Locale::En => "Filter coin (BTC, ETH)",
-                Locale::ZhCn => "筛选币种 (BTC, ETH)",
-            };
-            assert_eq!(
-                h.window()
-                    .editor(search_text)
-                    .expect("search editor")
-                    .placeholder
-                    .as_str(),
-                expected_ph
-            );
-            assert_no_visible_text_overlap(h.window());
-
-            h.click_node(search_text);
-            h.pump_frames(4, 16.6);
-            assert_eq!(h.window().focused_node(), Some(search_text));
-
-            h.resize(320.0, 480.0);
-            h.pump_until_idle(40);
-            let w_narrow = widget_ref(&h);
-            assert!(
-                !w_narrow.is_search_visible(),
-                "search must collapse at 320px density={density:?} locale={locale:?}"
-            );
-            assert_ne!(h.window().focused_node(), Some(w_narrow.search_text_node()));
-            let bar_n = h.rect_of(w_narrow.filter_bar_node());
-            let seg_n = h.rect_of(w_narrow.mode_segmented_node());
-            let venue_n = h.rect_of(w_narrow.venue_btn_node());
-            let notional_n = h.rect_of(w_narrow.notional_btn_node());
-            assert!(seg_n.origin.x.value() + seg_n.size.width.value() < venue_n.origin.x.value());
-            assert!(
-                venue_n.origin.x.value() + venue_n.size.width.value() < notional_n.origin.x.value()
-            );
-            assert!(
-                notional_n.origin.x.value() + notional_n.size.width.value()
-                    <= bar_n.origin.x.value() + bar_n.size.width.value() + 0.5
-            );
-            assert_no_visible_text_overlap(h.window());
+            assert!(h.window().tooltip(btn).is_some());
         }
+
+        assert!(w.is_search_visible());
+        let bar_r = h.rect_of(filter_bar);
+        let seg_r = h.rect_of(seg_node);
+        let search_r = h.rect_of(search_wrap);
+        let venue_r = h.rect_of(venue_btn);
+        let notional_r = h.rect_of(notional_btn);
+
+        assert!(seg_r.origin.x.value() + seg_r.size.width.value() < search_r.origin.x.value());
+        assert!(search_r.origin.x.value() + search_r.size.width.value() < venue_r.origin.x.value());
+        assert!(
+            venue_r.origin.x.value() + venue_r.size.width.value() < notional_r.origin.x.value()
+        );
+        assert!(
+            notional_r.origin.x.value() + notional_r.size.width.value()
+                <= bar_r.origin.x.value() + bar_r.size.width.value() + 0.5
+        );
+
+        let base_h = filter_control_height(&theme);
+        let seg_h = base_h + theme.spacing.xxs.value() * 2.0;
+        for (name, r, expected_h) in [
+            ("seg", seg_r, seg_h),
+            ("search", search_r, base_h),
+            ("venue", venue_r, base_h),
+            ("notional", notional_r, base_h),
+        ] {
+            assert!(
+                (r.size.height.value() - expected_h).abs() <= 1.0,
+                "{name} height mismatch at locale={locale:?}: r={r:?} expected={expected_h}"
+            );
+            assert!(
+                r.origin.y.value() >= bar_r.origin.y.value() - 0.5
+                    && r.origin.y.value() + r.size.height.value()
+                        <= bar_r.origin.y.value() + bar_r.size.height.value() + 0.5,
+                "{name} clipped vertically: r={r:?} bar={bar_r:?}"
+            );
+        }
+
+        let expected_ph = match locale {
+            Locale::En => "Filter coin (BTC, ETH)",
+            Locale::ZhCn => "筛选币种 (BTC, ETH)",
+        };
+        assert_eq!(
+            h.window()
+                .editor(search_text)
+                .expect("search editor")
+                .placeholder
+                .as_str(),
+            expected_ph
+        );
+        assert_no_visible_text_overlap(h.window());
+
+        h.click_node(search_text);
+        h.pump_frames(4, 16.6);
+        assert_eq!(h.window().focused_node(), Some(search_text));
+
+        h.resize(320.0, 480.0);
+        h.pump_until_idle(40);
+        let w_narrow = widget_ref(&h);
+        assert!(
+            !w_narrow.is_search_visible(),
+            "search must collapse at 320px locale={locale:?}"
+        );
+        assert_ne!(h.window().focused_node(), Some(w_narrow.search_text_node()));
+        let bar_n = h.rect_of(w_narrow.filter_bar_node());
+        let seg_n = h.rect_of(w_narrow.mode_segmented_node());
+        let venue_n = h.rect_of(w_narrow.venue_btn_node());
+        let notional_n = h.rect_of(w_narrow.notional_btn_node());
+        assert!(seg_n.origin.x.value() + seg_n.size.width.value() < venue_n.origin.x.value());
+        assert!(
+            venue_n.origin.x.value() + venue_n.size.width.value() < notional_n.origin.x.value()
+        );
+        assert!(
+            notional_n.origin.x.value() + notional_n.size.width.value()
+                <= bar_n.origin.x.value() + bar_n.size.width.value() + 0.5
+        );
+        assert_no_visible_text_overlap(h.window());
     }
 
-    h.set_density(Density::Balanced);
     h.set_language(Locale::En);
     h.resize(560.0, 480.0);
     h.pump_until_idle(40);
@@ -1976,7 +1969,22 @@ fn bottom_left_stats_window_standard_ghost_select_contract() {
 
     h.key_tap(KeyCode::ArrowDown, Modifiers::empty());
     h.pump_until_idle(20);
+    assert_eq!(
+        widget_ref(&h).config().stats_window,
+        StatsTimeWindow::Minute15
+    );
+    h.key_tap(KeyCode::Enter, Modifiers::empty());
+    h.pump_until_idle(40);
     assert_eq!(widget_ref(&h).config().stats_window, StatsTimeWindow::Hour1);
+    assert!(!h.window().has_open_popups());
+    assert_eq!(
+        h.window().image_content(children[1]).unwrap().resource_id,
+        IconName::ChevronUp.resource_id()
+    );
+
+    h.click_node(window_btn);
+    h.pump_until_idle(40);
+    assert!(h.window().has_open_popups());
     h.key_tap(KeyCode::Escape, Modifiers::empty());
     h.pump_until_idle(40);
     assert!(!h.window().has_open_popups());

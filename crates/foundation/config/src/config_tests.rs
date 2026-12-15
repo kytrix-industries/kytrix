@@ -25,8 +25,8 @@ use crate::{
     DownloadSite, InMemorySecretStore, KeyringBackend, KeyringSecretStore, LongbridgeRegion,
     MAX_SECRET_BYTES, MarketColorScheme, NamedProxyConfig, NetworkSettings, NetworkSnapshot,
     OkxRegion, OsKeyringBackend, ProxyProtocol, ProxyRoute, RecoveryInfo, SecretError, SecretKey,
-    SecretStore, TranslationSettings, UiDensity, VenueSettings, VenuesSnapshot, cache_dir,
-    config_dir, config_file, default_models_dir, load_or_recover, paths, save_atomic,
+    SecretStore, TranslationSettings, VenueSettings, VenuesSnapshot, cache_dir, config_dir,
+    config_file, default_models_dir, load_or_recover, paths, save_atomic,
     secret::{map_delete_result, map_get_result, map_keyring_error},
     storage::{allocate_backup_path, parent_dir, recover_corrupt_bytes},
     workspaces_file,
@@ -572,15 +572,11 @@ fn schema_enums_time_zone_and_full_config_serde() {
     c.market_color_scheme = MarketColorScheme::Asia;
     assert_ne!(cfg_default, c);
     let mut c = clone_value(&cfg_default);
-    c.density = UiDensity::Compact;
-    assert_ne!(cfg_default, c);
-    let mut c = clone_value(&cfg_default);
     c.reduce_motion = true;
     assert_ne!(cfg_default, c);
 
     let mut full = AppConfig {
         market_color_scheme: MarketColorScheme::Asia,
-        density: UiDensity::Compact,
         reduce_motion: true,
         locale: Locale::ZhCn,
         data_time_zone: tz_pos,
@@ -1014,7 +1010,7 @@ fn storage_save_atomic_and_load_or_recover() {
     assert!(!missing_path.exists());
 
     let custom = AppConfig {
-        density: UiDensity::Compact,
+        reduce_motion: true,
         ..AppConfig::default()
     };
     save_atomic(&missing_path, &custom).unwrap();
@@ -1134,16 +1130,16 @@ fn debounced_json_store_coalesce_flush_shutdown_and_errors() {
         assert!(!path.exists());
 
         let mut modified = initial.clone();
-        modified.density = UiDensity::Compact;
+        modified.reduce_motion = true;
         store.schedule(modified.clone()).unwrap();
         store.schedule(initial.clone()).unwrap();
         tokio::time::sleep(Duration::from_millis(60)).await;
         assert!(!path.exists());
 
         let mut step1 = initial.clone();
-        step1.density = UiDensity::Compact;
+        step1.reduce_motion = true;
         let mut step2 = initial.clone();
-        step2.density = UiDensity::Comfortable;
+        step2.market_color_scheme = MarketColorScheme::Asia;
         step2.locale = Locale::ZhCn;
         store.schedule(step1).unwrap();
         store.schedule(step2.clone()).unwrap();
@@ -1179,7 +1175,7 @@ fn debounced_json_store_coalesce_flush_shutdown_and_errors() {
             &handle,
         );
         let mut bad_next = initial.clone();
-        bad_next.density = UiDensity::Compact;
+        bad_next.reduce_motion = true;
         failing_store.schedule(bad_next.clone()).unwrap();
         tokio::time::sleep(Duration::from_millis(50)).await;
         failing_store.schedule(bad_next).unwrap();
@@ -1252,14 +1248,14 @@ fn config_hub_lifecycle_atomicity_and_subscriptions() {
 
     let updated = hub
         .update(|cfg| {
-            cfg.density = UiDensity::Compact;
+            cfg.reduce_motion = true;
             cfg.locale = Locale::ZhCn;
             Ok(())
         })
         .unwrap();
-    assert_eq!(updated.density, UiDensity::Compact);
+    assert!(updated.reduce_motion);
     assert!(cfg_rx.has_changed().unwrap());
-    assert_eq!(cfg_rx.borrow_and_update().density, UiDensity::Compact);
+    assert!(cfg_rx.borrow_and_update().reduce_motion);
     assert!(!net_rx.has_changed().unwrap());
     assert!(!venues_rx.has_changed().unwrap());
 
@@ -1304,7 +1300,7 @@ fn config_hub_lifecycle_atomicity_and_subscriptions() {
     let before_err = hub.current();
     assert!(matches!(
         hub.update(|cfg| {
-            cfg.density = UiDensity::Comfortable;
+            cfg.market_color_scheme = MarketColorScheme::Asia;
             Err(ConfigError::InvalidTimeZone { offset: 99 })
         }),
         Err(ConfigError::InvalidTimeZone { offset: 99 })
@@ -1331,7 +1327,7 @@ fn config_hub_lifecycle_atomicity_and_subscriptions() {
     fs::create_dir(&path).unwrap();
     assert!(matches!(
         hub.update(|cfg| {
-            cfg.density = UiDensity::Comfortable;
+            cfg.market_color_scheme = MarketColorScheme::Asia;
             Ok(())
         }),
         Err(ConfigError::Io { .. })
@@ -1376,23 +1372,8 @@ fn visual_theme_config_enums_roundtrip() {
     );
     assert!(serde_json::from_str::<MarketColorScheme>("\"bad\"").is_err());
 
-    let densities = [
-        UiDensity::Compact,
-        UiDensity::Balanced,
-        UiDensity::Comfortable,
-    ];
-    for d in densities {
-        assert_eq!(clone_value(&d), d);
-        assert!(!format!("{d:?}").is_empty());
-        let json = serde_json::to_string(&d).unwrap();
-        assert_eq!(serde_json::from_str::<UiDensity>(&json).unwrap(), d);
-    }
-    assert_eq!(UiDensity::default(), UiDensity::Balanced);
-    assert!(serde_json::from_str::<UiDensity>("\"bad\"").is_err());
-
     let cfg = AppConfig {
         market_color_scheme: MarketColorScheme::Asia,
-        density: UiDensity::Compact,
         reduce_motion: true,
         ..AppConfig::default()
     };

@@ -29,7 +29,7 @@ use ui::{
     headless::HeadlessBackend,
     kit::icon::IconName,
     math::{LogicalSize, px},
-    theme::{Density, Theme},
+    theme::Theme,
 };
 use widget::{
     prelude::*,
@@ -983,12 +983,6 @@ fn warm_cache_frame_one_restore_theme_resize_and_standard_ui_gates() {
     let dark_img = harness.readback();
     assert_not_blank(&dark_img);
     assert_region_non_uniform(&dark_img, pane_rect);
-
-    harness.set_density(Density::Compact);
-    let compact_img = harness.readback();
-    assert_not_blank(&compact_img);
-    assert_no_visible_text_overlap(harness.window());
-    harness.set_density(Density::Balanced);
 
     harness.run_standard_ui_gates();
 

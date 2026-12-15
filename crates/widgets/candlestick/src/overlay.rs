@@ -3,7 +3,7 @@ use std::{cell::RefCell, rc::Rc};
 use smol_str::{SmolStr, format_smolstr};
 use ui::{
     animation::{Easing, PropertyKind, RepeatMode, TransitionCurve},
-    app::Window,
+    app::{LocalLayer, Window},
     chart::ChartContent,
     color::Color,
     controls::button::{
@@ -19,7 +19,7 @@ use ui::{
     math::{LogicalEdges, LogicalPoint, px},
     style::{Cursor, InheritValue, InheritedPatch, LayoutStyle, VisualStyle},
     text::shaper::{TextAlign, TextStyle, TextWrap},
-    theme::{ControlSize, TextRole, Theme},
+    theme::{ControlSize, TextRole, Theme, blend_over},
     tree::NodeId,
 };
 use widget::prelude::LanguageState;
@@ -179,7 +179,7 @@ impl PersistentChartOverlay {
     ) -> Self {
         let p = ctx.theme.palette;
         let crosshair_col = p.text_muted.with_opacity(0.45);
-        let mono_ts = mono_legend_style(&ctx.theme, p.text_primary);
+        let legend_ts = legend_text_style(&ctx.theme, p.text_primary);
         let reset_y_label = lang.text("widget.candlestick.axis_reset_y");
         let move_up_label = lang.text("widget.candlestick.pane_move_up");
         let move_down_label = lang.text("widget.candlestick.pane_move_down");
@@ -337,7 +337,7 @@ impl PersistentChartOverlay {
                     let n = ctx.mount_text_styled(
                         ohlcv_row,
                         "",
-                        mono_ts.clone(),
+                        legend_ts.clone(),
                         LayoutStyle::default().flex_shrink(0.0),
                     );
                     ctx.window.set_pointer_transparent(n, true);
@@ -361,7 +361,7 @@ impl PersistentChartOverlay {
                     let n = ctx.mount_text_styled(
                         overlay_row,
                         "",
-                        mono_ts.clone(),
+                        legend_ts.clone(),
                         LayoutStyle::default().flex_shrink(0.0).display_none(),
                     );
                     ctx.window.set_pointer_transparent(n, true);
@@ -394,7 +394,7 @@ impl PersistentChartOverlay {
                     let n = ctx.mount_text_styled(
                         sub_row,
                         "",
-                        mono_ts.clone(),
+                        legend_ts.clone(),
                         LayoutStyle::default().flex_shrink(0.0).display_none(),
                     );
                     ctx.window.set_pointer_transparent(n, true);
@@ -417,13 +417,13 @@ impl PersistentChartOverlay {
                     .gap(px(4.0), px(0.0)),
                 VisualStyle::default(),
             );
-            ctx.set_z_index(action_bar, 14);
+            ctx.set_local_layer(action_bar, LocalLayer::Hud);
             ctx.window.set_pointer_transparent(action_bar, true);
 
             let group_vis = VisualStyle::default()
-                .with_background(p.glass_overlay)
-                .with_border(px(1.0), p.content_border)
-                .with_radius(ctx.theme.radius.micro);
+                .with_background(blend_over(p.glass_floating, p.canvas))
+                .with_border(px(1.0), p.divider)
+                .with_radius(ctx.theme.radius.sm);
 
             let hover_actions = if is_main {
                 None
@@ -543,7 +543,7 @@ impl PersistentChartOverlay {
             );
             ctx.set_cursor(yaxis_box, Cursor::ResizeNs);
 
-            let mut tick_y_ts = mono_legend_style(&ctx.theme, p.text_primary);
+            let mut tick_y_ts = legend_text_style(&ctx.theme, p.text_primary);
             tick_y_ts.align = TextAlign::Start;
             let y_tick_nodes = std::array::from_fn(|_| {
                 let n = ctx.mount_text_styled(
@@ -573,12 +573,12 @@ impl PersistentChartOverlay {
                         .display_none(),
                     VisualStyle::default()
                         .with_background(p.market_up)
-                        .with_radius(ctx.theme.radius.micro),
+                        .with_radius(ctx.theme.radius.xs),
                 );
                 ctx.window.set_pointer_transparent(last_price_box, true);
-                ctx.set_z_index(last_price_box, 6);
+                ctx.set_local_layer(last_price_box, LocalLayer::Raised);
 
-                let mut pill_ts = mono_legend_style(&ctx.theme, p.on_accent);
+                let mut pill_ts = legend_text_style(&ctx.theme, p.on_accent);
                 pill_ts.font_weight = 600;
                 let last_price_text = ctx.mount_text_styled(
                     last_price_box,
@@ -588,8 +588,7 @@ impl PersistentChartOverlay {
                 );
                 ctx.window.set_pointer_transparent(last_price_text, true);
 
-                let mut cd_ts = mono_legend_style(&ctx.theme, p.on_accent.with_opacity(0.9));
-                cd_ts.font_size = px(10.5);
+                let cd_ts = compact_numeric_style(&ctx.theme, p.on_accent.with_opacity(0.9));
                 let countdown_text = ctx.mount_text_styled(
                     last_price_box,
                     "",
@@ -608,8 +607,7 @@ impl PersistentChartOverlay {
                     countdown_visible: false,
                 }
             } else {
-                let mut badge_ts = mono_legend_style(&ctx.theme, p.on_accent);
-                badge_ts.font_size = px(10.5);
+                let mut badge_ts = compact_numeric_style(&ctx.theme, p.on_accent);
                 badge_ts.font_weight = 600;
                 let sub_badges = std::array::from_fn(|_| {
                     let box_node = ctx.mount_box(
@@ -625,10 +623,10 @@ impl PersistentChartOverlay {
                             .display_none(),
                         VisualStyle::default()
                             .with_background(p.control)
-                            .with_radius(ctx.theme.radius.micro),
+                            .with_radius(ctx.theme.radius.xs),
                     );
                     ctx.window.set_pointer_transparent(box_node, true);
-                    ctx.set_z_index(box_node, 6);
+                    ctx.set_local_layer(box_node, LocalLayer::Raised);
 
                     let text_node = ctx.mount_text_styled(
                         box_node,
@@ -663,17 +661,17 @@ impl PersistentChartOverlay {
                     .align_center(),
                 VisualStyle::default()
                     .with_background(p.control)
-                    .with_radius(ctx.theme.radius.micro),
+                    .with_radius(ctx.theme.radius.xs),
             );
             ctx.window.set_pointer_transparent(hover_y_pill, true);
-            ctx.set_z_index(hover_y_pill, 10);
+            ctx.set_local_layer(hover_y_pill, LocalLayer::Overlay);
             ctx.window
                 .set_motion_scalar(hover_y_pill, PropertyKind::Opacity, 0.0);
 
             let hover_y_text = ctx.mount_text_styled(
                 hover_y_pill,
                 "",
-                mono_legend_style(&ctx.theme, p.text_primary),
+                legend_text_style(&ctx.theme, p.text_primary),
                 LayoutStyle::default().width_percent(1.0),
             );
             ctx.window.set_pointer_transparent(hover_y_text, true);
@@ -719,7 +717,7 @@ impl PersistentChartOverlay {
                 VisualStyle::default(),
             );
             ctx.set_cursor(handle, Cursor::RowResize);
-            ctx.set_z_index(handle, 12);
+            ctx.set_local_layer(handle, LocalLayer::Overlay);
 
             let line_y = (SPLITTER_HIT_HEIGHT - 1.0) * 0.5;
             let base_line = ctx.mount_box(
@@ -795,7 +793,7 @@ impl PersistentChartOverlay {
         let splitters: [SplitterDomSlot; MAX_SPLITTERS] =
             splitters_vec.try_into().ok().expect("fixed splitter slots");
 
-        let mut tick_x_ts = mono_legend_style(&ctx.theme, p.text_primary);
+        let mut tick_x_ts = legend_text_style(&ctx.theme, p.text_primary);
         tick_x_ts.align = TextAlign::Center;
         let x_tick_nodes = std::array::from_fn(|_| {
             let n = ctx.mount_text_styled(
@@ -824,14 +822,14 @@ impl PersistentChartOverlay {
                 .justify_center(),
             VisualStyle::default()
                 .with_background(p.control)
-                .with_radius(ctx.theme.radius.micro),
+                .with_radius(ctx.theme.radius.xs),
         );
         ctx.window.set_pointer_transparent(hover_x_pill, true);
-        ctx.set_z_index(hover_x_pill, 10);
+        ctx.set_local_layer(hover_x_pill, LocalLayer::Overlay);
         ctx.window
             .set_motion_scalar(hover_x_pill, PropertyKind::Opacity, 0.0);
 
-        let mut hx_ts = mono_legend_style(&ctx.theme, p.text_primary);
+        let mut hx_ts = legend_text_style(&ctx.theme, p.text_primary);
         hx_ts.align = TextAlign::Center;
         let hover_x_text = ctx.mount_text_styled(
             hover_x_pill,
@@ -999,11 +997,11 @@ impl PersistentChartOverlay {
         let accent_vis = VisualStyle::default().with_background(p.accent);
         let pill_vis = VisualStyle::default()
             .with_background(p.control)
-            .with_radius(ctx.theme.radius.micro);
+            .with_radius(ctx.theme.radius.xs);
         let group_vis = VisualStyle::default()
-            .with_background(p.glass_overlay)
-            .with_border(px(1.0), p.content_border)
-            .with_radius(ctx.theme.radius.micro);
+            .with_background(blend_over(p.glass_floating, p.canvas))
+            .with_border(px(1.0), p.divider)
+            .with_radius(ctx.theme.radius.sm);
         let neutral_tint = IconTintColors::neutral(&ctx.theme);
 
         let chart_label = lang.text("widget.candlestick.chart");
@@ -1469,7 +1467,7 @@ impl PersistentChartOverlay {
                             dom.box_node,
                             VisualStyle::default()
                                 .with_background(badge.bg)
-                                .with_radius(theme.radius.micro),
+                                .with_radius(theme.radius.xs),
                         );
                     }
                     if dom.fg != Some(badge.fg) {
@@ -2051,8 +2049,15 @@ fn set_sub_token(
     set_cached_text_color(window, node, cached_color, color);
 }
 
-fn mono_legend_style(theme: &Theme, color: Color) -> TextStyle {
+fn legend_text_style(theme: &Theme, color: Color) -> TextStyle {
     let mut ts = theme.text_style(TextRole::Numeric, color);
+    ts.tabular_nums = true;
+    ts.wrap = TextWrap::NoWrap;
+    ts
+}
+
+fn compact_numeric_style(theme: &Theme, color: Color) -> TextStyle {
+    let mut ts = theme.text_style(TextRole::NumericCompact, color);
     ts.tabular_nums = true;
     ts.wrap = TextWrap::NoWrap;
     ts
@@ -2087,7 +2092,7 @@ fn sync_main_last_price_badge(
                 *last_price_box,
                 VisualStyle::default()
                     .with_background(bg)
-                    .with_radius(theme.radius.micro),
+                    .with_radius(theme.radius.xs),
             );
         }
         window.set_text(*last_price_text, marker.label.clone());

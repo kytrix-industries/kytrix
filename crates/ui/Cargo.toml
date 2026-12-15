@@ -18,6 +18,10 @@ path = "examples/demo.rs"
 name = "gallery"
 path = "examples/gallery.rs"
 
+[[example]]
+name = "showroom"
+path = "examples/showroom.rs"
+
 [[bench]]
 name = "ui_benchmarks"
 harness = false

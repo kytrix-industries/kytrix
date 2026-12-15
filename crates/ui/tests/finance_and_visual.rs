@@ -51,7 +51,7 @@ fn virtual_data_grid_scales_to_50k_rows_and_tick_flash_uses_motion_only() {
                 .layout(LayoutStyle::default().column().width_percent(1.0))
                 .mount(&mut ctx, root);
 
-            let mut model = DataGridModel::uniform(50_000, ctx.theme.density.row_height, px(260.0));
+            let mut model = DataGridModel::uniform(50_000, ctx.theme.chrome.row_height, px(260.0));
             model.scroll_to(px(500_000.0));
             let grid = DataGrid::new(vec![
                 GridColumn::new("sym", "Instrument", 1.2),
@@ -68,7 +68,7 @@ fn virtual_data_grid_scales_to_50k_rows_and_tick_flash_uses_motion_only() {
                             ctx.mount_text(
                                 cell,
                                 format!("SYM-{r}"),
-                                TextRole::Label,
+                                TextRole::ControlLabel,
                                 ctx.theme.palette.text_primary,
                                 LayoutStyle::default(),
                             );

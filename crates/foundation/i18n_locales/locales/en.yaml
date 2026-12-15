@@ -1657,10 +1657,6 @@ shell:
     market_color_scheme: Market color scheme
     market_color_international: International (Green Up)
     market_color_asia: Asia (Red Up)
-    density: Density
-    density_compact: Compact
-    density_balanced: Balanced
-    density_comfortable: Comfortable
     reduce_motion: Reduce motion
     protocol: Protocol
     protocol_http: HTTP

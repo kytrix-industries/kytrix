@@ -1,11 +1,13 @@
-use config::{AppConfig, DataTimeZone, MarketColorScheme, UiDensity};
+use config::{AppConfig, DataTimeZone, MarketColorScheme};
 use i18n::Locale;
 use smol_str::{SmolStr, format_smolstr};
 use ui::{
     app::Window,
     controls::{
-        button::{Button, ButtonTone, SegmentedControl, SegmentedControlHandle, SegmentedOption},
+        button::{Button, ButtonTone},
         feedback::{Badge, BadgeTone},
+        forms::{SectionCard, SettingRow},
+        select::{Select, SelectHandle, SelectOption},
         toggle::{Switch, SwitchHandle},
     },
     kit::{context::UiContext, surface::Separator},
@@ -15,15 +17,11 @@ use ui::{
     tree::NodeId,
 };
 
-use super::{
-    ActionQueue, SettingsAction, SettingsContext, SettingsEvent, mount_section_card,
-    mount_setting_row, push_action,
-};
+use super::{ActionQueue, SettingsAction, SettingsContext, SettingsEvent, push_action};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum AppearanceAction {
     SetMarketColorScheme(MarketColorScheme),
-    SetDensity(UiDensity),
     ToggleReduceMotion,
     SetLocale(Locale),
     SetTimeZone(i8),
@@ -81,10 +79,6 @@ pub(super) fn apply_action(
             cfg.market_color_scheme = scheme;
             Ok(())
         }),
-        AppearanceAction::SetDensity(density) => ctx.services.config.update(|cfg| {
-            cfg.density = density;
-            Ok(())
-        }),
         AppearanceAction::ToggleReduceMotion => ctx.services.config.update(|cfg| {
             cfg.reduce_motion = !cfg.reduce_motion;
             Ok(())
@@ -115,10 +109,9 @@ pub(super) fn apply_action(
 }
 
 pub(super) struct AppearanceView {
-    market: SegmentedControlHandle,
-    density: SegmentedControlHandle,
+    market: SelectHandle,
     reduce_motion: SwitchHandle,
-    lang: SegmentedControlHandle,
+    lang: SelectHandle,
 }
 
 impl AppearanceView {
@@ -127,20 +120,14 @@ impl AppearanceView {
             MarketColorScheme::International => 0,
             MarketColorScheme::Asia => 1,
         };
-        let density_idx = match cfg.density {
-            UiDensity::Compact => 0,
-            UiDensity::Balanced => 1,
-            UiDensity::Comfortable => 2,
-        };
         let lang_idx = match cfg.locale {
             Locale::En => 0,
             Locale::ZhCn => 1,
         };
-        self.market.set_selected(window, scheme_idx, theme);
-        self.density.set_selected(window, density_idx, theme);
+        self.market.set_selected(window, Some(scheme_idx), theme);
         self.reduce_motion
             .set_checked(window, cfg.reduce_motion, theme);
-        self.lang.set_selected(window, lang_idx, theme);
+        self.lang.set_selected(window, Some(lang_idx), theme);
     }
 }
 
@@ -152,35 +139,29 @@ pub(super) fn mount_appearance(
     actions: &ActionQueue,
 ) -> AppearanceView {
     let tr = ctx.tr;
-    let theme_card = mount_section_card(
-        ui,
-        parent,
-        Some(tr.text("settings_ui.appearance.title")),
-        None,
-    );
+    let theme_card = SectionCard::new()
+        .title(tr.text("settings_ui.appearance.title"))
+        .mount(ui, parent);
 
-    let scheme_slot = mount_setting_row(
-        ui,
-        theme_card,
-        tr.text("shell.settings.market_color_scheme"),
-        None,
-    );
+    let (_, scheme_slot) =
+        SettingRow::new(tr.text("shell.settings.market_color_scheme")).mount(ui, theme_card);
     let scheme_selected = match cfg.market_color_scheme {
         MarketColorScheme::International => 0,
         MarketColorScheme::Asia => 1,
     };
     let scheme_actions = actions.clone();
-    let market = SegmentedControl::new(
+    let market = Select::new(
         vec![
-            SegmentedOption::new(
+            SelectOption::new(
                 "international",
                 tr.text("shell.settings.market_color_international"),
             ),
-            SegmentedOption::new("asia", tr.text("shell.settings.market_color_asia")),
+            SelectOption::new("asia", tr.text("shell.settings.market_color_asia")),
         ],
-        scheme_selected,
+        Some(scheme_selected),
     )
     .size(ControlSize::Sm)
+    .width(px(210.0))
     .mount_with(ui, scheme_slot, move |idx| {
         let next = if idx == 0 {
             MarketColorScheme::International
@@ -195,42 +176,8 @@ pub(super) fn mount_appearance(
 
     Separator::horizontal().mount(ui, theme_card);
 
-    let density_slot = mount_setting_row(ui, theme_card, tr.text("shell.settings.density"), None);
-    let density_selected = match cfg.density {
-        UiDensity::Compact => 0,
-        UiDensity::Balanced => 1,
-        UiDensity::Comfortable => 2,
-    };
-    let density_actions = actions.clone();
-    let density = SegmentedControl::new(
-        vec![
-            SegmentedOption::new("compact", tr.text("shell.settings.density_compact")),
-            SegmentedOption::new("balanced", tr.text("shell.settings.density_balanced")),
-            SegmentedOption::new("comfortable", tr.text("shell.settings.density_comfortable")),
-        ],
-        density_selected,
-    )
-    .size(ControlSize::Sm)
-    .mount_with(ui, density_slot, move |idx| {
-        let next = match idx {
-            0 => UiDensity::Compact,
-            1 => UiDensity::Balanced,
-            _ => UiDensity::Comfortable,
-        };
-        push_action(
-            &density_actions,
-            SettingsAction::Appearance(AppearanceAction::SetDensity(next)),
-        );
-    });
-
-    Separator::horizontal().mount(ui, theme_card);
-
-    let motion_slot = mount_setting_row(
-        ui,
-        theme_card,
-        tr.text("shell.settings.reduce_motion"),
-        None,
-    );
+    let (_, motion_slot) =
+        SettingRow::new(tr.text("shell.settings.reduce_motion")).mount(ui, theme_card);
     let motion_actions = actions.clone();
     let reduce_motion = Switch::new(cfg.reduce_motion).mount_with(ui, motion_slot, move || {
         push_action(
@@ -239,31 +186,26 @@ pub(super) fn mount_appearance(
         );
     });
 
-    let lang_card = mount_section_card(
-        ui,
-        parent,
-        Some(tr.text("settings_ui.appearance.language")),
-        Some(tr.text("settings_ui.appearance.language_description")),
-    );
-    let lang_slot = mount_setting_row(
-        ui,
-        lang_card,
-        tr.text("settings_ui.appearance.language"),
-        None,
-    );
+    let lang_card = SectionCard::new()
+        .title(tr.text("settings_ui.appearance.language"))
+        .description(tr.text("settings_ui.appearance.language_description"))
+        .mount(ui, parent);
+    let (_, lang_slot) =
+        SettingRow::new(tr.text("settings_ui.appearance.language")).mount(ui, lang_card);
     let lang_selected = match cfg.locale {
         Locale::En => 0,
         Locale::ZhCn => 1,
     };
     let lang_actions = actions.clone();
-    let lang = SegmentedControl::new(
+    let lang = Select::new(
         vec![
-            SegmentedOption::new("en", tr.text("settings_ui.appearance.language_en")),
-            SegmentedOption::new("zh-CN", tr.text("settings_ui.appearance.language_zh_cn")),
+            SelectOption::new("en", tr.text("settings_ui.appearance.language_en")),
+            SelectOption::new("zh-CN", tr.text("settings_ui.appearance.language_zh_cn")),
         ],
-        lang_selected,
+        Some(lang_selected),
     )
     .size(ControlSize::Sm)
+    .width(px(210.0))
     .mount_with(ui, lang_slot, move |idx| {
         let next = if idx == 0 { Locale::En } else { Locale::ZhCn };
         push_action(
@@ -274,7 +216,6 @@ pub(super) fn mount_appearance(
 
     AppearanceView {
         market,
-        density,
         reduce_motion,
         lang,
     }
@@ -288,14 +229,13 @@ pub(super) fn mount_time_zone(
     actions: &ActionQueue,
 ) {
     let tr = ctx.tr;
+    let sp = ui.theme.spacing;
     let current_hours = cfg.data_time_zone.hours();
 
-    let card = mount_section_card(
-        ui,
-        parent,
-        Some(tr.text("settings_ui.data_format.time_zone")),
-        Some(tr.text("settings_ui.data_format.description")),
-    );
+    let card = SectionCard::new()
+        .title(tr.text("settings_ui.data_format.time_zone"))
+        .description(tr.text("settings_ui.data_format.description"))
+        .mount(ui, parent);
 
     let step_row = ui.mount_box(
         card,
@@ -304,7 +244,7 @@ pub(super) fn mount_time_zone(
             .width_percent(1.0)
             .align_center()
             .justify_between()
-            .gap(px(12.0), px(0.0)),
+            .gap(sp.md, px(0.0)),
         VisualStyle::default(),
     );
 
@@ -313,7 +253,7 @@ pub(super) fn mount_time_zone(
         LayoutStyle::default()
             .row()
             .align_center()
-            .gap(px(8.0), px(0.0)),
+            .gap(sp.sm, px(0.0)),
         VisualStyle::default(),
     );
     Badge::new(format_utc_offset(current_hours))
@@ -326,7 +266,7 @@ pub(super) fn mount_time_zone(
             format_utc_offset(DataTimeZone::MIN_HOURS),
             format_utc_offset(DataTimeZone::MAX_HOURS)
         ),
-        TextRole::Micro,
+        TextRole::Meta,
         ui.theme.palette.text_muted,
         LayoutStyle::default(),
     );
@@ -336,7 +276,7 @@ pub(super) fn mount_time_zone(
         LayoutStyle::default()
             .row()
             .align_center()
-            .gap(px(6.0), px(0.0)),
+            .gap(sp.sm, px(0.0)),
         VisualStyle::default(),
     );
     let dec_actions = actions.clone();
@@ -374,7 +314,7 @@ pub(super) fn mount_time_zone(
             .row()
             .wrap()
             .width_percent(1.0)
-            .gap(px(6.0), px(6.0)),
+            .gap(sp.sm, sp.sm),
         VisualStyle::default(),
     );
     for preset in &TIME_ZONE_PRESETS {
@@ -409,8 +349,8 @@ pub(super) fn mount_time_zone(
             .row()
             .wrap()
             .width_percent(1.0)
-            .padding(LogicalEdges::xy(px(0.0), px(2.0)))
-            .gap(px(4.0), px(4.0)),
+            .padding(LogicalEdges::xy(px(0.0), sp.xxs))
+            .gap(sp.xs, sp.xs),
         VisualStyle::default(),
     );
     for hours in DataTimeZone::MIN_HOURS..=DataTimeZone::MAX_HOURS {

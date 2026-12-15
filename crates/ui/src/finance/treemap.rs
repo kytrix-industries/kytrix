@@ -172,7 +172,7 @@ impl TreemapView<'_> {
             let (bg, fg) = match item.tone {
                 TreemapTone::Up => (p.market_up.with_opacity(a), Color::hex(0x06140F)),
                 TreemapTone::Down => (p.market_down.with_opacity(a), Color::hex(0x1B070A)),
-                TreemapTone::Flat => (if hov { p.control } else { p.content }, p.text_primary),
+                TreemapTone::Flat => (if hov { p.control } else { p.section_card }, p.text_primary),
             };
             let r = lr.rect;
             let tile = ctx.mount_box(

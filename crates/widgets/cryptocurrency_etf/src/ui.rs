@@ -18,8 +18,8 @@ use ui::{
     math::{LogicalEdges, LogicalPoint, LogicalSize, px},
     runtime::types::Dispatcher,
     style::{LayoutStyle, VisualStyle},
-    text::shaper::{TextAlign, TextOverflow, TextStyle, TextWrap},
-    theme::{ControlSize, TextRole},
+    text::shaper::{TextAlign, TextOverflow, TextWrap},
+    theme::{ControlSize, IconSize, TextRole},
     tree::NodeId,
 };
 use widget::services::LanguageState;
@@ -391,7 +391,7 @@ pub fn render_toolbar(
             .layout(
                 LayoutStyle::default()
                     .row()
-                    .height(ctx.theme.density.control_height(ControlSize::Xs))
+                    .height(ControlSize::Xs.height())
                     .padding(LogicalEdges::xy(px(6.0), px(0.0)))
                     .align_center()
                     .gap(px(4.0), px(0.0))
@@ -405,12 +405,12 @@ pub fn render_toolbar(
             Some(label.clone()),
         );
         Icon::new(IconName::Clock)
-            .size(px(11.0))
+            .icon_size(IconSize::Xs)
             .color(ctx.theme.palette.text_muted)
             .mount(ctx, pill);
         let mut style = ctx
             .theme
-            .text_style(TextRole::Micro, ctx.theme.palette.text_secondary);
+            .text_style(TextRole::NumericCompact, ctx.theme.palette.text_secondary);
         style.wrap = TextWrap::NoWrap;
         let text_node = ctx.mount_text_styled(
             pill,
@@ -559,7 +559,7 @@ pub fn render_controls(
             wake_sf.wake();
         });
     ctx.set_a11y(
-        fund_trigger,
+        fund_trigger.root(),
         accesskit::Role::ComboBox,
         format_smolstr!(
             "{}: {fund_current_label}",
@@ -589,7 +589,7 @@ pub fn render_controls(
             wake_sw.wake();
         });
     ctx.set_a11y(
-        window_trigger,
+        window_trigger.root(),
         accesskit::Role::ComboBox,
         format_smolstr!(
             "{}: {window_current_label}",
@@ -711,12 +711,12 @@ fn mount_kpi_tile(
                 .flex_shrink(0.0),
             VisualStyle::default()
                 .with_background(swatch)
-                .with_radius(px(2.0)),
+                .with_radius(ctx.theme.radius.xs),
         );
     }
     let mut label_style = ctx
         .theme
-        .text_style(TextRole::Micro, ctx.theme.palette.text_muted);
+        .text_style(TextRole::Meta, ctx.theme.palette.text_muted);
     label_style.wrap = TextWrap::NoWrap;
     label_style.overflow = TextOverflow::Ellipsis;
     label_style.max_lines = Some(1);
@@ -727,16 +727,11 @@ fn mount_kpi_tile(
         LayoutStyle::default().min_width(px(0.0)).flex_shrink(1.0),
     );
 
-    let mut value_style = TextStyle::default()
-        .with_size(if is_narrow { px(13.0) } else { px(15.0) })
-        .with_weight(600)
-        .with_color(value_color)
-        .with_tabular_nums(true)
-        .with_wrap(TextWrap::NoWrap)
-        .with_overflow(TextOverflow::Ellipsis)
-        .with_max_lines(Some(1));
-    value_style.font_family = SmolStr::new_static("monospace");
-    value_style.line_height = 1.2;
+    let mut value_style = ctx.theme.text_style(TextRole::Numeric, value_color);
+    value_style.font_weight = 600;
+    value_style.wrap = TextWrap::NoWrap;
+    value_style.overflow = TextOverflow::Ellipsis;
+    value_style.max_lines = Some(1);
     ctx.mount_text_styled(
         tile,
         value,
@@ -888,7 +883,7 @@ pub fn render_chart_full(
         prev_right = left + X_TICK_LABEL_WIDTH_PX;
         let mut style = ctx
             .theme
-            .text_style(TextRole::Micro, ctx.theme.palette.text_muted);
+            .text_style(TextRole::NumericCompact, ctx.theme.palette.text_muted);
         style.tabular_nums = true;
         style.align = TextAlign::Center;
         style.wrap = TextWrap::NoWrap;
@@ -971,7 +966,7 @@ fn render_legend_strip(
             .flex_shrink(0.0),
         VisualStyle::default()
             .with_background(ctx.theme.market_color(true))
-            .with_radius(px(1.0)),
+            .with_radius(ctx.theme.radius.xs),
     );
     ctx.mount_box(
         left,
@@ -980,11 +975,11 @@ fn render_legend_strip(
             .flex_shrink(0.0),
         VisualStyle::default()
             .with_background(ctx.theme.market_color(false))
-            .with_radius(px(1.0)),
+            .with_radius(ctx.theme.radius.xs),
     );
     let mut axis_style = ctx
         .theme
-        .text_style(TextRole::Micro, ctx.theme.palette.text_muted);
+        .text_style(TextRole::Meta, ctx.theme.palette.text_muted);
     axis_style.wrap = TextWrap::NoWrap;
     axis_style.overflow = TextOverflow::Ellipsis;
     axis_style.max_lines = Some(1);
@@ -1014,7 +1009,7 @@ fn render_legend_strip(
                 .flex_shrink(0.0),
             VisualStyle::default()
                 .with_background(net_assets_series_color(&ctx.theme))
-                .with_radius(px(1.0)),
+                .with_radius(ctx.theme.radius.xs),
         );
         ctx.mount_text_styled(
             right,
@@ -1044,7 +1039,7 @@ fn mount_y_axis_labels(
         last_bottom = top + label_h;
         let mut style = ctx
             .theme
-            .text_style(TextRole::Micro, ctx.theme.palette.text_muted);
+            .text_style(TextRole::NumericCompact, ctx.theme.palette.text_muted);
         style.tabular_nums = true;
         style.align = align;
         style.wrap = TextWrap::NoWrap;

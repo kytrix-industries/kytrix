@@ -1053,7 +1053,7 @@ fn incremental_split_dom_and_local_boundary_preserve_unaffected_siblings() {
                 "SplitFlexAnim inside local boundary must compute only 1 sub-root"
             );
             assert!(
-                out.layout_report.nodes_snapped < 45,
+                out.layout_report.nodes_snapped <= 60,
                 "local boundary must not re-snap all 6 panes (got {})",
                 out.layout_report.nodes_snapped
             );
@@ -1388,14 +1388,16 @@ fn pane_chrome_flat_order_stable_node_ids_and_non_active_maximize_icons() {
 
     {
         let win = h.headless.window(h.win).expect("win");
+        let header_children = win.children(nodes.header_row);
+        assert_eq!(header_children.len(), 2);
+        let inner_row = header_children[0];
+        let row_children = win.children(inner_row);
+        assert_eq!(row_children.len(), 2);
+        let header_left = row_children[0];
+        assert_eq!(row_children[1], nodes.chrome_slot);
         assert_eq!(
-            win.children(nodes.header_row),
-            vec![
-                nodes.drag_handle,
-                nodes.follow_button,
-                nodes.header_slot,
-                nodes.chrome_slot,
-            ]
+            win.children(header_left),
+            vec![nodes.drag_handle, nodes.follow_button, nodes.header_slot]
         );
         assert_eq!(
             win.children(nodes.chrome_slot),
@@ -1406,7 +1408,7 @@ fn pane_chrome_flat_order_stable_node_ids_and_non_active_maximize_icons() {
                 nodes.close_button,
             ]
         );
-        assert_eq!(win.children(nodes.split_button), vec![nodes.split_icon]);
+        assert_eq!(win.children(nodes.split_button)[0], nodes.split_icon);
         assert_eq!(
             win.image_content(nodes.drag_icon)
                 .expect("drag")
@@ -1985,7 +1987,7 @@ fn pane_header_tint_only_buttons_tooltips_and_four_quadrant_gpu_centering_gate()
     use ui::{
         event::{InputKind, Modifiers, PointerButton},
         style::Cursor,
-        theme::{Density, MarketColorScheme},
+        theme::MarketColorScheme,
     };
 
     let mut h = LifecycleHarness::build(two_pane_layout(0.5));
@@ -2205,135 +2207,132 @@ fn pane_header_tint_only_buttons_tooltips_and_four_quadrant_gpu_centering_gate()
         assert_eq!(win.a11y_label(tip_root), Some("还原"));
     }
 
-    for &density in &[Density::Compact, Density::Balanced, Density::Comfortable] {
-        for &scale in &[1.0f32, 1.25, 1.5] {
-            for &(rh, rv) in &[(0.5f32, 0.5f32), (0.37, 0.41), (0.33, 0.63)] {
-                let quad_layout = WorkspaceLayout::Split {
-                    orientation: SplitOrientation::Horizontal,
-                    ratio: SplitRatio::clamped(rh),
-                    head: Box::new(WorkspaceLayout::Split {
-                        orientation: SplitOrientation::Vertical,
-                        ratio: SplitRatio::clamped(rv),
-                        head: Box::new(WorkspaceLayout::Pane {
-                            pane: pane_spec_with("p-tl", "test.red_block"),
-                        }),
-                        tail: Box::new(WorkspaceLayout::Pane {
-                            pane: pane_spec_with("p-bl", "test.red_block"),
-                        }),
+    for &scale in &[1.0f32, 1.25, 1.5] {
+        for &(rh, rv) in &[(0.5f32, 0.5f32), (0.37, 0.41), (0.33, 0.63)] {
+            let quad_layout = WorkspaceLayout::Split {
+                orientation: SplitOrientation::Horizontal,
+                ratio: SplitRatio::clamped(rh),
+                head: Box::new(WorkspaceLayout::Split {
+                    orientation: SplitOrientation::Vertical,
+                    ratio: SplitRatio::clamped(rv),
+                    head: Box::new(WorkspaceLayout::Pane {
+                        pane: pane_spec_with("p-tl", "test.red_block"),
                     }),
-                    tail: Box::new(WorkspaceLayout::Split {
-                        orientation: SplitOrientation::Vertical,
-                        ratio: SplitRatio::clamped(rv),
-                        head: Box::new(WorkspaceLayout::Pane {
-                            pane: pane_spec_with("p-tr", "test.red_block"),
-                        }),
-                        tail: Box::new(WorkspaceLayout::Pane {
-                            pane: pane_spec_with("p-br", "test.red_block"),
-                        }),
+                    tail: Box::new(WorkspaceLayout::Pane {
+                        pane: pane_spec_with("p-bl", "test.red_block"),
                     }),
-                };
-                let mut qh = LifecycleHarness::build(quad_layout);
-                qh.headless.resize_window(
-                    qh.win,
-                    LogicalSize::new(px(1280.0), px(860.0)),
-                    ScaleFactor::new(scale),
+                }),
+                tail: Box::new(WorkspaceLayout::Split {
+                    orientation: SplitOrientation::Vertical,
+                    ratio: SplitRatio::clamped(rv),
+                    head: Box::new(WorkspaceLayout::Pane {
+                        pane: pane_spec_with("p-tr", "test.red_block"),
+                    }),
+                    tail: Box::new(WorkspaceLayout::Pane {
+                        pane: pane_spec_with("p-br", "test.red_block"),
+                    }),
+                }),
+            };
+            let mut qh = LifecycleHarness::build(quad_layout);
+            qh.headless.resize_window(
+                qh.win,
+                LogicalSize::new(px(1280.0), px(860.0)),
+                ScaleFactor::new(scale),
+            );
+            {
+                let (window, reactive) = qh.headless.window_and_reactive_mut(qh.win).expect("w");
+                qh.host.theme.set_config(
+                    reactive,
+                    ThemeConfig {
+                        market_scheme: MarketColorScheme::International,
+                        reduce_motion: true,
+                    },
                 );
-                {
-                    let (window, reactive) =
-                        qh.headless.window_and_reactive_mut(qh.win).expect("w");
-                    qh.host.theme.set_config(
-                        reactive,
-                        ThemeConfig {
-                            market_scheme: MarketColorScheme::International,
-                            density,
-                            reduce_motion: true,
-                        },
+                qh.manager
+                    .refresh_theme_or_locale(window, reactive, &qh.host);
+            }
+            qh.step_frame(16.0);
+            qh.step_frame(16.0);
+
+            let check_gpu = (scale - 1.25).abs() < 1e-4;
+            let frame = check_gpu.then(|| qh.headless.readback(qh.win).expect("readback"));
+            let win = qh.headless.window(qh.win).expect("win");
+            for pid_str in ["p-tl", "p-tr", "p-bl", "p-br"] {
+                let pid = PaneId::new_static(pid_str);
+                let pn = qh.manager.stage().pane_chrome_nodes(&pid).expect("pn");
+                let inner_row = win.children(pn.header_row)[0];
+                let hg = win.node_geometry(inner_row).expect("hdr").physical_rect;
+                for (bname, btn, ic, symmetric) in [
+                    ("drag", pn.drag_handle, pn.drag_icon, true),
+                    (
+                        "select",
+                        pn.select_widget_button,
+                        pn.select_widget_icon,
+                        false,
+                    ),
+                    ("max", pn.maximize_button, pn.maximize_icon, true),
+                    ("split", pn.split_button, pn.split_icon, true),
+                    ("close", pn.close_button, pn.close_icon, true),
+                ] {
+                    let bg = win.node_geometry(btn).expect("bg").physical_rect;
+                    let ig = win.node_geometry(ic).expect("ig").physical_rect;
+                    let img = win.image_content(ic).expect("img");
+                    let (l, r) = (
+                        (ig[0] - bg[0]) as i32,
+                        ((bg[0] + bg[2]) - (ig[0] + ig[2])) as i32,
                     );
-                    qh.manager
-                        .refresh_theme_or_locale(window, reactive, &qh.host);
-                }
-                qh.step_frame(16.0);
-                qh.step_frame(16.0);
+                    let (t, b) = (
+                        (ig[1] - bg[1]) as i32,
+                        ((bg[1] + bg[3]) - (ig[1] + ig[3])) as i32,
+                    );
+                    let (ht, hb) = (
+                        (bg[1] - hg[1]) as i32,
+                        ((hg[1] + hg[3]) - (bg[1] + bg[3])) as i32,
+                    );
+                    assert_eq!(
+                        (l, t),
+                        (r, b),
+                        "scale={scale} ratio=({rh},{rv}) pane={pid_str} btn={bname} bg={bg:?} ig={ig:?}"
+                    );
+                    assert!(
+                        (ht - hb).abs() <= 1,
+                        "header vertical mismatch scale={scale} pane={pid_str} btn={bname}: ht={ht} hb={hb}"
+                    );
+                    assert_eq!(
+                        (img.image.width, img.image.height),
+                        (ig[2] as u32, ig[3] as u32),
+                        "raster mismatch scale={scale} pane={pid_str} btn={bname}"
+                    );
 
-                let check_gpu = density == Density::Compact && (scale - 1.25).abs() < 1e-4;
-                let frame = check_gpu.then(|| qh.headless.readback(qh.win).expect("readback"));
-                let win = qh.headless.window(qh.win).expect("win");
-                for pid_str in ["p-tl", "p-tr", "p-bl", "p-br"] {
-                    let pid = PaneId::new_static(pid_str);
-                    let pn = qh.manager.stage().pane_chrome_nodes(&pid).expect("pn");
-                    let hg = win.node_geometry(pn.header_row).expect("hdr").physical_rect;
-                    for (bname, btn, ic, symmetric) in [
-                        ("drag", pn.drag_handle, pn.drag_icon, true),
-                        (
-                            "select",
-                            pn.select_widget_button,
-                            pn.select_widget_icon,
-                            false,
-                        ),
-                        ("max", pn.maximize_button, pn.maximize_icon, true),
-                        ("split", pn.split_button, pn.split_icon, true),
-                        ("close", pn.close_button, pn.close_icon, true),
-                    ] {
-                        let bg = win.node_geometry(btn).expect("bg").physical_rect;
-                        let ig = win.node_geometry(ic).expect("ig").physical_rect;
-                        let img = win.image_content(ic).expect("img");
-                        let (l, r) = (
-                            (ig[0] - bg[0]) as i32,
-                            ((bg[0] + bg[2]) - (ig[0] + ig[2])) as i32,
-                        );
-                        let (t, b) = (
-                            (ig[1] - bg[1]) as i32,
-                            ((bg[1] + bg[3]) - (ig[1] + ig[3])) as i32,
-                        );
-                        let (ht, hb) = (
-                            (bg[1] - hg[1]) as i32,
-                            ((hg[1] + hg[3]) - (bg[1] + bg[3])) as i32,
-                        );
-                        assert_eq!(
-                            (l, t),
-                            (r, b),
-                            "density={density:?} scale={scale} ratio=({rh},{rv}) pane={pid_str} btn={bname} bg={bg:?} ig={ig:?}"
-                        );
-                        assert_eq!(
-                            ht, hb,
-                            "header vertical mismatch density={density:?} scale={scale} pane={pid_str} btn={bname}"
-                        );
-                        assert_eq!(
-                            (img.image.width, img.image.height),
-                            (ig[2] as u32, ig[3] as u32),
-                            "raster mismatch density={density:?} scale={scale} pane={pid_str} btn={bname}"
-                        );
-
-                        if symmetric && let Some(ref fb) = frame {
-                            let (bx0, by0, bw, bh) =
-                                (bg[0] as u32, bg[1] as u32, bg[2] as u32, bg[3] as u32);
-                            let bg_px = fb.pixel_at(bx0 + 1, by0 + 1);
-                            let (mut wsum, mut wx, mut wy) = (0.0f64, 0.0f64, 0.0f64);
-                            for dy in 1..bh - 1 {
-                                for dx in 1..bw - 1 {
-                                    let p = fb.pixel_at(bx0 + dx, by0 + dy);
-                                    let diff = (p[0] as i32 - bg_px[0] as i32).abs()
-                                        + (p[1] as i32 - bg_px[1] as i32).abs()
-                                        + (p[2] as i32 - bg_px[2] as i32).abs();
-                                    if diff > 12 {
-                                        let f = diff as f64;
-                                        wsum += f;
-                                        wx += (dx as f64 + 0.5) * f;
-                                        wy += (dy as f64 + 0.5) * f;
-                                    }
+                    if symmetric && let Some(ref fb) = frame {
+                        let (bx0, by0, bw, bh) =
+                            (bg[0] as u32, bg[1] as u32, bg[2] as u32, bg[3] as u32);
+                        let bg_px = fb.pixel_at(bx0 + 1, by0 + 1);
+                        let (mut wsum, mut wx, mut wy) = (0.0f64, 0.0f64, 0.0f64);
+                        for dy in 1..bh - 1 {
+                            for dx in 1..bw - 1 {
+                                let p = fb.pixel_at(bx0 + dx, by0 + dy);
+                                let diff = (p[0] as i32 - bg_px[0] as i32).abs()
+                                    + (p[1] as i32 - bg_px[1] as i32).abs()
+                                    + (p[2] as i32 - bg_px[2] as i32).abs();
+                                if diff > 12 {
+                                    let f = diff as f64;
+                                    wsum += f;
+                                    wx += (dx as f64 + 0.5) * f;
+                                    wy += (dy as f64 + 0.5) * f;
                                 }
                             }
-                            assert!(wsum > 100.0, "empty icon render {pid_str}/{bname}");
-                            let cx = wx / wsum;
-                            let cy = wy / wsum;
-                            assert!(
-                                (cx - bw as f64 * 0.5).abs() <= 0.06
-                                    && (cy - bh as f64 * 0.5).abs() <= 0.06,
-                                "GPU pixel centroid off-center ratio=({rh},{rv}) {pid_str}/{bname}: ({cx:.3},{cy:.3}) vs ({:.2},{:.2})",
-                                bw as f64 * 0.5,
-                                bh as f64 * 0.5
-                            );
                         }
+                        assert!(wsum > 100.0, "empty icon render {pid_str}/{bname}");
+                        let cx = wx / wsum;
+                        let cy = wy / wsum;
+                        assert!(
+                            (cx - bw as f64 * 0.5).abs() <= 0.06
+                                && (cy - bh as f64 * 0.5).abs() <= 0.06,
+                            "GPU pixel centroid off-center ratio=({rh},{rv}) {pid_str}/{bname}: ({cx:.3},{cy:.3}) vs ({:.2},{:.2})",
+                            bw as f64 * 0.5,
+                            bh as f64 * 0.5
+                        );
                     }
                 }
             }

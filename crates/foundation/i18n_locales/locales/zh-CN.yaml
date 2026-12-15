@@ -1655,10 +1655,6 @@ shell:
     market_color_scheme: 涨跌配色方案
     market_color_international: 国际（绿涨红跌）
     market_color_asia: 亚洲（红涨绿跌）
-    density: 信息密度
-    density_compact: 紧凑
-    density_balanced: 平衡
-    density_comfortable: 舒适
     reduce_motion: 减少动效
     protocol: 协议类型
     protocol_http: HTTP

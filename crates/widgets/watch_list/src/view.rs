@@ -7,7 +7,7 @@ use i18n::t;
 use smol_str::{SmolStr, format_smolstr};
 use ui::{
     animation::{Easing, PropertyKind, RepeatMode, SpringConfig, TransitionCurve},
-    app::Window,
+    app::{LocalLayer, Window},
     chart::{ChartContent, ColoredMesh, ColoredVertex, DiscInstance, PolylineLayer},
     color::Color,
     controls::{
@@ -17,25 +17,23 @@ use ui::{
         },
         feedback::{AlertBanner, AlertTone},
         input::TextInput,
+        menu::{ContextMenu, MenuEntry, MenuHandle, MenuItem},
+        overlay::{HoverCard, PersistentHoverCardHandle, Popover, PopoverHandle},
     },
     event::PointerButton,
-    interaction::{
-        EventPhase, PopupAlign, PopupId, PopupKind, PopupPlacement, PopupSide, Propagation,
-        RoutedEvent,
-    },
+    interaction::{EventPhase, PopupAlign, PopupId, PopupSide, Propagation, RoutedEvent},
     kit::{
         context::UiContext,
         icon::{Icon, IconName},
-        interactive::{attach_button_motion, wire_click_handler},
-        surface::GlassOverlay,
+        interactive::wire_click_handler,
     },
     math::{
-        CornerRadii, LogicalEdges, LogicalPoint, LogicalRect, LogicalSize, px,
-        scale_logical_length, snap_hairline_px,
+        CornerRadii, LogicalEdges, LogicalPoint, LogicalRect, px, scale_logical_length,
+        snap_hairline_px,
     },
     style::{Clip, Cursor, LayoutStyle, NodeStateStyle, StateStyleTarget, VisualStyle},
     text::shaper::{TextAlign, TextContent, TextOverflow, TextSpan, TextStyle, TextWrap},
-    theme::{ControlSize, SurfaceRole, TextRole, Theme},
+    theme::{ControlSize, IconSize, SurfaceRole, TextRole, Theme},
     tooltip::TooltipContent,
     tree::{FocusPolicy, NodeId},
 };
@@ -58,15 +56,11 @@ pub const MEDIUM_BREAKPOINT_PX: f32 = 440.0;
 pub const WIDE_BREAKPOINT_PX: f32 = 680.0;
 pub const ULTRA_WIDE_BREAKPOINT_PX: f32 = 820.0;
 
-const TOOLBAR_PAD_X_PX: f32 = 6.0;
-const TOOLBAR_PAD_Y_PX: f32 = 3.0;
-
-fn toolbar_control_height(theme: &Theme) -> f32 {
-    theme.density.control_xs.value() + 4.0
-}
+const TOOLBAR_PAD_X_PX: f32 = 8.0;
+const TOOLBAR_PAD_Y_PX: f32 = 4.0;
 
 pub fn toolbar_height(theme: &Theme) -> f32 {
-    toolbar_control_height(theme) + TOOLBAR_PAD_Y_PX * 2.0
+    theme.chrome.pane_toolbar.value()
 }
 
 fn fixed_chrome_px(theme: &Theme) -> f32 {
@@ -93,8 +87,12 @@ const HOVER_EDGE_OPACITY: f32 = 0.42;
 const BREADTH_TRACK_W_PX: f32 = 64.0;
 const BREADTH_BAR_H_PX: f32 = 5.0;
 const BREADTH_SPRING_STIFFNESS: f64 = 300.0;
-const POPUP_Z_INDEX: i32 = 940;
-const OVERLAY_Z_INDEX: i32 = 12;
+pub const HOVER_CARD_WIDTH_PX: f32 = 264.0;
+pub const RANGE_TRACK_WIDTH_PX: f32 = 136.0;
+const HOVER_CARD_KV_ROW_COUNT: usize = 12;
+const HOVER_CARD_LABEL_COL_W_PX: f32 = 80.0;
+const HOVER_CARD_RANGE_TRACK_H_PX: f32 = 4.0;
+const HOVER_CARD_RANGE_DOT_PX: f32 = 6.0;
 
 fn pixel_spring(stiffness: f64) -> TransitionCurve {
     let mut cfg = SpringConfig::critical(stiffness, 1.0);
@@ -227,7 +225,7 @@ pub enum ViewAction {
     ContextRemoveActive(UniverseId),
     ContextRemoveAll(UniverseId),
     RetryAllFailed,
-    PopupDismissed,
+    PopupDismissed(PopupId),
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -300,10 +298,24 @@ struct HoverDragDom {
     last_y: f32,
 }
 
-struct ActivePopupDom {
-    popup_id: PopupId,
-    root: NodeId,
-    anchor_pos: LogicalPoint,
+enum ActivePopupDom {
+    Menu {
+        handle: MenuHandle,
+        anchor: NodeId,
+    },
+    Rename {
+        handle: PopoverHandle,
+        anchor: NodeId,
+    },
+}
+
+impl ActivePopupDom {
+    const fn root(&self) -> NodeId {
+        match self {
+            Self::Menu { handle, .. } => handle.panel(),
+            Self::Rename { handle, .. } => handle.panel(),
+        }
+    }
 }
 
 pub struct WatchListView {
@@ -481,7 +493,7 @@ impl WatchListView {
             backdrop_layer,
             None,
             eff_row_h,
-            VisualStyle::default().with_background(Color::srgb(1.0, 1.0, 1.0, HOVER_ROW_OPACITY)),
+            VisualStyle::default().with_background(Color::WHITE.with_opacity(HOVER_ROW_OPACITY)),
         );
         let hover_edge = mount_row_overlay_node(
             ui,
@@ -497,7 +509,7 @@ impl WatchListView {
             2.0,
             VisualStyle::default().with_background(p.accent),
         );
-        ui.set_z_index(drag_indicator, OVERLAY_Z_INDEX + 2);
+        ui.set_local_layer(drag_indicator, LocalLayer::Hud);
 
         let table_chart_canvas = ui.mount_chart(
             table_slot,
@@ -592,21 +604,21 @@ impl WatchListView {
                 .overflow_hidden(),
             VisualStyle::default()
                 .with_background(p.divider)
-                .with_radius(px(2.5)),
+                .with_radius(theme.radius.pill),
         );
         let breadth_up_bar = mount_motion_rect_node(
             ui,
             breadth_track,
             VisualStyle::default()
                 .with_background(p.market_up)
-                .with_radius(px(2.5)),
+                .with_radius(theme.radius.pill),
         );
         let breadth_down_bar = mount_motion_rect_node(
             ui,
             breadth_track,
             VisualStyle::default()
                 .with_background(p.market_down)
-                .with_radius(px(2.5)),
+                .with_radius(theme.radius.pill),
         );
         let breadth_down_label = ui.mount_text_styled(
             footer_left,
@@ -868,7 +880,17 @@ impl WatchListView {
     }
 
     pub fn active_popup_root(&self) -> Option<NodeId> {
-        self.active_popup.as_ref().map(|p| p.root)
+        self.active_popup.as_ref().map(ActivePopupDom::root)
+    }
+
+    pub fn sync_popup_dismissed(&mut self, window: &Window) -> bool {
+        if let Some(ActivePopupDom::Menu { .. }) = self.active_popup
+            && !window.has_open_popups()
+        {
+            self.active_popup = None;
+            return true;
+        }
+        false
     }
 
     pub const fn width_tier(&self) -> WidthTier {
@@ -926,107 +948,105 @@ impl WatchListView {
         ui: &mut UiContext<'_>,
         lang: &LanguageState,
         current_name: &str,
+        fallback_anchor: NodeId,
     ) {
-        let Some(pop) = self.active_popup.as_ref() else {
-            return;
+        let anchor = match self.active_popup.take() {
+            Some(ActivePopupDom::Menu { handle, anchor }) => {
+                let _ = handle.close(ui.window);
+                anchor
+            }
+            Some(ActivePopupDom::Rename { handle, anchor }) => {
+                let _ = handle.dismiss(ui.window);
+                anchor
+            }
+            None => fallback_anchor,
         };
-        let root = pop.root;
-        if !ui.window.is_alive(root) {
-            return;
-        }
-        let anchor_pos = pop.anchor_pos;
-        ui.clear_children(root);
-        let theme = ui.theme.clone();
-        let rename_w = 220.0;
-        let rename_h = theme.density.control_xs.value() * 2.0 + 28.0;
-        let placement = PopupPlacement {
-            anchor: LogicalRect::new(anchor_pos.x, anchor_pos.y, px(1.0), px(1.0)),
-            side: PopupSide::Bottom,
-            align: PopupAlign::Start,
-            offset: 2.0,
-            margin: 6.0,
+        let anchor = if ui.window.is_alive(anchor) {
+            anchor
+        } else {
+            self.body_root
         };
-        let origin = placement.compute_origin(
-            LogicalSize::new(px(rename_w), px(rename_h)),
-            ui.window.viewport(),
-        );
-        let mut layout = LayoutStyle::default()
-            .column()
-            .absolute()
-            .inset_xy(origin.x, origin.y)
-            .width(px(rename_w))
-            .padding(LogicalEdges::all(px(8.0)))
-            .gap(px(0.0), px(6.0))
-            .overflow_hidden();
-        layout.clip = Clip::Rounded(CornerRadii::all(theme.radius.overlay));
-        let _ = ui.window.set_layout_style(root, layout);
-        ui.set_visual_style(root, theme.surface_visual(SurfaceRole::GlassOverlay));
-        ui.set_a11y(
-            root,
-            accesskit::Role::Dialog,
-            lang.text("widget.watch_list.rename_list"),
-            None,
-        );
 
+        let actions = Rc::clone(&self.actions);
         let q_submit = Rc::clone(&self.actions);
-        let (box_node, text_node) = TextInput::new(current_name)
-            .placeholder(lang.text("widget.watch_list.list_name_placeholder"))
-            .size(ControlSize::Xs)
-            .a11y_label(lang.text("widget.watch_list.rename_list"))
-            .mount_with(
-                ui,
-                root,
-                |_| {},
-                move |val| {
-                    q_submit
-                        .borrow_mut()
-                        .push(ViewAction::CommitRenameList(Some(val)));
-                },
-            );
-        let _ = ui.window.set_layout_style(
-            box_node,
-            LayoutStyle::default()
-                .row()
-                .width_percent(1.0)
-                .min_width(px(0.0))
-                .height(theme.density.control_xs)
-                .padding(LogicalEdges::xy(px(6.0), px(0.0)))
-                .align_center()
-                .overflow_hidden(),
-        );
-
-        let actions_row = ui.mount_box(
-            root,
-            LayoutStyle::default()
-                .row()
-                .width_percent(1.0)
-                .justify_end()
-                .align_center()
-                .gap(px(6.0), px(0.0)),
-            VisualStyle::default(),
-        );
         let q_cancel = Rc::clone(&self.actions);
-        let cancel_btn = Button::new(lang.text("common.cancel"))
-            .tone(ButtonTone::Ghost)
-            .size(ControlSize::Xs)
-            .mount_with(ui, actions_row, move || {
-                q_cancel.borrow_mut().push(ViewAction::CancelRenameList);
-            });
         let q_confirm = Rc::clone(&self.actions);
-        let confirm_btn = Button::new(lang.text("common.confirm"))
-            .tone(ButtonTone::Primary)
-            .size(ControlSize::Xs)
-            .mount_with(ui, actions_row, move || {
-                q_confirm
-                    .borrow_mut()
-                    .push(ViewAction::CommitRenameList(None));
-            });
+        let q_dismiss = Rc::clone(&self.actions);
+        let title_label = lang.text("widget.watch_list.rename_list");
+        let placeholder = lang.text("widget.watch_list.list_name_placeholder");
+        let cancel_label = lang.text("common.cancel");
+        let confirm_label = lang.text("common.confirm");
 
+        let mut text_node_out = None;
+        let mut cancel_btn_out = None;
+        let mut confirm_btn_out = None;
+        let sp = ui.theme.spacing;
+
+        let handle = Popover::new()
+            .side(PopupSide::Bottom)
+            .align(PopupAlign::Start)
+            .offset(4.0)
+            .margin(6.0)
+            .width(px(220.0))
+            .padding(LogicalEdges::all(sp.sm))
+            .a11y_label(title_label.clone())
+            .open_anchored(
+                ui,
+                anchor,
+                |c, root| {
+                    let ti = TextInput::new(current_name)
+                        .placeholder(placeholder)
+                        .size(ControlSize::Xs)
+                        .a11y_label(title_label)
+                        .mount_with(
+                            c,
+                            root,
+                            |_| {},
+                            move |val| {
+                                q_submit
+                                    .borrow_mut()
+                                    .push(ViewAction::CommitRenameList(Some(val)));
+                            },
+                        );
+                    let actions_row = c.mount_box(
+                        root,
+                        LayoutStyle::default()
+                            .row()
+                            .width_percent(1.0)
+                            .justify_end()
+                            .align_center()
+                            .gap(sp.xs, px(0.0)),
+                        VisualStyle::default(),
+                    );
+                    let cancel_btn = Button::new(cancel_label)
+                        .tone(ButtonTone::Ghost)
+                        .size(ControlSize::Xs)
+                        .mount_with(c, actions_row, move || {
+                            q_cancel.borrow_mut().push(ViewAction::CancelRenameList);
+                        });
+                    let confirm_btn = Button::new(confirm_label)
+                        .tone(ButtonTone::Primary)
+                        .size(ControlSize::Xs)
+                        .mount_with(c, actions_row, move || {
+                            q_confirm
+                                .borrow_mut()
+                                .push(ViewAction::CommitRenameList(None));
+                        });
+                    text_node_out = Some(ti.text_node());
+                    cancel_btn_out = Some(cancel_btn.root());
+                    confirm_btn_out = Some(confirm_btn.root());
+                    let _ = ti.focus(c.window);
+                },
+                Some(Box::new(move |id, _win| {
+                    q_dismiss.borrow_mut().push(ViewAction::PopupDismissed(id));
+                })),
+            );
+        let _ = actions;
+        self.active_popup = Some(ActivePopupDom::Rename { handle, anchor });
         self.rename_active = true;
-        self.rename_text_node = Some(text_node);
-        self.rename_confirm_btn = Some(confirm_btn);
-        self.rename_cancel_btn = Some(cancel_btn);
-        ui.window.focus_node(text_node, true);
+        self.rename_text_node = text_node_out;
+        self.rename_confirm_btn = confirm_btn_out;
+        self.rename_cancel_btn = cancel_btn_out;
     }
 
     pub fn sync_toolbar(
@@ -1189,7 +1209,7 @@ impl WatchListView {
             return ((phys_h / row_phys_h).floor() as usize).max(1);
         }
         let vp_h = window.viewport().height.value();
-        let pane_header = theme.density.header_height.value() + 1.0;
+        let pane_header = theme.chrome.pane_header.value() + 1.0;
         let est = (vp_h - pane_header - fixed_chrome_px(theme)).max(eff_row_h);
         ((est / eff_row_h).floor() as usize).max(1)
     }
@@ -1832,7 +1852,7 @@ impl WatchListView {
             ));
         }
 
-        self.mount_menu_popup(ui, pos, items);
+        self.mount_menu_popup(ui, pos, self.body_root, items);
     }
 
     pub fn open_tab_context_menu(
@@ -1840,6 +1860,7 @@ impl WatchListView {
         ui: &mut UiContext<'_>,
         lang: &LanguageState,
         list_idx: usize,
+        anchor: NodeId,
         can_delete: bool,
         pos: LogicalPoint,
     ) {
@@ -1858,112 +1879,38 @@ impl WatchListView {
                 ViewAction::DeleteList(list_idx),
             ));
         }
-        self.mount_menu_popup(ui, pos, items);
+        self.mount_menu_popup(ui, pos, anchor, items);
     }
 
     fn mount_menu_popup(
         &mut self,
         ui: &mut UiContext<'_>,
         anchor_pos: LogicalPoint,
+        anchor: NodeId,
         items: Vec<(IconName, SmolStr, bool, ViewAction)>,
     ) {
-        let win_root = ui.root();
-        let theme = ui.theme.clone();
-        let menu_w = 188.0;
-        let item_h = 24.0;
-        let menu_h = (items.len() as f32) * item_h + 8.0;
-        let placement = PopupPlacement {
-            anchor: LogicalRect::new(anchor_pos.x, anchor_pos.y, px(1.0), px(1.0)),
-            side: PopupSide::Bottom,
-            align: PopupAlign::Start,
-            offset: 2.0,
-            margin: 6.0,
-        };
-        let origin = placement.compute_origin(
-            LogicalSize::new(px(menu_w), px(menu_h)),
-            ui.window.viewport(),
-        );
-
-        let root = GlassOverlay::new()
-            .layout(
-                LayoutStyle::default()
-                    .column()
-                    .absolute()
-                    .inset_xy(origin.x, origin.y)
-                    .width(px(menu_w))
-                    .padding(LogicalEdges::all(px(4.0)))
-                    .gap(px(0.0), px(1.0))
-                    .overflow_hidden(),
-            )
-            .z_index(POPUP_Z_INDEX)
-            .mount(ui, win_root);
-        ui.set_a11y(root, accesskit::Role::Menu, "watch list menu", None);
-        ui.set_popup_root(root, true);
-
-        for (icon, label, danger, action) in items {
-            let fg = if danger {
-                theme.palette.danger
-            } else {
-                theme.palette.text_primary
-            };
-            let item_btn = ui.mount_box(
-                root,
-                LayoutStyle::default()
-                    .row()
-                    .width_percent(1.0)
-                    .height(px(item_h))
-                    .padding(LogicalEdges::xy(px(8.0), px(0.0)))
-                    .align_center()
-                    .gap(px(6.0), px(0.0))
-                    .overflow_hidden(),
-                VisualStyle::default().with_radius(theme.radius.micro),
-            );
-            ui.set_a11y(item_btn, accesskit::Role::MenuItem, label.clone(), None);
-            ui.set_focusable(item_btn, FocusPolicy::TabStop);
-            ui.set_cursor(item_btn, Cursor::Pointer);
-            attach_button_motion(ui, item_btn, Color::TRANSPARENT, None, false);
-
-            let ic = Icon::new(icon)
-                .size(px(12.0))
-                .color(if danger {
-                    theme.palette.danger
-                } else {
-                    theme.palette.text_secondary
-                })
-                .mount(ui, item_btn);
-            ui.window.set_pointer_transparent(ic, true);
-            let txt = ui.mount_text_styled(
-                item_btn,
-                label,
-                micro_text_style(&theme, fg, TextAlign::Start),
-                LayoutStyle::default()
-                    .flex_grow(1.0)
-                    .flex_basis(px(0.0))
-                    .min_width(px(0.0))
-                    .overflow_hidden(),
-            );
-            ui.window.set_pointer_transparent(txt, true);
-
-            let q = Rc::clone(&self.actions);
-            wire_click_handler(ui, item_btn, false, move || {
-                q.borrow_mut().push(action.clone());
-            });
+        let mut entries = Vec::with_capacity(items.len());
+        let mut mapped_actions = Vec::with_capacity(items.len());
+        for (idx, (icon, label, danger, action)) in items.into_iter().enumerate() {
+            entries.push(MenuEntry::Item(
+                MenuItem::new(format_smolstr!("{idx}"), label)
+                    .icon(icon)
+                    .danger(danger),
+            ));
+            mapped_actions.push(action);
         }
-
-        let q_dismiss = Rc::clone(&self.actions);
-        let popup_id = ui.window.open_popup(
-            root,
-            PopupKind::Popover,
-            Some(placement),
-            Some(Box::new(move |_id, _win| {
-                q_dismiss.borrow_mut().push(ViewAction::PopupDismissed);
-            })),
-        );
-        self.active_popup = Some(ActivePopupDom {
-            popup_id,
-            root,
-            anchor_pos,
-        });
+        let q = Rc::clone(&self.actions);
+        let handle =
+            ContextMenu::new(entries)
+                .min_width(px(188.0))
+                .open_at(ui, anchor_pos, move |id| {
+                    if let Ok(idx) = id.as_str().parse::<usize>()
+                        && let Some(action) = mapped_actions.get(idx)
+                    {
+                        q.borrow_mut().push(action.clone());
+                    }
+                });
+        self.active_popup = Some(ActivePopupDom::Menu { handle, anchor });
     }
 
     pub fn close_popup(&mut self, window: &mut Window) {
@@ -1972,23 +1919,31 @@ impl WatchListView {
         self.rename_confirm_btn = None;
         self.rename_cancel_btn = None;
         if let Some(pop) = self.active_popup.take() {
-            let _ = window.discard_popup(pop.popup_id);
-            if window.is_alive(pop.root) {
-                window.remove_node(pop.root);
+            match pop {
+                ActivePopupDom::Menu { handle, .. } => {
+                    let _ = handle.close(window);
+                }
+                ActivePopupDom::Rename { handle, .. } => {
+                    let _ = handle.dismiss(window);
+                }
             }
         }
     }
 
-    pub fn handle_popup_dismissed(&mut self, window: &mut Window) {
+    pub fn handle_popup_dismissed(&mut self, id: PopupId) -> bool {
+        let matches_active = match &self.active_popup {
+            Some(ActivePopupDom::Rename { handle, .. }) => handle.id() == id,
+            _ => true,
+        };
+        if !matches_active {
+            return false;
+        }
         self.rename_active = false;
         self.rename_text_node = None;
         self.rename_confirm_btn = None;
         self.rename_cancel_btn = None;
-        if let Some(pop) = self.active_popup.take()
-            && window.is_alive(pop.root)
-        {
-            window.remove_node(pop.root);
-        }
+        self.active_popup = None;
+        true
     }
 
     pub fn apply_theme_and_locale(
@@ -2010,7 +1965,7 @@ impl WatchListView {
                 .rename_text_node
                 .and_then(|n| ui.window.editor_text(n))
                 .unwrap_or_default();
-            self.switch_context_menu_to_rename(ui, lang, &cur_text);
+            self.switch_context_menu_to_rename(ui, lang, &cur_text, self.body_root);
         }
         let _ = ui
             .window
@@ -2034,7 +1989,12 @@ impl WatchListView {
         let _ = ui
             .window
             .reorder_child(self.toolbar, self.polarity_seg.root(), 0);
-        make_add_instrument_button(lang).apply_in_place(ui.window, &theme, self.add_btn);
+        ui.window.remove_node(self.add_btn.button);
+        let q_add = Rc::clone(&self.actions);
+        self.add_btn =
+            make_add_instrument_button(lang).mount_with_nodes(ui, self.toolbar, move || {
+                q_add.borrow_mut().push(ViewAction::OpenPicker);
+            });
         self.last_polarity = engine.polarity();
         for div in [
             self.toolbar_divider,
@@ -2055,19 +2015,19 @@ impl WatchListView {
             self.breadth_track,
             VisualStyle::default()
                 .with_background(p.divider)
-                .with_radius(px(2.5)),
+                .with_radius(theme.radius.pill),
         );
         ui.set_visual_style(
             self.breadth_up_bar,
             VisualStyle::default()
                 .with_background(p.market_up)
-                .with_radius(px(2.5)),
+                .with_radius(theme.radius.pill),
         );
         ui.set_visual_style(
             self.breadth_down_bar,
             VisualStyle::default()
                 .with_background(p.market_down)
-                .with_radius(px(2.5)),
+                .with_radius(theme.radius.pill),
         );
         ui.set_a11y(
             self.footer_bar,
@@ -2076,7 +2036,7 @@ impl WatchListView {
             None,
         );
         Icon::new(IconName::DotsSixVertical)
-            .size(px(11.0))
+            .size(IconSize::Xs.px())
             .color(p.text_primary)
             .update_node(ui.window, self.hover_drag.icon, p.text_primary);
 
@@ -2715,7 +2675,7 @@ fn mount_header_col(
     let theme = ui.theme.clone();
     let sort_col = col.sort_column();
     let root_visual = if sort_col.is_some() {
-        VisualStyle::default().with_radius(theme.radius.micro)
+        VisualStyle::default().with_radius(theme.radius.xs)
     } else {
         VisualStyle::default()
     };
@@ -2924,7 +2884,7 @@ fn retry_all_visual(theme: &Theme, visible: bool) -> VisualStyle {
     VisualStyle::default()
         .with_background(p.danger.with_opacity(0.16))
         .with_border(px(1.0), p.danger.with_opacity(0.45))
-        .with_radius(theme.radius.micro)
+        .with_radius(theme.radius.sm)
         .with_opacity(if visible { 1.0 } else { 0.0 })
 }
 
@@ -2952,7 +2912,7 @@ fn mount_hover_drag_handle(
         hover_drag_handle_layout(row_h),
         VisualStyle::default().with_opacity(0.0),
     );
-    ui.set_z_index(handle, OVERLAY_Z_INDEX);
+    ui.set_local_layer(handle, LocalLayer::Overlay);
     ui.set_cursor(handle, Cursor::Grab);
     ui.set_a11y(
         handle,
@@ -2964,7 +2924,7 @@ fn mount_hover_drag_handle(
     ui.set_a11y_hidden(handle, true);
 
     let icon = Icon::new(IconName::DotsSixVertical)
-        .size(px(11.0))
+        .size(IconSize::Xs.px())
         .color(ui.theme.palette.text_primary)
         .mount(ui, handle);
     ui.window.set_pointer_transparent(icon, true);
@@ -3072,7 +3032,7 @@ fn mount_row_slot(
             .flex_shrink(0.0),
         VisualStyle::default()
             .with_background(p.warning)
-            .with_radius(px(2.5))
+            .with_radius(theme.radius.pill)
             .with_opacity(0.0),
     );
     ui.window.set_pointer_transparent(health_dot, true);
@@ -3295,7 +3255,7 @@ fn sync_row_slot(
                     slot.health_dot,
                     VisualStyle::default()
                         .with_background(p.warning)
-                        .with_radius(px(2.5))
+                        .with_radius(theme.radius.pill)
                         .with_opacity(1.0),
                 );
             }
@@ -3304,7 +3264,7 @@ fn sync_row_slot(
                     slot.health_dot,
                     VisualStyle::default()
                         .with_background(p.danger)
-                        .with_radius(px(2.5))
+                        .with_radius(theme.radius.pill)
                         .with_opacity(1.0),
                 );
             }
@@ -3313,7 +3273,7 @@ fn sync_row_slot(
                     slot.health_dot,
                     VisualStyle::default()
                         .with_background(p.text_muted)
-                        .with_radius(px(2.5))
+                        .with_radius(theme.radius.pill)
                         .with_opacity(0.8),
                 );
             }
@@ -3800,7 +3760,7 @@ fn build_dimmed_text(val: &FormattedSpanText, style: TextStyle, dim_color: Color
 }
 
 pub fn logical_row_height(theme: &Theme) -> f32 {
-    theme.density.row_height.value().max(26.0)
+    theme.chrome.row_height.value().max(26.0)
 }
 
 pub fn effective_row_height(window: &Window, theme: &Theme) -> f32 {
@@ -3835,7 +3795,7 @@ fn rects_close(a: LogicalRect, b: LogicalRect) -> bool {
 }
 
 fn label_text_style(theme: &Theme, color: Color) -> TextStyle {
-    let mut ts = theme.text_style(TextRole::Label, color);
+    let mut ts = theme.text_style(TextRole::ControlLabel, color);
     ts.align = TextAlign::Start;
     ts.wrap = TextWrap::NoWrap;
     ts.overflow = TextOverflow::Ellipsis;
@@ -3853,7 +3813,7 @@ fn meta_text_style(theme: &Theme, color: Color, align: TextAlign) -> TextStyle {
 }
 
 fn micro_text_style(theme: &Theme, color: Color, align: TextAlign) -> TextStyle {
-    let mut ts = theme.text_style(TextRole::Micro, color);
+    let mut ts = theme.text_style(TextRole::Meta, color);
     ts.align = align;
     ts.wrap = TextWrap::NoWrap;
     ts.overflow = TextOverflow::Ellipsis;
@@ -3872,11 +3832,724 @@ fn numeric_cell_style(theme: &Theme, color: Color) -> TextStyle {
 }
 
 fn numeric_micro_style(theme: &Theme, color: Color, align: TextAlign) -> TextStyle {
-    let mut ts = theme.text_style(TextRole::Micro, color);
+    let mut ts = theme.text_style(TextRole::NumericCompact, color);
     ts.align = align;
-    ts.tabular_nums = true;
     ts.wrap = TextWrap::NoWrap;
     ts.overflow = TextOverflow::Clip;
     ts.max_lines = Some(1);
     ts
+}
+
+#[derive(Clone, Debug)]
+pub struct HoverCardLabels {
+    pub price: SmolStr,
+    pub open: SmolStr,
+    pub high: SmolStr,
+    pub low: SmolStr,
+    pub amplitude: SmolStr,
+    pub range: SmolStr,
+    pub volume: SmolStr,
+    pub notional: SmolStr,
+    pub mark_price: SmolStr,
+    pub index_price: SmolStr,
+    pub updated: SmolStr,
+    pub status: SmolStr,
+}
+
+#[derive(Clone, Debug)]
+pub struct HoverCardPayload {
+    pub venue_icon: IconName,
+    pub symbol: SmolStr,
+    pub route_window: SmolStr,
+    pub direction: PriceDirection,
+    pub price_and_pct: SmolStr,
+    pub open: SmolStr,
+    pub high: SmolStr,
+    pub low: SmolStr,
+    pub amplitude: SmolStr,
+    pub range_ratio: Option<f32>,
+    pub volume: SmolStr,
+    pub notional: SmolStr,
+    pub mark_price: SmolStr,
+    pub index_price: SmolStr,
+    pub updated: SmolStr,
+    pub status_text: SmolStr,
+    pub status_is_error: bool,
+    pub status_is_warn: bool,
+}
+
+fn hc_title_style(theme: &Theme, color: Color) -> TextStyle {
+    let mut ts = theme.text_style(TextRole::ControlLabel, color);
+    ts.align = TextAlign::Start;
+    ts.wrap = TextWrap::NoWrap;
+    ts.overflow = TextOverflow::Ellipsis;
+    ts.max_lines = Some(1);
+    ts
+}
+
+fn hc_meta_style(theme: &Theme, color: Color, align: TextAlign) -> TextStyle {
+    let mut ts = theme.text_style(TextRole::Meta, color);
+    ts.align = align;
+    ts.wrap = TextWrap::NoWrap;
+    ts.overflow = TextOverflow::Ellipsis;
+    ts.max_lines = Some(1);
+    ts
+}
+
+fn hc_value_style(theme: &Theme, color: Color) -> TextStyle {
+    let mut ts = theme.text_style(TextRole::NumericCompact, color);
+    ts.align = TextAlign::End;
+    ts.wrap = TextWrap::NoWrap;
+    ts.overflow = TextOverflow::Ellipsis;
+    ts.max_lines = Some(1);
+    ts
+}
+
+fn hc_direction_color(theme: &Theme, dir: PriceDirection) -> Color {
+    match dir {
+        PriceDirection::Up => theme.palette.market_up,
+        PriceDirection::Down => theme.palette.market_down,
+        PriceDirection::Flat => theme.palette.text_primary,
+    }
+}
+
+fn mount_hc_kv_row(
+    ui: &mut UiContext<'_>,
+    parent: NodeId,
+    label_text: SmolStr,
+    value_text: SmolStr,
+    lbl_ts: &TextStyle,
+    val_ts: &TextStyle,
+) -> (NodeId, NodeId) {
+    let row = ui.mount_box(
+        parent,
+        LayoutStyle::default()
+            .row()
+            .width_percent(1.0)
+            .height(px(16.0))
+            .flex_shrink(0.0)
+            .align_center()
+            .justify_between()
+            .gap(ui.theme.spacing.xs, px(0.0))
+            .overflow_hidden(),
+        VisualStyle::default(),
+    );
+    ui.window.set_pointer_transparent(row, true);
+    ui.set_a11y_hidden(row, true);
+
+    let label = ui.mount_text_styled(
+        row,
+        label_text,
+        lbl_ts.clone(),
+        LayoutStyle::default()
+            .width(px(HOVER_CARD_LABEL_COL_W_PX))
+            .flex_shrink(0.0)
+            .overflow_hidden(),
+    );
+    ui.window.set_pointer_transparent(label, true);
+    ui.set_a11y_hidden(label, true);
+
+    let value = ui.mount_text_styled(
+        row,
+        value_text,
+        val_ts.clone(),
+        LayoutStyle::default()
+            .flex_grow(1.0)
+            .flex_basis(px(0.0))
+            .min_width(px(0.0))
+            .overflow_hidden(),
+    );
+    ui.window.set_pointer_transparent(value, true);
+    ui.set_a11y_hidden(value, true);
+
+    (label, value)
+}
+
+pub struct WatchListHoverCard {
+    handle: PersistentHoverCardHandle,
+    venue_icon_node: NodeId,
+    symbol_node: NodeId,
+    route_node: NodeId,
+    divider_node: NodeId,
+    label_nodes: [NodeId; HOVER_CARD_KV_ROW_COUNT],
+    value_nodes: [NodeId; 11],
+    range_track: NodeId,
+    range_fill_clip: NodeId,
+    range_fill: NodeId,
+    range_dot: NodeId,
+    range_na: NodeId,
+    last_icon: Option<IconName>,
+    last_symbol: SmolStr,
+    last_route: SmolStr,
+    last_dir: Option<PriceDirection>,
+    last_status_tone: u8,
+    last_range: Option<f32>,
+    last_labels: [SmolStr; HOVER_CARD_KV_ROW_COUNT],
+    applied_labels: [SmolStr; HOVER_CARD_KV_ROW_COUNT],
+    last_values: [SmolStr; 11],
+}
+
+impl WatchListHoverCard {
+    pub fn mount(ui: &mut UiContext<'_>) -> Self {
+        let theme = ui.theme.clone();
+        let sp = theme.spacing;
+        let last_labels: [SmolStr; HOVER_CARD_KV_ROW_COUNT] =
+            std::array::from_fn(|_| SmolStr::new_static(""));
+        let lbl_ts = hc_meta_style(&theme, theme.palette.text_muted, TextAlign::Start);
+        let prim_ts = hc_value_style(&theme, theme.palette.text_primary);
+        let sec_ts = hc_value_style(&theme, theme.palette.text_secondary);
+        let dir_col = hc_direction_color(&theme, PriceDirection::Flat);
+
+        let mut venue_icon_out = None;
+        let mut symbol_out = None;
+        let mut route_out = None;
+        let mut divider_out = None;
+        let mut labels_out = None;
+        let mut values_out = None;
+        let mut range_track_out = None;
+        let mut range_fill_clip_out = None;
+        let mut range_fill_out = None;
+        let mut range_dot_out = None;
+        let mut range_na_out = None;
+
+        let handle = HoverCard::new()
+            .side(PopupSide::Left)
+            .align(PopupAlign::Center)
+            .offset(8.0)
+            .margin(6.0)
+            .width(px(HOVER_CARD_WIDTH_PX))
+            .padding(LogicalEdges::xy(sp.sm, sp.sm))
+            .mount_persistent(ui, |c, root| {
+                let head = c.mount_box(
+                    root,
+                    LayoutStyle::default()
+                        .row()
+                        .width_percent(1.0)
+                        .height(px(18.0))
+                        .flex_shrink(0.0)
+                        .align_center()
+                        .gap(sp.xs, px(0.0))
+                        .overflow_hidden(),
+                    VisualStyle::default(),
+                );
+                c.window.set_pointer_transparent(head, true);
+                c.set_a11y_hidden(head, true);
+
+                let v_icon = Icon::new(IconName::BrandBinance)
+                    .size(IconSize::Xs.px())
+                    .color(theme.palette.text_secondary)
+                    .mount(c, head);
+                c.window.set_pointer_transparent(v_icon, true);
+                c.set_a11y_hidden(v_icon, true);
+
+                let sym = c.mount_text_styled(
+                    head,
+                    SmolStr::new_static(""),
+                    hc_title_style(&theme, theme.palette.text_primary),
+                    LayoutStyle::default()
+                        .flex_grow(1.0)
+                        .flex_basis(px(0.0))
+                        .min_width(px(0.0))
+                        .overflow_hidden(),
+                );
+                c.window.set_pointer_transparent(sym, true);
+                c.set_a11y_hidden(sym, true);
+
+                let route = c.mount_text_styled(
+                    root,
+                    SmolStr::new_static(""),
+                    hc_meta_style(&theme, theme.palette.text_muted, TextAlign::Start),
+                    LayoutStyle::default()
+                        .width_percent(1.0)
+                        .height(px(14.0))
+                        .flex_shrink(0.0)
+                        .overflow_hidden(),
+                );
+                c.window.set_pointer_transparent(route, true);
+                c.set_a11y_hidden(route, true);
+
+                let divider = c.mount_box(
+                    root,
+                    LayoutStyle::default()
+                        .width_percent(1.0)
+                        .height(px(1.0))
+                        .flex_shrink(0.0),
+                    VisualStyle::default().with_background(theme.palette.divider),
+                );
+                c.window.set_pointer_transparent(divider, true);
+                c.set_a11y_hidden(divider, true);
+
+                let empty = SmolStr::new_static("");
+                let (l0, v0) =
+                    mount_hc_kv_row(c, root, empty.clone(), empty.clone(), &lbl_ts, &prim_ts);
+                let (l1, v1) =
+                    mount_hc_kv_row(c, root, empty.clone(), empty.clone(), &lbl_ts, &sec_ts);
+                let (l2, v2) =
+                    mount_hc_kv_row(c, root, empty.clone(), empty.clone(), &lbl_ts, &sec_ts);
+                let (l3, v3) =
+                    mount_hc_kv_row(c, root, empty.clone(), empty.clone(), &lbl_ts, &sec_ts);
+                let (l4, v4) =
+                    mount_hc_kv_row(c, root, empty.clone(), empty.clone(), &lbl_ts, &sec_ts);
+
+                let range_row = c.mount_box(
+                    root,
+                    LayoutStyle::default()
+                        .row()
+                        .width_percent(1.0)
+                        .height(px(16.0))
+                        .flex_shrink(0.0)
+                        .align_center()
+                        .justify_between()
+                        .gap(sp.xs, px(0.0))
+                        .overflow_hidden(),
+                    VisualStyle::default(),
+                );
+                c.window.set_pointer_transparent(range_row, true);
+                c.set_a11y_hidden(range_row, true);
+
+                let l5 = c.mount_text_styled(
+                    range_row,
+                    empty.clone(),
+                    lbl_ts.clone(),
+                    LayoutStyle::default()
+                        .width(px(HOVER_CARD_LABEL_COL_W_PX))
+                        .flex_shrink(0.0)
+                        .overflow_hidden(),
+                );
+                c.window.set_pointer_transparent(l5, true);
+                c.set_a11y_hidden(l5, true);
+
+                let range_box = c.mount_box(
+                    range_row,
+                    LayoutStyle::default()
+                        .row()
+                        .width(px(RANGE_TRACK_WIDTH_PX))
+                        .height(px(12.0))
+                        .flex_shrink(0.0)
+                        .relative()
+                        .align_center()
+                        .justify_end()
+                        .overflow_hidden(),
+                    VisualStyle::default(),
+                );
+                c.window.set_pointer_transparent(range_box, true);
+                c.set_a11y_hidden(range_box, true);
+
+                let track_top = (12.0 - HOVER_CARD_RANGE_TRACK_H_PX) * 0.5;
+                let range_track = c.mount_box(
+                    range_box,
+                    LayoutStyle::default()
+                        .absolute()
+                        .inset_xy(px(0.0), px(track_top))
+                        .width(px(RANGE_TRACK_WIDTH_PX))
+                        .height(px(HOVER_CARD_RANGE_TRACK_H_PX)),
+                    VisualStyle::default()
+                        .with_background(theme.palette.divider)
+                        .with_radius(theme.radius.pill),
+                );
+                c.window.set_pointer_transparent(range_track, true);
+                c.set_a11y_hidden(range_track, true);
+
+                let range_fill_clip = c.mount_box(
+                    range_box,
+                    LayoutStyle::default()
+                        .absolute()
+                        .inset_xy(px(0.0), px(track_top))
+                        .width(px(RANGE_TRACK_WIDTH_PX))
+                        .height(px(HOVER_CARD_RANGE_TRACK_H_PX))
+                        .clip(Clip::Rounded(CornerRadii::all(theme.radius.pill))),
+                    VisualStyle::default(),
+                );
+                c.window.set_pointer_transparent(range_fill_clip, true);
+                c.set_a11y_hidden(range_fill_clip, true);
+
+                let range_fill = c.mount_box(
+                    range_fill_clip,
+                    LayoutStyle::default()
+                        .absolute()
+                        .inset_xy(px(0.0), px(0.0))
+                        .width(px(RANGE_TRACK_WIDTH_PX))
+                        .height(px(HOVER_CARD_RANGE_TRACK_H_PX)),
+                    VisualStyle::default().with_background(dir_col),
+                );
+                c.window.set_pointer_transparent(range_fill, true);
+                c.set_a11y_hidden(range_fill, true);
+
+                let range_dot = c.mount_box(
+                    range_box,
+                    LayoutStyle::default()
+                        .absolute()
+                        .inset_xy(px(0.0), px((12.0 - HOVER_CARD_RANGE_DOT_PX) * 0.5))
+                        .size(px(HOVER_CARD_RANGE_DOT_PX), px(HOVER_CARD_RANGE_DOT_PX)),
+                    VisualStyle::default()
+                        .with_background(theme.palette.text_primary)
+                        .with_radius(theme.radius.pill),
+                );
+                c.window.set_pointer_transparent(range_dot, true);
+                c.set_a11y_hidden(range_dot, true);
+
+                let range_na = c.mount_text_styled(
+                    range_box,
+                    empty.clone(),
+                    hc_value_style(&theme, theme.palette.text_muted),
+                    LayoutStyle::default()
+                        .width_percent(1.0)
+                        .min_width(px(0.0))
+                        .overflow_hidden(),
+                );
+                c.window.set_pointer_transparent(range_na, true);
+                c.set_a11y_hidden(range_na, true);
+
+                let (l6, v5) =
+                    mount_hc_kv_row(c, root, empty.clone(), empty.clone(), &lbl_ts, &prim_ts);
+                let (l7, v6) =
+                    mount_hc_kv_row(c, root, empty.clone(), empty.clone(), &lbl_ts, &prim_ts);
+                let (l8, v7) =
+                    mount_hc_kv_row(c, root, empty.clone(), empty.clone(), &lbl_ts, &sec_ts);
+                let (l9, v8) =
+                    mount_hc_kv_row(c, root, empty.clone(), empty.clone(), &lbl_ts, &sec_ts);
+                let (l10, v9) =
+                    mount_hc_kv_row(c, root, empty.clone(), empty.clone(), &lbl_ts, &sec_ts);
+                let (l11, v10) = mount_hc_kv_row(c, root, empty.clone(), empty, &lbl_ts, &sec_ts);
+
+                venue_icon_out = Some(v_icon);
+                symbol_out = Some(sym);
+                route_out = Some(route);
+                divider_out = Some(divider);
+                labels_out = Some([l0, l1, l2, l3, l4, l5, l6, l7, l8, l9, l10, l11]);
+                values_out = Some([v0, v1, v2, v3, v4, v5, v6, v7, v8, v9, v10]);
+                range_track_out = Some(range_track);
+                range_fill_clip_out = Some(range_fill_clip);
+                range_fill_out = Some(range_fill);
+                range_dot_out = Some(range_dot);
+                range_na_out = Some(range_na);
+            });
+
+        Self {
+            handle,
+            venue_icon_node: venue_icon_out.expect("venue icon"),
+            symbol_node: symbol_out.expect("symbol"),
+            route_node: route_out.expect("route"),
+            divider_node: divider_out.expect("divider"),
+            label_nodes: labels_out.expect("labels"),
+            value_nodes: values_out.expect("values"),
+            range_track: range_track_out.expect("range track"),
+            range_fill_clip: range_fill_clip_out.expect("range fill clip"),
+            range_fill: range_fill_out.expect("range fill"),
+            range_dot: range_dot_out.expect("range dot"),
+            range_na: range_na_out.expect("range na"),
+            last_icon: None,
+            last_symbol: SmolStr::new_static(""),
+            last_route: SmolStr::new_static(""),
+            last_dir: None,
+            last_status_tone: 0,
+            last_range: None,
+            last_labels: last_labels.clone(),
+            applied_labels: last_labels,
+            last_values: std::array::from_fn(|_| SmolStr::new_static("")),
+        }
+    }
+
+    pub const fn root(&self) -> Option<NodeId> {
+        if self.handle.is_visible() {
+            Some(self.handle.root())
+        } else {
+            None
+        }
+    }
+
+    pub const fn is_visible(&self) -> bool {
+        self.handle.is_visible()
+    }
+
+    pub const fn label_nodes(&self) -> Option<&[NodeId; HOVER_CARD_KV_ROW_COUNT]> {
+        if self.handle.is_visible() {
+            Some(&self.label_nodes)
+        } else {
+            None
+        }
+    }
+
+    pub const fn value_nodes(&self) -> Option<&[NodeId; 11]> {
+        if self.handle.is_visible() {
+            Some(&self.value_nodes)
+        } else {
+            None
+        }
+    }
+
+    pub const fn range_track_node(&self) -> Option<NodeId> {
+        if self.handle.is_visible() {
+            Some(self.range_track)
+        } else {
+            None
+        }
+    }
+
+    pub const fn range_fill_clip_node(&self) -> Option<NodeId> {
+        if self.handle.is_visible() {
+            Some(self.range_fill_clip)
+        } else {
+            None
+        }
+    }
+
+    pub const fn range_fill_node(&self) -> Option<NodeId> {
+        if self.handle.is_visible() {
+            Some(self.range_fill)
+        } else {
+            None
+        }
+    }
+
+    pub const fn range_dot_node(&self) -> Option<NodeId> {
+        if self.handle.is_visible() {
+            Some(self.range_dot)
+        } else {
+            None
+        }
+    }
+
+    pub fn update_labels(&mut self, window: &mut Window, theme: &Theme, labels: HoverCardLabels) {
+        let next = [
+            labels.price,
+            labels.open,
+            labels.high,
+            labels.low,
+            labels.amplitude,
+            labels.range,
+            labels.volume,
+            labels.notional,
+            labels.mark_price,
+            labels.index_price,
+            labels.updated,
+            labels.status,
+        ];
+        let lbl_ts = hc_meta_style(theme, theme.palette.text_muted, TextAlign::Start);
+        let visible = self.handle.is_visible() && window.is_alive(self.handle.root());
+        for (idx, text) in next.into_iter().enumerate() {
+            if self.last_labels[idx] != text {
+                self.last_labels[idx] = text.clone();
+            }
+            if visible && self.applied_labels[idx] != text {
+                self.applied_labels[idx] = text.clone();
+                window.set_text_content_paint_only(
+                    self.label_nodes[idx],
+                    TextContent::styled(text, lbl_ts.clone()),
+                );
+            }
+        }
+    }
+
+    pub fn apply_theme(&mut self, window: &mut Window, theme: &Theme) {
+        if !window.is_alive(self.handle.root()) {
+            return;
+        }
+        self.handle.apply_theme(window, theme);
+        let _ = window.set_visual_style(
+            self.divider_node,
+            VisualStyle::default().with_background(theme.palette.divider),
+        );
+        let _ = window.set_visual_style(
+            self.range_track,
+            VisualStyle::default()
+                .with_background(theme.palette.divider)
+                .with_radius(theme.radius.pill),
+        );
+        let _ = window.set_visual_style(
+            self.range_dot,
+            VisualStyle::default()
+                .with_background(theme.palette.text_primary)
+                .with_radius(theme.radius.pill),
+        );
+        if let Some(icon) = self.last_icon {
+            Icon::new(icon)
+                .size(IconSize::Xs.px())
+                .color(theme.palette.text_secondary)
+                .update_node(window, self.venue_icon_node, theme.palette.text_secondary);
+        }
+        window.set_text_content_paint_only(
+            self.symbol_node,
+            TextContent::styled(
+                self.last_symbol.clone(),
+                hc_title_style(theme, theme.palette.text_primary),
+            ),
+        );
+        window.set_text_content_paint_only(
+            self.route_node,
+            TextContent::styled(
+                self.last_route.clone(),
+                hc_meta_style(theme, theme.palette.text_muted, TextAlign::Start),
+            ),
+        );
+        let lbl_ts = hc_meta_style(theme, theme.palette.text_muted, TextAlign::Start);
+        for (idx, node) in self.label_nodes.into_iter().enumerate() {
+            if self.handle.is_visible() {
+                self.applied_labels[idx] = self.last_labels[idx].clone();
+                window.set_text_content_paint_only(
+                    node,
+                    TextContent::styled(self.last_labels[idx].clone(), lbl_ts.clone()),
+                );
+            } else {
+                self.applied_labels[idx] = SmolStr::new_static("");
+                window.set_text_paint_only(node, "");
+            }
+        }
+        self.last_dir = None;
+        self.last_status_tone = u8::MAX;
+        self.last_range = None;
+        for v in &mut self.last_values {
+            *v = SmolStr::new_static("");
+        }
+    }
+
+    pub fn show(&mut self, ui: &mut UiContext<'_>, anchor: NodeId, payload: HoverCardPayload) {
+        let theme = ui.theme.clone();
+        let lbl_ts = hc_meta_style(&theme, theme.palette.text_muted, TextAlign::Start);
+        for (idx, node) in self.label_nodes.into_iter().enumerate() {
+            if self.applied_labels[idx] != self.last_labels[idx] {
+                self.applied_labels[idx] = self.last_labels[idx].clone();
+                ui.window.set_text_content_paint_only(
+                    node,
+                    TextContent::styled(self.last_labels[idx].clone(), lbl_ts.clone()),
+                );
+            }
+        }
+        let dir_col = hc_direction_color(&theme, payload.direction);
+        let status_tone = if payload.status_is_error {
+            2
+        } else if payload.status_is_warn {
+            1
+        } else {
+            0
+        };
+        let status_col = match status_tone {
+            2 => theme.palette.danger,
+            1 => theme.palette.warning,
+            _ => theme.palette.success,
+        };
+
+        if self.last_icon != Some(payload.venue_icon) {
+            self.last_icon = Some(payload.venue_icon);
+            Icon::new(payload.venue_icon)
+                .size(IconSize::Xs.px())
+                .color(theme.palette.text_secondary)
+                .update_node(
+                    ui.window,
+                    self.venue_icon_node,
+                    theme.palette.text_secondary,
+                );
+        }
+        if self.last_symbol != payload.symbol {
+            self.last_symbol = payload.symbol.clone();
+            ui.window.set_text_content_paint_only(
+                self.symbol_node,
+                TextContent::styled(
+                    payload.symbol,
+                    hc_title_style(&theme, theme.palette.text_primary),
+                ),
+            );
+        }
+        if self.last_route != payload.route_window {
+            self.last_route = payload.route_window.clone();
+            ui.window.set_text_content_paint_only(
+                self.route_node,
+                TextContent::styled(
+                    payload.route_window,
+                    hc_meta_style(&theme, theme.palette.text_muted, TextAlign::Start),
+                ),
+            );
+        }
+        let dir_changed = self.last_dir != Some(payload.direction);
+        if dir_changed {
+            self.last_dir = Some(payload.direction);
+            let _ = ui.window.set_visual_style(
+                self.range_fill,
+                VisualStyle::default().with_background(dir_col),
+            );
+        }
+        if dir_changed || self.last_values[0] != payload.price_and_pct {
+            self.last_values[0] = payload.price_and_pct.clone();
+            ui.window.set_text_content_paint_only(
+                self.value_nodes[0],
+                TextContent::styled(payload.price_and_pct, hc_value_style(&theme, dir_col)),
+            );
+        }
+        let prim_ts = hc_value_style(&theme, theme.palette.text_primary);
+        let sec_ts = hc_value_style(&theme, theme.palette.text_secondary);
+        let middle = [
+            (1, payload.open, &sec_ts),
+            (2, payload.high, &sec_ts),
+            (3, payload.low, &sec_ts),
+            (4, payload.amplitude, &sec_ts),
+            (5, payload.volume, &prim_ts),
+            (6, payload.notional, &prim_ts),
+            (7, payload.mark_price, &sec_ts),
+            (8, payload.index_price, &sec_ts),
+            (9, payload.updated, &sec_ts),
+        ];
+        for (idx, text, ts) in middle {
+            if self.last_values[idx] != text {
+                self.last_values[idx] = text.clone();
+                ui.window.set_text_content_paint_only(
+                    self.value_nodes[idx],
+                    TextContent::styled(text, ts.clone()),
+                );
+            }
+        }
+        if self.last_status_tone != status_tone || self.last_values[10] != payload.status_text {
+            self.last_status_tone = status_tone;
+            self.last_values[10] = payload.status_text.clone();
+            ui.window.set_text_content_paint_only(
+                self.value_nodes[10],
+                TextContent::styled(payload.status_text, hc_value_style(&theme, status_col)),
+            );
+        }
+        let range_changed = match (self.last_range, payload.range_ratio) {
+            (Some(a), Some(b)) => (a - b).abs() > 0.002,
+            (None, None) => false,
+            _ => true,
+        };
+        if range_changed || dir_changed {
+            self.last_range = payload.range_ratio;
+            self.apply_range_visuals(ui.window, &theme, payload.range_ratio);
+        }
+
+        self.handle.show_anchored(ui.window, anchor, &theme);
+    }
+
+    fn apply_range_visuals(&self, window: &mut Window, theme: &Theme, range_ratio: Option<f32>) {
+        if let Some(ratio) = range_ratio {
+            let r = ratio.clamp(0.0, 1.0);
+            let fill_w = (RANGE_TRACK_WIDTH_PX * r).clamp(2.0, RANGE_TRACK_WIDTH_PX);
+            let fill_tx = fill_w - RANGE_TRACK_WIDTH_PX;
+            let dot_x = ((RANGE_TRACK_WIDTH_PX - HOVER_CARD_RANGE_DOT_PX) * r)
+                .clamp(0.0, RANGE_TRACK_WIDTH_PX - HOVER_CARD_RANGE_DOT_PX);
+            window.set_motion_scalar(self.range_track, PropertyKind::Opacity, 1.0);
+            window.set_motion_scalar(self.range_fill, PropertyKind::Opacity, 1.0);
+            window.set_motion_scalar(self.range_fill, PropertyKind::TranslateX, fill_tx);
+            window.set_motion_scalar(self.range_dot, PropertyKind::TranslateX, dot_x);
+            window.set_motion_scalar(self.range_dot, PropertyKind::Opacity, 1.0);
+            window.set_text_paint_only(self.range_na, "");
+        } else {
+            window.set_motion_scalar(self.range_track, PropertyKind::Opacity, 0.0);
+            window.set_motion_scalar(self.range_fill, PropertyKind::Opacity, 0.0);
+            window.set_motion_scalar(self.range_dot, PropertyKind::Opacity, 0.0);
+            window.set_text_content_paint_only(
+                self.range_na,
+                TextContent::styled(
+                    SmolStr::new_static("--"),
+                    hc_value_style(theme, theme.palette.text_muted),
+                ),
+            );
+        }
+    }
+
+    pub fn hide(&mut self, window: &mut Window, theme: &Theme) {
+        self.handle.hide(window, theme);
+    }
+
+    pub fn unmount(&mut self, window: &mut Window) {
+        self.handle.unmount(window);
+    }
 }

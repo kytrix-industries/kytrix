@@ -97,9 +97,4 @@ impl LinuxA11yAdapter {
     pub fn drain_actions(&mut self) -> Vec<ActionRequest> {
         std::mem::take(&mut *self.actions.lock())
     }
-
-    #[cfg(test)]
-    pub(crate) fn set_activated_for_test(&self, active: bool) {
-        self.activated.store(active, Ordering::SeqCst);
-    }
 }

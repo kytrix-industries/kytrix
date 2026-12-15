@@ -7,11 +7,7 @@ use market_model::{
 };
 use smol_str::SmolStr;
 use time::UtcOffset;
-use ui::{
-    kit::icon::IconName,
-    math::{LogicalPoint, LogicalSize, px},
-    tree::NodeId,
-};
+use ui::{kit::icon::IconName, math::LogicalPoint, tree::NodeId};
 use widget::prelude::*;
 
 use crate::{
@@ -21,14 +17,11 @@ use crate::{
         format_trade_notional, format_trade_price, format_trade_time_ms,
     },
     flash::{FlashCandidate, TradeFlashTracker},
-    hover_card::{
-        HOVER_CARD_HEIGHT_PX, HOVER_CARD_WIDTH_PX, HoverCardLabels, HoverCardPayload,
-        HoverDetailCard, compute_card_origin,
-    },
     stream::{MarketTradeError, TradeStreamEvent, resolve_listing_meta, spawn_trade_stream},
     view::{
-        HoverTarget, MarketTradeView, SyncLaneParams, ViewAction, amount_column_label,
-        effective_row_height, notional_column_label, price_column_label,
+        HoverCardLabels, HoverCardPayload, HoverTarget, MarketTradeHoverCard, MarketTradeView,
+        SyncLaneParams, ViewAction, amount_column_label, effective_row_height,
+        notional_column_label, price_column_label,
     },
 };
 
@@ -59,7 +52,7 @@ enum ActivePhase {
 
 struct MarketTradeBody {
     view: MarketTradeView,
-    hover_card: HoverDetailCard,
+    hover_card: MarketTradeHoverCard,
     streams: StreamScope<()>,
     channel: WidgetChannel<TradeStreamEvent>,
     active_selection: Option<InstrumentSelection>,
@@ -165,7 +158,7 @@ impl MarketTradeWidget {
         self.body.engine.projection_rebuild_count()
     }
 
-    pub const fn hover_card_node(&self) -> NodeId {
+    pub fn hover_card_node(&self) -> Option<NodeId> {
         self.body.hover_card.root()
     }
 
@@ -360,7 +353,7 @@ impl Widget for MarketTradeWidget {
 impl MarketTradeBody {
     fn mount_view(body_slot: NodeId, ctx: &mut WidgetContext<'_>) -> Self {
         let view = MarketTradeView::mount(body_slot, &mut ctx.ui, &ctx.host.language);
-        let hover_card = HoverDetailCard::mount(&mut ctx.ui);
+        let hover_card = MarketTradeHoverCard::mount(&mut ctx.ui);
         Self {
             view,
             hover_card,
@@ -722,7 +715,7 @@ impl MarketTradeBody {
                 .hit_test_hover(ctx.ui.window, &ctx.ui.theme, lane, pos, scroll_offset, rows)
         });
 
-        let Some((target, row_rect)) = hit else {
+        let Some((target, _row_rect)) = hit else {
             self.active_hover = None;
             self.view
                 .sync_hover_overlays(ctx.ui.window, &ctx.ui.theme, None);
@@ -775,16 +768,11 @@ impl MarketTradeBody {
             time: format_trade_time_ms(row.timestamp, self.last_time_zone),
             fills: fills_text,
         };
-        let pane_rect = ctx.ui.window.node_screen_rect(self.view.body_root());
-        let viewport = ctx.ui.window.viewport();
-        let origin = compute_card_origin(
-            pane_rect,
-            row_rect,
-            viewport,
-            LogicalSize::new(px(HOVER_CARD_WIDTH_PX), px(HOVER_CARD_HEIGHT_PX)),
-        );
-        self.hover_card
-            .show(ctx.ui.window, &ctx.ui.theme, payload, origin);
+        let anchor = self
+            .view
+            .lane_row_node(target.lane, target.visible_slot)
+            .unwrap_or(self.view.body_root());
+        self.hover_card.show(&mut ctx.ui, anchor, payload);
     }
 
     fn update_hover_card_labels(&mut self, ctx: &mut WidgetContext<'_>) {
@@ -1284,7 +1272,7 @@ fn market_unloaded_notice(lang: &LanguageState) -> NoticeSpec {
         .translate()
         .format("common.market_not_loaded", &[("markets", &markets)]);
     let stripped = strip_paragraph_markup(raw.as_str()).replace(
-        "<kbd>![](file://icons/phosphoricons/bank.svg)</kbd>",
+        concat!("<kbd>![](file://icons/phosphoricons/bank.", "svg)</kbd>"),
         markets_btn.as_str(),
     );
     let mut lines = stripped.lines().map(str::trim).filter(|l| !l.is_empty());

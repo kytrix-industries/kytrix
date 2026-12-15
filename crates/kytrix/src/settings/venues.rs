@@ -1,13 +1,21 @@
-use std::sync::{Arc, mpsc::Sender};
+use std::{
+    rc::Rc,
+    sync::{Arc, mpsc::Sender},
+};
 
 use config::{AppConfig, BinanceSpotHttpOrigin, BinanceSpotWsOrigin, LongbridgeRegion, OkxRegion};
 use i18n::Locale;
 use smol_str::SmolStr;
 use ui::{
     controls::{
-        button::{Button, ButtonTone, SegmentedControl, SegmentedOption},
+        button::{Button, ButtonTone},
         feedback::{AlertBanner, AlertTone, Badge, BadgeTone},
+        forms::{FormField, SectionCard, SettingRow},
+        input::SecretInput,
+        overlay::{ConfirmDialog, ModalHandle, ModalPreset, ModalShell},
+        select::{Select, SelectOption},
     },
+    interaction::{EventPhase, Propagation, RoutedEvent},
     kit::{context::UiContext, icon::IconName, surface::Separator},
     math::px,
     style::{LayoutStyle, VisualStyle},
@@ -17,17 +25,9 @@ use ui::{
 use zeroize::Zeroizing;
 
 use super::{
-    ActionQueue, AsyncResult, FocusRegistry, FocusedField, SecretFieldSpec, SettingsAction,
-    SettingsContext, SettingsEvent, SubModal, mount_secret_field, mount_section_card,
-    mount_setting_row, mount_submodal_frame, push_action, strip_html_paragraph,
+    ActionQueue, AsyncResult, FocusRegistry, FocusedField, SettingsAction, SettingsContext,
+    SettingsEvent, SubModal, push_action, strip_html_paragraph,
 };
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum LongbridgeField {
-    AppKey,
-    AppSecret,
-    AccessToken,
-}
 
 #[derive(Clone, Debug)]
 pub enum VenueAction {
@@ -39,7 +39,6 @@ pub enum VenueAction {
     LbDraftAppKey(SmolStr),
     LbDraftAppSecret(SmolStr),
     LbDraftAccessToken(SmolStr),
-    LbToggleReveal(LongbridgeField),
     SaveLongbridgeCredentials,
     RequestClearLongbridgeCredentials,
     ConfirmClearLongbridgeCredentials,
@@ -49,9 +48,6 @@ pub struct LongbridgeCredentialsDraft {
     pub app_key: Zeroizing<String>,
     pub app_secret: Zeroizing<String>,
     pub access_token: Zeroizing<String>,
-    pub reveal_app_key: bool,
-    pub reveal_app_secret: bool,
-    pub reveal_access_token: bool,
     pub loading: bool,
     pub saving: bool,
     pub error: Option<SmolStr>,
@@ -63,9 +59,6 @@ impl Default for LongbridgeCredentialsDraft {
             app_key: Zeroizing::new(String::new()),
             app_secret: Zeroizing::new(String::new()),
             access_token: Zeroizing::new(String::new()),
-            reveal_app_key: false,
-            reveal_app_secret: false,
-            reveal_access_token: false,
             loading: false,
             saving: false,
             error: None,
@@ -184,20 +177,6 @@ pub(super) fn apply_action(
             if let Some(SubModal::LongbridgeCredentials(draft)) = sub_modal {
                 draft.access_token = Zeroizing::new(val.to_string());
                 draft.error = None;
-            }
-            Ok(())
-        }
-        VenueAction::LbToggleReveal(field) => {
-            if let Some(SubModal::LongbridgeCredentials(draft)) = sub_modal {
-                match field {
-                    LongbridgeField::AppKey => draft.reveal_app_key = !draft.reveal_app_key,
-                    LongbridgeField::AppSecret => {
-                        draft.reveal_app_secret = !draft.reveal_app_secret;
-                    }
-                    LongbridgeField::AccessToken => {
-                        draft.reveal_access_token = !draft.reveal_access_token;
-                    }
-                }
             }
             Ok(())
         }
@@ -327,20 +306,17 @@ pub(super) fn mount_venues(
     actions: &ActionQueue,
 ) {
     let tr = ctx.tr;
+    let sp = ui.theme.spacing;
     let public_note = tr.text("shell.settings.venues_public_note");
 
-    let binance_card = mount_section_card(
-        ui,
-        parent,
-        Some(tr.text("venue.binance")),
-        Some(public_note.clone()),
-    );
-    let http_slot = mount_setting_row(
-        ui,
-        binance_card,
-        tr.text("settings_ui.market_participants.http_api_endpoint"),
-        Some(SmolStr::new_static(cfg.venues.binance_spot_http.as_str())),
-    );
+    let binance_card = SectionCard::new()
+        .title(tr.text("venue.binance"))
+        .description(public_note.clone())
+        .mount(ui, parent);
+    let (_, http_slot) =
+        SettingRow::new(tr.text("settings_ui.market_participants.http_api_endpoint"))
+            .description(SmolStr::new_static(cfg.venues.binance_spot_http.as_str()))
+            .mount(ui, binance_card);
     let http_selected = match cfg.venues.binance_spot_http {
         BinanceSpotHttpOrigin::Api => 0,
         BinanceSpotHttpOrigin::Api1 => 1,
@@ -349,17 +325,18 @@ pub(super) fn mount_venues(
         BinanceSpotHttpOrigin::Api4 => 4,
     };
     let http_actions = actions.clone();
-    SegmentedControl::new(
+    Select::new(
         vec![
-            SegmentedOption::new("api", "api"),
-            SegmentedOption::new("api1", "api1"),
-            SegmentedOption::new("api2", "api2"),
-            SegmentedOption::new("api3", "api3"),
-            SegmentedOption::new("api4", "api4"),
+            SelectOption::new("api", "api.binance.com"),
+            SelectOption::new("api1", "api1.binance.com"),
+            SelectOption::new("api2", "api2.binance.com"),
+            SelectOption::new("api3", "api3.binance.com"),
+            SelectOption::new("api4", "api4.binance.com"),
         ],
-        http_selected,
+        Some(http_selected),
     )
-    .size(ControlSize::Xs)
+    .size(ControlSize::Sm)
+    .width(px(196.0))
     .mount_with(ui, http_slot, move |idx| {
         let next = match idx {
             0 => BinanceSpotHttpOrigin::Api,
@@ -376,25 +353,24 @@ pub(super) fn mount_venues(
 
     Separator::horizontal().mount(ui, binance_card);
 
-    let ws_slot = mount_setting_row(
-        ui,
-        binance_card,
-        tr.text("settings_ui.market_participants.websocket_api_endpoint"),
-        Some(SmolStr::new_static(cfg.venues.binance_spot_ws.as_str())),
-    );
+    let (_, ws_slot) =
+        SettingRow::new(tr.text("settings_ui.market_participants.websocket_api_endpoint"))
+            .description(SmolStr::new_static(cfg.venues.binance_spot_ws.as_str()))
+            .mount(ui, binance_card);
     let ws_selected = match cfg.venues.binance_spot_ws {
         BinanceSpotWsOrigin::Port9443 => 0,
         BinanceSpotWsOrigin::Port443 => 1,
     };
     let ws_actions = actions.clone();
-    SegmentedControl::new(
+    Select::new(
         vec![
-            SegmentedOption::new("9443", ":9443"),
-            SegmentedOption::new("443", ":443"),
+            SelectOption::new("9443", "stream.binance.com:9443"),
+            SelectOption::new("443", "stream.binance.com:443"),
         ],
-        ws_selected,
+        Some(ws_selected),
     )
     .size(ControlSize::Sm)
+    .width(px(196.0))
     .mount_with(ui, ws_slot, move |idx| {
         let next = if idx == 0 {
             BinanceSpotWsOrigin::Port9443
@@ -407,42 +383,38 @@ pub(super) fn mount_venues(
         );
     });
 
-    let okx_card = mount_section_card(
-        ui,
-        parent,
-        Some(tr.text("venue.okx")),
-        Some(public_note.clone()),
-    );
-    let okx_slot = mount_setting_row(
-        ui,
-        okx_card,
-        tr.text("settings_ui.market_participants.service_region"),
-        Some(tr.text("settings_ui.market_participants.service_region_description")),
-    );
+    let okx_card = SectionCard::new()
+        .title(tr.text("venue.okx"))
+        .description(public_note.clone())
+        .mount(ui, parent);
+    let (_, okx_slot) = SettingRow::new(tr.text("settings_ui.market_participants.service_region"))
+        .description(tr.text("settings_ui.market_participants.service_region_description"))
+        .mount(ui, okx_card);
     let okx_selected = match cfg.venues.okx_region {
         OkxRegion::Global => 0,
         OkxRegion::UnitedStatesAustralia => 1,
         OkxRegion::Europe => 2,
     };
     let okx_actions = actions.clone();
-    SegmentedControl::new(
+    Select::new(
         vec![
-            SegmentedOption::new(
+            SelectOption::new(
                 "global",
                 tr.text("settings_ui.market_participants.service_region_global"),
             ),
-            SegmentedOption::new(
+            SelectOption::new(
                 "us-au",
                 tr.text("settings_ui.market_participants.service_region_us_au"),
             ),
-            SegmentedOption::new(
+            SelectOption::new(
                 "eu",
                 tr.text("settings_ui.market_participants.service_region_eu"),
             ),
         ],
-        okx_selected,
+        Some(okx_selected),
     )
-    .size(ControlSize::Xs)
+    .size(ControlSize::Sm)
+    .width(px(196.0))
     .mount_with(ui, okx_slot, move |idx| {
         let next = match idx {
             0 => OkxRegion::Global,
@@ -455,32 +427,33 @@ pub(super) fn mount_venues(
         );
     });
 
-    let lb_card = mount_section_card(ui, parent, Some(tr.text("venue.longbridge")), None);
-    let lb_region_slot = mount_setting_row(
-        ui,
-        lb_card,
-        tr.text("settings_ui.market_participants.service_region"),
-        Some(tr.text("settings_ui.market_participants.service_region_description")),
-    );
+    let lb_card = SectionCard::new()
+        .title(tr.text("venue.longbridge"))
+        .mount(ui, parent);
+    let (_, lb_region_slot) =
+        SettingRow::new(tr.text("settings_ui.market_participants.service_region"))
+            .description(tr.text("settings_ui.market_participants.service_region_description"))
+            .mount(ui, lb_card);
     let lb_selected = match cfg.venues.longbridge_region {
         LongbridgeRegion::Global => 0,
         LongbridgeRegion::China => 1,
     };
     let lb_region_actions = actions.clone();
-    SegmentedControl::new(
+    Select::new(
         vec![
-            SegmentedOption::new(
+            SelectOption::new(
                 "global",
                 tr.text("settings_ui.market_participants.service_region_global"),
             ),
-            SegmentedOption::new(
+            SelectOption::new(
                 "china",
                 tr.text("settings_ui.market_participants.service_region_china"),
             ),
         ],
-        lb_selected,
+        Some(lb_selected),
     )
     .size(ControlSize::Sm)
+    .width(px(196.0))
     .mount_with(ui, lb_region_slot, move |idx| {
         let next = if idx == 0 {
             LongbridgeRegion::Global
@@ -502,15 +475,12 @@ pub(super) fn mount_venues(
         (false, Locale::En) => SmolStr::new_static("Not configured"),
         (false, Locale::ZhCn) => SmolStr::new_static("未配置"),
     };
-    let cred_slot = mount_setting_row(
-        ui,
-        lb_card,
-        tr.text("settings_ui.market_participants.credentials"),
-        Some(tr.text("settings_ui.market_participants.longbridge_credentials_title")),
-    );
+    let (_, cred_slot) = SettingRow::new(tr.text("settings_ui.market_participants.credentials"))
+        .description(tr.text("settings_ui.market_participants.longbridge_credentials_title"))
+        .mount(ui, lb_card);
     Badge::new(status_text)
         .tone(if configured {
-            BadgeTone::Up
+            BadgeTone::Success
         } else {
             BadgeTone::Warning
         })
@@ -541,7 +511,9 @@ pub(super) fn mount_venues(
         });
 
     for venue_key in ["venue.hyperliquid", "venue.polymarket"] {
-        let card = mount_section_card(ui, parent, Some(tr.text(venue_key)), None);
+        let card = SectionCard::new()
+            .title(tr.text(venue_key))
+            .mount(ui, parent);
         let row = ui.mount_box(
             card,
             LayoutStyle::default()
@@ -549,7 +521,7 @@ pub(super) fn mount_venues(
                 .width_percent(1.0)
                 .align_center()
                 .justify_between()
-                .gap(px(10.0), px(0.0)),
+                .gap(sp.md, px(0.0)),
             VisualStyle::default(),
         );
         ui.mount_text(
@@ -563,27 +535,49 @@ pub(super) fn mount_venues(
             Locale::En => SmolStr::new_static("Public API"),
             Locale::ZhCn => SmolStr::new_static("公开行情"),
         };
-        Badge::new(active_label).tone(BadgeTone::Up).mount(ui, row);
+        Badge::new(active_label)
+            .tone(BadgeTone::Success)
+            .mount(ui, row);
     }
 }
 
 pub(super) fn mount_longbridge_editor_dialog(
     ui: &mut UiContext<'_>,
-    overlay_root: NodeId,
+    draft: &LongbridgeCredentialsDraft,
+    ctx: &SettingsContext<'_>,
+    focus: &mut FocusRegistry,
+    actions: &ActionQueue,
+) -> ModalHandle {
+    let tr = ctx.tr;
+    let dismiss_actions = actions.clone();
+    let handle =
+        ModalShell::new(tr.text("settings_ui.market_participants.longbridge_credentials_title"))
+            .preset(ModalPreset::Form)
+            .width(px(520.0))
+            .dismissible(!draft.saving)
+            .show_close_button(!draft.saving)
+            .show_footer(true)
+            .mount(
+                ui,
+                Some(Box::new(move |_, _| {
+                    push_action(&dismiss_actions, SettingsAction::DismissSubModal);
+                })),
+            );
+    let footer = handle.footer().expect("longbridge editor footer");
+    mount_longbridge_editor_contents(ui, handle.body(), footer, draft, ctx, focus, actions);
+    handle
+}
+
+pub(super) fn mount_longbridge_editor_contents(
+    ui: &mut UiContext<'_>,
+    body: NodeId,
+    footer: NodeId,
     draft: &LongbridgeCredentialsDraft,
     ctx: &SettingsContext<'_>,
     focus: &mut FocusRegistry,
     actions: &ActionQueue,
 ) {
     let tr = ctx.tr;
-    let (body, footer) = mount_submodal_frame(
-        ui,
-        overlay_root,
-        tr.text("settings_ui.market_participants.longbridge_credentials_title"),
-        px(440.0),
-        !draft.saving,
-        actions,
-    );
 
     if draft.loading {
         ui.mount_text(
@@ -599,63 +593,45 @@ pub(super) fn mount_longbridge_editor_dialog(
         AlertBanner::new(err.clone(), AlertTone::Danger).mount(ui, body);
     }
 
-    mount_credential_field_block(
+    mount_credential_secret_field(
         ui,
         body,
-        CredentialFieldSpec {
+        CredentialSecretSpec {
             label: tr.text("settings_ui.market_participants.app_key"),
-            secret: SecretFieldSpec {
-                field: FocusedField::LongbridgeAppKey,
-                value: draft.app_key.as_str(),
-                revealed: draft.reveal_app_key,
-                placeholder: tr.text("settings_ui.market_participants.enter_app_key"),
-                invalid: false,
-                toggle_reveal: SettingsAction::Venue(VenueAction::LbToggleReveal(
-                    LongbridgeField::AppKey,
-                )),
-            },
+            field: FocusedField::LongbridgeAppKey,
+            value: draft.app_key.as_str(),
+            placeholder: tr.text("settings_ui.market_participants.enter_app_key"),
+            loading: draft.loading,
         },
         focus,
         actions,
         |v| SettingsAction::Venue(VenueAction::LbDraftAppKey(v)),
     );
 
-    mount_credential_field_block(
+    mount_credential_secret_field(
         ui,
         body,
-        CredentialFieldSpec {
+        CredentialSecretSpec {
             label: tr.text("settings_ui.market_participants.app_secret"),
-            secret: SecretFieldSpec {
-                field: FocusedField::LongbridgeAppSecret,
-                value: draft.app_secret.as_str(),
-                revealed: draft.reveal_app_secret,
-                placeholder: tr.text("settings_ui.market_participants.enter_app_secret"),
-                invalid: false,
-                toggle_reveal: SettingsAction::Venue(VenueAction::LbToggleReveal(
-                    LongbridgeField::AppSecret,
-                )),
-            },
+            field: FocusedField::LongbridgeAppSecret,
+            value: draft.app_secret.as_str(),
+            placeholder: tr.text("settings_ui.market_participants.enter_app_secret"),
+            loading: draft.loading,
         },
         focus,
         actions,
         |v| SettingsAction::Venue(VenueAction::LbDraftAppSecret(v)),
     );
 
-    mount_credential_field_block(
+    mount_credential_secret_field(
         ui,
         body,
-        CredentialFieldSpec {
+        CredentialSecretSpec {
             label: tr.text("settings_ui.market_participants.access_token"),
-            secret: SecretFieldSpec {
-                field: FocusedField::LongbridgeAccessToken,
-                value: draft.access_token.as_str(),
-                revealed: draft.reveal_access_token,
-                placeholder: tr.text("settings_ui.market_participants.enter_access_token"),
-                invalid: false,
-                toggle_reveal: SettingsAction::Venue(VenueAction::LbToggleReveal(
-                    LongbridgeField::AccessToken,
-                )),
-            },
+            field: FocusedField::LongbridgeAccessToken,
+            value: draft.access_token.as_str(),
+            placeholder: tr.text("settings_ui.market_participants.enter_access_token"),
+            loading: draft.loading,
         },
         focus,
         actions,
@@ -686,81 +662,94 @@ pub(super) fn mount_longbridge_editor_dialog(
 
 pub(super) fn mount_clear_longbridge_dialog(
     ui: &mut UiContext<'_>,
-    overlay_root: NodeId,
     ctx: &SettingsContext<'_>,
     actions: &ActionQueue,
-) {
+) -> ModalHandle {
     let tr = ctx.tr;
-    let (body, footer) = mount_submodal_frame(
-        ui,
-        overlay_root,
-        tr.text("settings_ui.market_participants.clear_credentials_title"),
-        px(400.0),
-        true,
-        actions,
-    );
-
     let title = tr.text("settings_ui.market_participants.longbridge_credentials_title");
     let msg = strip_html_paragraph(tr.format(
         "settings_ui.market_participants.clear_credentials_message",
         &[("title", &title)],
     ));
-    ui.mount_text(
-        body,
-        msg,
-        TextRole::Body,
-        ui.theme.palette.text_secondary,
-        LayoutStyle::default(),
-    );
-
-    let cancel_actions = actions.clone();
-    Button::new(tr.text("common.cancel"))
-        .tone(ButtonTone::Default)
-        .size(ControlSize::Sm)
-        .mount_with(ui, footer, move || {
-            push_action(&cancel_actions, SettingsAction::DismissSubModal);
-        });
-
     let confirm_actions = actions.clone();
-    Button::new(tr.text("settings_ui.market_participants.clear_credentials"))
-        .tone(ButtonTone::Danger)
-        .size(ControlSize::Sm)
-        .mount_with(ui, footer, move || {
-            push_action(
-                &confirm_actions,
-                SettingsAction::Venue(VenueAction::ConfirmClearLongbridgeCredentials),
-            );
-        });
+    let dismiss_actions = actions.clone();
+    ConfirmDialog::new(tr.text("settings_ui.market_participants.clear_credentials_title"))
+        .description(msg)
+        .confirm_label(
+            tr.text("settings_ui.market_participants.clear_credentials"),
+            ButtonTone::Danger,
+        )
+        .cancel_label(tr.text("common.cancel"))
+        .mount_with(
+            ui,
+            move || {
+                push_action(
+                    &confirm_actions,
+                    SettingsAction::Venue(VenueAction::ConfirmClearLongbridgeCredentials),
+                );
+            },
+            || {},
+            Some(Box::new(move |_, _| {
+                push_action(&dismiss_actions, SettingsAction::DismissSubModal);
+            })),
+        )
 }
 
-struct CredentialFieldSpec<'a> {
+struct CredentialSecretSpec<'a> {
     label: SmolStr,
-    secret: SecretFieldSpec<'a>,
+    field: FocusedField,
+    value: &'a str,
+    placeholder: SmolStr,
+    loading: bool,
 }
 
-fn mount_credential_field_block(
+fn mount_credential_secret_field(
     ui: &mut UiContext<'_>,
     parent: NodeId,
-    spec: CredentialFieldSpec<'_>,
+    spec: CredentialSecretSpec<'_>,
     focus: &mut FocusRegistry,
     actions: &ActionQueue,
     make_change: impl Fn(SmolStr) -> SettingsAction + 'static,
 ) {
-    let CredentialFieldSpec { label, secret } = spec;
-    let block = ui.mount_box(
-        parent,
-        LayoutStyle::default()
-            .column()
-            .width_percent(1.0)
-            .gap(px(0.0), px(4.0)),
-        VisualStyle::default(),
-    );
-    ui.mount_text(
-        block,
-        label,
-        TextRole::Label,
-        ui.theme.palette.text_primary,
-        LayoutStyle::default(),
-    );
-    mount_secret_field(ui, block, secret, focus, actions, make_change);
+    let form_field = FormField::new(spec.label).required(true).mount(ui, parent);
+    let field = spec.field;
+    let change_actions = Rc::clone(actions);
+    let submit_actions = Rc::clone(actions);
+    let handle = SecretInput::new(spec.value)
+        .placeholder(spec.placeholder)
+        .size(ControlSize::Sm)
+        .loading(spec.loading)
+        .focused(focus.is_focused(field))
+        .mount_with(
+            ui,
+            form_field.slot(),
+            move |next| {
+                push_action(&change_actions, SettingsAction::FocusField(field));
+                push_action(&change_actions, make_change(next));
+            },
+            move |_| {
+                push_action(
+                    &submit_actions,
+                    SettingsAction::Venue(VenueAction::SaveLongbridgeCredentials),
+                );
+            },
+        );
+    let text_node = handle.text_node();
+    let focus_actions = Rc::clone(actions);
+    ui.window
+        .on_event(text_node, EventPhase::Target, move |ev, _| {
+            if matches!(ev.event, RoutedEvent::FocusIn) {
+                push_action(&focus_actions, SettingsAction::FocusField(field));
+            }
+            Propagation::Continue
+        });
+    let click_actions = Rc::clone(actions);
+    ui.window
+        .on_event(handle.root(), EventPhase::Target, move |ev, _| {
+            if matches!(ev.event, RoutedEvent::PointerDown { .. }) {
+                push_action(&click_actions, SettingsAction::FocusField(field));
+            }
+            Propagation::Continue
+        });
+    focus.register(field, text_node);
 }

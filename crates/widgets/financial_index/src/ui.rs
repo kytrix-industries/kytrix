@@ -14,10 +14,10 @@ use ui::{
         numeric::NumericText,
     },
     kit::{context::UiContext, icon::IconName},
-    math::{LogicalEdges, LogicalPx, px},
+    math::{LogicalEdges, px},
     runtime::types::Dispatcher,
     style::{LayoutStyle, VisualStyle},
-    text::shaper::{TextAlign, TextOverflow, TextStyle, TextWrap},
+    text::shaper::{TextAlign, TextOverflow, TextWrap},
     theme::{ControlSize, TerminalPalette, TextRole, blend_over},
     tree::NodeId,
 };
@@ -226,6 +226,13 @@ fn render_grid(
     let pending_flashes = state.pending_flashes;
     let lang = state.lang;
 
+    let visible_range = model.visible_range();
+    let max_on_screen = (model.viewport_height.value() / GRID_LINE_HEIGHT).ceil() as usize;
+    let flash_end = visible_range
+        .start
+        .saturating_add(max_on_screen)
+        .min(visible_range.end);
+
     VirtualList::new(lang.text("widget.names.financial_index"))
         .separators(false)
         .mount(ctx, list_wrap, &model, on_scroll, |ctx, slot, line_idx| {
@@ -240,11 +247,16 @@ fn render_grid(
                     .overflow_hidden(),
                 VisualStyle::default(),
             );
+            let line_visible = line_idx >= visible_range.start && line_idx < flash_end;
             for col in 0..cols {
                 let item_idx = line_idx * cols + col;
                 if let Some(selected) = selection.get(item_idx) {
                     let quote = quotes.get(&selected.topic).copied();
-                    let flash = pending_flashes.get(&selected.topic).copied();
+                    let flash = if line_visible {
+                        pending_flashes.get(&selected.topic).copied()
+                    } else {
+                        None
+                    };
                     mount_grid_card(ctx, row, selected, quote, flash, lang);
                 } else {
                     ctx.mount_box(
@@ -276,19 +288,19 @@ fn mount_grid_card(
     let (accent, card_bg, border_color, pill_bg) = match direction {
         FinancialIndexDirection::Up => (
             palette.market_up,
-            blend_over(palette.market_up_soft, palette.content),
+            blend_over(palette.market_up_soft, palette.section_card),
             palette.market_up_border,
             palette.market_up_soft,
         ),
         FinancialIndexDirection::Down => (
             palette.market_down,
-            blend_over(palette.market_down_soft, palette.content),
+            blend_over(palette.market_down_soft, palette.section_card),
             palette.market_down_border,
             palette.market_down_soft,
         ),
         FinancialIndexDirection::Flat => (
             palette.divider,
-            palette.content,
+            palette.section_card,
             palette.divider,
             palette.hover_veil,
         ),
@@ -305,7 +317,7 @@ fn mount_grid_card(
             .overflow_hidden(),
         VisualStyle::default()
             .with_background(card_bg)
-            .with_radius(ctx.theme.radius.panel)
+            .with_radius(ctx.theme.radius.md)
             .with_border(px(1.0), border_color),
     );
 
@@ -371,7 +383,7 @@ fn mount_grid_card(
         ctx,
         top_row,
         display_name,
-        TextRole::Label,
+        TextRole::ControlLabel,
         palette.text_primary,
         TextAlign::Start,
         true,
@@ -381,7 +393,7 @@ fn mount_grid_card(
         top_row,
         code,
         MonoTextSpec {
-            size: px(10.5),
+            role: TextRole::NumericCompact,
             weight: 500,
             color: palette.text_muted,
             align: TextAlign::End,
@@ -410,7 +422,7 @@ fn mount_grid_card(
         price_row,
         price_text,
         MonoTextSpec {
-            size: px(16.5),
+            role: TextRole::DisplayKpi,
             weight: 700,
             color: price_color,
             align: TextAlign::Start,
@@ -452,7 +464,7 @@ fn mount_grid_card(
         delta_row,
         change_text,
         MonoTextSpec {
-            size: px(11.5),
+            role: TextRole::Numeric,
             weight: 500,
             color: delta_color,
             align: TextAlign::Start,
@@ -469,14 +481,14 @@ fn mount_grid_card(
             .flex_shrink(0.0),
         VisualStyle::default()
             .with_background(pill_bg)
-            .with_radius(ctx.theme.radius.control),
+            .with_radius(ctx.theme.radius.sm),
     );
     mount_mono_text(
         ctx,
         pct_pill,
         pct_text,
         MonoTextSpec {
-            size: px(11.0),
+            role: TextRole::NumericCompact,
             weight: 600,
             color: delta_color,
             align: TextAlign::End,
@@ -492,7 +504,7 @@ fn render_table(
     state: &mut BodyRenderState<'_>,
 ) {
     let columns = build_table_columns(state.lang);
-    let row_height = ctx.theme.density.row_height;
+    let row_height = ctx.theme.chrome.row_height;
     let body_viewport_h = px((viewport_h - 26.0).max(row_height.value()));
 
     let mut model = DataGridModel::uniform(state.selection.len(), row_height, body_viewport_h);
@@ -513,6 +525,14 @@ fn render_table(
     let pending_flashes = state.pending_flashes;
     let lang = state.lang;
 
+    let visible_range = model.visible_range();
+    let max_on_screen =
+        (model.viewport_height.value() / row_height.value().max(1.0)).ceil() as usize;
+    let flash_end = visible_range
+        .start
+        .saturating_add(max_on_screen)
+        .min(visible_range.end);
+
     let grid = DataGrid::new(columns).on_scroll(on_scroll);
     let _ = grid.mount_virtual_with(
         ctx,
@@ -524,7 +544,11 @@ fn render_table(
                 return;
             };
             let quote = quotes.get(&selected.topic).copied();
-            let flash = pending_flashes.get(&selected.topic).copied();
+            let flash = if row_idx >= visible_range.start && row_idx < flash_end {
+                pending_flashes.get(&selected.topic).copied()
+            } else {
+                None
+            };
             render_table_cell(ctx, cell, selected, quote, col_idx, flash, lang);
         },
     );
@@ -571,7 +595,7 @@ fn render_table_cell(
                 ctx,
                 inner,
                 SmolStr::new(selected.name.get(lang.current())),
-                TextRole::Label,
+                TextRole::ControlLabel,
                 palette.text_primary,
                 TextAlign::Start,
                 true,
@@ -581,7 +605,7 @@ fn render_table_cell(
                 inner,
                 SmolStr::new(selected.topic.code()),
                 MonoTextSpec {
-                    size: px(10.5),
+                    role: TextRole::NumericCompact,
                     weight: 500,
                     color: palette.text_muted,
                     align: TextAlign::End,
@@ -679,7 +703,7 @@ fn mount_single_line_text(
 }
 
 struct MonoTextSpec {
-    size: LogicalPx,
+    role: TextRole,
     weight: u16,
     color: Color,
     align: TextAlign,
@@ -692,14 +716,10 @@ fn mount_mono_text(
     text: SmolStr,
     spec: MonoTextSpec,
 ) -> NodeId {
-    let mut style = TextStyle::default()
-        .with_size(spec.size)
-        .with_weight(spec.weight)
-        .with_color(spec.color)
-        .with_tabular_nums(true)
-        .with_wrap(TextWrap::NoWrap);
-    style.font_family = SmolStr::new_static("monospace");
+    let mut style = ctx.theme.text_style(spec.role, spec.color);
+    style.font_weight = spec.weight;
     style.align = spec.align;
+    style.wrap = TextWrap::NoWrap;
     style.overflow = TextOverflow::Ellipsis;
     style.max_lines = Some(1);
     let layout = if spec.grow {

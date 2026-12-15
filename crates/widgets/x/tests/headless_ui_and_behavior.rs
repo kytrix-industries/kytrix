@@ -30,7 +30,6 @@ use ui::{
     headless::HeadlessBackend,
     kit::icon::IconName,
     math::{LogicalRect, LogicalSize, px},
-    theme::Density,
 };
 use widget::{
     prelude::*,
@@ -1589,10 +1588,6 @@ fn theme_locale_timezone_resize_standard_gates_and_warm_cache_restore() {
     assert_no_visible_text_overlap(harness.window());
     harness.set_language(Locale::En);
     assert_contains_text(harness.window(), "Alice Quant reposted");
-
-    harness.set_density(Density::Compact);
-    assert_no_visible_text_overlap(harness.window());
-    harness.set_density(Density::Balanced);
 
     harness.run_standard_ui_gates();
     harness.resize(420.0, 340.0);

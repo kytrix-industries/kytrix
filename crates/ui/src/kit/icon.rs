@@ -9,7 +9,7 @@ use crate::{
     math::{LogicalPx, ScaleFactor, px},
     resources::{DecodedImage, ImageContent, ImageFit, ParsedSvg, ResourceId},
     style::LayoutStyle,
-    theme::clamp_f32,
+    theme::{IconSize, clamp_f32},
     tree::NodeId,
 };
 
@@ -194,12 +194,16 @@ pub(crate) fn rasterize_icon(name: IconName, physical_px: u32) -> Arc<DecodedIma
 
 widget_struct! {
     #[derive(Clone, Copy, Debug)]
-    pub struct Icon { size: LogicalPx = px(14.0), color: Option<Color> = None }
+    pub struct Icon { size: LogicalPx = px(16.0), color: Option<Color> = None }
     const new(name: IconName => name: IconName = name)
     setters { const size: LogicalPx; const_some color: Color; }
 }
 
 impl Icon {
+    pub const fn icon_size(mut self, size: IconSize) -> Self {
+        self.size = size.px();
+        self
+    }
     pub fn rasterize(&self, scale: ScaleFactor) -> Arc<DecodedImage> {
         let px_size = clamp_f32(
             (self.size.0.max(1.0) * scale.value().max(1.0)).round(),
@@ -230,15 +234,6 @@ impl Icon {
                 .size(self.size, self.size)
                 .flex_shrink(0.0),
         )
-    }
-    pub(crate) fn mount_physical_fill(
-        &self,
-        ctx: &mut UiContext<'_>,
-        parent: NodeId,
-        physical_px: u32,
-    ) -> NodeId {
-        let img = rasterize_icon(self.name, physical_px.max(1));
-        self.mount_sized(ctx, parent, img, LayoutStyle::default().fill())
     }
     pub fn update_node(&self, window: &mut Window, node: NodeId, fallback_color: Color) {
         if !window.is_alive(node) {

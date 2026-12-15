@@ -12,12 +12,12 @@ use ui::{
     controls::{
         button::{Button, ButtonTone, IconButton},
         feedback::{AlertBanner, AlertTone, Badge, BadgeTone, Spinner},
-        input::TextInput,
-        overlay::Dialog,
+        input::SearchInput,
+        overlay::{ModalHandle, ModalPreset, ModalShell},
         tabs::{TabBar, TabItem, TabStyle},
         virtual_list::{ScrollCallback, VirtualList, VirtualListModel},
     },
-    interaction::PopupId,
+    interaction::{EventPhase, Propagation},
     kit::{
         context::UiContext,
         icon::{Icon, IconName},
@@ -27,7 +27,7 @@ use ui::{
     runtime::types::Dispatcher,
     style::{LayoutStyle, VisualStyle},
     text::shaper::{TextOverflow, TextWrap},
-    theme::{ControlSize, SurfaceRole, TextRole},
+    theme::{ControlSize, IconSize, SurfaceRole, TextRole},
     tree::NodeId,
 };
 use widget::services::LanguageState;
@@ -66,9 +66,7 @@ pub struct DialogRenderContext<'a> {
 }
 
 struct MountedDialog {
-    scrim_node: NodeId,
-    body_slot: NodeId,
-    popup_id: PopupId,
+    handle: ModalHandle,
     active_input_node: Option<NodeId>,
     ignore_dismiss: Rc<Cell<bool>>,
     dismissed: Rc<Cell<bool>>,
@@ -174,7 +172,7 @@ impl ManageAccountsDialog {
         };
         mounted.dismissed.get()
             || !ctx.window.has_open_popups()
-            || !ctx.window.is_alive(mounted.scrim_node)
+            || !ctx.window.is_alive(mounted.handle.scrim())
     }
 
     pub fn close(&mut self, ctx: &mut UiContext<'_>) {
@@ -182,11 +180,11 @@ impl ManageAccountsDialog {
             return;
         };
         mounted.ignore_dismiss.set(true);
-        ctx.window.discard_popup(mounted.popup_id);
-        if ctx.window.is_alive(mounted.scrim_node) {
-            clear_subtree_layout_cache(ctx, mounted.scrim_node);
-            ctx.window.remove_node(mounted.scrim_node);
+        let scrim = mounted.handle.scrim();
+        if ctx.window.is_alive(scrim) {
+            clear_subtree_layout_cache(ctx, scrim);
         }
+        ctx.window.close_overlay_immediately(mounted.handle.id());
         ctx.window.mark_scene_dirty();
     }
 
@@ -203,8 +201,6 @@ impl ManageAccountsDialog {
             let (win_w, _win_h) = root_window_size(ctx);
             let dialog_w = (win_w - 40.0).clamp(360.0, 620.0);
 
-            let close_actions = Rc::clone(state.actions);
-            let close_wake = state.dispatcher.clone();
             let ignore_dismiss = Rc::new(Cell::new(false));
             let dismiss_flag = Rc::clone(&ignore_dismiss);
             let dismissed = Rc::new(Cell::new(false));
@@ -212,37 +208,43 @@ impl ManageAccountsDialog {
             let dismiss_actions = Rc::clone(state.actions);
             let dismiss_wake = state.dispatcher.clone();
 
-            let root = ctx.root();
-            let (scrim_node, body_slot, popup_id) =
-                Dialog::new(state.lang.text("widget.x.dialog_title"))
-                    .width(px(dialog_w))
-                    .cancel_label(state.lang.text("common.close"))
-                    .show_confirm(false)
-                    .dismissible(true)
-                    .mount_with(
-                        ctx,
-                        root,
-                        || {},
-                        move || {
-                            close_actions.borrow_mut().push(UiAction::CloseManageDialog);
-                            close_wake.wake();
-                        },
-                        Some(Box::new(move |_, _| {
-                            dismissed_flag.set(true);
-                            if !dismiss_flag.get() {
-                                dismiss_actions
-                                    .borrow_mut()
-                                    .push(UiAction::CloseManageDialog);
-                                dismiss_wake.wake();
-                            }
-                        })),
-                    );
-            clear_subtree_layout_cache(ctx, scrim_node);
+            let handle = ModalShell::new(state.lang.text("widget.x.dialog_title"))
+                .preset(ModalPreset::Form)
+                .width(px(dialog_w))
+                .show_footer(true)
+                .dismissible(true)
+                .mount(
+                    ctx,
+                    Some(Box::new(move |_, _| {
+                        dismissed_flag.set(true);
+                        if !dismiss_flag.get() {
+                            dismiss_actions
+                                .borrow_mut()
+                                .push(UiAction::CloseManageDialog);
+                            dismiss_wake.wake();
+                        }
+                    })),
+                );
+            if let Some(footer) = handle.footer() {
+                let pid = handle.id();
+                let close_flag = Rc::new(Cell::new(false));
+                let cf = Rc::clone(&close_flag);
+                let close_btn = Button::new(state.lang.text("common.close"))
+                    .tone(ButtonTone::Default)
+                    .size(ControlSize::Sm)
+                    .mount_with(ctx, footer, move || cf.set(true));
+                ctx.window
+                    .on_event(close_btn.root(), EventPhase::Target, move |_, win| {
+                        if close_flag.replace(false) {
+                            win.dismiss_overlay(pid);
+                        }
+                        Propagation::Continue
+                    });
+            }
+            clear_subtree_layout_cache(ctx, handle.scrim());
 
             self.mounted = Some(MountedDialog {
-                scrim_node,
-                body_slot,
-                popup_id,
+                handle,
                 active_input_node: None,
                 ignore_dismiss,
                 dismissed,
@@ -259,7 +261,7 @@ impl ManageAccountsDialog {
                     .active_input_node
                     .is_some_and(|node| ctx.window.focused_node() == Some(node));
             }
-            let body_slot = mounted.body_slot;
+            let body_slot = mounted.handle.body();
             let input_node = self.render_body(ctx, body_slot, restore_input_focus, state);
             if let Some(mounted) = self.mounted.as_mut() {
                 mounted.active_input_node = input_node;
@@ -389,7 +391,8 @@ impl ManageAccountsDialog {
             );
             let mut q_style = ctx
                 .theme
-                .text_style(TextRole::Micro, ctx.theme.palette.text_secondary);
+                .text_style(TextRole::Meta, ctx.theme.palette.text_secondary)
+                .tabular();
             q_style.wrap = TextWrap::NoWrap;
             q_style.overflow = TextOverflow::Ellipsis;
             q_style.max_lines = Some(1);
@@ -440,9 +443,8 @@ impl ManageAccountsDialog {
         let placeholder = state.lang.text("widget.x.filter_placeholder");
         let change_queue = Rc::clone(state.actions);
         let change_wake = state.dispatcher.clone();
-        let (_, filter_input_node) = TextInput::new(self.filter_text.clone())
+        let filter_input_handle = SearchInput::new(self.filter_text.clone())
             .placeholder(placeholder.clone())
-            .leading_icon(IconName::Filter)
             .size(ControlSize::Sm)
             .a11y_label(placeholder)
             .disabled(!state.signed_in || state.selections.is_none())
@@ -458,6 +460,7 @@ impl ManageAccountsDialog {
                 },
                 |_| {},
             );
+        let filter_input_node = filter_input_handle.text_node();
 
         let list_panel = ContentBox::new()
             .layout(
@@ -634,7 +637,7 @@ impl ManageAccountsDialog {
                 );
                 let mut name_style = ctx
                     .theme
-                    .text_style(TextRole::Label, ctx.theme.palette.text_primary)
+                    .text_style(TextRole::ControlLabel, ctx.theme.palette.text_primary)
                     .with_weight(600);
                 name_style.wrap = TextWrap::NoWrap;
                 name_style.overflow = TextOverflow::Ellipsis;
@@ -647,14 +650,14 @@ impl ManageAccountsDialog {
                 );
                 if verified {
                     Icon::new(IconName::CheckCircle)
-                        .size(px(12.0))
+                        .icon_size(IconSize::Xs)
                         .color(ctx.theme.palette.accent)
                         .mount(ctx, title_row);
                 }
 
                 let mut sub_style = ctx
                     .theme
-                    .text_style(TextRole::Micro, ctx.theme.palette.text_muted);
+                    .text_style(TextRole::Meta, ctx.theme.palette.text_muted);
                 sub_style.wrap = TextWrap::NoWrap;
                 sub_style.overflow = TextOverflow::Ellipsis;
                 sub_style.max_lines = Some(1);
@@ -666,7 +669,7 @@ impl ManageAccountsDialog {
                 );
 
                 let status_tone = match selection.status {
-                    XSelectionStatus::Active => BadgeTone::Up,
+                    XSelectionStatus::Active => BadgeTone::Success,
                     XSelectionStatus::Pending => BadgeTone::Warning,
                     XSelectionStatus::Paused => BadgeTone::Neutral,
                 };
@@ -738,9 +741,8 @@ impl ManageAccountsDialog {
         let change_wake = state.dispatcher.clone();
         let submit_queue = Rc::clone(state.actions);
         let submit_wake = state.dispatcher.clone();
-        let (_, query_input_node) = TextInput::new(self.search_query.clone())
+        let query_input_handle = SearchInput::new(self.search_query.clone())
             .placeholder(placeholder.clone())
-            .leading_icon(IconName::Search)
             .size(ControlSize::Sm)
             .a11y_label(placeholder)
             .disabled(!state.signed_in)
@@ -760,6 +762,7 @@ impl ManageAccountsDialog {
                     submit_wake.wake();
                 },
             );
+        let query_input_node = query_input_handle.text_node();
 
         let btn_wrap = ctx.mount_box(
             search_row,
@@ -918,7 +921,7 @@ impl ManageAccountsDialog {
                 );
                 let mut name_style = ctx
                     .theme
-                    .text_style(TextRole::Label, ctx.theme.palette.text_primary)
+                    .text_style(TextRole::ControlLabel, ctx.theme.palette.text_primary)
                     .with_weight(600);
                 name_style.wrap = TextWrap::NoWrap;
                 name_style.overflow = TextOverflow::Ellipsis;
@@ -931,13 +934,13 @@ impl ManageAccountsDialog {
                 );
                 if profile.verified {
                     Icon::new(IconName::CheckCircle)
-                        .size(px(12.0))
+                        .icon_size(IconSize::Xs)
                         .color(ctx.theme.palette.accent)
                         .mount(ctx, top_line);
                 }
                 let mut handle_style = ctx
                     .theme
-                    .text_style(TextRole::Micro, ctx.theme.palette.text_muted);
+                    .text_style(TextRole::Meta, ctx.theme.palette.text_muted);
                 handle_style.wrap = TextWrap::NoWrap;
                 handle_style.overflow = TextOverflow::Ellipsis;
                 handle_style.max_lines = Some(1);
@@ -954,7 +957,8 @@ impl ManageAccountsDialog {
                 let counts_text = format_followers_following(profile, state.lang);
                 let mut counts_style = ctx
                     .theme
-                    .text_style(TextRole::Micro, ctx.theme.palette.text_secondary);
+                    .text_style(TextRole::Meta, ctx.theme.palette.text_secondary)
+                    .tabular();
                 counts_style.wrap = TextWrap::NoWrap;
                 counts_style.overflow = TextOverflow::Ellipsis;
                 counts_style.max_lines = Some(1);

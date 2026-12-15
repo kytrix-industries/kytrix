@@ -6,7 +6,7 @@ use crate::{
     animation::{Easing, PropertyKind, RepeatMode, TransitionCurve},
     app::Window,
     color::Color,
-    interaction::{PopupAlign, PopupPlacement, PopupSide},
+    interaction::{OverlayLayer, PopupAlign, PopupPlacement, PopupSide},
     math::{LogicalEdges, LogicalPoint, LogicalPx, px},
     style::{InheritValue, InheritedPatch, LayoutStyle, ShadowStyle, VisualStyle},
     text::shaper::{TextContent, TextSpan, TextStyle, TextWrap},
@@ -15,7 +15,6 @@ use crate::{
 
 pub const TOOLTIP_SHOW_DELAY_S: f64 = 0.42;
 pub const TOOLTIP_WARM_WINDOW_S: f64 = 0.30;
-pub const TOOLTIP_Z_INDEX: i32 = 980;
 const TOOLTIP_FADE_IN_S: f64 = 0.09;
 const TOOLTIP_OFFSET_PX: f32 = 6.0;
 const TOOLTIP_MARGIN_PX: f32 = 6.0;
@@ -121,15 +120,16 @@ pub struct TooltipStyle {
     pub corner_radius: LogicalPx,
     pub font_size: LogicalPx,
     pub shadow: ShadowStyle,
+    pub backdrop_blur: LogicalPx,
 }
 
 impl Default for TooltipStyle {
     fn default() -> Self {
         Self {
-            background: Color::hex(0x25242B),
-            border_color: Color::srgb(1.0, 1.0, 1.0, 0.08),
+            background: Color::rgb8(30, 30, 37).with_opacity(0.94),
+            border_color: Color::WHITE.with_opacity(0.12),
             text_color: Color::hex(0xEDEBE6),
-            corner_radius: px(3.0),
+            corner_radius: px(4.0),
             font_size: px(11.0),
             shadow: ShadowStyle {
                 offset: LogicalPoint::new(px(0.0), px(4.0)),
@@ -137,6 +137,7 @@ impl Default for TooltipStyle {
                 spread: px(-2.0),
                 color: Color::srgb(0.0, 0.0, 0.0, 0.48),
             },
+            backdrop_blur: px(32.0),
         }
     }
 }
@@ -240,16 +241,17 @@ impl TooltipController {
 fn tooltip_text_style(style: TooltipStyle, tabular_nums: bool) -> TextStyle {
     let mut ts = TextStyle::default()
         .with_size(style.font_size)
-        .with_weight(500)
+        .with_weight(400)
         .with_color(style.text_color)
         .with_wrap(TextWrap::NoWrap)
         .with_tabular_nums(tabular_nums);
-    ts.line_height = 1.25;
+    ts.line_height = 1.3;
     ts
 }
 
 fn tooltip_box_visual(style: TooltipStyle) -> VisualStyle {
     VisualStyle::default()
+        .with_backdrop_blur(style.backdrop_blur)
         .with_background(style.background)
         .with_border(px(1.0), style.border_color)
         .with_radius(style.corner_radius)
@@ -308,23 +310,21 @@ pub(crate) fn dismiss_tooltip(window: &mut Window, keep_warm: bool) {
     }
 }
 
-fn mount_tooltip_nodes(
+pub(crate) fn mount_tooltip_nodes(
     window: &mut Window,
     anchor: NodeId,
     content: TooltipContent,
     animate_fade: bool,
 ) {
     let style = window.tooltip_controller().style();
-    let win_root = window.root();
     let vis = tooltip_box_visual(style);
     let lay = LayoutStyle::default()
         .absolute()
         .inset_xy(px(0.0), px(0.0))
         .row()
         .align_center()
-        .padding(LogicalEdges::new(px(7.0), px(4.0), px(7.0), px(4.0)));
-    let tip_root = window.create_box(win_root, lay, vis).expect("tooltip root");
-    window.set_z_index(tip_root, TOOLTIP_Z_INDEX);
+        .padding(LogicalEdges::new(px(8.0), px(4.0), px(8.0), px(4.0)));
+    let tip_root = window.mount_in_portal(OverlayLayer::Tooltip, lay, vis);
     window.set_pointer_transparent(tip_root, true);
     let _ = window.set_inherited_patch(
         tip_root,
@@ -380,7 +380,7 @@ fn mount_tooltip_nodes(
     };
 }
 
-fn apply_visible_tooltip_content(
+pub(crate) fn apply_visible_tooltip_content(
     window: &mut Window,
     anchor: NodeId,
     root: NodeId,

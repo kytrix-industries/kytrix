@@ -536,7 +536,7 @@ impl AnimationTimeline {
         self.reduce_motion = en;
         if en {
             for idx in self.active_running.drain(..) {
-                let e = self.tracks.get_mut_by_index(idx).expect("active track");
+                let e = self.tracks.active_mut(idx);
                 (e.current, e.velocity, e.finished) = (target_of(e.state), 0.0, true);
             }
         }
@@ -722,10 +722,7 @@ impl AnimationTimeline {
         self.now_s = now_s.max(self.now_s);
         let (mut updated, mut i) = (0usize, 0usize);
         while i < self.active_running.len() {
-            let e = self
-                .tracks
-                .get_mut_by_index(self.active_running[i])
-                .expect("active track");
+            let e = self.tracks.active_mut(self.active_running[i]);
             let elapsed = self.now_s - e.start_s - e.delay_s;
             if elapsed < 0.0 {
                 i += 1;
@@ -1439,12 +1436,10 @@ impl MotionTable {
             let m = self.meta[idx];
             let vp = m.parent_slot;
             let next = match m.role {
-                SlotRole::Own => match m.node {
-                    Some(n) => {
-                        self.compose_local(vp, tl.node_motion(n), m.pivot, m.dpr, m.static_tf)
-                    }
-                    None => GpuMotionSlot::IDENTITY,
-                },
+                SlotRole::Own => {
+                    let n = m.node.expect("own slot node");
+                    self.compose_local(vp, tl.node_motion(n), m.pivot, m.dpr, m.static_tf)
+                }
                 SlotRole::Inherit => self.slots[vp as usize].without_paint_overrides(),
                 SlotRole::LayerOwn => self.slots[vp as usize].without_opacity(),
                 SlotRole::LayerInherit => self.slots[vp as usize].without_opacity_and_overrides(),

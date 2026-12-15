@@ -11,6 +11,8 @@ use ui::{
     controls::{
         button::{Button, ButtonTone},
         feedback::{AlertBanner, AlertTone, Badge, BadgeTone, Spinner},
+        forms::SectionCard,
+        overlay::{ConfirmDialog, ModalHandle, ModalPreset, ModalShell},
     },
     kit::{context::UiContext, icon::IconName, surface::Separator},
     math::{LogicalEdges, LogicalPoint, px},
@@ -22,7 +24,7 @@ use ui::{
 
 use super::{
     ActionQueue, AsyncResult, SettingsAction, SettingsContext, SettingsEvent, SubModal,
-    mount_section_card, mount_submodal_frame, push_action, strip_html_paragraph,
+    push_action, strip_html_paragraph,
 };
 
 const AVATAR_RESOURCE_BASE: u32 = 500_000;
@@ -187,7 +189,7 @@ pub(super) fn plan_badge(plan: PlanCode) -> (SmolStr, BadgeTone) {
 fn chain_badge(kind: WalletKind) -> (SmolStr, BadgeTone) {
     match kind {
         WalletKind::Ethereum => (SmolStr::new_static("ETH"), BadgeTone::Info),
-        WalletKind::Solana => (SmolStr::new_static("SOL"), BadgeTone::Up),
+        WalletKind::Solana => (SmolStr::new_static("SOL"), BadgeTone::Success),
     }
 }
 
@@ -254,7 +256,7 @@ pub(super) fn mount_avatar_circle(
     cache: &mut AvatarImageCache,
     size_px: f32,
 ) -> NodeId {
-    let radius = px(size_px * 0.5);
+    let radius = ui.theme.radius.pill;
     let raster_dim = (size_px.round().max(16.0) as u32).saturating_mul(2);
     if let Some((resource_id, image)) = cache.avatar_for(
         identity.wallet_address.as_str(),
@@ -291,7 +293,7 @@ pub(super) fn mount_avatar_circle(
         if size_px >= 40.0 {
             TextRole::PanelTitle
         } else {
-            TextRole::Micro
+            TextRole::CompactLabel
         },
         ui.theme.palette.accent,
         LayoutStyle::default(),
@@ -456,6 +458,7 @@ fn mount_signed_out_panel(
     tr: &i18n::Translate,
     actions: &ActionQueue,
 ) {
+    let sp = ui.theme.spacing;
     match auth_state {
         AuthSessionState::Invalidated => {
             AlertBanner::new(tr.text("error.account.invalid_grant"), AlertTone::Warning)
@@ -468,15 +471,15 @@ fn mount_signed_out_panel(
         _ => {}
     }
 
-    let card = mount_section_card(ui, parent, None, None);
+    let card = SectionCard::new().mount(ui, parent);
     let content = ui.mount_box(
         card,
         LayoutStyle::default()
             .column()
             .width_percent(1.0)
-            .padding(LogicalEdges::xy(px(8.0), px(12.0)))
+            .padding(LogicalEdges::xy(sp.sm, sp.md))
             .align_center()
-            .gap(px(0.0), px(10.0)),
+            .gap(px(0.0), sp.md),
         VisualStyle::default(),
     );
 
@@ -488,16 +491,16 @@ fn mount_signed_out_panel(
             .align_center()
             .justify_center(),
         VisualStyle::default()
-            .with_background(ui.theme.palette.content)
-            .with_radius(px(24.0))
-            .with_border(px(1.0), ui.theme.palette.divider),
+            .with_background(ui.theme.palette.section_card)
+            .with_radius(ui.theme.radius.pill)
+            .with_border(px(1.0), ui.theme.palette.border_subtle),
     );
     mount_user_silhouette(ui, icon_ring, 24.0);
 
     ui.mount_text(
         content,
         tr.text("shell.settings.account_card_signed_out"),
-        TextRole::Heading,
+        TextRole::SectionTitle,
         ui.theme.palette.text_primary,
         LayoutStyle::default(),
     );
@@ -544,14 +547,15 @@ fn mount_signed_in_panel(
     } = view;
     let entitlements = ctx.entitlements;
     let tr = ctx.tr;
-    let profile_card = mount_section_card(ui, parent, None, None);
+    let sp = ui.theme.spacing;
+    let profile_card = SectionCard::new().mount(ui, parent);
     let top_row = ui.mount_box(
         profile_card,
         LayoutStyle::default()
             .row()
             .width_percent(1.0)
             .align_center()
-            .gap(px(14.0), px(0.0)),
+            .gap(sp.lg, px(0.0)),
         VisualStyle::default(),
     );
     mount_avatar_circle(ui, top_row, identity, cfg, avatar_cache, 56.0);
@@ -561,7 +565,7 @@ fn mount_signed_in_panel(
         LayoutStyle::default()
             .column()
             .flex_grow(1.0)
-            .gap(px(0.0), px(5.0)),
+            .gap(px(0.0), sp.xs),
         VisualStyle::default(),
     );
     let badge_row = ui.mount_box(
@@ -569,7 +573,7 @@ fn mount_signed_in_panel(
         LayoutStyle::default()
             .row()
             .align_center()
-            .gap(px(6.0), px(0.0)),
+            .gap(sp.sm, px(0.0)),
         VisualStyle::default(),
     );
     let (chain_label, chain_tone) = chain_badge(identity.wallet_kind);
@@ -584,7 +588,7 @@ fn mount_signed_in_panel(
     ui.mount_text(
         info_col,
         shorten_wallet_address(identity.wallet_kind, identity.wallet_address.as_str()),
-        TextRole::Heading,
+        TextRole::SectionTitle,
         ui.theme.palette.text_primary,
         LayoutStyle::default(),
     );
@@ -627,7 +631,7 @@ fn mount_signed_in_panel(
             .width_percent(1.0)
             .align_center()
             .justify_between()
-            .gap(px(8.0), px(0.0)),
+            .gap(sp.sm, px(0.0)),
         VisualStyle::default(),
     );
     let dash_actions = actions.clone();
@@ -655,12 +659,9 @@ fn mount_signed_in_panel(
             );
         });
 
-    let ent_card = mount_section_card(
-        ui,
-        parent,
-        Some(tr.text("shell.settings.entitlements_title")),
-        None,
-    );
+    let ent_card = SectionCard::new()
+        .title(tr.text("shell.settings.entitlements_title"))
+        .mount(ui, parent);
 
     let Some(ent) = entitlements else {
         ui.mount_text(
@@ -687,7 +688,7 @@ fn mount_signed_in_panel(
                     .width_percent(1.0)
                     .align_center()
                     .justify_between()
-                    .gap(px(12.0), px(0.0)),
+                    .gap(sp.md, px(0.0)),
                 VisualStyle::default(),
             );
             let label_col = ui.mount_box(
@@ -695,7 +696,7 @@ fn mount_signed_in_panel(
                 LayoutStyle::default()
                     .column()
                     .flex_grow(1.0)
-                    .gap(px(0.0), px(2.0)),
+                    .gap(px(0.0), sp.xxs),
                 VisualStyle::default(),
             );
             let title = match tr.locale() {
@@ -711,7 +712,7 @@ fn mount_signed_in_panel(
             ui.mount_text(
                 label_col,
                 title,
-                TextRole::Label,
+                TextRole::ControlLabel,
                 ui.theme.palette.text_primary,
                 LayoutStyle::default(),
             );
@@ -748,7 +749,7 @@ fn mount_signed_in_panel(
             ui.mount_text(
                 row,
                 key.clone(),
-                TextRole::Label,
+                TextRole::ControlLabel,
                 ui.theme.palette.text_primary,
                 LayoutStyle::default(),
             );
@@ -772,7 +773,7 @@ fn format_entitlement_value(
     tr: &i18n::Translate,
 ) -> (SmolStr, BadgeTone) {
     match value {
-        Some(EntitlementValue::Enabled(true)) => (tr.text("common.yes"), BadgeTone::Up),
+        Some(EntitlementValue::Enabled(true)) => (tr.text("common.yes"), BadgeTone::Success),
         Some(EntitlementValue::Enabled(false)) | None => (tr.text("common.no"), BadgeTone::Neutral),
         Some(EntitlementValue::Limit(limit)) => {
             let label = if unit.is_empty() {
@@ -787,27 +788,25 @@ fn format_entitlement_value(
 
 pub(super) fn mount_sign_in_waiting_dialog(
     ui: &mut UiContext<'_>,
-    overlay_root: NodeId,
     ctx: &SettingsContext<'_>,
     actions: &ActionQueue,
-) {
+) -> ModalHandle {
     let tr = ctx.tr;
-    let (body, footer) = mount_submodal_frame(
-        ui,
-        overlay_root,
-        tr.text("shell.settings.sign_in_browser"),
-        px(400.0),
-        false,
-        actions,
-    );
+    let sp = ui.theme.spacing;
+    let handle = ModalShell::new(tr.text("shell.settings.sign_in_browser"))
+        .preset(ModalPreset::Confirm)
+        .dismissible(false)
+        .show_close_button(false)
+        .show_footer(true)
+        .mount(ui, None);
 
     let wait_row = ui.mount_box(
-        body,
+        handle.body(),
         LayoutStyle::default()
             .row()
             .width_percent(1.0)
             .align_center()
-            .gap(px(10.0), px(0.0)),
+            .gap(sp.md, px(0.0)),
         VisualStyle::default(),
     );
     Spinner::new(px(18.0)).mount(ui, wait_row);
@@ -819,6 +818,7 @@ pub(super) fn mount_sign_in_waiting_dialog(
         LayoutStyle::default().flex_grow(1.0),
     );
 
+    let footer = handle.footer().expect("sign-in waiting footer");
     let cancel_actions = actions.clone();
     Button::new(tr.text("shell.settings.cancel_sign_in"))
         .tone(ButtonTone::Default)
@@ -829,49 +829,34 @@ pub(super) fn mount_sign_in_waiting_dialog(
                 SettingsAction::Account(AccountAction::CancelSignIn),
             );
         });
+
+    handle
 }
 
 pub(super) fn mount_sign_out_confirm_dialog(
     ui: &mut UiContext<'_>,
-    overlay_root: NodeId,
     ctx: &SettingsContext<'_>,
     actions: &ActionQueue,
-) {
+) -> ModalHandle {
     let tr = ctx.tr;
-    let (body, footer) = mount_submodal_frame(
-        ui,
-        overlay_root,
-        tr.text("shell.settings.sign_out"),
-        px(400.0),
-        true,
-        actions,
-    );
-
     let msg = strip_html_paragraph(tr.text("window.account.sign_out_confirm"));
-    ui.mount_text(
-        body,
-        msg,
-        TextRole::Body,
-        ui.theme.palette.text_secondary,
-        LayoutStyle::default(),
-    );
-
-    let cancel_actions = actions.clone();
-    Button::new(tr.text("common.cancel"))
-        .tone(ButtonTone::Default)
-        .size(ControlSize::Sm)
-        .mount_with(ui, footer, move || {
-            push_action(&cancel_actions, SettingsAction::DismissSubModal);
-        });
-
     let confirm_actions = actions.clone();
-    Button::new(tr.text("shell.settings.sign_out"))
-        .tone(ButtonTone::Danger)
-        .size(ControlSize::Sm)
-        .mount_with(ui, footer, move || {
-            push_action(
-                &confirm_actions,
-                SettingsAction::Account(AccountAction::ConfirmSignOut),
-            );
-        });
+    let dismiss_actions = actions.clone();
+    ConfirmDialog::new(tr.text("shell.settings.sign_out"))
+        .description(msg)
+        .confirm_label(tr.text("shell.settings.sign_out"), ButtonTone::Danger)
+        .cancel_label(tr.text("common.cancel"))
+        .mount_with(
+            ui,
+            move || {
+                push_action(
+                    &confirm_actions,
+                    SettingsAction::Account(AccountAction::ConfirmSignOut),
+                );
+            },
+            || {},
+            Some(Box::new(move |_, _| {
+                push_action(&dismiss_actions, SettingsAction::DismissSubModal);
+            })),
+        )
 }

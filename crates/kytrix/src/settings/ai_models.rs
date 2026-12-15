@@ -11,8 +11,10 @@ use i18n::Locale;
 use smol_str::{SmolStr, format_smolstr};
 use ui::{
     controls::{
-        button::{Button, ButtonTone, SegmentedControl, SegmentedOption},
+        button::{Button, ButtonTone},
         feedback::{AlertBanner, AlertTone, Badge, BadgeTone, ProgressBar},
+        forms::{SectionCard, SettingRow},
+        select::{Select, SelectOption},
     },
     kit::{context::UiContext, icon::IconName, surface::Separator},
     math::{LogicalEdges, px},
@@ -22,9 +24,8 @@ use ui::{
 };
 
 use super::{
-    ActionQueue, AsyncResult, DropdownTriggerSpec, FocusRegistry, FocusedField, SettingsAction,
-    SettingsContext, SettingsEvent, TextFieldSpec, mount_dropdown_list, mount_dropdown_trigger,
-    mount_section_card, mount_setting_row, mount_text_field, push_action,
+    ActionQueue, AsyncResult, FocusRegistry, FocusedField, SettingsAction, SettingsContext,
+    SettingsEvent, TextFieldSpec, mount_text_field, push_action,
 };
 use crate::app::ai_runtime::{AiModelRuntimeState, SwappableLocalTranslator};
 #[cfg(not(ai_translation))]
@@ -36,7 +37,6 @@ pub enum AiAction {
     CommitModelDir,
     ResetModelDir,
     SetDownloadSite(DownloadSite),
-    ToggleModelDropdown,
     SelectActiveModel(Option<SmolStr>),
     StartDownload(SmolStr),
     PauseDownload(DownloadId),
@@ -47,7 +47,6 @@ pub enum AiAction {
 #[derive(Default)]
 pub(super) struct AiModelsState {
     pub dir_draft: Option<SmolStr>,
-    pub model_dropdown_open: bool,
     pub deleting: AHashSet<SmolStr>,
     pub status_error: Option<SmolStr>,
 }
@@ -309,7 +308,6 @@ pub(super) fn apply_action(
                     let _ = translator.unload_with_timeout().await;
                 });
             }
-            state.model_dropdown_open = false;
             events.push(SettingsEvent::ConfigChanged);
             Ok(())
         }
@@ -336,12 +334,7 @@ pub(super) fn apply_action(
             events.push(SettingsEvent::ConfigChanged);
             Ok(())
         }
-        AiAction::ToggleModelDropdown => {
-            state.model_dropdown_open = !state.model_dropdown_open;
-            Ok(())
-        }
         AiAction::SelectActiveModel(selection) => {
-            state.model_dropdown_open = false;
             state.status_error = None;
             let dir = effective_models_dir(&cfg);
             let load_target = match &selection {
@@ -518,6 +511,7 @@ pub(super) fn mount_ai_models(
     actions: &ActionQueue,
 ) {
     let tr = ctx.tr;
+    let sp = ui.theme.spacing;
     let supported = SwappableLocalTranslator::is_build_supported();
     if !supported {
         AlertBanner::new(
@@ -543,25 +537,22 @@ pub(super) fn mount_ai_models(
         .filter(|entry| is_entry_installed(&dir, entry))
         .collect();
 
-    let cfg_card = mount_section_card(
-        ui,
-        parent,
-        Some(tr.text("settings_ui.ai.translation.title")),
-        None,
-    );
+    let cfg_card = SectionCard::new()
+        .title(tr.text("settings_ui.ai.translation.title"))
+        .mount(ui, parent);
 
     let dir_header = ui.mount_box(
         cfg_card,
         LayoutStyle::default()
             .column()
             .width_percent(1.0)
-            .gap(px(0.0), px(4.0)),
+            .gap(px(0.0), sp.xs),
         VisualStyle::default(),
     );
     ui.mount_text(
         dir_header,
         tr.text("settings_ui.ai.model_directory"),
-        TextRole::Label,
+        TextRole::ControlLabel,
         ui.theme.palette.text_primary,
         LayoutStyle::default(),
     );
@@ -579,7 +570,7 @@ pub(super) fn mount_ai_models(
             .row()
             .width_percent(1.0)
             .align_center()
-            .gap(px(6.0), px(0.0)),
+            .gap(sp.sm, px(0.0)),
         VisualStyle::default(),
     );
     let dir_input_wrap = ui.mount_box(
@@ -629,31 +620,29 @@ pub(super) fn mount_ai_models(
 
     Separator::horizontal().mount(ui, cfg_card);
 
-    let site_slot = mount_setting_row(
-        ui,
-        cfg_card,
-        tr.text("settings_ui.ai.download_site"),
-        Some(tr.text("settings_ui.ai.download_site_description")),
-    );
+    let (_, site_slot) = SettingRow::new(tr.text("settings_ui.ai.download_site"))
+        .description(tr.text("settings_ui.ai.download_site_description"))
+        .mount(ui, cfg_card);
     let site_selected = match cfg.translation.download_site {
         DownloadSite::HuggingFace => 0,
         DownloadSite::ModelScope => 1,
     };
     let site_actions = actions.clone();
-    SegmentedControl::new(
+    Select::new(
         vec![
-            SegmentedOption::new(
+            SelectOption::new(
                 "huggingface",
                 tr.text("settings_ui.ai.download_site_huggingface"),
             ),
-            SegmentedOption::new(
+            SelectOption::new(
                 "modelscope",
                 tr.text("settings_ui.ai.download_site_modelscope"),
             ),
         ],
-        site_selected,
+        Some(site_selected),
     )
     .size(ControlSize::Sm)
+    .width(px(200.0))
     .mount_with(ui, site_slot, move |idx| {
         let next = if idx == 0 {
             DownloadSite::HuggingFace
@@ -668,97 +657,89 @@ pub(super) fn mount_ai_models(
 
     Separator::horizontal().mount(ui, cfg_card);
 
-    let active_slot = mount_setting_row(
-        ui,
-        cfg_card,
-        tr.text("settings_ui.ai.model_in_use"),
-        Some(tr.text("settings_ui.ai.model_in_use_description")),
-    );
+    let (_, active_slot) = SettingRow::new(tr.text("settings_ui.ai.model_in_use"))
+        .description(tr.text("settings_ui.ai.model_in_use_description"))
+        .mount(ui, cfg_card);
     mount_runtime_badge(ui, active_slot, ctx.ai_state, tr.locale());
 
     let selected_id = cfg.translation.selected_model_id.as_deref();
-    let active_label = selected_id
-        .and_then(|id| installed_entries.iter().find(|e| e.id == id))
-        .map(|entry| SmolStr::new_static(entry.display_name))
-        .unwrap_or_else(|| {
-            if installed_entries.is_empty() {
-                tr.text("settings_ui.ai.no_downloaded_models")
-            } else {
-                match tr.locale() {
-                    Locale::En => SmolStr::new_static("Disabled"),
-                    Locale::ZhCn => SmolStr::new_static("未启用"),
-                }
-            }
-        });
-    mount_dropdown_trigger(
-        ui,
-        active_slot,
-        DropdownTriggerSpec {
-            label: active_label,
-            width: px(200.0),
-            open: state.model_dropdown_open,
-            disabled: installed_entries.is_empty() || !supported,
-            on_toggle: SettingsAction::Ai(AiAction::ToggleModelDropdown),
-        },
-        actions,
-    );
-
-    if state.model_dropdown_open && !installed_entries.is_empty() {
-        let mut options: Vec<(SmolStr, Option<SmolStr>, bool, SettingsAction)> =
-            Vec::with_capacity(installed_entries.len() + 1);
+    if installed_entries.is_empty() {
+        Select::new(Vec::new(), None)
+            .placeholder(tr.text("settings_ui.ai.no_downloaded_models"))
+            .size(ControlSize::Sm)
+            .width(px(200.0))
+            .disabled(true)
+            .mount(ui, active_slot);
+    } else {
         let none_label = match tr.locale() {
             Locale::En => SmolStr::new_static("Disabled"),
             Locale::ZhCn => SmolStr::new_static("未启用"),
         };
-        options.push((
-            none_label,
-            None,
-            selected_id.is_none(),
-            SettingsAction::Ai(AiAction::SelectActiveModel(None)),
-        ));
-        for entry in &installed_entries {
-            options.push((
-                SmolStr::new_static(entry.display_name),
-                Some(format_model_size(entry.size_bytes)),
-                selected_id == Some(entry.id),
-                SettingsAction::Ai(AiAction::SelectActiveModel(Some(SmolStr::new_static(
-                    entry.id,
-                )))),
-            ));
+        let mut options = Vec::with_capacity(installed_entries.len() + 1);
+        options.push(SelectOption::new("none", none_label));
+        let mut model_ids = Vec::with_capacity(installed_entries.len());
+        let mut selected_idx = 0usize;
+        for (idx, entry) in installed_entries.iter().enumerate() {
+            if selected_id == Some(entry.id) {
+                selected_idx = idx + 1;
+            }
+            model_ids.push(SmolStr::new_static(entry.id));
+            options.push(
+                SelectOption::new(entry.id, entry.display_name)
+                    .meta(format_model_size(entry.size_bytes)),
+            );
         }
-        mount_dropdown_list(ui, cfg_card, &options, actions);
+        let select_actions = actions.clone();
+        Select::new(options, Some(selected_idx))
+            .size(ControlSize::Sm)
+            .width(px(200.0))
+            .popup_min_width(px(260.0))
+            .disabled(!supported)
+            .mount_with(ui, active_slot, move |idx| {
+                let next = if idx == 0 {
+                    None
+                } else {
+                    model_ids.get(idx - 1).cloned()
+                };
+                push_action(
+                    &select_actions,
+                    SettingsAction::Ai(AiAction::SelectActiveModel(next)),
+                );
+            });
     }
 
-    let table_card = mount_section_card(ui, parent, Some(tr.text("settings_ui.ai.models")), None);
+    let table_card = SectionCard::new()
+        .title(tr.text("settings_ui.ai.models"))
+        .mount(ui, parent);
 
     let hdr = ui.mount_box(
         table_card,
         LayoutStyle::default()
             .row()
             .width_percent(1.0)
-            .padding(LogicalEdges::xy(px(6.0), px(2.0)))
+            .padding(LogicalEdges::xy(sp.sm, sp.xxs))
             .align_center()
-            .gap(px(8.0), px(0.0)),
+            .gap(sp.sm, px(0.0)),
         VisualStyle::default(),
     );
     ui.mount_text(
         hdr,
         tr.text("settings_ui.ai.model_name"),
-        TextRole::Micro,
+        TextRole::Meta,
         ui.theme.palette.text_muted,
         LayoutStyle::default().flex_grow(1.0),
     );
     ui.mount_text(
         hdr,
         tr.text("settings_ui.ai.size"),
-        TextRole::Micro,
+        TextRole::Meta,
         ui.theme.palette.text_muted,
         LayoutStyle::default().width(px(68.0)),
     );
     ui.mount_text(
         hdr,
         tr.text("settings_ui.ai.status"),
-        TextRole::Micro,
+        TextRole::Meta,
         ui.theme.palette.text_muted,
         LayoutStyle::default().width(px(160.0)),
     );
@@ -815,7 +796,7 @@ fn mount_runtime_badge(
                 Locale::En => SmolStr::new_static("Loaded"),
                 Locale::ZhCn => SmolStr::new_static("已加载"),
             };
-            Badge::new(text).tone(BadgeTone::Up).mount(ui, parent);
+            Badge::new(text).tone(BadgeTone::Success).mount(ui, parent);
         }
         AiModelRuntimeState::Failed { .. } => {
             let text = match locale {
@@ -854,14 +835,15 @@ fn mount_model_row(
         supported,
     } = row_view;
     let tr = ctx.tr;
+    let sp = ui.theme.spacing;
     let row = ui.mount_box(
         parent,
         LayoutStyle::default()
             .row()
             .width_percent(1.0)
-            .padding(LogicalEdges::xy(px(6.0), px(4.0)))
+            .padding(LogicalEdges::xy(sp.sm, sp.xs))
             .align_center()
-            .gap(px(8.0), px(0.0)),
+            .gap(sp.sm, px(0.0)),
         VisualStyle::default(),
     );
 
@@ -871,7 +853,7 @@ fn mount_model_row(
             .row()
             .flex_grow(1.0)
             .align_center()
-            .gap(px(6.0), px(0.0)),
+            .gap(sp.sm, px(0.0)),
         VisualStyle::default(),
     );
     ui.mount_text(
@@ -905,7 +887,7 @@ fn mount_model_row(
             .column()
             .width(px(160.0))
             .flex_shrink(0.0)
-            .gap(px(0.0), px(4.0)),
+            .gap(px(0.0), sp.xs),
         VisualStyle::default(),
     );
 
@@ -917,7 +899,7 @@ fn mount_model_row(
             .flex_shrink(0.0)
             .justify_end()
             .align_center()
-            .gap(px(4.0), px(0.0)),
+            .gap(sp.xs, px(0.0)),
         VisualStyle::default(),
     );
 
@@ -944,7 +926,7 @@ fn mount_model_row(
                 ui.mount_text(
                     status_col,
                     label,
-                    TextRole::Micro,
+                    TextRole::Meta,
                     ui.theme.palette.info,
                     LayoutStyle::default(),
                 );
@@ -987,7 +969,7 @@ fn mount_model_row(
                 ui.mount_text(
                     status_col,
                     label,
-                    TextRole::Micro,
+                    TextRole::Meta,
                     ui.theme.palette.warning,
                     LayoutStyle::default(),
                 );
@@ -1029,7 +1011,7 @@ fn mount_model_row(
                 ui.mount_text(
                     status_col,
                     format_download_failure(failure, tr),
-                    TextRole::Micro,
+                    TextRole::Meta,
                     ui.theme.palette.danger,
                     LayoutStyle::default(),
                 );
@@ -1069,7 +1051,7 @@ fn mount_model_row(
                     Locale::En => SmolStr::new_static("Loaded"),
                     Locale::ZhCn => SmolStr::new_static("已加载"),
                 },
-                BadgeTone::Up,
+                BadgeTone::Success,
             ),
             AiModelRuntimeState::Loading(id) if id == entry.id => (
                 match tr.locale() {
@@ -1090,7 +1072,7 @@ fn mount_model_row(
                     Locale::En => SmolStr::new_static("Installed"),
                     Locale::ZhCn => SmolStr::new_static("已下载"),
                 },
-                BadgeTone::Up,
+                BadgeTone::Success,
             ),
         };
         Badge::new(badge_text).tone(tone).mount(ui, status_col);
@@ -1140,7 +1122,7 @@ fn mount_model_row(
         ui.mount_text(
             status_col,
             status_label,
-            TextRole::Micro,
+            TextRole::Meta,
             ui.theme.palette.text_muted,
             LayoutStyle::default(),
         );

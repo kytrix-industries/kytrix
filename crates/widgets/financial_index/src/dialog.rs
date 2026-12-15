@@ -10,11 +10,11 @@ use ui::{
     controls::{
         button::{Button, ButtonTone},
         feedback::{AlertBanner, AlertTone, Badge, BadgeTone, Spinner},
-        input::TextInput,
-        overlay::Dialog,
+        input::SearchInput,
+        overlay::{ModalHandle, ModalPreset, ModalShell},
         virtual_list::{ScrollCallback, VirtualList, VirtualListModel},
     },
-    interaction::PopupId,
+    interaction::{EventPhase, Propagation},
     kit::{
         context::UiContext,
         icon::{Icon, IconName},
@@ -24,8 +24,8 @@ use ui::{
     math::{LogicalEdges, px},
     runtime::types::Dispatcher,
     style::{Cursor, LayoutStyle, VisualStyle},
-    text::shaper::{TextOverflow, TextStyle, TextWrap},
-    theme::{ControlSize, SurfaceRole, TextRole},
+    text::shaper::{TextOverflow, TextWrap},
+    theme::{ControlSize, IconSize, SurfaceRole, TextRole},
     tree::{FocusPolicy, NodeId},
 };
 use widget::services::LanguageState;
@@ -87,9 +87,7 @@ struct SelectorRenderEnv<'a> {
 }
 
 struct MountedDialog {
-    scrim_node: NodeId,
-    body_slot: NodeId,
-    popup_id: PopupId,
+    handle: ModalHandle,
     search_text_node: Option<NodeId>,
     shell_ready: bool,
     ignore_dismiss: Rc<Cell<bool>>,
@@ -284,11 +282,7 @@ impl IndexSelector {
             return;
         };
         mounted.ignore_dismiss.set(true);
-        ctx.window.discard_popup(mounted.popup_id);
-        if ctx.window.is_alive(mounted.scrim_node) {
-            clear_subtree_layout_cache(ctx, mounted.scrim_node);
-            ctx.window.remove_node(mounted.scrim_node);
-        }
+        ctx.window.close_overlay_immediately(mounted.handle.id());
         ctx.window.mark_scene_dirty();
     }
 
@@ -316,49 +310,56 @@ impl IndexSelector {
         if needs_shell {
             self.close(ctx);
             let (win_w, _win_h) = root_window_size(ctx);
-            let dialog_w = (win_w - 40.0).clamp(360.0, 660.0);
+            let dialog_w = (win_w - 40.0).clamp(760.0, 960.0);
 
             let confirm_actions = Rc::clone(actions);
             let confirm_wake = dispatcher.clone();
-            let cancel_actions = Rc::clone(actions);
-            let cancel_wake = dispatcher.clone();
             let ignore_dismiss = Rc::new(Cell::new(false));
             let dismiss_flag = Rc::clone(&ignore_dismiss);
             let dismiss_actions = Rc::clone(actions);
             let dismiss_wake = dispatcher.clone();
 
-            let root = ctx.root();
-            let (scrim_node, body_slot, popup_id) =
-                Dialog::new(lang.text("widget.financial_index.choose"))
-                    .width(px(dialog_w))
-                    .confirm_label(lang.text("common.confirm"), ButtonTone::Primary)
-                    .cancel_label(lang.text("common.cancel"))
-                    .show_confirm(is_ready)
-                    .dismissible(true)
-                    .mount_with(
-                        ctx,
-                        root,
-                        move || {
-                            confirm_actions.borrow_mut().push(UiAction::ConfirmSelector);
-                            confirm_wake.wake();
-                        },
-                        move || {
-                            cancel_actions.borrow_mut().push(UiAction::CloseSelector);
-                            cancel_wake.wake();
-                        },
-                        Some(Box::new(move |_, _| {
-                            if !dismiss_flag.get() {
-                                dismiss_actions.borrow_mut().push(UiAction::CloseSelector);
-                                dismiss_wake.wake();
-                            }
-                        })),
-                    );
-            clear_subtree_layout_cache(ctx, scrim_node);
+            let handle = ModalShell::new(lang.text("widget.financial_index.choose"))
+                .preset(ModalPreset::SplitPicker)
+                .width(px(dialog_w))
+                .show_footer(is_ready)
+                .dismissible(true)
+                .mount(
+                    ctx,
+                    Some(Box::new(move |_, _| {
+                        if !dismiss_flag.get() {
+                            dismiss_actions.borrow_mut().push(UiAction::CloseSelector);
+                            dismiss_wake.wake();
+                        }
+                    })),
+                );
+            if let Some(footer) = handle.footer() {
+                let pid = handle.id();
+                let cancel_flag = Rc::new(Cell::new(false));
+                let cf = Rc::clone(&cancel_flag);
+                let cancel_btn = Button::new(lang.text("common.cancel"))
+                    .tone(ButtonTone::Default)
+                    .size(ControlSize::Sm)
+                    .mount_with(ctx, footer, move || cf.set(true));
+                ctx.window
+                    .on_event(cancel_btn.root(), EventPhase::Target, move |_, win| {
+                        if cancel_flag.replace(false) {
+                            win.dismiss_overlay(pid);
+                        }
+                        Propagation::Continue
+                    });
+                Button::new(lang.text("common.confirm"))
+                    .tone(ButtonTone::Primary)
+                    .size(ControlSize::Sm)
+                    .mount_with(ctx, footer, move || {
+                        confirm_actions.borrow_mut().push(UiAction::ConfirmSelector);
+                        confirm_wake.wake();
+                    });
+            }
+            clear_subtree_layout_cache(ctx, handle.scrim());
 
             self.mounted = Some(MountedDialog {
-                scrim_node,
-                body_slot,
-                popup_id,
+                handle,
                 search_text_node: None,
                 shell_ready: is_ready,
                 ignore_dismiss,
@@ -375,7 +376,7 @@ impl IndexSelector {
                     .search_text_node
                     .is_some_and(|node| ctx.window.focused_node() == Some(node));
             }
-            let body_slot = mounted.body_slot;
+            let body_slot = mounted.handle.body();
             let search_node = self.render_body(
                 ctx,
                 body_slot,
@@ -591,7 +592,7 @@ impl IndexSelector {
                 let visual = if is_active {
                     VisualStyle::default()
                         .with_background(palette.accent_soft)
-                        .with_radius(ctx.theme.radius.control)
+                        .with_radius(ctx.theme.radius.sm)
                         .with_border(px(1.0), palette.accent_border)
                 } else {
                     ctx.theme.surface_visual(SurfaceRole::FlatRow)
@@ -633,7 +634,7 @@ impl IndexSelector {
                 });
 
                 let mut text_style = ctx.theme.text_style(
-                    TextRole::Label,
+                    TextRole::ControlLabel,
                     if is_active {
                         palette.accent
                     } else {
@@ -701,9 +702,8 @@ impl IndexSelector {
         let placeholder = lang.text("widget.financial_index.selector.filter_placeholder");
         let filter_actions = Rc::clone(actions);
         let filter_wake = dispatcher.clone();
-        let (_, search_text_node) = TextInput::new(self.filter_query.clone())
+        let search_handle = SearchInput::new(self.filter_query.clone())
             .placeholder(placeholder.clone())
-            .leading_icon(IconName::Search)
             .size(ControlSize::Sm)
             .a11y_label(placeholder)
             .focused(search_focused)
@@ -718,6 +718,7 @@ impl IndexSelector {
                 },
                 |_submitted| {},
             );
+        let search_text_node = search_handle.text_node();
 
         if let Some(limit) = self.limit {
             let current = self.selected.len() as u32;
@@ -809,7 +810,7 @@ impl IndexSelector {
                 let row_visual = if is_selected {
                     VisualStyle::default()
                         .with_background(palette.accent_soft)
-                        .with_radius(ctx.theme.radius.control)
+                        .with_radius(ctx.theme.radius.sm)
                         .with_border(px(1.0), palette.accent_border)
                 } else {
                     ctx.theme.surface_visual(SurfaceRole::FlatRow)
@@ -865,19 +866,20 @@ impl IndexSelector {
                 let check_box_vis = if is_selected {
                     VisualStyle::default()
                         .with_background(palette.accent)
-                        .with_radius(ctx.theme.radius.control)
+                        .with_radius(ctx.theme.radius.sm)
                         .with_border(px(1.0), palette.accent_border)
                 } else {
                     VisualStyle::default()
-                        .with_background(palette.content)
-                        .with_radius(ctx.theme.radius.control)
-                        .with_border(px(1.0), palette.divider)
+                        .with_background(palette.input_well)
+                        .with_radius(ctx.theme.radius.sm)
+                        .with_border(px(1.0), palette.border_default)
                 };
+                let check_sz = ctx.theme.control_geom.check_size;
                 let check_box = ctx.mount_box(
                     left,
                     LayoutStyle::default()
                         .row()
-                        .size(px(14.0), px(14.0))
+                        .size(check_sz, check_sz)
                         .align_center()
                         .justify_center()
                         .flex_shrink(0.0),
@@ -885,7 +887,7 @@ impl IndexSelector {
                 );
                 if is_selected {
                     Icon::new(IconName::Check)
-                        .size(px(10.0))
+                        .icon_size(IconSize::Xs)
                         .color(palette.on_accent)
                         .mount(ctx, check_box);
                 }
@@ -897,7 +899,7 @@ impl IndexSelector {
                 } else {
                     palette.text_primary
                 };
-                let mut name_style = ctx.theme.text_style(TextRole::Label, name_color);
+                let mut name_style = ctx.theme.text_style(TextRole::ControlLabel, name_color);
                 name_style.wrap = TextWrap::NoWrap;
                 name_style.overflow = TextOverflow::Ellipsis;
                 name_style.max_lines = Some(1);
@@ -911,13 +913,11 @@ impl IndexSelector {
                         .flex_shrink(1.0),
                 );
 
-                let mut code_style = TextStyle::default()
-                    .with_size(px(10.5))
-                    .with_weight(500)
-                    .with_color(palette.text_muted)
-                    .with_tabular_nums(true)
-                    .with_wrap(TextWrap::NoWrap);
-                code_style.font_family = SmolStr::new_static("monospace");
+                let mut code_style = ctx
+                    .theme
+                    .text_style(TextRole::NumericCompact, palette.text_muted);
+                code_style.font_weight = 500;
+                code_style.wrap = TextWrap::NoWrap;
                 ctx.mount_text_styled(
                     row,
                     code,

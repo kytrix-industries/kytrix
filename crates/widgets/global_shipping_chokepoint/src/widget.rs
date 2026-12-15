@@ -20,8 +20,9 @@ use crate::{
     ship::{SHIP_TYPE_COUNT, ShipType, ShipTypeFilter},
     ui::{
         HudRenderInput, MapStageHandles, ToolbarRenderInput, UiAction, UiActionQueue,
-        clear_children_and_layout_cache, mount_map_stage, render_hover_card, render_hud,
-        render_map_labels, render_toolbar, update_map_chart, update_map_stage_backdrop,
+        clear_children_and_layout_cache, mount_map_stage, remove_node_and_clear_layout,
+        render_hover_card, render_hud, render_map_labels, render_toolbar, update_map_chart,
+        update_map_stage_backdrop,
     },
 };
 
@@ -48,6 +49,7 @@ pub struct GlobalShippingChokepointWidget {
     filter: ShipTypeFilter,
     camera: Camera,
     hovered_mmsi: Option<u32>,
+    hover_card: Option<NodeId>,
     dragging: bool,
     last_pointer: Option<LogicalPoint>,
     error: Option<ChokepointError>,
@@ -505,11 +507,11 @@ impl GlobalShippingChokepointWidget {
             render_hover_card(
                 &mut ctx.ui,
                 self.stage,
+                &mut self.hover_card,
                 hover_data
                     .as_ref()
                     .map(|(details, anchor)| (details, *anchor)),
                 self.viewport_size,
-                &palette,
                 &ctx.host.language,
             );
             self.hover_dirty = false;
@@ -594,6 +596,7 @@ impl Widget for GlobalShippingChokepointWidget {
             filter,
             camera,
             hovered_mmsi: None,
+            hover_card: None,
             dragging: false,
             last_pointer: None,
             error: None,
@@ -704,6 +707,9 @@ impl Widget for GlobalShippingChokepointWidget {
     }
 
     fn unmount(&mut self, ctx: &mut WidgetContext<'_>) {
+        if let Some(card) = self.hover_card.take() {
+            remove_node_and_clear_layout(&mut ctx.ui, card);
+        }
         if let Some(service) = self.service.as_mut() {
             service.shutdown();
         }

@@ -637,16 +637,6 @@ impl WaylandHost {
             .and_then(|connection| Self::from_connection(connection, config))
     }
 
-    #[cfg(test)]
-    pub fn connect_socket(
-        stream: std::os::unix::net::UnixStream,
-        config: &WindowConfig,
-    ) -> Result<Self, PlatformError> {
-        Connection::from_socket(stream)
-            .map_err(init_err)
-            .and_then(|connection| Self::from_connection(connection, config))
-    }
-
     fn from_connection(
         connection: Connection,
         config: &WindowConfig,
@@ -703,19 +693,6 @@ impl WaylandHost {
     pub fn raw_window_handle(&self) -> Result<RawWindowHandle, PlatformError> {
         non_null_ptr(self.surface.id().as_ptr().cast(), "null wl_surface")
             .map(|ptr| RawWindowHandle::Wayland(WaylandWindowHandle::new(ptr)))
-    }
-
-    #[cfg(test)]
-    pub(crate) fn xdg_handles(
-        &mut self,
-    ) -> (
-        &mut WaylandState,
-        xdg_wm_base::XdgWmBase,
-        &xdg_surface::XdgSurface,
-        &wl_surface::WlSurface,
-    ) {
-        let wm = self.state.wm_base.clone().expect("wm_base");
-        (&mut self.state, wm, &self.xdg_surface, &self.surface)
     }
 }
 

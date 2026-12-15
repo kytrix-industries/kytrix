@@ -5,10 +5,10 @@ use market_model::{CapabilityId, InstrumentSelection, ListingKey, VenueId, Venue
 use proptest::prelude::*;
 use smol_str::SmolStr;
 use ui::{
-    app::FrameOutcome,
+    app::{FrameOutcome, LocalLayer},
     color::Color,
     event::{InputKind, Modifiers, PointerButton},
-    headless::{HeadlessApp, HeadlessBackend},
+    headless::{HeadlessApp, HeadlessBackend, dump_dom_nodes},
     kit::{context::UiContext, icon::IconName, surface::CanvasRoot},
     math::{LogicalPoint, LogicalRect, LogicalSize, ScaleFactor, px},
     runtime::types::Dispatcher,
@@ -28,8 +28,7 @@ use widget::{
         InstrumentTabs, InstrumentTabsConfig, InstrumentTabsOptions, InstrumentTabsWarm,
     },
     pane::{
-        DROP_PREVIEW_Z_INDEX, DragOrigin, FLOATING_DRAG_Z_INDEX, FLOATING_PANE_OPACITY,
-        PaneDragPhase, SASH_THICKNESS_PX, WorkspaceManager,
+        DragOrigin, FLOATING_PANE_OPACITY, PaneDragPhase, SASH_THICKNESS_PX, WorkspaceManager,
         tree::{DockZone, SplitPlacement, SplitTree},
     },
     persistence::{
@@ -762,10 +761,19 @@ fn pane_drag_layering_floating_pane_above_drop_preview_gpu_readback() {
     let right = PaneId::new_static("p-right");
 
     let win = h.headless.window(h.win).expect("win");
-    let preview_z = win.z_index(h.manager.stage().drop_preview_node());
-    let floating_z = win.z_index(h.manager.stage().floating_pane_host_node());
-    assert_eq!(preview_z, DROP_PREVIEW_Z_INDEX);
-    assert_eq!(floating_z, FLOATING_DRAG_Z_INDEX);
+    let dom = dump_dom_nodes(win);
+    let preview_z = dom
+        .iter()
+        .find(|n| n.id == h.manager.stage().drop_preview_node())
+        .expect("drop preview node")
+        .z_index;
+    let floating_z = dom
+        .iter()
+        .find(|n| n.id == h.manager.stage().floating_pane_host_node())
+        .expect("floating host node")
+        .z_index;
+    assert_eq!(preview_z, LocalLayer::Overlay as i32);
+    assert_eq!(floating_z, LocalLayer::Hud as i32);
     assert!(floating_z > preview_z);
 
     let start = h.pane_drag_point(&left);

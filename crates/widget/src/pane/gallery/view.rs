@@ -5,8 +5,9 @@ use smol_str::{SmolStr, format_smolstr};
 use ui::{
     color::Color,
     controls::{
-        button::{Button, ButtonTone, IconButton},
-        input::TextInput,
+        button::{Button, ButtonTone},
+        input::{SearchInput, SearchInputHandle},
+        navigation::ScrollArea,
     },
     interaction::{EventPhase, Propagation, RoutedEvent},
     kit::{
@@ -17,7 +18,7 @@ use ui::{
     },
     math::{LogicalEdges, LogicalPoint, px},
     style::{Cursor, LayoutStyle, VisualStyle},
-    theme::{ControlSize, TextRole, Theme},
+    theme::{ControlSize, IconSize, TextRole, Theme},
     tree::{FocusPolicy, NodeId, ScrollAxes},
 };
 
@@ -45,7 +46,7 @@ pub(crate) fn category_accent(theme: &Theme, category: WidgetCategory) -> (Color
     let p = &theme.palette;
     let soft_alpha = 0.08;
     match category {
-        WidgetCategory::Market => (p.market_up, p.market_up_soft),
+        WidgetCategory::Market => (p.success, p.success_soft),
         WidgetCategory::Derivatives => (p.info, p.info_soft),
         WidgetCategory::Macro => (p.warning, p.warning_soft),
         WidgetCategory::Wallets => (
@@ -65,8 +66,7 @@ pub(crate) struct GalleryView {
     body_viewport: NodeId,
     body_content: NodeId,
     count_text: Option<NodeId>,
-    clear_button: Option<NodeId>,
-    clear_button_layout: Option<LayoutStyle>,
+    search_handle: Option<SearchInputHandle>,
     pub search_text_node: Option<NodeId>,
     pub search_placeholder_active: bool,
     pub visible_count: usize,
@@ -107,27 +107,15 @@ impl GalleryView {
                 .flex_shrink(0.0),
             VisualStyle::default(),
         );
-        let body_outer = ctx.mount_box(
-            root,
-            LayoutStyle::default()
-                .column()
-                .flex_grow(1.0)
-                .width_percent(1.0)
-                .min_size(px(0.0), px(0.0))
-                .relative()
-                .overflow_hidden(),
-            VisualStyle::default(),
-        );
-        let body_viewport = ctx.mount_box(
-            body_outer,
-            LayoutStyle::default()
-                .column()
-                .fill()
-                .min_size(px(0.0), px(0.0))
-                .overflow_scroll(),
-            VisualStyle::default(),
-        );
-        ctx.enable_scroll(body_viewport, ScrollAxes::Vertical);
+        let (_body_outer, body_viewport) = ScrollArea::new()
+            .layout(
+                LayoutStyle::default()
+                    .column()
+                    .flex_grow(1.0)
+                    .width_percent(1.0)
+                    .min_size(px(0.0), px(0.0)),
+            )
+            .mount(ctx, root);
         ctx.set_a11y(
             body_viewport,
             accesskit::Role::ScrollView,
@@ -150,8 +138,7 @@ impl GalleryView {
             body_viewport,
             body_content,
             count_text: None,
-            clear_button: None,
-            clear_button_layout: None,
+            search_handle: None,
             search_text_node: None,
             search_placeholder_active: input.query.is_empty(),
             visible_count: 0,
@@ -201,21 +188,10 @@ impl GalleryView {
         (live_smol.as_str() != query).then_some(live_smol)
     }
 
-    pub fn update_header_counts(&self, ctx: &mut UiContext<'_>, query: &str) {
+    pub fn update_header_counts(&self, ctx: &mut UiContext<'_>, _query: &str) {
         if let Some(count_node) = self.count_text {
             let label = format_smolstr!("{} / {}", self.visible_count, self.total_count);
             let _ = ctx.window.set_text(count_node, label);
-        }
-        if let Some(clear_node) = self.clear_button
-            && let Some(base_layout) = &self.clear_button_layout
-        {
-            let target = if query.is_empty() {
-                LayoutStyle::default().display_none()
-            } else {
-                base_layout.clone()
-            };
-            ctx.set_layout_style(clear_node, target);
-            ctx.window.mark_scene_dirty();
         }
     }
 
@@ -274,10 +250,10 @@ impl GalleryView {
             VisualStyle::default()
                 .with_background(p.accent_soft)
                 .with_border(px(1.0), p.accent_border)
-                .with_radius(ctx.theme.radius.control),
+                .with_radius(ctx.theme.radius.sm),
         );
         Icon::new(IconName::Grid)
-            .size(px(14.0))
+            .size(IconSize::Sm.px())
             .color(p.text_primary)
             .mount(ctx, icon_well);
 
@@ -302,7 +278,7 @@ impl GalleryView {
         ctx.mount_text(
             title_row,
             lang.text("widget_gallery.title"),
-            TextRole::Heading,
+            TextRole::ModalTitle,
             p.text_primary,
             LayoutStyle::default().flex_shrink(0.0),
         );
@@ -315,13 +291,13 @@ impl GalleryView {
                 .justify_center()
                 .flex_shrink(0.0),
             VisualStyle::default()
-                .with_background(p.content)
-                .with_radius(ctx.theme.radius.micro),
+                .with_background(p.control_subtle)
+                .with_radius(ctx.theme.radius.sm),
         );
         let count_text = ctx.mount_text(
             count_pill,
             format_smolstr!("{} / {}", self.visible_count, self.total_count),
-            TextRole::Numeric,
+            TextRole::NumericCompact,
             p.text_muted,
             LayoutStyle::default(),
         );
@@ -341,7 +317,7 @@ impl GalleryView {
         ctx.mount_text(
             title_col,
             subtitle,
-            TextRole::Micro,
+            TextRole::Meta,
             p.text_muted,
             LayoutStyle::default().width_percent(1.0),
         );
@@ -356,25 +332,16 @@ impl GalleryView {
             VisualStyle::default(),
         );
 
-        let search_wrap = ctx.mount_box(
-            right,
-            LayoutStyle::default()
-                .row()
-                .align_center()
-                .gap(px(4.0), px(0.0)),
-            VisualStyle::default(),
-        );
         let placeholder = lang.text("widget_gallery.search_placeholder");
         let q_change = Rc::clone(&actions);
-        let (_, search_text) = TextInput::new(input.query)
+        let search_handle = SearchInput::new(input.query)
             .placeholder(placeholder.clone())
-            .leading_icon(IconName::Search)
             .size(ControlSize::Sm)
             .width(px(250.0))
             .a11y_label(placeholder)
             .mount_with(
                 ctx,
-                search_wrap,
+                right,
                 move |next| {
                     q_change
                         .borrow_mut()
@@ -382,21 +349,9 @@ impl GalleryView {
                 },
                 |_| {},
             );
-        self.search_text_node = Some(search_text);
+        self.search_text_node = Some(search_handle.text_node());
+        self.search_handle = Some(search_handle);
         self.search_placeholder_active = input.query.is_empty();
-
-        let q_clear = Rc::clone(&actions);
-        let clear_btn = IconButton::new(IconName::Close, lang.text("widget_gallery.clear_filters"))
-            .size(ControlSize::Xs)
-            .tone(ButtonTone::Ghost)
-            .mount_with(ctx, search_wrap, move || {
-                q_clear.borrow_mut().push(GalleryAction::ClearSearch);
-            });
-        self.clear_button_layout = ctx.window.layout_style(clear_btn);
-        if input.query.is_empty() {
-            ctx.set_layout_style(clear_btn, LayoutStyle::default().display_none());
-        }
-        self.clear_button = Some(clear_btn);
 
         let q_cancel = Rc::clone(&actions);
         Button::new(lang.text("widget_gallery.return_to_pane"))
@@ -435,7 +390,7 @@ impl GalleryView {
                 .gap(px(6.0), px(0.0))
                 .align_center()
                 .overflow_hidden(),
-            VisualStyle::default().with_background(p.content),
+            VisualStyle::default().with_background(p.section_card),
         );
         ctx.enable_scroll(bar, ScrollAxes::Horizontal);
 
@@ -610,11 +565,11 @@ impl GalleryView {
             ctx.mount_box(
                 heading_row,
                 LayoutStyle::default()
-                    .size(px(7.0), px(7.0))
+                    .size(px(8.0), px(8.0))
                     .flex_shrink(0.0),
                 VisualStyle::default()
                     .with_background(accent)
-                    .with_radius(px(3.5)),
+                    .with_radius(ctx.theme.radius.pill),
             );
             ctx.mount_text(
                 heading_row,
@@ -686,7 +641,10 @@ impl GalleryView {
     }
 
     pub fn clear_search_in_place(&mut self, ctx: &mut UiContext<'_>, _lang: &LanguageState) {
-        if let Some(text_node) = self.search_text_node {
+        if let Some(handle) = self.search_handle.as_mut() {
+            handle.set_value(ctx.window, "", false);
+            self.search_placeholder_active = true;
+        } else if let Some(text_node) = self.search_text_node {
             ctx.window.set_editor_text(text_node, "");
             self.search_placeholder_active = true;
         }
@@ -704,11 +662,11 @@ impl GalleryView {
             VisualStyle::default()
                 .with_background(p.accent_soft)
                 .with_border(px(1.0), p.accent_border)
-                .with_radius(ctx.theme.radius.control)
+                .with_radius(ctx.theme.radius.sm)
         } else {
             VisualStyle::default()
                 .with_border(px(1.0), Color::TRANSPARENT)
-                .with_radius(ctx.theme.radius.control)
+                .with_radius(ctx.theme.radius.sm)
         };
         let hover_visual = if spec.active {
             base_visual.clone()
@@ -716,7 +674,7 @@ impl GalleryView {
             VisualStyle::default()
                 .with_background(p.hover_veil)
                 .with_border(px(1.0), p.divider)
-                .with_radius(ctx.theme.radius.control)
+                .with_radius(ctx.theme.radius.sm)
         };
 
         let pill = ctx.mount_box(
@@ -724,7 +682,7 @@ impl GalleryView {
             LayoutStyle::default()
                 .row()
                 .flex_shrink(0.0)
-                .height(px(24.0))
+                .height(ControlSize::Xs.height())
                 .padding(LogicalEdges::xy(px(10.0), px(0.0)))
                 .align_center()
                 .gap(px(6.0), px(0.0)),
@@ -742,7 +700,7 @@ impl GalleryView {
                     .flex_shrink(0.0),
                 VisualStyle::default()
                     .with_background(color)
-                    .with_radius(px(3.0)),
+                    .with_radius(ctx.theme.radius.pill),
             );
         }
 
@@ -789,12 +747,12 @@ impl GalleryView {
             VisualStyle::default()
                 .with_background(p.accent_soft)
                 .with_border(px(1.0), p.accent_border)
-                .with_radius(ctx.theme.radius.panel)
+                .with_radius(ctx.theme.radius.md)
         } else {
             VisualStyle::default()
-                .with_background(p.content)
-                .with_border(px(1.0), p.content_border)
-                .with_radius(ctx.theme.radius.panel)
+                .with_background(p.section_card)
+                .with_border(px(1.0), p.border_subtle)
+                .with_radius(ctx.theme.radius.md)
         };
         let hover_visual = VisualStyle::default()
             .with_background(if is_current {
@@ -803,7 +761,7 @@ impl GalleryView {
                 p.control_subtle
             })
             .with_border(px(1.0), p.accent_border)
-            .with_radius(ctx.theme.radius.panel);
+            .with_radius(ctx.theme.radius.md);
 
         let card = ctx.mount_box(
             parent,
@@ -841,10 +799,10 @@ impl GalleryView {
                 .justify_center(),
             VisualStyle::default()
                 .with_background(accent_soft)
-                .with_radius(ctx.theme.radius.control),
+                .with_radius(ctx.theme.radius.sm),
         );
         Icon::new(desc.icon)
-            .size(px(16.0))
+            .size(IconSize::Sm.px())
             .color(accent)
             .mount(ctx, icon_well);
 
@@ -897,12 +855,12 @@ impl GalleryView {
                     .flex_shrink(0.0),
                 VisualStyle::default()
                     .with_background(p.accent)
-                    .with_radius(ctx.theme.radius.micro),
+                    .with_radius(ctx.theme.radius.sm),
             );
             ctx.mount_text(
                 pill,
                 lang.text("widget_gallery.in_use"),
-                TextRole::Micro,
+                TextRole::CompactLabel,
                 p.on_accent,
                 LayoutStyle::default(),
             );
@@ -927,15 +885,15 @@ impl GalleryView {
                     ctx,
                     badges_row,
                     lang.text("widget_gallery.role_publish"),
-                    p.market_up_soft,
-                    p.market_up,
+                    p.success_soft,
+                    p.success,
                 );
             }
             InstrumentRole::None => {}
         }
 
         Icon::new(IconName::ChevronRight)
-            .size(px(12.0))
+            .size(IconSize::Xs.px())
             .color(p.text_muted)
             .mount(ctx, top_row);
 
@@ -1023,7 +981,13 @@ fn mount_role_badge(ctx: &mut UiContext<'_>, parent: NodeId, label: SmolStr, bg:
             .flex_shrink(0.0),
         VisualStyle::default()
             .with_background(bg)
-            .with_radius(ctx.theme.radius.micro),
+            .with_radius(ctx.theme.radius.sm),
     );
-    ctx.mount_text(badge, label, TextRole::Micro, fg, LayoutStyle::default());
+    ctx.mount_text(
+        badge,
+        label,
+        TextRole::CompactLabel,
+        fg,
+        LayoutStyle::default(),
+    );
 }

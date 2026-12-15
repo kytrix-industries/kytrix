@@ -89,12 +89,9 @@ fn canvas_brush(dark_mode: bool) -> HBRUSH {
     HBRUSH(raw as *mut c_void)
 }
 
-#[cfg(test)]
 pub(crate) static WIN32_GUI_TEST_LOCK: Mutex<()> = Mutex::new(());
 
 static SHOW_WINDOW_FN: Mutex<fn(HWND, SHOW_WINDOW_CMD)> = Mutex::new(real_show_window);
-static DARK_MODE_FN: Mutex<fn() -> bool> = Mutex::new(real_is_system_dark_mode);
-static WHEEL_SETTINGS_FN: Mutex<fn() -> (u32, u32)> = Mutex::new(real_system_wheel_scroll_settings);
 
 pub(crate) fn real_show_window(hwnd: HWND, cmd: SHOW_WINDOW_CMD) {
     unsafe {
@@ -107,19 +104,8 @@ fn show_window(hwnd: HWND, cmd: SHOW_WINDOW_CMD) {
     f(hwnd, cmd);
 }
 
-#[cfg(test)]
 pub(crate) fn replace_show_window(f: fn(HWND, SHOW_WINDOW_CMD)) -> fn(HWND, SHOW_WINDOW_CMD) {
     std::mem::replace(&mut *SHOW_WINDOW_FN.lock(), f)
-}
-
-#[cfg(test)]
-pub(crate) fn replace_dark_mode_reader(f: fn() -> bool) -> fn() -> bool {
-    std::mem::replace(&mut *DARK_MODE_FN.lock(), f)
-}
-
-#[cfg(test)]
-pub(crate) fn replace_wheel_settings_reader(f: fn() -> (u32, u32)) -> fn() -> (u32, u32) {
-    std::mem::replace(&mut *WHEEL_SETTINGS_FN.lock(), f)
 }
 
 pub(crate) fn to_wide(s: &str) -> Vec<u16> {
@@ -253,7 +239,11 @@ impl Win32SharedBridge {
         !self.pending_inputs.lock().is_empty() || self.geometry.lock().generation != last_geom_gen
     }
 
-    fn enter_modal_loop(&self) {
+    pub(crate) fn set_a11y_activated(&self, active: bool) {
+        self.a11y_activated.store(active, Ordering::Release);
+    }
+
+    pub(crate) fn enter_modal_loop(&self) {
         self.modal_depth.fetch_add(1, Ordering::AcqRel);
     }
 
@@ -358,7 +348,6 @@ impl Win32SharedBridge {
         self.chrome.store(Arc::new(chrome));
     }
 
-    #[cfg(test)]
     pub(crate) fn drain_pending_inputs(&self) -> Vec<InputKind> {
         self.wake_signaled.store(false, Ordering::Release);
         std::mem::take(&mut *self.pending_inputs.lock())
@@ -452,34 +441,18 @@ struct Win32WindowState {
 pub struct Win32Window {
     hwnd: HWND,
     state_ptr: *mut Win32WindowState,
-    #[cfg(test)]
     bridge: Arc<Win32SharedBridge>,
     last_geom_gen: u64,
     last_geom_scale: ScaleFactor,
 }
 
 impl Win32Window {
-    #[cfg(test)]
-    pub fn create(config: &WindowConfig, dispatcher: Dispatcher) -> Result<Self, PlatformError> {
-        Self::create_standalone(config, dispatcher, true)
-    }
-
-    #[cfg(test)]
     pub fn create_hidden(
         config: &WindowConfig,
         dispatcher: Dispatcher,
     ) -> Result<Self, PlatformError> {
-        Self::create_standalone(config, dispatcher, false)
-    }
-
-    #[cfg(test)]
-    fn create_standalone(
-        cfg: &WindowConfig,
-        dispatcher: Dispatcher,
-        show: bool,
-    ) -> Result<Self, PlatformError> {
         let bridge = Arc::new(Win32SharedBridge::new(
-            cfg.size,
+            config.size,
             ScaleFactor::ONE,
             Arc::new(EventHandleSlot::empty()),
             Arc::new(EventHandleSlot::empty()),
@@ -489,7 +462,7 @@ impl Win32Window {
             WNDCLASS_STYLES::default(),
             Some(window_proc),
         );
-        Self::create_with_class_and_bridge(cfg, dispatcher, bridge, show, false, hinst, &cls)
+        Self::create_with_class_and_bridge(config, dispatcher, bridge, false, false, hinst, &cls)
     }
 
     pub(crate) fn create_for_host(
@@ -506,24 +479,7 @@ impl Win32Window {
         Self::create_with_class_and_bridge(cfg, dispatcher, bridge, show, true, hinst, &cls)
     }
 
-    #[cfg(test)]
-    pub(crate) fn create_with_class(
-        cfg: &WindowConfig,
-        dispatcher: Dispatcher,
-        show: bool,
-        hinst: HMODULE,
-        cls: &[u16],
-    ) -> Result<Self, PlatformError> {
-        let bridge = Arc::new(Win32SharedBridge::new(
-            cfg.size,
-            ScaleFactor::ONE,
-            Arc::new(EventHandleSlot::empty()),
-            Arc::new(EventHandleSlot::empty()),
-        ));
-        Self::create_with_class_and_bridge(cfg, dispatcher, bridge, show, false, hinst, cls)
-    }
-
-    fn create_with_class_and_bridge(
+    pub(crate) fn create_with_class_and_bridge(
         cfg: &WindowConfig,
         dispatcher: Dispatcher,
         bridge: Arc<Win32SharedBridge>,
@@ -659,49 +615,12 @@ impl Win32Window {
         Ok(Self {
             hwnd,
             state_ptr,
-            #[cfg(test)]
             bridge,
             last_geom_gen,
             last_geom_scale,
         })
     }
 
-    #[cfg(test)]
-    pub fn scale_factor(&self) -> ScaleFactor {
-        dpi_scale(self.hwnd)
-    }
-
-    #[cfg(test)]
-    pub fn refresh_rate_hz(&self) -> f64 {
-        monitor_refresh_rate_hz(self.hwnd)
-    }
-
-    #[cfg(test)]
-    pub fn set_title(&self, title: &str) {
-        let wide = to_wide(title);
-        unsafe {
-            let _ = SetWindowTextW(self.hwnd, PCWSTR(wide.as_ptr()));
-        }
-    }
-
-    #[cfg(test)]
-    pub fn set_cursor(&mut self, cursor: Cursor) {
-        let apply = unsafe {
-            let st = &mut *self.state_ptr;
-            (std::mem::replace(&mut st.cursor, cursor) != cursor && st.last_hittest == HTCLIENT)
-                .then_some(st.scale)
-        };
-        if let Some(scale) = apply {
-            apply_cursor_state(self.state_ptr, cursor, scale);
-        }
-    }
-
-    #[cfg(test)]
-    pub fn close(&mut self) {
-        self.bridge.close_requested.store(true, Ordering::Release);
-    }
-
-    #[cfg(test)]
     pub fn set_dark_mode(&mut self, dark: bool) {
         unsafe {
             (*self.state_ptr).dark_mode = dark;
@@ -713,66 +632,18 @@ impl Win32Window {
         self.hwnd
     }
 
-    #[cfg(test)]
     pub fn minimize(&self) {
         show_window(self.hwnd, SW_MINIMIZE);
     }
 
-    #[cfg(test)]
-    pub fn toggle_maximize(&self) {
-        toggle_zoom(self.hwnd);
-    }
-
-    #[cfg(test)]
-    pub fn is_maximized(&self) -> bool {
-        unsafe { IsZoomed(self.hwnd).as_bool() }
-    }
-
-    #[cfg(test)]
     pub fn is_minimized(&self) -> bool {
         self.bridge.minimized.load(Ordering::Acquire)
     }
 
-    #[cfg(test)]
     pub fn close_requested(&self) -> bool {
         self.bridge.close_requested.load(Ordering::Acquire)
     }
 
-    #[cfg(test)]
-    pub fn sync_ime_state(&mut self, snapshot: Option<&EditorImeSnapshot>) {
-        let dpr = self.scale_factor().value().max(1.0);
-        let (mut active, mut editor_id) = unsafe {
-            let st = &*self.state_ptr;
-            (st.ime_active, st.ime_editor_id)
-        };
-        sync_ime_snapshot(self.hwnd, &mut active, &mut editor_id, snapshot, dpr);
-        unsafe {
-            let st = &mut *self.state_ptr;
-            st.ime_active = active;
-            st.ime_editor_id = editor_id;
-        }
-    }
-
-    #[cfg(test)]
-    pub fn sync_a11y(&mut self, window: &mut Window) {
-        let mut a11y = unsafe { (*self.state_ptr).a11y.take() };
-        a11y.as_mut().expect("a11y adapter").sync_window(window);
-        unsafe {
-            (*self.state_ptr).a11y = a11y;
-        }
-    }
-
-    #[cfg(test)]
-    pub fn drain_a11y_actions(&mut self) -> Vec<ActionRequest> {
-        unsafe { (*self.state_ptr).a11y.as_mut().expect("a11y adapter") }.drain_actions()
-    }
-
-    #[cfg(test)]
-    pub fn set_chrome_layout(&mut self, chrome: ChromeLayout) {
-        self.bridge.set_chrome_layout(chrome);
-    }
-
-    #[cfg(test)]
     pub fn drain_inputs(&mut self) -> Vec<InputKind> {
         drain_inputs_from_bridge(
             &self.bridge,
@@ -815,7 +686,6 @@ impl ComStaGuard {
         }
     }
 
-    #[cfg(test)]
     pub(crate) const fn will_uninit(&self) -> bool {
         self.uninit
     }
@@ -853,6 +723,10 @@ pub(crate) struct Win32Host {
 }
 
 impl Win32Host {
+    pub(crate) fn bridge(&self) -> &Arc<Win32SharedBridge> {
+        &self.bridge
+    }
+
     pub(crate) fn create_with(
         config: &WindowConfig,
         show: bool,
@@ -1219,16 +1093,11 @@ pub(crate) fn read_hkcu_dword_is_dark(sub_key: &str, value_name: &str) -> bool {
     }) || data == 0
 }
 
-fn real_is_system_dark_mode() -> bool {
+fn is_system_dark_mode() -> bool {
     read_hkcu_dword_is_dark(
         "Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize",
         "AppsUseLightTheme",
     )
-}
-
-fn is_system_dark_mode() -> bool {
-    let f = *DARK_MODE_FN.lock();
-    f()
 }
 
 pub(crate) fn query_spi_u32(action: SYSTEM_PARAMETERS_INFO_ACTION, fallback: u32) -> u32 {
@@ -1244,16 +1113,11 @@ pub(crate) fn query_spi_u32(action: SYSTEM_PARAMETERS_INFO_ACTION, fallback: u32
     if ok.is_ok() { value } else { fallback }
 }
 
-pub(crate) fn real_system_wheel_scroll_settings() -> (u32, u32) {
+fn system_wheel_scroll_settings() -> (u32, u32) {
     (
         query_spi_u32(SPI_GETWHEELSCROLLLINES, WIN32_DEFAULT_WHEEL_LINES),
         query_spi_u32(SPI_GETWHEELSCROLLCHARS, WIN32_DEFAULT_WHEEL_CHARS),
     )
-}
-
-fn system_wheel_scroll_settings() -> (u32, u32) {
-    let f = *WHEEL_SETTINGS_FN.lock();
-    f()
 }
 
 pub(crate) fn dpi_scale(hwnd: HWND) -> ScaleFactor {
@@ -1265,7 +1129,7 @@ pub(crate) fn dpi_scale(hwnd: HWND) -> ScaleFactor {
     }
 }
 
-fn toggle_zoom(hwnd: HWND) {
+pub(crate) fn toggle_zoom(hwnd: HWND) {
     let cmd = if unsafe { IsZoomed(hwnd).as_bool() } {
         SW_RESTORE
     } else {
@@ -1432,6 +1296,21 @@ fn execute_hwnd_command(hwnd: HWND, ptr: *mut Win32WindowState, cmd: HwndCommand
         HwndCommand::ToggleMaximize => {
             toggle_zoom(hwnd);
         }
+    }
+}
+
+pub(crate) fn apply_dark_mode_update(
+    bridge: &Win32SharedBridge,
+    last_dark_mode: &mut bool,
+    dark: bool,
+) {
+    if dark != *last_dark_mode {
+        *last_dark_mode = dark;
+        bridge.push_input(InputKind::AppearanceChanged(if dark {
+            Appearance::Dark
+        } else {
+            Appearance::Light
+        }));
     }
 }
 
@@ -1781,14 +1660,7 @@ pub(crate) unsafe extern "system" fn window_proc(
             st!(s => {
                 s.wheel_scroll_lines = wheel_lines;
                 s.wheel_scroll_chars = wheel_chars;
-                if dark != s.last_dark_mode {
-                    s.last_dark_mode = dark;
-                    s.bridge.push_input(InputKind::AppearanceChanged(if dark {
-                        Appearance::Dark
-                    } else {
-                        Appearance::Light
-                    }));
-                }
+                apply_dark_mode_update(&s.bridge, &mut s.last_dark_mode, dark);
             });
             return def();
         }

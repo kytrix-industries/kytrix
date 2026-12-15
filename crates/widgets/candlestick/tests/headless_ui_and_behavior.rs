@@ -406,7 +406,7 @@ fn inspect_pane(window: &ui::app::Window, canvas_label: &str) -> PaneDomInfo {
     let hover_y_pill = window
         .children(yaxis_box)
         .into_iter()
-        .find(|&n| window.z_index(n) == 10)
+        .find(|&n| node_z(window, n) == ui::app::LocalLayer::Overlay as i32)
         .expect("hover_y_pill");
     PaneDomInfo {
         plot_rect: window.node_rect(canvas.id).expect("plot rect"),
@@ -420,13 +420,20 @@ fn inspect_pane(window: &ui::app::Window, canvas_label: &str) -> PaneDomInfo {
     }
 }
 
+fn node_z(window: &ui::app::Window, node: NodeId) -> i32 {
+    ui::headless::dump_dom_nodes(window)
+        .into_iter()
+        .find(|n| n.id == node)
+        .map_or(0, |n| n.z_index)
+}
+
 fn visible_splitters(window: &ui::app::Window, main_row: NodeId) -> Vec<NodeId> {
     let panes_stack = window.parent(main_row).expect("panes_stack");
     let mut out: Vec<NodeId> = window
         .children(panes_stack)
         .into_iter()
         .filter(|&n| {
-            window.z_index(n) == 12
+            node_z(window, n) == ui::app::LocalLayer::Overlay as i32
                 && window.layout_style(n).is_some_and(|l| !l.is_display_none())
                 && window
                     .node_rect(n)
@@ -453,7 +460,7 @@ fn find_hover_x_pill(window: &ui::app::Window, main_row: NodeId) -> NodeId {
                     window
                         .children(c)
                         .iter()
-                        .any(|&gc| window.z_index(gc) == 10)
+                        .any(|&gc| node_z(window, gc) == ui::app::LocalLayer::Overlay as i32)
                 })
         })
         .expect("xaxis_and_corner");
@@ -461,7 +468,7 @@ fn find_hover_x_pill(window: &ui::app::Window, main_row: NodeId) -> NodeId {
     window
         .children(xaxis_row)
         .into_iter()
-        .find(|&n| window.z_index(n) == 10)
+        .find(|&n| node_z(window, n) == ui::app::LocalLayer::Overlay as i32)
         .expect("hover_x_pill")
 }
 
@@ -1119,7 +1126,8 @@ fn subplot_latest_value_badges_render_without_overlap_and_cull_offscreen() {
         win.children(p.yaxis_box)
             .into_iter()
             .filter(|&n| {
-                win.z_index(n) == 6 && win.layout_style(n).is_some_and(|l| !l.is_display_none())
+                node_z(win, n) == ui::app::LocalLayer::Raised as i32
+                    && win.layout_style(n).is_some_and(|l| !l.is_display_none())
             })
             .count()
     };
@@ -3052,7 +3060,10 @@ fn yaxis_tick_span(win: &ui::app::Window, yaxis_box: NodeId) -> f64 {
     let mut min_v = f64::INFINITY;
     let mut max_v = f64::NEG_INFINITY;
     for node in ui::headless::dump_dom_nodes(win) {
-        if !node.visible || win.z_index(node.id) != 0 || win.parent(node.id) != Some(yaxis_box) {
+        if !node.visible
+            || node.z_index != ui::app::LocalLayer::Base as i32
+            || win.parent(node.id) != Some(yaxis_box)
+        {
             continue;
         }
         if let Some(txt) = win.text_content(node.id) {
@@ -3326,7 +3337,7 @@ fn top_toolbar_layout_order_secondary_indicators_and_right_aligned_popups() {
         .expect("indicators visual style");
     assert_eq!(ind_vis.background, theme.palette.control_subtle);
     assert_eq!(ind_vis.border.width, px(1.0));
-    assert_eq!(ind_vis.border.color, theme.palette.content_border);
+    assert_eq!(ind_vis.border.color, theme.palette.border_subtle);
 
     h.click_a11y(accesskit::Role::ComboBox, "Candlestick interval");
     h.pump_frames(3, 16.6);
@@ -4447,7 +4458,7 @@ fn live_candle_and_ticker_animation_zero_overshoot_breakout_new_bar_and_reduce_m
         .window()
         .children(main.yaxis_box)
         .into_iter()
-        .find(|&n| h.window().z_index(n) == 6)
+        .find(|&n| node_z(h.window(), n) == ui::app::LocalLayer::Raised as i32)
         .expect("last_price_box");
 
     let start_ty = h.window().node_motion(last_price_box).translate.y;
@@ -4671,7 +4682,7 @@ fn yaxis_price_pill_countdown_stays_visible_at_zero_and_resumes_on_new_bar() {
         .window()
         .children(expired_main.yaxis_box)
         .into_iter()
-        .find(|&n| h_expired.window().z_index(n) == 6)
+        .find(|&n| node_z(h_expired.window(), n) == ui::app::LocalLayer::Raised as i32)
         .expect("expired last_price_box");
     let expired_cd = h_expired.window().children(expired_pill)[1];
     assert!(
@@ -4708,7 +4719,7 @@ fn yaxis_price_pill_countdown_stays_visible_at_zero_and_resumes_on_new_bar() {
         .window()
         .children(main.yaxis_box)
         .into_iter()
-        .find(|&n| h.window().z_index(n) == 6)
+        .find(|&n| node_z(h.window(), n) == ui::app::LocalLayer::Raised as i32)
         .expect("last_price_box");
     let countdown_node = h.window().children(last_price_box)[1];
     assert!(

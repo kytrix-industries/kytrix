@@ -14,7 +14,7 @@ use ui::{
     kit::{context::UiContext, surface::CanvasRoot},
     math::{LogicalPoint, LogicalRect, LogicalSize, ScaleFactor, px},
     runtime::types::Dispatcher,
-    theme::{Density, MarketColorScheme, ThemeConfig, ThemeSignal},
+    theme::{MarketColorScheme, ThemeConfig, ThemeSignal},
     tree::{NodeId, WindowId},
 };
 
@@ -401,21 +401,6 @@ impl WidgetTestHarness {
         self.pump_frame(16.6);
     }
 
-    pub fn set_density(&mut self, density: Density) {
-        {
-            let (window, reactive) = self
-                .headless
-                .window_and_reactive_mut(self.win)
-                .expect("window");
-            let mut cfg = self.host.theme.get_untracked(reactive).config;
-            cfg.density = density;
-            self.host.theme.set_config(reactive, cfg);
-            self.manager
-                .refresh_theme_or_locale(window, reactive, &self.host);
-        }
-        self.pump_frame(16.6);
-    }
-
     pub fn set_reduce_motion(&mut self, enabled: bool) {
         {
             let (window, reactive) = self
@@ -496,11 +481,6 @@ impl WidgetTestHarness {
         let asia_img = self.readback();
         assertions::assert_not_blank(&asia_img);
         self.set_market_scheme(MarketColorScheme::International);
-
-        self.set_density(Density::Compact);
-        let compact_img = self.readback();
-        assertions::assert_not_blank(&compact_img);
-        self.set_density(Density::Balanced);
 
         self.set_language(Locale::ZhCn);
         self.set_language(Locale::En);

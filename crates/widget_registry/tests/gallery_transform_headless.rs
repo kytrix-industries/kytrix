@@ -4,7 +4,6 @@ use ui::{
     event::{KeyCode, Modifiers},
     headless::HeadlessBackend,
     math::{LogicalRect, LogicalSize, px},
-    theme::Density,
 };
 use widget::{
     descriptor::WidgetCategory,
@@ -178,7 +177,7 @@ fn all_23_real_widgets_gallery_transform_sections_two_column_geometry_and_commit
     h.type_text("hyperliquid");
     h.pump_frames(2, 16.0);
     assert_eq!(h.manager.gallery_state(&h.registry).visible_widget_count, 2);
-    h.click_a11y(accesskit::Role::Button, "Clear filters");
+    h.click_a11y(accesskit::Role::Button, "Clear search");
     h.pump_frames(2, 16.0);
     assert_eq!(
         h.manager.gallery_state(&h.registry).visible_widget_count,
@@ -187,7 +186,6 @@ fn all_23_real_widgets_gallery_transform_sections_two_column_geometry_and_commit
 
     let en_open = h.readback();
     assert_not_blank(&en_open);
-    h.set_density(Density::Compact);
     h.set_language(Locale::ZhCn);
     h.pump_frames(3, 16.0);
     let zh_open = h.readback();
@@ -200,7 +198,6 @@ fn all_23_real_widgets_gallery_transform_sections_two_column_geometry_and_commit
     );
     assert_no_visible_text_overlap(h.window());
 
-    h.set_density(Density::Balanced);
     h.set_language(Locale::En);
     h.pump_frames(2, 16.0);
 

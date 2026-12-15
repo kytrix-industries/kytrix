@@ -188,7 +188,7 @@ fn retained_controls_preserve_sibling_spinner_damage_rect_and_zero_batch_rebuild
             gauge.set_score(win, score, "Greed", &th);
             badge.set_content(win, "SYNC", BadgeTone::Info, &th);
         });
-        let th = theme;
+        let th = theme.clone();
         let mut banner = banner_h;
         rt.create_effect(w, Some(scope), move |rt, win| {
             let (tone, title) = rt.read(banner_sig).unwrap().clone();
@@ -266,7 +266,7 @@ fn retained_controls_preserve_sibling_spinner_damage_rect_and_zero_batch_rebuild
         .node_motion(sw_thumb)
         .translate
         .x;
-    assert!((final_tx - 14.0).abs() < 0.2);
+    assert!((final_tx - 16.0).abs() < 0.2);
 
     let img = headless.readback(win).expect("readback");
     let gt = headless
@@ -274,12 +274,23 @@ fn retained_controls_preserve_sibling_spinner_damage_rect_and_zero_batch_rebuild
         .unwrap()
         .node_geometry(sw_track)
         .unwrap();
+    let on_acc = theme.palette.on_accent.to_srgb_u8();
+    let acc = theme.palette.accent.to_srgb_u8();
+    let dist_sq = |a: [u8; 4], b: [u8; 4]| -> i32 {
+        (0..3)
+            .map(|i| {
+                let d = a[i] as i32 - b[i] as i32;
+                d * d
+            })
+            .sum()
+    };
     let mid_x = (gt.device_rect[0] + gt.device_rect[2]) as u32 / 2;
     let mut sum_x = 0u64;
     let mut cnt = 0u64;
     for y in gt.device_rect[1] as u32..gt.device_rect[3] as u32 {
         for x in gt.device_rect[0] as u32..gt.device_rect[2] as u32 {
-            if img.pixel_at(x, y)[0] > 140 {
+            let px = img.pixel_at(x, y);
+            if dist_sq(px, on_acc) < dist_sq(px, acc) {
                 sum_x += x as u64;
                 cnt += 1;
             }

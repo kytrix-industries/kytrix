@@ -363,7 +363,7 @@ impl FinancialCalendarWidget {
 
         if scroll_delta.abs() > 1e-3 && !self.table.is_empty() {
             let prev_scroll = self.scroll_y;
-            let row_h = ctx.ui.theme.density.row_height;
+            let row_h = ctx.ui.theme.chrome.row_height;
             let vp_h = self.measured_grid_viewport_height(ctx);
             self.viewport_height = vp_h;
             let mut model = DataGridModel::uniform(self.table.len(), row_h, px(vp_h));
@@ -392,7 +392,7 @@ impl FinancialCalendarWidget {
             if geom.world_rect.size.height.value() > GRID_HEADER_HEIGHT_PX + 10.0
                 && (measured_h - self.viewport_height).abs() > 1.0
             {
-                let row_h = ctx.ui.theme.density.row_height;
+                let row_h = ctx.ui.theme.chrome.row_height;
                 let row_count = self.table.len().max(1);
                 let mut prev_model =
                     DataGridModel::uniform(row_count, row_h, px(self.viewport_height));

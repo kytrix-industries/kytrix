@@ -18,8 +18,9 @@ use market_model::{
 use rust_decimal::prelude::ToPrimitive as _;
 use smol_str::{SmolStr, format_smolstr};
 use ui::{
+    app::LocalLayer,
     controls::{
-        button::{Button, ButtonTone, IconButton, IconButtonNodes},
+        button::{Button, ButtonTone, IconButton, IconButtonHandle, IconButtonNodes},
         select::{Select, SelectOption, SelectTone},
     },
     event::PointerButton,
@@ -29,7 +30,7 @@ use ui::{
     math::{LogicalEdges, LogicalPoint, px},
     style::{Cursor, LayoutStyle, VisualStyle},
     text::shaper::TextWrap,
-    theme::{ControlSize, SurfaceRole, TextRole},
+    theme::{ControlSize, SurfaceRole, TextRole, blend_over},
     tree::NodeId,
 };
 use widget::prelude::*;
@@ -63,8 +64,8 @@ use crate::{
     },
 };
 
-const TOP_TOOLBAR_HEIGHT: f32 = 30.0;
-const BOTTOM_TOOLBAR_HEIGHT: f32 = 28.0;
+const TOP_TOOLBAR_HEIGHT: f32 = 32.0;
+const BOTTOM_TOOLBAR_HEIGHT: f32 = 32.0;
 const PREFETCH_EDGE_BARS: usize = 15;
 const TICKER_FRESHNESS_WINDOW: Duration = Duration::from_millis(2_000);
 
@@ -240,7 +241,7 @@ struct CandlestickBody {
     bottom_left: NodeId,
     bottom_right: NodeId,
 
-    goto_btn: Option<IconButtonNodes>,
+    goto_btn: Option<IconButtonHandle>,
     latest_btn: Option<IconButtonNodes>,
     style_select_node: Option<NodeId>,
     top_toolbar_dom: TopToolbarDom,
@@ -692,7 +693,8 @@ impl CandlestickBody {
                 .display_none(),
             VisualStyle::default(),
         );
-        ctx.ui.set_z_index(chart_status_overlay, 25);
+        ctx.ui
+            .set_local_layer(chart_status_overlay, LocalLayer::Hud);
 
         let bottom_divider = ctx.ui.mount_box(
             body_root,
@@ -1224,9 +1226,9 @@ impl InstrumentTabBehavior for CandlestickBody {
                         active_tab.config.chart_style = style;
                         self.persist_config(active_tab, ctx);
                         self.main_base_cache = None;
-                        self.sync_style_select_meta(active_tab, ctx);
                         dirty_panes.insert(PaneId::Main);
                     }
+                    self.sync_style_select_meta(active_tab, ctx);
                 }
                 UiAction::SelectAdjustment(adj) => {
                     self.close_all_popups(ctx);
@@ -1272,7 +1274,9 @@ impl InstrumentTabBehavior for CandlestickBody {
                 UiAction::ToggleGoToPopover => {
                     if self.goto_popover.is_some() {
                         self.close_goto_popover(ctx, true);
-                    } else if let Some(trigger) = self.goto_btn.map(|nodes| nodes.button) {
+                    } else if let Some(trigger) =
+                        self.goto_btn.as_ref().map(IconButtonHandle::button)
+                    {
                         let init_ts = self.store.latest_timestamp().unwrap_or_else(now_unix_ms);
                         let offset = resolve_utc_offset(active_tab.config.time_zone);
                         self.goto_popover = open_goto_popover(
@@ -1541,7 +1545,7 @@ impl InstrumentTabBehavior for CandlestickBody {
                 }
                 GoToAction::JumpTo(ts) => {
                     if ts == i64::MIN {
-                        if let Some(pop) = self.goto_popover {
+                        if let Some(pop) = &self.goto_popover {
                             pop.show_invalid(ctx.ui.window);
                         }
                     } else {
@@ -2176,15 +2180,11 @@ impl CandlestickBody {
         if visible { btn.tooltip(label) } else { btn }
     }
 
-    fn sync_goto_button_state(&self, ctx: &mut WidgetContext<'_>) {
-        let Some(nodes) = self.goto_btn else {
+    fn sync_goto_button_state(&mut self, ctx: &mut WidgetContext<'_>) {
+        let Some(handle) = &mut self.goto_btn else {
             return;
         };
-        Self::goto_icon_button(&ctx.host.language, self.goto_popover.is_some()).apply_in_place(
-            ctx.ui.window,
-            &ctx.ui.theme,
-            nodes,
-        );
+        handle.set_active(ctx.ui.window, self.goto_popover.is_some(), &ctx.ui.theme);
     }
 
     fn sync_latest_button_visibility(&mut self, ctx: &mut WidgetContext<'_>) {
@@ -2200,7 +2200,7 @@ impl CandlestickBody {
             return;
         }
         let layout = if show {
-            let dim = ctx.ui.theme.density.control_height(ControlSize::Xs);
+            let dim = ControlSize::Xs.height();
             IconButton::button_layout(dim)
         } else {
             LayoutStyle::default().display_none()
@@ -2307,6 +2307,7 @@ impl CandlestickBody {
         ctx.ui
             .window
             .set_tooltip(node, Some(format_smolstr!("{title}: {label}")));
+        ctx.ui.window.set_a11y_label(node, title);
         ctx.ui.window.set_a11y_value(node, Some(label));
     }
 
@@ -2940,7 +2941,7 @@ impl CandlestickBody {
                 }
             });
         ctx.ui.set_a11y(
-            tf_btn,
+            tf_btn.root(),
             accesskit::Role::ComboBox,
             lang.text("widget.candlestick.timeframe"),
             Some(tf_label),
@@ -2975,13 +2976,14 @@ impl CandlestickBody {
                     style_act.borrow_mut().push(UiAction::SelectChartStyle(st));
                 }
             });
+        let style_node = style_btn.root();
         ctx.ui.set_a11y(
-            style_btn,
+            style_node,
             accesskit::Role::ComboBox,
             style_title,
             Some(style_label),
         );
-        self.style_select_node = Some(style_btn);
+        self.style_select_node = Some(style_node);
 
         let active_count = tab.config.indicator.enabled_count();
         let ind_label = if active_count > 0 {
@@ -3001,7 +3003,7 @@ impl CandlestickBody {
                 ind_act.borrow_mut().push(UiAction::OpenIndicatorModal);
             });
         ctx.ui.set_a11y(
-            ind_btn,
+            ind_btn.root(),
             accesskit::Role::Button,
             lang.text("widget.candlestick.indicators"),
             Some(format_smolstr!("{active_count}")),
@@ -3049,7 +3051,7 @@ impl CandlestickBody {
         );
 
         let goto_act = Rc::clone(&self.actions);
-        let goto_btn = Self::goto_icon_button(lang, self.goto_popover.is_some()).mount_with_nodes(
+        let goto_btn = Self::goto_icon_button(lang, self.goto_popover.is_some()).mount_with(
             &mut ctx.ui,
             self.bottom_left,
             move || {
@@ -3115,7 +3117,7 @@ impl CandlestickBody {
                 }
             });
         ctx.ui.set_a11y(
-            scale_btn,
+            scale_btn.root(),
             accesskit::Role::ComboBox,
             lang.text("widget.candlestick.scale_menu"),
             Some(scale_label),
@@ -3152,7 +3154,7 @@ impl CandlestickBody {
                 }
             });
         ctx.ui.set_a11y(
-            tz_btn,
+            tz_btn.root(),
             accesskit::Role::ComboBox,
             lang.text("widget.candlestick.tz_menu"),
             Some(tz_label),
@@ -3194,14 +3196,14 @@ impl CandlestickBody {
             ctx.ui.set_visual_style(
                 self.chart_status_overlay,
                 VisualStyle::default()
-                    .with_background(p.glass_overlay)
+                    .with_background(blend_over(p.glass_floating, p.canvas))
                     .with_border(px(1.0), p.danger.with_opacity(0.45))
-                    .with_radius(ctx.ui.theme.radius.control),
+                    .with_radius(ctx.ui.theme.radius.sm),
             );
             ctx.ui.mount_text(
                 self.chart_status_overlay,
                 msg,
-                TextRole::Micro,
+                TextRole::Meta,
                 p.danger,
                 LayoutStyle::default(),
             );

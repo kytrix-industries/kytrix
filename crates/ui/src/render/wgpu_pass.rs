@@ -277,7 +277,6 @@ pub(crate) struct RenderPipelines {
     layer_ubo: DynBuf,
     layer_ubo_stride: u32,
     layer_ubo_staging: Vec<u8>,
-    layer_ubo_alloc_gen: u64,
     bufs: [DynBuf; 8],
     bgs: [BindGroup; 5],
     chart_ranges: Vec<(u32, u32, i32)>,
@@ -286,11 +285,6 @@ pub(crate) struct RenderPipelines {
     uploaded_gen: u64,
     backdrop: Option<BackdropTargets>,
     layers: (u32, u32, Vec<(Texture, TextureView, BindGroup)>),
-    aux_alloc_gen: u64,
-    #[cfg(test)]
-    backdrop_copy_count: u64,
-    #[cfg(test)]
-    kawase_pass_count: u64,
     image_cache: AHashMap<(ResourceId, u32, u32), (Texture, BindGroup)>,
     chart_scratch: (Vec<GpuChartVertex>, Vec<u32>),
 }
@@ -486,7 +480,6 @@ impl RenderPipelines {
             layer_ubo,
             layer_ubo_stride,
             layer_ubo_staging: Vec::with_capacity(layer_ubo_stride as usize * 16),
-            layer_ubo_alloc_gen: 0,
             bufs,
             bgs,
             chart_ranges: Vec::new(),
@@ -495,39 +488,9 @@ impl RenderPipelines {
             uploaded_gen: 0,
             backdrop: None,
             layers: (0, 0, Vec::new()),
-            aux_alloc_gen: 0,
-            #[cfg(test)]
-            backdrop_copy_count: 0,
-            #[cfg(test)]
-            kawase_pass_count: 0,
             image_cache: AHashMap::new(),
             chart_scratch: (Vec::new(), Vec::new()),
         }
-    }
-
-    #[cfg(test)]
-    pub(crate) fn aux_alloc_generation(&self) -> u64 {
-        self.aux_alloc_gen
-    }
-
-    #[cfg(test)]
-    pub(crate) fn layer_ubo_alloc_generation(&self) -> u64 {
-        self.layer_ubo_alloc_gen
-    }
-
-    #[cfg(test)]
-    pub(crate) fn backdrop_copy_count(&self) -> u64 {
-        self.backdrop_copy_count
-    }
-
-    #[cfg(test)]
-    pub(crate) fn kawase_pass_count(&self) -> u64 {
-        self.kawase_pass_count
-    }
-
-    #[cfg(test)]
-    pub(crate) fn backdrop_capacity(&self) -> Option<(u32, u32)> {
-        self.backdrop.as_ref().map(|b| b.cap)
     }
 
     pub(crate) fn trim_idle_targets(&mut self, active: (u32, u32)) -> bool {
@@ -586,7 +549,6 @@ impl RenderPipelines {
                 next_cap,
                 BufferUsages::UNIFORM | BufferUsages::COPY_DST,
             );
-            self.layer_ubo_alloc_gen += 1;
             self.rebuild_layer_bind_groups(dev);
         }
     }
@@ -955,7 +917,6 @@ impl RenderPipelines {
                     views,
                     bgs,
                 });
-                self.aux_alloc_gen += 1;
             }
         }
         let mut md = 0usize;
@@ -987,7 +948,6 @@ impl RenderPipelines {
                     &self.linear_sampler,
                 );
                 self.layers.2.push((tex, view, bg));
-                self.aux_alloc_gen += 1;
             }
         }
     }
@@ -1042,10 +1002,6 @@ impl RenderPipelines {
                 tex_copy_info(snap_tex, 0, 0),
                 extent2d(a0.0, a0.1),
             );
-            #[cfg(test)]
-            {
-                self.backdrop_copy_count += 1;
-            }
         }
         let off = (bd.blur_px * 0.28).clamp(0.6, 3.5);
         let use_quarter = bd.blur_px > 5.0;
@@ -1076,10 +1032,6 @@ impl RenderPipelines {
                     dyn_off,
                     3,
                 );
-                #[cfg(test)]
-                {
-                    s.kawase_pass_count += 1;
-                }
             };
             run_k(self, enc, 0, 1, a0, c0, a1);
             if use_quarter {

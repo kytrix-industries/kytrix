@@ -1,5 +1,6 @@
 use std::{
     net::Ipv6Addr,
+    rc::Rc,
     sync::{Arc, mpsc::Sender},
 };
 
@@ -9,9 +10,15 @@ use kytrix_client::ROUTE_X_MEDIA;
 use smol_str::{SmolStr, format_smolstr};
 use ui::{
     controls::{
-        button::{Button, ButtonTone, SegmentedControl, SegmentedOption},
+        button::{Button, ButtonTone},
         feedback::{AlertBanner, AlertTone, Badge, BadgeTone},
+        forms::{FormField, SectionCard, SettingRow},
+        input::SecretInput,
+        overlay::{ConfirmDialog, ModalHandle, ModalPreset, ModalShell},
+        select::{Combobox, Select, SelectOption},
+        toggle::{RadioGroup, RadioOption, Switch},
     },
+    interaction::{EventPhase, Propagation, RoutedEvent},
     kit::{
         context::UiContext,
         icon::IconName,
@@ -25,10 +32,8 @@ use ui::{
 use zeroize::Zeroizing;
 
 use super::{
-    ActionQueue, AsyncResult, DropdownTriggerSpec, FocusRegistry, FocusedField, SecretFieldSpec,
-    SettingsAction, SettingsContext, SettingsEvent, SubModal, TextFieldSpec, mount_dropdown_list,
-    mount_dropdown_trigger, mount_secret_field, mount_section_card, mount_setting_row,
-    mount_submodal_frame, mount_text_field, push_action, strip_html_paragraph,
+    ActionQueue, AsyncResult, FocusRegistry, FocusedField, SettingsAction, SettingsContext,
+    SettingsEvent, SubModal, TextFieldSpec, mount_text_field, push_action, strip_html_paragraph,
 };
 use crate::{
     app::services::{
@@ -39,6 +44,7 @@ use crate::{
 };
 
 const RESERVED_PROXY_NAMES: [&str; 4] = ["@direct", "@system", "@inherit", "@mixed"];
+const COMBOBOX_THRESHOLD: usize = 12;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum RouteGroupId {
@@ -112,12 +118,6 @@ const KYTRIX_ROUTE_GROUPS: [RouteGroupId; 4] = [
     RouteGroupId::XMedia,
 ];
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum RouteDropdownTarget {
-    Default,
-    Group(RouteGroupId),
-}
-
 #[derive(Clone, Debug)]
 pub enum NetworkAction {
     OpenAddProxy,
@@ -129,12 +129,10 @@ pub enum NetworkAction {
     DraftUseAuth(bool),
     DraftUsername(SmolStr),
     DraftPassword(SmolStr),
-    DraftTogglePasswordReveal,
     DraftRemoteDns(bool),
     SaveProxyDraft,
     RequestDeleteProxy(SmolStr),
     ConfirmDeleteProxy(SmolStr),
-    ToggleRouteDropdown(RouteDropdownTarget),
     SetDefaultRoute(ProxyRoute),
     SetGroupRoute(RouteGroupId, Option<ProxyRoute>),
 }
@@ -148,7 +146,6 @@ pub struct ProxyEditorDraft {
     pub use_auth: bool,
     pub username: SmolStr,
     pub password: Zeroizing<String>,
-    pub reveal_password: bool,
     pub resolve_dns_at_remote: bool,
     pub loading_password: bool,
     pub saving: bool,
@@ -166,7 +163,6 @@ impl ProxyEditorDraft {
             use_auth: false,
             username: SmolStr::new_static(""),
             password: Zeroizing::new(String::new()),
-            reveal_password: false,
             resolve_dns_at_remote: true,
             loading_password: false,
             saving: false,
@@ -185,18 +181,12 @@ impl ProxyEditorDraft {
             use_auth,
             username: cfg.username.clone().unwrap_or_default(),
             password: Zeroizing::new(String::new()),
-            reveal_password: false,
             resolve_dns_at_remote: cfg.resolve_dns_at_remote,
             loading_password: cfg.has_password,
             saving: false,
             error: None,
         }
     }
-}
-
-#[derive(Default)]
-pub(super) struct NetworkState {
-    pub open_dropdown: Option<RouteDropdownTarget>,
 }
 
 pub fn normalize_proxy_host(raw: &str) -> Option<SmolStr> {
@@ -256,17 +246,8 @@ fn resolve_group_route(cfg: &AppConfig, group: RouteGroupId) -> GroupRouteDispla
     }
 }
 
-fn route_label(route: &ProxyRoute, tr: &i18n::Translate) -> SmolStr {
-    match route {
-        ProxyRoute::Direct => tr.text("settings_ui.proxies.no_proxy"),
-        ProxyRoute::System => tr.text("settings_ui.proxies.system_proxy"),
-        ProxyRoute::Named { name } => name.clone(),
-    }
-}
-
 pub(super) fn apply_action(
     action: NetworkAction,
-    state: &mut NetworkState,
     sub_modal: &mut Option<SubModal>,
     ctx: &SettingsContext<'_>,
     async_tx: &Sender<AsyncResult>,
@@ -274,12 +255,10 @@ pub(super) fn apply_action(
 ) -> Result<(), SmolStr> {
     match action {
         NetworkAction::OpenAddProxy => {
-            state.open_dropdown = None;
             *sub_modal = Some(SubModal::ProxyEditor(ProxyEditorDraft::new_empty()));
             Ok(())
         }
         NetworkAction::OpenEditProxy(name) => {
-            state.open_dropdown = None;
             let cfg = ctx.services.config.current();
             let Some(existing) = cfg.network.proxies.get(&name) else {
                 return Ok(());
@@ -349,12 +328,6 @@ pub(super) fn apply_action(
             if let Some(SubModal::ProxyEditor(draft)) = sub_modal {
                 draft.password = Zeroizing::new(val.to_string());
                 draft.error = None;
-            }
-            Ok(())
-        }
-        NetworkAction::DraftTogglePasswordReveal => {
-            if let Some(SubModal::ProxyEditor(draft)) = sub_modal {
-                draft.reveal_password = !draft.reveal_password;
             }
             Ok(())
         }
@@ -495,7 +468,6 @@ pub(super) fn apply_action(
             Ok(())
         }
         NetworkAction::RequestDeleteProxy(name) => {
-            state.open_dropdown = None;
             *sub_modal = Some(SubModal::DeleteProxyConfirm { name });
             Ok(())
         }
@@ -531,16 +503,7 @@ pub(super) fn apply_action(
             });
             Ok(())
         }
-        NetworkAction::ToggleRouteDropdown(target) => {
-            state.open_dropdown = if state.open_dropdown == Some(target) {
-                None
-            } else {
-                Some(target)
-            };
-            Ok(())
-        }
         NetworkAction::SetDefaultRoute(route) => {
-            state.open_dropdown = None;
             ctx.services
                 .config
                 .update(|c| {
@@ -552,7 +515,6 @@ pub(super) fn apply_action(
             Ok(())
         }
         NetworkAction::SetGroupRoute(group, maybe_route) => {
-            state.open_dropdown = None;
             ctx.services
                 .config
                 .update(|c| {
@@ -585,7 +547,8 @@ pub(super) fn mount_proxy_servers(
     actions: &ActionQueue,
 ) {
     let tr = ctx.tr;
-    let card = mount_section_card(ui, parent, None, None);
+    let sp = ui.theme.spacing;
+    let card = SectionCard::new().mount(ui, parent);
 
     let toolbar = ui.mount_box(
         card,
@@ -594,7 +557,7 @@ pub(super) fn mount_proxy_servers(
             .width_percent(1.0)
             .align_center()
             .justify_between()
-            .gap(px(12.0), px(0.0)),
+            .gap(sp.md, px(0.0)),
         VisualStyle::default(),
     );
     ui.mount_text(
@@ -631,43 +594,43 @@ pub(super) fn mount_proxy_servers(
         LayoutStyle::default()
             .row()
             .width_percent(1.0)
-            .padding(LogicalEdges::xy(px(6.0), px(2.0)))
+            .padding(LogicalEdges::xy(sp.sm, sp.xxs))
             .align_center()
-            .gap(px(8.0), px(0.0)),
+            .gap(sp.sm, px(0.0)),
         VisualStyle::default(),
     );
     ui.mount_text(
         header,
         tr.text("settings_ui.proxies.name"),
-        TextRole::Micro,
+        TextRole::Meta,
         ui.theme.palette.text_muted,
         LayoutStyle::default().width(px(108.0)).flex_shrink(0.0),
     );
     ui.mount_text(
         header,
         tr.text("shell.settings.protocol"),
-        TextRole::Micro,
+        TextRole::Meta,
         ui.theme.palette.text_muted,
         LayoutStyle::default().width(px(64.0)).flex_shrink(0.0),
     );
     ui.mount_text(
         header,
         tr.text("settings_ui.proxies.address"),
-        TextRole::Micro,
+        TextRole::Meta,
         ui.theme.palette.text_muted,
         LayoutStyle::default().flex_grow(1.0),
     );
     ui.mount_text(
         header,
         tr.text("settings_ui.proxies.authorization"),
-        TextRole::Micro,
+        TextRole::Meta,
         ui.theme.palette.text_muted,
         LayoutStyle::default().width(px(90.0)).flex_shrink(0.0),
     );
     ui.mount_text(
         header,
         tr.text("settings_ui.proxies.dns_mode"),
-        TextRole::Micro,
+        TextRole::Meta,
         ui.theme.palette.text_muted,
         LayoutStyle::default().width(px(58.0)).flex_shrink(0.0),
     );
@@ -684,15 +647,15 @@ pub(super) fn mount_proxy_servers(
             LayoutStyle::default()
                 .row()
                 .width_percent(1.0)
-                .padding(LogicalEdges::xy(px(6.0), px(4.0)))
+                .padding(LogicalEdges::xy(sp.sm, sp.xs))
                 .align_center()
-                .gap(px(8.0), px(0.0)),
+                .gap(sp.sm, px(0.0)),
             VisualStyle::default(),
         );
         ui.mount_text(
             row,
             name.clone(),
-            TextRole::Label,
+            TextRole::ControlLabel,
             ui.theme.palette.text_primary,
             LayoutStyle::default().width(px(108.0)).flex_shrink(0.0),
         );
@@ -758,7 +721,7 @@ pub(super) fn mount_proxy_servers(
                 .width(px(110.0))
                 .flex_shrink(0.0)
                 .justify_end()
-                .gap(px(4.0), px(0.0)),
+                .gap(sp.xs, px(0.0)),
             VisualStyle::default(),
         );
         let edit_name = name.clone();
@@ -790,266 +753,256 @@ pub(super) fn mount_proxy_routes(
     ui: &mut UiContext<'_>,
     parent: NodeId,
     cfg: &AppConfig,
-    state: &NetworkState,
     ctx: &SettingsContext<'_>,
     actions: &ActionQueue,
 ) {
     let tr = ctx.tr;
     let proxy_names: Vec<SmolStr> = cfg.network.proxies.keys().cloned().collect();
 
-    let default_card = mount_section_card(
-        ui,
-        parent,
-        Some(tr.text("settings_ui.proxies.default_proxy")),
-        None,
-    );
-    let default_slot = mount_setting_row(
-        ui,
-        default_card,
-        tr.text("settings_ui.proxies.default_proxy"),
-        None,
-    );
-    let default_open = state.open_dropdown == Some(RouteDropdownTarget::Default);
-    mount_dropdown_trigger(
-        ui,
-        default_slot,
-        DropdownTriggerSpec {
-            label: route_label(&cfg.network.default_route, tr),
-            width: px(196.0),
-            open: default_open,
-            disabled: false,
-            on_toggle: SettingsAction::Network(NetworkAction::ToggleRouteDropdown(
-                RouteDropdownTarget::Default,
-            )),
-        },
-        actions,
-    );
-    if default_open {
-        let mut opts: Vec<(SmolStr, Option<SmolStr>, bool, SettingsAction)> =
-            Vec::with_capacity(proxy_names.len() + 2);
-        opts.push((
-            tr.text("settings_ui.proxies.no_proxy"),
-            None,
-            cfg.network.default_route == ProxyRoute::Direct,
-            SettingsAction::Network(NetworkAction::SetDefaultRoute(ProxyRoute::Direct)),
-        ));
-        opts.push((
-            tr.text("settings_ui.proxies.system_proxy"),
-            None,
-            cfg.network.default_route == ProxyRoute::System,
-            SettingsAction::Network(NetworkAction::SetDefaultRoute(ProxyRoute::System)),
-        ));
-        for name in &proxy_names {
-            let route = ProxyRoute::Named { name: name.clone() };
-            let meta = cfg
-                .network
-                .proxies
-                .get(name)
-                .map(|p| format_host_port(p.host.as_str(), p.port));
-            opts.push((
-                name.clone(),
-                meta,
-                cfg.network.default_route == route,
-                SettingsAction::Network(NetworkAction::SetDefaultRoute(route)),
-            ));
+    let default_card = SectionCard::new()
+        .title(tr.text("settings_ui.proxies.default_proxy"))
+        .mount(ui, parent);
+    let (_, default_slot) =
+        SettingRow::new(tr.text("settings_ui.proxies.default_proxy")).mount(ui, default_card);
+
+    let mut default_options = Vec::with_capacity(proxy_names.len() + 2);
+    let mut default_routes = Vec::with_capacity(proxy_names.len() + 2);
+    default_options.push(SelectOption::new(
+        "direct",
+        tr.text("settings_ui.proxies.no_proxy"),
+    ));
+    default_routes.push(ProxyRoute::Direct);
+    default_options.push(SelectOption::new(
+        "system",
+        tr.text("settings_ui.proxies.system_proxy"),
+    ));
+    default_routes.push(ProxyRoute::System);
+    for name in &proxy_names {
+        let mut opt = SelectOption::new(name.clone(), name.clone());
+        if let Some(p) = cfg.network.proxies.get(name) {
+            opt = opt.meta(format_host_port(p.host.as_str(), p.port));
         }
-        mount_dropdown_list(ui, default_card, &opts, actions);
+        default_options.push(opt);
+        default_routes.push(ProxyRoute::Named { name: name.clone() });
+    }
+    let default_selected = default_routes
+        .iter()
+        .position(|r| *r == cfg.network.default_route);
+    let default_actions = actions.clone();
+    if default_options.len() >= COMBOBOX_THRESHOLD {
+        Combobox::new(default_options, default_selected)
+            .size(ControlSize::Sm)
+            .width(px(210.0))
+            .popup_min_width(px(250.0))
+            .mount_with(ui, default_slot, move |idx| {
+                if let Some(route) = default_routes.get(idx).cloned() {
+                    push_action(
+                        &default_actions,
+                        SettingsAction::Network(NetworkAction::SetDefaultRoute(route)),
+                    );
+                }
+            });
+    } else {
+        Select::new(default_options, default_selected)
+            .size(ControlSize::Sm)
+            .width(px(210.0))
+            .popup_min_width(px(250.0))
+            .mount_with(ui, default_slot, move |idx| {
+                if let Some(route) = default_routes.get(idx).cloned() {
+                    push_action(
+                        &default_actions,
+                        SettingsAction::Network(NetworkAction::SetDefaultRoute(route)),
+                    );
+                }
+            });
     }
 
-    let market_card = mount_section_card(
-        ui,
-        parent,
-        Some(tr.text("settings_ui.proxies.market_participants_section")),
-        None,
-    );
+    let market_card = SectionCard::new()
+        .title(tr.text("settings_ui.proxies.market_participants_section"))
+        .mount(ui, parent);
     for (idx, group) in MARKET_ROUTE_GROUPS.iter().copied().enumerate() {
         if idx > 0 {
             Separator::horizontal().mount(ui, market_card);
         }
-        mount_route_group_row(
-            ui,
-            market_card,
-            RouteGroupRowSpec {
-                cfg,
-                proxy_names: &proxy_names,
-                state,
-                group,
-            },
-            tr,
-            actions,
-        );
+        mount_route_group_row(ui, market_card, cfg, &proxy_names, group, tr, actions);
     }
 
-    let kytrix_card = mount_section_card(
-        ui,
-        parent,
-        Some(tr.text("settings_ui.proxies.kytrix_section")),
-        None,
-    );
+    let kytrix_card = SectionCard::new()
+        .title(tr.text("settings_ui.proxies.kytrix_section"))
+        .mount(ui, parent);
     for (idx, group) in KYTRIX_ROUTE_GROUPS.iter().copied().enumerate() {
         if idx > 0 {
             Separator::horizontal().mount(ui, kytrix_card);
         }
-        mount_route_group_row(
-            ui,
-            kytrix_card,
-            RouteGroupRowSpec {
-                cfg,
-                proxy_names: &proxy_names,
-                state,
-                group,
-            },
-            tr,
-            actions,
-        );
+        mount_route_group_row(ui, kytrix_card, cfg, &proxy_names, group, tr, actions);
     }
-}
-
-struct RouteGroupRowSpec<'a> {
-    cfg: &'a AppConfig,
-    proxy_names: &'a [SmolStr],
-    state: &'a NetworkState,
-    group: RouteGroupId,
 }
 
 fn mount_route_group_row(
     ui: &mut UiContext<'_>,
     parent: NodeId,
-    spec: RouteGroupRowSpec<'_>,
+    cfg: &AppConfig,
+    proxy_names: &[SmolStr],
+    group: RouteGroupId,
     tr: &i18n::Translate,
     actions: &ActionQueue,
 ) {
-    let RouteGroupRowSpec {
-        cfg,
-        proxy_names,
-        state,
-        group,
-    } = spec;
-    let slot = mount_setting_row(
-        ui,
-        parent,
-        tr.text(group.title_key()),
-        Some(tr.text(group.desc_key())),
-    );
+    let (_, slot) = SettingRow::new(tr.text(group.title_key()))
+        .description(tr.text(group.desc_key()))
+        .mount(ui, parent);
     let current = resolve_group_route(cfg, group);
-    let current_label = match &current {
-        GroupRouteDisplay::Inherit => tr.text("settings_ui.proxies.inherit"),
-        GroupRouteDisplay::Uniform(route) => route_label(route, tr),
-        GroupRouteDisplay::Mixed => tr.text("settings_ui.proxies.mixed"),
-    };
-    let target = RouteDropdownTarget::Group(group);
-    let is_open = state.open_dropdown == Some(target);
-    mount_dropdown_trigger(
-        ui,
-        slot,
-        DropdownTriggerSpec {
-            label: current_label,
-            width: px(196.0),
-            open: is_open,
-            disabled: false,
-            on_toggle: SettingsAction::Network(NetworkAction::ToggleRouteDropdown(target)),
-        },
-        actions,
-    );
 
-    if is_open {
-        let mut opts: Vec<(SmolStr, Option<SmolStr>, bool, SettingsAction)> =
-            Vec::with_capacity(proxy_names.len() + 3);
-        opts.push((
-            tr.text("settings_ui.proxies.inherit"),
-            None,
-            matches!(current, GroupRouteDisplay::Inherit),
-            SettingsAction::Network(NetworkAction::SetGroupRoute(group, None)),
-        ));
-        opts.push((
-            tr.text("settings_ui.proxies.no_proxy"),
-            None,
-            matches!(current, GroupRouteDisplay::Uniform(ProxyRoute::Direct)),
-            SettingsAction::Network(NetworkAction::SetGroupRoute(
-                group,
-                Some(ProxyRoute::Direct),
-            )),
-        ));
-        opts.push((
-            tr.text("settings_ui.proxies.system_proxy"),
-            None,
-            matches!(current, GroupRouteDisplay::Uniform(ProxyRoute::System)),
-            SettingsAction::Network(NetworkAction::SetGroupRoute(
-                group,
-                Some(ProxyRoute::System),
-            )),
-        ));
-        for name in proxy_names {
-            let route = ProxyRoute::Named { name: name.clone() };
-            let is_sel = matches!(
-                &current,
-                GroupRouteDisplay::Uniform(ProxyRoute::Named { name: cur }) if cur == name
-            );
-            let meta = cfg
-                .network
-                .proxies
-                .get(name)
-                .map(|p| format_host_port(p.host.as_str(), p.port));
-            opts.push((
-                name.clone(),
-                meta,
-                is_sel,
-                SettingsAction::Network(NetworkAction::SetGroupRoute(group, Some(route))),
-            ));
+    let mut options = Vec::with_capacity(proxy_names.len() + 3);
+    let mut routes: Vec<Option<ProxyRoute>> = Vec::with_capacity(proxy_names.len() + 3);
+    options.push(SelectOption::new(
+        "inherit",
+        tr.text("settings_ui.proxies.inherit"),
+    ));
+    routes.push(None);
+    options.push(SelectOption::new(
+        "direct",
+        tr.text("settings_ui.proxies.no_proxy"),
+    ));
+    routes.push(Some(ProxyRoute::Direct));
+    options.push(SelectOption::new(
+        "system",
+        tr.text("settings_ui.proxies.system_proxy"),
+    ));
+    routes.push(Some(ProxyRoute::System));
+    for name in proxy_names {
+        let mut opt = SelectOption::new(name.clone(), name.clone());
+        if let Some(p) = cfg.network.proxies.get(name) {
+            opt = opt.meta(format_host_port(p.host.as_str(), p.port));
         }
-        mount_dropdown_list(ui, parent, &opts, actions);
+        options.push(opt);
+        routes.push(Some(ProxyRoute::Named { name: name.clone() }));
+    }
+
+    let selected = match &current {
+        GroupRouteDisplay::Inherit => Some(0),
+        GroupRouteDisplay::Uniform(ProxyRoute::Direct) => Some(1),
+        GroupRouteDisplay::Uniform(ProxyRoute::System) => Some(2),
+        GroupRouteDisplay::Uniform(ProxyRoute::Named { name }) => proxy_names
+            .iter()
+            .position(|n| n == name)
+            .map(|pos| pos + 3),
+        GroupRouteDisplay::Mixed => None,
+    };
+    let placeholder = tr.text("settings_ui.proxies.mixed");
+    let group_actions = actions.clone();
+    if options.len() >= COMBOBOX_THRESHOLD {
+        Combobox::new(options, selected)
+            .placeholder(placeholder)
+            .size(ControlSize::Sm)
+            .width(px(210.0))
+            .popup_min_width(px(250.0))
+            .mount_with(ui, slot, move |idx| {
+                if let Some(route_opt) = routes.get(idx).cloned() {
+                    push_action(
+                        &group_actions,
+                        SettingsAction::Network(NetworkAction::SetGroupRoute(group, route_opt)),
+                    );
+                }
+            });
+    } else {
+        Select::new(options, selected)
+            .placeholder(placeholder)
+            .size(ControlSize::Sm)
+            .width(px(210.0))
+            .popup_min_width(px(250.0))
+            .mount_with(ui, slot, move |idx| {
+                if let Some(route_opt) = routes.get(idx).cloned() {
+                    push_action(
+                        &group_actions,
+                        SettingsAction::Network(NetworkAction::SetGroupRoute(group, route_opt)),
+                    );
+                }
+            });
     }
 }
 
 pub(super) fn mount_proxy_editor_dialog(
     ui: &mut UiContext<'_>,
-    overlay_root: NodeId,
     draft: &ProxyEditorDraft,
     ctx: &SettingsContext<'_>,
     focus: &mut FocusRegistry,
     actions: &ActionQueue,
-) {
+) -> ModalHandle {
     let tr = ctx.tr;
     let title = if draft.original_name.is_some() {
         tr.text("settings_ui.proxies.edit")
     } else {
         tr.text("settings_ui.proxies.add")
     };
-    let (body, footer) =
-        mount_submodal_frame(ui, overlay_root, title, px(460.0), !draft.saving, actions);
+    let dismiss_actions = actions.clone();
+    let handle = ModalShell::new(title)
+        .preset(ModalPreset::Form)
+        .width(px(520.0))
+        .dismissible(!draft.saving)
+        .show_close_button(!draft.saving)
+        .show_footer(true)
+        .mount(
+            ui,
+            Some(Box::new(move |_, _| {
+                push_action(&dismiss_actions, SettingsAction::DismissSubModal);
+            })),
+        );
+    let footer = handle.footer().expect("proxy editor footer");
+    mount_proxy_editor_contents(ui, handle.body(), footer, draft, ctx, focus, actions);
+    handle
+}
+
+pub(super) fn mount_proxy_editor_contents(
+    ui: &mut UiContext<'_>,
+    body: NodeId,
+    footer: NodeId,
+    draft: &ProxyEditorDraft,
+    ctx: &SettingsContext<'_>,
+    focus: &mut FocusRegistry,
+    actions: &ActionQueue,
+) {
+    let tr = ctx.tr;
+    let sp = ui.theme.spacing;
 
     if let Some(err) = &draft.error {
         AlertBanner::new(err.clone(), AlertTone::Danger).mount(ui, body);
     }
 
-    mount_labeled_input(
+    let name_field = FormField::new(tr.text("settings_ui.proxies.name"))
+        .required(true)
+        .mount(ui, body);
+    mount_text_field(
         ui,
-        body,
-        LabeledInputSpec {
-            label: tr.text("settings_ui.proxies.name"),
+        name_field.slot(),
+        TextFieldSpec {
             field: FocusedField::ProxyName,
             value: draft.name.clone(),
             placeholder: SmolStr::new_static("local-proxy"),
+            leading_icon: None,
+            width: None,
+            invalid: false,
         },
         focus,
         actions,
         |v| SettingsAction::Network(NetworkAction::DraftName(v)),
+        None,
     );
 
-    let proto_slot = mount_setting_row(ui, body, tr.text("shell.settings.protocol"), None);
+    let (_, proto_slot) = SettingRow::new(tr.text("shell.settings.protocol")).mount(ui, body);
     let proto_selected = match draft.protocol {
         ProxyProtocol::Http => 0,
         ProxyProtocol::Socks5 => 1,
     };
     let proto_actions = actions.clone();
-    SegmentedControl::new(
+    RadioGroup::new(
         vec![
-            SegmentedOption::new("http", tr.text("shell.settings.protocol_http")),
-            SegmentedOption::new("socks5", tr.text("shell.settings.protocol_socks5")),
+            RadioOption::new("http", tr.text("shell.settings.protocol_http")),
+            RadioOption::new("socks5", tr.text("shell.settings.protocol_socks5")),
         ],
-        proto_selected,
+        Some(proto_selected),
     )
     .size(ControlSize::Sm)
+    .horizontal(true)
     .mount_with(ui, proto_slot, move |idx| {
         let next = if idx == 0 {
             ProxyProtocol::Http
@@ -1067,27 +1020,20 @@ pub(super) fn mount_proxy_editor_dialog(
         LayoutStyle::default()
             .row()
             .width_percent(1.0)
-            .gap(px(8.0), px(0.0)),
+            .gap(sp.sm, px(0.0)),
         VisualStyle::default(),
     );
     let host_col = ui.mount_box(
         addr_row,
-        LayoutStyle::default()
-            .column()
-            .flex_grow(1.0)
-            .gap(px(0.0), px(4.0)),
+        LayoutStyle::default().column().flex_grow(1.0),
         VisualStyle::default(),
     );
-    ui.mount_text(
-        host_col,
-        tr.text("settings_ui.proxies.address"),
-        TextRole::Label,
-        ui.theme.palette.text_primary,
-        LayoutStyle::default(),
-    );
+    let host_field = FormField::new(tr.text("settings_ui.proxies.address"))
+        .required(true)
+        .mount(ui, host_col);
     mount_text_field(
         ui,
-        host_col,
+        host_field.slot(),
         TextFieldSpec {
             field: FocusedField::ProxyHost,
             value: draft.host.clone(),
@@ -1106,21 +1052,16 @@ pub(super) fn mount_proxy_editor_dialog(
         addr_row,
         LayoutStyle::default()
             .column()
-            .width(px(110.0))
-            .flex_shrink(0.0)
-            .gap(px(0.0), px(4.0)),
+            .width(px(120.0))
+            .flex_shrink(0.0),
         VisualStyle::default(),
     );
-    ui.mount_text(
-        port_col,
-        tr.text("settings_ui.proxies.port"),
-        TextRole::Label,
-        ui.theme.palette.text_primary,
-        LayoutStyle::default(),
-    );
+    let port_field = FormField::new(tr.text("settings_ui.proxies.port"))
+        .required(true)
+        .mount(ui, port_col);
     mount_text_field(
         ui,
-        port_col,
+        port_field.slot(),
         TextFieldSpec {
             field: FocusedField::ProxyPort,
             value: draft.port.clone(),
@@ -1135,91 +1076,116 @@ pub(super) fn mount_proxy_editor_dialog(
         None,
     );
 
-    let auth_slot = mount_setting_row(ui, body, tr.text("settings_ui.proxies.authorization"), None);
+    let (_, auth_slot) = SettingRow::new(tr.text("settings_ui.proxies.authorization"))
+        .description(tr.text("settings_ui.proxies.username_password"))
+        .mount(ui, body);
+    let next_use_auth = !draft.use_auth;
     let auth_actions = actions.clone();
-    SegmentedControl::new(
-        vec![
-            SegmentedOption::new("none", tr.text("settings_ui.proxies.no_authorization")),
-            SegmentedOption::new("userpass", tr.text("settings_ui.proxies.username_password")),
-        ],
-        usize::from(draft.use_auth),
-    )
-    .size(ControlSize::Sm)
-    .mount_with(ui, auth_slot, move |idx| {
-        push_action(
-            &auth_actions,
-            SettingsAction::Network(NetworkAction::DraftUseAuth(idx == 1)),
-        );
-    });
+    Switch::new(draft.use_auth)
+        .size(ControlSize::Sm)
+        .mount_with(ui, auth_slot, move || {
+            push_action(
+                &auth_actions,
+                SettingsAction::Network(NetworkAction::DraftUseAuth(next_use_auth)),
+            );
+        });
 
     if draft.use_auth {
-        mount_labeled_input(
+        let user_field = FormField::new(tr.text("settings_ui.proxies.username"))
+            .required(true)
+            .mount(ui, body);
+        mount_text_field(
             ui,
-            body,
-            LabeledInputSpec {
-                label: tr.text("settings_ui.proxies.username"),
+            user_field.slot(),
+            TextFieldSpec {
                 field: FocusedField::ProxyUsername,
                 value: draft.username.clone(),
                 placeholder: tr.text("settings_ui.proxies.username"),
+                leading_icon: None,
+                width: None,
+                invalid: false,
             },
             focus,
             actions,
             |v| SettingsAction::Network(NetworkAction::DraftUsername(v)),
+            None,
         );
 
-        let pw_col = ui.mount_box(
-            body,
-            LayoutStyle::default()
-                .column()
-                .width_percent(1.0)
-                .gap(px(0.0), px(4.0)),
-            VisualStyle::default(),
-        );
-        ui.mount_text(
-            pw_col,
-            tr.text("settings_ui.proxies.password"),
-            TextRole::Label,
-            ui.theme.palette.text_primary,
-            LayoutStyle::default(),
-        );
-        mount_secret_field(
-            ui,
-            pw_col,
-            SecretFieldSpec {
-                field: FocusedField::ProxyPassword,
-                value: draft.password.as_str(),
-                revealed: draft.reveal_password,
-                placeholder: if draft.loading_password {
-                    tr.text("common.loading")
-                } else {
-                    tr.text("settings_ui.proxies.password")
+        let pw_field = FormField::new(tr.text("settings_ui.proxies.password"))
+            .required(true)
+            .mount(ui, body);
+        let pw_placeholder = if draft.loading_password {
+            tr.text("common.loading")
+        } else {
+            tr.text("settings_ui.proxies.password")
+        };
+        let pw_change_actions = Rc::clone(actions);
+        let pw_submit_actions = Rc::clone(actions);
+        let pw_handle = SecretInput::new(draft.password.as_str())
+            .placeholder(pw_placeholder)
+            .size(ControlSize::Sm)
+            .loading(draft.loading_password)
+            .focused(focus.is_focused(FocusedField::ProxyPassword))
+            .mount_with(
+                ui,
+                pw_field.slot(),
+                move |next| {
+                    push_action(
+                        &pw_change_actions,
+                        SettingsAction::FocusField(FocusedField::ProxyPassword),
+                    );
+                    push_action(
+                        &pw_change_actions,
+                        SettingsAction::Network(NetworkAction::DraftPassword(next)),
+                    );
                 },
-                invalid: false,
-                toggle_reveal: SettingsAction::Network(NetworkAction::DraftTogglePasswordReveal),
-            },
-            focus,
-            actions,
-            |v| SettingsAction::Network(NetworkAction::DraftPassword(v)),
-        );
+                move |_| {
+                    push_action(
+                        &pw_submit_actions,
+                        SettingsAction::Network(NetworkAction::SaveProxyDraft),
+                    );
+                },
+            );
+        let pw_text = pw_handle.text_node();
+        let pw_focus_actions = Rc::clone(actions);
+        ui.window
+            .on_event(pw_text, EventPhase::Target, move |ev, _| {
+                if matches!(ev.event, RoutedEvent::FocusIn) {
+                    push_action(
+                        &pw_focus_actions,
+                        SettingsAction::FocusField(FocusedField::ProxyPassword),
+                    );
+                }
+                Propagation::Continue
+            });
+        let pw_click_actions = Rc::clone(actions);
+        ui.window
+            .on_event(pw_handle.root(), EventPhase::Target, move |ev, _| {
+                if matches!(ev.event, RoutedEvent::PointerDown { .. }) {
+                    push_action(
+                        &pw_click_actions,
+                        SettingsAction::FocusField(FocusedField::ProxyPassword),
+                    );
+                }
+                Propagation::Continue
+            });
+        focus.register(FocusedField::ProxyPassword, pw_text);
     }
 
     if draft.protocol == ProxyProtocol::Socks5 {
-        let dns_slot = mount_setting_row(ui, body, tr.text("settings_ui.proxies.dns_mode"), None);
+        let (_, dns_slot) = SettingRow::new(tr.text("settings_ui.proxies.dns_mode"))
+            .description(tr.text("settings_ui.proxies.dns_mode_proxy"))
+            .mount(ui, body);
+        let next_remote = !draft.resolve_dns_at_remote;
         let dns_actions = actions.clone();
-        SegmentedControl::new(
-            vec![
-                SegmentedOption::new("local", tr.text("settings_ui.proxies.dns_mode_local")),
-                SegmentedOption::new("remote", tr.text("settings_ui.proxies.dns_mode_proxy")),
-            ],
-            usize::from(draft.resolve_dns_at_remote),
-        )
-        .size(ControlSize::Sm)
-        .mount_with(ui, dns_slot, move |idx| {
-            push_action(
-                &dns_actions,
-                SettingsAction::Network(NetworkAction::DraftRemoteDns(idx == 1)),
-            );
-        });
+        Switch::new(draft.resolve_dns_at_remote)
+            .size(ControlSize::Sm)
+            .mount_with(ui, dns_slot, move || {
+                push_action(
+                    &dns_actions,
+                    SettingsAction::Network(NetworkAction::DraftRemoteDns(next_remote)),
+                );
+            });
     }
 
     let cancel_actions = actions.clone();
@@ -1246,102 +1212,31 @@ pub(super) fn mount_proxy_editor_dialog(
 
 pub(super) fn mount_delete_proxy_dialog(
     ui: &mut UiContext<'_>,
-    overlay_root: NodeId,
     name: &SmolStr,
     ctx: &SettingsContext<'_>,
     actions: &ActionQueue,
-) {
+) -> ModalHandle {
     let tr = ctx.tr;
-    let (body, footer) = mount_submodal_frame(
-        ui,
-        overlay_root,
-        tr.text("settings_ui.proxies.delete_title"),
-        px(400.0),
-        true,
-        actions,
-    );
-
     let msg =
         strip_html_paragraph(tr.format("settings_ui.proxies.delete_message", &[("name", name)]));
-    ui.mount_text(
-        body,
-        msg,
-        TextRole::Body,
-        ui.theme.palette.text_secondary,
-        LayoutStyle::default(),
-    );
-
-    let cancel_actions = actions.clone();
-    Button::new(tr.text("common.cancel"))
-        .tone(ButtonTone::Default)
-        .size(ControlSize::Sm)
-        .mount_with(ui, footer, move || {
-            push_action(&cancel_actions, SettingsAction::DismissSubModal);
-        });
-
     let target = name.clone();
     let confirm_actions = actions.clone();
-    Button::new(tr.text("settings_ui.ai.delete"))
-        .tone(ButtonTone::Danger)
-        .size(ControlSize::Sm)
-        .mount_with(ui, footer, move || {
-            push_action(
-                &confirm_actions,
-                SettingsAction::Network(NetworkAction::ConfirmDeleteProxy(target.clone())),
-            );
-        });
-}
-
-struct LabeledInputSpec {
-    label: SmolStr,
-    field: FocusedField,
-    value: SmolStr,
-    placeholder: SmolStr,
-}
-
-fn mount_labeled_input(
-    ui: &mut UiContext<'_>,
-    parent: NodeId,
-    spec: LabeledInputSpec,
-    focus: &mut FocusRegistry,
-    actions: &ActionQueue,
-    make_change: impl Fn(SmolStr) -> SettingsAction + 'static,
-) {
-    let LabeledInputSpec {
-        label,
-        field,
-        value,
-        placeholder,
-    } = spec;
-    let col = ui.mount_box(
-        parent,
-        LayoutStyle::default()
-            .column()
-            .width_percent(1.0)
-            .gap(px(0.0), px(4.0)),
-        VisualStyle::default(),
-    );
-    ui.mount_text(
-        col,
-        label,
-        TextRole::Label,
-        ui.theme.palette.text_primary,
-        LayoutStyle::default(),
-    );
-    mount_text_field(
-        ui,
-        col,
-        TextFieldSpec {
-            field,
-            value,
-            placeholder,
-            leading_icon: None,
-            width: None,
-            invalid: false,
-        },
-        focus,
-        actions,
-        make_change,
-        None,
-    );
+    let dismiss_actions = actions.clone();
+    ConfirmDialog::new(tr.text("settings_ui.proxies.delete_title"))
+        .description(msg)
+        .confirm_label(tr.text("settings_ui.ai.delete"), ButtonTone::Danger)
+        .cancel_label(tr.text("common.cancel"))
+        .mount_with(
+            ui,
+            move || {
+                push_action(
+                    &confirm_actions,
+                    SettingsAction::Network(NetworkAction::ConfirmDeleteProxy(target.clone())),
+                );
+            },
+            || {},
+            Some(Box::new(move |_, _| {
+                push_action(&dismiss_actions, SettingsAction::DismissSubModal);
+            })),
+        )
 }

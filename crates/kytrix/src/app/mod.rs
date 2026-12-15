@@ -20,10 +20,14 @@ use market_model::{VenueId, VenueLoadState};
 use smol_str::{SmolStr, format_smolstr};
 use tokio::sync::watch;
 use ui::{
-    app::Window,
-    controls::button::{Button, ButtonTone},
+    app::{LocalLayer, Window},
+    controls::{
+        button::{Button, ButtonTone},
+        feedback::{ToastHost, ToastItem, ToastTone},
+        overlay::{ModalHandle, ModalPreset, ModalShell},
+    },
     event::{InputKind, KeyCode, KeyState, Modifiers},
-    kit::{context::UiContext, surface::GlassOverlay},
+    kit::context::UiContext,
     math::{LogicalEdges, px},
     reactive::ReactiveRuntime,
     runtime::types::Dispatcher,
@@ -59,7 +63,6 @@ use crate::{
 
 const WORKSPACE_SAVE_DEBOUNCE: Duration = Duration::from_millis(350);
 pub const WORKSPACE_INSET_X_PX: f32 = 4.0;
-pub const WORKSPACE_DRAG_Z_INDEX: i32 = 10;
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum ShellHostCommand {
@@ -94,12 +97,11 @@ pub struct ShellApp {
     selector_modal: InstrumentSelectorModal,
     active_picker_handle: Option<(PickerHandle, Arc<AtomicBool>)>,
     updater_dialog: UpdaterDialog,
-    recovery_modal_node: Option<NodeId>,
+    toast_host: ToastHost,
+    recovery_modal: Option<ModalHandle>,
     recovery_dismiss_requested: Rc<Cell<bool>>,
     canvas_node: NodeId,
     workspace_slot_node: NodeId,
-    overlay_root: NodeId,
-    cached_workspace_anchor_x: Option<f32>,
     pending_pickers: PendingPickerQueue,
     pending_commands: PendingCommandQueue,
     venue_states_rx: watch::Receiver<Arc<[(VenueId, VenueLoadState)]>>,
@@ -224,8 +226,8 @@ impl ShellApp {
             Arc::clone(&services.clock),
             services.local_time_zone.clone(),
         );
-        backdrop.sync(window, theme.palette.canvas);
-        let (canvas_node, titlebar, workspace_slot_node, statusbar, overlay_root) = {
+        backdrop.sync(window, &theme);
+        let (canvas_node, titlebar, workspace_slot_node, statusbar, toast_host) = {
             let mut ui = UiContext::new(window, Arc::clone(&theme));
             let root = ui.root();
             ui.set_layout_style(root, LayoutStyle::default().fill());
@@ -262,13 +264,13 @@ impl ShellApp {
                     .flex_shrink(0.0),
                 VisualStyle::default(),
             );
+            let toasts = ToastHost::mount(&mut ui);
             drop(ui);
 
             let tb = TitleBar::mount(window, title_slot, &theme);
             let sb = StatusBar::mount(
                 window,
                 status_slot,
-                canvas,
                 &theme,
                 StatusBarSources {
                     runtime: services.runtime.clone(),
@@ -278,7 +280,7 @@ impl ShellApp {
                     clock: Arc::clone(&services.clock),
                 },
             );
-            (canvas, tb, workspace_slot, sb, canvas)
+            (canvas, tb, workspace_slot, sb, toasts)
         };
 
         let mut manager = WorkspaceManager::mount(
@@ -295,12 +297,11 @@ impl ShellApp {
             let _ = store_save.schedule_save(doc);
         });
 
-        let workspace_popover = WorkspacePopover::mount(overlay_root);
-        let venues_popover = VenuesPopover::mount(window, overlay_root, &theme);
-        let settings_modal = SettingsModal::mount(window, overlay_root);
+        let workspace_popover = WorkspacePopover::mount();
+        let venues_popover = VenuesPopover::mount(window, &theme);
+        let settings_modal = SettingsModal::new();
         let selector_modal = InstrumentSelectorModal::new();
-        let mut updater_dialog = UpdaterDialog::new();
-        updater_dialog.mount(window, overlay_root);
+        let updater_dialog = UpdaterDialog::new();
 
         let venue_states_rx = services.venue_directory.subscribe_states();
         let catalog_gen_rx = services.catalog.subscribe_generation();
@@ -325,12 +326,11 @@ impl ShellApp {
             selector_modal,
             active_picker_handle: None,
             updater_dialog,
-            recovery_modal_node: None,
+            toast_host,
+            recovery_modal: None,
             recovery_dismiss_requested: Rc::new(Cell::new(false)),
             canvas_node,
             workspace_slot_node,
-            overlay_root,
-            cached_workspace_anchor_x: None,
             pending_pickers,
             pending_commands,
             venue_states_rx,
@@ -426,14 +426,12 @@ impl ShellApp {
     }
 
     pub fn has_recovery_alert(&self) -> bool {
-        self.recovery_modal_node.is_some()
+        self.recovery_modal.is_some()
     }
 
     pub fn dismiss_recovery_alert(&mut self, window: &mut Window) {
-        if let Some(node) = self.recovery_modal_node.take()
-            && window.is_alive(node)
-        {
-            window.remove_node(node);
+        if let Some(handle) = self.recovery_modal.take() {
+            let _ = handle.dismiss(window);
         }
     }
 
@@ -449,7 +447,7 @@ impl ShellApp {
             || self.settings_modal.is_open()
             || self.selector_modal.is_open()
             || self.updater_dialog.is_open()
-            || self.recovery_modal_node.is_some()
+            || self.recovery_modal.is_some()
     }
 
     pub fn set_maximized(&mut self, maximized: bool) {
@@ -517,7 +515,10 @@ impl ShellApp {
         modifiers: Modifiers,
     ) -> bool {
         if code == KeyCode::Escape {
-            if self.recovery_modal_node.is_some() {
+            if window.open_overlay_count() > 1 {
+                return false;
+            }
+            if self.recovery_modal.is_some() {
                 self.dismiss_recovery_alert(window);
                 return true;
             }
@@ -611,12 +612,12 @@ impl ShellApp {
         let want_raised = self.manager.is_drag_visual_active();
         if want_raised != self.workspace_slot_raised {
             self.workspace_slot_raised = want_raised;
-            window.set_z_index(
+            window.set_local_layer(
                 self.workspace_slot_node,
                 if want_raised {
-                    WORKSPACE_DRAG_Z_INDEX
+                    LocalLayer::Overlay
                 } else {
-                    0
+                    LocalLayer::Base
                 },
             );
         }
@@ -646,8 +647,6 @@ impl ShellApp {
 
         let mut theme = self.host.current_theme(reactive);
         let tr = self.host.language.translate();
-
-        refresh_workspace_anchor_x(&self.titlebar, &mut self.cached_workspace_anchor_x, window);
 
         let _ = self
             .workspace_popover
@@ -802,6 +801,13 @@ impl ShellApp {
                     self.settings_modal.close();
                     self.updater_dialog.open();
                 }
+                SettingsEvent::NotifyError { title, detail } => {
+                    let mut item = ToastItem::new(ToastTone::Danger, title);
+                    if let Some(d) = detail {
+                        item = item.detail(d);
+                    }
+                    self.toast_host.push(window, item, &theme);
+                }
                 SettingsEvent::Closed => {}
             }
         }
@@ -823,7 +829,7 @@ impl ShellApp {
                 .push(ShellHostCommand::CloseWindow);
         }
 
-        self.backdrop.sync(window, theme.palette.canvas);
+        self.backdrop.sync(window, &theme);
 
         let tr_now = self.host.language.translate();
         let venue_states = self.venue_states_rx.borrow_and_update().clone();
@@ -859,19 +865,19 @@ impl ShellApp {
         self.venues_popover.sync(
             window,
             &theme,
+            self.titlebar.venues_trigger_node(),
             venue_states.as_ref(),
             &|v| dir.needs_credentials(v),
             tr_now,
         );
         self.statusbar.sync(window, &theme, tr_now);
 
-        refresh_workspace_anchor_x(&self.titlebar, &mut self.cached_workspace_anchor_x, window);
         self.workspace_popover.sync(
             window,
             &theme,
             WorkspacePopoverInput {
                 viewport: window.viewport(),
-                anchor_x: self.cached_workspace_anchor_x,
+                anchor: self.titlebar.workspace_trigger_node(),
                 entries: self.manager.entries(),
                 active_id: Some(self.manager.active_id()),
                 tr: tr_now,
@@ -907,6 +913,8 @@ impl ShellApp {
             tr_now,
         );
 
+        self.toast_host.tick(window, window.clock_s(), &theme);
+
         self.manager.is_animating(window)
     }
 
@@ -920,7 +928,7 @@ impl ShellApp {
 
         let theme = self.host.current_theme(reactive);
         let _ = window.set_visual_style(self.canvas_node, VisualStyle::default());
-        self.backdrop.sync(window, theme.palette.canvas);
+        self.backdrop.sync(window, &theme);
         self.manager
             .refresh_theme_or_locale(window, reactive, &self.host);
     }
@@ -979,56 +987,31 @@ impl ShellApp {
         );
 
         let mut ui = UiContext::new(window, theme);
-        let scrim = ui.mount_box(
-            self.overlay_root,
-            LayoutStyle::default()
-                .absolute()
-                .inset_all(px(0.0))
-                .fill()
-                .align_center()
-                .justify_center(),
-            VisualStyle::default().with_background(ui::color::Color::rgba8(4, 5, 8, 138)),
-        );
-        ui.set_z_index(scrim, 250);
-        let card = GlassOverlay::new()
-            .layout(
-                LayoutStyle::default()
-                    .column()
-                    .width(px(420.0))
-                    .padding(LogicalEdges::all(px(16.0)))
-                    .gap(px(0.0), px(12.0)),
-            )
-            .z_index(251)
-            .mount(&mut ui, scrim);
+        let dismiss_on_overlay = Rc::clone(&self.recovery_dismiss_requested);
+        let handle = ModalShell::new(title)
+            .preset(ModalPreset::Confirm)
+            .show_footer(true)
+            .mount(
+                &mut ui,
+                Some(Box::new(move |_, _| {
+                    dismiss_on_overlay.set(true);
+                })),
+            );
         ui.mount_text(
-            card,
-            title,
-            TextRole::Heading,
-            ui.theme.palette.text_primary,
-            LayoutStyle::default(),
-        );
-        ui.mount_text(
-            card,
+            handle.body(),
             detail,
             TextRole::Body,
             ui.theme.palette.text_secondary,
             LayoutStyle::default(),
         );
-        let footer = ui.mount_box(
-            card,
-            LayoutStyle::default()
-                .row()
-                .width_percent(1.0)
-                .justify_end(),
-            VisualStyle::default(),
-        );
+        let footer = handle.footer().expect("recovery dialog footer");
         let dismiss = Rc::clone(&self.recovery_dismiss_requested);
         Button::new(tr.text("common.confirm"))
             .tone(ButtonTone::Primary)
             .mount_with(&mut ui, footer, move || {
                 dismiss.set(true);
             });
-        self.recovery_modal_node = Some(scrim);
+        self.recovery_modal = Some(handle);
     }
 
     pub fn shutdown(&mut self) {
@@ -1043,15 +1026,6 @@ impl ShellApp {
                 .runtime
                 .block_on(t.shutdown(Duration::from_secs(2)));
         }
-    }
-}
-
-fn refresh_workspace_anchor_x(titlebar: &TitleBar, cached: &mut Option<f32>, window: &Window) {
-    if let Some(node) = titlebar.workspace_trigger_node()
-        && let Some(geom) = window.node_geometry(node)
-        && geom.world_rect.size.width.value() > 1.0
-    {
-        *cached = Some(geom.world_rect.origin.x.value());
     }
 }
 

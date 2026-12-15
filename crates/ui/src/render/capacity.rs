@@ -2,9 +2,9 @@ use crate::error::RenderError;
 #[cfg(target_os = "windows")]
 use crate::render::types::RenderDamage;
 
-#[cfg(any(test, target_os = "windows"))]
+#[cfg(target_os = "windows")]
 pub(crate) const SURFACE_CAPACITY_QUANTUM: u32 = 512;
-#[cfg(any(test, target_os = "windows"))]
+#[cfg(target_os = "windows")]
 pub(crate) const SURFACE_CAPACITY_HEADROOM: u32 = 256;
 pub(crate) const AUX_TARGET_QUANTUM: u32 = 512;
 pub(crate) const MAX_IN_FLIGHT_FRAMES: usize = 2;
@@ -29,7 +29,7 @@ pub(crate) fn select_adapter_mode<T, E>(
     .map_err(|_| RenderError::NoAdapter)
 }
 
-#[cfg(any(test, target_os = "windows"))]
+#[cfg(target_os = "windows")]
 pub(crate) fn quantize_surface_capacity(
     requested: (u32, u32),
     floor: (u32, u32),
@@ -235,7 +235,7 @@ impl DamageTracker {
     }
 }
 
-#[cfg(any(test, not(target_os = "windows")))]
+#[cfg(not(target_os = "windows"))]
 pub(crate) fn device_init_err(e: impl std::fmt::Display) -> RenderError {
     RenderError::DeviceInit(e.to_string().into())
 }
@@ -244,7 +244,7 @@ pub(crate) fn surface_err(e: impl std::fmt::Display) -> RenderError {
     RenderError::Surface(e.to_string().into())
 }
 
-#[cfg(any(test, not(target_os = "windows")))]
+#[cfg(not(target_os = "windows"))]
 pub(crate) fn readback_err(e: impl std::fmt::Display) -> RenderError {
     RenderError::Readback(e.to_string().into())
 }

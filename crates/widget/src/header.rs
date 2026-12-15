@@ -12,6 +12,7 @@ pub struct PaneHeaderSlots {
 }
 
 pub fn mount_split_header(ctx: &mut UiContext<'_>, header_slot: NodeId) -> PaneHeaderSlots {
+    let gap = ctx.theme.spacing.xs;
     ctx.set_layout_style(
         header_slot,
         LayoutStyle::default()
@@ -21,7 +22,7 @@ pub fn mount_split_header(ctx: &mut UiContext<'_>, header_slot: NodeId) -> PaneH
             .height_percent(1.0)
             .align_center()
             .justify_between()
-            .gap(px(4.0), px(0.0))
+            .gap(gap, px(0.0))
             .overflow_hidden(),
     );
     let leading = ctx.mount_box(
@@ -32,7 +33,7 @@ pub fn mount_split_header(ctx: &mut UiContext<'_>, header_slot: NodeId) -> PaneH
             .min_width(px(0.0))
             .height_percent(1.0)
             .align_center()
-            .gap(px(4.0), px(0.0))
+            .gap(gap, px(0.0))
             .overflow_hidden(),
         VisualStyle::default(),
     );
@@ -43,13 +44,14 @@ pub fn mount_split_header(ctx: &mut UiContext<'_>, header_slot: NodeId) -> PaneH
             .flex_shrink(0.0)
             .height_percent(1.0)
             .align_center()
-            .gap(px(4.0), px(0.0)),
+            .gap(gap, px(0.0)),
         VisualStyle::default(),
     );
     PaneHeaderSlots { leading, trailing }
 }
 
 pub fn mount_trailing_header(ctx: &mut UiContext<'_>, header_slot: NodeId) -> NodeId {
+    let gap = ctx.theme.spacing.xs;
     ctx.set_layout_style(
         header_slot,
         LayoutStyle::default()
@@ -59,13 +61,14 @@ pub fn mount_trailing_header(ctx: &mut UiContext<'_>, header_slot: NodeId) -> No
             .height_percent(1.0)
             .align_center()
             .justify_end()
-            .gap(px(4.0), px(0.0))
+            .gap(gap, px(0.0))
             .overflow_hidden(),
     );
     header_slot
 }
 
 pub fn mount_leading_header(ctx: &mut UiContext<'_>, header_slot: NodeId) -> NodeId {
+    let gap = ctx.theme.spacing.xs;
     ctx.set_layout_style(
         header_slot,
         LayoutStyle::default()
@@ -74,7 +77,7 @@ pub fn mount_leading_header(ctx: &mut UiContext<'_>, header_slot: NodeId) -> Nod
             .min_width(px(0.0))
             .height_percent(1.0)
             .align_center()
-            .gap(px(4.0), px(0.0))
+            .gap(gap, px(0.0))
             .overflow_hidden(),
     );
     header_slot

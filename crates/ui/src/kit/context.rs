@@ -10,15 +10,16 @@ use smol_str::SmolStr;
 
 use crate::{
     animation::{AnimationHandle, Easing, PropertyKind, RepeatMode},
-    app::Window,
+    app::{LocalLayer, Window},
     chart::ChartContent,
     color::Color,
+    interaction::{OverlayLayer, PopupDismissHandler, PopupId, PopupKind, PopupPlacement},
     kit::icon::{Icon, IconName},
     math::{LogicalEdges, LogicalPx, px},
     resources::ImageContent,
     style::{Cursor, InheritValue, InheritedPatch, LayoutStyle, NodeStateStyle, VisualStyle},
     text::shaper::{TextContent, TextOverflow, TextSpan, TextStyle, TextWrap},
-    theme::{SurfaceRole, TextRole, Theme},
+    theme::{OverlaySurfaceRole, SurfaceRole, TextRole, Theme},
     tooltip::TooltipContent,
     tree::{ChartNodeId, FocusPolicy, ImageNodeId, NodeId, NodeKind, TextNodeId},
 };
@@ -63,17 +64,6 @@ pub(crate) fn bg_vis(bg: Color, r: LogicalPx) -> VisualStyle {
 pub(crate) fn border_vis(bg: Color, r: LogicalPx, bc: Color) -> VisualStyle {
     bg_vis(bg, r).with_border(px(1.0), bc)
 }
-pub(crate) fn mono_ts(size: LogicalPx, weight: u16, color: Color, mono: bool) -> TextStyle {
-    let mut ts = TextStyle::default()
-        .with_size(size)
-        .with_weight(weight)
-        .with_color(color);
-    ts.tabular_nums = mono;
-    if mono {
-        ts.font_family = SmolStr::new_static("monospace");
-    }
-    ts
-}
 
 pub struct UiContext<'a> {
     pub window: &'a mut Window,
@@ -89,6 +79,9 @@ impl<'a> UiContext<'a> {
     }
     pub fn root(&self) -> NodeId {
         self.window.root()
+    }
+    pub fn portal_root(&self) -> NodeId {
+        self.window.portal_root()
     }
     pub fn theme(&self) -> &Theme {
         &self.theme
@@ -194,6 +187,62 @@ impl<'a> UiContext<'a> {
     pub fn mount_surface(&mut self, parent: NodeId, role: SurfaceRole, lay: LayoutStyle) -> NodeId {
         let vis = self.theme.surface_visual_arc(role);
         self.create(parent, NodeKind::Box, Rc::new(lay), vis)
+    }
+    pub(crate) fn mount_overlay_surface(
+        &mut self,
+        parent: NodeId,
+        role: OverlaySurfaceRole,
+        lay: LayoutStyle,
+    ) -> NodeId {
+        let vis = self.theme.overlay_surface_visual_arc(role);
+        self.create(parent, NodeKind::Box, Rc::new(lay), vis)
+    }
+    pub fn mount_in_portal(
+        &mut self,
+        layer: OverlayLayer,
+        lay: LayoutStyle,
+        vis: VisualStyle,
+    ) -> NodeId {
+        self.window.mount_in_portal(layer, lay, vis)
+    }
+    #[allow(clippy::too_many_arguments)]
+    pub fn open_floating_overlay(
+        &mut self,
+        owner: Option<NodeId>,
+        anchor_node: Option<NodeId>,
+        kind: PopupKind,
+        placement: Option<PopupPlacement>,
+        trap_focus: bool,
+        layout: LayoutStyle,
+        visual: VisualStyle,
+        on_dismiss: Option<PopupDismissHandler>,
+    ) -> (PopupId, NodeId) {
+        self.window.open_floating_overlay(
+            owner,
+            anchor_node,
+            kind,
+            placement,
+            trap_focus,
+            layout,
+            visual,
+            on_dismiss,
+        )
+    }
+    pub fn open_modal_overlay(
+        &mut self,
+        dismissible: bool,
+        scrim_color: Color,
+        panel_layout: LayoutStyle,
+        panel_visual: VisualStyle,
+        on_dismiss: Option<PopupDismissHandler>,
+    ) -> (PopupId, NodeId, NodeId) {
+        self.window.open_modal_overlay(
+            dismissible,
+            scrim_color,
+            panel_layout,
+            panel_visual,
+            on_dismiss,
+        )
     }
     pub fn mount_text(
         &mut self,
@@ -307,17 +356,14 @@ impl<'a> UiContext<'a> {
     pub fn set_a11y_hidden(&mut self, node: NodeId, hidden: bool) {
         self.window.set_a11y_hidden(node, hidden);
     }
-    pub fn set_popup_root(&mut self, node: NodeId, is_popup_root: bool) {
-        self.window.set_popup_root(node, is_popup_root);
-    }
     pub fn set_focusable(&mut self, node: NodeId, policy: FocusPolicy) {
         self.window.set_focus_policy(node, policy);
     }
     pub(crate) fn set_pointer_transparent(&mut self, node: NodeId) {
         self.window.set_pointer_transparent(node, true);
     }
-    pub fn set_z_index(&mut self, node: NodeId, z: i32) {
-        self.window.set_z_index(node, z);
+    pub fn set_local_layer(&mut self, node: NodeId, layer: LocalLayer) {
+        self.window.set_local_layer(node, layer);
     }
     pub fn clear_children(&mut self, parent: NodeId) {
         self.window.clear_children(parent);

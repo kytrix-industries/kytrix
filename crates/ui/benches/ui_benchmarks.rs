@@ -215,7 +215,7 @@ fn bench_layout_and_scene(c: &mut Criterion) {
                 ctx.mount_text(
                     row,
                     format!("Orderbook Level {i}: Bid 98432.50 / Ask 98433.00"),
-                    TextRole::Label,
+                    TextRole::ControlLabel,
                     ctx.theme.palette.text_primary,
                     LayoutStyle::default(),
                 );
@@ -232,7 +232,7 @@ fn bench_layout_and_scene(c: &mut Criterion) {
             ctx.mount_text(
                 boundary,
                 "98432.50",
-                TextRole::Label,
+                TextRole::ControlLabel,
                 ctx.theme.palette.text_primary,
                 LayoutStyle::default(),
             )
@@ -600,7 +600,7 @@ fn bench_render_and_finance(c: &mut Criterion) {
             GridColumn::new("c6", "Funding", 0.9).numeric(),
             GridColumn::new("c7", "OI", 1.0).numeric(),
         ];
-        let mut model = DataGridModel::uniform(50_000, theme.density.row_height, px(840.0));
+        let mut model = DataGridModel::uniform(50_000, theme.chrome.row_height, px(840.0));
         model.scroll_to(px(500_000.0));
         g.bench_function("data_grid_virtual_mount_50k", |b| {
             b.iter(|| {
@@ -619,7 +619,7 @@ fn bench_render_and_finance(c: &mut Criterion) {
                             ctx.mount_text(
                                 cell,
                                 "BTC-USDT",
-                                TextRole::Label,
+                                TextRole::ControlLabel,
                                 ctx.theme.palette.text_primary,
                                 LayoutStyle::default(),
                             );
@@ -665,7 +665,7 @@ fn bench_gpu_pipeline(c: &mut Criterion) {
         let quote = ctx.mount_text(
             header,
             "BTC-USDT 98,432.50",
-            TextRole::Label,
+            TextRole::ControlLabel,
             ctx.theme.palette.text_primary,
             LayoutStyle::default().width(px(220.0)).height(px(24.0)),
         );

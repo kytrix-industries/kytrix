@@ -20,7 +20,7 @@ pub(crate) trait ClipboardApi {
 
 pub(crate) struct RealWin32ClipboardApi;
 
-fn clipboard_err(e: windows::core::Error) -> PlatformError {
+pub(crate) fn clipboard_err(e: windows::core::Error) -> PlatformError {
     PlatformError::Clipboard(e.to_string().into())
 }
 

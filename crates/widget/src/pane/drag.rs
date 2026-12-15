@@ -1,12 +1,12 @@
 use smol_str::SmolStr;
 use ui::{
     animation::{AnalyticSpring, Easing, PropertyKind, RepeatMode, SpringConfig, TransitionCurve},
-    app::Window,
+    app::{LocalLayer, Window},
     chart::{ChartContent, ChartLayer, DiscInstance},
     kit::{context::UiContext, icon::Icon},
-    math::{CornerRadii, LogicalEdges, LogicalPoint, LogicalRect, px},
+    math::{CornerRadii, LogicalEdges, LogicalPoint, LogicalPx, LogicalRect, px},
     style::{Clip, InheritValue, InheritedPatch, LayoutStyle, VisualStyle},
-    theme::{TextRole, blend_over},
+    theme::{IconSize, TextRole, blend_over},
     tree::NodeId,
 };
 
@@ -19,8 +19,6 @@ use crate::{
 };
 
 pub const DRAG_THRESHOLD_PX: f32 = 6.0;
-pub const DROP_PREVIEW_Z_INDEX: i32 = 900;
-pub const FLOATING_DRAG_Z_INDEX: i32 = 950;
 pub const FLOATING_PANE_OPACITY: f32 = 0.80;
 pub const FLOATING_TAB_OPACITY: f32 = 0.94;
 
@@ -445,7 +443,7 @@ impl DropPreviewOverlay {
             LayoutStyle::default().absolute().display_none(),
             VisualStyle::default(),
         );
-        ctx.set_z_index(node, DROP_PREVIEW_Z_INDEX);
+        ctx.set_local_layer(node, LocalLayer::Overlay);
         ctx.window.set_pointer_transparent(node, true);
         Self {
             node,
@@ -722,7 +720,7 @@ fn preview_visual(ctx: &UiContext<'_>) -> VisualStyle {
     VisualStyle::default()
         .with_background(ctx.theme.palette.accent.with_opacity(0.08))
         .with_border(px(1.5), ctx.theme.palette.accent.with_opacity(0.76))
-        .with_radius(ctx.theme.radius.panel)
+        .with_radius(ctx.theme.radius.md)
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -749,10 +747,10 @@ impl FloatingDragOverlay {
             LayoutStyle::default()
                 .absolute()
                 .display_none()
-                .clip(Clip::Rounded(CornerRadii::all(ctx.theme.radius.panel))),
+                .clip(Clip::Rounded(CornerRadii::all(ctx.theme.radius.md))),
             VisualStyle::default(),
         );
-        ctx.set_z_index(pane_host, FLOATING_DRAG_Z_INDEX);
+        ctx.set_local_layer(pane_host, LocalLayer::Hud);
         let _ = ctx.window.set_inherited_patch(
             pane_host,
             InheritedPatch {
@@ -766,7 +764,7 @@ impl FloatingDragOverlay {
             LayoutStyle::default().absolute().display_none(),
             VisualStyle::default(),
         );
-        ctx.set_z_index(tab_host, FLOATING_DRAG_Z_INDEX);
+        ctx.set_local_layer(tab_host, LocalLayer::Hud);
         ctx.window.set_pointer_transparent(tab_host, true);
 
         let capture_node = ctx.mount_box(
@@ -824,7 +822,7 @@ impl FloatingDragOverlay {
                 .absolute()
                 .inset_xy(local_rect.origin.x, local_rect.origin.y)
                 .size(local_rect.size.width, local_rect.size.height)
-                .clip(Clip::Rounded(CornerRadii::all(ctx.theme.radius.panel))),
+                .clip(Clip::Rounded(CornerRadii::all(ctx.theme.radius.md))),
         );
         ctx.window.set_motion_scalar(
             self.pane_host,
@@ -922,7 +920,7 @@ impl FloatingDragOverlay {
     fn rebuild_detach_capsule(&self, ctx: &mut UiContext<'_>, preview: &DetachPreview) {
         clear_children(ctx, self.tab_host);
         let p = ctx.theme.palette;
-        let bg = blend_over(p.glass_overlay, p.canvas);
+        let bg = blend_over(p.glass_floating, p.canvas);
         let fg = if preview.accented {
             p.accent
         } else {
@@ -939,8 +937,8 @@ impl FloatingDragOverlay {
             VisualStyle::default()
                 .with_background(bg)
                 .with_border(px(1.0), p.accent_border)
-                .with_radius(ctx.theme.radius.control)
-                .with_shadow(p.overlay_shadow),
+                .with_radius(ctx.theme.radius.sm)
+                .with_shadow(p.shadow_floating),
         );
         ctx.window.set_pointer_transparent(pill, true);
         if preview.show_dot {
@@ -962,14 +960,12 @@ impl FloatingDragOverlay {
         }
         if let Some(icon_name) = preview.leading_icon {
             let icon = Icon::new(icon_name)
-                .size(px(12.0))
+                .size(IconSize::Xs.px())
                 .color(fg)
                 .mount(ctx, pill);
             ctx.window.set_pointer_transparent(icon, true);
         }
-        let mut ts = ctx.theme.text_style(TextRole::Label, fg);
-        ts.font_size = px(11.5);
-        ts.tabular_nums = true;
+        let ts = ctx.theme.text_style(TextRole::CompactLabel, fg).tabular();
         ctx.mount_text_styled(pill, preview.label.clone(), ts, LayoutStyle::default());
     }
 
@@ -987,7 +983,7 @@ impl FloatingDragOverlay {
         &mut self,
         window: &mut Window,
         local_rect: LogicalRect,
-        panel_radius: f32,
+        panel_radius: LogicalPx,
     ) {
         self.base_local_rect = local_rect;
         let _ = window.set_layout_style(
@@ -996,7 +992,7 @@ impl FloatingDragOverlay {
                 .absolute()
                 .inset_xy(local_rect.origin.x, local_rect.origin.y)
                 .size(local_rect.size.width, local_rect.size.height)
-                .clip(Clip::Rounded(CornerRadii::all(px(panel_radius)))),
+                .clip(Clip::Rounded(CornerRadii::all(panel_radius))),
         );
     }
 

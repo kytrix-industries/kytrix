@@ -98,8 +98,8 @@ impl ScaleFactor {
         snap_box_edges(
             f64::from(rect.origin.x.0) * s,
             f64::from(rect.origin.y.0) * s,
-            (f64::from(rect.origin.x.0) + f64::from(rect.size.width.0)) * s,
-            (f64::from(rect.origin.y.0) + f64::from(rect.size.height.0)) * s,
+            f64::from(rect.origin.x.0 + rect.size.width.0) * s,
+            f64::from(rect.origin.y.0 + rect.size.height.0) * s,
         )
     }
 }

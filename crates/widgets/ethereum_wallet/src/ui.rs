@@ -21,7 +21,7 @@ use ui::{
     runtime::types::Dispatcher,
     style::{Cursor, LayoutStyle, VisualStyle},
     text::shaper::{TextOverflow, TextWrap},
-    theme::{ControlSize, SurfaceRole, TextRole},
+    theme::{ControlSize, IconSize, SurfaceRole, TextRole},
     tree::NodeId,
 };
 use widget::services::LanguageState;
@@ -88,7 +88,7 @@ pub fn render_toolbar(ctx: &mut UiContext<'_>, state: ToolbarRenderState<'_>) {
             .layout(
                 LayoutStyle::default()
                     .row()
-                    .height(ctx.theme.density.control_height(ControlSize::Xs))
+                    .height(ControlSize::Xs.height())
                     .padding(LogicalEdges::xy(px(6.0), px(0.0)))
                     .align_center()
                     .gap(px(4.0), px(0.0))
@@ -108,7 +108,7 @@ pub fn render_toolbar(ctx: &mut UiContext<'_>, state: ToolbarRenderState<'_>) {
             Some(label.clone()),
         );
         Icon::new(IconName::Wallet)
-            .size(px(11.0))
+            .icon_size(IconSize::Xs)
             .color(if count >= limit && limit > 0 {
                 ctx.theme.palette.warning
             } else {
@@ -117,7 +117,7 @@ pub fn render_toolbar(ctx: &mut UiContext<'_>, state: ToolbarRenderState<'_>) {
             .mount(ctx, pill);
         let mut style = ctx
             .theme
-            .text_style(TextRole::Micro, ctx.theme.palette.text_secondary);
+            .text_style(TextRole::NumericCompact, ctx.theme.palette.text_secondary);
         style.wrap = TextWrap::NoWrap;
         ctx.mount_text_styled(pill, label, style, LayoutStyle::default().flex_shrink(0.0));
     }
@@ -288,7 +288,7 @@ fn render_transfer_row(
         }
     }
 
-    let header_h = ctx.theme.density.control_height(ControlSize::Xs);
+    let header_h = ControlSize::Xs.height();
     let header = ctx.mount_box(
         row,
         LayoutStyle::default()
@@ -335,7 +335,7 @@ fn render_transfer_row(
 
     let mut time_style = ctx
         .theme
-        .text_style(TextRole::Micro, ctx.theme.palette.text_muted);
+        .text_style(TextRole::NumericCompact, ctx.theme.palette.text_muted);
     time_style.wrap = TextWrap::NoWrap;
     ctx.mount_text_styled(
         header,

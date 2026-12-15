@@ -6,15 +6,15 @@ pub mod tree;
 pub mod workspace;
 
 pub use chrome::{
-    ChromeAction, PANE_POPOVER_Z_INDEX, PaneChrome, PaneChromeNodes, mount_follow_picker_popover,
+    ChromeAction, PaneChrome, PaneChromeNodes, mount_follow_picker_popover,
     mount_split_menu_popover, venue_brand_icon,
 };
 pub use drag::{
-    CachedDropPane, DRAG_THRESHOLD_PX, DROP_PREVIEW_Z_INDEX, DragOrigin, DropPreviewOverlay,
-    DropTarget, FLOATING_DRAG_Z_INDEX, FLOATING_PANE_OPACITY, FLOATING_TAB_OPACITY,
-    FloatingDragOverlay, FloatingMode, PaneDragController, PaneDragPhase, PaneDragSession,
-    PaneDragStateSnapshot, PaneFlightAnim, SashDragSession, evaluate_detach_drop_target,
-    hit_test_drop_zone, preview_rect_spring, settle_flight_spring, zone_preview_rect,
+    CachedDropPane, DRAG_THRESHOLD_PX, DragOrigin, DropPreviewOverlay, DropTarget,
+    FLOATING_PANE_OPACITY, FLOATING_TAB_OPACITY, FloatingDragOverlay, FloatingMode,
+    PaneDragController, PaneDragPhase, PaneDragSession, PaneDragStateSnapshot, PaneFlightAnim,
+    SashDragSession, evaluate_detach_drop_target, hit_test_drop_zone, preview_rect_spring,
+    settle_flight_spring, zone_preview_rect,
 };
 pub use gallery::{
     CLOSE_DURATION_S, GalleryOverlay, GalleryPhase, GalleryStateSnapshot, OPEN_DURATION_S,

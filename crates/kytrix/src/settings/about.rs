@@ -2,22 +2,21 @@ use smol_str::{SmolStr, format_smolstr};
 use ui::{
     app::Window,
     controls::{
-        button::{Button, ButtonTone},
+        button::{Button, ButtonHandle, ButtonTone},
         feedback::{
             AlertBanner, AlertBannerHandle, AlertTone, Badge, BadgeHandle, BadgeTone, ProgressBar,
             ProgressBarHandle, Spinner,
         },
+        forms::SectionCard,
     },
     kit::{context::UiContext, icon::IconName, surface::Separator},
     math::px,
-    style::{Cursor, InheritValue, InheritedPatch, LayoutStyle, VisualStyle},
+    style::{LayoutStyle, VisualStyle},
     theme::{ControlSize, TextRole, Theme},
     tree::NodeId,
 };
 
-use super::{
-    ActionQueue, SettingsAction, SettingsContext, SettingsEvent, mount_section_card, push_action,
-};
+use super::{ActionQueue, SettingsAction, SettingsContext, SettingsEvent, push_action};
 use crate::{
     brand::{mount_brand_symbol, mount_brand_wordmark},
     updater::UpdaterPhase,
@@ -56,7 +55,11 @@ fn phase_status(
             BadgeTone::Info,
             true,
         ),
-        UpdaterPhase::UpToDate => (tr.text("shell.settings.up_to_date"), BadgeTone::Up, false),
+        UpdaterPhase::UpToDate => (
+            tr.text("shell.settings.up_to_date"),
+            BadgeTone::Success,
+            false,
+        ),
         UpdaterPhase::Available(manifest) => {
             let ver = manifest.version.to_string();
             (
@@ -100,7 +103,7 @@ fn phase_status(
                 tr.text("shell.updater.ready_title"),
                 manifest.version
             ),
-            BadgeTone::Up,
+            BadgeTone::Success,
             false,
         ),
         UpdaterPhase::Installing(_) => (tr.text("shell.updater.installing"), BadgeTone::Info, true),
@@ -117,7 +120,7 @@ pub(super) struct AboutView {
     progress_bar: ProgressBarHandle,
     banner_wrap: NodeId,
     alert_banner: AlertBannerHandle,
-    check_btn: NodeId,
+    check_btn: ButtonHandle,
     notes_wrap: NodeId,
     last_phase: UpdaterPhase,
 }
@@ -196,23 +199,7 @@ impl AboutView {
             ctx.updater_phase,
             UpdaterPhase::Checking | UpdaterPhase::Downloading { .. } | UpdaterPhase::Installing(_)
         );
-        if let Some(mut next_vis) = window.visual_style(self.check_btn) {
-            next_vis.opacity = if check_busy { 0.50 } else { 1.0 };
-            let _ = window.set_visual_style(self.check_btn, next_vis);
-        }
-        let _ = window.merge_inherited_patch(
-            self.check_btn,
-            InheritedPatch {
-                enabled: InheritValue::Value(!check_busy),
-                pointer_events: InheritValue::Value(!check_busy),
-                cursor: InheritValue::Value(if check_busy {
-                    Cursor::NotAllowed
-                } else {
-                    Cursor::Pointer
-                }),
-                ..Default::default()
-            },
-        );
+        self.check_btn.set_disabled(window, check_busy, theme);
 
         let has_release_notes = matches!(
             ctx.updater_phase,
@@ -236,7 +223,8 @@ pub(super) fn mount_about(
     actions: &ActionQueue,
 ) -> AboutView {
     let tr = ctx.tr;
-    let card = mount_section_card(ui, parent, None, None);
+    let sp = ui.theme.spacing;
+    let card = SectionCard::new().mount(ui, parent);
 
     let brand_row = ui.mount_box(
         card,
@@ -245,7 +233,7 @@ pub(super) fn mount_about(
             .width_percent(1.0)
             .align_center()
             .justify_between()
-            .gap(px(12.0), px(0.0)),
+            .gap(sp.md, px(0.0)),
         VisualStyle::default(),
     );
 
@@ -254,13 +242,13 @@ pub(super) fn mount_about(
         LayoutStyle::default()
             .row()
             .align_center()
-            .gap(px(12.0), px(0.0)),
+            .gap(sp.md, px(0.0)),
         VisualStyle::default(),
     );
     mount_brand_symbol(ui, brand_identity, px(36.0));
     let brand_col = ui.mount_box(
         brand_identity,
-        LayoutStyle::default().column().gap(px(0.0), px(5.0)),
+        LayoutStyle::default().column().gap(px(0.0), sp.xs),
         VisualStyle::default(),
     );
     mount_brand_wordmark(ui, brand_col, px(15.0), ui.theme.palette.text_primary);
@@ -290,7 +278,7 @@ pub(super) fn mount_about(
         LayoutStyle::default()
             .row()
             .align_center()
-            .gap(px(6.0), px(0.0)),
+            .gap(sp.sm, px(0.0)),
         VisualStyle::default(),
     );
     let spinner_node = Spinner::new(px(14.0)).mount(ui, status_row);
@@ -371,7 +359,7 @@ pub(super) fn mount_about(
             .row()
             .width_percent(1.0)
             .align_center()
-            .gap(px(8.0), px(0.0)),
+            .gap(sp.sm, px(0.0)),
         VisualStyle::default(),
     );
 

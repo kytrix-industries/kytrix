@@ -161,7 +161,7 @@ impl InstrumentTabBehavior for ShowcaseCandlestickBody {
             LayoutStyle::default(),
         );
         NumericText::raw(price_str)
-            .role(TextRole::Kpi)
+            .role(TextRole::DisplayKpi)
             .color(ctx.ui.theme.palette.text_primary)
             .mount(&mut ctx.ui, left, LayoutStyle::default());
         NumericText::raw(format_percent(delta, 2, true))
@@ -288,17 +288,17 @@ impl InstrumentTabBehavior for ShowcaseOrderBookBody {
                 .justify_between()
                 .align_center(),
             VisualStyle::default()
-                .with_background(ctx.ui.theme.palette.content)
-                .with_radius(ctx.ui.theme.radius.control),
+                .with_background(ctx.ui.theme.palette.section_card)
+                .with_radius(ctx.ui.theme.radius.sm),
         );
         NumericText::raw("214.86")
-            .role(TextRole::Kpi)
+            .role(TextRole::DisplayKpi)
             .color(ctx.ui.theme.palette.market_up)
             .mount(&mut ctx.ui, spread, LayoutStyle::default());
         ctx.ui.mount_text(
             spread,
             SmolStr::new_static("Spread 0.04 (0.02%)"),
-            TextRole::Micro,
+            TextRole::Meta,
             ctx.ui.theme.palette.text_muted,
             LayoutStyle::default(),
         );
@@ -442,9 +442,9 @@ impl ShowcaseWatchList {
                 VisualStyle::default()
                     .with_background(ctx.ui.theme.palette.accent_soft)
                     .with_border(px(1.0), ctx.ui.theme.palette.accent_border)
-                    .with_radius(ctx.ui.theme.radius.control)
+                    .with_radius(ctx.ui.theme.radius.sm)
             } else {
-                VisualStyle::default().with_radius(ctx.ui.theme.radius.control)
+                VisualStyle::default().with_radius(ctx.ui.theme.radius.sm)
             };
             let row = ctx.ui.mount_box(
                 list,
@@ -460,7 +460,7 @@ impl ShowcaseWatchList {
             ctx.ui.mount_text(
                 row,
                 SmolStr::new_static(name),
-                TextRole::Label,
+                TextRole::ControlLabel,
                 if active {
                     ctx.ui.theme.palette.accent
                 } else {
@@ -478,7 +478,7 @@ impl ShowcaseWatchList {
             ctx.ui.mount_text(
                 row,
                 SmolStr::new_static(vol),
-                TextRole::Micro,
+                TextRole::Meta,
                 ctx.ui.theme.palette.text_muted,
                 LayoutStyle::default(),
             );
@@ -552,7 +552,7 @@ impl Widget for ShowcaseNews {
             ctx.ui.mount_text(
                 meta,
                 SmolStr::new_static(ts),
-                TextRole::Micro,
+                TextRole::NumericCompact,
                 ctx.ui.theme.palette.text_muted,
                 LayoutStyle::default(),
             );

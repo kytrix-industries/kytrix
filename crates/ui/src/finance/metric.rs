@@ -25,7 +25,7 @@ impl FeedStatusPill {
         let (label, tone, dot) = match self.status {
             FeedStatus::Connected { latency_ms, hz } => (
                 format_smolstr!("WS {latency_ms}ms · {hz}Hz"),
-                BadgeTone::Up,
+                BadgeTone::Success,
                 true,
             ),
             FeedStatus::Reconnecting { attempt, max } => (

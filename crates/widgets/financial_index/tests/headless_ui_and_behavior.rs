@@ -998,7 +998,7 @@ fn rpc_error_stream_error_entitlement_selector_error_and_retry_recovery() {
         h.visible_texts().iter().any(|t| t.contains("Nikkei 225"))
     });
     harness.click_a11y(accesskit::Role::Button, "Cancel");
-    harness.pump_frames(2, 16.6);
+    harness.pump_frames(15, 16.6);
     assert!(
         find_node_by_a11y(harness.window(), accesskit::Role::Dialog, "Choose indices").is_none()
     );

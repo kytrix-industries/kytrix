@@ -1,4 +1,7 @@
-use std::{cell::RefCell, rc::Rc};
+use std::{
+    cell::{Cell, RefCell},
+    rc::Rc,
+};
 
 use smol_str::SmolStr;
 use time::UtcOffset;
@@ -7,14 +10,10 @@ use ui::{
     controls::{
         button::{Button, ButtonTone, IconButton},
         input::TextInput,
+        overlay::{Popover, PopoverHandle},
     },
-    interaction::{PopupAlign, PopupId, PopupKind, PopupPlacement, PopupSide},
-    kit::{
-        context::UiContext,
-        icon::IconName,
-        interactive::{OverlayDirection, OverlayTransition},
-        surface::GlassOverlay,
-    },
+    interaction::{PopupAlign, PopupSide},
+    kit::{context::UiContext, icon::IconName},
     math::{LogicalEdges, px},
     style::{LayoutStyle, VisualStyle},
     text::shaper::TextWrap,
@@ -33,10 +32,9 @@ pub enum GoToAction {
     Dismiss,
 }
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Debug)]
 pub struct GoToPopoverHandle {
-    pub root: NodeId,
-    pub popup_id: PopupId,
+    pub popover: PopoverHandle,
     pub date_input: NodeId,
     pub time_input: NodeId,
     pub error_node: NodeId,
@@ -44,16 +42,14 @@ pub struct GoToPopoverHandle {
 }
 
 impl GoToPopoverHandle {
-    pub fn dismiss(self, window: &mut Window, theme: &Theme, discard_popup: bool) {
+    pub fn root(&self) -> NodeId {
+        self.popover.panel()
+    }
+
+    pub fn dismiss(self, window: &mut Window, _theme: &Theme, discard_popup: bool) {
         if discard_popup {
-            window.discard_popup(self.popup_id);
+            self.popover.dismiss(window);
         }
-        OverlayTransition::animate_exit_and_remove(
-            window,
-            self.root,
-            theme,
-            OverlayDirection::FromBottom,
-        );
     }
 
     pub fn set_datetime_preset(&self, window: &mut Window, ts_ms: i64) {
@@ -80,240 +76,232 @@ pub fn open_goto_popover(
     if !ctx.window.is_alive(trigger) {
         return None;
     }
-    let anchor = ctx.window.node_screen_rect(trigger);
-    let root_parent = ctx.window.root();
-    let p = ctx.theme.palette;
     let (init_date, init_time) = format_date_time_inputs(initial_ts_ms, offset);
-
-    let overlay = GlassOverlay::new()
-        .layout(
-            LayoutStyle::default()
-                .column()
-                .absolute()
-                .inset_xy(anchor.origin.x, anchor.origin.y)
-                .width(px(276.0))
-                .padding(LogicalEdges::all(px(12.0)))
-                .gap(px(0.0), px(8.0))
-                .overflow_hidden(),
-        )
-        .z_index(190)
-        .mount(ctx, root_parent);
-
-    OverlayTransition::animate_enter(ctx, overlay, OverlayDirection::FromBottom);
-    ctx.set_a11y(
-        overlay,
-        accesskit::Role::Dialog,
-        lang.text("widget.candlestick.go_to_title"),
-        None,
-    );
-    ctx.set_popup_root(overlay, true);
-
-    let header = ctx.mount_box(
-        overlay,
-        LayoutStyle::default()
-            .row()
-            .width_percent(1.0)
-            .align_center()
-            .justify_between(),
-        VisualStyle::default(),
-    );
-    ctx.mount_text(
-        header,
-        lang.text("widget.candlestick.go_to_title"),
-        TextRole::PanelTitle,
-        p.text_primary,
-        LayoutStyle::default(),
-    );
-    let close_actions = Rc::clone(&actions);
-    IconButton::new(IconName::Close, lang.text("common.close"))
-        .size(ControlSize::Xs)
-        .mount_with(ctx, header, move || {
-            close_actions.borrow_mut().push(GoToAction::Dismiss);
-        });
-
-    let preset_row = ctx.mount_box(
-        overlay,
-        LayoutStyle::default()
-            .row()
-            .width_percent(1.0)
-            .align_center()
-            .gap(px(6.0), px(0.0)),
-        VisualStyle::default(),
-    );
-
-    let date_val = Rc::new(RefCell::new(init_date.clone()));
-    let time_val = Rc::new(RefCell::new(init_time.clone()));
-
-    let fields_row = ctx.mount_box(
-        overlay,
-        LayoutStyle::default()
-            .row()
-            .width_percent(1.0)
-            .align_center()
-            .gap(px(8.0), px(0.0)),
-        VisualStyle::default(),
-    );
-
-    let date_col = ctx.mount_box(
-        fields_row,
-        LayoutStyle::default()
-            .column()
-            .flex_grow(1.0)
-            .min_width(px(0.0))
-            .gap(px(0.0), px(4.0)),
-        VisualStyle::default(),
-    );
-    ctx.mount_text(
-        date_col,
-        lang.text("widget.candlestick.go_to_date"),
-        TextRole::Micro,
-        p.text_muted,
-        LayoutStyle::default(),
-    );
-
-    let time_col = ctx.mount_box(
-        fields_row,
-        LayoutStyle::default()
-            .column()
-            .width(px(86.0))
-            .flex_shrink(0.0)
-            .gap(px(0.0), px(4.0)),
-        VisualStyle::default(),
-    );
-    ctx.mount_text(
-        time_col,
-        lang.text("widget.candlestick.go_to_time"),
-        TextRole::Micro,
-        p.text_muted,
-        LayoutStyle::default(),
-    );
-
-    let mut err_ts = ctx.theme.text_style(TextRole::Micro, p.danger);
-    err_ts.wrap = TextWrap::Word;
-    let error_node = ctx.mount_text_styled(
-        overlay,
-        lang.text("widget.candlestick.go_to_invalid"),
-        err_ts,
-        LayoutStyle::default().width_percent(1.0).display_none(),
-    );
-
-    let submit_fn: Rc<RefCell<dyn FnMut()>> = {
-        let d_val = Rc::clone(&date_val);
-        let t_val = Rc::clone(&time_val);
-        let act = Rc::clone(&actions);
-        Rc::new(RefCell::new(move || {
-            let d = d_val.borrow().clone();
-            let t = t_val.borrow().clone();
-            if let Some(ts) = parse_go_to_datetime(&d, &t, offset) {
-                act.borrow_mut().push(GoToAction::JumpTo(ts));
-            } else {
-                act.borrow_mut().push(GoToAction::JumpTo(i64::MIN));
-            }
-        }))
-    };
-
-    let d_change = Rc::clone(&date_val);
-    let d_submit = Rc::clone(&submit_fn);
-    let (_, date_input) = TextInput::new(init_date)
-        .size(ControlSize::Sm)
-        .placeholder("YYYY-MM-DD")
-        .a11y_label(lang.text("widget.candlestick.go_to_date"))
-        .mount_with(
-            ctx,
-            date_col,
-            move |next| {
-                *d_change.borrow_mut() = next;
-            },
-            move |_| {
-                (d_submit.borrow_mut())();
-            },
-        );
-
-    let t_change = Rc::clone(&time_val);
-    let t_submit = Rc::clone(&submit_fn);
-    let (_, time_input) = TextInput::new(init_time)
-        .size(ControlSize::Sm)
-        .placeholder("HH:MM")
-        .a11y_label(lang.text("widget.candlestick.go_to_time"))
-        .mount_with(
-            ctx,
-            time_col,
-            move |next| {
-                *t_change.borrow_mut() = next;
-            },
-            move |_| {
-                (t_submit.borrow_mut())();
-            },
-        );
-
-    let presets = [
-        ("widget.candlestick.go_to_preset_1d", DAY_MS),
-        ("widget.candlestick.go_to_preset_1w", DAY_MS * 7),
-        ("widget.candlestick.go_to_preset_1m", DAY_MS * 30),
-    ];
-    for (key, delta) in presets {
-        let target_ts = initial_ts_ms.saturating_sub(delta);
-        let d_val = Rc::clone(&date_val);
-        let t_val = Rc::clone(&time_val);
-        let act = Rc::clone(&actions);
-        Button::new(lang.text(key))
-            .tone(ButtonTone::Secondary)
-            .size(ControlSize::Xs)
-            .mount_with(ctx, preset_row, move || {
-                let (ds, ts) = format_date_time_inputs(target_ts, offset);
-                *d_val.borrow_mut() = ds;
-                *t_val.borrow_mut() = ts;
-                act.borrow_mut().push(GoToAction::JumpTo(target_ts));
-            });
-    }
-
-    let footer = ctx.mount_box(
-        overlay,
-        LayoutStyle::default()
-            .row()
-            .width_percent(1.0)
-            .align_center()
-            .justify_end()
-            .gap(px(6.0), px(0.0)),
-        VisualStyle::default(),
-    );
-    let cancel_act = Rc::clone(&actions);
-    Button::new(lang.text("common.cancel"))
-        .tone(ButtonTone::Default)
-        .size(ControlSize::Sm)
-        .mount_with(ctx, footer, move || {
-            cancel_act.borrow_mut().push(GoToAction::Dismiss);
-        });
-    let ok_submit = Rc::clone(&submit_fn);
-    Button::new(lang.text("common.confirm"))
-        .tone(ButtonTone::Primary)
-        .size(ControlSize::Sm)
-        .mount_with(ctx, footer, move || {
-            (ok_submit.borrow_mut())();
-        });
-
+    let captured = Rc::new(Cell::new(None));
+    let captured_out = Rc::clone(&captured);
     let dis_act = Rc::clone(&actions);
-    let popup_id = ctx.window.open_owned_popup(
-        overlay,
-        trigger,
-        PopupKind::Popover,
-        Some(PopupPlacement {
-            anchor,
-            side: PopupSide::Top,
-            align: PopupAlign::Start,
-            offset: 4.0,
-            margin: 6.0,
-        }),
-        Some(Box::new(move |_, _| {
-            dis_act.borrow_mut().push(GoToAction::Dismiss);
-        })),
-    );
 
+    let popover = Popover::new()
+        .side(PopupSide::Top)
+        .align(PopupAlign::Start)
+        .offset(4.0)
+        .margin(6.0)
+        .width(px(276.0))
+        .padding(LogicalEdges::all(px(12.0)))
+        .trap_focus(true)
+        .a11y_label(lang.text("widget.candlestick.go_to_title"))
+        .open_anchored(
+            ctx,
+            trigger,
+            move |c, overlay| {
+                let p = c.theme.palette;
+                let col = c.mount_box(
+                    overlay,
+                    LayoutStyle::default()
+                        .column()
+                        .width_percent(1.0)
+                        .gap(px(0.0), px(8.0)),
+                    VisualStyle::default(),
+                );
+
+                let header = c.mount_box(
+                    col,
+                    LayoutStyle::default()
+                        .row()
+                        .width_percent(1.0)
+                        .align_center()
+                        .justify_between(),
+                    VisualStyle::default(),
+                );
+                c.mount_text(
+                    header,
+                    lang.text("widget.candlestick.go_to_title"),
+                    TextRole::PanelTitle,
+                    p.text_primary,
+                    LayoutStyle::default(),
+                );
+                let close_actions = Rc::clone(&actions);
+                IconButton::new(IconName::Close, lang.text("common.close"))
+                    .size(ControlSize::Xs)
+                    .mount_with(c, header, move || {
+                        close_actions.borrow_mut().push(GoToAction::Dismiss);
+                    });
+
+                let preset_row = c.mount_box(
+                    col,
+                    LayoutStyle::default()
+                        .row()
+                        .width_percent(1.0)
+                        .align_center()
+                        .gap(px(6.0), px(0.0)),
+                    VisualStyle::default(),
+                );
+
+                let date_val = Rc::new(RefCell::new(init_date.clone()));
+                let time_val = Rc::new(RefCell::new(init_time.clone()));
+
+                let fields_row = c.mount_box(
+                    col,
+                    LayoutStyle::default()
+                        .row()
+                        .width_percent(1.0)
+                        .align_center()
+                        .gap(px(8.0), px(0.0)),
+                    VisualStyle::default(),
+                );
+
+                let date_col = c.mount_box(
+                    fields_row,
+                    LayoutStyle::default()
+                        .column()
+                        .flex_grow(1.0)
+                        .min_width(px(0.0))
+                        .gap(px(0.0), px(4.0)),
+                    VisualStyle::default(),
+                );
+                c.mount_text(
+                    date_col,
+                    lang.text("widget.candlestick.go_to_date"),
+                    TextRole::Meta,
+                    p.text_muted,
+                    LayoutStyle::default(),
+                );
+
+                let time_col = c.mount_box(
+                    fields_row,
+                    LayoutStyle::default()
+                        .column()
+                        .width(px(86.0))
+                        .flex_shrink(0.0)
+                        .gap(px(0.0), px(4.0)),
+                    VisualStyle::default(),
+                );
+                c.mount_text(
+                    time_col,
+                    lang.text("widget.candlestick.go_to_time"),
+                    TextRole::Meta,
+                    p.text_muted,
+                    LayoutStyle::default(),
+                );
+
+                let mut err_ts = c.theme.text_style(TextRole::Meta, p.danger);
+                err_ts.wrap = TextWrap::Word;
+                let error_node = c.mount_text_styled(
+                    col,
+                    lang.text("widget.candlestick.go_to_invalid"),
+                    err_ts,
+                    LayoutStyle::default().width_percent(1.0).display_none(),
+                );
+
+                let submit_fn: Rc<RefCell<dyn FnMut()>> = {
+                    let d_val = Rc::clone(&date_val);
+                    let t_val = Rc::clone(&time_val);
+                    let act = Rc::clone(&actions);
+                    Rc::new(RefCell::new(move || {
+                        let d = d_val.borrow().clone();
+                        let t = t_val.borrow().clone();
+                        if let Some(ts) = parse_go_to_datetime(&d, &t, offset) {
+                            act.borrow_mut().push(GoToAction::JumpTo(ts));
+                        } else {
+                            act.borrow_mut().push(GoToAction::JumpTo(i64::MIN));
+                        }
+                    }))
+                };
+
+                let d_change = Rc::clone(&date_val);
+                let d_submit = Rc::clone(&submit_fn);
+                let date_input = TextInput::new(init_date)
+                    .size(ControlSize::Sm)
+                    .placeholder("YYYY-MM-DD")
+                    .a11y_label(lang.text("widget.candlestick.go_to_date"))
+                    .mount_with(
+                        c,
+                        date_col,
+                        move |next| {
+                            *d_change.borrow_mut() = next;
+                        },
+                        move |_| {
+                            (d_submit.borrow_mut())();
+                        },
+                    )
+                    .text_node();
+
+                let t_change = Rc::clone(&time_val);
+                let t_submit = Rc::clone(&submit_fn);
+                let time_input = TextInput::new(init_time)
+                    .size(ControlSize::Sm)
+                    .placeholder("HH:MM")
+                    .a11y_label(lang.text("widget.candlestick.go_to_time"))
+                    .mount_with(
+                        c,
+                        time_col,
+                        move |next| {
+                            *t_change.borrow_mut() = next;
+                        },
+                        move |_| {
+                            (t_submit.borrow_mut())();
+                        },
+                    )
+                    .text_node();
+
+                let presets = [
+                    ("widget.candlestick.go_to_preset_1d", DAY_MS),
+                    ("widget.candlestick.go_to_preset_1w", DAY_MS * 7),
+                    ("widget.candlestick.go_to_preset_1m", DAY_MS * 30),
+                ];
+                for (key, delta) in presets {
+                    let target_ts = initial_ts_ms.saturating_sub(delta);
+                    let d_val = Rc::clone(&date_val);
+                    let t_val = Rc::clone(&time_val);
+                    let act = Rc::clone(&actions);
+                    Button::new(lang.text(key))
+                        .tone(ButtonTone::Secondary)
+                        .size(ControlSize::Xs)
+                        .mount_with(c, preset_row, move || {
+                            let (ds, ts) = format_date_time_inputs(target_ts, offset);
+                            *d_val.borrow_mut() = ds;
+                            *t_val.borrow_mut() = ts;
+                            act.borrow_mut().push(GoToAction::JumpTo(target_ts));
+                        });
+                }
+
+                let footer = c.mount_box(
+                    col,
+                    LayoutStyle::default()
+                        .row()
+                        .width_percent(1.0)
+                        .align_center()
+                        .justify_end()
+                        .gap(px(6.0), px(0.0)),
+                    VisualStyle::default(),
+                );
+                let cancel_act = Rc::clone(&actions);
+                Button::new(lang.text("common.cancel"))
+                    .tone(ButtonTone::Default)
+                    .size(ControlSize::Sm)
+                    .mount_with(c, footer, move || {
+                        cancel_act.borrow_mut().push(GoToAction::Dismiss);
+                    });
+                let ok_submit = Rc::clone(&submit_fn);
+                Button::new(lang.text("common.confirm"))
+                    .tone(ButtonTone::Primary)
+                    .size(ControlSize::Sm)
+                    .mount_with(c, footer, move || {
+                        (ok_submit.borrow_mut())();
+                    });
+
+                captured_out.set(Some((date_input, time_input, error_node)));
+            },
+            Some(Box::new(move |_, _| {
+                dis_act.borrow_mut().push(GoToAction::Dismiss);
+            })),
+        );
+
+    let (date_input, time_input, error_node) = captured.get()?;
     let _ = ctx.window.focus_node(date_input, false);
 
     Some(GoToPopoverHandle {
-        root: overlay,
-        popup_id,
+        popover,
         date_input,
         time_input,
         error_node,

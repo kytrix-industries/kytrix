@@ -15,7 +15,7 @@ use smol_str::SmolStr;
 use crate::{
     color::Color,
     math::{LogicalPoint, LogicalPx, LogicalRect, px},
-    style::{FontSlant, InheritedStyle},
+    style::{FontFamilyRole, FontSlant, InheritedStyle},
     text::edit::floor_boundary,
     tree::NodeId,
 };
@@ -40,6 +40,7 @@ macro_rules! def_text_style {
 }
 
 def_text_style! {
+    family_role: FontFamilyRole = FontFamilyRole::Sans,
     font_family: SmolStr = SmolStr::new_static("sans-serif"),
     font_size: LogicalPx = px(14.0),
     font_weight: u16 = 400,
@@ -64,6 +65,7 @@ macro_rules! ts_set {
 impl TextStyle {
     pub fn from_inherited(inh: &InheritedStyle) -> Self {
         Self {
+            family_role: inh.font_family_role,
             font_family: inh
                 .font_family
                 .clone()
@@ -77,7 +79,12 @@ impl TextStyle {
             ..Self::default()
         }
     }
+    pub fn tabular(mut self) -> Self {
+        self.tabular_nums = true;
+        self
+    }
     ts_set!(
+        with_family_role(family_role: FontFamilyRole),
         with_tabular_nums(tabular_nums: bool),
         with_color(color: Color),
         with_size(font_size: LogicalPx),
@@ -387,13 +394,13 @@ type CacheFields = (
     u16,
     i16,
     [u8; 4],
-    u8,
+    u16,
     Option<u32>,
     Option<u32>,
     u64,
 );
 type CacheKey = (SmolStr, SmolStr, CacheFields);
-type FastKey = (SmolStr, u16, u16, u16, FontSlant, bool);
+type FastKey = (SmolStr, FontFamilyRole, u16, u16, u16, FontSlant, bool);
 
 pub(crate) fn resolve_cap_height(cap_height: f32, scale: f32, fs: f32) -> f32 {
     if cap_height > 0.0 {
@@ -693,6 +700,23 @@ impl TextShaper {
         shaped
     }
 
+    fn fast_key(style: &TextStyle) -> FastKey {
+        let (fs, lh, _) = style_metrics(style);
+        (
+            style.font_family.clone(),
+            style.family_role,
+            (fs * 4.0).round() as u16,
+            (lh * 100.0).round() as u16,
+            style.font_weight,
+            style.font_slant,
+            style.tabular_nums,
+        )
+    }
+
+    pub(crate) fn insert_fast_table(&mut self, style: &TextStyle, table: Option<FastShaperTable>) {
+        self.fast_tables.insert(Self::fast_key(style), table);
+    }
+
     fn try_fast(
         &mut self,
         text: &str,
@@ -702,14 +726,7 @@ impl TextShaper {
         mw: Option<f32>,
     ) -> Option<ShapedParagraph> {
         let (fs, lh, _) = style_metrics(style);
-        let fk = (
-            style.font_family.clone(),
-            (fs * 4.0).round() as u16,
-            (lh * 100.0).round() as u16,
-            style.font_weight,
-            style.font_slant,
-            style.tabular_nums,
-        );
+        let fk = Self::fast_key(style);
         if !self.fast_tables.contains_key(&fk) {
             if self.fast_tables.len() >= 128 {
                 self.fast_tables.clear();
@@ -740,20 +757,6 @@ impl TextShaper {
                 mw,
                 [0.0, 0.5, 1.0][style.align as usize],
             )
-    }
-
-    #[cfg(test)]
-    pub(crate) fn insert_none_fast_table(&mut self, style: &TextStyle) {
-        let (fs, lh, _) = style_metrics(style);
-        let fk = (
-            style.font_family.clone(),
-            (fs * 4.0).round() as u16,
-            (lh * 100.0).round() as u16,
-            style.font_weight,
-            style.font_slant,
-            style.tabular_nums,
-        );
-        self.fast_tables.insert(fk, None);
     }
 
     fn cap_height(&mut self, font: &FontData, key: FontKey, fs: f32) -> f32 {
@@ -937,7 +940,10 @@ impl TextShaper {
         let mut b = p.1.ranged_builder(&mut p.0, text, 1.0, true);
         let slant = |s: FontSlant| [ParleyFontStyle::Normal, ParleyFontStyle::Italic][s as usize];
         for prop in [
-            StyleProperty::FontFamily(FontFamily::List(font_families(style.font_family.as_str()))),
+            StyleProperty::FontFamily(FontFamily::List(font_families(
+                style.font_family.as_str(),
+                style.family_role,
+            ))),
             StyleProperty::FontSize(fs),
             StyleProperty::FontWeight(FontWeight::new(style.font_weight as f32)),
             StyleProperty::FontStyle(slant(style.font_slant)),
@@ -995,7 +1001,8 @@ fn style_metrics(s: &TextStyle) -> (f32, f32, f32) {
     )
 }
 
-const FALLBACK_FAMILIES: &[FontFamilyName<'static>] = &[
+#[cfg(target_os = "windows")]
+const SANS_STACK: &[FontFamilyName<'static>] = &[
     FontFamilyName::Named(Cow::Borrowed("Segoe UI")),
     FontFamilyName::Named(Cow::Borrowed("Microsoft YaHei UI")),
     FontFamilyName::Named(Cow::Borrowed("Segoe UI Emoji")),
@@ -1003,16 +1010,67 @@ const FALLBACK_FAMILIES: &[FontFamilyName<'static>] = &[
     FontFamilyName::Generic(GenericFamily::SansSerif),
 ];
 
-fn font_families(primary: &str) -> Cow<'static, [FontFamilyName<'static>]> {
+#[cfg(target_os = "windows")]
+const MONO_STACK: &[FontFamilyName<'static>] = &[
+    FontFamilyName::Named(Cow::Borrowed("Cascadia Mono")),
+    FontFamilyName::Named(Cow::Borrowed("Consolas")),
+    FontFamilyName::Named(Cow::Borrowed("Microsoft YaHei UI")),
+    FontFamilyName::Named(Cow::Borrowed("Segoe UI Emoji")),
+    FontFamilyName::Generic(GenericFamily::Monospace),
+];
+
+#[cfg(target_os = "macos")]
+const SANS_STACK: &[FontFamilyName<'static>] = &[
+    FontFamilyName::Named(Cow::Borrowed(".AppleSystemUIFont")),
+    FontFamilyName::Named(Cow::Borrowed("SF Pro Text")),
+    FontFamilyName::Named(Cow::Borrowed("PingFang SC")),
+    FontFamilyName::Named(Cow::Borrowed("Apple Color Emoji")),
+    FontFamilyName::Named(Cow::Borrowed("Apple Symbols")),
+    FontFamilyName::Generic(GenericFamily::SansSerif),
+];
+
+#[cfg(target_os = "macos")]
+const MONO_STACK: &[FontFamilyName<'static>] = &[
+    FontFamilyName::Named(Cow::Borrowed("SF Mono")),
+    FontFamilyName::Named(Cow::Borrowed("Menlo")),
+    FontFamilyName::Named(Cow::Borrowed("PingFang SC")),
+    FontFamilyName::Named(Cow::Borrowed("Apple Color Emoji")),
+    FontFamilyName::Generic(GenericFamily::Monospace),
+];
+
+#[cfg(not(any(target_os = "windows", target_os = "macos")))]
+const SANS_STACK: &[FontFamilyName<'static>] = &[
+    FontFamilyName::Named(Cow::Borrowed("Inter")),
+    FontFamilyName::Named(Cow::Borrowed("Noto Sans")),
+    FontFamilyName::Named(Cow::Borrowed("Ubuntu")),
+    FontFamilyName::Named(Cow::Borrowed("Noto Sans CJK SC")),
+    FontFamilyName::Named(Cow::Borrowed("Noto Color Emoji")),
+    FontFamilyName::Generic(GenericFamily::SansSerif),
+];
+
+#[cfg(not(any(target_os = "windows", target_os = "macos")))]
+const MONO_STACK: &[FontFamilyName<'static>] = &[
+    FontFamilyName::Named(Cow::Borrowed("JetBrains Mono")),
+    FontFamilyName::Named(Cow::Borrowed("Noto Sans Mono")),
+    FontFamilyName::Named(Cow::Borrowed("Noto Sans CJK SC")),
+    FontFamilyName::Named(Cow::Borrowed("Noto Color Emoji")),
+    FontFamilyName::Generic(GenericFamily::Monospace),
+];
+
+fn font_families(primary: &str, role: FontFamilyRole) -> Cow<'static, [FontFamilyName<'static>]> {
+    let stack = match role {
+        FontFamilyRole::Sans => SANS_STACK,
+        FontFamilyRole::Mono => MONO_STACK,
+    };
     let head = match primary {
-        "sans-serif" | "system-ui" | "" => return Cow::Borrowed(FALLBACK_FAMILIES),
-        "monospace" => FontFamilyName::Generic(GenericFamily::Monospace),
+        "sans-serif" | "system-ui" | "" => return Cow::Borrowed(stack),
+        "monospace" => return Cow::Borrowed(MONO_STACK),
         "serif" => FontFamilyName::Generic(GenericFamily::Serif),
         custom => FontFamilyName::Named(Cow::Owned(custom.to_owned())),
     };
-    let mut out = Vec::with_capacity(FALLBACK_FAMILIES.len() + 1);
+    let mut out = Vec::with_capacity(stack.len() + 1);
     out.push(head);
-    out.extend_from_slice(FALLBACK_FAMILIES);
+    out.extend_from_slice(stack);
     Cow::Owned(out)
 }
 
@@ -1030,12 +1088,13 @@ fn build_fields(spans: &[TextSpan], s: &TextStyle, mw: Option<f32>) -> CacheFiel
             .hash(&mut h);
     }
     let (fs, lh, ls) = style_metrics(s);
-    let flags = (s.font_slant as u8)
-        | ((s.align as u8) << 1)
-        | ((s.wrap as u8) << 3)
-        | ((s.overflow as u8) << 5)
-        | (u8::from(s.tabular_nums) << 6)
-        | (u8::from(s.underline) << 7);
+    let flags = u16::from(s.font_slant as u8)
+        | (u16::from(s.align as u8) << 1)
+        | (u16::from(s.wrap as u8) << 3)
+        | (u16::from(s.overflow as u8) << 5)
+        | (u16::from(s.tabular_nums) << 6)
+        | (u16::from(s.underline) << 7)
+        | (u16::from(s.family_role as u8) << 8);
     (
         (fs * 4.0).round() as u16,
         s.font_weight,

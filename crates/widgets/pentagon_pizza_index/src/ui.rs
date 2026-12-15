@@ -18,8 +18,8 @@ use ui::{
     math::{LogicalEdges, LogicalPoint, px},
     runtime::types::Dispatcher,
     style::{LayoutStyle, VisualStyle},
-    text::shaper::{TextAlign, TextOverflow, TextStyle, TextWrap},
-    theme::{ControlSize, TextRole, Theme, blend_over},
+    text::shaper::{TextAlign, TextOverflow, TextWrap},
+    theme::{ControlSize, IconSize, TextRole, Theme, blend_over},
     tree::NodeId,
 };
 use widget::services::LanguageState;
@@ -41,11 +41,11 @@ pub struct ToolbarHandles {
 
 pub fn severity_color(level: DefconLevel, theme: &Theme) -> Color {
     match level {
-        DefconLevel::FadeOut => Color::hex(0x46C98E),
-        DefconLevel::DoubleTake => theme.palette.info,
-        DefconLevel::RoundHouse => theme.palette.warning,
-        DefconLevel::FastPace => Color::hex(0xF97316),
-        DefconLevel::ExerciseTerm => theme.palette.danger,
+        DefconLevel::FadeOut => theme.palette.success,
+        DefconLevel::DoubleTake => theme.palette.severity_scale[0],
+        DefconLevel::RoundHouse => theme.palette.severity_scale[1],
+        DefconLevel::FastPace => theme.palette.severity_scale[2],
+        DefconLevel::ExerciseTerm => theme.palette.severity_scale[3],
     }
 }
 
@@ -82,7 +82,7 @@ pub fn render_toolbar(
             .layout(
                 LayoutStyle::default()
                     .row()
-                    .height(ctx.theme.density.control_height(ControlSize::Xs))
+                    .height(ControlSize::Xs.height())
                     .padding(LogicalEdges::xy(px(6.0), px(0.0)))
                     .align_center()
                     .gap(px(4.0), px(0.0))
@@ -96,12 +96,12 @@ pub fn render_toolbar(
             Some(label.clone()),
         );
         Icon::new(IconName::Clock)
-            .size(px(11.0))
+            .icon_size(IconSize::Xs)
             .color(ctx.theme.palette.text_muted)
             .mount(ctx, pill);
         let mut style = ctx
             .theme
-            .text_style(TextRole::Micro, ctx.theme.palette.text_secondary);
+            .text_style(TextRole::NumericCompact, ctx.theme.palette.text_secondary);
         style.wrap = TextWrap::NoWrap;
         let text_node = ctx.mount_text_styled(
             pill,
@@ -184,7 +184,7 @@ pub fn render_body(
     };
 
     let accent = severity_color(reading.level, &ctx.theme);
-    let card_bg = blend_over(accent.with_opacity(0.055), palette.content);
+    let card_bg = blend_over(accent.with_opacity(0.055), palette.section_card);
 
     let card = ctx.mount_box(
         root,
@@ -195,7 +195,7 @@ pub fn render_body(
             .overflow_hidden(),
         VisualStyle::default()
             .with_background(card_bg)
-            .with_radius(ctx.theme.radius.panel)
+            .with_radius(ctx.theme.radius.md)
             .with_border(px(1.0), accent.with_opacity(0.34)),
     );
     let defcon_code = format_smolstr!("DEFCON {}", reading.level.number());
@@ -270,7 +270,7 @@ fn mount_header_row(
             .flex_shrink(0.0),
         VisualStyle::default()
             .with_background(accent.with_opacity(0.14))
-            .with_radius(ctx.theme.radius.control)
+            .with_radius(ctx.theme.radius.sm)
             .with_border(px(1.0), accent.with_opacity(0.45)),
     );
 
@@ -289,13 +289,9 @@ fn mount_header_row(
             .flex_shrink(0.0),
     );
 
-    let mut badge_style = TextStyle::default()
-        .with_size(px(11.0))
-        .with_weight(700)
-        .with_color(accent)
-        .with_tabular_nums(true)
-        .with_wrap(TextWrap::NoWrap);
-    badge_style.font_family = SmolStr::new_static("monospace");
+    let mut badge_style = ctx.theme.text_style(TextRole::NumericCompact, accent);
+    badge_style.font_weight = 700;
+    badge_style.wrap = TextWrap::NoWrap;
     ctx.mount_text_styled(
         badge,
         defcon_code,
@@ -303,8 +299,7 @@ fn mount_header_row(
         LayoutStyle::default().flex_shrink(0.0),
     );
 
-    let mut level_style = ctx.theme.text_style(TextRole::Label, accent);
-    level_style.font_weight = 600;
+    let mut level_style = ctx.theme.text_style(TextRole::PanelTitle, accent);
     level_style.wrap = TextWrap::NoWrap;
     ctx.mount_text_styled(
         row,
@@ -330,12 +325,9 @@ fn mount_hero_section(
         VisualStyle::default(),
     );
 
-    let mut title_style = TextStyle::default()
-        .with_size(px(20.0))
-        .with_weight(700)
-        .with_color(accent)
-        .with_wrap(TextWrap::Word);
-    title_style.line_height = 1.25;
+    let mut title_style = ctx.theme.text_style(TextRole::ModalTitle, accent);
+    title_style.font_weight = 700;
+    title_style.wrap = TextWrap::Word;
     ctx.mount_text_styled(
         hero,
         level.localized_title(lang),
@@ -397,16 +389,16 @@ fn mount_severity_ladder(
         let bar_visual = if is_current {
             VisualStyle::default()
                 .with_background(accent)
-                .with_radius(px(4.0))
+                .with_radius(ctx.theme.radius.sm)
                 .with_border(px(1.0), palette.text_primary.with_opacity(0.35))
         } else if reached {
             VisualStyle::default()
                 .with_background(accent.with_opacity(0.55))
-                .with_radius(px(4.0))
+                .with_radius(ctx.theme.radius.sm)
         } else {
             VisualStyle::default()
                 .with_background(palette.divider)
-                .with_radius(px(4.0))
+                .with_radius(ctx.theme.radius.sm)
         };
 
         ctx.mount_box(
@@ -422,7 +414,7 @@ fn mount_severity_ladder(
         } else {
             palette.text_dim
         };
-        let mut label_style = ctx.theme.text_style(TextRole::Micro, label_color);
+        let mut label_style = ctx.theme.text_style(TextRole::NumericCompact, label_color);
         label_style.font_weight = if is_current { 700 } else { 500 };
         label_style.align = TextAlign::Center;
         label_style.wrap = TextWrap::NoWrap;
@@ -469,7 +461,8 @@ fn mount_footer_metrics(
     );
     let mut observed_style = ctx
         .theme
-        .text_style(TextRole::Micro, palette.text_secondary);
+        .text_style(TextRole::Meta, palette.text_secondary)
+        .tabular();
     observed_style.wrap = TextWrap::NoWrap;
     observed_style.overflow = TextOverflow::Ellipsis;
     observed_style.max_lines = Some(1);
@@ -502,7 +495,10 @@ fn mount_footer_metrics(
     } else {
         format_smolstr!("{}/5", reading.level.severity_step())
     };
-    let mut meta_style = ctx.theme.text_style(TextRole::Micro, palette.text_muted);
+    let mut meta_style = ctx
+        .theme
+        .text_style(TextRole::Meta, palette.text_muted)
+        .tabular();
     meta_style.wrap = TextWrap::NoWrap;
     meta_style.overflow = TextOverflow::Ellipsis;
     meta_style.max_lines = Some(1);
@@ -513,7 +509,9 @@ fn mount_footer_metrics(
         LayoutStyle::default().min_width(px(0.0)).flex_shrink(1.0),
     );
 
-    let mut code_style = ctx.theme.text_style(TextRole::Micro, palette.text_dim);
+    let mut code_style = ctx
+        .theme
+        .text_style(TextRole::NumericCompact, palette.text_dim);
     code_style.wrap = TextWrap::NoWrap;
     ctx.mount_text_styled(
         meta_row,

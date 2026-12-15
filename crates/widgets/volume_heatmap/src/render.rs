@@ -3,6 +3,7 @@ use std::{cell::RefCell, rc::Rc};
 use market_model::VenueId;
 use smol_str::{SmolStr, format_smolstr};
 use ui::{
+    app::LocalLayer,
     controls::{
         button::{ButtonTone, IconButton},
         select::{Select, SelectOption},
@@ -149,7 +150,7 @@ pub fn render_toolbar(
         });
 
     ctx.set_a11y(
-        trigger,
+        trigger.root(),
         accesskit::Role::ComboBox,
         format_smolstr!(
             "{}: {current_label}",
@@ -349,7 +350,7 @@ pub fn render_body(
         VisualStyle::default(),
     );
     ctx.window.set_pointer_transparent(tooltip_layer, true);
-    ctx.set_z_index(tooltip_layer, 110);
+    ctx.set_local_layer(tooltip_layer, LocalLayer::Hud);
 
     handles.treemap_root = Some(treemap_root);
     handles.tooltip_layer = Some(tooltip_layer);
@@ -439,11 +440,15 @@ fn apply_tile_hover_style(
             if is_hovered {
                 palette.control
             } else {
-                palette.content
+                palette.section_card
             }
         }
     };
-    let radius = px((r.size.width.value().min(r.size.height.value()) * 0.2).min(4.0));
+    let radius = if r.size.width.value().min(r.size.height.value()) < 14.0 {
+        ctx.theme.radius.xs
+    } else {
+        ctx.theme.radius.sm
+    };
     let visual = VisualStyle::default()
         .with_background(bg)
         .with_border(

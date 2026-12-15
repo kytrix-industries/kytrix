@@ -326,7 +326,7 @@ impl Widget for PredictionMarketWidget {
                 .justify_between()
                 .gap(px(6.0), px(0.0))
                 .overflow_hidden(),
-            VisualStyle::default().with_background(palette.content),
+            VisualStyle::default().with_background(palette.section_card),
         );
 
         let book_content = ctx.ui.mount_box(
@@ -1185,7 +1185,7 @@ impl PredictionMarketWidget {
         );
         ui.set_visual_style(
             self.book_header_bar,
-            VisualStyle::default().with_background(palette.content),
+            VisualStyle::default().with_background(palette.section_card),
         );
     }
 
@@ -1270,7 +1270,7 @@ impl PredictionMarketWidget {
                 event_wake.wake();
             });
         ctx.ui.set_a11y(
-            event_btn,
+            event_btn.root(),
             accesskit::Role::Button,
             format_smolstr!(
                 "{}: {event_full_label}",
@@ -1303,7 +1303,7 @@ impl PredictionMarketWidget {
                 wake_select_range.wake();
             });
         ctx.ui.set_a11y(
-            range_trigger,
+            range_trigger.root(),
             accesskit::Role::ComboBox,
             format_smolstr!(
                 "{}: {range_current}",
@@ -1340,7 +1340,7 @@ impl PredictionMarketWidget {
                         wake_toggle_book.wake();
                     });
                 ctx.ui
-                    .set_a11y(btn, accesskit::Role::Button, book_label, None);
+                    .set_a11y(btn.root(), accesskit::Role::Button, book_label, None);
             }
         }
     }
@@ -1407,7 +1407,7 @@ impl PredictionMarketWidget {
                     wake_select.wake();
                 });
             ctx.ui.set_a11y(
-                trigger,
+                trigger.root(),
                 accesskit::Role::ComboBox,
                 format_smolstr!(
                     "{}: {}",
@@ -1443,7 +1443,7 @@ impl PredictionMarketWidget {
                 wake_select.wake();
             });
         ctx.ui.set_a11y(
-            trigger,
+            trigger.root(),
             accesskit::Role::ComboBox,
             format_smolstr!(
                 "{}: {}",
@@ -1475,7 +1475,7 @@ impl PredictionMarketWidget {
         ctx.ui.mount_text(
             left,
             ctx.text("widget.prediction_market.book.title"),
-            TextRole::Label,
+            TextRole::PanelTitle,
             ctx.ui.theme.palette.text_primary,
             LayoutStyle::default().flex_shrink(0.0),
         );
@@ -1525,7 +1525,7 @@ impl PredictionMarketWidget {
                 wake_select.wake();
             });
         ctx.ui.set_a11y(
-            trigger,
+            trigger.root(),
             accesskit::Role::ComboBox,
             format_smolstr!(
                 "{}: {current_label}",
@@ -1571,18 +1571,22 @@ impl PredictionMarketWidget {
                     .flex_shrink(0.0),
                 VisualStyle::default()
                     .with_background(color)
-                    .with_radius(px(4.0)),
+                    .with_radius(ctx.ui.theme.radius.pill),
             );
             let short = truncate_chars(&line.label, 12);
             let label = match line.latest {
                 Some(prob) => format_smolstr!("{short} {:.0}%", fraction_to_percent(prob)),
                 None => short,
             };
-            ctx.ui.mount_text(
+            let leg_style = ctx
+                .ui
+                .theme
+                .text_style(TextRole::Meta, ctx.ui.theme.palette.text_secondary)
+                .tabular();
+            ctx.ui.mount_text_styled(
                 item,
                 label,
-                TextRole::Micro,
-                ctx.ui.theme.palette.text_secondary,
+                leg_style,
                 LayoutStyle::default().flex_shrink(0.0),
             );
         }
@@ -1596,7 +1600,7 @@ impl PredictionMarketWidget {
             ctx.ui.mount_text(
                 self.legend_bar,
                 more,
-                TextRole::Micro,
+                TextRole::Meta,
                 ctx.ui.theme.palette.text_muted,
                 LayoutStyle::default().flex_shrink(0.0),
             );
@@ -1664,7 +1668,7 @@ impl PredictionMarketWidget {
         );
 
         let muted = ctx.ui.theme.palette.text_muted;
-        let mut y_style = ctx.ui.theme.text_style(TextRole::Micro, muted);
+        let mut y_style = ctx.ui.theme.text_style(TextRole::NumericCompact, muted);
         y_style.align = TextAlign::End;
         y_style.wrap = TextWrap::NoWrap;
         y_style.max_lines = Some(1);
@@ -1688,7 +1692,7 @@ impl PredictionMarketWidget {
             );
         }
 
-        let mut x_style = ctx.ui.theme.text_style(TextRole::Micro, muted);
+        let mut x_style = ctx.ui.theme.text_style(TextRole::NumericCompact, muted);
         x_style.align = TextAlign::Center;
         x_style.wrap = TextWrap::NoWrap;
         x_style.overflow = TextOverflow::Clip;
@@ -1754,7 +1758,7 @@ impl PredictionMarketWidget {
             .parent(self.header_slot)
             .and_then(|hdr| ui.window.node_geometry(hdr))
             .map(|g| g.world_rect.origin.y.value() + g.world_rect.size.height.value())
-            .unwrap_or_else(|| ui.theme.density.header_height.value() + 1.0);
+            .unwrap_or_else(|| ui.theme.chrome.pane_header.value() + 1.0);
         let market_bar_h = if self.has_market_bar() {
             MARKET_BAR_HEIGHT
         } else {
@@ -1910,9 +1914,15 @@ impl PredictionMarketWidget {
                 .overflow_hidden(),
             VisualStyle::default(),
         );
-        let mut start_style = ctx.ui.theme.text_style(TextRole::Micro, palette.text_muted);
+        let mut start_style = ctx
+            .ui
+            .theme
+            .text_style(TextRole::CompactLabel, palette.text_muted);
         start_style.align = TextAlign::Start;
-        let mut end_style = ctx.ui.theme.text_style(TextRole::Micro, palette.text_muted);
+        let mut end_style = ctx
+            .ui
+            .theme
+            .text_style(TextRole::CompactLabel, palette.text_muted);
         end_style.align = TextAlign::End;
 
         let p_lbl = ctx.text("widget.prediction_market.book.price");
@@ -2014,7 +2024,7 @@ impl PredictionMarketWidget {
                 .gap(px(8.0), px(0.0))
                 .overflow_hidden(),
             VisualStyle::default()
-                .with_background(palette.content)
+                .with_background(palette.section_card)
                 .with_border(px(1.0), palette.divider),
         );
         ctx.ui.set_a11y(
@@ -2036,11 +2046,15 @@ impl PredictionMarketWidget {
             })
             .unwrap_or_else(|| SmolStr::new_static(""));
         if !last_text.is_empty() {
-            ctx.ui.mount_text(
+            let last_style = ctx
+                .ui
+                .theme
+                .text_style(TextRole::Meta, palette.text_primary)
+                .tabular();
+            ctx.ui.mount_text_styled(
                 spread_bar,
                 last_text,
-                TextRole::Micro,
-                palette.text_primary,
+                last_style,
                 LayoutStyle::default().flex_shrink(0.0),
             );
         }
@@ -2050,11 +2064,15 @@ impl PredictionMarketWidget {
                 "widget.prediction_market.book.spread",
                 spread = spread
             );
-            ctx.ui.mount_text(
+            let spread_style = ctx
+                .ui
+                .theme
+                .text_style(TextRole::Meta, palette.text_muted)
+                .tabular();
+            ctx.ui.mount_text_styled(
                 spread_bar,
                 spread_label,
-                TextRole::Micro,
-                palette.text_muted,
+                spread_style,
                 LayoutStyle::default().flex_shrink(0.0),
             );
         }
@@ -2115,7 +2133,7 @@ impl PredictionMarketWidget {
     }
 
     fn compute_book_side_capacity(&self, ui: &UiContext<'_>) -> usize {
-        let row_h = ui.theme.density.row_height.value().max(18.0);
+        let row_h = ui.theme.chrome.row_height.value().max(18.0);
         let content_h = ui
             .window
             .node_geometry(self.book_content)
@@ -2124,7 +2142,7 @@ impl PredictionMarketWidget {
             .unwrap_or_else(|| {
                 let vp_h = ui.window.viewport().height.value();
                 let pane_h =
-                    ui.theme.density.header_height.value() + MARKET_BAR_HEIGHT + LEGEND_BAR_HEIGHT;
+                    ui.theme.chrome.pane_header.value() + MARKET_BAR_HEIGHT + LEGEND_BAR_HEIGHT;
                 let avail = (vp_h - pane_h).max(MIN_BOOK_HEIGHT);
                 (avail * clamp_order_book_ratio(self.config.order_book_ratio) - BOOK_HEADER_HEIGHT)
                     .max(40.0)

@@ -76,7 +76,6 @@ impl EventHandleSlot {
         }
     }
 
-    #[cfg(test)]
     pub(crate) fn empty() -> Self {
         Self {
             raw: Mutex::new(None),
@@ -178,12 +177,10 @@ impl Win32EventLoop {
         &self.dispatcher
     }
 
-    #[cfg(test)]
     pub fn wake_event_raw(&self) -> usize {
         self.wake_event.0 as usize
     }
 
-    #[cfg(test)]
     pub fn close_event_raw(&self) -> usize {
         self.close_event.0 as usize
     }

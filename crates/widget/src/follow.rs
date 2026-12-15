@@ -2,7 +2,7 @@ use std::collections::VecDeque;
 
 use market_model::InstrumentSelection;
 use smol_str::SmolStr;
-use ui::{color::Color, kit::icon::IconName};
+use ui::{color::Color, kit::icon::IconName, theme::Theme};
 
 use crate::identity::{FollowGroup, PaneId};
 
@@ -14,23 +14,13 @@ pub struct FollowGroupBadgeColors {
     pub dot: Color,
 }
 
-pub fn follow_group_colors(group: FollowGroup) -> FollowGroupBadgeColors {
-    let accent = match group.number() {
-        1 => Color::hex(0x66D2FF),
-        2 => Color::hex(0x56E0AA),
-        3 => Color::hex(0xFCD052),
-        4 => Color::hex(0xFF9FB0),
-        5 => Color::hex(0xCAB6FF),
-        6 => Color::hex(0xFFAC66),
-        7 => Color::hex(0x4EE2CF),
-        8 => Color::hex(0xF5A3FF),
-        _ => Color::hex(0xDDD6C7),
-    };
+pub fn follow_group_colors(theme: &Theme, group: FollowGroup) -> FollowGroupBadgeColors {
+    let entry = theme.palette.follow_groups[group.index()];
     FollowGroupBadgeColors {
-        foreground: accent,
-        background: accent.with_opacity(0.06),
-        border: accent.with_opacity(0.34),
-        dot: accent,
+        foreground: entry.foreground,
+        background: entry.background,
+        border: entry.border,
+        dot: entry.dot,
     }
 }
 

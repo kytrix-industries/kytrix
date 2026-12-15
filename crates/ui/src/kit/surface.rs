@@ -7,7 +7,7 @@ use crate::{
     kit::{context::UiContext, icon::IconName},
     math::{CornerRadii, LogicalEdges, LogicalPoint, LogicalPx, px},
     style::{Clip, LayoutStyle, VisualStyle},
-    theme::{SurfaceRole, TextRole, Theme},
+    theme::{IconSize, SurfaceRole, TextRole, Theme},
     tree::NodeId,
 };
 
@@ -23,8 +23,8 @@ impl CanvasRoot {
 }
 
 macro_rules! surface_box {
-    ($name:ident, $def:expr, $($f:ident : $t:ty = $v:expr => $sk:ident),* ; $mount:expr) => {
-        pub struct $name { pub layout: LayoutStyle, $(pub $f: $t,)* }
+    ($vis:vis $name:ident, $def:expr, $($f:ident : $t:ty = $v:expr => $sk:ident),* ; $mount:expr) => {
+        $vis struct $name { pub layout: LayoutStyle, $(pub $f: $t,)* }
         impl Default for $name { fn default() -> Self { Self::new() } }
         impl $name {
             pub fn new() -> Self { Self { layout: $def, $($f: $v,)* } }
@@ -37,24 +37,16 @@ macro_rules! surface_box {
     };
 }
 
-surface_box!(GlassPanel, LayoutStyle::default().column(), ; |s, ctx, parent| {
+surface_box!(pub GlassPanel, LayoutStyle::default().column(), ; |s, ctx, parent| {
     let mut l = s.layout.clone();
-    l.clip = Clip::Rounded(CornerRadii::all(ctx.theme.radius.panel));
+    l.clip = Clip::Rounded(CornerRadii::all(ctx.theme.radius.md));
     let n = ctx.mount_surface(parent, SurfaceRole::GlassPanel, l);
     ctx.set_a11y(n, accesskit::Role::Group, "panel", None);
     n
 });
 
-surface_box!(GlassOverlay, LayoutStyle::default().column(), z_index: i32 = 50 => const; |s, ctx, parent| {
-    let mut l = s.layout.clone();
-    l.clip = Clip::Rounded(CornerRadii::all(ctx.theme.radius.overlay));
-    let n = ctx.mount_surface(parent, SurfaceRole::GlassOverlay, l);
-    ctx.set_z_index(n, s.z_index);
-    n
-});
-
-surface_box!(ContentBox, LayoutStyle::default().row(), ; |s, ctx, parent| {
-    ctx.mount_surface(parent, SurfaceRole::Content, s.layout.clone())
+surface_box!(pub ContentBox, LayoutStyle::default().row(), ; |s, ctx, parent| {
+    ctx.mount_surface(parent, SurfaceRole::SectionCard, s.layout.clone())
 });
 
 pub struct Separator {
@@ -208,11 +200,11 @@ impl EmptyState {
                 .fill()
                 .align_center()
                 .justify_center()
-                .padding(LogicalEdges::all(sp.xl))
+                .padding(LogicalEdges::all(sp.lg))
                 .gap(sp.sm, sp.sm),
         );
         if let Some(icon) = self.icon {
-            ctx.icon(b, icon, 20.0, p.text_muted);
+            ctx.icon(b, icon, IconSize::Md.px().0, p.text_muted);
         }
         ctx.text(
             b,

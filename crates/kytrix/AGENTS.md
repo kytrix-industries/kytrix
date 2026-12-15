@@ -1,0 +1,25 @@
+# crates/kytrix AGENTS.md
+
+## 1. 宪法遵循义务
+
+`crates/kytrix` 作为桌面外壳层（TitleBar、StatusBar、ToastHost、Settings、Selectors、Updater），必须严格遵守 `docs/ui/00-constitution.md` 至 `docs/ui/05-shell-and-panes.md`：
+
+* **外壳表面与高度**：
+  * `TitleBar`（`theme.chrome.titlebar` = `36px`，内部控件 `ControlSize::Xs = 24px`）与 `StatusBar`（`theme.chrome.status_bar` = `24px`）根表面必须使用 `SurfaceRole::ShellBar`。
+  * 昼夜环境光背板统一调用 `theme.circadian_backdrop(...)`，`chrome/backdrop.rs` 严禁保留裸 RGB/Hex 常量。
+  * 连接/健康/校验状态徽章与提示必须使用 `BadgeTone::Success` / `theme.palette.success`（严禁借用 `BadgeTone::Up` / `market_up` 表示连接成功）。
+* **弹窗、设置与选择器规范**：
+  * 全部模态窗口（Settings、Trading/Prediction Selectors、Updater、Workspace Recovery）必须使用 `ModalShell`（预设 `Confirm 400px` / `Form 520–640px` / `SplitPicker 760–960px`，`44px` 头部 + `X` + `16px` 内边距 + 可选 `48px` 页脚）或 `ConfirmDialog`。
+  * 全部弹出面板（`venues_popover`, `workspace_popover`, `StatusBar` 弹出层）必须使用 `ui::controls::overlay::Popover`。
+  * 设置页统一采用 `SectionCard` + `SettingRow`（右对齐定宽 `Select` `<12`、`Combobox` `>=12`、`RadioGroup` 或 `Switch`）；禁止在 `SettingRow` 中使用 `SegmentedControl`，禁止保留内联展开假下拉（`mount_dropdown_trigger`/`mount_dropdown_list`）或残缺密码框（`mount_secret_field`，统一改用原生遮罩 `SecretInput`）。
+* **非阻塞反馈与全局快捷键路由**：
+  * 异步保存/网络错误统一路由至右下角 `StatusBar` 上方的 `ToastHost`（最多 3 条、不抢占焦点）、`AlertBanner` 或 `FormField` 行内错误，禁止阻塞式 `SaveError` 对话框（`mount_save_error_dialog`）。
+  * `ShellApp::handle_global_shortcut` 在任意 `OverlayPortal` 浮层打开时不得提前吞掉 `KeyCode::Escape`，必须交由 `window.handle_input` 逐层弹出最顶层浮层并恢复焦点。
+* **零裸 Token 与图标边界**：
+  * 生产代码严禁出现裸 `Color::*`、裸字体大小/族、裸 `px(...)` 圆角、`Density` / `UiDensity` 及被锁定的底层弹窗 API。
+  * 仅 `crates/kytrix/src/brand.rs` 允许加载仓库顶层 `assets/branding/kytrix_*.svg` 品牌标识（`crates/ui/assets/branding/` 仅存放交易场所/venue 标识）；其余 UI 图标一律通过 `ui::kit::icon::IconName` 使用。
+
+## 2. 工程与审计门禁
+
+* 零注释：所有 `.rs` 文件严禁任何注释。
+* 验收必过：`cargo +nightly fmt --all -- --check`、`cargo +nightly clippy --workspace --all-targets -- -D warnings`、`cargo xtask ui-audit`、`cargo test -p kytrix`。

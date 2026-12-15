@@ -36,7 +36,6 @@ use order_book::{
         AdaptiveGroupingState, TARGET_MAX_OPTIONS, build_adaptive_ladder, effective_min_step,
         format_step_text, is_exact_multiple,
     },
-    hover_card::{HOVER_CARD_HEIGHT_PX, HOVER_CARD_WIDTH_PX, compute_card_origin},
 };
 use smol_str::SmolStr;
 use time::UtcOffset;
@@ -44,7 +43,7 @@ use ui::{
     event::Modifiers,
     headless::HeadlessBackend,
     math::{LogicalRect, LogicalSize, ScaleFactor, px},
-    theme::{Density, MarketColorScheme},
+    theme::MarketColorScheme,
 };
 use widget::{
     prelude::*,
@@ -1489,31 +1488,6 @@ fn body_top_toolbar_per_tab_isolation_and_display_modes() {
 
 #[test]
 fn range_mirror_hover_stability_under_live_deltas_scroll_rank_and_floating_card() {
-    let card_sz = LogicalSize::new(px(HOVER_CARD_WIDTH_PX), px(HOVER_CARD_HEIGHT_PX));
-    let vp = LogicalSize::new(px(1280.0), px(800.0));
-    let row_r = LogicalRect::new(px(500.0), px(300.0), px(320.0), px(26.0));
-    let left_o = compute_card_origin(
-        LogicalRect::new(px(500.0), px(40.0), px(320.0), px(700.0)),
-        row_r,
-        vp,
-        card_sz,
-    );
-    assert!(left_o.x.value() + HOVER_CARD_WIDTH_PX <= 500.0);
-    let right_o = compute_card_origin(
-        LogicalRect::new(px(10.0), px(40.0), px(320.0), px(700.0)),
-        LogicalRect::new(px(10.0), px(300.0), px(320.0), px(26.0)),
-        vp,
-        card_sz,
-    );
-    assert!(right_o.x.value() >= 330.0);
-    let inside_o = compute_card_origin(
-        LogicalRect::new(px(0.0), px(0.0), px(1280.0), px(800.0)),
-        LogicalRect::new(px(0.0), px(300.0), px(1280.0), px(26.0)),
-        vp,
-        card_sz,
-    );
-    assert!(inside_o.y.value() + HOVER_CARD_HEIGHT_PX <= 300.0);
-
     let route = spot_route();
     let (btc_key, btc_info) = spot_listing(&route, "BTC", "USDT", "BTCUSDT", "1", "1");
     let btc_sel = InstrumentSelection::new(btc_key.clone());
@@ -1620,8 +1594,8 @@ fn range_mirror_hover_stability_under_live_deltas_scroll_rank_and_floating_card(
     let row_h = harness
         .host
         .current_theme(harness.headless.reactive_mut())
-        .density
-        .row_height
+        .chrome
+        .compact_row_height
         .value();
 
     let hover_x = bids_list.x + bids_list.width * 0.5;
@@ -1636,7 +1610,7 @@ fn range_mirror_hover_stability_under_live_deltas_scroll_rank_and_floating_card(
 
     let (ask_veil, ask_edge, ask_line) = view.hover_nodes(BookSide::Ask);
     let (bid_veil, bid_edge, bid_line) = view.hover_nodes(BookSide::Bid);
-    let card_root = view.hover_card_node();
+    let card_root = view.hover_card_node().expect("hover card node");
 
     let bid_veil_m = harness.window().node_motion(bid_veil);
     let ask_veil_m = harness.window().node_motion(ask_veil);
@@ -1676,10 +1650,10 @@ fn range_mirror_hover_stability_under_live_deltas_scroll_rank_and_floating_card(
 
     assert!(harness.window().visual_style(card_root).unwrap().opacity > 0.99);
     assert!(harness.window().is_pointer_transparent(card_root));
-    let card_tx = harness.window().node_motion(card_root).translate.x;
+    let card_rect = harness.rect_of(card_root);
     assert!(
-        card_tx + HOVER_CARD_WIDTH_PX <= bids_list.x,
-        "hover summary card must dock cleanly to left outside right-hand pane: tx={card_tx} pane_x={}",
+        card_rect.origin.x.value() + card_rect.size.width.value() <= bids_list.x + 1.0,
+        "hover summary card must dock cleanly to left outside right-hand pane: card={card_rect:?} pane_x={}",
         bids_list.x
     );
     assert_contains_text(harness.window(), "998");
@@ -1812,6 +1786,16 @@ fn range_mirror_hover_stability_under_live_deltas_scroll_rank_and_floating_card(
         "scrolled hover must match true book rank, got {:?}",
         scrolled_hover
     );
+    let scrolled_card = order_book_view(&harness)
+        .hover_card_node()
+        .expect("scrolled hover card");
+    assert!(
+        harness
+            .window()
+            .node_motion(scrolled_card)
+            .opacity
+            .is_some_and(|op| op > 0.0)
+    );
     let expected_ask_mirror_h = ((scrolled_hover.rank + 1) as f32 * row_h).min(asks_list.height);
     let actual_ask_mirror_h = harness
         .window()
@@ -1826,9 +1810,22 @@ fn range_mirror_hover_stability_under_live_deltas_scroll_rank_and_floating_card(
     harness.hover(10.0, 10.0);
     harness.pump_frames(2, 16.6);
     assert!(order_book_view(&harness).active_hover().is_none());
+    assert!(order_book_view(&harness).hover_card_node().is_none());
     assert_eq!(harness.window().node_motion(bid_veil).opacity, Some(0.0));
     assert_eq!(harness.window().node_motion(ask_veil).opacity, Some(0.0));
-    assert!(harness.window().visual_style(card_root).unwrap().opacity < 0.01);
+    assert!(
+        harness
+            .window()
+            .node_motion(scrolled_card)
+            .opacity
+            .is_none_or(|op| op < 1.0)
+    );
+    harness.pump_until_idle(40);
+    assert!(harness.window().is_alive(scrolled_card));
+    assert_eq!(
+        harness.window().node_motion(scrolled_card).opacity,
+        Some(0.0)
+    );
     assert_no_visible_text_overlap(harness.window());
 }
 
@@ -2721,16 +2718,7 @@ fn fractional_dpi_depth_bars_and_hover_align_with_text_rows_across_all_ranks() {
         h.visible_texts().iter().any(|t| t == "47566")
     });
 
-    for (dpr, density) in [
-        (1.25f32, Density::Compact),
-        (1.50f32, Density::Compact),
-        (1.75f32, Density::Compact),
-        (1.25f32, Density::Balanced),
-        (1.25f32, Density::Comfortable),
-        (2.00f32, Density::Compact),
-        (1.00f32, Density::Compact),
-    ] {
-        harness.set_density(density);
+    for dpr in [1.00f32, 1.25, 1.50, 1.75, 2.00] {
         harness.headless.resize_window(
             harness.win,
             LogicalSize::new(px(900.0), px(1360.0)),
@@ -2765,11 +2753,11 @@ fn fractional_dpi_depth_bars_and_hover_align_with_text_rows_across_all_ranks() {
                 let bar_cy = bar_r[1] + bar_r[3] * 0.5;
                 assert!(
                     (bar_cy - row_cy).abs() <= 0.1,
-                    "dpr={dpr} density={density:?} ask slot={slot} vertical drift: bar_cy={bar_cy} row_cy={row_cy} bar_r={bar_r:?} row_r={row_r:?}"
+                    "dpr={dpr} ask slot={slot} vertical drift: bar_cy={bar_cy} row_cy={row_cy} bar_r={bar_r:?} row_r={row_r:?}"
                 );
                 assert!(
                     row_r.origin.y.value() >= asks_list.y - 0.1,
-                    "dpr={dpr} density={density:?} ask slot={slot} clipped above slot: row_top={} slot_top={}",
+                    "dpr={dpr} ask slot={slot} clipped above slot: row_top={} slot_top={}",
                     row_r.origin.y.value(),
                     asks_list.y
                 );
@@ -2790,18 +2778,18 @@ fn fractional_dpi_depth_bars_and_hover_align_with_text_rows_across_all_ranks() {
                 let bar_cy = bar_r[1] + bar_r[3] * 0.5;
                 assert!(
                     (bar_cy - row_cy).abs() <= 0.1,
-                    "dpr={dpr} density={density:?} bid slot={slot} vertical drift: bar_cy={bar_cy} row_cy={row_cy} bar_r={bar_r:?} row_r={row_r:?}"
+                    "dpr={dpr} bid slot={slot} vertical drift: bar_cy={bar_cy} row_cy={row_cy} bar_r={bar_r:?} row_r={row_r:?}"
                 );
                 assert!(
                     row_r.origin.y.value() + row_r.size.height.value()
                         <= bids_list.y + bids_list.height + 0.1,
-                    "dpr={dpr} density={density:?} bid slot={slot} clipped below slot"
+                    "dpr={dpr} bid slot={slot} clipped below slot"
                 );
             }
         }
         assert!(
             ask_count >= 15 && bid_count >= 15,
-            "dpr={dpr} density={density:?} expected deep visible ladder, got asks={ask_count} bids={bid_count}"
+            "dpr={dpr} expected deep visible ladder, got asks={ask_count} bids={bid_count}"
         );
 
         let target_slot = ask_count.min(bid_count) - 1;
@@ -2837,7 +2825,7 @@ fn fractional_dpi_depth_bars_and_hover_align_with_text_rows_across_all_ranks() {
         assert_eq!(active.side, BookSide::Bid);
         assert_eq!(
             active.rank, target_slot,
-            "dpr={dpr} density={density:?} hover hit-test rank mismatch"
+            "dpr={dpr} hover hit-test rank mismatch"
         );
 
         let bid_edge_r = harness
@@ -2874,12 +2862,12 @@ fn fractional_dpi_depth_bars_and_hover_align_with_text_rows_across_all_ranks() {
         assert!(
             (bid_edge_r[1] - bid_row_last.origin.y.value()).abs() <= 0.1
                 && (bid_edge_r[3] - bid_row_last.size.height.value()).abs() <= 0.1,
-            "dpr={dpr} density={density:?} bid edge hover misaligned: edge={bid_edge_r:?} row={bid_row_last:?}"
+            "dpr={dpr} bid edge hover misaligned: edge={bid_edge_r:?} row={bid_row_last:?}"
         );
         assert!(
             (ask_edge_r[1] - ask_row_last.origin.y.value()).abs() <= 0.1
                 && (ask_edge_r[3] - ask_row_last.size.height.value()).abs() <= 0.1,
-            "dpr={dpr} density={density:?} ask mirror edge hover misaligned: edge={ask_edge_r:?} row={ask_row_last:?}"
+            "dpr={dpr} ask mirror edge hover misaligned: edge={ask_edge_r:?} row={ask_row_last:?}"
         );
         let expected_bid_range_h = bid_row_last.origin.y.value() + bid_row_last.size.height.value()
             - bid_row_0.origin.y.value();
@@ -2888,12 +2876,12 @@ fn fractional_dpi_depth_bars_and_hover_align_with_text_rows_across_all_ranks() {
         assert!(
             (bid_veil_r[1] - bid_row_0.origin.y.value()).abs() <= 0.1
                 && (bid_veil_r[3] - expected_bid_range_h).abs() <= 0.1,
-            "dpr={dpr} density={density:?} bid veil misaligned"
+            "dpr={dpr} bid veil misaligned"
         );
         assert!(
             (ask_veil_r[1] - ask_row_last.origin.y.value()).abs() <= 0.1
                 && (ask_veil_r[3] - expected_ask_range_h).abs() <= 0.1,
-            "dpr={dpr} density={density:?} ask mirror veil misaligned"
+            "dpr={dpr} ask mirror veil misaligned"
         );
         assert!(
             (bid_line_r[1] + bid_line_r[3]

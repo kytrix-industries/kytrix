@@ -25,7 +25,7 @@ use ui::{
     event::InputKind,
     headless::HeadlessBackend,
     math::{LogicalSize, px},
-    theme::{Density, MarketColorScheme},
+    theme::MarketColorScheme,
 };
 use widget::{
     prelude::*,
@@ -689,10 +689,6 @@ fn theme_market_scheme_locale_warm_cache_resize_and_standard_ui_gates() {
     let img_asia = harness.readback();
     assert_region_changed(&img_intl, &img_asia, chart_rect, 0.004);
     set_market_scheme(&mut harness, MarketColorScheme::International);
-
-    harness.set_density(Density::Compact);
-    assert_no_visible_text_overlap(harness.window());
-    harness.set_density(Density::Balanced);
 
     harness.set_language(Locale::ZhCn);
     assert_contains_text(harness.window(), "日期");

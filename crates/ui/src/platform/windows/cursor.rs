@@ -1,7 +1,5 @@
 use std::sync::OnceLock;
 
-#[cfg(test)]
-use windows::Win32::UI::WindowsAndMessaging::SetCursor;
 use windows::{
     Win32::{
         Graphics::Gdi::{
@@ -13,15 +11,13 @@ use windows::{
             WindowsAndMessaging::{
                 CreateIconIndirect, DestroyIcon, HCURSOR, HICON, ICONINFO, IDC_ARROW, IDC_CROSS,
                 IDC_HAND, IDC_IBEAM, IDC_NO, IDC_SIZEALL, IDC_SIZENESW, IDC_SIZENS, IDC_SIZENWSE,
-                IDC_SIZEWE, LoadCursorW, SM_CXCURSOR,
+                IDC_SIZEWE, LoadCursorW, SM_CXCURSOR, SetCursor,
             },
         },
     },
     core::{BOOL, PCWSTR},
 };
 
-#[cfg(test)]
-use crate::resources::DecodedImage;
 use crate::{
     color::{linear_to_srgb_u8, srgb_u8_to_linear},
     math::ScaleFactor,
@@ -79,25 +75,6 @@ fn parsed_row_resize_svg() -> &'static ParsedSvg {
         ParsedSvg::parse(ROW_RESIZE_SVG_SOURCE.as_bytes())
             .expect("embedded row-resize cursor svg must parse")
     })
-}
-
-#[cfg(test)]
-pub(crate) fn rasterize_custom_cursors(size_px: u32) -> (DecodedImage, DecodedImage) {
-    (
-        parsed_grab_svg()
-            .rasterize(size_px, size_px)
-            .expect("grab cursor raster"),
-        parsed_grabbing_svg()
-            .rasterize(size_px, size_px)
-            .expect("grabbing cursor raster"),
-    )
-}
-
-#[cfg(test)]
-pub(crate) fn rasterize_row_resize_cursor(size_px: u32) -> DecodedImage {
-    parsed_row_resize_svg()
-        .rasterize(size_px, size_px)
-        .expect("row-resize cursor raster")
 }
 
 pub(crate) fn linear_premul_rgba_to_srgb_premul_bgra(src: &[u8], dst: &mut [u8]) {
@@ -244,7 +221,6 @@ impl Win32CursorBank {
         }
     }
 
-    #[cfg(test)]
     pub(crate) fn apply(&mut self, cursor: Cursor, scale: ScaleFactor) {
         let handle = self.resolve(cursor, scale);
         unsafe {
@@ -253,12 +229,6 @@ impl Win32CursorBank {
         self.drain_retired();
     }
 
-    #[cfg(test)]
-    pub(crate) const fn cached_custom_size_px(&self) -> u32 {
-        self.custom_size_px
-    }
-
-    #[cfg(test)]
     pub(crate) fn retired_count(&self) -> usize {
         self.retired.len()
     }

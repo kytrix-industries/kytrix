@@ -4,11 +4,11 @@ use ahash::AHashMap;
 use smol_str::SmolStr;
 use ui::{
     animation::PropertyKind,
-    app::Window,
+    app::{LocalLayer, Window},
     chart::{ChartContent, ChartLayer, DiscInstance},
     color::Color,
     controls::button::{
-        IconButton, IconButtonNodes, IconButtonStyle, IconTintColors, icon_tint_state_style,
+        IconButton, IconButtonHandle, IconButtonStyle, IconTintColors, icon_tint_state_style,
     },
     event::{KeyCode, PointerButton},
     interaction::{EventPhase, Propagation, RoutedEvent},
@@ -20,7 +20,7 @@ use ui::{
     math::{LogicalEdges, LogicalPoint, LogicalRect, px},
     style::{Cursor, LayoutStyle, VisualStyle},
     text::shaper::{TextContent, TextOverflow, TextWrap},
-    theme::{ControlSize, TextRole, Theme},
+    theme::{ControlSize, IconSize, TextRole, Theme},
     tree::{FocusPolicy, NodeId, ScrollAxes},
 };
 
@@ -30,14 +30,9 @@ use crate::{
     pane::drag::DRAG_THRESHOLD_PX,
 };
 
-const TAB_HEIGHT_PX: f32 = 22.0;
 const TAB_MAX_WIDTH_PX: f32 = 180.0;
-const TAB_LEADING_ICON_PX: f32 = 12.0;
-const TAB_INLINE_ACTION_ICON_PX: f32 = 11.0;
-const TAB_CLOSE_ICON_PX: f32 = 10.0;
 const REORDER_INDICATOR_WIDTH_PX: f32 = 2.0;
 const REORDER_INDICATOR_HEIGHT_PX: f32 = 18.0;
-const REORDER_INDICATOR_Z_INDEX: i32 = 10;
 const DETACH_BAND_MARGIN_PX: f32 = 18.0;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -205,7 +200,7 @@ pub struct PaneTabStrip {
     strip_root: NodeId,
     scroll_box: NodeId,
     tabs_row: NodeId,
-    add_btn: IconButtonNodes,
+    add_btn: IconButtonHandle,
     reorder_indicator: NodeId,
     slots: Vec<TabSlotDom>,
     last_config: PaneTabStripConfig,
@@ -264,7 +259,7 @@ impl PaneTabStrip {
         );
 
         let indicator_top =
-            ((ctx.theme.density.header_height.0 - REORDER_INDICATOR_HEIGHT_PX) * 0.5).max(2.0);
+            ((ctx.theme.chrome.pane_header.0 - REORDER_INDICATOR_HEIGHT_PX) * 0.5).max(2.0);
         let reorder_indicator = ctx.mount_box(
             strip_root,
             LayoutStyle::default()
@@ -276,9 +271,9 @@ impl PaneTabStrip {
                 ),
             VisualStyle::default()
                 .with_background(ctx.theme.palette.accent)
-                .with_radius(px(1.0)),
+                .with_radius(ctx.theme.radius.xs),
         );
-        ctx.set_z_index(reorder_indicator, REORDER_INDICATOR_Z_INDEX);
+        ctx.set_local_layer(reorder_indicator, LocalLayer::Overlay);
         ctx.window.set_pointer_transparent(reorder_indicator, true);
         ctx.window
             .set_motion_scalar(reorder_indicator, PropertyKind::Opacity, 0.0);
@@ -297,14 +292,14 @@ impl PaneTabStrip {
         }));
 
         let rt_add = Rc::clone(&runtime);
-        let add_btn = make_add_button_spec(&config).mount_with_nodes(ctx, scroll_box, move || {
+        let add_btn = make_add_button_spec(&config).mount_with(ctx, scroll_box, move || {
             let mut st = rt_add.borrow_mut();
             if !st.config.add_button_disabled {
                 st.events.push(TabStripEvent::AddClicked);
             }
         });
         if !config.show_add_button {
-            ctx.set_layout_style(add_btn.button, LayoutStyle::default().display_none());
+            ctx.set_layout_style(add_btn.button(), LayoutStyle::default().display_none());
         }
 
         Self {
@@ -332,7 +327,7 @@ impl PaneTabStrip {
     }
 
     pub const fn add_button_node(&self) -> NodeId {
-        self.add_btn.button
+        self.add_btn.button()
     }
 
     pub const fn reorder_indicator_node(&self) -> NodeId {
@@ -428,7 +423,7 @@ impl PaneTabStrip {
         }
         if force_theme {
             let indicator_top =
-                ((ctx.theme.density.header_height.0 - REORDER_INDICATOR_HEIGHT_PX) * 0.5).max(2.0);
+                ((ctx.theme.chrome.pane_header.0 - REORDER_INDICATOR_HEIGHT_PX) * 0.5).max(2.0);
             ctx.set_layout_style(
                 self.reorder_indicator,
                 LayoutStyle::default()
@@ -443,7 +438,7 @@ impl PaneTabStrip {
                 self.reorder_indicator,
                 VisualStyle::default()
                     .with_background(ctx.theme.palette.accent)
-                    .with_radius(px(1.0)),
+                    .with_radius(ctx.theme.radius.xs),
             );
         }
 
@@ -535,10 +530,10 @@ impl PaneTabStrip {
     }
 
     fn sync_add_button(&mut self, ctx: &mut UiContext<'_>, config: &PaneTabStripConfig) {
-        let dim = ctx.theme.density.control_height(ControlSize::Xs);
+        let dim = ControlSize::Xs.height();
         if config.show_add_button != self.last_config.show_add_button {
             ctx.set_layout_style(
-                self.add_btn.button,
+                self.add_btn.button(),
                 if config.show_add_button {
                     IconButton::button_layout(dim)
                 } else {
@@ -546,16 +541,14 @@ impl PaneTabStrip {
                 },
             );
         }
-        make_add_button_spec(config).apply_in_place(ctx.window, &ctx.theme, self.add_btn);
-        ctx.set_enabled(self.add_btn.button, !config.add_button_disabled);
-        ctx.set_cursor(
-            self.add_btn.button,
-            if config.add_button_disabled {
-                Cursor::NotAllowed
-            } else {
-                Cursor::Pointer
-            },
+        self.add_btn
+            .set_disabled(ctx.window, config.add_button_disabled, &ctx.theme);
+        ctx.window.set_tooltip(
+            self.add_btn.button(),
+            (!config.add_button_tooltip.is_empty()).then(|| config.add_button_tooltip.clone()),
         );
+        ctx.window
+            .set_a11y_label(self.add_btn.button(), config.add_button_tooltip.clone());
     }
 }
 
@@ -574,12 +567,12 @@ fn resolve_pill_colors(theme: &Theme, active: bool, accented: bool) -> (VisualSt
         (
             VisualStyle::default()
                 .with_background(p.control)
-                .with_radius(theme.radius.control),
+                .with_radius(theme.radius.sm),
             if accented { p.accent } else { p.text_primary },
         )
     } else {
         (
-            VisualStyle::default().with_radius(theme.radius.control),
+            VisualStyle::default().with_radius(theme.radius.sm),
             if accented {
                 p.accent.with_opacity(0.75)
             } else {
@@ -590,9 +583,7 @@ fn resolve_pill_colors(theme: &Theme, active: bool, accented: bool) -> (VisualSt
 }
 
 fn tab_label_text_style(theme: &Theme, fg: Color) -> ui::text::shaper::TextStyle {
-    let mut ts = theme.text_style(TextRole::Label, fg);
-    ts.font_size = px(11.0);
-    ts.tabular_nums = true;
+    let mut ts = theme.text_style(TextRole::CompactLabel, fg).tabular();
     ts.wrap = TextWrap::NoWrap;
     ts.overflow = TextOverflow::Ellipsis;
     ts.max_lines = Some(1);
@@ -624,9 +615,8 @@ fn dot_layout(visible: bool) -> LayoutStyle {
 
 fn leading_icon_layout(visible: bool) -> LayoutStyle {
     if visible {
-        LayoutStyle::default()
-            .size(px(TAB_LEADING_ICON_PX), px(TAB_LEADING_ICON_PX))
-            .flex_shrink(0.0)
+        let sz = IconSize::Xs.px();
+        LayoutStyle::default().size(sz, sz).flex_shrink(0.0)
     } else {
         LayoutStyle::default().display_none()
     }
@@ -649,7 +639,7 @@ fn mount_tab_slot(
     runtime: &Rc<RefCell<StripRuntimeState>>,
 ) -> TabSlotDom {
     let (pill_vis, fg) = resolve_pill_colors(&ctx.theme, item.active, item.accented);
-    let tab_h = px(TAB_HEIGHT_PX);
+    let tab_h = ControlSize::Xs.height();
     let pill = ctx.mount_box(
         tabs_row,
         LayoutStyle::default()
@@ -694,7 +684,7 @@ fn mount_tab_slot(
 
     let (leading_icon, leading_icon_visible) = if let Some(icon_name) = item.leading_icon {
         let node = Icon::new(icon_name)
-            .size(px(TAB_LEADING_ICON_PX))
+            .size(IconSize::Xs.px())
             .color(fg)
             .mount(ctx, row);
         ctx.window.set_pointer_transparent(node, true);
@@ -720,12 +710,12 @@ fn mount_tab_slot(
     let close_btn = ctx.mount_box(
         row,
         small_btn_layout(item.closable),
-        VisualStyle::default().with_radius(ctx.theme.radius.micro),
+        VisualStyle::default().with_radius(ctx.theme.radius.xs),
     );
     ctx.set_cursor(close_btn, Cursor::Pointer);
     let close_colors = IconTintColors::muted(&ctx.theme);
     let close_icon = Icon::new(IconName::Close)
-        .size(px(TAB_CLOSE_ICON_PX))
+        .size(IconSize::Xs.px())
         .color(close_colors.rest)
         .mount(ctx, close_btn);
     ctx.window.set_pointer_transparent(close_icon, true);
@@ -793,7 +783,7 @@ fn mount_inline_action(
     let button = ctx.mount_box(
         row,
         small_btn_layout(true),
-        VisualStyle::default().with_radius(ctx.theme.radius.micro),
+        VisualStyle::default().with_radius(ctx.theme.radius.xs),
     );
     ctx.set_cursor(button, Cursor::Pointer);
     ctx.set_a11y(
@@ -805,7 +795,7 @@ fn mount_inline_action(
     ctx.set_tooltip(button, action.tooltip.clone());
     let colors = IconTintColors::muted(&ctx.theme);
     let icon = Icon::new(action.icon)
-        .size(px(TAB_INLINE_ACTION_ICON_PX))
+        .size(IconSize::Xs.px())
         .color(colors.rest)
         .mount(ctx, button);
     ctx.window.set_pointer_transparent(icon, true);
@@ -923,13 +913,13 @@ fn update_tab_slot_in_place(
                 || accented_changed
             {
                 Icon::new(icon_name)
-                    .size(px(TAB_LEADING_ICON_PX))
+                    .size(IconSize::Xs.px())
                     .color(fg)
                     .update_node(ctx.window, icon_node, fg);
             }
         } else {
             let icon_node = Icon::new(icon_name)
-                .size(px(TAB_LEADING_ICON_PX))
+                .size(IconSize::Xs.px())
                 .color(fg)
                 .mount(ctx, slot.row);
             ctx.window.set_pointer_transparent(icon_node, true);
@@ -965,7 +955,7 @@ fn update_tab_slot_in_place(
                 if force_theme || dom.icon_name != act.icon {
                     let colors = IconTintColors::muted(&ctx.theme);
                     Icon::new(act.icon)
-                        .size(px(TAB_INLINE_ACTION_ICON_PX))
+                        .size(IconSize::Xs.px())
                         .color(colors.rest)
                         .update_node(ctx.window, dom.icon, colors.rest);
                     ctx.window.set_state_style(
@@ -977,7 +967,7 @@ fn update_tab_slot_in_place(
                 if force_theme {
                     ctx.set_visual_style(
                         dom.button,
-                        VisualStyle::default().with_radius(ctx.theme.radius.micro),
+                        VisualStyle::default().with_radius(ctx.theme.radius.xs),
                     );
                 }
                 if dom.tooltip != act.tooltip {
@@ -1008,11 +998,11 @@ fn update_tab_slot_in_place(
     if force_theme {
         ctx.set_visual_style(
             slot.close_btn,
-            VisualStyle::default().with_radius(ctx.theme.radius.micro),
+            VisualStyle::default().with_radius(ctx.theme.radius.xs),
         );
         let close_colors = IconTintColors::muted(&ctx.theme);
         Icon::new(IconName::Close)
-            .size(px(TAB_CLOSE_ICON_PX))
+            .size(IconSize::Xs.px())
             .color(close_colors.rest)
             .update_node(ctx.window, slot.close_icon, close_colors.rest);
         ctx.window.set_state_style(

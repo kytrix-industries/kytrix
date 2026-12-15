@@ -72,7 +72,6 @@ pub(crate) const MAX_SURFACE_DIM: u32 = 16384;
 pub(crate) struct GpuMemoryTracker {
     committed_bytes: AtomicU64,
     alloc_count: AtomicU64,
-    #[cfg(test)]
     fail_on_op: AtomicU64,
 }
 
@@ -85,12 +84,10 @@ impl GpuMemoryTracker {
         self.alloc_count.load(Ordering::Relaxed)
     }
 
-    #[cfg(test)]
     pub(crate) fn set_fail_on_op(&self, n: u64) {
         self.fail_on_op.store(n, Ordering::Relaxed);
     }
 
-    #[cfg(test)]
     pub(crate) fn maybe_fail(&self, msg: &'static str) -> Result<(), RenderError> {
         let cur = self.fail_on_op.load(Ordering::Relaxed);
         if cur > 0 {
@@ -168,7 +165,6 @@ fn create_committed_resource(
     initial_state: D3D12_RESOURCE_STATES,
     clear_ptr: Option<*const D3D12_CLEAR_VALUE>,
 ) -> Result<TrackedResource, RenderError> {
-    #[cfg(test)]
     tracker.maybe_fail("injected committed resource fault")?;
     let mut res: Option<ID3D12Resource> = None;
     unsafe {
@@ -455,7 +451,6 @@ impl FrameUploadArena {
         align: u64,
         bytes: u64,
     ) -> Result<u64, RenderError> {
-        #[cfg(test)]
         tracker.maybe_fail("injected upload arena fault")?;
         let align = align.max(1);
         let off = self.cursor.div_ceil(align) * align;
@@ -610,7 +605,6 @@ pub(crate) struct DescriptorTable {
     transient_srv_cursor: [u32; FRAME_RING_SLOTS],
     free_rtv: Vec<u32>,
     next_rtv: u32,
-    #[cfg(test)]
     lock_transient: bool,
 }
 
@@ -665,12 +659,10 @@ impl DescriptorTable {
             transient_srv_cursor: [0; FRAME_RING_SLOTS],
             free_rtv: Vec::new(),
             next_rtv: 0,
-            #[cfg(test)]
             lock_transient: false,
         })
     }
 
-    #[cfg(test)]
     pub(crate) fn set_lock_transient(&mut self, lock: bool) {
         self.lock_transient = lock;
     }
@@ -727,7 +719,6 @@ impl DescriptorTable {
     }
 
     pub(crate) fn reset_transient_srv(&mut self, frame_slot: usize) {
-        #[cfg(test)]
         if self.lock_transient {
             return;
         }
@@ -1068,9 +1059,7 @@ pub(crate) struct FrameRing {
     query_readback: TrackedResource,
     query_ptr: *const u64,
     last_gpu_time_us: f64,
-    #[cfg(test)]
     fail_begin: bool,
-    #[cfg(test)]
     fail_submit: bool,
 }
 
@@ -1198,14 +1187,11 @@ impl FrameRing {
             query_readback,
             query_ptr: query_ptr.cast_const(),
             last_gpu_time_us: 0.0,
-            #[cfg(test)]
             fail_begin: false,
-            #[cfg(test)]
             fail_submit: false,
         })
     }
 
-    #[cfg(test)]
     pub(crate) fn set_test_faults(&mut self, begin: bool, submit: bool) {
         self.fail_begin = begin;
         self.fail_submit = submit;
@@ -1273,11 +1259,9 @@ impl FrameRing {
         self.slots[slot].upload.reset();
         let alloc = &self.slots[slot].allocator;
         let cmd_list = &self.cmd_list;
-        #[cfg(test)]
         let fail_begin = self.fail_begin;
         begin_frame_reset_with(
             &mut || {
-                #[cfg(test)]
                 if fail_begin {
                     return Err(surface_err("injected begin fault"));
                 }
@@ -1316,12 +1300,10 @@ impl FrameRing {
         let fv = self.next_fence;
         let cmd_list = &self.cmd_list;
         let fence = &self.fence;
-        #[cfg(test)]
         let fail_submit = self.fail_submit;
         submit_cmd_list_with(
             &mut || unsafe { cmd_list.Close() }.map_err(surface_err),
             &mut || {
-                #[cfg(test)]
                 if fail_submit {
                     return Err(surface_err("injected submit fault"));
                 }

@@ -35,12 +35,12 @@ use ui::{
     math::{LogicalPoint, LogicalSize, ScaleFactor, px},
     style::Cursor,
     text::shaper::TextAlign,
-    theme::{Density, MarketColorScheme},
+    theme::MarketColorScheme,
 };
 use watch_list::{
     ActiveMarketWindow, FilterPolarity, MAX_WATCH_LIST_ENTRIES, MAX_WATCH_LISTS, SortDirection,
     WatchColumn, WatchListConfig, WatchListGroupConfig, WatchListSort, WatchListSortColumn,
-    WatchListWidget, WidthTier, hover_card::RANGE_TRACK_WIDTH_PX,
+    WatchListWidget, WidthTier, view::RANGE_TRACK_WIDTH_PX,
 };
 use widget::{
     prelude::*,
@@ -710,11 +710,11 @@ fn assert_toolbar_layout_aligned(harness: &WidgetTestHarness, pane_id: &PaneId, 
     let seg_right = seg_r.origin.x.value() + seg_r.size.width.value();
     let add_right = add_r.origin.x.value() + add_r.size.width.value();
     assert!(
-        (seg_r.origin.x.value() - (bar_left + 6.0)).abs() <= 1.0,
+        (seg_r.origin.x.value() - (bar_left + 8.0)).abs() <= 1.0,
         "polarity SegmentedControl must align flush left in toolbar: bar={bar_r:?} seg={seg_r:?}"
     );
     assert!(
-        (bar_right - 6.0 - add_right).abs() <= 1.0,
+        (bar_right - 8.0 - add_right).abs() <= 1.0,
         "add instrument button must align flush right in toolbar: bar={bar_r:?} add={add_r:?}"
     );
     assert!(
@@ -1543,6 +1543,7 @@ fn hover_and_high_freq_ticks_never_block_click_publish_follow() {
     let row1_y = row1_rect.origin.y.value() + row1_rect.size.height.value() * 0.5;
 
     let mut seq = 10_i64;
+    let mut hovered_nodes = None;
     for round in 0..8 {
         let (target_y, expected_key) = if round % 2 == 0 {
             (row0_y, btc_key.clone())
@@ -1608,7 +1609,7 @@ fn hover_and_high_freq_ticks_never_block_click_publish_follow() {
                 modifiers: Modifiers::empty(),
             },
         );
-        harness.pump_frames(2, 16.6);
+        harness.pump_until_idle(40);
 
         assert_eq!(
             harness
@@ -1619,8 +1620,13 @@ fn hover_and_high_freq_ticks_never_block_click_publish_follow() {
             Some(&InstrumentSelection::new(expected_key.clone())),
             "click failed on round {round}"
         );
-        assert_eq!(harness.dom_nodes().len(), baseline_nodes);
+        let expected_nodes = *hovered_nodes.get_or_insert_with(|| harness.dom_nodes().len());
+        assert_eq!(harness.dom_nodes().len(), expected_nodes);
     }
+
+    harness.hover(4.0, 4.0);
+    harness.pump_until_idle(60);
+    assert_eq!(harness.dom_nodes().len(), baseline_nodes);
 
     assert_eq!(spy_shared.received_count.load(Ordering::Acquire), 8);
 }
@@ -1812,7 +1818,7 @@ fn publish_only_follow_contract_no_selection_and_no_keyboard_shortcuts() {
         (KeyCode::Escape, Modifiers::empty()),
     ] {
         harness.key_tap(code, mods);
-        harness.pump_frames(2, 16.6);
+        harness.pump_until_idle(20);
     }
     assert_eq!(
         spy_shared.received_count.load(Ordering::Acquire),
@@ -3119,10 +3125,11 @@ fn hover_card_12_single_line_rows_no_overflow_and_left_anchored_range() {
                     .expect("wl");
                 assert!(wl.hover_card_visible(), "locale={locale:?} dpr={dpr}");
                 (
-                    wl.hover_card_node(),
-                    *wl.hover_card_label_nodes(),
-                    *wl.hover_card_value_nodes(),
-                    wl.hover_card_range_fill_node(),
+                    wl.hover_card_node().expect("hover card node"),
+                    *wl.hover_card_label_nodes().expect("hover card label nodes"),
+                    *wl.hover_card_value_nodes().expect("hover card value nodes"),
+                    wl.hover_card_range_fill_node()
+                        .expect("hover card range fill"),
                 )
             };
 
@@ -3231,7 +3238,7 @@ fn hover_card_12_single_line_rows_no_overflow_and_left_anchored_range() {
             .stage()
             .pane_widget_ref::<WatchListWidget>(&harness.primary_pane)
             .expect("wl");
-        *wl.hover_card_value_nodes()
+        *wl.hover_card_value_nodes().expect("hover card value nodes")
     };
     assert_eq!(
         harness
@@ -3821,7 +3828,7 @@ fn sortable_header_hover_styling_and_instrument_pin_gutter_alignment() {
             r.origin.x.value() + r.size.width.value() * 0.5,
             r.origin.y.value() + r.size.height.value() * 0.5,
         );
-        harness.pump_frames(2, 16.6);
+        harness.pump_until_idle(20);
         assert_eq!(
             harness
                 .window()
@@ -4641,7 +4648,7 @@ fn header_tooltips_full_names_live_sort_status_and_locale_abbreviations() {
         };
 
         harness.click_node(tab0);
-        harness.pump_frames(2, 16.6);
+        harness.pump_until_idle(20);
         match locale {
             Locale::En => {
                 assert_header_text(&harness, WatchColumn::Change, "24h Chg");
@@ -4720,7 +4727,7 @@ fn header_tooltips_full_names_live_sort_status_and_locale_abbreviations() {
         }
 
         harness.click_node(price_hdr);
-        harness.pump_frames(2, 16.6);
+        harness.pump_until_idle(20);
         let price_tip_desc = harness
             .window()
             .resolve_tooltip(price_hdr)
@@ -4753,7 +4760,7 @@ fn header_tooltips_full_names_live_sort_status_and_locale_abbreviations() {
         }
 
         harness.click_node(price_hdr);
-        harness.pump_frames(2, 16.6);
+        harness.pump_until_idle(20);
         let price_tip_asc = harness
             .window()
             .resolve_tooltip(price_hdr)
@@ -4764,7 +4771,7 @@ fn header_tooltips_full_names_live_sort_status_and_locale_abbreviations() {
         }
 
         harness.click_node(price_hdr);
-        harness.pump_frames(2, 16.6);
+        harness.pump_until_idle(20);
         let price_tip_reset = harness
             .window()
             .resolve_tooltip(price_hdr)
@@ -4785,7 +4792,7 @@ fn header_tooltips_full_names_live_sort_status_and_locale_abbreviations() {
                 .stage()
                 .pane_widget_ref::<WatchListWidget>(&harness.primary_pane)
                 .expect("wl");
-            wl.hover_card_label_nodes()[5]
+            wl.hover_card_label_nodes().expect("hover card label nodes")[5]
         };
         let card_range_text = harness
             .window()
@@ -4799,7 +4806,7 @@ fn header_tooltips_full_names_live_sort_status_and_locale_abbreviations() {
         }
 
         harness.click_node(tab1);
-        harness.pump_frames(2, 16.6);
+        harness.pump_until_idle(20);
         match locale {
             Locale::En => {
                 assert_header_text(&harness, WatchColumn::Change, "1D Chg");
@@ -4817,7 +4824,7 @@ fn header_tooltips_full_names_live_sort_status_and_locale_abbreviations() {
         assert_no_header_truncation(&harness, "ultrawide-820-us");
 
         harness.click_node(tab2);
-        harness.pump_frames(2, 16.6);
+        harness.pump_until_idle(20);
         match locale {
             Locale::En => {
                 assert_header_text(&harness, WatchColumn::Change, "Chg");
@@ -4948,14 +4955,11 @@ fn toolbar_right_aligned_polarity_only_across_densities_locales_and_widths() {
                 LogicalSize::new(px(width), px(520.0)),
                 ScaleFactor::new(dpr),
             );
-            for density in [Density::Compact, Density::Balanced, Density::Comfortable] {
-                harness.set_density(density);
-                for locale in [Locale::En, Locale::ZhCn] {
-                    harness.set_language(locale);
-                    harness.pump_frames(3, 16.6);
-                    assert_toolbar_layout_aligned(&harness, &pane_id, locale);
-                    assert_no_visible_text_overlap(harness.window());
-                }
+            for locale in [Locale::En, Locale::ZhCn] {
+                harness.set_language(locale);
+                harness.pump_frames(3, 16.6);
+                assert_toolbar_layout_aligned(&harness, &pane_id, locale);
+                assert_no_visible_text_overlap(harness.window());
             }
         }
     }
@@ -4965,13 +4969,12 @@ fn toolbar_right_aligned_polarity_only_across_densities_locales_and_widths() {
         LogicalSize::new(px(640.0), px(520.0)),
         ScaleFactor::ONE,
     );
-    harness.set_density(Density::Balanced);
     harness.set_language(Locale::En);
     harness.pump_frames(3, 16.6);
     assert_eq!(
         harness.dom_nodes().len(),
         baseline_nodes,
-        "cycling widths, densities, and locales must not leak toolbar nodes"
+        "cycling widths and locales must not leak toolbar nodes"
     );
 
     let (up_btn, down_btn, all_btn) = {
@@ -5515,12 +5518,6 @@ fn hover_drag_handle_uses_text_primary_color_across_theme_and_locale() {
     harness.pump_frames(2, 16.6);
     assert_icon_is_text_primary(&harness, "asia-scheme");
 
-    for density in [Density::Compact, Density::Comfortable, Density::Balanced] {
-        harness.set_density(density);
-        harness.pump_frames(2, 16.6);
-        assert_icon_is_text_primary(&harness, "density-switch");
-    }
-
     harness.set_language(Locale::ZhCn);
     harness.pump_frames(2, 16.6);
     assert_icon_is_text_primary(&harness, "zh-locale");
@@ -5670,10 +5667,10 @@ fn header_tab_in_popover_rename_double_click_guard_and_cancel_commit_paths() {
             .pane_widget_ref::<WatchListWidget>(&harness.primary_pane)
             .expect("wl");
         assert!(wl.is_renaming());
-        assert_eq!(
-            wl.active_popup_root(),
-            Some(popup_before),
-            "rename UI must switch in-place inside the exact same popup root"
+        let rename_pop = wl.active_popup_root().expect("rename popup root");
+        assert_ne!(
+            rename_pop, popup_before,
+            "rename UI must switch from ContextMenu to Popover"
         );
         assert!(wl.rename_text_node().is_some());
         assert!(wl.rename_cancel_btn_node().is_some());
@@ -5684,38 +5681,35 @@ fn header_tab_in_popover_rename_double_click_guard_and_cancel_commit_paths() {
     harness.type_text("DraftName");
     harness.pump_frames(2, 16.6);
 
-    for density in [Density::Compact, Density::Balanced, Density::Comfortable] {
-        harness.set_density(density);
-        for dpr in [1.0_f32, 1.25, 1.5, 2.0] {
-            harness.headless.resize_window(
-                harness.win,
-                LogicalSize::new(px(420.0), px(520.0)),
-                ScaleFactor::new(dpr),
-            );
-            harness.pump_frames(2, 16.6);
-            let (pop, text_node, cancel_btn, confirm_btn) = {
-                let wl = harness
-                    .manager
-                    .stage()
-                    .pane_widget_ref::<WatchListWidget>(&harness.primary_pane)
-                    .expect("wl");
-                assert!(wl.is_renaming());
-                (
-                    wl.active_popup_root().expect("popup"),
-                    wl.rename_text_node().expect("rename text"),
-                    wl.rename_cancel_btn_node().expect("rename cancel btn"),
-                    wl.rename_confirm_btn_node().expect("rename confirm btn"),
-                )
-            };
-            assert_eq!(
-                harness.window().editor_text(text_node).as_deref(),
-                Some("DraftName")
-            );
-            assert_contained_within(harness.window(), text_node, pop, 1.0);
-            assert_contained_within(harness.window(), cancel_btn, pop, 1.0);
-            assert_contained_within(harness.window(), confirm_btn, pop, 1.0);
-            assert_no_visible_text_overlap(harness.window());
-        }
+    for dpr in [1.0_f32, 1.25, 1.5, 2.0] {
+        harness.headless.resize_window(
+            harness.win,
+            LogicalSize::new(px(420.0), px(520.0)),
+            ScaleFactor::new(dpr),
+        );
+        harness.pump_until_idle(20);
+        let (pop, text_node, cancel_btn, confirm_btn) = {
+            let wl = harness
+                .manager
+                .stage()
+                .pane_widget_ref::<WatchListWidget>(&harness.primary_pane)
+                .expect("wl");
+            assert!(wl.is_renaming());
+            (
+                wl.active_popup_root().expect("popup"),
+                wl.rename_text_node().expect("rename text"),
+                wl.rename_cancel_btn_node().expect("rename cancel btn"),
+                wl.rename_confirm_btn_node().expect("rename confirm btn"),
+            )
+        };
+        assert_eq!(
+            harness.window().editor_text(text_node).as_deref(),
+            Some("DraftName")
+        );
+        assert_contained_within(harness.window(), text_node, pop, 1.0);
+        assert_contained_within(harness.window(), cancel_btn, pop, 1.0);
+        assert_contained_within(harness.window(), confirm_btn, pop, 1.0);
+        assert_no_visible_text_overlap(harness.window());
     }
 
     harness.set_language(Locale::ZhCn);
@@ -6293,7 +6287,7 @@ fn no_custom_keyboard_shortcuts_anywhere_in_watch_list() {
         (KeyCode::Escape, Modifiers::empty()),
     ] {
         harness.key_tap(code, mods);
-        harness.pump_frames(2, 16.6);
+        harness.pump_until_idle(20);
     }
     assert!(harness.window().focused_node().is_none());
     {

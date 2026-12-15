@@ -6,11 +6,7 @@ use market_model::{
     CapabilityId, CatalogReader, InstrumentSelection, MarketDataSource, MarketError,
 };
 use smol_str::{SmolStr, format_smolstr};
-use ui::{
-    kit::icon::IconName,
-    math::{LogicalPoint, LogicalSize, px},
-    tree::NodeId,
-};
+use ui::{kit::icon::IconName, math::LogicalPoint, tree::NodeId};
 use widget::prelude::*;
 
 use crate::{
@@ -22,11 +18,8 @@ use crate::{
     depth::{AdaptiveDepthState, DepthLadder},
     flash::DepthFlashTracker,
     grouping::{AdaptiveGroupingState, StepLadder},
-    hover_card::{
-        HOVER_CARD_HEIGHT_PX, HOVER_CARD_WIDTH_PX, HoverSummaryCard, compute_card_origin,
-    },
     sync::{OrderBookError, SyncEvent, resolve_listing_meta, run_order_book_stream},
-    view::{HoverTarget, OrderBookView, ToolbarSyncParams, ViewAction},
+    view::{HoverTarget, OrderBookHoverCard, OrderBookView, ToolbarSyncParams, ViewAction},
 };
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -38,7 +31,7 @@ enum WaitingKind {
 
 struct OrderBookBody {
     view: OrderBookView,
-    hover_card: HoverSummaryCard,
+    hover_card: OrderBookHoverCard,
     channel: WidgetChannel<SyncEvent>,
     streams: StreamScope<()>,
     book: OrderBookEngine,
@@ -162,7 +155,7 @@ impl OrderBookWidget {
         self.body.flash.triggers_for(side)
     }
 
-    pub const fn hover_card_node(&self) -> NodeId {
+    pub fn hover_card_node(&self) -> Option<NodeId> {
         self.body.hover_card.root()
     }
 
@@ -313,7 +306,7 @@ impl Widget for OrderBookWidget {
 impl OrderBookBody {
     fn mount_view(body_slot: NodeId, ctx: &mut WidgetContext<'_>) -> Self {
         let view = OrderBookView::mount(body_slot, &mut ctx.ui, &ctx.host.language);
-        let hover_card = HoverSummaryCard::mount(&mut ctx.ui);
+        let hover_card = OrderBookHoverCard::mount(&mut ctx.ui);
         Self {
             view,
             hover_card,
@@ -1055,7 +1048,7 @@ impl OrderBookBody {
             )
         });
 
-        let Some((target, row_rect)) = hit else {
+        let Some((target, _row_rect)) = hit else {
             self.active_hover = None;
             self.view.sync_hover_overlays(
                 ctx.ui.window,
@@ -1094,22 +1087,17 @@ impl OrderBookBody {
         let sum_text = format_decimal_places(summary.sum_amount, self.displayed.qty_places);
         let total_text = format_notional(summary.sum_notional, self.displayed.tick_places);
 
-        let pane_rect = ctx.ui.window.node_screen_rect(self.view.body_root());
-        let viewport = ctx.ui.window.viewport();
-        let origin = compute_card_origin(
-            pane_rect,
-            row_rect,
-            viewport,
-            LogicalSize::new(px(HOVER_CARD_WIDTH_PX), px(HOVER_CARD_HEIGHT_PX)),
-        );
+        let anchor = self
+            .view
+            .side_row_node(target.side, target.visible_slot)
+            .unwrap_or(self.view.body_root());
         self.hover_card.show(
-            ctx.ui.window,
-            &ctx.ui.theme,
+            &mut ctx.ui,
+            anchor,
             target.side,
             avg_text,
             sum_text,
             total_text,
-            origin,
         );
     }
 

@@ -1,0 +1,145 @@
+# Overlays, Controls, Focus & Feedback Contracts
+
+## 1. Central `OverlayPortal` & Interaction Architecture
+
+### 1.1 `OverlayPortal` & `OverlayLayer` Ordering
+
+All floating UI layers mount inside a single `Window`-owned `portal_root` managed by `OverlayPortal` and ordered strictly by semantic `OverlayLayer` (never raw `i32 z_index` values):
+
+| `OverlayLayer` (ascending) | Consumers | Backdrop / Scrim |
+| --- | --- | --- |
+| `Floating` | `Select`, `Combobox`, `DropdownMenu`, `ContextMenu`, `Popover`, `FloatingCanvasToolbar` popovers | Transparent hit-catcher (`blocked = true` outside click) |
+| `HoverCard` | `HoverCard` | Non-blocking hover surface |
+| `Modal` | `ModalShell`, `ConfirmDialog` | `scrim` (`rgba(8, 8, 11, 0.64)`) + stacked `FocusTrap` |
+| `Toast` | `ToastHost` | Non-focus-stealing bottom-right stack (max 3 items) |
+| `Tooltip` | `Tooltip` | Pointer-transparent (`HitTest::None`) |
+
+**Portal Survival & Public Portal APIs**: `Window::clear_children(window.root())` and `remove_node` preserve `portal_root` (keeping/re-mounting it as the last child of `window.root()`) so screen switches or workspace rebuilds never orphan or destroy active overlays or toasts.
+- Exposed on both `Window` and `UiContext`:
+  - `mount_in_portal(layer: OverlayLayer, layout, visual) -> NodeId`
+  - `open_floating_overlay(owner, anchor_node, kind, placement, trap_focus, layout, visual, on_dismiss) -> (PopupId, NodeId)`
+  - `open_modal_overlay(dismissible, scrim_color, panel_layout, panel_visual, on_dismiss) -> (PopupId, NodeId, NodeId)`
+- Exposed on `Window` (accessed via `ctx.window` when working with `UiContext`):
+  - `Window::set_overlay_placement(id, anchor_node, placement)`
+  - `Window::dismiss_overlay(id) -> bool`
+  - `Window::close_overlay_immediately(id) -> bool`
+  - `Window::on_scroll_change(node, observer)` (invokes synced overlay scrollbar observers immediately after `ScrollStore` mutations)
+
+### 1.2 Stacked `FocusTrap` & Focus Restoration
+
+`FocusManager` maintains `trap_stack: Vec<FocusTrapEntry>` storing `{ trap_root: NodeId, restore_focus: Option<NodeId>, restore_visible: bool }`:
+
+- Opening a modal or menu overlay pushes a `FocusTrapEntry` capturing the currently focused trigger node and its `focus_visible` state.
+- `Tab` / `Shift+Tab` cycle strictly inside the top alive `trap_root`.
+- Closing the overlay (via `Esc`, outside click, action commit, or node removal) pops that `FocusTrapEntry` and restores focus to `restore_focus` (if alive and focusable) and reactivates the underlying trap if nested (e.g., closing a `Select` inside `SettingsModal` returns focus to the `Select` trigger inside `SettingsModal`).
+
+### 1.3 Dynamic Anchoring & Viewport Clamping
+
+Popups and popovers store `(anchor_node: Option<NodeId>, placement: PopupPlacement)`. On every layout, scroll, or resize pass, `Window::apply_popups()` recomputes the anchor rectangle from `self.node_screen_rect(anchor_node)`:
+
+- Automatically flips along the primary axis (`Bottom <-> Top`, `Right <-> Left`) when insufficient viewport space exists.
+- Clamps along the cross axis within viewport margins so floating panels never clip off-screen.
+
+### 1.4 Web-Safe Outside-Click Interception, `Esc` & Menu Keyboard Rules
+
+1. **Outside-Click Interception (`blocked = true`)**:
+   - Clicking outside a non-modal `PopupKind::Popover` (not hitting the popup or its owner) pops the non-modal stack AND returns `blocked = true`, swallowing that first `PointerDown` so underlying controls/buttons are never accidentally triggered.
+   - Clicking the owner trigger closes the popup with `blocked = true`.
+   - Clicking a modal scrim either dismisses (`dismissible: true`) or stays open (`dismissible: false`), always returning `blocked = true`.
+2. **Single-Layer `Esc`**:
+   - `Esc` pops strictly **one** top dismissible overlay layer and restores focus to the prior trap/trigger. Global shell shortcuts in `crates/kytrix` must defer `KeyCode::Escape` to `window.handle_input` whenever an `OverlayPortal` layer is open.
+3. **Menu/Select Keyboard Navigation**:
+   - Inside `Select`, `Combobox`, `DropdownMenu`, and `ContextMenu`, `ArrowUp` / `ArrowDown` / `Home` / `End` move **visual highlight only** without committing selection or closing the popup.
+   - `Enter` commits the currently highlighted item and closes the overlay.
+
+---
+
+## 2. Closed 7-Type Overlay Suite
+
+Upper crates may ONLY use these 7 overlay constructs. All custom popups, inline expanding fake dropdowns, duplicate `hover_card.rs` implementations, and custom modal backdrops are prohibited:
+
+| # | Overlay Component | Module | Surface | Trigger & Dismissal | Selection / Sizing Rule |
+| --- | --- | --- | --- | --- | --- |
+| 1 | `Select` | `ui::controls::select::Select` | `GlassFloating` | Click / `Space` / `Enter` on trigger; `Esc` / outside-click (`blocked = true`) | **Strictly `< 12` options**; supports `ControlSize`, `SelectTone`, optional `leading_icon` & `meta`, `SelectHandle` |
+| 2 | `Combobox` | `ui::controls::select::Combobox` | `GlassFloating` | Click trigger; embedded `SearchInput` filter + empty state | **Required for `>= 12` or searchable options**; `Arrow` highlight + `Enter` commit; `ComboboxHandle` |
+| 3 | `DropdownMenu` / `ContextMenu` | `ui::controls::menu` | `GlassFloating` | Anchor button (`DropdownMenu`) or right-click pointer (`ContextMenu`) | Supports `MenuItem`, `MenuEntry`, icons, `Kbd` shortcuts, dividers, danger tone, keyboard navigation, `MenuHandle` |
+| 4 | `Popover` | `ui::controls::overlay::Popover` | `GlassFloating` | Anchored to `NodeId` (`open_anchored`) or persistent portal mount (`mount_persistent`) | Arbitrary rich interactive content (e.g., workspace/venue/go-to popovers); dynamic anchoring + `Esc`, `PopoverHandle` / `PersistentHoverCardHandle` |
+| 5 | `HoverCard` | `ui::controls::overlay::HoverCard` | `GlassFloating` | Hover (`attach` / `open_anchored`) or persistent portal mount (`mount_persistent`) | Rich non-blocking hover preview replacing all duplicate widget `hover_card.rs` files; `HoverCardHandle`, or `PersistentHoverCardHandle` (`OverlayLayer::HoverCard`, zero-layout / zero-node-churn) |
+| 6 | `Tooltip` | `ui::controls::tooltip::Tooltip` | `GlassFloating` (`radius.sm`) | `0.42s` hover delay (`0.30s` warm window) | `TextRole::Meta` text, pointer-transparent (`HitTest::None`) |
+| 7 | `ModalShell` / `ConfirmDialog` | `ui::controls::overlay` | `GlassModal` + `scrim` | Modal trigger; `Esc` / backdrop (if `dismissible`) | `ModalPreset`: `Confirm` (`400px`), `Form` (`520..=640px`), `SplitPicker` (`760..=960px`); `44px` header + `X` + `16px` padding + optional `48px` footer, `ModalHandle` |
+
+---
+
+## 3. Visibility Lockdown & `LocalLayer`
+
+To enforce the closed overlay suite structurally at compile time:
+- **Locked to `pub(crate)`**:
+  - `Window::set_z_index`, `Window::set_popup_root`, `Window::active_focus_trap`
+  - `Theme::overlay_surface_visual` (along with `OverlaySurfaceRole` and `UiContext::mount_overlay_surface`)
+- **Deleted Legacy APIs (no backward compatibility; banned in upper crates by `cargo xtask ui-audit`)**:
+  - `ui::kit::surface::GlassOverlay`
+  - `Window::open_popup`, `Window::open_owned_popup`, `Window::set_focus_trap`, `Window::z_index`, `Window::discard_popup`, `Window::close_popup`
+  - `UiContext::set_popup_root`, `UiContext::set_z_index`
+- **Publicly Exposed Intra-Canvas Layering (`LocalLayer`)**:
+  ```rust
+  #[repr(u8)]
+  #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+  pub enum LocalLayer {
+      #[default]
+      Base = 0,
+      Raised = 1,
+      Overlay = 2,
+      Hud = 3,
+  }
+  ```
+  Upper crates use `UiContext::set_local_layer(&mut self, node: NodeId, layer: LocalLayer)` or `Window::set_local_layer(&mut self, node: NodeId, layer: LocalLayer)` strictly for local intra-canvas / intra-pane stacking (e.g., chart crosshairs, watermarks, floating canvas toolbar over a candlestick canvas).
+
+---
+
+## 4. Full Control & `*Handle` Catalog
+
+### 4.1 Runtime `*Handle` Updates
+
+Controls return or bind strongly-typed `*Handle` structs so upper crates mutate visual/interactive state (`disabled`, `loading`, `value`, `selected`, `checked`, `options`, `open`/`close`) in place without tearing down and rebuilding parent DOM subtrees:
+
+| Family | Controls | Runtime Handle & Key Methods |
+| --- | --- | --- |
+| **Buttons** | `Button`, `IconButton` | `ButtonHandle` (`set_disabled`, `set_loading`, `set_label`, `set_tone`, `set_active`); `IconButtonHandle` (`set_disabled`, `set_loading`, `set_icon`, `set_active`, `set_tone`) |
+| **Inputs** | `TextInput`, `SearchInput`, `SecretInput`, `NumberInput` | `TextInputHandle`, `SearchInputHandle`, `SecretInputHandle` (`is_masked`, `set_masked`), `NumberInputHandle` (`value`, `numeric_value`, `set_value`, `set_numeric_value`, `set_disabled`, `set_invalid`, `set_loading`, `focus`) |
+| **Toggles & Choice** | `Checkbox`, `Switch`, `RadioGroup`, `RadioCard`, `SegmentedControl` | `CheckboxHandle` (`set_state`, `set_disabled`); `SwitchHandle` (`set_checked`, `set_disabled`); `RadioGroupHandle` (`set_selected`, `set_disabled`); `SegmentedControlHandle` (`set_selected`, `set_disabled`) |
+| **Overlays & Nav** | `Select`, `Combobox`, `DropdownMenu`/`ContextMenu`, `Popover`, `HoverCard`, `ModalShell`/`ConfirmDialog`, `TabBar` | `SelectHandle`, `ComboboxHandle` (`set_selected`, `set_options`, `set_disabled`, `open`, `close`); `MenuHandle` (`close`); `PopoverHandle` (`dismiss`); `HoverCardHandle` (`dismiss`); `PersistentHoverCardHandle` (`root`, `is_visible`, `show_anchored`, `hide`, `apply_theme`, `unmount`); `ModalHandle` (`dismiss`); `TabBarHandle` (`set_active`, `set_disabled`) |
+| **Feedback** | `Badge`, `AlertBanner`, `ProgressBar`, `RatioBar`, `ToastHost`, `Spinner` | `BadgeHandle` (`set_content`), `AlertBannerHandle` (`set_content`), `ProgressBarHandle` (`set_value`), `RatioBarHandle` (`set_ratio`), `ToastHost` (`push`, `dismiss`, `tick`) |
+| **Forms & Panes** | `SectionCard`, `SettingRow`, `FormField`, `Kbd`, `PaneHeader`, `PaneToolbar`, `PaneFooter`, `FloatingCanvasToolbar` | `FormFieldHandle` (`set_error`, `set_helper`); structural pane/card wrappers using `Theme` tokens |
+| **Scrolling** | `ScrollArea`, `VirtualList` | `4px` overlay scrollbars (`radius.pill`, `2px` edge inset, `text_muted` -> `text_secondary` on hover/drag) synced immediately after `ScrollStore` updates |
+
+### 4.2 Input Control Specialization
+
+- **`SearchInput`**: Built-in leading `IconName::Search` + trailing clear `IconName::Close` button (shown when non-empty).
+- **`SecretInput`**: Backed by `TextEditor` (`masked: true`) with `•` bullet rendering, `Ctrl+C`/`Ctrl+X` suppression, exact cursor/IME/selection mapping, and `IconName::Eye`/`IconName::EyeOff` toggle.
+- **`NumberInput`**: `TextRole::Numeric` (`Mono` + `.tabular()`), optional unit/suffix, stepper/arrow increment/decrement, and min/max/step clamping.
+
+### 4.3 `SegmentedControl` Restriction
+
+`SegmentedControl` (always `UI Sans`) is **strictly restricted to view/filter mode switching** (e.g., chart timeframe, side filter `All / Long / Short`, log level filter). Settings rows (`SettingRow`) MUST NEVER use `SegmentedControl` for configuration choices; use `Select` (`<12` options), `Combobox` (`>=12` options), `RadioGroup`/`RadioCard` (2–4 explicit options), or `Switch` (binary immediate toggle).
+
+---
+
+## 5. Focus Rings, Input Glow & `4px` Overlay Scrollbars
+
+1. **`:focus-visible` vs Pointer Click**:
+   - Non-input interactive controls (`Button`, `IconButton`, `Checkbox`, `Switch`, `RadioGroup`, `SegmentedControl`, `Select`, `TabBar`, `MenuItem`) draw the `2px` (`offset 2px`) `focus_ring` exterior outline **ONLY when `focus_visible == true`** (keyboard `Tab`/arrow navigation). Mouse clicks produce **zero** focus ring.
+2. **Focused Input Glow**:
+   - Input controls (`TextInput`, `SearchInput`, `SecretInput`, `NumberInput`, `Combobox` input) draw a crisp `1px` `accent` border (or `danger` when `invalid == true`) paired with a soft outer glow (`ShadowStyle { offset: (0, 0), blur: 6px, spread: 1px, color: accent @ 0.18 }` or `danger @ 0.18`), cleanly expanded in damage rects.
+3. **`4px` Overlay Scrollbars**:
+   - `ScrollArea` and `VirtualList` render `4px` (`px(4.0)`) floating scrollbar thumbs (`radius.pill`, `2px` edge inset) that never steal layout width, fade/appear on hover or active scroll, transition `text_muted` -> `text_secondary` on hover/drag, and update immediately after `interaction::route_scroll`, `interaction::reveal_node`, and `Window::set_scroll_offset` (zero one-event lag).
+
+---
+
+## 6. Non-Blocking Feedback Hierarchy
+
+| Scenario | Mandatory Component | Rules |
+| --- | --- | --- |
+| **Transient async / save / copy / network status** | `ToastHost` (`ToastItem`, `ToastTone`) | Max **3** stacked toasts anchored bottom-right above `StatusBar` (`24px`); never steals focus |
+| **Persistent inline panel / modal warning or status** | `AlertBanner` (`AlertTone`) | Non-blocking banner (`Success` uses `p.success` / `p.success_soft` / `p.success_border`; `Info`/`Warning`/`Danger` use system tokens) |
+| **Field-level validation error or guidance** | `FormField` | Label + optional required indicator + input slot + inline error (`p.danger`) or helper text (`TextRole::Meta`) |
+| **Irreversible / destructive / blocking decision** | `ConfirmDialog` / `ModalShell` (`ModalPreset::Confirm`, `400px`) | Only use modal dialogs when user confirmation or structured input is genuinely required |
