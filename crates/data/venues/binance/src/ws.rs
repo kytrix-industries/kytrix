@@ -1,5 +1,8 @@
 use std::{
-    sync::atomic::{AtomicU64, Ordering},
+    sync::{
+        Arc,
+        atomic::{AtomicU64, Ordering},
+    },
     time::Duration,
 };
 
@@ -15,6 +18,7 @@ use market_model::{
     VenueId, VenueRoute,
 };
 use market_runtime::{HeartbeatSpec, VenueContext, WsConnKey, WsSubscription};
+use parking_lot::RwLock;
 use serde::de::DeserializeOwned;
 use smol_str::{SmolStr, format_smolstr};
 use tokio::runtime::Handle;
@@ -27,8 +31,9 @@ use crate::{
         WsKlineEventDto, WsTickerEventDto,
     },
     endpoints::{
-        BINANCE_ROUTE_KEY, BinanceEndpoints, BinanceScope, WsChannelKind, binance_interval,
-        depth_request_limit, lowercase_symbol, resolve_listing, resolve_ws_endpoint,
+        BINANCE_ROUTE_KEY, BinanceEndpoints, BinanceScope, CatalogIndex, WsChannelKind,
+        binance_interval, depth_request_limit, lowercase_symbol, resolve_listing,
+        resolve_ws_endpoint,
     },
     http::sort_levels,
     rest::fetch_order_book,
@@ -194,14 +199,19 @@ pub(crate) fn parse_ws_ticker(
     })
 }
 
-pub(crate) fn parse_ws_force_order(text: &str, route: &VenueRoute) -> Option<ForceOrder> {
+pub(crate) fn parse_ws_force_order(
+    text: &str,
+    route: &VenueRoute,
+    catalog: &CatalogIndex,
+) -> Option<ForceOrder> {
     let dto = match serde_json::from_str::<CombinedEnvelope<WsForceOrderEventDto>>(text) {
         Ok(env) => env.data,
         Err(_) => return None,
     };
-    if dto.event_type.as_str() != "forceOrder" || dto.order.symbol.is_empty() {
+    if dto.event_type.as_str() != "forceOrder" {
         return None;
     }
+    let listing = catalog.resolve_native(route, dto.order.symbol.as_str())?;
     let position_side = match dto.order.side.as_str() {
         "SELL" => PositionSide::Long,
         "BUY" => PositionSide::Short,
@@ -210,7 +220,7 @@ pub(crate) fn parse_ws_force_order(text: &str, route: &VenueRoute) -> Option<For
     let price = parse_positive_decimal(dto.order.price.as_str())?;
     let quantity = parse_non_negative_decimal(dto.order.qty.as_str())?;
     Some(ForceOrder {
-        listing: ListingKey::new(route.clone(), dto.order.symbol),
+        listing,
         position_side,
         price,
         quantity,
@@ -263,6 +273,7 @@ enum WsStreamSink {
     },
     ForceOrder {
         route: VenueRoute,
+        catalog: Arc<RwLock<CatalogIndex>>,
         producer: StreamProducer<ForceOrder>,
     },
 }
@@ -326,8 +337,12 @@ impl WsStreamSink {
                     let _ = producer.try_push(item);
                 }
             }
-            Self::ForceOrder { route, producer } => {
-                if let Some(item) = parse_ws_force_order(text, route) {
+            Self::ForceOrder {
+                route,
+                catalog,
+                producer,
+            } => {
+                if let Some(item) = parse_ws_force_order(text, route, &catalog.read()) {
                     let _ = producer.try_push(item);
                 }
             }
@@ -388,8 +403,9 @@ pub(crate) async fn subscribe_candles(
     timeframe: TimeFrame,
     adjustment: Adjustment,
     next_ws_id: &AtomicU64,
+    catalog: &RwLock<CatalogIndex>,
 ) -> Result<DataStream<Candle>, MarketError> {
-    let (scope, symbol_upper) = resolve_listing(&listing)?;
+    let (scope, symbol_upper) = resolve_listing(&listing, catalog)?;
     if adjustment != Adjustment::None {
         return Err(MarketError::InvalidRequest {
             reason: SmolStr::new_static("binance does not support price adjustments"),
@@ -429,8 +445,9 @@ pub(crate) async fn subscribe_trades(
     ctx: &VenueContext,
     listing: ListingKey,
     next_ws_id: &AtomicU64,
+    catalog: &RwLock<CatalogIndex>,
 ) -> Result<DataStream<MarketTrade>, MarketError> {
-    let (scope, symbol_upper) = resolve_listing(&listing)?;
+    let (scope, symbol_upper) = resolve_listing(&listing, catalog)?;
     let stream_name = format_smolstr!("{}@aggTrade", lowercase_symbol(symbol_upper.as_str()));
     let ws_sub = open_ws_subscription(
         endpoints,
@@ -459,8 +476,9 @@ pub(crate) async fn subscribe_ticker(
     ctx: &VenueContext,
     listing: ListingKey,
     next_ws_id: &AtomicU64,
+    catalog: &RwLock<CatalogIndex>,
 ) -> Result<DataStream<Ticker>, MarketError> {
-    let (scope, symbol_upper) = resolve_listing(&listing)?;
+    let (scope, symbol_upper) = resolve_listing(&listing, catalog)?;
     let stream_name = format_smolstr!("{}@ticker", lowercase_symbol(symbol_upper.as_str()));
     let ws_sub = open_ws_subscription(
         endpoints,
@@ -490,6 +508,7 @@ pub(crate) async fn subscribe_force_orders(
     ctx: &VenueContext,
     route: VenueRoute,
     next_ws_id: &AtomicU64,
+    catalog: Arc<RwLock<CatalogIndex>>,
 ) -> Result<DataStream<ForceOrder>, MarketError> {
     BinanceScope::require_perp(&route, CapabilityId::ForceOrder)?;
     let ws_sub = open_ws_subscription(
@@ -505,7 +524,11 @@ pub(crate) async fn subscribe_force_orders(
     spawn_ws_sink(
         &ctx.runtime,
         ws_sub,
-        WsStreamSink::ForceOrder { route, producer },
+        WsStreamSink::ForceOrder {
+            route,
+            catalog,
+            producer,
+        },
     );
     Ok(stream)
 }
@@ -606,6 +629,7 @@ struct OrderBookTaskConfig {
     listing: ListingKey,
     symbol_upper: SmolStr,
     depth: u16,
+    catalog: Arc<RwLock<CatalogIndex>>,
 }
 
 async fn resync_snapshot(
@@ -620,6 +644,7 @@ async fn resync_snapshot(
         cfg.listing.clone(),
         cfg.depth,
         cancel,
+        &cfg.catalog,
     )
     .await
     .ok()?;
@@ -640,8 +665,9 @@ pub(crate) async fn subscribe_order_book(
     listing: ListingKey,
     depth: u16,
     next_ws_id: &AtomicU64,
+    catalog: &Arc<RwLock<CatalogIndex>>,
 ) -> Result<DataStream<OrderBookUpdate>, MarketError> {
-    let (scope, symbol_upper) = resolve_listing(&listing)?;
+    let (scope, symbol_upper) = resolve_listing(&listing, catalog)?;
     let _ = depth_request_limit(scope, depth)?;
     let stream_name = format_smolstr!("{}@depth@100ms", lowercase_symbol(symbol_upper.as_str()));
     let ws_sub = open_ws_subscription(
@@ -655,7 +681,8 @@ pub(crate) async fn subscribe_order_book(
     .await?;
 
     let req_cancel = ctx.transport.lifecycle().token();
-    let initial = fetch_order_book(endpoints, ctx, listing.clone(), depth, &req_cancel).await?;
+    let initial =
+        fetch_order_book(endpoints, ctx, listing.clone(), depth, &req_cancel, catalog).await?;
     let initial_seq = initial.sequence;
 
     let (producer, out_stream) = data_stream_channel(STREAM_CAPACITY);
@@ -669,6 +696,7 @@ pub(crate) async fn subscribe_order_book(
         listing,
         symbol_upper,
         depth,
+        catalog: Arc::clone(catalog),
     };
     ctx.runtime.spawn(async move {
         run_order_book_task(cfg, ws_sub, producer, initial_seq).await;

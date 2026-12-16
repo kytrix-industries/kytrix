@@ -104,8 +104,8 @@ pub fn resolve_listing_meta(
         .map_err(|err| classify_market_error(err, route))?;
 
     let amount_unit = match info.quantity_kind {
-        QuantityKind::BaseUnits => QuantityUnitLabel::Asset(info.base.clone()),
-        QuantityKind::QuoteNotional => QuantityUnitLabel::Asset(info.quote.clone()),
+        QuantityKind::BaseUnits => QuantityUnitLabel::Asset(SmolStr::new(info.base())),
+        QuantityKind::QuoteNotional => QuantityUnitLabel::Asset(SmolStr::new(info.quote())),
         QuantityKind::Contracts => QuantityUnitLabel::Contracts,
         QuantityKind::OutcomeShares => QuantityUnitLabel::OutcomeTokens,
     };
@@ -116,7 +116,7 @@ pub fn resolve_listing_meta(
             price_tick: info.price_tick,
             quantity_tick: info.qty_step,
         },
-        quote_label: info.quote.clone(),
+        quote_label: SmolStr::new(info.quote()),
         amount_unit,
         route_depth,
     })

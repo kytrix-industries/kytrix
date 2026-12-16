@@ -79,15 +79,13 @@ impl HyperliquidAdapter {
             if coin.starts_with('#') {
                 continue;
             }
-            let listing = self
-                .resolve_listing_for_coin(coin.as_str(), &allowed)
-                .filter(|k| !k.symbol.starts_with('@'))
-                .or_else(|| {
-                    coin_symbols
-                        .get(coin)
-                        .map(|sym| ListingKey::new(route.clone(), sym.clone()))
-                })
-                .unwrap_or_else(|| ListingKey::new(route.clone(), coin.clone()));
+            let Some(listing) = coin_symbols
+                .get(coin)
+                .map(|sym| ListingKey::new(route.clone(), sym.clone()))
+                .or_else(|| self.resolve_listing_for_coin(coin.as_str(), &allowed))
+            else {
+                continue;
+            };
             out.push(convert_ticker(listing, ctx_item, ts));
         }
         out

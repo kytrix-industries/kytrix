@@ -18,7 +18,7 @@ use data_core::{
 use i18n::Locale;
 use market_model::{
     Adjustment, BINANCE_SPOT, Candle, CandleQuery, CapabilityId, CapabilitySet, CatalogReader,
-    CatalogSnapshot, ForceOrder, HYPERLIQUID_CORE_PERP, InstrumentKind, InstrumentSelection,
+    CatalogSnapshot, ForceOrder, HYPERLIQUID_CORE_PERP, Instrument, InstrumentSelection,
     LONGBRIDGE_US, ListingInfo, ListingKey, ListingStatus, LongShortRatioPoint, MarketDataSource,
     MarketError, MarketTrade, OKX_SWAP, OpenInterestPoint, OrderBookSnapshot, OrderBookUpdate,
     PredictionEventDetail, PredictionEventRef, PredictionEventsPage, PredictionEventsQuery,
@@ -111,7 +111,12 @@ impl MockCandlestickHub {
 
     fn setup_binance_btc(&self, adjustments: Vec<Adjustment>) -> InstrumentSelection {
         let route = VenueRoute::new_static(VenueId::Binance, BINANCE_SPOT);
-        let listing = ListingKey::new(route.clone(), "BTCUSDT");
+        let instrument = Instrument::Spot {
+            base: SmolStr::new_static("BTC"),
+            quote: SmolStr::new_static("USDT"),
+            disambiguator: None,
+        };
+        let listing = instrument.listing_key(route.clone());
         let caps = CapabilitySet::EMPTY
             .with(CapabilityId::Candlesticks)
             .with(CapabilityId::Tickers);
@@ -122,12 +127,9 @@ impl MockCandlestickHub {
         };
         let info = ListingInfo {
             key: listing.clone(),
-            kind: InstrumentKind::Spot,
+            instrument,
             status: ListingStatus::Trading,
-            base: SmolStr::new_static("BTC"),
-            quote: SmolStr::new_static("USDT"),
-            settle: None,
-            display_name: SmolStr::new_static("BTC/USDT"),
+            description: None,
             native_symbol: SmolStr::new_static("BTCUSDT"),
             price_tick: parse_decimal("0.01").unwrap(),
             qty_step: parse_decimal("0.001").unwrap(),
@@ -1927,16 +1929,23 @@ fn candlestick_top_toolbar_omits_symbol_picker_and_tab_coins_replaces_instrument
     let caps = CapabilitySet::EMPTY
         .with(CapabilityId::Candlesticks)
         .with(CapabilityId::Tickers);
-    let btc_perp_key = ListingKey::new(binance_perp_route.clone(), "BTCUSDT");
-    let okx_inv_key = ListingKey::new(okx_swap_route.clone(), "BTC-USD-SWAP");
-    let btc_perp_info = ListingInfo {
-        key: btc_perp_key.clone(),
-        kind: InstrumentKind::Perpetual,
-        status: ListingStatus::Trading,
+    let btc_perp = Instrument::Perpetual {
         base: SmolStr::new_static("BTC"),
         quote: SmolStr::new_static("USDT"),
-        settle: Some(SmolStr::new_static("USDT")),
-        display_name: SmolStr::new_static("BTC/USDT"),
+        settle: SmolStr::new_static("USDT"),
+    };
+    let okx_inv = Instrument::Perpetual {
+        base: SmolStr::new_static("BTC"),
+        quote: SmolStr::new_static("USD"),
+        settle: SmolStr::new_static("BTC"),
+    };
+    let btc_perp_key = btc_perp.listing_key(binance_perp_route.clone());
+    let okx_inv_key = okx_inv.listing_key(okx_swap_route.clone());
+    let btc_perp_info = ListingInfo {
+        key: btc_perp_key.clone(),
+        instrument: btc_perp,
+        status: ListingStatus::Trading,
+        description: None,
         native_symbol: SmolStr::new_static("BTCUSDT"),
         price_tick: parse_decimal("0.1").unwrap(),
         qty_step: parse_decimal("0.001").unwrap(),
@@ -1946,12 +1955,9 @@ fn candlestick_top_toolbar_omits_symbol_picker_and_tab_coins_replaces_instrument
     };
     let okx_inv_info = ListingInfo {
         key: okx_inv_key.clone(),
-        kind: InstrumentKind::Perpetual,
+        instrument: okx_inv,
         status: ListingStatus::Trading,
-        base: SmolStr::new_static("BTC"),
-        quote: SmolStr::new_static("USD"),
-        settle: Some(SmolStr::new_static("BTC")),
-        display_name: SmolStr::new_static("BTC/USD PERP"),
+        description: None,
         native_symbol: SmolStr::new_static("BTC-USD-SWAP"),
         price_tick: parse_decimal("0.1").unwrap(),
         qty_step: parse_decimal("1").unwrap(),
@@ -2003,16 +2009,7 @@ fn candlestick_top_toolbar_omits_symbol_picker_and_tab_coins_replaces_instrument
             }],
             0,
         ),
-        move |_rt, services, host| {
-            let hub_for_fmt = Arc::clone(&hub_fmt);
-            host.set_instrument_formatter(move |sel| {
-                hub_for_fmt
-                    .inner
-                    .snapshot()
-                    .get(&sel.listing)
-                    .map(ListingInfo::unified_symbol)
-                    .unwrap_or_else(|| sel.listing.symbol.clone())
-            });
+        move |_rt, services, _host| {
             services.insert::<dyn CatalogReader>(Arc::clone(&hub_fmt) as Arc<dyn CatalogReader>);
             services
                 .insert::<dyn MarketDataSource>(Arc::clone(&hub_fmt) as Arc<dyn MarketDataSource>);
@@ -2964,7 +2961,7 @@ fn unloaded_market_hides_toolbars_and_chart_with_empty_state_and_recovers() {
     let hub = Arc::new(MockCandlestickHub::new());
     let sel = InstrumentSelection::new(ListingKey::new(
         VenueRoute::new_static(VenueId::Binance, BINANCE_SPOT),
-        "BTCUSDT",
+        "BTC/USDT",
     ));
     let candles = make_candles(80, 1_700_000_000_000, 60_000);
     hub.set_on_candles(move |_| Ok(candles.clone()));
@@ -3271,16 +3268,18 @@ fn top_toolbar_layout_order_secondary_indicators_and_right_aligned_popups() {
     let caps = CapabilitySet::EMPTY
         .with(CapabilityId::Candlesticks)
         .with(CapabilityId::Tickers);
-    let nvda_key = ListingKey::new(us_route, "NVDA");
-    let nvda_info = ListingInfo {
-        key: nvda_key.clone(),
-        kind: InstrumentKind::Spot,
-        status: ListingStatus::Trading,
+    let nvda = Instrument::Spot {
         base: SmolStr::new_static("NVDA"),
         quote: SmolStr::new_static("USD"),
-        settle: None,
-        display_name: SmolStr::new_static("NVDA"),
-        native_symbol: SmolStr::new_static("NVDA"),
+        disambiguator: None,
+    };
+    let nvda_key = nvda.listing_key(us_route);
+    let nvda_info = ListingInfo {
+        key: nvda_key.clone(),
+        instrument: nvda,
+        status: ListingStatus::Trading,
+        description: Some(SmolStr::new_static("NVIDIA Corp.")),
+        native_symbol: SmolStr::new_static("NVDA.US"),
         price_tick: parse_decimal("0.01").unwrap(),
         qty_step: parse_decimal("1").unwrap(),
         contract_size: None,
@@ -3363,19 +3362,19 @@ fn top_toolbar_ticker_multi_venue_cold_start_missing_fields_and_fusion_isolation
     let expected_last_close = candles.last().unwrap().close;
 
     let hub_no_ticker = Arc::new(MockCandlestickHub::new());
-    let no_ticker_key = ListingKey::new(
-        VenueRoute::new_static(VenueId::Binance, BINANCE_SPOT),
-        "NO_TICK",
-    );
+    let no_ticker_inst = Instrument::Spot {
+        base: SmolStr::new_static("BTC"),
+        quote: SmolStr::new_static("USDT"),
+        disambiguator: None,
+    };
+    let no_ticker_key =
+        no_ticker_inst.listing_key(VenueRoute::new_static(VenueId::Binance, BINANCE_SPOT));
     let no_ticker_sel = hub_no_ticker.setup_single_listing(
         ListingInfo {
             key: no_ticker_key,
-            kind: InstrumentKind::Spot,
+            instrument: no_ticker_inst,
             status: ListingStatus::Trading,
-            base: SmolStr::new_static("BTC"),
-            quote: SmolStr::new_static("USDT"),
-            settle: None,
-            display_name: SmolStr::new_static("BTC/USDT"),
+            description: None,
             native_symbol: SmolStr::new_static("NO_TICK"),
             price_tick: parse_decimal("0.01").unwrap(),
             qty_step: parse_decimal("0.001").unwrap(),
@@ -3403,19 +3402,21 @@ fn top_toolbar_ticker_multi_venue_cold_start_missing_fields_and_fusion_isolation
     let hl_caps = CapabilitySet::EMPTY
         .with(CapabilityId::Candlesticks)
         .with(CapabilityId::Tickers);
-    let hl_key = ListingKey::new(
-        VenueRoute::new_static(VenueId::Hyperliquid, HYPERLIQUID_CORE_PERP),
-        "HYPE",
-    );
+    let hl_inst = Instrument::Perpetual {
+        base: SmolStr::new_static("HYPE"),
+        quote: SmolStr::new_static("USDC"),
+        settle: SmolStr::new_static("USDC"),
+    };
+    let hl_key = hl_inst.listing_key(VenueRoute::new_static(
+        VenueId::Hyperliquid,
+        HYPERLIQUID_CORE_PERP,
+    ));
     let hl_sel = hub_hl.setup_single_listing(
         ListingInfo {
             key: hl_key.clone(),
-            kind: InstrumentKind::Perpetual,
+            instrument: hl_inst,
             status: ListingStatus::Trading,
-            base: SmolStr::new_static("HYPE"),
-            quote: SmolStr::new_static("USDC"),
-            settle: Some(SmolStr::new_static("USDC")),
-            display_name: SmolStr::new_static("HYPE/USDC:USDC"),
+            description: None,
             native_symbol: SmolStr::new_static("HYPE"),
             price_tick: parse_decimal("0.01").unwrap(),
             qty_step: parse_decimal("0.1").unwrap(),
@@ -3455,19 +3456,18 @@ fn top_toolbar_ticker_multi_venue_cold_start_missing_fields_and_fusion_isolation
     assert_contains_text(h_hl.window(), "2.78M");
 
     let hub_okx = Arc::new(MockCandlestickHub::new());
-    let okx_key = ListingKey::new(
-        VenueRoute::new_static(VenueId::Okx, OKX_SWAP),
-        "BTC-USDT-SWAP",
-    );
+    let okx_inst = Instrument::Perpetual {
+        base: SmolStr::new_static("BTC"),
+        quote: SmolStr::new_static("USDT"),
+        settle: SmolStr::new_static("USDT"),
+    };
+    let okx_key = okx_inst.listing_key(VenueRoute::new_static(VenueId::Okx, OKX_SWAP));
     let okx_sel = hub_okx.setup_single_listing(
         ListingInfo {
             key: okx_key.clone(),
-            kind: InstrumentKind::Perpetual,
+            instrument: okx_inst,
             status: ListingStatus::Trading,
-            base: SmolStr::new_static("BTC"),
-            quote: SmolStr::new_static("USDT"),
-            settle: Some(SmolStr::new_static("USDT")),
-            display_name: SmolStr::new_static("BTC/USDT:USDT"),
+            description: None,
             native_symbol: SmolStr::new_static("BTC-USDT-SWAP"),
             price_tick: parse_decimal("0.1").unwrap(),
             qty_step: parse_decimal("1").unwrap(),
@@ -3510,20 +3510,19 @@ fn top_toolbar_ticker_multi_venue_cold_start_missing_fields_and_fusion_isolation
     );
 
     let hub_us = Arc::new(MockCandlestickHub::new());
-    let us_key = ListingKey::new(
-        VenueRoute::new_static(VenueId::Longbridge, LONGBRIDGE_US),
-        "AAPL",
-    );
+    let us_inst = Instrument::Spot {
+        base: SmolStr::new_static("AAPL"),
+        quote: SmolStr::new_static("USD"),
+        disambiguator: None,
+    };
+    let us_key = us_inst.listing_key(VenueRoute::new_static(VenueId::Longbridge, LONGBRIDGE_US));
     let us_sel = hub_us.setup_single_listing(
         ListingInfo {
             key: us_key.clone(),
-            kind: InstrumentKind::Spot,
+            instrument: us_inst,
             status: ListingStatus::Trading,
-            base: SmolStr::new_static("AAPL"),
-            quote: SmolStr::new_static("USD"),
-            settle: None,
-            display_name: SmolStr::new_static("AAPL"),
-            native_symbol: SmolStr::new_static("AAPL"),
+            description: Some(SmolStr::new_static("Apple Inc.")),
+            native_symbol: SmolStr::new_static("AAPL.US"),
             price_tick: parse_decimal("0.01").unwrap(),
             qty_step: parse_decimal("1").unwrap(),
             contract_size: None,
@@ -3956,17 +3955,24 @@ fn top_toolbar_ticker_persists_across_timeframe_switch_and_tab_warm_cache() {
     let caps = CapabilitySet::EMPTY
         .with(CapabilityId::Candlesticks)
         .with(CapabilityId::Tickers);
-    let btc_key = ListingKey::new(route.clone(), "BTCUSDT");
-    let eth_key = ListingKey::new(route.clone(), "ETHUSDT");
-    let make_info = |key: ListingKey, base: &'static str, name: &'static str| ListingInfo {
-        key,
-        kind: InstrumentKind::Spot,
-        status: ListingStatus::Trading,
-        base: SmolStr::new_static(base),
+    let btc_inst = Instrument::Spot {
+        base: SmolStr::new_static("BTC"),
         quote: SmolStr::new_static("USDT"),
-        settle: None,
-        display_name: SmolStr::new_static(name),
-        native_symbol: SmolStr::new_static(base),
+        disambiguator: None,
+    };
+    let eth_inst = Instrument::Spot {
+        base: SmolStr::new_static("ETH"),
+        quote: SmolStr::new_static("USDT"),
+        disambiguator: None,
+    };
+    let btc_key = btc_inst.listing_key(route.clone());
+    let eth_key = eth_inst.listing_key(route.clone());
+    let make_info = |key: ListingKey, instrument: Instrument, native: &'static str| ListingInfo {
+        key,
+        instrument,
+        status: ListingStatus::Trading,
+        description: None,
+        native_symbol: SmolStr::new_static(native),
         price_tick: parse_decimal("0.01").unwrap(),
         qty_step: parse_decimal("0.001").unwrap(),
         contract_size: None,
@@ -3980,8 +3986,8 @@ fn top_toolbar_ticker_persists_across_timeframe_switch_and_tab_warm_cache() {
             has_catalog: true,
         }],
         vec![
-            make_info(btc_key.clone(), "BTC", "BTC/USDT"),
-            make_info(eth_key.clone(), "ETH", "ETH/USDT"),
+            make_info(btc_key.clone(), btc_inst, "BTCUSDT"),
+            make_info(eth_key.clone(), eth_inst, "ETHUSDT"),
         ],
     );
     hub.inner.state.write().timeframes.insert(
@@ -4035,15 +4041,7 @@ fn top_toolbar_ticker_persists_across_timeframe_switch_and_tab_warm_cache() {
             ],
             0,
         ),
-        move |_rt, services, host| {
-            let h2 = Arc::clone(&hub_for_setup);
-            host.set_instrument_formatter(move |sel| {
-                h2.inner
-                    .snapshot()
-                    .get(&sel.listing)
-                    .map(ListingInfo::unified_symbol)
-                    .unwrap_or_else(|| sel.listing.symbol.clone())
-            });
+        move |_rt, services, _host| {
             services
                 .insert::<dyn CatalogReader>(Arc::clone(&hub_for_setup) as Arc<dyn CatalogReader>);
             services.insert::<dyn MarketDataSource>(
@@ -4076,7 +4074,12 @@ fn timeframe_labels_localize_across_dropdown_quick_bar_and_tab_on_locale_switch(
     let hub = Arc::new(MockCandlestickHub::new());
     let route = VenueRoute::new_static(VenueId::Binance, BINANCE_SPOT);
     let caps = CapabilitySet::EMPTY.with(CapabilityId::Candlesticks);
-    let btc_key = ListingKey::new(route.clone(), "BTCUSDT");
+    let btc_inst = Instrument::Spot {
+        base: SmolStr::new_static("BTC"),
+        quote: SmolStr::new_static("USDT"),
+        disambiguator: None,
+    };
+    let btc_key = btc_inst.listing_key(route.clone());
     hub.inner.set_catalog(
         vec![ScopeDescriptor {
             route: route.clone(),
@@ -4085,12 +4088,9 @@ fn timeframe_labels_localize_across_dropdown_quick_bar_and_tab_on_locale_switch(
         }],
         vec![ListingInfo {
             key: btc_key.clone(),
-            kind: InstrumentKind::Spot,
+            instrument: btc_inst,
             status: ListingStatus::Trading,
-            base: SmolStr::new_static("BTC"),
-            quote: SmolStr::new_static("USDT"),
-            settle: None,
-            display_name: SmolStr::new_static("BTC/USDT"),
+            description: None,
             native_symbol: SmolStr::new_static("BTCUSDT"),
             price_tick: parse_decimal("0.01").unwrap(),
             qty_step: parse_decimal("0.001").unwrap(),
@@ -4136,15 +4136,7 @@ fn timeframe_labels_localize_across_dropdown_quick_bar_and_tab_on_locale_switch(
             }],
             0,
         ),
-        move |_rt, services, host| {
-            let h2 = Arc::clone(&hub_for_setup);
-            host.set_instrument_formatter(move |sel| {
-                h2.inner
-                    .snapshot()
-                    .get(&sel.listing)
-                    .map(ListingInfo::unified_symbol)
-                    .unwrap_or_else(|| sel.listing.symbol.clone())
-            });
+        move |_rt, services, _host| {
             services
                 .insert::<dyn CatalogReader>(Arc::clone(&hub_for_setup) as Arc<dyn CatalogReader>);
             services.insert::<dyn MarketDataSource>(

@@ -13,7 +13,7 @@ use data_core::{
 use i18n::Locale;
 use market_model::{
     Adjustment, BINANCE_SPOT, Candle, CandleQuery, CapabilityId, CapabilitySet, CatalogReader,
-    CatalogSnapshot, ForceOrder, HYPERLIQUID_CORE_PERP, InstrumentKind, InstrumentSelection,
+    CatalogSnapshot, ForceOrder, HYPERLIQUID_CORE_PERP, Instrument, InstrumentSelection,
     LONGBRIDGE_US, ListingInfo, ListingKey, ListingStatus, LongShortRatioPoint, MarketDataSource,
     MarketError, MarketTrade, OpenInterestPoint, OrderBookLevel, OrderBookSnapshot,
     OrderBookUpdate, PredictionEventDetail, PredictionEventRef, PredictionEventsPage,
@@ -334,15 +334,17 @@ fn spot_listing(
     price_tick: &str,
     qty_step: &str,
 ) -> (ListingKey, ListingInfo) {
-    let key = ListingKey::new(route.clone(), symbol);
-    let info = ListingInfo {
-        key: key.clone(),
-        kind: InstrumentKind::Spot,
-        status: ListingStatus::Trading,
+    let instrument = Instrument::Spot {
         base: SmolStr::new(base),
         quote: SmolStr::new(quote),
-        settle: None,
-        display_name: SmolStr::new(format!("{base}/{quote}")),
+        disambiguator: None,
+    };
+    let key = instrument.listing_key(route.clone());
+    let info = ListingInfo {
+        key: key.clone(),
+        instrument,
+        status: ListingStatus::Trading,
+        description: None,
         native_symbol: SmolStr::new(symbol),
         price_tick: dec(price_tick),
         qty_step: dec(qty_step),
@@ -490,7 +492,7 @@ fn mean_luma(img: &ui::headless::RgbaImage, x0: u32, y0: u32, x1: u32, y1: u32) 
 #[test]
 fn pure_book_engine_grouping_cap_mid_spread_tick_imbalance_and_deep_noise_skip() {
     let route = spot_route();
-    let listing = ListingKey::new(route, "BTCUSDT");
+    let listing = ListingKey::new(route, "BTC/USDT");
     let precision = ListingPrecision {
         price_tick: dec("0.01"),
         quantity_tick: dec("0.001"),
@@ -3588,15 +3590,17 @@ fn headless_adaptive_dropdown_clean_labels_and_hyperliquid_effective_tick() {
         spot_listing(&binance_route, "BTC", "USDT", "BTCUSDT", "0.01", "0.001");
     let (usdc_key, usdc_info) =
         spot_listing(&binance_route, "USDC", "USDT", "USDCUSDT", "0.0001", "1");
-    let sol_key = ListingKey::new(hl_route.clone(), "SOL");
-    let sol_info = ListingInfo {
-        key: sol_key.clone(),
-        kind: InstrumentKind::Perpetual,
-        status: ListingStatus::Trading,
+    let sol_inst = Instrument::Perpetual {
         base: SmolStr::new_static("SOL"),
         quote: SmolStr::new_static("USDC"),
-        settle: Some(SmolStr::new_static("USDC")),
-        display_name: SmolStr::new_static("SOL/USDC"),
+        settle: SmolStr::new_static("USDC"),
+    };
+    let sol_key = sol_inst.listing_key(hl_route.clone());
+    let sol_info = ListingInfo {
+        key: sol_key.clone(),
+        instrument: sol_inst,
+        status: ListingStatus::Trading,
+        description: None,
         native_symbol: SmolStr::new_static("SOL"),
         price_tick: dec("0.0001"),
         qty_step: dec("0.01"),

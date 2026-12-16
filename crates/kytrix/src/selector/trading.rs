@@ -238,7 +238,7 @@ impl TradingSelector {
         if let Some(listing) = self.selected_listing() {
             let venue_name = venue_display_name(listing.key.route.venue, &self.translate);
             let scope_name = scope_display_label(&listing.key.route, &self.translate);
-            format_smolstr!("{} · {venue_name} / {scope_name}", listing.display_name)
+            format_smolstr!("{} · {venue_name} / {scope_name}", listing.key.symbol)
         } else {
             self.translate.text("shell.selector.no_instruments")
         }
@@ -903,22 +903,22 @@ impl TradingSelector {
         name_style.wrap = TextWrap::NoWrap;
         name_style.overflow = TextOverflow::Ellipsis;
         name_style.max_lines = Some(1);
-        ctx.mount_text_styled(
-            left,
-            listing.display_name.clone(),
-            name_style,
-            LayoutStyle::default().flex_shrink(0.0),
-        );
+        let primary_layout = if listing.description.is_some() {
+            LayoutStyle::default().flex_shrink(0.0)
+        } else {
+            LayoutStyle::default().min_width(px(0.0)).flex_shrink(1.0)
+        };
+        ctx.mount_text_styled(left, listing.key.symbol.clone(), name_style, primary_layout);
 
-        if listing.native_symbol != listing.display_name {
-            let mut native_style = ctx.theme.text_style(TextRole::Meta, palette.text_muted);
-            native_style.wrap = TextWrap::NoWrap;
-            native_style.overflow = TextOverflow::Ellipsis;
-            native_style.max_lines = Some(1);
+        if let Some(desc) = &listing.description {
+            let mut desc_style = ctx.theme.text_style(TextRole::Meta, palette.text_muted);
+            desc_style.wrap = TextWrap::NoWrap;
+            desc_style.overflow = TextOverflow::Ellipsis;
+            desc_style.max_lines = Some(1);
             ctx.mount_text_styled(
                 left,
-                listing.native_symbol.clone(),
-                native_style,
+                desc.clone(),
+                desc_style,
                 LayoutStyle::default().min_width(px(0.0)).flex_shrink(1.0),
             );
         }
@@ -933,19 +933,11 @@ impl TradingSelector {
             VisualStyle::default(),
         );
 
-        if !listing.base.is_empty() && !listing.quote.is_empty() {
-            ctx.mount_text(
-                right,
-                format_smolstr!("{}/{}", listing.base, listing.quote),
-                TextRole::Meta,
-                palette.text_secondary,
-                LayoutStyle::default().flex_shrink(0.0),
-            );
-        }
-
-        let kind_label = match listing.kind {
+        let kind_label = match listing.kind() {
             InstrumentKind::Spot => SmolStr::new_static("SPOT"),
             InstrumentKind::Perpetual => SmolStr::new_static("PERP"),
+            InstrumentKind::Future => SmolStr::new_static("FUT"),
+            InstrumentKind::Option => SmolStr::new_static("OPT"),
             InstrumentKind::Outcome => SmolStr::new_static("OUTCOME"),
         };
         Badge::new(kind_label)
@@ -1009,7 +1001,7 @@ impl TradingSelector {
                     && listing
                         .capabilities
                         .contains(self.request.capability.required_capability)
-                    && self.request.capability.kind_filter.matches(listing.kind)
+                    && self.request.capability.kind_filter.matches(listing.kind())
             })
             .count()
     }
@@ -1038,18 +1030,22 @@ impl TradingSelector {
             {
                 continue;
             }
-            if !self.request.capability.kind_filter.matches(listing.kind) {
+            if !self.request.capability.kind_filter.matches(listing.kind()) {
                 continue;
             }
 
             if let Some(pat) = &pattern {
                 let mut best: Option<u32> = None;
                 for field in [
-                    listing.display_name.as_str(),
-                    listing.native_symbol.as_str(),
-                    listing.base.as_str(),
-                    listing.quote.as_str(),
-                ] {
+                    Some(listing.key.symbol.as_str()),
+                    Some(listing.native_symbol.as_str()),
+                    Some(listing.base()),
+                    Some(listing.quote()),
+                    listing.description.as_deref(),
+                ]
+                .into_iter()
+                .flatten()
+                {
                     if field.is_empty() {
                         continue;
                     }
@@ -1068,7 +1064,6 @@ impl TradingSelector {
 
         scored.sort_by(|a, b| {
             b.0.cmp(&a.0)
-                .then_with(|| a.1.display_name.cmp(&b.1.display_name))
                 .then_with(|| a.1.key.symbol.cmp(&b.1.key.symbol))
                 .then_with(|| a.1.key.route.cmp(&b.1.key.route))
         });

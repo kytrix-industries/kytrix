@@ -270,7 +270,7 @@ fn extract_spot_readings(
 
     let mut spots: AHashMap<ListingKey, ListingInfo> = AHashMap::with_capacity(listings.len());
     for info in listings {
-        if info.kind == InstrumentKind::Spot {
+        if info.kind() == InstrumentKind::Spot {
             spots.insert(info.key.clone(), info);
         }
     }
@@ -286,23 +286,25 @@ fn extract_spot_readings(
         if notional.is_sign_negative() {
             continue;
         }
-        if !matches!(info.quote.as_str(), USDT_CODE | USDC_CODE) {
+        let quote = info.quote();
+        if !matches!(quote, USDT_CODE | USDC_CODE) {
             continue;
         }
-        if info.base.is_empty() {
+        let base = info.base();
+        if base.is_empty() {
             return Err(VolumeHeatmapError::AssetNotNamed {
                 listing: ticker.listing,
             });
         }
-        if EXCLUDED_BASE_CODES.contains(&info.base.as_str()) {
+        if EXCLUDED_BASE_CODES.contains(&base) {
             continue;
         }
 
         readings.push(SpotReading {
             listing: ticker.listing,
             price_tick: info.price_tick,
-            base_label: info.base.clone(),
-            quote_label: info.quote.clone(),
+            base_label: SmolStr::new(base),
+            quote_label: SmolStr::new(quote),
             monotonic_id: ticker.monotonic_id,
             open: ticker.open,
             last: ticker.last,

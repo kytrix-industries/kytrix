@@ -9,7 +9,7 @@ use force_order::{
     format::{format_time_ms, format_usd_notional_compact},
 };
 use market_model::{
-    BINANCE_USD_M_PERP, CapabilityId, CapabilitySet, CatalogSnapshot, ForceOrder, InstrumentKind,
+    BINANCE_USD_M_PERP, CapabilityId, CapabilitySet, CatalogSnapshot, ForceOrder, Instrument,
     ListingInfo, ListingKey, ListingStatus, OKX_SWAP, PositionSide, QuantityKind, ScopeDescriptor,
     VenueId, VenueRoute,
 };
@@ -28,16 +28,18 @@ fn seed_engine(count: usize) -> (ForceOrderEngine, Vec<ListingKey>) {
     let mut infos = Vec::with_capacity(coins.len() * 2);
     let mut keys = Vec::with_capacity(coins.len() * 2);
     for coin in coins {
-        let b_sym = format_smolstr!("{coin}USDT");
-        let b_key = ListingKey::new(bin_route.clone(), b_sym.clone());
-        infos.push(ListingInfo {
-            key: b_key.clone(),
-            kind: InstrumentKind::Perpetual,
-            status: ListingStatus::Trading,
+        let b_instrument = Instrument::Perpetual {
             base: SmolStr::new(coin),
             quote: SmolStr::new_static("USDT"),
-            settle: Some(SmolStr::new_static("USDT")),
-            display_name: format_smolstr!("{coin}/USDT"),
+            settle: SmolStr::new_static("USDT"),
+        };
+        let b_key = b_instrument.listing_key(bin_route.clone());
+        let b_sym = format_smolstr!("{coin}USDT");
+        infos.push(ListingInfo {
+            key: b_key.clone(),
+            instrument: b_instrument,
+            status: ListingStatus::Trading,
+            description: None,
             native_symbol: b_sym,
             price_tick: dec("0.01"),
             qty_step: dec("0.001"),
@@ -47,16 +49,18 @@ fn seed_engine(count: usize) -> (ForceOrderEngine, Vec<ListingKey>) {
         });
         keys.push(b_key);
 
-        let o_sym = format_smolstr!("{coin}-USDT-SWAP");
-        let o_key = ListingKey::new(okx_route.clone(), o_sym.clone());
-        infos.push(ListingInfo {
-            key: o_key.clone(),
-            kind: InstrumentKind::Perpetual,
-            status: ListingStatus::Trading,
+        let o_instrument = Instrument::Perpetual {
             base: SmolStr::new(coin),
             quote: SmolStr::new_static("USDT"),
-            settle: Some(SmolStr::new_static("USDT")),
-            display_name: format_smolstr!("{coin}/USDT PERP"),
+            settle: SmolStr::new_static("USDT"),
+        };
+        let o_key = o_instrument.listing_key(okx_route.clone());
+        let o_sym = format_smolstr!("{coin}-USDT-SWAP");
+        infos.push(ListingInfo {
+            key: o_key.clone(),
+            instrument: o_instrument,
+            status: ListingStatus::Trading,
+            description: None,
             native_symbol: o_sym,
             price_tick: dec("0.01"),
             qty_step: dec("1"),

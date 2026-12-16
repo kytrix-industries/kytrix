@@ -260,6 +260,7 @@ fn mock_catalog_response(req: &serde_json::Value) -> Option<String> {
             serde_json::json!({
                 "universe": [
                     { "name": "BTC", "szDecimals": 5, "isDelisted": false },
+                    { "name": "kPEPE", "szDecimals": 0, "isDelisted": false },
                     { "name": "OLD", "szDecimals": 2, "isDelisted": true }
                 ]
             })
@@ -348,6 +349,12 @@ fn mock_catalog_response(req: &serde_json::Value) -> Option<String> {
                         "outcome": 40001,
                         "name": "Plain Market",
                         "description": "tag:misc",
+                        "sideSpecs": [{ "name": "Yes" }, { "name": "No" }]
+                    },
+                    {
+                        "outcome": 40002,
+                        "name": "Plain Market",
+                        "description": "tag:dup",
                         "sideSpecs": [{ "name": "Yes" }, { "name": "No" }]
                     },
                     {
@@ -472,6 +479,61 @@ fn unit_helpers_config_parsers_and_errors() {
             .resolve_listing_for_coin("#300110", std::slice::from_ref(&core_perp))
             .is_none()
     );
+    assert!(
+        empty_index
+            .resolve_listing_for_coin("@107", std::slice::from_ref(&core_spot))
+            .is_none()
+    );
+    assert_eq!(
+        empty_index.resolve_listing_for_coin("kPEPE", std::slice::from_ref(&core_perp)),
+        Some(ListingKey::new(core_perp.clone(), "kPEPE/USDC:USDC"))
+    );
+    assert_eq!(
+        empty_index.resolve_listing_for_coin("xyz:NVDA", std::slice::from_ref(&perp_dex)),
+        Some(ListingKey::new(perp_dex.clone(), "NVDA/USDC:USDC"))
+    );
+    assert_eq!(
+        empty_index.resolve_listing_for_coin("PURR/USDC", std::slice::from_ref(&core_spot)),
+        Some(ListingKey::new(core_spot.clone(), "PURR/USDC"))
+    );
+    assert_eq!(
+        empty_index
+            .resolve_wire_coin(&ListingKey::new(core_perp.clone(), "kPEPE/USDC:USDC"))
+            .unwrap()
+            .as_str(),
+        "kPEPE"
+    );
+    assert_eq!(
+        empty_index
+            .resolve_wire_coin(&ListingKey::new(perp_dex.clone(), "NVDA/USDC:USDC"))
+            .unwrap()
+            .as_str(),
+        "xyz:NVDA"
+    );
+    assert_eq!(
+        empty_index
+            .resolve_wire_coin(&ListingKey::new(core_spot.clone(), "PURR/USDC"))
+            .unwrap()
+            .as_str(),
+        "PURR/USDC"
+    );
+    for bad_cold_key in [
+        ListingKey::new(core_perp.clone(), "BTC"),
+        ListingKey::new(core_perp.clone(), "BTC/USDT:USDT"),
+        ListingKey::new(core_perp.clone(), "/USDC:USDC"),
+        ListingKey::new(core_perp.clone(), "BTC /USDC:USDC"),
+        ListingKey::new(core_spot.clone(), "HYPE/USDC#108"),
+        ListingKey::new(core_spot.clone(), "PURR"),
+        ListingKey::new(core_spot.clone(), "PURR/"),
+        ListingKey::new(outcome_core.clone(), "BTC > 74456 (Yes)"),
+        ListingKey::new(outcome_venue.clone(), "Team A Wins (Yes)"),
+        ListingKey::new(bad_venue.clone(), "BTC/USDT"),
+    ] {
+        assert!(matches!(
+            empty_index.resolve_wire_coin(&bad_cold_key),
+            Err(MarketError::ListingNotFound(_))
+        ));
+    }
 
     assert_eq!(
         normalize_perp_coin("xyz:NVDA", Some("xyz")),
@@ -961,40 +1023,42 @@ async fn catalog_stage_and_endpoint_error_propagation() {
         .iter()
         .find(|l| l.key.route == perp_route)
         .expect("core perp listing");
-    assert_eq!(perp_listing.settle.as_deref(), Some("USDC"));
+    assert_eq!(perp_listing.settle(), Some("USDC"));
+    assert_eq!(perp_listing.description, None);
     assert_eq!(
         perp_listing.unified_symbol(),
-        format!("{}/USDC:USDC", perp_listing.base)
+        format!("{}/USDC:USDC", perp_listing.base())
     );
     let spot_listing = loaded
         .listings
         .iter()
         .find(|l| l.key.route == spot_route)
         .expect("core spot listing");
-    assert_eq!(spot_listing.settle, None);
+    assert_eq!(spot_listing.settle(), None);
+    assert_eq!(spot_listing.description, None);
     assert_eq!(
         spot_listing.unified_symbol(),
-        format!("{}/{}", spot_listing.base, spot_listing.quote)
+        format!("{}/{}", spot_listing.base(), spot_listing.quote())
     );
     let dex_listing = loaded
         .listings
         .iter()
         .find(|l| l.key.route == dex_route)
         .expect("dex perp listing");
-    assert_eq!(dex_listing.settle.as_deref(), Some("USDC"));
+    assert_eq!(dex_listing.settle(), Some("USDC"));
     assert_eq!(
         dex_listing.unified_symbol(),
-        format!("{}/USDC:USDC", dex_listing.base)
+        format!("{}/USDC:USDC", dex_listing.base())
     );
     let out_listing = loaded
         .listings
         .iter()
         .find(|l| l.key.route == out_route)
         .expect("outcome listing");
-    assert_eq!(out_listing.settle, None);
-    assert_eq!(out_listing.unified_symbol(), out_listing.display_name);
+    assert_eq!(out_listing.settle(), None);
+    assert_eq!(out_listing.unified_symbol(), out_listing.key.symbol);
     let bad_route = VenueRoute::new_static(VenueId::Binance, "spot");
-    let btc = ListingKey::new(perp_route.clone(), "BTC");
+    let btc = ListingKey::new(perp_route.clone(), "BTC/USDC:USDC");
     let unknown = ListingKey::new(perp_route.clone(), "UNKNOWN");
     let user = EvmAddress::parse("0x1111111111111111111111111111111111111111").unwrap();
 
@@ -1424,6 +1488,7 @@ async fn catalog_market_feed_and_prediction_rest_end_to_end() {
                     "universe": [
                         { "tokens": [1, 0], "name": "PURR/USDC", "index": 0 },
                         { "tokens": [150, 0], "name": "@107", "index": 107 },
+                        { "tokens": [150, 0], "name": "@108", "index": 108 },
                         { "tokens": [999, 0], "name": "@999", "index": 999 }
                     ]
                 },
@@ -1431,6 +1496,7 @@ async fn catalog_market_feed_and_prediction_rest_end_to_end() {
                     { "prevDayPx": "0.1", "markPx": "0.2" },
                     { "coin": "PURR/USDC", "prevDayPx": "0.10", "markPx": "0.12", "midPx": "0.121", "dayBaseVlm": "1000", "dayNtlVlm": "120" },
                     { "coin": "@107", "prevDayPx": "20.0", "markPx": "22.0", "dayBaseVlm": "500", "dayNtlVlm": "11000" },
+                    { "coin": "@108", "prevDayPx": "20.0", "markPx": "22.1", "dayBaseVlm": "100", "dayNtlVlm": "2210" },
                     { "coin": "@999", "prevDayPx": "1.0", "markPx": "1.1" },
                     { "coin": "#300110", "prevDayPx": "0.50", "markPx": "0.61", "midPx": "0.62", "dayBaseVlm": "100", "dayNtlVlm": "6200" },
                     { "coin": "#300111", "prevDayPx": "0.50", "markPx": "0.39", "dayBaseVlm": "100", "dayNtlVlm": "3800" },
@@ -1462,46 +1528,63 @@ async fn catalog_market_feed_and_prediction_rest_end_to_end() {
     assert!(loaded.listings.iter().any(|l| {
         l.key.route.scope.as_str() == HYPERLIQUID_CORE_SPOT
             && l.key.symbol.as_str() == "HYPE/USDC"
-            && l.kind == InstrumentKind::Spot
+            && l.kind() == InstrumentKind::Spot
+            && l.description.is_none()
+            && l.unified_symbol() == "HYPE/USDC"
             && l.price_decimals() == 6
             && l.qty_decimals() == 2
     }));
     assert!(loaded.listings.iter().any(|l| {
         l.key.route.scope.as_str() == HYPERLIQUID_CORE_SPOT
             && l.key.symbol.as_str() == "HYPE/USDC#108"
+            && l.unified_symbol() == "HYPE/USDC#108"
     }));
     assert!(loaded.listings.iter().any(|l| {
         l.key.route.scope.as_str() == HYPERLIQUID_CORE_PERP
-            && l.key.symbol.as_str() == "BTC"
+            && l.key.symbol.as_str() == "BTC/USDC:USDC"
+            && l.native_symbol.as_str() == "BTC"
             && l.price_decimals() == 1
             && l.qty_decimals() == 5
             && l.status == ListingStatus::Trading
     }));
     assert!(loaded.listings.iter().any(|l| {
         l.key.route.scope.as_str() == HYPERLIQUID_CORE_PERP
-            && l.key.symbol.as_str() == "OLD"
+            && l.key.symbol.as_str() == "kPEPE/USDC:USDC"
+            && l.native_symbol.as_str() == "kPEPE"
+            && l.base() == "kPEPE"
+    }));
+    assert!(loaded.listings.iter().any(|l| {
+        l.key.route.scope.as_str() == HYPERLIQUID_CORE_PERP
+            && l.key.symbol.as_str() == "OLD/USDC:USDC"
             && l.status == ListingStatus::Expired
     }));
     assert!(loaded.listings.iter().any(|l| {
-        l.key.route.scope.as_str() == "perp-dex/xyz" && l.key.symbol.as_str() == "NVDA"
+        l.key.route.scope.as_str() == "perp-dex/xyz"
+            && l.key.symbol.as_str() == "NVDA/USDC:USDC"
+            && l.native_symbol.as_str() == "xyz:NVDA"
     }));
     assert!(loaded.listings.iter().any(|l| {
         l.key.route.scope.as_str() == "outcome-venue/out"
-            && l.key.symbol.as_str() == "27037:0"
-            && l.base.as_str() == "DET"
-            && l.display_name.as_str() == "Pistons vs Wizards (DET)"
-            && l.kind == InstrumentKind::Outcome
+            && l.key.symbol.as_str() == "Pistons vs Wizards (DET)"
+            && l.base() == "DET"
+            && l.native_symbol.as_str() == "#270370"
+            && l.kind() == InstrumentKind::Outcome
             && l.quantity_kind == QuantityKind::OutcomeShares
     }));
     assert!(loaded.listings.iter().any(|l| {
         l.key.route.scope.as_str() == HYPERLIQUID_OUTCOME_CORE
-            && l.key.symbol.as_str() == "30011:0"
-            && l.display_name.as_str() == "BTC > 74456 (Yes)"
+            && l.key.symbol.as_str() == "BTC > 74456 (Yes)"
+            && l.native_symbol.as_str() == "#300110"
+    }));
+    assert!(loaded.listings.iter().any(|l| {
+        l.key.route.scope.as_str() == HYPERLIQUID_OUTCOME_CORE
+            && l.key.symbol.as_str() == "Plain Market (Yes)#40002"
+            && l.native_symbol.as_str() == "#400020"
     }));
 
     let btc = ListingKey::new(
         VenueRoute::new_static(VenueId::Hyperliquid, HYPERLIQUID_CORE_PERP),
-        "BTC",
+        "BTC/USDC:USDC",
     );
     let hype = ListingKey::new(
         VenueRoute::new_static(VenueId::Hyperliquid, HYPERLIQUID_CORE_SPOT),
@@ -1509,7 +1592,7 @@ async fn catalog_market_feed_and_prediction_rest_end_to_end() {
     );
     let nvda = ListingKey::new(
         VenueRoute::new_static(VenueId::Hyperliquid, "perp-dex/xyz"),
-        "NVDA",
+        "NVDA/USDC:USDC",
     );
     let unknown = ListingKey::new(
         VenueRoute::new_static(VenueId::Hyperliquid, HYPERLIQUID_CORE_PERP),
@@ -1703,6 +1786,11 @@ async fn catalog_market_feed_and_prediction_rest_end_to_end() {
     assert!(
         fresh_spot_tickers
             .iter()
+            .any(|t| t.listing.symbol.as_str() == "HYPE/USDC#108")
+    );
+    assert!(
+        !fresh_spot_tickers
+            .iter()
             .any(|t| t.listing.symbol.as_str() == "@999")
     );
 
@@ -1745,7 +1833,7 @@ async fn catalog_market_feed_and_prediction_rest_end_to_end() {
         )
         .await
         .unwrap();
-    assert_eq!(page2.events.len(), 3);
+    assert_eq!(page2.events.len(), 4);
     assert!(page2.next_cursor.is_none());
 
     let page_oob = adapter
@@ -2052,16 +2140,16 @@ async fn wallet_rest_endpoints_and_funding_since_open() {
                 perp_route.clone(),
                 dex_route.clone(),
                 spot_route.clone(),
-                out_route,
+                out_route.clone(),
             ],
             user,
             false,
         )
         .await
         .unwrap();
-    assert_eq!(uncached_fills.len(), 4);
-    assert_eq!(uncached_fills[2].listing.symbol.as_str(), "30011:0");
-    assert_eq!(uncached_fills[3].listing.symbol.as_str(), "@107");
+    assert_eq!(uncached_fills.len(), 2);
+    assert_eq!(uncached_fills[0].listing.symbol.as_str(), "BTC/USDC:USDC");
+    assert_eq!(uncached_fills[1].listing.symbol.as_str(), "NVDA/USDC:USDC");
 
     adapter
         .load_catalog(&ctx, &CancellationToken::new())
@@ -2179,6 +2267,8 @@ async fn wallet_rest_endpoints_and_funding_since_open() {
         .await
         .unwrap();
     assert_eq!(fills.len(), 2);
+    assert_eq!(fills[0].listing.symbol.as_str(), "BTC/USDC:USDC");
+    assert_eq!(fills[1].listing.symbol.as_str(), "NVDA/USDC:USDC");
     assert!(!fills[0].liquidation);
     assert_eq!(fills[0].direction, Some(HyperliquidFillDirection::OpenLong));
     assert!(fills[1].liquidation);
@@ -2186,6 +2276,13 @@ async fn wallet_rest_endpoints_and_funding_since_open() {
         fills[1].direction,
         Some(HyperliquidFillDirection::LiquidatedCrossLong)
     );
+
+    let out_fills = adapter
+        .user_fills(&ctx, vec![out_route], user, false)
+        .await
+        .unwrap();
+    assert_eq!(out_fills.len(), 1);
+    assert_eq!(out_fills[0].listing.symbol.as_str(), "BTC > 74456 (Yes)");
 
     let fills_win = adapter
         .user_fills_by_time(
@@ -2308,7 +2405,7 @@ async fn websocket_streams_heartbeat_fast_ctxs_tristate_and_gap_clear() {
     let spot_route = VenueRoute::new_static(VenueId::Hyperliquid, HYPERLIQUID_CORE_SPOT);
     let dex_route = VenueRoute::new_static(VenueId::Hyperliquid, "perp-dex/xyz");
     let out_route = VenueRoute::new_static(VenueId::Hyperliquid, HYPERLIQUID_OUTCOME_CORE);
-    let btc = ListingKey::new(perp_route.clone(), "BTC");
+    let btc = ListingKey::new(perp_route.clone(), "BTC/USDC:USDC");
     let hype = ListingKey::new(spot_route.clone(), "HYPE/USDC");
     let user = EvmAddress::parse("0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa").unwrap();
     let other_user = "0xbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
@@ -2680,4 +2777,78 @@ async fn websocket_streams_heartbeat_fast_ctxs_tristate_and_gap_clear() {
         }
     }
     assert!(saw_closed);
+}
+
+#[tokio::test]
+async fn cold_start_spot_collision_disambiguation_matches_loaded_catalog() {
+    let addr = spawn_http_server(|req| {
+        let kind = req.get("type").and_then(|v| v.as_str()).unwrap_or("");
+        let body = match kind {
+            "meta" => serde_json::json!({ "universe": [] }).to_string(),
+            "perpDexs" => serde_json::json!([null]).to_string(),
+            "outcomeMeta" => serde_json::json!({ "outcomes": [], "questions": [] }).to_string(),
+            "outcomeTemplates" => serde_json::json!({ "templates": [] }).to_string(),
+            "spotMeta" => serde_json::json!({
+                "tokens": [
+                    { "name": "USDC", "szDecimals": 8, "index": 0 },
+                    { "name": "HYPE", "szDecimals": 2, "index": 150 }
+                ],
+                "universe": [
+                    { "tokens": [150, 0], "name": "@107", "index": 107 },
+                    { "tokens": [150, 0], "name": "HYPE/USDC", "index": 108 }
+                ]
+            })
+            .to_string(),
+            "spotMetaAndAssetCtxs" => serde_json::json!([
+                {
+                    "tokens": [
+                        { "name": "USDC", "szDecimals": 8, "index": 0 },
+                        { "name": "HYPE", "szDecimals": 2, "index": 150 }
+                    ],
+                    "universe": [
+                        { "tokens": [150, 0], "name": "@107", "index": 107 },
+                        { "tokens": [150, 0], "name": "HYPE/USDC", "index": 108 }
+                    ]
+                },
+                [
+                    { "coin": "@107", "prevDayPx": "20.0", "markPx": "22.0", "midPx": "22.0" },
+                    { "coin": "HYPE/USDC", "prevDayPx": "20.0", "markPx": "23.0", "midPx": "23.0" }
+                ]
+            ])
+            .to_string(),
+            _ => "[]".to_owned(),
+        };
+        (StatusCode::OK, None, body)
+    })
+    .await;
+
+    let ctx = build_venue_ctx(ReconnectPolicy::default());
+    let adapter = HyperliquidAdapter::with_config(
+        HyperliquidEndpoints {
+            info_url: SmolStr::new(format!("http://{addr}/info")),
+            ws_url: SmolStr::new_static("ws://127.0.0.1:1/ws"),
+            heartbeat_interval: Duration::from_secs(20),
+        },
+        fast_rate_limit(),
+    );
+    let spot_route = VenueRoute::new_static(VenueId::Hyperliquid, HYPERLIQUID_CORE_SPOT);
+
+    let cold_tickers = adapter.all_tickers(&ctx, spot_route.clone()).await.unwrap();
+    let cold_symbols: Vec<&str> = cold_tickers
+        .iter()
+        .map(|t| t.listing.symbol.as_str())
+        .collect();
+    assert_eq!(cold_symbols, vec!["HYPE/USDC", "HYPE/USDC#108"]);
+
+    let loaded = adapter
+        .load_catalog(&ctx, &CancellationToken::new())
+        .await
+        .unwrap();
+    let loaded_symbols: Vec<&str> = loaded
+        .listings
+        .iter()
+        .filter(|l| l.key.route == spot_route)
+        .map(|l| l.key.symbol.as_str())
+        .collect();
+    assert_eq!(loaded_symbols, vec!["HYPE/USDC", "HYPE/USDC#108"]);
 }

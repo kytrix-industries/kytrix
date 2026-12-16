@@ -14,7 +14,7 @@ use data_core::{
 use i18n::Locale;
 use market_model::{
     Adjustment, BINANCE_SPOT, Candle, CandleQuery, CapabilityId, CapabilitySet, CatalogReader,
-    CatalogSnapshot, ForceOrder, InstrumentKind, InstrumentSelection, ListingInfo, ListingKey,
+    CatalogSnapshot, ForceOrder, Instrument, InstrumentSelection, ListingInfo, ListingKey,
     ListingStatus, LongShortRatioPoint, MarketDataSource, MarketError, MarketTrade,
     OpenInterestPoint, OrderBookSnapshot, OrderBookUpdate, POLYMARKET_PREDICT,
     PredictionEventDetail, PredictionEventRef, PredictionEventsPage, PredictionEventsQuery,
@@ -305,15 +305,17 @@ fn make_spot_listing(
     price_tick: &str,
     qty_step: &str,
 ) -> (ListingKey, ListingInfo) {
-    let key = ListingKey::new(route.clone(), symbol);
-    let info = ListingInfo {
-        key: key.clone(),
-        kind: InstrumentKind::Spot,
-        status: ListingStatus::Trading,
+    let instrument = Instrument::Spot {
         base: SmolStr::new(base),
         quote: SmolStr::new(quote),
-        settle: None,
-        display_name: SmolStr::new(format!("{base}/{quote}")),
+        disambiguator: None,
+    };
+    let key = instrument.listing_key(route.clone());
+    let info = ListingInfo {
+        key: key.clone(),
+        instrument,
+        status: ListingStatus::Trading,
+        description: None,
         native_symbol: SmolStr::new(symbol),
         price_tick: dec(price_tick),
         qty_step: dec(qty_step),
@@ -355,12 +357,6 @@ fn tab_entry(selection: Option<InstrumentSelection>) -> InstrumentTabEntry<Marke
     tab_entry_with(selection, MarketTradeTabConfig::default())
 }
 
-fn format_test_instrument(selection: &InstrumentSelection) -> SmolStr {
-    let sym = selection.listing.symbol.as_str();
-    let tail: String = sym.chars().take(6).collect();
-    SmolStr::new(format!("BIN:{tail}"))
-}
-
 fn build_sized_harness(
     hub: &Arc<MockTradeHub>,
     selection: Option<InstrumentSelection>,
@@ -400,9 +396,8 @@ fn build_sized_harness(
         doc,
         LogicalSize::new(px(width), px(height)),
         HeadlessBackend::Auto,
-        move |_rt, services, host| {
+        move |_rt, services, _host| {
             register_hub(services, &hub_setup);
-            host.set_instrument_formatter(format_test_instrument);
         },
     )
 }
@@ -806,9 +801,8 @@ fn history_fetch_live_ws_merge_dedup_newest_first_cap_and_wheel_scroll() {
     let hub_setup = Arc::clone(&hub);
     let mut harness = WidgetTestHarness::for_widget::<MarketTradeWidget>(
         InstrumentTabsConfig::from_tabs(vec![tab_entry(Some(btc_sel))], 0),
-        move |_rt, services, host| {
+        move |_rt, services, _host| {
             register_hub(services, &hub_setup);
-            host.set_instrument_formatter(format_test_instrument);
         },
     );
 
@@ -1725,9 +1719,8 @@ fn buy_sell_coloring_market_scheme_pressure_timezone_and_locale_switching() {
     let hub_setup = Arc::clone(&hub);
     let mut harness = WidgetTestHarness::for_widget::<MarketTradeWidget>(
         InstrumentTabsConfig::from_tabs(vec![tab_entry(Some(btc_sel))], 0),
-        move |_rt, services, host| {
+        move |_rt, services, _host| {
             register_hub(services, &hub_setup);
-            host.set_instrument_formatter(format_test_instrument);
         },
     );
 
@@ -1966,9 +1959,8 @@ fn multi_tab_switching_warm_cache_restore_and_follow_group_sync() {
         doc,
         LogicalSize::new(px(1280.0), px(800.0)),
         HeadlessBackend::Auto,
-        move |_rt, services, host| {
+        move |_rt, services, _host| {
             register_hub(services, &hub_setup);
-            host.set_instrument_formatter(format_test_instrument);
         },
     );
 
@@ -2148,9 +2140,8 @@ fn empty_unloaded_no_selection_gap_resync_and_error_retry_recovery() {
 
     let mut unloaded_harness = WidgetTestHarness::for_widget::<MarketTradeWidget>(
         InstrumentTabsConfig::from_tabs(vec![tab_entry(None)], 0),
-        move |_rt, services, host| {
+        move |_rt, services, _host| {
             register_hub(services, &unloaded_hub_setup);
-            host.set_instrument_formatter(format_test_instrument);
         },
     );
 
@@ -2230,9 +2221,8 @@ fn empty_unloaded_no_selection_gap_resync_and_error_retry_recovery() {
     let retry_hub_setup = Arc::clone(&retry_hub);
     let mut harness = WidgetTestHarness::for_widget::<MarketTradeWidget>(
         InstrumentTabsConfig::from_tabs(vec![tab_entry(Some(btc_sel))], 0),
-        move |_rt, services, host| {
+        move |_rt, services, _host| {
             register_hub(services, &retry_hub_setup);
-            host.set_instrument_formatter(format_test_instrument);
         },
     );
 

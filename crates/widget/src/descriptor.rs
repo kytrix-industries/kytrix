@@ -70,6 +70,8 @@ impl InstrumentKindFilter {
                     (expected, kind),
                     (InstrumentKind::Spot, InstrumentKind::Spot)
                         | (InstrumentKind::Perpetual, InstrumentKind::Perpetual)
+                        | (InstrumentKind::Future, InstrumentKind::Future)
+                        | (InstrumentKind::Option, InstrumentKind::Option)
                         | (InstrumentKind::Outcome, InstrumentKind::Outcome)
                 )
             }

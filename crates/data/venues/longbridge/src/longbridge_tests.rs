@@ -64,7 +64,7 @@ use crate::{
         timeframe_to_period,
     },
     classify_us_trade_type, decode_frame, encode_request,
-    endpoints::{map_transport_error, normalize_us_symbol, validate_us_route},
+    endpoints::{map_transport_error, normalize_us_listing_symbol, validate_us_route},
     load_credentials, parse_nasdaq_listed, parse_other_listed,
     protocol::{
         VERIFY_TAIL_BYTES, decode_frame_with_limit, encode_request_with_limit, map_proto_error,
@@ -323,16 +323,36 @@ fn endpoints_and_symbol_normalization() {
         Err(MarketError::UnsupportedCapability { .. })
     ));
 
-    assert_eq!(normalize_us_symbol("aapl").unwrap(), "AAPL.US");
-    assert_eq!(normalize_us_symbol("AAPL.US").unwrap(), "AAPL.US");
-    assert_eq!(normalize_us_symbol("brk-b").unwrap(), "BRK.B.US");
-    assert_eq!(normalize_us_symbol("BRK.B.US").unwrap(), "BRK.B.US");
-    assert!(normalize_us_symbol("   ").is_err());
-    assert!(normalize_us_symbol(".US").is_err());
-    assert!(normalize_us_symbol("BAC$B").is_err());
-    assert!(normalize_us_symbol("A..B").is_err());
-    assert!(normalize_us_symbol("A.").is_err());
-    assert!(normalize_us_symbol(".A").is_err());
+    assert_eq!(normalize_us_listing_symbol("aapl/USD").unwrap(), "AAPL.US");
+    assert_eq!(normalize_us_listing_symbol("AAPL/USD").unwrap(), "AAPL.US");
+    assert_eq!(
+        normalize_us_listing_symbol("brk-b/USD").unwrap(),
+        "BRK.B.US"
+    );
+    assert_eq!(
+        normalize_us_listing_symbol("BRK.B/USD").unwrap(),
+        "BRK.B.US"
+    );
+    for bad_sym in [
+        "AAPL",
+        "AAPL.US",
+        "AAPL/usd",
+        "AAPL/HKD",
+        "AAPL/EUR/USD",
+        "AAPL/USD:USD",
+        "AAPL/USD-261225",
+        "   /USD",
+        ".US/USD",
+        "BAC$B/USD",
+        "A..B/USD",
+        "A./USD",
+        ".A/USD",
+    ] {
+        assert!(matches!(
+            normalize_us_listing_symbol(bad_sym),
+            Err(MarketError::InvalidRequest { .. })
+        ));
+    }
 
     assert_eq!(
         map_transport_error(TransportError::Cancelled),
@@ -1418,13 +1438,26 @@ async fn catalog_and_socket_token_http_paths() {
     assert!(!http_state.lock().saw_symdir_auth);
     assert_eq!(catalog.scopes.len(), 1);
     assert_eq!(catalog.listings.len(), 3);
-    assert_eq!(catalog.listings[0].kind, InstrumentKind::Spot);
-    assert_eq!(catalog.listings[0].settle, None);
+    assert_eq!(catalog.listings[0].kind(), InstrumentKind::Spot);
+    assert_eq!(catalog.listings[0].settle(), None);
+    assert_eq!(catalog.listings[0].key.symbol, "AAPL/USD");
     assert_eq!(catalog.listings[0].native_symbol, "AAPL.US");
-    assert_eq!(catalog.listings[0].unified_symbol(), "AAPL.US");
-    assert_eq!(catalog.listings[1].display_name, "EMPTY");
+    assert_eq!(catalog.listings[0].unified_symbol(), "AAPL/USD");
+    assert_eq!(
+        catalog.listings[0].description.as_deref(),
+        Some("Apple Inc.")
+    );
+    assert_eq!(catalog.listings[1].key.symbol, "EMPTY/USD");
+    assert_eq!(catalog.listings[1].unified_symbol(), "EMPTY/USD");
+    assert_eq!(catalog.listings[1].description, None);
+    assert_eq!(catalog.listings[1].native_symbol, "EMPTY.US");
+    assert_eq!(catalog.listings[2].key.symbol, "BRK.B/USD");
     assert_eq!(catalog.listings[2].native_symbol, "BRK.B.US");
-    assert_eq!(catalog.listings[2].unified_symbol(), "BRK.B.US");
+    assert_eq!(catalog.listings[2].unified_symbol(), "BRK.B/USD");
+    assert_eq!(
+        catalog.listings[2].description.as_deref(),
+        Some("Berkshire B")
+    );
 
     let bad_url_adapter = LongbridgeAdapter::with_endpoints(LongbridgeEndpoints {
         nasdaq_listed_url: SmolStr::new_static(":::bad"),
@@ -2397,7 +2430,7 @@ async fn end_to_end_adapter_rpc_streams_and_lifecycle() {
         rpc_timeout: Duration::from_secs(3),
     };
     let adapter = LongbridgeAdapter::with_endpoints(endpoints.clone());
-    let key = ListingKey::new(us_route(), "AAPL");
+    let key = ListingKey::new(us_route(), "AAPL/USD");
 
     assert!(matches!(
         adapter.subscribe_force_orders(&ctx, us_route()).await,
@@ -2446,7 +2479,7 @@ async fn end_to_end_adapter_rpc_streams_and_lifecycle() {
             .candles(
                 &ctx,
                 CandleQuery {
-                    listing: ListingKey::new(us_route(), "RATELIMIT"),
+                    listing: ListingKey::new(us_route(), "RATELIMIT/USD"),
                     timeframe: TimeFrame::Minute1,
                     adjustment: Adjustment::None,
                     start: None,
@@ -2512,6 +2545,7 @@ async fn end_to_end_adapter_rpc_streams_and_lifecycle() {
     assert_eq!(fwd_off.minute, "");
 
     let book_limited = adapter.order_book(&ctx, key.clone(), 1).await.unwrap();
+    assert_eq!(book_limited.listing, key);
     assert_eq!(book_limited.bids.len(), 1);
     assert_eq!(book_limited.asks.len(), 1);
     let book_all = adapter.order_book(&ctx, key.clone(), 0).await.unwrap();
@@ -2523,23 +2557,30 @@ async fn end_to_end_adapter_rpc_streams_and_lifecycle() {
     assert_eq!(trades[1].side, TradeSide::Sell);
 
     let ticker_reg = adapter.ticker(&ctx, key.clone()).await.unwrap();
+    assert_eq!(ticker_reg.listing, key);
     assert_eq!(ticker_reg.last, Decimal::new(15050, 2));
     assert_eq!(ticker_reg.open, Decimal::new(15000, 2));
+    let _ = adapter
+        .load_catalog(&ctx, &CancellationToken::new())
+        .await
+        .unwrap();
+    let ticker_cached = adapter.ticker(&ctx, key.clone()).await.unwrap();
+    assert_eq!(ticker_cached.listing, key);
     let ticker_ext = adapter
-        .ticker(&ctx, ListingKey::new(us_route(), "EXT"))
+        .ticker(&ctx, ListingKey::new(us_route(), "EXT/USD"))
         .await
         .unwrap();
     assert_eq!(ticker_ext.last, Decimal::new(15300, 2));
     assert_eq!(ticker_ext.open, Decimal::new(14800, 2));
     assert!(matches!(
         adapter
-            .ticker(&ctx, ListingKey::new(us_route(), "MISSING"))
+            .ticker(&ctx, ListingKey::new(us_route(), "MISSING/USD"))
             .await,
         Err(MarketError::ListingNotFound(_))
     ));
     assert!(matches!(
         adapter
-            .ticker(&ctx, ListingKey::new(us_route(), "BADQUOTE"))
+            .ticker(&ctx, ListingKey::new(us_route(), "BADQUOTE/USD"))
             .await,
         Err(MarketError::Protocol { .. })
     ));
@@ -2568,13 +2609,14 @@ async fn end_to_end_adapter_rpc_streams_and_lifecycle() {
         .await
         .unwrap();
     let depth_upd = next_item(&mut depth_stream).await;
+    assert_eq!(depth_upd.listing, key);
     assert!(depth_upd.is_snapshot);
     assert_eq!(depth_upd.first_sequence, 33);
     assert_eq!(depth_upd.bids.len(), 1);
     assert_eq!(depth_upd.asks.len(), 1);
 
     let mut trade_stream = adapter
-        .subscribe_trades(&ctx, ListingKey::new(us_route(), "MSFT"))
+        .subscribe_trades(&ctx, ListingKey::new(us_route(), "MSFT/USD"))
         .await
         .unwrap();
     let tr1 = next_item(&mut trade_stream).await;
@@ -2582,11 +2624,13 @@ async fn end_to_end_adapter_rpc_streams_and_lifecycle() {
     let tr2 = next_item(&mut trade_stream).await;
     assert_eq!(tr2.side, TradeSide::Sell);
 
+    let nvda_key = ListingKey::new(us_route(), "NVDA/USD");
     let mut ticker_stream = adapter
-        .subscribe_ticker(&ctx, ListingKey::new(us_route(), "NVDA"))
+        .subscribe_ticker(&ctx, nvda_key.clone())
         .await
         .unwrap();
     let tk1 = next_item(&mut ticker_stream).await;
+    assert_eq!(tk1.listing, nvda_key);
     assert_eq!(tk1.monotonic_id, Some(11));
     assert_eq!(tk1.last, Decimal::new(15100, 2));
 
@@ -2672,8 +2716,8 @@ async fn end_to_end_adapter_rpc_streams_and_lifecycle() {
         .await
         .unwrap();
 
-    let bad_route_key = ListingKey::new(wrong_route.clone(), "AAPL");
-    let bad_sym_key = ListingKey::new(us_route(), "");
+    let bad_route_key = ListingKey::new(wrong_route.clone(), "AAPL/USD");
+    let bad_sym_key = ListingKey::new(us_route(), "AAPL");
     assert!(
         adapter
             .candles(
@@ -2843,7 +2887,7 @@ async fn end_to_end_adapter_rpc_streams_and_lifecycle() {
         err_sub_candles_adapter
             .subscribe_candles(
                 &ctx,
-                ListingKey::new(us_route(), "GOOG"),
+                ListingKey::new(us_route(), "GOOG/USD"),
                 TimeFrame::Minute1,
                 Adjustment::None,
             )
@@ -2962,12 +3006,12 @@ async fn end_to_end_adapter_rpc_streams_and_lifecycle() {
     *ws_mode.lock() = WsServerMode::LimitOneSub;
     let lim_adapter = LongbridgeAdapter::with_endpoints(endpoints.clone());
     let _s1 = lim_adapter
-        .subscribe_ticker(&ctx, ListingKey::new(us_route(), "AAPL"))
+        .subscribe_ticker(&ctx, ListingKey::new(us_route(), "AAPL/USD"))
         .await
         .unwrap();
     assert!(matches!(
         lim_adapter
-            .subscribe_ticker(&ctx, ListingKey::new(us_route(), "MSFT"))
+            .subscribe_ticker(&ctx, ListingKey::new(us_route(), "MSFT/USD"))
             .await,
         Err(MarketError::RateLimited)
     ));
@@ -2992,7 +3036,7 @@ async fn handshake_and_session_edge_and_failure_cases() {
         liveness_timeout: Duration::from_secs(5),
         rpc_timeout: Duration::from_millis(80),
     };
-    let key = ListingKey::new(us_route(), "AAPL");
+    let key = ListingKey::new(us_route(), "AAPL/USD");
 
     type ErrPred = fn(&MarketError) -> bool;
     let handshake_cases: &[(WsServerMode, ErrPred)] = &[

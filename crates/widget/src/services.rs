@@ -234,14 +234,12 @@ pub struct InstrumentPickerRequest {
 pub type InstrumentPickedCallback = Box<dyn FnOnce(InstrumentSelection) + 'static>;
 pub type InstrumentPickerOpener =
     Rc<dyn Fn(InstrumentPickerRequest, InstrumentPickedCallback) -> PickerHandle>;
-pub type InstrumentLabelFormatter = Arc<dyn Fn(&InstrumentSelection) -> SmolStr + Send + Sync>;
 pub type OpenUrlFn = Arc<dyn Fn(&str) + Send + Sync>;
 pub type SetClipboardFn = Arc<dyn Fn(&str) + Send + Sync>;
 
 pub struct HostActions {
     pub open_url: OpenUrlFn,
     pub set_clipboard: SetClipboardFn,
-    pub format_instrument: InstrumentLabelFormatter,
     pub open_instrument_picker: RefCell<Option<InstrumentPickerOpener>>,
 }
 
@@ -250,17 +248,9 @@ impl Default for HostActions {
         Self {
             open_url: Arc::new(|_| {}),
             set_clipboard: Arc::new(|_| {}),
-            format_instrument: Arc::new(default_format_instrument),
             open_instrument_picker: RefCell::new(None),
         }
     }
-}
-
-pub fn default_format_instrument(selection: &InstrumentSelection) -> SmolStr {
-    let venue = selection.listing.route.venue.as_str();
-    let scope = selection.listing.route.scope.as_str();
-    let symbol = selection.listing.symbol.as_str();
-    smol_str::format_smolstr!("{venue}:{scope}#{symbol}")
 }
 
 pub struct WidgetHost {
@@ -333,17 +323,6 @@ impl WidgetHost {
 
     pub fn set_clipboard(&self, text: &str) {
         (self.actions.set_clipboard)(text);
-    }
-
-    pub fn format_instrument(&self, selection: &InstrumentSelection) -> SmolStr {
-        (self.actions.format_instrument)(selection)
-    }
-
-    pub fn set_instrument_formatter(
-        &mut self,
-        formatter: impl Fn(&InstrumentSelection) -> SmolStr + Send + Sync + 'static,
-    ) {
-        self.actions.format_instrument = Arc::new(formatter);
     }
 
     pub fn set_open_url(&mut self, handler: impl Fn(&str) + Send + Sync + 'static) {

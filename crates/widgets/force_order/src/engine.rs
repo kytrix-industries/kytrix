@@ -93,7 +93,6 @@ pub struct InternedListing {
     pub base_upper: SmolStr,
     pub quote: SmolStr,
     pub unified_symbol: SmolStr,
-    pub compact_symbol: SmolStr,
     pub search_haystack_upper: SmolStr,
     pub matches_coin_filter: bool,
 }
@@ -102,21 +101,19 @@ impl InternedListing {
     fn from_info(id: ListingId, info: &ListingInfo, tokens: &[SmolStr]) -> Self {
         let is_inverse = info.quantity_kind == QuantityKind::Contracts
             && info
-                .settle
-                .as_deref()
-                .is_some_and(|s| !s.is_empty() && s.eq_ignore_ascii_case(info.base.as_str()));
-        let base = if !info.base.is_empty() {
-            info.base.clone()
+                .settle()
+                .is_some_and(|s| !s.is_empty() && s.eq_ignore_ascii_case(info.base()));
+        let base = if !info.base().is_empty() {
+            SmolStr::new(info.base())
         } else {
             info.key.symbol.clone()
         };
-        let quote = if !info.quote.is_empty() {
-            info.quote.clone()
+        let quote = if !info.quote().is_empty() {
+            SmolStr::new(info.quote())
         } else {
             SmolStr::new_static("USD")
         };
         let unified_symbol = info.unified_symbol();
-        let compact_symbol = format_smolstr!("{base}/{quote}");
         let base_upper = SmolStr::new(base.to_ascii_uppercase());
         let search_haystack_upper = SmolStr::new(
             format!(
@@ -151,7 +148,6 @@ impl InternedListing {
             base_upper,
             quote,
             unified_symbol,
-            compact_symbol,
             search_haystack_upper,
             matches_coin_filter,
         }
@@ -1004,7 +1000,7 @@ impl ForceOrderEngine {
         let mut terms_changed = false;
         for route in &routes {
             for info in snapshot.listings_for_route(route) {
-                if info.kind != InstrumentKind::Perpetual {
+                if info.kind() != InstrumentKind::Perpetual {
                     continue;
                 }
                 if let Some(&existing_id) = self.listing_index.get(&info.key) {
@@ -1394,7 +1390,7 @@ pub fn collect_perpetual_listing_keys(
 ) -> AHashSet<ListingKey> {
     let mut keys = AHashSet::new();
     for info in snapshot.listings_for_route(route) {
-        if info.kind == InstrumentKind::Perpetual {
+        if info.kind() == InstrumentKind::Perpetual {
             keys.insert(info.key.clone());
         }
     }

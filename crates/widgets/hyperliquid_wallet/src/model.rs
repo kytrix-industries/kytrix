@@ -236,7 +236,7 @@ impl WalletRouteKinds {
         for route in routes {
             let is_spot = snapshot
                 .listings_for_route(route)
-                .any(|listing| listing.kind == InstrumentKind::Spot);
+                .any(|listing| listing.kind() == InstrumentKind::Spot);
             if is_spot {
                 kinds.spot.push(route.clone());
             } else {
@@ -295,31 +295,34 @@ impl DisplayPrecision {
                     });
                 }
                 let qty_tick = info.qty_step;
+                let base = SmolStr::new(info.base());
+                let quote = SmolStr::new(info.quote());
+                let kind = info.kind();
                 listings.insert(
                     info.key.clone(),
                     ListingTerms {
                         price_tick: info.price_tick,
                         qty_step: qty_tick,
-                        base: info.base.clone(),
-                        quote: info.quote.clone(),
-                        kind: info.kind,
+                        base: base.clone(),
+                        quote: quote.clone(),
+                        kind,
                         quantity_kind: info.quantity_kind,
                     },
                 );
-                match info.kind {
+                match kind {
                     InstrumentKind::Spot => {
                         assets
-                            .entry(info.base.clone())
+                            .entry(base.clone())
                             .and_modify(|existing| *existing = (*existing).min(qty_tick))
                             .or_insert(qty_tick);
-                        stable_assets.insert(info.quote.clone());
-                        pairs.insert((info.base.clone(), info.quote.clone()), info.key.clone());
-                        if !quote_assets.contains(&info.quote) {
-                            quote_assets.push(info.quote.clone());
+                        stable_assets.insert(quote.clone());
+                        pairs.insert((base, quote.clone()), info.key.clone());
+                        if !quote_assets.contains(&quote) {
+                            quote_assets.push(quote);
                         }
                     }
-                    InstrumentKind::Perpetual => {
-                        stable_assets.insert(info.quote.clone());
+                    InstrumentKind::Perpetual | InstrumentKind::Future | InstrumentKind::Option => {
+                        stable_assets.insert(quote);
                     }
                     InstrumentKind::Outcome => {}
                 }
@@ -355,11 +358,8 @@ impl DisplayPrecision {
         }
     }
 
-    pub fn listing_label(&self, listing: &ListingKey, lang: &LanguageState) -> SmolStr {
-        self.listings
-            .get(listing)
-            .map(|t| t.base.clone())
-            .unwrap_or_else(|| lang.text("error.display.unknown_listing"))
+    pub fn listing_label(&self, listing: &ListingKey) -> SmolStr {
+        listing.symbol.clone()
     }
 
     pub fn listing_quote_label(&self, listing: &ListingKey, lang: &LanguageState) -> SmolStr {

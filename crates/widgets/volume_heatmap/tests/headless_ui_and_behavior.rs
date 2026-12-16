@@ -11,16 +11,16 @@ use data_core::{BoxFuture, DataStream, Decimal, UnixMillis, parse_decimal};
 use i18n::Locale;
 use market_model::{
     Adjustment, BINANCE_SPOT, BINANCE_USD_M_PERP, Candle, CandleQuery, CapabilityId, CapabilitySet,
-    CatalogReader, CatalogSnapshot, ForceOrder, InstrumentKind, ListingInfo, ListingKey,
-    ListingStatus, LongShortRatioPoint, MarketDataSource, MarketError, MarketTrade, OKX_SPOT,
-    OpenInterestPoint, OrderBookSnapshot, OrderBookUpdate, PredictionEventDetail,
-    PredictionEventRef, PredictionEventsPage, PredictionEventsQuery, PredictionLegRef,
-    PredictionOrderBook, PredictionOrderBookUpdate, PredictionRange, PredictionSeries,
-    QuantityKind, ScopeDescriptor, StatsQuery, TakerVolumePoint, Ticker, TimeFrame, VenueId,
-    VenueRoute, test_support::FakeMarketHub,
+    CatalogReader, CatalogSnapshot, ForceOrder, Instrument, ListingInfo, ListingKey, ListingStatus,
+    LongShortRatioPoint, MarketDataSource, MarketError, MarketTrade, OKX_SPOT, OpenInterestPoint,
+    OrderBookSnapshot, OrderBookUpdate, PredictionEventDetail, PredictionEventRef,
+    PredictionEventsPage, PredictionEventsQuery, PredictionLegRef, PredictionOrderBook,
+    PredictionOrderBookUpdate, PredictionRange, PredictionSeries, QuantityKind, ScopeDescriptor,
+    StatsQuery, TakerVolumePoint, Ticker, TimeFrame, VenueId, VenueRoute,
+    test_support::FakeMarketHub,
 };
 use parking_lot::Mutex;
-use smol_str::{SmolStr, format_smolstr};
+use smol_str::SmolStr;
 use tokio::sync::watch;
 use ui::{
     event::InputKind,
@@ -356,21 +356,12 @@ fn register_rig(services: &ServiceMap, rig: &Arc<FakeHeatmapRig>) {
     services.insert::<dyn MarketDataSource>(Arc::clone(rig) as Arc<dyn MarketDataSource>);
 }
 
-fn listing_entry(
-    route: &VenueRoute,
-    kind: InstrumentKind,
-    base: &str,
-    quote: &str,
-    symbol: &str,
-) -> ListingInfo {
+fn listing_entry(route: &VenueRoute, instrument: Instrument, symbol: &str) -> ListingInfo {
     ListingInfo {
-        key: ListingKey::new(route.clone(), symbol),
-        kind,
+        key: instrument.listing_key(route.clone()),
+        instrument,
         status: ListingStatus::Trading,
-        base: SmolStr::new(base),
-        quote: SmolStr::new(quote),
-        settle: (kind == InstrumentKind::Perpetual).then(|| SmolStr::new(quote)),
-        display_name: format_smolstr!("{base}/{quote}"),
+        description: None,
         native_symbol: SmolStr::new(symbol),
         price_tick: parse_decimal("0.01").expect("price tick"),
         qty_step: parse_decimal("0.001").expect("qty step"),
@@ -381,11 +372,27 @@ fn listing_entry(
 }
 
 fn spot_entry(route: &VenueRoute, base: &str, quote: &str, symbol: &str) -> ListingInfo {
-    listing_entry(route, InstrumentKind::Spot, base, quote, symbol)
+    listing_entry(
+        route,
+        Instrument::Spot {
+            base: SmolStr::new(base),
+            quote: SmolStr::new(quote),
+            disambiguator: None,
+        },
+        symbol,
+    )
 }
 
 fn perp_entry(route: &VenueRoute, base: &str, symbol: &str) -> ListingInfo {
-    listing_entry(route, InstrumentKind::Perpetual, base, "USDT", symbol)
+    listing_entry(
+        route,
+        Instrument::Perpetual {
+            base: SmolStr::new(base),
+            quote: SmolStr::new_static("USDT"),
+            settle: SmolStr::new_static("USDT"),
+        },
+        symbol,
+    )
 }
 
 fn make_ticker(key: ListingKey, open: &str, last: &str, quote_volume: &str) -> Ticker {
@@ -570,7 +577,7 @@ fn waiting_state_to_loaded_spot_filtering_stablecoin_exclusion_and_top_20_rankin
     harness.bump_catalog();
 
     harness.pump_until(Duration::from_secs(3), |h| {
-        h.visible_texts().iter().any(|t| t == "C00")
+        h.visible_texts().iter().any(|t| t == "C00/USDC")
     });
 
     let tiles = treemap_tile_nodes(&harness);
@@ -655,10 +662,10 @@ fn venue_switcher_dropdown_manual_refresh_and_error_retry_recovery() {
     );
 
     harness.pump_until(Duration::from_secs(3), |h| {
-        h.visible_texts().iter().any(|t| t == "BTC")
+        h.visible_texts().iter().any(|t| t == "BTC/USDT")
     });
-    assert_contains_text(harness.window(), "ETH");
-    assert_not_contains_text(harness.window(), "SOL");
+    assert_contains_text(harness.window(), "ETH/USDT");
+    assert_not_contains_text(harness.window(), "SOL/USDT");
 
     harness.click_a11y(accesskit::Role::ComboBox, "Binance");
     assert_has_a11y_role(harness.window(), accesskit::Role::ListBox, "options");
@@ -669,16 +676,16 @@ fn venue_switcher_dropdown_manual_refresh_and_error_retry_recovery() {
     assert_eq!(saved.venue, Some(VenueId::Okx));
 
     harness.pump_until(Duration::from_secs(3), |h| {
-        h.visible_texts().iter().any(|t| t == "SOL")
+        h.visible_texts().iter().any(|t| t == "SOL/USDT")
     });
-    assert_contains_text(harness.window(), "AVAX");
-    assert_not_contains_text(harness.window(), "BTC");
+    assert_contains_text(harness.window(), "AVAX/USDC");
+    assert_not_contains_text(harness.window(), "BTC/USDT");
     assert_no_visible_text_overlap(harness.window());
 
     let rig = rig_slot.lock().clone().expect("rig");
-    let okx_sol_key = ListingKey::new(rig.okx_spot.clone(), "SOL-USDT");
-    let okx_doge_key = ListingKey::new(rig.okx_spot.clone(), "DOGE-USDT");
-    let okx_link_key = ListingKey::new(rig.okx_spot.clone(), "LINK-USDT");
+    let okx_sol_key = ListingKey::new(rig.okx_spot.clone(), "SOL/USDT");
+    let okx_doge_key = ListingKey::new(rig.okx_spot.clone(), "DOGE/USDT");
+    let okx_link_key = ListingKey::new(rig.okx_spot.clone(), "LINK/USDT");
 
     let count_before_refresh = rig.fetch_count(&rig.okx_spot);
     rig.set_route_tickers(
@@ -690,7 +697,7 @@ fn venue_switcher_dropdown_manual_refresh_and_error_retry_recovery() {
     );
     harness.click_a11y(accesskit::Role::Button, "Refresh the volume heat map now");
     harness.pump_until(Duration::from_secs(3), |h| {
-        h.visible_texts().iter().any(|t| t == "DOGE")
+        h.visible_texts().iter().any(|t| t == "DOGE/USDT")
     });
     assert!(rig.fetch_count(&rig.okx_spot) > count_before_refresh);
 
@@ -699,7 +706,7 @@ fn venue_switcher_dropdown_manual_refresh_and_error_retry_recovery() {
     harness.pump_until(Duration::from_secs(3), |h| {
         h.visible_texts().iter().any(|t| t.contains("Retry"))
     });
-    assert_contains_text(harness.window(), "SOL");
+    assert_contains_text(harness.window(), "SOL/USDT");
     assert_has_a11y_role(harness.window(), accesskit::Role::Alert, "");
     assert_has_a11y_role(harness.window(), accesskit::Role::Button, "Retry");
 
@@ -712,7 +719,7 @@ fn venue_switcher_dropdown_manual_refresh_and_error_retry_recovery() {
     );
     harness.click_a11y(accesskit::Role::Button, "Retry");
     harness.pump_until(Duration::from_secs(3), |h| {
-        h.visible_texts().iter().any(|t| t == "LINK")
+        h.visible_texts().iter().any(|t| t == "LINK/USDT")
     });
     assert_not_contains_text(harness.window(), "Retry");
     assert_no_visible_text_overlap(harness.window());
@@ -757,7 +764,7 @@ fn initial_load_timeout_error_and_retry_recovery() {
     rig.set_delay_ms(0);
     harness.click_a11y(accesskit::Role::Button, "Retry");
     harness.pump_until(Duration::from_secs(3), |h| {
-        h.visible_texts().iter().any(|t| t == "BTC")
+        h.visible_texts().iter().any(|t| t == "BTC/USDT")
     });
     assert_not_contains_text(harness.window(), "did not answer");
     assert!(harness.pump_until_idle(120).idle);
@@ -786,8 +793,10 @@ fn hover_tooltip_shows_all_metrics_changes_pixels_and_hides_on_leave() {
     );
 
     harness.pump_until(Duration::from_secs(3), |h| {
-        h.visible_texts().iter().any(|t| t == "BTC")
+        h.visible_texts().iter().any(|t| t == "BTC/USDT")
     });
+    assert_contains_text(harness.window(), "ETH/USDT");
+    assert_contains_text(harness.window(), "SOL/USDC");
     assert!(harness.pump_until_idle(120).idle);
 
     let pane_container = harness
@@ -947,7 +956,7 @@ fn visual_gates_market_color_scheme_locale_resize_and_warm_cache_restore() {
     );
 
     harness.pump_until(Duration::from_secs(3), |h| {
-        h.visible_texts().iter().any(|t| t == "BTC")
+        h.visible_texts().iter().any(|t| t == "BTC/USDT")
     });
     assert!(harness.pump_until_idle(120).idle);
 
@@ -1066,7 +1075,7 @@ fn visual_gates_market_color_scheme_locale_resize_and_warm_cache_restore() {
         ));
     }
     harness.pump_frame(16.6);
-    assert_not_contains_text(harness.window(), "BTC");
+    assert_not_contains_text(harness.window(), "BTC/USDT");
 
     let _unblock = rig.block_binance_guard();
     {
@@ -1084,9 +1093,9 @@ fn visual_gates_market_color_scheme_locale_resize_and_warm_cache_restore() {
     }
     harness.pump_frame(16.6);
 
-    assert_contains_text(harness.window(), "BTC");
-    assert_contains_text(harness.window(), "ETH");
-    assert_contains_text(harness.window(), "SOL");
+    assert_contains_text(harness.window(), "BTC/USDT");
+    assert_contains_text(harness.window(), "ETH/USDT");
+    assert_contains_text(harness.window(), "SOL/USDC");
     assert_not_contains_text(harness.window(), "Connecting");
     assert_no_visible_text_overlap(harness.window());
     assert_not_blank(&harness.readback());
@@ -1154,15 +1163,15 @@ fn route_ticker_cap_and_automatic_poll_refresh() {
     assert_has_a11y_role(harness.window(), accesskit::Role::Button, "Retry");
 
     let rig = rig_slot.lock().clone().expect("rig");
-    let btc_key = ListingKey::new(rig.binance_spot.clone(), "BTCUSDT");
-    let eth_key = ListingKey::new(rig.binance_spot.clone(), "ETHUSDT");
+    let btc_key = ListingKey::new(rig.binance_spot.clone(), "BTC/USDT");
+    let eth_key = ListingKey::new(rig.binance_spot.clone(), "ETH/USDT");
     rig.set_route_tickers(
         rig.binance_spot.clone(),
         vec![make_ticker(btc_key.clone(), "60000", "64000", "95000000")],
     );
     harness.click_a11y(accesskit::Role::Button, "Retry");
     harness.pump_until(Duration::from_secs(3), |h| {
-        h.visible_texts().iter().any(|t| t == "BTC")
+        h.visible_texts().iter().any(|t| t == "BTC/USDT")
     });
 
     rig.set_route_tickers(
@@ -1173,7 +1182,7 @@ fn route_ticker_cap_and_automatic_poll_refresh() {
         ],
     );
     harness.pump_until(Duration::from_secs(3), |h| {
-        h.visible_texts().iter().any(|t| t == "ETH")
+        h.visible_texts().iter().any(|t| t == "ETH/USDT")
     });
     assert_no_visible_text_overlap(harness.window());
 }

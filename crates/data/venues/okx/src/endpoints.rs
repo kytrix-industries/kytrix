@@ -1,11 +1,13 @@
 use std::time::Duration;
 
+use ahash::AHashMap;
 use config::OkxRegion;
 use market_model::{
-    Adjustment, CapabilityId, CapabilitySet, ListingKey, MarketError, OKX_SPOT, OKX_SWAP,
-    StatisticsTimeFrame, TimeFrame, VenueId, VenueRoute, venue_descriptor,
+    Adjustment, CapabilityId, CapabilitySet, ListingInfo, ListingKey, MarketError, OKX_SPOT,
+    OKX_SWAP, StatisticsTimeFrame, TimeFrame, VenueId, VenueRoute, venue_descriptor,
 };
 use market_runtime::HeartbeatSpec;
+use parking_lot::RwLock;
 use smol_str::{SmolStr, format_smolstr};
 use transport::{RouteKey, WsMessage};
 use url::Url;
@@ -167,28 +169,97 @@ pub(crate) fn require_swap_scope(
     }
 }
 
-pub(crate) fn validate_symbol(symbol: &str) -> Result<&str, MarketError> {
-    let trimmed = symbol.trim();
-    if trimmed.is_empty() {
-        return Err(MarketError::InvalidRequest {
-            reason: SmolStr::new_static("listing symbol must not be empty"),
-        });
+#[derive(Default)]
+pub(crate) struct CatalogIndex {
+    listing_to_native: AHashMap<ListingKey, SmolStr>,
+    native_to_listing: AHashMap<(VenueRoute, SmolStr), ListingKey>,
+}
+
+impl CatalogIndex {
+    pub(crate) fn from_listings(listings: &[ListingInfo]) -> Self {
+        let mut listing_to_native = AHashMap::with_capacity(listings.len());
+        let mut native_to_listing = AHashMap::with_capacity(listings.len());
+        for item in listings {
+            listing_to_native.insert(item.key.clone(), item.native_symbol.clone());
+            native_to_listing.insert(
+                (item.key.route.clone(), item.native_symbol.clone()),
+                item.key.clone(),
+            );
+        }
+        Self {
+            listing_to_native,
+            native_to_listing,
+        }
     }
-    Ok(trimmed)
+
+    pub(crate) fn resolve_native(&self, listing: &ListingKey) -> Option<SmolStr> {
+        self.listing_to_native.get(listing).cloned()
+    }
+
+    pub(crate) fn resolve_listing(&self, route: &VenueRoute, inst_id: &str) -> Option<ListingKey> {
+        self.native_to_listing
+            .get(&(route.clone(), SmolStr::new(inst_id)))
+            .cloned()
+    }
 }
 
-pub(crate) fn validate_listing(listing: &ListingKey) -> Result<(OkxScope, &str), MarketError> {
+fn is_valid_segment(segment: &str) -> bool {
+    !segment.is_empty()
+        && segment
+            .bytes()
+            .all(|b| !matches!(b, b'/' | b':' | b'-' | b'#' | b' ' | b'\t' | b'\n' | b'\r'))
+}
+
+fn parse_spot_inst_id(symbol: &str) -> Option<SmolStr> {
+    let (base, quote) = symbol.split_once('/')?;
+    if !is_valid_segment(base) || !is_valid_segment(quote) {
+        return None;
+    }
+    Some(format_smolstr!("{base}-{quote}"))
+}
+
+fn parse_swap_inst_id(symbol: &str) -> Option<SmolStr> {
+    let (base, rest) = symbol.split_once('/')?;
+    let (quote, settle) = rest.split_once(':')?;
+    if !is_valid_segment(base) || !is_valid_segment(quote) || !is_valid_segment(settle) {
+        return None;
+    }
+    Some(format_smolstr!("{base}-{quote}-SWAP"))
+}
+
+fn resolve_inst_id_for_scope(
+    catalog: &RwLock<CatalogIndex>,
+    scope: OkxScope,
+    listing: &ListingKey,
+) -> Result<SmolStr, MarketError> {
+    if let Some(inst_id) = catalog.read().resolve_native(listing) {
+        return Ok(inst_id);
+    }
+    match scope {
+        OkxScope::Spot => parse_spot_inst_id(&listing.symbol),
+        OkxScope::Swap => parse_swap_inst_id(&listing.symbol),
+    }
+    .ok_or_else(|| MarketError::InvalidRequest {
+        reason: SmolStr::new_static("invalid okx listing symbol"),
+    })
+}
+
+pub(crate) fn resolve_listing_inst_id(
+    catalog: &RwLock<CatalogIndex>,
+    listing: &ListingKey,
+) -> Result<(OkxScope, SmolStr), MarketError> {
     let scope = parse_scope(&listing.route)?;
-    let symbol = validate_symbol(&listing.symbol)?;
-    Ok((scope, symbol))
+    let inst_id = resolve_inst_id_for_scope(catalog, scope, listing)?;
+    Ok((scope, inst_id))
 }
 
-pub(crate) fn validate_swap_listing(
+pub(crate) fn resolve_swap_inst_id(
+    catalog: &RwLock<CatalogIndex>,
     listing: &ListingKey,
     capability: CapabilityId,
-) -> Result<&str, MarketError> {
+) -> Result<SmolStr, MarketError> {
     require_swap_scope(&listing.route, capability)?;
-    validate_symbol(&listing.symbol)
+    resolve_inst_id_for_scope(catalog, OkxScope::Swap, listing)
 }
 
 pub(crate) fn validate_adjustment(adjustment: Adjustment) -> Result<(), MarketError> {

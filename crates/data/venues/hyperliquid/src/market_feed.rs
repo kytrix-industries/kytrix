@@ -1,4 +1,4 @@
-use ahash::AHashMap;
+use ahash::{AHashMap, AHashSet};
 use data_core::{BoxFuture, DataStream, UnixMillis};
 use market_model::{
     Adjustment, Candle, CandleQuery, CapabilityId, ForceOrder, ListingKey, MarketError,
@@ -11,7 +11,7 @@ use crate::{
     adapter::HyperliquidAdapter,
     catalog::{
         convert_book_parts, convert_candle, convert_ticker, convert_trade, normalize_perp_coin,
-        now_millis,
+        now_millis, perp_listing_key, spot_pair_instrument,
     },
     client::noop_gap,
     config::{
@@ -410,8 +410,8 @@ fn build_perp_tickers(
     let count = meta.universe.len().min(ctxs.len());
     let mut out = Vec::with_capacity(count);
     for (asset, ctx_item) in meta.universe.iter().zip(ctxs.iter()) {
-        let (symbol, _) = normalize_perp_coin(asset.name.as_str(), dex);
-        let listing = ListingKey::new(route.clone(), symbol);
+        let (base, _) = normalize_perp_coin(asset.name.as_str(), dex);
+        let listing = perp_listing_key(route, base);
         out.push(convert_ticker(listing, ctx_item, ts));
     }
     out
@@ -422,12 +422,22 @@ pub(crate) fn build_spot_coin_symbols(spot_meta: &WireSpotMeta) -> AHashMap<Smol
     for token in &spot_meta.tokens {
         tokens.insert(token.index, token.name.as_str());
     }
-    let mut map = AHashMap::with_capacity(spot_meta.universe.len());
+    let mut used_symbols = AHashSet::with_capacity(spot_meta.universe.len());
+    let mut map = AHashMap::with_capacity(spot_meta.universe.len() * 2);
     for pair in &spot_meta.universe {
-        if let (Some(base), Some(quote)) =
+        if let (Some(&base), Some(&quote)) =
             (tokens.get(&pair.tokens[0]), tokens.get(&pair.tokens[1]))
         {
-            map.insert(pair.name.clone(), format_smolstr!("{base}/{quote}"));
+            let symbol = spot_pair_instrument(
+                SmolStr::new(base),
+                SmolStr::new(quote),
+                pair.index,
+                &mut used_symbols,
+            )
+            .unified_symbol();
+            map.insert(pair.name.clone(), symbol.clone());
+            map.entry(format_smolstr!("@{}", pair.index))
+                .or_insert(symbol);
         }
     }
     map

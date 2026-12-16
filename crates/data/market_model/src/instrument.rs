@@ -5,19 +5,212 @@ use smol_str::{SmolStr, format_smolstr};
 
 use crate::venue::{CapabilityId, CapabilitySet, ScopeDescriptor, VenueId, VenueRoute};
 
-#[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum InstrumentKind {
-    #[serde(rename = "spot")]
     Spot,
-    #[serde(rename = "perpetual")]
     Perpetual,
-    #[serde(rename = "outcome")]
+    Future,
+    Option,
     Outcome,
 }
 
 impl InstrumentKind {
     pub const fn is_derivative(self) -> bool {
-        matches!(self, Self::Perpetual)
+        matches!(self, Self::Perpetual | Self::Future | Self::Option)
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct ContractDate {
+    pub year: u16,
+    pub month: u8,
+    pub day: u8,
+}
+
+impl ContractDate {
+    pub const fn new(year: u16, month: u8, day: u8) -> Option<Self> {
+        if month >= 1 && month <= 12 && day >= 1 && day <= 31 {
+            Some(Self { year, month, day })
+        } else {
+            None
+        }
+    }
+
+    pub fn format_yymmdd(self) -> SmolStr {
+        format_smolstr!("{:02}{:02}{:02}", self.year % 100, self.month, self.day)
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub enum OptionKind {
+    Call,
+    Put,
+}
+
+impl OptionKind {
+    pub const fn code(self) -> &'static str {
+        match self {
+            Self::Call => "C",
+            Self::Put => "P",
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub enum Instrument {
+    Spot {
+        base: SmolStr,
+        quote: SmolStr,
+        disambiguator: Option<SmolStr>,
+    },
+    Perpetual {
+        base: SmolStr,
+        quote: SmolStr,
+        settle: SmolStr,
+    },
+    Future {
+        base: SmolStr,
+        quote: SmolStr,
+        settle: SmolStr,
+        expiry: ContractDate,
+    },
+    Option {
+        base: SmolStr,
+        quote: SmolStr,
+        settle: SmolStr,
+        expiry: ContractDate,
+        strike: Decimal,
+        option_kind: OptionKind,
+    },
+    Outcome {
+        title: SmolStr,
+        side: SmolStr,
+        quote: SmolStr,
+        disambiguator: Option<SmolStr>,
+    },
+}
+
+impl Instrument {
+    pub const fn kind(&self) -> InstrumentKind {
+        match self {
+            Self::Spot { .. } => InstrumentKind::Spot,
+            Self::Perpetual { .. } => InstrumentKind::Perpetual,
+            Self::Future { .. } => InstrumentKind::Future,
+            Self::Option { .. } => InstrumentKind::Option,
+            Self::Outcome { .. } => InstrumentKind::Outcome,
+        }
+    }
+
+    pub fn base(&self) -> &str {
+        match self {
+            Self::Spot { base, .. }
+            | Self::Perpetual { base, .. }
+            | Self::Future { base, .. }
+            | Self::Option { base, .. } => base.as_str(),
+            Self::Outcome { side, .. } => side.as_str(),
+        }
+    }
+
+    pub fn quote(&self) -> &str {
+        match self {
+            Self::Spot { quote, .. }
+            | Self::Perpetual { quote, .. }
+            | Self::Future { quote, .. }
+            | Self::Option { quote, .. }
+            | Self::Outcome { quote, .. } => quote.as_str(),
+        }
+    }
+
+    pub fn settle(&self) -> Option<&str> {
+        match self {
+            Self::Perpetual { settle, .. }
+            | Self::Future { settle, .. }
+            | Self::Option { settle, .. } => Some(settle.as_str()),
+            Self::Spot { .. } | Self::Outcome { .. } => None,
+        }
+    }
+
+    pub const fn expiry(&self) -> Option<ContractDate> {
+        match self {
+            Self::Future { expiry, .. } | Self::Option { expiry, .. } => Some(*expiry),
+            Self::Spot { .. } | Self::Perpetual { .. } | Self::Outcome { .. } => None,
+        }
+    }
+
+    pub const fn option_kind(&self) -> Option<OptionKind> {
+        match self {
+            Self::Option { option_kind, .. } => Some(*option_kind),
+            Self::Spot { .. }
+            | Self::Perpetual { .. }
+            | Self::Future { .. }
+            | Self::Outcome { .. } => None,
+        }
+    }
+
+    pub const fn strike(&self) -> Option<Decimal> {
+        match self {
+            Self::Option { strike, .. } => Some(*strike),
+            Self::Spot { .. }
+            | Self::Perpetual { .. }
+            | Self::Future { .. }
+            | Self::Outcome { .. } => None,
+        }
+    }
+
+    pub fn unified_symbol(&self) -> SmolStr {
+        match self {
+            Self::Spot {
+                base,
+                quote,
+                disambiguator: None,
+            } => format_smolstr!("{base}/{quote}"),
+            Self::Spot {
+                base,
+                quote,
+                disambiguator: Some(tag),
+            } => format_smolstr!("{base}/{quote}#{tag}"),
+            Self::Perpetual {
+                base,
+                quote,
+                settle,
+            } => format_smolstr!("{base}/{quote}:{settle}"),
+            Self::Future {
+                base,
+                quote,
+                settle,
+                expiry,
+            } => format_smolstr!("{base}/{quote}:{settle}-{}", expiry.format_yymmdd()),
+            Self::Option {
+                base,
+                quote,
+                settle,
+                expiry,
+                strike,
+                option_kind,
+            } => format_smolstr!(
+                "{base}/{quote}:{settle}-{}-{}-{}",
+                expiry.format_yymmdd(),
+                strike.normalize(),
+                option_kind.code()
+            ),
+            Self::Outcome {
+                title,
+                side,
+                disambiguator: None,
+                ..
+            } => format_smolstr!("{title} ({side})"),
+            Self::Outcome {
+                title,
+                side,
+                disambiguator: Some(tag),
+                ..
+            } => format_smolstr!("{title} ({side})#{tag}"),
+        }
+    }
+
+    pub fn listing_key(&self, route: VenueRoute) -> ListingKey {
+        ListingKey::new(route, self.unified_symbol())
     }
 }
 
@@ -82,12 +275,9 @@ impl InstrumentSelection {
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct ListingInfo {
     pub key: ListingKey,
-    pub kind: InstrumentKind,
+    pub instrument: Instrument,
     pub status: ListingStatus,
-    pub base: SmolStr,
-    pub quote: SmolStr,
-    pub settle: Option<SmolStr>,
-    pub display_name: SmolStr,
+    pub description: Option<SmolStr>,
     pub native_symbol: SmolStr,
     pub price_tick: Decimal,
     pub qty_step: Decimal,
@@ -105,31 +295,24 @@ impl ListingInfo {
         self.qty_step.normalize().scale()
     }
 
+    pub const fn kind(&self) -> InstrumentKind {
+        self.instrument.kind()
+    }
+
+    pub fn base(&self) -> &str {
+        self.instrument.base()
+    }
+
+    pub fn quote(&self) -> &str {
+        self.instrument.quote()
+    }
+
+    pub fn settle(&self) -> Option<&str> {
+        self.instrument.settle()
+    }
+
     pub fn unified_symbol(&self) -> SmolStr {
-        match self.kind {
-            InstrumentKind::Spot => {
-                if self.key.route.venue == VenueId::Longbridge {
-                    self.native_symbol.clone()
-                } else {
-                    format_smolstr!("{}/{}", self.base, self.quote)
-                }
-            }
-            InstrumentKind::Perpetual => {
-                let settle = self
-                    .settle
-                    .as_deref()
-                    .filter(|s| !s.is_empty())
-                    .unwrap_or(self.quote.as_str());
-                format_smolstr!("{}/{}:{settle}", self.base, self.quote)
-            }
-            InstrumentKind::Outcome => {
-                if !self.display_name.is_empty() {
-                    self.display_name.clone()
-                } else {
-                    self.native_symbol.clone()
-                }
-            }
-        }
+        self.instrument.unified_symbol()
     }
 }
 
@@ -196,7 +379,7 @@ impl CatalogSnapshot {
             .iter()
             .filter(|l| {
                 capability.is_none_or(|c| l.capabilities.contains(c))
-                    && kind.is_none_or(|k| l.kind == k)
+                    && kind.is_none_or(|k| l.kind() == k)
                     && venue.is_none_or(|v| l.key.route.venue == v)
             })
             .collect()

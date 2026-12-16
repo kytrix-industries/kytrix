@@ -5,15 +5,15 @@ use smol_str::SmolStr;
 
 use crate::{
     Adjustment, BINANCE_SPOT, Candle, CandleQuery, CapabilityId, CapabilitySet, CatalogSnapshot,
-    ForceOrder, InstrumentKind, InstrumentSelection, ListingInfo, ListingKey, ListingStatus,
-    LongShortRatioPoint, MarketError, MarketTrade, OpenInterestPoint, OrderBookLevel,
-    OrderBookSnapshot, OrderBookUpdate, PositionSide, PredictionCategory, PredictionEventCard,
-    PredictionEventDetail, PredictionEventRef, PredictionEventsPage, PredictionEventsQuery,
-    PredictionLeg, PredictionLegRef, PredictionMarket, PredictionMarketRef,
-    PredictionOptionSummary, PredictionOrderBook, PredictionOrderBookUpdate, PredictionPricePoint,
-    PredictionRange, PredictionSeries, QuantityKind, ScopeDescriptor, StatisticsTimeFrame,
-    StatsQuery, TakerVolumePoint, Ticker, TimeFrame, TradeSide, VenueId, VenueLoadState,
-    VenueRoute, VenueScope,
+    ContractDate, ForceOrder, Instrument, InstrumentKind, InstrumentSelection, ListingInfo,
+    ListingKey, ListingStatus, LongShortRatioPoint, MarketError, MarketTrade, OpenInterestPoint,
+    OptionKind, OrderBookLevel, OrderBookSnapshot, OrderBookUpdate, PositionSide,
+    PredictionCategory, PredictionEventCard, PredictionEventDetail, PredictionEventRef,
+    PredictionEventsPage, PredictionEventsQuery, PredictionLeg, PredictionLegRef, PredictionMarket,
+    PredictionMarketRef, PredictionOptionSummary, PredictionOrderBook, PredictionOrderBookUpdate,
+    PredictionPricePoint, PredictionRange, PredictionSeries, QuantityKind, ScopeDescriptor,
+    StatisticsTimeFrame, StatsQuery, TakerVolumePoint, Ticker, TimeFrame, TradeSide, VenueId,
+    VenueLoadState, VenueRoute, VenueScope,
     hyperliquid::{
         HyperliquidAssetContext, HyperliquidFillDirection, HyperliquidHistoricalOrder,
         HyperliquidLedgerEvent, HyperliquidOpenOrder, HyperliquidOrderKind,
@@ -139,9 +139,17 @@ fn instruments_catalog_and_market_types() {
     for k in [
         InstrumentKind::Spot,
         InstrumentKind::Perpetual,
+        InstrumentKind::Future,
+        InstrumentKind::Option,
         InstrumentKind::Outcome,
     ] {
-        assert_eq!(k.is_derivative(), matches!(k, InstrumentKind::Perpetual));
+        assert_eq!(
+            k.is_derivative(),
+            matches!(
+                k,
+                InstrumentKind::Perpetual | InstrumentKind::Future | InstrumentKind::Option
+            )
+        );
         let j = serde_json::to_string(&k).unwrap();
         assert_eq!(serde_json::from_str::<InstrumentKind>(&j).unwrap(), k);
         let mut set = HashSet::new();
@@ -190,7 +198,13 @@ fn instruments_catalog_and_market_types() {
     }
 
     let route = VenueRoute::new_static(VenueId::Binance, BINANCE_SPOT);
-    let key = ListingKey::new(route.clone(), "BTCUSDT");
+    let spot = Instrument::Spot {
+        base: SmolStr::new_static("BTC"),
+        quote: SmolStr::new_static("USDT"),
+        disambiguator: None,
+    };
+    let key = spot.listing_key(route.clone());
+    assert_eq!(key.symbol, "BTC/USDT");
     assert_eq!(key.cmp(&key), std::cmp::Ordering::Equal);
     assert_eq!(key.partial_cmp(&key), Some(std::cmp::Ordering::Equal));
     let kj = serde_json::to_string(&key).unwrap();
@@ -208,12 +222,9 @@ fn instruments_catalog_and_market_types() {
 
     let info = ListingInfo {
         key: key.clone(),
-        kind: InstrumentKind::Spot,
+        instrument: spot,
         status: ListingStatus::Trading,
-        base: SmolStr::new_static("BTC"),
-        quote: SmolStr::new_static("USDT"),
-        settle: None,
-        display_name: SmolStr::new_static("BTC/USDT"),
+        description: None,
         native_symbol: SmolStr::new_static("BTCUSDT"),
         price_tick: Decimal::new(1, 2),
         qty_step: Decimal::new(1, 4),
@@ -221,6 +232,11 @@ fn instruments_catalog_and_market_types() {
         quantity_kind: QuantityKind::BaseUnits,
         capabilities: CapabilitySet::bit(CapabilityId::Candlesticks),
     };
+    assert_eq!(info.kind(), InstrumentKind::Spot);
+    assert_eq!(info.base(), "BTC");
+    assert_eq!(info.quote(), "USDT");
+    assert_eq!(info.settle(), None);
+    assert_eq!(info.unified_symbol(), info.key.symbol);
     assert_eq!(info.price_decimals(), 2);
     assert_eq!(info.qty_decimals(), 4);
     assert_eq!(info.clone(), info);
@@ -229,6 +245,8 @@ fn instruments_catalog_and_market_types() {
     let empty_cat = CatalogSnapshot::default();
     assert_eq!(empty_cat.generation(), 0);
     assert!(!empty_cat.is_route_loaded(&route));
+    let missing_key = ListingKey::new(route.clone(), "ETH/USDT");
+    assert!(empty_cat.get(&missing_key).is_none());
     let snap = CatalogSnapshot::new(
         2,
         vec![ScopeDescriptor {
@@ -243,6 +261,7 @@ fn instruments_catalog_and_market_types() {
     assert!(snap.is_route_loaded(&route));
     assert_eq!(snap.listings().len(), 1);
     assert!(snap.get(&key).is_some());
+    assert!(snap.get(&missing_key).is_none());
     assert_eq!(snap.listings_for_route(&route).count(), 1);
     assert_eq!(
         snap.filter(
@@ -252,6 +271,30 @@ fn instruments_catalog_and_market_types() {
         )
         .len(),
         1
+    );
+    assert!(
+        snap.filter(
+            Some(CapabilityId::OrderBook),
+            Some(InstrumentKind::Spot),
+            Some(VenueId::Binance)
+        )
+        .is_empty()
+    );
+    assert!(
+        snap.filter(
+            Some(CapabilityId::Candlesticks),
+            Some(InstrumentKind::Perpetual),
+            Some(VenueId::Binance)
+        )
+        .is_empty()
+    );
+    assert!(
+        snap.filter(
+            Some(CapabilityId::Candlesticks),
+            Some(InstrumentKind::Spot),
+            Some(VenueId::Okx)
+        )
+        .is_empty()
     );
     assert_eq!(snap.filter(None, None, None).len(), 1);
     assert!(!format!("{snap:?}").is_empty());
@@ -844,26 +887,188 @@ fn prediction_hyperliquid_and_errors() {
 }
 
 #[test]
+fn contract_date_option_kind_and_instrument_unified_symbol_contracts() {
+    assert_eq!(ContractDate::new(2026, 0, 15), None);
+    assert_eq!(ContractDate::new(2026, 13, 15), None);
+    assert_eq!(ContractDate::new(2026, 6, 0), None);
+    assert_eq!(ContractDate::new(2026, 6, 32), None);
+    let d1 = ContractDate::new(2026, 12, 25).unwrap();
+    let d2 = ContractDate::new(2000, 1, 5).unwrap();
+    assert_eq!(d1.format_yymmdd(), "261225");
+    assert_eq!(d2.format_yymmdd(), "000105");
+    assert!(d2 < d1);
+    assert_eq!(d2.cmp(&d1), std::cmp::Ordering::Less);
+    assert_eq!(d2.partial_cmp(&d1), Some(std::cmp::Ordering::Less));
+    let mut date_set = HashSet::new();
+    date_set.insert(clone_val(&d1));
+    assert!(!format!("{d1:?}").is_empty());
+
+    assert_eq!(OptionKind::Call.code(), "C");
+    assert_eq!(OptionKind::Put.code(), "P");
+    assert!(OptionKind::Call < OptionKind::Put);
+    assert_eq!(
+        OptionKind::Call.cmp(&OptionKind::Put),
+        std::cmp::Ordering::Less
+    );
+    assert_eq!(
+        OptionKind::Call.partial_cmp(&OptionKind::Put),
+        Some(std::cmp::Ordering::Less)
+    );
+    let mut opt_set = HashSet::new();
+    for ok in [OptionKind::Call, OptionKind::Put] {
+        opt_set.insert(clone_val(&ok));
+        assert!(!format!("{ok:?}").is_empty());
+    }
+    assert_eq!(opt_set.len(), 2);
+
+    let spot_plain = Instrument::Spot {
+        base: SmolStr::new_static("BTC"),
+        quote: SmolStr::new_static("USDT"),
+        disambiguator: None,
+    };
+    let spot_brk = Instrument::Spot {
+        base: SmolStr::new_static("BRK.B"),
+        quote: SmolStr::new_static("USD"),
+        disambiguator: None,
+    };
+    let spot_disambiguated = Instrument::Spot {
+        base: SmolStr::new_static("HYPE"),
+        quote: SmolStr::new_static("USDC"),
+        disambiguator: Some(SmolStr::new_static("107")),
+    };
+    let perp_kpepe = Instrument::Perpetual {
+        base: SmolStr::new_static("kPEPE"),
+        quote: SmolStr::new_static("USDC"),
+        settle: SmolStr::new_static("USDC"),
+    };
+    let perp_inverse = Instrument::Perpetual {
+        base: SmolStr::new_static("BTC"),
+        quote: SmolStr::new_static("USD"),
+        settle: SmolStr::new_static("BTC"),
+    };
+    let future = Instrument::Future {
+        base: SmolStr::new_static("BTC"),
+        quote: SmolStr::new_static("USDT"),
+        settle: SmolStr::new_static("USDT"),
+        expiry: d1,
+    };
+    let option_call = Instrument::Option {
+        base: SmolStr::new_static("BTC"),
+        quote: SmolStr::new_static("USD"),
+        settle: SmolStr::new_static("BTC"),
+        expiry: d1,
+        strike: Decimal::new(10000000, 2),
+        option_kind: OptionKind::Call,
+    };
+    let option_put = Instrument::Option {
+        base: SmolStr::new_static("ETH"),
+        quote: SmolStr::new_static("USDC"),
+        settle: SmolStr::new_static("USDC"),
+        expiry: ContractDate::new(2026, 3, 27).unwrap(),
+        strike: Decimal::new(250050, 2),
+        option_kind: OptionKind::Put,
+    };
+    let outcome_plain = Instrument::Outcome {
+        title: SmolStr::new_static("BTC > 100k?"),
+        side: SmolStr::new_static("Yes"),
+        quote: SmolStr::new_static("USDC"),
+        disambiguator: None,
+    };
+    let outcome_disambiguated = Instrument::Outcome {
+        title: SmolStr::new_static("BTC > 100k?"),
+        side: SmolStr::new_static("Yes"),
+        quote: SmolStr::new_static("USDC"),
+        disambiguator: Some(SmolStr::new_static("29103")),
+    };
+
+    assert_eq!(spot_plain.unified_symbol(), "BTC/USDT");
+    assert_eq!(spot_brk.unified_symbol(), "BRK.B/USD");
+    assert_eq!(spot_disambiguated.unified_symbol(), "HYPE/USDC#107");
+    assert_eq!(perp_kpepe.unified_symbol(), "kPEPE/USDC:USDC");
+    assert_eq!(perp_inverse.unified_symbol(), "BTC/USD:BTC");
+    assert_eq!(future.unified_symbol(), "BTC/USDT:USDT-261225");
+    assert_eq!(option_call.unified_symbol(), "BTC/USD:BTC-261225-100000-C");
+    assert_eq!(option_put.unified_symbol(), "ETH/USDC:USDC-260327-2500.5-P");
+    assert_eq!(outcome_plain.unified_symbol(), "BTC > 100k? (Yes)");
+    assert_eq!(
+        outcome_disambiguated.unified_symbol(),
+        "BTC > 100k? (Yes)#29103"
+    );
+
+    assert_eq!(spot_plain.kind(), InstrumentKind::Spot);
+    assert_eq!(perp_kpepe.kind(), InstrumentKind::Perpetual);
+    assert_eq!(future.kind(), InstrumentKind::Future);
+    assert_eq!(option_call.kind(), InstrumentKind::Option);
+    assert_eq!(outcome_plain.kind(), InstrumentKind::Outcome);
+
+    assert_eq!(spot_plain.base(), "BTC");
+    assert_eq!(perp_kpepe.base(), "kPEPE");
+    assert_eq!(future.base(), "BTC");
+    assert_eq!(option_call.base(), "BTC");
+    assert_eq!(outcome_plain.base(), "Yes");
+
+    assert_eq!(spot_plain.quote(), "USDT");
+    assert_eq!(perp_kpepe.quote(), "USDC");
+    assert_eq!(future.quote(), "USDT");
+    assert_eq!(option_call.quote(), "USD");
+    assert_eq!(outcome_plain.quote(), "USDC");
+
+    assert_eq!(spot_plain.settle(), None);
+    assert_eq!(perp_kpepe.settle(), Some("USDC"));
+    assert_eq!(future.settle(), Some("USDT"));
+    assert_eq!(option_call.settle(), Some("BTC"));
+    assert_eq!(outcome_plain.settle(), None);
+
+    assert_eq!(spot_plain.expiry(), None);
+    assert_eq!(perp_kpepe.expiry(), None);
+    assert_eq!(future.expiry(), Some(d1));
+    assert_eq!(option_call.expiry(), Some(d1));
+    assert_eq!(outcome_plain.expiry(), None);
+
+    assert_eq!(spot_plain.option_kind(), None);
+    assert_eq!(perp_kpepe.option_kind(), None);
+    assert_eq!(future.option_kind(), None);
+    assert_eq!(option_call.option_kind(), Some(OptionKind::Call));
+    assert_eq!(option_put.option_kind(), Some(OptionKind::Put));
+    assert_eq!(outcome_plain.option_kind(), None);
+
+    assert_eq!(spot_plain.strike(), None);
+    assert_eq!(perp_kpepe.strike(), None);
+    assert_eq!(future.strike(), None);
+    assert_eq!(option_call.strike(), Some(Decimal::new(10000000, 2)));
+    assert_eq!(outcome_plain.strike(), None);
+
+    let mut inst_set = HashSet::new();
+    for inst in [
+        &spot_plain,
+        &spot_disambiguated,
+        &perp_kpepe,
+        &future,
+        &option_call,
+        &option_put,
+        &outcome_plain,
+        &outcome_disambiguated,
+    ] {
+        inst_set.insert(clone_val(inst));
+        assert!(!format!("{inst:?}").is_empty());
+    }
+    assert_eq!(inst_set.len(), 8);
+}
+
+#[test]
 fn listing_info_unified_symbol_formats_all_supported_kinds_and_venues() {
     use crate::{
         BINANCE_USD_M_PERP, HYPERLIQUID_CORE_PERP, HYPERLIQUID_CORE_SPOT, LONGBRIDGE_US, OKX_SWAP,
     };
 
-    let base_info = |route: VenueRoute,
-                     symbol: &'static str,
-                     kind: InstrumentKind,
-                     base: &'static str,
-                     quote: &'static str,
-                     settle: Option<&'static str>,
-                     display_name: &'static str,
-                     native_symbol: &'static str| ListingInfo {
-        key: ListingKey::new(route, symbol),
-        kind,
+    let make_listing = |route: VenueRoute,
+                        instrument: Instrument,
+                        description: Option<&'static str>,
+                        native_symbol: &'static str| ListingInfo {
+        key: instrument.listing_key(route),
+        instrument,
         status: ListingStatus::Trading,
-        base: SmolStr::new_static(base),
-        quote: SmolStr::new_static(quote),
-        settle: settle.map(SmolStr::new_static),
-        display_name: SmolStr::new_static(display_name),
+        description: description.map(SmolStr::new_static),
         native_symbol: SmolStr::new_static(native_symbol),
         price_tick: Decimal::new(1, 2),
         qty_step: Decimal::new(1, 4),
@@ -872,124 +1077,140 @@ fn listing_info_unified_symbol_formats_all_supported_kinds_and_venues() {
         capabilities: CapabilitySet::bit(CapabilityId::Candlesticks),
     };
 
-    let binance_spot = base_info(
-        VenueRoute::new_static(VenueId::Binance, BINANCE_SPOT),
-        "BTCUSDT",
-        InstrumentKind::Spot,
-        "BTC",
-        "USDT",
-        None,
+    let listings = [
+        make_listing(
+            VenueRoute::new_static(VenueId::Binance, BINANCE_SPOT),
+            Instrument::Spot {
+                base: SmolStr::new_static("BTC"),
+                quote: SmolStr::new_static("USDT"),
+                disambiguator: None,
+            },
+            None,
+            "BTCUSDT",
+        ),
+        make_listing(
+            VenueRoute::new_static(VenueId::Hyperliquid, HYPERLIQUID_CORE_SPOT),
+            Instrument::Spot {
+                base: SmolStr::new_static("HYPE"),
+                quote: SmolStr::new_static("USDC"),
+                disambiguator: Some(SmolStr::new_static("107")),
+            },
+            None,
+            "@107",
+        ),
+        make_listing(
+            VenueRoute::new_static(VenueId::Longbridge, LONGBRIDGE_US),
+            Instrument::Spot {
+                base: SmolStr::new_static("AAPL"),
+                quote: SmolStr::new_static("USD"),
+                disambiguator: None,
+            },
+            Some("Apple Inc. - Common Stock"),
+            "AAPL.US",
+        ),
+        make_listing(
+            VenueRoute::new_static(VenueId::Binance, BINANCE_USD_M_PERP),
+            Instrument::Perpetual {
+                base: SmolStr::new_static("BTC"),
+                quote: SmolStr::new_static("USDT"),
+                settle: SmolStr::new_static("USDT"),
+            },
+            None,
+            "BTCUSDT",
+        ),
+        make_listing(
+            VenueRoute::new_static(VenueId::Okx, OKX_SWAP),
+            Instrument::Perpetual {
+                base: SmolStr::new_static("BTC"),
+                quote: SmolStr::new_static("USD"),
+                settle: SmolStr::new_static("BTC"),
+            },
+            None,
+            "BTC-USD-SWAP",
+        ),
+        make_listing(
+            VenueRoute::new_static(VenueId::Hyperliquid, HYPERLIQUID_CORE_PERP),
+            Instrument::Perpetual {
+                base: SmolStr::new_static("kPEPE"),
+                quote: SmolStr::new_static("USDC"),
+                settle: SmolStr::new_static("USDC"),
+            },
+            None,
+            "kPEPE",
+        ),
+        make_listing(
+            VenueRoute::new_static(VenueId::Okx, "futures"),
+            Instrument::Future {
+                base: SmolStr::new_static("BTC"),
+                quote: SmolStr::new_static("USDT"),
+                settle: SmolStr::new_static("USDT"),
+                expiry: ContractDate::new(2026, 12, 25).unwrap(),
+            },
+            None,
+            "BTC-USDT-261225",
+        ),
+        make_listing(
+            VenueRoute::new_static(VenueId::Okx, "option"),
+            Instrument::Option {
+                base: SmolStr::new_static("BTC"),
+                quote: SmolStr::new_static("USD"),
+                settle: SmolStr::new_static("BTC"),
+                expiry: ContractDate::new(2026, 12, 25).unwrap(),
+                strike: Decimal::new(10000000, 2),
+                option_kind: OptionKind::Call,
+            },
+            None,
+            "BTC-USD-261225-100000-C",
+        ),
+        make_listing(
+            VenueRoute::new_static(VenueId::Hyperliquid, "outcome-core"),
+            Instrument::Outcome {
+                title: SmolStr::new_static("BTC > 100k?"),
+                side: SmolStr::new_static("Yes"),
+                quote: SmolStr::new_static("USDC"),
+                disambiguator: None,
+            },
+            None,
+            "#291030",
+        ),
+    ];
+
+    let expected_symbols = [
         "BTC/USDT",
-        "BTCUSDT",
-    );
-    assert_eq!(binance_spot.unified_symbol(), "BTC/USDT");
-
-    let hl_spot = base_info(
-        VenueRoute::new_static(VenueId::Hyperliquid, HYPERLIQUID_CORE_SPOT),
-        "HYPE/USDC",
-        InstrumentKind::Spot,
-        "HYPE",
-        "USDC",
-        None,
-        "HYPE/USDC",
-        "HYPE/USDC",
-    );
-    assert_eq!(hl_spot.unified_symbol(), "HYPE/USDC");
-
-    let longbridge_us = base_info(
-        VenueRoute::new_static(VenueId::Longbridge, LONGBRIDGE_US),
-        "AAPL",
-        InstrumentKind::Spot,
-        "AAPL",
-        "USD",
-        None,
-        "Apple Inc. - Common Stock",
-        "AAPL.US",
-    );
-    assert_eq!(longbridge_us.unified_symbol(), "AAPL.US");
-    assert_eq!(longbridge_us.display_name, "Apple Inc. - Common Stock");
-
-    let binance_perp = base_info(
-        VenueRoute::new_static(VenueId::Binance, BINANCE_USD_M_PERP),
-        "BTCUSDT",
-        InstrumentKind::Perpetual,
-        "BTC",
-        "USDT",
-        Some("USDT"),
-        "BTC/USDT",
-        "BTCUSDT",
-    );
-    assert_eq!(binance_perp.unified_symbol(), "BTC/USDT:USDT");
-
-    let okx_inverse = base_info(
-        VenueRoute::new_static(VenueId::Okx, OKX_SWAP),
-        "BTC-USD-SWAP",
-        InstrumentKind::Perpetual,
-        "BTC",
-        "USD",
-        Some("BTC"),
-        "BTC/USD PERP",
-        "BTC-USD-SWAP",
-    );
-    assert_eq!(okx_inverse.unified_symbol(), "BTC/USD:BTC");
-
-    let hl_perp = base_info(
-        VenueRoute::new_static(VenueId::Hyperliquid, HYPERLIQUID_CORE_PERP),
-        "BTC",
-        InstrumentKind::Perpetual,
-        "BTC",
-        "USDC",
-        Some("USDC"),
-        "BTC/USDC",
-        "BTC",
-    );
-    assert_eq!(hl_perp.unified_symbol(), "BTC/USDC:USDC");
-
-    let perp_missing_settle = base_info(
-        VenueRoute::new_static(VenueId::Binance, BINANCE_USD_M_PERP),
-        "ETHUSDC",
-        InstrumentKind::Perpetual,
-        "ETH",
-        "USDC",
-        None,
-        "ETH/USDC",
-        "ETHUSDC",
-    );
-    assert_eq!(perp_missing_settle.unified_symbol(), "ETH/USDC:USDC");
-
-    let perp_empty_settle = base_info(
-        VenueRoute::new_static(VenueId::Binance, BINANCE_USD_M_PERP),
-        "SOLUSDT",
-        InstrumentKind::Perpetual,
-        "SOL",
-        "USDT",
-        Some(""),
-        "SOL/USDT",
-        "SOLUSDT",
-    );
-    assert_eq!(perp_empty_settle.unified_symbol(), "SOL/USDT:USDT");
-
-    let outcome_titled = base_info(
-        VenueRoute::new_static(VenueId::Hyperliquid, "outcome-core"),
-        "29103:0",
-        InstrumentKind::Outcome,
-        "Yes",
-        "USDC",
-        None,
+        "HYPE/USDC#107",
+        "AAPL/USD",
+        "BTC/USDT:USDT",
+        "BTC/USD:BTC",
+        "kPEPE/USDC:USDC",
+        "BTC/USDT:USDT-261225",
+        "BTC/USD:BTC-261225-100000-C",
         "BTC > 100k? (Yes)",
-        "29103:0",
+    ];
+    for (listing, expected) in listings.iter().zip(expected_symbols) {
+        assert_eq!(listing.unified_symbol(), expected);
+        assert_eq!(listing.key.symbol, listing.unified_symbol());
+        assert_eq!(listing.kind(), listing.instrument.kind());
+        assert_eq!(listing.base(), listing.instrument.base());
+        assert_eq!(listing.quote(), listing.instrument.quote());
+        assert_eq!(listing.settle(), listing.instrument.settle());
+    }
+    assert_eq!(
+        listings[2].description.as_deref(),
+        Some("Apple Inc. - Common Stock")
     );
-    assert_eq!(outcome_titled.unified_symbol(), "BTC > 100k? (Yes)");
+    assert_eq!(listings[0].description, None);
 
-    let outcome_fallback = base_info(
-        VenueRoute::new_static(VenueId::Hyperliquid, "outcome-core"),
-        "29103:1",
-        InstrumentKind::Outcome,
-        "No",
-        "USDC",
-        None,
-        "",
-        "29103:1",
+    let snap = CatalogSnapshot::new(1, Vec::new(), listings.to_vec());
+    assert_eq!(
+        snap.filter(None, Some(InstrumentKind::Future), None).len(),
+        1
     );
-    assert_eq!(outcome_fallback.unified_symbol(), "29103:1");
+    assert_eq!(
+        snap.filter(None, Some(InstrumentKind::Option), None).len(),
+        1
+    );
+    assert_eq!(
+        snap.filter(None, Some(InstrumentKind::Outcome), None).len(),
+        1
+    );
 }

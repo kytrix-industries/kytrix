@@ -46,18 +46,18 @@ impl ListingDisplayMeta {
             price_decimals: info.price_decimals(),
             qty_decimals: info.qty_decimals(),
         };
-        let quote_label = (!info.quote.is_empty()).then(|| info.quote.clone());
+        let quote_label = (!info.quote().is_empty()).then(|| SmolStr::new(info.quote()));
         let quantity_unit = match info.quantity_kind {
             QuantityKind::BaseUnits => {
-                if !info.base.is_empty() {
-                    QuantityUnitLabel::Asset(info.base.clone())
+                if !info.base().is_empty() {
+                    QuantityUnitLabel::Asset(SmolStr::new(info.base()))
                 } else {
                     QuantityUnitLabel::Unknown
                 }
             }
             QuantityKind::QuoteNotional => {
-                if !info.quote.is_empty() {
-                    QuantityUnitLabel::Asset(info.quote.clone())
+                if !info.quote().is_empty() {
+                    QuantityUnitLabel::Asset(SmolStr::new(info.quote()))
                 } else {
                     QuantityUnitLabel::Unknown
                 }

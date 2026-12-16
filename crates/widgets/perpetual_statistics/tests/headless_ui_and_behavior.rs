@@ -10,7 +10,7 @@ use data_core::{BoxFuture, DataStream, Decimal, UnixMillis, parse_decimal};
 use i18n::Locale;
 use market_model::{
     Adjustment, BINANCE_SPOT, BINANCE_USD_M_PERP, Candle, CandleQuery, CapabilityId, CatalogReader,
-    ForceOrder, InstrumentKind, InstrumentSelection, ListingInfo, ListingKey, ListingStatus,
+    ForceOrder, Instrument, InstrumentSelection, ListingInfo, ListingKey, ListingStatus,
     LongShortRatioPoint, MarketDataSource, MarketError, MarketTrade, OpenInterestPoint,
     OrderBookSnapshot, OrderBookUpdate, PredictionEventDetail, PredictionEventRef,
     PredictionEventsPage, PredictionEventsQuery, PredictionLegRef, PredictionOrderBook,
@@ -97,14 +97,16 @@ fn binance_spot_scope() -> ScopeDescriptor {
 }
 
 fn perp_listing(route: &VenueRoute, base: &str, quote: &str, symbol: &str) -> ListingInfo {
-    ListingInfo {
-        key: ListingKey::new(route.clone(), symbol),
-        kind: InstrumentKind::Perpetual,
-        status: ListingStatus::Trading,
+    let instrument = Instrument::Perpetual {
         base: SmolStr::new(base),
         quote: SmolStr::new(quote),
-        settle: Some(SmolStr::new(quote)),
-        display_name: SmolStr::new(symbol),
+        settle: SmolStr::new(quote),
+    };
+    ListingInfo {
+        key: instrument.listing_key(route.clone()),
+        instrument,
+        status: ListingStatus::Trading,
+        description: None,
         native_symbol: SmolStr::new(symbol),
         price_tick: parse_dec("0.01"),
         qty_step: parse_dec("0.01"),
@@ -115,14 +117,16 @@ fn perp_listing(route: &VenueRoute, base: &str, quote: &str, symbol: &str) -> Li
 }
 
 fn spot_listing(route: &VenueRoute, base: &str, quote: &str, symbol: &str) -> ListingInfo {
-    ListingInfo {
-        key: ListingKey::new(route.clone(), symbol),
-        kind: InstrumentKind::Spot,
-        status: ListingStatus::Trading,
+    let instrument = Instrument::Spot {
         base: SmolStr::new(base),
         quote: SmolStr::new(quote),
-        settle: None,
-        display_name: SmolStr::new(symbol),
+        disambiguator: None,
+    };
+    ListingInfo {
+        key: instrument.listing_key(route.clone()),
+        instrument,
+        status: ListingStatus::Trading,
+        description: None,
         native_symbol: SmolStr::new(symbol),
         price_tick: parse_dec("0.01"),
         qty_step: parse_dec("0.001"),

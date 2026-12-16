@@ -1,4 +1,4 @@
-use std::sync::atomic::AtomicU64;
+use std::sync::{Arc, atomic::AtomicU64};
 
 use data_core::{BoxFuture, DataStream};
 use market_model::{
@@ -10,16 +10,20 @@ use market_runtime::{
     HyperliquidWalletAdapter, LoadedCatalog, MarketFeedAdapter, PerpStatsAdapter,
     PredictionAdapter, VenueAdapter, VenueContext,
 };
+use parking_lot::RwLock;
 use tokio_util::sync::CancellationToken;
 
 use crate::{
-    endpoints::{BinanceEndpoints, BinanceScope, order_book_max_depth, supported_timeframes},
+    endpoints::{
+        BinanceEndpoints, BinanceScope, CatalogIndex, order_book_max_depth, supported_timeframes,
+    },
     rest, ws,
 };
 
 pub struct BinanceAdapter {
     endpoints: Option<BinanceEndpoints>,
     next_ws_id: AtomicU64,
+    catalog: Arc<RwLock<CatalogIndex>>,
 }
 
 impl Default for BinanceAdapter {
@@ -33,6 +37,7 @@ impl BinanceAdapter {
         Self {
             endpoints: None,
             next_ws_id: AtomicU64::new(0),
+            catalog: Arc::new(RwLock::new(CatalogIndex::default())),
         }
     }
 
@@ -40,6 +45,7 @@ impl BinanceAdapter {
         Self {
             endpoints: Some(endpoints),
             next_ws_id: AtomicU64::new(0),
+            catalog: Arc::new(RwLock::new(CatalogIndex::default())),
         }
     }
 }
@@ -54,7 +60,12 @@ impl VenueAdapter for BinanceAdapter {
         ctx: &'a VenueContext,
         cancel: &'a CancellationToken,
     ) -> BoxFuture<'a, Result<LoadedCatalog, MarketError>> {
-        Box::pin(rest::load_catalog(self.endpoints.as_ref(), ctx, cancel))
+        Box::pin(rest::load_catalog(
+            self.endpoints.as_ref(),
+            ctx,
+            cancel,
+            &self.catalog,
+        ))
     }
 
     fn supported_timeframes(&self, route: &VenueRoute) -> Result<Vec<TimeFrame>, MarketError> {
@@ -95,7 +106,12 @@ impl MarketFeedAdapter for BinanceAdapter {
         ctx: &'a VenueContext,
         query: CandleQuery,
     ) -> BoxFuture<'a, Result<Vec<Candle>, MarketError>> {
-        Box::pin(rest::fetch_candles(self.endpoints.as_ref(), ctx, query))
+        Box::pin(rest::fetch_candles(
+            self.endpoints.as_ref(),
+            ctx,
+            query,
+            &self.catalog,
+        ))
     }
 
     fn subscribe_candles<'a>(
@@ -112,6 +128,7 @@ impl MarketFeedAdapter for BinanceAdapter {
             timeframe,
             adjustment,
             &self.next_ws_id,
+            &self.catalog,
         ))
     }
 
@@ -123,7 +140,15 @@ impl MarketFeedAdapter for BinanceAdapter {
     ) -> BoxFuture<'a, Result<OrderBookSnapshot, MarketError>> {
         Box::pin(async move {
             let cancel = ctx.transport.lifecycle().token();
-            rest::fetch_order_book(self.endpoints.as_ref(), ctx, listing, depth, &cancel).await
+            rest::fetch_order_book(
+                self.endpoints.as_ref(),
+                ctx,
+                listing,
+                depth,
+                &cancel,
+                &self.catalog,
+            )
+            .await
         })
     }
 
@@ -139,6 +164,7 @@ impl MarketFeedAdapter for BinanceAdapter {
             listing,
             depth,
             &self.next_ws_id,
+            &self.catalog,
         ))
     }
 
@@ -153,6 +179,7 @@ impl MarketFeedAdapter for BinanceAdapter {
             ctx,
             listing,
             limit,
+            &self.catalog,
         ))
     }
 
@@ -166,6 +193,7 @@ impl MarketFeedAdapter for BinanceAdapter {
             ctx,
             listing,
             &self.next_ws_id,
+            &self.catalog,
         ))
     }
 
@@ -179,6 +207,7 @@ impl MarketFeedAdapter for BinanceAdapter {
             ctx,
             route,
             &self.next_ws_id,
+            Arc::clone(&self.catalog),
         ))
     }
 
@@ -187,7 +216,12 @@ impl MarketFeedAdapter for BinanceAdapter {
         ctx: &'a VenueContext,
         listing: ListingKey,
     ) -> BoxFuture<'a, Result<Ticker, MarketError>> {
-        Box::pin(rest::fetch_ticker(self.endpoints.as_ref(), ctx, listing))
+        Box::pin(rest::fetch_ticker(
+            self.endpoints.as_ref(),
+            ctx,
+            listing,
+            &self.catalog,
+        ))
     }
 
     fn all_tickers<'a>(
@@ -195,7 +229,12 @@ impl MarketFeedAdapter for BinanceAdapter {
         ctx: &'a VenueContext,
         route: VenueRoute,
     ) -> BoxFuture<'a, Result<Vec<Ticker>, MarketError>> {
-        Box::pin(rest::fetch_all_tickers(self.endpoints.as_ref(), ctx, route))
+        Box::pin(rest::fetch_all_tickers(
+            self.endpoints.as_ref(),
+            ctx,
+            route,
+            &self.catalog,
+        ))
     }
 
     fn subscribe_ticker<'a>(
@@ -208,6 +247,7 @@ impl MarketFeedAdapter for BinanceAdapter {
             ctx,
             listing,
             &self.next_ws_id,
+            &self.catalog,
         ))
     }
 }
@@ -222,6 +262,7 @@ impl PerpStatsAdapter for BinanceAdapter {
             self.endpoints.as_ref(),
             ctx,
             query,
+            &self.catalog,
         ))
     }
 
@@ -236,6 +277,7 @@ impl PerpStatsAdapter for BinanceAdapter {
             query,
             CapabilityId::TopTraderAccountRatio,
             "/futures/data/topLongShortAccountRatio",
+            &self.catalog,
         ))
     }
 
@@ -250,6 +292,7 @@ impl PerpStatsAdapter for BinanceAdapter {
             query,
             CapabilityId::TopTraderPositionRatio,
             "/futures/data/topLongShortPositionRatio",
+            &self.catalog,
         ))
     }
 
@@ -264,6 +307,7 @@ impl PerpStatsAdapter for BinanceAdapter {
             query,
             CapabilityId::LongShortAccountRatio,
             "/futures/data/globalLongShortAccountRatio",
+            &self.catalog,
         ))
     }
 
@@ -276,6 +320,7 @@ impl PerpStatsAdapter for BinanceAdapter {
             self.endpoints.as_ref(),
             ctx,
             query,
+            &self.catalog,
         ))
     }
 }

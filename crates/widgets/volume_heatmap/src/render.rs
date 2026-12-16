@@ -277,7 +277,7 @@ pub fn render_body(
         .iter()
         .map(|tile| TreemapItem {
             id: tile.pair_label.clone(),
-            title: tile.base_label.clone(),
+            title: tile.pair_label.clone(),
             subtitle: tile.notional_label.clone(),
             weight: tile.notional_weight,
             tone: tile.direction.to_treemap_tone(),

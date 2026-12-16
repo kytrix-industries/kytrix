@@ -1,8 +1,10 @@
+use ahash::AHashMap;
 use market_model::{
     BINANCE_SPOT, BINANCE_USD_M_PERP, CapabilityId, ListingKey, MarketError, TimeFrame, VenueId,
     VenueRoute,
 };
 use market_runtime::VenueContext;
+use parking_lot::RwLock;
 use smol_str::{SmolStr, format_smolstr};
 use transport::RouteKey;
 use url::Url;
@@ -210,21 +212,92 @@ pub(crate) fn depth_request_limit(scope: BinanceScope, depth: u16) -> Result<u16
     }
 }
 
-pub(crate) fn normalize_symbol(raw: &str) -> Result<SmolStr, MarketError> {
-    let trimmed = raw.trim();
-    if trimmed.is_empty() {
-        return Err(MarketError::InvalidRequest {
-            reason: SmolStr::new_static("symbol must not be empty"),
-        });
+#[derive(Default)]
+pub(crate) struct CatalogIndex {
+    listing_to_native: AHashMap<ListingKey, SmolStr>,
+    native_to_listing: AHashMap<(VenueRoute, SmolStr), ListingKey>,
+}
+
+impl CatalogIndex {
+    pub(crate) fn insert(&mut self, listing: ListingKey, native_symbol: &str) {
+        let upper = to_ascii_upper(native_symbol);
+        self.listing_to_native
+            .insert(listing.clone(), upper.clone());
+        self.native_to_listing
+            .insert((listing.route.clone(), upper), listing);
     }
-    Ok(trimmed.chars().map(|c| c.to_ascii_uppercase()).collect())
+
+    pub(crate) fn resolve_native(
+        &self,
+        route: &VenueRoute,
+        native_symbol: &str,
+    ) -> Option<ListingKey> {
+        let upper = to_ascii_upper(native_symbol);
+        self.native_to_listing.get(&(route.clone(), upper)).cloned()
+    }
+}
+
+fn to_ascii_upper(raw: &str) -> SmolStr {
+    raw.chars().map(|c| c.to_ascii_uppercase()).collect()
+}
+
+fn is_valid_segment(segment: &str) -> bool {
+    !segment.is_empty()
+        && !segment
+            .bytes()
+            .any(|b| b.is_ascii_whitespace() || matches!(b, b'/' | b':' | b'-' | b'#'))
+}
+
+fn concat_upper(base: &str, quote: &str) -> SmolStr {
+    base.chars()
+        .chain(quote.chars())
+        .map(|c| c.to_ascii_uppercase())
+        .collect()
+}
+
+pub(crate) fn normalize_cold_start_symbol(
+    scope: BinanceScope,
+    raw: &str,
+) -> Result<SmolStr, MarketError> {
+    let Some((base, rest)) = raw.split_once('/') else {
+        return Err(MarketError::InvalidRequest {
+            reason: format_smolstr!("invalid binance normalized symbol: {raw}"),
+        });
+    };
+    match scope {
+        BinanceScope::Spot => {
+            if !is_valid_segment(base) || !is_valid_segment(rest) {
+                return Err(MarketError::InvalidRequest {
+                    reason: format_smolstr!("invalid binance spot symbol: {raw}"),
+                });
+            }
+            Ok(concat_upper(base, rest))
+        }
+        BinanceScope::UsdMPerp => {
+            let Some((quote, settle)) = rest.split_once(':') else {
+                return Err(MarketError::InvalidRequest {
+                    reason: format_smolstr!("invalid binance perp symbol: {raw}"),
+                });
+            };
+            if !is_valid_segment(base) || !is_valid_segment(quote) || !is_valid_segment(settle) {
+                return Err(MarketError::InvalidRequest {
+                    reason: format_smolstr!("invalid binance perp symbol: {raw}"),
+                });
+            }
+            Ok(concat_upper(base, quote))
+        }
+    }
 }
 
 pub(crate) fn resolve_listing(
     listing: &ListingKey,
+    catalog: &RwLock<CatalogIndex>,
 ) -> Result<(BinanceScope, SmolStr), MarketError> {
     let scope = BinanceScope::from_route(&listing.route)?;
-    let symbol = normalize_symbol(listing.symbol.as_str())?;
+    if let Some(native) = catalog.read().listing_to_native.get(listing) {
+        return Ok((scope, native.clone()));
+    }
+    let symbol = normalize_cold_start_symbol(scope, listing.symbol.as_str())?;
     Ok((scope, symbol))
 }
 

@@ -26,6 +26,7 @@ use market_runtime::{
     MarketFeedAdapter, MarketHub, PerpStatsAdapter, ReconnectPolicy, VenueAdapter, VenueContext,
     WsConnectionPool,
 };
+use parking_lot::RwLock;
 use smol_str::SmolStr;
 use tokio::{
     io::AsyncWriteExt,
@@ -43,10 +44,10 @@ use crate::{
         OkxTradeDto, OkxWsBookDto,
     },
     endpoints::{
-        OKX_EU_HTTP, OKX_EU_WS, OKX_GLOBAL_HTTP, OKX_GLOBAL_WS, OKX_ORDER_BOOK_MAX_DEPTH,
-        OKX_US_AU_HTTP, OKX_US_AU_WS, OkxScope, okx_bar, okx_heartbeat, okx_stats_period,
-        parse_scope, require_swap_scope, scope_capabilities, validate_adjustment, validate_depth,
-        validate_listing, validate_swap_listing,
+        CatalogIndex, OKX_EU_HTTP, OKX_EU_WS, OKX_GLOBAL_HTTP, OKX_GLOBAL_WS,
+        OKX_ORDER_BOOK_MAX_DEPTH, OKX_US_AU_HTTP, OKX_US_AU_WS, OkxScope, okx_bar, okx_heartbeat,
+        okx_stats_period, parse_scope, require_swap_scope, resolve_listing_inst_id,
+        resolve_swap_inst_id, scope_capabilities, validate_adjustment, validate_depth,
     },
     http::{
         decode_okx_envelope, fetch_okx_body, map_okx_code, map_transport_error, validate_okx_http,
@@ -296,6 +297,7 @@ async fn spawn_okx_http_server(
                                                 StatusCode::OK,
                                                 r#"{"code":"0","data":[
                                                     {"instId":"BTC-USDT-SWAP","ts":"1700000000000","open24h":"100","high24h":"110","low24h":"90","last":"105","vol24h":"500","volCcy24h":"5"},
+                                                    {"instId":"UNINDEXED-USDT-SWAP","ts":"1700000000000","open24h":"100","last":"105","vol24h":"500","volCcy24h":"5"},
                                                     {"instId":"BROKEN-SWAP","ts":"bad","open24h":"100","last":"105","vol24h":"500","volCcy24h":"5"}
                                                 ]}"#,
                                             )
@@ -303,15 +305,16 @@ async fn spawn_okx_http_server(
                                             (
                                                 StatusCode::OK,
                                                 r#"{"code":"0","data":[
-                                                    {"instId":"BTC-USDT","ts":"1700000000000","open24h":"100","high24h":"110","low24h":"90","last":"105","vol24h":"20","volCcy24h":"2100"}
+                                                    {"instId":"BTC-USDT","ts":"1700000000000","open24h":"100","high24h":"110","low24h":"90","last":"105","vol24h":"20","volCcy24h":"2100"},
+                                                    {"instId":"UNINDEXED-USDT","ts":"1700000000000","open24h":"100","last":"105","vol24h":"20","volCcy24h":"2100"}
                                                 ]}"#,
                                             )
                                         }
                                     }
                                     "/api/v5/rubik/stat/contracts/open-interest-history" => {
-                                        if query.contains("instId=ERR-SWAP") {
+                                        if query.contains("instId=ERR-USDT-SWAP") {
                                             (StatusCode::INTERNAL_SERVER_ERROR, "err")
-                                        } else if query.contains("instId=BADROW-SWAP") {
+                                        } else if query.contains("instId=BADROW-USDT-SWAP") {
                                             (StatusCode::OK, r#"{"code":"0","data":[["bad","1","2","3"]]}"#)
                                         } else {
                                             (
@@ -326,9 +329,9 @@ async fn spawn_okx_http_server(
                                     "/api/v5/rubik/stat/contracts/long-short-account-ratio-contract-top-trader"
                                     | "/api/v5/rubik/stat/contracts/long-short-position-ratio-contract-top-trader"
                                     | "/api/v5/rubik/stat/contracts/long-short-account-ratio-contract" => {
-                                        if query.contains("instId=ERR-SWAP") {
+                                        if query.contains("instId=ERR-USDT-SWAP") {
                                             (StatusCode::INTERNAL_SERVER_ERROR, "err")
-                                        } else if query.contains("instId=BADROW-SWAP") {
+                                        } else if query.contains("instId=BADROW-USDT-SWAP") {
                                             (StatusCode::OK, r#"{"code":"0","data":[["1700000300000","bad"]]}"#)
                                         } else {
                                             (
@@ -341,9 +344,9 @@ async fn spawn_okx_http_server(
                                         }
                                     }
                                     "/api/v5/rubik/stat/taker-volume-contract" => {
-                                        if query.contains("instId=ERR-SWAP") {
+                                        if query.contains("instId=ERR-USDT-SWAP") {
                                             (StatusCode::INTERNAL_SERVER_ERROR, "err")
-                                        } else if query.contains("instId=BADROW-SWAP") {
+                                        } else if query.contains("instId=BADROW-USDT-SWAP") {
                                             (StatusCode::OK, r#"{"code":"0","data":[["1700000300000","bad","1"]]}"#)
                                         } else {
                                             (
@@ -634,16 +637,106 @@ async fn endpoints_regions_routes_timeframes_and_validators() {
     );
     assert!(default_adapter.order_book_depth(&wrong_scope).is_err());
 
-    assert!(validate_listing(&spot_listing("BTC-USDT")).is_ok());
-    assert!(validate_listing(&spot_listing("   ")).is_err());
-    assert!(validate_listing(&ListingKey::new(wrong_venue.clone(), "BTC")).is_err());
+    let empty_catalog = RwLock::new(CatalogIndex::default());
+    assert!(
+        resolve_listing_inst_id(&empty_catalog, &spot_listing("BTC/USDT"))
+            .is_ok_and(|(sc, id)| matches!(sc, OkxScope::Spot) && id == "BTC-USDT")
+    );
+    assert!(
+        resolve_listing_inst_id(&empty_catalog, &swap_listing("BTC/USDT:USDT"))
+            .is_ok_and(|(sc, id)| matches!(sc, OkxScope::Swap) && id == "BTC-USDT-SWAP")
+    );
+    assert!(
+        resolve_listing_inst_id(&empty_catalog, &swap_listing("BTC/USD:BTC"))
+            .is_ok_and(|(sc, id)| matches!(sc, OkxScope::Swap) && id == "BTC-USD-SWAP")
+    );
+    for bad_spot in [
+        "   ",
+        "BTC-USDT",
+        "/USDT",
+        "BTC/",
+        "BTC/USDT:USDT",
+        "A/B/C",
+        "BTC /USDT",
+    ] {
+        assert!(resolve_listing_inst_id(&empty_catalog, &spot_listing(bad_spot)).is_err());
+    }
+    for bad_swap in [
+        "",
+        "BTC-USDT-SWAP",
+        "BTC/USDT",
+        "/USDT:USDT",
+        "BTC/:USDT",
+        "BTC/USDT:",
+        "BTC/USDT:USDT-261225",
+        "BTC/USDT:A:B",
+    ] {
+        assert!(resolve_listing_inst_id(&empty_catalog, &swap_listing(bad_swap)).is_err());
+    }
+    assert!(
+        resolve_listing_inst_id(
+            &empty_catalog,
+            &ListingKey::new(wrong_venue.clone(), "BTC/USDT")
+        )
+        .is_err()
+    );
 
     assert_eq!(
-        validate_swap_listing(&swap_listing("BTC-USDT-SWAP"), CapabilityId::OpenInterest).unwrap(),
+        resolve_swap_inst_id(
+            &empty_catalog,
+            &swap_listing("BTC/USDT:USDT"),
+            CapabilityId::OpenInterest
+        )
+        .unwrap(),
         "BTC-USDT-SWAP"
     );
-    assert!(validate_swap_listing(&spot_listing("BTC-USDT"), CapabilityId::OpenInterest).is_err());
-    assert!(validate_swap_listing(&swap_listing(""), CapabilityId::OpenInterest).is_err());
+    assert!(
+        resolve_swap_inst_id(
+            &empty_catalog,
+            &spot_listing("BTC/USDT"),
+            CapabilityId::OpenInterest
+        )
+        .is_err()
+    );
+    assert!(
+        resolve_swap_inst_id(
+            &empty_catalog,
+            &swap_listing(""),
+            CapabilityId::OpenInterest
+        )
+        .is_err()
+    );
+
+    let spot_info = parse_instrument(OkxScope::Spot, &spot, base_spot_instrument()).unwrap();
+    let swap_info = parse_instrument(OkxScope::Swap, &swap, base_swap_instrument()).unwrap();
+    let populated_catalog = RwLock::new(CatalogIndex::from_listings(&[spot_info, swap_info]));
+    assert_eq!(
+        populated_catalog.read().resolve_listing(&spot, "BTC-USDT"),
+        Some(spot_listing("BTC/USDT"))
+    );
+    assert_eq!(
+        populated_catalog
+            .read()
+            .resolve_listing(&swap, "BTC-USDT-SWAP"),
+        Some(swap_listing("BTC/USDT:USDT"))
+    );
+    assert_eq!(
+        populated_catalog.read().resolve_listing(&spot, "UNKNOWN"),
+        None
+    );
+    assert!(
+        resolve_listing_inst_id(&populated_catalog, &spot_listing("BTC/USDT"))
+            .is_ok_and(|(sc, id)| matches!(sc, OkxScope::Spot) && id == "BTC-USDT")
+    );
+    assert_eq!(
+        resolve_swap_inst_id(
+            &populated_catalog,
+            &swap_listing("BTC/USDT:USDT"),
+            CapabilityId::OpenInterest
+        )
+        .unwrap(),
+        "BTC-USDT-SWAP"
+    );
 
     assert!(validate_adjustment(Adjustment::None).is_ok());
     assert!(validate_adjustment(Adjustment::Forward).is_err());
@@ -812,11 +905,13 @@ fn parsing_all_domain_types_and_malformed_inputs() {
     let swap = swap_route();
 
     let live_spot = parse_instrument(OkxScope::Spot, &spot, base_spot_instrument()).unwrap();
-    assert_eq!(live_spot.kind, InstrumentKind::Spot);
+    assert_eq!(live_spot.kind(), InstrumentKind::Spot);
     assert_eq!(live_spot.status, ListingStatus::Trading);
-    assert_eq!(live_spot.settle, None);
-    assert_eq!(live_spot.display_name, "BTC/USDT");
+    assert_eq!(live_spot.settle(), None);
+    assert_eq!(live_spot.description, None);
+    assert_eq!(live_spot.key.symbol, "BTC/USDT");
     assert_eq!(live_spot.unified_symbol(), "BTC/USDT");
+    assert_eq!(live_spot.native_symbol, "BTC-USDT");
     assert_eq!(live_spot.quantity_kind, QuantityKind::BaseUnits);
     assert_eq!(live_spot.contract_size, None);
 
@@ -845,10 +940,12 @@ fn parsing_all_domain_types_and_malformed_inputs() {
     assert!(parse_instrument(OkxScope::Spot, &spot, bad).is_none());
 
     let live_swap = parse_instrument(OkxScope::Swap, &swap, base_swap_instrument()).unwrap();
-    assert_eq!(live_swap.kind, InstrumentKind::Perpetual);
-    assert_eq!(live_swap.settle.as_deref(), Some("USDT"));
-    assert_eq!(live_swap.display_name, "BTC/USDT PERP");
+    assert_eq!(live_swap.kind(), InstrumentKind::Perpetual);
+    assert_eq!(live_swap.settle(), Some("USDT"));
+    assert_eq!(live_swap.description, None);
+    assert_eq!(live_swap.key.symbol, "BTC/USDT:USDT");
     assert_eq!(live_swap.unified_symbol(), "BTC/USDT:USDT");
+    assert_eq!(live_swap.native_symbol, "BTC-USDT-SWAP");
     assert_eq!(live_swap.contract_size, Some(d("0.01")));
     assert_eq!(live_swap.quantity_kind, QuantityKind::Contracts);
 
@@ -859,9 +956,10 @@ fn parsing_all_domain_types_and_malformed_inputs() {
     inv_swap.inst_family = s("");
     inv_swap.uly = s("BTC-USD");
     let inv_parsed = parse_instrument(OkxScope::Swap, &swap, inv_swap).unwrap();
-    assert_eq!(inv_parsed.base, "BTC");
-    assert_eq!(inv_parsed.quote, "USD");
-    assert_eq!(inv_parsed.settle.as_deref(), Some("BTC"));
+    assert_eq!(inv_parsed.base(), "BTC");
+    assert_eq!(inv_parsed.quote(), "USD");
+    assert_eq!(inv_parsed.settle(), Some("BTC"));
+    assert_eq!(inv_parsed.key.symbol, "BTC/USD:BTC");
     assert_eq!(inv_parsed.unified_symbol(), "BTC/USD:BTC");
 
     let mut bad = base_swap_instrument();
@@ -1023,14 +1121,14 @@ fn parsing_all_domain_types_and_malformed_inputs() {
         asks: vec![[s("101"), s("3"), s("0"), s("1")]],
     };
     assert_eq!(
-        parse_rest_book(spot_listing("BTC-USDT"), &rest_book)
+        parse_rest_book(spot_listing("BTC/USDT"), &rest_book)
             .unwrap()
             .sequence,
         10
     );
     assert!(
         parse_rest_book(
-            spot_listing("BTC-USDT"),
+            spot_listing("BTC/USDT"),
             &OkxRestBookDto {
                 seq_id: 1,
                 ts: s("bad"),
@@ -1042,7 +1140,7 @@ fn parsing_all_domain_types_and_malformed_inputs() {
     );
     assert!(
         parse_rest_book(
-            spot_listing("BTC-USDT"),
+            spot_listing("BTC/USDT"),
             &OkxRestBookDto {
                 seq_id: 1,
                 ts: s("1000"),
@@ -1054,7 +1152,7 @@ fn parsing_all_domain_types_and_malformed_inputs() {
     );
     assert!(
         parse_rest_book(
-            spot_listing("BTC-USDT"),
+            spot_listing("BTC/USDT"),
             &OkxRestBookDto {
                 seq_id: 1,
                 ts: s("1000"),
@@ -1072,11 +1170,11 @@ fn parsing_all_domain_types_and_malformed_inputs() {
         bids: vec![[s("100"), s("1"), s("0"), s("1")]],
         asks: vec![[s("101"), s("1"), s("0"), s("1")]],
     };
-    let parsed_ws_book = parse_ws_book(spot_listing("BTC-USDT"), true, &ws_book).unwrap();
+    let parsed_ws_book = parse_ws_book(spot_listing("BTC/USDT"), true, &ws_book).unwrap();
     assert_eq!(parsed_ws_book.previous_sequence, None);
     assert!(
         parse_ws_book(
-            spot_listing("BTC-USDT"),
+            spot_listing("BTC/USDT"),
             false,
             &OkxWsBookDto {
                 seq_id: 1,
@@ -1090,7 +1188,7 @@ fn parsing_all_domain_types_and_malformed_inputs() {
     );
     assert!(
         parse_ws_book(
-            spot_listing("BTC-USDT"),
+            spot_listing("BTC/USDT"),
             false,
             &OkxWsBookDto {
                 seq_id: 1,
@@ -1104,7 +1202,7 @@ fn parsing_all_domain_types_and_malformed_inputs() {
     );
     assert!(
         parse_ws_book(
-            spot_listing("BTC-USDT"),
+            spot_listing("BTC/USDT"),
             false,
             &OkxWsBookDto {
                 seq_id: 1,
@@ -1196,39 +1294,43 @@ fn parsing_all_domain_types_and_malformed_inputs() {
         vol_24h: s("50"),
         vol_ccy_24h: s("5250"),
     };
-    let tk_spot = parse_ticker(OkxScope::Spot, &spot, make_ticker()).unwrap();
+    let tk_spot = parse_ticker(OkxScope::Spot, spot_listing("BTC/USDT"), make_ticker()).unwrap();
+    assert_eq!(tk_spot.listing, spot_listing("BTC/USDT"));
     assert_eq!(tk_spot.quote_volume, Some(d("5250")));
-    let tk_swap = parse_ticker(OkxScope::Swap, &swap, make_ticker()).unwrap();
+    let tk_swap =
+        parse_ticker(OkxScope::Swap, swap_listing("BTC/USDT:USDT"), make_ticker()).unwrap();
+    assert_eq!(tk_swap.listing, swap_listing("BTC/USDT:USDT"));
     assert_eq!(tk_swap.quote_volume, Some(d("551250")));
 
     let mut tk_bad = make_ticker();
     tk_bad.inst_id = s("");
-    assert!(parse_ticker(OkxScope::Spot, &spot, tk_bad).is_err());
+    assert!(parse_ticker(OkxScope::Spot, spot_listing("BTC/USDT"), tk_bad).is_err());
     let mut tk_bad = make_ticker();
     tk_bad.ts = s("bad");
-    assert!(parse_ticker(OkxScope::Spot, &spot, tk_bad).is_err());
+    assert!(parse_ticker(OkxScope::Spot, spot_listing("BTC/USDT"), tk_bad).is_err());
     let mut tk_bad = make_ticker();
     tk_bad.open_24h = s("0");
-    assert!(parse_ticker(OkxScope::Spot, &spot, tk_bad).is_err());
+    assert!(parse_ticker(OkxScope::Spot, spot_listing("BTC/USDT"), tk_bad).is_err());
     let mut tk_bad = make_ticker();
     tk_bad.high_24h = s("0");
-    assert!(parse_ticker(OkxScope::Spot, &spot, tk_bad).is_err());
+    assert!(parse_ticker(OkxScope::Spot, spot_listing("BTC/USDT"), tk_bad).is_err());
     let mut tk_bad = make_ticker();
     tk_bad.low_24h = s("0");
-    assert!(parse_ticker(OkxScope::Spot, &spot, tk_bad).is_err());
+    assert!(parse_ticker(OkxScope::Spot, spot_listing("BTC/USDT"), tk_bad).is_err());
     let mut tk_bad = make_ticker();
     tk_bad.last = s("0");
-    assert!(parse_ticker(OkxScope::Spot, &spot, tk_bad).is_err());
+    assert!(parse_ticker(OkxScope::Spot, spot_listing("BTC/USDT"), tk_bad).is_err());
     let mut tk_bad = make_ticker();
     tk_bad.vol_24h = s("-1");
-    assert!(parse_ticker(OkxScope::Spot, &spot, tk_bad).is_err());
+    assert!(parse_ticker(OkxScope::Spot, spot_listing("BTC/USDT"), tk_bad).is_err());
     let mut tk_bad = make_ticker();
     tk_bad.vol_ccy_24h = s("-1");
-    assert!(parse_ticker(OkxScope::Spot, &spot, tk_bad).is_err());
+    assert!(parse_ticker(OkxScope::Spot, spot_listing("BTC/USDT"), tk_bad).is_err());
 
+    let swap_key = swap_listing("BTC/USDT:USDT");
     assert!(
         parse_liquidation(
-            &swap,
+            &swap_key,
             &OkxLiquidationDto {
                 inst_id: s(""),
                 details: Vec::new(),
@@ -1237,7 +1339,7 @@ fn parsing_all_domain_types_and_malformed_inputs() {
         .is_empty()
     );
     let liqs = parse_liquidation(
-        &swap,
+        &swap_key,
         &OkxLiquidationDto {
             inst_id: s("BTC-USDT-SWAP"),
             details: vec![
@@ -1301,6 +1403,7 @@ fn parsing_all_domain_types_and_malformed_inputs() {
         },
     );
     assert_eq!(liqs.len(), 4);
+    assert_eq!(liqs[0].listing, swap_key);
     assert_eq!(liqs[0].position_side, PositionSide::Long);
     assert_eq!(liqs[1].position_side, PositionSide::Short);
     assert_eq!(liqs[2].position_side, PositionSide::Long);
@@ -1410,7 +1513,7 @@ async fn ws_classification_book_tracker_and_pump_edge_cases() {
         OkxTextAction::Ignore
     ));
 
-    let key = spot_listing("BTC-USDT");
+    let key = spot_listing("BTC/USDT");
     let mut b5 = OkxBookTracker::new(true);
     assert!(matches!(
         b5.apply(
@@ -1723,12 +1826,27 @@ async fn rest_end_to_end_against_loopback_http_server() {
     let (ctx, _tx, transport) = test_context(OkxRegion::Global);
     let cancel = CancellationToken::new();
 
+    assert!(
+        adapter
+            .all_tickers(&ctx, spot_route())
+            .await
+            .unwrap()
+            .is_empty()
+    );
+
     let catalog = adapter.load_catalog(&ctx, &cancel).await.unwrap();
     assert_eq!(catalog.scopes.len(), 2);
     assert_eq!(catalog.listings.len(), 3);
-    assert_eq!(catalog.listings[0].key.symbol, "BTC-USDT");
-    assert_eq!(catalog.listings[1].key.symbol, "BTC-USDT-SWAP");
-    assert_eq!(catalog.listings[2].key.symbol, "BTC-USD-SWAP");
+    assert_eq!(catalog.listings[0].key.symbol, "BTC/USDT");
+    assert_eq!(catalog.listings[0].unified_symbol(), "BTC/USDT");
+    assert_eq!(catalog.listings[0].native_symbol, "BTC-USDT");
+    assert_eq!(catalog.listings[0].description, None);
+    assert_eq!(catalog.listings[1].key.symbol, "BTC/USDT:USDT");
+    assert_eq!(catalog.listings[1].unified_symbol(), "BTC/USDT:USDT");
+    assert_eq!(catalog.listings[1].native_symbol, "BTC-USDT-SWAP");
+    assert_eq!(catalog.listings[2].key.symbol, "BTC/USD:BTC");
+    assert_eq!(catalog.listings[2].unified_symbol(), "BTC/USD:BTC");
+    assert_eq!(catalog.listings[2].native_symbol, "BTC-USD-SWAP");
 
     let cancelled = CancellationToken::new();
     cancelled.cancel();
@@ -1765,7 +1883,7 @@ async fn rest_end_to_end_against_loopback_http_server() {
         .candles(
             &ctx,
             CandleQuery {
-                listing: spot_listing("BTC-USDT"),
+                listing: spot_listing("BTC/USDT"),
                 timeframe: TimeFrame::Minute1,
                 adjustment: Adjustment::None,
                 start: UnixMillis::new(1_700_000_000_000),
@@ -1788,7 +1906,7 @@ async fn rest_end_to_end_against_loopback_http_server() {
         .candles(
             &ctx,
             CandleQuery {
-                listing: spot_listing("BTC-USDT"),
+                listing: spot_listing("BTC/USDT"),
                 timeframe: TimeFrame::Hour1,
                 adjustment: Adjustment::None,
                 start: None,
@@ -1809,7 +1927,7 @@ async fn rest_end_to_end_against_loopback_http_server() {
             .candles(
                 &ctx,
                 CandleQuery {
-                    listing: spot_listing("HISTERR-USDT"),
+                    listing: spot_listing("HISTERR/USDT"),
                     timeframe: TimeFrame::Minute1,
                     adjustment: Adjustment::None,
                     start: None,
@@ -1827,7 +1945,7 @@ async fn rest_end_to_end_against_loopback_http_server() {
             .candles(
                 &ctx,
                 CandleQuery {
-                    listing: spot_listing("BTC-USDT"),
+                    listing: spot_listing("BTC/USDT"),
                     timeframe: TimeFrame::Minute1,
                     adjustment: Adjustment::None,
                     start: None,
@@ -1844,7 +1962,7 @@ async fn rest_end_to_end_against_loopback_http_server() {
             .candles(
                 &ctx,
                 CandleQuery {
-                    listing: spot_listing(""),
+                    listing: spot_listing("BTC-USDT"),
                     timeframe: TimeFrame::Minute1,
                     adjustment: Adjustment::None,
                     start: None,
@@ -1860,7 +1978,7 @@ async fn rest_end_to_end_against_loopback_http_server() {
             .candles(
                 &ctx,
                 CandleQuery {
-                    listing: spot_listing("BTC-USDT"),
+                    listing: spot_listing("BTC/USDT"),
                     timeframe: TimeFrame::Minute1,
                     adjustment: Adjustment::Forward,
                     start: None,
@@ -1876,7 +1994,7 @@ async fn rest_end_to_end_against_loopback_http_server() {
             .candles(
                 &ctx,
                 CandleQuery {
-                    listing: spot_listing("BTC-USDT"),
+                    listing: spot_listing("BTC/USDT"),
                     timeframe: TimeFrame::Second1,
                     adjustment: Adjustment::None,
                     start: None,
@@ -1892,7 +2010,7 @@ async fn rest_end_to_end_against_loopback_http_server() {
             .candles(
                 &ctx,
                 CandleQuery {
-                    listing: spot_listing("BTC-USDT"),
+                    listing: spot_listing("BTC/USDT"),
                     timeframe: TimeFrame::Minute1,
                     adjustment: Adjustment::None,
                     start: UnixMillis::new(2000),
@@ -1908,7 +2026,7 @@ async fn rest_end_to_end_against_loopback_http_server() {
             .candles(
                 &ctx,
                 CandleQuery {
-                    listing: spot_listing("ERR-USDT"),
+                    listing: spot_listing("ERR/USDT"),
                     timeframe: TimeFrame::Minute1,
                     adjustment: Adjustment::None,
                     start: None,
@@ -1925,7 +2043,7 @@ async fn rest_end_to_end_against_loopback_http_server() {
             .candles(
                 &ctx,
                 CandleQuery {
-                    listing: spot_listing("BADROW-USDT"),
+                    listing: spot_listing("BADROW/USDT"),
                     timeframe: TimeFrame::Minute1,
                     adjustment: Adjustment::None,
                     start: None,
@@ -1941,7 +2059,7 @@ async fn rest_end_to_end_against_loopback_http_server() {
             .candles(
                 &ctx,
                 CandleQuery {
-                    listing: spot_listing("BTC-USDT"),
+                    listing: spot_listing("BTC/USDT"),
                     timeframe: TimeFrame::Minute1,
                     adjustment: Adjustment::None,
                     start: None,
@@ -1954,22 +2072,23 @@ async fn rest_end_to_end_against_loopback_http_server() {
     );
 
     let book = adapter
-        .order_book(&ctx, spot_listing("BTC-USDT"), 500)
+        .order_book(&ctx, spot_listing("BTC/USDT"), 500)
         .await
         .unwrap();
+    assert_eq!(book.listing, spot_listing("BTC/USDT"));
     assert_eq!(book.sequence, 9001);
     assert_eq!(book.bids[0].price, d("100.5"));
     assert_eq!(book.asks[0].price, d("100.6"));
     assert_eq!(
         adapter
-            .order_book(&ctx, spot_listing("EMPTY-USDT"), 10)
+            .order_book(&ctx, spot_listing("EMPTY/USDT"), 10)
             .await
             .unwrap_err(),
         MarketError::NoOrderBook
     );
     assert!(
         adapter
-            .order_book(&ctx, spot_listing("ERR-USDT"), 10)
+            .order_book(&ctx, spot_listing("ERR/USDT"), 10)
             .await
             .is_err()
     );
@@ -1981,19 +2100,19 @@ async fn rest_end_to_end_against_loopback_http_server() {
     );
     assert!(
         adapter
-            .order_book(&ctx, spot_listing("BTC-USDT"), 0)
+            .order_book(&ctx, spot_listing("BTC/USDT"), 0)
             .await
             .is_err()
     );
     assert!(
         bad_adapter
-            .order_book(&ctx, spot_listing("BTC-USDT"), 10)
+            .order_book(&ctx, spot_listing("BTC/USDT"), 10)
             .await
             .is_err()
     );
 
     let trades = adapter
-        .trades(&ctx, spot_listing("BTC-USDT"), 100)
+        .trades(&ctx, spot_listing("BTC/USDT"), 100)
         .await
         .unwrap();
     assert_eq!(trades.len(), 2);
@@ -2003,7 +2122,7 @@ async fn rest_end_to_end_against_loopback_http_server() {
     assert_eq!(trades[1].side, TradeSide::Sell);
     assert!(
         adapter
-            .trades(&ctx, spot_listing("BTC-USDT"), 0)
+            .trades(&ctx, spot_listing("BTC/USDT"), 0)
             .await
             .unwrap()
             .is_empty()
@@ -2011,59 +2130,63 @@ async fn rest_end_to_end_against_loopback_http_server() {
     assert!(adapter.trades(&ctx, spot_listing(""), 10).await.is_err());
     assert!(
         adapter
-            .trades(&ctx, spot_listing("ERR-USDT"), 10)
+            .trades(&ctx, spot_listing("ERR/USDT"), 10)
             .await
             .is_err()
     );
     assert!(
         adapter
-            .trades(&ctx, spot_listing("BADROW-USDT"), 10)
+            .trades(&ctx, spot_listing("BADROW/USDT"), 10)
             .await
             .is_err()
     );
     assert!(
         bad_adapter
-            .trades(&ctx, spot_listing("BTC-USDT"), 10)
+            .trades(&ctx, spot_listing("BTC/USDT"), 10)
             .await
             .is_err()
     );
 
     let t_spot = adapter
-        .ticker(&ctx, spot_listing("BTC-USDT"))
+        .ticker(&ctx, spot_listing("BTC/USDT"))
         .await
         .unwrap();
+    assert_eq!(t_spot.listing, spot_listing("BTC/USDT"));
     assert_eq!(t_spot.high, None);
     assert_eq!(t_spot.quote_volume, Some(d("1275000")));
     let t_swap = adapter
-        .ticker(&ctx, swap_listing("BTC-USDT-SWAP"))
+        .ticker(&ctx, swap_listing("BTC/USDT:USDT"))
         .await
         .unwrap();
+    assert_eq!(t_swap.listing, swap_listing("BTC/USDT:USDT"));
     assert_eq!(t_swap.quote_volume, Some(d("510000")));
     assert_eq!(
         adapter
-            .ticker(&ctx, spot_listing("MISSING-USDT"))
+            .ticker(&ctx, spot_listing("MISSING/USDT"))
             .await
             .unwrap_err(),
-        MarketError::ListingNotFound(spot_listing("MISSING-USDT"))
+        MarketError::ListingNotFound(spot_listing("MISSING/USDT"))
     );
     assert!(adapter.ticker(&ctx, spot_listing("")).await.is_err());
     assert!(
         adapter
-            .ticker(&ctx, spot_listing("ERR-USDT"))
+            .ticker(&ctx, spot_listing("ERR/USDT"))
             .await
             .is_err()
     );
     assert!(
         bad_adapter
-            .ticker(&ctx, spot_listing("BTC-USDT"))
+            .ticker(&ctx, spot_listing("BTC/USDT"))
             .await
             .is_err()
     );
 
     let all_spot = adapter.all_tickers(&ctx, spot_route()).await.unwrap();
     assert_eq!(all_spot.len(), 1);
+    assert_eq!(all_spot[0].listing, spot_listing("BTC/USDT"));
     let all_swap = adapter.all_tickers(&ctx, swap_route()).await.unwrap();
     assert_eq!(all_swap.len(), 1);
+    assert_eq!(all_swap[0].listing, swap_listing("BTC/USDT:USDT"));
     assert_eq!(all_swap[0].quote_volume, Some(d("525")));
     assert!(
         adapter
@@ -2080,7 +2203,7 @@ async fn rest_end_to_end_against_loopback_http_server() {
         .open_interest(
             &ctx,
             StatsQuery {
-                listing: swap_listing("BTC-USDT-SWAP"),
+                listing: swap_listing("BTC/USDT:USDT"),
                 timeframe: StatisticsTimeFrame::Minute5,
                 limit: 20,
             },
@@ -2097,7 +2220,7 @@ async fn rest_end_to_end_against_loopback_http_server() {
             .open_interest(
                 &ctx,
                 StatsQuery {
-                    listing: swap_listing("BTC-USDT-SWAP"),
+                    listing: swap_listing("BTC/USDT:USDT"),
                     timeframe: StatisticsTimeFrame::Minute5,
                     limit: 0,
                 },
@@ -2111,7 +2234,7 @@ async fn rest_end_to_end_against_loopback_http_server() {
             .open_interest(
                 &ctx,
                 StatsQuery {
-                    listing: spot_listing("BTC-USDT"),
+                    listing: spot_listing("BTC/USDT"),
                     timeframe: StatisticsTimeFrame::Minute5,
                     limit: 5,
                 },
@@ -2127,7 +2250,7 @@ async fn rest_end_to_end_against_loopback_http_server() {
             .open_interest(
                 &ctx,
                 StatsQuery {
-                    listing: swap_listing("ERR-SWAP"),
+                    listing: swap_listing("ERR/USDT:USDT"),
                     timeframe: StatisticsTimeFrame::Minute5,
                     limit: 5,
                 },
@@ -2140,7 +2263,7 @@ async fn rest_end_to_end_against_loopback_http_server() {
             .open_interest(
                 &ctx,
                 StatsQuery {
-                    listing: swap_listing("BADROW-SWAP"),
+                    listing: swap_listing("BADROW/USDT:USDT"),
                     timeframe: StatisticsTimeFrame::Minute5,
                     limit: 5,
                 },
@@ -2153,7 +2276,7 @@ async fn rest_end_to_end_against_loopback_http_server() {
             .open_interest(
                 &ctx,
                 StatsQuery {
-                    listing: swap_listing("BTC-USDT-SWAP"),
+                    listing: swap_listing("BTC/USDT:USDT"),
                     timeframe: StatisticsTimeFrame::Minute5,
                     limit: 5,
                 },
@@ -2166,7 +2289,7 @@ async fn rest_end_to_end_against_loopback_http_server() {
         .top_trader_account_ratio(
             &ctx,
             StatsQuery {
-                listing: swap_listing("BTC-USDT-SWAP"),
+                listing: swap_listing("BTC/USDT:USDT"),
                 timeframe: StatisticsTimeFrame::Hour1,
                 limit: 10,
             },
@@ -2181,7 +2304,7 @@ async fn rest_end_to_end_against_loopback_http_server() {
         .top_trader_position_ratio(
             &ctx,
             StatsQuery {
-                listing: swap_listing("BTC-USDT-SWAP"),
+                listing: swap_listing("BTC/USDT:USDT"),
                 timeframe: StatisticsTimeFrame::Hour4,
                 limit: 10,
             },
@@ -2194,7 +2317,7 @@ async fn rest_end_to_end_against_loopback_http_server() {
         .long_short_account_ratio(
             &ctx,
             StatsQuery {
-                listing: swap_listing("BTC-USDT-SWAP"),
+                listing: swap_listing("BTC/USDT:USDT"),
                 timeframe: StatisticsTimeFrame::Day1,
                 limit: 10,
             },
@@ -2208,7 +2331,7 @@ async fn rest_end_to_end_against_loopback_http_server() {
             .long_short_account_ratio(
                 &ctx,
                 StatsQuery {
-                    listing: swap_listing("BTC-USDT-SWAP"),
+                    listing: swap_listing("BTC/USDT:USDT"),
                     timeframe: StatisticsTimeFrame::Day1,
                     limit: 0,
                 },
@@ -2222,7 +2345,7 @@ async fn rest_end_to_end_against_loopback_http_server() {
             .long_short_account_ratio(
                 &ctx,
                 StatsQuery {
-                    listing: spot_listing("BTC-USDT"),
+                    listing: spot_listing("BTC/USDT"),
                     timeframe: StatisticsTimeFrame::Day1,
                     limit: 5,
                 },
@@ -2238,7 +2361,7 @@ async fn rest_end_to_end_against_loopback_http_server() {
             .long_short_account_ratio(
                 &ctx,
                 StatsQuery {
-                    listing: swap_listing("ERR-SWAP"),
+                    listing: swap_listing("ERR/USDT:USDT"),
                     timeframe: StatisticsTimeFrame::Day1,
                     limit: 5,
                 },
@@ -2251,7 +2374,7 @@ async fn rest_end_to_end_against_loopback_http_server() {
             .long_short_account_ratio(
                 &ctx,
                 StatsQuery {
-                    listing: swap_listing("BADROW-SWAP"),
+                    listing: swap_listing("BADROW/USDT:USDT"),
                     timeframe: StatisticsTimeFrame::Day1,
                     limit: 5,
                 },
@@ -2264,7 +2387,7 @@ async fn rest_end_to_end_against_loopback_http_server() {
             .long_short_account_ratio(
                 &ctx,
                 StatsQuery {
-                    listing: swap_listing("BTC-USDT-SWAP"),
+                    listing: swap_listing("BTC/USDT:USDT"),
                     timeframe: StatisticsTimeFrame::Day1,
                     limit: 5,
                 },
@@ -2277,7 +2400,7 @@ async fn rest_end_to_end_against_loopback_http_server() {
         .taker_volume(
             &ctx,
             StatsQuery {
-                listing: swap_listing("BTC-USDT-SWAP"),
+                listing: swap_listing("BTC/USDT:USDT"),
                 timeframe: StatisticsTimeFrame::Minute15,
                 limit: 10,
             },
@@ -2297,7 +2420,7 @@ async fn rest_end_to_end_against_loopback_http_server() {
             .taker_volume(
                 &ctx,
                 StatsQuery {
-                    listing: swap_listing("BTC-USDT-SWAP"),
+                    listing: swap_listing("BTC/USDT:USDT"),
                     timeframe: StatisticsTimeFrame::Minute15,
                     limit: 0,
                 },
@@ -2311,7 +2434,7 @@ async fn rest_end_to_end_against_loopback_http_server() {
             .taker_volume(
                 &ctx,
                 StatsQuery {
-                    listing: spot_listing("BTC-USDT"),
+                    listing: spot_listing("BTC/USDT"),
                     timeframe: StatisticsTimeFrame::Minute15,
                     limit: 5,
                 },
@@ -2327,7 +2450,7 @@ async fn rest_end_to_end_against_loopback_http_server() {
             .taker_volume(
                 &ctx,
                 StatsQuery {
-                    listing: swap_listing("ERR-SWAP"),
+                    listing: swap_listing("ERR/USDT:USDT"),
                     timeframe: StatisticsTimeFrame::Minute15,
                     limit: 5,
                 },
@@ -2340,7 +2463,7 @@ async fn rest_end_to_end_against_loopback_http_server() {
             .taker_volume(
                 &ctx,
                 StatsQuery {
-                    listing: swap_listing("BADROW-SWAP"),
+                    listing: swap_listing("BADROW/USDT:USDT"),
                     timeframe: StatisticsTimeFrame::Minute15,
                     limit: 5,
                 },
@@ -2353,7 +2476,7 @@ async fn rest_end_to_end_against_loopback_http_server() {
             .taker_volume(
                 &ctx,
                 StatsQuery {
-                    listing: swap_listing("BTC-USDT-SWAP"),
+                    listing: swap_listing("BTC/USDT:USDT"),
                     timeframe: StatisticsTimeFrame::Minute15,
                     limit: 5,
                 },
@@ -2365,12 +2488,19 @@ async fn rest_end_to_end_against_loopback_http_server() {
 
 #[tokio::test]
 async fn ws_end_to_end_against_loopback_ws_server() {
+    let queries = Arc::new(Mutex::new(Vec::new()));
+    let mode = Arc::new(AtomicUsize::new(0));
+    let http_addr = spawn_okx_http_server(queries, mode).await;
     let frames = Arc::new(Mutex::new(Vec::new()));
     let (addr, push_tx) = spawn_okx_ws_server(Arc::clone(&frames)).await;
-    let endpoints = OkxEndpoints::new(format!("http://{addr}"), format!("ws://{addr}"));
+    let endpoints = OkxEndpoints::new(format!("http://{http_addr}"), format!("ws://{addr}"));
     let adapter = OkxAdapter::with_endpoints(endpoints.clone());
     let bad_adapter = OkxAdapter::with_endpoints(OkxEndpoints::new("://bad", "://bad"));
     let (ctx, _tx, _transport) = test_context(OkxRegion::Global);
+    let _ = adapter
+        .load_catalog(&ctx, &CancellationToken::new())
+        .await
+        .unwrap();
 
     assert!(
         adapter
@@ -2382,7 +2512,7 @@ async fn ws_end_to_end_against_loopback_ws_server() {
         adapter
             .subscribe_candles(
                 &ctx,
-                spot_listing("BTC-USDT"),
+                spot_listing("BTC/USDT"),
                 TimeFrame::Minute1,
                 Adjustment::Forward
             )
@@ -2393,7 +2523,7 @@ async fn ws_end_to_end_against_loopback_ws_server() {
         adapter
             .subscribe_candles(
                 &ctx,
-                spot_listing("BTC-USDT"),
+                spot_listing("BTC/USDT"),
                 TimeFrame::Second1,
                 Adjustment::None
             )
@@ -2404,7 +2534,7 @@ async fn ws_end_to_end_against_loopback_ws_server() {
         bad_adapter
             .subscribe_candles(
                 &ctx,
-                spot_listing("BTC-USDT"),
+                spot_listing("BTC/USDT"),
                 TimeFrame::Minute1,
                 Adjustment::None
             )
@@ -2415,7 +2545,7 @@ async fn ws_end_to_end_against_loopback_ws_server() {
     let mut candle_stream = adapter
         .subscribe_candles(
             &ctx,
-            spot_listing("BTC-USDT"),
+            spot_listing("BTC/USDT"),
             TimeFrame::Minute1,
             Adjustment::None,
         )
@@ -2453,19 +2583,19 @@ async fn ws_end_to_end_against_loopback_ws_server() {
     );
     assert!(
         adapter
-            .subscribe_order_book(&ctx, spot_listing("BTC-USDT"), 0)
+            .subscribe_order_book(&ctx, spot_listing("BTC/USDT"), 0)
             .await
             .is_err()
     );
     assert!(
         bad_adapter
-            .subscribe_order_book(&ctx, spot_listing("BTC-USDT"), 10)
+            .subscribe_order_book(&ctx, spot_listing("BTC/USDT"), 10)
             .await
             .is_err()
     );
 
     let mut book5_stream = adapter
-        .subscribe_order_book(&ctx, spot_listing("BTC-USDT"), 5)
+        .subscribe_order_book(&ctx, spot_listing("BTC/USDT"), 5)
         .await
         .unwrap();
     wait_for_frame(&frames, "/ws/v5/public", r#""channel":"books5""#).await;
@@ -2478,12 +2608,13 @@ async fn ws_end_to_end_against_loopback_ws_server() {
         ))
         .unwrap();
     let b5_upd = next_item(&mut book5_stream).await;
+    assert_eq!(b5_upd.listing, spot_listing("BTC/USDT"));
     assert!(b5_upd.is_snapshot);
     assert_eq!(b5_upd.last_sequence, 50);
     drop(book5_stream);
 
     let mut book_stream = adapter
-        .subscribe_order_book(&ctx, spot_listing("BTC-USDT"), 50)
+        .subscribe_order_book(&ctx, spot_listing("BTC/USDT"), 50)
         .await
         .unwrap();
     wait_for_frame(&frames, "/ws/v5/public", r#""channel":"books""#).await;
@@ -2505,6 +2636,7 @@ async fn ws_end_to_end_against_loopback_ws_server() {
         ))
         .unwrap();
     let snap = next_item(&mut book_stream).await;
+    assert_eq!(snap.listing, spot_listing("BTC/USDT"));
     assert!(snap.is_snapshot);
     assert_eq!(snap.last_sequence, 100);
 
@@ -2561,12 +2693,12 @@ async fn ws_end_to_end_against_loopback_ws_server() {
     );
     assert!(
         bad_adapter
-            .subscribe_trades(&ctx, spot_listing("BTC-USDT"))
+            .subscribe_trades(&ctx, spot_listing("BTC/USDT"))
             .await
             .is_err()
     );
     let mut trade_stream = adapter
-        .subscribe_trades(&ctx, spot_listing("BTC-USDT"))
+        .subscribe_trades(&ctx, spot_listing("BTC/USDT"))
         .await
         .unwrap();
     wait_for_frame(&frames, "/ws/v5/public", r#""channel":"trades""#).await;
@@ -2597,12 +2729,12 @@ async fn ws_end_to_end_against_loopback_ws_server() {
     );
     assert!(
         bad_adapter
-            .subscribe_ticker(&ctx, swap_listing("BTC-USDT-SWAP"))
+            .subscribe_ticker(&ctx, swap_listing("BTC/USDT:USDT"))
             .await
             .is_err()
     );
     let mut ticker_stream = adapter
-        .subscribe_ticker(&ctx, swap_listing("BTC-USDT-SWAP"))
+        .subscribe_ticker(&ctx, swap_listing("BTC/USDT:USDT"))
         .await
         .unwrap();
     wait_for_frame(&frames, "/ws/v5/public", r#""channel":"tickers""#).await;
@@ -2616,11 +2748,12 @@ async fn ws_end_to_end_against_loopback_ws_server() {
         .send((
             "/ws/v5/public".to_owned(),
             Frame::text(
-                r#"{"arg":{"channel":"tickers","instId":"BTC-USDT-SWAP"},"data":[{"instId":"BTC-USDT-SWAP","ts":"1700000000000","open24h":"100","high24h":"110","low24h":"95","last":"102","vol24h":"500","volCcy24h":"5"}]}"#,
+                r#"{"arg":{"channel":"tickers","instId":"BTC-USDT-SWAP"},"data":[{"instId":"OTHER-USDT-SWAP","ts":"1700000000000","open24h":"100","last":"102","vol24h":"500","volCcy24h":"5"},{"instId":"BTC-USDT-SWAP","ts":"1700000000000","open24h":"100","high24h":"110","low24h":"95","last":"102","vol24h":"500","volCcy24h":"5"}]}"#,
             ),
         ))
         .unwrap();
     let ticker = next_item(&mut ticker_stream).await;
+    assert_eq!(ticker.listing, swap_listing("BTC/USDT:USDT"));
     assert_eq!(ticker.quote_volume, Some(d("510")));
     drop(ticker_stream);
 
@@ -2663,11 +2796,12 @@ async fn ws_end_to_end_against_loopback_ws_server() {
         .send((
             "/ws/v5/public".to_owned(),
             Frame::text(
-                r#"{"arg":{"channel":"liquidation-orders","instType":"SWAP"},"data":[{"instId":"BTC-USDT-SWAP","details":[{"posSide":"short","bkPx":"65000","sz":"4","ts":"1700000000000"}]}]}"#,
+                r#"{"arg":{"channel":"liquidation-orders","instType":"SWAP"},"data":[{"instId":"UNINDEXED-USDT-SWAP","details":[{"posSide":"long","bkPx":"10","sz":"1","ts":"1700000000000"}]},{"instId":"BTC-USDT-SWAP","details":[{"posSide":"short","bkPx":"65000","sz":"4","ts":"1700000000000"}]}]}"#,
             ),
         ))
         .unwrap();
     let liq = next_item(&mut liq_stream).await;
+    assert_eq!(liq.listing, swap_listing("BTC/USDT:USDT"));
     assert_eq!(liq.position_side, PositionSide::Short);
     assert_eq!(liq.price, d("65000"));
     drop(liq_stream);

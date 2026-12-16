@@ -4,8 +4,7 @@ use ahash::{AHashMap, AHashSet};
 use data_core::{Decimal, StreamState};
 use i18n::t;
 use market_model::{
-    CapabilityId, CatalogSnapshot, InstrumentKind, InstrumentSelection, ListingKey, MarketError,
-    Ticker,
+    CapabilityId, CatalogSnapshot, InstrumentKind, ListingKey, MarketError, Ticker,
 };
 use smol_str::{SmolStr, format_smolstr};
 use thiserror::Error;
@@ -264,7 +263,7 @@ impl UniverseEntry {
         let last_monotonic_id = warm_ticker.as_ref().and_then(|t| t.monotonic_id);
         let route_label = route_display_label(&key.route, &host.language);
         let unloaded_notice = unloaded_route_notice(&key.route, &host.language);
-        let instrument_label = host.format_instrument(&InstrumentSelection::new(key.clone()));
+        let instrument_label = key.symbol.clone();
         let table_kind = market_table_kind(&key.route);
         let venue_icon = venue_brand_icon(key.route.venue);
         let mut sparkline = warm_sparkline.unwrap_or_default();
@@ -322,16 +321,13 @@ impl UniverseEntry {
                 StreamHealth::Loading
             };
         }
+        self.instrument_label = self.key.symbol.clone();
         if let Some(info) = snapshot.get(&self.key) {
-            self.kind = Some(info.kind);
-            self.instrument_label = info.unified_symbol();
+            self.kind = Some(info.kind());
             self.price_tick = (info.price_tick > Decimal::ZERO).then_some(info.price_tick);
             self.tick_decimals = tick_decimals_from_opt(self.price_tick);
-            self.quote_code = info.quote.clone();
+            self.quote_code = SmolStr::new(info.quote());
             self.quantity_unit_label = format_quantity_unit(info, &host.language);
-        } else {
-            self.instrument_label =
-                host.format_instrument(&InstrumentSelection::new(self.key.clone()));
         }
         self.recompute_metrics();
     }

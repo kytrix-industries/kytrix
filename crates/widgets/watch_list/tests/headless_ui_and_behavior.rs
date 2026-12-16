@@ -14,7 +14,7 @@ use data_core::{
 use i18n::Locale;
 use market_model::{
     Adjustment, BINANCE_SPOT, BINANCE_USD_M_PERP, Candle, CandleQuery, CapabilityId, CapabilitySet,
-    CatalogReader, CatalogSnapshot, ForceOrder, HYPERLIQUID_CORE_PERP, InstrumentKind,
+    CatalogReader, CatalogSnapshot, ForceOrder, HYPERLIQUID_CORE_PERP, Instrument,
     InstrumentSelection, LONGBRIDGE_US, ListingInfo, ListingKey, ListingStatus,
     LongShortRatioPoint, MarketDataSource, MarketError, MarketTrade, OpenInterestPoint,
     OrderBookSnapshot, OrderBookUpdate, PredictionEventDetail, PredictionEventRef,
@@ -414,14 +414,16 @@ fn dec(s: &str) -> Decimal {
 }
 
 fn spot_entry(route: &VenueRoute, base: &str, quote: &str, symbol: &str) -> ListingInfo {
-    ListingInfo {
-        key: ListingKey::new(route.clone(), symbol),
-        kind: InstrumentKind::Spot,
-        status: ListingStatus::Trading,
+    let instrument = Instrument::Spot {
         base: SmolStr::new(base),
         quote: SmolStr::new(quote),
-        settle: None,
-        display_name: format_smolstr!("{base}/{quote}"),
+        disambiguator: None,
+    };
+    ListingInfo {
+        key: instrument.listing_key(route.clone()),
+        instrument,
+        status: ListingStatus::Trading,
+        description: None,
         native_symbol: SmolStr::new(symbol),
         price_tick: dec("0.01"),
         qty_step: dec("0.001"),
@@ -438,14 +440,16 @@ fn perp_entry(
     settle: &str,
     symbol: &str,
 ) -> ListingInfo {
-    ListingInfo {
-        key: ListingKey::new(route.clone(), symbol),
-        kind: InstrumentKind::Perpetual,
-        status: ListingStatus::Trading,
+    let instrument = Instrument::Perpetual {
         base: SmolStr::new(base),
         quote: SmolStr::new(quote),
-        settle: Some(SmolStr::new(settle)),
-        display_name: format_smolstr!("{base}/{quote}:{settle}"),
+        settle: SmolStr::new(settle),
+    };
+    ListingInfo {
+        key: instrument.listing_key(route.clone()),
+        instrument,
+        status: ListingStatus::Trading,
+        description: None,
         native_symbol: SmolStr::new(symbol),
         price_tick: dec("0.01"),
         qty_step: dec("0.001"),
@@ -456,14 +460,17 @@ fn perp_entry(
 }
 
 fn us_entry(route: &VenueRoute, symbol: &str, name: &str) -> ListingInfo {
-    ListingInfo {
-        key: ListingKey::new(route.clone(), symbol),
-        kind: InstrumentKind::Spot,
-        status: ListingStatus::Trading,
-        base: SmolStr::new(symbol),
+    let code = symbol.strip_suffix(".US").unwrap_or(symbol);
+    let instrument = Instrument::Spot {
+        base: SmolStr::new(code),
         quote: SmolStr::new_static("USD"),
-        settle: None,
-        display_name: SmolStr::new(name),
+        disambiguator: None,
+    };
+    ListingInfo {
+        key: instrument.listing_key(route.clone()),
+        instrument,
+        status: ListingStatus::Trading,
+        description: Some(SmolStr::new(name)),
         native_symbol: SmolStr::new(symbol),
         price_tick: dec("0.01"),
         qty_step: Decimal::ONE,
@@ -822,8 +829,8 @@ fn config_validation_multi_list_global_100_cap_and_dedupe() {
     assert!(empty.lists[0].entries.is_empty());
 
     let route = VenueRoute::new_static(VenueId::Binance, BINANCE_SPOT);
-    let k1 = ListingKey::new(route.clone(), "BTCUSDT");
-    let k2 = ListingKey::new(route.clone(), "ETHUSDT");
+    let k1 = ListingKey::new(route.clone(), "BTC/USDT");
+    let k2 = ListingKey::new(route.clone(), "ETH/USDT");
 
     let valid = WatchListConfig {
         lists: vec![
@@ -881,7 +888,7 @@ fn config_validation_multi_list_global_100_cap_and_dedupe() {
     assert!(serde_json::from_str::<WatchListConfig>(&over_lists_json).is_err());
 
     let exact_100: Vec<ListingKey> = (0..MAX_WATCH_LIST_ENTRIES)
-        .map(|i| ListingKey::new(route.clone(), format!("SYM{i}USDT")))
+        .map(|i| ListingKey::new(route.clone(), format!("SYM{i}/USDT")))
         .collect();
     let shared_lists = serde_json::json!({
         "lists": [
@@ -893,7 +900,7 @@ fn config_validation_multi_list_global_100_cap_and_dedupe() {
     .to_string();
     assert!(serde_json::from_str::<WatchListConfig>(&shared_lists).is_ok());
 
-    let extra = ListingKey::new(route, "OVER101USDT");
+    let extra = ListingKey::new(route, "OVER101/USDT");
     let over_100_across_lists = serde_json::json!({
         "lists": [
             { "id": "a", "entries": exact_100 },
@@ -974,6 +981,8 @@ fn waiting_state_catalog_load_and_terminal_pruning_across_all_tabs() {
         let t = h.visible_texts();
         t.iter().any(|s| s.contains("65,000")) && t.iter().any(|s| s.contains("3,200"))
     });
+    assert_contains_text(harness.window(), "BTC/USDT");
+    assert_not_contains_text(harness.window(), "BTCUSDT");
 
     let mut delisted_eth = eth;
     delisted_eth.status = ListingStatus::Expired;
@@ -1259,6 +1268,8 @@ fn cross_market_smart_headers_and_unloaded_route_handling() {
         ActiveMarketWindow::Mixed
     );
     assert_contains_text(harness.window(), "Longbridge is not loaded");
+    assert_contains_text(harness.window(), "AAPL/USD");
+    assert_not_contains_text(harness.window(), "AAPL.US");
     assert_not_contains_text(harness.window(), "24h Chg");
     assert_contains_text(harness.window(), "Chg%");
 
@@ -1269,6 +1280,8 @@ fn cross_market_smart_headers_and_unloaded_route_handling() {
         h.visible_texts().iter().any(|s| s.contains("185.50"))
     });
     assert_not_contains_text(harness.window(), "Longbridge is not loaded");
+    assert_contains_text(harness.window(), "AAPL/USD");
+    assert_not_contains_text(harness.window(), "AAPL.US");
 
     let tab_us = harness
         .manager
@@ -1516,6 +1529,8 @@ fn hover_and_high_freq_ticks_never_block_click_publish_follow() {
         let t = h.visible_texts();
         t.iter().any(|s| s.contains("65,000")) && t.iter().any(|s| s.contains("3,200"))
     });
+    assert_contains_text(harness.window(), "BTC/USDT");
+    assert_not_contains_text(harness.window(), "BTCUSDT");
     harness.pump_until_idle(60);
 
     let rig = rig_slot.lock().clone().expect("rig");
@@ -5238,7 +5253,7 @@ fn row_click_publishes_follow_without_selection_state_or_redraw() {
     let rig = Arc::new(FakeMarketRig::new());
     let btc = spot_entry(&rig.binance_spot, "BTC", "USDT", "BTCUSDT");
     let eth = spot_entry(&rig.binance_spot, "ETH", "USDT", "ETHUSDT");
-    let unloaded = ListingKey::new(rig.longbridge_us.clone(), "AAPL.US");
+    let unloaded = ListingKey::new(rig.longbridge_us.clone(), "AAPL/USD");
     let btc_key = btc.key.clone();
     let eth_key = eth.key.clone();
     rig.load_binance(vec![btc, eth]);
@@ -6365,5 +6380,134 @@ fn no_custom_keyboard_shortcuts_anywhere_in_watch_list() {
             .active_popup_root()
             .is_none(),
         "UI framework popup Escape dismissal must remain functional"
+    );
+}
+
+#[test]
+fn normalized_symbol_preload_postload_sort_hover_and_copy_consistency() {
+    let rig = Arc::new(FakeMarketRig::new());
+    let btc_perp = perp_entry(&rig.binance_perp, "BTC", "USDT", "USDT", "BTCUSDT");
+    let aapl = us_entry(&rig.longbridge_us, "AAPL.US", "Apple Inc.");
+    let btc_key = btc_perp.key.clone();
+    let aapl_key = aapl.key.clone();
+
+    rig.set_fetch_ok(
+        btc_key.clone(),
+        make_ticker(
+            btc_key.clone(),
+            Some(1),
+            "60000",
+            "62000",
+            "1000",
+            Some("62000000"),
+        ),
+    );
+    rig.set_fetch_ok(
+        aapl_key.clone(),
+        make_ticker(
+            aapl_key.clone(),
+            Some(1),
+            "180",
+            "186",
+            "500",
+            Some("93000"),
+        ),
+    );
+
+    rig.load_binance(vec![btc_perp]);
+    let cfg = WatchListConfig::from_entries(vec![btc_key.clone(), aapl_key.clone()]);
+    let rig_setup = Arc::clone(&rig);
+    let mut harness =
+        WidgetTestHarness::for_widget::<WatchListWidget>(cfg, move |_, services, _| {
+            register_rig(services, &rig_setup);
+        });
+    harness.headless.resize_window(
+        harness.win,
+        LogicalSize::new(px(960.0), px(520.0)),
+        ScaleFactor::ONE,
+    );
+    harness.pump_until(Duration::from_secs(3), |h| {
+        h.visible_texts().iter().any(|t| t.contains("62,000"))
+    });
+
+    assert_contains_text(harness.window(), "BTC/USDT:USDT");
+    assert_contains_text(harness.window(), "AAPL/USD");
+    assert_not_contains_text(harness.window(), "BTCUSDT");
+    assert_not_contains_text(harness.window(), "AAPL.US");
+
+    rig.load_longbridge(vec![aapl]);
+    harness.bump_catalog();
+    harness.pump_until(Duration::from_secs(3), |h| {
+        let t = h.visible_texts();
+        t.iter().any(|s| s.contains("62,000")) && t.iter().any(|s| s.contains("186"))
+    });
+    harness.pump_until_idle(40);
+
+    assert_contains_text(harness.window(), "BTC/USDT:USDT");
+    assert_contains_text(harness.window(), "AAPL/USD");
+    assert_not_contains_text(harness.window(), "BTCUSDT");
+    assert_not_contains_text(harness.window(), "AAPL.US");
+
+    let sym_hdr = harness
+        .manager
+        .stage()
+        .pane_widget_ref::<WatchListWidget>(&harness.primary_pane)
+        .expect("wl")
+        .header_col_node(WatchColumn::Instrument);
+    harness.click_node(sym_hdr);
+    harness.pump_frames(2, 16.6);
+    {
+        let wl = harness
+            .manager
+            .stage()
+            .pane_widget_ref::<WatchListWidget>(&harness.primary_pane)
+            .expect("wl");
+        assert_eq!(wl.projected_keys(), vec![aapl_key.clone(), btc_key.clone()]);
+    }
+    harness.click_node(sym_hdr);
+    harness.pump_frames(2, 16.6);
+    {
+        let wl = harness
+            .manager
+            .stage()
+            .pane_widget_ref::<WatchListWidget>(&harness.primary_pane)
+            .expect("wl");
+        assert_eq!(wl.projected_keys(), vec![btc_key.clone(), aapl_key.clone()]);
+    }
+
+    let row0_rect = {
+        let wl = harness
+            .manager
+            .stage()
+            .pane_widget_ref::<WatchListWidget>(&harness.primary_pane)
+            .expect("wl");
+        harness.rect_of(wl.row_node(0).expect("row 0"))
+    };
+    harness.hover(
+        row0_rect.origin.x.value() + 120.0,
+        row0_rect.origin.y.value() + row0_rect.size.height.value() * 0.5,
+    );
+    harness.pump_frames(3, 16.6);
+    assert!(
+        harness
+            .manager
+            .stage()
+            .pane_widget_ref::<WatchListWidget>(&harness.primary_pane)
+            .expect("wl")
+            .hover_card_visible()
+    );
+    assert_contains_text(harness.window(), "BTC/USDT:USDT");
+    assert_not_contains_text(harness.window(), "BTCUSDT");
+
+    right_click(
+        &mut harness,
+        row0_rect.origin.x.value() + 80.0,
+        row0_rect.origin.y.value() + row0_rect.size.height.value() * 0.5,
+    );
+    harness.click_a11y(accesskit::Role::MenuItem, "Copy symbol");
+    harness.pump_frames(2, 16.6);
+    assert_eq!(
+        harness.spy.clipboard().last().map(|s| s.as_str()),
+        Some("BTC/USDT:USDT")
     );
 }

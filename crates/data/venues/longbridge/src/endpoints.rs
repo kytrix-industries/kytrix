@@ -88,17 +88,14 @@ pub(crate) fn validate_us_route(
     }
 }
 
-pub(crate) fn normalize_us_symbol(raw: &str) -> Result<SmolStr, MarketError> {
-    let trimmed = raw.trim();
-    if trimmed.is_empty() {
+pub(crate) fn normalize_us_listing_symbol(raw: &str) -> Result<SmolStr, MarketError> {
+    let Some((base, "USD")) = raw.trim().split_once('/') else {
         return Err(MarketError::InvalidRequest {
-            reason: SmolStr::new_static("empty symbol"),
+            reason: SmolStr::new_static("invalid US equity listing symbol"),
         });
-    }
-    let upper = trimmed.to_ascii_uppercase();
-    let base = upper.strip_suffix(".US").unwrap_or(upper.as_str());
+    };
     let normalized = normalize_ticker_code(base).ok_or(MarketError::InvalidRequest {
-        reason: SmolStr::new_static("invalid US equity symbol"),
+        reason: SmolStr::new_static("invalid US equity listing symbol"),
     })?;
     Ok(format_smolstr!("{normalized}.US"))
 }

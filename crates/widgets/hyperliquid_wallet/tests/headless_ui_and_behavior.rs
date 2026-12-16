@@ -18,8 +18,8 @@ use hyperliquid_wallet::{
 use i18n::Locale;
 use market_model::{
     CatalogReader, HYPERLIQUID_CORE_PERP, HYPERLIQUID_CORE_SPOT, HyperliquidWalletSource,
-    InstrumentKind, ListingInfo, ListingKey, ListingStatus, MarketError, PositionSide,
-    QuantityKind, ScopeDescriptor, TradeSide, VenueId, VenueRoute,
+    Instrument, ListingInfo, ListingKey, ListingStatus, MarketError, PositionSide, QuantityKind,
+    ScopeDescriptor, TradeSide, VenueId, VenueRoute,
     hyperliquid::{
         HyperliquidAssetContext, HyperliquidFillDirection, HyperliquidHistoricalOrder,
         HyperliquidLedgerEvent, HyperliquidOpenOrder, HyperliquidOrderKind,
@@ -94,9 +94,24 @@ impl FakeHyperliquidRig {
     fn new() -> Self {
         let spot_route = VenueRoute::new_static(VenueId::Hyperliquid, HYPERLIQUID_CORE_SPOT);
         let perp_route = VenueRoute::new_static(VenueId::Hyperliquid, HYPERLIQUID_CORE_PERP);
-        let hype_spot_key = ListingKey::new(spot_route.clone(), SmolStr::new_static("HYPE/USDC"));
-        let eth_perp_key = ListingKey::new(perp_route.clone(), SmolStr::new_static("ETH"));
-        let btc_perp_key = ListingKey::new(perp_route.clone(), SmolStr::new_static("BTC"));
+        let hype_spot = Instrument::Spot {
+            base: SmolStr::new_static("HYPE"),
+            quote: SmolStr::new_static("USDC"),
+            disambiguator: None,
+        };
+        let eth_perp = Instrument::Perpetual {
+            base: SmolStr::new_static("ETH"),
+            quote: SmolStr::new_static("USDC"),
+            settle: SmolStr::new_static("USDC"),
+        };
+        let btc_perp = Instrument::Perpetual {
+            base: SmolStr::new_static("BTC"),
+            quote: SmolStr::new_static("USDC"),
+            settle: SmolStr::new_static("USDC"),
+        };
+        let hype_spot_key = hype_spot.listing_key(spot_route.clone());
+        let eth_perp_key = eth_perp.listing_key(perp_route.clone());
+        let btc_perp_key = btc_perp.listing_key(perp_route.clone());
 
         Self {
             hub: Arc::new(FakeMarketHub::new()),
@@ -147,12 +162,13 @@ impl FakeHyperliquidRig {
         let listings = vec![
             ListingInfo {
                 key: self.hype_spot_key.clone(),
-                kind: InstrumentKind::Spot,
+                instrument: Instrument::Spot {
+                    base: SmolStr::new_static("HYPE"),
+                    quote: SmolStr::new_static("USDC"),
+                    disambiguator: None,
+                },
                 status: ListingStatus::Trading,
-                base: SmolStr::new_static("HYPE"),
-                quote: SmolStr::new_static("USDC"),
-                settle: None,
-                display_name: SmolStr::new_static("HYPE/USDC"),
+                description: None,
                 native_symbol: SmolStr::new_static("HYPE/USDC"),
                 price_tick: dec("0.01"),
                 qty_step: dec("0.01"),
@@ -162,12 +178,13 @@ impl FakeHyperliquidRig {
             },
             ListingInfo {
                 key: self.eth_perp_key.clone(),
-                kind: InstrumentKind::Perpetual,
+                instrument: Instrument::Perpetual {
+                    base: SmolStr::new_static("ETH"),
+                    quote: SmolStr::new_static("USDC"),
+                    settle: SmolStr::new_static("USDC"),
+                },
                 status: ListingStatus::Trading,
-                base: SmolStr::new_static("ETH"),
-                quote: SmolStr::new_static("USDC"),
-                settle: Some(SmolStr::new_static("USDC")),
-                display_name: SmolStr::new_static("ETH"),
+                description: None,
                 native_symbol: SmolStr::new_static("ETH"),
                 price_tick: dec("0.1"),
                 qty_step: dec("0.001"),
@@ -177,12 +194,13 @@ impl FakeHyperliquidRig {
             },
             ListingInfo {
                 key: self.btc_perp_key.clone(),
-                kind: InstrumentKind::Perpetual,
+                instrument: Instrument::Perpetual {
+                    base: SmolStr::new_static("BTC"),
+                    quote: SmolStr::new_static("USDC"),
+                    settle: SmolStr::new_static("USDC"),
+                },
                 status: ListingStatus::Trading,
-                base: SmolStr::new_static("BTC"),
-                quote: SmolStr::new_static("USDC"),
-                settle: Some(SmolStr::new_static("USDC")),
-                display_name: SmolStr::new_static("BTC"),
+                description: None,
                 native_symbol: SmolStr::new_static("BTC"),
                 price_tick: dec("0.1"),
                 qty_step: dec("0.001"),
@@ -881,12 +899,12 @@ fn live_fill_and_ledger_updates_timeline_hover_and_copy_without_navigation() {
     harness.hover(hover_x, hover_y);
     harness.pump_frames(3, 16.6);
     assert_has_a11y_role(harness.window(), accesskit::Role::Tooltip, "Sell marker");
-    assert_contains_text(harness.window(), "ETH Close Long");
+    assert_contains_text(harness.window(), "ETH/USDC:USDC Close Long");
     assert_no_visible_text_overlap(harness.window());
 
     harness.hover(4.0, 4.0);
     harness.pump_frames(2, 16.6);
-    assert_not_contains_text(harness.window(), "ETH Close Long");
+    assert_not_contains_text(harness.window(), "ETH/USDC:USDC Close Long");
 
     harness.spy.clear_clipboard();
     harness.click_a11y(accesskit::Role::Button, "Copy wallet address");
@@ -950,6 +968,7 @@ fn detail_page_all_six_tabs_refresh_timezone_and_back_to_overview() {
         let texts = h.visible_texts();
         texts.iter().any(|t| t.contains("Long")) && texts.iter().any(|t| t.contains("2,800"))
     });
+    assert_contains_text(harness.window(), "ETH/USDC:USDC");
     assert_contains_text(harness.window(), "+400.00");
     assert_contains_text(harness.window(), "-12.50");
     assert_no_visible_text_overlap(harness.window());
@@ -961,6 +980,7 @@ fn detail_page_all_six_tabs_refresh_timezone_and_back_to_overview() {
             && texts.iter().any(|t| t.contains("91,500"))
             && texts.iter().any(|t| t.contains("2025-01-01 00:00:00"))
     });
+    assert_contains_text(harness.window(), "BTC/USDC:USDC");
     assert_contains_text(harness.window(), "Yes");
     assert_no_visible_text_overlap(harness.window());
 
@@ -974,6 +994,7 @@ fn detail_page_all_six_tabs_refresh_timezone_and_back_to_overview() {
         let texts = h.visible_texts();
         texts.iter().any(|t| t.contains("+125.50")) && texts.iter().any(|t| t.contains("-2.10"))
     });
+    assert_contains_text(harness.window(), "ETH/USDC:USDC");
     assert_no_visible_text_overlap(harness.window());
 
     harness.click_a11y(accesskit::Role::Tab, "Historical Orders");
@@ -981,6 +1002,7 @@ fn detail_page_all_six_tabs_refresh_timezone_and_back_to_overview() {
         let texts = h.visible_texts();
         texts.iter().any(|t| t.contains("filled")) && texts.iter().any(|t| t.contains("3,100"))
     });
+    assert_contains_text(harness.window(), "ETH/USDC:USDC");
     assert_no_visible_text_overlap(harness.window());
 
     harness.click_a11y(accesskit::Role::Tab, "Deposits, Withdrawals & Transfers");
@@ -988,6 +1010,7 @@ fn detail_page_all_six_tabs_refresh_timezone_and_back_to_overview() {
         let texts = h.visible_texts();
         texts.iter().any(|t| t.contains("deposit")) && texts.iter().any(|t| t.contains("1,000.00"))
     });
+    assert_contains_text(harness.window(), "USDC");
     assert_no_visible_text_overlap(harness.window());
 
     let rig = rig_slot.lock().clone().expect("rig");

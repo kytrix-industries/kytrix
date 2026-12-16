@@ -46,7 +46,7 @@ use widget::{
 use crate::{
     app::{
         ai_runtime::AiModelRuntimeState,
-        services::{ShellServices, format_instrument_label, theme_config_from_app_config},
+        services::{ShellServices, theme_config_from_app_config},
     },
     chrome::{
         CircadianBackdropController, STATUSBAR_HEIGHT, StatusBar, StatusBarSources,
@@ -173,11 +173,6 @@ impl ShellApp {
             cmd_clip
                 .lock()
                 .push(ShellHostCommand::CopyClipboard(SmolStr::new(text)));
-        });
-        let cat_fmt = Arc::clone(&services.catalog);
-        host.set_instrument_formatter(move |sel| {
-            let snap = cat_fmt.snapshot();
-            format_instrument_label(&snap, sel)
         });
 
         let pending_pickers: PendingPickerQueue = Rc::new(RefCell::new(Vec::new()));

@@ -21,13 +21,13 @@ use force_order::{
 use i18n::Locale;
 use market_model::{
     Adjustment, BINANCE_SPOT, BINANCE_USD_M_PERP, Candle, CandleQuery, CapabilityId, CapabilitySet,
-    CatalogReader, CatalogSnapshot, ForceOrder, InstrumentKind, ListingInfo, ListingKey,
-    ListingStatus, LongShortRatioPoint, MarketDataSource, MarketError, MarketTrade, OKX_SWAP,
-    OpenInterestPoint, OrderBookSnapshot, OrderBookUpdate, PositionSide, PredictionEventDetail,
-    PredictionEventRef, PredictionEventsPage, PredictionEventsQuery, PredictionLegRef,
-    PredictionOrderBook, PredictionOrderBookUpdate, PredictionRange, PredictionSeries,
-    QuantityKind, ScopeDescriptor, StatsQuery, TakerVolumePoint, Ticker, TimeFrame, VenueId,
-    VenueRoute, test_support::FakeMarketHub,
+    CatalogReader, CatalogSnapshot, ForceOrder, Instrument, ListingInfo, ListingKey, ListingStatus,
+    LongShortRatioPoint, MarketDataSource, MarketError, MarketTrade, OKX_SWAP, OpenInterestPoint,
+    OrderBookSnapshot, OrderBookUpdate, PositionSide, PredictionEventDetail, PredictionEventRef,
+    PredictionEventsPage, PredictionEventsQuery, PredictionLegRef, PredictionOrderBook,
+    PredictionOrderBookUpdate, PredictionRange, PredictionSeries, QuantityKind, ScopeDescriptor,
+    StatsQuery, TakerVolumePoint, Ticker, TimeFrame, VenueId, VenueRoute,
+    test_support::FakeMarketHub,
 };
 use parking_lot::Mutex;
 use smol_str::SmolStr;
@@ -404,14 +404,16 @@ fn binance_perp_listing(
     qty_step: &str,
 ) -> ListingInfo {
     let route = VenueRoute::new_static(VenueId::Binance, BINANCE_USD_M_PERP);
-    ListingInfo {
-        key: ListingKey::new(route, symbol),
-        kind: InstrumentKind::Perpetual,
-        status: ListingStatus::Trading,
+    let instrument = Instrument::Perpetual {
         base: SmolStr::new(base),
         quote: SmolStr::new(quote),
-        settle: Some(SmolStr::new(quote)),
-        display_name: SmolStr::new(format!("{base}/{quote}")),
+        settle: SmolStr::new(quote),
+    };
+    ListingInfo {
+        key: instrument.listing_key(route),
+        instrument,
+        status: ListingStatus::Trading,
+        description: None,
         native_symbol: SmolStr::new(symbol),
         price_tick: dec(price_tick),
         qty_step: dec(qty_step),
@@ -430,14 +432,16 @@ fn okx_linear_swap_listing(
     ct_val: &str,
 ) -> ListingInfo {
     let route = VenueRoute::new_static(VenueId::Okx, OKX_SWAP);
-    ListingInfo {
-        key: ListingKey::new(route, inst_id),
-        kind: InstrumentKind::Perpetual,
-        status: ListingStatus::Trading,
+    let instrument = Instrument::Perpetual {
         base: SmolStr::new(base),
         quote: SmolStr::new(quote),
-        settle: Some(SmolStr::new(quote)),
-        display_name: SmolStr::new(format!("{base}/{quote} PERP")),
+        settle: SmolStr::new(quote),
+    };
+    ListingInfo {
+        key: instrument.listing_key(route),
+        instrument,
+        status: ListingStatus::Trading,
+        description: None,
         native_symbol: SmolStr::new(inst_id),
         price_tick: dec(price_tick),
         qty_step: dec(qty_step),
@@ -456,14 +460,16 @@ fn okx_inverse_swap_listing(
     ct_val: &str,
 ) -> ListingInfo {
     let route = VenueRoute::new_static(VenueId::Okx, OKX_SWAP);
-    ListingInfo {
-        key: ListingKey::new(route, inst_id),
-        kind: InstrumentKind::Perpetual,
-        status: ListingStatus::Trading,
+    let instrument = Instrument::Perpetual {
         base: SmolStr::new(base),
         quote: SmolStr::new(quote),
-        settle: Some(SmolStr::new(base)),
-        display_name: SmolStr::new(format!("{base}/{quote} PERP")),
+        settle: SmolStr::new(base),
+    };
+    ListingInfo {
+        key: instrument.listing_key(route),
+        instrument,
+        status: ListingStatus::Trading,
+        description: None,
         native_symbol: SmolStr::new(inst_id),
         price_tick: dec(price_tick),
         qty_step: dec(qty_step),
@@ -475,14 +481,16 @@ fn okx_inverse_swap_listing(
 
 fn binance_spot_listing(symbol: &str, base: &str, quote: &str) -> ListingInfo {
     let route = VenueRoute::new_static(VenueId::Binance, BINANCE_SPOT);
-    ListingInfo {
-        key: ListingKey::new(route, symbol),
-        kind: InstrumentKind::Spot,
-        status: ListingStatus::Trading,
+    let instrument = Instrument::Spot {
         base: SmolStr::new(base),
         quote: SmolStr::new(quote),
-        settle: None,
-        display_name: SmolStr::new(format!("{base}/{quote}")),
+        disambiguator: None,
+    };
+    ListingInfo {
+        key: instrument.listing_key(route),
+        instrument,
+        status: ListingStatus::Trading,
+        description: None,
         native_symbol: SmolStr::new(symbol),
         price_tick: dec("0.01"),
         qty_step: dec("0.001"),
@@ -996,8 +1004,14 @@ fn display_modes_split_lanes_and_responsive_collapse() {
     let (l_sym, _, _, _, _) = widget_ref(&h)
         .lane_row_cells(StreamLane::SplitLong, 0)
         .unwrap();
-    assert!(h.window().text_content(s_sym).unwrap().text.contains("BTC"));
-    assert!(h.window().text_content(l_sym).unwrap().text.contains("ETH"));
+    assert_eq!(
+        h.window().text_content(s_sym).unwrap().text.as_str(),
+        "BTC/USDT:USDT"
+    );
+    assert_eq!(
+        h.window().text_content(l_sym).unwrap().text.as_str(),
+        "ETH/USDT:USDT"
+    );
     assert_no_visible_text_overlap(h.window());
 
     h.resize(360.0, 480.0);
@@ -1008,14 +1022,21 @@ fn display_modes_split_lanes_and_responsive_collapse() {
     let shorts_btn = widget_ref(&h).mode_button_node(ForceOrderDisplayMode::ShortsOnly);
     h.click_node(shorts_btn);
     h.pump_until_idle(40);
-    assert_contains_text(h.window(), "BTC/USDT");
-    assert_not_contains_text(h.window(), "ETH/USDT");
+    assert_contains_text(h.window(), "BTC/USDT:USDT");
+    assert_not_contains_text(h.window(), "ETH/USDT:USDT");
 
     let longs_btn = widget_ref(&h).mode_button_node(ForceOrderDisplayMode::LongsOnly);
     h.click_node(longs_btn);
     h.pump_until_idle(40);
-    assert_contains_text(h.window(), "ETH/USDT");
-    assert_not_contains_text(h.window(), "BTC/USDT");
+    assert_contains_text(h.window(), "ETH/USDT:USDT");
+    assert_not_contains_text(h.window(), "BTC/USDT:USDT");
+
+    let all_btn = widget_ref(&h).mode_button_node(ForceOrderDisplayMode::Unified);
+    h.click_node(all_btn);
+    h.pump_until_idle(40);
+    assert_contains_text(h.window(), "BTC/USDT:USDT");
+    assert_contains_text(h.window(), "ETH/USDT:USDT");
+    assert_not_contains_text(h.window(), "BTCUSDT");
 }
 
 #[test]

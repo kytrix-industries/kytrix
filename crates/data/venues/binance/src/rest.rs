@@ -1,11 +1,12 @@
 use data_core::{Decimal, UnixMillis, parse_positive_decimal};
 use market_model::{
     Adjustment, BINANCE_SPOT, BINANCE_USD_M_PERP, Candle, CandleQuery, CapabilityId, CapabilitySet,
-    InstrumentKind, ListingInfo, ListingKey, ListingStatus, LongShortRatioPoint, MarketError,
+    Instrument, ListingInfo, ListingKey, ListingStatus, LongShortRatioPoint, MarketError,
     MarketTrade, OpenInterestPoint, OrderBookSnapshot, QuantityKind, ScopeDescriptor, StatsQuery,
     TakerVolumePoint, Ticker, TradeSide, VenueId, VenueRoute, venue_descriptor,
 };
 use market_runtime::{LoadedCatalog, VenueContext};
+use parking_lot::RwLock;
 use smol_str::{SmolStr, format_smolstr};
 use tokio_util::sync::CancellationToken;
 use url::Url;
@@ -16,7 +17,7 @@ use crate::{
         OneOrMany, OpenInterestDto, RatioDto, RestTickerDto, RestTradeDto, TakerVolumeDto,
     },
     endpoints::{
-        BinanceEndpoints, BinanceScope, binance_interval, depth_request_limit, normalize_symbol,
+        BinanceEndpoints, BinanceScope, CatalogIndex, binance_interval, depth_request_limit,
         resolve_http_origin, resolve_listing, url_with_path,
     },
     http::{
@@ -29,6 +30,7 @@ pub(crate) async fn load_catalog(
     endpoints: Option<&BinanceEndpoints>,
     ctx: &VenueContext,
     cancel: &CancellationToken,
+    catalog: &RwLock<CatalogIndex>,
 ) -> Result<LoadedCatalog, MarketError> {
     let spot_origin = resolve_http_origin(endpoints, ctx, BinanceScope::Spot);
     let perp_origin = resolve_http_origin(endpoints, ctx, BinanceScope::UsdMPerp);
@@ -54,18 +56,23 @@ pub(crate) async fn load_catalog(
     let perp_caps = scopes[1].capabilities;
 
     let mut listings = Vec::with_capacity(spot_info.symbols.len() + perp_info.symbols.len());
+    let mut index = CatalogIndex::default();
     append_exchange_listings(
         BinanceScope::Spot,
         spot_info.symbols,
         spot_caps,
         &mut listings,
+        &mut index,
     );
     append_exchange_listings(
         BinanceScope::UsdMPerp,
         perp_info.symbols,
         perp_caps,
         &mut listings,
+        &mut index,
     );
+
+    *catalog.write() = index;
 
     Ok(LoadedCatalog { scopes, listings })
 }
@@ -75,16 +82,11 @@ fn append_exchange_listings(
     symbols: Vec<ExchangeSymbolDto>,
     capabilities: CapabilitySet,
     out: &mut Vec<ListingInfo>,
+    index: &mut CatalogIndex,
 ) {
-    let (route, kind) = match scope {
-        BinanceScope::Spot => (
-            VenueRoute::new_static(VenueId::Binance, BINANCE_SPOT),
-            InstrumentKind::Spot,
-        ),
-        BinanceScope::UsdMPerp => (
-            VenueRoute::new_static(VenueId::Binance, BINANCE_USD_M_PERP),
-            InstrumentKind::Perpetual,
-        ),
+    let route = match scope {
+        BinanceScope::Spot => VenueRoute::new_static(VenueId::Binance, BINANCE_SPOT),
+        BinanceScope::UsdMPerp => VenueRoute::new_static(VenueId::Binance, BINANCE_USD_M_PERP),
     };
 
     for sym in symbols {
@@ -102,23 +104,31 @@ fn append_exchange_listings(
         let Some((price_tick, qty_step)) = extract_tick_and_step(&sym.filters) else {
             continue;
         };
-        let display_name = format_smolstr!("{}/{}", sym.base_asset, sym.quote_asset);
-        let settle = match scope {
-            BinanceScope::Spot => None,
-            BinanceScope::UsdMPerp => Some(
-                sym.margin_asset
+        let instrument = match scope {
+            BinanceScope::Spot => Instrument::Spot {
+                base: sym.base_asset,
+                quote: sym.quote_asset,
+                disambiguator: None,
+            },
+            BinanceScope::UsdMPerp => {
+                let settle = sym
+                    .margin_asset
                     .filter(|s| !s.is_empty())
-                    .unwrap_or_else(|| sym.quote_asset.clone()),
-            ),
+                    .unwrap_or_else(|| sym.quote_asset.clone());
+                Instrument::Perpetual {
+                    base: sym.base_asset,
+                    quote: sym.quote_asset,
+                    settle,
+                }
+            }
         };
+        let key = instrument.listing_key(route.clone());
+        index.insert(key.clone(), sym.symbol.as_str());
         out.push(ListingInfo {
-            key: ListingKey::new(route.clone(), sym.symbol.clone()),
-            kind,
+            key,
+            instrument,
             status: map_listing_status(sym.status.as_str()),
-            base: sym.base_asset,
-            quote: sym.quote_asset,
-            settle,
-            display_name,
+            description: None,
             native_symbol: sym.symbol,
             price_tick,
             qty_step,
@@ -181,8 +191,9 @@ pub(crate) async fn fetch_candles(
     endpoints: Option<&BinanceEndpoints>,
     ctx: &VenueContext,
     query: CandleQuery,
+    catalog: &RwLock<CatalogIndex>,
 ) -> Result<Vec<Candle>, MarketError> {
-    let (scope, symbol) = resolve_listing(&query.listing)?;
+    let (scope, symbol) = resolve_listing(&query.listing, catalog)?;
     if query.adjustment != Adjustment::None {
         return Err(MarketError::InvalidRequest {
             reason: SmolStr::new_static("binance does not support price adjustments"),
@@ -238,8 +249,9 @@ pub(crate) async fn fetch_order_book(
     listing: ListingKey,
     depth: u16,
     cancel: &CancellationToken,
+    catalog: &RwLock<CatalogIndex>,
 ) -> Result<OrderBookSnapshot, MarketError> {
-    let (scope, symbol) = resolve_listing(&listing)?;
+    let (scope, symbol) = resolve_listing(&listing, catalog)?;
     let limit = depth_request_limit(scope, depth)?;
     let path = match scope {
         BinanceScope::Spot => "/api/v3/depth",
@@ -273,8 +285,9 @@ pub(crate) async fn fetch_trades(
     ctx: &VenueContext,
     listing: ListingKey,
     limit: usize,
+    catalog: &RwLock<CatalogIndex>,
 ) -> Result<Vec<MarketTrade>, MarketError> {
-    let (scope, symbol) = resolve_listing(&listing)?;
+    let (scope, symbol) = resolve_listing(&listing, catalog)?;
     if limit == 0 {
         return Ok(Vec::new());
     }
@@ -315,8 +328,9 @@ pub(crate) async fn fetch_ticker(
     endpoints: Option<&BinanceEndpoints>,
     ctx: &VenueContext,
     listing: ListingKey,
+    catalog: &RwLock<CatalogIndex>,
 ) -> Result<Ticker, MarketError> {
-    let (scope, symbol) = resolve_listing(&listing)?;
+    let (scope, symbol) = resolve_listing(&listing, catalog)?;
     let path = ticker_path(scope);
     let origin = resolve_http_origin(endpoints, ctx, scope);
     let mut url = url_with_path(origin.as_str(), path)?;
@@ -331,6 +345,7 @@ pub(crate) async fn fetch_all_tickers(
     endpoints: Option<&BinanceEndpoints>,
     ctx: &VenueContext,
     route: VenueRoute,
+    catalog: &RwLock<CatalogIndex>,
 ) -> Result<Vec<Ticker>, MarketError> {
     let scope = BinanceScope::from_route(&route)?;
     let path = ticker_path(scope);
@@ -339,9 +354,12 @@ pub(crate) async fn fetch_all_tickers(
 
     let cancel = ctx.transport.lifecycle().token();
     let dtos: Vec<RestTickerDto> = get_json(ctx, url, &cancel).await?;
+    let index = catalog.read();
     let mut tickers = Vec::with_capacity(dtos.len());
     for dto in dtos {
-        let listing = ListingKey::new(route.clone(), dto.symbol.clone());
+        let Some(listing) = index.resolve_native(&route, dto.symbol.as_str()) else {
+            continue;
+        };
         tickers.push(parse_ticker(listing, dto)?);
     }
     Ok(tickers)
@@ -382,9 +400,10 @@ fn build_stats_url(
     query: &StatsQuery,
     capability: CapabilityId,
     path: &'static str,
+    catalog: &RwLock<CatalogIndex>,
 ) -> Result<Option<Url>, MarketError> {
     BinanceScope::require_perp(&query.listing.route, capability)?;
-    let symbol = normalize_symbol(query.listing.symbol.as_str())?;
+    let (_, symbol) = resolve_listing(&query.listing, catalog)?;
     if query.limit == 0 {
         return Ok(None);
     }
@@ -402,6 +421,7 @@ pub(crate) async fn fetch_open_interest(
     endpoints: Option<&BinanceEndpoints>,
     ctx: &VenueContext,
     query: StatsQuery,
+    catalog: &RwLock<CatalogIndex>,
 ) -> Result<Vec<OpenInterestPoint>, MarketError> {
     let Some(url) = build_stats_url(
         endpoints,
@@ -409,6 +429,7 @@ pub(crate) async fn fetch_open_interest(
         &query,
         CapabilityId::OpenInterest,
         "/futures/data/openInterestHist",
+        catalog,
     )?
     else {
         return Ok(Vec::new());
@@ -439,8 +460,9 @@ pub(crate) async fn fetch_ratio(
     query: StatsQuery,
     capability: CapabilityId,
     path: &'static str,
+    catalog: &RwLock<CatalogIndex>,
 ) -> Result<Vec<LongShortRatioPoint>, MarketError> {
-    let Some(url) = build_stats_url(endpoints, ctx, &query, capability, path)? else {
+    let Some(url) = build_stats_url(endpoints, ctx, &query, capability, path, catalog)? else {
         return Ok(Vec::new());
     };
     let cancel = ctx.transport.lifecycle().token();
@@ -462,6 +484,7 @@ pub(crate) async fn fetch_taker_volume(
     endpoints: Option<&BinanceEndpoints>,
     ctx: &VenueContext,
     query: StatsQuery,
+    catalog: &RwLock<CatalogIndex>,
 ) -> Result<Vec<TakerVolumePoint>, MarketError> {
     let Some(url) = build_stats_url(
         endpoints,
@@ -469,6 +492,7 @@ pub(crate) async fn fetch_taker_volume(
         &query,
         CapabilityId::TakerVolume,
         "/futures/data/takerlongshortRatio",
+        catalog,
     )?
     else {
         return Ok(Vec::new());

@@ -178,7 +178,7 @@ pub trait InstrumentTabBehavior {
         host: &WidgetHost,
     ) -> SmolStr {
         match &tab.selection {
-            Some(sel) => host.format_instrument(sel),
+            Some(sel) => sel.listing.symbol.clone(),
             None => host.language.text("widget.tab.new"),
         }
     }
