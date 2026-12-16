@@ -2186,6 +2186,7 @@ dependencies = [
  "i18n_locales",
  "log",
  "market_model",
+ "nucleo",
  "parking_lot 0.13.0",
  "rodio",
  "rust_decimal",

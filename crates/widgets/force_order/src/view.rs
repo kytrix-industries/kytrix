@@ -15,22 +15,22 @@ use ui::{
     color::Color,
     controls::{
         button::{
-            IconButton, IconButtonHandle, IconButtonStyle, SegmentedControl,
-            SegmentedControlHandle, SegmentedOption,
+            Button, ButtonHandle, ButtonTone, IconButton, IconButtonHandle, IconButtonStyle,
+            SegmentedControl, SegmentedControlHandle, SegmentedOption,
         },
-        input::TextInput,
-        menu::{ContextMenu, DropdownMenu, MenuEntry, MenuHandle, MenuItem},
+        menu::{ContextMenu, MenuEntry, MenuHandle, MenuItem},
         overlay::{HoverCard, PersistentHoverCardHandle, Popover, PopoverHandle},
         scrollbar::{OverlayScrollbar, OverlayScrollbarHandle},
-        select::{Select, SelectOption, SelectTone},
+        select::{MultiSelect, MultiSelectHandle, Select, SelectHandle, SelectOption, SelectTone},
     },
     event::{KeyCode, PointerButton},
     finance::mode_glyph::{MarketModeGlyph, MarketModeGlyphHandle, MarketModeGlyphKind},
-    interaction::{EventPhase, PopupAlign, PopupSide, Propagation, RoutedEvent},
+    interaction::{EventPhase, PopupAlign, PopupId, PopupSide, Propagation, RoutedEvent},
     kit::{
         context::UiContext,
         icon::{Icon, IconName},
         interactive::{attach_button_motion, wire_click_handler},
+        surface::Separator,
     },
     math::{LogicalEdges, LogicalPoint, LogicalRect, px, scale_logical_length, snap_hairline_px},
     style::{
@@ -69,7 +69,6 @@ pub const SUMMARY_USD_BREAKPOINT_PX: f32 = 460.0;
 
 const FILTER_BAR_PAD_X_PX: f32 = 6.0;
 const FILTER_BAR_GAP_PX: f32 = 4.0;
-const SEARCH_MIN_WIDTH_PX: f32 = 72.0;
 const BANNER_ALLOWANCE_PX: f32 = 44.0;
 const LARGE_ACCENT_WIDTH_PX: f32 = 2.0;
 const WHALE_ACCENT_WIDTH_PX: f32 = 3.0;
@@ -78,8 +77,10 @@ const DOMINANCE_GAP_PX: f32 = 1.5;
 const DOMINANCE_SPRING_STIFFNESS: f64 = 300.0;
 const HOVER_ROW_OPACITY: f32 = 0.036;
 const HOVER_EDGE_LINE_OPACITY: f32 = 0.45;
-const VENUE_BTN_WIDTH_PX: f32 = 76.0;
-const NOTIONAL_BTN_WIDTH_PX: f32 = 66.0;
+const FILTER_POPOVER_WIDTH_PX: f32 = 320.0;
+const FILTER_LABEL_WIDTH_PX: f32 = 68.0;
+const FILTER_CONTROL_WIDTH_PX: f32 = 228.0;
+const CHIP_MAX_WIDTH_PX: f32 = 126.0;
 
 pub fn filter_control_height(theme: &Theme) -> f32 {
     theme.chrome.control_xs.value()
@@ -91,11 +92,6 @@ pub fn filter_bar_height(theme: &Theme) -> f32 {
 
 fn fixed_body_chrome_px(theme: &Theme) -> f32 {
     filter_bar_height(theme) + 1.0 + HEADER_HEIGHT_PX + 1.0 + 1.0 + SUMMARY_BAR_HEIGHT_PX
-}
-
-fn mode_seg_fallback_width(theme: &Theme) -> f32 {
-    let inner_h = theme.chrome.control_xs.value() - theme.spacing.xxs.value() * 2.0;
-    inner_h * 4.0 + theme.spacing.xxs.value() * 5.0
 }
 
 pub const fn split_time_breakpoint_px() -> f32 {
@@ -139,7 +135,6 @@ impl UnifiedWidthTier {
 #[derive(Clone, Debug)]
 pub struct RowContextMenuParams {
     pub position: LogicalPoint,
-    pub base_coin: SmolStr,
     pub venue: VenueId,
     pub unified_symbol: SmolStr,
     pub has_active_filters: bool,
@@ -172,13 +167,12 @@ pub enum ViewAction {
     ToggleAudioMenu,
     ToggleAudioEnabled,
     SelectAudioThreshold(AudioMinNotional),
-    SetCoinFilter(SmolStr),
-    ClearCoinFilter,
-    ToggleVenueMenu,
-    ToggleVenueExclusion(VenueId),
-    ResetVenueFilter,
-    ToggleNotionalMenu,
+    ToggleFilterPopover,
+    SetSelectedVenues(Vec<VenueId>),
     SelectMinNotional(MinNotionalFilter),
+    RemoveSelectedSymbol(SmolStr),
+    ResetAllFilters,
+    OpenSymbolPicker,
     SelectStatsWindow(StatsTimeWindow),
     Scroll(StreamLane, f32),
     SetScroll(StreamLane, usize),
@@ -186,12 +180,12 @@ pub enum ViewAction {
     HoverMove(StreamLane, LogicalPoint),
     HoverLeave(StreamLane),
     OpenRowContextMenu(StreamLane, LogicalPoint),
-    ContextFilterCoin(SmolStr),
+    ContextFilterSymbol(SmolStr),
     ContextFilterVenue(VenueId),
     ContextCopySymbol(SmolStr),
     ContextClearFilters,
     EscapePressed,
-    PopupDismissed,
+    PopupDismissed(PopupId),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -281,8 +275,41 @@ struct StreamPool {
     flash_scratch: Vec<SlotFlashAction>,
 }
 
+struct SymbolChipSlot {
+    root: NodeId,
+    label: NodeId,
+    remove_btn: NodeId,
+    remove_icon: NodeId,
+    symbol: Rc<RefCell<Option<SmolStr>>>,
+    visible: bool,
+    last_sym: SmolStr,
+    last_offline: bool,
+}
+
+struct SymbolOverflowBadge {
+    root: NodeId,
+    label: NodeId,
+    visible: bool,
+    last_count: usize,
+}
+
+struct FilterPanelDom {
+    popover_venues: Vec<VenueId>,
+    venues_shared: Rc<RefCell<Vec<VenueId>>>,
+    reset_btn: ButtonHandle,
+    venue_select: MultiSelectHandle,
+    notional_select: SelectHandle,
+    symbol_section_label: NodeId,
+    select_symbols_btn: ButtonHandle,
+    symbol_empty_label: NodeId,
+    chip_slots: [SymbolChipSlot; 2],
+    overflow_badge: SymbolOverflowBadge,
+    last_symbol_count: usize,
+    last_empty_visible: bool,
+}
+
 enum ActivePopoverKind {
-    VenueMultiSelect(Vec<(VenueId, NodeId)>),
+    FilterPanel(Box<FilterPanelDom>),
     AudioMenu {
         toggle_icon: NodeId,
         toggle_label: NodeId,
@@ -294,12 +321,10 @@ enum ActivePopoverKind {
 enum ActivePopupDom {
     Popover {
         handle: PopoverHandle,
-        kind: ActivePopoverKind,
+        kind: Box<ActivePopoverKind>,
     },
     Menu {
         handle: MenuHandle,
-        is_notional: bool,
-        is_context: bool,
     },
 }
 
@@ -311,18 +336,10 @@ pub struct ForceOrderView {
     mode_seg_slot: NodeId,
     mode_seg: SegmentedControlHandle,
     mode_glyphs: [MarketModeGlyphHandle; 4],
-    search_wrap: NodeId,
-    search_text_node: NodeId,
-    clear_coin_btn: NodeId,
-    clear_coin_visible: bool,
-    search_shown: bool,
     filter_right: NodeId,
-    venue_btn: NodeId,
-    venue_icon: NodeId,
-    venue_label: NodeId,
-    notional_btn: NodeId,
-    notional_label: NodeId,
-    notional_chevron: NodeId,
+    filter_btn: NodeId,
+    filter_icon: NodeId,
+    filter_count_label: NodeId,
     filter_divider: NodeId,
     single_header_row: NodeId,
     single_header_instrument: NodeId,
@@ -364,10 +381,7 @@ pub struct ForceOrderView {
     width_tier: UnifiedWidthTier,
     split_show_time: bool,
     summary_show_usd: bool,
-    last_venue_text: SmolStr,
-    last_venue_active: bool,
-    last_notional_text: SmolStr,
-    last_notional_active: bool,
+    last_filter_count: usize,
     last_short_metric_text: SmolStr,
     last_long_metric_text: SmolStr,
     last_dominance_rect: LogicalRect,
@@ -416,7 +430,6 @@ impl ForceOrderView {
             None,
         );
 
-        let control_h = filter_control_height(&theme);
         let filter_bar =
             ui.mount_surface(body_root, SurfaceRole::FlatRow, filter_bar_layout(&theme));
 
@@ -434,34 +447,6 @@ impl ForceOrderView {
         );
 
         let init_width = ui.window.viewport().width.value();
-        let initial_needed_w = FILTER_BAR_PAD_X_PX * 2.0
-            + mode_seg_fallback_width(&theme)
-            + FILTER_BAR_GAP_PX * 2.0
-            + SEARCH_MIN_WIDTH_PX
-            + VENUE_BTN_WIDTH_PX
-            + FILTER_BAR_GAP_PX
-            + NOTIONAL_BTN_WIDTH_PX;
-        let search_shown = init_width + 0.5 >= initial_needed_w;
-
-        let search_wrap = ui.mount_box(
-            filter_bar,
-            search_wrap_layout(control_h, search_shown),
-            VisualStyle::default(),
-        );
-        ui.set_a11y_hidden(search_wrap, !search_shown);
-        ui.window
-            .set_pointer_transparent(search_wrap, !search_shown);
-
-        let has_coin = !config.coin_filter.is_empty();
-        let (search_text_node, clear_coin_btn) = mount_search_controls(
-            ui,
-            search_wrap,
-            control_h,
-            lang,
-            config.coin_filter.as_str(),
-            has_coin,
-            Rc::clone(&actions),
-        );
 
         let filter_right = ui.mount_box(
             filter_bar,
@@ -473,67 +458,14 @@ impl ForceOrderView {
             VisualStyle::default(),
         );
 
-        let venue_all_text = lang.text("widget.force_order.filter_venue_all");
-        let venue_btn = mount_filter_trigger(
+        let init_filter_count = config.active_filter_count();
+        let (filter_btn, filter_icon, filter_count_label) = mount_filter_button(
             ui,
             filter_right,
-            VENUE_BTN_WIDTH_PX,
-            control_h,
-            lang.text("widget.force_order.filter_venue"),
+            lang,
+            init_filter_count,
             Rc::clone(&actions),
-            ViewAction::ToggleVenueMenu,
         );
-        let venue_icon = Icon::new(IconName::Filter)
-            .size(px(11.0))
-            .color(p.text_secondary)
-            .mount(ui, venue_btn);
-        ui.window.set_pointer_transparent(venue_icon, true);
-        ui.set_a11y_hidden(venue_icon, true);
-        let venue_label = ui.mount_text_styled(
-            venue_btn,
-            venue_all_text.clone(),
-            micro_text_style(&ui.theme, p.text_secondary, TextAlign::Start),
-            LayoutStyle::default()
-                .flex_grow(1.0)
-                .flex_basis(px(0.0))
-                .min_width(px(0.0))
-                .overflow_hidden(),
-        );
-        ui.window.set_pointer_transparent(venue_label, true);
-        ui.set_a11y_hidden(venue_label, true);
-
-        let notional_init_text = config
-            .min_notional
-            .compact_threshold_label()
-            .map(SmolStr::new_static)
-            .unwrap_or_else(|| lang.text("widget.force_order.filter_all"));
-        let notional_btn = mount_filter_trigger(
-            ui,
-            filter_right,
-            NOTIONAL_BTN_WIDTH_PX,
-            control_h,
-            lang.text("widget.force_order.filter_notional"),
-            Rc::clone(&actions),
-            ViewAction::ToggleNotionalMenu,
-        );
-        let notional_label = ui.mount_text_styled(
-            notional_btn,
-            notional_init_text.clone(),
-            micro_text_style(&ui.theme, p.text_secondary, TextAlign::Start),
-            LayoutStyle::default()
-                .flex_grow(1.0)
-                .flex_basis(px(0.0))
-                .min_width(px(0.0))
-                .overflow_hidden(),
-        );
-        ui.window.set_pointer_transparent(notional_label, true);
-        ui.set_a11y_hidden(notional_label, true);
-        let notional_chevron = Icon::new(IconName::ChevronDown)
-            .size(px(10.0))
-            .color(p.text_muted)
-            .mount(ui, notional_btn);
-        ui.window.set_pointer_transparent(notional_chevron, true);
-        ui.set_a11y_hidden(notional_chevron, true);
 
         let filter_divider = mount_divider(ui, body_root, divider_color);
 
@@ -880,18 +812,10 @@ impl ForceOrderView {
             mode_seg_slot,
             mode_seg,
             mode_glyphs,
-            search_wrap,
-            search_text_node,
-            clear_coin_btn,
-            clear_coin_visible: has_coin,
-            search_shown,
             filter_right,
-            venue_btn,
-            venue_icon,
-            venue_label,
-            notional_btn,
-            notional_label,
-            notional_chevron,
+            filter_btn,
+            filter_icon,
+            filter_count_label,
             filter_divider,
             single_header_row,
             single_header_instrument,
@@ -933,10 +857,7 @@ impl ForceOrderView {
             width_tier,
             split_show_time,
             summary_show_usd,
-            last_venue_text: venue_all_text,
-            last_venue_active: false,
-            last_notional_text: notional_init_text,
-            last_notional_active: false,
+            last_filter_count: init_filter_count,
             last_short_metric_text: SmolStr::new_static("50.0%"),
             last_long_metric_text: SmolStr::new_static("50.0%"),
             last_dominance_rect: LogicalRect::ZERO,
@@ -973,28 +894,108 @@ impl ForceOrderView {
         self.mode_seg.root()
     }
 
-    pub const fn search_wrap_node(&self) -> NodeId {
-        self.search_wrap
+    pub const fn filter_btn_node(&self) -> NodeId {
+        self.filter_btn
     }
 
-    pub const fn is_search_visible(&self) -> bool {
-        self.search_shown
+    pub const fn filter_count_node(&self) -> NodeId {
+        self.filter_count_label
     }
 
-    pub const fn search_text_node(&self) -> NodeId {
-        self.search_text_node
+    pub fn filter_popover_root_node(&self) -> Option<NodeId> {
+        match &self.active_popup {
+            Some(ActivePopupDom::Popover { handle, kind })
+                if matches!(kind.as_ref(), ActivePopoverKind::FilterPanel(_)) =>
+            {
+                Some(handle.panel())
+            }
+            _ => None,
+        }
     }
 
-    pub const fn clear_coin_btn_node(&self) -> NodeId {
-        self.clear_coin_btn
+    pub fn filter_popover_venue_select(&self) -> Option<MultiSelectHandle> {
+        match &self.active_popup {
+            Some(ActivePopupDom::Popover { kind, .. }) => match kind.as_ref() {
+                ActivePopoverKind::FilterPanel(panel) => Some(panel.venue_select.clone()),
+                ActivePopoverKind::AudioMenu { .. } => None,
+            },
+            _ => None,
+        }
     }
 
-    pub const fn venue_btn_node(&self) -> NodeId {
-        self.venue_btn
+    pub fn filter_popover_notional_select(&self) -> Option<SelectHandle> {
+        match &self.active_popup {
+            Some(ActivePopupDom::Popover { kind, .. }) => match kind.as_ref() {
+                ActivePopoverKind::FilterPanel(panel) => Some(panel.notional_select.clone()),
+                ActivePopoverKind::AudioMenu { .. } => None,
+            },
+            _ => None,
+        }
     }
 
-    pub const fn notional_btn_node(&self) -> NodeId {
-        self.notional_btn
+    pub fn filter_popover_reset_btn(&self) -> Option<NodeId> {
+        match &self.active_popup {
+            Some(ActivePopupDom::Popover { kind, .. }) => match kind.as_ref() {
+                ActivePopoverKind::FilterPanel(panel) => Some(panel.reset_btn.root()),
+                ActivePopoverKind::AudioMenu { .. } => None,
+            },
+            _ => None,
+        }
+    }
+
+    pub fn filter_popover_select_symbols_btn(&self) -> Option<NodeId> {
+        match &self.active_popup {
+            Some(ActivePopupDom::Popover { kind, .. }) => match kind.as_ref() {
+                ActivePopoverKind::FilterPanel(panel) => Some(panel.select_symbols_btn.root()),
+                ActivePopoverKind::AudioMenu { .. } => None,
+            },
+            _ => None,
+        }
+    }
+
+    pub fn filter_popover_symbol_empty_node(&self) -> Option<NodeId> {
+        match &self.active_popup {
+            Some(ActivePopupDom::Popover { kind, .. }) => match kind.as_ref() {
+                ActivePopoverKind::FilterPanel(panel) => Some(panel.symbol_empty_label),
+                ActivePopoverKind::AudioMenu { .. } => None,
+            },
+            _ => None,
+        }
+    }
+
+    pub fn filter_popover_chip_nodes(&self) -> Option<[NodeId; 2]> {
+        match &self.active_popup {
+            Some(ActivePopupDom::Popover { kind, .. }) => match kind.as_ref() {
+                ActivePopoverKind::FilterPanel(panel) => {
+                    Some([panel.chip_slots[0].root, panel.chip_slots[1].root])
+                }
+                ActivePopoverKind::AudioMenu { .. } => None,
+            },
+            _ => None,
+        }
+    }
+
+    pub fn filter_popover_chip_remove_nodes(&self) -> Option<[NodeId; 2]> {
+        match &self.active_popup {
+            Some(ActivePopupDom::Popover { kind, .. }) => match kind.as_ref() {
+                ActivePopoverKind::FilterPanel(panel) => Some([
+                    panel.chip_slots[0].remove_btn,
+                    panel.chip_slots[1].remove_btn,
+                ]),
+                ActivePopoverKind::AudioMenu { .. } => None,
+            },
+            _ => None,
+        }
+    }
+
+    pub fn filter_popover_overflow_node(&self) -> Option<NodeId> {
+        match &self.active_popup {
+            Some(ActivePopupDom::Popover { kind, .. }) => match kind.as_ref() {
+                ActivePopoverKind::FilterPanel(panel) => Some(panel.overflow_badge.root),
+                ActivePopoverKind::AudioMenu { .. } => None,
+            },
+            _ => None,
+        }
     }
 
     pub const fn summary_bar_node(&self) -> NodeId {
@@ -1126,7 +1127,7 @@ impl ForceOrderView {
     pub fn active_popup_root(&self) -> Option<NodeId> {
         self.active_popup.as_ref().map(|p| match p {
             ActivePopupDom::Popover { handle, .. } => handle.panel(),
-            ActivePopupDom::Menu { handle, .. } => handle.panel(),
+            ActivePopupDom::Menu { handle } => handle.panel(),
         })
     }
 
@@ -1143,14 +1144,6 @@ impl ForceOrderView {
             StreamLane::Primary => &mut self.primary,
             StreamLane::SplitShort => &mut self.split_short,
             StreamLane::SplitLong => &mut self.split_long,
-        }
-    }
-
-    pub fn set_search_editor_text(&self, window: &mut Window, text: &str) {
-        if text.is_empty() {
-            window.clear_editor(self.search_text_node, false);
-        } else {
-            window.set_editor_text(self.search_text_node, text);
         }
     }
 
@@ -1222,66 +1215,7 @@ impl ForceOrderView {
         );
     }
 
-    pub fn sync_filter_bar_overflow(&mut self, window: &mut Window, theme: &Theme) -> bool {
-        let bar_w = {
-            let fw = window.node_screen_rect(self.filter_bar).size.width.value();
-            if fw > 1.0 {
-                fw
-            } else {
-                let bw = window.node_screen_rect(self.body_root).size.width.value();
-                if bw > 1.0 {
-                    bw
-                } else {
-                    window.viewport().width.value()
-                }
-            }
-        };
-        let seg_w = {
-            let sw = window
-                .node_screen_rect(self.mode_seg.root())
-                .size
-                .width
-                .value();
-            if sw > 1.0 {
-                sw
-            } else {
-                mode_seg_fallback_width(theme)
-            }
-        };
-        let right_w = {
-            let rw = window
-                .node_screen_rect(self.filter_right)
-                .size
-                .width
-                .value();
-            if rw > 1.0 {
-                rw
-            } else {
-                VENUE_BTN_WIDTH_PX + FILTER_BAR_GAP_PX + NOTIONAL_BTN_WIDTH_PX
-            }
-        };
-        let needed_w = FILTER_BAR_PAD_X_PX * 2.0
-            + seg_w
-            + FILTER_BAR_GAP_PX * 2.0
-            + SEARCH_MIN_WIDTH_PX
-            + right_w;
-        let should_show = bar_w + 0.5 >= needed_w;
-        if should_show == self.search_shown {
-            return false;
-        }
-        self.search_shown = should_show;
-        let control_h = filter_control_height(theme);
-        let _ =
-            window.set_layout_style(self.search_wrap, search_wrap_layout(control_h, should_show));
-        window.set_a11y_hidden(self.search_wrap, !should_show);
-        window.set_pointer_transparent(self.search_wrap, !should_show);
-        if !should_show && window.focused_node() == Some(self.search_text_node) {
-            let _ = window.blur_focus();
-        }
-        true
-    }
-
-    pub fn sync_responsive_layout(&mut self, window: &mut Window, theme: &Theme) -> bool {
+    pub fn sync_responsive_layout(&mut self, window: &mut Window, _theme: &Theme) -> bool {
         let w = window.node_screen_rect(self.body_root).size.width.value();
         let eff_w = if w > 1.0 {
             w
@@ -1292,7 +1226,7 @@ impl ForceOrderView {
         let next_split_time = eff_w >= SPLIT_TIME_BREAKPOINT_PX;
         let next_summary_usd = eff_w >= SUMMARY_USD_BREAKPOINT_PX;
 
-        let mut changed = self.sync_filter_bar_overflow(window, theme);
+        let mut changed = false;
         if next_tier != self.width_tier {
             self.width_tier = next_tier;
             self.primary.width_tier = next_tier;
@@ -1353,112 +1287,45 @@ impl ForceOrderView {
         theme: &Theme,
         lang: &LanguageState,
         config: &ForceOrderConfig,
-        available_venues: &[VenueId],
         force: bool,
     ) {
-        let has_coin = !config.coin_filter.is_empty();
-        if force || self.clear_coin_visible != has_coin {
-            self.clear_coin_visible = has_coin;
-            let _ = window.set_visual_style(
-                self.clear_coin_btn,
-                VisualStyle::default()
-                    .with_radius(theme.radius.base)
-                    .with_opacity(if has_coin { 1.0 } else { 0.0 }),
-            );
-            window.set_pointer_transparent(self.clear_coin_btn, !has_coin);
-            window.set_a11y_hidden(self.clear_coin_btn, !has_coin);
+        let count = config.active_filter_count();
+        if !force && self.last_filter_count == count {
+            return;
         }
-
-        let total_venues = available_venues.len();
-        let enabled_venues: Vec<VenueId> = available_venues
-            .iter()
-            .copied()
-            .filter(|v| !config.excluded_venues.contains(v))
-            .collect();
-        let enabled_count = enabled_venues.len();
-        let venue_active = enabled_count < total_venues;
-        let venue_text = if !venue_active || total_venues == 0 {
-            lang.text("widget.force_order.filter_venue_all")
-        } else if enabled_count == 0 {
-            lang.text("widget.force_order.filter_venue_none")
-        } else if enabled_count == 1 {
-            venue_display_name(enabled_venues[0], lang)
-        } else {
-            t!(
-                lang.translate(),
-                "widget.force_order.filter_venue_count",
-                enabled = enabled_count,
-                total = total_venues
-            )
-        };
-        if force || self.last_venue_text != venue_text || self.last_venue_active != venue_active {
-            self.last_venue_text = venue_text.clone();
-            self.last_venue_active = venue_active;
-            apply_trigger_style(window, theme, self.venue_btn, venue_active);
-            let fg = if venue_active {
+        let was_active = self.last_filter_count > 0;
+        let is_active = count > 0;
+        self.last_filter_count = count;
+        if force || was_active != is_active {
+            apply_filter_button_style(window, theme, self.filter_btn, is_active);
+            let icon_fg = if is_active {
                 theme.palette.accent
             } else {
                 theme.palette.text_secondary
             };
             Icon::new(IconName::Filter)
-                .size(px(11.0))
-                .color(fg)
-                .update_node(window, self.venue_icon, fg);
-            window.set_text_content_paint_only(
-                self.venue_label,
-                TextContent::styled(
-                    venue_text.clone(),
-                    micro_text_style(theme, fg, TextAlign::Start),
-                ),
-            );
-            window.set_a11y(
-                self.venue_btn,
-                accesskit::Role::ComboBox,
-                lang.text("widget.force_order.filter_venue"),
-                Some(venue_text),
-            );
-        }
-
-        let notional_active = config.min_notional != MinNotionalFilter::All;
-        let notional_text = config
-            .min_notional
-            .compact_threshold_label()
-            .map(SmolStr::new_static)
-            .unwrap_or_else(|| lang.text("widget.force_order.filter_all"));
-        if force
-            || self.last_notional_text != notional_text
-            || self.last_notional_active != notional_active
-        {
-            self.last_notional_text = notional_text.clone();
-            self.last_notional_active = notional_active;
-            apply_trigger_style(window, theme, self.notional_btn, notional_active);
-            let fg = if notional_active {
-                theme.palette.accent
+                .size(IconSize::Xs.px())
+                .color(icon_fg)
+                .update_node(window, self.filter_icon, icon_fg);
+            let lay = if is_active {
+                LayoutStyle::default().flex_shrink(0.0)
             } else {
-                theme.palette.text_secondary
+                LayoutStyle::default().display_none()
             };
-            window.set_text_content_paint_only(
-                self.notional_label,
-                TextContent::styled(
-                    notional_text.clone(),
-                    micro_text_style(theme, fg, TextAlign::Start),
-                ),
-            );
-            Icon::new(IconName::ChevronDown)
-                .size(px(10.0))
-                .color(if notional_active {
-                    theme.palette.accent
-                } else {
-                    theme.palette.text_muted
-                })
-                .update_node(window, self.notional_chevron, theme.palette.text_muted);
-            window.set_a11y(
-                self.notional_btn,
-                accesskit::Role::ComboBox,
-                lang.text("widget.force_order.filter_notional"),
-                Some(notional_text),
-            );
+            let _ = window.set_layout_style(self.filter_count_label, lay);
         }
+        let count_txt = if is_active {
+            format_smolstr!("{count}")
+        } else {
+            SmolStr::new_static("")
+        };
+        window.set_text_content_paint_only(
+            self.filter_count_label,
+            TextContent::styled(count_txt, filter_count_text_style(theme)),
+        );
+        let tip = filter_button_a11y_text(lang, count);
+        window.set_a11y(self.filter_btn, accesskit::Role::Button, tip.clone(), None);
+        window.set_tooltip(self.filter_btn, Some(tip));
     }
 
     pub fn sync_empty_notice(
@@ -1862,178 +1729,430 @@ impl ForceOrderView {
         self.sync_hover_overlays(window, theme, found);
     }
 
-    pub fn is_venue_popup_open(&self) -> bool {
+    pub fn is_filter_popup_open(&self) -> bool {
         matches!(
-            self.active_popup,
-            Some(ActivePopupDom::Popover {
-                kind: ActivePopoverKind::VenueMultiSelect(_),
-                ..
-            })
+            &self.active_popup,
+            Some(ActivePopupDom::Popover { kind, .. })
+                if matches!(kind.as_ref(), ActivePopoverKind::FilterPanel(_))
         )
     }
 
     pub fn is_audio_popup_open(&self) -> bool {
         matches!(
-            self.active_popup,
-            Some(ActivePopupDom::Popover {
-                kind: ActivePopoverKind::AudioMenu { .. },
-                ..
-            })
-        )
-    }
-
-    pub fn is_notional_popup_open(&self) -> bool {
-        matches!(
-            self.active_popup,
-            Some(ActivePopupDom::Menu {
-                is_notional: true,
-                ..
-            })
+            &self.active_popup,
+            Some(ActivePopupDom::Popover { kind, .. })
+                if matches!(kind.as_ref(), ActivePopoverKind::AudioMenu { .. })
         )
     }
 
     pub fn is_context_menu_popup_open(&self) -> bool {
-        matches!(
-            self.active_popup,
-            Some(ActivePopupDom::Menu {
-                is_context: true,
-                ..
-            })
-        )
+        matches!(self.active_popup, Some(ActivePopupDom::Menu { .. }))
     }
 
-    pub fn open_venue_popup(
+    pub fn open_filter_popover(
         &mut self,
         ui: &mut UiContext<'_>,
         lang: &LanguageState,
+        config: &ForceOrderConfig,
         available_venues: &[VenueId],
-        excluded: &[VenueId],
+        is_symbol_offline: impl Fn(&str) -> bool,
     ) {
         self.close_popup(ui.window);
+        let popover_venues = compute_popover_venues(available_venues, &config.selected_venues);
+        let venues_shared = Rc::new(RefCell::new(popover_venues.clone()));
+        let venues_for_cb = Rc::clone(&venues_shared);
+        let venue_options: Vec<SelectOption> = popover_venues
+            .iter()
+            .map(|&v| {
+                SelectOption::new(v.as_str(), venue_display_name(v, lang)).icon(venue_brand_icon(v))
+            })
+            .collect();
+        let selected_venue_idx = selected_venue_indices(&popover_venues, &config.selected_venues);
+
+        let notional_all = lang.text("widget.force_order.filter_all");
+        let notional_options: Vec<SelectOption> = MinNotionalFilter::ALL
+            .iter()
+            .map(|&opt| {
+                let label = opt
+                    .compact_threshold_label()
+                    .map(SmolStr::new_static)
+                    .unwrap_or_else(|| notional_all.clone());
+                SelectOption::new(label.clone(), label)
+            })
+            .collect();
+        let notional_selected = MinNotionalFilter::ALL
+            .iter()
+            .position(|&opt| opt == config.min_notional);
+
         let actions = Rc::clone(&self.actions);
         let q_dismiss = Rc::clone(&self.actions);
-        let check_nodes_cell = Rc::new(RefCell::new(Vec::with_capacity(available_venues.len())));
-        let check_nodes_out = Rc::clone(&check_nodes_cell);
-        let reset_label = lang.text("widget.force_order.filter_venue_reset");
-        let a11y_label = lang.text("widget.force_order.filter_venue");
+        let children_for_dismiss: Rc<RefCell<Option<(MultiSelectHandle, SelectHandle)>>> =
+            Rc::new(RefCell::new(None));
+        let children_for_build = Rc::clone(&children_for_dismiss);
+        let captured = Rc::new(RefCell::new(None));
+        let captured_out = Rc::clone(&captured);
+
+        let title_text = lang.text("widget.force_order.filter_button");
+        let reset_text = lang.text("widget.force_order.filter_reset_all");
+        let venue_row_label = lang.text("widget.force_order.filter_venue_label");
+        let venue_all_text = lang.text("widget.force_order.filter_venue_all");
+        let notional_row_label = lang.text("widget.force_order.filter_notional_label");
+        let sym_count = config.selected_symbols.len();
+        let sym_hdr_text = symbol_section_title(lang, sym_count);
+        let sym_select_text = lang.text("widget.force_order.filter_symbol_select");
+        let sym_empty_text = lang.text("widget.force_order.filter_symbol_all");
+        let remove_a11y = lang.text("widget.force_order.symbol_picker_clear");
+        let a11y_label = title_text.clone();
+        let active_count = config.active_filter_count();
+
+        let chip_init: [(Option<SmolStr>, bool); 2] = [
+            config
+                .selected_symbols
+                .first()
+                .map(|s| (Some(s.clone()), is_symbol_offline(s.as_str())))
+                .unwrap_or((None, false)),
+            config
+                .selected_symbols
+                .get(1)
+                .map(|s| (Some(s.clone()), is_symbol_offline(s.as_str())))
+                .unwrap_or((None, false)),
+        ];
+        let extra_count = sym_count.saturating_sub(2);
+        let empty_visible = sym_count == 0;
+        let sm_gap = ui.theme.spacing.sm;
+        let xs_gap = ui.theme.spacing.xs;
 
         let handle = Popover::new()
             .side(PopupSide::Bottom)
             .align(PopupAlign::End)
-            .offset(2.0)
+            .offset(4.0)
             .margin(6.0)
-            .width(px(176.0))
-            .padding(LogicalEdges::all(px(4.0)))
+            .width(px(FILTER_POPOVER_WIDTH_PX))
+            .padding(LogicalEdges::all(sm_gap))
             .a11y_label(a11y_label)
             .open_anchored(
                 ui,
-                self.venue_btn,
+                self.filter_btn,
                 move |c, root| {
                     let theme = c.theme.clone();
-                    let col = c.mount_box(
+                    let p = theme.palette;
+                    let sp = theme.spacing;
+
+                    let header_row = c.mount_box(
+                        root,
+                        LayoutStyle::default()
+                            .row()
+                            .width_percent(1.0)
+                            .align_center()
+                            .justify_between()
+                            .gap(sp.xs, px(0.0)),
+                        VisualStyle::default(),
+                    );
+                    let mut hdr_ts = theme.text_style(TextRole::SectionTitle, p.text_primary);
+                    (hdr_ts.wrap, hdr_ts.overflow, hdr_ts.max_lines) =
+                        (TextWrap::NoWrap, TextOverflow::Ellipsis, Some(1));
+                    let _ = c.mount_text_styled(
+                        header_row,
+                        title_text,
+                        hdr_ts,
+                        LayoutStyle::default()
+                            .flex_grow(1.0)
+                            .flex_shrink(1.0)
+                            .min_width(px(0.0))
+                            .overflow_hidden(),
+                    );
+                    let q_reset = Rc::clone(&actions);
+                    let reset_btn = Button::new(reset_text)
+                        .tone(ButtonTone::Ghost)
+                        .size(ControlSize::Xs)
+                        .disabled(active_count == 0)
+                        .mount_with(c, header_row, move || {
+                            q_reset.borrow_mut().push(ViewAction::ResetAllFilters);
+                        });
+
+                    let venue_row = c.mount_box(
+                        root,
+                        LayoutStyle::default()
+                            .row()
+                            .width_percent(1.0)
+                            .align_center()
+                            .justify_between()
+                            .gap(sp.sm, px(0.0)),
+                        VisualStyle::default(),
+                    );
+                    let mut lbl_ts = theme.text_style(TextRole::ControlLabel, p.text_secondary);
+                    (lbl_ts.wrap, lbl_ts.overflow, lbl_ts.max_lines) =
+                        (TextWrap::NoWrap, TextOverflow::Ellipsis, Some(1));
+                    let _ = c.mount_text_styled(
+                        venue_row,
+                        venue_row_label,
+                        lbl_ts.clone(),
+                        LayoutStyle::default()
+                            .width(px(FILTER_LABEL_WIDTH_PX))
+                            .flex_shrink(0.0)
+                            .overflow_hidden(),
+                    );
+                    let q_venues = Rc::clone(&actions);
+                    let venue_select = MultiSelect::new(venue_options, selected_venue_idx)
+                        .size(ControlSize::Sm)
+                        .width(px(FILTER_CONTROL_WIDTH_PX))
+                        .clearable(true)
+                        .placeholder(venue_all_text)
+                        .mount_with(c, venue_row, move |indices| {
+                            let guard = venues_for_cb.borrow();
+                            let next: Vec<VenueId> = indices
+                                .iter()
+                                .filter_map(|&i| guard.get(i).copied())
+                                .collect();
+                            q_venues
+                                .borrow_mut()
+                                .push(ViewAction::SetSelectedVenues(next));
+                        });
+
+                    let notional_row = c.mount_box(
+                        root,
+                        LayoutStyle::default()
+                            .row()
+                            .width_percent(1.0)
+                            .align_center()
+                            .justify_between()
+                            .gap(sp.sm, px(0.0)),
+                        VisualStyle::default(),
+                    );
+                    let _ = c.mount_text_styled(
+                        notional_row,
+                        notional_row_label,
+                        lbl_ts.clone(),
+                        LayoutStyle::default()
+                            .width(px(FILTER_LABEL_WIDTH_PX))
+                            .flex_shrink(0.0)
+                            .overflow_hidden(),
+                    );
+                    let q_notional = Rc::clone(&actions);
+                    let notional_select = Select::new(notional_options, notional_selected)
+                        .size(ControlSize::Sm)
+                        .width(px(FILTER_CONTROL_WIDTH_PX))
+                        .mount_with(c, notional_row, move |idx| {
+                            if let Some(&opt) = MinNotionalFilter::ALL.get(idx) {
+                                q_notional
+                                    .borrow_mut()
+                                    .push(ViewAction::SelectMinNotional(opt));
+                            }
+                        });
+
+                    let _ = Separator::horizontal().mount(c, root);
+
+                    let sym_section = c.mount_box(
                         root,
                         LayoutStyle::default()
                             .column()
                             .width_percent(1.0)
-                            .gap(px(0.0), px(1.0)),
+                            .gap(px(0.0), xs_gap),
                         VisualStyle::default(),
                     );
-                    let mut check_nodes = Vec::with_capacity(available_venues.len());
-                    for &venue in available_venues {
-                        let checked = !excluded.contains(&venue);
-                        let label = venue_display_name(venue, lang);
-                        let row = mount_popup_item_box(c, col, 24.0, label.clone());
-                        let check_ic = Icon::new(IconName::Check)
-                            .size(IconSize::Xs.px())
-                            .color(if checked {
-                                theme.palette.accent
-                            } else {
-                                Color::TRANSPARENT
-                            })
-                            .mount(c, row);
-                        c.window.set_pointer_transparent(check_ic, true);
-                        c.set_a11y_hidden(check_ic, true);
-                        let brand_ic = Icon::new(venue_brand_icon(venue))
-                            .size(IconSize::Xs.px())
-                            .color(theme.palette.text_secondary)
-                            .mount(c, row);
-                        c.window.set_pointer_transparent(brand_ic, true);
-                        c.set_a11y_hidden(brand_ic, true);
-                        let txt = c.mount_text_styled(
-                            row,
-                            label,
-                            popup_item_text_style(&theme, theme.palette.text_primary),
-                            LayoutStyle::default()
-                                .flex_grow(1.0)
-                                .flex_basis(px(0.0))
-                                .min_width(px(0.0))
-                                .overflow_hidden(),
-                        );
-                        c.window.set_pointer_transparent(txt, true);
-                        let q = Rc::clone(&actions);
-                        wire_click_handler(c, row, false, move || {
-                            q.borrow_mut().push(ViewAction::ToggleVenueExclusion(venue));
-                        });
-                        check_nodes.push((venue, check_ic));
-                    }
-
-                    let _ = mount_divider(c, col, theme.palette.divider);
-
-                    let reset_row = mount_popup_item_box(c, col, 24.0, reset_label.clone());
-                    let reset_ic = Icon::new(IconName::Refresh)
-                        .size(IconSize::Xs.px())
-                        .color(theme.palette.text_secondary)
-                        .mount(c, reset_row);
-                    c.window.set_pointer_transparent(reset_ic, true);
-                    let reset_txt = c.mount_text_styled(
-                        reset_row,
-                        reset_label,
-                        popup_item_text_style(&theme, theme.palette.text_secondary),
+                    let sym_hdr_row = c.mount_box(
+                        sym_section,
+                        LayoutStyle::default()
+                            .row()
+                            .width_percent(1.0)
+                            .align_center()
+                            .justify_between()
+                            .gap(sp.xs, px(0.0)),
+                        VisualStyle::default(),
+                    );
+                    let mut sym_hdr_ts = lbl_ts.tabular();
+                    (sym_hdr_ts.wrap, sym_hdr_ts.overflow, sym_hdr_ts.max_lines) =
+                        (TextWrap::NoWrap, TextOverflow::Ellipsis, Some(1));
+                    let symbol_section_label = c.mount_text_styled(
+                        sym_hdr_row,
+                        sym_hdr_text,
+                        sym_hdr_ts,
                         LayoutStyle::default()
                             .flex_grow(1.0)
-                            .flex_basis(px(0.0))
+                            .flex_shrink(1.0)
                             .min_width(px(0.0))
                             .overflow_hidden(),
                     );
-                    c.window.set_pointer_transparent(reset_txt, true);
-                    let q_reset = Rc::clone(&actions);
-                    wire_click_handler(c, reset_row, false, move || {
-                        q_reset.borrow_mut().push(ViewAction::ResetVenueFilter);
-                    });
+                    let q_picker = Rc::clone(&actions);
+                    let select_symbols_btn = Button::new(sym_select_text)
+                        .tone(ButtonTone::Ghost)
+                        .size(ControlSize::Xs)
+                        .trailing_icon(IconName::ChevronRight)
+                        .mount_with(c, sym_hdr_row, move || {
+                            q_picker.borrow_mut().push(ViewAction::OpenSymbolPicker);
+                        });
 
-                    *check_nodes_out.borrow_mut() = check_nodes;
+                    let sym_body_row = c.mount_box(
+                        sym_section,
+                        LayoutStyle::default()
+                            .row()
+                            .width_percent(1.0)
+                            .min_height(px(22.0))
+                            .align_center()
+                            .gap(sp.xs, px(0.0))
+                            .overflow_hidden(),
+                        VisualStyle::default(),
+                    );
+                    let mut empty_ts = theme.text_style(TextRole::Meta, p.text_muted);
+                    (empty_ts.wrap, empty_ts.overflow, empty_ts.max_lines) =
+                        (TextWrap::NoWrap, TextOverflow::Ellipsis, Some(1));
+                    let symbol_empty_label = c.mount_text_styled(
+                        sym_body_row,
+                        sym_empty_text,
+                        empty_ts,
+                        symbol_empty_layout(empty_visible),
+                    );
+
+                    let slot0 = mount_symbol_chip_slot(
+                        c,
+                        sym_body_row,
+                        chip_init[0].0.as_ref(),
+                        chip_init[0].1,
+                        remove_a11y.clone(),
+                        Rc::clone(&actions),
+                    );
+                    let slot1 = mount_symbol_chip_slot(
+                        c,
+                        sym_body_row,
+                        chip_init[1].0.as_ref(),
+                        chip_init[1].1,
+                        remove_a11y,
+                        Rc::clone(&actions),
+                    );
+                    let overflow_badge =
+                        mount_symbol_overflow_badge(c, sym_body_row, extra_count, actions);
+
+                    *children_for_build.borrow_mut() =
+                        Some((venue_select.clone(), notional_select.clone()));
+                    *captured_out.borrow_mut() = Some((
+                        reset_btn,
+                        venue_select,
+                        notional_select,
+                        symbol_section_label,
+                        select_symbols_btn,
+                        symbol_empty_label,
+                        [slot0, slot1],
+                        overflow_badge,
+                    ));
                 },
-                Some(Box::new(move |_id, _win| {
-                    q_dismiss.borrow_mut().push(ViewAction::PopupDismissed);
+                Some(Box::new(move |pid, win| {
+                    if let Some((mut venue_sel, mut notional_sel)) =
+                        children_for_dismiss.borrow_mut().take()
+                    {
+                        let _ = venue_sel.close(win);
+                        let _ = notional_sel.close(win);
+                    }
+                    q_dismiss.borrow_mut().push(ViewAction::PopupDismissed(pid));
                 })),
             );
-        let check_nodes = std::mem::take(&mut *check_nodes_cell.borrow_mut());
-        self.active_popup = Some(ActivePopupDom::Popover {
-            handle,
-            kind: ActivePopoverKind::VenueMultiSelect(check_nodes),
-        });
+
+        if let Some((
+            reset_btn,
+            venue_select,
+            notional_select,
+            symbol_section_label,
+            select_symbols_btn,
+            symbol_empty_label,
+            chip_slots,
+            overflow_badge,
+        )) = captured.borrow_mut().take()
+        {
+            ui.window.set_a11y_expanded(self.filter_btn, Some(true));
+            self.active_popup = Some(ActivePopupDom::Popover {
+                handle,
+                kind: Box::new(ActivePopoverKind::FilterPanel(Box::new(FilterPanelDom {
+                    popover_venues,
+                    venues_shared,
+                    reset_btn,
+                    venue_select,
+                    notional_select,
+                    symbol_section_label,
+                    select_symbols_btn,
+                    symbol_empty_label,
+                    chip_slots,
+                    overflow_badge,
+                    last_symbol_count: sym_count,
+                    last_empty_visible: empty_visible,
+                }))),
+            });
+        }
     }
 
-    pub fn sync_open_venue_popup(&self, window: &mut Window, theme: &Theme, excluded: &[VenueId]) {
-        let Some(ActivePopupDom::Popover {
-            kind: ActivePopoverKind::VenueMultiSelect(items),
-            ..
-        }) = &self.active_popup
-        else {
+    pub fn sync_open_filter_popover(
+        &mut self,
+        window: &mut Window,
+        theme: &Theme,
+        lang: &LanguageState,
+        config: &ForceOrderConfig,
+        available_venues: &[VenueId],
+        is_symbol_offline: impl Fn(&str) -> bool,
+    ) {
+        let Some(ActivePopupDom::Popover { kind, .. }) = &mut self.active_popup else {
             return;
         };
-        for &(venue, check_node) in items {
-            let checked = !excluded.contains(&venue);
-            let col = if checked {
-                theme.palette.accent
-            } else {
-                Color::TRANSPARENT
-            };
-            Icon::new(IconName::Check)
-                .size(IconSize::Xs.px())
-                .color(col)
-                .update_node(window, check_node, col);
+        let ActivePopoverKind::FilterPanel(panel) = kind.as_mut() else {
+            return;
+        };
+        let FilterPanelDom {
+            popover_venues,
+            venues_shared,
+            reset_btn,
+            venue_select,
+            notional_select,
+            symbol_section_label,
+            symbol_empty_label,
+            chip_slots,
+            overflow_badge,
+            last_symbol_count,
+            last_empty_visible,
+            ..
+        } = panel.as_mut();
+
+        let _ = reset_btn.set_disabled(window, config.active_filter_count() == 0, theme);
+
+        let next_popover_venues = compute_popover_venues(available_venues, &config.selected_venues);
+        let next_indices = selected_venue_indices(&next_popover_venues, &config.selected_venues);
+        if *popover_venues != next_popover_venues {
+            *popover_venues = next_popover_venues.clone();
+            *venues_shared.borrow_mut() = next_popover_venues;
+            let venue_options: Vec<SelectOption> = popover_venues
+                .iter()
+                .map(|&v| {
+                    SelectOption::new(v.as_str(), venue_display_name(v, lang))
+                        .icon(venue_brand_icon(v))
+                })
+                .collect();
+            venue_select.set_options(window, venue_options, next_indices, theme);
+        } else {
+            let _ = venue_select.set_selected(window, next_indices, theme);
         }
+
+        let notional_idx = MinNotionalFilter::ALL
+            .iter()
+            .position(|&opt| opt == config.min_notional);
+        let _ = notional_select.set_selected(window, notional_idx, theme);
+
+        let sym_count = config.selected_symbols.len();
+        if *last_symbol_count != sym_count {
+            *last_symbol_count = sym_count;
+            let _ = window.set_text(*symbol_section_label, symbol_section_title(lang, sym_count));
+        }
+
+        let empty_visible = sym_count == 0;
+        if *last_empty_visible != empty_visible {
+            *last_empty_visible = empty_visible;
+            let _ =
+                window.set_layout_style(*symbol_empty_label, symbol_empty_layout(empty_visible));
+        }
+
+        for (idx, slot) in chip_slots.iter_mut().enumerate() {
+            let sym = config.selected_symbols.get(idx);
+            let offline = sym.is_some_and(|s| is_symbol_offline(s.as_str()));
+            sync_symbol_chip_slot(window, theme, slot, sym, offline);
+        }
+
+        let extra_count = sym_count.saturating_sub(2);
+        sync_symbol_overflow_badge(window, overflow_badge, extra_count);
     }
 
     pub fn open_audio_popup(
@@ -2184,19 +2303,19 @@ impl ForceOrderView {
                         threshold_nodes,
                     )));
                 },
-                Some(Box::new(move |_id, _win| {
-                    q_dismiss.borrow_mut().push(ViewAction::PopupDismissed);
+                Some(Box::new(move |pid, _win| {
+                    q_dismiss.borrow_mut().push(ViewAction::PopupDismissed(pid));
                 })),
             );
         if let Some((toggle_icon, toggle_label, toggle_check, thresholds)) = captured.get() {
             self.active_popup = Some(ActivePopupDom::Popover {
                 handle,
-                kind: ActivePopoverKind::AudioMenu {
+                kind: Box::new(ActivePopoverKind::AudioMenu {
                     toggle_icon,
                     toggle_label,
                     toggle_check,
                     thresholds,
-                },
+                }),
             });
         }
     }
@@ -2209,16 +2328,15 @@ impl ForceOrderView {
         enabled: bool,
         threshold: AudioMinNotional,
     ) {
-        let Some(ActivePopupDom::Popover {
-            kind:
-                ActivePopoverKind::AudioMenu {
-                    toggle_icon,
-                    toggle_label,
-                    toggle_check,
-                    thresholds,
-                },
-            ..
-        }) = &self.active_popup
+        let Some(ActivePopupDom::Popover { kind, .. }) = &self.active_popup else {
+            return;
+        };
+        let ActivePopoverKind::AudioMenu {
+            toggle_icon,
+            toggle_label,
+            toggle_check,
+            thresholds,
+        } = kind.as_ref()
         else {
             return;
         };
@@ -2277,46 +2395,6 @@ impl ForceOrderView {
         }
     }
 
-    pub fn open_notional_popup(
-        &mut self,
-        ui: &mut UiContext<'_>,
-        lang: &LanguageState,
-        current: MinNotionalFilter,
-    ) {
-        self.close_popup(ui.window);
-        let all_lbl = lang.text("widget.force_order.filter_all");
-        let entries: Vec<MenuEntry> = MinNotionalFilter::ALL
-            .iter()
-            .enumerate()
-            .map(|(idx, &opt)| {
-                let label = opt
-                    .compact_threshold_label()
-                    .map(SmolStr::new_static)
-                    .unwrap_or_else(|| all_lbl.clone());
-                MenuEntry::Item(
-                    MenuItem::new(format_smolstr!("{idx}"), label).checked(opt == current),
-                )
-            })
-            .collect();
-        let q = Rc::clone(&self.actions);
-        let handle = DropdownMenu::new(entries)
-            .side(PopupSide::Bottom)
-            .align(PopupAlign::End)
-            .min_width(px(112.0))
-            .open(ui, self.notional_btn, move |id| {
-                if let Ok(idx) = id.as_str().parse::<usize>()
-                    && let Some(&opt) = MinNotionalFilter::ALL.get(idx)
-                {
-                    q.borrow_mut().push(ViewAction::SelectMinNotional(opt));
-                }
-            });
-        self.active_popup = Some(ActivePopupDom::Menu {
-            handle,
-            is_notional: true,
-            is_context: false,
-        });
-    }
-
     pub fn open_row_context_menu(
         &mut self,
         ui: &mut UiContext<'_>,
@@ -2325,7 +2403,6 @@ impl ForceOrderView {
     ) {
         let RowContextMenuParams {
             position: pos,
-            base_coin,
             venue,
             unified_symbol,
             has_active_filters,
@@ -2335,14 +2412,14 @@ impl ForceOrderView {
         let mut entries = Vec::with_capacity(if has_active_filters { 5 } else { 3 });
         entries.push(MenuEntry::Item(
             MenuItem::new(
-                "filter_coin",
+                "filter_symbol",
                 t!(
                     lang.translate(),
-                    "widget.force_order.context_filter_coin",
-                    coin = base_coin
+                    "widget.force_order.context_filter_symbol",
+                    symbol = unified_symbol
                 ),
             )
-            .icon(IconName::Search),
+            .icon(IconName::Filter),
         ));
         entries.push(MenuEntry::Item(
             MenuItem::new(
@@ -2378,7 +2455,7 @@ impl ForceOrderView {
             .min_width(px(196.0))
             .open_at(ui, pos, move |id| {
                 let action = match id.as_str() {
-                    "filter_coin" => ViewAction::ContextFilterCoin(base_coin.clone()),
+                    "filter_symbol" => ViewAction::ContextFilterSymbol(unified_symbol.clone()),
                     "filter_venue" => ViewAction::ContextFilterVenue(venue),
                     "copy_symbol" => ViewAction::ContextCopySymbol(unified_symbol.clone()),
                     "clear_filters" => ViewAction::ContextClearFilters,
@@ -2386,28 +2463,59 @@ impl ForceOrderView {
                 };
                 q.borrow_mut().push(action);
             });
-        self.active_popup = Some(ActivePopupDom::Menu {
-            handle,
-            is_notional: false,
-            is_context: true,
-        });
+        self.active_popup = Some(ActivePopupDom::Menu { handle });
     }
 
     pub fn close_popup(&mut self, window: &mut Window) {
         if let Some(pop) = self.active_popup.take() {
             match pop {
-                ActivePopupDom::Popover { handle, .. } => {
+                ActivePopupDom::Popover { handle, kind } => {
+                    if let ActivePopoverKind::FilterPanel(mut panel) = *kind {
+                        window.set_a11y_expanded(self.filter_btn, Some(false));
+                        let _ = panel.venue_select.close(window);
+                        let _ = panel.notional_select.close(window);
+                    }
                     let _ = handle.dismiss(window);
                 }
-                ActivePopupDom::Menu { handle, .. } => {
+                ActivePopupDom::Menu { handle } => {
                     let _ = handle.close(window);
                 }
             }
         }
     }
 
-    pub fn handle_popup_dismissed(&mut self, _window: &mut Window) {
-        self.active_popup = None;
+    pub fn close_popup_immediately(&mut self, window: &mut Window) {
+        if let Some(pop) = self.active_popup.take() {
+            match pop {
+                ActivePopupDom::Popover { handle, kind } => {
+                    if matches!(kind.as_ref(), ActivePopoverKind::FilterPanel(_)) {
+                        window.set_a11y_expanded(self.filter_btn, Some(false));
+                    }
+                    let _ = window.close_overlay_immediately(handle.id());
+                }
+                ActivePopupDom::Menu { handle } => {
+                    let _ = window.close_overlay_immediately(handle.id());
+                }
+            }
+        }
+    }
+
+    pub fn handle_popup_dismissed(&mut self, window: &mut Window, pid: PopupId) {
+        let is_filter = matches!(
+            &self.active_popup,
+            Some(ActivePopupDom::Popover { handle, kind })
+                if handle.id() == pid && matches!(kind.as_ref(), ActivePopoverKind::FilterPanel(_))
+        );
+        let matches_active = matches!(
+            &self.active_popup,
+            Some(ActivePopupDom::Popover { handle, .. }) if handle.id() == pid
+        );
+        if matches_active {
+            if is_filter {
+                window.set_a11y_expanded(self.filter_btn, Some(false));
+            }
+            self.active_popup = None;
+        }
     }
 
     pub fn sync_popup_dismissed(&mut self, window: &Window) -> bool {
@@ -2425,9 +2533,8 @@ impl ForceOrderView {
         ui: &mut UiContext<'_>,
         lang: &LanguageState,
         config: &ForceOrderConfig,
-        available_venues: &[VenueId],
     ) {
-        self.close_popup(ui.window);
+        self.close_popup_immediately(ui.window);
         let theme = ui.theme.clone();
         let div = theme.palette.divider;
         let muted = theme.palette.text_muted;
@@ -2444,7 +2551,6 @@ impl ForceOrderView {
         self.active_mode = config.display_mode;
         self.audio_enabled = config.audio_enabled;
 
-        let control_h = filter_control_height(&theme);
         ui.set_a11y(
             self.body_root,
             accesskit::Role::Grid,
@@ -2467,34 +2573,14 @@ impl ForceOrderView {
         self.mode_seg = mode_seg;
         self.mode_glyphs = mode_glyphs;
 
-        let _ = ui.window.set_layout_style(
-            self.search_wrap,
-            search_wrap_layout(control_h, self.search_shown),
-        );
-        ui.clear_children(self.search_wrap);
-        let has_coin = !config.coin_filter.is_empty();
-        let (search_text_node, clear_coin_btn) = mount_search_controls(
-            ui,
-            self.search_wrap,
-            control_h,
-            lang,
-            config.coin_filter.as_str(),
-            has_coin,
-            Rc::clone(&self.actions),
-        );
-        self.search_text_node = search_text_node;
-        self.clear_coin_btn = clear_coin_btn;
-        self.clear_coin_visible = has_coin;
-
-        let _ = ui.window.set_layout_style(
-            self.venue_btn,
-            filter_trigger_layout(VENUE_BTN_WIDTH_PX, control_h),
-        );
-        let _ = ui.window.set_layout_style(
-            self.notional_btn,
-            filter_trigger_layout(NOTIONAL_BTN_WIDTH_PX, control_h),
-        );
-        let _ = self.sync_filter_bar_overflow(ui.window, &theme);
+        ui.clear_children(self.filter_right);
+        let count = config.active_filter_count();
+        let (filter_btn, filter_icon, filter_count_label) =
+            mount_filter_button(ui, self.filter_right, lang, count, Rc::clone(&self.actions));
+        self.filter_btn = filter_btn;
+        self.filter_icon = filter_icon;
+        self.filter_count_label = filter_count_label;
+        self.last_filter_count = count;
 
         ui.clear_children(self.window_select_slot);
         self.window_btn = mount_window_select(
@@ -2627,7 +2713,7 @@ impl ForceOrderView {
                 .with_radius(theme.radius.base),
         );
 
-        self.sync_filter_bar(ui.window, &theme, lang, config, available_venues, true);
+        self.sync_filter_bar(ui.window, &theme, lang, config, true);
 
         let row_h = logical_row_height(&theme);
         restyle_stream_pool(ui.window, &theme, &mut self.primary, row_h);
@@ -2636,7 +2722,7 @@ impl ForceOrderView {
     }
 
     pub fn unmount(&mut self, window: &mut Window) {
-        self.close_popup(window);
+        self.close_popup_immediately(window);
     }
 }
 
@@ -2738,107 +2824,426 @@ fn mount_mode_segmented(
     (handle, glyphs)
 }
 
-fn mount_search_controls(
+fn compute_popover_venues(available: &[VenueId], selected: &[VenueId]) -> Vec<VenueId> {
+    let mut out = Vec::with_capacity(available.len() + selected.len());
+    out.extend_from_slice(available);
+    out.extend_from_slice(selected);
+    out.sort_unstable();
+    out.dedup();
+    out
+}
+
+fn selected_venue_indices(popover_venues: &[VenueId], selected_venues: &[VenueId]) -> Vec<usize> {
+    selected_venues
+        .iter()
+        .filter_map(|v| popover_venues.binary_search(v).ok())
+        .collect()
+}
+
+fn filter_button_a11y_text(lang: &LanguageState, count: usize) -> SmolStr {
+    if count > 0 {
+        t!(
+            lang.translate(),
+            "widget.force_order.filter_button_count",
+            count = count
+        )
+    } else {
+        lang.text("widget.force_order.filter_button")
+    }
+}
+
+fn filter_count_text_style(theme: &Theme) -> TextStyle {
+    let mut ts = theme
+        .text_style(TextRole::CompactLabel, theme.palette.accent)
+        .tabular();
+    ts.wrap = TextWrap::NoWrap;
+    ts.max_lines = Some(1);
+    ts
+}
+
+fn apply_filter_button_style(window: &mut Window, theme: &Theme, btn: NodeId, active: bool) {
+    let p = theme.palette;
+    let m = theme.motion;
+    let (bg, border) = if active {
+        (p.accent_soft, Some(p.accent_border))
+    } else {
+        (Color::TRANSPARENT, None)
+    };
+    let mut vis = VisualStyle::default()
+        .with_background(bg)
+        .with_radius(theme.radius.base);
+    if let Some(bc) = border {
+        vis = vis.with_border(px(1.0), bc);
+    }
+    let _ = window.set_visual_style(btn, vis);
+    let hover_bg = if bg.is_transparent() {
+        p.hover_veil
+    } else {
+        blend_over(p.hover_veil, bg)
+    };
+    let press_bg = if bg.is_transparent() {
+        p.active_veil
+    } else {
+        blend_over(p.active_veil, bg)
+    };
+    let st = NodeStateStyle::default()
+        .with_rest(StateStyleTarget {
+            fill: Some(bg),
+            border_color: border,
+            scale: Some(1.0),
+            ..Default::default()
+        })
+        .with_hover(StateStyleTarget {
+            fill: Some(hover_bg),
+            border_color: border,
+            scale: Some(1.0),
+            ..Default::default()
+        })
+        .with_pressed(StateStyleTarget {
+            fill: Some(press_bg),
+            border_color: border,
+            scale: Some(m.press_scale),
+            ..Default::default()
+        })
+        .with_focus_ring(theme.focus_ring())
+        .with_durations(m.hover_duration_s, m.press_duration_s);
+    window.set_state_style(btn, st);
+}
+
+fn mount_filter_button(
     ui: &mut UiContext<'_>,
-    search_wrap: NodeId,
-    control_h: f32,
+    parent: NodeId,
     lang: &LanguageState,
-    initial_query: &str,
-    clear_visible: bool,
+    count: usize,
     actions: Rc<RefCell<Vec<ViewAction>>>,
-) -> (NodeId, NodeId) {
+) -> (NodeId, NodeId, NodeId) {
     let theme = ui.theme.clone();
     let p = theme.palette;
-    let q_coin_change = Rc::clone(&actions);
-    let q_coin_submit = Rc::clone(&actions);
-    let search_handle = TextInput::new(initial_query)
-        .placeholder(lang.text("widget.force_order.coin_placeholder"))
-        .size(ControlSize::Xs)
-        .leading_icon(IconName::Search)
-        .a11y_label(lang.text("widget.force_order.coin_placeholder"))
-        .mount_with(
-            ui,
-            search_wrap,
-            move |next| {
-                q_coin_change
-                    .borrow_mut()
-                    .push(ViewAction::SetCoinFilter(next));
-            },
-            move |val| {
-                q_coin_submit
-                    .borrow_mut()
-                    .push(ViewAction::SetCoinFilter(val));
-            },
-        );
-    let search_box = search_handle.root();
-    let search_text_node = search_handle.text_node();
-    let _ = ui.window.set_layout_style(
-        search_box,
-        LayoutStyle::default()
-            .row()
-            .fill()
-            .min_width(px(0.0))
-            .padding(LogicalEdges {
-                left: px(6.0),
-                right: px(20.0),
-                top: px(0.0),
-                bottom: px(0.0),
-            })
-            .align_center()
-            .gap(px(4.0), px(0.0))
-            .overflow_hidden(),
-    );
-    let q_esc = Rc::clone(&actions);
-    ui.window
-        .on_event(search_text_node, EventPhase::Target, move |ev, _| {
-            if let RoutedEvent::KeyDown {
-                key: KeyCode::Escape,
-                ..
-            } = ev.event
-            {
-                q_esc.borrow_mut().push(ViewAction::ClearCoinFilter);
-                return Propagation::Stop;
-            }
-            Propagation::Continue
-        });
+    let control_h = filter_control_height(&theme);
+    let active = count > 0;
+    let tip = filter_button_a11y_text(lang, count);
 
-    let clear_top = ((control_h - 18.0) * 0.5).max(1.0);
-    let clear_coin_btn = ui.mount_box(
-        search_wrap,
+    let btn = ui.mount_box(
+        parent,
         LayoutStyle::default()
             .row()
-            .absolute()
-            .inset_right_top(px(2.0), px(clear_top))
-            .size(px(18.0), px(18.0))
+            .height(px(control_h))
+            .flex_shrink(0.0)
+            .padding(LogicalEdges::xy(theme.spacing.sm, px(0.0)))
             .align_center()
             .justify_center()
+            .gap(theme.spacing.xs, px(0.0))
             .overflow_hidden(),
-        VisualStyle::default()
-            .with_radius(theme.radius.base)
-            .with_opacity(if clear_visible { 1.0 } else { 0.0 }),
+        VisualStyle::default().with_radius(theme.radius.base),
     );
-    ui.set_local_layer(clear_coin_btn, LocalLayer::Raised);
-    ui.window
-        .set_pointer_transparent(clear_coin_btn, !clear_visible);
-    ui.set_a11y(
-        clear_coin_btn,
-        accesskit::Role::Button,
-        lang.text("widget.force_order.clear_filters"),
-        None,
-    );
-    ui.set_a11y_hidden(clear_coin_btn, !clear_visible);
-    ui.set_cursor(clear_coin_btn, Cursor::Pointer);
-    let q_clear = Rc::clone(&actions);
-    wire_click_handler(ui, clear_coin_btn, false, move || {
-        q_clear.borrow_mut().push(ViewAction::ClearCoinFilter);
+    apply_filter_button_style(ui.window, &theme, btn, active);
+    ui.set_a11y(btn, accesskit::Role::Button, tip.clone(), None);
+    ui.set_a11y_expanded(btn, Some(false));
+    ui.set_tooltip(btn, tip);
+    ui.set_focusable(btn, FocusPolicy::TabStop);
+    ui.set_cursor(btn, Cursor::Pointer);
+    wire_click_handler(ui, btn, false, move || {
+        actions.borrow_mut().push(ViewAction::ToggleFilterPopover);
     });
-    let clear_ic = Icon::new(IconName::Close)
-        .size(px(10.0))
-        .color(p.text_muted)
-        .mount(ui, clear_coin_btn);
-    ui.window.set_pointer_transparent(clear_ic, true);
-    ui.set_a11y_hidden(clear_ic, true);
-    (search_text_node, clear_coin_btn)
+
+    let icon_fg = if active { p.accent } else { p.text_secondary };
+    let icon = Icon::new(IconName::Filter)
+        .size(IconSize::Xs.px())
+        .color(icon_fg)
+        .mount(ui, btn);
+    ui.window.set_pointer_transparent(icon, true);
+    ui.set_a11y_hidden(icon, true);
+
+    let count_text = if active {
+        format_smolstr!("{count}")
+    } else {
+        SmolStr::new_static("")
+    };
+    let count_layout = if active {
+        LayoutStyle::default().flex_shrink(0.0)
+    } else {
+        LayoutStyle::default().display_none()
+    };
+    let count_label = ui.mount_text_styled(
+        btn,
+        count_text,
+        filter_count_text_style(&theme),
+        count_layout,
+    );
+    ui.window.set_pointer_transparent(count_label, true);
+    ui.set_a11y_hidden(count_label, true);
+
+    (btn, icon, count_label)
+}
+
+fn symbol_section_title(lang: &LanguageState, count: usize) -> SmolStr {
+    if count == 0 {
+        lang.text("widget.force_order.filter_symbol_label")
+    } else {
+        t!(
+            lang.translate(),
+            "widget.force_order.filter_symbol_label_count",
+            count = count
+        )
+    }
+}
+
+fn symbol_empty_layout(visible: bool) -> LayoutStyle {
+    let base = LayoutStyle::default()
+        .flex_grow(1.0)
+        .min_width(px(0.0))
+        .overflow_hidden();
+    if visible { base } else { base.display_none() }
+}
+
+fn symbol_chip_layout(visible: bool) -> LayoutStyle {
+    if visible {
+        LayoutStyle::default()
+            .row()
+            .height(px(22.0))
+            .padding(LogicalEdges::xy(px(6.0), px(0.0)))
+            .align_center()
+            .gap(px(4.0), px(0.0))
+            .flex_shrink(1.0)
+            .min_width(px(0.0))
+            .max_size(px(CHIP_MAX_WIDTH_PX), px(22.0))
+            .overflow_hidden()
+    } else {
+        LayoutStyle::default().display_none()
+    }
+}
+
+fn symbol_chip_visual(theme: &Theme, offline: bool) -> (VisualStyle, Color, Color) {
+    let p = theme.palette;
+    let (bg, border, text_col, icon_col) = if offline {
+        (p.warning_soft, p.warning_border, p.warning, p.warning)
+    } else {
+        (
+            p.control_subtle,
+            p.border_subtle,
+            p.text_primary,
+            p.text_muted,
+        )
+    };
+    (
+        VisualStyle::default()
+            .with_background(bg)
+            .with_border(px(1.0), border)
+            .with_radius(theme.radius.base),
+        text_col,
+        icon_col,
+    )
+}
+
+fn chip_label_text_style(theme: &Theme, color: Color) -> TextStyle {
+    let mut ts = theme.text_style(TextRole::CompactLabel, color);
+    ts.align = TextAlign::Start;
+    ts.wrap = TextWrap::NoWrap;
+    ts.overflow = TextOverflow::Ellipsis;
+    ts.max_lines = Some(1);
+    ts
+}
+
+fn mount_symbol_chip_slot(
+    ui: &mut UiContext<'_>,
+    parent: NodeId,
+    initial_sym: Option<&SmolStr>,
+    offline: bool,
+    remove_a11y: SmolStr,
+    actions: Rc<RefCell<Vec<ViewAction>>>,
+) -> SymbolChipSlot {
+    let theme = ui.theme.clone();
+    let visible = initial_sym.is_some();
+    let (vis, text_col, icon_col) = symbol_chip_visual(&theme, offline);
+    let root = ui.mount_box(parent, symbol_chip_layout(visible), vis);
+
+    let text = initial_sym
+        .cloned()
+        .unwrap_or_else(|| SmolStr::new_static(""));
+    let label = ui.mount_text_styled(
+        root,
+        text.clone(),
+        chip_label_text_style(&theme, text_col),
+        LayoutStyle::default()
+            .flex_shrink(1.0)
+            .min_width(px(0.0))
+            .overflow_hidden(),
+    );
+    ui.window.set_pointer_transparent(label, true);
+    ui.set_a11y_hidden(label, true);
+
+    let remove_btn = ui.mount_box(
+        root,
+        LayoutStyle::default()
+            .row()
+            .size(px(14.0), px(14.0))
+            .align_center()
+            .justify_center()
+            .flex_shrink(0.0)
+            .overflow_hidden(),
+        VisualStyle::default().with_radius(theme.radius.base),
+    );
+    ui.set_a11y(remove_btn, accesskit::Role::Button, remove_a11y, None);
+    ui.set_focusable(remove_btn, FocusPolicy::TabStop);
+    ui.set_cursor(remove_btn, Cursor::Pointer);
+    attach_button_motion(ui, remove_btn, Color::TRANSPARENT, None, false);
+
+    let remove_icon = Icon::new(IconName::Close)
+        .size(IconSize::Xs.px())
+        .color(icon_col)
+        .mount(ui, remove_btn);
+    ui.window.set_pointer_transparent(remove_icon, true);
+    ui.set_a11y_hidden(remove_icon, true);
+
+    let symbol_cell = Rc::new(RefCell::new(initial_sym.cloned()));
+    let sym_cb = Rc::clone(&symbol_cell);
+    wire_click_handler(ui, remove_btn, false, move || {
+        if let Some(sym) = sym_cb.borrow().as_ref().cloned() {
+            actions
+                .borrow_mut()
+                .push(ViewAction::RemoveSelectedSymbol(sym));
+        }
+    });
+
+    SymbolChipSlot {
+        root,
+        label,
+        remove_btn,
+        remove_icon,
+        symbol: symbol_cell,
+        visible,
+        last_sym: text,
+        last_offline: offline,
+    }
+}
+
+fn sync_symbol_chip_slot(
+    window: &mut Window,
+    theme: &Theme,
+    slot: &mut SymbolChipSlot,
+    sym: Option<&SmolStr>,
+    offline: bool,
+) {
+    let next_visible = sym.is_some();
+    if slot.visible != next_visible {
+        slot.visible = next_visible;
+        let _ = window.set_layout_style(slot.root, symbol_chip_layout(next_visible));
+    }
+    let Some(sym) = sym else {
+        *slot.symbol.borrow_mut() = None;
+        slot.last_sym = SmolStr::new_static("");
+        return;
+    };
+
+    if slot.last_sym != *sym || slot.last_offline != offline {
+        *slot.symbol.borrow_mut() = Some(sym.clone());
+        slot.last_sym = sym.clone();
+        slot.last_offline = offline;
+        let (vis, text_col, icon_col) = symbol_chip_visual(theme, offline);
+        let _ = window.set_visual_style(slot.root, vis);
+        window.set_text_content(
+            slot.label,
+            TextContent {
+                text: sym.clone(),
+                spans: Vec::new(),
+                style_override: Some(chip_label_text_style(theme, text_col)),
+                version: 1,
+            },
+        );
+        Icon::new(IconName::Close)
+            .size(IconSize::Xs.px())
+            .color(icon_col)
+            .update_node(window, slot.remove_icon, icon_col);
+    }
+}
+
+fn overflow_badge_layout(visible: bool) -> LayoutStyle {
+    if visible {
+        LayoutStyle::default()
+            .row()
+            .height(px(20.0))
+            .padding(LogicalEdges::xy(px(6.0), px(0.0)))
+            .align_center()
+            .justify_center()
+            .flex_shrink(0.0)
+    } else {
+        LayoutStyle::default().display_none()
+    }
+}
+
+fn overflow_badge_text_style(theme: &Theme) -> TextStyle {
+    let mut ts = theme
+        .text_style(TextRole::CompactLabel, theme.palette.text_secondary)
+        .tabular();
+    ts.wrap = TextWrap::NoWrap;
+    ts.max_lines = Some(1);
+    ts
+}
+
+fn mount_symbol_overflow_badge(
+    ui: &mut UiContext<'_>,
+    parent: NodeId,
+    extra_count: usize,
+    actions: Rc<RefCell<Vec<ViewAction>>>,
+) -> SymbolOverflowBadge {
+    let theme = ui.theme.clone();
+    let p = theme.palette;
+    let visible = extra_count > 0;
+    let text = if visible {
+        format_smolstr!("+{extra_count}")
+    } else {
+        SmolStr::new_static("")
+    };
+    let root = ui.mount_box(
+        parent,
+        overflow_badge_layout(visible),
+        VisualStyle::default()
+            .with_background(p.hover_veil)
+            .with_border(px(1.0), p.divider)
+            .with_radius(theme.radius.base),
+    );
+    ui.set_a11y(root, accesskit::Role::Button, text.clone(), None);
+    ui.set_focusable(root, FocusPolicy::TabStop);
+    ui.set_cursor(root, Cursor::Pointer);
+    attach_button_motion(ui, root, p.hover_veil, Some(p.divider), false);
+    wire_click_handler(ui, root, false, move || {
+        actions.borrow_mut().push(ViewAction::OpenSymbolPicker);
+    });
+    let label = ui.mount_text_styled(
+        root,
+        text,
+        overflow_badge_text_style(&theme),
+        LayoutStyle::default(),
+    );
+    ui.window.set_pointer_transparent(label, true);
+    ui.set_a11y_hidden(label, true);
+
+    SymbolOverflowBadge {
+        root,
+        label,
+        visible,
+        last_count: extra_count,
+    }
+}
+
+fn sync_symbol_overflow_badge(
+    window: &mut Window,
+    badge: &mut SymbolOverflowBadge,
+    extra_count: usize,
+) {
+    let next_visible = extra_count > 0;
+    if badge.visible != next_visible {
+        badge.visible = next_visible;
+        let _ = window.set_layout_style(badge.root, overflow_badge_layout(next_visible));
+    }
+    if next_visible && badge.last_count != extra_count {
+        badge.last_count = extra_count;
+        let text = format_smolstr!("+{extra_count}");
+        window.set_a11y_label(badge.root, text.clone());
+        let _ = window.set_text(badge.label, text);
+    } else if !next_visible {
+        badge.last_count = 0;
+    }
 }
 
 fn mount_window_select(
@@ -2894,105 +3299,6 @@ fn filter_bar_layout(theme: &Theme) -> LayoutStyle {
         .justify_between()
         .gap(px(FILTER_BAR_GAP_PX), px(0.0))
         .overflow_hidden()
-}
-
-fn search_wrap_layout(control_h: f32, shown: bool) -> LayoutStyle {
-    let base = LayoutStyle::default()
-        .row()
-        .flex_grow(1.0)
-        .flex_basis(px(0.0))
-        .min_width(px(SEARCH_MIN_WIDTH_PX))
-        .height(px(control_h))
-        .relative()
-        .align_center()
-        .overflow_hidden();
-    if shown { base } else { base.display_none() }
-}
-
-fn filter_trigger_layout(width: f32, control_h: f32) -> LayoutStyle {
-    LayoutStyle::default()
-        .row()
-        .width(px(width))
-        .height(px(control_h))
-        .flex_shrink(0.0)
-        .padding(LogicalEdges::xy(px(6.0), px(0.0)))
-        .align_center()
-        .gap(px(4.0), px(0.0))
-        .overflow_hidden()
-}
-
-fn mount_filter_trigger(
-    ui: &mut UiContext<'_>,
-    parent: NodeId,
-    width: f32,
-    control_h: f32,
-    a11y_label: SmolStr,
-    actions: Rc<RefCell<Vec<ViewAction>>>,
-    action: ViewAction,
-) -> NodeId {
-    let btn = ui.mount_box(
-        parent,
-        filter_trigger_layout(width, control_h),
-        VisualStyle::default()
-            .with_background(ui.theme.palette.control_subtle)
-            .with_border(px(1.0), ui.theme.palette.divider)
-            .with_radius(ui.theme.radius.base),
-    );
-    ui.set_a11y(btn, accesskit::Role::ComboBox, a11y_label, None);
-    ui.set_focusable(btn, FocusPolicy::TabStop);
-    ui.set_cursor(btn, Cursor::Pointer);
-    attach_button_motion(
-        ui,
-        btn,
-        ui.theme.palette.control_subtle,
-        Some(ui.theme.palette.divider),
-        false,
-    );
-    wire_click_handler(ui, btn, false, move || {
-        actions.borrow_mut().push(action.clone());
-    });
-    btn
-}
-
-fn apply_trigger_style(window: &mut Window, theme: &Theme, btn: NodeId, active: bool) {
-    let p = theme.palette;
-    let bg = if active {
-        p.accent_soft
-    } else {
-        p.control_subtle
-    };
-    let border = if active { p.accent_border } else { p.divider };
-    let _ = window.set_visual_style(
-        btn,
-        VisualStyle::default()
-            .with_background(bg)
-            .with_border(px(1.0), border)
-            .with_radius(theme.radius.base),
-    );
-    let hover_bg = blend_over(p.hover_veil, bg);
-    let press_bg = blend_over(p.active_veil, bg);
-    let st = NodeStateStyle::default()
-        .with_rest(
-            StateStyleTarget::default()
-                .with_fill(bg)
-                .with_border_color(border)
-                .with_scale(1.0),
-        )
-        .with_hover(
-            StateStyleTarget::default()
-                .with_fill(hover_bg)
-                .with_border_color(border)
-                .with_scale(1.0),
-        )
-        .with_pressed(
-            StateStyleTarget::default()
-                .with_fill(press_bg)
-                .with_border_color(border)
-                .with_scale(theme.motion.press_scale),
-        )
-        .with_focus_ring(theme.focus_ring())
-        .with_durations(theme.motion.hover_duration_s, theme.motion.press_duration_s);
-    window.set_state_style(btn, st);
 }
 
 fn mount_popup_item_box(

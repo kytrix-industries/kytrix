@@ -714,23 +714,27 @@ widget:
     badge_short: S
     badge_whale: Whale
     clear_filters: Clear filters
-    coin_placeholder: Filter coin (BTC, ETH)
     context_clear_filters: Clear all filters
     context_copy_symbol: Copy symbol
-    context_filter_coin: 'Filter coin: %{coin}'
+    context_filter_symbol: 'Filter symbol: %{symbol}'
     context_filter_venue: 'Only venue: %{venue}'
     contracts_label: Contracts
     contracts_value: '%{count} contracts (%{size})'
     dominance_meter: Short vs long liquidation dominance
-    empty_all_excluded: All venues excluded by filter
     empty_no_matches: No matching liquidations
     filter_all: All
+    filter_button: Filters
+    filter_button_count: Filters (%{count})
     filter_notional: Minimum notional filter
+    filter_notional_label: Min value
+    filter_reset_all: Reset all
+    filter_symbol_all: All perpetual symbols
+    filter_symbol_label: Perpetual symbols
+    filter_symbol_label_count: Perpetual symbols (%{count})
+    filter_symbol_select: Select
     filter_venue: Venue filter
     filter_venue_all: All venues
-    filter_venue_count: '%{enabled}/%{total} venues'
-    filter_venue_none: No venues
-    filter_venue_reset: Select all venues
+    filter_venue_label: Venues
     jump_latest: Latest
     jump_latest_count: 'Latest (+%{count})'
     longs_stream: Long liquidations
@@ -744,6 +748,18 @@ widget:
     shorts_stream: Short liquidations
     side_long_liq: Long liquidated (Sell)
     side_short_liq: Short liquidated (Buy)
+    symbol_offline: Offline
+    symbol_picker_add_matches: Add matches
+    symbol_picker_available: Available (%{count})
+    symbol_picker_cancel: Cancel
+    symbol_picker_clear: Clear
+    symbol_picker_confirm: Confirm
+    symbol_picker_empty_available: No matching symbols
+    symbol_picker_empty_selected: No symbols selected
+    symbol_picker_search_available: Search available symbols...
+    symbol_picker_search_selected: Search selected symbols...
+    symbol_picker_selected: Selected (%{count})
+    symbol_picker_title: Filter Perpetual Symbols
     table: Live force orders from %{markets}
     venue: Venue
     window_15m: 15m

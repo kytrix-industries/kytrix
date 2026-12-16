@@ -714,23 +714,27 @@ widget:
     badge_short: 空
     badge_whale: 巨鲸
     clear_filters: 清除筛选
-    coin_placeholder: 筛选币种 (BTC, ETH)
     context_clear_filters: 清除全部筛选
     context_copy_symbol: 复制标的代码
-    context_filter_coin: '仅看该币种：%{coin}'
+    context_filter_symbol: '仅看该标的：%{symbol}'
     context_filter_venue: '仅看该交易所：%{venue}'
     contracts_label: 原始张数
     contracts_value: '%{count} 张 (%{size})'
     dominance_meter: 爆空与爆多金额占比
-    empty_all_excluded: 已排除全部交易所，请调整筛选
     empty_no_matches: 无匹配的强平订单
     filter_all: 全部
+    filter_button: 筛选
+    filter_button_count: 筛选 (%{count})
     filter_notional: 最小名义价值过滤
+    filter_notional_label: 最小金额
+    filter_reset_all: 重置全部
+    filter_symbol_all: 全部永续标的
+    filter_symbol_label: 永续标的
+    filter_symbol_label_count: 永续标的 (%{count})
+    filter_symbol_select: 选择
     filter_venue: 交易所筛选
     filter_venue_all: 全部所
-    filter_venue_count: '%{enabled}/%{total} 所'
-    filter_venue_none: 未选所
-    filter_venue_reset: 全选交易所
+    filter_venue_label: 交易所
     jump_latest: 最新
     jump_latest_count: '最新 (+%{count})'
     longs_stream: 爆多（强平卖）
@@ -744,6 +748,18 @@ widget:
     shorts_stream: 爆空（强平买）
     side_long_liq: 爆多（强平卖出）
     side_short_liq: 爆空（强平买入）
+    symbol_offline: 离线
+    symbol_picker_add_matches: 添加匹配项
+    symbol_picker_available: 可选 (%{count})
+    symbol_picker_cancel: 取消
+    symbol_picker_clear: 清空
+    symbol_picker_confirm: 确定
+    symbol_picker_empty_available: 无匹配标的
+    symbol_picker_empty_selected: 暂未添加标的
+    symbol_picker_search_available: 搜索可选标的...
+    symbol_picker_search_selected: 搜索已选标的...
+    symbol_picker_selected: 已选 (%{count})
+    symbol_picker_title: 筛选永续标的
     table: 来自 %{markets} 的实时强平订单
     venue: 交易所
     window_15m: 15m
