@@ -1120,21 +1120,40 @@ widget:
   perpetual_statistics:
     account_ratio: Account Ratio
     amount: Amount
+    buy_sell_ratio: B/S
+    buy_share: Buy%
     buy_volume: Buy Volume
     chart: Perpetual statistics chart
     contracts_unit: Contracts
+    countdown: Refresh countdown
+    cvd: CVD
     interval: Statistics interval
+    jump_to_latest: Jump to latest
     long_accounts: Long Accounts
     long_positions: Long Positions
+    mean: Mean
+    mode_delta_cvd: Delta & CVD
+    mode_ratio: Ratio
+    mode_share: Share
+    mode_volume: Volume
+    net_delta: Net
+    oi_delta: Delta
     outcome_tokens_unit: Outcome tokens
+    position_ratio: Position Ratio
+    price_overlay: Price
+    range_change: Range
+    range_hl: H/L
     refresh_now: Refresh statistics now
     select_instrument: Select instrument
     select_instrument_prompt: Select a perpetual instrument to view statistics
     sell_volume: Sell Volume
     short_accounts: Short Accounts
     short_positions: Short Positions
-    position_ratio: Position Ratio
+    toggle_price_overlay: Toggle price overlay
+    unit_coin: Coin
+    unit_usd: USD
     value: Value
+    view_mode: Chart display mode
     volume: Volume
   x:
     account_id: 'X user ID: %{id}'

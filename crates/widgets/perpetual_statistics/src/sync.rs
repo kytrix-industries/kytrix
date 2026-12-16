@@ -1,9 +1,9 @@
 use std::{sync::Arc, time::Duration};
 
-use data_core::LocalizedError as _;
+use data_core::{LocalizedError as _, UnixMillis};
 use market_model::{
-    CatalogReader, InstrumentKind, InstrumentSelection, ListingKey, MarketDataSource, MarketError,
-    QuantityKind, StatisticsTimeFrame, StatsQuery,
+    Adjustment, CandleQuery, CatalogReader, InstrumentKind, InstrumentSelection, ListingKey,
+    MarketDataSource, MarketError, QuantityKind, StatisticsTimeFrame, StatsQuery,
 };
 use smol_str::SmolStr;
 use thiserror::Error;
@@ -15,27 +15,13 @@ use tokio_util::sync::CancellationToken;
 use widget::prelude::*;
 
 use crate::model::{
-    ListingMeta, MetricKind, POINT_LIMIT, QuantityUnitLabel, StatisticsSeries,
-    normalize_long_short_ratio, normalize_open_interest, normalize_taker_volume,
+    AlignedPriceSeries, FETCH_LIMIT, ListingMeta, MetricKind, QuantityUnitLabel, StatisticsStore,
+    align_candles_to_timestamps, normalize_long_short_ratio, normalize_open_interest,
+    normalize_taker_volume, stats_timeframe_ms, stats_timeframe_to_candle_timeframe,
 };
 
 pub const REFRESH_INTERVAL: Duration = Duration::from_secs(60);
 pub const ATTEMPT_TIMEOUT: Duration = Duration::from_secs(5);
-
-fn next_countdown_delay(remaining: Duration) -> Duration {
-    let total_secs = remaining.as_millis().div_ceil(1_000) as u64;
-    if total_secs > 15 {
-        let rem = total_secs % 10;
-        let wait_secs = if rem == 0 { 10 } else { rem };
-        Duration::from_secs(wait_secs)
-    } else if total_secs > 5 {
-        let rem = total_secs % 5;
-        let wait_secs = if rem == 0 { 5 } else { rem };
-        Duration::from_secs(wait_secs)
-    } else {
-        Duration::from_secs(1)
-    }
-}
 
 #[derive(Clone, Debug, PartialEq, Eq, Error)]
 pub enum StatisticsError {
@@ -100,10 +86,12 @@ impl StatisticsError {
 pub enum PollEvent {
     Refreshing,
     Snapshot {
-        series: StatisticsSeries,
+        store: Arc<StatisticsStore>,
+        prices: Option<Arc<AlignedPriceSeries>>,
         meta: Option<ListingMeta>,
         next_refresh_secs: u64,
     },
+    PriceOverlay(Option<Arc<AlignedPriceSeries>>),
     CountdownTick(u64),
     Failed(StatisticsError),
 }
@@ -111,6 +99,7 @@ pub enum PollEvent {
 #[derive(Clone, Copy, Debug)]
 pub enum PollCommand {
     RefreshNow,
+    SetPriceOverlay(bool),
 }
 
 pub fn resolve_listing_meta(
@@ -170,11 +159,11 @@ async fn fetch_metric(
     metric: MetricKind,
     listing: &ListingKey,
     timeframe: StatisticsTimeFrame,
-) -> Result<StatisticsSeries, MarketError> {
+) -> Result<Arc<StatisticsStore>, MarketError> {
     let query = StatsQuery {
         listing: listing.clone(),
         timeframe,
-        limit: usize::from(POINT_LIMIT),
+        limit: FETCH_LIMIT,
     };
     match metric {
         MetricKind::OpenInterest => normalize_open_interest(market.open_interest(query).await?),
@@ -191,11 +180,116 @@ async fn fetch_metric(
     }
 }
 
+async fn fetch_aligned_prices(
+    market: &dyn MarketDataSource,
+    listing: &ListingKey,
+    timeframe: StatisticsTimeFrame,
+    store: &StatisticsStore,
+) -> Option<Arc<AlignedPriceSeries>> {
+    let timestamps = store.timestamps();
+    let (&first_ts, &last_ts) = timestamps.first().zip(timestamps.last())?;
+    let tf_ms = stats_timeframe_ms(timeframe);
+    let query = CandleQuery {
+        listing: listing.clone(),
+        timeframe: stats_timeframe_to_candle_timeframe(timeframe),
+        adjustment: Adjustment::None,
+        start: UnixMillis::new(first_ts),
+        end: UnixMillis::new(last_ts.saturating_add(tf_ms)),
+        limit: store.len().saturating_add(2),
+    };
+    let candles = timeout(ATTEMPT_TIMEOUT, market.candles(query))
+        .await
+        .ok()?
+        .ok()?;
+    Some(Arc::new(align_candles_to_timestamps(
+        timestamps, &candles, tf_ms,
+    )))
+}
+
+fn drain_price_control_commands(
+    commands: &mut mpsc::Receiver<PollCommand>,
+    price_overlay_enabled: &mut bool,
+) -> Option<bool> {
+    let mut refresh_requested = false;
+    loop {
+        match commands.try_recv() {
+            Ok(PollCommand::SetPriceOverlay(enabled)) => {
+                *price_overlay_enabled = enabled;
+            }
+            Ok(PollCommand::RefreshNow) => {
+                refresh_requested = true;
+            }
+            Err(mpsc::error::TryRecvError::Empty) => return Some(refresh_requested),
+            Err(mpsc::error::TryRecvError::Disconnected) => return None,
+        }
+    }
+}
+
+async fn fetch_prices_with_control(
+    market: &dyn MarketDataSource,
+    listing: &ListingKey,
+    timeframe: StatisticsTimeFrame,
+    store: &StatisticsStore,
+    cancel: &CancellationToken,
+    commands: &mut mpsc::Receiver<PollCommand>,
+    price_overlay_enabled: &mut bool,
+) -> Option<PriceFetchResult> {
+    if drain_price_control_commands(commands, price_overlay_enabled)? {
+        return Some(PriceFetchResult::InterruptedByRefresh);
+    }
+    if !*price_overlay_enabled || store.is_empty() {
+        return Some(PriceFetchResult::Ready(None));
+    }
+    let fut = fetch_aligned_prices(market, listing, timeframe, store);
+    tokio::pin!(fut);
+    loop {
+        tokio::select! {
+            biased;
+            () = cancel.cancelled() => return None,
+            cmd = commands.recv() => {
+                match cmd {
+                    Some(PollCommand::SetPriceOverlay(enabled)) => {
+                        *price_overlay_enabled = enabled;
+                        if drain_price_control_commands(commands, price_overlay_enabled)? {
+                            return Some(PriceFetchResult::InterruptedByRefresh);
+                        }
+                        if !*price_overlay_enabled {
+                            return Some(PriceFetchResult::Ready(None));
+                        }
+                    }
+                    Some(PollCommand::RefreshNow) => {
+                        return Some(PriceFetchResult::InterruptedByRefresh);
+                    }
+                    None => return None,
+                }
+            }
+            res = &mut fut => {
+                if cancel.is_cancelled() {
+                    return None;
+                }
+                if drain_price_control_commands(commands, price_overlay_enabled)? {
+                    return Some(PriceFetchResult::InterruptedByRefresh);
+                }
+                if !*price_overlay_enabled {
+                    return Some(PriceFetchResult::Ready(None));
+                }
+                return Some(PriceFetchResult::Ready(res));
+            }
+        }
+    }
+}
+
+enum PriceFetchResult {
+    Ready(Option<Arc<AlignedPriceSeries>>),
+    InterruptedByRefresh,
+}
+
 pub struct PollParams {
     pub metric: MetricKind,
     pub listing: ListingKey,
     pub timeframe: StatisticsTimeFrame,
     pub initial_meta: Option<ListingMeta>,
+    pub show_price_overlay: bool,
 }
 
 pub async fn run_statistics_poller(
@@ -211,7 +305,11 @@ pub async fn run_statistics_poller(
         listing,
         timeframe,
         mut initial_meta,
+        show_price_overlay,
     } = params;
+    let mut price_overlay_enabled = show_price_overlay;
+    let mut last_store: Option<Arc<StatisticsStore>> = None;
+
     loop {
         if cancel.is_cancelled() {
             return;
@@ -227,17 +325,76 @@ pub async fn run_statistics_poller(
                 initial_meta = Some(meta);
             }
         }
-        let outcome = tokio::select! {
-            biased;
-            () = cancel.cancelled() => return,
-            res = timeout(ATTEMPT_TIMEOUT, fetch_metric(market.as_ref(), metric, &listing, timeframe)) => res,
+
+        let fetch_fut = timeout(
+            ATTEMPT_TIMEOUT,
+            fetch_metric(market.as_ref(), metric, &listing, timeframe),
+        );
+        tokio::pin!(fetch_fut);
+        let outcome = loop {
+            tokio::select! {
+                biased;
+                () = cancel.cancelled() => return,
+                cmd = commands.recv() => {
+                    match cmd {
+                        Some(PollCommand::SetPriceOverlay(enabled)) => {
+                            price_overlay_enabled = enabled;
+                            if !enabled
+                                && sender.send_event(PollEvent::PriceOverlay(None)).await.is_err()
+                            {
+                                return;
+                            }
+                        }
+                        Some(PollCommand::RefreshNow) => {}
+                        None => return,
+                    }
+                }
+                res = &mut fetch_fut => {
+                    if cancel.is_cancelled() {
+                        return;
+                    }
+                    let prev_overlay = price_overlay_enabled;
+                    if drain_price_control_commands(&mut commands, &mut price_overlay_enabled).is_none() {
+                        return;
+                    }
+                    if prev_overlay
+                        && !price_overlay_enabled
+                        && sender.send_event(PollEvent::PriceOverlay(None)).await.is_err()
+                    {
+                        return;
+                    }
+                    break res;
+                }
+            }
         };
+
         let scheduled = match outcome {
-            Ok(Ok(series)) => {
+            Ok(Ok(store)) => {
+                let prices = if price_overlay_enabled && !store.is_empty() {
+                    match fetch_prices_with_control(
+                        market.as_ref(),
+                        &listing,
+                        timeframe,
+                        store.as_ref(),
+                        &cancel,
+                        &mut commands,
+                        &mut price_overlay_enabled,
+                    )
+                    .await
+                    {
+                        Some(PriceFetchResult::Ready(p)) => p,
+                        Some(PriceFetchResult::InterruptedByRefresh) => continue,
+                        None => return,
+                    }
+                } else {
+                    None
+                };
+                last_store = Some(Arc::clone(&store));
                 let next_secs = REFRESH_INTERVAL.as_secs();
                 if sender
                     .send_event(PollEvent::Snapshot {
-                        series,
+                        store,
+                        prices,
                         meta: initial_meta.clone(),
                         next_refresh_secs: next_secs,
                     })
@@ -276,20 +433,57 @@ pub async fn run_statistics_poller(
         if scheduled {
             let deadline = Instant::now() + REFRESH_INTERVAL;
             let mut last_reported = REFRESH_INTERVAL.as_secs();
+            let mut next_tick_secs = last_reported.saturating_sub(1);
             loop {
                 let now = Instant::now();
-                let remaining_dur = deadline.saturating_duration_since(now);
-                if remaining_dur.is_zero() {
+                if now >= deadline {
                     break;
                 }
-                let step = next_countdown_delay(remaining_dur);
-                let wait_until = (now + step).min(deadline);
+                let wait_until = deadline
+                    .checked_sub(Duration::from_secs(next_tick_secs))
+                    .unwrap_or(deadline);
                 tokio::select! {
                     biased;
                     () = cancel.cancelled() => return,
                     cmd = commands.recv() => {
                         match cmd {
                             Some(PollCommand::RefreshNow) => break,
+                            Some(PollCommand::SetPriceOverlay(enabled)) => {
+                                price_overlay_enabled = enabled;
+                                if !enabled {
+                                    if sender
+                                        .send_event(PollEvent::PriceOverlay(None))
+                                        .await
+                                        .is_err()
+                                    {
+                                        return;
+                                    }
+                                } else if let Some(store) = last_store.as_ref() {
+                                    match fetch_prices_with_control(
+                                        market.as_ref(),
+                                        &listing,
+                                        timeframe,
+                                        store.as_ref(),
+                                        &cancel,
+                                        &mut commands,
+                                        &mut price_overlay_enabled,
+                                    )
+                                    .await
+                                    {
+                                        Some(PriceFetchResult::Ready(prices)) => {
+                                            if sender
+                                                .send_event(PollEvent::PriceOverlay(prices))
+                                                .await
+                                                .is_err()
+                                            {
+                                                return;
+                                            }
+                                        }
+                                        Some(PriceFetchResult::InterruptedByRefresh) => break,
+                                        None => return,
+                                    }
+                                }
+                            }
                             None => return,
                         }
                     }
@@ -303,8 +497,9 @@ pub async fn run_statistics_poller(
                             .as_millis()
                             .div_ceil(1_000) as u64;
                         let remaining = remaining.min(REFRESH_INTERVAL.as_secs());
-                        if remaining != last_reported {
+                        if remaining > 0 && remaining < last_reported {
                             last_reported = remaining;
+                            next_tick_secs = remaining.saturating_sub(1);
                             if sender
                                 .send_event(PollEvent::CountdownTick(remaining))
                                 .await
@@ -312,17 +507,58 @@ pub async fn run_statistics_poller(
                             {
                                 return;
                             }
+                        } else {
+                            next_tick_secs = next_tick_secs.saturating_sub(1);
                         }
                     }
                 }
             }
         } else {
-            tokio::select! {
-                biased;
-                () = cancel.cancelled() => return,
-                cmd = commands.recv() => {
-                    if !matches!(cmd, Some(PollCommand::RefreshNow)) {
-                        return;
+            loop {
+                tokio::select! {
+                    biased;
+                    () = cancel.cancelled() => return,
+                    cmd = commands.recv() => {
+                        match cmd {
+                            Some(PollCommand::RefreshNow) => break,
+                            Some(PollCommand::SetPriceOverlay(enabled)) => {
+                                price_overlay_enabled = enabled;
+                                if !enabled {
+                                    if sender
+                                        .send_event(PollEvent::PriceOverlay(None))
+                                        .await
+                                        .is_err()
+                                    {
+                                        return;
+                                    }
+                                } else if let Some(store) = last_store.as_ref() {
+                                    match fetch_prices_with_control(
+                                        market.as_ref(),
+                                        &listing,
+                                        timeframe,
+                                        store.as_ref(),
+                                        &cancel,
+                                        &mut commands,
+                                        &mut price_overlay_enabled,
+                                    )
+                                    .await
+                                    {
+                                        Some(PriceFetchResult::Ready(prices)) => {
+                                            if sender
+                                                .send_event(PollEvent::PriceOverlay(prices))
+                                                .await
+                                                .is_err()
+                                            {
+                                                return;
+                                            }
+                                        }
+                                        Some(PriceFetchResult::InterruptedByRefresh) => break,
+                                        None => return,
+                                    }
+                                }
+                            }
+                            None => return,
+                        }
                     }
                 }
             }

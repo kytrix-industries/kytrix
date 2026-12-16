@@ -19,8 +19,14 @@ ui = { workspace = true }
 widget.workspace = true
 
 [dev-dependencies]
+criterion.workspace = true
 i18n_locales.workspace = true
 market_model = { workspace = true, features = ["test-support"] }
+proptest.workspace = true
 serde_json.workspace = true
 tokio = { workspace = true, features = ["test-util"] }
 widget = { workspace = true, features = ["test-support"] }
+
+[[bench]]
+name = "perpetual_statistics_benchmarks"
+harness = false
