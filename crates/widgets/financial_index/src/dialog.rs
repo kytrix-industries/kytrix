@@ -9,7 +9,7 @@ use smol_str::{SmolStr, format_smolstr};
 use ui::{
     controls::{
         button::{Button, ButtonTone},
-        feedback::{AlertBanner, AlertTone, Badge, BadgeTone, Spinner},
+        feedback::{AlertBanner, AlertTone, Badge, BadgeTone, BrandLoader},
         input::SearchInput,
         overlay::{ModalHandle, ModalPreset, ModalShell},
         virtual_list::{ScrollCallback, VirtualList, VirtualListHandle, VirtualListModel},
@@ -594,7 +594,7 @@ impl IndexSelector {
                         .gap(px(0.0), px(8.0)),
                     VisualStyle::default(),
                 );
-                Spinner::new(px(18.0)).mount(ctx, loading_box);
+                BrandLoader::new(px(32.0)).mount(ctx, loading_box);
                 ctx.mount_text(
                     loading_box,
                     lang.text("widget.financial_index.selector.loading"),

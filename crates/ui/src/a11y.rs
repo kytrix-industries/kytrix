@@ -287,6 +287,7 @@ fn build_single_node(
             NodeKind::Text(_) => Role::Label,
             NodeKind::Image(_) => Role::Image,
             NodeKind::Chart(_) => Role::Canvas,
+            NodeKind::BrandLoader => Role::ProgressIndicator,
         })
     };
     let mut a11y = A11yNode::new(role);

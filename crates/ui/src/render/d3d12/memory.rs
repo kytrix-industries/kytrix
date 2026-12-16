@@ -944,6 +944,7 @@ pub(crate) struct SceneGpuBuffers {
     pub chart_ib: DefaultBuffer,
     pub chart_metas: DefaultBuffer,
     pub chart_glows: DefaultBuffer,
+    pub brand_loaders: DefaultBuffer,
 }
 
 impl SceneGpuBuffers {
@@ -987,6 +988,12 @@ impl SceneGpuBuffers {
                 true,
                 srv_state,
             ),
+            (
+                16 * size_of::<crate::scene::GpuBrandLoader>() as u64,
+                size_of::<crate::scene::GpuBrandLoader>() as u32,
+                true,
+                srv_state,
+            ),
         ];
         let mut bufs = Vec::with_capacity(specs.len());
         for (min_bytes, stride, with_srv, read_state) in specs {
@@ -1010,6 +1017,7 @@ impl SceneGpuBuffers {
             chart_ib: next(),
             chart_metas: next(),
             chart_glows: next(),
+            brand_loaders: next(),
         })
     }
 }

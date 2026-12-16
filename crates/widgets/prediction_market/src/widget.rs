@@ -16,7 +16,7 @@ use time::UtcOffset;
 use ui::{
     controls::{
         button::{Button, ButtonTone, IconButton},
-        feedback::{AlertBanner, AlertTone, Badge, BadgeTone, Spinner},
+        feedback::{AlertBanner, AlertTone, Badge, BadgeTone, BrandLoader},
         scrollbar::{OverlayScrollbar, OverlayScrollbarHandle},
         select::{Select, SelectOption, SelectTone},
     },
@@ -1875,7 +1875,7 @@ impl PredictionMarketWidget {
                     .gap(px(0.0), px(6.0)),
                 VisualStyle::default(),
             );
-            Spinner::new(px(16.0)).mount(&mut ctx.ui, loading);
+            BrandLoader::new(px(32.0)).mount(&mut ctx.ui, loading);
             ctx.ui.mount_text(
                 loading,
                 ctx.text("common.loading"),

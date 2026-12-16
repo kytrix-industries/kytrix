@@ -194,6 +194,7 @@ default_tokens!(MotionTokens {
     overlay_curve: TransitionCurve = timed(0.15, Easing::EaseOut),
     overlay_exit_curve: TransitionCurve = timed(0.11, Easing::EaseIn),
     spinner_period_s: f64 = 0.9,
+    brand_loader_period_s: f64 = 1.8,
     hover_duration_s: f64 = 0.11,
     press_duration_s: f64 = 0.07,
     press_scale: f32 = 0.98,

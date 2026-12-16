@@ -17,7 +17,7 @@ use ui::{
     app::Window,
     controls::{
         button::{Button, ButtonTone},
-        feedback::{AlertBanner, AlertTone, Badge, BadgeTone, RatioBar, Spinner},
+        feedback::{AlertBanner, AlertTone, Badge, BadgeTone, BrandLoader, RatioBar, Spinner},
         input::{SearchInput, SearchInputHandle},
         navigation::ScrollArea,
         overlay::{ModalHandle, ModalPreset, ModalShell},
@@ -1190,7 +1190,7 @@ impl PredictionSelector {
                         .gap(px(0.0), sp.md),
                     VisualStyle::default(),
                 );
-                Spinner::new(px(20.0)).mount(ctx, loading);
+                BrandLoader::new(px(32.0)).mount(ctx, loading);
                 ctx.mount_text(
                     loading,
                     tr.text("common.loading"),

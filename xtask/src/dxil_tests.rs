@@ -8,8 +8,8 @@ use crate::dxil::{
 };
 
 #[test]
-fn shader_specs_cover_all_15_pipeline_entries_uniquely() {
-    assert_eq!(SHADER_SPECS.len(), 15);
+fn shader_specs_cover_all_17_pipeline_entries_uniquely() {
+    assert_eq!(SHADER_SPECS.len(), 17);
 
     let mut entries = BTreeSet::new();
     let mut outputs = BTreeSet::new();
@@ -25,6 +25,11 @@ fn shader_specs_cover_all_15_pipeline_entries_uniquely() {
         assert!(entries.insert(spec.entry_point));
         assert!(outputs.insert(spec.dxil_file));
     }
+
+    assert!(entries.contains("vs_brand_loader"));
+    assert!(entries.contains("fs_brand_loader"));
+    assert!(outputs.contains("vs_brand_loader.dxil"));
+    assert!(outputs.contains("fs_brand_loader.dxil"));
 
     let manifest_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
     let root = manifest_dir.parent().expect("workspace root");

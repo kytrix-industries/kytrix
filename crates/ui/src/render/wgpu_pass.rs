@@ -14,8 +14,8 @@ use crate::{
     },
     resources::ResourceId,
     scene::{
-        BackdropBlurItem, BatchPlan, DisplayList, EffectQuad, GpuAmbientBackdrop, GpuClipEntry,
-        RenderBatch, TexQuad, TexSource,
+        BackdropBlurItem, BatchPlan, DisplayList, EffectQuad, GpuAmbientBackdrop, GpuBrandLoader,
+        GpuClipEntry, RenderBatch, TexQuad, TexSource,
     },
     text::atlas::{AtlasKind, GlyphAtlas},
 };
@@ -229,14 +229,16 @@ const_idx!(
     B_CVB = 4,
     B_CIB = 5,
     B_CMETA = 6,
-    B_CGLOW = 7
+    B_CGLOW = 7,
+    B_BLOADER = 8
 );
 const_idx!(
     BG_FRAME = 0,
     BG_QUAD = 1,
     BG_TEX = 2,
     BG_CHART = 3,
-    BG_CGLOW = 4
+    BG_CGLOW = 4,
+    BG_BLOADER = 5
 );
 const_idx!(
     P_QUAD = 0,
@@ -246,7 +248,8 @@ const_idx!(
     P_LAYER = 4,
     P_KAWASE_DOWN = 5,
     P_BD_COMP = 6,
-    P_AMBIENT = 7
+    P_AMBIENT = 7,
+    P_BRAND_LOADER = 8
 );
 
 struct BackdropTargets {
@@ -266,7 +269,7 @@ struct BackdropSnapshotState {
 pub(crate) struct RenderPipelines {
     pub format: TextureFormat,
     bgls: [BindGroupLayout; 5],
-    pipes: [RenderPipeline; 8],
+    pipes: [RenderPipeline; 9],
     linear_sampler: Sampler,
     atlas_pages: Vec<(Texture, BindGroup, AtlasKind, u64, u64)>,
     atlas_seq: u64,
@@ -277,8 +280,8 @@ pub(crate) struct RenderPipelines {
     layer_ubo: DynBuf,
     layer_ubo_stride: u32,
     layer_ubo_staging: Vec<u8>,
-    bufs: [DynBuf; 8],
-    bgs: [BindGroup; 5],
+    bufs: [DynBuf; 9],
+    bgs: [BindGroup; 6],
     chart_ranges: Vec<(u32, u32, i32)>,
     chart_tris: usize,
     image_keys: Vec<Option<(ResourceId, u32, u32)>>,
@@ -346,6 +349,7 @@ impl RenderPipelines {
             sh!("shaders/chart_glow.wgsl"),
             sh!("shaders/backdrop.wgsl"),
             sh!("shaders/ambient.wgsl"),
+            sh!("shaders/brand_loader.wgsl"),
         ];
         let mk_pl = |ls: &[Option<&BindGroupLayout>]| {
             dev.create_pipeline_layout(&PipelineLayoutDescriptor {
@@ -381,6 +385,7 @@ impl RenderPipelines {
                 true,
             ),
             (3, 5, "vs_ambient", "fs_ambient", false, false),
+            (0, 6, "vs_brand_loader", "fs_brand_loader", false, true),
         ];
         let pipes = std::array::from_fn(|i| {
             let (pi, si, vs, fs, cvb, pm) = spec[i];
@@ -453,6 +458,7 @@ impl RenderPipelines {
             (512, 4, BufferUsages::INDEX),
             (16, 16, su),
             (16, size_of::<GpuChartGlow>(), su),
+            (16, size_of::<GpuBrandLoader>(), su),
         ]
         .map(|(n, sz, u)| DynBuf::new(dev, sz as u64 * n, u));
         let bgs = [
@@ -465,6 +471,7 @@ impl RenderPipelines {
             buf_bg(dev, &bgls[1], &[&bufs[B_TEX].0]),
             buf_bg(dev, &bgls[1], &[&bufs[B_CMETA].0]),
             buf_bg(dev, &bgls[1], &[&bufs[B_CGLOW].0]),
+            buf_bg(dev, &bgls[1], &[&bufs[B_BLOADER].0]),
         ];
         Self {
             format,
@@ -658,6 +665,7 @@ impl RenderPipelines {
             frame_realloc |= self.bufs[B_CLIPS].write_slice(dev, q, &dl.clips);
             self.upload_storage(dev, q, B_QUADS, BG_QUAD, &plan.quads);
             self.upload_storage(dev, q, B_TEX, BG_TEX, &plan.tex_quads);
+            self.upload_storage(dev, q, B_BLOADER, BG_BLOADER, &dl.brand_loaders);
             self.upload_charts(dev, q, dl);
             self.upload_images(dev, q, dl);
             self.uploaded_gen = dl.generation;
@@ -1231,6 +1239,11 @@ impl RenderPipelines {
                     pass.draw(0..6, start..start + count);
                 }
             }
+            DrawBatch::BrandLoaders { start, count } => {
+                pass.set_pipeline(&self.pipes[P_BRAND_LOADER]);
+                pass.set_bind_group(1, &self.bgs[BG_BLOADER], &[]);
+                pass.draw(0..6, start..start + count);
+            }
         }
     }
 }
@@ -1251,6 +1264,10 @@ enum DrawBatch {
         start: u32,
         count: u32,
     },
+    BrandLoaders {
+        start: u32,
+        count: u32,
+    },
 }
 
 fn as_draw_batch(batch: RenderBatch) -> Option<DrawBatch> {
@@ -1267,6 +1284,9 @@ fn as_draw_batch(batch: RenderBatch) -> Option<DrawBatch> {
         }),
         RenderBatch::Chart(idx) => Some(DrawBatch::Chart(idx)),
         RenderBatch::ChartGlows { start, count } => Some(DrawBatch::ChartGlows { start, count }),
+        RenderBatch::BrandLoaders { start, count } => {
+            Some(DrawBatch::BrandLoaders { start, count })
+        }
         RenderBatch::PushLayer { .. } | RenderBatch::PopLayer | RenderBatch::BackdropBlur(_) => {
             None
         }

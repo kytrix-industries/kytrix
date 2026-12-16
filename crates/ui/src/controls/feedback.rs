@@ -500,6 +500,29 @@ impl Spinner {
     }
 }
 
+widget_struct! {
+    pub struct BrandLoader {}
+    const new(size: LogicalPx => size: LogicalPx = size)
+    setters {}
+}
+
+impl BrandLoader {
+    pub fn mount(&self, ctx: &mut UiContext<'_>, parent: NodeId) -> NodeId {
+        let sz = px(self.size.0.max(16.0));
+        let node = ctx.mount_brand_loader(parent, ls().size(sz, sz).flex_shrink(0.0));
+        ctx.set_a11y(node, accesskit::Role::ProgressIndicator, "loading", None);
+        ctx.window.animate_scalar_phase_locked(
+            Some(node),
+            PropertyKind::CustomScalar,
+            0.0,
+            1.0,
+            ctx.theme.motion.brand_loader_period_s,
+            Easing::Linear,
+        );
+        node
+    }
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum ToastTone {
     #[default]

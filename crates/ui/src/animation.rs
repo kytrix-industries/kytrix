@@ -348,6 +348,7 @@ pub struct NodeMotionSnapshot {
     pub rect_y: Option<f32>,
     pub rect_w: Option<f32>,
     pub rect_h: Option<f32>,
+    pub custom_scalar: Option<f32>,
 }
 
 impl Default for NodeMotionSnapshot {
@@ -368,6 +369,7 @@ impl NodeMotionSnapshot {
         rect_y: None,
         rect_w: None,
         rect_h: None,
+        custom_scalar: None,
     };
 
     pub fn rect_override(self) -> Option<[f32; 4]> {
@@ -395,6 +397,7 @@ impl NodeMotionSnapshot {
             && self.rect_y.is_none()
             && self.rect_w.is_none()
             && self.rect_h.is_none()
+            && self.custom_scalar.is_none()
     }
 }
 
@@ -846,7 +849,7 @@ impl AnimationTimeline {
                 PropertyKind::RectY => snap.rect_y = Some(s(0.0)),
                 PropertyKind::RectW => snap.rect_w = Some(s(0.0).max(0.0)),
                 PropertyKind::RectH => snap.rect_h = Some(s(0.0).max(0.0)),
-                PropertyKind::CustomScalar => {}
+                PropertyKind::CustomScalar => snap.custom_scalar = Some(s(0.0)),
             }
         }
         Some((snap, active))
@@ -920,7 +923,7 @@ impl GpuMotionSlot {
         } else {
             Affine2D::IDENTITY
         };
-        self.affine_row0 = [xf.m00, xf.m10, xf.tx, 0.0];
+        self.affine_row0 = [xf.m00, xf.m10, xf.tx, self.affine_row0[3]];
         self.affine_row1 = [xf.m01, xf.m11, xf.ty, 0.0];
         self
     }
@@ -957,6 +960,12 @@ impl GpuMotionSlot {
             None => ([0.0; 4], 0.0),
         };
         Self {
+            affine_row0: [
+                1.0,
+                0.0,
+                0.0,
+                fin_f32(snap.custom_scalar.unwrap_or(0.0), 0.0),
+            ],
             color_override: snap.fill.map_or([0.0; 4], Color::to_premul_linear),
             border_override: snap.border_color.map_or([0.0; 4], Color::to_premul_linear),
             rect_override,
@@ -978,6 +987,7 @@ impl GpuMotionSlot {
     }
 
     pub fn without_paint_overrides(mut self) -> Self {
+        self.affine_row0[3] = 0.0;
         (
             self.color_override,
             self.border_override,
@@ -998,6 +1008,7 @@ impl GpuMotionSlot {
     }
 
     pub fn without_opacity_and_overrides(mut self) -> Self {
+        self.affine_row0[3] = 0.0;
         (
             self.color_override,
             self.border_override,
@@ -1005,6 +1016,10 @@ impl GpuMotionSlot {
             self.params,
         ) = ([0.0; 4], [0.0; 4], [0.0; 4], [1.0, 0.0, 0.0, 0.0]);
         self
+    }
+
+    pub fn custom_scalar(&self) -> f32 {
+        self.affine_row0[3]
     }
 
     pub fn has_rect_override(&self) -> bool {
@@ -1484,6 +1499,19 @@ impl MotionTable {
                     union_phys_rect(self.meta[own as usize].extra_rect, r);
             }
         }
+        for bl in &dl.brand_loaders {
+            let own = self.own_slot_for(bl.motion_id);
+            if own != 0 {
+                let r = self.clamp_to_same_motion_clip(
+                    dl,
+                    own,
+                    bl.clip_id,
+                    outset_rect_raw(bl.rect, [2.0; 4]),
+                );
+                self.meta[own as usize].extra_rect =
+                    union_phys_rect(self.meta[own as usize].extra_rect, r);
+            }
+        }
     }
 
     pub fn refresh_from_timeline(&mut self, tl: &AnimationTimeline) -> bool {
@@ -1508,8 +1536,8 @@ impl MotionTable {
                 SlotRole::LayerInherit => self.slots[vp as usize].without_opacity_and_overrides(),
             };
             if self.slots[idx] != next {
-                let aff_diff = self.slots[idx].affine_row0 != next.affine_row0
-                    || self.slots[idx].affine_row1 != next.affine_row1;
+                let aff_diff = self.slots[idx].affine_row0[..3] != next.affine_row0[..3]
+                    || self.slots[idx].affine_row1[..3] != next.affine_row1[..3];
                 affine_chg |= aff_diff;
                 hitbox_chg |= aff_diff
                     || self.slots[idx].rect_override != next.rect_override

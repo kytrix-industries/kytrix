@@ -4,7 +4,7 @@ use smol_str::SmolStr;
 use ui::{
     controls::{
         button::{Button, ButtonTone},
-        feedback::{AlertBanner, AlertTone, Spinner},
+        feedback::{AlertBanner, AlertTone, BrandLoader},
     },
     kit::{context::UiContext, icon::IconName, surface::EmptyState},
     math::{LogicalEdges, px},
@@ -311,7 +311,7 @@ impl WidgetSurface {
         if show_overlay {
             match &self.state {
                 WidgetStatusState::Connecting => {
-                    Spinner::new(px(18.0)).mount(ctx, self.overlay_slot);
+                    BrandLoader::new(px(36.0)).mount(ctx, self.overlay_slot);
                     ctx.mount_text(
                         self.overlay_slot,
                         lang.text("common.connecting"),
@@ -321,7 +321,7 @@ impl WidgetSurface {
                     );
                 }
                 WidgetStatusState::Loading | WidgetStatusState::Ready => {
-                    Spinner::new(px(18.0)).mount(ctx, self.overlay_slot);
+                    BrandLoader::new(px(36.0)).mount(ctx, self.overlay_slot);
                 }
                 WidgetStatusState::Waiting(notice) => {
                     let mut empty = EmptyState::new(notice.title.resolve(lang)).icon(notice.icon);

@@ -325,6 +325,14 @@ impl<'a> UiContext<'a> {
         self.window.set_image(node, content);
         node
     }
+    pub fn mount_brand_loader(&mut self, parent: NodeId, layout: LayoutStyle) -> NodeId {
+        self.create(
+            parent,
+            NodeKind::BrandLoader,
+            Rc::new(layout),
+            VisualStyle::default_arc(),
+        )
+    }
 
     fn patch_inh(&mut self, node: NodeId, patch: InheritedPatch) {
         let _ = self.window.merge_inherited_patch(node, patch);

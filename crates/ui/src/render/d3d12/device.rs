@@ -39,7 +39,7 @@ pub(crate) struct SharedD3d12Context {
     pub device: ID3D12Device,
     pub queue: ID3D12CommandQueue,
     pub root_sig: ID3D12RootSignature,
-    pub psos: [ID3D12PipelineState; 8],
+    pub psos: [ID3D12PipelineState; 9],
     pub backend_label: &'static str,
     pub timestamp_freq: u64,
 }
@@ -155,7 +155,7 @@ pub(crate) fn create_context_with_full_ops(
     make_psos: &mut dyn FnMut(
         &ID3D12Device,
         &ID3D12RootSignature,
-    ) -> Result<[ID3D12PipelineState; 8], RenderError>,
+    ) -> Result<[ID3D12PipelineState; 9], RenderError>,
 ) -> Result<Arc<SharedD3d12Context>, RenderError> {
     let factory = make_factory()?;
     let (device, is_warp) = select_adapter_mode(mode, |use_warp| {

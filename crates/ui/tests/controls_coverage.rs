@@ -2,13 +2,16 @@ use std::{cell::RefCell, rc::Rc, sync::Arc};
 
 use smol_str::SmolStr;
 use ui::{
+    animation::{Easing, GpuMotionSlot, NodeMotionSnapshot, PropertyKind},
     color::Color,
     controls::{
         button::{
             Button, ButtonTone, IconButton, IconButtonStyle, IconTintColors, SegmentedControl,
             SegmentedOption,
         },
-        feedback::{AlertBanner, AlertTone, Badge, BadgeTone, ProgressBar, RatioBar, Spinner},
+        feedback::{
+            AlertBanner, AlertTone, Badge, BadgeTone, BrandLoader, ProgressBar, RatioBar, Spinner,
+        },
         markdown::MarkdownView,
         navigation::ScrollArea,
         overlay::{ConfirmDialog, HoverCard, Popover},
@@ -17,11 +20,12 @@ use ui::{
         toggle::{CheckState, Checkbox, Switch},
         virtual_list::{VirtualList, VirtualListModel},
     },
+    error::NodeError,
     event::{InputKind, KeyCode, KeyState, Modifiers, PointerButton, ScrollDelta, ScrollPhase},
     headless::{HeadlessApp, HeadlessBackend},
     interaction::{PopupAlign, PopupSide},
     kit::{context::UiContext, icon::IconName, surface::CanvasRoot},
-    math::{LogicalEdges, LogicalPoint, LogicalSize, ScaleFactor, px},
+    math::{LogicalEdges, LogicalPoint, LogicalSize, ScaleFactor, Vec2, px},
     style::{LayoutStyle, VisualStyle},
     theme::{ControlSize, TextRole, Theme},
     tree::{NodeId, ScrollAxes},
@@ -162,6 +166,8 @@ fn buttons_icon_buttons_segmented_and_feedback_full_coverage() {
         Spinner::new(px(14.0))
             .color(Color::WHITE)
             .mount(&mut ctx, root);
+        BrandLoader::new(px(24.0)).mount(&mut ctx, root);
+        BrandLoader::new(px(36.0)).mount(&mut ctx, root);
 
         AlertBanner::new("Plain", AlertTone::Info).mount(&mut ctx, root);
         for tone in [
@@ -1600,4 +1606,90 @@ fn combobox_query_edge_paths_and_virtual_list_hover_scrollbar() {
         let _ = combo_h.close(w);
     }
     app.step_window(win, 200.0).expect("combo close2");
+}
+
+#[test]
+fn brand_loader_api_clamping_a11y_fallback_leaf_guard_and_motion_slot_coverage() {
+    let slot = GpuMotionSlot::from_snapshot_scaled(
+        NodeMotionSnapshot {
+            custom_scalar: Some(0.65),
+            ..NodeMotionSnapshot::IDENTITY
+        },
+        Vec2::ZERO,
+        1.0,
+    );
+    assert!((slot.custom_scalar() - 0.65).abs() < 1e-6);
+    assert_eq!(slot.without_paint_overrides().custom_scalar(), 0.0);
+    assert_eq!(slot.without_opacity_and_overrides().custom_scalar(), 0.0);
+
+    let mut app = HeadlessApp::new(HeadlessBackend::Auto);
+    let win = app
+        .create_window(
+            "brand-loader-controls-cov",
+            LogicalSize::new(px(360.0), px(240.0)),
+            ScaleFactor::ONE,
+        )
+        .expect("win");
+
+    let (clamped_loader, raw_unanimated, raw_zero) = {
+        let w = app.window_mut(win).expect("w");
+        let mut ctx = UiContext::new(w, Theme::dark());
+        let root = CanvasRoot::mount(&mut ctx, LayoutStyle::default().row().gap(px(8.0), px(0.0)));
+
+        let clamped = BrandLoader::new(px(4.0)).mount(&mut ctx, root);
+        BrandLoader::new(px(24.0)).mount(&mut ctx, root);
+
+        let raw_unanimated = ctx
+            .window
+            .mount_brand_loader(root, LayoutStyle::default().size(px(28.0), px(28.0)))
+            .expect("raw mount");
+
+        let raw_zero = ctx
+            .window
+            .mount_brand_loader(root, LayoutStyle::default().size(px(0.0), px(0.0)))
+            .expect("zero mount");
+        ctx.window.animate_scalar_phase_locked(
+            Some(raw_zero),
+            PropertyKind::CustomScalar,
+            0.0,
+            1.0,
+            1.8,
+            Easing::Linear,
+        );
+
+        assert_eq!(
+            ctx.window
+                .create_box(clamped, LayoutStyle::default(), VisualStyle::default()),
+            Err(NodeError::LeafParent)
+        );
+
+        (clamped, raw_unanimated, raw_zero)
+    };
+
+    app.step_window(win, 16.0).expect("step");
+
+    let scene = app.inspect_scene(win).expect("scene");
+    assert_eq!(scene.brand_loader_count, 3);
+
+    let dom = app.dump_dom(win);
+    assert_eq!(dom.iter().filter(|n| n.kind == "BrandLoader").count(), 4);
+
+    {
+        let w = app.window(win).unwrap();
+        let rect = w.node_screen_rect(clamped_loader);
+        assert_eq!(rect.size.width, px(16.0));
+        assert_eq!(rect.size.height, px(16.0));
+        assert!(w.is_alive(raw_zero));
+    }
+
+    app.activate_a11y(win);
+    let upd = app.take_a11y_update(win).expect("a11y update");
+    let raw_a11y_id = accesskit::NodeId(raw_unanimated.to_bits() + 1);
+    let raw_node = upd
+        .nodes
+        .iter()
+        .find(|(id, _)| *id == raw_a11y_id)
+        .map(|(_, n)| n)
+        .expect("unanimated BrandLoader a11y node");
+    assert_eq!(raw_node.role(), accesskit::Role::ProgressIndicator);
 }

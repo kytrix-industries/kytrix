@@ -80,6 +80,7 @@ pub enum NodeKind {
     Text(TextNodeId),
     Image(ImageNodeId),
     Chart(ChartNodeId),
+    BrandLoader,
 }
 
 bitflags! {
