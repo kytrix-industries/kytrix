@@ -1,4 +1,9 @@
-use std::{cell::Cell, rc::Rc, sync::Arc};
+use std::{
+    cell::{Cell, RefCell},
+    collections::BTreeSet,
+    rc::Rc,
+    sync::Arc,
+};
 
 use proptest::prelude::*;
 use ui::{
@@ -7,7 +12,7 @@ use ui::{
         button::{ButtonTone, SegmentedControl, SegmentedOption},
         markdown::MarkdownView,
         overlay::ConfirmDialog,
-        select::{Select, SelectOption},
+        select::{MultiCombobox, MultiSelect, Select, SelectOption},
         tabs::{TabBar, TabItem},
         toggle::{CheckState, Checkbox, Switch},
         virtual_list::VirtualListModel,
@@ -371,4 +376,328 @@ proptest! {
         let dr = dg.visible_range();
         prop_assert!(dr.start <= dr.end && dr.end <= count);
     }
+}
+
+#[derive(Clone, Debug)]
+enum MultiOp {
+    SetSelected(Vec<usize>),
+    Toggle(usize),
+    SelectAll,
+    Clear,
+    SetOptions(usize, Vec<usize>),
+}
+
+fn multi_op_strategy() -> impl Strategy<Value = MultiOp> {
+    prop_oneof![
+        prop::collection::vec(0usize..48usize, 0..16).prop_map(MultiOp::SetSelected),
+        (0usize..48usize).prop_map(MultiOp::Toggle),
+        Just(MultiOp::SelectAll),
+        Just(MultiOp::Clear),
+        (
+            0usize..32usize,
+            prop::collection::vec(0usize..40usize, 0..12)
+        )
+            .prop_map(|(n, s)| MultiOp::SetOptions(n, s)),
+    ]
+}
+
+fn make_prop_options(n: usize) -> Vec<SelectOption> {
+    (0..n)
+        .map(|i| {
+            let opt = SelectOption::new(format!("id-{i}"), format!("Label-{i}"));
+            if i % 3 == 0 {
+                opt.trigger_label(format!("T{i}"))
+            } else {
+                opt
+            }
+        })
+        .collect()
+}
+
+fn trigger_label_text(opt: &SelectOption) -> &str {
+    opt.trigger_label.as_deref().unwrap_or(opt.label.as_str())
+}
+
+#[test]
+fn prop_multi_select_state_machine_and_trigger_invariants() {
+    let mut app = HeadlessApp::new(HeadlessBackend::Auto);
+    let win = app
+        .create_window(
+            "multi-prop-sm",
+            LogicalSize::new(px(480.0), px(360.0)),
+            ScaleFactor::ONE,
+        )
+        .expect("create window");
+    let theme = Theme::from_config(ThemeConfig {
+        market_scheme: MarketColorScheme::International,
+        reduce_motion: true,
+    });
+    let app_cell = RefCell::new(app);
+
+    proptest!(ProptestConfig::with_cases(64), |(
+        init_count in 0usize..32usize,
+        init_sel in prop::collection::vec(0usize..40usize, 0..16),
+        ops in prop::collection::vec(multi_op_strategy(), 1..24),
+        use_combo in any::<bool>(),
+    )| {
+        let mut app_ref = app_cell.borrow_mut();
+        let mut opts = make_prop_options(init_count);
+        let mut expected: BTreeSet<usize> = init_sel.iter().copied().filter(|&i| i < init_count).collect();
+        let (mut ms, mut mc) = {
+            let w = app_ref.window_mut(win).expect("win");
+            let root = w.root();
+            w.clear_children(root);
+            let mut ctx = UiContext::new(w, Arc::clone(&theme));
+            let container = CanvasRoot::mount(&mut ctx, LayoutStyle::default().column());
+            if use_combo {
+                let h = MultiCombobox::new(opts.clone(), init_sel)
+                    .placeholder("None")
+                    .animate_enter(false)
+                    .mount(&mut ctx, container);
+                (None, Some(h))
+            } else {
+                let h = MultiSelect::new(opts.clone(), init_sel)
+                    .placeholder("None")
+                    .animate_enter(false)
+                    .mount(&mut ctx, container);
+                (Some(h), None)
+            }
+        };
+
+        let check_invariants = |w: &ui::app::Window,
+                                trig: ui::tree::NodeId,
+                                actual: Vec<usize>,
+                                opts: &[SelectOption],
+                                expected: &BTreeSet<usize>|
+         -> Result<(), TestCaseError> {
+            let exp_vec: Vec<usize> = expected.iter().copied().collect();
+            prop_assert_eq!(&actual, &exp_vec);
+            for pair in actual.windows(2) {
+                prop_assert!(pair[0] < pair[1]);
+            }
+            prop_assert!(actual.iter().all(|&i| i < opts.len()));
+
+            let ch = w.children(trig);
+            let label_node = ch[0];
+            let badge_node = ch[1];
+            let badge_text = w.first_child(badge_node).expect("badge text");
+
+            match actual.as_slice() {
+                [] => {
+                    prop_assert_eq!(w.text(label_node), Some("None"));
+                    prop_assert_eq!(w.a11y_label(trig), Some("None"));
+                    prop_assert_eq!(w.a11y_value(trig), None);
+                    prop_assert!(w.layout_style(badge_node).expect("badge").is_display_none());
+                }
+                [only] => {
+                    let t = trigger_label_text(&opts[*only]);
+                    prop_assert_eq!(w.text(label_node), Some(t));
+                    prop_assert_eq!(w.a11y_label(trig), Some(t));
+                    prop_assert_eq!(w.a11y_value(trig), Some(t));
+                    prop_assert!(w.layout_style(badge_node).expect("badge").is_display_none());
+                }
+                [first, rest @ ..] => {
+                    let t0 = trigger_label_text(&opts[*first]);
+                    let badge_str = format!("+{}", rest.len());
+                    let expected_a11y_lbl = format!("{t0} {badge_str}");
+                    let expected_a11y_val = actual
+                        .iter()
+                        .map(|&i| trigger_label_text(&opts[i]))
+                        .collect::<Vec<_>>()
+                        .join(", ");
+                    prop_assert_eq!(w.text(label_node), Some(t0));
+                    prop_assert_eq!(w.a11y_label(trig), Some(expected_a11y_lbl.as_str()));
+                    prop_assert_eq!(w.a11y_value(trig), Some(expected_a11y_val.as_str()));
+                    prop_assert!(!w.layout_style(badge_node).expect("badge").is_display_none());
+                    prop_assert_eq!(w.text(badge_text), Some(badge_str.as_str()));
+                }
+            }
+            Ok(())
+        };
+
+        {
+            let w = app_ref.window(win).expect("win");
+            let (trig, sel) = match (&ms, &mc) {
+                (Some(h), None) => (h.root(), h.selected()),
+                (None, Some(h)) => (h.root(), h.selected()),
+                _ => unreachable!(),
+            };
+            check_invariants(w, trig, sel, &opts, &expected)?;
+        }
+
+        for op in ops {
+            let w = app_ref.window_mut(win).expect("win");
+            match op {
+                MultiOp::SetSelected(next) => {
+                    let normalized: BTreeSet<usize> =
+                        next.iter().copied().filter(|&i| i < opts.len()).collect();
+                    let changed_exp = normalized != expected;
+                    expected = normalized;
+                    let changed_act = match (&mut ms, &mut mc) {
+                        (Some(h), None) => h.set_selected(w, next, &theme),
+                        (None, Some(h)) => h.set_selected(w, next, &theme),
+                        _ => unreachable!(),
+                    };
+                    prop_assert_eq!(changed_act, changed_exp);
+                }
+                MultiOp::Toggle(idx) => {
+                    let changed_exp = if idx < opts.len() {
+                        if !expected.remove(&idx) {
+                            expected.insert(idx);
+                        }
+                        true
+                    } else {
+                        false
+                    };
+                    let changed_act = match (&mut ms, &mut mc) {
+                        (Some(h), None) => h.toggle(w, idx, &theme),
+                        (None, Some(h)) => h.toggle(w, idx, &theme),
+                        _ => unreachable!(),
+                    };
+                    prop_assert_eq!(changed_act, changed_exp);
+                }
+                MultiOp::SelectAll => {
+                    let full: BTreeSet<usize> = (0..opts.len()).collect();
+                    let changed_exp = full != expected;
+                    expected = full;
+                    let changed_act = match (&mut ms, &mut mc) {
+                        (Some(h), None) => h.select_all(w, &theme),
+                        (None, Some(h)) => h.select_all(w, &theme),
+                        _ => unreachable!(),
+                    };
+                    prop_assert_eq!(changed_act, changed_exp);
+                }
+                MultiOp::Clear => {
+                    let changed_exp = !expected.is_empty();
+                    expected.clear();
+                    let changed_act = match (&mut ms, &mut mc) {
+                        (Some(h), None) => h.clear(w, &theme),
+                        (None, Some(h)) => h.clear(w, &theme),
+                        _ => unreachable!(),
+                    };
+                    prop_assert_eq!(changed_act, changed_exp);
+                }
+                MultiOp::SetOptions(new_n, next) => {
+                    opts = make_prop_options(new_n);
+                    expected = next.iter().copied().filter(|&i| i < new_n).collect();
+                    match (&mut ms, &mut mc) {
+                        (Some(h), None) => h.set_options(w, opts.clone(), next, &theme),
+                        (None, Some(h)) => h.set_options(w, opts.clone(), next, &theme),
+                        _ => unreachable!(),
+                    }
+                }
+            }
+            let (trig, sel) = match (&ms, &mc) {
+                (Some(h), None) => (h.root(), h.selected()),
+                (None, Some(h)) => (h.root(), h.selected()),
+                _ => unreachable!(),
+            };
+            check_invariants(w, trig, sel, &opts, &expected)?;
+        }
+    });
+}
+
+#[test]
+fn prop_multi_combobox_zero_alloc_filter_matches_reference() {
+    let mut app = HeadlessApp::new(HeadlessBackend::Auto);
+    let win = app
+        .create_window(
+            "multi-prop-filter",
+            LogicalSize::new(px(480.0), px(720.0)),
+            ScaleFactor::ONE,
+        )
+        .expect("create window");
+    let theme = Theme::from_config(ThemeConfig {
+        market_scheme: MarketColorScheme::International,
+        reduce_motion: true,
+    });
+    let app_cell = RefCell::new(app);
+
+    let opt_strategy = (
+        "[A-Za-z0-9 _./-]{1,24}",
+        prop::option::of("[A-Za-z0-9 _./-]{1,24}"),
+    );
+
+    proptest!(ProptestConfig::with_cases(64), |(
+        specs in prop::collection::vec(opt_strategy, 1..14),
+        query in "[A-Za-z0-9 _./-]{0,80}",
+    )| {
+        let mut app_ref = app_cell.borrow_mut();
+        let options: Vec<SelectOption> = specs
+            .iter()
+            .enumerate()
+            .map(|(i, (lbl, meta))| {
+                let mut o = SelectOption::new(format!("id-{i}"), lbl.clone());
+                if let Some(m) = meta {
+                    o = o.meta(m.clone());
+                }
+                o
+            })
+            .collect();
+
+        let (mut mc_handle, search_node) = {
+            let w = app_ref.window_mut(win).expect("win");
+            let root = w.root();
+            w.clear_children(root);
+            let mut ctx = UiContext::new(w, Arc::clone(&theme));
+            let container = CanvasRoot::mount(&mut ctx, LayoutStyle::default().column());
+            let mut mc = MultiCombobox::new(options.clone(), vec![])
+                .max_popup_height(px(640.0))
+                .animate_enter(false)
+                .mount(&mut ctx, container);
+            prop_assert!(mc.open(ctx.window, false));
+            let panel = ctx.window.top_popup_root().expect("mc panel");
+            let mut stack = vec![panel];
+            let mut sn = None;
+            while let Some(n) = stack.pop() {
+                if ctx.window.editor(n).is_some() {
+                    sn = Some(n);
+                    break;
+                }
+                for c in ctx.window.children(n) {
+                    stack.push(c);
+                }
+            }
+            (mc, sn.expect("search node"))
+        };
+
+        app_ref.step_window(win, 16.0).expect("open layout");
+        {
+            let w = app_ref.window_mut(win).expect("win");
+            w.set_editor_text_undoable(search_node, &query, true);
+        }
+        app_ref.key_tap(win, KeyCode::ArrowRight, Modifiers::empty());
+        app_ref.step_window(win, 16.0).expect("filter step");
+
+        let needle = query.trim().to_ascii_lowercase();
+        let expected_labels: Vec<String> = options
+            .iter()
+            .filter(|o| {
+                needle.is_empty()
+                    || o.label.to_ascii_lowercase().contains(&needle)
+                    || o.meta
+                        .as_ref()
+                        .is_some_and(|m| m.to_ascii_lowercase().contains(&needle))
+            })
+            .map(|o| o.label.to_string())
+            .collect();
+
+        {
+            let w = app_ref.window(win).expect("win");
+            let panel = w.top_popup_root().expect("mc panel");
+            let scroll_outer = *w.children(panel).last().expect("scroll outer");
+            let vp = w.first_child(scroll_outer).expect("vp");
+            let items_col = w.first_child(vp).expect("items_col");
+            let actual_labels: Vec<String> = w
+                .children(items_col)
+                .into_iter()
+                .filter(|&row| w.layout_style(row).is_some_and(|s| !s.is_display_none()))
+                .filter_map(|row| w.a11y_label(row).map(str::to_owned))
+                .collect();
+            prop_assert_eq!(actual_labels, expected_labels);
+        }
+
+        let w = app_ref.window_mut(win).expect("win");
+        let _ = mc_handle.close(w);
+    });
 }

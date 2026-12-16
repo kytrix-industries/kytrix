@@ -30,7 +30,7 @@ use smol_str::SmolStr;
 use time::UtcOffset;
 use tokio::sync::watch;
 use ui::{
-    event::{InputKind, Modifiers},
+    event::{InputKind, KeyCode, Modifiers},
     headless::HeadlessBackend,
     math::{CornerRadii, LogicalSize, px},
     theme::Theme,
@@ -796,12 +796,14 @@ fn signed_out_sign_in_keyframe_delta_filter_zoom_pan_attribution_and_hover_card(
     harness.click_a11y(accesskit::Role::ComboBox, "Ship type");
     assert_has_a11y_role(harness.window(), accesskit::Role::ListBox, "options");
     assert_has_a11y_role(harness.window(), accesskit::Role::ListBoxOption, "Tanker");
+    harness.key_tap(KeyCode::End, Modifiers::empty());
     assert_has_a11y_role(
         harness.window(),
         accesskit::Role::ListBoxOption,
         "Wing in ground",
     );
     assert_no_visible_text_overlap(harness.window());
+    harness.key_tap(KeyCode::Home, Modifiers::empty());
 
     harness.click_a11y(accesskit::Role::ListBoxOption, "Tanker");
     harness.pump_frame(16.6);

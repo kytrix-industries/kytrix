@@ -18,7 +18,7 @@ use ui::{
         navigation::ScrollArea,
         overlay::{ConfirmDialog, HoverCard, ModalPreset, ModalShell, Popover},
         pane::{FloatingCanvasToolbar, PaneFooter, PaneHeader, PaneToolbar},
-        select::{Combobox, Select, SelectOption},
+        select::{Combobox, MultiCombobox, MultiSelect, Select, SelectOption},
         tabs::{TabBar, TabItem},
         toggle::{CheckState, Checkbox, RadioCard, RadioGroup, RadioOption, Switch},
         tooltip::Tooltip,
@@ -673,9 +673,27 @@ fn mount_showroom(window: &mut Window, theme: &Arc<Theme>, _export_mode: bool) -
                 )
             })
             .collect();
-        Combobox::new(venue_opts, Some(0))
+        Combobox::new(venue_opts.clone(), Some(0))
             .width(px(196.0))
             .mount(&mut ctx, dd_r);
+
+        let ms_r = row_wrap(&mut ctx, sec_sel, sp.sm.0, sp.xs.0);
+        MultiSelect::new(
+            vec![
+                SelectOption::new("intl", "International").meta("Green Up"),
+                SelectOption::new("asia", "Asia").meta("Red Up"),
+                SelectOption::new("custom", "Custom").meta("10x"),
+                SelectOption::new("eu", "Europe").meta("UTC+1"),
+            ],
+            vec![0, 1, 2],
+        )
+        .clearable(true)
+        .width(px(196.0))
+        .mount(&mut ctx, ms_r);
+        MultiCombobox::new(venue_opts, vec![0, 1, 2, 3])
+            .clearable(true)
+            .width(px(196.0))
+            .mount(&mut ctx, ms_r);
 
         let (_, c1_ft_l, c1_ft_r) = PaneFooter::new().mount(&mut ctx, col1);
         ctx.mount_text(
