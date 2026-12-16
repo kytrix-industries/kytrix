@@ -1120,21 +1120,40 @@ widget:
   perpetual_statistics:
     account_ratio: 账户比
     amount: 数量
+    buy_sell_ratio: 买卖比
+    buy_share: 买方占比
     buy_volume: 买入量
     chart: 永续统计图表
     contracts_unit: 合约
+    countdown: 刷新倒计时
+    cvd: CVD
     interval: 统计周期
+    jump_to_latest: 回到最新
     long_accounts: 多头账户
     long_positions: 多头持仓
+    mean: 均值
+    mode_delta_cvd: 净差与CVD
+    mode_ratio: 比值
+    mode_share: 占比
+    mode_volume: 成交量
+    net_delta: 净差
+    oi_delta: 净变化
     outcome_tokens_unit: 结果代币
     position_ratio: 持仓比
+    price_overlay: 价格
+    range_change: 区间
+    range_hl: 高/低
     refresh_now: 立即刷新统计数据
     select_instrument: 选择标的
     select_instrument_prompt: 请选择永续合约标的以查看统计数据
     sell_volume: 卖出量
     short_accounts: 空头账户
     short_positions: 空头持仓
+    toggle_price_overlay: 开关价格叠加
+    unit_coin: 币本位
+    unit_usd: 名义值
     value: 价值
+    view_mode: 图表显示模式
     volume: 成交量
   x:
     account_id: 'X 用户 ID：%{id}'

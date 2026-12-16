@@ -1,17 +1,30 @@
-pub mod chart;
 pub mod config;
+pub mod metrics;
 pub mod model;
 pub mod sync;
+pub mod view;
+pub mod viewport;
 pub mod widget;
 
 pub use crate::{
-    config::{DEFAULT_TIMEFRAME, PerpetualStatisticsTabConfig, TIMEFRAMES},
-    model::{MetricKind, POINT_LIMIT, PerpetualStatisticsWarm},
+    config::{
+        DEFAULT_TIMEFRAME, LongShortRatioTabConfig, OpenInterestTabConfig, OpenInterestUnit,
+        PerpetualStatisticsTabConfig, RatioViewMode, StatisticsViewMode, TIMEFRAMES,
+        TakerVolumeTabConfig, TakerVolumeViewMode,
+    },
+    model::{
+        AlignedPriceSeries, FETCH_LIMIT, ListingMeta, MetricKind, PerpetualStatisticsWarm,
+        QuantityUnitLabel, StatisticsStore,
+    },
+    viewport::{
+        DEFAULT_VISIBLE_BARS, MIN_VISIBLE_BARS, StatsViewport, StatsXProjection, VisibleRange,
+    },
     widget::{
         LongShortAccountRatioMetric, LongShortAccountRatioWidget, OpenInterestMetric,
         OpenInterestWidget, PerpetualStatisticsMetric, PerpetualStatisticsWidget,
         TakerVolumeMetric, TakerVolumeWidget, TopTraderAccountRatioMetric,
         TopTraderAccountRatioWidget, TopTraderPositionRatioMetric, TopTraderPositionRatioWidget,
+        base_scene_builds_total, hover_updates_total, toolbar_rebuilds_total,
     },
 };
 

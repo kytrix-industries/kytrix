@@ -7,1415 +7,1627 @@ use std::{
 };
 
 use data_core::{BoxFuture, DataStream, Decimal, UnixMillis, parse_decimal};
-use i18n::Locale;
 use market_model::{
-    Adjustment, BINANCE_SPOT, BINANCE_USD_M_PERP, Candle, CandleQuery, CapabilityId, CatalogReader,
-    ForceOrder, Instrument, InstrumentSelection, ListingInfo, ListingKey, ListingStatus,
-    LongShortRatioPoint, MarketDataSource, MarketError, MarketTrade, OpenInterestPoint,
-    OrderBookSnapshot, OrderBookUpdate, PredictionEventDetail, PredictionEventRef,
-    PredictionEventsPage, PredictionEventsQuery, PredictionLegRef, PredictionOrderBook,
-    PredictionOrderBookUpdate, PredictionRange, PredictionSeries, QuantityKind, ScopeDescriptor,
-    StatisticsTimeFrame, StatsQuery, TakerVolumePoint, Ticker, TimeFrame, VenueId, VenueRoute,
-    test_support::FakeMarketHub, venue_descriptor,
+    Adjustment, BINANCE_USD_M_PERP, Candle, CandleQuery, CapabilityId, CapabilitySet,
+    CatalogReader, CatalogSnapshot, ForceOrder, Instrument, InstrumentSelection, ListingInfo,
+    ListingKey, ListingStatus, LongShortRatioPoint, MarketDataSource, MarketError, MarketTrade,
+    OpenInterestPoint, OrderBookSnapshot, OrderBookUpdate, PredictionEventDetail,
+    PredictionEventRef, PredictionEventsPage, PredictionEventsQuery, PredictionLegRef,
+    PredictionOrderBook, PredictionOrderBookUpdate, PredictionRange, PredictionSeries,
+    QuantityKind, ScopeDescriptor, StatisticsTimeFrame, StatsQuery, TakerVolumePoint, Ticker,
+    TimeFrame, VenueId, VenueRoute, test_support::FakeMarketHub,
 };
 use perpetual_statistics::{
-    DEFAULT_TIMEFRAME, LongShortAccountRatioWidget, OpenInterestWidget, POINT_LIMIT,
-    PerpetualStatisticsTabConfig, TIMEFRAMES, TakerVolumeWidget, TopTraderAccountRatioWidget,
+    LongShortAccountRatioWidget, LongShortRatioTabConfig, OpenInterestTabConfig, OpenInterestUnit,
+    OpenInterestWidget, TakerVolumeTabConfig, TakerVolumeWidget, TopTraderAccountRatioWidget,
     TopTraderPositionRatioWidget,
-    model::{
-        StatisticsSeries, format_axis_time, format_compact, format_countdown, format_ratio,
-        format_share, format_tooltip_time, normalize_long_short_ratio, normalize_open_interest,
-        ratio_shares,
-    },
+    model::{FETCH_LIMIT, MetricKind},
+    sync::{PollCommand, PollEvent, PollParams, run_statistics_poller},
 };
 use smol_str::SmolStr;
 use time::UtcOffset;
+use tokio::sync::{Notify, mpsc};
+use tokio_util::sync::CancellationToken;
 use ui::{
-    event::InputKind,
+    event::{InputKind, Modifiers, PointerButton},
     headless::HeadlessBackend,
-    kit::icon::IconName,
-    math::{LogicalRect, LogicalSize, px},
+    math::{LogicalPoint, LogicalSize, px},
+    runtime::types::Dispatcher,
+    theme::MarketColorScheme,
+    tree::NodeId,
 };
 use widget::{
-    descriptor::{InstrumentCapabilitySpec, InstrumentKindFilter, InstrumentRole, WidgetCategory},
-    identity::{PaneId, TabId, WidgetId, WorkspaceId},
-    pane::{SplitPlacement, StageEnv},
-    persistence::SplitOrientation,
+    identity::PaneId,
+    persistence::{
+        PaneContentSpec, PaneSpec, SplitOrientation, SplitRatio, VersionedWidgetConfig,
+        WORKSPACES_SCHEMA_VERSION, WorkspaceEntry, WorkspaceId, WorkspaceLayout,
+        WorkspacesDocument,
+    },
     prelude::*,
-    registry::WidgetRegistry,
     test_support::{
-        WidgetTestHarness, assert_contains_text, assert_has_a11y_role,
-        assert_no_visible_text_overlap, assert_not_blank, assert_not_contains_text,
-        assert_region_changed, assert_region_non_uniform, find_node_by_a11y,
+        WidgetTestHarness, assert_contained_within, assert_no_visible_text_overlap,
+        assert_non_zero_area, assert_region_changed, assert_region_non_uniform, find_node_by_a11y,
+        find_node_by_text,
     },
 };
 
-const BASE_TS_MS: i64 = 1_704_067_200_000;
-
-fn parse_dec(text: &str) -> Decimal {
-    parse_decimal(text).expect("valid decimal")
+fn dec(v: f64) -> Decimal {
+    parse_decimal(&format!("{v:.4}")).expect("decimal")
 }
 
 fn ts(ms: i64) -> UnixMillis {
-    UnixMillis::new(ms).expect("valid timestamp")
+    UnixMillis::new(ms).expect("ts")
 }
 
-fn binance_perp_route() -> VenueRoute {
+fn perp_route() -> VenueRoute {
     VenueRoute::new_static(VenueId::Binance, BINANCE_USD_M_PERP)
 }
 
-fn binance_spot_route() -> VenueRoute {
-    VenueRoute::new_static(VenueId::Binance, BINANCE_SPOT)
-}
-
-fn binance_perp_scope() -> ScopeDescriptor {
-    let caps = venue_descriptor(VenueId::Binance)
-        .scopes
-        .iter()
-        .find(|s| s.scope == BINANCE_USD_M_PERP)
-        .expect("binance perp scope")
-        .capabilities;
-    ScopeDescriptor {
-        route: binance_perp_route(),
-        capabilities: caps,
-        has_catalog: true,
+fn btc_perp_instrument() -> Instrument {
+    Instrument::Perpetual {
+        base: SmolStr::new_static("BTC"),
+        quote: SmolStr::new_static("USDT"),
+        settle: SmolStr::new_static("USDT"),
     }
 }
 
-fn binance_spot_scope() -> ScopeDescriptor {
-    let caps = venue_descriptor(VenueId::Binance)
-        .scopes
-        .iter()
-        .find(|s| s.scope == BINANCE_SPOT)
-        .expect("binance spot scope")
-        .capabilities;
-    ScopeDescriptor {
-        route: binance_spot_route(),
-        capabilities: caps,
-        has_catalog: true,
-    }
-}
-
-fn perp_listing(route: &VenueRoute, base: &str, quote: &str, symbol: &str) -> ListingInfo {
-    let instrument = Instrument::Perpetual {
-        base: SmolStr::new(base),
-        quote: SmolStr::new(quote),
-        settle: SmolStr::new(quote),
-    };
-    ListingInfo {
-        key: instrument.listing_key(route.clone()),
-        instrument,
-        status: ListingStatus::Trading,
-        description: None,
-        native_symbol: SmolStr::new(symbol),
-        price_tick: parse_dec("0.01"),
-        qty_step: parse_dec("0.01"),
-        contract_size: Some(Decimal::ONE),
-        quantity_kind: QuantityKind::BaseUnits,
-        capabilities: binance_perp_scope().capabilities,
-    }
-}
-
-fn spot_listing(route: &VenueRoute, base: &str, quote: &str, symbol: &str) -> ListingInfo {
-    let instrument = Instrument::Spot {
-        base: SmolStr::new(base),
-        quote: SmolStr::new(quote),
-        disambiguator: None,
-    };
-    ListingInfo {
-        key: instrument.listing_key(route.clone()),
-        instrument,
-        status: ListingStatus::Trading,
-        description: None,
-        native_symbol: SmolStr::new(symbol),
-        price_tick: parse_dec("0.01"),
-        qty_step: parse_dec("0.001"),
-        contract_size: None,
-        quantity_kind: QuantityKind::BaseUnits,
-        capabilities: binance_spot_scope().capabilities,
-    }
-}
-
-fn sample_open_interest(base_qty: f64, base_notional: f64) -> Vec<OpenInterestPoint> {
-    (0..30)
+fn make_oi_points(count: usize, with_notional: bool) -> Vec<OpenInterestPoint> {
+    let base = 1_700_000_000_000i64;
+    (0..count)
         .map(|i| {
-            let qty = format!("{:.2}", base_qty + (i as f64) * 12.5);
-            let notional = format!("{:.2}", base_notional + (i as f64) * 550_000.0);
+            let qty = 10_000.0 + ((i as f64) * 0.2).sin() * 1_500.0 + (i as f64) * 25.0;
+            let notional = with_notional.then(|| dec(qty * 40_000.0));
             OpenInterestPoint {
-                timestamp: ts(BASE_TS_MS + (i as i64) * 300_000),
-                quantity: parse_dec(&qty),
-                notional: Some(parse_dec(&notional)),
+                timestamp: ts(base + (i as i64) * 300_000),
+                quantity: dec(qty),
+                notional,
             }
         })
         .collect()
 }
 
-fn sample_ratios(base_ratio: f64) -> Vec<LongShortRatioPoint> {
-    (0..30)
+fn make_ratio_points(count: usize) -> Vec<LongShortRatioPoint> {
+    let base = 1_700_000_000_000i64;
+    (0..count)
         .map(|i| {
-            let ratio_val = base_ratio + ((i % 7) as f64) * 0.08;
-            let text = format!("{ratio_val:.3}");
+            let ratio = 1.0 + ((i as f64) * 0.28).sin() * 0.45;
             LongShortRatioPoint {
-                timestamp: ts(BASE_TS_MS + (i as i64) * 300_000),
-                ratio: parse_dec(&text),
+                timestamp: ts(base + (i as i64) * 300_000),
+                ratio: dec(ratio.max(0.25)),
             }
         })
         .collect()
 }
 
-fn sample_taker_volume(base_buy: f64, base_sell: f64) -> Vec<TakerVolumePoint> {
-    (0..30)
+fn make_taker_points(count: usize) -> Vec<TakerVolumePoint> {
+    let base = 1_700_000_000_000i64;
+    (0..count)
         .map(|i| {
-            let buy = format!("{:.2}", base_buy + ((i % 5) as f64) * 45.25);
-            let sell = format!("{:.2}", base_sell + ((i % 4) as f64) * 38.50);
+            let wave = ((i as f64) * 0.31).sin();
+            let buy = 500.0 + wave * 280.0 + (i % 7) as f64 * 25.0;
+            let sell = 480.0 - wave * 240.0 + (i % 5) as f64 * 20.0;
             TakerVolumePoint {
-                timestamp: ts(BASE_TS_MS + (i as i64) * 300_000),
-                buy_volume: parse_dec(&buy),
-                sell_volume: parse_dec(&sell),
+                timestamp: ts(base + (i as i64) * 300_000),
+                buy_volume: dec(buy.max(50.0)),
+                sell_volume: dec(sell.max(50.0)),
             }
         })
         .collect()
 }
 
-type OpenInterestHandler =
-    Arc<dyn Fn(&StatsQuery) -> Result<Vec<OpenInterestPoint>, MarketError> + Send + Sync>;
-
-struct ScriptedMarketSource {
-    inner: Arc<FakeMarketHub>,
-    on_open_interest: Option<OpenInterestHandler>,
+fn make_candles(count: usize) -> Vec<Candle> {
+    let base = 1_700_000_000_000i64;
+    let mut price = 40_000.0f64;
+    (0..count)
+        .map(|i| {
+            let close = (price + ((i as f64) * 0.25).sin() * 350.0 + 40.0).max(1_000.0);
+            let open = price;
+            let high = open.max(close) + 120.0;
+            let low = (open.min(close) - 100.0).max(500.0);
+            price = close;
+            Candle {
+                open_time: ts(base + (i as i64) * 300_000),
+                open: dec(open),
+                high: dec(high),
+                low: dec(low),
+                close: dec(close),
+                volume: dec(1200.0),
+                quote_volume: dec(1200.0 * close),
+                is_closed: true,
+            }
+        })
+        .collect()
 }
 
-impl MarketDataSource for ScriptedMarketSource {
+struct SpyMarketHub {
+    inner: FakeMarketHub,
+    stats_queries: Mutex<Vec<StatsQuery>>,
+    candle_queries: Mutex<Vec<CandleQuery>>,
+    candles_error: Mutex<Option<MarketError>>,
+}
+
+impl SpyMarketHub {
+    fn new(with_notional: bool) -> (Arc<Self>, ListingKey) {
+        let inner = FakeMarketHub::new();
+        let route = perp_route();
+        let inst = btc_perp_instrument();
+        let listing = inst.listing_key(route.clone());
+        let caps = CapabilitySet::EMPTY
+            .with(CapabilityId::Candlesticks)
+            .with(CapabilityId::OpenInterest)
+            .with(CapabilityId::TopTraderAccountRatio)
+            .with(CapabilityId::TopTraderPositionRatio)
+            .with(CapabilityId::LongShortAccountRatio)
+            .with(CapabilityId::TakerVolume);
+        let scope = ScopeDescriptor {
+            route: route.clone(),
+            capabilities: caps,
+            has_catalog: true,
+        };
+        let info = ListingInfo {
+            key: listing.clone(),
+            instrument: inst,
+            status: ListingStatus::Trading,
+            description: None,
+            native_symbol: SmolStr::new_static("BTCUSDT"),
+            price_tick: parse_decimal("0.1").unwrap(),
+            qty_step: parse_decimal("0.001").unwrap(),
+            contract_size: None,
+            quantity_kind: QuantityKind::BaseUnits,
+            capabilities: caps,
+        };
+        inner.set_catalog(vec![scope], vec![info]);
+        {
+            let mut st = inner.state.write();
+            st.timeframes.insert(
+                route,
+                vec![
+                    TimeFrame::Minute5,
+                    TimeFrame::Minute15,
+                    TimeFrame::Hour1,
+                    TimeFrame::Hour4,
+                    TimeFrame::Day1,
+                ],
+            );
+            st.open_interest
+                .insert(listing.clone(), Ok(make_oi_points(120, with_notional)));
+            st.top_trader_account_ratio
+                .insert(listing.clone(), Ok(make_ratio_points(120)));
+            st.top_trader_position_ratio
+                .insert(listing.clone(), Ok(make_ratio_points(120)));
+            st.long_short_account_ratio
+                .insert(listing.clone(), Ok(make_ratio_points(120)));
+            st.taker_volume
+                .insert(listing.clone(), Ok(make_taker_points(120)));
+            st.candles.insert(listing.clone(), Ok(make_candles(120)));
+        }
+        (
+            Arc::new(Self {
+                inner,
+                stats_queries: Mutex::new(Vec::new()),
+                candle_queries: Mutex::new(Vec::new()),
+                candles_error: Mutex::new(None),
+            }),
+            listing,
+        )
+    }
+
+    fn stats_calls(&self) -> usize {
+        self.stats_queries.lock().unwrap().len()
+    }
+
+    fn last_stats_query(&self) -> Option<StatsQuery> {
+        self.stats_queries.lock().unwrap().last().cloned()
+    }
+
+    fn candle_calls(&self) -> usize {
+        self.candle_queries.lock().unwrap().len()
+    }
+
+    fn last_candle_query(&self) -> Option<CandleQuery> {
+        self.candle_queries.lock().unwrap().last().cloned()
+    }
+
+    fn set_candles_error(&self, err: Option<MarketError>) {
+        *self.candles_error.lock().unwrap() = err;
+    }
+}
+
+impl CatalogReader for SpyMarketHub {
+    fn snapshot(&self) -> Arc<CatalogSnapshot> {
+        self.inner.snapshot()
+    }
+    fn subscribe_generation(&self) -> tokio::sync::watch::Receiver<u64> {
+        self.inner.subscribe_generation()
+    }
+    fn supported_timeframes(&self, route: &VenueRoute) -> Result<Vec<TimeFrame>, MarketError> {
+        self.inner.supported_timeframes(route)
+    }
+    fn supported_adjustments(&self, route: &VenueRoute) -> Result<Vec<Adjustment>, MarketError> {
+        self.inner.supported_adjustments(route)
+    }
+    fn order_book_depth(&self, route: &VenueRoute) -> Result<u16, MarketError> {
+        self.inner.order_book_depth(route)
+    }
+}
+
+impl MarketDataSource for SpyMarketHub {
     fn candles(&self, query: CandleQuery) -> BoxFuture<'_, Result<Vec<Candle>, MarketError>> {
+        self.candle_queries.lock().unwrap().push(query.clone());
+        if let Some(err) = self.candles_error.lock().unwrap().clone() {
+            return Box::pin(async move { Err(err) });
+        }
         self.inner.candles(query)
     }
-
     fn subscribe_candles(
         &self,
-        listing: ListingKey,
-        timeframe: TimeFrame,
-        adjustment: Adjustment,
+        l: ListingKey,
+        tf: TimeFrame,
+        adj: Adjustment,
     ) -> BoxFuture<'_, Result<DataStream<Candle>, MarketError>> {
-        self.inner.subscribe_candles(listing, timeframe, adjustment)
+        self.inner.subscribe_candles(l, tf, adj)
     }
-
     fn order_book(
         &self,
-        listing: ListingKey,
-        depth: u16,
+        l: ListingKey,
+        d: u16,
     ) -> BoxFuture<'_, Result<OrderBookSnapshot, MarketError>> {
-        self.inner.order_book(listing, depth)
+        self.inner.order_book(l, d)
     }
-
     fn subscribe_order_book(
         &self,
-        listing: ListingKey,
-        depth: u16,
+        l: ListingKey,
+        d: u16,
     ) -> BoxFuture<'_, Result<DataStream<OrderBookUpdate>, MarketError>> {
-        self.inner.subscribe_order_book(listing, depth)
+        self.inner.subscribe_order_book(l, d)
     }
-
     fn trades(
         &self,
-        listing: ListingKey,
-        limit: usize,
+        l: ListingKey,
+        lim: usize,
     ) -> BoxFuture<'_, Result<Vec<MarketTrade>, MarketError>> {
-        self.inner.trades(listing, limit)
+        self.inner.trades(l, lim)
     }
-
     fn subscribe_trades(
         &self,
-        listing: ListingKey,
+        l: ListingKey,
     ) -> BoxFuture<'_, Result<DataStream<MarketTrade>, MarketError>> {
-        self.inner.subscribe_trades(listing)
+        self.inner.subscribe_trades(l)
     }
-
     fn subscribe_force_orders(
         &self,
-        route: VenueRoute,
+        r: VenueRoute,
     ) -> BoxFuture<'_, Result<DataStream<ForceOrder>, MarketError>> {
-        self.inner.subscribe_force_orders(route)
+        self.inner.subscribe_force_orders(r)
     }
-
-    fn ticker(&self, listing: ListingKey) -> BoxFuture<'_, Result<Ticker, MarketError>> {
-        self.inner.ticker(listing)
+    fn ticker(&self, l: ListingKey) -> BoxFuture<'_, Result<Ticker, MarketError>> {
+        self.inner.ticker(l)
     }
-
-    fn all_tickers(&self, route: VenueRoute) -> BoxFuture<'_, Result<Vec<Ticker>, MarketError>> {
-        self.inner.all_tickers(route)
+    fn all_tickers(&self, r: VenueRoute) -> BoxFuture<'_, Result<Vec<Ticker>, MarketError>> {
+        self.inner.all_tickers(r)
     }
-
     fn subscribe_ticker(
         &self,
-        listing: ListingKey,
+        l: ListingKey,
     ) -> BoxFuture<'_, Result<DataStream<Ticker>, MarketError>> {
-        self.inner.subscribe_ticker(listing)
+        self.inner.subscribe_ticker(l)
     }
-
     fn open_interest(
         &self,
-        query: StatsQuery,
+        q: StatsQuery,
     ) -> BoxFuture<'_, Result<Vec<OpenInterestPoint>, MarketError>> {
-        if let Some(handler) = &self.on_open_interest {
-            let res = handler(&query);
-            return Box::pin(async move { res });
-        }
-        self.inner.open_interest(query)
+        self.stats_queries.lock().unwrap().push(q.clone());
+        self.inner.open_interest(q)
     }
-
     fn top_trader_account_ratio(
         &self,
-        query: StatsQuery,
+        q: StatsQuery,
     ) -> BoxFuture<'_, Result<Vec<LongShortRatioPoint>, MarketError>> {
-        self.inner.top_trader_account_ratio(query)
+        self.stats_queries.lock().unwrap().push(q.clone());
+        self.inner.top_trader_account_ratio(q)
     }
-
     fn top_trader_position_ratio(
         &self,
-        query: StatsQuery,
+        q: StatsQuery,
     ) -> BoxFuture<'_, Result<Vec<LongShortRatioPoint>, MarketError>> {
-        self.inner.top_trader_position_ratio(query)
+        self.stats_queries.lock().unwrap().push(q.clone());
+        self.inner.top_trader_position_ratio(q)
     }
-
     fn long_short_account_ratio(
         &self,
-        query: StatsQuery,
+        q: StatsQuery,
     ) -> BoxFuture<'_, Result<Vec<LongShortRatioPoint>, MarketError>> {
-        self.inner.long_short_account_ratio(query)
+        self.stats_queries.lock().unwrap().push(q.clone());
+        self.inner.long_short_account_ratio(q)
     }
-
     fn taker_volume(
         &self,
-        query: StatsQuery,
+        q: StatsQuery,
     ) -> BoxFuture<'_, Result<Vec<TakerVolumePoint>, MarketError>> {
-        self.inner.taker_volume(query)
+        self.stats_queries.lock().unwrap().push(q.clone());
+        self.inner.taker_volume(q)
     }
-
     fn prediction_events(
         &self,
-        query: PredictionEventsQuery,
+        q: PredictionEventsQuery,
     ) -> BoxFuture<'_, Result<PredictionEventsPage, MarketError>> {
-        self.inner.prediction_events(query)
+        self.inner.prediction_events(q)
     }
-
     fn prediction_event(
         &self,
-        event: PredictionEventRef,
+        e: PredictionEventRef,
     ) -> BoxFuture<'_, Result<PredictionEventDetail, MarketError>> {
-        self.inner.prediction_event(event)
+        self.inner.prediction_event(e)
     }
-
     fn prediction_series(
         &self,
-        event: PredictionEventRef,
+        e: PredictionEventRef,
         legs: Vec<PredictionLegRef>,
-        range: PredictionRange,
+        r: PredictionRange,
     ) -> BoxFuture<'_, Result<Vec<PredictionSeries>, MarketError>> {
-        self.inner.prediction_series(event, legs, range)
+        self.inner.prediction_series(e, legs, r)
     }
-
     fn subscribe_prediction_series(
         &self,
-        event: PredictionEventRef,
+        e: PredictionEventRef,
         legs: Vec<PredictionLegRef>,
     ) -> BoxFuture<'_, Result<DataStream<Vec<PredictionSeries>>, MarketError>> {
-        self.inner.subscribe_prediction_series(event, legs)
+        self.inner.subscribe_prediction_series(e, legs)
     }
-
     fn prediction_order_book(
         &self,
-        event: PredictionEventRef,
+        e: PredictionEventRef,
         legs: Vec<PredictionLegRef>,
         leg: PredictionLegRef,
     ) -> BoxFuture<'_, Result<PredictionOrderBook, MarketError>> {
-        self.inner.prediction_order_book(event, legs, leg)
+        self.inner.prediction_order_book(e, legs, leg)
     }
-
     fn subscribe_prediction_order_book(
         &self,
-        event: PredictionEventRef,
+        e: PredictionEventRef,
         legs: Vec<PredictionLegRef>,
         leg: PredictionLegRef,
     ) -> BoxFuture<'_, Result<DataStream<Vec<PredictionOrderBookUpdate>>, MarketError>> {
-        self.inner.subscribe_prediction_order_book(event, legs, leg)
+        self.inner.subscribe_prediction_order_book(e, legs, leg)
     }
 }
 
-fn tab_entry(
-    selection: Option<InstrumentSelection>,
-    config: &PerpetualStatisticsTabConfig,
-) -> InstrumentTabEntry<PerpetualStatisticsTabConfig> {
-    InstrumentTabEntry {
-        id: TabId::generate(),
-        selection,
-        pinned: true,
-        config: config.clone(),
+fn is_descendant_of(window: &ui::app::Window, mut node: NodeId, ancestor: NodeId) -> bool {
+    loop {
+        if node == ancestor {
+            return true;
+        }
+        let Some(p) = window.parent(node) else {
+            return false;
+        };
+        node = p;
     }
 }
 
-fn extract_first_tab_config(doc: &WorkspacesDocument) -> PerpetualStatisticsTabConfig {
-    let entry = doc.entries.first().expect("workspace entry");
-    let WorkspaceLayout::Pane { pane } = &entry.layout else {
-        panic!("expected single pane layout");
-    };
-    let PaneContentSpec::Widget {
-        config: Some(encoded),
-        ..
-    } = &pane.content
-    else {
-        panic!("expected widget config");
-    };
-    let decoded: InstrumentTabsConfig<PerpetualStatisticsTabConfig> =
-        encoded.decode().expect("decode tabs config");
-    decoded.tabs[0].config.clone()
+fn find_a11y_in_scope(
+    window: &ui::app::Window,
+    scope: NodeId,
+    role: accesskit::Role,
+    label_needle: &str,
+) -> Option<ui::headless::DomDumpNode> {
+    ui::headless::dump_dom_nodes(window).into_iter().find(|n| {
+        n.visible
+            && n.a11y_role == Some(role)
+            && n.a11y_label
+                .as_deref()
+                .is_some_and(|l| l.contains(label_needle))
+            && is_descendant_of(window, n.id, scope)
+    })
 }
 
-fn click_exact_option(harness: &mut WidgetTestHarness, label: &str) {
-    let node = harness
+fn is_node_visible(harness: &WidgetTestHarness, node: NodeId) -> bool {
+    harness
         .dom_nodes()
         .into_iter()
-        .find(|n| {
-            n.visible
-                && n.a11y_role == Some(accesskit::Role::ListBoxOption)
-                && n.a11y_label.as_deref() == Some(label)
-        })
-        .unwrap_or_else(|| {
-            panic!(
-                "no visible ListBoxOption with exact label {label:?}; texts: {:?}",
-                harness.visible_texts()
-            )
-        });
-    harness.click(node.x + node.width * 0.5, node.y + node.height * 0.5);
+        .find(|n| n.id == node)
+        .is_some_and(|n| n.visible)
 }
 
-fn canvas_rect(harness: &WidgetTestHarness) -> LogicalRect {
+fn mount_single_widget<W: Widget>(config: W::Config, hub: Arc<SpyMarketHub>) -> WidgetTestHarness {
+    let hub_setup = Arc::clone(&hub);
+    let mut harness = WidgetTestHarness::for_widget::<W>(config, move |_, services, _| {
+        services.insert::<dyn CatalogReader>(Arc::clone(&hub_setup) as Arc<dyn CatalogReader>);
+        services
+            .insert::<dyn MarketDataSource>(Arc::clone(&hub_setup) as Arc<dyn MarketDataSource>);
+    });
+    harness.pump_until(Duration::from_secs(3), |h| {
+        h.visible_texts()
+            .iter()
+            .any(|t| t == "01:00" || t == "00:59")
+    });
+    harness.pump_until_idle(60);
+    harness
+}
+
+fn exercise_widget_end_to_end<W: Widget>(
+    config: W::Config,
+    hub: Arc<SpyMarketHub>,
+    mode_btn_label: &str,
+    expected_hud_needle: &str,
+) {
+    let mut harness = mount_single_widget::<W>(config, Arc::clone(&hub));
+    harness.run_standard_ui_gates();
+    let img_intl = harness.readback();
+
     let canvas = find_node_by_a11y(
         harness.window(),
         accesskit::Role::Canvas,
         "Perpetual statistics chart",
     )
-    .expect("visible chart canvas node");
-    LogicalRect::new(
-        px(canvas.x),
-        px(canvas.y),
-        px(canvas.width),
-        px(canvas.height),
-    )
-}
+    .expect("canvas");
+    let canvas_rect = harness.rect_of(canvas.id);
+    assert_region_non_uniform(&img_intl, canvas_rect);
 
-#[derive(Clone, Debug, Default, serde::Serialize, serde::Deserialize)]
-struct SpotPublisherConfig {
-    #[serde(rename = "tag", default)]
-    tag: SmolStr,
-}
-
-impl WidgetConfig for SpotPublisherConfig {
-    const SCHEMA_VERSION: WidgetConfigSchemaVersion = WidgetConfigSchemaVersion::V1;
-}
-
-struct SpotPublisherBody;
-
-impl InstrumentTabBehavior for SpotPublisherBody {
-    type TabConfig = SpotPublisherConfig;
-    type TabWarm = ();
-
-    fn activate_tab(
-        &mut self,
-        tab: &mut InstrumentTabSlot<Self::TabConfig, Self::TabWarm>,
-        ctx: &mut WidgetContext<'_>,
-    ) {
-        tab.status = WidgetStatusState::Ready;
-        tab.has_content = true;
-        ctx.set_status(WidgetStatusState::Ready, true);
-    }
-
-    fn deactivate_tab(
-        &mut self,
-        _tab: &mut InstrumentTabSlot<Self::TabConfig, Self::TabWarm>,
-        _ctx: &mut WidgetContext<'_>,
-    ) {
-    }
-}
-
-struct SpotPublisherWidget {
-    tabs: InstrumentTabs<SpotPublisherConfig, ()>,
-    body: SpotPublisherBody,
-}
-
-impl SpotPublisherWidget {
-    const CAPABILITY: InstrumentCapabilitySpec =
-        InstrumentCapabilitySpec::new(CapabilityId::OrderBook);
-
-    fn add_tab(
-        &mut self,
-        selection: Option<InstrumentSelection>,
-        pinned: bool,
-        ctx: &mut WidgetContext<'_>,
-    ) -> TabId {
-        self.tabs
-            .add_tab(selection, pinned, true, &mut self.body, ctx)
-    }
-}
-
-impl Widget for SpotPublisherWidget {
-    type Config = InstrumentTabsConfig<SpotPublisherConfig>;
-    type Warm = InstrumentTabsWarm<()>;
-
-    const DESCRIPTOR: WidgetDescriptor = WidgetDescriptor::new(
-        WidgetId::new_static("kytrix.test.spot_publisher"),
-        "widget.names.order_book",
-        WidgetCategory::Market,
-        IconName::Layers,
-        WidgetConfigSchemaVersion::V1,
-    )
-    .with_instrument_role(InstrumentRole::Follow(Self::CAPABILITY));
-
-    fn mount(init: WidgetInit<Self::Config, Self::Warm>, ctx: &mut WidgetContext<'_>) -> Self {
-        let mut body = SpotPublisherBody;
-        let tabs = InstrumentTabs::mount(
-            init.header_slot,
-            init.config,
-            init.warm,
-            InstrumentTabsOptions {
-                widget_id: Self::DESCRIPTOR.id.clone(),
-                capability: Self::CAPABILITY,
-                allow_duplicate_instruments: false,
-            },
-            &mut body,
-            ctx,
-        );
-        Self { tabs, body }
-    }
-
-    fn poll_async(&mut self, ctx: &mut WidgetContext<'_>) {
-        self.tabs.poll_async(&mut self.body, ctx);
-    }
-
-    fn active_selection(&self) -> Option<InstrumentSelection> {
-        self.tabs.active_selection()
-    }
-
-    fn on_follow_instrument(
-        &mut self,
-        selection: &InstrumentSelection,
-        ctx: &mut WidgetContext<'_>,
-    ) -> FollowOutcome {
-        self.tabs
-            .on_follow_instrument(selection, &mut self.body, ctx)
-    }
-
-    fn config(&self) -> Self::Config {
-        self.tabs.config()
-    }
-
-    fn unmount(&mut self, ctx: &mut WidgetContext<'_>) {
-        self.tabs.unmount(&mut self.body, ctx);
-    }
-}
-
-#[test]
-fn descriptors_config_serialization_and_perpetual_only_filters() {
-    let expected: [(WidgetDescriptor, &str, CapabilityId); 5] = [
-        (
-            OpenInterestWidget::DESCRIPTOR,
-            "kytrix.open_interest",
-            CapabilityId::OpenInterest,
-        ),
-        (
-            TopTraderAccountRatioWidget::DESCRIPTOR,
-            "kytrix.top_trader_account_ratio",
-            CapabilityId::TopTraderAccountRatio,
-        ),
-        (
-            TopTraderPositionRatioWidget::DESCRIPTOR,
-            "kytrix.top_trader_position_ratio",
-            CapabilityId::TopTraderPositionRatio,
-        ),
-        (
-            LongShortAccountRatioWidget::DESCRIPTOR,
-            "kytrix.long_short_account_ratio",
-            CapabilityId::LongShortAccountRatio,
-        ),
-        (
-            TakerVolumeWidget::DESCRIPTOR,
-            "kytrix.taker_volume",
-            CapabilityId::TakerVolume,
-        ),
-    ];
-
-    for (desc, id, cap) in expected {
-        assert_eq!(desc.id.as_str(), id);
-        assert_eq!(desc.category, WidgetCategory::Derivatives);
-        assert_eq!(desc.config_schema_version, WidgetConfigSchemaVersion::V1);
-        assert_eq!(
-            desc.instrument_role,
-            InstrumentRole::Follow(
-                InstrumentCapabilitySpec::new(cap)
-                    .with_kind_filter(InstrumentKindFilter::PerpetualOnly)
-            )
-        );
-    }
-
-    assert_eq!(TIMEFRAMES.len(), 9);
-    assert_eq!(
-        PerpetualStatisticsTabConfig::default().timeframe,
-        DEFAULT_TIMEFRAME
+    harness.hover(
+        canvas.x + canvas.width * 0.45,
+        canvas.y + canvas.height * 0.50,
     );
-    let encoded = VersionedWidgetConfig::encode(&PerpetualStatisticsTabConfig {
-        timeframe: StatisticsTimeFrame::Hour4,
-    })
-    .expect("encode");
-    assert_eq!(encoded.schema_version, WidgetConfigSchemaVersion::V1);
-    let encoded_json = serde_json::to_string(&PerpetualStatisticsTabConfig {
-        timeframe: StatisticsTimeFrame::Hour4,
-    })
-    .expect("serialize config");
-    assert!(encoded_json.contains("\"timeframe\":\"4h\""));
-    let decoded: PerpetualStatisticsTabConfig = encoded.decode().expect("decode config");
-    assert_eq!(decoded.timeframe, StatisticsTimeFrame::Hour4);
-
-    let invalid: VersionedWidgetConfig = serde_json::from_value(serde_json::json!({
-        "schema_version": 1,
-        "payload": r#"{"timeframe":"99x"}"#,
-    }))
-    .expect("versioned json");
-    let fallback: PerpetualStatisticsTabConfig = decode_or_default(Some(invalid));
-    assert_eq!(fallback.timeframe, StatisticsTimeFrame::Minute5);
-}
-
-#[test]
-fn model_normalization_and_formatting_invariants() {
-    let mut raw_oi = Vec::new();
-    raw_oi.push(OpenInterestPoint {
-        timestamp: UnixMillis::ZERO,
-        quantity: parse_dec("99.0"),
-        notional: None,
-    });
-    for i in 0..35 {
-        raw_oi.push(OpenInterestPoint {
-            timestamp: ts(BASE_TS_MS + (i as i64) * 300_000),
-            quantity: parse_dec(&format!("{}.00", 100 + i)),
-            notional: Some(parse_dec(&format!("{}.00", 1_000 + i * 10))),
-        });
-    }
-    raw_oi.push(OpenInterestPoint {
-        timestamp: ts(BASE_TS_MS + 34 * 300_000),
-        quantity: parse_dec("777.00"),
-        notional: None,
-    });
-
-    let normalized_oi = normalize_open_interest(raw_oi).expect("normalize open interest");
-    let StatisticsSeries::OpenInterest(points) = normalized_oi else {
-        panic!("expected OpenInterest series");
-    };
-    assert_eq!(points.len(), usize::from(POINT_LIMIT));
-    assert_eq!(points[0].timestamp.as_i64(), BASE_TS_MS + 5 * 300_000);
-    assert_eq!(points[29].timestamp.as_i64(), BASE_TS_MS + 34 * 300_000);
-    assert_eq!(points[29].quantity, parse_dec("777.00"));
-
-    let raw_ratios = vec![
-        LongShortRatioPoint {
-            timestamp: ts(BASE_TS_MS),
-            ratio: parse_dec("0"),
-        },
-        LongShortRatioPoint {
-            timestamp: ts(BASE_TS_MS + 300_000),
-            ratio: parse_dec("1.5"),
-        },
-    ];
-    let normalized_ratio = normalize_long_short_ratio(raw_ratios).expect("normalize ratios");
-    assert_eq!(normalized_ratio.len(), 2);
-    assert_eq!(ratio_shares(parse_dec("0")), None);
-    let (long_s, short_s) = ratio_shares(parse_dec("1.5")).expect("valid ratio shares");
-    assert!((long_s - 0.6).abs() < 1e-6);
-    assert!((short_s - 0.4).abs() < 1e-6);
-    assert_eq!(format_share(long_s), "60.00%");
-    assert_eq!(format_ratio(1.5), "1.500");
-    assert_eq!(format_compact(2_500_000.0, 500_000.0), "2.5M");
-    assert_eq!(format_countdown(60), "01:00");
-    assert_eq!(format_countdown(5), "00:05");
-    assert_eq!(format_axis_time(BASE_TS_MS, UtcOffset::UTC), "01-01 00:00");
-    assert_eq!(
-        format_tooltip_time(BASE_TS_MS, UtcOffset::from_hms(8, 0, 0).expect("offset")),
-        "2024-01-01 08:00"
-    );
-}
-
-fn verify_widget_end_to_end<
-    W: Widget<Config = InstrumentTabsConfig<PerpetualStatisticsTabConfig>>,
->(
-    expected_legend: &[&str],
-    expected_stat_fragment: &str,
-    expected_tooltip_fragment: &str,
-    test_market_scheme_swap: bool,
-) {
-    let route = binance_perp_route();
-    let btc = perp_listing(&route, "BTC", "USDT", "BTCUSDT");
-    let btc_key = btc.key.clone();
-    let btc_sel = InstrumentSelection {
-        listing: btc_key.clone(),
-    };
-
-    let hub = Arc::new(FakeMarketHub::new());
-    hub.set_catalog(vec![binance_perp_scope()], vec![btc]);
-    {
-        let mut st = hub.state.write();
-        st.open_interest.insert(
-            btc_key.clone(),
-            Ok(sample_open_interest(1_200.0, 48_000_000.0)),
-        );
-        st.top_trader_account_ratio
-            .insert(btc_key.clone(), Ok(sample_ratios(1.35)));
-        st.top_trader_position_ratio
-            .insert(btc_key.clone(), Ok(sample_ratios(1.50)));
-        st.long_short_account_ratio
-            .insert(btc_key.clone(), Ok(sample_ratios(1.15)));
-        st.taker_volume
-            .insert(btc_key, Ok(sample_taker_volume(520.0, 410.0)));
-    }
-
-    let cfg = InstrumentTabsConfig::from_tabs(
-        vec![tab_entry(
-            Some(btc_sel),
-            &PerpetualStatisticsTabConfig::default(),
-        )],
-        0,
-    );
-    let mut harness = WidgetTestHarness::for_widget::<W>(cfg, move |_runtime, services, _host| {
-        services.insert::<dyn CatalogReader>(Arc::clone(&hub) as Arc<dyn CatalogReader>);
-        services.insert::<dyn MarketDataSource>(hub as Arc<dyn MarketDataSource>);
-    });
-
-    harness.pump_until(Duration::from_secs(3), |h| {
-        h.visible_texts()
+    harness.pump_until_idle(30);
+    assert_no_visible_text_overlap(harness.window());
+    assert!(
+        harness
+            .visible_texts()
             .iter()
-            .any(|t| t.contains(expected_stat_fragment))
-    });
-    harness.pump_until_idle(60);
+            .any(|t| t.contains(expected_hud_needle)),
+        "expected HUD needle {expected_hud_needle:?} in {:?}",
+        harness.visible_texts()
+    );
 
-    for legend in expected_legend {
-        assert_contains_text(harness.window(), legend);
-    }
-    assert_contains_text(harness.window(), "01-01 00:00");
+    harness.click_text(mode_btn_label);
+    harness.pump_until_idle(30);
     assert_no_visible_text_overlap(harness.window());
 
-    assert_has_a11y_role(
+    harness.click_a11y(accesskit::Role::Button, "Toggle price overlay");
+    harness.pump_until(Duration::from_secs(3), |h| {
+        h.visible_texts().iter().any(|t| t == "Price")
+    });
+    harness.pump_until_idle(30);
+    assert_no_visible_text_overlap(harness.window());
+
+    let x_axis_pt = LogicalPoint::new(
+        px(canvas.x + canvas.width * 0.5),
+        px(canvas.y + canvas.height + 12.0),
+    );
+    let _ = x_axis_pt;
+    let x_axis_rect = {
+        let base_chart = harness
+            .window()
+            .children(canvas.id)
+            .into_iter()
+            .next()
+            .expect("base chart");
+        let _ = base_chart;
+        ui::math::LogicalRect::new(
+            px(canvas.x),
+            px(canvas.y + canvas.height + 1.0),
+            px(canvas.width),
+            px(24.0),
+        )
+    };
+    let before_tz = harness.readback();
+    harness.set_time_zone(UtcOffset::from_hms(8, 0, 0).unwrap());
+    harness.pump_until_idle(30);
+    let after_tz = harness.readback();
+    assert_region_changed(&before_tz, &after_tz, x_axis_rect, 0.001);
+
+    let before_scheme = harness.readback();
+    harness.set_market_scheme(MarketColorScheme::Asia);
+    harness.pump_until_idle(30);
+    let after_scheme = harness.readback();
+    assert_region_changed(
+        &before_scheme,
+        &after_scheme,
+        harness.rect_of(canvas.id),
+        0.002,
+    );
+}
+
+#[test]
+fn all_five_widgets_end_to_end() {
+    let (hub_oi, listing) = SpyMarketHub::new(true);
+    let sel = InstrumentSelection::new(listing);
+
+    exercise_widget_end_to_end::<OpenInterestWidget>(
+        InstrumentTabsConfig::single_with_config(
+            Some(sel.clone()),
+            OpenInterestTabConfig::default(),
+        ),
+        hub_oi,
+        "USD",
+        "Delta",
+    );
+
+    let (hub_tta, _) = SpyMarketHub::new(true);
+    exercise_widget_end_to_end::<TopTraderAccountRatioWidget>(
+        InstrumentTabsConfig::single_with_config(
+            Some(sel.clone()),
+            LongShortRatioTabConfig::default(),
+        ),
+        hub_tta,
+        "Share",
+        "Account Ratio",
+    );
+
+    let (hub_ttp, _) = SpyMarketHub::new(true);
+    exercise_widget_end_to_end::<TopTraderPositionRatioWidget>(
+        InstrumentTabsConfig::single_with_config(
+            Some(sel.clone()),
+            LongShortRatioTabConfig::default(),
+        ),
+        hub_ttp,
+        "Share",
+        "Position Ratio",
+    );
+
+    let (hub_lsa, _) = SpyMarketHub::new(true);
+    exercise_widget_end_to_end::<LongShortAccountRatioWidget>(
+        InstrumentTabsConfig::single_with_config(
+            Some(sel.clone()),
+            LongShortRatioTabConfig::default(),
+        ),
+        hub_lsa,
+        "Share",
+        "Account Ratio",
+    );
+
+    let (hub_tv, _) = SpyMarketHub::new(true);
+    exercise_widget_end_to_end::<TakerVolumeWidget>(
+        InstrumentTabsConfig::single_with_config(Some(sel), TakerVolumeTabConfig::default()),
+        hub_tv,
+        "Delta & CVD",
+        "Buy Volume",
+    );
+}
+
+#[test]
+fn d1_header_toolbar_and_duplicate_symbol_tabs_with_warm_restore() {
+    let (hub, listing) = SpyMarketHub::new(true);
+    let sel = InstrumentSelection::new(listing);
+
+    let tab_5m = InstrumentTabEntry {
+        id: TabId::generate(),
+        selection: Some(sel.clone()),
+        pinned: true,
+        config: OpenInterestTabConfig {
+            timeframe: StatisticsTimeFrame::Minute5,
+            mode: OpenInterestUnit::Coin,
+            show_price_overlay: false,
+        },
+    };
+    let tab_1h = InstrumentTabEntry {
+        id: TabId::generate(),
+        selection: Some(sel),
+        pinned: true,
+        config: OpenInterestTabConfig {
+            timeframe: StatisticsTimeFrame::Hour1,
+            mode: OpenInterestUnit::Usd,
+            show_price_overlay: true,
+        },
+    };
+    let tab0_id = tab_5m.id.clone();
+    let tab1_id = tab_1h.id.clone();
+    let tabs_cfg = InstrumentTabsConfig::from_tabs(vec![tab_5m, tab_1h], 0);
+
+    let mut harness = mount_single_widget::<OpenInterestWidget>(tabs_cfg, Arc::clone(&hub));
+
+    let chrome = harness
+        .manager
+        .stage()
+        .pane_chrome_nodes(&harness.primary_pane)
+        .expect("pane chrome");
+    let header_children = harness.window().children(chrome.header_slot);
+    let tab_strip_root = harness
+        .manager
+        .stage()
+        .pane_widget_ref::<OpenInterestWidget>(&harness.primary_pane)
+        .expect("oi widget")
+        .tab_strip()
+        .root();
+    assert_eq!(header_children, vec![tab_strip_root]);
+
+    let header_texts: Vec<String> = harness
+        .dom_nodes()
+        .into_iter()
+        .filter(|n| n.visible && is_descendant_of(harness.window(), n.id, chrome.header_slot))
+        .filter_map(|n| n.text)
+        .collect();
+    assert!(header_texts.iter().any(|t| t == "BTC/USDT:USDT · 5m"));
+    assert!(header_texts.iter().any(|t| t == "BTC/USDT:USDT · 1h"));
+    assert!(!header_texts.iter().any(|t| t == "01:00" || t == "Coin"));
+
+    let toolbar_node = harness
+        .manager
+        .stage()
+        .pane_widget_ref::<OpenInterestWidget>(&harness.primary_pane)
+        .expect("oi widget")
+        .top_toolbar_node();
+    let toolbar_rect = harness.rect_of(toolbar_node);
+    assert!((toolbar_rect.size.height.value() - 32.0).abs() < 0.5);
+
+    let canvas = find_node_by_a11y(
         harness.window(),
         accesskit::Role::Canvas,
         "Perpetual statistics chart",
+    )
+    .expect("canvas");
+    harness.wheel_px(
+        canvas.x + canvas.width * 0.5,
+        canvas.y + canvas.height * 0.5,
+        0.0,
+        -120.0,
+        Modifiers::empty(),
     );
-    assert_has_a11y_role(
-        harness.window(),
-        accesskit::Role::ComboBox,
-        "Statistics interval",
+    harness.drag(
+        (
+            canvas.x + canvas.width * 0.3,
+            canvas.y + canvas.height * 0.5,
+        ),
+        (
+            canvas.x + canvas.width * 0.7,
+            canvas.y + canvas.height * 0.5,
+        ),
+        4,
     );
-    assert_has_a11y_role(
-        harness.window(),
-        accesskit::Role::Button,
-        "Refresh statistics now",
-    );
-    assert_has_a11y_role(
-        harness.window(),
-        accesskit::Role::Status,
-        "Refresh countdown",
-    );
+    harness.pump_until_idle(30);
+    let tab0_vp_after_pan = harness
+        .manager
+        .stage()
+        .pane_widget_ref::<OpenInterestWidget>(&harness.primary_pane)
+        .expect("oi widget")
+        .viewport();
+    assert!(tab0_vp_after_pan.custom_zoom);
+    assert!(tab0_vp_after_pan.right_offset > 1.0);
 
-    let rect = canvas_rect(&harness);
-    let quiet_img = harness.readback();
-    assert_not_blank(&quiet_img);
-    assert_region_non_uniform(&quiet_img, rect);
-
-    let hover_x = rect.origin.x.value() + rect.size.width.value() * 0.45;
-    let hover_y = rect.origin.y.value() + rect.size.height.value() * 0.50;
-    harness.hover(hover_x, hover_y);
-    harness.pump_frames(2, 16.6);
-
-    assert_contains_text(harness.window(), "2024-01-01");
-    assert_contains_text(harness.window(), expected_tooltip_fragment);
-    assert_no_visible_text_overlap(harness.window());
-
-    let hovered_img = harness.readback();
-    assert_region_changed(&quiet_img, &hovered_img, rect, 0.002);
-
-    harness.set_time_zone(UtcOffset::from_hms(8, 0, 0).expect("valid offset"));
-    harness.pump_frames(2, 16.6);
-    assert_contains_text(harness.window(), "01-01 08:00");
-    assert_contains_text(harness.window(), "2024-01-01 0");
-    assert_no_visible_text_overlap(harness.window());
-    harness.set_time_zone(UtcOffset::UTC);
-    harness.pump_frames(2, 16.6);
-
-    harness
-        .headless
-        .inject_input(harness.win, InputKind::PointerLeave);
-    harness.pump_frames(2, 16.6);
-    assert_not_contains_text(harness.window(), "2024-01-01");
-
-    if test_market_scheme_swap {
-        let intl_img = harness.readback();
-        {
-            let (window, reactive) = harness
-                .headless
-                .window_and_reactive_mut(harness.win)
-                .expect("window");
-            harness.host.theme.toggle_market_scheme(reactive);
-            harness
-                .manager
-                .refresh_theme_or_locale(window, reactive, &harness.host);
-        }
-        harness.pump_frames(2, 16.6);
-        let asia_img = harness.readback();
-        assert_region_changed(&intl_img, &asia_img, rect, 0.01);
-        {
-            let (window, reactive) = harness
-                .headless
-                .window_and_reactive_mut(harness.win)
-                .expect("window");
-            harness.host.theme.toggle_market_scheme(reactive);
-            harness
-                .manager
-                .refresh_theme_or_locale(window, reactive, &harness.host);
-        }
-        harness.pump_frames(2, 16.6);
+    harness.click_text("BTC/USDT:USDT · 1h");
+    harness.pump_until(Duration::from_secs(3), |h| {
+        let w = h
+            .manager
+            .stage()
+            .pane_widget_ref::<OpenInterestWidget>(&h.primary_pane)
+            .expect("oi widget");
+        w.tabs().active_tab().is_some_and(|t| t.id == tab1_id) && w.has_price_overlay_data()
+    });
+    harness.pump_until_idle(30);
+    {
+        let w = harness
+            .manager
+            .stage()
+            .pane_widget_ref::<OpenInterestWidget>(&harness.primary_pane)
+            .expect("oi widget");
+        assert_eq!(w.effective_mode(), OpenInterestUnit::Usd);
+        assert_eq!(w.viewport().visible_bars, 60.0);
+        assert_eq!(w.viewport().right_offset, 0.0);
+        assert!(is_node_visible(&harness, w.left_axis_col_node()));
     }
 
-    harness.set_reduce_motion(true);
-    harness.run_standard_ui_gates();
-    harness.resize(420.0, 340.0);
-    harness.pump_frames(2, 16.6);
-    assert_no_visible_text_overlap(harness.window());
-    harness.resize(1280.0, 800.0);
-    harness.pump_until_idle(60);
-}
-
-#[test]
-fn open_interest_widget_ui_hover_timezone_and_gates() {
-    verify_widget_end_to_end::<OpenInterestWidget>(
-        &["Amount (BTC)", "Value (USDT)"],
-        "1,562.50",
-        "1,3",
-        false,
-    );
-}
-
-#[test]
-fn top_trader_account_ratio_widget_ui_hover_scheme_and_gates() {
-    verify_widget_end_to_end::<TopTraderAccountRatioWidget>(
-        &["Long Accounts", "Short Accounts", "Account Ratio"],
-        "1.430",
-        "%",
-        true,
-    );
-}
-
-#[test]
-fn top_trader_position_ratio_widget_ui_hover_and_gates() {
-    verify_widget_end_to_end::<TopTraderPositionRatioWidget>(
-        &["Long Positions", "Short Positions", "Position Ratio"],
-        "1.580",
-        "%",
-        false,
-    );
-}
-
-#[test]
-fn long_short_account_ratio_widget_ui_hover_and_gates() {
-    verify_widget_end_to_end::<LongShortAccountRatioWidget>(
-        &["Long Accounts", "Short Accounts", "Account Ratio"],
-        "1.230",
-        "%",
-        false,
-    );
-}
-
-#[test]
-fn taker_volume_widget_ui_hover_scheme_and_gates() {
-    verify_widget_end_to_end::<TakerVolumeWidget>(
-        &["Buy Volume (BTC)", "Sell Volume (BTC)"],
-        "701.00",
-        "5",
-        true,
-    );
-}
-
-#[test]
-fn timeframe_select_persistence_manual_refresh_and_error_retry_flows() {
-    let route = binance_perp_route();
-    let btc = perp_listing(&route, "BTC", "USDT", "BTCUSDT");
-    let btc_sel = InstrumentSelection {
-        listing: btc.key.clone(),
-    };
-
-    let seen_timeframes: Arc<Mutex<Vec<StatisticsTimeFrame>>> = Arc::new(Mutex::new(Vec::new()));
-    let call_counter = Arc::new(AtomicUsize::new(0));
-    let fail_next = Arc::new(AtomicBool::new(false));
-    let return_empty = Arc::new(AtomicBool::new(false));
-
-    let hub = Arc::new(FakeMarketHub::new());
-    hub.set_catalog(vec![binance_perp_scope()], vec![btc]);
-
-    let scripted = {
-        let seen_timeframes = Arc::clone(&seen_timeframes);
-        let call_counter = Arc::clone(&call_counter);
-        let fail_next = Arc::clone(&fail_next);
-        let return_empty = Arc::clone(&return_empty);
-        Arc::new(ScriptedMarketSource {
-            inner: Arc::clone(&hub),
-            on_open_interest: Some(Arc::new(move |query| {
-                seen_timeframes.lock().unwrap().push(query.timeframe);
-                let call = call_counter.fetch_add(1, Ordering::AcqRel) + 1;
-                if fail_next.swap(false, Ordering::AcqRel) {
-                    return Err(MarketError::RateLimited);
-                }
-                if return_empty.load(Ordering::Acquire) {
-                    return Ok(Vec::new());
-                }
-                let base = match (query.timeframe, call) {
-                    (StatisticsTimeFrame::Hour1, _) => 4_000.0,
-                    (_, n) if n >= 2 => 2_500.0,
-                    _ => 1_000.0,
-                };
-                Ok(sample_open_interest(base, base * 40_000.0))
-            })),
-        })
-    };
-
-    let mut harness = WidgetTestHarness::for_widget::<OpenInterestWidget>(
-        InstrumentTabsConfig::from_tabs(
-            vec![tab_entry(
-                Some(btc_sel),
-                &PerpetualStatisticsTabConfig::default(),
-            )],
-            0,
-        ),
-        move |_runtime, services, _host| {
-            services.insert::<dyn CatalogReader>(hub as Arc<dyn CatalogReader>);
-            services.insert::<dyn MarketDataSource>(scripted as Arc<dyn MarketDataSource>);
-        },
-    );
-
-    harness.pump_until(Duration::from_secs(3), |h| {
-        h.visible_texts().iter().any(|t| t.contains("1,362.50"))
-    });
-    harness.pump_until_idle(60);
-    assert_eq!(
-        *seen_timeframes.lock().unwrap(),
-        vec![StatisticsTimeFrame::Minute5]
-    );
-
-    harness.click_a11y(accesskit::Role::Button, "Refresh statistics now");
-    harness.pump_until(Duration::from_secs(3), |h| {
-        h.visible_texts().iter().any(|t| t.contains("2,862.50"))
-    });
-    harness.pump_until_idle(60);
-    assert!(call_counter.load(Ordering::Acquire) >= 2);
+    harness.click_text("BTC/USDT:USDT · 5m");
+    harness.pump_frame(16.6);
+    {
+        let w = harness
+            .manager
+            .stage()
+            .pane_widget_ref::<OpenInterestWidget>(&harness.primary_pane)
+            .expect("oi widget");
+        assert_eq!(w.tabs().active_tab().map(|t| &t.id), Some(&tab0_id));
+        assert_eq!(w.effective_mode(), OpenInterestUnit::Coin);
+        assert!(!is_node_visible(&harness, w.left_axis_col_node()));
+        assert!((w.viewport().visible_bars - tab0_vp_after_pan.visible_bars).abs() < 1e-4);
+        assert!((w.viewport().right_offset - tab0_vp_after_pan.right_offset).abs() <= 0.51);
+    }
 
     harness.click_a11y(accesskit::Role::ComboBox, "Statistics interval");
     harness.pump_frames(2, 16.6);
-    assert_has_a11y_role(harness.window(), accesskit::Role::ListBox, "options");
-    assert_no_visible_text_overlap(harness.window());
-
-    click_exact_option(&mut harness, "1h");
+    harness.click_a11y(accesskit::Role::ListBoxOption, "15m");
     harness.pump_until(Duration::from_secs(3), |h| {
-        h.visible_texts().iter().any(|t| t.contains("4,362.50"))
+        h.visible_texts().iter().any(|t| t == "BTC/USDT:USDT · 15m")
     });
-    harness.pump_until_idle(60);
+}
 
+#[test]
+fn d2_fetch_limit_zoom_pan_jump_latest_and_xaxis_reset() {
+    let (hub, listing) = SpyMarketHub::new(true);
+    let sel = InstrumentSelection::new(listing);
+    let mut harness = mount_single_widget::<OpenInterestWidget>(
+        InstrumentTabsConfig::single_with_config(Some(sel), OpenInterestTabConfig::default()),
+        Arc::clone(&hub),
+    );
+
+    let last_q = hub.last_stats_query().expect("stats query");
+    assert_eq!(last_q.limit, FETCH_LIMIT);
+    assert_eq!(last_q.limit, 500);
+
+    let canvas = find_node_by_a11y(
+        harness.window(),
+        accesskit::Role::Canvas,
+        "Perpetual statistics chart",
+    )
+    .expect("canvas");
+    let canvas_rect = harness.rect_of(canvas.id);
+
+    let jump_node = harness
+        .manager
+        .stage()
+        .pane_widget_ref::<OpenInterestWidget>(&harness.primary_pane)
+        .expect("oi widget")
+        .jump_latest_node();
+    assert!(!is_node_visible(&harness, jump_node));
+
+    let img_before_zoom = harness.readback();
+    harness.wheel_px(
+        canvas.x + canvas.width * 0.5,
+        canvas.y + canvas.height * 0.5,
+        0.0,
+        -120.0,
+        Modifiers::empty(),
+    );
+    harness.pump_until_idle(30);
+    let img_after_zoom = harness.readback();
+    assert_region_changed(&img_before_zoom, &img_after_zoom, canvas_rect, 0.002);
+    let vp_zoomed = harness
+        .manager
+        .stage()
+        .pane_widget_ref::<OpenInterestWidget>(&harness.primary_pane)
+        .expect("oi widget")
+        .viewport();
+    assert!(vp_zoomed.visible_bars < 60.0);
+    assert!(vp_zoomed.custom_zoom);
+
+    harness.drag(
+        (
+            canvas.x + canvas.width * 0.25,
+            canvas.y + canvas.height * 0.5,
+        ),
+        (
+            canvas.x + canvas.width * 0.75,
+            canvas.y + canvas.height * 0.5,
+        ),
+        4,
+    );
+    harness.pump_until_idle(30);
+    let vp_panned = harness
+        .manager
+        .stage()
+        .pane_widget_ref::<OpenInterestWidget>(&harness.primary_pane)
+        .expect("oi widget")
+        .viewport();
+    assert!(vp_panned.right_offset > 1.0);
+    assert!(is_node_visible(&harness, jump_node));
+    assert_contained_within(harness.window(), jump_node, canvas.id, 1.0);
+    let jump_rect = harness.rect_of(jump_node);
     assert!(
-        seen_timeframes
-            .lock()
-            .unwrap()
-            .contains(&StatisticsTimeFrame::Hour1)
+        jump_rect.origin.x.value()
+            > canvas_rect.origin.x.value() + canvas_rect.size.width.value() * 0.5
     );
-    let saved_doc = harness
-        .spy
-        .last_saved_document()
-        .expect("saved doc after timeframe select");
-    assert_eq!(
-        extract_first_tab_config(&saved_doc).timeframe,
-        StatisticsTimeFrame::Hour1
+    assert!(
+        jump_rect.origin.y.value()
+            > canvas_rect.origin.y.value() + canvas_rect.size.height.value() * 0.5
     );
 
-    fail_next.store(true, Ordering::Release);
-    harness.click_a11y(accesskit::Role::Button, "Refresh statistics now");
-    harness.pump_until(Duration::from_secs(3), |h| {
-        h.visible_texts().iter().any(|t| t.contains("Retry"))
-    });
-    assert_has_a11y_role(harness.window(), accesskit::Role::Button, "Retry");
+    harness.click_node(jump_node);
     harness.pump_until_idle(30);
+    let vp_snapped = harness
+        .manager
+        .stage()
+        .pane_widget_ref::<OpenInterestWidget>(&harness.primary_pane)
+        .expect("oi widget")
+        .viewport();
+    assert!(vp_snapped.is_following_latest());
+    assert_eq!(vp_snapped.right_offset, 0.0);
+    assert!(!is_node_visible(&harness, jump_node));
 
-    harness.click_a11y(accesskit::Role::Button, "Retry");
-    harness.pump_until(Duration::from_secs(3), |h| {
-        h.visible_texts().iter().any(|t| t.contains("4,362.50"))
-            && !h.visible_texts().iter().any(|t| t.contains("Retry"))
-    });
-
-    return_empty.store(true, Ordering::Release);
-    harness.click_a11y(accesskit::Role::Button, "Refresh statistics now");
-    harness.pump_until(Duration::from_secs(3), |h| {
-        h.visible_texts().iter().any(|t| t.contains("No data"))
-    });
-    assert_no_visible_text_overlap(harness.window());
+    harness.drag(
+        (
+            canvas.x + canvas.width * 0.25,
+            canvas.y + canvas.height * 0.5,
+        ),
+        (
+            canvas.x + canvas.width * 0.65,
+            canvas.y + canvas.height * 0.5,
+        ),
+        4,
+    );
     harness.pump_until_idle(30);
+    let x_axis_pt_x = canvas.x + canvas.width * 0.5;
+    let x_axis_pt_y = canvas.y + canvas.height + 12.0;
+    harness.double_click(x_axis_pt_x, x_axis_pt_y);
+    harness.pump_until_idle(30);
+    let vp_reset = harness
+        .manager
+        .stage()
+        .pane_widget_ref::<OpenInterestWidget>(&harness.primary_pane)
+        .expect("oi widget")
+        .viewport();
+    assert_eq!(vp_reset.visible_bars, 60.0);
+    assert_eq!(vp_reset.right_offset, 0.0);
+    assert!(!vp_reset.custom_zoom);
 }
 
 #[test]
-fn waiting_select_instrument_and_unloaded_market_recovery() {
-    let mut select_harness = WidgetTestHarness::for_widget::<TakerVolumeWidget>(
-        InstrumentTabsConfig::from_tabs(
-            vec![tab_entry(None, &PerpetualStatisticsTabConfig::default())],
-            0,
-        ),
-        |_runtime, _services, _host| {},
-    );
-    select_harness.pump_frames(2, 16.6);
-    assert_contains_text(select_harness.window(), "Select instrument");
-    assert_not_contains_text(select_harness.window(), "<p");
-    select_harness.set_language(Locale::ZhCn);
-    assert_contains_text(select_harness.window(), "选择标的");
-    select_harness.set_language(Locale::En);
-    assert_no_visible_text_overlap(select_harness.window());
-    select_harness.click_a11y(accesskit::Role::Button, "Add instrument tab");
-    select_harness.pump_frames(2, 16.6);
-    assert!(select_harness.spy.picker_requests().is_empty());
-    select_harness.click_a11y(accesskit::Role::Button, "Select instrument");
-    select_harness.pump_frames(2, 16.6);
-    let picker_reqs = select_harness.spy.picker_requests();
-    assert_eq!(picker_reqs.len(), 1);
-    assert_eq!(
-        picker_reqs[0].capability,
-        InstrumentCapabilitySpec::new(CapabilityId::TakerVolume)
-            .with_kind_filter(InstrumentKindFilter::PerpetualOnly)
-    );
-    select_harness.pump_until_idle(30);
-
-    let route = binance_perp_route();
-    let btc = perp_listing(&route, "BTC", "USDT", "BTCUSDT");
-    let btc_key = btc.key.clone();
-    let btc_sel = InstrumentSelection {
-        listing: btc_key.clone(),
-    };
-
-    let hub = Arc::new(FakeMarketHub::new());
-    hub.state
-        .write()
-        .taker_volume
-        .insert(btc_key, Ok(sample_taker_volume(300.0, 250.0)));
-
-    let hub_for_setup = Arc::clone(&hub);
-    let mut harness = WidgetTestHarness::for_widget::<TakerVolumeWidget>(
-        InstrumentTabsConfig::from_tabs(
-            vec![tab_entry(
-                Some(btc_sel),
-                &PerpetualStatisticsTabConfig::default(),
-            )],
-            0,
-        ),
-        move |_runtime, services, _host| {
-            services
-                .insert::<dyn CatalogReader>(Arc::clone(&hub_for_setup) as Arc<dyn CatalogReader>);
-            services.insert::<dyn MarketDataSource>(hub_for_setup as Arc<dyn MarketDataSource>);
-        },
+fn d3_price_overlay_lazy_rpc_error_resilience_and_toggle_off() {
+    let (hub, listing) = SpyMarketHub::new(true);
+    let sel = InstrumentSelection::new(listing);
+    let mut harness = mount_single_widget::<OpenInterestWidget>(
+        InstrumentTabsConfig::single_with_config(Some(sel), OpenInterestTabConfig::default()),
+        Arc::clone(&hub),
     );
 
-    harness.pump_frames(2, 16.6);
-    assert_contains_text(harness.window(), "Market participant");
-    assert_no_visible_text_overlap(harness.window());
-    harness.pump_until_idle(30);
+    assert_eq!(hub.candle_calls(), 0);
+    let left_col = harness
+        .manager
+        .stage()
+        .pane_widget_ref::<OpenInterestWidget>(&harness.primary_pane)
+        .expect("oi widget")
+        .left_axis_col_node();
+    assert!(!is_node_visible(&harness, left_col));
 
-    hub.set_catalog(vec![binance_perp_scope()], vec![btc]);
-    harness.bump_catalog();
-
+    harness.click_a11y(accesskit::Role::Button, "Toggle price overlay");
     harness.pump_until(Duration::from_secs(3), |h| {
-        h.visible_texts().iter().any(|t| t.contains("Buy Volume"))
+        h.visible_texts().iter().any(|t| t == "Price")
     });
-    assert_no_visible_text_overlap(harness.window());
-    harness.pump_until_idle(60);
+    harness.pump_until_idle(30);
+    assert_eq!(hub.candle_calls(), 1);
+    let cq = hub.last_candle_query().expect("candle query");
+    assert_eq!(cq.timeframe, TimeFrame::Minute5);
+    assert!(cq.start.is_some() && cq.end.is_some());
+    assert!(is_node_visible(&harness, left_col));
+    assert!(harness.dom_nodes().into_iter().any(|n| n.visible
+        && is_descendant_of(harness.window(), n.id, left_col)
+        && n.text.as_deref().is_some_and(|t| !t.is_empty())));
+
+    harness.click_a11y(accesskit::Role::Button, "Toggle price overlay");
+    harness.pump_until_idle(30);
+    assert!(!is_node_visible(&harness, left_col));
+    assert!(!harness.visible_texts().iter().any(|t| t == "Price"));
+
+    hub.set_candles_error(Some(MarketError::Timeout));
+    harness.click_a11y(accesskit::Role::Button, "Toggle price overlay");
+    harness.pump_until(Duration::from_secs(3), |_| hub.candle_calls() == 2);
+    harness.pump_until_idle(30);
+    assert!(!is_node_visible(&harness, left_col));
+    assert!(!harness.visible_texts().iter().any(|t| t == "Retry"));
+    assert!(harness.visible_texts().iter().any(|t| t == "Delta"));
 }
 
 #[test]
-fn multi_tab_warm_cache_workspace_restore_follow_sync_and_spot_rejection() {
-    let perp_route = binance_perp_route();
-    let spot_route = binance_spot_route();
-    let btc_perp = perp_listing(&perp_route, "BTC", "USDT", "BTCUSDT");
-    let eth_perp = perp_listing(&perp_route, "ETH", "USDT", "ETHUSDT");
-    let btc_spot = spot_listing(&spot_route, "BTC", "USDT", "BTCUSDT");
-
-    let btc_perp_key = btc_perp.key.clone();
-    let eth_perp_key = eth_perp.key.clone();
-    let btc_spot_key = btc_spot.key.clone();
-
-    let btc_perp_sel = InstrumentSelection {
-        listing: btc_perp_key.clone(),
-    };
-    let eth_perp_sel = InstrumentSelection {
-        listing: eth_perp_key.clone(),
-    };
-    let btc_spot_sel = InstrumentSelection {
-        listing: btc_spot_key,
-    };
-
-    let block_btc = Arc::new(AtomicBool::new(false));
-    let hub = Arc::new(FakeMarketHub::new());
-    hub.set_catalog(
-        vec![binance_perp_scope(), binance_spot_scope()],
-        vec![btc_perp, eth_perp, btc_spot],
+fn d4_d5_d6_metric_modes_missing_notional_and_anchored_cvd() {
+    let (hub_no_notional, listing_no_notional) = SpyMarketHub::new(false);
+    let sel_no = InstrumentSelection::new(listing_no_notional);
+    let mut harness_no = mount_single_widget::<OpenInterestWidget>(
+        InstrumentTabsConfig::single_with_config(
+            Some(sel_no),
+            OpenInterestTabConfig {
+                timeframe: StatisticsTimeFrame::Minute5,
+                mode: OpenInterestUnit::Usd,
+                show_price_overlay: false,
+            },
+        ),
+        hub_no_notional,
     );
     {
-        let mut st = hub.state.write();
-        st.taker_volume
-            .insert(btc_perp_key.clone(), Ok(sample_taker_volume(400.0, 320.0)));
-        st.taker_volume.insert(
-            eth_perp_key.clone(),
-            Ok(sample_taker_volume(9_100.0, 7_400.0)),
-        );
+        let w = harness_no
+            .manager
+            .stage()
+            .pane_widget_ref::<OpenInterestWidget>(&harness_no.primary_pane)
+            .expect("oi widget");
+        assert_eq!(w.effective_mode(), OpenInterestUnit::Coin);
+    }
+    harness_no.click_text("USD");
+    harness_no.pump_until_idle(20);
+    {
+        let w = harness_no
+            .manager
+            .stage()
+            .pane_widget_ref::<OpenInterestWidget>(&harness_no.primary_pane)
+            .expect("oi widget");
+        assert_eq!(w.effective_mode(), OpenInterestUnit::Coin);
     }
 
-    let scripted = {
-        let btc_perp_key = btc_perp_key.clone();
-        let eth_perp_key = eth_perp_key.clone();
-        let block_btc = Arc::clone(&block_btc);
-        Arc::new(ScriptedMarketSource {
-            inner: Arc::clone(&hub),
-            on_open_interest: Some(Arc::new(move |query| {
-                if query.listing == btc_perp_key {
-                    if block_btc.load(Ordering::Acquire) {
-                        return Err(MarketError::InvalidRequest {
-                            reason: SmolStr::new_static("gated"),
-                        });
-                    }
-                    Ok(sample_open_interest(1_100.0, 44_000_000.0))
-                } else if query.listing == eth_perp_key {
-                    Ok(sample_open_interest(8_200.0, 24_000_000.0))
-                } else {
-                    panic!("unexpected listing: {:?}", query.listing);
-                }
-            })),
-        })
-    };
-
-    let btc_tab_id = TabId::generate();
-    let eth_tab_id = TabId::generate();
-    let initial_cfg = InstrumentTabsConfig::from_tabs(
-        vec![
-            InstrumentTabEntry {
-                id: btc_tab_id.clone(),
-                selection: Some(btc_perp_sel),
-                pinned: true,
-                config: PerpetualStatisticsTabConfig::default(),
-            },
-            InstrumentTabEntry {
-                id: eth_tab_id.clone(),
-                selection: Some(eth_perp_sel.clone()),
-                pinned: true,
-                config: PerpetualStatisticsTabConfig::default(),
-            },
-        ],
-        0,
+    let (hub_ls, listing_ls) = SpyMarketHub::new(true);
+    let sel_ls = InstrumentSelection::new(listing_ls);
+    let mut harness_ls = mount_single_widget::<TopTraderAccountRatioWidget>(
+        InstrumentTabsConfig::single_with_config(Some(sel_ls), LongShortRatioTabConfig::default()),
+        hub_ls,
     );
+    let ls_texts = harness_ls.visible_texts();
+    assert!(ls_texts.iter().any(|t| t == "Account Ratio"));
+    assert!(ls_texts.iter().any(|t| t == "Long Accounts"));
+    assert!(ls_texts.iter().any(|t| t == "Short Accounts"));
+    assert!(ls_texts.iter().any(|t| t == "Mean"));
+    assert!(ls_texts.iter().any(|t| t == "H/L"));
+    harness_ls.click_text("Share");
+    harness_ls.pump_until_idle(30);
+    assert!(harness_ls.visible_texts().iter().any(|t| t == "50%"));
 
-    let mut registry = WidgetRegistry::new();
-    registry
-        .register_widget::<OpenInterestWidget>()
-        .expect("register open_interest");
-    registry
-        .register_widget::<TakerVolumeWidget>()
-        .expect("register taker_volume");
-    registry
-        .register_widget::<SpotPublisherWidget>()
-        .expect("register spot publisher");
+    let (hub_tv, listing_tv) = SpyMarketHub::new(true);
+    let sel_tv = InstrumentSelection::new(listing_tv);
+    let mut harness_tv = mount_single_widget::<TakerVolumeWidget>(
+        InstrumentTabsConfig::single_with_config(Some(sel_tv), TakerVolumeTabConfig::default()),
+        hub_tv,
+    );
+    let tv_left = harness_tv
+        .manager
+        .stage()
+        .pane_widget_ref::<TakerVolumeWidget>(&harness_tv.primary_pane)
+        .expect("tv widget")
+        .left_axis_col_node();
+    assert!(!is_node_visible(&harness_tv, tv_left));
 
-    let primary_pane_id = PaneId::generate();
-    let ws1_id = WorkspaceId::generate();
+    harness_tv.click_text("Delta & CVD");
+    harness_tv.pump_until_idle(30);
+    assert!(is_node_visible(&harness_tv, tv_left));
+
+    let cvd_value_at_rest = |h: &WidgetTestHarness| -> String {
+        let dom = h.dom_nodes();
+        let cvd_idx = dom
+            .iter()
+            .position(|n| n.visible && n.text.as_deref() == Some("CVD"))
+            .expect("CVD label");
+        dom[cvd_idx + 1].text.clone().expect("CVD value text")
+    };
+    let cvd_latest = cvd_value_at_rest(&harness_tv);
+
+    let canvas = find_node_by_a11y(
+        harness_tv.window(),
+        accesskit::Role::Canvas,
+        "Perpetual statistics chart",
+    )
+    .expect("canvas");
+    harness_tv.drag(
+        (
+            canvas.x + canvas.width * 0.2,
+            canvas.y + canvas.height * 0.5,
+        ),
+        (
+            canvas.x + canvas.width * 0.85,
+            canvas.y + canvas.height * 0.5,
+        ),
+        5,
+    );
+    harness_tv.pump_until_idle(30);
+    let cvd_panned = cvd_value_at_rest(&harness_tv);
+    assert_ne!(cvd_latest, cvd_panned);
+
+    harness_tv.click_a11y(accesskit::Role::Button, "Toggle price overlay");
+    harness_tv.pump_until(Duration::from_secs(3), |h| {
+        h.visible_texts().iter().any(|t| t == "Price")
+    });
+    harness_tv.pump_until_idle(30);
+    assert!(is_node_visible(&harness_tv, tv_left));
+}
+
+#[test]
+fn d7_d8_d9_d10_hover_split_narrow_countdown_and_manual_refresh() {
+    let (hub, listing) = SpyMarketHub::new(true);
+    let sel = InstrumentSelection::new(listing);
+
+    let narrow_pane_id = PaneId::generate();
+    let wide_pane_id = PaneId::generate();
+    let cfg = InstrumentTabsConfig::single_with_config(Some(sel), OpenInterestTabConfig::default());
+    let encoded = VersionedWidgetConfig::encode(&cfg).expect("encode");
+    let widget_id = SmolStr::new(OpenInterestWidget::DESCRIPTOR.id.as_str());
+
+    let narrow_pane = PaneSpec {
+        id: narrow_pane_id.clone(),
+        content: PaneContentSpec::Widget {
+            widget_id: widget_id.clone(),
+            config: Some(encoded.clone()),
+        },
+        follow_group: None,
+    };
+    let wide_pane = PaneSpec {
+        id: wide_pane_id.clone(),
+        content: PaneContentSpec::Widget {
+            widget_id,
+            config: Some(encoded),
+        },
+        follow_group: None,
+    };
+    let ws_id = WorkspaceId::generate();
     let doc = WorkspacesDocument {
         schema_version: WORKSPACES_SCHEMA_VERSION,
-        active: Some(ws1_id.clone()),
+        active: Some(ws_id.clone()),
         entries: vec![WorkspaceEntry {
-            id: ws1_id.clone(),
-            name: SmolStr::new_static("Perpetuals"),
-            layout: WorkspaceLayout::Pane {
-                pane: PaneSpec {
-                    id: primary_pane_id.clone(),
-                    content: PaneContentSpec::Widget {
-                        widget_id: SmolStr::new_static("kytrix.open_interest"),
-                        config: Some(VersionedWidgetConfig::encode(&initial_cfg).unwrap()),
-                    },
-                    follow_group: Some(FollowGroup::GROUP_1),
-                },
+            id: ws_id,
+            name: SmolStr::new_static("SplitTest"),
+            layout: WorkspaceLayout::Split {
+                orientation: SplitOrientation::Horizontal,
+                ratio: SplitRatio::new(0.25).expect("ratio"),
+                head: Box::new(WorkspaceLayout::Pane { pane: narrow_pane }),
+                tail: Box::new(WorkspaceLayout::Pane { pane: wide_pane }),
             },
         }],
         widget_defaults: Default::default(),
     };
 
+    let mut registry = WidgetRegistry::new();
+    registry
+        .register_widget::<OpenInterestWidget>()
+        .expect("register oi");
+    let hub_setup = Arc::clone(&hub);
     let mut harness = WidgetTestHarness::for_workspace(
         registry,
         doc,
         LogicalSize::new(px(1280.0), px(800.0)),
         HeadlessBackend::Auto,
-        move |_runtime, services, _host| {
-            services.insert::<dyn CatalogReader>(hub as Arc<dyn CatalogReader>);
-            services.insert::<dyn MarketDataSource>(scripted as Arc<dyn MarketDataSource>);
+        move |_, services, _| {
+            services.insert::<dyn CatalogReader>(Arc::clone(&hub_setup) as Arc<dyn CatalogReader>);
+            services.insert::<dyn MarketDataSource>(
+                Arc::clone(&hub_setup) as Arc<dyn MarketDataSource>,
+            );
         },
     );
 
     harness.pump_until(Duration::from_secs(3), |h| {
-        h.visible_texts().iter().any(|t| t.contains("1,462.50"))
+        h.visible_texts()
+            .iter()
+            .any(|t| t == "01:00" || t == "00:59")
     });
     harness.pump_until_idle(60);
+    assert_no_visible_text_overlap(harness.window());
 
-    let (follower_pane_id, spot_pane_id) = {
-        let (window, reactive) = harness
-            .headless
-            .window_and_reactive_mut(harness.win)
-            .expect("window");
-        let mut env = StageEnv::new(window, reactive, &harness.registry, &harness.host);
-        let follower = harness
-            .manager
-            .split_pane(
-                &primary_pane_id,
-                SplitOrientation::Horizontal,
-                SplitPlacement::After,
-                &mut env,
-            )
-            .expect("split follower pane");
-        assert!(harness.manager.set_pane_widget(
-            &follower,
-            &WidgetId::new_static("kytrix.taker_volume"),
-            env.window,
-            env.reactive,
-            env.registry,
-            env.host,
-        ));
-        assert!(harness.manager.stage_mut().set_pane_follow_group(
-            &follower,
-            Some(FollowGroup::GROUP_1),
-            env.window,
-            env.reactive,
-            env.host,
-        ));
+    let narrow_container = harness
+        .manager
+        .stage()
+        .pane_container(&narrow_pane_id)
+        .expect("narrow container");
+    let wide_container = harness
+        .manager
+        .stage()
+        .pane_container(&wide_pane_id)
+        .expect("wide container");
+    let narrow_rect = harness.rect_of(narrow_container);
+    assert!(narrow_rect.size.width.value() < 380.0);
 
-        let spot_pane = harness
-            .manager
-            .split_pane(
-                &follower,
-                SplitOrientation::Vertical,
-                SplitPlacement::After,
-                &mut env,
-            )
-            .expect("split spot publisher pane");
-        assert!(harness.manager.set_pane_widget(
-            &spot_pane,
-            &WidgetId::new_static("kytrix.test.spot_publisher"),
-            env.window,
-            env.reactive,
-            env.registry,
-            env.host,
-        ));
-        assert!(harness.manager.stage_mut().set_pane_follow_group(
-            &spot_pane,
-            Some(FollowGroup::GROUP_1),
-            env.window,
-            env.reactive,
-            env.host,
-        ));
-        (follower, spot_pane)
-    };
-    harness.pump_frames(3, 16.6);
+    let narrow_cd = harness
+        .manager
+        .stage()
+        .pane_widget_ref::<OpenInterestWidget>(&narrow_pane_id)
+        .expect("narrow widget")
+        .countdown_box_node();
+    let wide_cd = harness
+        .manager
+        .stage()
+        .pane_widget_ref::<OpenInterestWidget>(&wide_pane_id)
+        .expect("wide widget")
+        .countdown_box_node();
+    assert!(!is_node_visible(&harness, narrow_cd));
+    assert!(is_node_visible(&harness, wide_cd));
 
-    {
-        let (window, reactive) = harness
-            .headless
-            .window_and_reactive_mut(harness.win)
-            .expect("window");
-        assert_eq!(
-            harness.manager.stage_mut().with_pane_widget(
-                &primary_pane_id,
-                window,
-                reactive,
-                &harness.host,
-                |any, ctx| {
-                    any.downcast_mut::<OpenInterestWidget>()
-                        .expect("oi")
-                        .activate_tab_by_id(&eth_tab_id, ctx)
-                },
-            ),
-            Some(true)
-        );
+    let narrow_toolbar = harness
+        .manager
+        .stage()
+        .pane_widget_ref::<OpenInterestWidget>(&narrow_pane_id)
+        .expect("narrow widget")
+        .top_toolbar_node();
+    let usd_btn = find_a11y_in_scope(
+        harness.window(),
+        narrow_toolbar,
+        accesskit::Role::RadioButton,
+        "USD",
+    )
+    .expect("narrow USD radio");
+    let tf_btn = find_a11y_in_scope(
+        harness.window(),
+        narrow_toolbar,
+        accesskit::Role::ComboBox,
+        "Statistics interval",
+    )
+    .expect("narrow timeframe select");
+    let price_btn = find_a11y_in_scope(
+        harness.window(),
+        narrow_toolbar,
+        accesskit::Role::Button,
+        "Toggle price overlay",
+    )
+    .expect("narrow price button");
+    let refresh_btn = find_a11y_in_scope(
+        harness.window(),
+        narrow_toolbar,
+        accesskit::Role::Button,
+        "Refresh statistics now",
+    )
+    .expect("narrow refresh button");
+
+    for id in [usd_btn.id, tf_btn.id, price_btn.id, refresh_btn.id] {
+        assert_non_zero_area(harness.window(), id);
+        assert_contained_within(harness.window(), id, narrow_container, 1.0);
     }
 
-    harness.pump_until(Duration::from_secs(3), |h| {
-        h.visible_texts().iter().any(|t| t.contains("8,562.50"))
-            && h.visible_texts()
-                .iter()
-                .any(|t| t.contains("Buy Volume (ETH)"))
-    });
+    harness.click_node(usd_btn.id);
+    harness.pump_until_idle(30);
     assert_eq!(
         harness
             .manager
             .stage()
-            .pane_widget_ref::<TakerVolumeWidget>(&follower_pane_id)
-            .expect("follower")
-            .tabs()
-            .active_selection(),
-        Some(eth_perp_sel.clone())
+            .pane_widget_ref::<OpenInterestWidget>(&narrow_pane_id)
+            .expect("narrow widget")
+            .effective_mode(),
+        OpenInterestUnit::Usd
     );
 
-    {
-        let (window, reactive) = harness
-            .headless
-            .window_and_reactive_mut(harness.win)
-            .expect("window");
-        assert!(
+    harness.click_node(price_btn.id);
+    harness.pump_until_idle(30);
+
+    let wide_canvas = find_a11y_in_scope(
+        harness.window(),
+        wide_container,
+        accesskit::Role::Canvas,
+        "Perpetual statistics chart",
+    )
+    .expect("wide canvas");
+    let (base_before_hover, hover_before) = {
+        let w = harness
+            .manager
+            .stage()
+            .pane_widget_ref::<OpenInterestWidget>(&wide_pane_id)
+            .expect("wide widget");
+        (w.base_scene_builds(), w.hover_updates())
+    };
+    harness.hover(
+        wide_canvas.x + wide_canvas.width * 0.4,
+        wide_canvas.y + wide_canvas.height * 0.45,
+    );
+    harness.pump_until_idle(30);
+    let (base_after_hover, hover_after) = {
+        let w = harness
+            .manager
+            .stage()
+            .pane_widget_ref::<OpenInterestWidget>(&wide_pane_id)
+            .expect("wide widget");
+        (w.base_scene_builds(), w.hover_updates())
+    };
+    assert_eq!(base_before_hover, base_after_hover);
+    assert!(hover_after > hover_before);
+    assert_no_visible_text_overlap(harness.window());
+
+    let (base_before_cd, toolbar_before_cd) = {
+        let w = harness
+            .manager
+            .stage()
+            .pane_widget_ref::<OpenInterestWidget>(&wide_pane_id)
+            .expect("wide widget");
+        (w.base_scene_builds(), w.toolbar_rebuilds())
+    };
+    harness.pump_until(Duration::from_secs(3), |h| {
+        h.visible_texts()
+            .iter()
+            .any(|t| t == "00:59" || t == "00:58")
+    });
+    let (base_after_cd, toolbar_after_cd) = {
+        let w = harness
+            .manager
+            .stage()
+            .pane_widget_ref::<OpenInterestWidget>(&wide_pane_id)
+            .expect("wide widget");
+        (w.base_scene_builds(), w.toolbar_rebuilds())
+    };
+    assert_eq!(base_before_cd, base_after_cd);
+    assert_eq!(toolbar_before_cd, toolbar_after_cd);
+
+    let calls_before_refresh = hub.stats_calls();
+    harness.click_node(refresh_btn.id);
+    harness.pump_until(Duration::from_secs(3), |_| {
+        hub.stats_calls() > calls_before_refresh
+    });
+    harness.pump_until_idle(30);
+    assert_no_visible_text_overlap(harness.window());
+}
+
+#[test]
+fn wide_canvas_click_and_select_placeholder_renders_cleanly() {
+    let (hub, _) = SpyMarketHub::new(true);
+    let hub_setup = Arc::clone(&hub);
+    let mut harness = WidgetTestHarness::for_widget::<OpenInterestWidget>(
+        InstrumentTabsConfig::empty(),
+        move |_, services, _| {
+            services.insert::<dyn CatalogReader>(Arc::clone(&hub_setup) as Arc<dyn CatalogReader>);
+            services.insert::<dyn MarketDataSource>(
+                Arc::clone(&hub_setup) as Arc<dyn MarketDataSource>,
+            );
+        },
+    );
+    harness.pump_until_idle(30);
+    assert!(
+        harness
+            .visible_texts()
+            .iter()
+            .any(|t| t.contains("Select instrument"))
+    );
+    assert_no_visible_text_overlap(harness.window());
+    let img = harness.readback();
+    let _ = find_node_by_text(harness.window(), "Select instrument");
+    assert_region_non_uniform(
+        &img,
+        harness.rect_of(
             harness
                 .manager
-                .stage_mut()
-                .with_pane_widget(
-                    &spot_pane_id,
-                    window,
-                    reactive,
-                    &harness.host,
-                    |any, ctx| {
-                        any.downcast_mut::<SpotPublisherWidget>()
-                            .expect("spot")
-                            .add_tab(Some(btc_spot_sel.clone()), true, ctx)
-                    },
-                )
-                .is_some()
-        );
+                .stage()
+                .pane_container(&harness.primary_pane)
+                .unwrap(),
+        ),
+    );
+    let _ = LogicalPoint::new(px(0.0), px(0.0));
+}
+
+struct GatedMarketHub {
+    inner: Arc<SpyMarketHub>,
+    stats_gate: Arc<Notify>,
+    delay_stats: AtomicBool,
+    candles_gate: Arc<Notify>,
+    delay_candles: AtomicBool,
+    candles_calls: AtomicUsize,
+}
+
+impl GatedMarketHub {
+    fn new() -> (Arc<Self>, ListingKey) {
+        let (inner, listing) = SpyMarketHub::new(true);
+        (
+            Arc::new(Self {
+                inner,
+                stats_gate: Arc::new(Notify::new()),
+                delay_stats: AtomicBool::new(false),
+                candles_gate: Arc::new(Notify::new()),
+                delay_candles: AtomicBool::new(false),
+                candles_calls: AtomicUsize::new(0),
+            }),
+            listing,
+        )
     }
+}
+
+impl CatalogReader for GatedMarketHub {
+    fn snapshot(&self) -> Arc<CatalogSnapshot> {
+        self.inner.snapshot()
+    }
+    fn subscribe_generation(&self) -> tokio::sync::watch::Receiver<u64> {
+        self.inner.subscribe_generation()
+    }
+    fn supported_timeframes(&self, route: &VenueRoute) -> Result<Vec<TimeFrame>, MarketError> {
+        self.inner.supported_timeframes(route)
+    }
+    fn supported_adjustments(&self, route: &VenueRoute) -> Result<Vec<Adjustment>, MarketError> {
+        self.inner.supported_adjustments(route)
+    }
+    fn order_book_depth(&self, route: &VenueRoute) -> Result<u16, MarketError> {
+        self.inner.order_book_depth(route)
+    }
+}
+
+impl MarketDataSource for GatedMarketHub {
+    fn candles(&self, query: CandleQuery) -> BoxFuture<'_, Result<Vec<Candle>, MarketError>> {
+        self.candles_calls.fetch_add(1, Ordering::SeqCst);
+        let delay = self.delay_candles.load(Ordering::SeqCst);
+        let gate = Arc::clone(&self.candles_gate);
+        Box::pin(async move {
+            if delay {
+                gate.notified().await;
+            }
+            self.inner.candles(query).await
+        })
+    }
+    fn subscribe_candles(
+        &self,
+        l: ListingKey,
+        tf: TimeFrame,
+        adj: Adjustment,
+    ) -> BoxFuture<'_, Result<DataStream<Candle>, MarketError>> {
+        self.inner.subscribe_candles(l, tf, adj)
+    }
+    fn order_book(
+        &self,
+        l: ListingKey,
+        d: u16,
+    ) -> BoxFuture<'_, Result<OrderBookSnapshot, MarketError>> {
+        self.inner.order_book(l, d)
+    }
+    fn subscribe_order_book(
+        &self,
+        l: ListingKey,
+        d: u16,
+    ) -> BoxFuture<'_, Result<DataStream<OrderBookUpdate>, MarketError>> {
+        self.inner.subscribe_order_book(l, d)
+    }
+    fn trades(
+        &self,
+        l: ListingKey,
+        lim: usize,
+    ) -> BoxFuture<'_, Result<Vec<MarketTrade>, MarketError>> {
+        self.inner.trades(l, lim)
+    }
+    fn subscribe_trades(
+        &self,
+        l: ListingKey,
+    ) -> BoxFuture<'_, Result<DataStream<MarketTrade>, MarketError>> {
+        self.inner.subscribe_trades(l)
+    }
+    fn subscribe_force_orders(
+        &self,
+        r: VenueRoute,
+    ) -> BoxFuture<'_, Result<DataStream<ForceOrder>, MarketError>> {
+        self.inner.subscribe_force_orders(r)
+    }
+    fn ticker(&self, l: ListingKey) -> BoxFuture<'_, Result<Ticker, MarketError>> {
+        self.inner.ticker(l)
+    }
+    fn all_tickers(&self, r: VenueRoute) -> BoxFuture<'_, Result<Vec<Ticker>, MarketError>> {
+        self.inner.all_tickers(r)
+    }
+    fn subscribe_ticker(
+        &self,
+        l: ListingKey,
+    ) -> BoxFuture<'_, Result<DataStream<Ticker>, MarketError>> {
+        self.inner.subscribe_ticker(l)
+    }
+    fn open_interest(
+        &self,
+        q: StatsQuery,
+    ) -> BoxFuture<'_, Result<Vec<OpenInterestPoint>, MarketError>> {
+        let delay = self.delay_stats.load(Ordering::SeqCst);
+        let gate = Arc::clone(&self.stats_gate);
+        Box::pin(async move {
+            if delay {
+                gate.notified().await;
+            }
+            self.inner.open_interest(q).await
+        })
+    }
+    fn top_trader_account_ratio(
+        &self,
+        q: StatsQuery,
+    ) -> BoxFuture<'_, Result<Vec<LongShortRatioPoint>, MarketError>> {
+        self.inner.top_trader_account_ratio(q)
+    }
+    fn top_trader_position_ratio(
+        &self,
+        q: StatsQuery,
+    ) -> BoxFuture<'_, Result<Vec<LongShortRatioPoint>, MarketError>> {
+        self.inner.top_trader_position_ratio(q)
+    }
+    fn long_short_account_ratio(
+        &self,
+        q: StatsQuery,
+    ) -> BoxFuture<'_, Result<Vec<LongShortRatioPoint>, MarketError>> {
+        self.inner.long_short_account_ratio(q)
+    }
+    fn taker_volume(
+        &self,
+        q: StatsQuery,
+    ) -> BoxFuture<'_, Result<Vec<TakerVolumePoint>, MarketError>> {
+        self.inner.taker_volume(q)
+    }
+    fn prediction_events(
+        &self,
+        q: PredictionEventsQuery,
+    ) -> BoxFuture<'_, Result<PredictionEventsPage, MarketError>> {
+        self.inner.prediction_events(q)
+    }
+    fn prediction_event(
+        &self,
+        e: PredictionEventRef,
+    ) -> BoxFuture<'_, Result<PredictionEventDetail, MarketError>> {
+        self.inner.prediction_event(e)
+    }
+    fn prediction_series(
+        &self,
+        e: PredictionEventRef,
+        legs: Vec<PredictionLegRef>,
+        r: PredictionRange,
+    ) -> BoxFuture<'_, Result<Vec<PredictionSeries>, MarketError>> {
+        self.inner.prediction_series(e, legs, r)
+    }
+    fn subscribe_prediction_series(
+        &self,
+        e: PredictionEventRef,
+        legs: Vec<PredictionLegRef>,
+    ) -> BoxFuture<'_, Result<DataStream<Vec<PredictionSeries>>, MarketError>> {
+        self.inner.subscribe_prediction_series(e, legs)
+    }
+    fn prediction_order_book(
+        &self,
+        e: PredictionEventRef,
+        legs: Vec<PredictionLegRef>,
+        leg: PredictionLegRef,
+    ) -> BoxFuture<'_, Result<PredictionOrderBook, MarketError>> {
+        self.inner.prediction_order_book(e, legs, leg)
+    }
+    fn subscribe_prediction_order_book(
+        &self,
+        e: PredictionEventRef,
+        legs: Vec<PredictionLegRef>,
+        leg: PredictionLegRef,
+    ) -> BoxFuture<'_, Result<DataStream<Vec<PredictionOrderBookUpdate>>, MarketError>> {
+        self.inner.subscribe_prediction_order_book(e, legs, leg)
+    }
+}
+
+fn inject_primary_click(harness: &mut WidgetTestHarness, x: f32, y: f32) {
+    let pos = LogicalPoint::new(px(x), px(y));
+    harness.headless.inject_input(
+        harness.win,
+        InputKind::PointerMove {
+            position: pos,
+            modifiers: Modifiers::empty(),
+        },
+    );
+    harness.headless.inject_input(
+        harness.win,
+        InputKind::PointerDown {
+            position: pos,
+            button: PointerButton::Primary,
+            modifiers: Modifiers::empty(),
+        },
+    );
+    harness.headless.inject_input(
+        harness.win,
+        InputKind::PointerUp {
+            position: pos,
+            button: PointerButton::Primary,
+            modifiers: Modifiers::empty(),
+        },
+    );
+}
+
+#[test]
+fn regression_same_frame_refresh_and_price_toggle_preserves_actions_and_scene() {
+    let (hub, listing) = GatedMarketHub::new();
+    let sel = InstrumentSelection::new(listing);
+    let hub_setup = Arc::clone(&hub);
+    let mut harness = WidgetTestHarness::for_widget::<OpenInterestWidget>(
+        InstrumentTabsConfig::single_with_config(
+            Some(sel),
+            OpenInterestTabConfig {
+                timeframe: StatisticsTimeFrame::Minute5,
+                mode: OpenInterestUnit::Coin,
+                show_price_overlay: false,
+            },
+        ),
+        move |_, services, _| {
+            services.insert::<dyn CatalogReader>(Arc::clone(&hub_setup) as Arc<dyn CatalogReader>);
+            services.insert::<dyn MarketDataSource>(
+                Arc::clone(&hub_setup) as Arc<dyn MarketDataSource>,
+            );
+        },
+    );
+    harness.pump_until(Duration::from_secs(3), |h| {
+        h.visible_texts()
+            .iter()
+            .any(|t| t == "01:00" || t == "00:59")
+    });
+    harness.pump_until_idle(40);
+
+    let refresh_btn = find_node_by_a11y(
+        harness.window(),
+        accesskit::Role::Button,
+        "Refresh statistics now",
+    )
+    .expect("refresh btn");
+    let price_btn = find_node_by_a11y(
+        harness.window(),
+        accesskit::Role::Button,
+        "Toggle price overlay",
+    )
+    .expect("price btn");
+
+    hub.delay_stats.store(true, Ordering::SeqCst);
+    inject_primary_click(
+        &mut harness,
+        refresh_btn.x + refresh_btn.width * 0.5,
+        refresh_btn.y + refresh_btn.height * 0.5,
+    );
+    inject_primary_click(
+        &mut harness,
+        price_btn.x + price_btn.width * 0.5,
+        price_btn.y + price_btn.height * 0.5,
+    );
     harness.pump_frames(3, 16.6);
 
-    {
-        let primary_tabs = harness
-            .manager
-            .stage()
-            .pane_widget_ref::<OpenInterestWidget>(&primary_pane_id)
-            .expect("primary")
-            .tabs();
-        assert!(
-            !primary_tabs
-                .tabs()
-                .iter()
-                .any(|t| t.selection.as_ref() == Some(&btc_spot_sel)),
-            "OpenInterestWidget must strictly reject Spot Follow broadcasts"
-        );
-        assert_eq!(primary_tabs.active_selection(), Some(eth_perp_sel.clone()));
-    }
-
-    {
-        let follower_tabs = harness
-            .manager
-            .stage()
-            .pane_widget_ref::<TakerVolumeWidget>(&follower_pane_id)
-            .expect("follower")
-            .tabs();
-        assert!(
-            !follower_tabs
-                .tabs()
-                .iter()
-                .any(|t| t.selection.as_ref() == Some(&btc_spot_sel)),
-            "TakerVolumeWidget must strictly reject Spot Follow broadcasts"
-        );
-        assert_eq!(follower_tabs.active_selection(), Some(eth_perp_sel.clone()));
-    }
-
-    {
-        let (window, reactive) = harness
-            .headless
-            .window_and_reactive_mut(harness.win)
-            .expect("window");
-        assert_eq!(
-            harness.manager.stage_mut().with_pane_widget(
-                &primary_pane_id,
-                window,
-                reactive,
-                &harness.host,
-                |any, ctx| {
-                    any.downcast_mut::<OpenInterestWidget>()
-                        .expect("oi")
-                        .replace_tab_selection(&eth_tab_id, btc_spot_sel, true, ctx)
-                },
-            ),
-            Some(false),
-            "replace_tab_selection must reject Spot instrument"
-        );
-    }
-
-    block_btc.store(true, Ordering::Release);
-    {
-        let (window, reactive) = harness
-            .headless
-            .window_and_reactive_mut(harness.win)
-            .expect("window");
-        assert_eq!(
-            harness.manager.stage_mut().with_pane_widget(
-                &primary_pane_id,
-                window,
-                reactive,
-                &harness.host,
-                |any, ctx| {
-                    any.downcast_mut::<OpenInterestWidget>()
-                        .expect("oi")
-                        .activate_tab_by_id(&btc_tab_id, ctx)
-                },
-            ),
-            Some(true)
-        );
-    }
-    harness.pump_frame(16.6);
-    assert_contains_text(harness.window(), "Amount (BTC)");
-    assert_contains_text(harness.window(), "1,462.50");
-
-    let _ws2_id = {
-        let (window, reactive) = harness
-            .headless
-            .window_and_reactive_mut(harness.win)
-            .expect("window");
-        harness
-            .manager
-            .add_workspace(
-                "Secondary",
-                window,
-                reactive,
-                &harness.registry,
-                &harness.host,
-            )
-            .expect("add workspace")
-    };
-    harness.pump_frame(16.6);
-    assert_not_contains_text(harness.window(), "Amount (BTC)");
-
-    {
-        let (window, reactive) = harness
-            .headless
-            .window_and_reactive_mut(harness.win)
-            .expect("window");
-        assert!(harness.manager.switch_workspace(
-            &ws1_id,
-            window,
-            reactive,
-            &harness.registry,
-            &harness.host,
-        ));
-    }
-    harness.pump_frame(16.6);
-    assert_contains_text(harness.window(), "Amount (BTC)");
-    assert_contains_text(harness.window(), "1,462.50");
-
-    block_btc.store(false, Ordering::Release);
-    harness.pump_until_idle(60);
-
-    let final_labels = harness
+    let toggled_on = harness
         .manager
         .stage()
-        .pane_widget_ref::<OpenInterestWidget>(&primary_pane_id)
-        .expect("oi")
-        .tab_labels(&harness.host);
-    for label in &final_labels {
-        assert!(
-            !label.contains('·'),
-            "perpetual statistics tab label must not include timeframe suffix: {label}",
-        );
+        .pane_widget_ref::<OpenInterestWidget>(&harness.primary_pane)
+        .expect("oi widget")
+        .tabs()
+        .active_tab()
+        .expect("active tab")
+        .config
+        .show_price_overlay;
+
+    hub.delay_stats.store(false, Ordering::SeqCst);
+    hub.stats_gate.notify_waiters();
+    harness.pump_until_idle(40);
+
+    assert!(toggled_on);
+
+    inject_primary_click(
+        &mut harness,
+        price_btn.x + price_btn.width * 0.5,
+        price_btn.y + price_btn.height * 0.5,
+    );
+    hub.delay_stats.store(true, Ordering::SeqCst);
+    inject_primary_click(
+        &mut harness,
+        refresh_btn.x + refresh_btn.width * 0.5,
+        refresh_btn.y + refresh_btn.height * 0.5,
+    );
+    harness.pump_frames(3, 16.6);
+
+    let left_col = harness
+        .manager
+        .stage()
+        .pane_widget_ref::<OpenInterestWidget>(&harness.primary_pane)
+        .expect("oi widget")
+        .left_axis_col_node();
+    let left_visible = is_node_visible(&harness, left_col);
+    let hud_has_price = harness.visible_texts().iter().any(|t| t == "Price");
+
+    hub.delay_stats.store(false, Ordering::SeqCst);
+    hub.stats_gate.notify_waiters();
+    harness.pump_until_idle(30);
+
+    assert!(!left_visible);
+    assert!(!hud_has_price);
+}
+
+#[tokio::test]
+async fn regression_poller_set_price_overlay_false_beats_concurrent_candle_completion() {
+    let (hub, listing) = GatedMarketHub::new();
+    hub.delay_candles.store(true, Ordering::SeqCst);
+
+    let (cmd_tx, cmd_rx) = mpsc::channel(8);
+    let cancel = CancellationToken::new();
+    let dispatcher = Dispatcher::new();
+    let mut channel: WidgetChannel<PollEvent> = WidgetChannel::new(64, dispatcher);
+    let sender = channel.sender();
+
+    let handle = tokio::spawn(run_statistics_poller(
+        Arc::clone(&hub) as Arc<dyn MarketDataSource>,
+        Arc::clone(&hub) as Arc<dyn CatalogReader>,
+        PollParams {
+            metric: MetricKind::OpenInterest,
+            listing,
+            timeframe: StatisticsTimeFrame::Minute5,
+            initial_meta: None,
+            show_price_overlay: true,
+        },
+        cmd_rx,
+        cancel.clone(),
+        sender,
+    ));
+
+    while hub.candles_calls.load(Ordering::SeqCst) == 0 {
+        tokio::task::yield_now().await;
     }
-    assert_no_visible_text_overlap(harness.window());
+    cmd_tx
+        .send(PollCommand::SetPriceOverlay(false))
+        .await
+        .expect("send SetPriceOverlay(false)");
+    hub.candles_gate.notify_waiters();
+
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    let events = channel.drain_events();
+    cancel.cancel();
+    tokio::time::timeout(Duration::from_secs(2), handle)
+        .await
+        .expect("poller cancels promptly")
+        .expect("poller join");
+
+    let mut saw_snapshot = false;
+    for ev in events {
+        match ev {
+            PollEvent::Snapshot { prices, .. } => {
+                saw_snapshot = true;
+                assert!(prices.is_none());
+            }
+            PollEvent::PriceOverlay(Some(_)) => {
+                panic!("unexpected stale PriceOverlay(Some) after SetPriceOverlay(false)");
+            }
+            _ => {}
+        }
+    }
+    assert!(saw_snapshot);
 }
