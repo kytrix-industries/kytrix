@@ -6,7 +6,10 @@ use market_model::{
     CapabilityId, CatalogReader, InstrumentSelection, MarketDataSource, MarketError,
 };
 use smol_str::{SmolStr, format_smolstr};
-use ui::{kit::icon::IconName, math::LogicalPoint, tree::NodeId};
+use ui::{
+    controls::scrollbar::OverlayScrollbarHandle, kit::icon::IconName, math::LogicalPoint,
+    tree::NodeId,
+};
 use widget::prelude::*;
 
 use crate::{
@@ -201,6 +204,17 @@ impl OrderBookWidget {
 
     pub fn hover_nodes(&self, side: BookSide) -> (NodeId, NodeId, NodeId) {
         self.body.view.hover_nodes(side)
+    }
+
+    pub fn side_scrollbar(&self, side: BookSide) -> &OverlayScrollbarHandle {
+        self.body.view.side_scrollbar(side)
+    }
+
+    pub fn side_scroll_offset(&self, side: BookSide) -> usize {
+        match side {
+            BookSide::Ask => self.body.asks_scroll_offset,
+            BookSide::Bid => self.body.bids_scroll_offset,
+        }
     }
 }
 
@@ -694,6 +708,31 @@ impl InstrumentTabBehavior for OrderBookBody {
                                 } else {
                                     self.bids_scroll_offset.saturating_sub(step)
                                 };
+                                if next != self.bids_scroll_offset {
+                                    self.bids_scroll_offset = next;
+                                    scroll_dirty = true;
+                                    hover_dirty = true;
+                                }
+                            }
+                        }
+                    }
+                }
+                ViewAction::SetScroll(side, next_off) => {
+                    if active_tab.has_content && self.has_displayed {
+                        let (asks_cap, bids_cap) = self.current_capacities(active_tab, ctx);
+                        match side {
+                            BookSide::Ask => {
+                                let max_off = self.displayed.asks.len().saturating_sub(asks_cap);
+                                let next = next_off.min(max_off);
+                                if next != self.asks_scroll_offset {
+                                    self.asks_scroll_offset = next;
+                                    scroll_dirty = true;
+                                    hover_dirty = true;
+                                }
+                            }
+                            BookSide::Bid => {
+                                let max_off = self.displayed.bids.len().saturating_sub(bids_cap);
+                                let next = next_off.min(max_off);
                                 if next != self.bids_scroll_offset {
                                     self.bids_scroll_offset = next;
                                     scroll_dirty = true;

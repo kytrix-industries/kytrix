@@ -8,7 +8,7 @@ use ui::{
     controls::{
         button::{ButtonTone, IconButton},
         feedback::{Badge, BadgeTone},
-        virtual_list::{ScrollCallback, VirtualList, VirtualListModel},
+        virtual_list::{ScrollCallback, VirtualList, VirtualListHandle, VirtualListModel},
     },
     kit::{
         context::UiContext,
@@ -33,6 +33,7 @@ pub const ROW_ESTIMATE_HEIGHT: f32 = 84.0;
 pub enum UiAction {
     ToggleSound,
     ScrollFeed(f32),
+    SetScrollY(f32),
     OpenLink(SmolStr),
 }
 
@@ -115,31 +116,32 @@ pub struct BodyRenderInput<'a> {
     pub scroll_y: &'a mut f32,
     pub fallback_height: f32,
     pub flash_item_id: Option<u64>,
+    pub list_handle: &'a mut Option<VirtualListHandle>,
     pub actions: &'a UiActionQueue,
     pub dispatcher: &'a Dispatcher,
     pub lang: &'a LanguageState,
 }
 
 pub fn render_body(ctx: &mut UiContext<'_>, body_slot: NodeId, input: &mut BodyRenderInput<'_>) {
-    clear_children_and_layout_cache(ctx, body_slot);
-
-    let root = ctx.mount_box(
-        body_slot,
-        LayoutStyle::default()
-            .column()
-            .fill()
-            .min_size(px(0.0), px(0.0))
-            .overflow_hidden(),
-        VisualStyle::default(),
-    );
-    ctx.set_a11y(
-        root,
-        accesskit::Role::Region,
-        input.lang.text("widget.names.news"),
-        None,
-    );
-
     if input.items.is_empty() {
+        *input.list_handle = None;
+        clear_children_and_layout_cache(ctx, body_slot);
+
+        let root = ctx.mount_box(
+            body_slot,
+            LayoutStyle::default()
+                .column()
+                .fill()
+                .min_size(px(0.0), px(0.0))
+                .overflow_hidden(),
+            VisualStyle::default(),
+        );
+        ctx.set_a11y(
+            root,
+            accesskit::Role::Region,
+            input.lang.text("widget.names.news"),
+            None,
+        );
         EmptyState::new(input.lang.text("common.no_data"))
             .icon(Some(IconName::Bell))
             .mount(ctx, root);
@@ -161,15 +163,6 @@ pub fn render_body(ctx: &mut UiContext<'_>, body_slot: NodeId, input: &mut BodyR
     model.scroll_by(*input.scroll_y);
     *input.scroll_y = model.scroll_y.value();
 
-    let on_scroll: Option<ScrollCallback> = {
-        let q = Rc::clone(input.actions);
-        let wake = input.dispatcher.clone();
-        Some(Rc::new(RefCell::new(move |delta_y: f32| {
-            q.borrow_mut().push(UiAction::ScrollFeed(delta_y));
-            wake.wake();
-        })))
-    };
-
     let items = input.items;
     let row_env = RowRenderEnv {
         time_zone: input.time_zone,
@@ -179,13 +172,65 @@ pub fn render_body(ctx: &mut UiContext<'_>, body_slot: NodeId, input: &mut BodyR
         lang: input.lang,
     };
 
-    let _ = VirtualList::new(input.lang.text("widget.news.scroll_vertical"))
-        .separators(true)
-        .mount(ctx, root, &model, on_scroll, |ctx, slot, row_idx| {
+    if let Some(handle) = input
+        .list_handle
+        .as_ref()
+        .filter(|h| ctx.window.is_alive(h.root()))
+    {
+        handle.sync_theme(ctx.window, &ctx.theme);
+        handle.sync_rows(ctx, &model, |ctx, slot, row_idx| {
             if let Some(item) = items.get(row_idx) {
                 render_news_row(ctx, slot, item, &row_env);
             }
         });
+        clear_subtree_layout_cache(ctx, body_slot);
+        return;
+    }
+
+    clear_children_and_layout_cache(ctx, body_slot);
+
+    let root = ctx.mount_box(
+        body_slot,
+        LayoutStyle::default()
+            .column()
+            .fill()
+            .min_size(px(0.0), px(0.0))
+            .overflow_hidden(),
+        VisualStyle::default(),
+    );
+    ctx.set_a11y(
+        root,
+        accesskit::Role::Region,
+        input.lang.text("widget.names.news"),
+        None,
+    );
+
+    let on_scroll: Option<ScrollCallback> = {
+        let q = Rc::clone(input.actions);
+        let wake = input.dispatcher.clone();
+        Some(Rc::new(RefCell::new(move |delta_y: f32| {
+            q.borrow_mut().push(UiAction::ScrollFeed(delta_y));
+            wake.wake();
+        })))
+    };
+    let on_scroll_to: Option<ScrollCallback> = {
+        let q = Rc::clone(input.actions);
+        let wake = input.dispatcher.clone();
+        Some(Rc::new(RefCell::new(move |next_y: f32| {
+            q.borrow_mut().push(UiAction::SetScrollY(next_y));
+            wake.wake();
+        })))
+    };
+
+    let handle = VirtualList::new(input.lang.text("widget.news.scroll_vertical"))
+        .separators(true)
+        .mount(ctx, root, on_scroll, on_scroll_to);
+    handle.sync_rows(ctx, &model, |ctx, slot, row_idx| {
+        if let Some(item) = items.get(row_idx) {
+            render_news_row(ctx, slot, item, &row_env);
+        }
+    });
+    *input.list_handle = Some(handle);
 
     clear_subtree_layout_cache(ctx, body_slot);
 }

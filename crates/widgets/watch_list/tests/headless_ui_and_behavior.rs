@@ -6511,3 +6511,130 @@ fn normalized_symbol_preload_postload_sort_hover_and_copy_consistency() {
         Some("BTC/USDT:USDT")
     );
 }
+
+fn drag_wl_scrollbar(
+    harness: &mut WidgetTestHarness,
+    sb: &ui::controls::scrollbar::OverlayScrollbarHandle,
+    dy: f32,
+) {
+    let dpr = harness.window().scale().value().max(1.0);
+    let hit_ov = harness
+        .window()
+        .node_motion(sb.hit_target())
+        .rect_override()
+        .expect("hit target rect");
+    let cx = (hit_ov[0] + hit_ov[2] * 0.5) / dpr;
+    let cy = (hit_ov[1] + hit_ov[3] * 0.5) / dpr;
+    let start = LogicalPoint::new(px(cx), px(cy));
+    let end = LogicalPoint::new(px(cx), px(cy + dy));
+    harness.headless.inject_input(
+        harness.win,
+        InputKind::PointerMove {
+            position: start,
+            modifiers: Modifiers::empty(),
+        },
+    );
+    harness.pump_frames(2, 16.6);
+    harness.headless.inject_input(
+        harness.win,
+        InputKind::PointerDown {
+            position: start,
+            button: PointerButton::Primary,
+            modifiers: Modifiers::empty(),
+        },
+    );
+    harness.pump_frames(1, 16.6);
+    harness.headless.inject_input(
+        harness.win,
+        InputKind::PointerMove {
+            position: end,
+            modifiers: Modifiers::empty(),
+        },
+    );
+    harness.pump_frames(2, 16.6);
+    harness.headless.inject_input(
+        harness.win,
+        InputKind::PointerUp {
+            position: end,
+            button: PointerButton::Primary,
+            modifiers: Modifiers::empty(),
+        },
+    );
+    harness.pump_until_idle(60);
+}
+
+#[test]
+fn floating_scrollbar_drag_and_filter_sort_clamp() {
+    let binance_route = VenueRoute::new_static(VenueId::Binance, BINANCE_SPOT);
+    let entries: Vec<ListingInfo> = (0..40)
+        .map(|i| {
+            let sym = format!("T{i}USDT");
+            spot_entry(&binance_route, &format!("T{i}"), "USDT", &sym)
+        })
+        .collect();
+    let keys: Vec<ListingKey> = entries.iter().map(|e| e.key.clone()).collect();
+    let rig = Arc::new(FakeMarketRig::new());
+    rig.load_binance(entries.clone());
+    for (idx, entry) in entries.iter().enumerate() {
+        let last = if idx < 2 { "90" } else { "110" };
+        rig.set_fetch_ok(
+            entry.key.clone(),
+            make_ticker(entry.key.clone(), Some(1), "100", last, "50", Some("5000")),
+        );
+    }
+
+    let rig_setup = Arc::clone(&rig);
+    let mut harness = WidgetTestHarness::for_widget::<WatchListWidget>(
+        WatchListConfig::from_entries(keys),
+        move |_rt, services, _host| {
+            register_rig(services, &rig_setup);
+        },
+    );
+    harness.pump_until(Duration::from_secs(3), |h| {
+        h.visible_texts().iter().any(|t| t.contains("T0/USDT"))
+    });
+    harness.pump_until_idle(60);
+
+    let (sb, losers_btn, all_btn) = {
+        let wl = harness
+            .manager
+            .stage()
+            .pane_widget_ref::<WatchListWidget>(&harness.primary_pane)
+            .expect("wl");
+        (
+            wl.table_scrollbar().clone(),
+            wl.polarity_btn_node(FilterPolarity::DownOnly),
+            wl.polarity_btn_node(FilterPolarity::All),
+        )
+    };
+    assert!(sb.is_visible());
+
+    drag_wl_scrollbar(&mut harness, &sb, 600.0);
+    {
+        let wl = harness
+            .manager
+            .stage()
+            .pane_widget_ref::<WatchListWidget>(&harness.primary_pane)
+            .expect("wl");
+        assert!(wl.scroll_row_offset() > 0);
+        assert!(wl.scroll_offset_px() > 0.0);
+    }
+    assert_contains_text(harness.window(), "T39/USDT");
+
+    harness.click_node(losers_btn);
+    harness.pump_until_idle(60);
+    {
+        let wl = harness
+            .manager
+            .stage()
+            .pane_widget_ref::<WatchListWidget>(&harness.primary_pane)
+            .expect("wl");
+        assert_eq!(wl.scroll_row_offset(), 0);
+        assert_eq!(wl.scroll_offset_px(), 0.0);
+    }
+    assert!(!sb.is_visible());
+
+    harness.click_node(all_btn);
+    harness.pump_until_idle(60);
+    assert!(sb.is_visible());
+}

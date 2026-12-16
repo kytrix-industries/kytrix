@@ -348,39 +348,39 @@ fn data_grid_all_variants_and_callbacks_full_coverage() {
         ];
         let mut g_no_hdr_w = DataGrid::new(cols.clone());
         g_no_hdr_w.sticky_header = false;
-        g_no_hdr_w.mount_virtual_with(
+        let g_no_hdr = g_no_hdr_w.mount(&mut ctx, root);
+        g_no_hdr.sync_rows(
             &mut ctx,
-            root,
             &model,
             |_| DataGridRowKind::Cells,
             |_, _, _, _, _| {},
         );
 
-        let (gr, _, rows) = DataGrid::new(cols)
+        let grid_h = DataGrid::new(cols)
             .on_row_click(Some(Rc::new(RefCell::new(move |r| rc.set(r + 1)))))
             .on_scroll(Some(Rc::new(RefCell::new(move |dy| {
                 sd.borrow_mut().push(dy)
             }))))
-            .mount_virtual_with(
-                &mut ctx,
-                root,
-                &model,
-                |r| match r {
-                    0 => DataGridRowKind::SpanHeader(SmolStr::new_static("Group")),
-                    1 => DataGridRowKind::SpanNotice(SmolStr::new_static("Notice")),
-                    _ => DataGridRowKind::Cells,
-                },
-                |ctx, cell, _, _, col| {
-                    ctx.mount_text(
-                        cell,
-                        col.id.clone(),
-                        TextRole::Body,
-                        ctx.theme.palette.text_primary,
-                        LayoutStyle::default(),
-                    );
-                },
-            );
-        (gr, rows[2])
+            .mount(&mut ctx, root);
+        let (_, rows) = grid_h.sync_rows(
+            &mut ctx,
+            &model,
+            |r| match r {
+                0 => DataGridRowKind::SpanHeader(SmolStr::new_static("Group")),
+                1 => DataGridRowKind::SpanNotice(SmolStr::new_static("Notice")),
+                _ => DataGridRowKind::Cells,
+            },
+            |ctx, cell, _, _, col| {
+                ctx.mount_text(
+                    cell,
+                    col.id.clone(),
+                    TextRole::Body,
+                    ctx.theme.palette.text_primary,
+                    LayoutStyle::default(),
+                );
+            },
+        );
+        (grid_h.root(), rows[2])
     };
 
     app.step_window(win, 16.0).expect("step");

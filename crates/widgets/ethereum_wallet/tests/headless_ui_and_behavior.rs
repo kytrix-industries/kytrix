@@ -888,6 +888,52 @@ fn live_transfers_newest_first_cap_50_virtual_scroll_and_host_spy_actions() {
     harness.wheel_px(cx, cy, 0.0, -7_000.0, Modifiers::empty());
     harness.pump_frames(3, 16.6);
     assert_contains_text(harness.window(), "1055.5");
+    assert_eq!(
+        find_node_by_a11y(
+            harness.window(),
+            accesskit::Role::List,
+            "Scroll wallet transfers",
+        )
+        .expect("persistent list node")
+        .id,
+        list_node.id
+    );
+
+    let mut thumb_rect = None;
+    let mut hit_rect = None;
+    for c in harness.window().children(list_node.id) {
+        let m = harness.window().node_motion(c);
+        if let Some(r) = m.rect_override()
+            && r[2] > 0.5
+            && r[3] > 0.5
+        {
+            if m.opacity.is_some() {
+                thumb_rect = Some(r);
+            } else {
+                hit_rect = Some(r);
+            }
+        }
+    }
+    let tr = thumb_rect.expect("ethereum_wallet floating 3px thumb");
+    let hr = hit_rect.expect("ethereum_wallet hit target");
+    assert!((tr[2] - 3.0).abs() < 0.2, "rest thumb width must be 3px");
+    let dx = hr[0] + hr[2] * 0.5;
+    let dy = hr[1] + hr[3] * 0.5;
+    harness.drag((dx, dy), (dx, dy + 800.0), 6);
+    harness.pump_frames(4, 16.6);
+    assert_not_contains_text(harness.window(), "1055.5");
+    assert_contains_text(harness.window(), "1006.123456");
+    assert_eq!(
+        find_node_by_a11y(
+            harness.window(),
+            accesskit::Role::List,
+            "Scroll wallet transfers",
+        )
+        .expect("persistent list node after thumb drag")
+        .id,
+        list_node.id
+    );
+
     assert!(harness.pump_until_idle(120).idle);
 }
 

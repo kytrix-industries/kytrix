@@ -7,7 +7,10 @@ use market_model::{
 };
 use smol_str::{SmolStr, format_smolstr};
 use time::UtcOffset;
-use ui::{kit::icon::IconName, math::LogicalPoint, tree::NodeId};
+use ui::{
+    controls::scrollbar::OverlayScrollbarHandle, kit::icon::IconName, math::LogicalPoint,
+    tree::NodeId,
+};
 use widget::prelude::*;
 
 use crate::{
@@ -252,6 +255,14 @@ impl WatchListWidget {
 
     pub fn table_chart_canvas_node(&self) -> NodeId {
         self.view.table_chart_canvas()
+    }
+
+    pub const fn table_scrollbar(&self) -> &OverlayScrollbarHandle {
+        self.view.table_scrollbar()
+    }
+
+    pub const fn scroll_offset_px(&self) -> f32 {
+        self.scroll_offset_px
     }
 
     pub fn row_flash_node(&self, slot: usize) -> Option<NodeId> {
@@ -573,6 +584,7 @@ impl WatchListWidget {
             &self.flash_scratch,
             RowSyncOptions {
                 scroll_offset: self.scroll_row_offset,
+                scroll_offset_px: self.scroll_offset_px,
                 cap,
                 allow_flash,
                 force_styles: effective_force,
@@ -608,6 +620,7 @@ impl WatchListWidget {
             &self.flash_scratch,
             RowSyncOptions {
                 scroll_offset: self.scroll_row_offset,
+                scroll_offset_px: self.scroll_offset_px,
                 cap,
                 allow_flash,
                 force_styles: false,
@@ -1373,10 +1386,25 @@ impl Widget for WatchListWidget {
                         need_hover_sync = true;
                     }
                     ViewAction::Scroll(delta_y) => {
+                        let prev_px = self.scroll_offset_px;
                         let prev_row = self.scroll_row_offset;
                         self.scroll_offset_px = (self.scroll_offset_px + delta_y).max(0.0);
                         let _ = self.clamp_scroll(ctx);
-                        if self.scroll_row_offset != prev_row {
+                        if self.scroll_row_offset != prev_row
+                            || (self.scroll_offset_px - prev_px).abs() > 0.01
+                        {
+                            need_live_sync = true;
+                            need_hover_sync = true;
+                        }
+                    }
+                    ViewAction::SetScrollPx(next_px) => {
+                        let prev_px = self.scroll_offset_px;
+                        let prev_row = self.scroll_row_offset;
+                        self.scroll_offset_px = next_px.max(0.0);
+                        let _ = self.clamp_scroll(ctx);
+                        if self.scroll_row_offset != prev_row
+                            || (self.scroll_offset_px - prev_px).abs() > 0.01
+                        {
                             need_live_sync = true;
                             need_hover_sync = true;
                         }

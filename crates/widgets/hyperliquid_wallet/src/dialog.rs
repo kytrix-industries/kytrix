@@ -11,7 +11,7 @@ use ui::{
         feedback::{AlertBanner, AlertTone},
         input::TextInput,
         overlay::{ModalHandle, ModalPreset, ModalShell},
-        virtual_list::{ScrollCallback, VirtualList, VirtualListModel},
+        virtual_list::{ScrollCallback, VirtualList, VirtualListHandle, VirtualListModel},
     },
     interaction::{EventPhase, Propagation},
     kit::{
@@ -39,6 +39,7 @@ pub enum DialogAction {
     SubmitAddress,
     RemoveAddress(EvmAddress),
     ScrollList(f32),
+    SetScrollY(f32),
 }
 
 pub type DialogActionQueue = Rc<RefCell<Vec<DialogAction>>>;
@@ -63,9 +64,11 @@ pub struct ManageWalletsDialog {
     input_text: SmolStr,
     validation_error: Option<AddressValidationError>,
     list_scroll_y: f32,
+    list_handle: Option<VirtualListHandle>,
     mounted: Option<MountedDialog>,
     shell_dirty: bool,
     body_dirty: bool,
+    list_dirty: bool,
 }
 
 impl Default for ManageWalletsDialog {
@@ -80,9 +83,11 @@ impl ManageWalletsDialog {
             input_text: SmolStr::new_static(""),
             validation_error: None,
             list_scroll_y: 0.0,
+            list_handle: None,
             mounted: None,
             shell_dirty: true,
             body_dirty: true,
+            list_dirty: false,
         }
     }
 
@@ -110,8 +115,17 @@ impl ManageWalletsDialog {
     }
 
     pub fn scroll_list(&mut self, delta_y: f32) {
-        self.list_scroll_y = (self.list_scroll_y + delta_y).max(0.0);
-        self.body_dirty = true;
+        if delta_y.is_finite() {
+            self.list_scroll_y = (self.list_scroll_y + delta_y).max(0.0);
+            self.list_dirty = true;
+        }
+    }
+
+    pub fn set_scroll_y(&mut self, next_y: f32) {
+        if next_y.is_finite() {
+            self.list_scroll_y = next_y.max(0.0);
+            self.list_dirty = true;
+        }
     }
 
     pub fn mark_body_dirty(&mut self) {
@@ -132,6 +146,7 @@ impl ManageWalletsDialog {
     }
 
     pub fn close(&mut self, ui: &mut UiContext<'_>) {
+        self.list_handle = None;
         let Some(mounted) = self.mounted.take() else {
             return;
         };
@@ -241,6 +256,53 @@ impl ManageWalletsDialog {
                 ui.window.focus_node(node, false);
             }
             self.body_dirty = false;
+            self.list_dirty = false;
+        } else if self.list_dirty
+            && let Some(mounted) = self.mounted.as_ref()
+        {
+            let win_h = ui.window.viewport().height.value().max(320.0);
+            let panel_h = (win_h - 220.0).clamp(200.0, 360.0);
+            let list_h = (panel_h - 90.0).max(ADDRESS_ROW_HEIGHT * 2.0);
+            let synced = if !addresses.is_empty()
+                && let Some(handle) = self
+                    .list_handle
+                    .as_ref()
+                    .filter(|h| ui.window.is_alive(h.root()))
+                    .cloned()
+            {
+                let mut model =
+                    VirtualListModel::uniform(addresses.len(), px(ADDRESS_ROW_HEIGHT), px(list_h));
+                model.scroll_by(self.list_scroll_y);
+                self.list_scroll_y = model.scroll_y.value();
+                handle.sync_theme(ui.window, &ui.theme);
+                handle.sync_rows(ui, &model, |ui, slot, idx| {
+                    if let Some(&address) = addresses.get(idx) {
+                        mount_address_row(ui, slot, address, actions, dispatcher, lang);
+                    }
+                });
+                clear_layout_cache_recursive(ui, mounted.handle.body());
+                true
+            } else {
+                false
+            };
+            if !synced {
+                let body_slot = mounted.handle.body();
+                let input_node = self.render_body(
+                    ui,
+                    DialogBodyRender {
+                        body_slot,
+                        addresses,
+                        input_focused: restore_focus,
+                        actions,
+                        dispatcher,
+                        lang,
+                    },
+                );
+                if let Some(mounted) = self.mounted.as_mut() {
+                    mounted.input_text_node = input_node;
+                }
+            }
+            self.list_dirty = false;
         }
     }
 
@@ -257,6 +319,7 @@ impl ManageWalletsDialog {
             dispatcher,
             lang,
         } = render;
+        self.list_handle = None;
         clear_children_and_cache(ui, body_slot);
 
         let win_h = ui.window.viewport().height.value().max(320.0);
@@ -388,14 +451,24 @@ impl ManageWalletsDialog {
                     wake.wake();
                 })))
             };
+            let scroll_to_cb: Option<ScrollCallback> = {
+                let q = Rc::clone(actions);
+                let wake = dispatcher.clone();
+                Some(Rc::new(RefCell::new(move |next_y: f32| {
+                    q.borrow_mut().push(DialogAction::SetScrollY(next_y));
+                    wake.wake();
+                })))
+            };
 
-            VirtualList::new(lang.text("widget.hyperliquid_wallet.scroll_addresses"))
+            let handle = VirtualList::new(lang.text("widget.hyperliquid_wallet.scroll_addresses"))
                 .separators(true)
-                .mount(ui, list_panel, &model, scroll_cb, |ui, slot, idx| {
-                    if let Some(&address) = addresses.get(idx) {
-                        mount_address_row(ui, slot, address, actions, dispatcher, lang);
-                    }
-                });
+                .mount(ui, list_panel, scroll_cb, scroll_to_cb);
+            handle.sync_rows(ui, &model, |ui, slot, idx| {
+                if let Some(&address) = addresses.get(idx) {
+                    mount_address_row(ui, slot, address, actions, dispatcher, lang);
+                }
+            });
+            self.list_handle = Some(handle);
         }
 
         clear_layout_cache_recursive(ui, body_slot);

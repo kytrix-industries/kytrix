@@ -6,7 +6,7 @@ use kytrix_model::{KytrixDataSource, MutationOutcome};
 use smol_str::SmolStr;
 use time::UtcOffset;
 use ui::{
-    controls::virtual_list::VirtualListModel,
+    controls::virtual_list::{VirtualListHandle, VirtualListModel},
     kit::icon::IconName,
     math::{LogicalSize, px},
     tree::NodeId,
@@ -50,6 +50,7 @@ pub struct EthereumWalletWidget {
     feed: TransferFeed,
     flash_event_id: Option<SmolStr>,
     scroll_y: f32,
+    list_handle: Option<VirtualListHandle>,
     viewport_height: f32,
     stream_active: bool,
     warm_restored: bool,
@@ -544,7 +545,8 @@ impl EthereumWalletWidget {
         if actions.is_empty() {
             return;
         }
-        let mut feed_scroll_delta = 0.0_f32;
+        let mut next_scroll = self.scroll_y;
+        let mut scroll_requested = false;
         for action in actions {
             match action {
                 UiAction::OpenManageDialog => {
@@ -578,11 +580,25 @@ impl EthereumWalletWidget {
                     self.submit_delete_address(address);
                 }
                 UiAction::ScrollFeed(delta_y) => {
-                    feed_scroll_delta += delta_y;
+                    if delta_y.is_finite() {
+                        next_scroll += delta_y;
+                        scroll_requested = true;
+                    }
+                }
+                UiAction::SetScrollY(next_y) => {
+                    if next_y.is_finite() {
+                        next_scroll = next_y;
+                        scroll_requested = true;
+                    }
                 }
                 UiAction::ScrollDialogAddresses(delta_y) => {
                     if let Some(dialog) = self.dialog.as_mut() {
                         dialog.scroll_list(delta_y);
+                    }
+                }
+                UiAction::SetDialogScrollY(next_y) => {
+                    if let Some(dialog) = self.dialog.as_mut() {
+                        dialog.set_scroll_y(next_y);
                     }
                 }
                 UiAction::CopyText(text) => {
@@ -594,7 +610,7 @@ impl EthereumWalletWidget {
             }
         }
 
-        if feed_scroll_delta.abs() > 1e-3 && !self.feed.is_empty() {
+        if scroll_requested && !self.feed.is_empty() {
             let prev = self.scroll_y;
             let vp_h = self.measured_feed_viewport_height(ctx);
             self.viewport_height = vp_h;
@@ -603,7 +619,7 @@ impl EthereumWalletWidget {
                 px(TRANSFER_ROW_HEIGHT_PX),
                 px(vp_h.max(TRANSFER_ROW_HEIGHT_PX)),
             );
-            model.scroll_by(self.scroll_y + feed_scroll_delta);
+            model.scroll_by(next_scroll);
             self.scroll_y = model.scroll_y.value();
             if (self.scroll_y - prev).abs() > 1e-3 {
                 self.body_dirty = true;
@@ -679,6 +695,7 @@ impl EthereumWalletWidget {
                     viewport_height: px(vp_h),
                     time_zone,
                     flash_event_id: flash_event.as_deref(),
+                    list_handle: &mut self.list_handle,
                     actions: &self.actions,
                     dispatcher: &ctx.host.dispatcher,
                     lang: &ctx.host.language,
@@ -777,6 +794,7 @@ impl Widget for EthereumWalletWidget {
             feed,
             flash_event_id: None,
             scroll_y,
+            list_handle: None,
             viewport_height: DEFAULT_FEED_VIEWPORT_HEIGHT_PX,
             stream_active: false,
             warm_restored,
@@ -816,6 +834,9 @@ impl Widget for EthereumWalletWidget {
         let current_tz = ctx.host.current_time_zone(ctx.reactive);
         if current_lang != self.last_language || current_tz != self.last_time_zone {
             let lang_changed = current_lang != self.last_language;
+            if lang_changed {
+                self.list_handle = None;
+            }
             self.last_language = current_lang;
             self.last_time_zone = current_tz;
             self.toolbar_dirty = true;
@@ -843,8 +864,15 @@ impl Widget for EthereumWalletWidget {
     }
 
     fn on_theme_or_locale(&mut self, ctx: &mut WidgetContext<'_>) {
-        self.last_language = ctx.host.language.current();
+        let next_lang = ctx.host.language.current();
+        if next_lang != self.last_language {
+            self.list_handle = None;
+        }
+        self.last_language = next_lang;
         self.last_time_zone = ctx.host.current_time_zone(ctx.reactive);
+        if let Some(handle) = &self.list_handle {
+            handle.sync_theme(ctx.ui.window, &ctx.ui.theme);
+        }
         ctx.surface
             .refresh_presentation(&mut ctx.ui, &ctx.host.language);
         if let Some(dialog) = self.dialog.as_mut() {
@@ -882,6 +910,7 @@ impl Widget for EthereumWalletWidget {
         if let Some(mut dialog) = self.dialog.take() {
             dialog.close(&mut ctx.ui);
         }
+        self.list_handle = None;
         clear_children_and_layout_cache(&mut ctx.ui, self.header_slot);
         clear_children_and_layout_cache(&mut ctx.ui, self.body_slot);
     }

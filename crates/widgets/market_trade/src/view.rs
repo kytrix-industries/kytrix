@@ -1,4 +1,8 @@
-use std::{cell::RefCell, collections::VecDeque, rc::Rc};
+use std::{
+    cell::{Cell, RefCell},
+    collections::VecDeque,
+    rc::Rc,
+};
 
 use data_core::{Decimal, UnixMillis};
 use i18n::t;
@@ -12,6 +16,7 @@ use ui::{
     controls::{
         button::{SegmentedControl, SegmentedControlHandle, SegmentedOption},
         overlay::{HoverCard, PersistentHoverCardHandle},
+        scrollbar::{OverlayScrollbar, OverlayScrollbarHandle},
         select::{Select, SelectOption, SelectTone},
     },
     finance::mode_glyph::{MarketModeGlyph, MarketModeGlyphHandle, MarketModeGlyphKind},
@@ -84,6 +89,7 @@ pub enum ViewAction {
     ToggleAggregate,
     SelectMinNotional(usize),
     Scroll(StreamLane, f32),
+    SetScroll(StreamLane, usize),
     JumpToLatest(StreamLane),
     HoverMove(StreamLane, LogicalPoint),
     HoverLeave(StreamLane),
@@ -153,6 +159,8 @@ struct StreamPool {
     hover: HoverOverlayDom,
     rows_layer: NodeId,
     jump_pill: JumpPillDom,
+    scrollbar: OverlayScrollbarHandle,
+    row_h_cell: Rc<Cell<f32>>,
     rows: Vec<RowSlotDom>,
     visible_count: usize,
     last_rect: LogicalRect,
@@ -746,6 +754,10 @@ impl MarketTradeView {
         self.pool(lane).jump_pill.button
     }
 
+    pub fn lane_scrollbar(&self, lane: StreamLane) -> &OverlayScrollbarHandle {
+        &self.pool(lane).scrollbar
+    }
+
     pub fn lane_row_cells(
         &self,
         lane: StreamLane,
@@ -831,11 +843,14 @@ impl MarketTradeView {
         if is_split {
             hide_hover_overlay(window, &mut self.primary.hover);
             hide_jump_pill(window, theme, &mut self.primary.jump_pill);
+            self.primary.scrollbar.sync(window, 0.0, 0.0, 0.0);
         } else {
             hide_hover_overlay(window, &mut self.split_buy.hover);
             hide_hover_overlay(window, &mut self.split_sell.hover);
             hide_jump_pill(window, theme, &mut self.split_buy.jump_pill);
             hide_jump_pill(window, theme, &mut self.split_sell.jump_pill);
+            self.split_buy.scrollbar.sync(window, 0.0, 0.0, 0.0);
+            self.split_sell.scrollbar.sync(window, 0.0, 0.0, 0.0);
         }
     }
 
@@ -1587,7 +1602,19 @@ fn mount_stream_pool(
     );
     ui.window.set_pointer_transparent(rows_layer, true);
 
-    let jump_pill = mount_jump_pill(ui, slot, lane, split_mode, lang, actions);
+    let jump_pill = mount_jump_pill(ui, slot, lane, split_mode, lang, Rc::clone(&actions));
+
+    let eff_row_h = effective_row_height(ui.window, &ui.theme);
+    let row_h_cell = Rc::new(Cell::new(eff_row_h));
+    let row_h_cb = Rc::clone(&row_h_cell);
+    let act_scroll = actions;
+    let scrollbar = OverlayScrollbar::vertical().mount(ui, slot, move |next_off| {
+        let row_h = row_h_cb.get().max(1.0);
+        let row_idx = (next_off / row_h).round().max(0.0) as usize;
+        act_scroll
+            .borrow_mut()
+            .push(ViewAction::SetScroll(lane, row_idx));
+    });
 
     StreamPool {
         lane,
@@ -1597,11 +1624,13 @@ fn mount_stream_pool(
         hover,
         rows_layer,
         jump_pill,
+        scrollbar,
+        row_h_cell,
         rows: Vec::with_capacity(32),
         visible_count: 0,
         last_rect: LogicalRect::ZERO,
         last_logical_row_h: logical_row_height(&ui.theme),
-        last_eff_row_h: effective_row_height(ui.window, &ui.theme),
+        last_eff_row_h: eff_row_h,
         show_time: !split_mode,
         shown,
         prev_keys_scratch: Vec::with_capacity(32),
@@ -1888,6 +1917,7 @@ fn sync_stream_pool(
     } = params;
     let logical_h = logical_row_height(theme);
     let eff_row_h = effective_row_height(ui.window, theme);
+    pool.row_h_cell.set(eff_row_h);
     let bar_inset = row_inset_logical(ui.window);
     ensure_pool_capacity(ui, theme, pool, cap, logical_h);
 
@@ -2160,6 +2190,23 @@ fn sync_stream_pool(
         missed_live_count,
         force_styles,
     );
+
+    let slot_h = slot_rect.size.height.value();
+    if !pool.shown || slot_h <= 0.5 {
+        pool.scrollbar.sync(ui.window, 0.0, 0.0, 0.0);
+    } else {
+        let effective_vp_len = if cap > 0 {
+            cap as f32 * eff_row_h
+        } else {
+            slot_h
+        };
+        pool.scrollbar.sync(
+            ui.window,
+            effective_vp_len,
+            rows.len() as f32 * eff_row_h,
+            scroll_offset as f32 * eff_row_h,
+        );
+    }
 }
 
 fn apply_slot_flash(
@@ -2326,9 +2373,12 @@ fn clear_stream_pool(window: &mut Window, theme: &Theme, pool: &mut StreamPool) 
     }
     hide_hover_overlay(window, &mut pool.hover);
     hide_jump_pill(window, theme, &mut pool.jump_pill);
+    pool.scrollbar.sync(window, 0.0, 0.0, 0.0);
 }
 
 fn restyle_stream_pool(window: &mut Window, theme: &Theme, pool: &mut StreamPool, row_h: f32) {
+    pool.row_h_cell.set(effective_row_height(window, theme));
+    pool.scrollbar.sync_theme(window, theme);
     let lay = data_row_layout(row_h, pool.split_mode);
     for slot in &mut pool.rows {
         let _ = window.set_layout_style(slot.row_node, lay.clone());

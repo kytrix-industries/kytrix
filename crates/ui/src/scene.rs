@@ -815,13 +815,17 @@ impl Painter<'_> {
             }
         });
         if ptr_ev {
+            let rect_ov = snap.rect_override();
+            let hit_local = rect_ov.map_or(lr, lrect);
             self.w.hitboxes_mut().push(Hitbox {
                 node,
-                local_rect: lr,
+                local_rect: hit_local,
+                base_local_rect: lr,
+                has_rect_override: rect_ov.is_some(),
                 world_aabb: if world_tf.is_identity() {
-                    lr
+                    hit_local
                 } else {
-                    world_tf.transform_rect(lr)
+                    world_tf.transform_rect(hit_local)
                 },
                 world_transform: world_tf,
                 corner_radii: radii,

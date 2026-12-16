@@ -194,11 +194,11 @@ fn r1_unified_radius_scale_and_compact_container_paddings() {
             .root();
         let prg = ProgressBar::new(0.5).mount(&mut ctx, root).root();
         let rat = RatioBar::new(0.5).mount(&mut ctx, root).root();
-        let (sa_out, sa_vp) = ScrollArea::new()
-            .always_visible(true)
+        let sa_h = ScrollArea::new()
             .layout(LayoutStyle::default().size(px(140.0), px(60.0)))
             .axes(ScrollAxes::Vertical)
             .mount(&mut ctx, root);
+        let (sa_out, sa_vp) = (sa_h.outer(), sa_h.viewport());
         for _ in 0..8 {
             ctx.mount_box(
                 sa_vp,
@@ -702,7 +702,7 @@ fn r2_segmented_control_exact_heights_sliding_capsule_and_reduce_motion() {
 fn find_scroll_area_and_thumb(w: &ui::app::Window, panel: NodeId) -> (NodeId, NodeId, NodeId) {
     fn visit(w: &ui::app::Window, node: NodeId) -> Option<(NodeId, NodeId, NodeId)> {
         let kids = w.children(node);
-        if kids.len() == 2 && w.a11y_role(kids[0]) == Some(accesskit::Role::ScrollView) {
+        if kids.len() == 3 && w.a11y_role(kids[0]) == Some(accesskit::Role::ScrollView) {
             return Some((node, kids[0], kids[1]));
         }
         for k in kids {
@@ -763,15 +763,27 @@ fn r3_select_and_combobox_always_visible_scrollbar_and_meta_clearance() {
         let w = app.window(win).expect("win");
         let panel = w.top_popup_root().expect("select popup");
         let (_, vp, thumb) = find_scroll_area_and_thumb(w, panel);
-        let thumb_r = w.node_screen_rect(thumb);
-        assert_eq!(thumb_r.size.width, px(4.0));
-        assert!(thumb_r.size.height.0 > 0.0);
-        assert_eq!(w.node_motion(thumb).opacity, Some(1.0));
+        let thumb_r = w
+            .node_motion(thumb)
+            .rect_override()
+            .expect("thumb rect override");
+        assert_eq!(thumb_r[2], 3.0);
+        assert!(thumb_r[3] > 0.0);
+        assert_eq!(w.node_motion(thumb).opacity, Some(0.45));
+        let vp_r = w.node_screen_rect(vp);
         let items_col = w.first_child(vp).expect("items col");
+        let items_r = w.node_screen_rect(items_col);
+        assert!((items_r.size.width.0 - vp_r.size.width.0).abs() <= 0.5);
         let row0 = w.first_child(items_col).expect("row 0");
+        let row0_r = w.node_screen_rect(row0);
+        assert!(
+            ((vp_r.origin.x.0 + vp_r.size.width.0) - (row0_r.origin.x.0 + row0_r.size.width.0))
+                .abs()
+                <= 0.5
+        );
         let meta_node = *w.children(row0).last().expect("meta node");
         let meta_r = w.node_screen_rect(meta_node);
-        assert!(meta_r.origin.x.0 + meta_r.size.width.0 <= thumb_r.origin.x.0 - 1.0);
+        assert!(meta_r.origin.x.0 + meta_r.size.width.0 <= thumb_r[0] - 1.0);
     }
     app.key_tap(win, KeyCode::Escape, Modifiers::empty());
     app.step_window(win, 16.0).expect("close select long");
@@ -786,9 +798,9 @@ fn r3_select_and_combobox_always_visible_scrollbar_and_meta_clearance() {
         let w = app.window(win).expect("win");
         let panel = w.top_popup_root().expect("short popup");
         let (_, _, thumb) = find_scroll_area_and_thumb(w, panel);
-        let thumb_r = w.node_screen_rect(thumb);
-        assert_eq!(thumb_r.size.width, px(0.0));
-        assert_eq!(thumb_r.size.height, px(0.0));
+        let thumb_r = w.node_motion(thumb).rect_override().unwrap_or([0.0; 4]);
+        assert_eq!(thumb_r, [0.0; 4]);
+        assert_eq!(w.node_motion(thumb).opacity, Some(0.0));
     }
     app.key_tap(win, KeyCode::Escape, Modifiers::empty());
     app.step_window(win, 16.0).expect("close select short");
@@ -802,15 +814,27 @@ fn r3_select_and_combobox_always_visible_scrollbar_and_meta_clearance() {
         let w = app.window(win).expect("win");
         let panel = w.top_popup_root().expect("combo popup");
         let (_, vp, thumb) = find_scroll_area_and_thumb(w, panel);
-        let thumb_r = w.node_screen_rect(thumb);
-        assert_eq!(thumb_r.size.width, px(4.0));
-        assert!(thumb_r.size.height.0 > 0.0);
-        assert_eq!(w.node_motion(thumb).opacity, Some(1.0));
+        let thumb_r = w
+            .node_motion(thumb)
+            .rect_override()
+            .expect("thumb rect override");
+        assert_eq!(thumb_r[2], 3.0);
+        assert!(thumb_r[3] > 0.0);
+        assert_eq!(w.node_motion(thumb).opacity, Some(0.45));
+        let vp_r = w.node_screen_rect(vp);
         let list_col = w.first_child(vp).expect("list col");
+        let list_r = w.node_screen_rect(list_col);
+        assert!((list_r.size.width.0 - vp_r.size.width.0).abs() <= 0.5);
         let row0 = w.first_child(list_col).expect("row 0");
+        let row0_r = w.node_screen_rect(row0);
+        assert!(
+            ((vp_r.origin.x.0 + vp_r.size.width.0) - (row0_r.origin.x.0 + row0_r.size.width.0))
+                .abs()
+                <= 0.5
+        );
         let meta_node = *w.children(row0).last().expect("meta node");
         let meta_r = w.node_screen_rect(meta_node);
-        assert!(meta_r.origin.x.0 + meta_r.size.width.0 <= thumb_r.origin.x.0 - 1.0);
+        assert!(meta_r.origin.x.0 + meta_r.size.width.0 <= thumb_r[0] - 1.0);
     }
 
     app.type_text(win, "19");
@@ -819,9 +843,9 @@ fn r3_select_and_combobox_always_visible_scrollbar_and_meta_clearance() {
         let w = app.window(win).expect("win");
         let panel = w.top_popup_root().expect("combo popup");
         let (_, _, thumb) = find_scroll_area_and_thumb(w, panel);
-        let thumb_r = w.node_screen_rect(thumb);
-        assert_eq!(thumb_r.size.width, px(0.0));
-        assert_eq!(thumb_r.size.height, px(0.0));
+        let thumb_r = w.node_motion(thumb).rect_override().unwrap_or([0.0; 4]);
+        assert_eq!(thumb_r, [0.0; 4]);
+        assert_eq!(w.node_motion(thumb).opacity, Some(0.0));
     }
 }
 

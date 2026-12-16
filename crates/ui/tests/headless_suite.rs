@@ -439,10 +439,11 @@ fn headless_bidirectional_a11y_incremental_and_actions() {
         )
         .mount(&mut ctx, root)
         .root();
-        let (_, scroll_vp) = ScrollArea::new()
+        let scroll_vp = ScrollArea::new()
             .layout(LayoutStyle::default().width(px(240.0)).height(px(80.0)))
             .axes(ScrollAxes::Vertical)
-            .mount(&mut ctx, root);
+            .mount(&mut ctx, root)
+            .viewport();
         for i in 0..12 {
             ctx.mount_text(
                 scroll_vp,

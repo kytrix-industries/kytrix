@@ -1220,6 +1220,18 @@ impl Window {
         }
         changed
     }
+    pub fn set_motion_rect(&mut self, node: NodeId, rect: [f32; 4]) -> bool {
+        if !self.tree.is_alive(node) {
+            return false;
+        }
+        let changed = self.timeline.set_rect(node, rect);
+        self.hitboxes.update_node_rect_override(node, rect);
+        if changed {
+            self.motion_dirty = true;
+            self.pacer.request_redraw();
+        }
+        changed
+    }
     pub fn clear_motion_property(&mut self, node: NodeId, property: PropertyKind) -> bool {
         let changed = self.timeline.clear_property(node, property);
         if changed {
@@ -2489,7 +2501,7 @@ impl Window {
                 });
             }
             let dpr = self.scale.value().max(1.0);
-            if refresh.affine_changed {
+            if refresh.affine_changed || refresh.hitbox_changed {
                 self.hitboxes.sync_motion(&self.motion, dpr);
             }
             if bd_dirty {
@@ -2527,7 +2539,8 @@ impl Window {
             self.tree.dirty.full_paint = false;
             self.pacer
                 .record_rendered(now_s, stats.frame_time_us as f64 / 1000.0);
-            if refresh.affine_changed && sync_hover_from_hitboxes(self) {
+            if (refresh.affine_changed || refresh.hitbox_changed) && sync_hover_from_hitboxes(self)
+            {
                 self.reconcile_interactive_states();
                 sync_tooltip_after_hover(self);
                 self.pacer.request_redraw();

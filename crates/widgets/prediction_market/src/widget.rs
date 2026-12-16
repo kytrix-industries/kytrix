@@ -1,5 +1,5 @@
 use std::{
-    cell::RefCell,
+    cell::{Cell, RefCell},
     rc::Rc,
     sync::{Arc, atomic::AtomicU64},
 };
@@ -17,6 +17,7 @@ use ui::{
     controls::{
         button::{Button, ButtonTone, IconButton},
         feedback::{AlertBanner, AlertTone, Badge, BadgeTone, Spinner},
+        scrollbar::{OverlayScrollbar, OverlayScrollbarHandle},
         select::{Select, SelectOption, SelectTone},
     },
     event::PointerButton,
@@ -26,7 +27,7 @@ use ui::{
     },
     interaction::{EventPhase, Propagation, RoutedEvent},
     kit::{context::UiContext, icon::IconName, surface::EmptyState},
-    math::{LogicalEdges, LogicalPoint, LogicalSize, px},
+    math::{LogicalEdges, LogicalPoint, LogicalSize, px, scale_logical_length},
     style::{Cursor, LayoutStyle, VisualStyle},
     text::shaper::{TextAlign, TextOverflow, TextWrap},
     theme::{ControlSize, TextRole},
@@ -81,6 +82,7 @@ enum WidgetAction {
     SplitDragMove(LogicalPoint),
     SplitDragEnd,
     ScrollBook(f32),
+    SetBookScroll(usize),
 }
 
 type WidgetActionQueue = Rc<RefCell<Vec<WidgetAction>>>;
@@ -124,6 +126,9 @@ pub struct PredictionMarketWidget {
     book_section: NodeId,
     book_header_bar: NodeId,
     book_content: NodeId,
+    book_rows: NodeId,
+    book_scrollbar: OverlayScrollbarHandle,
+    book_row_h: Rc<Cell<f32>>,
     config: PredictionMarketConfig,
     pending_config_dirty: bool,
     series_channel: WidgetChannel<SeriesEvent>,
@@ -336,9 +341,31 @@ impl Widget for PredictionMarketWidget {
                 .width_percent(1.0)
                 .flex_grow(1.0)
                 .min_size(px(0.0), px(0.0))
+                .relative()
                 .overflow_hidden(),
             VisualStyle::default(),
         );
+        let book_rows = ctx.ui.mount_box(
+            book_content,
+            LayoutStyle::default()
+                .column()
+                .fill()
+                .min_size(px(0.0), px(0.0))
+                .overflow_hidden(),
+            VisualStyle::default(),
+        );
+        let eff_book_row_h = effective_book_row_height(ctx.ui.window, &ctx.ui.theme);
+        let book_row_h = Rc::new(Cell::new(eff_book_row_h));
+        let row_h_cb = Rc::clone(&book_row_h);
+        let sb_q = Rc::clone(&actions);
+        let sb_wake = ctx.host.dispatcher.clone();
+        let book_scrollbar =
+            OverlayScrollbar::vertical().mount(&mut ctx.ui, book_content, move |next_off| {
+                let row_h = row_h_cb.get().max(1.0);
+                let row_idx = (next_off / row_h).round().max(0.0) as usize;
+                sb_q.borrow_mut().push(WidgetAction::SetBookScroll(row_idx));
+                sb_wake.wake();
+            });
 
         wire_chart_events(
             &mut ctx.ui,
@@ -369,6 +396,9 @@ impl Widget for PredictionMarketWidget {
             book_section,
             book_header_bar,
             book_content,
+            book_rows,
+            book_scrollbar,
+            book_row_h,
             config,
             pending_config_dirty: normalized,
             series_channel: WidgetChannel::new(64, ctx.host.dispatcher.clone()),
@@ -624,7 +654,12 @@ impl Widget for PredictionMarketWidget {
                     if let Some(grouped) = &self.grouped_book
                         && !grouped.is_empty
                     {
-                        let max_off = grouped.asks.len().max(grouped.bids.len());
+                        let side_cap = self.compute_book_side_capacity(&ctx.ui);
+                        let max_off = grouped
+                            .asks
+                            .len()
+                            .max(grouped.bids.len())
+                            .saturating_sub(side_cap);
                         let next = if delta_y > 0.0 {
                             self.book_scroll_offset.saturating_add(1).min(max_off)
                         } else if delta_y < 0.0 {
@@ -632,6 +667,23 @@ impl Widget for PredictionMarketWidget {
                         } else {
                             self.book_scroll_offset
                         };
+                        if next != self.book_scroll_offset {
+                            self.book_scroll_offset = next;
+                            dirty.book_body = true;
+                        }
+                    }
+                }
+                WidgetAction::SetBookScroll(next_off) => {
+                    if let Some(grouped) = &self.grouped_book
+                        && !grouped.is_empty
+                    {
+                        let side_cap = self.compute_book_side_capacity(&ctx.ui);
+                        let max_off = grouped
+                            .asks
+                            .len()
+                            .max(grouped.bids.len())
+                            .saturating_sub(side_cap);
+                        let next = next_off.min(max_off);
                         if next != self.book_scroll_offset {
                             self.book_scroll_offset = next;
                             dirty.book_body = true;
@@ -1131,6 +1183,11 @@ impl PredictionMarketWidget {
                         dialog.scroll_list(delta_y);
                     }
                 }
+                DialogAction::SetScrollY(y) => {
+                    if let Some(dialog) = self.dialog.as_mut() {
+                        dialog.set_scroll_y(y);
+                    }
+                }
                 DialogAction::PickEvent { event, title } => {
                     self.dialog_rpc.cancel_all();
                     if let Some(mut dialog) = self.dialog.take() {
@@ -1187,6 +1244,9 @@ impl PredictionMarketWidget {
             self.book_header_bar,
             VisualStyle::default().with_background(palette.section_card),
         );
+        self.book_row_h
+            .set(effective_book_row_height(ui.window, &ui.theme));
+        self.book_scrollbar.sync_theme(ui.window, &ui.theme);
     }
 
     fn sync_split_layout(&self, ui: &mut UiContext<'_>) {
@@ -1797,15 +1857,16 @@ impl PredictionMarketWidget {
     }
 
     fn render_book_content(&mut self, ctx: &mut WidgetContext<'_>, allow_flash: bool) {
-        clear_children_and_cache(&mut ctx.ui, self.book_content);
+        clear_children_and_cache(&mut ctx.ui, self.book_rows);
 
         if !self.shows_book() {
+            self.book_scrollbar.sync(ctx.ui.window, 0.0, 0.0, 0.0);
             return;
         }
 
         if self.book_loading && self.grouped_book.is_none() && self.book_error.is_none() {
             let loading = ctx.ui.mount_box(
-                self.book_content,
+                self.book_rows,
                 LayoutStyle::default()
                     .column()
                     .fill()
@@ -1822,7 +1883,8 @@ impl PredictionMarketWidget {
                 ctx.ui.theme.palette.text_muted,
                 LayoutStyle::default(),
             );
-            clear_layout_cache_recursive(&mut ctx.ui, self.book_content);
+            self.book_scrollbar.sync(ctx.ui.window, 0.0, 0.0, 0.0);
+            clear_layout_cache_recursive(&mut ctx.ui, self.book_rows);
             return;
         }
 
@@ -1830,7 +1892,7 @@ impl PredictionMarketWidget {
             && self.grouped_book.is_none()
         {
             let err_box = ctx.ui.mount_box(
-                self.book_content,
+                self.book_rows,
                 LayoutStyle::default()
                     .column()
                     .fill()
@@ -1852,21 +1914,23 @@ impl PredictionMarketWidget {
                     q.borrow_mut().push(WidgetAction::RetryBook);
                     wake.wake();
                 });
-            clear_layout_cache_recursive(&mut ctx.ui, self.book_content);
+            self.book_scrollbar.sync(ctx.ui.window, 0.0, 0.0, 0.0);
+            clear_layout_cache_recursive(&mut ctx.ui, self.book_rows);
             return;
         }
 
         let Some(grouped) = self.grouped_book.clone() else {
             EmptyState::new(ctx.text("common.no_data"))
                 .icon(Some(IconName::Layers))
-                .mount(&mut ctx.ui, self.book_content);
-            clear_layout_cache_recursive(&mut ctx.ui, self.book_content);
+                .mount(&mut ctx.ui, self.book_rows);
+            self.book_scrollbar.sync(ctx.ui.window, 0.0, 0.0, 0.0);
+            clear_layout_cache_recursive(&mut ctx.ui, self.book_rows);
             return;
         };
 
         if let Some(error) = &self.book_error {
             let banner_wrap = ctx.ui.mount_box(
-                self.book_content,
+                self.book_rows,
                 LayoutStyle::default()
                     .row()
                     .width_percent(1.0)
@@ -1894,14 +1958,15 @@ impl PredictionMarketWidget {
         if self.book_missing || grouped.is_empty {
             EmptyState::new(ctx.text("common.no_data"))
                 .icon(Some(IconName::Layers))
-                .mount(&mut ctx.ui, self.book_content);
-            clear_layout_cache_recursive(&mut ctx.ui, self.book_content);
+                .mount(&mut ctx.ui, self.book_rows);
+            self.book_scrollbar.sync(ctx.ui.window, 0.0, 0.0, 0.0);
+            clear_layout_cache_recursive(&mut ctx.ui, self.book_rows);
             return;
         }
 
         let palette = ctx.ui.theme.palette;
         let col_header = ctx.ui.mount_box(
-            self.book_content,
+            self.book_rows,
             LayoutStyle::default()
                 .row()
                 .width_percent(1.0)
@@ -1955,7 +2020,7 @@ impl PredictionMarketWidget {
             .set_a11y(t_node, accesskit::Role::ColumnHeader, t_lbl, None);
 
         ctx.ui.mount_box(
-            self.book_content,
+            self.book_rows,
             LayoutStyle::default()
                 .width_percent(1.0)
                 .height(px(1.0))
@@ -1963,7 +2028,13 @@ impl PredictionMarketWidget {
             VisualStyle::default().with_background(palette.divider),
         );
 
+        let eff_row_h = effective_book_row_height(ctx.ui.window, &ctx.ui.theme);
+        self.book_row_h.set(eff_row_h);
         let side_cap = self.compute_book_side_capacity(&ctx.ui);
+        let max_side_len = grouped.asks.len().max(grouped.bids.len());
+        self.book_scroll_offset = self
+            .book_scroll_offset
+            .min(max_side_len.saturating_sub(side_cap));
         let asks_cap = side_cap.min(grouped.asks.len());
         let bids_cap = side_cap.min(grouped.bids.len());
 
@@ -1973,7 +2044,7 @@ impl PredictionMarketWidget {
         let asks_end = (asks_start + asks_cap).min(grouped.asks.len());
 
         let asks_slot = ctx.ui.mount_box(
-            self.book_content,
+            self.book_rows,
             LayoutStyle::default()
                 .column()
                 .width_percent(1.0)
@@ -2011,7 +2082,7 @@ impl PredictionMarketWidget {
         }
 
         let spread_bar = ctx.ui.mount_box(
-            self.book_content,
+            self.book_rows,
             LayoutStyle::default()
                 .row()
                 .width_percent(1.0)
@@ -2082,7 +2153,7 @@ impl PredictionMarketWidget {
         let bids_end = (bids_start + bids_cap).min(grouped.bids.len());
 
         let bids_slot = ctx.ui.mount_box(
-            self.book_content,
+            self.book_rows,
             LayoutStyle::default()
                 .column()
                 .width_percent(1.0)
@@ -2127,12 +2198,51 @@ impl PredictionMarketWidget {
             self.prev_bid_sizes.insert(level.price, level.size);
         }
 
-        clear_layout_cache_recursive(&mut ctx.ui, self.book_content);
+        let host_h = ctx
+            .ui
+            .window
+            .node_screen_rect(self.book_content)
+            .size
+            .height
+            .value();
+        if host_h <= 0.5 {
+            self.book_scrollbar.sync(ctx.ui.window, 0.0, 0.0, 0.0);
+        } else {
+            let effective_vp_len = if side_cap > 0 {
+                side_cap as f32 * eff_row_h
+            } else {
+                host_h
+            };
+            self.book_scrollbar.sync(
+                ctx.ui.window,
+                effective_vp_len,
+                max_side_len as f32 * eff_row_h,
+                self.book_scroll_offset as f32 * eff_row_h,
+            );
+        }
+
+        clear_layout_cache_recursive(&mut ctx.ui, self.book_rows);
         ctx.ui.window.mark_scene_dirty();
     }
 
+    pub const fn book_scrollbar(&self) -> &OverlayScrollbarHandle {
+        &self.book_scrollbar
+    }
+
+    pub const fn book_scroll_offset(&self) -> usize {
+        self.book_scroll_offset
+    }
+
+    pub fn dialog_list_scrollbar(&self) -> Option<&OverlayScrollbarHandle> {
+        self.dialog.as_ref().and_then(|d| d.list_scrollbar())
+    }
+
+    pub fn dialog_list_scroll_y(&self) -> Option<f32> {
+        self.dialog.as_ref().map(|d| d.list_scroll_y())
+    }
+
     fn compute_book_side_capacity(&self, ui: &UiContext<'_>) -> usize {
-        let row_h = ui.theme.chrome.row_height.value().max(18.0);
+        let row_h = effective_book_row_height(ui.window, &ui.theme);
         let content_h = ui
             .window
             .node_geometry(self.book_content)
@@ -2291,4 +2401,10 @@ fn set_subtree_pointer_transparent(ui: &mut UiContext<'_>, root: NodeId) {
             child = ui.window.next_sibling(c);
         }
     }
+}
+
+fn effective_book_row_height(window: &ui::app::Window, theme: &ui::theme::Theme) -> f32 {
+    let logical_h = theme.chrome.compact_row_height.value().max(16.0);
+    let dpr = window.scale().value().max(1.0);
+    scale_logical_length(logical_h, dpr).max(1.0) / dpr
 }

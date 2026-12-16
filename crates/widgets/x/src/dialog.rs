@@ -15,7 +15,7 @@ use ui::{
         input::SearchInput,
         overlay::{ModalHandle, ModalPreset, ModalShell},
         tabs::{TabBar, TabItem},
-        virtual_list::{ScrollCallback, VirtualList, VirtualListModel},
+        virtual_list::{ScrollCallback, VirtualList, VirtualListHandle, VirtualListModel},
     },
     interaction::{EventPhase, Propagation},
     kit::{
@@ -79,9 +79,12 @@ pub struct ManageAccountsDialog {
     notice: Option<DialogNotice>,
     monitored_scroll_y: f32,
     results_scroll_y: f32,
+    monitored_list_handle: Option<VirtualListHandle>,
+    results_list_handle: Option<VirtualListHandle>,
     mounted: Option<MountedDialog>,
     shell_dirty: bool,
     body_dirty: bool,
+    list_dirty: bool,
 }
 
 impl Default for ManageAccountsDialog {
@@ -99,9 +102,12 @@ impl ManageAccountsDialog {
             notice: None,
             monitored_scroll_y: 0.0,
             results_scroll_y: 0.0,
+            monitored_list_handle: None,
+            results_list_handle: None,
             mounted: None,
             shell_dirty: true,
             body_dirty: true,
+            list_dirty: false,
         }
     }
 
@@ -148,13 +154,31 @@ impl ManageAccountsDialog {
     }
 
     pub fn scroll_monitored(&mut self, delta_y: f32) {
-        self.monitored_scroll_y = (self.monitored_scroll_y + delta_y).max(0.0);
-        self.body_dirty = true;
+        if delta_y.is_finite() {
+            self.monitored_scroll_y = (self.monitored_scroll_y + delta_y).max(0.0);
+            self.list_dirty = true;
+        }
+    }
+
+    pub fn set_monitored_scroll_y(&mut self, next_y: f32) {
+        if next_y.is_finite() {
+            self.monitored_scroll_y = next_y.max(0.0);
+            self.list_dirty = true;
+        }
     }
 
     pub fn scroll_results(&mut self, delta_y: f32) {
-        self.results_scroll_y = (self.results_scroll_y + delta_y).max(0.0);
-        self.body_dirty = true;
+        if delta_y.is_finite() {
+            self.results_scroll_y = (self.results_scroll_y + delta_y).max(0.0);
+            self.list_dirty = true;
+        }
+    }
+
+    pub fn set_results_scroll_y(&mut self, next_y: f32) {
+        if next_y.is_finite() {
+            self.results_scroll_y = next_y.max(0.0);
+            self.list_dirty = true;
+        }
     }
 
     pub fn mark_body_dirty(&mut self) {
@@ -176,6 +200,8 @@ impl ManageAccountsDialog {
     }
 
     pub fn close(&mut self, ctx: &mut UiContext<'_>) {
+        self.monitored_list_handle = None;
+        self.results_list_handle = None;
         let Some(mounted) = self.mounted.take() else {
             return;
         };
@@ -270,6 +296,85 @@ impl ManageAccountsDialog {
                 ctx.window.focus_node(node, false);
             }
             self.body_dirty = false;
+            self.list_dirty = false;
+        } else if self.list_dirty
+            && let Some(mounted) = self.mounted.as_ref()
+        {
+            let (_win_w, win_h) = root_window_size(ctx);
+            let panel_h = (win_h - 210.0).clamp(220.0, 420.0);
+            let list_h = (panel_h - 140.0).max(DIALOG_ROW_HEIGHT_PX * 2.0);
+            let synced = match self.page {
+                DialogPage::Monitored => {
+                    if let Some(data) = state.selections
+                        && let Some(handle) = self
+                            .monitored_list_handle
+                            .as_ref()
+                            .filter(|h| ctx.window.is_alive(h.root()))
+                            .cloned()
+                    {
+                        let filtered: Vec<&XSelection> = data
+                            .selections()
+                            .iter()
+                            .filter(|selection| {
+                                selection_matches_filter(
+                                    selection,
+                                    state.hints,
+                                    self.filter_text.as_str(),
+                                )
+                            })
+                            .collect();
+                        if filtered.is_empty() {
+                            false
+                        } else {
+                            let mut model = VirtualListModel::uniform(
+                                filtered.len(),
+                                px(DIALOG_ROW_HEIGHT_PX),
+                                px(list_h.max(DIALOG_ROW_HEIGHT_PX)),
+                            );
+                            model.scroll_by(self.monitored_scroll_y);
+                            self.monitored_scroll_y = model.scroll_y.value();
+                            handle.sync_theme(ctx.window, &ctx.theme);
+                            self.sync_monitored_rows(ctx, &handle, &model, &filtered, state);
+                            clear_subtree_layout_cache(ctx, mounted.handle.body());
+                            true
+                        }
+                    } else {
+                        false
+                    }
+                }
+                DialogPage::Add => {
+                    if let Some(profiles) = state.search_results
+                        && !profiles.is_empty()
+                        && let Some(handle) = self
+                            .results_list_handle
+                            .as_ref()
+                            .filter(|h| ctx.window.is_alive(h.root()))
+                            .cloned()
+                    {
+                        let mut model = VirtualListModel::uniform(
+                            profiles.len(),
+                            px(DIALOG_ROW_HEIGHT_PX),
+                            px(list_h.max(DIALOG_ROW_HEIGHT_PX)),
+                        );
+                        model.scroll_by(self.results_scroll_y);
+                        self.results_scroll_y = model.scroll_y.value();
+                        handle.sync_theme(ctx.window, &ctx.theme);
+                        self.sync_search_result_rows(ctx, &handle, &model, profiles, state);
+                        clear_subtree_layout_cache(ctx, mounted.handle.body());
+                        true
+                    } else {
+                        false
+                    }
+                }
+            };
+            if !synced {
+                let body_slot = mounted.handle.body();
+                let input_node = self.render_body(ctx, body_slot, restore_input_focus, state);
+                if let Some(mounted) = self.mounted.as_mut() {
+                    mounted.active_input_node = input_node;
+                }
+            }
+            self.list_dirty = false;
         }
     }
 
@@ -280,6 +385,8 @@ impl ManageAccountsDialog {
         input_focused: bool,
         state: &DialogRenderContext<'_>,
     ) -> Option<NodeId> {
+        self.monitored_list_handle = None;
+        self.results_list_handle = None;
         clear_children_and_layout_cache(ctx, body_slot);
 
         let (_win_w, win_h) = root_window_size(ctx);
@@ -547,156 +654,179 @@ impl ManageAccountsDialog {
                 wake.wake();
             })))
         };
+        let on_scroll_to: Option<ScrollCallback> = {
+            let queue = Rc::clone(state.actions);
+            let wake = state.dispatcher.clone();
+            Some(Rc::new(RefCell::new(move |next_y: f32| {
+                queue
+                    .borrow_mut()
+                    .push(UiAction::SetDialogMonitoredScrollY(next_y));
+                wake.wake();
+            })))
+        };
 
+        let handle = VirtualList::new(state.lang.text("widget.x.dialog_title"))
+            .separators(true)
+            .mount(ctx, list_panel, on_scroll, on_scroll_to);
+        self.sync_monitored_rows(ctx, &handle, &model, rows, state);
+        self.monitored_list_handle = Some(handle);
+    }
+
+    fn sync_monitored_rows(
+        &self,
+        ctx: &mut UiContext<'_>,
+        handle: &VirtualListHandle,
+        model: &VirtualListModel,
+        rows: &[&XSelection],
+        state: &DialogRenderContext<'_>,
+    ) {
         let delete_disabled = !state.signed_in || state.fetching || state.mutating;
 
-        VirtualList::new(state.lang.text("widget.x.dialog_title"))
-            .separators(true)
-            .mount(ctx, list_panel, &model, on_scroll, |ctx, slot, idx| {
-                let Some(selection) = rows.get(idx).copied() else {
-                    return;
-                };
-                let (title, subtitle, avatar_url, verified) = match selection.profile.as_ref() {
-                    Some(profile) => (
-                        profile.display_name.clone(),
-                        format_smolstr!("@{}", profile.username),
-                        profile.avatar_url.clone(),
-                        profile.verified,
-                    ),
-                    None => {
-                        let fallback_title = selection_username(selection, state.hints)
-                            .map(|name| format_smolstr!("@{name}"))
-                            .unwrap_or_else(|| {
-                                t!(
-                                    state.lang.translate(),
-                                    "widget.x.account_id",
-                                    id = selection.x_user_id
-                                )
-                            });
-                        (
-                            fallback_title,
+        handle.sync_rows(ctx, model, |ctx, slot, idx| {
+            let Some(selection) = rows.get(idx).copied() else {
+                return;
+            };
+            let (title, subtitle, avatar_url, verified) = match selection.profile.as_ref() {
+                Some(profile) => (
+                    profile.display_name.clone(),
+                    format_smolstr!("@{}", profile.username),
+                    profile.avatar_url.clone(),
+                    profile.verified,
+                ),
+                None => {
+                    let fallback_title = selection_username(selection, state.hints)
+                        .map(|name| format_smolstr!("@{name}"))
+                        .unwrap_or_else(|| {
                             t!(
                                 state.lang.translate(),
                                 "widget.x.account_id",
                                 id = selection.x_user_id
-                            ),
-                            SmolStr::new_static(""),
-                            false,
-                        )
-                    }
-                };
-                ctx.set_a11y(slot, accesskit::Role::ListItem, title.clone(), None);
-
-                let row = ctx.mount_box(
-                    slot,
-                    LayoutStyle::default()
-                        .row()
-                        .width_percent(1.0)
-                        .height(px(DIALOG_ROW_HEIGHT_PX))
-                        .padding(LogicalEdges::xy(px(8.0), px(4.0)))
-                        .align_center()
-                        .gap(px(8.0), px(0.0))
-                        .min_width(px(0.0))
-                        .overflow_hidden(),
-                    ctx.theme.surface_visual(SurfaceRole::FlatRow),
-                );
-
-                render_avatar(
-                    ctx,
-                    row,
-                    &avatar_url,
-                    title.as_str(),
-                    DIALOG_AVATAR_SIZE_PX,
-                    state.media,
-                );
-
-                let text_col = ctx.mount_box(
-                    row,
-                    LayoutStyle::default()
-                        .column()
-                        .flex_grow(1.0)
-                        .min_width(px(0.0))
-                        .flex_shrink(1.0)
-                        .gap(px(0.0), px(2.0))
-                        .overflow_hidden(),
-                    VisualStyle::default(),
-                );
-
-                let title_row = ctx.mount_box(
-                    text_col,
-                    LayoutStyle::default()
-                        .row()
-                        .width_percent(1.0)
-                        .align_center()
-                        .gap(px(5.0), px(0.0))
-                        .min_width(px(0.0))
-                        .overflow_hidden(),
-                    VisualStyle::default(),
-                );
-                let mut name_style = ctx
-                    .theme
-                    .text_style(TextRole::ControlLabel, ctx.theme.palette.text_primary)
-                    .with_weight(600);
-                name_style.wrap = TextWrap::NoWrap;
-                name_style.overflow = TextOverflow::Ellipsis;
-                name_style.max_lines = Some(1);
-                ctx.mount_text_styled(
-                    title_row,
-                    title.clone(),
-                    name_style,
-                    LayoutStyle::default().flex_shrink(1.0).min_width(px(0.0)),
-                );
-                if verified {
-                    Icon::new(IconName::CheckCircle)
-                        .icon_size(IconSize::Xs)
-                        .color(ctx.theme.palette.accent)
-                        .mount(ctx, title_row);
+                            )
+                        });
+                    (
+                        fallback_title,
+                        t!(
+                            state.lang.translate(),
+                            "widget.x.account_id",
+                            id = selection.x_user_id
+                        ),
+                        SmolStr::new_static(""),
+                        false,
+                    )
                 }
+            };
+            ctx.set_a11y(slot, accesskit::Role::ListItem, title.clone(), None);
 
-                let mut sub_style = ctx
-                    .theme
-                    .text_style(TextRole::Meta, ctx.theme.palette.text_muted);
-                sub_style.wrap = TextWrap::NoWrap;
-                sub_style.overflow = TextOverflow::Ellipsis;
-                sub_style.max_lines = Some(1);
-                ctx.mount_text_styled(
-                    text_col,
-                    subtitle,
-                    sub_style,
-                    LayoutStyle::default().width_percent(1.0).min_width(px(0.0)),
-                );
+            let row = ctx.mount_box(
+                slot,
+                LayoutStyle::default()
+                    .row()
+                    .width_percent(1.0)
+                    .height(px(DIALOG_ROW_HEIGHT_PX))
+                    .padding(LogicalEdges::xy(px(8.0), px(4.0)))
+                    .align_center()
+                    .gap(px(8.0), px(0.0))
+                    .min_width(px(0.0))
+                    .overflow_hidden(),
+                ctx.theme.surface_visual(SurfaceRole::FlatRow),
+            );
 
-                let status_tone = match selection.status {
-                    XSelectionStatus::Active => BadgeTone::Success,
-                    XSelectionStatus::Pending => BadgeTone::Warning,
-                    XSelectionStatus::Paused => BadgeTone::Neutral,
-                };
-                Badge::new(selection_status_label(selection.status, state.lang))
-                    .tone(status_tone)
-                    .mount(ctx, row);
+            render_avatar(
+                ctx,
+                row,
+                &avatar_url,
+                title.as_str(),
+                DIALOG_AVATAR_SIZE_PX,
+                state.media,
+            );
 
-                let account_label = selection_username(selection, state.hints)
-                    .map(|name| format_smolstr!("@{name}"))
-                    .unwrap_or_else(|| selection.x_user_id.clone());
-                let delete_a11y = t!(
-                    state.lang.translate(),
-                    "widget.x.delete_account",
-                    account = account_label
-                );
-                let user_id = selection.x_user_id.clone();
-                let queue = Rc::clone(state.actions);
-                let wake = state.dispatcher.clone();
-                IconButton::new(IconName::Trash, delete_a11y)
-                    .tone(ButtonTone::Danger)
-                    .size(ControlSize::Xs)
-                    .disabled(delete_disabled)
-                    .mount_with(ctx, row, move || {
-                        queue
-                            .borrow_mut()
-                            .push(UiAction::DeleteAccount(user_id.clone()));
-                        wake.wake();
-                    });
-            });
+            let text_col = ctx.mount_box(
+                row,
+                LayoutStyle::default()
+                    .column()
+                    .flex_grow(1.0)
+                    .min_width(px(0.0))
+                    .flex_shrink(1.0)
+                    .gap(px(0.0), px(2.0))
+                    .overflow_hidden(),
+                VisualStyle::default(),
+            );
+
+            let title_row = ctx.mount_box(
+                text_col,
+                LayoutStyle::default()
+                    .row()
+                    .width_percent(1.0)
+                    .align_center()
+                    .gap(px(5.0), px(0.0))
+                    .min_width(px(0.0))
+                    .overflow_hidden(),
+                VisualStyle::default(),
+            );
+            let mut name_style = ctx
+                .theme
+                .text_style(TextRole::ControlLabel, ctx.theme.palette.text_primary)
+                .with_weight(600);
+            name_style.wrap = TextWrap::NoWrap;
+            name_style.overflow = TextOverflow::Ellipsis;
+            name_style.max_lines = Some(1);
+            ctx.mount_text_styled(
+                title_row,
+                title.clone(),
+                name_style,
+                LayoutStyle::default().flex_shrink(1.0).min_width(px(0.0)),
+            );
+            if verified {
+                Icon::new(IconName::CheckCircle)
+                    .icon_size(IconSize::Xs)
+                    .color(ctx.theme.palette.accent)
+                    .mount(ctx, title_row);
+            }
+
+            let mut sub_style = ctx
+                .theme
+                .text_style(TextRole::Meta, ctx.theme.palette.text_muted);
+            sub_style.wrap = TextWrap::NoWrap;
+            sub_style.overflow = TextOverflow::Ellipsis;
+            sub_style.max_lines = Some(1);
+            ctx.mount_text_styled(
+                text_col,
+                subtitle,
+                sub_style,
+                LayoutStyle::default().width_percent(1.0).min_width(px(0.0)),
+            );
+
+            let status_tone = match selection.status {
+                XSelectionStatus::Active => BadgeTone::Success,
+                XSelectionStatus::Pending => BadgeTone::Warning,
+                XSelectionStatus::Paused => BadgeTone::Neutral,
+            };
+            Badge::new(selection_status_label(selection.status, state.lang))
+                .tone(status_tone)
+                .mount(ctx, row);
+
+            let account_label = selection_username(selection, state.hints)
+                .map(|name| format_smolstr!("@{name}"))
+                .unwrap_or_else(|| selection.x_user_id.clone());
+            let delete_a11y = t!(
+                state.lang.translate(),
+                "widget.x.delete_account",
+                account = account_label
+            );
+            let user_id = selection.x_user_id.clone();
+            let queue = Rc::clone(state.actions);
+            let wake = state.dispatcher.clone();
+            IconButton::new(IconName::Trash, delete_a11y)
+                .tone(ButtonTone::Danger)
+                .size(ControlSize::Xs)
+                .disabled(delete_disabled)
+                .mount_with(ctx, row, move || {
+                    queue
+                        .borrow_mut()
+                        .push(UiAction::DeleteAccount(user_id.clone()));
+                    wake.wake();
+                });
+        });
     }
 
     fn render_add_page(
@@ -855,151 +985,174 @@ impl ManageAccountsDialog {
                 wake.wake();
             })))
         };
+        let on_scroll_to: Option<ScrollCallback> = {
+            let queue = Rc::clone(state.actions);
+            let wake = state.dispatcher.clone();
+            Some(Rc::new(RefCell::new(move |next_y: f32| {
+                queue
+                    .borrow_mut()
+                    .push(UiAction::SetDialogResultsScrollY(next_y));
+                wake.wake();
+            })))
+        };
 
+        let handle = VirtualList::new(state.lang.text("widget.x.search_users"))
+            .separators(true)
+            .mount(ctx, results_panel, on_scroll, on_scroll_to);
+        self.sync_search_result_rows(ctx, &handle, &model, profiles, state);
+        self.results_list_handle = Some(handle);
+    }
+
+    fn sync_search_result_rows(
+        &self,
+        ctx: &mut UiContext<'_>,
+        handle: &VirtualListHandle,
+        model: &VirtualListModel,
+        profiles: &[XUserProfile],
+        state: &DialogRenderContext<'_>,
+    ) {
         let can_add = state.signed_in && !state.fetching && !state.mutating;
 
-        VirtualList::new(state.lang.text("widget.x.search_users"))
-            .separators(true)
-            .mount(ctx, results_panel, &model, on_scroll, |ctx, slot, idx| {
-                let Some(profile) = profiles.get(idx) else {
-                    return;
-                };
-                ctx.set_a11y(
-                    slot,
-                    accesskit::Role::ListItem,
-                    format_smolstr!("{} @{}", profile.display_name, profile.username),
-                    None,
-                );
+        handle.sync_rows(ctx, model, |ctx, slot, idx| {
+            let Some(profile) = profiles.get(idx) else {
+                return;
+            };
+            ctx.set_a11y(
+                slot,
+                accesskit::Role::ListItem,
+                format_smolstr!("{} @{}", profile.display_name, profile.username),
+                None,
+            );
 
-                let row = ctx.mount_box(
-                    slot,
-                    LayoutStyle::default()
-                        .row()
-                        .width_percent(1.0)
-                        .height(px(DIALOG_ROW_HEIGHT_PX))
-                        .padding(LogicalEdges::xy(px(8.0), px(4.0)))
-                        .align_center()
-                        .gap(px(8.0), px(0.0))
-                        .min_width(px(0.0))
-                        .overflow_hidden(),
-                    ctx.theme.surface_visual(SurfaceRole::FlatRow),
-                );
+            let row = ctx.mount_box(
+                slot,
+                LayoutStyle::default()
+                    .row()
+                    .width_percent(1.0)
+                    .height(px(DIALOG_ROW_HEIGHT_PX))
+                    .padding(LogicalEdges::xy(px(8.0), px(4.0)))
+                    .align_center()
+                    .gap(px(8.0), px(0.0))
+                    .min_width(px(0.0))
+                    .overflow_hidden(),
+                ctx.theme.surface_visual(SurfaceRole::FlatRow),
+            );
 
-                render_avatar(
-                    ctx,
-                    row,
-                    &profile.avatar_url,
-                    profile.display_name.as_str(),
-                    DIALOG_AVATAR_SIZE_PX,
-                    state.media,
-                );
+            render_avatar(
+                ctx,
+                row,
+                &profile.avatar_url,
+                profile.display_name.as_str(),
+                DIALOG_AVATAR_SIZE_PX,
+                state.media,
+            );
 
-                let text_col = ctx.mount_box(
-                    row,
-                    LayoutStyle::default()
-                        .column()
-                        .flex_grow(1.0)
-                        .min_width(px(0.0))
-                        .flex_shrink(1.0)
-                        .gap(px(0.0), px(2.0))
-                        .overflow_hidden(),
-                    VisualStyle::default(),
-                );
+            let text_col = ctx.mount_box(
+                row,
+                LayoutStyle::default()
+                    .column()
+                    .flex_grow(1.0)
+                    .min_width(px(0.0))
+                    .flex_shrink(1.0)
+                    .gap(px(0.0), px(2.0))
+                    .overflow_hidden(),
+                VisualStyle::default(),
+            );
 
-                let top_line = ctx.mount_box(
-                    text_col,
-                    LayoutStyle::default()
-                        .row()
-                        .width_percent(1.0)
-                        .align_center()
-                        .gap(px(5.0), px(0.0))
-                        .min_width(px(0.0))
-                        .overflow_hidden(),
-                    VisualStyle::default(),
-                );
-                let mut name_style = ctx
-                    .theme
-                    .text_style(TextRole::ControlLabel, ctx.theme.palette.text_primary)
-                    .with_weight(600);
-                name_style.wrap = TextWrap::NoWrap;
-                name_style.overflow = TextOverflow::Ellipsis;
-                name_style.max_lines = Some(1);
-                ctx.mount_text_styled(
-                    top_line,
-                    profile.display_name.clone(),
-                    name_style,
-                    LayoutStyle::default().flex_shrink(1.0).min_width(px(0.0)),
-                );
-                if profile.verified {
-                    Icon::new(IconName::CheckCircle)
-                        .icon_size(IconSize::Xs)
-                        .color(ctx.theme.palette.accent)
-                        .mount(ctx, top_line);
-                }
-                let mut handle_style = ctx
-                    .theme
-                    .text_style(TextRole::Meta, ctx.theme.palette.text_muted);
-                handle_style.wrap = TextWrap::NoWrap;
-                handle_style.overflow = TextOverflow::Ellipsis;
-                handle_style.max_lines = Some(1);
-                ctx.mount_text_styled(
-                    top_line,
-                    format_smolstr!("@{}", profile.username),
-                    handle_style,
-                    LayoutStyle::default()
-                        .flex_grow(1.0)
-                        .flex_shrink(1.0)
-                        .min_width(px(0.0)),
-                );
+            let top_line = ctx.mount_box(
+                text_col,
+                LayoutStyle::default()
+                    .row()
+                    .width_percent(1.0)
+                    .align_center()
+                    .gap(px(5.0), px(0.0))
+                    .min_width(px(0.0))
+                    .overflow_hidden(),
+                VisualStyle::default(),
+            );
+            let mut name_style = ctx
+                .theme
+                .text_style(TextRole::ControlLabel, ctx.theme.palette.text_primary)
+                .with_weight(600);
+            name_style.wrap = TextWrap::NoWrap;
+            name_style.overflow = TextOverflow::Ellipsis;
+            name_style.max_lines = Some(1);
+            ctx.mount_text_styled(
+                top_line,
+                profile.display_name.clone(),
+                name_style,
+                LayoutStyle::default().flex_shrink(1.0).min_width(px(0.0)),
+            );
+            if profile.verified {
+                Icon::new(IconName::CheckCircle)
+                    .icon_size(IconSize::Xs)
+                    .color(ctx.theme.palette.accent)
+                    .mount(ctx, top_line);
+            }
+            let mut handle_style = ctx
+                .theme
+                .text_style(TextRole::Meta, ctx.theme.palette.text_muted);
+            handle_style.wrap = TextWrap::NoWrap;
+            handle_style.overflow = TextOverflow::Ellipsis;
+            handle_style.max_lines = Some(1);
+            ctx.mount_text_styled(
+                top_line,
+                format_smolstr!("@{}", profile.username),
+                handle_style,
+                LayoutStyle::default()
+                    .flex_grow(1.0)
+                    .flex_shrink(1.0)
+                    .min_width(px(0.0)),
+            );
 
-                let counts_text = format_followers_following(profile, state.lang);
-                let mut counts_style = ctx
-                    .theme
-                    .text_style(TextRole::Meta, ctx.theme.palette.text_secondary)
-                    .tabular();
-                counts_style.wrap = TextWrap::NoWrap;
-                counts_style.overflow = TextOverflow::Ellipsis;
-                counts_style.max_lines = Some(1);
-                ctx.mount_text_styled(
-                    text_col,
-                    counts_text,
-                    counts_style,
-                    LayoutStyle::default().width_percent(1.0).min_width(px(0.0)),
-                );
+            let counts_text = format_followers_following(profile, state.lang);
+            let mut counts_style = ctx
+                .theme
+                .text_style(TextRole::Meta, ctx.theme.palette.text_secondary)
+                .tabular();
+            counts_style.wrap = TextWrap::NoWrap;
+            counts_style.overflow = TextOverflow::Ellipsis;
+            counts_style.max_lines = Some(1);
+            ctx.mount_text_styled(
+                text_col,
+                counts_text,
+                counts_style,
+                LayoutStyle::default().width_percent(1.0).min_width(px(0.0)),
+            );
 
-                let already_monitored = state.selections.is_some_and(|data| {
-                    data.contains_user_id(profile.x_user_id.as_str())
-                        || data.contains_username(profile.username.as_str(), state.hints)
-                });
-                if already_monitored {
-                    Badge::new(state.lang.text("widget.x.already_monitored"))
-                        .tone(BadgeTone::Accent)
-                        .mount(ctx, row);
-                } else if profile.protected {
-                    Badge::new(state.lang.text("widget.x.protected"))
-                        .tone(BadgeTone::Warning)
-                        .mount(ctx, row);
-                } else {
-                    let add_a11y = t!(
-                        state.lang.translate(),
-                        "widget.x.add_search_result",
-                        username = profile.username
-                    );
-                    let username = profile.username.clone();
-                    let queue = Rc::clone(state.actions);
-                    let wake = state.dispatcher.clone();
-                    IconButton::new(IconName::Plus, add_a11y)
-                        .tone(ButtonTone::Primary)
-                        .size(ControlSize::Sm)
-                        .disabled(!can_add)
-                        .mount_with(ctx, row, move || {
-                            queue
-                                .borrow_mut()
-                                .push(UiAction::AddAccount(username.clone()));
-                            wake.wake();
-                        });
-                }
+            let already_monitored = state.selections.is_some_and(|data| {
+                data.contains_user_id(profile.x_user_id.as_str())
+                    || data.contains_username(profile.username.as_str(), state.hints)
             });
+            if already_monitored {
+                Badge::new(state.lang.text("widget.x.already_monitored"))
+                    .tone(BadgeTone::Accent)
+                    .mount(ctx, row);
+            } else if profile.protected {
+                Badge::new(state.lang.text("widget.x.protected"))
+                    .tone(BadgeTone::Warning)
+                    .mount(ctx, row);
+            } else {
+                let add_a11y = t!(
+                    state.lang.translate(),
+                    "widget.x.add_search_result",
+                    username = profile.username
+                );
+                let username = profile.username.clone();
+                let queue = Rc::clone(state.actions);
+                let wake = state.dispatcher.clone();
+                IconButton::new(IconName::Plus, add_a11y)
+                    .tone(ButtonTone::Primary)
+                    .size(ControlSize::Sm)
+                    .disabled(!can_add)
+                    .mount_with(ctx, row, move || {
+                        queue
+                            .borrow_mut()
+                            .push(UiAction::AddAccount(username.clone()));
+                        wake.wake();
+                    });
+            }
+        });
     }
 }
 

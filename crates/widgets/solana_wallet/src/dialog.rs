@@ -11,7 +11,7 @@ use ui::{
         feedback::{AlertBanner, Badge, BadgeTone, Spinner},
         input::TextInput,
         overlay::{ModalHandle, ModalPreset, ModalShell},
-        virtual_list::{ScrollCallback, VirtualList, VirtualListModel},
+        virtual_list::{ScrollCallback, VirtualList, VirtualListHandle, VirtualListModel},
     },
     interaction::{EventPhase, Propagation},
     kit::{
@@ -65,9 +65,11 @@ pub struct ManageAddressesDialog {
     input_text: SmolStr,
     feedback: Option<SelectionFeedback>,
     list_scroll_y: f32,
+    list_handle: Option<VirtualListHandle>,
     mounted: Option<MountedManageDialog>,
     shell_dirty: bool,
     body_dirty: bool,
+    list_dirty: bool,
 }
 
 impl ManageAddressesDialog {
@@ -76,9 +78,11 @@ impl ManageAddressesDialog {
             input_text: SmolStr::default(),
             feedback: None,
             list_scroll_y: 0.0,
+            list_handle: None,
             mounted: None,
             shell_dirty: true,
             body_dirty: true,
+            list_dirty: false,
         }
     }
 
@@ -120,7 +124,17 @@ impl ManageAddressesDialog {
             let next = (self.list_scroll_y + delta_y).max(0.0);
             if (next - self.list_scroll_y).abs() > 0.25 {
                 self.list_scroll_y = next;
-                self.body_dirty = true;
+                self.list_dirty = true;
+            }
+        }
+    }
+
+    pub fn set_scroll_y(&mut self, next_y: f32) {
+        if next_y.is_finite() {
+            let next = next_y.max(0.0);
+            if (next - self.list_scroll_y).abs() > 0.25 {
+                self.list_scroll_y = next;
+                self.list_dirty = true;
             }
         }
     }
@@ -135,6 +149,7 @@ impl ManageAddressesDialog {
     }
 
     pub fn close(&mut self, ctx: &mut UiContext<'_>) {
+        self.list_handle = None;
         let Some(mounted) = self.mounted.take() else {
             return;
         };
@@ -235,6 +250,56 @@ impl ManageAddressesDialog {
                 ctx.window.focus_node(node, false);
             }
             self.body_dirty = false;
+            self.list_dirty = false;
+        } else if self.list_dirty
+            && let Some(mounted) = self.mounted.as_ref()
+        {
+            let (_win_w, win_h) = root_window_size(ctx);
+            let panel_h = (win_h - 210.0).clamp(200.0, 380.0);
+            let list_viewport_h = (panel_h - 110.0).max(ADDRESS_ROW_HEIGHT * 3.0);
+            let busy = snapshot.loading || snapshot.mutating;
+            let synced = if let Some(data) =
+                snapshot.selections.filter(|d| !d.selections.is_empty())
+                && let Some(handle) = self
+                    .list_handle
+                    .as_ref()
+                    .filter(|h| ctx.window.is_alive(h.root()))
+                    .cloned()
+            {
+                let mut model = VirtualListModel::uniform(
+                    data.selections.len(),
+                    px(ADDRESS_ROW_HEIGHT),
+                    px(list_viewport_h),
+                );
+                model.scroll_by(self.list_scroll_y);
+                self.list_scroll_y = model.scroll_y.value();
+                handle.sync_theme(ctx.window, &ctx.theme);
+                let env = DialogRenderEnv {
+                    snapshot,
+                    actions,
+                    dispatcher,
+                    lang,
+                };
+                self.sync_address_rows(ctx, &handle, &model, data, busy, &env);
+                clear_subtree_layout_cache(ctx, mounted.handle.body());
+                true
+            } else {
+                false
+            };
+            if !synced {
+                let body_slot = mounted.handle.body();
+                let env = DialogRenderEnv {
+                    snapshot,
+                    actions,
+                    dispatcher,
+                    lang,
+                };
+                let input_node = self.render_body(ctx, body_slot, restore_focus, &env);
+                if let Some(mounted) = self.mounted.as_mut() {
+                    mounted.input_text_node = input_node;
+                }
+            }
+            self.list_dirty = false;
         }
     }
 
@@ -249,6 +314,7 @@ impl ManageAddressesDialog {
         let actions = env.actions;
         let dispatcher = env.dispatcher;
         let lang = env.lang;
+        self.list_handle = None;
         clear_children_and_layout_cache(ctx, body_slot);
 
         let (_win_w, win_h) = root_window_size(ctx);
@@ -520,111 +586,136 @@ impl ManageAddressesDialog {
                         wake.wake();
                     })))
                 };
+                let on_scroll_to: Option<ScrollCallback> = {
+                    let q = Rc::clone(actions);
+                    let wake = dispatcher.clone();
+                    Some(Rc::new(RefCell::new(move |next_y: f32| {
+                        q.borrow_mut().push(UiAction::SetDialogScrollY(next_y));
+                        wake.wake();
+                    })))
+                };
 
-                let palette = ctx.theme.palette;
-                let delete_label = lang.text("widget.solana_wallet.delete_address");
-                let copy_label = lang.text("window.account.copy_wallet_address");
-
-                VirtualList::new(lang.text("widget.solana_wallet.dialog_title"))
+                let handle = VirtualList::new(lang.text("widget.solana_wallet.dialog_title"))
                     .separators(false)
-                    .mount(ctx, list_panel, &model, on_scroll, |ctx, slot, idx| {
-                        let Some(selection) = data.selections.get(idx) else {
-                            return;
-                        };
-                        let row = ctx.mount_box(
-                            slot,
-                            LayoutStyle::default()
-                                .column()
-                                .width_percent(1.0)
-                                .height(px(ADDRESS_ROW_HEIGHT))
-                                .overflow_hidden(),
-                            ctx.theme.surface_visual(SurfaceRole::FlatRow),
-                        );
-                        let inner = ctx.mount_box(
-                            row,
-                            LayoutStyle::default()
-                                .row()
-                                .flex_grow(1.0)
-                                .width_percent(1.0)
-                                .min_width(px(0.0))
-                                .padding(LogicalEdges::xy(px(8.0), px(0.0)))
-                                .align_center()
-                                .justify_between()
-                                .gap(px(8.0), px(0.0))
-                                .overflow_hidden(),
-                            VisualStyle::default(),
-                        );
-
-                        mount_mono_text(
-                            ctx,
-                            inner,
-                            selection.address.clone(),
-                            MonoTextSpec {
-                                role: TextRole::Code,
-                                weight: 500,
-                                color: palette.text_primary,
-                                align: TextAlign::Start,
-                                grow: true,
-                            },
-                        );
-
-                        let row_actions = ctx.mount_box(
-                            inner,
-                            LayoutStyle::default()
-                                .row()
-                                .flex_shrink(0.0)
-                                .align_center()
-                                .gap(px(4.0), px(0.0)),
-                            VisualStyle::default(),
-                        );
-
-                        let copy_addr = selection.address.clone();
-                        let copy_q = Rc::clone(actions);
-                        let copy_wake = dispatcher.clone();
-                        IconButton::new(
-                            IconName::Copy,
-                            format_smolstr!("{copy_label}: {}", selection.address),
-                        )
-                        .tone(ButtonTone::Ghost)
-                        .size(ControlSize::Xs)
-                        .mount_with(ctx, row_actions, move || {
-                            copy_q
-                                .borrow_mut()
-                                .push(UiAction::CopyAddress(copy_addr.clone()));
-                            copy_wake.wake();
-                        });
-
-                        let del_addr = selection.address.clone();
-                        let del_q = Rc::clone(actions);
-                        let del_wake = dispatcher.clone();
-                        IconButton::new(
-                            IconName::Trash,
-                            format_smolstr!("{delete_label}: {}", selection.address),
-                        )
-                        .tone(ButtonTone::Danger)
-                        .size(ControlSize::Xs)
-                        .disabled(busy)
-                        .mount_with(ctx, row_actions, move || {
-                            del_q
-                                .borrow_mut()
-                                .push(UiAction::DeleteAddress(del_addr.clone()));
-                            del_wake.wake();
-                        });
-
-                        ctx.mount_box(
-                            row,
-                            LayoutStyle::default()
-                                .width_percent(1.0)
-                                .height(px(1.0))
-                                .flex_shrink(0.0),
-                            VisualStyle::default().with_background(palette.divider),
-                        );
-                    });
+                    .mount(ctx, list_panel, on_scroll, on_scroll_to);
+                self.sync_address_rows(ctx, &handle, &model, data, busy, env);
+                self.list_handle = Some(handle);
             }
         }
 
         clear_subtree_layout_cache(ctx, body_slot);
         Some(input_text_node)
+    }
+
+    fn sync_address_rows(
+        &self,
+        ctx: &mut UiContext<'_>,
+        handle: &VirtualListHandle,
+        model: &VirtualListModel,
+        data: &SelectionData,
+        busy: bool,
+        env: &DialogRenderEnv<'_>,
+    ) {
+        let actions = env.actions;
+        let dispatcher = env.dispatcher;
+        let lang = env.lang;
+        let palette = ctx.theme.palette;
+        let delete_label = lang.text("widget.solana_wallet.delete_address");
+        let copy_label = lang.text("window.account.copy_wallet_address");
+
+        handle.sync_rows(ctx, model, |ctx, slot, idx| {
+            let Some(selection) = data.selections.get(idx) else {
+                return;
+            };
+            let row = ctx.mount_box(
+                slot,
+                LayoutStyle::default()
+                    .column()
+                    .width_percent(1.0)
+                    .height(px(ADDRESS_ROW_HEIGHT))
+                    .overflow_hidden(),
+                ctx.theme.surface_visual(SurfaceRole::FlatRow),
+            );
+            let inner = ctx.mount_box(
+                row,
+                LayoutStyle::default()
+                    .row()
+                    .flex_grow(1.0)
+                    .width_percent(1.0)
+                    .min_width(px(0.0))
+                    .padding(LogicalEdges::xy(px(8.0), px(0.0)))
+                    .align_center()
+                    .justify_between()
+                    .gap(px(8.0), px(0.0))
+                    .overflow_hidden(),
+                VisualStyle::default(),
+            );
+
+            mount_mono_text(
+                ctx,
+                inner,
+                selection.address.clone(),
+                MonoTextSpec {
+                    role: TextRole::Code,
+                    weight: 500,
+                    color: palette.text_primary,
+                    align: TextAlign::Start,
+                    grow: true,
+                },
+            );
+
+            let row_actions = ctx.mount_box(
+                inner,
+                LayoutStyle::default()
+                    .row()
+                    .flex_shrink(0.0)
+                    .align_center()
+                    .gap(px(4.0), px(0.0)),
+                VisualStyle::default(),
+            );
+
+            let copy_addr = selection.address.clone();
+            let copy_q = Rc::clone(actions);
+            let copy_wake = dispatcher.clone();
+            IconButton::new(
+                IconName::Copy,
+                format_smolstr!("{copy_label}: {}", selection.address),
+            )
+            .tone(ButtonTone::Ghost)
+            .size(ControlSize::Xs)
+            .mount_with(ctx, row_actions, move || {
+                copy_q
+                    .borrow_mut()
+                    .push(UiAction::CopyAddress(copy_addr.clone()));
+                copy_wake.wake();
+            });
+
+            let del_addr = selection.address.clone();
+            let del_q = Rc::clone(actions);
+            let del_wake = dispatcher.clone();
+            IconButton::new(
+                IconName::Trash,
+                format_smolstr!("{delete_label}: {}", selection.address),
+            )
+            .tone(ButtonTone::Danger)
+            .size(ControlSize::Xs)
+            .disabled(busy)
+            .mount_with(ctx, row_actions, move || {
+                del_q
+                    .borrow_mut()
+                    .push(UiAction::DeleteAddress(del_addr.clone()));
+                del_wake.wake();
+            });
+
+            ctx.mount_box(
+                row,
+                LayoutStyle::default()
+                    .width_percent(1.0)
+                    .height(px(1.0))
+                    .flex_shrink(0.0),
+                VisualStyle::default().with_background(palette.divider),
+            );
+        });
     }
 }
 

@@ -326,9 +326,10 @@ fn text_input_ime_undo_and_scroll_area_interaction() {
             LayoutStyle::default().size(px(240.0), px(80.0)),
             VisualStyle::default(),
         );
-        let (_, viewport) = ScrollArea::new()
+        let viewport = ScrollArea::new()
             .axes(ScrollAxes::Vertical)
-            .mount(&mut ctx, scroll_host);
+            .mount(&mut ctx, scroll_host)
+            .viewport();
         for _ in 0..10 {
             ctx.mount_box(
                 viewport,
@@ -481,9 +482,10 @@ fn select_in_place_exit_no_scale_and_125dpi_wgpu_snapshots() {
                 .height(px(150.0)),
             VisualStyle::default(),
         );
-        let (_, scroll_vp) = ScrollArea::new()
+        let scroll_vp = ScrollArea::new()
             .axes(ScrollAxes::Vertical)
-            .mount(&mut ctx, scroll_host);
+            .mount(&mut ctx, scroll_host)
+            .viewport();
         let scroll_inner = ctx.mount_box(
             scroll_vp,
             LayoutStyle::default()

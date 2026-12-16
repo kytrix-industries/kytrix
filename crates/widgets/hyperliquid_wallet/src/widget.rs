@@ -9,7 +9,7 @@ use ui::{
     controls::{
         button::{Button, ButtonTone, IconButton},
         feedback::{AlertBanner, AlertTone, Badge, BadgeTone},
-        virtual_list::{ScrollCallback, VirtualList, VirtualListModel},
+        virtual_list::{ScrollCallback, VirtualList, VirtualListHandle, VirtualListModel},
     },
     interaction::{EventPhase, Propagation, RoutedEvent},
     kit::{
@@ -29,7 +29,9 @@ use widget::prelude::*;
 
 use crate::{
     config::{HyperliquidWalletConfig, sanitize_addresses, validate_add_address},
-    detail::{DetailActionQueue, DetailRenderState, DetailUiAction, render_detail_page},
+    detail::{
+        DetailActionQueue, DetailRenderState, DetailUiAction, DetailUiCache, render_detail_page,
+    },
     dialog::{
         DialogAction, DialogActionQueue, ManageWalletsDialog, clear_children_and_cache,
         clear_layout_cache_recursive,
@@ -52,6 +54,7 @@ enum OverviewUiAction {
     RetryWallet(EvmAddress),
     DeleteWallet(EvmAddress),
     ScrollOverview(f32),
+    SetOverviewScrollY(f32),
     TimelineHover {
         address: EvmAddress,
         world_pos: LogicalPoint,
@@ -95,7 +98,9 @@ pub struct HyperliquidWalletWidget {
     details: AHashMap<(EvmAddress, DetailTab), DetailSlotState>,
     page: WalletPage,
     overview_scroll_y: f32,
+    overview_list_handle: Option<VirtualListHandle>,
     detail_scroll_y: f32,
+    detail_cache: Option<DetailUiCache>,
     catalog: Option<Arc<dyn CatalogReader>>,
     wallet_source: Option<Arc<dyn HyperliquidWalletSource>>,
     service: Option<HyperliquidWalletService>,
@@ -283,7 +288,6 @@ impl HyperliquidWalletWidget {
             self.mount_toolbar(ctx);
         }
         self.clear_active_hover_card(&mut ctx.ui);
-        clear_children_and_cache(&mut ctx.ui, self.body_slot);
         self.timeline_slots.clear();
 
         let body_geom = ctx.ui.window.node_geometry(self.body_slot);
@@ -296,19 +300,13 @@ impl HyperliquidWalletWidget {
             .filter(|h| *h > 40.0)
             .unwrap_or_else(|| (ctx.ui.window.viewport().height.value() - 40.0).max(240.0));
 
-        let root = ctx.ui.mount_box(
-            self.body_slot,
-            LayoutStyle::default()
-                .column()
-                .fill()
-                .min_size(px(0.0), px(0.0))
-                .overflow_hidden(),
-            VisualStyle::default(),
-        );
-
         match self.page {
-            WalletPage::Overview => self.render_overview(ctx, root, body_w, body_h),
+            WalletPage::Overview => {
+                self.detail_cache = None;
+                self.render_overview(ctx, body_w, body_h);
+            }
             WalletPage::Detail { address, tab } => {
+                self.overview_list_handle = None;
                 let detail_state = self.details.get(&(address, tab));
                 let mut render_state = DetailRenderState {
                     address,
@@ -320,11 +318,12 @@ impl HyperliquidWalletWidget {
                     body_width: body_w,
                     body_height: body_h,
                     time_zone: self.last_time_zone,
+                    cache: &mut self.detail_cache,
                     lang: &ctx.host.language,
                     actions: &self.detail_actions,
                     dispatcher: &ctx.host.dispatcher,
                 };
-                render_detail_page(&mut ctx.ui, root, &mut render_state);
+                render_detail_page(&mut ctx.ui, self.body_slot, &mut render_state);
             }
         }
 
@@ -335,14 +334,19 @@ impl HyperliquidWalletWidget {
         self.ui_dirty = false;
     }
 
-    fn render_overview(
-        &mut self,
-        ctx: &mut WidgetContext<'_>,
-        parent: NodeId,
-        body_w: f32,
-        body_h: f32,
-    ) {
+    fn render_overview(&mut self, ctx: &mut WidgetContext<'_>, body_w: f32, body_h: f32) {
         if self.addresses.is_empty() {
+            self.overview_list_handle = None;
+            clear_children_and_cache(&mut ctx.ui, self.body_slot);
+            let parent = ctx.ui.mount_box(
+                self.body_slot,
+                LayoutStyle::default()
+                    .column()
+                    .fill()
+                    .min_size(px(0.0), px(0.0))
+                    .overflow_hidden(),
+                VisualStyle::default(),
+            );
             let empty_wrap = ctx.ui.mount_box(
                 parent,
                 LayoutStyle::default()
@@ -380,17 +384,6 @@ impl HyperliquidWalletWidget {
         model.scroll_by(self.overview_scroll_y);
         self.overview_scroll_y = model.scroll_y.value();
 
-        let scroll_cb: Option<ScrollCallback> = {
-            let actions = Rc::clone(&self.overview_actions);
-            let wake = ctx.host.dispatcher.clone();
-            Some(Rc::new(RefCell::new(move |delta_y: f32| {
-                actions
-                    .borrow_mut()
-                    .push(OverviewUiAction::ScrollOverview(delta_y));
-                wake.wake();
-            })))
-        };
-
         let addresses = self.addresses.clone();
         let hovered = self.hovered_timeline;
         let time_zone = self.last_time_zone;
@@ -400,38 +393,84 @@ impl HyperliquidWalletWidget {
         let overviews = &self.overviews;
         let mut mounted_slots: AHashMap<EvmAddress, MountedTimelineSlot> =
             AHashMap::with_capacity(addresses.len());
+        let mut active_hover_card = None;
 
-        VirtualList::new(lang.text("widget.hyperliquid_wallet.scroll_rows"))
-            .separators(true)
-            .mount(&mut ctx.ui, parent, &model, scroll_cb, |ui, slot, idx| {
-                let Some(&address) = addresses.get(idx) else {
-                    return;
-                };
-                let row_state = overviews.get(&address);
-                let pointer_local = hovered
-                    .filter(|(addr, _)| *addr == address)
-                    .map(|(_, local)| local);
-                if let Some(tl_slot) = mount_overview_card(
-                    ui,
-                    OverviewCardParams {
-                        parent: slot,
-                        address,
-                        row_state,
-                        card_width: body_w,
-                        pointer_local,
-                        time_zone,
-                        lang,
-                        actions,
-                        dispatcher,
-                    },
-                ) {
-                    if tl_slot.hover_card.is_some() {
-                        self.active_hover_card = tl_slot.hover_card;
-                    }
-                    mounted_slots.insert(address, tl_slot);
+        let handle = if let Some(existing) = self
+            .overview_list_handle
+            .as_ref()
+            .filter(|h| ctx.ui.window.is_alive(h.root()))
+            .cloned()
+        {
+            existing.sync_theme(ctx.ui.window, &ctx.ui.theme);
+            existing
+        } else {
+            clear_children_and_cache(&mut ctx.ui, self.body_slot);
+            let parent = ctx.ui.mount_box(
+                self.body_slot,
+                LayoutStyle::default()
+                    .column()
+                    .fill()
+                    .min_size(px(0.0), px(0.0))
+                    .overflow_hidden(),
+                VisualStyle::default(),
+            );
+            let scroll_cb: Option<ScrollCallback> = {
+                let actions = Rc::clone(&self.overview_actions);
+                let wake = ctx.host.dispatcher.clone();
+                Some(Rc::new(RefCell::new(move |delta_y: f32| {
+                    actions
+                        .borrow_mut()
+                        .push(OverviewUiAction::ScrollOverview(delta_y));
+                    wake.wake();
+                })))
+            };
+            let scroll_to_cb: Option<ScrollCallback> = {
+                let actions = Rc::clone(&self.overview_actions);
+                let wake = ctx.host.dispatcher.clone();
+                Some(Rc::new(RefCell::new(move |next_y: f32| {
+                    actions
+                        .borrow_mut()
+                        .push(OverviewUiAction::SetOverviewScrollY(next_y));
+                    wake.wake();
+                })))
+            };
+            let mounted = VirtualList::new(lang.text("widget.hyperliquid_wallet.scroll_rows"))
+                .separators(true)
+                .mount(&mut ctx.ui, parent, scroll_cb, scroll_to_cb);
+            self.overview_list_handle = Some(mounted.clone());
+            mounted
+        };
+
+        handle.sync_rows(&mut ctx.ui, &model, |ui, slot, idx| {
+            let Some(&address) = addresses.get(idx) else {
+                return;
+            };
+            let row_state = overviews.get(&address);
+            let pointer_local = hovered
+                .filter(|(addr, _)| *addr == address)
+                .map(|(_, local)| local);
+            if let Some(tl_slot) = mount_overview_card(
+                ui,
+                OverviewCardParams {
+                    parent: slot,
+                    address,
+                    row_state,
+                    card_width: body_w,
+                    pointer_local,
+                    time_zone,
+                    lang,
+                    actions,
+                    dispatcher,
+                },
+            ) {
+                if tl_slot.hover_card.is_some() {
+                    active_hover_card = tl_slot.hover_card;
                 }
-            });
+                mounted_slots.insert(address, tl_slot);
+            }
+        });
 
+        self.active_hover_card = active_hover_card;
         self.timeline_slots = mounted_slots;
     }
 
@@ -711,6 +750,16 @@ impl HyperliquidWalletWidget {
                         }
                     }
                 }
+                OverviewUiAction::SetOverviewScrollY(next_y) => {
+                    if next_y.is_finite() {
+                        let next = next_y.max(0.0);
+                        if (next - self.overview_scroll_y).abs() > 0.25 {
+                            self.overview_scroll_y = next;
+                            self.hovered_timeline = None;
+                            self.ui_dirty = true;
+                        }
+                    }
+                }
                 OverviewUiAction::TimelineHover { address, world_pos } => {
                     if let Some(&slot) = self.timeline_slots.get(&address)
                         && let Some(geom) = ctx.ui.window.node_geometry(slot.container)
@@ -772,6 +821,15 @@ impl HyperliquidWalletWidget {
                         }
                     }
                 }
+                DetailUiAction::SetScrollY(next_y) => {
+                    if next_y.is_finite() {
+                        let next = next_y.max(0.0);
+                        if (next - self.detail_scroll_y).abs() > 0.25 {
+                            self.detail_scroll_y = next;
+                            self.ui_dirty = true;
+                        }
+                    }
+                }
             }
         }
     }
@@ -821,6 +879,11 @@ impl HyperliquidWalletWidget {
                 DialogAction::ScrollList(delta_y) => {
                     if let Some(dialog) = self.dialog.as_mut() {
                         dialog.scroll_list(delta_y);
+                    }
+                }
+                DialogAction::SetScrollY(next_y) => {
+                    if let Some(dialog) = self.dialog.as_mut() {
+                        dialog.set_scroll_y(next_y);
                     }
                 }
             }
@@ -905,7 +968,9 @@ impl Widget for HyperliquidWalletWidget {
             details,
             page,
             overview_scroll_y: warm.overview_scroll_y,
+            overview_list_handle: None,
             detail_scroll_y: 0.0,
+            detail_cache: None,
             catalog,
             wallet_source,
             service,
@@ -1015,6 +1080,10 @@ impl Widget for HyperliquidWalletWidget {
 
     fn on_theme_or_locale(&mut self, ctx: &mut WidgetContext<'_>) {
         self.last_time_zone = ctx.host.current_time_zone(ctx.reactive);
+        self.detail_cache = None;
+        if let Some(handle) = &self.overview_list_handle {
+            handle.sync_theme(ctx.ui.window, &ctx.ui.theme);
+        }
         self.toolbar_dirty = true;
         self.ui_dirty = true;
         ctx.surface
@@ -1076,6 +1145,8 @@ impl Widget for HyperliquidWalletWidget {
         }
         self.clear_active_hover_card(&mut ctx.ui);
         self.timeline_slots.clear();
+        self.overview_list_handle = None;
+        self.detail_cache = None;
         clear_children_and_cache(&mut ctx.ui, self.header_slot);
         clear_children_and_cache(&mut ctx.ui, self.body_slot);
     }

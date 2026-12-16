@@ -7,6 +7,7 @@ pub mod menu;
 pub mod navigation;
 pub mod overlay;
 pub mod pane;
+pub mod scrollbar;
 pub mod select;
 pub mod tabs;
 pub mod toggle;

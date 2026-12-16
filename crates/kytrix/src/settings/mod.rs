@@ -1457,7 +1457,7 @@ impl SettingsModal {
             });
         focus.register(FocusedField::Search, search_input_node);
 
-        let (_, nav_scroll) = ScrollArea::new()
+        let nav_scroll = ScrollArea::new()
             .layout(
                 LayoutStyle::default()
                     .column()
@@ -1465,7 +1465,8 @@ impl SettingsModal {
                     .flex_grow(1.0)
                     .min_size(px(0.0), px(0.0)),
             )
-            .mount(ui, sidebar);
+            .mount(ui, sidebar)
+            .viewport();
 
         let nav_inner = ui.mount_box(
             nav_scroll,
@@ -1772,7 +1773,7 @@ impl SettingsModal {
 
         Separator::horizontal().mount(ui, pane);
 
-        let (_, body_scroll) = ScrollArea::new()
+        let body_scroll = ScrollArea::new()
             .layout(
                 LayoutStyle::default()
                     .column()
@@ -1780,7 +1781,8 @@ impl SettingsModal {
                     .flex_grow(1.0)
                     .min_size(px(0.0), px(0.0)),
             )
-            .mount(ui, pane);
+            .mount(ui, pane)
+            .viewport();
 
         let body_inner = ui.mount_box(
             body_scroll,

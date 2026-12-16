@@ -829,6 +829,51 @@ fn live_transfers_cap_50_wheel_scroll_pixels_and_explorer_copy_actions() {
     harness.pump_until(Duration::from_secs(5), |h| {
         h.visible_texts().iter().any(|t| t.contains("99.5 JUP"))
     });
+    assert_eq!(
+        find_node_by_a11y(
+            harness.window(),
+            accesskit::Role::List,
+            "Scroll wallet transfers",
+        )
+        .expect("persistent list node")
+        .id,
+        list_node.id
+    );
+
+    let mut thumb_rect = None;
+    let mut hit_rect = None;
+    for c in harness.window().children(list_node.id) {
+        let m = harness.window().node_motion(c);
+        if let Some(r) = m.rect_override()
+            && r[2] > 0.5
+            && r[3] > 0.5
+        {
+            if m.opacity.is_some() {
+                thumb_rect = Some(r);
+            } else {
+                hit_rect = Some(r);
+            }
+        }
+    }
+    let tr = thumb_rect.expect("solana_wallet floating 3px thumb");
+    let hr = hit_rect.expect("solana_wallet hit target");
+    assert!((tr[2] - 3.0).abs() < 0.2, "rest thumb width must be 3px");
+    let dx = hr[0] + hr[2] * 0.5;
+    let dy = hr[1] + hr[3] * 0.5;
+    harness.drag((dx, dy), (dx, dy + 800.0), 6);
+    harness.pump_frames(4, 16.6);
+    assert_not_contains_text(harness.window(), "99.5 JUP");
+    assert_contains_text(harness.window(), "107.25 SOL");
+    assert_eq!(
+        find_node_by_a11y(
+            harness.window(),
+            accesskit::Role::List,
+            "Scroll wallet transfers",
+        )
+        .expect("persistent list node after thumb drag")
+        .id,
+        list_node.id
+    );
     assert!(harness.pump_until_idle(12).idle);
 }
 

@@ -612,8 +612,8 @@ fn perf_gate_suite() {
     invariants.push(Invariant {
         name: "order_book_draw_calls_bounded",
         actual: draw_calls,
-        limit: 32,
-        passed: draw_calls > 0 && draw_calls <= 32,
+        limit: 35,
+        passed: draw_calls > 0 && draw_calls <= 35,
     });
 
     let mut non_idle = 0u64;

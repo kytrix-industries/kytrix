@@ -703,7 +703,7 @@ fn mount_showroom(window: &mut Window, theme: &Arc<Theme>, _export_mode: bool) -
             )
             .mount(&mut ctx, workspace);
         let (_, _, c2_hdr_r) = PaneHeader::new()
-            .title("Typography, Feedback & 4px Scrollbars")
+            .title("Typography, Feedback & Overlay Scrollbars")
             .icon(IconName::Activity)
             .mount(&mut ctx, col2);
         FeedStatusPill::new(FeedStatus::Connected {
@@ -868,7 +868,7 @@ fn mount_showroom(window: &mut Window, theme: &Arc<Theme>, _export_mode: bool) -
         AlertBanner::new("Validation Failed", AlertTone::Danger).mount(&mut ctx, sec_fb);
 
         let sec_sc = SectionCard::new()
-            .title("4px Overlay Scrollbars (ScrollArea & VirtualList)")
+            .title("Floating Overlay Scrollbars (ScrollArea & VirtualList)")
             .padding(LogicalEdges::all(sp.md))
             .gap(sp.xs)
             .mount(&mut ctx, c2_body);
@@ -888,9 +888,7 @@ fn mount_showroom(window: &mut Window, theme: &Arc<Theme>, _export_mode: bool) -
                 .flex_grow(1.0)
                 .height(px(120.0)),
         );
-        let (_, sa_vp) = ScrollArea::new()
-            .always_visible(true)
-            .mount(&mut ctx, sa_box);
+        let sa_vp = ScrollArea::new().mount(&mut ctx, sa_box).viewport();
         for i in 1..=8 {
             let row = ctx.mount_surface(
                 sa_vp,
@@ -899,7 +897,7 @@ fn mount_showroom(window: &mut Window, theme: &Arc<Theme>, _export_mode: bool) -
                     .row()
                     .width_percent(1.0)
                     .height(ch.compact_row_height)
-                    .padding(LogicalEdges::new(sp.sm, px(0.0), px(12.0), px(0.0)))
+                    .padding(LogicalEdges::xy(sp.sm, px(0.0)))
                     .align_center()
                     .justify_between()
                     .flex_shrink(0.0),
@@ -930,23 +928,22 @@ fn mount_showroom(window: &mut Window, theme: &Arc<Theme>, _export_mode: bool) -
         );
         let mut vl_model = VirtualListModel::uniform(200, ch.compact_row_height, px(120.0));
         vl_model.scroll_by(120.0);
-        VirtualList::new("depth list")
-            .always_show_scrollbar(true)
-            .mount(&mut ctx, vl_box, &vl_model, None, |c, slot, idx| {
-                let is_bid = idx % 2 == 0;
-                DepthRow::new(
-                    format_smolstr!("{:.1}", 94280.0 - idx as f64 * 0.5),
-                    format_smolstr!("{:.2}", 1.2 + (idx % 7) as f64 * 0.4),
-                    format_smolstr!("{:.2}", 10.0 + idx as f64 * 1.1),
-                    ((idx % 9) as f32 + 1.0) / 10.0,
-                    if is_bid {
-                        DepthSide::Bid
-                    } else {
-                        DepthSide::Ask
-                    },
-                )
-                .mount(c, slot);
-            });
+        let vl = VirtualList::new("depth list").mount(&mut ctx, vl_box, None, None);
+        vl.sync_rows(&mut ctx, &vl_model, |c, slot, idx| {
+            let is_bid = idx % 2 == 0;
+            DepthRow::new(
+                format_smolstr!("{:.1}", 94280.0 - idx as f64 * 0.5),
+                format_smolstr!("{:.2}", 1.2 + (idx % 7) as f64 * 0.4),
+                format_smolstr!("{:.2}", 10.0 + idx as f64 * 1.1),
+                ((idx % 9) as f32 + 1.0) / 10.0,
+                if is_bid {
+                    DepthSide::Bid
+                } else {
+                    DepthSide::Ask
+                },
+            )
+            .mount(c, slot);
+        });
 
         let (_, c2_ft_l, c2_ft_r) = PaneFooter::new().mount(&mut ctx, col2);
         ctx.mount_text(

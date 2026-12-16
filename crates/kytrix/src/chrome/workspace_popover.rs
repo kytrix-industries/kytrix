@@ -460,7 +460,7 @@ impl WorkspacePopover {
         }
 
         let list_parent = if let Some(height) = scroll_height {
-            let (_, viewport) = ScrollArea::new()
+            ScrollArea::new()
                 .layout(
                     LayoutStyle::default()
                         .column()
@@ -468,8 +468,8 @@ impl WorkspacePopover {
                         .height(px(height))
                         .flex_shrink(0.0),
                 )
-                .mount(&mut ctx, card);
-            viewport
+                .mount(&mut ctx, card)
+                .viewport()
         } else {
             card
         };

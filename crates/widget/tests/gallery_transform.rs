@@ -457,4 +457,43 @@ fn search_filter_pills_narrow_layout_and_theme_locale_live_switch() {
     h.wheel_px(bx, by, 0.0, 60.0, Modifiers::SHIFT);
     assert!(h.window().scroll_offset(bar).x.value() > 0.0);
     h.pump_until_idle(10);
+
+    h.resize(620.0, 320.0);
+    h.pump_frames(4, 16.6);
+    let body_vp =
+        widget::test_support::find_node_by_a11y(h.window(), accesskit::Role::ScrollView, "")
+            .expect("gallery body scroll viewport");
+    let body_outer = h.window().parent(body_vp.id).expect("scroll area outer");
+    let mut thumb_rect = None;
+    let mut hit_rect = None;
+    for c in h.window().children(body_outer) {
+        let m = h.window().node_motion(c);
+        if let Some(r) = m.rect_override()
+            && r[2] > 0.5
+            && r[3] > 0.5
+        {
+            if m.opacity.is_some() {
+                thumb_rect = Some(r);
+            } else {
+                hit_rect = Some(r);
+            }
+        }
+    }
+    let tr = thumb_rect.expect("gallery floating 3px thumb");
+    let hr = hit_rect.expect("gallery floating hit target");
+    assert!((tr[2] - 3.0).abs() < 0.2, "rest thumb width must be 3px");
+    let drag_x = hr[0] + hr[2] * 0.5;
+    let drag_y = hr[1] + hr[3] * 0.5;
+    h.drag((drag_x, drag_y), (drag_x, drag_y + 80.0), 4);
+    h.pump_frames(3, 16.6);
+    assert!(
+        h.window().scroll_offset(body_vp.id).y.value() > 10.0,
+        "dragging gallery overlay scrollbar thumb must scroll body viewport"
+    );
+    assert_eq!(
+        widget::test_support::find_node_by_a11y(h.window(), accesskit::Role::ScrollView, "")
+            .expect("gallery body scroll viewport")
+            .id,
+        body_vp.id
+    );
 }

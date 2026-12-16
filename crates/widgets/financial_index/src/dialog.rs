@@ -12,7 +12,7 @@ use ui::{
         feedback::{AlertBanner, AlertTone, Badge, BadgeTone, Spinner},
         input::SearchInput,
         overlay::{ModalHandle, ModalPreset, ModalShell},
-        virtual_list::{ScrollCallback, VirtualList, VirtualListModel},
+        virtual_list::{ScrollCallback, VirtualList, VirtualListHandle, VirtualListModel},
     },
     interaction::{EventPhase, Propagation},
     kit::{
@@ -102,9 +102,13 @@ pub struct IndexSelector {
     selection_error: Option<SelectorLimitError>,
     category_scroll_y: f32,
     list_scroll_y: f32,
+    category_list_handle: Option<VirtualListHandle>,
+    index_list_handle: Option<VirtualListHandle>,
     mounted: Option<MountedDialog>,
     shell_dirty: bool,
     body_dirty: bool,
+    category_list_dirty: bool,
+    index_list_dirty: bool,
 }
 
 impl IndexSelector {
@@ -131,9 +135,13 @@ impl IndexSelector {
             selection_error: None,
             category_scroll_y: 0.0,
             list_scroll_y: 0.0,
+            category_list_handle: None,
+            index_list_handle: None,
             mounted: None,
             shell_dirty: true,
             body_dirty: true,
+            category_list_dirty: false,
+            index_list_dirty: false,
         }
     }
 
@@ -244,7 +252,17 @@ impl IndexSelector {
             let next = (self.category_scroll_y + delta_y).max(0.0);
             if (next - self.category_scroll_y).abs() > 0.25 {
                 self.category_scroll_y = next;
-                self.body_dirty = true;
+                self.category_list_dirty = true;
+            }
+        }
+    }
+
+    pub fn set_category_scroll_y(&mut self, next_y: f32) {
+        if next_y.is_finite() {
+            let next = next_y.max(0.0);
+            if (next - self.category_scroll_y).abs() > 0.25 {
+                self.category_scroll_y = next;
+                self.category_list_dirty = true;
             }
         }
     }
@@ -254,7 +272,17 @@ impl IndexSelector {
             let next = (self.list_scroll_y + delta_y).max(0.0);
             if (next - self.list_scroll_y).abs() > 0.25 {
                 self.list_scroll_y = next;
-                self.body_dirty = true;
+                self.index_list_dirty = true;
+            }
+        }
+    }
+
+    pub fn set_list_scroll_y(&mut self, next_y: f32) {
+        if next_y.is_finite() {
+            let next = next_y.max(0.0);
+            if (next - self.list_scroll_y).abs() > 0.25 {
+                self.list_scroll_y = next;
+                self.index_list_dirty = true;
             }
         }
     }
@@ -278,6 +306,8 @@ impl IndexSelector {
     }
 
     pub fn close(&mut self, ctx: &mut UiContext<'_>) {
+        self.category_list_handle = None;
+        self.index_list_handle = None;
         let Some(mounted) = self.mounted.take() else {
             return;
         };
@@ -392,6 +422,88 @@ impl IndexSelector {
                 ctx.window.focus_node(node, false);
             }
             self.body_dirty = false;
+            self.category_list_dirty = false;
+            self.index_list_dirty = false;
+        } else if (self.category_list_dirty || self.index_list_dirty)
+            && let Some(mounted) = self.mounted.as_ref()
+        {
+            let (_win_w, win_h) = root_window_size(ctx);
+            let panel_h = (win_h - 200.0).clamp(180.0, 380.0);
+            let list_viewport_h = (panel_h - 48.0).max(INDEX_ROW_HEIGHT * 3.0);
+            let mut need_full_rebuild = false;
+            if let SelectorManifestState::Ready(catalog) = &self.manifest {
+                let catalog = catalog.clone();
+                let env = SelectorRenderEnv {
+                    actions,
+                    dispatcher,
+                    lang,
+                };
+                if self.category_list_dirty {
+                    if let Some(handle) = self
+                        .category_list_handle
+                        .as_ref()
+                        .filter(|h| ctx.window.is_alive(h.root()))
+                        .cloned()
+                    {
+                        let mut model = VirtualListModel::uniform(
+                            catalog.categories.len(),
+                            px(CATEGORY_ROW_HEIGHT),
+                            px((panel_h - 8.0).max(CATEGORY_ROW_HEIGHT)),
+                        );
+                        model.scroll_by(self.category_scroll_y);
+                        self.category_scroll_y = model.scroll_y.value();
+                        handle.sync_theme(ctx.window, &ctx.theme);
+                        self.sync_category_rows(ctx, &handle, &model, &catalog, &env);
+                    } else {
+                        need_full_rebuild = true;
+                    }
+                }
+                if self.index_list_dirty && !need_full_rebuild {
+                    let visible: Vec<FinancialIndexDescriptor> = catalog.descriptors_for(
+                        self.active_category.as_ref(),
+                        Some(self.filter_query.as_str()),
+                    );
+                    if !visible.is_empty()
+                        && let Some(handle) = self
+                            .index_list_handle
+                            .as_ref()
+                            .filter(|h| ctx.window.is_alive(h.root()))
+                            .cloned()
+                    {
+                        let mut model = VirtualListModel::uniform(
+                            visible.len(),
+                            px(INDEX_ROW_HEIGHT),
+                            px(list_viewport_h.max(INDEX_ROW_HEIGHT)),
+                        );
+                        model.scroll_by(self.list_scroll_y);
+                        self.list_scroll_y = model.scroll_y.value();
+                        handle.sync_theme(ctx.window, &ctx.theme);
+                        self.sync_index_rows(ctx, &handle, &model, &visible, &env);
+                    } else {
+                        need_full_rebuild = true;
+                    }
+                }
+            } else {
+                need_full_rebuild = true;
+            }
+            if need_full_rebuild {
+                let body_slot = mounted.handle.body();
+                let search_node = self.render_body(
+                    ctx,
+                    body_slot,
+                    restore_search_focus,
+                    actions,
+                    dispatcher,
+                    lang,
+                );
+                if let Some(mounted) = self.mounted.as_mut() {
+                    mounted.search_text_node = search_node;
+                }
+            } else {
+                clear_subtree_layout_cache(ctx, mounted.handle.body());
+            }
+            self.category_list_dirty = false;
+            self.index_list_dirty = false;
         }
     }
 
@@ -404,6 +516,8 @@ impl IndexSelector {
         dispatcher: &Dispatcher,
         lang: &LanguageState,
     ) -> Option<NodeId> {
+        self.category_list_handle = None;
+        self.index_list_handle = None;
         clear_children_and_layout_cache(ctx, body_slot);
 
         let (win_w, win_h) = root_window_size(ctx);
@@ -574,96 +688,121 @@ impl IndexSelector {
                 wake.wake();
             })))
         };
+        let on_scroll_to: Option<ScrollCallback> = {
+            let q = Rc::clone(actions);
+            let wake = dispatcher.clone();
+            Some(Rc::new(RefCell::new(move |next_y: f32| {
+                q.borrow_mut()
+                    .push(UiAction::SetSelectorCategoriesScrollY(next_y));
+                wake.wake();
+            })))
+        };
 
+        let handle = VirtualList::new(lang.text("widget.financial_index.choose"))
+            .separators(false)
+            .mount(ctx, left_pane, on_scroll, on_scroll_to);
+        self.sync_category_rows(ctx, &handle, &model, catalog, env);
+        self.category_list_handle = Some(handle);
+    }
+
+    fn sync_category_rows(
+        &self,
+        ctx: &mut UiContext<'_>,
+        handle: &VirtualListHandle,
+        model: &VirtualListModel,
+        catalog: &FinancialIndexCatalog,
+        env: &SelectorRenderEnv<'_>,
+    ) {
+        let actions = env.actions;
+        let dispatcher = env.dispatcher;
+        let lang = env.lang;
         let active_category = self.active_category.clone();
         let selected = &self.selected;
         let palette = ctx.theme.palette;
 
-        VirtualList::new(lang.text("widget.financial_index.choose"))
-            .separators(false)
-            .mount(ctx, left_pane, &model, on_scroll, |ctx, slot, idx| {
-                let Some(category) = catalog.categories.get(idx) else {
-                    return;
-                };
-                let is_active = active_category.as_ref() == Some(&category.code);
-                let label = SmolStr::new(category.name.get(lang.current()));
-                let count_in_cat = catalog.selected_count_in_category(&category.code, selected);
+        handle.sync_rows(ctx, model, |ctx, slot, idx| {
+            let Some(category) = catalog.categories.get(idx) else {
+                return;
+            };
+            let is_active = active_category.as_ref() == Some(&category.code);
+            let label = SmolStr::new(category.name.get(lang.current()));
+            let count_in_cat = catalog.selected_count_in_category(&category.code, selected);
 
-                let visual = if is_active {
-                    VisualStyle::default()
-                        .with_background(palette.accent_soft)
-                        .with_radius(ctx.theme.radius.base)
-                        .with_border(px(1.0), palette.accent_border)
+            let visual = if is_active {
+                VisualStyle::default()
+                    .with_background(palette.accent_soft)
+                    .with_radius(ctx.theme.radius.base)
+                    .with_border(px(1.0), palette.accent_border)
+            } else {
+                ctx.theme.surface_visual(SurfaceRole::FlatRow)
+            };
+
+            let row = ctx.mount_box(
+                slot,
+                LayoutStyle::default()
+                    .row()
+                    .width_percent(1.0)
+                    .height(px(CATEGORY_ROW_HEIGHT))
+                    .padding(LogicalEdges::xy(px(8.0), px(0.0)))
+                    .align_center()
+                    .justify_between()
+                    .gap(px(4.0), px(0.0))
+                    .overflow_hidden(),
+                visual,
+            );
+            ctx.set_a11y(
+                row,
+                accesskit::Role::TreeItem,
+                label.clone(),
+                Some(if is_active {
+                    SmolStr::new_static("selected")
                 } else {
-                    ctx.theme.surface_visual(SurfaceRole::FlatRow)
-                };
+                    SmolStr::new_static("unselected")
+                }),
+            );
+            ctx.set_focusable(row, FocusPolicy::TabStop);
+            ctx.set_cursor(row, Cursor::Pointer);
 
-                let row = ctx.mount_box(
-                    slot,
-                    LayoutStyle::default()
-                        .row()
-                        .width_percent(1.0)
-                        .height(px(CATEGORY_ROW_HEIGHT))
-                        .padding(LogicalEdges::xy(px(8.0), px(0.0)))
-                        .align_center()
-                        .justify_between()
-                        .gap(px(4.0), px(0.0))
-                        .overflow_hidden(),
-                    visual,
-                );
-                ctx.set_a11y(
-                    row,
-                    accesskit::Role::TreeItem,
-                    label.clone(),
-                    Some(if is_active {
-                        SmolStr::new_static("selected")
-                    } else {
-                        SmolStr::new_static("unselected")
-                    }),
-                );
-                ctx.set_focusable(row, FocusPolicy::TabStop);
-                ctx.set_cursor(row, Cursor::Pointer);
-
-                let cat_code = category.code.clone();
-                let q = Rc::clone(actions);
-                let wake = dispatcher.clone();
-                wire_click_handler(ctx, row, false, move || {
-                    q.borrow_mut()
-                        .push(UiAction::SelectCategory(cat_code.clone()));
-                    wake.wake();
-                });
-
-                let mut text_style = ctx.theme.text_style(
-                    TextRole::ControlLabel,
-                    if is_active {
-                        palette.accent
-                    } else {
-                        palette.text_primary
-                    },
-                );
-                text_style.wrap = TextWrap::NoWrap;
-                text_style.overflow = TextOverflow::Ellipsis;
-                text_style.max_lines = Some(1);
-                ctx.mount_text_styled(
-                    row,
-                    label,
-                    text_style,
-                    LayoutStyle::default()
-                        .flex_grow(1.0)
-                        .min_width(px(0.0))
-                        .flex_shrink(1.0),
-                );
-
-                if count_in_cat > 0 {
-                    Badge::new(format_smolstr!("{count_in_cat}"))
-                        .tone(if is_active {
-                            BadgeTone::Accent
-                        } else {
-                            BadgeTone::Neutral
-                        })
-                        .mount(ctx, row);
-                }
+            let cat_code = category.code.clone();
+            let q = Rc::clone(actions);
+            let wake = dispatcher.clone();
+            wire_click_handler(ctx, row, false, move || {
+                q.borrow_mut()
+                    .push(UiAction::SelectCategory(cat_code.clone()));
+                wake.wake();
             });
+
+            let mut text_style = ctx.theme.text_style(
+                TextRole::ControlLabel,
+                if is_active {
+                    palette.accent
+                } else {
+                    palette.text_primary
+                },
+            );
+            text_style.wrap = TextWrap::NoWrap;
+            text_style.overflow = TextOverflow::Ellipsis;
+            text_style.max_lines = Some(1);
+            ctx.mount_text_styled(
+                row,
+                label,
+                text_style,
+                LayoutStyle::default()
+                    .flex_grow(1.0)
+                    .min_width(px(0.0))
+                    .flex_shrink(1.0),
+            );
+
+            if count_in_cat > 0 {
+                Badge::new(format_smolstr!("{count_in_cat}"))
+                    .tone(if is_active {
+                        BadgeTone::Accent
+                    } else {
+                        BadgeTone::Neutral
+                    })
+                    .mount(ctx, row);
+            }
+        });
     }
 
     fn render_right_ready_pane(
@@ -788,7 +927,36 @@ impl IndexSelector {
                 wake.wake();
             })))
         };
+        let on_scroll_to: Option<ScrollCallback> = {
+            let q = Rc::clone(actions);
+            let wake = dispatcher.clone();
+            Some(Rc::new(RefCell::new(move |next_y: f32| {
+                q.borrow_mut()
+                    .push(UiAction::SetSelectorListScrollY(next_y));
+                wake.wake();
+            })))
+        };
 
+        let handle = VirtualList::new(lang.text("widget.financial_index.index"))
+            .separators(false)
+            .mount(ctx, list_panel, on_scroll, on_scroll_to);
+        self.sync_index_rows(ctx, &handle, &model, &visible, env);
+        self.index_list_handle = Some(handle);
+
+        Some(search_text_node)
+    }
+
+    fn sync_index_rows(
+        &self,
+        ctx: &mut UiContext<'_>,
+        handle: &VirtualListHandle,
+        model: &VirtualListModel,
+        visible: &[FinancialIndexDescriptor],
+        env: &SelectorRenderEnv<'_>,
+    ) {
+        let actions = env.actions;
+        let dispatcher = env.dispatcher;
+        let lang = env.lang;
         let at_limit = self.selected.len() >= MAX_SELECTED_INDICES
             || self
                 .limit
@@ -796,137 +964,133 @@ impl IndexSelector {
         let selected = &self.selected;
         let palette = ctx.theme.palette;
 
-        VirtualList::new(lang.text("widget.financial_index.index"))
-            .separators(false)
-            .mount(ctx, list_panel, &model, on_scroll, |ctx, slot, idx| {
-                let Some(descriptor) = visible.get(idx) else {
-                    return;
-                };
-                let topic = &descriptor.index.topic;
-                let is_selected = selected.contains(topic);
-                let display_name = SmolStr::new(descriptor.index.name.get(lang.current()));
-                let code = SmolStr::new(topic.code());
+        handle.sync_rows(ctx, model, |ctx, slot, idx| {
+            let Some(descriptor) = visible.get(idx) else {
+                return;
+            };
+            let topic = &descriptor.index.topic;
+            let is_selected = selected.contains(topic);
+            let display_name = SmolStr::new(descriptor.index.name.get(lang.current()));
+            let code = SmolStr::new(topic.code());
 
-                let row_visual = if is_selected {
-                    VisualStyle::default()
-                        .with_background(palette.accent_soft)
-                        .with_radius(ctx.theme.radius.base)
-                        .with_border(px(1.0), palette.accent_border)
+            let row_visual = if is_selected {
+                VisualStyle::default()
+                    .with_background(palette.accent_soft)
+                    .with_radius(ctx.theme.radius.base)
+                    .with_border(px(1.0), palette.accent_border)
+            } else {
+                ctx.theme.surface_visual(SurfaceRole::FlatRow)
+            };
+
+            let row = ctx.mount_box(
+                slot,
+                LayoutStyle::default()
+                    .row()
+                    .width_percent(1.0)
+                    .height(px(INDEX_ROW_HEIGHT))
+                    .padding(LogicalEdges::xy(px(8.0), px(0.0)))
+                    .align_center()
+                    .justify_between()
+                    .gap(px(8.0), px(0.0))
+                    .overflow_hidden(),
+                row_visual,
+            );
+            ctx.set_a11y(
+                row,
+                accesskit::Role::CheckBox,
+                format_smolstr!("{display_name} ({code})"),
+                Some(if is_selected {
+                    SmolStr::new_static("checked")
                 } else {
-                    ctx.theme.surface_visual(SurfaceRole::FlatRow)
-                };
+                    SmolStr::new_static("unchecked")
+                }),
+            );
+            ctx.set_focusable(row, FocusPolicy::TabStop);
+            ctx.set_cursor(row, Cursor::Pointer);
 
-                let row = ctx.mount_box(
-                    slot,
-                    LayoutStyle::default()
-                        .row()
-                        .width_percent(1.0)
-                        .height(px(INDEX_ROW_HEIGHT))
-                        .padding(LogicalEdges::xy(px(8.0), px(0.0)))
-                        .align_center()
-                        .justify_between()
-                        .gap(px(8.0), px(0.0))
-                        .overflow_hidden(),
-                    row_visual,
-                );
-                ctx.set_a11y(
-                    row,
-                    accesskit::Role::CheckBox,
-                    format_smolstr!("{display_name} ({code})"),
-                    Some(if is_selected {
-                        SmolStr::new_static("checked")
-                    } else {
-                        SmolStr::new_static("unchecked")
-                    }),
-                );
-                ctx.set_focusable(row, FocusPolicy::TabStop);
-                ctx.set_cursor(row, Cursor::Pointer);
-
-                let toggle_topic = topic.clone();
-                let q = Rc::clone(actions);
-                let wake = dispatcher.clone();
-                wire_click_handler(ctx, row, false, move || {
-                    q.borrow_mut()
-                        .push(UiAction::ToggleIndex(toggle_topic.clone()));
-                    wake.wake();
-                });
-
-                let left = ctx.mount_box(
-                    row,
-                    LayoutStyle::default()
-                        .row()
-                        .flex_grow(1.0)
-                        .min_width(px(0.0))
-                        .align_center()
-                        .gap(px(8.0), px(0.0))
-                        .overflow_hidden(),
-                    VisualStyle::default(),
-                );
-
-                let check_box_vis = if is_selected {
-                    VisualStyle::default()
-                        .with_background(palette.accent)
-                        .with_radius(ctx.theme.radius.base)
-                        .with_border(px(1.0), palette.accent_border)
-                } else {
-                    VisualStyle::default()
-                        .with_background(palette.input_well)
-                        .with_radius(ctx.theme.radius.base)
-                        .with_border(px(1.0), palette.border_default)
-                };
-                let check_sz = ctx.theme.control_geom.check_size;
-                let check_box = ctx.mount_box(
-                    left,
-                    LayoutStyle::default()
-                        .row()
-                        .size(check_sz, check_sz)
-                        .align_center()
-                        .justify_center()
-                        .flex_shrink(0.0),
-                    check_box_vis,
-                );
-                if is_selected {
-                    Icon::new(IconName::Check)
-                        .icon_size(IconSize::Xs)
-                        .color(palette.on_accent)
-                        .mount(ctx, check_box);
-                }
-
-                let name_color = if is_selected {
-                    palette.text_primary
-                } else if at_limit {
-                    palette.text_muted
-                } else {
-                    palette.text_primary
-                };
-                let mut name_style = ctx.theme.text_style(TextRole::ControlLabel, name_color);
-                name_style.wrap = TextWrap::NoWrap;
-                name_style.overflow = TextOverflow::Ellipsis;
-                name_style.max_lines = Some(1);
-                ctx.mount_text_styled(
-                    left,
-                    display_name,
-                    name_style,
-                    LayoutStyle::default()
-                        .flex_grow(1.0)
-                        .min_width(px(0.0))
-                        .flex_shrink(1.0),
-                );
-
-                let mut code_style = ctx
-                    .theme
-                    .text_style(TextRole::NumericCompact, palette.text_muted);
-                code_style.font_weight = 500;
-                code_style.wrap = TextWrap::NoWrap;
-                ctx.mount_text_styled(
-                    row,
-                    code,
-                    code_style,
-                    LayoutStyle::default().flex_shrink(0.0),
-                );
+            let toggle_topic = topic.clone();
+            let q = Rc::clone(actions);
+            let wake = dispatcher.clone();
+            wire_click_handler(ctx, row, false, move || {
+                q.borrow_mut()
+                    .push(UiAction::ToggleIndex(toggle_topic.clone()));
+                wake.wake();
             });
 
-        Some(search_text_node)
+            let left = ctx.mount_box(
+                row,
+                LayoutStyle::default()
+                    .row()
+                    .flex_grow(1.0)
+                    .min_width(px(0.0))
+                    .align_center()
+                    .gap(px(8.0), px(0.0))
+                    .overflow_hidden(),
+                VisualStyle::default(),
+            );
+
+            let check_box_vis = if is_selected {
+                VisualStyle::default()
+                    .with_background(palette.accent)
+                    .with_radius(ctx.theme.radius.base)
+                    .with_border(px(1.0), palette.accent_border)
+            } else {
+                VisualStyle::default()
+                    .with_background(palette.input_well)
+                    .with_radius(ctx.theme.radius.base)
+                    .with_border(px(1.0), palette.border_default)
+            };
+            let check_sz = ctx.theme.control_geom.check_size;
+            let check_box = ctx.mount_box(
+                left,
+                LayoutStyle::default()
+                    .row()
+                    .size(check_sz, check_sz)
+                    .align_center()
+                    .justify_center()
+                    .flex_shrink(0.0),
+                check_box_vis,
+            );
+            if is_selected {
+                Icon::new(IconName::Check)
+                    .icon_size(IconSize::Xs)
+                    .color(palette.on_accent)
+                    .mount(ctx, check_box);
+            }
+
+            let name_color = if is_selected {
+                palette.text_primary
+            } else if at_limit {
+                palette.text_muted
+            } else {
+                palette.text_primary
+            };
+            let mut name_style = ctx.theme.text_style(TextRole::ControlLabel, name_color);
+            name_style.wrap = TextWrap::NoWrap;
+            name_style.overflow = TextOverflow::Ellipsis;
+            name_style.max_lines = Some(1);
+            ctx.mount_text_styled(
+                left,
+                display_name,
+                name_style,
+                LayoutStyle::default()
+                    .flex_grow(1.0)
+                    .min_width(px(0.0))
+                    .flex_shrink(1.0),
+            );
+
+            let mut code_style = ctx
+                .theme
+                .text_style(TextRole::NumericCompact, palette.text_muted);
+            code_style.font_weight = 500;
+            code_style.wrap = TextWrap::NoWrap;
+            ctx.mount_text_styled(
+                row,
+                code,
+                code_style,
+                LayoutStyle::default().flex_shrink(0.0),
+            );
+        });
     }
 }
 

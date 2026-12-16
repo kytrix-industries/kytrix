@@ -107,7 +107,7 @@ impl GalleryView {
                 .flex_shrink(0.0),
             VisualStyle::default(),
         );
-        let (_body_outer, body_viewport) = ScrollArea::new()
+        let body_viewport = ScrollArea::new()
             .layout(
                 LayoutStyle::default()
                     .column()
@@ -115,7 +115,8 @@ impl GalleryView {
                     .width_percent(1.0)
                     .min_size(px(0.0), px(0.0)),
             )
-            .mount(ctx, root);
+            .mount(ctx, root)
+            .viewport();
         ctx.set_a11y(
             body_viewport,
             accesskit::Role::ScrollView,

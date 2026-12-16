@@ -300,36 +300,36 @@ fn menu_tabs_select_and_virtual_list_full_coverage() {
 
         let mut vl_empty = VirtualListModel::uniform(0, px(24.0), px(100.0));
         vl_empty.keep_on_newest = true;
-        VirtualList::default().mount(&mut ctx, root, &vl_empty, None, |_, _, _| {});
-        VirtualList::new("empty-named")
+        let vl_e1 = VirtualList::default().mount(&mut ctx, root, None, None);
+        vl_e1.sync_rows(&mut ctx, &vl_empty, |_, _, _| {});
+        let vl_e2 = VirtualList::new("empty-named")
             .empty_title("Nothing here")
-            .mount(&mut ctx, root, &vl_empty, None, |_, _, _| {});
+            .mount(&mut ctx, root, None, None);
+        vl_e2.sync_rows(&mut ctx, &vl_empty, |_, _, _| {});
 
         let mut vl_model = VirtualListModel::uniform(20, px(24.0), px(72.0));
         assert!(!vl_model.scroll_by(f32::NAN));
         assert!(vl_model.scroll_by(40.0));
-        let (vl_r, _, _) = VirtualList::new("rows").separators(true).mount(
+        let vl_rows = VirtualList::new("rows").separators(true).mount(
             &mut ctx,
             root,
-            &vl_model,
             Some(Rc::new(RefCell::new(move |dy| vs.borrow_mut().push(dy)))),
-            |ctx, slot, r| {
-                ctx.mount_text(
-                    slot,
-                    SmolStr::new(format!("r{r}")),
-                    TextRole::Body,
-                    ctx.theme.palette.text_primary,
-                    LayoutStyle::default(),
-                );
-            },
-        );
-        VirtualList::new("no-sep").separators(false).mount(
-            &mut ctx,
-            root,
-            &vl_model,
             None,
-            |_, _, _| {},
         );
+        vl_rows.sync_rows(&mut ctx, &vl_model, |ctx, slot, r| {
+            ctx.mount_text(
+                slot,
+                SmolStr::new(format!("r{r}")),
+                TextRole::Body,
+                ctx.theme.palette.text_primary,
+                LayoutStyle::default(),
+            );
+        });
+        let vl_r = vl_rows.root();
+        let vl_no_sep = VirtualList::new("no-sep")
+            .separators(false)
+            .mount(&mut ctx, root, None, None);
+        vl_no_sep.sync_rows(&mut ctx, &vl_model, |_, _, _| {});
 
         (t_nodes, s_empty_trig, sm_trig, s_trig, s_custom_trig, vl_r)
     };
@@ -892,7 +892,7 @@ fn virtual_list_scroll_target_area_and_horizontal_passthrough() {
         let w = app.window_mut(win).unwrap();
         let mut ctx = UiContext::new(w, Arc::clone(&theme));
         let root = ctx.root();
-        let (_, h_vp) = ScrollArea::new()
+        let h_vp = ScrollArea::new()
             .axes(ScrollAxes::Horizontal)
             .layout(
                 LayoutStyle::default()
@@ -900,7 +900,8 @@ fn virtual_list_scroll_target_area_and_horizontal_passthrough() {
                     .size(px(300.0), px(300.0))
                     .overflow_hidden(),
             )
-            .mount(&mut ctx, root);
+            .mount(&mut ctx, root)
+            .viewport();
         let wide_inner = ctx.mount_box(
             h_vp,
             LayoutStyle::default()
@@ -911,22 +912,23 @@ fn virtual_list_scroll_target_area_and_horizontal_passthrough() {
         );
         let model = VirtualListModel::uniform(2, px(24.0), px(300.0));
         let rec = Rc::clone(&seen_dy);
-        let (vl_root, _, _) = VirtualList::new("short list").mount(
+        let vl_h = VirtualList::new("short list").mount(
             &mut ctx,
             wide_inner,
-            &model,
             Some(Rc::new(RefCell::new(move |dy| rec.borrow_mut().push(dy)))),
-            |ctx, slot, idx| {
-                ctx.mount_box(
-                    slot,
-                    LayoutStyle::default()
-                        .size(px(700.0), px(24.0))
-                        .flex_shrink(0.0),
-                    VisualStyle::default(),
-                );
-                let _ = idx;
-            },
+            None,
         );
+        vl_h.sync_rows(&mut ctx, &model, |ctx, slot, idx| {
+            ctx.mount_box(
+                slot,
+                LayoutStyle::default()
+                    .size(px(700.0), px(24.0))
+                    .flex_shrink(0.0),
+                VisualStyle::default(),
+            );
+            let _ = idx;
+        });
+        let vl_root = vl_h.root();
         (h_vp, vl_root)
     };
     app.step_window(win, 16.0).expect("layout");
@@ -1467,7 +1469,7 @@ fn combobox_query_edge_paths_and_virtual_list_hover_scrollbar() {
         .expect("window");
     let theme = Theme::dark();
 
-    let (mut combo_h, vl_root) = {
+    let (mut combo_h, vl_h) = {
         let w = app.window_mut(win).expect("win");
         let mut ctx = UiContext::new(w, Arc::clone(&theme));
         let root = CanvasRoot::mount(
@@ -1488,46 +1490,39 @@ fn combobox_query_edge_paths_and_virtual_list_hover_scrollbar() {
         .mount(&mut ctx, root);
 
         let vl_model = VirtualListModel::uniform(20, px(24.0), px(72.0));
-        let (vr, _, _) = VirtualList::new("hover-sb").mount(
-            &mut ctx,
-            root,
-            &vl_model,
-            None,
-            |ctx, slot, idx| {
-                ctx.mount_text(
-                    slot,
-                    SmolStr::new(format!("row {idx}")),
-                    TextRole::Body,
-                    ctx.theme.palette.text_primary,
-                    LayoutStyle::default(),
-                );
-            },
-        );
-        (ch, vr)
+        let vh = VirtualList::new("hover-sb").mount(&mut ctx, root, None, None);
+        vh.sync_rows(&mut ctx, &vl_model, |ctx, slot, idx| {
+            ctx.mount_text(
+                slot,
+                SmolStr::new(format!("row {idx}")),
+                TextRole::Body,
+                ctx.theme.palette.text_primary,
+                LayoutStyle::default(),
+            );
+        });
+        (ch, vh)
     };
 
     app.step_window(win, 16.0).expect("layout");
 
-    let vl_thumb = *app.window(win).unwrap().children(vl_root).last().unwrap();
-    let vl_pt = center_of(&app, win, vl_root);
+    let vl_thumb = vl_h.scrollbar().thumb();
+    let vl_rect = app.window(win).unwrap().node_rect(vl_h.root()).unwrap();
+    let edge_pt = LogicalPoint::new(
+        px(vl_rect.origin.x.0 + vl_rect.size.width.0 - 4.0),
+        px(vl_rect.origin.y.0 + vl_rect.size.height.0 * 0.5),
+    );
     app.inject_input(
         win,
         InputKind::PointerMove {
-            position: vl_pt,
+            position: edge_pt,
             modifiers: Modifiers::empty(),
         },
     );
+    app.step_window(win, 150.0).expect("expand settle");
+    assert!(vl_h.scrollbar().is_expanded());
     assert_eq!(
         app.window(win).unwrap().node_motion(vl_thumb).opacity,
-        Some(1.0)
-    );
-    app.inject_input(
-        win,
-        InputKind::PointerDown {
-            position: vl_pt,
-            button: PointerButton::Primary,
-            modifiers: Modifiers::empty(),
-        },
+        Some(0.9)
     );
     app.inject_input(
         win,
@@ -1536,9 +1531,11 @@ fn combobox_query_edge_paths_and_virtual_list_hover_scrollbar() {
             modifiers: Modifiers::empty(),
         },
     );
+    app.step_window(win, 150.0).expect("collapse settle");
+    assert!(!vl_h.scrollbar().is_expanded());
     assert_eq!(
         app.window(win).unwrap().node_motion(vl_thumb).opacity,
-        Some(0.0)
+        Some(0.45)
     );
 
     let st_node = {

@@ -9,7 +9,7 @@ use ui::{
     color::Color,
     controls::{
         button::{Button, ButtonTone, IconButton},
-        virtual_list::{ScrollCallback, VirtualList, VirtualListModel},
+        virtual_list::{ScrollCallback, VirtualList, VirtualListHandle, VirtualListModel},
     },
     event::PointerButton,
     interaction::{EventPhase, Propagation, RoutedEvent},
@@ -51,8 +51,11 @@ pub enum UiAction {
     AddAccount(SmolStr),
     DeleteAccount(SmolStr),
     ScrollFeed(f32),
+    SetScrollY(f32),
     ScrollDialogMonitored(f32),
+    SetDialogMonitoredScrollY(f32),
     ScrollDialogResults(f32),
+    SetDialogResultsScrollY(f32),
     RetryMedia(SmolStr),
     OpenUrl(SmolStr),
     ClickTweetText {
@@ -310,6 +313,7 @@ pub struct FeedRenderState<'a> {
     pub viewport_height: LogicalPx,
     pub time_zone: UtcOffset,
     pub flash_tweet_id: Option<&'a str>,
+    pub list_handle: &'a mut Option<VirtualListHandle>,
     pub actions: &'a UiActionQueue,
     pub dispatcher: &'a Dispatcher,
     pub lang: &'a LanguageState,
@@ -325,10 +329,50 @@ pub fn render_feed(ctx: &mut UiContext<'_>, state: FeedRenderState<'_>) {
         viewport_height,
         time_zone,
         flash_tweet_id,
+        list_handle,
         actions,
         dispatcher,
         lang,
     } = state;
+
+    let mut model = build_feed_virtual_model(feed, viewport_width, viewport_height);
+    if feed.is_empty() {
+        *scroll_y = 0.0;
+    } else {
+        model.scroll_by(*scroll_y);
+        *scroll_y = model.scroll_y.value();
+    }
+
+    let env = TweetRowEnv {
+        feed,
+        media,
+        viewport_width,
+        time_zone,
+        actions,
+        dispatcher,
+        lang,
+    };
+
+    if let Some(handle) = list_handle
+        .as_ref()
+        .filter(|h| ctx.window.is_alive(h.root()))
+    {
+        handle.sync_theme(ctx.window, &ctx.theme);
+        handle.sync_rows(ctx, &model, |ctx, slot, index| {
+            let Some(item) = feed.get(index) else {
+                return;
+            };
+            render_tweet_row(
+                ctx,
+                slot,
+                item,
+                flash_tweet_id == Some(item.tweet_id.as_str()),
+                &env,
+            );
+        });
+        clear_subtree_layout_cache(ctx, body_slot);
+        return;
+    }
 
     clear_children_and_layout_cache(ctx, body_slot);
 
@@ -342,17 +386,7 @@ pub fn render_feed(ctx: &mut UiContext<'_>, state: FeedRenderState<'_>) {
         VisualStyle::default(),
     );
 
-    let mut model = build_feed_virtual_model(feed, viewport_width, viewport_height);
-    if feed.is_empty() {
-        *scroll_y = 0.0;
-    } else {
-        model.scroll_by(*scroll_y);
-        *scroll_y = model.scroll_y.value();
-    }
-
-    let on_scroll: Option<ScrollCallback> = if feed.is_empty() {
-        None
-    } else {
+    let on_scroll: Option<ScrollCallback> = {
         let queue = Rc::clone(actions);
         let wake = dispatcher.clone();
         Some(Rc::new(RefCell::new(move |delta_y: f32| {
@@ -360,32 +394,32 @@ pub fn render_feed(ctx: &mut UiContext<'_>, state: FeedRenderState<'_>) {
             wake.wake();
         })))
     };
-
-    let env = TweetRowEnv {
-        feed,
-        media,
-        viewport_width,
-        time_zone,
-        actions,
-        dispatcher,
-        lang,
+    let on_scroll_to: Option<ScrollCallback> = {
+        let queue = Rc::clone(actions);
+        let wake = dispatcher.clone();
+        Some(Rc::new(RefCell::new(move |next_y: f32| {
+            queue.borrow_mut().push(UiAction::SetScrollY(next_y));
+            wake.wake();
+        })))
     };
 
-    VirtualList::new(lang.text("widget.names.x"))
+    let handle = VirtualList::new(lang.text("widget.names.x"))
         .separators(true)
         .empty_title(lang.text("common.no_data"))
-        .mount(ctx, root, &model, on_scroll, |ctx, slot, index| {
-            let Some(item) = feed.get(index) else {
-                return;
-            };
-            render_tweet_row(
-                ctx,
-                slot,
-                item,
-                flash_tweet_id == Some(item.tweet_id.as_str()),
-                &env,
-            );
-        });
+        .mount(ctx, root, on_scroll, on_scroll_to);
+    handle.sync_rows(ctx, &model, |ctx, slot, index| {
+        let Some(item) = feed.get(index) else {
+            return;
+        };
+        render_tweet_row(
+            ctx,
+            slot,
+            item,
+            flash_tweet_id == Some(item.tweet_id.as_str()),
+            &env,
+        );
+    });
+    *list_handle = Some(handle);
 
     clear_subtree_layout_cache(ctx, body_slot);
 }

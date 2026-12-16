@@ -1,4 +1,8 @@
-use std::{cell::RefCell, rc::Rc, sync::Arc};
+use std::{
+    cell::{Cell, RefCell},
+    rc::Rc,
+    sync::Arc,
+};
 
 use i18n::{Locale, Translate};
 use market_model::{
@@ -17,6 +21,7 @@ use ui::{
         feedback::{Badge, BadgeTone},
         input::{SearchInput, SearchInputHandle},
         overlay::{ModalHandle, ModalPreset, ModalShell},
+        scrollbar::{OverlayScrollbar, OverlayScrollbarHandle},
     },
     event::{KeyCode, PointerButton},
     interaction::{EventPhase, PopupId, Propagation, RoutedEvent},
@@ -54,8 +59,18 @@ enum TradingAction {
     MoveSelection(isize),
     ScrollRows(f32),
     ScrollScopes(f32),
+    SetScopeScrollOffset(usize),
+    SetRowScrollOffset(usize),
     Confirm,
     Cancel,
+}
+
+#[derive(Clone, Default)]
+struct ScopeSyncState {
+    scopes: Vec<ScopeDescriptor>,
+    offset: usize,
+    slot_h: f32,
+    gap_px: f32,
 }
 
 type TradingActionQueue = Rc<RefCell<Vec<TradingAction>>>;
@@ -77,8 +92,16 @@ pub struct TradingSelector {
     dirty: bool,
     mounted_modal: Option<ModalHandle>,
     left_pane: Option<NodeId>,
+    scope_vp: Option<NodeId>,
+    scope_rows_slot: Option<NodeId>,
+    scope_scrollbar: Option<OverlayScrollbarHandle>,
+    scope_sync_state: Rc<RefCell<ScopeSyncState>>,
     search_input: Option<SearchInputHandle>,
     list_host: Option<NodeId>,
+    list_rows_slot: Option<NodeId>,
+    list_scrollbar: Option<OverlayScrollbarHandle>,
+    list_sync_state: Rc<Cell<(usize, usize, f32)>>,
+    last_theme: Option<Theme>,
     last_theme_config: Option<ThemeConfig>,
     last_locale: Option<Locale>,
     last_viewport: LogicalSize,
@@ -119,8 +142,16 @@ impl TradingSelector {
             dirty: true,
             mounted_modal: None,
             left_pane: None,
+            scope_vp: None,
+            scope_rows_slot: None,
+            scope_scrollbar: None,
+            scope_sync_state: Rc::new(RefCell::new(ScopeSyncState::default())),
             search_input: None,
             list_host: None,
+            list_rows_slot: None,
+            list_scrollbar: None,
+            list_sync_state: Rc::new(Cell::new((0, 0, 0.0))),
+            last_theme: None,
             last_theme_config: None,
             last_locale: None,
             last_viewport: LogicalSize::ZERO,
@@ -256,6 +287,39 @@ impl TradingSelector {
         self.mounted_modal.as_ref().map(ModalHandle::id)
     }
 
+    pub fn scroll_offset(&self) -> usize {
+        self.scroll_offset
+    }
+
+    pub fn scope_scroll_offset(&self) -> usize {
+        self.scope_scroll_offset
+    }
+
+    pub fn scope_scrollbar(&self) -> Option<&OverlayScrollbarHandle> {
+        self.scope_scrollbar.as_ref()
+    }
+
+    pub fn list_scrollbar(&self) -> Option<&OverlayScrollbarHandle> {
+        self.list_scrollbar.as_ref()
+    }
+
+    pub fn scope_vp(&self) -> Option<NodeId> {
+        self.scope_vp
+    }
+
+    pub fn list_host(&self) -> Option<NodeId> {
+        self.list_host
+    }
+
+    pub fn sync_theme(&self, window: &mut Window, theme: &Theme) {
+        if let Some(sb) = &self.scope_scrollbar {
+            sb.sync_theme(window, theme);
+        }
+        if let Some(sb) = &self.list_scrollbar {
+            sb.sync_theme(window, theme);
+        }
+    }
+
     pub fn update_catalog(&mut self, catalog: Arc<CatalogSnapshot>) {
         if self.catalog.generation() == catalog.generation() {
             return;
@@ -301,11 +365,11 @@ impl TradingSelector {
                 true
             }
             KeyCode::PageDown => {
-                self.move_selection(VISIBLE_ROWS as isize);
+                self.move_selection(self.effective_row_cap() as isize);
                 true
             }
             KeyCode::PageUp => {
-                self.move_selection(-(VISIBLE_ROWS as isize));
+                self.move_selection(-(self.effective_row_cap() as isize));
                 true
             }
             KeyCode::Enter => {
@@ -354,7 +418,8 @@ impl TradingSelector {
                 }
                 TradingAction::ScrollRows(delta_y) => {
                     let steps = (delta_y.abs() / ROW_HEIGHT).round().max(1.0) as usize;
-                    let max_offset = self.filtered.len().saturating_sub(VISIBLE_ROWS);
+                    let cap = self.effective_row_cap();
+                    let max_offset = self.filtered.len().saturating_sub(cap);
                     let next = if delta_y > 0.0 {
                         self.scroll_offset.saturating_add(steps).min(max_offset)
                     } else if delta_y < 0.0 {
@@ -368,7 +433,7 @@ impl TradingSelector {
                     }
                 }
                 TradingAction::ScrollScopes(delta_y) => {
-                    let max_offset = self.offered_scopes.len().saturating_sub(1);
+                    let max_offset = self.effective_scope_max_offset();
                     let next = if delta_y > 0.0 {
                         self.scope_scroll_offset.saturating_add(1).min(max_offset)
                     } else if delta_y < 0.0 {
@@ -378,6 +443,23 @@ impl TradingSelector {
                     };
                     if next != self.scope_scroll_offset {
                         self.scope_scroll_offset = next;
+                        self.dirty = true;
+                    }
+                }
+                TradingAction::SetScopeScrollOffset(offset) => {
+                    let max_offset = self.effective_scope_max_offset();
+                    let next = offset.min(max_offset);
+                    if next != self.scope_scroll_offset {
+                        self.scope_scroll_offset = next;
+                        self.dirty = true;
+                    }
+                }
+                TradingAction::SetRowScrollOffset(offset) => {
+                    let cap = self.effective_row_cap();
+                    let max_offset = self.filtered.len().saturating_sub(cap);
+                    let next = offset.min(max_offset);
+                    if next != self.scroll_offset {
+                        self.scroll_offset = next;
                         self.dirty = true;
                     }
                 }
@@ -397,8 +479,14 @@ impl TradingSelector {
             let _ = window.close_overlay_immediately(handle.id());
         }
         self.left_pane = None;
+        self.scope_vp = None;
+        self.scope_rows_slot = None;
+        self.scope_scrollbar = None;
         self.search_input = None;
         self.list_host = None;
+        self.list_rows_slot = None;
+        self.list_scrollbar = None;
+        self.last_theme = None;
     }
 
     pub fn unmount_animated(&mut self, window: &mut Window, _theme: &Theme) {
@@ -406,8 +494,14 @@ impl TradingSelector {
             let _ = handle.dismiss(window);
         }
         self.left_pane = None;
+        self.scope_vp = None;
+        self.scope_rows_slot = None;
+        self.scope_scrollbar = None;
         self.search_input = None;
         self.list_host = None;
+        self.list_rows_slot = None;
+        self.list_scrollbar = None;
+        self.last_theme = None;
     }
 
     pub fn rebuild(&mut self, window: &mut Window, theme: &Arc<Theme>, tr: &Translate) {
@@ -424,7 +518,14 @@ impl TradingSelector {
             .as_ref()
             .is_some_and(|handle| window.is_alive(handle.panel()))
             && self.left_pane.is_some_and(|node| window.is_alive(node))
+            && self.scope_vp.is_some_and(|node| window.is_alive(node))
+            && self
+                .scope_rows_slot
+                .is_some_and(|node| window.is_alive(node))
             && self.list_host.is_some_and(|node| window.is_alive(node))
+            && self
+                .list_rows_slot
+                .is_some_and(|node| window.is_alive(node))
             && self
                 .mounted_modal
                 .as_ref()
@@ -435,24 +536,60 @@ impl TradingSelector {
             && self.last_viewport == viewport;
 
         if can_patch_in_place {
+            if self.last_theme.as_ref() != Some(theme.as_ref()) {
+                self.sync_theme(window, theme);
+                self.last_theme = Some(theme.as_ref().clone());
+            }
             if let Some(search) = &mut self.search_input
                 && search.value(window) != self.query.as_str()
             {
                 search.set_value(window, self.query.as_str(), false);
             }
-            if let Some(left_pane) = self.left_pane {
-                for child in window.children(left_pane) {
-                    window.remove_node(child);
+            if let Some(scope_rows_slot) = self.scope_rows_slot {
+                let slot_h = self
+                    .scope_vp
+                    .map_or(0.0, |vp| window.node_screen_rect(vp).size.height.0);
+                {
+                    let mut st = self.scope_sync_state.borrow_mut();
+                    st.scopes = self.offered_scopes.clone();
+                    st.slot_h = slot_h;
+                    st.gap_px = theme.spacing.xs.0;
                 }
+                let max_scope_off = self.effective_scope_max_offset();
+                self.scope_scroll_offset = self.scope_scroll_offset.min(max_scope_off);
+                self.scope_sync_state.borrow_mut().offset = self.scope_scroll_offset;
+                window.clear_children(scope_rows_slot);
                 let mut ctx = UiContext::new(window, Arc::clone(theme));
-                self.mount_left_pane_contents(&mut ctx, left_pane, tr);
+                self.mount_scope_contents(&mut ctx, scope_rows_slot, tr);
+                if let Some(sb) = &self.scope_scrollbar {
+                    let st = self.scope_sync_state.borrow();
+                    sync_scope_scrollbar(ctx.window, sb, &st);
+                }
             }
-            if let Some(list_host) = self.list_host {
-                for child in window.children(list_host) {
-                    window.remove_node(child);
-                }
+            if let Some(list_rows_slot) = self.list_rows_slot {
+                let slot_h = self
+                    .list_host
+                    .map_or(0.0, |host| window.node_screen_rect(host).size.height.0);
+                self.list_sync_state
+                    .set((self.filtered.len(), self.scroll_offset, slot_h));
+                let cap = self.effective_row_cap();
+                self.scroll_offset = self
+                    .scroll_offset
+                    .min(self.filtered.len().saturating_sub(cap));
+                self.list_sync_state
+                    .set((self.filtered.len(), self.scroll_offset, slot_h));
+                window.clear_children(list_rows_slot);
                 let mut ctx = UiContext::new(window, Arc::clone(theme));
-                self.mount_list_contents(&mut ctx, list_host, tr);
+                self.mount_list_contents(&mut ctx, list_rows_slot, tr);
+                if let Some(sb) = &self.list_scrollbar {
+                    sync_list_scrollbar(
+                        ctx.window,
+                        sb,
+                        self.filtered.len(),
+                        self.scroll_offset,
+                        slot_h,
+                    );
+                }
             }
             if let Some(footer) = self.mounted_modal.as_ref().and_then(ModalHandle::footer) {
                 for child in window.children(footer) {
@@ -571,17 +708,24 @@ impl TradingSelector {
                 Propagation::Continue
             });
 
-        let left_pane = self.mount_left_pane(&mut ctx, body, tr);
+        let (left_pane, scope_vp, scope_rows_slot, scope_scrollbar) =
+            self.mount_left_pane(&mut ctx, body, tr);
         Separator::vertical().mount(&mut ctx, body);
-        let (search_handle, list_host) =
+        let (search_handle, list_host, list_rows_slot, list_scrollbar) =
             self.mount_right_pane(&mut ctx, body, should_focus_search, tr);
         self.mount_footer(&mut ctx, footer, tr);
 
         let search_node = search_handle.text_node();
         self.mounted_modal = Some(modal_handle);
         self.left_pane = Some(left_pane);
+        self.scope_vp = Some(scope_vp);
+        self.scope_rows_slot = Some(scope_rows_slot);
+        self.scope_scrollbar = Some(scope_scrollbar);
         self.search_input = Some(search_handle);
         self.list_host = Some(list_host);
+        self.list_rows_slot = Some(list_rows_slot);
+        self.list_scrollbar = Some(list_scrollbar);
+        self.last_theme = Some(theme.as_ref().clone());
         self.last_theme_config = Some(theme.config);
         self.last_locale = Some(tr.locale());
         self.last_viewport = viewport;
@@ -593,7 +737,12 @@ impl TradingSelector {
         }
     }
 
-    fn mount_left_pane(&self, ctx: &mut UiContext<'_>, parent: NodeId, tr: &Translate) -> NodeId {
+    fn mount_left_pane(
+        &self,
+        ctx: &mut UiContext<'_>,
+        parent: NodeId,
+        tr: &Translate,
+    ) -> (NodeId, NodeId, NodeId, OverlayScrollbarHandle) {
         let palette = ctx.theme.palette;
         let sp = ctx.theme.spacing;
         let left_pane = ctx.mount_box(
@@ -622,13 +771,7 @@ impl TradingSelector {
                 Propagation::Continue
             });
         }
-        self.mount_left_pane_contents(ctx, left_pane, tr);
-        left_pane
-    }
 
-    fn mount_left_pane_contents(&self, ctx: &mut UiContext<'_>, left_pane: NodeId, tr: &Translate) {
-        let palette = ctx.theme.palette;
-        let sp = ctx.theme.spacing;
         ctx.mount_text(
             left_pane,
             tr.text("shell.selector.scopes"),
@@ -639,9 +782,73 @@ impl TradingSelector {
                 .flex_shrink(0.0),
         );
 
+        let scope_vp = ctx.mount_box(
+            left_pane,
+            LayoutStyle::default()
+                .column()
+                .width_percent(1.0)
+                .flex_grow(1.0)
+                .min_size(px(0.0), px(0.0))
+                .relative()
+                .overflow_hidden(),
+            VisualStyle::default(),
+        );
+        let scope_rows_slot = ctx.mount_box(
+            scope_vp,
+            LayoutStyle::default()
+                .column()
+                .width_percent(1.0)
+                .flex_grow(1.0)
+                .min_size(px(0.0), px(0.0))
+                .gap(px(0.0), sp.xs)
+                .overflow_hidden(),
+            VisualStyle::default(),
+        );
+
+        let sb_q = Rc::clone(&self.actions);
+        let scope_scrollbar = OverlayScrollbar::vertical().mount(ctx, scope_vp, move |next_off| {
+            let next_row = (next_off / ROW_HEIGHT).round().max(0.0) as usize;
+            sb_q.borrow_mut()
+                .push(TradingAction::SetScopeScrollOffset(next_row));
+        });
+
+        {
+            let mut st = self.scope_sync_state.borrow_mut();
+            st.scopes = self.offered_scopes.clone();
+            st.offset = self.scope_scroll_offset;
+            st.slot_h = 0.0;
+            st.gap_px = sp.xs.0;
+        }
+        let st_lay = Rc::clone(&self.scope_sync_state);
+        let sb_lay = scope_scrollbar.clone();
+        ctx.window.on_layout_change(scope_vp, move |_geom, win| {
+            let slot_h = win.node_screen_rect(scope_vp).size.height.0;
+            let mut st = st_lay.borrow_mut();
+            st.slot_h = slot_h;
+            sync_scope_scrollbar(win, &sb_lay, &st);
+        });
+
+        self.mount_scope_contents(ctx, scope_rows_slot, tr);
+        {
+            let st = self.scope_sync_state.borrow();
+            sync_scope_scrollbar(ctx.window, &scope_scrollbar, &st);
+        }
+
+        (left_pane, scope_vp, scope_rows_slot, scope_scrollbar)
+    }
+
+    fn mount_scope_contents(
+        &self,
+        ctx: &mut UiContext<'_>,
+        scope_rows_slot: NodeId,
+        tr: &Translate,
+    ) {
+        let palette = ctx.theme.palette;
+        let sp = ctx.theme.spacing;
+
         if self.offered_scopes.is_empty() {
             ctx.mount_text(
-                left_pane,
+                scope_rows_slot,
                 tr.text("shell.selector.unloaded_market"),
                 TextRole::Meta,
                 palette.text_muted,
@@ -655,7 +862,7 @@ impl TradingSelector {
             if last_venue != Some(scope.route.venue) {
                 last_venue = Some(scope.route.venue);
                 ctx.mount_text(
-                    left_pane,
+                    scope_rows_slot,
                     venue_display_name(scope.route.venue, tr),
                     TextRole::ControlLabel,
                     palette.text_secondary,
@@ -676,7 +883,7 @@ impl TradingSelector {
             };
 
             let row = ctx.mount_box(
-                left_pane,
+                scope_rows_slot,
                 LayoutStyle::default()
                     .row()
                     .width_percent(1.0)
@@ -734,7 +941,7 @@ impl TradingSelector {
         parent: NodeId,
         search_focused: bool,
         tr: &Translate,
-    ) -> (SearchInputHandle, NodeId) {
+    ) -> (SearchInputHandle, NodeId, NodeId, OverlayScrollbarHandle) {
         let sp = ctx.theme.spacing;
         let right_pane = ctx.mount_box(
             parent,
@@ -779,7 +986,7 @@ impl TradingSelector {
                 .width_percent(1.0)
                 .flex_grow(1.0)
                 .min_size(px(0.0), px(0.0))
-                .gap(px(0.0), px(1.0))
+                .relative()
                 .overflow_hidden(),
             VisualStyle::default(),
         );
@@ -797,28 +1004,67 @@ impl TradingSelector {
                 Propagation::Continue
             });
         }
-        self.mount_list_contents(ctx, list_host, tr);
-        (search_handle, list_host)
+
+        let list_rows_slot = ctx.mount_box(
+            list_host,
+            LayoutStyle::default()
+                .column()
+                .width_percent(1.0)
+                .flex_grow(1.0)
+                .min_size(px(0.0), px(0.0))
+                .gap(px(0.0), px(1.0))
+                .overflow_hidden(),
+            VisualStyle::default(),
+        );
+
+        let sb_q = Rc::clone(&self.actions);
+        let list_scrollbar = OverlayScrollbar::vertical().mount(ctx, list_host, move |next_off| {
+            let next_row = (next_off / ROW_HEIGHT).round().max(0.0) as usize;
+            sb_q.borrow_mut()
+                .push(TradingAction::SetRowScrollOffset(next_row));
+        });
+
+        self.list_sync_state
+            .set((self.filtered.len(), self.scroll_offset, 0.0));
+        let st_lay = Rc::clone(&self.list_sync_state);
+        let sb_lay = list_scrollbar.clone();
+        ctx.window.on_layout_change(list_host, move |_geom, win| {
+            let slot_h = win.node_screen_rect(list_host).size.height.0;
+            let (len, offset, _) = st_lay.get();
+            st_lay.set((len, offset, slot_h));
+            sync_list_scrollbar(win, &sb_lay, len, offset, slot_h);
+        });
+
+        self.mount_list_contents(ctx, list_rows_slot, tr);
+        sync_list_scrollbar(
+            ctx.window,
+            &list_scrollbar,
+            self.filtered.len(),
+            self.scroll_offset,
+            0.0,
+        );
+        (search_handle, list_host, list_rows_slot, list_scrollbar)
     }
 
-    fn mount_list_contents(&self, ctx: &mut UiContext<'_>, list_host: NodeId, tr: &Translate) {
+    fn mount_list_contents(&self, ctx: &mut UiContext<'_>, list_rows_slot: NodeId, tr: &Translate) {
         if self.offered_scopes.is_empty() {
             EmptyState::new(tr.text("shell.selector.unloaded_market"))
                 .icon(Some(IconName::Info))
-                .mount(ctx, list_host);
+                .mount(ctx, list_rows_slot);
         } else if self.filtered.is_empty() {
             EmptyState::new(tr.text("shell.selector.no_instruments"))
                 .icon(Some(IconName::Search))
-                .mount(ctx, list_host);
+                .mount(ctx, list_rows_slot);
         } else {
+            let cap = self.effective_row_cap();
             let start = self
                 .scroll_offset
                 .min(self.filtered.len().saturating_sub(1));
-            let end = (start + VISIBLE_ROWS).min(self.filtered.len());
+            let end = (start + cap).min(self.filtered.len());
             for (offset, listing) in self.filtered[start..end].iter().enumerate() {
                 let idx = start + offset;
                 let is_selected = self.selected_index == Some(idx);
-                self.mount_listing_row(ctx, list_host, idx, listing, is_selected);
+                self.mount_listing_row(ctx, list_rows_slot, idx, listing, is_selected);
             }
         }
     }
@@ -1096,14 +1342,127 @@ impl TradingSelector {
             self.scroll_offset = 0;
             return;
         };
+        let cap = self.effective_row_cap();
         if idx < self.scroll_offset {
             self.scroll_offset = idx;
-        } else if idx >= self.scroll_offset + VISIBLE_ROWS {
-            self.scroll_offset = idx + 1 - VISIBLE_ROWS;
+        } else if idx >= self.scroll_offset + cap {
+            self.scroll_offset = idx + 1 - cap;
         }
-        let max_offset = self.filtered.len().saturating_sub(VISIBLE_ROWS);
+        let max_offset = self.filtered.len().saturating_sub(cap);
         self.scroll_offset = self.scroll_offset.min(max_offset);
     }
+
+    fn effective_row_cap(&self) -> usize {
+        let slot_h = self.list_sync_state.get().2;
+        if slot_h > 0.5 {
+            ((slot_h / ROW_HEIGHT).floor() as usize).clamp(1, VISIBLE_ROWS)
+        } else {
+            VISIBLE_ROWS
+        }
+    }
+
+    fn effective_scope_max_offset(&self) -> usize {
+        let state = self.scope_sync_state.borrow();
+        if state.slot_h > 0.5 {
+            scope_max_offset_and_cap(&self.offered_scopes, state.slot_h, state.gap_px).0
+        } else {
+            self.offered_scopes.len().saturating_sub(1)
+        }
+    }
+}
+
+fn scope_tail_item_count(scopes: &[ScopeDescriptor], start: usize) -> usize {
+    let mut items = 0usize;
+    let mut last_venue: Option<VenueId> = None;
+    for scope in scopes.iter().skip(start) {
+        if last_venue != Some(scope.route.venue) {
+            last_venue = Some(scope.route.venue);
+            items += 1;
+        }
+        items += 1;
+    }
+    items
+}
+
+fn scope_max_offset_and_cap(
+    scopes: &[ScopeDescriptor],
+    slot_h: f32,
+    gap_px: f32,
+) -> (usize, usize) {
+    let len = scopes.len();
+    if len == 0 || slot_h <= 0.5 {
+        return (0, 0);
+    }
+    let stride = ROW_HEIGHT + gap_px;
+    let item_cap = ((slot_h + gap_px) / stride).floor().max(0.0) as usize;
+    if item_cap == 0 {
+        return (len.saturating_sub(1), 0);
+    }
+    let mut max_offset = len.saturating_sub(1);
+    for start in 0..len {
+        if scope_tail_item_count(scopes, start) <= item_cap {
+            max_offset = start;
+            break;
+        }
+    }
+    let cap = len.saturating_sub(max_offset);
+    (max_offset, cap)
+}
+
+fn sync_scope_scrollbar(
+    window: &mut Window,
+    scrollbar: &OverlayScrollbarHandle,
+    state: &ScopeSyncState,
+) {
+    let len = state.scopes.len();
+    if state.slot_h <= 0.5 || len == 0 {
+        scrollbar.sync(window, 0.0, 0.0, 0.0);
+        return;
+    }
+    let (max_offset, cap) = scope_max_offset_and_cap(&state.scopes, state.slot_h, state.gap_px);
+    let effective_vp_len = if cap > 0 {
+        cap as f32 * ROW_HEIGHT
+    } else {
+        state.slot_h
+    };
+    let clamped_off = state.offset.min(max_offset);
+    scrollbar.sync(
+        window,
+        effective_vp_len,
+        len as f32 * ROW_HEIGHT,
+        clamped_off as f32 * ROW_HEIGHT,
+    );
+}
+
+fn sync_list_scrollbar(
+    window: &mut Window,
+    scrollbar: &OverlayScrollbarHandle,
+    len: usize,
+    offset: usize,
+    slot_h: f32,
+) {
+    if slot_h <= 0.5 || len == 0 {
+        scrollbar.sync(window, 0.0, 0.0, 0.0);
+        return;
+    }
+    let cap = ((slot_h / ROW_HEIGHT).floor() as usize).min(VISIBLE_ROWS);
+    let effective_vp_len = if cap > 0 {
+        cap as f32 * ROW_HEIGHT
+    } else {
+        slot_h
+    };
+    let max_offset = if cap > 0 {
+        len.saturating_sub(cap)
+    } else {
+        len.saturating_sub(1)
+    };
+    let clamped_off = offset.min(max_offset);
+    scrollbar.sync(
+        window,
+        effective_vp_len,
+        len as f32 * ROW_HEIGHT,
+        clamped_off as f32 * ROW_HEIGHT,
+    );
 }
 
 fn compute_offered_scopes(

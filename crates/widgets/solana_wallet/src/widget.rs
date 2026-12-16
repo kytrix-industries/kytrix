@@ -5,7 +5,7 @@ use i18n::Locale;
 use kytrix_model::{KytrixDataSource, MutationOutcome};
 use smol_str::SmolStr;
 use time::UtcOffset;
-use ui::{kit::icon::IconName, tree::NodeId};
+use ui::{controls::virtual_list::VirtualListHandle, kit::icon::IconName, tree::NodeId};
 use widget::prelude::*;
 
 use crate::{
@@ -46,6 +46,7 @@ pub struct SolanaWalletWidget {
     stream_error: Option<SolanaWalletError>,
     selection_error: Option<SolanaWalletError>,
     scroll_y: f32,
+    list_handle: Option<VirtualListHandle>,
     dialog: Option<ManageAddressesDialog>,
     toolbar_dirty: bool,
     body_dirty: bool,
@@ -423,9 +424,23 @@ impl SolanaWalletWidget {
                         }
                     }
                 }
+                UiAction::SetScrollY(next_y) => {
+                    if next_y.is_finite() {
+                        let next = next_y.max(0.0);
+                        if (next - self.scroll_y).abs() > 0.25 {
+                            self.scroll_y = next;
+                            self.body_dirty = true;
+                        }
+                    }
+                }
                 UiAction::ScrollDialogList(delta_y) => {
                     if let Some(dialog) = self.dialog.as_mut() {
                         dialog.scroll_list(delta_y);
+                    }
+                }
+                UiAction::SetDialogScrollY(next_y) => {
+                    if let Some(dialog) = self.dialog.as_mut() {
+                        dialog.set_scroll_y(next_y);
                     }
                 }
                 UiAction::OpenUrl(url) => {
@@ -569,6 +584,7 @@ impl SolanaWalletWidget {
                 time_zone: self.last_time_zone,
                 scroll_y: &mut self.scroll_y,
                 pending_flashes: &self.pending_flashes,
+                list_handle: &mut self.list_handle,
                 actions: &self.actions,
                 dispatcher: &ctx.host.dispatcher,
                 lang: &ctx.host.language,
@@ -667,6 +683,7 @@ impl Widget for SolanaWalletWidget {
             stream_error: None,
             selection_error: None,
             scroll_y: 0.0,
+            list_handle: None,
             dialog: None,
             toolbar_dirty: true,
             body_dirty: true,
@@ -696,6 +713,7 @@ impl Widget for SolanaWalletWidget {
         let current_lang = ctx.host.language.current();
         if current_lang != self.last_language {
             self.last_language = current_lang;
+            self.list_handle = None;
             self.toolbar_dirty = true;
             self.body_dirty = true;
             self.status_dirty = true;
@@ -722,8 +740,15 @@ impl Widget for SolanaWalletWidget {
     }
 
     fn on_theme_or_locale(&mut self, ctx: &mut WidgetContext<'_>) {
-        self.last_language = ctx.host.language.current();
+        let next_lang = ctx.host.language.current();
+        if next_lang != self.last_language {
+            self.list_handle = None;
+        }
+        self.last_language = next_lang;
         self.last_time_zone = ctx.host.current_time_zone(ctx.reactive);
+        if let Some(handle) = &self.list_handle {
+            handle.sync_theme(ctx.ui.window, &ctx.ui.theme);
+        }
         self.toolbar_dirty = true;
         self.body_dirty = true;
         self.status_dirty = true;
@@ -757,6 +782,7 @@ impl Widget for SolanaWalletWidget {
         if let Some(service) = self.service.as_mut() {
             service.shutdown();
         }
+        self.list_handle = None;
         clear_children_and_layout_cache(&mut ctx.ui, self.header_slot);
         clear_children_and_layout_cache(&mut ctx.ui, self.body_slot);
     }

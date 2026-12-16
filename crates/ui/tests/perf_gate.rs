@@ -11,6 +11,8 @@ use ui::{
     app::{App, Window},
     chart::{BarInstance, ChartContent, ChartLayer, PolylineLayer},
     color::Color,
+    controls::{navigation::ScrollArea, scrollbar::OverlayScrollbar},
+    event::{InputKind, Modifiers, PointerButton, ScrollDelta, ScrollPhase},
     finance::{
         data_grid::{DataGrid, DataGridModel, DataGridRowKind, GridColumn},
         numeric::NumericText,
@@ -23,6 +25,7 @@ use ui::{
     resources::{DecodedImage, ResourceManager},
     style::{Clip, LayoutStyle, VisualStyle},
     theme::{TextRole, Theme},
+    tree::ScrollAxes,
 };
 
 struct Invariant {
@@ -508,10 +511,9 @@ fn perf_gate_suite() {
             let root = w.root();
             w.clear_children(root);
             let mut ctx = UiContext::new(w, theme.clone());
-            let grid = DataGrid::new(cols.clone());
-            let (_, range, rows) = grid.mount_virtual_with(
+            let grid = DataGrid::new(cols.clone()).mount(&mut ctx, root);
+            let (range, rows) = grid.sync_rows(
                 &mut ctx,
-                root,
                 &model,
                 |_| DataGridRowKind::Cells,
                 |ctx, cell, r, c, _| {
@@ -668,6 +670,257 @@ fn perf_gate_suite() {
         headless
             .trim_idle_resources(win1080)
             .expect("trim idle resources");
+    }
+
+    {
+        let swin = headless
+            .create_window(
+                "perf-overlay-scrollbar",
+                LogicalSize::new(px(640.0), px(400.0)),
+                ScaleFactor::ONE,
+            )
+            .expect("scrollbar win");
+        let (sa, manual_sb) = {
+            let w = headless.window_mut(swin).expect("w");
+            let mut ctx = UiContext::new(w, Theme::dark());
+            let root = CanvasRoot::mount(
+                &mut ctx,
+                LayoutStyle::default().row().gap(px(16.0), px(0.0)),
+            );
+            let sa = ScrollArea::new()
+                .layout(LayoutStyle::default().size(px(240.0), px(200.0)))
+                .axes(ScrollAxes::Vertical)
+                .mount(&mut ctx, root);
+            ctx.mount_box(
+                sa.viewport(),
+                LayoutStyle::default()
+                    .width_percent(1.0)
+                    .height(px(1200.0))
+                    .flex_shrink(0.0),
+                VisualStyle::default(),
+            );
+            let manual_host = ctx.mount_box(
+                root,
+                LayoutStyle::default()
+                    .size(px(240.0), px(200.0))
+                    .relative()
+                    .overflow_hidden(),
+                VisualStyle::default(),
+            );
+            let manual_sb = OverlayScrollbar::vertical().mount(&mut ctx, manual_host, |_| {});
+            (sa, manual_sb)
+        };
+        let _ = headless.step_window(swin, 16.0).expect("sb init");
+        {
+            let w = headless.window_mut(swin).expect("w");
+            manual_sb.sync(w, 200.0, 1000.0, 0.0);
+        }
+        let _ = headless.step_window(swin, 16.0).expect("manual sb init");
+
+        let host_r = headless
+            .window(swin)
+            .expect("w")
+            .node_screen_rect(sa.outer());
+        let host_right = host_r.origin.x.0 + host_r.size.width.0;
+        let host_y = host_r.origin.y.0;
+
+        let mut noop_non_idle = 0u64;
+        for delta in [0.0f32, 0.02, 0.08] {
+            {
+                let w = headless.window_mut(swin).expect("w");
+                manual_sb.sync(w, 200.0, 1000.0 + delta, 0.0);
+            }
+            let o = headless.step_window(swin, 16.0).expect("noop sync step");
+            if !o.idle {
+                noop_non_idle += 1;
+            }
+        }
+        invariants.push(Invariant {
+            name: "scrollbar_noop_sync_non_idle",
+            actual: noop_non_idle,
+            limit: 0,
+            passed: noop_non_idle == 0,
+        });
+
+        let mut overflow_toggle_layouts = 0u64;
+        for ct in [150.0f32, 1000.0] {
+            {
+                let w = headless.window_mut(swin).expect("w");
+                manual_sb.sync(w, 200.0, ct, 0.0);
+            }
+            let o = headless.step_window(swin, 16.0).expect("overflow toggle");
+            if o.did_layout {
+                overflow_toggle_layouts += 1;
+            }
+        }
+        invariants.push(Invariant {
+            name: "scrollbar_overflow_toggle_layouts",
+            actual: overflow_toggle_layouts,
+            limit: 0,
+            passed: overflow_toggle_layouts == 0,
+        });
+
+        let mut wheel_pulse_layouts = 0u64;
+        headless.inject_input(
+            swin,
+            InputKind::Scroll {
+                position: LogicalPoint::new(px(host_r.origin.x.0 + 40.0), px(host_y + 40.0)),
+                delta: ScrollDelta::Pixels(LogicalPoint::new(px(0.0), px(80.0))),
+                phase: ScrollPhase::Update,
+                modifiers: Modifiers::empty(),
+            },
+        );
+        for dt in [16.0, 500.0, 120.0, 200.0] {
+            let o = headless.step_window(swin, dt).expect("wheel pulse");
+            if o.did_layout {
+                wheel_pulse_layouts += 1;
+            }
+        }
+        invariants.push(Invariant {
+            name: "scrollbar_wheel_pulse_layouts",
+            actual: wheel_pulse_layouts,
+            limit: 0,
+            passed: wheel_pulse_layouts == 0,
+        });
+
+        let rebuilds_before_hover = headless.batch_rebuilds(swin);
+        let mut hover_expand_layouts = 0u64;
+        let mut hover_anim_paint_or_layout = 0u64;
+        headless.inject_input(
+            swin,
+            InputKind::PointerMove {
+                position: LogicalPoint::new(px(host_right - 4.0), px(host_y + 40.0)),
+                modifiers: Modifiers::empty(),
+            },
+        );
+        let hover_motion_us = measure_median_us(3, 25, || {
+            let o = headless.step_window(swin, 1.0).expect("hover expand anim");
+            if o.did_layout {
+                hover_expand_layouts += 1;
+            }
+            if o.did_layout || o.did_paint || !o.motion_only_update {
+                hover_anim_paint_or_layout += 1;
+            }
+            black_box(o.motion_only_update);
+        });
+        for _ in 0..8 {
+            let o = headless.step_window(swin, 20.0).expect("hover settle");
+            if o.did_layout {
+                hover_expand_layouts += 1;
+            }
+        }
+        let hover_expand_rebuilds = headless.batch_rebuilds(swin) - rebuilds_before_hover;
+        invariants.push(Invariant {
+            name: "scrollbar_hover_expand_layouts",
+            actual: hover_expand_layouts,
+            limit: 0,
+            passed: hover_expand_layouts == 0,
+        });
+        invariants.push(Invariant {
+            name: "scrollbar_hover_expand_rebuilds",
+            actual: hover_expand_rebuilds,
+            limit: 0,
+            passed: hover_expand_rebuilds == 0,
+        });
+        invariants.push(Invariant {
+            name: "scrollbar_hover_anim_paint_or_layout",
+            actual: hover_anim_paint_or_layout,
+            limit: 0,
+            passed: hover_anim_paint_or_layout == 0,
+        });
+
+        let sb = sa.vertical_scrollbar().expect("sa vertical sb").clone();
+        let hit_r = headless
+            .window(swin)
+            .expect("w")
+            .node_motion(sb.hit_target())
+            .rect_override()
+            .expect("hit rect");
+        let hx = hit_r[0] + hit_r[2] * 0.5;
+        let hy = hit_r[1] + hit_r[3] * 0.5;
+        let mut drag_layouts = 0u64;
+        headless.inject_input(
+            swin,
+            InputKind::PointerDown {
+                position: LogicalPoint::new(px(hx), px(hy)),
+                button: PointerButton::Primary,
+                modifiers: Modifiers::empty(),
+            },
+        );
+        let o_down = headless.step_window(swin, 16.0).expect("drag down");
+        if o_down.did_layout {
+            drag_layouts += 1;
+        }
+        for dy in [15.0f32, 30.0, 45.0] {
+            headless.inject_input(
+                swin,
+                InputKind::PointerMove {
+                    position: LogicalPoint::new(px(hx), px(hy + dy)),
+                    modifiers: Modifiers::empty(),
+                },
+            );
+            let o_move = headless.step_window(swin, 16.0).expect("drag move");
+            if o_move.did_layout {
+                drag_layouts += 1;
+            }
+        }
+        headless.inject_input(
+            swin,
+            InputKind::PointerUp {
+                position: LogicalPoint::new(px(hx), px(hy + 45.0)),
+                button: PointerButton::Primary,
+                modifiers: Modifiers::empty(),
+            },
+        );
+        let o_up = headless.step_window(swin, 16.0).expect("drag up");
+        if o_up.did_layout {
+            drag_layouts += 1;
+        }
+        invariants.push(Invariant {
+            name: "scrollbar_drag_layouts",
+            actual: drag_layouts,
+            limit: 0,
+            passed: drag_layouts == 0,
+        });
+
+        let sync_noop_us = {
+            let w = headless.window_mut(swin).expect("w");
+            measure_median_batched_us(10, 40, || {
+                for _ in 0..50 {
+                    manual_sb.sync(w, 200.0, 1000.0, 0.0);
+                }
+            }) / 50.0
+        };
+        let mut sb_scroll_seq = 0u64;
+        let sync_scroll_us = {
+            let w = headless.window_mut(swin).expect("w");
+            measure_median_batched_us(10, 40, || {
+                for _ in 0..20 {
+                    sb_scroll_seq += 1;
+                    let off = ((sb_scroll_seq * 13) % 800) as f32;
+                    manual_sb.sync(w, 200.0, 1000.0, off);
+                }
+            }) / 20.0
+        };
+
+        metrics.push(Metric {
+            name: "scrollbar_sync_noop_us",
+            median_us: sync_noop_us,
+            max_us_redline: 2.0,
+        });
+        metrics.push(Metric {
+            name: "scrollbar_sync_scroll_us",
+            median_us: sync_scroll_us,
+            max_us_redline: 10.0,
+        });
+        metrics.push(Metric {
+            name: "scrollbar_hover_motion_frame_us",
+            median_us: hover_motion_us,
+            max_us_redline: 50_000.0,
+        });
+        headless
+            .trim_idle_resources(swin)
+            .expect("trim sb idle resources");
     }
 
     println!(

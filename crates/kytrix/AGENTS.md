@@ -12,6 +12,7 @@
 * **弹窗、设置与选择器规范**：
   * 全部模态窗口（Settings、Trading/Prediction Selectors、Updater、Workspace Recovery）必须使用 `ModalShell`（预设 `Confirm 400px` / `Form 520–640px` / `SplitPicker 760–960px`，`44px` 头部 + `X` + `12px` body 与 header/footer 水平内边距 + 可选 `48px` 页脚）或 `ConfirmDialog`。
   * 全部弹出面板（`venues_popover`, `workspace_popover`, `StatusBar` 弹出层）必须使用 `ui::controls::overlay::Popover`（默认内边距 `sp.sm = 8px`）。
+  * 全部垂直滚动列表、选择器（`TradingSelector`、`PredictionSelector`）、更新说明（`updater/dialog.rs`）、设置页与弹出面板统一使用 `ScrollArea`（`ScrollAreaHandle`）或持久化 `OverlayScrollbar`（`OverlayScrollbarHandle`：`3px` 静止胶囊 / `12px` 边缘悬停区 `140ms EaseOut` 展宽至 `6px` 且两端各延展 `6px` / `10px × exp_len` 命中目标与空白轨道 100% 点击穿透 / 零右侧滚动条预留槽）；禁止调用 `always_visible`、`always_show_scrollbar`、`scrollbar_width` 或对垂直滚动使用裸 `.enable_scroll(..., ScrollAxes::Vertical | Both)`（由 `cargo xtask ui-audit` `upper-raw-vertical-scroll` 强制拦截；单行水平条允许 `ScrollAxes::Horizontal`）。
   * 设置页统一采用 `SectionCard`（默认内边距 `sp.md = 12px`、间距 `sp.sm = 8px`）+ `SettingRow`（右对齐定宽 `Select` `<12`、`Combobox` `>=12`、`RadioGroup` 或 `Switch`）；禁止在 `SettingRow` 中使用 `SegmentedControl`，禁止保留内联展开假下拉（`mount_dropdown_trigger`/`mount_dropdown_list`）或残缺密码框（`mount_secret_field`，统一改用原生遮罩 `SecretInput`）；输入框禁用静态 `.focused(true)` 视觉覆写，点击外部或窗口失焦时应自然失焦。
 * **非阻塞反馈与全局快捷键路由**：
   * 异步保存/网络错误统一路由至顶部正中（`TitleBar` 下方 `top = 48px`、`320px` 宽 `column_reverse()`、`OverlayDirection::FromTop`）的 `ToastHost`（最多 3 条、不抢占焦点）、`AlertBanner` 或 `FormField` 行内错误，禁止阻塞式 `SaveError` 对话框（`mount_save_error_dialog`）。

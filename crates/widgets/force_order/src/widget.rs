@@ -8,7 +8,10 @@ use market_model::{
 };
 use smol_str::{SmolStr, format_smolstr};
 use time::UtcOffset;
-use ui::{kit::icon::IconName, math::LogicalPoint, tree::NodeId};
+use ui::{
+    controls::scrollbar::OverlayScrollbarHandle, kit::icon::IconName, math::LogicalPoint,
+    tree::NodeId,
+};
 use widget::prelude::*;
 
 use crate::{
@@ -210,6 +213,10 @@ impl ForceOrderWidget {
 
     pub fn lane_jump_pill_node(&self, lane: StreamLane) -> NodeId {
         self.view.lane_jump_pill(lane)
+    }
+
+    pub fn lane_scrollbar(&self, lane: StreamLane) -> &OverlayScrollbarHandle {
+        self.view.lane_scrollbar(lane)
     }
 
     pub fn lane_row_node(&self, lane: StreamLane, slot: usize) -> Option<NodeId> {
@@ -1314,6 +1321,38 @@ impl Widget for ForceOrderWidget {
                             body_dirty = true;
                             hover_dirty = true;
                         }
+                    }
+                }
+                ViewAction::SetScroll(lane, next_off) => {
+                    let cap = self.lane_capacity(ctx, lane);
+                    let moved = match lane {
+                        StreamLane::Primary => {
+                            let rows = self
+                                .engine
+                                .rows_for_filter(self.config.display_mode.side_filter());
+                            let prev = self.primary_scroll.offset;
+                            self.primary_scroll.offset = next_off;
+                            self.primary_scroll.clamp_to(rows, cap);
+                            self.primary_scroll.offset != prev
+                        }
+                        StreamLane::SplitShort => {
+                            let rows = self.engine.short_rows();
+                            let prev = self.split_short_scroll.offset;
+                            self.split_short_scroll.offset = next_off;
+                            self.split_short_scroll.clamp_to(rows, cap);
+                            self.split_short_scroll.offset != prev
+                        }
+                        StreamLane::SplitLong => {
+                            let rows = self.engine.long_rows();
+                            let prev = self.split_long_scroll.offset;
+                            self.split_long_scroll.offset = next_off;
+                            self.split_long_scroll.clamp_to(rows, cap);
+                            self.split_long_scroll.offset != prev
+                        }
+                    };
+                    if moved {
+                        body_dirty = true;
+                        hover_dirty = true;
                     }
                 }
                 ViewAction::JumpToLatest(lane) => {

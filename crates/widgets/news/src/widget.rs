@@ -4,7 +4,7 @@ use i18n::Locale;
 use kytrix_model::KytrixDataSource;
 use smol_str::SmolStr;
 use time::UtcOffset;
-use ui::{kit::icon::IconName, tree::NodeId};
+use ui::{controls::virtual_list::VirtualListHandle, kit::icon::IconName, tree::NodeId};
 use widget::prelude::*;
 
 use crate::{
@@ -38,6 +38,7 @@ pub struct NewsWidget {
     subscribed: bool,
     error: Option<NewsError>,
     scroll_y: f32,
+    list_handle: Option<VirtualListHandle>,
     pending_flash_item_id: Option<u64>,
     status_dirty: bool,
     toolbar_dirty: bool,
@@ -245,6 +246,16 @@ impl NewsWidget {
                     self.body_dirty = true;
                 }
             }
+            UiAction::SetScrollY(next_y) => {
+                if !next_y.is_finite() {
+                    return;
+                }
+                let next = next_y.max(0.0);
+                if (next - self.scroll_y).abs() > 0.25 {
+                    self.scroll_y = next;
+                    self.body_dirty = true;
+                }
+            }
             UiAction::OpenLink(url) => {
                 ctx.host.open_url(url.as_str());
             }
@@ -279,6 +290,7 @@ impl NewsWidget {
                 scroll_y: &mut self.scroll_y,
                 fallback_height: self.last_viewport[1],
                 flash_item_id,
+                list_handle: &mut self.list_handle,
                 actions: &self.actions,
                 dispatcher: &ctx.host.dispatcher,
                 lang: &ctx.host.language,
@@ -350,6 +362,7 @@ impl Widget for NewsWidget {
             subscribed: false,
             error: None,
             scroll_y,
+            list_handle: None,
             pending_flash_item_id: None,
             status_dirty: true,
             toolbar_dirty: true,
@@ -380,6 +393,9 @@ impl Widget for NewsWidget {
         let current_lang = ctx.host.language.current();
         let current_tz = ctx.host.current_time_zone(ctx.reactive);
         if current_lang != self.last_language || current_tz != self.last_time_zone {
+            if current_lang != self.last_language {
+                self.list_handle = None;
+            }
             self.last_language = current_lang;
             self.last_time_zone = current_tz;
             self.status_dirty = true;
@@ -415,8 +431,15 @@ impl Widget for NewsWidget {
     }
 
     fn on_theme_or_locale(&mut self, ctx: &mut WidgetContext<'_>) {
-        self.last_language = ctx.host.language.current();
+        let next_lang = ctx.host.language.current();
+        if next_lang != self.last_language {
+            self.list_handle = None;
+        }
+        self.last_language = next_lang;
         self.last_time_zone = ctx.host.current_time_zone(ctx.reactive);
+        if let Some(handle) = &self.list_handle {
+            handle.sync_theme(ctx.ui.window, &ctx.ui.theme);
+        }
         self.status_dirty = true;
         self.toolbar_dirty = true;
         self.body_dirty = true;
@@ -443,6 +466,7 @@ impl Widget for NewsWidget {
         if let Some(service) = self.service.as_mut() {
             service.shutdown();
         }
+        self.list_handle = None;
         clear_children_and_layout_cache(&mut ctx.ui, self.header_slot);
         clear_children_and_layout_cache(&mut ctx.ui, self.body_slot);
     }

@@ -4343,3 +4343,620 @@ fn trading_selector_search_all_fields_five_badges_long_description_and_preload_p
     assert_eq!(labels_after_pick[0], "BRK.B/USD");
     assert_no_native_leaks(&h, None);
 }
+
+#[test]
+fn trading_selector_overlay_scrollbars_drag_and_zero_gutter() {
+    use ui::controls::scrollbar::{
+        EDGE_INSET_PX, THUMB_EXPANDED_THICKNESS_PX, THUMB_REST_THICKNESS_PX,
+    };
+
+    let fixed: Timestamp = "2026-07-15T14:30:00Z".parse().expect("ts");
+    let mut h = TestHarness::build(false, None, fixed);
+
+    let mut scopes = Vec::new();
+    let mut listings = Vec::new();
+    let primary_route = VenueRoute::new(VenueId::Binance, "s00");
+    let small_route = VenueRoute::new(VenueId::Okx, "small");
+
+    for s in 0..20 {
+        let route = if s == 0 {
+            primary_route.clone()
+        } else {
+            VenueRoute::new(VenueId::Binance, format_smolstr!("s{s:02}"))
+        };
+        scopes.push(ScopeDescriptor {
+            route: route.clone(),
+            has_catalog: true,
+            capabilities: spot_caps(),
+        });
+        if s == 0 {
+            for i in 0..30 {
+                let base = format_smolstr!("SYM{i:02}");
+                listings.push(make_listing(
+                    route.clone(),
+                    format_smolstr!("SYM{i:02}USDT").as_str(),
+                    base.as_str(),
+                    InstrumentKind::Spot,
+                ));
+            }
+        } else {
+            listings.push(make_listing(
+                route,
+                format_smolstr!("ALT{s:02}USDT").as_str(),
+                format_smolstr!("ALT{s:02}").as_str(),
+                InstrumentKind::Spot,
+            ));
+        }
+    }
+    scopes.push(ScopeDescriptor {
+        route: small_route.clone(),
+        has_catalog: true,
+        capabilities: spot_caps(),
+    });
+    for i in 0..3 {
+        let base = format_smolstr!("MINI{i}");
+        listings.push(make_listing(
+            small_route.clone(),
+            format_smolstr!("MINI{i}USDT").as_str(),
+            base.as_str(),
+            InstrumentKind::Spot,
+        ));
+    }
+
+    h.market.set_catalog(scopes, listings);
+    h.market
+        .set_venue_state(VenueId::Binance, VenueLoadState::Loaded);
+    h.market
+        .set_venue_state(VenueId::Okx, VenueLoadState::Loaded);
+
+    let _picker = h.shell.open_instrument_picker(
+        InstrumentPickerRequest {
+            pane_id: PaneId::generate(),
+            tab_id: None,
+            capability: InstrumentCapabilitySpec {
+                required_capability: CapabilityId::OrderBook,
+                kind_filter: InstrumentKindFilter::All,
+                venue_only: None,
+            },
+            current: Some(InstrumentSelection::new(ListingKey::new(
+                primary_route.clone(),
+                "SYM00/USDT",
+            ))),
+            purpose: InstrumentPickerPurpose::ReplaceTab,
+        },
+        Box::new(|_| {}),
+    );
+    for _ in 0..6 {
+        h.step_ms(16.0);
+    }
+
+    let (
+        list_host,
+        list_thumb,
+        list_hit,
+        list_host_rect,
+        scope_vp,
+        scope_thumb,
+        scope_hit,
+        scope_vp_rect,
+    ) = {
+        let win = h.headless.window(h.win_id).expect("win");
+        let trading = h
+            .shell
+            .selector_modal()
+            .trading()
+            .expect("trading selector");
+        let list_sb = trading.list_scrollbar().expect("list scrollbar");
+        let scope_sb = trading.scope_scrollbar().expect("scope scrollbar");
+        assert!(
+            list_sb.is_visible(),
+            "list scrollbar must be visible for 30 rows"
+        );
+        assert!(
+            scope_sb.is_visible(),
+            "scope scrollbar must be visible for 21 scopes"
+        );
+
+        let lh = trading.list_host().expect("list host");
+        let lh_rect = win.node_screen_rect(lh);
+        let l_rect = win
+            .node_motion(list_sb.thumb())
+            .rect_override()
+            .expect("list thumb rect_override");
+        assert!(
+            (l_rect[2] - THUMB_REST_THICKNESS_PX).abs() < 0.1,
+            "list rest thumb width must be {THUMB_REST_THICKNESS_PX}, got {}",
+            l_rect[2]
+        );
+        assert!(
+            ((l_rect[0] + l_rect[2]) - (lh_rect.origin.x.0 + lh_rect.size.width.0 - EDGE_INSET_PX))
+                .abs()
+                < 0.5,
+            "list thumb must hug right edge with {EDGE_INSET_PX}px inset"
+        );
+
+        let list_children = win.children(lh);
+        let rows_slot = list_children[0];
+        let rows_rect = win.node_screen_rect(rows_slot);
+        assert!(
+            (rows_rect.origin.x.0 - lh_rect.origin.x.0).abs() < 0.5
+                && (rows_rect.size.width.0 - lh_rect.size.width.0).abs() < 0.5,
+            "list_rows_slot must have zero asymmetric right gutter: rows={rows_rect:?}, host={lh_rect:?}"
+        );
+        let first_row = win.children(rows_slot)[0];
+        let row_rect = win.node_screen_rect(first_row);
+        assert!(
+            (row_rect.origin.x.0 - lh_rect.origin.x.0).abs() < 0.5
+                && (row_rect.size.width.0 - lh_rect.size.width.0).abs() < 0.5,
+            "listing row must fill full host width without scrollbar gutter: row={row_rect:?}, host={lh_rect:?}"
+        );
+
+        let svp = trading.scope_vp().expect("scope vp");
+        let svp_rect = win.node_screen_rect(svp);
+        let s_rect = win
+            .node_motion(scope_sb.thumb())
+            .rect_override()
+            .expect("scope thumb rect_override");
+        assert!(
+            (s_rect[2] - THUMB_REST_THICKNESS_PX).abs() < 0.1,
+            "scope rest thumb width must be {THUMB_REST_THICKNESS_PX}, got {}",
+            s_rect[2]
+        );
+        assert!(
+            ((s_rect[0] + s_rect[2])
+                - (svp_rect.origin.x.0 + svp_rect.size.width.0 - EDGE_INSET_PX))
+                .abs()
+                < 0.5,
+            "scope thumb must hug right edge with {EDGE_INSET_PX}px inset"
+        );
+
+        (
+            lh,
+            list_sb.thumb(),
+            list_sb.hit_target(),
+            lh_rect,
+            svp,
+            scope_sb.thumb(),
+            scope_sb.hit_target(),
+            svp_rect,
+        )
+    };
+    let _ = (list_host, scope_vp);
+
+    let list_hit_center = {
+        let win = h.headless.window(h.win_id).expect("win");
+        let r = win
+            .node_motion(list_hit)
+            .rect_override()
+            .expect("list hit rect");
+        LogicalPoint::new(px(r[0] + r[2] * 0.5), px(r[1] + r[3] * 0.5))
+    };
+    h.move_pointer(list_hit_center);
+    for _ in 0..12 {
+        h.step_ms(16.0);
+    }
+    {
+        let win = h.headless.window(h.win_id).expect("win");
+        let trading = h.shell.selector_modal().trading().expect("trading");
+        let list_sb = trading.list_scrollbar().expect("list sb");
+        assert!(list_sb.is_expanded());
+        let exp_w = win
+            .node_motion(list_thumb)
+            .rect_override()
+            .expect("expanded list thumb")[2];
+        assert!(
+            (exp_w - THUMB_EXPANDED_THICKNESS_PX).abs() < 0.2,
+            "expanded list thumb width must reach {THUMB_EXPANDED_THICKNESS_PX}, got {exp_w}"
+        );
+    }
+
+    h.pointer_down(list_hit_center);
+    h.step_ms(16.0);
+    let list_bottom = LogicalPoint::new(
+        list_hit_center.x,
+        px(list_host_rect.origin.y.0 + list_host_rect.size.height.0),
+    );
+    h.move_pointer(list_bottom);
+    for _ in 0..4 {
+        h.step_ms(16.0);
+    }
+    {
+        let trading = h.shell.selector_modal().trading().expect("trading");
+        let list_sb = trading.list_scrollbar().expect("list sb");
+        assert!(
+            list_sb.is_dragging(),
+            "list scrollbar drag must remain active across rows_slot refreshes"
+        );
+        assert_eq!(
+            trading.scroll_offset(),
+            16,
+            "100% thumb drag must reach last row offset (30 - 14 = 16)"
+        );
+        let texts = h.collect_subtree_texts(list_host);
+        assert!(
+            texts.iter().any(|(_, t)| t == "SYM29/USDT"),
+            "last row SYM29/USDT must be rendered at max scroll offset"
+        );
+    }
+
+    let list_mid = LogicalPoint::new(
+        list_hit_center.x,
+        px(list_hit_center.y.0 + list_host_rect.size.height.0 * 0.35),
+    );
+    h.move_pointer(list_mid);
+    for _ in 0..4 {
+        h.step_ms(16.0);
+    }
+    {
+        let trading = h.shell.selector_modal().trading().expect("trading");
+        assert!(trading.scroll_offset() > 0 && trading.scroll_offset() < 16);
+    }
+    h.pointer_up(list_mid);
+    h.step_ms(16.0);
+    assert!(
+        !h.shell
+            .selector_modal()
+            .trading()
+            .expect("trading")
+            .list_scrollbar()
+            .expect("list sb")
+            .is_dragging()
+    );
+
+    let scope_hit_center = {
+        let win = h.headless.window(h.win_id).expect("win");
+        let r = win
+            .node_motion(scope_hit)
+            .rect_override()
+            .expect("scope hit rect");
+        LogicalPoint::new(px(r[0] + r[2] * 0.5), px(r[1] + r[3] * 0.5))
+    };
+    h.move_pointer(scope_hit_center);
+    h.pointer_down(scope_hit_center);
+    h.step_ms(16.0);
+    let scope_bottom = LogicalPoint::new(
+        scope_hit_center.x,
+        px(scope_vp_rect.origin.y.0 + scope_vp_rect.size.height.0),
+    );
+    h.move_pointer(scope_bottom);
+    for _ in 0..4 {
+        h.step_ms(16.0);
+    }
+    {
+        let trading = h.shell.selector_modal().trading().expect("trading");
+        let scope_sb = trading.scope_scrollbar().expect("scope sb");
+        assert!(scope_sb.is_dragging());
+        assert!(trading.scope_scroll_offset() > 0);
+        let texts = h.collect_subtree_texts(scope_vp);
+        assert!(
+            texts.iter().any(|(_, t)| t == "SMALL"),
+            "last scope SMALL must be reachable at 100% scope scrollbar drag"
+        );
+        let _ = scope_thumb;
+    }
+    h.pointer_up(scope_bottom);
+    h.step_ms(16.0);
+
+    {
+        let trading = h.shell.selector_modal_mut().trading_mut().expect("trading");
+        trading.select_scope(small_route);
+    }
+    for _ in 0..4 {
+        h.step_ms(16.0);
+    }
+    {
+        let win = h.headless.window(h.win_id).expect("win");
+        let trading = h.shell.selector_modal().trading().expect("trading");
+        let list_sb = trading.list_scrollbar().expect("list sb");
+        assert!(
+            !list_sb.is_visible(),
+            "list scrollbar must hide when filtered scope fits"
+        );
+        assert_eq!(
+            win.node_motion(list_sb.thumb()).rect_override(),
+            Some([0.0; 4])
+        );
+    }
+}
+
+#[test]
+fn prediction_selector_overlay_scrollbar_and_symmetric_gutter() {
+    use ui::controls::scrollbar::{EDGE_INSET_PX, THUMB_REST_THICKNESS_PX};
+    use widget::test_support::assertions::dom_nodes;
+
+    let fixed: Timestamp = "2026-07-15T14:30:00Z".parse().expect("ts");
+    let mut h = TestHarness::build(false, None, fixed);
+
+    let route = VenueRoute::new_static(VenueId::Polymarket, POLYMARKET_PREDICT);
+    h.market.set_catalog(
+        vec![ScopeDescriptor {
+            route: route.clone(),
+            has_catalog: true,
+            capabilities: CapabilitySet::EMPTY.with(CapabilityId::PredictionEvents),
+        }],
+        Vec::new(),
+    );
+    h.market
+        .set_venue_state(VenueId::Polymarket, VenueLoadState::Loaded);
+
+    let cat_macro = PredictionCategory {
+        key: SmolStr::new_static("macro"),
+        label: SmolStr::new_static("Macro"),
+    };
+    let events: Vec<PredictionEventCard> = (0..16)
+        .map(|i| PredictionEventCard {
+            event: PredictionEventRef {
+                route: route.clone(),
+                event_id: format_smolstr!("ev-{i}"),
+            },
+            title: format_smolstr!("Prediction Event {i}"),
+            category: cat_macro.clone(),
+            end_time: UnixMillis::new(1_785_500_000_000),
+            volume: None,
+            liquidity: None,
+            options: vec![PredictionOptionSummary {
+                label: SmolStr::new_static("Yes"),
+                probability: Some(parse_decimal("0.55").expect("dec")),
+            }],
+        })
+        .collect();
+
+    h.market.state.write().prediction_pages.insert(
+        VenueId::Polymarket,
+        Ok(PredictionEventsPage {
+            events,
+            categories: vec![cat_macro],
+            next_cursor: None,
+        }),
+    );
+
+    let _picker = h.shell.open_instrument_picker(
+        InstrumentPickerRequest {
+            pane_id: PaneId::generate(),
+            tab_id: None,
+            capability: InstrumentCapabilitySpec {
+                required_capability: CapabilityId::PredictionEvents,
+                kind_filter: InstrumentKindFilter::Kind(InstrumentKind::Outcome),
+                venue_only: None,
+            },
+            current: None,
+            purpose: InstrumentPickerPurpose::ReplaceTab,
+        },
+        Box::new(|_| {}),
+    );
+    h.wait_until(Duration::from_secs(2), |h| {
+        h.shell
+            .selector_modal()
+            .prediction()
+            .is_some_and(|p| p.cards().len() == 16)
+    });
+    for _ in 0..4 {
+        h.step_ms(16.0);
+    }
+
+    let modal_node = h
+        .shell
+        .selector_modal()
+        .prediction()
+        .expect("prediction")
+        .mounted_modal()
+        .expect("prediction modal");
+
+    let (vp_node, hit_node, outer_rect) = {
+        let win = h.headless.window(h.win_id).expect("win");
+        let is_desc = |mut node: NodeId, anc: NodeId| -> bool {
+            loop {
+                if node == anc {
+                    return true;
+                }
+                let Some(p) = win.parent(node) else {
+                    return false;
+                };
+                node = p;
+            }
+        };
+        let sv = dom_nodes(win)
+            .into_iter()
+            .find(|n| is_desc(n.id, modal_node) && n.a11y_role == Some(accesskit::Role::ScrollView))
+            .expect("prediction ScrollView")
+            .id;
+        let outer = win.parent(sv).expect("ScrollArea outer");
+        let outer_children = win.children(outer);
+        assert!(outer_children.len() >= 3);
+        let thumb = outer_children[1];
+        let hit = outer_children[2];
+
+        let outer_r = win.node_screen_rect(outer);
+        let vp_r = win.node_screen_rect(sv);
+        let grid = win.children(sv)[0];
+        let grid_r = win.node_screen_rect(grid);
+
+        let left_pad = grid_r.origin.x.0 - vp_r.origin.x.0;
+        let right_pad =
+            (vp_r.origin.x.0 + vp_r.size.width.0) - (grid_r.origin.x.0 + grid_r.size.width.0);
+        assert!(
+            (left_pad - right_pad).abs() < 0.5 && left_pad.abs() < 0.5,
+            "prediction grid must have symmetric zero horizontal gutter: left={left_pad}, right={right_pad}"
+        );
+
+        let thumb_r = win
+            .node_motion(thumb)
+            .rect_override()
+            .expect("prediction scrollbar thumb rect");
+        assert!(
+            (thumb_r[2] - THUMB_REST_THICKNESS_PX).abs() < 0.1,
+            "prediction rest thumb width must be {THUMB_REST_THICKNESS_PX}, got {}",
+            thumb_r[2]
+        );
+        assert!(
+            ((thumb_r[0] + thumb_r[2])
+                - (outer_r.origin.x.0 + outer_r.size.width.0 - EDGE_INSET_PX))
+                .abs()
+                < 0.5
+        );
+        (sv, hit, outer_r)
+    };
+
+    let hit_center = {
+        let win = h.headless.window(h.win_id).expect("win");
+        let r = win
+            .node_motion(hit_node)
+            .rect_override()
+            .expect("prediction hit rect");
+        LogicalPoint::new(px(r[0] + r[2] * 0.5), px(r[1] + r[3] * 0.5))
+    };
+    h.move_pointer(hit_center);
+    h.pointer_down(hit_center);
+    let drag_end = LogicalPoint::new(
+        hit_center.x,
+        px(outer_rect.origin.y.0 + outer_rect.size.height.0),
+    );
+    h.move_pointer(drag_end);
+    h.pointer_up(drag_end);
+    h.step_ms(16.0);
+    let scroll_y = h
+        .headless
+        .window(h.win_id)
+        .expect("win")
+        .scroll_offset(vp_node)
+        .y
+        .0;
+    assert!(
+        scroll_y > 10.0,
+        "prediction scrollbar thumb drag must scroll viewport, got y={scroll_y}"
+    );
+}
+
+#[test]
+fn updater_dialog_overlay_scrollbar_and_symmetric_gutter() {
+    use ui::controls::scrollbar::{EDGE_INSET_PX, THUMB_REST_THICKNESS_PX};
+    use widget::test_support::assertions::dom_nodes;
+
+    let fixed: Timestamp = "2026-07-15T14:30:00Z".parse().expect("ts");
+    let mut notes_text = String::from("# Release v9.9.9\n\n");
+    for idx in 1..=60 {
+        notes_text.push_str(&format!(
+            "- Release note item #{idx} with detailed changelog text\n"
+        ));
+    }
+    let mut platforms = BTreeMap::new();
+    platforms.insert(
+        SmolStr::new_static(current_platform_key()),
+        ReleasePlatformAsset {
+            url: Url::parse("https://example.com/kytrix-installer.exe").expect("url"),
+            format: ReleaseFormat::Nsis,
+        },
+    );
+    let mut notes = BTreeMap::new();
+    notes.insert(SmolStr::new_static("en"), notes_text.clone());
+    notes.insert(SmolStr::new_static("zh-CN"), notes_text);
+    let manifest = ReleaseManifest {
+        version: Version::new(9, 9, 9),
+        notes,
+        pub_date: None,
+        platforms,
+    };
+
+    let mut h = TestHarness::build(false, Some(manifest), fixed);
+    h.shell.services().updater.check_now();
+    h.wait_until(Duration::from_secs(2), |h| {
+        matches!(
+            h.shell.services().updater.phase(),
+            UpdaterPhase::Available(_)
+        )
+    });
+    h.shell.updater_dialog_mut().open();
+    for _ in 0..14 {
+        h.step_ms(16.0);
+    }
+
+    let modal_node = h
+        .shell
+        .updater_dialog()
+        .mounted_modal()
+        .expect("updater modal");
+
+    let (vp_node, hit_node, outer_rect) = {
+        let win = h.headless.window(h.win_id).expect("win");
+        let is_desc = |mut node: NodeId, anc: NodeId| -> bool {
+            loop {
+                if node == anc {
+                    return true;
+                }
+                let Some(p) = win.parent(node) else {
+                    return false;
+                };
+                node = p;
+            }
+        };
+        let sv = dom_nodes(win)
+            .into_iter()
+            .find(|n| is_desc(n.id, modal_node) && n.a11y_role == Some(accesskit::Role::ScrollView))
+            .expect("updater ScrollView")
+            .id;
+        let outer = win.parent(sv).expect("ScrollArea outer");
+        let outer_children = win.children(outer);
+        assert!(outer_children.len() >= 3);
+        let thumb = outer_children[1];
+        let hit = outer_children[2];
+
+        let outer_r = win.node_screen_rect(outer);
+        let vp_r = win.node_screen_rect(sv);
+        let notes_content = win.children(sv)[0];
+        let notes_r = win.node_screen_rect(notes_content);
+
+        let left_pad = notes_r.origin.x.0 - vp_r.origin.x.0;
+        let right_pad =
+            (vp_r.origin.x.0 + vp_r.size.width.0) - (notes_r.origin.x.0 + notes_r.size.width.0);
+        assert!(
+            (left_pad - right_pad).abs() < 0.5 && left_pad.abs() < 0.5,
+            "updater notes_content must have zero asymmetric right gutter: left={left_pad}, right={right_pad}"
+        );
+
+        let thumb_r = win
+            .node_motion(thumb)
+            .rect_override()
+            .expect("updater scrollbar thumb rect");
+        assert!(
+            (thumb_r[2] - THUMB_REST_THICKNESS_PX).abs() < 0.1,
+            "updater rest thumb width must be {THUMB_REST_THICKNESS_PX}, got {}",
+            thumb_r[2]
+        );
+        assert!(
+            ((thumb_r[0] + thumb_r[2])
+                - (outer_r.origin.x.0 + outer_r.size.width.0 - EDGE_INSET_PX))
+                .abs()
+                < 0.5
+        );
+        (sv, hit, outer_r)
+    };
+
+    let hit_center = {
+        let win = h.headless.window(h.win_id).expect("win");
+        let r = win
+            .node_motion(hit_node)
+            .rect_override()
+            .expect("updater hit rect");
+        LogicalPoint::new(px(r[0] + r[2] * 0.5), px(r[1] + r[3] * 0.5))
+    };
+    h.move_pointer(hit_center);
+    h.pointer_down(hit_center);
+    let drag_end = LogicalPoint::new(
+        hit_center.x,
+        px(outer_rect.origin.y.0 + outer_rect.size.height.0),
+    );
+    h.move_pointer(drag_end);
+    h.pointer_up(drag_end);
+    h.step_ms(16.0);
+    let scroll_y = h
+        .headless
+        .window(h.win_id)
+        .expect("win")
+        .scroll_offset(vp_node)
+        .y
+        .0;
+    assert!(
+        scroll_y > 10.0,
+        "updater scrollbar thumb drag must scroll release notes viewport, got y={scroll_y}"
+    );
+}

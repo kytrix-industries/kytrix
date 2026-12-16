@@ -506,7 +506,7 @@ fn m3_controls_handles_scrollbars_toast_forms_and_pane_chrome() {
         mut btn_h,
         mut icon_btn_h,
         scroll_vp,
-        scroll_outer,
+        sa_h,
         hud_bar,
     ) = {
         let w = app.window_mut(win).unwrap();
@@ -600,10 +600,11 @@ fn m3_controls_handles_scrollbars_toast_forms_and_pane_chrome() {
             .detail("All channels healthy")
             .mount(&mut ctx, card);
 
-        let (outer, vp) = ScrollArea::new()
+        let sa_h = ScrollArea::new()
             .layout(LayoutStyle::default().size(px(300.0), px(80.0)))
             .axes(ScrollAxes::Vertical)
             .mount(&mut ctx, root_col);
+        let vp = sa_h.viewport();
         for i in 0..10 {
             ctx.mount_text(
                 vp,
@@ -619,7 +620,7 @@ fn m3_controls_handles_scrollbars_toast_forms_and_pane_chrome() {
 
         let th = ToastHost::mount(&mut ctx);
         (
-            srch, sec, num, seg, rg, sw, cb, th, banner, field, btn, tb_h, vp, outer, hud,
+            srch, sec, num, seg, rg, sw, cb, th, banner, field, btn, tb_h, vp, sa_h, hud,
         )
     };
     app.step_window(win, 16.0).unwrap();
@@ -635,7 +636,7 @@ fn m3_controls_handles_scrollbars_toast_forms_and_pane_chrome() {
         px(0.0)
     );
 
-    let thumb_node = app.window(win).unwrap().children(scroll_outer)[1];
+    let thumb_node = sa_h.vertical_scrollbar().unwrap().thumb();
     let vp_pt = center_of(&app, win, scroll_vp);
     app.inject_input(
         win,
@@ -648,8 +649,13 @@ fn m3_controls_handles_scrollbars_toast_forms_and_pane_chrome() {
     );
     app.step_window(win, 16.0).unwrap();
     assert!(scroll_events.get() >= 1);
-    let thumb_rect = app.window(win).unwrap().node_rect(thumb_node).unwrap();
-    assert_eq!(thumb_rect.size.width, px(4.0));
+    let thumb_rect = app
+        .window(win)
+        .unwrap()
+        .node_motion(thumb_node)
+        .rect_override()
+        .unwrap();
+    assert_eq!(thumb_rect[2], 3.0);
 
     {
         let w = app.window_mut(win).unwrap();

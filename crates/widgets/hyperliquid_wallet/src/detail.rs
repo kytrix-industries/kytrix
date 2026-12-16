@@ -1,6 +1,7 @@
 use std::{cell::RefCell, rc::Rc, sync::Arc};
 
 use data_core::{Decimal, EvmAddress};
+use i18n::Locale;
 use market_model::{ListingKey, PositionSide, TradeSide, hyperliquid::HyperliquidOrderKind};
 use smol_str::SmolStr;
 use time::UtcOffset;
@@ -12,7 +13,8 @@ use ui::{
     },
     finance::{
         data_grid::{
-            ColumnAlign, DataGrid, DataGridModel, DataGridRowKind, GridColumn, GridScrollCallback,
+            ColumnAlign, DataGrid, DataGridHandle, DataGridModel, DataGridRowKind, GridColumn,
+            GridScrollCallback,
         },
         numeric::NumericText,
     },
@@ -43,9 +45,28 @@ pub enum DetailUiAction {
     SelectTab(DetailTab),
     Retry,
     Scroll(f32),
+    SetScrollY(f32),
 }
 
 pub type DetailActionQueue = Rc<RefCell<Vec<DetailUiAction>>>;
+
+pub struct DetailGridCache {
+    handle: DataGridHandle,
+    tab: DetailTab,
+    narrow_table: bool,
+    lang: Locale,
+}
+
+pub struct DetailUiCache {
+    root: NodeId,
+    content: NodeId,
+    address: EvmAddress,
+    tab: DetailTab,
+    compact_tabs: bool,
+    lang: Locale,
+    had_error: bool,
+    grid: Option<DetailGridCache>,
+}
 
 pub struct DetailRenderState<'a> {
     pub address: EvmAddress,
@@ -57,6 +78,7 @@ pub struct DetailRenderState<'a> {
     pub body_width: f32,
     pub body_height: f32,
     pub time_zone: UtcOffset,
+    pub cache: &'a mut Option<DetailUiCache>,
     pub lang: &'a LanguageState,
     pub actions: &'a DetailActionQueue,
     pub dispatcher: &'a Dispatcher,
@@ -64,213 +86,262 @@ pub struct DetailRenderState<'a> {
 
 pub fn render_detail_page(
     ctx: &mut UiContext<'_>,
-    parent: NodeId,
+    body_slot: NodeId,
     state: &mut DetailRenderState<'_>,
 ) {
     let palette = ctx.theme.palette;
-
-    let header = ctx.mount_box(
-        parent,
-        LayoutStyle::default()
-            .row()
-            .width_percent(1.0)
-            .height(px(36.0))
-            .flex_shrink(0.0)
-            .padding(LogicalEdges::xy(px(10.0), px(0.0)))
-            .align_center()
-            .justify_between()
-            .gap(px(8.0), px(0.0))
-            .overflow_hidden(),
-        VisualStyle::default(),
-    );
-
-    let left_group = ctx.mount_box(
-        header,
-        LayoutStyle::default()
-            .row()
-            .flex_grow(1.0)
-            .min_width(px(0.0))
-            .align_center()
-            .gap(px(8.0), px(0.0))
-            .overflow_hidden(),
-        VisualStyle::default(),
-    );
-
-    let back_actions = Rc::clone(state.actions);
-    let back_wake = state.dispatcher.clone();
-    IconButton::new(
-        IconName::ArrowLeft,
-        state.lang.text("widget.hyperliquid_wallet.back"),
-    )
-    .tone(ButtonTone::Ghost)
-    .size(ControlSize::Xs)
-    .mount_with(ctx, left_group, move || {
-        back_actions.borrow_mut().push(DetailUiAction::Back);
-        back_wake.wake();
-    });
-
-    let mut addr_style = ctx
-        .theme
-        .text_style(TextRole::Numeric, palette.text_primary);
-    addr_style.wrap = TextWrap::NoWrap;
-    addr_style.overflow = TextOverflow::Ellipsis;
-    addr_style.max_lines = Some(1);
-    ctx.mount_text_styled(
-        left_group,
-        state.address.to_hex(),
-        addr_style,
-        LayoutStyle::default()
-            .flex_grow(1.0)
-            .min_width(px(0.0))
-            .flex_shrink(1.0),
-    );
-
-    let right_group = ctx.mount_box(
-        header,
-        LayoutStyle::default()
-            .row()
-            .flex_shrink(0.0)
-            .align_center()
-            .gap(px(4.0), px(0.0)),
-        VisualStyle::default(),
-    );
-
-    let copy_addr = state.address;
-    let copy_actions = Rc::clone(state.actions);
-    let copy_wake = state.dispatcher.clone();
-    IconButton::new(
-        IconName::Copy,
-        state.lang.text("window.account.copy_wallet_address"),
-    )
-    .tone(ButtonTone::Ghost)
-    .size(ControlSize::Xs)
-    .mount_with(ctx, right_group, move || {
-        copy_actions
-            .borrow_mut()
-            .push(DetailUiAction::CopyAddress(copy_addr));
-        copy_wake.wake();
-    });
-
-    let refresh_actions = Rc::clone(state.actions);
-    let refresh_wake = state.dispatcher.clone();
-    IconButton::new(
-        IconName::Refresh,
-        state.lang.text("widget.hyperliquid_wallet.refresh"),
-    )
-    .tone(ButtonTone::Ghost)
-    .size(ControlSize::Xs)
-    .mount_with(ctx, right_group, move || {
-        refresh_actions.borrow_mut().push(DetailUiAction::Refresh);
-        refresh_wake.wake();
-    });
-
-    Separator::horizontal().mount(ctx, parent);
-
     let compact_tabs = state.body_width < 760.0;
-    let tab_items: Vec<TabItem> = DetailTab::ALL
-        .into_iter()
-        .map(|tab| {
-            let full = state.lang.text(tab.label_key());
-            let label = if compact_tabs {
-                compact_tab_label(&full)
-            } else {
-                full
-            };
-            TabItem::new(tab.id(), label)
-        })
-        .collect();
+    let lang_code = state.lang.current();
+    let had_error = state.error.is_some();
 
-    let tab_wrap = ctx.mount_box(
-        parent,
-        LayoutStyle::default()
-            .row()
-            .width_percent(1.0)
-            .height(ctx.theme.chrome.pane_header)
-            .flex_shrink(0.0)
-            .padding(LogicalEdges::new(px(8.0), px(4.0), px(8.0), px(0.0)))
-            .overflow_hidden(),
-        VisualStyle::default(),
-    );
-    let tab_actions = Rc::clone(state.actions);
-    let tab_wake = state.dispatcher.clone();
-    TabBar::new(tab_items, state.tab.index())
-        .flush_bottom(true)
-        .mount_with(ctx, tab_wrap, move |idx| {
-            if let Some(tab) = DetailTab::from_index(idx) {
-                tab_actions
-                    .borrow_mut()
-                    .push(DetailUiAction::SelectTab(tab));
-                tab_wake.wake();
-            }
+    let cache_valid = state.cache.as_ref().is_some_and(|c| {
+        ctx.window.is_alive(c.root)
+            && ctx.window.is_alive(c.content)
+            && c.address == state.address
+            && c.tab == state.tab
+            && c.compact_tabs == compact_tabs
+            && c.lang == lang_code
+            && c.had_error == had_error
+    });
+
+    if !cache_valid {
+        ctx.clear_children(body_slot);
+        let parent = ctx.mount_box(
+            body_slot,
+            LayoutStyle::default()
+                .column()
+                .fill()
+                .min_size(px(0.0), px(0.0))
+                .overflow_hidden(),
+            VisualStyle::default(),
+        );
+
+        let header = ctx.mount_box(
+            parent,
+            LayoutStyle::default()
+                .row()
+                .width_percent(1.0)
+                .height(px(36.0))
+                .flex_shrink(0.0)
+                .padding(LogicalEdges::xy(px(10.0), px(0.0)))
+                .align_center()
+                .justify_between()
+                .gap(px(8.0), px(0.0))
+                .overflow_hidden(),
+            VisualStyle::default(),
+        );
+
+        let left_group = ctx.mount_box(
+            header,
+            LayoutStyle::default()
+                .row()
+                .flex_grow(1.0)
+                .min_width(px(0.0))
+                .align_center()
+                .gap(px(8.0), px(0.0))
+                .overflow_hidden(),
+            VisualStyle::default(),
+        );
+
+        let back_actions = Rc::clone(state.actions);
+        let back_wake = state.dispatcher.clone();
+        IconButton::new(
+            IconName::ArrowLeft,
+            state.lang.text("widget.hyperliquid_wallet.back"),
+        )
+        .tone(ButtonTone::Ghost)
+        .size(ControlSize::Xs)
+        .mount_with(ctx, left_group, move || {
+            back_actions.borrow_mut().push(DetailUiAction::Back);
+            back_wake.wake();
         });
 
-    Separator::horizontal().mount(ctx, parent);
+        let mut addr_style = ctx
+            .theme
+            .text_style(TextRole::Numeric, palette.text_primary);
+        addr_style.wrap = TextWrap::NoWrap;
+        addr_style.overflow = TextOverflow::Ellipsis;
+        addr_style.max_lines = Some(1);
+        ctx.mount_text_styled(
+            left_group,
+            state.address.to_hex(),
+            addr_style,
+            LayoutStyle::default()
+                .flex_grow(1.0)
+                .min_width(px(0.0))
+                .flex_shrink(1.0),
+        );
 
-    let content = ctx.mount_box(
-        parent,
-        LayoutStyle::default()
-            .column()
-            .flex_grow(1.0)
-            .width_percent(1.0)
-            .min_size(px(0.0), px(0.0))
-            .overflow_hidden(),
-        VisualStyle::default(),
-    );
+        let right_group = ctx.mount_box(
+            header,
+            LayoutStyle::default()
+                .row()
+                .flex_shrink(0.0)
+                .align_center()
+                .gap(px(4.0), px(0.0)),
+            VisualStyle::default(),
+        );
 
-    if let Some(error) = state.error {
-        if state.snapshot.is_none() {
-            let err_wrap = ctx.mount_box(
-                content,
+        let copy_addr = state.address;
+        let copy_actions = Rc::clone(state.actions);
+        let copy_wake = state.dispatcher.clone();
+        IconButton::new(
+            IconName::Copy,
+            state.lang.text("window.account.copy_wallet_address"),
+        )
+        .tone(ButtonTone::Ghost)
+        .size(ControlSize::Xs)
+        .mount_with(ctx, right_group, move || {
+            copy_actions
+                .borrow_mut()
+                .push(DetailUiAction::CopyAddress(copy_addr));
+            copy_wake.wake();
+        });
+
+        let refresh_actions = Rc::clone(state.actions);
+        let refresh_wake = state.dispatcher.clone();
+        IconButton::new(
+            IconName::Refresh,
+            state.lang.text("widget.hyperliquid_wallet.refresh"),
+        )
+        .tone(ButtonTone::Ghost)
+        .size(ControlSize::Xs)
+        .mount_with(ctx, right_group, move || {
+            refresh_actions.borrow_mut().push(DetailUiAction::Refresh);
+            refresh_wake.wake();
+        });
+
+        Separator::horizontal().mount(ctx, parent);
+
+        let tab_items: Vec<TabItem> = DetailTab::ALL
+            .into_iter()
+            .map(|tab| {
+                let full = state.lang.text(tab.label_key());
+                let label = if compact_tabs {
+                    compact_tab_label(&full)
+                } else {
+                    full
+                };
+                TabItem::new(tab.id(), label)
+            })
+            .collect();
+
+        let tab_wrap = ctx.mount_box(
+            parent,
+            LayoutStyle::default()
+                .row()
+                .width_percent(1.0)
+                .height(ctx.theme.chrome.pane_header)
+                .flex_shrink(0.0)
+                .padding(LogicalEdges::new(px(8.0), px(4.0), px(8.0), px(0.0)))
+                .overflow_hidden(),
+            VisualStyle::default(),
+        );
+        let tab_actions = Rc::clone(state.actions);
+        let tab_wake = state.dispatcher.clone();
+        TabBar::new(tab_items, state.tab.index())
+            .flush_bottom(true)
+            .mount_with(ctx, tab_wrap, move |idx| {
+                if let Some(tab) = DetailTab::from_index(idx) {
+                    tab_actions
+                        .borrow_mut()
+                        .push(DetailUiAction::SelectTab(tab));
+                    tab_wake.wake();
+                }
+            });
+
+        Separator::horizontal().mount(ctx, parent);
+
+        if let Some(error) = state.error
+            && state.snapshot.is_some()
+        {
+            let banner_wrap = ctx.mount_box(
+                parent,
                 LayoutStyle::default()
                     .column()
-                    .fill()
-                    .align_center()
-                    .justify_center()
-                    .gap(px(0.0), px(10.0))
-                    .padding(LogicalEdges::all(px(16.0))),
+                    .width_percent(1.0)
+                    .flex_shrink(0.0)
+                    .padding(LogicalEdges::xy(px(8.0), px(4.0))),
                 VisualStyle::default(),
             );
-            EmptyState::new(error.localize(state.lang))
-                .icon(Some(IconName::AlertTriangle))
-                .mount(ctx, err_wrap);
+            let banner = AlertBanner::new(error.localize(state.lang), AlertTone::Danger)
+                .mount(ctx, banner_wrap)
+                .root();
             let retry_actions = Rc::clone(state.actions);
             let retry_wake = state.dispatcher.clone();
             Button::new(state.lang.text("common.retry"))
-                .tone(ButtonTone::Default)
-                .size(ControlSize::Sm)
-                .mount_with(ctx, err_wrap, move || {
+                .tone(ButtonTone::Ghost)
+                .size(ControlSize::Xs)
+                .mount_with(ctx, banner, move || {
                     retry_actions.borrow_mut().push(DetailUiAction::Retry);
                     retry_wake.wake();
                 });
-            return;
         }
-        let banner_wrap = ctx.mount_box(
-            content,
+
+        let content = ctx.mount_box(
+            parent,
             LayoutStyle::default()
                 .column()
+                .flex_grow(1.0)
                 .width_percent(1.0)
-                .flex_shrink(0.0)
-                .padding(LogicalEdges::xy(px(8.0), px(4.0))),
+                .min_size(px(0.0), px(0.0))
+                .overflow_hidden(),
             VisualStyle::default(),
         );
-        let banner = AlertBanner::new(error.localize(state.lang), AlertTone::Danger)
-            .mount(ctx, banner_wrap)
-            .root();
+
+        *state.cache = Some(DetailUiCache {
+            root: parent,
+            content,
+            address: state.address,
+            tab: state.tab,
+            compact_tabs,
+            lang: lang_code,
+            had_error,
+            grid: None,
+        });
+    }
+
+    let Some(cache) = state.cache.as_mut() else {
+        return;
+    };
+
+    if let Some(error) = state.error
+        && state.snapshot.is_none()
+    {
+        cache.grid = None;
+        ctx.clear_children(cache.content);
+        let err_wrap = ctx.mount_box(
+            cache.content,
+            LayoutStyle::default()
+                .column()
+                .fill()
+                .align_center()
+                .justify_center()
+                .gap(px(0.0), px(10.0))
+                .padding(LogicalEdges::all(px(16.0))),
+            VisualStyle::default(),
+        );
+        EmptyState::new(error.localize(state.lang))
+            .icon(Some(IconName::AlertTriangle))
+            .mount(ctx, err_wrap);
         let retry_actions = Rc::clone(state.actions);
         let retry_wake = state.dispatcher.clone();
         Button::new(state.lang.text("common.retry"))
-            .tone(ButtonTone::Ghost)
-            .size(ControlSize::Xs)
-            .mount_with(ctx, banner, move || {
+            .tone(ButtonTone::Default)
+            .size(ControlSize::Sm)
+            .mount_with(ctx, err_wrap, move || {
                 retry_actions.borrow_mut().push(DetailUiAction::Retry);
                 retry_wake.wake();
             });
+        return;
     }
 
     let Some(snapshot) = state.snapshot else {
+        cache.grid = None;
+        ctx.clear_children(cache.content);
         if state.loading {
             let loading_wrap = ctx.mount_box(
-                content,
+                cache.content,
                 LayoutStyle::default()
                     .column()
                     .fill()
@@ -292,7 +363,6 @@ pub fn render_detail_page(
     };
 
     let narrow_table = state.body_width < 640.0;
-    let columns = build_columns(state.tab, narrow_table, state.lang);
     let data_rows = row_count(state.tab, snapshot);
     let is_empty = data_rows == 0;
     let grid_rows = if is_empty { 1 } else { data_rows };
@@ -303,6 +373,51 @@ pub fn render_detail_page(
     model.scroll_to(px(*state.scroll_y));
     *state.scroll_y = model.scroll_y.value();
 
+    let empty_notice = state.lang.text("common.no_data");
+    let tab = state.tab;
+    let time_zone = state.time_zone;
+    let lang = state.lang;
+
+    let reuse_grid = cache.grid.as_ref().is_some_and(|g| {
+        ctx.window.is_alive(g.handle.root())
+            && g.tab == state.tab
+            && g.narrow_table == narrow_table
+            && g.lang == lang_code
+    });
+
+    if reuse_grid && let Some(grid_cache) = cache.grid.as_ref() {
+        grid_cache.handle.sync_theme(ctx.window, &ctx.theme);
+        grid_cache.handle.sync_rows(
+            ctx,
+            &model,
+            |_row_idx| {
+                if is_empty {
+                    DataGridRowKind::SpanNotice(empty_notice.clone())
+                } else {
+                    DataGridRowKind::Cells
+                }
+            },
+            |ctx, cell, row_idx, col_idx, col| {
+                if is_empty {
+                    return;
+                }
+                let display = cell_value(
+                    tab,
+                    snapshot,
+                    row_idx,
+                    col_idx,
+                    narrow_table,
+                    time_zone,
+                    lang,
+                );
+                mount_display_cell(ctx, cell, &display, col.align);
+            },
+        );
+        return;
+    }
+
+    ctx.clear_children(cache.content);
+    let columns = build_columns(state.tab, narrow_table, state.lang);
     let scroll_cb: Option<GridScrollCallback> = {
         let actions = Rc::clone(state.actions);
         let wake = state.dispatcher.clone();
@@ -311,15 +426,23 @@ pub fn render_detail_page(
             wake.wake();
         })))
     };
+    let scroll_to_cb: Option<GridScrollCallback> = {
+        let actions = Rc::clone(state.actions);
+        let wake = state.dispatcher.clone();
+        Some(Rc::new(RefCell::new(move |next_y: f32| {
+            actions
+                .borrow_mut()
+                .push(DetailUiAction::SetScrollY(next_y));
+            wake.wake();
+        })))
+    };
 
-    let empty_notice = state.lang.text("common.no_data");
-    let tab = state.tab;
-    let time_zone = state.time_zone;
-    let lang = state.lang;
-    let grid = DataGrid::new(columns).on_scroll(scroll_cb);
-    let _ = grid.mount_virtual_with(
+    let handle = DataGrid::new(columns)
+        .on_scroll(scroll_cb)
+        .on_scroll_to(scroll_to_cb)
+        .mount(ctx, cache.content);
+    handle.sync_rows(
         ctx,
-        content,
         &model,
         |_row_idx| {
             if is_empty {
@@ -344,6 +467,12 @@ pub fn render_detail_page(
             mount_display_cell(ctx, cell, &display, col.align);
         },
     );
+    cache.grid = Some(DetailGridCache {
+        handle,
+        tab: state.tab,
+        narrow_table,
+        lang: lang_code,
+    });
 }
 
 fn compact_tab_label(label: &str) -> SmolStr {

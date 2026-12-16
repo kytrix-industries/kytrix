@@ -10,7 +10,7 @@ use ui::{
     controls::{
         button::{ButtonTone, IconButton},
         feedback::{Badge, BadgeTone},
-        virtual_list::{ScrollCallback, VirtualList, VirtualListModel},
+        virtual_list::{ScrollCallback, VirtualList, VirtualListHandle, VirtualListModel},
     },
     kit::{context::UiContext, icon::IconName, surface::EmptyState},
     math::{LogicalEdges, px},
@@ -36,7 +36,9 @@ pub enum UiAction {
     DeleteAddress(SmolStr),
     RefreshSelections,
     ScrollBody(f32),
+    SetScrollY(f32),
     ScrollDialogList(f32),
+    SetDialogScrollY(f32),
     OpenUrl(SmolStr),
     CopyAddress(SmolStr),
 }
@@ -112,31 +114,32 @@ pub struct BodyRenderState<'a> {
     pub time_zone: UtcOffset,
     pub scroll_y: &'a mut f32,
     pub pending_flashes: &'a AHashSet<SmolStr>,
+    pub list_handle: &'a mut Option<VirtualListHandle>,
     pub actions: &'a UiActionQueue,
     pub dispatcher: &'a Dispatcher,
     pub lang: &'a LanguageState,
 }
 
 pub fn render_body(ctx: &mut UiContext<'_>, body_slot: NodeId, state: &mut BodyRenderState<'_>) {
-    clear_children_and_layout_cache(ctx, body_slot);
-
-    let root = ctx.mount_box(
-        body_slot,
-        LayoutStyle::default()
-            .column()
-            .fill()
-            .min_size(px(0.0), px(0.0))
-            .overflow_hidden(),
-        VisualStyle::default(),
-    );
-    ctx.set_a11y(
-        root,
-        accesskit::Role::Region,
-        state.lang.text("widget.names.solana_wallet"),
-        None,
-    );
-
     if state.transfers.is_empty() {
+        *state.list_handle = None;
+        clear_children_and_layout_cache(ctx, body_slot);
+
+        let root = ctx.mount_box(
+            body_slot,
+            LayoutStyle::default()
+                .column()
+                .fill()
+                .min_size(px(0.0), px(0.0))
+                .overflow_hidden(),
+            VisualStyle::default(),
+        );
+        ctx.set_a11y(
+            root,
+            accesskit::Role::Region,
+            state.lang.text("widget.names.solana_wallet"),
+            None,
+        );
         EmptyState::new(state.lang.text("common.no_data"))
             .icon(Some(IconName::Wallet))
             .mount(ctx, root);
@@ -159,15 +162,6 @@ pub fn render_body(ctx: &mut UiContext<'_>, body_slot: NodeId, state: &mut BodyR
     model.scroll_by(*state.scroll_y);
     *state.scroll_y = model.scroll_y.value();
 
-    let on_scroll: Option<ScrollCallback> = {
-        let actions = Rc::clone(state.actions);
-        let dispatcher = state.dispatcher.clone();
-        Some(Rc::new(RefCell::new(move |delta_y: f32| {
-            actions.borrow_mut().push(UiAction::ScrollBody(delta_y));
-            dispatcher.wake();
-        })))
-    };
-
     let env = TransferRenderEnv {
         monitored: state.monitored,
         time_zone: state.time_zone,
@@ -184,15 +178,70 @@ pub fn render_body(ctx: &mut UiContext<'_>, body_slot: NodeId, state: &mut BodyR
         .start
         .saturating_add(max_on_screen)
         .min(visible_range.end);
-    VirtualList::new(state.lang.text("widget.solana_wallet.scroll_transfers"))
-        .separators(false)
-        .mount(ctx, root, &model, on_scroll, |ctx, slot, idx| {
+
+    if let Some(handle) = state
+        .list_handle
+        .as_ref()
+        .filter(|h| ctx.window.is_alive(h.root()))
+    {
+        handle.sync_theme(ctx.window, &ctx.theme);
+        handle.sync_rows(ctx, &model, |ctx, slot, idx| {
             let Some(transfer) = transfers.get(idx) else {
                 return;
             };
             let row_visible = idx >= visible_range.start && idx < flash_end;
             mount_transfer_row(ctx, slot, transfer, row_visible, &env);
         });
+        clear_subtree_layout_cache(ctx, body_slot);
+        return;
+    }
+
+    clear_children_and_layout_cache(ctx, body_slot);
+
+    let root = ctx.mount_box(
+        body_slot,
+        LayoutStyle::default()
+            .column()
+            .fill()
+            .min_size(px(0.0), px(0.0))
+            .overflow_hidden(),
+        VisualStyle::default(),
+    );
+    ctx.set_a11y(
+        root,
+        accesskit::Role::Region,
+        state.lang.text("widget.names.solana_wallet"),
+        None,
+    );
+
+    let on_scroll: Option<ScrollCallback> = {
+        let actions = Rc::clone(state.actions);
+        let dispatcher = state.dispatcher.clone();
+        Some(Rc::new(RefCell::new(move |delta_y: f32| {
+            actions.borrow_mut().push(UiAction::ScrollBody(delta_y));
+            dispatcher.wake();
+        })))
+    };
+    let on_scroll_to: Option<ScrollCallback> = {
+        let actions = Rc::clone(state.actions);
+        let dispatcher = state.dispatcher.clone();
+        Some(Rc::new(RefCell::new(move |next_y: f32| {
+            actions.borrow_mut().push(UiAction::SetScrollY(next_y));
+            dispatcher.wake();
+        })))
+    };
+
+    let handle = VirtualList::new(state.lang.text("widget.solana_wallet.scroll_transfers"))
+        .separators(false)
+        .mount(ctx, root, on_scroll, on_scroll_to);
+    handle.sync_rows(ctx, &model, |ctx, slot, idx| {
+        let Some(transfer) = transfers.get(idx) else {
+            return;
+        };
+        let row_visible = idx >= visible_range.start && idx < flash_end;
+        mount_transfer_row(ctx, slot, transfer, row_visible, &env);
+    });
+    *state.list_handle = Some(handle);
 
     clear_subtree_layout_cache(ctx, body_slot);
 }

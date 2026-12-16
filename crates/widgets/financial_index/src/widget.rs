@@ -17,8 +17,8 @@ use crate::{
     },
     service::{FinancialIndexService, ManifestSlot, QuoteStreamEvent},
     ui::{
-        BodyRenderState, UiAction, UiActionQueue, clear_children_and_layout_cache, render_body,
-        render_toolbar,
+        BodyHandle, BodyRenderState, UiAction, UiActionQueue, clear_children_and_layout_cache,
+        render_body, render_toolbar,
     },
 };
 
@@ -41,6 +41,7 @@ pub struct FinancialIndexWidget {
     stream_active: bool,
     error: Option<FinancialIndexError>,
     scroll_y: f32,
+    body_handle: Option<BodyHandle>,
     selector: Option<IndexSelector>,
     toolbar_dirty: bool,
     body_dirty: bool,
@@ -378,15 +379,34 @@ impl FinancialIndexWidget {
                         selector.scroll_categories(delta_y);
                     }
                 }
+                UiAction::SetSelectorCategoriesScrollY(next_y) => {
+                    if let Some(selector) = self.selector.as_mut() {
+                        selector.set_category_scroll_y(next_y);
+                    }
+                }
                 UiAction::ScrollSelectorList(delta_y) => {
                     if let Some(selector) = self.selector.as_mut() {
                         selector.scroll_list(delta_y);
+                    }
+                }
+                UiAction::SetSelectorListScrollY(next_y) => {
+                    if let Some(selector) = self.selector.as_mut() {
+                        selector.set_list_scroll_y(next_y);
                     }
                 }
                 UiAction::SetMode(mode) => self.set_mode(mode, ctx),
                 UiAction::ScrollBody(delta_y) => {
                     if delta_y.is_finite() && delta_y != 0.0 {
                         let next = (self.scroll_y + delta_y).max(0.0);
+                        if (next - self.scroll_y).abs() > 0.25 {
+                            self.scroll_y = next;
+                            self.body_dirty = true;
+                        }
+                    }
+                }
+                UiAction::SetBodyScrollY(next_y) => {
+                    if next_y.is_finite() {
+                        let next = next_y.max(0.0);
                         if (next - self.scroll_y).abs() > 0.25 {
                             self.scroll_y = next;
                             self.body_dirty = true;
@@ -537,6 +557,7 @@ impl FinancialIndexWidget {
                 mode: self.config.mode(),
                 scroll_y: &mut self.scroll_y,
                 pending_flashes: &self.pending_flashes,
+                body_handle: &mut self.body_handle,
                 actions: &self.actions,
                 dispatcher: &ctx.host.dispatcher,
                 lang: &ctx.host.language,
@@ -613,6 +634,7 @@ impl Widget for FinancialIndexWidget {
             stream_active: false,
             error: None,
             scroll_y: 0.0,
+            body_handle: None,
             selector: None,
             toolbar_dirty: true,
             body_dirty: true,
@@ -663,6 +685,9 @@ impl Widget for FinancialIndexWidget {
 
     fn on_theme_or_locale(&mut self, ctx: &mut WidgetContext<'_>) {
         self.last_language = ctx.host.language.current();
+        if self.config.mode() == FinancialIndexDisplayMode::Table {
+            self.body_handle = None;
+        }
         self.toolbar_dirty = true;
         self.body_dirty = true;
         self.status_dirty = true;
@@ -703,6 +728,7 @@ impl Widget for FinancialIndexWidget {
         if let Some(service) = self.service.as_mut() {
             service.shutdown();
         }
+        self.body_handle = None;
         clear_children_and_layout_cache(&mut ctx.ui, self.header_slot);
         clear_children_and_layout_cache(&mut ctx.ui, self.body_slot);
     }

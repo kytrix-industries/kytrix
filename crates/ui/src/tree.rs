@@ -141,6 +141,8 @@ struct HitClip {
 pub struct Hitbox {
     pub node: NodeId,
     pub local_rect: LogicalRect,
+    pub base_local_rect: LogicalRect,
+    pub has_rect_override: bool,
     pub world_aabb: LogicalRect,
     pub world_transform: Affine2D,
     pub corner_radii: CornerRadii,
@@ -153,7 +155,11 @@ pub struct Hitbox {
 
 impl Hitbox {
     fn hit(&self, pt: LogicalPoint, clips: &[HitClip]) -> bool {
-        if !self.pointer_events || !self.world_aabb.contains(pt) {
+        if !self.pointer_events
+            || self.local_rect.size.width.0 <= 0.5
+            || self.local_rect.size.height.0 <= 0.5
+            || !self.world_aabb.contains(pt)
+        {
             return false;
         }
         let mut cid = self.clip_id;
@@ -174,6 +180,7 @@ impl Hitbox {
 pub struct HitboxList {
     boxes: Vec<Hitbox>,
     clips: Vec<HitClip>,
+    rect_override_indices: SmallVec<[u32; 8]>,
 }
 
 impl HitboxList {
@@ -181,6 +188,7 @@ impl HitboxList {
     pub fn clear(&mut self) {
         self.boxes.clear();
         self.clips.clear();
+        self.rect_override_indices.clear();
     }
     pub fn push_clip(
         &mut self,
@@ -201,7 +209,37 @@ impl HitboxList {
         id
     }
     pub fn push(&mut self, hb: Hitbox) {
+        if hb.has_rect_override {
+            self.rect_override_indices.push(self.boxes.len() as u32);
+        }
         self.boxes.push(hb);
+    }
+    fn rebuild_rect_override_indices(&mut self) {
+        self.rect_override_indices.clear();
+        for (i, hb) in self.boxes.iter().enumerate() {
+            if hb.has_rect_override {
+                self.rect_override_indices.push(i as u32);
+            }
+        }
+    }
+    pub fn update_node_rect_override(&mut self, node: NodeId, rect: [f32; 4]) {
+        for &idx in &self.rect_override_indices {
+            let hb = &mut self.boxes[idx as usize];
+            if hb.node == node {
+                let lr = LogicalRect::new(
+                    px(rect[0]),
+                    px(rect[1]),
+                    px(rect[2].max(0.0)),
+                    px(rect[3].max(0.0)),
+                );
+                hb.local_rect = lr;
+                hb.world_aabb = if hb.world_transform.is_identity() {
+                    lr
+                } else {
+                    hb.world_transform.transform_rect(lr)
+                };
+            }
+        }
     }
     pub fn sync_motion(&mut self, motion: &MotionTable, dpr: f32) {
         for clip in &mut self.clips {
@@ -209,22 +247,36 @@ impl HitboxList {
                 clip.transform = motion.logical_affine(clip.motion_id, dpr);
             }
         }
+        let mut override_flipped = false;
         for hb in &mut self.boxes {
             if hb.motion_id != 0 {
                 let tf = motion.logical_affine(hb.motion_id, dpr);
-                if tf != hb.world_transform {
+                let rect_ov = motion.logical_rect_override(hb.motion_id, dpr);
+                let next_local = rect_ov.unwrap_or(hb.base_local_rect);
+                let next_has = rect_ov.is_some();
+                if tf != hb.world_transform
+                    || next_local != hb.local_rect
+                    || next_has != hb.has_rect_override
+                {
+                    override_flipped |= next_has != hb.has_rect_override;
                     hb.world_transform = tf;
+                    hb.local_rect = next_local;
+                    hb.has_rect_override = next_has;
                     hb.world_aabb = if tf.is_identity() {
-                        hb.local_rect
+                        next_local
                     } else {
-                        tf.transform_rect(hb.local_rect)
+                        tf.transform_rect(next_local)
                     };
                 }
             }
         }
+        if override_flipped {
+            self.rebuild_rect_override_indices();
+        }
     }
     pub(crate) fn remove_matching(&mut self, pred: impl Fn(NodeId) -> bool) {
         self.boxes.retain(|b| !pred(b.node));
+        self.rebuild_rect_override_indices();
     }
     pub fn hit_test(&self, pt: LogicalPoint) -> Option<Hitbox> {
         self.boxes

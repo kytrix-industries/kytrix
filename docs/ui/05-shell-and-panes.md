@@ -53,7 +53,7 @@ Each docked pane renders inside borderless `SurfaceRole::GlassPanel` (`rgba(34, 
 | --- | --- | --- | --- | --- |
 | **Header** | `PaneHeader` | `theme.chrome.pane_header` (`32px`) | `ControlSize::Xs` (`24px`) + `Ghost` (`TintOnly` chrome) | Flush-bottom `PaneTabStrip` (shared `ui::controls::tabs` Underline Tab primitive, `2px accent` bar flush on `1px` bottom divider), follow-group badge (`theme.palette.follow_groups`), `Xs`+`Ghost` `header_slot` widget controls, pane actions (`DropdownMenu`, maximize, close) |
 | **Toolbar** *(optional)* | `PaneToolbar` | `theme.chrome.pane_toolbar` (`32px`) | `ControlSize::Xs` (`24px`) + `Ghost` | Search/filter inputs, `SegmentedControl` (`Xs`, view/filter mode only), `Button`/`IconButton`/`Select`/`Combobox` (`Xs` + `ButtonTone::Ghost` / `SelectTone::Ghost`; error-retry toolbar buttons use `ButtonTone::Ghost` + `palette.danger` icon) |
-| **Body** | Widget content | Flexible (`min_size(0, 0)`) | `Sm`/`Xs` | Data grid, orderbook, list (`ScrollArea`/`VirtualList` with `4px` overlay scrollbar), or `SectionCard` (`12px` padding / `8px` gap) groups |
+| **Body** | Widget content | Flexible (`min_size(0, 0)`) | `Sm`/`Xs` | Data grid, orderbook, list (`ScrollArea`/`VirtualList`/`DataGrid`/`OverlayScrollbar` with `3px -> 6px` floating overlay scrollbar, zero right-side gutter), or `SectionCard` (`12px` padding / `8px` gap) groups |
 | **Footer** *(optional)* | `PaneFooter` | `theme.chrome.pane_footer` (`28px`) | `ControlSize::Xs` (`24px`) | Summary counters, sync timestamp (`NumericCompact`), pagination |
 
 ### 2.2 Cross-Splitter Header & Toolbar Alignment & `PaneTabStrip` Overflow
@@ -89,7 +89,7 @@ All dialogs and modals across `crates/kytrix`, `crates/widget`, and `crates/widg
 
 1. **Surface**: Borderless `OverlaySurfaceRole::GlassModal` (`rgba(30, 30, 38, 0.88)`, `36px` blur, `0px` outer border, `radius.base 4px`, `shadow_modal`) over `scrim` (`rgba(8, 8, 11, 0.64)`).
 2. **Header (`44px`, `theme.chrome.modal_header`, `12px` horizontal padding `theme.spacing.md`)**: Left-aligned `TextRole::ModalTitle` (`15px SemiBold Sans`) + optional subtitle/badge + top-right `IconButton` (`IconName::Close`, `ControlSize::Xs`).
-3. **Body (`12px` padding, `theme.spacing.md`)**: Scrollable via `ScrollArea` (`4px` overlay scrollbar) when content overflows; grouped via `SectionCard` (`12px` padding, `8px` gap) and `SettingRow` (`Select`/`Combobox`/`RadioGroup`/`Switch`, never `SegmentedControl`).
+3. **Body (`12px` padding, `theme.spacing.md`)**: Scrollable via `ScrollArea` (`3px -> 6px` floating `OverlayScrollbar`, zero right-side scrollbar gutter) when content overflows; grouped via `SectionCard` (`12px` padding, `8px` gap) and `SettingRow` (`Select`/`Combobox`/`RadioGroup`/`Switch`, never `SegmentedControl`).
 4. **Footer (`48px`, `theme.chrome.modal_footer`, `12px` horizontal padding `theme.spacing.md`, optional)**: Right-aligned secondary/cancel + primary `accent` action buttons (`ControlSize::Md` or `Sm`), separated by `1px` `border_subtle`.
 
 ---

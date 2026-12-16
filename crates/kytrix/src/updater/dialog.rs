@@ -6,7 +6,7 @@ use std::{
 
 use data_core::ReleaseManifest;
 use download::DEFAULT_RELEASES_PAGE_URL;
-use i18n::Translate;
+use i18n::{Locale, Translate};
 use smol_str::{SmolStr, format_smolstr};
 use ui::{
     app::Window,
@@ -20,7 +20,7 @@ use ui::{
     kit::{context::UiContext, icon::IconName},
     math::{LogicalEdges, LogicalSize, px},
     style::{LayoutStyle, VisualStyle},
-    theme::{ControlSize, SurfaceRole, TextRole, Theme},
+    theme::{ControlSize, SurfaceRole, TextRole, Theme, ThemeConfig},
     tree::{NodeId, ScrollAxes},
 };
 
@@ -55,11 +55,20 @@ struct ActiveDownloadUi {
     progress_bar: Option<ProgressBarHandle>,
 }
 
+#[derive(Clone, PartialEq)]
+struct UpdaterSignature {
+    theme: ThemeConfig,
+    locale: Locale,
+    viewport: LogicalSize,
+    phase: UpdaterPhase,
+}
+
 type EventQueue = Rc<RefCell<Vec<UpdaterDialogEvent>>>;
 
 pub struct UpdaterDialog {
     mounted_modal: Option<ModalHandle>,
     download_ui: Option<ActiveDownloadUi>,
+    last_sig: Option<UpdaterSignature>,
     open: Rc<Cell<bool>>,
     non_cancellable: bool,
     events: EventQueue,
@@ -76,6 +85,7 @@ impl UpdaterDialog {
         Self {
             mounted_modal: None,
             download_ui: None,
+            last_sig: None,
             open: Rc::new(Cell::new(false)),
             non_cancellable: false,
             events: Rc::new(RefCell::new(Vec::with_capacity(4))),
@@ -84,6 +94,10 @@ impl UpdaterDialog {
 
     pub fn is_open(&self) -> bool {
         self.open.get()
+    }
+
+    pub fn mounted_modal(&self) -> Option<NodeId> {
+        self.mounted_modal.as_ref().map(ModalHandle::panel)
     }
 
     pub fn open(&mut self) {
@@ -132,6 +146,22 @@ impl UpdaterDialog {
                 let _ = handle.dismiss(window);
             }
             self.download_ui = None;
+            self.last_sig = None;
+            return;
+        }
+
+        let next_sig = UpdaterSignature {
+            theme: theme.config,
+            locale: tr.locale(),
+            viewport,
+            phase: phase.clone(),
+        };
+        if self
+            .mounted_modal
+            .as_ref()
+            .is_some_and(|h| window.is_alive(h.panel()))
+            && self.last_sig.as_ref() == Some(&next_sig)
+        {
             return;
         }
 
@@ -152,6 +182,11 @@ impl UpdaterDialog {
             };
             if let Some(modal_handle) = self.mounted_modal
                 && window.is_alive(modal_handle.panel())
+                && self.last_sig.as_ref().is_some_and(|s| {
+                    s.theme == next_sig.theme
+                        && s.locale == next_sig.locale
+                        && s.viewport == next_sig.viewport
+                })
                 && let Some(dl_ui) = &mut self.download_ui
                 && dl_ui.kind == desired_kind
                 && window.is_alive(dl_ui.caption_node)
@@ -161,6 +196,7 @@ impl UpdaterDialog {
                 if let (Some(bar), Some(pct)) = (&mut dl_ui.progress_bar, *percent) {
                     let _ = bar.set_value(window, f32::from(pct) / 100.0);
                 }
+                self.last_sig = Some(next_sig);
                 return;
             }
         }
@@ -298,6 +334,7 @@ impl UpdaterDialog {
         }
 
         self.mounted_modal = Some(modal_handle);
+        self.last_sig = Some(next_sig);
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -328,17 +365,15 @@ impl UpdaterDialog {
                 .padding(LogicalEdges::all(sp.md))
                 .overflow_hidden(),
         );
-        let (_, scroll_vp) = ScrollArea::new()
+        let scroll_vp = ScrollArea::new()
             .layout(LayoutStyle::default().column().fill())
             .axes(ScrollAxes::Vertical)
-            .mount(ctx, notes_frame);
+            .mount(ctx, notes_frame)
+            .viewport();
 
         let notes_content = ctx.mount_box(
             scroll_vp,
-            LayoutStyle::default()
-                .column()
-                .width_percent(1.0)
-                .padding(LogicalEdges::new(px(0.0), px(0.0), sp.sm, px(0.0))),
+            LayoutStyle::default().column().width_percent(1.0),
             VisualStyle::default(),
         );
         let fallback_note = format_smolstr!("Kytrix v{}", manifest.version);

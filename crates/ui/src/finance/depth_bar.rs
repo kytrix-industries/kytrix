@@ -40,7 +40,7 @@ impl DepthRow {
             parent,
             SurfaceRole::FlatRow,
             row_bar(row_h, px(8.0), 4.0)
-                .padding(LogicalEdges::new(px(8.0), px(0.0), px(12.0), px(0.0)))
+                .padding(LogicalEdges::xy(px(8.0), px(0.0)))
                 .relative()
                 .overflow_hidden(),
         );

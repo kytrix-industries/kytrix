@@ -660,12 +660,38 @@ fn timezone_locale_warm_cache_resize_and_standard_ui_gates() {
     assert_no_visible_text_overlap(harness.window());
 
     harness.resize(420.0, 340.0);
+    harness.pump_frames(3, 16.6);
     let scroll_node =
         find_node_by_a11y(harness.window(), accesskit::Role::ScrollView, "scroll area")
             .expect("scroll area");
-    harness.wheel_px(210.0, 200.0, 0.0, 80.0, Modifiers::empty());
+    let scroll_outer = harness
+        .window()
+        .parent(scroll_node.id)
+        .expect("scroll area outer");
+    let mut thumb_rect = None;
+    let mut hit_rect = None;
+    for c in harness.window().children(scroll_outer) {
+        let m = harness.window().node_motion(c);
+        if let Some(r) = m.rect_override()
+            && r[2] > 0.5
+            && r[3] > 0.5
+        {
+            if m.opacity.is_some() {
+                thumb_rect = Some(r);
+            } else {
+                hit_rect = Some(r);
+            }
+        }
+    }
+    let tr = thumb_rect.expect("fear and greed floating 3px thumb");
+    let hr = hit_rect.expect("fear and greed floating hit target");
+    assert!((tr[2] - 3.0).abs() < 0.2, "rest thumb width must be 3px");
+    let dx = hr[0] + hr[2] * 0.5;
+    let dy = hr[1] + hr[3] * 0.5;
+    harness.drag((dx, dy), (dx, dy + 60.0), 4);
+    harness.pump_frames(3, 16.6);
     assert!(harness.window().scroll_offset(scroll_node.id).y.value() > 0.0);
-    harness.wheel_px(210.0, 200.0, 0.0, -80.0, Modifiers::empty());
+    harness.wheel_px(210.0, 200.0, 0.0, -400.0, Modifiers::empty());
     assert!(
         harness
             .window()

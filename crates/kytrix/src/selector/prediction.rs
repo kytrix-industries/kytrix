@@ -1234,7 +1234,7 @@ impl PredictionSelector {
                     return;
                 }
 
-                let (_, scroll_vp) = ScrollArea::new()
+                let scroll_vp = ScrollArea::new()
                     .layout(
                         LayoutStyle::default()
                             .column()
@@ -1242,14 +1242,15 @@ impl PredictionSelector {
                             .min_size(px(0.0), px(0.0)),
                     )
                     .axes(ScrollAxes::Vertical)
-                    .mount(ctx, body);
+                    .mount(ctx, body)
+                    .viewport();
 
                 let grid = ctx.mount_box(
                     scroll_vp,
                     LayoutStyle::default()
                         .column()
                         .width_percent(1.0)
-                        .padding(LogicalEdges::new(px(0.0), sp.xxs, sp.sm, sp.xxs))
+                        .padding(LogicalEdges::xy(px(0.0), sp.xxs))
                         .gap(px(0.0), sp.sm),
                     VisualStyle::default(),
                 );

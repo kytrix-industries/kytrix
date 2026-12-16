@@ -6,6 +6,7 @@ use kytrix_model::{KytrixDataSource, MediaStore, MutationOutcome, XStreamEvent, 
 use smol_str::SmolStr;
 use time::UtcOffset;
 use ui::{
+    controls::virtual_list::VirtualListHandle,
     kit::icon::IconName,
     math::{LogicalSize, px},
     text::shaper::TextShaper,
@@ -50,6 +51,7 @@ pub struct XWidget {
     media: AHashMap<SmolStr, MediaEntry>,
     flash_tweet_id: Option<SmolStr>,
     scroll_y: f32,
+    list_handle: Option<VirtualListHandle>,
     viewport_width: f32,
     viewport_height: f32,
     stream_active: bool,
@@ -697,7 +699,8 @@ impl XWidget {
         if actions.is_empty() {
             return;
         }
-        let mut feed_scroll_delta = 0.0_f32;
+        let mut next_scroll = self.scroll_y;
+        let mut scroll_requested = false;
         for action in actions {
             match action {
                 UiAction::OpenManageDialog => {
@@ -749,16 +752,35 @@ impl XWidget {
                     self.submit_delete_account(x_user_id);
                 }
                 UiAction::ScrollFeed(delta_y) => {
-                    feed_scroll_delta += delta_y;
+                    if delta_y.is_finite() {
+                        next_scroll += delta_y;
+                        scroll_requested = true;
+                    }
+                }
+                UiAction::SetScrollY(next_y) => {
+                    if next_y.is_finite() {
+                        next_scroll = next_y;
+                        scroll_requested = true;
+                    }
                 }
                 UiAction::ScrollDialogMonitored(delta_y) => {
                     if let Some(dialog) = self.dialog.as_mut() {
                         dialog.scroll_monitored(delta_y);
                     }
                 }
+                UiAction::SetDialogMonitoredScrollY(next_y) => {
+                    if let Some(dialog) = self.dialog.as_mut() {
+                        dialog.set_monitored_scroll_y(next_y);
+                    }
+                }
                 UiAction::ScrollDialogResults(delta_y) => {
                     if let Some(dialog) = self.dialog.as_mut() {
                         dialog.scroll_results(delta_y);
+                    }
+                }
+                UiAction::SetDialogResultsScrollY(next_y) => {
+                    if let Some(dialog) = self.dialog.as_mut() {
+                        dialog.set_results_scroll_y(next_y);
                     }
                 }
                 UiAction::RetryMedia(url) => {
@@ -800,13 +822,13 @@ impl XWidget {
             }
         }
 
-        if feed_scroll_delta.abs() > 1e-3 && !self.feed.is_empty() {
+        if scroll_requested && !self.feed.is_empty() {
             let prev = self.scroll_y;
             let (vp_w, vp_h) = self.measured_feed_viewport(ctx);
             self.viewport_width = vp_w;
             self.viewport_height = vp_h;
             let mut model = build_feed_virtual_model(&self.feed, vp_w, px(vp_h));
-            model.scroll_by(self.scroll_y + feed_scroll_delta);
+            model.scroll_by(next_scroll);
             self.scroll_y = model.scroll_y.value();
             if (self.scroll_y - prev).abs() > 1e-3 {
                 self.body_dirty = true;
@@ -888,6 +910,7 @@ impl XWidget {
                     viewport_height: px(vp_h),
                     time_zone,
                     flash_tweet_id: flash_tweet.as_deref(),
+                    list_handle: &mut self.list_handle,
                     actions: &self.actions,
                     dispatcher: &ctx.host.dispatcher,
                     lang: &ctx.host.language,
@@ -988,6 +1011,7 @@ impl Widget for XWidget {
             media: AHashMap::new(),
             flash_tweet_id: None,
             scroll_y,
+            list_handle: None,
             viewport_width: DEFAULT_FEED_VIEWPORT_WIDTH_PX,
             viewport_height: DEFAULT_FEED_VIEWPORT_HEIGHT_PX,
             stream_active: false,
@@ -1031,6 +1055,7 @@ impl Widget for XWidget {
         let current_lang = ctx.host.language.current();
         if current_lang != self.last_language {
             self.last_language = current_lang;
+            self.list_handle = None;
             self.toolbar_dirty = true;
             self.body_dirty = true;
             self.status_dirty = true;
@@ -1060,8 +1085,15 @@ impl Widget for XWidget {
     }
 
     fn on_theme_or_locale(&mut self, ctx: &mut WidgetContext<'_>) {
-        self.last_language = ctx.host.language.current();
+        let next_lang = ctx.host.language.current();
+        if next_lang != self.last_language {
+            self.list_handle = None;
+        }
+        self.last_language = next_lang;
         self.last_time_zone = ctx.host.current_time_zone(ctx.reactive);
+        if let Some(handle) = &self.list_handle {
+            handle.sync_theme(ctx.ui.window, &ctx.ui.theme);
+        }
         self.toolbar_dirty = true;
         self.body_dirty = true;
         self.status_dirty = true;
@@ -1096,6 +1128,7 @@ impl Widget for XWidget {
             service.shutdown();
         }
         self.service = None;
+        self.list_handle = None;
         if let Some(mut dialog) = self.dialog.take() {
             dialog.close(&mut ctx.ui);
         }

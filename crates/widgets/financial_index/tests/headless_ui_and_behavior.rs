@@ -903,6 +903,56 @@ fn grid_table_mode_toggle_config_dirty_and_table_virtual_wheel_scroll() {
     assert_not_contains_text(harness.window(), "Global Index 23");
     assert_contains_text(harness.window(), "Global Index 00");
     assert_no_visible_text_overlap(harness.window());
+    assert_eq!(
+        find_node_by_a11y(harness.window(), accesskit::Role::Grid, "data grid")
+            .expect("persistent data grid")
+            .id,
+        grid_node.id
+    );
+
+    let grid_body_host = harness
+        .window()
+        .children(grid_node.id)
+        .into_iter()
+        .last()
+        .expect("table body_host");
+    let mut tbl_thumb = None;
+    let mut tbl_hit = None;
+    for c in harness.window().children(grid_body_host) {
+        let m = harness.window().node_motion(c);
+        if let Some(r) = m.rect_override()
+            && r[2] > 0.5
+            && r[3] > 0.5
+        {
+            if m.opacity.is_some() {
+                tbl_thumb = Some(r);
+            } else {
+                tbl_hit = Some(r);
+            }
+        }
+    }
+    let tbl_tr = tbl_thumb.expect("financial_index table 3px thumb");
+    let tbl_hr = tbl_hit.expect("financial_index table hit target");
+    assert!(
+        (tbl_tr[2] - 3.0).abs() < 0.2,
+        "rest thumb width must be 3px"
+    );
+    harness.drag(
+        (tbl_hr[0] + tbl_hr[2] * 0.5, tbl_hr[1] + tbl_hr[3] * 0.5),
+        (
+            tbl_hr[0] + tbl_hr[2] * 0.5,
+            tbl_hr[1] + tbl_hr[3] * 0.5 + 240.0,
+        ),
+        6,
+    );
+    harness.pump_frames(4, 16.6);
+    assert_contains_text(harness.window(), "Global Index 23");
+    assert_eq!(
+        find_node_by_a11y(harness.window(), accesskit::Role::Grid, "data grid")
+            .expect("persistent data grid after thumb drag")
+            .id,
+        grid_node.id
+    );
 
     harness.resize(1280.0, 800.0);
     harness.click_a11y(accesskit::Role::RadioButton, "Grid");
@@ -916,6 +966,42 @@ fn grid_table_mode_toggle_config_dirty_and_table_virtual_wheel_scroll() {
             .expect("decoded config")
             .mode(),
         FinancialIndexDisplayMode::Grid
+    );
+
+    harness.resize(420.0, 320.0);
+    harness.pump_frames(3, 16.6);
+    let card_list = find_node_by_a11y(harness.window(), accesskit::Role::List, "Financial Index")
+        .expect("grid virtual list");
+    let mut grid_thumb = None;
+    let mut grid_hit = None;
+    for c in harness.window().children(card_list.id) {
+        let m = harness.window().node_motion(c);
+        if let Some(r) = m.rect_override()
+            && r[2] > 0.5
+            && r[3] > 0.5
+        {
+            if m.opacity.is_some() {
+                grid_thumb = Some(r);
+            } else {
+                grid_hit = Some(r);
+            }
+        }
+    }
+    let gr_tr = grid_thumb.expect("financial_index card list 3px thumb");
+    let gr_hr = grid_hit.expect("financial_index card list hit target");
+    assert!((gr_tr[2] - 3.0).abs() < 0.2, "rest thumb width must be 3px");
+    harness.drag(
+        (gr_hr[0] + gr_hr[2] * 0.5, gr_hr[1] + gr_hr[3] * 0.5),
+        (gr_hr[0] + gr_hr[2] * 0.5, gr_hr[1] + gr_hr[3] * 0.5 + 240.0),
+        6,
+    );
+    harness.pump_frames(4, 16.6);
+    assert_contains_text(harness.window(), "Global Index 23");
+    assert_eq!(
+        find_node_by_a11y(harness.window(), accesskit::Role::List, "Financial Index",)
+            .expect("persistent card list after thumb drag")
+            .id,
+        card_list.id
     );
     assert!(harness.pump_until_idle(60).idle);
 }

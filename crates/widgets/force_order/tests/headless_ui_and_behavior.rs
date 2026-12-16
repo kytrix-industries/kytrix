@@ -1208,7 +1208,7 @@ fn scroll_anchor_jump_pill_hover_card_context_menu_and_clipboard() {
         140.0,
         Modifiers::empty(),
     );
-    h.pump_until_idle(30);
+    h.pump_until_idle(60);
     let paused_before = widget_ref(&h).scroll_state(StreamLane::Primary);
     assert!(paused_before.is_paused());
     let anchor = paused_before.anchor_id.expect("anchor id");
@@ -2076,4 +2076,128 @@ fn bottom_left_stats_window_standard_ghost_select_contract() {
     h.pump_until_idle(40);
     assert_eq!(widget_ref(&h).config().stats_window, StatsTimeWindow::All);
     assert!(!h.window().has_open_popups());
+}
+
+fn drag_fo_scrollbar(
+    harness: &mut WidgetTestHarness,
+    sb: &ui::controls::scrollbar::OverlayScrollbarHandle,
+    dy: f32,
+) {
+    let dpr = harness.window().scale().value().max(1.0);
+    let hit_ov = harness
+        .window()
+        .node_motion(sb.hit_target())
+        .rect_override()
+        .expect("hit target rect");
+    let cx = (hit_ov[0] + hit_ov[2] * 0.5) / dpr;
+    let cy = (hit_ov[1] + hit_ov[3] * 0.5) / dpr;
+    let start = LogicalPoint::new(px(cx), px(cy));
+    let end = LogicalPoint::new(px(cx), px(cy + dy));
+    harness.headless.inject_input(
+        harness.win,
+        InputKind::PointerMove {
+            position: start,
+            modifiers: Modifiers::empty(),
+        },
+    );
+    harness.pump_frames(2, 16.6);
+    harness.headless.inject_input(
+        harness.win,
+        InputKind::PointerDown {
+            position: start,
+            button: PointerButton::Primary,
+            modifiers: Modifiers::empty(),
+        },
+    );
+    harness.pump_frames(1, 16.6);
+    harness.headless.inject_input(
+        harness.win,
+        InputKind::PointerMove {
+            position: end,
+            modifiers: Modifiers::empty(),
+        },
+    );
+    harness.pump_frames(2, 16.6);
+    harness.headless.inject_input(
+        harness.win,
+        InputKind::PointerUp {
+            position: end,
+            button: PointerButton::Primary,
+            modifiers: Modifiers::empty(),
+        },
+    );
+    harness.pump_until_idle(60);
+}
+
+#[test]
+fn floating_scrollbar_drag_split_hiding_and_last_row_reachability() {
+    let rig = Arc::new(FakeForceOrderRig::new());
+    let bin_btc = binance_perp_listing("BTCUSDT", "BTC", "USDT", "0.1", "0.001");
+    rig.load_binance(vec![bin_btc.clone()]);
+
+    let mut h = make_harness(
+        Arc::clone(&rig),
+        None,
+        ForceOrderConfig::default(),
+        (520.0, 360.0),
+    );
+    h.pump_until(Duration::from_secs(3), |_| {
+        rig.has_channel(&rig.binance_perp_route)
+    });
+
+    for i in 0..80_i64 {
+        let side = if i % 2 == 0 {
+            PositionSide::Short
+        } else {
+            PositionSide::Long
+        };
+        let price = format!("{:.1}", 60000.0 + i as f64);
+        rig.push_force_order(
+            &rig.binance_perp_route,
+            &bin_btc.key,
+            side,
+            &price,
+            "1.000",
+            1_700_000_000_000 + i * 100,
+        );
+    }
+    h.pump_until(Duration::from_secs(3), |harness| {
+        harness
+            .visible_texts()
+            .iter()
+            .any(|t| t.contains("60079.0"))
+    });
+    h.pump_until_idle(60);
+
+    let (primary_sb, split_short_sb, split_long_sb, split_btn) = {
+        let w = widget_ref(&h);
+        (
+            w.lane_scrollbar(StreamLane::Primary).clone(),
+            w.lane_scrollbar(StreamLane::SplitShort).clone(),
+            w.lane_scrollbar(StreamLane::SplitLong).clone(),
+            w.mode_button_node(ForceOrderDisplayMode::Split),
+        )
+    };
+    assert!(primary_sb.is_visible());
+    assert!(!split_short_sb.is_visible());
+    assert!(!split_long_sb.is_visible());
+
+    drag_fo_scrollbar(&mut h, &primary_sb, 500.0);
+    assert!(widget_ref(&h).scroll_state(StreamLane::Primary).offset > 0);
+    assert_contains_text(h.window(), "60000.0");
+
+    let jump_pill = widget_ref(&h).lane_jump_pill_node(StreamLane::Primary);
+    h.click_node(jump_pill);
+    h.pump_until_idle(80);
+    assert_eq!(widget_ref(&h).scroll_state(StreamLane::Primary).offset, 0);
+
+    h.click_node(split_btn);
+    h.pump_until_idle(60);
+    assert!(!primary_sb.is_visible());
+    assert!(split_short_sb.is_visible());
+    assert!(split_long_sb.is_visible());
+
+    drag_fo_scrollbar(&mut h, &split_short_sb, 500.0);
+    assert!(widget_ref(&h).scroll_state(StreamLane::SplitShort).offset > 0);
+    assert_eq!(widget_ref(&h).scroll_state(StreamLane::SplitLong).offset, 0);
 }

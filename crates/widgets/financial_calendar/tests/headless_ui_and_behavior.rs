@@ -657,6 +657,57 @@ fn virtualized_grid_wheel_scroll() {
     harness.wheel_px(cx, cy, 0.0, -3_000.0, Modifiers::empty());
     harness.pump_frames(3, 16.6);
     assert_contains_text(harness.window(), "Macro Release #00");
+    assert_eq!(
+        find_node_by_a11y(
+            harness.window(),
+            accesskit::Role::Grid,
+            "Financial Calendar",
+        )
+        .expect("persistent calendar grid")
+        .id,
+        grid.id
+    );
+
+    let grid_body_host = harness
+        .window()
+        .children(grid.id)
+        .into_iter()
+        .last()
+        .expect("calendar grid body_host");
+    let mut thumb_rect = None;
+    let mut hit_rect = None;
+    for c in harness.window().children(grid_body_host) {
+        let m = harness.window().node_motion(c);
+        if let Some(r) = m.rect_override()
+            && r[2] > 0.5
+            && r[3] > 0.5
+        {
+            if m.opacity.is_some() {
+                thumb_rect = Some(r);
+            } else {
+                hit_rect = Some(r);
+            }
+        }
+    }
+    let tr = thumb_rect.expect("financial_calendar 3px thumb");
+    let hr = hit_rect.expect("financial_calendar hit target");
+    assert!((tr[2] - 3.0).abs() < 0.2, "rest thumb width must be 3px");
+    let dx = hr[0] + hr[2] * 0.5;
+    let dy = hr[1] + hr[3] * 0.5;
+    harness.drag((dx, dy), (dx, dy + 400.0), 6);
+    harness.pump_frames(4, 16.6);
+    assert_not_contains_text(harness.window(), "Macro Release #00");
+    assert_contains_text(harness.window(), "Macro Release #59");
+    assert_eq!(
+        find_node_by_a11y(
+            harness.window(),
+            accesskit::Role::Grid,
+            "Financial Calendar",
+        )
+        .expect("persistent calendar grid after thumb drag")
+        .id,
+        grid.id
+    );
     assert!(harness.pump_until_idle(120).idle);
 }
 

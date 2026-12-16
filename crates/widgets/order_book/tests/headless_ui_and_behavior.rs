@@ -5171,3 +5171,198 @@ fn headless_warm_cache_preserves_depth_state_and_150_rows_scroll() {
     assert_contains_text(harness.window(), "150 rows");
     assert_contains_text(harness.window(), "50000.01");
 }
+
+fn drag_ob_scrollbar(
+    harness: &mut WidgetTestHarness,
+    sb: &ui::controls::scrollbar::OverlayScrollbarHandle,
+    dy: f32,
+) {
+    let dpr = harness.window().scale().value().max(1.0);
+    let hit_ov = harness
+        .window()
+        .node_motion(sb.hit_target())
+        .rect_override()
+        .expect("hit target rect");
+    let cx = (hit_ov[0] + hit_ov[2] * 0.5) / dpr;
+    let cy = (hit_ov[1] + hit_ov[3] * 0.5) / dpr;
+    let start = ui::math::LogicalPoint::new(px(cx), px(cy));
+    let end = ui::math::LogicalPoint::new(px(cx), px(cy + dy));
+    harness.headless.inject_input(
+        harness.win,
+        ui::event::InputKind::PointerMove {
+            position: start,
+            modifiers: Modifiers::empty(),
+        },
+    );
+    harness.pump_frames(2, 16.6);
+    harness.headless.inject_input(
+        harness.win,
+        ui::event::InputKind::PointerDown {
+            position: start,
+            button: ui::event::PointerButton::Primary,
+            modifiers: Modifiers::empty(),
+        },
+    );
+    harness.pump_frames(1, 16.6);
+    harness.headless.inject_input(
+        harness.win,
+        ui::event::InputKind::PointerMove {
+            position: end,
+            modifiers: Modifiers::empty(),
+        },
+    );
+    harness.pump_frames(2, 16.6);
+    harness.headless.inject_input(
+        harness.win,
+        ui::event::InputKind::PointerUp {
+            position: end,
+            button: ui::event::PointerButton::Primary,
+            modifiers: Modifiers::empty(),
+        },
+    );
+    harness.pump_until_idle(60);
+}
+
+#[test]
+fn floating_scrollbars_reversed_asks_drag_and_last_row_reachability() {
+    let route = spot_route();
+    let (btc_key, btc_info) = spot_listing(&route, "BTC", "USDT", "BTCUSDT", "0.01", "0.001");
+    let btc_sel = InstrumentSelection::new(btc_key.clone());
+
+    let hub = Arc::new(MockOrderBookHub::new());
+    hub.set_catalog(vec![spot_scope(&route)], vec![btc_info]);
+    hub.set_order_book_depth(route, 5_000);
+
+    let producer_slot: Arc<Mutex<Option<StreamProducer<OrderBookUpdate>>>> =
+        Arc::new(Mutex::new(None));
+    {
+        let slot = Arc::clone(&producer_slot);
+        hub.set_on_subscribe_order_book(move |_listing, _depth| {
+            let (prod, stream) = data_stream_channel(128);
+            *slot.lock().unwrap() = Some(prod);
+            Ok(stream)
+        });
+    }
+    {
+        let ck = btc_key.clone();
+        hub.set_on_order_book(move |_listing, _depth| {
+            Ok(make_linear_snapshot(ck.clone(), 1, 100.0, 0.01, 60, 2))
+        });
+    }
+
+    let cfg = OrderBookTabConfig {
+        window_size: Some(50),
+        ..OrderBookTabConfig::default()
+    };
+    let hub_setup = Arc::clone(&hub);
+    let mut harness = WidgetTestHarness::for_widget::<OrderBookWidget>(
+        InstrumentTabsConfig::from_tabs(vec![tab_spec(Some(btc_sel), &cfg)], 0),
+        move |_rt, services, _host| register_hub(services, &hub_setup),
+    );
+    harness.pump_until(Duration::from_secs(3), |h| {
+        h.visible_texts().iter().any(|t| t.contains("100.01"))
+    });
+    harness.pump_until_idle(60);
+
+    let (asks_sb, bids_sb) = {
+        let w = harness
+            .manager
+            .stage()
+            .pane_widget_ref::<OrderBookWidget>(&harness.primary_pane)
+            .expect("ob");
+        (
+            w.side_scrollbar(BookSide::Ask).clone(),
+            w.side_scrollbar(BookSide::Bid).clone(),
+        )
+    };
+    assert!(asks_sb.is_visible());
+    assert!(bids_sb.is_visible());
+
+    drag_ob_scrollbar(&mut harness, &asks_sb, -500.0);
+    {
+        let w = harness
+            .manager
+            .stage()
+            .pane_widget_ref::<OrderBookWidget>(&harness.primary_pane)
+            .expect("ob");
+        assert!(w.side_scroll_offset(BookSide::Ask) > 0);
+    }
+    assert_contains_text(harness.window(), "100.50");
+
+    drag_ob_scrollbar(&mut harness, &asks_sb, 500.0);
+    {
+        let w = harness
+            .manager
+            .stage()
+            .pane_widget_ref::<OrderBookWidget>(&harness.primary_pane)
+            .expect("ob");
+        assert_eq!(w.side_scroll_offset(BookSide::Ask), 0);
+    }
+    assert_contains_text(harness.window(), "100.01");
+
+    drag_ob_scrollbar(&mut harness, &bids_sb, 500.0);
+    {
+        let w = harness
+            .manager
+            .stage()
+            .pane_widget_ref::<OrderBookWidget>(&harness.primary_pane)
+            .expect("ob");
+        assert!(w.side_scroll_offset(BookSide::Bid) > 0);
+    }
+    assert_contains_text(harness.window(), "99.50");
+
+    drag_ob_scrollbar(&mut harness, &bids_sb, -500.0);
+    {
+        let w = harness
+            .manager
+            .stage()
+            .pane_widget_ref::<OrderBookWidget>(&harness.primary_pane)
+            .expect("ob");
+        assert_eq!(w.side_scroll_offset(BookSide::Bid), 0);
+    }
+
+    let asks_mode_btn = harness
+        .manager
+        .stage()
+        .pane_widget_ref::<OrderBookWidget>(&harness.primary_pane)
+        .expect("ob")
+        .mode_button_node(OrderBookDisplayMode::AsksOnly);
+    harness.click_node(asks_mode_btn);
+    harness.pump_until_idle(60);
+    assert!(asks_sb.is_visible());
+    assert!(!bids_sb.is_visible());
+
+    let both_mode_btn = harness
+        .manager
+        .stage()
+        .pane_widget_ref::<OrderBookWidget>(&harness.primary_pane)
+        .expect("ob")
+        .mode_button_node(OrderBookDisplayMode::Both);
+    harness.click_node(both_mode_btn);
+    harness.pump_until_idle(60);
+    assert!(asks_sb.is_visible());
+    assert!(bids_sb.is_visible());
+
+    let thin = make_linear_snapshot(btc_key.clone(), 2, 100.0, 0.01, 3, 2);
+    let _ = producer_slot
+        .lock()
+        .unwrap()
+        .as_ref()
+        .unwrap()
+        .try_push(OrderBookUpdate {
+            listing: btc_key,
+            is_snapshot: true,
+            first_sequence: 2,
+            last_sequence: 2,
+            previous_sequence: None,
+            timestamp: thin.timestamp,
+            bids: thin.bids,
+            asks: thin.asks,
+        });
+    harness.pump_until(Duration::from_secs(2), |h| {
+        !h.visible_texts().iter().any(|t| t.contains("100.10"))
+    });
+    harness.pump_until_idle(60);
+    assert!(!asks_sb.is_visible());
+    assert!(!bids_sb.is_visible());
+}

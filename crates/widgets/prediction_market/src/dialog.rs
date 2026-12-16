@@ -13,7 +13,8 @@ use ui::{
         feedback::{Badge, BadgeTone, Spinner},
         input::SearchInput,
         overlay::{ModalHandle, ModalPreset, ModalShell},
-        virtual_list::{ScrollCallback, VirtualList, VirtualListModel},
+        scrollbar::OverlayScrollbarHandle,
+        virtual_list::{ScrollCallback, VirtualList, VirtualListHandle, VirtualListModel},
     },
     interaction::{EventPhase, Propagation},
     kit::{
@@ -49,6 +50,7 @@ pub enum DialogAction {
     NextPage,
     Retry,
     ScrollList(f32),
+    SetScrollY(f32),
     PickEvent {
         event: PredictionEventRef,
         title: SmolStr,
@@ -66,6 +68,9 @@ pub enum DialogPageState {
 struct MountedDialog {
     handle: ModalHandle,
     search_text_node: Option<NodeId>,
+    list_panel: Option<NodeId>,
+    list_handle: Option<VirtualListHandle>,
+    last_list_h: f32,
     ignore_dismiss: Rc<Cell<bool>>,
 }
 
@@ -82,6 +87,7 @@ pub struct PredictionEventDialog {
     mounted: Option<MountedDialog>,
     shell_dirty: bool,
     body_dirty: bool,
+    list_scroll_dirty: bool,
 }
 
 impl PredictionEventDialog {
@@ -108,7 +114,19 @@ impl PredictionEventDialog {
             mounted: None,
             shell_dirty: true,
             body_dirty: true,
+            list_scroll_dirty: false,
         }
+    }
+
+    pub fn list_scrollbar(&self) -> Option<&OverlayScrollbarHandle> {
+        self.mounted
+            .as_ref()
+            .and_then(|m| m.list_handle.as_ref())
+            .map(|h| h.scrollbar())
+    }
+
+    pub const fn list_scroll_y(&self) -> f32 {
+        self.list_scroll_y
     }
 
     pub fn current_request(&self) -> PredictionEventsQuery {
@@ -127,17 +145,20 @@ impl PredictionEventDialog {
         self.page_state = DialogPageState::Loading;
         self.list_scroll_y = 0.0;
         self.body_dirty = true;
+        self.list_scroll_dirty = false;
     }
 
     pub fn accept_page(&mut self, page: PredictionEventsPage) {
         self.page_state = DialogPageState::Ready(page);
         self.list_scroll_y = 0.0;
         self.body_dirty = true;
+        self.list_scroll_dirty = false;
     }
 
     pub fn fail(&mut self, error: PredictionMarketError) {
         self.page_state = DialogPageState::Failed(error);
         self.body_dirty = true;
+        self.list_scroll_dirty = false;
     }
 
     pub fn select_venue(&mut self, venue: VenueId) -> bool {
@@ -200,12 +221,18 @@ impl PredictionEventDialog {
 
     pub fn scroll_list(&mut self, delta_y: f32) {
         self.list_scroll_y = (self.list_scroll_y + delta_y).max(0.0);
-        self.body_dirty = true;
+        self.list_scroll_dirty = true;
+    }
+
+    pub fn set_scroll_y(&mut self, y: f32) {
+        self.list_scroll_y = y.max(0.0);
+        self.list_scroll_dirty = true;
     }
 
     pub fn mark_presentation_dirty(&mut self) {
         self.shell_dirty = true;
         self.body_dirty = true;
+        self.list_scroll_dirty = false;
     }
 
     pub fn close(&mut self, ui: &mut UiContext<'_>) {
@@ -276,10 +303,29 @@ impl PredictionEventDialog {
             self.mounted = Some(MountedDialog {
                 handle,
                 search_text_node: None,
+                list_panel: None,
+                list_handle: None,
+                last_list_h: 0.0,
                 ignore_dismiss,
             });
             self.shell_dirty = false;
             self.body_dirty = true;
+            self.list_scroll_dirty = false;
+        }
+
+        if let Some(mounted) = self.mounted.as_ref()
+            && !self.body_dirty
+            && let Some(panel) = mounted.list_panel
+            && let Some(handle) = mounted.list_handle.as_ref()
+        {
+            if !ui.window.is_alive(handle.root()) {
+                self.body_dirty = true;
+            } else if let Some(geom) = ui.window.node_geometry(panel) {
+                let h = geom.world_rect.size.height.value();
+                if h > 8.0 && (h - mounted.last_list_h).abs() > 0.5 {
+                    self.list_scroll_dirty = true;
+                }
+            }
         }
 
         if self.body_dirty
@@ -291,16 +337,76 @@ impl PredictionEventDialog {
                     .is_some_and(|node| ui.window.focused_node() == Some(node));
             }
             let body_slot = mounted.handle.body();
-            let search_node =
+            let (search_node, list_panel, list_handle, last_list_h) =
                 self.render_body(ui, body_slot, restore_focus, actions, dispatcher, lang);
             if let Some(mounted) = self.mounted.as_mut() {
                 mounted.search_text_node = search_node;
+                mounted.list_panel = list_panel;
+                mounted.list_handle = list_handle;
+                mounted.last_list_h = last_list_h;
             }
             if restore_focus && let Some(node) = search_node {
                 ui.window.focus_node(node, false);
             }
             self.body_dirty = false;
+            self.list_scroll_dirty = false;
+        } else if self.list_scroll_dirty {
+            self.sync_ready_list(ui, actions, dispatcher);
+            self.list_scroll_dirty = false;
         }
+    }
+
+    fn sync_ready_list(
+        &mut self,
+        ui: &mut UiContext<'_>,
+        actions: &DialogActionQueue,
+        dispatcher: &Dispatcher,
+    ) {
+        let Some(mounted) = self.mounted.as_mut() else {
+            return;
+        };
+        let (Some(panel), Some(handle)) = (mounted.list_panel, mounted.list_handle.as_ref()) else {
+            return;
+        };
+        if !ui.window.is_alive(handle.root()) {
+            self.body_dirty = true;
+            return;
+        }
+        let DialogPageState::Ready(page) = &self.page_state else {
+            return;
+        };
+        if page.events.is_empty() {
+            return;
+        }
+        let win_h = ui.window.viewport().height.value().max(320.0);
+        let panel_h = (win_h - 210.0).clamp(180.0, 380.0);
+        let fallback_h = (panel_h - 100.0).max(EVENT_ROW_HEIGHT * 2.0);
+        let list_h = ui
+            .window
+            .node_geometry(panel)
+            .map(|g| g.world_rect.size.height.value())
+            .filter(|&h| h > 8.0)
+            .unwrap_or(fallback_h);
+        mounted.last_list_h = list_h;
+
+        let events = page.events.clone();
+        let mut model = VirtualListModel::uniform(events.len(), px(EVENT_ROW_HEIGHT), px(list_h));
+        model.scroll_by(self.list_scroll_y);
+        self.list_scroll_y = model.scroll_y.value();
+        let selected = self.selected_event.clone();
+        handle.sync_rows(ui, &model, |ui, slot, idx| {
+            if let Some(card) = events.get(idx) {
+                mount_event_card_row(
+                    ui,
+                    slot,
+                    card,
+                    selected.as_ref() == Some(&card.event),
+                    actions,
+                    dispatcher,
+                );
+            }
+        });
+        clear_layout_cache_recursive(ui, handle.root());
     }
 
     fn render_body(
@@ -311,7 +417,17 @@ impl PredictionEventDialog {
         actions: &DialogActionQueue,
         dispatcher: &Dispatcher,
         lang: &LanguageState,
-    ) -> Option<NodeId> {
+    ) -> (
+        Option<NodeId>,
+        Option<NodeId>,
+        Option<VirtualListHandle>,
+        f32,
+    ) {
+        if let Some(mounted) = self.mounted.as_mut() {
+            mounted.list_panel = None;
+            mounted.list_handle = None;
+            mounted.last_list_h = 0.0;
+        }
         clear_children_and_cache(ui, body_slot);
 
         let win_h = ui.window.viewport().height.value().max(320.0);
@@ -436,6 +552,7 @@ impl PredictionEventDialog {
             _ => false,
         };
         let list_h = (panel_h - 100.0).max(EVENT_ROW_HEIGHT * 2.0);
+        let mut mounted_list: Option<VirtualListHandle> = None;
 
         match &self.page_state {
             DialogPageState::Loading => {
@@ -503,22 +620,33 @@ impl PredictionEventDialog {
                             wake.wake();
                         })))
                     };
+                    let scroll_to_cb: Option<ScrollCallback> = {
+                        let q = Rc::clone(actions);
+                        let wake = dispatcher.clone();
+                        Some(Rc::new(RefCell::new(move |y: f32| {
+                            q.borrow_mut().push(DialogAction::SetScrollY(y));
+                            wake.wake();
+                        })))
+                    };
 
                     let selected = self.selected_event.clone();
-                    VirtualList::new(lang.text("widget.prediction_market.select_event"))
-                        .separators(false)
-                        .mount(ui, list_panel, &model, scroll_cb, |ui, slot, idx| {
-                            if let Some(card) = events.get(idx) {
-                                mount_event_card_row(
-                                    ui,
-                                    slot,
-                                    card,
-                                    selected.as_ref() == Some(&card.event),
-                                    actions,
-                                    dispatcher,
-                                );
-                            }
-                        });
+                    let handle =
+                        VirtualList::new(lang.text("widget.prediction_market.select_event"))
+                            .separators(false)
+                            .mount(ui, list_panel, scroll_cb, scroll_to_cb);
+                    handle.sync_rows(ui, &model, |ui, slot, idx| {
+                        if let Some(card) = events.get(idx) {
+                            mount_event_card_row(
+                                ui,
+                                slot,
+                                card,
+                                selected.as_ref() == Some(&card.event),
+                                actions,
+                                dispatcher,
+                            );
+                        }
+                    });
+                    mounted_list = Some(handle);
                 }
             }
         }
@@ -574,7 +702,8 @@ impl PredictionEventDialog {
         }
 
         clear_layout_cache_recursive(ui, body_slot);
-        Some(search_text_node)
+        let list_panel_opt = mounted_list.is_some().then_some(list_panel);
+        (Some(search_text_node), list_panel_opt, mounted_list, list_h)
     }
 }
 

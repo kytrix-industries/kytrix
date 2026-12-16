@@ -60,7 +60,7 @@ pub struct ThemeConfig {
 | --- | --- | --- |
 | `none` | `0px` | `Canvas`, full-bleed split dividers, flush underline tab indicators |
 | `base` | `4px` | All rectangular containers, controls, and unified capsules (`GlassPanel`, `SectionCard`, `GlassFloating`, `GlassModal`, `InputWell`, `Control`, `FlatRow`, `Button`, `IconButton`, `SegmentedControl`, `Select`, `Combobox`, `DropdownMenu`/`ContextMenu`, `Popover`, `HoverCard`, `Tooltip`, `Kbd`, `Badge`, `AlertBanner`, `Checkbox` across all sizes, `RadioCard`, `ProgressBar`, `RatioBar`, `Toast`, `DataGrid`, Candlestick Y/X-axis capsules, `jump_pill`, sentiment status badges) |
-| `pill` | `999px` | Strictly true circles, dots, tracks, and avatars only: `Switch` track/thumb, `Radio` ring/dot, `StatusBeacon` / circular status dots, `4px` scrollbar thumb, avatar circles, `Toast` `3px` left accent bar |
+| `pill` | `999px` | Strictly true circles, dots, tracks, and avatars only: `Switch` track/thumb, `Radio` ring/dot, `StatusBeacon` / circular status dots, `3px -> 6px` floating `OverlayScrollbar` thumb, avatar circles, `Toast` `3px` left accent bar |
 
 ### 3.3 `SpacingTokens` (`theme.spacing.*`)
 

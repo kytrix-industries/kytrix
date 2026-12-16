@@ -154,7 +154,7 @@ pub fn render_body(ctx: &mut UiContext<'_>, body_slot: NodeId, args: BodyRenderA
             .min_size(px(0.0), px(0.0)),
         ..ScrollArea::new()
     };
-    let (_, viewport) = scroll.mount(ctx, root);
+    let viewport = scroll.mount(ctx, root).viewport();
 
     let wrap = ctx.mount_box(
         viewport,

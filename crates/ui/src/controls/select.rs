@@ -778,26 +778,16 @@ fn open_select_popup(rt: &Rc<SelectRt>, window: &mut Window, from_kb: bool) {
                 sync_select_open(win, &rt_dis, false);
             })),
         );
-        let (_, vp) = ScrollArea::new()
-            .always_visible(true)
+        let vp = ScrollArea::new()
             .layout(
                 ls().column()
                     .width_percent(1.0)
                     .max_size(px(popup_w), px(max_h - 8.0)),
             )
-            .mount(&mut ctx, list);
-        let items_col = ctx.mount_box_plain(
-            vp,
-            ls().column()
-                .width_percent(1.0)
-                .padding(LogicalEdges::new(
-                    px(0.0),
-                    px(0.0),
-                    rt.theme.spacing.sm,
-                    px(0.0),
-                ))
-                .gap(px(0.0), px(2.0)),
-        );
+            .mount(&mut ctx, list)
+            .viewport();
+        let items_col =
+            ctx.mount_box_plain(vp, ls().column().width_percent(1.0).gap(px(0.0), px(2.0)));
         if rt.anim {
             OverlayTransition::animate_enter(&mut ctx, list, overlay_dir(rt.popup_side));
         }
@@ -1349,26 +1339,16 @@ fn open_combobox_popup(rt: &Rc<ComboboxRt>, window: &mut Window) {
             .size(ControlSize::Sm)
             .mount(&mut ctx, panel);
         let list_max_h = (max_h - 44.0).max(60.0);
-        let (_, vp) = ScrollArea::new()
-            .always_visible(true)
+        let vp = ScrollArea::new()
             .layout(
                 ls().column()
                     .width_percent(1.0)
                     .max_size(px(popup_w), px(list_max_h)),
             )
-            .mount(&mut ctx, panel);
-        let list_col = ctx.mount_box_plain(
-            vp,
-            ls().column()
-                .width_percent(1.0)
-                .padding(LogicalEdges::new(
-                    px(0.0),
-                    px(0.0),
-                    rt.theme.spacing.sm,
-                    px(0.0),
-                ))
-                .gap(px(0.0), px(2.0)),
-        );
+            .mount(&mut ctx, panel)
+            .viewport();
+        let list_col =
+            ctx.mount_box_plain(vp, ls().column().width_percent(1.0).gap(px(0.0), px(2.0)));
         let st_node = search_handle.text_node();
         let clear_node = search_handle.clear_button();
         let query_cell = Rc::new(RefCell::new(String::new()));

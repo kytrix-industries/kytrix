@@ -9,7 +9,7 @@ use ui::{
     controls::{
         button::{ButtonTone, IconButton},
         feedback::{Badge, BadgeTone},
-        virtual_list::{ScrollCallback, VirtualList, VirtualListModel},
+        virtual_list::{ScrollCallback, VirtualList, VirtualListHandle, VirtualListModel},
     },
     kit::{
         context::UiContext,
@@ -39,7 +39,9 @@ pub enum UiAction {
     SubmitAddAddress,
     DeleteAddress(SmolStr),
     ScrollFeed(f32),
+    SetScrollY(f32),
     ScrollDialogAddresses(f32),
+    SetDialogScrollY(f32),
     CopyText(SmolStr),
     OpenUrl(SmolStr),
 }
@@ -147,6 +149,7 @@ pub struct FeedRenderState<'a> {
     pub viewport_height: LogicalPx,
     pub time_zone: UtcOffset,
     pub flash_event_id: Option<&'a str>,
+    pub list_handle: &'a mut Option<VirtualListHandle>,
     pub actions: &'a UiActionQueue,
     pub dispatcher: &'a Dispatcher,
     pub lang: &'a LanguageState,
@@ -161,22 +164,11 @@ pub fn render_feed(ctx: &mut UiContext<'_>, state: FeedRenderState<'_>) {
         viewport_height,
         time_zone,
         flash_event_id,
+        list_handle,
         actions,
         dispatcher,
         lang,
     } = state;
-
-    clear_children_and_layout_cache(ctx, body_slot);
-
-    let root = ctx.mount_box(
-        body_slot,
-        LayoutStyle::default()
-            .column()
-            .fill()
-            .min_size(px(0.0), px(0.0))
-            .overflow_hidden(),
-        VisualStyle::default(),
-    );
 
     let mut model = VirtualListModel::uniform(
         feed.len(),
@@ -190,17 +182,6 @@ pub fn render_feed(ctx: &mut UiContext<'_>, state: FeedRenderState<'_>) {
         *scroll_y = model.scroll_y.value();
     }
 
-    let on_scroll: Option<ScrollCallback> = if feed.is_empty() {
-        None
-    } else {
-        let queue = Rc::clone(actions);
-        let wake = dispatcher.clone();
-        Some(Rc::new(RefCell::new(move |delta_y: f32| {
-            queue.borrow_mut().push(UiAction::ScrollFeed(delta_y));
-            wake.wake();
-        })))
-    };
-
     let row_env = TransferRowEnv {
         monitored,
         time_zone,
@@ -212,10 +193,12 @@ pub fn render_feed(ctx: &mut UiContext<'_>, state: FeedRenderState<'_>) {
         lang,
     };
 
-    VirtualList::new(lang.text("widget.ethereum_wallet.scroll_transfers"))
-        .separators(true)
-        .empty_title(lang.text("common.no_data"))
-        .mount(ctx, root, &model, on_scroll, |ctx, slot, index| {
+    if let Some(handle) = list_handle
+        .as_ref()
+        .filter(|h| ctx.window.is_alive(h.root()))
+    {
+        handle.sync_theme(ctx.window, &ctx.theme);
+        handle.sync_rows(ctx, &model, |ctx, slot, index| {
             let Some(item) = feed.get(index) else {
                 return;
             };
@@ -227,6 +210,56 @@ pub fn render_feed(ctx: &mut UiContext<'_>, state: FeedRenderState<'_>) {
                 &row_env,
             );
         });
+        clear_subtree_layout_cache(ctx, body_slot);
+        return;
+    }
+
+    clear_children_and_layout_cache(ctx, body_slot);
+
+    let root = ctx.mount_box(
+        body_slot,
+        LayoutStyle::default()
+            .column()
+            .fill()
+            .min_size(px(0.0), px(0.0))
+            .overflow_hidden(),
+        VisualStyle::default(),
+    );
+
+    let on_scroll: Option<ScrollCallback> = {
+        let queue = Rc::clone(actions);
+        let wake = dispatcher.clone();
+        Some(Rc::new(RefCell::new(move |delta_y: f32| {
+            queue.borrow_mut().push(UiAction::ScrollFeed(delta_y));
+            wake.wake();
+        })))
+    };
+    let on_scroll_to: Option<ScrollCallback> = {
+        let queue = Rc::clone(actions);
+        let wake = dispatcher.clone();
+        Some(Rc::new(RefCell::new(move |next_y: f32| {
+            queue.borrow_mut().push(UiAction::SetScrollY(next_y));
+            wake.wake();
+        })))
+    };
+
+    let handle = VirtualList::new(lang.text("widget.ethereum_wallet.scroll_transfers"))
+        .separators(true)
+        .empty_title(lang.text("common.no_data"))
+        .mount(ctx, root, on_scroll, on_scroll_to);
+    handle.sync_rows(ctx, &model, |ctx, slot, index| {
+        let Some(item) = feed.get(index) else {
+            return;
+        };
+        render_transfer_row(
+            ctx,
+            slot,
+            item,
+            flash_event_id == Some(item.event_id.as_str()),
+            &row_env,
+        );
+    });
+    *list_handle = Some(handle);
 
     clear_subtree_layout_cache(ctx, body_slot);
 }

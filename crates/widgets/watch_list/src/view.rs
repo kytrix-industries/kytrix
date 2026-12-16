@@ -19,6 +19,7 @@ use ui::{
         input::TextInput,
         menu::{ContextMenu, MenuEntry, MenuHandle, MenuItem},
         overlay::{HoverCard, PersistentHoverCardHandle, Popover, PopoverHandle},
+        scrollbar::{OverlayScrollbar, OverlayScrollbarHandle},
     },
     event::PointerButton,
     interaction::{EventPhase, PopupAlign, PopupId, PopupSide, Propagation, RoutedEvent},
@@ -217,6 +218,7 @@ pub enum ViewAction {
     BeginDrag,
     FinishDrag(LogicalPoint),
     Scroll(f32),
+    SetScrollPx(f32),
     ContextPin(UniverseId),
     ContextMoveTo(UniverseId, usize),
     ContextCopyTo(UniverseId, usize),
@@ -231,6 +233,7 @@ pub enum ViewAction {
 #[derive(Clone, Copy, Debug)]
 pub struct RowSyncOptions {
     pub scroll_offset: usize,
+    pub scroll_offset_px: f32,
     pub cap: usize,
     pub allow_flash: bool,
     pub force_styles: bool,
@@ -358,6 +361,7 @@ pub struct WatchListView {
     last_empty_notice: SmolStr,
     rows: Vec<RowSlotDom>,
     hover_drag: HoverDragDom,
+    scrollbar: OverlayScrollbarHandle,
     footer_divider: NodeId,
     footer_bar: NodeId,
     breadth_up_label: NodeId,
@@ -556,6 +560,13 @@ impl WatchListView {
             Rc::clone(&dragging_active),
         );
 
+        let act_scroll = Rc::clone(&actions);
+        let scrollbar = OverlayScrollbar::vertical().mount(ui, table_slot, move |next_px| {
+            act_scroll
+                .borrow_mut()
+                .push(ViewAction::SetScrollPx(next_px));
+        });
+
         let footer_divider = mount_divider(ui, body_root, p.divider);
         let footer_bar = ui.mount_surface(
             body_root,
@@ -714,6 +725,7 @@ impl WatchListView {
             last_empty_notice: SmolStr::new_static(""),
             rows: Vec::with_capacity(32),
             hover_drag,
+            scrollbar,
             footer_divider,
             footer_bar,
             breadth_up_label,
@@ -761,6 +773,10 @@ impl WatchListView {
 
     pub const fn table_slot(&self) -> NodeId {
         self.table_slot
+    }
+
+    pub const fn table_scrollbar(&self) -> &OverlayScrollbarHandle {
+        &self.scrollbar
     }
 
     pub const fn is_renaming(&self) -> bool {
@@ -1331,6 +1347,7 @@ impl WatchListView {
     ) {
         let RowSyncOptions {
             scroll_offset,
+            scroll_offset_px,
             cap,
             allow_flash,
             force_styles,
@@ -1346,6 +1363,7 @@ impl WatchListView {
         self.last_eff_row_h = eff_row_h;
         self.last_logical_row_h = logical_h;
         self.sync_overlay_heights(ui.window, eff_row_h, hairline);
+        self.scrollbar.sync_theme(ui.window, &theme);
 
         let target_slots = cap.max(1);
         while self.rows.len() < target_slots {
@@ -1466,6 +1484,23 @@ impl WatchListView {
             has_rect,
             force_styles,
         );
+
+        let table_h = slot_rect.size.height.value();
+        if !has_rect || table_h <= 0.5 {
+            self.scrollbar.sync(ui.window, 0.0, 0.0, 0.0);
+        } else {
+            let effective_vp_len = if cap > 0 {
+                cap as f32 * eff_row_h
+            } else {
+                table_h
+            };
+            self.scrollbar.sync(
+                ui.window,
+                effective_vp_len,
+                projected.len() as f32 * eff_row_h,
+                scroll_offset_px,
+            );
+        }
     }
 
     fn sync_overlay_heights(&mut self, window: &mut Window, eff_row_h: f32, hairline: f32) {
@@ -2051,6 +2086,7 @@ impl WatchListView {
         let eff_row_h = effective_row_height(ui.window, &theme);
         let hairline = snap_hairline_px(1.0, ui.window.scale().value().max(1.0));
         self.sync_overlay_heights(ui.window, eff_row_h, hairline);
+        self.scrollbar.sync_theme(ui.window, &theme);
         for slot in &mut self.rows {
             let _ = ui
                 .window

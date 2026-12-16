@@ -1313,6 +1313,45 @@ fn wheel_scroll_direction_is_consistent_across_overview_detail_and_dialog() {
     assert!(
         find_node_by_a11y(harness.window(), accesskit::Role::Group, first_hex.as_str()).is_some()
     );
+    let overview_list_after = harness
+        .dom_nodes()
+        .into_iter()
+        .find(|n| n.visible && n.a11y_role == Some(accesskit::Role::List))
+        .expect("persistent overview virtual list");
+    assert_eq!(overview_list_after.id, list_node.id);
+
+    let mut ov_thumb = None;
+    let mut ov_hit = None;
+    for c in harness.window().children(list_node.id) {
+        let m = harness.window().node_motion(c);
+        if let Some(r) = m.rect_override()
+            && r[2] > 0.5
+            && r[3] > 0.5
+        {
+            if m.opacity.is_some() {
+                ov_thumb = Some(r);
+            } else {
+                ov_hit = Some(r);
+            }
+        }
+    }
+    let tr = ov_thumb.expect("hyperliquid overview 3px thumb");
+    let hr = ov_hit.expect("hyperliquid overview hit target");
+    assert!((tr[2] - 3.0).abs() < 0.2, "rest thumb width must be 3px");
+    harness.drag(
+        (hr[0] + hr[2] * 0.5, hr[1] + hr[3] * 0.5),
+        (hr[0] + hr[2] * 0.5, hr[1] + hr[3] * 0.5 + 300.0),
+        6,
+    );
+    harness.pump_frames(4, 16.6);
+    assert!(
+        find_node_by_a11y(harness.window(), accesskit::Role::Group, last_hex.as_str()).is_some()
+    );
+    harness.wheel_px(lx, ly, 0.0, -5000.0, Modifiers::empty());
+    harness.pump_frames(3, 16.6);
+    assert!(
+        find_node_by_a11y(harness.window(), accesskit::Role::Group, first_hex.as_str()).is_some()
+    );
 
     let first_card =
         find_node_by_a11y(harness.window(), accesskit::Role::Group, first_hex.as_str())
@@ -1337,11 +1376,55 @@ fn wheel_scroll_direction_is_consistent_across_overview_detail_and_dialog() {
     harness.pump_frames(3, 16.6);
     assert_contains_text(harness.window(), "5,001");
     assert_not_contains_text(harness.window(), "5,040");
+    assert_eq!(
+        find_node_by_a11y(harness.window(), accesskit::Role::Grid, "data grid")
+            .expect("persistent detail grid")
+            .id,
+        grid_node.id
+    );
 
     harness.wheel_px(gx, gy, 0.0, -5000.0, Modifiers::empty());
     harness.pump_frames(3, 16.6);
     assert_contains_text(harness.window(), "5,040");
     assert_not_contains_text(harness.window(), "5,001");
+
+    let grid_body_host = harness
+        .window()
+        .children(grid_node.id)
+        .into_iter()
+        .last()
+        .expect("detail grid body_host");
+    let mut dg_thumb = None;
+    let mut dg_hit = None;
+    for c in harness.window().children(grid_body_host) {
+        let m = harness.window().node_motion(c);
+        if let Some(r) = m.rect_override()
+            && r[2] > 0.5
+            && r[3] > 0.5
+        {
+            if m.opacity.is_some() {
+                dg_thumb = Some(r);
+            } else {
+                dg_hit = Some(r);
+            }
+        }
+    }
+    let dg_tr = dg_thumb.expect("hyperliquid detail grid 3px thumb");
+    let dg_hr = dg_hit.expect("hyperliquid detail grid hit target");
+    assert!((dg_tr[2] - 3.0).abs() < 0.2, "rest thumb width must be 3px");
+    harness.drag(
+        (dg_hr[0] + dg_hr[2] * 0.5, dg_hr[1] + dg_hr[3] * 0.5),
+        (dg_hr[0] + dg_hr[2] * 0.5, dg_hr[1] + dg_hr[3] * 0.5 + 300.0),
+        6,
+    );
+    harness.pump_frames(4, 16.6);
+    assert_contains_text(harness.window(), "5,001");
+    assert_eq!(
+        find_node_by_a11y(harness.window(), accesskit::Role::Grid, "data grid")
+            .expect("persistent detail grid after thumb drag")
+            .id,
+        grid_node.id
+    );
 
     harness.click_a11y(accesskit::Role::Button, "Back to overview");
     harness.pump_until(Duration::from_secs(2), |h| {
@@ -1361,11 +1444,23 @@ fn wheel_scroll_direction_is_consistent_across_overview_detail_and_dialog() {
         )
         .is_some()
     });
+    assert!(harness.pump_until_idle(60).idle);
 
+    let dialog_panel = find_node_by_a11y(
+        harness.window(),
+        accesskit::Role::Dialog,
+        "Manage monitored addresses",
+    )
+    .expect("dialog panel");
     let dialog_list = harness
         .dom_nodes()
         .into_iter()
-        .rfind(|n| n.visible && n.a11y_role == Some(accesskit::Role::List))
+        .find(|n| {
+            n.visible
+                && n.a11y_role == Some(accesskit::Role::List)
+                && n.x >= dialog_panel.x
+                && n.x + n.width <= dialog_panel.x + dialog_panel.width
+        })
         .expect("dialog address list");
     let dx = dialog_list.x + dialog_list.width * 0.5;
     let dy = dialog_list.y + dialog_list.height * 0.5;
@@ -1375,8 +1470,68 @@ fn wheel_scroll_direction_is_consistent_across_overview_detail_and_dialog() {
     harness.wheel_px(dx, dy, 0.0, 5000.0, Modifiers::empty());
     harness.pump_frames(3, 16.6);
     assert_contains_text(harness.window(), &last_hex[..10]);
+    assert_eq!(
+        harness
+            .dom_nodes()
+            .into_iter()
+            .find(|n| {
+                n.visible
+                    && n.a11y_role == Some(accesskit::Role::List)
+                    && n.x >= dialog_panel.x
+                    && n.x + n.width <= dialog_panel.x + dialog_panel.width
+            })
+            .expect("persistent dialog list")
+            .id,
+        dialog_list.id
+    );
 
     harness.wheel_px(dx, dy, 0.0, -5000.0, Modifiers::empty());
     harness.pump_frames(3, 16.6);
     assert_contains_text(harness.window(), &first_hex[..10]);
+
+    let mut dlg_thumb = None;
+    let mut dlg_hit = None;
+    for c in harness.window().children(dialog_list.id) {
+        let m = harness.window().node_motion(c);
+        if let Some(r) = m.rect_override()
+            && r[2] > 0.5
+            && r[3] > 0.5
+        {
+            if m.opacity.is_some() {
+                dlg_thumb = Some(r);
+            } else {
+                dlg_hit = Some(r);
+            }
+        }
+    }
+    let dlg_tr = dlg_thumb.expect("hyperliquid dialog 3px thumb");
+    let dlg_hr = dlg_hit.expect("hyperliquid dialog hit target");
+    assert!(
+        (dlg_tr[2] - 3.0).abs() < 0.2,
+        "rest thumb width must be 3px"
+    );
+    harness.drag(
+        (dlg_hr[0] + dlg_hr[2] * 0.5, dlg_hr[1] + dlg_hr[3] * 0.5),
+        (
+            dlg_hr[0] + dlg_hr[2] * 0.5,
+            dlg_hr[1] + dlg_hr[3] * 0.5 + 200.0,
+        ),
+        6,
+    );
+    harness.pump_frames(4, 16.6);
+    assert_contains_text(harness.window(), &last_hex[..10]);
+    assert_eq!(
+        harness
+            .dom_nodes()
+            .into_iter()
+            .find(|n| {
+                n.visible
+                    && n.a11y_role == Some(accesskit::Role::List)
+                    && n.x >= dialog_panel.x
+                    && n.x + n.width <= dialog_panel.x + dialog_panel.width
+            })
+            .expect("persistent dialog list after thumb drag")
+            .id,
+        dialog_list.id
+    );
 }

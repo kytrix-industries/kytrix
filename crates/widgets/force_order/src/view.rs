@@ -21,6 +21,7 @@ use ui::{
         input::TextInput,
         menu::{ContextMenu, DropdownMenu, MenuEntry, MenuHandle, MenuItem},
         overlay::{HoverCard, PersistentHoverCardHandle, Popover, PopoverHandle},
+        scrollbar::{OverlayScrollbar, OverlayScrollbarHandle},
         select::{Select, SelectOption, SelectTone},
     },
     event::{KeyCode, PointerButton},
@@ -180,6 +181,7 @@ pub enum ViewAction {
     SelectMinNotional(MinNotionalFilter),
     SelectStatsWindow(StatsTimeWindow),
     Scroll(StreamLane, f32),
+    SetScroll(StreamLane, usize),
     JumpToLatest(StreamLane),
     HoverMove(StreamLane, LogicalPoint),
     HoverLeave(StreamLane),
@@ -264,6 +266,8 @@ struct StreamPool {
     hover_slot: Option<usize>,
     rows_layer: NodeId,
     jump_pill: JumpPillDom,
+    scrollbar: OverlayScrollbarHandle,
+    row_h_cell: Rc<Cell<f32>>,
     rows: Vec<RowSlotDom>,
     visible_count: usize,
     last_rect: LogicalRect,
@@ -1077,6 +1081,10 @@ impl ForceOrderView {
 
     pub fn lane_jump_pill(&self, lane: StreamLane) -> NodeId {
         self.pool(lane).jump_pill.button
+    }
+
+    pub fn lane_scrollbar(&self, lane: StreamLane) -> &OverlayScrollbarHandle {
+        &self.pool(lane).scrollbar
     }
 
     pub fn lane_row_node(&self, lane: StreamLane, slot: usize) -> Option<NodeId> {
@@ -3141,7 +3149,19 @@ fn mount_stream_pool(
     );
     ui.window.set_pointer_transparent(rows_layer, true);
 
-    let jump_pill = mount_jump_pill(ui, slot, lane, split_mode, lang, actions);
+    let jump_pill = mount_jump_pill(ui, slot, lane, split_mode, lang, Rc::clone(&actions));
+
+    let eff_row_h = effective_row_height(ui.window, &ui.theme);
+    let row_h_cell = Rc::new(Cell::new(eff_row_h));
+    let row_h_cb = Rc::clone(&row_h_cell);
+    let act_scroll = actions;
+    let scrollbar = OverlayScrollbar::vertical().mount(ui, slot, move |next_off| {
+        let row_h = row_h_cb.get().max(1.0);
+        let row_idx = (next_off / row_h).round().max(0.0) as usize;
+        act_scroll
+            .borrow_mut()
+            .push(ViewAction::SetScroll(lane, row_idx));
+    });
 
     StreamPool {
         lane,
@@ -3152,11 +3172,13 @@ fn mount_stream_pool(
         hover_slot: None,
         rows_layer,
         jump_pill,
+        scrollbar,
+        row_h_cell,
         rows: Vec::with_capacity(32),
         visible_count: 0,
         last_rect: LogicalRect::ZERO,
         last_logical_row_h: logical_row_height(&ui.theme),
-        last_eff_row_h: effective_row_height(ui.window, &ui.theme),
+        last_eff_row_h: eff_row_h,
         width_tier,
         split_show_time,
         shown,
@@ -3525,6 +3547,7 @@ fn sync_stream_pool(
     } = params;
     let logical_h = logical_row_height(theme);
     let eff_row_h = effective_row_height(ui.window, theme);
+    pool.row_h_cell.set(eff_row_h);
     let bar_inset = row_inset_logical(ui.window);
     ensure_pool_capacity(ui, theme, pool, cap, logical_h);
 
@@ -3854,6 +3877,23 @@ fn sync_stream_pool(
         missed_live_count,
         force_styles,
     );
+
+    let slot_h = slot_rect.size.height.value();
+    if !pool.shown || slot_h <= 0.5 {
+        pool.scrollbar.sync(ui.window, 0.0, 0.0, 0.0);
+    } else {
+        let effective_vp_len = if cap > 0 {
+            cap as f32 * eff_row_h
+        } else {
+            slot_h
+        };
+        pool.scrollbar.sync(
+            ui.window,
+            effective_vp_len,
+            rows.len() as f32 * eff_row_h,
+            scroll_offset as f32 * eff_row_h,
+        );
+    }
 }
 
 fn apply_slot_flash(
@@ -4011,9 +4051,12 @@ fn clear_stream_pool(window: &mut Window, theme: &Theme, pool: &mut StreamPool) 
     hide_overlay_pair(window, &mut pool.hover);
     pool.hover_slot = None;
     hide_jump_pill(window, theme, &mut pool.jump_pill);
+    pool.scrollbar.sync(window, 0.0, 0.0, 0.0);
 }
 
 fn restyle_stream_pool(window: &mut Window, theme: &Theme, pool: &mut StreamPool, row_h: f32) {
+    pool.row_h_cell.set(effective_row_height(window, theme));
+    pool.scrollbar.sync_theme(window, theme);
     let lay = data_row_layout(row_h, pool.split_mode);
     for slot in &mut pool.rows {
         let _ = window.set_layout_style(slot.row_node, lay.clone());

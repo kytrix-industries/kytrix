@@ -608,10 +608,9 @@ fn bench_render_and_finance(c: &mut Criterion) {
                 let root = w.root();
                 w.clear_children(root);
                 let mut ctx = UiContext::new(w, theme.clone());
-                let grid = DataGrid::new(cols.clone());
-                let (_, range, rows) = grid.mount_virtual_with(
+                let grid = DataGrid::new(cols.clone()).mount(&mut ctx, root);
+                let (range, rows) = grid.sync_rows(
                     &mut ctx,
-                    root,
                     &model,
                     |_| DataGridRowKind::Cells,
                     |ctx, cell, r, c, _| {

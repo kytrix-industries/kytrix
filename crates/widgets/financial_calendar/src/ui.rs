@@ -9,7 +9,7 @@ use ui::{
         select::{Select, SelectOption, SelectTone},
     },
     finance::data_grid::{
-        DataGrid, DataGridModel, DataGridRowKind, GridColumn, GridScrollCallback,
+        DataGrid, DataGridHandle, DataGridModel, DataGridRowKind, GridColumn, GridScrollCallback,
     },
     kit::{
         context::UiContext,
@@ -57,6 +57,7 @@ pub enum UiAction {
     SelectCountry(usize),
     ResetFilters,
     ScrollDelta(f32),
+    SetScrollY(f32),
 }
 
 pub type UiActionQueue = Rc<RefCell<Vec<UiAction>>>;
@@ -265,6 +266,7 @@ pub struct GridRender<'a> {
     pub scroll_y: &'a mut f32,
     pub viewport_height: LogicalPx,
     pub time_zone: UtcOffset,
+    pub grid_handle: &'a mut Option<DataGridHandle>,
     pub actions: &'a UiActionQueue,
     pub dispatcher: &'a Dispatcher,
     pub lang: &'a LanguageState,
@@ -510,10 +512,59 @@ pub fn render_grid(ctx: &mut UiContext<'_>, state: GridRender<'_>) {
         scroll_y,
         viewport_height,
         time_zone,
+        grid_handle,
         actions,
         dispatcher,
         lang,
     } = state;
+
+    let empty = table.is_empty();
+    let row_count = if empty { 1 } else { table.len() };
+    let row_height = ctx.theme.chrome.row_height;
+    let mut model = DataGridModel::uniform(row_count, row_height, viewport_height);
+    if empty {
+        *scroll_y = 0.0;
+    } else {
+        model.scroll_to(px(*scroll_y));
+        *scroll_y = model.scroll_y.value();
+    }
+
+    let translate = lang.translate();
+    let empty_notice = lang.text(table.empty_message_key());
+
+    if let Some(handle) = grid_handle
+        .as_ref()
+        .filter(|h| ctx.window.is_alive(h.root()))
+    {
+        handle.sync_theme(ctx.window, &ctx.theme);
+        handle.sync_rows(
+            ctx,
+            &model,
+            |row_idx| {
+                if empty {
+                    return DataGridRowKind::SpanNotice(empty_notice.clone());
+                }
+                match table.row(row_idx) {
+                    Some(CalendarRow::Day(date)) => {
+                        DataGridRowKind::SpanHeader(day_label_text(date, translate))
+                    }
+                    Some(CalendarRow::Event(_)) | None => DataGridRowKind::Cells,
+                }
+            },
+            |ui, cell, row_idx, col_idx, _| {
+                if empty {
+                    return;
+                }
+                let Some(event) = table.event(row_idx) else {
+                    return;
+                };
+                render_event_cell(ui, cell, event, col_idx, time_zone, lang);
+            },
+        );
+        clear_subtree_layout_cache(ctx, grid_slot);
+        return;
+    }
+
     clear_children_and_layout_cache(ctx, grid_slot);
 
     let columns = vec![
@@ -533,20 +584,7 @@ pub fn render_grid(ctx: &mut UiContext<'_>, state: GridRender<'_>) {
         GridColumn::new("name", lang.text("widget.financial_calendar.name"), 1.0),
     ];
 
-    let empty = table.is_empty();
-    let row_count = if empty { 1 } else { table.len() };
-    let row_height = ctx.theme.chrome.row_height;
-    let mut model = DataGridModel::uniform(row_count, row_height, viewport_height);
-    if empty {
-        *scroll_y = 0.0;
-    } else {
-        model.scroll_to(px(*scroll_y));
-        *scroll_y = model.scroll_y.value();
-    }
-
-    let on_scroll: Option<GridScrollCallback> = if empty {
-        None
-    } else {
+    let on_scroll: Option<GridScrollCallback> = {
         let queue = Rc::clone(actions);
         let wake = dispatcher.clone();
         Some(Rc::new(RefCell::new(move |delta_y: f32| {
@@ -554,13 +592,27 @@ pub fn render_grid(ctx: &mut UiContext<'_>, state: GridRender<'_>) {
             wake.wake();
         })))
     };
+    let on_scroll_to: Option<GridScrollCallback> = {
+        let queue = Rc::clone(actions);
+        let wake = dispatcher.clone();
+        Some(Rc::new(RefCell::new(move |next_y: f32| {
+            queue.borrow_mut().push(UiAction::SetScrollY(next_y));
+            wake.wake();
+        })))
+    };
 
-    let translate = lang.translate();
-    let empty_notice = lang.text(table.empty_message_key());
-    let grid = DataGrid::new(columns).on_scroll(on_scroll);
-    let (grid_root, _, _) = grid.mount_virtual_with(
+    let handle = DataGrid::new(columns)
+        .on_scroll(on_scroll)
+        .on_scroll_to(on_scroll_to)
+        .mount(ctx, grid_slot);
+    ctx.set_a11y(
+        handle.root(),
+        accesskit::Role::Grid,
+        lang.text("widget.names.financial_calendar"),
+        None,
+    );
+    handle.sync_rows(
         ctx,
-        grid_slot,
         &model,
         |row_idx| {
             if empty {
@@ -583,13 +635,7 @@ pub fn render_grid(ctx: &mut UiContext<'_>, state: GridRender<'_>) {
             render_event_cell(ui, cell, event, col_idx, time_zone, lang);
         },
     );
-
-    ctx.set_a11y(
-        grid_root,
-        accesskit::Role::Grid,
-        lang.text("widget.names.financial_calendar"),
-        None,
-    );
+    *grid_handle = Some(handle);
 
     clear_subtree_layout_cache(ctx, grid_slot);
 }

@@ -1,16 +1,20 @@
 use std::{cell::RefCell, rc::Rc};
 
 use ahash::AHashMap;
+use i18n::Locale;
 use smol_str::{SmolStr, format_smolstr};
 use ui::{
     color::Color,
     controls::{
         button::{ButtonTone, IconButton, SegmentedControl, SegmentedOption},
         feedback::{Badge, BadgeTone},
-        virtual_list::{ScrollCallback, VirtualList, VirtualListModel},
+        virtual_list::{ScrollCallback, VirtualList, VirtualListHandle, VirtualListModel},
     },
     finance::{
-        data_grid::{DataGrid, DataGridModel, DataGridRowKind, GridColumn, GridScrollCallback},
+        data_grid::{
+            DataGrid, DataGridHandle, DataGridModel, DataGridRowKind, GridColumn,
+            GridScrollCallback,
+        },
         numeric::NumericText,
     },
     kit::{context::UiContext, icon::IconName},
@@ -46,9 +50,12 @@ pub enum UiAction {
     FilterSelector(SmolStr),
     ToggleIndex(FinancialIndexTopic),
     ScrollSelectorCategories(f32),
+    SetSelectorCategoriesScrollY(f32),
     ScrollSelectorList(f32),
+    SetSelectorListScrollY(f32),
     SetMode(FinancialIndexDisplayMode),
     ScrollBody(f32),
+    SetBodyScrollY(f32),
 }
 
 pub type UiActionQueue = Rc<RefCell<Vec<UiAction>>>;
@@ -125,37 +132,43 @@ pub fn render_toolbar(
     clear_subtree_layout_cache(ctx, header_slots.trailing);
 }
 
+pub enum BodyHandle {
+    Grid(VirtualListHandle),
+    Table(DataGridHandle, Locale),
+}
+
 pub struct BodyRenderState<'a> {
     pub selection: &'a [SelectedFinancialIndex],
     pub quotes: &'a AHashMap<FinancialIndexTopic, FinancialIndexQuote>,
     pub mode: FinancialIndexDisplayMode,
     pub scroll_y: &'a mut f32,
     pub pending_flashes: &'a AHashMap<FinancialIndexTopic, FinancialIndexDirection>,
+    pub body_handle: &'a mut Option<BodyHandle>,
     pub actions: &'a UiActionQueue,
     pub dispatcher: &'a Dispatcher,
     pub lang: &'a LanguageState,
 }
 
 pub fn render_body(ctx: &mut UiContext<'_>, body_slot: NodeId, state: &mut BodyRenderState<'_>) {
-    clear_children_and_layout_cache(ctx, body_slot);
-
-    let root = ctx.mount_box(
-        body_slot,
-        LayoutStyle::default()
-            .column()
-            .fill()
-            .min_size(px(0.0), px(0.0))
-            .overflow_hidden(),
-        VisualStyle::default(),
-    );
-    ctx.set_a11y(
-        root,
-        accesskit::Role::Region,
-        state.lang.text("widget.names.financial_index"),
-        None,
-    );
-
     if state.selection.is_empty() {
+        *state.body_handle = None;
+        clear_children_and_layout_cache(ctx, body_slot);
+
+        let root = ctx.mount_box(
+            body_slot,
+            LayoutStyle::default()
+                .column()
+                .fill()
+                .min_size(px(0.0), px(0.0))
+                .overflow_hidden(),
+            VisualStyle::default(),
+        );
+        ctx.set_a11y(
+            root,
+            accesskit::Role::Region,
+            state.lang.text("widget.names.financial_index"),
+            None,
+        );
         clear_subtree_layout_cache(ctx, body_slot);
         return;
     }
@@ -174,10 +187,10 @@ pub fn render_body(ctx: &mut UiContext<'_>, body_slot: NodeId, state: &mut BodyR
 
     match state.mode {
         FinancialIndexDisplayMode::Grid => {
-            render_grid(ctx, root, viewport_w, viewport_h, state);
+            render_grid(ctx, body_slot, viewport_w, viewport_h, state);
         }
         FinancialIndexDisplayMode::Table => {
-            render_table(ctx, root, viewport_h, state);
+            render_table(ctx, body_slot, viewport_h, state);
         }
     }
 
@@ -186,7 +199,7 @@ pub fn render_body(ctx: &mut UiContext<'_>, body_slot: NodeId, state: &mut BodyR
 
 fn render_grid(
     ctx: &mut UiContext<'_>,
-    parent: NodeId,
+    body_slot: NodeId,
     viewport_w: f32,
     viewport_h: f32,
     state: &mut BodyRenderState<'_>,
@@ -201,26 +214,6 @@ fn render_grid(
     model.scroll_by(*state.scroll_y);
     *state.scroll_y = model.scroll_y.value();
 
-    let on_scroll: Option<ScrollCallback> = {
-        let actions = Rc::clone(state.actions);
-        let dispatcher = state.dispatcher.clone();
-        Some(Rc::new(RefCell::new(move |delta_y: f32| {
-            actions.borrow_mut().push(UiAction::ScrollBody(delta_y));
-            dispatcher.wake();
-        })))
-    };
-
-    let list_wrap = ctx.mount_box(
-        parent,
-        LayoutStyle::default()
-            .column()
-            .fill()
-            .min_size(px(0.0), px(0.0))
-            .padding(LogicalEdges::xy(px(0.0), px(4.0)))
-            .overflow_hidden(),
-        VisualStyle::default(),
-    );
-
     let selection = state.selection;
     let quotes = state.quotes;
     let pending_flashes = state.pending_flashes;
@@ -233,43 +226,96 @@ fn render_grid(
         .saturating_add(max_on_screen)
         .min(visible_range.end);
 
-    VirtualList::new(lang.text("widget.names.financial_index"))
-        .separators(false)
-        .mount(ctx, list_wrap, &model, on_scroll, |ctx, slot, line_idx| {
-            let row = ctx.mount_box(
-                slot,
-                LayoutStyle::default()
-                    .row()
-                    .width_percent(1.0)
-                    .height(px(GRID_LINE_HEIGHT))
-                    .padding(LogicalEdges::xy(px(10.0), px(4.0)))
-                    .gap(px(GRID_CARD_GAP), px(0.0))
-                    .overflow_hidden(),
-                VisualStyle::default(),
-            );
-            let line_visible = line_idx >= visible_range.start && line_idx < flash_end;
-            for col in 0..cols {
-                let item_idx = line_idx * cols + col;
-                if let Some(selected) = selection.get(item_idx) {
-                    let quote = quotes.get(&selected.topic).copied();
-                    let flash = if line_visible {
-                        pending_flashes.get(&selected.topic).copied()
-                    } else {
-                        None
-                    };
-                    mount_grid_card(ctx, row, selected, quote, flash, lang);
+    let handle = if let Some(BodyHandle::Grid(existing)) = state.body_handle.as_ref()
+        && ctx.window.is_alive(existing.root())
+    {
+        existing.sync_theme(ctx.window, &ctx.theme);
+        existing.clone()
+    } else {
+        clear_children_and_layout_cache(ctx, body_slot);
+        let root = ctx.mount_box(
+            body_slot,
+            LayoutStyle::default()
+                .column()
+                .fill()
+                .min_size(px(0.0), px(0.0))
+                .overflow_hidden(),
+            VisualStyle::default(),
+        );
+        ctx.set_a11y(
+            root,
+            accesskit::Role::Region,
+            lang.text("widget.names.financial_index"),
+            None,
+        );
+        let list_wrap = ctx.mount_box(
+            root,
+            LayoutStyle::default()
+                .column()
+                .fill()
+                .min_size(px(0.0), px(0.0))
+                .padding(LogicalEdges::xy(px(0.0), px(4.0)))
+                .overflow_hidden(),
+            VisualStyle::default(),
+        );
+        let on_scroll: Option<ScrollCallback> = {
+            let actions = Rc::clone(state.actions);
+            let dispatcher = state.dispatcher.clone();
+            Some(Rc::new(RefCell::new(move |delta_y: f32| {
+                actions.borrow_mut().push(UiAction::ScrollBody(delta_y));
+                dispatcher.wake();
+            })))
+        };
+        let on_scroll_to: Option<ScrollCallback> = {
+            let actions = Rc::clone(state.actions);
+            let dispatcher = state.dispatcher.clone();
+            Some(Rc::new(RefCell::new(move |next_y: f32| {
+                actions.borrow_mut().push(UiAction::SetBodyScrollY(next_y));
+                dispatcher.wake();
+            })))
+        };
+        let mounted = VirtualList::new(lang.text("widget.names.financial_index"))
+            .separators(false)
+            .mount(ctx, list_wrap, on_scroll, on_scroll_to);
+        *state.body_handle = Some(BodyHandle::Grid(mounted.clone()));
+        mounted
+    };
+
+    handle.sync_rows(ctx, &model, |ctx, slot, line_idx| {
+        let row = ctx.mount_box(
+            slot,
+            LayoutStyle::default()
+                .row()
+                .width_percent(1.0)
+                .height(px(GRID_LINE_HEIGHT))
+                .padding(LogicalEdges::xy(px(10.0), px(4.0)))
+                .gap(px(GRID_CARD_GAP), px(0.0))
+                .overflow_hidden(),
+            VisualStyle::default(),
+        );
+        let line_visible = line_idx >= visible_range.start && line_idx < flash_end;
+        for col in 0..cols {
+            let item_idx = line_idx * cols + col;
+            if let Some(selected) = selection.get(item_idx) {
+                let quote = quotes.get(&selected.topic).copied();
+                let flash = if line_visible {
+                    pending_flashes.get(&selected.topic).copied()
                 } else {
-                    ctx.mount_box(
-                        row,
-                        LayoutStyle::default()
-                            .flex_grow(1.0)
-                            .flex_basis(px(0.0))
-                            .min_width(px(0.0)),
-                        VisualStyle::default(),
-                    );
-                }
+                    None
+                };
+                mount_grid_card(ctx, row, selected, quote, flash, lang);
+            } else {
+                ctx.mount_box(
+                    row,
+                    LayoutStyle::default()
+                        .flex_grow(1.0)
+                        .flex_basis(px(0.0))
+                        .min_width(px(0.0)),
+                    VisualStyle::default(),
+                );
             }
-        });
+        }
+    });
 }
 
 fn mount_grid_card(
@@ -499,11 +545,10 @@ fn mount_grid_card(
 
 fn render_table(
     ctx: &mut UiContext<'_>,
-    parent: NodeId,
+    body_slot: NodeId,
     viewport_h: f32,
     state: &mut BodyRenderState<'_>,
 ) {
-    let columns = build_table_columns(state.lang);
     let row_height = ctx.theme.chrome.row_height;
     let body_viewport_h = px((viewport_h - 26.0).max(row_height.value()));
 
@@ -511,19 +556,11 @@ fn render_table(
     model.scroll_to(px(*state.scroll_y));
     *state.scroll_y = model.scroll_y.value();
 
-    let on_scroll: Option<GridScrollCallback> = {
-        let actions = Rc::clone(state.actions);
-        let dispatcher = state.dispatcher.clone();
-        Some(Rc::new(RefCell::new(move |delta_y: f32| {
-            actions.borrow_mut().push(UiAction::ScrollBody(delta_y));
-            dispatcher.wake();
-        })))
-    };
-
     let selection = state.selection;
     let quotes = state.quotes;
     let pending_flashes = state.pending_flashes;
     let lang = state.lang;
+    let lang_code = lang.current();
 
     let visible_range = model.visible_range();
     let max_on_screen =
@@ -533,10 +570,56 @@ fn render_table(
         .saturating_add(max_on_screen)
         .min(visible_range.end);
 
-    let grid = DataGrid::new(columns).on_scroll(on_scroll);
-    let _ = grid.mount_virtual_with(
+    let handle = if let Some(BodyHandle::Table(existing, cached_lang)) = state.body_handle.as_ref()
+        && *cached_lang == lang_code
+        && ctx.window.is_alive(existing.root())
+    {
+        existing.sync_theme(ctx.window, &ctx.theme);
+        existing.clone()
+    } else {
+        clear_children_and_layout_cache(ctx, body_slot);
+        let root = ctx.mount_box(
+            body_slot,
+            LayoutStyle::default()
+                .column()
+                .fill()
+                .min_size(px(0.0), px(0.0))
+                .overflow_hidden(),
+            VisualStyle::default(),
+        );
+        ctx.set_a11y(
+            root,
+            accesskit::Role::Region,
+            lang.text("widget.names.financial_index"),
+            None,
+        );
+        let columns = build_table_columns(lang);
+        let on_scroll: Option<GridScrollCallback> = {
+            let actions = Rc::clone(state.actions);
+            let dispatcher = state.dispatcher.clone();
+            Some(Rc::new(RefCell::new(move |delta_y: f32| {
+                actions.borrow_mut().push(UiAction::ScrollBody(delta_y));
+                dispatcher.wake();
+            })))
+        };
+        let on_scroll_to: Option<GridScrollCallback> = {
+            let actions = Rc::clone(state.actions);
+            let dispatcher = state.dispatcher.clone();
+            Some(Rc::new(RefCell::new(move |next_y: f32| {
+                actions.borrow_mut().push(UiAction::SetBodyScrollY(next_y));
+                dispatcher.wake();
+            })))
+        };
+        let mounted = DataGrid::new(columns)
+            .on_scroll(on_scroll)
+            .on_scroll_to(on_scroll_to)
+            .mount(ctx, root);
+        *state.body_handle = Some(BodyHandle::Table(mounted.clone(), lang_code));
+        mounted
+    };
+
+    handle.sync_rows(
         ctx,
-        parent,
         &model,
         |_| DataGridRowKind::Cells,
         |ctx, cell, row_idx, col_idx, _col| {

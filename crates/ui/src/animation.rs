@@ -509,6 +509,60 @@ impl AnimationTimeline {
         self.node_bindings.entry(node).or_default().push((prop, h));
         true
     }
+    pub fn set_rect(&mut self, node: NodeId, rect: [f32; 4]) -> bool {
+        let vals = [
+            (PropertyKind::RectX, fin_f32(rect[0], 0.0)),
+            (PropertyKind::RectY, fin_f32(rect[1], 0.0)),
+            (PropertyKind::RectW, fin_f32(rect[2], 0.0).max(0.0)),
+            (PropertyKind::RectH, fin_f32(rect[3], 0.0).max(0.0)),
+        ];
+        let list = self.node_bindings.entry(node).or_default();
+        let mut changed = false;
+        for (prop, v) in vals {
+            let state = TrackState::Timed(
+                0.0,
+                Easing::Linear,
+                RepeatMode::Once,
+                TimedKind::Scalar(v, v),
+            );
+            if let Some(h) = list.iter().find_map(|&(p, h)| (p == prop).then_some(h)) {
+                let e = self
+                    .tracks
+                    .get_mut(h.index, h.generation)
+                    .expect("bound animation track");
+                if e.finished && (e.current.as_scalar() - v).abs() <= 1e-5 {
+                    continue;
+                }
+                let was_running = !e.finished;
+                e.start_s = self.now_s;
+                e.delay_s = 0.0;
+                e.current = AnimationValue::Scalar(v);
+                e.velocity = 0.0;
+                e.finished = true;
+                e.state = state;
+                if was_running
+                    && let Some(pos) = self.active_running.iter().position(|&i| i == h.index)
+                {
+                    self.active_running.swap_remove(pos);
+                }
+                changed = true;
+            } else {
+                let (index, generation) = self.tracks.insert(TrackEntry {
+                    node: Some(node),
+                    property: prop,
+                    start_s: self.now_s,
+                    delay_s: 0.0,
+                    current: AnimationValue::Scalar(v),
+                    velocity: 0.0,
+                    finished: true,
+                    state,
+                });
+                list.push((prop, AnimationHandle { index, generation }));
+                changed = true;
+            }
+        }
+        changed
+    }
     pub fn clear_property(&mut self, node: NodeId, prop: PropertyKind) -> bool {
         let Some(h) = self
             .node_bindings
@@ -872,11 +926,7 @@ impl GpuMotionSlot {
     }
 
     pub fn from_snapshot_scaled(snap: NodeMotionSnapshot, pivot: Vec2, dpr: f32) -> Self {
-        let dpr = if dpr.is_finite() && dpr > 0.0 {
-            dpr
-        } else {
-            1.0
-        };
+        let dpr = sanitize_dpr(dpr);
         let (px, py) = (fin_f32(pivot.x, 0.0), fin_f32(pivot.y, 0.0));
         let (sx, sy) = (
             fin_f32(snap.scale.x, 1.0).max(0.0),
@@ -1017,6 +1067,7 @@ impl SlotMeta {
 pub struct MotionRefresh {
     pub changed: bool,
     pub affine_changed: bool,
+    pub hitbox_changed: bool,
     pub damage: Option<[f32; 4]>,
 }
 
@@ -1241,14 +1292,25 @@ impl MotionTable {
 
     pub fn logical_affine(&self, id: u32, dpr: f32) -> Affine2D {
         let mut a = self.get(id).affine();
-        let s = if dpr.is_finite() && dpr > 0.0 {
-            dpr
-        } else {
-            1.0
-        };
+        let s = sanitize_dpr(dpr);
         a.tx /= s;
         a.ty /= s;
         a
+    }
+
+    pub fn logical_rect_override(&self, id: u32, dpr: f32) -> Option<crate::math::LogicalRect> {
+        let slot = self.get(id);
+        if !slot.has_rect_override() {
+            return None;
+        }
+        let s = sanitize_dpr(dpr);
+        let [x, y, w, h] = slot.rect_override;
+        Some(crate::math::LogicalRect::new(
+            crate::math::px(x / s),
+            crate::math::px(y / s),
+            crate::math::px(w / s),
+            crate::math::px(h / s),
+        ))
     }
 
     fn own_slot_for(&self, id: u32) -> u32 {
@@ -1431,6 +1493,7 @@ impl MotionTable {
     pub fn refresh_from_timeline_damage(&mut self, tl: &AnimationTimeline) -> MotionRefresh {
         let mut chg = false;
         let mut affine_chg = false;
+        let mut hitbox_chg = false;
         let mut dmg: Option<[f32; 4]> = None;
         for idx in 1..self.slots.len() {
             let m = self.meta[idx];
@@ -1445,11 +1508,12 @@ impl MotionTable {
                 SlotRole::LayerInherit => self.slots[vp as usize].without_opacity_and_overrides(),
             };
             if self.slots[idx] != next {
-                if self.slots[idx].affine_row0 != next.affine_row0
-                    || self.slots[idx].affine_row1 != next.affine_row1
-                {
-                    affine_chg = true;
-                }
+                let aff_diff = self.slots[idx].affine_row0 != next.affine_row0
+                    || self.slots[idx].affine_row1 != next.affine_row1;
+                affine_chg |= aff_diff;
+                hitbox_chg |= aff_diff
+                    || self.slots[idx].rect_override != next.rect_override
+                    || self.slots[idx].has_rect_override() != next.has_rect_override();
                 if m.role == SlotRole::Own {
                     let old_base = if self.slots[idx].has_rect_override() {
                         self.slots[idx].rect_override
@@ -1485,6 +1549,7 @@ impl MotionTable {
         MotionRefresh {
             changed: chg,
             affine_changed: affine_chg,
+            hitbox_changed: hitbox_chg,
             damage: dmg,
         }
     }
@@ -1500,6 +1565,14 @@ impl MotionTable {
     }
     pub fn generation(&self) -> u64 {
         self.generation
+    }
+}
+
+fn sanitize_dpr(dpr: f32) -> f32 {
+    if dpr.is_finite() && dpr > 0.0 {
+        dpr
+    } else {
+        1.0
     }
 }
 

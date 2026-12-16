@@ -7,6 +7,7 @@ use ui::{
     controls::{
         button::{Button, ButtonTone, IconButton},
         input::{SearchInput, TextInput},
+        navigation::ScrollArea,
         overlay::{ModalHandle, ModalPreset, ModalShell},
         toggle::{CheckState, Checkbox},
     },
@@ -20,7 +21,7 @@ use ui::{
     style::{Cursor, LayoutStyle, VisualStyle},
     text::shaper::{TextOverflow, TextWrap},
     theme::{ControlSize, TextRole, Theme},
-    tree::{FocusPolicy, NodeId, ScrollAxes},
+    tree::{FocusPolicy, NodeId},
 };
 use widget::prelude::LanguageState;
 
@@ -164,18 +165,25 @@ impl IndicatorModal {
                 |_| {},
             );
 
+        let list_viewport = ScrollArea::new()
+            .layout(
+                LayoutStyle::default()
+                    .column()
+                    .flex_grow(1.0)
+                    .width_percent(1.0)
+                    .min_size(px(0.0), px(0.0)),
+            )
+            .mount(ctx, left_col)
+            .viewport();
         let list_slot = ctx.mount_box(
-            left_col,
+            list_viewport,
             LayoutStyle::default()
                 .column()
-                .flex_grow(1.0)
                 .width_percent(1.0)
-                .min_size(px(0.0), px(0.0))
-                .gap(px(0.0), px(3.0))
-                .overflow_hidden(),
+                .flex_shrink(0.0)
+                .gap(px(0.0), px(3.0)),
             VisualStyle::default(),
         );
-        ctx.enable_scroll(list_slot, ScrollAxes::Vertical);
 
         ctx.mount_box(
             split,
@@ -186,19 +194,26 @@ impl IndicatorModal {
             VisualStyle::default().with_background(p.divider),
         );
 
+        let detail_viewport = ScrollArea::new()
+            .layout(
+                LayoutStyle::default()
+                    .column()
+                    .flex_grow(1.0)
+                    .height_percent(1.0)
+                    .min_size(px(0.0), px(0.0)),
+            )
+            .mount(ctx, split)
+            .viewport();
         let detail_slot = ctx.mount_box(
-            split,
+            detail_viewport,
             LayoutStyle::default()
                 .column()
-                .flex_grow(1.0)
-                .height_percent(1.0)
-                .min_size(px(0.0), px(0.0))
+                .width_percent(1.0)
+                .flex_shrink(0.0)
                 .padding(LogicalEdges::all(px(14.0)))
-                .gap(px(0.0), px(10.0))
-                .overflow_hidden(),
+                .gap(px(0.0), px(10.0)),
             VisualStyle::default(),
         );
-        ctx.enable_scroll(detail_slot, ScrollAxes::Vertical);
 
         let mut instance = Self {
             shell,

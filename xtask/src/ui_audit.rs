@@ -259,6 +259,37 @@ const BANNED_UPPER_PATTERNS: &[BannedPattern] = &[
         label: "mount_save_error_dialog",
         atoms: &[PatternAtom::Ident("mount_save_error_dialog")],
     },
+    BannedPattern {
+        label: "always_visible",
+        atoms: &[PatternAtom::Ident("always_visible")],
+    },
+    BannedPattern {
+        label: "always_show_scrollbar",
+        atoms: &[PatternAtom::Ident("always_show_scrollbar")],
+    },
+    BannedPattern {
+        label: "scrollbar_width",
+        atoms: &[PatternAtom::Ident("scrollbar_width")],
+    },
+];
+
+const RAW_VERTICAL_SCROLL_AXES: &[(&str, &[PatternAtom])] = &[
+    (
+        "ScrollAxes::Vertical",
+        &[
+            PatternAtom::Ident("ScrollAxes"),
+            PatternAtom::ColonColon,
+            PatternAtom::Ident("Vertical"),
+        ],
+    ),
+    (
+        "ScrollAxes::Both",
+        &[
+            PatternAtom::Ident("ScrollAxes"),
+            PatternAtom::ColonColon,
+            PatternAtom::Ident("Both"),
+        ],
+    ),
 ];
 
 const ALLOWED_ICON_SVG_PREFIXES: &[&str] = &[
@@ -285,7 +316,7 @@ pub fn run(root: &Path) -> Result<(), UiAuditError> {
     });
 
     if violations.is_empty() {
-        println!("[PASS] ui-audit: 0 violation(s) across all 5 zero-allowlist checks");
+        println!("[PASS] ui-audit: 0 violation(s) across all 6 zero-allowlist checks");
         return Ok(());
     }
 
@@ -345,6 +376,7 @@ fn check_upper_production_crates(
         let lexed = lex_rust(&content);
         let prod_tokens = strip_cfg_test_items(&lexed.tokens);
         scan_banned_tokens(&path, &prod_tokens, violations);
+        scan_raw_vertical_scroll(&path, &prod_tokens, violations);
     }
 
     Ok(())
@@ -619,6 +651,37 @@ fn scan_banned_tokens(path: &Path, tokens: &[Token], violations: &mut Vec<Violat
                     col: tok.col,
                     detail: format!("banned pattern `{}`", pat.label),
                 });
+            }
+        }
+    }
+}
+
+fn scan_raw_vertical_scroll(path: &Path, tokens: &[Token], violations: &mut Vec<Violation>) {
+    let call_atoms = [
+        PatternAtom::Dot,
+        PatternAtom::Ident("enable_scroll"),
+        PatternAtom::LParen,
+    ];
+    for idx in 0..tokens.len() {
+        if matches_pattern(&tokens[idx..], &call_atoms)
+            && let Some(close_idx) = find_matching_paren(tokens, idx + 2)
+        {
+            let args = &tokens[idx + 3..close_idx];
+            for arg_idx in 0..args.len() {
+                for (label, atoms) in RAW_VERTICAL_SCROLL_AXES {
+                    if matches_pattern(&args[arg_idx..], atoms) {
+                        let tok = &args[arg_idx];
+                        violations.push(Violation {
+                            check: "upper-raw-vertical-scroll",
+                            path: path.to_path_buf(),
+                            line: tok.line,
+                            col: tok.col,
+                            detail: format!(
+                                "forbidden `{label}` inside `.enable_scroll(...)` (use `ScrollArea`, `VirtualList`, `DataGrid`, or `OverlayScrollbar`)"
+                            ),
+                        });
+                    }
+                }
             }
         }
     }
@@ -1651,5 +1714,116 @@ mod tests {
         assert!(!is_allowed_brand_svg_path(&svg_path(
             "../../../assets/branding/..\\..\\secret"
         )));
+    }
+
+    #[test]
+    fn banned_scrollbar_patterns_catch_violations() {
+        let src = r#"
+            fn build() {
+                let _a = ScrollArea::new().always_visible(true);
+                let _b = VirtualList::new("l").always_show_scrollbar(true);
+                let _c = scrollbar_width;
+            }
+        "#;
+        let lexed = lex_rust(src);
+        let prod = strip_cfg_test_items(&lexed.tokens);
+        let mut violations = Vec::new();
+        scan_banned_tokens(Path::new("dummy.rs"), &prod, &mut violations);
+        assert_eq!(violations.len(), 3, "violations: {violations:?}");
+        assert!(violations.iter().all(|v| v.check == "upper-tokens"));
+        assert!(violations[0].detail.contains("always_visible"));
+        assert!(violations[1].detail.contains("always_show_scrollbar"));
+        assert!(violations[2].detail.contains("scrollbar_width"));
+    }
+
+    #[test]
+    fn raw_vertical_scroll_catches_vertical_and_both_even_nested_and_allows_horizontal() {
+        let src = r#"
+            fn build(ctx: &mut UiContext<'_>, vertical: bool) {
+                ctx.enable_scroll(slot, ScrollAxes::Vertical);
+                ctx.enable_scroll(
+                    resolve_slot(a, (b + c)),
+                    if vertical {
+                        ScrollAxes::Both
+                    } else {
+                        ScrollAxes::Vertical
+                    },
+                );
+                ctx.enable_scroll(bar, ScrollAxes::Horizontal);
+                let _ok = ScrollArea::new().axes(ScrollAxes::Vertical);
+                let _ok_both = ScrollArea::new().axes(ScrollAxes::Both);
+                let _outside = match axes() {
+                    ScrollAxes::Vertical => 1,
+                    ScrollAxes::Both => 2,
+                    ScrollAxes::Horizontal => 3,
+                };
+            }
+        "#;
+        let lexed = lex_rust(src);
+        let prod = strip_cfg_test_items(&lexed.tokens);
+        let mut violations = Vec::new();
+        scan_raw_vertical_scroll(Path::new("dummy.rs"), &prod, &mut violations);
+        assert_eq!(violations.len(), 3, "violations: {violations:?}");
+        assert!(
+            violations
+                .iter()
+                .all(|v| v.check == "upper-raw-vertical-scroll")
+        );
+        assert!(violations[0].detail.contains("ScrollAxes::Vertical"));
+        assert!(violations[1].detail.contains("ScrollAxes::Both"));
+        assert!(violations[2].detail.contains("ScrollAxes::Vertical"));
+    }
+
+    #[test]
+    fn check_upper_production_crates_enforces_all_four_scrollbar_bans() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let kytrix_src = dir.path().join("crates/kytrix/src");
+        let widget_src = dir.path().join("crates/widget/src");
+        fs::create_dir_all(&kytrix_src).expect("mkdir kytrix");
+        fs::create_dir_all(&widget_src).expect("mkdir widget");
+        fs::write(
+            kytrix_src.join("bad.rs"),
+            r#"
+                fn bad(ctx: &mut UiContext<'_>) {
+                    let _ = ScrollArea::new().always_visible(true);
+                    let _ = VirtualList::new("v").always_show_scrollbar(false);
+                    let _ = scrollbar_width;
+                    ctx.enable_scroll(node, ScrollAxes::Vertical);
+                    ctx.enable_scroll(node2, ScrollAxes::Both);
+                }
+                #[cfg(test)]
+                mod tests {
+                    fn allowed_in_tests(ctx: &mut UiContext<'_>) {
+                        ctx.enable_scroll(node, ScrollAxes::Vertical);
+                        let _ = ScrollArea::new().always_visible(true);
+                    }
+                }
+            "#,
+        )
+        .expect("write bad.rs");
+        fs::write(
+            widget_src.join("ok.rs"),
+            r#"
+                fn ok(ctx: &mut UiContext<'_>) {
+                    ctx.enable_scroll(bar, ScrollAxes::Horizontal);
+                    let _ = ScrollArea::new().axes(ScrollAxes::Vertical);
+                }
+            "#,
+        )
+        .expect("write ok.rs");
+
+        let mut violations = Vec::new();
+        check_upper_production_crates(dir.path(), &mut violations).expect("run check");
+        assert_eq!(violations.len(), 5, "violations: {violations:?}");
+        let upper_tokens = violations
+            .iter()
+            .filter(|v| v.check == "upper-tokens")
+            .count();
+        let raw_scroll = violations
+            .iter()
+            .filter(|v| v.check == "upper-raw-vertical-scroll")
+            .count();
+        assert_eq!(upper_tokens, 3);
+        assert_eq!(raw_scroll, 2);
     }
 }

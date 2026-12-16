@@ -5,7 +5,7 @@ use kytrix_model::KytrixDataSource;
 use smol_str::SmolStr;
 use time::UtcOffset;
 use ui::{
-    finance::data_grid::DataGridModel,
+    finance::data_grid::{DataGridHandle, DataGridModel},
     kit::icon::IconName,
     math::{LogicalSize, px},
     tree::NodeId,
@@ -51,6 +51,7 @@ pub struct FinancialCalendarWidget {
     next_refresh_at: Option<Instant>,
     countdown_secs: Option<u64>,
     toolbar_handles: ToolbarHandles,
+    grid_handle: Option<DataGridHandle>,
     toolbar_dirty: bool,
     filter_dirty: bool,
     grid_dirty: bool,
@@ -312,7 +313,8 @@ impl FinancialCalendarWidget {
             return;
         }
         let zone = ctx.host.current_time_zone(ctx.reactive);
-        let mut scroll_delta = 0.0_f32;
+        let mut next_scroll = self.scroll_y;
+        let mut scroll_requested = false;
         for action in actions {
             match action {
                 UiAction::Refresh => self.trigger_manual_refresh(ctx),
@@ -324,6 +326,8 @@ impl FinancialCalendarWidget {
                     };
                     self.table.select_importance(chosen, zone);
                     self.scroll_y = 0.0;
+                    next_scroll = 0.0;
+                    scroll_requested = false;
                     self.filter_dirty = true;
                     self.grid_dirty = true;
                 }
@@ -335,6 +339,8 @@ impl FinancialCalendarWidget {
                     };
                     self.table.select_date(chosen, zone);
                     self.scroll_y = 0.0;
+                    next_scroll = 0.0;
+                    scroll_requested = false;
                     self.filter_dirty = true;
                     self.grid_dirty = true;
                 }
@@ -346,28 +352,41 @@ impl FinancialCalendarWidget {
                     };
                     self.table.select_country(chosen, zone);
                     self.scroll_y = 0.0;
+                    next_scroll = 0.0;
+                    scroll_requested = false;
                     self.filter_dirty = true;
                     self.grid_dirty = true;
                 }
                 UiAction::ResetFilters => {
                     self.table.reset_filter(zone);
                     self.scroll_y = 0.0;
+                    next_scroll = 0.0;
+                    scroll_requested = false;
                     self.filter_dirty = true;
                     self.grid_dirty = true;
                 }
                 UiAction::ScrollDelta(delta_y) => {
-                    scroll_delta += delta_y;
+                    if delta_y.is_finite() {
+                        next_scroll += delta_y;
+                        scroll_requested = true;
+                    }
+                }
+                UiAction::SetScrollY(next_y) => {
+                    if next_y.is_finite() {
+                        next_scroll = next_y;
+                        scroll_requested = true;
+                    }
                 }
             }
         }
 
-        if scroll_delta.abs() > 1e-3 && !self.table.is_empty() {
+        if scroll_requested && !self.table.is_empty() {
             let prev_scroll = self.scroll_y;
             let row_h = ctx.ui.theme.chrome.row_height;
             let vp_h = self.measured_grid_viewport_height(ctx);
             self.viewport_height = vp_h;
             let mut model = DataGridModel::uniform(self.table.len(), row_h, px(vp_h));
-            model.scroll_to(px(self.scroll_y + scroll_delta));
+            model.scroll_to(px(next_scroll));
             self.scroll_y = model.scroll_y.value();
             if (self.scroll_y - prev_scroll).abs() > 1e-3 {
                 self.grid_dirty = true;
@@ -456,6 +475,7 @@ impl FinancialCalendarWidget {
                     scroll_y: &mut self.scroll_y,
                     viewport_height: px(vp_h),
                     time_zone,
+                    grid_handle: &mut self.grid_handle,
                     actions: &self.actions,
                     dispatcher: &ctx.host.dispatcher,
                     lang: &ctx.host.language,
@@ -526,6 +546,7 @@ impl Widget for FinancialCalendarWidget {
             next_refresh_at: None,
             countdown_secs: None,
             toolbar_handles: ToolbarHandles::default(),
+            grid_handle: None,
             toolbar_dirty: true,
             filter_dirty: true,
             grid_dirty: true,
@@ -557,6 +578,9 @@ impl Widget for FinancialCalendarWidget {
         let current_tz = ctx.host.current_time_zone(ctx.reactive);
         if current_lang != self.last_language || current_tz != self.last_time_zone {
             let tz_changed = current_tz != self.last_time_zone;
+            if current_lang != self.last_language {
+                self.grid_handle = None;
+            }
             self.last_language = current_lang;
             self.last_time_zone = current_tz;
             if tz_changed {
@@ -587,6 +611,7 @@ impl Widget for FinancialCalendarWidget {
             self.table.regroup(current_tz);
         }
         self.last_language = ctx.host.language.current();
+        self.grid_handle = None;
         refresh_body_slot_theme(&mut ctx.ui, self.body_slots);
         ctx.surface
             .refresh_presentation(&mut ctx.ui, &ctx.host.language);
@@ -617,6 +642,7 @@ impl Widget for FinancialCalendarWidget {
         if let Some(service) = self.service.as_mut() {
             service.shutdown();
         }
+        self.grid_handle = None;
         clear_children_and_layout_cache(&mut ctx.ui, self.header_slot);
         clear_children_and_layout_cache(&mut ctx.ui, self.body_slot);
     }

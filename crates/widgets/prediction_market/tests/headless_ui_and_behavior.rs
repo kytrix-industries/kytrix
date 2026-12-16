@@ -1310,3 +1310,196 @@ fn standard_ui_gates_warm_cache_restore_and_idle() {
     let settled = harness.pump_until_idle(60);
     assert!(settled.idle);
 }
+
+fn drag_pm_scrollbar(
+    harness: &mut WidgetTestHarness,
+    sb: &ui::controls::scrollbar::OverlayScrollbarHandle,
+    dy: f32,
+) {
+    let dpr = harness.window().scale().value().max(1.0);
+    let hit_ov = harness
+        .window()
+        .node_motion(sb.hit_target())
+        .rect_override()
+        .expect("hit target rect");
+    let cx = (hit_ov[0] + hit_ov[2] * 0.5) / dpr;
+    let cy = (hit_ov[1] + hit_ov[3] * 0.5) / dpr;
+    let start = LogicalPoint::new(px(cx), px(cy));
+    let end = LogicalPoint::new(px(cx), px(cy + dy));
+    harness.headless.inject_input(
+        harness.win,
+        InputKind::PointerMove {
+            position: start,
+            modifiers: ui::event::Modifiers::empty(),
+        },
+    );
+    harness.pump_frames(2, 16.6);
+    harness.headless.inject_input(
+        harness.win,
+        InputKind::PointerDown {
+            position: start,
+            button: ui::event::PointerButton::Primary,
+            modifiers: ui::event::Modifiers::empty(),
+        },
+    );
+    harness.pump_frames(1, 16.6);
+    harness.headless.inject_input(
+        harness.win,
+        InputKind::PointerMove {
+            position: end,
+            modifiers: ui::event::Modifiers::empty(),
+        },
+    );
+    harness.pump_frames(2, 16.6);
+    harness.headless.inject_input(
+        harness.win,
+        InputKind::PointerUp {
+            position: end,
+            button: ui::event::PointerButton::Primary,
+            modifiers: ui::event::Modifiers::empty(),
+        },
+    );
+    harness.pump_until_idle(60);
+}
+
+#[test]
+fn dialog_persistent_virtual_list_and_book_floating_scrollbar() {
+    let hub = Arc::new(FakeMarketHub::new());
+    hub.set_catalog(vec![polymarket_scope()], vec![]);
+    let event_detail = make_fed_event_detail();
+    let cfg = PredictionMarketConfig {
+        event: Some(event_detail.event.clone()),
+        event_title: Some(event_detail.title.clone()),
+        order_book_visible: true,
+        order_book_ratio: 0.45,
+        ..PredictionMarketConfig::default()
+    };
+
+    let scripted = {
+        let event_detail = event_detail.clone();
+        Arc::new(ScriptedPredictionSource {
+            inner: Arc::clone(&hub),
+            on_events: Some(Arc::new(move |_| {
+                let cards: Vec<PredictionEventCard> = (0..24)
+                    .map(|idx| {
+                        let id = format!("evt-{idx:02}");
+                        PredictionEventCard {
+                            event: make_event_ref(&id),
+                            title: SmolStr::new(format!("Event #{idx:02}")),
+                            category: PredictionCategory {
+                                key: SmolStr::new_static("macro"),
+                                label: SmolStr::new_static("Macro"),
+                            },
+                            end_time: Some(ts(1_790_000_000_000)),
+                            volume: Some(parse_dec("100000")),
+                            liquidity: Some(parse_dec("50000")),
+                            options: vec![PredictionOptionSummary {
+                                label: SmolStr::new_static("Yes"),
+                                probability: Some(parse_dec("0.50")),
+                            }],
+                        }
+                    })
+                    .collect();
+                Ok(PredictionEventsPage {
+                    events: cards,
+                    categories: Vec::new(),
+                    next_cursor: None,
+                })
+            })),
+            on_event: Some(Arc::new(move |_| Ok(event_detail.clone()))),
+            on_series: Some(Arc::new(move |_, legs, _| Ok(make_series_for_legs(legs)))),
+            on_book: Some(Arc::new(move |_, _, leg| {
+                let asks: Vec<OrderBookLevel> = (0..30)
+                    .map(|i| OrderBookLevel {
+                        price: parse_dec(&format!("0.{:02}", 61 + i)),
+                        quantity: parse_dec("100"),
+                    })
+                    .collect();
+                let bids: Vec<OrderBookLevel> = (0..30)
+                    .map(|i| OrderBookLevel {
+                        price: parse_dec(&format!("0.{:02}", 59 - i)),
+                        quantity: parse_dec("100"),
+                    })
+                    .collect();
+                Ok(PredictionOrderBook {
+                    leg: leg.clone(),
+                    tick_size: parse_dec("0.01"),
+                    asks,
+                    bids,
+                    last_trade_price: Some(parse_dec("0.60")),
+                    timestamp: ts(1_770_000_000_000),
+                })
+            })),
+        })
+    };
+
+    let mut harness =
+        WidgetTestHarness::for_widget::<PredictionMarketWidget>(cfg, move |_, s, _| {
+            s.insert::<dyn CatalogReader>(Arc::clone(&hub) as Arc<dyn CatalogReader>);
+            s.insert::<dyn MarketDataSource>(Arc::clone(&scripted) as Arc<dyn MarketDataSource>);
+        });
+    harness.pump_until(Duration::from_secs(3), |h| {
+        h.visible_texts().iter().any(|t| t.contains("61¢"))
+    });
+    harness.pump_until_idle(60);
+
+    let book_sb = harness
+        .manager
+        .stage()
+        .pane_widget_ref::<PredictionMarketWidget>(&harness.primary_pane)
+        .expect("pm")
+        .book_scrollbar()
+        .clone();
+    assert!(book_sb.is_visible());
+
+    drag_pm_scrollbar(&mut harness, &book_sb, 500.0);
+    {
+        let pm = harness
+            .manager
+            .stage()
+            .pane_widget_ref::<PredictionMarketWidget>(&harness.primary_pane)
+            .expect("pm");
+        assert!(pm.book_scroll_offset() > 0);
+    }
+    assert_contains_text(harness.window(), "90¢");
+    assert_contains_text(harness.window(), "30¢");
+
+    harness.click_a11y(accesskit::Role::Button, "Order book");
+    harness.pump_until_idle(60);
+    assert!(!book_sb.is_visible());
+
+    harness.click_a11y(accesskit::Role::Button, "Order book");
+    harness.pump_until_idle(60);
+    assert!(book_sb.is_visible());
+
+    harness.click_text("Fed Rate Decision");
+    harness.pump_until(Duration::from_secs(3), |h| {
+        h.visible_texts().iter().any(|t| t.contains("Event #00"))
+    });
+    harness.pump_until_idle(60);
+
+    let dialog_sb = harness
+        .manager
+        .stage()
+        .pane_widget_ref::<PredictionMarketWidget>(&harness.primary_pane)
+        .expect("pm")
+        .dialog_list_scrollbar()
+        .cloned()
+        .expect("dialog scrollbar");
+    assert!(dialog_sb.is_visible());
+    let thumb_before = dialog_sb.thumb();
+
+    drag_pm_scrollbar(&mut harness, &dialog_sb, 500.0);
+    {
+        let pm = harness
+            .manager
+            .stage()
+            .pane_widget_ref::<PredictionMarketWidget>(&harness.primary_pane)
+            .expect("pm");
+        assert!(pm.dialog_list_scroll_y().unwrap_or(0.0) > 0.0);
+        let sb_after = pm.dialog_list_scrollbar().expect("dialog scrollbar");
+        assert_eq!(sb_after.thumb(), thumb_before);
+        assert!(harness.window().is_alive(thumb_before));
+    }
+    assert_contains_text(harness.window(), "Event #23");
+}

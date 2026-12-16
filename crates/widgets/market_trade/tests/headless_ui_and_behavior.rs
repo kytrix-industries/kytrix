@@ -2288,3 +2288,160 @@ fn empty_unloaded_no_selection_gap_resync_and_error_retry_recovery() {
     let final_idle = harness.pump_until_idle(60);
     assert!(final_idle.idle);
 }
+
+fn drag_mt_scrollbar(
+    harness: &mut WidgetTestHarness,
+    sb: &ui::controls::scrollbar::OverlayScrollbarHandle,
+    dy: f32,
+) {
+    let dpr = harness.window().scale().value().max(1.0);
+    let hit_ov = harness
+        .window()
+        .node_motion(sb.hit_target())
+        .rect_override()
+        .expect("hit target rect");
+    let cx = (hit_ov[0] + hit_ov[2] * 0.5) / dpr;
+    let cy = (hit_ov[1] + hit_ov[3] * 0.5) / dpr;
+    let start = ui::math::LogicalPoint::new(px(cx), px(cy));
+    let end = ui::math::LogicalPoint::new(px(cx), px(cy + dy));
+    harness.headless.inject_input(
+        harness.win,
+        ui::event::InputKind::PointerMove {
+            position: start,
+            modifiers: Modifiers::empty(),
+        },
+    );
+    harness.pump_frames(2, 16.6);
+    harness.headless.inject_input(
+        harness.win,
+        ui::event::InputKind::PointerDown {
+            position: start,
+            button: ui::event::PointerButton::Primary,
+            modifiers: Modifiers::empty(),
+        },
+    );
+    harness.pump_frames(1, 16.6);
+    harness.headless.inject_input(
+        harness.win,
+        ui::event::InputKind::PointerMove {
+            position: end,
+            modifiers: Modifiers::empty(),
+        },
+    );
+    harness.pump_frames(2, 16.6);
+    harness.headless.inject_input(
+        harness.win,
+        ui::event::InputKind::PointerUp {
+            position: end,
+            button: ui::event::PointerButton::Primary,
+            modifiers: Modifiers::empty(),
+        },
+    );
+    harness.pump_until_idle(60);
+}
+
+#[test]
+fn floating_scrollbar_drag_split_hiding_and_jump_pill_coexistence() {
+    let route = spot_route();
+    let (btc_key, btc_info) = make_spot_listing(&route, "BTC", "USDT", "BTCUSDT", "0.01", "0.001");
+    let btc_sel = InstrumentSelection::new(btc_key);
+
+    let hub = Arc::new(MockTradeHub::new());
+    hub.set_catalog(vec![spot_scope(&route)], vec![btc_info]);
+    hub.set_on_subscribe_trades(|_| {
+        let (_prod, stream) = data_stream_channel(64);
+        Ok(stream)
+    });
+    hub.set_on_trades(|_, _| {
+        let mut hist = Vec::with_capacity(80);
+        for i in 1..=80_u64 {
+            let price = format!("{:.2}", 68000.0 + i as f64);
+            hist.push(make_trade(
+                i,
+                &price,
+                "1.000",
+                if i % 2 == 0 {
+                    TradeSide::Buy
+                } else {
+                    TradeSide::Sell
+                },
+                1_700_000_000_000 + i as i64 * 100,
+            ));
+        }
+        Ok(hist)
+    });
+
+    let mut harness = build_sized_harness(
+        &hub,
+        Some(btc_sel),
+        MarketTradeTabConfig::default(),
+        420.0,
+        420.0,
+    );
+    harness.pump_until(Duration::from_secs(3), |h| {
+        h.visible_texts().iter().any(|t| t.contains("68080.00"))
+    });
+    harness.pump_until_idle(60);
+
+    let (primary_sb, split_buy_sb, split_sell_sb, split_btn) = {
+        let w = harness
+            .manager
+            .stage()
+            .pane_widget_ref::<MarketTradeWidget>(&harness.primary_pane)
+            .expect("mt");
+        (
+            w.lane_scrollbar(StreamLane::Primary).clone(),
+            w.lane_scrollbar(StreamLane::SplitBuy).clone(),
+            w.lane_scrollbar(StreamLane::SplitSell).clone(),
+            w.mode_button_node(MarketTradeDisplayMode::Split),
+        )
+    };
+    assert!(primary_sb.is_visible());
+    assert!(!split_buy_sb.is_visible());
+    assert!(!split_sell_sb.is_visible());
+
+    drag_mt_scrollbar(&mut harness, &primary_sb, 500.0);
+    {
+        let w = harness
+            .manager
+            .stage()
+            .pane_widget_ref::<MarketTradeWidget>(&harness.primary_pane)
+            .expect("mt");
+        assert!(w.scroll_state(StreamLane::Primary).offset > 0);
+    }
+    assert_contains_text(harness.window(), "68001.00");
+
+    let jump_pill = harness
+        .manager
+        .stage()
+        .pane_widget_ref::<MarketTradeWidget>(&harness.primary_pane)
+        .expect("mt")
+        .lane_jump_pill_node(StreamLane::Primary);
+    harness.click_node(jump_pill);
+    harness.pump_until_idle(80);
+    {
+        let w = harness
+            .manager
+            .stage()
+            .pane_widget_ref::<MarketTradeWidget>(&harness.primary_pane)
+            .expect("mt");
+        assert_eq!(w.scroll_state(StreamLane::Primary).offset, 0);
+    }
+
+    harness.click_node(split_btn);
+    harness.pump_until_idle(60);
+    assert!(!primary_sb.is_visible());
+    assert!(split_buy_sb.is_visible());
+    assert!(split_sell_sb.is_visible());
+
+    drag_mt_scrollbar(&mut harness, &split_buy_sb, 500.0);
+    {
+        let w = harness
+            .manager
+            .stage()
+            .pane_widget_ref::<MarketTradeWidget>(&harness.primary_pane)
+            .expect("mt");
+        assert!(w.scroll_state(StreamLane::SplitBuy).offset > 0);
+        assert_eq!(w.scroll_state(StreamLane::SplitSell).offset, 0);
+    }
+}

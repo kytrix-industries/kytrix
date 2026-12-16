@@ -1,4 +1,7 @@
-use std::{cell::RefCell, rc::Rc};
+use std::{
+    cell::{Cell, RefCell},
+    rc::Rc,
+};
 
 use data_core::{Decimal, format_decimal_places};
 use i18n::t;
@@ -10,6 +13,7 @@ use ui::{
     controls::{
         button::{SegmentedControl, SegmentedControlHandle, SegmentedOption},
         overlay::{HoverCard, PersistentHoverCardHandle},
+        scrollbar::{OverlayScrollbar, OverlayScrollbarHandle},
         select::{Select, SelectOption, SelectTone},
     },
     finance::mode_glyph::{MarketModeGlyph, MarketModeGlyphHandle, MarketModeGlyphKind},
@@ -77,6 +81,7 @@ pub enum ViewAction {
     SelectPriceStep(Decimal),
     SelectWindowSize(usize),
     Scroll(BookSide, f32),
+    SetScroll(BookSide, usize),
     HoverMove(BookSide, LogicalPoint),
     HoverLeave(BookSide),
 }
@@ -134,6 +139,8 @@ struct SidePool {
     hover: HoverOverlayDom,
     rows_layer: NodeId,
     rows: Vec<RowSlotDom>,
+    scrollbar: OverlayScrollbarHandle,
+    row_h_cell: Rc<Cell<f32>>,
     visible_count: usize,
     last_rect: LogicalRect,
     last_logical_row_h: f32,
@@ -547,6 +554,13 @@ impl OrderBookView {
         }
     }
 
+    pub fn side_scrollbar(&self, side: BookSide) -> &OverlayScrollbarHandle {
+        match side {
+            BookSide::Ask => &self.asks.scrollbar,
+            BookSide::Bid => &self.bids.scrollbar,
+        }
+    }
+
     pub fn side_bar_node(&self, side: BookSide, slot: usize) -> Option<NodeId> {
         let pool = match side {
             BookSide::Ask => &self.asks,
@@ -596,6 +610,7 @@ impl OrderBookView {
             let _ = window.set_layout_style(self.mid_divider_top, divider_layout(show_asks));
             if !show_asks {
                 hide_hover_overlay(window, &mut self.asks.hover);
+                self.asks.scrollbar.sync(window, 0.0, 0.0, 0.0);
             }
         }
         if self.bids.shown != show_bids {
@@ -604,6 +619,7 @@ impl OrderBookView {
             let _ = window.set_layout_style(self.mid_divider_bottom, divider_layout(show_bids));
             if !show_bids {
                 hide_hover_overlay(window, &mut self.bids.hover);
+                self.bids.scrollbar.sync(window, 0.0, 0.0, 0.0);
             }
         }
     }
@@ -1011,6 +1027,7 @@ impl OrderBookView {
             &mut self.asks,
             &snapshot.asks,
             visible_asks,
+            asks_scroll,
             asks_cap,
             snapshot.step_places,
             snapshot.qty_places,
@@ -1036,6 +1053,7 @@ impl OrderBookView {
             &mut self.bids,
             &snapshot.bids,
             visible_bids,
+            bids_scroll,
             bids_cap,
             snapshot.step_places,
             snapshot.qty_places,
@@ -1403,7 +1421,7 @@ fn mount_side_pool(
             }
             _ => Propagation::Continue,
         });
-    let act_bubble = actions;
+    let act_bubble = Rc::clone(&actions);
     ui.window.on_event(slot, EventPhase::Bubble, move |ev, _| {
         if let RoutedEvent::Scroll { delta_y, .. } = ev.event
             && delta_y.is_finite()
@@ -1455,6 +1473,20 @@ fn mount_side_pool(
     let rows_layer = ui.mount_box(slot, rows_layout, VisualStyle::default());
     ui.window.set_pointer_transparent(rows_layer, true);
 
+    let eff_row_h = effective_row_height(ui.window, &ui.theme);
+    let row_h_cell = Rc::new(Cell::new(eff_row_h));
+    let row_h_cb = Rc::clone(&row_h_cell);
+    let act_scroll = actions;
+    let scrollbar = OverlayScrollbar::vertical()
+        .reversed(matches!(side, BookSide::Ask))
+        .mount(ui, slot, move |next_off| {
+            let row_h = row_h_cb.get().max(1.0);
+            let row_idx = (next_off / row_h).round().max(0.0) as usize;
+            act_scroll
+                .borrow_mut()
+                .push(ViewAction::SetScroll(side, row_idx));
+        });
+
     SidePool {
         side,
         slot,
@@ -1462,10 +1494,12 @@ fn mount_side_pool(
         hover,
         rows_layer,
         rows: Vec::with_capacity(32),
+        scrollbar,
+        row_h_cell,
         visible_count: 0,
         last_rect: LogicalRect::ZERO,
         last_logical_row_h: logical_row_height(&ui.theme),
-        last_eff_row_h: effective_row_height(ui.window, &ui.theme),
+        last_eff_row_h: eff_row_h,
         shown: true,
         prev_prices_scratch: Vec::with_capacity(32),
         flash_scratch: Vec::with_capacity(32),
@@ -1609,6 +1643,7 @@ fn sync_side_pool(
     pool: &mut SidePool,
     all_levels: &[GroupedLevel],
     visible_levels: &[GroupedLevel],
+    scroll_offset: usize,
     cap: usize,
     step_places: u32,
     qty_places: u32,
@@ -1621,6 +1656,7 @@ fn sync_side_pool(
 ) {
     let logical_h = logical_row_height(theme);
     let eff_row_h = effective_row_height(ui.window, theme);
+    pool.row_h_cell.set(eff_row_h);
     let bar_inset = row_inset_logical(ui.window);
     ensure_side_pool_capacity(ui, theme, pool, cap, logical_h);
 
@@ -1820,6 +1856,23 @@ fn sync_side_pool(
     for slot in pool.rows.iter_mut().skip(visible_levels.len()) {
         deactivate_row_slot(ui.window, slot);
     }
+
+    let slot_h = slot_rect.size.height.value();
+    if !pool.shown || slot_h <= 0.5 {
+        pool.scrollbar.sync(ui.window, 0.0, 0.0, 0.0);
+    } else {
+        let effective_vp_len = if cap > 0 {
+            cap as f32 * eff_row_h
+        } else {
+            slot_h
+        };
+        pool.scrollbar.sync(
+            ui.window,
+            effective_vp_len,
+            all_levels.len() as f32 * eff_row_h,
+            scroll_offset as f32 * eff_row_h,
+        );
+    }
 }
 
 fn apply_slot_flash(window: &mut Window, bar_node: NodeId, action: SlotFlashAction) {
@@ -1889,9 +1942,12 @@ fn clear_side_pool(window: &mut Window, pool: &mut SidePool) {
         deactivate_row_slot(window, slot);
     }
     hide_hover_overlay(window, &mut pool.hover);
+    pool.scrollbar.sync(window, 0.0, 0.0, 0.0);
 }
 
 fn restyle_side_pool(window: &mut Window, theme: &Theme, pool: &mut SidePool, row_h: f32) {
+    pool.row_h_cell.set(effective_row_height(window, theme));
+    pool.scrollbar.sync_theme(window, theme);
     let side_col = theme.market_color(matches!(pool.side, BookSide::Bid));
     let bar_vis = depth_bar_visual(side_col);
     let _ = window.set_visual_style(

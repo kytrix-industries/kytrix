@@ -57,10 +57,10 @@ fn virtual_data_grid_scales_to_50k_rows_and_tick_flash_uses_motion_only() {
                 GridColumn::new("sym", "Instrument", 1.2),
                 GridColumn::new("px", "Price", 1.0).numeric(),
             ]);
-            let (_, range, rows) =
-                grid.mount_virtual_with(
+            let grid_h = grid.mount(&mut ctx, card);
+            let (range, rows) =
+                grid_h.sync_rows(
                     &mut ctx,
-                    card,
                     &model,
                     |_| DataGridRowKind::Cells,
                     |ctx, cell, r, c, _| {

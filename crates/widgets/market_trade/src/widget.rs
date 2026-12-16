@@ -7,7 +7,10 @@ use market_model::{
 };
 use smol_str::SmolStr;
 use time::UtcOffset;
-use ui::{kit::icon::IconName, math::LogicalPoint, tree::NodeId};
+use ui::{
+    controls::scrollbar::OverlayScrollbarHandle, kit::icon::IconName, math::LogicalPoint,
+    tree::NodeId,
+};
 use widget::prelude::*;
 
 use crate::{
@@ -208,6 +211,10 @@ impl MarketTradeWidget {
 
     pub fn lane_jump_pill_node(&self, lane: StreamLane) -> NodeId {
         self.body.view.lane_jump_pill(lane)
+    }
+
+    pub fn lane_scrollbar(&self, lane: StreamLane) -> &OverlayScrollbarHandle {
+        self.body.view.lane_scrollbar(lane)
     }
 
     pub fn lane_row_cells(
@@ -998,6 +1005,40 @@ impl InstrumentTabBehavior for MarketTradeBody {
                                 cap,
                                 signed_step,
                             ),
+                        };
+                        if changed {
+                            scroll_dirty = true;
+                            hover_dirty = true;
+                        }
+                    }
+                }
+                ViewAction::SetScroll(lane, next_off) => {
+                    if active_tab.has_content && !self.engine.is_raw_empty() {
+                        let cap = self.lane_capacity(active_tab, ctx, lane);
+                        let changed = match lane {
+                            StreamLane::Primary => {
+                                let rows = self
+                                    .engine
+                                    .rows_for_filter(active_tab.config.display_mode.side_filter());
+                                let prev = self.primary_scroll.offset;
+                                self.primary_scroll.offset = next_off;
+                                self.primary_scroll.clamp_to(rows, cap);
+                                self.primary_scroll.offset != prev
+                            }
+                            StreamLane::SplitBuy => {
+                                let rows = self.engine.buy_rows();
+                                let prev = self.split_buy_scroll.offset;
+                                self.split_buy_scroll.offset = next_off;
+                                self.split_buy_scroll.clamp_to(rows, cap);
+                                self.split_buy_scroll.offset != prev
+                            }
+                            StreamLane::SplitSell => {
+                                let rows = self.engine.sell_rows();
+                                let prev = self.split_sell_scroll.offset;
+                                self.split_sell_scroll.offset = next_off;
+                                self.split_sell_scroll.clamp_to(rows, cap);
+                                self.split_sell_scroll.offset != prev
+                            }
                         };
                         if changed {
                             scroll_dirty = true;

@@ -1559,6 +1559,8 @@ pub fn verify_reactive_tree_layout_scene() {
     hb.push(crate::tree::Hitbox {
         node: p1,
         local_rect: crate::math::LogicalRect::new(px(0.0), px(0.0), px(10.0), px(10.0)),
+        base_local_rect: crate::math::LogicalRect::new(px(0.0), px(0.0), px(10.0), px(10.0)),
+        has_rect_override: false,
         world_aabb: crate::math::LogicalRect::new(px(0.0), px(0.0), px(10.0), px(10.0)),
         world_transform: Affine2D {
             m00: 0.0,
@@ -3589,9 +3591,10 @@ pub fn verify_window_interaction_headless() {
         let mut pct_lay = LayoutStyle::default();
         pct_lay.taffy.padding.left = taffy::style::LengthPercentage::percent(0.05);
         pct_lay.taffy.padding.right = taffy::style::LengthPercentage::percent(0.05);
-        let (sa_auto_outer, _) = crate::controls::navigation::ScrollArea::new()
+        let sa_auto_outer = crate::controls::navigation::ScrollArea::new()
             .layout(pct_lay)
-            .mount(&mut ctx, root);
+            .mount(&mut ctx, root)
+            .outer();
         let empty_seg = crate::controls::button::SegmentedControl::new(Vec::new(), 0)
             .disabled(true)
             .mount(&mut ctx, root);

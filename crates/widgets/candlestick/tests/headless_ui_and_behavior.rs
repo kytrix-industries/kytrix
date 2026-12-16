@@ -4898,3 +4898,79 @@ fn floating_huds_are_borderless_with_shadow_and_axis_capsules_keep_base_radius()
     });
     assert_hud_and_capsules(h.window(), &theme);
 }
+
+#[test]
+fn indicator_modal_scroll_area_floating_scrollbars_and_overflow() {
+    let _g = COUNTER_GATE.read().unwrap();
+    let hub = Arc::new(MockCandlestickHub::new());
+    let sel = hub.setup_binance_btc(vec![Adjustment::None]);
+    hub.set_on_candles(|_| Ok(make_candles(80, 1_700_000_000_000, 60_000)));
+
+    let mut cfg = CandlestickTabConfig::default();
+    cfg.indicator.ma.lines = (0..6)
+        .map(|i| candlestick::IndicatorLineConfig::new(5 + i * 5, i as u8))
+        .collect();
+    let mut h = build_loaded_harness(Arc::clone(&hub), Some(sel), cfg);
+    h.resize(900.0, 360.0);
+    h.pump_until(Duration::from_secs(3), |harness| {
+        harness.visible_texts().iter().any(|t| t.starts_with("O "))
+    });
+    h.pump_until_idle(60);
+
+    h.click_a11y(accesskit::Role::Button, "Indicators");
+    h.pump_frames(4, 16.6);
+    assert_has_a11y_role(h.window(), accesskit::Role::Dialog, "Chart settings");
+
+    let mut scroll_views: Vec<_> = h
+        .dom_nodes()
+        .into_iter()
+        .filter(|n| n.visible && n.a11y_role == Some(accesskit::Role::ScrollView))
+        .collect();
+    scroll_views.sort_by(|a, b| a.x.total_cmp(&b.x));
+    assert_eq!(
+        scroll_views.len(),
+        2,
+        "IndicatorModal must mount ScrollArea for both list_slot and detail_slot"
+    );
+
+    let list_vp = scroll_views[0].id;
+    let detail_vp = scroll_views[1].id;
+    assert!(
+        h.window().scroll_max_offset(list_vp).y.value() > 1.0,
+        "list ScrollArea must overflow at compact modal height"
+    );
+    assert!(
+        h.window().scroll_max_offset(detail_vp).y.value() > 1.0,
+        "detail ScrollArea must overflow when content exceeds viewport height"
+    );
+
+    for vp in [list_vp, detail_vp] {
+        let outer = h.window().parent(vp).expect("scroll area outer");
+        let mut thumb_rect = None;
+        let mut hit_rect = None;
+        for c in h.window().children(outer) {
+            let m = h.window().node_motion(c);
+            if let Some(r) = m.rect_override()
+                && r[2] > 0.5
+                && r[3] > 0.5
+            {
+                if m.opacity.is_some() {
+                    thumb_rect = Some(r);
+                } else {
+                    hit_rect = Some(r);
+                }
+            }
+        }
+        let tr = thumb_rect.expect("modal ScrollArea floating 3px thumb");
+        let hr = hit_rect.expect("modal ScrollArea hit target");
+        assert!((tr[2] - 3.0).abs() < 0.2, "rest thumb width must be 3px");
+        let dx = hr[0] + hr[2] * 0.5;
+        let dy = hr[1] + hr[3] * 0.5;
+        h.drag((dx, dy), (dx, dy + 40.0), 4);
+        h.pump_frames(3, 16.6);
+        assert!(
+            h.window().scroll_offset(vp).y.value() > 0.0,
+            "dragging modal ScrollArea thumb must scroll viewport"
+        );
+    }
+}

@@ -90,7 +90,7 @@ fn m3_controls_full_handle_and_branch_coverage() {
         cb_h,
         sw_h,
         rg_h,
-        scroll_outer,
+        sa_h,
         scroll_vp,
         hover_btn,
         tip_btn,
@@ -187,15 +187,15 @@ fn m3_controls_full_handle_and_branch_coverage() {
         .mount_with(&mut ctx, col, move |_| ch3.set(ch3.get() + 1));
         let _rc = RadioCard::new("RC").mount_with(&mut ctx, col, move || ch4.set(ch4.get() + 1));
 
-        let (outer, vp) = ScrollArea::default()
+        let sa_h = ScrollArea::default()
             .layout(
                 LayoutStyle::default()
                     .size(px(160.0), px(80.0))
                     .flex_shrink(0.0),
             )
             .axes(ScrollAxes::Both)
-            .always_visible(true)
             .mount(&mut ctx, col);
+        let vp = sa_h.viewport();
         let row = ctx.mount_box(
             vp,
             LayoutStyle::default()
@@ -243,7 +243,7 @@ fn m3_controls_full_handle_and_branch_coverage() {
             cb,
             sw,
             rg,
-            outer,
+            sa_h,
             vp,
             hbtn.root(),
             tbtn.root(),
@@ -437,10 +437,17 @@ fn m3_controls_full_handle_and_branch_coverage() {
         let _ = tid;
     }
 
-    let thumbs = app.window(win).unwrap().children(scroll_outer);
-    let v_thumb = thumbs[1];
-    let h_thumb = thumbs[2];
-    let vt_pt = center_of(&app, win, v_thumb);
+    let (vt_pt, ht_pt) = {
+        let w = app.window(win).unwrap();
+        let v_hit = sa_h.vertical_scrollbar().unwrap().hit_target();
+        let h_hit = sa_h.horizontal_scrollbar().unwrap().hit_target();
+        let vr = w.node_motion(v_hit).rect_override().unwrap();
+        let hr = w.node_motion(h_hit).rect_override().unwrap();
+        (
+            LogicalPoint::new(px(vr[0] + vr[2] * 0.5), px(vr[1] + vr[3] * 0.5)),
+            LogicalPoint::new(px(hr[0] + hr[2] * 0.5), px(hr[1] + hr[3] * 0.5)),
+        )
+    };
     app.inject_input(
         win,
         InputKind::PointerMove {
@@ -471,7 +478,6 @@ fn m3_controls_full_handle_and_branch_coverage() {
             modifiers: Modifiers::empty(),
         },
     );
-    let ht_pt = center_of(&app, win, h_thumb);
     app.inject_input(
         win,
         InputKind::PointerDown {
@@ -1008,13 +1014,8 @@ fn m3_controls_100_percent_branches() {
         });
 
         let mut vl_m = VirtualListModel::uniform(20, px(24.0), px(80.0));
-        let _ = VirtualList::default().always_show_scrollbar(false).mount(
-            &mut ctx,
-            col,
-            &vl_m,
-            None,
-            |_, _, _| {},
-        );
+        let vl_h = VirtualList::default().mount(&mut ctx, col, None, None);
+        vl_h.sync_rows(&mut ctx, &vl_m, |_, _, _| {});
         vl_m.scroll_by(0.0);
 
         let h_trig = Button::new("HcTrig").mount(&mut ctx, col);
@@ -1031,13 +1032,14 @@ fn m3_controls_100_percent_branches() {
             c_trig.root(),
             |_| {},
         );
-        let (so, _) = ScrollArea::new()
+        let so = ScrollArea::new()
             .layout(
                 LayoutStyle::default()
                     .size(px(100.0), px(40.0))
                     .flex_shrink(0.0),
             )
-            .mount(&mut ctx, col);
+            .mount(&mut ctx, col)
+            .outer();
 
         (
             b_ico,
@@ -1436,10 +1438,11 @@ fn m3_controls_remaining_regions() {
             &theme,
         );
 
-        let (sroot, svp) = ScrollArea::default()
+        let sa_r = ScrollArea::default()
             .axes(ScrollAxes::Both)
             .layout(LayoutStyle::default().size(px(140.0), px(80.0)))
             .mount(&mut ctx, row1);
+        let (sroot, svp) = (sa_r.outer(), sa_r.viewport());
         ctx.mount_box(
             svp,
             LayoutStyle::default().size(px(300.0), px(200.0)),
@@ -2030,10 +2033,11 @@ fn m2_headless_probes_and_retained_window_apis() {
             LayoutStyle::default().column().size(px(640.0), px(480.0)),
         );
         let mut ctx = UiContext::new(w, Arc::clone(&theme));
-        let (_, vp) = ScrollArea::default()
+        let vp = ScrollArea::default()
             .axes(ScrollAxes::Vertical)
             .layout(LayoutStyle::default().size(px(200.0), px(100.0)))
-            .mount(&mut ctx, root);
+            .mount(&mut ctx, root)
+            .viewport();
         ctx.mount_box(
             vp,
             LayoutStyle::default().size(px(200.0), px(400.0)),

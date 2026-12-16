@@ -3,7 +3,9 @@ use std::{cell::RefCell, ops::Range, rc::Rc, sync::Arc};
 use smol_str::{SmolStr, format_smolstr};
 
 use crate::{
+    app::Window,
     color::Color,
+    controls::scrollbar::{OverlayScrollbar, OverlayScrollbarHandle},
     kit::{
         context::{UiContext, fill_col, row_bar, row_c},
         interactive::{attach_row_motion, wire_click_handler, wire_scroll_bubble},
@@ -12,7 +14,7 @@ use crate::{
     math::{LogicalEdges, LogicalPx, px},
     style::{Cursor, LayoutStyle, VisualStyle},
     text::shaper::TextAlign,
-    theme::{SurfaceRole, TextRole, clamp_f32},
+    theme::{SurfaceRole, TextRole, Theme, clamp_f32},
     tree::{FocusPolicy, NodeId, VirtualListState},
 };
 
@@ -116,73 +118,65 @@ widget_struct! {
         sticky_header: bool = true,
         on_row_click: Option<RowClickCallback> = None,
         on_scroll: Option<GridScrollCallback> = None,
+        on_scroll_to: Option<GridScrollCallback> = None,
     }
     new(columns: Vec<GridColumn> => columns: Vec<GridColumn> = columns)
     setters {
         val on_row_click: Option<RowClickCallback>;
         val on_scroll: Option<GridScrollCallback>;
+        val on_scroll_to: Option<GridScrollCallback>;
     }
 }
 
-impl DataGrid {
-    pub fn mount_virtual_with<
+#[derive(Clone)]
+pub struct DataGridHandle {
+    root: NodeId,
+    body_host: NodeId,
+    rows_slot: NodeId,
+    scrollbar: OverlayScrollbarHandle,
+    columns: Vec<GridColumn>,
+    col_lays: Vec<Rc<LayoutStyle>>,
+    on_row_click: Option<RowClickCallback>,
+}
+
+impl DataGridHandle {
+    pub fn root(&self) -> NodeId {
+        self.root
+    }
+
+    pub fn body_host(&self) -> NodeId {
+        self.body_host
+    }
+
+    pub fn scrollbar(&self) -> &OverlayScrollbarHandle {
+        &self.scrollbar
+    }
+
+    pub fn sync_rows<
         K: FnMut(usize) -> DataGridRowKind,
         F: FnMut(&mut UiContext<'_>, NodeId, usize, usize, &GridColumn),
     >(
         &self,
         ctx: &mut UiContext<'_>,
-        parent: NodeId,
         model: &DataGridModel,
         mut row_kind: K,
         mut render_cell: F,
-    ) -> (NodeId, Range<usize>, Vec<NodeId>) {
-        self.mount_virtual_dyn(ctx, parent, model, &mut row_kind, &mut render_cell)
+    ) -> (Range<usize>, Vec<NodeId>) {
+        self.sync_rows_dyn(ctx, model, &mut row_kind, &mut render_cell)
     }
 
-    fn mount_virtual_dyn(
+    fn sync_rows_dyn(
         &self,
         ctx: &mut UiContext<'_>,
-        parent: NodeId,
         model: &DataGridModel,
         row_kind: &mut dyn FnMut(usize) -> DataGridRowKind,
         render_cell: &mut dyn FnMut(&mut UiContext<'_>, NodeId, usize, usize, &GridColumn),
-    ) -> (NodeId, Range<usize>, Vec<NodeId>) {
-        let root = ctx.mount_box_plain(parent, fill_col());
-        ctx.set_a11y(root, accesskit::Role::Grid, "data grid", None);
-        if let Some(cb) = self.on_scroll.as_ref().map(Rc::clone) {
-            wire_scroll_bubble(ctx, root, cb);
-        }
-        let p = ctx.theme.palette;
-        if self.sticky_header {
-            let hdr = ctx.mount_box_plain(root, row_bar(px(24.0), px(8.0), 6.0).flex_shrink(0.0));
-            let cvis = Arc::new(VisualStyle::default().with_radius(ctx.theme.radius.base));
-            for col in &self.columns {
-                let lay = col.apply_sizing(
-                    row_c(3.0)
-                        .height(px(20.0))
-                        .padding(LogicalEdges::xy(px(3.0), px(0.0)))
-                        .min_width(px(0.0)),
-                );
-                let cell = ctx.mount_box_rc(hdr, Rc::new(lay), Arc::clone(&cvis));
-                let mut ts = ctx.theme.text_style(TextRole::Meta, p.text_muted);
-                ts.align = match col.align {
-                    ColumnAlign::Left => TextAlign::Start,
-                    ColumnAlign::Center => TextAlign::Center,
-                    ColumnAlign::Right => TextAlign::End,
-                };
-                ctx.text_plain(cell, col.label.clone(), ts);
-            }
-            Separator::horizontal().mount(ctx, root);
-        }
+    ) -> (Range<usize>, Vec<NodeId>) {
+        ctx.window.clear_children(self.rows_slot);
         let range = model.visible_range();
-        let body = ctx.mount_box_plain(root, fill_col().flex_grow(1.0));
+        let p = ctx.theme.palette;
         let row_h = ctx.theme.chrome.row_height;
         let row_lay = Rc::new(row_bar(row_h, px(8.0), 6.0).flex_shrink(0.0));
-        let col_lays: Vec<Rc<LayoutStyle>> = self
-            .columns
-            .iter()
-            .map(|c| Rc::new(c.apply_sizing(row_c(0.0).min_width(px(0.0)).overflow_hidden())))
-            .collect();
         let flat_vis = ctx.theme.surface_visual_arc(SurfaceRole::FlatRow);
         let sel_vis = Arc::new(
             ctx.theme
@@ -212,7 +206,7 @@ impl DataGrid {
                         p.text_muted,
                     )
                 };
-                let r = ctx.mount_box_rc(body, Rc::new(lay), vis);
+                let r = ctx.mount_box_rc(self.rows_slot, Rc::new(lay), vis);
                 ctx.set_a11y(r, role, title.clone(), None);
                 ctx.text(r, title, tr, col);
                 r
@@ -223,7 +217,7 @@ impl DataGrid {
                 DataGridRowKind::Cells => {
                     let is_sel = model.selected_row == Some(row_idx);
                     let r = ctx.mount_box_rc(
-                        body,
+                        self.rows_slot,
                         Rc::clone(&row_lay),
                         Arc::clone(if is_sel { &sel_vis } else { &flat_vis }),
                     );
@@ -249,7 +243,7 @@ impl DataGrid {
                         let cb = Rc::clone(click_cb);
                         wire_click_handler(ctx, r, false, move || (cb.borrow_mut())(row_idx));
                     }
-                    for (ci, (col, lay)) in self.columns.iter().zip(&col_lays).enumerate() {
+                    for (ci, (col, lay)) in self.columns.iter().zip(&self.col_lays).enumerate() {
                         let cell = ctx.mount_box_rc(r, Rc::clone(lay), Arc::clone(&def_vis));
                         render_cell(ctx, cell, row_idx, ci, col);
                     }
@@ -258,6 +252,72 @@ impl DataGrid {
             };
             mounted.push(row);
         }
-        (root, range, mounted)
+        self.scrollbar.sync(
+            ctx.window,
+            model.viewport_height.0,
+            model.list.total_height().0,
+            model.scroll_y.0,
+        );
+        (range, mounted)
+    }
+
+    pub fn sync_theme(&self, window: &mut Window, theme: &Theme) {
+        self.scrollbar.sync_theme(window, theme);
+    }
+}
+
+impl DataGrid {
+    pub fn mount(&self, ctx: &mut UiContext<'_>, parent: NodeId) -> DataGridHandle {
+        let root = ctx.mount_box_plain(parent, fill_col());
+        ctx.set_a11y(root, accesskit::Role::Grid, "data grid", None);
+        if let Some(cb) = self.on_scroll.as_ref().map(Rc::clone) {
+            wire_scroll_bubble(ctx, root, cb);
+        }
+        let p = ctx.theme.palette;
+        if self.sticky_header {
+            let hdr = ctx.mount_box_plain(root, row_bar(px(24.0), px(8.0), 6.0).flex_shrink(0.0));
+            let cvis = Arc::new(VisualStyle::default().with_radius(ctx.theme.radius.base));
+            for col in &self.columns {
+                let lay = col.apply_sizing(
+                    row_c(3.0)
+                        .height(px(20.0))
+                        .padding(LogicalEdges::xy(px(3.0), px(0.0)))
+                        .min_width(px(0.0)),
+                );
+                let cell = ctx.mount_box_rc(hdr, Rc::new(lay), Arc::clone(&cvis));
+                let mut ts = ctx.theme.text_style(TextRole::Meta, p.text_muted);
+                ts.align = match col.align {
+                    ColumnAlign::Left => TextAlign::Start,
+                    ColumnAlign::Center => TextAlign::Center,
+                    ColumnAlign::Right => TextAlign::End,
+                };
+                ctx.text_plain(cell, col.label.clone(), ts);
+            }
+            Separator::horizontal().mount(ctx, root);
+        }
+        let body_host =
+            ctx.mount_box_plain(root, fill_col().flex_grow(1.0).relative().overflow_hidden());
+        let rows_slot = ctx.mount_box_plain(body_host, fill_col());
+        ctx.set_pointer_transparent(rows_slot);
+        let on_scroll_to = self.on_scroll_to.as_ref().map(Rc::clone);
+        let scrollbar = OverlayScrollbar::vertical().mount(ctx, body_host, move |next_off| {
+            if let Some(cb) = &on_scroll_to {
+                (cb.borrow_mut())(next_off);
+            }
+        });
+        let col_lays = self
+            .columns
+            .iter()
+            .map(|c| Rc::new(c.apply_sizing(row_c(0.0).min_width(px(0.0)).overflow_hidden())))
+            .collect();
+        DataGridHandle {
+            root,
+            body_host,
+            rows_slot,
+            scrollbar,
+            columns: self.columns.clone(),
+            col_lays,
+            on_row_click: self.on_row_click.as_ref().map(Rc::clone),
+        }
     }
 }

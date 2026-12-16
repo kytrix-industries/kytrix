@@ -11,7 +11,7 @@ use ui::{
         feedback::{AlertBanner, AlertTone, Badge, BadgeTone, Spinner},
         input::TextInput,
         overlay::{ModalHandle, ModalPreset, ModalShell},
-        virtual_list::{ScrollCallback, VirtualList, VirtualListModel},
+        virtual_list::{ScrollCallback, VirtualList, VirtualListHandle, VirtualListModel},
     },
     interaction::{EventPhase, Propagation},
     kit::{
@@ -61,9 +61,11 @@ pub struct ManageAddressesDialog {
     draft_address: SmolStr,
     notice: Option<DialogNotice>,
     list_scroll_y: f32,
+    list_handle: Option<VirtualListHandle>,
     mounted: Option<MountedDialog>,
     shell_dirty: bool,
     body_dirty: bool,
+    list_dirty: bool,
 }
 
 impl Default for ManageAddressesDialog {
@@ -78,9 +80,11 @@ impl ManageAddressesDialog {
             draft_address: SmolStr::default(),
             notice: None,
             list_scroll_y: 0.0,
+            list_handle: None,
             mounted: None,
             shell_dirty: true,
             body_dirty: true,
+            list_dirty: false,
         }
     }
 
@@ -114,8 +118,17 @@ impl ManageAddressesDialog {
     }
 
     pub fn scroll_list(&mut self, delta_y: f32) {
-        self.list_scroll_y = (self.list_scroll_y + delta_y).max(0.0);
-        self.body_dirty = true;
+        if delta_y.is_finite() {
+            self.list_scroll_y = (self.list_scroll_y + delta_y).max(0.0);
+            self.list_dirty = true;
+        }
+    }
+
+    pub fn set_scroll_y(&mut self, next_y: f32) {
+        if next_y.is_finite() {
+            self.list_scroll_y = next_y.max(0.0);
+            self.list_dirty = true;
+        }
     }
 
     pub fn mark_body_dirty(&mut self) {
@@ -137,6 +150,7 @@ impl ManageAddressesDialog {
     }
 
     pub fn close(&mut self, ctx: &mut UiContext<'_>) {
+        self.list_handle = None;
         let Some(mounted) = self.mounted.take() else {
             return;
         };
@@ -227,6 +241,42 @@ impl ManageAddressesDialog {
                 ctx.window.focus_node(node, false);
             }
             self.body_dirty = false;
+            self.list_dirty = false;
+        } else if self.list_dirty
+            && let Some(mounted) = self.mounted.as_ref()
+        {
+            let (_win_w, win_h) = root_window_size(ctx);
+            let panel_h = (win_h - 210.0).clamp(180.0, 360.0);
+            let list_viewport_h = (panel_h - 110.0).max(ADDRESS_ROW_HEIGHT_PX * 3.0);
+            let synced = if let Some(data) = state.selections.filter(|d| !d.is_empty())
+                && let Some(handle) = self
+                    .list_handle
+                    .as_ref()
+                    .filter(|h| ctx.window.is_alive(h.root()))
+                    .cloned()
+            {
+                let mut model = VirtualListModel::uniform(
+                    data.len(),
+                    px(ADDRESS_ROW_HEIGHT_PX),
+                    px(list_viewport_h.max(ADDRESS_ROW_HEIGHT_PX)),
+                );
+                model.scroll_by(self.list_scroll_y);
+                self.list_scroll_y = model.scroll_y.value();
+                handle.sync_theme(ctx.window, &ctx.theme);
+                self.sync_address_rows(ctx, &handle, &model, data, state);
+                clear_subtree_layout_cache(ctx, mounted.handle.body());
+                true
+            } else {
+                false
+            };
+            if !synced {
+                let body_slot = mounted.handle.body();
+                let input_node = self.render_body(ctx, body_slot, restore_input_focus, state);
+                if let Some(mounted) = self.mounted.as_mut() {
+                    mounted.input_text_node = input_node;
+                }
+            }
+            self.list_dirty = false;
         }
     }
 
@@ -237,6 +287,7 @@ impl ManageAddressesDialog {
         input_focused: bool,
         state: &DialogRenderContext<'_>,
     ) -> Option<NodeId> {
+        self.list_handle = None;
         clear_children_and_layout_cache(ctx, body_slot);
 
         let (_win_w, win_h) = root_window_size(ctx);
@@ -566,102 +617,123 @@ impl ManageAddressesDialog {
                 wake.wake();
             })))
         };
+        let on_scroll_to: Option<ScrollCallback> = {
+            let queue = Rc::clone(state.actions);
+            let wake = state.dispatcher.clone();
+            Some(Rc::new(RefCell::new(move |next_y: f32| {
+                queue.borrow_mut().push(UiAction::SetDialogScrollY(next_y));
+                wake.wake();
+            })))
+        };
 
+        let handle = VirtualList::new(state.lang.text("widget.ethereum_wallet.dialog_title"))
+            .separators(true)
+            .mount(ctx, list_panel, on_scroll, on_scroll_to);
+        self.sync_address_rows(ctx, &handle, &model, data, state);
+        self.list_handle = Some(handle);
+    }
+
+    fn sync_address_rows(
+        &self,
+        ctx: &mut UiContext<'_>,
+        handle: &VirtualListHandle,
+        model: &VirtualListModel,
+        data: &SelectionData,
+        state: &DialogRenderContext<'_>,
+    ) {
         let delete_disabled = !state.signed_in || state.fetching || state.mutating;
         let copy_label = state.lang.text("window.account.copy_wallet_address");
         let delete_label = state.lang.text("widget.ethereum_wallet.delete_address");
 
-        VirtualList::new(state.lang.text("widget.ethereum_wallet.dialog_title"))
-            .separators(true)
-            .mount(ctx, list_panel, &model, on_scroll, |ctx, slot, idx| {
-                let Some(selection) = data.selections().get(idx) else {
-                    return;
-                };
-                let address = selection.address.clone();
-                ctx.set_a11y(slot, accesskit::Role::ListItem, address.clone(), None);
+        handle.sync_rows(ctx, model, |ctx, slot, idx| {
+            let Some(selection) = data.selections().get(idx) else {
+                return;
+            };
+            let address = selection.address.clone();
+            ctx.set_a11y(slot, accesskit::Role::ListItem, address.clone(), None);
 
-                let row = ctx.mount_box(
-                    slot,
-                    LayoutStyle::default()
-                        .row()
-                        .width_percent(1.0)
-                        .height(px(ADDRESS_ROW_HEIGHT_PX))
-                        .padding(LogicalEdges::xy(px(8.0), px(0.0)))
-                        .align_center()
-                        .justify_between()
-                        .gap(px(6.0), px(0.0))
-                        .min_width(px(0.0))
-                        .overflow_hidden(),
-                    ctx.theme.surface_visual(SurfaceRole::FlatRow),
-                );
+            let row = ctx.mount_box(
+                slot,
+                LayoutStyle::default()
+                    .row()
+                    .width_percent(1.0)
+                    .height(px(ADDRESS_ROW_HEIGHT_PX))
+                    .padding(LogicalEdges::xy(px(8.0), px(0.0)))
+                    .align_center()
+                    .justify_between()
+                    .gap(px(6.0), px(0.0))
+                    .min_width(px(0.0))
+                    .overflow_hidden(),
+                ctx.theme.surface_visual(SurfaceRole::FlatRow),
+            );
 
-                let mut addr_style = ctx
-                    .theme
-                    .text_style(TextRole::Code, ctx.theme.palette.text_primary);
-                addr_style.wrap = TextWrap::NoWrap;
-                addr_style.overflow = TextOverflow::Ellipsis;
-                addr_style.max_lines = Some(1);
-                ctx.mount_text_styled(
-                    row,
-                    address.clone(),
-                    addr_style,
-                    LayoutStyle::default()
-                        .flex_grow(1.0)
-                        .min_width(px(0.0))
-                        .flex_shrink(1.0),
-                );
+            let mut addr_style = ctx
+                .theme
+                .text_style(TextRole::Code, ctx.theme.palette.text_primary);
+            addr_style.wrap = TextWrap::NoWrap;
+            addr_style.overflow = TextOverflow::Ellipsis;
+            addr_style.max_lines = Some(1);
+            ctx.mount_text_styled(
+                row,
+                address.clone(),
+                addr_style,
+                LayoutStyle::default()
+                    .flex_grow(1.0)
+                    .min_width(px(0.0))
+                    .flex_shrink(1.0),
+            );
 
-                let actions_box = ctx.mount_box(
-                    row,
-                    LayoutStyle::default()
-                        .row()
-                        .align_center()
-                        .gap(px(4.0), px(0.0))
-                        .flex_shrink(0.0),
-                    VisualStyle::default(),
-                );
+            let actions_box = ctx.mount_box(
+                row,
+                LayoutStyle::default()
+                    .row()
+                    .align_center()
+                    .gap(px(4.0), px(0.0))
+                    .flex_shrink(0.0),
+                VisualStyle::default(),
+            );
 
-                let copy_addr = address.clone();
-                let copy_queue = Rc::clone(state.actions);
-                let copy_wake = state.dispatcher.clone();
-                IconButton::new(IconName::Copy, format_smolstr!("{copy_label} {address}"))
-                    .tone(ButtonTone::Ghost)
-                    .size(ControlSize::Xs)
-                    .mount_with(ctx, actions_box, move || {
-                        copy_queue
-                            .borrow_mut()
-                            .push(UiAction::CopyText(copy_addr.clone()));
-                        copy_wake.wake();
-                    });
-
-                let url = explorer_url_for_address(&address);
-                let url_queue = Rc::clone(state.actions);
-                let url_wake = state.dispatcher.clone();
-                IconButton::new(
-                    IconName::ExternalLink,
-                    format_smolstr!("Etherscan {address}"),
-                )
+            let copy_addr = address.clone();
+            let copy_queue = Rc::clone(state.actions);
+            let copy_wake = state.dispatcher.clone();
+            IconButton::new(IconName::Copy, format_smolstr!("{copy_label} {address}"))
                 .tone(ButtonTone::Ghost)
                 .size(ControlSize::Xs)
                 .mount_with(ctx, actions_box, move || {
-                    url_queue.borrow_mut().push(UiAction::OpenUrl(url.clone()));
-                    url_wake.wake();
+                    copy_queue
+                        .borrow_mut()
+                        .push(UiAction::CopyText(copy_addr.clone()));
+                    copy_wake.wake();
                 });
 
-                let delete_addr = address.clone();
-                let delete_queue = Rc::clone(state.actions);
-                let delete_wake = state.dispatcher.clone();
-                IconButton::new(IconName::Trash, format_smolstr!("{delete_label} {address}"))
-                    .tone(ButtonTone::Danger)
-                    .size(ControlSize::Xs)
-                    .disabled(delete_disabled)
-                    .mount_with(ctx, actions_box, move || {
-                        delete_queue
-                            .borrow_mut()
-                            .push(UiAction::DeleteAddress(delete_addr.clone()));
-                        delete_wake.wake();
-                    });
+            let url = explorer_url_for_address(&address);
+            let url_queue = Rc::clone(state.actions);
+            let url_wake = state.dispatcher.clone();
+            IconButton::new(
+                IconName::ExternalLink,
+                format_smolstr!("Etherscan {address}"),
+            )
+            .tone(ButtonTone::Ghost)
+            .size(ControlSize::Xs)
+            .mount_with(ctx, actions_box, move || {
+                url_queue.borrow_mut().push(UiAction::OpenUrl(url.clone()));
+                url_wake.wake();
             });
+
+            let delete_addr = address.clone();
+            let delete_queue = Rc::clone(state.actions);
+            let delete_wake = state.dispatcher.clone();
+            IconButton::new(IconName::Trash, format_smolstr!("{delete_label} {address}"))
+                .tone(ButtonTone::Danger)
+                .size(ControlSize::Xs)
+                .disabled(delete_disabled)
+                .mount_with(ctx, actions_box, move || {
+                    delete_queue
+                        .borrow_mut()
+                        .push(UiAction::DeleteAddress(delete_addr.clone()));
+                    delete_wake.wake();
+                });
+        });
     }
 }
 
