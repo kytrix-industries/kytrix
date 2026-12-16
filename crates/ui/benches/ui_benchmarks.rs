@@ -7,7 +7,10 @@ use ui::{
     app::{App, Window},
     chart::{BarInstance, ChartContent, ChartLayer, PolylineLayer},
     color::{Color, linear_to_srgb_u8, srgb_f32_to_linear, srgb_u8_to_linear},
-    controls::select::{MultiCombobox, MultiSelect, SelectOption},
+    controls::{
+        feedback::BrandLoader,
+        select::{MultiCombobox, MultiSelect, SelectOption},
+    },
     event::{KeyCode, Modifiers},
     finance::{
         data_grid::{DataGrid, DataGridModel, DataGridRowKind, GridColumn},
@@ -890,6 +893,40 @@ fn bench_select_and_multiselect(c: &mut Criterion) {
     g.finish();
 }
 
+fn bench_brand_loader_motion_step(c: &mut Criterion) {
+    let mut g = c.benchmark_group("brand_loader");
+    let mut headless = HeadlessApp::new(HeadlessBackend::Auto);
+    let win = headless
+        .create_window(
+            "bench-brand-loader-1080p",
+            LogicalSize::new(px(1920.0), px(1080.0)),
+            ScaleFactor::ONE,
+        )
+        .expect("brand loader bench window");
+    {
+        let w = headless.window_mut(win).expect("w");
+        let mut ctx = UiContext::new(w, Theme::dark());
+        let root = CanvasRoot::mount(&mut ctx, LayoutStyle::default().column());
+        BrandLoader::new(px(36.0)).mount(&mut ctx, root);
+        let row = ctx.mount_box(
+            root,
+            LayoutStyle::default().row().gap(px(12.0), px(0.0)),
+            VisualStyle::default(),
+        );
+        for _ in 0..8 {
+            BrandLoader::new(px(24.0)).mount(&mut ctx, row);
+        }
+    }
+    let _ = headless.step_window(win, 16.0).expect("init");
+    g.bench_function("brand_loader_motion_step_1080p", |b| {
+        b.iter(|| {
+            let out = headless.step_window(win, 16.0).expect("step");
+            black_box(out.motion_only_update);
+        });
+    });
+    g.finish();
+}
+
 criterion_group!(
     ui_benches,
     bench_reactive,
@@ -897,6 +934,7 @@ criterion_group!(
     bench_text_and_animation,
     bench_render_and_finance,
     bench_gpu_pipeline,
-    bench_select_and_multiselect
+    bench_select_and_multiselect,
+    bench_brand_loader_motion_step
 );
 criterion_main!(ui_benches);

@@ -1410,6 +1410,77 @@ fn perf_gate_suite() {
         passed: non_idle == 0,
     });
 
+    {
+        let ws_win = headless
+            .create_window(
+                "widget-surface-loading",
+                LogicalSize::new(px(480.0), px(320.0)),
+                ScaleFactor::ONE,
+            )
+            .expect("ws win");
+        let mut surface = {
+            let th = host.current_theme(headless.reactive());
+            let mut ui = UiContext::new(headless.window_mut(ws_win).expect("ws win"), th);
+            let root = CanvasRoot::mount(&mut ui, LayoutStyle::default().column().fill());
+            let mut s = WidgetSurface::mount(&mut ui, root);
+            s.update(&mut ui, &host.language, WidgetStatusState::Loading, false);
+            s
+        };
+        let _ = headless.step_window(ws_win, 16.0).expect("ws init");
+        let dom = headless.dump_dom(ws_win);
+        let bl_node = dom
+            .iter()
+            .find(|n| n.kind == "BrandLoader" && n.visible)
+            .expect("WidgetStatusState::Loading must mount visible BrandLoader");
+        assert!((bl_node.width - 36.0).abs() <= 0.5);
+        assert!((bl_node.height - 36.0).abs() <= 0.5);
+
+        let _ = headless.step_window(ws_win, 16.0).expect("ws prime");
+        let rebuilds_before = headless.batch_rebuilds(ws_win);
+        let mut ws_layout_runs = 0u64;
+        let mut ws_paint_runs = 0u64;
+        for _ in 0..10 {
+            let o = headless.step_window(ws_win, 16.0).expect("ws motion");
+            if o.did_layout {
+                ws_layout_runs += 1;
+            }
+            if o.did_paint {
+                ws_paint_runs += 1;
+            }
+        }
+        let ws_rebuilds = headless.batch_rebuilds(ws_win) - rebuilds_before;
+        invariants.push(Invariant {
+            name: "widget_surface_loading_motion_layout_runs",
+            actual: ws_layout_runs,
+            limit: 0,
+            passed: ws_layout_runs == 0,
+        });
+        invariants.push(Invariant {
+            name: "widget_surface_loading_motion_paint_runs",
+            actual: ws_paint_runs,
+            limit: 0,
+            passed: ws_paint_runs == 0,
+        });
+        invariants.push(Invariant {
+            name: "widget_surface_loading_batch_rebuilds",
+            actual: ws_rebuilds,
+            limit: 0,
+            passed: ws_rebuilds == 0,
+        });
+
+        {
+            let th = host.current_theme(headless.reactive());
+            let mut ui = UiContext::new(headless.window_mut(ws_win).expect("ws win"), th);
+            surface.update(&mut ui, &host.language, WidgetStatusState::Ready, true);
+        }
+        let _ = headless.step_window(ws_win, 16.0).expect("ws ready frame");
+        let settled_out = headless.step_window(ws_win, 16.0).expect("ws ready idle");
+        assert!(
+            settled_out.idle,
+            "transitioning WidgetSurface to Ready(has_content=true) must settle immediately"
+        );
+    }
+
     println!(
         "PERF_GATE_JSON:{}",
         format_json(backend_name, &invariants, &metrics)

@@ -10,7 +10,7 @@ use ui::{
     chart::{ChartContent, ChartLayer, PolylineLayer},
     controls::{
         button::{Button, ButtonTone},
-        feedback::{AlertBanner, AlertTone, Badge, BadgeTone, Spinner},
+        feedback::{AlertBanner, AlertTone, Badge, BadgeTone, BrandLoader},
         forms::SectionCard,
         overlay::{ConfirmDialog, ModalHandle, ModalPreset, ModalShell},
     },
@@ -809,7 +809,7 @@ pub(super) fn mount_sign_in_waiting_dialog(
             .gap(sp.md, px(0.0)),
         VisualStyle::default(),
     );
-    Spinner::new(px(18.0)).mount(ui, wait_row);
+    BrandLoader::new(px(24.0)).mount(ui, wait_row);
     ui.mount_text(
         wait_row,
         tr.text("shell.settings.sign_in_waiting"),

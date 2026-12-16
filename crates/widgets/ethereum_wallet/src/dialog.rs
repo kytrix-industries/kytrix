@@ -8,7 +8,7 @@ use smol_str::{SmolStr, format_smolstr};
 use ui::{
     controls::{
         button::{Button, ButtonTone, IconButton},
-        feedback::{AlertBanner, AlertTone, Badge, BadgeTone, Spinner},
+        feedback::{AlertBanner, AlertTone, Badge, BadgeTone, BrandLoader},
         input::TextInput,
         overlay::{ModalHandle, ModalPreset, ModalShell},
         virtual_list::{ScrollCallback, VirtualList, VirtualListHandle, VirtualListModel},
@@ -521,7 +521,7 @@ impl ManageAddressesDialog {
                     .gap(px(0.0), px(8.0)),
                 VisualStyle::default(),
             );
-            Spinner::new(px(18.0)).mount(ctx, loading_box);
+            BrandLoader::new(px(32.0)).mount(ctx, loading_box);
             ctx.mount_text(
                 loading_box,
                 state.lang.text("widget.ethereum_wallet.loading_addresses"),
@@ -577,7 +577,7 @@ impl ManageAddressesDialog {
                     .gap(px(0.0), px(8.0)),
                 VisualStyle::default(),
             );
-            Spinner::new(px(18.0)).mount(ctx, loading_box);
+            BrandLoader::new(px(32.0)).mount(ctx, loading_box);
             ctx.mount_text(
                 loading_box,
                 state.lang.text("common.connecting"),

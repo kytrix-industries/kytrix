@@ -208,7 +208,7 @@ fn print_usage() {
         "perf-gate validates ui structural invariants, latency redlines, Criterion bench\n",
         "compilation, and optional baseline regression comparisons.\n",
         "\n",
-        "verify-dxil recompiles all 15 D3D12 HLSL entry points via dxc.exe and compares\n",
+        "verify-dxil recompiles all 17 D3D12 HLSL entry points via dxc.exe and compares\n",
         "each output byte-for-byte against the committed .dxil files.\n",
         "\n",
         "ui-audit runs zero-allowlist UI architecture, zero-comment, and asset checks.\n",

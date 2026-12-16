@@ -12,7 +12,9 @@ use ui::{
     app::Window,
     controls::{
         button::{Button, ButtonTone},
-        feedback::{AlertBanner, AlertTone, BadgeTone, ProgressBar, ProgressBarHandle, Spinner},
+        feedback::{
+            AlertBanner, AlertTone, BadgeTone, BrandLoader, ProgressBar, ProgressBarHandle, Spinner,
+        },
         markdown::MarkdownView,
         navigation::ScrollArea,
         overlay::{ModalHandle, ModalPreset, ModalShell},
@@ -598,7 +600,7 @@ impl UpdaterDialog {
                 .gap(sp.md, px(0.0)),
             VisualStyle::default(),
         );
-        Spinner::new(px(20.0)).mount(ctx, row);
+        BrandLoader::new(px(24.0)).mount(ctx, row);
 
         let texts = ctx.mount_box(
             row,
@@ -672,7 +674,7 @@ impl UpdaterDialog {
             VisualStyle::default(),
         );
         if show_spinner {
-            Spinner::new(px(18.0)).mount(ctx, row);
+            BrandLoader::new(px(24.0)).mount(ctx, row);
         }
         ctx.mount_text(
             row,

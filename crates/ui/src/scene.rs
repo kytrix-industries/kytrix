@@ -31,7 +31,10 @@ gpu_structs! {
     BackdropBlurItem { rect: [f32; 4], radii: [f32; 4], blur_px: f32, clip_id: u32, motion_id: u32, pad: u32 }
     GpuAmbientBackdrop { base_color: [f32; 4], spot_color: [f32; 4], top_tint: [f32; 4], bottom_bounce: [f32; 4], spot_geom: [f32; 4], spot_curve: [f32; 4], frost_params: [f32; 4], rim_params: [f32; 4] }
     TexQuad { rect: [f32; 4], uv: [f32; 4], color: [f32; 4], radii: [f32; 4], meta: [u32; 4] }
+    GpuBrandLoader { rect: [f32; 4], opacity: f32, clip_id: u32, motion_id: u32, variant: u32 }
 }
+
+const _: () = assert!(std::mem::size_of::<GpuBrandLoader>() == 32);
 
 impl GpuAmbientBackdrop {
     pub fn from_style(backdrop: CanvasBackdrop, dpr: f32) -> Self {
@@ -158,6 +161,10 @@ pub enum RenderBatch {
         count: u32,
     },
     BackdropBlur(u32),
+    BrandLoaders {
+        start: u32,
+        count: u32,
+    },
     PushLayer {
         bounds: [f32; 4],
         opacity: f32,
@@ -180,6 +187,7 @@ pub struct DisplayList {
     pub chart_glows: Vec<GpuChartGlow>,
     pub images: Vec<(ResourceId, Arc<DecodedImage>)>,
     pub backdrop_blurs: Vec<BackdropBlurItem>,
+    pub brand_loaders: Vec<GpuBrandLoader>,
     pub items: Vec<RenderBatch>,
     clip_stack: Vec<u32>,
 }
@@ -202,6 +210,7 @@ impl DisplayList {
         self.chart_glows.clear();
         self.images.clear();
         self.backdrop_blurs.clear();
+        self.brand_loaders.clear();
         self.items.clear();
         self.clip_stack.clear();
         self.clips.push(GpuClipEntry {
@@ -304,6 +313,21 @@ impl DisplayList {
         self.items
             .push(RenderBatch::BackdropBlur(self.backdrop_blurs.len() as u32));
         self.backdrop_blurs.push(item);
+    }
+    pub fn emit_brand_loader(&mut self, mut item: GpuBrandLoader) {
+        item.clip_id = self.current_clip();
+        let idx = self.brand_loaders.len() as u32;
+        self.brand_loaders.push(item);
+        if let Some(RenderBatch::BrandLoaders { start, count }) = self.items.last_mut()
+            && *start + *count == idx
+        {
+            *count += 1;
+        } else {
+            self.items.push(RenderBatch::BrandLoaders {
+                start: idx,
+                count: 1,
+            });
+        }
     }
     pub fn push_layer(&mut self, bounds: [f32; 4], opacity: f32, motion_id: u32) {
         let clip_id = self.current_clip();
@@ -936,6 +960,16 @@ impl Painter<'_> {
                         });
                     }
                 }
+            }
+            NodeKind::BrandLoader if on_screen && dr[2] > 0.5 && dr[3] > 0.5 => {
+                let variant = u32::from(lr.size.width.0.min(lr.size.height.0) <= 24.0);
+                self.w.display_list_mut().emit_brand_loader(GpuBrandLoader {
+                    rect: dr,
+                    opacity: eff_op,
+                    clip_id: 0,
+                    motion_id: own_slot,
+                    variant,
+                });
             }
             _ => {}
         }

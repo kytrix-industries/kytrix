@@ -44,8 +44,8 @@ use crate::{
                 fallback_rgba8_format, map_write_only_with, transition_resource,
             },
             pipeline::{
-                P_AMBIENT, P_BD_COMP, P_CHART, P_CHART_GLOW, P_KAWASE_DOWN, P_LAYER, P_QUAD, P_TEX,
-                ROOT_CONSTANT_DWORDS,
+                P_AMBIENT, P_BD_COMP, P_BRAND_LOADER, P_CHART, P_CHART_GLOW, P_KAWASE_DOWN,
+                P_LAYER, P_QUAD, P_TEX, ROOT_CONSTANT_DWORDS,
             },
             swapchain::{D3d12Presenter, DCompSwapChainPresenter, PresentAcquire},
         },
@@ -230,6 +230,10 @@ enum DrawBatch {
         start: u32,
         count: u32,
     },
+    BrandLoaders {
+        start: u32,
+        count: u32,
+    },
 }
 
 fn as_draw_batch(batch: RenderBatch) -> Option<DrawBatch> {
@@ -246,6 +250,9 @@ fn as_draw_batch(batch: RenderBatch) -> Option<DrawBatch> {
         }),
         RenderBatch::Chart(idx) => Some(DrawBatch::Chart(idx)),
         RenderBatch::ChartGlows { start, count } => Some(DrawBatch::ChartGlows { start, count }),
+        RenderBatch::BrandLoaders { start, count } => {
+            Some(DrawBatch::BrandLoaders { start, count })
+        }
         RenderBatch::PushLayer { .. } | RenderBatch::PopLayer | RenderBatch::BackdropBlur(_) => {
             None
         }
@@ -1447,6 +1454,10 @@ impl D3d12Renderer {
                     (&mut self.scene_bufs.clips, clip_bytes),
                     (&mut self.scene_bufs.quads, quad_bytes),
                     (&mut self.scene_bufs.tex_quads, tq_bytes),
+                    (
+                        &mut self.scene_bufs.brand_loaders,
+                        bytemuck::cast_slice(&dl.brand_loaders),
+                    ),
                 ] {
                     buf.upload_bytes(
                         &self.ctx.device,
@@ -2105,6 +2116,19 @@ impl D3d12Renderer {
                 unsafe {
                     cmd.SetPipelineState(&self.ctx.psos[P_CHART_GLOW]);
                     cmd.SetGraphicsRoot32BitConstant(0, cg_srv, 6);
+                    cmd.SetGraphicsRoot32BitConstant(0, start, 9);
+                    cmd.DrawInstanced(6, count, 0, 0);
+                }
+            }
+            DrawBatch::BrandLoaders { start, count } => {
+                let bl_srv = self
+                    .scene_bufs
+                    .brand_loaders
+                    .srv_slot
+                    .expect("brand_loaders srv");
+                unsafe {
+                    cmd.SetPipelineState(&self.ctx.psos[P_BRAND_LOADER]);
+                    cmd.SetGraphicsRoot32BitConstant(0, bl_srv, 6);
                     cmd.SetGraphicsRoot32BitConstant(0, start, 9);
                     cmd.DrawInstanced(6, count, 0, 0);
                 }

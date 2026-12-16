@@ -13,6 +13,7 @@ use ui::{
     chart::{BarInstance, ChartContent, ChartLayer, PolylineLayer},
     color::Color,
     controls::{
+        feedback::BrandLoader,
         navigation::ScrollArea,
         scrollbar::OverlayScrollbar,
         select::{MultiCombobox, MultiSelect, SelectOption},
@@ -1221,6 +1222,159 @@ fn perf_gate_suite() {
         headless
             .trim_idle_resources(ms_win)
             .expect("trim ms resources");
+    }
+
+    {
+        let bl_win = headless
+            .create_window(
+                "perf-brand-loader-1080p",
+                LogicalSize::new(px(1920.0), px(1080.0)),
+                ScaleFactor::ONE,
+            )
+            .expect("brand loader 1080p window");
+        let holder = {
+            let w = headless.window_mut(bl_win).expect("w");
+            let mut ctx = UiContext::new(w, Theme::dark());
+            let root = CanvasRoot::mount(&mut ctx, LayoutStyle::default().column());
+            let holder = ctx.mount_box(
+                root,
+                LayoutStyle::default().column().gap(px(0.0), px(12.0)),
+                VisualStyle::default(),
+            );
+            BrandLoader::new(px(36.0)).mount(&mut ctx, holder);
+            let row = ctx.mount_box(
+                holder,
+                LayoutStyle::default().row().gap(px(12.0), px(0.0)),
+                VisualStyle::default(),
+            );
+            for _ in 0..8 {
+                BrandLoader::new(px(24.0)).mount(&mut ctx, row);
+            }
+            holder
+        };
+
+        let init_out = headless.step_window(bl_win, 16.0).expect("bl init");
+        let instanced_draw_calls = init_out.render_stats.draw_calls as u64;
+        invariants.push(Invariant {
+            name: "brand_loader_instanced_draw_calls",
+            actual: instanced_draw_calls,
+            limit: 4,
+            passed: instanced_draw_calls > 0 && instanced_draw_calls <= 4,
+        });
+
+        let _ = headless.step_window(bl_win, 16.0).expect("bl prime");
+        let rebuilds_before = headless.batch_rebuilds(bl_win);
+        #[cfg(target_os = "windows")]
+        let tel_before = headless.gpu_telemetry(bl_win).unwrap_or_default();
+        let mut bl_layout_runs = 0u64;
+        let mut bl_paint_runs = 0u64;
+        let bl_motion_us = measure_median_us(3, 25, || {
+            let o = headless.step_window(bl_win, 16.0).expect("bl motion step");
+            if o.did_layout {
+                bl_layout_runs += 1;
+            }
+            if o.did_paint {
+                bl_paint_runs += 1;
+            }
+            black_box(o.motion_only_update);
+        });
+        #[cfg(target_os = "windows")]
+        let tel_after = headless.gpu_telemetry(bl_win).unwrap_or_default();
+        let rebuilds_delta = headless.batch_rebuilds(bl_win) - rebuilds_before;
+        invariants.push(Invariant {
+            name: "brand_loader_motion_batch_rebuilds",
+            actual: rebuilds_delta,
+            limit: 0,
+            passed: rebuilds_delta == 0,
+        });
+        invariants.push(Invariant {
+            name: "brand_loader_motion_layout_runs",
+            actual: bl_layout_runs,
+            limit: 0,
+            passed: bl_layout_runs == 0,
+        });
+        invariants.push(Invariant {
+            name: "brand_loader_motion_paint_runs",
+            actual: bl_paint_runs,
+            limit: 0,
+            passed: bl_paint_runs == 0,
+        });
+        #[cfg(target_os = "windows")]
+        {
+            let partial_delta = tel_after
+                .partial_scissor_frames
+                .saturating_sub(tel_before.partial_scissor_frames);
+            let allocs_delta = tel_after
+                .gpu_alloc_count
+                .saturating_sub(tel_before.gpu_alloc_count);
+            invariants.push(Invariant {
+                name: "brand_loader_d3d12_partial_scissor_active",
+                actual: partial_delta,
+                limit: 1,
+                passed: partial_delta >= 1,
+            });
+            invariants.push(Invariant {
+                name: "brand_loader_d3d12_steady_gpu_allocs",
+                actual: allocs_delta,
+                limit: 0,
+                passed: allocs_delta == 0,
+            });
+        }
+        metrics.push(Metric {
+            name: "brand_loader_motion_step_1080p_us",
+            median_us: bl_motion_us,
+            max_us_redline: 20_000.0,
+        });
+
+        {
+            let w = headless.window_mut(bl_win).expect("w");
+            let _ = w.set_layout_style(holder, LayoutStyle::default().display_none());
+        }
+        let _ = headless.step_window(bl_win, 16.0).expect("bl hide settle");
+        let mut hidden_non_idle = 0u64;
+        for _ in 0..5 {
+            let o = headless.step_window(bl_win, 16.0).expect("bl hidden frame");
+            if !o.idle {
+                hidden_non_idle += 1;
+            }
+        }
+        invariants.push(Invariant {
+            name: "brand_loader_hidden_non_idle",
+            actual: hidden_non_idle,
+            limit: 0,
+            passed: hidden_non_idle == 0,
+        });
+
+        {
+            let w = headless.window_mut(bl_win).expect("w");
+            let _ = w.set_layout_style(
+                holder,
+                LayoutStyle::default().column().gap(px(0.0), px(12.0)),
+            );
+        }
+        let _ = headless.step_window(bl_win, 16.0).expect("bl restore");
+        headless
+            .window_mut(bl_win)
+            .expect("w")
+            .set_reduce_motion(true);
+        let _ = headless.step_window(bl_win, 16.0).expect("bl rm settle");
+        let mut rm_non_idle = 0u64;
+        for _ in 0..5 {
+            let o = headless.step_window(bl_win, 16.0).expect("bl rm frame");
+            if !o.idle {
+                rm_non_idle += 1;
+            }
+        }
+        invariants.push(Invariant {
+            name: "brand_loader_reduce_motion_non_idle",
+            actual: rm_non_idle,
+            limit: 0,
+            passed: rm_non_idle == 0,
+        });
+
+        headless
+            .trim_idle_resources(bl_win)
+            .expect("trim bl resources");
     }
 
     println!(

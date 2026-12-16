@@ -8,7 +8,7 @@ use time::UtcOffset;
 use ui::{
     controls::{
         button::{Button, ButtonTone, IconButton},
-        feedback::{AlertBanner, AlertTone, Spinner},
+        feedback::{AlertBanner, AlertTone, BrandLoader},
         tabs::{TabBar, TabItem},
     },
     finance::{
@@ -350,7 +350,7 @@ pub fn render_detail_page(
                     .gap(px(0.0), px(8.0)),
                 VisualStyle::default(),
             );
-            Spinner::new(px(18.0)).mount(ctx, loading_wrap);
+            BrandLoader::new(px(32.0)).mount(ctx, loading_wrap);
             ctx.mount_text(
                 loading_wrap,
                 state.lang.text("common.loading"),

@@ -6,7 +6,9 @@ use ui::{
     color::Color,
     controls::{
         button::{SegmentedControl, SegmentedOption},
-        feedback::{AlertBanner, AlertTone, Badge, BadgeTone, ProgressBar, RatioBar, Spinner},
+        feedback::{
+            AlertBanner, AlertTone, Badge, BadgeTone, BrandLoader, ProgressBar, RatioBar, Spinner,
+        },
         tabs::{TabBar, TabItem},
         toggle::{CheckState, Checkbox, Switch},
     },
@@ -557,4 +559,150 @@ fn segmented_control_switch_is_zero_layout_and_preserves_spinner_isolation() {
             .rotate_rad;
         assert!(angle_after != angle_before);
     }
+}
+
+#[test]
+fn retained_controls_preserve_sibling_brand_loader_phase_damage_rect_and_zero_rebuilds() {
+    let mut headless = HeadlessApp::new(HeadlessBackend::Auto);
+    let win = headless
+        .create_window(
+            "retained-brand-loader-isolation",
+            LogicalSize::new(px(960.0), px(640.0)),
+            ScaleFactor::ONE,
+        )
+        .expect("window");
+
+    let theme = Theme::dark();
+    let (sw_sig, vis_sig, loader_node, sw_thumb) = {
+        let (w, rt) = headless.window_and_reactive_mut(win).expect("win+rt");
+        let scope = rt.create_scope(None);
+        let sw_sig = rt.create_signal_scoped(false, Some(scope));
+        let vis_sig = rt.create_signal_scoped(true, Some(scope));
+
+        let (root, sw_h, pane, loader_node) = {
+            let mut ctx = UiContext::new(w, Arc::clone(&theme));
+            let root = CanvasRoot::mount(
+                &mut ctx,
+                LayoutStyle::default()
+                    .column()
+                    .padding(LogicalEdges::all(px(16.0)))
+                    .gap(px(0.0), px(12.0)),
+            );
+            let sw_h = Switch::new(false)
+                .label("Toggle Sibling")
+                .mount_with(&mut ctx, root, || {});
+            let pane = ctx.mount_box(
+                root,
+                LayoutStyle::default()
+                    .row()
+                    .align_center()
+                    .gap(px(8.0), px(0.0)),
+                VisualStyle::default(),
+            );
+            let loader_node = BrandLoader::new(px(36.0)).mount(&mut ctx, pane);
+            (root, sw_h, pane, loader_node)
+        };
+        w.bind_scope(root, scope);
+
+        let sw_thumb = sw_h.thumb();
+        let th = Arc::clone(&theme);
+        let mut sw = sw_h;
+        rt.create_effect(w, Some(scope), move |rt, win| {
+            sw.set_checked(win, *rt.read(sw_sig).unwrap(), &th);
+        });
+        let last_vis = Cell::new(true);
+        rt.create_effect(w, Some(scope), move |rt, win| {
+            let show = *rt.read(vis_sig).unwrap();
+            if last_vis.replace(show) != show {
+                let lay = if show {
+                    LayoutStyle::default()
+                        .row()
+                        .align_center()
+                        .gap(px(8.0), px(0.0))
+                } else {
+                    LayoutStyle::default().display_none()
+                };
+                let _ = win.set_layout_style(pane, lay);
+            }
+        });
+
+        (sw_sig, vis_sig, loader_node, sw_thumb)
+    };
+
+    headless.step_window(win, 16.0).expect("initial");
+    let rebuilds_before = headless.batch_rebuilds(win);
+    let vp_area = 960.0 * 640.0;
+    for _ in 0..5 {
+        let out = headless.step_window(win, 16.0).expect("loader frame");
+        assert!(out.motion_only_update);
+        assert!(!out.did_layout);
+        assert!(!out.did_paint);
+        let dmg = out.damage_rect.expect("brand loader damage_rect");
+        assert!(
+            dmg[2] * dmg[3] < vp_area * 0.05,
+            "BrandLoader damage_rect must be localized, got {dmg:?}"
+        );
+    }
+    assert_eq!(
+        headless.batch_rebuilds(win),
+        rebuilds_before,
+        "animating BrandLoader must reuse BatchPlan with zero rebuilds"
+    );
+
+    let phase_before = headless
+        .window(win)
+        .unwrap()
+        .node_motion(loader_node)
+        .custom_scalar
+        .expect("brand loader phase");
+
+    headless.reactive_mut().write(sw_sig, true);
+    let sw_out = headless.step_window(win, 16.0).expect("switch toggle");
+    assert!(headless.window(win).unwrap().is_alive(loader_node));
+    let phase_after_sw = headless
+        .window(win)
+        .unwrap()
+        .node_motion(loader_node)
+        .custom_scalar
+        .expect("brand loader phase after switch");
+    assert!(
+        (phase_after_sw - phase_before).abs() > 1e-3,
+        "toggling Switch must not reset BrandLoader phase: before={phase_before} after={phase_after_sw}"
+    );
+    let sw_dmg = sw_out.damage_rect.expect("switch damage_rect");
+    assert!(
+        sw_dmg[2] * sw_dmg[3] < vp_area * 0.25,
+        "toggling Switch with sibling BrandLoader must localize damage_rect, got {sw_dmg:?}"
+    );
+    assert!(
+        headless
+            .window(win)
+            .unwrap()
+            .has_active_animations_for(sw_thumb)
+    );
+
+    for _ in 0..40 {
+        headless.step_window(win, 16.0).expect("spring settle");
+    }
+
+    headless.reactive_mut().write(vis_sig, false);
+    for _ in 0..20 {
+        headless.step_window(win, 16.0).expect("hide settle");
+    }
+    assert!(
+        !headless.app().window_needs_work(win),
+        "hiding BrandLoader via Display::None must settle to zero-idle"
+    );
+    let idle_out = headless.step_window(win, 16.0).expect("hidden idle");
+    assert!(idle_out.idle);
+
+    headless.reactive_mut().write(vis_sig, true);
+    let resume_out = headless.step_window(win, 16.0).expect("resume");
+    assert!(!resume_out.idle);
+    assert!(headless.app().window_needs_work(win));
+
+    headless.window_mut(win).unwrap().set_reduce_motion(true);
+    let _ = headless.step_window(win, 16.0).expect("rm settle");
+    let rm_idle = headless.step_window(win, 16.0).expect("rm idle");
+    assert!(rm_idle.idle);
 }

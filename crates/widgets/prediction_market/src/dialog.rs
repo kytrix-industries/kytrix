@@ -10,7 +10,7 @@ use smol_str::{SmolStr, format_smolstr};
 use ui::{
     controls::{
         button::{Button, ButtonTone},
-        feedback::{Badge, BadgeTone, Spinner},
+        feedback::{Badge, BadgeTone, BrandLoader},
         input::SearchInput,
         overlay::{ModalHandle, ModalPreset, ModalShell},
         scrollbar::OverlayScrollbarHandle,
@@ -566,7 +566,7 @@ impl PredictionEventDialog {
                         .gap(px(0.0), px(8.0)),
                     VisualStyle::default(),
                 );
-                Spinner::new(px(18.0)).mount(ui, loading);
+                BrandLoader::new(px(32.0)).mount(ui, loading);
                 ui.mount_text(
                     loading,
                     lang.text("common.loading"),

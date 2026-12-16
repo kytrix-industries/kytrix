@@ -218,6 +218,7 @@ pub struct SceneSnapshot {
     pub chart_count: usize,
     pub image_count: usize,
     pub backdrop_blur_count: usize,
+    pub brand_loader_count: usize,
     pub batch_item_count: usize,
     pub batch_rebuilds: u64,
     pub last_render_stats: RenderStats,
@@ -275,6 +276,7 @@ fn collect_node(
         NodeKind::Text(_) => "Text",
         NodeKind::Image(_) => "Image",
         NodeKind::Chart(_) => "Chart",
+        NodeKind::BrandLoader => "BrandLoader",
     };
     let geom = tree.geometry(node).unwrap_or_default();
     let g = geom.world_rect;
@@ -621,6 +623,7 @@ impl HeadlessApp {
             chart_count: dl.charts.len(),
             image_count: dl.images.len(),
             backdrop_blur_count: dl.backdrop_blurs.len(),
+            brand_loader_count: dl.brand_loaders.len(),
             batch_item_count: dl.items.len(),
             batch_rebuilds: self.batch_rebuilds(id),
             last_render_stats: w.last_render_stats(),
@@ -10157,7 +10160,8 @@ pub fn verify_d3d12_error_seams_hardening() {
         resources::{DecodedImage, ResourceId},
         runtime::types::{Dispatcher, WindowConfig},
         scene::{
-            BackdropBlurItem, ChartDrawItem, DisplayList, GpuAmbientBackdrop, TexQuad, TexSource,
+            BackdropBlurItem, ChartDrawItem, DisplayList, GpuAmbientBackdrop, GpuBrandLoader,
+            TexQuad, TexSource,
         },
         text::atlas::{AtlasKind, GlyphAtlas},
     };
@@ -10514,7 +10518,7 @@ pub fn verify_d3d12_error_seams_hardening() {
                             d.alloc_persistent_srv(0).expect("srv");
                         }
                     } else if fail_at == 4 {
-                        for _ in 0..(PERSISTENT_SRV_CAPACITY - 5) {
+                        for _ in 0..(PERSISTENT_SRV_CAPACITY - 6) {
                             d.alloc_persistent_srv(0).expect("srv");
                         }
                     } else if fail_at == 5 {
@@ -10893,9 +10897,16 @@ pub fn verify_d3d12_error_seams_hardening() {
         motion_id: 0,
         pad: 0,
     });
+    dl_full.emit_brand_loader(GpuBrandLoader {
+        rect: [8.0, 8.0, 32.0, 32.0],
+        opacity: 1.0,
+        clip_id: 0,
+        motion_id: 0,
+        variant: 0,
+    });
     dl_full.pop_layer();
 
-    for op in 1..=22u64 {
+    for op in 1..=26u64 {
         let mut h_step = D3d12Renderer::new_headless(64, 64, BackendMode::Auto).unwrap();
         let mut a_step = GlyphAtlas::new(64, 4);
         let _ = a_step

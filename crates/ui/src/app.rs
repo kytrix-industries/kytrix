@@ -404,6 +404,18 @@ impl Window {
         self.set_image(node, content);
         Ok(node)
     }
+    pub fn mount_brand_loader(
+        &mut self,
+        parent: NodeId,
+        layout: LayoutStyle,
+    ) -> Result<NodeId, NodeError> {
+        self.create_node(
+            parent,
+            NodeKind::BrandLoader,
+            Rc::new(layout),
+            VisualStyle::default_arc(),
+        )
+    }
     pub fn reparent(&mut self, child: NodeId, new_parent: NodeId) -> Result<(), NodeError> {
         self.tree.reparent(child, new_parent)?;
         self.tree.dirty.full_paint = true;

@@ -52,6 +52,7 @@ pub(crate) const P_LAYER: usize = 4;
 pub(crate) const P_KAWASE_DOWN: usize = 5;
 pub(crate) const P_BD_COMP: usize = 6;
 pub(crate) const P_AMBIENT: usize = 7;
+pub(crate) const P_BRAND_LOADER: usize = 8;
 
 pub(crate) const ROOT_CONSTANT_DWORDS: u32 = 12;
 
@@ -70,6 +71,8 @@ const VS_BACKDROP_COMPOSITE: &[u8] = include_bytes!("shaders/vs_backdrop_composi
 const FS_BACKDROP_COMPOSITE: &[u8] = include_bytes!("shaders/fs_backdrop_composite.dxil");
 const VS_AMBIENT: &[u8] = include_bytes!("shaders/vs_ambient.dxil");
 const FS_AMBIENT: &[u8] = include_bytes!("shaders/fs_ambient.dxil");
+const VS_BRAND_LOADER: &[u8] = include_bytes!("shaders/vs_brand_loader.dxil");
+const FS_BRAND_LOADER: &[u8] = include_bytes!("shaders/fs_brand_loader.dxil");
 
 pub(crate) fn serialize_root_sig_with(
     ser: &mut dyn FnMut(&mut Option<ID3DBlob>) -> windows::core::Result<()>,
@@ -181,7 +184,7 @@ fn rt_blend(premultiplied: bool) -> D3D12_RENDER_TARGET_BLEND_DESC {
 pub(crate) fn create_all_pipelines(
     device: &ID3D12Device,
     root_sig: &ID3D12RootSignature,
-) -> Result<[ID3D12PipelineState; 8], RenderError> {
+) -> Result<[ID3D12PipelineState; 9], RenderError> {
     create_all_pipelines_with(root_sig, &mut |desc| {
         unsafe { device.CreateGraphicsPipelineState(desc) }.map_err(pipeline_err)
     })
@@ -192,7 +195,7 @@ pub(crate) fn create_all_pipelines_with(
     create_pso: &mut dyn FnMut(
         &D3D12_GRAPHICS_PIPELINE_STATE_DESC,
     ) -> Result<ID3D12PipelineState, RenderError>,
-) -> Result<[ID3D12PipelineState; 8], RenderError> {
+) -> Result<[ID3D12PipelineState; 9], RenderError> {
     const _: () = assert!(size_of::<GpuChartVertex>() == 32);
     let chart_elems = [
         D3D12_INPUT_ELEMENT_DESC {
@@ -232,7 +235,7 @@ pub(crate) fn create_all_pipelines_with(
             InstanceDataStepRate: 0,
         },
     ];
-    let specs: [(&[u8], &[u8], bool, bool); 8] = [
+    let specs: [(&[u8], &[u8], bool, bool); 9] = [
         (VS_QUAD, FS_QUAD, false, true),
         (VS_TEX, FS_TEX, false, true),
         (VS_CHART, FS_CHART, true, true),
@@ -241,6 +244,7 @@ pub(crate) fn create_all_pipelines_with(
         (VS_FULLSCREEN, FS_KAWASE_DOWN, false, false),
         (VS_BACKDROP_COMPOSITE, FS_BACKDROP_COMPOSITE, false, true),
         (VS_AMBIENT, FS_AMBIENT, false, false),
+        (VS_BRAND_LOADER, FS_BRAND_LOADER, false, true),
     ];
     let mut created = Vec::with_capacity(specs.len());
     for &(vs, ps, has_vb, premul) in &specs {
@@ -294,5 +298,5 @@ pub(crate) fn create_all_pipelines_with(
         created.push(pso?);
     }
     let mut iter = created.into_iter();
-    Ok(std::array::from_fn(|_| iter.next().expect("8 psos")))
+    Ok(std::array::from_fn(|_| iter.next().expect("9 psos")))
 }

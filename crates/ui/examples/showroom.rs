@@ -9,8 +9,8 @@ use ui::{
             Button, ButtonTone, IconButton, IconButtonStyle, SegmentedControl, SegmentedOption,
         },
         feedback::{
-            AlertBanner, AlertTone, Badge, BadgeTone, ProgressBar, RatioBar, Spinner, ToastHost,
-            ToastItem, ToastTone,
+            AlertBanner, AlertTone, Badge, BadgeTone, BrandLoader, ProgressBar, RatioBar, Spinner,
+            ToastHost, ToastItem, ToastTone,
         },
         forms::{FormField, Kbd, SectionCard, SettingRow},
         input::{NumberInput, SearchInput, SecretInput, TextInput},
@@ -859,6 +859,9 @@ fn mount_showroom(window: &mut Window, theme: &Arc<Theme>, _export_mode: bool) -
                 .mount(&mut ctx, b_row);
         }
         Spinner::new(IconSize::Sm.px()).mount(&mut ctx, b_row);
+        BrandLoader::new(px(24.0)).mount(&mut ctx, b_row);
+        BrandLoader::new(px(32.0)).mount(&mut ctx, b_row);
+        BrandLoader::new(px(36.0)).mount(&mut ctx, b_row);
 
         let bars_row = plain(
             &mut ctx,
