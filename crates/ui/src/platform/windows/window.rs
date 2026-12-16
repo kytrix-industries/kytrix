@@ -453,7 +453,6 @@ struct Win32WindowState {
     cursor: Cursor,
     cursors: Win32CursorBank,
     last_hittest: u32,
-    nc_max_pressed: bool,
     nc_max_hovered: bool,
     nc_mouse_tracked: bool,
     mouse_inside: bool,
@@ -539,7 +538,6 @@ impl Win32Window {
             cursor: Cursor::Default,
             cursors: Win32CursorBank::default(),
             last_hittest: HTCLIENT,
-            nc_max_pressed: false,
             nc_max_hovered: false,
             nc_mouse_tracked: false,
             mouse_inside: false,
@@ -1350,6 +1348,47 @@ pub(crate) fn apply_dark_mode_update(
     }
 }
 
+fn push_pointer_button(
+    s: &mut Win32WindowState,
+    down: bool,
+    position: LogicalPoint,
+    button: PointerButton,
+    mask: u8,
+    modifiers: Modifiers,
+) -> bool {
+    if down {
+        s.pressed_buttons |= mask;
+        s.bridge.push_input(InputKind::PointerDown {
+            position,
+            button,
+            modifiers,
+        });
+        !std::mem::replace(&mut s.mouse_captured, true)
+    } else {
+        s.pressed_buttons &= !mask;
+        s.bridge.push_input(InputKind::PointerUp {
+            position,
+            button,
+            modifiers,
+        });
+        let rel = s.mouse_captured && s.pressed_buttons == 0;
+        if rel {
+            s.mouse_captured = false;
+        }
+        rel
+    }
+}
+
+fn apply_mouse_capture(hwnd: HWND, down: bool) {
+    unsafe {
+        if down {
+            SetCapture(hwnd);
+        } else {
+            let _ = ReleaseCapture();
+        }
+    }
+}
+
 pub(crate) unsafe extern "system" fn window_proc(
     hwnd: HWND,
     msg: u32,
@@ -1459,7 +1498,6 @@ pub(crate) unsafe extern "system" fn window_proc(
                 })
             } else {
                 st!(s => {
-                    s.nc_max_pressed = false;
                     if std::mem::take(&mut s.nc_max_hovered) && !s.mouse_inside {
                         s.bridge.push_input(InputKind::PointerLeave);
                     }
@@ -1479,7 +1517,10 @@ pub(crate) unsafe extern "system" fn window_proc(
             }
             return def();
         }
-        WM_NCLBUTTONDOWN | WM_NCLBUTTONUP if borderless && wp.0 as u32 == HTMAXBUTTON => {
+        WM_NCLBUTTONDOWN | WM_NCLBUTTONDBLCLK | WM_NCLBUTTONUP
+            if borderless && wp.0 as u32 == HTMAXBUTTON =>
+        {
+            let down = msg != WM_NCLBUTTONUP;
             let (x, y) = lparam_xy(lp);
             let mut pt = POINT { x, y };
             let _ = unsafe { ScreenToClient(hwnd, &mut pt) };
@@ -1487,32 +1528,16 @@ pub(crate) unsafe extern "system" fn window_proc(
             let toggle = st!(s => {
                 let dpr = s.scale.value().max(1.0);
                 let position = LogicalPoint::new(px(pt.x as f32 / dpr), px(pt.y as f32 / dpr));
-                if msg == WM_NCLBUTTONDOWN {
-                    s.nc_max_pressed = true;
-                    s.bridge.push_input(InputKind::PointerDown {
-                        position,
-                        button: PointerButton::Primary,
-                        modifiers,
-                    });
-                    false
-                } else {
-                    s.bridge.push_input(InputKind::PointerUp {
-                        position,
-                        button: PointerButton::Primary,
-                        modifiers,
-                    });
-                    std::mem::take(&mut s.nc_max_pressed)
-                }
+                push_pointer_button(s, down, position, PointerButton::Primary, 1, modifiers)
             });
             if toggle {
-                toggle_zoom(hwnd);
+                apply_mouse_capture(hwnd, down);
             }
         }
         WM_NCMOUSELEAVE => {
             st!(s => {
-                s.nc_max_pressed = false;
                 s.nc_mouse_tracked = false;
-                if std::mem::take(&mut s.nc_max_hovered) && !s.mouse_inside {
+                if std::mem::take(&mut s.nc_max_hovered) && !s.mouse_inside && !s.mouse_captured {
                     s.bridge.push_input(InputKind::PointerLeave);
                 }
             });
@@ -1520,7 +1545,7 @@ pub(crate) unsafe extern "system" fn window_proc(
         }
         WM_CAPTURECHANGED => {
             st!(s => {
-                (s.nc_max_pressed, s.pressed_buttons) = (false, 0);
+                s.pressed_buttons = 0;
                 if std::mem::take(&mut s.mouse_captured) {
                     s.bridge.push_input(InputKind::PointerCancel);
                 }
@@ -1675,7 +1700,6 @@ pub(crate) unsafe extern "system" fn window_proc(
             let mut a11y = st!(s => {
                 s.window_focused = focused;
                 if !focused {
-                    s.nc_max_pressed = false;
                     s.nc_max_hovered = false;
                 }
                 s.bridge.push_input(InputKind::WindowFocusChanged { focused });
@@ -1742,26 +1766,10 @@ pub(crate) unsafe extern "system" fn window_proc(
             let ((button, mask), modifiers) = (pointer_btn(msg, wp), current_modifiers());
             let toggle = st!(s => {
                 let position = lparam_pt(lp, s.scale);
-                if down {
-                    s.pressed_buttons |= mask;
-                    s.bridge.push_input(InputKind::PointerDown { position, button, modifiers });
-                    !std::mem::replace(&mut s.mouse_captured, true)
-                } else {
-                    s.pressed_buttons &= !mask;
-                    s.bridge.push_input(InputKind::PointerUp { position, button, modifiers });
-                    let rel = s.mouse_captured && s.pressed_buttons == 0;
-                    if rel { s.mouse_captured = false; }
-                    rel
-                }
+                push_pointer_button(s, down, position, button, mask, modifiers)
             });
             if toggle {
-                unsafe {
-                    if down {
-                        SetCapture(hwnd);
-                    } else {
-                        let _ = ReleaseCapture();
-                    }
-                }
+                apply_mouse_capture(hwnd, down);
             }
         }
         WM_MOUSEWHEEL | WM_MOUSEHWHEEL => {

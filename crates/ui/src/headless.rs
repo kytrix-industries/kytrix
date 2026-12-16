@@ -7857,30 +7857,35 @@ pub fn verify_desktop_hardening() {
 #[doc(hidden)]
 pub fn verify_win32_hardening() {
     use std::{
+        cell::RefCell,
+        rc::Rc,
         sync::Arc,
         time::{Duration, Instant},
     };
 
     use parking_lot::Mutex;
     use windows::Win32::{
-        Foundation::{HWND, LPARAM, LRESULT, RPC_E_CHANGED_MODE, S_FALSE, S_OK, WPARAM},
+        Foundation::{HWND, LPARAM, LRESULT, POINT, RPC_E_CHANGED_MODE, S_FALSE, S_OK, WPARAM},
         Graphics::Gdi::{
-            CreateCompatibleBitmap, CreateCompatibleDC, DeleteDC, DeleteObject, GetDC, GetPixel,
-            ReleaseDC, SelectObject,
+            ClientToScreen, CreateCompatibleBitmap, CreateCompatibleDC, DeleteDC, DeleteObject,
+            GetDC, GetPixel, ReleaseDC, SelectObject,
         },
         UI::{
-            Input::KeyboardAndMouse::{SetActiveWindow, VK_F4},
+            Input::KeyboardAndMouse::{ReleaseCapture, SetActiveWindow, VK_F4},
             WindowsAndMessaging::{
-                DestroyWindow, DispatchMessageW, HTMAXBUTTON, IsWindow, MSG, PM_REMOVE,
-                PeekMessageW, SHOW_WINDOW_CMD, SW_SHOWMINNOACTIVE, SW_SHOWNOACTIVATE, SendMessageW,
-                TranslateMessage, WM_DISPLAYCHANGE, WM_DPICHANGED, WM_ERASEBKGND, WM_GETMINMAXINFO,
-                WM_MOUSEMOVE, WM_NCCREATE, WM_NCLBUTTONDOWN, WM_NCLBUTTONUP, WM_SYSKEYDOWN,
-                WM_SYSKEYUP,
+                DestroyWindow, DispatchMessageW, GWL_STYLE, GetWindowLongPtrW, HTMAXBUTTON,
+                IsWindow, IsZoomed, MSG, PM_REMOVE, PeekMessageW, SHOW_WINDOW_CMD, SW_MAXIMIZE,
+                SW_RESTORE, SW_SHOWMINNOACTIVE, SW_SHOWNOACTIVATE, SendMessageW, SetWindowLongPtrW,
+                TranslateMessage, WM_CAPTURECHANGED, WM_DISPLAYCHANGE, WM_DPICHANGED,
+                WM_ERASEBKGND, WM_GETMINMAXINFO, WM_LBUTTONUP, WM_MOUSEMOVE, WM_NCCREATE,
+                WM_NCHITTEST, WM_NCLBUTTONDBLCLK, WM_NCLBUTTONDOWN, WM_NCLBUTTONUP,
+                WM_NCMOUSELEAVE, WM_NCMOUSEMOVE, WM_NULL, WM_SYSKEYDOWN, WM_SYSKEYUP, WS_MAXIMIZE,
             },
         },
     };
 
     use crate::{
+        kit::{context::UiContext, interactive::wire_click_handler},
         platform::{
             types::PlatformHost,
             windows::{
@@ -7894,8 +7899,17 @@ pub fn verify_win32_hardening() {
                 },
             },
         },
-        runtime::types::{Dispatcher, WindowConfig},
-        style::Cursor,
+        render::d3d12::renderer::D3d12Renderer,
+        runtime::{
+            desktop::DesktopApp,
+            types::{
+                ChromeRegions, Dispatcher, HostCommand, RuntimeContext, WindowConfig,
+                WindowDelegate,
+            },
+        },
+        style::{Cursor, LayoutStyle, VisualStyle},
+        theme::{Theme, ThemeConfig},
+        tree::NodeId,
     };
 
     static RECORDED_SHOWS: Mutex<Vec<(usize, i32)>> = Mutex::new(Vec::new());
@@ -8081,32 +8095,98 @@ pub fn verify_win32_hardening() {
         real_show_window(hwnd, SW_SHOWNOACTIVATE);
         assert!(!win.is_minimized());
 
+        RECORDED_SHOWS.lock().clear();
         let _ = win.drain_inputs();
+        let _ = send(
+            WM_NCMOUSEMOVE,
+            WPARAM(HTMAXBUTTON as usize),
+            pack_pt(300, 12),
+        );
         let _ = send(
             WM_NCLBUTTONDOWN,
             WPARAM(HTMAXBUTTON as usize),
             pack_pt(300, 12),
         );
-        let _ = send(
-            WM_NCLBUTTONUP,
-            WPARAM(HTMAXBUTTON as usize),
-            pack_pt(300, 12),
-        );
-        let nc_evs = win.drain_inputs();
-        assert!(nc_evs.iter().any(|e| matches!(
+        let _ = send(WM_NCMOUSELEAVE, WPARAM(0), LPARAM(0));
+        let down_evs = win.drain_inputs();
+        assert!(down_evs.iter().any(|e| matches!(
             e,
             InputKind::PointerDown {
                 button: PointerButton::Primary,
                 ..
             }
         )));
-        assert!(nc_evs.iter().any(|e| matches!(
+        assert!(
+            !down_evs
+                .iter()
+                .any(|e| matches!(e, InputKind::PointerLeave))
+        );
+        let _ = send(
+            WM_NCLBUTTONUP,
+            WPARAM(HTMAXBUTTON as usize),
+            pack_pt(300, 12),
+        );
+        let up_evs = win.drain_inputs();
+        assert!(up_evs.iter().any(|e| matches!(
             e,
             InputKind::PointerUp {
                 button: PointerButton::Primary,
                 ..
             }
         )));
+        assert!(RECORDED_SHOWS.lock().is_empty());
+
+        let _ = send(
+            WM_NCLBUTTONDBLCLK,
+            WPARAM(HTMAXBUTTON as usize),
+            pack_pt(300, 12),
+        );
+        let _ = send(WM_LBUTTONUP, WPARAM(0), pack_pt(300, 12));
+        let dbl_evs = win.drain_inputs();
+        assert!(dbl_evs.iter().any(|e| matches!(
+            e,
+            InputKind::PointerDown {
+                button: PointerButton::Primary,
+                ..
+            }
+        )));
+        assert!(dbl_evs.iter().any(|e| matches!(
+            e,
+            InputKind::PointerUp {
+                button: PointerButton::Primary,
+                ..
+            }
+        )));
+        assert!(RECORDED_SHOWS.lock().is_empty());
+
+        let _ = send(
+            WM_NCLBUTTONDOWN,
+            WPARAM(HTMAXBUTTON as usize),
+            pack_pt(300, 12),
+        );
+        let _ = send(WM_CAPTURECHANGED, WPARAM(0), LPARAM(0));
+        unsafe {
+            let _ = ReleaseCapture();
+        }
+        let cancel_evs = win.drain_inputs();
+        assert!(
+            cancel_evs
+                .iter()
+                .any(|e| matches!(e, InputKind::PointerCancel))
+        );
+
+        let _ = send(
+            WM_NCMOUSEMOVE,
+            WPARAM(HTMAXBUTTON as usize),
+            pack_pt(300, 12),
+        );
+        let _ = send(WM_NCMOUSELEAVE, WPARAM(0), LPARAM(0));
+        let leave_evs = win.drain_inputs();
+        assert!(
+            leave_evs
+                .iter()
+                .any(|e| matches!(e, InputKind::PointerLeave))
+        );
 
         let _ = send(WM_MOUSEMOVE, WPARAM(0), pack_pt(12, 12));
         unsafe {
@@ -8152,6 +8232,184 @@ pub fn verify_win32_hardening() {
             std::thread::sleep(Duration::from_millis(5));
         }
         assert!(!unsafe { IsWindow(Some(cmd_hwnd)).as_bool() });
+    }
+
+    {
+        fn record_and_apply_zoom(hwnd: HWND, cmd: SHOW_WINDOW_CMD) {
+            RECORDED_SHOWS.lock().push((hwnd.0 as usize, cmd.0));
+            unsafe {
+                let style = GetWindowLongPtrW(hwnd, GWL_STYLE);
+                let next = if cmd == SW_MAXIMIZE {
+                    style | WS_MAXIMIZE.0 as isize
+                } else {
+                    style & !(WS_MAXIMIZE.0 as isize)
+                };
+                let _ = SetWindowLongPtrW(hwnd, GWL_STYLE, next);
+            }
+        }
+        struct NcMaxDelegate {
+            hwnd: HWND,
+            max_node: Option<NodeId>,
+            cmds: Rc<RefCell<Vec<HostCommand>>>,
+            step: u8,
+            client_pt: POINT,
+            screen_pt: POINT,
+        }
+        impl WindowDelegate for NcMaxDelegate {
+            fn mount(
+                &mut self,
+                window: &mut Window,
+                _reactive: &mut ReactiveRuntime,
+                _ctx: &RuntimeContext,
+            ) {
+                let root = window.root();
+                let mut ctx = UiContext::new(window, Theme::from_config(ThemeConfig::default()));
+                let max_btn = ctx.mount_box(
+                    root,
+                    LayoutStyle::default()
+                        .absolute()
+                        .inset_xy(px(260.0), px(0.0))
+                        .size(px(38.0), px(40.0)),
+                    VisualStyle::default(),
+                );
+                let q = Rc::clone(&self.cmds);
+                wire_click_handler(&mut ctx, max_btn, false, move || {
+                    q.borrow_mut().push(HostCommand::ToggleMaximize);
+                });
+                self.max_node = Some(max_btn);
+            }
+            fn handle_input(
+                &mut self,
+                window: &mut Window,
+                _reactive: &mut ReactiveRuntime,
+                input: &InputKind,
+            ) -> bool {
+                window.handle_input(input).handled
+            }
+            fn tick(
+                &mut self,
+                window: &mut Window,
+                _reactive: &mut ReactiveRuntime,
+                _dt_s: f64,
+            ) -> bool {
+                let hwnd = self.hwnd;
+                let send = |msg: u32, wp: usize, lp: LPARAM| unsafe {
+                    SendMessageW(hwnd, msg, Some(WPARAM(wp)), Some(lp))
+                };
+                let max_btn = self.max_node.expect("max_btn");
+                match self.step {
+                    0 => {
+                        self.step = 1;
+                        true
+                    }
+                    1 => {
+                        let r = window.snapped_device_rect(max_btn).expect("max rect");
+                        let client_pt = POINT {
+                            x: r[0] + r[2] / 2,
+                            y: r[1] + r[3] / 2,
+                        };
+                        let mut screen_pt = client_pt;
+                        let _ = unsafe { ClientToScreen(hwnd, &mut screen_pt) };
+                        self.client_pt = client_pt;
+                        self.screen_pt = screen_pt;
+                        let screen_lp = pack_pt(screen_pt.x, screen_pt.y);
+                        assert_eq!(send(WM_NCHITTEST, 0, screen_lp).0 as u32, HTMAXBUTTON);
+                        RECORDED_SHOWS.lock().clear();
+                        let _ = send(WM_NCLBUTTONDOWN, HTMAXBUTTON as usize, screen_lp);
+                        self.step = 2;
+                        true
+                    }
+                    2 => {
+                        assert_eq!(window.interaction().pressed_node, Some(max_btn));
+                        assert!(RECORDED_SHOWS.lock().is_empty());
+                        let client_lp = pack_pt(self.client_pt.x, self.client_pt.y);
+                        let _ = send(WM_LBUTTONUP, 0, client_lp);
+                        self.step = 3;
+                        true
+                    }
+                    3 => {
+                        self.step = 4;
+                        true
+                    }
+                    4 => {
+                        let _ = send(WM_NULL, 0, LPARAM(0));
+                        assert_eq!(
+                            RECORDED_SHOWS.lock().as_slice(),
+                            &[(hwnd.0 as usize, SW_MAXIMIZE.0)]
+                        );
+                        assert!(unsafe { IsZoomed(hwnd).as_bool() });
+                        RECORDED_SHOWS.lock().clear();
+                        let screen_lp = pack_pt(self.screen_pt.x, self.screen_pt.y);
+                        let _ = send(WM_NCLBUTTONDOWN, HTMAXBUTTON as usize, screen_lp);
+                        let _ = send(WM_NCLBUTTONUP, HTMAXBUTTON as usize, screen_lp);
+                        self.step = 5;
+                        true
+                    }
+                    5 => {
+                        self.step = 6;
+                        true
+                    }
+                    6 => {
+                        let _ = send(WM_NULL, 0, LPARAM(0));
+                        assert_eq!(
+                            RECORDED_SHOWS.lock().as_slice(),
+                            &[(hwnd.0 as usize, SW_RESTORE.0)]
+                        );
+                        assert!(!unsafe { IsZoomed(hwnd).as_bool() });
+                        RECORDED_SHOWS.lock().clear();
+                        let screen_lp = pack_pt(self.screen_pt.x, self.screen_pt.y);
+                        let _ = send(WM_NCLBUTTONDOWN, HTMAXBUTTON as usize, screen_lp);
+                        let _ = send(WM_MOUSEMOVE, 0, pack_pt(8, 8));
+                        let _ = send(WM_LBUTTONUP, 0, pack_pt(8, 8));
+                        self.step = 7;
+                        true
+                    }
+                    _ => {
+                        let _ = send(WM_NULL, 0, LPARAM(0));
+                        assert!(RECORDED_SHOWS.lock().is_empty());
+                        assert_eq!(window.interaction().pressed_node, None);
+                        self.cmds.borrow_mut().push(HostCommand::CloseWindow);
+                        false
+                    }
+                }
+            }
+            fn chrome_regions(&self, _window: &Window) -> ChromeRegions {
+                ChromeRegions {
+                    titlebar_height: 40.0,
+                    resize_border: 8.0,
+                    maximize_button: self.max_node,
+                    drag_nodes: Vec::new(),
+                }
+            }
+            fn current_cursor(&self) -> Cursor {
+                Cursor::Default
+            }
+            fn set_maximized(&mut self, _maximized: bool) {}
+            fn drain_host_commands(&mut self) -> Vec<HostCommand> {
+                std::mem::take(&mut *self.cmds.borrow_mut())
+            }
+            fn shutdown(&mut self) {}
+        }
+
+        let _show_guard = ShowWindowGuard(replace_show_window(record_and_apply_zoom));
+        let cfg = test_cfg(true);
+        let mut host = Win32Host::create(&cfg, false).expect("nc max host");
+        let hwnd = host.hwnd();
+        let dpr = host.scale_factor().value().max(1.0);
+        let phys_w = (host.size().width.0 * dpr).round().max(1.0) as u32;
+        let phys_h = (host.size().height.0 * dpr).round().max(1.0) as u32;
+        let mut renderer = D3d12Renderer::new_headless(phys_w, phys_h, BackendMode::Software)
+            .expect("nc max d3d12");
+        let mut delegate = NcMaxDelegate {
+            hwnd,
+            max_node: None,
+            cmds: Rc::new(RefCell::new(Vec::new())),
+            step: 0,
+            client_pt: POINT::default(),
+            screen_pt: POINT::default(),
+        };
+        DesktopApp::run_with_host(&mut host, &mut renderer, &cfg, &mut delegate)
+            .expect("nc max desktop run");
     }
 }
 
