@@ -14,8 +14,8 @@ mod market_model_tests;
 
 pub use error::{MarketError, VenueLoadState};
 pub use instrument::{
-    CatalogSnapshot, InstrumentKind, InstrumentSelection, ListingInfo, ListingKey, ListingStatus,
-    QuantityKind,
+    CatalogSnapshot, ContractDate, Instrument, InstrumentKind, InstrumentSelection, ListingInfo,
+    ListingKey, ListingStatus, OptionKind, QuantityKind,
 };
 pub use market::{
     Adjustment, Candle, CandleQuery, ForceOrder, LongShortRatioPoint, MarketTrade,

@@ -14,13 +14,13 @@ use force_order::{
 };
 use market_model::{
     Adjustment, BINANCE_USD_M_PERP, Candle, CandleQuery, CapabilityId, CapabilitySet,
-    CatalogReader, CatalogSnapshot, ForceOrder, InstrumentKind, ListingInfo, ListingKey,
-    ListingStatus, LongShortRatioPoint, MarketDataSource, MarketError, MarketTrade, OKX_SWAP,
-    OpenInterestPoint, OrderBookSnapshot, OrderBookUpdate, PositionSide, PredictionEventDetail,
-    PredictionEventRef, PredictionEventsPage, PredictionEventsQuery, PredictionLegRef,
-    PredictionOrderBook, PredictionOrderBookUpdate, PredictionRange, PredictionSeries,
-    QuantityKind, ScopeDescriptor, StatsQuery, TakerVolumePoint, Ticker, TimeFrame, VenueId,
-    VenueRoute, test_support::FakeMarketHub,
+    CatalogReader, CatalogSnapshot, ForceOrder, Instrument, ListingInfo, ListingKey, ListingStatus,
+    LongShortRatioPoint, MarketDataSource, MarketError, MarketTrade, OKX_SWAP, OpenInterestPoint,
+    OrderBookSnapshot, OrderBookUpdate, PositionSide, PredictionEventDetail, PredictionEventRef,
+    PredictionEventsPage, PredictionEventsQuery, PredictionLegRef, PredictionOrderBook,
+    PredictionOrderBookUpdate, PredictionRange, PredictionSeries, QuantityKind, ScopeDescriptor,
+    StatsQuery, TakerVolumePoint, Ticker, TimeFrame, VenueId, VenueRoute,
+    test_support::FakeMarketHub,
 };
 use smol_str::{SmolStr, format_smolstr};
 use ui::{
@@ -159,15 +159,17 @@ fn make_catalog_pair() -> (
     let mut okx_keys = Vec::with_capacity(coins.len());
     for coin in coins {
         let bin_sym = format_smolstr!("{coin}USDT");
-        let bin_key = ListingKey::new(bin_route.clone(), bin_sym.clone());
-        infos.push(ListingInfo {
-            key: bin_key.clone(),
-            kind: InstrumentKind::Perpetual,
-            status: ListingStatus::Trading,
+        let bin_inst = Instrument::Perpetual {
             base: SmolStr::new(coin),
             quote: SmolStr::new_static("USDT"),
-            settle: Some(SmolStr::new_static("USDT")),
-            display_name: format_smolstr!("{coin}/USDT"),
+            settle: SmolStr::new_static("USDT"),
+        };
+        let bin_key = bin_inst.listing_key(bin_route.clone());
+        infos.push(ListingInfo {
+            key: bin_key.clone(),
+            instrument: bin_inst,
+            status: ListingStatus::Trading,
+            description: None,
             native_symbol: bin_sym,
             price_tick: dec("0.01"),
             qty_step: dec("0.001"),
@@ -178,15 +180,17 @@ fn make_catalog_pair() -> (
         bin_keys.push(bin_key);
 
         let okx_sym = format_smolstr!("{coin}-USDT-SWAP");
-        let okx_key = ListingKey::new(okx_route.clone(), okx_sym.clone());
-        infos.push(ListingInfo {
-            key: okx_key.clone(),
-            kind: InstrumentKind::Perpetual,
-            status: ListingStatus::Trading,
+        let okx_inst = Instrument::Perpetual {
             base: SmolStr::new(coin),
             quote: SmolStr::new_static("USDT"),
-            settle: Some(SmolStr::new_static("USDT")),
-            display_name: format_smolstr!("{coin}/USDT PERP"),
+            settle: SmolStr::new_static("USDT"),
+        };
+        let okx_key = okx_inst.listing_key(okx_route.clone());
+        infos.push(ListingInfo {
+            key: okx_key.clone(),
+            instrument: okx_inst,
+            status: ListingStatus::Trading,
+            description: None,
             native_symbol: okx_sym,
             price_tick: dec("0.01"),
             qty_step: dec("1"),

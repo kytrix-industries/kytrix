@@ -4,7 +4,7 @@ use criterion::{Criterion, criterion_group, criterion_main};
 use data_core::{Decimal, UnixMillis};
 use i18n::{Locale, Translate};
 use market_model::{
-    BINANCE_SPOT, CapabilityId, CapabilitySet, CatalogSnapshot, InstrumentKind, ListingInfo,
+    BINANCE_SPOT, CapabilityId, CapabilitySet, CatalogSnapshot, Instrument, ListingInfo,
     ListingKey, ListingStatus, QuantityKind, ScopeDescriptor, Ticker, VenueId, VenueRoute,
 };
 use smol_str::{SmolStr, format_smolstr};
@@ -44,18 +44,21 @@ fn make_catalog_and_engine(
     let mut keys = Vec::with_capacity(MAX_WATCH_LIST_ENTRIES);
     let mut infos = Vec::with_capacity(MAX_WATCH_LIST_ENTRIES);
     for i in 0..MAX_WATCH_LIST_ENTRIES {
-        let sym = format_smolstr!("SYM{i}USDT");
         let base = format_smolstr!("SYM{i}");
-        let key = ListingKey::new(route.clone(), sym.clone());
+        let quote = SmolStr::new_static("USDT");
+        let instrument = Instrument::Spot {
+            base,
+            quote,
+            disambiguator: None,
+        };
+        let key = instrument.listing_key(route.clone());
+        let native_symbol = format_smolstr!("SYM{i}USDT");
         infos.push(ListingInfo {
             key: key.clone(),
-            kind: InstrumentKind::Spot,
+            instrument,
             status: ListingStatus::Trading,
-            base: base.clone(),
-            quote: SmolStr::new_static("USDT"),
-            settle: None,
-            display_name: format_smolstr!("{base}/USDT"),
-            native_symbol: sym,
+            description: None,
+            native_symbol,
             price_tick: Decimal::new(1, 2),
             qty_step: Decimal::new(1, 3),
             contract_size: None,

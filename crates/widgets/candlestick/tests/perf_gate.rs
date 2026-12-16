@@ -22,7 +22,7 @@ use data_core::{
 };
 use market_model::{
     Adjustment, BINANCE_SPOT, Candle, CandleQuery, CapabilityId, CapabilitySet, CatalogReader,
-    CatalogSnapshot, ForceOrder, InstrumentKind, InstrumentSelection, ListingInfo, ListingKey,
+    CatalogSnapshot, ForceOrder, Instrument, InstrumentSelection, ListingInfo, ListingKey,
     ListingStatus, LongShortRatioPoint, MarketDataSource, MarketError, MarketTrade,
     OpenInterestPoint, OrderBookSnapshot, OrderBookUpdate, PredictionEventDetail,
     PredictionEventRef, PredictionEventsPage, PredictionEventsQuery, PredictionLegRef,
@@ -218,7 +218,12 @@ impl PerfMarketHub {
     fn new(candles: Vec<Candle>) -> Self {
         let inner = FakeMarketHub::new();
         let route = VenueRoute::new_static(VenueId::Binance, BINANCE_SPOT);
-        let listing = ListingKey::new(route.clone(), "BTCUSDT");
+        let instrument = Instrument::Spot {
+            base: SmolStr::new_static("BTC"),
+            quote: SmolStr::new_static("USDT"),
+            disambiguator: None,
+        };
+        let listing = instrument.listing_key(route.clone());
         let caps = CapabilitySet::EMPTY
             .with(CapabilityId::Candlesticks)
             .with(CapabilityId::Tickers);
@@ -229,12 +234,9 @@ impl PerfMarketHub {
         };
         let info = ListingInfo {
             key: listing.clone(),
-            kind: InstrumentKind::Spot,
+            instrument,
             status: ListingStatus::Trading,
-            base: SmolStr::new_static("BTC"),
-            quote: SmolStr::new_static("USDT"),
-            settle: None,
-            display_name: SmolStr::new_static("BTC/USDT"),
+            description: None,
             native_symbol: SmolStr::new_static("BTCUSDT"),
             price_tick: parse_decimal("0.01").unwrap(),
             qty_step: parse_decimal("0.001").unwrap(),
@@ -637,7 +639,7 @@ fn perf_gate_suite() {
     let hub = Arc::new(PerfMarketHub::new(candles));
     let listing = ListingKey::new(
         VenueRoute::new_static(VenueId::Binance, BINANCE_SPOT),
-        "BTCUSDT",
+        "BTC/USDT",
     );
     let sel = InstrumentSelection::new(listing);
 
@@ -899,7 +901,7 @@ fn perf_gate_suite() {
 
     let ticker_listing = ListingKey::new(
         VenueRoute::new_static(VenueId::Binance, BINANCE_SPOT),
-        "BTCUSDT",
+        "BTC/USDT",
     );
     let mut ticker_state_bench = TickerState::default();
     let ticker_meta = TickerMeta {

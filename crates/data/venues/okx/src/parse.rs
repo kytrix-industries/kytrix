@@ -1,11 +1,10 @@
 use data_core::{Decimal, UnixMillis, parse_non_negative_decimal, parse_positive_decimal};
 use market_model::{
-    Candle, ForceOrder, InstrumentKind, ListingInfo, ListingKey, ListingStatus,
-    LongShortRatioPoint, MarketError, MarketTrade, OpenInterestPoint, OrderBookLevel,
-    OrderBookSnapshot, OrderBookUpdate, PositionSide, QuantityKind, TakerVolumePoint, Ticker,
-    TradeSide, VenueRoute,
+    Candle, ForceOrder, Instrument, ListingInfo, ListingKey, ListingStatus, LongShortRatioPoint,
+    MarketError, MarketTrade, OpenInterestPoint, OrderBookLevel, OrderBookSnapshot,
+    OrderBookUpdate, PositionSide, QuantityKind, TakerVolumePoint, Ticker, TradeSide, VenueRoute,
 };
-use smol_str::{SmolStr, format_smolstr};
+use smol_str::SmolStr;
 
 use crate::{
     dto::{
@@ -67,18 +66,17 @@ pub(crate) fn parse_instrument(
     let price_tick = parse_positive_decimal(&raw.tick_sz)?;
     let qty_step = parse_positive_decimal(&raw.lot_sz)?;
 
-    let (kind, base, quote, settle, display_name, contract_size, quantity_kind) = match scope {
+    let (instrument, contract_size, quantity_kind) = match scope {
         OkxScope::Spot => {
             if raw.base_ccy.is_empty() || raw.quote_ccy.is_empty() {
                 return None;
             }
-            let display = format_smolstr!("{}/{}", raw.base_ccy, raw.quote_ccy);
             (
-                InstrumentKind::Spot,
-                raw.base_ccy,
-                raw.quote_ccy,
-                None,
-                display,
+                Instrument::Spot {
+                    base: raw.base_ccy,
+                    quote: raw.quote_ccy,
+                    disambiguator: None,
+                },
                 None,
                 QuantityKind::BaseUnits,
             )
@@ -100,15 +98,12 @@ pub(crate) fn parse_instrument(
             if base_raw.is_empty() || quote_raw.is_empty() {
                 return None;
             }
-            let base = SmolStr::new(base_raw);
-            let quote = SmolStr::new(quote_raw);
-            let display = format_smolstr!("{base}/{quote} PERP");
             (
-                InstrumentKind::Perpetual,
-                base,
-                quote,
-                Some(raw.settle_ccy),
-                display,
+                Instrument::Perpetual {
+                    base: SmolStr::new(base_raw),
+                    quote: SmolStr::new(quote_raw),
+                    settle: raw.settle_ccy,
+                },
                 Some(ct_val),
                 QuantityKind::Contracts,
             )
@@ -116,13 +111,10 @@ pub(crate) fn parse_instrument(
     };
 
     Some(ListingInfo {
-        key: ListingKey::new(route.clone(), raw.inst_id.clone()),
-        kind,
+        key: instrument.listing_key(route.clone()),
+        instrument,
         status: ListingStatus::Trading,
-        base,
-        quote,
-        settle,
-        display_name,
+        description: None,
         native_symbol: raw.inst_id,
         price_tick,
         qty_step,
@@ -242,7 +234,7 @@ pub(crate) fn parse_trade(dto: &OkxTradeDto) -> Result<MarketTrade, MarketError>
 
 pub(crate) fn parse_ticker(
     scope: OkxScope,
-    route: &VenueRoute,
+    listing: ListingKey,
     dto: OkxTickerDto,
 ) -> Result<Ticker, MarketError> {
     if dto.inst_id.is_empty() {
@@ -262,7 +254,7 @@ pub(crate) fn parse_ticker(
         OkxScope::Swap => last.checked_mul(vol_ccy_24h),
     };
     Ok(Ticker {
-        listing: ListingKey::new(route.clone(), dto.inst_id),
+        listing,
         timestamp,
         monotonic_id: None,
         open,
@@ -276,11 +268,7 @@ pub(crate) fn parse_ticker(
     })
 }
 
-pub(crate) fn parse_liquidation(route: &VenueRoute, dto: &OkxLiquidationDto) -> Vec<ForceOrder> {
-    if dto.inst_id.is_empty() {
-        return Vec::new();
-    }
-    let listing = ListingKey::new(route.clone(), dto.inst_id.clone());
+pub(crate) fn parse_liquidation(listing: &ListingKey, dto: &OkxLiquidationDto) -> Vec<ForceOrder> {
     let mut out = Vec::with_capacity(dto.details.len());
     for detail in &dto.details {
         let position_side = match (detail.pos_side.as_str(), detail.side.as_str()) {

@@ -16,7 +16,7 @@ use kytrix_model::{
 };
 use market_model::{
     Adjustment, BINANCE_SPOT, BINANCE_USD_M_PERP, Candle, CapabilityId, CapabilitySet,
-    CatalogReader, InstrumentKind, InstrumentSelection, ListingInfo, ListingKey, ListingStatus,
+    CatalogReader, Instrument, InstrumentSelection, ListingInfo, ListingKey, ListingStatus,
     MarketDataSource, MarketTrade, OpenInterestPoint, OrderBookLevel, OrderBookSnapshot,
     QuantityKind, ScopeDescriptor, Ticker, TimeFrame, TradeSide, VenueId, VenueRoute,
     test_support::FakeMarketHub,
@@ -73,16 +73,18 @@ fn perp_caps() -> CapabilitySet {
         .with(CapabilityId::TakerVolume)
 }
 
-fn make_perp_listing(route: &VenueRoute, symbol: &str, base: &str) -> ListingInfo {
-    ListingInfo {
-        key: ListingKey::new(route.clone(), symbol),
-        kind: InstrumentKind::Perpetual,
-        status: ListingStatus::Trading,
+fn make_perp_listing(route: &VenueRoute, base: &str) -> ListingInfo {
+    let instrument = Instrument::Perpetual {
         base: SmolStr::new(base),
         quote: SmolStr::new_static("USDT"),
-        settle: Some(SmolStr::new_static("USDT")),
-        display_name: format_smolstr!("{base}/USDT:USDT"),
-        native_symbol: SmolStr::new(symbol),
+        settle: SmolStr::new_static("USDT"),
+    };
+    ListingInfo {
+        key: instrument.listing_key(route.clone()),
+        instrument,
+        status: ListingStatus::Trading,
+        description: None,
+        native_symbol: format_smolstr!("{base}USDT"),
         price_tick: dec("0.10"),
         qty_step: dec("0.001"),
         contract_size: Some(dec("1")),
@@ -91,16 +93,18 @@ fn make_perp_listing(route: &VenueRoute, symbol: &str, base: &str) -> ListingInf
     }
 }
 
-fn make_spot_listing(route: &VenueRoute, symbol: &str, base: &str) -> ListingInfo {
-    ListingInfo {
-        key: ListingKey::new(route.clone(), symbol),
-        kind: InstrumentKind::Spot,
-        status: ListingStatus::Trading,
+fn make_spot_listing(route: &VenueRoute, base: &str) -> ListingInfo {
+    let instrument = Instrument::Spot {
         base: SmolStr::new(base),
         quote: SmolStr::new_static("USDT"),
-        settle: None,
-        display_name: format_smolstr!("{base}/USDT"),
-        native_symbol: SmolStr::new(symbol),
+        disambiguator: None,
+    };
+    ListingInfo {
+        key: instrument.listing_key(route.clone()),
+        instrument,
+        status: ListingStatus::Trading,
+        description: None,
+        native_symbol: format_smolstr!("{base}USDT"),
         price_tick: dec("0.01"),
         qty_step: dec("0.001"),
         contract_size: None,
@@ -216,32 +220,32 @@ fn render_market_page(out_dir: &Path) {
     let spot_route = VenueRoute::new_static(VenueId::Binance, BINANCE_SPOT);
     let perp_route = VenueRoute::new_static(VenueId::Binance, BINANCE_USD_M_PERP);
 
-    let btc_perp = make_perp_listing(&perp_route, "BTCUSDT", "BTC");
-    let eth_perp = make_perp_listing(&perp_route, "ETHUSDT", "ETH");
+    let btc_perp = make_perp_listing(&perp_route, "BTC");
+    let eth_perp = make_perp_listing(&perp_route, "ETH");
     let btc_perp_key = btc_perp.key.clone();
     let eth_perp_key = eth_perp.key.clone();
 
     let spot_specs = [
-        ("BTCUSDT", "BTC", "94120.0", "96842.5", "2490000000"),
-        ("ETHUSDT", "ETH", "3320.0", "3488.2", "1840000000"),
-        ("SOLUSDT", "SOL", "184.5", "196.4", "920000000"),
-        ("BNBUSDT", "BNB", "612.0", "638.9", "610000000"),
-        ("XRPUSDT", "XRP", "2.48", "2.39", "540000000"),
-        ("DOGEUSDT", "DOGE", "0.242", "0.261", "480000000"),
-        ("AVAXUSDT", "AVAX", "38.2", "41.8", "340000000"),
-        ("LINKUSDT", "LINK", "19.8", "18.9", "285000000"),
-        ("SUIUSDT", "SUI", "3.42", "3.81", "260000000"),
-        ("ADAUSDT", "ADA", "0.84", "0.81", "230000000"),
-        ("ARBUSDT", "ARB", "0.94", "1.02", "190000000"),
-        ("OPUSDT", "OP", "1.88", "1.82", "165000000"),
+        ("BTC", "94120.0", "96842.5", "2490000000"),
+        ("ETH", "3320.0", "3488.2", "1840000000"),
+        ("SOL", "184.5", "196.4", "920000000"),
+        ("BNB", "612.0", "638.9", "610000000"),
+        ("XRP", "2.48", "2.39", "540000000"),
+        ("DOGE", "0.242", "0.261", "480000000"),
+        ("AVAX", "38.2", "41.8", "340000000"),
+        ("LINK", "19.8", "18.9", "285000000"),
+        ("SUI", "3.42", "3.81", "260000000"),
+        ("ADA", "0.84", "0.81", "230000000"),
+        ("ARB", "0.94", "1.02", "190000000"),
+        ("OP", "1.88", "1.82", "165000000"),
     ];
 
     let mut all_listings = vec![btc_perp, eth_perp];
     let mut spot_tickers = Vec::with_capacity(spot_specs.len());
     let mut watch_keys = Vec::with_capacity(6);
 
-    for (idx, (sym, base, open, close, vol)) in spot_specs.iter().enumerate() {
-        let info = make_spot_listing(&spot_route, sym, base);
+    for (idx, (base, open, close, vol)) in spot_specs.iter().enumerate() {
+        let info = make_spot_listing(&spot_route, base);
         let key = info.key.clone();
         if idx < 6 {
             watch_keys.push(key.clone());
@@ -424,23 +428,12 @@ fn render_market_page(out_dir: &Path) {
     }
 
     let hub_init = Arc::clone(&hub);
-    let btc_key_fmt = btc_perp_key.clone();
-    let eth_key_fmt = eth_perp_key.clone();
     let mut harness = WidgetTestHarness::for_workspace(
         build_registry().expect("registry"),
         doc,
         LogicalSize::new(px(1440.0), px(900.0)),
         HeadlessBackend::Auto,
         move |_rt, services, host| {
-            host.actions.format_instrument = Arc::new(move |sel| {
-                if sel.listing == btc_key_fmt {
-                    SmolStr::new_static("BTC/USDT:USDT")
-                } else if sel.listing == eth_key_fmt {
-                    SmolStr::new_static("ETH/USDT:USDT")
-                } else {
-                    widget::services::default_format_instrument(sel)
-                }
-            });
             services.insert::<dyn CatalogReader>(Arc::clone(&hub_init) as Arc<dyn CatalogReader>);
             services
                 .insert::<dyn MarketDataSource>(Arc::clone(&hub_init) as Arc<dyn MarketDataSource>);

@@ -19,7 +19,7 @@ use hyper::{body::Incoming, server::conn::http1, service::service_fn};
 use hyper_util::rt::TokioIo;
 use market_model::{
     Adjustment, BINANCE_SPOT, Candle, CandleQuery, CapabilityId, CapabilitySet, CatalogReader,
-    ForceOrder, HyperliquidWalletSource, InstrumentKind, ListingInfo, ListingKey, ListingStatus,
+    ForceOrder, HyperliquidWalletSource, Instrument, ListingInfo, ListingKey, ListingStatus,
     LongShortRatioPoint, MarketDataSource, MarketError, MarketTrade, OpenInterestPoint,
     OrderBookSnapshot, OrderBookUpdate, PredictionEventDetail, PredictionEventRef,
     PredictionEventsPage, PredictionEventsQuery, PredictionLegRef, PredictionMarketRef,
@@ -91,7 +91,12 @@ impl VenueAdapter for FullStubAdapter {
                 return Err(MarketError::Timeout);
             }
             let route = VenueRoute::new_static(venue, BINANCE_SPOT);
-            let key = ListingKey::new(route.clone(), "BTCUSDT");
+            let instrument = Instrument::Spot {
+                base: SmolStr::new_static("BTC"),
+                quote: SmolStr::new_static("USDT"),
+                disambiguator: None,
+            };
+            let key = instrument.listing_key(route.clone());
             Ok(LoadedCatalog {
                 scopes: vec![ScopeDescriptor {
                     route,
@@ -100,12 +105,9 @@ impl VenueAdapter for FullStubAdapter {
                 }],
                 listings: vec![ListingInfo {
                     key,
-                    kind: InstrumentKind::Spot,
+                    instrument,
                     status: ListingStatus::Trading,
-                    base: SmolStr::new_static("BTC"),
-                    quote: SmolStr::new_static("USDT"),
-                    settle: None,
-                    display_name: SmolStr::new_static("BTC/USDT"),
+                    description: None,
                     native_symbol: SmolStr::new_static("BTCUSDT"),
                     price_tick: Decimal::new(1, 2),
                     qty_step: Decimal::new(1, 4),
@@ -547,6 +549,11 @@ fn catalog_store_and_reconnect_policy() {
     assert_eq!(store.snapshot().generation(), 1);
 
     let route = VenueRoute::new_static(VenueId::Binance, BINANCE_SPOT);
+    let instrument = Instrument::Spot {
+        base: SmolStr::new_static("BTC"),
+        quote: SmolStr::new_static("USDT"),
+        disambiguator: None,
+    };
     let loaded = LoadedCatalog {
         scopes: vec![ScopeDescriptor {
             route: route.clone(),
@@ -554,13 +561,10 @@ fn catalog_store_and_reconnect_policy() {
             has_catalog: true,
         }],
         listings: vec![ListingInfo {
-            key: ListingKey::new(route, "BTCUSDT"),
-            kind: InstrumentKind::Spot,
+            key: instrument.listing_key(route),
+            instrument,
             status: ListingStatus::Trading,
-            base: SmolStr::new_static("BTC"),
-            quote: SmolStr::new_static("USDT"),
-            settle: None,
-            display_name: SmolStr::new_static("BTC/USDT"),
+            description: None,
             native_symbol: SmolStr::new_static("BTCUSDT"),
             price_tick: Decimal::new(1, 2),
             qty_step: Decimal::new(1, 4),
@@ -1026,8 +1030,8 @@ async fn market_hub_dispatch_loading_and_config_watch() {
 
     let b_route = VenueRoute::new_static(VenueId::Binance, BINANCE_SPOT);
     let lb_route = VenueRoute::new_static(VenueId::Longbridge, "us");
-    let key = ListingKey::new(b_route.clone(), "BTCUSDT");
-    let lb_key = ListingKey::new(lb_route.clone(), "AAPL");
+    let key = ListingKey::new(b_route.clone(), "BTC/USDT");
+    let lb_key = ListingKey::new(lb_route.clone(), "AAPL/USD");
 
     assert_eq!(
         hub.supported_timeframes(&b_route).unwrap(),
@@ -1138,7 +1142,7 @@ async fn market_hub_dispatch_loading_and_config_watch() {
         .unwrap();
 
     let okx_route = VenueRoute::new_static(VenueId::Okx, "spot");
-    let okx_key = ListingKey::new(okx_route.clone(), "BTC-USDT");
+    let okx_key = ListingKey::new(okx_route.clone(), "BTC/USDT");
     assert!(hub.supported_timeframes(&okx_route).is_err());
     assert!(hub.supported_adjustments(&okx_route).is_err());
     assert!(hub.order_book_depth(&okx_route).is_err());

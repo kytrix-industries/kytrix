@@ -24,7 +24,7 @@ use kytrix::{
     app::{
         ShellApp, ShellHostCommand, WORKSPACE_INSET_X_PX,
         ai_runtime::SwappableLocalTranslator,
-        services::{ShellServices, build_proxy_table, format_instrument_label},
+        services::{ShellServices, build_proxy_table},
     },
     chrome::{
         FROST_EDGE_HEIGHT_PX, STATUSBAR_HEIGHT, STATUSBAR_INSET_X_PX, TITLEBAR_HEIGHT,
@@ -48,12 +48,12 @@ use kytrix_model::{
     test_support::FakeKytrixHub,
 };
 use market_model::{
-    BINANCE_SPOT, BINANCE_USD_M_PERP, CapabilityId, CapabilitySet, CatalogReader,
-    HyperliquidWalletSource, InstrumentKind, InstrumentSelection, ListingInfo, ListingKey,
-    ListingStatus, MarketDataSource, POLYMARKET_PREDICT, PredictionCategory, PredictionEventCard,
-    PredictionEventRef, PredictionEventsPage, PredictionOptionSummary, QuantityKind,
-    ScopeDescriptor, VenueDirectory, VenueId, VenueLoadState, VenueRoute,
-    test_support::FakeMarketHub,
+    BINANCE_SPOT, BINANCE_USD_M_PERP, CapabilityId, CapabilitySet, CatalogReader, ContractDate,
+    HyperliquidWalletSource, Instrument, InstrumentKind, InstrumentSelection, ListingInfo,
+    ListingKey, ListingStatus, MarketDataSource, OptionKind, POLYMARKET_PREDICT,
+    PredictionCategory, PredictionEventCard, PredictionEventRef, PredictionEventsPage,
+    PredictionOptionSummary, QuantityKind, ScopeDescriptor, VenueDirectory, VenueId,
+    VenueLoadState, VenueRoute, test_support::FakeMarketHub,
 };
 use parking_lot::Mutex;
 use semver::Version;
@@ -571,16 +571,30 @@ fn perp_caps() -> CapabilitySet {
         .with(CapabilityId::ForceOrder)
 }
 
-fn make_listing(route: VenueRoute, symbol: &str, base: &str, kind: InstrumentKind) -> ListingInfo {
+fn make_listing(
+    route: VenueRoute,
+    native_symbol: &str,
+    base: &str,
+    kind: InstrumentKind,
+) -> ListingInfo {
+    let instrument = match kind {
+        InstrumentKind::Perpetual => Instrument::Perpetual {
+            base: SmolStr::new(base),
+            quote: SmolStr::new_static("USDT"),
+            settle: SmolStr::new_static("USDT"),
+        },
+        _ => Instrument::Spot {
+            base: SmolStr::new(base),
+            quote: SmolStr::new_static("USDT"),
+            disambiguator: None,
+        },
+    };
     ListingInfo {
-        key: ListingKey::new(route, symbol),
-        kind,
+        key: instrument.listing_key(route),
+        instrument,
         status: ListingStatus::Trading,
-        base: SmolStr::new(base),
-        quote: SmolStr::new_static("USDT"),
-        settle: (kind == InstrumentKind::Perpetual).then(|| SmolStr::new_static("USDT")),
-        display_name: format_smolstr!("{base}/USDT"),
-        native_symbol: SmolStr::new(symbol),
+        description: None,
+        native_symbol: SmolStr::new(native_symbol),
         price_tick: parse_decimal("0.01").expect("dec"),
         qty_step: parse_decimal("0.001").expect("dec"),
         contract_size: (kind == InstrumentKind::Perpetual)
@@ -1208,7 +1222,7 @@ fn instrument_selector_trading_and_prediction_flows() {
         assert_eq!(trading.filtered_listings().len(), 1);
         assert_eq!(
             trading.filtered_listings()[0].key.symbol.as_str(),
-            "ETHUSDT"
+            "ETH/USDT"
         );
     }
     assert!(h.key_down(KeyCode::Enter, Modifiers::default()));
@@ -1216,7 +1230,7 @@ fn instrument_selector_trading_and_prediction_flows() {
     assert!(!h.shell.selector_modal().is_open());
     assert_eq!(
         picked.lock().as_ref().map(|s| s.listing.symbol.as_str()),
-        Some("ETHUSDT")
+        Some("ETH/USDT")
     );
 
     let auto_close_handle = h.shell.open_instrument_picker(
@@ -3034,10 +3048,9 @@ fn candlestick_add_tab_picker_stays_open_selects_symbol_and_drags_tab_out() {
 }
 
 #[test]
-fn format_instrument_label_and_tab_header_end_to_end_all_venues() {
+fn normalized_instrument_selector_and_tab_header_end_to_end_all_venues() {
     use market_model::{
-        CatalogSnapshot, HYPERLIQUID_CORE_PERP, HYPERLIQUID_CORE_SPOT, LONGBRIDGE_US, OKX_SPOT,
-        OKX_SWAP,
+        HYPERLIQUID_CORE_PERP, HYPERLIQUID_CORE_SPOT, LONGBRIDGE_US, OKX_SPOT, OKX_SWAP,
     };
     use ui::kit::icon::IconName;
     use widget::test_support::assertions::{assert_no_visible_text_overlap, dom_nodes};
@@ -3051,6 +3064,47 @@ fn format_instrument_label_and_tab_header_end_to_end_all_venues() {
     let hl_out = VenueRoute::new_static(VenueId::Hyperliquid, "outcome-core");
     let lb_us = VenueRoute::new_static(VenueId::Longbridge, LONGBRIDGE_US);
 
+    let okx_inverse_inst = Instrument::Perpetual {
+        base: SmolStr::new_static("BTC"),
+        quote: SmolStr::new_static("USD"),
+        settle: SmolStr::new_static("BTC"),
+    };
+    let okx_future_inst = Instrument::Future {
+        base: SmolStr::new_static("BTC"),
+        quote: SmolStr::new_static("USDT"),
+        settle: SmolStr::new_static("USDT"),
+        expiry: ContractDate::new(2026, 12, 25).expect("date"),
+    };
+    let okx_option_inst = Instrument::Option {
+        base: SmolStr::new_static("BTC"),
+        quote: SmolStr::new_static("USD"),
+        settle: SmolStr::new_static("BTC"),
+        expiry: ContractDate::new(2026, 12, 25).expect("date"),
+        strike: parse_decimal("100000.00").expect("dec"),
+        option_kind: OptionKind::Call,
+    };
+    let hl_spot_inst = Instrument::Spot {
+        base: SmolStr::new_static("HYPE"),
+        quote: SmolStr::new_static("USDC"),
+        disambiguator: None,
+    };
+    let hl_perp_inst = Instrument::Perpetual {
+        base: SmolStr::new_static("BTC"),
+        quote: SmolStr::new_static("USDC"),
+        settle: SmolStr::new_static("USDC"),
+    };
+    let hl_out_inst = Instrument::Outcome {
+        title: SmolStr::new_static("BTC > 100k?"),
+        side: SmolStr::new_static("Yes"),
+        quote: SmolStr::new_static("USDC"),
+        disambiguator: None,
+    };
+    let lb_us_inst = Instrument::Spot {
+        base: SmolStr::new_static("AAPL"),
+        quote: SmolStr::new_static("USD"),
+        disambiguator: None,
+    };
+
     let listings = vec![
         make_listing(binance_spot.clone(), "BTCUSDT", "BTC", InstrumentKind::Spot),
         make_listing(
@@ -3061,13 +3115,10 @@ fn format_instrument_label_and_tab_header_end_to_end_all_venues() {
         ),
         make_listing(okx_spot.clone(), "ETH-USDT", "ETH", InstrumentKind::Spot),
         ListingInfo {
-            key: ListingKey::new(okx_swap.clone(), "BTC-USD-SWAP"),
-            kind: InstrumentKind::Perpetual,
+            key: okx_inverse_inst.listing_key(okx_swap.clone()),
+            instrument: okx_inverse_inst,
             status: ListingStatus::Trading,
-            base: SmolStr::new_static("BTC"),
-            quote: SmolStr::new_static("USD"),
-            settle: Some(SmolStr::new_static("BTC")),
-            display_name: SmolStr::new_static("BTC/USD PERP"),
+            description: None,
             native_symbol: SmolStr::new_static("BTC-USD-SWAP"),
             price_tick: parse_decimal("0.1").expect("dec"),
             qty_step: parse_decimal("1").expect("dec"),
@@ -3076,14 +3127,35 @@ fn format_instrument_label_and_tab_header_end_to_end_all_venues() {
             capabilities: perp_caps(),
         },
         ListingInfo {
-            key: ListingKey::new(hl_spot.clone(), "HYPE/USDC"),
-            kind: InstrumentKind::Spot,
+            key: okx_future_inst.listing_key(okx_swap.clone()),
+            instrument: okx_future_inst,
             status: ListingStatus::Trading,
-            base: SmolStr::new_static("HYPE"),
-            quote: SmolStr::new_static("USDC"),
-            settle: None,
-            display_name: SmolStr::new_static("HYPE/USDC"),
-            native_symbol: SmolStr::new_static("HYPE/USDC"),
+            description: None,
+            native_symbol: SmolStr::new_static("BTC-USDT-261225"),
+            price_tick: parse_decimal("0.1").expect("dec"),
+            qty_step: parse_decimal("1").expect("dec"),
+            contract_size: Some(parse_decimal("1").expect("dec")),
+            quantity_kind: QuantityKind::Contracts,
+            capabilities: perp_caps(),
+        },
+        ListingInfo {
+            key: okx_option_inst.listing_key(okx_swap.clone()),
+            instrument: okx_option_inst,
+            status: ListingStatus::Trading,
+            description: None,
+            native_symbol: SmolStr::new_static("BTC-USD-261225-100000-C"),
+            price_tick: parse_decimal("0.1").expect("dec"),
+            qty_step: parse_decimal("1").expect("dec"),
+            contract_size: Some(parse_decimal("1").expect("dec")),
+            quantity_kind: QuantityKind::Contracts,
+            capabilities: spot_caps(),
+        },
+        ListingInfo {
+            key: hl_spot_inst.listing_key(hl_spot.clone()),
+            instrument: hl_spot_inst,
+            status: ListingStatus::Trading,
+            description: None,
+            native_symbol: SmolStr::new_static("@107"),
             price_tick: parse_decimal("0.01").expect("dec"),
             qty_step: parse_decimal("0.01").expect("dec"),
             contract_size: None,
@@ -3091,13 +3163,10 @@ fn format_instrument_label_and_tab_header_end_to_end_all_venues() {
             capabilities: spot_caps(),
         },
         ListingInfo {
-            key: ListingKey::new(hl_perp.clone(), "BTC"),
-            kind: InstrumentKind::Perpetual,
+            key: hl_perp_inst.listing_key(hl_perp.clone()),
+            instrument: hl_perp_inst,
             status: ListingStatus::Trading,
-            base: SmolStr::new_static("BTC"),
-            quote: SmolStr::new_static("USDC"),
-            settle: Some(SmolStr::new_static("USDC")),
-            display_name: SmolStr::new_static("BTC/USDC"),
+            description: None,
             native_symbol: SmolStr::new_static("BTC"),
             price_tick: parse_decimal("0.1").expect("dec"),
             qty_step: parse_decimal("0.001").expect("dec"),
@@ -3106,14 +3175,11 @@ fn format_instrument_label_and_tab_header_end_to_end_all_venues() {
             capabilities: perp_caps(),
         },
         ListingInfo {
-            key: ListingKey::new(hl_out.clone(), "29103:0"),
-            kind: InstrumentKind::Outcome,
+            key: hl_out_inst.listing_key(hl_out.clone()),
+            instrument: hl_out_inst,
             status: ListingStatus::Trading,
-            base: SmolStr::new_static("Yes"),
-            quote: SmolStr::new_static("USDC"),
-            settle: None,
-            display_name: SmolStr::new_static("BTC > 100k? (Yes)"),
-            native_symbol: SmolStr::new_static("29103:0"),
+            description: None,
+            native_symbol: SmolStr::new_static("#291030"),
             price_tick: parse_decimal("0.0001").expect("dec"),
             qty_step: parse_decimal("0.01").expect("dec"),
             contract_size: None,
@@ -3121,13 +3187,10 @@ fn format_instrument_label_and_tab_header_end_to_end_all_venues() {
             capabilities: spot_caps(),
         },
         ListingInfo {
-            key: ListingKey::new(lb_us.clone(), "AAPL"),
-            kind: InstrumentKind::Spot,
+            key: lb_us_inst.listing_key(lb_us.clone()),
+            instrument: lb_us_inst,
             status: ListingStatus::Trading,
-            base: SmolStr::new_static("AAPL"),
-            quote: SmolStr::new_static("USD"),
-            settle: None,
-            display_name: SmolStr::new_static("Apple Inc. - Common Stock"),
+            description: Some(SmolStr::new_static("Apple Inc. - Common Stock")),
             native_symbol: SmolStr::new_static("AAPL.US"),
             price_tick: parse_decimal("0.01").expect("dec"),
             qty_step: parse_decimal("1").expect("dec"),
@@ -3136,6 +3199,9 @@ fn format_instrument_label_and_tab_header_end_to_end_all_venues() {
             capabilities: spot_caps(),
         },
     ];
+    for listing in &listings {
+        assert_eq!(listing.key.symbol, listing.unified_symbol());
+    }
     let scopes = vec![
         ScopeDescriptor {
             route: binance_spot.clone(),
@@ -3178,69 +3244,12 @@ fn format_instrument_label_and_tab_header_end_to_end_all_venues() {
             has_catalog: true,
         },
     ];
-    let snapshot = CatalogSnapshot::new(1, scopes.clone(), listings.clone());
-
-    assert_eq!(
-        format_instrument_label(
-            &snapshot,
-            &InstrumentSelection::new(ListingKey::new(binance_spot.clone(), "BTCUSDT"))
-        ),
-        "BTC/USDT"
-    );
-    assert_eq!(
-        format_instrument_label(
-            &snapshot,
-            &InstrumentSelection::new(ListingKey::new(binance_perp.clone(), "BTCUSDT"))
-        ),
-        "BTC/USDT:USDT"
-    );
-    assert_eq!(
-        format_instrument_label(
-            &snapshot,
-            &InstrumentSelection::new(ListingKey::new(okx_swap.clone(), "BTC-USD-SWAP"))
-        ),
-        "BTC/USD:BTC"
-    );
-    assert_eq!(
-        format_instrument_label(
-            &snapshot,
-            &InstrumentSelection::new(ListingKey::new(hl_spot.clone(), "HYPE/USDC"))
-        ),
-        "HYPE/USDC"
-    );
-    assert_eq!(
-        format_instrument_label(
-            &snapshot,
-            &InstrumentSelection::new(ListingKey::new(hl_perp.clone(), "BTC"))
-        ),
-        "BTC/USDC:USDC"
-    );
-    assert_eq!(
-        format_instrument_label(
-            &snapshot,
-            &InstrumentSelection::new(ListingKey::new(hl_out.clone(), "29103:0"))
-        ),
-        "BTC > 100k? (Yes)"
-    );
-    assert_eq!(
-        format_instrument_label(
-            &snapshot,
-            &InstrumentSelection::new(ListingKey::new(lb_us.clone(), "AAPL"))
-        ),
-        "AAPL.US"
-    );
-    assert_eq!(
-        format_instrument_label(
-            &snapshot,
-            &InstrumentSelection::new(ListingKey::new(binance_spot.clone(), "UNLOADED"))
-        ),
-        "UNLOADED"
-    );
 
     let fixed = "2026-07-15T14:30:00Z".parse::<Timestamp>().expect("ts");
     let pane_id = widget::identity::PaneId::new_static("pane-e2e");
     let tab_id = widget::identity::TabId::new_static("tab-e2e");
-    let initial_sel = InstrumentSelection::new(ListingKey::new(binance_perp.clone(), "BTCUSDT"));
+    let initial_sel =
+        InstrumentSelection::new(ListingKey::new(binance_perp.clone(), "BTC/USDT:USDT"));
     let initial_tabs = widget::instrument_tabs::InstrumentTabsConfig::from_tabs(
         vec![widget::instrument_tabs::InstrumentTabEntry {
             id: tab_id,
@@ -3308,7 +3317,7 @@ fn format_instrument_label_and_tab_header_end_to_end_all_venues() {
             .expect("tab label")
     };
 
-    assert_eq!(first_tab_label(&h), "BTCUSDT · 1m");
+    assert_eq!(first_tab_label(&h), "BTC/USDT:USDT · 1m");
 
     h.market.set_catalog(scopes, listings);
     for route in [&binance_perp, &okx_swap, &lb_us] {
@@ -3329,6 +3338,8 @@ fn format_instrument_label_and_tab_header_end_to_end_all_venues() {
         .set_venue_state(VenueId::Binance, VenueLoadState::Loaded);
     h.market
         .set_venue_state(VenueId::Okx, VenueLoadState::Loaded);
+    h.market
+        .set_venue_state(VenueId::Hyperliquid, VenueLoadState::Loaded);
     h.market
         .set_venue_state(VenueId::Longbridge, VenueLoadState::Loaded);
     for _ in 0..6 {
@@ -3409,11 +3420,109 @@ fn format_instrument_label_and_tab_header_end_to_end_all_venues() {
     }
     assert!(h.shell.selector_modal().is_open());
     assert_eq!(h.shell.selector_modal().kind(), Some(SelectorKind::Trading));
+    let check_visible = |win: &ui::app::Window| -> Vec<String> {
+        dom_nodes(win)
+            .into_iter()
+            .filter(|n| n.visible)
+            .filter_map(|n| n.text)
+            .collect()
+    };
+    let visible_perp = check_visible(h.headless.window(h.win_id).expect("win"));
+    assert!(visible_perp.iter().any(|t| t == "BTC/USDT:USDT"));
+    assert!(visible_perp.iter().any(|t| t == "PERP"));
+    let expected_summary = h
+        .shell
+        .selector_modal()
+        .trading()
+        .expect("trading")
+        .selection_summary();
+    assert!(expected_summary.starts_with("BTC/USDT:USDT · Binance / "));
+    assert!(visible_perp.iter().any(|t| t == expected_summary.as_str()));
+    assert!(!visible_perp.iter().any(|t| t.contains("BTCUSDT")));
+
+    h.shell
+        .selector_modal_mut()
+        .trading_mut()
+        .expect("trading")
+        .select_scope(binance_spot.clone());
+    for _ in 0..4 {
+        h.step_ms(16.0);
+    }
+    let visible_spot = check_visible(h.headless.window(h.win_id).expect("win"));
+    assert!(visible_spot.iter().any(|t| t == "BTC/USDT"));
+    assert!(visible_spot.iter().any(|t| t == "SPOT"));
+    assert!(!visible_spot.iter().any(|t| t.contains("BTCUSDT")));
+
+    h.shell
+        .selector_modal_mut()
+        .trading_mut()
+        .expect("trading")
+        .select_scope(okx_swap.clone());
+    for _ in 0..4 {
+        h.step_ms(16.0);
+    }
+    let visible_okx = check_visible(h.headless.window(h.win_id).expect("win"));
+    assert!(visible_okx.iter().any(|t| t == "BTC/USD:BTC"));
+    assert!(visible_okx.iter().any(|t| t == "BTC/USDT:USDT-261225"));
+    assert!(
+        visible_okx
+            .iter()
+            .any(|t| t == "BTC/USD:BTC-261225-100000-C")
+    );
+    assert!(visible_okx.iter().any(|t| t == "PERP"));
+    assert!(visible_okx.iter().any(|t| t == "FUT"));
+    assert!(visible_okx.iter().any(|t| t == "OPT"));
+    for forbidden in ["BTC-USD-SWAP", "BTC-USDT-261225", "BTC-USD-261225-100000-C"] {
+        assert!(!visible_okx.iter().any(|t| t.contains(forbidden)));
+    }
+
+    h.shell
+        .selector_modal_mut()
+        .trading_mut()
+        .expect("trading")
+        .select_scope(hl_out.clone());
+    for _ in 0..4 {
+        h.step_ms(16.0);
+    }
+    let visible_hl = check_visible(h.headless.window(h.win_id).expect("win"));
+    assert!(visible_hl.iter().any(|t| t == "BTC > 100k? (Yes)"));
+    assert!(visible_hl.iter().any(|t| t == "OUTCOME"));
+    assert!(!visible_hl.iter().any(|t| t.contains("#291030")));
+
+    h.shell
+        .selector_modal_mut()
+        .trading_mut()
+        .expect("trading")
+        .select_scope(lb_us.clone());
+    for _ in 0..4 {
+        h.step_ms(16.0);
+    }
+    let visible_lb = check_visible(h.headless.window(h.win_id).expect("win"));
+    assert!(visible_lb.iter().any(|t| t == "AAPL/USD"));
+    assert!(visible_lb.iter().any(|t| t == "Apple Inc. - Common Stock"));
+    assert!(visible_lb.iter().any(|t| t == "SPOT"));
+    assert!(!visible_lb.iter().any(|t| t.contains("AAPL.US")));
     {
         let trading = h.shell.selector_modal_mut().trading_mut().expect("trading");
+        trading.set_query(SmolStr::new_static("Apple Inc."));
+        assert_eq!(trading.filtered_listings().len(), 1);
+        assert_eq!(
+            trading.filtered_listings()[0].key.symbol.as_str(),
+            "AAPL/USD"
+        );
+        trading.set_query(SmolStr::new_static("AAPL.US"));
+        assert_eq!(trading.filtered_listings().len(), 1);
+        assert_eq!(
+            trading.filtered_listings()[0].key.symbol.as_str(),
+            "AAPL/USD"
+        );
         trading.select_scope(okx_swap.clone());
         trading.set_query(SmolStr::new_static("BTC-USD-SWAP"));
-        assert!(!trading.filtered_listings().is_empty());
+        assert_eq!(trading.filtered_listings().len(), 1);
+        assert_eq!(
+            trading.filtered_listings()[0].key.symbol.as_str(),
+            "BTC/USD:BTC"
+        );
     }
     assert!(h.key_down(KeyCode::Enter, Modifiers::default()));
     for _ in 0..6 {
@@ -3483,7 +3592,7 @@ fn format_instrument_label_and_tab_header_end_to_end_all_venues() {
         h.step_ms(16.0);
     }
 
-    assert_eq!(first_tab_label(&h), "AAPL.US · 1m");
+    assert_eq!(first_tab_label(&h), "AAPL/USD · 1m");
 
     h.shell
         .services()
@@ -3664,4 +3773,529 @@ fn updater_dialog_blocks_escape_during_downloading_and_ready_to_install() {
             .open_overlay_count(),
         1
     );
+}
+
+#[test]
+fn trading_selector_search_all_fields_five_badges_long_description_and_preload_postload_consistency()
+ {
+    use market_model::{
+        HYPERLIQUID_CORE_PERP, HYPERLIQUID_CORE_SPOT, LONGBRIDGE_US, OKX_SPOT, OKX_SWAP,
+    };
+    use widget::test_support::assertions::{assert_no_visible_text_overlap, dom_nodes};
+
+    let binance_perp = VenueRoute::new_static(VenueId::Binance, BINANCE_USD_M_PERP);
+    let okx_spot = VenueRoute::new_static(VenueId::Okx, OKX_SPOT);
+    let okx_swap = VenueRoute::new_static(VenueId::Okx, OKX_SWAP);
+    let hl_spot = VenueRoute::new_static(VenueId::Hyperliquid, HYPERLIQUID_CORE_SPOT);
+    let hl_perp = VenueRoute::new_static(VenueId::Hyperliquid, HYPERLIQUID_CORE_PERP);
+    let hl_out = VenueRoute::new_static(VenueId::Hyperliquid, "outcome-core");
+    let lb_us = VenueRoute::new_static(VenueId::Longbridge, LONGBRIDGE_US);
+
+    let tab_symbols = [
+        "BTC/USDT:USDT",
+        "AAPL/USD",
+        "HYPE/USDC#107",
+        "BTC/USD:BTC-261225-100000-C",
+        "BTC > 74456 (Yes)",
+    ];
+    let tab_routes = [
+        binance_perp.clone(),
+        lb_us.clone(),
+        hl_spot.clone(),
+        okx_swap.clone(),
+        hl_out.clone(),
+    ];
+
+    let pane_id = widget::identity::PaneId::new_static("pane-ob-preload");
+    let initial_tabs = widget::instrument_tabs::InstrumentTabsConfig::from_tabs(
+        tab_symbols
+            .iter()
+            .zip(tab_routes.iter())
+            .enumerate()
+            .map(
+                |(idx, (sym, route))| widget::instrument_tabs::InstrumentTabEntry {
+                    id: widget::identity::TabId::new(format!("tab-pre-{idx}")),
+                    selection: Some(InstrumentSelection::new(ListingKey::new(
+                        route.clone(),
+                        *sym,
+                    ))),
+                    pinned: true,
+                    config: widget::instrument_tabs::DefaultTabConfig {},
+                },
+            )
+            .collect(),
+        0,
+    );
+    let doc = widget::persistence::WorkspacesDocument {
+        schema_version: widget::persistence::WORKSPACES_SCHEMA_VERSION,
+        active: Some(widget::identity::WorkspaceId::new_static("ws-ob-preload")),
+        entries: vec![widget::persistence::WorkspaceEntry {
+            id: widget::identity::WorkspaceId::new_static("ws-ob-preload"),
+            name: SmolStr::new_static("PreloadConsistency"),
+            layout: widget::persistence::WorkspaceLayout::Pane {
+                pane: widget::persistence::PaneSpec {
+                    id: pane_id.clone(),
+                    content: widget::persistence::PaneContentSpec::Widget {
+                        widget_id: SmolStr::new_static("kytrix.order_book"),
+                        config: Some(
+                            widget::persistence::VersionedWidgetConfig::encode(&initial_tabs)
+                                .expect("initial tabs"),
+                        ),
+                    },
+                    follow_group: None,
+                },
+            },
+        }],
+        widget_defaults: Default::default(),
+    };
+
+    let fixed = "2026-07-15T14:30:00Z".parse::<Timestamp>().expect("ts");
+    let mut h = TestHarness::build_with_document(false, None, fixed, Some(doc));
+    for _ in 0..4 {
+        h.step_ms(16.0);
+    }
+
+    let collect_tab_labels = |h: &TestHarness| -> Vec<String> {
+        let chrome = h
+            .shell
+            .manager()
+            .stage()
+            .pane_chrome_nodes(&pane_id)
+            .expect("chrome");
+        let win = h.headless.window(h.win_id).expect("win");
+        let is_desc = |mut node: ui::tree::NodeId, anc: ui::tree::NodeId| -> bool {
+            loop {
+                if node == anc {
+                    return true;
+                }
+                let Some(p) = win.parent(node) else {
+                    return false;
+                };
+                node = p;
+            }
+        };
+        dom_nodes(win)
+            .into_iter()
+            .filter(|n| {
+                n.visible
+                    && n.a11y_role == Some(accesskit::Role::Tab)
+                    && is_desc(n.id, chrome.header_slot)
+            })
+            .filter_map(|n| n.a11y_label)
+            .collect()
+    };
+
+    let labels_before_load = collect_tab_labels(&h);
+    assert_eq!(
+        labels_before_load,
+        tab_symbols
+            .iter()
+            .map(|s| (*s).to_owned())
+            .collect::<Vec<_>>()
+    );
+
+    let binance_perp_inst = Instrument::Perpetual {
+        base: SmolStr::new_static("BTC"),
+        quote: SmolStr::new_static("USDT"),
+        settle: SmolStr::new_static("USDT"),
+    };
+    let okx_spot_inst = Instrument::Spot {
+        base: SmolStr::new_static("ETH"),
+        quote: SmolStr::new_static("USDT"),
+        disambiguator: None,
+    };
+    let okx_fut_inst = Instrument::Future {
+        base: SmolStr::new_static("BTC"),
+        quote: SmolStr::new_static("USDT"),
+        settle: SmolStr::new_static("USDT"),
+        expiry: ContractDate::new(2026, 12, 25).expect("date"),
+    };
+    let okx_opt_inst = Instrument::Option {
+        base: SmolStr::new_static("BTC"),
+        quote: SmolStr::new_static("USD"),
+        settle: SmolStr::new_static("BTC"),
+        expiry: ContractDate::new(2026, 12, 25).expect("date"),
+        strike: parse_decimal("100000.00").expect("dec"),
+        option_kind: OptionKind::Call,
+    };
+    let hl_spot_disambig_inst = Instrument::Spot {
+        base: SmolStr::new_static("HYPE"),
+        quote: SmolStr::new_static("USDC"),
+        disambiguator: Some(SmolStr::new_static("107")),
+    };
+    let hl_perp_kpepe_inst = Instrument::Perpetual {
+        base: SmolStr::new_static("kPEPE"),
+        quote: SmolStr::new_static("USDC"),
+        settle: SmolStr::new_static("USDC"),
+    };
+    let hl_out_inst = Instrument::Outcome {
+        title: SmolStr::new_static("BTC > 74456"),
+        side: SmolStr::new_static("Yes"),
+        quote: SmolStr::new_static("USDC"),
+        disambiguator: None,
+    };
+    let lb_aapl_inst = Instrument::Spot {
+        base: SmolStr::new_static("AAPL"),
+        quote: SmolStr::new_static("USD"),
+        disambiguator: None,
+    };
+    let lb_brk_inst = Instrument::Spot {
+        base: SmolStr::new_static("BRK.B"),
+        quote: SmolStr::new_static("USD"),
+        disambiguator: None,
+    };
+
+    let long_company_desc = "Berkshire Hathaway Inc. - Class B Common Stock With Very Long Company Name That Must Ellipsize Before Primary Symbol";
+    let forbidden_natives = [
+        "BTCUSDT",
+        "ETH-USDT",
+        "BTC-USDT-261225",
+        "BTC-USD-261225-100000-C",
+        "AAPL.US",
+        "BRK.B.US",
+        "@107",
+        "#291030",
+    ];
+
+    let listings = vec![
+        ListingInfo {
+            key: binance_perp_inst.listing_key(binance_perp.clone()),
+            instrument: binance_perp_inst,
+            status: ListingStatus::Trading,
+            description: None,
+            native_symbol: SmolStr::new_static("BTCUSDT"),
+            price_tick: parse_decimal("0.1").expect("dec"),
+            qty_step: parse_decimal("0.001").expect("dec"),
+            contract_size: Some(parse_decimal("1").expect("dec")),
+            quantity_kind: QuantityKind::BaseUnits,
+            capabilities: perp_caps(),
+        },
+        ListingInfo {
+            key: okx_spot_inst.listing_key(okx_spot.clone()),
+            instrument: okx_spot_inst,
+            status: ListingStatus::Trading,
+            description: None,
+            native_symbol: SmolStr::new_static("ETH-USDT"),
+            price_tick: parse_decimal("0.01").expect("dec"),
+            qty_step: parse_decimal("0.001").expect("dec"),
+            contract_size: None,
+            quantity_kind: QuantityKind::BaseUnits,
+            capabilities: spot_caps(),
+        },
+        ListingInfo {
+            key: okx_fut_inst.listing_key(okx_swap.clone()),
+            instrument: okx_fut_inst,
+            status: ListingStatus::Trading,
+            description: None,
+            native_symbol: SmolStr::new_static("BTC-USDT-261225"),
+            price_tick: parse_decimal("0.1").expect("dec"),
+            qty_step: parse_decimal("1").expect("dec"),
+            contract_size: Some(parse_decimal("1").expect("dec")),
+            quantity_kind: QuantityKind::Contracts,
+            capabilities: perp_caps(),
+        },
+        ListingInfo {
+            key: okx_opt_inst.listing_key(okx_swap.clone()),
+            instrument: okx_opt_inst,
+            status: ListingStatus::Trading,
+            description: None,
+            native_symbol: SmolStr::new_static("BTC-USD-261225-100000-C"),
+            price_tick: parse_decimal("0.1").expect("dec"),
+            qty_step: parse_decimal("1").expect("dec"),
+            contract_size: Some(parse_decimal("1").expect("dec")),
+            quantity_kind: QuantityKind::Contracts,
+            capabilities: spot_caps(),
+        },
+        ListingInfo {
+            key: hl_spot_disambig_inst.listing_key(hl_spot.clone()),
+            instrument: hl_spot_disambig_inst,
+            status: ListingStatus::Trading,
+            description: None,
+            native_symbol: SmolStr::new_static("@107"),
+            price_tick: parse_decimal("0.01").expect("dec"),
+            qty_step: parse_decimal("0.01").expect("dec"),
+            contract_size: None,
+            quantity_kind: QuantityKind::BaseUnits,
+            capabilities: spot_caps(),
+        },
+        ListingInfo {
+            key: hl_perp_kpepe_inst.listing_key(hl_perp.clone()),
+            instrument: hl_perp_kpepe_inst,
+            status: ListingStatus::Trading,
+            description: None,
+            native_symbol: SmolStr::new_static("kPEPE"),
+            price_tick: parse_decimal("0.00001").expect("dec"),
+            qty_step: parse_decimal("1").expect("dec"),
+            contract_size: None,
+            quantity_kind: QuantityKind::BaseUnits,
+            capabilities: perp_caps(),
+        },
+        ListingInfo {
+            key: hl_out_inst.listing_key(hl_out.clone()),
+            instrument: hl_out_inst,
+            status: ListingStatus::Trading,
+            description: None,
+            native_symbol: SmolStr::new_static("#291030"),
+            price_tick: parse_decimal("0.0001").expect("dec"),
+            qty_step: parse_decimal("0.01").expect("dec"),
+            contract_size: None,
+            quantity_kind: QuantityKind::OutcomeShares,
+            capabilities: spot_caps(),
+        },
+        ListingInfo {
+            key: lb_aapl_inst.listing_key(lb_us.clone()),
+            instrument: lb_aapl_inst,
+            status: ListingStatus::Trading,
+            description: Some(SmolStr::new_static("Apple Inc. - Common Stock")),
+            native_symbol: SmolStr::new_static("AAPL.US"),
+            price_tick: parse_decimal("0.01").expect("dec"),
+            qty_step: parse_decimal("1").expect("dec"),
+            contract_size: None,
+            quantity_kind: QuantityKind::BaseUnits,
+            capabilities: spot_caps(),
+        },
+        ListingInfo {
+            key: lb_brk_inst.listing_key(lb_us.clone()),
+            instrument: lb_brk_inst,
+            status: ListingStatus::Trading,
+            description: Some(SmolStr::new_static(long_company_desc)),
+            native_symbol: SmolStr::new_static("BRK.B.US"),
+            price_tick: parse_decimal("0.01").expect("dec"),
+            qty_step: parse_decimal("1").expect("dec"),
+            contract_size: None,
+            quantity_kind: QuantityKind::BaseUnits,
+            capabilities: spot_caps(),
+        },
+    ];
+    let scopes = vec![
+        ScopeDescriptor {
+            route: binance_perp.clone(),
+            capabilities: perp_caps(),
+            has_catalog: true,
+        },
+        ScopeDescriptor {
+            route: okx_spot,
+            capabilities: spot_caps(),
+            has_catalog: true,
+        },
+        ScopeDescriptor {
+            route: okx_swap.clone(),
+            capabilities: perp_caps(),
+            has_catalog: true,
+        },
+        ScopeDescriptor {
+            route: hl_spot.clone(),
+            capabilities: spot_caps(),
+            has_catalog: true,
+        },
+        ScopeDescriptor {
+            route: hl_perp.clone(),
+            capabilities: perp_caps(),
+            has_catalog: true,
+        },
+        ScopeDescriptor {
+            route: hl_out.clone(),
+            capabilities: spot_caps(),
+            has_catalog: true,
+        },
+        ScopeDescriptor {
+            route: lb_us.clone(),
+            capabilities: spot_caps(),
+            has_catalog: true,
+        },
+    ];
+
+    h.market.set_catalog(scopes, listings);
+    for venue in [
+        VenueId::Binance,
+        VenueId::Okx,
+        VenueId::Hyperliquid,
+        VenueId::Longbridge,
+    ] {
+        h.market.set_venue_state(venue, VenueLoadState::Loaded);
+    }
+    for _ in 0..6 {
+        h.step_ms(16.0);
+    }
+
+    let labels_after_load = collect_tab_labels(&h);
+    assert_eq!(labels_after_load, labels_before_load);
+
+    let assert_no_native_leaks = |h: &TestHarness, active_query: Option<&str>| {
+        let win = h.headless.window(h.win_id).expect("win");
+        for node in dom_nodes(win).into_iter().filter(|n| n.visible) {
+            let is_active_search_input = active_query.is_some_and(|q| {
+                node.a11y_role == Some(accesskit::Role::TextInput)
+                    && node.text.as_deref() == Some(q)
+            });
+            if !is_active_search_input {
+                for txt in [&node.text, &node.a11y_label].into_iter().flatten() {
+                    for native in forbidden_natives {
+                        assert!(
+                            !txt.contains(native),
+                            "native_symbol `{native}` leaked into UI node text `{txt}`"
+                        );
+                    }
+                }
+            }
+            if let Some(tip) = win.tooltip(node.id) {
+                for native in forbidden_natives {
+                    assert!(
+                        !tip.contains(native),
+                        "native_symbol `{native}` leaked into tooltip `{tip}`"
+                    );
+                }
+            }
+        }
+    };
+    assert_no_native_leaks(&h, None);
+
+    let coins_pt = {
+        let win = h.headless.window(h.win_id).expect("win");
+        let btn = widget::test_support::assertions::find_node_by_a11y(
+            win,
+            accesskit::Role::Button,
+            "Select instrument",
+        )
+        .expect("coins btn");
+        LogicalPoint::new(px(btn.x + btn.width * 0.5), px(btn.y + btn.height * 0.5))
+    };
+    h.pointer_down(coins_pt);
+    h.pointer_up(coins_pt);
+    for _ in 0..6 {
+        h.step_ms(16.0);
+    }
+    assert!(h.shell.selector_modal().is_open());
+
+    let mut seen_badges: Vec<String> = Vec::new();
+    let collect_visible_texts = |h: &TestHarness| -> Vec<String> {
+        let win = h.headless.window(h.win_id).expect("win");
+        dom_nodes(win)
+            .into_iter()
+            .filter(|n| n.visible)
+            .filter_map(|n| n.text)
+            .collect()
+    };
+
+    for (route, query, expected_sym, expected_badge) in [
+        (&binance_perp, "BTCUSDT", "BTC/USDT:USDT", "PERP"),
+        (&okx_swap, "BTC-USDT-261225", "BTC/USDT:USDT-261225", "FUT"),
+        (
+            &okx_swap,
+            "BTC-USD-261225-100000-C",
+            "BTC/USD:BTC-261225-100000-C",
+            "OPT",
+        ),
+        (&hl_out, "#291030", "BTC > 74456 (Yes)", "OUTCOME"),
+        (&hl_perp, "kPEPE", "kPEPE/USDC:USDC", "PERP"),
+        (&hl_perp, "USDC", "kPEPE/USDC:USDC", "PERP"),
+        (&lb_us, "AAPL.US", "AAPL/USD", "SPOT"),
+        (&lb_us, "Berkshire Hathaway", "BRK.B/USD", "SPOT"),
+        (&hl_spot, "@107", "HYPE/USDC#107", "SPOT"),
+    ] {
+        {
+            let trading = h.shell.selector_modal_mut().trading_mut().expect("trading");
+            trading.select_scope(route.clone());
+            trading.set_query(SmolStr::new(query));
+            assert_eq!(
+                trading.filtered_listings().len(),
+                1,
+                "query `{query}` expected 1 match"
+            );
+            assert_eq!(
+                trading.filtered_listings()[0].key.symbol.as_str(),
+                expected_sym
+            );
+            assert!(trading.selection_summary().starts_with(expected_sym));
+            for native in forbidden_natives {
+                assert!(!trading.selection_summary().contains(native));
+            }
+        }
+        for _ in 0..3 {
+            h.step_ms(16.0);
+        }
+        let texts = collect_visible_texts(&h);
+        assert!(texts.iter().any(|t| t == expected_sym));
+        assert!(texts.iter().any(|t| t == expected_badge));
+        if !seen_badges.iter().any(|b| b == expected_badge) {
+            seen_badges.push(expected_badge.to_owned());
+        }
+        assert_no_native_leaks(&h, Some(query));
+        assert_no_visible_text_overlap(h.headless.window(h.win_id).expect("win"));
+    }
+
+    seen_badges.sort();
+    assert_eq!(seen_badges, vec!["FUT", "OPT", "OUTCOME", "PERP", "SPOT"]);
+
+    {
+        let trading = h.shell.selector_modal_mut().trading_mut().expect("trading");
+        trading.select_scope(lb_us.clone());
+        trading.set_query(SmolStr::new_static("BRK.B"));
+    }
+    for _ in 0..3 {
+        h.step_ms(16.0);
+    }
+    {
+        let win = h.headless.window(h.win_id).expect("win");
+        let modal_node = h
+            .shell
+            .selector_modal()
+            .trading()
+            .expect("trading")
+            .mounted_modal()
+            .expect("modal node");
+        let is_desc = |mut node: ui::tree::NodeId, anc: ui::tree::NodeId| -> bool {
+            loop {
+                if node == anc {
+                    return true;
+                }
+                let Some(p) = win.parent(node) else {
+                    return false;
+                };
+                node = p;
+            }
+        };
+        let modal_texts: Vec<_> = dom_nodes(win)
+            .into_iter()
+            .filter(|n| n.visible && is_desc(n.id, modal_node) && n.text.is_some())
+            .collect();
+        let brk_nodes: Vec<_> = modal_texts
+            .iter()
+            .filter(|n| n.text.as_deref() == Some("BRK.B/USD"))
+            .collect();
+        assert_eq!(
+            brk_nodes.len(),
+            1,
+            "BRK.B/USD must appear once in row without duplicating base/quote on the right"
+        );
+        assert!(
+            brk_nodes[0].width > 40.0,
+            "primary symbol BRK.B/USD must not be truncated by long description, width={}",
+            brk_nodes[0].width
+        );
+        assert!(
+            modal_texts
+                .iter()
+                .any(|n| n.text.as_deref() == Some(long_company_desc))
+        );
+        assert_no_visible_text_overlap(win);
+    }
+
+    {
+        let trading = h.shell.selector_modal_mut().trading_mut().expect("trading");
+        trading.select_scope(lb_us);
+        trading.set_query(SmolStr::new_static("BRK.B.US"));
+    }
+    for _ in 0..3 {
+        h.step_ms(16.0);
+    }
+    assert!(h.key_down(KeyCode::Enter, Modifiers::default()));
+    for _ in 0..6 {
+        h.step_ms(16.0);
+    }
+    h.step_ms(200.0);
+    assert!(!h.shell.selector_modal().is_open());
+    let labels_after_pick = collect_tab_labels(&h);
+    assert_eq!(labels_after_pick[0], "BRK.B/USD");
+    assert_no_native_leaks(&h, None);
 }

@@ -69,8 +69,8 @@ pub fn accept_monotonic(current: &mut Option<i64>, incoming: Option<i64>) -> boo
 
 pub fn resolve_base_volume_unit(info: &ListingInfo, lang: &LanguageState) -> SmolStr {
     match info.quantity_kind {
-        QuantityKind::BaseUnits => info.base.clone(),
-        QuantityKind::QuoteNotional => info.quote.clone(),
+        QuantityKind::BaseUnits => SmolStr::new(info.base()),
+        QuantityKind::QuoteNotional => SmolStr::new(info.quote()),
         QuantityKind::Contracts => lang.text("widget.candlestick.contracts"),
         QuantityKind::OutcomeShares => lang.text("widget.candlestick.outcome_tokens"),
     }
@@ -194,7 +194,7 @@ impl TickerMeta {
             is_us_session: is_us_session_route(&info.key.route),
             price_decimals: (info.price_decimals() as usize).min(8),
             base_unit: resolve_base_volume_unit(info, lang),
-            quote_unit: info.quote.clone(),
+            quote_unit: SmolStr::new(info.quote()),
         }
     }
 }

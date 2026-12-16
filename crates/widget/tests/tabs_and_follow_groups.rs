@@ -4,7 +4,9 @@ use std::sync::{
 };
 
 use i18n::{I18n, Locale, Translate};
-use market_model::{CapabilityId, InstrumentSelection, ListingKey, VenueId, VenueRoute};
+use market_model::{
+    CapabilityId, InstrumentKind, InstrumentSelection, ListingKey, VenueId, VenueRoute,
+};
 use serde::{Deserialize, Serialize};
 use smol_str::SmolStr;
 use ui::{
@@ -453,6 +455,39 @@ fn follow_group_contrast_gate_all_nine_groups() {
             group.number(),
         );
     }
+}
+
+#[test]
+fn instrument_kind_filter_matches_all_five_variants() {
+    for kind in [
+        InstrumentKind::Spot,
+        InstrumentKind::Perpetual,
+        InstrumentKind::Future,
+        InstrumentKind::Option,
+        InstrumentKind::Outcome,
+    ] {
+        assert!(InstrumentKindFilter::All.matches(kind));
+        assert_eq!(
+            InstrumentKindFilter::SpotOnly.matches(kind),
+            kind == InstrumentKind::Spot
+        );
+        assert_eq!(
+            InstrumentKindFilter::PerpetualOnly.matches(kind),
+            kind == InstrumentKind::Perpetual
+        );
+        assert_eq!(
+            InstrumentKindFilter::DerivativesOnly.matches(kind),
+            matches!(
+                kind,
+                InstrumentKind::Perpetual | InstrumentKind::Future | InstrumentKind::Option
+            )
+        );
+        assert!(InstrumentKindFilter::Kind(kind).matches(kind));
+    }
+    assert!(InstrumentKindFilter::Kind(InstrumentKind::Future).matches(InstrumentKind::Future));
+    assert!(!InstrumentKindFilter::Kind(InstrumentKind::Future).matches(InstrumentKind::Option));
+    assert!(InstrumentKindFilter::Kind(InstrumentKind::Option).matches(InstrumentKind::Option));
+    assert!(!InstrumentKindFilter::Kind(InstrumentKind::Option).matches(InstrumentKind::Future));
 }
 
 #[test]
@@ -1277,7 +1312,7 @@ fn follow_button_left_placement_icons_coloring_zero_layout_switch_and_popover() 
 
 #[test]
 fn tab_strip_brand_icons_tinting_active_coins_button_max_width_and_catalog_sync() {
-    use parking_lot::{Mutex, RwLock};
+    use parking_lot::Mutex;
     use ui::{
         event::{InputKind, Modifiers, PointerButton},
         math::LogicalPoint,
@@ -1307,27 +1342,16 @@ fn tab_strip_brand_icons_tinting_active_coins_button_max_width_and_catalog_sync(
     let mut registry = WidgetRegistry::new();
     registry.register_widget::<MockCandle>().expect("candle");
 
-    let catalog_loaded = Arc::new(RwLock::new(false));
-    let loaded_fmt = Arc::clone(&catalog_loaded);
     let (host, root) = {
         let (window, reactive) = headless.window_and_reactive_mut(win).expect("win");
         let theme = ThemeSignal::new(reactive, ThemeConfig::default());
-        let mut h = WidgetHost::new(
+        let h = WidgetHost::new(
             reactive,
             rt.handle().clone(),
             dispatcher,
             theme,
             test_translate(),
         );
-        h.set_instrument_formatter(move |s| {
-            if s.listing.symbol.as_str() == "LONG_PREDICTION_TITLE" {
-                SmolStr::new_static("Will Bitcoin exceed $250,000 before December 31 2026? (Yes)")
-            } else if *loaded_fmt.read() && s.listing.symbol.as_str() == "BTCUSDT" {
-                SmolStr::new_static("BTC/USDT:USDT")
-            } else {
-                s.listing.symbol.clone()
-            }
-        });
         let cur_theme = h.current_theme(reactive);
         let mut ctx = UiContext::new(window, cur_theme);
         let canvas = CanvasRoot::mount(&mut ctx, LayoutStyle::default().column());
@@ -1357,7 +1381,7 @@ fn tab_strip_brand_icons_tinting_active_coins_button_max_width_and_catalog_sync(
 
     let sel_binance = InstrumentSelection::new(ListingKey::new(
         VenueRoute::new_static(VenueId::Binance, "usd-m-perp"),
-        "BTCUSDT",
+        "BTC/USDT:USDT",
     ));
     let sel_okx = InstrumentSelection::new(ListingKey::new(
         VenueRoute::new_static(VenueId::Okx, "swap"),
@@ -1369,11 +1393,11 @@ fn tab_strip_brand_icons_tinting_active_coins_button_max_width_and_catalog_sync(
     ));
     let sel_lb = InstrumentSelection::new(ListingKey::new(
         VenueRoute::new_static(VenueId::Longbridge, "us"),
-        "AAPL.US",
+        "AAPL/USD",
     ));
     let sel_poly = InstrumentSelection::new(ListingKey::new(
         VenueRoute::new_static(VenueId::Polymarket, "predict"),
-        "LONG_PREDICTION_TITLE",
+        "Will Bitcoin exceed $250,000 before December 31 2026? (Yes)",
     ));
 
     let tabs_cfg = InstrumentTabsConfig {
@@ -1605,6 +1629,23 @@ fn tab_strip_brand_icons_tinting_active_coins_button_max_width_and_catalog_sync(
         assert_no_visible_text_overlap(w);
     }
 
+    let labels_before_load = manager
+        .stage()
+        .pane_widget_ref::<MockCandle>(&p_id)
+        .expect("w")
+        .tab_labels(&host);
+    assert_eq!(
+        labels_before_load,
+        vec![
+            "BTC/USDT:USDT",
+            "BTC/USD:BTC",
+            "BTC/USDC:USDC",
+            "AAPL/USD",
+            "Will Bitcoin exceed $250,000 before December 31 2026? (Yes)",
+            "New",
+        ]
+    );
+
     let nodes_before_noop_bump: Vec<NodeId> = headless
         .window(win)
         .expect("win")
@@ -1626,19 +1667,12 @@ fn tab_strip_brand_icons_tinting_active_coins_button_max_width_and_catalog_sync(
         "unrelated catalog bump must perform zero tab DOM rebuilds"
     );
 
-    *catalog_loaded.write() = true;
-    host.catalog.bump();
-    {
-        let (window, reactive) = headless.window_and_reactive_mut(win).expect("win");
-        manager.tick_pending(window, reactive, &registry, &host);
-    }
-    headless.step_window(win, 16.0).expect("step");
     let labels_after_load = manager
         .stage()
         .pane_widget_ref::<MockCandle>(&p_id)
         .expect("w")
         .tab_labels(&host);
-    assert_eq!(labels_after_load[0], "BTC/USDT:USDT");
+    assert_eq!(labels_after_load, labels_before_load);
 
     {
         let (window, reactive) = headless.window_and_reactive_mut(win).expect("win");
@@ -2464,4 +2498,159 @@ fn plain_header_widgets_render_zero_default_title_and_schema_v2_quarantines_v1()
     assert_eq!(recovered.document.schema_version, WORKSPACES_SCHEMA_VERSION);
     let quarantined = recovered.recovery.expect("recovery info").backup_path;
     assert!(quarantined.exists());
+}
+
+#[test]
+fn preload_and_postload_tab_labels_match_for_all_five_normalized_kinds() {
+    use widget::test_support::assertions::dom_nodes;
+
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .expect("rt");
+    let mut headless = HeadlessApp::new(HeadlessBackend::Auto);
+    let win = headless
+        .create_window(
+            "preload-postload-normalized-tabs",
+            LogicalSize::new(px(1200.0), px(640.0)),
+            ScaleFactor::ONE,
+        )
+        .expect("win");
+    let theme = ThemeSignal::new(headless.reactive_mut(), ThemeConfig::default());
+    let host = WidgetHost::new(
+        headless.reactive_mut(),
+        rt.handle().clone(),
+        Dispatcher::new(),
+        theme,
+        test_translate(),
+    );
+    let mut registry = WidgetRegistry::new();
+    registry.register_widget::<MockCandle>().expect("candle");
+
+    let canvas = {
+        let th = host.current_theme(headless.reactive());
+        let mut ui = UiContext::new(headless.window_mut(win).expect("win"), th);
+        CanvasRoot::mount(&mut ui, LayoutStyle::default().column())
+    };
+
+    let expected_symbols = [
+        "BTC/USDT:USDT",
+        "AAPL/USD",
+        "HYPE/USDC#107",
+        "BTC/USD:BTC-261225-100000-C",
+        "BTC > 74456 (Yes)",
+    ];
+    let selections = [
+        InstrumentSelection::new(ListingKey::new(
+            VenueRoute::new_static(VenueId::Binance, "usd-m-perp"),
+            expected_symbols[0],
+        )),
+        InstrumentSelection::new(ListingKey::new(
+            VenueRoute::new_static(VenueId::Longbridge, "us"),
+            expected_symbols[1],
+        )),
+        InstrumentSelection::new(ListingKey::new(
+            VenueRoute::new_static(VenueId::Hyperliquid, "core-spot"),
+            expected_symbols[2],
+        )),
+        InstrumentSelection::new(ListingKey::new(
+            VenueRoute::new_static(VenueId::Okx, "swap"),
+            expected_symbols[3],
+        )),
+        InstrumentSelection::new(ListingKey::new(
+            VenueRoute::new_static(VenueId::Hyperliquid, "outcome-core"),
+            expected_symbols[4],
+        )),
+    ];
+
+    let p_id = PaneId::new_static("p-preload");
+    let tabs_cfg = InstrumentTabsConfig {
+        tabs: selections
+            .iter()
+            .enumerate()
+            .map(|(idx, sel)| InstrumentTabEntry {
+                id: TabId::new(format!("t-pre-{idx}")),
+                selection: Some(sel.clone()),
+                pinned: true,
+                config: TabCfg::default(),
+            })
+            .collect(),
+        active_tab: 0,
+    };
+    let doc = WorkspacesDocument {
+        schema_version: WORKSPACES_SCHEMA_VERSION,
+        active: Some(WorkspaceId::new_static("ws-preload")),
+        entries: vec![WorkspaceEntry {
+            id: WorkspaceId::new_static("ws-preload"),
+            name: SmolStr::new_static("Preload"),
+            layout: WorkspaceLayout::Pane {
+                pane: PaneSpec {
+                    id: p_id.clone(),
+                    content: PaneContentSpec::Widget {
+                        widget_id: SmolStr::new_static("test.candle"),
+                        config: Some(VersionedWidgetConfig::encode(&tabs_cfg).expect("cfg")),
+                    },
+                    follow_group: None,
+                },
+            },
+        }],
+        widget_defaults: Default::default(),
+    };
+
+    let mut manager = {
+        let (window, reactive) = headless.window_and_reactive_mut(win).expect("win");
+        WorkspaceManager::mount(
+            window,
+            reactive,
+            canvas,
+            doc,
+            &registry,
+            &host,
+            FollowMissingTabPolicy::PreviewSlot,
+        )
+    };
+    headless.step_window(win, 16.0).expect("step");
+
+    let collect_dom_tab_labels = |window: &ui::app::Window| -> Vec<String> {
+        dom_nodes(window)
+            .into_iter()
+            .filter(|n| n.visible && n.a11y_role == Some(accesskit::Role::Tab))
+            .filter_map(|n| n.a11y_label)
+            .collect()
+    };
+
+    let labels_before = manager
+        .stage()
+        .pane_widget_ref::<MockCandle>(&p_id)
+        .expect("w")
+        .tab_labels(&host);
+    let dom_before = collect_dom_tab_labels(headless.window(win).expect("win"));
+    let expected_vec: Vec<SmolStr> = expected_symbols
+        .iter()
+        .map(|s| SmolStr::new_static(s))
+        .collect();
+    assert_eq!(labels_before, expected_vec);
+    assert_eq!(
+        dom_before,
+        expected_symbols
+            .iter()
+            .map(|s| (*s).to_owned())
+            .collect::<Vec<_>>()
+    );
+
+    host.catalog.bump();
+    {
+        let (window, reactive) = headless.window_and_reactive_mut(win).expect("win");
+        manager.tick_pending(window, reactive, &registry, &host);
+    }
+    headless.step_window(win, 16.0).expect("step");
+
+    let labels_after = manager
+        .stage()
+        .pane_widget_ref::<MockCandle>(&p_id)
+        .expect("w")
+        .tab_labels(&host);
+    let dom_after = collect_dom_tab_labels(headless.window(win).expect("win"));
+    assert_eq!(labels_after, labels_before);
+    assert_eq!(dom_after, dom_before);
 }

@@ -13,8 +13,7 @@ use kytrix_client::{
 };
 use kytrix_model::{KytrixAuthService, KytrixDataSource, MediaStore};
 use market_model::{
-    CatalogReader, CatalogSnapshot, HyperliquidWalletSource, InstrumentSelection, MarketDataSource,
-    VenueDirectory, VenueId,
+    CatalogReader, HyperliquidWalletSource, MarketDataSource, VenueDirectory, VenueId,
 };
 use market_runtime::{MarketHub, ReconnectPolicy, VenueAdapter};
 use semver::Version;
@@ -264,13 +263,6 @@ pub fn venue_display_name(venue: VenueId, tr: &i18n::Translate) -> SmolStr {
     };
     tr.try_text(key)
         .unwrap_or_else(|| SmolStr::new_static(venue.as_str()))
-}
-
-pub fn format_instrument_label(catalog: &CatalogSnapshot, sel: &InstrumentSelection) -> SmolStr {
-    catalog
-        .get(&sel.listing)
-        .map(market_model::ListingInfo::unified_symbol)
-        .unwrap_or_else(|| sel.listing.symbol.clone())
 }
 
 pub const ROUTE_GROUP_KYTRIX_CLOUD: &[&str] = &[ROUTE_ACCOUNT, ROUTE_KYTRIX];

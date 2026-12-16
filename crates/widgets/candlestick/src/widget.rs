@@ -869,7 +869,7 @@ impl InstrumentTabBehavior for CandlestickBody {
     ) -> SmolStr {
         match &tab.selection {
             Some(sel) => {
-                let sym = host.format_instrument(sel);
+                let sym = sel.listing.symbol.as_str();
                 let tf = timeframe_label(tab.config.timeframe, &host.language);
                 format_smolstr!("{sym} · {tf}")
             }

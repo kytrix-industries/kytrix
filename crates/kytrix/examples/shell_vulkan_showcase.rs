@@ -27,15 +27,15 @@ use kytrix_model::{
 };
 use market_model::{
     BINANCE_SPOT, BINANCE_USD_M_PERP, Candle, CapabilityId, CapabilitySet, CatalogReader,
-    HYPERLIQUID_CORE_PERP, HyperliquidWalletSource, InstrumentKind, InstrumentSelection,
-    ListingInfo, ListingKey, ListingStatus, MarketDataSource, OKX_SWAP, OrderBookLevel,
-    OrderBookSnapshot, POLYMARKET_PREDICT, PredictionCategory, PredictionEventCard,
+    HYPERLIQUID_CORE_PERP, HyperliquidWalletSource, Instrument, InstrumentKind,
+    InstrumentSelection, ListingInfo, ListingKey, ListingStatus, MarketDataSource, OKX_SWAP,
+    OrderBookLevel, OrderBookSnapshot, POLYMARKET_PREDICT, PredictionCategory, PredictionEventCard,
     PredictionEventRef, PredictionEventsPage, PredictionOptionSummary, QuantityKind,
     ScopeDescriptor, VenueDirectory, VenueId, VenueLoadState, VenueRoute,
     test_support::FakeMarketHub,
 };
 use semver::Version;
-use smol_str::{SmolStr, format_smolstr};
+use smol_str::SmolStr;
 use tempfile::TempDir;
 use tokio::sync::watch;
 use tokio_util::sync::CancellationToken;
@@ -145,21 +145,33 @@ fn perp_caps() -> CapabilitySet {
         .with(CapabilityId::TakerVolume)
 }
 
-fn make_listing(route: &VenueRoute, symbol: &str, base: &str, kind: InstrumentKind) -> ListingInfo {
+fn make_listing(
+    route: &VenueRoute,
+    native_symbol: &str,
+    base: &str,
+    quote: &str,
+    kind: InstrumentKind,
+) -> ListingInfo {
     let perp = kind == InstrumentKind::Perpetual;
+    let instrument = if perp {
+        Instrument::Perpetual {
+            base: SmolStr::new(base),
+            quote: SmolStr::new(quote),
+            settle: SmolStr::new(quote),
+        }
+    } else {
+        Instrument::Spot {
+            base: SmolStr::new(base),
+            quote: SmolStr::new(quote),
+            disambiguator: None,
+        }
+    };
     ListingInfo {
-        key: ListingKey::new(route.clone(), symbol),
-        kind,
+        key: instrument.listing_key(route.clone()),
+        instrument,
         status: ListingStatus::Trading,
-        base: SmolStr::new(base),
-        quote: SmolStr::new_static("USDT"),
-        settle: perp.then(|| SmolStr::new_static("USDT")),
-        display_name: if perp {
-            format_smolstr!("{base}/USDT:USDT")
-        } else {
-            format_smolstr!("{base}/USDT")
-        },
-        native_symbol: SmolStr::new(symbol),
+        description: None,
+        native_symbol: SmolStr::new(native_symbol),
         price_tick: dec("0.10"),
         qty_step: dec("0.001"),
         contract_size: perp.then(|| dec("1")),
@@ -459,8 +471,8 @@ fn main() {
     let hl_perp = VenueRoute::new_static(VenueId::Hyperliquid, HYPERLIQUID_CORE_PERP);
     let poly_predict = VenueRoute::new_static(VenueId::Polymarket, POLYMARKET_PREDICT);
 
-    let btc_key = ListingKey::new(binance_perp.clone(), "BTCUSDT");
-    let eth_key = ListingKey::new(binance_perp.clone(), "ETHUSDT");
+    let btc_key = ListingKey::new(binance_perp.clone(), "BTC/USDT:USDT");
+    let eth_key = ListingKey::new(binance_perp.clone(), "ETH/USDT:USDT");
     let ws_doc = build_workspace_doc(
         InstrumentSelection::new(btc_key.clone()),
         InstrumentSelection::new(eth_key.clone()),
@@ -512,17 +524,77 @@ fn main() {
         },
     ];
     let listings = vec![
-        make_listing(&binance_perp, "BTCUSDT", "BTC", InstrumentKind::Perpetual),
-        make_listing(&binance_perp, "ETHUSDT", "ETH", InstrumentKind::Perpetual),
-        make_listing(&binance_perp, "SOLUSDT", "SOL", InstrumentKind::Perpetual),
-        make_listing(&binance_perp, "BNBUSDT", "BNB", InstrumentKind::Perpetual),
-        make_listing(&binance_perp, "XRPUSDT", "XRP", InstrumentKind::Perpetual),
-        make_listing(&binance_perp, "DOGEUSDT", "DOGE", InstrumentKind::Perpetual),
-        make_listing(&binance_perp, "HYPEUSDT", "HYPE", InstrumentKind::Perpetual),
-        make_listing(&binance_spot, "BTCUSDT", "BTC", InstrumentKind::Spot),
-        make_listing(&binance_spot, "ETHUSDT", "ETH", InstrumentKind::Spot),
-        make_listing(&okx_swap, "BTC-USDT-SWAP", "BTC", InstrumentKind::Perpetual),
-        make_listing(&hl_perp, "BTC", "BTC", InstrumentKind::Perpetual),
+        make_listing(
+            &binance_perp,
+            "BTCUSDT",
+            "BTC",
+            "USDT",
+            InstrumentKind::Perpetual,
+        ),
+        make_listing(
+            &binance_perp,
+            "ETHUSDT",
+            "ETH",
+            "USDT",
+            InstrumentKind::Perpetual,
+        ),
+        make_listing(
+            &binance_perp,
+            "SOLUSDT",
+            "SOL",
+            "USDT",
+            InstrumentKind::Perpetual,
+        ),
+        make_listing(
+            &binance_perp,
+            "BNBUSDT",
+            "BNB",
+            "USDT",
+            InstrumentKind::Perpetual,
+        ),
+        make_listing(
+            &binance_perp,
+            "XRPUSDT",
+            "XRP",
+            "USDT",
+            InstrumentKind::Perpetual,
+        ),
+        make_listing(
+            &binance_perp,
+            "DOGEUSDT",
+            "DOGE",
+            "USDT",
+            InstrumentKind::Perpetual,
+        ),
+        make_listing(
+            &binance_perp,
+            "HYPEUSDT",
+            "HYPE",
+            "USDT",
+            InstrumentKind::Perpetual,
+        ),
+        make_listing(
+            &binance_spot,
+            "BTCUSDT",
+            "BTC",
+            "USDT",
+            InstrumentKind::Spot,
+        ),
+        make_listing(
+            &binance_spot,
+            "ETHUSDT",
+            "ETH",
+            "USDT",
+            InstrumentKind::Spot,
+        ),
+        make_listing(
+            &okx_swap,
+            "BTC-USDT-SWAP",
+            "BTC",
+            "USDT",
+            InstrumentKind::Perpetual,
+        ),
+        make_listing(&hl_perp, "BTC", "BTC", "USDC", InstrumentKind::Perpetual),
     ];
     market.set_catalog(scopes, listings);
     market.set_venue_state(VenueId::Binance, VenueLoadState::Loaded);

@@ -789,7 +789,7 @@ fn perpetual_cell(
     let has_pnl =
         pos.entry_price.is_some() && pos.mark_price.is_some() || !pos.unrealized_pnl.is_zero();
     match col {
-        0 => DisplayCell::text(precision.listing_label(&pos.listing, lang)),
+        0 => DisplayCell::text(precision.listing_label(&pos.listing)),
         1 => match pos.side {
             PositionSide::Long => DisplayCell::text(lang.text("widget.hyperliquid_wallet.long"))
                 .tone(CellTone::Positive),
@@ -832,7 +832,7 @@ fn open_order_cell(
     };
     let precision = &snapshot.precision;
     match col {
-        0 => DisplayCell::text(precision.listing_label(&order.listing, lang)),
+        0 => DisplayCell::text(precision.listing_label(&order.listing)),
         1 => DisplayCell::text(precision.listing_collateral_label(&order.listing)),
         2 => side_cell(order.side, lang),
         3 => market_qty_cell(precision, &order.listing, order.quantity),
@@ -863,7 +863,7 @@ fn trade_cell(
     };
     let precision = &snapshot.precision;
     match col {
-        0 => DisplayCell::text(precision.listing_label(&fill.listing, lang)),
+        0 => DisplayCell::text(precision.listing_label(&fill.listing)),
         1 => side_cell(fill.side, lang),
         2 => market_qty_cell(precision, &fill.listing, fill.quantity),
         3 => precision
@@ -912,7 +912,7 @@ fn historical_order_cell(
     };
     let precision = &snapshot.precision;
     match col {
-        0 => DisplayCell::text(precision.listing_label(&order.listing, lang)),
+        0 => DisplayCell::text(precision.listing_label(&order.listing)),
         1 => side_cell(order.side, lang),
         2 => market_qty_cell(precision, &order.listing, order.quantity),
         3 => money_amount_cell(precision, order.quantity.checked_mul(order.price)),

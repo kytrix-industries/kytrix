@@ -607,7 +607,7 @@ impl<M: PerpetualStatisticsMetric> InstrumentTabBehavior for PerpetualStatistics
         }
         match snapshot.get(&selection.listing) {
             Some(listing) => {
-                capability.kind_filter.matches(listing.kind) && !listing.status.is_terminal()
+                capability.kind_filter.matches(listing.kind()) && !listing.status.is_terminal()
             }
             None => false,
         }

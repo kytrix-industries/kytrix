@@ -12,6 +12,7 @@ data_core.workspace = true
 http.workspace = true
 market_model.workspace = true
 market_runtime.workspace = true
+parking_lot.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 smol_str = { workspace = true, features = ["serde"] }

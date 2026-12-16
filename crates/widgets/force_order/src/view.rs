@@ -131,10 +131,6 @@ impl UnifiedWidthTier {
     pub const fn uses_ms_time(self) -> bool {
         matches!(self, Self::Wide)
     }
-
-    pub const fn uses_compact_symbol(self) -> bool {
-        matches!(self, Self::Narrow)
-    }
 }
 
 #[derive(Clone, Debug)]
@@ -3652,9 +3648,6 @@ fn sync_stream_pool(
     let show_time = !pool.split_mode || pool.split_show_time;
     let ms_time = !pool.split_mode && pool.width_tier.uses_ms_time();
     let icon_px = if pool.split_mode { 11.0 } else { 12.0 };
-    let narrow_split_base_only = pool.split_mode
-        && slot_rect.size.width.value() > 1.0
-        && slot_rect.size.width.value() < 210.0;
 
     let has_rect = slot_rect.size.width.value() > 1.0 && slot_rect.size.height.value() > 1.0;
     let left_edge = slot_rect.origin.x.value();
@@ -3691,10 +3684,6 @@ fn sync_stream_pool(
         }
 
         let sym_text = match listing {
-            Some(l) if narrow_split_base_only => l.base.clone(),
-            Some(l) if pool.split_mode || pool.width_tier.uses_compact_symbol() => {
-                l.compact_symbol.clone()
-            }
             Some(l) => l.unified_symbol.clone(),
             None => SmolStr::new_static("--"),
         };

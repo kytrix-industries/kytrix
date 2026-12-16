@@ -11,7 +11,7 @@ use data_core::{
 use i18n::{Locale, Translate};
 use market_model::{
     Adjustment, BINANCE_SPOT, Candle, CandleQuery, CapabilityId, CapabilitySet, CatalogReader,
-    CatalogSnapshot, ForceOrder, InstrumentKind, ListingInfo, ListingKey, ListingStatus,
+    CatalogSnapshot, ForceOrder, Instrument, ListingInfo, ListingKey, ListingStatus,
     LongShortRatioPoint, MarketDataSource, MarketError, MarketTrade, OpenInterestPoint,
     OrderBookSnapshot, OrderBookUpdate, PredictionEventDetail, PredictionEventRef,
     PredictionEventsPage, PredictionEventsQuery, PredictionLegRef, PredictionOrderBook,
@@ -179,18 +179,20 @@ impl PerfWatchHub {
         let mut infos = Vec::with_capacity(count);
         let mut initial = AHashMap::with_capacity(count);
         for i in 0..count {
-            let sym = format_smolstr!("SYM{i}USDT");
+            let native = format_smolstr!("SYM{i}USDT");
             let base = format_smolstr!("SYM{i}");
-            let key = ListingKey::new(route.clone(), sym.clone());
-            infos.push(ListingInfo {
-                key: key.clone(),
-                kind: InstrumentKind::Spot,
-                status: ListingStatus::Trading,
+            let instrument = Instrument::Spot {
                 base: base.clone(),
                 quote: SmolStr::new_static("USDT"),
-                settle: None,
-                display_name: format_smolstr!("{base}/USDT"),
-                native_symbol: sym,
+                disambiguator: None,
+            };
+            let key = instrument.listing_key(route.clone());
+            infos.push(ListingInfo {
+                key: key.clone(),
+                instrument,
+                status: ListingStatus::Trading,
+                description: None,
+                native_symbol: native,
                 price_tick: dec("0.01"),
                 qty_step: dec("0.001"),
                 contract_size: None,

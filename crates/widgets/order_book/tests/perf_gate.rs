@@ -9,7 +9,7 @@ use data_core::{
 };
 use market_model::{
     Adjustment, BINANCE_SPOT, Candle, CandleQuery, CapabilityId, CapabilitySet, CatalogReader,
-    CatalogSnapshot, ForceOrder, InstrumentKind, InstrumentSelection, ListingInfo, ListingKey,
+    CatalogSnapshot, ForceOrder, Instrument, InstrumentSelection, ListingInfo, ListingKey,
     ListingStatus, LongShortRatioPoint, MarketDataSource, MarketError, MarketTrade,
     OpenInterestPoint, OrderBookLevel, OrderBookSnapshot, OrderBookUpdate, PredictionEventDetail,
     PredictionEventRef, PredictionEventsPage, PredictionEventsQuery, PredictionLegRef,
@@ -188,12 +188,13 @@ impl PerfOrderBookHub {
         };
         let info = ListingInfo {
             key: listing,
-            kind: InstrumentKind::Spot,
+            instrument: Instrument::Spot {
+                base: SmolStr::new_static("BTC"),
+                quote: SmolStr::new_static("USDT"),
+                disambiguator: None,
+            },
             status: ListingStatus::Trading,
-            base: SmolStr::new_static("BTC"),
-            quote: SmolStr::new_static("USDT"),
-            settle: None,
-            display_name: SmolStr::new_static("BTC/USDT"),
+            description: None,
             native_symbol: SmolStr::new_static("BTCUSDT"),
             price_tick: dec("0.01"),
             qty_step: dec("0.001"),
@@ -376,7 +377,7 @@ fn perf_gate_suite() {
     let mut metrics = Vec::new();
 
     let route = VenueRoute::new_static(VenueId::Binance, BINANCE_SPOT);
-    let listing = ListingKey::new(route, "BTCUSDT");
+    let listing = ListingKey::new(route, "BTC/USDT");
     let precision = ListingPrecision {
         price_tick: dec("0.01"),
         quantity_tick: dec("0.001"),

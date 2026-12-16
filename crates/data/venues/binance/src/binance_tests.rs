@@ -25,6 +25,7 @@ use market_runtime::{
     MarketFeedAdapter, PerpStatsAdapter, ReconnectPolicy, VenueAdapter, VenueContext,
     WsConnectionPool,
 };
+use parking_lot::RwLock;
 use smol_str::SmolStr;
 use tokio::{
     net::TcpListener,
@@ -38,8 +39,9 @@ use crate::{
     BinanceAdapter, BinanceEndpoints,
     dto::{KlineRowDto, RestTickerDto},
     endpoints::{
-        BinanceScope, WsChannelKind, binance_interval, depth_request_limit, lowercase_symbol,
-        normalize_symbol, resolve_http_origin, resolve_listing, resolve_ws_endpoint,
+        BinanceScope, CatalogIndex, WsChannelKind, binance_interval, depth_request_limit,
+        lowercase_symbol, normalize_cold_start_symbol, resolve_http_origin, resolve_listing,
+        resolve_ws_endpoint,
     },
     http::{
         map_http_error, map_transport_error, parse_levels, parse_opt_non_negative,
@@ -61,11 +63,11 @@ fn perp_route() -> VenueRoute {
 }
 
 fn spot_btc() -> ListingKey {
-    ListingKey::new(spot_route(), "BTCUSDT")
+    ListingKey::new(spot_route(), "BTC/USDT")
 }
 
 fn perp_btc() -> ListingKey {
-    ListingKey::new(perp_route(), "BTCUSDT")
+    ListingKey::new(perp_route(), "BTC/USDT:USDT")
 }
 
 fn make_ctx(settings: VenueSettings, reconnect: ReconnectPolicy) -> VenueContext {
@@ -381,12 +383,90 @@ async fn endpoints_scope_metadata_and_config_resolution() {
         1000
     );
 
-    assert_eq!(normalize_symbol(" btcusdt ").unwrap().as_str(), "BTCUSDT");
-    assert!(normalize_symbol("   ").is_err());
+    assert_eq!(
+        normalize_cold_start_symbol(BinanceScope::Spot, "btc/usdt")
+            .unwrap()
+            .as_str(),
+        "BTCUSDT"
+    );
+    assert_eq!(
+        normalize_cold_start_symbol(BinanceScope::Spot, "kPEPE/USDT")
+            .unwrap()
+            .as_str(),
+        "KPEPEUSDT"
+    );
+    assert_eq!(
+        normalize_cold_start_symbol(BinanceScope::UsdMPerp, "btc/usdt:usdt")
+            .unwrap()
+            .as_str(),
+        "BTCUSDT"
+    );
+    assert_eq!(
+        normalize_cold_start_symbol(BinanceScope::UsdMPerp, "BTC/USD:BTC")
+            .unwrap()
+            .as_str(),
+        "BTCUSD"
+    );
+    for bad_spot in [
+        "BTCUSDT",
+        "/USDT",
+        "BTC/",
+        "BTC/USDT:USDT",
+        "BTC/USDT-261225",
+        "A/B/C",
+        "BTC /USDT",
+    ] {
+        assert!(normalize_cold_start_symbol(BinanceScope::Spot, bad_spot).is_err());
+    }
+    for bad_perp in [
+        "BTCUSDT",
+        "BTC/USDT",
+        "/USDT:USDT",
+        "BTC/:USDT",
+        "BTC/USDT:",
+        "BTC/USDT:USDT-261225",
+        "BTC/USDT:A:B",
+    ] {
+        assert!(normalize_cold_start_symbol(BinanceScope::UsdMPerp, bad_perp).is_err());
+    }
+
     assert_eq!(lowercase_symbol("BTCUSDT").as_str(), "btcusdt");
     assert!(BinanceScope::require_perp(&bad_venue, CapabilityId::ForceOrder).is_err());
-    assert!(resolve_listing(&ListingKey::new(bad_venue, "BTCUSDT")).is_err());
-    assert!(resolve_listing(&ListingKey::new(spot_route(), "")).is_err());
+
+    let catalog = RwLock::new(CatalogIndex::default());
+    assert!(resolve_listing(&ListingKey::new(bad_venue, "BTC/USDT"), &catalog).is_err());
+    assert!(resolve_listing(&ListingKey::new(spot_route(), ""), &catalog).is_err());
+    assert!(resolve_listing(&ListingKey::new(spot_route(), "BTCUSDT"), &catalog).is_err());
+    assert!(
+        resolve_listing(&spot_btc(), &catalog)
+            .is_ok_and(|(s, sym)| s == BinanceScope::Spot && sym == "BTCUSDT")
+    );
+    assert!(
+        resolve_listing(&perp_btc(), &catalog)
+            .is_ok_and(|(s, sym)| s == BinanceScope::UsdMPerp && sym == "BTCUSDT")
+    );
+    {
+        let mut idx = catalog.write();
+        idx.insert(spot_btc(), "btcusdt");
+        idx.insert(perp_btc(), "btcusdt");
+        assert_eq!(
+            idx.resolve_native(&spot_route(), "btcusdt"),
+            Some(spot_btc())
+        );
+        assert_eq!(
+            idx.resolve_native(&perp_route(), "BTCUSDT"),
+            Some(perp_btc())
+        );
+        assert_eq!(idx.resolve_native(&spot_route(), "UNKNOWN"), None);
+    }
+    assert!(
+        resolve_listing(&spot_btc(), &catalog)
+            .is_ok_and(|(s, sym)| s == BinanceScope::Spot && sym == "BTCUSDT")
+    );
+    assert!(
+        resolve_listing(&perp_btc(), &catalog)
+            .is_ok_and(|(s, sym)| s == BinanceScope::UsdMPerp && sym == "BTCUSDT")
+    );
 
     let custom_settings = VenueSettings {
         binance_spot_http: BinanceSpotHttpOrigin::Api2,
@@ -791,20 +871,20 @@ fn ws_parsers_and_depth_sync_engine() {
     }
 
     let p_route = perp_route();
+    let eth_perp = ListingKey::new(p_route.clone(), "ETH/USDT:USDT");
+    let mut fo_index = CatalogIndex::default();
+    fo_index.insert(perp_btc(), "BTCUSDT");
+    fo_index.insert(eth_perp.clone(), "ETHUSDT");
     let fo_sell = r#"{"stream":"!forceOrder@arr","data":{"e":"forceOrder","E":1700000000000,"o":{"s":"BTCUSDT","S":"SELL","p":"49500","q":"1.2","T":1700000000000}}}"#;
     let fo_buy = r#"{"stream":"!forceOrder@arr","data":{"e":"forceOrder","E":1700000000000,"o":{"s":"ETHUSDT","S":"BUY","p":"3000","q":"2","T":1700000000001}}}"#;
-    assert_eq!(
-        parse_ws_force_order(fo_sell, &p_route)
-            .unwrap()
-            .position_side,
-        PositionSide::Long
-    );
-    assert_eq!(
-        parse_ws_force_order(fo_buy, &p_route)
-            .unwrap()
-            .position_side,
-        PositionSide::Short
-    );
+    let fo_unindexed = r#"{"stream":"!forceOrder@arr","data":{"e":"forceOrder","E":1700000000000,"o":{"s":"SOLUSDT","S":"BUY","p":"150","q":"3","T":1700000000002}}}"#;
+    let parsed_sell = parse_ws_force_order(fo_sell, &p_route, &fo_index).unwrap();
+    assert_eq!(parsed_sell.position_side, PositionSide::Long);
+    assert_eq!(parsed_sell.listing, perp_btc());
+    let parsed_buy = parse_ws_force_order(fo_buy, &p_route, &fo_index).unwrap();
+    assert_eq!(parsed_buy.position_side, PositionSide::Short);
+    assert_eq!(parsed_buy.listing, eth_perp);
+    assert!(parse_ws_force_order(fo_unindexed, &p_route, &fo_index).is_none());
     for bad in [
         r#"{"result":null}"#,
         r#"{"stream":"!forceOrder@arr","data":{"e":"other","o":{"s":"BTCUSDT","S":"SELL","p":"1","q":"1","T":1}}}"#,
@@ -813,7 +893,7 @@ fn ws_parsers_and_depth_sync_engine() {
         r#"{"stream":"!forceOrder@arr","data":{"e":"forceOrder","o":{"s":"BTCUSDT","S":"SELL","p":"0","q":"1","T":1}}}"#,
         r#"{"stream":"!forceOrder@arr","data":{"e":"forceOrder","o":{"s":"BTCUSDT","S":"SELL","p":"1","q":"-1","T":1}}}"#,
     ] {
-        assert!(parse_ws_force_order(bad, &p_route).is_none());
+        assert!(parse_ws_force_order(bad, &p_route, &fo_index).is_none());
     }
 
     let valid_depth = r#"{"e":"depthUpdate","E":1700000000000,"s":"BTCUSDT","U":101,"u":102,"b":[["100","1"],["101","2"]],"a":[["103","1"],["102","0"]]}"#;
@@ -1001,6 +1081,8 @@ async fn rest_catalog_and_market_feed_loopback() {
                         {"symbol":"ETHUSDT","status":"PRE_TRADING","baseAsset":"ETH","quoteAsset":"USDT","filters":[{"filterType":"PRICE_FILTER","tickSize":"0.1"},{"filterType":"LOT_SIZE","stepSize":"0.001"}]},
                         {"symbol":"OLDUSDT","status":"BREAK","baseAsset":"OLD","quoteAsset":"USDT","filters":[{"filterType":"PRICE_FILTER","tickSize":"0.1"},{"filterType":"LOT_SIZE","stepSize":"1"}]},
                         {"symbol":"","status":"TRADING","baseAsset":"X","quoteAsset":"USDT","filters":[]},
+                        {"symbol":"NOBASE","status":"TRADING","baseAsset":"","quoteAsset":"USDT","filters":[]},
+                        {"symbol":"NOQUOTE","status":"TRADING","baseAsset":"X","quoteAsset":"","filters":[]},
                         {"symbol":"NOFILTER","status":"TRADING","baseAsset":"N","quoteAsset":"USDT","filters":[{"filterType":"PRICE_FILTER","tickSize":"0.1"}]},
                         {"symbol":"ZEROTICK","status":"TRADING","baseAsset":"Z","quoteAsset":"USDT","filters":[{"filterType":"PRICE_FILTER","tickSize":"0"},{"filterType":"LOT_SIZE","stepSize":"1"}]}
                     ]
@@ -1013,6 +1095,7 @@ async fn rest_catalog_and_market_feed_loopback() {
                     "symbols":[
                         {"symbol":"BTCUSDT","status":"TRADING","baseAsset":"BTC","quoteAsset":"USDT","marginAsset":"USDT","contractType":"PERPETUAL","filters":[{"filterType":"PRICE_FILTER","tickSize":"0.1"},{"filterType":"LOT_SIZE","stepSize":"0.001"}]},
                         {"symbol":"XAUUSDT","status":"SETTLING","baseAsset":"XAU","quoteAsset":"USDT","marginAsset":"USDC","contractType":"TRADIFI_PERPETUAL","filters":[{"filterType":"PRICE_FILTER","tickSize":"0.01"},{"filterType":"LOT_SIZE","stepSize":"0.01"}]},
+                        {"symbol":"ETHUSDT","status":"TRADING","baseAsset":"ETH","quoteAsset":"USDT","marginAsset":"","contractType":"PERPETUAL","filters":[{"filterType":"PRICE_FILTER","tickSize":"0.01"},{"filterType":"LOT_SIZE","stepSize":"0.001"}]},
                         {"symbol":"BTCUSDT_260626","status":"TRADING","baseAsset":"BTC","quoteAsset":"USDT","contractType":"CURRENT_QUARTER","filters":[{"filterType":"PRICE_FILTER","tickSize":"0.1"},{"filterType":"LOT_SIZE","stepSize":"0.001"}]},
                         {"symbol":"NOCT","status":"TRADING","baseAsset":"A","quoteAsset":"USDT","filters":[{"filterType":"PRICE_FILTER","tickSize":"0.1"},{"filterType":"LOT_SIZE","stepSize":"0.001"}]}
                     ]
@@ -1058,6 +1141,7 @@ async fn rest_catalog_and_market_feed_loopback() {
                         StatusCode::OK,
                         r#"[
                             {"symbol":"BTCUSDT","openPrice":"49000","lastPrice":"50200","volume":"100"},
+                            {"symbol":"UNINDEXEDUSDT","openPrice":"10","lastPrice":"11","volume":"10"},
                             {"symbol":"ETHUSDT","openPrice":"2900","highPrice":"3100","lowPrice":"2800","lastPrice":"3050","volume":"500","quoteVolume":"1500000"}
                         ]"#
                         .to_owned(),
@@ -1079,23 +1163,37 @@ async fn rest_catalog_and_market_feed_loopback() {
     let ctx = make_ctx(VenueSettings::default(), fast_reconnect());
     let cancel = CancellationToken::new();
 
+    assert!(
+        adapter
+            .all_tickers(&ctx, spot_route())
+            .await
+            .unwrap()
+            .is_empty()
+    );
+
     let catalog = adapter.load_catalog(&ctx, &cancel).await.unwrap();
     assert_eq!(catalog.scopes.len(), 2);
-    assert_eq!(catalog.listings.len(), 5);
-    assert_eq!(catalog.listings[0].kind, InstrumentKind::Spot);
+    assert_eq!(catalog.listings.len(), 6);
+    assert_eq!(catalog.listings[0].kind(), InstrumentKind::Spot);
     assert_eq!(catalog.listings[0].status, ListingStatus::Trading);
-    assert_eq!(catalog.listings[0].settle, None);
-    assert_eq!(catalog.listings[0].display_name.as_str(), "BTC/USDT");
+    assert_eq!(catalog.listings[0].settle(), None);
+    assert_eq!(catalog.listings[0].description, None);
+    assert_eq!(catalog.listings[0].key.symbol.as_str(), "BTC/USDT");
     assert_eq!(catalog.listings[0].unified_symbol(), "BTC/USDT");
+    assert_eq!(catalog.listings[0].native_symbol.as_str(), "BTCUSDT");
     assert_eq!(catalog.listings[0].quantity_kind, QuantityKind::BaseUnits);
     assert_eq!(catalog.listings[1].status, ListingStatus::Scheduled);
     assert_eq!(catalog.listings[2].status, ListingStatus::Halted);
-    assert_eq!(catalog.listings[3].kind, InstrumentKind::Perpetual);
-    assert_eq!(catalog.listings[3].settle.as_deref(), Some("USDT"));
+    assert_eq!(catalog.listings[3].kind(), InstrumentKind::Perpetual);
+    assert_eq!(catalog.listings[3].settle(), Some("USDT"));
+    assert_eq!(catalog.listings[3].key.symbol.as_str(), "BTC/USDT:USDT");
     assert_eq!(catalog.listings[3].unified_symbol(), "BTC/USDT:USDT");
+    assert_eq!(catalog.listings[3].native_symbol.as_str(), "BTCUSDT");
     assert_eq!(catalog.listings[4].status, ListingStatus::Settled);
-    assert_eq!(catalog.listings[4].settle.as_deref(), Some("USDC"));
+    assert_eq!(catalog.listings[4].settle(), Some("USDC"));
     assert_eq!(catalog.listings[4].unified_symbol(), "XAU/USDT:USDC");
+    assert_eq!(catalog.listings[5].settle(), Some("USDT"));
+    assert_eq!(catalog.listings[5].unified_symbol(), "ETH/USDT:USDT");
 
     let cancelled = CancellationToken::new();
     cancelled.cancel();
@@ -1233,9 +1331,19 @@ async fn rest_catalog_and_market_feed_loopback() {
 
     let all_spot = adapter.all_tickers(&ctx, spot_route()).await.unwrap();
     assert_eq!(all_spot.len(), 2);
+    assert_eq!(all_spot[0].listing, spot_btc());
+    assert_eq!(
+        all_spot[1].listing,
+        ListingKey::new(spot_route(), "ETH/USDT")
+    );
     assert!(all_spot[0].high.is_none());
     let all_perp = adapter.all_tickers(&ctx, perp_route()).await.unwrap();
     assert_eq!(all_perp.len(), 2);
+    assert_eq!(all_perp[0].listing, perp_btc());
+    assert_eq!(
+        all_perp[1].listing,
+        ListingKey::new(perp_route(), "ETH/USDT:USDT")
+    );
 
     fail_mode.store(1, Ordering::SeqCst);
     assert_eq!(
@@ -1600,7 +1708,20 @@ async fn rest_perp_stats_loopback() {
 
 #[tokio::test]
 async fn ws_market_streams_and_reconnect_loopback() {
-    let harness = spawn_ws_server(|_, _| (StatusCode::NOT_FOUND, String::new())).await;
+    let harness = spawn_ws_server(|path, _| match path {
+        "/api/v3/exchangeInfo" => (
+            StatusCode::OK,
+            r#"{"symbols":[{"symbol":"BTCUSDT","status":"TRADING","baseAsset":"BTC","quoteAsset":"USDT","filters":[{"filterType":"PRICE_FILTER","tickSize":"0.01"},{"filterType":"LOT_SIZE","stepSize":"0.00001"}]}]}"#
+                .to_owned(),
+        ),
+        "/fapi/v1/exchangeInfo" => (
+            StatusCode::OK,
+            r#"{"symbols":[{"symbol":"BTCUSDT","status":"TRADING","baseAsset":"BTC","quoteAsset":"USDT","marginAsset":"USDT","contractType":"PERPETUAL","filters":[{"filterType":"PRICE_FILTER","tickSize":"0.1"},{"filterType":"LOT_SIZE","stepSize":"0.001"}]}]}"#
+                .to_owned(),
+        ),
+        _ => (StatusCode::NOT_FOUND, String::new()),
+    })
+    .await;
     let base_http = format!("http://{}", harness.addr);
     let base_ws = format!("ws://{}", harness.addr);
     let adapter = BinanceAdapter::with_endpoints(BinanceEndpoints {
@@ -1610,6 +1731,10 @@ async fn ws_market_streams_and_reconnect_loopback() {
         perp_ws: SmolStr::new(&base_ws),
     });
     let ctx = make_ctx(VenueSettings::default(), fast_reconnect());
+    let _ = adapter
+        .load_catalog(&ctx, &CancellationToken::new())
+        .await
+        .unwrap();
 
     assert!(matches!(
         adapter
@@ -1729,6 +1854,13 @@ async fn ws_market_streams_and_reconnect_loopback() {
         .await
         .unwrap();
     tokio::time::sleep(Duration::from_millis(40)).await;
+    harness.send(
+        "/market/stream",
+        ServerDirective::Text(
+            r#"{"stream":"!forceOrder@arr","data":{"e":"forceOrder","E":1700000000900,"o":{"s":"UNINDEXEDUSDT","S":"BUY","p":"100","q":"1.0","T":1700000000900}}}"#
+                .to_owned(),
+        ),
+    );
     harness.send(
         "/market/stream",
         ServerDirective::Text(
@@ -2062,8 +2194,8 @@ async fn validation_bad_endpoints_and_body_limit_errors() {
     });
     assert!(bad_perp_only.load_catalog(&ctx, &cancel).await.is_err());
 
-    let bad_listing = ListingKey::new(spot_route(), "   ");
-    let bad_perp_listing = ListingKey::new(perp_route(), "   ");
+    let bad_listing = ListingKey::new(spot_route(), "BTCUSDT");
+    let bad_perp_listing = ListingKey::new(perp_route(), "BTC/USDT:USDT-261225");
     let bad_route = VenueRoute::new_static(VenueId::Okx, BINANCE_SPOT);
 
     assert!(

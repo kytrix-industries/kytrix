@@ -4,8 +4,8 @@ use ahash::AHashSet;
 use data_core::Decimal;
 use http::HeaderMap;
 use market_model::{
-    CapabilityId, CapabilitySet, InstrumentKind, LONGBRIDGE_US, ListingInfo, ListingKey,
-    ListingStatus, MarketError, QuantityKind, ScopeDescriptor, VenueId, VenueRoute,
+    CapabilityId, CapabilitySet, Instrument, LONGBRIDGE_US, ListingInfo, ListingStatus,
+    MarketError, QuantityKind, ScopeDescriptor, VenueId, VenueRoute,
 };
 use market_runtime::{LoadedCatalog, VenueContext};
 use smol_str::{SmolStr, format_smolstr};
@@ -174,20 +174,19 @@ pub(crate) async fn fetch_us_catalog(
         if !seen.insert(entry.code.clone()) {
             continue;
         }
-        let display_name = if entry.name.is_empty() {
-            entry.code.clone()
-        } else {
-            entry.name
+        let instrument = Instrument::Spot {
+            base: entry.code.clone(),
+            quote: SmolStr::new_static("USD"),
+            disambiguator: None,
         };
+        let key = instrument.listing_key(route.clone());
+        let description = (!entry.name.is_empty()).then_some(entry.name);
         let native_symbol = format_smolstr!("{}.US", entry.code);
         listings.push(ListingInfo {
-            key: ListingKey::new(route.clone(), entry.code.clone()),
-            kind: InstrumentKind::Spot,
+            key,
+            instrument,
             status: ListingStatus::Trading,
-            base: entry.code,
-            quote: SmolStr::new_static("USD"),
-            settle: None,
-            display_name,
+            description,
             native_symbol,
             price_tick: Decimal::new(1, 2),
             qty_step: Decimal::ONE,

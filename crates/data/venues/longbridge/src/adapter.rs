@@ -3,6 +3,7 @@ use std::{
     time::{Duration, Instant},
 };
 
+use ahash::AHashMap;
 use data_core::{
     BoxFuture, DataStream, Decimal, StreamCloseReason, StreamProducer, StreamState, UnixMillis,
     data_stream_channel, parse_decimal, parse_non_negative_decimal, parse_positive_decimal,
@@ -37,7 +38,7 @@ use crate::{
     },
     catalog::fetch_us_catalog,
     credentials::load_credentials,
-    endpoints::{LongbridgeEndpoints, normalize_us_symbol, validate_us_route},
+    endpoints::{LongbridgeEndpoints, normalize_us_listing_symbol, validate_us_route},
     session::{PushSubGuard, QuoteSession},
 };
 
@@ -57,6 +58,7 @@ pub struct LongbridgeAdapter {
     endpoints_override: Option<LongbridgeEndpoints>,
     session: tokio::sync::Mutex<Option<Arc<QuoteSession>>>,
     calendar: tokio::sync::Mutex<Option<CachedCalendar>>,
+    catalog: parking_lot::RwLock<AHashMap<ListingKey, SmolStr>>,
 }
 
 impl Default for LongbridgeAdapter {
@@ -71,6 +73,7 @@ impl LongbridgeAdapter {
             endpoints_override: None,
             session: tokio::sync::Mutex::new(None),
             calendar: tokio::sync::Mutex::new(None),
+            catalog: parking_lot::RwLock::new(AHashMap::new()),
         }
     }
 
@@ -79,6 +82,7 @@ impl LongbridgeAdapter {
             endpoints_override: Some(endpoints),
             session: tokio::sync::Mutex::new(None),
             calendar: tokio::sync::Mutex::new(None),
+            catalog: parking_lot::RwLock::new(AHashMap::new()),
         }
     }
 
@@ -116,6 +120,13 @@ impl LongbridgeAdapter {
         Ok(fresh)
     }
 
+    fn resolve_native_symbol(&self, listing: &ListingKey) -> Result<SmolStr, MarketError> {
+        if let Some(native) = self.catalog.read().get(listing) {
+            return Ok(native.clone());
+        }
+        normalize_us_listing_symbol(listing.symbol.as_str())
+    }
+
     async fn prepare_listing_session(
         &self,
         ctx: &VenueContext,
@@ -124,7 +135,7 @@ impl LongbridgeAdapter {
         cancel: &CancellationToken,
     ) -> Result<(SmolStr, Arc<QuoteSession>), MarketError> {
         validate_us_route(&listing.route, capability)?;
-        let native = normalize_us_symbol(listing.symbol.as_str())?;
+        let native = self.resolve_native_symbol(listing)?;
         let session = self.ensure_session(ctx, cancel).await?;
         Ok((native, session))
     }
@@ -185,7 +196,13 @@ impl VenueAdapter for LongbridgeAdapter {
         Box::pin(async move {
             let _ = load_credentials(ctx.secrets.as_ref()).await?;
             let endpoints = self.resolve_endpoints(ctx);
-            fetch_us_catalog(ctx, &endpoints, cancel).await
+            let loaded = fetch_us_catalog(ctx, &endpoints, cancel).await?;
+            let mut map = AHashMap::with_capacity(loaded.listings.len());
+            for listing in &loaded.listings {
+                map.insert(listing.key.clone(), listing.native_symbol.clone());
+            }
+            *self.catalog.write() = map;
+            Ok(loaded)
         })
     }
 

@@ -255,8 +255,8 @@ pub fn format_quantity_value(qty: Decimal) -> SmolStr {
 
 pub fn format_quantity_unit(info: &ListingInfo, lang: &LanguageState) -> SmolStr {
     match info.quantity_kind {
-        QuantityKind::BaseUnits => info.base.clone(),
-        QuantityKind::QuoteNotional => info.quote.clone(),
+        QuantityKind::BaseUnits => SmolStr::new(info.base()),
+        QuantityKind::QuoteNotional => SmolStr::new(info.quote()),
         QuantityKind::Contracts => lang.text("widget.watch_list.contracts"),
         QuantityKind::OutcomeShares => lang.text("widget.watch_list.outcome_tokens"),
     }

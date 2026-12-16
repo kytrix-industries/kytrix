@@ -1,4 +1,7 @@
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{
+    Arc,
+    atomic::{AtomicU64, Ordering},
+};
 
 use data_core::{BoxFuture, DataStream, UnixMillis};
 use market_model::{
@@ -11,6 +14,7 @@ use market_runtime::{
     HyperliquidWalletAdapter, LoadedCatalog, MarketFeedAdapter, PerpStatsAdapter,
     PredictionAdapter, VenueAdapter, VenueContext,
 };
+use parking_lot::RwLock;
 use smol_str::{SmolStr, format_smolstr};
 use tokio_util::sync::CancellationToken;
 use url::Url;
@@ -21,11 +25,11 @@ use crate::{
         OkxRestBookDto, OkxTakerVolumeRow, OkxTickerDto, OkxTradeDto, OkxWsPush,
     },
     endpoints::{
-        OKX_CANDLES_MAX_LIMIT, OKX_HISTORY_CANDLES_MAX_LIMIT, OKX_ORDER_BOOK_MAX_DEPTH,
-        OKX_RUBIK_MAX_LIMIT, OKX_TIMEFRAMES, OKX_TRADES_MAX_LIMIT, OkxEndpoints, OkxScope,
-        build_http_url, okx_bar, okx_stats_period, parse_scope, require_swap_scope,
-        scope_capabilities, validate_adjustment, validate_depth, validate_listing,
-        validate_swap_listing,
+        CatalogIndex, OKX_CANDLES_MAX_LIMIT, OKX_HISTORY_CANDLES_MAX_LIMIT,
+        OKX_ORDER_BOOK_MAX_DEPTH, OKX_RUBIK_MAX_LIMIT, OKX_TIMEFRAMES, OKX_TRADES_MAX_LIMIT,
+        OkxEndpoints, OkxScope, build_http_url, okx_bar, okx_stats_period, parse_scope,
+        require_swap_scope, resolve_listing_inst_id, resolve_swap_inst_id, scope_capabilities,
+        validate_adjustment, validate_depth,
     },
     http::get_okx_data,
     parse::{
@@ -41,6 +45,7 @@ use crate::{
 pub struct OkxAdapter {
     endpoints: Option<OkxEndpoints>,
     next_ws_id: AtomicU64,
+    catalog: Arc<RwLock<CatalogIndex>>,
 }
 
 impl Default for OkxAdapter {
@@ -54,6 +59,7 @@ impl OkxAdapter {
         Self {
             endpoints: None,
             next_ws_id: AtomicU64::new(0),
+            catalog: Arc::new(RwLock::new(CatalogIndex::default())),
         }
     }
 
@@ -61,6 +67,7 @@ impl OkxAdapter {
         Self {
             endpoints: Some(endpoints),
             next_ws_id: AtomicU64::new(0),
+            catalog: Arc::new(RwLock::new(CatalogIndex::default())),
         }
     }
 
@@ -84,7 +91,7 @@ impl OkxAdapter {
         path: &'static str,
     ) -> BoxFuture<'a, Result<Vec<LongShortRatioPoint>, MarketError>> {
         Box::pin(async move {
-            let symbol = validate_swap_listing(&query.listing, capability)?;
+            let symbol = resolve_swap_inst_id(&self.catalog, &query.listing, capability)?;
             if query.limit == 0 {
                 return Ok(Vec::new());
             }
@@ -94,7 +101,7 @@ impl OkxAdapter {
             let url = endpoints.http_url(
                 path,
                 &[
-                    ("instId", symbol),
+                    ("instId", symbol.as_str()),
                     ("period", period),
                     ("limit", limit_str.as_str()),
                 ],
@@ -184,6 +191,7 @@ impl VenueAdapter for OkxAdapter {
                 }
             }
 
+            *self.catalog.write() = CatalogIndex::from_listings(&listings);
             Ok(LoadedCatalog { scopes, listings })
         })
     }
@@ -227,7 +235,7 @@ impl MarketFeedAdapter for OkxAdapter {
         query: CandleQuery,
     ) -> BoxFuture<'a, Result<Vec<Candle>, MarketError>> {
         Box::pin(async move {
-            let (_, symbol) = validate_listing(&query.listing)?;
+            let (_, symbol) = resolve_listing_inst_id(&self.catalog, &query.listing)?;
             validate_adjustment(query.adjustment)?;
             let bar = okx_bar(query.timeframe)?;
             if let (Some(start), Some(end)) = (query.start, query.end)
@@ -246,7 +254,7 @@ impl MarketFeedAdapter for OkxAdapter {
             let recent_url = build_candles_url(
                 &base,
                 "/api/v5/market/candles",
-                symbol,
+                symbol.as_str(),
                 bar,
                 query.limit.min(OKX_CANDLES_MAX_LIMIT),
                 query.start,
@@ -257,7 +265,7 @@ impl MarketFeedAdapter for OkxAdapter {
                 let history_url = build_candles_url(
                     &base,
                     "/api/v5/market/history-candles",
-                    symbol,
+                    symbol.as_str(),
                     bar,
                     query.limit.min(OKX_HISTORY_CANDLES_MAX_LIMIT),
                     query.start,
@@ -283,11 +291,10 @@ impl MarketFeedAdapter for OkxAdapter {
         adjustment: Adjustment,
     ) -> BoxFuture<'a, Result<DataStream<Candle>, MarketError>> {
         Box::pin(async move {
-            let (_, symbol) = validate_listing(&listing)?;
+            let (_, inst_id) = resolve_listing_inst_id(&self.catalog, &listing)?;
             validate_adjustment(adjustment)?;
             let bar = okx_bar(timeframe)?;
             let channel = format_smolstr!("candle{bar}");
-            let inst_id = SmolStr::new(symbol);
             let endpoints = self.resolve_endpoints(ctx);
             let sub_id = self.next_sub_id();
             let filter = OkxWsFilter::Instrument { channel, inst_id };
@@ -313,13 +320,13 @@ impl MarketFeedAdapter for OkxAdapter {
         depth: u16,
     ) -> BoxFuture<'a, Result<OrderBookSnapshot, MarketError>> {
         Box::pin(async move {
-            let (_, symbol) = validate_listing(&listing)?;
+            let (_, symbol) = resolve_listing_inst_id(&self.catalog, &listing)?;
             let sz = validate_depth(depth)?;
             let sz_str = format_smolstr!("{sz}");
             let endpoints = self.resolve_endpoints(ctx);
             let url = endpoints.http_url(
                 "/api/v5/market/books",
-                &[("instId", symbol), ("sz", sz_str.as_str())],
+                &[("instId", symbol.as_str()), ("sz", sz_str.as_str())],
             )?;
             let rows: Vec<OkxRestBookDto> =
                 get_okx_data(ctx, url, &ctx.transport.lifecycle().token()).await?;
@@ -337,8 +344,7 @@ impl MarketFeedAdapter for OkxAdapter {
         depth: u16,
     ) -> BoxFuture<'a, Result<DataStream<OrderBookUpdate>, MarketError>> {
         Box::pin(async move {
-            let (_, symbol) = validate_listing(&listing)?;
-            let inst_id = SmolStr::new(symbol);
+            let (_, inst_id) = resolve_listing_inst_id(&self.catalog, &listing)?;
             let sz = validate_depth(depth)?;
             let full_snapshot_channel = sz <= 5;
             let channel = if full_snapshot_channel {
@@ -346,7 +352,6 @@ impl MarketFeedAdapter for OkxAdapter {
             } else {
                 SmolStr::new_static("books")
             };
-            let normalized = ListingKey::new(listing.route, inst_id.clone());
             let filter = OkxWsFilter::Instrument { channel, inst_id };
             let endpoints = self.resolve_endpoints(ctx);
             let sub_id = self.next_sub_id();
@@ -356,7 +361,7 @@ impl MarketFeedAdapter for OkxAdapter {
             let cfg = BookPumpConfig {
                 session: Some(session),
                 sub_id,
-                listing: normalized,
+                listing,
                 filter,
                 tracker: OkxBookTracker::new(full_snapshot_channel),
                 unsub_msg,
@@ -373,7 +378,7 @@ impl MarketFeedAdapter for OkxAdapter {
         limit: usize,
     ) -> BoxFuture<'a, Result<Vec<MarketTrade>, MarketError>> {
         Box::pin(async move {
-            let (_, symbol) = validate_listing(&listing)?;
+            let (_, symbol) = resolve_listing_inst_id(&self.catalog, &listing)?;
             if limit == 0 {
                 return Ok(Vec::new());
             }
@@ -381,7 +386,7 @@ impl MarketFeedAdapter for OkxAdapter {
             let endpoints = self.resolve_endpoints(ctx);
             let url = endpoints.http_url(
                 "/api/v5/market/trades",
-                &[("instId", symbol), ("limit", limit_str.as_str())],
+                &[("instId", symbol.as_str()), ("limit", limit_str.as_str())],
             )?;
             let rows: Vec<OkxTradeDto> =
                 get_okx_data(ctx, url, &ctx.transport.lifecycle().token()).await?;
@@ -400,8 +405,7 @@ impl MarketFeedAdapter for OkxAdapter {
         listing: ListingKey,
     ) -> BoxFuture<'a, Result<DataStream<MarketTrade>, MarketError>> {
         Box::pin(async move {
-            let (_, symbol) = validate_listing(&listing)?;
-            let inst_id = SmolStr::new(symbol);
+            let (_, inst_id) = resolve_listing_inst_id(&self.catalog, &listing)?;
             let endpoints = self.resolve_endpoints(ctx);
             let sub_id = self.next_sub_id();
             let filter = OkxWsFilter::Instrument {
@@ -439,6 +443,7 @@ impl MarketFeedAdapter for OkxAdapter {
             let (_, ws_sub, _, _) =
                 open_ws_subscription(ctx, &endpoints, OkxWsTarget::Public, &sub_id, &filter)
                     .await?;
+            let catalog = Arc::clone(&self.catalog);
             Ok(spawn_ws_stream(
                 ctx,
                 ws_sub,
@@ -449,9 +454,15 @@ impl MarketFeedAdapter for OkxAdapter {
                     else {
                         return Vec::new();
                     };
+                    let guard = catalog.read();
                     push.data
                         .iter()
-                        .flat_map(|item| parse_liquidation(&route, item))
+                        .filter_map(|item| {
+                            guard
+                                .resolve_listing(&route, &item.inst_id)
+                                .map(|listing| parse_liquidation(&listing, item))
+                        })
+                        .flatten()
                         .collect()
                 },
             ))
@@ -464,15 +475,16 @@ impl MarketFeedAdapter for OkxAdapter {
         listing: ListingKey,
     ) -> BoxFuture<'a, Result<Ticker, MarketError>> {
         Box::pin(async move {
-            let (scope, symbol) = validate_listing(&listing)?;
+            let (scope, symbol) = resolve_listing_inst_id(&self.catalog, &listing)?;
             let endpoints = self.resolve_endpoints(ctx);
-            let url = endpoints.http_url("/api/v5/market/ticker", &[("instId", symbol)])?;
+            let url =
+                endpoints.http_url("/api/v5/market/ticker", &[("instId", symbol.as_str())])?;
             let rows: Vec<OkxTickerDto> =
                 get_okx_data(ctx, url, &ctx.transport.lifecycle().token()).await?;
             let Some(first) = rows.into_iter().next() else {
                 return Err(MarketError::ListingNotFound(listing));
             };
-            parse_ticker(scope, &listing.route, first)
+            parse_ticker(scope, listing, first)
         })
     }
 
@@ -488,9 +500,13 @@ impl MarketFeedAdapter for OkxAdapter {
                 endpoints.http_url("/api/v5/market/tickers", &[("instType", scope.inst_type())])?;
             let rows: Vec<OkxTickerDto> =
                 get_okx_data(ctx, url, &ctx.transport.lifecycle().token()).await?;
+            let catalog = self.catalog.read();
             Ok(rows
                 .into_iter()
-                .filter_map(|row| parse_ticker(scope, &route, row).ok())
+                .filter_map(|row| {
+                    let listing = catalog.resolve_listing(&route, &row.inst_id)?;
+                    parse_ticker(scope, listing, row).ok()
+                })
                 .collect())
         })
     }
@@ -501,14 +517,12 @@ impl MarketFeedAdapter for OkxAdapter {
         listing: ListingKey,
     ) -> BoxFuture<'a, Result<DataStream<Ticker>, MarketError>> {
         Box::pin(async move {
-            let (scope, symbol) = validate_listing(&listing)?;
-            let inst_id = SmolStr::new(symbol);
-            let route = listing.route;
+            let (scope, inst_id) = resolve_listing_inst_id(&self.catalog, &listing)?;
             let endpoints = self.resolve_endpoints(ctx);
             let sub_id = self.next_sub_id();
             let filter = OkxWsFilter::Instrument {
                 channel: SmolStr::new_static("tickers"),
-                inst_id,
+                inst_id: inst_id.clone(),
             };
             let (_, ws_sub, _, _) =
                 open_ws_subscription(ctx, &endpoints, OkxWsTarget::Public, &sub_id, &filter)
@@ -524,7 +538,8 @@ impl MarketFeedAdapter for OkxAdapter {
                     };
                     push.data
                         .into_iter()
-                        .filter_map(|row| parse_ticker(scope, &route, row).ok())
+                        .filter(|row| row.inst_id == inst_id)
+                        .filter_map(|row| parse_ticker(scope, listing.clone(), row).ok())
                         .collect()
                 },
             ))
@@ -539,7 +554,8 @@ impl PerpStatsAdapter for OkxAdapter {
         query: StatsQuery,
     ) -> BoxFuture<'a, Result<Vec<OpenInterestPoint>, MarketError>> {
         Box::pin(async move {
-            let symbol = validate_swap_listing(&query.listing, CapabilityId::OpenInterest)?;
+            let symbol =
+                resolve_swap_inst_id(&self.catalog, &query.listing, CapabilityId::OpenInterest)?;
             if query.limit == 0 {
                 return Ok(Vec::new());
             }
@@ -549,7 +565,7 @@ impl PerpStatsAdapter for OkxAdapter {
             let url = endpoints.http_url(
                 "/api/v5/rubik/stat/contracts/open-interest-history",
                 &[
-                    ("instId", symbol),
+                    ("instId", symbol.as_str()),
                     ("period", period),
                     ("limit", limit_str.as_str()),
                 ],
@@ -610,7 +626,8 @@ impl PerpStatsAdapter for OkxAdapter {
         query: StatsQuery,
     ) -> BoxFuture<'a, Result<Vec<TakerVolumePoint>, MarketError>> {
         Box::pin(async move {
-            let symbol = validate_swap_listing(&query.listing, CapabilityId::TakerVolume)?;
+            let symbol =
+                resolve_swap_inst_id(&self.catalog, &query.listing, CapabilityId::TakerVolume)?;
             if query.limit == 0 {
                 return Ok(Vec::new());
             }
@@ -620,7 +637,7 @@ impl PerpStatsAdapter for OkxAdapter {
             let url = endpoints.http_url(
                 "/api/v5/rubik/stat/taker-volume-contract",
                 &[
-                    ("instId", symbol),
+                    ("instId", symbol.as_str()),
                     ("period", period),
                     ("unit", "0"),
                     ("limit", limit_str.as_str()),

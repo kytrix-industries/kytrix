@@ -28,27 +28,11 @@ fn showcase_translate() -> Translate {
     Translate::new(Arc::new(i18n), Locale::En)
 }
 
-fn sym(tag: char) -> InstrumentSelection {
-    let raw = format!("listing-id/v1/{}", tag.to_string().repeat(64));
+fn sym(symbol: &'static str) -> InstrumentSelection {
     InstrumentSelection::new(ListingKey::new(
         VenueRoute::new(VenueId::Binance, "usd-m-perp"),
-        raw,
+        SmolStr::new_static(symbol),
     ))
-}
-
-fn format_sym(sel: &InstrumentSelection) -> SmolStr {
-    let s = sel.listing.symbol.as_str();
-    if s.ends_with("aaaa") {
-        SmolStr::new_static("BTC-PERP")
-    } else if s.ends_with("bbbb") {
-        SmolStr::new_static("ETH-PERP")
-    } else if s.ends_with("cccc") {
-        SmolStr::new_static("SOL-PERP")
-    } else if s.ends_with("dddd") {
-        SmolStr::new_static("AVAX-PERP")
-    } else {
-        SmolStr::new_static("DOGE-PERP")
-    }
 }
 
 fn sample_candle_chart(seed: f32, base: f32, ctx: &UiContext<'_>) -> ChartContent {
@@ -118,11 +102,11 @@ impl InstrumentTabBehavior for ShowcaseCandlestickBody {
         let label = tab
             .selection
             .as_ref()
-            .map(format_sym)
-            .unwrap_or_else(|| SmolStr::new_static("BTC-PERP"));
-        let (seed, base, price_str, delta) = if label == "SOL-PERP" {
+            .map(|sel| sel.listing.symbol.clone())
+            .unwrap_or_else(|| SmolStr::new_static("BTC/USDT:USDT"));
+        let (seed, base, price_str, delta) = if label == "SOL/USDT:USDT" {
             (0.45, 198.40, "214.86", 4.62)
-        } else if label == "ETH-PERP" {
+        } else if label == "ETH/USDT:USDT" {
             (4.2, 3_320.0, "3,482.10", 2.15)
         } else {
             (32.0, 93_420.0, "94,284.50", 2.48)
@@ -398,7 +382,7 @@ impl Widget for ShowcaseWatchList {
     fn mount(init: WidgetInit<Self::Config, Self::Warm>, ctx: &mut WidgetContext<'_>) -> Self {
         let mut this = Self {
             body_slot: init.body_slot,
-            highlighted: Some(sym('c')),
+            highlighted: Some(sym("SOL/USDT:USDT")),
         };
         this.render(ctx);
         this
@@ -430,13 +414,13 @@ impl ShowcaseWatchList {
             VisualStyle::default(),
         );
         let rows = [
-            (sym('a'), "BTC-PERP", "94,284.50", 2.48f64, "4.82B"),
-            (sym('b'), "ETH-PERP", "3,482.10", 2.15f64, "2.19B"),
-            (sym('c'), "SOL-PERP", "214.86", 4.62f64, "1.64B"),
-            (sym('d'), "AVAX-PERP", "41.28", -1.14f64, "412M"),
-            (sym('e'), "DOGE-PERP", "0.3842", 6.18f64, "920M"),
+            (sym("BTC/USDT:USDT"), "94,284.50", 2.48f64, "4.82B"),
+            (sym("ETH/USDT:USDT"), "3,482.10", 2.15f64, "2.19B"),
+            (sym("SOL/USDT:USDT"), "214.86", 4.62f64, "1.64B"),
+            (sym("AVAX/USDT:USDT"), "41.28", -1.14f64, "412M"),
+            (sym("DOGE/USDT:USDT"), "0.3842", 6.18f64, "920M"),
         ];
-        for (s, name, price, chg, vol) in rows {
+        for (s, price, chg, vol) in rows {
             let active = self.highlighted.as_ref() == Some(&s);
             let vis = if active {
                 VisualStyle::default()
@@ -459,14 +443,14 @@ impl ShowcaseWatchList {
             );
             ctx.ui.mount_text(
                 row,
-                SmolStr::new_static(name),
+                s.listing.symbol,
                 TextRole::ControlLabel,
                 if active {
                     ctx.ui.theme.palette.accent
                 } else {
                     ctx.ui.theme.palette.text_primary
                 },
-                LayoutStyle::default().width(px(90.0)),
+                LayoutStyle::default().width(px(112.0)),
             );
             NumericText::raw(price)
                 .role(TextRole::Numeric)
@@ -590,14 +574,13 @@ fn render_workspace(out_path: &str) {
         .expect("win");
 
     let theme_sig = ThemeSignal::new(headless.reactive_mut(), ThemeConfig::default());
-    let mut host = WidgetHost::new(
+    let host = WidgetHost::new(
         headless.reactive_mut(),
         rt.handle().clone(),
         Dispatcher::new(),
         theme_sig,
         showcase_translate(),
     );
-    host.set_instrument_formatter(format_sym);
 
     let mut registry = WidgetRegistry::new();
     registry
@@ -634,9 +617,9 @@ fn render_workspace(out_path: &str) {
 
     let candle_cfg = InstrumentTabsConfig::<ShowcaseTabCfg>::from_tabs(
         vec![
-            InstrumentTabEntry::with_selection(sym('a'), true),
-            InstrumentTabEntry::with_selection(sym('b'), true),
-            InstrumentTabEntry::with_selection(sym('c'), false),
+            InstrumentTabEntry::with_selection(sym("BTC/USDT:USDT"), true),
+            InstrumentTabEntry::with_selection(sym("ETH/USDT:USDT"), true),
+            InstrumentTabEntry::with_selection(sym("SOL/USDT:USDT"), false),
         ],
         2,
     );
@@ -648,8 +631,8 @@ fn render_workspace(out_path: &str) {
 
     let book_cfg = InstrumentTabsConfig::<ShowcaseTabCfg>::from_tabs(
         vec![
-            InstrumentTabEntry::with_selection(sym('a'), true),
-            InstrumentTabEntry::with_selection(sym('c'), false),
+            InstrumentTabEntry::with_selection(sym("BTC/USDT:USDT"), true),
+            InstrumentTabEntry::with_selection(sym("SOL/USDT:USDT"), false),
         ],
         1,
     );

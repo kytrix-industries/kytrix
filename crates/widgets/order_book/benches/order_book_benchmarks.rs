@@ -19,7 +19,7 @@ fn dec(s: &str) -> Decimal {
 
 fn seed_5k_engine() -> (ListingKey, ListingPrecision, OrderBookEngine) {
     let route = VenueRoute::new_static(VenueId::Binance, BINANCE_SPOT);
-    let listing = ListingKey::new(route, "BTCUSDT");
+    let listing = ListingKey::new(route, "BTC/USDT");
     let precision = ListingPrecision {
         price_tick: dec("0.01"),
         quantity_tick: dec("0.001"),

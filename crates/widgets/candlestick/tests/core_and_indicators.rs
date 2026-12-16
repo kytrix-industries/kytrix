@@ -44,7 +44,7 @@ use fearless_simd::Level;
 use i18n::{Locale, Translate};
 use market_model::{
     Adjustment, BINANCE_SPOT, Candle, CapabilityId, CapabilitySet, HYPERLIQUID_CORE_PERP,
-    InstrumentKind, LONGBRIDGE_US, ListingInfo, ListingKey, ListingStatus, OKX_SWAP, QuantityKind,
+    Instrument, LONGBRIDGE_US, ListingInfo, ListingKey, ListingStatus, OKX_SWAP, QuantityKind,
     Ticker, TimeFrame, VenueId, VenueRoute,
 };
 use proptest::prelude::*;
@@ -1658,7 +1658,7 @@ fn make_test_ticker(
 fn toolbar_ticker_state_direction_monotonic_and_warm_restore() {
     let listing = ListingKey::new(
         VenueRoute::new_static(VenueId::Binance, BINANCE_SPOT),
-        "BTCUSDT",
+        "BTC/USDT",
     );
     let mut state = TickerState::default();
     assert!(state.last_ticker().is_none());
@@ -1847,15 +1847,12 @@ fn toolbar_unit_resolution_and_rich_tooltip_spans_zh_and_en() {
         .with(CapabilityId::Tickers);
 
     let make_info =
-        |route: VenueRoute, sym: &str, base: &str, quote: &str, kind: QuantityKind| ListingInfo {
-            key: ListingKey::new(route, sym),
-            kind: InstrumentKind::Perpetual,
+        |route: VenueRoute, native: &str, instrument: Instrument, kind: QuantityKind| ListingInfo {
+            key: instrument.listing_key(route),
+            instrument,
             status: ListingStatus::Trading,
-            base: SmolStr::new(base),
-            quote: SmolStr::new(quote),
-            settle: None,
-            display_name: SmolStr::new(sym),
-            native_symbol: SmolStr::new(sym),
+            description: None,
+            native_symbol: SmolStr::new(native),
             price_tick: parse_decimal("0.01").unwrap(),
             qty_step: parse_decimal("0.001").unwrap(),
             contract_size: None,
@@ -1866,36 +1863,52 @@ fn toolbar_unit_resolution_and_rich_tooltip_spans_zh_and_en() {
     let btc_spot = make_info(
         VenueRoute::new_static(VenueId::Binance, BINANCE_SPOT),
         "BTCUSDT",
-        "BTC",
-        "USDT",
+        Instrument::Spot {
+            base: SmolStr::new_static("BTC"),
+            quote: SmolStr::new_static("USDT"),
+            disambiguator: None,
+        },
         QuantityKind::BaseUnits,
     );
     let okx_swap = make_info(
         VenueRoute::new_static(VenueId::Okx, OKX_SWAP),
         "BTC-USDT-SWAP",
-        "BTC",
-        "USDT",
+        Instrument::Perpetual {
+            base: SmolStr::new_static("BTC"),
+            quote: SmolStr::new_static("USDT"),
+            settle: SmolStr::new_static("USDT"),
+        },
         QuantityKind::Contracts,
     );
     let outcome = make_info(
         VenueRoute::new_static(VenueId::Hyperliquid, HYPERLIQUID_CORE_PERP),
         "YES",
-        "YES",
-        "USDC",
+        Instrument::Outcome {
+            title: SmolStr::new_static("Test"),
+            side: SmolStr::new_static("YES"),
+            quote: SmolStr::new_static("USDC"),
+            disambiguator: None,
+        },
         QuantityKind::OutcomeShares,
     );
     let notional = make_info(
         VenueRoute::new_static(VenueId::Binance, BINANCE_SPOT),
         "ETHUSDT",
-        "ETH",
-        "USDT",
+        Instrument::Spot {
+            base: SmolStr::new_static("ETH"),
+            quote: SmolStr::new_static("USDT"),
+            disambiguator: None,
+        },
         QuantityKind::QuoteNotional,
     );
     let us_stock = make_info(
         VenueRoute::new_static(VenueId::Longbridge, LONGBRIDGE_US),
-        "NVDA",
-        "NVDA",
-        "USD",
+        "NVDA.US",
+        Instrument::Spot {
+            base: SmolStr::new_static("NVDA"),
+            quote: SmolStr::new_static("USD"),
+            disambiguator: None,
+        },
         QuantityKind::BaseUnits,
     );
 

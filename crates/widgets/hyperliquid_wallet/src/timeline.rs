@@ -464,7 +464,7 @@ fn build_tooltip_data(
                 price: fill.price,
                 direction: perpetual_direction(fill),
             };
-            let coin = precision.listing_label(&entry.listing, lang);
+            let coin = precision.listing_label(&entry.listing);
             let (dir_label, tone) = fill_direction_label(&entry, bucket.side, lang);
             let qty = precision
                 .format_listing_quantity(&entry.listing, entry.quantity)
@@ -516,44 +516,46 @@ fn fill_direction_label(
             lang.text("widget.hyperliquid_wallet.spot"),
             FillTone::Neutral,
         ),
-        InstrumentKind::Perpetual => match (side, entry.direction) {
-            (_, FillDirection::LongToShort) => (
-                lang.text("widget.hyperliquid_wallet.long_to_short"),
-                FillTone::Down,
-            ),
-            (_, FillDirection::ShortToLong) => (
-                lang.text("widget.hyperliquid_wallet.short_to_long"),
-                FillTone::Up,
-            ),
-            (_, FillDirection::Liquidated) => (
-                lang.text("widget.hyperliquid_wallet.liquidated"),
-                FillTone::Down,
-            ),
-            (_, FillDirection::AutoDeleveraged) => (
-                lang.text("widget.hyperliquid_wallet.auto_deleveraged"),
-                FillTone::Neutral,
-            ),
-            (TradeSide::Buy, FillDirection::Long) => (
-                lang.text("widget.hyperliquid_wallet.open_long"),
-                FillTone::Up,
-            ),
-            (TradeSide::Buy, FillDirection::Short) => (
-                lang.text("widget.hyperliquid_wallet.close_short"),
-                FillTone::Down,
-            ),
-            (TradeSide::Sell, FillDirection::Long) => (
-                lang.text("widget.hyperliquid_wallet.close_long"),
-                FillTone::Up,
-            ),
-            (TradeSide::Sell, FillDirection::Short) => (
-                lang.text("widget.hyperliquid_wallet.open_short"),
-                FillTone::Down,
-            ),
-            (_, FillDirection::Unknown) => (
-                lang.text("widget.hyperliquid_wallet.unknown"),
-                FillTone::Neutral,
-            ),
-        },
+        InstrumentKind::Perpetual | InstrumentKind::Future | InstrumentKind::Option => {
+            match (side, entry.direction) {
+                (_, FillDirection::LongToShort) => (
+                    lang.text("widget.hyperliquid_wallet.long_to_short"),
+                    FillTone::Down,
+                ),
+                (_, FillDirection::ShortToLong) => (
+                    lang.text("widget.hyperliquid_wallet.short_to_long"),
+                    FillTone::Up,
+                ),
+                (_, FillDirection::Liquidated) => (
+                    lang.text("widget.hyperliquid_wallet.liquidated"),
+                    FillTone::Down,
+                ),
+                (_, FillDirection::AutoDeleveraged) => (
+                    lang.text("widget.hyperliquid_wallet.auto_deleveraged"),
+                    FillTone::Neutral,
+                ),
+                (TradeSide::Buy, FillDirection::Long) => (
+                    lang.text("widget.hyperliquid_wallet.open_long"),
+                    FillTone::Up,
+                ),
+                (TradeSide::Buy, FillDirection::Short) => (
+                    lang.text("widget.hyperliquid_wallet.close_short"),
+                    FillTone::Down,
+                ),
+                (TradeSide::Sell, FillDirection::Long) => (
+                    lang.text("widget.hyperliquid_wallet.close_long"),
+                    FillTone::Up,
+                ),
+                (TradeSide::Sell, FillDirection::Short) => (
+                    lang.text("widget.hyperliquid_wallet.open_short"),
+                    FillTone::Down,
+                ),
+                (_, FillDirection::Unknown) => (
+                    lang.text("widget.hyperliquid_wallet.unknown"),
+                    FillTone::Neutral,
+                ),
+            }
+        }
         InstrumentKind::Outcome => (
             lang.text("widget.hyperliquid_wallet.unknown"),
             FillTone::Neutral,

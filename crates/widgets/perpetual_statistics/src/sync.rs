@@ -132,12 +132,12 @@ pub fn resolve_listing_meta(
     let Some(listing) = snapshot.get(&selection.listing) else {
         return Err(StatisticsError::UnsupportedInstrument);
     };
-    if listing.kind != InstrumentKind::Perpetual || listing.status.is_terminal() {
+    if listing.kind() != InstrumentKind::Perpetual || listing.status.is_terminal() {
         return Err(StatisticsError::UnsupportedInstrument);
     }
     let base_unit = match listing.quantity_kind {
-        QuantityKind::BaseUnits => QuantityUnitLabel::Asset(listing.base.clone()),
-        QuantityKind::QuoteNotional => QuantityUnitLabel::Asset(listing.quote.clone()),
+        QuantityKind::BaseUnits => QuantityUnitLabel::Asset(SmolStr::new(listing.base())),
+        QuantityKind::QuoteNotional => QuantityUnitLabel::Asset(SmolStr::new(listing.quote())),
         QuantityKind::Contracts => QuantityUnitLabel::Contracts,
         QuantityKind::OutcomeShares => QuantityUnitLabel::OutcomeTokens,
     };
@@ -145,7 +145,7 @@ pub fn resolve_listing_meta(
         price_tick: listing.price_tick,
         qty_step: listing.qty_step,
         base_unit,
-        quote_label: listing.quote.clone(),
+        quote_label: SmolStr::new(listing.quote()),
     })
 }
 
