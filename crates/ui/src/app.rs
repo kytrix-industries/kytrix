@@ -575,7 +575,9 @@ impl Window {
         }
     }
     pub fn set_a11y_value(&mut self, node: NodeId, value: Option<SmolStr>) {
-        if let Ok(r) = self.tree.rare_mut(node) {
+        if let Ok(r) = self.tree.rare_mut(node)
+            && r.a11y_value != value
+        {
             r.a11y_value = value;
             self.tree.mark_dirty(node, DirtyFlags::A11Y);
         }
@@ -603,8 +605,18 @@ impl Window {
         }
     }
     pub fn set_a11y_selected(&mut self, node: NodeId, selected: Option<bool>) {
-        if let Ok(r) = self.tree.rare_mut(node) {
+        if let Ok(r) = self.tree.rare_mut(node)
+            && r.a11y_selected != selected
+        {
             r.a11y_selected = selected;
+            self.tree.mark_dirty(node, DirtyFlags::A11Y);
+        }
+    }
+    pub fn set_a11y_multiselectable(&mut self, node: NodeId, multiselectable: bool) {
+        if let Ok(r) = self.tree.rare_mut(node)
+            && r.a11y_multiselectable != multiselectable
+        {
+            r.a11y_multiselectable = multiselectable;
             self.tree.mark_dirty(node, DirtyFlags::A11Y);
         }
     }
@@ -788,11 +800,12 @@ impl Window {
         }
     }
     pub fn set_text_color(&mut self, node: NodeId, color: Color) {
-        if let Some(mut content) = self.texts.get(node).cloned() {
-            let mut style = content.style_override.clone().unwrap_or_default();
+        if let Some(content) = self.texts.get_mut(node) {
+            let style = content.style_override.get_or_insert_with(Default::default);
+            if style.color == color {
+                return;
+            }
             style.color = color;
-            content.style_override = Some(style);
-            self.texts.set(node, content);
             self.tree.mark_dirty(node, DirtyFlags::PAINT);
             self.pacer.request_redraw();
         }

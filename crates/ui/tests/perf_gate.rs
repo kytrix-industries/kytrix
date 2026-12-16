@@ -2,6 +2,7 @@ use std::{
     cell::Cell,
     hint::black_box,
     rc::Rc,
+    sync::Arc,
     time::{Duration, Instant},
 };
 
@@ -11,6 +12,8 @@ use ui::{
     app::{App, Window},
     chart::{BarInstance, ChartContent, ChartLayer, PolylineLayer},
     color::Color,
+    controls::select::{MultiCombobox, MultiSelect, SelectOption},
+    event::{KeyCode, Modifiers},
     finance::{
         data_grid::{DataGrid, DataGridModel, DataGridRowKind, GridColumn},
         numeric::NumericText,
@@ -22,7 +25,8 @@ use ui::{
     reactive::ReactiveRuntime,
     resources::{DecodedImage, ResourceManager},
     style::{Clip, LayoutStyle, VisualStyle},
-    theme::{TextRole, Theme},
+    theme::{MarketColorScheme, TextRole, Theme, ThemeConfig},
+    tree::NodeId,
 };
 
 struct Invariant {
@@ -668,6 +672,301 @@ fn perf_gate_suite() {
         headless
             .trim_idle_resources(win1080)
             .expect("trim idle resources");
+    }
+
+    {
+        let ms_win = headless
+            .create_window(
+                "perf-multi-select",
+                LogicalSize::new(px(1280.0), px(720.0)),
+                ScaleFactor::ONE,
+            )
+            .expect("multi-select window");
+        let ms_theme = Theme::from_config(ThemeConfig {
+            market_scheme: MarketColorScheme::International,
+            reduce_motion: true,
+        });
+        let opts_2k: Vec<SelectOption> = (0..2000)
+            .map(|i| {
+                SelectOption::new(format!("id-{i}"), format!("Venue #{i:04} Spot/Perp"))
+                    .trigger_label(format!("V-{i:04}"))
+                    .meta(format!("Tier-{}", i % 7))
+            })
+            .collect();
+        let (mut mc, mut ms) = {
+            let w = headless.window_mut(ms_win).expect("w");
+            let mut ctx = UiContext::new(w, Arc::clone(&ms_theme));
+            let root = CanvasRoot::mount(&mut ctx, LayoutStyle::default().column());
+            for i in 0..200 {
+                let b = ctx.mount_box(
+                    root,
+                    LayoutStyle::default().size(px(16.0), px(16.0)),
+                    VisualStyle::default(),
+                );
+                ctx.set_a11y(b, accesskit::Role::Button, format!("sib-{i}"), None);
+            }
+            let mc_h = MultiCombobox::new(opts_2k.clone(), vec![0, 1])
+                .animate_enter(false)
+                .mount(&mut ctx, root);
+            let ms_h = MultiSelect::new(opts_2k, vec![0, 1])
+                .animate_enter(false)
+                .mount(&mut ctx, root);
+            (mc_h, ms_h)
+        };
+        let _ = headless.step_window(ms_win, 16.0).expect("ms init");
+
+        {
+            let w = headless.window_mut(ms_win).expect("w");
+            assert!(mc.open(w, false));
+        }
+        let _ = headless.step_window(ms_win, 16.0).expect("mc open");
+
+        let (mounted_rows, base_live, search_node, vp_node) = {
+            let w = headless.window(ms_win).expect("w");
+            let panel = w.top_popup_root().expect("mc panel");
+            let scroll_outer = *w.children(panel).last().expect("scroll outer");
+            let vp = w.first_child(scroll_outer).expect("vp");
+            let items_col = w.first_child(vp).expect("items_col");
+            let mut stack = vec![panel];
+            let mut sn: Option<NodeId> = None;
+            while let Some(n) = stack.pop() {
+                if w.editor(n).is_some() {
+                    sn = Some(n);
+                    break;
+                }
+                for c in w.children(n) {
+                    stack.push(c);
+                }
+            }
+            (
+                w.children(items_col).len() as u64,
+                w.live_node_count() as u64,
+                sn.expect("search node"),
+                vp,
+            )
+        };
+        invariants.push(Invariant {
+            name: "multi_combobox_2k_mounted_rows",
+            actual: mounted_rows,
+            limit: 20,
+            passed: mounted_rows > 0 && mounted_rows <= 20,
+        });
+
+        let mut max_filter_churn = 0u64;
+        for q in ["venue", "15", "spot", "zzzz_none", ""] {
+            {
+                let w = headless.window_mut(ms_win).expect("w");
+                w.set_editor_text_undoable(search_node, q, true);
+            }
+            headless.key_tap(ms_win, KeyCode::ArrowRight, Modifiers::empty());
+            let _ = headless.step_window(ms_win, 16.0).expect("filter step");
+            let cur_live = headless.window(ms_win).expect("w").live_node_count() as u64;
+            max_filter_churn = max_filter_churn.max(cur_live.abs_diff(base_live));
+        }
+        invariants.push(Invariant {
+            name: "multi_combobox_2k_filter_live_node_churn",
+            actual: max_filter_churn,
+            limit: 0,
+            passed: max_filter_churn == 0,
+        });
+
+        let mut max_toggle_churn = 0u64;
+        for i in 2..22 {
+            {
+                let w = headless.window_mut(ms_win).expect("w");
+                let _ = mc.toggle(w, i, &ms_theme);
+            }
+            let _ = headless.step_window(ms_win, 16.0).expect("toggle step");
+            let cur_live = headless.window(ms_win).expect("w").live_node_count() as u64;
+            max_toggle_churn = max_toggle_churn.max(cur_live.abs_diff(base_live));
+        }
+        invariants.push(Invariant {
+            name: "multi_combobox_2k_toggle_live_node_churn",
+            actual: max_toggle_churn,
+            limit: 0,
+            passed: max_toggle_churn == 0,
+        });
+
+        let _ = headless.step_window(ms_win, 16.0).expect("mc settle");
+        {
+            let w = headless.window_mut(ms_win).expect("w");
+            let _ = mc.set_selected(w, vec![0, 1], &ms_theme);
+        }
+        let _ = headless.step_window(ms_win, 16.0).expect("mc reset");
+
+        let mut filter_toggle = false;
+        let filter_2k_us = measure_median_us(2, 15, || {
+            filter_toggle = !filter_toggle;
+            let q = if filter_toggle { "15" } else { "tier-3" };
+            {
+                let w = headless.window_mut(ms_win).expect("w");
+                w.set_editor_text_undoable(search_node, q, true);
+            }
+            headless.key_tap(ms_win, KeyCode::ArrowRight, Modifiers::empty());
+            let o = headless.step_window(ms_win, 16.0).expect("filter bench");
+            black_box(o.render_stats.draw_calls);
+        });
+
+        {
+            let w = headless.window_mut(ms_win).expect("w");
+            w.set_editor_text_undoable(search_node, "", true);
+        }
+        headless.key_tap(ms_win, KeyCode::ArrowRight, Modifiers::empty());
+        let _ = headless.step_window(ms_win, 16.0).expect("restore 2k");
+
+        let toggle_us = measure_median_us(2, 15, || {
+            {
+                let w = headless.window_mut(ms_win).expect("w");
+                let _ = mc.toggle(w, 2, &ms_theme);
+            }
+            let o = headless.step_window(ms_win, 16.0).expect("toggle bench");
+            black_box(o.render_stats.draw_calls);
+        });
+
+        let mut scroll_y = 0.0f32;
+        let scroll_step_us = measure_median_us(2, 15, || {
+            scroll_y = if scroll_y < 1500.0 {
+                scroll_y + 300.0
+            } else {
+                0.0
+            };
+            {
+                let w = headless.window_mut(ms_win).expect("w");
+                let _ = w.set_scroll_offset(vp_node, LogicalPoint::new(px(0.0), px(scroll_y)));
+            }
+            let o = headless.step_window(ms_win, 16.0).expect("scroll bench");
+            black_box(o.render_stats.draw_calls);
+        });
+
+        {
+            let w = headless.window_mut(ms_win).expect("w");
+            let _ = mc.close(w);
+        }
+        let _ = headless.step_window(ms_win, 16.0).expect("mc close");
+
+        let (warm_cnt, sample_cnt) = if cfg!(debug_assertions) {
+            (1usize, 3usize)
+        } else {
+            (2usize, 15usize)
+        };
+        for _ in 0..warm_cnt {
+            {
+                let w = headless.window_mut(ms_win).expect("w");
+                let _ = mc.open(w, false);
+            }
+            let _ = headless.step_window(ms_win, 16.0).expect("open warm");
+            {
+                let w = headless.window_mut(ms_win).expect("w");
+                let _ = mc.close(w);
+            }
+            let _ = headless.step_window(ms_win, 16.0).expect("close warm");
+        }
+        let mut open_samples = Vec::with_capacity(sample_cnt);
+        for _ in 0..sample_cnt {
+            let t0 = Instant::now();
+            {
+                let w = headless.window_mut(ms_win).expect("w");
+                let _ = mc.open(w, false);
+            }
+            let o = headless.step_window(ms_win, 16.0).expect("open bench");
+            open_samples.push(t0.elapsed());
+            black_box(o.render_stats.draw_calls);
+            {
+                let w = headless.window_mut(ms_win).expect("w");
+                let _ = mc.close(w);
+            }
+            let _ = headless.step_window(ms_win, 16.0).expect("close bench");
+        }
+        open_samples.sort();
+        let open_2k_us = open_samples[open_samples.len() / 2].as_secs_f64() * 1_000_000.0;
+
+        {
+            let w = headless.window_mut(ms_win).expect("w");
+            let _ = ms.set_selected(w, vec![0, 1, 2], &ms_theme);
+        }
+        let _ = headless.step_window(ms_win, 16.0).expect("ms settle 1");
+        let _ = headless.step_window(ms_win, 16.0).expect("ms settle 2");
+        let noop_changed = {
+            let w = headless.window_mut(ms_win).expect("w");
+            ms.set_selected(w, vec![2, 0, 2, 1], &ms_theme)
+        };
+        let noop_out = headless.step_window(ms_win, 16.0).expect("ms noop step");
+        let noop_non_idle = u64::from(noop_changed || !noop_out.idle);
+        invariants.push(Invariant {
+            name: "multi_select_noop_set_selected_idle",
+            actual: noop_non_idle,
+            limit: 0,
+            passed: noop_non_idle == 0,
+        });
+
+        {
+            let w = headless.window_mut(ms_win).expect("w");
+            assert!(ms.open(w, false));
+        }
+        let _ = headless.step_window(ms_win, 16.0).expect("ms open");
+        let mut toggle_layout_runs = 0u64;
+        for idx in 3..8 {
+            {
+                let w = headless.window_mut(ms_win).expect("w");
+                assert!(ms.toggle(w, idx, &ms_theme));
+            }
+            let o = headless.step_window(ms_win, 16.0).expect("ms toggle");
+            if o.did_layout {
+                toggle_layout_runs += 1;
+            }
+        }
+        invariants.push(Invariant {
+            name: "multi_select_toggle_layout_runs",
+            actual: toggle_layout_runs,
+            limit: 0,
+            passed: toggle_layout_runs == 0,
+        });
+
+        headless.activate_a11y(ms_win);
+        let _ = headless.take_a11y_update(ms_win);
+        {
+            let w = headless.window_mut(ms_win).expect("w");
+            assert!(ms.toggle(w, 9, &ms_theme));
+        }
+        let a11y_dirty_nodes = headless
+            .take_a11y_update(ms_win)
+            .map_or(0, |u| u.nodes.len() as u64);
+        invariants.push(Invariant {
+            name: "multi_select_toggle_a11y_dirty_nodes",
+            actual: a11y_dirty_nodes,
+            limit: 4,
+            passed: (1..=4).contains(&a11y_dirty_nodes),
+        });
+        headless.deactivate_a11y(ms_win);
+        {
+            let w = headless.window_mut(ms_win).expect("w");
+            let _ = ms.close(w);
+        }
+
+        metrics.push(Metric {
+            name: "multi_combobox_2k_open_us",
+            median_us: open_2k_us,
+            max_us_redline: 25_000.0,
+        });
+        metrics.push(Metric {
+            name: "multi_combobox_2k_filter_2k_us",
+            median_us: filter_2k_us,
+            max_us_redline: 15_000.0,
+        });
+        metrics.push(Metric {
+            name: "multi_combobox_2k_toggle_us",
+            median_us: toggle_us,
+            max_us_redline: 10_000.0,
+        });
+        metrics.push(Metric {
+            name: "multi_combobox_2k_scroll_step_us",
+            median_us: scroll_step_us,
+            max_us_redline: 10_000.0,
+        });
+
+        headless
+            .trim_idle_resources(ms_win)
+            .expect("trim ms resources");
     }
 
     println!(

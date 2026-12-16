@@ -347,6 +347,9 @@ impl<'a> UiContext<'a> {
     pub fn set_a11y_selected(&mut self, node: NodeId, selected: Option<bool>) {
         self.window.set_a11y_selected(node, selected);
     }
+    pub fn set_a11y_multiselectable(&mut self, node: NodeId, multiselectable: bool) {
+        self.window.set_a11y_multiselectable(node, multiselectable);
+    }
     pub fn set_a11y_modal(&mut self, node: NodeId, modal: bool) {
         self.window.set_a11y_modal(node, modal);
     }

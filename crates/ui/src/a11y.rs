@@ -340,6 +340,9 @@ fn build_single_node(
         if let Some(sel) = r.a11y_selected {
             a11y.set_selected(sel);
         }
+        if r.a11y_multiselectable {
+            a11y.set_multiselectable();
+        }
         if r.a11y_modal {
             a11y.set_modal();
         }
