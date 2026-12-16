@@ -3,13 +3,17 @@ use std::{sync::Arc, time::Instant};
 use ahash::{AHashMap, AHashSet};
 use i18n::t;
 use market_model::{
-    CatalogReader, ForceOrder, ListingKey, MarketDataSource, PositionSide, QuantityKind, VenueId,
-    VenueRoute,
+    CatalogReader, ForceOrder, ListingKey, MarketDataSource, PositionSide, QuantityKind, VenueRoute,
 };
 use smol_str::{SmolStr, format_smolstr};
 use time::UtcOffset;
 use ui::{
-    controls::scrollbar::OverlayScrollbarHandle, kit::icon::IconName, math::LogicalPoint,
+    controls::{
+        scrollbar::OverlayScrollbarHandle,
+        select::{MultiSelectHandle, SelectHandle},
+    },
+    kit::icon::IconName,
+    math::LogicalPoint,
     tree::NodeId,
 };
 use widget::prelude::*;
@@ -18,7 +22,7 @@ use crate::{
     config::{ForceOrderConfig, ForceOrderDisplayMode, MinNotionalFilter, StatsTimeWindow},
     engine::{
         AudioCandidate, ForceOrderEngine, ForceOrderWarm, LiquidationTier, RawOrder, StreamLane,
-        StreamScrollState, WindowSummary, collect_perpetual_listing_keys,
+        StreamScrollState, VenueMask, WindowSummary, collect_perpetual_listing_keys,
         discover_force_order_routes,
     },
     flash::{FlashCandidate, ForceOrderFlashTracker},
@@ -31,6 +35,7 @@ use crate::{
         ForceOrderSoundPlayerHandle,
     },
     stream::{ForceOrderError, ForceOrderStreamEvent, ForceOrderStreamService},
+    symbol_picker::{SymbolPickerAction, SymbolPickerModal},
     view::{
         ForceOrderHoverCard, ForceOrderView, HoverCardLabels, HoverCardPayload, HoverTarget,
         RowContextMenuParams, SyncLaneParams, UnifiedWidthTier, ViewAction, effective_row_height,
@@ -56,6 +61,7 @@ pub struct ForceOrderWidget {
     config: ForceOrderConfig,
     view: ForceOrderView,
     hover_card: ForceOrderHoverCard,
+    symbol_picker: Option<SymbolPickerModal>,
     engine: ForceOrderEngine,
     flash: ForceOrderFlashTracker,
     catalog: Option<Arc<dyn CatalogReader>>,
@@ -107,28 +113,56 @@ impl ForceOrderWidget {
         self.view.mode_segmented_node()
     }
 
-    pub const fn search_wrap_node(&self) -> NodeId {
-        self.view.search_wrap_node()
+    pub const fn filter_btn_node(&self) -> NodeId {
+        self.view.filter_btn_node()
     }
 
-    pub const fn is_search_visible(&self) -> bool {
-        self.view.is_search_visible()
+    pub const fn filter_count_node(&self) -> NodeId {
+        self.view.filter_count_node()
     }
 
-    pub const fn search_text_node(&self) -> NodeId {
-        self.view.search_text_node()
+    pub fn is_filter_popup_open(&self) -> bool {
+        self.view.is_filter_popup_open()
     }
 
-    pub const fn clear_coin_btn_node(&self) -> NodeId {
-        self.view.clear_coin_btn_node()
+    pub fn filter_popover_root_node(&self) -> Option<NodeId> {
+        self.view.filter_popover_root_node()
     }
 
-    pub const fn venue_btn_node(&self) -> NodeId {
-        self.view.venue_btn_node()
+    pub fn filter_popover_venue_select(&self) -> Option<MultiSelectHandle> {
+        self.view.filter_popover_venue_select()
     }
 
-    pub const fn notional_btn_node(&self) -> NodeId {
-        self.view.notional_btn_node()
+    pub fn filter_popover_notional_select(&self) -> Option<SelectHandle> {
+        self.view.filter_popover_notional_select()
+    }
+
+    pub fn filter_popover_reset_btn(&self) -> Option<NodeId> {
+        self.view.filter_popover_reset_btn()
+    }
+
+    pub fn filter_popover_select_symbols_btn(&self) -> Option<NodeId> {
+        self.view.filter_popover_select_symbols_btn()
+    }
+
+    pub fn filter_popover_symbol_empty_node(&self) -> Option<NodeId> {
+        self.view.filter_popover_symbol_empty_node()
+    }
+
+    pub fn filter_popover_chip_nodes(&self) -> Option<[NodeId; 2]> {
+        self.view.filter_popover_chip_nodes()
+    }
+
+    pub fn filter_popover_chip_remove_nodes(&self) -> Option<[NodeId; 2]> {
+        self.view.filter_popover_chip_remove_nodes()
+    }
+
+    pub fn filter_popover_overflow_node(&self) -> Option<NodeId> {
+        self.view.filter_popover_overflow_node()
+    }
+
+    pub const fn symbol_picker(&self) -> Option<&SymbolPickerModal> {
+        self.symbol_picker.as_ref()
     }
 
     pub const fn summary_bar_node(&self) -> NodeId {
@@ -296,7 +330,7 @@ impl ForceOrderWidget {
         }
     }
 
-    fn reconcile_catalog(&mut self, ctx: &WidgetContext<'_>) {
+    fn reconcile_catalog(&mut self, ctx: &mut WidgetContext<'_>) {
         self.ensure_services(ctx);
         let (Some(catalog), Some(_market)) = (self.catalog.clone(), self.market.as_ref()) else {
             self.has_loaded_routes = false;
@@ -372,6 +406,36 @@ impl ForceOrderWidget {
 
         self.last_host_catalog_gen = ctx.host.catalog.generation();
         self.last_catalog_gen = Some(snapshot.generation());
+
+        if let Some(picker) = self.symbol_picker.as_mut() {
+            let next_available = self
+                .engine
+                .available_symbols_for_mask(self.engine.venue_mask());
+            let _ = picker.reconcile_available(
+                ctx.ui.window,
+                &ctx.ui.theme,
+                &ctx.host.language,
+                next_available,
+            );
+        }
+        self.sync_open_filter_popover(ctx);
+    }
+
+    fn sync_open_filter_popover(&mut self, ctx: &mut WidgetContext<'_>) {
+        if !self.view.is_filter_popup_open() {
+            return;
+        }
+        let mask = VenueMask::from_selected(&self.config.selected_venues);
+        let engine = &self.engine;
+        let available = engine.available_venues();
+        self.view.sync_open_filter_popover(
+            ctx.ui.window,
+            &ctx.ui.theme,
+            &ctx.host.language,
+            &self.config,
+            available,
+            |sym| !engine.is_symbol_available_for_mask(sym, mask),
+        );
     }
 
     fn compute_surface_status(&self, lang: &LanguageState) -> (WidgetStatusState, bool) {
@@ -471,15 +535,6 @@ impl ForceOrderWidget {
         };
         if any_visible {
             return None;
-        }
-        let all_excluded = !self.engine.available_venues().is_empty()
-            && self
-                .engine
-                .available_venues()
-                .iter()
-                .all(|&v| !self.engine.venue_mask().allows(v));
-        if all_excluded {
-            return Some(lang.text("widget.force_order.empty_all_excluded"));
         }
         if !self.engine.is_raw_empty() || self.config.has_active_filters() {
             return Some(lang.text("widget.force_order.empty_no_matches"));
@@ -621,7 +676,10 @@ impl ForceOrderWidget {
             return;
         }
         self.context_menu_target = None;
-        if ctx.ui.window.has_open_popups() || self.view.active_popup_root().is_some() {
+        if ctx.ui.window.has_open_popups()
+            || self.view.active_popup_root().is_some()
+            || self.symbol_picker.is_some()
+        {
             self.active_hover = None;
             self.view
                 .sync_hover_overlays(ctx.ui.window, &ctx.ui.theme, None);
@@ -938,8 +996,8 @@ impl Widget for ForceOrderWidget {
             ),
         };
         let _ = engine.apply_filters(
-            &config.excluded_venues,
-            config.coin_filter.as_str(),
+            &config.selected_venues,
+            &config.selected_symbols,
             config.min_notional,
         );
 
@@ -970,6 +1028,7 @@ impl Widget for ForceOrderWidget {
             config,
             view,
             hover_card,
+            symbol_picker: None,
             engine,
             flash: ForceOrderFlashTracker::new(),
             catalog,
@@ -1010,7 +1069,6 @@ impl Widget for ForceOrderWidget {
             &ctx.ui.theme,
             &ctx.host.language,
             &widget.config,
-            widget.engine.available_venues(),
             true,
         );
         widget.render_body(ctx, false, true, true);
@@ -1081,6 +1139,39 @@ impl Widget for ForceOrderWidget {
                     .advance_stats_clock(now_ms, self.config.stats_window)
                 {
                     summary_only_dirty = true;
+                }
+            }
+        }
+
+        if let Some(picker) = self.symbol_picker.as_mut() {
+            picker.sync_pending(ctx.ui.window);
+            let picker_actions = picker.take_actions();
+            if let Some(picker_action) = picker_actions.into_iter().next() {
+                match picker_action {
+                    SymbolPickerAction::Confirm => {
+                        let next_selected = picker.draft_selected();
+                        self.symbol_picker = None;
+                        if self.config.selected_symbols != next_selected {
+                            self.config.selected_symbols = next_selected;
+                            self.config.normalize();
+                            ctx.mark_config_dirty();
+                            if self.engine.apply_filters(
+                                &self.config.selected_venues,
+                                &self.config.selected_symbols,
+                                self.config.min_notional,
+                            ) {
+                                self.reset_all_scrolls();
+                                self.flash.clear_gates();
+                                body_dirty = true;
+                            }
+                            filter_bar_dirty = true;
+                        }
+                        hover_dirty = true;
+                    }
+                    SymbolPickerAction::Cancel | SymbolPickerAction::Dismissed => {
+                        self.symbol_picker = None;
+                        hover_dirty = true;
+                    }
                 }
             }
         }
@@ -1157,132 +1248,123 @@ impl Widget for ForceOrderWidget {
                         self.config.audio_min_notional,
                     );
                 }
-                ViewAction::SetCoinFilter(query) => {
-                    if self.config.coin_filter != query {
-                        self.config.coin_filter = query;
-                        self.config.normalize();
-                        ctx.mark_config_dirty();
-                        let _ = self.engine.apply_filters(
-                            &self.config.excluded_venues,
-                            self.config.coin_filter.as_str(),
-                            self.config.min_notional,
-                        );
-                        self.reset_all_scrolls();
-                        self.flash.clear_gates();
-                        filter_bar_dirty = true;
-                        body_dirty = true;
-                        hover_dirty = true;
-                    }
-                }
-                ViewAction::ClearCoinFilter => {
-                    if !self.config.coin_filter.is_empty() {
-                        self.config.coin_filter = SmolStr::new_static("");
-                        ctx.mark_config_dirty();
-                        self.view.set_search_editor_text(ctx.ui.window, "");
-                        let _ = self.engine.apply_filters(
-                            &self.config.excluded_venues,
-                            "",
-                            self.config.min_notional,
-                        );
-                        self.reset_all_scrolls();
-                        self.flash.clear_gates();
-                        filter_bar_dirty = true;
-                        body_dirty = true;
-                        hover_dirty = true;
-                    }
-                }
-                ViewAction::ToggleVenueMenu => {
+                ViewAction::ToggleFilterPopover => {
                     self.context_menu_target = None;
-                    if self.view.is_venue_popup_open() {
+                    if self.view.is_filter_popup_open() {
                         self.view.close_popup(ctx.ui.window);
                         hover_dirty = true;
                     } else {
+                        if let Some(mut picker) = self.symbol_picker.take() {
+                            picker.close_immediately(ctx.ui.window);
+                        }
+                        let mask = VenueMask::from_selected(&self.config.selected_venues);
                         let available = self.engine.available_venues().to_vec();
-                        self.view.open_venue_popup(
+                        let engine = &self.engine;
+                        self.view.open_filter_popover(
                             &mut ctx.ui,
                             &ctx.host.language,
+                            &self.config,
                             &available,
-                            &self.config.excluded_venues,
+                            |sym| !engine.is_symbol_available_for_mask(sym, mask),
                         );
                         hover_dirty = true;
                     }
                 }
-                ViewAction::ToggleVenueExclusion(venue) => {
-                    if let Some(pos) = self.config.excluded_venues.iter().position(|&v| v == venue)
-                    {
-                        self.config.excluded_venues.remove(pos);
-                    } else {
-                        self.config.excluded_venues.push(venue);
-                    }
+                ViewAction::SetSelectedVenues(venues) => {
+                    let prev_venues = self.config.selected_venues.clone();
+                    self.config.selected_venues = venues;
                     self.config.normalize();
-                    ctx.mark_config_dirty();
-                    let _ = self.engine.apply_filters(
-                        &self.config.excluded_venues,
-                        self.config.coin_filter.as_str(),
-                        self.config.min_notional,
+                    let pruned = self.engine.prune_symbols_for_selected_venues(
+                        &self.config.selected_venues,
+                        &mut self.config.selected_symbols,
                     );
-                    self.reset_all_scrolls();
-                    self.flash.clear_gates();
-                    self.view.sync_open_venue_popup(
-                        ctx.ui.window,
-                        &ctx.ui.theme,
-                        &self.config.excluded_venues,
-                    );
-                    filter_bar_dirty = true;
-                    body_dirty = true;
+                    if self.config.selected_venues != prev_venues || pruned {
+                        ctx.mark_config_dirty();
+                        if self.engine.apply_filters(
+                            &self.config.selected_venues,
+                            &self.config.selected_symbols,
+                            self.config.min_notional,
+                        ) {
+                            self.reset_all_scrolls();
+                            self.flash.clear_gates();
+                            body_dirty = true;
+                        }
+                        filter_bar_dirty = true;
+                    }
+                    self.sync_open_filter_popover(ctx);
                     hover_dirty = true;
                 }
-                ViewAction::ResetVenueFilter => {
-                    if !self.config.excluded_venues.is_empty() {
-                        self.config.excluded_venues.clear();
-                        ctx.mark_config_dirty();
-                        let _ = self.engine.apply_filters(
-                            &self.config.excluded_venues,
-                            self.config.coin_filter.as_str(),
-                            self.config.min_notional,
-                        );
-                        self.reset_all_scrolls();
-                        self.flash.clear_gates();
-                        self.view.sync_open_venue_popup(
-                            ctx.ui.window,
-                            &ctx.ui.theme,
-                            &self.config.excluded_venues,
-                        );
-                        filter_bar_dirty = true;
-                        body_dirty = true;
-                        hover_dirty = true;
-                    }
-                }
-                ViewAction::ToggleNotionalMenu => {
-                    self.context_menu_target = None;
-                    if self.view.is_notional_popup_open() {
-                        self.view.close_popup(ctx.ui.window);
-                        hover_dirty = true;
-                    } else {
-                        self.view.open_notional_popup(
-                            &mut ctx.ui,
-                            &ctx.host.language,
-                            self.config.min_notional,
-                        );
-                        hover_dirty = true;
-                    }
-                }
                 ViewAction::SelectMinNotional(filter) => {
-                    self.view.close_popup(ctx.ui.window);
                     if self.config.min_notional != filter {
                         self.config.min_notional = filter;
                         ctx.mark_config_dirty();
                         let _ = self.engine.apply_filters(
-                            &self.config.excluded_venues,
-                            self.config.coin_filter.as_str(),
+                            &self.config.selected_venues,
+                            &self.config.selected_symbols,
                             self.config.min_notional,
                         );
                         self.reset_all_scrolls();
                         self.flash.clear_gates();
+                        self.sync_open_filter_popover(ctx);
                         filter_bar_dirty = true;
                         body_dirty = true;
                         hover_dirty = true;
                     }
+                }
+                ViewAction::RemoveSelectedSymbol(sym) => {
+                    let before = self.config.selected_symbols.len();
+                    self.config.selected_symbols.retain(|s| s != &sym);
+                    if self.config.selected_symbols.len() != before {
+                        ctx.mark_config_dirty();
+                        let _ = self.engine.apply_filters(
+                            &self.config.selected_venues,
+                            &self.config.selected_symbols,
+                            self.config.min_notional,
+                        );
+                        self.reset_all_scrolls();
+                        self.flash.clear_gates();
+                        self.sync_open_filter_popover(ctx);
+                        filter_bar_dirty = true;
+                        body_dirty = true;
+                        hover_dirty = true;
+                    }
+                }
+                ViewAction::ResetAllFilters => {
+                    if self.config.has_active_filters() {
+                        self.config.selected_venues.clear();
+                        self.config.selected_symbols.clear();
+                        self.config.min_notional = MinNotionalFilter::All;
+                        ctx.mark_config_dirty();
+                        let _ = self.engine.apply_filters(
+                            &self.config.selected_venues,
+                            &self.config.selected_symbols,
+                            self.config.min_notional,
+                        );
+                        self.reset_all_scrolls();
+                        self.flash.clear_gates();
+                        self.sync_open_filter_popover(ctx);
+                        filter_bar_dirty = true;
+                        body_dirty = true;
+                        hover_dirty = true;
+                    }
+                }
+                ViewAction::OpenSymbolPicker => {
+                    self.view.close_popup(ctx.ui.window);
+                    self.context_menu_target = None;
+                    if let Some(mut existing) = self.symbol_picker.take() {
+                        existing.close_immediately(ctx.ui.window);
+                    }
+                    let available = self
+                        .engine
+                        .available_symbols_for_mask(self.engine.venue_mask());
+                    let picker = SymbolPickerModal::mount(
+                        &mut ctx.ui,
+                        &ctx.host.language,
+                        available,
+                        &self.config.selected_symbols,
+                    );
+                    self.symbol_picker = Some(picker);
+                    hover_dirty = true;
                 }
                 ViewAction::SelectStatsWindow(window_sel) => {
                     if self.config.stats_window != window_sel {
@@ -1401,17 +1483,15 @@ impl Widget for ForceOrderWidget {
                     ) && let Some(row) = self.row_at(lane, target.index)
                     {
                         self.context_menu_target = Some((lane, row.id));
-                        let (base_coin, unified_symbol) = match self.engine.listing(row.listing_id)
-                        {
-                            Some(l) => (l.base.clone(), l.unified_symbol.clone()),
-                            None => (SmolStr::new_static(""), SmolStr::new_static("")),
+                        let unified_symbol = match self.engine.listing(row.listing_id) {
+                            Some(l) => l.unified_symbol.clone(),
+                            None => SmolStr::new_static(""),
                         };
                         self.view.open_row_context_menu(
                             &mut ctx.ui,
                             &ctx.host.language,
                             RowContextMenuParams {
                                 position: pos,
-                                base_coin,
                                 venue: row.venue,
                                 unified_symbol,
                                 has_active_filters: self.config.has_active_filters(),
@@ -1420,19 +1500,20 @@ impl Widget for ForceOrderWidget {
                         hover_dirty = true;
                     }
                 }
-                ViewAction::ContextFilterCoin(coin) => {
+                ViewAction::ContextFilterSymbol(symbol) => {
                     self.view.close_popup(ctx.ui.window);
                     self.context_menu_target = None;
                     hover_dirty = true;
-                    if !coin.is_empty() && self.config.coin_filter != coin {
-                        self.config.coin_filter = coin.clone();
+                    if !symbol.is_empty()
+                        && (self.config.selected_symbols.len() != 1
+                            || self.config.selected_symbols.first() != Some(&symbol))
+                    {
+                        self.config.selected_symbols = vec![symbol];
                         self.config.normalize();
                         ctx.mark_config_dirty();
-                        self.view
-                            .set_search_editor_text(ctx.ui.window, coin.as_str());
                         let _ = self.engine.apply_filters(
-                            &self.config.excluded_venues,
-                            self.config.coin_filter.as_str(),
+                            &self.config.selected_venues,
+                            &self.config.selected_symbols,
                             self.config.min_notional,
                         );
                         self.reset_all_scrolls();
@@ -1445,20 +1526,18 @@ impl Widget for ForceOrderWidget {
                     self.view.close_popup(ctx.ui.window);
                     self.context_menu_target = None;
                     hover_dirty = true;
-                    let excluded: Vec<VenueId> = self
-                        .engine
-                        .available_venues()
-                        .iter()
-                        .copied()
-                        .filter(|&v| v != venue)
-                        .collect();
-                    if self.config.excluded_venues != excluded {
-                        self.config.excluded_venues = excluded;
+                    let next_venues = vec![venue];
+                    let pruned = self.engine.prune_symbols_for_selected_venues(
+                        &next_venues,
+                        &mut self.config.selected_symbols,
+                    );
+                    if self.config.selected_venues != next_venues || pruned {
+                        self.config.selected_venues = next_venues;
                         self.config.normalize();
                         ctx.mark_config_dirty();
                         let _ = self.engine.apply_filters(
-                            &self.config.excluded_venues,
-                            self.config.coin_filter.as_str(),
+                            &self.config.selected_venues,
+                            &self.config.selected_symbols,
                             self.config.min_notional,
                         );
                         self.reset_all_scrolls();
@@ -1480,12 +1559,11 @@ impl Widget for ForceOrderWidget {
                     self.context_menu_target = None;
                     hover_dirty = true;
                     if self.config.has_active_filters() {
-                        self.config.excluded_venues.clear();
-                        self.config.coin_filter = SmolStr::new_static("");
+                        self.config.selected_venues.clear();
+                        self.config.selected_symbols.clear();
                         self.config.min_notional = MinNotionalFilter::All;
                         ctx.mark_config_dirty();
-                        self.view.set_search_editor_text(ctx.ui.window, "");
-                        let _ = self.engine.apply_filters(&[], "", MinNotionalFilter::All);
+                        let _ = self.engine.apply_filters(&[], &[], MinNotionalFilter::All);
                         self.reset_all_scrolls();
                         self.flash.clear_gates();
                         filter_bar_dirty = true;
@@ -1499,8 +1577,8 @@ impl Widget for ForceOrderWidget {
                         hover_dirty = true;
                     }
                 }
-                ViewAction::PopupDismissed => {
-                    self.view.handle_popup_dismissed(ctx.ui.window);
+                ViewAction::PopupDismissed(pid) => {
+                    self.view.handle_popup_dismissed(ctx.ui.window, pid);
                     self.context_menu_target = None;
                     hover_dirty = true;
                 }
@@ -1540,7 +1618,6 @@ impl Widget for ForceOrderWidget {
                 &ctx.ui.theme,
                 &ctx.host.language,
                 &self.config,
-                self.engine.available_venues(),
                 false,
             );
         }
@@ -1602,9 +1679,11 @@ impl Widget for ForceOrderWidget {
     fn on_theme_or_locale(&mut self, ctx: &mut WidgetContext<'_>) {
         self.last_time_zone = ctx.host.current_time_zone(ctx.reactive);
         self.context_menu_target = None;
-        let available = self.engine.available_venues().to_vec();
+        if let Some(mut picker) = self.symbol_picker.take() {
+            picker.close_immediately(ctx.ui.window);
+        }
         self.view
-            .apply_theme_and_locale(&mut ctx.ui, &ctx.host.language, &self.config, &available);
+            .apply_theme_and_locale(&mut ctx.ui, &ctx.host.language, &self.config);
         let theme = ctx.ui.theme.clone();
         self.hover_card.apply_theme(ctx.ui.window, &theme);
         self.update_hover_card_labels(ctx);
@@ -1632,6 +1711,9 @@ impl Widget for ForceOrderWidget {
     fn unmount(&mut self, ctx: &mut WidgetContext<'_>) {
         if let Some(service) = self.service.as_mut() {
             service.shutdown();
+        }
+        if let Some(mut picker) = self.symbol_picker.take() {
+            picker.close_immediately(ctx.ui.window);
         }
         self.view.unmount(ctx.ui.window);
         self.hover_card.unmount(ctx.ui.window);

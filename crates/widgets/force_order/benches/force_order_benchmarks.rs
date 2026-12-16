@@ -4,7 +4,7 @@ use criterion::{Criterion, criterion_group, criterion_main};
 use data_core::{Decimal, UnixMillis, parse_decimal};
 use force_order::{
     ForceOrderEngine, LiquidationTier, MAX_RAW_ORDERS, MinNotionalFilter, RawOrder,
-    StatsTimeWindow, StreamLane,
+    StatsTimeWindow, StreamLane, SymbolPickerModel, SymbolPickerSide,
     flash::{FlashCandidate, FlashReconcileFlags, ForceOrderFlashTracker},
     format::{format_time_ms, format_usd_notional_compact},
 };
@@ -18,6 +18,97 @@ use time::UtcOffset;
 
 fn dec(s: &str) -> Decimal {
     parse_decimal(s).expect("decimal")
+}
+
+fn build_2k_catalog_snapshot() -> CatalogSnapshot {
+    let caps = CapabilitySet::EMPTY.with(CapabilityId::ForceOrder);
+    let bin_route = VenueRoute::new_static(VenueId::Binance, BINANCE_USD_M_PERP);
+    let okx_route = VenueRoute::new_static(VenueId::Okx, OKX_SWAP);
+    let mut infos = Vec::with_capacity(2_400);
+    for i in 0..1_200usize {
+        let base = format_smolstr!("SYM{i:04}");
+        let b_inst = Instrument::Perpetual {
+            base: base.clone(),
+            quote: SmolStr::new_static("USDT"),
+            settle: SmolStr::new_static("USDT"),
+        };
+        infos.push(ListingInfo {
+            key: b_inst.listing_key(bin_route.clone()),
+            instrument: b_inst,
+            status: ListingStatus::Trading,
+            description: None,
+            native_symbol: format_smolstr!("{base}USDT"),
+            price_tick: dec("0.01"),
+            qty_step: dec("0.001"),
+            contract_size: None,
+            quantity_kind: QuantityKind::BaseUnits,
+            capabilities: caps,
+        });
+
+        let o_inst = Instrument::Perpetual {
+            base: base.clone(),
+            quote: SmolStr::new_static("USDT"),
+            settle: SmolStr::new_static("USDT"),
+        };
+        infos.push(ListingInfo {
+            key: o_inst.listing_key(okx_route.clone()),
+            instrument: o_inst,
+            status: ListingStatus::Trading,
+            description: None,
+            native_symbol: format_smolstr!("{base}-USDT-SWAP"),
+            price_tick: dec("0.01"),
+            qty_step: dec("1"),
+            contract_size: Some(dec("0.01")),
+            quantity_kind: QuantityKind::Contracts,
+            capabilities: caps,
+        });
+    }
+    for i in 0..800usize {
+        let base = format_smolstr!("USDC{i:04}");
+        let b_inst = Instrument::Perpetual {
+            base: base.clone(),
+            quote: SmolStr::new_static("USDC"),
+            settle: SmolStr::new_static("USDC"),
+        };
+        infos.push(ListingInfo {
+            key: b_inst.listing_key(bin_route.clone()),
+            instrument: b_inst,
+            status: ListingStatus::Trading,
+            description: None,
+            native_symbol: format_smolstr!("{base}USDC"),
+            price_tick: dec("0.01"),
+            qty_step: dec("0.001"),
+            contract_size: None,
+            quantity_kind: QuantityKind::BaseUnits,
+            capabilities: caps,
+        });
+    }
+    CatalogSnapshot::new(
+        1,
+        vec![
+            ScopeDescriptor {
+                route: bin_route,
+                capabilities: caps,
+                has_catalog: true,
+            },
+            ScopeDescriptor {
+                route: okx_route,
+                capabilities: caps,
+                has_catalog: true,
+            },
+        ],
+        infos,
+    )
+}
+
+fn build_2k_sorted_symbols() -> Vec<SmolStr> {
+    let mut syms = Vec::with_capacity(2_000);
+    for i in 0..2_000usize {
+        let quote = if i % 4 == 0 { "USDC" } else { "USDT" };
+        syms.push(format_smolstr!("COIN{i:04}/{quote}:{quote}"));
+    }
+    syms.sort_unstable();
+    syms
 }
 
 fn seed_engine(count: usize) -> (ForceOrderEngine, Vec<ListingKey>) {
@@ -174,20 +265,25 @@ fn bench_force_order(c: &mut Criterion) {
     });
 
     let (mut filter_engine, _) = seed_engine(MAX_RAW_ORDERS);
+    let filter_syms = [
+        SmolStr::new_static("BTC/USDT:USDT"),
+        SmolStr::new_static("ETH/USDT:USDT"),
+        SmolStr::new_static("SOL/USDT:USDT"),
+    ];
     let mut toggle = false;
     c.bench_function("force_order_2k_filter_rebuild", |b| {
         b.iter(|| {
             toggle = !toggle;
             if toggle {
                 filter_engine.apply_filters(
-                    black_box(&[VenueId::Okx]),
-                    black_box("BTC, ETH, SOL"),
+                    black_box(&[VenueId::Binance]),
+                    black_box(&filter_syms),
                     black_box(MinNotionalFilter::N10K),
                 );
             } else {
                 filter_engine.apply_filters(
                     black_box(&[]),
-                    black_box(""),
+                    black_box(&[]),
                     black_box(MinNotionalFilter::All),
                 );
             }
@@ -196,20 +292,24 @@ fn bench_force_order(c: &mut Criterion) {
     });
 
     let (mut stats_engine, _) = seed_engine(10_000);
+    let stats_syms = [
+        SmolStr::new_static("BTC/USDT:USDT"),
+        SmolStr::new_static("SOL/USDT:USDT"),
+    ];
     let mut st_toggle = false;
     c.bench_function("force_order_stats_10k_window_recalc", |b| {
         b.iter(|| {
             st_toggle = !st_toggle;
             if st_toggle {
                 stats_engine.apply_filters(
-                    black_box(&[VenueId::Binance]),
-                    black_box("BTC, SOL"),
+                    black_box(&[VenueId::Okx]),
+                    black_box(&stats_syms),
                     black_box(MinNotionalFilter::N1K),
                 );
             } else {
                 stats_engine.apply_filters(
                     black_box(&[]),
-                    black_box(""),
+                    black_box(&[]),
                     black_box(MinNotionalFilter::All),
                 );
             }
@@ -218,6 +318,48 @@ fn bench_force_order(c: &mut Criterion) {
                     .window_summary(StatsTimeWindow::Hour1)
                     .total_usd,
             )
+        });
+    });
+
+    let snapshot_2k = build_2k_catalog_snapshot();
+    let mut cat_engine = ForceOrderEngine::new();
+    c.bench_function("force_order_catalog_2k_dedup_reconcile", |b| {
+        b.iter(|| {
+            let changed = cat_engine.reconcile_catalog(black_box(&snapshot_2k));
+            black_box(changed)
+        });
+    });
+
+    let symbols_2k = build_2k_sorted_symbols();
+    let mut search_model = SymbolPickerModel::new(symbols_2k.clone(), &[]);
+    let queries = ["coin12", "coin 04 usdc", "99", ""];
+    let mut q_idx = 0usize;
+    c.bench_function("force_order_picker_2k_nucleo_search", |b| {
+        b.iter(|| {
+            let q = queries[q_idx % queries.len()];
+            q_idx += 1;
+            let changed = search_model.set_query(SymbolPickerSide::Available, black_box(q));
+            black_box((
+                changed,
+                search_model.visible_ids(SymbolPickerSide::Available).len(),
+            ))
+        });
+    });
+
+    let mut inc_model = SymbolPickerModel::new(symbols_2k, &[]);
+    let mut add_phase = true;
+    c.bench_function("force_order_picker_2k_add_remove_incremental", |b| {
+        b.iter(|| {
+            if add_phase {
+                let _ = inc_model.add_right_visible(black_box(0));
+            } else {
+                let _ = inc_model.remove_left_visible(black_box(0));
+            }
+            add_phase = !add_phase;
+            black_box((
+                inc_model.total_selected_count(),
+                inc_model.total_available_count(),
+            ))
         });
     });
 

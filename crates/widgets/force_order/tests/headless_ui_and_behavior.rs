@@ -9,9 +9,9 @@ use force_order::{
     AlertToneKind, AudioMinNotional, CascadeSoundThrottle, DefaultForceOrderSoundPlayer,
     ForceOrderConfig, ForceOrderDisplayMode, ForceOrderEngine, ForceOrderSoundPlayer,
     ForceOrderSoundPlayerHandle, ForceOrderWidget, LiquidationTier, MAX_RAW_ORDERS,
-    MinNotionalFilter, NORMAL_SOUND_THROTTLE, StatsTimeWindow, StreamLane, UnifiedWidthTier,
-    WHALE_SOUND_THROTTLE,
-    engine::normalize_order_quantities,
+    MinNotionalFilter, NORMAL_SOUND_THROTTLE, StatsTimeWindow, StreamLane, SymbolPickerModel,
+    SymbolPickerSide, UnifiedWidthTier, WHALE_SOUND_THROTTLE,
+    engine::{VenueMask, normalize_order_quantities},
     filter_control_height,
     format::{
         format_order_base_qty, format_order_price, format_time_ms, format_time_sec,
@@ -21,16 +21,16 @@ use force_order::{
 use i18n::Locale;
 use market_model::{
     Adjustment, BINANCE_SPOT, BINANCE_USD_M_PERP, Candle, CandleQuery, CapabilityId, CapabilitySet,
-    CatalogReader, CatalogSnapshot, ForceOrder, Instrument, ListingInfo, ListingKey, ListingStatus,
-    LongShortRatioPoint, MarketDataSource, MarketError, MarketTrade, OKX_SWAP, OpenInterestPoint,
-    OrderBookSnapshot, OrderBookUpdate, PositionSide, PredictionEventDetail, PredictionEventRef,
-    PredictionEventsPage, PredictionEventsQuery, PredictionLegRef, PredictionOrderBook,
-    PredictionOrderBookUpdate, PredictionRange, PredictionSeries, QuantityKind, ScopeDescriptor,
-    StatsQuery, TakerVolumePoint, Ticker, TimeFrame, VenueId, VenueRoute,
-    test_support::FakeMarketHub,
+    CatalogReader, CatalogSnapshot, ForceOrder, HYPERLIQUID_CORE_PERP, Instrument, ListingInfo,
+    ListingKey, ListingStatus, LongShortRatioPoint, MarketDataSource, MarketError, MarketTrade,
+    OKX_SWAP, OpenInterestPoint, OrderBookSnapshot, OrderBookUpdate, PositionSide,
+    PredictionEventDetail, PredictionEventRef, PredictionEventsPage, PredictionEventsQuery,
+    PredictionLegRef, PredictionOrderBook, PredictionOrderBookUpdate, PredictionRange,
+    PredictionSeries, QuantityKind, ScopeDescriptor, StatsQuery, TakerVolumePoint, Ticker,
+    TimeFrame, VenueId, VenueRoute, test_support::FakeMarketHub,
 };
 use parking_lot::Mutex;
-use smol_str::SmolStr;
+use smol_str::{SmolStr, format_smolstr};
 use time::UtcOffset;
 use tokio::sync::watch;
 use ui::{
@@ -69,6 +69,10 @@ fn ts(ms: i64) -> UnixMillis {
     UnixMillis::new(ms).expect("valid ts")
 }
 
+fn sym(s: &str) -> SmolStr {
+    SmolStr::new(s)
+}
+
 #[derive(Default)]
 struct SpySoundPlayer {
     played: Mutex<Vec<AlertToneKind>>,
@@ -95,6 +99,7 @@ struct FakeForceOrderRig {
     binance_perp_route: VenueRoute,
     binance_spot_route: VenueRoute,
     okx_swap_route: VenueRoute,
+    hyperliquid_perp_route: VenueRoute,
     scopes: Mutex<Vec<ScopeDescriptor>>,
     listings: Mutex<Vec<ListingInfo>>,
     subscribe_errors: Mutex<AHashMap<VenueRoute, MarketError>>,
@@ -109,6 +114,10 @@ impl FakeForceOrderRig {
             binance_perp_route: VenueRoute::new_static(VenueId::Binance, BINANCE_USD_M_PERP),
             binance_spot_route: VenueRoute::new_static(VenueId::Binance, BINANCE_SPOT),
             okx_swap_route: VenueRoute::new_static(VenueId::Okx, OKX_SWAP),
+            hyperliquid_perp_route: VenueRoute::new_static(
+                VenueId::Hyperliquid,
+                HYPERLIQUID_CORE_PERP,
+            ),
             scopes: Mutex::new(Vec::new()),
             listings: Mutex::new(Vec::new()),
             subscribe_errors: Mutex::new(AHashMap::new()),
@@ -175,6 +184,18 @@ impl FakeForceOrderRig {
             vec![ScopeDescriptor {
                 route: self.okx_swap_route.clone(),
                 capabilities: PERP_CAPS,
+                has_catalog: true,
+            }],
+            entries,
+        );
+    }
+
+    fn load_hyperliquid(&self, entries: Vec<ListingInfo>) {
+        self.upsert_venue(
+            VenueId::Hyperliquid,
+            vec![ScopeDescriptor {
+                route: self.hyperliquid_perp_route.clone(),
+                capabilities: SPOT_CAPS,
                 has_catalog: true,
             }],
             entries,
@@ -403,6 +424,24 @@ fn binance_perp_listing(
     price_tick: &str,
     qty_step: &str,
 ) -> ListingInfo {
+    binance_perp_listing_with_status(
+        symbol,
+        base,
+        quote,
+        price_tick,
+        qty_step,
+        ListingStatus::Trading,
+    )
+}
+
+fn binance_perp_listing_with_status(
+    symbol: &str,
+    base: &str,
+    quote: &str,
+    price_tick: &str,
+    qty_step: &str,
+    status: ListingStatus,
+) -> ListingInfo {
     let route = VenueRoute::new_static(VenueId::Binance, BINANCE_USD_M_PERP);
     let instrument = Instrument::Perpetual {
         base: SmolStr::new(base),
@@ -412,7 +451,7 @@ fn binance_perp_listing(
     ListingInfo {
         key: instrument.listing_key(route),
         instrument,
-        status: ListingStatus::Trading,
+        status,
         description: None,
         native_symbol: SmolStr::new(symbol),
         price_tick: dec(price_tick),
@@ -431,6 +470,26 @@ fn okx_linear_swap_listing(
     qty_step: &str,
     ct_val: &str,
 ) -> ListingInfo {
+    okx_linear_swap_listing_with_status(
+        inst_id,
+        base,
+        quote,
+        price_tick,
+        qty_step,
+        ct_val,
+        ListingStatus::Trading,
+    )
+}
+
+fn okx_linear_swap_listing_with_status(
+    inst_id: &str,
+    base: &str,
+    quote: &str,
+    price_tick: &str,
+    qty_step: &str,
+    ct_val: &str,
+    status: ListingStatus,
+) -> ListingInfo {
     let route = VenueRoute::new_static(VenueId::Okx, OKX_SWAP);
     let instrument = Instrument::Perpetual {
         base: SmolStr::new(base),
@@ -440,7 +499,7 @@ fn okx_linear_swap_listing(
     ListingInfo {
         key: instrument.listing_key(route),
         instrument,
-        status: ListingStatus::Trading,
+        status,
         description: None,
         native_symbol: SmolStr::new(inst_id),
         price_tick: dec(price_tick),
@@ -492,6 +551,27 @@ fn binance_spot_listing(symbol: &str, base: &str, quote: &str) -> ListingInfo {
         status: ListingStatus::Trading,
         description: None,
         native_symbol: SmolStr::new(symbol),
+        price_tick: dec("0.01"),
+        qty_step: dec("0.001"),
+        contract_size: None,
+        quantity_kind: QuantityKind::BaseUnits,
+        capabilities: SPOT_CAPS,
+    }
+}
+
+fn hyperliquid_perp_listing(coin: &str) -> ListingInfo {
+    let route = VenueRoute::new_static(VenueId::Hyperliquid, HYPERLIQUID_CORE_PERP);
+    let instrument = Instrument::Perpetual {
+        base: SmolStr::new(coin),
+        quote: SmolStr::new_static("USDC"),
+        settle: SmolStr::new_static("USDC"),
+    };
+    ListingInfo {
+        key: instrument.listing_key(route),
+        instrument,
+        status: ListingStatus::Trading,
+        description: None,
+        native_symbol: SmolStr::new(coin),
         price_tick: dec("0.01"),
         qty_step: dec("0.001"),
         contract_size: None,
@@ -580,6 +660,36 @@ fn right_click(h: &mut WidgetTestHarness, x: f32, y: f32) {
         },
     );
     h.pump_frame(16.6);
+}
+
+fn open_filter_popover(h: &mut WidgetTestHarness) {
+    let btn = widget_ref(h).filter_btn_node();
+    h.click_node(btn);
+    h.pump_until_idle(40);
+    assert!(widget_ref(h).is_filter_popup_open());
+}
+
+fn open_symbol_picker_from_toolbar(h: &mut WidgetTestHarness) {
+    open_filter_popover(h);
+    let sel_btn = widget_ref(h)
+        .filter_popover_select_symbols_btn()
+        .expect("select symbols btn");
+    h.click_node(sel_btn);
+    h.pump_until_idle(40);
+    assert!(widget_ref(h).symbol_picker().is_some());
+    assert!(!widget_ref(h).is_filter_popup_open());
+}
+
+fn is_descendant(window: &ui::app::Window, mut node: NodeId, ancestor: NodeId) -> bool {
+    loop {
+        if node == ancestor {
+            return true;
+        }
+        let Some(parent) = window.parent(node) else {
+            return false;
+        };
+        node = parent;
+    }
 }
 
 #[test]
@@ -746,12 +856,12 @@ fn engine_hybrid_whale_tier_rules_and_rolling_window_stats_accuracy() {
     assert!((wall.short_usd - 40_000.0).abs() < 1e-3);
     assert!((wall.long_usd - 60_000.0).abs() < 1e-3);
 
-    engine2.apply_filters(&[VenueId::Okx], "", MinNotionalFilter::All);
-    let w15_no_okx = engine2.window_summary(StatsTimeWindow::Minute15);
-    assert!((w15_no_okx.short_usd - 0.0).abs() < 1e-3);
-    assert!((w15_no_okx.long_usd - 40_000.0).abs() < 1e-3);
+    engine2.apply_filters(&[VenueId::Binance], &[], MinNotionalFilter::All);
+    let w15_only_bin = engine2.window_summary(StatsTimeWindow::Minute15);
+    assert!((w15_only_bin.short_usd - 0.0).abs() < 1e-3);
+    assert!((w15_only_bin.long_usd - 40_000.0).abs() < 1e-3);
 
-    engine2.apply_filters(&[], "SOL", MinNotionalFilter::All);
+    engine2.apply_filters(&[], &[sym("SOL/USDT:USDT")], MinNotionalFilter::All);
     let wall_sol = engine2.window_summary(StatsTimeWindow::All);
     assert!((wall_sol.short_usd - 30_000.0).abs() < 1e-3);
     assert!((wall_sol.long_usd - 0.0).abs() < 1e-3);
@@ -810,20 +920,214 @@ fn config_roundtrip_and_descriptor_contract() {
         ForceOrderWidget::DESCRIPTOR.instrument_role,
         InstrumentRole::None
     );
+    assert_eq!(
+        ForceOrderWidget::DESCRIPTOR.min_size,
+        LogicalSize::new(px(320.0), px(220.0))
+    );
+
+    let default_cfg = ForceOrderConfig::default();
+    assert_eq!(default_cfg.active_filter_count(), 0);
+    assert!(!default_cfg.has_active_filters());
+
     let mut cfg = ForceOrderConfig {
         display_mode: ForceOrderDisplayMode::Split,
-        excluded_venues: vec![VenueId::Okx, VenueId::Binance, VenueId::Okx],
-        coin_filter: SmolStr::new_static("BTC, ETH"),
+        selected_venues: vec![VenueId::Okx, VenueId::Binance, VenueId::Okx],
+        selected_symbols: vec![
+            sym(" ETH/USDT:USDT "),
+            sym("   "),
+            sym("BTC/USDT:USDT"),
+            sym("ETH/USDT:USDT"),
+            sym("SOL/USDC:USDC"),
+            sym(" BTC/USDT:USDT"),
+        ],
         min_notional: MinNotionalFilter::N50K,
         stats_window: StatsTimeWindow::Hour1,
         audio_enabled: true,
         audio_min_notional: AudioMinNotional::N500K,
     };
     cfg.normalize();
-    assert_eq!(cfg.excluded_venues, vec![VenueId::Binance, VenueId::Okx]);
+    assert_eq!(cfg.selected_venues, vec![VenueId::Binance, VenueId::Okx]);
+    assert_eq!(
+        cfg.selected_symbols,
+        vec![
+            sym("ETH/USDT:USDT"),
+            sym("BTC/USDT:USDT"),
+            sym("SOL/USDC:USDC"),
+        ]
+    );
+    assert_eq!(cfg.active_filter_count(), 3);
+    assert!(cfg.has_active_filters());
+
     let json = serde_json::to_string(&cfg).expect("serialize");
     let decoded: ForceOrderConfig = serde_json::from_str(&json).expect("deserialize");
     assert_eq!(decoded, cfg);
+
+    let legacy_json =
+        r#"{"excluded_venues":["okx"],"coin_filter":"BTC,ETH","min_notional":"n10_k"}"#;
+    let legacy_decoded: ForceOrderConfig =
+        serde_json::from_str(legacy_json).expect("deserialize legacy json");
+    assert!(legacy_decoded.selected_venues.is_empty());
+    assert!(legacy_decoded.selected_symbols.is_empty());
+    assert_eq!(legacy_decoded.min_notional, MinNotionalFilter::N10K);
+    assert_eq!(legacy_decoded.active_filter_count(), 1);
+}
+
+#[test]
+fn catalog_perpetual_dedup_excludes_terminal_and_non_force_order() {
+    let rig = Arc::new(FakeForceOrderRig::new());
+    let bin_btc_usdt = binance_perp_listing("BTCUSDT", "BTC", "USDT", "0.1", "0.001");
+    let bin_btc_usdc = binance_perp_listing("BTCUSDC", "BTC", "USDC", "0.1", "0.001");
+    let bin_expired = binance_perp_listing_with_status(
+        "OLDUSDT",
+        "OLD",
+        "USDT",
+        "0.1",
+        "0.001",
+        ListingStatus::Expired,
+    );
+    let bin_spot_doge = binance_spot_listing("DOGEUSDT", "DOGE", "USDT");
+    let okx_btc_usdt = okx_linear_swap_listing("BTC-USDT-SWAP", "BTC", "USDT", "0.1", "1", "0.01");
+    let okx_btc_usd = okx_inverse_swap_listing("BTC-USD-SWAP", "BTC", "USD", "0.1", "1", "100");
+    let okx_settled = okx_linear_swap_listing_with_status(
+        "SETTLED-USDT-SWAP",
+        "SETTLED",
+        "USDT",
+        "0.1",
+        "1",
+        "1",
+        ListingStatus::Settled,
+    );
+    let hl_hype = hyperliquid_perp_listing("HYPE");
+
+    rig.load_binance_mixed_perp_and_spot(
+        vec![bin_btc_usdt, bin_btc_usdc, bin_expired],
+        vec![bin_spot_doge],
+    );
+    rig.load_okx(vec![okx_btc_usdt, okx_btc_usd, okx_settled]);
+    rig.load_hyperliquid(vec![hl_hype]);
+
+    let snap = rig.snapshot();
+    let mut engine = ForceOrderEngine::new();
+    let _ = engine.reconcile_catalog(&snap);
+
+    assert_eq!(engine.available_venues(), &[VenueId::Binance, VenueId::Okx]);
+    assert_eq!(
+        engine.available_symbols_for_mask(VenueMask::ALL),
+        vec![
+            sym("BTC/USD:BTC"),
+            sym("BTC/USDC:USDC"),
+            sym("BTC/USDT:USDT"),
+        ]
+    );
+    assert_eq!(
+        engine.available_symbols_for_mask(VenueMask::from_selected(&[VenueId::Binance])),
+        vec![sym("BTC/USDC:USDC"), sym("BTC/USDT:USDT")]
+    );
+    assert_eq!(
+        engine.available_symbols_for_mask(VenueMask::from_selected(&[VenueId::Okx])),
+        vec![sym("BTC/USD:BTC"), sym("BTC/USDT:USDT")]
+    );
+    assert!(engine.is_symbol_available_for_mask("BTC/USDT:USDT", VenueMask::ALL));
+    assert!(!engine.is_symbol_available_for_mask("HYPE/USDC:USDC", VenueMask::ALL));
+    assert!(!engine.is_symbol_available_for_mask("DOGE/USDT:USDT", VenueMask::ALL));
+    assert!(!engine.is_symbol_available_for_mask("OLD/USDT:USDT", VenueMask::ALL));
+    assert!(!engine.is_symbol_available_for_mask("SETTLED/USDT:USDT", VenueMask::ALL));
+}
+
+#[test]
+fn symbol_picker_model_ordering_nucleo_silent_highlight_and_reconcile() {
+    let available = vec![
+        sym("SOL/USDT:USDT"),
+        sym("BTC/USDT:USDT"),
+        sym("BTC/USDC:USDC"),
+        sym("ETH/USDT:USDT"),
+        sym("BTC/USDT:USDT"),
+    ];
+    let initial = vec![
+        sym(" ETH/USDT:USDT "),
+        sym("   "),
+        sym("OFFLINE/USDT:USDT"),
+        sym("ETH/USDT:USDT"),
+    ];
+    let mut model = SymbolPickerModel::new(available, &initial);
+
+    let visible_syms = |m: &SymbolPickerModel, side: SymbolPickerSide| -> Vec<SmolStr> {
+        m.visible_ids(side)
+            .iter()
+            .map(|&id| m.entry(id).expect("entry").symbol.clone())
+            .collect()
+    };
+
+    assert_eq!(
+        visible_syms(&model, SymbolPickerSide::Selected),
+        vec![sym("ETH/USDT:USDT"), sym("OFFLINE/USDT:USDT")]
+    );
+    assert_eq!(
+        visible_syms(&model, SymbolPickerSide::Available),
+        vec![
+            sym("BTC/USDC:USDC"),
+            sym("BTC/USDT:USDT"),
+            sym("SOL/USDT:USDT"),
+        ]
+    );
+    assert_eq!(model.highlighted(SymbolPickerSide::Selected), None);
+    assert_eq!(model.highlighted(SymbolPickerSide::Available), None);
+    assert!(!model.activate_highlighted(SymbolPickerSide::Available));
+    assert!(!model.can_add_right_matches());
+
+    assert!(model.set_query(SymbolPickerSide::Available, "btcusdt"));
+    assert_eq!(model.highlighted(SymbolPickerSide::Available), None);
+    assert!(model.can_add_right_matches());
+    let right_fuzzy = visible_syms(&model, SymbolPickerSide::Available);
+    assert_eq!(right_fuzzy.first(), Some(&sym("BTC/USDT:USDT")));
+
+    assert!(model.set_query(SymbolPickerSide::Available, "btc usdc"));
+    assert_eq!(
+        visible_syms(&model, SymbolPickerSide::Available),
+        vec![sym("BTC/USDC:USDC")]
+    );
+
+    assert_eq!(
+        model.move_highlight(SymbolPickerSide::Available, 1),
+        Some(0)
+    );
+    assert_eq!(
+        model.move_highlight(SymbolPickerSide::Available, -1),
+        Some(0)
+    );
+    assert!(model.activate_highlighted(SymbolPickerSide::Available));
+    assert_eq!(model.highlighted(SymbolPickerSide::Available), None);
+    assert_eq!(
+        model.draft_selected(),
+        vec![
+            sym("BTC/USDC:USDC"),
+            sym("ETH/USDT:USDT"),
+            sym("OFFLINE/USDT:USDT"),
+        ]
+    );
+
+    assert!(model.set_query(SymbolPickerSide::Available, "usdt"));
+    assert!(model.can_add_right_matches());
+    let top_match = visible_syms(&model, SymbolPickerSide::Available)[0].clone();
+    assert!(model.add_all_right_matches());
+    assert!(!model.can_add_right_matches());
+    assert_eq!(model.draft_selected()[0], top_match);
+
+    assert!(model.set_query(SymbolPickerSide::Selected, "offline"));
+    assert!(model.set_query(SymbolPickerSide::Available, ""));
+    let changed = model.reconcile_available(vec![
+        sym("BTC/USDC:USDC"),
+        sym("OFFLINE/USDT:USDT"),
+        sym("SOL/USDT:USDT"),
+    ]);
+    assert!(changed);
+    assert_eq!(model.query(SymbolPickerSide::Selected), "offline");
+    assert_eq!(
+        visible_syms(&model, SymbolPickerSide::Selected),
+        vec![sym("OFFLINE/USDT:USDT")]
+    );
+    let off_id = model.visible_ids(SymbolPickerSide::Selected)[0];
+    assert!(model.entry(off_id).expect("reconciled entry").available);
 }
 
 #[test]
@@ -1040,6 +1344,731 @@ fn display_modes_split_lanes_and_responsive_collapse() {
 }
 
 #[test]
+fn toolbar_funnel_button_and_narrow_320_always_visible() {
+    let rig = Arc::new(FakeForceOrderRig::new());
+    let bin_btc = binance_perp_listing("BTCUSDT", "BTC", "USDT", "0.1", "0.001");
+    let bin_eth = binance_perp_listing("ETHUSDT", "ETH", "USDT", "0.01", "0.01");
+    rig.load_binance(vec![bin_btc.clone(), bin_eth.clone()]);
+
+    let mut h = make_harness(
+        Arc::clone(&rig),
+        None,
+        ForceOrderConfig::default(),
+        (560.0, 480.0),
+    );
+    h.pump_until(Duration::from_secs(3), |_| {
+        rig.has_channel(&rig.binance_perp_route)
+    });
+    rig.push_force_order(
+        &rig.binance_perp_route,
+        &bin_btc.key,
+        PositionSide::Short,
+        "68000.0",
+        "1.000",
+        1_700_000_001_000,
+    );
+    rig.push_force_order(
+        &rig.binance_perp_route,
+        &bin_eth.key,
+        PositionSide::Long,
+        "3200.00",
+        "10.00",
+        1_700_000_002_000,
+    );
+    h.pump_until(Duration::from_secs(3), |harness| {
+        harness
+            .visible_texts()
+            .iter()
+            .any(|t| t.contains("ETH/USDT:USDT"))
+    });
+    h.pump_until_idle(60);
+
+    for locale in [Locale::En, Locale::ZhCn] {
+        h.set_language(locale);
+        h.resize(560.0, 480.0);
+        h.pump_until_idle(60);
+
+        let theme = {
+            let (_, reactive) = h.headless.window_and_reactive_mut(h.win).unwrap();
+            h.host.current_theme(reactive)
+        };
+        let w = widget_ref(&h);
+        let header_slot = w.header_slot_node();
+        let filter_bar = w.filter_bar_node();
+        let seg_node = w.mode_segmented_node();
+        let filter_btn = w.filter_btn_node();
+        let count_node = w.filter_count_node();
+
+        assert_eq!(h.window().children(header_slot), vec![w.audio_btn_node()]);
+        assert_eq!(h.window().children(filter_bar).len(), 2);
+        assert!(is_descendant(h.window(), seg_node, filter_bar));
+        assert!(is_descendant(h.window(), filter_btn, filter_bar));
+        assert!(!is_descendant(h.window(), seg_node, header_slot));
+        assert_eq!(
+            h.window().a11y_role(seg_node),
+            Some(accesskit::Role::RadioGroup)
+        );
+        assert_eq!(
+            h.window().a11y_role(filter_btn),
+            Some(accesskit::Role::Button)
+        );
+
+        let expected_tip = match locale {
+            Locale::En => "Filters",
+            Locale::ZhCn => "筛选",
+        };
+        assert_eq!(h.window().tooltip(filter_btn), Some(expected_tip));
+        assert_eq!(h.window().a11y_label(filter_btn), Some(expected_tip));
+        let vis0 = h.window().visual_style(filter_btn).expect("filter btn vis");
+        assert!(vis0.background.is_transparent());
+        assert_eq!(vis0.border.width.value(), 0.0);
+        assert!(
+            h.window()
+                .layout_style(count_node)
+                .expect("count lay")
+                .is_display_none()
+        );
+
+        let bar_r = h.rect_of(filter_bar);
+        let seg_r = h.rect_of(seg_node);
+        let btn_r = h.rect_of(filter_btn);
+        let base_h = filter_control_height(&theme);
+        assert!((seg_r.size.height.value() - base_h).abs() <= 1.0);
+        assert!((btn_r.size.height.value() - base_h).abs() <= 1.0);
+        assert!(seg_r.origin.x.value() + seg_r.size.width.value() < btn_r.origin.x.value());
+        assert!(
+            btn_r.origin.x.value() + btn_r.size.width.value()
+                <= bar_r.origin.x.value() + bar_r.size.width.value() + 0.5
+        );
+        assert_no_visible_text_overlap(h.window());
+
+        h.resize(320.0, 480.0);
+        h.pump_until_idle(40);
+        let w_narrow = widget_ref(&h);
+        let bar_n = h.rect_of(w_narrow.filter_bar_node());
+        let seg_n = h.rect_of(w_narrow.mode_segmented_node());
+        let btn_n = h.rect_of(w_narrow.filter_btn_node());
+        assert!(btn_n.size.width.value() >= 20.0);
+        assert!(seg_n.origin.x.value() + seg_n.size.width.value() < btn_n.origin.x.value());
+        assert!(
+            btn_n.origin.x.value() + btn_n.size.width.value()
+                <= bar_n.origin.x.value() + bar_n.size.width.value() + 0.5
+        );
+        assert_no_visible_text_overlap(h.window());
+
+        h.click_node(w_narrow.filter_btn_node());
+        h.pump_until_idle(40);
+        assert!(widget_ref(&h).is_filter_popup_open());
+        h.key_tap(KeyCode::Escape, Modifiers::empty());
+        h.pump_until_idle(40);
+        assert!(!widget_ref(&h).is_filter_popup_open());
+    }
+
+    h.set_language(Locale::En);
+    h.resize(560.0, 480.0);
+    h.pump_until_idle(40);
+
+    open_filter_popover(&mut h);
+    let venue_sel = widget_ref(&h)
+        .filter_popover_venue_select()
+        .expect("venue select");
+    h.click_node(venue_sel.root());
+    h.pump_until_idle(40);
+    h.click_a11y(accesskit::Role::ListBoxOption, "Binance");
+    h.pump_until_idle(40);
+    h.key_tap(KeyCode::Escape, Modifiers::empty());
+    h.pump_until_idle(40);
+
+    let theme = {
+        let (_, reactive) = h.headless.window_and_reactive_mut(h.win).unwrap();
+        h.host.current_theme(reactive)
+    };
+    let f_btn = widget_ref(&h).filter_btn_node();
+    let f_cnt = widget_ref(&h).filter_count_node();
+    let vis1 = h.window().visual_style(f_btn).expect("active vis");
+    assert_eq!(vis1.background, theme.palette.accent_soft);
+    assert_eq!(vis1.border.width, px(1.0));
+    assert_eq!(vis1.border.color, theme.palette.accent_border);
+    assert!(
+        !h.window()
+            .layout_style(f_cnt)
+            .expect("count lay")
+            .is_display_none()
+    );
+    assert_eq!(h.window().text_content(f_cnt).unwrap().text.as_str(), "1");
+    assert_eq!(h.window().tooltip(f_btn), Some("Filters (1)"));
+
+    let notional_sel = widget_ref(&h)
+        .filter_popover_notional_select()
+        .expect("notional select");
+    h.click_node(notional_sel.root());
+    h.pump_until_idle(40);
+    h.click_a11y(accesskit::Role::ListBoxOption, "≥$10K");
+    h.pump_until_idle(40);
+    assert_eq!(h.window().text_content(f_cnt).unwrap().text.as_str(), "2");
+    assert_eq!(h.window().tooltip(f_btn), Some("Filters (2)"));
+    h.key_tap(KeyCode::Escape, Modifiers::empty());
+    h.pump_until_idle(40);
+
+    let unified_btn = widget_ref(&h).mode_button_node(ForceOrderDisplayMode::Unified);
+    let _ = h
+        .headless
+        .window_mut(h.win)
+        .unwrap()
+        .focus_node(unified_btn, true);
+    h.key_tap(KeyCode::ArrowRight, Modifiers::empty());
+    h.pump_until_idle(40);
+    assert_eq!(
+        widget_ref(&h).config().display_mode,
+        ForceOrderDisplayMode::Split
+    );
+    let split_btn = widget_ref(&h).mode_button_node(ForceOrderDisplayMode::Split);
+    let seg_root = h.window().parent(split_btn).unwrap();
+    let capsule = h.window().first_child(seg_root).unwrap();
+    assert_eq!(
+        h.window().visual_style(capsule).unwrap().background,
+        theme.palette.control
+    );
+    let split_r = h.window().node_screen_rect(split_btn);
+    assert_eq!(
+        h.window().node_motion(capsule).rect_override(),
+        Some([
+            split_r.origin.x.0,
+            split_r.origin.y.0,
+            split_r.size.width.0,
+            split_r.size.height.0,
+        ])
+    );
+    let split_glyph = widget_ref(&h).mode_glyph_node(ForceOrderDisplayMode::Split);
+    let uni_glyph = widget_ref(&h).mode_glyph_node(ForceOrderDisplayMode::Unified);
+    assert_eq!(
+        h.rect_of(split_glyph).size,
+        LogicalSize::new(px(16.0), px(16.0))
+    );
+    let ChartLayer::Bars(split_bars) = &h.window().chart_content(split_glyph).unwrap().layers[0]
+    else {
+        panic!("expected Bars layer for split glyph");
+    };
+    let ChartLayer::Bars(uni_bars) = &h.window().chart_content(uni_glyph).unwrap().layers[0] else {
+        panic!("expected Bars layer for unified glyph");
+    };
+    assert_eq!(split_bars.len(), 8);
+    assert_eq!(uni_bars.len(), 8);
+    assert_eq!(
+        split_bars[0].body_color,
+        theme.market_color(true).with_opacity(1.0)
+    );
+    assert_eq!(
+        split_bars[1].body_color,
+        theme.market_color(false).with_opacity(1.0)
+    );
+    assert_eq!(
+        uni_bars[0].body_color,
+        theme.market_color(true).with_opacity(0.65)
+    );
+    assert_eq!(uni_bars[1].body_color, theme.palette.text_dim);
+
+    h.key_tap(KeyCode::End, Modifiers::empty());
+    h.pump_until_idle(40);
+    assert_eq!(
+        widget_ref(&h).config().display_mode,
+        ForceOrderDisplayMode::LongsOnly
+    );
+    h.key_tap(KeyCode::Home, Modifiers::empty());
+    h.pump_until_idle(40);
+    assert_eq!(
+        widget_ref(&h).config().display_mode,
+        ForceOrderDisplayMode::Unified
+    );
+}
+
+#[test]
+fn filter_popover_nested_multiselect_select_chips_and_reset() {
+    let rig = Arc::new(FakeForceOrderRig::new());
+    let bin_btc = binance_perp_listing("BTCUSDT", "BTC", "USDT", "0.1", "0.001");
+    let bin_eth = binance_perp_listing("ETHUSDT", "ETH", "USDT", "0.01", "0.01");
+    let okx_sol = okx_linear_swap_listing("SOL-USDT-SWAP", "SOL", "USDT", "0.01", "1", "1");
+    rig.load_binance(vec![bin_btc.clone(), bin_eth.clone()]);
+    rig.load_okx(vec![okx_sol.clone()]);
+
+    let mut h = make_harness(
+        Arc::clone(&rig),
+        None,
+        ForceOrderConfig::default(),
+        (600.0, 520.0),
+    );
+    h.pump_until(Duration::from_secs(3), |_| {
+        rig.has_channel(&rig.binance_perp_route) && rig.has_channel(&rig.okx_swap_route)
+    });
+    let init_bin_subs = rig.subscribe_count(&rig.binance_perp_route);
+    let init_okx_subs = rig.subscribe_count(&rig.okx_swap_route);
+
+    rig.push_force_order(
+        &rig.binance_perp_route,
+        &bin_btc.key,
+        PositionSide::Long,
+        "60000.0",
+        "1.000",
+        1_700_000_001_000,
+    );
+    rig.push_force_order(
+        &rig.binance_perp_route,
+        &bin_eth.key,
+        PositionSide::Short,
+        "3000.00",
+        "0.20",
+        1_700_000_002_000,
+    );
+    rig.push_force_order(
+        &rig.okx_swap_route,
+        &okx_sol.key,
+        PositionSide::Short,
+        "150.00",
+        "100",
+        1_700_000_003_000,
+    );
+    h.pump_until(Duration::from_secs(3), |harness| {
+        harness
+            .visible_texts()
+            .iter()
+            .any(|t| t.contains("SOL/USDT:USDT"))
+    });
+    h.pump_until_idle(60);
+
+    open_filter_popover(&mut h);
+    let pop_root = widget_ref(&h)
+        .filter_popover_root_node()
+        .expect("popover root");
+    assert!((h.rect_of(pop_root).size.width.value() - 320.0).abs() <= 1.0);
+    assert_contains_text(h.window(), "All venues");
+    assert_contains_text(h.window(), "All perpetual symbols");
+    let reset_btn = widget_ref(&h)
+        .filter_popover_reset_btn()
+        .expect("reset btn");
+    assert!(
+        h.window()
+            .visual_style(reset_btn)
+            .expect("reset vis")
+            .opacity
+            < 0.9
+    );
+
+    let venue_sel = widget_ref(&h)
+        .filter_popover_venue_select()
+        .expect("venue select");
+    h.click_node(venue_sel.root());
+    h.pump_until_idle(40);
+    assert!(venue_sel.is_open());
+
+    h.click_a11y(accesskit::Role::ListBoxOption, "Binance");
+    h.pump_until_idle(40);
+    assert_eq!(
+        widget_ref(&h).config().selected_venues,
+        vec![VenueId::Binance]
+    );
+    assert_not_contains_text(h.window(), "SOL/USDT:USDT");
+    assert_contains_text(h.window(), "BTC/USDT:USDT");
+    assert!(venue_sel.is_open());
+
+    h.key_tap(KeyCode::Escape, Modifiers::empty());
+    h.pump_until_idle(40);
+    assert!(!venue_sel.is_open());
+    assert!(widget_ref(&h).is_filter_popup_open());
+
+    h.click_a11y(accesskit::Role::Button, "Clear selection");
+    h.pump_until_idle(40);
+    assert!(widget_ref(&h).config().selected_venues.is_empty());
+    assert_contains_text(h.window(), "SOL/USDT:USDT");
+
+    let notional_sel = widget_ref(&h)
+        .filter_popover_notional_select()
+        .expect("notional select");
+    h.click_node(notional_sel.root());
+    h.pump_until_idle(40);
+    h.click_a11y(accesskit::Role::ListBoxOption, "≥$10K");
+    h.pump_until_idle(40);
+    assert_eq!(
+        widget_ref(&h).config().min_notional,
+        MinNotionalFilter::N10K
+    );
+    assert_not_contains_text(h.window(), "ETH/USDT:USDT");
+
+    let sel_symbols_btn = widget_ref(&h)
+        .filter_popover_select_symbols_btn()
+        .expect("select symbols btn");
+    h.click_node(sel_symbols_btn);
+    h.pump_until_idle(40);
+    assert!(!widget_ref(&h).is_filter_popup_open());
+    assert!(widget_ref(&h).symbol_picker().is_some());
+
+    for sym_label in ["BTC/USDT:USDT", "ETH/USDT:USDT", "SOL/USDT:USDT"] {
+        h.click_a11y(accesskit::Role::ListBoxOption, sym_label);
+        h.pump_until_idle(20);
+    }
+    let confirm_btn = widget_ref(&h).symbol_picker().unwrap().confirm_btn_node();
+    h.click_node(confirm_btn);
+    h.pump_until_idle(60);
+    assert!(widget_ref(&h).symbol_picker().is_none());
+    assert_eq!(
+        widget_ref(&h).config().selected_symbols,
+        vec![
+            sym("SOL/USDT:USDT"),
+            sym("ETH/USDT:USDT"),
+            sym("BTC/USDT:USDT"),
+        ]
+    );
+    assert_eq!(widget_ref(&h).config().active_filter_count(), 2);
+
+    open_filter_popover(&mut h);
+    assert_contains_text(h.window(), "Perpetual symbols (3)");
+    assert_contains_text(h.window(), "+1");
+    let chip_nodes = widget_ref(&h).filter_popover_chip_nodes().expect("chips");
+    let remove_nodes = widget_ref(&h)
+        .filter_popover_chip_remove_nodes()
+        .expect("chip remove");
+    assert!(
+        !h.window()
+            .layout_style(chip_nodes[0])
+            .unwrap()
+            .is_display_none()
+    );
+    assert!(
+        !h.window()
+            .layout_style(chip_nodes[1])
+            .unwrap()
+            .is_display_none()
+    );
+
+    h.click_node(remove_nodes[0]);
+    h.pump_until_idle(40);
+    assert_eq!(
+        widget_ref(&h).config().selected_symbols,
+        vec![sym("ETH/USDT:USDT"), sym("BTC/USDT:USDT")]
+    );
+    assert_contains_text(h.window(), "Perpetual symbols (2)");
+    assert!(
+        h.window()
+            .layout_style(widget_ref(&h).filter_popover_overflow_node().unwrap())
+            .unwrap()
+            .is_display_none()
+    );
+
+    let reset_btn = widget_ref(&h)
+        .filter_popover_reset_btn()
+        .expect("reset btn");
+    assert!(
+        (h.window()
+            .visual_style(reset_btn)
+            .expect("reset vis")
+            .opacity
+            - 1.0)
+            .abs()
+            < 1e-4
+    );
+    h.click_node(reset_btn);
+    h.pump_until_idle(80);
+    assert_eq!(widget_ref(&h).config().active_filter_count(), 0);
+    assert_contains_text(h.window(), "All perpetual symbols");
+    assert_contains_text(h.window(), "ETH/USDT:USDT");
+    assert_contains_text(h.window(), "SOL/USDT:USDT");
+
+    h.key_tap(KeyCode::Escape, Modifiers::empty());
+    h.pump_until_idle(40);
+    assert!(!widget_ref(&h).is_filter_popup_open());
+
+    assert_eq!(rig.subscribe_count(&rig.binance_perp_route), init_bin_subs);
+    assert_eq!(rig.subscribe_count(&rig.okx_swap_route), init_okx_subs);
+}
+
+#[test]
+fn venue_linkage_prunes_symbols_while_async_load_preserves_offline() {
+    let rig = Arc::new(FakeForceOrderRig::new());
+    let bin_btc = binance_perp_listing("BTCUSDT", "BTC", "USDT", "0.1", "0.001");
+    let bin_sol_usdc = binance_perp_listing("SOLUSDC", "SOL", "USDC", "0.01", "0.1");
+    let okx_eth = okx_linear_swap_listing("ETH-USDT-SWAP", "ETH", "USDT", "0.01", "1", "0.1");
+    let okx_btc = okx_linear_swap_listing("BTC-USDT-SWAP", "BTC", "USDT", "0.1", "1", "0.01");
+
+    rig.load_binance(vec![bin_btc.clone(), bin_sol_usdc.clone()]);
+
+    let persisted = ForceOrderConfig {
+        selected_symbols: vec![
+            sym("ETH/USDT:USDT"),
+            sym("BTC/USDT:USDT"),
+            sym("SOL/USDC:USDC"),
+        ],
+        ..ForceOrderConfig::default()
+    };
+    let mut h = make_harness(Arc::clone(&rig), None, persisted, (640.0, 520.0));
+    h.pump_until(Duration::from_secs(3), |_| {
+        rig.has_channel(&rig.binance_perp_route)
+    });
+    h.pump_until_idle(40);
+
+    assert_eq!(
+        widget_ref(&h).config().selected_symbols,
+        vec![
+            sym("ETH/USDT:USDT"),
+            sym("BTC/USDT:USDT"),
+            sym("SOL/USDC:USDC"),
+        ]
+    );
+
+    open_filter_popover(&mut h);
+    let theme = {
+        let (_, reactive) = h.headless.window_and_reactive_mut(h.win).unwrap();
+        h.host.current_theme(reactive)
+    };
+    let chip_nodes = widget_ref(&h).filter_popover_chip_nodes().expect("chips");
+    assert_eq!(
+        h.window().visual_style(chip_nodes[0]).unwrap().border.color,
+        theme.palette.warning_border
+    );
+    assert_eq!(
+        h.window().visual_style(chip_nodes[1]).unwrap().border.color,
+        theme.palette.border_subtle
+    );
+    h.key_tap(KeyCode::Escape, Modifiers::empty());
+    h.pump_until_idle(40);
+
+    open_symbol_picker_from_toolbar(&mut h);
+    assert_contains_text(h.window(), "Offline");
+    let cancel_btn = widget_ref(&h).symbol_picker().unwrap().cancel_btn_node();
+    h.click_node(cancel_btn);
+    h.pump_until_idle(40);
+
+    rig.load_okx(vec![okx_eth.clone(), okx_btc.clone()]);
+    h.pump_until(Duration::from_secs(3), |_| {
+        rig.has_channel(&rig.okx_swap_route)
+    });
+    h.pump_until_idle(40);
+
+    open_filter_popover(&mut h);
+    let chip_nodes_online = widget_ref(&h).filter_popover_chip_nodes().expect("chips");
+    assert_eq!(
+        h.window()
+            .visual_style(chip_nodes_online[0])
+            .unwrap()
+            .border
+            .color,
+        theme.palette.border_subtle
+    );
+
+    let venue_sel = widget_ref(&h)
+        .filter_popover_venue_select()
+        .expect("venue select");
+    h.click_node(venue_sel.root());
+    h.pump_until_idle(40);
+    h.click_a11y(accesskit::Role::ListBoxOption, "OKX");
+    h.pump_until_idle(40);
+
+    assert_eq!(widget_ref(&h).config().selected_venues, vec![VenueId::Okx]);
+    assert_eq!(
+        widget_ref(&h).config().selected_symbols,
+        vec![sym("ETH/USDT:USDT"), sym("BTC/USDT:USDT")]
+    );
+    assert_contains_text(h.window(), "Perpetual symbols (2)");
+
+    let remove_nodes = widget_ref(&h)
+        .filter_popover_chip_remove_nodes()
+        .expect("chip remove");
+    h.key_tap(KeyCode::Escape, Modifiers::empty());
+    h.pump_until_idle(20);
+    h.click_node(remove_nodes[0]);
+    h.pump_until_idle(40);
+    assert_eq!(
+        widget_ref(&h).config().selected_symbols,
+        vec![sym("BTC/USDT:USDT")]
+    );
+}
+
+#[test]
+fn split_picker_modal_2k_virtualization_draft_commit_cancel_and_live_catalog() {
+    let rig = Arc::new(FakeForceOrderRig::new());
+    let mut bin_entries = Vec::with_capacity(1_200);
+    let mut okx_entries = Vec::with_capacity(1_000);
+    for i in 0..1_200usize {
+        let base = format_smolstr!("SYM{i:04}");
+        let quote = if i % 4 == 0 { "USDC" } else { "USDT" };
+        bin_entries.push(binance_perp_listing(
+            &format_smolstr!("{base}{quote}"),
+            &base,
+            quote,
+            "0.01",
+            "0.001",
+        ));
+    }
+    for i in 0..1_000usize {
+        let base = format_smolstr!("OKX{i:04}");
+        okx_entries.push(okx_linear_swap_listing(
+            &format_smolstr!("{base}-USDT-SWAP"),
+            &base,
+            "USDT",
+            "0.01",
+            "1",
+            "0.01",
+        ));
+    }
+    rig.load_binance(bin_entries);
+    rig.load_okx(okx_entries.clone());
+
+    let mut h = make_harness(
+        Arc::clone(&rig),
+        None,
+        ForceOrderConfig::default(),
+        (960.0, 640.0),
+    );
+    h.pump_until(Duration::from_secs(3), |_| {
+        rig.has_channel(&rig.binance_perp_route) && rig.has_channel(&rig.okx_swap_route)
+    });
+    h.pump_until_idle(40);
+
+    open_symbol_picker_from_toolbar(&mut h);
+    {
+        let picker = widget_ref(&h).symbol_picker().expect("picker open");
+        assert!((h.rect_of(picker.modal_root()).size.width.value() - 760.0).abs() <= 1.0);
+        assert_eq!(picker.total_available_count(), 2_200);
+        assert_eq!(picker.total_selected_count(), 0);
+        assert_eq!(h.window().focused_node(), Some(picker.right_search_node()));
+        assert_eq!(picker.left_highlighted(), None);
+        assert_eq!(picker.right_highlighted(), None);
+        assert!(h.window().children(picker.left_items_col()).len() <= 24);
+        assert!(h.window().children(picker.right_items_col()).len() <= 24);
+    }
+
+    h.key_tap(KeyCode::Enter, Modifiers::empty());
+    h.pump_until_idle(20);
+    assert_eq!(
+        widget_ref(&h)
+            .symbol_picker()
+            .unwrap()
+            .total_selected_count(),
+        0
+    );
+
+    h.type_text("sym001 usdc");
+    h.pump_until_idle(40);
+    {
+        let picker = widget_ref(&h).symbol_picker().expect("picker open");
+        assert_eq!(picker.right_highlighted(), None);
+        assert!(picker.right_count() > 0 && picker.right_count() < 200);
+    }
+
+    h.key_tap(KeyCode::ArrowDown, Modifiers::empty());
+    h.pump_until_idle(20);
+    assert_eq!(
+        widget_ref(&h).symbol_picker().unwrap().right_highlighted(),
+        Some(0)
+    );
+    h.key_tap(KeyCode::ArrowUp, Modifiers::empty());
+    h.pump_until_idle(20);
+    let expected_last = widget_ref(&h).symbol_picker().unwrap().right_count() - 1;
+    assert_eq!(
+        widget_ref(&h).symbol_picker().unwrap().right_highlighted(),
+        Some(expected_last)
+    );
+    h.key_tap(KeyCode::ArrowDown, Modifiers::empty());
+    h.pump_until_idle(20);
+    assert_eq!(
+        widget_ref(&h).symbol_picker().unwrap().right_highlighted(),
+        Some(0)
+    );
+    h.key_tap(KeyCode::Enter, Modifiers::empty());
+    h.pump_until_idle(20);
+    assert_eq!(
+        widget_ref(&h)
+            .symbol_picker()
+            .unwrap()
+            .total_selected_count(),
+        1
+    );
+    assert_eq!(
+        widget_ref(&h).symbol_picker().unwrap().right_highlighted(),
+        None
+    );
+
+    let add_matches_btn = widget_ref(&h)
+        .symbol_picker()
+        .unwrap()
+        .add_matches_btn_node();
+    h.click_node(add_matches_btn);
+    h.pump_until_idle(40);
+    let added_total = widget_ref(&h)
+        .symbol_picker()
+        .unwrap()
+        .total_selected_count();
+    assert!(added_total > 1);
+
+    let mut next_okx = okx_entries;
+    next_okx.push(okx_linear_swap_listing(
+        "NEWLIVE-USDT-SWAP",
+        "NEWLIVE",
+        "USDT",
+        "0.01",
+        "1",
+        "0.01",
+    ));
+    rig.load_okx(next_okx);
+    h.pump_until(Duration::from_secs(3), |harness| {
+        harness
+            .visible_texts()
+            .iter()
+            .any(|t| t.contains("NEWLIVE") || widget_ref(harness).symbol_picker().is_some())
+    });
+    h.pump_until_idle(40);
+    {
+        let picker = widget_ref(&h).symbol_picker().expect("picker open");
+        assert_eq!(picker.total_selected_count(), added_total);
+        assert_eq!(picker.total_available_count(), 2_201 - added_total);
+    }
+
+    let cancel_btn = widget_ref(&h).symbol_picker().unwrap().cancel_btn_node();
+    h.click_node(cancel_btn);
+    h.pump_until_idle(60);
+    assert!(widget_ref(&h).symbol_picker().is_none());
+    assert!(widget_ref(&h).config().selected_symbols.is_empty());
+
+    open_symbol_picker_from_toolbar(&mut h);
+    h.type_text("newlive");
+    h.pump_until_idle(40);
+    h.key_tap(KeyCode::ArrowDown, Modifiers::empty());
+    h.key_tap(KeyCode::Enter, Modifiers::empty());
+    h.pump_until_idle(20);
+    assert_eq!(
+        widget_ref(&h).symbol_picker().unwrap().draft_selected(),
+        vec![sym("NEWLIVE/USDT:USDT")]
+    );
+    h.key_tap(KeyCode::Escape, Modifiers::empty());
+    h.pump_until_idle(60);
+    assert!(widget_ref(&h).symbol_picker().is_none());
+    assert!(widget_ref(&h).config().selected_symbols.is_empty());
+
+    open_symbol_picker_from_toolbar(&mut h);
+    h.type_text("newlive");
+    h.pump_until_idle(40);
+    h.key_tap(KeyCode::ArrowDown, Modifiers::empty());
+    h.key_tap(KeyCode::Enter, Modifiers::empty());
+    h.pump_until_idle(20);
+    let subs_before_confirm_bin = rig.subscribe_count(&rig.binance_perp_route);
+    let subs_before_confirm_okx = rig.subscribe_count(&rig.okx_swap_route);
+    let confirm_btn = widget_ref(&h).symbol_picker().unwrap().confirm_btn_node();
+    h.click_node(confirm_btn);
+    h.pump_until_idle(80);
+    assert!(widget_ref(&h).symbol_picker().is_none());
+    assert_eq!(
+        widget_ref(&h).config().selected_symbols,
+        vec![sym("NEWLIVE/USDT:USDT")]
+    );
+    assert_eq!(
+        rig.subscribe_count(&rig.binance_perp_route),
+        subs_before_confirm_bin
+    );
+    assert_eq!(
+        rig.subscribe_count(&rig.okx_swap_route),
+        subs_before_confirm_okx
+    );
+}
+
+#[test]
 fn multi_venue_multi_coin_min_notional_filtering_and_no_reconnect() {
     let rig = Arc::new(FakeForceOrderRig::new());
     let bin_btc = binance_perp_listing("BTCUSDT", "BTC", "USDT", "0.1", "0.001");
@@ -1092,13 +2121,14 @@ fn multi_venue_multi_coin_min_notional_filtering_and_no_reconnect() {
     });
     h.pump_until_idle(80);
 
-    let venue_btn = widget_ref(&h).venue_btn_node();
-    h.click_node(venue_btn);
+    open_filter_popover(&mut h);
+    let venue_sel = widget_ref(&h)
+        .filter_popover_venue_select()
+        .expect("venue select");
+    h.click_node(venue_sel.root());
     h.pump_until_idle(40);
-    assert!(widget_ref(&h).active_popup_root().is_some());
-    h.click_text("OKX");
+    h.click_a11y(accesskit::Role::ListBoxOption, "Binance");
     h.pump_until_idle(40);
-    assert!(widget_ref(&h).active_popup_root().is_some());
     assert_not_contains_text(h.window(), "SOL/USDT:USDT");
     assert_contains_text(h.window(), "BTC/USDT:USDT");
     assert_eq!(
@@ -1111,32 +2141,126 @@ fn multi_venue_multi_coin_min_notional_filtering_and_no_reconnect() {
     h.pump_frames(6, 16.6);
     assert_contains_text(h.window(), "BTC/USDT:USDT");
 
-    h.click_text("Select all venues");
-    h.pump_until_idle(40);
-    assert_contains_text(h.window(), "SOL/USDT:USDT");
     h.key_tap(KeyCode::Escape, Modifiers::empty());
     h.pump_until_idle(40);
+    h.click_a11y(accesskit::Role::Button, "Clear selection");
+    h.pump_until_idle(40);
+    assert_contains_text(h.window(), "SOL/USDT:USDT");
 
-    let search_node = widget_ref(&h).search_text_node();
-    h.click_node(search_node);
-    h.type_text("btc, sol");
+    let notional_sel = widget_ref(&h)
+        .filter_popover_notional_select()
+        .expect("notional select");
+    h.click_node(notional_sel.root());
+    h.pump_frames(6, 16.6);
+    h.click_a11y(accesskit::Role::ListBoxOption, "≥$10K");
     h.pump_frames(6, 16.6);
     assert_contains_text(h.window(), "BTC/USDT:USDT");
     assert_contains_text(h.window(), "SOL/USDT:USDT");
     assert_not_contains_text(h.window(), "ETH/USDT:USDT");
+}
 
-    let clear_btn = widget_ref(&h).clear_coin_btn_node();
-    h.click_node(clear_btn);
-    h.pump_frames(6, 16.6);
-    assert_contains_text(h.window(), "ETH/USDT:USDT");
+#[test]
+fn row_context_menu_filter_symbol_and_venue_pruning() {
+    let rig = Arc::new(FakeForceOrderRig::new());
+    let bin_btc = binance_perp_listing("BTCUSDT", "BTC", "USDT", "0.1", "0.001");
+    let bin_sol_usdc = binance_perp_listing("SOLUSDC", "SOL", "USDC", "0.01", "0.1");
+    let okx_eth = okx_linear_swap_listing("ETH-USDT-SWAP", "ETH", "USDT", "0.01", "1", "0.1");
+    rig.load_binance(vec![bin_btc.clone(), bin_sol_usdc.clone()]);
+    rig.load_okx(vec![okx_eth.clone()]);
 
-    let notional_btn = widget_ref(&h).notional_btn_node();
-    h.click_node(notional_btn);
-    h.pump_frames(6, 16.6);
-    h.click_text("≥$10K");
-    h.pump_frames(6, 16.6);
-    assert_contains_text(h.window(), "BTC/USDT:USDT");
-    assert_contains_text(h.window(), "SOL/USDT:USDT");
+    let mut h = make_harness(
+        Arc::clone(&rig),
+        None,
+        ForceOrderConfig {
+            selected_symbols: vec![sym("SOL/USDC:USDC"), sym("ETH/USDT:USDT")],
+            ..ForceOrderConfig::default()
+        },
+        (560.0, 400.0),
+    );
+    h.pump_until(Duration::from_secs(3), |_| {
+        rig.has_channel(&rig.binance_perp_route) && rig.has_channel(&rig.okx_swap_route)
+    });
+
+    rig.push_force_order(
+        &rig.binance_perp_route,
+        &bin_sol_usdc.key,
+        PositionSide::Long,
+        "150.00",
+        "100.0",
+        1_700_000_001_000,
+    );
+    rig.push_force_order(
+        &rig.okx_swap_route,
+        &okx_eth.key,
+        PositionSide::Short,
+        "3200.00",
+        "500",
+        1_700_000_002_000,
+    );
+    h.pump_until(Duration::from_secs(3), |harness| {
+        harness
+            .visible_texts()
+            .iter()
+            .any(|t| t.contains("ETH/USDT:USDT"))
+    });
+    h.pump_until_idle(80);
+
+    let slot_rect = h.rect_of(widget_ref(&h).lane_slot_node(StreamLane::Primary));
+    let cx = slot_rect.origin.x.value() + slot_rect.size.width.value() * 0.5;
+    let cy = slot_rect.origin.y.value() + 14.0;
+
+    right_click(&mut h, cx, cy);
+    h.pump_until_idle(60);
+    h.click_text("Only venue: OKX");
+    h.pump_until_idle(80);
+    assert_eq!(widget_ref(&h).config().selected_venues, vec![VenueId::Okx]);
+    assert_eq!(
+        widget_ref(&h).config().selected_symbols,
+        vec![sym("ETH/USDT:USDT")]
+    );
+    assert_not_contains_text(h.window(), "SOL/USDC:USDC");
+
+    right_click(&mut h, cx, cy);
+    h.pump_until_idle(60);
+    h.click_text("Clear all filters");
+    h.pump_until_idle(80);
+    assert!(widget_ref(&h).config().selected_venues.is_empty());
+    assert!(widget_ref(&h).config().selected_symbols.is_empty());
+    assert_contains_text(h.window(), "SOL/USDC:USDC");
+
+    rig.push_force_order(
+        &rig.binance_perp_route,
+        &bin_btc.key,
+        PositionSide::Long,
+        "68000.0",
+        "1.000",
+        1_700_000_003_000,
+    );
+    h.pump_until(Duration::from_secs(3), |harness| {
+        harness
+            .visible_texts()
+            .iter()
+            .any(|t| t.contains("BTC/USDT:USDT"))
+    });
+    h.pump_until_idle(80);
+
+    right_click(&mut h, cx, cy);
+    h.pump_until_idle(60);
+    h.click_text("Copy symbol");
+    h.pump_until_idle(60);
+    assert_eq!(
+        h.spy.clipboard(),
+        vec![SmolStr::new_static("BTC/USDT:USDT")]
+    );
+
+    right_click(&mut h, cx, cy);
+    h.pump_until_idle(60);
+    h.click_text("Filter symbol: BTC/USDT:USDT");
+    h.pump_until_idle(80);
+    assert_eq!(
+        widget_ref(&h).config().selected_symbols,
+        vec![sym("BTC/USDT:USDT")]
+    );
     assert_not_contains_text(h.window(), "ETH/USDT:USDT");
 }
 
@@ -1367,10 +2491,13 @@ fn scroll_anchor_jump_pill_hover_card_context_menu_and_clipboard() {
 
     right_click(&mut h, cx, cy);
     h.pump_until_idle(40);
-    h.click_text("Filter coin: ETH");
+    h.click_text("Filter symbol: ETH/USDT:USDT");
     h.pump_frames(6, 16.6);
     assert!(widget_ref(&h).context_menu_target().is_none());
-    assert_eq!(widget_ref(&h).config().coin_filter, "ETH");
+    assert_eq!(
+        widget_ref(&h).config().selected_symbols,
+        vec![sym("ETH/USDT:USDT")]
+    );
     assert_not_contains_text(h.window(), "BTC/USDT:USDT");
 
     right_click(&mut h, cx, cy);
@@ -1378,7 +2505,7 @@ fn scroll_anchor_jump_pill_hover_card_context_menu_and_clipboard() {
     h.click_text("Clear all filters");
     h.pump_frames(6, 16.6);
     assert!(widget_ref(&h).context_menu_target().is_none());
-    assert!(widget_ref(&h).config().coin_filter.is_empty());
+    assert!(widget_ref(&h).config().selected_symbols.is_empty());
     assert_contains_text(h.window(), "BTC/USDT:USDT");
 
     right_click(&mut h, cx, cy);
@@ -1386,10 +2513,7 @@ fn scroll_anchor_jump_pill_hover_card_context_menu_and_clipboard() {
     h.click_text("Only venue: OKX");
     h.pump_frames(6, 16.6);
     assert!(widget_ref(&h).context_menu_target().is_none());
-    assert_eq!(
-        widget_ref(&h).config().excluded_venues,
-        vec![VenueId::Binance]
-    );
+    assert_eq!(widget_ref(&h).config().selected_venues, vec![VenueId::Okx]);
     assert_not_contains_text(h.window(), "BTC/USDT:USDT");
     assert_contains_text(h.window(), "ETH/USDT:USDT");
 }
@@ -1550,13 +2674,18 @@ fn audio_alerts_respect_toggle_threshold_filters_and_side_tones() {
     });
     assert!(sound.snapshot().is_empty());
 
-    let venue_btn = widget_ref(&h).venue_btn_node();
-    h.click_node(venue_btn);
-    h.pump_until_idle(80);
-    h.click_text("OKX");
-    h.pump_until_idle(80);
+    open_filter_popover(&mut h);
+    let venue_sel = widget_ref(&h)
+        .filter_popover_venue_select()
+        .expect("venue select");
+    h.click_node(venue_sel.root());
+    h.pump_until_idle(40);
+    h.click_a11y(accesskit::Role::ListBoxOption, "Binance");
+    h.pump_until_idle(40);
     h.key_tap(KeyCode::Escape, Modifiers::empty());
-    h.pump_until_idle(80);
+    h.pump_until_idle(20);
+    h.key_tap(KeyCode::Escape, Modifiers::empty());
+    h.pump_until_idle(40);
 
     rig.push_force_order(
         &rig.okx_swap_route,
@@ -1641,7 +2770,7 @@ fn unloaded_retry_spot_isolation_locale_timezone_and_warm_cache() {
     h.set_language(Locale::ZhCn);
     h.pump_until_idle(80);
     assert_contains_text(h.window(), "价值");
-    assert_contains_text(h.window(), "全部所");
+    assert_contains_text(h.window(), "数量");
     h.run_standard_ui_gates();
 
     h.set_time_zone(UtcOffset::from_hms(8, 0, 0).expect("utc+8"));
@@ -1677,281 +2806,83 @@ fn unloaded_retry_spot_isolation_locale_timezone_and_warm_cache() {
     assert_eq!(widget_ref(&h).flash_triggers_total(), triggers_before);
 }
 
-fn is_descendant(window: &ui::app::Window, mut node: NodeId, ancestor: NodeId) -> bool {
-    loop {
-        if node == ancestor {
-            return true;
-        }
-        let Some(parent) = window.parent(node) else {
-            return false;
-        };
-        node = parent;
-    }
-}
-
 #[test]
-fn mode_segmented_in_body_toolbar_and_narrow_search_collapse_matrix() {
+fn theme_locale_switch_and_unmount_zero_orphan_overlays() {
     let rig = Arc::new(FakeForceOrderRig::new());
     let bin_btc = binance_perp_listing("BTCUSDT", "BTC", "USDT", "0.1", "0.001");
-    let bin_eth = binance_perp_listing("ETHUSDT", "ETH", "USDT", "0.01", "0.01");
-    rig.load_binance(vec![bin_btc.clone(), bin_eth.clone()]);
+    let okx_eth = okx_linear_swap_listing("ETH-USDT-SWAP", "ETH", "USDT", "0.01", "1", "0.1");
+    rig.load_binance(vec![bin_btc]);
+    rig.load_okx(vec![okx_eth]);
 
     let mut h = make_harness(
         Arc::clone(&rig),
         None,
         ForceOrderConfig::default(),
-        (560.0, 480.0),
+        (900.0, 620.0),
     );
     h.pump_until(Duration::from_secs(3), |_| {
-        rig.has_channel(&rig.binance_perp_route)
+        rig.has_channel(&rig.binance_perp_route) && rig.has_channel(&rig.okx_swap_route)
     });
-    rig.push_force_order(
-        &rig.binance_perp_route,
-        &bin_btc.key,
-        PositionSide::Short,
-        "68000.0",
-        "1.000",
-        1_700_000_001_000,
-    );
-    rig.push_force_order(
-        &rig.binance_perp_route,
-        &bin_eth.key,
-        PositionSide::Long,
-        "3200.00",
-        "10.00",
-        1_700_000_002_000,
-    );
-    h.pump_until(Duration::from_secs(3), |harness| {
-        harness
-            .visible_texts()
-            .iter()
-            .any(|t| t.contains("ETH/USDT:USDT"))
-    });
-    h.pump_until_idle(60);
+    h.pump_until_idle(40);
+    let base_nodes = h.dom_nodes().len();
 
-    for locale in [Locale::En, Locale::ZhCn] {
-        h.set_language(locale);
-        h.resize(560.0, 480.0);
-        h.pump_until_idle(60);
+    open_filter_popover(&mut h);
+    let venue_sel = widget_ref(&h)
+        .filter_popover_venue_select()
+        .expect("venue select");
+    h.click_node(venue_sel.root());
+    h.pump_until_idle(40);
+    assert!(venue_sel.is_open());
 
-        let theme = {
-            let (_, reactive) = h.headless.window_and_reactive_mut(h.win).unwrap();
-            h.host.current_theme(reactive)
-        };
-        let w = widget_ref(&h);
-        let header_slot = w.header_slot_node();
-        let filter_bar = w.filter_bar_node();
-        let seg_node = w.mode_segmented_node();
-        let search_wrap = w.search_wrap_node();
-        let search_text = w.search_text_node();
-        let venue_btn = w.venue_btn_node();
-        let notional_btn = w.notional_btn_node();
+    h.set_market_scheme(MarketColorScheme::Asia);
+    h.pump_until_idle(40);
+    assert!(!h.window().has_open_popups());
+    assert!(!widget_ref(&h).is_filter_popup_open());
+    assert_eq!(h.dom_nodes().len(), base_nodes);
 
-        assert_eq!(h.window().children(header_slot), vec![w.audio_btn_node()]);
-        assert!(is_descendant(h.window(), seg_node, filter_bar));
-        assert!(!is_descendant(h.window(), seg_node, header_slot));
-        assert_eq!(
-            h.window().a11y_role(seg_node),
-            Some(accesskit::Role::RadioGroup)
-        );
-        for mode in ForceOrderDisplayMode::ALL {
-            let btn = w.mode_button_node(mode);
-            assert_eq!(
-                h.window().a11y_role(btn),
-                Some(accesskit::Role::RadioButton)
-            );
-            assert!(h.window().tooltip(btn).is_some());
-        }
+    open_filter_popover(&mut h);
+    let venue_sel2 = widget_ref(&h)
+        .filter_popover_venue_select()
+        .expect("venue select");
+    h.click_node(venue_sel2.root());
+    h.pump_until_idle(40);
+    assert!(venue_sel2.is_open());
 
-        assert!(w.is_search_visible());
-        let bar_r = h.rect_of(filter_bar);
-        let seg_r = h.rect_of(seg_node);
-        let search_r = h.rect_of(search_wrap);
-        let venue_r = h.rect_of(venue_btn);
-        let notional_r = h.rect_of(notional_btn);
+    h.set_language(Locale::ZhCn);
+    h.pump_until_idle(40);
+    assert!(!h.window().has_open_popups());
+    assert!(!widget_ref(&h).is_filter_popup_open());
+    assert_eq!(h.dom_nodes().len(), base_nodes);
 
-        assert!(seg_r.origin.x.value() + seg_r.size.width.value() < search_r.origin.x.value());
-        assert!(search_r.origin.x.value() + search_r.size.width.value() < venue_r.origin.x.value());
-        assert!(
-            venue_r.origin.x.value() + venue_r.size.width.value() < notional_r.origin.x.value()
-        );
-        assert!(
-            notional_r.origin.x.value() + notional_r.size.width.value()
-                <= bar_r.origin.x.value() + bar_r.size.width.value() + 0.5
-        );
-
-        let base_h = filter_control_height(&theme);
-        let seg_h = base_h;
-        for (name, r, expected_h) in [
-            ("seg", seg_r, seg_h),
-            ("search", search_r, base_h),
-            ("venue", venue_r, base_h),
-            ("notional", notional_r, base_h),
-        ] {
-            assert!(
-                (r.size.height.value() - expected_h).abs() <= 1.0,
-                "{name} height mismatch at locale={locale:?}: r={r:?} expected={expected_h}"
-            );
-            assert!(
-                r.origin.y.value() >= bar_r.origin.y.value() - 0.5
-                    && r.origin.y.value() + r.size.height.value()
-                        <= bar_r.origin.y.value() + bar_r.size.height.value() + 0.5,
-                "{name} clipped vertically: r={r:?} bar={bar_r:?}"
-            );
-        }
-
-        let expected_ph = match locale {
-            Locale::En => "Filter coin (BTC, ETH)",
-            Locale::ZhCn => "筛选币种 (BTC, ETH)",
-        };
-        assert_eq!(
-            h.window()
-                .editor(search_text)
-                .expect("search editor")
-                .placeholder
-                .as_str(),
-            expected_ph
-        );
-        assert_no_visible_text_overlap(h.window());
-
-        h.click_node(search_text);
-        h.pump_frames(4, 16.6);
-        assert_eq!(h.window().focused_node(), Some(search_text));
-
-        h.resize(320.0, 480.0);
-        h.pump_until_idle(40);
-        let w_narrow = widget_ref(&h);
-        assert!(
-            !w_narrow.is_search_visible(),
-            "search must collapse at 320px locale={locale:?}"
-        );
-        assert_ne!(h.window().focused_node(), Some(w_narrow.search_text_node()));
-        let bar_n = h.rect_of(w_narrow.filter_bar_node());
-        let seg_n = h.rect_of(w_narrow.mode_segmented_node());
-        let venue_n = h.rect_of(w_narrow.venue_btn_node());
-        let notional_n = h.rect_of(w_narrow.notional_btn_node());
-        assert!(seg_n.origin.x.value() + seg_n.size.width.value() < venue_n.origin.x.value());
-        assert!(
-            venue_n.origin.x.value() + venue_n.size.width.value() < notional_n.origin.x.value()
-        );
-        assert!(
-            notional_n.origin.x.value() + notional_n.size.width.value()
-                <= bar_n.origin.x.value() + bar_n.size.width.value() + 0.5
-        );
-        assert_no_visible_text_overlap(h.window());
-    }
-
+    open_symbol_picker_from_toolbar(&mut h);
     h.set_language(Locale::En);
-    h.resize(560.0, 480.0);
-    h.pump_until_idle(40);
+    h.pump_until_idle(60);
+    assert!(!h.window().has_open_popups());
+    assert!(widget_ref(&h).symbol_picker().is_none());
+    assert_eq!(h.dom_nodes().len(), base_nodes);
 
-    let search_node = widget_ref(&h).search_text_node();
-    h.click_node(search_node);
-    h.type_text("btc");
-    h.pump_frames(6, 16.6);
-    h.resize(320.0, 480.0);
+    open_filter_popover(&mut h);
+    let pop_root = widget_ref(&h)
+        .filter_popover_root_node()
+        .expect("popover root");
+    let venue_sel3 = widget_ref(&h)
+        .filter_popover_venue_select()
+        .expect("venue select");
+    h.click_node(venue_sel3.root());
     h.pump_until_idle(40);
-    assert!(!widget_ref(&h).is_search_visible());
-    h.resize(560.0, 480.0);
-    h.pump_until_idle(40);
-    assert!(widget_ref(&h).is_search_visible());
-    assert_eq!(widget_ref(&h).config().coin_filter.as_str(), "btc");
-    h.click_node(widget_ref(&h).clear_coin_btn_node());
-    h.pump_until_idle(80);
+    assert!(h.window().has_open_popups());
 
-    let unified_btn = widget_ref(&h).mode_button_node(ForceOrderDisplayMode::Unified);
-    let _ = h
-        .headless
-        .window_mut(h.win)
-        .unwrap()
-        .focus_node(unified_btn, true);
-    h.key_tap(KeyCode::ArrowRight, Modifiers::empty());
+    {
+        let (window, reactive) = h.headless.window_and_reactive_mut(h.win).unwrap();
+        let _ = h
+            .manager
+            .add_workspace("Empty", window, reactive, &h.registry, &h.host)
+            .expect("switch to empty workspace");
+    }
     h.pump_until_idle(40);
-    assert_eq!(
-        widget_ref(&h).config().display_mode,
-        ForceOrderDisplayMode::Split
-    );
-    let theme = {
-        let (_, reactive) = h.headless.window_and_reactive_mut(h.win).unwrap();
-        h.host.current_theme(reactive)
-    };
-    let split_btn = widget_ref(&h).mode_button_node(ForceOrderDisplayMode::Split);
-    let seg_root = h.window().parent(split_btn).unwrap();
-    let capsule = h.window().first_child(seg_root).unwrap();
-    assert_eq!(
-        h.window().visual_style(capsule).unwrap().background,
-        theme.palette.control
-    );
-    let split_r = h.window().node_screen_rect(split_btn);
-    assert_eq!(
-        h.window().node_motion(capsule).rect_override(),
-        Some([
-            split_r.origin.x.0,
-            split_r.origin.y.0,
-            split_r.size.width.0,
-            split_r.size.height.0,
-        ])
-    );
-    assert!(
-        h.window()
-            .visual_style(split_btn)
-            .unwrap()
-            .background
-            .is_transparent()
-    );
-    assert!(
-        h.window()
-            .visual_style(unified_btn)
-            .unwrap()
-            .background
-            .is_transparent()
-    );
-    let split_glyph = widget_ref(&h).mode_glyph_node(ForceOrderDisplayMode::Split);
-    let uni_glyph = widget_ref(&h).mode_glyph_node(ForceOrderDisplayMode::Unified);
-    let split_glyph_r = h.rect_of(split_glyph);
-    assert_eq!(split_glyph_r.size, LogicalSize::new(px(16.0), px(16.0)));
-    let split_chart = h
-        .window()
-        .chart_content(split_glyph)
-        .expect("split glyph chart");
-    let uni_chart = h
-        .window()
-        .chart_content(uni_glyph)
-        .expect("unified glyph chart");
-    let ChartLayer::Bars(split_bars) = &split_chart.layers[0] else {
-        panic!("expected Bars layer for split glyph");
-    };
-    let ChartLayer::Bars(uni_bars) = &uni_chart.layers[0] else {
-        panic!("expected Bars layer for unified glyph");
-    };
-    assert_eq!(split_bars.len(), 8);
-    assert_eq!(uni_bars.len(), 8);
-    assert_eq!(
-        split_bars[0].body_color,
-        theme.market_color(true).with_opacity(1.0)
-    );
-    assert_eq!(
-        split_bars[1].body_color,
-        theme.market_color(false).with_opacity(1.0)
-    );
-    assert_eq!(
-        uni_bars[0].body_color,
-        theme.market_color(true).with_opacity(0.65)
-    );
-    assert_eq!(uni_bars[1].body_color, theme.palette.text_dim);
-
-    h.key_tap(KeyCode::End, Modifiers::empty());
-    h.pump_until_idle(40);
-    assert_eq!(
-        widget_ref(&h).config().display_mode,
-        ForceOrderDisplayMode::LongsOnly
-    );
-    h.key_tap(KeyCode::Home, Modifiers::empty());
-    h.pump_until_idle(40);
-    assert_eq!(
-        widget_ref(&h).config().display_mode,
-        ForceOrderDisplayMode::Unified
-    );
+    assert!(!h.window().has_open_popups());
+    assert!(!h.window().is_alive(pop_root));
+    assert!(h.window().children(h.window().portal_root()).is_empty());
 }
 
 #[test]

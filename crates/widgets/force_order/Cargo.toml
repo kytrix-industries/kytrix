@@ -16,6 +16,7 @@ futures.workspace = true
 i18n.workspace = true
 log.workspace = true
 market_model.workspace = true
+nucleo.workspace = true
 rodio = { workspace = true, features = ["playback"], optional = true }
 rust_decimal.workspace = true
 serde.workspace = true

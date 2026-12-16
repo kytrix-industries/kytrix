@@ -1,10 +1,9 @@
+use ahash::AHashSet;
 use data_core::Decimal;
 use market_model::{PositionSide, VenueId};
 use serde::{Deserialize, Serialize};
 use smol_str::SmolStr;
 use widget::prelude::{WidgetConfig, WidgetConfigSchemaVersion};
-
-const MAX_COIN_FILTER_LEN: usize = 128;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -210,9 +209,9 @@ pub struct ForceOrderConfig {
     #[serde(default)]
     pub display_mode: ForceOrderDisplayMode,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub excluded_venues: Vec<VenueId>,
-    #[serde(default, skip_serializing_if = "SmolStr::is_empty")]
-    pub coin_filter: SmolStr,
+    pub selected_venues: Vec<VenueId>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub selected_symbols: Vec<SmolStr>,
     #[serde(default)]
     pub min_notional: MinNotionalFilter,
     #[serde(default)]
@@ -225,21 +224,97 @@ pub struct ForceOrderConfig {
 
 impl ForceOrderConfig {
     pub fn normalize(&mut self) {
-        self.excluded_venues.sort_unstable();
-        self.excluded_venues.dedup();
-        if self.coin_filter.len() > MAX_COIN_FILTER_LEN {
-            let truncated: String = self.coin_filter.chars().take(MAX_COIN_FILTER_LEN).collect();
-            self.coin_filter = SmolStr::new(truncated);
-        }
+        self.selected_venues.sort_unstable();
+        self.selected_venues.dedup();
+        let mut seen = AHashSet::with_capacity(self.selected_symbols.len());
+        self.selected_symbols.retain_mut(|sym| {
+            let trimmed = sym.trim();
+            if trimmed.is_empty() {
+                return false;
+            }
+            if trimmed.len() != sym.len() {
+                *sym = SmolStr::new(trimmed);
+            }
+            seen.insert(sym.clone())
+        });
+    }
+
+    pub fn active_filter_count(&self) -> usize {
+        usize::from(!self.selected_venues.is_empty())
+            + usize::from(self.min_notional != MinNotionalFilter::All)
+            + usize::from(!self.selected_symbols.is_empty())
     }
 
     pub fn has_active_filters(&self) -> bool {
-        !self.excluded_venues.is_empty()
-            || !self.coin_filter.trim().is_empty()
-            || self.min_notional != MinNotionalFilter::All
+        self.active_filter_count() > 0
     }
 }
 
 impl WidgetConfig for ForceOrderConfig {
     const SCHEMA_VERSION: WidgetConfigSchemaVersion = WidgetConfigSchemaVersion::V1;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn normalize_venues_and_symbols_preserves_newest_first_order() {
+        let mut cfg = ForceOrderConfig {
+            selected_venues: vec![VenueId::Okx, VenueId::Binance, VenueId::Okx],
+            selected_symbols: vec![
+                SmolStr::new_static("  ETH/USDT:USDT "),
+                SmolStr::new_static("   "),
+                SmolStr::new_static("BTC/USDT:USDT"),
+                SmolStr::new_static("ETH/USDT:USDT"),
+                SmolStr::new_static("SOL/USDC:USDC"),
+                SmolStr::new_static(" BTC/USDT:USDT"),
+            ],
+            min_notional: MinNotionalFilter::N10K,
+            ..ForceOrderConfig::default()
+        };
+        cfg.normalize();
+
+        assert_eq!(cfg.selected_venues, vec![VenueId::Binance, VenueId::Okx]);
+        assert_eq!(
+            cfg.selected_symbols,
+            vec![
+                SmolStr::new_static("ETH/USDT:USDT"),
+                SmolStr::new_static("BTC/USDT:USDT"),
+                SmolStr::new_static("SOL/USDC:USDC"),
+            ]
+        );
+        assert_eq!(cfg.active_filter_count(), 3);
+        assert!(cfg.has_active_filters());
+    }
+
+    #[test]
+    fn active_filter_count_and_serde_ignore_legacy_fields() {
+        let mut cfg = ForceOrderConfig::default();
+        assert_eq!(cfg.active_filter_count(), 0);
+        assert!(!cfg.has_active_filters());
+
+        cfg.selected_venues.push(VenueId::Binance);
+        assert_eq!(cfg.active_filter_count(), 1);
+
+        cfg.min_notional = MinNotionalFilter::N1K;
+        assert_eq!(cfg.active_filter_count(), 2);
+
+        cfg.selected_symbols
+            .push(SmolStr::new_static("BTC/USDT:USDT"));
+        assert_eq!(cfg.active_filter_count(), 3);
+
+        let json = serde_json::to_string(&cfg).expect("serialize");
+        let decoded: ForceOrderConfig = serde_json::from_str(&json).expect("deserialize");
+        assert_eq!(decoded, cfg);
+
+        let legacy_json =
+            r#"{"excluded_venues":["okx"],"coin_filter":"BTC,ETH","min_notional":"n50_k"}"#;
+        let from_legacy: ForceOrderConfig =
+            serde_json::from_str(legacy_json).expect("deserialize legacy");
+        assert!(from_legacy.selected_venues.is_empty());
+        assert!(from_legacy.selected_symbols.is_empty());
+        assert_eq!(from_legacy.min_notional, MinNotionalFilter::N50K);
+        assert_eq!(from_legacy.active_filter_count(), 1);
+    }
 }

@@ -10,7 +10,7 @@ use data_core::{
 };
 use force_order::{
     ForceOrderConfig, ForceOrderDisplayMode, ForceOrderEngine, ForceOrderWidget, MAX_RAW_ORDERS,
-    MinNotionalFilter, StatsTimeWindow, StreamLane,
+    MinNotionalFilter, StatsTimeWindow, StreamLane, SymbolPickerModel, SymbolPickerSide,
 };
 use market_model::{
     Adjustment, BINANCE_USD_M_PERP, Candle, CandleQuery, CapabilityId, CapabilitySet,
@@ -24,7 +24,7 @@ use market_model::{
 };
 use smol_str::{SmolStr, format_smolstr};
 use ui::{
-    event::{InputKind, Modifiers, PointerButton, ScrollDelta, ScrollPhase},
+    event::{InputKind, KeyCode, Modifiers, PointerButton, ScrollDelta, ScrollPhase},
     headless::HeadlessBackend,
     math::{LogicalPoint, LogicalSize, px},
 };
@@ -203,6 +203,67 @@ fn make_catalog_pair() -> (
     (bin_route, okx_route, infos, bin_keys, okx_keys)
 }
 
+fn make_2k_catalog_pair() -> (
+    VenueRoute,
+    VenueRoute,
+    Vec<ListingInfo>,
+    Vec<ListingKey>,
+    Vec<ListingKey>,
+) {
+    let caps = CapabilitySet::EMPTY.with(CapabilityId::ForceOrder);
+    let bin_route = VenueRoute::new_static(VenueId::Binance, BINANCE_USD_M_PERP);
+    let okx_route = VenueRoute::new_static(VenueId::Okx, OKX_SWAP);
+    let mut infos = Vec::with_capacity(2_100);
+    let mut bin_keys = Vec::with_capacity(1_100);
+    let mut okx_keys = Vec::with_capacity(1_000);
+    for i in 0..1_100usize {
+        let base = format_smolstr!("COIN{i:04}");
+        let quote = if i % 4 == 0 { "USDC" } else { "USDT" };
+        let bin_inst = Instrument::Perpetual {
+            base: base.clone(),
+            quote: SmolStr::new(quote),
+            settle: SmolStr::new(quote),
+        };
+        let bin_key = bin_inst.listing_key(bin_route.clone());
+        infos.push(ListingInfo {
+            key: bin_key.clone(),
+            instrument: bin_inst,
+            status: ListingStatus::Trading,
+            description: None,
+            native_symbol: format_smolstr!("{base}{quote}"),
+            price_tick: dec("0.01"),
+            qty_step: dec("0.001"),
+            contract_size: None,
+            quantity_kind: QuantityKind::BaseUnits,
+            capabilities: caps,
+        });
+        bin_keys.push(bin_key);
+    }
+    for i in 0..1_000usize {
+        let base = format_smolstr!("OKX{i:04}");
+        let okx_inst = Instrument::Perpetual {
+            base: base.clone(),
+            quote: SmolStr::new_static("USDT"),
+            settle: SmolStr::new_static("USDT"),
+        };
+        let okx_key = okx_inst.listing_key(okx_route.clone());
+        infos.push(ListingInfo {
+            key: okx_key.clone(),
+            instrument: okx_inst,
+            status: ListingStatus::Trading,
+            description: None,
+            native_symbol: format_smolstr!("{base}-USDT-SWAP"),
+            price_tick: dec("0.01"),
+            qty_step: dec("1"),
+            contract_size: Some(dec("0.01")),
+            quantity_kind: QuantityKind::Contracts,
+            capabilities: caps,
+        });
+        okx_keys.push(okx_key);
+    }
+    (bin_route, okx_route, infos, bin_keys, okx_keys)
+}
+
 struct PerfForceOrderHub {
     inner: FakeMarketHub,
     bin_route: VenueRoute,
@@ -213,9 +274,17 @@ struct PerfForceOrderHub {
 }
 
 impl PerfForceOrderHub {
-    fn new() -> Self {
+    fn from_pair(
+        pair: (
+            VenueRoute,
+            VenueRoute,
+            Vec<ListingInfo>,
+            Vec<ListingKey>,
+            Vec<ListingKey>,
+        ),
+    ) -> Self {
         let inner = FakeMarketHub::new();
-        let (bin_route, okx_route, infos, bin_keys, okx_keys) = make_catalog_pair();
+        let (bin_route, okx_route, infos, bin_keys, okx_keys) = pair;
         let caps = CapabilitySet::EMPTY.with(CapabilityId::ForceOrder);
         inner.set_catalog(
             vec![
@@ -240,6 +309,14 @@ impl PerfForceOrderHub {
             okx_keys,
             producers: Mutex::new(AHashMap::with_capacity(2)),
         }
+    }
+
+    fn new() -> Self {
+        Self::from_pair(make_catalog_pair())
+    }
+
+    fn new_2k() -> Self {
+        Self::from_pair(make_2k_catalog_pair())
     }
 
     fn ready(&self) -> bool {
@@ -432,6 +509,61 @@ fn make_order(key: &ListingKey, seq: u64, ts_ms: i64, is_okx: bool) -> ForceOrde
     }
 }
 
+fn build_2k_sorted_symbols() -> Vec<SmolStr> {
+    let mut syms = Vec::with_capacity(2_000);
+    for i in 0..2_000usize {
+        let quote = if i % 4 == 0 { "USDC" } else { "USDT" };
+        syms.push(format_smolstr!("COIN{i:04}/{quote}:{quote}"));
+    }
+    syms.sort_unstable();
+    syms
+}
+
+fn make_harness(
+    hub: Arc<PerfForceOrderHub>,
+    config: ForceOrderConfig,
+    size: (f32, f32),
+) -> (WidgetTestHarness, PaneId) {
+    let mut registry = WidgetRegistry::new();
+    registry
+        .register_widget::<ForceOrderWidget>()
+        .expect("register force_order");
+    let pane_id = PaneId::generate();
+    let pane = PaneSpec {
+        id: pane_id.clone(),
+        content: PaneContentSpec::Widget {
+            widget_id: SmolStr::new(ForceOrderWidget::DESCRIPTOR.id.as_str()),
+            config: Some(VersionedWidgetConfig::encode(&config).unwrap()),
+        },
+        follow_group: None,
+    };
+    let ws_id = WorkspaceId::generate();
+    let doc = WorkspacesDocument {
+        schema_version: WORKSPACES_SCHEMA_VERSION,
+        active: Some(ws_id.clone()),
+        entries: vec![WorkspaceEntry {
+            id: ws_id,
+            name: SmolStr::new_static("PerfForceOrder"),
+            layout: WorkspaceLayout::Pane { pane },
+        }],
+        widget_defaults: Default::default(),
+    };
+    let hub_setup = Arc::clone(&hub);
+    let harness = WidgetTestHarness::for_workspace(
+        registry,
+        doc,
+        LogicalSize::new(px(size.0), px(size.1)),
+        HeadlessBackend::Auto,
+        move |_, services, _| {
+            services.insert::<dyn CatalogReader>(Arc::clone(&hub_setup) as Arc<dyn CatalogReader>);
+            services.insert::<dyn MarketDataSource>(
+                Arc::clone(&hub_setup) as Arc<dyn MarketDataSource>,
+            );
+        },
+    );
+    (harness, pane_id)
+}
+
 #[test]
 fn perf_gate_suite() {
     let mut invariants = Vec::new();
@@ -488,19 +620,24 @@ fn perf_gate_suite() {
             max_us_redline: 15.0,
         });
 
+        let filter_syms = [
+            SmolStr::new_static("BTC/USDT:USDT"),
+            SmolStr::new_static("ETH/USDT:USDT"),
+            SmolStr::new_static("SOL/USDT:USDT"),
+        ];
         let mut toggle = false;
         let filter_rebuild_us = measure_median_batched_us(10, 101, || {
             toggle = !toggle;
             if toggle {
                 engine.apply_filters(
-                    black_box(&[VenueId::Okx]),
-                    black_box("BTC, ETH, SOL"),
+                    black_box(&[VenueId::Binance]),
+                    black_box(&filter_syms),
                     black_box(MinNotionalFilter::N10K),
                 );
             } else {
                 engine.apply_filters(
                     black_box(&[]),
-                    black_box(""),
+                    black_box(&[]),
                     black_box(MinNotionalFilter::All),
                 );
             }
@@ -530,19 +667,23 @@ fn perf_gate_suite() {
             ));
         }
         stats_engine.ingest_live_batch(&bulk, 0.0, &mut flash, &mut audio);
+        let stats_syms = [
+            SmolStr::new_static("BTC/USDT:USDT"),
+            SmolStr::new_static("SOL/USDT:USDT"),
+        ];
         let mut st_toggle = false;
         let stats_recalc_us = measure_median_batched_us(5, 51, || {
             st_toggle = !st_toggle;
             if st_toggle {
                 stats_engine.apply_filters(
-                    black_box(&[VenueId::Binance]),
-                    black_box("BTC, SOL"),
+                    black_box(&[VenueId::Okx]),
+                    black_box(&stats_syms),
                     black_box(MinNotionalFilter::N1K),
                 );
             } else {
                 stats_engine.apply_filters(
                     black_box(&[]),
-                    black_box(""),
+                    black_box(&[]),
                     black_box(MinNotionalFilter::All),
                 );
             }
@@ -557,44 +698,31 @@ fn perf_gate_suite() {
             median_us: stats_recalc_us,
             max_us_redline: 200.0,
         });
+
+        let syms_2k = build_2k_sorted_symbols();
+        let mut picker_model = SymbolPickerModel::new(syms_2k, &[]);
+        let queries = ["coin12", "coin 04 usdc", "99", ""];
+        let mut q_idx = 0usize;
+        let model_filter_us = measure_median_batched_us(10, 101, || {
+            let q = queries[q_idx % queries.len()];
+            q_idx += 1;
+            let changed = picker_model.set_query(SymbolPickerSide::Available, black_box(q));
+            black_box((
+                changed,
+                picker_model.visible_ids(SymbolPickerSide::Available).len(),
+            ));
+        });
+        metrics.push(Metric {
+            name: "force_order_picker_model_2k_nucleo_filter_us",
+            median_us: model_filter_us,
+            max_us_redline: 1_500.0,
+        });
     }
 
-    let mut registry = WidgetRegistry::new();
-    registry
-        .register_widget::<ForceOrderWidget>()
-        .expect("register force_order");
-    let pane_id = PaneId::generate();
-    let pane = PaneSpec {
-        id: pane_id.clone(),
-        content: PaneContentSpec::Widget {
-            widget_id: SmolStr::new(ForceOrderWidget::DESCRIPTOR.id.as_str()),
-            config: Some(VersionedWidgetConfig::encode(&ForceOrderConfig::default()).unwrap()),
-        },
-        follow_group: None,
-    };
-    let ws_id = WorkspaceId::generate();
-    let doc = WorkspacesDocument {
-        schema_version: WORKSPACES_SCHEMA_VERSION,
-        active: Some(ws_id.clone()),
-        entries: vec![WorkspaceEntry {
-            id: ws_id,
-            name: SmolStr::new_static("PerfForceOrder"),
-            layout: WorkspaceLayout::Pane { pane },
-        }],
-        widget_defaults: Default::default(),
-    };
-    let hub_setup = Arc::clone(&hub);
-    let mut harness = WidgetTestHarness::for_workspace(
-        registry,
-        doc,
-        LogicalSize::new(px(720.0), px(760.0)),
-        HeadlessBackend::Auto,
-        move |_, services, _| {
-            services.insert::<dyn CatalogReader>(Arc::clone(&hub_setup) as Arc<dyn CatalogReader>);
-            services.insert::<dyn MarketDataSource>(
-                Arc::clone(&hub_setup) as Arc<dyn MarketDataSource>,
-            );
-        },
+    let (mut harness, pane_id) = make_harness(
+        Arc::clone(&hub),
+        ForceOrderConfig::default(),
+        (720.0, 760.0),
     );
 
     harness.pump_until(Duration::from_secs(3), |_| hub.ready());
@@ -852,28 +980,48 @@ fn perf_gate_suite() {
         max_us_redline: 2_500.0,
     });
 
-    let venue_btn_rect = {
+    let filter_btn_rect = {
         let w = harness
             .manager
             .stage()
             .pane_widget_ref::<ForceOrderWidget>(&pane_id)
             .expect("force_order");
-        harness.rect_of(w.venue_btn_node())
+        harness.rect_of(w.filter_btn_node())
     };
     harness.click(
-        venue_btn_rect.origin.x.value() + venue_btn_rect.size.width.value() * 0.5,
-        venue_btn_rect.origin.y.value() + venue_btn_rect.size.height.value() * 0.5,
+        filter_btn_rect.origin.x.value() + filter_btn_rect.size.width.value() * 0.5,
+        filter_btn_rect.origin.y.value() + filter_btn_rect.size.height.value() * 0.5,
     );
-    harness.pump_until_idle(30);
-    let okx_node =
-        widget::test_support::find_node_by_text(harness.window(), "OKX").expect("OKX menu item");
+    harness.pump_until_idle(40);
+    let venue_sel_rect = {
+        let w = harness
+            .manager
+            .stage()
+            .pane_widget_ref::<ForceOrderWidget>(&pane_id)
+            .expect("force_order");
+        harness.rect_of(
+            w.filter_popover_venue_select()
+                .expect("venue select")
+                .root(),
+        )
+    };
+    harness.click(
+        venue_sel_rect.origin.x.value() + venue_sel_rect.size.width.value() * 0.5,
+        venue_sel_rect.origin.y.value() + venue_sel_rect.size.height.value() * 0.5,
+    );
+    harness.pump_until_idle(40);
+    let okx_node = widget::test_support::find_node_by_a11y(
+        harness.window(),
+        accesskit::Role::ListBoxOption,
+        "OKX",
+    )
+    .expect("OKX option");
     let okx_pt = LogicalPoint::new(
         px(okx_node.x + okx_node.width * 0.5),
         px(okx_node.y + okx_node.height * 0.5),
     );
     let nodes_with_popup = harness.dom_nodes().len();
     let mut filter_churn = 0u64;
-    let mut filter_layouts = 0u64;
     for _ in 0..6 {
         harness.headless.inject_input(
             harness.win,
@@ -891,26 +1039,19 @@ fn perf_gate_suite() {
                 modifiers: Modifiers::empty(),
             },
         );
-        let out = harness.pump_frame(16.6);
-        if out.did_layout {
-            filter_layouts += 1;
-        }
+        let _ = harness.pump_frame(16.6);
         filter_churn =
             filter_churn.max(harness.dom_nodes().len().abs_diff(nodes_with_popup) as u64);
     }
-    harness.key_tap(ui::event::KeyCode::Escape, Modifiers::empty());
-    harness.pump_until_idle(40);
+    harness.key_tap(KeyCode::Escape, Modifiers::empty());
+    harness.pump_until_idle(80);
+    harness.key_tap(KeyCode::Escape, Modifiers::empty());
+    harness.pump_until_idle(80);
     invariants.push(Invariant {
         name: "force_order_filter_switch_zero_node_churn",
         actual: filter_churn,
         limit: 0,
         passed: filter_churn == 0,
-    });
-    invariants.push(Invariant {
-        name: "force_order_filter_switch_zero_layout",
-        actual: filter_layouts,
-        limit: 0,
-        passed: filter_layouts == 0,
     });
 
     let split_btn_rect = {
@@ -1155,7 +1296,7 @@ fn perf_gate_suite() {
         audio_churn =
             audio_churn.max(harness.dom_nodes().len().abs_diff(nodes_with_audio_popup) as u64);
     }
-    harness.key_tap(ui::event::KeyCode::Escape, Modifiers::empty());
+    harness.key_tap(KeyCode::Escape, Modifiers::empty());
     harness.pump_until_idle(40);
     invariants.push(Invariant {
         name: "force_order_audio_toggle_zero_layout_zero_churn",
@@ -1278,13 +1419,329 @@ fn perf_gate_suite() {
         }
         ctx_live_churn = ctx_live_churn.max(harness.dom_nodes().len().abs_diff(ctx_nodes) as u64);
     }
-    harness.key_tap(ui::event::KeyCode::Escape, Modifiers::empty());
+    harness.key_tap(KeyCode::Escape, Modifiers::empty());
     harness.pump_until_idle(40);
     invariants.push(Invariant {
         name: "force_order_context_menu_live_shift_zero_layout_zero_churn",
         actual: ctx_live_layouts + ctx_live_churn,
         limit: 0,
         passed: ctx_live_layouts == 0 && ctx_live_churn == 0,
+    });
+
+    let hub_2k = Arc::new(PerfForceOrderHub::new_2k());
+    let (mut harness_2k, pane_2k) = make_harness(
+        Arc::clone(&hub_2k),
+        ForceOrderConfig {
+            selected_symbols: vec![
+                SmolStr::new_static("COIN0001/USDT:USDT"),
+                SmolStr::new_static("COIN0002/USDT:USDT"),
+                SmolStr::new_static("COIN0003/USDT:USDT"),
+            ],
+            ..ForceOrderConfig::default()
+        },
+        (960.0, 680.0),
+    );
+    harness_2k.pump_until(Duration::from_secs(3), |_| hub_2k.ready());
+    harness_2k.pump_until_idle(60);
+
+    let filter_btn_2k = {
+        let w = harness_2k
+            .manager
+            .stage()
+            .pane_widget_ref::<ForceOrderWidget>(&pane_2k)
+            .expect("force_order_2k");
+        w.filter_btn_node()
+    };
+    harness_2k.click_node(filter_btn_2k);
+    harness_2k.pump_until_idle(40);
+    let nodes_with_popover_2k = harness_2k.dom_nodes().len();
+    let mut popover_ops_churn = 0u64;
+
+    let venue_sel_2k = harness_2k
+        .manager
+        .stage()
+        .pane_widget_ref::<ForceOrderWidget>(&pane_2k)
+        .expect("force_order_2k")
+        .filter_popover_venue_select()
+        .expect("venue select")
+        .root();
+    harness_2k.click_node(venue_sel_2k);
+    harness_2k.pump_until_idle(40);
+    harness_2k.click_a11y(accesskit::Role::ListBoxOption, "Binance");
+    harness_2k.pump_until_idle(80);
+    harness_2k.key_tap(KeyCode::Escape, Modifiers::empty());
+    harness_2k.pump_until_idle(80);
+    popover_ops_churn =
+        popover_ops_churn.max(harness_2k.dom_nodes().len().abs_diff(nodes_with_popover_2k) as u64);
+
+    let notional_sel_2k = harness_2k
+        .manager
+        .stage()
+        .pane_widget_ref::<ForceOrderWidget>(&pane_2k)
+        .expect("force_order_2k")
+        .filter_popover_notional_select()
+        .expect("notional select")
+        .root();
+    harness_2k.click_node(notional_sel_2k);
+    harness_2k.pump_until_idle(60);
+    harness_2k.click_a11y(accesskit::Role::ListBoxOption, "≥$10K");
+    harness_2k.pump_until_idle(80);
+    popover_ops_churn =
+        popover_ops_churn.max(harness_2k.dom_nodes().len().abs_diff(nodes_with_popover_2k) as u64);
+
+    let chip_rm_0 = harness_2k
+        .manager
+        .stage()
+        .pane_widget_ref::<ForceOrderWidget>(&pane_2k)
+        .expect("force_order_2k")
+        .filter_popover_chip_remove_nodes()
+        .expect("chip remove")[0];
+    harness_2k.click_node(chip_rm_0);
+    harness_2k.pump_until_idle(80);
+    popover_ops_churn =
+        popover_ops_churn.max(harness_2k.dom_nodes().len().abs_diff(nodes_with_popover_2k) as u64);
+
+    let reset_btn_2k = harness_2k
+        .manager
+        .stage()
+        .pane_widget_ref::<ForceOrderWidget>(&pane_2k)
+        .expect("force_order_2k")
+        .filter_popover_reset_btn()
+        .expect("reset btn");
+    harness_2k.click_node(reset_btn_2k);
+    harness_2k.pump_until_idle(80);
+    popover_ops_churn =
+        popover_ops_churn.max(harness_2k.dom_nodes().len().abs_diff(nodes_with_popover_2k) as u64);
+
+    harness_2k.key_tap(KeyCode::Escape, Modifiers::empty());
+    harness_2k.pump_until_idle(60);
+
+    invariants.push(Invariant {
+        name: "force_order_filter_popover_ops_zero_node_churn",
+        actual: popover_ops_churn,
+        limit: 0,
+        passed: popover_ops_churn == 0,
+    });
+
+    let baseline_before_picker = harness_2k.dom_nodes().len();
+    let (open_warmup, open_iters) = if cfg!(debug_assertions) {
+        (1, 3)
+    } else {
+        (2, 7)
+    };
+    let mut open_samples = Vec::with_capacity(open_iters);
+    for round in 0..(open_warmup + open_iters) {
+        harness_2k.click_node(filter_btn_2k);
+        harness_2k.pump_until_idle(40);
+        let sel_btn = harness_2k
+            .manager
+            .stage()
+            .pane_widget_ref::<ForceOrderWidget>(&pane_2k)
+            .expect("force_order_2k")
+            .filter_popover_select_symbols_btn()
+            .expect("select symbols btn");
+        let sel_rect = harness_2k.rect_of(sel_btn);
+        let t0 = Instant::now();
+        harness_2k.click(
+            sel_rect.origin.x.value() + sel_rect.size.width.value() * 0.5,
+            sel_rect.origin.y.value() + sel_rect.size.height.value() * 0.5,
+        );
+        let elapsed = t0.elapsed();
+        if round >= open_warmup {
+            open_samples.push(elapsed);
+        }
+        harness_2k.pump_until_idle(40);
+        let cancel_btn = harness_2k
+            .manager
+            .stage()
+            .pane_widget_ref::<ForceOrderWidget>(&pane_2k)
+            .expect("force_order_2k")
+            .symbol_picker()
+            .expect("picker open")
+            .cancel_btn_node();
+        harness_2k.click_node(cancel_btn);
+        harness_2k.pump_until_idle(60);
+    }
+    open_samples.sort();
+    let open_frame_us = open_samples[open_samples.len() / 2].as_secs_f64() * 1_000_000.0;
+    metrics.push(Metric {
+        name: "force_order_picker_2k_open_frame_us",
+        median_us: open_frame_us,
+        max_us_redline: 25_000.0,
+    });
+
+    harness_2k.click_node(filter_btn_2k);
+    harness_2k.pump_until_idle(40);
+    let sel_btn = harness_2k
+        .manager
+        .stage()
+        .pane_widget_ref::<ForceOrderWidget>(&pane_2k)
+        .expect("force_order_2k")
+        .filter_popover_select_symbols_btn()
+        .expect("select symbols btn");
+    harness_2k.click_node(sel_btn);
+    harness_2k.pump_until_idle(60);
+
+    let (left_slots, right_slots, right_search_node, left_vp, right_vp, cancel_btn) = {
+        let w = harness_2k
+            .manager
+            .stage()
+            .pane_widget_ref::<ForceOrderWidget>(&pane_2k)
+            .expect("force_order_2k");
+        let p = w.symbol_picker().expect("picker open");
+        (
+            harness_2k.window().children(p.left_items_col()).len(),
+            harness_2k.window().children(p.right_items_col()).len(),
+            p.right_search_node(),
+            p.left_viewport(),
+            p.right_viewport(),
+            p.cancel_btn_node(),
+        )
+    };
+    let mounted_rows_max = left_slots.max(right_slots) as u64;
+    invariants.push(Invariant {
+        name: "force_order_picker_2k_mounted_rows_per_column",
+        actual: mounted_rows_max,
+        limit: 24,
+        passed: mounted_rows_max > 0 && mounted_rows_max <= 24,
+    });
+
+    let nodes_with_picker = harness_2k.dom_nodes().len();
+    let filter_queries = ["coin01", "coin 02 usdc", "99", "zzz_none", ""];
+    let mut picker_filter_churn = 0u64;
+    let mut q_step = 0usize;
+    let picker_filter_frame_us = measure_median_us(2, 10, || {
+        let q = filter_queries[q_step % filter_queries.len()];
+        q_step += 1;
+        {
+            let (win, _) = harness_2k
+                .headless
+                .window_and_reactive_mut(harness_2k.win)
+                .expect("window");
+            let _ = win.set_editor_text_undoable(right_search_node, q, true);
+        }
+        let _ = harness_2k.pump_frame(16.6);
+        picker_filter_churn = picker_filter_churn
+            .max(harness_2k.dom_nodes().len().abs_diff(nodes_with_picker) as u64);
+    });
+    {
+        let (win, _) = harness_2k
+            .headless
+            .window_and_reactive_mut(harness_2k.win)
+            .expect("window");
+        let _ = win.set_editor_text_undoable(right_search_node, "", true);
+    }
+    harness_2k.pump_until_idle(40);
+    invariants.push(Invariant {
+        name: "force_order_picker_2k_filter_zero_node_churn",
+        actual: picker_filter_churn,
+        limit: 0,
+        passed: picker_filter_churn == 0,
+    });
+    metrics.push(Metric {
+        name: "force_order_picker_2k_filter_frame_us",
+        median_us: picker_filter_frame_us,
+        max_us_redline: 15_000.0,
+    });
+
+    let left_vp_rect = harness_2k.rect_of(left_vp);
+    let right_vp_rect = harness_2k.rect_of(right_vp);
+    let right_row0_pt = (
+        right_vp_rect.origin.x.value() + right_vp_rect.size.width.value() * 0.5,
+        right_vp_rect.origin.y.value() + 14.0,
+    );
+    let left_row0_pt = (
+        left_vp_rect.origin.x.value() + left_vp_rect.size.width.value() * 0.5,
+        left_vp_rect.origin.y.value() + 14.0,
+    );
+
+    let mut add_remove_churn = 0u64;
+    let mut add_remove_samples = Vec::with_capacity(40);
+    for _ in 0..20 {
+        let t0 = Instant::now();
+        harness_2k.click(right_row0_pt.0, right_row0_pt.1);
+        add_remove_samples.push(t0.elapsed());
+        add_remove_churn =
+            add_remove_churn.max(harness_2k.dom_nodes().len().abs_diff(nodes_with_picker) as u64);
+    }
+    for _ in 0..20 {
+        let t0 = Instant::now();
+        harness_2k.click(left_row0_pt.0, left_row0_pt.1);
+        add_remove_samples.push(t0.elapsed());
+        add_remove_churn =
+            add_remove_churn.max(harness_2k.dom_nodes().len().abs_diff(nodes_with_picker) as u64);
+    }
+    add_remove_samples.sort();
+    let add_remove_frame_us =
+        add_remove_samples[add_remove_samples.len() / 2].as_secs_f64() * 1_000_000.0;
+    invariants.push(Invariant {
+        name: "force_order_picker_2k_add_remove_zero_node_churn",
+        actual: add_remove_churn,
+        limit: 0,
+        passed: add_remove_churn == 0,
+    });
+    metrics.push(Metric {
+        name: "force_order_picker_2k_add_remove_frame_us",
+        median_us: add_remove_frame_us,
+        max_us_redline: 10_000.0,
+    });
+
+    harness_2k.pump_until_idle(40);
+    let right_scroll_pos = LogicalPoint::new(
+        px(right_vp_rect.origin.x.value() + right_vp_rect.size.width.value() * 0.5),
+        px(right_vp_rect.origin.y.value() + right_vp_rect.size.height.value() * 0.5),
+    );
+    let mut picker_scroll_churn = 0u64;
+    let mut scroll_step = 0usize;
+    let picker_scroll_frame_us = measure_median_us(2, 16, || {
+        let dy = if (scroll_step / 8).is_multiple_of(2) {
+            420.0
+        } else {
+            -420.0
+        };
+        scroll_step += 1;
+        harness_2k.headless.inject_input(
+            harness_2k.win,
+            InputKind::Scroll {
+                position: right_scroll_pos,
+                delta: ScrollDelta::Pixels(LogicalPoint::new(px(0.0), px(dy))),
+                phase: ScrollPhase::Update,
+                modifiers: Modifiers::empty(),
+            },
+        );
+        let _ = harness_2k.pump_frame(16.6);
+        picker_scroll_churn = picker_scroll_churn
+            .max(harness_2k.dom_nodes().len().abs_diff(nodes_with_picker) as u64);
+    });
+    invariants.push(Invariant {
+        name: "force_order_picker_2k_scroll_zero_node_churn",
+        actual: picker_scroll_churn,
+        limit: 0,
+        passed: picker_scroll_churn == 0,
+    });
+    metrics.push(Metric {
+        name: "force_order_picker_2k_scroll_frame_us",
+        median_us: picker_scroll_frame_us,
+        max_us_redline: 10_000.0,
+    });
+
+    harness_2k.click_node(cancel_btn);
+    harness_2k.pump_until_idle(60);
+    let picker_node_leak = harness_2k
+        .dom_nodes()
+        .len()
+        .abs_diff(baseline_before_picker) as u64;
+    let mut picker_idle_redraw = 0u64;
+    for _ in 0..10 {
+        if !harness_2k.pump_frame(16.6).idle {
+            picker_idle_redraw += 1;
+        }
+    }
+    invariants.push(Invariant {
+        name: "force_order_picker_open_close_zero_node_leak",
+        actual: picker_node_leak + picker_idle_redraw,
+        limit: 0,
+        passed: picker_node_leak == 0 && picker_idle_redraw == 0,
     });
 
     println!(

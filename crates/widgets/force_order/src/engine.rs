@@ -65,16 +65,23 @@ impl VenueMask {
         1u16 << (venue as u8)
     }
 
-    pub fn from_excluded(excluded: &[VenueId]) -> Self {
-        let mut mask = u16::MAX;
-        for &venue in excluded {
-            mask &= !Self::bit(venue);
+    pub fn from_selected(selected: &[VenueId]) -> Self {
+        if selected.is_empty() {
+            return Self::ALL;
+        }
+        let mut mask = 0u16;
+        for &venue in selected {
+            mask |= Self::bit(venue);
         }
         Self(mask)
     }
 
     pub const fn allows(self, venue: VenueId) -> bool {
         (self.0 & Self::bit(venue)) != 0
+    }
+
+    pub const fn intersects(self, other: Self) -> bool {
+        (self.0 & other.0) != 0
     }
 }
 
@@ -90,15 +97,13 @@ pub struct InternedListing {
     pub price_decimals: u32,
     pub qty_decimals: u32,
     pub base: SmolStr,
-    pub base_upper: SmolStr,
     pub quote: SmolStr,
     pub unified_symbol: SmolStr,
-    pub search_haystack_upper: SmolStr,
-    pub matches_coin_filter: bool,
+    pub matches_symbol_filter: bool,
 }
 
 impl InternedListing {
-    fn from_info(id: ListingId, info: &ListingInfo, tokens: &[SmolStr]) -> Self {
+    fn from_info(id: ListingId, info: &ListingInfo, selected_symbols: &AHashSet<SmolStr>) -> Self {
         let is_inverse = info.quantity_kind == QuantityKind::Contracts
             && info
                 .settle()
@@ -114,16 +119,8 @@ impl InternedListing {
             SmolStr::new_static("USD")
         };
         let unified_symbol = info.unified_symbol();
-        let base_upper = SmolStr::new(base.to_ascii_uppercase());
-        let search_haystack_upper = SmolStr::new(
-            format!(
-                "{} {} {} {}",
-                base, quote, unified_symbol, info.native_symbol
-            )
-            .to_ascii_uppercase(),
-        );
-        let matches_coin_filter =
-            listing_matches_tokens(base_upper.as_str(), search_haystack_upper.as_str(), tokens);
+        let matches_symbol_filter =
+            selected_symbols.is_empty() || selected_symbols.contains(&unified_symbol);
         let price_decimals = if info.price_tick > Decimal::ZERO {
             info.price_decimals()
         } else {
@@ -145,11 +142,9 @@ impl InternedListing {
             price_decimals,
             qty_decimals,
             base,
-            base_upper,
             quote,
             unified_symbol,
-            search_haystack_upper,
-            matches_coin_filter,
+            matches_symbol_filter,
         }
     }
 
@@ -554,7 +549,7 @@ impl StatsTracker {
             let Some(listing) = listings.get(listing_id.index()) else {
                 continue;
             };
-            if !venue_mask.allows(listing.venue) || !listing.matches_coin_filter {
+            if !venue_mask.allows(listing.venue) || !listing.matches_symbol_filter {
                 continue;
             }
             if pair.short_usd > 0.0 {
@@ -652,7 +647,7 @@ fn event_matches_filter(
         && venue_mask.allows(ev.venue)
         && listings
             .get(ev.listing_id.index())
-            .is_some_and(|l| l.matches_coin_filter)
+            .is_some_and(|l| l.matches_symbol_filter)
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -830,8 +825,9 @@ pub struct ForceOrderEngine {
     listings: Vec<InternedListing>,
     listing_index: AHashMap<ListingKey, ListingId>,
     available_venues: Vec<VenueId>,
+    catalog_symbols: Vec<(SmolStr, VenueMask)>,
     venue_mask: VenueMask,
-    coin_tokens: Vec<SmolStr>,
+    selected_symbols: AHashSet<SmolStr>,
     min_notional: MinNotionalFilter,
     next_id: u64,
     raw: VecDeque<RawOrder>,
@@ -858,8 +854,9 @@ impl ForceOrderEngine {
             listings: Vec::with_capacity(256),
             listing_index: AHashMap::with_capacity(256),
             available_venues: venues_supporting(CapabilityId::ForceOrder),
+            catalog_symbols: Vec::new(),
             venue_mask: VenueMask::ALL,
-            coin_tokens: Vec::new(),
+            selected_symbols: AHashSet::new(),
             min_notional: MinNotionalFilter::All,
             next_id: 1,
             raw: VecDeque::with_capacity(MAX_RAW_ORDERS),
@@ -878,8 +875,8 @@ impl ForceOrderEngine {
     pub fn from_config(config: &ForceOrderConfig) -> Self {
         let mut engine = Self::new();
         let _ = engine.apply_filters(
-            &config.excluded_venues,
-            config.coin_filter.as_str(),
+            &config.selected_venues,
+            &config.selected_symbols,
             config.min_notional,
         );
         engine
@@ -926,6 +923,41 @@ impl ForceOrderEngine {
 
     pub fn available_venues(&self) -> &[VenueId] {
         &self.available_venues
+    }
+
+    pub fn available_symbols_iter(&self, mask: VenueMask) -> impl Iterator<Item = &SmolStr> + '_ {
+        self.catalog_symbols
+            .iter()
+            .filter(move |(_, entry_mask)| entry_mask.intersects(mask))
+            .map(|(symbol, _)| symbol)
+    }
+
+    pub fn available_symbols_for_mask(&self, mask: VenueMask) -> Vec<SmolStr> {
+        self.available_symbols_iter(mask).cloned().collect()
+    }
+
+    pub fn is_symbol_available_for_mask(&self, symbol: &str, mask: VenueMask) -> bool {
+        let Ok(idx) = self
+            .catalog_symbols
+            .binary_search_by(|(entry_sym, _)| entry_sym.as_str().cmp(symbol))
+        else {
+            return false;
+        };
+        self.catalog_symbols[idx].1.intersects(mask)
+    }
+
+    pub fn prune_symbols_for_selected_venues(
+        &self,
+        selected_venues: &[VenueId],
+        selected_symbols: &mut Vec<SmolStr>,
+    ) -> bool {
+        if self.catalog_symbols.is_empty() || selected_symbols.is_empty() {
+            return false;
+        }
+        let mask = VenueMask::from_selected(selected_venues);
+        let before = selected_symbols.len();
+        selected_symbols.retain(|sym| self.is_symbol_available_for_mask(sym.as_str(), mask));
+        selected_symbols.len() != before
     }
 
     pub fn listing(&self, id: ListingId) -> Option<&InternedListing> {
@@ -976,12 +1008,12 @@ impl ForceOrderEngine {
 
     pub fn intern_listing(&mut self, info: &ListingInfo) -> ListingId {
         if let Some(&existing_id) = self.listing_index.get(&info.key) {
-            let updated = InternedListing::from_info(existing_id, info, &self.coin_tokens);
+            let updated = InternedListing::from_info(existing_id, info, &self.selected_symbols);
             self.listings[existing_id.index()] = updated;
             return existing_id;
         }
         let id = ListingId(self.listings.len() as u32);
-        let entry = InternedListing::from_info(id, info, &self.coin_tokens);
+        let entry = InternedListing::from_info(id, info, &self.selected_symbols);
         self.listing_index.insert(info.key.clone(), id);
         self.listings.push(entry);
         id
@@ -997,27 +1029,41 @@ impl ForceOrderEngine {
         }
         self.available_venues = venues;
 
+        let mut symbol_masks: AHashMap<SmolStr, u16> = AHashMap::with_capacity(256);
         let mut terms_changed = false;
         for route in &routes {
+            let route_bit = VenueMask::bit(route.venue);
             for info in snapshot.listings_for_route(route) {
-                if info.kind() != InstrumentKind::Perpetual {
+                if info.kind() != InstrumentKind::Perpetual || info.status.is_terminal() {
                     continue;
                 }
                 if let Some(&existing_id) = self.listing_index.get(&info.key) {
                     let prev = &self.listings[existing_id.index()];
-                    let next = InternedListing::from_info(existing_id, info, &self.coin_tokens);
+                    let next =
+                        InternedListing::from_info(existing_id, info, &self.selected_symbols);
                     if prev.quantity_kind != next.quantity_kind
                         || prev.contract_size != next.contract_size
                         || prev.is_inverse != next.is_inverse
                     {
                         terms_changed = true;
                     }
+                    *symbol_masks.entry(next.unified_symbol.clone()).or_insert(0) |= route_bit;
                     self.listings[existing_id.index()] = next;
                 } else {
-                    let _ = self.intern_listing(info);
+                    let id = self.intern_listing(info);
+                    let sym = self.listings[id.index()].unified_symbol.clone();
+                    *symbol_masks.entry(sym).or_insert(0) |= route_bit;
                 }
             }
         }
+
+        self.catalog_symbols.clear();
+        self.catalog_symbols.extend(
+            symbol_masks
+                .into_iter()
+                .map(|(sym, bits)| (sym, VenueMask(bits))),
+        );
+        self.catalog_symbols.sort_unstable_by(|a, b| a.0.cmp(&b.0));
 
         if terms_changed && !self.raw.is_empty() {
             for row in &mut self.raw {
@@ -1036,30 +1082,29 @@ impl ForceOrderEngine {
 
     pub fn apply_filters(
         &mut self,
-        excluded_venues: &[VenueId],
-        coin_filter: &str,
+        selected_venues: &[VenueId],
+        selected_symbols: &[SmolStr],
         min_notional: MinNotionalFilter,
     ) -> bool {
-        let next_mask = VenueMask::from_excluded(excluded_venues);
-        let next_tokens = parse_coin_tokens(coin_filter);
-        if self.venue_mask == next_mask
-            && self.coin_tokens == next_tokens
-            && self.min_notional == min_notional
-        {
+        let next_mask = VenueMask::from_selected(selected_venues);
+        let symbols_changed = !same_symbol_set(&self.selected_symbols, selected_symbols);
+        if self.venue_mask == next_mask && !symbols_changed && self.min_notional == min_notional {
             return false;
         }
-        let tokens_changed = self.coin_tokens != next_tokens;
         self.venue_mask = next_mask;
-        self.coin_tokens = next_tokens;
         self.min_notional = min_notional;
 
-        if tokens_changed {
+        if symbols_changed {
+            self.selected_symbols.clear();
+            for raw in selected_symbols {
+                let trimmed = raw.trim();
+                if !trimmed.is_empty() {
+                    self.selected_symbols.insert(SmolStr::new(trimmed));
+                }
+            }
             for listing in &mut self.listings {
-                listing.matches_coin_filter = listing_matches_tokens(
-                    listing.base_upper.as_str(),
-                    listing.search_haystack_upper.as_str(),
-                    &self.coin_tokens,
-                );
+                listing.matches_symbol_filter = self.selected_symbols.is_empty()
+                    || self.selected_symbols.contains(&listing.unified_symbol);
             }
         }
 
@@ -1104,7 +1149,7 @@ impl ForceOrderEngine {
                 continue;
             }
             let venue = listing.venue;
-            let matches_coin = listing.matches_coin_filter;
+            let matches_symbol = listing.matches_symbol_filter;
 
             let id = self.next_id;
             self.next_id = self.next_id.wrapping_add(1).max(1);
@@ -1139,7 +1184,7 @@ impl ForceOrderEngine {
             );
 
             let passes_filter =
-                self.venue_mask.allows(venue) && matches_coin && notional >= threshold;
+                self.venue_mask.allows(venue) && matches_symbol && notional >= threshold;
             if passes_filter {
                 outcome.stats_changed = true;
             }
@@ -1321,11 +1366,11 @@ impl ForceOrderEngine {
             if row.notional < threshold || !self.venue_mask.allows(row.venue) {
                 continue;
             }
-            let matches_coin = self
+            let matches_symbol = self
                 .listings
                 .get(row.listing_id.index())
-                .is_some_and(|l| l.matches_coin_filter);
-            if !matches_coin {
+                .is_some_and(|l| l.matches_symbol_filter);
+            if !matches_symbol {
                 continue;
             }
             self.unified.push_back(row);
@@ -1390,7 +1435,7 @@ pub fn collect_perpetual_listing_keys(
 ) -> AHashSet<ListingKey> {
     let mut keys = AHashSet::new();
     for info in snapshot.listings_for_route(route) {
-        if info.kind() == InstrumentKind::Perpetual {
+        if info.kind() == InstrumentKind::Perpetual && !info.status.is_terminal() {
             keys.insert(info.key.clone());
         }
     }
@@ -1437,29 +1482,52 @@ pub fn normalize_order_quantities(
     (base_qty, notional, notional_f64)
 }
 
-pub fn parse_coin_tokens(query: &str) -> Vec<SmolStr> {
-    let mut out = Vec::new();
-    for raw in query.split(|c: char| c == ',' || c == '，' || c == ';' || c.is_whitespace()) {
-        let trimmed = raw.trim();
-        if trimmed.is_empty() {
+fn same_symbol_set(current: &AHashSet<SmolStr>, next: &[SmolStr]) -> bool {
+    if next.is_empty() {
+        return current.is_empty();
+    }
+    if current.is_empty() {
+        return next.iter().all(|s| s.trim().is_empty());
+    }
+    let mut matched_unique = 0usize;
+    let mut seen: Option<AHashSet<&str>> = None;
+    for (idx, raw) in next.iter().enumerate() {
+        let sym = raw.trim();
+        if sym.is_empty() {
             continue;
         }
-        let upper = SmolStr::new(trimmed.to_ascii_uppercase());
-        if !out.contains(&upper) {
-            out.push(upper);
+        if !current.contains(sym) {
+            return false;
+        }
+        if let Some(set) = &mut seen {
+            if set.insert(sym) {
+                matched_unique += 1;
+            }
+        } else if next[..idx].iter().any(|prev| prev.trim() == sym) {
+            let mut set = AHashSet::with_capacity(current.len());
+            for prev in &next[..idx] {
+                let p = prev.trim();
+                if !p.is_empty() {
+                    set.insert(p);
+                }
+            }
+            set.insert(sym);
+            seen = Some(set);
+        } else {
+            matched_unique += 1;
+            if idx >= 8 {
+                let mut set = AHashSet::with_capacity(current.len());
+                for prev in &next[..=idx] {
+                    let p = prev.trim();
+                    if !p.is_empty() {
+                        set.insert(p);
+                    }
+                }
+                seen = Some(set);
+            }
         }
     }
-    out
-}
-
-fn listing_matches_tokens(base_upper: &str, haystack_upper: &str, tokens: &[SmolStr]) -> bool {
-    if tokens.is_empty() {
-        return true;
-    }
-    tokens.iter().any(|tok| {
-        let t = tok.as_str();
-        base_upper == t || haystack_upper.contains(t)
-    })
+    matched_unique == current.len()
 }
 
 fn order_cmp_desc(a: OrderSortKey, b: OrderSortKey) -> Ordering {
@@ -1475,5 +1543,261 @@ fn retag_candidates(
         let tier = scale.tier_for(a.notional_f64);
         f.tier = tier;
         a.tier = tier;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use data_core::parse_decimal;
+    use market_model::{
+        BINANCE_SPOT, BINANCE_USD_M_PERP, CapabilitySet, HYPERLIQUID_CORE_PERP, Instrument,
+        ListingStatus, OKX_SWAP, ScopeDescriptor,
+    };
+
+    use super::*;
+
+    fn dec(s: &str) -> Decimal {
+        parse_decimal(s).expect("valid decimal")
+    }
+
+    fn ts(ms: i64) -> UnixMillis {
+        UnixMillis::new(ms).expect("valid ts")
+    }
+
+    fn perp_listing(
+        route: &VenueRoute,
+        base: &str,
+        quote: &str,
+        settle: &str,
+        status: ListingStatus,
+    ) -> ListingInfo {
+        let instrument = Instrument::Perpetual {
+            base: SmolStr::new(base),
+            quote: SmolStr::new(quote),
+            settle: SmolStr::new(settle),
+        };
+        ListingInfo {
+            key: instrument.listing_key(route.clone()),
+            instrument,
+            status,
+            description: None,
+            native_symbol: format_smolstr!("{base}{quote}"),
+            price_tick: dec("0.1"),
+            qty_step: dec("0.001"),
+            contract_size: None,
+            quantity_kind: QuantityKind::BaseUnits,
+            capabilities: CapabilitySet::EMPTY.with(CapabilityId::ForceOrder),
+        }
+    }
+
+    fn spot_listing(route: &VenueRoute, base: &str, quote: &str) -> ListingInfo {
+        let instrument = Instrument::Spot {
+            base: SmolStr::new(base),
+            quote: SmolStr::new(quote),
+            disambiguator: None,
+        };
+        ListingInfo {
+            key: instrument.listing_key(route.clone()),
+            instrument,
+            status: ListingStatus::Trading,
+            description: None,
+            native_symbol: format_smolstr!("{base}{quote}"),
+            price_tick: dec("0.1"),
+            qty_step: dec("0.001"),
+            contract_size: None,
+            quantity_kind: QuantityKind::BaseUnits,
+            capabilities: CapabilitySet::EMPTY.with(CapabilityId::Tickers),
+        }
+    }
+
+    #[test]
+    fn venue_mask_from_selected_and_intersects() {
+        assert_eq!(VenueMask::from_selected(&[]), VenueMask::ALL);
+        let binance_only = VenueMask::from_selected(&[VenueId::Binance]);
+        assert!(binance_only.allows(VenueId::Binance));
+        assert!(!binance_only.allows(VenueId::Okx));
+
+        let okx_only = VenueMask::from_selected(&[VenueId::Okx]);
+        assert!(!binance_only.intersects(okx_only));
+
+        let both = VenueMask::from_selected(&[VenueId::Binance, VenueId::Okx]);
+        assert!(both.intersects(binance_only));
+        assert!(both.intersects(okx_only));
+    }
+
+    #[test]
+    fn reconcile_catalog_dedup_excludes_terminal_spot_and_non_force_order() {
+        let binance_perp = VenueRoute::new_static(VenueId::Binance, BINANCE_USD_M_PERP);
+        let binance_spot = VenueRoute::new_static(VenueId::Binance, BINANCE_SPOT);
+        let okx_swap = VenueRoute::new_static(VenueId::Okx, OKX_SWAP);
+        let hl_perp = VenueRoute::new_static(VenueId::Hyperliquid, HYPERLIQUID_CORE_PERP);
+
+        let caps_fo = CapabilitySet::EMPTY.with(CapabilityId::ForceOrder);
+        let caps_no_fo = CapabilitySet::EMPTY.with(CapabilityId::Tickers);
+
+        let scopes = vec![
+            ScopeDescriptor {
+                route: binance_perp.clone(),
+                capabilities: caps_fo,
+                has_catalog: true,
+            },
+            ScopeDescriptor {
+                route: binance_spot.clone(),
+                capabilities: caps_no_fo,
+                has_catalog: true,
+            },
+            ScopeDescriptor {
+                route: okx_swap.clone(),
+                capabilities: caps_fo,
+                has_catalog: true,
+            },
+            ScopeDescriptor {
+                route: hl_perp.clone(),
+                capabilities: caps_no_fo,
+                has_catalog: true,
+            },
+        ];
+
+        let listings = vec![
+            perp_listing(&binance_perp, "ETH", "USDT", "USDT", ListingStatus::Trading),
+            perp_listing(&binance_perp, "BTC", "USDT", "USDT", ListingStatus::Trading),
+            perp_listing(&binance_perp, "BTC", "USDC", "USDC", ListingStatus::Trading),
+            perp_listing(&binance_perp, "OLD", "USDT", "USDT", ListingStatus::Expired),
+            spot_listing(&binance_spot, "ADA", "USDT"),
+            perp_listing(&okx_swap, "BTC", "USDT", "USDT", ListingStatus::Trading),
+            perp_listing(&okx_swap, "SOL", "USDT", "USDT", ListingStatus::Trading),
+            perp_listing(&okx_swap, "DEAD", "USDT", "USDT", ListingStatus::Settled),
+            perp_listing(&hl_perp, "HYPE", "USDC", "USDC", ListingStatus::Trading),
+        ];
+
+        let snapshot = CatalogSnapshot::new(1, scopes, listings);
+        let b_keys = collect_perpetual_listing_keys(&snapshot, &binance_perp);
+        assert_eq!(b_keys.len(), 3);
+        let o_keys = collect_perpetual_listing_keys(&snapshot, &okx_swap);
+        assert_eq!(o_keys.len(), 2);
+
+        let mut engine = ForceOrderEngine::new();
+        let _ = engine.reconcile_catalog(&snapshot);
+
+        assert_eq!(
+            engine.available_symbols_for_mask(VenueMask::ALL),
+            vec![
+                SmolStr::new_static("BTC/USDC:USDC"),
+                SmolStr::new_static("BTC/USDT:USDT"),
+                SmolStr::new_static("ETH/USDT:USDT"),
+                SmolStr::new_static("SOL/USDT:USDT"),
+            ]
+        );
+        assert_eq!(
+            engine.available_symbols_for_mask(VenueMask::from_selected(&[VenueId::Binance])),
+            vec![
+                SmolStr::new_static("BTC/USDC:USDC"),
+                SmolStr::new_static("BTC/USDT:USDT"),
+                SmolStr::new_static("ETH/USDT:USDT"),
+            ]
+        );
+        assert_eq!(
+            engine.available_symbols_for_mask(VenueMask::from_selected(&[VenueId::Okx])),
+            vec![
+                SmolStr::new_static("BTC/USDT:USDT"),
+                SmolStr::new_static("SOL/USDT:USDT"),
+            ]
+        );
+        assert!(engine.is_symbol_available_for_mask(
+            "BTC/USDT:USDT",
+            VenueMask::from_selected(&[VenueId::Okx])
+        ));
+        assert!(!engine.is_symbol_available_for_mask(
+            "ETH/USDT:USDT",
+            VenueMask::from_selected(&[VenueId::Okx])
+        ));
+        assert!(!engine.is_symbol_available_for_mask("HYPE/USDC:USDC", VenueMask::ALL));
+        assert!(!engine.is_symbol_available_for_mask("OLD/USDT:USDT", VenueMask::ALL));
+    }
+
+    #[test]
+    fn prune_and_apply_filters_exact_symbol_matching() {
+        let binance_perp = VenueRoute::new_static(VenueId::Binance, BINANCE_USD_M_PERP);
+        let okx_swap = VenueRoute::new_static(VenueId::Okx, OKX_SWAP);
+        let caps_fo = CapabilitySet::EMPTY.with(CapabilityId::ForceOrder);
+
+        let mut engine = ForceOrderEngine::new();
+        let mut persisted = vec![
+            SmolStr::new_static("ETH/USDT:USDT"),
+            SmolStr::new_static("SOL/USDT:USDT"),
+        ];
+        assert!(!engine.prune_symbols_for_selected_venues(&[VenueId::Okx], &mut persisted));
+        assert_eq!(persisted.len(), 2);
+
+        let snapshot = CatalogSnapshot::new(
+            1,
+            vec![
+                ScopeDescriptor {
+                    route: binance_perp.clone(),
+                    capabilities: caps_fo,
+                    has_catalog: true,
+                },
+                ScopeDescriptor {
+                    route: okx_swap.clone(),
+                    capabilities: caps_fo,
+                    has_catalog: true,
+                },
+            ],
+            vec![
+                perp_listing(&binance_perp, "BTC", "USDT", "USDT", ListingStatus::Trading),
+                perp_listing(&binance_perp, "BTC", "USDC", "USDC", ListingStatus::Trading),
+                perp_listing(&binance_perp, "ETH", "USDT", "USDT", ListingStatus::Trading),
+                perp_listing(&okx_swap, "SOL", "USDT", "USDT", ListingStatus::Trading),
+            ],
+        );
+        let _ = engine.reconcile_catalog(&snapshot);
+
+        assert!(engine.prune_symbols_for_selected_venues(&[VenueId::Okx], &mut persisted));
+        assert_eq!(persisted, vec![SmolStr::new_static("SOL/USDT:USDT")]);
+
+        let btc_usdt = ListingKey::new(binance_perp.clone(), "BTC/USDT:USDT");
+        let btc_usdc = ListingKey::new(binance_perp, "BTC/USDC:USDC");
+        let mut flash = Vec::new();
+        let mut audio = Vec::new();
+        let _ = engine.ingest_live_batch(
+            &[
+                ForceOrder {
+                    listing: btc_usdt.clone(),
+                    position_side: PositionSide::Short,
+                    price: dec("50000"),
+                    quantity: dec("1"),
+                    timestamp: ts(1_000),
+                },
+                ForceOrder {
+                    listing: btc_usdc,
+                    position_side: PositionSide::Long,
+                    price: dec("50000"),
+                    quantity: dec("2"),
+                    timestamp: ts(2_000),
+                },
+            ],
+            1.0,
+            &mut flash,
+            &mut audio,
+        );
+        assert_eq!(engine.unified_rows().len(), 2);
+
+        let filter_syms = vec![SmolStr::new_static("BTC/USDT:USDT")];
+        assert!(engine.apply_filters(&[], &filter_syms, MinNotionalFilter::All));
+        assert!(!engine.apply_filters(
+            &[],
+            &[
+                SmolStr::new_static("BTC/USDT:USDT"),
+                SmolStr::new_static("BTC/USDT:USDT"),
+            ],
+            MinNotionalFilter::All,
+        ));
+        assert_eq!(engine.unified_rows().len(), 1);
+        assert_eq!(
+            engine
+                .listing(engine.unified_rows()[0].listing_id)
+                .map(|l| &l.key),
+            Some(&btc_usdt)
+        );
     }
 }
