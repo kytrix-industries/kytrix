@@ -28,6 +28,7 @@ use ui::{
     headless::HeadlessBackend,
     math::{LogicalSize, px},
 };
+use volume_heatmap::VolumeHeatmapConfig;
 use watch_list::WatchListConfig;
 use widget::{
     identity::{FollowGroup, PaneId, TabId, WorkspaceId},
@@ -316,7 +317,13 @@ fn render_market_page(out_dir: &Path) {
         },
         follow_group: fg1,
     };
-    let heatmap_pane = PaneSpec::widget("kytrix.volume_heatmap", None);
+    let heatmap_cfg = VolumeHeatmapConfig {
+        venues: vec![VenueId::Binance],
+    };
+    let heatmap_pane = PaneSpec::widget(
+        "kytrix.volume_heatmap",
+        Some(VersionedWidgetConfig::encode(&heatmap_cfg).expect("heatmap cfg")),
+    );
     let ob_pane = PaneSpec {
         id: PaneId::generate(),
         content: PaneContentSpec::Widget {

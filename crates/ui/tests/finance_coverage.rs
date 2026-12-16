@@ -1,12 +1,14 @@
 use std::{
     cell::{Cell, RefCell},
     rc::Rc,
+    sync::Arc,
 };
 
 use smol_str::SmolStr;
 use ui::{
     chart::ChartContent,
-    color::Color,
+    color::{Color, linear_to_srgb_u8},
+    controls::overlay::HoverCard,
     event::{InputKind, Modifiers, PointerButton, ScrollDelta, ScrollPhase},
     finance::{
         data_grid::{DataGrid, DataGridModel, DataGridRowKind, GridColumn},
@@ -18,14 +20,23 @@ use ui::{
             PlotRect, PlotTooltipLine, PlotTooltipPlacement, compute_nice_scale,
             mount_clamped_tooltip, push_horizontal_grid, push_vertical_crosshair,
         },
-        treemap::{TreemapItem, TreemapTone, TreemapView, compute_treemap_layout},
+        treemap::{
+            MIN_TITLE_FS, TILE_PAD_X, TILE_PAD_Y, TREEMAP_GUTTER, TreemapFittedTile, TreemapItem,
+            TreemapLayoutRect, TreemapPool, TreemapTone, TreemapView, compute_treemap_layout,
+            compute_treemap_layout_into, fit_treemap_top_k,
+        },
     },
-    headless::{HeadlessApp, HeadlessBackend},
-    kit::{context::UiContext, surface::CanvasRoot},
+    headless::{HeadlessApp, HeadlessBackend, dump_dom_nodes},
+    interaction::{PopupAlign, PopupSide},
+    kit::{
+        context::UiContext,
+        icon::{Icon, IconName},
+        surface::CanvasRoot,
+    },
     math::{LogicalEdges, LogicalPoint, LogicalRect, LogicalSize, ScaleFactor, px},
-    style::LayoutStyle,
-    text::shaper::TextAlign,
-    theme::{TextRole, Theme},
+    style::{FontFamilyRole, LayoutStyle, VisualStyle},
+    text::shaper::{TextAlign, TextOverflow, TextShaper, TextStyle, TextWrap},
+    theme::{MarketColorScheme, TextRole, Theme, ThemeConfig},
 };
 
 fn center_of(app: &HeadlessApp, win: ui::tree::WindowId, node: ui::tree::NodeId) -> LogicalPoint {
@@ -429,5 +440,659 @@ fn data_grid_all_variants_and_callbacks_full_coverage() {
         assert!(gauge.set_score(ctx.window, 80, "Greed", &th));
         ctx.window.remove_node(g_root);
         assert!(!gauge.set_score(ctx.window, 20, "Dead", &th));
+    }
+}
+
+fn make_treemap_item(
+    idx: usize,
+    title: &str,
+    subtitle: &str,
+    weight: f64,
+    tone: TreemapTone,
+) -> TreemapItem {
+    TreemapItem {
+        id: format!("tm-{idx}").into(),
+        title: title.into(),
+        subtitle: subtitle.into(),
+        weight,
+        tone,
+    }
+}
+
+fn tile_aspect_ratio(r: LogicalRect) -> f32 {
+    let w = r.size.width.0.max(1e-4);
+    let h = r.size.height.0.max(1e-4);
+    (w / h).max(h / w)
+}
+
+fn treemap_title_style(fs: f32) -> TextStyle {
+    let mut st = TextStyle::default()
+        .with_family_role(FontFamilyRole::Sans)
+        .with_size(px(fs))
+        .with_weight(700)
+        .with_wrap(TextWrap::NoWrap)
+        .with_overflow(TextOverflow::Clip)
+        .with_max_lines(Some(1));
+    st.line_height = 1.15;
+    st
+}
+
+#[test]
+fn squarified_treemap_aspect_ratio_and_into_equivalence() {
+    let bounds = LogicalRect::new(px(0.0), px(0.0), px(400.0), px(400.0));
+    let balanced = vec![25.0; 16];
+    let balanced_rects = compute_treemap_layout(&balanced, bounds, 0.0);
+    assert_eq!(balanced_rects.len(), 16);
+    for lr in &balanced_rects {
+        let ratio = tile_aspect_ratio(lr.rect);
+        assert!(
+            ratio <= 1.25,
+            "balanced 4x4 tile {} aspect ratio {ratio} should be near-square",
+            lr.index
+        );
+    }
+
+    let skewed = [100.0, 60.0, 40.0, 25.0, 15.0, 10.0, 5.0, 3.0];
+    let wide_bounds = LogicalRect::new(px(0.0), px(0.0), px(800.0), px(600.0));
+    let skewed_rects = compute_treemap_layout(&skewed, wide_bounds, TREEMAP_GUTTER);
+    assert_eq!(skewed_rects.len(), skewed.len());
+    let max_aspect = skewed_rects
+        .iter()
+        .map(|lr| tile_aspect_ratio(lr.rect))
+        .fold(0.0f32, f32::max);
+    let naive_min_aspect = (600.0f32 / (800.0 * (3.0 / 258.0))).max(1.0);
+    assert!(
+        max_aspect < naive_min_aspect * 0.5,
+        "squarified max aspect {max_aspect} should strongly beat naive split {naive_min_aspect}"
+    );
+
+    let mut into_buf = vec![TreemapLayoutRect {
+        index: 999,
+        rect: LogicalRect::new(px(1.0), px(2.0), px(3.0), px(4.0)),
+    }];
+    compute_treemap_layout_into(&skewed, wide_bounds, TREEMAP_GUTTER, &mut into_buf);
+    assert_eq!(into_buf, skewed_rects);
+
+    compute_treemap_layout_into(&[], wide_bounds, TREEMAP_GUTTER, &mut into_buf);
+    assert!(into_buf.is_empty());
+
+    for subnormal in [
+        vec![1e-320, 5e-321],
+        vec![1e-320, 5e-321, f64::MIN_POSITIVE, 1e-315],
+    ] {
+        let rects = compute_treemap_layout(&subnormal, wide_bounds, TREEMAP_GUTTER);
+        assert_eq!(rects.len(), subnormal.len());
+        for lr in &rects {
+            assert!(lr.rect.is_finite());
+            assert!(lr.rect.size.width.0 > 0.0 && lr.rect.size.height.0 > 0.0);
+            assert!(lr.rect.origin.x.0 >= wide_bounds.origin.x.0 - 1e-3);
+            assert!(lr.rect.origin.y.0 >= wide_bounds.origin.y.0 - 1e-3);
+            assert!(lr.rect.right().0 <= wide_bounds.right().0 + 1e-2);
+            assert!(lr.rect.bottom().0 <= wide_bounds.bottom().0 + 1e-2);
+        }
+        for i in 0..rects.len() {
+            for j in (i + 1)..rects.len() {
+                let (a, b) = (rects[i].rect, rects[j].rect);
+                let ox = a.origin.x.0 + 1e-2 < b.right().0 && a.right().0 > b.origin.x.0 + 1e-2;
+                let oy = a.origin.y.0 + 1e-2 < b.bottom().0 && a.bottom().0 > b.origin.y.0 + 1e-2;
+                assert!(!(ox && oy), "subnormal treemap overlap: {a:?} vs {b:?}");
+            }
+        }
+    }
+}
+
+#[test]
+fn fit_treemap_top_k_prefix_maximal_and_no_ellipsis_or_overflow() {
+    let items = vec![
+        make_treemap_item(0, "BTC", "+3.10%", 500.0, TreemapTone::Up),
+        make_treemap_item(1, "ETH", "-1.20%", 250.0, TreemapTone::Down),
+        make_treemap_item(2, "SOL", "+0.80%", 120.0, TreemapTone::Up),
+        make_treemap_item(3, "AVAX", "0.00%", 60.0, TreemapTone::Flat),
+        make_treemap_item(4, "VERYLONGSYMBOL", "-2.00%", 12.0, TreemapTone::Down),
+        make_treemap_item(5, "DOGE", "+4.00%", 8.0, TreemapTone::Up),
+        make_treemap_item(6, "LINK", "-0.50%", 4.0, TreemapTone::Down),
+        make_treemap_item(7, "ARB", "+0.10%", 2.0, TreemapTone::Up),
+    ];
+    let bounds = LogicalRect::new(px(0.0), px(0.0), px(260.0), px(140.0));
+    let mut scratch = Vec::new();
+    let mut fitted: Vec<TreemapFittedTile> = Vec::new();
+    fit_treemap_top_k(
+        &items,
+        LogicalRect::new(px(0.0), px(0.0), px(0.5), px(100.0)),
+        TREEMAP_GUTTER,
+        30,
+        &mut scratch,
+        &mut fitted,
+    );
+    assert!(fitted.is_empty());
+    fit_treemap_top_k(
+        &items,
+        LogicalRect::new(px(0.0), px(0.0), px(f32::NAN), px(100.0)),
+        TREEMAP_GUTTER,
+        30,
+        &mut scratch,
+        &mut fitted,
+    );
+    assert!(fitted.is_empty());
+
+    let unicode_and_empty_sub = [
+        make_treemap_item(0, "比特币", "€1.2B", 100.0, TreemapTone::Up),
+        make_treemap_item(1, "ETH", "", 80.0, TreemapTone::Down),
+    ];
+    fit_treemap_top_k(
+        &unicode_and_empty_sub,
+        bounds,
+        TREEMAP_GUTTER,
+        30,
+        &mut scratch,
+        &mut fitted,
+    );
+    assert_eq!(fitted.len(), 2);
+    assert!(
+        fitted
+            .iter()
+            .any(|ft| ft.index == 0 && ft.subtitle_font_size.is_some())
+    );
+    assert!(
+        fitted
+            .iter()
+            .any(|ft| ft.index == 1 && ft.subtitle_font_size.is_none())
+    );
+
+    fit_treemap_top_k(
+        &items,
+        bounds,
+        TREEMAP_GUTTER,
+        30,
+        &mut scratch,
+        &mut fitted,
+    );
+
+    assert!(!fitted.is_empty());
+    assert!(fitted.len() < items.len());
+    let mut indices: Vec<usize> = fitted.iter().map(|ft| ft.index).collect();
+    indices.sort_unstable();
+    let expected_prefix: Vec<usize> = (0..fitted.len()).collect();
+    assert_eq!(indices, expected_prefix);
+
+    let mut shaper = TextShaper::new();
+    for ft in &fitted {
+        assert!(ft.title_font_size >= MIN_TITLE_FS);
+        let inner_w = ft.rect.size.width.0 - 2.0 * TILE_PAD_X;
+        let inner_h = ft.rect.size.height.0 - 2.0 * TILE_PAD_Y;
+        let shaped = shaper.shape(
+            &items[ft.index].title,
+            &[],
+            &treemap_title_style(ft.title_font_size),
+            None,
+        );
+        assert!(
+            shaped.width <= inner_w && shaped.height <= inner_h,
+            "tile {} title `{}` ({}x{}) overflowed inner ({}x{})",
+            ft.index,
+            items[ft.index].title,
+            shaped.width,
+            shaped.height,
+            inner_w,
+            inner_h
+        );
+    }
+
+    let k = fitted.len();
+    let next_weights: Vec<f64> = items[..=k].iter().map(|i| i.weight).collect();
+    compute_treemap_layout_into(&next_weights, bounds, TREEMAP_GUTTER, &mut scratch);
+    let min_style = treemap_title_style(MIN_TITLE_FS);
+    let next_has_overflow = scratch.iter().any(|lr| {
+        let avail_w = lr.rect.size.width.0 - 2.0 * (TILE_PAD_X + 1.5);
+        let avail_h = lr.rect.size.height.0 - 2.0 * (TILE_PAD_Y + 1.5);
+        let shaped = shaper.shape(&items[lr.index].title, &[], &min_style, None);
+        avail_w < shaped.width + 0.5 || avail_h < shaped.height + 0.5
+    });
+    assert!(
+        next_has_overflow,
+        "prefix 0..={k} must fail to fit at least one tile at MIN_TITLE_FS"
+    );
+
+    let mut app = HeadlessApp::new(HeadlessBackend::Auto);
+    let win = app
+        .create_window(
+            "treemap-no-ellipsis",
+            LogicalSize::new(px(320.0), px(200.0)),
+            ScaleFactor::ONE,
+        )
+        .expect("win");
+    let pool_root = {
+        let w = app.window_mut(win).expect("w");
+        let mut ctx = UiContext::new(w, Theme::dark());
+        let root = CanvasRoot::mount(&mut ctx, LayoutStyle::default().fill());
+        let mut pool = TreemapPool::mount(&mut ctx, root, None);
+        pool.sync(&mut ctx, &items, bounds.size, 30, None);
+        pool.root()
+    };
+    app.step_window(win, 16.0).expect("step");
+    let w = app.window(win).expect("w");
+    let dom = dump_dom_nodes(w);
+    for node in dom {
+        if let Some(txt) = node.text {
+            assert!(
+                !txt.contains('…'),
+                "treemap text must never use ellipsis: {txt}"
+            );
+        }
+    }
+    assert!(!w.children(pool_root).is_empty());
+}
+
+#[test]
+fn treemap_pool_reuses_slots_and_node_ids_across_resizes_and_syncs() {
+    let mut app = HeadlessApp::new(HeadlessBackend::Auto);
+    let win = app
+        .create_window(
+            "treemap-pool-reuse",
+            LogicalSize::new(px(900.0), px(700.0)),
+            ScaleFactor::ONE,
+        )
+        .expect("win");
+
+    let items_10: Vec<TreemapItem> = (0..10)
+        .map(|i| {
+            make_treemap_item(
+                i,
+                &format!("SYM{i}"),
+                &format!("+{i}.5%"),
+                1000.0 / (i as f64 + 1.0),
+                if i % 2 == 0 {
+                    TreemapTone::Up
+                } else {
+                    TreemapTone::Down
+                },
+            )
+        })
+        .collect();
+    let items_6: Vec<TreemapItem> = (0..6)
+        .map(|i| {
+            make_treemap_item(
+                i,
+                &format!("ALT{i}"),
+                "-0.3%",
+                500.0 / (i as f64 + 1.0),
+                TreemapTone::Flat,
+            )
+        })
+        .collect();
+
+    let hovered_events = Rc::new(RefCell::new(Vec::<Option<usize>>::new()));
+    let he = Rc::clone(&hovered_events);
+
+    let mut pool = {
+        let w = app.window_mut(win).expect("w");
+        let mut ctx = UiContext::new(w, Theme::dark());
+        let root = CanvasRoot::mount(&mut ctx, LayoutStyle::default().fill());
+        let mut p = TreemapPool::mount(
+            &mut ctx,
+            root,
+            Some(Rc::new(RefCell::new(move |idx| he.borrow_mut().push(idx)))),
+        );
+        p.sync(
+            &mut ctx,
+            &items_10,
+            LogicalSize::new(px(800.0), px(600.0)),
+            30,
+            None,
+        );
+        assert_eq!(p.fitted().len(), 10);
+        p
+    };
+
+    let initial_children = app.window(win).expect("w").children(pool.root());
+    let initial_live_nodes = app.window(win).expect("w").live_node_count();
+    assert_eq!(initial_children.len(), 10);
+
+    app.step_window(win, 16.0).expect("init step");
+
+    let first_tile_pt = center_of(&app, win, initial_children[0]);
+    app.inject_input(
+        win,
+        InputKind::PointerMove {
+            position: first_tile_pt,
+            modifiers: Modifiers::empty(),
+        },
+    );
+    app.inject_input(
+        win,
+        InputKind::PointerDown {
+            position: first_tile_pt,
+            button: PointerButton::Primary,
+            modifiers: Modifiers::empty(),
+        },
+    );
+    app.inject_input(
+        win,
+        InputKind::PointerMove {
+            position: LogicalPoint::new(px(850.0), px(650.0)),
+            modifiers: Modifiers::empty(),
+        },
+    );
+    assert!(hovered_events.borrow().contains(&Some(0)));
+    assert!(hovered_events.borrow().contains(&None));
+
+    {
+        let w = app.window_mut(win).expect("w");
+        let mut ctx = UiContext::new(w, Theme::dark());
+        pool.sync(
+            &mut ctx,
+            &items_10,
+            LogicalSize::new(px(800.0), px(600.0)),
+            30,
+            None,
+        );
+        let mut flipped_tones = items_10.clone();
+        for item in &mut flipped_tones {
+            item.tone = match item.tone {
+                TreemapTone::Up => TreemapTone::Down,
+                TreemapTone::Down => TreemapTone::Flat,
+                TreemapTone::Flat => TreemapTone::Up,
+            };
+        }
+        pool.sync(
+            &mut ctx,
+            &flipped_tones,
+            LogicalSize::new(px(800.0), px(600.0)),
+            30,
+            None,
+        );
+    }
+
+    {
+        let w = app.window_mut(win).expect("w");
+        let mut ctx = UiContext::new(w, Theme::dark());
+        let mut no_sub_items = items_10.clone();
+        no_sub_items[0].subtitle = "".into();
+        pool.sync(
+            &mut ctx,
+            &no_sub_items,
+            LogicalSize::new(px(800.0), px(600.0)),
+            30,
+            None,
+        );
+        pool.sync(
+            &mut ctx,
+            &no_sub_items,
+            LogicalSize::new(px(800.0), px(600.0)),
+            30,
+            None,
+        );
+        pool.sync(
+            &mut ctx,
+            &items_10,
+            LogicalSize::new(px(800.0), px(600.0)),
+            30,
+            None,
+        );
+    }
+
+    {
+        let w = app.window_mut(win).expect("w");
+        let mut ctx = UiContext::new(w, Theme::dark());
+        pool.sync(
+            &mut ctx,
+            &items_10,
+            LogicalSize::new(px(220.0), px(120.0)),
+            30,
+            Some(0),
+        );
+        assert!(pool.fitted().len() < 10);
+    }
+    assert_eq!(
+        app.window(win).expect("w").live_node_count(),
+        initial_live_nodes
+    );
+    assert_eq!(
+        app.window(win).expect("w").children(pool.root()),
+        initial_children
+    );
+
+    {
+        let w = app.window_mut(win).expect("w");
+        let mut ctx = UiContext::new(w, Theme::dark());
+        pool.sync(
+            &mut ctx,
+            &items_6,
+            LogicalSize::new(px(820.0), px(620.0)),
+            30,
+            Some(2),
+        );
+        assert_eq!(pool.fitted().len(), 6);
+    }
+    assert_eq!(
+        app.window(win).expect("w").live_node_count(),
+        initial_live_nodes
+    );
+    assert_eq!(
+        app.window(win).expect("w").children(pool.root()),
+        initial_children
+    );
+    for (idx, &tile_id) in initial_children.iter().enumerate() {
+        let hidden = app
+            .window(win)
+            .expect("w")
+            .layout_style(tile_id)
+            .expect("tile layout")
+            .is_display_none();
+        assert_eq!(hidden, idx >= 6);
+    }
+
+    {
+        let w = app.window_mut(win).expect("w");
+        let mut ctx = UiContext::new(w, Theme::dark());
+        pool.sync(
+            &mut ctx,
+            &items_10,
+            LogicalSize::new(px(12.0), px(12.0)),
+            30,
+            None,
+        );
+        assert!(pool.fitted().is_empty());
+        pool.sync(
+            &mut ctx,
+            &items_10,
+            LogicalSize::new(px(800.0), px(600.0)),
+            30,
+            Some(1),
+        );
+        assert_eq!(pool.fitted().len(), 10);
+    }
+    assert_eq!(
+        app.window(win).expect("w").live_node_count(),
+        initial_live_nodes
+    );
+    assert_eq!(
+        app.window(win).expect("w").children(pool.root()),
+        initial_children
+    );
+
+    app.step_window(win, 16.0).expect("settle before hover");
+    {
+        let asia_theme = Theme::from_config(ThemeConfig {
+            market_scheme: MarketColorScheme::Asia,
+            reduce_motion: true,
+        });
+        let w = app.window_mut(win).expect("w");
+        pool.set_hovered(w, &asia_theme, &items_10, Some(3));
+        pool.set_hovered(w, &asia_theme, &items_10, Some(3));
+        pool.set_hovered(w, &asia_theme, &[], Some(0));
+        pool.set_hovered(w, &asia_theme, &items_10, Some(4));
+        pool.set_hovered(w, &asia_theme, &items_10, None);
+    }
+    let hover_out = app.step_window(win, 16.0).expect("hover step");
+    assert!(!hover_out.did_layout);
+
+    {
+        let w = app.window_mut(win).expect("w");
+        let mut ctx = UiContext::new(w, Theme::dark());
+        let root = CanvasRoot::mount(&mut ctx, LayoutStyle::default().fill());
+        let mut empty_sub_pool = TreemapPool::mount(&mut ctx, root, None);
+        let empty_sub_only = [make_treemap_item(0, "SOL", "", 100.0, TreemapTone::Up)];
+        empty_sub_pool.sync(
+            &mut ctx,
+            &empty_sub_only,
+            LogicalSize::new(px(200.0), px(120.0)),
+            30,
+            None,
+        );
+        assert_eq!(empty_sub_pool.fitted().len(), 1);
+        assert!(empty_sub_pool.fitted()[0].subtitle_font_size.is_none());
+    }
+
+    {
+        let w = app.window_mut(win).expect("w");
+        pool.set_visible(w, false);
+        assert!(w.layout_style(pool.root()).unwrap().is_display_none());
+        pool.set_visible(w, true);
+        assert!(!w.layout_style(pool.root()).unwrap().is_display_none());
+    }
+}
+
+#[test]
+fn icon_empty_rasterizes_non_empty_white_matte_monochrome() {
+    assert_eq!(
+        IconName::from_resource_id(IconName::Empty.resource_id()),
+        Some(IconName::Empty)
+    );
+    assert!(!IconName::Empty.svg_source().is_empty());
+
+    let img = Icon::new(IconName::Empty)
+        .size(px(16.0))
+        .rasterize(ScaleFactor::ONE);
+    assert_eq!(img.width, 16);
+    assert_eq!(img.height, 16);
+
+    let mut non_zero_alpha = 0usize;
+    for px_rgba in img.pixels.as_chunks::<4>().0 {
+        let a = px_rgba[3];
+        if a > 0 {
+            non_zero_alpha += 1;
+            let exp = linear_to_srgb_u8(a as f32 / 255.0);
+            assert_eq!(px_rgba[0], exp);
+            assert_eq!(px_rgba[1], exp);
+            assert_eq!(px_rgba[2], exp);
+        } else {
+            assert_eq!(*px_rgba, [0, 0, 0, 0]);
+        }
+    }
+    assert!(non_zero_alpha > 0);
+}
+
+#[test]
+fn persistent_hover_card_show_at_point_flips_at_edges_with_zero_layout_passes() {
+    let mut app = HeadlessApp::new(HeadlessBackend::Auto);
+    let win = app
+        .create_window(
+            "hover-card-point",
+            LogicalSize::new(px(800.0), px(600.0)),
+            ScaleFactor::ONE,
+        )
+        .expect("win");
+    let theme = Theme::from_config(ThemeConfig {
+        market_scheme: MarketColorScheme::International,
+        reduce_motion: true,
+    });
+    let card_size = LogicalSize::new(px(236.0), px(110.0));
+
+    let mut hc = {
+        let w = app.window_mut(win).expect("w");
+        let mut ctx = UiContext::new(w, Arc::clone(&theme));
+        let _root = CanvasRoot::mount(&mut ctx, LayoutStyle::default().fill());
+        HoverCard::new()
+            .side(PopupSide::Right)
+            .align(PopupAlign::Start)
+            .offset(12.0)
+            .margin(8.0)
+            .width(px(236.0))
+            .animate_enter(false)
+            .mount_persistent(&mut ctx, |c, parent| {
+                c.mount_box(
+                    parent,
+                    LayoutStyle::default().width(px(220.0)).height(px(94.0)),
+                    VisualStyle::default(),
+                );
+            })
+    };
+
+    app.step_window(win, 16.0).expect("init layout");
+
+    {
+        let w = app.window_mut(win).expect("w");
+        hc.show_at_point(
+            w,
+            LogicalPoint::new(px(100.0), px(120.0)),
+            Some(card_size),
+            &theme,
+        );
+        assert!(hc.is_visible());
+    }
+    let step_right = app.step_window(win, 16.0).expect("show right");
+    assert!(!step_right.did_layout);
+    let r_right = app
+        .window(win)
+        .expect("w")
+        .node_rect(hc.root())
+        .expect("rect");
+    assert!((r_right.origin.x.0 - 112.0).abs() <= 1.0);
+    assert!((r_right.origin.y.0 - 120.0).abs() <= 1.0);
+
+    {
+        let w = app.window_mut(win).expect("w");
+        hc.show_at_point(
+            w,
+            LogicalPoint::new(px(780.0), px(570.0)),
+            Some(card_size),
+            &theme,
+        );
+        assert!(hc.is_visible());
+    }
+    let step_flip = app.step_window(win, 16.0).expect("show flip");
+    assert!(!step_flip.did_layout);
+    let r_flip = app
+        .window(win)
+        .expect("w")
+        .node_rect(hc.root())
+        .expect("rect");
+    assert!(
+        r_flip.origin.x.0 + card_size.width.0 <= 780.0,
+        "hover card should flip to the left of cursor near right viewport edge: {r_flip:?}"
+    );
+    assert!(
+        r_flip.origin.y.0 + card_size.height.0 <= 600.0 - 8.0 + 0.5,
+        "hover card should clamp inside bottom viewport margin: {r_flip:?}"
+    );
+
+    {
+        let w = app.window_mut(win).expect("w");
+        hc.show_at_point(w, LogicalPoint::new(px(2.0), px(2.0)), None, &theme);
+    }
+    let step_none_size = app.step_window(win, 16.0).expect("show fallback size");
+    assert!(!step_none_size.did_layout);
+    let r_clamped = app
+        .window(win)
+        .expect("w")
+        .node_rect(hc.root())
+        .expect("rect");
+    assert!(r_clamped.origin.x.0 >= 8.0 - 0.5);
+    assert!(r_clamped.origin.y.0 >= 8.0 - 0.5);
+
+    {
+        let w = app.window_mut(win).expect("w");
+        hc.hide(w, &theme);
+        assert!(!hc.is_visible());
+    }
+    let step_hide = app.step_window(win, 16.0).expect("hide");
+    assert!(!step_hide.did_layout);
+
+    {
+        let w = app.window_mut(win).expect("w");
+        hc.unmount(w);
+        hc.show_at_point(w, LogicalPoint::new(px(10.0), px(10.0)), None, &theme);
+        assert!(!hc.is_visible());
     }
 }

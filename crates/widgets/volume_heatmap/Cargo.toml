@@ -11,7 +11,9 @@ data_core.workspace = true
 futures.workspace = true
 i18n.workspace = true
 market_model.workspace = true
+rust_decimal = { workspace = true }
 serde.workspace = true
+smallvec = { workspace = true }
 smol_str = { workspace = true, features = ["serde"] }
 thiserror.workspace = true
 tokio.workspace = true
@@ -20,9 +22,16 @@ ui = { workspace = true }
 widget.workspace = true
 
 [dev-dependencies]
+criterion.workspace = true
 i18n_locales.workspace = true
 market_model = { workspace = true, features = ["test-support"] }
 parking_lot.workspace = true
+proptest.workspace = true
 serde_json.workspace = true
 time.workspace = true
+tokio = { workspace = true, features = ["test-util"] }
 widget = { workspace = true, features = ["test-support"] }
+
+[[bench]]
+name = "volume_heatmap_benchmarks"
+harness = false

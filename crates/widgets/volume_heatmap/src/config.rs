@@ -4,8 +4,15 @@ use widget::prelude::{WidgetConfig, WidgetConfigSchemaVersion};
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct VolumeHeatmapConfig {
-    #[serde(rename = "venue", default)]
-    pub venue: Option<VenueId>,
+    #[serde(default)]
+    pub venues: Vec<VenueId>,
+}
+
+impl VolumeHeatmapConfig {
+    pub fn normalize(&mut self) {
+        self.venues.sort_unstable();
+        self.venues.dedup();
+    }
 }
 
 impl WidgetConfig for VolumeHeatmapConfig {

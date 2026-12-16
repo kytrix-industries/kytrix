@@ -15,7 +15,9 @@ use ui::{
     finance::{
         data_grid::{DataGrid, DataGridModel, DataGridRowKind, GridColumn},
         numeric::NumericText,
-        treemap::compute_treemap_layout,
+        treemap::{
+            TREEMAP_GUTTER, TreemapItem, TreemapTone, compute_treemap_layout, fit_treemap_top_k,
+        },
     },
     headless::{HeadlessApp, HeadlessBackend},
     interaction::{EventPhase, Propagation},
@@ -569,6 +571,46 @@ fn bench_render_and_finance(c: &mut Criterion) {
             b.iter(|| {
                 let rects = compute_treemap_layout(&weights, bounds, 1.0);
                 black_box(rects.len());
+            });
+        });
+    }
+
+    {
+        let items: Vec<TreemapItem> = (0..30)
+            .map(|i| TreemapItem {
+                id: SmolStr::from(format!("sym-{i}")),
+                title: SmolStr::from(format!("ASSET{i:02}")),
+                subtitle: SmolStr::from(if i % 2 == 0 { "+2.45%" } else { "-1.18%" }),
+                weight: 1_000_000.0 / ((i as f64) + 1.0).powf(1.35),
+                tone: match i % 3 {
+                    0 => TreemapTone::Up,
+                    1 => TreemapTone::Down,
+                    _ => TreemapTone::Flat,
+                },
+            })
+            .collect();
+        let bounds = LogicalRect::new(px(0.0), px(0.0), px(640.0), px(420.0));
+        let mut scratch = Vec::with_capacity(30);
+        let mut fitted = Vec::with_capacity(30);
+        fit_treemap_top_k(
+            &items,
+            bounds,
+            TREEMAP_GUTTER,
+            30,
+            &mut scratch,
+            &mut fitted,
+        );
+        g.bench_function("treemap_top30_fit", |b| {
+            b.iter(|| {
+                fit_treemap_top_k(
+                    &items,
+                    bounds,
+                    TREEMAP_GUTTER,
+                    30,
+                    &mut scratch,
+                    &mut fitted,
+                );
+                black_box(fitted.len());
             });
         });
     }

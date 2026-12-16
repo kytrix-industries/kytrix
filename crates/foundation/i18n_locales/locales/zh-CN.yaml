@@ -1194,8 +1194,9 @@ widget:
     success_title: 成功
     tweet: '%{author} 的推文，时间 %{time}'
   volume_heatmap:
-    choose_venue: 请选择市场参与者
+    choose_venue: 选择市场
     refresh_now: 立即刷新成交量热力图
+    select_markets_prompt: 请至少选择一个市场
   ethereum_wallet:
     add_address: 添加钱包地址
     add_success: 钱包地址添加成功

@@ -1,5 +1,6 @@
 use std::{
     borrow::Cow,
+    cell::RefCell,
     hash::{Hash, Hasher},
     sync::Arc,
 };
@@ -386,6 +387,93 @@ fn cluster_x(line: &ShapedLine, byte: usize) -> f32 {
         .or_else(|| next_a.map(|(_, x)| x))
         .or_else(|| prev_b.map(|(_, x)| x))
         .unwrap_or(line.x_offset)
+}
+
+#[derive(Clone)]
+pub(crate) struct UnitGlyphMetrics {
+    ascii_adv_per_px: [f32; 95],
+    tab_digit_adv_per_px: f32,
+    line_height_per_px: f32,
+    letter_spacing_per_px: f32,
+    style: TextStyle,
+}
+
+impl UnitGlyphMetrics {
+    pub(crate) fn from_style(style: &TextStyle) -> Self {
+        let mut probe_style = style.clone();
+        probe_style.font_size = px(16.0);
+        let mut shaper = TextShaper::new();
+        let lay = shaper.build_parley("0123456789Aa", &[], &probe_style, None);
+        let primary = lay
+            .lines()
+            .next()
+            .and_then(|l| l.runs().next())
+            .map(|r| r.font().clone())
+            .expect("sans font available");
+        let (fs_px, base_lh, ls_px) = style_metrics(style);
+        let fref = swash::FontRef::from_index(primary.data.as_ref(), primary.index as usize)
+            .expect("validated primary font");
+        let m = fref.metrics(&[]);
+        let s = 1.0 / m.units_per_em.max(1) as f32;
+        let asc_per_px = (m.ascent * s).max(0.75);
+        let desc_per_px = (m.descent * s).abs().max(0.2);
+        let leading_per_px = (m.leading * s).max(0.0);
+        let line_height_per_px = base_lh.max(asc_per_px + desc_per_px + leading_per_px);
+        let (cm, gm) = (fref.charmap(), fref.glyph_metrics(&[]).scale(1.0));
+        let (mut ascii_adv_per_px, mut max_d) = ([0.5f32; 95], 0.0f32);
+        for b in 0x20u8..=0x7Eu8 {
+            let adv = gm.advance_width(cm.map(b as char));
+            if b.is_ascii_digit() {
+                max_d = max_d.max(adv);
+            }
+            ascii_adv_per_px[(b - 0x20) as usize] = adv;
+        }
+        Self {
+            ascii_adv_per_px,
+            tab_digit_adv_per_px: if style.tabular_nums { max_d } else { 0.0 },
+            line_height_per_px,
+            letter_spacing_per_px: ls_px / fs_px,
+            style: style.clone(),
+        }
+    }
+
+    pub(crate) fn line_height_per_px(&self) -> f32 {
+        self.line_height_per_px
+    }
+
+    pub(crate) fn measure_unit_width(&self, text: &str) -> f32 {
+        if text.bytes().all(|b| (0x20..=0x7E).contains(&b)) {
+            let mut sum = 0.0f32;
+            for b in text.bytes() {
+                let adv = if self.tab_digit_adv_per_px > 0.0 && b.is_ascii_digit() {
+                    self.tab_digit_adv_per_px
+                } else {
+                    self.ascii_adv_per_px[(b - 0x20) as usize]
+                };
+                sum += (adv + self.letter_spacing_per_px).max(0.0);
+            }
+            return sum;
+        }
+        thread_local! {
+            static UNICODE_SHAPER: RefCell<TextShaper> = RefCell::new(TextShaper::new());
+        }
+        let mut probe_style = self.style.clone();
+        probe_style.font_size = px(16.0);
+        UNICODE_SHAPER.with(|shaper| {
+            shaper
+                .borrow_mut()
+                .shape(text, &[], &probe_style, None)
+                .width
+                / 16.0
+        })
+    }
+
+    pub(crate) fn measure_size(&self, unit_width: f32, font_size: f32) -> (f32, f32) {
+        (
+            unit_width * font_size + 0.5,
+            self.line_height_per_px * font_size + 0.5,
+        )
+    }
 }
 
 type CacheFields = (

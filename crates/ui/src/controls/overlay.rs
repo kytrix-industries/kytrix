@@ -20,7 +20,7 @@ use crate::{
         interactive::{OverlayDirection, OverlayTransition},
         surface::Separator,
     },
-    math::{LogicalEdges, LogicalPx, LogicalSize, px},
+    math::{LogicalEdges, LogicalPoint, LogicalPx, LogicalRect, LogicalSize, px},
     style::LayoutStyle,
     theme::{ControlSize, OverlaySurfaceRole, TextRole, Theme},
     tree::NodeId,
@@ -253,18 +253,23 @@ impl PersistentHoverCardHandle {
         self.visible
     }
 
-    pub fn show_anchored(&mut self, window: &mut Window, anchor: NodeId, theme: &Theme) {
-        if !window.is_alive(self.root) || !window.is_alive(anchor) {
-            return;
-        }
-        let anchor_rect = window.node_screen_rect(anchor);
-        let card_size = window
+    fn default_card_size(&self, window: &Window) -> LogicalSize {
+        window
             .node_geometry(self.root)
             .map(|g| g.local_rect.size)
             .filter(|s| s.width.0 > 0.0 && s.height.0 > 0.0)
-            .unwrap_or_else(|| LogicalSize::new(px(240.0), px(120.0)));
+            .unwrap_or_else(|| LogicalSize::new(px(240.0), px(120.0)))
+    }
+
+    fn present_with_anchor(
+        &mut self,
+        window: &mut Window,
+        anchor: LogicalRect,
+        card_size: LogicalSize,
+        theme: &Theme,
+    ) {
         let origin = PopupPlacement {
-            anchor: anchor_rect,
+            anchor,
             side: self.side,
             align: self.align,
             offset: self.offset,
@@ -289,6 +294,36 @@ impl PersistentHoverCardHandle {
             self.visible = true;
         }
         window.mark_scene_dirty();
+    }
+
+    pub fn show_anchored(&mut self, window: &mut Window, anchor: NodeId, theme: &Theme) {
+        if !window.is_alive(self.root) || !window.is_alive(anchor) {
+            return;
+        }
+        let anchor_rect = window.node_screen_rect(anchor);
+        let card_size = self.default_card_size(window);
+        self.present_with_anchor(window, anchor_rect, card_size, theme);
+    }
+
+    pub fn show_at_point(
+        &mut self,
+        window: &mut Window,
+        point: LogicalPoint,
+        explicit_size: Option<LogicalSize>,
+        theme: &Theme,
+    ) {
+        if !window.is_alive(self.root) {
+            return;
+        }
+        let card_size = explicit_size
+            .filter(|s| s.is_finite() && s.width.0 > 0.0 && s.height.0 > 0.0)
+            .unwrap_or_else(|| self.default_card_size(window));
+        self.present_with_anchor(
+            window,
+            LogicalRect::new(point.x, point.y, px(0.0), px(0.0)),
+            card_size,
+            theme,
+        );
     }
 
     pub fn hide(&mut self, window: &mut Window, theme: &Theme) {
