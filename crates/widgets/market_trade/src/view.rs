@@ -10,14 +10,16 @@ use ui::{
     app::{LocalLayer, Window},
     color::Color,
     controls::{
+        button::{SegmentedControl, SegmentedControlHandle, SegmentedOption},
         overlay::{HoverCard, PersistentHoverCardHandle},
         select::{Select, SelectOption, SelectTone},
     },
+    finance::mode_glyph::{MarketModeGlyph, MarketModeGlyphHandle, MarketModeGlyphKind},
     interaction::{EventPhase, PopupAlign, PopupSide, Propagation, RoutedEvent},
     kit::{
         context::UiContext,
         icon::{Icon, IconName},
-        interactive::{attach_button_motion, wire_click_handler},
+        interactive::wire_click_handler,
     },
     math::{LogicalEdges, LogicalPoint, LogicalRect, px, scale_logical_length, snap_hairline_px},
     style::{
@@ -47,7 +49,6 @@ pub const SPLIT_TIME_BREAKPOINT_PX: f32 = 420.0;
 const FIXED_BODY_CHROME_PX: f32 =
     TOP_TOOLBAR_HEIGHT_PX + 1.0 + HEADER_HEIGHT_PX + 1.0 + 1.0 + PRESSURE_BAR_HEIGHT_PX;
 const BANNER_ALLOWANCE_PX: f32 = 44.0;
-const MODE_BUTTON_SIZE_PX: f32 = 24.0;
 const WHALE_ACCENT_WIDTH_PX: f32 = 2.0;
 const HOVER_CARD_WIDTH_PX: f32 = 236.0;
 const PRESSURE_BAR_HEIGHT_INNER_PX: f32 = 6.0;
@@ -94,14 +95,6 @@ pub struct HoverTarget {
     pub index: usize,
     pub visible_slot: usize,
     pub row_key: u64,
-}
-
-#[derive(Clone, Copy, Debug)]
-struct ModeButtonDom {
-    mode: MarketTradeDisplayMode,
-    root: NodeId,
-    left_bars: [NodeId; 4],
-    right_bars: [NodeId; 4],
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -211,7 +204,9 @@ pub struct MarketTradeView {
     pressure_buy_bar: NodeId,
     pressure_sell_bar: NodeId,
     sell_pct_node: NodeId,
-    mode_buttons: [ModeButtonDom; 4],
+    mode_seg_slot: NodeId,
+    mode_seg: SegmentedControlHandle,
+    mode_glyphs: [MarketModeGlyphHandle; 4],
     active_mode: MarketTradeDisplayMode,
     aggregate_active: bool,
     split_show_time: bool,
@@ -266,56 +261,18 @@ impl MarketTradeView {
                 .overflow_hidden(),
         );
 
-        let top_left = ui.mount_box(
+        let mode_seg_slot = ui.mount_box(
             top_toolbar,
-            LayoutStyle::default()
-                .row()
-                .align_center()
-                .flex_shrink(0.0)
-                .gap(px(3.0), px(0.0)),
+            LayoutStyle::default().row().align_center().flex_shrink(0.0),
             VisualStyle::default(),
         );
-        ui.set_a11y(
-            top_left,
-            accesskit::Role::RadioGroup,
-            lang.text("widget.market_trade.mode_unified"),
-            None,
+        let (mode_seg, mode_glyphs) = mount_mode_segmented(
+            ui,
+            mode_seg_slot,
+            lang,
+            MarketTradeDisplayMode::Unified,
+            Rc::clone(&actions),
         );
-
-        let mode_buttons = [
-            mount_mode_button(
-                ui,
-                top_left,
-                MarketTradeDisplayMode::Unified,
-                true,
-                lang,
-                Rc::clone(&actions),
-            ),
-            mount_mode_button(
-                ui,
-                top_left,
-                MarketTradeDisplayMode::Split,
-                false,
-                lang,
-                Rc::clone(&actions),
-            ),
-            mount_mode_button(
-                ui,
-                top_left,
-                MarketTradeDisplayMode::BuysOnly,
-                false,
-                lang,
-                Rc::clone(&actions),
-            ),
-            mount_mode_button(
-                ui,
-                top_left,
-                MarketTradeDisplayMode::SellsOnly,
-                false,
-                lang,
-                Rc::clone(&actions),
-            ),
-        ];
 
         let top_right = ui.mount_box(
             top_toolbar,
@@ -333,13 +290,13 @@ impl MarketTradeView {
             top_right,
             LayoutStyle::default()
                 .row()
-                .height(px(MODE_BUTTON_SIZE_PX))
+                .height(ControlSize::Xs.height())
                 .padding(LogicalEdges::xy(px(6.0), px(0.0)))
                 .flex_shrink(0.0)
                 .align_center()
                 .justify_center()
                 .overflow_hidden(),
-            VisualStyle::default().with_radius(ui.theme.radius.sm),
+            VisualStyle::default().with_radius(ui.theme.radius.base),
         );
         ui.set_a11y(
             agg_button,
@@ -647,7 +604,7 @@ impl MarketTradeView {
                 .overflow_hidden(),
             VisualStyle::default()
                 .with_background(ui.theme.palette.divider)
-                .with_radius(ui.theme.radius.xs),
+                .with_radius(ui.theme.radius.base),
         );
         ui.window.set_pointer_transparent(pressure_track, true);
         let pressure_buy_bar =
@@ -701,7 +658,9 @@ impl MarketTradeView {
             pressure_buy_bar,
             pressure_sell_bar,
             sell_pct_node,
-            mode_buttons,
+            mode_seg_slot,
+            mode_seg,
+            mode_glyphs,
             active_mode: MarketTradeDisplayMode::Unified,
             aggregate_active: false,
             split_show_time: false,
@@ -814,12 +773,17 @@ impl MarketTradeView {
         self.pool(lane).rows.get(slot).map(|r| r.whale_accent)
     }
 
+    pub const fn mode_segmented_node(&self) -> NodeId {
+        self.mode_seg.root()
+    }
+
     pub fn mode_button_node(&self, mode: MarketTradeDisplayMode) -> NodeId {
-        self.mode_buttons
-            .iter()
-            .find(|b| b.mode == mode)
-            .map(|b| b.root)
-            .unwrap_or(self.mode_buttons[0].root)
+        let buttons = self.mode_seg.buttons();
+        buttons[mode_index(mode).min(buttons.len().saturating_sub(1))]
+    }
+
+    pub fn mode_glyph_node(&self, mode: MarketTradeDisplayMode) -> NodeId {
+        self.mode_glyphs[mode_index(mode)].node()
     }
 
     fn pool(&self, lane: StreamLane) -> &StreamPool {
@@ -844,10 +808,13 @@ impl MarketTradeView {
         theme: &Theme,
         mode: MarketTradeDisplayMode,
     ) {
+        let prev_idx = mode_index(self.active_mode);
+        let next_idx = mode_index(mode);
         let changed = self.active_mode != mode;
         self.active_mode = mode;
-        for btn in self.mode_buttons {
-            apply_mode_button_style(window, theme, btn, btn.mode == mode);
+        if self.mode_seg.set_selected(window, next_idx, theme) {
+            self.mode_glyphs[prev_idx].sync(window, theme, false);
+            self.mode_glyphs[next_idx].sync(window, theme, true);
         }
         if !changed {
             return;
@@ -968,7 +935,7 @@ impl MarketTradeView {
         let q_filter = Rc::clone(&self.actions);
         let trigger = Select::new(options, selected)
             .size(ControlSize::Xs)
-            .tone(SelectTone::Default)
+            .tone(SelectTone::Ghost)
             .fit_content(true)
             .popup_min_width(px(88.0))
             .popup_side(PopupSide::Bottom)
@@ -1147,26 +1114,30 @@ impl MarketTradeView {
             self.pressure_track,
             VisualStyle::default()
                 .with_background(divider_color)
-                .with_radius(theme.radius.xs),
+                .with_radius(theme.radius.base),
         );
         ui.set_visual_style(
             self.pressure_buy_bar,
             VisualStyle::default()
                 .with_background(theme.market_color(true))
-                .with_radius(theme.radius.xs),
+                .with_radius(theme.radius.base),
         );
         ui.set_visual_style(
             self.pressure_sell_bar,
             VisualStyle::default()
                 .with_background(theme.market_color(false))
-                .with_radius(theme.radius.xs),
+                .with_radius(theme.radius.base),
         );
-        for btn in self.mode_buttons {
-            let label = lang.text(btn.mode.label_key());
-            ui.set_a11y(btn.root, accesskit::Role::RadioButton, label.clone(), None);
-            ui.window.set_tooltip(btn.root, Some(label));
-            apply_mode_button_style(ui.window, &theme, btn, btn.mode == self.active_mode);
-        }
+        ui.clear_children(self.mode_seg_slot);
+        let (mode_seg, mode_glyphs) = mount_mode_segmented(
+            ui,
+            self.mode_seg_slot,
+            lang,
+            self.active_mode,
+            Rc::clone(&self.actions),
+        );
+        self.mode_seg = mode_seg;
+        self.mode_glyphs = mode_glyphs;
         let agg_text = lang.text("widget.market_trade.aggregate_short");
         self.last_agg_text = agg_text.clone();
         apply_agg_button_style(
@@ -1770,7 +1741,7 @@ fn mount_pressure_segment(ui: &mut UiContext<'_>, parent: NodeId, color: Color) 
         parent,
         VisualStyle::default()
             .with_background(color)
-            .with_radius(ui.theme.radius.xs),
+            .with_radius(ui.theme.radius.base),
     )
 }
 
@@ -2450,190 +2421,66 @@ fn set_motion_rect(window: &mut Window, node: NodeId, x: f32, y: f32, w: f32, h:
     window.set_motion_scalar(node, PropertyKind::RectH, h);
 }
 
-fn mount_mode_button(
-    ui: &mut UiContext<'_>,
-    parent: NodeId,
-    mode: MarketTradeDisplayMode,
-    active: bool,
-    lang: &LanguageState,
-    actions: Rc<RefCell<Vec<ViewAction>>>,
-) -> ModeButtonDom {
-    let label = lang.text(mode.label_key());
-    let root = ui.mount_box(
-        parent,
-        LayoutStyle::default()
-            .column()
-            .size(px(MODE_BUTTON_SIZE_PX), px(MODE_BUTTON_SIZE_PX))
-            .flex_shrink(0.0)
-            .align_center()
-            .justify_center()
-            .gap(px(0.0), px(1.5)),
-        VisualStyle::default().with_radius(ui.theme.radius.sm),
-    );
-    ui.set_a11y(root, accesskit::Role::RadioButton, label.clone(), None);
-    ui.set_a11y_toggled(
-        root,
-        Some(if active {
-            accesskit::Toggled::True
-        } else {
-            accesskit::Toggled::False
-        }),
-    );
-    ui.set_focusable(root, FocusPolicy::TabStop);
-    ui.set_cursor(root, Cursor::Pointer);
-    ui.window.set_tooltip(root, Some(label));
-    wire_click_handler(ui, root, false, move || {
-        actions
-            .borrow_mut()
-            .push(ViewAction::SelectDisplayMode(mode));
-    });
-
-    let mut left_bars = [root; 4];
-    let mut right_bars = [root; 4];
-    let (lw, rw) = if mode.is_split() {
-        (6.0, 6.0)
-    } else {
-        (5.0, 7.0)
-    };
-    for idx in 0..4 {
-        let row = ui.mount_box(
-            root,
-            LayoutStyle::default()
-                .row()
-                .align_center()
-                .gap(px(2.0), px(0.0)),
-            VisualStyle::default(),
-        );
-        ui.window.set_pointer_transparent(row, true);
-        ui.set_a11y_hidden(row, true);
-        let left = ui.mount_box(
-            row,
-            LayoutStyle::default()
-                .size(px(lw), px(2.0))
-                .flex_shrink(0.0),
-            VisualStyle::default().with_radius(ui.theme.radius.none),
-        );
-        ui.window.set_pointer_transparent(left, true);
-        ui.set_a11y_hidden(left, true);
-        let right = ui.mount_box(
-            row,
-            LayoutStyle::default()
-                .size(px(rw), px(2.0))
-                .flex_shrink(0.0),
-            VisualStyle::default().with_radius(ui.theme.radius.none),
-        );
-        ui.window.set_pointer_transparent(right, true);
-        ui.set_a11y_hidden(right, true);
-        left_bars[idx] = left;
-        right_bars[idx] = right;
+const fn mode_index(mode: MarketTradeDisplayMode) -> usize {
+    match mode {
+        MarketTradeDisplayMode::Unified => 0,
+        MarketTradeDisplayMode::Split => 1,
+        MarketTradeDisplayMode::BuysOnly => 2,
+        MarketTradeDisplayMode::SellsOnly => 3,
     }
-
-    let dom = ModeButtonDom {
-        mode,
-        root,
-        left_bars,
-        right_bars,
-    };
-    let theme = ui.theme.clone();
-    apply_mode_button_style(ui.window, &theme, dom, active);
-    let rest_bg = if active {
-        theme.palette.control_subtle
-    } else {
-        Color::TRANSPARENT
-    };
-    let rest_border = if active {
-        Some(theme.palette.accent_border)
-    } else {
-        Some(Color::TRANSPARENT)
-    };
-    attach_button_motion(ui, root, rest_bg, rest_border, false);
-    dom
 }
 
-fn apply_mode_button_style(window: &mut Window, theme: &Theme, dom: ModeButtonDom, active: bool) {
-    let p = theme.palette;
-    let bg = if active {
-        p.control_subtle
-    } else {
-        Color::TRANSPARENT
-    };
-    let border = if active {
-        p.accent_border
-    } else {
-        Color::TRANSPARENT
-    };
-    let _ = window.set_visual_style(
-        dom.root,
-        VisualStyle::default()
-            .with_background(bg)
-            .with_border(px(1.0), border)
-            .with_radius(theme.radius.sm),
-    );
-    window.set_a11y_toggled(
-        dom.root,
-        Some(if active {
-            accesskit::Toggled::True
-        } else {
-            accesskit::Toggled::False
-        }),
-    );
-
-    let up = theme.market_color(true);
-    let down = theme.market_color(false);
-    let neutral = if active { p.text_secondary } else { p.text_dim };
-    let alpha = if active { 1.0 } else { 0.65 };
-    for idx in 0..4 {
-        let (left_col, right_col) = match dom.mode {
-            MarketTradeDisplayMode::Unified => {
-                let c = if idx % 2 == 0 { up } else { down };
-                (c.with_opacity(alpha), neutral)
-            }
-            MarketTradeDisplayMode::Split => (up.with_opacity(alpha), down.with_opacity(alpha)),
-            MarketTradeDisplayMode::BuysOnly => (up.with_opacity(alpha), neutral),
-            MarketTradeDisplayMode::SellsOnly => (down.with_opacity(alpha), neutral),
-        };
-        let _ = window.set_visual_style(
-            dom.left_bars[idx],
-            VisualStyle::default()
-                .with_background(left_col)
-                .with_radius(theme.radius.none),
-        );
-        let _ = window.set_visual_style(
-            dom.right_bars[idx],
-            VisualStyle::default()
-                .with_background(right_col)
-                .with_radius(theme.radius.none),
-        );
+const fn mode_from_index(idx: usize) -> MarketTradeDisplayMode {
+    match idx {
+        1 => MarketTradeDisplayMode::Split,
+        2 => MarketTradeDisplayMode::BuysOnly,
+        3 => MarketTradeDisplayMode::SellsOnly,
+        _ => MarketTradeDisplayMode::Unified,
     }
+}
 
-    let hover_bg = if active {
-        blend_over(p.hover_veil, bg)
-    } else {
-        p.hover_veil
-    };
-    let press_bg = blend_over(p.active_veil, bg);
-    let st = NodeStateStyle::default()
-        .with_rest(
-            StateStyleTarget::default()
-                .with_fill(bg)
-                .with_border_color(border)
-                .with_scale(1.0),
-        )
-        .with_hover(
-            StateStyleTarget::default()
-                .with_fill(hover_bg)
-                .with_border_color(border)
-                .with_scale(1.0),
-        )
-        .with_pressed(
-            StateStyleTarget::default()
-                .with_fill(press_bg)
-                .with_border_color(border)
-                .with_scale(theme.motion.press_scale),
-        )
-        .with_focus_ring(theme.focus_ring())
-        .with_durations(theme.motion.hover_duration_s, theme.motion.press_duration_s);
-    window.set_state_style(dom.root, st);
+const fn mode_glyph_kind(mode: MarketTradeDisplayMode) -> MarketModeGlyphKind {
+    match mode {
+        MarketTradeDisplayMode::Unified => MarketModeGlyphKind::StreamUnified,
+        MarketTradeDisplayMode::Split => MarketModeGlyphKind::StreamSplit,
+        MarketTradeDisplayMode::BuysOnly => MarketModeGlyphKind::UpOnly,
+        MarketTradeDisplayMode::SellsOnly => MarketModeGlyphKind::DownOnly,
+    }
+}
+
+fn mount_mode_segmented(
+    ui: &mut UiContext<'_>,
+    parent: NodeId,
+    lang: &LanguageState,
+    active_mode: MarketTradeDisplayMode,
+    actions: Rc<RefCell<Vec<ViewAction>>>,
+) -> (SegmentedControlHandle, [MarketModeGlyphHandle; 4]) {
+    let options: Vec<SegmentedOption> = MarketTradeDisplayMode::ALL
+        .iter()
+        .map(|&mode| {
+            let label = lang.text(mode.label_key());
+            SegmentedOption::new(mode.label_key(), label.clone()).tooltip(label)
+        })
+        .collect();
+    let (handle, glyphs_vec) = SegmentedControl::new(options, mode_index(active_mode))
+        .size(ControlSize::Xs)
+        .a11y_label(lang.text("widget.market_trade.mode_unified"))
+        .mount_custom_with(
+            ui,
+            parent,
+            |ui, btn, idx, active| {
+                MarketModeGlyph::new(mode_glyph_kind(mode_from_index(idx)))
+                    .active(active)
+                    .mount(ui, btn)
+            },
+            move |idx| {
+                actions
+                    .borrow_mut()
+                    .push(ViewAction::SelectDisplayMode(mode_from_index(idx)));
+            },
+        );
+    let glyphs = [glyphs_vec[0], glyphs_vec[1], glyphs_vec[2], glyphs_vec[3]];
+    (handle, glyphs)
 }
 
 fn apply_agg_button_style(
@@ -2657,7 +2504,7 @@ fn apply_agg_button_style(
         VisualStyle::default()
             .with_background(bg)
             .with_border(px(1.0), border)
-            .with_radius(theme.radius.sm),
+            .with_radius(theme.radius.base),
     );
     window.set_a11y_toggled(
         button,
@@ -2787,8 +2634,7 @@ fn jump_pill_visual(theme: &Theme, visible: bool) -> VisualStyle {
     let p = theme.palette;
     VisualStyle::default()
         .with_background(blend_over(p.glass_floating, p.canvas))
-        .with_border(px(1.0), p.accent_border)
-        .with_radius(theme.radius.pill)
+        .with_radius(theme.radius.base)
         .with_shadow(p.shadow_floating)
         .with_opacity(if visible { 1.0 } else { 0.0 })
 }
@@ -3038,7 +2884,7 @@ fn hover_badge_visual(theme: &Theme, side: TradeSide, shown: bool) -> VisualStyl
     VisualStyle::default()
         .with_background(col.with_opacity(0.18))
         .with_border(px(1.0), col.with_opacity(0.42))
-        .with_radius(theme.radius.xs)
+        .with_radius(theme.radius.base)
         .with_opacity(if shown { 1.0 } else { 0.0 })
 }
 

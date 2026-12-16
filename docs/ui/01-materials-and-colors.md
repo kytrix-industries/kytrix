@@ -8,22 +8,21 @@ Kytrix uses a single dark-only material hierarchy. Upper crates (`widget`, `widg
 
 | Role | Fill / Base | Backdrop Blur | Border | Radius | Notes |
 | --- | --- | --- | --- | --- | --- |
-| `SurfaceRole::Canvas` | `#16161A` (`palette.canvas`) | None | None | `0px` (`none`) | Root clear surface + circadian radial ambient spotlight & progressive frost (`CircadianTokens`) |
-| `SurfaceRole::ShellBar` | `rgba(24, 24, 29, 0.78)` (`palette.shell_bar`) | `16px` | `1px` `border_subtle` (`WHITE @ 0.06`) | `0px` (`none`) | Desktop `TitleBar` (`36px`) and `StatusBar` (`24px`); bottom/top edge hairline divider |
-| `SurfaceRole::GlassPanel` | `rgba(32, 32, 39, 0.86)` (`palette.glass_panel`) | `20px` | `1px` `border_panel` (`WHITE @ 0.07`) | `8px` (`radius.md`) | Workspace docked panes and primary glass containers |
-| `SurfaceRole::SectionCard` | `rgba(255, 255, 255, 0.025)` (`palette.section_card`) | None | `1px` `border_subtle` (`WHITE @ 0.06`) | `8px` (`radius.md`) | Grouped sub-panels inside panes, settings sections, and cards |
-| `SurfaceRole::InputWell` | `#1A1A20` (`palette.input_well`) | None | `1px` `border_default` (`WHITE @ 0.10`) | `4px` (`radius.sm`) | Recessed wells for `TextInput`, `SearchInput`, `SecretInput`, `NumberInput`, `Combobox` input |
-| `SurfaceRole::Control` | `#363540` rest (`#42414E` hover, `#2D2C36` press) | None | `1px` `border_default` (`WHITE @ 0.10`) | `4px` (`radius.sm`) | Interactive surface for buttons, triggers, segmented pills, and toggles |
-| `SurfaceRole::FlatRow` | `Color::TRANSPARENT` rest | None | None | `4px` (`radius.sm`) | List rows, menu items, table rows; hover uses `hover_veil`, active uses `active_veil` |
+| `SurfaceRole::Canvas` | `#16161A` (`palette.canvas`) | None | None | `0px` (`none`) | Root clear surface + circadian radial ambient spotlight & progressive frost (`CircadianTokens`); desktop `TitleBar` (`40px`) and `StatusBar` (`24px`) sit transparently on `Canvas` via `VisualStyle::default()` |
+| `SurfaceRole::GlassPanel` | `rgba(34, 34, 42, 0.78)` (`palette.glass_panel`) | `20px` | None (`0px`) | `4px` (`radius.base`) | Workspace docked panes and primary borderless glass containers (active drag/drop highlights preserve `accent_border`) |
+| `SurfaceRole::SectionCard` | `rgba(255, 255, 255, 0.025)` (`palette.section_card`) | None | `1px` `border_subtle` (`WHITE @ 0.06`) | `4px` (`radius.base`) | Grouped sub-panels inside panes, settings sections, and cards (`12px` padding, `8px` gap) |
+| `SurfaceRole::InputWell` | `#1A1A20` (`palette.input_well`) | None | `1px` `border_default` (`WHITE @ 0.10`) | `4px` (`radius.base`) | Recessed wells for `TextInput`, `SearchInput`, `SecretInput`, `NumberInput`, `Combobox` input |
+| `SurfaceRole::Control` | `#363540` rest (`#42414E` hover, `#2D2C36` press) | None | `1px` `border_default` (`WHITE @ 0.10`) | `4px` (`radius.base`) | Interactive surface for buttons, triggers, segmented capsule, and toggles |
+| `SurfaceRole::FlatRow` | `Color::TRANSPARENT` rest | None | None | `4px` (`radius.base`) | List rows, menu items, table rows; hover uses `hover_veil`, active uses `active_veil` |
 
 ### 1.2 Crate-Internal `OverlaySurfaceRole`
 
 | Role | Fill / Base | Backdrop Blur | Border | Radius | Shadow & Scrim |
 | --- | --- | --- | --- | --- | --- |
-| `OverlaySurfaceRole::GlassFloating` | `rgba(30, 30, 37, 0.94)` (`palette.glass_floating`) | `32px` | `1px` `border_glass_rim` (`WHITE @ 0.12`) | `8px` (`radius.md`), or `4px` (`radius.sm`) for `Tooltip` | `shadow_floating` (`offset (0, 10)`, `blur 24px`, `spread -2px`, `BLACK @ 0.62`); `shadow_tooltip` for `Tooltip` |
-| `OverlaySurfaceRole::GlassModal` | `rgba(28, 28, 35, 0.96)` (`palette.glass_modal`) | `36px` | `1px` `border_glass_rim_strong` (`WHITE @ 0.15`) | `12px` (`radius.lg`) | `shadow_modal` (`offset (0, 16)`, `blur 36px`, `spread -4px`, `BLACK @ 0.74`); backdrop `scrim` `rgba(8, 8, 11, 0.64)` |
+| `OverlaySurfaceRole::GlassFloating` | `rgba(32, 32, 40, 0.84)` (`palette.glass_floating`) | `32px` | None (`0px`) | `4px` (`radius.base`) | `shadow_floating` (`offset (0, 12)`, `blur 28px`, `spread -2px`, `BLACK @ 0.68`); `shadow_tooltip` (`offset (0, 6)`, `blur 16px`, `spread -2px`, `BLACK @ 0.56`) for `Tooltip` |
+| `OverlaySurfaceRole::GlassModal` | `rgba(30, 30, 38, 0.88)` (`palette.glass_modal`) | `36px` | None (`0px`) | `4px` (`radius.base`) | `shadow_modal` (`offset (0, 18)`, `blur 42px`, `spread -4px`, `BLACK @ 0.78`); backdrop `scrim` `rgba(8, 8, 11, 0.64)` |
 
-`Theme::overlay_surface_visual(&self, role: OverlaySurfaceRole) -> VisualStyle` is `pub(crate)` so upper crates cannot fabricate arbitrary floating glass boxes outside `OverlayPortal`.
+`Theme::overlay_surface_visual(&self, role: OverlaySurfaceRole) -> VisualStyle` is `pub(crate)` so upper crates cannot fabricate arbitrary floating glass boxes outside `OverlayPortal`. `Tooltip` and widget floating HUDs (`candlestick` floating action/auto-Y HUDs, `global_shipping_chokepoint` map HUD, `force_order`/`market_trade` `jump_pill`) are also borderless (`0px` outer border), separated from the canvas by frosted fills and elevation shadows while preserving WCAG contrast (`text_primary >= 10.0`, `text_secondary`/`market_*` `>= 4.5`) and `GlassPanel > Canvas` luminance separation.
 
 ---
 
@@ -56,29 +55,26 @@ Circadian backdrop computation is owned by `crates/ui/src/theme.rs` via `Circadi
 | --- | --- | --- |
 | `canvas` | `#16161A` | Root window background & clear color |
 | `canvas_ambient` | `#23222A` | Fallback radial ambient gradient anchor |
-| `shell_bar` | `rgba(24, 24, 29, 0.78)` | `TitleBar` and `StatusBar` fill |
-| `glass_panel` | `rgba(32, 32, 39, 0.86)` | Docked workspace panes |
+| `glass_panel` | `rgba(34, 34, 42, 0.78)` | Borderless docked workspace panes |
 | `section_card` | `rgba(255, 255, 255, 0.025)` | Grouped settings/sub-section cards |
 | `input_well` | `#1A1A20` | Recessed text/search/secret/number input background |
 | `control` | `#363540` | Default interactive control fill |
 | `control_hover` | `#42414E` | Hovered control fill |
 | `control_press` | `#2D2C36` | Pressed control fill |
 | `control_subtle` | `#2A2931` | Subtle secondary/quiet control container |
-| `glass_floating` | `rgba(30, 30, 37, 0.94)` | Popovers, menus, selects, hover cards, tooltips |
-| `glass_modal` | `rgba(28, 28, 35, 0.96)` | `ModalShell` & `ConfirmDialog` |
+| `glass_floating` | `rgba(32, 32, 40, 0.84)` | Borderless popovers, menus, selects, hover cards, tooltips, floating HUDs |
+| `glass_modal` | `rgba(30, 30, 38, 0.88)` | Borderless `ModalShell` & `ConfirmDialog` |
 | `scrim` | `rgba(8, 8, 11, 0.64)` | Modal backdrop dimmer |
-| `border_subtle` | `WHITE @ 0.06` | `ShellBar`, `SectionCard`, quiet hairline containers |
-| `border_panel` | `WHITE @ 0.07` | `GlassPanel` perimeter stroke |
+| `border_subtle` | `WHITE @ 0.06` | `SectionCard`, quiet hairline containers |
 | `border_default` | `WHITE @ 0.10` | `InputWell`, `Control`, interactive outlines |
-| `border_glass_rim` | `WHITE @ 0.12` | `GlassFloating` crisp specular rim |
-| `border_glass_rim_strong` | `WHITE @ 0.15` | `GlassModal` crisp specular rim |
+| `border_glass_rim_strong` | `WHITE @ 0.15` | Hover border highlight for unchecked `Checkbox`, `Switch`, and `Radio` controls (`controls/toggle.rs`) |
 | `hover_veil` | `WHITE @ 0.025` | Row/ghost hover overlay |
 | `active_veil` | `BLACK @ 0.16` | Pressed/recessed overlay |
 | `divider` | `WHITE @ 0.06` | 1px horizontal/vertical `Separator` |
 | `grid_line` | `WHITE @ 0.04` | Chart/table hairline grid |
-| `shadow_floating` | `(0, 10)`, blur `24px`, spread `-2px`, `BLACK @ 0.62` | Floating overlays |
-| `shadow_modal` | `(0, 16)`, blur `36px`, spread `-4px`, `BLACK @ 0.74` | Modals & dialogs |
-| `shadow_tooltip` | `(0, 4)`, blur `12px`, spread `-2px`, `BLACK @ 0.48` | Tooltips |
+| `shadow_floating` | `(0, 12)`, blur `28px`, spread `-2px`, `BLACK @ 0.68` | Floating overlays & floating HUD cards |
+| `shadow_modal` | `(0, 18)`, blur `42px`, spread `-4px`, `BLACK @ 0.78` | Modals & dialogs |
+| `shadow_tooltip` | `(0, 6)`, blur `16px`, spread `-2px`, `BLACK @ 0.56` | Tooltips & compact chart HUD pills |
 
 ### 3.2 Tier 3: Text Hierarchy & Warm Titanium Accent
 

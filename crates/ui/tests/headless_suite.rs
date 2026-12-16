@@ -18,7 +18,7 @@ use ui::{
         navigation::ScrollArea,
         overlay::ConfirmDialog,
         select::{Select, SelectOption},
-        tabs::{TabBar, TabItem, TabStyle},
+        tabs::{TabBar, TabItem},
         toggle::{CheckState, Checkbox, Switch},
     },
     event::{ImeClause, ImeClauseKind, InputKind, Modifiers, PointerButton},
@@ -429,7 +429,6 @@ fn headless_bidirectional_a11y_incremental_and_actions() {
             vec![TabItem::new("t0", "Spot"), TabItem::new("t1", "Perp")],
             0,
         )
-        .style(TabStyle::Underline)
         .mount(&mut ctx, root);
         let select_trigger = Select::new(
             vec![

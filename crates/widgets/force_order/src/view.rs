@@ -24,6 +24,7 @@ use ui::{
         select::{Select, SelectOption, SelectTone},
     },
     event::{KeyCode, PointerButton},
+    finance::mode_glyph::{MarketModeGlyph, MarketModeGlyphHandle, MarketModeGlyphKind},
     interaction::{EventPhase, PopupAlign, PopupSide, Propagation, RoutedEvent},
     kit::{
         context::UiContext,
@@ -92,7 +93,8 @@ fn fixed_body_chrome_px(theme: &Theme) -> f32 {
 }
 
 fn mode_seg_fallback_width(theme: &Theme) -> f32 {
-    theme.chrome.control_xs.value() * 4.0 + 10.0
+    let inner_h = theme.chrome.control_xs.value() - theme.spacing.xxs.value() * 2.0;
+    inner_h * 4.0 + theme.spacing.xxs.value() * 5.0
 }
 
 pub const fn split_time_breakpoint_px() -> f32 {
@@ -203,13 +205,6 @@ pub struct HoverTarget {
 }
 
 #[derive(Clone, Copy, Debug)]
-struct ModeGlyphDom {
-    mode: ForceOrderDisplayMode,
-    left_bars: [NodeId; 4],
-    right_bars: [NodeId; 4],
-}
-
-#[derive(Clone, Copy, Debug)]
 struct OverlayQuadPair {
     row_veil: NodeId,
     edge_line: NodeId,
@@ -315,7 +310,7 @@ pub struct ForceOrderView {
     filter_bar: NodeId,
     mode_seg_slot: NodeId,
     mode_seg: SegmentedControlHandle,
-    mode_glyphs: [ModeGlyphDom; 4],
+    mode_glyphs: [MarketModeGlyphHandle; 4],
     search_wrap: NodeId,
     search_text_node: NodeId,
     clear_coin_btn: NodeId,
@@ -848,7 +843,7 @@ impl ForceOrderView {
                 .overflow_hidden(),
             VisualStyle::default()
                 .with_background(divider_color)
-                .with_radius(ui.theme.radius.xs),
+                .with_radius(ui.theme.radius.base),
         );
         ui.window.set_pointer_transparent(dominance_track, true);
         let dominance_short_bar =
@@ -1067,9 +1062,8 @@ impl ForceOrderView {
         buttons[mode_index(mode).min(buttons.len().saturating_sub(1))]
     }
 
-    pub fn mode_glyph_bar_nodes(&self, mode: ForceOrderDisplayMode) -> ([NodeId; 4], [NodeId; 4]) {
-        let g = self.mode_glyphs[mode_index(mode)];
-        (g.left_bars, g.right_bars)
+    pub fn mode_glyph_node(&self, mode: ForceOrderDisplayMode) -> NodeId {
+        self.mode_glyphs[mode_index(mode)].node()
     }
 
     pub fn lane_hover_overlay_nodes(&self, lane: StreamLane) -> (NodeId, NodeId) {
@@ -1189,8 +1183,8 @@ impl ForceOrderView {
             }
         }
         if self.mode_seg.set_selected(window, next_idx, theme) {
-            apply_mode_glyph_style(window, theme, self.mode_glyphs[prev_idx], false);
-            apply_mode_glyph_style(window, theme, self.mode_glyphs[next_idx], true);
+            self.mode_glyphs[prev_idx].sync(window, theme, false);
+            self.mode_glyphs[next_idx].sync(window, theme, true);
         }
     }
 
@@ -1364,7 +1358,7 @@ impl ForceOrderView {
             let _ = window.set_visual_style(
                 self.clear_coin_btn,
                 VisualStyle::default()
-                    .with_radius(theme.radius.xs)
+                    .with_radius(theme.radius.base)
                     .with_opacity(if has_coin { 1.0 } else { 0.0 }),
             );
             window.set_pointer_transparent(self.clear_coin_btn, !has_coin);
@@ -2614,19 +2608,19 @@ impl ForceOrderView {
             self.dominance_track,
             VisualStyle::default()
                 .with_background(div)
-                .with_radius(theme.radius.xs),
+                .with_radius(theme.radius.base),
         );
         ui.set_visual_style(
             self.dominance_short_bar,
             VisualStyle::default()
                 .with_background(theme.market_color(true))
-                .with_radius(theme.radius.xs),
+                .with_radius(theme.radius.base),
         );
         ui.set_visual_style(
             self.dominance_long_bar,
             VisualStyle::default()
                 .with_background(theme.market_color(false))
-                .with_radius(theme.radius.xs),
+                .with_radius(theme.radius.base),
         );
 
         self.sync_filter_bar(ui.window, &theme, lang, config, available_venues, true);
@@ -2651,12 +2645,12 @@ const fn mode_index(mode: ForceOrderDisplayMode) -> usize {
     }
 }
 
-const fn mode_from_index(idx: usize) -> ForceOrderDisplayMode {
-    match idx {
-        1 => ForceOrderDisplayMode::Split,
-        2 => ForceOrderDisplayMode::ShortsOnly,
-        3 => ForceOrderDisplayMode::LongsOnly,
-        _ => ForceOrderDisplayMode::Unified,
+const fn mode_glyph_kind(mode: ForceOrderDisplayMode) -> MarketModeGlyphKind {
+    match mode {
+        ForceOrderDisplayMode::Unified => MarketModeGlyphKind::StreamUnified,
+        ForceOrderDisplayMode::Split => MarketModeGlyphKind::StreamSplit,
+        ForceOrderDisplayMode::ShortsOnly => MarketModeGlyphKind::UpOnly,
+        ForceOrderDisplayMode::LongsOnly => MarketModeGlyphKind::DownOnly,
     }
 }
 
@@ -2696,13 +2690,22 @@ fn mount_pane_toolbar(
     handle
 }
 
+const fn mode_from_index(idx: usize) -> ForceOrderDisplayMode {
+    match idx {
+        1 => ForceOrderDisplayMode::Split,
+        2 => ForceOrderDisplayMode::ShortsOnly,
+        3 => ForceOrderDisplayMode::LongsOnly,
+        _ => ForceOrderDisplayMode::Unified,
+    }
+}
+
 fn mount_mode_segmented(
     ui: &mut UiContext<'_>,
     parent: NodeId,
     lang: &LanguageState,
     active_mode: ForceOrderDisplayMode,
     actions: Rc<RefCell<Vec<ViewAction>>>,
-) -> (SegmentedControlHandle, [ModeGlyphDom; 4]) {
+) -> (SegmentedControlHandle, [MarketModeGlyphHandle; 4]) {
     let options: Vec<SegmentedOption> = ForceOrderDisplayMode::ALL
         .iter()
         .map(|&mode| {
@@ -2717,8 +2720,9 @@ fn mount_mode_segmented(
             ui,
             parent,
             |ui, btn, idx, active| {
-                let mode = mode_from_index(idx);
-                mount_mode_glyph(ui, btn, mode, active)
+                MarketModeGlyph::new(mode_glyph_kind(mode_from_index(idx)))
+                    .active(active)
+                    .mount(ui, btn)
             },
             move |idx| {
                 actions
@@ -2728,74 +2732,6 @@ fn mount_mode_segmented(
         );
     let glyphs = [glyphs_vec[0], glyphs_vec[1], glyphs_vec[2], glyphs_vec[3]];
     (handle, glyphs)
-}
-
-fn mount_mode_glyph(
-    ui: &mut UiContext<'_>,
-    parent: NodeId,
-    mode: ForceOrderDisplayMode,
-    active: bool,
-) -> ModeGlyphDom {
-    let wrap = ui.mount_box(
-        parent,
-        LayoutStyle::default()
-            .column()
-            .align_center()
-            .justify_center()
-            .gap(px(0.0), px(1.5)),
-        VisualStyle::default(),
-    );
-    ui.window.set_pointer_transparent(wrap, true);
-    ui.set_a11y_hidden(wrap, true);
-
-    let mut left_bars = [wrap; 4];
-    let mut right_bars = [wrap; 4];
-    let (lw, rw) = if mode.is_split() {
-        (6.0, 6.0)
-    } else {
-        (5.0, 7.0)
-    };
-    for idx in 0..4 {
-        let row = ui.mount_box(
-            wrap,
-            LayoutStyle::default()
-                .row()
-                .align_center()
-                .gap(px(2.0), px(0.0)),
-            VisualStyle::default(),
-        );
-        ui.window.set_pointer_transparent(row, true);
-        ui.set_a11y_hidden(row, true);
-        let left = ui.mount_box(
-            row,
-            LayoutStyle::default()
-                .size(px(lw), px(2.0))
-                .flex_shrink(0.0),
-            VisualStyle::default().with_radius(ui.theme.radius.none),
-        );
-        ui.window.set_pointer_transparent(left, true);
-        ui.set_a11y_hidden(left, true);
-        let right = ui.mount_box(
-            row,
-            LayoutStyle::default()
-                .size(px(rw), px(2.0))
-                .flex_shrink(0.0),
-            VisualStyle::default().with_radius(ui.theme.radius.none),
-        );
-        ui.window.set_pointer_transparent(right, true);
-        ui.set_a11y_hidden(right, true);
-        left_bars[idx] = left;
-        right_bars[idx] = right;
-    }
-
-    let dom = ModeGlyphDom {
-        mode,
-        left_bars,
-        right_bars,
-    };
-    let theme = ui.theme.clone();
-    apply_mode_glyph_style(ui.window, &theme, dom, active);
-    dom
 }
 
 fn mount_search_controls(
@@ -2874,7 +2810,7 @@ fn mount_search_controls(
             .justify_center()
             .overflow_hidden(),
         VisualStyle::default()
-            .with_radius(theme.radius.xs)
+            .with_radius(theme.radius.base)
             .with_opacity(if clear_visible { 1.0 } else { 0.0 }),
     );
     ui.set_local_layer(clear_coin_btn, LocalLayer::Raised);
@@ -2996,7 +2932,7 @@ fn mount_filter_trigger(
         VisualStyle::default()
             .with_background(ui.theme.palette.control_subtle)
             .with_border(px(1.0), ui.theme.palette.divider)
-            .with_radius(ui.theme.radius.sm),
+            .with_radius(ui.theme.radius.base),
     );
     ui.set_a11y(btn, accesskit::Role::ComboBox, a11y_label, None);
     ui.set_focusable(btn, FocusPolicy::TabStop);
@@ -3027,7 +2963,7 @@ fn apply_trigger_style(window: &mut Window, theme: &Theme, btn: NodeId, active: 
         VisualStyle::default()
             .with_background(bg)
             .with_border(px(1.0), border)
-            .with_radius(theme.radius.sm),
+            .with_radius(theme.radius.base),
     );
     let hover_bg = blend_over(p.hover_veil, bg);
     let press_bg = blend_over(p.active_veil, bg);
@@ -3071,7 +3007,7 @@ fn mount_popup_item_box(
             .align_center()
             .gap(px(6.0), px(0.0))
             .overflow_hidden(),
-        VisualStyle::default().with_radius(ui.theme.radius.sm),
+        VisualStyle::default().with_radius(ui.theme.radius.base),
     );
     ui.set_a11y(item_btn, accesskit::Role::MenuItem, label, None);
     ui.set_focusable(item_btn, FocusPolicy::TabStop);
@@ -3365,7 +3301,7 @@ fn mount_dominance_segment(ui: &mut UiContext<'_>, parent: NodeId, color: Color)
         parent,
         VisualStyle::default()
             .with_background(color)
-            .with_radius(ui.theme.radius.xs),
+            .with_radius(ui.theme.radius.base),
     )
 }
 
@@ -4187,37 +4123,6 @@ fn set_motion_rect(window: &mut Window, node: NodeId, x: f32, y: f32, w: f32, h:
     window.set_motion_scalar(node, PropertyKind::RectH, h);
 }
 
-fn apply_mode_glyph_style(window: &mut Window, theme: &Theme, dom: ModeGlyphDom, active: bool) {
-    let p = theme.palette;
-    let up = theme.market_color(true);
-    let down = theme.market_color(false);
-    let neutral = if active { p.text_secondary } else { p.text_dim };
-    let alpha = if active { 1.0 } else { 0.65 };
-    for idx in 0..4 {
-        let (left_col, right_col) = match dom.mode {
-            ForceOrderDisplayMode::Unified => {
-                let c = if idx % 2 == 0 { up } else { down };
-                (c.with_opacity(alpha), neutral)
-            }
-            ForceOrderDisplayMode::Split => (up.with_opacity(alpha), down.with_opacity(alpha)),
-            ForceOrderDisplayMode::ShortsOnly => (up.with_opacity(alpha), neutral),
-            ForceOrderDisplayMode::LongsOnly => (down.with_opacity(alpha), neutral),
-        };
-        let _ = window.set_visual_style(
-            dom.left_bars[idx],
-            VisualStyle::default()
-                .with_background(left_col)
-                .with_radius(theme.radius.none),
-        );
-        let _ = window.set_visual_style(
-            dom.right_bars[idx],
-            VisualStyle::default()
-                .with_background(right_col)
-                .with_radius(theme.radius.none),
-        );
-    }
-}
-
 fn volume_bar_visual(side_col: Color, tier: LiquidationTier) -> VisualStyle {
     let (a0, a1) = match tier {
         LiquidationTier::Normal => (0.04, 0.14),
@@ -4236,15 +4141,14 @@ fn side_badge_visual(theme: &Theme, is_positive_impact: bool) -> VisualStyle {
     VisualStyle::default()
         .with_background(col.with_opacity(0.14))
         .with_border(px(1.0), col.with_opacity(0.32))
-        .with_radius(theme.radius.xs)
+        .with_radius(theme.radius.base)
 }
 
 fn jump_pill_visual(theme: &Theme, visible: bool) -> VisualStyle {
     let p = theme.palette;
     VisualStyle::default()
         .with_background(blend_over(p.glass_floating, p.canvas))
-        .with_border(px(1.0), p.accent_border)
-        .with_radius(theme.radius.pill)
+        .with_radius(theme.radius.base)
         .with_shadow(p.shadow_floating)
         .with_opacity(if visible { 1.0 } else { 0.0 })
 }
@@ -4960,7 +4864,7 @@ impl ForceOrderHoverCard {
                 VisualStyle::default()
                     .with_background(tier_col.with_opacity(0.14))
                     .with_border(px(1.0), tier_col.with_opacity(0.32))
-                    .with_radius(theme.radius.xs),
+                    .with_radius(theme.radius.base),
             );
             window.set_text_content_paint_only(
                 nodes.tier_badge_text,

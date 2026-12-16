@@ -11,14 +11,6 @@ workspace = true
 bench = false
 
 [[example]]
-name = "demo"
-path = "examples/demo.rs"
-
-[[example]]
-name = "gallery"
-path = "examples/gallery.rs"
-
-[[example]]
 name = "showroom"
 path = "examples/showroom.rs"
 

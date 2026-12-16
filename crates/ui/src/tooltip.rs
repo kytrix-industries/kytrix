@@ -115,7 +115,6 @@ impl TooltipSource {
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct TooltipStyle {
     pub background: Color,
-    pub border_color: Color,
     pub text_color: Color,
     pub corner_radius: LogicalPx,
     pub font_size: LogicalPx,
@@ -126,16 +125,15 @@ pub struct TooltipStyle {
 impl Default for TooltipStyle {
     fn default() -> Self {
         Self {
-            background: Color::rgb8(30, 30, 37).with_opacity(0.94),
-            border_color: Color::WHITE.with_opacity(0.12),
+            background: Color::rgb8(32, 32, 40).with_opacity(0.84),
             text_color: Color::hex(0xEDEBE6),
             corner_radius: px(4.0),
             font_size: px(11.0),
             shadow: ShadowStyle {
-                offset: LogicalPoint::new(px(0.0), px(4.0)),
-                blur: px(12.0),
+                offset: LogicalPoint::new(px(0.0), px(6.0)),
+                blur: px(16.0),
                 spread: px(-2.0),
-                color: Color::srgb(0.0, 0.0, 0.0, 0.48),
+                color: Color::srgb(0.0, 0.0, 0.0, 0.56),
             },
             backdrop_blur: px(32.0),
         }
@@ -253,7 +251,6 @@ fn tooltip_box_visual(style: TooltipStyle) -> VisualStyle {
     VisualStyle::default()
         .with_backdrop_blur(style.backdrop_blur)
         .with_background(style.background)
-        .with_border(px(1.0), style.border_color)
         .with_radius(style.corner_radius)
         .with_shadow(style.shadow)
 }

@@ -1150,11 +1150,20 @@ pub(super) fn mount_proxy_editor_contents(
         let pw_focus_actions = Rc::clone(actions);
         ui.window
             .on_event(pw_text, EventPhase::Target, move |ev, _| {
-                if matches!(ev.event, RoutedEvent::FocusIn) {
-                    push_action(
-                        &pw_focus_actions,
-                        SettingsAction::FocusField(FocusedField::ProxyPassword),
-                    );
+                match ev.event {
+                    RoutedEvent::FocusIn => {
+                        push_action(
+                            &pw_focus_actions,
+                            SettingsAction::FocusField(FocusedField::ProxyPassword),
+                        );
+                    }
+                    RoutedEvent::FocusOut => {
+                        push_action(
+                            &pw_focus_actions,
+                            SettingsAction::BlurField(FocusedField::ProxyPassword),
+                        );
+                    }
+                    _ => {}
                 }
                 Propagation::Continue
             });

@@ -250,7 +250,7 @@ impl GalleryView {
             VisualStyle::default()
                 .with_background(p.accent_soft)
                 .with_border(px(1.0), p.accent_border)
-                .with_radius(ctx.theme.radius.sm),
+                .with_radius(ctx.theme.radius.base),
         );
         Icon::new(IconName::Grid)
             .size(IconSize::Sm.px())
@@ -292,7 +292,7 @@ impl GalleryView {
                 .flex_shrink(0.0),
             VisualStyle::default()
                 .with_background(p.control_subtle)
-                .with_radius(ctx.theme.radius.sm),
+                .with_radius(ctx.theme.radius.base),
         );
         let count_text = ctx.mount_text(
             count_pill,
@@ -662,11 +662,11 @@ impl GalleryView {
             VisualStyle::default()
                 .with_background(p.accent_soft)
                 .with_border(px(1.0), p.accent_border)
-                .with_radius(ctx.theme.radius.sm)
+                .with_radius(ctx.theme.radius.base)
         } else {
             VisualStyle::default()
                 .with_border(px(1.0), Color::TRANSPARENT)
-                .with_radius(ctx.theme.radius.sm)
+                .with_radius(ctx.theme.radius.base)
         };
         let hover_visual = if spec.active {
             base_visual.clone()
@@ -674,7 +674,7 @@ impl GalleryView {
             VisualStyle::default()
                 .with_background(p.hover_veil)
                 .with_border(px(1.0), p.divider)
-                .with_radius(ctx.theme.radius.sm)
+                .with_radius(ctx.theme.radius.base)
         };
 
         let pill = ctx.mount_box(
@@ -747,12 +747,12 @@ impl GalleryView {
             VisualStyle::default()
                 .with_background(p.accent_soft)
                 .with_border(px(1.0), p.accent_border)
-                .with_radius(ctx.theme.radius.md)
+                .with_radius(ctx.theme.radius.base)
         } else {
             VisualStyle::default()
                 .with_background(p.section_card)
                 .with_border(px(1.0), p.border_subtle)
-                .with_radius(ctx.theme.radius.md)
+                .with_radius(ctx.theme.radius.base)
         };
         let hover_visual = VisualStyle::default()
             .with_background(if is_current {
@@ -761,7 +761,7 @@ impl GalleryView {
                 p.control_subtle
             })
             .with_border(px(1.0), p.accent_border)
-            .with_radius(ctx.theme.radius.md);
+            .with_radius(ctx.theme.radius.base);
 
         let card = ctx.mount_box(
             parent,
@@ -799,7 +799,7 @@ impl GalleryView {
                 .justify_center(),
             VisualStyle::default()
                 .with_background(accent_soft)
-                .with_radius(ctx.theme.radius.sm),
+                .with_radius(ctx.theme.radius.base),
         );
         Icon::new(desc.icon)
             .size(IconSize::Sm.px())
@@ -855,7 +855,7 @@ impl GalleryView {
                     .flex_shrink(0.0),
                 VisualStyle::default()
                     .with_background(p.accent)
-                    .with_radius(ctx.theme.radius.sm),
+                    .with_radius(ctx.theme.radius.base),
             );
             ctx.mount_text(
                 pill,
@@ -981,7 +981,7 @@ fn mount_role_badge(ctx: &mut UiContext<'_>, parent: NodeId, label: SmolStr, bg:
             .flex_shrink(0.0),
         VisualStyle::default()
             .with_background(bg)
-            .with_radius(ctx.theme.radius.sm),
+            .with_radius(ctx.theme.radius.base),
     );
     ctx.mount_text(
         badge,

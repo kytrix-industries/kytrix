@@ -98,7 +98,7 @@ impl BadgeHandle {
         let tone_changed = self.tone != tone;
         self.tone = tone;
         if tone_changed {
-            let _ = window.set_visual_style(self.root, border_vis(bg, theme.radius.sm, border));
+            let _ = window.set_visual_style(self.root, border_vis(bg, theme.radius.base, border));
             if let Some(dot) = self.dot_node {
                 let _ = window.set_visual_style(dot, bg_vis(fg, theme.radius.pill));
             }
@@ -140,7 +140,7 @@ impl Badge {
                 .padding(LogicalEdges::xy(px(6.0), px(0.0)))
                 .flex_shrink(0.0),
             bg,
-            ctx.theme.radius.sm,
+            ctx.theme.radius.base,
             border,
         );
         let dot_node = self.live_dot.then(|| {
@@ -238,7 +238,7 @@ impl AlertBannerHandle {
         if self.tone != tone {
             self.tone = tone;
             let (fg, bg, border, icon) = alert_spec(theme, tone);
-            let _ = window.set_visual_style(self.root, border_vis(bg, theme.radius.sm, border));
+            let _ = window.set_visual_style(self.root, border_vis(bg, theme.radius.base, border));
             Icon::new(icon)
                 .icon_size(IconSize::Sm)
                 .color(fg)
@@ -274,7 +274,7 @@ impl AlertBanner {
                 .width_percent(1.0)
                 .padding(LogicalEdges::xy(sp.md, sp.sm)),
             bg,
-            ctx.theme.radius.sm,
+            ctx.theme.radius.base,
             border,
         );
         ctx.set_a11y(node, accesskit::Role::Alert, self.title.clone(), None);
@@ -348,7 +348,7 @@ widget_struct! {
 
 impl ProgressBar {
     pub fn mount(&self, ctx: &mut UiContext<'_>, parent: NodeId) -> ProgressBarHandle {
-        let (p, r) = (ctx.theme.palette, ctx.theme.radius.xs);
+        let (p, r) = (ctx.theme.palette, ctx.theme.radius.base);
         let fill = match self.tone {
             BadgeTone::Success => p.success,
             BadgeTone::Danger => p.danger,
@@ -434,7 +434,7 @@ impl RatioBar {
         let track = ctx.mount_box(
             parent,
             row_w(2.0).height(self.height).overflow_hidden(),
-            VisualStyle::default().with_radius(ctx.theme.radius.xs),
+            VisualStyle::default().with_radius(ctx.theme.radius.base),
         );
         let seg_lay = |frac: f32| {
             if frac > 0.001 {
@@ -565,15 +565,22 @@ impl ToastHost {
 
     pub fn mount(ctx: &mut UiContext<'_>) -> Self {
         let sp = ctx.theme.spacing;
-        let mut lay = LayoutStyle::default()
+        let mut wrap_lay = LayoutStyle::default()
             .absolute()
+            .column()
+            .width_percent(1.0)
+            .align_center();
+        wrap_lay.taffy.inset.left = LengthPercentageAuto::length(0.0);
+        wrap_lay.taffy.inset.right = LengthPercentageAuto::length(0.0);
+        wrap_lay.taffy.inset.top =
+            LengthPercentageAuto::length(ctx.theme.chrome.titlebar.0 + sp.sm.0);
+        let wrapper = ctx.mount_in_portal(OverlayLayer::Toast, wrap_lay, VisualStyle::default());
+        ctx.set_pointer_transparent(wrapper);
+        let stack_lay = LayoutStyle::default()
             .column_reverse()
             .width(px(320.0))
             .gap(px(0.0), sp.xs);
-        lay.taffy.inset.right = LengthPercentageAuto::length(sp.md.0);
-        lay.taffy.inset.bottom =
-            LengthPercentageAuto::length(ctx.theme.chrome.status_bar.0 + sp.sm.0);
-        let root = ctx.mount_in_portal(OverlayLayer::Toast, lay, VisualStyle::default());
+        let root = ctx.mount_box_plain(wrapper, stack_lay);
         ctx.set_pointer_transparent(root);
         Self {
             root,
@@ -599,7 +606,7 @@ impl ToastHost {
                 window,
                 oldest.node,
                 theme,
-                OverlayDirection::FromRight,
+                OverlayDirection::FromTop,
             );
         }
         let now_s = window.clock_s();
@@ -642,7 +649,7 @@ impl ToastHost {
                     .size(px(20.0), px(20.0))
                     .justify_center()
                     .flex_shrink(0.0),
-                VisualStyle::default().with_radius(theme.radius.sm),
+                VisualStyle::default().with_radius(theme.radius.base),
             );
             ctx.set_a11y(
                 close_btn,
@@ -670,7 +677,7 @@ impl ToastHost {
                         Propagation::Continue
                     }
                 });
-            OverlayTransition::animate_enter(&mut ctx, card, OverlayDirection::FromRight);
+            OverlayTransition::animate_enter(&mut ctx, card, OverlayDirection::FromTop);
             card
         };
         self.entries.borrow_mut().push(ToastEntry {
@@ -703,7 +710,7 @@ impl ToastHost {
                 window,
                 e.node,
                 theme,
-                OverlayDirection::FromRight,
+                OverlayDirection::FromTop,
             );
         }
     }
@@ -715,7 +722,7 @@ impl ToastHost {
                 window,
                 e.node,
                 theme,
-                OverlayDirection::FromRight,
+                OverlayDirection::FromTop,
             );
         }
     }
@@ -736,7 +743,7 @@ fn remove_toast_entry(
         window,
         entry.node,
         theme,
-        OverlayDirection::FromRight,
+        OverlayDirection::FromTop,
     );
     true
 }

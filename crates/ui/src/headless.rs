@@ -3546,6 +3546,122 @@ pub fn verify_window_interaction_headless() {
     w.restore_scroll_offset(dead_node, LogicalPoint::ZERO);
     let _ = w.snapped_device_rect(sc_node);
 
+    fn noop_lay_obs(geom: &crate::tree::LayoutGeometry, win: &mut Window) {
+        let _ = (geom, win);
+    }
+    w.on_layout_change(dead_node, noop_lay_obs);
+    let lay_hidden = w
+        .create_node(
+            root,
+            NodeKind::Box,
+            std::rc::Rc::new(LayoutStyle::default().display_none()),
+            std::sync::Arc::new(VisualStyle::default()),
+        )
+        .expect("lay_hidden");
+    w.on_layout_change(lay_hidden, noop_lay_obs);
+    let lay_self_rm = w
+        .create_node(
+            root,
+            NodeKind::Box,
+            std::rc::Rc::new(LayoutStyle::default().size(px(16.0), px(16.0))),
+            std::sync::Arc::new(VisualStyle::default()),
+        )
+        .expect("lay_self_rm");
+    w.on_layout_change(lay_self_rm, move |_, win| {
+        win.remove_node(lay_self_rm);
+    });
+    let lay_add_obs = w
+        .create_node(
+            root,
+            NodeKind::Box,
+            std::rc::Rc::new(LayoutStyle::default().size(px(16.0), px(16.0))),
+            std::sync::Arc::new(VisualStyle::default()),
+        )
+        .expect("lay_add_obs");
+    w.on_layout_change(lay_add_obs, move |_, win| {
+        win.on_layout_change(lay_add_obs, noop_lay_obs);
+    });
+    w.flush_layout(&mut shaper);
+    w.remove_node(lay_hidden);
+    w.remove_node(lay_add_obs);
+    let (mut zero_size_seg, mut sc_seg, mut anim_seg) = {
+        let mut ctx = UiContext::new(w, std::sync::Arc::clone(&theme));
+        let mut pct_lay = LayoutStyle::default();
+        pct_lay.taffy.padding.left = taffy::style::LengthPercentage::percent(0.05);
+        pct_lay.taffy.padding.right = taffy::style::LengthPercentage::percent(0.05);
+        let (sa_auto_outer, _) = crate::controls::navigation::ScrollArea::new()
+            .layout(pct_lay)
+            .mount(&mut ctx, root);
+        let empty_seg = crate::controls::button::SegmentedControl::new(Vec::new(), 0)
+            .disabled(true)
+            .mount(&mut ctx, root);
+        let zero_seg = crate::controls::button::SegmentedControl::new(
+            vec![crate::controls::button::SegmentedOption::new("z", "Z")],
+            0,
+        )
+        .mount(&mut ctx, root);
+        let _ = crate::controls::tabs::underline_tab_container_layout(
+            &theme,
+            crate::theme::ControlSize::Xs,
+            true,
+        );
+        let _ =
+            crate::controls::tabs::underline_tab_item_layout(crate::theme::ControlSize::Xs, true);
+        let _ = crate::controls::tabs::underline_tab_visual(&theme, true, true);
+        let _ = crate::controls::tabs::underline_tab_visual(&theme, false, true);
+        let _ = crate::controls::tabs::underline_tab_state_style(&theme, true);
+        let _ = crate::controls::tabs::underline_tab_state_style(&theme, false);
+        let _ = crate::controls::tabs::underline_tab_indicator_layout();
+        let _ = crate::controls::tabs::underline_tab_indicator_visual(&theme, true);
+        let _ = crate::controls::tabs::underline_tab_indicator_visual(&theme, false);
+        crate::controls::tabs::animate_underline_tab_indicator(
+            ctx.window,
+            &theme,
+            sa_auto_outer,
+            false,
+            false,
+        );
+        let zero_box = ctx.mount_box_plain(root, LayoutStyle::default().display_none());
+        let mut zero_size_seg = crate::controls::button::SegmentedControl::new(
+            vec![
+                crate::controls::button::SegmentedOption::new("a", "A"),
+                crate::controls::button::SegmentedOption::new("b", "B"),
+            ],
+            0,
+        )
+        .mount(&mut ctx, zero_box);
+        zero_size_seg.set_selected(ctx.window, 1, &theme);
+        let mut sc_seg = crate::controls::button::SegmentedControl::new(
+            vec![
+                crate::controls::button::SegmentedOption::new("s1", "S1"),
+                crate::controls::button::SegmentedOption::new("s2", "S2"),
+            ],
+            0,
+        )
+        .mount(&mut ctx, sc_node);
+        let mut anim_seg = crate::controls::button::SegmentedControl::new(
+            vec![
+                crate::controls::button::SegmentedOption::new("x", "X"),
+                crate::controls::button::SegmentedOption::new("y", "Y"),
+            ],
+            0,
+        )
+        .mount(&mut ctx, root);
+        let _ = (
+            empty_seg,
+            zero_seg,
+            &mut zero_size_seg,
+            &mut sc_seg,
+            &mut anim_seg,
+        );
+        (zero_size_seg, sc_seg, anim_seg)
+    };
+    w.flush_layout(&mut shaper);
+    let _ = zero_size_seg.set_selected(w, 0, &theme);
+    let _ = sc_seg.set_selected(w, 1, &theme);
+    let _ = anim_seg.set_selected(w, 1, &theme);
+    let _ = w.set_scroll_offset(sc_node, LogicalPoint::new(px(0.0), px(4.0)));
+
     let scope = crate::reactive::ScopeId::new(0, 1);
     let scope2 = crate::reactive::ScopeId::new(1, 1);
     w.bind_scope(box_a, scope);

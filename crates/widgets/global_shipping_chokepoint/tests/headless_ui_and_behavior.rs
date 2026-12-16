@@ -32,7 +32,7 @@ use tokio::sync::watch;
 use ui::{
     event::{InputKind, Modifiers},
     headless::HeadlessBackend,
-    math::{LogicalSize, px},
+    math::{CornerRadii, LogicalSize, px},
     theme::Theme,
 };
 use widget::{
@@ -681,6 +681,30 @@ fn signed_out_sign_in_keyframe_delta_filter_zoom_pan_attribution_and_hover_card(
     assert_has_a11y_role(harness.window(), accesskit::Role::Link, "OpenStreetMap");
     assert_has_a11y_role(harness.window(), accesskit::Role::Button, "Reset view");
     assert_no_visible_text_overlap(harness.window());
+
+    let theme = Theme::dark();
+    let count_card = find_node_by_a11y(harness.window(), accesskit::Role::Status, "Vessel count")
+        .expect("count_card");
+    let count_vis = harness
+        .window()
+        .visual_style(count_card.id)
+        .expect("count_card visual style");
+    assert_eq!(count_vis.border.width, px(0.0));
+    assert_eq!(count_vis.corner_radius, CornerRadii::all(theme.radius.base));
+    assert_eq!(count_vis.shadow, Some(theme.palette.shadow_floating));
+
+    let legend_card = find_node_by_a11y(harness.window(), accesskit::Role::Region, "Vessel types")
+        .expect("legend_card");
+    let legend_vis = harness
+        .window()
+        .visual_style(legend_card.id)
+        .expect("legend_card visual style");
+    assert_eq!(legend_vis.border.width, px(0.0));
+    assert_eq!(
+        legend_vis.corner_radius,
+        CornerRadii::all(theme.radius.base)
+    );
+    assert_eq!(legend_vis.shadow, Some(theme.palette.shadow_floating));
 
     let map_node = find_node_by_a11y(
         harness.window(),

@@ -6,7 +6,7 @@ use ui::{
     app::LocalLayer,
     controls::{
         button::{ButtonTone, IconButton},
-        select::{Select, SelectOption},
+        select::{Select, SelectOption, SelectTone},
     },
     finance::{
         plot_frame::{PlotTooltipLine, PlotTooltipPlacement, mount_clamped_tooltip},
@@ -141,6 +141,7 @@ pub fn render_toolbar(
 
     let trigger = Select::new(options, selected_idx)
         .size(ControlSize::Xs)
+        .tone(SelectTone::Ghost)
         .width(px(select_width))
         .placeholder(placeholder)
         .disabled(select_disabled)
@@ -425,7 +426,6 @@ fn apply_tile_hover_style(
         return;
     }
 
-    let r = handles.tile_rects[pos].rect;
     let palette = &ctx.theme.palette;
     let bg = match tile.direction {
         PriceDirection::Up => palette
@@ -444,11 +444,6 @@ fn apply_tile_hover_style(
             }
         }
     };
-    let radius = if r.size.width.value().min(r.size.height.value()) < 14.0 {
-        ctx.theme.radius.xs
-    } else {
-        ctx.theme.radius.sm
-    };
     let visual = VisualStyle::default()
         .with_background(bg)
         .with_border(
@@ -459,7 +454,7 @@ fn apply_tile_hover_style(
                 palette.divider
             },
         )
-        .with_radius(radius);
+        .with_radius(ctx.theme.radius.base);
     ctx.set_visual_style(tile_node, visual);
 }
 

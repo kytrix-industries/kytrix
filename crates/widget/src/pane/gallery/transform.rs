@@ -104,7 +104,7 @@ impl GalleryOverlay {
             .inset_xy(px(0.0), px(0.0))
             .size(px(0.0), px(0.0))
             .display_none();
-        morph_layout.clip = Clip::Rounded(CornerRadii::all(ctx.theme.radius.md));
+        morph_layout.clip = Clip::Rounded(CornerRadii::all(ctx.theme.radius.base));
         let morph_container = ctx.mount_box(
             stage_root,
             morph_layout,
@@ -798,7 +798,7 @@ fn apply_morph_rect(
             .inset_xy(rect.origin.x, rect.origin.y)
             .size(rect.size.width, rect.size.height)
     };
-    layout.clip = Clip::Rounded(CornerRadii::all(theme.radius.md));
+    layout.clip = Clip::Rounded(CornerRadii::all(theme.radius.base));
     let _ = window.set_layout_style(morph, layout);
     let _ = window.set_visual_style(morph, theme.surface_visual(SurfaceRole::GlassPanel));
 }

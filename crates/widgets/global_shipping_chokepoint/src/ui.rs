@@ -8,7 +8,7 @@ use ui::{
     controls::{
         button::{ButtonTone, IconButton},
         overlay::HoverCard,
-        select::{Select, SelectOption},
+        select::{Select, SelectOption, SelectTone},
         tooltip::Tooltip,
     },
     event::PointerButton,
@@ -181,6 +181,7 @@ pub fn render_toolbar(
 
     let trigger = Select::new(options, selected_idx)
         .size(ControlSize::Xs)
+        .tone(SelectTone::Ghost)
         .width(px(select_width))
         .popup_min_width(px(POPUP_MIN_WIDTH_PX))
         .placeholder(
@@ -388,7 +389,7 @@ pub fn render_hud(ctx: &mut UiContext<'_>, stage: MapStageHandles, input: &HudRe
             .overflow_hidden(),
         VisualStyle::default()
             .with_background(credit_bg)
-            .with_radius(ctx.theme.radius.sm),
+            .with_radius(ctx.theme.radius.base),
     );
     Tooltip::plain(model::ATTRIBUTION_URL).attach(ctx, credit_btn);
     let _ = ctx.window.set_inherited_patch(
@@ -458,8 +459,7 @@ pub fn render_hud(ctx: &mut UiContext<'_>, stage: MapStageHandles, input: &HudRe
     );
     let hud_visual = VisualStyle::default()
         .with_background(hud_bg)
-        .with_border(px(1.0), ctx.theme.palette.border_panel)
-        .with_radius(ctx.theme.radius.md)
+        .with_radius(ctx.theme.radius.base)
         .with_shadow(ctx.theme.palette.shadow_floating);
 
     let count_label = input
@@ -583,7 +583,7 @@ pub fn render_hud(ctx: &mut UiContext<'_>, stage: MapStageHandles, input: &HudRe
                         .flex_shrink(0.0),
                     VisualStyle::default()
                         .with_background(swatch_color)
-                        .with_radius(ctx.theme.radius.xs),
+                        .with_radius(ctx.theme.radius.base),
                 );
                 let mut item_style = ctx.theme.text_style(TextRole::Meta, label_color);
                 item_style.wrap = TextWrap::NoWrap;

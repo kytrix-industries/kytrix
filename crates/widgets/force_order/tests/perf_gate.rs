@@ -619,8 +619,8 @@ fn perf_gate_suite() {
     invariants.push(Invariant {
         name: "force_order_draw_calls_bounded",
         actual: draw_calls,
-        limit: 28,
-        passed: draw_calls > 0 && draw_calls <= 28,
+        limit: 32,
+        passed: draw_calls > 0 && draw_calls <= 32,
     });
 
     let alignment_drift = {

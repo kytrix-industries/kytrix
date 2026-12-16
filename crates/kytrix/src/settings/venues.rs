@@ -738,8 +738,14 @@ fn mount_credential_secret_field(
     let focus_actions = Rc::clone(actions);
     ui.window
         .on_event(text_node, EventPhase::Target, move |ev, _| {
-            if matches!(ev.event, RoutedEvent::FocusIn) {
-                push_action(&focus_actions, SettingsAction::FocusField(field));
+            match ev.event {
+                RoutedEvent::FocusIn => {
+                    push_action(&focus_actions, SettingsAction::FocusField(field));
+                }
+                RoutedEvent::FocusOut => {
+                    push_action(&focus_actions, SettingsAction::BlurField(field));
+                }
+                _ => {}
             }
             Propagation::Continue
         });

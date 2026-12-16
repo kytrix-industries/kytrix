@@ -28,8 +28,8 @@ widget_struct! {
 impl SectionCard {
     pub fn mount(&self, ctx: &mut UiContext<'_>, parent: NodeId) -> NodeId {
         let (p, sp) = (ctx.theme.palette, ctx.theme.spacing);
-        let pad = self.padding.unwrap_or_else(|| LogicalEdges::all(sp.lg));
-        let gap = self.gap.unwrap_or(sp.md);
+        let pad = self.padding.unwrap_or_else(|| LogicalEdges::all(sp.md));
+        let gap = self.gap.unwrap_or(sp.sm);
         let card = ctx.mount_surface(parent, SurfaceRole::SectionCard, col_w(gap.0).padding(pad));
         if self.title.is_some() || self.description.is_some() {
             let hdr = ctx.mount_box_plain(card, col_g(sp.xxs.0).width_percent(1.0));
@@ -218,7 +218,7 @@ widget_struct! {
 
 impl Kbd {
     pub fn mount(&self, ctx: &mut UiContext<'_>, parent: NodeId) -> NodeId {
-        let (p, sp, r) = (ctx.theme.palette, ctx.theme.spacing, ctx.theme.radius.sm);
+        let (p, sp, r) = (ctx.theme.palette, ctx.theme.spacing, ctx.theme.radius.base);
         let badge = ctx.box_bordered(
             parent,
             row_c(0.0)

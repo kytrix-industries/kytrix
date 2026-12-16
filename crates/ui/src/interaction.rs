@@ -719,10 +719,9 @@ pub(crate) fn dispatch_window_input(win: &mut Window, input: &InputKind) -> Disp
                 ie.last_pointer_pos
             };
             out.hovered_changed = update_hover(win, None, last_pos);
-            if let Some(f) = win.interaction().focus.focused()
-                && let Some(ed) = win.editors_mut().get_mut(&f)
-            {
-                ed.break_history_coalescing();
+            if let Some(prev) = win.interaction().focus.focused() {
+                let _ = win.interaction_mut().focus.blur();
+                emit_focus_diff(win, Some(prev), None);
             }
         }
         InputKind::PointerDown {
@@ -805,11 +804,20 @@ pub(crate) fn dispatch_window_input(win: &mut Window, input: &InputKind) -> Disp
                     },
                 )
             });
+            let keeps_focus = f_before.is_some_and(|f| {
+                tgt.is_some_and(|t| {
+                    win.tree().is_same_or_ancestor(f, t)
+                        || std::iter::successors(win.tree().parent(f), |&n| win.tree().parent(n))
+                            .any(|anc| {
+                                win.state_style(anc).is_some_and(|s| s.match_focus_within)
+                                    && win.tree().is_same_or_ancestor(anc, t)
+                            })
+                })
+            });
             if !focused_now
-                && !handled
+                && !keeps_focus
                 && win.interaction().focus.focused() == f_before
                 && f_before.is_some()
-                && win.interaction().focus.active_trap().is_none()
                 && win.interaction_mut().focus.blur()
             {
                 emit_focus_diff(win, f_before, None);

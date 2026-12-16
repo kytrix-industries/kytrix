@@ -13,7 +13,6 @@ use crate::{
     tooltip::TooltipStyle,
 };
 
-pub const SHELL_BAR_BACKDROP_BLUR_PX: f32 = 16.0;
 pub const PANEL_BACKDROP_BLUR_PX: f32 = 20.0;
 pub const FLOATING_BACKDROP_BLUR_PX: f32 = 32.0;
 pub const MODAL_BACKDROP_BLUR_PX: f32 = 36.0;
@@ -112,12 +111,11 @@ impl IconSize {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum SurfaceRole {
     Canvas = 0,
-    ShellBar = 1,
-    GlassPanel = 2,
-    SectionCard = 3,
-    InputWell = 4,
-    Control = 5,
-    FlatRow = 6,
+    GlassPanel = 1,
+    SectionCard = 2,
+    InputWell = 3,
+    Control = 4,
+    FlatRow = 5,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -143,10 +141,7 @@ pub enum TextRole {
 
 default_tokens!(RadiusTokens {
     none: LogicalPx = px(0.0),
-    xs: LogicalPx = px(2.0),
-    sm: LogicalPx = px(4.0),
-    md: LogicalPx = px(8.0),
-    lg: LogicalPx = px(12.0),
+    base: LogicalPx = px(4.0),
     pill: LogicalPx = px(999.0),
 });
 
@@ -167,7 +162,7 @@ default_tokens!(ChromeHeights {
     pane_footer: LogicalPx = px(28.0),
     pane_header: LogicalPx = px(32.0),
     pane_toolbar: LogicalPx = px(32.0),
-    titlebar: LogicalPx = px(36.0),
+    titlebar: LogicalPx = px(40.0),
     modal_header: LogicalPx = px(44.0),
     modal_footer: LogicalPx = px(48.0),
     row_height: LogicalPx = px(28.0),
@@ -390,21 +385,18 @@ macro_rules! define_palette {
 define_palette! { |up, down, success, warning, danger, info, accent| {
     canvas: Color = h(0x16161A),
     canvas_ambient: Color = h(0x23222A),
-    shell_bar: Color = rgba(24, 24, 29, 0.78),
-    glass_panel: Color = rgba(32, 32, 39, 0.86),
+    glass_panel: Color = rgba(34, 34, 42, 0.78),
     section_card: Color = w(0.025),
     input_well: Color = h(0x1A1A20),
     control: Color = h(0x363540),
     control_hover: Color = h(0x42414E),
     control_press: Color = h(0x2D2C36),
     control_subtle: Color = h(0x2A2931),
-    glass_floating: Color = rgba(30, 30, 37, 0.94),
-    glass_modal: Color = rgba(28, 28, 35, 0.96),
+    glass_floating: Color = rgba(32, 32, 40, 0.84),
+    glass_modal: Color = rgba(30, 30, 38, 0.88),
     scrim: Color = rgba(8, 8, 11, 0.64),
     border_subtle: Color = w(0.06),
-    border_panel: Color = w(0.07),
     border_default: Color = w(0.10),
-    border_glass_rim: Color = w(0.12),
     border_glass_rim_strong: Color = w(0.15),
     hover_veil: Color = w(0.025),
     active_veil: Color = Color::srgb(0.0, 0.0, 0.0, 0.16),
@@ -467,9 +459,9 @@ define_palette! { |up, down, success, warning, danger, info, accent| {
     chart_canvas: Color = h(0x101216),
     media_badge_bg: Color = rgba(16, 18, 22, 0.82),
     media_badge_border: Color = w(0.14),
-    shadow_floating: ShadowStyle = sh(10.0, 24.0, -2.0, 0.62),
-    shadow_modal: ShadowStyle = sh(16.0, 36.0, -4.0, 0.74),
-    shadow_tooltip: ShadowStyle = sh(4.0, 12.0, -2.0, 0.48),
+    shadow_floating: ShadowStyle = sh(12.0, 28.0, -2.0, 0.68),
+    shadow_modal: ShadowStyle = sh(18.0, 42.0, -4.0, 0.78),
+    shadow_tooltip: ShadowStyle = sh(6.0, 16.0, -2.0, 0.56),
     glow: ChartGlowTokens = ChartGlowTokens::default(),
 }}
 
@@ -523,11 +515,11 @@ pub struct Theme {
     pub control_geom: ControlGeometryTokens,
     pub motion: MotionTokens,
     pub circadian: CircadianTokens,
-    surfaces: [Arc<VisualStyle>; 7],
+    surfaces: [Arc<VisualStyle>; 6],
     overlay_surfaces: [Arc<VisualStyle>; 2],
 }
 
-fn build_surfaces(p: &TerminalPalette, r: &RadiusTokens) -> [Arc<VisualStyle>; 7] {
+fn build_surfaces(p: &TerminalPalette, r: &RadiusTokens) -> [Arc<VisualStyle>; 6] {
     let grad = |kind, start, end| GradientStyle { kind, start, end };
     let v = || VisualStyle::default();
     [
@@ -537,33 +529,26 @@ fn build_surfaces(p: &TerminalPalette, r: &RadiusTokens) -> [Arc<VisualStyle>; 7
             p.canvas,
         ))),
         Arc::new(
-            v().with_backdrop_blur(px(SHELL_BAR_BACKDROP_BLUR_PX))
-                .with_background(p.shell_bar)
-                .with_border(px(1.0), p.border_subtle)
-                .with_radius(r.none),
-        ),
-        Arc::new(
             v().with_backdrop_blur(px(PANEL_BACKDROP_BLUR_PX))
                 .with_background(p.glass_panel)
-                .with_border(px(1.0), p.border_panel)
-                .with_radius(r.md),
+                .with_radius(r.base),
         ),
         Arc::new(
             v().with_background(p.section_card)
                 .with_border(px(1.0), p.border_subtle)
-                .with_radius(r.md),
+                .with_radius(r.base),
         ),
         Arc::new(
             v().with_background(p.input_well)
                 .with_border(px(1.0), p.border_default)
-                .with_radius(r.sm),
+                .with_radius(r.base),
         ),
         Arc::new(
             v().with_background(p.control)
                 .with_border(px(1.0), p.border_default)
-                .with_radius(r.sm),
+                .with_radius(r.base),
         ),
-        Arc::new(v().with_radius(r.sm)),
+        Arc::new(v().with_radius(r.base)),
     ]
 }
 
@@ -573,15 +558,13 @@ fn build_overlay_surfaces(p: &TerminalPalette, r: &RadiusTokens) -> [Arc<VisualS
         Arc::new(
             v().with_backdrop_blur(px(FLOATING_BACKDROP_BLUR_PX))
                 .with_background(p.glass_floating)
-                .with_border(px(1.0), p.border_glass_rim)
-                .with_radius(r.md)
+                .with_radius(r.base)
                 .with_shadow(p.shadow_floating),
         ),
         Arc::new(
             v().with_backdrop_blur(px(MODAL_BACKDROP_BLUR_PX))
                 .with_background(p.glass_modal)
-                .with_border(px(1.0), p.border_glass_rim_strong)
-                .with_radius(r.lg)
+                .with_radius(r.base)
                 .with_shadow(p.shadow_modal),
         ),
     ]
@@ -622,9 +605,8 @@ impl Theme {
         let p = self.palette;
         TooltipStyle {
             background: p.glass_floating,
-            border_color: p.border_glass_rim,
             text_color: p.text_primary,
-            corner_radius: self.radius.sm,
+            corner_radius: self.radius.base,
             font_size: px(11.0),
             shadow: p.shadow_tooltip,
             backdrop_blur: px(FLOATING_BACKDROP_BLUR_PX),

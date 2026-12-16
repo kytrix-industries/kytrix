@@ -155,7 +155,7 @@ impl DataGrid {
         let p = ctx.theme.palette;
         if self.sticky_header {
             let hdr = ctx.mount_box_plain(root, row_bar(px(24.0), px(8.0), 6.0).flex_shrink(0.0));
-            let cvis = Arc::new(VisualStyle::default().with_radius(ctx.theme.radius.xs));
+            let cvis = Arc::new(VisualStyle::default().with_radius(ctx.theme.radius.base));
             for col in &self.columns {
                 let lay = col.apply_sizing(
                     row_c(3.0)
@@ -189,7 +189,7 @@ impl DataGrid {
                 .surface_visual(SurfaceRole::FlatRow)
                 .with_background(p.accent_soft)
                 .with_border(px(1.0), p.accent_border)
-                .with_radius(ctx.theme.radius.sm),
+                .with_radius(ctx.theme.radius.base),
         );
         let def_vis = VisualStyle::default_arc();
         let mut mounted = Vec::with_capacity(range.len());

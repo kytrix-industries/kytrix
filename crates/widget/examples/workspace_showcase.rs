@@ -289,7 +289,7 @@ impl InstrumentTabBehavior for ShowcaseOrderBookBody {
                 .align_center(),
             VisualStyle::default()
                 .with_background(ctx.ui.theme.palette.section_card)
-                .with_radius(ctx.ui.theme.radius.sm),
+                .with_radius(ctx.ui.theme.radius.base),
         );
         NumericText::raw("214.86")
             .role(TextRole::DisplayKpi)
@@ -442,9 +442,9 @@ impl ShowcaseWatchList {
                 VisualStyle::default()
                     .with_background(ctx.ui.theme.palette.accent_soft)
                     .with_border(px(1.0), ctx.ui.theme.palette.accent_border)
-                    .with_radius(ctx.ui.theme.radius.sm)
+                    .with_radius(ctx.ui.theme.radius.base)
             } else {
-                VisualStyle::default().with_radius(ctx.ui.theme.radius.sm)
+                VisualStyle::default().with_radius(ctx.ui.theme.radius.base)
             };
             let row = ctx.ui.mount_box(
                 list,

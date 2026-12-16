@@ -4,9 +4,8 @@ use smol_str::{SmolStr, format_smolstr};
 use ui::{
     chart::ChartContent,
     controls::{
-        button::{ButtonTone, IconButton},
-        select::{Select, SelectOption},
-        tabs::{TabBar, TabItem, TabStyle},
+        button::{ButtonTone, IconButton, SegmentedControl, SegmentedOption},
+        select::{Select, SelectOption, SelectTone},
     },
     finance::plot_frame::{PlotTooltipPlacement, mount_clamped_tooltip},
     interaction::{EventPhase, Propagation, RoutedEvent},
@@ -497,28 +496,22 @@ pub fn render_controls(
             .overflow_hidden(),
     );
 
-    let asset_items: Vec<TabItem> = EtfAsset::ALL
+    let asset_options: Vec<SegmentedOption> = EtfAsset::ALL
         .iter()
-        .map(|asset| TabItem::new(asset.id(), asset.label()))
+        .map(|asset| SegmentedOption::new(asset.id(), asset.label()))
         .collect();
     let active_asset_idx = input.asset.index();
     let q_asset = Rc::clone(input.actions);
     let wake_asset = input.dispatcher.clone();
-    let asset_bar = TabBar::new(asset_items, active_asset_idx)
-        .style(TabStyle::Segmented)
+    SegmentedControl::new(asset_options, active_asset_idx)
+        .size(ControlSize::Xs)
+        .a11y_label(input.lang.text("widget.cryptocurrency_etf.asset"))
         .mount_with(ctx, controls_bar, move |idx| {
             if let Some(&chosen) = EtfAsset::ALL.get(idx) {
                 q_asset.borrow_mut().push(UiAction::SelectAsset(chosen));
                 wake_asset.wake();
             }
-        })
-        .root();
-    ctx.set_a11y(
-        asset_bar,
-        accesskit::Role::TabList,
-        input.lang.text("widget.cryptocurrency_etf.asset"),
-        Some(SmolStr::new_static(input.asset.label())),
-    );
+        });
 
     let right_group = ctx.mount_box(
         controls_bar,
@@ -552,6 +545,7 @@ pub fn render_controls(
     let wake_sf = input.dispatcher.clone();
     let fund_trigger = Select::new(fund_options, fund_selected)
         .size(ControlSize::Xs)
+        .tone(SelectTone::Ghost)
         .width(fund_w)
         .disabled(fund_disabled)
         .mount_with(ctx, right_group, move |idx| {
@@ -582,6 +576,7 @@ pub fn render_controls(
     let wake_sw = input.dispatcher.clone();
     let window_trigger = Select::new(window_options, window_selected)
         .size(ControlSize::Xs)
+        .tone(SelectTone::Ghost)
         .width(window_w)
         .disabled(input.selectors_disabled)
         .mount_with(ctx, right_group, move |idx| {
@@ -711,7 +706,7 @@ fn mount_kpi_tile(
                 .flex_shrink(0.0),
             VisualStyle::default()
                 .with_background(swatch)
-                .with_radius(ctx.theme.radius.xs),
+                .with_radius(ctx.theme.radius.base),
         );
     }
     let mut label_style = ctx
@@ -966,7 +961,7 @@ fn render_legend_strip(
             .flex_shrink(0.0),
         VisualStyle::default()
             .with_background(ctx.theme.market_color(true))
-            .with_radius(ctx.theme.radius.xs),
+            .with_radius(ctx.theme.radius.base),
     );
     ctx.mount_box(
         left,
@@ -975,7 +970,7 @@ fn render_legend_strip(
             .flex_shrink(0.0),
         VisualStyle::default()
             .with_background(ctx.theme.market_color(false))
-            .with_radius(ctx.theme.radius.xs),
+            .with_radius(ctx.theme.radius.base),
     );
     let mut axis_style = ctx
         .theme
@@ -1009,7 +1004,7 @@ fn render_legend_strip(
                 .flex_shrink(0.0),
             VisualStyle::default()
                 .with_background(net_assets_series_color(&ctx.theme))
-                .with_radius(ctx.theme.radius.xs),
+                .with_radius(ctx.theme.radius.base),
         );
         ctx.mount_text_styled(
             right,

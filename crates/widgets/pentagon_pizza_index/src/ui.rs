@@ -195,7 +195,7 @@ pub fn render_body(
             .overflow_hidden(),
         VisualStyle::default()
             .with_background(card_bg)
-            .with_radius(ctx.theme.radius.md)
+            .with_radius(ctx.theme.radius.base)
             .with_border(px(1.0), accent.with_opacity(0.34)),
     );
     let defcon_code = format_smolstr!("DEFCON {}", reading.level.number());
@@ -270,7 +270,7 @@ fn mount_header_row(
             .flex_shrink(0.0),
         VisualStyle::default()
             .with_background(accent.with_opacity(0.14))
-            .with_radius(ctx.theme.radius.sm)
+            .with_radius(ctx.theme.radius.base)
             .with_border(px(1.0), accent.with_opacity(0.45)),
     );
 
@@ -389,16 +389,16 @@ fn mount_severity_ladder(
         let bar_visual = if is_current {
             VisualStyle::default()
                 .with_background(accent)
-                .with_radius(ctx.theme.radius.sm)
+                .with_radius(ctx.theme.radius.base)
                 .with_border(px(1.0), palette.text_primary.with_opacity(0.35))
         } else if reached {
             VisualStyle::default()
                 .with_background(accent.with_opacity(0.55))
-                .with_radius(ctx.theme.radius.sm)
+                .with_radius(ctx.theme.radius.base)
         } else {
             VisualStyle::default()
                 .with_background(palette.divider)
-                .with_radius(ctx.theme.radius.sm)
+                .with_radius(ctx.theme.radius.base)
         };
 
         ctx.mount_box(

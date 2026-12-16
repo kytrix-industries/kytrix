@@ -422,8 +422,8 @@ impl PersistentChartOverlay {
 
             let group_vis = VisualStyle::default()
                 .with_background(blend_over(p.glass_floating, p.canvas))
-                .with_border(px(1.0), p.divider)
-                .with_radius(ctx.theme.radius.sm);
+                .with_radius(ctx.theme.radius.base)
+                .with_shadow(p.shadow_tooltip);
 
             let hover_actions = if is_main {
                 None
@@ -573,7 +573,7 @@ impl PersistentChartOverlay {
                         .display_none(),
                     VisualStyle::default()
                         .with_background(p.market_up)
-                        .with_radius(ctx.theme.radius.xs),
+                        .with_radius(ctx.theme.radius.base),
                 );
                 ctx.window.set_pointer_transparent(last_price_box, true);
                 ctx.set_local_layer(last_price_box, LocalLayer::Raised);
@@ -623,7 +623,7 @@ impl PersistentChartOverlay {
                             .display_none(),
                         VisualStyle::default()
                             .with_background(p.control)
-                            .with_radius(ctx.theme.radius.xs),
+                            .with_radius(ctx.theme.radius.base),
                     );
                     ctx.window.set_pointer_transparent(box_node, true);
                     ctx.set_local_layer(box_node, LocalLayer::Raised);
@@ -661,7 +661,7 @@ impl PersistentChartOverlay {
                     .align_center(),
                 VisualStyle::default()
                     .with_background(p.control)
-                    .with_radius(ctx.theme.radius.xs),
+                    .with_radius(ctx.theme.radius.base),
             );
             ctx.window.set_pointer_transparent(hover_y_pill, true);
             ctx.set_local_layer(hover_y_pill, LocalLayer::Overlay);
@@ -822,7 +822,7 @@ impl PersistentChartOverlay {
                 .justify_center(),
             VisualStyle::default()
                 .with_background(p.control)
-                .with_radius(ctx.theme.radius.xs),
+                .with_radius(ctx.theme.radius.base),
         );
         ctx.window.set_pointer_transparent(hover_x_pill, true);
         ctx.set_local_layer(hover_x_pill, LocalLayer::Overlay);
@@ -997,11 +997,11 @@ impl PersistentChartOverlay {
         let accent_vis = VisualStyle::default().with_background(p.accent);
         let pill_vis = VisualStyle::default()
             .with_background(p.control)
-            .with_radius(ctx.theme.radius.xs);
+            .with_radius(ctx.theme.radius.base);
         let group_vis = VisualStyle::default()
             .with_background(blend_over(p.glass_floating, p.canvas))
-            .with_border(px(1.0), p.divider)
-            .with_radius(ctx.theme.radius.sm);
+            .with_radius(ctx.theme.radius.base)
+            .with_shadow(p.shadow_tooltip);
         let neutral_tint = IconTintColors::neutral(&ctx.theme);
 
         let chart_label = lang.text("widget.candlestick.chart");
@@ -1467,7 +1467,7 @@ impl PersistentChartOverlay {
                             dom.box_node,
                             VisualStyle::default()
                                 .with_background(badge.bg)
-                                .with_radius(theme.radius.xs),
+                                .with_radius(theme.radius.base),
                         );
                     }
                     if dom.fg != Some(badge.fg) {
@@ -2092,7 +2092,7 @@ fn sync_main_last_price_badge(
                 *last_price_box,
                 VisualStyle::default()
                     .with_background(bg)
-                    .with_radius(theme.radius.xs),
+                    .with_radius(theme.radius.base),
             );
         }
         window.set_text(*last_price_text, marker.label.clone());

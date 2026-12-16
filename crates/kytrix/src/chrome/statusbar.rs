@@ -140,14 +140,14 @@ impl StatusBar {
         let mut ctx = UiContext::new(window, Arc::clone(theme));
         let active_popover = Rc::new(Cell::new(ActivePopover::None));
 
-        let root = ctx.mount_surface(
+        let root = ctx.mount_box(
             bar_parent,
-            SurfaceRole::ShellBar,
             LayoutStyle::default()
                 .column()
                 .width_percent(1.0)
                 .height(theme.chrome.status_bar)
                 .flex_shrink(0.0),
+            VisualStyle::default(),
         );
         let row = ctx.mount_box(
             root,
@@ -301,7 +301,7 @@ impl StatusBar {
         if self.last_sessions_bar_sig.as_ref() != Some(&sessions_sig) {
             self.last_sessions_bar_sig = Some(sessions_sig);
             let mut ctx = UiContext::new(window, Arc::clone(theme));
-            ctx.set_visual_style(self.root, theme.surface_visual(SurfaceRole::ShellBar));
+            ctx.set_visual_style(self.root, VisualStyle::default());
             ctx.clear_children(self.left_slot);
             let sessions_open = current_popover == ActivePopover::Sessions;
             for snap in [&sessions.americas, &sessions.europe, &sessions.asia] {
@@ -564,9 +564,9 @@ fn mount_session_chip(
         VisualStyle::default()
             .with_background(p.accent_soft)
             .with_border(px(1.0), p.accent_border)
-            .with_radius(theme.radius.xs)
+            .with_radius(theme.radius.base)
     } else {
-        VisualStyle::default().with_radius(theme.radius.xs)
+        VisualStyle::default().with_radius(theme.radius.base)
     };
     let chip = ctx.mount_box(
         parent,
@@ -638,9 +638,9 @@ fn mount_idle_ws_chip(
         VisualStyle::default()
             .with_background(p.accent_soft)
             .with_border(px(1.0), p.accent_border)
-            .with_radius(theme.radius.xs)
+            .with_radius(theme.radius.base)
     } else {
-        VisualStyle::default().with_radius(theme.radius.xs)
+        VisualStyle::default().with_radius(theme.radius.base)
     };
     let chip = ctx.mount_box(
         parent,
@@ -689,9 +689,9 @@ fn mount_ws_chip(
         VisualStyle::default()
             .with_background(p.accent_soft)
             .with_border(px(1.0), p.accent_border)
-            .with_radius(theme.radius.xs)
+            .with_radius(theme.radius.base)
     } else {
-        VisualStyle::default().with_radius(theme.radius.xs)
+        VisualStyle::default().with_radius(theme.radius.base)
     };
     let chip = ctx.mount_box(
         parent,

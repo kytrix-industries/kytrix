@@ -96,7 +96,7 @@ fn apply_trigger_style(
             };
             VisualStyle::default()
                 .with_background(bg)
-                .with_radius(theme.radius.sm)
+                .with_radius(theme.radius.base)
         }
     };
     if disabled {
@@ -260,7 +260,7 @@ fn mount_option_row(
             .flex_shrink(0.0)
             .overflow_hidden(),
         bg,
-        ctx.theme.radius.sm,
+        ctx.theme.radius.base,
     );
     ctx.configure_interactive(
         row,
@@ -331,7 +331,7 @@ fn update_row_highlight(
         row.row,
         VisualStyle::default()
             .with_background(bg)
-            .with_radius(theme.radius.sm),
+            .with_radius(theme.radius.base),
     );
     attach_row_motion(&mut ctx, row.row, bg, false);
 }
@@ -779,14 +779,25 @@ fn open_select_popup(rt: &Rc<SelectRt>, window: &mut Window, from_kb: bool) {
             })),
         );
         let (_, vp) = ScrollArea::new()
+            .always_visible(true)
             .layout(
                 ls().column()
                     .width_percent(1.0)
                     .max_size(px(popup_w), px(max_h - 8.0)),
             )
             .mount(&mut ctx, list);
-        let items_col =
-            ctx.mount_box_plain(vp, ls().column().width_percent(1.0).gap(px(0.0), px(2.0)));
+        let items_col = ctx.mount_box_plain(
+            vp,
+            ls().column()
+                .width_percent(1.0)
+                .padding(LogicalEdges::new(
+                    px(0.0),
+                    px(0.0),
+                    rt.theme.spacing.sm,
+                    px(0.0),
+                ))
+                .gap(px(0.0), px(2.0)),
+        );
         if rt.anim {
             OverlayTransition::animate_enter(&mut ctx, list, overlay_dir(rt.popup_side));
         }
@@ -1339,14 +1350,25 @@ fn open_combobox_popup(rt: &Rc<ComboboxRt>, window: &mut Window) {
             .mount(&mut ctx, panel);
         let list_max_h = (max_h - 44.0).max(60.0);
         let (_, vp) = ScrollArea::new()
+            .always_visible(true)
             .layout(
                 ls().column()
                     .width_percent(1.0)
                     .max_size(px(popup_w), px(list_max_h)),
             )
             .mount(&mut ctx, panel);
-        let list_col =
-            ctx.mount_box_plain(vp, ls().column().width_percent(1.0).gap(px(0.0), px(2.0)));
+        let list_col = ctx.mount_box_plain(
+            vp,
+            ls().column()
+                .width_percent(1.0)
+                .padding(LogicalEdges::new(
+                    px(0.0),
+                    px(0.0),
+                    rt.theme.spacing.sm,
+                    px(0.0),
+                ))
+                .gap(px(0.0), px(2.0)),
+        );
         let st_node = search_handle.text_node();
         let clear_node = search_handle.clear_button();
         let query_cell = Rc::new(RefCell::new(String::new()));

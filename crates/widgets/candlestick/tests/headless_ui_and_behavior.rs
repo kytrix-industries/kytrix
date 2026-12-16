@@ -31,7 +31,7 @@ use ui::{
     event::{InputKind, KeyCode, Modifiers, PointerButton},
     headless::{HeadlessBackend, RgbaImage},
     kit::icon::IconName,
-    math::{LogicalPoint, LogicalRect, LogicalSize, px},
+    math::{CornerRadii, LogicalPoint, LogicalRect, LogicalSize, px},
     style::Cursor,
     theme::{MarketColorScheme, Theme, ThemeConfig},
     tree::NodeId,
@@ -3330,14 +3330,13 @@ fn top_toolbar_layout_order_secondary_indicators_and_right_aligned_popups() {
     assert!(tf_btn.x + tf_btn.width <= ind_btn.x + 0.5);
     assert!(ind_btn.x + ind_btn.width <= tb_rect.origin.x.0 + tb_rect.size.width.0 + 0.5);
 
-    let theme = Theme::dark();
     let ind_vis = h
         .window()
         .visual_style(ind_btn.id)
         .expect("indicators visual style");
-    assert_eq!(ind_vis.background, theme.palette.control_subtle);
-    assert_eq!(ind_vis.border.width, px(1.0));
-    assert_eq!(ind_vis.border.color, theme.palette.border_subtle);
+    assert!(ind_vis.background.is_transparent());
+    assert_eq!(ind_vis.border.width, px(0.0));
+    assert!(ind_vis.border.color.is_transparent());
 
     h.click_a11y(accesskit::Role::ComboBox, "Candlestick interval");
     h.pump_frames(3, 16.6);
@@ -4779,4 +4778,131 @@ fn yaxis_price_pill_countdown_stays_visible_at_zero_and_resumes_on_new_bar() {
             .layout_style(countdown_node)
             .is_some_and(|l| !l.is_display_none())
     );
+}
+
+#[test]
+fn floating_huds_are_borderless_with_shadow_and_axis_capsules_keep_base_radius() {
+    let _g = COUNTER_GATE.read().unwrap();
+    let hub = Arc::new(MockCandlestickHub::new());
+    let sel = hub.setup_binance_btc(vec![Adjustment::None]);
+    let candles = make_candles(120, 1_700_000_000_000, 60_000);
+    hub.set_on_candles(move |_| Ok(candles.clone()));
+
+    let mut h = build_loaded_harness(Arc::clone(&hub), Some(sel), all_subplots_config());
+    h.pump_until(Duration::from_secs(3), |harness| {
+        harness.visible_texts().iter().any(|t| t.starts_with("O "))
+    });
+    h.pump_until_idle(60);
+
+    let main = inspect_pane(h.window(), "Candlestick");
+    let vol = inspect_pane(h.window(), "VOL");
+    let macd = inspect_pane(h.window(), "MACD");
+    let rsi = inspect_pane(h.window(), "RSI");
+    let kdj = inspect_pane(h.window(), "KDJ");
+    let hover_x_pill = find_hover_x_pill(h.window(), main.row);
+
+    let rsi_yx = rsi.yaxis_rect.origin.x.value() + rsi.yaxis_rect.size.width.value() * 0.5;
+    let rsi_yy = rsi.yaxis_rect.origin.y.value() + rsi.yaxis_rect.size.height.value() * 0.5;
+    h.drag((rsi_yx, rsi_yy), (rsi_yx, rsi_yy - 40.0), 3);
+    h.pump_frames(3, 16.6);
+    let rsi_reset_btn = find_pane_button(h.window(), "Reset Y", "RSI").expect("RSI reset Y button");
+
+    h.hover(
+        rsi.plot_rect.origin.x.value() + rsi.plot_rect.size.width.value() * 0.5,
+        rsi.plot_rect.origin.y.value() + rsi.plot_rect.size.height.value() * 0.5,
+    );
+    h.pump_frames(3, 16.6);
+    let rsi_close = find_pane_button(h.window(), "Close pane", "RSI").expect("RSI close button");
+    let rsi_reset_panel = h.window().parent(rsi_reset_btn).expect("reset panel");
+    let rsi_actions_panel = h.window().parent(rsi_close).expect("actions panel");
+
+    let assert_hud_and_capsules = |window: &ui::app::Window, theme: &Theme| {
+        let base_radii = CornerRadii::all(theme.radius.base);
+
+        for (name, node) in [
+            ("auto_y_panel", rsi_reset_panel),
+            ("hover_actions", rsi_actions_panel),
+        ] {
+            let vis = window
+                .visual_style(node)
+                .unwrap_or_else(|| panic!("{name} visual style"));
+            assert_eq!(vis.border.width, px(0.0), "{name} must be borderless");
+            assert_eq!(
+                vis.shadow,
+                Some(theme.palette.shadow_tooltip),
+                "{name} must apply shadow_tooltip"
+            );
+            assert_eq!(vis.corner_radius, base_radii, "{name} must use radius.base");
+        }
+
+        let last_price_box = window
+            .children(main.yaxis_box)
+            .into_iter()
+            .find(|&n| node_z(window, n) == ui::app::LocalLayer::Raised as i32)
+            .expect("last_price_box");
+        assert_eq!(
+            window
+                .visual_style(last_price_box)
+                .expect("last_price_box style")
+                .corner_radius,
+            base_radii,
+            "last_price_box must use radius.base"
+        );
+
+        let mut sub_badge_count = 0usize;
+        for p in [&vol, &macd, &rsi, &kdj] {
+            for n in window.children(p.yaxis_box) {
+                if node_z(window, n) == ui::app::LocalLayer::Raised as i32
+                    && window.layout_style(n).is_some_and(|l| !l.is_display_none())
+                {
+                    sub_badge_count += 1;
+                    assert_eq!(
+                        window
+                            .visual_style(n)
+                            .expect("sub_badge style")
+                            .corner_radius,
+                        base_radii,
+                        "sub_badges must use radius.base"
+                    );
+                }
+            }
+        }
+        assert!(sub_badge_count > 0, "expected visible subplot badges");
+
+        assert_eq!(
+            window
+                .visual_style(main.hover_y_pill)
+                .expect("main hover_y_pill style")
+                .corner_radius,
+            base_radii,
+            "main hover_y_pill must use radius.base"
+        );
+        assert_eq!(
+            window
+                .visual_style(rsi.hover_y_pill)
+                .expect("rsi hover_y_pill style")
+                .corner_radius,
+            base_radii,
+            "rsi hover_y_pill must use radius.base"
+        );
+        assert_eq!(
+            window
+                .visual_style(hover_x_pill)
+                .expect("hover_x_pill style")
+                .corner_radius,
+            base_radii,
+            "hover_x_pill must use radius.base"
+        );
+    };
+
+    let mut theme = Theme::dark();
+    assert_hud_and_capsules(h.window(), &theme);
+
+    h.set_market_scheme(MarketColorScheme::Asia);
+    h.pump_frames(3, 16.6);
+    theme = Theme::from_config(ThemeConfig {
+        market_scheme: MarketColorScheme::Asia,
+        ..ThemeConfig::default()
+    });
+    assert_hud_and_capsules(h.window(), &theme);
 }

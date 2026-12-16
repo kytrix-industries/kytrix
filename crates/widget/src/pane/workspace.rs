@@ -2204,7 +2204,7 @@ impl WorkspaceStage {
                 .start_pane_gpu_flight(window, target_dx, target_dy);
             self.drag_state.flight_anim = Some(PaneFlightAnim::GpuTranslate);
         } else {
-            let panel_radius = host.current_theme(reactive).radius.md;
+            let panel_radius = host.current_theme(reactive).radius.base;
             self.floating_drag.update_translate(window, 0.0, 0.0);
             self.floating_drag
                 .set_pane_local_rect(window, cur_local, panel_radius);
@@ -2268,7 +2268,7 @@ impl WorkspaceStage {
         if let Some(ref mut flight) = self.drag_state.flight_anim
             && let Some((rect, _)) = flight.sample_morph(now_s, reduce)
         {
-            let panel_radius = host.current_theme(reactive).radius.md;
+            let panel_radius = host.current_theme(reactive).radius.base;
             self.floating_drag
                 .set_pane_local_rect(window, rect, panel_radius);
         }
@@ -3287,7 +3287,7 @@ impl WorkspaceStage {
         let sash = ctx.mount_box(
             container,
             sash_layout,
-            VisualStyle::default().with_radius(ctx.theme.radius.xs),
+            VisualStyle::default().with_radius(ctx.theme.radius.base),
         );
         ctx.set_cursor(sash, cursor);
         ctx.window.set_state_style(

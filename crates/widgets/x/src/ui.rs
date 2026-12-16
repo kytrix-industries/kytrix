@@ -210,7 +210,7 @@ pub fn render_toolbar(ctx: &mut UiContext<'_>, state: ToolbarRenderState<'_>) {
     let manage_queue = Rc::clone(actions);
     let manage_wake = dispatcher.clone();
     IconButton::new(IconName::Sliders, lang.text("widget.x.manage"))
-        .tone(ButtonTone::Default)
+        .tone(ButtonTone::Ghost)
         .size(ControlSize::Xs)
         .disabled(!signed_in)
         .mount_with(ctx, toolbar_slot, move || {
@@ -801,7 +801,7 @@ fn render_media_tile(
     height: f32,
     env: &TweetRowEnv<'_>,
 ) {
-    let radius = ctx.theme.radius.sm;
+    let radius = ctx.theme.radius.base;
     let tile = ctx.mount_box(
         parent,
         LayoutStyle::default()
@@ -933,7 +933,7 @@ fn render_media_tile(
             VisualStyle::default()
                 .with_background(ctx.theme.palette.media_badge_bg)
                 .with_border(px(1.0), ctx.theme.palette.media_badge_border)
-                .with_radius(ctx.theme.radius.sm),
+                .with_radius(ctx.theme.radius.base),
         );
         ctx.set_local_layer(gif_badge, LocalLayer::Overlay);
         let mut ts = ctx
@@ -972,7 +972,7 @@ fn render_quote_card(
         VisualStyle::default()
             .with_background(ctx.theme.palette.section_card)
             .with_border(px(1.0), ctx.theme.palette.divider)
-            .with_radius(ctx.theme.radius.md),
+            .with_radius(ctx.theme.radius.base),
     );
     ctx.set_cursor(card, Cursor::Pointer);
     ctx.set_a11y(

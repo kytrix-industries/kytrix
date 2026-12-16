@@ -148,7 +148,8 @@ impl ManageWalletsDialog {
         dispatcher: &Dispatcher,
         lang: &LanguageState,
     ) {
-        let needs_shell = self.mounted.is_none() || self.shell_dirty;
+        let first_open = self.mounted.is_none();
+        let needs_shell = first_open || self.shell_dirty;
         let mut restore_focus = self
             .mounted
             .as_ref()
@@ -208,7 +209,9 @@ impl ManageWalletsDialog {
             });
             self.shell_dirty = false;
             self.body_dirty = true;
-            restore_focus = true;
+            if first_open {
+                restore_focus = true;
+            }
         }
 
         if self.body_dirty

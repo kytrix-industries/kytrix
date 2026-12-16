@@ -35,9 +35,10 @@ use parking_lot::Mutex;
 use smol_str::SmolStr;
 use time::UtcOffset;
 use ui::{
+    chart::ChartLayer,
     event::Modifiers,
     headless::HeadlessBackend,
-    math::{LogicalRect, LogicalSize, ScaleFactor, px},
+    math::{CornerRadii, LogicalRect, LogicalSize, ScaleFactor, px},
     text::shaper::TextAlign,
     theme::MarketColorScheme,
 };
@@ -986,16 +987,71 @@ fn display_modes_split_responsive_time_and_side_filters() {
     assert_contains_text(wide.window(), "22:13:23");
     assert_no_visible_text_overlap(wide.window());
 
-    let buys_btn = {
+    let (seg_node, buys_btn, buys_glyph, sells_glyph) = {
         let host = wide
             .manager
             .stage()
             .pane_widget_ref::<MarketTradeWidget>(&wide.primary_pane)
             .expect("host");
-        host.mode_button_node(MarketTradeDisplayMode::BuysOnly)
+        (
+            host.mode_segmented_node(),
+            host.mode_button_node(MarketTradeDisplayMode::BuysOnly),
+            host.mode_glyph_node(MarketTradeDisplayMode::BuysOnly),
+            host.mode_glyph_node(MarketTradeDisplayMode::SellsOnly),
+        )
     };
+    let theme = wide.host.current_theme(wide.headless.reactive_mut());
+    assert_eq!(
+        wide.window().a11y_role(seg_node),
+        Some(accesskit::Role::RadioGroup)
+    );
+    assert_eq!(wide.rect_of(seg_node).size.height, theme.chrome.control_xs);
+    assert_eq!(
+        wide.rect_of(buys_glyph).size,
+        LogicalSize::new(px(16.0), px(16.0))
+    );
     click_node_center(&mut wide, buys_btn);
-    wide.pump_until_idle(30);
+    wide.pump_until_idle(40);
+    let capsule = wide.window().first_child(seg_node).expect("capsule");
+    assert_eq!(
+        wide.window().visual_style(capsule).unwrap().background,
+        theme.palette.control
+    );
+    let buys_r = wide.window().node_screen_rect(buys_btn);
+    assert_eq!(
+        wide.window().node_motion(capsule).rect_override(),
+        Some([
+            buys_r.origin.x.0,
+            buys_r.origin.y.0,
+            buys_r.size.width.0,
+            buys_r.size.height.0,
+        ])
+    );
+    let ChartLayer::Bars(buys_bars) = &wide
+        .window()
+        .chart_content(buys_glyph)
+        .expect("buys glyph chart")
+        .layers[0]
+    else {
+        panic!("expected Bars layer");
+    };
+    assert_eq!(buys_bars.len(), 8);
+    assert_eq!(
+        buys_bars[0].body_color,
+        theme.market_color(true).with_opacity(1.0)
+    );
+    let ChartLayer::Bars(sells_bars_inactive) = &wide
+        .window()
+        .chart_content(sells_glyph)
+        .expect("sells glyph chart")
+        .layers[0]
+    else {
+        panic!("expected Bars layer");
+    };
+    assert_eq!(
+        sells_bars_inactive[0].body_color,
+        theme.market_color(false).with_opacity(0.65)
+    );
     assert_contains_text(wide.window(), "68105.33");
     assert_contains_text(wide.window(), "68100.11");
     assert_not_contains_text(wide.window(), "68099.22");
@@ -1009,7 +1065,17 @@ fn display_modes_split_responsive_time_and_side_filters() {
         host.mode_button_node(MarketTradeDisplayMode::SellsOnly)
     };
     click_node_center(&mut wide, sells_btn);
-    wide.pump_until_idle(30);
+    wide.pump_until_idle(40);
+    let sells_r = wide.window().node_screen_rect(sells_btn);
+    assert_eq!(
+        wide.window().node_motion(capsule).rect_override(),
+        Some([
+            sells_r.origin.x.0,
+            sells_r.origin.y.0,
+            sells_r.size.width.0,
+            sells_r.size.height.0,
+        ])
+    );
     assert_contains_text(wide.window(), "68099.22");
     assert_not_contains_text(wide.window(), "68105.33");
 }
@@ -1414,6 +1480,16 @@ fn scroll_pause_anchoring_jump_pill_single_and_independent_split() {
         v.lane_jump_pill_node(StreamLane::Primary)
     };
     assert_no_visible_text_overlap(harness.window());
+    let jump_theme = harness.host.current_theme(harness.headless.reactive_mut());
+    let jump_vis = harness
+        .window()
+        .visual_style(jump_pill)
+        .expect("jump pill vis");
+    assert_eq!(jump_vis.border.width, px(0.0));
+    assert_eq!(
+        jump_vis.corner_radius,
+        CornerRadii::all(jump_theme.radius.base)
+    );
 
     click_node_center(&mut harness, jump_pill);
     harness.pump_until(Duration::from_secs(3), |h| {
@@ -1716,6 +1792,28 @@ fn buy_sell_coloring_market_scheme_pressure_timezone_and_locale_switching() {
     assert_eq!(buy_asia_color, asia_theme.palette.market_up);
     assert_eq!(sell_asia_color, asia_theme.palette.market_down);
     assert_eq!(buy_asia_color, sell_color);
+    let unified_glyph = harness
+        .manager
+        .stage()
+        .pane_widget_ref::<MarketTradeWidget>(&harness.primary_pane)
+        .expect("host")
+        .mode_glyph_node(MarketTradeDisplayMode::Unified);
+    let ChartLayer::Bars(unified_asia_bars) = &harness
+        .window()
+        .chart_content(unified_glyph)
+        .expect("unified asia glyph")
+        .layers[0]
+    else {
+        panic!("expected Bars layer");
+    };
+    assert_eq!(
+        unified_asia_bars[0].body_color,
+        asia_theme.market_color(true).with_opacity(1.0)
+    );
+    assert_eq!(
+        unified_asia_bars[2].body_color,
+        asia_theme.market_color(false).with_opacity(1.0)
+    );
     let after_scheme = harness.readback();
     let buy_rect = LogicalRect::new(
         px((buy_node.x - 4.0).max(0.0)),

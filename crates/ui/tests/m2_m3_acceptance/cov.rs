@@ -25,7 +25,7 @@ use ui::{
         overlay::{ConfirmDialog, HoverCard, ModalPreset, ModalShell, Popover},
         pane::{FloatingCanvasToolbar, PaneFooter, PaneHeader, PaneToolbar},
         select::{Combobox, Select, SelectOption},
-        tabs::{TabBar, TabItem, TabStyle},
+        tabs::{TabBar, TabItem},
         toggle::{CheckState, Checkbox, RadioCard, RadioGroup, RadioOption, Switch},
         tooltip::Tooltip,
         virtual_list::{VirtualList, VirtualListModel},
@@ -124,9 +124,7 @@ fn m3_controls_full_handle_and_branch_coverage() {
             0,
         )
         .mount(&mut ctx, col);
-        let tab = TabBar::new(vec![TabItem::new("t1", "T1")], 0)
-            .style(TabStyle::Underline)
-            .mount(&mut ctx, col);
+        let tab = TabBar::new(vec![TabItem::new("t1", "T1")], 0).mount(&mut ctx, col);
 
         let badge = Badge::new("B").tone(BadgeTone::Info).mount(&mut ctx, col);
         let banner = AlertBanner::new("Info", AlertTone::Info).mount(&mut ctx, col);
@@ -1611,14 +1609,14 @@ fn m3_controls_remaining_regions() {
 
     {
         let w = app.window_mut(win).unwrap();
-        let c0 = w.children(seg_cust.root())[0];
+        let c0 = seg_cust.buttons()[0];
         assert!(w.focus_node(c0, true));
         assert!(seg_cust.set_disabled(w, true, &theme));
     }
     app.key_tap(win, KeyCode::ArrowRight, Modifiers::empty());
     {
         let w = app.window_mut(win).unwrap();
-        let t0 = w.children(seg_tab.root())[0];
+        let t0 = seg_tab.buttons()[0];
         assert!(w.focus_node(t0, true));
         assert!(seg_tab.set_disabled(w, true, &theme));
     }

@@ -50,7 +50,6 @@ fn m2_surfaces_circadian_and_decoupled_palettes() {
 
     for role in [
         SurfaceRole::Canvas,
-        SurfaceRole::ShellBar,
         SurfaceRole::GlassPanel,
         SurfaceRole::SectionCard,
         SurfaceRole::InputWell,
@@ -63,30 +62,31 @@ fn m2_surfaces_circadian_and_decoupled_palettes() {
                 assert!(vis.gradient.is_some());
                 assert_eq!(vis.background, intl.palette.canvas);
             }
-            SurfaceRole::ShellBar => {
-                assert_eq!(vis.backdrop_blur.value(), 16.0);
-                assert_eq!(vis.corner_radius.top_left, px(0.0));
-            }
             SurfaceRole::GlassPanel => {
                 assert_eq!(vis.backdrop_blur.value(), 20.0);
-                assert_eq!(vis.corner_radius.top_left, intl.radius.md);
+                assert_eq!(vis.corner_radius.top_left, intl.radius.base);
+                assert_eq!(vis.border.width, px(0.0));
+                assert!(vis.shadow.is_none());
             }
             SurfaceRole::SectionCard => {
                 assert_eq!(vis.backdrop_blur.value(), 0.0);
                 assert_eq!(vis.background, intl.palette.section_card);
-                assert_eq!(vis.corner_radius.top_left, intl.radius.md);
+                assert_eq!(vis.corner_radius.top_left, intl.radius.base);
+                assert_eq!(vis.border.width, px(1.0));
             }
             SurfaceRole::InputWell => {
                 assert_eq!(vis.background, intl.palette.input_well);
-                assert_eq!(vis.corner_radius.top_left, intl.radius.sm);
+                assert_eq!(vis.corner_radius.top_left, intl.radius.base);
+                assert_eq!(vis.border.width, px(1.0));
             }
             SurfaceRole::Control => {
                 assert_eq!(vis.background, intl.palette.control);
-                assert_eq!(vis.corner_radius.top_left, intl.radius.sm);
+                assert_eq!(vis.corner_radius.top_left, intl.radius.base);
+                assert_eq!(vis.border.width, px(1.0));
             }
             SurfaceRole::FlatRow => {
                 assert_eq!(vis.background, Color::TRANSPARENT);
-                assert_eq!(vis.corner_radius.top_left, intl.radius.sm);
+                assert_eq!(vis.corner_radius.top_left, intl.radius.base);
             }
         }
     }
@@ -333,10 +333,7 @@ fn m2_4px_quantum_grid_multi_child_row_parity_and_shadow_damage() {
     let ch = ChromeHeights::default();
     let cg = ControlGeometryTokens::default();
     assert_eq!(rad.none, px(0.0));
-    assert_eq!(rad.xs, px(2.0));
-    assert_eq!(rad.sm, px(4.0));
-    assert_eq!(rad.md, px(8.0));
-    assert_eq!(rad.lg, px(12.0));
+    assert_eq!(rad.base, px(4.0));
     assert!(rad.pill.0 >= 999.0);
     assert_eq!(sp.xs, px(4.0));
     assert_eq!(sp.sm, px(8.0));
@@ -437,7 +434,7 @@ fn m2_4px_quantum_grid_multi_child_row_parity_and_shadow_damage() {
                 .absolute(),
             VisualStyle::default()
                 .with_background(theme.palette.control)
-                .with_radius(theme.radius.sm),
+                .with_radius(theme.radius.base),
         );
         let sh = ShadowStyle {
             offset: LogicalPoint::new(px(0.0), px(8.0)),

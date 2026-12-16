@@ -393,11 +393,11 @@ fn signed_out_sign_in_selectors_hover_and_pixel_updates() {
     assert_contains_text(harness.window(), "Total net assets (M)");
     assert_contains_text(harness.window(), "8h00m");
 
-    assert_has_a11y_role(harness.window(), accesskit::Role::TabList, "ETF asset");
-    assert_has_a11y_role(harness.window(), accesskit::Role::Tab, "BTC");
-    assert_has_a11y_role(harness.window(), accesskit::Role::Tab, "ETH");
-    assert_has_a11y_role(harness.window(), accesskit::Role::Tab, "SOL");
-    assert_has_a11y_role(harness.window(), accesskit::Role::Tab, "HYPE");
+    assert_has_a11y_role(harness.window(), accesskit::Role::RadioGroup, "ETF asset");
+    assert_has_a11y_role(harness.window(), accesskit::Role::RadioButton, "BTC");
+    assert_has_a11y_role(harness.window(), accesskit::Role::RadioButton, "ETH");
+    assert_has_a11y_role(harness.window(), accesskit::Role::RadioButton, "SOL");
+    assert_has_a11y_role(harness.window(), accesskit::Role::RadioButton, "HYPE");
     assert_has_a11y_role(harness.window(), accesskit::Role::ComboBox, "ETF fund: All");
     assert_has_a11y_role(
         harness.window(),
@@ -507,7 +507,7 @@ fn signed_out_sign_in_selectors_hover_and_pixel_updates() {
     let img_after_window = harness.readback();
     assert_region_changed(&img_before_window, &img_after_window, pane_rect, 0.004);
 
-    harness.click_a11y(accesskit::Role::Tab, "ETH");
+    harness.click_a11y(accesskit::Role::RadioButton, "ETH");
     harness.pump_frame(16.6);
     assert_contains_text(harness.window(), "ETF net outflow");
     assert_contains_text(harness.window(), "-$60.50M");
@@ -516,19 +516,19 @@ fn signed_out_sign_in_selectors_hover_and_pixel_updates() {
     let img_eth = harness.readback();
     assert_region_changed(&img_after_window, &img_eth, pane_rect, 0.004);
 
-    harness.click_a11y(accesskit::Role::Tab, "HYPE");
+    harness.click_a11y(accesskit::Role::RadioButton, "HYPE");
     harness.pump_frame(16.6);
     assert_contains_text(harness.window(), "+$12.50M");
     assert_contains_text(harness.window(), "$12.50M");
     assert_no_visible_text_overlap(harness.window());
 
-    harness.click_a11y(accesskit::Role::Tab, "SOL");
+    harness.click_a11y(accesskit::Role::RadioButton, "SOL");
     harness.pump_frame(16.6);
     assert_contains_text(harness.window(), "The ETF answer contained no trading days");
-    assert_has_a11y_role(harness.window(), accesskit::Role::Tab, "BTC");
+    assert_has_a11y_role(harness.window(), accesskit::Role::RadioButton, "BTC");
     assert_no_visible_text_overlap(harness.window());
 
-    harness.click_a11y(accesskit::Role::Tab, "BTC");
+    harness.click_a11y(accesskit::Role::RadioButton, "BTC");
     harness.pump_frame(16.6);
     assert_contains_text(harness.window(), "+$75.30M");
 
@@ -710,7 +710,7 @@ fn theme_market_scheme_locale_warm_cache_resize_and_standard_ui_gates() {
     harness.pump_frame(16.6);
     harness.set_language(Locale::En);
 
-    harness.click_a11y(accesskit::Role::Tab, "ETH");
+    harness.click_a11y(accesskit::Role::RadioButton, "ETH");
     harness.pump_frame(16.6);
     assert_contains_text(harness.window(), "-$60.50M");
 

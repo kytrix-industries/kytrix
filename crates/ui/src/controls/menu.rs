@@ -24,7 +24,7 @@ use crate::{
     math::{LogicalEdges, LogicalPoint, LogicalPx, LogicalRect, px},
     style::{Cursor, VisualStyle},
     theme::{IconSize, OverlaySurfaceRole, TextRole},
-    tree::NodeId,
+    tree::{FocusPolicy, NodeId},
 };
 
 widget_struct! {
@@ -72,6 +72,7 @@ impl MenuHandle {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn mount_menu_popup(
     ctx: &mut UiContext<'_>,
     owner: Option<NodeId>,
@@ -79,6 +80,7 @@ fn mount_menu_popup(
     placement: PopupPlacement,
     min_width: LogicalPx,
     entries: &[MenuEntry],
+    from_kb: bool,
     on_select: Rc<RefCell<dyn FnMut(SmolStr)>>,
 ) -> MenuHandle {
     let (p, sp) = (ctx.theme.palette, ctx.theme.spacing);
@@ -90,7 +92,7 @@ fn mount_menu_popup(
         .absolute()
         .inset_xy(placement.anchor.origin.x, placement.anchor.origin.y)
         .min_width(min_width)
-        .padding(LogicalEdges::all(sp.sm))
+        .padding(LogicalEdges::all(sp.xs))
         .gap(px(0.0), px(2.0));
     let theme = Arc::clone(&ctx.theme);
     let dir = match placement.side {
@@ -115,6 +117,7 @@ fn mount_menu_popup(
     panel_slot.set(Some(panel));
     OverlayTransition::animate_enter(ctx, panel, dir);
     ctx.set_a11y(panel, accesskit::Role::Menu, "menu", None);
+    ctx.set_focusable(panel, FocusPolicy::PointerOnly);
 
     let mut focusable_rows: Vec<(NodeId, SmolStr)> = Vec::new();
     for entry in entries {
@@ -128,7 +131,7 @@ fn mount_menu_popup(
                 } else {
                     p.text_primary
                 };
-                let mut row_vis = VisualStyle::default().with_radius(ctx.theme.radius.sm);
+                let mut row_vis = VisualStyle::default().with_radius(ctx.theme.radius.base);
                 if item.disabled {
                     row_vis = row_vis.with_opacity(0.45);
                 }
@@ -198,43 +201,39 @@ fn mount_menu_popup(
     if let Some((first_row, _)) = focusable_rows.first() {
         let first_row = *first_row;
         let count = focusable_rows.len();
-        let hi_idx = Rc::new(Cell::new(0usize));
-        ctx.window
-            .on_event(panel, EventPhase::Bubble, move |ev, win| {
+        let hi_idx = Rc::new(Cell::new(from_kb.then_some(0usize)));
+        for phase in [EventPhase::Target, EventPhase::Bubble] {
+            let hi_idx = Rc::clone(&hi_idx);
+            let rows = focusable_rows.clone();
+            ctx.window.on_event(panel, phase, move |ev, win| {
                 let RoutedEvent::KeyDown {
                     key, repeat: false, ..
                 } = ev.event
                 else {
                     return Propagation::Continue;
                 };
-                let cur = hi_idx.get().min(count - 1);
-                match key {
-                    KeyCode::ArrowDown => {
-                        let next = (cur + 1) % count;
-                        hi_idx.set(next);
-                        let _ = win.focus_node(focusable_rows[next].0, true);
-                        Propagation::Stop
-                    }
-                    KeyCode::ArrowUp => {
-                        let next = (cur + count - 1) % count;
-                        hi_idx.set(next);
-                        let _ = win.focus_node(focusable_rows[next].0, true);
-                        Propagation::Stop
-                    }
-                    KeyCode::Home => {
-                        hi_idx.set(0);
-                        let _ = win.focus_node(focusable_rows[0].0, true);
-                        Propagation::Stop
-                    }
-                    KeyCode::End => {
-                        hi_idx.set(count - 1);
-                        let _ = win.focus_node(focusable_rows[count - 1].0, true);
-                        Propagation::Stop
-                    }
-                    _ => Propagation::Continue,
-                }
+                let idx = match (hi_idx.get(), key) {
+                    (None, KeyCode::ArrowDown | KeyCode::Home) => 0,
+                    (None, KeyCode::ArrowUp | KeyCode::End) => count - 1,
+                    (None, KeyCode::Enter | KeyCode::Space) => return Propagation::Stop,
+                    (Some(cur), KeyCode::ArrowDown) => (cur.min(count - 1) + 1) % count,
+                    (Some(cur), KeyCode::ArrowUp) => (cur.min(count - 1) + count - 1) % count,
+                    (Some(_), KeyCode::Home) => 0,
+                    (Some(_), KeyCode::End) => count - 1,
+                    _ => return Propagation::Continue,
+                };
+                hi_idx.set(Some(idx));
+                let _ = win.focus_node(rows[idx].0, true);
+                Propagation::Stop
             });
-        let _ = ctx.window.focus_node(first_row, true);
+        }
+        if from_kb {
+            let _ = ctx.window.focus_node(first_row, true);
+        } else {
+            let _ = ctx.window.focus_node(panel, false);
+        }
+    } else {
+        let _ = ctx.window.focus_node(panel, false);
     }
     MenuHandle { pid, panel }
 }
@@ -269,6 +268,7 @@ impl DropdownMenu {
             offset: 4.0,
             margin: 8.0,
         };
+        let from_kb = ctx.window.focus_visible();
         mount_menu_popup(
             ctx,
             Some(anchor),
@@ -276,6 +276,7 @@ impl DropdownMenu {
             placement,
             self.min_width,
             &self.items,
+            from_kb,
             Rc::new(RefCell::new(on_select)),
         )
     }
@@ -313,6 +314,7 @@ impl ContextMenu {
             placement,
             self.min_width,
             &self.items,
+            false,
             Rc::new(RefCell::new(on_select)),
         )
     }
@@ -350,6 +352,7 @@ impl ContextMenu {
                         placement,
                         min_width,
                         &items,
+                        false,
                         Rc::clone(&cb),
                     );
                     return Propagation::Stop;

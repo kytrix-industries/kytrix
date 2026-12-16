@@ -241,13 +241,47 @@ impl Default for ScrollArea {
     }
 }
 
+fn lp_px(lp: taffy::style::LengthPercentage) -> f32 {
+    match lp.expand() {
+        taffy::ExpandedLengthPercentage::Length(v) => v,
+        taffy::ExpandedLengthPercentage::Percent(_) => 0.0,
+    }
+}
+
+fn adj_max(
+    dim: taffy::style::LengthPercentageAuto,
+    pad: f32,
+) -> taffy::style::LengthPercentageAuto {
+    match dim.expand() {
+        taffy::ExpandedLengthPercentageAuto::Length(v) => {
+            taffy::style::LengthPercentageAuto::length((v - pad).max(0.0))
+        }
+        _ => dim,
+    }
+}
+
 impl ScrollArea {
     pub fn mount(&self, ctx: &mut UiContext<'_>, parent: NodeId) -> (NodeId, NodeId) {
         let outer = ctx.mount_box_plain(parent, self.layout.clone().relative().overflow_hidden());
-        let viewport = ctx.mount_box_plain(
-            outer,
-            LayoutStyle::default().column().fill().overflow_scroll(),
-        );
+        let vp_lay = if self.layout.taffy.size.height == taffy::Dimension::auto() {
+            let mut l = LayoutStyle::default()
+                .column()
+                .width_percent(1.0)
+                .flex_grow(1.0)
+                .flex_shrink(1.0)
+                .min_size(px(0.0), px(0.0))
+                .overflow_scroll();
+            let pad_x =
+                lp_px(self.layout.taffy.padding.left) + lp_px(self.layout.taffy.padding.right);
+            let pad_y =
+                lp_px(self.layout.taffy.padding.top) + lp_px(self.layout.taffy.padding.bottom);
+            l.taffy.max_size.width = adj_max(self.layout.taffy.max_size.width, pad_x);
+            l.taffy.max_size.height = adj_max(self.layout.taffy.max_size.height, pad_y);
+            l
+        } else {
+            LayoutStyle::default().column().fill().overflow_scroll()
+        };
+        let viewport = ctx.mount_box_plain(outer, vp_lay);
         ctx.enable_scroll(viewport, self.axes);
         ctx.set_a11y(viewport, accesskit::Role::ScrollView, "scroll area", None);
         let theme = (*ctx.theme).clone();

@@ -49,6 +49,7 @@ impl PaneHeader {
         let left = ctx.mount_box_plain(
             row,
             row_c(sp.xs.0)
+                .height_percent(1.0)
                 .flex_grow(1.0)
                 .min_width(px(0.0))
                 .overflow_hidden(),
@@ -152,6 +153,7 @@ impl PaneFooter {
         let left = ctx.mount_box_plain(
             row,
             row_c(sp.xs.0)
+                .height_percent(1.0)
                 .flex_grow(1.0)
                 .min_width(px(0.0))
                 .overflow_hidden(),

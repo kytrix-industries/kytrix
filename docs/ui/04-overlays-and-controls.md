@@ -11,7 +11,7 @@ All floating UI layers mount inside a single `Window`-owned `portal_root` manage
 | `Floating` | `Select`, `Combobox`, `DropdownMenu`, `ContextMenu`, `Popover`, `FloatingCanvasToolbar` popovers | Transparent hit-catcher (`blocked = true` outside click) |
 | `HoverCard` | `HoverCard` | Non-blocking hover surface |
 | `Modal` | `ModalShell`, `ConfirmDialog` | `scrim` (`rgba(8, 8, 11, 0.64)`) + stacked `FocusTrap` |
-| `Toast` | `ToastHost` | Non-focus-stealing bottom-right stack (max 3 items) |
+| `Toast` | `ToastHost` | Non-focus-stealing top-center stack (`top = 48px`, `320px` `column_reverse()`, max 3 items, `OverlayDirection::FromTop`) |
 | `Tooltip` | `Tooltip` | Pointer-transparent (`HitTest::None`) |
 
 **Portal Survival & Public Portal APIs**: `Window::clear_children(window.root())` and `remove_node` preserve `portal_root` (keeping/re-mounting it as the last child of `window.root()`) so screen switches or workspace rebuilds never orphan or destroy active overlays or toasts.
@@ -48,9 +48,10 @@ Popups and popovers store `(anchor_node: Option<NodeId>, placement: PopupPlaceme
    - Clicking a modal scrim either dismisses (`dismissible: true`) or stays open (`dismissible: false`), always returning `blocked = true`.
 2. **Single-Layer `Esc`**:
    - `Esc` pops strictly **one** top dismissible overlay layer and restores focus to the prior trap/trigger. Global shell shortcuts in `crates/kytrix` must defer `KeyCode::Escape` to `window.handle_input` whenever an `OverlayPortal` layer is open.
-3. **Menu/Select Keyboard Navigation**:
+3. **Menu/Select Keyboard Navigation & Silent Initial Focus**:
    - Inside `Select`, `Combobox`, `DropdownMenu`, and `ContextMenu`, `ArrowUp` / `ArrowDown` / `Home` / `End` move **visual highlight only** without committing selection or closing the popup.
    - `Enter` commits the currently highlighted item and closes the overlay.
+   - `DropdownMenu` (pointer click) and `ContextMenu` (right-click) open with **silent initial focus** on the panel container (`FocusPolicy::PointerOnly`, `focus_visible = false`, no row highlighted), keeping `Enter`/`Space` inert until keyboard arrow navigation begins (`ArrowDown`/`Home` highlights item `0`, `ArrowUp`/`End` highlights last item with `focus_visible = true`). Keyboard-opened `DropdownMenu` focuses row `0` immediately (`focus_visible = true`).
 
 ---
 
@@ -60,13 +61,13 @@ Upper crates may ONLY use these 7 overlay constructs. All custom popups, inline 
 
 | # | Overlay Component | Module | Surface | Trigger & Dismissal | Selection / Sizing Rule |
 | --- | --- | --- | --- | --- | --- |
-| 1 | `Select` | `ui::controls::select::Select` | `GlassFloating` | Click / `Space` / `Enter` on trigger; `Esc` / outside-click (`blocked = true`) | **Strictly `< 12` options**; supports `ControlSize`, `SelectTone`, optional `leading_icon` & `meta`, `SelectHandle` |
-| 2 | `Combobox` | `ui::controls::select::Combobox` | `GlassFloating` | Click trigger; embedded `SearchInput` filter + empty state | **Required for `>= 12` or searchable options**; `Arrow` highlight + `Enter` commit; `ComboboxHandle` |
-| 3 | `DropdownMenu` / `ContextMenu` | `ui::controls::menu` | `GlassFloating` | Anchor button (`DropdownMenu`) or right-click pointer (`ContextMenu`) | Supports `MenuItem`, `MenuEntry`, icons, `Kbd` shortcuts, dividers, danger tone, keyboard navigation, `MenuHandle` |
-| 4 | `Popover` | `ui::controls::overlay::Popover` | `GlassFloating` | Anchored to `NodeId` (`open_anchored`) or persistent portal mount (`mount_persistent`) | Arbitrary rich interactive content (e.g., workspace/venue/go-to popovers); dynamic anchoring + `Esc`, `PopoverHandle` / `PersistentHoverCardHandle` |
-| 5 | `HoverCard` | `ui::controls::overlay::HoverCard` | `GlassFloating` | Hover (`attach` / `open_anchored`) or persistent portal mount (`mount_persistent`) | Rich non-blocking hover preview replacing all duplicate widget `hover_card.rs` files; `HoverCardHandle`, or `PersistentHoverCardHandle` (`OverlayLayer::HoverCard`, zero-layout / zero-node-churn) |
-| 6 | `Tooltip` | `ui::controls::tooltip::Tooltip` | `GlassFloating` (`radius.sm`) | `0.42s` hover delay (`0.30s` warm window) | `TextRole::Meta` text, pointer-transparent (`HitTest::None`) |
-| 7 | `ModalShell` / `ConfirmDialog` | `ui::controls::overlay` | `GlassModal` + `scrim` | Modal trigger; `Esc` / backdrop (if `dismissible`) | `ModalPreset`: `Confirm` (`400px`), `Form` (`520..=640px`), `SplitPicker` (`760..=960px`); `44px` header + `X` + `16px` padding + optional `48px` footer, `ModalHandle` |
+| 1 | `Select` | `ui::controls::select::Select` | `GlassFloating` | Click / `Space` / `Enter` on trigger; `Esc` / outside-click (`blocked = true`) | **Strictly `< 12` options**; supports `ControlSize`, `SelectTone`, optional `leading_icon` & `meta`, `always_visible(true)` `4px` scrollbar with `sp.sm` (`8px`) right-edge clearance, `SelectHandle` |
+| 2 | `Combobox` | `ui::controls::select::Combobox` | `GlassFloating` | Click trigger; embedded `SearchInput` filter + empty state | **Required for `>= 12` or searchable options**; `Arrow` highlight + `Enter` commit; `always_visible(true)` `4px` scrollbar with `sp.sm` (`8px`) right-edge clearance, `ComboboxHandle` |
+| 3 | `DropdownMenu` / `ContextMenu` | `ui::controls::menu` | `GlassFloating` | Anchor button (`DropdownMenu`) or right-click pointer (`ContextMenu`) | `sp.xs` (`4px`) popup padding; silent container focus on pointer/context-menu open; `MenuItem`, `MenuEntry`, icons, `Kbd` shortcuts, dividers, danger tone, keyboard navigation, `MenuHandle` |
+| 4 | `Popover` | `ui::controls::overlay::Popover` | `GlassFloating` | Anchored to `NodeId` (`open_anchored`) or persistent portal mount (`mount_persistent`) | `sp.sm` (`8px`) default padding; arbitrary rich interactive content (e.g., workspace/venue/go-to popovers); dynamic anchoring + `Esc`, `PopoverHandle` / `PersistentHoverCardHandle` |
+| 5 | `HoverCard` | `ui::controls::overlay::HoverCard` | `GlassFloating` | Hover (`attach` / `open_anchored`) or persistent portal mount (`mount_persistent`) | `sp.sm` (`8px`) default padding; rich non-blocking hover preview replacing all duplicate widget `hover_card.rs` files; `HoverCardHandle`, or `PersistentHoverCardHandle` (`OverlayLayer::HoverCard`, zero-layout / zero-node-churn) |
+| 6 | `Tooltip` | `ui::controls::tooltip::Tooltip` | `GlassFloating` (borderless, `radius.base`) | `0.42s` hover delay (`0.30s` warm window) | `TextRole::Meta` text, pointer-transparent (`HitTest::None`), `shadow_tooltip` |
+| 7 | `ModalShell` / `ConfirmDialog` | `ui::controls::overlay` | `GlassModal` + `scrim` | Modal trigger; `Esc` / backdrop (if `dismissible`) | `ModalPreset`: `Confirm` (`400px`), `Form` (`520..=640px`), `SplitPicker` (`760..=960px`); `44px` header + `X` + `12px` (`sp.md`) body & header/footer horizontal padding + optional `48px` footer, `ModalHandle` |
 
 ---
 
@@ -109,7 +110,7 @@ Controls return or bind strongly-typed `*Handle` structs so upper crates mutate 
 | **Toggles & Choice** | `Checkbox`, `Switch`, `RadioGroup`, `RadioCard`, `SegmentedControl` | `CheckboxHandle` (`set_state`, `set_disabled`); `SwitchHandle` (`set_checked`, `set_disabled`); `RadioGroupHandle` (`set_selected`, `set_disabled`); `SegmentedControlHandle` (`set_selected`, `set_disabled`) |
 | **Overlays & Nav** | `Select`, `Combobox`, `DropdownMenu`/`ContextMenu`, `Popover`, `HoverCard`, `ModalShell`/`ConfirmDialog`, `TabBar` | `SelectHandle`, `ComboboxHandle` (`set_selected`, `set_options`, `set_disabled`, `open`, `close`); `MenuHandle` (`close`); `PopoverHandle` (`dismiss`); `HoverCardHandle` (`dismiss`); `PersistentHoverCardHandle` (`root`, `is_visible`, `show_anchored`, `hide`, `apply_theme`, `unmount`); `ModalHandle` (`dismiss`); `TabBarHandle` (`set_active`, `set_disabled`) |
 | **Feedback** | `Badge`, `AlertBanner`, `ProgressBar`, `RatioBar`, `ToastHost`, `Spinner` | `BadgeHandle` (`set_content`), `AlertBannerHandle` (`set_content`), `ProgressBarHandle` (`set_value`), `RatioBarHandle` (`set_ratio`), `ToastHost` (`push`, `dismiss`, `tick`) |
-| **Forms & Panes** | `SectionCard`, `SettingRow`, `FormField`, `Kbd`, `PaneHeader`, `PaneToolbar`, `PaneFooter`, `FloatingCanvasToolbar` | `FormFieldHandle` (`set_error`, `set_helper`); structural pane/card wrappers using `Theme` tokens |
+| **Forms & Panes** | `SectionCard`, `SettingRow`, `FormField`, `Kbd`, `PaneHeader`, `PaneToolbar`, `PaneFooter`, `FloatingCanvasToolbar` | `FormFieldHandle` (`set_error`, `set_helper`); `SectionCard` (`12px` padding / `8px` gap) and pane/card wrappers using `Theme` tokens |
 | **Scrolling** | `ScrollArea`, `VirtualList` | `4px` overlay scrollbars (`radius.pill`, `2px` edge inset, `text_muted` -> `text_secondary` on hover/drag) synced immediately after `ScrollStore` updates |
 
 ### 4.2 Input Control Specialization
@@ -118,9 +119,15 @@ Controls return or bind strongly-typed `*Handle` structs so upper crates mutate 
 - **`SecretInput`**: Backed by `TextEditor` (`masked: true`) with `•` bullet rendering, `Ctrl+C`/`Ctrl+X` suppression, exact cursor/IME/selection mapping, and `IconName::Eye`/`IconName::EyeOff` toggle.
 - **`NumberInput`**: `TextRole::Numeric` (`Mono` + `.tabular()`), optional unit/suffix, stepper/arrow increment/decrement, and min/max/step clamping.
 
-### 4.3 `SegmentedControl` Restriction
+### 4.3 `SegmentedControl` & Single Underline `TabBar` Contracts
 
-`SegmentedControl` (always `UI Sans`) is **strictly restricted to view/filter mode switching** (e.g., chart timeframe, side filter `All / Long / Short`, log level filter). Settings rows (`SettingRow`) MUST NEVER use `SegmentedControl` for configuration choices; use `Select` (`<12` options), `Combobox` (`>=12` options), `RadioGroup`/`RadioCard` (2–4 explicit options), or `Switch` (binary immediate toggle).
+- **`SegmentedControl` (`ui::controls::button`)**:
+  - Outer `SectionCard` track enforces exact height (`Xs = 24px`, `Sm = 28px`, `Md = 32px`), `padding: sp.xxs (2px)`, `.relative().overflow_hidden()`, `radius.base`.
+  - Inner option buttons use `height_percent(1.0)` (`20 / 24 / 28px`), with a borderless sliding capsule (`palette.control` + `radius.base`) mounted underneath that transitions `(x, width)` over `~160ms EaseOut` (snapping immediately when `reduce_motion` is true) and auto-realigns on layout/size changes.
+  - `SegmentedControl` (always `UI Sans`) is **strictly restricted to view/filter mode switching** (e.g., chart timeframe, side filter `All / Long / Short`, log level filter). For order book, market trade, and force-order stream mode switching, `SegmentedControl (ControlSize::Xs)` hosts `MarketModeGlyph` / `MarketModeGlyphHandle` (`ui::finance::mode_glyph`), a shared `16×16px` (`IconSize::Sm`) integer-grid `ChartLayer::Bars` vector glyph adapting to `MarketColorScheme::{International, Asia}` and active/inactive state. Settings rows (`SettingRow`) MUST NEVER use `SegmentedControl` for configuration choices; use `Select` (`<12` options), `Combobox` (`>=12` options), `RadioGroup`/`RadioCard` (2–4 explicit options), or `Switch` (binary immediate toggle).
+- **`TabBar` (`ui::controls::tabs`)**:
+  - Single standard Underline Tab primitive only (`TabStyle` / `Segmented` / `CompactPanel` are deleted): active `control_subtle` fill + `text_primary`, inactive transparent fill + `text_muted`, hover/press/focus-ring motion, and a `2px` `accent` bottom indicator.
+  - Supports `ControlSize::Xs` / `ControlSize::Sm` and `flush_bottom(bool)` (`height_percent(1.0)`), exporting shared underline primitives (`underline_tab_container_layout`, `underline_tab_item_layout`, `underline_tab_visual`, `underline_tab_state_style`, `underline_tab_indicator_layout`, `underline_tab_indicator_visual`, `animate_underline_tab_indicator`) consumed by `crates/widget`'s `PaneTabStrip`.
 
 ---
 
@@ -128,10 +135,11 @@ Controls return or bind strongly-typed `*Handle` structs so upper crates mutate 
 
 1. **`:focus-visible` vs Pointer Click**:
    - Non-input interactive controls (`Button`, `IconButton`, `Checkbox`, `Switch`, `RadioGroup`, `SegmentedControl`, `Select`, `TabBar`, `MenuItem`) draw the `2px` (`offset 2px`) `focus_ring` exterior outline **ONLY when `focus_visible == true`** (keyboard `Tab`/arrow navigation). Mouse clicks produce **zero** focus ring.
-2. **Focused Input Glow**:
-   - Input controls (`TextInput`, `SearchInput`, `SecretInput`, `NumberInput`, `Combobox` input) draw a crisp `1px` `accent` border (or `danger` when `invalid == true`) paired with a soft outer glow (`ShadowStyle { offset: (0, 0), blur: 6px, spread: 1px, color: accent @ 0.18 }` or `danger @ 0.18`), cleanly expanded in damage rects.
+2. **Focused Input Glow & Real Focus Lifecycle**:
+   - Input controls (`TextInput`, `SearchInput`, `SecretInput`, `NumberInput`, `Combobox` input) draw a crisp `1px` `accent` border (or `danger` when `invalid == true`) paired with a soft outer glow (`ShadowStyle { offset: (0, 0), blur: 6px, spread: 1px, color: accent @ 0.18 }` or `danger @ 0.18`) driven **exclusively by real `match_focus_within` state styling** (never static `.focused(true)` paint overrides; `.focused(true)` requests mount-time focus only), cleanly expanded in damage rects.
+   - Clicking anywhere outside the focused node / its `match_focus_within` subtree (unless focus transfers to another focusable control) or receiving `WindowFocusChanged { focused: false }` immediately calls `blur()` and dispatches `FocusOut` while preserving `trap_stack` for open modals/popovers. Internal accessory buttons (`SearchInput` clear `X`, `SecretInput` eye toggle, `NumberInput` `+/-`) use `FocusPolicy::None` so interacting with them keeps `text_node` focused.
 3. **`4px` Overlay Scrollbars**:
-   - `ScrollArea` and `VirtualList` render `4px` (`px(4.0)`) floating scrollbar thumbs (`radius.pill`, `2px` edge inset) that never steal layout width, fade/appear on hover or active scroll, transition `text_muted` -> `text_secondary` on hover/drag, and update immediately after `interaction::route_scroll`, `interaction::reveal_node`, and `Window::set_scroll_offset` (zero one-event lag).
+   - `ScrollArea` and `VirtualList` render `4px` (`px(4.0)`) floating scrollbar thumbs (`radius.pill`, `2px` edge inset) that never steal layout width, fade/appear on hover or active scroll (or stay permanently visible via `always_visible(true)` when overflowing in `Select` / `Combobox`, remaining `display_none` when content fits, with `sp.sm` `8px` right-edge clearance so `meta` text never collides with the thumb), transition `text_muted` -> `text_secondary` on hover/drag, and update immediately after `interaction::route_scroll`, `interaction::reveal_node`, and `Window::set_scroll_offset` (zero one-event lag).
 
 ---
 
@@ -139,7 +147,7 @@ Controls return or bind strongly-typed `*Handle` structs so upper crates mutate 
 
 | Scenario | Mandatory Component | Rules |
 | --- | --- | --- |
-| **Transient async / save / copy / network status** | `ToastHost` (`ToastItem`, `ToastTone`) | Max **3** stacked toasts anchored bottom-right above `StatusBar` (`24px`); never steals focus |
+| **Transient async / save / copy / network status** | `ToastHost` (`ToastItem`, `ToastTone`) | Max **3** stacked toasts anchored top-center below `TitleBar` (`top = theme.chrome.titlebar + sp.sm = 48px`, `320px` `column_reverse()` stack, `OverlayDirection::FromTop`); borderless `GlassFloating` `radius.base` (`4px`) card with `3px` `radius.pill` accent bar; never steals focus |
 | **Persistent inline panel / modal warning or status** | `AlertBanner` (`AlertTone`) | Non-blocking banner (`Success` uses `p.success` / `p.success_soft` / `p.success_border`; `Info`/`Warning`/`Danger` use system tokens) |
 | **Field-level validation error or guidance** | `FormField` | Label + optional required indicator + input slot + inline error (`p.danger`) or helper text (`TextRole::Meta`) |
 | **Irreversible / destructive / blocking decision** | `ConfirmDialog` / `ModalShell` (`ModalPreset::Confirm`, `400px`) | Only use modal dialogs when user confirmation or structured input is genuinely required |

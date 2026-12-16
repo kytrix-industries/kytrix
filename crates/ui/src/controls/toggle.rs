@@ -171,8 +171,8 @@ fn checkbox_palette(
 fn checkbox_dims(theme: &Theme, size: ControlSize) -> (LogicalPx, LogicalPx, LogicalPx) {
     let g = theme.control_geom;
     match size {
-        ControlSize::Xs => (g.check_size_xs, theme.radius.xs, px(10.0)),
-        ControlSize::Sm | ControlSize::Md => (g.check_size, theme.radius.sm, px(12.0)),
+        ControlSize::Xs => (g.check_size_xs, theme.radius.base, px(10.0)),
+        ControlSize::Sm | ControlSize::Md => (g.check_size, theme.radius.base, px(12.0)),
     }
 }
 
@@ -855,7 +855,7 @@ fn apply_radio_item(
     );
     let mut item_vis = if nodes.card_style {
         if selected {
-            border_vis(p.accent_soft, theme.radius.md, p.accent_border)
+            border_vis(p.accent_soft, theme.radius.base, p.accent_border)
         } else {
             theme.surface_visual(SurfaceRole::SectionCard)
         }
@@ -960,7 +960,7 @@ impl RadioGroup {
             let is_dis = self.disabled || opt.disabled;
             let mut item_vis = if self.card_style {
                 if is_sel {
-                    border_vis(p.accent_soft, ctx.theme.radius.md, p.accent_border)
+                    border_vis(p.accent_soft, ctx.theme.radius.base, p.accent_border)
                 } else {
                     ctx.theme.surface_visual(SurfaceRole::SectionCard)
                 }

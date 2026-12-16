@@ -126,6 +126,7 @@ pub(super) enum SettingsAction {
     SelectPage(SettingsPageId),
     SetSearchQuery(SmolStr),
     FocusField(FocusedField),
+    BlurField(FocusedField),
     DismissSubModal,
     Appearance(appearance::AppearanceAction),
     Ai(ai_models::AiAction),
@@ -478,6 +479,11 @@ impl SettingsModal {
                 SettingsAction::FocusField(field) => {
                     self.focused_field = Some(field);
                 }
+                SettingsAction::BlurField(field) => {
+                    if self.focused_field == Some(field) {
+                        self.focused_field = None;
+                    }
+                }
                 SettingsAction::DismissSubModal => {
                     if matches!(self.sub_modal, Some(SubModal::SignInWaiting)) {
                         self.account_state.login_cancelled = true;
@@ -609,6 +615,12 @@ impl SettingsModal {
 
         if need_shell {
             let is_entering = self.shell.is_none();
+            if !is_entering {
+                self.focused_field = window
+                    .focused_node()
+                    .and_then(|f| self.focus_nodes.iter().find(|(_, n)| *n == f))
+                    .map(|(field, _)| *field);
+            }
             if let Some(old) = self.shell.take() {
                 self.saved_nav_scroll = window.scroll_offset(old.nav_scroll);
                 self.saved_body_scroll = window.scroll_offset(old.body_scroll);
@@ -814,10 +826,10 @@ impl SettingsModal {
                 let vis = if is_active {
                     VisualStyle::default()
                         .with_background(theme_page.palette.accent_soft)
-                        .with_radius(theme_page.radius.sm)
+                        .with_radius(theme_page.radius.base)
                         .with_border(px(1.0), theme_page.palette.accent_border)
                 } else {
-                    VisualStyle::default().with_radius(theme_page.radius.sm)
+                    VisualStyle::default().with_radius(theme_page.radius.base)
                 };
                 let _ = win.set_visual_style(item.row, vis);
                 let ic_col = if is_active {
@@ -939,12 +951,10 @@ impl SettingsModal {
             return;
         }
 
-        let cur_focus = window.focused_node();
-        if let Some(f) = cur_focus
-            && let Some((field, _)) = self.focus_nodes.iter().find(|(_, n)| *n == f)
-        {
-            self.focused_field = Some(*field);
-        }
+        self.focused_field = window
+            .focused_node()
+            .and_then(|f| self.focus_nodes.iter().find(|(_, n)| *n == f))
+            .map(|(field, _)| *field);
 
         let mut focus = FocusRegistry::new(self.focused_field);
         let can_patch_in_place = alive
@@ -1106,12 +1116,10 @@ impl SettingsModal {
                 if page_changed {
                     reset_body_scroll(window, body_scroll);
                 }
-                let cur_focus = window.focused_node();
-                if let Some(f) = cur_focus
-                    && let Some((field, _)) = self.focus_nodes.iter().find(|(_, n)| *n == f)
-                {
-                    self.focused_field = Some(*field);
-                }
+                self.focused_field = window
+                    .focused_node()
+                    .and_then(|f| self.focus_nodes.iter().find(|(_, n)| *n == f))
+                    .map(|(field, _)| *field);
                 clear_node_children(window, body_inner);
                 let mut focus = FocusRegistry::new(self.focused_field);
                 {
@@ -1430,11 +1438,20 @@ impl SettingsModal {
         let search_focus = Rc::clone(&self.actions);
         ui.window
             .on_event(search_input_node, EventPhase::Target, move |ev, _| {
-                if matches!(ev.event, RoutedEvent::FocusIn) {
-                    push_action(
-                        &search_focus,
-                        SettingsAction::FocusField(FocusedField::Search),
-                    );
+                match ev.event {
+                    RoutedEvent::FocusIn => {
+                        push_action(
+                            &search_focus,
+                            SettingsAction::FocusField(FocusedField::Search),
+                        );
+                    }
+                    RoutedEvent::FocusOut => {
+                        push_action(
+                            &search_focus,
+                            SettingsAction::BlurField(FocusedField::Search),
+                        );
+                    }
+                    _ => {}
                 }
                 Propagation::Continue
             });
@@ -1509,10 +1526,10 @@ impl SettingsModal {
                 let item_vis = if is_active {
                     VisualStyle::default()
                         .with_background(ui.theme.palette.accent_soft)
-                        .with_radius(ui.theme.radius.sm)
+                        .with_radius(ui.theme.radius.base)
                         .with_border(px(1.0), ui.theme.palette.accent_border)
                 } else {
-                    VisualStyle::default().with_radius(ui.theme.radius.sm)
+                    VisualStyle::default().with_radius(ui.theme.radius.base)
                 };
                 let row = ui.mount_box(
                     group,
@@ -1606,12 +1623,12 @@ impl SettingsModal {
         let card_vis = if is_selected {
             VisualStyle::default()
                 .with_background(ui.theme.palette.accent_soft)
-                .with_radius(ui.theme.radius.md)
+                .with_radius(ui.theme.radius.base)
                 .with_border(px(1.0), ui.theme.palette.accent_border)
         } else {
             VisualStyle::default()
                 .with_background(ui.theme.palette.hover_veil)
-                .with_radius(ui.theme.radius.md)
+                .with_radius(ui.theme.radius.base)
                 .with_border(px(1.0), ui.theme.palette.border_subtle)
         };
         let card = ui.mount_box(
@@ -1904,8 +1921,14 @@ pub(super) fn mount_text_field(
     let focus_actions = Rc::clone(actions);
     ui.window
         .on_event(text_node, EventPhase::Target, move |ev, _| {
-            if matches!(ev.event, RoutedEvent::FocusIn) {
-                push_action(&focus_actions, SettingsAction::FocusField(field));
+            match ev.event {
+                RoutedEvent::FocusIn => {
+                    push_action(&focus_actions, SettingsAction::FocusField(field));
+                }
+                RoutedEvent::FocusOut => {
+                    push_action(&focus_actions, SettingsAction::BlurField(field));
+                }
+                _ => {}
             }
             Propagation::Continue
         });

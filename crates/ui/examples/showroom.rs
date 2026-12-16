@@ -19,7 +19,7 @@ use ui::{
         overlay::{ConfirmDialog, HoverCard, ModalPreset, ModalShell, Popover},
         pane::{FloatingCanvasToolbar, PaneFooter, PaneHeader, PaneToolbar},
         select::{Combobox, Select, SelectOption},
-        tabs::{TabBar, TabItem, TabStyle},
+        tabs::{TabBar, TabItem},
         toggle::{CheckState, Checkbox, RadioCard, RadioGroup, RadioOption, Switch},
         tooltip::Tooltip,
         virtual_list::{VirtualList, VirtualListModel},
@@ -28,6 +28,7 @@ use ui::{
     finance::{
         depth_bar::{DepthRow, DepthSide},
         metric::{FeedStatus, FeedStatusPill},
+        mode_glyph::{MarketModeGlyph, MarketModeGlyphKind},
         numeric::NumericText,
     },
     headless::{HeadlessApp, HeadlessBackend},
@@ -235,9 +236,9 @@ fn mount_showroom(window: &mut Window, theme: &Arc<Theme>, _export_mode: bool) -
 
         let root = CanvasRoot::mount(&mut ctx, LayoutStyle::default().column());
 
-        let titlebar = ctx.mount_surface(
+        let titlebar = plain(
+            &mut ctx,
             root,
-            SurfaceRole::ShellBar,
             LayoutStyle::default()
                 .row()
                 .width_percent(1.0)
@@ -279,18 +280,18 @@ fn mount_showroom(window: &mut Window, theme: &Arc<Theme>, _export_mode: bool) -
                 .gap(sp.xs, px(0.0)),
         );
         Button::new("Workspaces")
-            .size(ControlSize::Xs)
+            .size(ControlSize::Md)
             .tone(ButtonTone::Ghost)
             .leading_icon(IconName::Layers)
             .mount(&mut ctx, tb_right);
         Button::new("Venues")
-            .size(ControlSize::Xs)
+            .size(ControlSize::Md)
             .tone(ButtonTone::Ghost)
             .leading_icon(IconName::Globe)
             .mount(&mut ctx, tb_right);
         IconButton::new(IconName::Settings, "Settings")
             .size(ControlSize::Xs)
-            .tone(ButtonTone::Default)
+            .style(IconButtonStyle::TintOnly)
             .mount(&mut ctx, tb_right);
         IconButton::new(IconName::Minimize, "Minimize")
             .size(ControlSize::Xs)
@@ -451,6 +452,37 @@ fn mount_showroom(window: &mut Window, theme: &Arc<Theme>, _export_mode: bool) -
         )
         .size(ControlSize::Md)
         .mount(&mut ctx, btn_r3);
+        let btn_r4 = row_wrap(&mut ctx, sec_btn, sp.sm.0, sp.xs.0);
+        ctx.mount_text(
+            btn_r4,
+            "16px Mode Glyphs",
+            TextRole::CompactLabel,
+            p.text_muted,
+            LayoutStyle::default(),
+        );
+        mount_showroom_mode_seg(
+            &mut ctx,
+            btn_r4,
+            &[
+                (
+                    "book_both",
+                    "Order Book",
+                    MarketModeGlyphKind::OrderBookBoth,
+                ),
+                ("book_bids", "Bids Only", MarketModeGlyphKind::UpOnly),
+                ("book_asks", "Asks Only", MarketModeGlyphKind::DownOnly),
+            ],
+        );
+        mount_showroom_mode_seg(
+            &mut ctx,
+            btn_r4,
+            &[
+                ("stream_uni", "Unified", MarketModeGlyphKind::StreamUnified),
+                ("stream_split", "Split", MarketModeGlyphKind::StreamSplit),
+                ("stream_up", "Buys Only", MarketModeGlyphKind::UpOnly),
+                ("stream_down", "Sells Only", MarketModeGlyphKind::DownOnly),
+            ],
+        );
 
         let sec_inp = SectionCard::new()
             .title("Inputs, Focus Glow & Validation")
@@ -486,12 +518,11 @@ fn mount_showroom(window: &mut Window, theme: &Arc<Theme>, _export_mode: bool) -
                 .flex_grow(1.0)
                 .min_width(px(0.0)),
         );
-        FormField::new("Focused Input (1px Accent + Glow)")
+        FormField::new("Required Input")
             .required(true)
             .mount_with(&mut ctx, inp_c2, |c, slot| {
                 TextInput::new("94,284.50")
                     .size(ControlSize::Sm)
-                    .focused(true)
                     .mount(c, slot)
             });
 
@@ -974,7 +1005,6 @@ fn mount_showroom(window: &mut Window, theme: &Arc<Theme>, _export_mode: bool) -
             ],
             0,
         )
-        .style(TabStyle::Underline)
         .mount(&mut ctx, c3_body);
 
         let sec_rows = SectionCard::new()
@@ -1018,7 +1048,7 @@ fn mount_showroom(window: &mut Window, theme: &Arc<Theme>, _export_mode: bool) -
             VisualStyle::default()
                 .with_background(p.chart_canvas)
                 .with_border(px(1.0), p.border_subtle)
-                .with_radius(ctx.theme.radius.sm),
+                .with_radius(ctx.theme.radius.base),
         );
         let mut chart = ChartContent::new();
         let mut candles = Vec::with_capacity(28);
@@ -1258,7 +1288,7 @@ fn mount_showroom(window: &mut Window, theme: &Arc<Theme>, _export_mode: bool) -
                     ts_ref.borrow_mut().push(
                         win,
                         ToastItem::new(ToastTone::Success, "Settings Saved")
-                            .detail("Non-focus-stealing toast stacked above StatusBar."),
+                            .detail("Non-focus-stealing toast at top-center."),
                         &th_ts,
                     );
                 }
@@ -1418,9 +1448,9 @@ fn mount_showroom(window: &mut Window, theme: &Arc<Theme>, _export_mode: bool) -
             tip_anchor: c4_tip_btn.root(),
         };
 
-        let statusbar = ctx.mount_surface(
+        let statusbar = plain(
+            &mut ctx,
             root,
-            SurfaceRole::ShellBar,
             LayoutStyle::default()
                 .row()
                 .width_percent(1.0)
@@ -1445,7 +1475,7 @@ fn mount_showroom(window: &mut Window, theme: &Arc<Theme>, _export_mode: bool) -
         .mount(&mut ctx, sb_l);
         ctx.mount_text(
             sb_l,
-            "StatusBar 24px · ShellBar · Dark-Only Constitution",
+            "StatusBar 24px · Transparent · Dark-Only Constitution",
             TextRole::CompactLabel,
             p.text_muted,
             LayoutStyle::default(),
@@ -1487,7 +1517,7 @@ fn open_export_overlays(window: &mut Window, theme: &Arc<Theme>, state: &mut Sho
     state.toast.push(
         window,
         ToastItem::new(ToastTone::Info, "ToastHost Stack (Max 3)")
-            .detail("Anchored bottom-right above StatusBar 24px."),
+            .detail("Anchored top-center below TitleBar 40px."),
         theme,
     );
 
@@ -1529,7 +1559,7 @@ fn open_export_overlays(window: &mut Window, theme: &Arc<Theme>, state: &mut Sho
             mh.scrim(),
             VisualStyle::default()
                 .with_background(ctx.theme.palette.scrim)
-                .with_radius(ctx.theme.radius.md),
+                .with_radius(ctx.theme.radius.base),
         );
     }
 
@@ -1586,7 +1616,6 @@ fn open_export_overlays(window: &mut Window, theme: &Arc<Theme>, state: &mut Sho
         let tip_vis = VisualStyle::default()
             .with_backdrop_blur(tip_style.backdrop_blur)
             .with_background(tip_style.background)
-            .with_border(px(1.0), tip_style.border_color)
             .with_radius(tip_style.corner_radius)
             .with_shadow(tip_style.shadow);
         let tip_node = ctx.mount_in_portal(
@@ -1611,6 +1640,24 @@ fn open_export_overlays(window: &mut Window, theme: &Arc<Theme>, state: &mut Sho
         );
         open_sample_menu(&mut ctx, state.export.menu_anchor);
     }
+}
+
+fn mount_showroom_mode_seg(
+    ctx: &mut UiContext<'_>,
+    parent: NodeId,
+    items: &[(&str, &str, MarketModeGlyphKind)],
+) {
+    let options: Vec<SegmentedOption> = items
+        .iter()
+        .map(|&(id, lbl, _)| SegmentedOption::new(id, lbl).tooltip(lbl))
+        .collect();
+    let _ = SegmentedControl::new(options, 0)
+        .size(ControlSize::Xs)
+        .mount_custom(ctx, parent, |c, btn, idx, active| {
+            MarketModeGlyph::new(items[idx].2)
+                .active(active)
+                .mount(c, btn)
+        });
 }
 
 fn find_scroll_viewport(window: &Window) -> Option<NodeId> {

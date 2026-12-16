@@ -465,6 +465,11 @@ impl TradingSelector {
             return;
         }
 
+        let was_search_focused = self
+            .search_input
+            .as_ref()
+            .is_some_and(|s| window.focused_node() == Some(s.text_node()));
+        let should_focus_search = !self.has_mounted_once || was_search_focused;
         self.unmount(window);
 
         let modal_w = if viewport.width.value() > 0.0 {
@@ -568,7 +573,8 @@ impl TradingSelector {
 
         let left_pane = self.mount_left_pane(&mut ctx, body, tr);
         Separator::vertical().mount(&mut ctx, body);
-        let (search_handle, list_host) = self.mount_right_pane(&mut ctx, body, true, tr);
+        let (search_handle, list_host) =
+            self.mount_right_pane(&mut ctx, body, should_focus_search, tr);
         self.mount_footer(&mut ctx, footer, tr);
 
         let search_node = search_handle.text_node();
@@ -582,7 +588,9 @@ impl TradingSelector {
         self.has_mounted_once = true;
         self.dirty = false;
 
-        let _ = ctx.window.focus_node(search_node, false);
+        if should_focus_search {
+            let _ = ctx.window.focus_node(search_node, false);
+        }
     }
 
     fn mount_left_pane(&self, ctx: &mut UiContext<'_>, parent: NodeId, tr: &Translate) -> NodeId {
@@ -661,10 +669,10 @@ impl TradingSelector {
             let row_vis = if is_active {
                 VisualStyle::default()
                     .with_background(palette.accent_soft)
-                    .with_radius(ctx.theme.radius.sm)
+                    .with_radius(ctx.theme.radius.base)
                     .with_border(px(1.0), palette.accent_border)
             } else {
-                VisualStyle::default().with_radius(ctx.theme.radius.sm)
+                VisualStyle::default().with_radius(ctx.theme.radius.base)
             };
 
             let row = ctx.mount_box(
@@ -828,7 +836,7 @@ impl TradingSelector {
         let row_visual = if is_selected {
             VisualStyle::default()
                 .with_background(palette.accent_soft)
-                .with_radius(ctx.theme.radius.sm)
+                .with_radius(ctx.theme.radius.base)
                 .with_border(px(1.0), palette.accent_border)
         } else {
             ctx.theme.surface_visual(SurfaceRole::FlatRow)

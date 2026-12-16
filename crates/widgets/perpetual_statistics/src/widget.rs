@@ -16,7 +16,7 @@ use ui::{
     chart::ChartContent,
     controls::{
         button::{ButtonTone, IconButton},
-        select::{Select, SelectOption},
+        select::{Select, SelectOption, SelectTone},
     },
     finance::plot_frame::{PlotTooltipPlacement, mount_clamped_tooltip},
     interaction::{EventPhase, Propagation, RoutedEvent},
@@ -1184,6 +1184,7 @@ impl<M: PerpetualStatisticsMetric> PerpetualStatisticsBody<M> {
 
         let q_select = Rc::clone(&self.toolbar_actions);
         let trigger = Select::new(options, selected_idx)
+            .tone(SelectTone::Ghost)
             .size(ControlSize::Xs)
             .width(px(select_w))
             .disabled(!has_selection)
@@ -1401,7 +1402,7 @@ impl<M: PerpetualStatisticsMetric> PerpetualStatisticsBody<M> {
                 swatch_layout,
                 VisualStyle::default()
                     .with_background(item.color)
-                    .with_radius(ctx.ui.theme.radius.xs),
+                    .with_radius(ctx.ui.theme.radius.base),
             );
             ctx.ui.mount_text(
                 entry,

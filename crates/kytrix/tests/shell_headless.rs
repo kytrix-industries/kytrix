@@ -1788,7 +1788,7 @@ fn circadian_backdrop_schedule_transparent_chrome_and_floating_workspace() {
 
     {
         let shell_theme = shell.host().current_theme(headless.reactive());
-        let expected_shell_bar = shell_theme.surface_visual(ui::theme::SurfaceRole::ShellBar);
+        let expected_shell_bar = ui::style::VisualStyle::default();
         let win = headless.window(win_id).expect("win");
         let tb_root = shell.titlebar().root_node();
         let sb_root = shell.statusbar().root_node();
@@ -1818,10 +1818,12 @@ fn circadian_backdrop_schedule_transparent_chrome_and_floating_workspace() {
         let pane_vis = win.visual_style(pane_node).expect("pane vis");
         assert!(pane_vis.shadow.is_none());
         assert!(pane_vis.gradient.is_none());
-        assert_eq!(pane_vis.border.width, px(1.0));
+        assert_eq!(pane_vis.border.width, px(0.0));
         assert_eq!(WORKSPACE_INSET_X_PX, 4.0);
         assert_eq!(STATUSBAR_INSET_X_PX, 4.0);
-        assert_eq!(TITLEBAR_INSET_X_PX, 6.0);
+        assert_eq!(TITLEBAR_HEIGHT, 40.0);
+        assert_eq!(TITLEBAR_INSET_X_PX, 4.0);
+        assert_eq!(TITLEBAR_TRIGGER_HEIGHT, 32.0);
         let stage_rect = win
             .node_geometry(stage_node)
             .expect("stage geom")
@@ -2150,6 +2152,11 @@ fn window_controls_icon_tint_only_and_overlay_titlebar_dismiss() {
     let fixed: Timestamp = "2026-07-15T14:30:00Z".parse().expect("ts");
     let mut h = TestHarness::build(false, None, fixed);
 
+    let settings_btn = h
+        .shell
+        .titlebar()
+        .settings_button_node()
+        .expect("settings button");
     let min_btn = h
         .shell
         .titlebar()
@@ -2165,6 +2172,43 @@ fn window_controls_icon_tint_only_and_overlay_titlebar_dismiss() {
         .titlebar()
         .close_button_node()
         .expect("close button");
+
+    {
+        let win = h.headless.window(h.win_id).expect("win");
+        let rects: Vec<_> = [settings_btn, min_btn, max_btn, close_btn]
+            .into_iter()
+            .map(|b| {
+                assert!(
+                    win.visual_style(b)
+                        .expect("cluster btn vis")
+                        .background
+                        .is_transparent()
+                );
+                let r = win.node_screen_rect(b);
+                assert!((r.size.width.0 - 38.0).abs() <= 0.5);
+                assert!((r.size.height.0 - 40.0).abs() <= 0.5);
+                assert!((r.size.height.0 - TITLEBAR_HEIGHT).abs() <= 0.5);
+                r
+            })
+            .collect();
+        for pair in rects.windows(2) {
+            let gap = pair[1].origin.x.0 - (pair[0].origin.x.0 + pair[0].size.width.0);
+            assert!(gap.abs() <= 0.5);
+            let center_dx = (pair[1].origin.x.0 + pair[1].size.width.0 * 0.5)
+                - (pair[0].origin.x.0 + pair[0].size.width.0 * 0.5);
+            assert!((center_dx - 38.0).abs() <= 0.5);
+        }
+        let s_children = win.children(settings_btn);
+        assert_eq!(s_children.len(), 2);
+        let s_icon = win.image_content(s_children[0]).expect("settings icon");
+        assert_eq!(
+            s_icon.resource_id,
+            ui::kit::icon::IconName::Settings.resource_id()
+        );
+        let s_icon_r = win.node_screen_rect(s_children[0]);
+        assert!((s_icon_r.size.width.0 - 12.0).abs() <= 0.5);
+        assert!((s_icon_r.size.height.0 - 12.0).abs() <= 0.5);
+    }
 
     let palette = {
         let (_, reactive) = h

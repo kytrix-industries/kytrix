@@ -40,6 +40,7 @@ use order_book::{
 use smol_str::SmolStr;
 use time::UtcOffset;
 use ui::{
+    chart::ChartLayer,
     event::Modifiers,
     headless::HeadlessBackend,
     math::{LogicalRect, LogicalSize, ScaleFactor, px},
@@ -1402,8 +1403,92 @@ fn body_top_toolbar_per_tab_isolation_and_display_modes() {
         "OrderBook top toolbar must sit inside WidgetBody below PaneChrome header"
     );
 
+    let (seg_node, both_btn, bids_btn, asks_btn, both_glyph, bids_glyph) = {
+        let view = order_book_view(&harness);
+        (
+            view.mode_segmented_node(),
+            view.mode_button_node(OrderBookDisplayMode::Both),
+            view.mode_button_node(OrderBookDisplayMode::BidsOnly),
+            view.mode_button_node(OrderBookDisplayMode::AsksOnly),
+            view.mode_glyph_node(OrderBookDisplayMode::Both),
+            view.mode_glyph_node(OrderBookDisplayMode::BidsOnly),
+        )
+    };
+    let theme = harness.host.current_theme(harness.headless.reactive_mut());
+    assert_eq!(
+        harness.window().a11y_role(seg_node),
+        Some(accesskit::Role::RadioGroup)
+    );
+    assert_eq!(
+        harness.rect_of(seg_node).size.height,
+        theme.chrome.control_xs
+    );
+    assert_eq!(
+        harness.rect_of(both_glyph).size,
+        LogicalSize::new(px(16.0), px(16.0))
+    );
+    let ChartLayer::Bars(both_bars_init) = &harness
+        .window()
+        .chart_content(both_glyph)
+        .expect("both glyph chart")
+        .layers[0]
+    else {
+        panic!("expected Bars layer");
+    };
+    assert_eq!(both_bars_init.len(), 8);
+    assert_eq!(
+        both_bars_init[0].body_color,
+        theme.market_color(false).with_opacity(1.0)
+    );
+    assert_eq!(
+        both_bars_init[4].body_color,
+        theme.market_color(true).with_opacity(1.0)
+    );
+    assert_eq!(both_bars_init[1].body_color, theme.palette.text_secondary);
+
     harness.click_a11y(accesskit::Role::RadioButton, "Bids only");
-    harness.pump_frames(3, 16.6);
+    harness.pump_until_idle(40);
+    let capsule = harness.window().first_child(seg_node).expect("capsule");
+    assert_eq!(
+        harness.window().visual_style(capsule).unwrap().background,
+        theme.palette.control
+    );
+    let bids_r = harness.window().node_screen_rect(bids_btn);
+    assert_eq!(
+        harness.window().node_motion(capsule).rect_override(),
+        Some([
+            bids_r.origin.x.0,
+            bids_r.origin.y.0,
+            bids_r.size.width.0,
+            bids_r.size.height.0,
+        ])
+    );
+    let ChartLayer::Bars(bids_bars) = &harness
+        .window()
+        .chart_content(bids_glyph)
+        .expect("bids glyph chart")
+        .layers[0]
+    else {
+        panic!("expected Bars layer");
+    };
+    assert_eq!(
+        bids_bars[0].body_color,
+        theme.market_color(true).with_opacity(1.0)
+    );
+    let ChartLayer::Bars(both_bars_inactive) = &harness
+        .window()
+        .chart_content(both_glyph)
+        .expect("both glyph chart")
+        .layers[0]
+    else {
+        panic!("expected Bars layer");
+    };
+    assert_eq!(
+        both_bars_inactive[0].body_color,
+        theme.market_color(false).with_opacity(0.65)
+    );
+    assert_eq!(both_bars_inactive[1].body_color, theme.palette.text_dim);
+    let _ = (both_btn, asks_btn);
     assert!(find_node_by_a11y(harness.window(), accesskit::Role::List, "Asks").is_none());
     let bids_node = find_node_by_a11y(harness.window(), accesskit::Role::List, "Bids")
         .expect("bids visible in BidsOnly");
@@ -1442,7 +1527,20 @@ fn body_top_toolbar_per_tab_isolation_and_display_modes() {
     assert_contains_text(harness.window(), "3199.00");
 
     harness.click_a11y(accesskit::Role::RadioButton, "Asks only");
-    harness.pump_frames(3, 16.6);
+    harness.pump_until_idle(40);
+    let eth_seg = order_book_view(&harness).mode_segmented_node();
+    let eth_asks_btn = order_book_view(&harness).mode_button_node(OrderBookDisplayMode::AsksOnly);
+    let eth_capsule = harness.window().first_child(eth_seg).expect("capsule");
+    let eth_asks_r = harness.window().node_screen_rect(eth_asks_btn);
+    assert_eq!(
+        harness.window().node_motion(eth_capsule).rect_override(),
+        Some([
+            eth_asks_r.origin.x.0,
+            eth_asks_r.origin.y.0,
+            eth_asks_r.size.width.0,
+            eth_asks_r.size.height.0,
+        ])
+    );
     assert!(find_node_by_a11y(harness.window(), accesskit::Role::List, "Bids").is_none());
     let asks_node = find_node_by_a11y(harness.window(), accesskit::Role::List, "Asks")
         .expect("asks visible in AsksOnly");

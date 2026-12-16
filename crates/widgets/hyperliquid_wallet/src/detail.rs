@@ -8,7 +8,7 @@ use ui::{
     controls::{
         button::{Button, ButtonTone, IconButton},
         feedback::{AlertBanner, AlertTone, Spinner},
-        tabs::{TabBar, TabItem, TabStyle},
+        tabs::{TabBar, TabItem},
     },
     finance::{
         data_grid::{
@@ -103,7 +103,7 @@ pub fn render_detail_page(
         state.lang.text("widget.hyperliquid_wallet.back"),
     )
     .tone(ButtonTone::Ghost)
-    .size(ControlSize::Sm)
+    .size(ControlSize::Xs)
     .mount_with(ctx, left_group, move || {
         back_actions.borrow_mut().push(DetailUiAction::Back);
         back_wake.wake();
@@ -143,7 +143,7 @@ pub fn render_detail_page(
         state.lang.text("window.account.copy_wallet_address"),
     )
     .tone(ButtonTone::Ghost)
-    .size(ControlSize::Sm)
+    .size(ControlSize::Xs)
     .mount_with(ctx, right_group, move || {
         copy_actions
             .borrow_mut()
@@ -158,7 +158,7 @@ pub fn render_detail_page(
         state.lang.text("widget.hyperliquid_wallet.refresh"),
     )
     .tone(ButtonTone::Ghost)
-    .size(ControlSize::Sm)
+    .size(ControlSize::Xs)
     .mount_with(ctx, right_group, move || {
         refresh_actions.borrow_mut().push(DetailUiAction::Refresh);
         refresh_wake.wake();
@@ -185,15 +185,16 @@ pub fn render_detail_page(
         LayoutStyle::default()
             .row()
             .width_percent(1.0)
+            .height(ctx.theme.chrome.pane_header)
             .flex_shrink(0.0)
-            .padding(LogicalEdges::xy(px(8.0), px(4.0)))
+            .padding(LogicalEdges::new(px(8.0), px(4.0), px(8.0), px(0.0)))
             .overflow_hidden(),
         VisualStyle::default(),
     );
     let tab_actions = Rc::clone(state.actions);
     let tab_wake = state.dispatcher.clone();
     TabBar::new(tab_items, state.tab.index())
-        .style(TabStyle::Underline)
+        .flush_bottom(true)
         .mount_with(ctx, tab_wrap, move |idx| {
             if let Some(tab) = DetailTab::from_index(idx) {
                 tab_actions

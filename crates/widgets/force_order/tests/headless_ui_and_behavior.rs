@@ -34,10 +34,11 @@ use smol_str::SmolStr;
 use time::UtcOffset;
 use tokio::sync::watch;
 use ui::{
+    chart::ChartLayer,
     event::{InputKind, KeyCode, Modifiers, PointerButton},
     headless::HeadlessBackend,
     kit::icon::IconName,
-    math::{LogicalPoint, LogicalSize, px},
+    math::{CornerRadii, LogicalPoint, LogicalSize, px},
     text::shaper::TextAlign,
     theme::MarketColorScheme,
     tree::NodeId,
@@ -1218,6 +1219,16 @@ fn scroll_anchor_jump_pill_hover_card_context_menu_and_clipboard() {
     assert_eq!(paused_after.missed_live_count, 2);
 
     let jump_pill = widget_ref(&h).lane_jump_pill_node(StreamLane::Primary);
+    let jump_theme = {
+        let (_, reactive) = h.headless.window_and_reactive_mut(h.win).unwrap();
+        h.host.current_theme(reactive)
+    };
+    let jump_vis = h.window().visual_style(jump_pill).expect("jump pill vis");
+    assert_eq!(jump_vis.border.width, px(0.0));
+    assert_eq!(
+        jump_vis.corner_radius,
+        CornerRadii::all(jump_theme.radius.base)
+    );
     h.click_node(jump_pill);
     h.pump_until_idle(80);
     assert!(!widget_ref(&h).scroll_state(StreamLane::Primary).is_paused());
@@ -1749,7 +1760,7 @@ fn mode_segmented_in_body_toolbar_and_narrow_search_collapse_matrix() {
         );
 
         let base_h = filter_control_height(&theme);
-        let seg_h = base_h + theme.spacing.xxs.value() * 2.0;
+        let seg_h = base_h;
         for (name, r, expected_h) in [
             ("seg", seg_r, seg_h),
             ("search", search_r, base_h),
@@ -1844,9 +1855,28 @@ fn mode_segmented_in_body_toolbar_and_narrow_search_collapse_matrix() {
         h.host.current_theme(reactive)
     };
     let split_btn = widget_ref(&h).mode_button_node(ForceOrderDisplayMode::Split);
+    let seg_root = h.window().parent(split_btn).unwrap();
+    let capsule = h.window().first_child(seg_root).unwrap();
     assert_eq!(
-        h.window().visual_style(split_btn).unwrap().background,
+        h.window().visual_style(capsule).unwrap().background,
         theme.palette.control
+    );
+    let split_r = h.window().node_screen_rect(split_btn);
+    assert_eq!(
+        h.window().node_motion(capsule).rect_override(),
+        Some([
+            split_r.origin.x.0,
+            split_r.origin.y.0,
+            split_r.size.width.0,
+            split_r.size.height.0,
+        ])
+    );
+    assert!(
+        h.window()
+            .visual_style(split_btn)
+            .unwrap()
+            .background
+            .is_transparent()
     );
     assert!(
         h.window()
@@ -1855,22 +1885,39 @@ fn mode_segmented_in_body_toolbar_and_narrow_search_collapse_matrix() {
             .background
             .is_transparent()
     );
-    let (split_left_bars, _) = widget_ref(&h).mode_glyph_bar_nodes(ForceOrderDisplayMode::Split);
-    let (uni_left_bars, _) = widget_ref(&h).mode_glyph_bar_nodes(ForceOrderDisplayMode::Unified);
+    let split_glyph = widget_ref(&h).mode_glyph_node(ForceOrderDisplayMode::Split);
+    let uni_glyph = widget_ref(&h).mode_glyph_node(ForceOrderDisplayMode::Unified);
+    let split_glyph_r = h.rect_of(split_glyph);
+    assert_eq!(split_glyph_r.size, LogicalSize::new(px(16.0), px(16.0)));
+    let split_chart = h
+        .window()
+        .chart_content(split_glyph)
+        .expect("split glyph chart");
+    let uni_chart = h
+        .window()
+        .chart_content(uni_glyph)
+        .expect("unified glyph chart");
+    let ChartLayer::Bars(split_bars) = &split_chart.layers[0] else {
+        panic!("expected Bars layer for split glyph");
+    };
+    let ChartLayer::Bars(uni_bars) = &uni_chart.layers[0] else {
+        panic!("expected Bars layer for unified glyph");
+    };
+    assert_eq!(split_bars.len(), 8);
+    assert_eq!(uni_bars.len(), 8);
     assert_eq!(
-        h.window()
-            .visual_style(split_left_bars[0])
-            .unwrap()
-            .background,
+        split_bars[0].body_color,
         theme.market_color(true).with_opacity(1.0)
     );
     assert_eq!(
-        h.window()
-            .visual_style(uni_left_bars[0])
-            .unwrap()
-            .background,
+        split_bars[1].body_color,
+        theme.market_color(false).with_opacity(1.0)
+    );
+    assert_eq!(
+        uni_bars[0].body_color,
         theme.market_color(true).with_opacity(0.65)
     );
+    assert_eq!(uni_bars[1].body_color, theme.palette.text_dim);
 
     h.key_tap(KeyCode::End, Modifiers::empty());
     h.pump_until_idle(40);

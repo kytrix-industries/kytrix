@@ -110,6 +110,15 @@ fn m3_portal_survival_stacked_focus_trap_anchoring_blocked_and_single_esc() {
 
     assert_eq!(app.window(win).unwrap().focus_trap_depth(), 1);
     assert!(app.window(win).unwrap().is_alive(pop1.panel()));
+    assert_eq!(
+        app.window(win)
+            .unwrap()
+            .visual_style(pop1.panel())
+            .unwrap()
+            .border
+            .width,
+        px(0.0)
+    );
     assert!(!app.window_mut(win).unwrap().focus_node(bg_btn.root(), true));
 
     let pop2_btn = Rc::new(Cell::new(None::<NodeId>));
@@ -172,6 +181,15 @@ fn m3_portal_survival_stacked_focus_trap_anchoring_blocked_and_single_esc() {
     }
     assert!(app.window(win).unwrap().is_alive(portal_root));
     assert!(app.window(win).unwrap().is_alive(unowned_modal.panel()));
+    assert_eq!(
+        app.window(win)
+            .unwrap()
+            .visual_style(unowned_modal.panel())
+            .unwrap()
+            .border
+            .width,
+        px(0.0)
+    );
 
     {
         let w = app.window_mut(win).unwrap();
@@ -281,6 +299,19 @@ fn m3_seven_overlay_suite_arrow_vs_enter_hover_card_and_modal() {
     };
     app.step_window(win, 16.0).unwrap();
     assert!(app.window(win).unwrap().is_alive(mh.panel()));
+    assert_eq!(
+        app.window(win)
+            .unwrap()
+            .visual_style(mh.panel())
+            .unwrap()
+            .border
+            .width,
+        px(0.0)
+    );
+    assert_eq!(app.focused_node(win), Some(mh.panel()));
+    app.key_tap(win, KeyCode::Enter, Modifiers::empty());
+    assert!(menu_picks.borrow().is_empty());
+    app.key_tap(win, KeyCode::ArrowDown, Modifiers::empty());
     app.key_tap(win, KeyCode::ArrowDown, Modifiers::empty());
     assert!(app.window(win).unwrap().has_open_popups());
     assert!(menu_picks.borrow().is_empty());
@@ -298,8 +329,19 @@ fn m3_seven_overlay_suite_arrow_vs_enter_hover_card_and_modal() {
             modifiers: Modifiers::empty(),
         },
     );
+    app.inject_input(
+        win,
+        InputKind::PointerUp {
+            position: cz_pt,
+            button: PointerButton::Secondary,
+            modifiers: Modifiers::empty(),
+        },
+    );
     app.step_window(win, 16.0).unwrap();
     assert!(app.window(win).unwrap().has_open_popups());
+    app.key_tap(win, KeyCode::Enter, Modifiers::empty());
+    assert!(ctx_picks.borrow().is_empty());
+    app.key_tap(win, KeyCode::ArrowDown, Modifiers::empty());
     app.key_tap(win, KeyCode::ArrowDown, Modifiers::empty());
     app.key_tap(win, KeyCode::Enter, Modifiers::empty());
     app.step_window(win, 160.0).unwrap();
@@ -314,6 +356,19 @@ fn m3_seven_overlay_suite_arrow_vs_enter_hover_card_and_modal() {
         },
     );
     app.step_window(win, 16.0).unwrap();
+    {
+        let w = app.window(win).unwrap();
+        let hc_root = *w.children(w.portal_root()).last().expect("hover card");
+        assert_eq!(w.visual_style(hc_root).unwrap().border.width, px(0.0));
+    }
+    app.inject_input(
+        win,
+        InputKind::PointerMove {
+            position: LogicalPoint::new(px(0.0), px(0.0)),
+            modifiers: Modifiers::empty(),
+        },
+    );
+    app.step_window(win, 160.0).unwrap();
     let tip_pt = center_of(&app, win, tip_node);
     app.inject_input(
         win,
@@ -323,6 +378,11 @@ fn m3_seven_overlay_suite_arrow_vs_enter_hover_card_and_modal() {
         },
     );
     app.step_window(win, 600.0).unwrap();
+    {
+        let w = app.window(win).unwrap();
+        let (_, tip_root) = w.active_tooltip().expect("active tooltip");
+        assert_eq!(w.visual_style(tip_root).unwrap().border.width, px(0.0));
+    }
 
     {
         let w = app.window_mut(win).unwrap();
@@ -367,6 +427,15 @@ fn m3_seven_overlay_suite_arrow_vs_enter_hover_card_and_modal() {
     app.step_window(win, 16.0).unwrap();
     assert!(modal_h.footer().is_some());
     assert!(app.window(win).unwrap().is_alive(modal_h.body()));
+    assert_eq!(
+        app.window(win)
+            .unwrap()
+            .visual_style(modal_h.panel())
+            .unwrap()
+            .border
+            .width,
+        px(0.0)
+    );
     {
         let w = app.window_mut(win).unwrap();
         assert!(modal_h.dismiss(w));
@@ -385,6 +454,15 @@ fn m3_seven_overlay_suite_arrow_vs_enter_hover_card_and_modal() {
             .mount_with(&mut ctx, move || ch.set(ch.get() + 1), || {}, None)
     };
     app.step_window(win, 16.0).unwrap();
+    assert_eq!(
+        app.window(win)
+            .unwrap()
+            .visual_style(confirm_h.panel())
+            .unwrap()
+            .border
+            .width,
+        px(0.0)
+    );
     let ok_btn = {
         let w = app.window(win).unwrap();
         let footer = confirm_h.footer().unwrap();
@@ -547,6 +625,15 @@ fn m3_controls_handles_scrollbars_toast_forms_and_pane_chrome() {
     app.step_window(win, 16.0).unwrap();
 
     assert!(app.window(win).unwrap().is_alive(hud_bar));
+    assert_eq!(
+        app.window(win)
+            .unwrap()
+            .visual_style(hud_bar)
+            .unwrap()
+            .border
+            .width,
+        px(0.0)
+    );
 
     let thumb_node = app.window(win).unwrap().children(scroll_outer)[1];
     let vp_pt = center_of(&app, win, scroll_vp);
@@ -597,6 +684,11 @@ fn m3_controls_handles_scrollbars_toast_forms_and_pane_chrome() {
         assert_eq!(toast_h.len(), 3);
         assert_eq!(w.focused_node(), prev_focus);
         assert!(!toast_h.dismiss(w, t1, &theme));
+        let wrapper = w.parent(toast_h.root()).expect("toast wrapper");
+        let wrap_r = w.node_screen_rect(wrapper);
+        assert!((wrap_r.origin.y.0 - 48.0).abs() <= 0.5);
+        let first_toast = w.first_child(toast_h.root()).expect("toast card");
+        assert_eq!(w.visual_style(first_toast).unwrap().border.width, px(0.0));
     }
 
     let eye_pt = center_of(&app, win, secret_h.toggle_button());

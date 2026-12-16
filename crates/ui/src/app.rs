@@ -68,6 +68,7 @@ pub enum LocalLayer {
 }
 
 pub type ScrollObserver = Box<dyn FnMut(&ScrollState, &mut Window)>;
+pub type LayoutObserver = Box<dyn FnMut(&LayoutGeometry, &mut Window)>;
 
 const PORTAL_ROOT_Z_INDEX: i32 = 100_000;
 #[derive(Clone, Debug)]
@@ -165,6 +166,8 @@ pub struct Window {
     layout: LayoutStore,
     scroll: ScrollStore,
     scroll_observers: AHashMap<NodeId, Vec<ScrollObserver>>,
+    layout_observers: AHashMap<NodeId, Vec<LayoutObserver>>,
+    layout_observer_last: AHashMap<NodeId, LayoutGeometry>,
     texts: TextStore,
     charts: ChartStore,
     images: AHashMap<NodeId, ImageContent>,
@@ -232,6 +235,8 @@ impl Window {
             layout: LayoutStore::default(),
             scroll: ScrollStore::default(),
             scroll_observers: AHashMap::new(),
+            layout_observers: AHashMap::new(),
+            layout_observer_last: AHashMap::new(),
             texts: TextStore::default(),
             charts: ChartStore::default(),
             images: AHashMap::new(),
@@ -798,6 +803,9 @@ impl Window {
     pub fn text_content(&self, node: NodeId) -> Option<&TextContent> {
         self.texts.get(node)
     }
+    pub fn chart_content(&self, node: NodeId) -> Option<&ChartContent> {
+        self.charts.get(node)
+    }
     pub fn set_chart(&mut self, node: NodeId, content: ChartContent) {
         self.charts.set(node, content);
         self.tree.mark_dirty(node, DirtyFlags::PAINT);
@@ -904,6 +912,51 @@ impl Window {
                     *existing = list;
                 } else {
                     self.scroll_observers.insert(node, list);
+                }
+            }
+        }
+    }
+    pub fn on_layout_change(
+        &mut self,
+        node: NodeId,
+        observer: impl FnMut(&LayoutGeometry, &mut Window) + 'static,
+    ) {
+        self.register_layout_observer(node, Box::new(observer));
+    }
+    fn register_layout_observer(&mut self, node: NodeId, observer: LayoutObserver) {
+        if self.tree.is_alive(node) {
+            self.layout_observers
+                .entry(node)
+                .or_default()
+                .push(observer);
+        }
+    }
+    pub(crate) fn flush_layout_observers(&mut self) {
+        if self.layout_observers.is_empty() {
+            return;
+        }
+        let keys: Vec<NodeId> = self.layout_observers.keys().copied().collect();
+        for node in keys {
+            let Some(geom) = self.tree.geometry(node) else {
+                continue;
+            };
+            if self.layout_observer_last.get(&node) == Some(&geom) {
+                continue;
+            }
+            self.layout_observer_last.insert(node, geom);
+            let mut list = self
+                .layout_observers
+                .remove(&node)
+                .expect("layout observer present");
+            for obs in &mut list {
+                obs(&geom, self);
+            }
+            if self.tree.is_alive(node) {
+                if let Some(existing) = self.layout_observers.get_mut(&node) {
+                    list.append(existing);
+                    *existing = list;
+                } else {
+                    self.layout_observers.insert(node, list);
                 }
             }
         }
@@ -1817,6 +1870,7 @@ impl Window {
             },
         );
         self.flush_scroll_observers();
+        self.flush_layout_observers();
         if self.tree.dirty.layout_dirty {
             let (texts, images) = (&self.texts, &self.images);
             let _ = self.layout.compute(
@@ -1864,6 +1918,7 @@ impl Window {
                 .take_owned_in_subtree(&self.tree, node)
         };
         let has_sc_obs = !self.scroll_observers.is_empty();
+        let has_lay_obs = !self.layout_observers.is_empty();
         let nodes = self.tree.remove_subtree(node).expect("live non-root");
         let stale_tip = if nodes.len() <= 16 {
             let tip = self.tooltip.on_nodes_removed(&|n| nodes.contains(&n));
@@ -1890,6 +1945,10 @@ impl Window {
             self.scroll.remove_node(n);
             if has_sc_obs {
                 self.scroll_observers.remove(&n);
+            }
+            if has_lay_obs {
+                self.layout_observers.remove(&n);
+                self.layout_observer_last.remove(&n);
             }
             if has_ed {
                 self.editors.remove(&n);
@@ -2524,6 +2583,7 @@ impl Window {
             LayoutReport::default()
         };
         self.flush_scroll_observers();
+        self.flush_layout_observers();
         if self.tree.dirty.layout_dirty {
             let (texts, images) = (&self.texts, &self.images);
             let extra = self.layout.compute(
@@ -2646,8 +2706,12 @@ impl Window {
                 Some((p.root, pl.compute_origin(sz, self.viewport)))
             })
             .collect();
+        let updated = !ups.is_empty();
         for (node, origin) in ups {
             self.shift_positioned_subtree(node, origin);
+        }
+        if updated {
+            self.flush_layout_observers();
         }
     }
 

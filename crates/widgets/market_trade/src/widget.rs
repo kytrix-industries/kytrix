@@ -190,8 +190,16 @@ impl MarketTradeWidget {
         self.body.view.split_show_time()
     }
 
+    pub const fn mode_segmented_node(&self) -> NodeId {
+        self.body.view.mode_segmented_node()
+    }
+
     pub fn mode_button_node(&self, mode: MarketTradeDisplayMode) -> NodeId {
         self.body.view.mode_button_node(mode)
+    }
+
+    pub fn mode_glyph_node(&self, mode: MarketTradeDisplayMode) -> NodeId {
+        self.body.view.mode_glyph_node(mode)
     }
 
     pub fn lane_slot_node(&self, lane: StreamLane) -> NodeId {

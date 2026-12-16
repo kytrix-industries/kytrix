@@ -183,7 +183,7 @@ pub fn render_body(ctx: &mut UiContext<'_>, body_slot: NodeId, args: BodyRenderA
             .overflow_hidden(),
         VisualStyle::default()
             .with_background(card_bg)
-            .with_radius(ctx.theme.radius.md)
+            .with_radius(ctx.theme.radius.base)
             .with_border(px(1.0), accent.with_opacity(0.28)),
     );
     let summary_value = format_smolstr!("{}/100 {}", snapshot.current, level_label);
@@ -289,7 +289,7 @@ fn mount_gauge_hero(
             .flex_shrink(0.0),
         VisualStyle::default()
             .with_background(accent.with_opacity(0.14))
-            .with_radius(ctx.theme.radius.pill)
+            .with_radius(ctx.theme.radius.base)
             .with_border(px(1.0), accent.with_opacity(0.45)),
     );
     ctx.set_a11y(
@@ -538,7 +538,7 @@ fn mount_data_row(
     let row_visual = if striped {
         VisualStyle::default()
             .with_background(palette.hover_veil)
-            .with_radius(ctx.theme.radius.sm)
+            .with_radius(ctx.theme.radius.base)
     } else {
         ctx.theme.surface_visual(SurfaceRole::FlatRow)
     };

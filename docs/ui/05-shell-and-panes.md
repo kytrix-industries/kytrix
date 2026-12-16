@@ -2,31 +2,35 @@
 
 ## 1. Desktop Application Shell (`crates/kytrix`)
 
-The desktop shell sits directly on `SurfaceRole::Canvas` (`#16161A` + `Theme::circadian_backdrop`) and frames the workspace with top/bottom `SurfaceRole::ShellBar` bars:
+The desktop shell sits directly on `SurfaceRole::Canvas` (`#16161A` + `Theme::circadian_backdrop`) with transparent `TitleBar` (`40px`) and `StatusBar` (`24px`) bars (`VisualStyle::default()`, zero fill, blur, or hairline border):
 
 ```text
 ┌─────────────────────────────────────────────────────────────────────────┐
-│ TitleBar  (36px, SurfaceRole::ShellBar, Xs=24px controls, 1px bottom)   │
+│ TitleBar  (40px, transparent, Md=32px left triggers, 4x 38×40px right)  │
 ├─────────────────────────────────────────────────────────────────────────┤
+│                        ┌───────────────────┐                            │
+│                        │ ToastHost (<= 3)  │ (top = 48px, 320px wide)   │
+│                        └───────────────────┘                            │
+│   Workspace Split Tree (GlassPanel panes, 4px radius, borderless)       │
 │                                                                         │
-│   Workspace Split Tree (GlassPanel panes, 8px radius, 1px border_panel) │
-│                                                                         │
-│                                                  ┌───────────────────┐  │
-│                                                  │ ToastHost (<= 3)  │  │
-├──────────────────────────────────────────────────┴───────────────────┴──┤
-│ StatusBar (24px, SurfaceRole::ShellBar, CompactLabel/NumericCompact)    │
+├─────────────────────────────────────────────────────────────────────────┤
+│ StatusBar (24px, transparent, CompactLabel/NumericCompact)              │
 └─────────────────────────────────────────────────────────────────────────┘
 ```
 
-### 1.1 `TitleBar` (`36px`)
+### 1.1 `TitleBar` (`40px`)
 
-- **Surface**: `SurfaceRole::ShellBar` (`rgba(24, 24, 29, 0.78)`, `16px` blur, `1px border_subtle`, `0px` radius).
-- **Height**: `theme.chrome.titlebar` (`36px`).
-- **Controls**: `ControlSize::Xs` (`24px` height) triggers for Workspaces (`Popover`), Venues (`Popover`), Updater (`ModalShell`), Settings (`ModalShell`), and native window caption controls (`Minimize`, `Maximize`/`Restore`, `Close`).
+- **Surface**: Transparent `VisualStyle::default()` directly over `Canvas` (`SurfaceRole::ShellBar` deleted).
+- **Height & Insets**: `theme.chrome.titlebar` (`40px`), `TITLEBAR_INSET_X_PX = 4px` (aligned with `WORKSPACE_INSET_X_PX = 4px`).
+- **Left Cluster**: `ControlSize::Md` (`32px` height, `TITLEBAR_TRIGGER_HEIGHT = 32.0`) triggers (`workspace_trigger`, `venues_trigger`) for Workspaces (`Popover`) and Venues (`Popover`), plus optional compact `update_badge` (`ControlSize::Xs` `24px`, `ModalShell`).
+- **Right Cluster**:
+  - `IconName::Settings` resolves to Phosphor `"gear"`.
+  - On non-macOS (`!macos_insets`): Settings, Minimize, Maximize/Restore, and Close form **4 equidistant `38×40px` `IconButtonStyle::TintOnly` buttons** (`IconSize::Xs` = `12px`, `gap: 0px`, `38px` center-to-center spacing, no vertical divider between Settings and Minimize; Settings tints `palette.accent` when the Settings modal is open).
+  - On macOS (`macos_insets == true`): native traffic lights replace window buttons while Settings remains `ControlSize::Xs` (`24×24px`) `IconButtonStyle::TintOnly` (`gear`), vertically centered with `4px` right inset.
 
 ### 1.2 `StatusBar` (`24px`)
 
-- **Surface**: `SurfaceRole::ShellBar`.
+- **Surface**: Transparent `VisualStyle::default()` directly over `Canvas`.
 - **Height**: `theme.chrome.status_bar` (`24px`).
 - **Typography**: `TextRole::CompactLabel` (`UI Sans 11px`) for labels and `TextRole::NumericCompact` (`Mono 11px .tabular()`) for live latency/countdown figures.
 - **Health/Connection Status**: Uses `ui::finance::metric::FeedStatusPill` / `BadgeTone::Success` (`p.success`) / `Warning` / `Danger` — NEVER `BadgeTone::Up` / `market_up`.
@@ -34,8 +38,8 @@ The desktop shell sits directly on `SurfaceRole::Canvas` (`#16161A` + `Theme::ci
 
 ### 1.3 `ToastHost`
 
-- Mounted inside `OverlayPortal` at `OverlayLayer::Toast`, anchored bottom-right immediately above `StatusBar` (`24px` + `spacing.sm` = `32px` from bottom, `spacing.md` = `12px` from right).
-- Displays at most **3** concurrent `ToastItem` cards (`GlassFloating` styling, non-focus-stealing, auto-dismiss + manual close `X`).
+- Mounted inside `OverlayPortal` at `OverlayLayer::Toast` via a full-width, pointer-transparent wrapper anchored at `top = theme.chrome.titlebar + theme.spacing.sm` (`40 + 8 = 48px`), horizontally centered (`align_center()`), containing a `320px`-wide `column_reverse()` stack (newest toast at top, pushing older toasts downward).
+- Displays at most **3** concurrent `ToastItem` cards (borderless `GlassFloating` `radius.base 4px`, `shadow_floating`, with `3px` `radius.pill` left accent bar, non-focus-stealing, auto-dismiss + manual close `X`), sliding in/out via `OverlayDirection::FromTop`.
 
 ---
 
@@ -43,24 +47,30 @@ The desktop shell sits directly on `SurfaceRole::Canvas` (`#16161A` + `Theme::ci
 
 ### 2.1 Standard Pane Anatomy
 
-Each docked pane renders inside `SurfaceRole::GlassPanel` (`rgba(32, 32, 39, 0.86)`, `20px` blur, `1px border_panel`, `radius.md 8px`), using `ui::controls::pane::{PaneHeader, PaneToolbar, PaneFooter}`:
+Each docked pane renders inside borderless `SurfaceRole::GlassPanel` (`rgba(34, 34, 42, 0.78)`, `20px` blur, `0px` outer border, `radius.base 4px`; active drag/drop highlights preserve `accent_border`), using `ui::controls::pane::{PaneHeader, PaneToolbar, PaneFooter}`:
 
 | Slot | Component | Height Token | Control Size | Purpose |
 | --- | --- | --- | --- | --- |
-| **Header** | `PaneHeader` | `theme.chrome.pane_header` (`32px`) | `ControlSize::Xs` (`24px`) | Tab strip (`PaneTabStrip`), follow-group badge (`theme.palette.follow_groups`), pane actions (`DropdownMenu`, maximize, close) |
-| **Toolbar** *(optional)* | `PaneToolbar` | `theme.chrome.pane_toolbar` (`32px`) | `ControlSize::Xs` (`24px`) | Search/filter inputs, `SegmentedControl` (view/filter mode only), timeframe/venue triggers (`Select`/`Popover`) |
-| **Body** | Widget content | Flexible (`min_size(0, 0)`) | `Sm`/`Xs` | Data grid, orderbook, list (`ScrollArea`/`VirtualList` with `4px` overlay scrollbar), or `SectionCard` groups |
+| **Header** | `PaneHeader` | `theme.chrome.pane_header` (`32px`) | `ControlSize::Xs` (`24px`) + `Ghost` (`TintOnly` chrome) | Flush-bottom `PaneTabStrip` (shared `ui::controls::tabs` Underline Tab primitive, `2px accent` bar flush on `1px` bottom divider), follow-group badge (`theme.palette.follow_groups`), `Xs`+`Ghost` `header_slot` widget controls, pane actions (`DropdownMenu`, maximize, close) |
+| **Toolbar** *(optional)* | `PaneToolbar` | `theme.chrome.pane_toolbar` (`32px`) | `ControlSize::Xs` (`24px`) + `Ghost` | Search/filter inputs, `SegmentedControl` (`Xs`, view/filter mode only), `Button`/`IconButton`/`Select`/`Combobox` (`Xs` + `ButtonTone::Ghost` / `SelectTone::Ghost`; error-retry toolbar buttons use `ButtonTone::Ghost` + `palette.danger` icon) |
+| **Body** | Widget content | Flexible (`min_size(0, 0)`) | `Sm`/`Xs` | Data grid, orderbook, list (`ScrollArea`/`VirtualList` with `4px` overlay scrollbar), or `SectionCard` (`12px` padding / `8px` gap) groups |
 | **Footer** *(optional)* | `PaneFooter` | `theme.chrome.pane_footer` (`28px`) | `ControlSize::Xs` (`24px`) | Summary counters, sync timestamp (`NumericCompact`), pagination |
 
-### 2.2 Cross-Splitter Header & Toolbar Alignment
+### 2.2 Cross-Splitter Header & Toolbar Alignment & `PaneTabStrip` Overflow
 
-Adjacent split panes MUST align cleanly at identical `32px` header (`pane_header`) and `32px` toolbar (`pane_toolbar`) baselines with `1px` `divider` / `border_subtle` hairlines. Because every control inside headers and toolbars is `ControlSize::Xs` (`24px`) inside a `32px` container (`4px` vertical breathing room), icons and labels align across left/right splitters with zero height drift.
+Adjacent split panes MUST align cleanly at identical `32px` header (`pane_header`) and `32px` toolbar (`pane_toolbar`) baselines with `1px` `divider` / `border_subtle` hairlines. Every widget `Button`, `IconButton`, `Select`, and `Combobox` inside `PaneHeader` `header_slot`, `PaneToolbar`, custom widget toolbars, and `FloatingCanvasToolbar` MUST use `ControlSize::Xs` (`24px`) + `ButtonTone::Ghost` / `SelectTone::Ghost` (while `PaneChrome` actions keep `IconButtonStyle::TintOnly`), so icons and labels align across left/right splitters with zero height drift. `PaneHeader` `left` and `header_slot` use `height_percent(1.0)` so `PaneTabStrip` fills the full `31px` content height flush to the `1px` bottom divider while `24px` buttons stay vertically centered.
 
-### 2.3 `FloatingCanvasToolbar` for Pure Canvas Widgets
+`PaneTabStrip` (`crates/widget/src/tab_strip.rs`) implements browser-style staged narrow-width compression with a pinned `+` (`add_btn`) button:
+- **Pinned `+` Placement**: `add_btn` is mounted directly inside `strip_root` right beside the auto-width `scroll_box` (`ScrollAxes::Horizontal`) so it hugs the last tab when spare width exists and stays pinned visible at the right edge of `strip_root` during overflow.
+- **Single Tab (`n <= 1`)**: Shrinks cooperatively (`flex_shrink(1.0)`, `min_width(0px)`), truncating/ellipsizing label text first while keeping the leading icon, inline action (`Coins`), and close (`X`) intact and clickable; if narrowed past `0px` label width, `overflow_hidden()` clips trailing action/close buttons cleanly without overlapping `add_btn`.
+- **Multiple Tabs (`n >= 2`)**: Tabs compress cooperatively down to the `64px` (`MULTI_TAB_MIN_WIDTH_PX`) per-tab floor (ellipsizing labels before scrolling); once `n * per_tab_min + gaps > avail_w`, horizontal scrolling engages inside `scroll_box` (`scroll_max_offset.x > 0`), with scroll-aware drag-reorder hit-testing (`node_screen_rect`) and `reorder_indicator` clamped inside `scroll_box`.
+
+### 2.3 `FloatingCanvasToolbar` & Widget Floating HUDs
 
 Pure canvas widgets (such as `candlestick` and `global_shipping_chokepoint`) that maximize uninterrupted plot/map area use `FloatingCanvasToolbar`:
 
-- Styled with `GlassFloating` pill aesthetics (`radius.md`), compact `ControlSize::Xs` (`24px`) controls, and `LocalLayer::Hud` intra-pane stacking.
+- Styled with borderless `GlassFloating` aesthetics (`rgba(32, 32, 40, 0.84)`, `radius.base 4px`, `shadow_floating`, `0px` outer border), compact `ControlSize::Xs` (`24px`) + `Ghost` (`ButtonTone::Ghost` / `SelectTone::Ghost`) controls, and `LocalLayer::Hud` intra-pane stacking.
+- Widget floating HUD surfaces (`candlestick` floating action/auto-Y HUDs, `global_shipping_chokepoint` map HUD `count_card` / `legend_card`, and `force_order`/`market_trade` floating `jump_pill`) are likewise borderless (`0px` outer border) with `radius.base` (`4px`) and `shadow_tooltip` / `shadow_floating`.
 - Internal overlays triggered from `FloatingCanvasToolbar` (e.g., Go-To-Date `Popover`, Indicator `ModalShell` `SplitPicker`) still route through `OverlayPortal` rather than `LocalLayer`.
 
 ---
@@ -77,10 +87,10 @@ All dialogs and modals across `crates/kytrix`, `crates/widget`, and `crates/widg
 
 ### Mandatory `ModalShell` Anatomy
 
-1. **Surface**: `OverlaySurfaceRole::GlassModal` (`rgba(28, 28, 35, 0.96)`, `36px` blur, `1px border_glass_rim_strong`, `radius.lg 12px`, `shadow_modal`) over `scrim` (`rgba(8, 8, 11, 0.64)`).
-2. **Header (`44px`, `theme.chrome.modal_header`)**: Left-aligned `TextRole::ModalTitle` (`15px SemiBold Sans`) + optional subtitle/badge + top-right `IconButton` (`IconName::Close`, `ControlSize::Xs`).
-3. **Body (`16px` padding, `theme.spacing.lg`)**: Scrollable via `ScrollArea` (`4px` overlay scrollbar) when content overflows; grouped via `SectionCard` and `SettingRow` (`Select`/`Combobox`/`RadioGroup`/`Switch`, never `SegmentedControl`).
-4. **Footer (`48px`, `theme.chrome.modal_footer`, optional)**: Right-aligned secondary/cancel + primary `accent` action buttons (`ControlSize::Md` or `Sm`), separated by `1px` `border_subtle`.
+1. **Surface**: Borderless `OverlaySurfaceRole::GlassModal` (`rgba(30, 30, 38, 0.88)`, `36px` blur, `0px` outer border, `radius.base 4px`, `shadow_modal`) over `scrim` (`rgba(8, 8, 11, 0.64)`).
+2. **Header (`44px`, `theme.chrome.modal_header`, `12px` horizontal padding `theme.spacing.md`)**: Left-aligned `TextRole::ModalTitle` (`15px SemiBold Sans`) + optional subtitle/badge + top-right `IconButton` (`IconName::Close`, `ControlSize::Xs`).
+3. **Body (`12px` padding, `theme.spacing.md`)**: Scrollable via `ScrollArea` (`4px` overlay scrollbar) when content overflows; grouped via `SectionCard` (`12px` padding, `8px` gap) and `SettingRow` (`Select`/`Combobox`/`RadioGroup`/`Switch`, never `SegmentedControl`).
+4. **Footer (`48px`, `theme.chrome.modal_footer`, `12px` horizontal padding `theme.spacing.md`, optional)**: Right-aligned secondary/cancel + primary `accent` action buttons (`ControlSize::Md` or `Sm`), separated by `1px` `border_subtle`.
 
 ---
 

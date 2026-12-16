@@ -15,10 +15,8 @@ use crate::{
         icon::IconName,
         interactive::attach_input_motion,
     },
-    math::{LogicalPoint, LogicalPx, px},
-    style::{
-        Cursor, InheritValue, InheritedPatch, LayoutStyle, NodeStateStyle, ShadowStyle, VisualStyle,
-    },
+    math::{LogicalPx, px},
+    style::{Cursor, InheritValue, InheritedPatch, LayoutStyle, NodeStateStyle, VisualStyle},
     text::{
         edit::TextEditor,
         shaper::{TextAlign, TextWrap},
@@ -27,35 +25,16 @@ use crate::{
     tree::{FocusPolicy, NodeId},
 };
 
-fn input_glow(color: crate::color::Color) -> ShadowStyle {
-    ShadowStyle {
-        offset: LogicalPoint::ZERO,
-        blur: px(6.0),
-        spread: px(1.0),
-        color: color.with_opacity(0.18),
-    }
-}
-
 fn input_visual(
     theme: &Theme,
     invalid: bool,
-    focused: bool,
     disabled: bool,
 ) -> (VisualStyle, crate::color::Color) {
     let p = theme.palette;
-    let rest_b = if invalid {
-        p.danger
-    } else if focused {
-        p.accent
-    } else {
-        p.border_default
-    };
+    let rest_b = if invalid { p.danger } else { p.border_default };
     let mut vis = theme
         .surface_visual(SurfaceRole::InputWell)
         .with_border(px(1.0), rest_b);
-    if focused {
-        vis = vis.with_shadow(input_glow(if invalid { p.danger } else { p.accent }));
-    }
     if disabled {
         vis = vis.with_opacity(0.45);
     }
@@ -75,7 +54,7 @@ fn sync_input_shell(
     loading: bool,
 ) {
     let is_blocked = disabled || loading;
-    let (vis, rest_b) = input_visual(theme, invalid, false, is_blocked);
+    let (vis, rest_b) = input_visual(theme, invalid, is_blocked);
     let rest_bg = vis.background;
     let _ = window.set_visual_style(container, vis);
     let cur = if is_blocked {
@@ -155,7 +134,7 @@ fn mount_input_core(
 ) -> MountedInputCore {
     let p = ctx.theme.palette;
     let is_blocked = spec.disabled || spec.loading;
-    let (vis, rest_b) = input_visual(&ctx.theme, spec.invalid, spec.focused, is_blocked);
+    let (vis, rest_b) = input_visual(&ctx.theme, spec.invalid, is_blocked);
     let rest_bg = vis.background;
     let mut lay = row_bar(spec.size.height(), px(8.0), ctx.theme.spacing.xs.0).overflow_hidden();
     if let Some(w) = spec.width {
@@ -262,6 +241,9 @@ fn mount_input_core(
             }
             Propagation::Continue
         });
+    }
+    if spec.focused && !is_blocked {
+        let _ = ctx.window.focus_node(text_node, false);
     }
     MountedInputCore {
         container,
@@ -550,6 +532,7 @@ impl SearchInputHandle {
         self.blocked.set(self.disabled || self.loading);
         self.clear_btn
             .set_disabled(window, self.disabled || self.loading, theme);
+        window.set_focus_policy(self.clear_btn.root(), FocusPolicy::None);
         sync_input_shell(
             window,
             theme,
@@ -591,6 +574,7 @@ impl SearchInputHandle {
         self.blocked.set(self.disabled || self.loading);
         self.clear_btn
             .set_disabled(window, self.disabled || self.loading, theme);
+        window.set_focus_policy(self.clear_btn.root(), FocusPolicy::None);
         sync_input_shell(
             window,
             theme,
@@ -670,6 +654,7 @@ impl SearchInput {
                 flag_btn.set(true);
             });
         let btn_node = clear_btn.root();
+        ctx.set_focusable(btn_node, FocusPolicy::None);
         let cs_click = clear_slot;
         ctx.window
             .on_event(btn_node, EventPhase::Target, move |_, win| {
@@ -821,6 +806,7 @@ impl SecretInputHandle {
         self.blocked.set(self.disabled || self.loading);
         self.toggle_btn
             .set_disabled(window, self.disabled || self.loading, theme);
+        window.set_focus_policy(self.toggle_btn.root(), FocusPolicy::None);
         sync_input_shell(
             window,
             theme,
@@ -862,6 +848,7 @@ impl SecretInputHandle {
         self.blocked.set(self.disabled || self.loading);
         self.toggle_btn
             .set_disabled(window, self.disabled || self.loading, theme);
+        window.set_focus_policy(self.toggle_btn.root(), FocusPolicy::None);
         sync_input_shell(
             window,
             theme,
@@ -949,6 +936,7 @@ impl SecretInput {
         let mc = Rc::clone(&masked_cell);
         let th = std::sync::Arc::clone(&ctx.theme);
         let btn_node = toggle_btn.root();
+        ctx.set_focusable(btn_node, FocusPolicy::None);
         let mut btn_clone = toggle_btn.clone();
         ctx.window
             .on_event(btn_node, EventPhase::Target, move |_, win| {
@@ -1123,9 +1111,11 @@ impl NumberInputHandle {
         self.blocked.set(is_blocked);
         if let Some(btn) = &mut self.dec_btn {
             btn.set_disabled(window, is_blocked, theme);
+            window.set_focus_policy(btn.root(), FocusPolicy::None);
         }
         if let Some(btn) = &mut self.inc_btn {
             btn.set_disabled(window, is_blocked, theme);
+            window.set_focus_policy(btn.root(), FocusPolicy::None);
         }
         sync_input_shell(
             window,
@@ -1169,9 +1159,11 @@ impl NumberInputHandle {
         self.blocked.set(is_blocked);
         if let Some(btn) = &mut self.dec_btn {
             btn.set_disabled(window, is_blocked, theme);
+            window.set_focus_policy(btn.root(), FocusPolicy::None);
         }
         if let Some(btn) = &mut self.inc_btn {
             btn.set_disabled(window, is_blocked, theme);
+            window.set_focus_policy(btn.root(), FocusPolicy::None);
         }
         sync_input_shell(
             window,
@@ -1287,6 +1279,8 @@ impl NumberInput {
                 .tint_colors(IconTintColors::muted(&ctx.theme))
                 .disabled(self.disabled || self.loading)
                 .mount_with(ctx, step_wrap, move || inc_f.set(true));
+            ctx.set_focusable(dec.root(), FocusPolicy::None);
+            ctx.set_focusable(inc.root(), FocusPolicy::None);
             let tn = core.text_node;
             let blk_dec = Rc::clone(&core.blocked);
             ctx.window

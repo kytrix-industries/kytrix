@@ -550,7 +550,7 @@ impl WorkspacePopover {
             .placeholder(placeholder.clone())
             .size(ControlSize::Xs)
             .invalid(self.form_error.is_some())
-            .focused(true)
+            .focused(self.pending_focus_input)
             .a11y_label(placeholder)
             .mount(ctx, card);
         let text_node = input_handle.text_node();
@@ -770,11 +770,11 @@ fn mount_workspace_row(
         VisualStyle::default()
             .with_background(rest_bg)
             .with_border(px(1.0), p.accent_border)
-            .with_radius(theme.radius.sm)
+            .with_radius(theme.radius.base)
     } else {
         VisualStyle::default()
             .with_border(px(1.0), Color::TRANSPARENT)
-            .with_radius(theme.radius.sm)
+            .with_radius(theme.radius.base)
     };
     let row = ctx.mount_box(
         parent,
@@ -832,7 +832,7 @@ fn mount_workspace_row(
             .flex_shrink(0.0),
         VisualStyle::default()
             .with_background(badge_bg)
-            .with_radius(theme.radius.xs),
+            .with_radius(theme.radius.base),
     );
     ctx.mount_text(
         idx_badge,

@@ -675,9 +675,9 @@ fn assert_toolbar_layout_aligned(harness: &WidgetTestHarness, pane_id: &PaneId, 
         Locale::En => ["All", "Up", "Down"],
         Locale::ZhCn => ["全部", "上涨", "下跌"],
     };
-    let buttons = harness.window().children(seg_node);
-    assert_eq!(buttons.len(), 3);
-    for (btn, expected) in buttons.into_iter().zip(expected_labels) {
+    let children = harness.window().children(seg_node);
+    assert_eq!(children.len(), 4);
+    for (btn, expected) in children.into_iter().skip(1).zip(expected_labels) {
         assert_eq!(
             harness.window().a11y_role(btn),
             Some(accesskit::Role::RadioButton)
@@ -4992,7 +4992,7 @@ fn toolbar_right_aligned_polarity_only_across_densities_locales_and_widths() {
         )
     };
     harness.click_node(up_btn);
-    harness.pump_frames(2, 16.6);
+    harness.pump_until_idle(40);
     {
         let wl = harness
             .manager
@@ -5005,13 +5005,33 @@ fn toolbar_right_aligned_polarity_only_across_densities_locales_and_widths() {
         assert_eq!(wl.breadth().down, 1);
     }
     let theme = harness.host.current_theme(harness.headless.reactive());
+    let seg_root = harness.window().parent(up_btn).expect("seg root");
+    let capsule = harness.window().first_child(seg_root).expect("capsule");
     assert_eq!(
+        harness
+            .window()
+            .visual_style(capsule)
+            .expect("capsule visual")
+            .background,
+        theme.palette.control
+    );
+    let up_r = harness.window().node_screen_rect(up_btn);
+    assert_eq!(
+        harness.window().node_motion(capsule).rect_override(),
+        Some([
+            up_r.origin.x.0,
+            up_r.origin.y.0,
+            up_r.size.width.0,
+            up_r.size.height.0,
+        ])
+    );
+    assert!(
         harness
             .window()
             .visual_style(up_btn)
             .expect("up seg visual")
-            .background,
-        theme.palette.control
+            .background
+            .is_transparent()
     );
     for node in harness.dom_nodes() {
         if node.id == up_btn {
@@ -5068,13 +5088,33 @@ fn toolbar_right_aligned_polarity_only_across_densities_locales_and_widths() {
         assert_eq!(wl.polarity(), FilterPolarity::DownOnly);
         let zh_down_btn = wl.polarity_btn_node(FilterPolarity::DownOnly);
         let zh_theme = harness.host.current_theme(harness.headless.reactive());
+        let zh_seg = harness.window().parent(zh_down_btn).expect("zh seg root");
+        let zh_capsule = harness.window().first_child(zh_seg).expect("zh capsule");
         assert_eq!(
+            harness
+                .window()
+                .visual_style(zh_capsule)
+                .expect("zh capsule visual")
+                .background,
+            zh_theme.palette.control
+        );
+        let zh_down_r = harness.window().node_screen_rect(zh_down_btn);
+        assert_eq!(
+            harness.window().node_motion(zh_capsule).rect_override(),
+            Some([
+                zh_down_r.origin.x.0,
+                zh_down_r.origin.y.0,
+                zh_down_r.size.width.0,
+                zh_down_r.size.height.0,
+            ])
+        );
+        assert!(
             harness
                 .window()
                 .visual_style(zh_down_btn)
                 .expect("zh down seg visual")
-                .background,
-            zh_theme.palette.control
+                .background
+                .is_transparent()
         );
     }
 

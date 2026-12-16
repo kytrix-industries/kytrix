@@ -592,7 +592,7 @@ impl IndexSelector {
                 let visual = if is_active {
                     VisualStyle::default()
                         .with_background(palette.accent_soft)
-                        .with_radius(ctx.theme.radius.sm)
+                        .with_radius(ctx.theme.radius.base)
                         .with_border(px(1.0), palette.accent_border)
                 } else {
                     ctx.theme.surface_visual(SurfaceRole::FlatRow)
@@ -810,7 +810,7 @@ impl IndexSelector {
                 let row_visual = if is_selected {
                     VisualStyle::default()
                         .with_background(palette.accent_soft)
-                        .with_radius(ctx.theme.radius.sm)
+                        .with_radius(ctx.theme.radius.base)
                         .with_border(px(1.0), palette.accent_border)
                 } else {
                     ctx.theme.surface_visual(SurfaceRole::FlatRow)
@@ -866,12 +866,12 @@ impl IndexSelector {
                 let check_box_vis = if is_selected {
                     VisualStyle::default()
                         .with_background(palette.accent)
-                        .with_radius(ctx.theme.radius.sm)
+                        .with_radius(ctx.theme.radius.base)
                         .with_border(px(1.0), palette.accent_border)
                 } else {
                     VisualStyle::default()
                         .with_background(palette.input_well)
-                        .with_radius(ctx.theme.radius.sm)
+                        .with_radius(ctx.theme.radius.base)
                         .with_border(px(1.0), palette.border_default)
                 };
                 let check_sz = ctx.theme.control_geom.check_size;

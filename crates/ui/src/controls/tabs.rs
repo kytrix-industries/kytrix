@@ -16,33 +16,95 @@ use crate::{
         },
     },
     math::{LogicalEdges, px},
-    style::{Cursor, InheritValue, InheritedPatch, NodeStateStyle, VisualStyle},
-    theme::{ControlSize, SurfaceRole, TextRole, Theme},
+    style::{Cursor, InheritValue, InheritedPatch, LayoutStyle, NodeStateStyle, VisualStyle},
+    theme::{ControlSize, Theme},
     tree::{FocusPolicy, NodeId},
 };
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub enum TabStyle {
-    #[default]
-    Underline,
-    Segmented,
-    CompactPanel,
-}
-
-fn tab_visual(theme: &Theme, style: TabStyle, active: bool) -> (VisualStyle, Color) {
-    let (p, r) = (theme.palette, theme.radius.sm);
-    match (style, active) {
-        (TabStyle::Segmented, true) => (theme.surface_visual(SurfaceRole::Control), p.text_primary),
-        (TabStyle::Segmented, false) => (bg_vis(Color::TRANSPARENT, r), p.text_secondary),
-        (_, true) => (bg_vis(p.control_subtle, r), p.text_primary),
-        (_, false) => (bg_vis(Color::TRANSPARENT, r), p.text_muted),
+pub fn underline_tab_container_layout(
+    theme: &Theme,
+    size: ControlSize,
+    flush_bottom: bool,
+) -> LayoutStyle {
+    let base = row_c(theme.spacing.xs.0).width_percent(1.0);
+    if flush_bottom {
+        base.height_percent(1.0)
+    } else {
+        base.height(size.height())
     }
 }
 
-const fn tab_text_role(style: TabStyle) -> TextRole {
-    match style {
-        TabStyle::CompactPanel => TextRole::CompactLabel,
-        TabStyle::Underline | TabStyle::Segmented => TextRole::ControlLabel,
+pub fn underline_tab_item_layout(size: ControlSize, flush_bottom: bool) -> LayoutStyle {
+    let base = ls().column().justify_between().align_center();
+    if flush_bottom {
+        base.height_percent(1.0)
+    } else {
+        base.height(size.height())
+    }
+}
+
+pub fn underline_tab_visual(theme: &Theme, active: bool, accented: bool) -> (VisualStyle, Color) {
+    let (p, r) = (theme.palette, theme.radius.base);
+    let bg = if active {
+        p.control_subtle
+    } else {
+        Color::TRANSPARENT
+    };
+    let fg = match (active, accented) {
+        (true, true) => p.accent,
+        (true, false) => p.text_primary,
+        (false, true) => p.accent.with_opacity(0.75),
+        (false, false) => p.text_muted,
+    };
+    (bg_vis(bg, r), fg)
+}
+
+pub fn underline_tab_state_style(theme: &Theme, active: bool) -> NodeStateStyle {
+    let rest_bg = if active {
+        theme.palette.control_subtle
+    } else {
+        Color::TRANSPARENT
+    };
+    build_button_state_style(theme, rest_bg, None)
+}
+
+pub fn underline_tab_indicator_layout() -> LayoutStyle {
+    ls().width_percent(1.0).height(px(2.0)).flex_shrink(0.0)
+}
+
+pub fn underline_tab_indicator_visual(theme: &Theme, active: bool) -> VisualStyle {
+    bg_vis(
+        if active {
+            theme.palette.accent
+        } else {
+            Color::TRANSPARENT
+        },
+        theme.radius.none,
+    )
+}
+
+pub fn animate_underline_tab_indicator(
+    window: &mut Window,
+    theme: &Theme,
+    indicator: NodeId,
+    active: bool,
+    animate: bool,
+) {
+    if active && animate {
+        window.animate_scalar(
+            Some(indicator),
+            PropertyKind::ScaleX,
+            0.4,
+            1.0,
+            TransitionCurve::Timed {
+                duration_s: theme.motion.hover_duration_s,
+                easing: Easing::EaseOut,
+                repeat: RepeatMode::Once,
+            },
+            0.0,
+        );
+    } else {
+        window.cancel_node_animations(indicator);
     }
 }
 
@@ -50,10 +112,10 @@ const fn tab_text_role(style: TabStyle) -> TextRole {
 fn apply_tab_item(
     window: &mut Window,
     theme: &Theme,
-    style: TabStyle,
+    size: ControlSize,
     tab: NodeId,
     label: NodeId,
-    ind: Option<NodeId>,
+    ind: NodeId,
     active: bool,
     disabled: bool,
     animate_ind: bool,
@@ -61,7 +123,7 @@ fn apply_tab_item(
     if !window.is_alive(tab) {
         return;
     }
-    let (mut vis, fg) = tab_visual(theme, style, active);
+    let (mut vis, fg) = underline_tab_visual(theme, active, false);
     let rest_bg = vis.background;
     if disabled {
         vis = vis.with_opacity(0.45);
@@ -92,8 +154,7 @@ fn apply_tab_item(
     if disabled {
         window.set_state_style(tab, NodeStateStyle::default());
     } else {
-        let st = build_button_state_style(theme, rest_bg, None);
-        window.set_state_style(tab, st);
+        window.set_state_style(tab, underline_tab_state_style(theme, active));
         let cur = window.node_motion(tab);
         window.animate_color(
             Some(tab),
@@ -107,45 +168,23 @@ fn apply_tab_item(
         );
     }
     if let Some(mut c) = window.text_content(label).cloned() {
-        c.style_override = Some(theme.text_style(tab_text_role(style), fg));
+        c.style_override = Some(theme.text_style(size.text_role(), fg));
         c.version = c.version.wrapping_add(1);
         window.set_text_content_paint_only(label, c);
     }
-    if let Some(ind_node) = ind
-        && window.is_alive(ind_node)
-    {
-        let bg = if active {
-            theme.palette.accent
-        } else {
-            Color::TRANSPARENT
-        };
-        let _ = window.set_visual_style(ind_node, bg_vis(bg, px(1.0)));
-        if active && animate_ind {
-            window.animate_scalar(
-                Some(ind_node),
-                PropertyKind::ScaleX,
-                0.4,
-                1.0,
-                TransitionCurve::Timed {
-                    duration_s: theme.motion.hover_duration_s,
-                    easing: Easing::EaseOut,
-                    repeat: RepeatMode::Once,
-                },
-                0.0,
-            );
-        } else {
-            window.cancel_node_animations(ind_node);
-        }
+    if window.is_alive(ind) {
+        let _ = window.set_visual_style(ind, underline_tab_indicator_visual(theme, active));
+        animate_underline_tab_indicator(window, theme, ind, active, animate_ind);
     }
 }
 
 #[derive(Clone, Debug)]
 pub struct TabBarHandle {
     root: NodeId,
-    style: TabStyle,
+    size: ControlSize,
     tabs: Vec<NodeId>,
     labels: Vec<NodeId>,
-    indicators: Vec<Option<NodeId>>,
+    indicators: Vec<NodeId>,
     active: Rc<Cell<usize>>,
     disabled: Rc<Cell<bool>>,
 }
@@ -178,7 +217,7 @@ impl TabBarHandle {
         apply_tab_item(
             window,
             theme,
-            self.style,
+            self.size,
             self.tabs[prev],
             self.labels[prev],
             self.indicators[prev],
@@ -189,7 +228,7 @@ impl TabBarHandle {
         apply_tab_item(
             window,
             theme,
-            self.style,
+            self.size,
             self.tabs[next],
             self.labels[next],
             self.indicators[next],
@@ -210,7 +249,7 @@ impl TabBarHandle {
             apply_tab_item(
                 window,
                 theme,
-                self.style,
+                self.size,
                 self.tabs[idx],
                 self.labels[idx],
                 self.indicators[idx],
@@ -232,12 +271,14 @@ widget_struct! {
 
 widget_struct! {
     pub struct TabBar {
-        style: TabStyle = TabStyle::Underline,
+        size: ControlSize = ControlSize::Sm,
+        flush_bottom: bool = false,
         disabled: bool = false,
     }
     new(items: Vec<TabItem> => items: Vec<TabItem> = items, active: usize => active: usize = active)
     setters {
-        const style: TabStyle;
+        const size: ControlSize;
+        const flush_bottom: bool;
         const disabled: bool;
     }
 }
@@ -245,22 +286,11 @@ widget_struct! {
 impl TabBar {
     pub fn mount(&self, ctx: &mut UiContext<'_>, parent: NodeId) -> TabBarHandle {
         let sp = ctx.theme.spacing;
-        let bar = match self.style {
-            TabStyle::Segmented => ctx.mount_surface(
-                parent,
-                SurfaceRole::SectionCard,
-                row_c(sp.xxs.0).padding(LogicalEdges::all(sp.xxs)),
-            ),
-            TabStyle::Underline | TabStyle::CompactPanel => {
-                ctx.mount_box_plain(parent, row_c(sp.xs.0).width_percent(1.0))
-            }
-        };
+        let bar = ctx.mount_box_plain(
+            parent,
+            underline_tab_container_layout(&ctx.theme, self.size, self.flush_bottom),
+        );
         ctx.set_a11y(bar, accesskit::Role::TabList, "tabs", None);
-        let h = match self.style {
-            TabStyle::CompactPanel | TabStyle::Segmented => ControlSize::Xs.height(),
-            TabStyle::Underline => ControlSize::Sm.height(),
-        };
-        let p = ctx.theme.palette;
         let active_idx = if self.items.is_empty() {
             0
         } else {
@@ -269,23 +299,17 @@ impl TabBar {
         let mut tabs = Vec::with_capacity(self.items.len());
         let mut labels = Vec::with_capacity(self.items.len());
         let mut indicators = Vec::with_capacity(self.items.len());
-        let role = tab_text_role(self.style);
+        let role = self.size.text_role();
+        let tab_lay = underline_tab_item_layout(self.size, self.flush_bottom);
+        let ind_lay = underline_tab_indicator_layout();
         for (idx, item) in self.items.iter().enumerate() {
             let active = idx == active_idx;
-            let (mut vis, fg) = tab_visual(&ctx.theme, self.style, active);
+            let (mut vis, fg) = underline_tab_visual(&ctx.theme, active, false);
             let rest_bg = vis.background;
             if self.disabled {
                 vis = vis.with_opacity(0.45);
             }
-            let tab = ctx.mount_box(
-                bar,
-                ls().column()
-                    .height(h)
-                    .padding(LogicalEdges::xy(sp.sm, px(0.0)))
-                    .justify_between()
-                    .align_center(),
-                vis,
-            );
+            let tab = ctx.mount_box(bar, tab_lay.clone(), vis);
             ctx.configure_interactive(
                 tab,
                 accesskit::Role::Tab,
@@ -296,44 +320,29 @@ impl TabBar {
             );
             ctx.set_a11y_selected(tab, Some(active));
             attach_button_motion(ctx, tab, rest_bg, None, self.disabled);
-            let row = ctx.mount_box_plain(tab, row_c(0.0).flex_grow(1.0));
+            let row = ctx.mount_box_plain(
+                tab,
+                row_c(0.0)
+                    .padding(LogicalEdges::xy(sp.sm, px(0.0)))
+                    .flex_grow(1.0),
+            );
             ctx.set_pointer_transparent(row);
             let lbl = ctx.text(row, item.label.clone(), role, fg);
             ctx.set_pointer_transparent(lbl);
-            let ind = if matches!(self.style, TabStyle::Underline) {
-                let ind_bg = if active { p.accent } else { Color::TRANSPARENT };
-                let ind_node = ctx.box_bg(
-                    tab,
-                    ls().width_percent(1.0).height(px(2.0)),
-                    ind_bg,
-                    px(1.0),
-                );
-                ctx.set_pointer_transparent(ind_node);
-                if active {
-                    ctx.window.animate_scalar(
-                        Some(ind_node),
-                        PropertyKind::ScaleX,
-                        0.4,
-                        1.0,
-                        TransitionCurve::Timed {
-                            duration_s: ctx.theme.motion.hover_duration_s,
-                            easing: Easing::EaseOut,
-                            repeat: RepeatMode::Once,
-                        },
-                        0.0,
-                    );
-                }
-                Some(ind_node)
-            } else {
-                None
-            };
+            let ind_node = ctx.mount_box(
+                tab,
+                ind_lay.clone(),
+                underline_tab_indicator_visual(&ctx.theme, active),
+            );
+            ctx.set_pointer_transparent(ind_node);
+            animate_underline_tab_indicator(ctx.window, &ctx.theme, ind_node, active, active);
             tabs.push(tab);
             labels.push(lbl);
-            indicators.push(ind);
+            indicators.push(ind_node);
         }
         TabBarHandle {
             root: bar,
-            style: self.style,
+            size: self.size,
             tabs,
             labels,
             indicators,

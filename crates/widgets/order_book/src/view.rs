@@ -8,20 +8,21 @@ use ui::{
     app::Window,
     color::Color,
     controls::{
+        button::{SegmentedControl, SegmentedControlHandle, SegmentedOption},
         overlay::{HoverCard, PersistentHoverCardHandle},
         select::{Select, SelectOption, SelectTone},
     },
+    finance::mode_glyph::{MarketModeGlyph, MarketModeGlyphHandle, MarketModeGlyphKind},
     interaction::{EventPhase, PopupAlign, PopupSide, Propagation, RoutedEvent},
     kit::{
         context::UiContext,
         icon::{Icon, IconName},
-        interactive::{attach_button_motion, wire_click_handler},
     },
     math::{LogicalEdges, LogicalPoint, LogicalRect, px, scale_logical_length, snap_hairline_px},
-    style::{Cursor, GradientKind, GradientStyle, LayoutStyle, VisualStyle},
+    style::{GradientKind, GradientStyle, LayoutStyle, VisualStyle},
     text::shaper::{TextAlign, TextContent, TextOverflow, TextSpan, TextStyle, TextWrap},
-    theme::{ControlSize, IconSize, SurfaceRole, TextRole, Theme, blend_over},
-    tree::{FocusPolicy, NodeId},
+    theme::{ControlSize, IconSize, SurfaceRole, TextRole, Theme},
+    tree::NodeId,
 };
 use widget::services::LanguageState;
 
@@ -56,7 +57,6 @@ const BANNER_ALLOWANCE_PX: f32 = 44.0;
 const IMBALANCE_BAR_HEIGHT_INNER_PX: f32 = 6.0;
 const IMBALANCE_GAP_PX: f32 = 1.5;
 const IMBALANCE_LABEL_WIDTH_PX: f32 = 44.0;
-const MODE_BUTTON_SIZE_PX: f32 = 24.0;
 const HOVER_CARD_WIDTH_PX: f32 = 224.0;
 const DEPTH_SPRING_STIFFNESS: f64 = 340.0;
 const IMBALANCE_SPRING_STIFFNESS: f64 = 300.0;
@@ -97,14 +97,6 @@ pub struct HoverTarget {
     pub side: BookSide,
     pub rank: usize,
     pub visible_slot: usize,
-}
-
-#[derive(Clone, Copy, Debug)]
-struct ModeButtonDom {
-    mode: OrderBookDisplayMode,
-    root: NodeId,
-    left_bars: [NodeId; 4],
-    right_bars: [NodeId; 4],
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -185,7 +177,9 @@ pub struct OrderBookView {
     imbalance_bid_bar: NodeId,
     imbalance_ask_bar: NodeId,
     ask_pct_node: NodeId,
-    mode_buttons: [ModeButtonDom; 3],
+    mode_seg_slot: NodeId,
+    mode_seg: SegmentedControlHandle,
+    mode_glyphs: [MarketModeGlyphHandle; 3],
     active_mode: OrderBookDisplayMode,
     last_mid_text: SmolStr,
     last_mid_dir: TickDirection,
@@ -240,48 +234,18 @@ impl OrderBookView {
                 .overflow_hidden(),
         );
 
-        let top_left = ui.mount_box(
+        let mode_seg_slot = ui.mount_box(
             top_toolbar,
-            LayoutStyle::default()
-                .row()
-                .align_center()
-                .flex_shrink(0.0)
-                .gap(px(4.0), px(0.0)),
+            LayoutStyle::default().row().align_center().flex_shrink(0.0),
             VisualStyle::default(),
         );
-        ui.set_a11y(
-            top_left,
-            accesskit::Role::RadioGroup,
-            lang.text("widget.order_book.mode_both"),
-            None,
+        let (mode_seg, mode_glyphs) = mount_mode_segmented(
+            ui,
+            mode_seg_slot,
+            lang,
+            OrderBookDisplayMode::Both,
+            Rc::clone(&actions),
         );
-
-        let mode_buttons = [
-            mount_mode_button(
-                ui,
-                top_left,
-                OrderBookDisplayMode::Both,
-                true,
-                lang,
-                Rc::clone(&actions),
-            ),
-            mount_mode_button(
-                ui,
-                top_left,
-                OrderBookDisplayMode::BidsOnly,
-                false,
-                lang,
-                Rc::clone(&actions),
-            ),
-            mount_mode_button(
-                ui,
-                top_left,
-                OrderBookDisplayMode::AsksOnly,
-                false,
-                lang,
-                Rc::clone(&actions),
-            ),
-        ];
 
         let top_right = ui.mount_box(
             top_toolbar,
@@ -464,7 +428,7 @@ impl OrderBookView {
                 .overflow_hidden(),
             VisualStyle::default()
                 .with_background(ui.theme.palette.divider)
-                .with_radius(ui.theme.radius.xs),
+                .with_radius(ui.theme.radius.base),
         );
         ui.window.set_pointer_transparent(imbalance_track, true);
         let imbalance_bid_bar =
@@ -506,7 +470,9 @@ impl OrderBookView {
             imbalance_bid_bar,
             imbalance_ask_bar,
             ask_pct_node,
-            mode_buttons,
+            mode_seg_slot,
+            mode_seg,
+            mode_glyphs,
             active_mode: OrderBookDisplayMode::Both,
             last_mid_text: SmolStr::new_static("--"),
             last_mid_dir: TickDirection::Flat,
@@ -547,6 +513,19 @@ impl OrderBookView {
 
     pub const fn top_toolbar(&self) -> NodeId {
         self.top_toolbar
+    }
+
+    pub const fn mode_segmented_node(&self) -> NodeId {
+        self.mode_seg.root()
+    }
+
+    pub fn mode_button_node(&self, mode: OrderBookDisplayMode) -> NodeId {
+        let buttons = self.mode_seg.buttons();
+        buttons[mode_index(mode).min(buttons.len().saturating_sub(1))]
+    }
+
+    pub fn mode_glyph_node(&self, mode: OrderBookDisplayMode) -> NodeId {
+        self.mode_glyphs[mode_index(mode)].node()
     }
 
     pub const fn mid_bar(&self) -> NodeId {
@@ -598,11 +577,13 @@ impl OrderBookView {
         theme: &Theme,
         mode: OrderBookDisplayMode,
     ) {
+        let prev_idx = mode_index(self.active_mode);
+        let next_idx = mode_index(mode);
         let changed = self.active_mode != mode;
         self.active_mode = mode;
-        for btn in self.mode_buttons {
-            let active = btn.mode == mode;
-            apply_mode_button_style(window, theme, btn, active);
+        if self.mode_seg.set_selected(window, next_idx, theme) {
+            self.mode_glyphs[prev_idx].sync(window, theme, false);
+            self.mode_glyphs[next_idx].sync(window, theme, true);
         }
         if !changed {
             return;
@@ -678,7 +659,7 @@ impl OrderBookView {
         let q_price = Rc::clone(&self.actions);
         let price_trigger = Select::new(price_options, price_selected)
             .size(ControlSize::Xs)
-            .tone(SelectTone::Default)
+            .tone(SelectTone::Ghost)
             .fit_content(true)
             .popup_min_width(px(84.0))
             .popup_side(PopupSide::Bottom)
@@ -724,7 +705,7 @@ impl OrderBookView {
         let q_window = Rc::clone(&self.actions);
         let window_trigger = Select::new(window_options, window_selected)
             .size(ControlSize::Xs)
-            .tone(SelectTone::Default)
+            .tone(SelectTone::Ghost)
             .fit_content(true)
             .popup_min_width(px(88.0))
             .popup_side(PopupSide::Bottom)
@@ -873,26 +854,30 @@ impl OrderBookView {
             self.imbalance_track,
             VisualStyle::default()
                 .with_background(divider_color)
-                .with_radius(theme.radius.xs),
+                .with_radius(theme.radius.base),
         );
         ui.set_visual_style(
             self.imbalance_bid_bar,
             VisualStyle::default()
                 .with_background(theme.market_color(true))
-                .with_radius(theme.radius.xs),
+                .with_radius(theme.radius.base),
         );
         ui.set_visual_style(
             self.imbalance_ask_bar,
             VisualStyle::default()
                 .with_background(theme.market_color(false))
-                .with_radius(theme.radius.xs),
+                .with_radius(theme.radius.base),
         );
-        for btn in self.mode_buttons {
-            let label = lang.text(btn.mode.label_key());
-            ui.set_a11y(btn.root, accesskit::Role::RadioButton, label.clone(), None);
-            ui.window.set_tooltip(btn.root, Some(label));
-            apply_mode_button_style(ui.window, &theme, btn, btn.mode == self.active_mode);
-        }
+        ui.clear_children(self.mode_seg_slot);
+        let (mode_seg, mode_glyphs) = mount_mode_segmented(
+            ui,
+            self.mode_seg_slot,
+            lang,
+            self.active_mode,
+            Rc::clone(&self.actions),
+        );
+        self.mode_seg = mode_seg;
+        self.mode_glyphs = mode_glyphs;
         let row_h = logical_row_height(&theme);
         restyle_side_pool(ui.window, &theme, &mut self.asks, row_h);
         restyle_side_pool(ui.window, &theme, &mut self.bids, row_h);
@@ -1539,7 +1524,7 @@ fn mount_imbalance_segment(ui: &mut UiContext<'_>, parent: NodeId, color: Color)
         parent,
         VisualStyle::default()
             .with_background(color)
-            .with_radius(ui.theme.radius.xs),
+            .with_radius(ui.theme.radius.base),
     )
 }
 
@@ -2048,188 +2033,63 @@ fn set_motion_rect(window: &mut Window, node: NodeId, x: f32, y: f32, w: f32, h:
     window.set_motion_scalar(node, PropertyKind::RectH, h);
 }
 
-fn mount_mode_button(
-    ui: &mut UiContext<'_>,
-    parent: NodeId,
-    mode: OrderBookDisplayMode,
-    active: bool,
-    lang: &LanguageState,
-    actions: Rc<RefCell<Vec<ViewAction>>>,
-) -> ModeButtonDom {
-    let label = lang.text(mode.label_key());
-    let root = ui.mount_box(
-        parent,
-        LayoutStyle::default()
-            .column()
-            .size(px(MODE_BUTTON_SIZE_PX), px(MODE_BUTTON_SIZE_PX))
-            .flex_shrink(0.0)
-            .align_center()
-            .justify_center()
-            .gap(px(0.0), px(1.5)),
-        VisualStyle::default().with_radius(ui.theme.radius.sm),
-    );
-    ui.set_a11y(root, accesskit::Role::RadioButton, label.clone(), None);
-    ui.set_a11y_toggled(
-        root,
-        Some(if active {
-            accesskit::Toggled::True
-        } else {
-            accesskit::Toggled::False
-        }),
-    );
-    ui.set_focusable(root, FocusPolicy::TabStop);
-    ui.set_cursor(root, Cursor::Pointer);
-    ui.window.set_tooltip(root, Some(label));
-    wire_click_handler(ui, root, false, move || {
-        actions
-            .borrow_mut()
-            .push(ViewAction::SelectDisplayMode(mode));
-    });
-
-    let mut left_bars = [root; 4];
-    let mut right_bars = [root; 4];
-    for idx in 0..4 {
-        let row = ui.mount_box(
-            root,
-            LayoutStyle::default()
-                .row()
-                .align_center()
-                .gap(px(2.0), px(0.0)),
-            VisualStyle::default(),
-        );
-        ui.window.set_pointer_transparent(row, true);
-        ui.set_a11y_hidden(row, true);
-        let left = ui.mount_box(
-            row,
-            LayoutStyle::default()
-                .size(px(5.0), px(2.0))
-                .flex_shrink(0.0),
-            VisualStyle::default().with_radius(ui.theme.radius.none),
-        );
-        ui.window.set_pointer_transparent(left, true);
-        ui.set_a11y_hidden(left, true);
-        let right = ui.mount_box(
-            row,
-            LayoutStyle::default()
-                .size(px(7.0), px(2.0))
-                .flex_shrink(0.0),
-            VisualStyle::default().with_radius(ui.theme.radius.none),
-        );
-        ui.window.set_pointer_transparent(right, true);
-        ui.set_a11y_hidden(right, true);
-        left_bars[idx] = left;
-        right_bars[idx] = right;
+const fn mode_index(mode: OrderBookDisplayMode) -> usize {
+    match mode {
+        OrderBookDisplayMode::Both => 0,
+        OrderBookDisplayMode::BidsOnly => 1,
+        OrderBookDisplayMode::AsksOnly => 2,
     }
-
-    let dom = ModeButtonDom {
-        mode,
-        root,
-        left_bars,
-        right_bars,
-    };
-    let theme = ui.theme.clone();
-    apply_mode_button_style(ui.window, &theme, dom, active);
-    let rest_bg = if active {
-        theme.palette.control_subtle
-    } else {
-        Color::TRANSPARENT
-    };
-    let rest_border = if active {
-        Some(theme.palette.accent_border)
-    } else {
-        Some(Color::TRANSPARENT)
-    };
-    attach_button_motion(ui, root, rest_bg, rest_border, false);
-    dom
 }
 
-fn apply_mode_button_style(window: &mut Window, theme: &Theme, dom: ModeButtonDom, active: bool) {
-    let p = theme.palette;
-    let bg = if active {
-        p.control_subtle
-    } else {
-        Color::TRANSPARENT
-    };
-    let border = if active {
-        p.accent_border
-    } else {
-        Color::TRANSPARENT
-    };
-    let _ = window.set_visual_style(
-        dom.root,
-        VisualStyle::default()
-            .with_background(bg)
-            .with_border(px(1.0), border)
-            .with_radius(theme.radius.sm),
-    );
-    window.set_a11y_toggled(
-        dom.root,
-        Some(if active {
-            accesskit::Toggled::True
-        } else {
-            accesskit::Toggled::False
-        }),
-    );
-
-    let up = theme.market_color(true);
-    let down = theme.market_color(false);
-    let neutral = if active { p.text_secondary } else { p.text_dim };
-    let alpha = if active { 1.0 } else { 0.65 };
-    for idx in 0..4 {
-        let left_col = match dom.mode {
-            OrderBookDisplayMode::Both => {
-                if idx < 2 {
-                    down
-                } else {
-                    up
-                }
-            }
-            OrderBookDisplayMode::BidsOnly => up,
-            OrderBookDisplayMode::AsksOnly => down,
-        }
-        .with_opacity(alpha);
-        let _ = window.set_visual_style(
-            dom.left_bars[idx],
-            VisualStyle::default()
-                .with_background(left_col)
-                .with_radius(theme.radius.none),
-        );
-        let _ = window.set_visual_style(
-            dom.right_bars[idx],
-            VisualStyle::default()
-                .with_background(neutral)
-                .with_radius(theme.radius.none),
-        );
+const fn mode_from_index(idx: usize) -> OrderBookDisplayMode {
+    match idx {
+        1 => OrderBookDisplayMode::BidsOnly,
+        2 => OrderBookDisplayMode::AsksOnly,
+        _ => OrderBookDisplayMode::Both,
     }
+}
 
-    let hover_bg = if active {
-        blend_over(p.hover_veil, bg)
-    } else {
-        p.hover_veil
-    };
-    let press_bg = blend_over(p.active_veil, bg);
-    let st = ui::style::NodeStateStyle::default()
-        .with_rest(
-            ui::style::StateStyleTarget::default()
-                .with_fill(bg)
-                .with_border_color(border)
-                .with_scale(1.0),
-        )
-        .with_hover(
-            ui::style::StateStyleTarget::default()
-                .with_fill(hover_bg)
-                .with_border_color(border)
-                .with_scale(1.0),
-        )
-        .with_pressed(
-            ui::style::StateStyleTarget::default()
-                .with_fill(press_bg)
-                .with_border_color(border)
-                .with_scale(theme.motion.press_scale),
-        )
-        .with_focus_ring(theme.focus_ring())
-        .with_durations(theme.motion.hover_duration_s, theme.motion.press_duration_s);
-    window.set_state_style(dom.root, st);
+const fn mode_glyph_kind(mode: OrderBookDisplayMode) -> MarketModeGlyphKind {
+    match mode {
+        OrderBookDisplayMode::Both => MarketModeGlyphKind::OrderBookBoth,
+        OrderBookDisplayMode::BidsOnly => MarketModeGlyphKind::UpOnly,
+        OrderBookDisplayMode::AsksOnly => MarketModeGlyphKind::DownOnly,
+    }
+}
+
+fn mount_mode_segmented(
+    ui: &mut UiContext<'_>,
+    parent: NodeId,
+    lang: &LanguageState,
+    active_mode: OrderBookDisplayMode,
+    actions: Rc<RefCell<Vec<ViewAction>>>,
+) -> (SegmentedControlHandle, [MarketModeGlyphHandle; 3]) {
+    let options: Vec<SegmentedOption> = OrderBookDisplayMode::ALL
+        .iter()
+        .map(|&mode| {
+            let label = lang.text(mode.label_key());
+            SegmentedOption::new(mode.label_key(), label.clone()).tooltip(label)
+        })
+        .collect();
+    let (handle, glyphs_vec) = SegmentedControl::new(options, mode_index(active_mode))
+        .size(ControlSize::Xs)
+        .a11y_label(lang.text("widget.order_book.mode_both"))
+        .mount_custom_with(
+            ui,
+            parent,
+            |ui, btn, idx, active| {
+                MarketModeGlyph::new(mode_glyph_kind(mode_from_index(idx)))
+                    .active(active)
+                    .mount(ui, btn)
+            },
+            move |idx| {
+                actions
+                    .borrow_mut()
+                    .push(ViewAction::SelectDisplayMode(mode_from_index(idx)));
+            },
+        );
+    let glyphs = [glyphs_vec[0], glyphs_vec[1], glyphs_vec[2]];
+    (handle, glyphs)
 }
 
 fn side_row_y(side: BookSide, slot_rect: LogicalRect, eff_row_h: f32, slot_idx: usize) -> f32 {

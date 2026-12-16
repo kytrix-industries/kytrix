@@ -1,10 +1,24 @@
+use std::sync::Arc;
+
 use ui::{
-    kit::format::{format_compact_volume, format_percent, format_price, format_signed_delta},
-    math::px,
+    controls::{
+        button::Button,
+        overlay::{ModalPreset, ModalShell, Popover},
+        tooltip::Tooltip,
+    },
+    event::{InputKind, Modifiers},
+    headless::{HeadlessApp, HeadlessBackend},
+    kit::{
+        context::UiContext,
+        format::{format_compact_volume, format_percent, format_price, format_signed_delta},
+        surface::CanvasRoot,
+    },
+    math::{CornerRadii, LogicalPoint, LogicalSize, ScaleFactor, px},
     reactive::ReactiveRuntime,
+    style::LayoutStyle,
     theme::{
         ControlSize, IconSize, MarketColorScheme, SurfaceRole, Theme, ThemeConfig, ThemeSignal,
-        blend_over, wcag_contrast_ratio,
+        blend_over, relative_luminance, wcag_contrast_ratio,
     },
 };
 
@@ -22,6 +36,11 @@ fn graphite_titanium_contrast_gate_across_all_configurations() {
         let eff_floating = blend_over(p.glass_floating, p.canvas);
         let eff_modal = blend_over(p.glass_modal, p.canvas);
         let eff_input = p.input_well;
+
+        assert!(
+            relative_luminance(eff_panel) > relative_luminance(p.canvas),
+            "{market_scheme:?}: GlassPanel luminance must stay separated above Canvas"
+        );
 
         let primary_panel_cr = wcag_contrast_ratio(p.text_primary, eff_panel);
         let primary_input_cr = wcag_contrast_ratio(p.text_primary, eff_input);
@@ -77,17 +96,14 @@ fn radii_quantum_grid_and_surface_blur_discipline() {
     let theme = Theme::dark();
 
     assert_eq!(theme.radius.none, px(0.0));
-    assert_eq!(theme.radius.xs, px(2.0));
-    assert_eq!(theme.radius.sm, px(4.0));
-    assert_eq!(theme.radius.md, px(8.0));
-    assert_eq!(theme.radius.lg, px(12.0));
+    assert_eq!(theme.radius.base, px(4.0));
     assert_eq!(theme.radius.pill, px(999.0));
 
     assert_eq!(theme.chrome.status_bar, px(24.0));
     assert_eq!(theme.chrome.pane_footer, px(28.0));
     assert_eq!(theme.chrome.pane_header, px(32.0));
     assert_eq!(theme.chrome.pane_toolbar, px(32.0));
-    assert_eq!(theme.chrome.titlebar, px(36.0));
+    assert_eq!(theme.chrome.titlebar, px(40.0));
     assert_eq!(theme.chrome.modal_header, px(44.0));
     assert_eq!(theme.chrome.modal_footer, px(48.0));
     assert_eq!(theme.chrome.row_height, px(28.0));
@@ -124,15 +140,83 @@ fn radii_quantum_grid_and_surface_blur_discipline() {
     assert!(control_vis.gradient.is_none());
     assert_eq!(control_vis.border.width, px(1.0));
 
-    let shell_vis = theme.surface_visual(SurfaceRole::ShellBar);
-    assert_eq!(shell_vis.backdrop_blur, px(16.0));
-    assert_eq!(shell_vis.border.width, px(1.0));
-
     let panel_vis = theme.surface_visual(SurfaceRole::GlassPanel);
     assert_eq!(panel_vis.backdrop_blur, px(20.0));
     assert!(panel_vis.shadow.is_none());
     assert!(panel_vis.gradient.is_none());
-    assert_eq!(panel_vis.border.width, px(1.0));
+    assert_eq!(panel_vis.border.width, px(0.0));
+
+    let tip_style = theme.tooltip_style();
+    assert_eq!(tip_style.background, theme.palette.glass_floating);
+    assert_eq!(tip_style.corner_radius, theme.radius.base);
+    assert_eq!(tip_style.backdrop_blur, px(32.0));
+    assert_eq!(tip_style.shadow, theme.palette.shadow_tooltip);
+
+    let mut app = HeadlessApp::new(HeadlessBackend::Auto);
+    let win = app
+        .create_window(
+            "borderless-glass-surfaces",
+            LogicalSize::new(px(640.0), px(400.0)),
+            ScaleFactor::ONE,
+        )
+        .expect("create window");
+    let (pop_panel, modal_panel, tip_target) = {
+        let w = app.window_mut(win).expect("win");
+        w.set_reduce_motion(true);
+        let mut ctx = UiContext::new(w, Arc::clone(&theme));
+        let root = CanvasRoot::mount(&mut ctx, LayoutStyle::default().column());
+        let anchor = Button::new("Anchor").mount(&mut ctx, root).root();
+        let tip_btn = Button::new("TipTarget").mount(&mut ctx, root).root();
+        Tooltip::plain("Borderless tooltip").attach(&mut ctx, tip_btn);
+        let pop =
+            Popover::new()
+                .animate_enter(false)
+                .open_anchored(&mut ctx, anchor, |_, _| {}, None);
+        let modal = ModalShell::new("Borderless Modal")
+            .preset(ModalPreset::Confirm)
+            .animate_enter(false)
+            .mount(&mut ctx, None);
+        (pop.panel(), modal.panel(), tip_btn)
+    };
+    app.step_window(win, 16.0).expect("layout");
+    {
+        let w = app.window(win).expect("win");
+        let floating_vis = w.visual_style(pop_panel).expect("floating vis");
+        assert_eq!(floating_vis.backdrop_blur, px(32.0));
+        assert_eq!(floating_vis.border.width, px(0.0));
+        assert_eq!(floating_vis.shadow, Some(theme.palette.shadow_floating));
+
+        let modal_vis = w.visual_style(modal_panel).expect("modal vis");
+        assert_eq!(modal_vis.backdrop_blur, px(36.0));
+        assert_eq!(modal_vis.border.width, px(0.0));
+        assert_eq!(modal_vis.shadow, Some(theme.palette.shadow_modal));
+    }
+    app.key_tap(win, ui::event::KeyCode::Escape, Modifiers::empty());
+    app.step_window(win, 16.0).expect("close modal");
+    app.key_tap(win, ui::event::KeyCode::Escape, Modifiers::empty());
+    app.step_window(win, 16.0).expect("close popover");
+    let tip_rect = app.window(win).expect("win").node_screen_rect(tip_target);
+    app.inject_input(
+        win,
+        InputKind::PointerMove {
+            position: LogicalPoint::new(
+                px(tip_rect.origin.x.0 + tip_rect.size.width.0 * 0.5),
+                px(tip_rect.origin.y.0 + tip_rect.size.height.0 * 0.5),
+            ),
+            modifiers: Modifiers::empty(),
+        },
+    );
+    app.step_window(win, 600.0).expect("show tooltip");
+    {
+        let w = app.window(win).expect("win");
+        let (anchor, tip_root) = w.active_tooltip().expect("active tooltip");
+        assert_eq!(anchor, tip_target);
+        let tip_vis = w.visual_style(tip_root).expect("tooltip vis");
+        assert_eq!(tip_vis.border.width, px(0.0));
+        assert_eq!(tip_vis.backdrop_blur, px(32.0));
+        assert_eq!(tip_vis.corner_radius, CornerRadii::all(theme.radius.base));
+        assert_eq!(tip_vis.shadow, Some(theme.palette.shadow_tooltip));
+    }
 }
 
 #[test]

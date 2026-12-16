@@ -322,7 +322,7 @@ impl IndicatorModal {
                 .overflow_hidden(),
             VisualStyle::default()
                 .with_background(bg)
-                .with_radius(ctx.theme.radius.sm),
+                .with_radius(ctx.theme.radius.base),
         );
         attach_row_motion(ctx, row, bg, false);
         ctx.set_cursor(row, Cursor::Pointer);
@@ -1009,7 +1009,7 @@ fn mount_line_series_editor(
                 LayoutStyle::default().size(px(16.0), px(16.0)),
                 VisualStyle::default()
                     .with_background(col)
-                    .with_radius(ctx.theme.radius.xs)
+                    .with_radius(ctx.theme.radius.base)
                     .with_border(px(if active { 2.0 } else { 1.0 }), border),
             );
             ctx.set_a11y(

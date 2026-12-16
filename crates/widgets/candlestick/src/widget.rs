@@ -2902,7 +2902,7 @@ impl CandlestickBody {
             let adj_act = Rc::clone(&self.actions);
             Select::new(adj_options, adj_selected)
                 .size(ControlSize::Xs)
-                .tone(SelectTone::Default)
+                .tone(SelectTone::Ghost)
                 .fit_content(true)
                 .popup_min_width(px(148.0))
                 .max_popup_height(px(180.0))
@@ -2929,7 +2929,7 @@ impl CandlestickBody {
         let tf_label = timeframe_label(tab.config.timeframe, lang);
         let tf_btn = Select::new(tf_options, tf_selected)
             .size(ControlSize::Xs)
-            .tone(SelectTone::Default)
+            .tone(SelectTone::Ghost)
             .fit_content(true)
             .popup_min_width(px(100.0))
             .max_popup_height(px(260.0))
@@ -2963,7 +2963,7 @@ impl CandlestickBody {
         let style_tip = format_smolstr!("{style_title}: {style_label}");
         let style_btn = Select::new(style_options, style_selected)
             .size(ControlSize::Xs)
-            .tone(SelectTone::Default)
+            .tone(SelectTone::Ghost)
             .fit_content(true)
             .icon_only_trigger(true)
             .tooltip(style_tip)
@@ -2996,7 +2996,7 @@ impl CandlestickBody {
         };
         let ind_act = Rc::clone(&self.actions);
         let ind_btn = Button::new(ind_label)
-            .tone(ButtonTone::Secondary)
+            .tone(ButtonTone::Ghost)
             .size(ControlSize::Xs)
             .leading_icon(IconName::Sliders)
             .mount_with(&mut ctx.ui, self.top_right, move || {
@@ -3082,7 +3082,7 @@ impl CandlestickBody {
         if self.last_custom_x_shown {
             let rx_act = Rc::clone(&self.actions);
             Button::new(lang.text("widget.candlestick.axis_reset_x"))
-                .tone(ButtonTone::Secondary)
+                .tone(ButtonTone::Ghost)
                 .size(ControlSize::Xs)
                 .mount_with(&mut ctx.ui, self.bottom_right, move || {
                     rx_act.borrow_mut().push(UiAction::ResetXAxis);
@@ -3198,7 +3198,7 @@ impl CandlestickBody {
                 VisualStyle::default()
                     .with_background(blend_over(p.glass_floating, p.canvas))
                     .with_border(px(1.0), p.danger.with_opacity(0.45))
-                    .with_radius(ctx.ui.theme.radius.sm),
+                    .with_radius(ctx.ui.theme.radius.base),
             );
             ctx.ui.mount_text(
                 self.chart_status_overlay,

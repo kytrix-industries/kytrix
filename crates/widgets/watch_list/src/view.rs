@@ -2675,7 +2675,7 @@ fn mount_header_col(
     let theme = ui.theme.clone();
     let sort_col = col.sort_column();
     let root_visual = if sort_col.is_some() {
-        VisualStyle::default().with_radius(theme.radius.xs)
+        VisualStyle::default().with_radius(theme.radius.base)
     } else {
         VisualStyle::default()
     };
@@ -2884,7 +2884,7 @@ fn retry_all_visual(theme: &Theme, visible: bool) -> VisualStyle {
     VisualStyle::default()
         .with_background(p.danger.with_opacity(0.16))
         .with_border(px(1.0), p.danger.with_opacity(0.45))
-        .with_radius(theme.radius.sm)
+        .with_radius(theme.radius.base)
         .with_opacity(if visible { 1.0 } else { 0.0 })
 }
 

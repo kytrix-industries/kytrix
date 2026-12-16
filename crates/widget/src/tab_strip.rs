@@ -3,12 +3,19 @@ use std::{cell::RefCell, rc::Rc};
 use ahash::AHashMap;
 use smol_str::SmolStr;
 use ui::{
-    animation::PropertyKind,
+    animation::{Easing, PropertyKind, RepeatMode},
     app::{LocalLayer, Window},
     chart::{ChartContent, ChartLayer, DiscInstance},
     color::Color,
-    controls::button::{
-        IconButton, IconButtonHandle, IconButtonStyle, IconTintColors, icon_tint_state_style,
+    controls::{
+        button::{
+            IconButton, IconButtonHandle, IconButtonStyle, IconTintColors, icon_tint_state_style,
+        },
+        tabs::{
+            animate_underline_tab_indicator, underline_tab_container_layout,
+            underline_tab_indicator_layout, underline_tab_indicator_visual,
+            underline_tab_item_layout, underline_tab_state_style, underline_tab_visual,
+        },
     },
     event::{KeyCode, PointerButton},
     interaction::{EventPhase, Propagation, RoutedEvent},
@@ -31,6 +38,7 @@ use crate::{
 };
 
 const TAB_MAX_WIDTH_PX: f32 = 180.0;
+const MULTI_TAB_MIN_WIDTH_PX: f32 = 64.0;
 const REORDER_INDICATOR_WIDTH_PX: f32 = 2.0;
 const REORDER_INDICATOR_HEIGHT_PX: f32 = 18.0;
 const DETACH_BAND_MARGIN_PX: f32 = 18.0;
@@ -157,12 +165,17 @@ enum StripDragState {
 struct StripRuntimeState {
     pane_id: PaneId,
     strip_root: NodeId,
+    scroll_box: NodeId,
+    tabs_row: NodeId,
     reorder_indicator: NodeId,
     detach_sink: DetachDragSink,
     config: PaneTabStripConfig,
     tabs: Vec<CachedTabMeta>,
     events: Vec<TabStripEvent>,
     drag: Option<StripDragState>,
+    strip_width: Option<f32>,
+    show_add_button: bool,
+    spacing_xs: f32,
 }
 
 impl StripRuntimeState {
@@ -223,34 +236,25 @@ impl PaneTabStrip {
                 .min_width(px(0.0))
                 .height_percent(1.0)
                 .align_center()
+                .gap(ctx.theme.spacing.xs, px(0.0))
                 .relative()
                 .overflow_hidden(),
             VisualStyle::default(),
         );
-        let scroll_box = ctx.mount_box(
-            strip_root,
-            LayoutStyle::default()
-                .row()
-                .flex_grow(1.0)
+        let mut scroll_box_layout =
+            underline_tab_container_layout(&ctx.theme, ControlSize::Xs, true)
+                .flex_shrink(1.0)
                 .min_width(px(0.0))
-                .height_percent(1.0)
-                .align_center()
-                .gap(px(3.0), px(0.0))
-                .overflow_hidden(),
-            VisualStyle::default(),
-        );
+                .overflow_hidden();
+        scroll_box_layout.taffy.size.width = LayoutStyle::default().taffy.size.width;
+        let scroll_box = ctx.mount_box(strip_root, scroll_box_layout, VisualStyle::default());
         ctx.enable_scroll(scroll_box, ScrollAxes::Horizontal);
 
-        let tabs_row = ctx.mount_box(
-            scroll_box,
-            LayoutStyle::default()
-                .row()
-                .height_percent(1.0)
-                .align_center()
-                .gap(px(3.0), px(0.0))
-                .flex_shrink(0.0),
-            VisualStyle::default(),
-        );
+        let mut tabs_row_layout = underline_tab_container_layout(&ctx.theme, ControlSize::Xs, true)
+            .flex_shrink(1.0)
+            .min_width(px(0.0));
+        tabs_row_layout.taffy.size.width = LayoutStyle::default().taffy.size.width;
+        let tabs_row = ctx.mount_box(scroll_box, tabs_row_layout, VisualStyle::default());
         ctx.set_a11y(
             tabs_row,
             accesskit::Role::TabList,
@@ -271,7 +275,7 @@ impl PaneTabStrip {
                 ),
             VisualStyle::default()
                 .with_background(ctx.theme.palette.accent)
-                .with_radius(ctx.theme.radius.xs),
+                .with_radius(ctx.theme.radius.base),
         );
         ctx.set_local_layer(reorder_indicator, LocalLayer::Overlay);
         ctx.window.set_pointer_transparent(reorder_indicator, true);
@@ -283,16 +287,49 @@ impl PaneTabStrip {
         let runtime = Rc::new(RefCell::new(StripRuntimeState {
             pane_id,
             strip_root,
+            scroll_box,
+            tabs_row,
             reorder_indicator,
             detach_sink,
             config: config.clone(),
             tabs: Vec::new(),
             events: Vec::new(),
             drag: None,
+            strip_width: None,
+            show_add_button: config.show_add_button,
+            spacing_xs: ctx.theme.spacing.xs.0,
         }));
 
+        let rt_layout = Rc::clone(&runtime);
+        ctx.window.on_layout_change(strip_root, move |geom, win| {
+            let w = geom.local_rect.size.width.0;
+            let (tabs_row, strip_width, show_add_button, spacing_xs, pills) = {
+                let mut st = rt_layout.borrow_mut();
+                if st.strip_width.is_some_and(|prev| (prev - w).abs() < 0.01) {
+                    return;
+                }
+                st.strip_width = Some(w);
+                let pills: Vec<NodeId> = st.tabs.iter().map(|t| t.pill).collect();
+                (
+                    st.tabs_row,
+                    st.strip_width,
+                    st.show_add_button,
+                    st.spacing_xs,
+                    pills,
+                )
+            };
+            apply_responsive_tab_widths(
+                win,
+                tabs_row,
+                &pills,
+                strip_width,
+                show_add_button,
+                spacing_xs,
+            );
+        });
+
         let rt_add = Rc::clone(&runtime);
-        let add_btn = make_add_button_spec(&config).mount_with(ctx, scroll_box, move || {
+        let add_btn = make_add_button_spec(&config).mount_with(ctx, strip_root, move || {
             let mut st = rt_add.borrow_mut();
             if !st.config.add_button_disabled {
                 st.events.push(TabStripEvent::AddClicked);
@@ -374,7 +411,8 @@ impl PaneTabStrip {
     }
 
     pub fn insertion_index_at(&self, window: &Window, pos: LogicalPoint) -> Option<usize> {
-        let strip_rect = window.node_geometry(self.strip_root)?.world_rect;
+        window.node_geometry(self.strip_root)?;
+        let strip_rect = window.node_screen_rect(self.strip_root);
         if pos.y.value() < strip_rect.origin.y.value() - DETACH_BAND_MARGIN_PX
             || pos.y.value()
                 > strip_rect.origin.y.value()
@@ -386,9 +424,9 @@ impl PaneTabStrip {
         let x = pos.x.value();
         let mut idx = 0usize;
         for slot in &self.slots {
-            if let Some(geom) = window.node_geometry(slot.pill) {
-                let mid =
-                    geom.world_rect.origin.x.value() + geom.world_rect.size.width.value() * 0.5;
+            if window.node_geometry(slot.pill).is_some() {
+                let r = window.node_screen_rect(slot.pill);
+                let mid = r.origin.x.value() + r.size.width.value() * 0.5;
                 if x >= mid {
                     idx += 1;
                 }
@@ -417,6 +455,7 @@ impl PaneTabStrip {
         force_theme: bool,
     ) {
         let config_changed = &self.last_config != config;
+        let show_add_changed = config.show_add_button != self.last_config.show_add_button;
         if config_changed || force_theme {
             self.sync_add_button(ctx, config);
             self.last_config = config.clone();
@@ -438,7 +477,7 @@ impl PaneTabStrip {
                 self.reorder_indicator,
                 VisualStyle::default()
                     .with_background(ctx.theme.palette.accent)
-                    .with_radius(ctx.theme.radius.xs),
+                    .with_radius(ctx.theme.radius.base),
             );
         }
 
@@ -468,6 +507,8 @@ impl PaneTabStrip {
             if any_meta_changed {
                 let mut rt = self.runtime.borrow_mut();
                 rt.config = config.clone();
+                rt.show_add_button = config.show_add_button;
+                rt.spacing_xs = ctx.theme.spacing.xs.0;
                 if rt.tabs.len() == self.slots.len() {
                     for (meta, slot) in rt.tabs.iter_mut().zip(self.slots.iter()) {
                         meta.closable = slot.cached.closable;
@@ -485,6 +526,23 @@ impl PaneTabStrip {
                         })
                         .collect();
                 }
+            }
+            if show_add_changed || force_theme {
+                let (strip_width, show_add_button, spacing_xs, pills) = {
+                    let mut rt = self.runtime.borrow_mut();
+                    rt.show_add_button = config.show_add_button;
+                    rt.spacing_xs = ctx.theme.spacing.xs.0;
+                    let pills: Vec<NodeId> = self.slots.iter().map(|s| s.pill).collect();
+                    (rt.strip_width, rt.show_add_button, rt.spacing_xs, pills)
+                };
+                apply_responsive_tab_widths(
+                    ctx.window,
+                    self.tabs_row,
+                    &pills,
+                    strip_width,
+                    show_add_button,
+                    spacing_xs,
+                );
             }
             return;
         }
@@ -518,15 +576,29 @@ impl PaneTabStrip {
         }
 
         self.slots = next_slots;
-        let mut rt = self.runtime.borrow_mut();
-        rt.config = config.clone();
-        rt.tabs.clear();
-        rt.tabs.extend(self.slots.iter().map(|s| CachedTabMeta {
-            id: s.id.clone(),
-            pill: s.pill,
-            closable: s.cached.closable,
-            preview: s.cached.to_detach_preview(),
-        }));
+        let (strip_width, show_add_button, spacing_xs, pills) = {
+            let mut rt = self.runtime.borrow_mut();
+            rt.config = config.clone();
+            rt.show_add_button = config.show_add_button;
+            rt.spacing_xs = ctx.theme.spacing.xs.0;
+            rt.tabs.clear();
+            rt.tabs.extend(self.slots.iter().map(|s| CachedTabMeta {
+                id: s.id.clone(),
+                pill: s.pill,
+                closable: s.cached.closable,
+                preview: s.cached.to_detach_preview(),
+            }));
+            let pills: Vec<NodeId> = self.slots.iter().map(|s| s.pill).collect();
+            (rt.strip_width, rt.show_add_button, rt.spacing_xs, pills)
+        };
+        apply_responsive_tab_widths(
+            ctx.window,
+            self.tabs_row,
+            &pills,
+            strip_width,
+            show_add_button,
+            spacing_xs,
+        );
     }
 
     fn sync_add_button(&mut self, ctx: &mut UiContext<'_>, config: &PaneTabStripConfig) {
@@ -552,6 +624,80 @@ impl PaneTabStrip {
     }
 }
 
+fn apply_responsive_tab_widths(
+    window: &mut Window,
+    tabs_row: NodeId,
+    pills: &[NodeId],
+    strip_width: Option<f32>,
+    show_add_button: bool,
+    spacing_xs: f32,
+) {
+    let avail_w = strip_width
+        .filter(|w| w.is_finite() && *w > 0.0)
+        .map(|strip_w| {
+            let add_reserved = if show_add_button {
+                ControlSize::Xs.height().0 + spacing_xs
+            } else {
+                0.0
+            };
+            (strip_w - add_reserved).max(0.0)
+        });
+
+    let default_taffy = LayoutStyle::default().taffy;
+    if let Some(current_row) = window.layout_style(tabs_row) {
+        let mut next_row = current_row.clone().flex_shrink(1.0);
+        if pills.len() <= 1 {
+            next_row = next_row.min_width(px(0.0));
+            next_row.taffy.max_size.width = match avail_w {
+                Some(aw) => {
+                    LayoutStyle::default()
+                        .max_size(px(aw), px(0.0))
+                        .taffy
+                        .max_size
+                        .width
+                }
+                None => default_taffy.max_size.width,
+            };
+        } else {
+            next_row.taffy.min_size.width = default_taffy.min_size.width;
+            next_row.taffy.max_size.width = default_taffy.max_size.width;
+        }
+        if next_row != current_row {
+            let _ = window.set_layout_style(tabs_row, next_row);
+        }
+    }
+
+    let is_single = pills.len() <= 1;
+    let pill_min = if is_single {
+        0.0
+    } else {
+        match avail_w {
+            Some(aw) if aw > 0.0 => MULTI_TAB_MIN_WIDTH_PX.min(aw),
+            _ => MULTI_TAB_MIN_WIDTH_PX,
+        }
+    };
+    let pill_max = if is_single {
+        avail_w.map_or(TAB_MAX_WIDTH_PX, |aw| aw.min(TAB_MAX_WIDTH_PX))
+    } else {
+        TAB_MAX_WIDTH_PX
+    };
+
+    for &pill in pills {
+        let Some(current_pill) = window.layout_style(pill) else {
+            continue;
+        };
+        let mut next_pill = current_pill
+            .clone()
+            .flex_shrink(1.0)
+            .min_width(px(pill_min))
+            .max_size(px(pill_max), px(0.0));
+        next_pill.taffy.max_size.height = default_taffy.max_size.height;
+        if next_pill != current_pill {
+            let _ = window.set_layout_style(pill, next_pill);
+        }
+    }
+}
+
 fn make_add_button_spec(config: &PaneTabStripConfig) -> IconButton {
     let tip = config.add_button_tooltip.clone();
     IconButton::new(IconName::Plus, tip.clone())
@@ -559,27 +705,6 @@ fn make_add_button_spec(config: &PaneTabStripConfig) -> IconButton {
         .style(IconButtonStyle::TintOnly)
         .disabled(config.add_button_disabled)
         .tooltip(tip)
-}
-
-fn resolve_pill_colors(theme: &Theme, active: bool, accented: bool) -> (VisualStyle, Color) {
-    let p = theme.palette;
-    if active {
-        (
-            VisualStyle::default()
-                .with_background(p.control)
-                .with_radius(theme.radius.sm),
-            if accented { p.accent } else { p.text_primary },
-        )
-    } else {
-        (
-            VisualStyle::default().with_radius(theme.radius.sm),
-            if accented {
-                p.accent.with_opacity(0.75)
-            } else {
-                p.text_muted
-            },
-        )
-    }
 }
 
 fn tab_label_text_style(theme: &Theme, fg: Color) -> ui::text::shaper::TextStyle {
@@ -638,36 +763,33 @@ fn mount_tab_slot(
     item: &PaneTabItem,
     runtime: &Rc<RefCell<StripRuntimeState>>,
 ) -> TabSlotDom {
-    let (pill_vis, fg) = resolve_pill_colors(&ctx.theme, item.active, item.accented);
-    let tab_h = ControlSize::Xs.height();
-    let pill = ctx.mount_box(
-        tabs_row,
-        LayoutStyle::default()
-            .column()
-            .height(tab_h)
-            .max_size(px(TAB_MAX_WIDTH_PX), tab_h)
-            .flex_shrink(0.0)
-            .justify_between()
-            .overflow_hidden(),
-        pill_vis,
-    );
+    let (pill_vis, fg) = underline_tab_visual(&ctx.theme, item.active, item.accented);
+    let mut pill_lay = underline_tab_item_layout(ControlSize::Xs, true)
+        .flex_shrink(1.0)
+        .min_width(px(0.0))
+        .overflow_hidden()
+        .max_size(px(TAB_MAX_WIDTH_PX), px(0.0));
+    pill_lay.taffy.max_size.height = LayoutStyle::default().taffy.max_size.height;
+    let pill = ctx.mount_box(tabs_row, pill_lay, pill_vis);
     ctx.set_a11y(pill, accesskit::Role::Tab, item.label.clone(), None);
     ctx.window.set_a11y_selected(pill, Some(item.active));
     ctx.set_focusable(pill, FocusPolicy::TabStop);
     ctx.set_cursor(pill, Cursor::Pointer);
+    ctx.window
+        .set_state_style(pill, underline_tab_state_style(&ctx.theme, item.active));
 
-    let row = ctx.mount_box(
-        pill,
-        LayoutStyle::default()
-            .row()
-            .flex_grow(1.0)
-            .min_width(px(0.0))
-            .padding(LogicalEdges::xy(px(6.0), px(0.0)))
-            .align_center()
-            .gap(px(4.0), px(0.0))
-            .overflow_hidden(),
-        VisualStyle::default(),
-    );
+    let mut row_lay = LayoutStyle::default()
+        .row()
+        .width_percent(1.0)
+        .flex_grow(1.0)
+        .min_width(px(0.0))
+        .padding(LogicalEdges::xy(px(6.0), px(0.0)))
+        .align_center()
+        .gap(ctx.theme.spacing.xs, px(0.0))
+        .overflow_hidden()
+        .max_size(px(TAB_MAX_WIDTH_PX), px(0.0));
+    row_lay.taffy.max_size.height = LayoutStyle::default().taffy.max_size.height;
+    let row = ctx.mount_box(pill, row_lay, VisualStyle::default());
     ctx.window.set_pointer_transparent(row, true);
 
     let (dot, dot_visible) = if item.show_dot {
@@ -698,7 +820,10 @@ fn mount_tab_slot(
         row,
         item.label.clone(),
         ts,
-        LayoutStyle::default().flex_shrink(1.0).min_width(px(0.0)),
+        LayoutStyle::default()
+            .flex_grow(1.0)
+            .flex_shrink(1.0)
+            .min_width(px(0.0)),
     );
     ctx.window.set_pointer_transparent(label, true);
 
@@ -710,7 +835,7 @@ fn mount_tab_slot(
     let close_btn = ctx.mount_box(
         row,
         small_btn_layout(item.closable),
-        VisualStyle::default().with_radius(ctx.theme.radius.xs),
+        VisualStyle::default().with_radius(ctx.theme.radius.base),
     );
     ctx.set_cursor(close_btn, Cursor::Pointer);
     let close_colors = IconTintColors::muted(&ctx.theme);
@@ -742,17 +867,11 @@ fn mount_tab_slot(
 
     let underline = ctx.mount_box(
         pill,
-        LayoutStyle::default()
-            .width_percent(1.0)
-            .height(px(1.5))
-            .flex_shrink(0.0),
-        VisualStyle::default().with_background(if item.active {
-            ctx.theme.palette.accent
-        } else {
-            Color::TRANSPARENT
-        }),
+        underline_tab_indicator_layout(),
+        underline_tab_indicator_visual(&ctx.theme, item.active),
     );
     ctx.window.set_pointer_transparent(underline, true);
+    animate_underline_tab_indicator(ctx.window, &ctx.theme, underline, item.active, false);
 
     wire_tab_pill_events(ctx.window, pill, item.id.clone(), Rc::clone(runtime));
 
@@ -783,7 +902,7 @@ fn mount_inline_action(
     let button = ctx.mount_box(
         row,
         small_btn_layout(true),
-        VisualStyle::default().with_radius(ctx.theme.radius.xs),
+        VisualStyle::default().with_radius(ctx.theme.radius.base),
     );
     ctx.set_cursor(button, Cursor::Pointer);
     ctx.set_a11y(
@@ -854,17 +973,41 @@ fn update_tab_slot_in_place(
     let prev = &slot.cached;
     let active_changed = prev.active != next.active;
     let accented_changed = prev.accented != next.accented;
-    let (pill_vis, fg) = resolve_pill_colors(&ctx.theme, next.active, next.accented);
+    let (pill_vis, fg) = underline_tab_visual(&ctx.theme, next.active, next.accented);
 
     if force_theme || active_changed {
+        let rest_bg = pill_vis.background;
         ctx.set_visual_style(slot.pill, pill_vis);
+        ctx.window.set_state_style(
+            slot.pill,
+            underline_tab_state_style(&ctx.theme, next.active),
+        );
+        if active_changed {
+            let cur = ctx.window.node_motion(slot.pill);
+            ctx.window.animate_color(
+                Some(slot.pill),
+                PropertyKind::Fill,
+                cur.fill.unwrap_or(rest_bg),
+                rest_bg,
+                ctx.theme.motion.hover_duration_s,
+                Easing::EaseOut,
+                RepeatMode::Once,
+                0.0,
+            );
+        } else {
+            ctx.window
+                .clear_motion_property(slot.pill, PropertyKind::Fill);
+        }
         ctx.set_visual_style(
             slot.underline,
-            VisualStyle::default().with_background(if next.active {
-                ctx.theme.palette.accent
-            } else {
-                Color::TRANSPARENT
-            }),
+            underline_tab_indicator_visual(&ctx.theme, next.active),
+        );
+        animate_underline_tab_indicator(
+            ctx.window,
+            &ctx.theme,
+            slot.underline,
+            next.active,
+            active_changed && next.active,
         );
     }
     if active_changed {
@@ -967,7 +1110,7 @@ fn update_tab_slot_in_place(
                 if force_theme {
                     ctx.set_visual_style(
                         dom.button,
-                        VisualStyle::default().with_radius(ctx.theme.radius.xs),
+                        VisualStyle::default().with_radius(ctx.theme.radius.base),
                     );
                 }
                 if dom.tooltip != act.tooltip {
@@ -998,7 +1141,7 @@ fn update_tab_slot_in_place(
     if force_theme {
         ctx.set_visual_style(
             slot.close_btn,
-            VisualStyle::default().with_radius(ctx.theme.radius.xs),
+            VisualStyle::default().with_radius(ctx.theme.radius.base),
         );
         let close_colors = IconTintColors::muted(&ctx.theme);
         Icon::new(IconName::Close)
@@ -1019,9 +1162,10 @@ fn update_tab_slot_in_place(
 }
 
 fn is_inside_strip_band(window: &Window, strip_root: NodeId, pos: LogicalPoint) -> bool {
-    let Some(rect) = window.node_geometry(strip_root).map(|g| g.world_rect) else {
+    if window.node_geometry(strip_root).is_none() {
         return true;
-    };
+    }
+    let rect = window.node_screen_rect(strip_root);
     let x = pos.x.value();
     let y = pos.y.value();
     let rx = rect.origin.x.value();
@@ -1039,6 +1183,7 @@ fn compute_reorder_target(
     from_index: usize,
     pointer_x: f32,
     strip_origin_x: f32,
+    scroll_box_w: f32,
 ) -> (usize, f32) {
     let n = cached_bounds.len();
     if n <= 1 {
@@ -1064,7 +1209,8 @@ fn compute_reorder_target(
     } else {
         (cached_bounds[ins_slot - 1].2 + cached_bounds[ins_slot].0) * 0.5 - 1.0
     };
-    let local_x = (indicator_world_x - strip_origin_x).max(0.0);
+    let max_x = (scroll_box_w - REORDER_INDICATOR_WIDTH_PX).max(0.0);
+    let local_x = (indicator_world_x - strip_origin_x).clamp(0.0, max_x);
     (to_index, local_x)
 }
 
@@ -1119,6 +1265,7 @@ fn wire_tab_pill_events(
         RoutedEvent::PointerMove { position, .. } => {
             let mut st = runtime.borrow_mut();
             let strip_root = st.strip_root;
+            let scroll_box = st.scroll_box;
             let indicator = st.reorder_indicator;
             let can_detach = st.can_detach_current();
             let allow_reorder = st.config.allow_reorder;
@@ -1161,11 +1308,13 @@ fn wire_tab_pill_events(
                 if !in_band && can_detach {
                     transition_to_detach = Some((*start_pos, tab_count > 1));
                 } else {
+                    let scroll_box_w = win.node_screen_rect(scroll_box).size.width.value();
                     let (next_target, local_x) = compute_reorder_target(
                         cached_bounds,
                         *from_index,
                         position.x.value(),
                         *strip_origin_x,
+                        scroll_box_w,
                     );
                     *target_index = next_target;
                     win.set_motion_scalar(indicator, PropertyKind::TranslateX, local_x);
@@ -1179,18 +1328,16 @@ fn wire_tab_pill_events(
             }
 
             if let Some((start_pos, from_index)) = transition_to_reorder {
-                let strip_origin_x = win
-                    .node_geometry(st.strip_root)
-                    .map_or(0.0, |g| g.world_rect.origin.x.value());
+                let strip_origin_x = win.node_screen_rect(st.strip_root).origin.x.value();
+                let scroll_box_w = win.node_screen_rect(st.scroll_box).size.width.value();
                 let cached_bounds: Vec<(f32, f32, f32)> = st
                     .tabs
                     .iter()
                     .map(|m| {
-                        win.node_geometry(m.pill).map_or((0.0, 0.0, 0.0), |g| {
-                            let l = g.world_rect.origin.x.value();
-                            let w = g.world_rect.size.width.value();
-                            (l, l + w * 0.5, l + w)
-                        })
+                        let r = win.node_screen_rect(m.pill);
+                        let l = r.origin.x.value();
+                        let w = r.size.width.value();
+                        (l, l + w * 0.5, l + w)
                     })
                     .collect();
                 let (target_index, local_x) = compute_reorder_target(
@@ -1198,6 +1345,7 @@ fn wire_tab_pill_events(
                     from_index,
                     position.x.value(),
                     strip_origin_x,
+                    scroll_box_w,
                 );
                 let indicator = st.reorder_indicator;
                 win.set_motion_scalar(indicator, PropertyKind::TranslateX, local_x);
@@ -1247,8 +1395,8 @@ fn wire_tab_pill_events(
             match st.drag.take() {
                 Some(StripDragState::Pending { pill, .. }) => {
                     win.release_pointer(pill);
-                    let hit = win.node_geometry(pill).is_none_or(|g| {
-                        let r = g.world_rect;
+                    let hit = win.node_geometry(pill).is_none_or(|_| {
+                        let r = win.node_screen_rect(pill);
                         let x = position.x.value();
                         let y = position.y.value();
                         x >= r.origin.x.value()

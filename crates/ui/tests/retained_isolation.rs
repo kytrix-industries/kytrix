@@ -7,7 +7,7 @@ use ui::{
     controls::{
         button::{SegmentedControl, SegmentedOption},
         feedback::{AlertBanner, AlertTone, Badge, BadgeTone, ProgressBar, RatioBar, Spinner},
-        tabs::{TabBar, TabItem, TabStyle},
+        tabs::{TabBar, TabItem},
         toggle::{CheckState, Checkbox, Switch},
     },
     finance::gauge::ArcGauge,
@@ -82,7 +82,6 @@ fn retained_controls_preserve_sibling_spinner_damage_rect_and_zero_batch_rebuild
                 vec![TabItem::new("t0", "Overview"), TabItem::new("t1", "Logs")],
                 0,
             )
-            .style(TabStyle::Underline)
             .mount_with(&mut ctx, root, |_| {});
             let pane0 = ctx.mount_box(
                 root,

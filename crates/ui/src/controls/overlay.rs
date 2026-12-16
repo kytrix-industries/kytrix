@@ -88,7 +88,7 @@ impl Popover {
         build_content: impl FnOnce(&mut UiContext<'_>, NodeId),
     ) -> PersistentHoverCardHandle {
         let sp = ctx.theme.spacing;
-        let pad = self.padding.unwrap_or_else(|| LogicalEdges::all(sp.md));
+        let pad = self.padding.unwrap_or_else(|| LogicalEdges::all(sp.sm));
         let mut lay = ls()
             .column()
             .absolute()
@@ -150,7 +150,7 @@ impl Popover {
             offset: self.offset,
             margin: self.margin,
         };
-        let pad = self.padding.unwrap_or_else(|| LogicalEdges::all(sp.md));
+        let pad = self.padding.unwrap_or_else(|| LogicalEdges::all(sp.sm));
         let mut lay = ls()
             .column()
             .absolute()
@@ -365,7 +365,7 @@ impl HoverCard {
         build_content: impl FnOnce(&mut UiContext<'_>, NodeId),
     ) -> PersistentHoverCardHandle {
         let sp = ctx.theme.spacing;
-        let pad = self.padding.unwrap_or_else(|| LogicalEdges::all(sp.md));
+        let pad = self.padding.unwrap_or_else(|| LogicalEdges::all(sp.sm));
         let mut lay = ls()
             .column()
             .absolute()
@@ -414,7 +414,7 @@ impl HoverCard {
         };
         let origin =
             placement.compute_origin(crate::math::LogicalSize::new(px(est_w), px(120.0)), vp);
-        let pad = self.padding.unwrap_or_else(|| LogicalEdges::all(sp.md));
+        let pad = self.padding.unwrap_or_else(|| LogicalEdges::all(sp.sm));
         let mut lay = ls()
             .column()
             .absolute()
@@ -645,7 +645,7 @@ impl ModalShell {
             row_c(sp.sm.0)
                 .width_percent(1.0)
                 .height(ch.modal_header)
-                .padding(LogicalEdges::xy(sp.lg, px(0.0)))
+                .padding(LogicalEdges::xy(sp.md, px(0.0)))
                 .justify_between()
                 .flex_shrink(0.0),
         );
@@ -678,7 +678,7 @@ impl ModalShell {
         let body = ctx.mount_box_plain(
             panel,
             col_w(sp.md.0)
-                .padding(LogicalEdges::all(sp.lg))
+                .padding(LogicalEdges::all(sp.md))
                 .flex_grow(1.0)
                 .min_height(px(0.0)),
         );
@@ -688,7 +688,7 @@ impl ModalShell {
                 panel,
                 row_w(sp.sm.0)
                     .height(ch.modal_footer)
-                    .padding(LogicalEdges::xy(sp.lg, px(0.0)))
+                    .padding(LogicalEdges::xy(sp.md, px(0.0)))
                     .align_center()
                     .justify_end()
                     .flex_shrink(0.0),

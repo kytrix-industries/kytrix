@@ -13,7 +13,7 @@ use ui::{
         navigation::ScrollArea,
         overlay::{ConfirmDialog, HoverCard, Popover},
         select::{Combobox, Select, SelectOption, SelectTone},
-        tabs::{TabBar, TabItem, TabStyle},
+        tabs::{TabBar, TabItem},
         toggle::{CheckState, Checkbox, Switch},
         virtual_list::{VirtualList, VirtualListModel},
     },
@@ -41,7 +41,7 @@ fn buttons_icon_buttons_segmented_and_feedback_full_coverage() {
     let win = app
         .create_window(
             "btn-feedback-cov",
-            LogicalSize::new(px(720.0), px(640.0)),
+            LogicalSize::new(px(720.0), px(1280.0)),
             ScaleFactor::ONE,
         )
         .expect("window");
@@ -232,13 +232,13 @@ fn menu_tabs_select_and_virtual_list_full_coverage() {
         );
 
         TabBar::new(vec![TabItem::new("one", "One")], 0)
-            .style(TabStyle::Segmented)
+            .size(ControlSize::Xs)
             .mount_with(&mut ctx, root, |_| {});
         TabBar::new(vec![TabItem::new("a", "A"), TabItem::new("b", "B")], 0)
-            .style(TabStyle::CompactPanel)
+            .flush_bottom(true)
             .mount(&mut ctx, root);
         TabBar::new(vec![TabItem::new("a", "A"), TabItem::new("b", "B")], 1)
-            .style(TabStyle::Segmented)
+            .disabled(true)
             .mount(&mut ctx, root);
         let t_nodes = TabBar::new(
             vec![
@@ -248,7 +248,6 @@ fn menu_tabs_select_and_virtual_list_full_coverage() {
             ],
             1,
         )
-        .style(TabStyle::Underline)
         .mount_with(&mut ctx, root, move |i| tp.borrow_mut().push(i))
         .tabs()
         .to_vec();
@@ -645,7 +644,7 @@ fn navigation_overlays_toggles_and_markdown_full_coverage() {
         ctx.window.remove_node(et_root);
 
         let mut seg_tabs = TabBar::new(vec![TabItem::new("x", "X"), TabItem::new("y", "Y")], 0)
-            .style(TabStyle::Segmented)
+            .flush_bottom(true)
             .mount(&mut ctx, root);
         assert!(seg_tabs.set_active(ctx.window, 1, &theme));
         assert_eq!(seg_tabs.active(), 1);
@@ -1083,11 +1082,15 @@ fn segmented_control_icon_and_custom_segments_zero_layout_and_a11y() {
 
         let dim_xs = ControlSize::Xs.height().0;
         let dim_sm = ControlSize::Sm.height().0;
+        let inner_xs = dim_xs - theme.spacing.xxs.0 * 2.0;
+        let inner_sm = dim_sm - theme.spacing.xxs.0 * 2.0;
+        assert!((w.node_screen_rect(icon_seg.root()).size.height.0 - dim_xs).abs() <= 0.5);
+        assert!((w.node_screen_rect(custom_seg.root()).size.height.0 - dim_sm).abs() <= 0.5);
         for (idx, &btn) in icon_seg.buttons().iter().enumerate() {
             assert_eq!(w.a11y_role(btn), Some(accesskit::Role::RadioButton));
             let r = w.node_screen_rect(btn);
-            assert!((r.size.width.0 - dim_xs).abs() <= 0.5);
-            assert!((r.size.height.0 - dim_xs).abs() <= 0.5);
+            assert!((r.size.width.0 - inner_xs).abs() <= 0.5);
+            assert!((r.size.height.0 - inner_xs).abs() <= 0.5);
             let expected_tip = ["Grid tip", "Layers tip", "Flame tip"][idx];
             assert_eq!(w.tooltip(btn), Some(expected_tip));
             let ic = w.first_child(btn).expect("icon child");
@@ -1097,15 +1100,15 @@ fn segmented_control_icon_and_custom_segments_zero_layout_and_a11y() {
                 if idx == 0 {
                     theme.palette.text_primary
                 } else {
-                    theme.palette.text_secondary
+                    theme.palette.text_muted
                 }
             );
         }
         for (idx, &btn) in custom_seg.buttons().iter().enumerate() {
             assert_eq!(w.a11y_role(btn), Some(accesskit::Role::RadioButton));
             let r = w.node_screen_rect(btn);
-            assert!((r.size.width.0 - dim_sm).abs() <= 0.5);
-            assert!((r.size.height.0 - dim_sm).abs() <= 0.5);
+            assert!((r.size.width.0 - inner_sm).abs() <= 0.5);
+            assert!((r.size.height.0 - inner_sm).abs() <= 0.5);
             assert_eq!(w.first_child(btn), Some(custom_bars[idx]));
         }
     }
@@ -1150,9 +1153,16 @@ fn segmented_control_icon_and_custom_segments_zero_layout_and_a11y() {
     {
         let w = app.window(win).unwrap();
         assert_eq!(icon_seg.selected(), 2);
+        let icon_capsule = w.first_child(icon_seg.root()).unwrap();
         assert_eq!(
-            w.visual_style(icon_seg.buttons()[2]).unwrap().background,
+            w.visual_style(icon_capsule).unwrap().background,
             theme.palette.control
+        );
+        assert!(
+            w.visual_style(icon_seg.buttons()[2])
+                .unwrap()
+                .background
+                .is_transparent()
         );
         assert!(
             w.visual_style(icon_seg.buttons()[0])
@@ -1162,18 +1172,22 @@ fn segmented_control_icon_and_custom_segments_zero_layout_and_a11y() {
         );
         let ic0 = w.first_child(icon_seg.buttons()[0]).unwrap();
         let ic2 = w.first_child(icon_seg.buttons()[2]).unwrap();
-        assert_eq!(
-            w.image_content(ic0).unwrap().tint,
-            theme.palette.text_secondary
-        );
+        assert_eq!(w.image_content(ic0).unwrap().tint, theme.palette.text_muted);
         assert_eq!(
             w.image_content(ic2).unwrap().tint,
             theme.palette.text_primary
         );
         assert_eq!(custom_seg.selected(), 0);
+        let custom_capsule = w.first_child(custom_seg.root()).unwrap();
         assert_eq!(
-            w.visual_style(custom_seg.buttons()[0]).unwrap().background,
+            w.visual_style(custom_capsule).unwrap().background,
             theme.palette.control
+        );
+        assert!(
+            w.visual_style(custom_seg.buttons()[0])
+                .unwrap()
+                .background
+                .is_transparent()
         );
         assert!(
             w.visual_style(custom_seg.buttons()[1])

@@ -590,7 +590,7 @@ fn mount_event_card_row(
     let visual = if is_selected {
         VisualStyle::default()
             .with_background(palette.accent_soft)
-            .with_radius(ui.theme.radius.sm)
+            .with_radius(ui.theme.radius.base)
             .with_border(px(1.0), palette.accent_border)
     } else {
         ui.theme.surface_visual(SurfaceRole::FlatRow)

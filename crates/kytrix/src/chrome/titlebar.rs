@@ -5,7 +5,7 @@ use smol_str::{SmolStr, format_smolstr};
 use ui::{
     app::Window,
     color::Color,
-    controls::button::{ButtonTone, IconButton, IconButtonHandle},
+    controls::button::{IconButton, IconButtonHandle, IconButtonStyle},
     kit::{
         context::UiContext,
         icon::{Icon, IconName},
@@ -19,9 +19,10 @@ use ui::{
     tree::{FocusPolicy, NodeId},
 };
 
-pub const TITLEBAR_HEIGHT: f32 = 36.0;
-pub const TITLEBAR_INSET_X_PX: f32 = 6.0;
-pub const TITLEBAR_TRIGGER_HEIGHT: f32 = 24.0;
+pub const TITLEBAR_HEIGHT: f32 = 40.0;
+pub const TITLEBAR_INSET_X_PX: f32 = 4.0;
+pub const TITLEBAR_TRIGGER_HEIGHT: f32 = ControlSize::Md.height().0;
+const TITLEBAR_WIN_BTN_W: f32 = 38.0;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum TitleBarAction {
@@ -76,14 +77,14 @@ impl TitleBar {
     pub fn mount(window: &mut Window, parent: NodeId, theme: &Arc<Theme>) -> Self {
         let mut ctx = UiContext::new(window, Arc::clone(theme));
         let actions: Rc<RefCell<Vec<TitleBarAction>>> = Rc::new(RefCell::new(Vec::new()));
-        let root = ctx.mount_surface(
+        let root = ctx.mount_box(
             parent,
-            SurfaceRole::ShellBar,
             LayoutStyle::default()
                 .column()
                 .width_percent(1.0)
                 .height(theme.chrome.titlebar)
                 .flex_shrink(0.0),
+            VisualStyle::default(),
         );
         let content_slot = ctx.mount_box(
             root,
@@ -123,11 +124,11 @@ impl TitleBar {
             left_cluster,
             LayoutStyle::default()
                 .row()
-                .height(ControlSize::Xs.height())
-                .max_size(px(188.0), ControlSize::Xs.height())
-                .padding(LogicalEdges::xy(ControlSize::Xs.pad_x(), px(0.0)))
+                .height(ControlSize::Md.height())
+                .max_size(px(220.0), ControlSize::Md.height())
+                .padding(LogicalEdges::xy(ControlSize::Md.pad_x(), px(0.0)))
                 .align_center()
-                .gap(theme.spacing.xs, px(0.0))
+                .gap(theme.spacing.sm, px(0.0))
                 .overflow_hidden(),
             trigger_surface_visual(theme, false),
         );
@@ -156,10 +157,10 @@ impl TitleBar {
             center_cluster,
             LayoutStyle::default()
                 .row()
-                .height(ControlSize::Xs.height())
-                .padding(LogicalEdges::xy(ControlSize::Xs.pad_x(), px(0.0)))
+                .height(ControlSize::Md.height())
+                .padding(LogicalEdges::xy(ControlSize::Md.pad_x(), px(0.0)))
                 .align_center()
-                .gap(theme.spacing.xs, px(0.0))
+                .gap(theme.spacing.sm, px(0.0))
                 .flex_shrink(0.0),
             trigger_surface_visual(theme, false),
         );
@@ -194,7 +195,7 @@ impl TitleBar {
                 .row()
                 .align_center()
                 .padding(LogicalEdges::new(px(0.0), px(0.0), px(0.0), px(0.0)))
-                .gap(px(4.0), px(0.0))
+                .gap(px(0.0), px(0.0))
                 .flex_shrink(0.0),
             VisualStyle::default(),
         );
@@ -245,7 +246,7 @@ impl TitleBar {
             .is_none_or(|old| old.state.macos_insets != state.macos_insets);
 
         if theme_changed {
-            ctx.set_visual_style(self.root, theme.surface_visual(SurfaceRole::ShellBar));
+            ctx.set_visual_style(self.root, VisualStyle::default());
         }
 
         if insets_changed {
@@ -258,6 +259,11 @@ impl TitleBar {
                 TITLEBAR_INSET_X_PX
             } else {
                 0.0
+            };
+            let right_gap = if state.macos_insets {
+                theme.spacing.xs
+            } else {
+                px(0.0)
             };
             ctx.set_layout_style(
                 self.left_cluster,
@@ -273,7 +279,7 @@ impl TitleBar {
                     .row()
                     .align_center()
                     .padding(LogicalEdges::new(px(0.0), px(0.0), px(right_pad), px(0.0)))
-                    .gap(px(4.0), px(0.0))
+                    .gap(right_gap, px(0.0))
                     .flex_shrink(0.0),
             );
         }
@@ -323,29 +329,39 @@ impl TitleBar {
             self.close_button = None;
 
             if let Some(badge) = &state.update_badge {
-                mount_update_badge(&mut ctx, self.right_cluster, theme, badge, &self.actions);
+                mount_update_badge(
+                    &mut ctx,
+                    self.right_cluster,
+                    theme,
+                    badge,
+                    state.macos_insets,
+                    &self.actions,
+                );
             }
 
             let q_settings = Rc::clone(&self.actions);
             let settings_btn = IconButton::new(IconName::Settings, tr.text("window.settings"))
+                .style(IconButtonStyle::TintOnly)
                 .size(ControlSize::Xs)
-                .tone(ButtonTone::Ghost)
                 .active(state.settings_open)
                 .mount_with(&mut ctx, self.right_cluster, move || {
                     q_settings.borrow_mut().push(TitleBarAction::OpenSettings);
                 });
+            if !state.macos_insets {
+                ctx.set_layout_style(
+                    settings_btn.root(),
+                    LayoutStyle::default()
+                        .row()
+                        .width(px(TITLEBAR_WIN_BTN_W))
+                        .height(px(TITLEBAR_HEIGHT))
+                        .align_center()
+                        .justify_center()
+                        .flex_shrink(0.0),
+                );
+            }
             self.settings_button = Some(settings_btn);
 
             if !state.macos_insets {
-                ctx.mount_box(
-                    self.right_cluster,
-                    LayoutStyle::default()
-                        .width(px(1.0))
-                        .height(px(14.0))
-                        .margin(LogicalEdges::xy(px(4.0), px(0.0)))
-                        .flex_shrink(0.0),
-                    VisualStyle::default().with_background(p.divider),
-                );
                 let win_controls = ctx.mount_box(
                     self.right_cluster,
                     LayoutStyle::default()
@@ -476,11 +492,11 @@ fn mount_workspace_pill_contents(
 ) {
     let p = theme.palette;
     Icon::new(IconName::Layers)
-        .size(IconSize::Xs.px())
+        .size(IconSize::Sm.px())
         .color(p.text_secondary)
         .mount(ctx, pill);
     let name_style = theme
-        .text_style(TextRole::CompactLabel, p.text_primary)
+        .text_style(TextRole::ControlLabel, p.text_primary)
         .with_wrap(TextWrap::NoWrap)
         .with_overflow(TextOverflow::Ellipsis)
         .with_max_lines(Some(1));
@@ -525,7 +541,7 @@ fn mount_venues_trigger_contents(
         .unwrap_or_else(|| SmolStr::new_static("Markets"));
     let count = format_smolstr!("{}/{}", state.loaded_venues, state.total_venues);
     let title_style = theme
-        .text_style(TextRole::CompactLabel, p.text_primary)
+        .text_style(TextRole::ControlLabel, p.text_primary)
         .with_wrap(TextWrap::NoWrap);
     ctx.mount_text_styled(
         pill,
@@ -534,7 +550,7 @@ fn mount_venues_trigger_contents(
         LayoutStyle::default().flex_shrink(0.0),
     );
     let count_style = theme
-        .text_style(TextRole::NumericCompact, p.text_secondary)
+        .text_style(TextRole::Numeric, p.text_secondary)
         .with_wrap(TextWrap::NoWrap);
     ctx.mount_text_styled(
         pill,
@@ -559,22 +575,29 @@ fn mount_update_badge(
     parent: NodeId,
     theme: &Theme,
     badge_label: &SmolStr,
+    macos_insets: bool,
     actions: &Rc<RefCell<Vec<TitleBarAction>>>,
 ) {
     let p = theme.palette;
+    let margin_right = if macos_insets {
+        px(0.0)
+    } else {
+        theme.spacing.xs
+    };
     let pill = ctx.mount_box(
         parent,
         LayoutStyle::default()
             .row()
             .height(ControlSize::Xs.height())
             .padding(LogicalEdges::xy(ControlSize::Xs.pad_x(), px(0.0)))
+            .margin(LogicalEdges::new(px(0.0), px(0.0), margin_right, px(0.0)))
             .align_center()
             .gap(theme.spacing.xs, px(0.0))
             .flex_shrink(0.0),
         VisualStyle::default()
             .with_background(p.info_soft)
             .with_border(px(1.0), p.info_border)
-            .with_radius(theme.radius.sm),
+            .with_radius(theme.radius.base),
     );
     ctx.set_cursor(pill, Cursor::Pointer);
     ctx.set_focusable(pill, FocusPolicy::TabStop);
@@ -614,7 +637,7 @@ fn mount_window_control(
         parent,
         LayoutStyle::default()
             .row()
-            .width(px(38.0))
+            .width(px(TITLEBAR_WIN_BTN_W))
             .height_percent(1.0)
             .align_center()
             .justify_center()
@@ -669,7 +692,8 @@ mod tests {
     };
 
     use super::{
-        TITLEBAR_HEIGHT, TITLEBAR_INSET_X_PX, TITLEBAR_TRIGGER_HEIGHT, TitleBar, TitleBarState,
+        TITLEBAR_HEIGHT, TITLEBAR_INSET_X_PX, TITLEBAR_TRIGGER_HEIGHT, TITLEBAR_WIN_BTN_W,
+        TitleBar, TitleBarState,
     };
     use crate::brand::BrandAsset;
 
@@ -793,7 +817,10 @@ mod tests {
                         "{label}@{width}x{scale_val}: ws left={} expected={expected_left}",
                         ws_rect.origin.x.0
                     );
-                    let tol = 1.0 / scale.value();
+                    assert_eq!(TITLEBAR_HEIGHT, 40.0);
+                    assert_eq!(TITLEBAR_INSET_X_PX, 4.0);
+                    assert_eq!(TITLEBAR_TRIGGER_HEIGHT, 32.0);
+                    let tol = 1.0 / scale.value() + 0.01;
                     let ws_top_gap = ws_rect.origin.y.0;
                     let ws_bottom_gap =
                         TITLEBAR_HEIGHT - (ws_rect.origin.y.0 + ws_rect.size.height.0);
@@ -807,6 +834,20 @@ mod tests {
                             && (ws_bottom_gap - TITLEBAR_INSET_X_PX).abs() <= tol,
                         "{label}@{width}x{scale_val}: ws vertical gaps top={ws_top_gap} bottom={ws_bottom_gap} expected={TITLEBAR_INSET_X_PX}"
                     );
+                    let ws_children = win.children(ws_node);
+                    assert_eq!(ws_children.len(), 3);
+                    let ws_leading_rect = win.node_rect(ws_children[0]).expect("ws icon rect");
+                    assert!(
+                        (ws_leading_rect.size.width.0 - 16.0).abs() <= tol
+                            && (ws_leading_rect.size.height.0 - 16.0).abs() <= tol,
+                        "{label}@{width}x{scale_val}: ws leading icon must be 16x16, got {ws_leading_rect:?}"
+                    );
+                    let ws_chevron_rect = win.node_rect(ws_children[2]).expect("ws chevron rect");
+                    assert!(
+                        (ws_chevron_rect.size.width.0 - 12.0).abs() <= tol
+                            && (ws_chevron_rect.size.height.0 - 12.0).abs() <= tol,
+                        "{label}@{width}x{scale_val}: ws chevron must be 12x12, got {ws_chevron_rect:?}"
+                    );
                     if !macos_insets {
                         let tb_dev = win.snapped_device_rect(bar.root_node()).expect("tb dev");
                         let ws_dev = win.snapped_device_rect(ws_node).expect("ws dev");
@@ -819,6 +860,19 @@ mod tests {
                                 && dev_top.abs_diff(dev_bottom) <= 1,
                             "{label}@{width}x{scale_val}: physical margins left={dev_left} top={dev_top} bottom={dev_bottom}"
                         );
+                        for btn in [
+                            bar.settings_button_node().expect("settings"),
+                            bar.minimize_button_node().expect("minimize"),
+                            bar.maximize_button_node().expect("maximize"),
+                            bar.close_button_node().expect("close"),
+                        ] {
+                            let br = win.node_geometry(btn).expect("win btn geom").world_rect;
+                            assert!(
+                                (br.size.width.0 - TITLEBAR_WIN_BTN_W).abs() <= tol
+                                    && (br.size.height.0 - TITLEBAR_HEIGHT).abs() <= tol,
+                                "{label}@{width}x{scale_val}: right button {br:?} expected {TITLEBAR_WIN_BTN_W}x{TITLEBAR_HEIGHT}"
+                            );
+                        }
                     }
                     if macos_insets {
                         let settings_rect = win
@@ -830,6 +884,12 @@ mod tests {
                             (settings_right - (width - TITLEBAR_INSET_X_PX)).abs() <= 1.0,
                             "{label}@{width}x{scale_val}: settings right={settings_right} expected={}",
                             width - TITLEBAR_INSET_X_PX
+                        );
+                        assert!(
+                            (settings_rect.size.width.0 - 24.0).abs() <= tol
+                                && (settings_rect.size.height.0 - 24.0).abs() <= tol
+                                && (settings_rect.origin.y.0 - 8.0).abs() <= tol,
+                            "{label}@{width}x{scale_val}: macOS settings button {settings_rect:?} must be 24x24 centered vertically"
                         );
                     }
 
@@ -867,6 +927,18 @@ mod tests {
                     let left_cluster = win.children(content_children[0])[0];
                     let center_cluster = content_children[1];
                     let right_cluster = win.children(content_children[2])[1];
+                    if badge.is_some() {
+                        let badge_node = win.children(right_cluster)[0];
+                        let badge_rect = win
+                            .node_geometry(badge_node)
+                            .expect("badge geom")
+                            .world_rect;
+                        assert!(
+                            (badge_rect.size.height.0 - 24.0).abs() <= tol
+                                && (badge_rect.origin.y.0 - 8.0).abs() <= tol,
+                            "{label}@{width}x{scale_val}: update badge {badge_rect:?} must be 24px tall and centered vertically"
+                        );
+                    }
                     for &drag in &drag_nodes {
                         let dr = win.node_geometry(drag).expect("drag geom").world_rect;
                         assert!(

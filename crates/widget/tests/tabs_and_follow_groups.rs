@@ -1552,9 +1552,28 @@ fn tab_strip_brand_icons_tinting_active_coins_button_max_width_and_catalog_sync(
 
     {
         let w = headless.window(win).expect("win");
+        let row_rect = w.node_geometry(tabs_row).expect("tabs_row rect").world_rect;
+        assert!((row_rect.size.height.0 - 31.0).abs() <= 0.5);
         let children = w.children(tabs_row);
         assert_eq!(children.len(), 6);
         for (idx, &pill) in children.iter().enumerate() {
+            let pill_rect = w.node_geometry(pill).expect("pill rect").world_rect;
+            assert!((pill_rect.size.height.0 - 31.0).abs() <= 0.5);
+            assert!(
+                ((pill_rect.origin.y.0 + pill_rect.size.height.0)
+                    - (row_rect.origin.y.0 + row_rect.size.height.0))
+                    .abs()
+                    <= 0.5
+            );
+            let ind = *w.children(pill).last().expect("tab underline indicator");
+            let ind_rect = w.node_geometry(ind).expect("ind rect").world_rect;
+            assert!((ind_rect.size.height.0 - 2.0).abs() <= 0.5);
+            assert!(
+                ((ind_rect.origin.y.0 + ind_rect.size.height.0)
+                    - (pill_rect.origin.y.0 + pill_rect.size.height.0))
+                    .abs()
+                    <= 0.5
+            );
             let imgs = collect_descendant_images(w, pill);
             let coins_btn = find_button_by_icon(w, pill, IconName::Coins);
             let close_btn = find_button_by_icon(w, pill, IconName::Close).expect("close btn");
@@ -2464,4 +2483,754 @@ fn plain_header_widgets_render_zero_default_title_and_schema_v2_quarantines_v1()
     assert_eq!(recovered.document.schema_version, WORKSPACES_SCHEMA_VERSION);
     let quarantined = recovered.recovery.expect("recovery info").backup_path;
     assert!(quarantined.exists());
+}
+
+#[test]
+fn tab_strip_single_tab_staged_compression_and_ultra_narrow_clipping() {
+    use parking_lot::Mutex;
+    use ui::{
+        event::{InputKind, Modifiers, PointerButton},
+        math::LogicalPoint,
+    };
+    use widget::{
+        services::{InstrumentPickerRequest, PickerHandle},
+        test_support::assertions::{assert_contained_within, assert_non_zero_area},
+    };
+
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .expect("rt");
+    let mut headless = HeadlessApp::new(HeadlessBackend::Auto);
+    let win = headless
+        .create_window(
+            "single-tab-compression",
+            LogicalSize::new(px(1200.0), px(600.0)),
+            ScaleFactor::ONE,
+        )
+        .expect("win");
+    let theme = ThemeSignal::new(headless.reactive_mut(), ThemeConfig::default());
+    let mut host = WidgetHost::new(
+        headless.reactive_mut(),
+        rt.handle().clone(),
+        Dispatcher::new(),
+        theme,
+        test_translate(),
+    );
+    host.set_instrument_formatter(|s| s.listing.symbol.clone());
+
+    let picked_requests: Arc<Mutex<Vec<InstrumentPickerRequest>>> =
+        Arc::new(Mutex::new(Vec::new()));
+    let req_log = Arc::clone(&picked_requests);
+    host.set_instrument_picker(move |req, _cb| {
+        req_log.lock().push(req);
+        PickerHandle::noop()
+    });
+
+    let mut registry = WidgetRegistry::new();
+    registry.register_widget::<MockCandle>().expect("candle");
+
+    let canvas = {
+        let th = host.current_theme(headless.reactive());
+        let mut ui = UiContext::new(headless.window_mut(win).expect("win"), th);
+        CanvasRoot::mount(&mut ui, LayoutStyle::default().column())
+    };
+    let p_id = PaneId::new_static("p-single");
+    let t_id = TabId::new_static("t-single");
+    let sel_long = InstrumentSelection::new(ListingKey::new(
+        VenueRoute::new_static(VenueId::Binance, "usd-m-perp"),
+        "SUPER_LONG_SINGLE_TAB_INSTRUMENT_LABEL_FOR_TRUNCATION",
+    ));
+    let cfg = InstrumentTabsConfig {
+        tabs: vec![InstrumentTabEntry {
+            id: t_id.clone(),
+            selection: Some(sel_long),
+            pinned: true,
+            config: TabCfg::default(),
+        }],
+        active_tab: 0,
+    };
+    let doc = WorkspacesDocument {
+        schema_version: WORKSPACES_SCHEMA_VERSION,
+        active: Some(WorkspaceId::new_static("ws-single")),
+        entries: vec![WorkspaceEntry {
+            id: WorkspaceId::new_static("ws-single"),
+            name: SmolStr::new_static("Single"),
+            layout: WorkspaceLayout::Pane {
+                pane: PaneSpec {
+                    id: p_id.clone(),
+                    content: PaneContentSpec::Widget {
+                        widget_id: SmolStr::new_static("test.candle"),
+                        config: Some(VersionedWidgetConfig::encode(&cfg).expect("cfg")),
+                    },
+                    follow_group: None,
+                },
+            },
+        }],
+        widget_defaults: Default::default(),
+    };
+    let mut manager = {
+        let (window, reactive) = headless.window_and_reactive_mut(win).expect("win");
+        WorkspaceManager::mount(
+            window,
+            reactive,
+            canvas,
+            doc,
+            &registry,
+            &host,
+            FollowMissingTabPolicy::PreviewSlot,
+        )
+    };
+    headless.step_window(win, 16.0).expect("step");
+
+    let find_label = |w: &ui::app::Window, pill: NodeId| -> Option<NodeId> {
+        let mut stack = vec![pill];
+        while let Some(node) = stack.pop() {
+            if w.text_content(node).is_some() {
+                return Some(node);
+            }
+            for &ch in w.children(node).iter().rev() {
+                stack.push(ch);
+            }
+        }
+        None
+    };
+
+    let find_brand_icon = |w: &ui::app::Window, pill: NodeId| -> Option<NodeId> {
+        let mut stack = vec![pill];
+        while let Some(node) = stack.pop() {
+            if let Some(img) = w.image_content(node)
+                && img.resource_id == IconName::BrandBinance.resource_id()
+            {
+                return Some(node);
+            }
+            for &ch in w.children(node).iter().rev() {
+                stack.push(ch);
+            }
+        }
+        None
+    };
+
+    let (wide_label_w, wide_pill_w) = {
+        let strip = manager
+            .stage()
+            .pane_widget_ref::<MockCandle>(&p_id)
+            .expect("w")
+            .tab_strip();
+        let w = headless.window(win).expect("win");
+        let pill = strip.tab_node(&t_id).expect("pill");
+        let scroll_box = strip.scroll_box();
+        let add_btn = strip.add_button_node();
+        assert_eq!(w.scroll_max_offset(scroll_box).x.0, 0.0);
+        let pill_rect = w.node_geometry(pill).expect("pill").world_rect;
+        let scroll_rect = w.node_geometry(scroll_box).expect("scroll").world_rect;
+        let add_rect = w.node_geometry(add_btn).expect("add").world_rect;
+        assert!(pill_rect.size.width.0 <= 180.5);
+        assert!(
+            (add_rect.origin.x.0 - (scroll_rect.origin.x.0 + scroll_rect.size.width.0) - 4.0).abs()
+                <= 1.0,
+            "add_btn must hug scroll_box when spare width exists"
+        );
+        let label_node = find_label(w, pill).expect("label");
+        let label_rect = w.node_geometry(label_node).expect("label").world_rect;
+        (label_rect.size.width.0, pill_rect.size.width.0)
+    };
+    assert!(wide_label_w > 40.0);
+    assert!(wide_pill_w >= 170.0);
+
+    headless.resize_window(
+        win,
+        LogicalSize::new(px(268.0), px(600.0)),
+        ScaleFactor::ONE,
+    );
+    headless.step_window(win, 16.0).expect("step stage 1");
+
+    let coins_center = {
+        let strip = manager
+            .stage()
+            .pane_widget_ref::<MockCandle>(&p_id)
+            .expect("w")
+            .tab_strip();
+        let w = headless.window(win).expect("win");
+        let strip_root = strip.root();
+        let scroll_box = strip.scroll_box();
+        let pill = strip.tab_node(&t_id).expect("pill");
+        let add_btn = strip.add_button_node();
+        let leading_icon = find_brand_icon(w, pill).expect("leading icon");
+        let label_node = find_label(w, pill).expect("label");
+        let coins_btn = strip.tab_inline_action_button(&t_id).expect("coins");
+        let close_btn = strip.tab_close_button(&t_id).expect("close");
+
+        assert_eq!(
+            w.scroll_max_offset(scroll_box).x.0,
+            0.0,
+            "single tab must compress rather than scroll"
+        );
+        let strip_rect = w.node_geometry(strip_root).expect("strip").world_rect;
+        let pill_rect = w.node_geometry(pill).expect("pill").world_rect;
+        let label_rect = w.node_geometry(label_node).expect("label").world_rect;
+        let add_rect = w.node_geometry(add_btn).expect("add").world_rect;
+
+        assert!(pill_rect.size.width.0 < wide_pill_w - 20.0);
+        assert!(label_rect.size.width.0 < wide_label_w);
+        assert!(label_rect.size.width.0 > 5.0);
+
+        for node in [leading_icon, coins_btn, close_btn] {
+            assert_non_zero_area(w, node);
+            assert_contained_within(w, node, pill, 1.0);
+        }
+        assert_non_zero_area(w, add_btn);
+        assert_contained_within(w, add_btn, strip_root, 1.0);
+        assert!(
+            pill_rect.origin.x.0 + pill_rect.size.width.0 <= add_rect.origin.x.0 + 0.5,
+            "pill must not overlap add_btn"
+        );
+        assert!(
+            add_rect.origin.x.0 + add_rect.size.width.0
+                <= strip_rect.origin.x.0 + strip_rect.size.width.0 + 1.0
+        );
+
+        w.node_geometry(coins_btn)
+            .expect("coins")
+            .world_rect
+            .center()
+    };
+
+    headless.inject_input(
+        win,
+        InputKind::PointerMove {
+            position: coins_center,
+            modifiers: Modifiers::empty(),
+        },
+    );
+    headless.inject_input(
+        win,
+        InputKind::PointerDown {
+            position: coins_center,
+            button: PointerButton::Primary,
+            modifiers: Modifiers::empty(),
+        },
+    );
+    headless.inject_input(
+        win,
+        InputKind::PointerUp {
+            position: coins_center,
+            button: PointerButton::Primary,
+            modifiers: Modifiers::empty(),
+        },
+    );
+    {
+        let (window, reactive) = headless.window_and_reactive_mut(win).expect("win");
+        manager.tick_pending(window, reactive, &registry, &host);
+    }
+    headless.step_window(win, 16.0).expect("step click");
+    assert_eq!(picked_requests.lock().len(), 1);
+
+    headless.resize_window(
+        win,
+        LogicalSize::new(px(195.0), px(600.0)),
+        ScaleFactor::ONE,
+    );
+    headless.step_window(win, 16.0).expect("step stage 2");
+
+    {
+        let strip = manager
+            .stage()
+            .pane_widget_ref::<MockCandle>(&p_id)
+            .expect("w")
+            .tab_strip();
+        let w = headless.window(win).expect("win");
+        let strip_root = strip.root();
+        let scroll_box = strip.scroll_box();
+        let pill = strip.tab_node(&t_id).expect("pill");
+        let add_btn = strip.add_button_node();
+        let label_node = find_label(w, pill).expect("label");
+        let close_btn = strip.tab_close_button(&t_id).expect("close");
+
+        assert_eq!(w.scroll_max_offset(scroll_box).x.0, 0.0);
+        let strip_rect = w.node_geometry(strip_root).expect("strip").world_rect;
+        let scroll_rect = w.node_geometry(scroll_box).expect("scroll").world_rect;
+        let pill_rect = w.node_geometry(pill).expect("pill").world_rect;
+        let label_rect = w.node_geometry(label_node).expect("label").world_rect;
+        let close_rect = w.node_geometry(close_btn).expect("close").world_rect;
+        let add_rect = w.node_geometry(add_btn).expect("add").world_rect;
+
+        assert!(
+            label_rect.size.width.0 <= 0.5,
+            "label must collapse to 0px before trailing buttons clip, got {}",
+            label_rect.size.width.0
+        );
+        assert!(
+            close_rect.origin.x.0 + close_rect.size.width.0
+                > pill_rect.origin.x.0 + pill_rect.size.width.0 + 0.5,
+            "trailing close_btn must clip cleanly past pill edge when < chrome_w"
+        );
+        assert!(
+            pill_rect.origin.x.0 + pill_rect.size.width.0
+                <= scroll_rect.origin.x.0 + scroll_rect.size.width.0 + 0.5
+        );
+        assert!(scroll_rect.origin.x.0 + scroll_rect.size.width.0 <= add_rect.origin.x.0 + 0.5);
+        assert_non_zero_area(w, add_btn);
+        assert!(
+            add_rect.origin.x.0 + add_rect.size.width.0
+                <= strip_rect.origin.x.0 + strip_rect.size.width.0 + 1.0
+        );
+        let _ = LogicalPoint::ZERO;
+    }
+}
+
+#[test]
+fn tab_strip_multi_tab_compression_then_scroll_pinned_add_and_reorder_bounds() {
+    use ui::{
+        event::{InputKind, Modifiers, PointerButton},
+        math::LogicalPoint,
+    };
+    use widget::test_support::assertions::assert_non_zero_area;
+
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .expect("rt");
+    let mut headless = HeadlessApp::new(HeadlessBackend::Auto);
+    let win = headless
+        .create_window(
+            "multi-tab-scroll-and-pinned-add",
+            LogicalSize::new(px(1200.0), px(600.0)),
+            ScaleFactor::ONE,
+        )
+        .expect("win");
+    let theme = ThemeSignal::new(headless.reactive_mut(), ThemeConfig::default());
+    let mut host = WidgetHost::new(
+        headless.reactive_mut(),
+        rt.handle().clone(),
+        Dispatcher::new(),
+        theme,
+        test_translate(),
+    );
+    host.set_instrument_formatter(|s| s.listing.symbol.clone());
+
+    let mut registry = WidgetRegistry::new();
+    registry.register_widget::<MockCandle>().expect("candle");
+
+    let canvas = {
+        let th = host.current_theme(headless.reactive());
+        let mut ui = UiContext::new(headless.window_mut(win).expect("win"), th);
+        CanvasRoot::mount(&mut ui, LayoutStyle::default().column())
+    };
+    let p_id = PaneId::new_static("p-multi");
+    let t1 = TabId::new_static("t-1");
+    let t2 = TabId::new_static("t-2");
+    let t3 = TabId::new_static("t-3");
+    let t4 = TabId::new_static("t-4");
+    let make_entry = |id: TabId, sym: &'static str| InstrumentTabEntry {
+        id,
+        selection: Some(InstrumentSelection::new(ListingKey::new(
+            VenueRoute::new_static(VenueId::Binance, "usd-m-perp"),
+            sym,
+        ))),
+        pinned: true,
+        config: TabCfg::default(),
+    };
+    let cfg = InstrumentTabsConfig {
+        tabs: vec![
+            make_entry(t1.clone(), "BTCUSDT-PERP-LONG"),
+            make_entry(t2.clone(), "ETHUSDT-PERP-LONG"),
+            make_entry(t3.clone(), "SOLUSDT-PERP-LONG"),
+            make_entry(t4.clone(), "AVAXUSDT-PERP-LONG"),
+        ],
+        active_tab: 0,
+    };
+    let doc = WorkspacesDocument {
+        schema_version: WORKSPACES_SCHEMA_VERSION,
+        active: Some(WorkspaceId::new_static("ws-multi")),
+        entries: vec![WorkspaceEntry {
+            id: WorkspaceId::new_static("ws-multi"),
+            name: SmolStr::new_static("Multi"),
+            layout: WorkspaceLayout::Pane {
+                pane: PaneSpec {
+                    id: p_id.clone(),
+                    content: PaneContentSpec::Widget {
+                        widget_id: SmolStr::new_static("test.candle"),
+                        config: Some(VersionedWidgetConfig::encode(&cfg).expect("cfg")),
+                    },
+                    follow_group: None,
+                },
+            },
+        }],
+        widget_defaults: Default::default(),
+    };
+    let mut manager = {
+        let (window, reactive) = headless.window_and_reactive_mut(win).expect("win");
+        WorkspaceManager::mount(
+            window,
+            reactive,
+            canvas,
+            doc,
+            &registry,
+            &host,
+            FollowMissingTabPolicy::PreviewSlot,
+        )
+    };
+    headless.step_window(win, 16.0).expect("step wide");
+
+    let wide_pill_widths: Vec<f32> = {
+        let strip = manager
+            .stage()
+            .pane_widget_ref::<MockCandle>(&p_id)
+            .expect("w")
+            .tab_strip();
+        let w = headless.window(win).expect("win");
+        assert_eq!(w.scroll_max_offset(strip.scroll_box()).x.0, 0.0);
+        [&t1, &t2, &t3, &t4]
+            .iter()
+            .map(|id| {
+                w.node_geometry(strip.tab_node(id).expect("pill"))
+                    .expect("rect")
+                    .world_rect
+                    .size
+                    .width
+                    .0
+            })
+            .collect()
+    };
+
+    headless.resize_window(
+        win,
+        LogicalSize::new(px(480.0), px(600.0)),
+        ScaleFactor::ONE,
+    );
+    headless.step_window(win, 16.0).expect("step medium-narrow");
+
+    {
+        let strip = manager
+            .stage()
+            .pane_widget_ref::<MockCandle>(&p_id)
+            .expect("w")
+            .tab_strip();
+        let w = headless.window(win).expect("win");
+        let strip_root = strip.root();
+        let scroll_box = strip.scroll_box();
+        let add_btn = strip.add_button_node();
+        assert!(
+            w.scroll_max_offset(scroll_box).x.0 <= 0.5,
+            "medium-narrow multi-tab must compress cooperatively with zero scroll, got {}",
+            w.scroll_max_offset(scroll_box).x.0
+        );
+        for (idx, id) in [&t1, &t2, &t3, &t4].iter().enumerate() {
+            let pw = w
+                .node_geometry(strip.tab_node(id).expect("pill"))
+                .expect("rect")
+                .world_rect
+                .size
+                .width
+                .0;
+            assert!(
+                pw < wide_pill_widths[idx] - 5.0,
+                "tab {idx} must shrink cooperatively ({pw} vs {})",
+                wide_pill_widths[idx]
+            );
+            assert!(
+                pw >= 63.5,
+                "tab {idx} must stay >= MULTI_TAB_MIN_WIDTH_PX, got {pw}"
+            );
+        }
+        let strip_rect = w.node_geometry(strip_root).expect("strip").world_rect;
+        let add_rect = w.node_geometry(add_btn).expect("add").world_rect;
+        assert_non_zero_area(w, add_btn);
+        assert!(
+            add_rect.origin.x.0 + add_rect.size.width.0
+                <= strip_rect.origin.x.0 + strip_rect.size.width.0 + 1.0
+        );
+    }
+
+    headless.resize_window(
+        win,
+        LogicalSize::new(px(340.0), px(600.0)),
+        ScaleFactor::ONE,
+    );
+    headless.step_window(win, 16.0).expect("step overflow");
+
+    let (scroll_box, scroll_w, max_scroll_x) = {
+        let strip = manager
+            .stage()
+            .pane_widget_ref::<MockCandle>(&p_id)
+            .expect("w")
+            .tab_strip();
+        let w = headless.window(win).expect("win");
+        let strip_root = strip.root();
+        let scroll_box = strip.scroll_box();
+        let add_btn = strip.add_button_node();
+        let max_x = w.scroll_max_offset(scroll_box).x.0;
+        assert!(
+            max_x > 10.0,
+            "multi-tab narrower than n * MULTI_TAB_MIN_WIDTH_PX must engage horizontal scroll, got {max_x}"
+        );
+        for (idx, id) in [&t1, &t2, &t3, &t4].iter().enumerate() {
+            let pw = w
+                .node_geometry(strip.tab_node(id).expect("pill"))
+                .expect("rect")
+                .world_rect
+                .size
+                .width
+                .0;
+            assert!(
+                pw >= 63.5 && pw < wide_pill_widths[idx] - 20.0,
+                "tab {idx} must compress toward MULTI_TAB_MIN_WIDTH_PX (64px) without collapsing below it, got {pw}"
+            );
+        }
+        let strip_rect = w.node_geometry(strip_root).expect("strip").world_rect;
+        let scroll_rect = w.node_geometry(scroll_box).expect("scroll").world_rect;
+        let add_rect = w.node_geometry(add_btn).expect("add").world_rect;
+        assert_non_zero_area(w, add_btn);
+        assert!(add_rect.size.width.0 >= 23.5);
+        assert!(scroll_rect.origin.x.0 + scroll_rect.size.width.0 <= add_rect.origin.x.0 + 0.5);
+        assert!(
+            add_rect.origin.x.0 + add_rect.size.width.0
+                <= strip_rect.origin.x.0 + strip_rect.size.width.0 + 1.0
+        );
+        (scroll_box, scroll_rect.size.width.0, max_x)
+    };
+
+    {
+        let (window, _) = headless.window_and_reactive_mut(win).expect("win");
+        assert!(window.set_scroll_offset(scroll_box, LogicalPoint::new(px(max_scroll_x), px(0.0))));
+    }
+    headless.step_window(win, 16.0).expect("step scrolled");
+
+    let (drag_start, drag_end, expected_ins) = {
+        let strip = manager
+            .stage()
+            .pane_widget_ref::<MockCandle>(&p_id)
+            .expect("w")
+            .tab_strip();
+        let w = headless.window(win).expect("win");
+        let r3 = w.node_screen_rect(strip.tab_node(&t3).expect("t3"));
+        let r4 = w.node_screen_rect(strip.tab_node(&t4).expect("t4"));
+        let start = LogicalPoint::new(px(r3.origin.x.0 + 12.0), r3.center().y);
+        let end = LogicalPoint::new(px(r4.origin.x.0 + r4.size.width.0 - 2.0), r3.center().y);
+        let ins = strip.insertion_index_at(w, end);
+        (start, end, ins)
+    };
+    assert_eq!(expected_ins, Some(4));
+
+    headless.inject_input(
+        win,
+        InputKind::PointerDown {
+            position: drag_start,
+            button: PointerButton::Primary,
+            modifiers: Modifiers::empty(),
+        },
+    );
+    headless.inject_input(
+        win,
+        InputKind::PointerMove {
+            position: drag_end,
+            modifiers: Modifiers::empty(),
+        },
+    );
+    headless.step_window(win, 16.0).expect("step reorder");
+    {
+        let strip = manager
+            .stage()
+            .pane_widget_ref::<MockCandle>(&p_id)
+            .expect("w")
+            .tab_strip();
+        assert!(strip.is_reordering());
+        let w = headless.window(win).expect("win");
+        let tx = w.node_motion(strip.reorder_indicator_node()).translate.x;
+        assert!(
+            (0.0..=(scroll_w - 2.0 + 0.01)).contains(&tx),
+            "reorder indicator translate.x ({tx}) must stay within scroll_box (0..={})",
+            scroll_w - 2.0
+        );
+    }
+    headless.inject_input(
+        win,
+        InputKind::PointerUp {
+            position: drag_end,
+            button: PointerButton::Primary,
+            modifiers: Modifiers::empty(),
+        },
+    );
+    for _ in 0..2 {
+        {
+            let (window, reactive) = headless.window_and_reactive_mut(win).expect("win");
+            manager.tick_pending(window, reactive, &registry, &host);
+        }
+        headless.step_window(win, 16.0).expect("step commit");
+    }
+    assert_eq!(
+        manager
+            .stage()
+            .pane_widget_ref::<MockCandle>(&p_id)
+            .expect("w")
+            .tabs()
+            .tab_ids(),
+        vec![t1, t2, t4, t3]
+    );
+}
+
+#[test]
+fn tab_strip_short_closable_tabs_right_align_close_button_and_center_click_activates() {
+    use std::{cell::RefCell, rc::Rc};
+
+    use ui::{
+        event::{InputKind, Modifiers, PointerButton},
+        math::LogicalPoint,
+        style::VisualStyle,
+    };
+    use widget::tab_strip::{PaneTabItem, PaneTabStrip, PaneTabStripConfig, TabStripEvent};
+
+    let mut headless = HeadlessApp::new(HeadlessBackend::Auto);
+    let win = headless
+        .create_window(
+            "short-closable-tabs",
+            LogicalSize::new(px(1000.0), px(400.0)),
+            ScaleFactor::ONE,
+        )
+        .expect("win");
+    let theme = Theme::from_config(ThemeConfig::default());
+    let sink = Rc::new(RefCell::new(Vec::new()));
+    let (header_row, mut strip) = {
+        let window = headless.window_mut(win).expect("win");
+        let mut ctx = UiContext::new(window, theme.clone());
+        let canvas = CanvasRoot::mount(&mut ctx, LayoutStyle::default().column());
+        let header_row = ctx.mount_box(
+            canvas,
+            LayoutStyle::default()
+                .row()
+                .width_percent(1.0)
+                .height(px(31.0))
+                .align_center(),
+            VisualStyle::default(),
+        );
+        let strip = PaneTabStrip::mount(
+            &mut ctx,
+            header_row,
+            PaneId::new_static("p-short"),
+            sink,
+            PaneTabStripConfig {
+                show_add_button: false,
+                ..Default::default()
+            },
+        );
+        (header_row, strip)
+    };
+
+    let make_item = |id: &'static str, label: &'static str, active: bool| PaneTabItem {
+        id: TabId::new_static(id),
+        label: SmolStr::new_static(label),
+        leading_icon: None,
+        accented: false,
+        show_dot: false,
+        active,
+        closable: true,
+        inline_action: None,
+    };
+
+    {
+        let window = headless.window_mut(win).expect("win");
+        let mut ctx = UiContext::new(window, theme.clone());
+        strip.sync(
+            &mut ctx,
+            &[make_item("all", "All", true)],
+            &PaneTabStripConfig {
+                show_add_button: false,
+                ..Default::default()
+            },
+            false,
+        );
+    }
+    headless.step_window(win, 16.0).expect("step single short");
+    {
+        let w = headless.window(win).expect("win");
+        let single_w = w
+            .node_geometry(strip.tab_node(&TabId::new_static("all")).expect("all"))
+            .expect("rect")
+            .world_rect
+            .size
+            .width
+            .0;
+        let row_w = w
+            .node_geometry(header_row)
+            .expect("row")
+            .world_rect
+            .size
+            .width
+            .0;
+        assert!(
+            single_w < row_w * 0.25,
+            "single short tab must keep compact natural width rather than stretching ({single_w} vs {row_w})"
+        );
+    }
+
+    let items = vec![
+        make_item("all", "All", true),
+        make_item("us", "US", false),
+        make_item("hk", "HK", false),
+    ];
+    {
+        let window = headless.window_mut(win).expect("win");
+        let mut ctx = UiContext::new(window, theme);
+        strip.sync(
+            &mut ctx,
+            &items,
+            &PaneTabStripConfig {
+                show_add_button: false,
+                ..Default::default()
+            },
+            false,
+        );
+    }
+    headless.step_window(win, 16.0).expect("step multi short");
+
+    let us_id = TabId::new_static("us");
+    let us_center = {
+        let w = headless.window(win).expect("win");
+        let us_pill = strip.tab_node(&us_id).expect("us pill");
+        let us_close = strip.tab_close_button(&us_id).expect("us close");
+        let pill_rect = w.node_geometry(us_pill).expect("pill rect").world_rect;
+        let close_rect = w.node_geometry(us_close).expect("close rect").world_rect;
+        let center = pill_rect.center();
+        let pill_right = pill_rect.origin.x.0 + pill_rect.size.width.0;
+        let close_right = close_rect.origin.x.0 + close_rect.size.width.0;
+        assert!(
+            close_rect.origin.x.0 > center.x.0 + 4.0,
+            "close_btn ({close_rect:?}) must sit right of pill center ({center:?})"
+        );
+        assert!(
+            (pill_right - close_right - 6.0).abs() <= 1.5,
+            "close_btn must sit near pill right edge ({close_right} vs {pill_right})"
+        );
+        center
+    };
+
+    headless.inject_input(
+        win,
+        InputKind::PointerMove {
+            position: us_center,
+            modifiers: Modifiers::empty(),
+        },
+    );
+    headless.inject_input(
+        win,
+        InputKind::PointerDown {
+            position: us_center,
+            button: PointerButton::Primary,
+            modifiers: Modifiers::empty(),
+        },
+    );
+    headless.inject_input(
+        win,
+        InputKind::PointerUp {
+            position: us_center,
+            button: PointerButton::Primary,
+            modifiers: Modifiers::empty(),
+        },
+    );
+    headless.step_window(win, 16.0).expect("step click");
+
+    let events = strip.drain_events();
+    assert_eq!(events, vec![TabStripEvent::Click(us_id)]);
+    let _ = LogicalPoint::ZERO;
 }

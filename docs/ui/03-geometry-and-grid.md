@@ -20,19 +20,19 @@ pub struct ThemeConfig {
 
 | Variant | `height()` | `pad_x()` | `text_role()` | `icon_size()` | Canonical Context |
 | --- | --- | --- | --- | --- | --- |
-| `ControlSize::Xs` | `24px` | `8px` (`spacing.sm`) | `TextRole::CompactLabel` (`11px`) | `IconSize::Xs` (`12px`) | `TitleBar`, `PaneHeader`, `PaneToolbar`, `PaneFooter`, `FloatingCanvasToolbar`, dense inline badges/actions |
+| `ControlSize::Xs` | `24px` | `8px` (`spacing.sm`) | `TextRole::CompactLabel` (`11px`) | `IconSize::Xs` (`12px`) | `PaneHeader`, `PaneToolbar`, `PaneFooter`, `FloatingCanvasToolbar`, optional `TitleBar` `update_badge`, dense inline badges/actions |
 | `ControlSize::Sm` *(default)* | `28px` | `12px` (`spacing.md`) | `TextRole::ControlLabel` (`12px`) | `IconSize::Sm` (`16px`) | Standard pane body controls, inputs, `Select`, `Combobox`, `SettingRow`, compact dialogs |
-| `ControlSize::Md` | `32px` | `12px` (`spacing.md`) | `TextRole::ControlLabel` (`12px`) | `IconSize::Sm` (`16px`) | Modal primary CTAs, prominent search bars, form headers |
+| `ControlSize::Md` | `32px` | `12px` (`spacing.md`) | `TextRole::ControlLabel` (`12px`) | `IconSize::Sm` (`16px`) | `TitleBar` triggers (`workspace_trigger`, `venues_trigger`), modal primary CTAs, prominent search bars, form headers |
 
 ### 2.2 Structural Heights (`ChromeHeights` on `Theme`)
 
 | Token (`theme.chrome.*`) | Height | Role |
 | --- | --- | --- |
-| `status_bar` | `24px` | Bottom `StatusBar` (`SurfaceRole::ShellBar`) |
+| `status_bar` | `24px` | Bottom `StatusBar` (transparent `VisualStyle::default()`) |
 | `pane_footer` | `28px` | Bottom pane summary/status bar (`Xs` controls) |
-| `pane_header` | `32px` | Workspace pane title & tab header (`Xs` controls) |
+| `pane_header` | `32px` | Workspace pane title & tab header (`Xs` controls, flush-bottom underline tabs) |
 | `pane_toolbar` | `32px` | Secondary pane filter/instrument toolbar (`Xs` controls) |
-| `titlebar` | `36px` | Top desktop `TitleBar` (`SurfaceRole::ShellBar`, `Xs` controls) |
+| `titlebar` | `40px` | Top desktop `TitleBar` (transparent `VisualStyle::default()`, `Md` `32px` triggers, `38×40px` right cluster) |
 | `modal_header` | `44px` | `ModalShell` header (`ModalTitle` + top-right `X` close button) |
 | `modal_footer` | `48px` | Optional `ModalShell` / `ConfirmDialog` action bar |
 | `row_height` | `28px` | Standard list, menu, select, and setting row height |
@@ -58,12 +58,9 @@ pub struct ThemeConfig {
 
 | Token | Value | Usage |
 | --- | --- | --- |
-| `none` | `0px` | `Canvas`, `ShellBar` (`TitleBar`, `StatusBar`), full-bleed split dividers |
-| `xs` | `2px` | Dense chart/sparkline bars, tight micro chips |
-| `sm` | `4px` | `InputWell`, `Control`, `FlatRow`, `Checkbox`, `Tooltip`, `Kbd`, `Badge` |
-| `md` | `8px` | `GlassPanel`, `SectionCard`, `GlassFloating` (`Popover`, `Select`, `Combobox`, `DropdownMenu`, `HoverCard`, `Toast`) |
-| `lg` | `12px` | `GlassModal` (`ModalShell`, `ConfirmDialog`) |
-| `pill` | `999px` | `Switch` track/thumb, `Radio` ring/dot, `StatusBeacon`, `4px` scrollbar thumb, pill badges |
+| `none` | `0px` | `Canvas`, full-bleed split dividers, flush underline tab indicators |
+| `base` | `4px` | All rectangular containers, controls, and unified capsules (`GlassPanel`, `SectionCard`, `GlassFloating`, `GlassModal`, `InputWell`, `Control`, `FlatRow`, `Button`, `IconButton`, `SegmentedControl`, `Select`, `Combobox`, `DropdownMenu`/`ContextMenu`, `Popover`, `HoverCard`, `Tooltip`, `Kbd`, `Badge`, `AlertBanner`, `Checkbox` across all sizes, `RadioCard`, `ProgressBar`, `RatioBar`, `Toast`, `DataGrid`, Candlestick Y/X-axis capsules, `jump_pill`, sentiment status badges) |
+| `pill` | `999px` | Strictly true circles, dots, tracks, and avatars only: `Switch` track/thumb, `Radio` ring/dot, `StatusBeacon` / circular status dots, `4px` scrollbar thumb, avatar circles, `Toast` `3px` left accent bar |
 
 ### 3.3 `SpacingTokens` (`theme.spacing.*`)
 
@@ -79,7 +76,7 @@ pub struct ThemeConfig {
 
 | Control | `Sm` / `Md` Geometry | `Xs` Geometry | Inner Indicator |
 | --- | --- | --- | --- |
-| `Checkbox` | `16 × 16px`, `radius.sm` (`4px`), `1px` border | `12 × 12px`, `radius.xs` (`2px`), `1px` border | Centered `Check` or `Minus` (indeterminate) icon (`12px` / `10px`) |
+| `Checkbox` | `16 × 16px`, `radius.base` (`4px`), `1px` border | `12 × 12px`, `radius.base` (`4px`), `1px` border | Centered `Check` or `Minus` (indeterminate) icon (`12px` / `10px`) |
 | `Radio` | `16 × 16px` circle (`radius.pill`), `1px` border | `12 × 12px` circle (`radius.pill`), `1px` border | Centered inner dot (`6 × 6px` / `4 × 4px`, `radius.pill`) |
 | `Switch` | `32 × 16px` track (`radius.pill`) | `28 × 16px` track (`radius.pill`) | `12 × 12px` circular thumb (`2px` top/bottom/side inset) |
 
@@ -101,7 +98,7 @@ General multi-child layout boxes without those predicates are never distorted by
 ### 4.2 Physical Pixel Rounding & State Shadow Bounds (`crates/ui/src/scene.rs`, `style.rs`, `app.rs`)
 
 - **Corner Radii (`dev_r`)**: Non-pill corner radii are rounded to integer physical pixels via `(r * dpr).round()`, while pill/circle radii (`>= min(w, h) * 0.5`) remain true half-span capsules/circles.
-- **Hairline Strokes**: `1px` borders (`border_subtle`, `border_panel`, `border_default`, `border_glass_rim`, `border_glass_rim_strong`, dividers) snap via `snap_hairline_px` so strokes stay razor-sharp at fractional DPI (`1.25x`, `1.5x`, `1.75x`).
+- **Hairline Strokes**: `1px` borders (`border_subtle`, `border_default`, `border_glass_rim_strong`, `accent_border`, dividers) snap via `snap_hairline_px` so strokes stay razor-sharp at fractional DPI (`1.25x`, `1.5x`, `1.75x`).
 - **Focus Rings**: `ring_w = snap_hairline_px(ring.width.0, dpr)` and `ring_o = (ring.offset.0 * dpr).round() + ring_w`, preventing asymmetric top/bottom or left/right ring bleed.
 - **State Shadows (`StateStyleTarget::shadow`)**:
   - `StateStyleTarget` includes `pub shadow: Option<ShadowStyle>` (with `.with_shadow(...)`).

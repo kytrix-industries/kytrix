@@ -17,7 +17,7 @@ use ui::{
     controls::{
         button::{Button, ButtonTone, IconButton},
         feedback::{AlertBanner, AlertTone, Badge, BadgeTone, Spinner},
-        select::{Select, SelectOption},
+        select::{Select, SelectOption, SelectTone},
     },
     event::PointerButton,
     finance::{
@@ -1255,13 +1255,8 @@ impl PredictionMarketWidget {
 
         let event_q = Rc::clone(&self.actions);
         let event_wake = ctx.host.dispatcher.clone();
-        let event_tone = if self.config.event.is_none() {
-            ButtonTone::Primary
-        } else {
-            ButtonTone::Default
-        };
         let event_btn = Button::new(event_btn_label)
-            .tone(event_tone)
+            .tone(ButtonTone::Ghost)
             .size(ControlSize::Xs)
             .leading_icon(IconName::Search)
             .disabled(!market_ready)
@@ -1293,6 +1288,7 @@ impl PredictionMarketWidget {
         let q_select_range = Rc::clone(&self.actions);
         let wake_select_range = ctx.host.dispatcher.clone();
         let range_trigger = Select::new(range_options, range_selected)
+            .tone(SelectTone::Ghost)
             .size(ControlSize::Xs)
             .width(px(range_w))
             .disabled(!market_ready)
@@ -1398,6 +1394,7 @@ impl PredictionMarketWidget {
             let q_select = Rc::clone(&self.actions);
             let wake_select = ctx.host.dispatcher.clone();
             let trigger = Select::new(options, chosen_idx)
+                .tone(SelectTone::Ghost)
                 .size(ControlSize::Xs)
                 .width(px(group_w))
                 .mount_with(&mut ctx.ui, self.market_bar, move |idx| {
@@ -1436,6 +1433,7 @@ impl PredictionMarketWidget {
         let q_select = Rc::clone(&self.actions);
         let wake_select = ctx.host.dispatcher.clone();
         let trigger = Select::new(market_options, chosen_market)
+            .tone(SelectTone::Ghost)
             .size(ControlSize::Xs)
             .width(px(market_w))
             .mount_with(&mut ctx.ui, self.market_bar, move |idx| {
@@ -1516,6 +1514,7 @@ impl PredictionMarketWidget {
         let q_select = Rc::clone(&self.actions);
         let wake_select = ctx.host.dispatcher.clone();
         let trigger = Select::new(options, selected_idx)
+            .tone(SelectTone::Ghost)
             .size(ControlSize::Xs)
             .width(px(width))
             .mount_with(&mut ctx.ui, self.book_header_bar, move |idx| {

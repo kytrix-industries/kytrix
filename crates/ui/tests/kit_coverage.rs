@@ -46,7 +46,6 @@ fn theme_contrast_tokens_and_signal_full_coverage() {
     let theme = Theme::dark();
     for role in [
         SurfaceRole::Canvas,
-        SurfaceRole::ShellBar,
         SurfaceRole::GlassPanel,
         SurfaceRole::SectionCard,
         SurfaceRole::InputWell,

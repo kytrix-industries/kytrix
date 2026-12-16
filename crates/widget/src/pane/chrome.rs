@@ -280,7 +280,7 @@ impl PaneChrome {
             } else {
                 LayoutStyle::default().display_none()
             },
-            VisualStyle::default().with_radius(ctx.theme.radius.sm),
+            VisualStyle::default().with_radius(ctx.theme.radius.base),
         );
         ctx.set_a11y(
             drag_handle,
@@ -332,7 +332,7 @@ impl PaneChrome {
                 .row()
                 .flex_grow(1.0)
                 .min_width(px(0.0))
-                .height(dim)
+                .height_percent(1.0)
                 .align_center()
                 .overflow_hidden(),
             VisualStyle::default(),
@@ -462,7 +462,7 @@ impl PaneChrome {
             VisualStyle::default()
                 .with_background(solid_glass)
                 .with_border(px(1.0), p.accent_border)
-                .with_radius(ctx.theme.radius.md)
+                .with_radius(ctx.theme.radius.base)
                 .with_shadow(p.shadow_floating)
         } else {
             ctx.theme.surface_visual(SurfaceRole::GlassPanel)
@@ -476,7 +476,7 @@ impl PaneChrome {
             let solid_glass = blend_over(p.glass_panel, p.canvas);
             VisualStyle::default()
                 .with_background(solid_glass)
-                .with_radius(ctx.theme.radius.md)
+                .with_radius(ctx.theme.radius.base)
         } else {
             ctx.theme.surface_visual(SurfaceRole::GlassPanel)
         };
@@ -497,7 +497,7 @@ impl PaneChrome {
 
         ctx.set_visual_style(
             self.drag_handle,
-            VisualStyle::default().with_radius(theme.radius.sm),
+            VisualStyle::default().with_radius(theme.radius.base),
         );
         let drag_label = lang.text("window.pane.drag_handle");
         ctx.window
@@ -837,11 +837,11 @@ pub fn mount_follow_picker_popover(
                     VisualStyle::default()
                         .with_background(none_bg)
                         .with_border(px(1.0), ctx.theme.palette.accent_border)
-                        .with_radius(ctx.theme.radius.sm)
+                        .with_radius(ctx.theme.radius.base)
                 } else {
                     VisualStyle::default()
                         .with_background(none_bg)
-                        .with_radius(ctx.theme.radius.sm)
+                        .with_radius(ctx.theme.radius.base)
                 };
                 let none_row = ctx.mount_box(
                     overlay,
@@ -919,11 +919,11 @@ pub fn mount_follow_picker_popover(
                             VisualStyle::default()
                                 .with_background(rest_bg)
                                 .with_border(px(1.0), colors.dot)
-                                .with_radius(ctx.theme.radius.sm)
+                                .with_radius(ctx.theme.radius.base)
                         } else {
                             VisualStyle::default()
                                 .with_background(rest_bg)
-                                .with_radius(ctx.theme.radius.sm)
+                                .with_radius(ctx.theme.radius.base)
                         };
                         let tile = ctx.mount_box(
                             row,

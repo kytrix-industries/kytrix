@@ -14,7 +14,7 @@ use crate::{
         BookSide, GroupedBookSnapshot, ListingDisplayMeta, OrderBookEngine, OrderBookWarm,
         QuantityUnitLabel, format_mid_price_places, format_notional,
     },
-    config::OrderBookTabConfig,
+    config::{OrderBookDisplayMode, OrderBookTabConfig},
     depth::{AdaptiveDepthState, DepthLadder},
     flash::DepthFlashTracker,
     grouping::{AdaptiveGroupingState, StepLadder},
@@ -165,6 +165,18 @@ impl OrderBookWidget {
 
     pub const fn top_toolbar_node(&self) -> NodeId {
         self.body.view.top_toolbar()
+    }
+
+    pub const fn mode_segmented_node(&self) -> NodeId {
+        self.body.view.mode_segmented_node()
+    }
+
+    pub fn mode_button_node(&self, mode: OrderBookDisplayMode) -> NodeId {
+        self.body.view.mode_button_node(mode)
+    }
+
+    pub fn mode_glyph_node(&self, mode: OrderBookDisplayMode) -> NodeId {
+        self.body.view.mode_glyph_node(mode)
     }
 
     pub const fn mid_bar_node(&self) -> NodeId {

@@ -1558,7 +1558,7 @@ fn perf_gate_suite() {
                 toolbar_violations += 1;
             }
             if harness.window().a11y_role(seg_node) != Some(accesskit::Role::RadioGroup)
-                || harness.window().children(seg_node).len() != 3
+                || harness.window().children(seg_node).len() != 4
             {
                 toolbar_violations += 1;
             }

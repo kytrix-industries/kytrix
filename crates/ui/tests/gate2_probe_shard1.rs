@@ -518,7 +518,7 @@ fn probe3_multi_dpi_flex_row_parity_and_search_boundary_invalidation() {
                         .flex_shrink(0.0),
                     VisualStyle::default()
                         .with_background(ctx.theme.palette.accent)
-                        .with_radius(ctx.theme.radius.sm),
+                        .with_radius(ctx.theme.radius.base),
                 );
                 check_nodes.push((row_h, 16.0, row, indicator));
                 let chk = Checkbox::new("Chk", CheckState::Checked)

@@ -7,7 +7,7 @@ use std::{
 use smol_str::SmolStr;
 
 use crate::{
-    animation::{Easing, PropertyKind, RepeatMode},
+    animation::{Easing, PropertyKind, RepeatMode, TransitionCurve},
     app::Window,
     color::Color,
     controls::feedback::Spinner,
@@ -41,7 +41,7 @@ pub enum ButtonTone {
 }
 
 fn resolve_visual(theme: &Theme, tone: ButtonTone, active: bool) -> (VisualStyle, Color) {
-    let (p, r) = (&theme.palette, theme.radius.sm);
+    let (p, r) = (&theme.palette, theme.radius.base);
     let b = |bg, bc| border_vis(bg, r, bc);
     match tone {
         ButtonTone::Primary => (bg_vis(p.accent, r), p.on_accent),
@@ -700,7 +700,7 @@ impl IconButtonHandle {
                 color
             }
             IconButtonStyle::TintOnly => {
-                let mut vis = VisualStyle::default().with_radius(theme.radius.sm);
+                let mut vis = VisualStyle::default().with_radius(theme.radius.base);
                 if is_blocked {
                     vis = vis.with_opacity(0.50);
                 }
@@ -867,7 +867,7 @@ impl IconButton {
                 (button, color, icon)
             }
             IconButtonStyle::TintOnly => {
-                let mut vis = VisualStyle::default().with_radius(ctx.theme.radius.sm);
+                let mut vis = VisualStyle::default().with_radius(ctx.theme.radius.base);
                 if is_blocked {
                     vis = vis.with_opacity(0.50);
                 }
@@ -985,13 +985,77 @@ const fn segment_toggled(selected: bool) -> accesskit::Toggled {
     }
 }
 
+const CAPSULE_ANIM_DURATION_S: f64 = 0.16;
+
 fn segment_button_visual(theme: &Theme, selected: bool) -> (VisualStyle, Color) {
-    let tone = if selected {
-        ButtonTone::Default
+    let fg = if selected {
+        theme.palette.text_primary
     } else {
-        ButtonTone::Ghost
+        theme.palette.text_muted
     };
-    resolve_visual(theme, tone, selected)
+    (bg_vis(Color::TRANSPARENT, theme.radius.base), fg)
+}
+
+fn segment_capsule_visual(theme: &Theme, disabled: bool) -> VisualStyle {
+    let vis = bg_vis(theme.palette.control, theme.radius.base);
+    if disabled {
+        vis.with_opacity(0.50)
+    } else {
+        vis
+    }
+}
+
+fn segment_square_layout(inner_h: LogicalPx) -> LayoutStyle {
+    row_c(0.0)
+        .width(inner_h)
+        .height_percent(1.0)
+        .justify_center()
+        .flex_shrink(0.0)
+}
+
+fn sync_capsule_to_button(window: &mut Window, capsule: NodeId, target_btn: NodeId, animate: bool) {
+    let Some(tg) = window.node_geometry(target_btn) else {
+        return;
+    };
+    let rect = window.node_screen_rect(target_btn);
+    let (tx, ty, tw, th) = (
+        rect.origin.x.0,
+        rect.origin.y.0,
+        tg.world_rect.size.width.0,
+        tg.world_rect.size.height.0,
+    );
+    if tw <= 0.0 || th <= 0.0 {
+        return;
+    }
+    let snap = window.node_motion(capsule);
+    if animate
+        && !window.reduce_motion()
+        && let Some([cx, cy, cw, ch]) = snap.rect_override()
+    {
+        let curve = TransitionCurve::Timed {
+            duration_s: CAPSULE_ANIM_DURATION_S,
+            easing: Easing::EaseOut,
+            repeat: RepeatMode::Once,
+        };
+        for (prop, from, to) in [
+            (PropertyKind::RectX, cx, tx),
+            (PropertyKind::RectY, cy, ty),
+            (PropertyKind::RectW, cw, tw),
+            (PropertyKind::RectH, ch, th),
+        ] {
+            if (from - to).abs() > 0.05 {
+                window.animate_scalar(Some(capsule), prop, from, to, curve, 0.0);
+            } else {
+                window.set_motion_scalar(capsule, prop, to);
+            }
+        }
+    } else {
+        window.cancel_node_animations(capsule);
+        window.set_motion_scalar(capsule, PropertyKind::RectX, tx);
+        window.set_motion_scalar(capsule, PropertyKind::RectY, ty);
+        window.set_motion_scalar(capsule, PropertyKind::RectW, tw);
+        window.set_motion_scalar(capsule, PropertyKind::RectH, th);
+    }
 }
 
 fn segment_text_style(
@@ -1053,31 +1117,17 @@ fn apply_segment_button(
         return;
     }
     let (vis, fg) = segment_button_visual(theme, selected);
-    let (rest_bg, rest_b) = (vis.background, rest_border_of(&vis));
     window.set_a11y_toggled(btn, Some(segment_toggled(selected)));
-    let cur = window.node_motion(btn);
     apply_button_interactivity(
         window,
         theme,
         btn,
-        rest_bg,
-        rest_b,
+        Color::TRANSPARENT,
+        None,
         vis,
         disabled,
         Cursor::Pointer,
     );
-    if !disabled {
-        window.animate_color(
-            Some(btn),
-            PropertyKind::Fill,
-            cur.fill.unwrap_or(rest_bg),
-            rest_bg,
-            theme.motion.hover_duration_s,
-            Easing::EaseOut,
-            RepeatMode::Once,
-            0.0,
-        );
-    }
     match slot {
         SegmentSlot::Label(label) => {
             if let Some(mut c) = window.text_content(label).cloned() {
@@ -1105,6 +1155,7 @@ fn apply_segment_button(
 #[derive(Clone, Debug)]
 pub struct SegmentedControlHandle {
     root: NodeId,
+    capsule: NodeId,
     buttons: Vec<NodeId>,
     slots: Vec<SegmentSlot>,
     size: ControlSize,
@@ -1158,6 +1209,12 @@ impl SegmentedControlHandle {
             dis,
             self.tabular,
         );
+        sync_capsule_to_button(
+            window,
+            self.capsule,
+            self.buttons[next],
+            !theme.config.reduce_motion,
+        );
         true
     }
 
@@ -1166,6 +1223,7 @@ impl SegmentedControlHandle {
             return false;
         }
         self.disabled.set(disabled);
+        let _ = window.set_visual_style(self.capsule, segment_capsule_visual(theme, disabled));
         let cur = self.selected.get();
         for (idx, (&btn, &slot)) in self.buttons.iter().zip(&self.slots).enumerate() {
             apply_segment_button(
@@ -1226,11 +1284,21 @@ impl SegmentedControl {
         )
     }
 
-    fn mount_track(&self, ctx: &mut UiContext<'_>, parent: NodeId) -> (NodeId, usize) {
+    fn mount_track(
+        &self,
+        ctx: &mut UiContext<'_>,
+        parent: NodeId,
+    ) -> (NodeId, NodeId, usize, LogicalPx) {
+        let sp = ctx.theme.spacing;
         let track = ctx.mount_surface(
             parent,
             SurfaceRole::SectionCard,
-            row_c(ctx.theme.spacing.xxs.0).padding(LogicalEdges::all(ctx.theme.spacing.xxs)),
+            row_c(sp.xxs.0)
+                .height(self.size.height())
+                .flex_shrink(0.0)
+                .padding(LogicalEdges::all(sp.xxs))
+                .relative()
+                .overflow_hidden(),
         );
         ctx.set_a11y(
             track,
@@ -1240,12 +1308,83 @@ impl SegmentedControl {
                 .unwrap_or_else(|| SmolStr::new_static("segmented control")),
             None,
         );
+        let inner_h = px((self.size.height().0 - sp.xxs.0 * 2.0).max(1.0));
+        let cap_lay = if self.options.is_empty() {
+            ls().absolute().display_none()
+        } else {
+            ls().absolute()
+                .inset_xy(sp.xxs, sp.xxs)
+                .size(px(0.0), inner_h)
+        };
+        let capsule = ctx.mount_box(
+            track,
+            cap_lay,
+            segment_capsule_visual(&ctx.theme, self.disabled),
+        );
+        ctx.set_pointer_transparent(capsule);
+        ctx.set_a11y_hidden(capsule, true);
         let sel_idx = if self.options.is_empty() {
             0
         } else {
             self.selected.min(self.options.len() - 1)
         };
-        (track, sel_idx)
+        (track, capsule, sel_idx, inner_h)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn finalize_handle(
+        &self,
+        ctx: &mut UiContext<'_>,
+        track: NodeId,
+        capsule: NodeId,
+        buttons: Vec<NodeId>,
+        slots: Vec<SegmentSlot>,
+        sel_idx: usize,
+        disabled: Rc<Cell<bool>>,
+        shared: Option<Rc<RefCell<dyn FnMut(usize)>>>,
+    ) -> SegmentedControlHandle {
+        let selected = Rc::new(Cell::new(sel_idx));
+        for (idx, &btn) in buttons.iter().enumerate() {
+            let sel_obs = Rc::clone(&selected);
+            ctx.window.on_layout_change(btn, move |_, win| {
+                if sel_obs.get() == idx {
+                    sync_capsule_to_button(win, capsule, btn, false);
+                }
+            });
+        }
+        if !buttons.is_empty() {
+            let scroll_ancs: Vec<NodeId> =
+                std::iter::successors(ctx.window.parent(track), |&n| ctx.window.parent(n))
+                    .filter(|&n| ctx.window.scroll().get(n).is_some())
+                    .collect();
+            for anc in scroll_ancs {
+                let sel_sc = Rc::clone(&selected);
+                let btns = buttons.clone();
+                ctx.window.on_scroll_change(anc, move |_, win| {
+                    let btn = btns[sel_sc.get()];
+                    sync_capsule_to_button(win, capsule, btn, false);
+                });
+            }
+        }
+        if let Some(cb) = shared {
+            let dis = Rc::clone(&disabled);
+            let gated: Rc<RefCell<dyn FnMut(usize)>> = Rc::new(RefCell::new(move |idx| {
+                if !dis.get() {
+                    (cb.borrow_mut())(idx);
+                }
+            }));
+            wire_roving_keys(ctx, track, self.options.len(), Rc::clone(&selected), gated);
+        }
+        SegmentedControlHandle {
+            root: track,
+            capsule,
+            buttons,
+            slots,
+            size: self.size,
+            tabular: self.tabular,
+            selected,
+            disabled,
+        }
     }
 
     fn mount_boxed(
@@ -1254,8 +1393,7 @@ impl SegmentedControl {
         parent: NodeId,
         shared: Option<Rc<RefCell<dyn FnMut(usize)>>>,
     ) -> SegmentedControlHandle {
-        let (track, sel_idx) = self.mount_track(ctx, parent);
-        let dim = self.size.height();
+        let (track, capsule, sel_idx, inner_h) = self.mount_track(ctx, parent);
         let icon_sz = self.size.icon_size().px();
         let disabled = Rc::new(Cell::new(self.disabled));
         let mut buttons = Vec::with_capacity(self.options.len());
@@ -1267,7 +1405,7 @@ impl SegmentedControl {
                 Box::new(move || (cb.borrow_mut())(idx)) as Box<dyn FnMut()>
             });
             if let Some(icon) = opt.icon {
-                let layout = IconButton::button_layout(dim);
+                let layout = segment_square_layout(inner_h);
                 let (btn, fg) = mount_segment_shell(ctx, track, layout, opt, is_sel, &disabled, cb);
                 let icon_node = ctx.icon(btn, icon, icon_sz.0, fg);
                 ctx.set_pointer_transparent(icon_node);
@@ -1280,7 +1418,7 @@ impl SegmentedControl {
                 });
             } else {
                 let layout = row_c(ctx.theme.spacing.xs.0)
-                    .height(dim)
+                    .height_percent(1.0)
                     .padding(LogicalEdges::xy(self.size.pad_x(), px(0.0)))
                     .justify_center();
                 let (btn, fg) = mount_segment_shell(ctx, track, layout, opt, is_sel, &disabled, cb);
@@ -1294,25 +1432,9 @@ impl SegmentedControl {
                 slots.push(SegmentSlot::Label(lbl));
             }
         }
-        let selected = Rc::new(Cell::new(sel_idx));
-        if let Some(cb) = shared {
-            let dis = Rc::clone(&disabled);
-            let gated: Rc<RefCell<dyn FnMut(usize)>> = Rc::new(RefCell::new(move |idx| {
-                if !dis.get() {
-                    (cb.borrow_mut())(idx);
-                }
-            }));
-            wire_roving_keys(ctx, track, self.options.len(), Rc::clone(&selected), gated);
-        }
-        SegmentedControlHandle {
-            root: track,
-            buttons,
-            slots,
-            size: self.size,
-            tabular: self.tabular,
-            selected,
-            disabled,
-        }
+        self.finalize_handle(
+            ctx, track, capsule, buttons, slots, sel_idx, disabled, shared,
+        )
     }
 
     fn mount_custom_boxed<T>(
@@ -1339,8 +1461,7 @@ impl SegmentedControl {
         mount_content: &mut dyn FnMut(&mut UiContext<'_>, NodeId, usize, bool),
         shared: Option<Rc<RefCell<dyn FnMut(usize)>>>,
     ) -> SegmentedControlHandle {
-        let (track, sel_idx) = self.mount_track(ctx, parent);
-        let dim = self.size.height();
+        let (track, capsule, sel_idx, inner_h) = self.mount_track(ctx, parent);
         let disabled = Rc::new(Cell::new(self.disabled));
         let mut buttons = Vec::with_capacity(self.options.len());
         let mut slots = Vec::with_capacity(self.options.len());
@@ -1350,30 +1471,14 @@ impl SegmentedControl {
                 let cb = Rc::clone(cb);
                 Box::new(move || (cb.borrow_mut())(idx)) as Box<dyn FnMut()>
             });
-            let layout = IconButton::button_layout(dim);
+            let layout = segment_square_layout(inner_h);
             let (btn, _) = mount_segment_shell(ctx, track, layout, opt, is_sel, &disabled, cb);
             mount_content(ctx, btn, idx, is_sel);
             buttons.push(btn);
             slots.push(SegmentSlot::Custom);
         }
-        let selected = Rc::new(Cell::new(sel_idx));
-        if let Some(cb) = shared {
-            let dis = Rc::clone(&disabled);
-            let gated: Rc<RefCell<dyn FnMut(usize)>> = Rc::new(RefCell::new(move |idx| {
-                if !dis.get() {
-                    (cb.borrow_mut())(idx);
-                }
-            }));
-            wire_roving_keys(ctx, track, self.options.len(), Rc::clone(&selected), gated);
-        }
-        SegmentedControlHandle {
-            root: track,
-            buttons,
-            slots,
-            size: self.size,
-            tabular: self.tabular,
-            selected,
-            disabled,
-        }
+        self.finalize_handle(
+            ctx, track, capsule, buttons, slots, sel_idx, disabled, shared,
+        )
     }
 }

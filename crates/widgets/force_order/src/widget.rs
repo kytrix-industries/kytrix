@@ -192,8 +192,8 @@ impl ForceOrderWidget {
         self.view.mode_button_node(mode)
     }
 
-    pub fn mode_glyph_bar_nodes(&self, mode: ForceOrderDisplayMode) -> ([NodeId; 4], [NodeId; 4]) {
-        self.view.mode_glyph_bar_nodes(mode)
+    pub fn mode_glyph_node(&self, mode: ForceOrderDisplayMode) -> NodeId {
+        self.view.mode_glyph_node(mode)
     }
 
     pub fn lane_hover_overlay_nodes(&self, lane: StreamLane) -> (NodeId, NodeId) {

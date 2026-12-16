@@ -18,15 +18,14 @@ Follow `docs/ui/00-constitution.md` through `docs/ui/05-shell-and-panes.md` when
 
 ### 1.1 Surfaces
 
-- **Upper crates (`widget`, `widgets/*`, `kytrix`)** construct surfaces ONLY via `SurfaceRole` or standard `ui::controls`:
+- **Upper crates (`widget`, `widgets/*`, `kytrix`)** construct surfaces ONLY via the 6 public `SurfaceRole` tiers or standard `ui::controls` (`TitleBar` `40px` and `StatusBar` `24px` sit transparently on `Canvas` via `VisualStyle::default()`):
   - `SurfaceRole::Canvas` — `#16161A` + `Theme::circadian_backdrop(...)`
-  - `SurfaceRole::ShellBar` — `rgba(24,24,29,0.78)`, `16px` blur, `1px border_subtle`, `0px` radius (`TitleBar 36px`, `StatusBar 24px`)
-  - `SurfaceRole::GlassPanel` — `rgba(32,32,39,0.86)`, `20px` blur, `1px border_panel` (`WHITE @ 0.07`), `radius.md` (`8px`)
-  - `SurfaceRole::SectionCard` — `rgba(255,255,255,0.025)`, `1px border_subtle` (`WHITE @ 0.06`), `radius.md` (`8px`)
-  - `SurfaceRole::InputWell` — `#1A1A20`, `1px border_default` (`WHITE @ 0.10`), `radius.sm` (`4px`)
-  - `SurfaceRole::Control` — `#363540` (`#42414E` hover / `#2D2C36` press), `1px border_default`, `radius.sm` (`4px`)
-  - `SurfaceRole::FlatRow` — transparent rest, `radius.sm` (`4px`)
-- **Crate-internal floating glass (`OverlaySurfaceRole::{GlassFloating, GlassModal}`)** is `pub(crate)` in `crates/ui` and accessed externally ONLY via the 7-type overlay suite (`Select`, `Combobox`, `DropdownMenu`/`ContextMenu`, `Popover`, `HoverCard`, `Tooltip`, `ModalShell`/`ConfirmDialog`).
+  - `SurfaceRole::GlassPanel` — `rgba(34,34,42,0.78)`, `20px` blur, borderless (`0px` outer border), `radius.base` (`4px`) (active drag/drop highlights keep `accent_border`)
+  - `SurfaceRole::SectionCard` — `rgba(255,255,255,0.025)`, `1px border_subtle` (`WHITE @ 0.06`), `radius.base` (`4px`), default `12px` (`sp.md`) padding / `8px` (`sp.sm`) gap
+  - `SurfaceRole::InputWell` — `#1A1A20`, `1px border_default` (`WHITE @ 0.10`), `radius.base` (`4px`)
+  - `SurfaceRole::Control` — `#363540` (`#42414E` hover / `#2D2C36` press), `1px border_default`, `radius.base` (`4px`)
+  - `SurfaceRole::FlatRow` — transparent rest, `radius.base` (`4px`)
+- **Crate-internal floating glass (`OverlaySurfaceRole::{GlassFloating, GlassModal}`)** is `pub(crate)` in `crates/ui` (borderless `0px` outer border, `radius.base` `4px`, `glass_floating = rgba(32,32,40,0.84)` + `shadow_floating` / `shadow_tooltip`, `glass_modal = rgba(30,30,38,0.88)` + `shadow_modal`) and accessed externally ONLY via the 7-type overlay suite (`Select`, `Combobox`, `DropdownMenu`/`ContextMenu`, `Popover`, `HoverCard`, `Tooltip`, `ModalShell`/`ConfirmDialog`). Widget floating HUDs (`candlestick`, `global_shipping_chokepoint`, `force_order`/`market_trade` `jump_pill`) and `Tooltip` are likewise borderless; `border_glass_rim_strong` is retained solely for `controls/toggle.rs` hover borders (`border_panel` and `border_glass_rim` are deleted).
 
 ### 1.2 Semantic Colors (Never Mix System vs Market)
 
@@ -65,10 +64,10 @@ Follow `docs/ui/00-constitution.md` through `docs/ui/05-shell-and-panes.md` when
 ### 2.2 4px Grid Sizes
 
 - **`ControlSize`**: `Xs = 24px` (`pad_x 8px`, `CompactLabel`, `IconSize::Xs 12px`), `Sm = 28px` (`pad_x 12px`, `ControlLabel`, `IconSize::Sm 16px`), `Md = 32px` (`pad_x 12px`, `ControlLabel`, `IconSize::Sm 16px`).
-- **`ChromeHeights` (`theme.chrome.*`)**: `status_bar = 24px`, `pane_footer = 28px`, `pane_header = 32px`, `pane_toolbar = 32px`, `titlebar = 36px`, `modal_header = 44px`, `modal_footer = 48px`, `row_height = 28px`, `compact_row_height = 24px`, `control_xs = 24px`, `control_sm = 28px`, `control_md = 32px`.
+- **`ChromeHeights` (`theme.chrome.*`)**: `status_bar = 24px`, `pane_footer = 28px`, `pane_header = 32px`, `pane_toolbar = 32px`, `titlebar = 40px`, `modal_header = 44px`, `modal_footer = 48px`, `row_height = 28px`, `compact_row_height = 24px`, `control_xs = 24px`, `control_sm = 28px`, `control_md = 32px`.
 - **`IconSize`**: `Xs = 12px`, `Sm = 16px`, `Md = 20px`, `Lg = 24px`.
-- **`RadiusTokens` (`theme.radius.*`)**: `none = 0`, `xs = 2`, `sm = 4`, `md = 8`, `lg = 12`, `pill = 999`.
-- **`SpacingTokens` (`theme.spacing.*`)**: `zero = 0`, `xxs = 2`, `xs = 4`, `sm = 8`, `md = 12`, `lg = 16`, `xl = 20`, `xxl = 24`, `xxxl = 32`.
+- **`RadiusTokens` (`theme.radius.*`)**: `none = 0`, `base = 4`, `pill = 999` (`xs`/`sm`/`md`/`lg` deleted; all rectangular containers, controls, and unified capsules — including Candlestick Y/X-axis pills, `jump_pill`, and sentiment status badges — use `radius.base`; `radius.pill` strictly for circles, dots, tracks, avatars, `Switch`, `Radio`, `4px` scrollbar thumb, `Toast` `3px` accent bar).
+- **`SpacingTokens` (`theme.spacing.*`)**: `zero = 0`, `xxs = 2`, `xs = 4`, `sm = 8`, `md = 12`, `lg = 16`, `xl = 20`, `xxl = 24`, `xxxl = 32`. Compact container defaults: `DropdownMenu`/`ContextMenu` `sp.xs` (`4px`), `Popover`/`HoverCard` `sp.sm` (`8px`), `SectionCard` `sp.md` (`12px`) padding / `sp.sm` (`8px`) gap, `ModalShell` `sp.md` (`12px`) body & header/footer horizontal padding.
 - **Toggles (`theme.control_geom.*`, `ControlGeometryTokens`)**: `Checkbox` / `Radio` = `16×16px` (`Xs` `12×12px`); `Switch` = `32×16px` (`Xs` `28×16px`) with `12×12px` thumb (`2px` inset).
 
 ---
@@ -77,13 +76,14 @@ Follow `docs/ui/00-constitution.md` through `docs/ui/05-shell-and-panes.md` when
 
 ### 3.1 Choosing a Selection Control
 
-1. **View / filter mode switch inside a toolbar or pane** (e.g., `All / Bids / Asks`, `1m / 5m / 1h`) -> `SegmentedControl` (NEVER inside `SettingRow`).
-2. **Immediate binary ON/OFF toggle in settings** -> `Switch` (`SwitchHandle`).
-3. **Multi-select boolean list or form checkbox** -> `Checkbox` (`CheckboxHandle`).
-4. **2–4 mutually exclusive options needing instant visibility** -> `RadioGroup` or `RadioCard` (`RadioGroupHandle`).
-5. **Single choice from `< 12` options** -> `Select` (`SelectHandle`).
-6. **Single choice from `>= 12` options or requiring search filtering** -> `Combobox` (`ComboboxHandle`).
-7. **Action list anchored to button or right-click** -> `DropdownMenu` / `ContextMenu` (`MenuHandle`).
+1. **View / filter mode switch inside a toolbar or pane** (e.g., `All / Bids / Asks`, `1m / 5m / 1h`) -> `SegmentedControl` (strict `24/28/32px` container height, `20/24/28px` inner options, `~160ms EaseOut` borderless `palette.control` sliding capsule; NEVER inside `SettingRow`). Order book, market trade, and force-order mode switches use `SegmentedControl (ControlSize::Xs)` hosting `MarketModeGlyph` / `MarketModeGlyphHandle` (`ui::finance::mode_glyph`, `16×16px` integer-grid `ChartLayer::Bars`).
+2. **Pane / dialog navigation tabs** -> Single Underline `TabBar` (`ControlSize::Xs`/`Sm`, optional `flush_bottom(true)` in `32px` `PaneHeader` shared with `PaneTabStrip`; `TabStyle` deleted).
+3. **Immediate binary ON/OFF toggle in settings** -> `Switch` (`SwitchHandle`).
+4. **Multi-select boolean list or form checkbox** -> `Checkbox` (`CheckboxHandle`, `radius.base` across all sizes).
+5. **2–4 mutually exclusive options needing instant visibility** -> `RadioGroup` or `RadioCard` (`RadioGroupHandle`).
+6. **Single choice from `< 12` options** -> `Select` (`SelectHandle`; `always_visible(true)` `4px` scrollbar when overflowing + `sp.sm` right-edge clearance).
+7. **Single choice from `>= 12` options or requiring search filtering** -> `Combobox` (`ComboboxHandle`; `always_visible(true)` `4px` scrollbar when overflowing + `sp.sm` right-edge clearance).
+8. **Action list anchored to button or right-click** -> `DropdownMenu` / `ContextMenu` (`MenuHandle`; `sp.xs 4px` padding, silent container focus on pointer/context-menu open).
 
 ### 3.2 Choosing an Input Control
 
@@ -94,7 +94,7 @@ Follow `docs/ui/00-constitution.md` through `docs/ui/05-shell-and-panes.md` when
 
 ### 3.3 Choosing a Feedback Mechanism
 
-- **Transient async confirmation/failure** -> `ToastHost` (bottom-right above `StatusBar`, max 3, non-focus-stealing).
+- **Transient async confirmation/failure** -> `ToastHost` (top-center below `TitleBar`, `top = 48px`, `320px` `column_reverse()`, max 3, `OverlayDirection::FromTop`, non-focus-stealing).
 - **Persistent warning/status in a pane or modal** -> `AlertBanner`.
 - **Field validation error / helper** -> `FormField`.
 - **Destructive / irreversible confirmation** -> `ConfirmDialog` / `ModalShell` (`ModalPreset::Confirm 400px`). Never pop a blocking modal for routine save or network errors.
@@ -104,7 +104,7 @@ Follow `docs/ui/00-constitution.md` through `docs/ui/05-shell-and-panes.md` when
 - `ModalPreset::Confirm` (`400px`): confirmations & recovery prompts.
 - `ModalPreset::Form` (`520–640px`): single-form edits, wallet actions, updater.
 - `ModalPreset::SplitPicker` (`760–960px`): Settings, Instrument/Prediction pickers, Candlestick indicator/layout picker.
-- All `ModalShell` instances include `44px` header (`ModalTitle` + top-right `X`), `16px` body padding, optional `48px` footer, stacked `FocusTrap`, `Esc` pop + focus restore.
+- All `ModalShell` instances include `44px` header (`ModalTitle` + top-right `X`), `12px` (`sp.md`) body & header/footer horizontal padding, optional `48px` footer, stacked `FocusTrap`, `Esc` pop + focus restore.
 
 ---
 
@@ -115,14 +115,14 @@ Follow `docs/ui/00-constitution.md` through `docs/ui/05-shell-and-panes.md` when
   - Use `LocalLayer::{Base, Raised, Overlay, Hud}` via `set_local_layer` ONLY for intra-canvas / intra-pane stacking (e.g., `FloatingCanvasToolbar` over a chart).
   - Outside clicks on non-modal popovers close and swallow the event (`blocked = true`).
   - `Esc` pops strictly one top layer and restores focus; never swallow `Escape` in global shell handlers when an overlay is open.
-  - `ArrowUp`/`ArrowDown` highlight only; `Enter` commits.
+  - `ArrowUp`/`ArrowDown` highlight only; `Enter` commits. Pointer/right-click `DropdownMenu` / `ContextMenu` opens with silent container focus (`focus_visible = false`, `Enter` inert until arrow navigation); keyboard open focuses item `0`.
 - **Focus & Scrollbars**:
   - Use `*Handle` APIs (`ButtonHandle`, `IconButtonHandle`, `SegmentedControlHandle`, `TextInputHandle`, `SearchInputHandle`, `SecretInputHandle`, `NumberInputHandle`, `CheckboxHandle`, `SwitchHandle`, `RadioGroupHandle`, `SelectHandle`, `ComboboxHandle`, `MenuHandle`, `PopoverHandle`, `HoverCardHandle`, `PersistentHoverCardHandle`, `ModalHandle`, `TabBarHandle`, `BadgeHandle`, `AlertBannerHandle`, `ProgressBarHandle`, `RatioBarHandle`, `FormFieldHandle`, `ToastHost`) for runtime updates instead of rebuilding parent DOM trees.
-  - Non-input controls draw `focus_ring` ONLY on `:focus-visible` (zero ring on mouse click); focused inputs draw `1px` `accent` (or `danger`) border + soft outer glow.
-  - Scrollable lists/containers use `ScrollArea` or `VirtualList` (`4px` overlay scrollbar, zero layout width consumption).
-- **Pane Alignment**:
-  - `PaneHeader` (`32px`), `PaneToolbar` (`32px`), and `PaneFooter` (`28px`) use `ControlSize::Xs` (`24px`) controls so adjacent panes align seamlessly across splitters.
-  - Pure canvas widgets (`candlestick`, `global_shipping_chokepoint`) use `FloatingCanvasToolbar` + `LocalLayer`.
+  - Non-input controls draw `focus_ring` ONLY on `:focus-visible` (zero ring on mouse click); focused inputs draw `1px` `accent` (or `danger`) border + soft outer glow driven strictly by real `match_focus_within` state (no static `.focused(true)` styling; outside clicks & `WindowFocusChanged { focused: false }` immediately emit `FocusOut`; internal accessory buttons use `FocusPolicy::None`).
+  - Scrollable lists/containers use `ScrollArea` or `VirtualList` (`4px` overlay scrollbar, zero layout width consumption; `Select`/`Combobox` enable `always_visible(true)` with `sp.sm` right-edge clearance).
+- **Shell & Pane Alignment**:
+  - `TitleBar` (`40px`, `TITLEBAR_INSET_X_PX = 4px`, `ControlSize::Md` `32px` `workspace_trigger`/`venues_trigger`, optional `Xs` `24px` `update_badge`) and `StatusBar` (`24px`) are transparent (`VisualStyle::default()`). `IconName::Settings` maps to `"gear"`, and non-macOS `TitleBar` renders 4 equidistant `38×40px` `TintOnly` right-cluster buttons (`Settings / Minimize / Maximize / Close`, `gap: 0px`, `IconSize::Xs 12px`, `palette.accent` when settings modal open; macOS keeps `Xs` `24×24px` `TintOnly` `gear`).
+  - `PaneHeader` (`32px`), `PaneToolbar` (`32px`), `PaneFooter` (`28px`), and `FloatingCanvasToolbar` unify all widget `Button`, `IconButton`, `Select`, and `Combobox` controls to `ControlSize::Xs` (`24px`) + `Ghost` (`ButtonTone::Ghost` / `SelectTone::Ghost`; `TintOnly` for `PaneChrome`; `Ghost` + `palette.danger` icon for error-retry toolbar actions) so adjacent panes align seamlessly across splitters. `PaneTabStrip` fills `31px` flush-bottom inside `PaneHeader` via shared `ui::controls::tabs` Underline Tab primitives, using browser-style staged narrow-width overflow priority (single-tab text truncation before button clipping; multi-tab cooperative compression down to `64px` floor then horizontal scroll) and `+` (`add_btn`) pinned inside `strip_root` right beside `scroll_box`.
 - **Icons & Comments**:
   - Use `ui::kit::icon::IconName` (`crates/ui/assets/phosphor-icons/assets/regular`, `chart/`, `branding/`). Only `crates/kytrix/src/brand.rs` may include `kytrix_*.svg`.
   - Zero comments (`//`, `/* */`, `///`, `//!`) in ANY `.rs` file.

@@ -720,7 +720,7 @@ fn preview_visual(ctx: &UiContext<'_>) -> VisualStyle {
     VisualStyle::default()
         .with_background(ctx.theme.palette.accent.with_opacity(0.08))
         .with_border(px(1.5), ctx.theme.palette.accent.with_opacity(0.76))
-        .with_radius(ctx.theme.radius.md)
+        .with_radius(ctx.theme.radius.base)
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -747,7 +747,7 @@ impl FloatingDragOverlay {
             LayoutStyle::default()
                 .absolute()
                 .display_none()
-                .clip(Clip::Rounded(CornerRadii::all(ctx.theme.radius.md))),
+                .clip(Clip::Rounded(CornerRadii::all(ctx.theme.radius.base))),
             VisualStyle::default(),
         );
         ctx.set_local_layer(pane_host, LocalLayer::Hud);
@@ -822,7 +822,7 @@ impl FloatingDragOverlay {
                 .absolute()
                 .inset_xy(local_rect.origin.x, local_rect.origin.y)
                 .size(local_rect.size.width, local_rect.size.height)
-                .clip(Clip::Rounded(CornerRadii::all(ctx.theme.radius.md))),
+                .clip(Clip::Rounded(CornerRadii::all(ctx.theme.radius.base))),
         );
         ctx.window.set_motion_scalar(
             self.pane_host,
@@ -937,7 +937,7 @@ impl FloatingDragOverlay {
             VisualStyle::default()
                 .with_background(bg)
                 .with_border(px(1.0), p.accent_border)
-                .with_radius(ctx.theme.radius.sm)
+                .with_radius(ctx.theme.radius.base)
                 .with_shadow(p.shadow_floating),
         );
         ctx.window.set_pointer_transparent(pill, true);

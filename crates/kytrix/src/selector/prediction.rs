@@ -826,6 +826,11 @@ impl PredictionSelector {
             return;
         }
 
+        let was_search_focused = self
+            .search_input
+            .as_ref()
+            .is_some_and(|s| window.focused_node() == Some(s.text_node()));
+        let should_focus_search = !self.has_mounted_once || was_search_focused;
         self.unmount(window);
 
         let modal_w = if viewport.width.value() > 0.0 {
@@ -904,7 +909,8 @@ impl PredictionSelector {
                 Propagation::Continue
             });
 
-        let (venues_host, search_handle) = self.mount_top_row(&mut ctx, body, true, tr);
+        let (venues_host, search_handle) =
+            self.mount_top_row(&mut ctx, body, should_focus_search, tr);
         let second_row = ctx.mount_box(
             body,
             LayoutStyle::default()
@@ -943,7 +949,9 @@ impl PredictionSelector {
         self.has_mounted_once = true;
         self.dirty = false;
 
-        let _ = ctx.window.focus_node(search_node, false);
+        if should_focus_search {
+            let _ = ctx.window.focus_node(search_node, false);
+        }
     }
 
     fn mount_top_row(
@@ -1288,7 +1296,7 @@ impl PredictionSelector {
         let card_visual = if is_selected {
             VisualStyle::default()
                 .with_background(palette.accent_soft)
-                .with_radius(ctx.theme.radius.md)
+                .with_radius(ctx.theme.radius.base)
                 .with_border(px(1.0), palette.accent_border)
         } else {
             ctx.theme.surface_visual(SurfaceRole::SectionCard)

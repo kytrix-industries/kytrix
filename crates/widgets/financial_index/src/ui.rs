@@ -113,7 +113,7 @@ pub fn render_toolbar(
     let choose_actions = Rc::clone(actions);
     let choose_wake = dispatcher.clone();
     IconButton::new(IconName::Plus, lang.text("widget.financial_index.choose"))
-        .tone(ButtonTone::Primary)
+        .tone(ButtonTone::Ghost)
         .size(ControlSize::Xs)
         .disabled(choose_disabled)
         .mount_with(ctx, header_slots.trailing, move || {
@@ -317,7 +317,7 @@ fn mount_grid_card(
             .overflow_hidden(),
         VisualStyle::default()
             .with_background(card_bg)
-            .with_radius(ctx.theme.radius.md)
+            .with_radius(ctx.theme.radius.base)
             .with_border(px(1.0), border_color),
     );
 
@@ -481,7 +481,7 @@ fn mount_grid_card(
             .flex_shrink(0.0),
         VisualStyle::default()
             .with_background(pill_bg)
-            .with_radius(ctx.theme.radius.sm),
+            .with_radius(ctx.theme.radius.base),
     );
     mount_mono_text(
         ctx,

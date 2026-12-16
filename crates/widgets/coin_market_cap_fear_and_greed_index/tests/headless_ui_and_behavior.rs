@@ -23,7 +23,7 @@ use time::UtcOffset;
 use ui::{
     event::Modifiers,
     headless::HeadlessBackend,
-    math::{LogicalSize, px},
+    math::{CornerRadii, LogicalSize, px},
     theme::Theme,
 };
 use widget::{
@@ -306,6 +306,34 @@ fn signed_out_sign_in_live_gauge_manual_refresh_info_toggles_and_pixel_change() 
         "CoinMarketCap Fear & Greed",
     );
     assert_has_a11y_role(harness.window(), accesskit::Role::Status, "Fear");
+    let theme = Theme::dark();
+    let status_badge = find_node_by_a11y(harness.window(), accesskit::Role::Status, "Fear")
+        .expect("hero sentiment status badge");
+    let status_vis = harness
+        .window()
+        .visual_style(status_badge.id)
+        .expect("hero sentiment status badge visual style");
+    assert_eq!(
+        status_vis.corner_radius,
+        CornerRadii::all(theme.radius.base)
+    );
+
+    let yesterday_label =
+        find_node_by_text(harness.window(), "Yesterday").expect("yesterday label");
+    let yesterday_row = harness
+        .window()
+        .parent(yesterday_label.id)
+        .expect("yesterday row");
+    let yesterday_right = harness.window().children(yesterday_row)[1];
+    let dot_node = harness.window().children(yesterday_right)[0];
+    let dot_rect = harness.rect_of(dot_node);
+    assert!((dot_rect.size.width.value() - 7.0).abs() < 0.5);
+    assert!((dot_rect.size.height.value() - 7.0).abs() < 0.5);
+    let dot_vis = harness
+        .window()
+        .visual_style(dot_node)
+        .expect("circular dot visual style");
+    assert_eq!(dot_vis.corner_radius, CornerRadii::all(theme.radius.pill));
     assert_has_a11y_role(harness.window(), accesskit::Role::Button, "Refresh");
     assert_has_a11y_role(
         harness.window(),

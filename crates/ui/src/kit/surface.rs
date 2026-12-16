@@ -39,7 +39,7 @@ macro_rules! surface_box {
 
 surface_box!(pub GlassPanel, LayoutStyle::default().column(), ; |s, ctx, parent| {
     let mut l = s.layout.clone();
-    l.clip = Clip::Rounded(CornerRadii::all(ctx.theme.radius.md));
+    l.clip = Clip::Rounded(CornerRadii::all(ctx.theme.radius.base));
     let n = ctx.mount_surface(parent, SurfaceRole::GlassPanel, l);
     ctx.set_a11y(n, accesskit::Role::Group, "panel", None);
     n

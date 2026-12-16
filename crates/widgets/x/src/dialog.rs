@@ -14,7 +14,7 @@ use ui::{
         feedback::{AlertBanner, AlertTone, Badge, BadgeTone, Spinner},
         input::SearchInput,
         overlay::{ModalHandle, ModalPreset, ModalShell},
-        tabs::{TabBar, TabItem, TabStyle},
+        tabs::{TabBar, TabItem},
         virtual_list::{ScrollCallback, VirtualList, VirtualListModel},
     },
     interaction::{EventPhase, Propagation},
@@ -320,19 +320,17 @@ impl ManageAccountsDialog {
         };
         let tab_queue = Rc::clone(state.actions);
         let tab_wake = state.dispatcher.clone();
-        TabBar::new(tab_items, active_tab)
-            .style(TabStyle::Segmented)
-            .mount_with(ctx, top_bar, move |idx| {
-                let page = if idx == 0 {
-                    DialogPage::Monitored
-                } else {
-                    DialogPage::Add
-                };
-                tab_queue
-                    .borrow_mut()
-                    .push(UiAction::SelectDialogPage(page));
-                tab_wake.wake();
-            });
+        TabBar::new(tab_items, active_tab).mount_with(ctx, top_bar, move |idx| {
+            let page = if idx == 0 {
+                DialogPage::Monitored
+            } else {
+                DialogPage::Add
+            };
+            tab_queue
+                .borrow_mut()
+                .push(UiAction::SelectDialogPage(page));
+            tab_wake.wake();
+        });
 
         let right_controls = ctx.mount_box(
             top_bar,

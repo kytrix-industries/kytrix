@@ -62,7 +62,7 @@ define_icons! {
         ArrowUp => "arrow-up", ArrowDown => "arrow-down", Refresh => "arrows-clockwise",
         Copy => "copy", Pin => "push-pin", PinSlash => "push-pin-slash", Lock => "lock", Eye => "eye", EyeOff => "eye-slash",
         AlertTriangle => "warning", Info => "info", CheckCircle => "check-circle",
-        XCircle => "x-circle", Settings => "gear-six", Bell => "bell", Maximize => "square",
+        XCircle => "x-circle", Settings => "gear", Bell => "bell", Maximize => "square",
         Restore => "copy-simple", Minimize => "minus", ExternalLink => "arrow-square-out",
         Terminal => "terminal", VolumeOn => "speaker-high", VolumeOff => "speaker-slash",
         Trash => "trash", Repeat => "repeat", Play => "play", Globe => "globe",
