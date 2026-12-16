@@ -19,6 +19,7 @@ use crate::{
 struct KytrixDelegate {
     services: Option<ShellServices>,
     shell: Option<ShellApp>,
+    initial_tick_done: bool,
 }
 
 impl WindowDelegate for KytrixDelegate {
@@ -36,6 +37,7 @@ impl WindowDelegate for KytrixDelegate {
             ctx.uses_macos_chrome(),
         );
         self.shell = Some(shell);
+        self.initial_tick_done = true;
     }
 
     fn handle_input(
@@ -50,6 +52,9 @@ impl WindowDelegate for KytrixDelegate {
     }
 
     fn tick(&mut self, window: &mut Window, reactive: &mut ReactiveRuntime, dt_s: f64) -> bool {
+        if std::mem::take(&mut self.initial_tick_done) {
+            return false;
+        }
         self.shell
             .as_mut()
             .is_some_and(|s| s.tick_frame(window, reactive, dt_s))
@@ -124,6 +129,7 @@ pub fn run_desktop_app(services: ShellServices) -> Result<(), EngineError> {
         KytrixDelegate {
             services: Some(services),
             shell: None,
+            initial_tick_done: false,
         },
     )
 }

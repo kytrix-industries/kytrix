@@ -385,7 +385,7 @@ fn model_metadata_config_validation_grouping_and_cascading_filters() {
     };
     assert_eq!(format_time(&bad_instant, UtcOffset::UTC).as_str(), "--:--");
 
-    let store = Arc::new(i18n_locales::load_embedded().expect("embedded i18n"));
+    let store = i18n_locales::embedded();
     let en = Translate::new(Arc::clone(&store), Locale::En);
     let zh = Translate::new(store, Locale::ZhCn);
     assert_eq!(

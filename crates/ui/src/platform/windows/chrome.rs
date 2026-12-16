@@ -1,3 +1,4 @@
+use parking_lot::Mutex;
 use windows::{
     Win32::{
         Foundation::*,
@@ -44,6 +45,25 @@ pub fn apply_immersive_dark_mode(hwnd: HWND, dark_mode: bool) {
 
 pub(crate) fn apply_window_cloak(hwnd: HWND, cloaked: bool) {
     set_dwm_attr(hwnd, DWMWA_CLOAK, &BOOL::from(cloaked));
+}
+
+static FIRST_REVEAL_FLUSH_FN: Mutex<fn()> = Mutex::new(real_first_reveal_flush);
+
+pub(crate) fn real_first_reveal_flush() {
+    unsafe {
+        let _ = DwmFlush();
+    }
+}
+
+pub(crate) fn noop_first_reveal_flush() {}
+
+pub(crate) fn replace_first_reveal_flush(f: fn()) -> fn() {
+    std::mem::replace(&mut *FIRST_REVEAL_FLUSH_FN.lock(), f)
+}
+
+pub(crate) fn flush_dwm_for_first_reveal() {
+    let f = *FIRST_REVEAL_FLUSH_FN.lock();
+    f();
 }
 
 pub(crate) fn frame_thickness_y(dpi: u32) -> i32 {

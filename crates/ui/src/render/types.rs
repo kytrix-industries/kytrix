@@ -22,6 +22,14 @@ pub trait RendererBackend {
         motion: &MotionTable,
         atlas: &mut GlyphAtlas,
     ) -> Result<RenderStats, RenderError>;
+    fn render_first_frame(
+        &mut self,
+        dl: &DisplayList,
+        motion: &MotionTable,
+        atlas: &mut GlyphAtlas,
+    ) -> Result<RenderStats, RenderError> {
+        self.render_frame(dl, motion, atlas)
+    }
     fn render_motion_only(
         &mut self,
         dl: &DisplayList,
@@ -32,6 +40,9 @@ pub trait RendererBackend {
     }
     fn set_frame_damage(&mut self, _damage: RenderDamage) {}
     fn set_in_modal_loop(&mut self, _in_modal: bool) {}
+    fn will_reconfigure_on_resize(&self, _width: u32, _height: u32) -> bool {
+        false
+    }
     fn resize_surface(&mut self, _width: u32, _height: u32) -> Result<(), RenderError> {
         Ok(())
     }

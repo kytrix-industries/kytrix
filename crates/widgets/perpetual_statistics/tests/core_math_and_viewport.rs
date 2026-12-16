@@ -1,5 +1,3 @@
-use std::sync::Arc;
-
 use data_core::{Decimal, UnixMillis, parse_decimal};
 use i18n::{Locale, Translate};
 use market_model::{
@@ -48,7 +46,7 @@ fn ts(ms: i64) -> UnixMillis {
 
 fn make_lang() -> LanguageState {
     let mut reactive = ReactiveRuntime::new();
-    let store = Arc::new(i18n_locales::load_embedded().expect("embedded i18n"));
+    let store = i18n_locales::embedded();
     let translate = Translate::new(store, Locale::En);
     LanguageState::new(&mut reactive, translate)
 }

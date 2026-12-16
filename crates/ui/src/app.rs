@@ -204,6 +204,13 @@ pub struct Window {
     reconcile_dirty: bool,
 }
 
+pub(crate) struct PreparedFirstFrame {
+    did_cascade: bool,
+    did_layout: bool,
+    layout_report: LayoutReport,
+    vp: [u32; 2],
+}
+
 impl Window {
     pub fn new(
         id: WindowId,
@@ -2600,6 +2607,50 @@ impl Window {
                 damage = union_phys_rect(damage, self.node_screen_phys_rect(n, dpr));
             }
         }
+        let (did_cascade, did_layout, layout_report) = self.run_layout_phase(shaper);
+        if !full_damage {
+            for &n in &tracked_dirty {
+                if self.tree.is_alive(n) {
+                    damage = union_phys_rect(damage, self.node_screen_phys_rect(n, dpr));
+                }
+            }
+            for &n in &self.tree.dirty.paint_nodes {
+                if self.tree.is_alive(n) {
+                    damage = union_phys_rect(damage, self.node_screen_phys_rect(n, dpr));
+                }
+            }
+        }
+        let frame_damage_state = if full_damage {
+            DamageState::Full
+        } else {
+            clamp_damage(damage, vp)
+        };
+        let frame_damage = damage_rect_for(frame_damage_state, vp);
+        self.run_paint_phase(shaper, atlas, caret_vis, renderer.completed_fence());
+        let render_dmg = if full_damage || did_layout || did_cascade || motion_pending {
+            RenderDamage::Full
+        } else {
+            quantize_damage_px(frame_damage_state, vp)
+        };
+        renderer.set_frame_damage(render_dmg);
+        let stats = if self.has_ever_painted {
+            renderer.render_frame(&self.display_list, &self.motion, atlas)
+        } else {
+            renderer.render_first_frame(&self.display_list, &self.motion, atlas)
+        };
+        renderer.set_frame_damage(RenderDamage::Full);
+        let stats = stats?;
+        Ok(self.finish_structural_render(
+            now_s,
+            did_cascade,
+            did_layout,
+            layout_report,
+            frame_damage,
+            stats,
+        ))
+    }
+
+    fn run_layout_phase(&mut self, shaper: &mut TextShaper) -> (bool, bool, LayoutReport) {
         let did_cascade = !self.tree.dirty.style_cascade.is_empty();
         if did_cascade {
             resolve_dirty_subtrees(&mut self.tree);
@@ -2640,47 +2691,41 @@ impl Window {
         }
         self.apply_popups();
         self.position_tooltip();
-        if !full_damage {
-            for &n in &tracked_dirty {
-                if self.tree.is_alive(n) {
-                    damage = union_phys_rect(damage, self.node_screen_phys_rect(n, dpr));
-                }
-            }
-            for &n in &self.tree.dirty.paint_nodes {
-                if self.tree.is_alive(n) {
-                    damage = union_phys_rect(damage, self.node_screen_phys_rect(n, dpr));
-                }
-            }
-        }
-        let frame_damage_state = if full_damage {
-            DamageState::Full
-        } else {
-            clamp_damage(damage, vp)
-        };
-        let frame_damage = damage_rect_for(frame_damage_state, vp);
+        (did_cascade, did_layout, layout_report)
+    }
+
+    fn run_paint_phase(
+        &mut self,
+        shaper: &mut TextShaper,
+        atlas: &mut GlyphAtlas,
+        caret_vis: bool,
+        completed_fence: u64,
+    ) {
         self.text_to_editor.clear();
         for (&id, ed) in &self.editors {
             self.text_to_editor
                 .insert(ed.target_text_node.unwrap_or(id), id);
         }
-        paint_scene(self, shaper, atlas, caret_vis, renderer.completed_fence());
+        paint_scene(self, shaper, atlas, caret_vis, completed_fence);
         self.motion
             .sync_bounds_from_display_list(&self.display_list);
-        let render_dmg = if full_damage || did_layout || did_cascade || motion_pending {
-            RenderDamage::Full
-        } else {
-            quantize_damage_px(frame_damage_state, vp)
-        };
-        renderer.set_frame_damage(render_dmg);
-        let stats = renderer.render_frame(&self.display_list, &self.motion, atlas);
-        renderer.set_frame_damage(RenderDamage::Full);
-        let stats = stats?;
+    }
+
+    fn finish_structural_render(
+        &mut self,
+        now_s: f64,
+        did_cascade: bool,
+        did_layout: bool,
+        layout_report: LayoutReport,
+        frame_damage: Option<[f32; 4]>,
+        stats: RenderStats,
+    ) -> FrameOutcome {
         self.last_render_stats = stats;
         if stats.skipped {
             self.scene_dirty = true;
             self.tree.dirty.full_paint = true;
             self.pacer.request_redraw();
-            return Ok(FrameOutcome {
+            return FrameOutcome {
                 frame_index: self.frame_index,
                 did_cascade,
                 did_layout,
@@ -2691,7 +2736,7 @@ impl Window {
                 damage_rect: frame_damage,
                 layout_report,
                 render_stats: stats,
-            });
+            };
         }
         self.pacer
             .record_rendered(now_s, stats.frame_time_us as f64 / 1000.0);
@@ -2708,7 +2753,7 @@ impl Window {
             sync_tooltip_after_hover(self);
             self.pacer.request_redraw();
         }
-        Ok(FrameOutcome {
+        FrameOutcome {
             frame_index: self.frame_index,
             did_cascade,
             did_layout,
@@ -2719,7 +2764,65 @@ impl Window {
             damage_rect: frame_damage,
             layout_report,
             render_stats: stats,
-        })
+        }
+    }
+
+    pub(crate) fn prepare_first_frame(
+        &mut self,
+        now_s: f64,
+        shaper: &mut TextShaper,
+        atlas: &mut GlyphAtlas,
+    ) -> PreparedFirstFrame {
+        self.set_clock(now_s);
+        let vp = self.viewport_px();
+        self.frame_index += 1;
+        atlas.begin_frame(self.frame_index, 0);
+        let (did_cascade, did_layout, layout_report) = self.run_layout_phase(shaper);
+        self.run_paint_phase(shaper, atlas, true, 0);
+        self.tree.clear_all_dirty_queues();
+        (
+            self.scene_dirty,
+            self.motion_dirty,
+            self.motion_present_pending,
+            self.backdrop_dirty,
+        ) = (false, false, false, false);
+        PreparedFirstFrame {
+            did_cascade,
+            did_layout,
+            layout_report,
+            vp,
+        }
+    }
+
+    pub(crate) fn has_pending_structural_or_motion(&self) -> bool {
+        self.scene_dirty
+            || self.motion_dirty
+            || self.backdrop_dirty
+            || self.tree.dirty.paint_dirty
+            || self.tree.dirty.layout_dirty
+            || !self.tree.dirty.style_cascade.is_empty()
+    }
+
+    pub(crate) fn submit_prepared_first_frame(
+        &mut self,
+        now_s: f64,
+        prep: PreparedFirstFrame,
+        atlas: &mut GlyphAtlas,
+        renderer: &mut dyn RendererBackend,
+    ) -> Result<FrameOutcome, RenderError> {
+        let frame_damage = damage_rect_for(DamageState::Full, prep.vp);
+        renderer.set_frame_damage(RenderDamage::Full);
+        let stats = renderer.render_first_frame(&self.display_list, &self.motion, atlas);
+        renderer.set_frame_damage(RenderDamage::Full);
+        let stats = stats?;
+        Ok(self.finish_structural_render(
+            now_s,
+            prep.did_cascade,
+            prep.did_layout,
+            prep.layout_report,
+            frame_damage,
+            stats,
+        ))
     }
 
     pub(crate) fn apply_popups(&mut self) {
@@ -2936,6 +3039,36 @@ impl App {
             .get_mut(id.index(), id.generation())
             .ok_or_else(|| RenderError::Surface("invalid or closed window id".into()))?;
         w.step_frame(now_s, dt_s, &mut self.shaper, &mut self.atlas, renderer)
+    }
+
+    pub(crate) fn prepare_first_frame(
+        &mut self,
+        id: WindowId,
+        now_s: f64,
+    ) -> Option<PreparedFirstFrame> {
+        let _ = self.flush_reactive(id);
+        let w = self.windows.get_mut(id.index(), id.generation())?;
+        Some(w.prepare_first_frame(now_s, &mut self.shaper, &mut self.atlas))
+    }
+
+    pub(crate) fn submit_prepared_first_frame(
+        &mut self,
+        id: WindowId,
+        now_s: f64,
+        prep: PreparedFirstFrame,
+        renderer: &mut dyn RendererBackend,
+    ) -> Result<FrameOutcome, RenderError> {
+        let w = self
+            .windows
+            .get_mut(id.index(), id.generation())
+            .ok_or_else(|| RenderError::Surface("invalid or closed window id".into()))?;
+        w.submit_prepared_first_frame(now_s, prep, &mut self.atlas, renderer)
+    }
+
+    pub(crate) fn window_has_pending_mutation(&mut self, id: WindowId) -> bool {
+        let _ = self.flush_reactive(id);
+        self.window(id)
+            .is_some_and(Window::has_pending_structural_or_motion)
     }
 }
 

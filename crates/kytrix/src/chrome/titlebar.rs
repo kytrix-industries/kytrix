@@ -722,7 +722,7 @@ mod tests {
             )
             .expect("headless window");
         let theme = Arc::new(Theme::from_config(ThemeConfig::default()));
-        let i18n_store = Arc::new(i18n_locales::load_embedded().expect("i18n"));
+        let i18n_store = i18n_locales::embedded();
         let tr_en = Translate::new(Arc::clone(&i18n_store), Locale::En);
         let tr_zh = Translate::new(i18n_store, Locale::ZhCn);
 

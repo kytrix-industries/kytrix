@@ -1,12 +1,21 @@
+use std::{sync::Arc, time::Instant};
+
 use i18n::Locale;
-use i18n_locales::{EN_YAML, ZH_CN_YAML, load_embedded};
+use i18n_locales::embedded;
 
 #[test]
 fn embedded_locales_have_complete_key_and_placeholder_parity() {
-    assert!(!EN_YAML.is_empty());
-    assert!(!ZH_CN_YAML.is_empty());
-
-    let catalog = load_embedded().expect("embedded yaml catalogs must parse cleanly");
+    let t0 = Instant::now();
+    let catalog = embedded();
+    let first_init_us = t0.elapsed().as_secs_f64() * 1_000_000.0;
+    let catalog_second = embedded();
+    assert!(Arc::ptr_eq(&catalog, &catalog_second));
+    if !cfg!(debug_assertions) {
+        assert!(
+            first_init_us < 500.0,
+            "embedded() static init regressed: {first_init_us:.2}us"
+        );
+    }
     let en_keys = catalog.keys(Locale::En);
     let zh_keys = catalog.keys(Locale::ZhCn);
     assert!(!en_keys.is_empty());

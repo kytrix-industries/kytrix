@@ -478,7 +478,7 @@ fn perf_gate_suite() {
     vp_500.clamp(500);
     let theme = Theme::dark();
     let mut reactive = ReactiveRuntime::new();
-    let i18n_store = Arc::new(i18n_locales::load_embedded().expect("embedded i18n"));
+    let i18n_store = i18n_locales::embedded();
     let lang = LanguageState::new(&mut reactive, Translate::new(i18n_store, Locale::En));
     let mut scratch = SceneScratch::default();
 

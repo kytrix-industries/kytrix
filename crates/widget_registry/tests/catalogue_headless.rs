@@ -111,7 +111,7 @@ fn catalogue_registers_all_23_active_widgets_and_matches_crates_on_disk() {
 
 #[test]
 fn every_registered_widget_translates_in_all_embedded_languages() {
-    let i18n = i18n_locales::load_embedded().expect("embedded locales");
+    let i18n = i18n_locales::embedded();
     let languages = [Locale::En, Locale::ZhCn];
 
     let registry = build_registry().expect("catalogue");
@@ -219,7 +219,7 @@ fn all_23_widgets_mount_render_switch_theme_and_locale_and_settle_idle_headlessl
 
 #[test]
 fn plain_widgets_omit_default_chrome_title_and_split_headers_preserve_left_right_geometry() {
-    let i18n = i18n_locales::load_embedded().expect("embedded locales");
+    let i18n = i18n_locales::embedded();
     let split_header_ids = [
         "kytrix.financial_index",
         "kytrix.global_shipping_chokepoint",

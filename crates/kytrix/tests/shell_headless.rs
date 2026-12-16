@@ -969,7 +969,7 @@ fn settings_antigravity_search_live_theme_proxy_venues_and_account() {
     let fixed: Timestamp = "2026-07-15T14:30:00Z".parse().expect("ts");
     let mut h = TestHarness::build(false, None, fixed);
 
-    let store = Arc::new(i18n_locales::load_embedded().expect("locales"));
+    let store = i18n_locales::embedded();
     let tr_en = Translate::new(Arc::clone(&store), Locale::En);
     let tr_zh = Translate::new(store, Locale::ZhCn);
 

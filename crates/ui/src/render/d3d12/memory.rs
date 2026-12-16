@@ -419,6 +419,7 @@ pub(crate) struct FrameUploadArena {
     ptr: *mut u8,
     cap: u64,
     cursor: u64,
+    realloc_count: u64,
 }
 
 unsafe impl Send for FrameUploadArena {}
@@ -436,7 +437,12 @@ impl FrameUploadArena {
             ptr,
             cap,
             cursor: 0,
+            realloc_count: 0,
         })
+    }
+
+    pub(crate) fn realloc_count(&self) -> u64 {
+        self.realloc_count
     }
 
     pub(crate) fn reset(&mut self) {
@@ -470,6 +476,7 @@ impl FrameUploadArena {
         self.ptr = next_ptr;
         self.cap = next_cap;
         self.cursor = bytes;
+        self.realloc_count += 1;
         Ok(0)
     }
 
@@ -1215,6 +1222,10 @@ impl FrameRing {
 
     pub(crate) fn last_gpu_time_us(&self) -> f64 {
         self.last_gpu_time_us
+    }
+
+    pub(crate) fn upload_arena_realloc_count(&self) -> u64 {
+        self.slots.iter().map(|s| s.upload.realloc_count()).sum()
     }
 
     pub(crate) fn pending_submit_fence(&self) -> u64 {

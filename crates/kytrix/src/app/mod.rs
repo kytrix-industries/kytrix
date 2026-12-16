@@ -125,7 +125,7 @@ impl ShellApp {
         dispatcher: Dispatcher,
         macos_insets: bool,
     ) -> Self {
-        let i18n_store = Arc::new(i18n_locales::load_embedded().expect("embedded i18n locales"));
+        let i18n_store = i18n_locales::embedded();
         let initial_cfg = services.config.current();
         let translate = Translate::new(i18n_store, initial_cfg.locale);
         let theme_cfg = theme_config_from_app_config(&initial_cfg);

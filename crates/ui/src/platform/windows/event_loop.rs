@@ -42,16 +42,18 @@ pub(crate) fn compute_jit_sample_hold_ms(
     ewma_cpu_gpu_ms: f64,
     elapsed_since_vblank_ms: f64,
     in_modal: bool,
-    has_pending_resize: bool,
+    will_reconfigure_resize: bool,
 ) -> f64 {
-    if in_modal || has_pending_resize || !refresh_hz.is_finite() || refresh_hz <= 0.0 {
+    if will_reconfigure_resize || !refresh_hz.is_finite() || refresh_hz <= 0.0 {
         return 0.0;
     }
     let period_ms = 1000.0 / refresh_hz.clamp(24.0, 500.0);
-    let budget_ms = ewma_cpu_gpu_ms.max(0.4) + 1.5;
+    let safety_margin_ms = if in_modal { 2.2 } else { 1.5 };
+    let budget_ms = ewma_cpu_gpu_ms.max(0.4) + safety_margin_ms;
     let hold = period_ms - budget_ms - elapsed_since_vblank_ms.max(0.0);
+    let max_ratio = if in_modal { 0.72 } else { 0.65 };
     if hold >= 0.5 {
-        hold.min(period_ms * 0.65)
+        hold.min(period_ms * max_ratio)
     } else {
         0.0
     }

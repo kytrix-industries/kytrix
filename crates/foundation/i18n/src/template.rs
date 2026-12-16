@@ -4,6 +4,56 @@ use smol_str::SmolStr;
 
 use crate::error::I18nError;
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum StaticTemplatePart {
+    Literal(&'static str),
+    Param(&'static str),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum StaticTemplate {
+    Static(&'static str),
+    Interpolated {
+        parts: &'static [StaticTemplatePart],
+        min_len: usize,
+    },
+}
+
+impl StaticTemplate {
+    pub(crate) fn render_static(&self) -> SmolStr {
+        match self {
+            Self::Static(text) => SmolStr::new_static(text),
+            Self::Interpolated { .. } => self.render(&[]),
+        }
+    }
+
+    pub(crate) fn render(&self, args: &[(&str, &dyn fmt::Display)]) -> SmolStr {
+        match self {
+            Self::Static(text) => SmolStr::new_static(text),
+            Self::Interpolated { parts, min_len } => render_parts(
+                parts.iter().map(|part| match part {
+                    StaticTemplatePart::Literal(text) => (*text, false),
+                    StaticTemplatePart::Param(name) => (*name, true),
+                }),
+                *min_len,
+                args,
+            ),
+        }
+    }
+
+    pub(crate) fn param_names(&self) -> Vec<SmolStr> {
+        match self {
+            Self::Static(_) => Vec::new(),
+            Self::Interpolated { parts, .. } => {
+                collect_param_names(parts.iter().filter_map(|p| match p {
+                    StaticTemplatePart::Literal(_) => None,
+                    StaticTemplatePart::Param(name) => Some(*name),
+                }))
+            }
+        }
+    }
+}
+
 #[derive(Debug)]
 pub(crate) enum TemplatePart {
     Literal(SmolStr),
@@ -94,22 +144,14 @@ impl Template {
     pub(crate) fn render(&self, args: &[(&str, &dyn fmt::Display)]) -> SmolStr {
         match self {
             Self::Static(text) => text.clone(),
-            Self::Interpolated { parts, min_len } => {
-                let mut buf = String::with_capacity(*min_len + args.len() * 8);
-                for part in parts {
-                    match part {
-                        TemplatePart::Literal(text) => buf.push_str(text.as_str()),
-                        TemplatePart::Param(name) => {
-                            if let Some((_, val)) =
-                                args.iter().rev().find(|(k, _)| *k == name.as_str())
-                            {
-                                let _ = write!(&mut buf, "{val}");
-                            }
-                        }
-                    }
-                }
-                SmolStr::new(&buf)
-            }
+            Self::Interpolated { parts, min_len } => render_parts(
+                parts.iter().map(|part| match part {
+                    TemplatePart::Literal(text) => (text.as_str(), false),
+                    TemplatePart::Param(name) => (name.as_str(), true),
+                }),
+                *min_len,
+                args,
+            ),
         }
     }
 
@@ -117,19 +159,42 @@ impl Template {
         match self {
             Self::Static(_) => Vec::new(),
             Self::Interpolated { parts, .. } => {
-                let mut names = Vec::new();
-                for part in parts {
-                    if let TemplatePart::Param(name) = part
-                        && !names.contains(name)
-                    {
-                        names.push(name.clone());
-                    }
-                }
-                names.sort();
-                names
+                collect_param_names(parts.iter().filter_map(|p| match p {
+                    TemplatePart::Literal(_) => None,
+                    TemplatePart::Param(name) => Some(name.as_str()),
+                }))
             }
         }
     }
+}
+
+fn render_parts<'a>(
+    parts: impl Iterator<Item = (&'a str, bool)>,
+    min_len: usize,
+    args: &[(&str, &dyn fmt::Display)],
+) -> SmolStr {
+    let mut buf = String::with_capacity(min_len + args.len() * 8);
+    for (text, is_param) in parts {
+        if is_param {
+            if let Some((_, val)) = args.iter().rev().find(|(k, _)| *k == text) {
+                let _ = write!(&mut buf, "{val}");
+            }
+        } else {
+            buf.push_str(text);
+        }
+    }
+    SmolStr::new(&buf)
+}
+
+fn collect_param_names<'a>(params: impl Iterator<Item = &'a str>) -> Vec<SmolStr> {
+    let mut names: Vec<SmolStr> = Vec::new();
+    for name in params {
+        if !names.iter().any(|existing| existing.as_str() == name) {
+            names.push(SmolStr::new(name));
+        }
+    }
+    names.sort();
+    names
 }
 
 fn is_valid_placeholder_name(name: &str) -> bool {

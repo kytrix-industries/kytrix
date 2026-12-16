@@ -27,7 +27,12 @@ use ui::{
         },
     },
     headless::{HeadlessApp, HeadlessBackend},
-    kit::{context::UiContext, format::format_price, surface::CanvasRoot},
+    kit::{
+        context::UiContext,
+        format::format_price,
+        icon::{Icon, IconName},
+        surface::CanvasRoot,
+    },
     math::{LogicalPoint, LogicalRect, LogicalSize, ScaleFactor, px},
     reactive::ReactiveRuntime,
     resources::{DecodedImage, ResourceManager},
@@ -1420,6 +1425,155 @@ fn perf_gate_suite() {
         headless
             .trim_idle_resources(bl_win)
             .expect("trim bl resources");
+    }
+
+    {
+        let mut startup_headless = HeadlessApp::new(HeadlessBackend::Auto);
+        let start_win = startup_headless
+            .create_window(
+                "perf-startup-first-frame",
+                LogicalSize::new(px(1280.0), px(720.0)),
+                ScaleFactor::ONE,
+            )
+            .expect("startup gate window");
+        let layout_passes = Rc::new(Cell::new(0u64));
+        {
+            let w = startup_headless.window_mut(start_win).expect("w");
+            let mut ctx = UiContext::new(w, Theme::dark());
+            let root = CanvasRoot::mount(&mut ctx, LayoutStyle::default().column());
+            let lp = Rc::clone(&layout_passes);
+            ctx.window.on_layout_change(root, move |_, _| {
+                lp.set(lp.get() + 1);
+            });
+            let icon_row = ctx.mount_box(
+                root,
+                LayoutStyle::default().row().gap(px(4.0), px(0.0)),
+                VisualStyle::default(),
+            );
+            for &name in IconName::ALL.iter().take(30) {
+                let _ = Icon::new(name).size(px(16.0)).mount(&mut ctx, icon_row);
+            }
+            let _ = ctx.mount_text(
+                root,
+                "BTC-USDT 98,432.50 永续合约 启动首帧门禁",
+                TextRole::ControlLabel,
+                ctx.theme.palette.text_primary,
+                LayoutStyle::default(),
+            );
+        }
+        #[cfg(target_os = "windows")]
+        let tel_before = startup_headless
+            .gpu_telemetry(start_win)
+            .unwrap_or_default();
+        let first_out = startup_headless
+            .step_window(start_win, 16.0)
+            .expect("startup first frame");
+        #[cfg(target_os = "windows")]
+        let tel_after = startup_headless
+            .gpu_telemetry(start_win)
+            .unwrap_or_default();
+
+        let first_atlas_bytes = first_out.render_stats.atlas_upload_bytes;
+        invariants.push(Invariant {
+            name: "first_frame_glyph_atlas_upload_bytes",
+            actual: first_atlas_bytes,
+            limit: 524_288,
+            passed: first_atlas_bytes > 0 && first_atlas_bytes <= 524_288,
+        });
+        let icon_draw_calls = first_out.render_stats.draw_calls as u64;
+        invariants.push(Invariant {
+            name: "first_frame_icon_30_draw_calls",
+            actual: icon_draw_calls,
+            limit: 6,
+            passed: icon_draw_calls > 0 && icon_draw_calls <= 6,
+        });
+        let passes = layout_passes.get();
+        invariants.push(Invariant {
+            name: "first_frame_layout_passes",
+            actual: passes,
+            limit: 1,
+            passed: passes == 1,
+        });
+        #[cfg(target_os = "windows")]
+        {
+            invariants.push(Invariant {
+                name: "first_frame_upload_arena_reallocs",
+                actual: tel_after.upload_arena_reallocs,
+                limit: 0,
+                passed: tel_after.upload_arena_reallocs == 0,
+            });
+            let icon_allocs = tel_after
+                .gpu_alloc_count
+                .saturating_sub(tel_before.gpu_alloc_count);
+            invariants.push(Invariant {
+                name: "first_frame_icon_30_gpu_allocs",
+                actual: icon_allocs,
+                limit: 4,
+                passed: icon_allocs <= 4,
+            });
+            let vram_mib = tel_after.committed_gpu_bytes.div_ceil(1024 * 1024);
+            invariants.push(Invariant {
+                name: "d3d12_startup_committed_vram_mib",
+                actual: vram_mib,
+                limit: 96,
+                passed: vram_mib <= 96,
+            });
+        }
+
+        let mut system_scan_count = 0u64;
+        let font_first_shape_us = measure_median_us(1, 15, || {
+            let mut shaper = ui::text::shaper::TextShaper::new();
+            let style = ui::text::shaper::TextStyle::default();
+            let shaped = shaper.shape("BTC-USDT 98,432.50 永续合约", &[], &style, None);
+            #[cfg(target_os = "windows")]
+            if shaper.system_fonts_loaded() {
+                system_scan_count += 1;
+            }
+            black_box(shaped.width);
+        });
+        #[cfg(target_os = "windows")]
+        invariants.push(Invariant {
+            name: "font_targeted_init_skips_system_scan",
+            actual: system_scan_count,
+            limit: 0,
+            passed: system_scan_count == 0,
+        });
+        metrics.push(Metric {
+            name: "font_targeted_first_shape_us",
+            median_us: font_first_shape_us,
+            max_us_redline: 5_000.0,
+        });
+
+        #[cfg(target_os = "windows")]
+        {
+            let pso_load_us =
+                ui::headless::bench_pso_library_load_all_9_us(if cfg!(debug_assertions) {
+                    3
+                } else {
+                    9
+                });
+            metrics.push(Metric {
+                name: "pso_library_load_all_9_us",
+                median_us: pso_load_us,
+                max_us_redline: 15_000.0,
+            });
+
+            let wm_size_us =
+                ui::headless::bench_modal_wm_size_nonblocking_us(if cfg!(debug_assertions) {
+                    5
+                } else {
+                    40
+                });
+            metrics.push(Metric {
+                name: "modal_wm_size_nonblocking_us",
+                median_us: wm_size_us,
+                max_us_redline: 500.0,
+            });
+        }
+
+        startup_headless
+            .trim_idle_resources(start_win)
+            .expect("trim startup win");
     }
 
     println!(

@@ -2733,6 +2733,8 @@ name = "i18n_locales"
 version = "0.0.3"
 dependencies = [
  "i18n",
+ "serde",
+ "serde-saphyr",
 ]
 
 [[package]]

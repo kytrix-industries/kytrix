@@ -1,3 +1,4 @@
+pub mod bootstrap;
 pub mod device;
 pub mod memory;
 pub mod pipeline;

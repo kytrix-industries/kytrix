@@ -1,8 +1,12 @@
-use i18n::{I18n, I18nError};
+use std::sync::{Arc, LazyLock};
 
-pub const EN_YAML: &str = include_str!("../locales/en.yaml");
-pub const ZH_CN_YAML: &str = include_str!("../locales/zh-CN.yaml");
+use i18n::I18n;
 
-pub fn load_embedded() -> Result<I18n, I18nError> {
-    I18n::from_yaml(EN_YAML, ZH_CN_YAML)
+include!(concat!(env!("OUT_DIR"), "/embedded_locales.rs"));
+
+static EMBEDDED: LazyLock<Arc<I18n>> =
+    LazyLock::new(|| Arc::new(I18n::from_static(EN_ENTRIES, ZH_CN_ENTRIES)));
+
+pub fn embedded() -> Arc<I18n> {
+    Arc::clone(&EMBEDDED)
 }

@@ -1,7 +1,8 @@
-use std::{ffi::c_void, mem::size_of, sync::Arc, time::Instant};
+use std::{collections::VecDeque, ffi::c_void, mem::size_of, sync::Arc, time::Instant};
 
 use ahash::AHashMap;
 use bytemuck::{Pod, Zeroable};
+use etagere::{AllocId, AtlasAllocator, size2};
 use smallvec::SmallVec;
 use windows::Win32::{
     Foundation::{HWND, RECT},
@@ -29,6 +30,7 @@ use crate::{
     error::RenderError,
     headless::{GpuTelemetry, RenderStats, RgbaImage},
     math::{LogicalRect, LogicalSize, ScaleFactor, px},
+    platform::windows::chrome::flush_dwm_for_first_reveal,
     render::{
         capacity::{
             AUX_TARGET_QUANTUM, BackendMode, DamageTracker, clamp_u32_rect,
@@ -36,6 +38,7 @@ use crate::{
             rects_overlap_padded, should_trim_capacity, surface_err, uv_subregion_params,
         },
         d3d12::{
+            bootstrap::take_prewarmed_parts,
             device::{SharedD3d12Context, acquire_shared_context, evict_shared_context},
             memory::{
                 DescriptorTable, FrameRing, GpuMemoryTracker, MAX_SURFACE_DIM, SceneGpuBuffers,
@@ -45,7 +48,7 @@ use crate::{
             },
             pipeline::{
                 P_AMBIENT, P_BD_COMP, P_BRAND_LOADER, P_CHART, P_CHART_GLOW, P_KAWASE_DOWN,
-                P_LAYER, P_QUAD, P_TEX, ROOT_CONSTANT_DWORDS,
+                P_LAYER, P_QUAD, P_TEX, PSO_COUNT, ROOT_CONSTANT_DWORDS,
             },
             swapchain::{D3d12Presenter, DCompSwapChainPresenter, PresentAcquire},
         },
@@ -57,6 +60,8 @@ use crate::{
 };
 
 const IMAGE_CACHE_MAX_ENTRIES: usize = 512;
+const SMALL_IMAGE_MAX_DIM: u32 = 128;
+const IMAGE_ATLAS_PAGE_SIZE: u32 = 512;
 
 pub(crate) fn d3d_readback_err(e: windows::core::Error) -> RenderError {
     RenderError::Readback(e.to_string().into())
@@ -208,37 +213,71 @@ struct AtlasPageGpu {
     rev: u64,
 }
 
-struct ImageGpuEntry {
+struct ImageAtlasPage {
     tex: TrackedResource,
     srv_slot: u32,
+    allocator: AtlasAllocator,
+    state: windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_STATES,
+}
+
+enum ImageStorage {
+    Atlas {
+        page: usize,
+        alloc_id: AllocId,
+        uv_rect: [f32; 4],
+    },
+    Dedicated {
+        tex: TrackedResource,
+        srv_slot: u32,
+    },
+}
+
+struct ImageGpuEntry {
+    storage: ImageStorage,
     last_used_frame: u64,
+}
+
+fn pad_srgb_rgba8_1px(w: u32, h: u32, pixels: &[u8]) -> Vec<u8> {
+    let (pw, ph) = (w as usize + 2, h as usize + 2);
+    let (sr, dr) = (w as usize * 4, pw * 4);
+    let mut padded = vec![0u8; pw * ph * 4];
+    for row in 0..h as usize {
+        let (so, doff) = (row * sr, (row + 1) * dr + 4);
+        padded[doff..doff + sr].copy_from_slice(&pixels[so..so + sr]);
+        padded[doff - 4..doff].copy_from_slice(&pixels[so..so + 4]);
+        padded[doff + sr..doff + sr + 4].copy_from_slice(&pixels[so + sr - 4..so + sr]);
+    }
+    padded.copy_within(dr..dr * 2, 0);
+    padded.copy_within(
+        h as usize * dr..(h as usize + 1) * dr,
+        (h as usize + 1) * dr,
+    );
+    padded
+}
+
+#[derive(Clone, Copy)]
+enum NonTexBatch {
+    Quads { start: u32, count: u32 },
+    Chart(u32),
+    ChartGlows { start: u32, count: u32 },
+    BrandLoaders { start: u32, count: u32 },
 }
 
 #[derive(Clone, Copy)]
 enum DrawBatch {
-    Quads {
-        start: u32,
-        count: u32,
-    },
     TexQuads {
         start: u32,
         count: u32,
         source: TexSource,
     },
-    Chart(u32),
-    ChartGlows {
-        start: u32,
-        count: u32,
-    },
-    BrandLoaders {
-        start: u32,
-        count: u32,
-    },
+    NonTex(NonTexBatch),
 }
 
 fn as_draw_batch(batch: RenderBatch) -> Option<DrawBatch> {
     match batch {
-        RenderBatch::Quads { start, count } => Some(DrawBatch::Quads { start, count }),
+        RenderBatch::Quads { start, count } => {
+            Some(DrawBatch::NonTex(NonTexBatch::Quads { start, count }))
+        }
         RenderBatch::TexQuads {
             start,
             count,
@@ -248,10 +287,15 @@ fn as_draw_batch(batch: RenderBatch) -> Option<DrawBatch> {
             count,
             source,
         }),
-        RenderBatch::Chart(idx) => Some(DrawBatch::Chart(idx)),
-        RenderBatch::ChartGlows { start, count } => Some(DrawBatch::ChartGlows { start, count }),
+        RenderBatch::Chart(idx) => Some(DrawBatch::NonTex(NonTexBatch::Chart(idx))),
+        RenderBatch::ChartGlows { start, count } => {
+            Some(DrawBatch::NonTex(NonTexBatch::ChartGlows { start, count }))
+        }
         RenderBatch::BrandLoaders { start, count } => {
-            Some(DrawBatch::BrandLoaders { start, count })
+            Some(DrawBatch::NonTex(NonTexBatch::BrandLoaders {
+                start,
+                count,
+            }))
         }
         RenderBatch::PushLayer { .. } | RenderBatch::PopLayer | RenderBatch::BackdropBlur(_) => {
             None
@@ -274,6 +318,8 @@ pub struct D3d12Renderer {
     fallback_tex: (TrackedResource, u32),
     fallback_initialized: bool,
     image_cache: AHashMap<(ResourceId, u32, u32), ImageGpuEntry>,
+    image_atlas_pages: Vec<ImageAtlasPage>,
+    retired_image_allocs: VecDeque<(u64, usize, AllocId)>,
     image_keys: Vec<Option<(ResourceId, u32, u32)>>,
     frame_seq: u64,
     backdrop: Option<BackdropTargets>,
@@ -294,6 +340,54 @@ pub struct D3d12Renderer {
 }
 
 impl D3d12Renderer {
+    fn from_prewarmed_parts(
+        ctx: Arc<SharedD3d12Context>,
+        tracker: Arc<GpuMemoryTracker>,
+        ring: FrameRing,
+        descriptors: DescriptorTable,
+        scene_bufs: SceneGpuBuffers,
+        fallback_tex: (TrackedResource, u32),
+        presenter: Option<Box<dyn D3d12Presenter>>,
+        offscreen: Option<OffscreenTarget>,
+    ) -> Self {
+        let buf_count = presenter.as_ref().map_or(1, |p| p.buffer_count());
+        Self {
+            ctx,
+            tracker,
+            ring,
+            descriptors,
+            scene_bufs,
+            presenter,
+            offscreen,
+            damage_tracker: DamageTracker::new(buf_count),
+            pending_damage: RenderDamage::Full,
+            atlas_pages: Vec::with_capacity(4),
+            atlas_seq: 0,
+            fallback_tex,
+            fallback_initialized: false,
+            image_cache: AHashMap::new(),
+            image_atlas_pages: Vec::new(),
+            retired_image_allocs: VecDeque::new(),
+            image_keys: Vec::new(),
+            frame_seq: 0,
+            backdrop: None,
+            layers: (0, 0, Vec::new()),
+            plan: BatchPlan::default(),
+            plan_dl_gen: 0,
+            uploaded_gen: 0,
+            batch_rebuilds: 0,
+            chart_ranges: Vec::new(),
+            chart_tris: 0,
+            chart_scratch: (Vec::new(), Vec::new()),
+            fence: 0,
+            aux_alloc_gen: 0,
+            backdrop_copy_count: 0,
+            kawase_pass_count: 0,
+            partial_scissor_frames: 0,
+            full_render_frames: 0,
+        }
+    }
+
     fn from_context_parts(
         ctx: Arc<SharedD3d12Context>,
         tracker: Arc<GpuMemoryTracker>,
@@ -323,40 +417,16 @@ impl D3d12Renderer {
             )?),
             None => None,
         };
-        let buf_count = presenter.as_ref().map_or(1, |p| p.buffer_count());
-        Ok(Self {
+        Ok(Self::from_prewarmed_parts(
             ctx,
             tracker,
             ring,
             descriptors,
             scene_bufs,
+            (fb_tex, fb_srv),
             presenter,
             offscreen,
-            damage_tracker: DamageTracker::new(buf_count),
-            pending_damage: RenderDamage::Full,
-            atlas_pages: Vec::with_capacity(4),
-            atlas_seq: 0,
-            fallback_tex: (fb_tex, fb_srv),
-            fallback_initialized: false,
-            image_cache: AHashMap::new(),
-            image_keys: Vec::new(),
-            frame_seq: 0,
-            backdrop: None,
-            layers: (0, 0, Vec::new()),
-            plan: BatchPlan::default(),
-            plan_dl_gen: 0,
-            uploaded_gen: 0,
-            batch_rebuilds: 0,
-            chart_ranges: Vec::new(),
-            chart_tris: 0,
-            chart_scratch: (Vec::new(), Vec::new()),
-            fence: 0,
-            aux_alloc_gen: 0,
-            backdrop_copy_count: 0,
-            kawase_pass_count: 0,
-            partial_scissor_frames: 0,
-            full_render_frames: 0,
-        })
+        ))
     }
 
     pub(crate) fn build_with_context(
@@ -463,6 +533,15 @@ impl D3d12Renderer {
         scale: ScaleFactor,
         mode: BackendMode,
     ) -> Result<Self, RenderError> {
+        Self::new_for_win32_window_with_ctx(acquire_shared_context(mode), hwnd, size, scale)
+    }
+
+    pub(crate) fn new_for_win32_window_with_ctx(
+        ctx: Result<Arc<SharedD3d12Context>, RenderError>,
+        hwnd: HWND,
+        size: LogicalSize,
+        scale: ScaleFactor,
+    ) -> Result<Self, RenderError> {
         let dpr = scale.value().max(1.0);
         let pw = (size.width.0 * dpr)
             .round()
@@ -470,20 +549,38 @@ impl D3d12Renderer {
         let ph = (size.height.0 * dpr)
             .round()
             .clamp(1.0, MAX_SURFACE_DIM as f32) as u32;
-        Self::build_with_context(
-            acquire_shared_context(mode),
-            &mut |ctx, tracker, descriptors| {
-                let pres: Box<dyn D3d12Presenter> = Box::new(DCompSwapChainPresenter::new(
-                    ctx,
-                    tracker,
-                    descriptors,
-                    hwnd,
-                    pw,
-                    ph,
-                )?);
-                Ok((Some(pres), None))
-            },
-        )
+        let ctx = ctx?;
+        if let Some(mut parts) = take_prewarmed_parts(&ctx) {
+            let pres: Box<dyn D3d12Presenter> = Box::new(DCompSwapChainPresenter::new(
+                &parts.ctx,
+                &parts.tracker,
+                &mut parts.descriptors,
+                hwnd,
+                pw,
+                ph,
+            )?);
+            return Ok(Self::from_prewarmed_parts(
+                parts.ctx,
+                parts.tracker,
+                parts.ring,
+                parts.descriptors,
+                parts.scene_bufs,
+                parts.fallback_tex,
+                Some(pres),
+                None,
+            ));
+        }
+        Self::build_with_context(Ok(ctx), &mut |ctx, tracker, descriptors| {
+            let pres: Box<dyn D3d12Presenter> = Box::new(DCompSwapChainPresenter::new(
+                ctx,
+                tracker,
+                descriptors,
+                hwnd,
+                pw,
+                ph,
+            )?);
+            Ok((Some(pres), None))
+        })
     }
 
     pub(crate) fn new_with_presenter(
@@ -520,7 +617,16 @@ impl D3d12Renderer {
             dirty_present_count: self.dirty_present_count(),
             current_max_latency: self.current_max_latency(),
             last_gpu_time_us: self.last_gpu_time_us(),
+            upload_arena_reallocs: self.upload_arena_realloc_count(),
         }
+    }
+
+    pub fn upload_arena_realloc_count(&self) -> u64 {
+        self.ring.upload_arena_realloc_count()
+    }
+
+    pub(crate) fn image_atlas_page_count(&self) -> usize {
+        self.image_atlas_pages.len()
     }
 
     pub fn committed_gpu_bytes(&self) -> u64 {
@@ -887,15 +993,17 @@ impl D3d12Renderer {
             }
             let p = &mut self.atlas_pages[idx];
             if need_new || p.epoch != ep || (!inc_ok && p.rev != rev) {
+                let used_h = atlas.page_used_height(idx as u16).unwrap_or(s).clamp(1, s);
+                let slice_len = used_h as usize * s as usize * 4;
                 let frame_slot = &mut self.ring.slots[slot];
                 let (src, fp) = frame_slot.upload.alloc_rgba8_upload(
                     &self.ctx.device,
                     &self.tracker,
                     &mut frame_slot.retired,
                     s as u32,
-                    s as u32,
+                    used_h as u32,
                     fmt,
-                    px,
+                    &px[..slice_len],
                 )?;
                 if !need_new {
                     transition_resource(
@@ -912,8 +1020,8 @@ impl D3d12Renderer {
                     D3D12_RESOURCE_STATE_COPY_DEST,
                     D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE,
                 );
+                uploaded += slice_len as u64;
                 p.epoch = ep;
-                uploaded += px.len() as u64;
                 *full = true;
             }
             p.rev = rev;
@@ -1019,11 +1127,129 @@ impl D3d12Renderer {
         Ok(())
     }
 
+    fn recycle_retired_image_allocs(&mut self, completed_fence: u64) {
+        while let Some(&(fence, _, _)) = self.retired_image_allocs.front() {
+            if fence > completed_fence {
+                break;
+            }
+            let (_, page_idx, alloc_id) = self
+                .retired_image_allocs
+                .pop_front()
+                .expect("retired image alloc");
+            self.image_atlas_pages[page_idx]
+                .allocator
+                .deallocate(alloc_id);
+        }
+    }
+
+    fn allocate_in_image_atlas(
+        &mut self,
+        w: u32,
+        h: u32,
+        completed_fence: u64,
+    ) -> Result<(usize, AllocId, u32, u32), RenderError> {
+        self.recycle_retired_image_allocs(completed_fence);
+        let req = size2((w + 2) as i32, (h + 2) as i32);
+        for (page_idx, page) in self.image_atlas_pages.iter_mut().enumerate() {
+            if let Some(alloc) = page.allocator.allocate(req) {
+                return Ok((
+                    page_idx,
+                    alloc.id,
+                    alloc.rectangle.min.x as u32,
+                    alloc.rectangle.min.y as u32,
+                ));
+            }
+        }
+        let tex = create_committed_texture2d(
+            &self.ctx.device,
+            &self.tracker,
+            IMAGE_ATLAS_PAGE_SIZE,
+            IMAGE_ATLAS_PAGE_SIZE,
+            DXGI_FORMAT_R8G8B8A8_UNORM_SRGB,
+            D3D12_RESOURCE_FLAG_NONE,
+            D3D12_RESOURCE_STATE_COPY_DEST,
+            None,
+        )?;
+        let srv_slot = self.descriptors.alloc_persistent_srv(completed_fence)?;
+        self.descriptors.write_tex2d_srv(
+            &self.ctx.device,
+            srv_slot,
+            &tex.resource,
+            DXGI_FORMAT_R8G8B8A8_UNORM_SRGB,
+        );
+        let mut allocator = AtlasAllocator::new(size2(
+            IMAGE_ATLAS_PAGE_SIZE as i32,
+            IMAGE_ATLAS_PAGE_SIZE as i32,
+        ));
+        let alloc = allocator
+            .allocate(req)
+            .expect("small image fits in fresh atlas page");
+        let page_idx = self.image_atlas_pages.len();
+        self.image_atlas_pages.push(ImageAtlasPage {
+            tex,
+            srv_slot,
+            allocator,
+            state: D3D12_RESOURCE_STATE_COPY_DEST,
+        });
+        Ok((
+            page_idx,
+            alloc.id,
+            alloc.rectangle.min.x as u32,
+            alloc.rectangle.min.y as u32,
+        ))
+    }
+
+    fn resolve_tex_srv(&self, source: TexSource) -> Option<u32> {
+        match source {
+            TexSource::Atlas(p) => Some(
+                self.atlas_pages
+                    .get(p as usize)
+                    .map_or(self.fallback_tex.1, |x| x.srv_slot),
+            ),
+            TexSource::Image(i) => self.image_keys.get(i as usize).and_then(|k| {
+                k.and_then(|k| {
+                    self.image_cache.get(&k).map(|entry| match entry.storage {
+                        ImageStorage::Atlas { page, .. } => self.image_atlas_pages[page].srv_slot,
+                        ImageStorage::Dedicated { srv_slot, .. } => srv_slot,
+                    })
+                })
+            }),
+        }
+    }
+
+    fn remap_plan_image_atlas_uvs(&mut self) {
+        for batch in &self.plan.batches {
+            if let RenderBatch::TexQuads {
+                start,
+                count,
+                source: TexSource::Image(img_idx),
+            } = *batch
+                && let Some(Some(key)) = self.image_keys.get(img_idx as usize)
+                && let Some(entry) = self.image_cache.get(key)
+                && let ImageStorage::Atlas { uv_rect, .. } = entry.storage
+            {
+                let du = uv_rect[2] - uv_rect[0];
+                let dv = uv_rect[3] - uv_rect[1];
+                let s = start as usize;
+                let e = s + count as usize;
+                for q in &mut self.plan.tex_quads[s..e] {
+                    q.uv = [
+                        uv_rect[0] + q.uv[0] * du,
+                        uv_rect[1] + q.uv[1] * dv,
+                        uv_rect[0] + q.uv[2] * du,
+                        uv_rect[1] + q.uv[3] * dv,
+                    ];
+                }
+            }
+        }
+    }
+
     fn upload_images(&mut self, slot: usize, dl: &DisplayList) -> Result<(), RenderError> {
         let cmd = self.ring.cmd_list.clone();
         let pending_fence = self.ring.pending_submit_fence();
         let completed_fence = self.ring.completed_fence();
         let frame_seq = self.frame_seq;
+        self.recycle_retired_image_allocs(completed_fence);
         self.image_keys.clear();
         for (rid, img) in &dl.images {
             if img.width == 0 || img.height == 0 {
@@ -1042,6 +1268,49 @@ impl D3d12Renderer {
             let key = (*rid, w, h);
             if let Some(entry) = self.image_cache.get_mut(&key) {
                 entry.last_used_frame = frame_seq;
+            } else if w <= SMALL_IMAGE_MAX_DIM && h <= SMALL_IMAGE_MAX_DIM {
+                let (page_idx, alloc_id, dst_x, dst_y) =
+                    self.allocate_in_image_atlas(w, h, completed_fence)?;
+                let padded = pad_srgb_rgba8_1px(w, h, &img.pixels[..need]);
+                let frame_slot = &mut self.ring.slots[slot];
+                let (src, fp) = frame_slot.upload.alloc_rgba8_upload(
+                    &self.ctx.device,
+                    &self.tracker,
+                    &mut frame_slot.retired,
+                    w + 2,
+                    h + 2,
+                    DXGI_FORMAT_R8G8B8A8_UNORM_SRGB,
+                    &padded,
+                )?;
+                let page = &mut self.image_atlas_pages[page_idx];
+                if page.state != D3D12_RESOURCE_STATE_COPY_DEST {
+                    transition_resource(
+                        &cmd,
+                        &page.tex.resource,
+                        page.state,
+                        D3D12_RESOURCE_STATE_COPY_DEST,
+                    );
+                    page.state = D3D12_RESOURCE_STATE_COPY_DEST;
+                }
+                copy_upload_to_texture(&cmd, &page.tex.resource, dst_x, dst_y, &src, fp);
+                let inv = 1.0 / IMAGE_ATLAS_PAGE_SIZE as f32;
+                let uv_rect = [
+                    (dst_x + 1) as f32 * inv,
+                    (dst_y + 1) as f32 * inv,
+                    (dst_x + 1 + w) as f32 * inv,
+                    (dst_y + 1 + h) as f32 * inv,
+                ];
+                self.image_cache.insert(
+                    key,
+                    ImageGpuEntry {
+                        storage: ImageStorage::Atlas {
+                            page: page_idx,
+                            alloc_id,
+                            uv_rect,
+                        },
+                        last_used_frame: frame_seq,
+                    },
+                );
             } else {
                 let tex = create_committed_texture2d(
                     &self.ctx.device,
@@ -1080,13 +1349,23 @@ impl D3d12Renderer {
                 self.image_cache.insert(
                     key,
                     ImageGpuEntry {
-                        tex,
-                        srv_slot: srv,
+                        storage: ImageStorage::Dedicated { tex, srv_slot: srv },
                         last_used_frame: frame_seq,
                     },
                 );
             }
             self.image_keys.push(Some(key));
+        }
+        for page in &mut self.image_atlas_pages {
+            if page.state == D3D12_RESOURCE_STATE_COPY_DEST {
+                transition_resource(
+                    &cmd,
+                    &page.tex.resource,
+                    D3D12_RESOURCE_STATE_COPY_DEST,
+                    D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE,
+                );
+                page.state = D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
+            }
         }
         if self.image_cache.len() > IMAGE_CACHE_MAX_ENTRIES {
             let excess = self.image_cache.len() - IMAGE_CACHE_MAX_ENTRIES;
@@ -1099,9 +1378,17 @@ impl D3d12Renderer {
             candidates.sort_unstable_by_key(|&(used, key)| (used, key.0.0, key.1, key.2));
             for (_, key) in candidates.into_iter().take(excess) {
                 let entry = self.image_cache.remove(&key).expect("cached image");
-                self.ring.slots[slot].retired.push(entry.tex);
-                self.descriptors
-                    .defer_free_persistent_srv(entry.srv_slot, pending_fence);
+                match entry.storage {
+                    ImageStorage::Atlas { page, alloc_id, .. } => {
+                        self.retired_image_allocs
+                            .push_back((pending_fence, page, alloc_id));
+                    }
+                    ImageStorage::Dedicated { tex, srv_slot } => {
+                        self.ring.slots[slot].retired.push(tex);
+                        self.descriptors
+                            .defer_free_persistent_srv(srv_slot, pending_fence);
+                    }
+                }
             }
         }
         Ok(())
@@ -1340,9 +1627,9 @@ impl D3d12Renderer {
         let can_reuse = motion_only && self.plan_dl_gen == dl.generation && dl.generation != 0;
         if !can_reuse {
             self.plan.rebuild(dl, Some(motion));
-            self.plan_dl_gen = dl.generation;
             self.batch_rebuilds += 1;
         }
+        self.ensure_frame_psos(dl)?;
         let root_vp = (
             dl.viewport_px[0]
                 .clamp(1, MAX_SURFACE_DIM)
@@ -1428,6 +1715,8 @@ impl D3d12Renderer {
         };
 
         if !(can_reuse && self.uploaded_gen == dl.generation && dl.generation != 0) {
+            self.upload_images(slot, dl)?;
+            self.remap_plan_image_atlas_uvs();
             let pending_fence = self.ring.pending_submit_fence();
             let completed_fence = self.ring.completed_fence();
             {
@@ -1473,7 +1762,7 @@ impl D3d12Renderer {
                 }
             }
             self.upload_charts(slot, dl)?;
-            self.upload_images(slot, dl)?;
+            self.plan_dl_gen = dl.generation;
             self.uploaded_gen = dl.generation;
         } else {
             for idx in 0..self.image_keys.len() {
@@ -1559,7 +1848,8 @@ impl D3d12Renderer {
             root_vp.0.min(self.layers.0.max(1)),
             root_vp.1.min(self.layers.1.max(1)),
         );
-        let (mut lstack, mut cleared, mut cur) = (Vec::<(usize, f32)>::new(), false, 0usize);
+        let (mut lstack, mut cleared, mut cur, mut merged_tex_draws) =
+            (Vec::<(usize, f32)>::new(), false, 0usize, 0usize);
         let mut bd_cache: Option<BackdropSnapshotState> = None;
 
         if scissor_rect.is_some() {
@@ -1590,8 +1880,9 @@ impl D3d12Renderer {
                     }
                 }
                 if let Some(amb_idx) = ambient_srv {
+                    let pso = s.ctx.psos.try_get(P_AMBIENT).expect("ambient pso");
                     unsafe {
-                        cmd.SetPipelineState(&s.ctx.psos[P_AMBIENT]);
+                        cmd.SetPipelineState(pso);
                         cmd.SetGraphicsRoot32BitConstant(0, amb_idx, 6);
                         cmd.DrawInstanced(3, 1, 0, 0);
                     }
@@ -1675,8 +1966,9 @@ impl D3d12Renderer {
                         } else {
                             bind_root(self, &cmd, &mut cleared);
                         }
+                        let pso = self.ctx.psos.try_get(P_LAYER).expect("layer pso");
                         unsafe {
-                            cmd.SetPipelineState(&self.ctx.psos[P_LAYER]);
+                            cmd.SetPipelineState(pso);
                             cmd.SetGraphicsRoot32BitConstant(0, bd_srv, 6);
                             cmd.SetGraphicsRoot32BitConstant(0, layer.srv_slot, 7);
                             cmd.SetGraphicsRoot32BitConstant(0, u_idx, 8);
@@ -1726,8 +2018,40 @@ impl D3d12Renderer {
                     }
                     let mut next = Some(first);
                     while let Some(draw) = next.and_then(as_draw_batch) {
-                        self.record_batch(&cmd, draw);
-                        cur += 1;
+                        match draw {
+                            DrawBatch::TexQuads {
+                                start,
+                                mut count,
+                                source,
+                            } => {
+                                let t_srv = self.resolve_tex_srv(source);
+                                cur += 1;
+                                while let Some(DrawBatch::TexQuads {
+                                    start: nstart,
+                                    count: ncount,
+                                    source: nsrc,
+                                }) = plan_batches.get(cur).copied().and_then(as_draw_batch)
+                                {
+                                    if nstart == start + count
+                                        && t_srv.is_some()
+                                        && self.resolve_tex_srv(nsrc) == t_srv
+                                    {
+                                        count += ncount;
+                                        merged_tex_draws += 1;
+                                        cur += 1;
+                                    } else {
+                                        break;
+                                    }
+                                }
+                                if let Some(srv) = t_srv {
+                                    self.record_tex_quads(&cmd, start, count, srv);
+                                }
+                            }
+                            DrawBatch::NonTex(non_tex) => {
+                                self.record_non_tex_batch(&cmd, non_tex);
+                                cur += 1;
+                            }
+                        }
                         next = plan_batches.get(cur).copied();
                     }
                 }
@@ -1768,8 +2092,9 @@ impl D3d12Renderer {
             } else {
                 bind_root(self, &cmd, &mut cleared);
             }
+            let pso = self.ctx.psos.try_get(P_LAYER).expect("layer pso");
             unsafe {
-                cmd.SetPipelineState(&self.ctx.psos[P_LAYER]);
+                cmd.SetPipelineState(pso);
                 cmd.SetGraphicsRoot32BitConstant(0, bd_srv, 6);
                 cmd.SetGraphicsRoot32BitConstant(0, layer.srv_slot, 7);
                 cmd.SetGraphicsRoot32BitConstant(0, u_idx, 8);
@@ -1838,8 +2163,42 @@ impl D3d12Renderer {
             t0.elapsed().as_micros() as u64,
             self.ctx.backend_label,
         );
-        stats.draw_calls += usize::from(dl.ambient_backdrop.is_some());
+        stats.draw_calls = stats.draw_calls.saturating_sub(merged_tex_draws)
+            + usize::from(dl.ambient_backdrop.is_some());
         Ok(stats)
+    }
+
+    fn ensure_frame_psos(&self, dl: &DisplayList) -> Result<(), RenderError> {
+        let mut mask = (1u16 << P_QUAD) | (1u16 << P_TEX);
+        if dl.ambient_backdrop.is_some() {
+            mask |= 1u16 << P_AMBIENT;
+        }
+        if !dl.backdrop_blurs.is_empty() {
+            mask |= (1u16 << P_KAWASE_DOWN) | (1u16 << P_BD_COMP);
+        }
+        if !dl.charts.is_empty() {
+            mask |= 1u16 << P_CHART;
+        }
+        if !dl.chart_glows.is_empty() {
+            mask |= 1u16 << P_CHART_GLOW;
+        }
+        if !dl.brand_loaders.is_empty() {
+            mask |= 1u16 << P_BRAND_LOADER;
+        }
+        if self
+            .plan
+            .batches
+            .iter()
+            .any(|b| matches!(b, RenderBatch::PushLayer { .. } | RenderBatch::PopLayer))
+        {
+            mask |= 1u16 << P_LAYER;
+        }
+        for idx in 0..PSO_COUNT {
+            if (mask & (1u16 << idx)) != 0 {
+                let _ = self.ctx.psos.try_get(idx)?;
+            }
+        }
+        Ok(())
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1964,8 +2323,9 @@ impl D3d12Renderer {
                     D3D12_RESOURCE_STATE_RENDER_TARGET,
                 );
                 bind_render_target(cmd, dst_rtv, dst_active, None);
+                let pso = self.ctx.psos.try_get(P_KAWASE_DOWN).expect("kawase pso");
                 unsafe {
-                    cmd.SetPipelineState(&self.ctx.psos[P_KAWASE_DOWN]);
+                    cmd.SetPipelineState(pso);
                     cmd.SetGraphicsRoot32BitConstant(0, bd_srv, 6);
                     cmd.SetGraphicsRoot32BitConstant(0, src_srv, 7);
                     cmd.SetGraphicsRoot32BitConstant(0, u_idx, 8);
@@ -2012,8 +2372,9 @@ impl D3d12Renderer {
         });
         let src_srv = self.backdrop.as_ref().expect("backdrop").targets[final_idx].srv_slot;
         bind_render_target(cmd, dst_rtv, dst_vp, dst_scissor);
+        let pso = self.ctx.psos.try_get(P_BD_COMP).expect("bd_comp pso");
         unsafe {
-            cmd.SetPipelineState(&self.ctx.psos[P_BD_COMP]);
+            cmd.SetPipelineState(pso);
             cmd.SetGraphicsRoot32BitConstant(0, bd_srv, 6);
             cmd.SetGraphicsRoot32BitConstant(0, src_srv, 7);
             cmd.SetGraphicsRoot32BitConstant(0, u_idx, 8);
@@ -2037,44 +2398,37 @@ impl D3d12Renderer {
         }
     }
 
-    fn record_batch(&self, cmd: &ID3D12GraphicsCommandList, batch: DrawBatch) {
+    fn record_tex_quads(
+        &self,
+        cmd: &ID3D12GraphicsCommandList,
+        start: u32,
+        count: u32,
+        t_srv: u32,
+    ) {
+        let tq_srv = self.scene_bufs.tex_quads.srv_slot.expect("tex_quads srv");
+        let pso = self.ctx.psos.try_get(P_TEX).expect("tex pso");
+        unsafe {
+            cmd.SetPipelineState(pso);
+            cmd.SetGraphicsRoot32BitConstant(0, tq_srv, 6);
+            cmd.SetGraphicsRoot32BitConstant(0, t_srv, 7);
+            cmd.SetGraphicsRoot32BitConstant(0, start, 9);
+            cmd.DrawInstanced(6, count, 0, 0);
+        }
+    }
+
+    fn record_non_tex_batch(&self, cmd: &ID3D12GraphicsCommandList, batch: NonTexBatch) {
         match batch {
-            DrawBatch::Quads { start, count } => {
+            NonTexBatch::Quads { start, count } => {
                 let q_srv = self.scene_bufs.quads.srv_slot.expect("quads srv");
+                let pso = self.ctx.psos.try_get(P_QUAD).expect("quad pso");
                 unsafe {
-                    cmd.SetPipelineState(&self.ctx.psos[P_QUAD]);
+                    cmd.SetPipelineState(pso);
                     cmd.SetGraphicsRoot32BitConstant(0, q_srv, 6);
                     cmd.SetGraphicsRoot32BitConstant(0, start, 9);
                     cmd.DrawInstanced(6, count, 0, 0);
                 }
             }
-            DrawBatch::TexQuads {
-                start,
-                count,
-                source,
-            } => {
-                let tex_srv = match source {
-                    TexSource::Atlas(p) => Some(
-                        self.atlas_pages
-                            .get(p as usize)
-                            .map_or(self.fallback_tex.1, |x| x.srv_slot),
-                    ),
-                    TexSource::Image(i) => self.image_keys.get(i as usize).and_then(|k| {
-                        k.and_then(|k| self.image_cache.get(&k).map(|entry| entry.srv_slot))
-                    }),
-                };
-                if let Some(t_srv) = tex_srv {
-                    let tq_srv = self.scene_bufs.tex_quads.srv_slot.expect("tex_quads srv");
-                    unsafe {
-                        cmd.SetPipelineState(&self.ctx.psos[P_TEX]);
-                        cmd.SetGraphicsRoot32BitConstant(0, tq_srv, 6);
-                        cmd.SetGraphicsRoot32BitConstant(0, t_srv, 7);
-                        cmd.SetGraphicsRoot32BitConstant(0, start, 9);
-                        cmd.DrawInstanced(6, count, 0, 0);
-                    }
-                }
-            }
-            DrawBatch::Chart(idx) => {
+            NonTexBatch::Chart(idx) => {
                 if let Some(&(fi, ic, bv)) = self.chart_ranges.get(idx as usize)
                     && ic > 0
                 {
@@ -2097,8 +2451,9 @@ impl D3d12Renderer {
                         SizeInBytes: self.scene_bufs.chart_ib.cap_bytes as u32,
                         Format: DXGI_FORMAT_R32_UINT,
                     };
+                    let pso = self.ctx.psos.try_get(P_CHART).expect("chart pso");
                     unsafe {
-                        cmd.SetPipelineState(&self.ctx.psos[P_CHART]);
+                        cmd.SetPipelineState(pso);
                         cmd.SetGraphicsRoot32BitConstant(0, cm_srv, 6);
                         cmd.SetGraphicsRoot32BitConstant(0, idx, 9);
                         cmd.IASetVertexBuffers(0, Some(&[vbv]));
@@ -2107,27 +2462,33 @@ impl D3d12Renderer {
                     }
                 }
             }
-            DrawBatch::ChartGlows { start, count } => {
+            NonTexBatch::ChartGlows { start, count } => {
                 let cg_srv = self
                     .scene_bufs
                     .chart_glows
                     .srv_slot
                     .expect("chart_glows srv");
+                let pso = self.ctx.psos.try_get(P_CHART_GLOW).expect("chart glow pso");
                 unsafe {
-                    cmd.SetPipelineState(&self.ctx.psos[P_CHART_GLOW]);
+                    cmd.SetPipelineState(pso);
                     cmd.SetGraphicsRoot32BitConstant(0, cg_srv, 6);
                     cmd.SetGraphicsRoot32BitConstant(0, start, 9);
                     cmd.DrawInstanced(6, count, 0, 0);
                 }
             }
-            DrawBatch::BrandLoaders { start, count } => {
+            NonTexBatch::BrandLoaders { start, count } => {
                 let bl_srv = self
                     .scene_bufs
                     .brand_loaders
                     .srv_slot
                     .expect("brand_loaders srv");
+                let pso = self
+                    .ctx
+                    .psos
+                    .try_get(P_BRAND_LOADER)
+                    .expect("brand loader pso");
                 unsafe {
-                    cmd.SetPipelineState(&self.ctx.psos[P_BRAND_LOADER]);
+                    cmd.SetPipelineState(pso);
                     cmd.SetGraphicsRoot32BitConstant(0, bl_srv, 6);
                     cmd.SetGraphicsRoot32BitConstant(0, start, 9);
                     cmd.DrawInstanced(6, count, 0, 0);
@@ -2162,6 +2523,21 @@ impl RendererBackend for D3d12Renderer {
         self.render_impl(dl, motion, atlas, false)
     }
 
+    fn render_first_frame(
+        &mut self,
+        dl: &DisplayList,
+        motion: &MotionTable,
+        atlas: &mut GlyphAtlas,
+    ) -> Result<RenderStats, RenderError> {
+        let stats = self.render_impl(dl, motion, atlas, false)?;
+        if !stats.skipped && self.presenter.is_some() {
+            self.ring
+                .drain(&mut self.descriptors, self.ctx.timestamp_freq);
+            flush_dwm_for_first_reveal();
+        }
+        Ok(stats)
+    }
+
     fn render_motion_only(
         &mut self,
         dl: &DisplayList,
@@ -2179,6 +2555,12 @@ impl RendererBackend for D3d12Renderer {
         if let Some(pres) = self.presenter.as_mut() {
             pres.set_in_modal_loop(in_modal);
         }
+    }
+
+    fn will_reconfigure_on_resize(&self, width: u32, height: u32) -> bool {
+        self.presenter
+            .as_ref()
+            .is_some_and(|p| p.will_reconfigure_on_resize(width, height))
     }
 
     fn resize_surface(&mut self, width: u32, height: u32) -> Result<(), RenderError> {

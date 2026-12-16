@@ -2,7 +2,9 @@ use std::sync::Arc;
 
 use ahash::AHashSet;
 
-use crate::{I18n, I18nError, Locale, Translate, t};
+use crate::{
+    I18n, I18nError, Locale, StaticEntry, StaticTemplate, StaticTemplatePart, Translate, t,
+};
 
 #[test]
 fn locale_traits_and_parsing() {
@@ -203,4 +205,104 @@ fn error_variants_are_fully_covered() {
 
     let nested_err = I18n::from_yaml("outer:\n  inner: \"%{bad!}\"", "a: b").unwrap_err();
     assert!(matches!(nested_err, I18nError::InvalidPlaceholder { .. }));
+}
+
+#[test]
+fn static_catalog_covers_lookup_interpolation_and_introspection() {
+    const EN_STATIC: &[StaticEntry] = &[
+        StaticEntry {
+            key: "common.greeting",
+            template: StaticTemplate::Interpolated {
+                parts: &[
+                    StaticTemplatePart::Literal("Hello "),
+                    StaticTemplatePart::Param("name"),
+                    StaticTemplatePart::Literal(" ("),
+                    StaticTemplatePart::Param("name"),
+                    StaticTemplatePart::Literal(", "),
+                    StaticTemplatePart::Param("count"),
+                    StaticTemplatePart::Literal(")"),
+                ],
+                min_len: 11,
+            },
+        },
+        StaticEntry {
+            key: "common.ok",
+            template: StaticTemplate::Static("OK"),
+        },
+    ];
+    const ZH_STATIC: &[StaticEntry] = &[
+        StaticEntry {
+            key: "common.greeting",
+            template: StaticTemplate::Interpolated {
+                parts: &[
+                    StaticTemplatePart::Literal("你好 "),
+                    StaticTemplatePart::Param("name"),
+                    StaticTemplatePart::Literal(" ("),
+                    StaticTemplatePart::Param("count"),
+                    StaticTemplatePart::Literal(")"),
+                ],
+                min_len: 10,
+            },
+        },
+        StaticEntry {
+            key: "common.ok",
+            template: StaticTemplate::Static("确定"),
+        },
+    ];
+
+    let i18n = I18n::from_static(EN_STATIC, ZH_STATIC);
+    assert!(!format!("{i18n:?}").is_empty());
+    assert_eq!(EN_STATIC[0].template, EN_STATIC[0].template);
+    assert_ne!(EN_STATIC[0].template, EN_STATIC[1].template);
+    assert_eq!(
+        StaticTemplatePart::Literal("a"),
+        StaticTemplatePart::Literal("a")
+    );
+    assert_eq!(i18n.text(Locale::En, "common.ok").as_str(), "OK");
+    assert_eq!(i18n.text(Locale::ZhCn, "common.ok").as_str(), "确定");
+    assert_eq!(i18n.try_text(Locale::En, "missing.key"), None);
+    assert_eq!(
+        i18n.text(Locale::En, "common.greeting").as_str(),
+        "Hello  (, )"
+    );
+    assert_eq!(
+        i18n.format(Locale::En, "common.ok", &[("x", &1)]).as_str(),
+        "OK"
+    );
+    assert_eq!(
+        i18n.format(
+            Locale::En,
+            "common.greeting",
+            &[("name", &"Kytrix"), ("count", &7)]
+        )
+        .as_str(),
+        "Hello Kytrix (Kytrix, 7)"
+    );
+    assert_eq!(
+        i18n.format(
+            Locale::ZhCn,
+            "common.greeting",
+            &[("name", &"终端"), ("count", &3)]
+        )
+        .as_str(),
+        "你好 终端 (3)"
+    );
+    assert_eq!(i18n.try_format(Locale::En, "missing", &[]), None);
+    assert_eq!(
+        i18n.keys(Locale::En)
+            .iter()
+            .map(|k| k.as_str())
+            .collect::<Vec<_>>(),
+        vec!["common.greeting", "common.ok"]
+    );
+    assert_eq!(i18n.placeholders(Locale::En, "common.ok"), Some(Vec::new()));
+    assert_eq!(
+        i18n.placeholders(Locale::En, "common.greeting")
+            .unwrap()
+            .iter()
+            .map(|p| p.as_str())
+            .collect::<Vec<_>>(),
+        vec!["count", "name"]
+    );
+    assert_eq!(i18n.placeholders(Locale::En, "missing"), None);
 }

@@ -38,6 +38,7 @@ pub struct GpuTelemetry {
     pub dirty_present_count: u64,
     pub current_max_latency: u32,
     pub last_gpu_time_us: f64,
+    pub upload_arena_reallocs: u64,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -5125,6 +5126,10 @@ pub struct HostIsolationGuard {
     prev_create_config: crate::platform::windows::window::Win32CreateConfigFn,
     #[cfg(target_os = "windows")]
     prev_post_create: crate::platform::windows::window::Win32PostCreateFn,
+    #[cfg(target_os = "windows")]
+    prev_reveal_window: fn(windows::Win32::Foundation::HWND),
+    #[cfg(target_os = "windows")]
+    prev_first_reveal_flush: fn(),
     #[cfg(target_os = "macos")]
     prev_pasteboard: fn() -> &'static dyn crate::platform::macos::clipboard::PasteboardOps,
     #[cfg(target_os = "macos")]
@@ -5142,7 +5147,14 @@ impl HostIsolationGuard {
         CAPTURED_SPAWNS.lock().clear();
         let prev_spawn = crate::platform::host::replace_spawn_detached(record_spawn_detached);
         #[cfg(target_os = "windows")]
-        let (prev_clipboard, prev_show_window, prev_create_config, prev_post_create) = {
+        let (
+            prev_clipboard,
+            prev_show_window,
+            prev_create_config,
+            prev_post_create,
+            prev_reveal_window,
+            prev_first_reveal_flush,
+        ) = {
             MEMORY_WIN32_CLIPBOARD.lock().clear();
             (
                 crate::platform::windows::clipboard::replace_clipboard_api(
@@ -5156,6 +5168,12 @@ impl HostIsolationGuard {
                 ),
                 crate::platform::windows::window::replace_post_create(
                     crate::platform::windows::window::stealth_post_create,
+                ),
+                crate::platform::windows::window::replace_reveal_window(
+                    crate::platform::windows::window::noop_reveal_window,
+                ),
+                crate::platform::windows::chrome::replace_first_reveal_flush(
+                    crate::platform::windows::chrome::noop_first_reveal_flush,
                 ),
             )
         };
@@ -5187,6 +5205,10 @@ impl HostIsolationGuard {
             prev_create_config,
             #[cfg(target_os = "windows")]
             prev_post_create,
+            #[cfg(target_os = "windows")]
+            prev_reveal_window,
+            #[cfg(target_os = "windows")]
+            prev_first_reveal_flush,
             #[cfg(target_os = "macos")]
             prev_pasteboard,
             #[cfg(target_os = "macos")]
@@ -5208,6 +5230,11 @@ impl Drop for HostIsolationGuard {
     fn drop(&mut self) {
         #[cfg(target_os = "windows")]
         {
+            let _ = crate::platform::windows::chrome::replace_first_reveal_flush(
+                self.prev_first_reveal_flush,
+            );
+            let _ =
+                crate::platform::windows::window::replace_reveal_window(self.prev_reveal_window);
             let _ = crate::platform::windows::window::replace_post_create(self.prev_post_create);
             let _ =
                 crate::platform::windows::window::replace_create_config(self.prev_create_config);
@@ -5484,9 +5511,15 @@ pub fn verify_platform_and_runtime() {
         minimized: false,
         close_req: false,
     };
-    let _ = (host.is_in_modal_loop(), host.hold_before_input_sample(1.0));
+    let _ = (
+        host.is_in_modal_loop(),
+        host.pending_geometry(),
+        host.hold_before_input_sample(1.0, false),
+        host.reveal_after_first_present(),
+    );
     let _ = host.take_clipboard();
     let mut r = MockRenderer;
+    assert!(!r.will_reconfigure_on_resize(1, 1));
     let _ = (r.backend_name(), r.completed_fence());
     r.set_frame_damage(RenderDamage::Full);
     r.set_in_modal_loop(false);
@@ -7516,7 +7549,7 @@ pub fn verify_desktop_hardening() {
         fn minimize(&mut self) {}
         fn toggle_maximize(&mut self) {}
         fn close(&mut self) {}
-        fn hold_before_input_sample(&mut self, ewma_frame_ms: f64) {
+        fn hold_before_input_sample(&mut self, ewma_frame_ms: f64, _will_reconfigure_resize: bool) {
             self.hold_samples.push(ewma_frame_ms);
         }
         fn wait_for_next_frame(&mut self, active: bool, wait_ms: f64) {
@@ -8577,7 +8610,7 @@ pub fn verify_d3d12_device_and_presenter_hardening() {
                         Ok(ctx_rebuilt.factory.clone())
                     }
                 },
-                &mut |_, _| Ok(ctx_rebuilt.device.clone()),
+                &mut |_, _| Ok((ctx_rebuilt.device.clone(), ctx_rebuilt.adapter_key)),
                 &mut |_, _| Err(RenderError::DeviceInit("queue fail".into())),
             )
             .is_err()
@@ -10474,7 +10507,7 @@ pub fn verify_d3d12_error_seams_hardening() {
             create_context_with_full_ops(
                 BackendMode::Software,
                 &mut || Ok(ctx.factory.clone()),
-                &mut |_, _| Ok(ctx.device.clone()),
+                &mut |_, _| Ok((ctx.device.clone(), ctx.adapter_key)),
                 &mut |_, _| Ok(ctx.queue.clone()),
                 &mut |_| {
                     if fail_at == 0 {
@@ -10483,7 +10516,7 @@ pub fn verify_d3d12_error_seams_hardening() {
                         Ok(ctx.root_sig.clone())
                     }
                 },
-                &mut |_, _| Err(RenderError::DeviceInit("pso fail".into())),
+                &mut |_, _, _, _| Err(RenderError::DeviceInit("pso fail".into())),
             )
             .is_err()
         );
@@ -11274,4 +11307,1271 @@ pub fn verify_d3d12_error_seams_hardening() {
         pad: 0,
     };
     assert_eq!(backdrop_world_rect(&bd_id, &mot_id), bd_id.rect);
+}
+
+#[cfg(target_os = "windows")]
+#[doc(hidden)]
+pub fn bench_pso_library_load_all_9_us(iters: usize) -> f64 {
+    use std::time::{Duration, Instant};
+
+    use crate::render::d3d12::{
+        device::acquire_shared_context,
+        pipeline::{PSO_COUNT, serialize_psos_to_library, try_load_psos_from_library},
+    };
+
+    let ctx = acquire_shared_context(BackendMode::Auto).expect("d3d12 ctx");
+    ctx.psos.wait_all_ready().expect("psos ready");
+    let pso_refs: [&windows::Win32::Graphics::Direct3D12::ID3D12PipelineState; PSO_COUNT] =
+        std::array::from_fn(|i| ctx.psos.try_get(i).expect("pso"));
+    let payload = serialize_psos_to_library(&ctx.device, &pso_refs)
+        .expect("d3d12 device supports pipeline library");
+    let _ = try_load_psos_from_library(&ctx.device, &ctx.root_sig, &payload);
+    let n = iters.max(1);
+    let mut samples: Vec<Duration> = Vec::with_capacity(n);
+    for _ in 0..n {
+        let t0 = Instant::now();
+        let loaded =
+            try_load_psos_from_library(&ctx.device, &ctx.root_sig, &payload).expect("load psos");
+        std::hint::black_box(loaded.len());
+        samples.push(t0.elapsed());
+    }
+    samples.sort();
+    samples[samples.len() / 2].as_secs_f64() * 1_000_000.0
+}
+
+#[cfg(target_os = "windows")]
+#[doc(hidden)]
+pub fn bench_modal_wm_size_nonblocking_us(iters: usize) -> f64 {
+    use std::time::{Duration, Instant};
+
+    use windows::Win32::{
+        Foundation::{LPARAM, WPARAM},
+        UI::WindowsAndMessaging::{SendMessageW, WM_ENTERSIZEMOVE, WM_EXITSIZEMOVE, WM_SIZE},
+    };
+
+    use crate::{
+        platform::windows::window::Win32Window,
+        runtime::types::{Dispatcher, WindowConfig},
+    };
+
+    let _isolation = HostIsolationGuard::enter();
+    let cfg = WindowConfig {
+        title: String::from("Kytrix Modal WM_SIZE Bench"),
+        size: LogicalSize::new(px(640.0), px(480.0)),
+        min_size: None,
+        max_size: None,
+        resizable: true,
+        borderless_chrome: true,
+        dark_mode: true,
+    };
+    let win = Win32Window::create_hidden(&cfg, Dispatcher::new()).expect("hidden win");
+    let hwnd = win.hwnd();
+    unsafe {
+        let _ = SendMessageW(hwnd, WM_ENTERSIZEMOVE, Some(WPARAM(0)), Some(LPARAM(0)));
+    }
+    let n = iters.max(1);
+    let mut samples: Vec<Duration> = Vec::with_capacity(n);
+    for i in 0..n {
+        let w = 640usize + (i % 64) * 4;
+        let h = 480usize + (i % 64) * 3;
+        let lp = LPARAM(((h << 16) | w) as isize);
+        let t0 = Instant::now();
+        unsafe {
+            let _ = SendMessageW(hwnd, WM_SIZE, Some(WPARAM(0)), Some(lp));
+        }
+        samples.push(t0.elapsed());
+    }
+    unsafe {
+        let _ = SendMessageW(hwnd, WM_EXITSIZEMOVE, Some(WPARAM(0)), Some(LPARAM(0)));
+    }
+    drop(win);
+    samples.sort();
+    samples[samples.len() / 2].as_secs_f64() * 1_000_000.0
+}
+
+#[doc(hidden)]
+pub fn verify_startup_and_resize_gates() {
+    use std::{cell::RefCell, rc::Rc, sync::Arc, time::Duration};
+
+    use crate::{
+        animation::MotionTable,
+        kit::{
+            context::UiContext,
+            icon::{Icon, IconName},
+            surface::CanvasRoot,
+        },
+        platform::types::{ChromeLayout, Clipboard, PlatformHost},
+        render::types::RendererBackend,
+        resources::{DecodedImage, ResourceId},
+        runtime::{
+            desktop::DesktopApp,
+            types::{
+                ChromeRegions, Dispatcher, HostCommand, RuntimeContext, WindowConfig,
+                WindowDelegate,
+            },
+        },
+        scene::{DisplayList, TexQuad, TexSource},
+        style::LayoutStyle,
+        text::{
+            atlas::{AtlasKind, GlyphAtlas},
+            shaper::{TextShaper, TextStyle, UnitGlyphMetrics},
+        },
+        theme::{TextRole, Theme},
+    };
+
+    DesktopApp::prewarm_gpu();
+
+    let events: Rc<RefCell<Vec<&'static str>>> = Rc::new(RefCell::new(Vec::new()));
+    let hold_flags: Rc<RefCell<Vec<bool>>> = Rc::new(RefCell::new(Vec::new()));
+
+    struct OrderHost {
+        disp: Dispatcher,
+        events: Rc<RefCell<Vec<&'static str>>>,
+        hold_flags: Rc<RefCell<Vec<bool>>>,
+        step: u32,
+        minimized_on_step: u32,
+        pending_geom: Option<(LogicalSize, ScaleFactor)>,
+        close_req: bool,
+    }
+    impl PlatformHost for OrderHost {
+        fn size(&self) -> LogicalSize {
+            LogicalSize::new(px(400.0), px(300.0))
+        }
+        fn scale_factor(&self) -> ScaleFactor {
+            ScaleFactor::ONE
+        }
+        fn refresh_rate_hz(&self) -> f64 {
+            60.0
+        }
+        fn is_maximized(&self) -> bool {
+            false
+        }
+        fn is_minimized(&self) -> bool {
+            self.minimized_on_step != 0 && self.step == self.minimized_on_step
+        }
+        fn close_requested(&self) -> bool {
+            self.close_req
+        }
+        fn uses_macos_chrome(&self) -> bool {
+            false
+        }
+        fn dispatcher(&self) -> Dispatcher {
+            self.disp.clone()
+        }
+        fn take_clipboard(&mut self) -> Box<dyn Clipboard> {
+            Box::new(String::new())
+        }
+        fn set_clipboard_text(&mut self, _: &str) -> Result<(), crate::error::PlatformError> {
+            Ok(())
+        }
+        fn open_external_url(&mut self, _: &str) {}
+        fn set_title(&mut self, _: &str) {}
+        fn set_dark_mode(&mut self, _: bool) {}
+        fn set_cursor(&mut self, _: crate::style::Cursor) {}
+        fn set_chrome_layout(&mut self, _: ChromeLayout) {}
+        fn sync_ime_state(&mut self, _: Option<&EditorImeSnapshot>) {}
+        fn sync_a11y(&mut self, _: &mut Window) {}
+        fn drain_inputs(&mut self) -> Vec<InputKind> {
+            if let Some((size, scale)) = self.pending_geom.take() {
+                return vec![InputKind::WindowResized { size, scale }];
+            }
+            Vec::new()
+        }
+        fn drain_a11y_actions(&mut self) -> Vec<ActionRequest> {
+            Vec::new()
+        }
+        fn pump(&mut self) -> bool {
+            self.step += 1;
+            if self.step == 2 && self.minimized_on_step == 0 {
+                self.pending_geom =
+                    Some((LogicalSize::new(px(900.0), px(700.0)), ScaleFactor::ONE));
+            }
+            if self.step >= 4 {
+                self.close_req = true;
+            }
+            true
+        }
+        fn minimize(&mut self) {}
+        fn toggle_maximize(&mut self) {}
+        fn close(&mut self) {
+            self.close_req = true;
+        }
+        fn is_in_modal_loop(&self) -> bool {
+            self.step == 2 && self.minimized_on_step == 0
+        }
+        fn pending_geometry(&self) -> Option<(LogicalSize, ScaleFactor)> {
+            self.pending_geom
+        }
+        fn hold_before_input_sample(&mut self, _ewma: f64, will_reconfig: bool) {
+            self.hold_flags.borrow_mut().push(will_reconfig);
+        }
+        fn reveal_after_first_present(&mut self) {
+            self.events.borrow_mut().push("reveal");
+        }
+        fn wait_for_next_frame(&mut self, _: bool, _: f64) {}
+    }
+
+    struct OrderRenderer {
+        events: Rc<RefCell<Vec<&'static str>>>,
+        fail_first: bool,
+    }
+    impl RendererBackend for OrderRenderer {
+        fn backend_name(&self) -> &'static str {
+            "OrderMock"
+        }
+        fn completed_fence(&self) -> u64 {
+            1
+        }
+        fn render_frame(
+            &mut self,
+            _: &DisplayList,
+            _: &MotionTable,
+            _: &mut GlyphAtlas,
+        ) -> Result<RenderStats, RenderError> {
+            self.events.borrow_mut().push("render_frame");
+            Ok(RenderStats {
+                backend_name: "OrderMock",
+                draw_calls: 1,
+                ..Default::default()
+            })
+        }
+        fn render_first_frame(
+            &mut self,
+            _: &DisplayList,
+            _: &MotionTable,
+            _: &mut GlyphAtlas,
+        ) -> Result<RenderStats, RenderError> {
+            self.events.borrow_mut().push("render_first_frame");
+            if self.fail_first {
+                return Err(RenderError::Surface("injected first frame fail".into()));
+            }
+            Ok(RenderStats {
+                backend_name: "OrderMock",
+                draw_calls: 1,
+                ..Default::default()
+            })
+        }
+        fn will_reconfigure_on_resize(&self, width: u32, height: u32) -> bool {
+            width > 512 || height > 512
+        }
+        fn readback(&mut self) -> Result<RgbaImage, RenderError> {
+            Ok(RgbaImage {
+                width: 1,
+                height: 1,
+                pixels: vec![0, 0, 0, 255],
+            })
+        }
+    }
+
+    struct OrderDelegate {
+        events: Rc<RefCell<Vec<&'static str>>>,
+        layout_hits: Rc<RefCell<u32>>,
+        early_close: bool,
+        animating: bool,
+        mutate_on_tick: bool,
+    }
+    impl WindowDelegate for OrderDelegate {
+        fn mount(&mut self, window: &mut Window, _: &mut ReactiveRuntime, _: &RuntimeContext) {
+            self.events.borrow_mut().push("mount");
+            let mut ctx = UiContext::new(window, Theme::dark());
+            let root = CanvasRoot::mount(&mut ctx, LayoutStyle::default().column());
+            let _ = ctx.mount_text(
+                root,
+                "Startup Order Gate",
+                TextRole::Body,
+                ctx.theme.palette.text_primary,
+                LayoutStyle::default(),
+            );
+            let hits = Rc::clone(&self.layout_hits);
+            ctx.window.on_layout_change(root, move |_, _| {
+                *hits.borrow_mut() += 1;
+            });
+        }
+        fn handle_input(&mut self, _: &mut Window, _: &mut ReactiveRuntime, _: &InputKind) -> bool {
+            false
+        }
+        fn tick(&mut self, window: &mut Window, _: &mut ReactiveRuntime, _: f64) -> bool {
+            self.events.borrow_mut().push("tick");
+            if self.mutate_on_tick {
+                self.mutate_on_tick = false;
+                window.set_clear_color(Color::hex(0x222226));
+            }
+            self.animating
+        }
+        fn chrome_regions(&self, _: &Window) -> ChromeRegions {
+            ChromeRegions::default()
+        }
+        fn current_cursor(&self) -> crate::style::Cursor {
+            crate::style::Cursor::Default
+        }
+        fn set_maximized(&mut self, _: bool) {}
+        fn drain_host_commands(&mut self) -> Vec<HostCommand> {
+            if self.early_close {
+                vec![HostCommand::CloseWindow]
+            } else {
+                Vec::new()
+            }
+        }
+        fn shutdown(&mut self) {
+            self.events.borrow_mut().push("shutdown");
+        }
+    }
+
+    let cfg = WindowConfig {
+        title: String::from("OrderTest"),
+        size: LogicalSize::new(px(400.0), px(300.0)),
+        min_size: None,
+        max_size: None,
+        resizable: true,
+        borderless_chrome: true,
+        dark_mode: true,
+    };
+    let layout_hits = Rc::new(RefCell::new(0u32));
+    let mut host = OrderHost {
+        disp: Dispatcher::new(),
+        events: Rc::clone(&events),
+        hold_flags: Rc::clone(&hold_flags),
+        step: 0,
+        minimized_on_step: 0,
+        pending_geom: None,
+        close_req: false,
+    };
+    let _ = host.set_clipboard_text("x");
+    host.open_external_url("https://example.invalid");
+    host.set_title("t");
+    host.minimize();
+    host.toggle_maximize();
+    let mut del = OrderDelegate {
+        events: Rc::clone(&events),
+        layout_hits: Rc::clone(&layout_hits),
+        early_close: false,
+        animating: true,
+        mutate_on_tick: false,
+    };
+    let ev_mk = Rc::clone(&events);
+    DesktopApp::run_with_deferred_renderer(
+        &mut host,
+        &mut |_, _| {
+            ev_mk.borrow_mut().push("make_renderer");
+            let mut r = OrderRenderer {
+                events: Rc::clone(&ev_mk),
+                fail_first: false,
+            };
+            assert_eq!(r.backend_name(), "OrderMock");
+            assert!(!r.will_reconfigure_on_resize(100, 100));
+            assert!(r.will_reconfigure_on_resize(100, 600));
+            assert!(r.readback().is_ok());
+            Ok(r)
+        },
+        &cfg,
+        &mut del,
+    )
+    .expect("deferred run");
+    let seq = events.borrow().clone();
+    let idx_mount = seq.iter().position(|&e| e == "mount").expect("mount");
+    let idx_mk = seq
+        .iter()
+        .position(|&e| e == "make_renderer")
+        .expect("make_renderer");
+    let idx_first = seq
+        .iter()
+        .position(|&e| e == "render_first_frame")
+        .expect("render_first_frame");
+    let idx_reveal = seq.iter().position(|&e| e == "reveal").expect("reveal");
+    assert!(idx_mount < idx_mk);
+    assert!(idx_mk < idx_first);
+    assert!(idx_first < idx_reveal);
+    assert_eq!(seq.iter().filter(|&&e| e == "reveal").count(), 1);
+    assert!(hold_flags.borrow().contains(&true));
+
+    let early_events: Rc<RefCell<Vec<&'static str>>> = Rc::new(RefCell::new(Vec::new()));
+    let mut early_host = OrderHost {
+        disp: Dispatcher::new(),
+        events: Rc::clone(&early_events),
+        hold_flags: Rc::new(RefCell::new(Vec::new())),
+        step: 0,
+        minimized_on_step: 0,
+        pending_geom: None,
+        close_req: false,
+    };
+    let mut early_del = OrderDelegate {
+        events: Rc::clone(&early_events),
+        layout_hits: Rc::new(RefCell::new(0)),
+        early_close: true,
+        animating: false,
+        mutate_on_tick: false,
+    };
+    let early_ev_mk = Rc::clone(&early_events);
+    DesktopApp::run_with_deferred_renderer_trim::<OrderRenderer>(
+        &mut early_host,
+        &mut |_, _| {
+            Ok(OrderRenderer {
+                events: Rc::clone(&early_ev_mk),
+                fail_first: false,
+            })
+        },
+        &cfg,
+        &mut early_del,
+        Duration::ZERO,
+    )
+    .expect("early close ok");
+    assert!(early_events.borrow().contains(&"shutdown"));
+    assert!(!early_events.borrow().contains(&"render_first_frame"));
+
+    let min_events: Rc<RefCell<Vec<&'static str>>> = Rc::new(RefCell::new(Vec::new()));
+    let mut unmin_host = OrderHost {
+        disp: Dispatcher::new(),
+        events: Rc::clone(&min_events),
+        hold_flags: Rc::new(RefCell::new(Vec::new())),
+        step: 0,
+        minimized_on_step: 1,
+        pending_geom: None,
+        close_req: false,
+    };
+    let mut unmin_del = OrderDelegate {
+        events: Rc::clone(&min_events),
+        layout_hits: Rc::new(RefCell::new(0)),
+        early_close: false,
+        animating: false,
+        mutate_on_tick: false,
+    };
+    let min_ev_r = Rc::clone(&min_events);
+    DesktopApp::run_with_deferred_renderer(
+        &mut unmin_host,
+        &mut |_, _| {
+            Ok(OrderRenderer {
+                events: Rc::clone(&min_ev_r),
+                fail_first: false,
+            })
+        },
+        &cfg,
+        &mut unmin_del,
+    )
+    .expect("unmin run");
+    assert_eq!(
+        min_events
+            .borrow()
+            .iter()
+            .filter(|&&e| e == "reveal")
+            .count(),
+        1
+    );
+
+    let mut mk_err_host = OrderHost {
+        disp: Dispatcher::new(),
+        events: Rc::new(RefCell::new(Vec::new())),
+        hold_flags: Rc::new(RefCell::new(Vec::new())),
+        step: 0,
+        minimized_on_step: 0,
+        pending_geom: None,
+        close_req: false,
+    };
+    let mut mk_err_del = OrderDelegate {
+        events: Rc::new(RefCell::new(Vec::new())),
+        layout_hits: Rc::new(RefCell::new(0)),
+        early_close: false,
+        animating: false,
+        mutate_on_tick: false,
+    };
+    assert!(
+        DesktopApp::run_with_deferred_renderer::<OrderRenderer>(
+            &mut mk_err_host,
+            &mut |_, _| Err(RenderError::NoAdapter),
+            &cfg,
+            &mut mk_err_del,
+        )
+        .is_err()
+    );
+
+    let mut mut_host = OrderHost {
+        disp: Dispatcher::new(),
+        events: Rc::new(RefCell::new(Vec::new())),
+        hold_flags: Rc::new(RefCell::new(Vec::new())),
+        step: 0,
+        minimized_on_step: 0,
+        pending_geom: None,
+        close_req: false,
+    };
+    let mut_events = Rc::clone(&mut_host.events);
+    let mut mut_del = OrderDelegate {
+        events: Rc::clone(&mut_events),
+        layout_hits: Rc::new(RefCell::new(0)),
+        early_close: false,
+        animating: false,
+        mutate_on_tick: true,
+    };
+    let mut_ev_r = Rc::clone(&mut_events);
+    DesktopApp::run_with_deferred_renderer(
+        &mut mut_host,
+        &mut |_, _| {
+            Ok(OrderRenderer {
+                events: Rc::clone(&mut_ev_r),
+                fail_first: false,
+            })
+        },
+        &cfg,
+        &mut mut_del,
+    )
+    .expect("mutated before frame 1 falls back to step_window");
+    assert!(mut_events.borrow().contains(&"render_frame"));
+
+    let mut fail_host = OrderHost {
+        disp: Dispatcher::new(),
+        events: Rc::new(RefCell::new(Vec::new())),
+        hold_flags: Rc::new(RefCell::new(Vec::new())),
+        step: 0,
+        minimized_on_step: 0,
+        pending_geom: None,
+        close_req: false,
+    };
+    let fail_events = Rc::clone(&fail_host.events);
+    let mut fail_del = OrderDelegate {
+        events: Rc::clone(&fail_events),
+        layout_hits: Rc::new(RefCell::new(0)),
+        early_close: false,
+        animating: false,
+        mutate_on_tick: false,
+    };
+    let fail_ev_r = Rc::clone(&fail_events);
+    assert!(
+        DesktopApp::run_with_deferred_renderer(
+            &mut fail_host,
+            &mut |_, _| {
+                Ok(OrderRenderer {
+                    events: Rc::clone(&fail_ev_r),
+                    fail_first: true,
+                })
+            },
+            &cfg,
+            &mut fail_del,
+        )
+        .is_err()
+    );
+
+    let mut app_closed = crate::app::App::new();
+    let wid_closed = app_closed.create_window("closed", cfg.size, ScaleFactor::ONE);
+    let prep_closed = app_closed
+        .prepare_first_frame(wid_closed, 0.0)
+        .expect("prepared");
+    assert!(app_closed.close_window(wid_closed));
+    assert!(app_closed.prepare_first_frame(wid_closed, 0.0).is_none());
+    let mut dummy_r = OrderRenderer {
+        events: Rc::new(RefCell::new(Vec::new())),
+        fail_first: false,
+    };
+    assert!(
+        app_closed
+            .submit_prepared_first_frame(wid_closed, 0.0, prep_closed, &mut dummy_r)
+            .is_err()
+    );
+
+    let mut shaper = TextShaper::new();
+    let style_sans = TextStyle::default();
+    let _ = shaper.shape("BTC-USDT 98,432.50 永续合约", &[], &style_sans, None);
+    let style_mono = TextStyle {
+        family_role: crate::style::FontFamilyRole::Mono,
+        ..Default::default()
+    };
+    let _ = shaper.shape("12345.6789", &[], &style_mono, None);
+    let metrics = UnitGlyphMetrics::from_style(&style_sans);
+    assert!(metrics.measure_unit_width("BTC 永续") > 0.0);
+    #[cfg(target_os = "windows")]
+    {
+        assert!(
+            !shaper.system_fonts_loaded(),
+            "core ASCII/CJK/Mono shaping must not trigger full system font scan"
+        );
+        let custom_style = TextStyle {
+            font_family: SmolStr::new_static("Times New Roman"),
+            ..Default::default()
+        };
+        let _ = shaper.shape("Custom serif fallback", &[], &custom_style, None);
+        assert!(shaper.system_fonts_loaded());
+
+        let mut shaper_missing = TextShaper::new();
+        let _ = shaper_missing.shape("Hello", &[], &style_sans, None);
+        assert!(!shaper_missing.system_fonts_loaded());
+        let _ = shaper_missing.shape("مرحبا بالعالم สวัสดี", &[], &style_sans, None);
+        assert!(shaper_missing.system_fonts_loaded());
+    }
+
+    let mut atlas_check = GlyphAtlas::new(1024, 2);
+    assert_eq!(atlas_check.page_used_height(0), None);
+    let _ = atlas_check
+        .alloc_upload(AtlasKind::Mask, 16, 16, 0, 0, &[255u8; 16 * 16 * 4])
+        .expect("alloc glyph");
+    let used_h = atlas_check.page_used_height(0).expect("used height");
+    assert!(used_h > 0 && used_h <= 64);
+
+    let mut headless = HeadlessApp::new(HeadlessBackend::Auto);
+    let icon_win = headless
+        .create_window(
+            "icon-atlas-gate",
+            LogicalSize::new(px(640.0), px(120.0)),
+            ScaleFactor::ONE,
+        )
+        .expect("icon win");
+    {
+        let w = headless.window_mut(icon_win).expect("w");
+        let mut ctx = UiContext::new(w, Theme::dark());
+        let root = CanvasRoot::mount(&mut ctx, LayoutStyle::default().row());
+        for &name in IconName::ALL.iter().take(30) {
+            let _ = Icon::new(name).size(px(16.0)).mount(&mut ctx, root);
+        }
+    }
+    let icon_out = headless.step_window(icon_win, 16.0).expect("icon step");
+    assert!(icon_out.did_render);
+    assert!(
+        icon_out.render_stats.draw_calls <= 4,
+        "30 icons should batch into <=4 draw calls, got {}",
+        icon_out.render_stats.draw_calls
+    );
+
+    #[cfg(target_os = "windows")]
+    {
+        use std::path::{Path, PathBuf};
+
+        use windows::{
+            Win32::{
+                Foundation::{DXGI_STATUS_OCCLUDED, HWND, LPARAM, S_OK, WPARAM},
+                Graphics::{
+                    Direct3D12::{
+                        D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_STATE_COPY_DEST, ID3D12Device1,
+                    },
+                    Dwm::{DWMWA_CLOAKED, DwmGetWindowAttribute},
+                    Dxgi::DXGI_ERROR_DEVICE_REMOVED,
+                },
+                UI::WindowsAndMessaging::{SendMessageW, WM_GETOBJECT, WM_KILLFOCUS, WM_SETFOCUS},
+            },
+            core::Interface,
+        };
+
+        use crate::{
+            platform::windows::{
+                chrome::{
+                    noop_first_reveal_flush, real_first_reveal_flush, replace_first_reveal_flush,
+                },
+                event_loop::compute_jit_sample_hold_ms,
+                window::{
+                    KYTRIX_CANVAS_BG_COLORREF, Win32Host, Win32Window, noop_reveal_window,
+                    real_reveal_window, replace_reveal_window,
+                },
+            },
+            render::d3d12::{
+                bootstrap::{
+                    PrewarmedRendererParts, join_bootstrap_if_running, prewarm_with,
+                    take_prewarmed_parts,
+                },
+                device::{
+                    SharedD3d12Context, acquire_shared_context, acquire_shared_context_direct,
+                },
+                memory::{
+                    DescriptorTable, FrameRing, GpuMemoryTracker, SceneGpuBuffers,
+                    create_committed_texture2d, fallback_rgba8_format,
+                },
+                pipeline::{
+                    P_AMBIENT, P_CHART, PSO_COUNT, PsoBank, PsoSlotCell,
+                    compile_indices_parallel_with, compute_pso_cache_digest,
+                    create_all_pipelines_with, create_pso_bank_with_cache,
+                    create_pso_bank_with_ops, decode_pso_cache_file, default_pso_cache_path,
+                    device_supports_pipeline_library, encode_pso_cache_file, pipeline_err,
+                    pso_cache_path_from_base, serialize_psos_to_library,
+                    serialize_psos_to_library_with, try_load_psos_from_library,
+                    try_load_psos_from_library_with, write_pso_cache_atomic,
+                    write_pso_cache_atomic_with,
+                },
+                renderer::D3d12Renderer,
+                swapchain::{compute_present_sync_interval, finish_dcomp_present_and_clear_first},
+            },
+            text::win_fonts::{
+                build_targeted_font_context_from_paths, collect_family_paths_with,
+                path_from_wide_buf, resolve_core_font_paths_for, resolve_core_font_paths_with,
+                targeted_font_context_with,
+            },
+        };
+
+        let [r, g, b, _] = Theme::dark().palette.canvas.to_srgb_u8();
+        let expected_colorref = (u32::from(b) << 16) | (u32::from(g) << 8) | u32::from(r);
+        assert_eq!(
+            KYTRIX_CANVAS_BG_COLORREF, expected_colorref,
+            "KYTRIX_CANVAS_BG_COLORREF must match Theme::dark().palette.canvas"
+        );
+
+        assert_eq!(compute_present_sync_interval(true, 1), 0);
+        assert_eq!(compute_present_sync_interval(true, 2), 0);
+        assert_eq!(compute_present_sync_interval(false, 1), 1);
+        assert_eq!(compute_present_sync_interval(false, 2), 0);
+
+        let modal_hold_60 = compute_jit_sample_hold_ms(60.0, 1.5, 0.2, true, false);
+        assert!(modal_hold_60 > 8.0 && modal_hold_60 <= 12.1);
+        let modal_hold_144 = compute_jit_sample_hold_ms(144.0, 1.5, 0.2, true, false);
+        assert!(modal_hold_144 > 2.0 && modal_hold_144 < 5.5);
+        assert_eq!(compute_jit_sample_hold_ms(60.0, 1.5, 0.2, true, true), 0.0);
+        assert_eq!(compute_jit_sample_hold_ms(0.0, 1.5, 0.2, false, false), 0.0);
+        assert_eq!(
+            compute_jit_sample_hold_ms(f64::NAN, 1.5, 0.2, false, false),
+            0.0
+        );
+        assert_eq!(
+            compute_jit_sample_hold_ms(60.0, 20.0, 0.0, true, false),
+            0.0
+        );
+
+        let _isolation = HostIsolationGuard::enter();
+
+        let prev_flush = replace_first_reveal_flush(real_first_reveal_flush);
+        real_first_reveal_flush();
+        noop_first_reveal_flush();
+        let _ = replace_first_reveal_flush(prev_flush);
+
+        let win_a11y = Win32Window::create_hidden(&cfg, Dispatcher::new()).expect("a11y win");
+        let hwnd_a11y = win_a11y.hwnd();
+        assert!(!win_a11y.is_a11y_initialized());
+        unsafe {
+            let _ = SendMessageW(hwnd_a11y, WM_SETFOCUS, Some(WPARAM(0)), Some(LPARAM(0)));
+            let _ = SendMessageW(hwnd_a11y, WM_KILLFOCUS, Some(WPARAM(0)), Some(LPARAM(0)));
+        }
+        assert!(!win_a11y.is_a11y_initialized());
+        unsafe {
+            let _ = SendMessageW(
+                hwnd_a11y,
+                WM_GETOBJECT,
+                Some(WPARAM(0)),
+                Some(LPARAM(-25isize)),
+            );
+        }
+        assert!(win_a11y.is_a11y_initialized());
+        let prev_rev = replace_reveal_window(real_reveal_window);
+        real_reveal_window(hwnd_a11y);
+        noop_reveal_window(hwnd_a11y);
+        let _ = replace_reveal_window(prev_rev);
+        drop(win_a11y);
+
+        let mut live_host = Win32Host::create(&cfg, true).expect("stealth live host");
+        assert!(live_host.pending_geometry().is_none());
+        live_host.reveal_after_first_present();
+        let mut cloaked_val: u32 = 0;
+        let _ = unsafe {
+            DwmGetWindowAttribute(
+                live_host.hwnd(),
+                DWMWA_CLOAKED,
+                (&raw mut cloaked_val).cast(),
+                std::mem::size_of::<u32>() as u32,
+            )
+        };
+        assert_ne!(
+            cloaked_val, 0,
+            "HostIsolationGuard stealth window must remain cloaked after reveal_after_first_present"
+        );
+        drop(live_host);
+
+        assert_eq!(path_from_wide_buf(vec![b'a' as u16, 0]), PathBuf::from("a"));
+        assert_eq!(path_from_wide_buf(vec![b'b' as u16]), PathBuf::from("b"));
+        let mut fake_paths = Vec::new();
+        collect_family_paths_with(
+            3,
+            &mut |i| match i {
+                0 => None,
+                _ => Some(PathBuf::from("C:\\Windows\\Fonts\\seg.ttf")),
+            },
+            &mut fake_paths,
+        );
+        assert_eq!(fake_paths.len(), 1);
+        assert!(resolve_core_font_paths_with(&["Segoe UI"], &mut || None).is_empty());
+
+        let core_paths = resolve_core_font_paths_for(&["Segoe UI", "NonExistentKytrixFamily12345"]);
+        assert!(!core_paths.is_empty());
+        assert!(build_targeted_font_context_from_paths(&[]).is_none());
+        assert!(
+            build_targeted_font_context_from_paths(&[PathBuf::from(
+                "C:\\NonExistent\\kytrix_missing_font.ttf"
+            )])
+            .is_none()
+        );
+        let built_fc =
+            build_targeted_font_context_from_paths(&core_paths).expect("targeted font ctx");
+        let mut make_fallback = || built_fc.clone();
+        let (_, sys_hit) = targeted_font_context_with(Some(&built_fc), &mut make_fallback);
+        assert!(!sys_hit);
+        let (_, sys_miss) = targeted_font_context_with(None, &mut make_fallback);
+        assert!(sys_miss);
+
+        let mut wait_needed = false;
+        let mut commit_pending = true;
+        let mut first_present = true;
+        let mut committed = 0u32;
+        assert!(
+            finish_dcomp_present_and_clear_first(
+                &mut wait_needed,
+                &mut commit_pending,
+                &mut first_present,
+                S_OK,
+                &mut || committed += 1,
+            )
+            .expect("ok present")
+        );
+        assert!(!first_present && committed == 1);
+        first_present = true;
+        assert!(
+            !finish_dcomp_present_and_clear_first(
+                &mut wait_needed,
+                &mut commit_pending,
+                &mut first_present,
+                DXGI_STATUS_OCCLUDED,
+                &mut || committed += 1,
+            )
+            .expect("occluded")
+        );
+        assert!(first_present);
+        assert!(
+            finish_dcomp_present_and_clear_first(
+                &mut wait_needed,
+                &mut commit_pending,
+                &mut first_present,
+                DXGI_ERROR_DEVICE_REMOVED,
+                &mut || committed += 1,
+            )
+            .is_err()
+        );
+
+        let ctx_hw = acquire_shared_context(BackendMode::Auto).expect("auto ctx");
+        let digest = compute_pso_cache_digest(ctx_hw.adapter_key);
+        let enc = encode_pso_cache_file(&digest, b"payload");
+        assert_eq!(decode_pso_cache_file(&enc, &digest), Some(&b"payload"[..]));
+        assert_eq!(decode_pso_cache_file(b"short", &digest), None);
+        let mut bad_magic = enc.clone();
+        bad_magic[0] = b'X';
+        assert_eq!(decode_pso_cache_file(&bad_magic, &digest), None);
+        let mut bad_digest = digest;
+        bad_digest[0] ^= 0xFF;
+        assert_eq!(decode_pso_cache_file(&enc, &bad_digest), None);
+        assert!(default_pso_cache_path().is_some());
+        assert!(pso_cache_path_from_base(None).is_none());
+        assert!(pso_cache_path_from_base(Some(PathBuf::from("C:\\Tmp"))).is_some());
+
+        let tmp_dir = std::env::temp_dir().join(format!("kytrix_pso_test_{}", std::process::id()));
+        let cache_file = tmp_dir.join("cache").join("pso.bin");
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+        let cold_bank = create_pso_bank_with_cache(
+            &ctx_hw.device,
+            &ctx_hw.root_sig,
+            ctx_hw.adapter_key,
+            Some(cache_file.clone()),
+        )
+        .expect("cold bank");
+        assert!(!cold_bank.cache_hit());
+        assert!(cold_bank.is_ready(P_AMBIENT));
+        assert!(cold_bank.try_get(P_CHART).is_ok());
+        cold_bank.wait_all_ready().expect("bg wait");
+        assert!(device_supports_pipeline_library(&ctx_hw.device));
+        assert!(cache_file.is_file());
+        let warm_bank = create_pso_bank_with_cache(
+            &ctx_hw.device,
+            &ctx_hw.root_sig,
+            ctx_hw.adapter_key,
+            Some(cache_file.clone()),
+        )
+        .expect("warm bank");
+        assert!(warm_bank.cache_hit());
+        assert!(warm_bank.is_ready(P_CHART));
+
+        let pso_refs: [&windows::Win32::Graphics::Direct3D12::ID3D12PipelineState; PSO_COUNT] =
+            std::array::from_fn(|i| warm_bank.try_get(i).expect("pso"));
+        let serialized = serialize_psos_to_library(&ctx_hw.device, &pso_refs).expect("serialize");
+        assert!(
+            try_load_psos_from_library(&ctx_hw.device, &ctx_hw.root_sig, &serialized).is_some()
+        );
+        assert!(try_load_psos_from_library(&ctx_hw.device, &ctx_hw.root_sig, &[]).is_none());
+        assert!(
+            try_load_psos_from_library(&ctx_hw.device, &ctx_hw.root_sig, &[1, 2, 3, 4]).is_none()
+        );
+        let dev1: ID3D12Device1 = ctx_hw.device.cast().expect("dev1");
+        let mut load_none = |_lib: &_, _i: usize, _n: _| None;
+        assert!(
+            try_load_psos_from_library_with(false, b"x", &mut |_| None, &mut load_none).is_none()
+        );
+        assert!(
+            try_load_psos_from_library_with(
+                true,
+                &serialized,
+                &mut |b| unsafe { dev1.CreatePipelineLibrary(b) }.ok(),
+                &mut load_none,
+            )
+            .is_none()
+        );
+        assert!(
+            serialize_psos_to_library_with(
+                false,
+                &mut || None,
+                &mut |_, _, _| false,
+                &mut |_, _| false,
+            )
+            .is_none()
+        );
+        assert!(
+            serialize_psos_to_library_with(
+                true,
+                &mut || None,
+                &mut |_, _, _| false,
+                &mut |_, _| false,
+            )
+            .is_none()
+        );
+        assert!(
+            serialize_psos_to_library_with(
+                true,
+                &mut || unsafe { dev1.CreatePipelineLibrary(&[]) }.ok(),
+                &mut |_, _, _| false,
+                &mut |_, _| false,
+            )
+            .is_none()
+        );
+        assert!(
+            serialize_psos_to_library_with(
+                true,
+                &mut || unsafe { dev1.CreatePipelineLibrary(&[]) }.ok(),
+                &mut |_, _, _| true,
+                &mut |_, _| false,
+            )
+            .is_none()
+        );
+        fn empty_compile(
+            _: &[usize],
+        ) -> Result<
+            Vec<(
+                usize,
+                windows::Win32::Graphics::Direct3D12::ID3D12PipelineState,
+            )>,
+            RenderError,
+        > {
+            Ok(Vec::new())
+        }
+        assert!(
+            compile_indices_parallel_with(&[0], &|_| Err(RenderError::DeviceInit(
+                "injected compile fail".into()
+            )))
+            .is_err()
+        );
+        assert!(
+            create_pso_bank_with_ops(
+                &ctx_hw.device,
+                &ctx_hw.root_sig,
+                ctx_hw.adapter_key,
+                None,
+                &mut |_| Err(RenderError::DeviceInit("tier a fail".into())),
+                Box::new(empty_compile),
+            )
+            .is_err()
+        );
+        let bg_fail_bank = create_pso_bank_with_ops(
+            &ctx_hw.device,
+            &ctx_hw.root_sig,
+            ctx_hw.adapter_key,
+            None,
+            &mut empty_compile,
+            Box::new(|_| Err(RenderError::DeviceInit("tier b fail".into()))),
+        )
+        .expect("bank created before bg fails");
+        assert!(bg_fail_bank.wait_all_ready().is_err());
+
+        for fail_step in 0..=4u8 {
+            let p = if fail_step == 4 {
+                Path::new("")
+            } else {
+                Path::new("C:\\Tmp\\cache.bin")
+            };
+            let res = write_pso_cache_atomic_with(
+                p,
+                b"ok",
+                &mut |_| {
+                    if fail_step == 0 {
+                        Err(std::io::Error::other("mkdir"))
+                    } else {
+                        Ok(())
+                    }
+                },
+                &mut |_, _| {
+                    if fail_step == 1 {
+                        Err(std::io::Error::other("write"))
+                    } else {
+                        Ok(())
+                    }
+                },
+                &mut |_, _| {
+                    if fail_step == 2 {
+                        Err(std::io::Error::other("rename"))
+                    } else {
+                        Ok(())
+                    }
+                },
+            );
+            assert_eq!(res.is_ok(), fail_step >= 3);
+        }
+
+        let all_psos = create_all_pipelines_with(&ctx_hw.root_sig, &mut |desc| {
+            unsafe { ctx_hw.device.CreateGraphicsPipelineState(desc) }.map_err(pipeline_err)
+        })
+        .expect("all 9");
+        let ready_bank = PsoBank::from_ready(all_psos, false);
+        assert!(!ready_bank.cache_hit());
+        let err_slots = Arc::new(std::array::from_fn(|_| PsoSlotCell::new()));
+        let err_bank = PsoBank::from_split(
+            err_slots,
+            std::thread::spawn(|| Err(RenderError::DeviceInit("injected bg fail".into()))),
+        );
+        assert!(err_bank.try_get(P_CHART).is_err());
+        assert!(err_bank.wait_all_ready().is_err());
+        let empty_slots = Arc::new(std::array::from_fn(|_| PsoSlotCell::new()));
+        let empty_bank = PsoBank::from_split(empty_slots, std::thread::spawn(|| Ok(())));
+        assert!(empty_bank.try_get(P_CHART).is_err());
+        assert!(write_pso_cache_atomic(&cache_file, b"ok").is_ok());
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+
+        fn acquire_auto_direct() -> Result<Arc<SharedD3d12Context>, RenderError> {
+            acquire_shared_context_direct(BackendMode::Auto)
+        }
+        join_bootstrap_if_running();
+        let _ = take_prewarmed_parts(&ctx_hw);
+        let _ = prewarm_with(|| Err(RenderError::NoAdapter));
+        join_bootstrap_if_running();
+        assert!(prewarm_with(acquire_auto_direct));
+        assert!(!prewarm_with(acquire_auto_direct));
+        let ctx_sw = acquire_shared_context(BackendMode::Software).expect("sw ctx");
+        assert!(take_prewarmed_parts(&ctx_sw).is_none());
+        let _ = PrewarmedRendererParts::build(Arc::clone(&ctx_sw)).expect("parts build");
+        for fail_at in 0..=5u8 {
+            let tr = Arc::new(GpuMemoryTracker::default());
+            let res = PrewarmedRendererParts::build_with(
+                Arc::clone(&ctx_sw),
+                tr,
+                &mut |d| {
+                    if fail_at == 0 {
+                        Err(RenderError::DeviceInit("desc".into()))
+                    } else {
+                        DescriptorTable::new(d)
+                    }
+                },
+                &mut |d, t| {
+                    if fail_at == 1 {
+                        Err(RenderError::DeviceInit("ring".into()))
+                    } else {
+                        FrameRing::new(d, t)
+                    }
+                },
+                &mut |d, t| {
+                    if fail_at == 2 {
+                        Err(RenderError::DeviceInit("fb".into()))
+                    } else {
+                        create_committed_texture2d(
+                            d,
+                            t,
+                            1,
+                            1,
+                            fallback_rgba8_format(),
+                            D3D12_RESOURCE_FLAG_NONE,
+                            D3D12_RESOURCE_STATE_COPY_DEST,
+                            None,
+                        )
+                    }
+                },
+                &mut |d, t, desc| {
+                    if fail_at == 3 {
+                        Err(RenderError::DeviceInit("scene".into()))
+                    } else {
+                        SceneGpuBuffers::new(d, t, desc)
+                    }
+                },
+                &mut |desc| {
+                    if fail_at == 4 {
+                        Err(RenderError::DeviceInit("srv".into()))
+                    } else {
+                        desc.alloc_persistent_srv(0)
+                    }
+                },
+            );
+            assert_eq!(res.is_ok(), fail_at == 5);
+        }
+        assert!(
+            D3d12Renderer::new_for_win32_window_with_ctx(
+                Err(RenderError::NoAdapter),
+                HWND::default(),
+                cfg.size,
+                ScaleFactor::ONE,
+            )
+            .is_err()
+        );
+        let win_pre = Win32Window::create_hidden(&cfg, Dispatcher::new()).expect("pre win");
+        let mut r_pre = D3d12Renderer::new_for_win32_window(
+            win_pre.hwnd(),
+            cfg.size,
+            ScaleFactor::ONE,
+            BackendMode::Auto,
+        )
+        .expect("prewarmed win32 renderer");
+        assert!(!r_pre.will_reconfigure_on_resize(200, 200));
+        assert!(r_pre.will_reconfigure_on_resize(4096, 4096));
+        let mut dl_first = DisplayList::default();
+        dl_first.reset([400, 300], Theme::dark().palette.canvas);
+        let mut atlas_first = GlyphAtlas::default();
+        let first_stats = r_pre
+            .render_first_frame(&dl_first, &MotionTable::default(), &mut atlas_first)
+            .expect("first frame");
+        assert!(!first_stats.skipped);
+        assert_eq!(r_pre.upload_arena_realloc_count(), 0);
+        drop(r_pre);
+        drop(win_pre);
+
+        assert!(prewarm_with(acquire_auto_direct));
+        assert!(
+            D3d12Renderer::new_for_win32_window(
+                HWND::default(),
+                cfg.size,
+                ScaleFactor::ONE,
+                BackendMode::Auto,
+            )
+            .is_err()
+        );
+
+        let bad_pso_ctx = Arc::new(SharedD3d12Context {
+            factory: ctx_hw.factory.clone(),
+            device: ctx_hw.device.clone(),
+            queue: ctx_hw.queue.clone(),
+            root_sig: ctx_hw.root_sig.clone(),
+            psos: PsoBank::from_split(
+                Arc::new(std::array::from_fn(|_| PsoSlotCell::new())),
+                std::thread::spawn(|| Err(RenderError::DeviceInit("bad pso ctx".into()))),
+            ),
+            backend_label: "D3D12-BadPso",
+            timestamp_freq: ctx_hw.timestamp_freq,
+            adapter_key: ctx_hw.adapter_key,
+        });
+        let mut r_bad_pso = D3d12Renderer::build_with_context(Ok(bad_pso_ctx), &mut |_, _, _| {
+            Ok((None, Some((64, 64, 64, 64))))
+        })
+        .expect("bad pso renderer");
+        assert!(
+            r_bad_pso
+                .render_frame(&dl_first, &MotionTable::default(), &mut atlas_first)
+                .is_err()
+        );
+        assert!(
+            r_bad_pso
+                .render_first_frame(&dl_first, &MotionTable::default(), &mut atlas_first)
+                .is_err()
+        );
+
+        let mut r_ded_fault =
+            D3d12Renderer::new_headless(64, 64, BackendMode::Auto).expect("ded fault r");
+        let _ = r_ded_fault
+            .render_frame(&dl_first, &MotionTable::default(), &mut atlas_first)
+            .expect("warm fallback");
+        let mut dl_big_img = DisplayList::default();
+        dl_big_img.reset([64, 64], Theme::dark().palette.canvas);
+        dl_big_img.generation = 77;
+        dl_big_img.images.push((
+            ResourceId(99_001),
+            Arc::new(DecodedImage::from_srgb_rgba8(
+                1024,
+                1024,
+                vec![128u8; 1024 * 1024 * 4],
+            )),
+        ));
+        for fail_op in 1..=3u64 {
+            r_ded_fault.tracker_ref().set_fail_on_op(fail_op);
+            assert!(
+                r_ded_fault
+                    .render_frame(&dl_big_img, &MotionTable::default(), &mut atlas_first)
+                    .is_err()
+            );
+            unsafe {
+                let _ = r_ded_fault.ring_mut().cmd_list.Close();
+            }
+        }
+        r_ded_fault.tracker_ref().set_fail_on_op(0);
+        while r_ded_fault
+            .descriptors_mut()
+            .alloc_persistent_srv(0)
+            .is_ok()
+        {}
+        assert!(
+            r_ded_fault
+                .render_frame(&dl_big_img, &MotionTable::default(), &mut atlas_first)
+                .is_err()
+        );
+        unsafe {
+            let _ = r_ded_fault.ring_mut().cmd_list.Close();
+        }
+
+        let mut r_img = D3d12Renderer::new_headless(256, 256, BackendMode::Auto).expect("img r");
+        let mut dl_atlas = DisplayList::default();
+        dl_atlas.reset([256, 256], Theme::dark().palette.canvas);
+        dl_atlas.generation = 1;
+        let red_tile = Arc::new(DecodedImage::from_srgb_rgba8(
+            128,
+            128,
+            [255u8, 0, 0, 255].repeat(128 * 128),
+        ));
+        for i in 0..12u32 {
+            dl_atlas
+                .images
+                .push((ResourceId(30_000 + i), Arc::clone(&red_tile)));
+            dl_atlas.emit_tex_quad(
+                TexQuad {
+                    rect: [(i * 16) as f32, 0.0, 16.0, 16.0],
+                    uv: [0.0, 0.0, 1.0, 1.0],
+                    color: Color::WHITE.to_premul_linear(),
+                    radii: [0.0; 4],
+                    meta: [0, 0, TexQuad::MODE_IMAGE, 0],
+                },
+                TexSource::Image(i),
+            );
+        }
+        let big_tile = Arc::new(DecodedImage::from_srgb_rgba8(
+            160,
+            160,
+            [0u8, 255, 0, 255].repeat(160 * 160),
+        ));
+        dl_atlas
+            .images
+            .push((ResourceId(40_000), Arc::clone(&big_tile)));
+        dl_atlas.emit_tex_quad(
+            TexQuad {
+                rect: [0.0, 32.0, 32.0, 32.0],
+                uv: [0.0, 0.0, 1.0, 1.0],
+                color: Color::WHITE.to_premul_linear(),
+                radii: [0.0; 4],
+                meta: [0, 0, TexQuad::MODE_IMAGE, 0],
+            },
+            TexSource::Image(12),
+        );
+        let _ = r_img
+            .render_frame(&dl_atlas, &MotionTable::default(), &mut atlas_first)
+            .expect("multi-page atlas + dedicated");
+        assert!(r_img.image_atlas_page_count() >= 2);
+        let rb_img = r_img.readback().expect("readback");
+        let p_red = rb_img.pixel_at(8, 8);
+        let p_green = rb_img.pixel_at(16, 48);
+        assert!(p_red[0] > 200 && p_red[1] < 20);
+        assert!(p_green[1] > 200 && p_green[0] < 20);
+
+        let mut dl_evict = DisplayList::default();
+        dl_evict.reset([256, 256], Theme::dark().palette.canvas);
+        dl_evict.generation = 2;
+        let px1 = Arc::new(DecodedImage::from_srgb_rgba8(
+            1,
+            1,
+            vec![255, 255, 255, 255],
+        ));
+        for i in 0..515u32 {
+            dl_evict
+                .images
+                .push((ResourceId(50_000 + i), Arc::clone(&px1)));
+        }
+        let _ = r_img
+            .render_frame(&dl_evict, &MotionTable::default(), &mut atlas_first)
+            .expect("evict both dedicated and atlas");
+        let _ = r_img
+            .render_frame(&dl_evict, &MotionTable::default(), &mut atlas_first)
+            .expect("recycle retired image allocs");
+    }
 }

@@ -99,7 +99,7 @@ impl WidgetTestHarness {
             .create_window("widget-test", size, ScaleFactor::ONE)
             .expect("headless window");
         let dispatcher = Dispatcher::new();
-        let i18n_store = Arc::new(i18n_locales::load_embedded().expect("embedded i18n"));
+        let i18n_store = i18n_locales::embedded();
         let translate = Translate::new(i18n_store, Locale::En);
         let spy = Arc::new(HostSpy::new());
 

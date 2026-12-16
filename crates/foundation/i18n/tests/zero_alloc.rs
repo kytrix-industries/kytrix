@@ -6,7 +6,7 @@ use std::{
     },
 };
 
-use i18n::{I18n, Locale, Translate, t};
+use i18n::{I18n, Locale, StaticEntry, StaticTemplate, Translate, t};
 
 struct CountingAlloc;
 
@@ -46,5 +46,40 @@ fn static_translation_lookup_performs_zero_heap_allocations() {
         after - before,
         0,
         "static lookup must perform zero heap allocations"
+    );
+
+    const EN_STATIC: &[StaticEntry] = &[StaticEntry {
+        key: "long.message",
+        template: StaticTemplate::Static(
+            "This is a compile-time static translation string exceeding 23 inline bytes",
+        ),
+    }];
+    const ZH_STATIC: &[StaticEntry] = &[StaticEntry {
+        key: "long.message",
+        template: StaticTemplate::Static(
+            "这是一段编译期静态生成的超长本地化文本内容超过二十三字节",
+        ),
+    }];
+
+    let static_catalog = Arc::new(I18n::from_static(EN_STATIC, ZH_STATIC));
+    let static_translate = Translate::new(static_catalog, Locale::En);
+    let static_warmup = t!(static_translate, "long.message");
+    assert!(static_warmup.len() > 23);
+
+    let before_static = ALLOCATIONS.load(Ordering::SeqCst);
+    for _ in 0..1000 {
+        let text = t!(static_translate, "long.message");
+        assert_eq!(text.as_str(), static_warmup.as_str());
+    }
+    static_translate.set_locale(Locale::ZhCn);
+    for _ in 0..1000 {
+        let text = t!(static_translate, "long.message");
+        assert!(text.len() > 23);
+    }
+    let after_static = ALLOCATIONS.load(Ordering::SeqCst);
+    assert_eq!(
+        after_static - before_static,
+        0,
+        "compile-time static catalog lookup must perform zero heap allocations"
     );
 }

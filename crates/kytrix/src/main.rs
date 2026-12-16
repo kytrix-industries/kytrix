@@ -3,6 +3,8 @@
 use kytrix::app::{desktop::run_desktop_app, services::build_production_services};
 
 fn main() {
+    ui::runtime::desktop::DesktopApp::prewarm_gpu();
+
     let env = env_logger::Env::default().default_filter_or("info");
     env_logger::Builder::from_env(env)
         .format_timestamp_millis()
