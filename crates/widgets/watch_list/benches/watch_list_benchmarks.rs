@@ -1,4 +1,4 @@
-use std::{hint::black_box, sync::Arc};
+use std::hint::black_box;
 
 use criterion::{Criterion, criterion_group, criterion_main};
 use data_core::{Decimal, UnixMillis};
@@ -25,7 +25,7 @@ use widget::services::WidgetHost;
 fn make_host(rt: &tokio::runtime::Runtime) -> WidgetHost {
     let mut reactive = ReactiveRuntime::new();
     let theme = ThemeSignal::new(&mut reactive, ThemeConfig::default());
-    let store = Arc::new(i18n_locales::load_embedded().expect("embedded i18n"));
+    let store = i18n_locales::embedded();
     let translate = Translate::new(store, Locale::En);
     WidgetHost::new(
         &mut reactive,

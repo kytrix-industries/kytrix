@@ -237,7 +237,7 @@ impl Widget for MockTabbedWidget {
 }
 
 fn test_translate() -> Translate {
-    let store = Arc::new(i18n_locales::load_embedded().expect("locales"));
+    let store = i18n_locales::embedded();
     Translate::new(store, Locale::En)
 }
 

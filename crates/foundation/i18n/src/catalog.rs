@@ -7,7 +7,11 @@ use serde::{
 };
 use smol_str::SmolStr;
 
-use crate::{error::I18nError, locale::Locale, template::Template};
+use crate::{
+    error::I18nError,
+    locale::Locale,
+    template::{StaticTemplate, Template},
+};
 
 enum YamlNode {
     Text(String),
@@ -42,24 +46,88 @@ impl<'de> Deserialize<'de> for YamlNode {
     }
 }
 
+#[derive(Clone, Copy, Debug)]
+pub struct StaticEntry {
+    pub key: &'static str,
+    pub template: StaticTemplate,
+}
+
+#[derive(Debug)]
+enum CatalogTable {
+    Static(&'static [StaticEntry]),
+    Dynamic(AHashMap<SmolStr, Template>),
+}
+
+impl CatalogTable {
+    fn find_static(entries: &'static [StaticEntry], key: &str) -> Option<&'static StaticTemplate> {
+        entries
+            .binary_search_by_key(&key, |entry| entry.key)
+            .ok()
+            .map(|idx| &entries[idx].template)
+    }
+
+    fn try_text(&self, key: &str) -> Option<SmolStr> {
+        match self {
+            Self::Static(entries) => {
+                Self::find_static(entries, key).map(StaticTemplate::render_static)
+            }
+            Self::Dynamic(map) => map.get(key).map(Template::render_static),
+        }
+    }
+
+    fn try_format(&self, key: &str, args: &[(&str, &dyn fmt::Display)]) -> Option<SmolStr> {
+        match self {
+            Self::Static(entries) => Self::find_static(entries, key).map(|tpl| tpl.render(args)),
+            Self::Dynamic(map) => map.get(key).map(|tpl| tpl.render(args)),
+        }
+    }
+
+    fn keys(&self) -> Vec<SmolStr> {
+        match self {
+            Self::Static(entries) => entries
+                .iter()
+                .map(|entry| SmolStr::new_static(entry.key))
+                .collect(),
+            Self::Dynamic(map) => {
+                let mut keys: Vec<SmolStr> = map.keys().cloned().collect();
+                keys.sort();
+                keys
+            }
+        }
+    }
+
+    fn placeholders(&self, key: &str) -> Option<Vec<SmolStr>> {
+        match self {
+            Self::Static(entries) => {
+                Self::find_static(entries, key).map(StaticTemplate::param_names)
+            }
+            Self::Dynamic(map) => map.get(key).map(Template::param_names),
+        }
+    }
+}
+
 #[derive(Debug)]
 pub struct I18n {
-    tables: [AHashMap<SmolStr, Template>; 2],
+    tables: [CatalogTable; 2],
 }
 
 impl I18n {
+    pub const fn from_static(en: &'static [StaticEntry], zh_cn: &'static [StaticEntry]) -> Self {
+        Self {
+            tables: [CatalogTable::Static(en), CatalogTable::Static(zh_cn)],
+        }
+    }
+
     pub fn from_yaml(en_yaml: &str, zh_cn_yaml: &str) -> Result<Self, I18nError> {
         let en = load_locale_yaml(Locale::En, en_yaml)?;
         let zh_cn = load_locale_yaml(Locale::ZhCn, zh_cn_yaml)?;
         Ok(Self {
-            tables: [en, zh_cn],
+            tables: [CatalogTable::Dynamic(en), CatalogTable::Dynamic(zh_cn)],
         })
     }
 
     pub fn try_text(&self, locale: Locale, key: &str) -> Option<SmolStr> {
-        self.tables[locale.index()]
-            .get(key)
-            .map(Template::render_static)
+        self.tables[locale.index()].try_text(key)
     }
 
     pub fn text(&self, locale: Locale, key: &str) -> SmolStr {
@@ -73,9 +141,7 @@ impl I18n {
         key: &str,
         args: &[(&str, &dyn fmt::Display)],
     ) -> Option<SmolStr> {
-        self.tables[locale.index()]
-            .get(key)
-            .map(|tpl| tpl.render(args))
+        self.tables[locale.index()].try_format(key, args)
     }
 
     pub fn format(&self, locale: Locale, key: &str, args: &[(&str, &dyn fmt::Display)]) -> SmolStr {
@@ -84,15 +150,11 @@ impl I18n {
     }
 
     pub fn keys(&self, locale: Locale) -> Vec<SmolStr> {
-        let mut keys: Vec<SmolStr> = self.tables[locale.index()].keys().cloned().collect();
-        keys.sort();
-        keys
+        self.tables[locale.index()].keys()
     }
 
     pub fn placeholders(&self, locale: Locale, key: &str) -> Option<Vec<SmolStr>> {
-        self.tables[locale.index()]
-            .get(key)
-            .map(Template::param_names)
+        self.tables[locale.index()].placeholders(key)
     }
 }
 

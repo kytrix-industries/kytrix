@@ -305,6 +305,7 @@ pub fn run(root: &Path) -> Result<(), UiAuditError> {
     check_workspace_zero_comments_and_svgs(root, &mut violations)?;
     check_ui_src_zero_tests(root, &mut violations)?;
     check_ui_cargo_no_features(root, &mut violations)?;
+    check_win32_dcomp_invariants(root, &mut violations)?;
 
     violations.sort_by(|a, b| {
         a.check
@@ -316,7 +317,7 @@ pub fn run(root: &Path) -> Result<(), UiAuditError> {
     });
 
     if violations.is_empty() {
-        println!("[PASS] ui-audit: 0 violation(s) across all 6 zero-allowlist checks");
+        println!("[PASS] ui-audit: 0 violation(s) across all 7 zero-allowlist checks");
         return Ok(());
     }
 
@@ -528,6 +529,59 @@ fn check_ui_src_zero_tests(
         }
     }
 
+    Ok(())
+}
+
+fn check_win32_dcomp_invariants(
+    root: &Path,
+    violations: &mut Vec<Violation>,
+) -> Result<(), UiAuditError> {
+    let win_dir = root.join("crates/ui/src/platform/windows");
+    if !win_dir.is_dir() {
+        return Ok(());
+    }
+    let mut rs_files = Vec::new();
+    collect_rs_files(&win_dir, &skip_target_dir, &mut rs_files)?;
+    rs_files.sort();
+    let dcomp_rs = win_dir.join("dcomp.rs");
+    let window_rs = win_dir.join("window.rs");
+    for path in rs_files {
+        let content = read_utf8(&path)?;
+        let lexed = lex_rust(&content);
+        for tok in &lexed.tokens {
+            if let TokenKind::Ident(id) = &tok.kind {
+                if id == "WS_EX_NOREDIRECTIONBITMAP" {
+                    violations.push(Violation {
+                        check: "win32-dcomp-invariants",
+                        path: path.clone(),
+                        line: tok.line,
+                        col: tok.col,
+                        detail: "forbidden `WS_EX_NOREDIRECTIONBITMAP` in Win32 platform layer"
+                            .to_owned(),
+                    });
+                }
+                if path == dcomp_rs && (id == "IDCompositionRectangleClip" || id == "SetClip") {
+                    violations.push(Violation {
+                        check: "win32-dcomp-invariants",
+                        path: path.clone(),
+                        line: tok.line,
+                        col: tok.col,
+                        detail: format!("forbidden `{id}` in `dcomp.rs`"),
+                    });
+                }
+                if path == window_rs && id == "DwmFlush" {
+                    violations.push(Violation {
+                        check: "win32-dcomp-invariants",
+                        path: path.clone(),
+                        line: tok.line,
+                        col: tok.col,
+                        detail: "forbidden `DwmFlush` on Win32 HWND thread (`window.rs`)"
+                            .to_owned(),
+                    });
+                }
+            }
+        }
+    }
     Ok(())
 }
 
@@ -1825,5 +1879,31 @@ mod tests {
             .count();
         assert_eq!(upper_tokens, 3);
         assert_eq!(raw_scroll, 2);
+    }
+
+    #[test]
+    fn check_win32_dcomp_invariants_rejects_banned_patterns() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let win_dir = dir.path().join("crates/ui/src/platform/windows");
+        fs::create_dir_all(&win_dir).expect("mkdir win");
+        fs::write(
+            win_dir.join("window.rs"),
+            "fn bad() { let _ = WS_EX_NOREDIRECTIONBITMAP; DwmFlush(); }",
+        )
+        .expect("write window.rs");
+        fs::write(
+            win_dir.join("dcomp.rs"),
+            "fn bad(v: IDCompositionRectangleClip) { v.SetClip(); }",
+        )
+        .expect("write dcomp.rs");
+        fs::write(win_dir.join("chrome.rs"), "fn ok() { DwmFlush(); }").expect("write chrome.rs");
+        let mut violations = Vec::new();
+        check_win32_dcomp_invariants(dir.path(), &mut violations).expect("run check");
+        assert_eq!(violations.len(), 4, "violations: {violations:?}");
+        assert!(
+            violations
+                .iter()
+                .all(|v| v.check == "win32-dcomp-invariants")
+        );
     }
 }

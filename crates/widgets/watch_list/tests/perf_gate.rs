@@ -397,7 +397,7 @@ fn perf_gate_suite() {
             .expect("rt");
         let mut reactive = ReactiveRuntime::new();
         let theme = ThemeSignal::new(&mut reactive, ThemeConfig::default());
-        let store = Arc::new(i18n_locales::load_embedded().expect("i18n"));
+        let store = i18n_locales::embedded();
         let host = WidgetHost::new(
             &mut reactive,
             rt.handle().clone(),

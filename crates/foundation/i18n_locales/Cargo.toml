@@ -6,3 +6,7 @@ edition.workspace = true
 
 [dependencies]
 i18n.workspace = true
+
+[build-dependencies]
+serde.workspace = true
+serde-saphyr.workspace = true

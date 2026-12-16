@@ -1,5 +1,3 @@
-use std::sync::Arc;
-
 use candlestick::{
     CandlePoint, CandleStore, CandlestickIndicatorConfig, CandlestickTabConfig, ChartStyle,
     ChartTimeZone, IndicatorKind, LiveBarAnimator, LiveBarVisual, PaneId, PaneWeights,
@@ -1624,7 +1622,7 @@ fn viewport_index_visibility_and_store_live_latest_index() {
 
 fn make_test_lang(locale: Locale) -> LanguageState {
     let mut reactive = ReactiveRuntime::new();
-    let catalog = Arc::new(i18n_locales::load_embedded().expect("embedded i18n"));
+    let catalog = i18n_locales::embedded();
     LanguageState::new(&mut reactive, Translate::new(catalog, locale))
 }
 

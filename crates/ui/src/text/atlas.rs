@@ -79,6 +79,7 @@ pub struct AtlasDirtyRect {
 struct AtlasPage {
     kind: AtlasKind,
     size: u16,
+    used_height: u16,
     allocator: AtlasAllocator,
     epoch: u64,
     revision: u64,
@@ -139,6 +140,9 @@ impl GlyphAtlas {
                 pg.backing_rgba8.as_slice(),
             )
         })
+    }
+    pub fn page_used_height(&self, p: u16) -> Option<u16> {
+        self.pages.get(p as usize).map(|pg| pg.used_height)
     }
     pub fn current_seq(&self) -> u64 {
         self.next_seq
@@ -255,6 +259,7 @@ impl GlyphAtlas {
                 self.pages.push(AtlasPage {
                     kind,
                     size: s,
+                    used_height: 0,
                     allocator: AtlasAllocator::new(size2(s as i32, s as i32)),
                     epoch,
                     revision: 0,
@@ -272,6 +277,7 @@ impl GlyphAtlas {
                     .0 as u16;
                 let p = &mut self.pages[v as usize];
                 p.kind = kind;
+                p.used_height = 0;
                 p.allocator.clear();
                 p.backing_rgba8.fill(0);
                 (p.epoch, p.last_used_frame) = (epoch, self.current_frame);
@@ -317,6 +323,7 @@ impl GlyphAtlas {
             page.backing_rgba8[doff..doff + dr].copy_from_slice(&padded[row * dr..(row + 1) * dr]);
         }
         let epoch = page.epoch;
+        page.used_height = page.used_height.max((y - 1).saturating_add(ph));
         page.revision += 1;
         self.next_seq += 1;
         self.total_upload_bytes += padded.len() as u64;

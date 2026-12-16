@@ -2,8 +2,9 @@ use std::time::{Duration, Instant};
 
 use crate::{
     app::{App, Window},
-    error::EngineError,
+    error::{EngineError, RenderError},
     event::InputKind,
+    math::{LogicalSize, ScaleFactor},
     platform::types::{ChromeLayout, PlatformHost},
     render::types::RendererBackend,
     runtime::types::{ChromeRegions, HostCommand, RuntimeContext, WindowConfig, WindowDelegate},
@@ -11,9 +12,43 @@ use crate::{
 
 const RESIZE_TRIM_SETTLE_DELAY: Duration = Duration::from_millis(1500);
 
+enum ActiveRenderer<'a> {
+    Borrowed(&'a mut dyn RendererBackend),
+    Owned(Box<dyn RendererBackend>),
+}
+
+impl ActiveRenderer<'_> {
+    fn as_ref(&self) -> &dyn RendererBackend {
+        match self {
+            Self::Borrowed(r) => *r,
+            Self::Owned(r) => r.as_ref(),
+        }
+    }
+
+    fn as_mut(&mut self) -> &mut dyn RendererBackend {
+        match self {
+            Self::Borrowed(r) => *r,
+            Self::Owned(r) => r.as_mut(),
+        }
+    }
+}
+
+fn phys_dims_for(size: LogicalSize, scale: ScaleFactor) -> (u32, u32) {
+    let dpr = scale.value().max(1.0);
+    (
+        (size.width.value() * dpr).round().max(1.0) as u32,
+        (size.height.value() * dpr).round().max(1.0) as u32,
+    )
+}
+
 pub struct DesktopApp;
 
 impl DesktopApp {
+    pub fn prewarm_gpu() {
+        #[cfg(target_os = "windows")]
+        crate::render::d3d12::bootstrap::prewarm_default_d3d12();
+    }
+
     pub fn run<D: WindowDelegate>(
         config: WindowConfig,
         mut delegate: D,
@@ -55,9 +90,68 @@ impl DesktopApp {
         delegate: &mut dyn WindowDelegate,
         trim_settle_delay: Duration,
     ) -> Result<(), EngineError> {
+        let mut slot = Some(renderer);
+        Self::run_core(
+            host,
+            &mut |_, _| {
+                Ok(ActiveRenderer::Borrowed(
+                    slot.take().expect("renderer created once"),
+                ))
+            },
+            config,
+            delegate,
+            trim_settle_delay,
+        )
+    }
+
+    pub(crate) fn run_with_deferred_renderer<R: RendererBackend + 'static>(
+        host: &mut dyn PlatformHost,
+        make_renderer: &mut dyn FnMut(LogicalSize, ScaleFactor) -> Result<R, RenderError>,
+        config: &WindowConfig,
+        delegate: &mut dyn WindowDelegate,
+    ) -> Result<(), EngineError> {
+        Self::run_with_deferred_renderer_trim(
+            host,
+            make_renderer,
+            config,
+            delegate,
+            RESIZE_TRIM_SETTLE_DELAY,
+        )
+    }
+
+    pub(crate) fn run_with_deferred_renderer_trim<R: RendererBackend + 'static>(
+        host: &mut dyn PlatformHost,
+        make_renderer: &mut dyn FnMut(LogicalSize, ScaleFactor) -> Result<R, RenderError>,
+        config: &WindowConfig,
+        delegate: &mut dyn WindowDelegate,
+        trim_settle_delay: Duration,
+    ) -> Result<(), EngineError> {
+        Self::run_core(
+            host,
+            &mut |size, scale| {
+                make_renderer(size, scale).map(|r| ActiveRenderer::Owned(Box::new(r)))
+            },
+            config,
+            delegate,
+            trim_settle_delay,
+        )
+    }
+
+    fn run_core<'a>(
+        host: &mut dyn PlatformHost,
+        make_renderer: &mut dyn FnMut(
+            LogicalSize,
+            ScaleFactor,
+        ) -> Result<ActiveRenderer<'a>, RenderError>,
+        config: &WindowConfig,
+        delegate: &mut dyn WindowDelegate,
+        trim_settle_delay: Duration,
+    ) -> Result<(), EngineError> {
         host.set_dark_mode(config.dark_mode);
         let mut app = App::new();
-        let win_id = app.create_window(config.title.clone(), host.size(), host.scale_factor());
+        let initial_size = host.size();
+        let initial_scale = host.scale_factor();
+        let win_id = app.create_window(config.title.clone(), initial_size, initial_scale);
         let rt_ctx = RuntimeContext::new(host.dispatcher(), host.uses_macos_chrome());
 
         {
@@ -68,13 +162,16 @@ impl DesktopApp {
                 .set_refresh_rate_hz(host.refresh_rate_hz());
             delegate.mount(window, reactive, &rt_ctx);
         }
-        let _ = app.flush_window_layout(win_id);
 
         let start = Instant::now();
+        let mut prepared_first = app.prepare_first_frame(win_id, 0.0);
+        let mut renderer = make_renderer(initial_size, initial_scale)?;
+
         let mut last_tick = start;
         let mut last_resize_at: Option<Instant> = None;
         let mut ewma_frame_ms = 1.5f64;
         let mut was_active_wait = false;
+        let mut revealed = false;
 
         loop {
             if !host.pump() {
@@ -83,12 +180,19 @@ impl DesktopApp {
             if was_active_wait {
                 was_active_wait = false;
                 if !host.close_requested() {
-                    host.hold_before_input_sample(ewma_frame_ms);
+                    let will_reconfig = host.pending_geometry().is_some_and(|(sz, sc)| {
+                        let (pw, ph) = phys_dims_for(sz, sc);
+                        renderer.as_ref().will_reconfigure_on_resize(pw, ph)
+                    });
+                    host.hold_before_input_sample(ewma_frame_ms, will_reconfig);
                 }
             }
 
             let inputs = host.drain_inputs();
             let a11y_actions = host.drain_a11y_actions();
+            if !inputs.is_empty() || !a11y_actions.is_empty() {
+                prepared_first = None;
+            }
             let input_now_s = start.elapsed().as_secs_f64();
             let mut close_from_input = false;
             let host_size = host.size();
@@ -126,10 +230,8 @@ impl DesktopApp {
                 }
                 if let Some((size, scale)) = final_geom {
                     window.resize(size, scale);
-                    let dpr = scale.value().max(1.0);
-                    let phys_w = (size.width.value() * dpr).round().max(1.0) as u32;
-                    let phys_h = (size.height.value() * dpr).round().max(1.0) as u32;
-                    renderer.resize_surface(phys_w, phys_h)?;
+                    let (phys_w, phys_h) = phys_dims_for(size, scale);
+                    renderer.as_mut().resize_surface(phys_w, phys_h)?;
                     last_resize_at = Some(Instant::now());
                 }
                 for req in a11y_actions {
@@ -171,7 +273,7 @@ impl DesktopApp {
                 && let Some(resized_at) = last_resize_at
                 && now.saturating_duration_since(resized_at) >= trim_settle_delay
             {
-                renderer.trim_idle_resources()?;
+                renderer.as_mut().trim_idle_resources()?;
                 last_resize_at = None;
             }
 
@@ -209,11 +311,16 @@ impl DesktopApp {
             }
 
             let now_s = start.elapsed().as_secs_f64();
-            renderer.set_in_modal_loop(host.is_in_modal_loop());
-            let outcome = app.step_window_with(win_id, now_s, dt_s, renderer)?;
+            renderer.as_mut().set_in_modal_loop(host.is_in_modal_loop());
+            let outcome = match prepared_first.take() {
+                Some(prep) if !app.window_has_pending_mutation(win_id) => {
+                    app.submit_prepared_first_frame(win_id, now_s, prep, renderer.as_mut())?
+                }
+                _ => app.step_window_with(win_id, now_s, dt_s, renderer.as_mut())?,
+            };
             if outcome.did_render {
                 let cpu_ms = outcome.render_stats.frame_time_us as f64 / 1000.0;
-                let gpu_ms = renderer.last_gpu_time_us() / 1000.0;
+                let gpu_ms = renderer.as_ref().last_gpu_time_us() / 1000.0;
                 let total_ms = (start.elapsed().as_secs_f64() - now_s) * 1000.0;
                 let frame_ms = cpu_ms.max(gpu_ms).max(total_ms).max(0.1);
                 ewma_frame_ms = ewma_frame_ms * 0.8 + frame_ms * 0.2;
@@ -221,6 +328,10 @@ impl DesktopApp {
                     .expect("desktop window")
                     .pacer_mut()
                     .record_rendered(now_s, frame_ms);
+                if !revealed {
+                    host.reveal_after_first_present();
+                    revealed = true;
+                }
             }
 
             let window = app.window_mut(win_id).expect("desktop window");

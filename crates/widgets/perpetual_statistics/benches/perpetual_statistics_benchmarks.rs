@@ -1,4 +1,4 @@
-use std::{hint::black_box, sync::Arc};
+use std::hint::black_box;
 
 use criterion::{Criterion, criterion_group, criterion_main};
 use data_core::{Decimal, UnixMillis, parse_decimal};
@@ -96,7 +96,7 @@ fn make_candles_500() -> Vec<Candle> {
 
 fn make_lang() -> LanguageState {
     let mut reactive = ReactiveRuntime::new();
-    let store = Arc::new(i18n_locales::load_embedded().expect("embedded i18n"));
+    let store = i18n_locales::embedded();
     LanguageState::new(&mut reactive, Translate::new(store, Locale::En))
 }
 

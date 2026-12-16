@@ -659,5 +659,7 @@ fn image_cache_lru_over_512_preserves_current_frame_and_clamps_16384() {
     }
     h.step_window(win, 16.0).expect("f6");
     let alloc_after_f6 = h.gpu_telemetry(win).expect("tel6").gpu_alloc_count;
-    assert_eq!(alloc_after_f6, alloc_after_f5 + 1);
+    assert_eq!(alloc_after_f6, alloc_after_f5);
+    let img_f6 = h.readback(win).expect("r6");
+    assert!(img_f6.pixel_at(2, 114)[0] > 200);
 }

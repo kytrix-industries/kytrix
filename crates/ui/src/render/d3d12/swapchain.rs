@@ -241,6 +241,24 @@ pub(crate) fn create_dcomp_swapchain_with(
     Ok(swapchain)
 }
 
+pub(crate) fn finish_dcomp_present_and_clear_first(
+    wait_needed: &mut bool,
+    dcomp_commit_pending: &mut bool,
+    first_present: &mut bool,
+    hr: HRESULT,
+    commit: &mut dyn FnMut(),
+) -> Result<bool, RenderError> {
+    let presented = finish_dcomp_present_hr(wait_needed, dcomp_commit_pending, hr, commit)?;
+    if presented {
+        *first_present = false;
+    }
+    Ok(presented)
+}
+
+pub(crate) fn compute_present_sync_interval(first_present: bool, max_latency: u32) -> u32 {
+    u32::from(!first_present && max_latency <= 1)
+}
+
 pub(crate) struct DCompSwapChainPresenter {
     swapchain: IDXGISwapChain3,
     dcomp: Win32DCompPresenter,
@@ -253,6 +271,7 @@ pub(crate) struct DCompSwapChainPresenter {
     active: (u32, u32),
     cap: (u32, u32),
     max_latency: u32,
+    first_present: bool,
     dcomp_commit_pending: bool,
     resize_buffers_count: u64,
     dirty_present_count: u64,
@@ -350,6 +369,7 @@ impl DCompSwapChainPresenter {
             active,
             cap,
             max_latency: 1,
+            first_present: true,
             dcomp_commit_pending: false,
             resize_buffers_count: 0,
             dirty_present_count: 0,
@@ -529,7 +549,7 @@ impl D3d12Presenter for DCompSwapChainPresenter {
     }
 
     fn present(&mut self, dirty_rect: Option<[u32; 4]>) -> Result<bool, RenderError> {
-        let sync_interval = u32::from(self.max_latency <= 1);
+        let sync_interval = compute_present_sync_interval(self.first_present, self.max_latency);
         let hr = if let Some(mut rect) = checked_dirty_rect(dirty_rect, self.active) {
             let params = DXGI_PRESENT_PARAMETERS {
                 DirtyRectsCount: 1,
@@ -550,9 +570,10 @@ impl D3d12Presenter for DCompSwapChainPresenter {
             }
         };
         let dcomp = &self.dcomp;
-        finish_dcomp_present_hr(
+        finish_dcomp_present_and_clear_first(
             &mut self.wait_needed,
             &mut self.dcomp_commit_pending,
+            &mut self.first_present,
             hr,
             &mut || dcomp.commit(),
         )

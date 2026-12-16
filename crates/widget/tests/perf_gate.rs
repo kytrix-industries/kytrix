@@ -485,7 +485,7 @@ fn perf_gate_suite() {
         )
         .expect("win");
     let theme = ThemeSignal::new(headless.reactive_mut(), ThemeConfig::default());
-    let store = Arc::new(i18n_locales::load_embedded().expect("locales"));
+    let store = i18n_locales::embedded();
     let host = WidgetHost::new(
         headless.reactive_mut(),
         rt.handle().clone(),

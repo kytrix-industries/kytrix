@@ -60,6 +60,10 @@ pub(crate) trait PlatformHost {
     fn is_in_modal_loop(&self) -> bool {
         false
     }
-    fn hold_before_input_sample(&mut self, _ewma_frame_ms: f64) {}
+    fn pending_geometry(&self) -> Option<(LogicalSize, ScaleFactor)> {
+        None
+    }
+    fn hold_before_input_sample(&mut self, _ewma_frame_ms: f64, _will_reconfigure_resize: bool) {}
+    fn reveal_after_first_present(&mut self) {}
     fn wait_for_next_frame(&mut self, active: bool, timeout_ms: f64);
 }

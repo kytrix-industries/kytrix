@@ -71,7 +71,7 @@ use crate::{
 
 pub(crate) const WM_UI_CMD: u32 = WM_APP + 0x42;
 pub(crate) const WM_UI_SHUTDOWN: u32 = WM_APP + 0x43;
-pub(crate) const KYTRIX_CANVAS_BG_COLORREF: u32 = 0x001C_1818;
+pub(crate) const KYTRIX_CANVAS_BG_COLORREF: u32 = 0x001A_1616;
 pub(crate) const KYTRIX_CANVAS_LIGHT_BG_COLORREF: u32 = 0x00F6_F4F4;
 static DARK_BG_BRUSH: OnceLock<usize> = OnceLock::new();
 static LIGHT_BG_BRUSH: OnceLock<usize> = OnceLock::new();
@@ -95,6 +95,7 @@ pub(crate) type Win32PostCreateFn = fn(HWND);
 static SHOW_WINDOW_FN: Mutex<fn(HWND, SHOW_WINDOW_CMD)> = Mutex::new(real_show_window);
 static CREATE_CONFIG_FN: Mutex<Win32CreateConfigFn> = Mutex::new(default_create_config);
 static POST_CREATE_FN: Mutex<Win32PostCreateFn> = Mutex::new(noop_post_create);
+static REVEAL_WINDOW_FN: Mutex<fn(HWND)> = Mutex::new(real_reveal_window);
 
 pub(crate) fn real_show_window(hwnd: HWND, cmd: SHOW_WINDOW_CMD) {
     unsafe {
@@ -142,6 +143,21 @@ pub(crate) fn replace_post_create(f: Win32PostCreateFn) -> Win32PostCreateFn {
     std::mem::replace(&mut *POST_CREATE_FN.lock(), f)
 }
 
+pub(crate) fn real_reveal_window(hwnd: HWND) {
+    apply_window_cloak(hwnd, false);
+}
+
+pub(crate) fn noop_reveal_window(_hwnd: HWND) {}
+
+pub(crate) fn replace_reveal_window(f: fn(HWND)) -> fn(HWND) {
+    std::mem::replace(&mut *REVEAL_WINDOW_FN.lock(), f)
+}
+
+fn reveal_window(hwnd: HWND) {
+    let f = *REVEAL_WINDOW_FN.lock();
+    f(hwnd);
+}
+
 pub(crate) fn to_wide(s: &str) -> Vec<u16> {
     s.encode_utf16().chain([0]).collect()
 }
@@ -186,6 +202,7 @@ pub(crate) enum HwndCommand {
     SetCursor(Cursor),
     SyncIme(Option<EditorImeSnapshot>),
     PushA11yUpdate(TreeUpdate),
+    RevealWindow,
     Minimize,
     ToggleMaximize,
 }
@@ -205,6 +222,7 @@ pub(crate) struct Win32SharedBridge {
     wake_slot: Arc<EventHandleSlot>,
     close_slot: Arc<EventHandleSlot>,
     wake_signaled: AtomicBool,
+    a11y_initialized: AtomicBool,
     a11y_activated: Arc<AtomicBool>,
     a11y_actions: Arc<Mutex<Vec<ActionRequest>>>,
 }
@@ -235,6 +253,7 @@ impl Win32SharedBridge {
             wake_slot,
             close_slot,
             wake_signaled: AtomicBool::new(false),
+            a11y_initialized: AtomicBool::new(false),
             a11y_activated: Arc::new(AtomicBool::new(false)),
             a11y_actions: Arc::new(Mutex::new(Vec::new())),
         }
@@ -468,6 +487,8 @@ struct Win32WindowState {
     clock_boosted: bool,
     post_quit_on_destroy: bool,
     destroyed: bool,
+    startup_cloaked: bool,
+    a11y_dispatcher: Dispatcher,
     a11y: Option<Win32A11yAdapter>,
 }
 
@@ -553,6 +574,8 @@ impl Win32Window {
             clock_boosted: false,
             post_quit_on_destroy,
             destroyed: false,
+            startup_cloaked: show,
+            a11y_dispatcher: dispatcher,
             a11y: None,
         }));
         let style = if cfg.resizable {
@@ -602,13 +625,6 @@ impl Win32Window {
         unsafe {
             let st = &mut *state_ptr;
             st.scale = scale;
-            st.a11y = Some(Win32A11yAdapter::with_shared(
-                hwnd,
-                false,
-                dispatcher,
-                Arc::clone(&bridge.a11y_activated),
-                Arc::clone(&bridge.a11y_actions),
-            ));
         }
         if cfg.borderless_chrome {
             configure_borderless_frame(hwnd, cfg.dark_mode);
@@ -644,6 +660,7 @@ impl Win32Window {
         let (last_geom_gen, last_geom_scale) =
             bridge.reset_after_create(client_size, scale, maximized, minimized);
         if show {
+            apply_window_cloak(hwnd, true);
             show_window(hwnd, SW_SHOW);
         }
         Ok(Self {
@@ -676,6 +693,10 @@ impl Win32Window {
 
     pub fn close_requested(&self) -> bool {
         self.bridge.close_requested.load(Ordering::Acquire)
+    }
+
+    pub fn is_a11y_initialized(&self) -> bool {
+        self.bridge.a11y_initialized.load(Ordering::Acquire)
     }
 
     pub fn drain_inputs(&mut self) -> Vec<InputKind> {
@@ -857,10 +878,6 @@ impl Win32Host {
     pub(crate) fn hwnd(&self) -> HWND {
         self.hwnd
     }
-
-    pub(crate) fn has_pending_geometry_change(&self) -> bool {
-        self.bridge.geometry.lock().generation != self.last_geom_gen
-    }
 }
 
 impl Drop for Win32Host {
@@ -984,7 +1001,11 @@ impl PlatformHost for Win32Host {
     fn is_in_modal_loop(&self) -> bool {
         self.bridge.is_in_modal_loop()
     }
-    fn hold_before_input_sample(&mut self, ewma_frame_ms: f64) {
+    fn pending_geometry(&self) -> Option<(LogicalSize, ScaleFactor)> {
+        let g = *self.bridge.geometry.lock();
+        (g.generation != self.last_geom_gen).then_some((g.size, g.scale))
+    }
+    fn hold_before_input_sample(&mut self, ewma_frame_ms: f64, will_reconfigure_resize: bool) {
         let elapsed_ms = self
             .last_vblank_wake
             .map_or(0.0, |t| t.elapsed().as_secs_f64() * 1000.0);
@@ -993,9 +1014,13 @@ impl PlatformHost for Win32Host {
             ewma_frame_ms,
             elapsed_ms,
             self.is_in_modal_loop(),
-            self.has_pending_geometry_change(),
+            will_reconfigure_resize,
         );
         self.event_loop.hold_high_res_ms(hold_ms);
+    }
+    fn reveal_after_first_present(&mut self) {
+        self.bridge
+            .post_command(self.hwnd, HwndCommand::RevealWindow);
     }
     fn wait_for_next_frame(&mut self, active: bool, timeout_ms: f64) {
         if !active {
@@ -1026,9 +1051,13 @@ pub(crate) fn run_desktop_with<D: WindowDelegate>(
     ) -> Result<D3d12Renderer, RenderError>,
 ) -> Result<(), EngineError> {
     let mut host = make_host(&config)?;
-    let mut renderer = make_renderer(host.hwnd(), host.size(), host.scale_factor())?;
-    let res = DesktopApp::run_with_host(&mut host, &mut renderer, &config, delegate);
-    drop(renderer);
+    let hwnd = host.hwnd();
+    let res = DesktopApp::run_with_deferred_renderer(
+        &mut host,
+        &mut |size, scale| make_renderer(hwnd, size, scale),
+        &config,
+        delegate,
+    );
     drop(host);
     res
 }
@@ -1278,6 +1307,25 @@ fn is_state_destroyed(hwnd: HWND, ptr: *mut Win32WindowState) -> bool {
     unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut Win32WindowState != ptr }
 }
 
+fn take_or_init_a11y(hwnd: HWND, ptr: *mut Win32WindowState) -> Win32A11yAdapter {
+    let existing = unsafe { (*ptr).a11y.take() };
+    if let Some(adapter) = existing {
+        return adapter;
+    }
+    let (focused, dispatcher, activated, actions, bridge) = unsafe {
+        let st = &*ptr;
+        (
+            st.window_focused,
+            st.a11y_dispatcher.clone(),
+            Arc::clone(&st.bridge.a11y_activated),
+            Arc::clone(&st.bridge.a11y_actions),
+            Arc::clone(&st.bridge),
+        )
+    };
+    bridge.a11y_initialized.store(true, Ordering::Release);
+    Win32A11yAdapter::with_shared(hwnd, focused, dispatcher, activated, actions)
+}
+
 fn execute_hwnd_command(hwnd: HWND, ptr: *mut Win32WindowState, cmd: HwndCommand) {
     match cmd {
         HwndCommand::SetTitle(title) => {
@@ -1315,13 +1363,19 @@ fn execute_hwnd_command(hwnd: HWND, ptr: *mut Win32WindowState, cmd: HwndCommand
             }
         }
         HwndCommand::PushA11yUpdate(update) => {
-            let mut a11y = unsafe { (*ptr).a11y.take() };
-            let events = a11y.as_mut().and_then(|a| a.prepare_update(update));
+            let mut a11y = take_or_init_a11y(hwnd, ptr);
+            let events = a11y.prepare_update(update);
             unsafe {
-                (*ptr).a11y = a11y;
+                (*ptr).a11y = Some(a11y);
             }
             if let Some(ev) = events {
                 ev.raise();
+            }
+        }
+        HwndCommand::RevealWindow => {
+            let need_reveal = unsafe { std::mem::replace(&mut (*ptr).startup_cloaked, false) };
+            if need_reveal {
+                reveal_window(hwnd);
             }
         }
         HwndCommand::Minimize => {
@@ -1445,9 +1499,9 @@ pub(crate) unsafe extern "system" fn window_proc(
     let push = |ev| st!(s => s.bridge.push_input(ev));
     match msg {
         WM_GETOBJECT => {
-            let mut a11y = st!(s => s.a11y.take());
-            let res = a11y.as_mut().and_then(|a| a.handle_wm_getobject(wp, lp));
-            st!(s => s.a11y = a11y);
+            let mut a11y = take_or_init_a11y(hwnd, ptr);
+            let res = a11y.handle_wm_getobject(wp, lp);
+            st!(s => s.a11y = Some(a11y));
             if let Some(res) = res {
                 return res;
             }

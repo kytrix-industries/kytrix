@@ -398,18 +398,23 @@ pub(crate) struct UnitGlyphMetrics {
     style: TextStyle,
 }
 
+thread_local! {
+    static PROBE_SHAPER: RefCell<TextShaper> = RefCell::new(TextShaper::new());
+}
+
 impl UnitGlyphMetrics {
     pub(crate) fn from_style(style: &TextStyle) -> Self {
         let mut probe_style = style.clone();
         probe_style.font_size = px(16.0);
-        let mut shaper = TextShaper::new();
-        let lay = shaper.build_parley("0123456789Aa", &[], &probe_style, None);
-        let primary = lay
-            .lines()
-            .next()
-            .and_then(|l| l.runs().next())
-            .map(|r| r.font().clone())
-            .expect("sans font available");
+        let primary = PROBE_SHAPER.with(|shaper| {
+            let mut shaper = shaper.borrow_mut();
+            let lay = shaper.build_parley("0123456789Aa", &[], &probe_style, None);
+            lay.lines()
+                .next()
+                .and_then(|l| l.runs().next())
+                .map(|r| r.font().clone())
+                .expect("sans font available")
+        });
         let (fs_px, base_lh, ls_px) = style_metrics(style);
         let fref = swash::FontRef::from_index(primary.data.as_ref(), primary.index as usize)
             .expect("validated primary font");
@@ -454,12 +459,9 @@ impl UnitGlyphMetrics {
             }
             return sum;
         }
-        thread_local! {
-            static UNICODE_SHAPER: RefCell<TextShaper> = RefCell::new(TextShaper::new());
-        }
         let mut probe_style = self.style.clone();
         probe_style.font_size = px(16.0);
-        UNICODE_SHAPER.with(|shaper| {
+        PROBE_SHAPER.with(|shaper| {
             shaper
                 .borrow_mut()
                 .shape(text, &[], &probe_style, None)
@@ -730,6 +732,7 @@ fn is_fast_extra(c: char) -> bool {
 #[derive(Default)]
 pub struct TextShaper {
     parley: Option<Box<(FontContext, LayoutContext<Color>)>>,
+    system_fonts_loaded: bool,
     fast_tables: AHashMap<FastKey, Option<FastShaperTable>>,
     cap_ratios: AHashMap<FontKey, f32>,
     cache: AHashMap<u64, (CacheKey, Arc<ShapedParagraph>)>,
@@ -738,6 +741,10 @@ pub struct TextShaper {
 impl TextShaper {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    pub fn system_fonts_loaded(&self) -> bool {
+        self.system_fonts_loaded
     }
 
     pub fn shape(
@@ -1014,17 +1021,26 @@ impl TextShaper {
         }
     }
 
-    fn build_parley(
-        &mut self,
+    fn ensure_parley(&mut self) -> &mut (FontContext, LayoutContext<Color>) {
+        if self.parley.is_none() {
+            #[cfg(target_os = "windows")]
+            let (fc, sys_loaded) = crate::text::win_fonts::targeted_font_context();
+            #[cfg(not(target_os = "windows"))]
+            let (fc, sys_loaded) = (FontContext::new(), true);
+            self.system_fonts_loaded = sys_loaded;
+            self.parley = Some(Box::new((fc, LayoutContext::new())));
+        }
+        self.parley.as_mut().expect("parley initialized")
+    }
+
+    fn run_parley_layout(
+        p: &mut (FontContext, LayoutContext<Color>),
         text: &str,
         spans: &[TextSpan],
         style: &TextStyle,
         mw: Option<f32>,
     ) -> parley::Layout<Color> {
         let (fs, lh, ls) = style_metrics(style);
-        let p = self
-            .parley
-            .get_or_insert_with(|| Box::new((FontContext::new(), LayoutContext::new())));
         let mut b = p.1.ranged_builder(&mut p.0, text, 1.0, true);
         let slant = |s: FontSlant| [ParleyFontStyle::Normal, ParleyFontStyle::Italic][s as usize];
         for prop in [
@@ -1058,7 +1074,7 @@ impl TextShaper {
         for s in spans {
             let (st, en) = (floor_boundary(text, s.start), floor_boundary(text, s.end));
             if st < en {
-                for p in [
+                for prop in [
                     s.color.map(StyleProperty::Brush),
                     s.font_weight
                         .map(|w| StyleProperty::FontWeight(FontWeight::new(w as f32))),
@@ -1068,7 +1084,7 @@ impl TextShaper {
                 .into_iter()
                 .flatten()
                 {
-                    b.push(p, st..en);
+                    b.push(prop, st..en);
                 }
             }
         }
@@ -1078,6 +1094,62 @@ impl TextShaper {
         lay.align(al, AlignmentOptions::default());
         lay
     }
+
+    fn build_parley(
+        &mut self,
+        text: &str,
+        spans: &[TextSpan],
+        style: &TextStyle,
+        mw: Option<f32>,
+    ) -> parley::Layout<Color> {
+        let _ = self.ensure_parley();
+        let needs_custom_system = !self.system_fonts_loaded
+            && is_custom_family_name(style.font_family.as_str())
+            && self
+                .parley
+                .as_mut()
+                .expect("parley")
+                .0
+                .collection
+                .family_id(style.font_family.as_str())
+                .is_none();
+        if needs_custom_system {
+            self.parley
+                .as_mut()
+                .expect("parley")
+                .0
+                .collection
+                .load_system_fonts();
+            self.system_fonts_loaded = true;
+        }
+        let p = self.parley.as_mut().expect("parley");
+        let lay = Self::run_parley_layout(p, text, spans, style, mw);
+        if !self.system_fonts_loaded && layout_has_missing_glyph(&lay, text) {
+            p.0.collection.load_system_fonts();
+            self.system_fonts_loaded = true;
+            return Self::run_parley_layout(p, text, spans, style, mw);
+        }
+        lay
+    }
+}
+
+fn is_custom_family_name(primary: &str) -> bool {
+    !matches!(primary, "sans-serif" | "system-ui" | "monospace" | "")
+}
+
+fn layout_has_missing_glyph(lay: &parley::Layout<Color>, text: &str) -> bool {
+    for line in lay.lines() {
+        for run in line.runs() {
+            for cluster in run.visual_clusters() {
+                let slice = text.get(cluster.text_range()).unwrap_or("");
+                let has_visible = slice.chars().any(|c| !c.is_whitespace() && !c.is_control());
+                if has_visible && cluster.glyphs().any(|g| g.id == 0) {
+                    return true;
+                }
+            }
+        }
+    }
+    false
 }
 
 fn style_metrics(s: &TextStyle) -> (f32, f32, f32) {
