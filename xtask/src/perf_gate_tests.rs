@@ -35,13 +35,13 @@ fn perf_gate_packages_includes_all_nine_crates() {
         [
             "ui",
             "widget",
-            "candlestick",
-            "order_book",
-            "market_trade",
-            "watch_list",
-            "force_order",
-            "perpetual_statistics",
-            "volume_heatmap",
+            "widget_candlestick",
+            "widget_order_book",
+            "widget_market_trades",
+            "widget_watchlist",
+            "widget_liquidations",
+            "widget_perpetual_metrics",
+            "widget_volume_heatmap",
         ]
     );
 }

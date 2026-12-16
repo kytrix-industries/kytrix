@@ -22,7 +22,7 @@ Kytrix uses a single dark-only material hierarchy. Upper crates (`widget`, `widg
 | `OverlaySurfaceRole::GlassFloating` | `rgba(32, 32, 40, 0.84)` (`palette.glass_floating`) | `32px` | None (`0px`) | `4px` (`radius.base`) | `shadow_floating` (`offset (0, 12)`, `blur 28px`, `spread -2px`, `BLACK @ 0.68`); `shadow_tooltip` (`offset (0, 6)`, `blur 16px`, `spread -2px`, `BLACK @ 0.56`) for `Tooltip` |
 | `OverlaySurfaceRole::GlassModal` | `rgba(30, 30, 38, 0.88)` (`palette.glass_modal`) | `36px` | None (`0px`) | `4px` (`radius.base`) | `shadow_modal` (`offset (0, 18)`, `blur 42px`, `spread -4px`, `BLACK @ 0.78`); backdrop `scrim` `rgba(8, 8, 11, 0.64)` |
 
-`Theme::overlay_surface_visual(&self, role: OverlaySurfaceRole) -> VisualStyle` is `pub(crate)` so upper crates cannot fabricate arbitrary floating glass boxes outside `OverlayPortal`. `Tooltip` and widget floating HUDs (`candlestick` floating action/auto-Y HUDs, `global_shipping_chokepoint` map HUD, `force_order`/`market_trade` `jump_pill`) are also borderless (`0px` outer border), separated from the canvas by frosted fills and elevation shadows while preserving WCAG contrast (`text_primary >= 10.0`, `text_secondary`/`market_*` `>= 4.5`) and `GlassPanel > Canvas` luminance separation.
+`Theme::overlay_surface_visual(&self, role: OverlaySurfaceRole) -> VisualStyle` is `pub(crate)` so upper crates cannot fabricate arbitrary floating glass boxes outside `OverlayPortal`. `Tooltip` and widget floating HUDs (`candlestick` floating action/auto-Y HUDs, `shipping_chokepoints` map HUD, `liquidations`/`market_trades` `jump_pill`) are also borderless (`0px` outer border), separated from the canvas by frosted fills and elevation shadows while preserving WCAG contrast (`text_primary >= 10.0`, `text_secondary`/`market_*` `>= 4.5`) and `GlassPanel > Canvas` luminance separation.
 
 ---
 
@@ -126,6 +126,6 @@ Each entry provides `{ foreground: Color, background: Color, border: Color, dot:
 - **`chart_series: [Color; 6]`**: `[#E5A84B, #7DA5D8, #B29AF0, #5CC2B6, #E57A9E, #A8A6A1]` (accessible via `Theme::series_color(index)`).
 - **`sentiment_scale: [Color; 5]`**: `[danger (#EF6E78), #E58E5C, warning (#E5A84B), #74C69D, success (#3CCB8C)]` (5-step Fear-to-Greed scale).
 - **`severity_scale: [Color; 4]`**: `[info (#7DA5D8), warning (#E5A84B), #E5805B, danger (#EF6E78)]` (4-step intensity/alert scale).
-- **`map_palette: MapScalePalette`**: Semantic fields `ocean` (`#0B1320`), `land` (`#1D2430`), `border` (`#4E607A`), `road` (`#323D4E`), `road_minor` (`#283242`), `country_label`, `city_label`, `water_label`, `vessel_highlight_base` (`info`) for `global_shipping_chokepoint`.
+- **`map_palette: MapScalePalette`**: Semantic fields `ocean` (`#0B1320`), `land` (`#1D2430`), `border` (`#4E607A`), `road` (`#323D4E`), `road_minor` (`#283242`), `country_label`, `city_label`, `water_label`, `vessel_highlight_base` (`info`) for `shipping_chokepoints`.
 - **`chart_canvas: Color`**: `#101216` deep obsidian plot backdrop for candlestick/chart panes.
 - **`media_badge_bg: Color` / `media_badge_border: Color`**: `rgba(16, 18, 22, 0.82)` and `WHITE @ 0.14` dark translucent media overlay badge tokens for `x` and media cards.

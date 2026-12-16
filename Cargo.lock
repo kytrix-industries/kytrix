@@ -963,32 +963,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "candlestick"
-version = "0.0.3"
-dependencies = [
- "accesskit",
- "ahash",
- "criterion",
- "data_core",
- "fearless_simd",
- "fearless_simd_macros",
- "i18n",
- "i18n_locales",
- "jiff 0.2.42",
- "market_model",
- "proptest",
- "rust_decimal",
- "serde",
- "serde_json",
- "smol_str",
- "tempfile",
- "time",
- "tokio",
- "ui",
- "widget",
-]
-
-[[package]]
 name = "cast"
 version = "0.3.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1142,25 +1116,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "af491d569909a7e4dee0ad7db7f5341fef5c614d5b8ec8cf765732aba3cff681"
 dependencies = [
  "unicode-width",
-]
-
-[[package]]
-name = "coin_market_cap_fear_and_greed_index"
-version = "0.0.3"
-dependencies = [
- "accesskit",
- "data_core",
- "i18n",
- "kytrix_model",
- "serde",
- "serde_json",
- "smol_str",
- "thiserror 2.0.21",
- "time",
- "tokio",
- "tokio-util",
- "ui",
- "widget",
 ]
 
 [[package]]
@@ -1474,25 +1429,6 @@ dependencies = [
  "getrandom 0.4.3",
  "hybrid-array",
  "rand_core 0.10.1",
-]
-
-[[package]]
-name = "cryptocurrency_etf"
-version = "0.0.3"
-dependencies = [
- "accesskit",
- "data_core",
- "i18n",
- "kytrix_model",
- "serde",
- "serde_json",
- "smol_str",
- "thiserror 2.0.21",
- "time",
- "tokio",
- "tokio-util",
- "ui",
- "widget",
 ]
 
 [[package]]
@@ -1926,27 +1862,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "ethereum_wallet"
-version = "0.0.3"
-dependencies = [
- "accesskit",
- "ahash",
- "data_core",
- "i18n",
- "i18n_locales",
- "kytrix_model",
- "serde",
- "serde_json",
- "smol_str",
- "thiserror 2.0.21",
- "time",
- "tokio",
- "tokio-util",
- "ui",
- "widget",
-]
-
-[[package]]
 name = "euclid"
 version = "0.22.14"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2032,46 +1947,6 @@ checksum = "a1f686ab92a9fb0eaf188f6c6c87b89490baa6fdb0db4544ba4dc47f7942489f"
 dependencies = [
  "rand_core 0.10.1",
  "subtle",
-]
-
-[[package]]
-name = "financial_calendar"
-version = "0.0.3"
-dependencies = [
- "accesskit",
- "data_core",
- "i18n",
- "i18n_locales",
- "kytrix_model",
- "serde",
- "serde_json",
- "smol_str",
- "thiserror 2.0.21",
- "time",
- "tokio",
- "tokio-util",
- "ui",
- "widget",
-]
-
-[[package]]
-name = "financial_index"
-version = "0.0.3"
-dependencies = [
- "accesskit",
- "ahash",
- "data_core",
- "i18n",
- "i18n_locales",
- "kytrix_model",
- "serde",
- "serde_json",
- "smol_str",
- "thiserror 2.0.21",
- "tokio",
- "tokio-util",
- "ui",
- "widget",
 ]
 
 [[package]]
@@ -2171,34 +2046,6 @@ dependencies = [
  "windows",
  "windows-core",
  "yeslogic-fontconfig-sys",
-]
-
-[[package]]
-name = "force_order"
-version = "0.0.3"
-dependencies = [
- "accesskit",
- "ahash",
- "criterion",
- "data_core",
- "futures",
- "i18n",
- "i18n_locales",
- "log",
- "market_model",
- "nucleo",
- "parking_lot 0.13.0",
- "rodio",
- "rust_decimal",
- "serde",
- "serde_json",
- "smol_str",
- "thiserror 2.0.21",
- "time",
- "tokio",
- "tokio-util",
- "ui",
- "widget",
 ]
 
 [[package]]
@@ -2406,28 +2253,6 @@ name = "glob"
 version = "0.3.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e4eba85ea1d0a966a983acd07deee566e67395d2d96b6fb39e62b5a833f1eb0b"
-
-[[package]]
-name = "global_shipping_chokepoint"
-version = "0.0.3"
-dependencies = [
- "accesskit",
- "ahash",
- "data_core",
- "i18n",
- "i18n_locales",
- "kytrix_model",
- "lyon",
- "serde",
- "serde_json",
- "smol_str",
- "thiserror 2.0.21",
- "time",
- "tokio",
- "tokio-util",
- "ui",
- "widget",
-]
 
 [[package]]
 name = "gpu-allocator"
@@ -2691,29 +2516,6 @@ dependencies = [
  "tokio",
  "tower-service",
  "tracing",
-]
-
-[[package]]
-name = "hyperliquid_wallet"
-version = "0.0.3"
-dependencies = [
- "accesskit",
- "ahash",
- "data_core",
- "futures",
- "i18n",
- "i18n_locales",
- "market_model",
- "parking_lot 0.13.0",
- "serde",
- "serde_json",
- "smol_str",
- "thiserror 2.0.21",
- "time",
- "tokio",
- "tokio-util",
- "ui",
- "widget",
 ]
 
 [[package]]
@@ -3609,31 +3411,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "market_trade"
-version = "0.0.3"
-dependencies = [
- "accesskit",
- "ahash",
- "criterion",
- "data_core",
- "futures",
- "i18n",
- "i18n_locales",
- "market_model",
- "parking_lot 0.13.0",
- "rust_decimal",
- "serde",
- "serde_json",
- "smol_str",
- "thiserror 2.0.21",
- "time",
- "tokio",
- "tokio-util",
- "ui",
- "widget",
-]
-
-[[package]]
 name = "memchr"
 version = "2.8.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3781,29 +3558,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "ee6cda3051665f1fb8d9e08fc35c96d5a244fb1be711a03b71118828afc9a873"
 dependencies = [
  "jni-sys 0.3.1",
-]
-
-[[package]]
-name = "news"
-version = "0.0.3"
-dependencies = [
- "accesskit",
- "bytes",
- "data_core",
- "i18n",
- "i18n_locales",
- "kytrix_model",
- "log",
- "rodio",
- "serde",
- "serde_json",
- "smol_str",
- "thiserror 2.0.21",
- "time",
- "tokio",
- "tokio-util",
- "ui",
- "widget",
 ]
 
 [[package]]
@@ -4340,31 +4094,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "04744f49eae99ab78e0d5c0b603ab218f515ea8cfe5a456d7629ad883a3b6e7d"
 
 [[package]]
-name = "order_book"
-version = "0.0.3"
-dependencies = [
- "accesskit",
- "ahash",
- "criterion",
- "data_core",
- "futures",
- "i18n",
- "i18n_locales",
- "log",
- "market_model",
- "rust_decimal",
- "serde",
- "serde_json",
- "smol_str",
- "thiserror 2.0.21",
- "time",
- "tokio",
- "tokio-util",
- "ui",
- "widget",
-]
-
-[[package]]
 name = "ordered-float"
 version = "5.5.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -4535,51 +4264,10 @@ dependencies = [
 ]
 
 [[package]]
-name = "pentagon_pizza_index"
-version = "0.0.3"
-dependencies = [
- "accesskit",
- "data_core",
- "i18n",
- "kytrix_model",
- "serde",
- "serde_json",
- "smol_str",
- "thiserror 2.0.21",
- "time",
- "tokio",
- "tokio-util",
- "ui",
- "widget",
-]
-
-[[package]]
 name = "percent-encoding"
 version = "2.3.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "9b4f627cb1b25917193a259e49bdad08f671f8d9708acfd5fe0a8c1455d87220"
-
-[[package]]
-name = "perpetual_statistics"
-version = "0.0.3"
-dependencies = [
- "accesskit",
- "criterion",
- "data_core",
- "i18n",
- "i18n_locales",
- "market_model",
- "proptest",
- "serde",
- "serde_json",
- "smol_str",
- "thiserror 2.0.21",
- "time",
- "tokio",
- "tokio-util",
- "ui",
- "widget",
-]
 
 [[package]]
 name = "phf"
@@ -4777,27 +4465,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "85eae3c4ed2f50dcfe72643da4befc30deadb458a9b590d720cde2f2b1e97da9"
 dependencies = [
  "zerocopy",
-]
-
-[[package]]
-name = "prediction_market"
-version = "0.0.3"
-dependencies = [
- "accesskit",
- "ahash",
- "data_core",
- "i18n",
- "i18n_locales",
- "market_model",
- "serde",
- "serde_json",
- "smol_str",
- "thiserror 2.0.21",
- "time",
- "tokio",
- "tokio-util",
- "ui",
- "widget",
 ]
 
 [[package]]
@@ -5901,27 +5568,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "solana_wallet"
-version = "0.0.3"
-dependencies = [
- "accesskit",
- "ahash",
- "data_core",
- "i18n",
- "i18n_locales",
- "kytrix_model",
- "serde",
- "serde_json",
- "smol_str",
- "thiserror 2.0.21",
- "time",
- "tokio",
- "tokio-util",
- "ui",
- "widget",
-]
-
-[[package]]
 name = "spirv"
 version = "0.4.0+sdk-1.4.341.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -6820,33 +6466,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "0b928f33d975fc6ad9f86c8f283853ad26bdd5b10b7f1542aa2fa15e2289105a"
 
 [[package]]
-name = "volume_heatmap"
-version = "0.0.3"
-dependencies = [
- "accesskit",
- "ahash",
- "criterion",
- "data_core",
- "futures",
- "i18n",
- "i18n_locales",
- "market_model",
- "parking_lot 0.13.0",
- "proptest",
- "rust_decimal",
- "serde",
- "serde_json",
- "smallvec",
- "smol_str",
- "thiserror 2.0.21",
- "time",
- "tokio",
- "tokio-util",
- "ui",
- "widget",
-]
-
-[[package]]
 name = "vsimd"
 version = "0.8.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -6982,30 +6601,6 @@ dependencies = [
  "wasm-bindgen",
  "wasm-bindgen-futures",
  "web-sys",
-]
-
-[[package]]
-name = "watch_list"
-version = "0.0.3"
-dependencies = [
- "accesskit",
- "ahash",
- "criterion",
- "data_core",
- "futures",
- "i18n",
- "i18n_locales",
- "market_model",
- "parking_lot 0.13.0",
- "serde",
- "serde_json",
- "smol_str",
- "thiserror 2.0.21",
- "time",
- "tokio",
- "tokio-util",
- "ui",
- "widget",
 ]
 
 [[package]]
@@ -7305,41 +6900,469 @@ dependencies = [
 ]
 
 [[package]]
+name = "widget_candlestick"
+version = "0.0.3"
+dependencies = [
+ "accesskit",
+ "ahash",
+ "criterion",
+ "data_core",
+ "fearless_simd",
+ "fearless_simd_macros",
+ "i18n",
+ "i18n_locales",
+ "jiff 0.2.42",
+ "market_model",
+ "proptest",
+ "rust_decimal",
+ "serde",
+ "serde_json",
+ "smol_str",
+ "tempfile",
+ "time",
+ "tokio",
+ "ui",
+ "widget",
+]
+
+[[package]]
+name = "widget_crypto_etf"
+version = "0.0.3"
+dependencies = [
+ "accesskit",
+ "data_core",
+ "i18n",
+ "kytrix_model",
+ "serde",
+ "serde_json",
+ "smol_str",
+ "thiserror 2.0.21",
+ "time",
+ "tokio",
+ "tokio-util",
+ "ui",
+ "widget",
+]
+
+[[package]]
+name = "widget_economic_calendar"
+version = "0.0.3"
+dependencies = [
+ "accesskit",
+ "data_core",
+ "i18n",
+ "i18n_locales",
+ "kytrix_model",
+ "serde",
+ "serde_json",
+ "smol_str",
+ "thiserror 2.0.21",
+ "time",
+ "tokio",
+ "tokio-util",
+ "ui",
+ "widget",
+]
+
+[[package]]
+name = "widget_ethereum_wallet"
+version = "0.0.3"
+dependencies = [
+ "accesskit",
+ "ahash",
+ "data_core",
+ "i18n",
+ "i18n_locales",
+ "kytrix_model",
+ "serde",
+ "serde_json",
+ "smol_str",
+ "thiserror 2.0.21",
+ "time",
+ "tokio",
+ "tokio-util",
+ "ui",
+ "widget",
+]
+
+[[package]]
+name = "widget_fear_and_greed"
+version = "0.0.3"
+dependencies = [
+ "accesskit",
+ "data_core",
+ "i18n",
+ "kytrix_model",
+ "serde",
+ "serde_json",
+ "smol_str",
+ "thiserror 2.0.21",
+ "time",
+ "tokio",
+ "tokio-util",
+ "ui",
+ "widget",
+]
+
+[[package]]
+name = "widget_hyperliquid_wallet"
+version = "0.0.3"
+dependencies = [
+ "accesskit",
+ "ahash",
+ "data_core",
+ "futures",
+ "i18n",
+ "i18n_locales",
+ "market_model",
+ "parking_lot 0.13.0",
+ "serde",
+ "serde_json",
+ "smol_str",
+ "thiserror 2.0.21",
+ "time",
+ "tokio",
+ "tokio-util",
+ "ui",
+ "widget",
+]
+
+[[package]]
+name = "widget_liquidations"
+version = "0.0.3"
+dependencies = [
+ "accesskit",
+ "ahash",
+ "criterion",
+ "data_core",
+ "futures",
+ "i18n",
+ "i18n_locales",
+ "log",
+ "market_model",
+ "nucleo",
+ "parking_lot 0.13.0",
+ "rodio",
+ "rust_decimal",
+ "serde",
+ "serde_json",
+ "smol_str",
+ "thiserror 2.0.21",
+ "time",
+ "tokio",
+ "tokio-util",
+ "ui",
+ "widget",
+]
+
+[[package]]
+name = "widget_market_indices"
+version = "0.0.3"
+dependencies = [
+ "accesskit",
+ "ahash",
+ "data_core",
+ "i18n",
+ "i18n_locales",
+ "kytrix_model",
+ "serde",
+ "serde_json",
+ "smol_str",
+ "thiserror 2.0.21",
+ "tokio",
+ "tokio-util",
+ "ui",
+ "widget",
+]
+
+[[package]]
+name = "widget_market_trades"
+version = "0.0.3"
+dependencies = [
+ "accesskit",
+ "ahash",
+ "criterion",
+ "data_core",
+ "futures",
+ "i18n",
+ "i18n_locales",
+ "market_model",
+ "parking_lot 0.13.0",
+ "rust_decimal",
+ "serde",
+ "serde_json",
+ "smol_str",
+ "thiserror 2.0.21",
+ "time",
+ "tokio",
+ "tokio-util",
+ "ui",
+ "widget",
+]
+
+[[package]]
+name = "widget_news"
+version = "0.0.3"
+dependencies = [
+ "accesskit",
+ "bytes",
+ "data_core",
+ "i18n",
+ "i18n_locales",
+ "kytrix_model",
+ "log",
+ "rodio",
+ "serde",
+ "serde_json",
+ "smol_str",
+ "thiserror 2.0.21",
+ "time",
+ "tokio",
+ "tokio-util",
+ "ui",
+ "widget",
+]
+
+[[package]]
+name = "widget_order_book"
+version = "0.0.3"
+dependencies = [
+ "accesskit",
+ "ahash",
+ "criterion",
+ "data_core",
+ "futures",
+ "i18n",
+ "i18n_locales",
+ "log",
+ "market_model",
+ "rust_decimal",
+ "serde",
+ "serde_json",
+ "smol_str",
+ "thiserror 2.0.21",
+ "time",
+ "tokio",
+ "tokio-util",
+ "ui",
+ "widget",
+]
+
+[[package]]
+name = "widget_pentagon_pizza_index"
+version = "0.0.3"
+dependencies = [
+ "accesskit",
+ "data_core",
+ "i18n",
+ "kytrix_model",
+ "serde",
+ "serde_json",
+ "smol_str",
+ "thiserror 2.0.21",
+ "time",
+ "tokio",
+ "tokio-util",
+ "ui",
+ "widget",
+]
+
+[[package]]
+name = "widget_perpetual_metrics"
+version = "0.0.3"
+dependencies = [
+ "accesskit",
+ "criterion",
+ "data_core",
+ "i18n",
+ "i18n_locales",
+ "market_model",
+ "proptest",
+ "serde",
+ "serde_json",
+ "smol_str",
+ "thiserror 2.0.21",
+ "time",
+ "tokio",
+ "tokio-util",
+ "ui",
+ "widget",
+]
+
+[[package]]
+name = "widget_prediction_market"
+version = "0.0.3"
+dependencies = [
+ "accesskit",
+ "ahash",
+ "data_core",
+ "i18n",
+ "i18n_locales",
+ "market_model",
+ "serde",
+ "serde_json",
+ "smol_str",
+ "thiserror 2.0.21",
+ "time",
+ "tokio",
+ "tokio-util",
+ "ui",
+ "widget",
+]
+
+[[package]]
 name = "widget_registry"
 version = "0.0.3"
 dependencies = [
  "accesskit",
- "candlestick",
- "coin_market_cap_fear_and_greed_index",
- "cryptocurrency_etf",
  "data_core",
- "ethereum_wallet",
- "financial_calendar",
- "financial_index",
- "force_order",
- "global_shipping_chokepoint",
- "hyperliquid_wallet",
  "i18n",
  "i18n_locales",
  "image",
  "kytrix_model",
  "market_model",
- "market_trade",
- "news",
- "order_book",
- "pentagon_pizza_index",
- "perpetual_statistics",
- "prediction_market",
  "serde_json",
  "smol_str",
- "solana_wallet",
  "time",
  "tokio",
  "ui",
- "volume_heatmap",
- "watch_list",
  "widget",
- "x",
+ "widget_candlestick",
+ "widget_crypto_etf",
+ "widget_economic_calendar",
+ "widget_ethereum_wallet",
+ "widget_fear_and_greed",
+ "widget_hyperliquid_wallet",
+ "widget_liquidations",
+ "widget_market_indices",
+ "widget_market_trades",
+ "widget_news",
+ "widget_order_book",
+ "widget_pentagon_pizza_index",
+ "widget_perpetual_metrics",
+ "widget_prediction_market",
+ "widget_shipping_chokepoints",
+ "widget_solana_wallet",
+ "widget_volume_heatmap",
+ "widget_watchlist",
+ "widget_x_feed",
+]
+
+[[package]]
+name = "widget_shipping_chokepoints"
+version = "0.0.3"
+dependencies = [
+ "accesskit",
+ "ahash",
+ "data_core",
+ "i18n",
+ "i18n_locales",
+ "kytrix_model",
+ "lyon",
+ "serde",
+ "serde_json",
+ "smol_str",
+ "thiserror 2.0.21",
+ "time",
+ "tokio",
+ "tokio-util",
+ "ui",
+ "widget",
+]
+
+[[package]]
+name = "widget_solana_wallet"
+version = "0.0.3"
+dependencies = [
+ "accesskit",
+ "ahash",
+ "data_core",
+ "i18n",
+ "i18n_locales",
+ "kytrix_model",
+ "serde",
+ "serde_json",
+ "smol_str",
+ "thiserror 2.0.21",
+ "time",
+ "tokio",
+ "tokio-util",
+ "ui",
+ "widget",
+]
+
+[[package]]
+name = "widget_volume_heatmap"
+version = "0.0.3"
+dependencies = [
+ "accesskit",
+ "ahash",
+ "criterion",
+ "data_core",
+ "futures",
+ "i18n",
+ "i18n_locales",
+ "market_model",
+ "parking_lot 0.13.0",
+ "proptest",
+ "rust_decimal",
+ "serde",
+ "serde_json",
+ "smallvec",
+ "smol_str",
+ "thiserror 2.0.21",
+ "time",
+ "tokio",
+ "tokio-util",
+ "ui",
+ "widget",
+]
+
+[[package]]
+name = "widget_watchlist"
+version = "0.0.3"
+dependencies = [
+ "accesskit",
+ "ahash",
+ "criterion",
+ "data_core",
+ "futures",
+ "i18n",
+ "i18n_locales",
+ "market_model",
+ "parking_lot 0.13.0",
+ "serde",
+ "serde_json",
+ "smol_str",
+ "thiserror 2.0.21",
+ "time",
+ "tokio",
+ "tokio-util",
+ "ui",
+ "widget",
+]
+
+[[package]]
+name = "widget_x_feed"
+version = "0.0.3"
+dependencies = [
+ "accesskit",
+ "ahash",
+ "bytes",
+ "data_core",
+ "i18n",
+ "i18n_locales",
+ "image",
+ "kytrix_model",
+ "serde",
+ "serde_json",
+ "smol_str",
+ "thiserror 2.0.21",
+ "time",
+ "tokio",
+ "tokio-util",
+ "ui",
+ "widget",
 ]
 
 [[package]]
@@ -7626,29 +7649,6 @@ name = "writeable"
 version = "0.6.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "3ad82d2a33cdc9674dc7465672f271e096168fcdbe0f799d9e6db8c5892679dc"
-
-[[package]]
-name = "x"
-version = "0.0.3"
-dependencies = [
- "accesskit",
- "ahash",
- "bytes",
- "data_core",
- "i18n",
- "i18n_locales",
- "image",
- "kytrix_model",
- "serde",
- "serde_json",
- "smol_str",
- "thiserror 2.0.21",
- "time",
- "tokio",
- "tokio-util",
- "ui",
- "widget",
-]
 
 [[package]]
 name = "xkbcommon"

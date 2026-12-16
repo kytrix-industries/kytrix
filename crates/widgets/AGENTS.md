@@ -11,7 +11,7 @@
   * 全部文本使用 `theme.text_style(TextRole::*, ...)`；UI 控件一律 `UI Sans`，`Mono` 严格限于盘口、K 线、报价、时间戳、地址与代码。
 * **标准浮层与控件（禁止重复造轮子）**：
   * 严禁自建 `hover_card.rs`、自定义弹窗、自绘密码框或自定义模态遮罩；必须统一复用 `ui::controls::overlay::{HoverCard, Popover, ModalShell, ConfirmDialog}`、`ui::controls::menu::{DropdownMenu, ContextMenu}`、`ui::controls::select::{Select, Combobox}`、`ui::controls::tooltip::Tooltip` 及 `ui::controls::input::{SearchInput, SecretInput, NumberInput, TextInput}`。
-  * 画布类 Widget（如 `candlestick`、`global_shipping_chokepoint`）使用 `FloatingCanvasToolbar`（`Xs=24px`）与 `LocalLayer` 做画布内层叠，所有弹出面板与选择器仍走 `OverlayPortal`。
+  * 画布类 Widget（如 `candlestick`、`shipping_chokepoints`）使用 `FloatingCanvasToolbar`（`Xs=24px`）与 `LocalLayer` 做画布内层叠，所有弹出面板与选择器仍走 `OverlayPortal`。
   * `SegmentedControl` 仅用于视图/筛选模式切换；配置项统一放在 `SettingRow` 内使用 `Select` / `Combobox` / `RadioGroup` / `Switch`。
   * 非阻塞错误/提示统一走 `ToastHost`、`AlertBanner` 或 `FormField`，不得弹出阻塞模态框。
 * **无 `Density` 与锁定符号**：禁止引用 `Density`、`UiDensity`、`mono_ts`、`GlassOverlay`、`open_popup`、`open_owned_popup`、`set_popup_root`、`set_focus_trap`、`set_z_index`、`.z_index(`。

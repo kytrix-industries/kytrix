@@ -89,10 +89,10 @@ error:
     outcome_risk_pool_incomplete: Risk pool %{pool} references a group or conversion the batch does not carry
     outcome_risk_pool_lineage_invalid: Risk pool %{pool} is not a valid lineage successor of a member group
     snapshot_key_mismatch: The snapshot of listing %{listing} does not describe it
-  coin_market_cap_fear_and_greed_index:
+  fear_and_greed:
     score_out_of_range: 'The fear and greed answer carried an invalid score: %{value}'
     stream_unavailable: The fear and greed service did not accept the refresh request
-  cryptocurrency_etf:
+  crypto_etf:
     duplicate_date: 'Duplicate ETF trading date: %{value}'
     invalid_date: 'Invalid ETF trading date: %{value}'
     invalid_number: 'Invalid ETF number: %{value}'
@@ -125,12 +125,12 @@ error:
     normal: The remote endpoint closed the connection normally
     proxy_changed: The proxy configuration changed
     server_closed: 'The server closed the connection (%{code}): %{reason}'
-  financial_calendar:
-    invalid_date: 'The financial calendar carried a date that is not one: %{year}-%{month}-%{day}'
-    invalid_time_of_day: 'The financial calendar carried a time of day that is not one: %{seconds} seconds'
-    refresh_already_waiting: A financial calendar refresh is already waiting
-    stream_unavailable: The financial calendar stream is unavailable
-  global_shipping_chokepoint:
+  economic_calendar:
+    invalid_date: 'The economic calendar carried a date that is not one: %{year}-%{month}-%{day}'
+    invalid_time_of_day: 'The economic calendar carried a time of day that is not one: %{seconds} seconds'
+    refresh_already_waiting: An economic calendar refresh is already waiting
+    stream_unavailable: The economic calendar stream is unavailable
+  shipping_chokepoints:
     map_asset: The map could not be drawn because the packaged coastline could not be read
     stale: Live updates have stopped
     stale_data: No update for over 5 minutes — the data may be out of date
@@ -170,7 +170,7 @@ error:
     listing_route_mismatch: Listing %{listing} does not belong to route %{route}
     protocol: The account protocol returned an invalid response while performing %{operation}
     unknown_asset: The asset with identity %{asset} is absent from the %{route} account catalog
-  financial_index:
+  market_indices:
     duplicate_category: 'The index manifest repeats the category %{code}'
     duplicate_index: 'The index manifest repeats the index %{code}'
     index_limit: Your current limit is %{limit} indices
@@ -420,9 +420,9 @@ error:
     deadline: RPC request %{request_id} exceeded its deadline
     response_dropped: The response for RPC request %{request_id} was lost
     service_closed: The service closed before RPC request %{request_id} could be submitted
-  statistics:
-    stream_unavailable: The statistics stream is not available
-    timeout: The statistics request timed out after %{seconds} seconds
+  perpetual_metrics:
+    stream_unavailable: The perpetual metrics stream is not available
+    timeout: The perpetual metrics request timed out after %{seconds} seconds
   transport:
     cancelled: The network operation was cancelled
     client_pool: The network client pool is unavailable
@@ -468,11 +468,11 @@ error:
     revision_changed: 'The %{scope} catalog of %{market} changed while it was loading. Try again'
     unsupported_venue: This build serves no market for %{market}
   volume_heatmap:
-    asset_not_named: "The volume heat map cannot name a market: the published display catalog gives no code for that market's base asset, although the same generation's asset registry carries it"
-    notional_overflow: The combined notional of a volume heat map market is outside the supported range
-    stream_unavailable: The volume heat map stream is not available
-    timeout: The volume heat map did not answer within %{seconds} seconds
-    too_many_tickers: 'The %{route} ticker answer contains %{count} entries, which is more than the %{limit} a heat map is built from'
+    asset_not_named: "The volume heatmap cannot name a market: the published display catalog gives no code for that market's base asset, although the same generation's asset registry carries it"
+    notional_overflow: The combined notional of a volume heatmap market is outside the supported range
+    stream_unavailable: The volume heatmap stream is not available
+    timeout: The volume heatmap did not answer within %{seconds} seconds
+    too_many_tickers: 'The %{route} ticker answer contains %{count} entries, which is more than the %{limit} a heatmap is built from'
   ethereum_wallet:
     account_changed: The Ethereum wallet API account session changed
     closed: The Ethereum wallet API account session is closed
@@ -493,18 +493,11 @@ error:
     response_too_large: The Solana wallet API response is too large
     server: The Solana wallet API returned HTTP %{status}
     timeout: The Solana wallet API request timed out
-  watch_list:
-    capacity: The watch list already follows %{maximum} instruments
-    duplicate_entry: The instrument is already in the watch list
-    entry_not_active: The instrument is no longer in the watch list
-    list_capacity: Watch lists support at most %{maximum} sub-lists
-  x:
-    account_changed: The X account session changed
-    closed: The X account session is closed
-    not_ready: The X monitor is not ready
-    protocol: 'X API protocol error: %{detail}'
-    server: The X API returned HTTP %{status}
-    timeout: The X API request timed out
+  watchlist:
+    capacity: The watchlist already follows %{maximum} instruments
+    duplicate_entry: The instrument is already in the watchlist
+    entry_not_active: The instrument is no longer in the watchlist
+    list_capacity: Watchlists support at most %{maximum} sub-lists
   prediction_market:
     no_markets: This prediction event publishes no tradable market
     timeout: The prediction request timed out after %{seconds}s
@@ -625,7 +618,7 @@ widget:
     market: Market
     monitoring: Monitoring
     statistics: Statistics
-  coin_market_cap_fear_and_greed_index:
+  fear_and_greed:
     info_history: 'Each row is the reading the index service took on its own calendar day: yesterday is the day before, last week is 7 days ago, last month is the same day of the previous calendar month, and last year is the same day a year ago. The data is recorded by UTC day. A dash is shown when the previous calendar month or last year has no such day, or when there is no reading on or before it.'
     info_yearly: The index service takes the highest and the lowest reading from the past 365 calendar days (not including today), and shows the day each one happened on with the market sentiment level recorded then.
     last_month: Last Month
@@ -644,7 +637,7 @@ widget:
     yearly_high: 'Yearly High (%{date})'
     yearly_low: 'Yearly Low (%{date})'
     yesterday: Yesterday
-  cryptocurrency_etf:
+  crypto_etf:
     all: All
     asset: ETF asset
     chart: ETF chart
@@ -668,7 +661,7 @@ widget:
     choose: Choose from Gallery
     hint: Select a widget from the gallery to populate this pane.
     title: Empty Pane
-  financial_calendar:
+  economic_calendar:
     all: ALL
     country: Country
     day_label: '%{weekday}, %{month} %{day}, %{year}'
@@ -704,7 +697,7 @@ widget:
       thursday: Thursday
       tuesday: Tuesday
       wednesday: Wednesday
-  force_order:
+  liquidations:
     audio_disable: Sound off
     audio_enable: Sound on
     audio_threshold: Alert threshold
@@ -760,14 +753,14 @@ widget:
     symbol_picker_search_selected: Search selected symbols...
     symbol_picker_selected: Selected (%{count})
     symbol_picker_title: Filter Perpetual Symbols
-    table: Live force orders from %{markets}
+    table: Live liquidations from %{markets}
     venue: Venue
     window_15m: 15m
     window_1h: 1h
     window_5m: 5m
     window_all: All
     window_label: Statistics window
-  global_shipping_chokepoint:
+  shipping_chokepoints:
     attribution: © OpenStreetMap contributors
     entitlement_required: This account does not include the AIS vessel feed
     filter:
@@ -954,7 +947,7 @@ widget:
     unknown: Unknown
     unrealized_pnl: Unrealized PnL
     value: Value
-  financial_index:
+  market_indices:
     change: Change
     change_percent: Change %
     choose: Choose indices
@@ -971,7 +964,7 @@ widget:
       loading: Loading index manifest...
       selection_count: 'Added/Limit: %{current}/%{limit}'
     table: Table
-  market_trade:
+  market_trades:
     aggregate_short: Agg
     aggregate_tooltip: Aggregate consecutive same-price trades within 50ms
     amount_with_unit: Amount (%{unit})
@@ -1047,53 +1040,53 @@ widget:
     timeframe: Prediction market timeframe
   descriptions:
     candlestick: Powerful multi-asset charts with cross-market coverage
-    coin_market_cap_fear_and_greed_index: CoinMarketCap crypto fear and greed index
-    cryptocurrency_etf: Daily net flows for BTC, ETH, SOL and HYPE spot ETFs
+    crypto_etf: Daily net flows for BTC, ETH, SOL and HYPE spot ETFs
+    economic_calendar: Calendar of macro economic events
     ethereum_wallet: Monitor Ethereum wallet activity
-    financial_calendar: Calendar of financial events
-    financial_index: Key indices across the world's major markets
-    force_order: Live liquidation orders across Binance and OKX
-    global_shipping_chokepoint: Live AIS vessel positions across strategic shipping chokepoints
+    fear_and_greed: CoinMarketCap crypto fear and greed index
     hyperliquid_wallet: Monitor Hyperliquid wallet activity
+    liquidations: Live liquidation orders across Binance and OKX
     long_short_account_ratio: Perpetual long and short account ratio
-    market_trade: Live market trade data
+    market_indices: Key indices across the world's major markets
+    market_trades: Live market trade data
     news: Live news updates
     open_interest: Perpetual open interest, in the base and quote asset
     order_book: Live market order book data
     pentagon_pizza_index: Order trends at six well-known pizza shops near the Pentagon
     prediction_market: Prediction markets data from Polymarket and Hyperliquid
+    shipping_chokepoints: Live AIS vessel positions across strategic shipping chokepoints
     solana_wallet: Monitor Solana wallet activity
     taker_volume: Perpetual taker buy and sell volume
     top_trader_account_ratio: Top traders' long and short account ratio
     top_trader_position_ratio: Top traders' long and short position ratio
-    volume_heatmap: Multi-market spot trading volume heat map
-    watch_list: Pick and track the instruments you care about most
-    x: Monitor posts from X accounts in real time
+    volume_heatmap: Multi-market spot trading volume heatmap
+    watchlist: Pick and track the instruments you care about most
+    x_feed: Monitor posts from X (Twitter) accounts in real time
   names:
     candlestick: Candlestick Chart
-    coin_market_cap_fear_and_greed_index: CoinMarketCap Fear & Greed
-    cryptocurrency_etf: Cryptocurrency ETF
+    crypto_etf: Crypto ETF Flows
+    economic_calendar: Economic Calendar
     empty: Empty
     ethereum_wallet: Ethereum Wallet
-    financial_calendar: Financial Calendar
-    financial_index: Financial Index
-    force_order: Liquidation Orders
-    global_shipping_chokepoint: Global Shipping Chokepoint
+    fear_and_greed: Fear & Greed Index
     hyperliquid_wallet: Hyperliquid Wallet
+    liquidations: Liquidations
     long_short_account_ratio: Long/Short Account Ratio
-    market_trade: Market Trade
+    market_indices: Market Indices
+    market_trades: Market Trades
     news: News
     open_interest: Open Interest
     order_book: Order Book
     pentagon_pizza_index: Pentagon Pizza Index
     prediction_market: Prediction Market
+    shipping_chokepoints: Shipping Chokepoints
     solana_wallet: Solana Wallet
     taker_volume: Taker Buy/Sell Volume
     top_trader_account_ratio: Top Trader Account Ratio
     top_trader_position_ratio: Top Trader Position Ratio
-    volume_heatmap: Volume Heat Map
-    watch_list: Watch List
-    x: X (Twitter) Posts
+    volume_heatmap: Volume Heatmap
+    watchlist: Watchlist
+    x_feed: X Feed
   news:
     crypto: Crypto
     disable_sound: Mute notification sound
@@ -1133,13 +1126,13 @@ widget:
     logged_out: <p align="center">You need to register or log in to use this feature.</p>
     observed_at: Observed at %{time}
     refresh_now: Read the index now
-  perpetual_statistics:
+  perpetual_metrics:
     account_ratio: Account Ratio
     amount: Amount
     buy_sell_ratio: B/S
     buy_share: Buy%
     buy_volume: Buy Volume
-    chart: Perpetual statistics chart
+    chart: Perpetual metrics chart
     contracts_unit: Contracts
     countdown: Refresh countdown
     cvd: CVD
@@ -1159,9 +1152,9 @@ widget:
     price_overlay: Price
     range_change: Range
     range_hl: H/L
-    refresh_now: Refresh statistics now
+    refresh_now: Refresh metrics now
     select_instrument: Select instrument
-    select_instrument_prompt: Select a perpetual instrument to view statistics
+    select_instrument_prompt: Select a perpetual instrument to view metrics
     sell_volume: Sell Volume
     short_accounts: Short Accounts
     short_positions: Short Positions
@@ -1171,7 +1164,7 @@ widget:
     value: Value
     view_mode: Chart display mode
     volume: Volume
-  x:
+  x_feed:
     account_id: 'X user ID: %{id}'
     active: Active
     add_account: Add new account
@@ -1208,10 +1201,13 @@ widget:
     searching_users: Searching X accounts
     stream_unavailable: The X timeline stream is not connected
     success_title: Success
+    invalid_search_query: The search query is invalid
+    protected_account: Protected X accounts cannot be added
+    quota_exceeded: Your current tier's X account quota is full
     tweet: 'Tweet by %{author} at %{time}'
   volume_heatmap:
     choose_venue: Select markets
-    refresh_now: Refresh the volume heat map now
+    refresh_now: Refresh the volume heatmap now
     select_markets_prompt: Select at least one market
   ethereum_wallet:
     add_address: Add wallet address
@@ -1263,7 +1259,7 @@ widget:
     unavailable: Solana wallet monitoring is not configured or is unavailable
   tab:
     new: New tab
-  watch_list:
+  watchlist:
     add: Add instrument
     amplitude: Amplitude
     breadth_summary: Market breadth
@@ -1343,13 +1339,6 @@ widget:
       traded_quantity: Session Traded Quantity
     window_24h: 24h
     window_session: Session
-  x_monitor:
-    account_not_found: The X account was not found
-    authentication_failed: Your login has expired. Please log in again.
-    invalid_search_query: The search query is invalid
-    invalid_username: The X username is invalid
-    protected_account: Protected X accounts cannot be added
-    quota_exceeded: Your current tier's X account quota is full
 widget_gallery:
   all_sections: All
   clear_filters: Clear filters

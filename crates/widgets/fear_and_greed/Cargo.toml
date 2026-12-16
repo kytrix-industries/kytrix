@@ -1,0 +1,24 @@
+[package]
+name = "widget_fear_and_greed"
+version.workspace = true
+publish.workspace = true
+edition.workspace = true
+
+[dependencies]
+accesskit.workspace = true
+data_core.workspace = true
+i18n.workspace = true
+kytrix_model.workspace = true
+serde.workspace = true
+smol_str.workspace = true
+thiserror.workspace = true
+time.workspace = true
+tokio.workspace = true
+tokio-util.workspace = true
+ui = { workspace = true }
+widget.workspace = true
+
+[dev-dependencies]
+kytrix_model = { workspace = true, features = ["test-support"] }
+serde_json.workspace = true
+widget = { workspace = true, features = ["test-support"] }

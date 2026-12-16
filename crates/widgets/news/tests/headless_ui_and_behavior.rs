@@ -16,11 +16,6 @@ use kytrix_model::{
     XPostsBatch, XSelection, XSelectionsPage, XStreamEvent, XUserProfile,
     test_support::FakeKytrixHub,
 };
-use news::{
-    DefaultNewsSoundPlayer, MAX_NEWS_ITEMS, NewsCategory, NewsConfig, NewsError, NewsFeed,
-    NewsSoundPlayer, NewsSoundPlayerHandle, NewsWidget, SOUND_THROTTLE_INTERVAL, SoundThrottle,
-    extract_first_url, format_timestamp, sound_toggle_icon, strip_paragraph_markup,
-};
 use smol_str::{SmolStr, format_smolstr};
 use time::UtcOffset;
 use tokio::sync::watch;
@@ -39,6 +34,11 @@ use widget::{
         assert_not_contains_text, assert_region_changed, assert_region_non_uniform,
         find_node_by_a11y, find_node_by_text,
     },
+};
+use widget_news::{
+    DefaultNewsSoundPlayer, MAX_NEWS_ITEMS, NewsCategory, NewsConfig, NewsError, NewsFeed,
+    NewsSoundPlayer, NewsSoundPlayerHandle, NewsWidget, SOUND_THROTTLE_INTERVAL, SoundThrottle,
+    extract_first_url, format_timestamp, sound_toggle_icon, strip_paragraph_markup,
 };
 
 const BASE_TIMESTAMP_MS: i64 = 1_700_000_000_000;
@@ -402,12 +402,12 @@ fn descriptor_config_model_throttle_timestamp_and_audio_invariants() {
 
     #[cfg(feature = "audio")]
     {
-        let (channels, sample_rate, samples) = news::sound::synthesize_chime_samples();
+        let (channels, sample_rate, samples) = widget_news::sound::synthesize_chime_samples();
         assert_eq!(channels.get(), 2);
         assert_eq!(sample_rate.get(), 44_100);
         assert!(!samples.is_empty());
         assert!(samples.iter().all(|s| s.is_finite()));
-        assert!(news::sound::decode_wav_samples(b"invalid wav").is_err());
+        assert!(widget_news::sound::decode_wav_samples(b"invalid wav").is_err());
     }
 }
 

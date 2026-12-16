@@ -206,7 +206,7 @@ impl Widget for HeavyStripWidget {
 
     const DESCRIPTOR: WidgetDescriptor = WidgetDescriptor::new(
         WidgetId::new_static("perf.strip_widget"),
-        "widget.names.watch_list",
+        "widget.names.watchlist",
         WidgetCategory::Market,
         IconName::Eye,
         WidgetConfigSchemaVersion::V1,

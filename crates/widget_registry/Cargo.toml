@@ -6,30 +6,30 @@ edition.workspace = true
 
 [features]
 default = ["audio"]
-audio = ["news/audio", "force_order/audio"]
+audio = ["widget_news/audio", "widget_liquidations/audio"]
 
 [dependencies]
 widget = { workspace = true }
 
-candlestick = { workspace = true }
-coin_market_cap_fear_and_greed_index = { workspace = true }
-cryptocurrency_etf = { workspace = true }
-ethereum_wallet = { workspace = true }
-financial_calendar = { workspace = true }
-financial_index = { workspace = true }
-force_order = { workspace = true }
-global_shipping_chokepoint = { workspace = true }
-hyperliquid_wallet = { workspace = true }
-market_trade = { workspace = true }
-news = { workspace = true }
-order_book = { workspace = true }
-pentagon_pizza_index = { workspace = true }
-perpetual_statistics = { workspace = true }
-prediction_market = { workspace = true }
-solana_wallet = { workspace = true }
-volume_heatmap = { workspace = true }
-watch_list = { workspace = true }
-x = { workspace = true }
+widget_candlestick = { workspace = true }
+widget_crypto_etf = { workspace = true }
+widget_economic_calendar = { workspace = true }
+widget_ethereum_wallet = { workspace = true }
+widget_fear_and_greed = { workspace = true }
+widget_hyperliquid_wallet = { workspace = true }
+widget_liquidations = { workspace = true }
+widget_market_indices = { workspace = true }
+widget_market_trades = { workspace = true }
+widget_news = { workspace = true }
+widget_order_book = { workspace = true }
+widget_pentagon_pizza_index = { workspace = true }
+widget_perpetual_metrics = { workspace = true }
+widget_prediction_market = { workspace = true }
+widget_shipping_chokepoints = { workspace = true }
+widget_solana_wallet = { workspace = true }
+widget_volume_heatmap = { workspace = true }
+widget_watchlist = { workspace = true }
+widget_x_feed = { workspace = true }
 
 [dev-dependencies]
 accesskit = { workspace = true }

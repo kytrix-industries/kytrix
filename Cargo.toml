@@ -22,24 +22,24 @@ members = [
     "crates/widget",
     "crates/widget_registry",
     "crates/widgets/candlestick",
-    "crates/widgets/coin_market_cap_fear_and_greed_index",
-    "crates/widgets/cryptocurrency_etf",
+    "crates/widgets/crypto_etf",
+    "crates/widgets/economic_calendar",
     "crates/widgets/ethereum_wallet",
-    "crates/widgets/financial_calendar",
-    "crates/widgets/financial_index",
-    "crates/widgets/force_order",
-    "crates/widgets/global_shipping_chokepoint",
+    "crates/widgets/fear_and_greed",
     "crates/widgets/hyperliquid_wallet",
-    "crates/widgets/market_trade",
+    "crates/widgets/liquidations",
+    "crates/widgets/market_indices",
+    "crates/widgets/market_trades",
     "crates/widgets/news",
     "crates/widgets/order_book",
-    "crates/widgets/perpetual_statistics",
     "crates/widgets/pentagon_pizza_index",
+    "crates/widgets/perpetual_metrics",
     "crates/widgets/prediction_market",
+    "crates/widgets/shipping_chokepoints",
     "crates/widgets/solana_wallet",
     "crates/widgets/volume_heatmap",
-    "crates/widgets/watch_list",
-    "crates/widgets/x",
+    "crates/widgets/watchlist",
+    "crates/widgets/x_feed",
     "crates/kytrix",
     "xtask",
 ]
@@ -280,15 +280,6 @@ zeroize = "1.9.1"
 
 # Workspace members
 ui = { path = "crates/ui" }
-candlestick = { path = "crates/widgets/candlestick" }
-coin_market_cap_fear_and_greed_index = { path = "crates/widgets/coin_market_cap_fear_and_greed_index" }
-cryptocurrency_etf = { path = "crates/widgets/cryptocurrency_etf" }
-ethereum_wallet = { path = "crates/widgets/ethereum_wallet" }
-financial_calendar = { path = "crates/widgets/financial_calendar" }
-financial_index = { path = "crates/widgets/financial_index" }
-force_order = { path = "crates/widgets/force_order" }
-global_shipping_chokepoint = { path = "crates/widgets/global_shipping_chokepoint" }
-hyperliquid_wallet = { path = "crates/widgets/hyperliquid_wallet" }
 i18n = { path = "crates/foundation/i18n" }
 i18n_locales = { path = "crates/foundation/i18n_locales" }
 transport = { path = "crates/foundation/transport" }
@@ -304,18 +295,27 @@ venue_longbridge = { path = "crates/data/venues/longbridge" }
 venue_polymarket = { path = "crates/data/venues/polymarket" }
 kytrix_client = { path = "crates/data/kytrix_client" }
 download = { path = "crates/data/download" }
-market_trade = { path = "crates/widgets/market_trade" }
-news = { path = "crates/widgets/news" }
-order_book = { path = "crates/widgets/order_book" }
-perpetual_statistics = { path = "crates/widgets/perpetual_statistics" }
-pentagon_pizza_index = { path = "crates/widgets/pentagon_pizza_index" }
-prediction_market = { path = "crates/widgets/prediction_market" }
-solana_wallet = { path = "crates/widgets/solana_wallet" }
-volume_heatmap = { path = "crates/widgets/volume_heatmap" }
-watch_list = { path = "crates/widgets/watch_list" }
-x = { path = "crates/widgets/x" }
 widget = { path = "crates/widget" }
 widget_registry = { path = "crates/widget_registry", default-features = false }
+widget_candlestick = { path = "crates/widgets/candlestick" }
+widget_crypto_etf = { path = "crates/widgets/crypto_etf" }
+widget_economic_calendar = { path = "crates/widgets/economic_calendar" }
+widget_ethereum_wallet = { path = "crates/widgets/ethereum_wallet" }
+widget_fear_and_greed = { path = "crates/widgets/fear_and_greed" }
+widget_hyperliquid_wallet = { path = "crates/widgets/hyperliquid_wallet" }
+widget_liquidations = { path = "crates/widgets/liquidations" }
+widget_market_indices = { path = "crates/widgets/market_indices" }
+widget_market_trades = { path = "crates/widgets/market_trades" }
+widget_news = { path = "crates/widgets/news" }
+widget_order_book = { path = "crates/widgets/order_book" }
+widget_pentagon_pizza_index = { path = "crates/widgets/pentagon_pizza_index" }
+widget_perpetual_metrics = { path = "crates/widgets/perpetual_metrics" }
+widget_prediction_market = { path = "crates/widgets/prediction_market" }
+widget_shipping_chokepoints = { path = "crates/widgets/shipping_chokepoints" }
+widget_solana_wallet = { path = "crates/widgets/solana_wallet" }
+widget_volume_heatmap = { path = "crates/widgets/volume_heatmap" }
+widget_watchlist = { path = "crates/widgets/watchlist" }
+widget_x_feed = { path = "crates/widgets/x_feed" }
 
 [workspace.lints.clippy]
 self_named_module_files = "forbid"

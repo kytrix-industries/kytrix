@@ -64,9 +64,9 @@ impl_mock_widget!(
 );
 impl_mock_widget!(
     2,
-    "kytrix.watch_list",
-    "widget.names.watch_list",
-    "widget.descriptions.watch_list",
+    "kytrix.watchlist",
+    "widget.names.watchlist",
+    "widget.descriptions.watchlist",
     WidgetCategory::Market,
     IconName::Eye,
     InstrumentRole::PublishOnly(InstrumentCapabilitySpec::new(CapabilityId::Tickers))
@@ -82,9 +82,9 @@ impl_mock_widget!(
 );
 impl_mock_widget!(
     4,
-    "kytrix.cryptocurrency_etf",
-    "widget.names.cryptocurrency_etf",
-    "widget.descriptions.cryptocurrency_etf",
+    "kytrix.crypto_etf",
+    "widget.names.crypto_etf",
+    "widget.descriptions.crypto_etf",
     WidgetCategory::Macro,
     IconName::Activity,
     InstrumentRole::None
@@ -159,7 +159,7 @@ fn build_quad_workspace() -> (WorkspacesDocument, PaneId, PaneId, PaneId, PaneId
                 pane: PaneSpec {
                     id: bl.clone(),
                     content: PaneContentSpec::Widget {
-                        widget_id: SmolStr::new_static("kytrix.watch_list"),
+                        widget_id: SmolStr::new_static("kytrix.watchlist"),
                         config: None,
                     },
                     follow_group: None,

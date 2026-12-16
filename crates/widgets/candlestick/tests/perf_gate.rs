@@ -4,19 +4,6 @@ use std::{
     time::{Duration, Instant},
 };
 
-use candlestick::{
-    CandlePoint, CandleStore, CandlestickIndicatorConfig, CandlestickTabConfig, CandlestickWidget,
-    ChartStyle, LiveBarVisual, PaneId as ChartPaneId,
-    indicators::IndicatorEngine,
-    scene::{SceneScratch, build_chart_panes_scene, try_build_main_live_fast_path},
-    store::MAX_CANDLES,
-    toolbar::{
-        TickerLabels, TickerMeta, TickerSlot, TickerState, build_item_tooltip,
-        format_full_decimal_grouped,
-    },
-    viewport::{ChartViewport, DEFAULT_RIGHT_OFFSET, DirtyPanes, PaneYManual},
-    widget::{base_chart_builds_total, live_chart_builds_total, pane_chart_builds_total},
-};
 use data_core::{
     BoxFuture, DataStream, Decimal, StreamProducer, UnixMillis, data_stream_channel, parse_decimal,
 };
@@ -41,6 +28,19 @@ use ui::{
 use widget::{
     prelude::*,
     test_support::{WidgetTestHarness, assertions::find_node_by_a11y},
+};
+use widget_candlestick::{
+    CandlePoint, CandleStore, CandlestickIndicatorConfig, CandlestickTabConfig, CandlestickWidget,
+    ChartStyle, LiveBarVisual, PaneId as ChartPaneId,
+    indicators::IndicatorEngine,
+    scene::{SceneScratch, build_chart_panes_scene, try_build_main_live_fast_path},
+    store::MAX_CANDLES,
+    toolbar::{
+        TickerLabels, TickerMeta, TickerSlot, TickerState, build_item_tooltip,
+        format_full_decimal_grouped,
+    },
+    viewport::{ChartViewport, DEFAULT_RIGHT_OFFSET, DirtyPanes, PaneYManual},
+    widget::{base_chart_builds_total, live_chart_builds_total, pane_chart_builds_total},
 };
 
 struct Invariant {

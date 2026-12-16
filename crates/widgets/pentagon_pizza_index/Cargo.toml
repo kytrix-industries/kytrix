@@ -1,5 +1,5 @@
 [package]
-name = "pentagon_pizza_index"
+name = "widget_pentagon_pizza_index"
 version.workspace = true
 publish.workspace = true
 edition.workspace = true

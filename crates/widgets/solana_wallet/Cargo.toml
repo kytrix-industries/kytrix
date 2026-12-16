@@ -1,5 +1,5 @@
 [package]
-name = "solana_wallet"
+name = "widget_solana_wallet"
 version.workspace = true
 publish.workspace = true
 edition.workspace = true

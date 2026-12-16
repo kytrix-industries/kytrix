@@ -28,10 +28,6 @@ use ui::{
     math::{LogicalPoint, LogicalRect, LogicalSize, px},
     text::shaper::TextShaper,
 };
-use volume_heatmap::{
-    HeatmapTiming, MAX_TILE_LIMIT, RouteTickerAnswer, VolumeHeatmapConfig, VolumeHeatmapWidget,
-    combine_venue_snapshots, format_countdown, parse_venue_spot_snapshot,
-};
 use widget::{
     identity::PaneId,
     persistence::{
@@ -40,6 +36,10 @@ use widget::{
     },
     prelude::*,
     test_support::{WidgetTestHarness, find_node_by_a11y},
+};
+use widget_volume_heatmap::{
+    HeatmapTiming, MAX_TILE_LIMIT, RouteTickerAnswer, VolumeHeatmapConfig, VolumeHeatmapWidget,
+    combine_venue_snapshots, format_countdown, parse_venue_spot_snapshot,
 };
 
 const ALL_TICKERS_CAPS: CapabilitySet = CapabilitySet::EMPTY

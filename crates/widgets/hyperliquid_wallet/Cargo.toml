@@ -1,5 +1,5 @@
 [package]
-name = "hyperliquid_wallet"
+name = "widget_hyperliquid_wallet"
 version.workspace = true
 publish.workspace = true
 edition.workspace = true

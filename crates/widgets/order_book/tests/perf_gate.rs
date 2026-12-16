@@ -17,18 +17,18 @@ use market_model::{
     QuantityKind, ScopeDescriptor, StatsQuery, TakerVolumePoint, Ticker, TimeFrame, VenueId,
     VenueRoute, test_support::FakeMarketHub,
 };
-use order_book::{
-    OrderBookTabConfig, OrderBookWidget,
-    book::{BookSide, GroupedBookSnapshot, ListingPrecision, OrderBookEngine},
-    depth::{AdaptiveDepthState, build_depth_ladder},
-    grouping::{AdaptiveGroupingState, build_adaptive_ladder, effective_min_step},
-};
 use smol_str::SmolStr;
 use ui::{
     headless::HeadlessBackend,
     math::{LogicalSize, px},
 };
 use widget::{prelude::*, test_support::WidgetTestHarness};
+use widget_order_book::{
+    OrderBookTabConfig, OrderBookWidget,
+    book::{BookSide, GroupedBookSnapshot, ListingPrecision, OrderBookEngine},
+    depth::{AdaptiveDepthState, build_depth_ladder},
+    grouping::{AdaptiveGroupingState, build_adaptive_ladder, effective_min_step},
+};
 
 struct Invariant {
     name: &'static str,

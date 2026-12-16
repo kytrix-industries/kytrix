@@ -18,13 +18,6 @@ use market_model::{
     PredictionRange, PredictionSeries, ScopeDescriptor, StatsQuery, TakerVolumePoint, Ticker,
     TimeFrame, VenueId, VenueRoute, test_support::FakeMarketHub, venue_descriptor,
 };
-use prediction_market::{
-    PredictionMarketConfig, PredictionMarketWidget,
-    book::group_book,
-    chart::{build_step_polyline, split_step_polyline},
-    config::{DEFAULT_ORDER_BOOK_RATIO, MAX_ORDER_BOOK_RATIO, MIN_ORDER_BOOK_RATIO},
-    model::{MAX_SERIES, PredictionMarketSnapshot},
-};
 use smol_str::SmolStr;
 use time::UtcOffset;
 use ui::{
@@ -42,6 +35,13 @@ use widget::{
         assert_not_contains_text, assert_region_changed, assert_region_non_uniform,
         find_node_by_a11y,
     },
+};
+use widget_prediction_market::{
+    PredictionMarketConfig, PredictionMarketWidget,
+    book::group_book,
+    chart::{build_step_polyline, split_step_polyline},
+    config::{DEFAULT_ORDER_BOOK_RATIO, MAX_ORDER_BOOK_RATIO, MIN_ORDER_BOOK_RATIO},
+    model::{MAX_SERIES, PredictionMarketSnapshot},
 };
 
 fn polymarket_route() -> VenueRoute {

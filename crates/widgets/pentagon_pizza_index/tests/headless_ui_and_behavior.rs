@@ -8,11 +8,6 @@ use i18n::Locale;
 use kytrix_model::{
     KytrixDataSource, KytrixError, PentagonPizzaIndex, test_support::FakeKytrixHub,
 };
-use pentagon_pizza_index::{
-    DefconLevel, PentagonPizzaIndexConfig, PentagonPizzaIndexWidget, PentagonPizzaReading,
-    PizzaDataError,
-    model::{format_countdown, format_timestamp, format_utc_offset, strip_paragraph_markup},
-};
 use smol_str::SmolStr;
 use time::UtcOffset;
 use ui::{
@@ -27,6 +22,11 @@ use widget::{
         assert_not_contains_text, assert_region_changed, assert_region_non_uniform,
         find_node_by_text,
     },
+};
+use widget_pentagon_pizza_index::{
+    DefconLevel, PentagonPizzaIndexConfig, PentagonPizzaIndexWidget, PentagonPizzaReading,
+    PizzaDataError,
+    model::{format_countdown, format_timestamp, format_utc_offset, strip_paragraph_markup},
 };
 
 const OBSERVED_AT_UTC_0600: i64 = 1_792_821_600_000;

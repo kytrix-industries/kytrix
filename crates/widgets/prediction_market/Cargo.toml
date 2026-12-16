@@ -1,5 +1,5 @@
 [package]
-name = "prediction_market"
+name = "widget_prediction_market"
 version.workspace = true
 publish.workspace = true
 edition.workspace = true

@@ -1,4 +1,23 @@
-use candlestick::{
+use data_core::{Decimal, UnixMillis, parse_decimal};
+use fearless_simd::Level;
+use i18n::{Locale, Translate};
+use market_model::{
+    Adjustment, BINANCE_SPOT, Candle, CapabilityId, CapabilitySet, HYPERLIQUID_CORE_PERP,
+    Instrument, LONGBRIDGE_US, ListingInfo, ListingKey, ListingStatus, OKX_SWAP, QuantityKind,
+    Ticker, TimeFrame, VenueId, VenueRoute,
+};
+use proptest::prelude::*;
+use smol_str::SmolStr;
+use time::UtcOffset;
+use ui::{
+    chart::{ActiveBarGlowShape, BarStyle, ChartLayer},
+    color::Color,
+    math::{LogicalPoint, px},
+    reactive::ReactiveRuntime,
+    theme::{MarketColorScheme, Theme, ThemeConfig},
+};
+use widget::services::LanguageState;
+use widget_candlestick::{
     CandlePoint, CandleStore, CandlestickIndicatorConfig, CandlestickTabConfig, ChartStyle,
     ChartTimeZone, IndicatorKind, LiveBarAnimator, LiveBarVisual, PaneId, PaneWeights,
     PriceScaleMode, SubplotOrder,
@@ -37,25 +56,6 @@ use candlestick::{
     },
     widget::supports_live_ticker_fusion,
 };
-use data_core::{Decimal, UnixMillis, parse_decimal};
-use fearless_simd::Level;
-use i18n::{Locale, Translate};
-use market_model::{
-    Adjustment, BINANCE_SPOT, Candle, CapabilityId, CapabilitySet, HYPERLIQUID_CORE_PERP,
-    Instrument, LONGBRIDGE_US, ListingInfo, ListingKey, ListingStatus, OKX_SWAP, QuantityKind,
-    Ticker, TimeFrame, VenueId, VenueRoute,
-};
-use proptest::prelude::*;
-use smol_str::SmolStr;
-use time::UtcOffset;
-use ui::{
-    chart::{ActiveBarGlowShape, BarStyle, ChartLayer},
-    color::Color,
-    math::{LogicalPoint, px},
-    reactive::ReactiveRuntime,
-    theme::{MarketColorScheme, Theme, ThemeConfig},
-};
-use widget::services::LanguageState;
 
 fn make_candle(
     ts: i64,
@@ -633,11 +633,11 @@ fn indicators_incremental_tail_matches_full_recompute_within_1e9() {
     cfg.ma.enabled = true;
     cfg.ema.enabled = true;
     cfg.ema.lines = vec![
-        candlestick::IndicatorLineConfig::new(1, 0),
-        candlestick::IndicatorLineConfig::new(5, 1),
-        candlestick::IndicatorLineConfig::new(12, 2),
-        candlestick::IndicatorLineConfig::new(26, 3),
-        candlestick::IndicatorLineConfig::new(50, 4),
+        widget_candlestick::IndicatorLineConfig::new(1, 0),
+        widget_candlestick::IndicatorLineConfig::new(5, 1),
+        widget_candlestick::IndicatorLineConfig::new(12, 2),
+        widget_candlestick::IndicatorLineConfig::new(26, 3),
+        widget_candlestick::IndicatorLineConfig::new(50, 4),
     ];
     cfg.macd.enabled = true;
     cfg.rsi.enabled = true;
@@ -721,11 +721,11 @@ fn indicators_incremental_tail_matches_full_recompute_within_1e9() {
 fn indicators_edge_period_1_and_period_500_match_incremental() {
     let mut cfg = CandlestickIndicatorConfig::default();
     cfg.ma.lines = vec![
-        candlestick::IndicatorLineConfig::new(1, 0),
-        candlestick::IndicatorLineConfig::new(500, 1),
+        widget_candlestick::IndicatorLineConfig::new(1, 0),
+        widget_candlestick::IndicatorLineConfig::new(500, 1),
     ];
     cfg.rsi.enabled = true;
-    cfg.rsi.lines = vec![candlestick::IndicatorLineConfig::new(1, 0)];
+    cfg.rsi.lines = vec![widget_candlestick::IndicatorLineConfig::new(1, 0)];
     cfg.kdj.enabled = true;
     cfg.kdj.period = 1;
     cfg.sanitize();
@@ -1528,7 +1528,7 @@ fn blank_space_projected_ticks_free_crosshair_and_strict_auto_y() {
     );
     assert_eq!(
         ch.x_label,
-        candlestick::time_axis::format_hover_timestamp(expected_ts, tf, UtcOffset::UTC)
+        widget_candlestick::time_axis::format_hover_timestamp(expected_ts, tf, UtcOffset::UTC)
     );
 }
 

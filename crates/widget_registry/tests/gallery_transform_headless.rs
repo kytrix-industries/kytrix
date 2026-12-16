@@ -54,7 +54,7 @@ fn quad_real_workspace() -> (WorkspacesDocument, PaneId, PaneId) {
             orientation: SplitOrientation::Horizontal,
             ratio: SplitRatio::new(0.55).expect("ratio"),
             head: Box::new(WorkspaceLayout::Pane {
-                pane: mk(bl, "kytrix.watch_list"),
+                pane: mk(bl, "kytrix.watchlist"),
             }),
             tail: Box::new(WorkspaceLayout::Pane {
                 pane: PaneSpec {

@@ -21,22 +21,6 @@ use market_model::{
     PredictionRange, PredictionSeries, QuantityKind, ScopeDescriptor, StatsQuery, TakerVolumePoint,
     Ticker, TimeFrame, VenueId, VenueRoute, test_support::FakeMarketHub,
 };
-use order_book::{
-    OrderBookDisplayMode, OrderBookTabConfig, OrderBookWidget,
-    book::{BookSide, GroupedLevel, ListingPrecision, OrderBookEngine, TickDirection},
-    depth::{
-        AdaptiveDepthState, TARGET_DEFAULT_DEPTH, TARGET_MAX_DEPTH_OPTIONS, UI_MAX_DEPTH,
-        build_depth_ladder,
-    },
-    flash::{
-        DEPTH_BAR_REST_OPACITY, DEPTH_FLASH_COOLDOWN_S, DEPTH_FLASH_DURATION_S, DepthFlashTracker,
-        SlotFlashAction,
-    },
-    grouping::{
-        AdaptiveGroupingState, TARGET_MAX_OPTIONS, build_adaptive_ladder, effective_min_step,
-        format_step_text, is_exact_multiple,
-    },
-};
 use smol_str::SmolStr;
 use time::UtcOffset;
 use ui::{
@@ -52,6 +36,22 @@ use widget::{
         WidgetTestHarness, assert_contains_text, assert_has_a11y_role,
         assert_no_visible_text_overlap, assert_not_blank, assert_not_contains_text,
         assert_region_changed, assert_region_non_uniform, find_node_by_a11y,
+    },
+};
+use widget_order_book::{
+    OrderBookDisplayMode, OrderBookTabConfig, OrderBookWidget,
+    book::{BookSide, GroupedLevel, ListingPrecision, OrderBookEngine, TickDirection},
+    depth::{
+        AdaptiveDepthState, TARGET_DEFAULT_DEPTH, TARGET_MAX_DEPTH_OPTIONS, UI_MAX_DEPTH,
+        build_depth_ladder,
+    },
+    flash::{
+        DEPTH_BAR_REST_OPACITY, DEPTH_FLASH_COOLDOWN_S, DEPTH_FLASH_DURATION_S, DepthFlashTracker,
+        SlotFlashAction,
+    },
+    grouping::{
+        AdaptiveGroupingState, TARGET_MAX_OPTIONS, build_adaptive_ladder, effective_min_step,
+        format_step_text, is_exact_multiple,
     },
 };
 

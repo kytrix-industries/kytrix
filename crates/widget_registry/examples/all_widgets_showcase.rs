@@ -5,7 +5,6 @@ use std::{
     time::Duration,
 };
 
-use candlestick::{CandlestickIndicatorConfig, CandlestickTabConfig};
 use data_core::{Decimal, UnixMillis, parse_decimal};
 use i18n::Locale;
 use kytrix_model::{
@@ -21,15 +20,12 @@ use market_model::{
     QuantityKind, ScopeDescriptor, Ticker, TimeFrame, TradeSide, VenueId, VenueRoute,
     test_support::FakeMarketHub,
 };
-use news::{NewsSoundPlayer, NewsSoundPlayerHandle};
 use smol_str::{SmolStr, format_smolstr};
 use time::{Date, Month};
 use ui::{
     headless::HeadlessBackend,
     math::{LogicalSize, px},
 };
-use volume_heatmap::VolumeHeatmapConfig;
-use watch_list::WatchListConfig;
 use widget::{
     identity::{FollowGroup, PaneId, TabId, WorkspaceId},
     instrument_tabs::{DefaultTabConfig, InstrumentTabEntry, InstrumentTabsConfig},
@@ -39,7 +35,11 @@ use widget::{
     },
     test_support::WidgetTestHarness,
 };
+use widget_candlestick::{CandlestickIndicatorConfig, CandlestickTabConfig};
+use widget_news::{NewsSoundPlayer, NewsSoundPlayerHandle};
 use widget_registry::build_registry;
+use widget_volume_heatmap::VolumeHeatmapConfig;
+use widget_watchlist::WatchlistConfig;
 
 struct SilentPlayer;
 
@@ -335,16 +335,16 @@ fn render_market_page(out_dir: &Path) {
     let trade_pane = PaneSpec {
         id: PaneId::generate(),
         content: PaneContentSpec::Widget {
-            widget_id: SmolStr::new_static("kytrix.market_trade"),
+            widget_id: SmolStr::new_static("kytrix.market_trades"),
             config: Some(single_btc_cfg),
         },
         follow_group: fg1,
     };
-    let watch_cfg = WatchListConfig::from_entries(watch_keys);
+    let watch_cfg = WatchlistConfig::from_entries(watch_keys);
     let watch_pane = PaneSpec {
         id: PaneId::generate(),
         content: PaneContentSpec::Widget {
-            widget_id: SmolStr::new_static("kytrix.watch_list"),
+            widget_id: SmolStr::new_static("kytrix.watchlist"),
             config: Some(VersionedWidgetConfig::encode(&watch_cfg).expect("watch cfg")),
         },
         follow_group: fg1,
@@ -832,11 +832,11 @@ fn push_intel_streams(hub: &FakeKytrixHub) {
 }
 
 fn render_intel_page(out_dir: &Path) {
-    let map_pane = PaneSpec::widget("kytrix.global_shipping_chokepoint", None);
-    let etf_pane = PaneSpec::widget("kytrix.cryptocurrency_etf", None);
-    let fg_pane = PaneSpec::widget("kytrix.coin_market_cap_fear_and_greed_index", None);
+    let map_pane = PaneSpec::widget("kytrix.shipping_chokepoints", None);
+    let etf_pane = PaneSpec::widget("kytrix.crypto_etf", None);
+    let fg_pane = PaneSpec::widget("kytrix.fear_and_greed", None);
     let pizza_pane = PaneSpec::widget("kytrix.pentagon_pizza_index", None);
-    let cal_pane = PaneSpec::widget("kytrix.financial_calendar", None);
+    let cal_pane = PaneSpec::widget("kytrix.economic_calendar", None);
     let news_pane = PaneSpec::widget("kytrix.news", None);
 
     let layout = WorkspaceLayout::Split {

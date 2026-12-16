@@ -150,9 +150,9 @@ fn embedded_locales_have_complete_key_and_placeholder_parity() {
         Some("New tab")
     );
     for key in [
-        "widget.market_trade.select_instrument_prompt",
+        "widget.market_trades.select_instrument_prompt",
         "widget.order_book.select_instrument_prompt",
-        "widget.perpetual_statistics.select_instrument_prompt",
+        "widget.perpetual_metrics.select_instrument_prompt",
     ] {
         let en = catalog.try_text(Locale::En, key).expect("en prompt");
         let zh = catalog.try_text(Locale::ZhCn, key).expect("zh prompt");

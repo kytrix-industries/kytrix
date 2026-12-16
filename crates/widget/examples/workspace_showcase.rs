@@ -23,7 +23,7 @@ use ui::{
 use widget::{persistence::SplitOrientation, prelude::*};
 
 fn showcase_translate() -> Translate {
-    let yaml = "widget:\n  empty:\n    title: Empty Pane\n    hint: Select a widget to mount\n  tab:\n    new: New Tab\n  showcase:\n    candlestick: Candlestick\n    order_book: Order Book\n    watch_list: Watch List\n    news: Macro Wire\nwindow:\n  pane:\n    select_widget: Select Widget\n";
+    let yaml = "widget:\n  empty:\n    title: Empty Pane\n    hint: Select a widget to mount\n  tab:\n    new: New Tab\n  showcase:\n    candlestick: Candlestick\n    order_book: Order Book\n    watchlist: Watchlist\n    news: Macro Wire\nwindow:\n  pane:\n    select_widget: Select Widget\n";
     let i18n = I18n::from_yaml(yaml, yaml).expect("i18n");
     Translate::new(Arc::new(i18n), Locale::En)
 }
@@ -359,18 +359,18 @@ impl Widget for ShowcaseOrderBook {
     }
 }
 
-struct ShowcaseWatchList {
+struct ShowcaseWatchlist {
     body_slot: NodeId,
     highlighted: Option<InstrumentSelection>,
 }
 
-impl Widget for ShowcaseWatchList {
+impl Widget for ShowcaseWatchlist {
     type Config = ShowcaseTabCfg;
     type Warm = ();
 
     const DESCRIPTOR: WidgetDescriptor = WidgetDescriptor::new(
-        WidgetId::new_static("kytrix.watch_list"),
-        "widget.showcase.watch_list",
+        WidgetId::new_static("kytrix.watchlist"),
+        "widget.showcase.watchlist",
         WidgetCategory::Market,
         IconName::Eye,
         WidgetConfigSchemaVersion::V1,
@@ -401,7 +401,7 @@ impl Widget for ShowcaseWatchList {
     }
 }
 
-impl ShowcaseWatchList {
+impl ShowcaseWatchlist {
     fn render(&mut self, ctx: &mut WidgetContext<'_>) {
         widget::status::clear_children(&mut ctx.ui, self.body_slot);
         let list = ctx.ui.mount_box(
@@ -590,7 +590,7 @@ fn render_workspace(out_path: &str) {
         .register_widget::<ShowcaseOrderBook>()
         .expect("book");
     registry
-        .register_widget::<ShowcaseWatchList>()
+        .register_widget::<ShowcaseWatchlist>()
         .expect("watch");
     registry.register_widget::<ShowcaseNews>().expect("news");
 
@@ -643,7 +643,7 @@ fn render_workspace(out_path: &str) {
     p_book.follow_group = Some(FollowGroup::GROUP_1);
     let book_pane_id = p_book.id.clone();
 
-    let mut p_watch = PaneSpec::widget("kytrix.watch_list", None);
+    let mut p_watch = PaneSpec::widget("kytrix.watchlist", None);
     p_watch.follow_group = Some(FollowGroup::GROUP_1);
 
     let p_news = PaneSpec::widget("kytrix.news", None);

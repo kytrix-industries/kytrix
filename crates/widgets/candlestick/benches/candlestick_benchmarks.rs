@@ -1,6 +1,12 @@
 use std::hint::black_box;
 
-use candlestick::{
+use criterion::{Criterion, criterion_group, criterion_main};
+use time::UtcOffset;
+use ui::{
+    math::{LogicalPoint, px},
+    theme::Theme,
+};
+use widget_candlestick::{
     CandlePoint, CandleStore, CandlestickIndicatorConfig, CandlestickTabConfig, ChartStyle,
     LiveBarVisual, PaneId, PriceScaleMode,
     indicators::IndicatorEngine,
@@ -13,12 +19,6 @@ use candlestick::{
     },
     store::MAX_CANDLES,
     viewport::{ChartViewport, DEFAULT_RIGHT_OFFSET, DirtyPanes, PaneYManual},
-};
-use criterion::{Criterion, criterion_group, criterion_main};
-use time::UtcOffset;
-use ui::{
-    math::{LogicalPoint, px},
-    theme::Theme,
 };
 
 fn build_store(count: usize) -> CandleStore {

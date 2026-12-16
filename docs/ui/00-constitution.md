@@ -39,7 +39,7 @@ This constitution governs **every visual surface, typography token, grid dimensi
 ```text
 crates/kytrix          (Desktop Shell: TitleBar, StatusBar, ToastHost, Settings, Selectors, Updater)
        │
-crates/widgets/*       (19 Domain Widgets: Candlestick, OrderBook, WatchList, Wallets, Map, X, ...)
+crates/widgets/*       (19 Domain Widgets: Candlestick, OrderBook, Watchlist, Wallets, ShippingChokepoints, XFeed, ...)
        │
 crates/widget_registry (Widget Registration & Metadata Catalog)
        │

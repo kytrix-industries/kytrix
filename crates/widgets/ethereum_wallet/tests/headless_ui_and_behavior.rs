@@ -6,11 +6,6 @@ use std::{
 
 use ahash::AHashSet;
 use data_core::{BoxFuture, DataStream, LocalizedError as _, StreamState, UnixMillis};
-use ethereum_wallet::{
-    AddressValidationError, ETHEREUM_WALLET_ENTITLEMENT_KEY, EthereumWalletConfig,
-    EthereumWalletWidget, MAX_TRANSFERS, TransferDirection, TransferFeed, TransferItem,
-    canonicalize_ethereum_address, explorer_url_for_address, extract_tx_hash, format_time,
-};
 use i18n::Locale;
 use kytrix_model::{
     CryptocurrencyEtf, EntitlementValue, FearAndGreedIndex, FinancialCalendar, FinancialIndexTick,
@@ -36,6 +31,11 @@ use widget::{
         assert_not_contains_text, assert_region_changed, assert_region_non_uniform,
         find_node_by_a11y, find_node_by_text,
     },
+};
+use widget_ethereum_wallet::{
+    AddressValidationError, ETHEREUM_WALLET_ENTITLEMENT_KEY, EthereumWalletConfig,
+    EthereumWalletWidget, MAX_TRANSFERS, TransferDirection, TransferFeed, TransferItem,
+    canonicalize_ethereum_address, explorer_url_for_address, extract_tx_hash, format_time,
 };
 
 const ADDR_MIXED_A: &str = "0xAbCdEf0123456789aBcDeF0123456789AbCdEf01";

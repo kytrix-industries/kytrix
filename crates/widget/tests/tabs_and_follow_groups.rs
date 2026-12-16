@@ -21,7 +21,7 @@ use ui::{
 use widget::prelude::*;
 
 fn test_translate() -> Translate {
-    let yaml = "widget:\n  empty:\n    title: Empty\n    hint: Pick\n  tab:\n    new: New\n  mock:\n    candle: Candlestick\n    book: OrderBook\n    perp: PerpStats\n    watch: WatchList\n    news: News\nwindow:\n  pane:\n    select_widget: Select\n    select_instrument: Select instrument\n    add_tab: Add instrument tab\n    pin_tab: Pin tab\n    close_tab: Close tab\n    close_other_tabs: Close other tabs\n";
+    let yaml = "widget:\n  empty:\n    title: Empty\n    hint: Pick\n  tab:\n    new: New\n  mock:\n    candle: Candlestick\n    book: OrderBook\n    perp: PerpStats\n    watch: Watchlist\n    news: News\nwindow:\n  pane:\n    select_widget: Select\n    select_instrument: Select instrument\n    add_tab: Add instrument tab\n    pin_tab: Pin tab\n    close_tab: Close tab\n    close_other_tabs: Close other tabs\n";
     let i18n = I18n::from_yaml(yaml, yaml).expect("i18n");
     Translate::new(Arc::new(i18n), Locale::En)
 }
@@ -366,17 +366,17 @@ impl WidgetConfig for WatchCfg {
     const SCHEMA_VERSION: WidgetConfigSchemaVersion = WidgetConfigSchemaVersion::V1;
 }
 
-struct MockWatchList {
+struct MockWatchlist {
     config: WatchCfg,
     follow_received: usize,
 }
 
-impl Widget for MockWatchList {
+impl Widget for MockWatchlist {
     type Config = WatchCfg;
     type Warm = ();
 
     const DESCRIPTOR: WidgetDescriptor = WidgetDescriptor::new(
-        WidgetId::new_static("test.watch_list"),
+        WidgetId::new_static("test.watchlist"),
         "widget.mock.watch",
         WidgetCategory::Market,
         IconName::Eye,
@@ -518,7 +518,7 @@ fn multi_tab_active_only_and_preview_slot_follow_semantics() {
     let mut registry = WidgetRegistry::new();
     registry.register_widget::<MockCandle>().expect("candle");
     registry.register_widget::<MockPerpOnly>().expect("perp");
-    registry.register_widget::<MockWatchList>().expect("watch");
+    registry.register_widget::<MockWatchlist>().expect("watch");
     registry.register_widget::<MockNews>().expect("news");
 
     let canvas = {
@@ -575,7 +575,7 @@ fn multi_tab_active_only_and_preview_slot_follow_semantics() {
         (&p_candle_a, WidgetId::new_static("test.candle")),
         (&p_candle_b, WidgetId::new_static("test.candle")),
         (&p_perp, WidgetId::new_static("test.perp_only")),
-        (&p_watch, WidgetId::new_static("test.watch_list")),
+        (&p_watch, WidgetId::new_static("test.watchlist")),
         (&p_news, WidgetId::new_static("test.news")),
     ] {
         assert!(manager.set_pane_widget(pid, &wid, window, reactive, &registry, &host));
@@ -722,7 +722,7 @@ fn multi_tab_active_only_and_preview_slot_follow_semantics() {
 
     let wl = manager
         .stage()
-        .pane_widget_ref::<MockWatchList>(&p_watch)
+        .pane_widget_ref::<MockWatchlist>(&p_watch)
         .expect("watch list");
     assert_eq!(wl.follow_received, 0);
     assert_eq!(wl.config.entries.len(), 2);
@@ -843,7 +843,7 @@ fn multi_tab_active_only_and_preview_slot_follow_semantics() {
 
     let wl_final = manager
         .stage()
-        .pane_widget_ref::<MockWatchList>(&p_watch)
+        .pane_widget_ref::<MockWatchlist>(&p_watch)
         .expect("watch");
     assert_eq!(wl_final.config.entries.len(), 2);
 }

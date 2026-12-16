@@ -1,5 +1,5 @@
 [package]
-name = "order_book"
+name = "widget_order_book"
 version.workspace = true
 publish.workspace = true
 edition.workspace = true

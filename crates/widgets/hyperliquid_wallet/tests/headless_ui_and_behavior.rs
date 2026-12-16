@@ -11,10 +11,6 @@ use data_core::{
     BoxFuture, DataStream, Decimal, EvmAddress, StreamProducer, UnixMillis, data_stream_channel,
     parse_decimal,
 };
-use hyperliquid_wallet::{
-    AddressValidationError, HyperliquidWalletConfig, HyperliquidWalletWidget, MAX_WALLET_ADDRESSES,
-    normalize_wallet_address,
-};
 use i18n::Locale;
 use market_model::{
     CatalogReader, HYPERLIQUID_CORE_PERP, HYPERLIQUID_CORE_SPOT, HyperliquidWalletSource,
@@ -48,6 +44,10 @@ use widget::{
         assert_not_contains_text, assert_region_changed, assert_region_non_uniform,
         find_node_by_a11y, find_node_by_text,
     },
+};
+use widget_hyperliquid_wallet::{
+    AddressValidationError, HyperliquidWalletConfig, HyperliquidWalletWidget, MAX_WALLET_ADDRESSES,
+    normalize_wallet_address,
 };
 
 fn wallet(hex_digit: char) -> EvmAddress {

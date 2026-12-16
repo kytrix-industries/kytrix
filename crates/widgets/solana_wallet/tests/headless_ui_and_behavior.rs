@@ -14,11 +14,6 @@ use kytrix_model::{
     XSelectionsPage, XStreamEvent, XUserProfile, test_support::FakeKytrixHub,
 };
 use smol_str::{SmolStr, format_smolstr};
-use solana_wallet::{
-    MAX_TRANSFERS, SolanaAddressValidationError, SolanaWalletConfig, SolanaWalletWidget,
-    TransferDirection, TransferFeed, format_transfer_time, solscan_account_url, solscan_tx_url,
-    strip_paragraph_markup, validate_solana_address,
-};
 use time::UtcOffset;
 use tokio::sync::watch;
 use ui::{
@@ -35,6 +30,11 @@ use widget::{
         assert_not_contains_text, assert_region_changed, assert_region_non_uniform,
         find_node_by_a11y, find_node_by_text,
     },
+};
+use widget_solana_wallet::{
+    MAX_TRANSFERS, SolanaAddressValidationError, SolanaWalletConfig, SolanaWalletWidget,
+    TransferDirection, TransferFeed, format_transfer_time, solscan_account_url, solscan_tx_url,
+    strip_paragraph_markup, validate_solana_address,
 };
 
 const ADDR_1: &str = "TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA";

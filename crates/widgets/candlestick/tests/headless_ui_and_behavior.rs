@@ -6,12 +6,6 @@ use std::{
     time::Duration,
 };
 
-use candlestick::{
-    CandlestickTabConfig, CandlestickWidget, ChartStyle, ChartTimeZone, IndicatorKind,
-    PriceScaleMode,
-    time_axis::{format_hover_timestamp, now_unix_ms},
-    widget::{base_chart_builds_total, live_chart_builds_total, pane_chart_builds_total},
-};
 use data_core::{
     BoxFuture, DataStream, Decimal, StreamProducer, UnixMillis, data_stream_channel, parse_decimal,
 };
@@ -46,6 +40,12 @@ use widget::{
             assert_region_non_uniform, find_node_by_a11y, find_node_by_text,
         },
     },
+};
+use widget_candlestick::{
+    CandlestickTabConfig, CandlestickWidget, ChartStyle, ChartTimeZone, IndicatorKind,
+    PriceScaleMode,
+    time_axis::{format_hover_timestamp, now_unix_ms},
+    widget::{base_chart_builds_total, live_chart_builds_total, pane_chart_builds_total},
 };
 
 type CandlesFn = Box<dyn Fn(CandleQuery) -> Result<Vec<Candle>, MarketError> + Send + Sync>;
@@ -4908,7 +4908,7 @@ fn indicator_modal_scroll_area_floating_scrollbars_and_overflow() {
 
     let mut cfg = CandlestickTabConfig::default();
     cfg.indicator.ma.lines = (0..6)
-        .map(|i| candlestick::IndicatorLineConfig::new(5 + i * 5, i as u8))
+        .map(|i| widget_candlestick::IndicatorLineConfig::new(5 + i * 5, i as u8))
         .collect();
     let mut h = build_loaded_harness(Arc::clone(&hub), Some(sel), cfg);
     h.resize(900.0, 360.0);

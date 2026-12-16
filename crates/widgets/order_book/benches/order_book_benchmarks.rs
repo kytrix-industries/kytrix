@@ -6,7 +6,7 @@ use market_model::{
     BINANCE_SPOT, ListingKey, OrderBookLevel, OrderBookSnapshot, OrderBookUpdate, VenueId,
     VenueRoute,
 };
-use order_book::{
+use widget_order_book::{
     book::{BookSide, GroupedBookSnapshot, ListingPrecision, OrderBookEngine},
     depth::{AdaptiveDepthState, build_depth_ladder},
     flash::DepthFlashTracker,

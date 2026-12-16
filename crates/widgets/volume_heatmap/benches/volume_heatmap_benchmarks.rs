@@ -13,7 +13,7 @@ use ui::{
     },
     math::{LogicalRect, px},
 };
-use volume_heatmap::{
+use widget_volume_heatmap::{
     MAX_TILE_LIMIT, RouteTickerAnswer, VenueSpotSnapshot, combine_venue_snapshots,
     format_integer_grouped, parse_venue_spot_snapshot,
 };

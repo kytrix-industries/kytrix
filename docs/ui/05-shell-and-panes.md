@@ -67,10 +67,10 @@ Adjacent split panes MUST align cleanly at identical `32px` header (`pane_header
 
 ### 2.3 `FloatingCanvasToolbar` & Widget Floating HUDs
 
-Pure canvas widgets (such as `candlestick` and `global_shipping_chokepoint`) that maximize uninterrupted plot/map area use `FloatingCanvasToolbar`:
+Pure canvas widgets (such as `candlestick` and `shipping_chokepoints`) that maximize uninterrupted plot/map area use `FloatingCanvasToolbar`:
 
 - Styled with borderless `GlassFloating` aesthetics (`rgba(32, 32, 40, 0.84)`, `radius.base 4px`, `shadow_floating`, `0px` outer border), compact `ControlSize::Xs` (`24px`) + `Ghost` (`ButtonTone::Ghost` / `SelectTone::Ghost`) controls, and `LocalLayer::Hud` intra-pane stacking.
-- Widget floating HUD surfaces (`candlestick` floating action/auto-Y HUDs, `global_shipping_chokepoint` map HUD `count_card` / `legend_card`, and `force_order`/`market_trade` floating `jump_pill`) are likewise borderless (`0px` outer border) with `radius.base` (`4px`) and `shadow_tooltip` / `shadow_floating`.
+- Widget floating HUD surfaces (`candlestick` floating action/auto-Y HUDs, `shipping_chokepoints` map HUD `count_card` / `legend_card`, and `liquidations`/`market_trades` floating `jump_pill`) are likewise borderless (`0px` outer border) with `radius.base` (`4px`) and `shadow_tooltip` / `shadow_floating`.
 - Internal overlays triggered from `FloatingCanvasToolbar` (e.g., Go-To-Date `Popover`, Indicator `ModalShell` `SplitPicker`) still route through `OverlayPortal` rather than `LocalLayer`.
 
 ---

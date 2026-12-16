@@ -89,10 +89,10 @@ error:
     outcome_risk_pool_incomplete: 风险池 %{pool} 引用了批次未携带的结果组或转换
     outcome_risk_pool_lineage_invalid: 风险池 %{pool} 不是成员组合法的谱系后继
     snapshot_key_mismatch: 挂牌 %{listing} 的快照描述的不是该挂牌
-  coin_market_cap_fear_and_greed_index:
+  fear_and_greed:
     score_out_of_range: 恐惧与贪婪接口返回了无效分值：%{value}
     stream_unavailable: 恐惧与贪婪服务未接受刷新请求
-  cryptocurrency_etf:
+  crypto_etf:
     duplicate_date: 'ETF 日期重复：%{value}'
     invalid_date: 'ETF 日期无效：%{value}'
     invalid_number: 'ETF 数值无效：%{value}'
@@ -125,12 +125,12 @@ error:
     normal: 远端正常关闭连接
     proxy_changed: 代理配置已改变
     server_closed: 服务器关闭连接（%{code}）：%{reason}
-  financial_calendar:
+  economic_calendar:
     invalid_date: '财经日历中包含不存在的日期：%{year}-%{month}-%{day}'
     invalid_time_of_day: '财经日历中包含不存在的时间：%{seconds} 秒'
     refresh_already_waiting: 财经日历已有一次刷新在等待
     stream_unavailable: 财经日历数据流不可用
-  global_shipping_chokepoint:
+  shipping_chokepoints:
     map_asset: 内置海岸线数据无法读取，地图无法绘制
     stale: 实时更新已停止
     stale_data: 已经超过 5 分钟没有数据更新，数据可能已经过时
@@ -170,7 +170,7 @@ error:
     listing_route_mismatch: 挂牌 %{listing} 不属于路由 %{route}
     protocol: 执行 %{operation} 时账户协议返回了无效响应
     unknown_asset: 身份为 %{asset} 的资产不在 %{route} 的账户目录中
-  financial_index:
+  market_indices:
     duplicate_category: 指数清单包含重复分类 `%{code}`
     duplicate_index: 指数清单包含重复指数 `%{code}`
     index_limit: 当前最多可选择 %{limit} 个指数
@@ -420,9 +420,9 @@ error:
     deadline: RPC 请求 %{request_id} 已超时
     response_dropped: RPC 请求 %{request_id} 的响应已丢失
     service_closed: RPC 请求 %{request_id} 提交前服务已关闭
-  statistics:
-    stream_unavailable: 统计数据流不可用
-    timeout: 统计数据请求在 %{seconds} 秒后超时
+  perpetual_metrics:
+    stream_unavailable: 永续指标数据流不可用
+    timeout: 永续指标请求在 %{seconds} 秒后超时
   transport:
     cancelled: 网络操作已取消
     client_pool: 网络客户端池不可用
@@ -493,18 +493,11 @@ error:
     response_too_large: Solana 钱包 API 响应过大
     server: Solana 钱包 API 返回 HTTP %{status}
     timeout: Solana 钱包 API 请求超时
-  watch_list:
+  watchlist:
     capacity: 自选列表最多只能关注 %{maximum} 个标的
     duplicate_entry: 该标的已在自选列表中
     entry_not_active: 该标的已不在自选列表中
     list_capacity: 自选列表最多支持 %{maximum} 个子列表
-  x:
-    account_changed: X 账户会话已变更
-    closed: X 账户会话已关闭
-    not_ready: X 监控尚未就绪
-    protocol: X API 协议错误：%{detail}
-    server: X API 返回 HTTP %{status}
-    timeout: X API 请求超时
   prediction_market:
     no_markets: 该预测事件没有可交易市场
     timeout: 预测请求在 %{seconds} 秒后超时
@@ -625,7 +618,7 @@ widget:
     market: 行情
     monitoring: 监控
     statistics: 统计
-  coin_market_cap_fear_and_greed_index:
+  fear_and_greed:
     info_history: 每行由指数服务按对应日历日给出：昨天取前一天、上周取 7 天前、上月取上一个日历月的同一天、去年取去年同一天。数据按 UTC 日记录。若上月或去年没有这一天，或该日及之前没有数据，显示横线。
     info_yearly: 由指数服务在过去 365 个日历日（不含今天）的记录中取最高与最低，并显示其发生日期与当时的市场情绪档位。
     last_month: 上月
@@ -644,7 +637,7 @@ widget:
     yearly_high: 年度最高值（%{date}）
     yearly_low: 年度最低值（%{date}）
     yesterday: 昨天
-  cryptocurrency_etf:
+  crypto_etf:
     all: 全部
     asset: ETF 币种
     chart: ETF 图表
@@ -668,7 +661,7 @@ widget:
     choose: 从部件库中选择
     hint: 从部件库中选择一个部件以填充当前面板。
     title: 空白面板
-  financial_calendar:
+  economic_calendar:
     all: 全部
     country: 国家
     day_label: '%{year}年%{month}%{day}日 %{weekday}'
@@ -704,7 +697,7 @@ widget:
       thursday: 星期四
       tuesday: 星期二
       wednesday: 星期三
-  force_order:
+  liquidations:
     audio_disable: 声音关闭
     audio_enable: 声音开启
     audio_threshold: 触发阈值
@@ -767,7 +760,7 @@ widget:
     window_5m: 5m
     window_all: 全部
     window_label: 统计时间窗
-  global_shipping_chokepoint:
+  shipping_chokepoints:
     attribution: © OpenStreetMap 贡献者
     entitlement_required: 当前账户不包含 AIS 船舶数据订阅
     filter:
@@ -954,7 +947,7 @@ widget:
     unknown: 未知
     unrealized_pnl: 未实现盈亏
     value: 价值
-  financial_index:
+  market_indices:
     change: 涨跌
     change_percent: 涨跌幅
     choose: 选择指数
@@ -971,7 +964,7 @@ widget:
       loading: 正在加载指数清单...
       selection_count: '已添加/限额：%{current}/%{limit}'
     table: 表格
-  market_trade:
+  market_trades:
     aggregate_short: 聚合
     aggregate_tooltip: 合并 50ms 内连续同价同向成交
     amount_with_unit: 数量（%{unit}）
@@ -1047,53 +1040,53 @@ widget:
     timeframe: 预测市场时间范围
   descriptions:
     candlestick: 多资产、跨市场覆盖的强大图表
-    coin_market_cap_fear_and_greed_index: CoinMarketCap 加密货币恐惧贪婪指数
-    cryptocurrency_etf: BTC/ETH/SOL/HYPE 现货 ETF 的每日净流向
+    crypto_etf: BTC/ETH/SOL/HYPE 现货 ETF 的每日净流向
+    economic_calendar: 宏观经济与财经事件日历
     ethereum_wallet: 监控 Ethereum 钱包活动
-    financial_calendar: 金融事件日历
-    financial_index: 全球主要经济市场指数指标
-    force_order: Binance 与 OKX 的实时强平订单
-    global_shipping_chokepoint: 战略航运咽喉要道的实时 AIS 船舶位置
+    fear_and_greed: CoinMarketCap 加密货币恐惧贪婪指数
     hyperliquid_wallet: 监控 Hyperliquid 钱包活动
+    liquidations: Binance 与 OKX 的实时强平订单
     long_short_account_ratio: 永续合约多空账户比
-    market_trade: 实时市场成交数据
+    market_indices: 全球主要经济市场指数指标
+    market_trades: 实时市场成交数据
     news: 实时新闻快讯
     open_interest: 永续合约持仓量（基础资产与计价资产）
     order_book: 实时市场挂单数据
     pentagon_pizza_index: 五角大楼附近6家知名披萨店的订购趋势
     prediction_market: Polymarket 与 Hyperliquid 的预测市场行情数据
+    shipping_chokepoints: 战略航运咽喉要道的实时 AIS 船舶位置
     solana_wallet: 监控 Solana 钱包活动
     taker_volume: 永续合约主动买入与卖出量
     top_trader_account_ratio: 大户账户的多空比
     top_trader_position_ratio: 大户持仓的多空比
     volume_heatmap: 多市场的现货成交量热力图
-    watch_list: 挑选并追踪你最在意的标的
-    x: 实时监控 X 账号的帖子
+    watchlist: 挑选并追踪你最在意的标的
+    x_feed: 实时监控 X（Twitter）账号的帖子
   names:
     candlestick: K线图
-    coin_market_cap_fear_and_greed_index: CoinMarketCap 恐惧贪婪指数
-    cryptocurrency_etf: 加密货币 ETF
+    crypto_etf: 加密货币 ETF 资金流
+    economic_calendar: 财经日历
     empty: 空白
     ethereum_wallet: Ethereum 钱包
-    financial_calendar: 财经日历
-    financial_index: 金融指数
-    force_order: 强平订单
-    global_shipping_chokepoint: 全球关键航道
+    fear_and_greed: 恐惧贪婪指数
     hyperliquid_wallet: Hyperliquid 钱包
+    liquidations: 强平订单
     long_short_account_ratio: 多空账户比
-    market_trade: 市场成交
+    market_indices: 市场指数
+    market_trades: 市场成交
     news: 新闻
     open_interest: 持仓量
     order_book: 订单簿
     pentagon_pizza_index: 五角大楼披萨指数
     prediction_market: 预测市场
+    shipping_chokepoints: 全球关键航道
     solana_wallet: Solana 钱包
     taker_volume: 主动买卖量
     top_trader_account_ratio: 大户账户多空比
     top_trader_position_ratio: 大户持仓多空比
     volume_heatmap: 成交量热力图
-    watch_list: 自选列表
-    x: X（Twitter）帖子
+    watchlist: 自选列表
+    x_feed: X（Twitter）动态
   news:
     crypto: 加密货币
     disable_sound: 禁止提示音
@@ -1133,7 +1126,7 @@ widget:
     logged_out: <p align="center">需要注册/登陆后才可以使用</p>
     observed_at: 观测于 %{time}
     refresh_now: 立即重新读取指数
-  perpetual_statistics:
+  perpetual_metrics:
     account_ratio: 账户比
     amount: 数量
     buy_sell_ratio: 买卖比
@@ -1171,7 +1164,7 @@ widget:
     value: 价值
     view_mode: 图表显示模式
     volume: 成交量
-  x:
+  x_feed:
     account_id: 'X 用户 ID：%{id}'
     active: 已激活
     add_account: 增加新账号
@@ -1208,6 +1201,9 @@ widget:
     searching_users: 正在搜索 X 账号
     stream_unavailable: X 推文流尚未连接
     success_title: 成功
+    invalid_search_query: 搜索内容无效
+    protected_account: 无法添加受保护的 X 账号
+    quota_exceeded: 当前订阅等级的 X 账号额度已满
     tweet: '%{author} 的推文，时间 %{time}'
   volume_heatmap:
     choose_venue: 选择市场
@@ -1263,7 +1259,7 @@ widget:
     unavailable: Solana 钱包监控尚未配置或暂不可用
   tab:
     new: 新标签页
-  watch_list:
+  watchlist:
     add: 添加标的
     amplitude: 振幅
     breadth_summary: 涨跌分布
@@ -1343,13 +1339,6 @@ widget:
       traded_quantity: 当日成交量
     window_24h: 24h
     window_session: 当日
-  x_monitor:
-    account_not_found: 未找到该 X 账号
-    authentication_failed: 登录状态已失效，请重新登录
-    invalid_search_query: 搜索内容无效
-    invalid_username: X 用户名无效
-    protected_account: 无法添加受保护的 X 账号
-    quota_exceeded: 当前订阅等级的 X 账号额度已满
 widget_gallery:
   all_sections: 全部
   clear_filters: 清空筛选

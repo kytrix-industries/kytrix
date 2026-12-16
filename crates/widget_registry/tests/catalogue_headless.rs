@@ -21,7 +21,7 @@ use widget::{
 };
 use widget_registry::build_registry;
 
-const PERPETUAL_STATS_IDS: [&str; 5] = [
+const PERPETUAL_METRICS_IDS: [&str; 5] = [
     "kytrix.open_interest",
     "kytrix.top_trader_account_ratio",
     "kytrix.top_trader_position_ratio",
@@ -55,20 +55,20 @@ fn catalogue_registers_all_23_active_widgets_and_matches_crates_on_disk() {
         match desc.instrument_role {
             InstrumentRole::Follow(spec) => {
                 tabbed_count += 1;
-                if PERPETUAL_STATS_IDS.contains(&desc.id.as_str()) {
+                if PERPETUAL_METRICS_IDS.contains(&desc.id.as_str()) {
                     assert_eq!(spec.kind_filter, InstrumentKindFilter::PerpetualOnly);
                 }
             }
             InstrumentRole::PublishOnly(_) => {
                 publish_only_count += 1;
-                assert_eq!(desc.id.as_str(), "kytrix.watch_list");
+                assert_eq!(desc.id.as_str(), "kytrix.watchlist");
             }
             InstrumentRole::None => {
                 none_count += 1;
             }
         }
-        let crate_name = if PERPETUAL_STATS_IDS.contains(&desc.id.as_str()) {
-            "perpetual_statistics".to_owned()
+        let crate_name = if PERPETUAL_METRICS_IDS.contains(&desc.id.as_str()) {
+            "perpetual_metrics".to_owned()
         } else {
             desc.id
                 .as_str()
@@ -221,8 +221,8 @@ fn all_23_widgets_mount_render_switch_theme_and_locale_and_settle_idle_headlessl
 fn plain_widgets_omit_default_chrome_title_and_split_headers_preserve_left_right_geometry() {
     let i18n = i18n_locales::embedded();
     let split_header_ids = [
-        "kytrix.financial_index",
-        "kytrix.global_shipping_chokepoint",
+        "kytrix.market_indices",
+        "kytrix.shipping_chokepoints",
         "kytrix.volume_heatmap",
         "kytrix.prediction_market",
     ];

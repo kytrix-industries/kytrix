@@ -36,13 +36,6 @@ use ui::{
     theme::MarketColorScheme,
     tree::NodeId,
 };
-use volume_heatmap::{
-    DEFAULT_ATTEMPT_TIMEOUT, DEFAULT_REFRESH_INTERVAL, HeatmapTiming, MAX_TICKERS_PER_ROUTE,
-    MAX_TILE_LIMIT, PriceDirection, RouteTickerAnswer, VolumeHeatmapConfig, VolumeHeatmapError,
-    VolumeHeatmapWidget, combine_venue_snapshots, format_compact_notional, format_countdown,
-    format_integer_grouped, is_excluded_base, parse_venue_spot_snapshot, spot_readable_venues,
-    spot_routes_of, venue_brand_icon,
-};
 use widget::{
     identity::PaneId,
     pane::{SplitPlacement, StageEnv},
@@ -58,6 +51,13 @@ use widget::{
         assert_not_contains_text, assert_region_changed, assert_region_non_uniform,
         find_node_by_a11y,
     },
+};
+use widget_volume_heatmap::{
+    DEFAULT_ATTEMPT_TIMEOUT, DEFAULT_REFRESH_INTERVAL, HeatmapTiming, MAX_TICKERS_PER_ROUTE,
+    MAX_TILE_LIMIT, PriceDirection, RouteTickerAnswer, VolumeHeatmapConfig, VolumeHeatmapError,
+    VolumeHeatmapWidget, combine_venue_snapshots, format_compact_notional, format_countdown,
+    format_integer_grouped, is_excluded_base, parse_venue_spot_snapshot, spot_readable_venues,
+    spot_routes_of, venue_brand_icon,
 };
 
 const ALL_TICKERS_CAPS: CapabilitySet = CapabilitySet::EMPTY
@@ -1348,10 +1348,10 @@ fn fresh_mount_defaults_empty_multiselect_cache_reuse_and_uncheck_zero_http() {
     let _refresh_btn = find_node_by_a11y(
         harness.window(),
         accesskit::Role::Button,
-        "Refresh the volume heat map now",
+        "Refresh the volume heatmap now",
     )
     .expect("refresh button");
-    harness.click_a11y(accesskit::Role::Button, "Refresh the volume heat map now");
+    harness.click_a11y(accesskit::Role::Button, "Refresh the volume heatmap now");
     harness.pump_frames(3, 16.6);
     assert_eq!(rig.total_spot_fetches(), 0);
 
@@ -1482,7 +1482,7 @@ fn manual_and_timer_refresh_strict_consistency_failure_and_timeout_recovery() {
     let b_manual = rig.fetch_count(&rig.binance_spot);
     let o_manual = rig.fetch_count(&rig.okx_spot);
     rig.set_route_error(rig.okx_spot.clone(), MarketError::ServiceClosed);
-    harness.click_a11y(accesskit::Role::Button, "Refresh the volume heat map now");
+    harness.click_a11y(accesskit::Role::Button, "Refresh the volume heatmap now");
     harness.pump_until(Duration::from_secs(3), |h| {
         h.visible_texts().iter().any(|t| t.contains("Retry"))
     });
