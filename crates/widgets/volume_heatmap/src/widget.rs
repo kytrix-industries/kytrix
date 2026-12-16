@@ -1,10 +1,11 @@
 use std::{cell::RefCell, rc::Rc, sync::Arc};
 
+use ahash::AHashMap;
 use market_model::{CatalogReader, MarketDataSource, VenueId, VenueRoute};
 use smol_str::SmolStr;
 use ui::{
     kit::icon::IconName,
-    math::{LogicalPoint, LogicalSize, px},
+    math::{LogicalPoint, LogicalRect},
     tree::NodeId,
 };
 use widget::prelude::*;
@@ -12,18 +13,21 @@ use widget::prelude::*;
 use crate::{
     config::VolumeHeatmapConfig,
     model::{
-        HeatmapTile, HeatmapTiming, VolumeHeatmapError, VolumeHeatmapWarm, format_countdown,
-        readable_venues, routes_of, supported_markets_description, unix_millis_now,
+        HeatmapTile, HeatmapTiming, VenueSpotSnapshot, VolumeHeatmapError, VolumeHeatmapWarm,
+        format_countdown, spot_readable_venues, spot_routes_of, supported_markets_description,
+        unix_millis_now,
     },
     render::{
-        BodyHandles, BodyRenderState, ToolbarHandles, ToolbarRenderState, UiAction, UiActionQueue,
-        clear_children_and_layout_cache, render_body, render_toolbar, update_countdown_text,
+        BodyHandles, BodySyncState, HeatmapHoverCard, ToolbarHandles, ToolbarSyncState, UiAction,
+        UiActionQueue, clear_children_and_layout_cache, mount_body, mount_toolbar,
+        refresh_body_theme_or_locale, sync_body, sync_toolbar, update_countdown_text,
         update_hover_in_place,
     },
     service::{VolumeHeatmapEvent, VolumeHeatmapService},
 };
 
-const ERROR_BANNER_ALLOWANCE_PX: f32 = 42.0;
+const GEOMETRY_EPSILON_PX: f32 = 0.5;
+const POINTER_MOVE_EPSILON_PX: f32 = 1.0;
 
 pub struct VolumeHeatmapWidget {
     body_slot: NodeId,
@@ -35,8 +39,11 @@ pub struct VolumeHeatmapWidget {
     timing: HeatmapTiming,
     service: Option<VolumeHeatmapService>,
     venues: Vec<VenueId>,
-    active_venue: Option<VenueId>,
-    active_routes: Vec<VenueRoute>,
+    active_venues: Vec<VenueId>,
+    active_routes: Vec<(VenueId, Vec<VenueRoute>)>,
+    last_venue_routes: AHashMap<VenueId, Vec<VenueRoute>>,
+    venue_cache: AHashMap<VenueId, Arc<VenueSpotSnapshot>>,
+    poll_started: bool,
     tiles: Arc<[HeatmapTile]>,
     has_loaded_snapshot: bool,
     is_loading: bool,
@@ -48,11 +55,12 @@ pub struct VolumeHeatmapWidget {
     pointer_world: Option<LogicalPoint>,
     toolbar_handles: ToolbarHandles,
     body_handles: BodyHandles,
+    hover_card: HeatmapHoverCard,
     actions: UiActionQueue,
     last_host_catalog_gen: u64,
     last_catalog_gen: Option<u64>,
-    last_viewport: LogicalSize,
-    last_body_size: LogicalSize,
+    last_body_rect: Option<LogicalRect>,
+    last_header_width: Option<f32>,
     pending_config_dirty: bool,
     toolbar_dirty: bool,
     body_dirty: bool,
@@ -79,24 +87,57 @@ impl VolumeHeatmapWidget {
         }
     }
 
-    fn estimate_body_size(&self, ctx: &WidgetContext<'_>) -> LogicalSize {
-        let viewport = ctx.ui.window.viewport();
-        if viewport == self.last_viewport
-            && let Some(geom) = ctx.ui.window.node_geometry(self.body_slot)
-            && geom.world_rect.size.width.value() > 16.0
-            && geom.world_rect.size.height.value() > 16.0
-        {
-            return geom.world_rect.size;
+    fn clear_hover_state(&mut self, ctx: &mut WidgetContext<'_>) {
+        self.hovered = None;
+        self.pointer_world = None;
+        self.hover_card.hide(ctx.ui.window, &ctx.ui.theme);
+        self.body_handles.treemap_pool.set_hovered(
+            ctx.ui.window,
+            &ctx.ui.theme,
+            &self.body_handles.treemap_items,
+            None,
+        );
+    }
+
+    fn enter_waiting_for_market(&mut self, ctx: &mut WidgetContext<'_>) {
+        if let Some(service) = self.service.as_mut() {
+            service.stop();
         }
-        let header_h = ctx.ui.theme.chrome.pane_header.value() + 1.0;
-        let banner_h = if self.has_loaded_snapshot && self.last_error.is_some() {
-            ERROR_BANNER_ALLOWANCE_PX
-        } else {
-            0.0
-        };
-        let w = (viewport.width.value() - 2.0).max(16.0);
-        let h = (viewport.height.value() - header_h - banner_h - 2.0).max(16.0);
-        LogicalSize::new(px(w), px(h))
+        self.poll_started = false;
+        self.awaiting_market = true;
+        self.active_venues.clear();
+        self.active_routes.clear();
+        self.last_venue_routes.clear();
+        self.venue_cache.clear();
+        self.is_loading = false;
+        self.last_error = None;
+        self.next_refresh_at_ms = None;
+        self.countdown_text = None;
+        self.tiles = Arc::from([]);
+        self.has_loaded_snapshot = false;
+        self.clear_hover_state(ctx);
+        self.toolbar_dirty = true;
+        self.body_dirty = true;
+        self.sync_surface_status(ctx);
+    }
+
+    fn enter_empty_selection(&mut self, ctx: &mut WidgetContext<'_>) {
+        if let Some(service) = self.service.as_mut() {
+            service.stop();
+        }
+        self.poll_started = false;
+        self.active_venues.clear();
+        self.active_routes.clear();
+        self.is_loading = false;
+        self.last_error = None;
+        self.next_refresh_at_ms = None;
+        self.countdown_text = None;
+        self.tiles = Arc::from([]);
+        self.has_loaded_snapshot = false;
+        self.clear_hover_state(ctx);
+        self.toolbar_dirty = true;
+        self.body_dirty = true;
+        self.sync_surface_status(ctx);
     }
 
     fn reconcile_catalog(&mut self, ctx: &mut WidgetContext<'_>, mark_dirty_now: bool) {
@@ -105,40 +146,41 @@ impl VolumeHeatmapWidget {
         self.last_catalog_gen = self.catalog.as_ref().map(|c| c.snapshot().generation());
 
         let (Some(catalog), Some(_market)) = (self.catalog.clone(), self.market.as_ref()) else {
-            self.enter_waiting_for_market(ctx, false, mark_dirty_now);
+            self.enter_waiting_for_market(ctx);
             return;
         };
 
         let snapshot = catalog.snapshot();
-        let venues = readable_venues(&snapshot);
+        let venues = spot_readable_venues(&snapshot);
         if venues.is_empty() {
             self.venues = venues;
-            self.enter_waiting_for_market(ctx, false, mark_dirty_now);
+            self.enter_waiting_for_market(ctx);
             return;
         }
 
+        let was_awaiting = self.awaiting_market;
         let venues_changed = self.venues != venues;
         self.venues = venues;
         self.awaiting_market = false;
 
-        let mut config_changed = false;
-        if self
-            .config
-            .venue
-            .is_some_and(|venue| !self.venues.contains(&venue))
-        {
-            self.config.venue = None;
-            config_changed = true;
-        }
-        let venue = match self.config.venue {
-            Some(venue) => venue,
-            None => {
-                let first = self.venues[0];
-                self.config.venue = Some(first);
-                config_changed = true;
-                first
+        self.venue_cache.retain(|v, _| self.venues.contains(v));
+        self.last_venue_routes
+            .retain(|v, _| self.venues.contains(v));
+        for &v in &self.venues {
+            let routes = spot_routes_of(&snapshot, v);
+            let routes_changed = self
+                .last_venue_routes
+                .get(&v)
+                .is_some_and(|prev| prev != &routes);
+            if routes_changed {
+                self.venue_cache.remove(&v);
             }
-        };
+            self.last_venue_routes.insert(v, routes);
+        }
+
+        let before_len = self.config.venues.len();
+        self.config.venues.retain(|v| self.venues.contains(v));
+        let config_changed = self.config.venues.len() != before_len;
         if config_changed {
             if mark_dirty_now {
                 ctx.mark_config_dirty();
@@ -147,75 +189,66 @@ impl VolumeHeatmapWidget {
             }
         }
 
-        let routes = routes_of(&snapshot, venue);
-        if routes.is_empty() {
-            self.enter_waiting_for_market(ctx, false, mark_dirty_now);
-            return;
-        }
-
-        let target_changed = self.active_venue != Some(venue) || self.active_routes != routes;
-        if venues_changed || config_changed {
+        if venues_changed || config_changed || was_awaiting {
             self.toolbar_dirty = true;
         }
 
-        if target_changed {
-            self.active_venue = Some(venue);
-            self.active_routes = routes;
+        if self.config.venues.is_empty() {
+            self.enter_empty_selection(ctx);
+            return;
+        }
+
+        let route_map: Vec<(VenueId, Vec<VenueRoute>)> = self
+            .config
+            .venues
+            .iter()
+            .map(|&v| (v, spot_routes_of(&snapshot, v)))
+            .collect();
+
+        if was_awaiting
+            || !self.poll_started
+            || self.active_venues != self.config.venues
+            || self.active_routes != route_map
+        {
+            self.active_venues = self.config.venues.clone();
+            self.active_routes = route_map;
             self.last_error = None;
-            if self.has_loaded_snapshot && self.config.venue != Some(venue) {
-                self.tiles = Arc::from([]);
-                self.has_loaded_snapshot = false;
-                self.hovered = None;
+            if config_changed {
+                self.clear_hover_state(ctx);
             }
-            self.start_active_poll(ctx);
+            self.start_active_poll(ctx, true);
         }
     }
 
-    fn enter_waiting_for_market(
-        &mut self,
-        ctx: &mut WidgetContext<'_>,
-        clear_config_venue: bool,
-        mark_dirty_now: bool,
-    ) {
-        if let Some(service) = self.service.as_mut() {
-            service.stop();
-        }
-        self.awaiting_market = true;
-        self.active_venue = None;
-        self.active_routes.clear();
-        self.is_loading = false;
-        self.last_error = None;
-        self.next_refresh_at_ms = None;
-        self.countdown_text = None;
-        self.hovered = None;
-        self.tiles = Arc::from([]);
-        self.has_loaded_snapshot = false;
-        if clear_config_venue && self.config.venue.take().is_some() {
-            if mark_dirty_now {
-                ctx.mark_config_dirty();
-            } else {
-                self.pending_config_dirty = true;
-            }
-        }
-        self.toolbar_dirty = true;
-        self.body_dirty = true;
-        self.sync_surface_status(ctx);
-    }
-
-    fn start_active_poll(&mut self, ctx: &mut WidgetContext<'_>) {
+    fn start_active_poll(&mut self, ctx: &mut WidgetContext<'_>, use_cache: bool) {
         self.ensure_service(ctx);
-        let (Some(venue), Some(service)) = (self.active_venue, self.service.as_mut()) else {
+        let Some(service) = self.service.as_mut() else {
             return;
         };
-        let routes = self.active_routes.clone();
-        if routes.is_empty() {
+        if self.active_venues.is_empty() || self.active_routes.is_empty() {
             return;
         }
-        self.is_loading = true;
+        let cache = if use_cache {
+            self.venue_cache.clone()
+        } else {
+            AHashMap::new()
+        };
+        let all_cached = self
+            .active_venues
+            .iter()
+            .all(|venue| cache.contains_key(venue));
+        self.poll_started = true;
         self.last_error = None;
-        self.next_refresh_at_ms = None;
-        self.countdown_text = None;
-        service.start_venue(venue, routes);
+        if !all_cached {
+            self.is_loading = true;
+            self.next_refresh_at_ms = None;
+            self.countdown_text = None;
+        }
+        service.start_venues(
+            self.active_venues.clone(),
+            self.active_routes.clone(),
+            cache,
+        );
         self.toolbar_dirty = true;
         self.sync_surface_status(ctx);
     }
@@ -229,6 +262,11 @@ impl VolumeHeatmapWidget {
                     )))
                     .with_icon(Some(IconName::Info));
             ctx.set_status(WidgetStatusState::Waiting(notice), false);
+            return;
+        }
+
+        if self.config.venues.is_empty() {
+            ctx.set_status(WidgetStatusState::Ready, true);
             return;
         }
 
@@ -257,8 +295,8 @@ impl VolumeHeatmapWidget {
         };
         for event in events {
             match event {
-                VolumeHeatmapEvent::Loading { venue } => {
-                    if self.active_venue != Some(venue) || self.awaiting_market {
+                VolumeHeatmapEvent::Loading { venues } => {
+                    if self.active_venues != venues || self.awaiting_market {
                         continue;
                     }
                     self.is_loading = true;
@@ -268,38 +306,37 @@ impl VolumeHeatmapWidget {
                     self.sync_surface_status(ctx);
                 }
                 VolumeHeatmapEvent::Snapshot {
-                    venue,
+                    venues,
                     tiles,
+                    venue_cache,
                     next_refresh_at_ms,
                 } => {
-                    if self.active_venue != Some(venue) || self.awaiting_market {
+                    if self.active_venues != venues || self.awaiting_market {
                         continue;
                     }
                     let tiles_changed =
                         self.tiles.as_ref() != tiles.as_ref() || !self.has_loaded_snapshot;
                     let had_error = self.last_error.is_some();
                     self.tiles = tiles;
+                    self.venue_cache = venue_cache;
                     self.has_loaded_snapshot = true;
                     self.is_loading = false;
                     self.last_error = None;
                     self.next_refresh_at_ms = Some(next_refresh_at_ms);
                     let remaining_ms = next_refresh_at_ms.saturating_sub(unix_millis_now());
                     self.countdown_text = Some(format_countdown(remaining_ms));
-                    if tiles_changed {
-                        self.hovered = self.hovered.filter(|&idx| idx < self.tiles.len());
-                        self.body_dirty = true;
-                    }
-                    if had_error {
+                    if tiles_changed || had_error {
+                        self.clear_hover_state(ctx);
                         self.body_dirty = true;
                     }
                     self.toolbar_dirty = true;
                     self.sync_surface_status(ctx);
                 }
                 VolumeHeatmapEvent::CountdownTick {
-                    venue,
+                    venues,
                     remaining_ms,
                 } => {
-                    if self.active_venue != Some(venue)
+                    if self.active_venues != venues
                         || self.awaiting_market
                         || self.is_loading
                         || self.last_error.is_some()
@@ -311,8 +348,8 @@ impl VolumeHeatmapWidget {
                         self.countdown_text = Some(next_label.clone());
                         if !self.toolbar_dirty
                             && !update_countdown_text(
-                                &mut ctx.ui,
-                                &self.toolbar_handles,
+                                ctx.ui.window,
+                                &mut self.toolbar_handles,
                                 &next_label,
                             )
                         {
@@ -320,12 +357,12 @@ impl VolumeHeatmapWidget {
                         }
                     }
                 }
-                VolumeHeatmapEvent::Failed { venue, error } => {
-                    if self.active_venue != Some(venue) || self.awaiting_market {
+                VolumeHeatmapEvent::Failed { venues, error } => {
+                    if self.active_venues != venues || self.awaiting_market {
                         continue;
                     }
                     if error.is_catalog_not_loaded() {
-                        self.enter_waiting_for_market(ctx, false, true);
+                        self.enter_waiting_for_market(ctx);
                         continue;
                     }
                     self.is_loading = false;
@@ -333,56 +370,64 @@ impl VolumeHeatmapWidget {
                     self.countdown_text = None;
                     self.last_error = Some(error);
                     self.toolbar_dirty = true;
-                    if self.has_loaded_snapshot {
-                        self.body_dirty = true;
-                    }
                     self.sync_surface_status(ctx);
                 }
             }
         }
     }
 
-    fn handle_select_venue(&mut self, idx: usize, ctx: &mut WidgetContext<'_>) {
-        let Some(&venue) = self.venues.get(idx) else {
-            self.toolbar_dirty = true;
-            return;
-        };
-        if self.active_venue == Some(venue) && self.config.venue == Some(venue) {
+    fn handle_select_venues(&mut self, indices: Vec<usize>, ctx: &mut WidgetContext<'_>) {
+        if self.awaiting_market {
             self.toolbar_dirty = true;
             return;
         }
-        self.config.venue = Some(venue);
+        let mut next_venues: Vec<VenueId> = indices
+            .into_iter()
+            .filter_map(|idx| self.venues.get(idx).copied())
+            .collect();
+        next_venues.sort_unstable();
+        next_venues.dedup();
+        if next_venues == self.config.venues {
+            return;
+        }
+        self.config.venues = next_venues;
         ctx.mark_config_dirty();
 
+        if self.config.venues.is_empty() {
+            self.enter_empty_selection(ctx);
+            return;
+        }
+
         let Some(catalog) = self.catalog.clone() else {
-            self.enter_waiting_for_market(ctx, false, true);
+            self.enter_waiting_for_market(ctx);
             return;
         };
         let snapshot = catalog.snapshot();
-        let routes = routes_of(&snapshot, venue);
-        if routes.is_empty() {
-            self.enter_waiting_for_market(ctx, false, true);
+        let route_map: Vec<(VenueId, Vec<VenueRoute>)> = self
+            .config
+            .venues
+            .iter()
+            .map(|&v| (v, spot_routes_of(&snapshot, v)))
+            .collect();
+        if route_map.iter().any(|(_, routes)| routes.is_empty()) {
+            self.reconcile_catalog(ctx, true);
             return;
         }
 
-        self.active_venue = Some(venue);
-        self.active_routes = routes;
-        self.tiles = Arc::from([]);
-        self.has_loaded_snapshot = false;
-        self.hovered = None;
-        self.pointer_world = None;
+        self.active_venues = self.config.venues.clone();
+        self.active_routes = route_map;
         self.last_error = None;
-        self.body_dirty = true;
+        self.clear_hover_state(ctx);
         self.toolbar_dirty = true;
-        self.start_active_poll(ctx);
+        self.start_active_poll(ctx, true);
     }
 
     fn handle_manual_refresh(&mut self, ctx: &mut WidgetContext<'_>) {
-        if self.awaiting_market || self.is_loading || self.active_venue.is_none() {
+        if self.awaiting_market || self.is_loading || self.active_venues.is_empty() {
             return;
         }
         if self.last_error.is_some() {
-            self.start_active_poll(ctx);
+            self.start_active_poll(ctx, false);
             return;
         }
         let queued = self
@@ -395,47 +440,76 @@ impl VolumeHeatmapWidget {
             self.toolbar_dirty = true;
             self.sync_surface_status(ctx);
         } else {
-            self.start_active_poll(ctx);
+            self.start_active_poll(ctx, false);
+        }
+    }
+
+    fn apply_body_geometry(&mut self, rect: LogicalRect, ctx: &mut WidgetContext<'_>) -> bool {
+        if !rect.is_finite() || rect.size.width.0 <= 1.0 || rect.size.height.0 <= 1.0 {
+            return false;
+        }
+        let (origin_changed, size_changed) = match self.last_body_rect {
+            Some(prev) => (
+                (prev.origin.x.0 - rect.origin.x.0).abs() > GEOMETRY_EPSILON_PX
+                    || (prev.origin.y.0 - rect.origin.y.0).abs() > GEOMETRY_EPSILON_PX,
+                (prev.size.width.0 - rect.size.width.0).abs() > GEOMETRY_EPSILON_PX
+                    || (prev.size.height.0 - rect.size.height.0).abs() > GEOMETRY_EPSILON_PX,
+            ),
+            None => (false, true),
+        };
+        if !origin_changed && !size_changed {
+            return false;
+        }
+        self.last_body_rect = Some(rect);
+        self.clear_hover_state(ctx);
+        if size_changed {
+            self.body_dirty = true;
+        }
+        true
+    }
+
+    fn apply_header_width(&mut self, width: f32) {
+        if !width.is_finite() || width <= 1.0 {
+            return;
+        }
+        if self
+            .last_header_width
+            .is_none_or(|prev| (prev - width).abs() > GEOMETRY_EPSILON_PX)
+        {
+            self.last_header_width = Some(width);
+            self.toolbar_dirty = true;
         }
     }
 
     fn flush_toolbar(&mut self, ctx: &mut WidgetContext<'_>) {
         let refresh_disabled =
-            self.awaiting_market || self.is_loading || self.active_venue.is_none();
-        let state = ToolbarRenderState {
+            self.awaiting_market || self.config.venues.is_empty() || self.is_loading;
+        let state = ToolbarSyncState {
             venues: &self.venues,
-            selected_venue: self.active_venue.or(self.config.venue),
+            selected_venues: &self.config.venues,
             awaiting_market: self.awaiting_market,
             refresh_disabled,
+            header_width: self.last_header_width.unwrap_or(0.0),
             countdown_text: self.countdown_text.as_ref(),
             actions: &self.actions,
             dispatcher: &ctx.host.dispatcher,
             lang: &ctx.host.language,
         };
-        render_toolbar(
-            &mut ctx.ui,
-            self.header_slots,
-            &mut self.toolbar_handles,
-            &state,
-        );
+        sync_toolbar(&mut ctx.ui, &mut self.toolbar_handles, &state);
         self.toolbar_dirty = false;
     }
 
     fn flush_body(&mut self, ctx: &mut WidgetContext<'_>) {
-        let size = self.estimate_body_size(ctx);
-        self.last_viewport = ctx.ui.window.viewport();
-        self.last_body_size = size;
-        let state = BodyRenderState {
+        let state = BodySyncState {
             tiles: &self.tiles,
+            awaiting_market: self.awaiting_market,
+            selected_empty: self.config.venues.is_empty(),
             has_loaded_snapshot: self.has_loaded_snapshot,
             hovered: self.hovered,
-            pointer_world: self.pointer_world,
-            treemap_size: size,
-            actions: &self.actions,
-            dispatcher: &ctx.host.dispatcher,
+            body_size: self.last_body_rect.map(|r| r.size),
             lang: &ctx.host.language,
         };
-        render_body(&mut ctx.ui, self.body_slot, &mut self.body_handles, &state);
+        sync_body(&mut ctx.ui, &mut self.body_handles, &state);
         self.body_dirty = false;
     }
 }
@@ -475,20 +549,92 @@ impl Widget for VolumeHeatmapWidget {
         };
 
         let mut config = init.config;
-        let (warm_venue, warm_tiles, warm_next_refresh_ms, has_warm) = match init.warm {
-            Some(warm) if warm.venue == config.venue || config.venue.is_none() => {
-                if config.venue.is_none() {
-                    config.venue = warm.venue;
+        config.normalize();
+
+        let (warm_cache, warm_tiles, warm_next_refresh_ms, has_warm) = match init.warm {
+            Some(mut warm) => {
+                warm.venues.sort_unstable();
+                warm.venues.dedup();
+                if warm.venues == config.venues && !config.venues.is_empty() {
+                    let has_data = !warm.tiles.is_empty()
+                        || config
+                            .venues
+                            .iter()
+                            .all(|v| warm.venue_cache.contains_key(v));
+                    (
+                        warm.venue_cache,
+                        warm.tiles,
+                        warm.next_refresh_at_ms,
+                        has_data,
+                    )
+                } else {
+                    (AHashMap::new(), Arc::from([]), None, false)
                 }
-                let has_data = !warm.tiles.is_empty() || warm.venue.is_some();
-                (warm.venue, warm.tiles, warm.next_refresh_at_ms, has_data)
             }
-            _ => (None, Arc::from([]), None, false),
+            None => (AHashMap::new(), Arc::from([]), None, false),
         };
         let countdown_text = warm_next_refresh_ms
             .map(|deadline| format_countdown(deadline.saturating_sub(unix_millis_now())));
 
+        let actions: UiActionQueue = Rc::new(RefCell::new(Vec::new()));
+
+        let q_body = Rc::clone(&actions);
+        let d_body = ctx.host.dispatcher.clone();
+        ctx.ui
+            .window
+            .on_layout_change(init.body_slot, move |geom, _| {
+                q_body
+                    .borrow_mut()
+                    .push(UiAction::BodyGeometryChanged(geom.world_rect));
+                d_body.wake();
+            });
+
+        let q_header = Rc::clone(&actions);
+        let d_header = ctx.host.dispatcher.clone();
+        ctx.ui
+            .window
+            .on_layout_change(init.header_slot, move |geom, _| {
+                q_header
+                    .borrow_mut()
+                    .push(UiAction::HeaderWidthChanged(geom.world_rect.size.width.0));
+                d_header.wake();
+            });
+
+        let last_body_rect = ctx
+            .ui
+            .window
+            .node_geometry(init.body_slot)
+            .map(|g| g.world_rect)
+            .filter(|r| r.is_finite() && r.size.width.0 > 1.0 && r.size.height.0 > 1.0);
+        let last_header_width = ctx
+            .ui
+            .window
+            .node_geometry(init.header_slot)
+            .map(|g| g.world_rect.size.width.0)
+            .filter(|w| w.is_finite() && *w > 1.0);
+
         let header_slots = mount_split_header(&mut ctx.ui, init.header_slot);
+        let init_toolbar_state = ToolbarSyncState {
+            venues: &[],
+            selected_venues: &config.venues,
+            awaiting_market: false,
+            refresh_disabled: true,
+            header_width: last_header_width.unwrap_or(0.0),
+            countdown_text: countdown_text.as_ref(),
+            actions: &actions,
+            dispatcher: &ctx.host.dispatcher,
+            lang: &ctx.host.language,
+        };
+        let toolbar_handles = mount_toolbar(&mut ctx.ui, header_slots, &init_toolbar_state);
+        let body_handles = mount_body(
+            &mut ctx.ui,
+            init.body_slot,
+            &actions,
+            &ctx.host.dispatcher,
+            &ctx.host.language,
+        );
+        let hover_card = HeatmapHoverCard::mount(&mut ctx.ui);
+
         let mut widget = Self {
             body_slot: init.body_slot,
             header_slot: init.header_slot,
@@ -499,8 +645,11 @@ impl Widget for VolumeHeatmapWidget {
             timing,
             service,
             venues: Vec::new(),
-            active_venue: warm_venue,
+            active_venues: Vec::new(),
             active_routes: Vec::new(),
+            last_venue_routes: AHashMap::new(),
+            venue_cache: warm_cache,
+            poll_started: false,
             tiles: warm_tiles,
             has_loaded_snapshot: has_warm,
             is_loading: false,
@@ -510,13 +659,14 @@ impl Widget for VolumeHeatmapWidget {
             countdown_text,
             hovered: None,
             pointer_world: None,
-            toolbar_handles: ToolbarHandles::default(),
-            body_handles: BodyHandles::default(),
-            actions: Rc::new(RefCell::new(Vec::new())),
+            toolbar_handles,
+            body_handles,
+            hover_card,
+            actions,
             last_host_catalog_gen: ctx.host.catalog.generation(),
             last_catalog_gen: None,
-            last_viewport: LogicalSize::ZERO,
-            last_body_size: LogicalSize::ZERO,
+            last_body_rect,
+            last_header_width,
             pending_config_dirty: false,
             toolbar_dirty: true,
             body_dirty: true,
@@ -526,6 +676,9 @@ impl Widget for VolumeHeatmapWidget {
         widget.sync_surface_status(ctx);
         widget.flush_toolbar(ctx);
         widget.flush_body(ctx);
+        if widget.last_body_rect.is_none() {
+            ctx.host.dispatcher.wake();
+        }
         widget
     }
 
@@ -550,8 +703,8 @@ impl Widget for VolumeHeatmapWidget {
 
         self.drain_service_events(ctx);
 
-        let prev_hovered = self.hovered;
         let mut hover_dirty = false;
+        let mut geom_cleared_hover = false;
 
         loop {
             let pending: Vec<UiAction> = std::mem::take(&mut *self.actions.borrow_mut());
@@ -560,23 +713,32 @@ impl Widget for VolumeHeatmapWidget {
             }
             for action in pending {
                 match action {
-                    UiAction::SelectVenue(idx) => {
-                        self.handle_select_venue(idx, ctx);
+                    UiAction::SelectVenues(indices) => {
+                        self.handle_select_venues(indices, ctx);
                     }
                     UiAction::ManualRefresh => {
                         self.handle_manual_refresh(ctx);
                     }
                     UiAction::HoverTile(idx) => {
-                        let valid = idx.filter(|&i| i < self.tiles.len());
+                        let valid = idx.filter(|&i| {
+                            i < self.tiles.len()
+                                && self
+                                    .body_handles
+                                    .treemap_pool
+                                    .fitted()
+                                    .iter()
+                                    .any(|ft| ft.index == i)
+                        });
                         if self.hovered != valid {
                             self.hovered = valid;
                             hover_dirty = true;
+                            geom_cleared_hover = false;
                         }
                     }
                     UiAction::PointerMove(pos) => {
                         let moved_enough = self.pointer_world.is_none_or(|prev| {
-                            (prev.x.value() - pos.x.value()).abs() > 1.0
-                                || (prev.y.value() - pos.y.value()).abs() > 1.0
+                            (prev.x.0 - pos.x.0).abs() > POINTER_MOVE_EPSILON_PX
+                                || (prev.y.0 - pos.y.0).abs() > POINTER_MOVE_EPSILON_PX
                         });
                         if moved_enough {
                             self.pointer_world = Some(pos);
@@ -591,38 +753,60 @@ impl Widget for VolumeHeatmapWidget {
                             hover_dirty = true;
                         }
                     }
+                    UiAction::BodyGeometryChanged(rect) => {
+                        if self.apply_body_geometry(rect, ctx) {
+                            hover_dirty = false;
+                            geom_cleared_hover = true;
+                        }
+                    }
+                    UiAction::HeaderWidthChanged(width) => {
+                        self.apply_header_width(width);
+                    }
                 }
             }
         }
 
-        let current_viewport = ctx.ui.window.viewport();
-        if current_viewport != self.last_viewport {
-            self.toolbar_dirty = true;
-            self.body_dirty = true;
-        } else if !self.body_dirty
-            && self.has_loaded_snapshot
-            && let Some(geom) = ctx.ui.window.node_geometry(self.body_slot)
+        if let Some(geom) = ctx.ui.window.node_geometry(self.body_slot)
+            && self.apply_body_geometry(geom.world_rect, ctx)
         {
-            let actual = geom.world_rect.size;
-            let dw = (actual.width.value() - self.last_body_size.width.value()).abs();
-            let dh = (actual.height.value() - self.last_body_size.height.value()).abs();
-            if actual.width.value() > 16.0 && actual.height.value() > 16.0 && (dw > 1.0 || dh > 1.0)
-            {
-                self.body_dirty = true;
-            }
+            hover_dirty = false;
+            geom_cleared_hover = true;
+        }
+        if let Some(geom) = ctx.ui.window.node_geometry(self.header_slot) {
+            self.apply_header_width(geom.world_rect.size.width.0);
         }
 
         if self.toolbar_dirty {
             self.flush_toolbar(ctx);
         }
+        let was_body_dirty = self.body_dirty;
         if self.body_dirty {
             self.flush_body(ctx);
-        } else if hover_dirty {
+            if self.hovered.is_some_and(|idx| {
+                !self
+                    .body_handles
+                    .treemap_pool
+                    .fitted()
+                    .iter()
+                    .any(|ft| ft.index == idx)
+            }) {
+                self.hovered = None;
+                self.pointer_world = None;
+                self.hover_card.hide(ctx.ui.window, &ctx.ui.theme);
+                self.body_handles.treemap_pool.set_hovered(
+                    ctx.ui.window,
+                    &ctx.ui.theme,
+                    &self.body_handles.treemap_items,
+                    None,
+                );
+            }
+        }
+        if !geom_cleared_hover && (hover_dirty || (was_body_dirty && self.hovered.is_some())) {
             update_hover_in_place(
                 &mut ctx.ui,
-                &self.body_handles,
+                &mut self.body_handles,
+                &mut self.hover_card,
                 &self.tiles,
-                prev_hovered,
                 self.hovered,
                 self.pointer_world,
                 &ctx.host.language,
@@ -633,8 +817,8 @@ impl Widget for VolumeHeatmapWidget {
     fn retry(&mut self, ctx: &mut WidgetContext<'_>) {
         self.last_error = None;
         self.reconcile_catalog(ctx, true);
-        if !self.awaiting_market && self.active_venue.is_some() {
-            self.start_active_poll(ctx);
+        if !self.awaiting_market && !self.active_venues.is_empty() {
+            self.start_active_poll(ctx, false);
         }
         self.sync_surface_status(ctx);
         self.flush_toolbar(ctx);
@@ -645,8 +829,26 @@ impl Widget for VolumeHeatmapWidget {
         self.sync_surface_status(ctx);
         ctx.surface
             .refresh_presentation(&mut ctx.ui, &ctx.host.language);
-        self.flush_toolbar(ctx);
+        let refresh_disabled =
+            self.awaiting_market || self.config.venues.is_empty() || self.is_loading;
+        let toolbar_state = ToolbarSyncState {
+            venues: &self.venues,
+            selected_venues: &self.config.venues,
+            awaiting_market: self.awaiting_market,
+            refresh_disabled,
+            header_width: self.last_header_width.unwrap_or(0.0),
+            countdown_text: self.countdown_text.as_ref(),
+            actions: &self.actions,
+            dispatcher: &ctx.host.dispatcher,
+            lang: &ctx.host.language,
+        };
+        self.toolbar_handles = mount_toolbar(&mut ctx.ui, self.header_slots, &toolbar_state);
+        self.toolbar_dirty = false;
+        refresh_body_theme_or_locale(&mut ctx.ui, &mut self.body_handles, &ctx.host.language);
+        self.body_dirty = true;
         self.flush_body(ctx);
+        self.hover_card
+            .apply_theme_or_locale(ctx.ui.window, &ctx.ui.theme, &ctx.host.language);
     }
 
     fn config(&self) -> Self::Config {
@@ -654,12 +856,12 @@ impl Widget for VolumeHeatmapWidget {
     }
 
     fn dehydrate(&mut self, _ctx: &mut WidgetContext<'_>) -> Option<Self::Warm> {
-        let venue = self.active_venue.or(self.config.venue);
-        if venue.is_none() && self.tiles.is_empty() {
+        if self.config.venues.is_empty() && self.tiles.is_empty() && self.venue_cache.is_empty() {
             return None;
         }
         Some(VolumeHeatmapWarm {
-            venue,
+            venues: self.config.venues.clone(),
+            venue_cache: self.venue_cache.clone(),
             tiles: Arc::clone(&self.tiles),
             next_refresh_at_ms: self.next_refresh_at_ms,
         })
@@ -669,6 +871,7 @@ impl Widget for VolumeHeatmapWidget {
         if let Some(service) = self.service.as_mut() {
             service.stop();
         }
+        self.hover_card.unmount(ctx.ui.window);
         clear_children_and_layout_cache(&mut ctx.ui, self.header_slot);
         clear_children_and_layout_cache(&mut ctx.ui, self.body_slot);
     }

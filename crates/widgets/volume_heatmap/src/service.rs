@@ -1,6 +1,7 @@
 use std::{sync::Arc, time::Duration};
 
-use futures::future::join_all;
+use ahash::AHashMap;
+use futures::future::try_join_all;
 use market_model::{
     CatalogReader, ListingInfo, MarketDataSource, MarketError, VenueId, VenueRoute,
 };
@@ -14,26 +15,27 @@ use ui::runtime::types::Dispatcher;
 use widget::async_bridge::{ChannelSender, StreamEpoch, StreamScope, WidgetChannel};
 
 use crate::model::{
-    HeatmapTile, HeatmapTiming, MAX_TICKERS_PER_ROUTE, RouteTickerAnswer, VolumeHeatmapError,
-    combine_market_tickers, unix_millis_now,
+    HeatmapTile, HeatmapTiming, MAX_TICKERS_PER_ROUTE, RouteTickerAnswer, VenueSpotSnapshot,
+    VolumeHeatmapError, combine_venue_snapshots, parse_venue_spot_snapshot, unix_millis_now,
 };
 
 #[derive(Clone, Debug)]
 pub enum VolumeHeatmapEvent {
     Loading {
-        venue: VenueId,
+        venues: Vec<VenueId>,
     },
     Snapshot {
-        venue: VenueId,
+        venues: Vec<VenueId>,
         tiles: Arc<[HeatmapTile]>,
+        venue_cache: AHashMap<VenueId, Arc<VenueSpotSnapshot>>,
         next_refresh_at_ms: i64,
     },
     CountdownTick {
-        venue: VenueId,
+        venues: Vec<VenueId>,
         remaining_ms: i64,
     },
     Failed {
-        venue: VenueId,
+        venues: Vec<VenueId>,
         error: VolumeHeatmapError,
     },
 }
@@ -73,7 +75,12 @@ impl VolumeHeatmapService {
         }
     }
 
-    pub fn start_venue(&mut self, venue: VenueId, routes: Vec<VenueRoute>) -> StreamEpoch {
+    pub fn start_venues(
+        &mut self,
+        venues: Vec<VenueId>,
+        route_map: Vec<(VenueId, Vec<VenueRoute>)>,
+        cached: AHashMap<VenueId, Arc<VenueSpotSnapshot>>,
+    ) -> StreamEpoch {
         let epoch = self.channel.advance_epoch();
         let sender = self.channel.sender_for_epoch(epoch);
         let (refresh_tx, refresh_rx) = mpsc::channel(1);
@@ -86,7 +93,7 @@ impl VolumeHeatmapService {
         };
         self.scope
             .start_or_replace((), move |_scope_epoch, cancel| {
-                run_venue_poll(deps, venue, routes, refresh_rx, sender, cancel)
+                run_venues_poll(deps, venues, route_map, cached, refresh_rx, sender, cancel)
             });
         epoch
     }
@@ -125,15 +132,25 @@ enum RoundOutcome {
     Stopped,
 }
 
-async fn run_venue_poll(
+async fn run_venues_poll(
     deps: PollDeps,
-    venue: VenueId,
-    routes: Vec<VenueRoute>,
+    venues: Vec<VenueId>,
+    route_map: Vec<(VenueId, Vec<VenueRoute>)>,
+    mut venue_cache: AHashMap<VenueId, Arc<VenueSpotSnapshot>>,
     mut refresh_rx: mpsc::Receiver<()>,
     sender: ChannelSender<VolumeHeatmapEvent>,
     cancel: CancellationToken,
 ) {
-    let mut state = run_refresh_round(&deps, venue, &routes, &sender, &cancel).await;
+    let mut state = run_refresh_round(
+        &deps,
+        &venues,
+        &route_map,
+        &mut venue_cache,
+        true,
+        &sender,
+        &cancel,
+    )
+    .await;
 
     loop {
         match state {
@@ -152,10 +169,28 @@ async fn run_venue_poll(
                         if cmd.is_none() {
                             return;
                         }
-                        state = run_refresh_round(&deps, venue, &routes, &sender, &cancel).await;
+                        state = run_refresh_round(
+                            &deps,
+                            &venues,
+                            &route_map,
+                            &mut venue_cache,
+                            false,
+                            &sender,
+                            &cancel,
+                        )
+                        .await;
                     }
                     () = tokio::time::sleep_until(next_refresh) => {
-                        state = run_refresh_round(&deps, venue, &routes, &sender, &cancel).await;
+                        state = run_refresh_round(
+                            &deps,
+                            &venues,
+                            &route_map,
+                            &mut venue_cache,
+                            false,
+                            &sender,
+                            &cancel,
+                        )
+                        .await;
                     }
                     () = tokio::time::sleep_until(next_tick), if has_tick_before_refresh => {
                         let remaining_ms = next_refresh
@@ -164,7 +199,7 @@ async fn run_venue_poll(
                             .min(i64::MAX as u128) as i64;
                         if sender
                             .send_event(VolumeHeatmapEvent::CountdownTick {
-                                venue,
+                                venues: venues.clone(),
                                 remaining_ms,
                             })
                             .await
@@ -183,7 +218,16 @@ async fn run_venue_poll(
                         if cmd.is_none() {
                             return;
                         }
-                        state = run_refresh_round(&deps, venue, &routes, &sender, &cancel).await;
+                        state = run_refresh_round(
+                            &deps,
+                            &venues,
+                            &route_map,
+                            &mut venue_cache,
+                            false,
+                            &sender,
+                            &cancel,
+                        )
+                        .await;
                     }
                 }
             }
@@ -193,13 +237,34 @@ async fn run_venue_poll(
 
 async fn run_refresh_round(
     deps: &PollDeps,
-    venue: VenueId,
-    routes: &[VenueRoute],
+    venues: &[VenueId],
+    route_map: &[(VenueId, Vec<VenueRoute>)],
+    venue_cache: &mut AHashMap<VenueId, Arc<VenueSpotSnapshot>>,
+    use_cache: bool,
     sender: &ChannelSender<VolumeHeatmapEvent>,
     cancel: &CancellationToken,
 ) -> RoundOutcome {
+    let mut missing: Vec<(VenueId, &[VenueRoute])> = Vec::with_capacity(venues.len());
+    for &venue in venues {
+        if use_cache && venue_cache.contains_key(&venue) {
+            continue;
+        }
+        let routes = route_map
+            .iter()
+            .find(|(v, _)| *v == venue)
+            .map_or(&[][..], |(_, r)| r.as_slice());
+        missing.push((venue, routes));
+    }
+
+    let refresh_interval = deps.timing.refresh_interval.max(Duration::from_millis(1));
+    if missing.is_empty() {
+        return emit_combined_snapshot(venues, venue_cache, refresh_interval, sender).await;
+    }
+
     if sender
-        .send_event(VolumeHeatmapEvent::Loading { venue })
+        .send_event(VolumeHeatmapEvent::Loading {
+            venues: venues.to_vec(),
+        })
         .await
         .is_err()
     {
@@ -207,9 +272,10 @@ async fn run_refresh_round(
     }
 
     let attempt_timeout = deps.timing.attempt_timeout.max(Duration::from_millis(1));
-    let refresh_interval = deps.timing.refresh_interval.max(Duration::from_millis(1));
     let started = Instant::now();
-    let fetch_fut = fetch_venue_snapshot(deps.catalog.as_ref(), deps.market.as_ref(), routes);
+    let fetch_fut = try_join_all(missing.into_iter().map(|(venue, routes)| {
+        fetch_and_parse_venue(deps.catalog.as_ref(), deps.market.as_ref(), venue, routes)
+    }));
 
     let outcome = tokio::select! {
         biased;
@@ -222,20 +288,73 @@ async fn run_refresh_round(
             let seconds = attempt_timeout.as_secs().max(1);
             let _ = sender
                 .send_event(VolumeHeatmapEvent::Failed {
-                    venue,
+                    venues: venues.to_vec(),
                     error: VolumeHeatmapError::Timeout { seconds },
                 })
                 .await;
             RoundOutcome::Waiting
         }
-        Ok(Ok(tiles)) => {
+        Ok(Ok(fetched)) => {
+            if !use_cache {
+                venue_cache.clear();
+            }
+            for snap in fetched {
+                venue_cache.insert(snap.venue, Arc::new(snap));
+            }
+            emit_combined_snapshot(venues, venue_cache, refresh_interval, sender).await
+        }
+        Ok(Err(error)) => {
+            let _ = sender
+                .send_event(VolumeHeatmapEvent::Failed {
+                    venues: venues.to_vec(),
+                    error,
+                })
+                .await;
+            RoundOutcome::Waiting
+        }
+        Err(_) => {
+            let seconds = attempt_timeout.as_secs().max(1);
+            let _ = sender
+                .send_event(VolumeHeatmapEvent::Failed {
+                    venues: venues.to_vec(),
+                    error: VolumeHeatmapError::Timeout { seconds },
+                })
+                .await;
+            RoundOutcome::Waiting
+        }
+    }
+}
+
+async fn emit_combined_snapshot(
+    venues: &[VenueId],
+    venue_cache: &AHashMap<VenueId, Arc<VenueSpotSnapshot>>,
+    refresh_interval: Duration,
+    sender: &ChannelSender<VolumeHeatmapEvent>,
+) -> RoundOutcome {
+    let mut snapshots = Vec::with_capacity(venues.len());
+    for &venue in venues {
+        let Some(snap) = venue_cache.get(&venue) else {
+            let _ = sender
+                .send_event(VolumeHeatmapEvent::Failed {
+                    venues: venues.to_vec(),
+                    error: VolumeHeatmapError::Market(MarketError::VenueNotLoaded(venue)),
+                })
+                .await;
+            return RoundOutcome::Waiting;
+        };
+        snapshots.push(Arc::clone(snap));
+    }
+
+    match combine_venue_snapshots(venues, &snapshots) {
+        Ok(tiles) => {
             let next_refresh = Instant::now() + refresh_interval;
             let next_refresh_at_ms = unix_millis_now()
                 .saturating_add(refresh_interval.as_millis().min(i64::MAX as u128) as i64);
             if sender
                 .send_event(VolumeHeatmapEvent::Snapshot {
-                    venue,
+                    venues: venues.to_vec(),
                     tiles,
+                    venue_cache: venue_cache.clone(),
                     next_refresh_at_ms,
                 })
                 .await
@@ -245,18 +364,11 @@ async fn run_refresh_round(
             }
             RoundOutcome::Scheduled(next_refresh)
         }
-        Ok(Err(error)) => {
-            let _ = sender
-                .send_event(VolumeHeatmapEvent::Failed { venue, error })
-                .await;
-            RoundOutcome::Waiting
-        }
-        Err(_) => {
-            let seconds = attempt_timeout.as_secs().max(1);
+        Err(error) => {
             let _ = sender
                 .send_event(VolumeHeatmapEvent::Failed {
-                    venue,
-                    error: VolumeHeatmapError::Timeout { seconds },
+                    venues: venues.to_vec(),
+                    error,
                 })
                 .await;
             RoundOutcome::Waiting
@@ -264,22 +376,25 @@ async fn run_refresh_round(
     }
 }
 
-async fn fetch_venue_snapshot(
+async fn fetch_and_parse_venue(
     catalog: &dyn CatalogReader,
     market: &dyn MarketDataSource,
+    venue: VenueId,
     routes: &[VenueRoute],
-) -> Result<Arc<[HeatmapTile]>, VolumeHeatmapError> {
-    let answers = join_all(
+) -> Result<VenueSpotSnapshot, VolumeHeatmapError> {
+    if routes.is_empty() {
+        return Err(VolumeHeatmapError::Market(MarketError::VenueNotLoaded(
+            venue,
+        )));
+    }
+    let answers = try_join_all(
         routes
             .iter()
             .cloned()
             .map(|route| fetch_route_tickers(catalog, market, route)),
     )
-    .await
-    .into_iter()
-    .collect::<Result<Vec<_>, VolumeHeatmapError>>()?;
-
-    combine_market_tickers(answers)
+    .await?;
+    parse_venue_spot_snapshot(venue, answers)
 }
 
 async fn fetch_route_tickers(

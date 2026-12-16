@@ -22,7 +22,10 @@ use ui::{
         data_grid::DataGridModel,
         gauge::ArcGauge,
         plot_frame::{PlotRect, compute_nice_scale},
-        treemap::compute_treemap_layout,
+        treemap::{
+            MIN_TITLE_FS, TILE_PAD_X, TILE_PAD_Y, TREEMAP_GUTTER, TreemapItem, TreemapTone,
+            compute_treemap_layout, compute_treemap_layout_into, fit_treemap_top_k,
+        },
     },
     headless::{HeadlessApp, HeadlessBackend, dump_dom_nodes},
     kit::{
@@ -32,7 +35,8 @@ use ui::{
         surface::CanvasRoot,
     },
     math::{LogicalRect, LogicalSize, ScaleFactor, px},
-    style::LayoutStyle,
+    style::{FontFamilyRole, LayoutStyle},
+    text::shaper::{TextOverflow, TextShaper, TextStyle, TextWrap},
     theme::{
         MarketColorScheme, Theme, ThemeConfig, blend_over, relative_luminance, wcag_contrast_ratio,
     },
@@ -265,6 +269,8 @@ proptest! {
                 Just(-5.0f64),
                 Just(f64::NAN),
                 Just(1e308f64),
+                Just(1e-320f64),
+                Just(5e-321f64),
             ],
             0..32,
         ),
@@ -297,6 +303,114 @@ proptest! {
                 }
             }
         }
+    }
+
+    #[test]
+    fn prop_treemap_top_k_prefix_maximal_and_never_overflows(
+        entries in prop::collection::vec(
+            (
+                prop_oneof![
+                    0.01f64..1_000_000.0f64,
+                    1.0f64..100.0f64,
+                    Just(1e-320f64),
+                    Just(5e-321f64),
+                    Just(0.0f64),
+                    Just(-1.0f64),
+                    Just(f64::NAN),
+                ],
+                "[A-Z0-9]{1,12}",
+            ),
+            0..40,
+        ),
+        bw in 20.0f32..=1200.0f32,
+        bh in 20.0f32..=1200.0f32,
+    ) {
+        thread_local! {
+            static SHAPER: RefCell<TextShaper> = RefCell::new(TextShaper::new());
+        }
+        let items: Vec<TreemapItem> = entries
+            .into_iter()
+            .enumerate()
+            .map(|(i, (weight, title))| TreemapItem {
+                id: format!("p-{i}").into(),
+                title: title.into(),
+                subtitle: "+1.25%".into(),
+                weight,
+                tone: TreemapTone::Up,
+            })
+            .collect();
+        let positive_prefix_count = items
+            .iter()
+            .take_while(|i| i.weight.is_finite() && i.weight > 0.0)
+            .count();
+        let max_possible = positive_prefix_count.min(30);
+        let bounds = LogicalRect::new(px(0.0), px(0.0), px(bw), px(bh));
+        let mut scratch = Vec::new();
+        let mut out = Vec::new();
+        fit_treemap_top_k(&items, bounds, TREEMAP_GUTTER, 30, &mut scratch, &mut out);
+
+        let k = out.len();
+        prop_assert!(k <= max_possible);
+        let mut indices: Vec<usize> = out.iter().map(|ft| ft.index).collect();
+        indices.sort_unstable();
+        prop_assert_eq!(indices, (0..k).collect::<Vec<_>>());
+
+        let title_style = |fs: f32| {
+            let mut st = TextStyle::default()
+                .with_family_role(FontFamilyRole::Sans)
+                .with_size(px(fs))
+                .with_weight(700)
+                .with_wrap(TextWrap::NoWrap)
+                .with_overflow(TextOverflow::Clip)
+                .with_max_lines(Some(1));
+            st.line_height = 1.15;
+            st
+        };
+
+        SHAPER.with(|cell| -> Result<(), TestCaseError> {
+            let mut shaper = cell.borrow_mut();
+            for ft in &out {
+                prop_assert!(ft.title_font_size >= MIN_TITLE_FS);
+                let inner_w = ft.rect.size.width.0 - 2.0 * TILE_PAD_X;
+                let inner_h = ft.rect.size.height.0 - 2.0 * TILE_PAD_Y;
+                let shaped = shaper.shape(
+                    &items[ft.index].title,
+                    &[],
+                    &title_style(ft.title_font_size),
+                    None,
+                );
+                prop_assert!(
+                    shaped.width <= inner_w && shaped.height <= inner_h,
+                    "tile {} (`{}`) {}x{} overflowed inner {}x{}",
+                    ft.index,
+                    items[ft.index].title,
+                    shaped.width,
+                    shaped.height,
+                    inner_w,
+                    inner_h
+                );
+            }
+            if k < max_possible {
+                let next_weights: Vec<f64> = items[..=k].iter().map(|i| i.weight).collect();
+                compute_treemap_layout_into(&next_weights, bounds, TREEMAP_GUTTER, &mut scratch);
+                prop_assert_eq!(scratch.len(), k + 1);
+                let min_st = title_style(MIN_TITLE_FS);
+                let any_cannot_fit = scratch.iter().any(|lr| {
+                    let avail_w = lr.rect.size.width.0 - 2.0 * (TILE_PAD_X + 1.5);
+                    let avail_h = lr.rect.size.height.0 - 2.0 * (TILE_PAD_Y + 1.5);
+                    if avail_w <= 0.0 || avail_h <= 0.0 {
+                        return true;
+                    }
+                    let shaped = shaper.shape(&items[lr.index].title, &[], &min_st, None);
+                    avail_w < shaped.width + 0.5 + 1e-3 || avail_h < shaped.height + 0.5 + 1e-3
+                });
+                prop_assert!(
+                    any_cannot_fit,
+                    "prefix 0..={k} unexpectedly fit all tiles at MIN_TITLE_FS in {bw}x{bh}"
+                );
+            }
+            Ok(())
+        })?;
     }
 
     #[test]

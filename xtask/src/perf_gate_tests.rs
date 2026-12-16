@@ -29,7 +29,7 @@ fn sample_report(inv_passed: bool, inv_actual: u64, metric_us: f64) -> PerfGateR
 }
 
 #[test]
-fn perf_gate_packages_includes_all_eight_crates() {
+fn perf_gate_packages_includes_all_nine_crates() {
     assert_eq!(
         PERF_GATE_PACKAGES,
         [
@@ -41,6 +41,7 @@ fn perf_gate_packages_includes_all_eight_crates() {
             "watch_list",
             "force_order",
             "perpetual_statistics",
+            "volume_heatmap",
         ]
     );
 }

@@ -16,7 +16,7 @@ const BASELINE_WARMUP_ROUNDS: usize = 1;
 const BASELINE_SAMPLE_ROUNDS: usize = 9;
 const CPU_SPIN_WARMUP_MS: u64 = 50;
 const MIN_REGRESSION_DELTA_US: f64 = 5.0;
-pub(crate) const PERF_GATE_PACKAGES: [&str; 8] = [
+pub(crate) const PERF_GATE_PACKAGES: [&str; 9] = [
     "ui",
     "widget",
     "candlestick",
@@ -25,6 +25,7 @@ pub(crate) const PERF_GATE_PACKAGES: [&str; 8] = [
     "watch_list",
     "force_order",
     "perpetual_statistics",
+    "volume_heatmap",
 ];
 
 #[derive(Deserialize)]

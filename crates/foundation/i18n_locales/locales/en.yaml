@@ -1194,8 +1194,9 @@ widget:
     success_title: Success
     tweet: 'Tweet by %{author} at %{time}'
   volume_heatmap:
-    choose_venue: Choose a market participant
+    choose_venue: Select markets
     refresh_now: Refresh the volume heat map now
+    select_markets_prompt: Select at least one market
   ethereum_wallet:
     add_address: Add wallet address
     add_success: Wallet address added successfully
