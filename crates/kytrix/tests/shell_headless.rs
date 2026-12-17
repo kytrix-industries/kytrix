@@ -4960,3 +4960,37 @@ fn updater_dialog_overlay_scrollbar_and_symmetric_gutter() {
         "updater scrollbar thumb drag must scroll release notes viewport, got y={scroll_y}"
     );
 }
+
+#[cfg(target_os = "macos")]
+#[test]
+fn macos_shell_renders_with_metal_backend_and_readback() {
+    let fixed: Timestamp = "2026-07-15T14:30:00Z".parse().expect("ts");
+    let mut h = TestHarness::build(false, None, fixed);
+    let cur = h.headless.window(h.win_id).expect("win").viewport();
+    h.headless.resize_window(
+        h.win_id,
+        LogicalSize::new(px(cur.width.0 + 1.0), cur.height),
+        ScaleFactor::ONE,
+    );
+    let out = h
+        .headless
+        .step_window(h.win_id, 16.0)
+        .expect("macos shell step");
+    assert!(out.did_render);
+    assert!(
+        out.render_stats.backend_name.starts_with("Metal("),
+        "expected Metal backend, got `{}`",
+        out.render_stats.backend_name
+    );
+    let img = h.headless.readback(h.win_id).expect("shell readback");
+    assert!(img.width > 0 && img.height > 0);
+    let bg = ui::theme::Theme::dark().palette.canvas.to_srgb_u8();
+    let stats = img.region_stats(0, 0, img.width, img.height, bg, 6);
+    assert!(
+        stats.non_bg_ratio() > 0.01,
+        "expected non-blank Metal shell readback, got {stats:?}"
+    );
+    h.headless
+        .trim_idle_resources(h.win_id)
+        .expect("trim shell idle");
+}

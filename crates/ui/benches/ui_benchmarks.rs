@@ -552,7 +552,7 @@ fn bench_render_and_finance(c: &mut Criterion) {
             );
         }
         let _ = headless.step_window(win, 16.0).expect("init");
-        g.bench_function("chart_2000_candles_wgpu_repaint", |b| {
+        g.bench_function("chart_2000_candles_repaint", |b| {
             b.iter(|| {
                 headless.window_mut(win).expect("w").mark_scene_dirty();
                 let out = headless.step_window(win, 16.0).expect("step");

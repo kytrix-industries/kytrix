@@ -1,10 +1,12 @@
 pub mod capacity;
 #[cfg(target_os = "windows")]
 pub mod d3d12;
-#[cfg(not(target_os = "windows"))]
+#[cfg(target_os = "macos")]
+pub mod metal;
+#[cfg(target_os = "linux")]
 pub mod surface;
 pub mod types;
-#[cfg(not(target_os = "windows"))]
+#[cfg(target_os = "linux")]
 pub mod wgpu_backend;
-#[cfg(not(target_os = "windows"))]
+#[cfg(target_os = "linux")]
 pub mod wgpu_pass;

@@ -7,7 +7,9 @@ use smol_str::SmolStr;
 
 #[cfg(target_os = "windows")]
 use crate::render::d3d12::renderer::D3d12Renderer as HeadlessRenderer;
-#[cfg(not(target_os = "windows"))]
+#[cfg(target_os = "macos")]
+use crate::render::metal::renderer::MetalRenderer as HeadlessRenderer;
+#[cfg(target_os = "linux")]
 use crate::render::wgpu_backend::WgpuRenderer as HeadlessRenderer;
 use crate::{
     animation::NodeMotionSnapshot,
@@ -5138,6 +5140,8 @@ pub struct HostIsolationGuard {
     prev_window_origin: fn() -> objc2_foundation::NSPoint,
     #[cfg(target_os = "macos")]
     prev_post_create: fn(&objc2_app_kit::NSWindow),
+    #[cfg(target_os = "macos")]
+    prev_reveal_window: fn(&objc2_app_kit::NSWindow),
     lock_guard: Option<parking_lot::MutexGuard<'static, ()>>,
 }
 
@@ -5178,7 +5182,13 @@ impl HostIsolationGuard {
             )
         };
         #[cfg(target_os = "macos")]
-        let (prev_pasteboard, prev_activation_policy, prev_window_origin, prev_post_create) = {
+        let (
+            prev_pasteboard,
+            prev_activation_policy,
+            prev_window_origin,
+            prev_post_create,
+            prev_reveal_window,
+        ) = {
             *MEMORY_MACOS_PASTEBOARD.lock() = None;
             (
                 crate::platform::macos::clipboard::replace_pasteboard_ops(
@@ -5192,6 +5202,9 @@ impl HostIsolationGuard {
                 ),
                 crate::platform::macos::window::replace_post_create(
                     crate::platform::macos::window::stealth_post_create,
+                ),
+                crate::platform::macos::window::replace_reveal_window(
+                    crate::platform::macos::window::noop_reveal_window,
                 ),
             )
         };
@@ -5217,6 +5230,8 @@ impl HostIsolationGuard {
             prev_window_origin,
             #[cfg(target_os = "macos")]
             prev_post_create,
+            #[cfg(target_os = "macos")]
+            prev_reveal_window,
             lock_guard: Some(lock_guard),
         }
     }
@@ -5243,6 +5258,7 @@ impl Drop for HostIsolationGuard {
         }
         #[cfg(target_os = "macos")]
         {
+            let _ = crate::platform::macos::window::replace_reveal_window(self.prev_reveal_window);
             let _ = crate::platform::macos::window::replace_post_create(self.prev_post_create);
             let _ = crate::platform::macos::window::replace_window_origin(self.prev_window_origin);
             let _ = crate::platform::macos::event_loop::replace_activation_policy(
@@ -5259,6 +5275,7 @@ impl Drop for HostIsolationGuard {
 #[doc(hidden)]
 pub fn verify_macos_isolation_defaults(window: &objc2_app_kit::NSWindow) {
     crate::platform::macos::window::noop_post_create(window);
+    crate::platform::macos::window::noop_reveal_window(window);
     let _ = crate::platform::macos::window::default_window_origin();
     let _ = crate::platform::macos::event_loop::default_activation_policy();
 }
@@ -5350,6 +5367,7 @@ pub fn verify_platform_and_runtime() {
         scale: ScaleFactor,
         minimized: bool,
         close_req: bool,
+        modal_steps: u8,
     }
     impl PlatformHost for MockHost {
         fn size(&self) -> LogicalSize {
@@ -5433,6 +5451,21 @@ pub fn verify_platform_and_runtime() {
         fn pump(&mut self) -> bool {
             true
         }
+        fn pump_with_modal_step(
+            &mut self,
+            on_modal_step: &mut dyn FnMut(
+                &mut dyn PlatformHost,
+            ) -> Result<(), crate::error::EngineError>,
+        ) -> Result<bool, crate::error::EngineError> {
+            if self.modal_steps > 0 {
+                self.modal_steps -= 1;
+                if self.modal_steps == 0 {
+                    self.close_req = true;
+                }
+                on_modal_step(self)?;
+            }
+            Ok(self.pump())
+        }
         fn minimize(&mut self) {}
         fn toggle_maximize(&mut self) {}
         fn close(&mut self) {}
@@ -5510,6 +5543,7 @@ pub fn verify_platform_and_runtime() {
         scale: ScaleFactor::ONE,
         minimized: false,
         close_req: false,
+        modal_steps: 0,
     };
     let _ = (
         host.is_in_modal_loop(),
@@ -5726,6 +5760,7 @@ pub fn verify_platform_and_runtime() {
         scale: ScaleFactor::ONE,
         minimized: false,
         close_req: false,
+        modal_steps: 0,
     };
     let mut re = MockRenderErr;
     let _ = (re.backend_name(), re.completed_fence(), re.readback());
@@ -5748,11 +5783,46 @@ pub fn verify_platform_and_runtime() {
         scale: ScaleFactor::ONE,
         minimized: false,
         close_req: false,
+        modal_steps: 0,
     };
     let mut del3 = MockDel {
         cmds: vec![HostCommand::CloseWindow],
     };
     let _ = DesktopApp::run_with_host_trim(&mut host3, &mut r, &cfg, &mut del3, Duration::ZERO);
+    let mut host_modal = MockHost {
+        disp: Dispatcher::new(),
+        step: 0,
+        size: LogicalSize::new(px(300.0), px(200.0)),
+        scale: ScaleFactor::ONE,
+        minimized: false,
+        close_req: false,
+        modal_steps: 2,
+    };
+    let mut del_modal = MockDel { cmds: Vec::new() };
+    let _ = DesktopApp::run_with_host_trim(
+        &mut host_modal,
+        &mut r,
+        &cfg,
+        &mut del_modal,
+        Duration::ZERO,
+    );
+    let mut host_modal_err = MockHost {
+        disp: Dispatcher::new(),
+        step: 0,
+        size: LogicalSize::new(px(300.0), px(200.0)),
+        scale: ScaleFactor::ONE,
+        minimized: false,
+        close_req: false,
+        modal_steps: 2,
+    };
+    let mut del_modal_err = MockDel { cmds: Vec::new() };
+    let _ = DesktopApp::run_with_host_trim(
+        &mut host_modal_err,
+        &mut re,
+        &cfg,
+        &mut del_modal_err,
+        Duration::ZERO,
+    );
 
     #[cfg(target_os = "windows")]
     verify_windows_platform_internals(&isolation);
@@ -5809,6 +5879,7 @@ fn verify_windows_platform_internals(isolation: &HostIsolationGuard) {
     };
 
     use crate::{
+        math::LogicalRect,
         platform::{
             types::{ChromeLayout, Clipboard, PlatformHost},
             windows::{
@@ -5845,7 +5916,8 @@ fn verify_windows_platform_internals(isolation: &HostIsolationGuard) {
             },
         },
         runtime::types::{Dispatcher, WindowConfig},
-        style::Cursor,
+        style::{Cursor, LayoutStyle, VisualStyle},
+        tree::FocusPolicy,
     };
     let q = Arc::new(Mutex::new(Vec::new()));
     let mut qa = QueuedActionHandler::new(Arc::clone(&q), Dispatcher::new());
@@ -7922,6 +7994,7 @@ pub fn verify_win32_hardening() {
 
     use crate::{
         kit::{context::UiContext, interactive::wire_click_handler},
+        math::LogicalRect,
         platform::{
             types::PlatformHost,
             windows::{
@@ -9275,6 +9348,7 @@ pub fn verify_d3d12_memory_and_pipeline_hardening() {
     assert!(checked_rgba8_upload_layout(1_000_000_000, u32::MAX, 0).is_err());
     assert!(checked_rgba8_upload_layout(16385, 1, 16385 * 4).is_err());
     assert!(checked_rgba8_upload_layout(2, 2, 4).is_err());
+    assert!(checked_rgba8_upload_layout(u32::MAX, 4, 0).is_err());
     assert!(checked_rgba8_upload_layout(2, 2, 16).is_ok());
 
     let mut arena = FrameUploadArena::new(&ctx.device, &tracker, 256).expect("arena");
@@ -11391,7 +11465,7 @@ pub fn bench_modal_wm_size_nonblocking_us(iters: usize) -> f64 {
 
 #[doc(hidden)]
 pub fn verify_startup_and_resize_gates() {
-    use std::{cell::RefCell, rc::Rc, sync::Arc, time::Duration};
+    use std::{cell::RefCell, rc::Rc, time::Duration};
 
     use crate::{
         animation::MotionTable,
@@ -11402,7 +11476,6 @@ pub fn verify_startup_and_resize_gates() {
         },
         platform::types::{ChromeLayout, Clipboard, PlatformHost},
         render::types::RendererBackend,
-        resources::{DecodedImage, ResourceId},
         runtime::{
             desktop::DesktopApp,
             types::{
@@ -11410,7 +11483,7 @@ pub fn verify_startup_and_resize_gates() {
                 WindowDelegate,
             },
         },
-        scene::{DisplayList, TexQuad, TexSource},
+        scene::DisplayList,
         style::LayoutStyle,
         text::{
             atlas::{AtlasKind, GlyphAtlas},
@@ -11929,7 +12002,10 @@ pub fn verify_startup_and_resize_gates() {
 
     #[cfg(target_os = "windows")]
     {
-        use std::path::{Path, PathBuf};
+        use std::{
+            path::{Path, PathBuf},
+            sync::Arc,
+        };
 
         use windows::{
             Win32::{
@@ -11983,6 +12059,8 @@ pub fn verify_startup_and_resize_gates() {
                 renderer::D3d12Renderer,
                 swapchain::{compute_present_sync_interval, finish_dcomp_present_and_clear_first},
             },
+            resources::{DecodedImage, ResourceId},
+            scene::{TexQuad, TexSource},
             text::win_fonts::{
                 build_targeted_font_context_from_paths, collect_family_paths_with,
                 path_from_wide_buf, resolve_core_font_paths_for, resolve_core_font_paths_with,
@@ -12574,4 +12652,3626 @@ pub fn verify_startup_and_resize_gates() {
             .render_frame(&dl_evict, &MotionTable::default(), &mut atlas_first)
             .expect("recycle retired image allocs");
     }
+}
+
+#[cfg(target_os = "macos")]
+#[doc(hidden)]
+pub fn verify_metal_backend_and_seams() {
+    use std::{
+        collections::VecDeque,
+        path::PathBuf,
+        sync::{Arc, Mutex as StdMutex},
+    };
+
+    use bytes::Bytes;
+    use objc2::rc::Retained;
+    use objc2_core_foundation::CGSize;
+    use objc2_metal::{
+        MTLBuffer, MTLCommandBuffer, MTLCommandQueue, MTLDevice, MTLPixelFormat,
+        MTLResourceOptions, MTLTextureUsage,
+    };
+    use objc2_quartz_core::CAMetalLayer;
+
+    use crate::{
+        animation::{MotionTable, NodeMotionSnapshot},
+        chart::{GpuChartGlow, GpuChartVertex, TessellatedChart},
+        math::{Affine2D, Vec2},
+        render::{
+            capacity::{AUX_TARGET_QUANTUM, surface_err},
+            metal::{
+                bootstrap::{
+                    PrewarmedRendererParts, join_bootstrap_if_running, prewarm_default_metal,
+                    prewarm_with, take_prewarmed_parts,
+                },
+                device::{
+                    SharedMetalContext, acquire_context_slot, acquire_shared_context,
+                    acquire_shared_context_direct, create_command_queue_with, create_context_with,
+                    create_context_with_ops, create_linear_sampler, create_linear_sampler_with,
+                    evict_shared_context, is_context_alive, open_system_device_with,
+                    select_device_from_list, select_device_with,
+                },
+                memory::{
+                    FrameRing, FrameUploadArena, GpuMemoryTracker, MAX_SURFACE_DIM, SceneBuffer,
+                    SceneGpuBuffers, begin_frame_cmd_with, checked_rgba8_upload_layout,
+                    create_buffer, create_buffer_with, create_private_texture2d,
+                    create_shared_event_with, create_texture2d_with, fallback_rgba8_format,
+                    submit_cmd_buf_with,
+                },
+                pipeline::{
+                    P_CHART, P_QUAD, PSO_COUNT, PsoBank, PsoSlotCell, build_pipeline_descriptor,
+                    compile_indices_parallel_with, compile_library, compile_pso_from_descriptor,
+                    compile_tier_psos_with, compute_pso_cache_digest, create_all_pipelines_with,
+                    create_pso_bank_with_cache, create_pso_bank_with_ops, default_pso_cache_path,
+                    hex_digest, macos_build_version, open_or_create_binary_archive_with,
+                    pipeline_err, populate_and_serialize_binary_archive_with,
+                    pso_cache_path_from_home, serialize_binary_archive_atomic,
+                    serialize_binary_archive_atomic_with, tier_a_source, tier_b_source,
+                },
+                presenter::{
+                    DisplayLinkDrawableSlot, MetalPresenter, QueuedMetalDrawable,
+                    commit_and_present_with,
+                },
+                renderer::{MetalRenderer, backdrop_world_rect, expand_rect_over_backdrops},
+            },
+            types::{RenderDamage, RendererBackend},
+        },
+        resources::{DecodedImage, ResourceId},
+        scene::{
+            BackdropBlurItem, ChartDrawItem, DisplayList, EffectQuad, GpuAmbientBackdrop,
+            GpuBrandLoader, GpuClipEntry, TexQuad, TexSource,
+        },
+        style::{LayoutStyle, VisualStyle},
+        text::atlas::GlyphAtlas,
+        theme::Theme,
+    };
+
+    fn err_no_adapter<T>() -> Result<T, RenderError> {
+        Err(RenderError::NoAdapter)
+    }
+    fn make_1x1_tex(
+        d: &objc2::runtime::ProtocolObject<dyn MTLDevice>,
+        t: &Arc<GpuMemoryTracker>,
+    ) -> Result<crate::render::metal::memory::TrackedTexture, RenderError> {
+        create_private_texture2d(
+            d,
+            t,
+            1,
+            1,
+            fallback_rgba8_format(),
+            MTLTextureUsage::ShaderRead,
+        )
+    }
+    fn make_ring_ctx(
+        c: &Arc<SharedMetalContext>,
+        t: &Arc<GpuMemoryTracker>,
+    ) -> Result<FrameRing, RenderError> {
+        FrameRing::new(&c.device, t)
+    }
+    fn make_tex_ctx(
+        c: &Arc<SharedMetalContext>,
+        t: &Arc<GpuMemoryTracker>,
+    ) -> Result<crate::render::metal::memory::TrackedTexture, RenderError> {
+        make_1x1_tex(&c.device, t)
+    }
+    fn dummy_psos(
+        _: &Retained<objc2::runtime::ProtocolObject<dyn MTLDevice>>,
+        _: &str,
+        _: bool,
+    ) -> Result<PsoBank, RenderError> {
+        Err(RenderError::NoAdapter)
+    }
+    fn dummy_pres_init(
+        _: &Arc<SharedMetalContext>,
+        _: &Arc<GpuMemoryTracker>,
+    ) -> Result<(Option<MetalPresenter>, Option<(u32, u32, u32, u32)>), RenderError> {
+        Err(RenderError::NoAdapter)
+    }
+
+    fn fail_acquire_ctx() -> Result<Arc<SharedMetalContext>, RenderError> {
+        Err(RenderError::NoAdapter)
+    }
+    fn fail_frame_ring(
+        _: &objc2::runtime::ProtocolObject<dyn MTLDevice>,
+        _: &Arc<GpuMemoryTracker>,
+    ) -> Result<FrameRing, RenderError> {
+        Err(RenderError::NoAdapter)
+    }
+    fn fail_fallback_tex(
+        _: &objc2::runtime::ProtocolObject<dyn MTLDevice>,
+        _: &Arc<GpuMemoryTracker>,
+    ) -> Result<crate::render::metal::memory::TrackedTexture, RenderError> {
+        Err(RenderError::NoAdapter)
+    }
+    fn fail_mem_pool(
+        _: &objc2::runtime::ProtocolObject<dyn MTLDevice>,
+        _: &Arc<GpuMemoryTracker>,
+        _: bool,
+    ) -> Result<SceneGpuBuffers, RenderError> {
+        Err(RenderError::NoAdapter)
+    }
+    fn noop_cb(_: &objc2::runtime::ProtocolObject<dyn MTLCommandBuffer>) {}
+    fn acquire_shared_auto_fn() -> Result<Arc<SharedMetalContext>, RenderError> {
+        acquire_shared_context(BackendMode::Auto)
+    }
+    let _ = prewarm_with(fail_acquire_ctx);
+    join_bootstrap_if_running();
+    let _ = prewarm_with(acquire_shared_auto_fn);
+    join_bootstrap_if_running();
+    let ctx = acquire_shared_context(BackendMode::Auto).expect("metal ctx");
+    let pre_layer = CAMetalLayer::new();
+    let _ = MetalRenderer::new_for_layer_with_ctx(
+        Ok(Arc::clone(&ctx)),
+        pre_layer,
+        LogicalSize::new(px(64.0), px(64.0)),
+        ScaleFactor::ONE,
+        None,
+    )
+    .expect("consume prewarmed");
+
+    prewarm_default_metal();
+    join_bootstrap_if_running();
+    assert!(!prewarm_with(fail_acquire_ctx));
+
+    assert!(is_context_alive(&ctx));
+    let _ = PrewarmedRendererParts::build(Arc::clone(&ctx)).expect("build parts");
+    let tr_boot = Arc::new(GpuMemoryTracker::default());
+    assert!(
+        PrewarmedRendererParts::build_with(
+            Arc::clone(&ctx),
+            Arc::clone(&tr_boot),
+            &mut fail_frame_ring,
+            &mut fail_fallback_tex,
+            &mut fail_mem_pool,
+        )
+        .is_err()
+    );
+    assert!(
+        PrewarmedRendererParts::build_with(
+            Arc::clone(&ctx),
+            Arc::clone(&tr_boot),
+            &mut FrameRing::new,
+            &mut fail_fallback_tex,
+            &mut fail_mem_pool,
+        )
+        .is_err()
+    );
+    assert!(
+        PrewarmedRendererParts::build_with(
+            Arc::clone(&ctx),
+            Arc::clone(&tr_boot),
+            &mut FrameRing::new,
+            &mut make_1x1_tex,
+            &mut fail_mem_pool,
+        )
+        .is_err()
+    );
+    assert!(
+        MetalRenderer::new_for_layer_with_ctx(
+            Err(RenderError::NoAdapter),
+            CAMetalLayer::new(),
+            LogicalSize::new(px(32.0), px(32.0)),
+            ScaleFactor::ONE,
+            None,
+        )
+        .is_err()
+    );
+
+    assert!(select_device_from_list(&[], false).is_none());
+    assert!(select_device_from_list(&[], true).is_none());
+    let dev_slice = [Retained::clone(&ctx.device)];
+    assert!(select_device_from_list(&dev_slice, false).is_some());
+    assert!(select_device_from_list(&dev_slice, true).is_some());
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    struct SynthDev(u8, bool, bool);
+    fn synth_lp(d: &SynthDev) -> bool {
+        d.1
+    }
+    fn synth_hl(d: &SynthDev) -> bool {
+        d.2
+    }
+    assert_eq!(
+        select_device_with::<SynthDev>(&[], true, &mut synth_lp, &mut synth_hl),
+        None
+    );
+    assert_eq!(
+        select_device_with::<SynthDev>(&[], false, &mut synth_lp, &mut synth_hl),
+        None
+    );
+    let sw_lp = [SynthDev(1, false, false), SynthDev(2, true, false)];
+    assert_eq!(
+        select_device_with(&sw_lp, true, &mut synth_lp, &mut synth_hl),
+        Some(SynthDev(2, true, false))
+    );
+    let sw_hl = [SynthDev(1, false, false), SynthDev(2, false, true)];
+    assert_eq!(
+        select_device_with(&sw_hl, true, &mut synth_lp, &mut synth_hl),
+        Some(SynthDev(2, false, true))
+    );
+    let sw_fb = [SynthDev(1, false, false)];
+    assert_eq!(
+        select_device_with(&sw_fb, true, &mut synth_lp, &mut synth_hl),
+        Some(SynthDev(1, false, false))
+    );
+    let hw_best = [
+        SynthDev(1, false, true),
+        SynthDev(2, true, false),
+        SynthDev(3, false, false),
+    ];
+    assert_eq!(
+        select_device_with(&hw_best, false, &mut synth_lp, &mut synth_hl),
+        Some(SynthDev(3, false, false))
+    );
+    let hw_lp = [SynthDev(1, false, true), SynthDev(2, true, false)];
+    assert_eq!(
+        select_device_with(&hw_lp, false, &mut synth_lp, &mut synth_hl),
+        Some(SynthDev(2, true, false))
+    );
+    let hw_fb = [SynthDev(1, true, true)];
+    assert_eq!(
+        select_device_with(&hw_fb, false, &mut synth_lp, &mut synth_hl),
+        Some(SynthDev(1, true, true))
+    );
+    assert!(open_system_device_with(false, &mut Vec::new, &mut || None).is_err());
+    assert!(
+        open_system_device_with(false, &mut Vec::new, &mut || Some(Retained::clone(
+            &ctx.device
+        )),)
+        .is_ok()
+    );
+    assert!(
+        open_system_device_with(
+            false,
+            &mut || vec![Retained::clone(&ctx.device)],
+            &mut || None,
+        )
+        .is_ok()
+    );
+    assert!(
+        open_system_device_with(
+            true,
+            &mut || vec![Retained::clone(&ctx.device)],
+            &mut || None,
+        )
+        .is_ok()
+    );
+    assert!(
+        open_system_device_with(true, &mut Vec::new, &mut || Some(Retained::clone(
+            &ctx.device
+        )))
+        .is_ok()
+    );
+    assert!(create_linear_sampler(&ctx.device).is_ok());
+    assert!(create_linear_sampler_with(&ctx.device, &mut |_, _| None).is_err());
+    assert!(create_command_queue_with(&ctx.device, &mut |_| None).is_err());
+    assert!(create_command_queue_with(&ctx.device, &mut |d| d.newCommandQueue()).is_ok());
+
+    assert!(
+        create_context_with(BackendMode::Hardware, &mut |_| Err(RenderError::NoAdapter)).is_err()
+    );
+    assert!(
+        create_context_with_ops(
+            BackendMode::Hardware,
+            &mut |_| Ok(Retained::clone(&ctx.device)),
+            &mut |_| err_no_adapter(),
+            &mut create_linear_sampler,
+            &mut dummy_psos,
+        )
+        .is_err()
+    );
+    assert!(
+        create_context_with_ops(
+            BackendMode::Hardware,
+            &mut |_| Ok(Retained::clone(&ctx.device)),
+            &mut |d| d.newCommandQueue().ok_or(RenderError::NoAdapter),
+            &mut |_| err_no_adapter(),
+            &mut dummy_psos,
+        )
+        .is_err()
+    );
+    assert!(
+        create_context_with_ops(
+            BackendMode::Hardware,
+            &mut |_| Ok(Retained::clone(&ctx.device)),
+            &mut |d| d.newCommandQueue().ok_or(RenderError::NoAdapter),
+            &mut create_linear_sampler,
+            &mut dummy_psos,
+        )
+        .is_err()
+    );
+    let sw_ctx = create_context_with(BackendMode::Software, &mut |_| {
+        Ok(Retained::clone(&ctx.device))
+    })
+    .expect("sw ctx");
+    assert_eq!(sw_ctx.backend_label, "Metal(Software)");
+
+    let mut empty_slot: Option<Arc<SharedMetalContext>> = None;
+    assert!(acquire_context_slot(&mut empty_slot, &mut |_| true, &mut err_no_adapter).is_err());
+    let mut slot: Option<Arc<SharedMetalContext>> = None;
+    let mut alive_calls = 0usize;
+    let first = acquire_context_slot(&mut slot, &mut |_| true, &mut || Ok(Arc::clone(&ctx)))
+        .expect("slot init");
+    let second = acquire_context_slot(
+        &mut slot,
+        &mut |_| {
+            alive_calls += 1;
+            alive_calls == 1
+        },
+        &mut err_no_adapter,
+    )
+    .expect("slot hit");
+    assert!(Arc::ptr_eq(&first, &second));
+    let third = acquire_context_slot(&mut slot, &mut |_| false, &mut || Ok(Arc::clone(&sw_ctx)))
+        .expect("slot replace");
+    assert!(Arc::ptr_eq(&third, &sw_ctx));
+    evict_shared_context(&ctx);
+    let reacquired = acquire_shared_context_direct(BackendMode::Auto).expect("reacquire");
+    evict_shared_context(&reacquired);
+    let _ = acquire_shared_context(BackendMode::Auto).expect("auto after evict");
+
+    let tr = Arc::new(GpuMemoryTracker::default());
+    tr.set_fail_on_op(1);
+    assert!(create_buffer_with(&tr, 64, &mut |_| None).is_err());
+    assert!(create_buffer_with(&tr, 64, &mut |_| None).is_err());
+    tr.set_fail_on_op(1);
+    assert!(create_texture2d_with(&tr, &mut || None).is_err());
+    assert!(create_texture2d_with(&tr, &mut || None).is_err());
+
+    assert!(checked_rgba8_upload_layout(0, 4, 0).is_err());
+    assert!(checked_rgba8_upload_layout(4, 0, 0).is_err());
+    assert!(checked_rgba8_upload_layout(MAX_SURFACE_DIM + 1, 1, 0).is_err());
+    assert!(checked_rgba8_upload_layout(1, MAX_SURFACE_DIM + 1, 0).is_err());
+    assert!(checked_rgba8_upload_layout(2, 2, 4).is_err());
+    assert!(checked_rgba8_upload_layout(u32::MAX, 4, 0).is_err());
+    assert!(checked_rgba8_upload_layout(2, 2, 16).is_ok());
+
+    let mut arena = FrameUploadArena::new(&ctx.device, &tr, 1024).expect("arena");
+    let mut retired = Vec::new();
+    let _ = arena
+        .write_bytes(&ctx.device, &tr, &mut retired, 16, &[])
+        .expect("empty write");
+    let big_bytes = vec![7u8; (3 * 1024 * 1024) as usize];
+    let _ = arena
+        .write_bytes(&ctx.device, &tr, &mut retired, 16, &big_bytes)
+        .expect("grow write");
+    assert!(arena.realloc_count() >= 1);
+    arena.reset();
+    let _ = arena
+        .reserve_structured::<[f32; 4]>(&ctx.device, &tr, &mut retired, 4)
+        .expect("reserve");
+    tr.set_fail_on_op(1);
+    assert!(
+        arena
+            .write_bytes(&ctx.device, &tr, &mut retired, 16, &[1u8; 4])
+            .is_err()
+    );
+    tr.set_fail_on_op(2);
+    assert!(
+        arena
+            .write_bytes(
+                &ctx.device,
+                &tr,
+                &mut retired,
+                16,
+                &vec![2u8; 8 * 1024 * 1024]
+            )
+            .is_err()
+    );
+    tr.set_fail_on_op(1);
+    assert!(
+        arena
+            .reserve_structured::<[f32; 4]>(&ctx.device, &tr, &mut retired, 2)
+            .is_err()
+    );
+    assert!(
+        arena
+            .alloc_rgba8_upload(&ctx.device, &tr, &mut retired, 0, 0, &[])
+            .is_err()
+    );
+    tr.set_fail_on_op(1);
+    assert!(
+        arena
+            .alloc_rgba8_upload(&ctx.device, &tr, &mut retired, 1, 1, &[0u8; 4])
+            .is_err()
+    );
+    tr.set_fail_on_op(0);
+    drop(retired);
+
+    tr.set_fail_on_op(1);
+    assert!(SceneGpuBuffers::new(&ctx.device, &tr, false).is_err());
+    tr.set_fail_on_op(0);
+
+    for uma in [true, false] {
+        tr.set_fail_on_op(1);
+        assert!(SceneBuffer::new(&ctx.device, &tr, 128, uma).is_err());
+        tr.set_fail_on_op(0);
+        let mut sb = SceneBuffer::new(&ctx.device, &tr, 128, uma).expect("scene buf");
+        let _ = sb.active_buffer();
+        let mut copies = Vec::new();
+        let mut ret = Vec::new();
+        sb.upload_bytes(&ctx.device, &tr, 0, &mut arena, &mut ret, &mut copies, &[])
+            .expect("empty upload");
+        let grow = vec![3u8; 2048];
+        tr.set_fail_on_op(1);
+        assert!(
+            sb.upload_bytes(
+                &ctx.device,
+                &tr,
+                0,
+                &mut arena,
+                &mut ret,
+                &mut copies,
+                &grow,
+            )
+            .is_err()
+        );
+        if !uma {
+            tr.set_fail_on_op(1);
+            assert!(
+                sb.upload_bytes(
+                    &ctx.device,
+                    &tr,
+                    0,
+                    &mut arena,
+                    &mut ret,
+                    &mut copies,
+                    &[1u8; 64],
+                )
+                .is_err()
+            );
+        }
+        tr.set_fail_on_op(0);
+        sb.upload_bytes(
+            &ctx.device,
+            &tr,
+            0,
+            &mut arena,
+            &mut ret,
+            &mut copies,
+            &grow,
+        )
+        .expect("grow upload");
+        assert_eq!(copies.is_empty(), uma);
+    }
+
+    assert!(create_shared_event_with(&mut || None).is_err());
+    tr.set_fail_on_op(1);
+    assert!(FrameRing::new(&ctx.device, &tr).is_err());
+    tr.set_fail_on_op(0);
+    assert!(FrameRing::new_with(&ctx.device, &tr, &mut err_no_adapter).is_err());
+    let mut ring = FrameRing::new(&ctx.device, &tr).expect("ring");
+    assert_eq!(ring.allocator_count(), 3);
+    assert_eq!(ring.completed_fence(), 0);
+    assert!(ring.begin_frame_with(&mut || None).is_err());
+    ring.set_test_faults(true, false);
+    assert!(ring.begin_frame(&ctx.queue).is_err());
+    ring.set_test_faults(false, true);
+    let (_slot, cb) = ring.begin_frame(&ctx.queue).expect("begin");
+    assert!(ring.end_and_submit(&cb, &mut noop_cb).is_err());
+    ring.set_test_faults(false, false);
+    let (_slot, cb2) = ring.begin_frame(&ctx.queue).expect("begin 2");
+    let fv = ring
+        .end_and_submit(&cb2, &mut |c| {
+            noop_cb(c);
+            c.commit();
+        })
+        .expect("submit");
+    assert!(fv >= 1);
+    ring.drain();
+    assert!(ring.max_observed_in_flight() <= 3);
+    assert!(ring.last_gpu_time_us() >= 0.0);
+    assert!(begin_frame_cmd_with(&mut || Err(surface_err("fault"))).is_err());
+    assert!(submit_cmd_buf_with(&mut || Err(surface_err("fault"))).is_err());
+
+    let _ = pipeline_err("detail");
+    assert!(!tier_a_source().is_empty());
+    assert!(!tier_b_source().is_empty());
+    assert!(!macos_build_version().is_empty());
+    let digest = compute_pso_cache_digest("gpu", "x86_64", "15");
+    assert_eq!(hex_digest(&digest).len(), 64);
+    assert!(pso_cache_path_from_home(None, &digest).is_none());
+    assert!(pso_cache_path_from_home(Some(PathBuf::from("/tmp")), &digest).is_some());
+    let _ = default_pso_cache_path("gpu");
+
+    let tmp_dir = std::env::temp_dir().join(format!("kytrix-metal-test-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+    std::fs::create_dir_all(&tmp_dir).expect("create temp dir");
+    let cache_file = tmp_dir.join("nested/pso_cache.metallib");
+    fn ok_mkdir(_: &std::path::Path) -> std::io::Result<()> {
+        Ok(())
+    }
+    fn ok_ser(_: &std::path::Path) -> Result<(), RenderError> {
+        Ok(())
+    }
+    fn ok_rename(_: &std::path::Path, _: &std::path::Path) -> std::io::Result<()> {
+        Ok(())
+    }
+    assert!(
+        serialize_binary_archive_atomic_with(
+            &cache_file,
+            &mut |_| Err(std::io::Error::other("mkdir")),
+            &mut ok_ser,
+            &mut ok_rename,
+        )
+        .is_err()
+    );
+    assert!(
+        serialize_binary_archive_atomic_with(
+            &cache_file,
+            &mut ok_mkdir,
+            &mut |_| Err(surface_err("ser")),
+            &mut ok_rename,
+        )
+        .is_err()
+    );
+    assert!(
+        serialize_binary_archive_atomic_with(
+            &cache_file,
+            &mut ok_mkdir,
+            &mut ok_ser,
+            &mut |_, _| Err(std::io::Error::other("rename")),
+        )
+        .is_err()
+    );
+    assert!(
+        serialize_binary_archive_atomic_with(
+            std::path::Path::new(""),
+            &mut ok_mkdir,
+            &mut ok_ser,
+            &mut ok_rename,
+        )
+        .is_ok()
+    );
+
+    assert!(compile_library(&ctx.device, "invalid msl syntax !!").is_err());
+    let lib_a = compile_library(&ctx.device, &tier_a_source()).expect("lib_a");
+    let lib_b = compile_library(&ctx.device, &tier_b_source()).expect("lib_b");
+    assert!(build_pipeline_descriptor(2, &lib_a, None, None).is_err());
+    assert!(compile_indices_parallel_with(&[0], &|_| Err(RenderError::NoAdapter)).is_err());
+    assert!(
+        !open_or_create_binary_archive_with(
+            Some(&cache_file),
+            &mut |_| true,
+            &mut |_| None,
+            &mut || None,
+        )
+        .1
+    );
+
+    let cold_bank =
+        create_pso_bank_with_cache(&ctx.device, Some(cache_file.clone())).expect("cold");
+    assert!(!cold_bank.cache_hit());
+    assert!(cold_bank.try_get(P_CHART).is_ok());
+    cold_bank.wait_all_ready().expect("cold ready");
+    for idx in 0..PSO_COUNT {
+        assert!(cold_bank.is_ready(idx));
+        assert!(cold_bank.try_get(idx).is_ok());
+    }
+    let warm_bank = create_pso_bank_with_cache(&ctx.device, Some(cache_file)).expect("warm");
+    let _ = warm_bank.cache_hit();
+    warm_bank.wait_all_ready().expect("warm ready");
+    assert!(
+        open_or_create_binary_archive_with(None, &mut |_| false, &mut |_| None, &mut || {
+            let desc = objc2_metal::MTLBinaryArchiveDescriptor::new();
+            desc.setUrl(None);
+            ctx.device.newBinaryArchiveWithDescriptor_error(&desc).ok()
+        })
+        .0
+        .is_some()
+    );
+    let direct_arch_desc = objc2_metal::MTLBinaryArchiveDescriptor::new();
+    direct_arch_desc.setUrl(None);
+    let arch = ctx
+        .device
+        .newBinaryArchiveWithDescriptor_error(&direct_arch_desc)
+        .expect("binary archive");
+    let _ = serialize_binary_archive_atomic(&arch, &tmp_dir.join("empty_arch.metallib"));
+
+    let empty_msl = compile_library(
+        &ctx.device,
+        "#include <metal_stdlib>\nusing namespace metal;\nkernel void k() {}",
+    )
+    .expect("empty msl");
+    assert!(build_pipeline_descriptor(0, &empty_msl, None, None).is_err());
+    let vs_only_msl = compile_library(
+        &ctx.device,
+        "#include <metal_stdlib>\nusing namespace metal;\nvertex float4 vs_quad() { return float4(0.0); }",
+    )
+    .expect("vs only msl");
+    assert!(build_pipeline_descriptor(0, &vs_only_msl, None, None).is_err());
+    let bad_pso_desc =
+        build_pipeline_descriptor(P_CHART, &lib_a, Some(&lib_b), None).expect("chart desc");
+    bad_pso_desc.setVertexDescriptor(None);
+    assert!(compile_pso_from_descriptor(&ctx.device, &bad_pso_desc).is_err());
+    fn fail_create_pso(
+        _: &objc2_metal::MTLRenderPipelineDescriptor,
+    ) -> Result<
+        Retained<objc2::runtime::ProtocolObject<dyn objc2_metal::MTLRenderPipelineState>>,
+        RenderError,
+    > {
+        Err(RenderError::NoAdapter)
+    }
+    fn ok_arch_ser(
+        _: &objc2::runtime::ProtocolObject<dyn objc2_metal::MTLBinaryArchive>,
+        _: &std::path::Path,
+    ) -> Result<(), RenderError> {
+        Ok(())
+    }
+    assert!(compile_tier_psos_with(&[P_CHART], &lib_a, None, None, &fail_create_pso).is_err());
+    assert!(
+        compile_tier_psos_with(&[P_QUAD], &lib_a, None, Some(&arch), &fail_create_pso).is_err()
+    );
+    assert!(
+        compile_tier_psos_with(&[P_QUAD], &lib_a, None, Some(&arch), &|d| {
+            compile_pso_from_descriptor(&ctx.device, d)
+        })
+        .is_ok()
+    );
+    let pop_path = tmp_dir.join("pop_arch.metallib");
+    assert!(!populate_and_serialize_binary_archive_with(
+        &arch,
+        &pop_path,
+        &empty_msl,
+        &lib_b,
+        &mut |_, _| true,
+        &mut ok_arch_ser,
+    ));
+    assert!(!populate_and_serialize_binary_archive_with(
+        &arch,
+        &pop_path,
+        &lib_a,
+        &lib_b,
+        &mut |_, _| false,
+        &mut ok_arch_ser,
+    ));
+    assert!(!populate_and_serialize_binary_archive_with(
+        &arch,
+        &pop_path,
+        &lib_a,
+        &lib_b,
+        &mut |_, _| true,
+        &mut |_, _| err_no_adapter(),
+    ));
+    assert!(populate_and_serialize_binary_archive_with(
+        &arch,
+        &pop_path,
+        &lib_a,
+        &lib_b,
+        &mut |_, _| true,
+        &mut ok_arch_ser,
+    ));
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+
+    let pso_arr = create_all_pipelines_with(&lib_a, &lib_b, &mut |desc| {
+        Ok(ctx
+            .device
+            .newRenderPipelineStateWithDescriptor_error(desc)
+            .expect("pso"))
+    })
+    .expect("all 9 psos");
+    let ready_bank = PsoBank::from_ready(pso_arr, true);
+    assert!(ready_bank.cache_hit());
+    assert!(ready_bank.is_ready(0));
+    assert!(ready_bank.try_get(0).is_ok());
+    assert!(create_all_pipelines_with(&empty_msl, &lib_b, &mut fail_create_pso).is_err());
+    assert!(create_all_pipelines_with(&lib_a, &lib_b, &mut fail_create_pso).is_err());
+
+    fn ok_tier_a_empty(
+        _: &objc2::runtime::ProtocolObject<dyn MTLDevice>,
+        _: &[usize],
+        _: &objc2::runtime::ProtocolObject<dyn objc2_metal::MTLLibrary>,
+        _: Option<&objc2::runtime::ProtocolObject<dyn objc2_metal::MTLBinaryArchive>>,
+    ) -> Result<
+        Vec<(
+            usize,
+            Retained<objc2::runtime::ProtocolObject<dyn objc2_metal::MTLRenderPipelineState>>,
+        )>,
+        RenderError,
+    > {
+        Ok(Vec::new())
+    }
+    fn dummy_tier_a(
+        _: &objc2::runtime::ProtocolObject<dyn MTLDevice>,
+        _: &[usize],
+        _: &objc2::runtime::ProtocolObject<dyn objc2_metal::MTLLibrary>,
+        _: Option<&objc2::runtime::ProtocolObject<dyn objc2_metal::MTLBinaryArchive>>,
+    ) -> Result<
+        Vec<(
+            usize,
+            Retained<objc2::runtime::ProtocolObject<dyn objc2_metal::MTLRenderPipelineState>>,
+        )>,
+        RenderError,
+    > {
+        Err(RenderError::NoAdapter)
+    }
+    fn dummy_tier_b(
+        _: &objc2::runtime::ProtocolObject<dyn MTLDevice>,
+        _: &[usize],
+        _: &objc2::runtime::ProtocolObject<dyn objc2_metal::MTLLibrary>,
+        _: &objc2::runtime::ProtocolObject<dyn objc2_metal::MTLLibrary>,
+        _: Option<&objc2::runtime::ProtocolObject<dyn objc2_metal::MTLBinaryArchive>>,
+    ) -> Result<
+        Vec<(
+            usize,
+            Retained<objc2::runtime::ProtocolObject<dyn objc2_metal::MTLRenderPipelineState>>,
+        )>,
+        RenderError,
+    > {
+        Err(RenderError::NoAdapter)
+    }
+    fn fail_compile_lib(
+        _: &objc2::runtime::ProtocolObject<dyn MTLDevice>,
+    ) -> Result<Retained<objc2::runtime::ProtocolObject<dyn objc2_metal::MTLLibrary>>, RenderError>
+    {
+        Err(RenderError::NoAdapter)
+    }
+    assert!(
+        create_pso_bank_with_ops(
+            &ctx.device,
+            None,
+            &mut |_| err_no_adapter(),
+            &mut dummy_tier_a,
+            Box::new(fail_compile_lib),
+            Box::new(dummy_tier_b),
+        )
+        .is_err()
+    );
+    assert!(
+        create_pso_bank_with_ops(
+            &ctx.device,
+            None,
+            &mut |d| compile_library(d, &tier_a_source()),
+            &mut dummy_tier_a,
+            Box::new(fail_compile_lib),
+            Box::new(dummy_tier_b),
+        )
+        .is_err()
+    );
+    let err_bg_bank = create_pso_bank_with_ops(
+        &ctx.device,
+        None,
+        &mut |d| compile_library(d, &tier_a_source()),
+        &mut ok_tier_a_empty,
+        Box::new(fail_compile_lib),
+        Box::new(dummy_tier_b),
+    )
+    .expect("bg err spawn");
+    assert!(err_bg_bank.try_get(0).is_err());
+    let err_tier_b_bank = create_pso_bank_with_ops(
+        &ctx.device,
+        None,
+        &mut |d| compile_library(d, &tier_a_source()),
+        &mut ok_tier_a_empty,
+        Box::new(|d| compile_library(d, &tier_b_source())),
+        Box::new(dummy_tier_b),
+    )
+    .expect("bg tier b err spawn");
+    assert!(err_tier_b_bank.try_get(2).is_err());
+
+    let empty_slots: Arc<[PsoSlotCell; PSO_COUNT]> =
+        Arc::new(std::array::from_fn(|_| PsoSlotCell::new()));
+    let empty_join = std::thread::spawn(|| Ok(()));
+    let empty_bank = PsoBank::from_split(empty_slots, empty_join, false);
+    assert!(!empty_bank.is_ready(0));
+    assert!(empty_bank.try_get(0).is_err());
+
+    let slot_dl = DisplayLinkDrawableSlot::new();
+    assert!(!slot_dl.has_pending());
+    assert!(slot_dl.target_presentation_s().is_none());
+    assert!(slot_dl.take().is_none());
+    slot_dl.clear();
+
+    let layer = CAMetalLayer::new();
+    layer.setDevice(Some(&ctx.device));
+    layer.setPixelFormat(MTLPixelFormat::BGRA8Unorm_sRGB);
+    layer.setDrawableSize(CGSize::new(128.0, 128.0));
+    layer.setMaximumDrawableCount(2);
+    assert!(
+        MetalPresenter::new_with(Retained::clone(&layer), (128, 128), None, &mut |_| {
+            err_no_adapter()
+        })
+        .is_err()
+    );
+    assert!(
+        MetalPresenter::new_with_colorspace(
+            &ctx,
+            Retained::clone(&layer),
+            128,
+            128,
+            1.0,
+            None,
+            &mut || None,
+        )
+        .is_err()
+    );
+    let mut pres_no_dl = MetalPresenter::new(&ctx, Retained::clone(&layer), 128, 128, 2.0, None)
+        .expect("pres no dl");
+    assert!(pres_no_dl.acquire_with(&mut |_| None).is_none());
+    let mut pres = MetalPresenter::new(
+        &ctx,
+        Retained::clone(&layer),
+        128,
+        128,
+        2.0,
+        Some(Arc::clone(&slot_dl)),
+    )
+    .expect("presenter");
+    assert_eq!(pres.active_dimensions(), (128, 128));
+    assert!(!pres.will_reconfigure_on_resize(128, 128));
+    assert!(pres.will_reconfigure_on_resize(256, 128));
+    pres.set_in_modal_loop(true);
+    assert_eq!(pres.current_max_latency(), 2);
+    pres.set_in_modal_loop(false);
+    assert_eq!(pres.current_max_latency(), 1);
+    pres.set_needs_backdrop_read(true);
+    pres.set_needs_backdrop_read(false);
+    fn noop_present() {}
+    fn noop_sched(
+        _: &objc2::runtime::ProtocolObject<dyn objc2_quartz_core::CAMetalDrawable>,
+        _: f64,
+    ) {
+    }
+    fn noop_pres_now(_: &objc2::runtime::ProtocolObject<dyn objc2_quartz_core::CAMetalDrawable>) {}
+    let drawable = layer.nextDrawable().expect("drawable 1");
+    slot_dl.store(drawable, 12.34);
+    assert!(slot_dl.target_presentation_s().is_some());
+    assert!(pres.acquire_with(&mut |_| None).is_some());
+    let cb_p = ctx.queue.commandBuffer().expect("cb");
+    pres.commit_and_present(&cb_p);
+    cb_p.waitUntilCompleted();
+    let drawable2 = layer.nextDrawable().expect("drawable 2");
+    pres.set_in_modal_loop(true);
+    slot_dl.store(drawable2, 0.0);
+    assert!(pres.acquire_with(&mut |_| None).is_some());
+    let cb_p2 = ctx.queue.commandBuffer().expect("cb2");
+    pres.commit_and_present(&cb_p2);
+    cb_p2.waitUntilCompleted();
+    pres.set_in_modal_loop(false);
+    let drawable3 = layer.nextDrawable().expect("drawable 3");
+    pres.set_needs_backdrop_read(true);
+    slot_dl.store(drawable3, 0.0);
+    let _ = pres.acquire_with(&mut |_| None);
+    pres.set_needs_backdrop_read(false);
+    let drawable4 = layer.nextDrawable().expect("drawable 4");
+    assert!(pres.acquire_with(&mut |_| None).is_none());
+    let mut commits_m = 0usize;
+    let mut sched_m = 0usize;
+    let mut pres_now = 0usize;
+    commit_and_present_with(
+        true,
+        Some(QueuedMetalDrawable {
+            drawable: drawable4,
+            target_presentation_s: 0.0,
+        }),
+        &mut || commits_m += 1,
+        &mut || {
+            noop_present();
+            sched_m += 1;
+        },
+        &mut noop_sched,
+        &mut |d| {
+            noop_pres_now(d);
+            pres_now += 1;
+        },
+    );
+    assert_eq!((commits_m, sched_m, pres_now), (1, 1, 1));
+    let d_stale = layer.nextDrawable().expect("stale drawable");
+    assert!(!pres.resize(128, 128));
+    assert!(pres.resize(256, 160));
+    assert_eq!(pres.resize_buffers_count(), 1);
+    slot_dl.store(d_stale, 0.0);
+    assert!(pres.acquire_with(&mut |_| None).is_none());
+    assert!(pres.acquire_with(&mut |_| None).is_none());
+    let mut dummy_commits = 0usize;
+    commit_and_present_with(
+        false,
+        None,
+        &mut || dummy_commits += 1,
+        &mut noop_present,
+        &mut noop_sched,
+        &mut noop_pres_now,
+    );
+    assert_eq!(dummy_commits, 1);
+    let d_sched = layer.nextDrawable().expect("sched drawable");
+    let mut sched_commits = 0usize;
+    commit_and_present_with(
+        false,
+        Some(QueuedMetalDrawable {
+            drawable: d_sched,
+            target_presentation_s: 1.0,
+        }),
+        &mut || sched_commits += 1,
+        &mut noop_present,
+        &mut noop_sched,
+        &mut noop_pres_now,
+    );
+    assert_eq!(sched_commits, 1);
+
+    assert!(
+        MetalRenderer::build_with_ops(
+            err_no_adapter(),
+            &mut make_ring_ctx,
+            &mut make_tex_ctx,
+            &mut dummy_pres_init,
+        )
+        .is_err()
+    );
+    assert!(
+        MetalRenderer::build_with_ops(
+            Ok(Arc::clone(&ctx)),
+            &mut |_, _| err_no_adapter(),
+            &mut make_tex_ctx,
+            &mut dummy_pres_init,
+        )
+        .is_err()
+    );
+    assert!(
+        MetalRenderer::build_with_ops(
+            Ok(Arc::clone(&ctx)),
+            &mut make_ring_ctx,
+            &mut |_, _| err_no_adapter(),
+            &mut dummy_pres_init,
+        )
+        .is_err()
+    );
+    assert!(
+        MetalRenderer::build_with_ops(
+            Ok(Arc::clone(&ctx)),
+            &mut make_ring_ctx,
+            &mut make_tex_ctx,
+            &mut dummy_pres_init,
+        )
+        .is_err()
+    );
+    assert!(
+        MetalRenderer::build_with_ops(
+            Ok(Arc::clone(&ctx)),
+            &mut make_ring_ctx,
+            &mut make_tex_ctx,
+            &mut |_, tr| {
+                tr.set_fail_on_op(1);
+                Ok((None, Some((64, 64, 64, 64))))
+            },
+        )
+        .is_err()
+    );
+    assert!(
+        MetalRenderer::build_with_ops(
+            Ok(Arc::clone(&ctx)),
+            &mut make_ring_ctx,
+            &mut make_tex_ctx,
+            &mut |_, tr| {
+                tr.set_fail_on_op(9);
+                Ok((None, Some((64, 64, 64, 64))))
+            },
+        )
+        .is_err()
+    );
+    assert!(
+        MetalRenderer::build_with_ops(
+            Ok(Arc::clone(&ctx)),
+            &mut make_ring_ctx,
+            &mut make_tex_ctx,
+            &mut |_, tr| {
+                tr.set_fail_on_op(25);
+                Ok((None, Some((64, 64, 64, 64))))
+            },
+        )
+        .is_err()
+    );
+    assert!(
+        MetalRenderer::new_with_presenter(BackendMode::Auto, &mut |_| err_no_adapter()).is_err()
+    );
+    let mut pres_r = MetalRenderer::new_with_presenter(BackendMode::Auto, &mut |c| {
+        MetalPresenter::new(c, Retained::clone(&layer), 64, 64, 1.0, None)
+    })
+    .expect("pres renderer");
+    assert_eq!(pres_r.surface_capacity_dimensions(), Some((64, 64)));
+    assert!(pres_r.readback().is_err());
+    assert!(pres_r.readback_full_target().is_err());
+    pres_r.set_in_modal_loop(true);
+    assert_eq!(pres_r.current_max_latency(), 2);
+    pres_r.set_in_modal_loop(false);
+    pres_r.resize(96, 96).expect("pres resize");
+    pres_r.resize(96, 96).expect("pres resize same");
+    assert_eq!(pres_r.resize_buffers_count(), 1);
+    let _ = pres_r.has_unified_memory();
+    let _ = pres_r.context();
+    let _ = pres_r.tracker_ref();
+    let _ = pres_r.ring_mut();
+
+    let mut no_target_r =
+        MetalRenderer::build_with_context(Ok(Arc::clone(&ctx)), &mut |_, _| Ok((None, None)))
+            .expect("no target");
+    assert!(no_target_r.readback().is_err());
+    assert!(no_target_r.readback_full_target().is_err());
+    assert!(
+        no_target_r
+            .render_frame(
+                &DisplayList::default(),
+                &MotionTable::default(),
+                &mut GlyphAtlas::new(64, 4)
+            )
+            .is_err()
+    );
+
+    let mut cap_r = MetalRenderer::new_headless_with_capacity(
+        128,
+        128,
+        128 + AUX_TARGET_QUANTUM * 2,
+        128 + AUX_TARGET_QUANTUM * 2,
+        BackendMode::Auto,
+    )
+    .expect("cap renderer");
+    let mut dl = DisplayList::default();
+    dl.reset([128, 128], Theme::dark().palette.canvas);
+    dl.generation = 1;
+    dl.ambient_backdrop = Some(GpuAmbientBackdrop::default());
+    dl.clips.push(GpuClipEntry {
+        rect: [0.0, 0.0, 128.0, 128.0],
+        radii: [4.0; 4],
+        parent: 0,
+        motion_id: 0,
+        pad: [0; 2],
+    });
+    dl.emit_quad(EffectQuad {
+        rect: [8.0, 8.0, 32.0, 32.0],
+        radii: [4.0; 4],
+        fills: [Color::hex(0xEF4444).to_premul_linear(), [0.0; 4]],
+        border_shadow: [[0.0; 4], [0.0; 4]],
+        metrics: [0.0; 6],
+        meta: [0, 1, 0, 0, 0, 0],
+    });
+    dl.emit_brand_loader(GpuBrandLoader {
+        rect: [48.0, 8.0, 24.0, 24.0],
+        opacity: 1.0,
+        clip_id: 0,
+        motion_id: 0,
+        variant: 0,
+    });
+    let mut tess = TessellatedChart::default();
+    tess.vertices.extend_from_slice(&[
+        GpuChartVertex {
+            pos: [10.0, 50.0],
+            color: Color::hex(0x38BDF8).to_premul_linear(),
+            aa_coord: 0.0,
+            aa_feather: 0.25,
+        },
+        GpuChartVertex {
+            pos: [40.0, 50.0],
+            color: Color::hex(0x38BDF8).to_premul_linear(),
+            aa_coord: 0.0,
+            aa_feather: 0.25,
+        },
+        GpuChartVertex {
+            pos: [25.0, 80.0],
+            color: Color::hex(0x38BDF8).to_premul_linear(),
+            aa_coord: 0.0,
+            aa_feather: 0.25,
+        },
+    ]);
+    tess.indices.extend_from_slice(&[0, 1, 2]);
+    dl.emit_chart(ChartDrawItem {
+        tess: Arc::new(tess),
+        clip_id: 1,
+        motion_id: 0,
+    });
+    for kind in 0..4u32 {
+        dl.emit_chart_glow(GpuChartGlow {
+            bounds: [
+                50.0 + kind as f32 * 16.0,
+                50.0,
+                66.0 + kind as f32 * 16.0,
+                74.0,
+            ],
+            color: Color::hex(0x22C55E).to_premul_linear(),
+            geom_a: [
+                54.0 + kind as f32 * 16.0,
+                54.0,
+                62.0 + kind as f32 * 16.0,
+                70.0,
+            ],
+            geom_b: [58.0 + kind as f32 * 16.0, 52.0, 72.0, 1.5],
+            geom_c: [1.0, 1.0, 0.0, 0.0],
+            falloff: [2.0, 6.0, 0.45, 0.25],
+            kind,
+            clip_id: 1,
+            motion_id: 0,
+            max_r: 8.0,
+        });
+    }
+    let semi_img = Arc::new(DecodedImage::from_srgb_rgba8(
+        2,
+        2,
+        vec![
+            255, 0, 0, 128, 0, 255, 0, 255, 0, 0, 255, 0, 255, 255, 255, 180,
+        ],
+    ));
+    dl.images.push((ResourceId(70_001), semi_img));
+    dl.emit_tex_quad(
+        TexQuad {
+            rect: [8.0, 90.0, 16.0, 16.0],
+            uv: [0.0, 0.0, 1.0, 1.0],
+            color: Color::WHITE.to_premul_linear(),
+            radii: [4.0; 4],
+            meta: [0, 0, TexQuad::MODE_IMAGE, 0],
+        },
+        TexSource::Image(0),
+    );
+    dl.push_layer([0.0, 0.0, 128.0, 128.0], 0.75, 0);
+    dl.emit_backdrop_blur(BackdropBlurItem {
+        rect: [30.0, 90.0, 24.0, 24.0],
+        radii: [4.0; 4],
+        blur_px: 8.0,
+        clip_id: 0,
+        motion_id: 0,
+        pad: 0,
+    });
+    dl.pop_layer();
+    dl.emit_backdrop_blur(BackdropBlurItem {
+        rect: [60.0, 90.0, 24.0, 24.0],
+        radii: [4.0; 4],
+        blur_px: 4.0,
+        clip_id: 0,
+        motion_id: 0,
+        pad: 0,
+    });
+    dl.emit_backdrop_blur(BackdropBlurItem {
+        rect: [92.0, 90.0, 24.0, 24.0],
+        radii: [4.0; 4],
+        blur_px: 4.0,
+        clip_id: 0,
+        motion_id: 0,
+        pad: 0,
+    });
+
+    let mut atlas = GlyphAtlas::new(64, 4);
+    let mut motion = MotionTable::default();
+    let mut app_m = App::new();
+    let wid_m = app_m.create_window(
+        "metal-motion",
+        LogicalSize::new(px(128.0), px(128.0)),
+        ScaleFactor::ONE,
+    );
+    let root_m = app_m.window(wid_m).unwrap().root();
+    let n_m = app_m
+        .window_mut(wid_m)
+        .unwrap()
+        .create_box(root_m, LayoutStyle::default(), VisualStyle::default())
+        .unwrap();
+    let (slot_m, _, _) = motion.bind_node_full(
+        n_m,
+        0,
+        Vec2::new(2.0, 3.0),
+        1.0,
+        NodeMotionSnapshot::IDENTITY,
+        false,
+        [0.0, 0.0, 10.0, 10.0],
+        Affine2D::translate(2.0, 3.0),
+        false,
+    );
+    let bd_static = BackdropBlurItem {
+        rect: [10.0, 10.0, 20.0, 20.0],
+        radii: [0.0; 4],
+        blur_px: 6.0,
+        clip_id: 0,
+        motion_id: 0,
+        pad: 0,
+    };
+    let bd_moved = BackdropBlurItem {
+        motion_id: slot_m,
+        ..bd_static
+    };
+    let _ = backdrop_world_rect(&bd_static, &motion);
+    let _ = backdrop_world_rect(&bd_moved, &motion);
+    let _ = expand_rect_over_backdrops([10, 10, 10, 10], &[bd_moved], &motion, (128, 128));
+    let _ = expand_rect_over_backdrops([0, 0, 120, 120], &[bd_static], &motion, (128, 128));
+
+    let st1 = cap_r
+        .render_first_frame(&dl, &motion, &mut atlas)
+        .expect("first");
+    assert!(!st1.skipped);
+    assert!(cap_r.aux_alloc_generation() >= 2);
+    assert!(cap_r.backdrop_copy_count() >= 1);
+    assert!(cap_r.kawase_pass_count() >= 2);
+    assert!(cap_r.backdrop_capacity().is_some());
+    assert!(cap_r.image_atlas_page_count() >= 1);
+    assert!(cap_r.image_cache_len() >= 1);
+    assert!(cap_r.has_cached_image(ResourceId(70_001)));
+
+    let st_mot = cap_r
+        .render_motion_only(&dl, &motion, &mut atlas)
+        .expect("motion only");
+    assert_eq!(st_mot.atlas_upload_bytes, 0);
+    assert_eq!(cap_r.batch_rebuilds(), 1);
+
+    let full_img = cap_r.readback_full_target().expect("full target readback");
+    assert!(full_img.width > 128);
+    let active_img = cap_r.readback().expect("active readback");
+    assert_eq!((active_img.width, active_img.height), (128, 128));
+
+    let off_tex = create_private_texture2d(
+        &cap_r.context().device,
+        cap_r.tracker_ref(),
+        8,
+        8,
+        MTLPixelFormat::BGRA8Unorm_sRGB,
+        MTLTextureUsage::RenderTarget,
+    )
+    .expect("rb tex");
+    fn make_rb_shared(
+        d: &objc2::runtime::ProtocolObject<dyn MTLDevice>,
+        t: &Arc<GpuMemoryTracker>,
+        sz: u64,
+    ) -> Result<crate::render::metal::memory::TrackedBuffer, RenderError> {
+        create_buffer(d, t, sz, MTLResourceOptions::StorageModeShared)
+    }
+    fn rb_begin_ok(
+        r: &mut FrameRing,
+        q: &objc2::runtime::ProtocolObject<dyn MTLCommandQueue>,
+    ) -> Result<
+        (
+            usize,
+            Retained<objc2::runtime::ProtocolObject<dyn MTLCommandBuffer>>,
+        ),
+        RenderError,
+    > {
+        r.begin_frame(q)
+    }
+    fn rb_submit_ok(
+        r: &mut FrameRing,
+        cb: &objc2::runtime::ProtocolObject<dyn MTLCommandBuffer>,
+    ) -> Result<u64, RenderError> {
+        r.end_and_submit(cb, &mut |c| c.commit())
+    }
+    fn rb_map_ok(
+        b: &objc2::runtime::ProtocolObject<dyn MTLBuffer>,
+    ) -> Result<*mut u8, RenderError> {
+        Ok(b.contents().as_ptr().cast::<u8>())
+    }
+    assert!(
+        cap_r
+            .readback_texture_region_with(
+                &off_tex.texture,
+                8,
+                8,
+                &mut make_rb_shared,
+                &mut rb_begin_ok,
+                &mut rb_submit_ok,
+                &mut rb_map_ok,
+            )
+            .is_ok()
+    );
+    assert!(
+        cap_r
+            .readback_texture_region_with(
+                &off_tex.texture,
+                8,
+                8,
+                &mut |_, _, _| Err(RenderError::Readback("rb alloc".into())),
+                &mut rb_begin_ok,
+                &mut rb_submit_ok,
+                &mut rb_map_ok,
+            )
+            .is_err()
+    );
+    assert!(
+        cap_r
+            .readback_texture_region_with(
+                &off_tex.texture,
+                8,
+                8,
+                &mut make_rb_shared,
+                &mut |_, _| Err(RenderError::Readback("begin".into())),
+                &mut rb_submit_ok,
+                &mut rb_map_ok,
+            )
+            .is_err()
+    );
+    assert!(
+        cap_r
+            .readback_texture_region_with(
+                &off_tex.texture,
+                8,
+                8,
+                &mut make_rb_shared,
+                &mut rb_begin_ok,
+                &mut |_, _| Err(RenderError::Readback("submit".into())),
+                &mut rb_map_ok,
+            )
+            .is_err()
+    );
+    assert!(
+        cap_r
+            .readback_texture_region_with(
+                &off_tex.texture,
+                8,
+                8,
+                &mut make_rb_shared,
+                &mut rb_begin_ok,
+                &mut rb_submit_ok,
+                &mut |_| Err(RenderError::Readback("map".into())),
+            )
+            .is_err()
+    );
+
+    assert!(RendererBackend::backend_name(&cap_r).starts_with("Metal("));
+    RendererBackend::set_in_modal_loop(&mut cap_r, true);
+    cap_r.touch_cached_image((ResourceId(999_999), 1, 1));
+
+    let mut dl_semi = DisplayList::default();
+    dl_semi.reset([128, 128], Color::rgba8(0, 0, 0, 0));
+    dl_semi.generation = 2;
+    dl_semi.emit_quad(EffectQuad {
+        rect: [4.0, 4.0, 32.0, 32.0],
+        radii: [0.0; 4],
+        fills: [Color::rgba8(200, 100, 50, 128).to_premul_linear(), [0.0; 4]],
+        border_shadow: [[0.0; 4], [0.0; 4]],
+        metrics: [0.0; 6],
+        meta: [0, 0, 0, 0, 0, 0],
+    });
+    dl_semi.images.push((
+        ResourceId(70_010),
+        Arc::new(DecodedImage {
+            width: 0,
+            height: 0,
+            pixels: Bytes::new(),
+        }),
+    ));
+    dl_semi.images.push((
+        ResourceId(70_011),
+        Arc::new(DecodedImage {
+            width: 4,
+            height: 4,
+            pixels: Bytes::from_static(&[1, 2, 3]),
+        }),
+    ));
+    dl_semi.images.push((
+        ResourceId(70_012),
+        Arc::new(DecodedImage::from_srgb_rgba8(2, 2, vec![255; 16])),
+    ));
+    dl_semi.images.push((
+        ResourceId(70_013),
+        Arc::new(DecodedImage::from_srgb_rgba8(2, 2, vec![200; 16])),
+    ));
+    let empty_tess = TessellatedChart::default();
+    let empty_chart_idx = dl_semi.charts.len() as u32;
+    dl_semi.charts.push(ChartDrawItem {
+        tess: Arc::new(empty_tess),
+        clip_id: 0,
+        motion_id: 0,
+    });
+    dl_semi
+        .items
+        .push(crate::scene::RenderBatch::Chart(empty_chart_idx));
+    dl_semi.emit_tex_quad(
+        TexQuad {
+            rect: [0.0, 0.0, 4.0, 4.0],
+            uv: [0.0, 0.0, 1.0, 1.0],
+            color: Color::WHITE.to_premul_linear(),
+            radii: [0.0; 4],
+            meta: [0, 0, TexQuad::MODE_IMAGE, 0],
+        },
+        TexSource::Image(0),
+    );
+    dl_semi.emit_tex_quad(
+        TexQuad {
+            rect: [2.0, 2.0, 8.0, 8.0],
+            uv: [0.0, 0.0, 1.0, 1.0],
+            color: Color::WHITE.to_premul_linear(),
+            radii: [0.0; 4],
+            meta: [0, 0, TexQuad::MODE_IMAGE, 0],
+        },
+        TexSource::Image(2),
+    );
+    dl_semi.emit_tex_quad(
+        TexQuad {
+            rect: [12.0, 2.0, 8.0, 8.0],
+            uv: [0.0, 0.0, 1.0, 1.0],
+            color: Color::WHITE.to_premul_linear(),
+            radii: [0.0; 4],
+            meta: [0, 0, TexQuad::MODE_IMAGE, 0],
+        },
+        TexSource::Image(3),
+    );
+    dl_semi.push_layer([0.0, 0.0, 128.0, 128.0], 0.0, 0);
+    dl_semi.push_layer([0.0, 0.0, 64.0, 64.0], 0.5, 0);
+    dl_semi.emit_quad(EffectQuad::default());
+    dl_semi.pop_layer();
+    dl_semi.pop_layer();
+    dl_semi.pop_layer();
+    dl_semi.push_layer([0.0, 0.0, 128.0, 128.0], 0.75, 0);
+    dl_semi.push_layer([0.0, 0.0, 128.0, 128.0], 0.5, 0);
+    dl_semi.pop_layer();
+    dl_semi.push_layer([0.0, 0.0, 128.0, 128.0], 0.6, 0);
+    let _ = cap_r
+        .render_frame(&dl_semi, &motion, &mut atlas)
+        .expect("semi + unclosed layers");
+    let _ = cap_r
+        .render_motion_only(&dl_semi, &motion, &mut atlas)
+        .expect("motion only with null image key");
+    let semi_rb = cap_r.readback().expect("semi readback");
+    assert_eq!((semi_rb.width, semi_rb.height), (128, 128));
+
+    let mut dl_empty = DisplayList::default();
+    dl_empty.reset([128, 128], Color::hex(0x111111));
+    dl_empty.clips.clear();
+    dl_empty.generation = 3;
+    let _ = cap_r
+        .render_frame(&dl_empty, &motion, &mut atlas)
+        .expect("empty dl");
+
+    let mut dl_bd_reuse = DisplayList::default();
+    dl_bd_reuse.reset([128, 128], Color::hex(0x16161A));
+    dl_bd_reuse.generation = 4;
+    dl_bd_reuse.emit_backdrop_blur(BackdropBlurItem {
+        rect: [4.0, 4.0, 20.0, 20.0],
+        radii: [0.0; 4],
+        blur_px: 4.0,
+        clip_id: 0,
+        motion_id: 0,
+        pad: 0,
+    });
+    dl_bd_reuse.emit_backdrop_blur(BackdropBlurItem {
+        rect: [80.0, 4.0, 20.0, 20.0],
+        radii: [0.0; 4],
+        blur_px: 4.0,
+        clip_id: 0,
+        motion_id: 0,
+        pad: 0,
+    });
+    dl_bd_reuse.emit_backdrop_blur(BackdropBlurItem {
+        rect: [4.0, 80.0, 20.0, 20.0],
+        radii: [0.0; 4],
+        blur_px: 8.0,
+        clip_id: 0,
+        motion_id: 0,
+        pad: 0,
+    });
+    dl_bd_reuse.emit_backdrop_blur(bd_moved);
+    let _ = cap_r
+        .render_frame(&dl_bd_reuse, &motion, &mut atlas)
+        .expect("bd reuse + diff blur + motion");
+
+    cap_r.set_frame_damage(RenderDamage::Partial([80, 80, 20, 20]));
+    let _ = cap_r
+        .render_frame(&dl_bd_reuse, &motion, &mut atlas)
+        .expect("partial bd skip");
+
+    let mut big_r = MetalRenderer::new_headless(1024, 1024, BackendMode::Auto).expect("big r");
+    let mut dl_big = DisplayList::default();
+    dl_big.reset([1024, 1024], Color::hex(0x16161A));
+    dl_big.generation = 1;
+    dl_big.push_layer([0.0, 0.0, 1024.0, 1024.0], 0.8, 0);
+    dl_big.emit_quad(EffectQuad {
+        rect: [10.0, 10.0, 40.0, 40.0],
+        radii: [0.0; 4],
+        fills: [Color::WHITE.to_premul_linear(), [0.0; 4]],
+        border_shadow: [[0.0; 4], [0.0; 4]],
+        metrics: [0.0; 6],
+        meta: [0, 0, 0, 0, 0, 0],
+    });
+    dl_big.pop_layer();
+    let _ = big_r
+        .render_frame(&dl_big, &motion, &mut atlas)
+        .expect("big layer");
+    let mut dl_small = DisplayList::default();
+    dl_small.reset([64, 64], Color::hex(0x16161A));
+    dl_small.generation = 2;
+    let _ = big_r
+        .render_frame(&dl_small, &motion, &mut atlas)
+        .expect("shrink offscreen");
+    big_r
+        .trim_idle_resources()
+        .expect("trim layers + offscreen");
+    cap_r.trim_idle_resources().expect("trim");
+
+    let mut evict_r = MetalRenderer::new_headless(128, 128, BackendMode::Auto).expect("evict r");
+    let mut dl_evict = DisplayList::default();
+    dl_evict.reset([128, 128], Theme::dark().palette.canvas);
+    dl_evict.generation = 1;
+    let big_px = Arc::new(DecodedImage::from_srgb_rgba8(
+        160,
+        160,
+        [0u8, 255, 0, 255].repeat(160 * 160),
+    ));
+    dl_evict.images.push((ResourceId(1), Arc::clone(&big_px)));
+    let tile_px = Arc::new(DecodedImage::from_srgb_rgba8(
+        120,
+        120,
+        [0u8, 128, 255, 255].repeat(120 * 120),
+    ));
+    for i in 0..18u32 {
+        dl_evict
+            .images
+            .push((ResourceId(10_000 + i), Arc::clone(&tile_px)));
+    }
+    let px1 = Arc::new(DecodedImage::from_srgb_rgba8(1, 1, vec![255, 0, 0, 255]));
+    for i in 0..515u32 {
+        dl_evict
+            .images
+            .push((ResourceId(80_000 + i), Arc::clone(&px1)));
+    }
+    let _ = evict_r
+        .render_frame(&dl_evict, &motion, &mut atlas)
+        .expect("evict batch 1");
+    dl_evict.generation = 2;
+    dl_evict.images.clear();
+    dl_evict.images.push((ResourceId(90_001), Arc::clone(&px1)));
+    dl_evict.images.push((ResourceId(80_514), Arc::clone(&px1)));
+    dl_evict.emit_tex_quad(
+        TexQuad {
+            rect: [4.0, 4.0, 8.0, 8.0],
+            uv: [0.0, 0.0, 1.0, 1.0],
+            color: Color::WHITE.to_premul_linear(),
+            radii: [0.0; 4],
+            meta: [0, 0, TexQuad::MODE_IMAGE, 0],
+        },
+        TexSource::Image(1),
+    );
+    let _ = evict_r
+        .render_frame(&dl_evict, &motion, &mut atlas)
+        .expect("evict batch 2");
+    assert!(evict_r.image_cache_len() <= 512);
+    assert!(evict_r.image_atlas_page_count() >= 2);
+    let _ = evict_r
+        .render_frame(&dl_empty, &motion, &mut atlas)
+        .expect("recycle retired image allocs");
+
+    let mut atlas_sw = GlyphAtlas::new(256, 2);
+    let mask_px = vec![255u8; 4 * 4 * 4];
+    let fill_px = vec![255u8; 200 * 200 * 4];
+    let _ = atlas_sw.alloc_upload(
+        crate::text::atlas::AtlasKind::Mask,
+        200,
+        200,
+        0,
+        0,
+        &fill_px,
+    );
+    let _ = atlas_sw.alloc_upload(
+        crate::text::atlas::AtlasKind::Mask,
+        200,
+        200,
+        0,
+        0,
+        &fill_px,
+    );
+    let mut atlas_r = MetalRenderer::new_headless(64, 64, BackendMode::Auto).expect("atlas r");
+    let _ = atlas_r
+        .render_frame(&dl_empty, &motion, &mut atlas_sw)
+        .expect("atlas mask pages");
+    let _ = atlas_sw.alloc_upload(crate::text::atlas::AtlasKind::Mask, 4, 4, 0, 0, &mask_px);
+    let _ = atlas_r
+        .render_frame(&dl_empty, &motion, &mut atlas_sw)
+        .expect("atlas inc dirty");
+    let _ = atlas_sw.alloc_upload(crate::text::atlas::AtlasKind::Mask, 4, 4, 0, 0, &mask_px);
+    let _ = atlas_sw.drain_dirty_uploads();
+    let _ = atlas_r
+        .render_frame(&dl_empty, &motion, &mut atlas_sw)
+        .expect("atlas non-inc rev");
+    let _ = atlas_sw.alloc_upload(
+        crate::text::atlas::AtlasKind::Color,
+        200,
+        200,
+        0,
+        0,
+        &fill_px,
+    );
+    let _ = atlas_r
+        .render_frame(&dl_empty, &motion, &mut atlas_sw)
+        .expect("atlas kind replace");
+
+    let mut empty_dmg = MetalRenderer::new_headless(64, 64, BackendMode::Auto).expect("dmg r");
+    let mut dl_dmg = DisplayList::default();
+    dl_dmg.reset([64, 64], Color::rgba8(22, 22, 26, 128));
+    dl_dmg.emit_quad(EffectQuad {
+        rect: [8.0, 8.0, 16.0, 16.0],
+        radii: [0.0; 4],
+        fills: [Color::WHITE.to_premul_linear(), [0.0; 4]],
+        border_shadow: [[0.0; 4], [0.0; 4]],
+        metrics: [0.0; 6],
+        meta: [0, 0, 0, 0, 0, 0],
+    });
+    let _ = empty_dmg
+        .render_frame(&dl_dmg, &motion, &mut atlas)
+        .expect("initial");
+    empty_dmg.set_frame_damage(RenderDamage::Empty);
+    let skipped = empty_dmg
+        .render_frame(&dl_dmg, &motion, &mut atlas)
+        .expect("empty dmg");
+    assert_eq!(skipped.draw_calls, 0);
+    empty_dmg.set_frame_damage(RenderDamage::Partial([9999, 9999, 10, 10]));
+    let oob = empty_dmg
+        .render_frame(&dl_dmg, &motion, &mut atlas)
+        .expect("oob partial");
+    assert_eq!(oob.draw_calls, 0);
+    empty_dmg.set_frame_damage(RenderDamage::Partial([8, 8, 16, 16]));
+    let partial = empty_dmg
+        .render_frame(&dl_dmg, &motion, &mut atlas)
+        .expect("partial translucent");
+    assert!(partial.draw_calls >= 1);
+    let mut dl_zero_clear = DisplayList::default();
+    dl_zero_clear.reset([64, 64], Color::rgba8(0, 0, 0, 0));
+    dl_zero_clear.emit_quad(EffectQuad::default());
+    empty_dmg.set_frame_damage(RenderDamage::Partial([0, 0, 16, 16]));
+    let _ = empty_dmg
+        .render_frame(&dl_zero_clear, &motion, &mut atlas)
+        .expect("partial transparent zero clear");
+
+    let mut dl_small_layer = DisplayList::default();
+    dl_small_layer.reset([64, 64], Color::hex(0x16161A));
+    dl_small_layer.push_layer([0.0, 0.0, 64.0, 64.0], 0.8, 0);
+    dl_small_layer.pop_layer();
+    let mut grow_layer_r = MetalRenderer::new_headless(64, 64, BackendMode::Auto).expect("grow lr");
+    let _ = grow_layer_r
+        .render_frame(&dl_small_layer, &motion, &mut atlas)
+        .expect("small layer frame");
+    let _ = grow_layer_r
+        .render_frame(&dl_big, &motion, &mut atlas)
+        .expect("grow layer frame");
+
+    let discrete_ctx = Arc::new(SharedMetalContext {
+        device: Retained::clone(&ctx.device),
+        queue: Retained::clone(&ctx.queue),
+        sampler: Retained::clone(&ctx.sampler),
+        psos: create_pso_bank_with_cache(&ctx.device, None).expect("discrete psos"),
+        backend_label: "Metal(Discrete)",
+        has_unified_memory: false,
+    });
+    let mut discrete_r = MetalRenderer::build_with_context(Ok(discrete_ctx), &mut |_, _| {
+        Ok((None, Some((128, 128, 128, 128))))
+    })
+    .expect("discrete r");
+    let _ = discrete_r
+        .render_frame(&dl, &motion, &mut atlas)
+        .expect("discrete frame");
+
+    for fail_op in 1..=32u64 {
+        let mut fr = MetalRenderer::new_headless(64, 64, BackendMode::Auto).expect("fault r");
+        let mut atlas_f = GlyphAtlas::new(256, 2);
+        let _ = atlas_f.alloc_upload(crate::text::atlas::AtlasKind::Mask, 4, 4, 0, 0, &mask_px);
+        let mut dl_f = DisplayList::default();
+        dl_f.reset([256, 256], Color::rgba8(20, 30, 40, 128));
+        dl_f.generation = 99;
+        dl_f.ambient_backdrop = dl.ambient_backdrop;
+        for _ in 0..270 {
+            dl_f.clips.push(GpuClipEntry {
+                rect: [0.0, 0.0, 256.0, 256.0],
+                radii: [0.0; 4],
+                parent: 0,
+                motion_id: 0,
+                pad: [0; 2],
+            });
+        }
+        for _ in 0..270 {
+            dl_f.emit_quad(EffectQuad::default());
+        }
+        for _ in 0..1030 {
+            dl_f.emit_tex_quad(
+                TexQuad {
+                    rect: [0.0, 0.0, 4.0, 4.0],
+                    uv: [0.0, 0.0, 1.0, 1.0],
+                    color: Color::WHITE.to_premul_linear(),
+                    radii: [0.0; 4],
+                    meta: [0, 0, TexQuad::MODE_IMAGE, 0],
+                },
+                TexSource::Image(0),
+            );
+        }
+        for _ in 0..20 {
+            dl_f.emit_brand_loader(GpuBrandLoader {
+                rect: [0.0, 0.0, 16.0, 16.0],
+                opacity: 1.0,
+                clip_id: 0,
+                motion_id: 0,
+                variant: 0,
+            });
+        }
+        for _ in 0..20 {
+            let mut t = TessellatedChart::default();
+            t.vertices.resize(
+                16,
+                GpuChartVertex {
+                    pos: [1.0, 1.0],
+                    color: [1.0; 4],
+                    aa_coord: 0.0,
+                    aa_feather: 0.25,
+                },
+            );
+            t.indices.resize(30, 0);
+            dl_f.emit_chart(ChartDrawItem {
+                tess: Arc::new(t),
+                clip_id: 0,
+                motion_id: 0,
+            });
+        }
+        for _ in 0..20 {
+            dl_f.emit_chart_glow(GpuChartGlow::default());
+        }
+        dl_f.images
+            .push((ResourceId(70_001), Arc::clone(&dl.images[0].1)));
+        dl_f.images.push((ResourceId(70_002), Arc::clone(&big_px)));
+        dl_f.push_layer([0.0, 0.0, 256.0, 256.0], 0.8, 0);
+        dl_f.emit_backdrop_blur(BackdropBlurItem {
+            rect: [8.0, 8.0, 24.0, 24.0],
+            radii: [0.0; 4],
+            blur_px: 8.0,
+            clip_id: 0,
+            motion_id: 0,
+            pad: 0,
+        });
+        dl_f.pop_layer();
+        fr.set_frame_damage(RenderDamage::Partial([0, 0, 64, 64]));
+        fr.tracker_ref().set_fail_on_op(fail_op);
+        let res = fr.render_frame(&dl_f, &motion, &mut atlas_f);
+        fr.tracker_ref().set_fail_on_op(0);
+        if res.is_ok() {
+            break;
+        }
+    }
+
+    for fail_op in 1..=14u64 {
+        let mut fr_b = MetalRenderer::new_headless(64, 64, BackendMode::Auto).expect("fault rb");
+        let mut atlas_b = GlyphAtlas::new(256, 2);
+        let _ = atlas_b.alloc_upload(crate::text::atlas::AtlasKind::Mask, 4, 4, 0, 0, &mask_px);
+        let mut dl_init = DisplayList::default();
+        dl_init.reset([64, 64], Color::hex(0x111111));
+        dl_init.generation = 1;
+        let _ = fr_b
+            .render_frame(&dl_init, &motion, &mut atlas_b)
+            .expect("init rb");
+        let _ = atlas_b.alloc_upload(crate::text::atlas::AtlasKind::Mask, 4, 4, 0, 0, &mask_px);
+        let mut dl_b = DisplayList::default();
+        dl_b.reset([64, 64], Color::rgba8(20, 30, 40, 128));
+        dl_b.generation = 2;
+        dl_b.emit_quad(EffectQuad::default());
+        fr_b.set_frame_damage(RenderDamage::Partial([0, 0, 32, 32]));
+        fr_b.tracker_ref().set_fail_on_op(fail_op);
+        let res = fr_b.render_frame(&dl_b, &motion, &mut atlas_b);
+        fr_b.tracker_ref().set_fail_on_op(0);
+        if res.is_ok() {
+            break;
+        }
+    }
+
+    let mut ring_fault_r = MetalRenderer::new_headless(64, 64, BackendMode::Auto).expect("ring f");
+    ring_fault_r.ring_mut().set_test_faults(true, false);
+    assert!(
+        ring_fault_r
+            .render_frame(&dl_small, &motion, &mut atlas)
+            .is_err()
+    );
+    assert!(
+        ring_fault_r
+            .render_first_frame(&dl_small, &motion, &mut atlas)
+            .is_err()
+    );
+    ring_fault_r.ring_mut().set_test_faults(false, true);
+    assert!(
+        ring_fault_r
+            .render_frame(&dl_small, &motion, &mut atlas)
+            .is_err()
+    );
+    ring_fault_r.ring_mut().set_test_faults(false, false);
+
+    ring_fault_r.set_fail_encoder_on_op(1);
+    assert!(ring_fault_r.readback().is_err());
+    ring_fault_r.set_fail_encoder_on_op(0);
+
+    let mut enc_fresh = MetalRenderer::new_headless(64, 64, BackendMode::Auto).expect("enc fresh");
+    enc_fresh.set_fail_encoder_on_op(1);
+    assert!(
+        enc_fresh
+            .render_frame(&dl_small, &motion, &mut atlas)
+            .is_err()
+    );
+    enc_fresh.set_fail_encoder_on_op(0);
+    let _ = enc_fresh
+        .render_frame(&dl_small, &motion, &mut atlas)
+        .expect("enc warm");
+    enc_fresh.set_fail_encoder_on_op(1);
+    assert!(
+        enc_fresh
+            .render_frame(&dl_small, &motion, &mut atlas)
+            .is_err()
+    );
+    enc_fresh.set_fail_encoder_on_op(0);
+
+    let mut dl_enc_q = DisplayList::default();
+    dl_enc_q.reset([64, 64], Color::hex(0x16161A));
+    dl_enc_q.generation = 10;
+    dl_enc_q.emit_quad(EffectQuad::default());
+    enc_fresh.set_fail_encoder_on_op(1);
+    assert!(
+        enc_fresh
+            .render_frame(&dl_enc_q, &motion, &mut atlas)
+            .is_err()
+    );
+    enc_fresh.set_fail_encoder_on_op(0);
+
+    let mut dl_enc_nested = DisplayList::default();
+    dl_enc_nested.reset([64, 64], Color::hex(0x16161A));
+    dl_enc_nested.generation = 11;
+    dl_enc_nested.push_layer([0.0, 0.0, 64.0, 64.0], 0.8, 0);
+    dl_enc_nested.push_layer([0.0, 0.0, 64.0, 64.0], 0.7, 0);
+    dl_enc_nested.emit_quad(EffectQuad::default());
+    dl_enc_nested.pop_layer();
+    dl_enc_nested.pop_layer();
+    dl_enc_nested.push_layer([0.0, 0.0, 64.0, 64.0], 0.5, 0);
+    dl_enc_nested.pop_layer();
+    dl_enc_nested.push_layer([0.0, 0.0, 64.0, 64.0], 0.6, 0);
+    for op in 1..=8u64 {
+        enc_fresh.set_fail_encoder_on_op(op);
+        let res = enc_fresh.render_frame(&dl_enc_nested, &motion, &mut atlas);
+        enc_fresh.set_fail_encoder_on_op(0);
+        if res.is_ok() {
+            break;
+        }
+    }
+
+    let mut dl_enc_bd = DisplayList::default();
+    dl_enc_bd.reset([64, 64], Color::hex(0x16161A));
+    dl_enc_bd.generation = 12;
+    dl_enc_bd.emit_backdrop_blur(BackdropBlurItem {
+        rect: [4.0, 4.0, 20.0, 20.0],
+        radii: [0.0; 4],
+        blur_px: 8.0,
+        clip_id: 0,
+        motion_id: 0,
+        pad: 0,
+    });
+    dl_enc_bd.push_layer([0.0, 0.0, 64.0, 64.0], 0.8, 0);
+    dl_enc_bd.emit_backdrop_blur(BackdropBlurItem {
+        rect: [8.0, 8.0, 20.0, 20.0],
+        radii: [0.0; 4],
+        blur_px: 8.0,
+        clip_id: 0,
+        motion_id: 0,
+        pad: 0,
+    });
+    for op in 1..=14u64 {
+        enc_fresh.set_fail_encoder_on_op(op);
+        let res = enc_fresh.render_frame(&dl_enc_bd, &motion, &mut atlas);
+        enc_fresh.set_fail_encoder_on_op(0);
+        if res.is_ok() {
+            break;
+        }
+    }
+
+    let mut trim_err_r = MetalRenderer::new_headless_with_capacity(
+        64,
+        64,
+        64 + AUX_TARGET_QUANTUM * 2,
+        64 + AUX_TARGET_QUANTUM * 2,
+        BackendMode::Auto,
+    )
+    .expect("trim err r");
+    trim_err_r.tracker_ref().set_fail_on_op(1);
+    assert!(trim_err_r.trim_idle_resources().is_err());
+    trim_err_r.tracker_ref().set_fail_on_op(0);
+
+    let err_ctx = Arc::new(SharedMetalContext {
+        device: Retained::clone(&ctx.device),
+        queue: Retained::clone(&ctx.queue),
+        sampler: Retained::clone(&ctx.sampler),
+        psos: err_tier_b_bank,
+        backend_label: "Metal(Err)",
+        has_unified_memory: ctx.has_unified_memory,
+    });
+    let mut err_pso_r = MetalRenderer::build_with_context(Ok(err_ctx), &mut |_, _| {
+        Ok((None, Some((64, 64, 64, 64))))
+    })
+    .expect("err pso r");
+    assert!(err_pso_r.render_frame(&dl, &motion, &mut atlas).is_err());
+
+    let no_dev_layer = CAMetalLayer::new();
+    let mut no_dev_r = MetalRenderer::build_with_context(Ok(Arc::clone(&ctx)), &mut |_, _| {
+        MetalPresenter::new_with(Retained::clone(&no_dev_layer), (64, 64), None, &mut |_| {
+            Ok(())
+        })
+        .map(|p| (Some(p), None))
+    })
+    .expect("no dev r");
+    let skip_st = no_dev_r
+        .render_first_frame(&dl_empty, &motion, &mut atlas)
+        .expect("skipped first");
+    assert!(skip_st.skipped);
+
+    let slot_skip = DisplayLinkDrawableSlot::new();
+    let skip_layer = CAMetalLayer::new();
+    let mut skip_r = MetalRenderer::new_for_layer_with_ctx(
+        Ok(Arc::clone(&ctx)),
+        Retained::clone(&skip_layer),
+        LogicalSize::new(px(64.0), px(64.0)),
+        ScaleFactor::ONE,
+        Some(Arc::clone(&slot_skip)),
+    )
+    .expect("skip r");
+    let fb_st = skip_r
+        .render_first_frame(&dl_empty, &motion, &mut atlas)
+        .expect("fallback nextDrawable");
+    assert!(!fb_st.skipped);
+    let swap_d = skip_layer.nextDrawable().expect("swap drawable");
+    slot_skip.store(swap_d, 0.0);
+    skip_r.set_frame_damage(RenderDamage::Partial([0, 0, 16, 16]));
+    let swap_st = skip_r
+        .render_first_frame(&dl_empty, &motion, &mut atlas)
+        .expect("swap partial");
+    assert!(!swap_st.skipped);
+
+    let prewarm_old = acquire_shared_context(BackendMode::Auto).expect("ctx");
+    evict_shared_context(&prewarm_old);
+    prewarm_default_metal();
+    join_bootstrap_if_running();
+    let prewarm_r_ctx = acquire_shared_context(BackendMode::Auto).expect("ctx2");
+    let _ = take_prewarmed_parts(&sw_ctx);
+    let mut layer_r = MetalRenderer::new_for_layer_with_ctx(
+        Ok(Arc::clone(&prewarm_r_ctx)),
+        Retained::clone(&layer),
+        LogicalSize::new(px(64.0), px(64.0)),
+        ScaleFactor::ONE,
+        None,
+    )
+    .expect("for layer prewarmed");
+    layer_r.resize(128, 128).expect("layer resize");
+    layer_r.trim_idle_resources().expect("layer trim");
+    let _ = MetalRenderer::new_for_layer_with_ctx(
+        Ok(Arc::clone(&prewarm_r_ctx)),
+        Retained::clone(&layer),
+        LogicalSize::new(px(64.0), px(64.0)),
+        ScaleFactor::ONE,
+        None,
+    )
+    .expect("for layer cold");
+    prewarm_default_metal();
+    join_bootstrap_if_running();
+    assert!(
+        MetalRenderer::new_for_layer_with_ops(
+            Ok(Arc::clone(&prewarm_r_ctx)),
+            Retained::clone(&layer),
+            LogicalSize::new(px(64.0), px(64.0)),
+            ScaleFactor::ONE,
+            None,
+            &mut |_, _, _, _, _, _| err_no_adapter(),
+        )
+        .is_err()
+    );
+    assert!(
+        MetalRenderer::new_for_layer_with_ops(
+            Ok(prewarm_r_ctx),
+            layer,
+            LogicalSize::new(px(64.0), px(64.0)),
+            ScaleFactor::ONE,
+            None,
+            &mut |_, _, _, _, _, _| err_no_adapter(),
+        )
+        .is_err()
+    );
+    let mut r_cov = MetalRenderer::new_headless(64, 64, BackendMode::Auto).expect("cov r");
+    let mut dl_oob_clip = DisplayList::default();
+    dl_oob_clip.reset([64, 64], Color::hex(0x16161A));
+    dl_oob_clip.generation = 1;
+    dl_oob_clip.emit_backdrop_blur(BackdropBlurItem {
+        rect: [4.0, 4.0, 20.0, 20.0],
+        radii: [0.0; 4],
+        blur_px: 4.0,
+        clip_id: 999,
+        motion_id: 0,
+        pad: 0,
+    });
+    dl_oob_clip.emit_quad(EffectQuad::default());
+    dl_oob_clip.quads[0].meta[1] = 1;
+    dl_oob_clip.emit_backdrop_blur(BackdropBlurItem {
+        rect: [30.0, 4.0, 20.0, 20.0],
+        radii: [0.0; 4],
+        blur_px: 4.0,
+        clip_id: 999,
+        motion_id: 0,
+        pad: 0,
+    });
+    let _ = r_cov
+        .render_frame(&dl_oob_clip, &motion, &mut atlas)
+        .expect("oob clip bd");
+
+    let mut dl_amb_err = DisplayList::default();
+    dl_amb_err.reset([64, 64], Color::hex(0x16161A));
+    dl_amb_err.generation = 2;
+    dl_amb_err.ambient_backdrop = Some(GpuAmbientBackdrop::default());
+    for op in 1..=16u64 {
+        let mut r_amb = MetalRenderer::new_headless(64, 64, BackendMode::Auto).expect("amb err r");
+        r_amb.set_fail_encoder_on_op(op);
+        let res = r_amb.render_frame(&dl_amb_err, &motion, &mut atlas);
+        r_amb.set_fail_encoder_on_op(0);
+        if res.is_ok() {
+            break;
+        }
+    }
+
+    let mut dl_bd_cache_err = DisplayList::default();
+    dl_bd_cache_err.reset([64, 64], Color::hex(0x16161A));
+    dl_bd_cache_err.generation = 3;
+    dl_bd_cache_err.push_clip([0.0, 0.0, 64.0, 64.0], [0.0; 4], 0);
+    dl_bd_cache_err.emit_quad(EffectQuad::solid(
+        [0.0, 0.0, 32.0, 32.0],
+        [0.0; 4],
+        Color::WHITE.to_premul_linear(),
+        0,
+        0,
+    ));
+    dl_bd_cache_err.pop_clip();
+    dl_bd_cache_err.emit_backdrop_blur(BackdropBlurItem {
+        rect: [4.0, 4.0, 20.0, 20.0],
+        radii: [0.0; 4],
+        blur_px: 4.0,
+        clip_id: 0,
+        motion_id: 0,
+        pad: 0,
+    });
+    for op in 1..=32u64 {
+        let mut r_bd_oom =
+            MetalRenderer::new_headless(64, 64, BackendMode::Auto).expect("bd oom r");
+        r_bd_oom.tracker_ref().set_fail_on_op(op);
+        let res = r_bd_oom.render_frame(&dl_bd_cache_err, &motion, &mut atlas);
+        r_bd_oom.tracker_ref().set_fail_on_op(0);
+        if res.is_ok() {
+            break;
+        }
+    }
+    for op in 1..=32u64 {
+        let mut r_bd_enc =
+            MetalRenderer::new_headless(64, 64, BackendMode::Auto).expect("bd enc r");
+        r_bd_enc.set_fail_encoder_on_op(op);
+        let res = r_bd_enc.render_frame(&dl_bd_cache_err, &motion, &mut atlas);
+        r_bd_enc.set_fail_encoder_on_op(0);
+        if res.is_ok() {
+            break;
+        }
+    }
+
+    let mut dl_root_bd = DisplayList::default();
+    dl_root_bd.reset([64, 64], Color::hex(0x16161A));
+    dl_root_bd.generation = 4;
+    dl_root_bd.emit_backdrop_blur(BackdropBlurItem {
+        rect: [4.0, 4.0, 20.0, 20.0],
+        radii: [0.0; 4],
+        blur_px: 4.0,
+        clip_id: 0,
+        motion_id: 0,
+        pad: 0,
+    });
+    for op in 1..=32u64 {
+        let mut r_root_bd =
+            MetalRenderer::new_headless(64, 64, BackendMode::Auto).expect("root bd oom r");
+        r_root_bd.tracker_ref().set_fail_on_op(op);
+        let res = r_root_bd.render_frame(&dl_root_bd, &motion, &mut atlas);
+        r_root_bd.tracker_ref().set_fail_on_op(0);
+        if res.is_ok() {
+            break;
+        }
+    }
+
+    let mut dl_sparse = DisplayList::default();
+    dl_sparse.reset([256, 256], Color::hex(0x16161A));
+    dl_sparse.generation = 5;
+    for rect in [
+        [0.0, 0.0, 20.0, 20.0],
+        [200.0, 200.0, 20.0, 20.0],
+        [200.0, 200.0, 20.0, 20.0],
+        [200.0, 200.0, 20.0, 20.0],
+        [0.0, 0.0, 20.0, 20.0],
+    ] {
+        dl_sparse.emit_quad(EffectQuad::solid(
+            rect,
+            [0.0; 4],
+            Color::WHITE.to_premul_linear(),
+            0,
+            0,
+        ));
+    }
+    let mut r_sparse = MetalRenderer::new_headless(256, 256, BackendMode::Auto).expect("sparse r");
+    let _ = r_sparse
+        .render_frame(&dl_sparse, &motion, &mut atlas)
+        .expect("sparse warmup");
+    for op in 1..=32u64 {
+        r_sparse.set_frame_damage(RenderDamage::Partial([0, 0, 50, 50]));
+        r_sparse.tracker_ref().set_fail_on_op(op);
+        let res = r_sparse.render_frame(&dl_sparse, &motion, &mut atlas);
+        r_sparse.tracker_ref().set_fail_on_op(0);
+        if res.is_ok() {
+            break;
+        }
+    }
+
+    let mut dl_trail_layer = DisplayList::default();
+    dl_trail_layer.reset([64, 64], Color::hex(0x16161A));
+    dl_trail_layer.generation = 6;
+    dl_trail_layer.push_layer([0.0, 0.0, 64.0, 64.0], 0.8, 0);
+    dl_trail_layer.emit_quad(EffectQuad::solid(
+        [4.0, 4.0, 20.0, 20.0],
+        [0.0; 4],
+        Color::WHITE.to_premul_linear(),
+        0,
+        0,
+    ));
+    for op in 1..=32u64 {
+        let mut r_trail =
+            MetalRenderer::new_headless(64, 64, BackendMode::Auto).expect("trail layer r");
+        r_trail.set_fail_encoder_on_op(op);
+        let res = r_trail.render_frame(&dl_trail_layer, &motion, &mut atlas);
+        r_trail.set_fail_encoder_on_op(0);
+        if res.is_ok() {
+            break;
+        }
+    }
+
+    let _ = VecDeque::<u32>::new();
+    let _ = StdMutex::new(());
+    let _ = Bytes::new();
+}
+
+#[cfg(target_os = "macos")]
+#[doc(hidden)]
+pub fn verify_macos_platform_seams() {
+    use std::{
+        path::PathBuf,
+        sync::{
+            Arc,
+            atomic::{AtomicBool, Ordering},
+        },
+    };
+
+    use accesskit::{Action, ActionHandler, ActionRequest, NodeId as AkNodeId, TreeId};
+    use objc2::{AnyThread, msg_send, rc::Retained, runtime::AnyObject};
+    use objc2_app_kit::{
+        NSAppearance, NSAppearanceNameAqua, NSAppearanceNameDarkAqua, NSApplication, NSEvent,
+        NSEventModifierFlags, NSEventPhase, NSEventType, NSImage, NSUnderlineColorAttributeName,
+        NSUnderlineStyle, NSUnderlineStyleAttributeName,
+    };
+    use objc2_core_foundation::{CFNumber, CFRetained, CFRunLoop, CFRunLoopRunResult, CFType};
+    use objc2_core_graphics::{CGEvent, CGScrollEventUnit};
+    use objc2_foundation::{
+        MainThreadMarker, NSAttributedString, NSDictionary, NSNotFound, NSNumber, NSPoint, NSRange,
+        NSRect, NSSize, NSString, NSUserDefaults, ns_string,
+    };
+    use objc2_quartz_core::CAMetalLayer;
+    use parley::FontContext;
+    use smallvec::SmallVec;
+
+    use crate::{
+        error::{EngineError, PlatformError},
+        event::{
+            Appearance, EditorImeSnapshot, ImeClauseKind, ImeEvent, KeyCode, Modifiers,
+            PointerButton, ScrollPhase,
+        },
+        math::LogicalRect,
+        platform::{
+            macos::{
+                a11y::{
+                    MacOsA11yAdapter, QueuedActionHandler, raise_events, retain_autoreleased_array,
+                    retain_autoreleased_object, to_accesskit_point,
+                },
+                chrome::{
+                    TitlebarDoubleClickAction, canvas_background_rgb, flip_cocoa_y,
+                    flip_rect_to_cocoa, is_in_drag_region, perform_titlebar_double_click,
+                    resolve_titlebar_double_click_action, system_titlebar_double_click_action,
+                },
+                clipboard::{
+                    MacOsClipboard, PasteboardOps, clipboard_get_text, clipboard_set_text,
+                },
+                cursor::{
+                    MacOsCursorBank, build_ns_cursor_from_svg_with, cursor_pixel_size,
+                    cursor_source, linear_premul_rgba_to_srgb_premul_rgba,
+                },
+                event_loop::{
+                    MacOsEventLoop, ModalObserverGuard, acquire_main_run_loop_with,
+                    call_modal_observer_raw, compute_elapsed_from_target_presentation_ms,
+                    compute_jit_sample_hold_ms, default_activation_policy, default_modal_observer,
+                    default_wake_source, hold_run_loop_ms, noop_wake_perform,
+                    run_loop_result_timed_out, stealth_activation_policy,
+                },
+                ime::{
+                    MacOsImeAction, MacOsImeState, classify_underline_clause_kind,
+                    extract_ns_text_and_clauses, is_system_menu_equivalent,
+                    normalize_replacement_range, record_command_held_key,
+                    release_command_held_keys, should_bypass_interpret_key_events,
+                    translate_command_selector, translate_macos_keycode, translate_macos_modifiers,
+                    utf16_to_byte,
+                },
+                window::{
+                    MacOsHost, MacOsWindow, appearance_from_dark, default_window_origin,
+                    diff_modifier_flags, is_on_traffic_light_button_with, is_system_dark_mode,
+                    noop_post_create, noop_reveal_window, real_reveal_window, refresh_rate_from_hz,
+                    run_desktop_with, stealth_post_create, stealth_window_origin,
+                    translate_other_mouse_button, translate_scroll_phase,
+                },
+            },
+            types::{ChromeLayout, Clipboard, PlatformHost},
+        },
+        reactive::ReactiveRuntime,
+        runtime::types::{
+            ChromeRegions, Dispatcher, HostCommand, RuntimeContext, WindowConfig, WindowDelegate,
+        },
+        style::{Cursor, LayoutStyle, VisualStyle},
+        text::mac_fonts::{
+            build_targeted_font_context_from_paths, collect_family_paths_with,
+            match_family_descriptors, path_from_cf_value, resolve_core_font_paths_for,
+            resolve_core_font_paths_with, targeted_font_context, targeted_font_context_with,
+        },
+        tree::FocusPolicy,
+    };
+
+    let _isolation = HostIsolationGuard::enter();
+
+    let cf_num = CFNumber::new_i32(7);
+    let cf_type: CFRetained<CFType> = unsafe { CFRetained::cast_unchecked(cf_num) };
+    assert!(path_from_cf_value(cf_type).is_none());
+    let mut paths = Vec::new();
+    collect_family_paths_with(
+        3,
+        &mut |i| match i {
+            0 => Some(PathBuf::from(
+                "/System/Library/Fonts/Supplemental/Arial.ttf",
+            )),
+            1 => Some(PathBuf::from(
+                "/System/Library/Fonts/Supplemental/Arial.ttf",
+            )),
+            _ => None,
+        },
+        &mut paths,
+    );
+    assert_eq!(paths.len(), 1);
+    let _ = match_family_descriptors("__KytrixMissingFontFamily__");
+    let empty_paths = resolve_core_font_paths_with(&["A", "B"], &mut |_| None);
+    assert!(empty_paths.is_empty());
+    assert!(build_targeted_font_context_from_paths(&[]).is_none());
+    assert!(
+        build_targeted_font_context_from_paths(&[PathBuf::from("/nonexistent/font.ttf")]).is_none()
+    );
+    let resolved = resolve_core_font_paths_for(&["Helvetica Neue", "Menlo"]);
+    assert!(!resolved.is_empty());
+    let built = build_targeted_font_context_from_paths(&resolved).expect("built font ctx");
+    let (_, fell_back_hit) = targeted_font_context_with(Some(&built), &mut FontContext::new);
+    assert!(!fell_back_hit);
+    let (_, fell_back_miss) = targeted_font_context_with(None, &mut FontContext::new);
+    assert!(fell_back_miss);
+    let (_, sys_loaded) = targeted_font_context();
+    assert!(!sys_loaded);
+
+    assert_eq!(
+        resolve_titlebar_double_click_action(Some("Minimize"), true),
+        TitlebarDoubleClickAction::Minimize
+    );
+    assert_eq!(
+        resolve_titlebar_double_click_action(Some("Maximize"), true),
+        TitlebarDoubleClickAction::Zoom
+    );
+    assert_eq!(
+        resolve_titlebar_double_click_action(None, false),
+        TitlebarDoubleClickAction::None
+    );
+    let _ = system_titlebar_double_click_action(true);
+    let (dr, dg, db) = canvas_background_rgb(true);
+    let (lr, lg, lb) = canvas_background_rgb(false);
+    assert!(dr < lr && dg < lg && db < lb);
+    let chrome_rects = ChromeLayout {
+        titlebar_height: 40,
+        resize_border: 0,
+        maximize_button_rect: None,
+        drag_rects: vec![[10, 10, 100, 20]],
+    };
+    assert!(is_in_drag_region(
+        LogicalPoint::new(px(20.0), px(15.0)),
+        1.0,
+        &chrome_rects
+    ));
+    assert!(!is_in_drag_region(
+        LogicalPoint::new(px(200.0), px(15.0)),
+        1.0,
+        &chrome_rects
+    ));
+    let chrome_fallback = ChromeLayout {
+        titlebar_height: 40,
+        resize_border: 0,
+        maximize_button_rect: None,
+        drag_rects: Vec::new(),
+    };
+    assert!(!is_in_drag_region(
+        LogicalPoint::new(px(10.0), px(10.0)),
+        1.0,
+        &chrome_fallback
+    ));
+    assert!(is_in_drag_region(
+        LogicalPoint::new(px(100.0), px(10.0)),
+        1.0,
+        &chrome_fallback
+    ));
+    assert_eq!(flip_cocoa_y(10.0, 100.0), 90.0);
+    assert_eq!(
+        flip_rect_to_cocoa(5.0, 10.0, 20.0, 12.0, LogicalSize::new(px(100.0), px(80.0))),
+        (5.0, 58.0, 20.0, 12.0)
+    );
+
+    struct ErrPasteboard;
+    impl PasteboardOps for ErrPasteboard {
+        fn read_string(&self) -> Option<String> {
+            None
+        }
+        fn write_string(&self, _: &str) -> bool {
+            false
+        }
+    }
+    struct OkPasteboard;
+    impl PasteboardOps for OkPasteboard {
+        fn read_string(&self) -> Option<String> {
+            Some(String::from("ok"))
+        }
+        fn write_string(&self, _: &str) -> bool {
+            true
+        }
+    }
+    assert!(clipboard_get_text(&ErrPasteboard).is_err());
+    assert!(clipboard_set_text(&ErrPasteboard, "x").is_err());
+    assert_eq!(clipboard_get_text(&OkPasteboard).unwrap(), "ok");
+    assert!(clipboard_set_text(&OkPasteboard, "x").is_ok());
+    let mut cb = MacOsClipboard::new();
+    cb.set_text("isolated").expect("set isolated");
+    assert_eq!(cb.get_text().expect("get isolated"), "isolated");
+
+    assert_eq!(cursor_pixel_size(ScaleFactor::ONE), 24);
+    assert_eq!(cursor_pixel_size(ScaleFactor::new(2.0)), 48);
+    assert_eq!(cursor_pixel_size(ScaleFactor::new(3.0)), 72);
+    assert_eq!(cursor_pixel_size(ScaleFactor::new(f32::NAN)), 24);
+    let mut dst_px = [0u8; 12];
+    linear_premul_rgba_to_srgb_premul_rgba(
+        &[0, 0, 0, 0, 255, 128, 64, 255, 64, 32, 16, 128],
+        &mut dst_px,
+    );
+    assert_eq!(&dst_px[0..4], &[0, 0, 0, 0]);
+    assert_eq!(dst_px[7], 255);
+    assert_eq!(dst_px[11], 128);
+
+    assert_eq!(compute_jit_sample_hold_ms(60.0, 1.0, 0.0, false, true), 0.0);
+    assert_eq!(
+        compute_jit_sample_hold_ms(f64::NAN, 1.0, 0.0, false, false),
+        0.0
+    );
+    assert!(compute_jit_sample_hold_ms(60.0, 1.0, 0.0, false, false) > 0.0);
+    assert!(compute_jit_sample_hold_ms(60.0, 1.0, 0.0, true, false) > 0.0);
+    assert_eq!(
+        compute_jit_sample_hold_ms(60.0, 15.8, 0.0, false, false),
+        0.0
+    );
+    assert_eq!(
+        compute_elapsed_from_target_presentation_ms(60.0, None, 0.0, 3.0),
+        3.0
+    );
+    assert!(compute_elapsed_from_target_presentation_ms(60.0, Some(10.010), 10.000, 0.0) > 0.0);
+    let _ = (default_activation_policy(), stealth_activation_policy());
+    let woken_flag = AtomicBool::new(true);
+    let disp_ev = Dispatcher::new();
+    hold_run_loop_ms(0.1, &disp_ev, &woken_flag, &|| false);
+    hold_run_loop_ms(5.0, &disp_ev, &woken_flag, &|| true);
+    hold_run_loop_ms(5.0, &disp_ev, &woken_flag, &|| false);
+    woken_flag.store(false, Ordering::SeqCst);
+    hold_run_loop_ms(1.0, &disp_ev, &woken_flag, &|| false);
+    assert!(!run_loop_result_timed_out(
+        objc2_core_foundation::CFRunLoopRunResult::Stopped
+    ));
+    assert!(
+        std::thread::spawn(|| MacOsEventLoop::new(Dispatcher::new()).is_err())
+            .join()
+            .unwrap()
+    );
+
+    assert_eq!(utf16_to_byte("a😀b", 0), 0);
+    assert_eq!(utf16_to_byte("a😀b", 1), 1);
+    assert_eq!(utf16_to_byte("a😀b", 3), 5);
+    assert_eq!(utf16_to_byte("a😀b", 99), 6);
+    assert_eq!(
+        classify_underline_clause_kind(Some(NSUnderlineStyle::Thick.0), false),
+        ImeClauseKind::Target
+    );
+    assert_eq!(
+        classify_underline_clause_kind(Some(NSUnderlineStyle::Single.0), true),
+        ImeClauseKind::Converted
+    );
+    assert_eq!(
+        classify_underline_clause_kind(Some(0), false),
+        ImeClauseKind::Raw
+    );
+    assert_eq!(
+        classify_underline_clause_kind(None, false),
+        ImeClauseKind::Raw
+    );
+    assert!(normalize_replacement_range(NSRange::new(NSNotFound as usize, 0)).is_none());
+    assert_eq!(
+        normalize_replacement_range(NSRange::new(2, 3)),
+        Some((2, 3))
+    );
+    let ns_s = NSString::from_str("hello");
+    assert_eq!(extract_ns_text_and_clauses(&ns_s).0, "hello");
+    let ns_attr = unsafe {
+        let key = NSUnderlineStyleAttributeName;
+        let val: Retained<AnyObject> =
+            Retained::cast_unchecked(NSNumber::new_isize(NSUnderlineStyle::Thick.0));
+        let dict = NSDictionary::from_slices(&[key], &[&*val]);
+        NSAttributedString::initWithString_attributes(
+            NSAttributedString::alloc(),
+            &ns_s,
+            Some(&dict),
+        )
+    };
+    let (attr_txt, attr_clauses) = extract_ns_text_and_clauses(&ns_attr);
+    assert_eq!(attr_txt, "hello");
+    assert_eq!(attr_clauses.len(), 1);
+    let ns_color_attr = unsafe {
+        let key = NSUnderlineColorAttributeName;
+        let val: Retained<AnyObject> = Retained::cast_unchecked(NSNumber::new_isize(1));
+        let dict = NSDictionary::from_slices(&[key], &[&*val]);
+        NSAttributedString::initWithString_attributes(
+            NSAttributedString::alloc(),
+            &ns_s,
+            Some(&dict),
+        )
+    };
+    assert!(extract_ns_text_and_clauses(&ns_color_attr).1.is_empty());
+    let ns_img = NSImage::new();
+    assert!(extract_ns_text_and_clauses(&ns_img).0.is_empty());
+
+    let mut ime = MacOsImeState::default();
+    assert!(ime.discard_marked_text().is_none());
+    assert!(ime.attributed_substring_range(0, 5).is_none());
+    assert_eq!(
+        ime.character_index_for_point_in_view(LogicalPoint::new(px(0.0), px(0.0))),
+        NSNotFound as usize
+    );
+    let snap = EditorImeSnapshot {
+        editor_id: 1,
+        text: String::from("abc"),
+        caret_rect: LogicalRect::new(px(20.0), px(30.0), px(2.0), px(18.0)),
+    };
+    let out1 = ime.sync_snapshot(Some(&snap));
+    assert!(out1.should_invalidate_coords);
+    assert!(!out1.should_discard_marked);
+    assert!(matches!(
+        ime.apply_action(MacOsImeAction::SetMarkedText {
+            text: String::from("nihao"),
+            sel_loc_utf16: 0,
+            sel_len_utf16: 5,
+            replace_range_utf16: Some((0, 1)),
+            clauses: SmallVec::new(),
+        }),
+        InputKind::Ime(ImeEvent::Preedit(_))
+    ));
+    assert!(ime.has_marked_text());
+    assert_eq!(
+        ime.attributed_substring_range(1, 3).map(|s| s.0),
+        Some("iha")
+    );
+    assert_eq!(
+        ime.character_index_for_point_in_view(LogicalPoint::new(px(5.0), px(35.0))),
+        0
+    );
+    assert_eq!(
+        ime.character_index_for_point_in_view(LogicalPoint::new(px(40.0), px(35.0))),
+        5
+    );
+    assert_eq!(
+        ime.character_index_for_point_in_view(LogicalPoint::new(px(40.0), px(100.0))),
+        NSNotFound as usize
+    );
+    assert!(matches!(ime.discard_marked_text(), Some(ImeEvent::Cancel)));
+    assert_eq!(
+        ime.character_index_for_point_in_view(LogicalPoint::new(px(5.0), px(35.0))),
+        0
+    );
+    assert!(matches!(
+        ime.set_marked_text("", 0, 0, None, SmallVec::new()),
+        ImeEvent::Preedit(_)
+    ));
+    let _ = ime.apply_action(MacOsImeAction::UnmarkText);
+    let _ = ime.apply_action(MacOsImeAction::InsertText {
+        text: String::from("你好"),
+        replace_range_utf16: None,
+    });
+    let _ = ime.apply_action(MacOsImeAction::CommandSelector {
+        selector: String::from("deleteBackward:"),
+        key_code: 51,
+        repeat: false,
+        modifiers: Modifiers::empty(),
+    });
+    let _ = ime.candidate_rect_cocoa(LogicalSize::new(px(200.0), px(200.0)));
+    let snap2 = EditorImeSnapshot {
+        editor_id: 2,
+        text: String::from("xyz"),
+        caret_rect: LogicalRect::new(px(25.0), px(30.0), px(2.0), px(18.0)),
+    };
+    let _ = ime.set_marked_text("pre", 0, 1, None, SmallVec::new());
+    let out2 = ime.sync_snapshot(Some(&snap2));
+    assert!(out2.should_discard_marked);
+    let _ = ime.sync_snapshot(None);
+
+    for sel_name in [
+        "deleteBackward:",
+        "deleteWordBackward:",
+        "deleteToBeginningOfLine:",
+        "deleteForward:",
+        "deleteWordForward:",
+        "deleteToEndOfLine:",
+        "insertNewline:",
+        "insertTab:",
+        "insertBacktab:",
+        "cancelOperation:",
+        "moveLeft:",
+        "moveLeftAndModifySelection:",
+        "moveWordLeft:",
+        "moveWordLeftAndModifySelection:",
+        "moveRight:",
+        "moveRightAndModifySelection:",
+        "moveWordRight:",
+        "moveWordRightAndModifySelection:",
+        "moveUp:",
+        "moveUpAndModifySelection:",
+        "moveDown:",
+        "moveDownAndModifySelection:",
+        "moveToBeginningOfLine:",
+        "moveToBeginningOfLineAndModifySelection:",
+        "moveToEndOfLine:",
+        "moveToEndOfLineAndModifySelection:",
+        "pageUp:",
+        "pageUpAndModifySelection:",
+        "pageDown:",
+        "pageDownAndModifySelection:",
+        "selectAll:",
+        "unknownSelector:",
+    ] {
+        let _ = translate_command_selector(sel_name, 0, false, Modifiers::empty());
+    }
+    assert!(is_system_menu_equivalent(KeyCode::KeyQ, Modifiers::META));
+    assert!(!is_system_menu_equivalent(KeyCode::KeyA, Modifiers::META));
+    assert!(should_bypass_interpret_key_events(
+        true,
+        false,
+        Modifiers::META
+    ));
+    assert!(!should_bypass_interpret_key_events(
+        true,
+        true,
+        Modifiers::META
+    ));
+    let _ = translate_macos_modifiers(
+        NSEventModifierFlags::Shift
+            | NSEventModifierFlags::Control
+            | NSEventModifierFlags::Option
+            | NSEventModifierFlags::Command,
+    );
+    for kc in [
+        0u16, 1, 2, 3, 4, 5, 6, 7, 8, 9, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24,
+        25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42, 43, 44, 45, 46, 47,
+        48, 49, 50, 51, 53, 54, 55, 56, 58, 59, 60, 61, 62, 65, 67, 69, 71, 75, 76, 78, 81, 82, 83,
+        84, 85, 86, 87, 88, 89, 91, 92, 96, 97, 98, 99, 100, 101, 103, 109, 111, 114, 115, 116,
+        117, 118, 119, 120, 121, 122, 123, 124, 125, 126, 250,
+    ] {
+        let _ = translate_macos_keycode(kc);
+    }
+    let mut held = Vec::new();
+    record_command_held_key(&mut held, KeyCode::KeyC, true, Modifiers::META);
+    record_command_held_key(&mut held, KeyCode::KeyC, false, Modifiers::META);
+    record_command_held_key(&mut held, KeyCode::KeyV, true, Modifiers::META);
+    let mut out_rel = Vec::new();
+    release_command_held_keys(&mut held, Modifiers::empty(), &mut out_rel);
+    assert_eq!(out_rel.len(), 1);
+
+    assert_eq!(
+        translate_scroll_phase(NSEventPhase::Began, NSEventPhase::None),
+        ScrollPhase::Begin
+    );
+    assert_eq!(
+        translate_scroll_phase(NSEventPhase::Ended, NSEventPhase::None),
+        ScrollPhase::End
+    );
+    assert_eq!(
+        translate_scroll_phase(NSEventPhase::Changed, NSEventPhase::Changed),
+        ScrollPhase::Momentum
+    );
+    assert_eq!(
+        translate_scroll_phase(NSEventPhase::Changed, NSEventPhase::None),
+        ScrollPhase::Update
+    );
+    assert_eq!(translate_other_mouse_button(2).0, PointerButton::Middle);
+    assert_eq!(translate_other_mouse_button(3).0, PointerButton::Back);
+    assert_eq!(translate_other_mouse_button(4).0, PointerButton::Forward);
+    assert_eq!(translate_other_mouse_button(5).0, PointerButton::Other(5));
+    let _ = diff_modifier_flags(
+        Modifiers::empty(),
+        Modifiers::SHIFT | Modifiers::CTRL | Modifiers::ALT | Modifiers::META,
+        60,
+    );
+    let _ = diff_modifier_flags(
+        Modifiers::SHIFT | Modifiers::CTRL | Modifiers::ALT | Modifiers::META,
+        Modifiers::empty(),
+        62,
+    );
+    let _ = diff_modifier_flags(Modifiers::empty(), Modifiers::CTRL | Modifiers::ALT, 61);
+    let _ = diff_modifier_flags(Modifiers::empty(), Modifiers::META, 54);
+    let _ = (
+        is_system_dark_mode(),
+        default_window_origin(),
+        stealth_window_origin(),
+    );
+
+    raise_events(None);
+    let _ = to_accesskit_point(NSPoint::new(10.0, 20.0));
+    unsafe {
+        assert!(retain_autoreleased_array(std::ptr::null_mut()).is_none());
+        assert!(retain_autoreleased_object(std::ptr::null_mut()).is_none());
+    }
+
+    let Some(mtm) = MainThreadMarker::new() else {
+        return;
+    };
+    let app = NSApplication::sharedApplication(mtm);
+    let all_cursors = [
+        Cursor::Default,
+        Cursor::Pointer,
+        Cursor::Text,
+        Cursor::Grab,
+        Cursor::Grabbing,
+        Cursor::ResizeNwse,
+        Cursor::ResizeNesw,
+        Cursor::ResizeNs,
+        Cursor::ResizeEw,
+        Cursor::Crosshair,
+        Cursor::Move,
+        Cursor::NotAllowed,
+        Cursor::RowResize,
+    ];
+    let mut bank = MacOsCursorBank::default();
+    for &c in &all_cursors {
+        let _ = cursor_source(c);
+        let _ = bank.resolve(c, ScaleFactor::ONE);
+        let _ = bank.resolve(c, ScaleFactor::ONE);
+    }
+    bank.apply(Cursor::ResizeNwse, ScaleFactor::new(2.0));
+    for c in [Cursor::Default, Cursor::ResizeNwse] {
+        if let crate::platform::macos::cursor::CursorSource::Svg(svg) = cursor_source(c) {
+            let _ = build_ns_cursor_from_svg_with(svg, 24, &mut |_, _| None);
+        }
+    }
+    let ev_loop = MacOsEventLoop::new(Dispatcher::new()).expect("event loop");
+    let _ = ev_loop.dispatcher();
+    unsafe {
+        noop_wake_perform(std::ptr::null_mut());
+        call_modal_observer_raw(std::ptr::null_mut());
+    }
+    assert!(acquire_main_run_loop_with(&mut || None, &mut CFRunLoop::current).is_some());
+    assert!(acquire_main_run_loop_with(&mut || None, &mut || None).is_none());
+    assert!(
+        MacOsEventLoop::new_with(Dispatcher::new(), &mut || None, &mut default_wake_source)
+            .is_err()
+    );
+    assert!(
+        MacOsEventLoop::new_with(Dispatcher::new(), &mut CFRunLoop::current, &mut |_| None,)
+            .is_err()
+    );
+    let cur_rl = CFRunLoop::current().expect("current run loop");
+    let obs_modal = Arc::new(AtomicBool::new(false));
+    let slot_cell = std::rc::Rc::new(std::cell::Cell::new(
+        std::ptr::null_mut::<std::ffi::c_void>(),
+    ));
+    let obs_calls = std::rc::Rc::new(std::cell::Cell::new(0usize));
+    let slot_cb = std::rc::Rc::clone(&slot_cell);
+    let calls_cb = std::rc::Rc::clone(&obs_calls);
+    let mut obs_cb = move || {
+        let next = calls_cb.get() + 1;
+        calls_cb.set(next);
+        if next == 1 {
+            unsafe {
+                call_modal_observer_raw(slot_cb.get());
+            }
+        }
+    };
+    assert!(
+        ModalObserverGuard::enter_with(
+            &cur_rl,
+            Arc::clone(&obs_modal),
+            &mut obs_cb as *mut dyn FnMut(),
+            &mut |_| None,
+        )
+        .is_none()
+    );
+    let mut obs_guard = ModalObserverGuard::enter(
+        &cur_rl,
+        Arc::clone(&obs_modal),
+        &mut obs_cb as *mut dyn FnMut(),
+    )
+    .expect("modal guard");
+    slot_cell.set(obs_guard.slot_ptr());
+    unsafe {
+        call_modal_observer_raw(obs_guard.slot_ptr());
+    }
+    assert_eq!(obs_calls.get(), 0);
+    obs_modal.store(true, Ordering::SeqCst);
+    unsafe {
+        call_modal_observer_raw(obs_guard.slot_ptr());
+        call_modal_observer_raw(obs_guard.slot_ptr());
+    }
+    assert_eq!(obs_calls.get(), 2);
+    obs_guard.deactivate();
+    unsafe {
+        call_modal_observer_raw(obs_guard.slot_ptr());
+    }
+    assert_eq!(obs_calls.get(), 2);
+    drop(obs_guard);
+
+    ev_loop.wait_for_next_frame_with(false, 1.0, &|| false, &|| true, &|_| {});
+    ev_loop.wait_for_next_frame_with(true, 1.0, &|| true, &|| false, &|_| {});
+    ev_loop.wait_for_next_frame_with(true, 2.0, &|| false, &|| false, &|_| {});
+    ev_loop.wait_for_next_frame_with_ops(
+        false,
+        5.0,
+        &|| false,
+        &|| false,
+        &|_| {},
+        &mut std::time::Instant::now,
+        &mut |_| CFRunLoopRunResult::TimedOut,
+    );
+    let op_t0 = std::time::Instant::now();
+    let mut op_now_calls = 0usize;
+    ev_loop.wait_for_next_frame_with_ops(
+        true,
+        5.0,
+        &|| false,
+        &|| false,
+        &|_| {},
+        &mut || {
+            op_now_calls += 1;
+            if op_now_calls <= 2 {
+                op_t0
+            } else {
+                op_t0 + std::time::Duration::from_millis(50)
+            }
+        },
+        &mut |_| CFRunLoopRunResult::HandledSource,
+    );
+
+    assert_eq!(refresh_rate_from_hz(f64::NAN), 60.0);
+    assert_eq!(refresh_rate_from_hz(120.0), 120.0);
+    assert_eq!(appearance_from_dark(true), Appearance::Dark);
+    assert_eq!(appearance_from_dark(false), Appearance::Light);
+    assert!(!is_on_traffic_light_button_with(
+        NSPoint::new(10.0, 10.0),
+        &mut |_| None
+    ));
+    assert!(!is_on_traffic_light_button_with(
+        NSPoint::new(100.0, 100.0),
+        &mut |_| Some(NSRect::new(
+            NSPoint::new(10.0, 10.0),
+            NSSize::new(12.0, 12.0)
+        ))
+    ));
+    assert!(is_on_traffic_light_button_with(
+        NSPoint::new(15.0, 15.0),
+        &mut |_| Some(NSRect::new(
+            NSPoint::new(10.0, 10.0),
+            NSSize::new(12.0, 12.0)
+        ))
+    ));
+
+    let cfg = WindowConfig {
+        title: String::from("mac-seams"),
+        size: LogicalSize::new(px(300.0), px(200.0)),
+        min_size: Some(LogicalSize::new(px(100.0), px(80.0))),
+        max_size: Some(LogicalSize::new(px(800.0), px(600.0))),
+        resizable: true,
+        borderless_chrome: true,
+        dark_mode: true,
+    };
+    assert!(
+        std::thread::spawn(
+            || MacOsWindow::create(&WindowConfig::default(), Dispatcher::new()).is_err()
+        )
+        .join()
+        .unwrap()
+    );
+    let mut mac_win = MacOsWindow::create(&cfg, Dispatcher::new()).expect("mac win");
+    mac_win.update_refresh_rate(f64::NAN);
+    mac_win.update_refresh_rate(120.0);
+    mac_win.reveal_after_first_present_with(&|_| true);
+    mac_win.reveal_after_first_present();
+    mac_win.attach_display_link();
+    mac_win.update_refresh_rate(120.0);
+    let _ = mac_win.metal_layer();
+    let _ = mac_win.display_link_slot();
+    mac_win.set_display_link_paused(false);
+    mac_win.set_display_link_paused(true);
+    let _ = mac_win.has_display_link_drawable();
+    mac_win.set_in_modal_loop(true);
+    assert!(mac_win.is_in_modal_loop());
+    mac_win.set_in_modal_loop(false);
+    assert!(!mac_win.is_in_modal_loop());
+    let cur_dark = is_system_dark_mode();
+    mac_win.notify_appearance(cur_dark);
+    mac_win.notify_appearance(!cur_dark);
+    mac_win.notify_appearance(!cur_dark);
+    mac_win.notify_appearance(cur_dark);
+    mac_win.set_chrome_layout(chrome_fallback);
+    mac_win.set_cursor(Cursor::Pointer);
+    mac_win.set_cursor(Cursor::Pointer);
+    mac_win.set_dark_mode(false);
+    mac_win.set_dark_mode(true);
+    mac_win.set_dark_mode(!is_system_dark_mode());
+    mac_win.sync_ime_state_with(Some(&snap), None);
+    mac_win.sync_ime_state(Some(&snap));
+    mac_win.sync_ime_state(None);
+    let mut app_w = App::new();
+    let wid_w = app_w.create_window("a11y", cfg.size, ScaleFactor::ONE);
+    {
+        let w = app_w.window_mut(wid_w).unwrap();
+        let r_n = w.root();
+        let b_n = w
+            .create_box(r_n, LayoutStyle::default(), VisualStyle::default())
+            .unwrap();
+        w.set_focus_policy(b_n, FocusPolicy::TabStop);
+        assert!(!w.is_popup_root(b_n));
+    }
+
+    let q_disp = Dispatcher::new();
+    let mut q_handler = QueuedActionHandler {
+        queue: std::sync::Arc::new(parking_lot::Mutex::new(Vec::new())),
+        dispatcher: q_disp,
+    };
+    q_handler.do_action(ActionRequest {
+        action: Action::Focus,
+        target_tree: TreeId::ROOT,
+        target_node: AkNodeId(1),
+        data: None,
+    });
+    assert_eq!(q_handler.queue.lock().len(), 1);
+
+    fn find_kytrix_window(app: &NSApplication, title: &str) -> Retained<objc2_app_kit::NSWindow> {
+        app.windows()
+            .iter()
+            .filter(|w| w.title().to_string() == title)
+            .last()
+            .expect("kytrix ns win")
+    }
+    let ns_win = find_kytrix_window(&app, &cfg.title);
+    noop_post_create(&ns_win);
+    noop_reveal_window(&ns_win);
+    stealth_post_create(&ns_win);
+    real_reveal_window(&ns_win);
+    ns_win.orderOut(None);
+    perform_titlebar_double_click(&ns_win, false);
+    fn restore_user_default(
+        defaults: &NSUserDefaults,
+        key: &NSString,
+        val: Option<Retained<AnyObject>>,
+    ) {
+        unsafe {
+            if let Some(v) = val {
+                defaults.setObject_forKey(Some(&v), key);
+            } else {
+                defaults.removeObjectForKey(key);
+            }
+        }
+    }
+    let defaults = NSUserDefaults::standardUserDefaults();
+    let dbl_key = ns_string!("AppleActionOnDoubleClick");
+    let prev_dbl = defaults.objectForKey(dbl_key);
+    let max_str = NSString::from_str("Maximize");
+    unsafe {
+        defaults.setObject_forKey(Some(&max_str), dbl_key);
+    }
+    let some_prev = defaults.objectForKey(dbl_key);
+    assert!(some_prev.is_some());
+    let min_str = NSString::from_str("Minimize");
+    unsafe {
+        defaults.setObject_forKey(Some(&min_str), dbl_key);
+    }
+    perform_titlebar_double_click(&ns_win, true);
+    let missing_key = ns_string!("KytrixTestMissingUserDefaultKey");
+    let none_prev = defaults.objectForKey(missing_key);
+    assert!(none_prev.is_none());
+    restore_user_default(&defaults, dbl_key, some_prev);
+    restore_user_default(&defaults, missing_key, none_prev);
+    restore_user_default(&defaults, dbl_key, prev_dbl);
+    unsafe {
+        for name in [NSAppearanceNameAqua, NSAppearanceNameDarkAqua] {
+            app.setAppearance(NSAppearance::appearanceNamed(name).as_deref());
+        }
+    }
+    app.setAppearance(None);
+    mac_win.sync_a11y(app_w.window_mut(wid_w).unwrap());
+    let view = ns_win.contentView().expect("content view");
+    let _ = ns_win.makeFirstResponder(Some(&view));
+    unsafe {
+        let _: bool = msg_send![&*view, acceptsFirstResponder];
+        let _: bool = msg_send![&*view, isAccessibilityElement];
+        let _: Option<Retained<objc2_foundation::NSArray>> =
+            msg_send![&*view, accessibilityChildren];
+        let _: Option<Retained<AnyObject>> = msg_send![&*view, accessibilityFocusedUIElement];
+        let _: Option<Retained<AnyObject>> =
+            msg_send![&*view, accessibilityHitTest: NSPoint::new(10.0, 10.0)];
+        let _: () = msg_send![&*view, viewDidChangeEffectiveAppearance];
+        let _: () = msg_send![&*view, resetCursorRects];
+        mac_win.sync_a11y(app_w.window_mut(wid_w).unwrap());
+        let _ = mac_win.drain_a11y_actions();
+
+        mac_win.sync_ime_state(Some(&snap));
+        let marked_s = NSString::from_str("ab");
+        let marked_obj: &AnyObject = &marked_s;
+        let _: () = msg_send![
+            &*view,
+            setMarkedText: marked_obj,
+            selectedRange: NSRange::new(0, 1),
+            replacementRange: NSRange::new(0, 0)
+        ];
+        mac_win.sync_ime_state(Some(&snap));
+        let _: () = msg_send![
+            &*view,
+            setMarkedText: marked_obj,
+            selectedRange: NSRange::new(0, 1),
+            replacementRange: NSRange::new(0, 0)
+        ];
+        let _: () = msg_send![&*view, doCommandBySelector: objc2::sel!(noop:)];
+        let _ = mac_win.drain_inputs();
+        let mut actual_r = NSRange::new(0, 0);
+        let _: objc2_foundation::NSRect = msg_send![
+            &*view,
+            firstRectForCharacterRange: NSRange::new(0, 1),
+            actualRange: &mut actual_r as *mut NSRange
+        ];
+        let _: Option<Retained<NSAttributedString>> = msg_send![
+            &*view,
+            attributedSubstringForProposedRange: NSRange::new(0, 2),
+            actualRange: &mut actual_r as *mut NSRange
+        ];
+        let _: Option<Retained<NSAttributedString>> = msg_send![
+            &*view,
+            attributedSubstringForProposedRange: NSRange::new(0, 2),
+            actualRange: std::ptr::null_mut::<NSRange>()
+        ];
+        let f1_empty = NSString::from_str("");
+        let f1_ev = NSEvent::keyEventWithType_location_modifierFlags_timestamp_windowNumber_context_characters_charactersIgnoringModifiers_isARepeat_keyCode(
+            NSEventType::KeyDown,
+            NSPoint::new(0.0, 0.0),
+            NSEventModifierFlags::empty(),
+            0.0,
+            0,
+            None,
+            &f1_empty,
+            &f1_empty,
+            false,
+            122,
+        )
+        .expect("f1 ev");
+        let _ = mac_win.handle_ns_event(&f1_ev);
+        let ch_a = NSString::from_str("a");
+        let ime_kev = NSEvent::keyEventWithType_location_modifierFlags_timestamp_windowNumber_context_characters_charactersIgnoringModifiers_isARepeat_keyCode(
+            NSEventType::KeyDown,
+            NSPoint::new(0.0, 0.0),
+            NSEventModifierFlags::empty(),
+            0.0,
+            0,
+            None,
+            &ch_a,
+            &ch_a,
+            false,
+            0,
+        )
+        .expect("ime kev");
+        assert!(mac_win.handle_ns_event_with(&ime_kev, &mut |_, _| {}));
+        assert!(mac_win.handle_ns_event_with(&ime_kev, &mut |v, _| {
+            let ins = NSString::from_str("x");
+            let _: () = msg_send![
+                v,
+                insertText: &*ins,
+                replacementRange: NSRange::new(NSNotFound as usize, 0)
+            ];
+        }));
+        mac_win.sync_ime_state(Some(&snap2));
+        mac_win.sync_ime_state(None);
+    }
+    let win_num = ns_win.windowNumber();
+    let tl_ev = NSEvent::mouseEventWithType_location_modifierFlags_timestamp_windowNumber_context_eventNumber_clickCount_pressure(
+        NSEventType::LeftMouseDown,
+        NSPoint::new(20.0, 188.0),
+        NSEventModifierFlags::empty(),
+        0.0,
+        win_num,
+        None,
+        0,
+        1,
+        1.0,
+    )
+    .expect("tl ev");
+    let _ = mac_win.handle_ns_event(&tl_ev);
+    let drag_ev = NSEvent::mouseEventWithType_location_modifierFlags_timestamp_windowNumber_context_eventNumber_clickCount_pressure(
+        NSEventType::LeftMouseDown,
+        NSPoint::new(140.0, 188.0),
+        NSEventModifierFlags::empty(),
+        0.0,
+        win_num,
+        None,
+        0,
+        1,
+        1.0,
+    )
+    .expect("drag ev");
+    let _ = mac_win.handle_ns_event(&drag_ev);
+    let drag_zero_ev = NSEvent::mouseEventWithType_location_modifierFlags_timestamp_windowNumber_context_eventNumber_clickCount_pressure(
+        NSEventType::LeftMouseDown,
+        NSPoint::new(140.0, 188.0),
+        NSEventModifierFlags::empty(),
+        0.0,
+        0,
+        None,
+        0,
+        1,
+        1.0,
+    )
+    .expect("drag zero ev");
+    let _ = mac_win.handle_ns_event(&drag_zero_ev);
+    let move_ev = NSEvent::mouseEventWithType_location_modifierFlags_timestamp_windowNumber_context_eventNumber_clickCount_pressure(
+        NSEventType::MouseMoved,
+        NSPoint::new(20.0, 20.0),
+        NSEventModifierFlags::empty(),
+        0.0,
+        0,
+        None,
+        0,
+        1,
+        1.0,
+    )
+    .expect("move ev");
+    unsafe {
+        let _: () = msg_send![&*view, mouseEntered: &*move_ev];
+        let _: () = msg_send![&*view, mouseEntered: &*move_ev];
+        let _: () = msg_send![&*view, cursorUpdate: &*move_ev];
+        let _: () = msg_send![&*view, mouseExited: &*move_ev];
+        let _: () = msg_send![&*view, mouseExited: &*move_ev];
+    }
+    let cg_zero_scroll =
+        CGEvent::new_scroll_wheel_event2(None, CGScrollEventUnit::Pixel, 2, 0, 0, 0)
+            .expect("cg zero scroll");
+    let zero_scroll_ev = NSEvent::eventWithCGEvent(&cg_zero_scroll).expect("zero scroll ev");
+    let _ = mac_win.handle_ns_event(&zero_scroll_ev);
+    for (ty, kc, flags) in [
+        (NSEventType::KeyUp, 0u16, NSEventModifierFlags::Command),
+        (NSEventType::KeyDown, 0u16, NSEventModifierFlags::Command),
+        (NSEventType::KeyDown, 12u16, NSEventModifierFlags::Command),
+        (NSEventType::KeyDown, 0u16, NSEventModifierFlags::empty()),
+    ] {
+        let ch = NSString::from_str("a");
+        let kev = NSEvent::keyEventWithType_location_modifierFlags_timestamp_windowNumber_context_characters_charactersIgnoringModifiers_isARepeat_keyCode(
+            ty,
+            NSPoint::new(0.0, 0.0),
+            flags,
+            0.0,
+            0,
+            None,
+            &ch,
+            &ch,
+            false,
+            kc,
+        )
+        .expect("kev");
+        unsafe {
+            let _: bool = msg_send![&*view, performKeyEquivalent: &*kev];
+        }
+        let _ = mac_win.handle_ns_event(&kev);
+    }
+    let l_down = NSEvent::mouseEventWithType_location_modifierFlags_timestamp_windowNumber_context_eventNumber_clickCount_pressure(
+        NSEventType::LeftMouseDown,
+        NSPoint::new(50.0, 50.0),
+        NSEventModifierFlags::empty(),
+        0.0,
+        0,
+        None,
+        0,
+        1,
+        1.0,
+    )
+    .expect("l down");
+    let l_up = NSEvent::mouseEventWithType_location_modifierFlags_timestamp_windowNumber_context_eventNumber_clickCount_pressure(
+        NSEventType::LeftMouseUp,
+        NSPoint::new(50.0, 50.0),
+        NSEventModifierFlags::empty(),
+        0.0,
+        0,
+        None,
+        0,
+        1,
+        1.0,
+    )
+    .expect("l up");
+    let _ = mac_win.handle_ns_event(&l_down);
+    for btn in [2isize, 3, 4] {
+        for ty in [NSEventType::OtherMouseDown, NSEventType::OtherMouseUp] {
+            let mev = NSEvent::mouseEventWithType_location_modifierFlags_timestamp_windowNumber_context_eventNumber_clickCount_pressure(
+                ty,
+                NSPoint::new(50.0, 50.0),
+                NSEventModifierFlags::empty(),
+                0.0,
+                0,
+                None,
+                btn,
+                1,
+                1.0,
+            )
+            .expect("mev");
+            let _ = mac_win.handle_ns_event(&mev);
+        }
+    }
+    let _ = mac_win.handle_ns_event(&l_up);
+    for flags in [NSEventModifierFlags::Command, NSEventModifierFlags::empty()] {
+        let fev = NSEvent::keyEventWithType_location_modifierFlags_timestamp_windowNumber_context_characters_charactersIgnoringModifiers_isARepeat_keyCode(
+            NSEventType::FlagsChanged,
+            NSPoint::new(0.0, 0.0),
+            flags,
+            0.0,
+            0,
+            None,
+            &NSString::from_str(""),
+            &NSString::from_str(""),
+            false,
+            55,
+        )
+        .expect("fev");
+        let _ = mac_win.handle_ns_event(&fev);
+    }
+    let del = ns_win.delegate().expect("window delegate");
+    let notif = unsafe {
+        objc2_foundation::NSNotification::notificationWithName_object(
+            objc2_foundation::ns_string!("KytrixTestNotif"),
+            Some(&ns_win),
+        )
+    };
+    let notif_none = unsafe {
+        objc2_foundation::NSNotification::notificationWithName_object(
+            objc2_foundation::ns_string!("KytrixTestNotifNone"),
+            None::<&AnyObject>,
+        )
+    };
+    unsafe {
+        let _: () = msg_send![&*del, windowWillStartLiveResize: &*notif];
+        assert!(mac_win.is_in_modal_loop());
+        let _: () = msg_send![&*del, windowDidResize: &*notif];
+        let _: () = msg_send![&*del, windowDidResize: &*notif_none];
+        assert!(mac_win.pending_geometry().is_some());
+        let _: () = msg_send![&*del, windowDidChangeBackingProperties: &*notif];
+        let _: () = msg_send![&*del, windowDidChangeBackingProperties: &*notif_none];
+        let _: () = msg_send![&*del, windowDidChangeScreen: &*notif];
+        let _: () = msg_send![&*del, windowDidChangeScreen: &*notif_none];
+        let _: () = msg_send![&*del, windowDidMiniaturize: &*notif];
+        let _: () = msg_send![&*del, windowDidDeminiaturize: &*notif];
+        let _: () = msg_send![&*del, windowDidEnterFullScreen: &*notif];
+        let _: () = msg_send![&*del, windowDidEnterFullScreen: &*notif_none];
+        let _: () = msg_send![&*del, windowDidExitFullScreen: &*notif];
+        let _: () = msg_send![&*del, windowDidExitFullScreen: &*notif_none];
+        let _: () = msg_send![&*del, windowDidBecomeKey: &*notif];
+        let _ = mac_win.handle_ns_event(&l_down);
+        mac_win.sync_ime_state(Some(&snap));
+        let marked_s2 = NSString::from_str("xy");
+        let marked_obj2: &AnyObject = &marked_s2;
+        let _: () = msg_send![
+            &*view,
+            setMarkedText: marked_obj2,
+            selectedRange: NSRange::new(0, 1),
+            replacementRange: NSRange::new(0, 0)
+        ];
+        let _: () = msg_send![&*del, windowDidResignKey: &*notif];
+        let _: () = msg_send![&*del, windowDidEndLiveResize: &*notif];
+        let close_ret: bool = msg_send![&*del, windowShouldClose: &*ns_win];
+        assert!(!close_ret);
+        assert!(mac_win.close_requested());
+    }
+    let _ = mac_win.drain_inputs();
+    mac_win.close();
+    mac_win.drop_with(None);
+    drop(mac_win);
+
+    let non_res_cfg = WindowConfig {
+        title: String::from("mac-seams-nr"),
+        resizable: false,
+        ..cfg
+    };
+    let mut non_res_win = MacOsWindow::create(&non_res_cfg, Dispatcher::new()).expect("non res");
+    non_res_win.reveal_after_first_present_with(&|_| false);
+    let nr_ns_win = find_kytrix_window(&app, &non_res_cfg.title);
+    let nr_del = nr_ns_win.delegate().expect("nr del");
+    let nr_notif = unsafe {
+        objc2_foundation::NSNotification::notificationWithName_object(
+            objc2_foundation::ns_string!("KytrixNrNotif"),
+            Some(&nr_ns_win),
+        )
+    };
+    unsafe {
+        let _: () = msg_send![&*nr_del, windowDidChangeScreen: &*nr_notif];
+    }
+    non_res_win.toggle_maximize();
+
+    let modal_ev = NSEvent::otherEventWithType_location_modifierFlags_timestamp_windowNumber_context_subtype_data1_data2(
+        NSEventType::ApplicationDefined,
+        NSPoint::new(0.0, 0.0),
+        NSEventModifierFlags::empty(),
+        0.0,
+        0,
+        None,
+        0,
+        0,
+        0,
+    )
+    .expect("modal ev");
+    fn noop_win_step(_: &mut MacOsWindow) {}
+    app.postEvent_atStart(&modal_ev, false);
+    assert!(ev_loop.pump_events_with_modal(
+        &mut non_res_win,
+        Arc::new(AtomicBool::new(false)),
+        &mut |_, _| true,
+        &mut noop_win_step,
+    ));
+    let mut sent_modal_ev = false;
+    assert!(ev_loop.pump_events_with_modal_with(
+        &mut non_res_win,
+        Arc::new(AtomicBool::new(true)),
+        &mut |_, _| false,
+        &mut noop_win_step,
+        &mut |_| {
+            if sent_modal_ev {
+                None
+            } else {
+                sent_modal_ev = true;
+                Some(Retained::clone(&modal_ev))
+            }
+        },
+        &mut default_modal_observer,
+        &mut |_, _, guard| {
+            let g = guard.expect("guard");
+            unsafe {
+                call_modal_observer_raw(g.slot_ptr());
+            }
+        },
+    ));
+    drop(non_res_win);
+
+    fn ok_modal_step(_: &mut dyn PlatformHost) -> Result<(), EngineError> {
+        Ok(())
+    }
+    let mut mh = MacOsHost::create(&cfg).expect("mh");
+    let _ = mh.window_mut();
+    {
+        let wh = mh.window_host_mut();
+        assert!(wh.uses_macos_chrome());
+        let _ = wh.dispatcher();
+    }
+    assert!(mh.pump_with(&mut |_, _| true));
+    assert!(!mh.pump_with(&mut |_, _| false));
+    let app_def_1 = NSEvent::otherEventWithType_location_modifierFlags_timestamp_windowNumber_context_subtype_data1_data2(
+        NSEventType::ApplicationDefined,
+        NSPoint::new(0.0, 0.0),
+        NSEventModifierFlags::empty(),
+        0.0,
+        0,
+        None,
+        0,
+        0,
+        0,
+    )
+    .expect("app def 1");
+    app.postEvent_atStart(&app_def_1, false);
+    assert!(mh.pump());
+    let app_def_2 = NSEvent::otherEventWithType_location_modifierFlags_timestamp_windowNumber_context_subtype_data1_data2(
+        NSEventType::ApplicationDefined,
+        NSPoint::new(0.0, 0.0),
+        NSEventModifierFlags::empty(),
+        0.0,
+        0,
+        None,
+        0,
+        0,
+        0,
+    )
+    .expect("app def 2");
+    app.postEvent_atStart(&app_def_2, false);
+    assert!(ev_loop.pump_events(&mut |_| false));
+    let app_def_3 = NSEvent::otherEventWithType_location_modifierFlags_timestamp_windowNumber_context_subtype_data1_data2(
+        NSEventType::ApplicationDefined,
+        NSPoint::new(0.0, 0.0),
+        NSEventModifierFlags::empty(),
+        0.0,
+        0,
+        None,
+        0,
+        0,
+        0,
+    )
+    .expect("app def 3");
+    app.postEvent_atStart(&app_def_3, false);
+    assert!(ev_loop.pump_events(&mut |_| true));
+    let _ = mh.pump_with_modal_step(&mut ok_modal_step);
+    mh.window_mut().set_in_modal_loop(true);
+    let mut mh_sent_ok = false;
+    assert!(
+        mh.pump_with_modal_step_with(
+            &mut ok_modal_step,
+            &mut |_| {
+                if mh_sent_ok {
+                    None
+                } else {
+                    mh_sent_ok = true;
+                    Some(Retained::clone(&app_def_3))
+                }
+            },
+            &mut default_modal_observer,
+            &mut |_, _, guard| {
+                let g = guard.expect("guard");
+                unsafe {
+                    call_modal_observer_raw(g.slot_ptr());
+                }
+            },
+        )
+        .is_ok()
+    );
+    let mut mh_sent_err = false;
+    assert!(
+        mh.pump_with_modal_step_with(
+            &mut |_| Err(EngineError::Platform(PlatformError::Init(
+                "modal step err".into()
+            ))),
+            &mut |_| {
+                if mh_sent_err {
+                    None
+                } else {
+                    mh_sent_err = true;
+                    Some(Retained::clone(&app_def_3))
+                }
+            },
+            &mut default_modal_observer,
+            &mut |_, _, guard| {
+                let g = guard.expect("guard");
+                unsafe {
+                    call_modal_observer_raw(g.slot_ptr());
+                    call_modal_observer_raw(g.slot_ptr());
+                }
+            },
+        )
+        .is_err()
+    );
+    mh.window_mut().set_in_modal_loop(false);
+    mh.wait_for_next_frame_with_visibility(true, 1.0, &|_| true);
+    mh.wait_for_next_frame_with_visibility(false, 1.0, &|_| false);
+    drop(mh);
+
+    struct EmptyDel;
+    impl WindowDelegate for EmptyDel {
+        fn mount(&mut self, _: &mut Window, _: &mut ReactiveRuntime, _: &RuntimeContext) {}
+        fn handle_input(&mut self, _: &mut Window, _: &mut ReactiveRuntime, _: &InputKind) -> bool {
+            false
+        }
+        fn tick(&mut self, _: &mut Window, _: &mut ReactiveRuntime, _: f64) -> bool {
+            false
+        }
+        fn chrome_regions(&self, _: &Window) -> ChromeRegions {
+            ChromeRegions::default()
+        }
+        fn current_cursor(&self) -> Cursor {
+            Cursor::Default
+        }
+        fn set_maximized(&mut self, _: bool) {}
+        fn drain_host_commands(&mut self) -> Vec<HostCommand> {
+            Vec::new()
+        }
+        fn shutdown(&mut self) {}
+    }
+    {
+        let mut ed = EmptyDel;
+        let mut tmp_rt = ReactiveRuntime::new();
+        let w_tmp = app_w.window_mut(wid_w).unwrap();
+        let _ = ed.handle_input(w_tmp, &mut tmp_rt, &InputKind::PointerLeave);
+        let _ = ed.tick(w_tmp, &mut tmp_rt, 0.0);
+        let _ = ed.chrome_regions(w_tmp);
+        let _ = ed.current_cursor();
+        ed.set_maximized(false);
+        let _ = ed.drain_host_commands();
+        ed.shutdown();
+    }
+    fn fail_render_backend(
+        _: Retained<CAMetalLayer>,
+        _: LogicalSize,
+        _: ScaleFactor,
+        _: std::sync::Arc<crate::render::metal::presenter::DisplayLinkDrawableSlot>,
+    ) -> Result<crate::render::metal::renderer::MetalRenderer, crate::error::RenderError> {
+        Err(crate::error::RenderError::NoAdapter)
+    }
+    assert!(
+        run_desktop_with(
+            cfg.clone(),
+            &mut EmptyDel,
+            &mut |_| Err(PlatformError::Init("host err".into())),
+            &mut fail_render_backend,
+        )
+        .is_err()
+    );
+    assert!(
+        run_desktop_with(
+            cfg,
+            &mut EmptyDel,
+            &mut MacOsHost::create,
+            &mut fail_render_backend,
+        )
+        .is_err()
+    );
+    let _ = EngineError::Render(RenderError::NoAdapter);
+    let _ = Appearance::Dark;
+    let _ = MacOsA11yAdapter::sync_window;
+}
+
+#[cfg(target_os = "macos")]
+#[doc(hidden)]
+pub fn bench_metal_warm_binary_archive_init_us(iters: usize) -> f64 {
+    use std::time::{Duration, Instant};
+
+    use crate::render::metal::{
+        device::acquire_shared_context, pipeline::create_pso_bank_with_cache,
+    };
+
+    let ctx = acquire_shared_context(BackendMode::Auto).expect("metal ctx");
+    let tmp_dir = std::env::temp_dir().join(format!("kytrix-metal-perf-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+    std::fs::create_dir_all(&tmp_dir).expect("create temp dir");
+    let cache_path = tmp_dir.join("warm_perf.metallib");
+    let cold = create_pso_bank_with_cache(&ctx.device, Some(cache_path.clone())).expect("cold");
+    cold.wait_all_ready().expect("cold ready");
+    let warm_once =
+        create_pso_bank_with_cache(&ctx.device, Some(cache_path.clone())).expect("warm1");
+    warm_once.wait_all_ready().expect("warm1 ready");
+
+    let n = iters.max(1);
+    let mut samples: Vec<Duration> = Vec::with_capacity(n);
+    for _ in 0..n {
+        let t0 = Instant::now();
+        let bank = create_pso_bank_with_cache(&ctx.device, Some(cache_path.clone())).expect("warm");
+        bank.wait_all_ready().expect("warm ready");
+        samples.push(t0.elapsed());
+    }
+    samples.sort();
+    samples[samples.len() / 2].as_secs_f64() * 1_000_000.0
+}
+
+#[cfg(target_os = "macos")]
+#[doc(hidden)]
+pub fn bench_metal_first_frame_with_readback_us(iters: usize) -> f64 {
+    use std::time::{Duration, Instant};
+
+    use crate::{
+        animation::MotionTable,
+        render::{metal::renderer::MetalRenderer, types::RendererBackend},
+        scene::{DisplayList, EffectQuad},
+        text::atlas::GlyphAtlas,
+        theme::Theme,
+    };
+
+    let mut dl = DisplayList::default();
+    dl.reset([256, 256], Theme::dark().palette.canvas);
+    dl.generation = 1;
+    dl.emit_quad(EffectQuad {
+        rect: [16.0, 16.0, 96.0, 64.0],
+        radii: [6.0; 4],
+        fills: [Color::hex(0x2563EB).to_premul_linear(), [0.0; 4]],
+        border_shadow: [[0.0; 4], [0.0; 4]],
+        metrics: [0.0; 6],
+        meta: [0, 0, 0, 0, 0, 0],
+    });
+    let motion = MotionTable::default();
+    let mut atlas = GlyphAtlas::new(64, 4);
+
+    let mut warm = MetalRenderer::new_headless(256, 256, BackendMode::Auto).expect("warm");
+    let _ = warm
+        .render_first_frame(&dl, &motion, &mut atlas)
+        .expect("warm f");
+    let _ = warm.readback().expect("warm rb");
+
+    let n = iters.max(1);
+    let mut samples: Vec<Duration> = Vec::with_capacity(n);
+    for _ in 0..n {
+        let t0 = Instant::now();
+        let mut r = MetalRenderer::new_headless(256, 256, BackendMode::Auto).expect("r");
+        let _ = r.render_first_frame(&dl, &motion, &mut atlas).expect("f1");
+        let img = r.readback().expect("rb");
+        std::hint::black_box(img.width);
+        samples.push(t0.elapsed());
+    }
+    samples.sort();
+    samples[samples.len() / 2].as_secs_f64() * 1_000_000.0
+}
+
+#[cfg(target_os = "macos")]
+#[doc(hidden)]
+pub fn measure_metal_static_backdrop_kawase_passes() -> u64 {
+    use crate::{
+        animation::MotionTable,
+        render::{metal::renderer::MetalRenderer, types::RendererBackend},
+        scene::{BackdropBlurItem, DisplayList, EffectQuad},
+        text::atlas::GlyphAtlas,
+        theme::Theme,
+    };
+
+    let mut r = MetalRenderer::new_headless(256, 256, BackendMode::Auto).expect("bd r");
+    let mut dl1 = DisplayList::default();
+    dl1.reset([256, 256], Theme::dark().palette.canvas);
+    dl1.generation = 1;
+    dl1.emit_quad(EffectQuad {
+        rect: [0.0, 0.0, 256.0, 256.0],
+        radii: [0.0; 4],
+        fills: [Color::hex(0x1E293B).to_premul_linear(), [0.0; 4]],
+        border_shadow: [[0.0; 4], [0.0; 4]],
+        metrics: [0.0; 6],
+        meta: [0, 0, 0, 0, 0, 0],
+    });
+    dl1.emit_backdrop_blur(BackdropBlurItem {
+        rect: [16.0, 16.0, 96.0, 64.0],
+        radii: [6.0; 4],
+        blur_px: 8.0,
+        clip_id: 0,
+        motion_id: 0,
+        pad: 0,
+    });
+    let motion = MotionTable::default();
+    let mut atlas = GlyphAtlas::new(64, 4);
+    let _ = r
+        .render_frame(&dl1, &motion, &mut atlas)
+        .expect("bd frame 1");
+    let single_passes = r.kawase_pass_count();
+
+    let mut dl2 = dl1.clone();
+    dl2.generation = 2;
+    dl2.emit_backdrop_blur(BackdropBlurItem {
+        rect: [140.0, 16.0, 96.0, 64.0],
+        radii: [6.0; 4],
+        blur_px: 8.0,
+        clip_id: 0,
+        motion_id: 0,
+        pad: 0,
+    });
+    let _ = r
+        .render_frame(&dl2, &motion, &mut atlas)
+        .expect("bd frame 2");
+    let two_passes = r.kawase_pass_count() - single_passes;
+    assert!(single_passes >= 2);
+    two_passes.saturating_sub(single_passes)
+}
+
+#[cfg(target_os = "macos")]
+#[doc(hidden)]
+pub fn bench_mac_fonts_targeted_load_us(iters: usize) -> f64 {
+    use std::time::{Duration, Instant};
+
+    use crate::text::mac_fonts::{
+        build_targeted_font_context_from_paths, resolve_core_font_paths_for,
+    };
+
+    let families = [
+        ".AppleSystemUIFont",
+        "SF Pro Text",
+        "Helvetica Neue",
+        "PingFang SC",
+        "Menlo",
+        "Apple Color Emoji",
+    ];
+    let warm_paths = resolve_core_font_paths_for(&families);
+    let _ = build_targeted_font_context_from_paths(&warm_paths);
+
+    let n = iters.max(1);
+    let mut samples: Vec<Duration> = Vec::with_capacity(n);
+    for _ in 0..n {
+        let t0 = Instant::now();
+        let paths = resolve_core_font_paths_for(&families);
+        let ctx = build_targeted_font_context_from_paths(&paths);
+        std::hint::black_box(ctx.is_some());
+        samples.push(t0.elapsed());
+    }
+    samples.sort();
+    samples[samples.len() / 2].as_secs_f64() * 1_000_000.0
 }

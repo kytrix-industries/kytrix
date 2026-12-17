@@ -94,23 +94,68 @@ pub struct HoverTickerDetails {
     pub index_price_text: SmolStr,
 }
 
+const POW10_F64: [f64; 13] = [
+    1.0,
+    10.0,
+    100.0,
+    1_000.0,
+    10_000.0,
+    100_000.0,
+    1_000_000.0,
+    10_000_000.0,
+    100_000_000.0,
+    1_000_000_000.0,
+    10_000_000_000.0,
+    100_000_000_000.0,
+    1_000_000_000_000.0,
+];
+
+#[inline]
 pub fn decimal_to_f64(value: Decimal) -> f64 {
-    f64::try_from(value).unwrap_or(0.0)
+    let mantissa = value.mantissa();
+    let scale = value.scale() as usize;
+    if mantissa.unsigned_abs() <= 9_007_199_254_740_991 && scale < POW10_F64.len() {
+        (mantissa as f64) / POW10_F64[scale]
+    } else {
+        f64::try_from(value).unwrap_or(0.0)
+    }
+}
+
+#[inline]
+fn trimmed_scale_at_least(value: Decimal, min_scale: usize) -> usize {
+    let mut s = value.scale() as usize;
+    if s <= min_scale {
+        return min_scale;
+    }
+    let abs = value.mantissa().unsigned_abs();
+    if abs == 0 {
+        return min_scale;
+    }
+    if abs <= u64::MAX as u128 {
+        let mut m = abs as u64;
+        while s > min_scale && m % 10 == 0 {
+            m /= 10;
+            s -= 1;
+        }
+    } else {
+        let mut m = abs;
+        while s > min_scale && m % 10 == 0 {
+            m /= 10;
+            s -= 1;
+        }
+    }
+    s
 }
 
 pub fn tick_decimals_from_opt(price_tick: Option<Decimal>) -> usize {
     price_tick
         .filter(|t| *t > Decimal::ZERO)
-        .map_or(2, |t| t.normalize().scale() as usize)
+        .map_or(2, |t| trimmed_scale_at_least(t, 0))
 }
 
+#[inline]
 fn effective_scale(value: Decimal, min_decimals: usize) -> usize {
-    let raw = value.scale() as usize;
-    if raw <= min_decimals {
-        min_decimals
-    } else {
-        min_decimals.max(value.normalize().scale() as usize)
-    }
+    trimmed_scale_at_least(value, min_decimals)
 }
 
 pub fn format_ticker_metrics(
@@ -159,9 +204,12 @@ pub fn format_ticker_metrics_with_decimals(
     };
 
     let volume_f64 = decimal_to_f64(ticker.volume);
-    let volume = format_quantity_value(ticker.volume);
+    let volume = format_quantity_value_with_f64(ticker.volume, volume_f64);
     let (notional, notional_f64) = match ticker.quote_volume {
-        Some(amt) => (format_quantity_value(amt), Some(decimal_to_f64(amt))),
+        Some(amt) => {
+            let amt_f64 = decimal_to_f64(amt);
+            (format_quantity_value_with_f64(amt, amt_f64), Some(amt_f64))
+        }
         None => (SmolStr::new_static("--"), None),
     };
 
@@ -244,13 +292,17 @@ pub fn format_hover_ticker_details(ticker: &Ticker, price_decimals: usize) -> Ho
     }
 }
 
-pub fn format_quantity_value(qty: Decimal) -> SmolStr {
-    let val = decimal_to_f64(qty);
+#[inline]
+fn format_quantity_value_with_f64(qty: Decimal, val: f64) -> SmolStr {
     if val > 0.0 && val < 1.0 {
-        format_price(val, (qty.normalize().scale() as usize).clamp(2, 6))
+        format_price(val, trimmed_scale_at_least(qty, 2).min(6))
     } else {
         format_compact_volume(val)
     }
+}
+
+pub fn format_quantity_value(qty: Decimal) -> SmolStr {
+    format_quantity_value_with_f64(qty, decimal_to_f64(qty))
 }
 
 pub fn format_quantity_unit(info: &ListingInfo, lang: &LanguageState) -> SmolStr {

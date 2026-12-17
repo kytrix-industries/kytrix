@@ -397,7 +397,7 @@ fn text_input_ime_undo_and_scroll_area_interaction() {
 }
 
 #[test]
-fn select_in_place_exit_no_scale_and_125dpi_wgpu_snapshots() {
+fn select_in_place_exit_no_scale_and_125dpi_gpu_snapshots() {
     let mut app = HeadlessApp::new(HeadlessBackend::Auto);
     let win = app
         .create_window(
@@ -405,7 +405,7 @@ fn select_in_place_exit_no_scale_and_125dpi_wgpu_snapshots() {
             LogicalSize::new(px(720.0), px(420.0)),
             ScaleFactor::new(1.25),
         )
-        .expect("wgpu window");
+        .expect("headless window");
 
     let picked = Rc::new(RefCell::new(Vec::<usize>::new()));
     let picked_cb = Rc::clone(&picked);

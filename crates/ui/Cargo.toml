@@ -52,11 +52,6 @@ thiserror = { workspace = true }
 unicode-segmentation = { workspace = true }
 usvg = { workspace = true }
 
-[target.'cfg(not(target_os = "windows"))'.dependencies]
-pollster = { workspace = true }
-raw-window-handle = { workspace = true }
-wgpu = { workspace = true }
-
 [target.'cfg(windows)'.dev-dependencies]
 windows = { workspace = true, features = ["Win32_System_ProcessStatus"] }
 
@@ -96,6 +91,7 @@ objc2 = { workspace = true }
 objc2-app-kit = { workspace = true }
 objc2-core-foundation = { workspace = true }
 objc2-core-graphics = { workspace = true }
+objc2-core-text = { workspace = true }
 objc2-foundation = { workspace = true }
 objc2-metal = { workspace = true }
 objc2-quartz-core = { workspace = true }
@@ -105,6 +101,9 @@ accesskit_unix = { workspace = true }
 calloop = { workspace = true }
 calloop-wayland-source = { workspace = true }
 libc = { workspace = true }
+pollster = { workspace = true }
+raw-window-handle = { workspace = true }
 wayland-client = { workspace = true, features = ["system"] }
 wayland-protocols = { workspace = true }
+wgpu = { workspace = true }
 xkbcommon = { workspace = true }

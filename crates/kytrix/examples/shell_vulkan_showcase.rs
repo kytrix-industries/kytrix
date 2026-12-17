@@ -770,7 +770,7 @@ fn main() {
             LogicalSize::new(px(1440.0), px(900.0)),
             ScaleFactor::ONE,
         )
-        .expect("wgpu window");
+        .expect("headless window");
     let dispatcher = Dispatcher::new();
     let mut shell = {
         let (win, reactive) = headless

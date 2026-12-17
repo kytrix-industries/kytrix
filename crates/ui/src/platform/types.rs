@@ -2,7 +2,7 @@ use accesskit::ActionRequest;
 
 use crate::{
     app::Window,
-    error::PlatformError,
+    error::{EngineError, PlatformError},
     event::{EditorImeSnapshot, InputKind},
     math::{LogicalSize, ScaleFactor},
     runtime::types::Dispatcher,
@@ -54,6 +54,12 @@ pub(crate) trait PlatformHost {
     fn drain_inputs(&mut self) -> Vec<InputKind>;
     fn drain_a11y_actions(&mut self) -> Vec<ActionRequest>;
     fn pump(&mut self) -> bool;
+    fn pump_with_modal_step(
+        &mut self,
+        _on_modal_step: &mut dyn FnMut(&mut dyn PlatformHost) -> Result<(), EngineError>,
+    ) -> Result<bool, EngineError> {
+        Ok(self.pump())
+    }
     fn minimize(&mut self);
     fn toggle_maximize(&mut self);
     fn close(&mut self);

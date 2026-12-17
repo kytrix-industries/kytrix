@@ -408,12 +408,17 @@ fn probe2_secret_input_utf8_masking_and_clipboard() {
     };
     let _ = app.step_window(win, 16.0).expect("step");
 
+    let mod_key = if cfg!(target_os = "macos") {
+        Modifiers::META
+    } else {
+        Modifiers::CTRL
+    };
     {
         let w = app.window_mut(win).expect("win");
         assert!(plain_src.focus(w));
     }
-    let _ = app.key_tap(win, KeyCode::KeyA, Modifiers::CTRL);
-    let _ = app.key_tap(win, KeyCode::KeyC, Modifiers::CTRL);
+    let _ = app.key_tap(win, KeyCode::KeyA, mod_key);
+    let _ = app.key_tap(win, KeyCode::KeyC, mod_key);
 
     {
         let w = app.window_mut(win).expect("win");
@@ -429,16 +434,16 @@ fn probe2_secret_input_utf8_masking_and_clipboard() {
     }
     assert_eq!(app.ime_snapshot(win).expect("ime").editor.text, "••••••");
 
-    let _ = app.key_tap(win, KeyCode::KeyA, Modifiers::CTRL);
-    let _ = app.key_tap(win, KeyCode::KeyC, Modifiers::CTRL);
-    let _ = app.key_tap(win, KeyCode::KeyX, Modifiers::CTRL);
+    let _ = app.key_tap(win, KeyCode::KeyA, mod_key);
+    let _ = app.key_tap(win, KeyCode::KeyC, mod_key);
+    let _ = app.key_tap(win, KeyCode::KeyX, mod_key);
     assert_eq!(secret.value(app.window(win).expect("win")), sample);
 
     {
         let w = app.window_mut(win).expect("win");
         assert!(plain_dst.focus(w));
     }
-    let _ = app.key_tap(win, KeyCode::KeyV, Modifiers::CTRL);
+    let _ = app.key_tap(win, KeyCode::KeyV, mod_key);
     assert_eq!(
         plain_dst.value(app.window(win).expect("win")),
         "SAFE_CLIPBOARD"

@@ -36,7 +36,7 @@ use ui::{
     math::{LogicalPoint, LogicalRect, LogicalSize, ScaleFactor, px},
     reactive::ReactiveRuntime,
     resources::{DecodedImage, ResourceManager},
-    style::{Clip, LayoutStyle, VisualStyle},
+    style::{Clip, LayoutStyle, ShadowStyle, VisualStyle},
     theme::{MarketColorScheme, TextRole, Theme, ThemeConfig},
     tree::{NodeId, ScrollAxes},
 };
@@ -174,7 +174,7 @@ fn perf_gate_suite() {
             LogicalSize::new(px(1280.0), px(720.0)),
             ScaleFactor::ONE,
         )
-        .expect("wgpu headless window");
+        .expect("headless window");
 
     let (anim_node, leaf_text, a11y_target) = {
         let w = headless.window_mut(win).expect("win");
@@ -226,6 +226,11 @@ fn perf_gate_suite() {
 
     let init_out = headless.step_window(win, 16.0).expect("init frame");
     let backend = init_out.render_stats.backend_name;
+    #[cfg(target_os = "macos")]
+    assert!(
+        backend.starts_with("Metal") && !backend.eq_ignore_ascii_case("wgpu"),
+        "expected Metal backend on macOS, got `{backend}`"
+    );
     let draw_calls = init_out.render_stats.draw_calls as u64;
     invariants.push(Invariant {
         name: "dashboard_800_draw_calls",
@@ -479,7 +484,7 @@ fn perf_gate_suite() {
         })
     };
     metrics.push(Metric {
-        name: "chart_2000_candles_wgpu_us",
+        name: "chart_2000_candles_us",
         median_us: chart_us,
         max_us_redline: 150_000.0,
     });
@@ -656,7 +661,7 @@ fn perf_gate_suite() {
             let o = headless.step_window(win1080, 16.0).expect("1080p full");
             black_box(o.render_stats.draw_calls);
         });
-        #[cfg(target_os = "windows")]
+        #[cfg(any(target_os = "windows", target_os = "macos"))]
         let tel_before_tick = headless.gpu_telemetry(win1080).unwrap_or_default();
         let mut tick_seq = 0u64;
         let partial_1080_us = measure_median_us(3, 25, || {
@@ -671,7 +676,7 @@ fn perf_gate_suite() {
             let o = headless.step_window(win1080, 16.0).expect("1080p tick");
             black_box(o.render_stats.draw_calls);
         });
-        #[cfg(target_os = "windows")]
+        #[cfg(any(target_os = "windows", target_os = "macos"))]
         let tel_after_tick = headless.gpu_telemetry(win1080).unwrap_or_default();
         metrics.push(Metric {
             name: "terminal_1080p_full_repaint_us",
@@ -683,6 +688,30 @@ fn perf_gate_suite() {
             median_us: partial_1080_us,
             max_us_redline: 35_000.0,
         });
+        #[cfg(target_os = "macos")]
+        {
+            let arena_reallocs = tel_after_tick
+                .upload_arena_reallocs
+                .saturating_sub(tel_before_tick.upload_arena_reallocs);
+            invariants.push(Invariant {
+                name: "steady_state_arena_reallocs",
+                actual: arena_reallocs,
+                limit: 0,
+                passed: arena_reallocs == 0,
+            });
+            invariants.push(Invariant {
+                name: "metal_frame_ring_slots",
+                actual: tel_after_tick.command_allocators as u64,
+                limit: 3,
+                passed: tel_after_tick.command_allocators == 3,
+            });
+            invariants.push(Invariant {
+                name: "metal_max_in_flight_frames",
+                actual: tel_after_tick.max_in_flight as u64,
+                limit: 3,
+                passed: tel_after_tick.max_in_flight <= 3,
+            });
+        }
         #[cfg(target_os = "windows")]
         {
             let allocs_delta = tel_after_tick
@@ -1520,18 +1549,19 @@ fn perf_gate_suite() {
             });
         }
 
+        #[cfg(any(target_os = "windows", target_os = "macos"))]
         let mut system_scan_count = 0u64;
         let font_first_shape_us = measure_median_us(1, 15, || {
             let mut shaper = ui::text::shaper::TextShaper::new();
             let style = ui::text::shaper::TextStyle::default();
             let shaped = shaper.shape("BTC-USDT 98,432.50 永续合约", &[], &style, None);
-            #[cfg(target_os = "windows")]
+            #[cfg(any(target_os = "windows", target_os = "macos"))]
             if shaper.system_fonts_loaded() {
                 system_scan_count += 1;
             }
             black_box(shaped.width);
         });
-        #[cfg(target_os = "windows")]
+        #[cfg(any(target_os = "windows", target_os = "macos"))]
         invariants.push(Invariant {
             name: "font_targeted_init_skips_system_scan",
             actual: system_scan_count,
@@ -1569,6 +1599,301 @@ fn perf_gate_suite() {
                 median_us: wm_size_us,
                 max_us_redline: 500.0,
             });
+        }
+
+        #[cfg(target_os = "macos")]
+        {
+            invariants.push(Invariant {
+                name: "steady_state_full_atlas_uploads",
+                actual: steady_atlas_upload,
+                limit: 0,
+                passed: steady_atlas_upload == 0,
+            });
+            let static_bd_passes = ui::headless::measure_metal_static_backdrop_kawase_passes();
+            invariants.push(Invariant {
+                name: "static_backdrop_kawase_passes",
+                actual: static_bd_passes,
+                limit: 0,
+                passed: static_bd_passes == 0,
+            });
+
+            let warm_archive_us =
+                ui::headless::bench_metal_warm_binary_archive_init_us(if cfg!(debug_assertions) {
+                    2
+                } else {
+                    7
+                });
+            metrics.push(Metric {
+                name: "metal_warm_binary_archive_init_us",
+                median_us: warm_archive_us,
+                max_us_redline: 50_000.0,
+            });
+
+            let first_readback_us =
+                ui::headless::bench_metal_first_frame_with_readback_us(if cfg!(debug_assertions) {
+                    2
+                } else {
+                    7
+                });
+            metrics.push(Metric {
+                name: "metal_first_frame_with_readback_us",
+                median_us: first_readback_us,
+                max_us_redline: 100_000.0,
+            });
+
+            let mac_fonts_us =
+                ui::headless::bench_mac_fonts_targeted_load_us(if cfg!(debug_assertions) {
+                    2
+                } else {
+                    9
+                });
+            metrics.push(Metric {
+                name: "mac_fonts_targeted_load_us",
+                median_us: mac_fonts_us,
+                max_us_redline: 50_000.0,
+            });
+
+            let cards_win = startup_headless
+                .create_window(
+                    "perf-1000-cards-metal",
+                    LogicalSize::new(px(1440.0), px(900.0)),
+                    ScaleFactor::new(2.0),
+                )
+                .expect("1000 cards win");
+            let motion_card = {
+                let w = startup_headless.window_mut(cards_win).expect("w");
+                let mut ctx = UiContext::new(w, Theme::dark());
+                let root = CanvasRoot::mount(&mut ctx, LayoutStyle::default().column());
+                let mut first = root;
+                for r in 0..40 {
+                    let row = ctx.mount_box(
+                        root,
+                        LayoutStyle::default()
+                            .row()
+                            .width(px(1400.0))
+                            .height(px(20.0)),
+                        VisualStyle::default(),
+                    );
+                    for c in 0..25 {
+                        let card = ctx.mount_box(
+                            row,
+                            LayoutStyle::default().width(px(52.0)).height(px(18.0)),
+                            VisualStyle::default()
+                                .with_background(Color::hex(0x1C2331))
+                                .with_radius(px(4.0))
+                                .with_border(px(1.0), Color::hex(0x2D3748))
+                                .with_shadow(ShadowStyle {
+                                    offset: LogicalPoint::new(px(0.0), px(2.0)),
+                                    blur: px(4.0),
+                                    spread: px(0.0),
+                                    color: Color::rgba8(0, 0, 0, 96),
+                                }),
+                        );
+                        if r == 0 && c == 0 {
+                            first = card;
+                        }
+                    }
+                }
+                first
+            };
+            let _ = startup_headless
+                .step_window(cards_win, 16.0)
+                .expect("1000 cards init");
+            let cards_frame_us = measure_median_us(2, 15, || {
+                startup_headless
+                    .window_mut(cards_win)
+                    .expect("w")
+                    .mark_scene_dirty();
+                let o = startup_headless
+                    .step_window(cards_win, 16.0)
+                    .expect("1000 cards frame");
+                black_box(o.render_stats.draw_calls);
+            });
+            metrics.push(Metric {
+                name: "ui_1000_cards_metal_frame_us",
+                median_us: cards_frame_us,
+                max_us_redline: 80_000.0,
+            });
+
+            {
+                let w = startup_headless.window_mut(cards_win).expect("w");
+                w.animate_scalar(
+                    Some(motion_card),
+                    PropertyKind::Opacity,
+                    0.3,
+                    1.0,
+                    TransitionCurve::Timed {
+                        duration_s: 60.0,
+                        easing: Easing::Linear,
+                        repeat: RepeatMode::Infinite,
+                    },
+                    0.0,
+                );
+            }
+            let _ = startup_headless
+                .step_window(cards_win, 16.0)
+                .expect("1000 cards motion prime");
+            let ui_motion_us = measure_median_us(3, 25, || {
+                let o = startup_headless
+                    .step_window(cards_win, 16.0)
+                    .expect("1000 cards motion");
+                black_box(o.motion_only_update);
+            });
+            metrics.push(Metric {
+                name: "ui_motion_only_frame_us",
+                median_us: ui_motion_us,
+                max_us_redline: 25_000.0,
+            });
+            startup_headless
+                .trim_idle_resources(cards_win)
+                .expect("trim cards");
+
+            let bd_win = startup_headless
+                .create_window(
+                    "perf-backdrop-blur-metal",
+                    LogicalSize::new(px(1280.0), px(720.0)),
+                    ScaleFactor::new(2.0),
+                )
+                .expect("bd win");
+            let bd_bg = {
+                let w = startup_headless.window_mut(bd_win).expect("w");
+                let mut ctx = UiContext::new(w, Theme::dark());
+                let root = CanvasRoot::mount(&mut ctx, LayoutStyle::default().column());
+                let bg = ctx.mount_box(
+                    root,
+                    LayoutStyle::default()
+                        .absolute()
+                        .inset_xy(px(0.0), px(0.0))
+                        .size(px(1280.0), px(720.0)),
+                    VisualStyle::default().with_background(Color::hex(0x161B26)),
+                );
+                let _ = ctx.mount_box(
+                    root,
+                    LayoutStyle::default()
+                        .absolute()
+                        .inset_xy(px(64.0), px(64.0))
+                        .size(px(480.0), px(320.0)),
+                    VisualStyle::default()
+                        .with_background(Color::rgba8(34, 34, 42, 200))
+                        .with_radius(px(8.0))
+                        .with_backdrop_blur(px(12.0)),
+                );
+                bg
+            };
+            let _ = startup_headless.step_window(bd_win, 16.0).expect("bd init");
+            let mut bd_seq = 0u8;
+            let bd_frame_us = measure_median_us(2, 15, || {
+                bd_seq = bd_seq.wrapping_add(1);
+                let w = startup_headless.window_mut(bd_win).expect("w");
+                let _ = w.set_visual_style(
+                    bd_bg,
+                    VisualStyle::default().with_background(Color::rgba8(
+                        20 + (bd_seq % 40),
+                        28,
+                        40,
+                        255,
+                    )),
+                );
+                let o = startup_headless.step_window(bd_win, 16.0).expect("bd step");
+                black_box(o.render_stats.draw_calls);
+            });
+            metrics.push(Metric {
+                name: "ui_backdrop_blur_metal_frame_us",
+                median_us: bd_frame_us,
+                max_us_redline: 50_000.0,
+            });
+            startup_headless
+                .trim_idle_resources(bd_win)
+                .expect("trim bd");
+
+            let dense_win = startup_headless
+                .create_window(
+                    "perf-chart-dense-metal",
+                    LogicalSize::new(px(1280.0), px(720.0)),
+                    ScaleFactor::ONE,
+                )
+                .expect("dense chart win");
+            {
+                let w = startup_headless.window_mut(dense_win).expect("w");
+                let mut ctx = UiContext::new(w, Theme::dark());
+                let root = ctx.root();
+                let mut content = ChartContent::default();
+                let mut bars = Vec::with_capacity(2500);
+                let mut pts = Vec::with_capacity(1500);
+                for i in 0..2500 {
+                    let x = (i as f32) * 0.5;
+                    let h = 40.0 + ((i * 19) % 180) as f32;
+                    let col = if i % 2 == 0 {
+                        Color::hex(0x2EA043)
+                    } else {
+                        Color::hex(0xF85149)
+                    };
+                    bars.push(BarInstance::candle(
+                        x,
+                        3.5,
+                        300.0 - h * 0.4,
+                        300.0 + h * 0.4,
+                        300.0 - h * 0.6,
+                        300.0 + h * 0.6,
+                        col,
+                    ));
+                    if i < 1500 {
+                        pts.push(LogicalPoint::new(
+                            px(x * 1.5),
+                            px(320.0 + (i as f32 * 0.04).sin() * 120.0),
+                        ));
+                    }
+                }
+                content.layers.push(ChartLayer::Bars(bars));
+                content.layers.push(ChartLayer::Polyline(
+                    PolylineLayer::new(pts, px(1.5), Color::hex(0x58A6FF)).with_glow(6.0, 0.35),
+                ));
+                content
+                    .layers
+                    .push(ChartLayer::ActiveGlow(ui::chart::ActiveBarGlow {
+                        shape: ui::chart::ActiveBarGlowShape::SolidCandle {
+                            x_center: 1200.0,
+                            body_width: 4.0,
+                            open_y: 260.0,
+                            close_y: 340.0,
+                            wick_width: 1.5,
+                            wick_top: 230.0,
+                            wick_bottom: 370.0,
+                        },
+                        color: Color::hex(0x2EA043),
+                        inner_sigma: 2.0,
+                        outer_sigma: 8.0,
+                        inner_alpha: 0.45,
+                        outer_alpha: 0.25,
+                    }));
+                ctx.mount_chart(
+                    root,
+                    content,
+                    LayoutStyle::default().width(px(1200.0)).height(px(640.0)),
+                );
+            }
+            let init_dense = startup_headless
+                .step_window(dense_win, 16.0)
+                .expect("dense init");
+            assert!(init_dense.render_stats.chart_triangles >= 5_000);
+            let dense_chart_us = measure_median_us(2, 15, || {
+                startup_headless
+                    .window_mut(dense_win)
+                    .expect("w")
+                    .mark_scene_dirty();
+                let o = startup_headless
+                    .step_window(dense_win, 16.0)
+                    .expect("dense step");
+                black_box(o.render_stats.chart_triangles);
+            });
+            metrics.push(Metric {
+                name: "chart_dense_metal_frame_us",
+                median_us: dense_chart_us,
+                max_us_redline: 100_000.0,
+            });
+            startup_headless
+                .trim_idle_resources(dense_win)
+                .expect("trim dense");
         }
 
         startup_headless

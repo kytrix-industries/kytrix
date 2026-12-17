@@ -1,12 +1,9 @@
-use crate::error::RenderError;
-#[cfg(target_os = "windows")]
-use crate::render::types::RenderDamage;
+use crate::{error::RenderError, render::types::RenderDamage};
 
-#[cfg(target_os = "windows")]
 pub(crate) const SURFACE_CAPACITY_QUANTUM: u32 = 512;
-#[cfg(target_os = "windows")]
 pub(crate) const SURFACE_CAPACITY_HEADROOM: u32 = 256;
 pub(crate) const AUX_TARGET_QUANTUM: u32 = 512;
+#[cfg(not(target_os = "macos"))]
 pub(crate) const MAX_IN_FLIGHT_FRAMES: usize = 2;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -29,7 +26,6 @@ pub(crate) fn select_adapter_mode<T, E>(
     .map_err(|_| RenderError::NoAdapter)
 }
 
-#[cfg(target_os = "windows")]
 pub(crate) fn quantize_surface_capacity(
     requested: (u32, u32),
     floor: (u32, u32),
@@ -96,7 +92,6 @@ pub(crate) fn rects_overlap_padded(a: [f32; 4], b: [f32; 4], pad: f32) -> bool {
     ax0 < bx1 && ax1 > bx0 && ay0 < by1 && ay1 > by0
 }
 
-#[cfg(target_os = "windows")]
 pub(crate) fn union_u32_rect(a: [u32; 4], b: [u32; 4]) -> [u32; 4] {
     let x0 = a[0].min(b[0]);
     let y0 = a[1].min(b[1]);
@@ -105,7 +100,6 @@ pub(crate) fn union_u32_rect(a: [u32; 4], b: [u32; 4]) -> [u32; 4] {
     [x0, y0, x1.saturating_sub(x0), y1.saturating_sub(y0)]
 }
 
-#[cfg(target_os = "windows")]
 pub(crate) fn clamp_u32_rect(r: [u32; 4], bounds: (u32, u32)) -> Option<[u32; 4]> {
     let (bw, bh) = (bounds.0.max(1), bounds.1.max(1));
     let x0 = r[0].min(bw);
@@ -115,7 +109,6 @@ pub(crate) fn clamp_u32_rect(r: [u32; 4], bounds: (u32, u32)) -> Option<[u32; 4]
     (x1 > x0 && y1 > y0).then_some([x0, y0, x1 - x0, y1 - y0])
 }
 
-#[cfg(target_os = "windows")]
 pub(crate) fn expand_u32_rect_for_f32(
     acc: [u32; 4],
     item: [f32; 4],
@@ -131,12 +124,10 @@ pub(crate) fn expand_u32_rect_for_f32(
     union_u32_rect(acc, expanded)
 }
 
-#[cfg(target_os = "windows")]
 pub(crate) fn rect_u32_overlaps_f32_padded(a: [u32; 4], b: [f32; 4], pad: f32) -> bool {
     rects_overlap_padded([a[0] as f32, a[1] as f32, a[2] as f32, a[3] as f32], b, pad)
 }
 
-#[cfg(target_os = "windows")]
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum BufferDamage {
     Clean,
@@ -144,7 +135,6 @@ pub(crate) enum BufferDamage {
     Full,
 }
 
-#[cfg(target_os = "windows")]
 impl BufferDamage {
     pub(crate) fn union_with(&mut self, damage: RenderDamage) {
         *self = match (*self, damage) {
@@ -176,7 +166,6 @@ impl BufferDamage {
     }
 }
 
-#[cfg(target_os = "windows")]
 pub(crate) struct DamageTracker {
     slots: [BufferDamage; 3],
     unpresented: BufferDamage,
@@ -184,7 +173,6 @@ pub(crate) struct DamageTracker {
     full_presents_remaining: u32,
 }
 
-#[cfg(target_os = "windows")]
 impl DamageTracker {
     pub(crate) fn new(buffer_count: usize) -> Self {
         let count = buffer_count.clamp(1, 3);

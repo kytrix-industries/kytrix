@@ -587,7 +587,7 @@ fn layout_empty_tab_toolbars_visible_pane_header_clean_and_axis_corner_empty() {
 }
 
 #[test]
-fn full_render_wgpu_non_blank_no_overlap_and_hover_zero_base_rebuild() {
+fn full_render_gpu_non_blank_no_overlap_and_hover_zero_base_rebuild() {
     let _g = COUNTER_GATE.write().unwrap();
     let hub = Arc::new(MockCandlestickHub::new());
     let sel = hub.setup_binance_btc(vec![Adjustment::None]);

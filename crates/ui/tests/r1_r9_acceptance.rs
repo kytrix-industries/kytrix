@@ -539,7 +539,7 @@ fn r2_segmented_control_exact_heights_sliding_capsule_and_reduce_motion() {
         .size(ControlSize::Sm)
         .mount(&mut ctx, root);
         for &btn in flex.buttons() {
-            let mut l = ctx.window.layout_style(btn).expect("btn lay").clone();
+            let mut l = ctx.window.layout_style(btn).expect("btn lay");
             l = l.flex_grow(1.0).min_width(px(0.0));
             let _ = ctx.window.set_layout_style(btn, l);
         }

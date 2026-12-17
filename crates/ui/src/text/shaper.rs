@@ -1025,7 +1025,9 @@ impl TextShaper {
         if self.parley.is_none() {
             #[cfg(target_os = "windows")]
             let (fc, sys_loaded) = crate::text::win_fonts::targeted_font_context();
-            #[cfg(not(target_os = "windows"))]
+            #[cfg(target_os = "macos")]
+            let (fc, sys_loaded) = crate::text::mac_fonts::targeted_font_context();
+            #[cfg(not(any(target_os = "windows", target_os = "macos")))]
             let (fc, sys_loaded) = (FontContext::new(), true);
             self.system_fonts_loaded = sys_loaded;
             self.parley = Some(Box::new((fc, LayoutContext::new())));
@@ -1182,7 +1184,9 @@ const MONO_STACK: &[FontFamilyName<'static>] = &[
 #[cfg(target_os = "macos")]
 const SANS_STACK: &[FontFamilyName<'static>] = &[
     FontFamilyName::Named(Cow::Borrowed(".AppleSystemUIFont")),
+    FontFamilyName::Named(Cow::Borrowed(".SF NS")),
     FontFamilyName::Named(Cow::Borrowed("SF Pro Text")),
+    FontFamilyName::Named(Cow::Borrowed("Helvetica Neue")),
     FontFamilyName::Named(Cow::Borrowed("PingFang SC")),
     FontFamilyName::Named(Cow::Borrowed("Apple Color Emoji")),
     FontFamilyName::Named(Cow::Borrowed("Apple Symbols")),
@@ -1191,6 +1195,7 @@ const SANS_STACK: &[FontFamilyName<'static>] = &[
 
 #[cfg(target_os = "macos")]
 const MONO_STACK: &[FontFamilyName<'static>] = &[
+    FontFamilyName::Named(Cow::Borrowed(".SF NS Mono")),
     FontFamilyName::Named(Cow::Borrowed("SF Mono")),
     FontFamilyName::Named(Cow::Borrowed("Menlo")),
     FontFamilyName::Named(Cow::Borrowed("PingFang SC")),

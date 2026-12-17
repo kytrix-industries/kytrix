@@ -244,6 +244,13 @@ pub(crate) fn validate_report(report: &PerfGateReport) -> Result<(), PerfGateErr
             "wgpu backend is not allowed on Windows".to_owned(),
         ));
     }
+    if (report.os.eq_ignore_ascii_case("macos") || cfg!(target_os = "macos"))
+        && backend.eq_ignore_ascii_case("wgpu")
+    {
+        return Err(PerfGateError::InvalidReport(
+            "wgpu backend is not allowed on macOS".to_owned(),
+        ));
+    }
     if report.metrics.is_empty() {
         return Err(PerfGateError::InvalidReport(
             "report must contain at least one metric".to_owned(),

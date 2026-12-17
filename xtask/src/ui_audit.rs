@@ -306,6 +306,7 @@ pub fn run(root: &Path) -> Result<(), UiAuditError> {
     check_ui_src_zero_tests(root, &mut violations)?;
     check_ui_cargo_no_features(root, &mut violations)?;
     check_win32_dcomp_invariants(root, &mut violations)?;
+    check_macos_metal_invariants(root, &mut violations)?;
 
     violations.sort_by(|a, b| {
         a.check
@@ -317,7 +318,7 @@ pub fn run(root: &Path) -> Result<(), UiAuditError> {
     });
 
     if violations.is_empty() {
-        println!("[PASS] ui-audit: 0 violation(s) across all 7 zero-allowlist checks");
+        println!("[PASS] ui-audit: 0 violation(s) across all 8 zero-allowlist checks");
         return Ok(());
     }
 
@@ -474,6 +475,35 @@ fn check_workspace_zero_comments_and_svgs(
         }
     }
 
+    let metal_shaders_dir = root.join("crates/ui/src/render/metal/shaders");
+    if metal_shaders_dir.is_dir() {
+        let mut metal_files = Vec::new();
+        collect_files_with_ext(
+            &metal_shaders_dir,
+            "metal",
+            &skip_target_dir,
+            &mut metal_files,
+        )?;
+        metal_files.sort();
+        for path in metal_files {
+            let content = read_utf8(&path)?;
+            let lexed = lex_rust(&content);
+            for comment in &lexed.comments {
+                let kind_str = match comment.kind {
+                    CommentKind::Line => "`//` line comment",
+                    CommentKind::Block => "`/* ... */` block comment",
+                };
+                violations.push(Violation {
+                    check: "zero-comments",
+                    path: path.clone(),
+                    line: comment.line,
+                    col: comment.col,
+                    detail: format!("forbidden {kind_str}"),
+                });
+            }
+        }
+    }
+
     Ok(())
 }
 
@@ -583,6 +613,232 @@ fn check_win32_dcomp_invariants(
         }
     }
     Ok(())
+}
+
+fn check_macos_metal_invariants(
+    root: &Path,
+    violations: &mut Vec<Violation>,
+) -> Result<(), UiAuditError> {
+    let root_cargo = root.join("Cargo.toml");
+    if root_cargo.is_file() {
+        let content = read_utf8(&root_cargo)?;
+        let mut in_workspace_deps = false;
+        let mut in_wgpu_spec = false;
+        let mut brace_depth = 0usize;
+        let mut bracket_depth = 0usize;
+        for (idx, raw_line) in content.lines().enumerate() {
+            let code = strip_toml_line_comment(raw_line).trim();
+            if code.is_empty() {
+                continue;
+            }
+            if brace_depth == 0
+                && bracket_depth == 0
+                && let Some(inner) = code.strip_prefix('[').and_then(|s| s.strip_suffix(']'))
+            {
+                let norm: String = inner.chars().filter(|c| !c.is_ascii_whitespace()).collect();
+                in_workspace_deps = norm == "workspace.dependencies";
+                in_wgpu_spec = false;
+                continue;
+            }
+            if !in_workspace_deps {
+                continue;
+            }
+            let scan_slice = if !in_wgpu_spec
+                && brace_depth == 0
+                && bracket_depth == 0
+                && let Some((key, rest)) = parse_toml_table_key(code)
+                && key == "wgpu"
+                && let Some(after_eq) = rest.trim_start().strip_prefix('=')
+            {
+                in_wgpu_spec = true;
+                after_eq
+            } else if in_wgpu_spec {
+                code
+            } else {
+                update_toml_depths(code, &mut brace_depth, &mut bracket_depth);
+                continue;
+            };
+            if toml_contains_string_literal(scan_slice, "metal") {
+                violations.push(Violation {
+                    check: "macos-metal-invariants",
+                    path: root_cargo.clone(),
+                    line: idx + 1,
+                    col: 1,
+                    detail: "forbidden `\"metal\"` feature on `wgpu` in `Cargo.toml`".to_owned(),
+                });
+            }
+            update_toml_depths(code, &mut brace_depth, &mut bracket_depth);
+            if brace_depth == 0 && bracket_depth == 0 {
+                in_wgpu_spec = false;
+            }
+        }
+    }
+
+    let ui_cargo = root.join("crates/ui/Cargo.toml");
+    if ui_cargo.is_file() {
+        let content = read_utf8(&ui_cargo)?;
+        let mut in_macos_deps = false;
+        let mut brace_depth = 0usize;
+        let mut bracket_depth = 0usize;
+        for (idx, raw_line) in content.lines().enumerate() {
+            let code = strip_toml_line_comment(raw_line).trim();
+            if code.is_empty() {
+                continue;
+            }
+            if brace_depth == 0
+                && bracket_depth == 0
+                && let Some(inner) = code.strip_prefix('[').and_then(|s| s.strip_suffix(']'))
+            {
+                in_macos_deps = toml_table_applies_to_macos_deps(inner.trim());
+                continue;
+            }
+            if in_macos_deps
+                && brace_depth == 0
+                && bracket_depth == 0
+                && let Some((key, rest)) = parse_toml_table_key(code)
+                && rest.trim_start().starts_with('=')
+                && matches!(key, "wgpu" | "raw-window-handle" | "pollster")
+            {
+                violations.push(Violation {
+                    check: "macos-metal-invariants",
+                    path: ui_cargo.clone(),
+                    line: idx + 1,
+                    col: 1,
+                    detail: format!("forbidden macOS dependency `{key}` in `crates/ui/Cargo.toml`"),
+                });
+            }
+            update_toml_depths(code, &mut brace_depth, &mut bracket_depth);
+        }
+    }
+
+    for dir in [
+        root.join("crates/ui/src/platform/macos"),
+        root.join("crates/ui/src/render/metal"),
+    ] {
+        if !dir.is_dir() {
+            continue;
+        }
+        let mut rs_files = Vec::new();
+        collect_rs_files(&dir, &skip_target_dir, &mut rs_files)?;
+        rs_files.sort();
+        for path in rs_files {
+            let content = read_utf8(&path)?;
+            let lexed = lex_rust(&content);
+            for tok in &lexed.tokens {
+                if let TokenKind::Ident(id) = &tok.kind
+                    && matches!(
+                        id.as_str(),
+                        "wgpu" | "raw_window_handle" | "pollster" | "CVDisplayLink"
+                    )
+                {
+                    violations.push(Violation {
+                        check: "macos-metal-invariants",
+                        path: path.clone(),
+                        line: tok.line,
+                        col: tok.col,
+                        detail: format!("forbidden `{id}` reference in macOS native/Metal layer"),
+                    });
+                }
+            }
+        }
+    }
+
+    Ok(())
+}
+
+fn toml_table_applies_to_macos_deps(header: &str) -> bool {
+    let norm: String = header
+        .chars()
+        .filter(|c| !c.is_ascii_whitespace())
+        .collect();
+    if matches!(
+        norm.as_str(),
+        "dependencies" | "dev-dependencies" | "build-dependencies"
+    ) {
+        return true;
+    }
+    let Some(rest) = norm.strip_prefix("target.") else {
+        return false;
+    };
+    let Some(cfg) = rest
+        .strip_suffix(".dependencies")
+        .or_else(|| rest.strip_suffix(".dev-dependencies"))
+        .or_else(|| rest.strip_suffix(".build-dependencies"))
+    else {
+        return false;
+    };
+    let lower = cfg.to_ascii_lowercase();
+    if lower.contains("macos") || lower.contains("apple-darwin") {
+        return true;
+    }
+    if lower.contains("not(") {
+        return true;
+    }
+    !(lower.contains("windows")
+        || lower.contains("linux")
+        || lower.contains("android")
+        || lower.contains("ios"))
+}
+
+fn toml_contains_string_literal(code: &str, needle: &str) -> bool {
+    let bytes = code.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let q = bytes[i];
+        if q == b'"' || q == b'\'' {
+            let start = i + 1;
+            i += 1;
+            let mut escaped = false;
+            while i < bytes.len() {
+                let b = bytes[i];
+                if q == b'"' && escaped {
+                    escaped = false;
+                } else if q == b'"' && b == b'\\' {
+                    escaped = true;
+                } else if b == q {
+                    if &code[start..i] == needle {
+                        return true;
+                    }
+                    break;
+                }
+                i += 1;
+            }
+        }
+        i += 1;
+    }
+    false
+}
+
+fn update_toml_depths(code: &str, brace_depth: &mut usize, bracket_depth: &mut usize) {
+    let bytes = code.as_bytes();
+    let mut in_double = false;
+    let mut in_single = false;
+    let mut escaped = false;
+    for &b in bytes {
+        if in_double {
+            if escaped {
+                escaped = false;
+            } else if b == b'\\' {
+                escaped = true;
+            } else if b == b'"' {
+                in_double = false;
+            }
+        } else if in_single {
+            if b == b'\'' {
+                in_single = false;
+            }
+        } else {
+            match b {
+                b'"' => in_double = true,
+                b'\'' => in_single = true,
+                b'{' => *brace_depth += 1,
+                b'}' => *brace_depth = brace_depth.saturating_sub(1),
+                b'[' => *bracket_depth += 1,
+                b']' => *bracket_depth = bracket_depth.saturating_sub(1),
+                _ => {}
+            }
+        }
+    }
 }
 
 fn check_ui_cargo_no_features(
@@ -1177,12 +1433,21 @@ fn collect_rs_files(
     skip_dir: &dyn Fn(&Path) -> bool,
     out: &mut Vec<PathBuf>,
 ) -> Result<(), UiAuditError> {
+    collect_files_with_ext(dir, "rs", skip_dir, out)
+}
+
+fn collect_files_with_ext(
+    dir: &Path,
+    ext: &str,
+    skip_dir: &dyn Fn(&Path) -> bool,
+    out: &mut Vec<PathBuf>,
+) -> Result<(), UiAuditError> {
     for path in read_dir_sorted(dir)? {
         if path.is_dir() {
             if !skip_dir(&path) {
-                collect_rs_files(&path, skip_dir, out)?;
+                collect_files_with_ext(&path, ext, skip_dir, out)?;
             }
-        } else if path.extension().and_then(|e| e.to_str()) == Some("rs") {
+        } else if path.extension().and_then(|e| e.to_str()) == Some(ext) {
             out.push(path);
         }
     }

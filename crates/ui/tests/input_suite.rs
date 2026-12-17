@@ -426,7 +426,7 @@ fn render_input_showcase(backend: HeadlessBackend) -> RgbaImage {
 }
 
 #[test]
-fn input_refactor_wgpu_125_dpi_visual_parity() {
+fn input_refactor_gpu_125_dpi_visual_parity() {
     let cpu = render_input_showcase(HeadlessBackend::Auto);
     let gpu = render_input_showcase(HeadlessBackend::Auto);
     assert_eq!(cpu.width, 550);
@@ -435,6 +435,6 @@ fn input_refactor_wgpu_125_dpi_visual_parity() {
     let ratio = diff.differing_pixels as f32 / diff.total_pixels.max(1) as f32;
     assert!(
         ratio < 0.02,
-        "CPU vs WGPU mismatch too high: {ratio:.4} ({diff:?})"
+        "CPU vs GPU mismatch too high: {ratio:.4} ({diff:?})"
     );
 }

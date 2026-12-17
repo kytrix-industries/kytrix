@@ -288,13 +288,13 @@ fn render_image_scene(backend: HeadlessBackend) -> RgbaImage {
 }
 
 #[test]
-fn image_pipeline_cpu_vs_wgpu_parity_and_cover_fit() {
+fn image_pipeline_cpu_vs_gpu_parity_and_cover_fit() {
     let cpu = render_image_scene(HeadlessBackend::Auto);
     let gpu = render_image_scene(HeadlessBackend::Auto);
     let diff = cpu.diff(&gpu, 6).expect("diff");
     assert!(
         diff.differing_ratio() < 0.02,
-        "CPU vs WGPU image parity exceeded 2%: {:?}",
+        "CPU vs GPU image parity exceeded 2%: {:?}",
         diff
     );
     let center = cpu.pixel_at(80, 60);
@@ -538,12 +538,12 @@ fn offscreen_layer_pool_opacity_and_resize_parity() {
     let diff2 = cpu2.diff(&gpu2, 6).expect("diff2");
     assert!(
         diff1.differing_ratio() < 0.02,
-        "frame 1 CPU vs WGPU layer parity failed: {:?}",
+        "frame 1 CPU vs GPU layer parity failed: {:?}",
         diff1
     );
     assert!(
         diff2.differing_ratio() < 0.02,
-        "frame 2 (resized) CPU vs WGPU layer parity failed: {:?}",
+        "frame 2 (resized) CPU vs GPU layer parity failed: {:?}",
         diff2
     );
     let p1 = gpu1.pixel_at(80, 60);

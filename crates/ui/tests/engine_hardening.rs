@@ -42,3 +42,15 @@ fn d3d12_visual_and_damage_hardening() {
 fn d3d12_error_seams_hardening() {
     ui::headless::verify_d3d12_error_seams_hardening();
 }
+
+#[cfg(target_os = "macos")]
+#[test]
+fn metal_backend_and_seams_hardening() {
+    ui::headless::verify_metal_backend_and_seams();
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn macos_platform_and_fonts_seams_hardening() {
+    ui::headless::verify_macos_platform_seams();
+}

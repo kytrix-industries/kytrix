@@ -127,6 +127,7 @@ objc2-app-kit = { version = "0.3.2", features = [
     "NSAppearance",
     "NSApplication",
     "NSAttributedString",
+    "NSBitmapImageRep",
     "NSButton",
     "NSColor",
     "NSControl",
@@ -136,6 +137,7 @@ objc2-app-kit = { version = "0.3.2", features = [
     "NSGraphics",
     "NSGraphicsContext",
     "NSImage",
+    "NSImageRep",
     "NSMenu",
     "NSMenuItem",
     "NSPasteboard",
@@ -153,16 +155,40 @@ objc2-app-kit = { version = "0.3.2", features = [
     "objc2-core-foundation",
     "objc2-core-graphics",
 ] }
-objc2-core-foundation = { version = "0.3.2", features = ["std", "alloc", "CFString"] }
+objc2-core-foundation = { version = "0.3.2", features = [
+    "std",
+    "alloc",
+    "CFArray",
+    "CFData",
+    "CFDictionary",
+    "CFNumber",
+    "CFRunLoop",
+    "CFString",
+    "CFURL",
+    "CFCGTypes",
+] }
 objc2-core-graphics = { version = "0.3.2", features = [
     "std",
     "alloc",
     "CGColor",
     "CGColorSpace",
     "CGContext",
+    "CGDataProvider",
+    "CGDirectDisplay",
+    "CGDirectDisplayMetal",
     "CGEvent",
     "CGEventTypes",
     "CGGeometry",
+] }
+objc2-core-text = { version = "0.3.2", default-features = false, features = [
+    "std",
+    "alloc",
+    "CTFont",
+    "CTFontDescriptor",
+    "CTFontManager",
+    "SFNTLayoutTypes",
+    "objc2",
+    "objc2-core-graphics",
 ] }
 objc2-foundation = { version = "0.3.2", features = [
     "std",
@@ -173,7 +199,10 @@ objc2-foundation = { version = "0.3.2", features = [
     "NSData",
     "NSDate",
     "NSDictionary",
+    "NSDistributedNotificationCenter",
     "NSError",
+    "NSGeometry",
+    "NSKeyValueObserving",
     "NSNotification",
     "NSObject",
     "NSProcessInfo",
@@ -181,15 +210,19 @@ objc2-foundation = { version = "0.3.2", features = [
     "NSRunLoop",
     "NSString",
     "NSThread",
+    "NSTimer",
     "NSURL",
+    "NSUserDefaults",
     "NSValue",
 ] }
 objc2-metal = { version = "0.3.2", features = [
     "std",
     "alloc",
     "block2",
+    "MTLBinaryArchive",
     "MTLBlitCommandEncoder",
     "MTLBuffer",
+    "MTLCaptureManager",
     "MTLCommandBuffer",
     "MTLCommandEncoder",
     "MTLCommandQueue",
@@ -207,6 +240,7 @@ objc2-metal = { version = "0.3.2", features = [
     "MTLSampler",
     "MTLTexture",
     "MTLTypes",
+    "MTLVertexDescriptor",
 ] }
 objc2-quartz-core = { version = "0.3.2", features = [
     "std",
@@ -269,7 +303,6 @@ wayland-protocols = { version = "0.32.13", features = [
 ] }
 wgpu = { version = "31.0.1", default-features = false, features = [
     "std",
-    "metal",
     "vulkan",
     "wgsl",
 ] }

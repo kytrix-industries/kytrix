@@ -171,7 +171,7 @@ fn render_graphite_panel_scene(backend: HeadlessBackend) -> RgbaImage {
 }
 
 #[test]
-fn graphite_glass_panel_cpu_vs_wgpu_parity_and_flat_edges() {
+fn graphite_glass_panel_cpu_vs_gpu_parity_and_flat_edges() {
     let cpu = render_graphite_panel_scene(HeadlessBackend::Auto);
     let gpu = render_graphite_panel_scene(HeadlessBackend::Auto);
 
@@ -247,7 +247,7 @@ fn phosphor_icons_parse_and_rasterize_at_1x_and_2x_dpr() {
 }
 
 #[test]
-fn phosphor_icons_multi_size_tint_cpu_vs_wgpu_parity() {
+fn phosphor_icons_multi_size_tint_cpu_vs_gpu_parity() {
     let render = |backend: HeadlessBackend| -> RgbaImage {
         let mut headless = HeadlessApp::new(backend);
         let win = headless

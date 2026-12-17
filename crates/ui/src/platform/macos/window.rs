@@ -1,39 +1,79 @@
-use std::{ffi::c_void, ptr::NonNull, sync::Arc};
+use std::{
+    cell::RefCell,
+    ffi::c_void,
+    rc::Rc,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering},
+    },
+    time::Instant,
+};
 
 use accesskit::ActionRequest;
-use objc2::{MainThreadOnly, rc::Retained};
+use objc2::{
+    AnyThread, DefinedClass, MainThreadOnly, define_class,
+    rc::{Retained, Weak},
+    runtime::{AnyObject, ProtocolObject},
+    sel,
+};
 use objc2_app_kit::{
     NSAppearance, NSAppearanceCustomization, NSAppearanceNameAqua, NSAppearanceNameDarkAqua,
-    NSBackingStoreType, NSCursor, NSEvent, NSEventModifierFlags, NSEventPhase, NSEventType,
-    NSScreen, NSWindow, NSWindowStyleMask, NSWindowTitleVisibility,
+    NSApplication, NSBackingStoreType, NSEvent, NSEventPhase, NSEventType, NSScreen,
+    NSTextInputContext, NSTrackingArea, NSTrackingAreaOptions, NSWindow, NSWindowButton,
+    NSWindowDelegate, NSWindowStyleMask,
 };
-use objc2_foundation::{MainThreadMarker, NSArray, NSPoint, NSRect, NSSize, NSString};
+use objc2_core_foundation::{CFRetained, CFRunLoopObserver, CFRunLoopObserverContext, CGSize};
+use objc2_foundation::{
+    MainThreadMarker, NSArray, NSDictionary, NSDistributedNotificationCenter, NSKeyValueChangeKey,
+    NSKeyValueObservingOptions, NSNotification, NSObject, NSObjectNSKeyValueObserverRegistration,
+    NSObjectProtocol, NSPoint, NSRect, NSRunLoop, NSRunLoopCommonModes, NSSize, NSString,
+    ns_string,
+};
+use objc2_quartz_core::{
+    CACurrentMediaTime, CAFrameRateRange, CALayer, CAMetalDisplayLink, CAMetalDisplayLinkDelegate,
+    CAMetalDisplayLinkUpdate, CAMetalLayer,
+};
 use parking_lot::Mutex;
-use raw_window_handle::{
-    AppKitDisplayHandle, AppKitWindowHandle, RawDisplayHandle, RawWindowHandle,
-};
+use smallvec::SmallVec;
 use smol_str::SmolStr;
 
 use crate::{
     app::Window,
-    error::{EngineError, PlatformError},
+    error::{EngineError, PlatformError, RenderError},
     event::{
-        EditorImeSnapshot, InputKind, KeyCode, KeyState, Modifiers, PointerButton, ScrollPhase,
+        Appearance, EditorImeSnapshot, InputKind, KeyCode, KeyState, Modifiers, PointerButton,
+        ScrollPhase,
     },
     math::{LogicalPoint, LogicalSize, ScaleFactor, px},
     platform::{
         host::open_external_url,
         macos::{
-            a11y::MacOsA11yAdapter,
-            chrome::{flip_cocoa_y, is_in_drag_region},
+            a11y::{MacOsA11yAdapter, raise_events},
+            chrome::{
+                MACOS_TITLEBAR_HEIGHT, configure_window_chrome, flip_cocoa_y, is_in_drag_region,
+                perform_titlebar_double_click, update_window_background,
+            },
             clipboard::MacOsClipboard,
-            event_loop::MacOsEventLoop,
-            ime::{KytrixView, MacOsImeAction, MacOsImeState, MacOsViewIvars},
+            cursor::MacOsCursorBank,
+            event_loop::{
+                MacOsEventLoop, ModalObserverGuard, compute_elapsed_from_target_presentation_ms,
+                compute_jit_sample_hold_ms, default_dispatch_event, default_modal_observer,
+                default_next_event, hold_run_loop_ms,
+            },
+            ime::{
+                KytrixView, MacOsImeAction, MacOsImeState, MacOsViewIvars, create_kytrix_view,
+                is_system_menu_equivalent, record_command_held_key, release_command_held_keys,
+                should_bypass_interpret_key_events, translate_macos_keycode,
+                translate_macos_modifiers,
+            },
         },
         scroll::normalize_macos_wheel,
         types::{ChromeLayout, Clipboard, PlatformHost},
     },
-    render::{capacity::BackendMode, wgpu_backend::WgpuRenderer},
+    render::{
+        capacity::BackendMode,
+        metal::{presenter::DisplayLinkDrawableSlot, renderer::MetalRenderer},
+    },
     runtime::{
         desktop::DesktopApp,
         types::{Dispatcher, WindowConfig, WindowDelegate},
@@ -41,24 +81,7 @@ use crate::{
     style::Cursor,
 };
 
-pub fn translate_macos_modifiers(flags: NSEventModifierFlags) -> Modifiers {
-    let mut out = Modifiers::empty();
-    if flags.contains(NSEventModifierFlags::Shift) {
-        out |= Modifiers::SHIFT;
-    }
-    if flags.contains(NSEventModifierFlags::Control) {
-        out |= Modifiers::CTRL;
-    }
-    if flags.contains(NSEventModifierFlags::Option) {
-        out |= Modifiers::ALT;
-    }
-    if flags.contains(NSEventModifierFlags::Command) {
-        out |= Modifiers::META;
-    }
-    out
-}
-
-pub fn translate_scroll_phase(phase: NSEventPhase, momentum: NSEventPhase) -> ScrollPhase {
+pub(crate) fn translate_scroll_phase(phase: NSEventPhase, momentum: NSEventPhase) -> ScrollPhase {
     if momentum != NSEventPhase::None {
         ScrollPhase::Momentum
     } else if phase == NSEventPhase::Began {
@@ -70,112 +93,87 @@ pub fn translate_scroll_phase(phase: NSEventPhase, momentum: NSEventPhase) -> Sc
     }
 }
 
-pub fn translate_macos_keycode(code: u16) -> KeyCode {
-    use KeyCode::*;
-    match code {
-        0 => KeyA,
-        1 => KeyS,
-        2 => KeyD,
-        3 => KeyF,
-        4 => KeyH,
-        5 => KeyG,
-        6 => KeyZ,
-        7 => KeyX,
-        8 => KeyC,
-        9 => KeyV,
-        11 => KeyB,
-        12 => KeyQ,
-        13 => KeyW,
-        14 => KeyE,
-        15 => KeyR,
-        16 => KeyY,
-        17 => KeyT,
-        18 => Digit1,
-        19 => Digit2,
-        20 => Digit3,
-        21 => Digit4,
-        22 => Digit6,
-        23 => Digit5,
-        24 => Equal,
-        25 => Digit9,
-        26 => Digit7,
-        27 => Minus,
-        28 => Digit8,
-        29 => Digit0,
-        30 => BracketRight,
-        31 => KeyO,
-        32 => KeyU,
-        33 => BracketLeft,
-        34 => KeyI,
-        35 => KeyP,
-        36 | 76 => Enter,
-        37 => KeyL,
-        38 => KeyJ,
-        39 => Quote,
-        40 => KeyK,
-        41 => Semicolon,
-        42 => Backslash,
-        43 => Comma,
-        44 => Slash,
-        45 => KeyN,
-        46 => KeyM,
-        47 => Period,
-        48 => Tab,
-        49 => Space,
-        50 => Backquote,
-        51 => Backspace,
-        53 => Escape,
-        54 => MetaRight,
-        55 => MetaLeft,
-        56 => ShiftLeft,
-        58 => AltLeft,
-        59 => ControlLeft,
-        60 => ShiftRight,
-        61 => AltRight,
-        62 => ControlRight,
-        96 => F5,
-        97 => F6,
-        98 => F7,
-        99 => F3,
-        100 => F8,
-        101 => F9,
-        103 => F11,
-        109 => F10,
-        111 => F12,
-        115 => Home,
-        116 => PageUp,
-        117 => Delete,
-        118 => F4,
-        119 => End,
-        120 => F2,
-        121 => PageDown,
-        122 => F1,
-        123 => ArrowLeft,
-        124 => ArrowRight,
-        125 => ArrowDown,
-        126 => ArrowUp,
-        other => Unknown(other as u32),
+pub(crate) fn translate_other_mouse_button(button_number: isize) -> (PointerButton, u8) {
+    match button_number {
+        0 | 2 => (PointerButton::Middle, 1 << 2),
+        3 => (PointerButton::Back, 1 << 3),
+        4 => (PointerButton::Forward, 1 << 4),
+        n => {
+            let clamped = n.clamp(0, i32::from(u16::MAX) as isize) as u16;
+            let bit = 1u8 << (n.clamp(5, 7) as u32);
+            (PointerButton::Other(clamped), bit)
+        }
     }
 }
 
-pub fn apply_macos_cursor(cursor: Cursor) {
-    let c = match cursor {
-        Cursor::Default => NSCursor::arrowCursor(),
-        Cursor::Pointer => NSCursor::pointingHandCursor(),
-        Cursor::Text => NSCursor::IBeamCursor(),
-        Cursor::Grab | Cursor::Move => NSCursor::openHandCursor(),
-        Cursor::Grabbing => NSCursor::closedHandCursor(),
-        Cursor::NotAllowed => NSCursor::operationNotAllowedCursor(),
-        Cursor::ResizeEw => NSCursor::columnResizeCursor(),
-        Cursor::ResizeNs | Cursor::RowResize => NSCursor::rowResizeCursor(),
-        Cursor::ResizeNwse | Cursor::ResizeNesw => NSCursor::arrowCursor(),
-        Cursor::Crosshair => NSCursor::crosshairCursor(),
+pub(crate) fn diff_modifier_flags(
+    prev: Modifiers,
+    next: Modifiers,
+    key_code: u16,
+) -> SmallVec<[(KeyCode, KeyState); 4]> {
+    let mut out = SmallVec::new();
+    let translated = translate_macos_keycode(key_code);
+    let pairs = [
+        (
+            Modifiers::SHIFT,
+            if matches!(translated, KeyCode::ShiftRight) {
+                KeyCode::ShiftRight
+            } else {
+                KeyCode::ShiftLeft
+            },
+        ),
+        (
+            Modifiers::CTRL,
+            if matches!(translated, KeyCode::ControlRight) {
+                KeyCode::ControlRight
+            } else {
+                KeyCode::ControlLeft
+            },
+        ),
+        (
+            Modifiers::ALT,
+            if matches!(translated, KeyCode::AltRight) {
+                KeyCode::AltRight
+            } else {
+                KeyCode::AltLeft
+            },
+        ),
+        (
+            Modifiers::META,
+            if matches!(translated, KeyCode::MetaRight) {
+                KeyCode::MetaRight
+            } else {
+                KeyCode::MetaLeft
+            },
+        ),
+    ];
+    for (flag, code) in pairs {
+        let was = prev.contains(flag);
+        let is = next.contains(flag);
+        if was != is {
+            out.push((code, if is { KeyState::Down } else { KeyState::Up }));
+        }
+    }
+    out
+}
+
+pub(crate) fn is_system_dark_mode() -> bool {
+    let Some(mtm) = MainThreadMarker::new() else {
+        return true;
     };
-    c.set();
+    let app = NSApplication::sharedApplication(mtm);
+    let appearance = app.effectiveAppearance();
+    unsafe {
+        let names = NSArray::from_slice(&[NSAppearanceNameDarkAqua, NSAppearanceNameAqua]);
+        appearance
+            .bestMatchFromAppearancesWithNames(&names)
+            .is_some_and(|matched| &*matched == NSAppearanceNameDarkAqua)
+    }
 }
 
 static WINDOW_ORIGIN_FN: Mutex<fn() -> NSPoint> = Mutex::new(default_window_origin);
 static POST_CREATE_FN: Mutex<fn(&NSWindow)> = Mutex::new(noop_post_create);
+static REVEAL_WINDOW_FN: Mutex<fn(&NSWindow)> = Mutex::new(real_reveal_window);
 
 pub(crate) fn default_window_origin() -> NSPoint {
     NSPoint::new(0.0, 0.0)
@@ -200,22 +198,464 @@ pub(crate) fn replace_post_create(f: fn(&NSWindow)) -> fn(&NSWindow) {
     std::mem::replace(&mut *POST_CREATE_FN.lock(), f)
 }
 
+pub fn real_reveal_window(window: &NSWindow) {
+    window.makeKeyAndOrderFront(None);
+}
+
+pub fn noop_reveal_window(_window: &NSWindow) {}
+
+pub fn replace_reveal_window(f: fn(&NSWindow)) -> fn(&NSWindow) {
+    std::mem::replace(&mut *REVEAL_WINDOW_FN.lock(), f)
+}
+
+fn reveal_window(window: &NSWindow) {
+    let f = *REVEAL_WINDOW_FN.lock();
+    f(window);
+}
+
+struct DisplayLinkDelegateIvars {
+    slot: Arc<DisplayLinkDrawableSlot>,
+}
+
+define_class!(
+    #[unsafe(super(NSObject))]
+    #[ivars = DisplayLinkDelegateIvars]
+    struct KytrixDisplayLinkDelegate;
+
+    unsafe impl NSObjectProtocol for KytrixDisplayLinkDelegate {}
+
+    unsafe impl CAMetalDisplayLinkDelegate for KytrixDisplayLinkDelegate {
+        #[unsafe(method(metalDisplayLink:needsUpdate:))]
+        fn metal_display_link_needs_update(
+            &self,
+            _link: &CAMetalDisplayLink,
+            update: &CAMetalDisplayLinkUpdate,
+        ) {
+            self.ivars()
+                .slot
+                .store(update.drawable(), update.targetPresentationTimestamp());
+        }
+    }
+);
+
+fn create_display_link_delegate(
+    slot: Arc<DisplayLinkDrawableSlot>,
+) -> Retained<KytrixDisplayLinkDelegate> {
+    let alloc = KytrixDisplayLinkDelegate::alloc().set_ivars(DisplayLinkDelegateIvars { slot });
+    unsafe { objc2::msg_send![super(alloc), init] }
+}
+
+pub(crate) fn refresh_rate_from_hz(hz: f64) -> f64 {
+    if hz.is_finite() {
+        hz.clamp(24.0, 240.0)
+    } else {
+        60.0
+    }
+}
+
+pub(crate) fn appearance_from_dark(dark: bool) -> Appearance {
+    if dark {
+        Appearance::Dark
+    } else {
+        Appearance::Light
+    }
+}
+
+fn default_interpret_key_events(view: &KytrixView, ev: &NSEvent) {
+    view.interpretKeyEvents(&NSArray::from_slice(&[ev]));
+}
+
+pub(crate) struct MacOsWindowShared {
+    pending_inputs: Mutex<Vec<InputKind>>,
+    close_requested: AtomicBool,
+    in_modal_loop: Arc<AtomicBool>,
+    minimized: AtomicBool,
+    maximized: AtomicBool,
+    focused: AtomicBool,
+    pending_geometry: Mutex<Option<(LogicalSize, ScaleFactor)>>,
+    refresh_rate_bits: AtomicU64,
+    scale_bits: AtomicU32,
+    window_size: Arc<Mutex<LogicalSize>>,
+    cursor_state: Arc<Mutex<(Cursor, ScaleFactor)>>,
+    cursor_bank: Rc<RefCell<MacOsCursorBank>>,
+    pressed_buttons: Mutex<u8>,
+    pointer_captured: AtomicBool,
+    command_held_keys: Arc<Mutex<Vec<KeyCode>>>,
+    last_appearance: Arc<Mutex<Option<Appearance>>>,
+    ime: Arc<Mutex<MacOsImeState>>,
+    display_link: RefCell<Option<Retained<CAMetalDisplayLink>>>,
+}
+
+impl MacOsWindowShared {
+    fn refresh_rate_hz(&self) -> f64 {
+        f64::from_bits(self.refresh_rate_bits.load(Ordering::Acquire))
+    }
+
+    fn update_refresh_rate(&self, hz: f64) {
+        let valid = refresh_rate_from_hz(hz);
+        self.refresh_rate_bits
+            .store(valid.to_bits(), Ordering::Release);
+        if let Some(link) = self.display_link.borrow().as_ref() {
+            let hz_f32 = valid as f32;
+            link.setPreferredFrameRateRange(CAFrameRateRange::new(24.0, hz_f32, hz_f32));
+        }
+    }
+
+    fn push_appearance_if_changed(&self, dark: bool) {
+        let next = appearance_from_dark(dark);
+        let mut last = self.last_appearance.lock();
+        if *last != Some(next) {
+            *last = Some(next);
+            self.pending_inputs
+                .lock()
+                .push(InputKind::AppearanceChanged(next));
+        }
+    }
+}
+
+struct WindowDelegateIvars {
+    shared: Rc<MacOsWindowShared>,
+    weak_view: Weak<KytrixView>,
+}
+
+define_class!(
+    #[unsafe(super(NSObject))]
+    #[thread_kind = MainThreadOnly]
+    #[ivars = WindowDelegateIvars]
+    struct KytrixWindowDelegate;
+
+    unsafe impl NSObjectProtocol for KytrixWindowDelegate {}
+
+    unsafe impl NSWindowDelegate for KytrixWindowDelegate {
+        #[unsafe(method(windowShouldClose:))]
+        fn window_should_close(&self, _sender: &NSWindow) -> bool {
+            let s = &self.ivars().shared;
+            s.close_requested.store(true, Ordering::Release);
+            s.pending_inputs.lock().push(InputKind::CloseRequested);
+            false
+        }
+
+        #[unsafe(method(windowWillStartLiveResize:))]
+        fn window_will_start_live_resize(&self, _notification: &NSNotification) {
+            let s = &self.ivars().shared;
+            s.in_modal_loop.store(true, Ordering::Release);
+            if let Some(link) = s.display_link.borrow().as_ref() {
+                link.setPaused(false);
+            }
+        }
+
+        #[unsafe(method(windowDidEndLiveResize:))]
+        fn window_did_end_live_resize(&self, _notification: &NSNotification) {
+            self.ivars()
+                .shared
+                .in_modal_loop
+                .store(false, Ordering::Release);
+        }
+
+        #[unsafe(method(windowDidResize:))]
+        fn window_did_resize(&self, notification: &NSNotification) {
+            let Some(win) = notification
+                .object()
+                .and_then(|o| o.downcast::<NSWindow>().ok())
+            else {
+                return;
+            };
+            let size = window_content_logical_size(&win);
+            let scale = ScaleFactor::new(win.backingScaleFactor() as f32);
+            let s = &self.ivars().shared;
+            *s.window_size.lock() = size;
+            s.scale_bits
+                .store(scale.value().to_bits(), Ordering::Release);
+            s.maximized.store(win.isZoomed(), Ordering::Release);
+            *s.pending_geometry.lock() = Some((size, scale));
+            s.pending_inputs
+                .lock()
+                .push(InputKind::WindowResized { size, scale });
+        }
+
+        #[unsafe(method(windowDidChangeBackingProperties:))]
+        fn window_did_change_backing_properties(&self, notification: &NSNotification) {
+            let Some(win) = notification
+                .object()
+                .and_then(|o| o.downcast::<NSWindow>().ok())
+            else {
+                return;
+            };
+            let size = window_content_logical_size(&win);
+            let scale = ScaleFactor::new(win.backingScaleFactor() as f32);
+            let s = &self.ivars().shared;
+            *s.window_size.lock() = size;
+            let prev_scale =
+                f32::from_bits(s.scale_bits.swap(scale.value().to_bits(), Ordering::AcqRel));
+            *s.pending_geometry.lock() = Some((size, scale));
+            let cur_cursor = {
+                let mut cs = s.cursor_state.lock();
+                cs.1 = scale;
+                cs.0
+            };
+            if (prev_scale - scale.value()).abs() > f32::EPSILON {
+                if let Some(view) = self.ivars().weak_view.load()
+                    && let Some(layer) = view.layer()
+                {
+                    layer.setContentsScale(f64::from(scale.value().max(1.0)));
+                }
+                s.cursor_bank.borrow_mut().apply(cur_cursor, scale);
+                s.pending_inputs
+                    .lock()
+                    .push(InputKind::WindowScaleChanged { scale });
+            }
+            s.pending_inputs
+                .lock()
+                .push(InputKind::WindowResized { size, scale });
+        }
+
+        #[unsafe(method(windowDidChangeScreen:))]
+        fn window_did_change_screen(&self, notification: &NSNotification) {
+            let Some(win) = notification
+                .object()
+                .and_then(|o| o.downcast::<NSWindow>().ok())
+            else {
+                return;
+            };
+            let hz = window_refresh_rate_hz(&win);
+            self.ivars().shared.update_refresh_rate(hz);
+        }
+
+        #[unsafe(method(windowDidMiniaturize:))]
+        fn window_did_miniaturize(&self, _notification: &NSNotification) {
+            self.ivars().shared.minimized.store(true, Ordering::Release);
+        }
+
+        #[unsafe(method(windowDidDeminiaturize:))]
+        fn window_did_deminiaturize(&self, _notification: &NSNotification) {
+            self.ivars()
+                .shared
+                .minimized
+                .store(false, Ordering::Release);
+        }
+
+        #[unsafe(method(windowDidEnterFullScreen:))]
+        fn window_did_enter_full_screen(&self, notification: &NSNotification) {
+            let s = &self.ivars().shared;
+            s.maximized.store(true, Ordering::Release);
+            if let Some(win) = notification
+                .object()
+                .and_then(|o| o.downcast::<NSWindow>().ok())
+            {
+                let size = window_content_logical_size(&win);
+                let scale = ScaleFactor::new(win.backingScaleFactor() as f32);
+                *s.window_size.lock() = size;
+                *s.pending_geometry.lock() = Some((size, scale));
+                s.pending_inputs
+                    .lock()
+                    .push(InputKind::WindowResized { size, scale });
+            }
+        }
+
+        #[unsafe(method(windowDidExitFullScreen:))]
+        fn window_did_exit_full_screen(&self, notification: &NSNotification) {
+            let s = &self.ivars().shared;
+            if let Some(win) = notification
+                .object()
+                .and_then(|o| o.downcast::<NSWindow>().ok())
+            {
+                s.maximized.store(win.isZoomed(), Ordering::Release);
+                let size = window_content_logical_size(&win);
+                let scale = ScaleFactor::new(win.backingScaleFactor() as f32);
+                *s.window_size.lock() = size;
+                *s.pending_geometry.lock() = Some((size, scale));
+                s.pending_inputs
+                    .lock()
+                    .push(InputKind::WindowResized { size, scale });
+            } else {
+                s.maximized.store(false, Ordering::Release);
+            }
+        }
+
+        #[unsafe(method(windowDidBecomeKey:))]
+        fn window_did_become_key(&self, _notification: &NSNotification) {
+            let s = &self.ivars().shared;
+            s.focused.store(true, Ordering::Release);
+            let pending = if let Some(view) = self.ivars().weak_view.load() {
+                let mut guard = view.ivars().a11y.borrow_mut();
+                guard.as_mut().and_then(|a11y| a11y.update_view_focus(true))
+            } else {
+                None
+            };
+            raise_events(pending);
+            s.pending_inputs
+                .lock()
+                .push(InputKind::WindowFocusChanged { focused: true });
+        }
+
+        #[unsafe(method(windowDidResignKey:))]
+        fn window_did_resign_key(&self, _notification: &NSNotification) {
+            let s = &self.ivars().shared;
+            s.focused.store(false, Ordering::Release);
+            *s.pressed_buttons.lock() = 0;
+            let view = self.ivars().weak_view.load();
+            let pending_actions = view
+                .as_ref()
+                .map(|v| std::mem::take(&mut *v.ivars().ime_actions.lock()))
+                .unwrap_or_default();
+            let mut inputs = s.pending_inputs.lock();
+            if s.pointer_captured.swap(false, Ordering::AcqRel) {
+                inputs.push(InputKind::PointerCancel);
+            }
+            {
+                let mut ime = s.ime.lock();
+                for action in pending_actions {
+                    inputs.push(ime.apply_action(action));
+                }
+                if let Some(ev) = ime.discard_marked_text() {
+                    inputs.push(InputKind::Ime(ev));
+                }
+            }
+            release_command_held_keys(
+                &mut s.command_held_keys.lock(),
+                Modifiers::empty(),
+                &mut inputs,
+            );
+            inputs.push(InputKind::WindowFocusChanged { focused: false });
+            drop(inputs);
+            let pending = if let Some(view) = view {
+                if let Some(ctx) = view.inputContext() {
+                    ctx.discardMarkedText();
+                    view.ivars().ime_actions.lock().clear();
+                }
+                let mut guard = view.ivars().a11y.borrow_mut();
+                guard
+                    .as_mut()
+                    .and_then(|a11y| a11y.update_view_focus(false))
+            } else {
+                None
+            };
+            raise_events(pending);
+        }
+    }
+);
+
+fn create_window_delegate(
+    mtm: MainThreadMarker,
+    shared: Rc<MacOsWindowShared>,
+    weak_view: Weak<KytrixView>,
+) -> Retained<KytrixWindowDelegate> {
+    let alloc = mtm
+        .alloc::<KytrixWindowDelegate>()
+        .set_ivars(WindowDelegateIvars { shared, weak_view });
+    unsafe { objc2::msg_send![super(alloc), init] }
+}
+
+struct AppearanceObserverIvars {
+    shared: Rc<MacOsWindowShared>,
+}
+
+define_class!(
+    #[unsafe(super(NSObject))]
+    #[thread_kind = MainThreadOnly]
+    #[ivars = AppearanceObserverIvars]
+    struct KytrixAppearanceObserver;
+
+    unsafe impl NSObjectProtocol for KytrixAppearanceObserver {}
+
+    impl KytrixAppearanceObserver {
+        #[unsafe(method(observeValueForKeyPath:ofObject:change:context:))]
+        fn observe_value(
+            &self,
+            _key_path: Option<&NSString>,
+            _object: Option<&AnyObject>,
+            _change: Option<&NSDictionary<NSKeyValueChangeKey, AnyObject>>,
+            _context: *mut c_void,
+        ) {
+            self.ivars()
+                .shared
+                .push_appearance_if_changed(is_system_dark_mode());
+        }
+
+        #[unsafe(method(handleAppleInterfaceThemeChanged:))]
+        fn handle_theme_changed(&self, _notification: &NSNotification) {
+            self.ivars()
+                .shared
+                .push_appearance_if_changed(is_system_dark_mode());
+        }
+    }
+);
+
+fn create_appearance_observer(
+    mtm: MainThreadMarker,
+    shared: Rc<MacOsWindowShared>,
+) -> Retained<KytrixAppearanceObserver> {
+    let alloc = mtm
+        .alloc::<KytrixAppearanceObserver>()
+        .set_ivars(AppearanceObserverIvars { shared });
+    unsafe { objc2::msg_send![super(alloc), init] }
+}
+
+fn window_content_logical_size(window: &NSWindow) -> LogicalSize {
+    let r = window.contentRectForFrameRect(window.frame());
+    LogicalSize::new(
+        px((r.size.width as f32).max(1.0)),
+        px((r.size.height as f32).max(1.0)),
+    )
+}
+
+fn window_refresh_rate_hz(window: &NSWindow) -> f64 {
+    let mtm = unsafe { MainThreadMarker::new_unchecked() };
+    window
+        .screen()
+        .or_else(|| NSScreen::mainScreen(mtm))
+        .map_or(60.0, |s| {
+            (s.maximumFramesPerSecond() as f64).clamp(24.0, 240.0)
+        })
+}
+
+pub(crate) fn is_on_traffic_light_button_with(
+    pt_in_window: NSPoint,
+    button_rect: &mut dyn FnMut(NSWindowButton) -> Option<NSRect>,
+) -> bool {
+    for kind in [
+        NSWindowButton::CloseButton,
+        NSWindowButton::MiniaturizeButton,
+        NSWindowButton::ZoomButton,
+    ] {
+        if let Some(rect) = button_rect(kind)
+            && pt_in_window.x >= rect.origin.x
+            && pt_in_window.x <= rect.origin.x + rect.size.width
+            && pt_in_window.y >= rect.origin.y
+            && pt_in_window.y <= rect.origin.y + rect.size.height
+        {
+            return true;
+        }
+    }
+    false
+}
+
+fn is_on_traffic_light_button(window: &NSWindow, pt_in_window: NSPoint) -> bool {
+    is_on_traffic_light_button_with(pt_in_window, &mut |kind| {
+        window
+            .standardWindowButton(kind)
+            .map(|btn| btn.convertRect_toView(btn.bounds(), None))
+    })
+}
+
 pub struct MacOsWindow {
     window: Retained<NSWindow>,
     view: Retained<KytrixView>,
-    a11y: MacOsA11yAdapter,
-    ime: Arc<Mutex<MacOsImeState>>,
+    metal_layer: Retained<CAMetalLayer>,
+    display_link_slot: Arc<DisplayLinkDrawableSlot>,
+    display_link_delegate: Option<Retained<KytrixDisplayLinkDelegate>>,
+    window_delegate: Option<Retained<KytrixWindowDelegate>>,
+    appearance_observer: Retained<KytrixAppearanceObserver>,
+    shared: Rc<MacOsWindowShared>,
     ime_actions: Arc<Mutex<Vec<MacOsImeAction>>>,
-    ime_window_size: Arc<Mutex<LogicalSize>>,
-    ime_modifiers: Arc<Mutex<Modifiers>>,
-    ime_candidate_rect: (f64, f64, f64, f64),
+    view_events: Arc<Mutex<Vec<InputKind>>>,
+    modifiers: Arc<Mutex<Modifiers>>,
+    pending_key_ctx: Arc<Mutex<Option<(u16, bool, Modifiers)>>>,
+    a11y: Rc<RefCell<Option<MacOsA11yAdapter>>>,
     chrome: ChromeLayout,
-    pending_inputs: Vec<InputKind>,
-    last_size: LogicalSize,
-    last_scale: ScaleFactor,
-    last_focused: bool,
-    cursor: Cursor,
-    close_requested: bool,
+    borderless_chrome: bool,
+    resizable: bool,
+    pending_reveal: bool,
 }
 
 impl MacOsWindow {
@@ -240,84 +680,274 @@ impl MacOsWindow {
                     ),
                 );
                 let window = unsafe {
-                    NSWindow::initWithContentRect_styleMask_backing_defer(
+                    let w = NSWindow::initWithContentRect_styleMask_backing_defer(
                         NSWindow::alloc(mtm),
                         rect,
                         mask,
                         NSBackingStoreType::Buffered,
                         false,
-                    )
+                    );
+                    w.setReleasedWhenClosed(false);
+                    w
                 };
                 let title = NSString::from_str(&config.title);
                 window.setTitle(&title);
-                if config.borderless_chrome {
-                    window.setTitlebarAppearsTransparent(true);
-                    window.setTitleVisibility(NSWindowTitleVisibility::Hidden);
-                }
+                configure_window_chrome(
+                    &window,
+                    config.borderless_chrome,
+                    config.resizable,
+                    config.dark_mode,
+                );
                 if let Some(min) = config.min_size {
                     window.setMinSize(NSSize::new(f64::from(min.width.0), f64::from(min.height.0)));
                 }
                 if let Some(max) = config.max_size {
                     window.setMaxSize(NSSize::new(f64::from(max.width.0), f64::from(max.height.0)));
                 }
+                let scale = ScaleFactor::new(window.backingScaleFactor() as f32);
+                let dpr = scale.value().max(1.0);
+                let initial_size = window_content_logical_size(&window);
+                let refresh_hz = window_refresh_rate_hz(&window);
+
                 let ime = Arc::new(Mutex::new(MacOsImeState::default()));
                 let ime_actions = Arc::new(Mutex::new(Vec::new()));
-                let ime_window_size = Arc::new(Mutex::new(config.size));
-                let ime_modifiers = Arc::new(Mutex::new(Modifiers::empty()));
-                let view = KytrixView::new(
+                let view_events = Arc::new(Mutex::new(Vec::with_capacity(16)));
+                let window_size = Arc::new(Mutex::new(initial_size));
+                let modifiers = Arc::new(Mutex::new(Modifiers::empty()));
+                let pending_key_ctx = Arc::new(Mutex::new(None));
+                let cursor_state = Arc::new(Mutex::new((Cursor::Default, scale)));
+                let cursor_bank = Rc::new(RefCell::new(MacOsCursorBank::default()));
+                let pointer_inside = Arc::new(AtomicBool::new(false));
+                let command_held_keys = Arc::new(Mutex::new(Vec::new()));
+                let sys_dark = is_system_dark_mode();
+                let last_appearance = Arc::new(Mutex::new(Some(appearance_from_dark(sys_dark))));
+                let a11y: Rc<RefCell<Option<MacOsA11yAdapter>>> = Rc::new(RefCell::new(None));
+
+                let view = create_kytrix_view(
                     mtm,
-                    rect,
+                    NSRect::new(
+                        NSPoint::new(0.0, 0.0),
+                        NSSize::new(
+                            f64::from(initial_size.width.0.max(1.0)),
+                            f64::from(initial_size.height.0.max(1.0)),
+                        ),
+                    ),
                     MacOsViewIvars {
                         ime: Arc::clone(&ime),
                         ime_actions: Arc::clone(&ime_actions),
-                        window_size: Arc::clone(&ime_window_size),
-                        modifiers: Arc::clone(&ime_modifiers),
+                        view_events: Arc::clone(&view_events),
+                        window_size: Arc::clone(&window_size),
+                        modifiers: Arc::clone(&modifiers),
+                        pending_key_ctx: Arc::clone(&pending_key_ctx),
+                        cursor_state: Arc::clone(&cursor_state),
+                        cursor_bank: Rc::clone(&cursor_bank),
+                        pointer_inside: Arc::clone(&pointer_inside),
+                        command_held_keys: Arc::clone(&command_held_keys),
+                        last_appearance: Arc::clone(&last_appearance),
+                        a11y: Rc::clone(&a11y),
                     },
                 );
+
+                let metal_layer = CAMetalLayer::new();
+                metal_layer.setContentsScale(f64::from(dpr));
+                metal_layer.setDrawableSize(CGSize::new(
+                    (f64::from(initial_size.width.0) * f64::from(dpr))
+                        .round()
+                        .max(1.0),
+                    (f64::from(initial_size.height.0) * f64::from(dpr))
+                        .round()
+                        .max(1.0),
+                ));
+                let base_layer: &CALayer = &metal_layer;
+                view.setLayer(Some(base_layer));
                 view.setWantsLayer(true);
-                let scale = ScaleFactor::new(window.backingScaleFactor() as f32);
+
+                let tracking_opts = NSTrackingAreaOptions::MouseEnteredAndExited
+                    | NSTrackingAreaOptions::MouseMoved
+                    | NSTrackingAreaOptions::CursorUpdate
+                    | NSTrackingAreaOptions::ActiveInKeyWindow
+                    | NSTrackingAreaOptions::InVisibleRect;
+                let owner_obj: &AnyObject =
+                    unsafe { &*(Retained::as_ptr(&view) as *const AnyObject) };
+                let tracking_area = unsafe {
+                    NSTrackingArea::initWithRect_options_owner_userInfo(
+                        NSTrackingArea::alloc(),
+                        NSRect::new(NSPoint::new(0.0, 0.0), NSSize::new(0.0, 0.0)),
+                        tracking_opts,
+                        Some(owner_obj),
+                        None,
+                    )
+                };
+                view.addTrackingArea(&tracking_area);
+
                 window.setContentView(Some(&view));
-                (*POST_CREATE_FN.lock())(&window);
-                window.makeKeyAndOrderFront(None);
+                let _ = window.makeFirstResponder(Some(&view));
+
                 let view_ptr = Retained::as_ptr(&view) as *mut c_void;
-                let a11y = unsafe { MacOsA11yAdapter::new(view_ptr, true, dispatcher) };
+                *a11y.borrow_mut() =
+                    Some(unsafe { MacOsA11yAdapter::new(view_ptr, true, dispatcher) });
+
+                let shared = Rc::new(MacOsWindowShared {
+                    pending_inputs: Mutex::new(Vec::with_capacity(64)),
+                    close_requested: AtomicBool::new(false),
+                    in_modal_loop: Arc::new(AtomicBool::new(false)),
+                    minimized: AtomicBool::new(window.isMiniaturized()),
+                    maximized: AtomicBool::new(window.isZoomed()),
+                    focused: AtomicBool::new(window.isKeyWindow()),
+                    pending_geometry: Mutex::new(None),
+                    refresh_rate_bits: AtomicU64::new(refresh_hz.to_bits()),
+                    scale_bits: AtomicU32::new(scale.value().to_bits()),
+                    window_size,
+                    cursor_state,
+                    cursor_bank,
+                    pressed_buttons: Mutex::new(0),
+                    pointer_captured: AtomicBool::new(false),
+                    command_held_keys,
+                    last_appearance,
+                    ime,
+                    display_link: RefCell::new(None),
+                });
+
+                let window_delegate =
+                    create_window_delegate(mtm, Rc::clone(&shared), Weak::from_retained(&view));
+                window.setDelegate(Some(ProtocolObject::from_ref(&*window_delegate)));
+
+                let appearance_observer = create_appearance_observer(mtm, Rc::clone(&shared));
+                let app = NSApplication::sharedApplication(mtm);
+                let obs_obj: &NSObject = &appearance_observer;
+                unsafe {
+                    app.addObserver_forKeyPath_options_context(
+                        obs_obj,
+                        ns_string!("effectiveAppearance"),
+                        NSKeyValueObservingOptions::New,
+                        std::ptr::null_mut(),
+                    );
+                    let dist = NSDistributedNotificationCenter::defaultCenter();
+                    dist.addObserver_selector_name_object(
+                        obs_obj,
+                        sel!(handleAppleInterfaceThemeChanged:),
+                        Some(ns_string!("AppleInterfaceThemeChangedNotification")),
+                        None,
+                    );
+                }
+
+                (*POST_CREATE_FN.lock())(&window);
+
+                let initial_chrome = ChromeLayout {
+                    titlebar_height: if config.borderless_chrome {
+                        (MACOS_TITLEBAR_HEIGHT * dpr).round() as i32
+                    } else {
+                        0
+                    },
+                    resize_border: 0,
+                    maximize_button_rect: None,
+                    drag_rects: Vec::new(),
+                };
+
                 let this = Self {
                     window,
                     view,
-                    a11y,
-                    ime,
+                    metal_layer,
+                    display_link_slot: DisplayLinkDrawableSlot::new(),
+                    display_link_delegate: None,
+                    window_delegate: Some(window_delegate),
+                    appearance_observer,
+                    shared,
                     ime_actions,
-                    ime_window_size,
-                    ime_modifiers,
-                    ime_candidate_rect: (0.0, 0.0, 1.0, 1.0),
-                    chrome: ChromeLayout::default(),
-                    pending_inputs: Vec::with_capacity(64),
-                    last_size: config.size,
-                    last_scale: scale,
-                    last_focused: true,
-                    cursor: Cursor::Default,
-                    close_requested: false,
+                    view_events,
+                    modifiers,
+                    pending_key_ctx,
+                    a11y,
+                    chrome: initial_chrome,
+                    borderless_chrome: config.borderless_chrome,
+                    resizable: config.resizable,
+                    pending_reveal: true,
                 };
                 this.set_dark_mode(config.dark_mode);
                 this
             })
     }
 
-    pub fn raw_display_handle(&self) -> RawDisplayHandle {
-        RawDisplayHandle::AppKit(AppKitDisplayHandle::new())
+    pub(crate) fn attach_display_link(&mut self) {
+        if self.shared.display_link.borrow().is_some() {
+            return;
+        }
+        let delegate = create_display_link_delegate(Arc::clone(&self.display_link_slot));
+        let link =
+            CAMetalDisplayLink::initWithMetalLayer(CAMetalDisplayLink::alloc(), &self.metal_layer);
+        link.setDelegate(Some(ProtocolObject::from_ref(&*delegate)));
+        let hz = self.refresh_rate_hz() as f32;
+        link.setPreferredFrameRateRange(CAFrameRateRange::new(24.0, hz, hz));
+        link.setPreferredFrameLatency(1.0);
+        link.setPaused(true);
+        unsafe {
+            link.addToRunLoop_forMode(&NSRunLoop::mainRunLoop(), NSRunLoopCommonModes);
+        }
+        *self.shared.display_link.borrow_mut() = Some(link);
+        self.display_link_delegate = Some(delegate);
     }
 
-    pub fn raw_window_handle(&self) -> RawWindowHandle {
-        let ptr = NonNull::from(&*self.view).cast::<c_void>();
-        RawWindowHandle::AppKit(AppKitWindowHandle::new(ptr))
+    pub(crate) fn metal_layer(&self) -> Retained<CAMetalLayer> {
+        Retained::clone(&self.metal_layer)
+    }
+
+    pub(crate) fn display_link_slot(&self) -> Arc<DisplayLinkDrawableSlot> {
+        Arc::clone(&self.display_link_slot)
+    }
+
+    pub(crate) fn set_display_link_paused(&self, paused: bool) {
+        if let Some(link) = self.shared.display_link.borrow().as_ref()
+            && link.isPaused() != paused
+        {
+            link.setPaused(paused);
+        }
+        if paused {
+            self.display_link_slot.clear();
+        }
+    }
+
+    pub(crate) fn has_display_link_drawable(&self) -> bool {
+        self.display_link_slot.has_pending()
+    }
+
+    pub(crate) fn reveal_after_first_present_with(
+        &mut self,
+        is_visible: &dyn Fn(&NSWindow) -> bool,
+    ) {
+        if std::mem::replace(&mut self.pending_reveal, false) {
+            reveal_window(&self.window);
+            if is_visible(&self.window) {
+                self.attach_display_link();
+            }
+        }
+    }
+
+    pub fn reveal_after_first_present(&mut self) {
+        self.reveal_after_first_present_with(&|w| w.isVisible());
+    }
+
+    pub(crate) fn update_refresh_rate(&self, hz: f64) {
+        self.shared.update_refresh_rate(hz);
+    }
+
+    pub(crate) fn notify_appearance(&self, dark: bool) {
+        self.shared.push_appearance_if_changed(dark);
+    }
+
+    pub(crate) fn set_in_modal_loop(&self, in_modal: bool) {
+        self.shared.in_modal_loop.store(in_modal, Ordering::Release);
+    }
+
+    pub fn is_in_modal_loop(&self) -> bool {
+        self.shared.in_modal_loop.load(Ordering::Acquire)
+    }
+
+    pub fn pending_geometry(&self) -> Option<(LogicalSize, ScaleFactor)> {
+        *self.shared.pending_geometry.lock()
     }
 
     pub fn size(&self) -> LogicalSize {
-        let r = self.window.contentRectForFrameRect(self.window.frame());
-        LogicalSize::new(
-            px((r.size.width as f32).max(1.0)),
-            px((r.size.height as f32).max(1.0)),
-        )
+        window_content_logical_size(&self.window)
     }
 
     pub fn scale_factor(&self) -> ScaleFactor {
@@ -325,10 +955,7 @@ impl MacOsWindow {
     }
 
     pub fn refresh_rate_hz(&self) -> f64 {
-        let mtm = unsafe { MainThreadMarker::new_unchecked() };
-        NSScreen::mainScreen(mtm).map_or(60.0, |s| {
-            (s.maximumFramesPerSecond() as f64).clamp(24.0, 240.0)
-        })
+        self.shared.refresh_rate_hz()
     }
 
     pub fn set_title(&self, title: &str) {
@@ -337,20 +964,32 @@ impl MacOsWindow {
     }
 
     pub fn set_dark_mode(&self, dark: bool) {
-        let name = unsafe {
-            if dark {
-                NSAppearanceNameDarkAqua
-            } else {
-                NSAppearanceNameAqua
-            }
-        };
-        let app = NSAppearance::appearanceNamed(name);
-        self.window.setAppearance(app.as_deref());
+        update_window_background(&self.window, dark);
+        if dark == is_system_dark_mode() {
+            self.window.setAppearance(None);
+        } else {
+            let name = unsafe {
+                if dark {
+                    NSAppearanceNameDarkAqua
+                } else {
+                    NSAppearanceNameAqua
+                }
+            };
+            let app = NSAppearance::appearanceNamed(name);
+            self.window.setAppearance(app.as_deref());
+        }
     }
 
     pub fn set_cursor(&mut self, cursor: Cursor) {
-        if std::mem::replace(&mut self.cursor, cursor) != cursor {
-            apply_macos_cursor(cursor);
+        let scale = self.scale_factor();
+        let changed = {
+            let mut cs = self.shared.cursor_state.lock();
+            let prev = *cs;
+            *cs = (cursor, scale);
+            prev.0 != cursor || prev.1 != scale
+        };
+        if changed {
+            self.shared.cursor_bank.borrow_mut().apply(cursor, scale);
         }
     }
 
@@ -363,43 +1002,114 @@ impl MacOsWindow {
     }
 
     pub fn toggle_maximize(&self) {
-        self.window.zoom(None);
+        if self.resizable {
+            self.window.zoom(None);
+        }
     }
 
     pub fn is_maximized(&self) -> bool {
-        self.window.isZoomed()
+        self.shared.maximized.load(Ordering::Acquire) || self.window.isZoomed()
     }
 
     pub fn is_minimized(&self) -> bool {
-        self.window.isMiniaturized()
+        self.shared.minimized.load(Ordering::Acquire) || self.window.isMiniaturized()
     }
 
     pub fn close(&mut self) {
-        self.close_requested = true;
+        self.shared.close_requested.store(true, Ordering::Release);
         self.window.close();
     }
 
     pub fn close_requested(&self) -> bool {
-        self.close_requested
+        self.shared.close_requested.load(Ordering::Acquire)
+    }
+
+    pub(crate) fn sync_ime_state_with(
+        &mut self,
+        snapshot: Option<&EditorImeSnapshot>,
+        input_context: Option<&NSTextInputContext>,
+    ) {
+        let size = self.size();
+        *self.shared.window_size.lock() = size;
+        let outcome = self.shared.ime.lock().sync_snapshot(snapshot);
+        if outcome.should_discard_marked {
+            self.ime_actions.lock().clear();
+        }
+        if let Some(ctx) = input_context {
+            if outcome.should_discard_marked {
+                ctx.discardMarkedText();
+                self.ime_actions.lock().clear();
+            }
+            if outcome.should_invalidate_coords {
+                ctx.invalidateCharacterCoordinates();
+            }
+        }
     }
 
     pub fn sync_ime_state(&mut self, snapshot: Option<&EditorImeSnapshot>) {
-        let size = self.size();
-        *self.ime_window_size.lock() = size;
-        let mut ime = self.ime.lock();
-        let _ = ime.sync_snapshot(snapshot);
-        self.ime_candidate_rect = ime.candidate_rect_cocoa(size);
+        let ctx = self.view.inputContext();
+        self.sync_ime_state_with(snapshot, ctx.as_deref());
     }
 
     pub fn sync_a11y(&mut self, window: &mut Window) {
-        self.a11y.sync_window(window);
+        let pending = {
+            let mut guard = self.a11y.borrow_mut();
+            guard
+                .as_mut()
+                .expect("macos a11y adapter initialized")
+                .sync_window(window)
+        };
+        raise_events(pending);
     }
 
     pub fn drain_a11y_actions(&mut self) -> Vec<ActionRequest> {
-        self.a11y.drain_actions()
+        self.a11y
+            .borrow_mut()
+            .as_mut()
+            .map_or_else(Vec::new, MacOsA11yAdapter::drain_actions)
     }
 
-    pub fn handle_ns_event(&mut self, ev: &NSEvent) {
+    fn push_pointer_button(
+        &self,
+        down: bool,
+        position: LogicalPoint,
+        button: PointerButton,
+        mask: u8,
+        modifiers: Modifiers,
+    ) {
+        let mut pressed = self.shared.pressed_buttons.lock();
+        if down {
+            *pressed |= mask;
+            self.shared.pointer_captured.store(true, Ordering::Release);
+            self.shared
+                .pending_inputs
+                .lock()
+                .push(InputKind::PointerDown {
+                    position,
+                    button,
+                    modifiers,
+                });
+        } else {
+            *pressed &= !mask;
+            if *pressed == 0 {
+                self.shared.pointer_captured.store(false, Ordering::Release);
+            }
+            self.shared
+                .pending_inputs
+                .lock()
+                .push(InputKind::PointerUp {
+                    position,
+                    button,
+                    modifiers,
+                });
+        }
+    }
+
+    pub(crate) fn handle_ns_event_with(
+        &mut self,
+        ev: &NSEvent,
+        interpret_keys: &mut dyn FnMut(&KytrixView, &NSEvent),
+    ) -> bool {
         let size = self.size();
         let pt_cocoa = ev.locationInWindow();
         let position = LogicalPoint::new(
@@ -412,42 +1122,48 @@ impl MacOsWindow {
             | NSEventType::LeftMouseDragged
             | NSEventType::RightMouseDragged
             | NSEventType::OtherMouseDragged => {
-                self.pending_inputs.push(InputKind::PointerMove {
-                    position,
-                    modifiers,
-                });
-            }
-            NSEventType::LeftMouseDown => {
-                if is_in_drag_region(position, self.scale_factor().value(), &self.chrome) {
-                    self.window.performWindowDragWithEvent(ev);
-                } else {
-                    self.pending_inputs.push(InputKind::PointerDown {
+                self.shared
+                    .pending_inputs
+                    .lock()
+                    .push(InputKind::PointerMove {
                         position,
-                        button: PointerButton::Primary,
                         modifiers,
                     });
+                false
+            }
+            NSEventType::LeftMouseDown => {
+                if self.borderless_chrome && is_on_traffic_light_button(&self.window, pt_cocoa) {
+                    return false;
+                }
+                if is_in_drag_region(position, self.scale_factor().value(), &self.chrome) {
+                    if ev.clickCount() == 2 {
+                        perform_titlebar_double_click(&self.window, self.resizable);
+                    } else if ev.windowNumber() != 0 {
+                        self.window.performWindowDragWithEvent(ev);
+                    }
+                    true
+                } else {
+                    self.push_pointer_button(true, position, PointerButton::Primary, 1, modifiers);
+                    false
                 }
             }
             NSEventType::LeftMouseUp => {
-                self.pending_inputs.push(InputKind::PointerUp {
-                    position,
-                    button: PointerButton::Primary,
-                    modifiers,
-                });
+                self.push_pointer_button(false, position, PointerButton::Primary, 1, modifiers);
+                false
             }
             NSEventType::RightMouseDown => {
-                self.pending_inputs.push(InputKind::PointerDown {
-                    position,
-                    button: PointerButton::Secondary,
-                    modifiers,
-                });
+                self.push_pointer_button(true, position, PointerButton::Secondary, 2, modifiers);
+                false
             }
             NSEventType::RightMouseUp => {
-                self.pending_inputs.push(InputKind::PointerUp {
-                    position,
-                    button: PointerButton::Secondary,
-                    modifiers,
-                });
+                self.push_pointer_button(false, position, PointerButton::Secondary, 2, modifiers);
+                false
+            }
+            NSEventType::OtherMouseDown | NSEventType::OtherMouseUp => {
+                let down = ev.r#type() == NSEventType::OtherMouseDown;
+                let (button, mask) = translate_other_mouse_button(ev.buttonNumber());
+                self.push_pointer_button(down, position, button, mask, modifiers);
+                false
             }
             NSEventType::ScrollWheel => {
                 if let Some(delta) = normalize_macos_wheel(
@@ -455,96 +1171,162 @@ impl MacOsWindow {
                     ev.scrollingDeltaX(),
                     ev.scrollingDeltaY(),
                 ) {
-                    self.pending_inputs.push(InputKind::Scroll {
+                    self.shared.pending_inputs.lock().push(InputKind::Scroll {
                         position,
                         delta,
                         phase: translate_scroll_phase(ev.phase(), ev.momentumPhase()),
                         modifiers,
                     });
                 }
+                false
+            }
+            NSEventType::FlagsChanged => {
+                let prev = {
+                    let mut m = self.modifiers.lock();
+                    let p = *m;
+                    *m = modifiers;
+                    p
+                };
+                let changes = diff_modifier_flags(prev, modifiers, ev.keyCode());
+                let mut inputs = self.shared.pending_inputs.lock();
+                for (code, state) in changes {
+                    inputs.push(InputKind::Key {
+                        code,
+                        state,
+                        repeat: false,
+                        text: None,
+                        modifiers,
+                    });
+                }
+                if prev.contains(Modifiers::META) && !modifiers.contains(Modifiers::META) {
+                    release_command_held_keys(
+                        &mut self.shared.command_held_keys.lock(),
+                        modifiers,
+                        &mut inputs,
+                    );
+                }
+                true
             }
             NSEventType::KeyDown | NSEventType::KeyUp => {
                 let down = ev.r#type() == NSEventType::KeyDown;
-                *self.ime_modifiers.lock() = modifiers;
-                if down && self.ime.lock().active {
+                let key_code = ev.keyCode();
+                let code = translate_macos_keycode(key_code);
+                let repeat = down && ev.isARepeat();
+                *self.modifiers.lock() = modifiers;
+                if is_system_menu_equivalent(code, modifiers) {
+                    return false;
+                }
+                record_command_held_key(
+                    &mut self.shared.command_held_keys.lock(),
+                    code,
+                    down,
+                    modifiers,
+                );
+                let (ime_active, has_marked) = {
+                    let ime = self.shared.ime.lock();
+                    (ime.active, ime.has_marked_text())
+                };
+                if down
+                    && ime_active
+                    && !should_bypass_interpret_key_events(ime_active, has_marked, modifiers)
+                {
+                    *self.pending_key_ctx.lock() = Some((key_code, repeat, modifiers));
                     let before = self.ime_actions.lock().len();
-                    self.view.interpretKeyEvents(&NSArray::from_slice(&[ev]));
+                    interpret_keys(&self.view, ev);
+                    *self.pending_key_ctx.lock() = None;
                     if self.ime_actions.lock().len() > before {
-                        return;
+                        return true;
                     }
                 }
-                let text = (down && !self.ime.lock().has_marked_text())
-                    .then(|| ev.characters().map(|s| s.to_string()))
-                    .flatten()
-                    .filter(|s| !s.is_empty() && !s.chars().all(char::is_control))
-                    .map(SmolStr::from);
-                self.pending_inputs.push(InputKind::Key {
-                    code: translate_macos_keycode(ev.keyCode()),
+                let text = (down
+                    && !has_marked
+                    && !modifiers.contains(Modifiers::META)
+                    && !modifiers.contains(Modifiers::CTRL))
+                .then(|| ev.characters().map(|s| s.to_string()))
+                .flatten()
+                .filter(|s| !s.is_empty() && !s.chars().all(char::is_control))
+                .map(SmolStr::from);
+                self.shared.pending_inputs.lock().push(InputKind::Key {
+                    code,
                     state: if down { KeyState::Down } else { KeyState::Up },
-                    repeat: down && ev.isARepeat(),
+                    repeat,
                     text,
                     modifiers,
                 });
+                true
             }
-            _ => {}
-        }
-    }
-
-    pub fn poll_geometry_changes(&mut self) {
-        let size = self.size();
-        let scale = self.scale_factor();
-        if size != self.last_size || scale != self.last_scale {
-            self.last_size = size;
-            self.last_scale = scale;
-            self.pending_inputs
-                .push(InputKind::WindowResized { size, scale });
-        }
-        let focused = self.window.isKeyWindow();
-        if focused != self.last_focused {
-            self.last_focused = focused;
-            self.a11y.update_view_focus(focused);
-            self.pending_inputs
-                .push(InputKind::WindowFocusChanged { focused });
+            _ => false,
         }
     }
 
     pub fn drain_inputs(&mut self) -> Vec<InputKind> {
+        *self.shared.pending_geometry.lock() = None;
+        let mut out = std::mem::take(&mut *self.shared.pending_inputs.lock());
+        let view_evs = std::mem::take(&mut *self.view_events.lock());
+        out.extend(view_evs);
         let actions = std::mem::take(&mut *self.ime_actions.lock());
         if !actions.is_empty() {
-            let mut ime = self.ime.lock();
+            let mut ime = self.shared.ime.lock();
             for action in actions {
-                if let Some(ev) = ime.apply_action(action) {
-                    self.pending_inputs.push(ev);
-                }
+                out.push(ime.apply_action(action));
             }
         }
-        std::mem::take(&mut self.pending_inputs)
+        out
+    }
+
+    pub(crate) fn drop_with(&mut self, mtm: Option<MainThreadMarker>) {
+        if let Some(link) = self.shared.display_link.borrow_mut().take() {
+            link.invalidate();
+        }
+        self.window.setDelegate(None);
+        drop(self.window_delegate.take());
+        if let Some(mtm) = mtm {
+            let app = NSApplication::sharedApplication(mtm);
+            let obs_obj: &NSObject = &self.appearance_observer;
+            unsafe {
+                app.removeObserver_forKeyPath(obs_obj, ns_string!("effectiveAppearance"));
+                let dist = NSDistributedNotificationCenter::defaultCenter();
+                dist.removeObserver_name_object(
+                    obs_obj,
+                    Some(ns_string!("AppleInterfaceThemeChangedNotification")),
+                    None,
+                );
+            }
+        }
+    }
+
+    pub fn handle_ns_event(&mut self, ev: &NSEvent) -> bool {
+        self.handle_ns_event_with(ev, &mut default_interpret_key_events)
     }
 }
 
-pub(crate) struct MacOsHost {
-    event_loop: MacOsEventLoop,
+impl Drop for MacOsWindow {
+    fn drop(&mut self) {
+        self.drop_with(MainThreadMarker::new());
+    }
+}
+
+pub(crate) struct MacOsWindowHost {
     window: MacOsWindow,
     clipboard: MacOsClipboard,
+    dispatcher: Dispatcher,
+    woken: Arc<AtomicBool>,
+    last_vblank_wake: Option<Instant>,
 }
 
-impl MacOsHost {
-    pub(crate) fn create(config: &WindowConfig) -> Result<Self, PlatformError> {
-        let dispatcher = Dispatcher::new();
-        MacOsEventLoop::new(dispatcher.clone()).and_then(|event_loop| {
-            MacOsWindow::create(config, dispatcher).map(|window| Self {
-                event_loop,
-                window,
-                clipboard: MacOsClipboard::new(),
-            })
-        })
-    }
-    pub(crate) fn window(&self) -> &MacOsWindow {
-        &self.window
+impl MacOsWindowHost {
+    fn new(window: MacOsWindow, dispatcher: Dispatcher, woken: Arc<AtomicBool>) -> Self {
+        Self {
+            window,
+            clipboard: MacOsClipboard::new(),
+            dispatcher,
+            woken,
+            last_vblank_wake: None,
+        }
     }
 }
 
-impl PlatformHost for MacOsHost {
+impl PlatformHost for MacOsWindowHost {
     fn size(&self) -> LogicalSize {
         self.window.size()
     }
@@ -567,7 +1349,7 @@ impl PlatformHost for MacOsHost {
         true
     }
     fn dispatcher(&self) -> Dispatcher {
-        self.event_loop.dispatcher().clone()
+        self.dispatcher.clone()
     }
     fn take_clipboard(&mut self) -> Box<dyn Clipboard> {
         Box::new(MacOsClipboard::new())
@@ -603,11 +1385,7 @@ impl PlatformHost for MacOsHost {
         self.window.drain_a11y_actions()
     }
     fn pump(&mut self) -> bool {
-        let alive = self
-            .event_loop
-            .pump_events(&mut |ev| self.window.handle_ns_event(ev));
-        self.window.poll_geometry_changes();
-        alive
+        true
     }
     fn minimize(&mut self) {
         self.window.minimize();
@@ -618,29 +1396,266 @@ impl PlatformHost for MacOsHost {
     fn close(&mut self) {
         self.window.close();
     }
-    fn wait_for_next_frame(&mut self, active: bool, timeout_ms: f64) {
-        self.event_loop.wait_for_next_frame(active, timeout_ms);
+    fn is_in_modal_loop(&self) -> bool {
+        self.window.is_in_modal_loop()
     }
+    fn pending_geometry(&self) -> Option<(LogicalSize, ScaleFactor)> {
+        self.window.pending_geometry()
+    }
+    fn hold_before_input_sample(&mut self, ewma_frame_ms: f64, will_reconfigure_resize: bool) {
+        let fallback_elapsed_ms = self
+            .last_vblank_wake
+            .map_or(0.0, |t| t.elapsed().as_secs_f64() * 1000.0);
+        let refresh_hz = self.window.refresh_rate_hz();
+        let target_s = self.window.display_link_slot.target_presentation_s();
+        let elapsed_ms = compute_elapsed_from_target_presentation_ms(
+            refresh_hz,
+            target_s,
+            CACurrentMediaTime(),
+            fallback_elapsed_ms,
+        );
+        let hold_ms = compute_jit_sample_hold_ms(
+            refresh_hz,
+            ewma_frame_ms,
+            elapsed_ms,
+            self.is_in_modal_loop(),
+            will_reconfigure_resize,
+        );
+        hold_run_loop_ms(hold_ms, &self.dispatcher, &self.woken, &|| {
+            self.window.close_requested()
+        });
+    }
+    fn reveal_after_first_present(&mut self) {
+        self.window.reveal_after_first_present();
+    }
+    fn wait_for_next_frame(&mut self, active: bool, _timeout_ms: f64) {
+        if active {
+            self.last_vblank_wake = Some(Instant::now());
+        }
+    }
+}
+
+pub(crate) struct MacOsHost {
+    event_loop: MacOsEventLoop,
+    window: MacOsWindowHost,
+}
+
+impl MacOsHost {
+    pub(crate) fn create(config: &WindowConfig) -> Result<Self, PlatformError> {
+        let dispatcher = Dispatcher::new();
+        MacOsEventLoop::new(dispatcher.clone()).and_then(|event_loop| {
+            let woken = event_loop.woken_flag();
+            MacOsWindow::create(config, dispatcher.clone()).map(|window| Self {
+                event_loop,
+                window: MacOsWindowHost::new(window, dispatcher, woken),
+            })
+        })
+    }
+
+    pub(crate) fn window(&self) -> &MacOsWindow {
+        &self.window.window
+    }
+
+    pub(crate) fn window_mut(&mut self) -> &mut MacOsWindow {
+        &mut self.window.window
+    }
+
+    pub(crate) fn window_host_mut(&mut self) -> &mut MacOsWindowHost {
+        &mut self.window
+    }
+
+    pub(crate) fn pump_with(
+        &mut self,
+        pump_events: &mut dyn FnMut(&MacOsEventLoop, &mut dyn FnMut(&NSEvent) -> bool) -> bool,
+    ) -> bool {
+        let win = &mut self.window.window;
+        let pumped = pump_events(&self.event_loop, &mut |ev| win.handle_ns_event(ev));
+        pumped && self.window.pump()
+    }
+
+    pub(crate) fn pump_with_modal_step_with(
+        &mut self,
+        on_modal_step: &mut dyn FnMut(&mut dyn PlatformHost) -> Result<(), EngineError>,
+        next_event: &mut dyn FnMut(&NSApplication) -> Option<Retained<NSEvent>>,
+        make_observer: &mut dyn FnMut(
+            &mut CFRunLoopObserverContext,
+        ) -> Option<CFRetained<CFRunLoopObserver>>,
+        dispatch_event: &mut dyn FnMut(&NSApplication, &NSEvent, Option<&ModalObserverGuard<'_>>),
+    ) -> Result<bool, EngineError> {
+        let in_modal = Arc::clone(&self.window.window.shared.in_modal_loop);
+        let mut step_err: Option<EngineError> = None;
+        let alive = self.event_loop.pump_events_with_modal_with(
+            &mut self.window,
+            in_modal,
+            &mut |wh, ev| wh.window.handle_ns_event(ev),
+            &mut |wh| {
+                if step_err.is_none()
+                    && let Err(e) = on_modal_step(wh)
+                {
+                    step_err = Some(e);
+                }
+            },
+            next_event,
+            make_observer,
+            dispatch_event,
+        );
+        if let Some(err) = step_err {
+            return Err(err);
+        }
+        Ok(alive)
+    }
+
+    pub(crate) fn wait_for_next_frame_with_visibility(
+        &mut self,
+        active: bool,
+        timeout_ms: f64,
+        is_visible: &dyn Fn(&NSWindow) -> bool,
+    ) {
+        if active && is_visible(&self.window.window.window) {
+            self.window.window.attach_display_link();
+        }
+        self.event_loop.wait_for_next_frame_with(
+            active,
+            timeout_ms,
+            &|| self.window.window.has_display_link_drawable(),
+            &|| self.window.window.close_requested(),
+            &|paused| self.window.window.set_display_link_paused(paused),
+        );
+        self.window.wait_for_next_frame(active, timeout_ms);
+    }
+}
+
+impl PlatformHost for MacOsHost {
+    fn size(&self) -> LogicalSize {
+        self.window.size()
+    }
+    fn scale_factor(&self) -> ScaleFactor {
+        self.window.scale_factor()
+    }
+    fn refresh_rate_hz(&self) -> f64 {
+        self.window.refresh_rate_hz()
+    }
+    fn is_maximized(&self) -> bool {
+        self.window.is_maximized()
+    }
+    fn is_minimized(&self) -> bool {
+        self.window.is_minimized()
+    }
+    fn close_requested(&self) -> bool {
+        self.window.close_requested()
+    }
+    fn uses_macos_chrome(&self) -> bool {
+        self.window.uses_macos_chrome()
+    }
+    fn dispatcher(&self) -> Dispatcher {
+        self.window.dispatcher()
+    }
+    fn take_clipboard(&mut self) -> Box<dyn Clipboard> {
+        self.window.take_clipboard()
+    }
+    fn set_clipboard_text(&mut self, text: &str) -> Result<(), PlatformError> {
+        self.window.set_clipboard_text(text)
+    }
+    fn open_external_url(&mut self, url: &str) {
+        self.window.open_external_url(url);
+    }
+    fn set_title(&mut self, title: &str) {
+        self.window.set_title(title);
+    }
+    fn set_dark_mode(&mut self, dark: bool) {
+        self.window.set_dark_mode(dark);
+    }
+    fn set_cursor(&mut self, cursor: Cursor) {
+        self.window.set_cursor(cursor);
+    }
+    fn set_chrome_layout(&mut self, chrome: ChromeLayout) {
+        self.window.set_chrome_layout(chrome);
+    }
+    fn sync_ime_state(&mut self, snapshot: Option<&EditorImeSnapshot>) {
+        self.window.sync_ime_state(snapshot);
+    }
+    fn sync_a11y(&mut self, window: &mut Window) {
+        self.window.sync_a11y(window);
+    }
+    fn drain_inputs(&mut self) -> Vec<InputKind> {
+        self.window.drain_inputs()
+    }
+    fn drain_a11y_actions(&mut self) -> Vec<ActionRequest> {
+        self.window.drain_a11y_actions()
+    }
+    fn pump(&mut self) -> bool {
+        self.pump_with(&mut MacOsEventLoop::pump_events)
+    }
+    fn pump_with_modal_step(
+        &mut self,
+        on_modal_step: &mut dyn FnMut(&mut dyn PlatformHost) -> Result<(), EngineError>,
+    ) -> Result<bool, EngineError> {
+        self.pump_with_modal_step_with(
+            on_modal_step,
+            &mut default_next_event,
+            &mut default_modal_observer,
+            &mut default_dispatch_event,
+        )
+    }
+    fn minimize(&mut self) {
+        self.window.minimize();
+    }
+    fn toggle_maximize(&mut self) {
+        self.window.toggle_maximize();
+    }
+    fn close(&mut self) {
+        self.window.close();
+    }
+    fn is_in_modal_loop(&self) -> bool {
+        self.window.is_in_modal_loop()
+    }
+    fn pending_geometry(&self) -> Option<(LogicalSize, ScaleFactor)> {
+        self.window.pending_geometry()
+    }
+    fn hold_before_input_sample(&mut self, ewma_frame_ms: f64, will_reconfigure_resize: bool) {
+        self.window
+            .hold_before_input_sample(ewma_frame_ms, will_reconfigure_resize);
+    }
+    fn reveal_after_first_present(&mut self) {
+        self.window.reveal_after_first_present();
+    }
+    fn wait_for_next_frame(&mut self, active: bool, timeout_ms: f64) {
+        self.wait_for_next_frame_with_visibility(active, timeout_ms, &|w| w.isVisible());
+    }
+}
+
+pub(crate) fn run_desktop_with<D: WindowDelegate>(
+    config: WindowConfig,
+    delegate: &mut D,
+    make_host: &mut dyn FnMut(&WindowConfig) -> Result<MacOsHost, PlatformError>,
+    make_renderer: &mut dyn FnMut(
+        Retained<CAMetalLayer>,
+        LogicalSize,
+        ScaleFactor,
+        Arc<DisplayLinkDrawableSlot>,
+    ) -> Result<MetalRenderer, RenderError>,
+) -> Result<(), EngineError> {
+    let mut host = make_host(&config)?;
+    let layer = host.window().metal_layer();
+    let slot = host.window().display_link_slot();
+    DesktopApp::run_with_deferred_renderer(
+        &mut host,
+        &mut |size, scale| make_renderer(Retained::clone(&layer), size, scale, Arc::clone(&slot)),
+        &config,
+        delegate,
+    )
 }
 
 pub(crate) fn run_desktop<D: WindowDelegate>(
     config: WindowConfig,
     delegate: &mut D,
 ) -> Result<(), EngineError> {
-    MacOsHost::create(&config)
-        .map_err(EngineError::from)
-        .and_then(|mut host| {
-            WgpuRenderer::new_for_handles(
-                host.window().raw_display_handle(),
-                host.window().raw_window_handle(),
-                host.size(),
-                host.scale_factor(),
-                BackendMode::Auto,
-                true,
-            )
-            .map_err(EngineError::from)
-            .and_then(|mut renderer| {
-                DesktopApp::run_with_host(&mut host, &mut renderer, &config, delegate)
-            })
-        })
+    run_desktop_with(
+        config,
+        delegate,
+        &mut MacOsHost::create,
+        &mut |layer, size, scale, slot| {
+            MetalRenderer::new_for_layer(layer, size, scale, BackendMode::Auto, Some(slot))
+        },
+    )
 }

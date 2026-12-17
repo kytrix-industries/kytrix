@@ -60,7 +60,7 @@ fn headless_rendering_roi_dpi_and_primitives() {
                 LogicalSize::new(px(320.0), px(200.0)),
                 ScaleFactor::new(scale),
             )
-            .expect("create wgpu window");
+            .expect("create headless window");
 
         let (card, beacon) = {
             let w = h.window_mut(win).expect("win");

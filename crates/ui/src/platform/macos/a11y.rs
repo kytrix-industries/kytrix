@@ -1,5 +1,6 @@
 use std::{
     ffi::c_void,
+    ptr::NonNull,
     sync::{
         Arc,
         atomic::{AtomicBool, Ordering},
@@ -8,14 +9,35 @@ use std::{
 
 use accesskit::{ActionHandler, ActionRequest, ActivationHandler, TreeUpdate};
 use accesskit_macos::{Adapter, QueuedEvents};
+use objc2::{rc::Retained, runtime::AnyObject};
+use objc2_foundation::{NSArray, NSPoint};
 use parking_lot::Mutex;
 
 use crate::{app::Window, runtime::types::Dispatcher};
 
-fn raise_events(events: Option<QueuedEvents>) {
+pub(crate) fn raise_events(events: Option<QueuedEvents>) {
     if let Some(events) = events {
         events.raise();
     }
+}
+
+pub(crate) fn to_accesskit_point(point: NSPoint) -> accesskit_macos::NSPoint {
+    accesskit_macos::NSPoint {
+        x: point.x,
+        y: point.y,
+    }
+}
+
+pub(crate) unsafe fn retain_autoreleased_array(
+    ptr: *mut accesskit_macos::NSArray<accesskit_macos::NSObject>,
+) -> Option<Retained<NSArray>> {
+    NonNull::new(ptr.cast::<NSArray>()).and_then(|nn| unsafe { Retained::retain(nn.as_ptr()) })
+}
+
+pub(crate) unsafe fn retain_autoreleased_object(
+    ptr: *mut accesskit_macos::NSObject,
+) -> Option<Retained<AnyObject>> {
+    NonNull::new(ptr.cast::<AnyObject>()).and_then(|nn| unsafe { Retained::retain(nn.as_ptr()) })
 }
 
 pub(crate) struct DeferredActivation {
@@ -75,20 +97,40 @@ impl MacOsA11yAdapter {
         }
     }
 
-    pub fn update_view_focus(&mut self, focused: bool) {
-        raise_events(self.adapter.update_view_focus_state(focused));
+    pub fn update_view_focus(&mut self, focused: bool) -> Option<QueuedEvents> {
+        self.adapter.update_view_focus_state(focused)
     }
 
-    pub fn sync_window(&mut self, window: &mut Window) {
+    pub fn view_children(&mut self) -> Option<Retained<NSArray>> {
+        let raw = self.adapter.view_children(&mut self.activation);
+        unsafe { retain_autoreleased_array(raw) }
+    }
+
+    pub fn focused_ui_element(&mut self) -> Option<Retained<AnyObject>> {
+        let raw = self.adapter.focus(&mut self.activation);
+        unsafe { retain_autoreleased_object(raw) }
+    }
+
+    pub fn hit_test(&mut self, point: NSPoint) -> Option<Retained<AnyObject>> {
+        let raw = self
+            .adapter
+            .hit_test(to_accesskit_point(point), &mut self.activation);
+        unsafe { retain_autoreleased_object(raw) }
+    }
+
+    pub fn sync_window(&mut self, window: &mut Window) -> Option<QueuedEvents> {
         if window.is_a11y_active() && !self.activated.load(Ordering::SeqCst) {
             let _ = self.adapter.view_children(&mut self.activation);
         }
         if !self.activated.load(Ordering::SeqCst) {
-            return;
+            return None;
         }
-        if let Some(update) = window.build_a11y_update() {
-            raise_events(self.adapter.update_if_active(|| update));
+        if !window.is_a11y_active() {
+            window.activate_a11y();
         }
+        window
+            .build_a11y_update()
+            .and_then(|update| self.adapter.update_if_active(|| update))
     }
 
     pub fn drain_actions(&mut self) -> Vec<ActionRequest> {
