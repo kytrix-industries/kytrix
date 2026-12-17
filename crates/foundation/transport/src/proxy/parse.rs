@@ -4,6 +4,7 @@ use smol_str::SmolStr;
 use url::Url;
 
 use crate::{
+    dns::is_localhost_domain,
     error::TransportError,
     proxy::{ProxyAuth, ProxyEndpoint, ResolvedProxy, Socks5Endpoint},
 };
@@ -96,7 +97,7 @@ fn is_local_host(host: &str, ip: Option<IpAddr>) -> bool {
     if let Some(addr) = ip {
         return addr.is_loopback();
     }
-    !host.contains('.') || host == "localhost"
+    !host.contains('.') || is_localhost_domain(host)
 }
 
 fn split_rule_host_port(rule: &str) -> (&str, Option<u16>) {

@@ -1,5 +1,5 @@
 use std::{
-    net::SocketAddr,
+    net::{Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV4, SocketAddrV6},
     sync::{
         Arc,
         atomic::{AtomicU64, Ordering},
@@ -13,6 +13,7 @@ use futures::{SinkExt, StreamExt};
 use http::{HeaderMap, HeaderValue, Method, Request, Response, StatusCode, header::LOCATION};
 use hyper::{body::Incoming, server::conn::http1, service::service_fn};
 use hyper_util::rt::TokioIo;
+use reqwest::dns::{Name, Resolve};
 use smol_str::SmolStr;
 use tokio::{io::AsyncWriteExt, net::TcpListener};
 use tokio_util::sync::CancellationToken;
@@ -24,6 +25,7 @@ use crate::{
     ProxyAuth, ProxyEndpoint, ProxyRouter, ProxyRule, ProxyTable, ResolvedProxy, RouteKey,
     Socks5Endpoint, SystemProxyProvider, TransportError, TransportHub, TransportPolicy,
     WsClientPool, WsMessage,
+    dns::{LocalhostDnsResolver, is_localhost_domain},
     http::{build_http_client, is_followable_redirect, validate_redirect_target},
     proxy::parse::{
         GnomeProxySettings, glob_match, normalize_host, pac_dns_domain_is, pac_dns_domain_levels,
@@ -146,6 +148,30 @@ fn proxy_parsing_bypass_and_pac_helpers() {
     assert!(should_bypass(&http_url, "*"));
     assert!(should_bypass(&local_url, ", ; <local>"));
     assert!(should_bypass(&loopback_url, "<local>"));
+    assert!(should_bypass(
+        &Url::parse("http://api.localhost/").unwrap(),
+        "<local>"
+    ));
+    assert!(should_bypass(
+        &Url::parse("ws://api.localhost/").unwrap(),
+        "<local>"
+    ));
+    assert!(should_bypass(
+        &Url::parse("http://sub.api.localhost./").unwrap(),
+        "<local>"
+    ));
+    assert!(should_bypass(
+        &Url::parse("http://localhost./").unwrap(),
+        "<local>"
+    ));
+    assert!(!should_bypass(
+        &Url::parse("http://notlocalhost.example/").unwrap(),
+        "<local>"
+    ));
+    assert!(!should_bypass(
+        &Url::parse("http://localhost.example.com/").unwrap(),
+        "<local>"
+    ));
     assert!(!should_bypass(&https_url, "<local>"));
     assert!(should_bypass(&ip_v4_url, "10.0.0.0/8"));
     assert!(should_bypass(&ip_v4_url, "0.0.0.0/0"));
@@ -1730,6 +1756,169 @@ async fn http_executor_lifecycle_and_websocket_roundtrip() {
         Err(TransportError::Closed)
     ));
     drop(ws_io);
+
+    assert!(hub.shutdown(Duration::from_secs(2)).await);
+}
+
+#[test]
+fn localhost_domain_matching() {
+    for valid in [
+        "localhost",
+        "LOCALHOST",
+        "localhost.",
+        "LocalHost.",
+        "api.localhost",
+        "API.LOCALHOST",
+        "api.localhost.",
+        "sub.api.localhost",
+        "a.b.c.localhost.",
+    ] {
+        assert!(is_localhost_domain(valid), "expected match for {valid}");
+    }
+
+    for invalid in [
+        "",
+        ".",
+        "..",
+        ".localhost",
+        "..localhost",
+        "localhost..",
+        "foo..localhost",
+        "a..b.localhost",
+        "notlocalhost",
+        "notlocalhost.",
+        "localhost.example.com",
+        "api.localhost.example.com",
+        "测试域名测试域名",
+        "测试.example.com",
+    ] {
+        assert!(
+            !is_localhost_domain(invalid),
+            "expected no match for {invalid}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn localhost_dns_resolver_returns_loopback_addrs() {
+    let expected = vec![
+        SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0)),
+        SocketAddr::V6(SocketAddrV6::new(Ipv6Addr::LOCALHOST, 0, 0, 0)),
+    ];
+
+    for host in [
+        "localhost",
+        "LOCALHOST.",
+        "api.localhost",
+        "API.LOCALHOST.",
+        "sub.api.localhost",
+    ] {
+        let name: Name = host.parse().unwrap();
+        let addrs: Vec<SocketAddr> = LocalhostDnsResolver.resolve(name).await.unwrap().collect();
+        assert_eq!(addrs, expected, "unexpected loopback addrs for {host}");
+    }
+}
+
+#[tokio::test]
+async fn http_executor_resolves_localhost_subdomains_to_loopback() {
+    let addr = spawn_test_http_server().await;
+    let hub = TransportHub::with_system_proxy(
+        TransportPolicy {
+            allow_plaintext: true,
+            ..TransportPolicy::default()
+        },
+        ProxyTable::default().with_default(ProxyRule::Direct),
+        Arc::new(FakeSystemProxy {
+            result: Ok(ResolvedProxy::Direct),
+            fp: AtomicU64::new(1),
+        }),
+    );
+    let cancel = CancellationToken::new();
+    let route = RouteKey::new_static("service:kytrix");
+
+    for host in ["api.localhost", "sub.api.localhost"] {
+        let url = Url::parse(&format!("http://{host}:{}/ok", addr.port())).unwrap();
+        let resp = hub
+            .http()
+            .send(
+                HttpRequest::get(route.clone(), url, HttpProfile::api()),
+                &cancel,
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status, StatusCode::OK);
+        let body = resp.read_bytes_limited(1024, &cancel).await.unwrap();
+        assert_eq!(body, Bytes::from_static(b"hello world"));
+    }
+
+    if let Ok(v6_listener) = TcpListener::bind("[::1]:0").await {
+        let v6_port = v6_listener.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            if let Ok((stream, _)) = v6_listener.accept().await {
+                let io = TokioIo::new(stream);
+                let _ = http1::Builder::new()
+                    .serve_connection(
+                        io,
+                        service_fn(|_req: Request<Incoming>| async move {
+                            Ok::<_, hyper::Error>(
+                                Response::builder()
+                                    .status(StatusCode::OK)
+                                    .body(String::from("v6 ok"))
+                                    .unwrap(),
+                            )
+                        }),
+                    )
+                    .await;
+            }
+        });
+        let v6_url = Url::parse(&format!("http://api.localhost:{v6_port}/ok")).unwrap();
+        let resp = hub
+            .http()
+            .send(HttpRequest::get(route, v6_url, HttpProfile::api()), &cancel)
+            .await
+            .unwrap();
+        assert_eq!(resp.status, StatusCode::OK);
+        let body = resp.read_bytes_limited(1024, &cancel).await.unwrap();
+        assert_eq!(body, Bytes::from_static(b"v6 ok"));
+    }
+
+    assert!(hub.shutdown(Duration::from_secs(2)).await);
+}
+
+#[tokio::test]
+async fn ws_pool_resolves_localhost_subdomains_to_loopback() {
+    let ws_addr = spawn_test_ws_server(false).await;
+    let hub = TransportHub::with_system_proxy(
+        TransportPolicy {
+            allow_plaintext: true,
+            ..TransportPolicy::default()
+        },
+        ProxyTable::default().with_default(ProxyRule::Direct),
+        Arc::new(FakeSystemProxy {
+            result: Ok(ResolvedProxy::Direct),
+            fp: AtomicU64::new(1),
+        }),
+    );
+    let cancel = CancellationToken::new();
+    let route = RouteKey::new_static("service:kytrix");
+    let ws_url = Url::parse(&format!("ws://api.localhost:{}/ws", ws_addr.port())).unwrap();
+
+    let mut ws = hub
+        .ws_pool()
+        .connect(
+            hub.router(),
+            hub.lifecycle(),
+            &route,
+            ws_url,
+            HeaderMap::new(),
+            &cancel,
+        )
+        .await
+        .unwrap();
+    ws.send_text("ping", &cancel).await.unwrap();
+    let echoed = ws.recv(&cancel).await.unwrap();
+    assert_eq!(echoed, Some(WsMessage::Text(SmolStr::new_static("ping"))));
+    ws.close().await;
 
     assert!(hub.shutdown(Duration::from_secs(2)).await);
 }

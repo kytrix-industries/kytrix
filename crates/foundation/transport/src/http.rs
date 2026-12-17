@@ -10,6 +10,7 @@ use tokio_util::sync::CancellationToken;
 use url::Url;
 
 use crate::{
+    dns::LocalhostDnsResolver,
     error::TransportError,
     hub::{LifecycleBarrier, TransportPermit, TransportPolicy},
     proxy::{ProxyRouter, ResolvedProxy, ResolvedRoute, RouteKey},
@@ -172,6 +173,7 @@ pub(crate) fn build_http_client(
         .redirect(RedirectPolicy::none())
         .retry(reqwest::retry::never())
         .no_proxy()
+        .dns_resolver(LocalhostDnsResolver)
         .user_agent(policy.user_agent.as_str());
 
     if let Some(timeout) = profile.request_timeout {
