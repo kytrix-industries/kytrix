@@ -1615,8 +1615,8 @@ impl PersistentChartOverlay {
         plot_w: f32,
     ) {
         let Some(ch) = crosshair else {
-            for slot in 0..self.active_pane_count {
-                window.set_motion_scalar(self.panes[slot].crosshair_v, PropertyKind::Opacity, 0.0);
+            for pane in self.panes.iter().take(self.active_pane_count) {
+                window.set_motion_scalar(pane.crosshair_v, PropertyKind::Opacity, 0.0);
             }
             if let Some(prev) = self.active_crosshair_slot.take() {
                 window.set_motion_scalar(self.panes[prev].crosshair_h, PropertyKind::Opacity, 0.0);
@@ -1629,8 +1629,8 @@ impl PersistentChartOverlay {
         let dpr = window.scale().value().max(1.0);
         let vx = snap_physical(ch.snapped_x, dpr);
 
-        for slot in 0..layout.count {
-            let cv = self.panes[slot].crosshair_v;
+        for pane in self.panes.iter().take(layout.count) {
+            let cv = pane.crosshair_v;
             window.set_motion_scalar(cv, PropertyKind::TranslateX, vx);
             window.set_motion_scalar(cv, PropertyKind::Opacity, 1.0);
         }

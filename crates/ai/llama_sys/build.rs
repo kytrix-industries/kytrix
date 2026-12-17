@@ -600,6 +600,10 @@ fn configure_and_build(plan: &Plan, source: &Path, build: &Path, toolchain: &Too
         .arg("-DGGML_BUILD_EXAMPLES=OFF")
         .arg("-DGGML_NATIVE=OFF")
         .arg(format!("-DGGML_OPENMP={}", on_off(plan.openmp)))
+        .arg(format!(
+            "-DGGML_BLAS={}",
+            on_off(plan.target.contains("apple"))
+        ))
         .arg(format!("-DGGML_CUDA={}", on_off(plan.cuda)))
         .arg(format!("-DGGML_VULKAN={}", on_off(plan.vulkan)))
         .arg(format!("-DGGML_METAL={}", on_off(plan.metal)))
@@ -727,6 +731,9 @@ fn emit_links(plan: &Plan, build: &Path, toolchain: &Toolchain) {
     }
     if plan.metal {
         libraries.push(find_library(build, "ggml-metal"));
+    }
+    if plan.target.contains("apple") {
+        libraries.push(find_library(build, "ggml-blas"));
     }
     libraries.push(find_library(build, "ggml-cpu"));
     libraries.push(find_library(build, "ggml-base"));

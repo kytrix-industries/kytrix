@@ -950,29 +950,35 @@ fn os_keyring_backend_real_roundtrip_and_errors() {
         assert_eq!(store.get(&key).await.unwrap(), None);
     });
 
-    let too_long_account = "a".repeat(600);
+    #[cfg(target_os = "macos")]
+    let invalid_account = String::new();
+    #[cfg(not(target_os = "macos"))]
+    let invalid_account = "a".repeat(600);
     assert!(matches!(
-        os_backend.get(service.as_str(), &too_long_account),
+        os_backend.get(service.as_str(), &invalid_account),
         Err(SecretError::Io { .. })
     ));
     assert!(matches!(
         os_backend.set(
             service.as_str(),
-            &too_long_account,
+            &invalid_account,
             Zeroizing::new("pw".to_owned())
         ),
         Err(SecretError::Io { .. })
     ));
     assert!(matches!(
-        os_backend.delete(service.as_str(), &too_long_account),
+        os_backend.delete(service.as_str(), &invalid_account),
         Err(SecretError::Io { .. })
     ));
 
-    let too_long_windows_secret = Zeroizing::new("s".repeat(2000));
-    assert!(matches!(
-        os_backend.set(service.as_str(), "oversize", too_long_windows_secret),
-        Err(SecretError::Io { .. })
-    ));
+    #[cfg(windows)]
+    {
+        let too_long_windows_secret = Zeroizing::new("s".repeat(2000));
+        assert!(matches!(
+            os_backend.set(service.as_str(), "oversize", too_long_windows_secret),
+            Err(SecretError::Io { .. })
+        ));
+    }
 
     let raw_entry = keyring::Entry::new(service.as_str(), bad_utf16_account.as_str()).unwrap();
     raw_entry.set_secret(&[0xff]).unwrap();

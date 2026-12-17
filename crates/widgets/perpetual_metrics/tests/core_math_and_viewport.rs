@@ -508,7 +508,7 @@ proptest! {
                 cnt += 1;
             }
         }
-        let naive_mean = (cnt > 0).then(|| sum / (cnt as f64));
+        let naive_mean = (cnt > 0).then_some(sum / (cnt as f64));
         match (fast_mean, naive_mean) {
             (Some(a), Some(b)) => prop_assert!((a - b).abs() < 1e-9),
             (None, None) => {}

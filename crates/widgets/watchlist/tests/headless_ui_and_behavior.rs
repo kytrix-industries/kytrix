@@ -54,6 +54,14 @@ use widget_watchlist::{
 
 const TICKER_CAPS: CapabilitySet = CapabilitySet::EMPTY.with(CapabilityId::Tickers);
 
+fn primary_command_modifier() -> Modifiers {
+    if cfg!(target_os = "macos") {
+        Modifiers::META
+    } else {
+        Modifiers::CTRL
+    }
+}
+
 struct FakeMarketRig {
     hub: FakeMarketHub,
     binance_spot: VenueRoute,
@@ -1128,7 +1136,7 @@ fn multi_tab_lifecycle_shared_single_subscription_and_instant_switch() {
     );
     harness.click_a11y(accesskit::Role::MenuItem, "Rename list");
     harness.pump_frames(2, 16.6);
-    harness.key_tap(KeyCode::KeyA, Modifiers::CTRL);
+    harness.key_tap(KeyCode::KeyA, primary_command_modifier());
     harness.type_text("Momentum");
     harness.key_tap(KeyCode::Enter, Modifiers::empty());
     harness.pump_frames(2, 16.6);
@@ -1828,7 +1836,7 @@ fn publish_only_follow_contract_no_selection_and_no_keyboard_shortcuts() {
         (KeyCode::ArrowUp, Modifiers::empty()),
         (KeyCode::Delete, Modifiers::empty()),
         (KeyCode::Backspace, Modifiers::empty()),
-        (KeyCode::KeyF, Modifiers::CTRL),
+        (KeyCode::KeyF, primary_command_modifier()),
         (KeyCode::Slash, Modifiers::empty()),
         (KeyCode::Escape, Modifiers::empty()),
     ] {
@@ -5732,7 +5740,7 @@ fn header_tab_in_popover_rename_double_click_guard_and_cancel_commit_paths() {
         assert!(wl.rename_confirm_btn_node().is_some());
     }
 
-    harness.key_tap(KeyCode::KeyA, Modifiers::CTRL);
+    harness.key_tap(KeyCode::KeyA, primary_command_modifier());
     harness.type_text("DraftName");
     harness.pump_frames(2, 16.6);
 
@@ -5833,7 +5841,7 @@ fn header_tab_in_popover_rename_double_click_guard_and_cancel_commit_paths() {
     );
     harness.click_a11y(accesskit::Role::MenuItem, "Rename list");
     harness.pump_frames(2, 16.6);
-    harness.key_tap(KeyCode::KeyA, Modifiers::CTRL);
+    harness.key_tap(KeyCode::KeyA, primary_command_modifier());
     harness.type_text("EscDraft");
     harness.key_tap(KeyCode::Escape, Modifiers::empty());
     harness.pump_until_idle(30);
@@ -5876,7 +5884,7 @@ fn header_tab_in_popover_rename_double_click_guard_and_cancel_commit_paths() {
     );
     harness.click_a11y(accesskit::Role::MenuItem, "Rename list");
     harness.pump_frames(2, 16.6);
-    harness.key_tap(KeyCode::KeyA, Modifiers::CTRL);
+    harness.key_tap(KeyCode::KeyA, primary_command_modifier());
     harness.type_text("Confirmed");
     let confirm_btn = harness
         .manager
@@ -6333,7 +6341,7 @@ fn no_custom_keyboard_shortcuts_anywhere_in_watchlist() {
     assert!(harness.window().focused_node().is_none());
 
     for (code, mods) in [
-        (KeyCode::KeyF, Modifiers::CTRL),
+        (KeyCode::KeyF, primary_command_modifier()),
         (KeyCode::Slash, Modifiers::empty()),
         (KeyCode::ArrowDown, Modifiers::empty()),
         (KeyCode::ArrowUp, Modifiers::empty()),

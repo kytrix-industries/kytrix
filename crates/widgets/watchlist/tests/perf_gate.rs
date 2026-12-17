@@ -1285,12 +1285,17 @@ fn perf_gate_suite() {
             shortcut_violations += 1;
         }
     }
+    let primary = if cfg!(target_os = "macos") {
+        Modifiers::META
+    } else {
+        Modifiers::CTRL
+    };
     for (code, mods) in [
         (KeyCode::ArrowDown, Modifiers::empty()),
         (KeyCode::ArrowUp, Modifiers::empty()),
         (KeyCode::Delete, Modifiers::empty()),
         (KeyCode::Backspace, Modifiers::empty()),
-        (KeyCode::KeyF, Modifiers::CTRL),
+        (KeyCode::KeyF, primary),
         (KeyCode::Slash, Modifiers::empty()),
         (KeyCode::Escape, Modifiers::empty()),
     ] {

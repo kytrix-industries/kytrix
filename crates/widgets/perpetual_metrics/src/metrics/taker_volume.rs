@@ -203,8 +203,7 @@ pub fn build_scene(
                     None,
                 );
                 let bar_w = (proj.step_px as f32 * 0.62).clamp(1.0, 18.0);
-                for i in start..end {
-                    let d = tv.net_delta_f64[i];
+                for (i, &d) in (start..end).zip(&tv.net_delta_f64[start..end]) {
                     if d.is_finite() {
                         let x = proj.index_to_x(i);
                         let top_y = value_to_y_band(d, -max_abs, max_abs, d_top, d_bot);
@@ -246,8 +245,7 @@ pub fn build_scene(
                     None,
                 );
                 let bar_w = (proj.step_px as f32 * 0.62).clamp(1.0, 18.0);
-                for i in start..end {
-                    let d = tv.net_delta_f64[i];
+                for (i, &d) in (start..end).zip(&tv.net_delta_f64[start..end]) {
                     if d.is_finite() {
                         let x = proj.index_to_x(i);
                         let top_y =
@@ -621,8 +619,8 @@ fn build_hud(
     });
 
     let (vis_buy, vis_sell) = tv.visible_totals(visible.start, visible.end);
-    let bs_ratio =
-        (vis_sell > 0.0 && vis_buy.is_finite() && vis_sell.is_finite()).then(|| vis_buy / vis_sell);
+    let bs_ratio = (vis_sell > 0.0 && vis_buy.is_finite() && vis_sell.is_finite())
+        .then_some(vis_buy / vis_sell);
     hud.push(HudToken {
         swatch: None,
         label: lang.text("widget.perpetual_metrics.buy_sell_ratio"),
@@ -632,7 +630,7 @@ fn build_hud(
 
     let total_vis = vis_buy + vis_sell;
     let buy_pct = (total_vis > 0.0 && vis_buy.is_finite() && vis_sell.is_finite())
-        .then(|| vis_buy / total_vis);
+        .then_some(vis_buy / total_vis);
     hud.push(HudToken {
         swatch: None,
         label: lang.text("widget.perpetual_metrics.buy_share"),

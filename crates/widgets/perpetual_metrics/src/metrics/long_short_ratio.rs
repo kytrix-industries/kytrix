@@ -173,8 +173,7 @@ pub fn build_scene(
 
             let eq_y = value_to_y_band(1.0, right_scale.min, right_scale.max, plot.y, plot_bottom);
             let draw_discs = proj.step_px >= 14.0;
-            for i in start..end {
-                let r = ls.ratio_f64[i];
+            for (i, &r) in (start..end).zip(&ls.ratio_f64[start..end]) {
                 if r.is_finite() {
                     let pt = LogicalPoint::new(
                         px(proj.index_to_x(i)),
@@ -289,8 +288,7 @@ pub fn build_scene(
 
             let bar_w = (proj.step_px as f32 * 0.62).clamp(1.0, 22.0);
             let gap = if plot.height > 40.0 { 1.0 } else { 0.0 };
-            for i in start..end {
-                let ls_val = ls.long_share_f64[i];
+            for (i, &ls_val) in (start..end).zip(&ls.long_share_f64[start..end]) {
                 if !ls_val.is_finite() {
                     continue;
                 }

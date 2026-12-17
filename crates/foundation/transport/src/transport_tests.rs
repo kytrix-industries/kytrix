@@ -533,6 +533,14 @@ fn proxy_parsing_bypass_and_pac_helpers() {
     assert!(!pac_is_in_net("not-an-ip", "10.0.0.0", "255.0.0.0"));
 }
 
+#[test]
+fn default_system_proxy_resolve_and_fingerprint() {
+    let real = DefaultSystemProxy::default();
+    let url = Url::parse("https://example.com/").unwrap();
+    let _ = real.fingerprint();
+    let _ = real.resolve(&url);
+}
+
 #[cfg(windows)]
 #[test]
 fn windows_system_proxy_real_and_injected_paths() {
@@ -560,10 +568,7 @@ fn windows_system_proxy_real_and_injected_paths() {
         }
     }
 
-    let real = DefaultSystemProxy::default();
     let url = Url::parse("https://example.com/").unwrap();
-    let _ = real.fingerprint();
-    let _ = real.resolve(&url);
 
     assert!(build_winhttp_config(false, false, None, None, None).is_none());
     let built = build_winhttp_config(true, true, Some("http://pac".into()), None, None).unwrap();
