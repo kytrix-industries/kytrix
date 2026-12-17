@@ -30,5 +30,5 @@
 ## 5. 架构封装与代码规范
 
 * `platform`、`render`、`scene`、`layout`、`a11y`、`macros` 为 crate 私有模块，`Window` 内部子系统字段全部 `pub(crate)`；上层仅通过 `ui::runtime`、`ui::app`、`ui::kit`、`ui::controls`、`ui::finance`、`ui::theme` 与 `ui::headless` 等门面交互。
-* 严格遵循零注释规则（生产、测试、example `.rs` 文件不得保留任何注释），严格通过 `cargo +nightly fmt --all -- --check`、`cargo +nightly clippy -p ui --all-targets -- -D warnings` 及 `cargo xtask ui-audit`。
+* 严格遵循零注释规则（生产、测试、example `.rs` 文件不得保留任何注释）；除根目录 `AGENTS.md` 全局验收标准外，必须通过 `cargo xtask ui-audit` 与 `cargo xtask coverage --crate ui`。
 * 全部 UI 图标必须来自 `crates/ui/assets/phosphor-icons/assets/regular`（辅以 `crates/ui/assets/chart/` 与 `crates/ui/assets/branding/`），且不得在 `kit/icon.rs` 之外的 `crates/ui` 源码中直接引入 `.svg`。

@@ -14,4 +14,4 @@
 
 * 零注释：任何 `.rs` 文件（生产、测试、benchmark）均禁止保留 `//`、`/* */`、`///`、`//!` 或注释掉的代码。
 * 图标仅通过 `ui::kit::icon::IconName` 使用，禁止直接 `include_str!` / `include_bytes!` `.svg` 文件。
-* 变更须全部通过：`cargo +nightly fmt --all -- --check`、`cargo +nightly clippy --workspace --all-targets -- -D warnings`、`cargo xtask ui-audit`、`cargo test -p widget -p widget_registry`。
+* 除根目录 `AGENTS.md` 全局验收标准外，变更须通过 `cargo xtask ui-audit`。

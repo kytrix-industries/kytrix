@@ -17,4 +17,4 @@
 ## 3. 代码质量与验收
 
 * 生产与测试 `.rs` 文件保持零注释。
-* 必须通过 `cargo +nightly fmt --all -- --check`、`cargo +nightly clippy --all-targets -- -D warnings` 与 100.00% 覆盖率门禁。
+* 除根目录 `AGENTS.md` 全局验收标准外，必须通过本目录 100.00% 覆盖率门禁（`cargo xtask coverage --group data`）。

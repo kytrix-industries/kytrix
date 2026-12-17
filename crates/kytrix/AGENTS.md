@@ -24,4 +24,4 @@
 ## 2. 工程与审计门禁
 
 * 零注释：所有 `.rs` 文件严禁任何注释。
-* 验收必过：`cargo +nightly fmt --all -- --check`、`cargo +nightly clippy --workspace --all-targets -- -D warnings`、`cargo xtask ui-audit`、`cargo test -p kytrix`。
+* 除根目录 `AGENTS.md` 全局验收标准外，验收必过 `cargo xtask ui-audit`。

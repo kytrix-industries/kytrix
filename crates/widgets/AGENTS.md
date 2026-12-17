@@ -20,4 +20,4 @@
 
 * 零注释：所有 `.rs` 文件严禁任何注释或被注释代码。
 * 图标一律使用 `ui::kit::icon::IconName`（来自 Phosphor Regular / chart / branding），禁止在 Widget crate 中直接引入 `.svg`。
-* 变更须全部通过：`cargo +nightly fmt --all -- --check`、`cargo +nightly clippy --workspace --all-targets -- -D warnings`、`cargo xtask ui-audit`、`cargo test --workspace`。
+* 除根目录 `AGENTS.md` 全局验收标准外，变更须通过 `cargo xtask ui-audit`。

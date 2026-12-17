@@ -38,3 +38,16 @@
 * 代码的意图通过命名、类型和结构表达，不通过注释补充说明。
 * 需要保留的背景、决策与历史写入提交说明或文档，不写进代码。
 * 外部 Git submodule 中的代码不受本规则约束。
+
+## 7. 验收标准
+
+* 所有涉及代码、资源或构建配置变更的任务在交付前均须通过以下全局验收流程（仅纯文档改动可豁免）：
+  * 修改代码前，先采集性能基线：`cargo xtask perf-gate --save-baseline target/perf-baseline.json`（基线文件仅保存在 `target/` 下，不得提交进仓库）。
+  * 完成全部修改后，以下 4 条命令必须全部通过：
+    * `cargo +nightly fmt --all -- --check`
+    * `cargo +nightly clippy --workspace --all-targets -- -D warnings`
+    * `cargo test --workspace`（macOS 下使用 `cargo test --workspace -- --test-threads=1`）
+    * `cargo xtask perf-gate --baseline target/perf-baseline.json`（使用默认 5% 回归阈值，不得跳过 bench 编译）
+* 触及对应子目录时，须在此基础上叠加执行该子目录 `AGENTS.md` 规定的专属门禁（如 `cargo xtask ui-audit`、`cargo xtask coverage`）。
+* 所有验收命令必须在最后一次改动后验证通过；严禁通过新增 `#[allow(...)]`、跳过或忽略测试（`#[ignore]`）、放宽 `perf-gate` 回归阈值（`--max-regression-pct`）或传入 `--skip-bench-compile` 等方式绕过失败。
+* 若因宿主环境或工具链缺失导致任一命令无法执行，必须如实报告阻塞原因，不得声称验收通过。
