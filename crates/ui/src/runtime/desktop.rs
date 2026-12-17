@@ -155,7 +155,11 @@ impl DesktopApp {
         let initial_size = host.size();
         let initial_scale = host.scale_factor();
         let win_id = app.create_window(config.title.clone(), initial_size, initial_scale);
-        let rt_ctx = RuntimeContext::new(host.dispatcher(), host.uses_macos_chrome());
+        let rt_ctx = RuntimeContext::new(
+            host.dispatcher(),
+            host.uses_macos_chrome(),
+            host.macos_traffic_light_inset(),
+        );
 
         {
             let (window, reactive) = app.window_and_reactive_mut(win_id).expect("desktop window");

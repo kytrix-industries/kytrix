@@ -379,7 +379,7 @@ impl TestHarness {
             let (win, reactive) = headless
                 .window_and_reactive_mut(win_id)
                 .expect("window + reactive");
-            ShellApp::mount(win, reactive, services, dispatcher, false)
+            ShellApp::mount(win, reactive, services, dispatcher, None)
         };
 
         let mut h = Self {
@@ -1796,7 +1796,7 @@ fn circadian_backdrop_schedule_transparent_chrome_and_floating_workspace() {
         let (win, reactive) = headless
             .window_and_reactive_mut(win_id)
             .expect("win + reactive");
-        ShellApp::mount(win, reactive, services, Dispatcher::new(), false)
+        ShellApp::mount(win, reactive, services, Dispatcher::new(), None)
     };
     headless.step_window(win_id, 16.0).expect("day frame");
 

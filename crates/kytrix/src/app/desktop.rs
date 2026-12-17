@@ -29,12 +29,20 @@ impl WindowDelegate for KytrixDelegate {
             .take()
             .expect("KytrixDelegate::mount called once");
         services.updater.start_background_schedule();
+        let macos_inset = ctx.uses_macos_chrome().then(|| {
+            let measured = ctx.macos_traffic_light_inset();
+            if measured.is_finite() && measured > 0.0 {
+                measured.ceil().clamp(0.0, f32::from(u16::MAX)) as u16
+            } else {
+                0
+            }
+        });
         let shell = ShellApp::mount(
             window,
             reactive,
             services,
             ctx.dispatcher().clone(),
-            ctx.uses_macos_chrome(),
+            macos_inset,
         );
         self.shell = Some(shell);
         self.initial_tick_done = true;

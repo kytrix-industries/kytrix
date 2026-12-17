@@ -14839,11 +14839,16 @@ pub fn verify_macos_platform_seams() {
     };
 
     use accesskit::{Action, ActionHandler, ActionRequest, NodeId as AkNodeId, TreeId};
-    use objc2::{AnyThread, msg_send, rc::Retained, runtime::AnyObject};
+    use objc2::{
+        AnyThread, msg_send,
+        rc::{Retained, Weak},
+        runtime::AnyObject,
+    };
     use objc2_app_kit::{
-        NSAppearance, NSAppearanceNameAqua, NSAppearanceNameDarkAqua, NSApplication, NSEvent,
-        NSEventModifierFlags, NSEventPhase, NSEventType, NSImage, NSUnderlineColorAttributeName,
-        NSUnderlineStyle, NSUnderlineStyleAttributeName,
+        NSAppearance, NSAppearanceNameAqua, NSAppearanceNameDarkAqua, NSApplication, NSButton,
+        NSEvent, NSEventModifierFlags, NSEventPhase, NSEventType, NSImage,
+        NSUnderlineColorAttributeName, NSUnderlineStyle, NSUnderlineStyleAttributeName, NSView,
+        NSWindowButton,
     };
     use objc2_core_foundation::{CFNumber, CFRetained, CFRunLoop, CFRunLoopRunResult, CFType};
     use objc2_core_graphics::{CGEvent, CGScrollEventUnit};
@@ -14869,8 +14874,15 @@ pub fn verify_macos_platform_seams() {
                     retain_autoreleased_object, to_accesskit_point,
                 },
                 chrome::{
-                    TitlebarDoubleClickAction, canvas_background_rgb, flip_cocoa_y,
-                    flip_rect_to_cocoa, is_in_drag_region, perform_titlebar_double_click,
+                    MACOS_TITLEBAR_HEIGHT, MACOS_TRAFFIC_LIGHT_INSET_LEFT, TitlebarAncestorMetrics,
+                    TitlebarDoubleClickAction, TrafficLightButtonMetrics, TrafficLightLayoutPlan,
+                    apply_traffic_light_plan, canvas_background_rgb, collect_titlebar_ancestors,
+                    compute_centered_delta_x, compute_centered_origin_y,
+                    compute_traffic_light_inset_for_span, compute_traffic_light_inset_left,
+                    flip_cocoa_y, flip_rect_to_cocoa, is_in_drag_region,
+                    measure_window_traffic_light_inset_left_with,
+                    measure_window_traffic_light_min_x_with, perform_titlebar_double_click,
+                    plan_traffic_light_layout, position_window_traffic_lights_with,
                     resolve_titlebar_double_click_action, system_titlebar_double_click_action,
                 },
                 clipboard::{
@@ -14888,8 +14900,9 @@ pub fn verify_macos_platform_seams() {
                     run_loop_result_timed_out, stealth_activation_policy,
                 },
                 ime::{
-                    MacOsImeAction, MacOsImeState, classify_underline_clause_kind,
-                    extract_ns_text_and_clauses, is_system_menu_equivalent,
+                    MacOsImeAction, MacOsImeState, PendingTitlebarDrag,
+                    classify_underline_clause_kind, extract_ns_text_and_clauses,
+                    handle_view_mouse_down_with, is_system_menu_equivalent,
                     normalize_replacement_range, record_command_held_key,
                     release_command_held_keys, should_bypass_interpret_key_events,
                     translate_command_selector, translate_macos_keycode, translate_macos_modifiers,
@@ -14899,8 +14912,10 @@ pub fn verify_macos_platform_seams() {
                     MacOsHost, MacOsWindow, appearance_from_dark, default_window_origin,
                     diff_modifier_flags, is_on_traffic_light_button_with, is_system_dark_mode,
                     noop_post_create, noop_reveal_window, real_reveal_window, refresh_rate_from_hz,
-                    run_desktop_with, stealth_post_create, stealth_window_origin,
-                    translate_other_mouse_button, translate_scroll_phase,
+                    run_desktop_with, set_kytrix_window_repositioning, stealth_post_create,
+                    stealth_window_origin, sync_kytrix_window_traffic_lights,
+                    sync_weak_window_traffic_lights, translate_other_mouse_button,
+                    translate_scroll_phase,
                 },
             },
             types::{ChromeLayout, Clipboard, PlatformHost},
@@ -15007,6 +15022,329 @@ pub fn verify_macos_platform_seams() {
     assert_eq!(
         flip_rect_to_cocoa(5.0, 10.0, 20.0, 12.0, LogicalSize::new(px(100.0), px(80.0))),
         (5.0, 58.0, 20.0, 12.0)
+    );
+
+    let theme_bounds = NSRect::new(NSPoint::new(0.0, 0.0), NSSize::new(800.0, 600.0));
+    let anc_mac15 = [
+        TitlebarAncestorMetrics {
+            frame: NSRect::new(NSPoint::new(0.0, 572.0), NSSize::new(800.0, 28.0)),
+            alignment_rect: NSRect::new(NSPoint::new(0.0, 572.0), NSSize::new(800.0, 28.0)),
+            flipped: false,
+        },
+        TitlebarAncestorMetrics {
+            frame: NSRect::new(NSPoint::new(0.0, 0.0), NSSize::new(800.0, 28.0)),
+            alignment_rect: NSRect::new(NSPoint::new(0.0, 0.0), NSSize::new(800.0, 28.0)),
+            flipped: false,
+        },
+    ];
+    let btns_mac15 = [
+        TrafficLightButtonMetrics {
+            frame: NSRect::new(NSPoint::new(7.0, 6.0), NSSize::new(14.0, 16.0)),
+            alignment_rect: NSRect::new(NSPoint::new(7.0, 7.0), NSSize::new(14.0, 14.0)),
+        },
+        TrafficLightButtonMetrics {
+            frame: NSRect::new(NSPoint::new(27.0, 6.0), NSSize::new(14.0, 16.0)),
+            alignment_rect: NSRect::new(NSPoint::new(27.0, 7.0), NSSize::new(14.0, 14.0)),
+        },
+        TrafficLightButtonMetrics {
+            frame: NSRect::new(NSPoint::new(47.0, 6.0), NSSize::new(14.0, 16.0)),
+            alignment_rect: NSRect::new(NSPoint::new(47.0, 7.0), NSSize::new(14.0, 14.0)),
+        },
+    ];
+    assert!(
+        plan_traffic_light_layout(0.0, 7.0, 2.0, theme_bounds, false, &anc_mac15, &btns_mac15)
+            .is_empty()
+    );
+    assert!(
+        plan_traffic_light_layout(40.0, 7.0, 2.0, theme_bounds, false, &[], &btns_mac15).is_empty()
+    );
+    assert!(
+        plan_traffic_light_layout(40.0, 7.0, 2.0, theme_bounds, false, &anc_mac15, &[]).is_empty()
+    );
+    let plan15 =
+        plan_traffic_light_layout(40.0, 7.0, 2.0, theme_bounds, false, &anc_mac15, &btns_mac15);
+    assert!(!plan15.is_empty());
+    assert_eq!(plan15.ancestor_frames.len(), 2);
+    assert_eq!(plan15.ancestor_frames[0].1.origin.y, 560.0);
+    assert_eq!(plan15.ancestor_frames[0].1.size.height, 40.0);
+    assert_eq!(plan15.ancestor_frames[1].1.size.height, 40.0);
+    assert_eq!(plan15.button_origins.len(), 3);
+    assert_eq!(plan15.button_origins[0].1, NSPoint::new(9.0, 12.0));
+    assert_eq!(plan15.button_origins[1].1, NSPoint::new(29.0, 12.0));
+    assert_eq!(plan15.button_origins[2].1, NSPoint::new(49.0, 12.0));
+
+    let anc_mac15_done = [
+        TitlebarAncestorMetrics {
+            frame: NSRect::new(NSPoint::new(0.0, 560.0), NSSize::new(800.0, 40.0)),
+            alignment_rect: NSRect::new(NSPoint::new(0.0, 560.0), NSSize::new(800.0, 40.0)),
+            flipped: false,
+        },
+        TitlebarAncestorMetrics {
+            frame: NSRect::new(NSPoint::new(0.0, 0.0), NSSize::new(800.0, 40.0)),
+            alignment_rect: NSRect::new(NSPoint::new(0.0, 0.0), NSSize::new(800.0, 40.0)),
+            flipped: false,
+        },
+    ];
+    let btns_mac15_done = [
+        TrafficLightButtonMetrics {
+            frame: NSRect::new(NSPoint::new(9.0, 12.0), NSSize::new(14.0, 16.0)),
+            alignment_rect: NSRect::new(NSPoint::new(9.0, 13.0), NSSize::new(14.0, 14.0)),
+        },
+        TrafficLightButtonMetrics {
+            frame: NSRect::new(NSPoint::new(29.0, 12.0), NSSize::new(14.0, 16.0)),
+            alignment_rect: NSRect::new(NSPoint::new(29.0, 13.0), NSSize::new(14.0, 14.0)),
+        },
+        TrafficLightButtonMetrics {
+            frame: NSRect::new(NSPoint::new(49.0, 12.0), NSSize::new(14.0, 16.0)),
+            alignment_rect: NSRect::new(NSPoint::new(49.0, 13.0), NSSize::new(14.0, 14.0)),
+        },
+    ];
+    assert!(
+        plan_traffic_light_layout(
+            40.0,
+            7.0,
+            2.0,
+            theme_bounds,
+            false,
+            &anc_mac15_done,
+            &btns_mac15_done
+        )
+        .is_empty()
+    );
+
+    let btns_degenerate_x = [
+        TrafficLightButtonMetrics {
+            frame: NSRect::new(NSPoint::new(7.0, 12.0), NSSize::new(14.0, 16.0)),
+            alignment_rect: NSRect::new(NSPoint::new(7.0, 13.0), NSSize::new(0.0, 14.0)),
+        },
+        TrafficLightButtonMetrics {
+            frame: NSRect::new(NSPoint::new(47.0, 12.0), NSSize::new(14.0, 16.0)),
+            alignment_rect: NSRect::new(NSPoint::new(47.0, 13.0), NSSize::new(0.0, 14.0)),
+        },
+    ];
+    let plan_degen = plan_traffic_light_layout(
+        40.0,
+        7.0,
+        2.0,
+        theme_bounds,
+        false,
+        &anc_mac15_done,
+        &btns_degenerate_x,
+    );
+    assert_eq!(plan_degen.button_origins[0].1, NSPoint::new(9.0, 12.0));
+    let btns_zero_w = [TrafficLightButtonMetrics {
+        frame: NSRect::new(NSPoint::new(7.0, 12.0), NSSize::new(0.0, 16.0)),
+        alignment_rect: NSRect::new(NSPoint::new(7.0, 13.0), NSSize::new(0.0, 14.0)),
+    }];
+    assert!(
+        plan_traffic_light_layout(
+            40.0,
+            7.0,
+            2.0,
+            theme_bounds,
+            false,
+            &anc_mac15_done,
+            &btns_zero_w,
+        )
+        .is_empty()
+    );
+
+    let anc_tahoe = [
+        TitlebarAncestorMetrics {
+            frame: NSRect::new(NSPoint::new(0.0, 568.0), NSSize::new(800.0, 32.0)),
+            alignment_rect: NSRect::new(NSPoint::new(0.0, 568.0), NSSize::new(800.0, 32.0)),
+            flipped: true,
+        },
+        TitlebarAncestorMetrics {
+            frame: NSRect::new(NSPoint::new(0.0, 0.0), NSSize::new(800.0, 32.0)),
+            alignment_rect: NSRect::new(NSPoint::new(0.0, 0.0), NSSize::new(800.0, 32.0)),
+            flipped: true,
+        },
+    ];
+    let btns_tahoe = [
+        TrafficLightButtonMetrics {
+            frame: NSRect::new(NSPoint::new(12.0, 7.0), NSSize::new(16.0, 18.0)),
+            alignment_rect: NSRect::new(NSPoint::new(12.0, 8.0), NSSize::new(16.0, 16.0)),
+        },
+        TrafficLightButtonMetrics {
+            frame: NSRect::new(NSPoint::new(34.0, 7.0), NSSize::new(16.0, 18.0)),
+            alignment_rect: NSRect::new(NSPoint::new(34.0, 8.0), NSSize::new(16.0, 16.0)),
+        },
+        TrafficLightButtonMetrics {
+            frame: NSRect::new(NSPoint::new(56.0, 7.0), NSSize::new(16.0, 18.0)),
+            alignment_rect: NSRect::new(NSPoint::new(56.0, 8.0), NSSize::new(16.0, 16.0)),
+        },
+    ];
+    let plan_tahoe =
+        plan_traffic_light_layout(40.0, 12.0, 2.0, theme_bounds, true, &anc_tahoe, &btns_tahoe);
+    assert_eq!(plan_tahoe.ancestor_frames[0].1.origin.y, 0.0);
+    assert_eq!(plan_tahoe.button_origins[0].1, NSPoint::new(12.0, 11.0));
+
+    let btns_in_group = [
+        TrafficLightButtonMetrics {
+            frame: NSRect::new(NSPoint::new(0.0, 0.0), NSSize::new(16.0, 18.0)),
+            alignment_rect: NSRect::new(NSPoint::new(0.0, 1.0), NSSize::new(16.0, 16.0)),
+        },
+        TrafficLightButtonMetrics {
+            frame: NSRect::new(NSPoint::new(22.0, 0.0), NSSize::new(16.0, 18.0)),
+            alignment_rect: NSRect::new(NSPoint::new(22.0, 1.0), NSSize::new(16.0, 16.0)),
+        },
+        TrafficLightButtonMetrics {
+            frame: NSRect::new(NSPoint::new(44.0, 0.0), NSSize::new(16.0, 18.0)),
+            alignment_rect: NSRect::new(NSPoint::new(44.0, 1.0), NSSize::new(16.0, 16.0)),
+        },
+    ];
+    let anc_narrow_group = [
+        anc_mac15_done[0],
+        anc_mac15_done[1],
+        TitlebarAncestorMetrics {
+            frame: NSRect::new(NSPoint::new(7.0, 6.0), NSSize::new(60.0, 18.0)),
+            alignment_rect: NSRect::new(NSPoint::new(7.0, 6.0), NSSize::new(60.0, 18.0)),
+            flipped: false,
+        },
+    ];
+    let plan_narrow = plan_traffic_light_layout(
+        40.0,
+        7.0,
+        2.0,
+        theme_bounds,
+        false,
+        &anc_narrow_group,
+        &btns_in_group,
+    );
+    assert_eq!(plan_narrow.group_move, Some((2, NSPoint::new(9.0, 11.0))));
+    let anc_narrow_x_only = [
+        anc_mac15_done[0],
+        anc_mac15_done[1],
+        TitlebarAncestorMetrics {
+            frame: NSRect::new(NSPoint::new(7.0, 11.0), NSSize::new(60.0, 18.0)),
+            alignment_rect: NSRect::new(NSPoint::new(7.0, 11.0), NSSize::new(60.0, 18.0)),
+            flipped: false,
+        },
+    ];
+    let plan_narrow_x = plan_traffic_light_layout(
+        40.0,
+        7.0,
+        2.0,
+        theme_bounds,
+        false,
+        &anc_narrow_x_only,
+        &btns_in_group,
+    );
+    assert_eq!(plan_narrow_x.group_move, Some((2, NSPoint::new(9.0, 11.0))));
+    let anc_narrow_done = [
+        anc_mac15_done[0],
+        anc_mac15_done[1],
+        TitlebarAncestorMetrics {
+            frame: NSRect::new(NSPoint::new(9.0, 11.0), NSSize::new(60.0, 18.0)),
+            alignment_rect: NSRect::new(NSPoint::new(9.0, 11.0), NSSize::new(60.0, 18.0)),
+            flipped: false,
+        },
+    ];
+    assert!(
+        plan_traffic_light_layout(
+            40.0,
+            7.0,
+            2.0,
+            theme_bounds,
+            false,
+            &anc_narrow_done,
+            &btns_in_group
+        )
+        .is_empty()
+    );
+
+    assert_eq!(compute_traffic_light_inset_for_span(54.0, 7.0), 72.0);
+    assert_eq!(compute_traffic_light_inset_for_span(60.0, 12.0), 84.0);
+    assert_eq!(compute_traffic_light_inset_for_span(40.0, 5.0), 72.0);
+    assert_eq!(
+        compute_centered_delta_x(7.0, 0.0, 7.0, 7.0, 800.0, 7.0, 2.0),
+        0.0
+    );
+    assert_eq!(
+        compute_centered_delta_x(7.0, 54.0, 7.0, 61.0, 800.0, 0.0, 2.0),
+        2.0
+    );
+    assert_eq!(
+        compute_centered_delta_x(7.0, 54.0, 7.0, 61.0, 40.0, 7.0, 2.0),
+        2.0
+    );
+    assert_eq!(
+        compute_centered_delta_x(7.0, 54.0, 7.0, 61.0, 62.0, 7.0, 2.0),
+        1.0
+    );
+    assert_eq!(
+        compute_centered_origin_y(
+            NSRect::new(NSPoint::new(7.0, 6.0), NSSize::new(14.0, 18.0)),
+            NSRect::new(NSPoint::new(7.0, 7.0), NSSize::new(14.0, 14.0)),
+            20.0,
+            40.0,
+            2.0,
+        ),
+        12.0
+    );
+    assert_eq!(
+        compute_centered_origin_y(
+            NSRect::new(NSPoint::new(7.0, 6.0), NSSize::new(15.0, 15.0)),
+            NSRect::new(NSPoint::new(7.0, 6.0), NSSize::new(15.0, 0.0)),
+            20.0,
+            40.0,
+            2.0,
+        ),
+        12.5
+    );
+    assert_eq!(
+        compute_centered_origin_y(
+            NSRect::new(NSPoint::new(7.0, 6.0), NSSize::new(15.0, 15.0)),
+            NSRect::new(NSPoint::new(7.0, 6.0), NSSize::new(15.0, 15.0)),
+            20.0,
+            10.0,
+            1.0,
+        ),
+        13.0
+    );
+    assert_eq!(
+        compute_traffic_light_inset_left(&[], 0.0),
+        MACOS_TRAFFIC_LIGHT_INSET_LEFT
+    );
+    assert_eq!(
+        compute_traffic_light_inset_left(
+            &[NSRect::new(NSPoint::new(7.0, 12.0), NSSize::new(0.0, 14.0))],
+            0.0,
+        ),
+        MACOS_TRAFFIC_LIGHT_INSET_LEFT
+    );
+    assert_eq!(
+        compute_traffic_light_inset_left(
+            &[
+                NSRect::new(NSPoint::new(7.0, 12.0), NSSize::new(14.0, 14.0)),
+                NSRect::new(NSPoint::new(47.0, 12.0), NSSize::new(14.0, 14.0)),
+            ],
+            7.0,
+        ),
+        MACOS_TRAFFIC_LIGHT_INSET_LEFT
+    );
+    assert_eq!(
+        compute_traffic_light_inset_left(
+            &[
+                NSRect::new(NSPoint::new(14.0, 11.0), NSSize::new(16.0, 16.0)),
+                NSRect::new(NSPoint::new(60.0, 11.0), NSSize::new(16.0, 16.0)),
+            ],
+            0.0,
+        ),
+        90.0
+    );
+    assert_eq!(measure_window_traffic_light_min_x_with(&mut |_| None), 0.0);
+    assert_eq!(
+        measure_window_traffic_light_min_x_with(&mut |_| Some(NSRect::new(
+            NSPoint::new(7.0, 12.0),
+            NSSize::new(0.0, 14.0)
+        ))),
+        0.0
+    );
+    assert_eq!(
+        measure_window_traffic_light_inset_left_with(7.0, &mut |_| None),
+        MACOS_TRAFFIC_LIGHT_INSET_LEFT
     );
 
     struct ErrPasteboard;
@@ -15513,12 +15851,234 @@ pub fn verify_macos_platform_seams() {
     mac_win.notify_appearance(!cur_dark);
     mac_win.notify_appearance(!cur_dark);
     mac_win.notify_appearance(cur_dark);
+    mac_win.set_chrome_layout(ChromeLayout {
+        titlebar_height: 0,
+        resize_border: 0,
+        maximize_button_rect: None,
+        drag_rects: Vec::new(),
+    });
     mac_win.set_chrome_layout(chrome_fallback);
     mac_win.set_cursor(Cursor::Pointer);
     mac_win.set_cursor(Cursor::Pointer);
     mac_win.set_dark_mode(false);
     mac_win.set_dark_mode(true);
     mac_win.set_dark_mode(!is_system_dark_mode());
+    let dpr_scale = f64::from(mac_win.scale_factor().value().max(1.0));
+    let assert_traffic_lights_centered =
+        |w: &crate::platform::macos::window::KytrixWindow,
+         expected_titlebar_h: f64,
+         inset_left: f64| {
+            let win_h = w.frame().size.height;
+            let mut ys = Vec::new();
+            let mut min_x = f64::INFINITY;
+            let mut max_x = f64::NEG_INFINITY;
+            for kind in [
+                NSWindowButton::CloseButton,
+                NSWindowButton::MiniaturizeButton,
+                NSWindowButton::ZoomButton,
+            ] {
+                let btn = w.standardWindowButton(kind).expect("std btn");
+                let align_bounds = btn.alignmentRectForFrame(btn.bounds());
+                let in_win = btn.convertRect_toView(align_bounds, None);
+                let mid_from_top = win_h - (in_win.origin.y + in_win.size.height * 0.5);
+                assert!(
+                    (mid_from_top - expected_titlebar_h * 0.5).abs() <= 0.51,
+                    "button {kind:?} mid_from_top={mid_from_top} expected={}",
+                    expected_titlebar_h * 0.5
+                );
+                min_x = min_x.min(in_win.origin.x);
+                max_x = max_x.max(in_win.origin.x + in_win.size.width);
+                ys.push(in_win.origin.y);
+            }
+            assert!((ys[0] - ys[1]).abs() <= 0.01 && (ys[1] - ys[2]).abs() <= 0.01);
+            let left_margin = min_x;
+            let right_margin = inset_left - max_x;
+            assert!(
+                (left_margin - right_margin).abs() <= 0.51,
+                "horizontal centering left={left_margin} right={right_margin} inset={inset_left}"
+            );
+        };
+    mac_win.set_chrome_layout(ChromeLayout {
+        titlebar_height: (f64::from(MACOS_TITLEBAR_HEIGHT) * dpr_scale).round() as i32,
+        resize_border: 0,
+        maximize_button_rect: None,
+        drag_rects: Vec::new(),
+    });
+    let measured_inset = f64::from(mac_win.traffic_light_inset_left());
+    assert!(measured_inset >= f64::from(MACOS_TRAFFIC_LIGHT_INSET_LEFT));
+    assert_traffic_lights_centered(
+        mac_win.kytrix_window(),
+        f64::from(MACOS_TITLEBAR_HEIGHT),
+        measured_inset,
+    );
+    sync_weak_window_traffic_lights(&Weak::default());
+    set_kytrix_window_repositioning(mac_win.kytrix_window(), true);
+    sync_kytrix_window_traffic_lights(mac_win.kytrix_window());
+    set_kytrix_window_repositioning(mac_win.kytrix_window(), false);
+    mac_win.kytrix_window().setFrame_display(
+        NSRect::new(NSPoint::new(-20000.0, -20000.0), NSSize::new(340.0, 220.0)),
+        false,
+    );
+    assert_traffic_lights_centered(
+        mac_win.kytrix_window(),
+        f64::from(MACOS_TITLEBAR_HEIGHT),
+        measured_inset,
+    );
+    mac_win.kytrix_window().setFrame_display_animate(
+        NSRect::new(NSPoint::new(-20000.0, -20000.0), NSSize::new(300.0, 200.0)),
+        false,
+        false,
+    );
+    assert_traffic_lights_centered(
+        mac_win.kytrix_window(),
+        f64::from(MACOS_TITLEBAR_HEIGHT),
+        measured_inset,
+    );
+    mac_win.set_title("mac-seams-title");
+    assert_traffic_lights_centered(
+        mac_win.kytrix_window(),
+        f64::from(MACOS_TITLEBAR_HEIGHT),
+        measured_inset,
+    );
+    mac_win.kytrix_window().orderOut(None);
+    mac_win.kytrix_window().orderFront(None);
+    assert_traffic_lights_centered(
+        mac_win.kytrix_window(),
+        f64::from(MACOS_TITLEBAR_HEIGHT),
+        measured_inset,
+    );
+    mac_win.kytrix_window().layoutIfNeeded();
+    mac_win.kytrix_window().update();
+    assert_traffic_lights_centered(
+        mac_win.kytrix_window(),
+        f64::from(MACOS_TITLEBAR_HEIGHT),
+        measured_inset,
+    );
+    mac_win.set_chrome_layout(ChromeLayout {
+        titlebar_height: 0,
+        resize_border: 0,
+        maximize_button_rect: None,
+        drag_rects: Vec::new(),
+    });
+    assert_traffic_lights_centered(
+        mac_win.kytrix_window(),
+        f64::from(MACOS_TITLEBAR_HEIGHT),
+        measured_inset,
+    );
+    mac_win.set_chrome_layout(ChromeLayout {
+        titlebar_height: (48.0 * dpr_scale).round() as i32,
+        resize_border: 0,
+        maximize_button_rect: None,
+        drag_rects: Vec::new(),
+    });
+    assert_traffic_lights_centered(mac_win.kytrix_window(), 48.0, measured_inset);
+    mac_win.set_chrome_layout(ChromeLayout {
+        titlebar_height: (f64::from(MACOS_TITLEBAR_HEIGHT) * dpr_scale).round() as i32,
+        resize_border: 0,
+        maximize_button_rect: None,
+        drag_rects: Vec::new(),
+    });
+    assert_traffic_lights_centered(
+        mac_win.kytrix_window(),
+        f64::from(MACOS_TITLEBAR_HEIGHT),
+        measured_inset,
+    );
+    mac_win.set_title("mac-seams");
+
+    let kw = mac_win.kytrix_window();
+    let root_v = NSView::new(mtm);
+    let cont_v = NSView::new(mtm);
+    let grp_v = NSView::new(mtm);
+    let btn_v = NSView::new(mtm);
+    let detached_v = NSView::new(mtm);
+    root_v.addSubview(&cont_v);
+    cont_v.addSubview(&grp_v);
+    assert!(collect_titlebar_ancestors(Retained::clone(&root_v), &root_v).is_none());
+    assert!(collect_titlebar_ancestors(Retained::clone(&detached_v), &root_v).is_none());
+    let collected = collect_titlebar_ancestors(Retained::clone(&grp_v), &root_v).expect("chain");
+    assert_eq!(collected.len(), 2);
+    let mut synth_plan = TrafficLightLayoutPlan::default();
+    synth_plan.ancestor_frames.push((
+        0,
+        NSRect::new(NSPoint::new(0.0, 10.0), NSSize::new(100.0, 40.0)),
+    ));
+    synth_plan.group_move = Some((1, NSPoint::new(12.0, 11.0)));
+    synth_plan.button_origins.push((0, NSPoint::new(7.0, 12.0)));
+    apply_traffic_light_plan(&[&cont_v, &grp_v], &[&btn_v], &synth_plan);
+    assert_eq!(cont_v.frame().size.height, 40.0);
+    assert_eq!(grp_v.frame().origin, NSPoint::new(12.0, 11.0));
+    assert_eq!(btn_v.frame().origin, NSPoint::new(7.0, 12.0));
+
+    let detached_btn = NSButton::new(mtm);
+    let detached_host = NSView::new(mtm);
+    let detached_host_btn = NSButton::new(mtm);
+    detached_host.addSubview(&detached_host_btn);
+    let unrelated_theme = NSView::new(mtm);
+    assert!(!position_window_traffic_lights_with(
+        kw,
+        0.0,
+        7.0,
+        false,
+        &mut |_| None,
+        &mut || None,
+    ));
+    assert!(!position_window_traffic_lights_with(
+        kw,
+        40.0,
+        7.0,
+        true,
+        &mut |_| None,
+        &mut || None,
+    ));
+    assert!(!position_window_traffic_lights_with(
+        kw,
+        40.0,
+        7.0,
+        false,
+        &mut |_| None,
+        &mut || None,
+    ));
+    assert!(!position_window_traffic_lights_with(
+        kw,
+        40.0,
+        7.0,
+        false,
+        &mut |kind| (kind == NSWindowButton::CloseButton).then(|| Retained::clone(&detached_btn)),
+        &mut || None,
+    ));
+    assert!(!position_window_traffic_lights_with(
+        kw,
+        40.0,
+        7.0,
+        false,
+        &mut |kind| (kind == NSWindowButton::CloseButton)
+            .then(|| Retained::clone(&detached_host_btn)),
+        &mut || None,
+    ));
+    assert!(!position_window_traffic_lights_with(
+        kw,
+        40.0,
+        7.0,
+        false,
+        &mut |kind| kw.standardWindowButton(kind),
+        &mut || None,
+    ));
+    assert!(!position_window_traffic_lights_with(
+        kw,
+        40.0,
+        7.0,
+        false,
+        &mut |kind| kw.standardWindowButton(kind),
+        &mut || Some(Retained::clone(&unrelated_theme)),
+    ));
+    assert!(!position_window_traffic_lights_with(
+        kw,
+        f64::from(MACOS_TITLEBAR_HEIGHT),
+        7.0,
+        false,
+        &mut |kind| kw.standardWindowButton(kind),
+        &mut || kw.contentView().and_then(|cv| unsafe { cv.superview() }),
+    ));
     mac_win.sync_ime_state_with(Some(&snap), None);
     mac_win.sync_ime_state(Some(&snap));
     mac_win.sync_ime_state(None);
@@ -15583,6 +16143,11 @@ pub fn verify_macos_platform_seams() {
     }
     let some_prev = defaults.objectForKey(dbl_key);
     assert!(some_prev.is_some());
+    perform_titlebar_double_click(&ns_win, true);
+    ns_win.setFrame_display(
+        NSRect::new(NSPoint::new(-20000.0, -20000.0), NSSize::new(300.0, 200.0)),
+        false,
+    );
     let min_str = NSString::from_str("Minimize");
     unsafe {
         defaults.setObject_forKey(Some(&min_str), dbl_key);
@@ -15605,6 +16170,10 @@ pub fn verify_macos_platform_seams() {
     let _ = ns_win.makeFirstResponder(Some(&view));
     unsafe {
         let _: bool = msg_send![&*view, acceptsFirstResponder];
+        let can_move: bool = msg_send![&*view, mouseDownCanMoveWindow];
+        assert!(!can_move);
+        let first_mouse: bool = msg_send![&*view, acceptsFirstMouse: None::<&NSEvent>];
+        assert!(first_mouse);
         let _: bool = msg_send![&*view, isAccessibilityElement];
         let _: Option<Retained<objc2_foundation::NSArray>> =
             msg_send![&*view, accessibilityChildren];
@@ -15694,7 +16263,7 @@ pub fn verify_macos_platform_seams() {
     let win_num = ns_win.windowNumber();
     let tl_ev = NSEvent::mouseEventWithType_location_modifierFlags_timestamp_windowNumber_context_eventNumber_clickCount_pressure(
         NSEventType::LeftMouseDown,
-        NSPoint::new(20.0, 188.0),
+        NSPoint::new(14.0, 180.0),
         NSEventModifierFlags::empty(),
         0.0,
         win_num,
@@ -15717,7 +16286,10 @@ pub fn verify_macos_platform_seams() {
         1.0,
     )
     .expect("drag ev");
-    let _ = mac_win.handle_ns_event(&drag_ev);
+    assert!(!mac_win.handle_ns_event(&drag_ev));
+    unsafe {
+        let _: () = msg_send![&*view, mouseDown: &*drag_ev];
+    }
     let drag_zero_ev = NSEvent::mouseEventWithType_location_modifierFlags_timestamp_windowNumber_context_eventNumber_clickCount_pressure(
         NSEventType::LeftMouseDown,
         NSPoint::new(140.0, 188.0),
@@ -15730,7 +16302,57 @@ pub fn verify_macos_platform_seams() {
         1.0,
     )
     .expect("drag zero ev");
-    let _ = mac_win.handle_ns_event(&drag_zero_ev);
+    assert!(!mac_win.handle_ns_event(&drag_zero_ev));
+    unsafe {
+        let _: () = msg_send![&*view, mouseDown: &*drag_zero_ev];
+    }
+    let drag_dbl_ev = NSEvent::mouseEventWithType_location_modifierFlags_timestamp_windowNumber_context_eventNumber_clickCount_pressure(
+        NSEventType::LeftMouseDown,
+        NSPoint::new(140.0, 188.0),
+        NSEventModifierFlags::empty(),
+        0.0,
+        win_num,
+        None,
+        0,
+        2,
+        1.0,
+    )
+    .expect("drag dbl ev");
+    assert!(!mac_win.handle_ns_event(&drag_dbl_ev));
+    let drag_cmd_ev = NSEvent::mouseEventWithType_location_modifierFlags_timestamp_windowNumber_context_eventNumber_clickCount_pressure(
+        NSEventType::LeftMouseDown,
+        NSPoint::new(140.0, 188.0),
+        NSEventModifierFlags::Command,
+        0.0,
+        0,
+        None,
+        0,
+        1,
+        1.0,
+    )
+    .expect("drag cmd ev");
+    let act_count = std::cell::Cell::new(0usize);
+    let mut bump_act = |_: &objc2_app_kit::NSWindow| act_count.set(act_count.get() + 1);
+    handle_view_mouse_down_with(&ns_win, &drag_zero_ev, None, false, &mut bump_act);
+    assert_eq!(act_count.get(), 1);
+    handle_view_mouse_down_with(&ns_win, &drag_zero_ev, None, true, &mut bump_act);
+    assert_eq!(act_count.get(), 1);
+    handle_view_mouse_down_with(
+        &ns_win,
+        &drag_cmd_ev,
+        Some(PendingTitlebarDrag::WindowDrag),
+        false,
+        &mut bump_act,
+    );
+    assert_eq!(act_count.get(), 1);
+    handle_view_mouse_down_with(
+        &ns_win,
+        &drag_dbl_ev,
+        Some(PendingTitlebarDrag::DoubleClick { resizable: false }),
+        true,
+        &mut bump_act,
+    );
+    assert_eq!(act_count.get(), 1);
     let move_ev = NSEvent::mouseEventWithType_location_modifierFlags_timestamp_windowNumber_context_eventNumber_clickCount_pressure(
         NSEventType::MouseMoved,
         NSPoint::new(20.0, 20.0),
@@ -15886,6 +16508,11 @@ pub fn verify_macos_platform_seams() {
         assert!(mac_win.close_requested());
     }
     let _ = mac_win.drain_inputs();
+    ns_win.setContentView(None);
+    unsafe {
+        let _: () = msg_send![&*view, mouseDown: &*drag_zero_ev];
+    }
+    ns_win.setContentView(Some(&view));
     mac_win.close();
     mac_win.drop_with(None);
     drop(mac_win);
@@ -15893,6 +16520,7 @@ pub fn verify_macos_platform_seams() {
     let non_res_cfg = WindowConfig {
         title: String::from("mac-seams-nr"),
         resizable: false,
+        borderless_chrome: false,
         ..cfg
     };
     let mut non_res_win = MacOsWindow::create(&non_res_cfg, Dispatcher::new()).expect("non res");
@@ -15962,8 +16590,10 @@ pub fn verify_macos_platform_seams() {
     {
         let wh = mh.window_host_mut();
         assert!(wh.uses_macos_chrome());
+        assert!(wh.macos_traffic_light_inset() >= MACOS_TRAFFIC_LIGHT_INSET_LEFT);
         let _ = wh.dispatcher();
     }
+    assert!(mh.macos_traffic_light_inset() >= MACOS_TRAFFIC_LIGHT_INSET_LEFT);
     assert!(mh.pump_with(&mut |_, _| true));
     assert!(!mh.pump_with(&mut |_, _| false));
     let app_def_1 = NSEvent::otherEventWithType_location_modifierFlags_timestamp_windowNumber_context_subtype_data1_data2(

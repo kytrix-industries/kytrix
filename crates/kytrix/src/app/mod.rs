@@ -112,7 +112,7 @@ pub struct ShellApp {
     updater_rx: watch::Receiver<UpdaterPhase>,
     ai_state_rx: watch::Receiver<AiModelRuntimeState>,
     is_maximized: bool,
-    macos_insets: bool,
+    macos_traffic_light_inset: Option<u16>,
     workspace_slot_raised: bool,
     last_cursor: ui::style::Cursor,
 }
@@ -123,7 +123,7 @@ impl ShellApp {
         reactive: &mut ReactiveRuntime,
         services: ShellServices,
         dispatcher: Dispatcher,
-        macos_insets: bool,
+        macos_traffic_light_inset: Option<u16>,
     ) -> Self {
         let i18n_store = i18n_locales::embedded();
         let initial_cfg = services.config.current();
@@ -336,7 +336,7 @@ impl ShellApp {
             updater_rx,
             ai_state_rx,
             is_maximized: false,
-            macos_insets,
+            macos_traffic_light_inset,
             workspace_slot_raised: false,
             last_cursor: ui::style::Cursor::Default,
         };
@@ -849,7 +849,7 @@ impl ShellApp {
                 .then(|| updater_phase.version_label())
                 .flatten(),
             is_maximized: self.is_maximized,
-            macos_insets: self.macos_insets,
+            macos_traffic_light_inset: self.macos_traffic_light_inset,
             workspaces_open: self.workspace_popover.is_open(),
             venues_open: self.venues_popover.is_open(),
             settings_open: self.settings_modal.is_open(),

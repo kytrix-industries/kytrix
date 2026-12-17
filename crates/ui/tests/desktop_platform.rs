@@ -347,6 +347,7 @@ fn main() {
     impl WindowDelegate for MacOsDesktopTestDelegate {
         fn mount(&mut self, window: &mut Window, _: &mut ReactiveRuntime, ctx: &RuntimeContext) {
             assert!(ctx.uses_macos_chrome());
+            assert!(ctx.macos_traffic_light_inset() >= 72.0);
             self.dispatcher = Some(ctx.dispatcher().clone());
             let root = window.root();
             let drag = window
@@ -815,6 +816,7 @@ fn macos_desktop_chrome_ime_keyboard_cursors_and_a11y() {
     impl WindowDelegate for FullParityDelegate {
         fn mount(&mut self, window: &mut Window, _: &mut ReactiveRuntime, ctx: &RuntimeContext) {
             assert!(ctx.uses_macos_chrome());
+            assert!(ctx.macos_traffic_light_inset() >= 72.0);
             let mut uctx = UiContext::new(window, Theme::dark());
             let root = CanvasRoot::mount(&mut uctx, LayoutStyle::default().column());
             let btn = Button::new("Action")

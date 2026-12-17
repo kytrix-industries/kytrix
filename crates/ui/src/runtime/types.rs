@@ -114,13 +114,19 @@ impl Dispatcher {
 pub struct RuntimeContext {
     dispatcher: Dispatcher,
     macos_chrome: bool,
+    macos_traffic_light_inset: f32,
 }
 
 impl RuntimeContext {
-    pub(crate) fn new(dispatcher: Dispatcher, macos_chrome: bool) -> Self {
+    pub(crate) fn new(
+        dispatcher: Dispatcher,
+        macos_chrome: bool,
+        macos_traffic_light_inset: f32,
+    ) -> Self {
         Self {
             dispatcher,
             macos_chrome,
+            macos_traffic_light_inset,
         }
     }
     pub fn dispatcher(&self) -> &Dispatcher {
@@ -128,6 +134,9 @@ impl RuntimeContext {
     }
     pub const fn uses_macos_chrome(&self) -> bool {
         self.macos_chrome
+    }
+    pub const fn macos_traffic_light_inset(&self) -> f32 {
+        self.macos_traffic_light_inset
     }
 }
 

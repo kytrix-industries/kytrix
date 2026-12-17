@@ -1,5 +1,5 @@
 use std::{
-    cell::RefCell,
+    cell::{Cell, RefCell},
     ffi::c_void,
     rc::Rc,
     sync::{
@@ -20,14 +20,14 @@ use objc2_app_kit::{
     NSAppearance, NSAppearanceCustomization, NSAppearanceNameAqua, NSAppearanceNameDarkAqua,
     NSApplication, NSBackingStoreType, NSEvent, NSEventPhase, NSEventType, NSScreen,
     NSTextInputContext, NSTrackingArea, NSTrackingAreaOptions, NSWindow, NSWindowButton,
-    NSWindowDelegate, NSWindowStyleMask,
+    NSWindowDelegate, NSWindowOrderingMode, NSWindowStyleMask,
 };
 use objc2_core_foundation::{CFRetained, CFRunLoopObserver, CFRunLoopObserverContext, CGSize};
 use objc2_foundation::{
-    MainThreadMarker, NSArray, NSDictionary, NSDistributedNotificationCenter, NSKeyValueChangeKey,
-    NSKeyValueObservingOptions, NSNotification, NSObject, NSObjectNSKeyValueObserverRegistration,
-    NSObjectProtocol, NSPoint, NSRect, NSRunLoop, NSRunLoopCommonModes, NSSize, NSString,
-    ns_string,
+    MainThreadMarker, NSArray, NSDictionary, NSDistributedNotificationCenter, NSInteger,
+    NSKeyValueChangeKey, NSKeyValueObservingOptions, NSNotification, NSObject,
+    NSObjectNSKeyValueObserverRegistration, NSObjectProtocol, NSPoint, NSRect, NSRunLoop,
+    NSRunLoopCommonModes, NSSize, NSString, ns_string,
 };
 use objc2_quartz_core::{
     CACurrentMediaTime, CAFrameRateRange, CALayer, CAMetalDisplayLink, CAMetalDisplayLinkDelegate,
@@ -51,7 +51,8 @@ use crate::{
             a11y::{MacOsA11yAdapter, raise_events},
             chrome::{
                 MACOS_TITLEBAR_HEIGHT, configure_window_chrome, flip_cocoa_y, is_in_drag_region,
-                perform_titlebar_double_click, update_window_background,
+                measure_window_traffic_light_inset_left, measure_window_traffic_light_min_x,
+                position_window_traffic_lights, update_window_background,
             },
             clipboard::MacOsClipboard,
             cursor::MacOsCursorBank,
@@ -61,10 +62,10 @@ use crate::{
                 default_next_event, hold_run_loop_ms,
             },
             ime::{
-                KytrixView, MacOsImeAction, MacOsImeState, MacOsViewIvars, create_kytrix_view,
-                is_system_menu_equivalent, record_command_held_key, release_command_held_keys,
-                should_bypass_interpret_key_events, translate_macos_keycode,
-                translate_macos_modifiers,
+                KytrixView, MacOsImeAction, MacOsImeState, MacOsViewIvars, PendingTitlebarDrag,
+                create_kytrix_view, is_system_menu_equivalent, record_command_held_key,
+                release_command_held_keys, should_bypass_interpret_key_events,
+                translate_macos_keycode, translate_macos_modifiers,
             },
         },
         scroll::normalize_macos_wheel,
@@ -199,6 +200,7 @@ pub(crate) fn replace_post_create(f: fn(&NSWindow)) -> fn(&NSWindow) {
 }
 
 pub fn real_reveal_window(window: &NSWindow) {
+    NSApplication::sharedApplication(window.mtm()).activate();
     window.makeKeyAndOrderFront(None);
 }
 
@@ -208,9 +210,144 @@ pub fn replace_reveal_window(f: fn(&NSWindow)) -> fn(&NSWindow) {
     std::mem::replace(&mut *REVEAL_WINDOW_FN.lock(), f)
 }
 
-fn reveal_window(window: &NSWindow) {
+pub(crate) fn reveal_window(window: &NSWindow) {
     let f = *REVEAL_WINDOW_FN.lock();
     f(window);
+}
+
+pub(crate) struct KytrixWindowIvars {
+    traffic_light_titlebar_height: Cell<f64>,
+    native_traffic_light_min_x: Cell<f64>,
+    repositioning: Cell<bool>,
+}
+
+define_class!(
+    #[unsafe(super(NSWindow))]
+    #[thread_kind = MainThreadOnly]
+    #[ivars = KytrixWindowIvars]
+    pub(crate) struct KytrixWindow;
+
+    impl KytrixWindow {
+        #[unsafe(method(setTitle:))]
+        fn set_title_override(&self, title: &NSString) {
+            unsafe {
+                let _: () = objc2::msg_send![super(self), setTitle: title];
+            }
+            sync_kytrix_window_traffic_lights(self);
+        }
+
+        #[unsafe(method(setAppearance:))]
+        fn set_appearance_override(&self, appearance: Option<&NSAppearance>) {
+            unsafe {
+                let _: () = objc2::msg_send![super(self), setAppearance: appearance];
+            }
+            sync_kytrix_window_traffic_lights(self);
+        }
+
+        #[unsafe(method(setFrame:display:))]
+        fn set_frame_display_override(&self, frame_rect: NSRect, flag: bool) {
+            unsafe {
+                let _: () = objc2::msg_send![super(self), setFrame: frame_rect, display: flag];
+            }
+            sync_kytrix_window_traffic_lights(self);
+        }
+
+        #[unsafe(method(setFrame:display:animate:))]
+        fn set_frame_display_animate_override(
+            &self,
+            frame_rect: NSRect,
+            display_flag: bool,
+            animate_flag: bool,
+        ) {
+            unsafe {
+                let _: () = objc2::msg_send![
+                    super(self),
+                    setFrame: frame_rect,
+                    display: display_flag,
+                    animate: animate_flag
+                ];
+            }
+            sync_kytrix_window_traffic_lights(self);
+        }
+
+        #[unsafe(method(layoutIfNeeded))]
+        fn layout_if_needed_override(&self) {
+            unsafe {
+                let _: () = objc2::msg_send![super(self), layoutIfNeeded];
+            }
+            sync_kytrix_window_traffic_lights(self);
+        }
+
+        #[unsafe(method(orderWindow:relativeTo:))]
+        fn order_window_override(&self, place: NSWindowOrderingMode, other_win: NSInteger) {
+            unsafe {
+                let _: () =
+                    objc2::msg_send![super(self), orderWindow: place, relativeTo: other_win];
+            }
+            sync_kytrix_window_traffic_lights(self);
+        }
+
+        #[unsafe(method(update))]
+        fn update_override(&self) {
+            unsafe {
+                let _: () = objc2::msg_send![super(self), update];
+            }
+            sync_kytrix_window_traffic_lights(self);
+        }
+    }
+);
+
+pub(crate) fn sync_kytrix_window_traffic_lights(window: &KytrixWindow) {
+    let ivars = window.ivars();
+    if ivars.repositioning.replace(true) {
+        return;
+    }
+    let _ = position_window_traffic_lights(
+        window,
+        ivars.traffic_light_titlebar_height.get(),
+        ivars.native_traffic_light_min_x.get(),
+    );
+    ivars.repositioning.set(false);
+}
+
+pub(crate) fn set_kytrix_window_titlebar_height(window: &KytrixWindow, height: f64) {
+    window.ivars().traffic_light_titlebar_height.set(height);
+    sync_kytrix_window_traffic_lights(window);
+}
+
+pub(crate) fn set_kytrix_window_repositioning(window: &KytrixWindow, active: bool) {
+    window.ivars().repositioning.set(active);
+}
+
+fn create_kytrix_window(
+    mtm: MainThreadMarker,
+    rect: NSRect,
+    mask: NSWindowStyleMask,
+) -> Retained<KytrixWindow> {
+    let alloc = mtm.alloc::<KytrixWindow>().set_ivars(KytrixWindowIvars {
+        traffic_light_titlebar_height: Cell::new(0.0),
+        native_traffic_light_min_x: Cell::new(0.0),
+        repositioning: Cell::new(false),
+    });
+    let window: Retained<KytrixWindow> = unsafe {
+        objc2::msg_send![
+            super(alloc),
+            initWithContentRect: rect,
+            styleMask: mask,
+            backing: NSBackingStoreType::Buffered,
+            defer: false
+        ]
+    };
+    unsafe {
+        window.setReleasedWhenClosed(false);
+    }
+    window
+}
+
+pub(crate) fn sync_weak_window_traffic_lights(weak_window: &Weak<KytrixWindow>) {
+    if let Some(win) = weak_window.load() {
+        sync_kytrix_window_traffic_lights(&win);
+    }
 }
 
 struct DisplayLinkDelegateIvars {
@@ -316,6 +453,7 @@ impl MacOsWindowShared {
 struct WindowDelegateIvars {
     shared: Rc<MacOsWindowShared>,
     weak_view: Weak<KytrixView>,
+    weak_window: Weak<KytrixWindow>,
 }
 
 define_class!(
@@ -350,6 +488,7 @@ define_class!(
                 .shared
                 .in_modal_loop
                 .store(false, Ordering::Release);
+            sync_weak_window_traffic_lights(&self.ivars().weak_window);
         }
 
         #[unsafe(method(windowDidResize:))]
@@ -371,6 +510,7 @@ define_class!(
             s.pending_inputs
                 .lock()
                 .push(InputKind::WindowResized { size, scale });
+            sync_weak_window_traffic_lights(&self.ivars().weak_window);
         }
 
         #[unsafe(method(windowDidChangeBackingProperties:))]
@@ -407,6 +547,7 @@ define_class!(
             s.pending_inputs
                 .lock()
                 .push(InputKind::WindowResized { size, scale });
+            sync_weak_window_traffic_lights(&self.ivars().weak_window);
         }
 
         #[unsafe(method(windowDidChangeScreen:))]
@@ -419,6 +560,7 @@ define_class!(
             };
             let hz = window_refresh_rate_hz(&win);
             self.ivars().shared.update_refresh_rate(hz);
+            sync_weak_window_traffic_lights(&self.ivars().weak_window);
         }
 
         #[unsafe(method(windowDidMiniaturize:))]
@@ -432,6 +574,7 @@ define_class!(
                 .shared
                 .minimized
                 .store(false, Ordering::Release);
+            sync_weak_window_traffic_lights(&self.ivars().weak_window);
         }
 
         #[unsafe(method(windowDidEnterFullScreen:))]
@@ -470,6 +613,7 @@ define_class!(
             } else {
                 s.maximized.store(false, Ordering::Release);
             }
+            sync_weak_window_traffic_lights(&self.ivars().weak_window);
         }
 
         #[unsafe(method(windowDidBecomeKey:))]
@@ -486,6 +630,7 @@ define_class!(
             s.pending_inputs
                 .lock()
                 .push(InputKind::WindowFocusChanged { focused: true });
+            sync_weak_window_traffic_lights(&self.ivars().weak_window);
         }
 
         #[unsafe(method(windowDidResignKey:))]
@@ -539,15 +684,21 @@ fn create_window_delegate(
     mtm: MainThreadMarker,
     shared: Rc<MacOsWindowShared>,
     weak_view: Weak<KytrixView>,
+    weak_window: Weak<KytrixWindow>,
 ) -> Retained<KytrixWindowDelegate> {
     let alloc = mtm
         .alloc::<KytrixWindowDelegate>()
-        .set_ivars(WindowDelegateIvars { shared, weak_view });
+        .set_ivars(WindowDelegateIvars {
+            shared,
+            weak_view,
+            weak_window,
+        });
     unsafe { objc2::msg_send![super(alloc), init] }
 }
 
 struct AppearanceObserverIvars {
     shared: Rc<MacOsWindowShared>,
+    weak_window: Weak<KytrixWindow>,
 }
 
 define_class!(
@@ -570,6 +721,7 @@ define_class!(
             self.ivars()
                 .shared
                 .push_appearance_if_changed(is_system_dark_mode());
+            sync_weak_window_traffic_lights(&self.ivars().weak_window);
         }
 
         #[unsafe(method(handleAppleInterfaceThemeChanged:))]
@@ -577,6 +729,7 @@ define_class!(
             self.ivars()
                 .shared
                 .push_appearance_if_changed(is_system_dark_mode());
+            sync_weak_window_traffic_lights(&self.ivars().weak_window);
         }
     }
 );
@@ -584,10 +737,14 @@ define_class!(
 fn create_appearance_observer(
     mtm: MainThreadMarker,
     shared: Rc<MacOsWindowShared>,
+    weak_window: Weak<KytrixWindow>,
 ) -> Retained<KytrixAppearanceObserver> {
     let alloc = mtm
         .alloc::<KytrixAppearanceObserver>()
-        .set_ivars(AppearanceObserverIvars { shared });
+        .set_ivars(AppearanceObserverIvars {
+            shared,
+            weak_window,
+        });
     unsafe { objc2::msg_send![super(alloc), init] }
 }
 
@@ -639,7 +796,7 @@ fn is_on_traffic_light_button(window: &NSWindow, pt_in_window: NSPoint) -> bool 
 }
 
 pub struct MacOsWindow {
-    window: Retained<NSWindow>,
+    window: Retained<KytrixWindow>,
     view: Retained<KytrixView>,
     metal_layer: Retained<CAMetalLayer>,
     display_link_slot: Arc<DisplayLinkDrawableSlot>,
@@ -652,6 +809,7 @@ pub struct MacOsWindow {
     modifiers: Arc<Mutex<Modifiers>>,
     pending_key_ctx: Arc<Mutex<Option<(u16, bool, Modifiers)>>>,
     a11y: Rc<RefCell<Option<MacOsA11yAdapter>>>,
+    pending_titlebar_drag: Rc<Cell<Option<PendingTitlebarDrag>>>,
     chrome: ChromeLayout,
     borderless_chrome: bool,
     resizable: bool,
@@ -679,17 +837,12 @@ impl MacOsWindow {
                         f64::from(config.size.height.0.max(1.0)),
                     ),
                 );
-                let window = unsafe {
-                    let w = NSWindow::initWithContentRect_styleMask_backing_defer(
-                        NSWindow::alloc(mtm),
-                        rect,
-                        mask,
-                        NSBackingStoreType::Buffered,
-                        false,
-                    );
-                    w.setReleasedWhenClosed(false);
-                    w
+                let initial_titlebar_h = if config.borderless_chrome {
+                    f64::from(MACOS_TITLEBAR_HEIGHT)
+                } else {
+                    0.0
                 };
+                let window = create_kytrix_window(mtm, rect, mask);
                 let title = NSString::from_str(&config.title);
                 window.setTitle(&title);
                 configure_window_chrome(
@@ -698,6 +851,12 @@ impl MacOsWindow {
                     config.resizable,
                     config.dark_mode,
                 );
+                let native_min_x = measure_window_traffic_light_min_x(&window);
+                window.ivars().native_traffic_light_min_x.set(native_min_x);
+                window
+                    .ivars()
+                    .traffic_light_titlebar_height
+                    .set(initial_titlebar_h);
                 if let Some(min) = config.min_size {
                     window.setMinSize(NSSize::new(f64::from(min.width.0), f64::from(min.height.0)));
                 }
@@ -722,6 +881,7 @@ impl MacOsWindow {
                 let sys_dark = is_system_dark_mode();
                 let last_appearance = Arc::new(Mutex::new(Some(appearance_from_dark(sys_dark))));
                 let a11y: Rc<RefCell<Option<MacOsA11yAdapter>>> = Rc::new(RefCell::new(None));
+                let pending_titlebar_drag = Rc::new(Cell::new(None));
 
                 let view = create_kytrix_view(
                     mtm,
@@ -745,6 +905,7 @@ impl MacOsWindow {
                         command_held_keys: Arc::clone(&command_held_keys),
                         last_appearance: Arc::clone(&last_appearance),
                         a11y: Rc::clone(&a11y),
+                        pending_titlebar_drag: Rc::clone(&pending_titlebar_drag),
                     },
                 );
 
@@ -808,11 +969,19 @@ impl MacOsWindow {
                     display_link: RefCell::new(None),
                 });
 
-                let window_delegate =
-                    create_window_delegate(mtm, Rc::clone(&shared), Weak::from_retained(&view));
+                let window_delegate = create_window_delegate(
+                    mtm,
+                    Rc::clone(&shared),
+                    Weak::from_retained(&view),
+                    Weak::from_retained(&window),
+                );
                 window.setDelegate(Some(ProtocolObject::from_ref(&*window_delegate)));
 
-                let appearance_observer = create_appearance_observer(mtm, Rc::clone(&shared));
+                let appearance_observer = create_appearance_observer(
+                    mtm,
+                    Rc::clone(&shared),
+                    Weak::from_retained(&window),
+                );
                 let app = NSApplication::sharedApplication(mtm);
                 let obs_obj: &NSObject = &appearance_observer;
                 unsafe {
@@ -858,12 +1027,14 @@ impl MacOsWindow {
                     modifiers,
                     pending_key_ctx,
                     a11y,
+                    pending_titlebar_drag,
                     chrome: initial_chrome,
                     borderless_chrome: config.borderless_chrome,
                     resizable: config.resizable,
                     pending_reveal: true,
                 };
                 this.set_dark_mode(config.dark_mode);
+                sync_kytrix_window_traffic_lights(&this.window);
                 this
             })
     }
@@ -994,7 +1165,23 @@ impl MacOsWindow {
         }
     }
 
+    pub(crate) fn kytrix_window(&self) -> &KytrixWindow {
+        &self.window
+    }
+
+    pub fn traffic_light_inset_left(&self) -> f32 {
+        measure_window_traffic_light_inset_left(
+            &self.window,
+            self.window.ivars().native_traffic_light_min_x.get(),
+        )
+    }
+
     pub fn set_chrome_layout(&mut self, chrome: ChromeLayout) {
+        if self.borderless_chrome && chrome.titlebar_height > 0 {
+            let logical_h =
+                f64::from(chrome.titlebar_height) / f64::from(self.scale_factor().value().max(1.0));
+            set_kytrix_window_titlebar_height(&self.window, logical_h);
+        }
         self.chrome = chrome;
     }
 
@@ -1138,21 +1325,24 @@ impl MacOsWindow {
                 false
             }
             NSEventType::LeftMouseDown => {
+                self.pending_titlebar_drag.set(None);
                 let (pt_cocoa, position) = self.pointer_pos(ev);
                 if self.borderless_chrome && is_on_traffic_light_button(&self.window, pt_cocoa) {
                     return false;
                 }
                 if is_in_drag_region(position, self.scale_factor().value(), &self.chrome) {
-                    if ev.clickCount() == 2 {
-                        perform_titlebar_double_click(&self.window, self.resizable);
-                    } else if ev.windowNumber() != 0 {
-                        self.window.performWindowDragWithEvent(ev);
-                    }
-                    true
+                    let action = if ev.clickCount() == 2 {
+                        PendingTitlebarDrag::DoubleClick {
+                            resizable: self.resizable,
+                        }
+                    } else {
+                        PendingTitlebarDrag::WindowDrag
+                    };
+                    self.pending_titlebar_drag.set(Some(action));
                 } else {
                     self.push_pointer_button(true, position, PointerButton::Primary, 1, modifiers);
-                    false
                 }
+                false
             }
             NSEventType::LeftMouseUp => {
                 let (_, position) = self.pointer_pos(ev);
@@ -1362,6 +1552,9 @@ impl PlatformHost for MacOsWindowHost {
     fn uses_macos_chrome(&self) -> bool {
         true
     }
+    fn macos_traffic_light_inset(&self) -> f32 {
+        self.window.traffic_light_inset_left()
+    }
     fn dispatcher(&self) -> Dispatcher {
         self.dispatcher.clone()
     }
@@ -1566,6 +1759,9 @@ impl PlatformHost for MacOsHost {
     }
     fn uses_macos_chrome(&self) -> bool {
         self.window.uses_macos_chrome()
+    }
+    fn macos_traffic_light_inset(&self) -> f32 {
+        self.window.macos_traffic_light_inset()
     }
     fn dispatcher(&self) -> Dispatcher {
         self.window.dispatcher()

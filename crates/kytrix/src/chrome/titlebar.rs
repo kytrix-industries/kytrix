@@ -21,6 +21,7 @@ use ui::{
 
 pub const TITLEBAR_HEIGHT: f32 = 40.0;
 pub const TITLEBAR_INSET_X_PX: f32 = 4.0;
+pub const TITLEBAR_MACOS_MIN_INSET_X_PX: u16 = 72;
 pub const TITLEBAR_TRIGGER_HEIGHT: f32 = ControlSize::Md.height().0;
 const TITLEBAR_WIN_BTN_W: f32 = 38.0;
 
@@ -42,7 +43,7 @@ pub struct TitleBarState {
     pub total_venues: usize,
     pub update_badge: Option<SmolStr>,
     pub is_maximized: bool,
-    pub macos_insets: bool,
+    pub macos_traffic_light_inset: Option<u16>,
     pub workspaces_open: bool,
     pub venues_open: bool,
     pub settings_open: bool,
@@ -241,30 +242,23 @@ impl TitleBar {
 
         let theme_changed = prev.as_ref().is_none_or(|old| old.theme != theme.config);
         let locale_changed = prev.as_ref().is_none_or(|old| old.locale != tr.locale());
-        let insets_changed = prev
-            .as_ref()
-            .is_none_or(|old| old.state.macos_insets != state.macos_insets);
+        let insets_changed = prev.as_ref().is_none_or(|old| {
+            old.state.macos_traffic_light_inset != state.macos_traffic_light_inset
+        });
+        let is_macos = state.macos_traffic_light_inset.is_some();
 
         if theme_changed {
             ctx.set_visual_style(self.root, VisualStyle::default());
         }
 
         if insets_changed {
-            let left_pad = if state.macos_insets {
-                78.0
-            } else {
-                TITLEBAR_INSET_X_PX
-            };
-            let right_pad = if state.macos_insets {
-                TITLEBAR_INSET_X_PX
-            } else {
-                0.0
-            };
-            let right_gap = if state.macos_insets {
-                theme.spacing.xs
-            } else {
-                px(0.0)
-            };
+            let left_pad = state
+                .macos_traffic_light_inset
+                .map_or(TITLEBAR_INSET_X_PX, |inset| {
+                    f32::from(inset.max(TITLEBAR_MACOS_MIN_INSET_X_PX))
+                });
+            let right_pad = if is_macos { TITLEBAR_INSET_X_PX } else { 0.0 };
+            let right_gap = if is_macos { theme.spacing.xs } else { px(0.0) };
             ctx.set_layout_style(
                 self.left_cluster,
                 LayoutStyle::default()
@@ -334,7 +328,7 @@ impl TitleBar {
                     self.right_cluster,
                     theme,
                     badge,
-                    state.macos_insets,
+                    is_macos,
                     &self.actions,
                 );
             }
@@ -347,7 +341,7 @@ impl TitleBar {
                 .mount_with(&mut ctx, self.right_cluster, move || {
                     q_settings.borrow_mut().push(TitleBarAction::OpenSettings);
                 });
-            if !state.macos_insets {
+            if !is_macos {
                 ctx.set_layout_style(
                     settings_btn.root(),
                     LayoutStyle::default()
@@ -361,7 +355,7 @@ impl TitleBar {
             }
             self.settings_button = Some(settings_btn);
 
-            if !state.macos_insets {
+            if !is_macos {
                 let win_controls = ctx.mount_box(
                     self.right_cluster,
                     LayoutStyle::default()
@@ -692,8 +686,8 @@ mod tests {
     };
 
     use super::{
-        TITLEBAR_HEIGHT, TITLEBAR_INSET_X_PX, TITLEBAR_TRIGGER_HEIGHT, TITLEBAR_WIN_BTN_W,
-        TitleBar, TitleBarState,
+        TITLEBAR_HEIGHT, TITLEBAR_INSET_X_PX, TITLEBAR_MACOS_MIN_INSET_X_PX,
+        TITLEBAR_TRIGGER_HEIGHT, TITLEBAR_WIN_BTN_W, TitleBar, TitleBarState,
     };
     use crate::brand::BrandAsset;
 
@@ -734,21 +728,27 @@ mod tests {
         };
 
         let cases = [
-            ("win_default", "Workspace 1", None, false),
+            ("win_default", "Workspace 1", None, None),
             (
                 "win_long_ws",
                 "Very Long Workspace Name For Centering Verification",
                 None,
-                false,
+                None,
             ),
-            ("win_update_badge", "W1", Some("v0.2.0"), false),
-            ("macos_default", "Workspace 1", None, true),
+            ("win_update_badge", "W1", Some("v0.2.0"), None),
+            (
+                "macos_default",
+                "Workspace 1",
+                None,
+                Some(TITLEBAR_MACOS_MIN_INSET_X_PX),
+            ),
             (
                 "macos_long_ws_badge",
                 "Very Long Workspace Name For Centering Verification",
                 Some("v0.2.0"),
-                true,
+                Some(TITLEBAR_MACOS_MIN_INSET_X_PX),
             ),
+            ("macos_tahoe_wide_inset", "Workspace 1", None, Some(88)),
         ];
 
         let brand_ids: Vec<_> = BrandAsset::ALL
@@ -768,14 +768,15 @@ mod tests {
                 win.resize(LogicalSize::new(px(width), px(TITLEBAR_HEIGHT)), scale);
             }
             for tr in [&tr_en, &tr_zh] {
-                for (label, ws_name, badge, macos_insets) in cases {
+                for (label, ws_name, badge, macos_traffic_light_inset) in cases {
+                    let is_macos = macos_traffic_light_inset.is_some();
                     let state = TitleBarState {
                         active_workspace_name: SmolStr::new(ws_name),
                         loaded_venues: 2,
                         total_venues: 6,
                         update_badge: badge.map(SmolStr::new),
                         is_maximized: false,
-                        macos_insets,
+                        macos_traffic_light_inset,
                         workspaces_open: false,
                         venues_open: false,
                         settings_open: false,
@@ -807,11 +808,10 @@ mod tests {
                         "{label}@{width}x{scale_val}: ws rest surface must match Control"
                     );
                     let ws_rect = win.node_geometry(ws_node).expect("ws geom").world_rect;
-                    let expected_left = if macos_insets {
-                        78.0
-                    } else {
-                        TITLEBAR_INSET_X_PX
-                    };
+                    let expected_left = macos_traffic_light_inset
+                        .map_or(TITLEBAR_INSET_X_PX, |inset| {
+                            f32::from(inset.max(TITLEBAR_MACOS_MIN_INSET_X_PX))
+                        });
                     assert!(
                         (ws_rect.origin.x.0 - expected_left).abs() <= 1.0,
                         "{label}@{width}x{scale_val}: ws left={} expected={expected_left}",
@@ -848,7 +848,7 @@ mod tests {
                             && (ws_chevron_rect.size.height.0 - 12.0).abs() <= tol,
                         "{label}@{width}x{scale_val}: ws chevron must be 12x12, got {ws_chevron_rect:?}"
                     );
-                    if !macos_insets {
+                    if !is_macos {
                         let tb_dev = win.snapped_device_rect(bar.root_node()).expect("tb dev");
                         let ws_dev = win.snapped_device_rect(ws_node).expect("ws dev");
                         let dev_left = ws_dev[0] - tb_dev[0];
@@ -874,7 +874,7 @@ mod tests {
                             );
                         }
                     }
-                    if macos_insets {
+                    if is_macos {
                         let settings_rect = win
                             .node_geometry(bar.settings_button_node().expect("settings"))
                             .expect("settings geom")
@@ -966,7 +966,7 @@ mod tests {
             total_venues: 6,
             update_badge: None,
             is_maximized: false,
-            macos_insets: false,
+            macos_traffic_light_inset: None,
             workspaces_open: true,
             venues_open: true,
             settings_open: false,

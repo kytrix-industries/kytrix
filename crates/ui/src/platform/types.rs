@@ -41,6 +41,9 @@ pub(crate) trait PlatformHost {
     fn is_minimized(&self) -> bool;
     fn close_requested(&self) -> bool;
     fn uses_macos_chrome(&self) -> bool;
+    fn macos_traffic_light_inset(&self) -> f32 {
+        0.0
+    }
     fn dispatcher(&self) -> Dispatcher;
     fn take_clipboard(&mut self) -> Box<dyn Clipboard>;
     fn set_clipboard_text(&mut self, text: &str) -> Result<(), PlatformError>;

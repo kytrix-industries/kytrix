@@ -1,5 +1,5 @@
 use std::{
-    cell::RefCell,
+    cell::{Cell, RefCell},
     ops::Range,
     rc::Rc,
     sync::{
@@ -17,6 +17,7 @@ use objc2_app_kit::{
     NSAppearanceCustomization, NSAppearanceNameAqua, NSAppearanceNameDarkAqua, NSEvent,
     NSEventModifierFlags, NSEventType, NSMarkedClauseSegmentAttributeName, NSTextInputClient,
     NSUnderlineColorAttributeName, NSUnderlineStyle, NSUnderlineStyleAttributeName, NSView,
+    NSWindow,
 };
 use objc2_foundation::{
     MainThreadMarker, NSArray, NSAttributedString, NSAttributedStringKey, NSNotFound, NSNumber,
@@ -33,8 +34,9 @@ use crate::{
     math::{LogicalPoint, LogicalRect, LogicalSize, ScaleFactor, px},
     platform::macos::{
         a11y::MacOsA11yAdapter,
-        chrome::{flip_cocoa_y, flip_rect_to_cocoa},
+        chrome::{flip_cocoa_y, flip_rect_to_cocoa, perform_titlebar_double_click},
         cursor::MacOsCursorBank,
+        window::reveal_window,
     },
     style::Cursor,
 };
@@ -568,6 +570,39 @@ pub(crate) fn release_command_held_keys(
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum PendingTitlebarDrag {
+    DoubleClick { resizable: bool },
+    WindowDrag,
+}
+
+pub(crate) fn handle_view_mouse_down_with(
+    window: &NSWindow,
+    event: &NSEvent,
+    action: Option<PendingTitlebarDrag>,
+    is_key: bool,
+    activate_window: &mut dyn FnMut(&NSWindow),
+) {
+    if !event
+        .modifierFlags()
+        .contains(NSEventModifierFlags::Command)
+        && !is_key
+    {
+        activate_window(window);
+    }
+    match action {
+        Some(PendingTitlebarDrag::DoubleClick { resizable }) => {
+            perform_titlebar_double_click(window, resizable);
+        }
+        Some(PendingTitlebarDrag::WindowDrag) => {
+            if event.windowNumber() != 0 {
+                window.performWindowDragWithEvent(event);
+            }
+        }
+        None => {}
+    }
+}
+
 pub(crate) struct MacOsViewIvars {
     pub ime: Arc<Mutex<MacOsImeState>>,
     pub ime_actions: Arc<Mutex<Vec<MacOsImeAction>>>,
@@ -581,6 +616,7 @@ pub(crate) struct MacOsViewIvars {
     pub command_held_keys: Arc<Mutex<Vec<KeyCode>>>,
     pub last_appearance: Arc<Mutex<Option<Appearance>>>,
     pub a11y: Rc<RefCell<Option<MacOsA11yAdapter>>>,
+    pub pending_titlebar_drag: Rc<Cell<Option<PendingTitlebarDrag>>>,
 }
 
 define_class!(
@@ -756,6 +792,30 @@ define_class!(
         #[unsafe(method(acceptsFirstResponder))]
         fn accepts_first_responder(&self) -> bool {
             true
+        }
+
+        #[unsafe(method(mouseDownCanMoveWindow))]
+        fn mouse_down_can_move_window(&self) -> bool {
+            false
+        }
+
+        #[unsafe(method(acceptsFirstMouse:))]
+        fn accepts_first_mouse(&self, _event: Option<&NSEvent>) -> bool {
+            true
+        }
+
+        #[unsafe(method(mouseDown:))]
+        fn mouse_down(&self, event: &NSEvent) {
+            let action = self.ivars().pending_titlebar_drag.take();
+            if let Some(window) = self.window() {
+                handle_view_mouse_down_with(
+                    &window,
+                    event,
+                    action,
+                    window.isKeyWindow(),
+                    &mut reveal_window,
+                );
+            }
         }
 
         #[unsafe(method(performKeyEquivalent:))]

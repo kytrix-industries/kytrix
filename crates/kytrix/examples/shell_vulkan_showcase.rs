@@ -776,7 +776,7 @@ fn main() {
         let (win, reactive) = headless
             .window_and_reactive_mut(win_id)
             .expect("window + reactive");
-        ShellApp::mount(win, reactive, services, dispatcher, false)
+        ShellApp::mount(win, reactive, services, dispatcher, None)
     };
 
     shell.services().updater.check_now();
