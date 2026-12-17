@@ -1,3 +1,4 @@
+mod dns;
 mod error;
 mod http;
 mod hub;

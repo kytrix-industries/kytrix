@@ -16,6 +16,7 @@ use yawc::{
 };
 
 use crate::{
+    dns::LocalhostDnsResolver,
     error::TransportError,
     hub::{LifecycleBarrier, TransportPermit, TransportPolicy},
     proxy::{ProxyRouter, ResolvedProxy, ResolvedRoute, RouteKey},
@@ -198,6 +199,7 @@ pub(crate) fn build_ws_client(
         .redirect(RedirectPolicy::none())
         .retry(reqwest::retry::never())
         .no_proxy()
+        .dns_resolver(LocalhostDnsResolver)
         .user_agent(policy.user_agent.as_str());
 
     if let Some(default_headers) = headers {
