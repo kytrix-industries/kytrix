@@ -728,7 +728,12 @@ fn check_macos_metal_invariants(
                 if let TokenKind::Ident(id) = &tok.kind
                     && matches!(
                         id.as_str(),
-                        "wgpu" | "raw_window_handle" | "pollster" | "CVDisplayLink"
+                        "wgpu"
+                            | "raw_window_handle"
+                            | "pollster"
+                            | "CVDisplayLink"
+                            | "presentDrawable_atTime"
+                            | "presentAtTime"
                     )
                 {
                     violations.push(Violation {
@@ -2169,6 +2174,33 @@ mod tests {
             violations
                 .iter()
                 .all(|v| v.check == "win32-dcomp-invariants")
+        );
+    }
+
+    #[test]
+    fn check_macos_metal_invariants_rejects_banned_patterns() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let metal_dir = dir.path().join("crates/ui/src/render/metal");
+        let mac_dir = dir.path().join("crates/ui/src/platform/macos");
+        fs::create_dir_all(&metal_dir).expect("mkdir metal");
+        fs::create_dir_all(&mac_dir).expect("mkdir macos");
+        fs::write(
+            metal_dir.join("presenter.rs"),
+            "fn bad(cb: &Cmd) { cb.presentDrawable_atTime(d, 1.0); d.presentAtTime(1.0); }",
+        )
+        .expect("write presenter.rs");
+        fs::write(
+            mac_dir.join("window.rs"),
+            "fn bad() { let _ = CVDisplayLink; let _ = wgpu; }",
+        )
+        .expect("write window.rs");
+        let mut violations = Vec::new();
+        check_macos_metal_invariants(dir.path(), &mut violations).expect("run check");
+        assert_eq!(violations.len(), 4, "violations: {violations:?}");
+        assert!(
+            violations
+                .iter()
+                .all(|v| v.check == "macos-metal-invariants")
         );
     }
 }

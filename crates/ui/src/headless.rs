@@ -13455,6 +13455,7 @@ pub fn verify_metal_backend_and_seams() {
     assert!(empty_bank.try_get(0).is_err());
 
     let slot_dl = DisplayLinkDrawableSlot::new();
+    assert!(!slot_dl.is_attached());
     assert!(!slot_dl.has_pending());
     assert!(slot_dl.target_presentation_s().is_none());
     assert!(slot_dl.take().is_none());
@@ -13505,11 +13506,7 @@ pub fn verify_metal_backend_and_seams() {
     pres.set_needs_backdrop_read(true);
     pres.set_needs_backdrop_read(false);
     fn noop_present() {}
-    fn noop_sched(
-        _: &objc2::runtime::ProtocolObject<dyn objc2_quartz_core::CAMetalDrawable>,
-        _: f64,
-    ) {
-    }
+    fn noop_sched(_: &objc2::runtime::ProtocolObject<dyn objc2_quartz_core::CAMetalDrawable>) {}
     fn noop_pres_now(_: &objc2::runtime::ProtocolObject<dyn objc2_quartz_core::CAMetalDrawable>) {}
     let drawable = layer.nextDrawable().expect("drawable 1");
     slot_dl.store(drawable, 12.34);
@@ -13561,6 +13558,27 @@ pub fn verify_metal_backend_and_seams() {
     slot_dl.store(d_stale, 0.0);
     assert!(pres.acquire_with(&mut |_| None).is_none());
     assert!(pres.acquire_with(&mut |_| None).is_none());
+    let next_called = std::cell::Cell::new(0usize);
+    let mut count_next = |_: &CAMetalLayer| -> Option<
+        Retained<objc2::runtime::ProtocolObject<dyn objc2_quartz_core::CAMetalDrawable>>,
+    > {
+        next_called.set(next_called.get() + 1);
+        None
+    };
+    assert!(pres.acquire_with(&mut count_next).is_none());
+    assert_eq!(next_called.get(), 1);
+    slot_dl.set_attached(true);
+    assert!(slot_dl.is_attached());
+    assert!(pres.acquire_with(&mut count_next).is_none());
+    assert_eq!(next_called.get(), 1);
+    let d_wrong_usage = layer.nextDrawable().expect("wrong usage drawable");
+    pres.set_needs_backdrop_read(true);
+    slot_dl.store(d_wrong_usage, 1.0);
+    assert!(pres.acquire_with(&mut count_next).is_none());
+    assert_eq!(next_called.get(), 1);
+    pres.set_needs_backdrop_read(false);
+    slot_dl.set_attached(false);
+    assert!(!slot_dl.is_attached());
     let mut dummy_commits = 0usize;
     commit_and_present_with(
         false,
@@ -16040,9 +16058,32 @@ pub fn verify_macos_platform_seams() {
         .is_err()
     );
     mh.window_mut().set_in_modal_loop(false);
+    let dl_slot = mh.window().display_link_slot();
+    assert!(!dl_slot.is_attached());
+    mh.wait_for_next_frame_with_visibility(true, 1.0, &|_| false);
+    assert!(!dl_slot.is_attached());
     mh.wait_for_next_frame_with_visibility(true, 1.0, &|_| true);
+    assert!(dl_slot.is_attached());
+    let dl_ctx = crate::render::metal::device::acquire_shared_context(
+        crate::render::capacity::BackendMode::Auto,
+    )
+    .expect("metal ctx");
+    let mut dl_pres = crate::render::metal::presenter::MetalPresenter::new(
+        &dl_ctx,
+        mh.window().metal_layer(),
+        128,
+        128,
+        2.0,
+        Some(Arc::clone(&dl_slot)),
+    )
+    .expect("dl presenter");
+    dl_slot.clear();
+    assert!(dl_pres.acquire().is_none());
     mh.wait_for_next_frame_with_visibility(false, 1.0, &|_| false);
+    assert!(dl_pres.acquire().is_none());
+    drop(dl_pres);
     drop(mh);
+    assert!(!dl_slot.is_attached());
 
     struct EmptyDel;
     impl WindowDelegate for EmptyDel {

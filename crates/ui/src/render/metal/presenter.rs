@@ -1,4 +1,7 @@
-use std::sync::Arc;
+use std::sync::{
+    Arc,
+    atomic::{AtomicBool, Ordering},
+};
 
 use objc2::{rc::Retained, runtime::ProtocolObject};
 use objc2_core_foundation::{CFRetained, CGSize};
@@ -24,14 +27,24 @@ unsafe impl Send for QueuedMetalDrawable {}
 unsafe impl Sync for QueuedMetalDrawable {}
 
 pub(crate) struct DisplayLinkDrawableSlot {
+    attached: AtomicBool,
     inner: Mutex<Option<QueuedMetalDrawable>>,
 }
 
 impl DisplayLinkDrawableSlot {
     pub(crate) fn new() -> Arc<Self> {
         Arc::new(Self {
+            attached: AtomicBool::new(false),
             inner: Mutex::new(None),
         })
+    }
+
+    pub(crate) fn set_attached(&self, attached: bool) {
+        self.attached.store(attached, Ordering::Release);
+    }
+
+    pub(crate) fn is_attached(&self) -> bool {
+        self.attached.load(Ordering::Acquire)
     }
 
     pub(crate) fn store(
@@ -195,16 +208,19 @@ impl MetalPresenter {
         )
             -> Option<Retained<ProtocolObject<dyn CAMetalDrawable>>>,
     ) -> Option<Retained<ProtocolObject<dyn MTLTexture>>> {
-        if let Some(slot) = &self.display_link_slot
-            && let Some(queued) = slot.take()
-        {
-            let tex = queued.drawable.texture();
-            let size_ok =
-                tex.width() == self.active.0 as usize && tex.height() == self.active.1 as usize;
-            let usage_ok = self.framebuffer_only || !tex.isFramebufferOnly();
-            if size_ok && usage_ok {
-                self.current_drawable = Some(queued);
-                return Some(tex);
+        if let Some(slot) = &self.display_link_slot {
+            if let Some(queued) = slot.take() {
+                let tex = queued.drawable.texture();
+                let size_ok =
+                    tex.width() == self.active.0 as usize && tex.height() == self.active.1 as usize;
+                let usage_ok = self.framebuffer_only || !tex.isFramebufferOnly();
+                if size_ok && usage_ok {
+                    self.current_drawable = Some(queued);
+                    return Some(tex);
+                }
+            }
+            if slot.is_attached() {
+                return None;
             }
         }
         let drawable = next_drawable(&self.layer)?;
@@ -227,14 +243,10 @@ impl MetalPresenter {
             queued,
             &mut || cmd_buf.commit(),
             &mut || cmd_buf.waitUntilScheduled(),
-            &mut |drawable, target_s| {
+            &mut |drawable| {
                 let mtl_drawable: &ProtocolObject<dyn MTLDrawable> =
                     ProtocolObject::from_ref(drawable);
-                if target_s > 0.0 {
-                    cmd_buf.presentDrawable_atTime(mtl_drawable, target_s);
-                } else {
-                    cmd_buf.presentDrawable(mtl_drawable);
-                }
+                cmd_buf.presentDrawable(mtl_drawable);
             },
             &mut |drawable| {
                 let mtl_drawable: &ProtocolObject<dyn MTLDrawable> =
@@ -258,7 +270,7 @@ pub(crate) fn commit_and_present_with(
     queued: Option<QueuedMetalDrawable>,
     commit: &mut dyn FnMut(),
     wait_scheduled: &mut dyn FnMut(),
-    schedule_present: &mut dyn FnMut(&ProtocolObject<dyn CAMetalDrawable>, f64),
+    schedule_present: &mut dyn FnMut(&ProtocolObject<dyn CAMetalDrawable>),
     present_now: &mut dyn FnMut(&ProtocolObject<dyn CAMetalDrawable>),
 ) {
     match queued {
@@ -268,7 +280,7 @@ pub(crate) fn commit_and_present_with(
             present_now(&q.drawable);
         }
         Some(q) => {
-            schedule_present(&q.drawable, q.target_presentation_s);
+            schedule_present(&q.drawable);
             commit();
         }
         None => {

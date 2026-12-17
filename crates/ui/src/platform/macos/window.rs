@@ -883,6 +883,7 @@ impl MacOsWindow {
         unsafe {
             link.addToRunLoop_forMode(&NSRunLoop::mainRunLoop(), NSRunLoopCommonModes);
         }
+        self.display_link_slot.set_attached(true);
         *self.shared.display_link.borrow_mut() = Some(link);
         self.display_link_delegate = Some(delegate);
     }
@@ -1105,23 +1106,28 @@ impl MacOsWindow {
         }
     }
 
-    pub(crate) fn handle_ns_event_with(
-        &mut self,
-        ev: &NSEvent,
-        interpret_keys: &mut dyn FnMut(&KytrixView, &NSEvent),
-    ) -> bool {
+    fn pointer_pos(&self, ev: &NSEvent) -> (NSPoint, LogicalPoint) {
         let size = self.size();
         let pt_cocoa = ev.locationInWindow();
         let position = LogicalPoint::new(
             px(pt_cocoa.x as f32),
             px(flip_cocoa_y(pt_cocoa.y, f64::from(size.height.0))),
         );
+        (pt_cocoa, position)
+    }
+
+    pub(crate) fn handle_ns_event_with(
+        &mut self,
+        ev: &NSEvent,
+        interpret_keys: &mut dyn FnMut(&KytrixView, &NSEvent),
+    ) -> bool {
         let modifiers = translate_macos_modifiers(ev.modifierFlags());
         match ev.r#type() {
             NSEventType::MouseMoved
             | NSEventType::LeftMouseDragged
             | NSEventType::RightMouseDragged
             | NSEventType::OtherMouseDragged => {
+                let (_, position) = self.pointer_pos(ev);
                 self.shared
                     .pending_inputs
                     .lock()
@@ -1132,6 +1138,7 @@ impl MacOsWindow {
                 false
             }
             NSEventType::LeftMouseDown => {
+                let (pt_cocoa, position) = self.pointer_pos(ev);
                 if self.borderless_chrome && is_on_traffic_light_button(&self.window, pt_cocoa) {
                     return false;
                 }
@@ -1148,24 +1155,29 @@ impl MacOsWindow {
                 }
             }
             NSEventType::LeftMouseUp => {
+                let (_, position) = self.pointer_pos(ev);
                 self.push_pointer_button(false, position, PointerButton::Primary, 1, modifiers);
                 false
             }
             NSEventType::RightMouseDown => {
+                let (_, position) = self.pointer_pos(ev);
                 self.push_pointer_button(true, position, PointerButton::Secondary, 2, modifiers);
                 false
             }
             NSEventType::RightMouseUp => {
+                let (_, position) = self.pointer_pos(ev);
                 self.push_pointer_button(false, position, PointerButton::Secondary, 2, modifiers);
                 false
             }
             NSEventType::OtherMouseDown | NSEventType::OtherMouseUp => {
+                let (_, position) = self.pointer_pos(ev);
                 let down = ev.r#type() == NSEventType::OtherMouseDown;
                 let (button, mask) = translate_other_mouse_button(ev.buttonNumber());
                 self.push_pointer_button(down, position, button, mask, modifiers);
                 false
             }
             NSEventType::ScrollWheel => {
+                let (_, position) = self.pointer_pos(ev);
                 if let Some(delta) = normalize_macos_wheel(
                     ev.hasPreciseScrollingDeltas(),
                     ev.scrollingDeltaX(),
@@ -1277,6 +1289,8 @@ impl MacOsWindow {
     pub(crate) fn drop_with(&mut self, mtm: Option<MainThreadMarker>) {
         if let Some(link) = self.shared.display_link.borrow_mut().take() {
             link.invalidate();
+            self.display_link_slot.set_attached(false);
+            self.display_link_slot.clear();
         }
         self.window.setDelegate(None);
         drop(self.window_delegate.take());
@@ -1514,14 +1528,20 @@ impl MacOsHost {
         if active && is_visible(&self.window.window.window) {
             self.window.window.attach_display_link();
         }
+        let wait_ms = if active && self.window.window.display_link_slot.is_attached() {
+            let period_ms = (1000.0 / self.window.window.refresh_rate_hz()).clamp(1.0, 42.0);
+            timeout_ms.max(period_ms)
+        } else {
+            timeout_ms
+        };
         self.event_loop.wait_for_next_frame_with(
             active,
-            timeout_ms,
+            wait_ms,
             &|| self.window.window.has_display_link_drawable(),
             &|| self.window.window.close_requested(),
             &|paused| self.window.window.set_display_link_paused(paused),
         );
-        self.window.wait_for_next_frame(active, timeout_ms);
+        self.window.wait_for_next_frame(active, wait_ms);
     }
 }
 
