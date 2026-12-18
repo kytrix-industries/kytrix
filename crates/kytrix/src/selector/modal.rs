@@ -3,9 +3,15 @@ use std::sync::{
     atomic::{AtomicU64, Ordering},
 };
 
+use config::schema::NetworkSettings;
 use i18n::{locale::Locale, translate::Translate};
-use market_model::{instrument::InstrumentKind, venue::CapabilityId};
+use market_model::{
+    error::VenueLoadState,
+    instrument::InstrumentKind,
+    venue::{CapabilityId, VenueId},
+};
 use smol_str::SmolStr;
+use tokio::sync::watch;
 use ui::{
     app::Window,
     event::KeyCode,
@@ -20,7 +26,11 @@ use widget::{
 
 use crate::{
     app::services::ShellServices,
-    selector::{prediction::PredictionSelector, trading::TradingSelector},
+    selector::{
+        prediction::PredictionSelector,
+        trading::{TradingSelector, snapshot_venue_states},
+        venue_connect::SelectorShellRequest,
+    },
 };
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
@@ -63,6 +73,13 @@ impl ActiveSelector {
         }
     }
 
+    fn drain_shell_requests(&mut self) -> Vec<SelectorShellRequest> {
+        match self {
+            Self::Trading(sel) => sel.drain_shell_requests(),
+            Self::Prediction(sel) => sel.drain_shell_requests(),
+        }
+    }
+
     fn cancel(&mut self) {
         match self {
             Self::Trading(sel) => sel.cancel(),
@@ -83,7 +100,12 @@ pub struct InstrumentSelectorModal {
     generation: u64,
     active_generation: Arc<AtomicU64>,
     pending_unmount: Vec<PopupId>,
+    pending_shell_requests: Vec<SelectorShellRequest>,
+    venue_states_rx: Option<watch::Receiver<Arc<[(VenueId, VenueLoadState)]>>>,
+    catalog_gen_rx: Option<watch::Receiver<u64>>,
     last_catalog_gen: u64,
+    last_venue_states: [(VenueLoadState, bool); VenueId::ALL.len()],
+    last_network: Option<NetworkSettings>,
     last_locale: Option<Locale>,
     last_theme_config: Option<ThemeConfig>,
     last_viewport: LogicalSize,
@@ -103,7 +125,12 @@ impl InstrumentSelectorModal {
             generation: 0,
             active_generation: Arc::new(AtomicU64::new(0)),
             pending_unmount: Vec::new(),
+            pending_shell_requests: Vec::new(),
+            venue_states_rx: None,
+            catalog_gen_rx: None,
             last_catalog_gen: 0,
+            last_venue_states: std::array::from_fn(|_| (VenueLoadState::Unloaded, false)),
+            last_network: None,
             last_locale: None,
             last_theme_config: None,
             last_viewport: LogicalSize::ZERO,
@@ -123,8 +150,14 @@ impl InstrumentSelectorModal {
         let my_gen = self.generation;
         self.active_generation.store(my_gen, Ordering::Release);
 
+        self.venue_states_rx = Some(services.venue_directory.subscribe_states());
+        self.catalog_gen_rx = Some(services.catalog.subscribe_generation());
+        let venue_states = snapshot_venue_states(services.venue_directory.as_ref());
         let catalog = services.catalog.snapshot();
+        let network = services.config.current().network.clone();
         self.last_catalog_gen = catalog.generation();
+        self.last_venue_states = venue_states.clone();
+        self.last_network = Some(network.clone());
         self.last_locale = Some(tr.locale());
         self.last_ai_model_id = services.ai_translator.loaded_model_id();
 
@@ -132,12 +165,17 @@ impl InstrumentSelectorModal {
             SelectorKind::Prediction => ActiveSelector::Prediction(Box::new(
                 PredictionSelector::new(request, services, callback),
             )),
-            SelectorKind::Trading => ActiveSelector::Trading(Box::new(TradingSelector::new(
-                request,
-                catalog,
-                tr.clone(),
-                callback,
-            ))),
+            SelectorKind::Trading => {
+                ActiveSelector::Trading(Box::new(TradingSelector::new_with_states(
+                    request,
+                    catalog,
+                    Arc::clone(&services.venue_directory),
+                    venue_states,
+                    network,
+                    tr.clone(),
+                    callback,
+                )))
+            }
         };
         self.active = Some(selector);
 
@@ -162,12 +200,24 @@ impl InstrumentSelectorModal {
 
     pub fn close(&mut self) {
         self.active_generation.store(0, Ordering::Release);
+        self.venue_states_rx = None;
+        self.catalog_gen_rx = None;
         if let Some(mut active) = self.active.take() {
+            self.pending_shell_requests
+                .extend(active.drain_shell_requests());
             active.cancel();
             if let Some(pid) = active.mounted_overlay() {
                 self.pending_unmount.push(pid);
             }
         }
+    }
+
+    pub fn drain_shell_requests(&mut self) -> Vec<SelectorShellRequest> {
+        if let Some(active) = self.active.as_mut() {
+            self.pending_shell_requests
+                .extend(active.drain_shell_requests());
+        }
+        std::mem::take(&mut self.pending_shell_requests)
     }
 
     pub fn handle_key(&mut self, code: KeyCode) -> bool {
@@ -199,8 +249,29 @@ impl InstrumentSelectorModal {
             return;
         }
 
+        let venue_states_changed = self
+            .venue_states_rx
+            .as_mut()
+            .is_some_and(|rx| rx.has_changed().unwrap_or(false));
+        if venue_states_changed && let Some(rx) = &mut self.venue_states_rx {
+            let _ = rx.borrow_and_update();
+        }
+
+        let catalog_rx_changed = self
+            .catalog_gen_rx
+            .as_mut()
+            .is_some_and(|rx| rx.has_changed().unwrap_or(false));
+        if catalog_rx_changed && let Some(rx) = &mut self.catalog_gen_rx {
+            let _ = rx.borrow_and_update();
+        }
+
+        let venue_states = snapshot_venue_states(services.venue_directory.as_ref());
         let catalog = services.catalog.snapshot();
         let catalog_gen = catalog.generation();
+        let states_changed = venue_states != self.last_venue_states;
+        let network = services.config.current().network.clone();
+        let network_changed = self.last_network.as_ref() != Some(&network);
+
         let locale = tr.locale();
         let theme_cfg = theme.config;
         let viewport = window.viewport();
@@ -211,11 +282,22 @@ impl InstrumentSelectorModal {
             || self.last_viewport != viewport
             || self.last_ai_model_id != ai_model_id;
 
-        if catalog_gen != self.last_catalog_gen {
+        if catalog_gen != self.last_catalog_gen
+            || catalog_rx_changed
+            || venue_states_changed
+            || states_changed
+            || network_changed
+        {
             self.last_catalog_gen = catalog_gen;
+            self.last_venue_states = venue_states.clone();
+            self.last_network = Some(network.clone());
             match self.active.as_mut() {
-                Some(ActiveSelector::Trading(sel)) => sel.update_catalog(catalog),
-                Some(ActiveSelector::Prediction(sel)) => sel.update_catalog(services),
+                Some(ActiveSelector::Trading(sel)) => {
+                    sel.sync_venue_states_with_snapshot(catalog, venue_states, network);
+                }
+                Some(ActiveSelector::Prediction(sel)) => {
+                    sel.sync_venue_states_with_snapshot(services, venue_states, network);
+                }
                 None => {}
             }
             needs_rebuild = true;
@@ -226,19 +308,27 @@ impl InstrumentSelectorModal {
                 if sel.drain_ui_actions() {
                     needs_rebuild = true;
                 }
+                self.pending_shell_requests
+                    .extend(sel.drain_shell_requests());
             }
             Some(ActiveSelector::Prediction(sel)) => {
                 if sel.tick(services, tr, dt_s) {
                     needs_rebuild = true;
                 }
+                self.pending_shell_requests
+                    .extend(sel.drain_shell_requests());
             }
             None => {}
         }
 
         if self.active.as_ref().is_some_and(ActiveSelector::is_closed) {
             if let Some(mut active) = self.active.take() {
+                self.pending_shell_requests
+                    .extend(active.drain_shell_requests());
                 active.unmount_animated(window, theme);
             }
+            self.venue_states_rx = None;
+            self.catalog_gen_rx = None;
             self.active_generation.store(0, Ordering::Release);
             return;
         }
@@ -263,7 +353,9 @@ impl InstrumentSelectorModal {
         self.last_theme_config = Some(theme.config);
         self.last_viewport = window.viewport();
         self.last_ai_model_id = services.ai_translator.loaded_model_id();
+        self.last_venue_states = snapshot_venue_states(services.venue_directory.as_ref());
         self.last_catalog_gen = services.catalog.snapshot().generation();
+        self.last_network = Some(services.config.current().network.clone());
 
         match self.active.as_mut() {
             Some(ActiveSelector::Trading(sel)) => sel.rebuild(window, theme, tr),

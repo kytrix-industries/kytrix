@@ -1,7 +1,4 @@
-use std::{
-    rc::Rc,
-    sync::{Arc, mpsc::Sender},
-};
+use std::sync::{Arc, mpsc::Sender};
 
 use config::schema::{
     AppConfig, BinanceSpotHttpOrigin, BinanceSpotWsOrigin, LongbridgeRegion, OkxRegion,
@@ -11,24 +8,21 @@ use smol_str::SmolStr;
 use ui::{
     controls::{
         button::{Button, ButtonTone},
-        feedback::{AlertBanner, AlertTone, Badge, BadgeTone},
-        forms::{FormField, SectionCard, SettingRow},
-        input::SecretInput,
-        overlay::{ConfirmDialog, ModalHandle, ModalPreset, ModalShell},
+        feedback::{Badge, BadgeTone},
+        forms::{SectionCard, SettingRow},
+        overlay::{ConfirmDialog, ModalHandle},
         select::{Select, SelectOption},
     },
-    interaction::{EventPhase, Propagation, RoutedEvent},
     kit::{context::UiContext, icon::IconName, surface::Separator},
     math::px,
     style::{LayoutStyle, VisualStyle},
     theme::{ControlSize, TextRole},
     tree::NodeId,
 };
-use zeroize::Zeroizing;
 
 use super::modal::{
-    ActionQueue, AsyncResult, FocusRegistry, FocusedField, SettingsAction, SettingsContext,
-    SettingsEvent, SubModal, push_action, strip_html_paragraph,
+    ActionQueue, AsyncResult, SettingsAction, SettingsContext, SettingsEvent, SubModal,
+    push_action, strip_html_paragraph,
 };
 
 #[derive(Clone, Debug)]
@@ -38,34 +32,8 @@ pub enum VenueAction {
     SetOkxRegion(OkxRegion),
     SetLongbridgeRegion(LongbridgeRegion),
     OpenEditLongbridgeCredentials,
-    LbDraftAppKey(SmolStr),
-    LbDraftAppSecret(SmolStr),
-    LbDraftAccessToken(SmolStr),
-    SaveLongbridgeCredentials,
     RequestClearLongbridgeCredentials,
     ConfirmClearLongbridgeCredentials,
-}
-
-pub struct LongbridgeCredentialsDraft {
-    pub app_key: Zeroizing<String>,
-    pub app_secret: Zeroizing<String>,
-    pub access_token: Zeroizing<String>,
-    pub loading: bool,
-    pub saving: bool,
-    pub error: Option<SmolStr>,
-}
-
-impl Default for LongbridgeCredentialsDraft {
-    fn default() -> Self {
-        Self {
-            app_key: Zeroizing::new(String::new()),
-            app_secret: Zeroizing::new(String::new()),
-            access_token: Zeroizing::new(String::new()),
-            loading: false,
-            saving: false,
-            error: None,
-        }
-    }
 }
 
 pub(super) fn apply_action(
@@ -121,141 +89,7 @@ pub(super) fn apply_action(
             Ok(())
         }
         VenueAction::OpenEditLongbridgeCredentials => {
-            let has_existing = ctx
-                .services
-                .config
-                .current()
-                .venues
-                .longbridge_has_credentials;
-            *sub_modal = Some(SubModal::LongbridgeCredentials(
-                LongbridgeCredentialsDraft {
-                    loading: has_existing,
-                    ..LongbridgeCredentialsDraft::default()
-                },
-            ));
-            if has_existing {
-                let secrets = Arc::clone(&ctx.services.secrets);
-                let tx = async_tx.clone();
-                ctx.services.runtime.spawn(async move {
-                    let app_key = secrets
-                        .get(&venue_longbridge::credentials::app_key_secret_key())
-                        .await
-                        .ok()
-                        .flatten();
-                    let app_secret = secrets
-                        .get(&venue_longbridge::credentials::app_secret_secret_key())
-                        .await
-                        .ok()
-                        .flatten();
-                    let access_token = secrets
-                        .get(&venue_longbridge::credentials::access_token_secret_key())
-                        .await
-                        .ok()
-                        .flatten();
-                    let _ = tx.send(AsyncResult::LongbridgeSecretsLoaded {
-                        app_key,
-                        app_secret,
-                        access_token,
-                    });
-                });
-            }
-            Ok(())
-        }
-        VenueAction::LbDraftAppKey(val) => {
-            if let Some(SubModal::LongbridgeCredentials(draft)) = sub_modal {
-                draft.app_key = Zeroizing::new(val.to_string());
-                draft.error = None;
-            }
-            Ok(())
-        }
-        VenueAction::LbDraftAppSecret(val) => {
-            if let Some(SubModal::LongbridgeCredentials(draft)) = sub_modal {
-                draft.app_secret = Zeroizing::new(val.to_string());
-                draft.error = None;
-            }
-            Ok(())
-        }
-        VenueAction::LbDraftAccessToken(val) => {
-            if let Some(SubModal::LongbridgeCredentials(draft)) = sub_modal {
-                draft.access_token = Zeroizing::new(val.to_string());
-                draft.error = None;
-            }
-            Ok(())
-        }
-        VenueAction::SaveLongbridgeCredentials => {
-            let Some(SubModal::LongbridgeCredentials(draft)) = sub_modal else {
-                return Ok(());
-            };
-            if draft.saving {
-                return Ok(());
-            }
-            let app_key = draft.app_key.trim().to_owned();
-            if app_key.is_empty() {
-                draft.error = Some(
-                    ctx.tr
-                        .text("settings_ui.market_participants.app_key_required"),
-                );
-                return Ok(());
-            }
-            let app_secret = draft.app_secret.trim().to_owned();
-            if app_secret.is_empty() {
-                draft.error = Some(
-                    ctx.tr
-                        .text("settings_ui.market_participants.app_secret_required"),
-                );
-                return Ok(());
-            }
-            let access_token = draft.access_token.trim().to_owned();
-            if access_token.is_empty() {
-                draft.error = Some(
-                    ctx.tr
-                        .text("settings_ui.market_participants.access_token_required"),
-                );
-                return Ok(());
-            }
-            draft.saving = true;
-            draft.error = None;
-
-            let secrets = Arc::clone(&ctx.services.secrets);
-            let config = Arc::clone(&ctx.services.config);
-            let tx = async_tx.clone();
-            ctx.services.runtime.spawn(async move {
-                let save_result: Result<(), SmolStr> = async {
-                    secrets
-                        .set(
-                            &venue_longbridge::credentials::app_key_secret_key(),
-                            Zeroizing::new(app_key),
-                        )
-                        .await
-                        .map_err(|err| SmolStr::new(err.to_string()))?;
-                    secrets
-                        .set(
-                            &venue_longbridge::credentials::app_secret_secret_key(),
-                            Zeroizing::new(app_secret),
-                        )
-                        .await
-                        .map_err(|err| SmolStr::new(err.to_string()))?;
-                    secrets
-                        .set(
-                            &venue_longbridge::credentials::access_token_secret_key(),
-                            Zeroizing::new(access_token),
-                        )
-                        .await
-                        .map_err(|err| SmolStr::new(err.to_string()))?;
-                    config
-                        .update(|cfg| {
-                            cfg.venues.longbridge_has_credentials = true;
-                            Ok(())
-                        })
-                        .map_err(|err| SmolStr::new(err.to_string()))?;
-                    config.bump_venue_credentials();
-                    Ok(())
-                }
-                .await;
-                let _ = tx.send(AsyncResult::LongbridgeCredentialsSaved {
-                    error: save_result.err(),
-                });
-            });
+            events.push(SettingsEvent::OpenLongbridgeCredentials);
             Ok(())
         }
         VenueAction::RequestClearLongbridgeCredentials => {
@@ -543,125 +377,6 @@ pub(super) fn mount_venues(
     }
 }
 
-pub(super) fn mount_longbridge_editor_dialog(
-    ui: &mut UiContext<'_>,
-    draft: &LongbridgeCredentialsDraft,
-    ctx: &SettingsContext<'_>,
-    focus: &mut FocusRegistry,
-    actions: &ActionQueue,
-) -> ModalHandle {
-    let tr = ctx.tr;
-    let dismiss_actions = actions.clone();
-    let handle =
-        ModalShell::new(tr.text("settings_ui.market_participants.longbridge_credentials_title"))
-            .preset(ModalPreset::Form)
-            .width(px(520.0))
-            .dismissible(!draft.saving)
-            .show_close_button(!draft.saving)
-            .show_footer(true)
-            .mount(
-                ui,
-                Some(Box::new(move |_, _| {
-                    push_action(&dismiss_actions, SettingsAction::DismissSubModal);
-                })),
-            );
-    let footer = handle.footer().expect("longbridge editor footer");
-    mount_longbridge_editor_contents(ui, handle.body(), footer, draft, ctx, focus, actions);
-    handle
-}
-
-pub(super) fn mount_longbridge_editor_contents(
-    ui: &mut UiContext<'_>,
-    body: NodeId,
-    footer: NodeId,
-    draft: &LongbridgeCredentialsDraft,
-    ctx: &SettingsContext<'_>,
-    focus: &mut FocusRegistry,
-    actions: &ActionQueue,
-) {
-    let tr = ctx.tr;
-
-    if draft.loading {
-        ui.mount_text(
-            body,
-            tr.text("common.loading"),
-            TextRole::Meta,
-            ui.theme.palette.text_muted,
-            LayoutStyle::default(),
-        );
-    }
-
-    if let Some(err) = &draft.error {
-        AlertBanner::new(err.clone(), AlertTone::Danger).mount(ui, body);
-    }
-
-    mount_credential_secret_field(
-        ui,
-        body,
-        CredentialSecretSpec {
-            label: tr.text("settings_ui.market_participants.app_key"),
-            field: FocusedField::LongbridgeAppKey,
-            value: draft.app_key.as_str(),
-            placeholder: tr.text("settings_ui.market_participants.enter_app_key"),
-            loading: draft.loading,
-        },
-        focus,
-        actions,
-        |v| SettingsAction::Venue(VenueAction::LbDraftAppKey(v)),
-    );
-
-    mount_credential_secret_field(
-        ui,
-        body,
-        CredentialSecretSpec {
-            label: tr.text("settings_ui.market_participants.app_secret"),
-            field: FocusedField::LongbridgeAppSecret,
-            value: draft.app_secret.as_str(),
-            placeholder: tr.text("settings_ui.market_participants.enter_app_secret"),
-            loading: draft.loading,
-        },
-        focus,
-        actions,
-        |v| SettingsAction::Venue(VenueAction::LbDraftAppSecret(v)),
-    );
-
-    mount_credential_secret_field(
-        ui,
-        body,
-        CredentialSecretSpec {
-            label: tr.text("settings_ui.market_participants.access_token"),
-            field: FocusedField::LongbridgeAccessToken,
-            value: draft.access_token.as_str(),
-            placeholder: tr.text("settings_ui.market_participants.enter_access_token"),
-            loading: draft.loading,
-        },
-        focus,
-        actions,
-        |v| SettingsAction::Venue(VenueAction::LbDraftAccessToken(v)),
-    );
-
-    let cancel_actions = actions.clone();
-    Button::new(tr.text("common.cancel"))
-        .tone(ButtonTone::Default)
-        .size(ControlSize::Sm)
-        .disabled(draft.saving)
-        .mount_with(ui, footer, move || {
-            push_action(&cancel_actions, SettingsAction::DismissSubModal);
-        });
-
-    let save_actions = actions.clone();
-    Button::new(tr.text("common.confirm"))
-        .tone(ButtonTone::Primary)
-        .size(ControlSize::Sm)
-        .disabled(draft.saving || draft.loading)
-        .mount_with(ui, footer, move || {
-            push_action(
-                &save_actions,
-                SettingsAction::Venue(VenueAction::SaveLongbridgeCredentials),
-            );
-        });
-}
-
 pub(super) fn mount_clear_longbridge_dialog(
     ui: &mut UiContext<'_>,
     ctx: &SettingsContext<'_>,
@@ -695,69 +410,4 @@ pub(super) fn mount_clear_longbridge_dialog(
                 push_action(&dismiss_actions, SettingsAction::DismissSubModal);
             })),
         )
-}
-
-struct CredentialSecretSpec<'a> {
-    label: SmolStr,
-    field: FocusedField,
-    value: &'a str,
-    placeholder: SmolStr,
-    loading: bool,
-}
-
-fn mount_credential_secret_field(
-    ui: &mut UiContext<'_>,
-    parent: NodeId,
-    spec: CredentialSecretSpec<'_>,
-    focus: &mut FocusRegistry,
-    actions: &ActionQueue,
-    make_change: impl Fn(SmolStr) -> SettingsAction + 'static,
-) {
-    let form_field = FormField::new(spec.label).required(true).mount(ui, parent);
-    let field = spec.field;
-    let change_actions = Rc::clone(actions);
-    let submit_actions = Rc::clone(actions);
-    let handle = SecretInput::new(spec.value)
-        .placeholder(spec.placeholder)
-        .size(ControlSize::Sm)
-        .loading(spec.loading)
-        .focused(focus.is_focused(field))
-        .mount_with(
-            ui,
-            form_field.slot(),
-            move |next| {
-                push_action(&change_actions, SettingsAction::FocusField(field));
-                push_action(&change_actions, make_change(next));
-            },
-            move |_| {
-                push_action(
-                    &submit_actions,
-                    SettingsAction::Venue(VenueAction::SaveLongbridgeCredentials),
-                );
-            },
-        );
-    let text_node = handle.text_node();
-    let focus_actions = Rc::clone(actions);
-    ui.window
-        .on_event(text_node, EventPhase::Target, move |ev, _| {
-            match ev.event {
-                RoutedEvent::FocusIn => {
-                    push_action(&focus_actions, SettingsAction::FocusField(field));
-                }
-                RoutedEvent::FocusOut => {
-                    push_action(&focus_actions, SettingsAction::BlurField(field));
-                }
-                _ => {}
-            }
-            Propagation::Continue
-        });
-    let click_actions = Rc::clone(actions);
-    ui.window
-        .on_event(handle.root(), EventPhase::Target, move |ev, _| {
-            if matches!(ev.event, RoutedEvent::PointerDown { .. }) {
-                push_action(&click_actions, SettingsAction::FocusField(field));
-            }
-            Propagation::Continue
-        });
-    focus.register(field, text_node);
 }

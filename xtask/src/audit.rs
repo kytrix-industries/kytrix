@@ -271,6 +271,18 @@ const BANNED_UPPER_PATTERNS: &[BannedPattern] = &[
         label: "scrollbar_width",
         atoms: &[PatternAtom::Ident("scrollbar_width")],
     },
+    BannedPattern {
+        label: "venues_popover",
+        atoms: &[PatternAtom::Ident("venues_popover")],
+    },
+    BannedPattern {
+        label: "venues_trigger",
+        atoms: &[PatternAtom::Ident("venues_trigger")],
+    },
+    BannedPattern {
+        label: "PredictionEventDialog",
+        atoms: &[PatternAtom::Ident("PredictionEventDialog")],
+    },
 ];
 
 const RAW_VERTICAL_SCROLL_AXES: &[(&str, &[PatternAtom])] = &[

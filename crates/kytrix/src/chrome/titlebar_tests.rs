@@ -61,7 +61,7 @@ fn click_node(headless: &mut HeadlessApp, win_id: ui::tree::WindowId, node: Node
 }
 
 #[test]
-fn titlebar_omits_brand_logo_and_keeps_venues_trigger_strictly_centered() {
+fn titlebar_omits_brand_logo_and_exposes_single_center_drag_spacer() {
     let mut headless = HeadlessApp::new(HeadlessBackend::Auto);
     let win_id = headless
         .create_window(
@@ -86,7 +86,7 @@ fn titlebar_omits_brand_logo_and_keeps_venues_trigger_strictly_centered() {
         ("win_default", "Workspace 1", None, None),
         (
             "win_long_ws",
-            "Very Long Workspace Name For Centering Verification",
+            "Very Long Workspace Name For Layout Verification",
             None,
             None,
         ),
@@ -99,7 +99,7 @@ fn titlebar_omits_brand_logo_and_keeps_venues_trigger_strictly_centered() {
         ),
         (
             "macos_long_ws_badge",
-            "Very Long Workspace Name For Centering Verification",
+            "Very Long Workspace Name For Layout Verification",
             Some("v0.2.0"),
             Some(TITLEBAR_MACOS_MIN_INSET_X_PX),
         ),
@@ -127,13 +127,10 @@ fn titlebar_omits_brand_logo_and_keeps_venues_trigger_strictly_centered() {
                 let is_macos = macos_traffic_light_inset.is_some();
                 let state = TitleBarState {
                     active_workspace_name: SmolStr::new(ws_name),
-                    loaded_venues: 2,
-                    total_venues: 6,
                     update_badge: badge.map(SmolStr::new),
                     is_maximized: false,
                     macos_traffic_light_inset,
                     workspaces_open: false,
-                    venues_open: false,
                     settings_open: false,
                 };
                 {
@@ -247,40 +244,18 @@ fn titlebar_omits_brand_logo_and_keeps_venues_trigger_strictly_centered() {
                     );
                 }
 
-                let venues_node = bar.venues_trigger_node().expect("venues");
-                assert_eq!(
-                    win.visual_style(venues_node).expect("venues vis"),
-                    control_vis,
-                    "{label}@{width}x{scale_val}: venues rest surface must match Control"
-                );
-                let venues_rect = win
-                    .node_geometry(venues_node)
-                    .expect("venues geom")
-                    .world_rect;
-                assert!(
-                    (venues_rect.size.height.0 - ws_rect.size.height.0).abs() <= tol
-                        && (venues_rect.origin.y.0 - ws_rect.origin.y.0).abs() <= tol,
-                    "{label}@{width}x{scale_val}: venues rect {venues_rect:?} must match workspace height/y {ws_rect:?}"
-                );
-                let venues_cx = venues_rect.origin.x.0 + venues_rect.size.width.0 * 0.5;
-                let target_cx = width * 0.5;
-                let delta = venues_cx - target_cx;
-                assert!(
-                    delta.abs() <= 0.5 / scale.value() + 0.25,
-                    "{label}@{width}x{scale_val}: venues center_x={venues_cx:.2} target={target_cx:.2} delta={delta:+.2}px"
-                );
-
                 let drag_nodes = bar.drag_nodes();
                 assert_eq!(
                     drag_nodes.len(),
-                    2,
-                    "{label}@{width}x{scale_val}: expected 2 drag spacers"
+                    1,
+                    "{label}@{width}x{scale_val}: expected 1 center drag spacer"
                 );
                 let content_children = win.children(bar.content_slot());
                 assert_eq!(content_children.len(), 3);
-                let left_cluster = win.children(content_children[0])[0];
-                let center_cluster = content_children[1];
-                let right_cluster = win.children(content_children[2])[1];
+                let left_cluster = content_children[0];
+                let center_drag_spacer = content_children[1];
+                let right_cluster = content_children[2];
+                assert_eq!(drag_nodes[0], center_drag_spacer);
                 if badge.is_some() {
                     let badge_node = win.children(right_cluster)[0];
                     let badge_rect = win
@@ -293,21 +268,22 @@ fn titlebar_omits_brand_logo_and_keeps_venues_trigger_strictly_centered() {
                         "{label}@{width}x{scale_val}: update badge {badge_rect:?} must be 24px tall and centered vertically"
                     );
                 }
-                for &drag in &drag_nodes {
-                    let dr = win.node_geometry(drag).expect("drag geom").world_rect;
+                let dr = win
+                    .node_geometry(center_drag_spacer)
+                    .expect("drag geom")
+                    .world_rect;
+                assert!(
+                    dr.size.width.0 >= 8.0 && (dr.size.height.0 - TITLEBAR_HEIGHT).abs() <= 1.0,
+                    "{label}@{width}x{scale_val}: unexpected drag rect {dr:?}"
+                );
+                let drag_span = (dr.origin.x.0, dr.origin.x.0 + dr.size.width.0);
+                for cluster in [left_cluster, right_cluster] {
+                    let cr = win.node_geometry(cluster).expect("cluster geom").world_rect;
+                    let cluster_span = (cr.origin.x.0, cr.origin.x.0 + cr.size.width.0);
                     assert!(
-                        dr.size.width.0 >= 8.0 && (dr.size.height.0 - TITLEBAR_HEIGHT).abs() <= 1.0,
-                        "{label}@{width}x{scale_val}: unexpected drag rect {dr:?}"
+                        !rects_overlap_x(drag_span, cluster_span),
+                        "{label}@{width}x{scale_val}: drag spacer {drag_span:?} overlaps cluster {cluster_span:?}"
                     );
-                    let drag_span = (dr.origin.x.0, dr.origin.x.0 + dr.size.width.0);
-                    for cluster in [left_cluster, center_cluster, right_cluster] {
-                        let cr = win.node_geometry(cluster).expect("cluster geom").world_rect;
-                        let cluster_span = (cr.origin.x.0, cr.origin.x.0 + cr.size.width.0);
-                        assert!(
-                            !rects_overlap_x(drag_span, cluster_span),
-                            "{label}@{width}x{scale_val}: drag spacer {drag_span:?} overlaps cluster {cluster_span:?}"
-                        );
-                    }
                 }
             }
         }
@@ -315,13 +291,10 @@ fn titlebar_omits_brand_logo_and_keeps_venues_trigger_strictly_centered() {
 
     let open_state = TitleBarState {
         active_workspace_name: SmolStr::new("Workspace 1"),
-        loaded_venues: 2,
-        total_venues: 6,
         update_badge: None,
         is_maximized: false,
         macos_traffic_light_inset: None,
         workspaces_open: true,
-        venues_open: true,
         settings_open: false,
     };
     {
@@ -337,11 +310,6 @@ fn titlebar_omits_brand_logo_and_keeps_venues_trigger_strictly_centered() {
     assert_eq!(
         win.visual_style(bar.workspace_trigger_node().expect("ws open"))
             .expect("ws open vis"),
-        expected_open_vis
-    );
-    assert_eq!(
-        win.visual_style(bar.venues_trigger_node().expect("venues open"))
-            .expect("venues open vis"),
         expected_open_vis
     );
 }
@@ -368,13 +336,10 @@ fn titlebar_actions_maximized_icon_and_settings_active_state() {
 
     let mut state = TitleBarState {
         active_workspace_name: SmolStr::new_static("Desk"),
-        loaded_venues: 0,
-        total_venues: 6,
         update_badge: Some(SmolStr::new_static("v0.3.0")),
         is_maximized: false,
         macos_traffic_light_inset: None,
         workspaces_open: false,
-        venues_open: false,
         settings_open: false,
     };
     {
@@ -385,13 +350,13 @@ fn titlebar_actions_maximized_icon_and_settings_active_state() {
     headless.step_window(win_id, 16.0).expect("step");
 
     let drag_rects = bar.compute_drag_rects(headless.window(win_id).expect("win"));
-    assert_eq!(drag_rects.len(), 2);
+    assert_eq!(drag_rects.len(), 1);
     assert!(drag_rects.iter().all(|r| r[2] > 0 && r[3] > 0));
 
-    let (ws_btn, venues_btn, badge_btn, settings_btn, min_btn, max_btn, close_btn) = {
+    let (ws_btn, badge_btn, settings_btn, min_btn, max_btn, close_btn) = {
         let win = headless.window(win_id).expect("win");
         let content_children = win.children(bar.content_slot());
-        let right_cluster = win.children(content_children[2])[1];
+        let right_cluster = content_children[2];
         let badge_node = win.children(right_cluster)[0];
         let max_node = bar.maximize_button_node().expect("max");
         let max_icon = win.children(max_node)[0];
@@ -401,7 +366,6 @@ fn titlebar_actions_maximized_icon_and_settings_active_state() {
         );
         (
             bar.workspace_trigger_node().expect("ws"),
-            bar.venues_trigger_node().expect("venues"),
             badge_node,
             bar.settings_button_node().expect("settings"),
             bar.minimize_button_node().expect("min"),
@@ -410,22 +374,13 @@ fn titlebar_actions_maximized_icon_and_settings_active_state() {
         )
     };
 
-    for node in [
-        ws_btn,
-        venues_btn,
-        badge_btn,
-        settings_btn,
-        min_btn,
-        max_btn,
-        close_btn,
-    ] {
+    for node in [ws_btn, badge_btn, settings_btn, min_btn, max_btn, close_btn] {
         click_node(&mut headless, win_id, node);
     }
     assert_eq!(
         bar.drain_actions(),
         vec![
             TitleBarAction::ToggleWorkspaces,
-            TitleBarAction::ToggleVenues,
             TitleBarAction::OpenUpdater,
             TitleBarAction::OpenSettings,
             TitleBarAction::Minimize,

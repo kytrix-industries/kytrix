@@ -5,6 +5,7 @@ use std::{
 };
 
 use i18n::{locale::Locale, translate::Translate};
+use market_model::{error::VenueLoadState, ports::VenueDirectory, venue::VenueId};
 use smol_str::SmolStr;
 use time::UtcOffset;
 use ui::{
@@ -126,6 +127,8 @@ impl WidgetHarness {
             }
             PickerHandle::noop()
         });
+        let spy_venue = Arc::clone(&spy);
+        host.set_venue_action_handler(move |req| spy_venue.record_venue_request(req));
 
         let services = Arc::clone(&host.services);
         setup_services(runtime.handle(), &services, &mut host);
@@ -450,6 +453,31 @@ impl WidgetHarness {
 
     pub fn bump_catalog(&mut self) {
         self.host.catalog.bump();
+        self.pump_frame(16.6);
+    }
+
+    pub fn set_venue_state(&mut self, venue: VenueId, state: VenueLoadState) {
+        self.host.venue_states.set_venue_state(venue, state);
+        self.pump_frame(16.6);
+    }
+
+    pub fn set_venue_needs_credentials(&mut self, venue: VenueId, needs: bool) {
+        self.host.venue_states.set_needs_credentials(venue, needs);
+        self.pump_frame(16.6);
+    }
+
+    pub fn sync_venue_directory(&mut self, directory: &dyn VenueDirectory) {
+        self.host.venue_states.sync_from_directory(directory);
+        self.pump_frame(16.6);
+    }
+
+    pub fn trigger_surface_action(&mut self, pane_id: &PaneId, action_id: u16) {
+        assert!(
+            self.manager
+                .stage()
+                .trigger_surface_action(pane_id, action_id),
+            "pane {pane_id:?} not found"
+        );
         self.pump_frame(16.6);
     }
 

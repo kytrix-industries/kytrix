@@ -154,6 +154,10 @@ impl VenueAdapter for HyperliquidAdapter {
         })
     }
 
+    fn disconnect(&self) {
+        *self.catalog.write() = CatalogIndex::default();
+    }
+
     fn supported_timeframes(&self, route: &VenueRoute) -> Result<Vec<TimeFrame>, MarketError> {
         let _ = parse_route(route)?;
         Ok(SUPPORTED_TIMEFRAMES.to_vec())

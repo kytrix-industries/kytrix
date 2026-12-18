@@ -16,7 +16,7 @@ use market_model::{
     instrument::{InstrumentSelection, ListingInfo},
     market::{Adjustment, Candle, CandleQuery, Ticker, TimeFrame},
     ports::{CatalogReader, MarketDataSource},
-    venue::{CapabilityId, CapabilitySet, VenueId, venues_supporting},
+    venue::{CapabilityId, CapabilitySet, VenueId, VenueMask},
 };
 use rust_decimal::prelude::ToPrimitive as _;
 use smol_str::{SmolStr, format_smolstr};
@@ -48,7 +48,10 @@ use widget::{
     },
     persistence::{TabId, WidgetConfigSchemaVersion},
     services::{LanguageState, WidgetHost},
-    status::{LocalizedText, NoticeSpec, WidgetStatusState},
+    status::{
+        ACTION_SELECT_INSTRUMENT, LocalizedText, NoticeSpec, WidgetStatusState,
+        venue_waiting_notice,
+    },
     tab_strip::PaneTabStrip,
 };
 
@@ -129,7 +132,6 @@ enum RpcSlot {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum WaitingReason {
-    MarketNotLoaded,
     SelectInstrument,
     RouteNotLoaded,
     Connecting,
@@ -283,6 +285,7 @@ struct CandlestickBody {
 
     last_host_catalog_generation: u64,
     last_reader_catalog_generation: u64,
+    last_venue_tracker_generation: u64,
     active_selection: Option<InstrumentSelection>,
     active_listing_info: Option<ListingInfo>,
     supports_candle_fusion: bool,
@@ -490,8 +493,12 @@ impl Widget for CandlestickWidget {
         self.tabs.retry(&mut self.body, ctx);
     }
 
-    fn on_surface_action(&mut self, ctx: &mut WidgetContext<'_>) {
-        self.tabs.on_surface_action(&mut self.body, ctx);
+    fn on_surface_action(&mut self, action_id: u16, ctx: &mut WidgetContext<'_>) {
+        self.tabs.on_surface_action(action_id, &mut self.body, ctx);
+    }
+
+    fn referenced_venues(&self) -> VenueMask {
+        self.tabs.referenced_venues()
     }
 
     fn on_theme_or_locale(&mut self, ctx: &mut WidgetContext<'_>) {
@@ -640,6 +647,7 @@ impl InstrumentTabBehavior for CandlestickBody {
         self.top_toolbar_dom.clear_ticker(ctx.ui.window);
         self.last_host_catalog_generation = ctx.host.catalog.generation();
         self.last_reader_catalog_generation = current_reader_generation(ctx);
+        self.last_venue_tracker_generation = ctx.host.venue_tracker_generation();
 
         tab.config.sanitize();
         tab.has_content = true;
@@ -726,11 +734,14 @@ impl InstrumentTabBehavior for CandlestickBody {
 
         let host_gen = ctx.host.catalog.generation();
         let reader_gen = current_reader_generation(ctx);
+        let venue_gen = ctx.host.venue_tracker_generation();
         if host_gen != self.last_host_catalog_generation
             || reader_gen != self.last_reader_catalog_generation
+            || venue_gen != self.last_venue_tracker_generation
         {
             self.last_host_catalog_generation = host_gen;
             self.last_reader_catalog_generation = reader_gen;
+            self.last_venue_tracker_generation = venue_gen;
             self.reconcile_catalog_change(active_tab, ctx);
         }
 
@@ -2069,6 +2080,7 @@ impl CandlestickBody {
             rpc,
             last_host_catalog_generation: ctx.host.catalog.generation(),
             last_reader_catalog_generation: current_reader_generation(ctx),
+            last_venue_tracker_generation: ctx.host.venue_tracker_generation(),
             active_selection: None,
             active_listing_info: None,
             supports_candle_fusion: false,
@@ -2236,47 +2248,37 @@ impl CandlestickBody {
     fn is_surface_hidden(&self) -> bool {
         matches!(
             self.waiting_reason,
-            Some(
-                WaitingReason::MarketNotLoaded
-                    | WaitingReason::SelectInstrument
-                    | WaitingReason::RouteNotLoaded
-            )
+            Some(WaitingReason::SelectInstrument | WaitingReason::RouteNotLoaded)
         )
     }
 
-    fn surface_state(&self, lang: &LanguageState) -> (WidgetStatusState, bool) {
+    fn surface_state(
+        &self,
+        selection: Option<&InstrumentSelection>,
+        host: &WidgetHost,
+    ) -> (WidgetStatusState, bool) {
+        let lang = &host.language;
         match self.waiting_reason {
-            Some(WaitingReason::RouteNotLoaded) => (
-                WidgetStatusState::Waiting(
-                    NoticeSpec::new(LocalizedText::key("instrument_selector.market_not_loaded"))
-                        .with_icon(Some(IconName::Info)),
-                ),
-                false,
-            ),
-            Some(WaitingReason::MarketNotLoaded) => {
-                let markets: Vec<SmolStr> = venues_supporting(CapabilityId::Candlesticks)
-                    .into_iter()
-                    .map(|v| lang.text(v.display_name_key()))
-                    .collect();
-                (
-                    WidgetStatusState::Waiting(
-                        NoticeSpec::new(LocalizedText::key(
-                            "instrument_selector.market_not_loaded",
-                        ))
-                        .with_description(LocalizedText::literal(SmolStr::new(markets.join(", "))))
-                        .with_icon(Some(IconName::Info)),
-                    ),
-                    false,
-                )
+            Some(WaitingReason::RouteNotLoaded) => {
+                let notice = if let Some(sel) = selection {
+                    let venue = sel.listing.route.venue;
+                    venue_waiting_notice(
+                        venue,
+                        &host.venue_state(venue),
+                        host.needs_credentials(venue),
+                        lang,
+                        Some((
+                            ACTION_SELECT_INSTRUMENT,
+                            LocalizedText::key("widget.common.switch_instrument"),
+                        )),
+                    )
+                } else {
+                    select_instrument_notice(lang)
+                };
+                (WidgetStatusState::Waiting(notice), false)
             }
             Some(WaitingReason::SelectInstrument) => (
-                WidgetStatusState::Waiting(
-                    NoticeSpec::new(LocalizedText::literal(strip_html_tags(
-                        &lang.text("widget.candlestick.select_instrument_prompt"),
-                    )))
-                    .with_icon(Some(IconName::Activity))
-                    .with_action(LocalizedText::key("widget.candlestick.select_instrument")),
-                ),
+                WidgetStatusState::Waiting(select_instrument_notice(lang)),
                 false,
             ),
             Some(WaitingReason::Connecting | WaitingReason::Loading | WaitingReason::NoData)
@@ -2289,7 +2291,7 @@ impl CandlestickBody {
         tab: &mut InstrumentTabSlot<CandlestickTabConfig, CandlestickWarm>,
         ctx: &mut WidgetContext<'_>,
     ) {
-        let (status, has_content) = self.surface_state(&ctx.host.language);
+        let (status, has_content) = self.surface_state(tab.selection.as_ref(), ctx.host);
         tab.status = status.clone();
         tab.has_content = has_content;
         ctx.set_status(status, has_content);
@@ -2398,16 +2400,10 @@ impl CandlestickBody {
         let source = ctx.host.service::<dyn MarketDataSource>();
 
         let Some(selection) = tab.selection.clone() else {
-            let any_loaded = catalog.as_deref().is_some_and(has_any_candlestick_route);
-            let reason = if any_loaded {
-                WaitingReason::SelectInstrument
-            } else {
-                WaitingReason::MarketNotLoaded
-            };
             self.active_listing_info = None;
             self.supports_candle_fusion = false;
             self.top_toolbar_dom.clear_ticker(ctx.ui.window);
-            self.waiting_reason = Some(reason);
+            self.waiting_reason = Some(WaitingReason::SelectInstrument);
             self.last_error = None;
             self.stream_closed_reason = None;
             self.supported_timeframes = vec![tab.config.timeframe];
@@ -2530,21 +2526,9 @@ impl CandlestickBody {
     ) {
         let catalog = ctx.host.service::<dyn CatalogReader>();
         match (&tab.selection, catalog) {
-            (None, Some(cat)) => {
-                let any_loaded = has_any_candlestick_route(cat.as_ref());
-                let next_reason = if any_loaded {
-                    WaitingReason::SelectInstrument
-                } else {
-                    WaitingReason::MarketNotLoaded
-                };
-                if self.waiting_reason != Some(next_reason) {
-                    self.waiting_reason = Some(next_reason);
-                    self.sync_surface_status(tab, ctx);
-                }
-            }
-            (None, None) => {
-                if self.waiting_reason != Some(WaitingReason::MarketNotLoaded) {
-                    self.waiting_reason = Some(WaitingReason::MarketNotLoaded);
+            (None, _) => {
+                if self.waiting_reason != Some(WaitingReason::SelectInstrument) {
+                    self.waiting_reason = Some(WaitingReason::SelectInstrument);
                     self.sync_surface_status(tab, ctx);
                 }
             }
@@ -2557,12 +2541,16 @@ impl CandlestickBody {
                 } else if !loaded && self.waiting_reason != Some(WaitingReason::RouteNotLoaded) {
                     self.stop_network();
                     self.set_route_unavailable(tab, ctx);
+                } else if self.waiting_reason == Some(WaitingReason::RouteNotLoaded) {
+                    self.sync_surface_status(tab, ctx);
                 }
             }
             (Some(_), None) => {
                 if self.waiting_reason != Some(WaitingReason::RouteNotLoaded) {
                     self.stop_network();
                     self.set_route_unavailable(tab, ctx);
+                } else {
+                    self.sync_surface_status(tab, ctx);
                 }
             }
         }
@@ -3258,7 +3246,6 @@ impl CandlestickBody {
                 Some(WaitingReason::Loading) => (lang.text("common.loading"), false),
                 Some(
                     WaitingReason::NoData
-                    | WaitingReason::MarketNotLoaded
                     | WaitingReason::SelectInstrument
                     | WaitingReason::RouteNotLoaded,
                 )
@@ -3684,12 +3671,15 @@ fn current_reader_generation(ctx: &WidgetContext<'_>) -> u64 {
         .map_or(0, |catalog| catalog.snapshot().generation())
 }
 
-fn has_any_candlestick_route(catalog: &dyn CatalogReader) -> bool {
-    let snapshot = catalog.snapshot();
-    snapshot.scopes().iter().any(|scope| {
-        scope.capabilities.contains(CapabilityId::Candlesticks)
-            && snapshot.listings_for_route(&scope.route).next().is_some()
-    })
+fn select_instrument_notice(lang: &LanguageState) -> NoticeSpec {
+    NoticeSpec::new(LocalizedText::literal(strip_html_tags(
+        &lang.text("widget.candlestick.select_instrument_prompt"),
+    )))
+    .with_icon(Some(IconName::Activity))
+    .with_primary_action(
+        ACTION_SELECT_INSTRUMENT,
+        LocalizedText::key("widget.candlestick.select_instrument"),
+    )
 }
 
 fn strip_html_tags(input: &str) -> SmolStr {

@@ -77,7 +77,7 @@ impl CatalogStore {
         let next_gen = self.generation.fetch_add(1, Ordering::AcqRel) + 1;
         let next = Arc::new(CatalogSnapshot::new(next_gen, scopes, listings));
         self.snapshot.store(next);
-        let _ = self.gen_tx.send(next_gen);
+        self.gen_tx.send_replace(next_gen);
         next_gen
     }
 }

@@ -12,7 +12,7 @@ use ui::kit::{
 };
 use widget::{
     services::LanguageState,
-    status::{FailureSpec, LocalizedText, NoticeSpec},
+    status::{FailureSpec, LocalizedText},
 };
 
 use crate::stream::LiquidationsError;
@@ -59,27 +59,6 @@ pub fn grid_a11y_label(lang: &LanguageState) -> SmolStr {
     let markets = joined_supported_venues(lang);
     lang.translate()
         .format("widget.liquidations.table", &[("markets", &markets)])
-}
-
-pub fn market_unloaded_notice(lang: &LanguageState) -> NoticeSpec {
-    let markets = joined_supported_venues(lang);
-    let markets_btn = lang.text("window.market_participants.title");
-    let raw = lang
-        .translate()
-        .format("common.market_not_loaded", &[("markets", &markets)]);
-    let unwrapped = strip_paragraph_markup(raw.as_str());
-    let cleaned = replace_kbd_markup(unwrapped.as_str(), markets_btn.as_str());
-    let mut lines = cleaned.lines().map(str::trim).filter(|l| !l.is_empty());
-    let title = lines
-        .next()
-        .map(SmolStr::new)
-        .unwrap_or_else(|| SmolStr::new(cleaned.as_str()));
-    let rest: Vec<&str> = lines.collect();
-    let mut notice = NoticeSpec::new(LocalizedText::literal(title)).with_icon(Some(IconName::Info));
-    if !rest.is_empty() {
-        notice = notice.with_description(LocalizedText::literal(rest.join(" ")));
-    }
-    notice
 }
 
 pub fn format_route_failures(
@@ -237,31 +216,4 @@ fn prefix_dollar(num: &str) -> SmolStr {
         return SmolStr::new(std::str::from_utf8(&buf[..1 + num.len()]).expect("ascii usd"));
     }
     format_smolstr!("${num}")
-}
-
-fn strip_paragraph_markup(raw: &str) -> SmolStr {
-    let trimmed = raw.trim();
-    let without_open = trimmed
-        .strip_prefix("<p align=\"center\">")
-        .unwrap_or(trimmed);
-    let without_close = without_open.strip_suffix("</p>").unwrap_or(without_open);
-    SmolStr::new(without_close.trim())
-}
-
-fn replace_kbd_markup(text: &str, replacement: &str) -> String {
-    let mut out = String::with_capacity(text.len());
-    let mut rest = text;
-    while let Some(start) = rest.find("<kbd>") {
-        out.push_str(&rest[..start]);
-        let after = &rest[start + 5..];
-        if let Some(end) = after.find("</kbd>") {
-            out.push_str(replacement);
-            rest = &after[end + 6..];
-        } else {
-            out.push_str(&rest[start..]);
-            return out;
-        }
-    }
-    out.push_str(rest);
-    out
 }

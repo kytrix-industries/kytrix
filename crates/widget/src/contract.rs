@@ -1,6 +1,6 @@
 use std::{any::Any, cell::RefCell, rc::Rc};
 
-use market_model::instrument::InstrumentSelection;
+use market_model::{instrument::InstrumentSelection, venue::VenueMask};
 use smol_str::SmolStr;
 use ui::{
     kit::{context::UiContext, icon::IconName},
@@ -14,7 +14,7 @@ use crate::{
     follow::{FollowMissingTabPolicy, FollowOutcome},
     identity::{WidgetId, WidgetInstanceId},
     persistence::{PaneContentSpec, PaneId, VersionedWidgetConfig, WidgetConfig},
-    services::WidgetHost,
+    services::{VenueHostRequest, WidgetHost},
     status::{WidgetStatusState, WidgetSurface},
     warm_cache::WarmPayload,
 };
@@ -125,6 +125,10 @@ impl<'a> WidgetContext<'a> {
     pub fn text(&self, key: &str) -> SmolStr {
         self.host.language.text(key)
     }
+
+    pub fn request_venue_action(&self, request: VenueHostRequest) {
+        self.host.request_venue_action(request);
+    }
 }
 
 pub struct WidgetInit<C, W> {
@@ -146,7 +150,11 @@ pub trait Widget: Sized + 'static {
 
     fn retry(&mut self, _ctx: &mut WidgetContext<'_>) {}
 
-    fn on_surface_action(&mut self, _ctx: &mut WidgetContext<'_>) {}
+    fn on_surface_action(&mut self, _action_id: u16, _ctx: &mut WidgetContext<'_>) {}
+
+    fn referenced_venues(&self) -> VenueMask {
+        VenueMask::EMPTY
+    }
 
     fn on_theme_or_locale(&mut self, _ctx: &mut WidgetContext<'_>) {}
 
@@ -201,7 +209,8 @@ pub(crate) trait ErasedWidget {
     fn descriptor(&self) -> WidgetDescriptor;
     fn poll_async(&mut self, ctx: &mut WidgetContext<'_>);
     fn retry(&mut self, ctx: &mut WidgetContext<'_>);
-    fn on_surface_action(&mut self, ctx: &mut WidgetContext<'_>);
+    fn on_surface_action(&mut self, action_id: u16, ctx: &mut WidgetContext<'_>);
+    fn referenced_venues(&self) -> VenueMask;
     fn on_theme_or_locale(&mut self, ctx: &mut WidgetContext<'_>);
     fn active_selection(&self) -> Option<InstrumentSelection>;
     fn on_follow_instrument(
@@ -253,8 +262,12 @@ impl<W: Widget> ErasedWidget for WidgetAdapter<W> {
         self.inner.retry(ctx);
     }
 
-    fn on_surface_action(&mut self, ctx: &mut WidgetContext<'_>) {
-        self.inner.on_surface_action(ctx);
+    fn on_surface_action(&mut self, action_id: u16, ctx: &mut WidgetContext<'_>) {
+        self.inner.on_surface_action(action_id, ctx);
+    }
+
+    fn referenced_venues(&self) -> VenueMask {
+        self.inner.referenced_venues()
     }
 
     fn on_theme_or_locale(&mut self, ctx: &mut WidgetContext<'_>) {

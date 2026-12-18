@@ -1,6 +1,11 @@
 use std::rc::Rc;
 
-use smol_str::SmolStr;
+use market_model::{
+    error::{MarketError, VenueLoadState},
+    venue::VenueId,
+};
+use smallvec::SmallVec;
+use smol_str::{SmolStr, format_smolstr};
 use ui::{
     controls::{
         button::{Button, ButtonTone},
@@ -14,6 +19,20 @@ use ui::{
 };
 
 use crate::services::LanguageState;
+
+pub const ACTION_SELECT_INSTRUMENT: u16 = 1;
+pub const ACTION_CONFIGURE_CREDENTIALS: u16 = 2;
+pub const ACTION_OPEN_CONNECTION_CENTER: u16 = 3;
+pub const ACTION_CONNECT_VENUE_BASE: u16 = 16;
+
+pub const fn action_connect_venue(venue: VenueId) -> u16 {
+    ACTION_CONNECT_VENUE_BASE + (venue as u16)
+}
+
+pub fn decode_connect_venue(action_id: u16) -> Option<VenueId> {
+    let idx = action_id.checked_sub(ACTION_CONNECT_VENUE_BASE)? as usize;
+    VenueId::ALL.get(idx).copied()
+}
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum LocalizedText {
@@ -39,11 +58,18 @@ impl LocalizedText {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
+pub struct NoticeAction {
+    pub id: u16,
+    pub label: LocalizedText,
+    pub tone: ButtonTone,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct NoticeSpec {
     pub title: LocalizedText,
     pub description: Option<LocalizedText>,
     pub icon: Option<IconName>,
-    pub action_label: Option<LocalizedText>,
+    pub actions: SmallVec<[NoticeAction; 3]>,
 }
 
 impl NoticeSpec {
@@ -52,7 +78,7 @@ impl NoticeSpec {
             title,
             description: None,
             icon: Some(IconName::Info),
-            action_label: None,
+            actions: SmallVec::new(),
         }
     }
 
@@ -66,10 +92,154 @@ impl NoticeSpec {
         self
     }
 
-    pub fn with_action(mut self, label: LocalizedText) -> Self {
-        self.action_label = Some(label);
+    pub fn with_action(mut self, id: u16, label: LocalizedText, tone: ButtonTone) -> Self {
+        self.actions.push(NoticeAction { id, label, tone });
         self
     }
+
+    pub fn with_primary_action(self, id: u16, label: LocalizedText) -> Self {
+        self.with_action(id, label, ButtonTone::Primary)
+    }
+
+    pub fn with_secondary_action(self, id: u16, label: LocalizedText) -> Self {
+        self.with_action(id, label, ButtonTone::Secondary)
+    }
+}
+
+fn format_venue_load_error(err: &MarketError, lang: &LanguageState) -> SmolStr {
+    let tr = lang.translate();
+    match err {
+        MarketError::VenueNotLoaded(_) => lang.text("instrument_selector.market_not_loaded"),
+        MarketError::CredentialsRequired(venue) => {
+            let market = lang.text(venue.display_name_key());
+            tr.try_format(
+                "window.market_participants.credentials_required_message",
+                &[("market", &market)],
+            )
+            .unwrap_or_else(|| SmolStr::new(err.to_string()))
+        }
+        MarketError::UnsupportedCapability { route, capability } => {
+            let route_s = format_smolstr!("{}:{}", route.venue.as_str(), route.scope.as_str());
+            let cap_s = format_smolstr!("{capability:?}");
+            tr.try_format(
+                "error.market.unsupported_capability",
+                &[("capability", &cap_s), ("route", &route_s)],
+            )
+            .unwrap_or_else(|| SmolStr::new(err.to_string()))
+        }
+        MarketError::Network { reason, .. } => tr
+            .try_format("error.market.network", &[("cause", reason)])
+            .unwrap_or_else(|| reason.clone()),
+        MarketError::Protocol { reason } => tr
+            .try_format("error.market.protocol", &[("operation", reason)])
+            .unwrap_or_else(|| reason.clone()),
+        MarketError::InvalidRequest { reason } => tr
+            .try_format("error.market.invalid_request", &[("operation", reason)])
+            .unwrap_or_else(|| reason.clone()),
+        MarketError::Timeout => tr
+            .try_text("error.transport.timeout")
+            .unwrap_or_else(|| SmolStr::new(err.to_string())),
+        MarketError::ServiceClosed => tr
+            .try_text("error.market.service_closed")
+            .unwrap_or_else(|| SmolStr::new(err.to_string())),
+        MarketError::ListingNotFound(_)
+        | MarketError::NoOrderBook
+        | MarketError::RateLimited
+        | MarketError::Cancelled => SmolStr::new(err.to_string()),
+    }
+}
+
+pub fn venue_waiting_notice(
+    venue: VenueId,
+    state: &VenueLoadState,
+    needs_credentials: bool,
+    lang: &LanguageState,
+    switch_action: Option<(u16, LocalizedText)>,
+) -> NoticeSpec {
+    let tr = lang.translate();
+    let venue_name = lang.text(venue.display_name_key());
+    let mut notice = match state {
+        VenueLoadState::Loading => {
+            let title = tr.format("shell.selector.connecting_venue", &[("venue", &venue_name)]);
+            NoticeSpec::new(LocalizedText::literal(title)).with_icon(Some(IconName::Plug))
+        }
+        VenueLoadState::Unloaded if needs_credentials => {
+            let title = tr.format(
+                "window.market_participants.credentials_required_title",
+                &[("market", &venue_name)],
+            );
+            let desc = tr.format("shell.selector.credentials_hint", &[("venue", &venue_name)]);
+            NoticeSpec::new(LocalizedText::literal(title))
+                .with_description(LocalizedText::literal(desc))
+                .with_icon(Some(IconName::Lock))
+                .with_primary_action(
+                    ACTION_CONFIGURE_CREDENTIALS,
+                    LocalizedText::key("shell.connection_center.configure_credentials"),
+                )
+        }
+        VenueLoadState::Failed(err)
+            if matches!(err, MarketError::CredentialsRequired(_)) || needs_credentials =>
+        {
+            let title = tr.format(
+                "window.market_participants.credentials_required_title",
+                &[("market", &venue_name)],
+            );
+            let desc = tr.format("shell.selector.credentials_hint", &[("venue", &venue_name)]);
+            NoticeSpec::new(LocalizedText::literal(title))
+                .with_description(LocalizedText::literal(desc))
+                .with_icon(Some(IconName::Lock))
+                .with_primary_action(
+                    ACTION_CONFIGURE_CREDENTIALS,
+                    LocalizedText::key("shell.connection_center.configure_credentials"),
+                )
+        }
+        VenueLoadState::Failed(err) => {
+            let title = tr.format(
+                "window.market_participants.failed",
+                &[("market", &venue_name)],
+            );
+            let desc = format_venue_load_error(err, lang);
+            NoticeSpec::new(LocalizedText::literal(title))
+                .with_description(LocalizedText::literal(desc))
+                .with_icon(Some(IconName::AlertTriangle))
+                .with_primary_action(
+                    action_connect_venue(venue),
+                    LocalizedText::key("common.retry"),
+                )
+        }
+        VenueLoadState::Unloaded | VenueLoadState::Loaded => {
+            let title = tr.format(
+                "widget.common.venue_disconnected_title",
+                &[("venue", &venue_name)],
+            );
+            let desc = tr.format(
+                "widget.common.venue_disconnected_desc",
+                &[("venue", &venue_name)],
+            );
+            let connect_label = tr.format("widget.common.connect_venue", &[("venue", &venue_name)]);
+            NoticeSpec::new(LocalizedText::literal(title))
+                .with_description(LocalizedText::literal(desc))
+                .with_icon(Some(IconName::WifiSlash))
+                .with_primary_action(
+                    action_connect_venue(venue),
+                    LocalizedText::literal(connect_label),
+                )
+        }
+    };
+    if let Some((id, label)) = switch_action {
+        notice = notice.with_secondary_action(id, label);
+    }
+    notice
+}
+
+pub fn no_venue_connected_notice(_lang: &LanguageState) -> NoticeSpec {
+    NoticeSpec::new(LocalizedText::key("widget.common.no_venue_connected_title"))
+        .with_description(LocalizedText::key("widget.common.no_venue_connected_desc"))
+        .with_icon(Some(IconName::WifiSlash))
+        .with_primary_action(
+            ACTION_OPEN_CONNECTION_CENTER,
+            LocalizedText::key("widget.common.open_connections"),
+        )
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -124,6 +294,7 @@ impl WidgetStatusState {
 }
 
 pub type RetryHandler = Rc<dyn Fn()>;
+pub type SurfaceActionHandler = Rc<dyn Fn(u16)>;
 
 pub struct WidgetSurface {
     root: NodeId,
@@ -133,7 +304,7 @@ pub struct WidgetSurface {
     state: WidgetStatusState,
     has_content: bool,
     retry_handler: Option<RetryHandler>,
-    action_handler: Option<RetryHandler>,
+    action_handler: Option<SurfaceActionHandler>,
 }
 
 impl WidgetSurface {
@@ -218,7 +389,7 @@ impl WidgetSurface {
         self.retry_handler = handler;
     }
 
-    pub fn set_action_handler(&mut self, handler: Option<RetryHandler>) {
+    pub fn set_action_handler(&mut self, handler: Option<SurfaceActionHandler>) {
         self.action_handler = handler;
     }
 
@@ -329,16 +500,31 @@ impl WidgetSurface {
                         empty = empty.description(desc.resolve(lang));
                     }
                     let empty_box = empty.mount(ctx, self.overlay_slot);
-                    if let Some(label) = &notice.action_label {
-                        let action = self.action_handler.clone();
-                        Button::new(label.resolve(lang))
-                            .tone(ButtonTone::Primary)
-                            .size(ControlSize::Sm)
-                            .mount_with(ctx, empty_box, move || {
-                                if let Some(cb) = &action {
-                                    cb();
-                                }
-                            });
+                    if !notice.actions.is_empty() {
+                        let sp = ctx.theme.spacing;
+                        let actions_row = ctx.mount_box(
+                            empty_box,
+                            LayoutStyle::default()
+                                .row()
+                                .wrap()
+                                .width_percent(1.0)
+                                .align_center()
+                                .justify_center()
+                                .gap(sp.sm, sp.xs),
+                            VisualStyle::default(),
+                        );
+                        for action in &notice.actions {
+                            let handler = self.action_handler.clone();
+                            let action_id = action.id;
+                            Button::new(action.label.resolve(lang))
+                                .tone(action.tone)
+                                .size(ControlSize::Sm)
+                                .mount_with(ctx, actions_row, move || {
+                                    if let Some(cb) = &handler {
+                                        cb(action_id);
+                                    }
+                                });
+                        }
                     }
                 }
                 WidgetStatusState::Failed(failure) => {

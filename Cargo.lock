@@ -6512,6 +6512,7 @@ dependencies = [
  "proptest",
  "serde",
  "serde_json",
+ "smallvec",
  "smol_str",
  "tempfile",
  "thiserror 2.0.21",

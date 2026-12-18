@@ -14,7 +14,7 @@ use data_core::{
 };
 use i18n::locale::Locale;
 use market_model::{
-    error::MarketError,
+    error::{MarketError, VenueLoadState},
     instrument::{
         CatalogSnapshot, Instrument, InstrumentSelection, ListingInfo, ListingKey, ListingStatus,
         QuantityKind,
@@ -25,7 +25,7 @@ use market_model::{
         Ticker, TimeFrame,
     },
     memory::InMemoryMarketHub,
-    ports::{CatalogReader, MarketDataSource},
+    ports::{CatalogReader, MarketDataSource, VenueDirectory},
     prediction::{
         PredictionEventDetail, PredictionEventRef, PredictionEventsPage, PredictionEventsQuery,
         PredictionLegRef, PredictionOrderBook, PredictionOrderBookUpdate, PredictionRange,
@@ -33,7 +33,7 @@ use market_model::{
     },
     venue::{
         BINANCE_SPOT, CapabilityId, CapabilitySet, HYPERLIQUID_CORE_PERP, LONGBRIDGE_US, OKX_SWAP,
-        ScopeDescriptor, VenueId, VenueRoute,
+        ScopeDescriptor, VenueId, VenueMask, VenueRoute,
     },
 };
 use smol_str::SmolStr;
@@ -59,6 +59,8 @@ use widget::{
     instrument_tabs::{InstrumentTabEntry, InstrumentTabsConfig},
     persistence::{PaneId, TabId, VersionedWidgetConfig},
     registry::WidgetRegistry,
+    services::VenueHostRequest,
+    status::ACTION_SELECT_INSTRUMENT,
 };
 use widget_candlestick::{
     config::{CandlestickTabConfig, ChartStyle, ChartTimeZone, IndicatorKind, PriceScaleMode},
@@ -2987,47 +2989,52 @@ fn unloaded_market_hides_toolbars_and_chart_with_empty_state_and_recovers() {
     let candles = make_candles(80, 1_700_000_000_000, 60_000);
     hub.set_on_candles(move |_| Ok(candles.clone()));
 
-    let assert_only_unloaded_empty_state = |win: &ui::app::Window, expected_msg: &str| {
-        assert_contains_text(win, expected_msg);
-        assert_not_contains_text(win, "Indicators");
-        assert_not_contains_text(win, "Regular");
-        assert_not_contains_text(win, "15m");
-        assert!(
-            find_node_by_a11y(win, accesskit::Role::ComboBox, "Candlestick interval").is_none()
-        );
-        assert!(find_node_by_a11y(win, accesskit::Role::Button, "Indicators").is_none());
-        assert!(find_node_by_a11y(win, accesskit::Role::Button, "Go to date").is_none());
-        assert!(find_node_by_a11y(win, accesskit::Role::Button, "跳转到日期").is_none());
-        assert!(find_node_by_a11y(win, accesskit::Role::Button, "Go to latest").is_none());
-        assert!(find_node_by_a11y(win, accesskit::Role::Button, "跳转到最新").is_none());
-        assert!(find_node_by_a11y(win, accesskit::Role::ComboBox, "Price scale").is_none());
-        assert!(find_node_by_a11y(win, accesskit::Role::ComboBox, "Time zone").is_none());
-        assert!(find_node_by_a11y(win, accesskit::Role::Status, "").is_none());
-        assert!(
-            !h_visible_chart_exists(win),
-            "chart canvas must stay hidden when market is unloaded"
-        );
-        let has_info_icon = ui::headless::dump_dom_nodes(win).into_iter().any(|n| {
-            n.visible
-                && win
-                    .image_content(n.id)
-                    .and_then(|img| IconName::from_resource_id(img.resource_id))
-                    == Some(IconName::Info)
-        });
-        assert!(has_info_icon, "EmptyState Info icon must be visible");
-    };
+    let assert_only_unloaded_empty_state =
+        |win: &ui::app::Window, expected_msg: &str, expected_action: &str| {
+            assert_contains_text(win, expected_msg);
+            assert_contains_text(win, expected_action);
+            assert_not_contains_text(win, "Indicators");
+            assert_not_contains_text(win, "Regular");
+            assert_not_contains_text(win, "15m");
+            assert!(
+                find_node_by_a11y(win, accesskit::Role::ComboBox, "Candlestick interval").is_none()
+            );
+            assert!(find_node_by_a11y(win, accesskit::Role::Button, "Indicators").is_none());
+            assert!(find_node_by_a11y(win, accesskit::Role::Button, "Go to date").is_none());
+            assert!(find_node_by_a11y(win, accesskit::Role::Button, "跳转到日期").is_none());
+            assert!(find_node_by_a11y(win, accesskit::Role::Button, "Go to latest").is_none());
+            assert!(find_node_by_a11y(win, accesskit::Role::Button, "跳转到最新").is_none());
+            assert!(find_node_by_a11y(win, accesskit::Role::ComboBox, "Price scale").is_none());
+            assert!(find_node_by_a11y(win, accesskit::Role::ComboBox, "Time zone").is_none());
+            assert!(find_node_by_a11y(win, accesskit::Role::Status, "").is_none());
+            assert!(
+                !h_visible_chart_exists(win),
+                "chart canvas must stay hidden when market is unloaded"
+            );
+            let has_disconnected_icon = ui::headless::dump_dom_nodes(win).into_iter().any(|n| {
+                n.visible
+                    && win
+                        .image_content(n.id)
+                        .and_then(|img| IconName::from_resource_id(img.resource_id))
+                        == Some(IconName::WifiSlash)
+            });
+            assert!(
+                has_disconnected_icon,
+                "EmptyState WifiSlash icon must be visible"
+            );
+        };
 
     let mut h = build_loaded_harness(Arc::clone(&hub), Some(sel), CandlestickTabConfig::default());
     h.pump_frames(4, 16.6);
-    assert_only_unloaded_empty_state(h.window(), "This market has not been loaded yet");
+    assert_only_unloaded_empty_state(h.window(), "Binance Disconnected", "Connect Binance");
 
     h.set_language(Locale::ZhCn);
     h.pump_frames(4, 16.6);
-    assert_only_unloaded_empty_state(h.window(), "该市场还没有加载");
+    assert_only_unloaded_empty_state(h.window(), "币安 未连接", "连接 币安");
 
     h.set_language(Locale::En);
     h.pump_frames(4, 16.6);
-    assert_only_unloaded_empty_state(h.window(), "This market has not been loaded yet");
+    assert_only_unloaded_empty_state(h.window(), "Binance Disconnected", "Connect Binance");
 
     let _ = hub.setup_binance_btc(vec![Adjustment::None]);
     h.bump_catalog();
@@ -3035,7 +3042,7 @@ fn unloaded_market_hides_toolbars_and_chart_with_empty_state_and_recovers() {
         harness.visible_texts().iter().any(|t| t.starts_with("O "))
     });
     h.pump_until_idle(30);
-    assert_not_contains_text(h.window(), "This market has not been loaded yet");
+    assert_not_contains_text(h.window(), "Binance Disconnected");
     assert_contains_text(h.window(), "Indicators");
     assert!(find_node_by_a11y(h.window(), accesskit::Role::Button, "Go to date").is_some());
     assert!(h_visible_chart_exists(h.window()));
@@ -3048,7 +3055,7 @@ fn unloaded_market_hides_toolbars_and_chart_with_empty_state_and_recovers() {
     h.bump_catalog();
     h.pump_frames(6, 16.6);
     assert!(find_node_by_a11y(h.window(), accesskit::Role::Dialog, "Chart settings").is_none());
-    assert_only_unloaded_empty_state(h.window(), "This market has not been loaded yet");
+    assert_only_unloaded_empty_state(h.window(), "Binance Disconnected", "Connect Binance");
 
     let _ = hub.setup_binance_btc(vec![Adjustment::None]);
     h.bump_catalog();
@@ -3061,7 +3068,12 @@ fn unloaded_market_hides_toolbars_and_chart_with_empty_state_and_recovers() {
     let empty_hub = Arc::new(MockCandlestickHub::new());
     let mut empty_h = build_loaded_harness(empty_hub, None, CandlestickTabConfig::default());
     empty_h.pump_frames(4, 16.6);
-    assert_only_unloaded_empty_state(empty_h.window(), "This market has not been loaded yet");
+    assert_contains_text(empty_h.window(), "Select instrument");
+    assert_not_contains_text(empty_h.window(), "Indicators");
+    assert!(!h_visible_chart_exists(empty_h.window()));
+    empty_h.click_a11y(accesskit::Role::Button, "Select instrument");
+    empty_h.pump_frames(2, 16.6);
+    assert_eq!(empty_h.spy.picker_requests().len(), 1);
 }
 
 fn h_visible_chart_exists(win: &ui::app::Window) -> bool {
@@ -4967,4 +4979,311 @@ fn indicator_modal_scroll_area_floating_scrollbars_and_overflow() {
             "dragging modal ScrollArea thumb must scroll viewport"
         );
     }
+}
+
+#[test]
+fn empty_zero_venues_disconnect_preserves_selection_stops_streams_and_reconnect_resumes() {
+    let empty_hub = Arc::new(MockCandlestickHub::new());
+    let mut empty_h = build_loaded_harness(empty_hub, None, CandlestickTabConfig::default());
+    empty_h.pump_frames(4, 16.6);
+    assert_contains_text(empty_h.window(), "Select instrument");
+    assert_eq!(
+        empty_h
+            .manager
+            .stage()
+            .pane_widget_ref::<CandlestickWidget>(&empty_h.primary_pane)
+            .expect("candlestick")
+            .referenced_venues(),
+        VenueMask::EMPTY
+    );
+    empty_h.click_a11y(accesskit::Role::Button, "Select instrument");
+    empty_h.pump_frames(2, 16.6);
+    assert_eq!(empty_h.spy.picker_requests().len(), 1);
+    let primary = empty_h.primary_pane.clone();
+    empty_h.trigger_surface_action(&primary, ACTION_SELECT_INSTRUMENT);
+    assert_eq!(empty_h.spy.picker_requests().len(), 2);
+
+    let hub = Arc::new(MockCandlestickHub::new());
+    let sel = hub.setup_binance_btc(vec![Adjustment::None]);
+    let candles = make_candles(80, 1_700_000_000_000, 60_000);
+    hub.set_on_candles(move |_| Ok(candles.clone()));
+
+    let mut h = build_loaded_harness(
+        Arc::clone(&hub),
+        Some(sel.clone()),
+        CandlestickTabConfig::default(),
+    );
+    h.set_venue_state(VenueId::Binance, VenueLoadState::Loaded);
+    h.pump_until(Duration::from_secs(3), |harness| {
+        harness.visible_texts().iter().any(|t| t.starts_with("O "))
+    });
+    assert_eq!(
+        h.manager
+            .stage()
+            .pane_widget_ref::<CandlestickWidget>(&h.primary_pane)
+            .expect("candlestick")
+            .referenced_venues(),
+        VenueMask::single(VenueId::Binance)
+    );
+
+    hub.clear_catalog();
+    h.bump_catalog();
+    h.set_venue_state(VenueId::Binance, VenueLoadState::Unloaded);
+    h.pump_frames(4, 16.6);
+
+    assert_contains_text(h.window(), "Binance Disconnected");
+    assert_contains_text(h.window(), "Connect Binance");
+    assert_contains_text(h.window(), "Switch Instrument");
+    {
+        let w = h
+            .manager
+            .stage()
+            .pane_widget_ref::<CandlestickWidget>(&h.primary_pane)
+            .expect("candlestick");
+        assert_eq!(w.active_selection(), Some(sel.clone()));
+        assert_eq!(w.tabs().config().tabs.len(), 1);
+        assert_eq!(w.tabs().config().tabs[0].selection, Some(sel.clone()));
+        assert_eq!(w.referenced_venues(), VenueMask::single(VenueId::Binance));
+    }
+    h.pump_until(Duration::from_secs(2), |_| {
+        hub.producer
+            .lock()
+            .unwrap()
+            .as_ref()
+            .is_some_and(|p| p.is_closed())
+    });
+
+    h.click_a11y(accesskit::Role::Button, "Connect Binance");
+    h.pump_frames(2, 16.6);
+    assert_eq!(
+        h.spy.venue_requests(),
+        vec![VenueHostRequest::Connect(VenueId::Binance)]
+    );
+
+    h.set_venue_state(VenueId::Binance, VenueLoadState::Loading);
+    assert_contains_text(h.window(), "Connecting Binance...");
+
+    h.set_venue_state(
+        VenueId::Binance,
+        VenueLoadState::Failed(MarketError::Timeout),
+    );
+    assert_contains_text(h.window(), "Retry");
+    h.click_a11y(accesskit::Role::Button, "Retry");
+    h.pump_frames(2, 16.6);
+    assert_eq!(
+        h.spy.venue_requests(),
+        vec![
+            VenueHostRequest::Connect(VenueId::Binance),
+            VenueHostRequest::Connect(VenueId::Binance),
+        ]
+    );
+
+    h.set_venue_needs_credentials(VenueId::Binance, true);
+    assert_contains_text(h.window(), "Configure Credentials");
+    h.click_a11y(accesskit::Role::Button, "Configure Credentials");
+    h.pump_frames(2, 16.6);
+    assert_eq!(
+        h.spy.venue_requests().last(),
+        Some(&VenueHostRequest::ConfigureCredentials(VenueId::Binance))
+    );
+
+    h.click_a11y(accesskit::Role::Button, "Switch Instrument");
+    h.pump_frames(2, 16.6);
+    assert_eq!(h.spy.picker_requests().len(), 1);
+
+    h.set_venue_needs_credentials(VenueId::Binance, false);
+    let _ = hub.setup_binance_btc(vec![Adjustment::None]);
+    h.bump_catalog();
+    h.set_venue_state(VenueId::Binance, VenueLoadState::Loaded);
+    h.pump_until(Duration::from_secs(3), |harness| {
+        harness.visible_texts().iter().any(|t| t.starts_with("O "))
+    });
+    assert_not_contains_text(h.window(), "Binance Disconnected");
+    assert_eq!(
+        h.manager
+            .stage()
+            .pane_widget_ref::<CandlestickWidget>(&h.primary_pane)
+            .expect("candlestick")
+            .active_selection(),
+        Some(sel)
+    );
+}
+
+#[test]
+fn rapid_inmemory_connect_disconnect_credentials_reconnect_preserves_multitab_config() {
+    let hub = Arc::new(MockCandlestickHub::new());
+    let bin_route = VenueRoute::new_static(VenueId::Binance, BINANCE_SPOT);
+    let okx_route = VenueRoute::new_static(VenueId::Okx, OKX_SWAP);
+    let caps = CapabilitySet::EMPTY
+        .with(CapabilityId::Candlesticks)
+        .with(CapabilityId::Tickers);
+    let btc_inst = Instrument::Spot {
+        base: SmolStr::new_static("BTC"),
+        quote: SmolStr::new_static("USDT"),
+        disambiguator: None,
+    };
+    let eth_inst = Instrument::Perpetual {
+        base: SmolStr::new_static("ETH"),
+        quote: SmolStr::new_static("USDT"),
+        settle: SmolStr::new_static("USDT"),
+    };
+    let btc_key = btc_inst.listing_key(bin_route.clone());
+    let eth_key = eth_inst.listing_key(okx_route.clone());
+    let btc_info = ListingInfo {
+        key: btc_key.clone(),
+        instrument: btc_inst,
+        status: ListingStatus::Trading,
+        description: None,
+        native_symbol: SmolStr::new_static("BTCUSDT"),
+        price_tick: parse_decimal("0.01").unwrap(),
+        qty_step: parse_decimal("0.0001").unwrap(),
+        contract_size: None,
+        quantity_kind: QuantityKind::BaseUnits,
+        capabilities: caps,
+    };
+    let eth_info = ListingInfo {
+        key: eth_key.clone(),
+        instrument: eth_inst,
+        status: ListingStatus::Trading,
+        description: None,
+        native_symbol: SmolStr::new_static("ETH-USDT-SWAP"),
+        price_tick: parse_decimal("0.01").unwrap(),
+        qty_step: parse_decimal("0.01").unwrap(),
+        contract_size: None,
+        quantity_kind: QuantityKind::BaseUnits,
+        capabilities: caps,
+    };
+
+    hub.inner.set_venue_load_fixture(
+        VenueId::Binance,
+        vec![ScopeDescriptor {
+            route: bin_route.clone(),
+            capabilities: caps,
+            has_catalog: true,
+        }],
+        vec![btc_info],
+    );
+    hub.inner.set_venue_load_fixture(
+        VenueId::Okx,
+        vec![ScopeDescriptor {
+            route: okx_route.clone(),
+            capabilities: caps,
+            has_catalog: true,
+        }],
+        vec![eth_info],
+    );
+    {
+        let mut st = hub.inner.state.write();
+        st.timeframes.insert(
+            bin_route.clone(),
+            vec![TimeFrame::Minute5, TimeFrame::Hour1],
+        );
+        st.timeframes.insert(
+            okx_route.clone(),
+            vec![TimeFrame::Minute15, TimeFrame::Hour4],
+        );
+        st.adjustments.insert(bin_route, vec![Adjustment::None]);
+        st.adjustments.insert(okx_route, vec![Adjustment::None]);
+    }
+
+    let candles = make_candles(60, 1_700_000_000_000, 300_000);
+    hub.set_on_candles(move |_| Ok(candles.clone()));
+
+    let btc_sel = InstrumentSelection::new(btc_key);
+    let eth_sel = InstrumentSelection::new(eth_key);
+    let tab1_cfg = CandlestickTabConfig {
+        timeframe: TimeFrame::Minute5,
+        chart_style: ChartStyle::HollowCandles,
+        ..CandlestickTabConfig::default()
+    };
+    let tab2_cfg = CandlestickTabConfig {
+        timeframe: TimeFrame::Hour4,
+        price_scale: PriceScaleMode::Percent,
+        ..CandlestickTabConfig::default()
+    };
+
+    let mut t1 = InstrumentTabEntry::with_selection(btc_sel.clone(), true);
+    t1.config = tab1_cfg;
+    let mut t2 = InstrumentTabEntry::with_selection(eth_sel.clone(), false);
+    t2.config = tab2_cfg;
+    let cfg = InstrumentTabsConfig::from_tabs(vec![t1, t2], 0);
+
+    let hub_srv = Arc::clone(&hub);
+    let mut h = WidgetHarness::for_widget::<CandlestickWidget>(
+        i18n_locales::catalog::embedded(),
+        cfg,
+        move |_rt, services, _host| {
+            services.insert::<dyn CatalogReader>(Arc::clone(&hub_srv) as Arc<dyn CatalogReader>);
+            services
+                .insert::<dyn MarketDataSource>(Arc::clone(&hub_srv) as Arc<dyn MarketDataSource>);
+        },
+    );
+    assert!(h.spy.venue_requests().is_empty());
+
+    for cycle in 0..2 {
+        h.runtime
+            .block_on(hub.inner.load(VenueId::Binance))
+            .expect("load binance");
+        h.runtime
+            .block_on(hub.inner.load(VenueId::Okx))
+            .expect("load okx");
+        h.sync_venue_directory(&hub.inner);
+        h.bump_catalog();
+        h.pump_until(Duration::from_secs(3), |harness| {
+            harness.visible_texts().iter().any(|t| t.starts_with("O "))
+        });
+        assert!(hub.producer.lock().expect("lock").is_some());
+
+        h.runtime.block_on(hub.inner.disconnect(VenueId::Binance));
+        h.sync_venue_directory(&hub.inner);
+        h.bump_catalog();
+        h.pump_frames(3, 16.6);
+        assert_contains_text(h.window(), "Binance Disconnected");
+        assert!(
+            hub.producer
+                .lock()
+                .expect("lock")
+                .as_ref()
+                .is_some_and(|p| p.is_closed())
+        );
+
+        h.set_venue_needs_credentials(VenueId::Binance, true);
+        h.pump_frames(2, 16.6);
+        assert_contains_text(h.window(), "Configure Credentials");
+
+        h.set_venue_needs_credentials(VenueId::Binance, false);
+        h.pump_frames(2, 16.6);
+        if cycle == 0 {
+            assert_contains_text(h.window(), "Connect Binance");
+        }
+
+        let tabs_cfg = h
+            .manager
+            .stage()
+            .pane_widget_ref::<CandlestickWidget>(&h.primary_pane)
+            .expect("candlestick")
+            .tabs()
+            .config();
+        assert_eq!(tabs_cfg.tabs.len(), 2);
+        assert_eq!(tabs_cfg.tabs[0].selection, Some(btc_sel.clone()));
+        assert!(tabs_cfg.tabs[0].pinned);
+        assert_eq!(tabs_cfg.tabs[0].config.timeframe, TimeFrame::Minute5);
+        assert_eq!(
+            tabs_cfg.tabs[0].config.chart_style,
+            ChartStyle::HollowCandles
+        );
+        assert_eq!(tabs_cfg.tabs[1].selection, Some(eth_sel.clone()));
+        assert_eq!(tabs_cfg.tabs[1].config.timeframe, TimeFrame::Hour4);
+        assert_eq!(tabs_cfg.tabs[1].config.price_scale, PriceScaleMode::Percent);
+    }
+
+    h.runtime
+        .block_on(hub.inner.load(VenueId::Binance))
+        .expect("reload binance");
+    h.sync_venue_directory(&hub.inner);
+    h.bump_catalog();
+    h.pump_until(Duration::from_secs(3), |harness| {
+        harness.visible_texts().iter().any(|t| t.starts_with("O "))
+    });
+    assert_not_contains_text(h.window(), "Binance Disconnected");
 }

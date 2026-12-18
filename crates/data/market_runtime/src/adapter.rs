@@ -52,6 +52,8 @@ pub trait VenueAdapter: Send + Sync {
         cancel: &'a CancellationToken,
     ) -> BoxFuture<'a, Result<LoadedCatalog, MarketError>>;
 
+    fn disconnect(&self);
+
     fn supported_timeframes(&self, route: &VenueRoute) -> Result<Vec<TimeFrame>, MarketError>;
     fn supported_adjustments(&self, route: &VenueRoute) -> Result<Vec<Adjustment>, MarketError>;
     fn order_book_depth(&self, route: &VenueRoute) -> Result<u16, MarketError>;

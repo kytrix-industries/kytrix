@@ -132,7 +132,6 @@ pub struct HeatmapHoverCard {
 pub struct ToolbarSyncState<'a> {
     pub venues: &'a [VenueId],
     pub selected_venues: &'a [VenueId],
-    pub awaiting_market: bool,
     pub refresh_disabled: bool,
     pub header_width: f32,
     pub countdown_text: Option<&'a SmolStr>,
@@ -224,7 +223,6 @@ pub fn mount_toolbar(
         .popup_min_width(px(SELECT_POPUP_MIN_WIDTH_PX))
         .clearable(false)
         .placeholder(placeholder)
-        .disabled(state.awaiting_market)
         .mount_with(ctx, header_slots.leading, move |indices| {
             q_select
                 .borrow_mut()
@@ -308,10 +306,6 @@ pub fn sync_toolbar(
             .venue_select
             .set_selected(ctx.window, expected_indices, &ctx.theme);
     }
-
-    handles
-        .venue_select
-        .set_disabled(ctx.window, state.awaiting_market, &ctx.theme);
 
     let want_width = select_width_for_header(state.header_width);
     if (handles.select_width - want_width).abs() > 0.5

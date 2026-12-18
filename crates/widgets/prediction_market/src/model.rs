@@ -15,7 +15,7 @@ use thiserror::Error;
 use ui::kit::icon::IconName;
 use widget::{
     services::LanguageState,
-    status::{FailureSpec, LocalizedText, NoticeSpec},
+    status::{ACTION_SELECT_INSTRUMENT, FailureSpec, LocalizedText, NoticeSpec},
 };
 
 pub const MAX_SERIES: usize = 12;
@@ -389,23 +389,15 @@ impl PredictionBookError {
     }
 }
 
-pub fn market_not_loaded_notice(venues: &[VenueId], lang: &LanguageState) -> NoticeSpec {
-    let names = format_venue_list(venues, lang);
-    let desc = strip_html_tags(&i18n::t!(
-        lang.translate(),
-        "common.market_not_loaded",
-        markets = names
-    ));
-    NoticeSpec::new(LocalizedText::key("common.market_participants"))
-        .with_description(LocalizedText::literal(desc))
-        .with_icon(Some(IconName::Info))
-}
-
 pub fn select_event_notice(lang: &LanguageState) -> NoticeSpec {
     let desc = strip_html_tags(&lang.text("widget.prediction_market.select_event_prompt"));
     NoticeSpec::new(LocalizedText::key("widget.prediction_market.select_event"))
         .with_description(LocalizedText::literal(desc))
         .with_icon(Some(IconName::Activity))
+        .with_primary_action(
+            ACTION_SELECT_INSTRUMENT,
+            LocalizedText::key("widget.common.select_event"),
+        )
 }
 
 pub fn format_venue_name(venue: VenueId, lang: &LanguageState) -> SmolStr {

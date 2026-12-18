@@ -3,10 +3,11 @@ use std::{cell::RefCell, rc::Rc, sync::Arc};
 use ahash::AHashMap;
 use market_model::{
     ports::{CatalogReader, MarketDataSource},
-    venue::{VenueId, VenueRoute},
+    venue::{CapabilityId, VenueId, VenueMask, VenueRoute, venues_supporting},
 };
 use smol_str::SmolStr;
 use ui::{
+    controls::button::ButtonTone,
     kit::icon::IconName,
     math::{LogicalPoint, LogicalRect},
     tree::NodeId,
@@ -17,15 +18,19 @@ use widget::{
     header::{PaneHeaderSlots, mount_split_header},
     identity::WidgetId,
     persistence::WidgetConfig,
-    status::{FailureSpec, LocalizedText, NoticeSpec, WidgetStatusState},
+    services::VenueHostRequest,
+    status::{
+        ACTION_CONFIGURE_CREDENTIALS, ACTION_OPEN_CONNECTION_CENTER, FailureSpec, LocalizedText,
+        NoticeSpec, WidgetStatusState, action_connect_venue, decode_connect_venue,
+        venue_waiting_notice,
+    },
 };
 
 use crate::{
     config::VolumeHeatmapConfig,
     model::{
         HeatmapTile, HeatmapTiming, VenueSpotSnapshot, VolumeHeatmapError, VolumeHeatmapWarm,
-        format_countdown, spot_readable_venues, spot_routes_of, supported_markets_description,
-        unix_millis_now,
+        format_countdown, spot_readable_venues, spot_routes_of, unix_millis_now,
     },
     render::{
         BodyHandles, BodySyncState, HeatmapHoverCard, ToolbarHandles, ToolbarSyncState, UiAction,
@@ -49,6 +54,7 @@ pub struct VolumeHeatmapWidget {
     timing: HeatmapTiming,
     service: Option<VolumeHeatmapService>,
     venues: Vec<VenueId>,
+    loaded_venues: Vec<VenueId>,
     active_venues: Vec<VenueId>,
     active_routes: Vec<(VenueId, Vec<VenueRoute>)>,
     last_venue_routes: AHashMap<VenueId, Vec<VenueRoute>>,
@@ -69,6 +75,7 @@ pub struct VolumeHeatmapWidget {
     actions: UiActionQueue,
     last_host_catalog_gen: u64,
     last_catalog_gen: Option<u64>,
+    last_venue_tracker_gen: u64,
     last_body_rect: Option<LogicalRect>,
     last_header_width: Option<f32>,
     pending_config_dirty: bool,
@@ -136,6 +143,7 @@ impl VolumeHeatmapWidget {
             service.stop();
         }
         self.poll_started = false;
+        self.awaiting_market = false;
         self.active_venues.clear();
         self.active_routes.clear();
         self.is_loading = false;
@@ -150,33 +158,31 @@ impl VolumeHeatmapWidget {
         self.sync_surface_status(ctx);
     }
 
-    fn reconcile_catalog(&mut self, ctx: &mut WidgetContext<'_>, mark_dirty_now: bool) {
+    fn reconcile_catalog(&mut self, ctx: &mut WidgetContext<'_>) {
         self.ensure_service(ctx);
         self.last_host_catalog_gen = ctx.host.catalog.generation();
         self.last_catalog_gen = self.catalog.as_ref().map(|c| c.snapshot().generation());
 
         let (Some(catalog), Some(_market)) = (self.catalog.clone(), self.market.as_ref()) else {
+            self.loaded_venues.clear();
             self.enter_waiting_for_market(ctx);
             return;
         };
 
         let snapshot = catalog.snapshot();
-        let venues = spot_readable_venues(&snapshot);
-        if venues.is_empty() {
-            self.venues = venues;
+        let loaded_venues = spot_readable_venues(&snapshot);
+        self.loaded_venues = loaded_venues;
+        if self.loaded_venues.is_empty() {
             self.enter_waiting_for_market(ctx);
             return;
         }
 
         let was_awaiting = self.awaiting_market;
-        let venues_changed = self.venues != venues;
-        self.venues = venues;
-        self.awaiting_market = false;
-
-        self.venue_cache.retain(|v, _| self.venues.contains(v));
+        self.venue_cache
+            .retain(|v, _| self.loaded_venues.contains(v));
         self.last_venue_routes
-            .retain(|v, _| self.venues.contains(v));
-        for &v in &self.venues {
+            .retain(|v, _| self.loaded_venues.contains(v));
+        for &v in &self.loaded_venues {
             let routes = spot_routes_of(&snapshot, v);
             let routes_changed = self
                 .last_venue_routes
@@ -188,18 +194,7 @@ impl VolumeHeatmapWidget {
             self.last_venue_routes.insert(v, routes);
         }
 
-        let before_len = self.config.venues.len();
-        self.config.venues.retain(|v| self.venues.contains(v));
-        let config_changed = self.config.venues.len() != before_len;
-        if config_changed {
-            if mark_dirty_now {
-                ctx.mark_config_dirty();
-            } else {
-                self.pending_config_dirty = true;
-            }
-        }
-
-        if venues_changed || config_changed || was_awaiting {
+        if was_awaiting {
             self.toolbar_dirty = true;
         }
 
@@ -212,20 +207,26 @@ impl VolumeHeatmapWidget {
             .config
             .venues
             .iter()
+            .filter(|v| self.loaded_venues.contains(v))
             .map(|&v| (v, spot_routes_of(&snapshot, v)))
+            .filter(|(_, routes)| !routes.is_empty())
             .collect();
 
+        if route_map.is_empty() {
+            self.enter_waiting_for_market(ctx);
+            return;
+        }
+
+        self.awaiting_market = false;
+        let next_active_venues: Vec<VenueId> = route_map.iter().map(|(v, _)| *v).collect();
         if was_awaiting
             || !self.poll_started
-            || self.active_venues != self.config.venues
+            || self.active_venues != next_active_venues
             || self.active_routes != route_map
         {
-            self.active_venues = self.config.venues.clone();
+            self.active_venues = next_active_venues;
             self.active_routes = route_map;
             self.last_error = None;
-            if config_changed {
-                self.clear_hover_state(ctx);
-            }
             self.start_active_poll(ctx, true);
         }
     }
@@ -265,12 +266,44 @@ impl VolumeHeatmapWidget {
 
     fn sync_surface_status(&self, ctx: &mut WidgetContext<'_>) {
         if self.awaiting_market {
-            let notice =
-                NoticeSpec::new(LocalizedText::key("instrument_selector.market_not_loaded"))
-                    .with_description(LocalizedText::literal(supported_markets_description(
-                        &ctx.host.language,
-                    )))
-                    .with_icon(Some(IconName::Info));
+            let candidates: &[VenueId] = if !self.config.venues.is_empty() {
+                &self.config.venues
+            } else {
+                &self.venues
+            };
+            let notice = if candidates.len() == 1 {
+                let venue = candidates[0];
+                venue_waiting_notice(
+                    venue,
+                    &ctx.host.venue_state(venue),
+                    ctx.host.needs_credentials(venue),
+                    &ctx.host.language,
+                    None,
+                )
+            } else {
+                let tr = ctx.host.language.translate();
+                let mut spec =
+                    NoticeSpec::new(LocalizedText::key("widget.common.no_venue_connected_title"))
+                        .with_description(LocalizedText::key(
+                            "widget.common.no_venue_connected_desc",
+                        ))
+                        .with_icon(Some(IconName::WifiSlash));
+                for (idx, &venue) in candidates.iter().take(3).enumerate() {
+                    let venue_name = ctx.host.language.text(venue.display_name_key());
+                    let label = tr.format("widget.common.connect_venue", &[("venue", &venue_name)]);
+                    let tone = if idx == 0 {
+                        ButtonTone::Primary
+                    } else {
+                        ButtonTone::Secondary
+                    };
+                    spec = spec.with_action(
+                        action_connect_venue(venue),
+                        LocalizedText::literal(label),
+                        tone,
+                    );
+                }
+                spec
+            };
             ctx.set_status(WidgetStatusState::Waiting(notice), false);
             return;
         }
@@ -387,10 +420,6 @@ impl VolumeHeatmapWidget {
     }
 
     fn handle_select_venues(&mut self, indices: Vec<usize>, ctx: &mut WidgetContext<'_>) {
-        if self.awaiting_market {
-            self.toolbar_dirty = true;
-            return;
-        }
         let mut next_venues: Vec<VenueId> = indices
             .into_iter()
             .filter_map(|idx| self.venues.get(idx).copied())
@@ -400,36 +429,16 @@ impl VolumeHeatmapWidget {
         if next_venues == self.config.venues {
             return;
         }
-        self.config.venues = next_venues;
+        let prev_venues = std::mem::replace(&mut self.config.venues, next_venues);
+        for &venue in &self.config.venues {
+            if !prev_venues.contains(&venue) && !self.loaded_venues.contains(&venue) {
+                ctx.request_venue_action(VenueHostRequest::Connect(venue));
+            }
+        }
         ctx.mark_config_dirty();
-
-        if self.config.venues.is_empty() {
-            self.enter_empty_selection(ctx);
-            return;
-        }
-
-        let Some(catalog) = self.catalog.clone() else {
-            self.enter_waiting_for_market(ctx);
-            return;
-        };
-        let snapshot = catalog.snapshot();
-        let route_map: Vec<(VenueId, Vec<VenueRoute>)> = self
-            .config
-            .venues
-            .iter()
-            .map(|&v| (v, spot_routes_of(&snapshot, v)))
-            .collect();
-        if route_map.iter().any(|(_, routes)| routes.is_empty()) {
-            self.reconcile_catalog(ctx, true);
-            return;
-        }
-
-        self.active_venues = self.config.venues.clone();
-        self.active_routes = route_map;
-        self.last_error = None;
         self.clear_hover_state(ctx);
         self.toolbar_dirty = true;
-        self.start_active_poll(ctx, true);
+        self.reconcile_catalog(ctx);
     }
 
     fn handle_manual_refresh(&mut self, ctx: &mut WidgetContext<'_>) {
@@ -497,7 +506,6 @@ impl VolumeHeatmapWidget {
         let state = ToolbarSyncState {
             venues: &self.venues,
             selected_venues: &self.config.venues,
-            awaiting_market: self.awaiting_market,
             refresh_disabled,
             header_width: self.last_header_width.unwrap_or(0.0),
             countdown_text: self.countdown_text.as_ref(),
@@ -558,8 +566,12 @@ impl Widget for VolumeHeatmapWidget {
             _ => None,
         };
 
+        let venues = venues_supporting(CapabilityId::AllTickers);
         let mut config = init.config;
         config.normalize();
+        let before_len = config.venues.len();
+        config.venues.retain(|v| venues.contains(v));
+        let initial_config_dirty = config.venues.len() != before_len;
 
         let (warm_cache, warm_tiles, warm_next_refresh_ms, has_warm) = match init.warm {
             Some(mut warm) => {
@@ -625,9 +637,8 @@ impl Widget for VolumeHeatmapWidget {
 
         let header_slots = mount_split_header(&mut ctx.ui, init.header_slot);
         let init_toolbar_state = ToolbarSyncState {
-            venues: &[],
+            venues: &venues,
             selected_venues: &config.venues,
-            awaiting_market: false,
             refresh_disabled: true,
             header_width: last_header_width.unwrap_or(0.0),
             countdown_text: countdown_text.as_ref(),
@@ -654,7 +665,8 @@ impl Widget for VolumeHeatmapWidget {
             market,
             timing,
             service,
-            venues: Vec::new(),
+            venues,
+            loaded_venues: Vec::new(),
             active_venues: Vec::new(),
             active_routes: Vec::new(),
             last_venue_routes: AHashMap::new(),
@@ -675,14 +687,15 @@ impl Widget for VolumeHeatmapWidget {
             actions,
             last_host_catalog_gen: ctx.host.catalog.generation(),
             last_catalog_gen: None,
+            last_venue_tracker_gen: ctx.host.venue_tracker_generation(),
             last_body_rect,
             last_header_width,
-            pending_config_dirty: false,
+            pending_config_dirty: initial_config_dirty,
             toolbar_dirty: true,
             body_dirty: true,
         };
 
-        widget.reconcile_catalog(ctx, false);
+        widget.reconcile_catalog(ctx);
         widget.sync_surface_status(ctx);
         widget.flush_toolbar(ctx);
         widget.flush_body(ctx);
@@ -701,14 +714,20 @@ impl Widget for VolumeHeatmapWidget {
         if self.catalog.is_none() || self.market.is_none() {
             self.ensure_service(ctx);
             if self.catalog.is_some() && self.market.is_some() {
-                self.reconcile_catalog(ctx, true);
+                self.reconcile_catalog(ctx);
             }
         }
 
         let host_gen = ctx.host.catalog.generation();
         let catalog_gen = self.catalog.as_ref().map(|c| c.snapshot().generation());
         if host_gen != self.last_host_catalog_gen || catalog_gen != self.last_catalog_gen {
-            self.reconcile_catalog(ctx, true);
+            self.reconcile_catalog(ctx);
+        }
+
+        let venue_gen = ctx.host.venue_tracker_generation();
+        if venue_gen != self.last_venue_tracker_gen {
+            self.last_venue_tracker_gen = venue_gen;
+            self.sync_surface_status(ctx);
         }
 
         self.drain_service_events(ctx);
@@ -826,7 +845,7 @@ impl Widget for VolumeHeatmapWidget {
 
     fn retry(&mut self, ctx: &mut WidgetContext<'_>) {
         self.last_error = None;
-        self.reconcile_catalog(ctx, true);
+        self.reconcile_catalog(ctx);
         if !self.awaiting_market && !self.active_venues.is_empty() {
             self.start_active_poll(ctx, false);
         }
@@ -844,7 +863,6 @@ impl Widget for VolumeHeatmapWidget {
         let toolbar_state = ToolbarSyncState {
             venues: &self.venues,
             selected_venues: &self.config.venues,
-            awaiting_market: self.awaiting_market,
             refresh_disabled,
             header_width: self.last_header_width.unwrap_or(0.0),
             countdown_text: self.countdown_text.as_ref(),
@@ -859,6 +877,32 @@ impl Widget for VolumeHeatmapWidget {
         self.flush_body(ctx);
         self.hover_card
             .apply_theme_or_locale(ctx.ui.window, &ctx.ui.theme, &ctx.host.language);
+    }
+
+    fn on_surface_action(&mut self, action_id: u16, ctx: &mut WidgetContext<'_>) {
+        if let Some(venue) = decode_connect_venue(action_id) {
+            ctx.request_venue_action(VenueHostRequest::Connect(venue));
+        } else if action_id == ACTION_CONFIGURE_CREDENTIALS {
+            let candidates: &[VenueId] = if !self.config.venues.is_empty() {
+                &self.config.venues
+            } else {
+                &self.venues
+            };
+            if let Some(venue) = candidates
+                .iter()
+                .copied()
+                .find(|&v| ctx.host.needs_credentials(v))
+                .or_else(|| candidates.first().copied())
+            {
+                ctx.request_venue_action(VenueHostRequest::ConfigureCredentials(venue));
+            }
+        } else if action_id == ACTION_OPEN_CONNECTION_CENTER {
+            ctx.request_venue_action(VenueHostRequest::OpenConnectionCenter);
+        }
+    }
+
+    fn referenced_venues(&self) -> VenueMask {
+        VenueMask::from_slice(&self.config.venues)
     }
 
     fn config(&self) -> Self::Config {

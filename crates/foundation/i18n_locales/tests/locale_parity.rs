@@ -205,17 +205,126 @@ fn embedded_locales_have_complete_key_and_placeholder_parity() {
         Some("New tab")
     );
     for key in [
+        "common.market_not_loaded",
+        "widget.hyperliquid_wallet.empty_addresses",
         "widget.market_trades.select_instrument_prompt",
         "widget.order_book.select_instrument_prompt",
         "widget.perpetual_metrics.select_instrument_prompt",
     ] {
         let en = catalog.try_text(Locale::En, key).expect("en prompt");
         let zh = catalog.try_text(Locale::ZhCn, key).expect("zh prompt");
+        let en_lower = en.to_lowercase();
         assert!(
-            !en.to_lowercase().contains("top left"),
+            !en_lower.contains("top left") && !en_lower.contains("top-left"),
             "stale en {key}: {en}"
         );
         assert!(!zh.contains("左上角"), "stale zh {key}: {zh}");
+    }
+
+    for removed_key in [
+        "shell.selector.unloaded_market",
+        "shell.venues.title",
+        "shell.venues.loaded_count",
+        "shell.venues.load",
+        "shell.venues.reload",
+        "shell.venues.loading",
+        "shell.venues.failed",
+        "shell.venues.credentials_needed",
+        "shell.venues.configure_credentials",
+    ] {
+        assert!(
+            catalog.try_text(Locale::En, removed_key).is_none(),
+            "obsolete en key still present: {removed_key}"
+        );
+        assert!(
+            catalog.try_text(Locale::ZhCn, removed_key).is_none(),
+            "obsolete zh key still present: {removed_key}"
+        );
+    }
+
+    for static_key in [
+        "shell.connection_center.title",
+        "shell.connection_center.section_venues",
+        "shell.connection_center.section_system",
+        "shell.connection_center.kytrix_cloud",
+        "shell.connection_center.connect",
+        "shell.connection_center.disconnect",
+        "shell.connection_center.refresh",
+        "shell.connection_center.cancel",
+        "shell.connection_center.retry",
+        "shell.connection_center.configure_credentials",
+        "shell.connection_center.open_network_settings",
+        "shell.connection_center.open_venue_settings",
+        "shell.connection_center.status_connected",
+        "shell.connection_center.status_connecting",
+        "shell.connection_center.status_disconnected",
+        "shell.connection_center.status_failed",
+        "shell.connection_center.credentials_required",
+        "shell.connection_center.rtt_pending",
+        "shell.selector.configure_credentials",
+        "shell.selector.network_settings",
+        "shell.selector.route_direct",
+        "shell.selector.route_system",
+        "shell.selector.all_disconnected_title",
+        "shell.selector.all_disconnected_hint",
+        "shell.selector.prediction_scope_all",
+        "shell.selector.search_events_placeholder",
+        "shell.selector.translate_events",
+        "shell.selector.translating_events",
+        "widget.common.switch_instrument",
+        "widget.common.open_connections",
+        "widget.common.no_venue_connected_title",
+        "widget.common.no_venue_connected_desc",
+        "widget.common.select_event",
+        "shell.credentials.longbridge_title",
+        "shell.credentials.save_and_connect",
+    ] {
+        for locale in Locale::ALL {
+            assert!(
+                catalog.try_text(locale, static_key).is_some(),
+                "missing static key `{static_key}` in {locale:?}"
+            );
+        }
+    }
+
+    assert_eq!(
+        catalog
+            .try_format(
+                Locale::En,
+                "shell.connection_center.connected_summary",
+                &[("loaded", &"2"), ("total", &"5")],
+            )
+            .as_deref(),
+        Some("Connected 2/5")
+    );
+    assert_eq!(
+        catalog
+            .try_format(
+                Locale::ZhCn,
+                "shell.connection_center.connected_summary",
+                &[("loaded", &"2"), ("total", &"5")],
+            )
+            .as_deref(),
+        Some("连接 2/5")
+    );
+    for (key, param, val) in [
+        ("shell.connection_center.route_label", "route", "Direct"),
+        ("shell.connection_center.rtt_ms", "ms", "18"),
+        ("shell.selector.connect_venue", "venue", "Binance"),
+        ("shell.selector.connecting_venue", "venue", "Binance"),
+        ("shell.selector.disconnected_hint", "venue", "Binance"),
+        ("shell.selector.credentials_hint", "venue", "Longbridge"),
+        ("shell.selector.current_route", "route", "Direct"),
+        ("widget.common.venue_disconnected_title", "venue", "Binance"),
+        ("widget.common.venue_disconnected_desc", "venue", "Binance"),
+        ("widget.common.connect_venue", "venue", "Binance"),
+    ] {
+        for locale in Locale::ALL {
+            let formatted = catalog
+                .try_format(locale, key, &[(param, &val)])
+                .unwrap_or_else(|| panic!("missing formatted key `{key}` in {locale:?}"));
+            assert!(formatted.contains(val));
+        }
     }
 }
 

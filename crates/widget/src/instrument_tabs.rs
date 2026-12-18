@@ -1,7 +1,7 @@
 use std::{any::Any, cell::RefCell, rc::Rc};
 
 use ahash::AHashMap;
-use market_model::instrument::InstrumentSelection;
+use market_model::{instrument::InstrumentSelection, venue::VenueMask};
 use serde::{
     Deserialize, Deserializer, Serialize, Serializer,
     de::{IgnoredAny, MapAccess, Visitor},
@@ -23,8 +23,14 @@ use crate::{
     identity::WidgetId,
     pane::chrome::venue_brand_icon,
     persistence::{TabId, VersionedWidgetConfig, WidgetConfig, WidgetConfigSchemaVersion},
-    services::{InstrumentPickerPurpose, InstrumentPickerRequest, PickerHandle, WidgetHost},
-    status::WidgetStatusState,
+    services::{
+        InstrumentPickerPurpose, InstrumentPickerRequest, PickerHandle, VenueHostRequest,
+        WidgetHost,
+    },
+    status::{
+        ACTION_CONFIGURE_CREDENTIALS, ACTION_OPEN_CONNECTION_CENTER, ACTION_SELECT_INSTRUMENT,
+        WidgetStatusState, decode_connect_venue,
+    },
     tab_strip::{PaneTabItem, PaneTabStrip, PaneTabStripConfig, TabInlineAction, TabStripEvent},
     warm_cache::WarmPayload,
 };
@@ -509,12 +515,41 @@ impl<C: WidgetConfig, W: 'static> InstrumentTabs<C, W> {
 
     pub fn on_surface_action<B: InstrumentTabBehavior<TabConfig = C, TabWarm = W>>(
         &mut self,
+        action_id: u16,
         body: &mut B,
         ctx: &mut WidgetContext<'_>,
     ) {
-        if let Some(tab_id) = self.active_tab_id() {
-            self.open_picker_for_tab(tab_id, body, ctx);
+        if action_id == ACTION_SELECT_INSTRUMENT {
+            if let Some(tab_id) = self.active_tab_id() {
+                self.open_picker_for_tab(tab_id, body, ctx);
+            }
+            return;
         }
+        if let Some(venue) = decode_connect_venue(action_id) {
+            ctx.request_venue_action(VenueHostRequest::Connect(venue));
+            return;
+        }
+        if action_id == ACTION_CONFIGURE_CREDENTIALS {
+            if let Some(sel) = self.active_selection() {
+                ctx.request_venue_action(VenueHostRequest::ConfigureCredentials(
+                    sel.listing.route.venue,
+                ));
+            }
+            return;
+        }
+        if action_id == ACTION_OPEN_CONNECTION_CENTER {
+            ctx.request_venue_action(VenueHostRequest::OpenConnectionCenter);
+        }
+    }
+
+    pub fn referenced_venues(&self) -> VenueMask {
+        let mut mask = VenueMask::EMPTY;
+        for tab in &self.tabs {
+            if let Some(sel) = &tab.selection {
+                mask.insert(sel.listing.route.venue);
+            }
+        }
+        mask
     }
 
     pub fn on_theme_or_locale<B: InstrumentTabBehavior<TabConfig = C, TabWarm = W>>(

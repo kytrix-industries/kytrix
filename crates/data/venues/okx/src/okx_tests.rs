@@ -3051,3 +3051,66 @@ async fn ws_end_to_end_fault_matrix_and_resync_loopback() {
         MarketError::ServiceClosed
     );
 }
+
+#[tokio::test]
+async fn disconnect_clears_catalog_and_resets_sub_id() {
+    let queries = Arc::new(Mutex::new(Vec::new()));
+    let mode = Arc::new(AtomicUsize::new(0));
+    let http_addr = spawn_okx_http_server(Arc::clone(&queries), Arc::clone(&mode)).await;
+    let frames = Arc::new(Mutex::new(Vec::new()));
+    let (ws_addr, _push_tx) = spawn_okx_ws_server(Arc::clone(&frames)).await;
+    let endpoints = OkxEndpoints::new(format!("http://{http_addr}"), format!("ws://{ws_addr}"));
+    let adapter = OkxAdapter::with_endpoints(endpoints);
+    let (ctx, _, _) = test_context(OkxRegion::Global);
+    let cancel = CancellationToken::new();
+
+    assert!(
+        adapter
+            .all_tickers(&ctx, spot_route())
+            .await
+            .unwrap()
+            .is_empty()
+    );
+
+    let loaded = adapter.load_catalog(&ctx, &cancel).await.unwrap();
+    assert!(!loaded.listings.is_empty());
+    let spot_tickers = adapter.all_tickers(&ctx, spot_route()).await.unwrap();
+    assert_eq!(spot_tickers.len(), 1);
+    assert_eq!(spot_tickers[0].listing, spot_listing("BTC/USDT"));
+
+    let sub1 = adapter
+        .subscribe_trades(&ctx, spot_listing("BTC/USDT"))
+        .await
+        .unwrap();
+    let frame1 = wait_for_frame(&frames, "/ws/v5/public", r#""channel":"trades""#).await;
+    assert!(frame1.contains(r#""id":"1""#));
+    drop(sub1);
+    wait_for_frame(&frames, "/ws/v5/public", r#""op":"unsubscribe""#).await;
+
+    adapter.disconnect();
+    adapter.disconnect();
+
+    assert!(
+        adapter
+            .all_tickers(&ctx, spot_route())
+            .await
+            .unwrap()
+            .is_empty()
+    );
+
+    frames.lock().await.clear();
+    let sub_after = adapter
+        .subscribe_trades(&ctx, spot_listing("BTC/USDT"))
+        .await
+        .unwrap();
+    let frame_after = wait_for_frame(&frames, "/ws/v5/public", r#""channel":"trades""#).await;
+    assert!(frame_after.contains(r#""id":"1""#));
+    drop(sub_after);
+
+    let reloaded = adapter.load_catalog(&ctx, &cancel).await.unwrap();
+    assert!(!reloaded.listings.is_empty());
+    assert_eq!(
+        adapter.all_tickers(&ctx, spot_route()).await.unwrap().len(),
+        1
+    );
+}

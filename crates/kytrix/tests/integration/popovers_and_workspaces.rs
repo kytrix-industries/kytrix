@@ -339,11 +339,8 @@ fn titlebar_and_popovers_survive_clock_ticks_ws_updates_and_cross_second_clicks(
         .titlebar()
         .workspace_trigger_node()
         .expect("workspace trigger");
-    let venues_trigger0 = h
-        .shell
-        .titlebar()
-        .venues_trigger_node()
-        .expect("venues trigger");
+    let drag_nodes0 = h.shell.titlebar().drag_nodes();
+    assert_eq!(drag_nodes0.len(), 1);
     let settings_btn0 = h
         .shell
         .titlebar()
@@ -403,10 +400,7 @@ fn titlebar_and_popovers_survive_clock_ticks_ws_updates_and_cross_second_clicks(
             h.shell.titlebar().workspace_trigger_node(),
             Some(ws_trigger0)
         );
-        assert_eq!(
-            h.shell.titlebar().venues_trigger_node(),
-            Some(venues_trigger0)
-        );
+        assert_eq!(h.shell.titlebar().drag_nodes(), drag_nodes0);
         assert_eq!(
             h.shell.titlebar().settings_button_node(),
             Some(settings_btn0)
@@ -480,36 +474,32 @@ fn titlebar_and_popovers_survive_clock_ticks_ws_updates_and_cross_second_clicks(
     h.step_ms(180.0);
     assert!(!h.shell.workspace_popover().is_open());
 
-    let venues_trigger = h
-        .shell
-        .titlebar()
-        .venues_trigger_node()
-        .expect("venues trigger");
-    let venues_pt = h.node_center(venues_trigger);
-    h.move_pointer(venues_pt);
-    h.pointer_down(venues_pt);
+    let conn_trigger = h.shell.statusbar().right_slot_node();
+    let conn_pt = h.node_center(conn_trigger);
+    h.move_pointer(conn_pt);
+    h.pointer_down(conn_pt);
     h.set_clock("2026-07-15T14:30:07Z".parse().expect("ts"));
     send_ws(&h, 45);
     h.step_ms(16.0);
-    h.pointer_up(venues_pt);
+    h.pointer_up(conn_pt);
     h.step_ms(16.0);
-    assert!(h.shell.venues_popover().is_open());
+    assert!(h.shell.statusbar().connection_popover_open());
 
-    let v_card0 = h
+    let conn_card0 = h
         .shell
-        .venues_popover()
+        .statusbar()
         .active_card_node()
-        .expect("venues card");
+        .expect("connection center card");
     for sec in [8, 9] {
         let ts: Timestamp = format!("2026-07-15T14:30:0{sec}Z").parse().expect("ts");
         h.set_clock(ts);
         send_ws(&h, 50 + sec);
         h.step_ms(16.0);
-        assert_eq!(h.shell.venues_popover().active_card_node(), Some(v_card0));
+        assert_eq!(h.shell.statusbar().active_card_node(), Some(conn_card0));
     }
     h.key_down(KeyCode::Escape, Modifiers::default());
     h.step_ms(180.0);
-    assert!(!h.shell.venues_popover().is_open());
+    assert!(!h.shell.statusbar().connection_popover_open());
 
     let settings_btn = h
         .shell
@@ -782,71 +772,59 @@ fn overlays_first_open_multiframe_hitboxes_align_without_prior_click() {
     h.step_ms(180.0);
     assert!(!h.shell.workspace_popover().is_open());
 
-    let venues_trigger = h
-        .shell
-        .titlebar()
-        .venues_trigger_node()
-        .expect("venues trigger");
-    h.click_node(venues_trigger);
+    let conn_trigger = h.shell.statusbar().right_slot_node();
+    h.click_node(conn_trigger);
     h.step_ms(1.0);
     for _ in 0..12 {
         h.step_ms(16.0);
     }
-    assert!(h.shell.venues_popover().is_open());
+    assert!(h.shell.statusbar().connection_popover_open());
 
-    let (load_btn, load_rect) = {
+    let (connect_btn, connect_rect) = {
         let card = h
             .shell
-            .venues_popover()
+            .statusbar()
             .active_card_node()
-            .expect("venues card");
-        let load_label = h
+            .expect("connection center card");
+        let connect_label = h
             .shell
             .host()
             .language
             .translate()
-            .text("shell.venues.load");
+            .text("shell.connection_center.connect");
         let win = h.headless.window(h.win_id).expect("win");
-        let active_venues_trigger = h
-            .shell
-            .titlebar()
-            .venues_trigger_node()
-            .expect("venues trigger");
+        let card_rect = win.node_geometry(card).expect("conn card geom").world_rect;
         let trigger_rect = win
-            .node_geometry(active_venues_trigger)
-            .expect("venues trigger geom")
+            .node_geometry(conn_trigger)
+            .expect("conn trigger geom")
             .world_rect;
-        let card_rect = win
-            .node_geometry(card)
-            .expect("venues card geom")
-            .world_rect;
-        let win_cx = win.viewport().width.0 * 0.5;
-        let trigger_cx = trigger_rect.origin.x.0 + trigger_rect.size.width.0 * 0.5;
-        let card_cx = card_rect.origin.x.0 + card_rect.size.width.0 * 0.5;
+        let card_right = card_rect.origin.x.0 + card_rect.size.width.0;
+        let trigger_right = trigger_rect.origin.x.0 + trigger_rect.size.width.0;
         assert!(
-            (trigger_cx - win_cx).abs() <= 0.5 && (trigger_cx - card_cx).abs() <= 0.5,
-            "venues trigger must align horizontally with window and popover center: trigger={trigger_cx}, card={card_cx}, win={win_cx}"
+            (card_right - trigger_right).abs() <= 4.0,
+            "connection center popover must end-align with right status slot: card_right={card_right}, trigger_right={trigger_right}"
         );
-        let btn = find_node_by_a11y_label(win, card, load_label.as_str()).expect("venue load btn");
-        let rect = win.node_rect(btn).expect("load rect");
+        let btn =
+            find_node_by_a11y_label(win, card, connect_label.as_str()).expect("venue connect btn");
+        let rect = win.node_rect(btn).expect("connect rect");
         (btn, rect)
     };
-    let load_bottom_right = LogicalPoint::new(
-        px(load_rect.origin.x.0 + load_rect.size.width.0 - 2.0),
-        px(load_rect.origin.y.0 + load_rect.size.height.0 - 2.0),
+    let connect_bottom_right = LogicalPoint::new(
+        px(connect_rect.origin.x.0 + connect_rect.size.width.0 - 2.0),
+        px(connect_rect.origin.y.0 + connect_rect.size.height.0 - 2.0),
     );
-    h.move_pointer(load_bottom_right);
+    h.move_pointer(connect_bottom_right);
     assert!(
         h.headless
             .window(h.win_id)
             .expect("win")
-            .is_hovered(load_btn),
-        "venues popover load button must hover accurately after enter animation settles"
+            .is_hovered(connect_btn),
+        "connection center connect button must hover accurately after enter animation settles"
     );
     assert_eq!(h.shell.current_cursor(), Cursor::Pointer);
     h.key_down(KeyCode::Escape, Modifiers::default());
     h.step_ms(180.0);
-    assert!(!h.shell.venues_popover().is_open());
+    assert!(!h.shell.statusbar().connection_popover_open());
 
     h.shell.statusbar_mut().toggle_ws_popover();
     h.step_ms(1.0);

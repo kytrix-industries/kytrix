@@ -2,7 +2,10 @@ use std::{cell::RefCell, rc::Rc, sync::Arc};
 
 use ahash::AHashMap;
 use data_core::{address::EvmAddress, decimal::Decimal};
-use market_model::ports::{CatalogReader, HyperliquidWalletSource};
+use market_model::{
+    ports::{CatalogReader, HyperliquidWalletSource},
+    venue::{VenueId, VenueMask},
+};
 use smol_str::{SmolStr, format_smolstr};
 use time::UtcOffset;
 use ui::{
@@ -31,8 +34,11 @@ use widget::{
     header::mount_trailing_header,
     identity::WidgetId,
     persistence::WidgetConfig,
-    services::LanguageState,
-    status::{LocalizedText, NoticeSpec, WidgetStatusState},
+    services::{LanguageState, VenueHostRequest},
+    status::{
+        ACTION_CONFIGURE_CREDENTIALS, ACTION_OPEN_CONNECTION_CENTER, WidgetStatusState,
+        decode_connect_venue, venue_waiting_notice,
+    },
 };
 
 use crate::{
@@ -47,7 +53,7 @@ use crate::{
     model::{
         ACCOUNT_HEADER_HEIGHT, DetailSnapshot, DetailTab, HyperliquidWalletWarm, TimelineSnapshot,
         WALLET_CARD_HEIGHT, WalletError, WalletOverviewSnapshot, WalletPage,
-        hyperliquid_unloaded_notice, hyperliquid_wallet_routes,
+        hyperliquid_wallet_routes,
     },
     service::{HyperliquidWalletService, WalletServiceEvent},
     timeline::{TIMELINE_HEIGHT, TimelineChartInput, build_timeline_chart, mount_timeline_tooltip},
@@ -115,6 +121,7 @@ pub struct HyperliquidWalletWidget {
     routes_loaded: bool,
     last_host_catalog_gen: u64,
     last_catalog_gen: Option<u64>,
+    last_venue_tracker_gen: u64,
     last_time_zone: UtcOffset,
     last_body_size: LogicalSize,
     overview_actions: OverviewActionQueue,
@@ -219,13 +226,14 @@ impl HyperliquidWalletWidget {
 
     fn sync_surface_status(&self, ctx: &mut WidgetContext<'_>) {
         if !self.routes_loaded {
-            let notice = hyperliquid_unloaded_notice(&ctx.host.language);
-            ctx.set_status(
-                WidgetStatusState::Waiting(
-                    NoticeSpec::new(LocalizedText::literal(notice)).with_icon(Some(IconName::Info)),
-                ),
-                false,
+            let notice = venue_waiting_notice(
+                VenueId::Hyperliquid,
+                &ctx.host.venue_state(VenueId::Hyperliquid),
+                ctx.host.needs_credentials(VenueId::Hyperliquid),
+                &ctx.host.language,
+                None,
             );
+            ctx.set_status(WidgetStatusState::Waiting(notice), false);
             return;
         }
         ctx.set_status(WidgetStatusState::Ready, true);
@@ -985,6 +993,7 @@ impl Widget for HyperliquidWalletWidget {
             routes_loaded: false,
             last_host_catalog_gen: ctx.host.catalog.generation(),
             last_catalog_gen: None,
+            last_venue_tracker_gen: ctx.host.venue_tracker_generation(),
             last_time_zone,
             last_body_size: LogicalSize::ZERO,
             overview_actions: Rc::new(RefCell::new(Vec::new())),
@@ -1029,6 +1038,12 @@ impl Widget for HyperliquidWalletWidget {
         let catalog_gen = self.catalog.as_ref().map(|cat| cat.snapshot().generation());
         if host_gen != self.last_host_catalog_gen || catalog_gen != self.last_catalog_gen {
             self.reconcile_catalog(ctx);
+        }
+
+        let venue_gen = ctx.host.venue_tracker_generation();
+        if venue_gen != self.last_venue_tracker_gen {
+            self.last_venue_tracker_gen = venue_gen;
+            self.ui_dirty = true;
         }
 
         let current_tz = ctx.host.current_time_zone(ctx.reactive);
@@ -1106,6 +1121,24 @@ impl Widget for HyperliquidWalletWidget {
                 &ctx.host.dispatcher,
                 &ctx.host.language,
             );
+        }
+    }
+
+    fn on_surface_action(&mut self, action_id: u16, ctx: &mut WidgetContext<'_>) {
+        if let Some(venue) = decode_connect_venue(action_id) {
+            ctx.request_venue_action(VenueHostRequest::Connect(venue));
+        } else if action_id == ACTION_CONFIGURE_CREDENTIALS {
+            ctx.request_venue_action(VenueHostRequest::ConfigureCredentials(VenueId::Hyperliquid));
+        } else if action_id == ACTION_OPEN_CONNECTION_CENTER {
+            ctx.request_venue_action(VenueHostRequest::OpenConnectionCenter);
+        }
+    }
+
+    fn referenced_venues(&self) -> VenueMask {
+        if self.addresses.is_empty() {
+            VenueMask::EMPTY
+        } else {
+            VenueMask::single(VenueId::Hyperliquid)
         }
     }
 

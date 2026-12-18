@@ -136,6 +136,10 @@ impl VenueAdapter for PolymarketAdapter {
         })
     }
 
+    fn disconnect(&self) {
+        self.ws_assets.clear();
+    }
+
     fn supported_timeframes(&self, route: &VenueRoute) -> Result<Vec<TimeFrame>, MarketError> {
         Err(MarketError::UnsupportedCapability {
             route: route.clone(),

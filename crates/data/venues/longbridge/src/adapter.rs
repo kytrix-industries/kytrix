@@ -1,5 +1,8 @@
 use std::{
-    sync::Arc,
+    sync::{
+        Arc,
+        atomic::{AtomicU64, Ordering},
+    },
     time::{Duration, Instant},
 };
 
@@ -28,9 +31,12 @@ use market_model::{
     },
     venue::{CapabilityId, VenueId, VenueRoute},
 };
-use market_runtime::adapter::{
-    HyperliquidWalletAdapter, LoadedCatalog, MarketFeedAdapter, PerpStatsAdapter,
-    PredictionAdapter, VenueAdapter, VenueContext,
+use market_runtime::{
+    adapter::{
+        HyperliquidWalletAdapter, LoadedCatalog, MarketFeedAdapter, PerpStatsAdapter,
+        PredictionAdapter, VenueAdapter, VenueContext,
+    },
+    ws_pool::WsConnectionPool,
 };
 use prost::Message;
 use smol_str::SmolStr;
@@ -45,7 +51,7 @@ use crate::{
     catalog::fetch_us_catalog,
     credentials::load_credentials,
     endpoints::{LongbridgeEndpoints, normalize_us_listing_symbol, validate_us_route},
-    session::{PushSubGuard, QuoteSession},
+    session::{LONGBRIDGE_METRIC_ID, PushSubGuard, QuoteSession},
 };
 
 const TRADE_SESSION_ALL: i32 = 100;
@@ -62,9 +68,14 @@ struct CachedCalendar {
 
 pub struct LongbridgeAdapter {
     endpoints_override: Option<LongbridgeEndpoints>,
-    session: tokio::sync::Mutex<Option<Arc<QuoteSession>>>,
-    calendar: tokio::sync::Mutex<Option<CachedCalendar>>,
+    session: parking_lot::Mutex<Option<Arc<QuoteSession>>>,
+    connect_lock: tokio::sync::Mutex<()>,
+    calendar: parking_lot::Mutex<Option<CachedCalendar>>,
+    calendar_lock: tokio::sync::Mutex<()>,
     catalog: parking_lot::RwLock<AHashMap<ListingKey, SmolStr>>,
+    ws_pool: parking_lot::Mutex<Option<Arc<WsConnectionPool>>>,
+    disconnect_token: parking_lot::Mutex<CancellationToken>,
+    epoch: AtomicU64,
 }
 
 impl Default for LongbridgeAdapter {
@@ -77,18 +88,28 @@ impl LongbridgeAdapter {
     pub fn new() -> Self {
         Self {
             endpoints_override: None,
-            session: tokio::sync::Mutex::new(None),
-            calendar: tokio::sync::Mutex::new(None),
+            session: parking_lot::Mutex::new(None),
+            connect_lock: tokio::sync::Mutex::new(()),
+            calendar: parking_lot::Mutex::new(None),
+            calendar_lock: tokio::sync::Mutex::new(()),
             catalog: parking_lot::RwLock::new(AHashMap::new()),
+            ws_pool: parking_lot::Mutex::new(None),
+            disconnect_token: parking_lot::Mutex::new(CancellationToken::new()),
+            epoch: AtomicU64::new(1),
         }
     }
 
     pub fn with_endpoints(endpoints: LongbridgeEndpoints) -> Self {
         Self {
             endpoints_override: Some(endpoints),
-            session: tokio::sync::Mutex::new(None),
-            calendar: tokio::sync::Mutex::new(None),
+            session: parking_lot::Mutex::new(None),
+            connect_lock: tokio::sync::Mutex::new(()),
+            calendar: parking_lot::Mutex::new(None),
+            calendar_lock: tokio::sync::Mutex::new(()),
             catalog: parking_lot::RwLock::new(AHashMap::new()),
+            ws_pool: parking_lot::Mutex::new(None),
+            disconnect_token: parking_lot::Mutex::new(CancellationToken::new()),
+            epoch: AtomicU64::new(1),
         }
     }
 
@@ -101,29 +122,93 @@ impl LongbridgeAdapter {
         }
     }
 
+    pub(crate) fn current_epoch_and_token(&self) -> (u64, CancellationToken) {
+        let guard = self.disconnect_token.lock();
+        (self.epoch.load(Ordering::Acquire), guard.child_token())
+    }
+
+    pub(crate) fn commit_session(
+        &self,
+        epoch: u64,
+        adapter_cancel: &CancellationToken,
+        cancel: &CancellationToken,
+        fresh: Arc<QuoteSession>,
+    ) -> Result<Arc<QuoteSession>, MarketError> {
+        let mut slot = self.session.lock();
+        if self.epoch.load(Ordering::Acquire) != epoch
+            || adapter_cancel.is_cancelled()
+            || cancel.is_cancelled()
+        {
+            drop(slot);
+            fresh.close();
+            return Err(MarketError::Cancelled);
+        }
+        *slot = Some(Arc::clone(&fresh));
+        Ok(fresh)
+    }
+
     async fn ensure_session(
         &self,
         ctx: &VenueContext,
+        epoch: u64,
+        adapter_cancel: &CancellationToken,
         cancel: &CancellationToken,
     ) -> Result<Arc<QuoteSession>, MarketError> {
+        *self.ws_pool.lock() = Some(Arc::clone(&ctx.ws_pool));
+
         let venues_snap = ctx.venues_config.borrow().clone();
         let region = venues_snap.settings.longbridge_region;
         let venues_gen = venues_snap.generation;
         let route_gen = ctx.transport.router().current_table().generation;
 
-        let mut slot = self.session.lock().await;
-        if let Some(existing) = slot.as_ref() {
-            if existing.matches(venues_gen, region, route_gen) {
-                return Ok(Arc::clone(existing));
+        if let Some(existing) = self.session.lock().as_ref().cloned()
+            && existing.matches(venues_gen, region, route_gen)
+        {
+            return Ok(existing);
+        }
+
+        let _connect_guard = tokio::select! {
+            biased;
+            _ = cancel.cancelled() => return Err(MarketError::Cancelled),
+            _ = adapter_cancel.cancelled() => return Err(MarketError::Cancelled),
+            guard = self.connect_lock.lock() => guard,
+        };
+
+        if self.epoch.load(Ordering::Acquire) != epoch
+            || adapter_cancel.is_cancelled()
+            || cancel.is_cancelled()
+        {
+            return Err(MarketError::Cancelled);
+        }
+
+        let venues_snap = ctx.venues_config.borrow().clone();
+        let region = venues_snap.settings.longbridge_region;
+        let venues_gen = venues_snap.generation;
+        let route_gen = ctx.transport.router().current_table().generation;
+
+        {
+            let mut slot = self.session.lock();
+            if let Some(existing) = slot.as_ref() {
+                if existing.matches(venues_gen, region, route_gen) {
+                    return Ok(Arc::clone(existing));
+                }
+                existing.close();
+                *slot = None;
             }
-            existing.close();
-            *slot = None;
         }
 
         let endpoints = self.resolve_endpoints(ctx);
-        let fresh = QuoteSession::connect(ctx, &endpoints, venues_gen, region, cancel).await?;
-        *slot = Some(Arc::clone(&fresh));
-        Ok(fresh)
+        let connect_cancel = adapter_cancel.child_token();
+        let fresh = tokio::select! {
+            biased;
+            _ = cancel.cancelled() => {
+                connect_cancel.cancel();
+                return Err(MarketError::Cancelled);
+            }
+            res = QuoteSession::connect(ctx, &endpoints, venues_gen, region, &connect_cancel) => res?,
+        };
+
+        self.commit_session(epoch, adapter_cancel, cancel, fresh)
     }
 
     fn resolve_native_symbol(&self, listing: &ListingKey) -> Result<SmolStr, MarketError> {
@@ -141,8 +226,14 @@ impl LongbridgeAdapter {
         cancel: &CancellationToken,
     ) -> Result<(SmolStr, Arc<QuoteSession>), MarketError> {
         validate_us_route(&listing.route, capability)?;
+        let (epoch, adapter_cancel) = self.current_epoch_and_token();
+        if cancel.is_cancelled() || adapter_cancel.is_cancelled() {
+            return Err(MarketError::Cancelled);
+        }
         let native = self.resolve_native_symbol(listing)?;
-        let session = self.ensure_session(ctx, cancel).await?;
+        let session = self
+            .ensure_session(ctx, epoch, &adapter_cancel, cancel)
+            .await?;
         Ok((native, session))
     }
 
@@ -151,13 +242,20 @@ impl LongbridgeAdapter {
         session: &QuoteSession,
         cancel: &CancellationToken,
     ) -> Result<MarketCalendar, MarketError> {
-        let mut slot = self.calendar.lock().await;
-        if let Some(cached) = slot.as_ref()
+        if let Some(cached) = self.calendar.lock().as_ref()
             && cached.fetched_at.elapsed() < CALENDAR_TTL
         {
             return Ok(cached.calendar.clone());
         }
 
+        let _calendar_guard = self.calendar_lock.lock().await;
+        if let Some(cached) = self.calendar.lock().as_ref()
+            && cached.fetched_at.elapsed() < CALENDAR_TTL
+        {
+            return Ok(cached.calendar.clone());
+        }
+
+        let epoch = self.epoch.load(Ordering::Acquire);
         let today = jiff::Timestamp::now().to_zoned(ny_timezone()).date();
         let beg = today
             .checked_sub(Span::new().days(5))
@@ -181,6 +279,10 @@ impl LongbridgeAdapter {
             reason: SmolStr::new_static("invalid market trade day response"),
         })?;
         let calendar = MarketCalendar::from_yyyymmdd(&resp.half_trade_day);
+        let mut slot = self.calendar.lock();
+        if self.epoch.load(Ordering::Acquire) != epoch {
+            return Err(MarketError::Cancelled);
+        }
         *slot = Some(CachedCalendar {
             calendar: calendar.clone(),
             fetched_at: Instant::now(),
@@ -200,16 +302,50 @@ impl VenueAdapter for LongbridgeAdapter {
         cancel: &'a CancellationToken,
     ) -> BoxFuture<'a, Result<LoadedCatalog, MarketError>> {
         Box::pin(async move {
+            *self.ws_pool.lock() = Some(Arc::clone(&ctx.ws_pool));
+            let (epoch, adapter_cancel) = self.current_epoch_and_token();
             let _ = load_credentials(ctx.secrets.as_ref()).await?;
             let endpoints = self.resolve_endpoints(ctx);
-            let loaded = fetch_us_catalog(ctx, &endpoints, cancel).await?;
+            let loaded = tokio::select! {
+                biased;
+                _ = cancel.cancelled() => {
+                    adapter_cancel.cancel();
+                    return Err(MarketError::Cancelled);
+                }
+                res = fetch_us_catalog(ctx, &endpoints, &adapter_cancel) => res?,
+            };
             let mut map = AHashMap::with_capacity(loaded.listings.len());
             for listing in &loaded.listings {
                 map.insert(listing.key.clone(), listing.native_symbol.clone());
             }
-            *self.catalog.write() = map;
+            let mut catalog = self.catalog.write();
+            if self.epoch.load(Ordering::Acquire) != epoch
+                || adapter_cancel.is_cancelled()
+                || cancel.is_cancelled()
+            {
+                return Err(MarketError::Cancelled);
+            }
+            *catalog = map;
             Ok(loaded)
         })
+    }
+
+    fn disconnect(&self) {
+        let prev_token = {
+            let mut guard = self.disconnect_token.lock();
+            self.epoch.fetch_add(1, Ordering::AcqRel);
+            std::mem::replace(&mut *guard, CancellationToken::new())
+        };
+        prev_token.cancel();
+
+        if let Some(session) = self.session.lock().take() {
+            session.close();
+        }
+        *self.calendar.lock() = None;
+        self.catalog.write().clear();
+        if let Some(pool) = self.ws_pool.lock().take() {
+            pool.remove_external_metric(LONGBRIDGE_METRIC_ID);
+        }
     }
 
     fn supported_timeframes(&self, route: &VenueRoute) -> Result<Vec<TimeFrame>, MarketError> {

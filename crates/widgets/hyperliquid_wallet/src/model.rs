@@ -130,15 +130,6 @@ pub fn route_label(route: &VenueRoute, lang: &LanguageState) -> SmolStr {
     format_smolstr!("{venue} · {}", route.scope.as_str())
 }
 
-pub fn hyperliquid_unloaded_notice(lang: &LanguageState) -> SmolStr {
-    let market = lang.text("venue.hyperliquid");
-    i18n::t!(
-        lang.translate(),
-        "window.market_participants.unloaded",
-        market = market
-    )
-}
-
 pub fn hyperliquid_wallet_routes(catalog: &dyn CatalogReader) -> Vec<VenueRoute> {
     let snapshot = catalog.snapshot();
     let mut routes: Vec<VenueRoute> = snapshot

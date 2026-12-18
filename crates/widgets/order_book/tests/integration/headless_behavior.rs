@@ -14,7 +14,7 @@ use data_core::{
 };
 use i18n::locale::Locale;
 use market_model::{
-    error::MarketError,
+    error::{MarketError, VenueLoadState},
     instrument::{
         CatalogSnapshot, Instrument, InstrumentSelection, ListingInfo, ListingKey, ListingStatus,
         QuantityKind,
@@ -25,15 +25,15 @@ use market_model::{
         TakerVolumePoint, Ticker, TimeFrame,
     },
     memory::InMemoryMarketHub,
-    ports::{CatalogReader, MarketDataSource},
+    ports::{CatalogReader, MarketDataSource, VenueDirectory},
     prediction::{
         PredictionEventDetail, PredictionEventRef, PredictionEventsPage, PredictionEventsQuery,
         PredictionLegRef, PredictionOrderBook, PredictionOrderBookUpdate, PredictionRange,
         PredictionSeries,
     },
     venue::{
-        BINANCE_SPOT, CapabilityId, CapabilitySet, HYPERLIQUID_CORE_PERP, LONGBRIDGE_US,
-        ScopeDescriptor, VenueId, VenueRoute,
+        BINANCE_SPOT, CapabilityId, CapabilitySet, HYPERLIQUID_CORE_PERP, LONGBRIDGE_US, OKX_SWAP,
+        ScopeDescriptor, VenueId, VenueMask, VenueRoute,
     },
 };
 use smol_str::SmolStr;
@@ -64,7 +64,8 @@ use widget::{
         WorkspaceLayout, WorkspacesDocument,
     },
     registry::WidgetRegistry,
-    services::ServiceMap,
+    services::{ServiceMap, VenueHostRequest},
+    status::ACTION_SELECT_INSTRUMENT,
 };
 use widget_order_book::{
     book::BookSide,
@@ -2451,7 +2452,9 @@ fn error_retry_empty_waiting_and_unloaded_market_recovery() {
     );
 
     harness.pump_frames(2, 16.6);
-    assert_contains_text(harness.window(), "Market participant");
+    assert_contains_text(harness.window(), "Binance Disconnected");
+    assert_contains_text(harness.window(), "Connect Binance");
+    assert_contains_text(harness.window(), "Switch Instrument");
     assert_no_visible_text_overlap(harness.window());
     harness.pump_until_idle(30);
 
@@ -4341,4 +4344,294 @@ fn floating_scrollbars_reversed_asks_drag_and_last_row_reachability() {
     harness.pump_until_idle(60);
     assert!(!asks_sb.is_visible());
     assert!(!bids_sb.is_visible());
+}
+
+#[test]
+fn empty_zero_venues_disconnect_preserves_selection_stops_streams_and_reconnect_resumes() {
+    let mut empty_h = WidgetHarness::for_widget::<OrderBookWidget>(
+        i18n_locales::catalog::embedded(),
+        InstrumentTabsConfig::from_tabs(vec![tab_spec(None, &OrderBookTabConfig::default())], 0),
+        |_rt, _services, _host| {},
+    );
+    empty_h.pump_frames(2, 16.6);
+    assert_contains_text(empty_h.window(), "Select instrument");
+    assert_eq!(
+        order_book_view(&empty_h).referenced_venues(),
+        VenueMask::EMPTY
+    );
+    empty_h.click_a11y(accesskit::Role::Button, "Select instrument");
+    empty_h.pump_frames(2, 16.6);
+    assert_eq!(empty_h.spy.picker_requests().len(), 1);
+    let primary = empty_h.primary_pane.clone();
+    empty_h.trigger_surface_action(&primary, ACTION_SELECT_INSTRUMENT);
+    assert_eq!(empty_h.spy.picker_requests().len(), 2);
+
+    let route = spot_route();
+    let (btc_key, btc_info) = spot_listing(&route, "BTC", "USDT", "BTCUSDT", "0.01", "0.001");
+    let btc_sel = InstrumentSelection::new(btc_key.clone());
+
+    let hub = Arc::new(MockOrderBookHub::new());
+    hub.set_catalog(vec![spot_scope(&route)], vec![btc_info.clone()]);
+    let ws_producer: Arc<Mutex<Option<StreamProducer<OrderBookUpdate>>>> =
+        Arc::new(Mutex::new(None));
+    {
+        let ws = Arc::clone(&ws_producer);
+        hub.set_on_subscribe_order_book(move |_listing, _depth| {
+            let (prod, stream) = data_stream_channel(64);
+            *ws.lock().unwrap() = Some(prod);
+            Ok(stream)
+        });
+    }
+    {
+        let key = btc_key;
+        hub.set_on_order_book(move |_listing, _depth| {
+            Ok(OrderBookSnapshot {
+                listing: key.clone(),
+                sequence: 1,
+                timestamp: ts(1_700_000_000_000),
+                asks: levels(&[("51001.00", "2.000")]),
+                bids: levels(&[("50999.00", "3.000")]),
+            })
+        });
+    }
+
+    let hub_setup = Arc::clone(&hub);
+    let mut h = WidgetHarness::for_widget::<OrderBookWidget>(
+        i18n_locales::catalog::embedded(),
+        InstrumentTabsConfig::from_tabs(
+            vec![tab_spec(
+                Some(btc_sel.clone()),
+                &OrderBookTabConfig::default(),
+            )],
+            0,
+        ),
+        move |_rt, services, _host| register_hub(services, &hub_setup),
+    );
+    h.set_venue_state(VenueId::Binance, VenueLoadState::Loaded);
+    h.pump_until(Duration::from_secs(3), |harness| {
+        harness
+            .visible_texts()
+            .iter()
+            .any(|t| t.contains("51001.00"))
+    });
+    assert_eq!(
+        order_book_view(&h).referenced_venues(),
+        VenueMask::single(VenueId::Binance)
+    );
+
+    hub.set_catalog(Vec::new(), Vec::new());
+    h.bump_catalog();
+    h.set_venue_state(VenueId::Binance, VenueLoadState::Unloaded);
+    h.pump_frames(4, 16.6);
+
+    assert_contains_text(h.window(), "Binance Disconnected");
+    assert_contains_text(h.window(), "Connect Binance");
+    assert_contains_text(h.window(), "Switch Instrument");
+    assert_eq!(
+        order_book_view(&h).active_selection(),
+        Some(btc_sel.clone())
+    );
+    assert_eq!(order_book_view(&h).tabs().config().tabs.len(), 1);
+    assert_eq!(
+        order_book_view(&h).tabs().config().tabs[0].selection,
+        Some(btc_sel.clone())
+    );
+    assert_eq!(
+        order_book_view(&h).referenced_venues(),
+        VenueMask::single(VenueId::Binance)
+    );
+    h.pump_until(Duration::from_secs(2), |_| {
+        ws_producer
+            .lock()
+            .unwrap()
+            .as_ref()
+            .is_some_and(|p| p.is_closed())
+    });
+
+    h.click_a11y(accesskit::Role::Button, "Connect Binance");
+    h.pump_frames(2, 16.6);
+    assert_eq!(
+        h.spy.venue_requests(),
+        vec![VenueHostRequest::Connect(VenueId::Binance)]
+    );
+
+    h.set_venue_state(VenueId::Binance, VenueLoadState::Loading);
+    assert_contains_text(h.window(), "Connecting Binance...");
+
+    h.set_venue_state(
+        VenueId::Binance,
+        VenueLoadState::Failed(MarketError::Timeout),
+    );
+    assert_contains_text(h.window(), "Retry");
+    h.click_a11y(accesskit::Role::Button, "Retry");
+    h.pump_frames(2, 16.6);
+    assert_eq!(
+        h.spy.venue_requests(),
+        vec![
+            VenueHostRequest::Connect(VenueId::Binance),
+            VenueHostRequest::Connect(VenueId::Binance),
+        ]
+    );
+
+    h.set_venue_needs_credentials(VenueId::Binance, true);
+    assert_contains_text(h.window(), "Configure Credentials");
+    h.click_a11y(accesskit::Role::Button, "Configure Credentials");
+    h.pump_frames(2, 16.6);
+    assert_eq!(
+        h.spy.venue_requests().last(),
+        Some(&VenueHostRequest::ConfigureCredentials(VenueId::Binance))
+    );
+
+    h.click_a11y(accesskit::Role::Button, "Switch Instrument");
+    h.pump_frames(2, 16.6);
+    assert_eq!(h.spy.picker_requests().len(), 1);
+
+    h.set_venue_needs_credentials(VenueId::Binance, false);
+    hub.set_catalog(vec![spot_scope(&route)], vec![btc_info]);
+    h.bump_catalog();
+    h.set_venue_state(VenueId::Binance, VenueLoadState::Loaded);
+    h.pump_until(Duration::from_secs(3), |harness| {
+        harness
+            .visible_texts()
+            .iter()
+            .any(|t| t.contains("51001.00"))
+    });
+    assert_not_contains_text(h.window(), "Binance Disconnected");
+    assert_eq!(order_book_view(&h).active_selection(), Some(btc_sel));
+}
+
+#[test]
+fn rapid_inmemory_connect_disconnect_credentials_reconnect_preserves_multitab_config() {
+    let bin_route = spot_route();
+    let okx_route = VenueRoute::new_static(VenueId::Okx, OKX_SWAP);
+    let (btc_key, btc_info) = spot_listing(&bin_route, "BTC", "USDT", "BTCUSDT", "0.01", "0.001");
+    let (eth_key, eth_info) =
+        spot_listing(&okx_route, "ETH", "USDT", "ETH-USDT-SWAP", "0.01", "0.01");
+    let btc_sel = InstrumentSelection::new(btc_key.clone());
+    let eth_sel = InstrumentSelection::new(eth_key);
+
+    let hub = Arc::new(MockOrderBookHub::new());
+    hub.inner.set_venue_load_fixture(
+        VenueId::Binance,
+        vec![spot_scope(&bin_route)],
+        vec![btc_info],
+    );
+    hub.inner
+        .set_venue_load_fixture(VenueId::Okx, vec![spot_scope(&okx_route)], vec![eth_info]);
+    let ws_producer: Arc<Mutex<Option<StreamProducer<OrderBookUpdate>>>> =
+        Arc::new(Mutex::new(None));
+    {
+        let ws = Arc::clone(&ws_producer);
+        hub.set_on_subscribe_order_book(move |_listing, _depth| {
+            let (prod, stream) = data_stream_channel(64);
+            *ws.lock().unwrap() = Some(prod);
+            Ok(stream)
+        });
+    }
+    {
+        let key = btc_key;
+        hub.set_on_order_book(move |listing, _depth| {
+            let price = if listing == key {
+                "51001.00"
+            } else {
+                "3101.00"
+            };
+            let bid = if listing == key {
+                "50999.00"
+            } else {
+                "3099.00"
+            };
+            Ok(OrderBookSnapshot {
+                listing,
+                sequence: 1,
+                timestamp: ts(1_700_000_000_000),
+                asks: levels(&[(price, "2.000")]),
+                bids: levels(&[(bid, "3.000")]),
+            })
+        });
+    }
+
+    let tab1_cfg = OrderBookTabConfig {
+        display_mode: OrderBookDisplayMode::AsksOnly,
+        ..OrderBookTabConfig::default()
+    };
+    let tab2_cfg = OrderBookTabConfig {
+        display_mode: OrderBookDisplayMode::BidsOnly,
+        ..OrderBookTabConfig::default()
+    };
+    let hub_setup = Arc::clone(&hub);
+    let mut t1 = InstrumentTabEntry::with_selection(btc_sel.clone(), true);
+    t1.config = tab1_cfg;
+    let mut t2 = InstrumentTabEntry::with_selection(eth_sel.clone(), false);
+    t2.config = tab2_cfg;
+    let mut h = WidgetHarness::for_widget::<OrderBookWidget>(
+        i18n_locales::catalog::embedded(),
+        InstrumentTabsConfig::from_tabs(vec![t1, t2], 0),
+        move |_rt, services, _host| register_hub(services, &hub_setup),
+    );
+    assert!(h.spy.venue_requests().is_empty());
+
+    for _ in 0..2 {
+        h.runtime
+            .block_on(hub.inner.load(VenueId::Binance))
+            .expect("load binance");
+        h.runtime
+            .block_on(hub.inner.load(VenueId::Okx))
+            .expect("load okx");
+        h.sync_venue_directory(&hub.inner);
+        h.bump_catalog();
+        h.pump_until(Duration::from_secs(3), |harness| {
+            harness
+                .visible_texts()
+                .iter()
+                .any(|t| t.contains("51001.00"))
+        });
+
+        h.runtime.block_on(hub.inner.disconnect(VenueId::Binance));
+        h.sync_venue_directory(&hub.inner);
+        h.bump_catalog();
+        h.pump_frames(3, 16.6);
+        assert_contains_text(h.window(), "Binance Disconnected");
+        assert!(
+            ws_producer
+                .lock()
+                .unwrap()
+                .as_ref()
+                .is_some_and(|p| p.is_closed())
+        );
+
+        h.set_venue_needs_credentials(VenueId::Binance, true);
+        h.pump_frames(2, 16.6);
+        assert_contains_text(h.window(), "Configure Credentials");
+        h.set_venue_needs_credentials(VenueId::Binance, false);
+        h.pump_frames(2, 16.6);
+        assert_contains_text(h.window(), "Connect Binance");
+
+        let tabs_cfg = order_book_view(&h).tabs().config();
+        assert_eq!(tabs_cfg.tabs.len(), 2);
+        assert_eq!(tabs_cfg.tabs[0].selection, Some(btc_sel.clone()));
+        assert!(tabs_cfg.tabs[0].pinned);
+        assert_eq!(
+            tabs_cfg.tabs[0].config.display_mode,
+            OrderBookDisplayMode::AsksOnly
+        );
+        assert_eq!(tabs_cfg.tabs[1].selection, Some(eth_sel.clone()));
+        assert_eq!(
+            tabs_cfg.tabs[1].config.display_mode,
+            OrderBookDisplayMode::BidsOnly
+        );
+    }
+
+    h.runtime
+        .block_on(hub.inner.load(VenueId::Binance))
+        .expect("reload binance");
+    h.sync_venue_directory(&hub.inner);
+    h.bump_catalog();
+    h.pump_until(Duration::from_secs(3), |harness| {
+        harness
+            .visible_texts()
+            .iter()
+            .any(|t| t.contains("51001.00"))
+    });
+    assert_not_contains_text(h.window(), "Binance Disconnected");
 }

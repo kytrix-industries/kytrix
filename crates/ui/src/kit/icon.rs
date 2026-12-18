@@ -84,6 +84,8 @@ define_icons! {
         LightningA => "lightning-a", Coins => "coins", CaretLineRight => "caret-line-right",
         ArrowLineUp => "arrow-line-up", ArrowLineDown => "arrow-line-down", Coin => "coin",
         PencilSimpleLine => "pencil-simple-line", Empty => "empty",
+        Plug => "plug", PlugsConnected => "plugs-connected",
+        Cloud => "cloud", WifiSlash => "wifi-slash",
     }
     chart {
         ChartCandles => "candles",

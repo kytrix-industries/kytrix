@@ -1,3 +1,5 @@
+use std::ops::{BitAnd, BitAndAssign, BitOr, BitOrAssign, Sub};
+
 use serde::{Deserialize, Serialize};
 use smol_str::SmolStr;
 
@@ -52,6 +54,147 @@ impl VenueId {
             Self::Longbridge => "venue.longbridge",
             Self::Polymarket => "venue.polymarket",
         }
+    }
+}
+
+#[repr(transparent)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct VenueMask(u8);
+
+impl VenueMask {
+    pub const EMPTY: Self = Self(0);
+    pub const ALL: Self = Self((1u8 << VenueId::ALL.len()) - 1);
+
+    pub const fn empty() -> Self {
+        Self::EMPTY
+    }
+
+    pub const fn from_bits_truncate(bits: u8) -> Self {
+        Self(bits & Self::ALL.0)
+    }
+
+    pub const fn bits(self) -> u8 {
+        self.0
+    }
+
+    pub const fn single(venue: VenueId) -> Self {
+        Self(1u8 << (venue as u8))
+    }
+
+    pub const fn from_slice(venues: &[VenueId]) -> Self {
+        let mut bits = 0u8;
+        let mut idx = 0;
+        while idx < venues.len() {
+            bits |= 1u8 << (venues[idx] as u8);
+            idx += 1;
+        }
+        Self(bits)
+    }
+
+    pub const fn contains(self, venue: VenueId) -> bool {
+        (self.0 & (1u8 << (venue as u8))) != 0
+    }
+
+    pub const fn is_empty(self) -> bool {
+        self.0 == 0
+    }
+
+    pub const fn len(self) -> usize {
+        self.0.count_ones() as usize
+    }
+
+    pub const fn insert(&mut self, venue: VenueId) {
+        self.0 |= 1u8 << (venue as u8);
+    }
+
+    pub const fn remove(&mut self, venue: VenueId) {
+        self.0 &= !(1u8 << (venue as u8));
+    }
+
+    pub const fn with(self, venue: VenueId) -> Self {
+        Self(self.0 | (1u8 << (venue as u8)))
+    }
+
+    pub const fn without(self, venue: VenueId) -> Self {
+        Self(self.0 & !(1u8 << (venue as u8)))
+    }
+
+    pub const fn union(self, other: Self) -> Self {
+        Self(self.0 | other.0)
+    }
+
+    pub const fn intersection(self, other: Self) -> Self {
+        Self(self.0 & other.0)
+    }
+
+    pub const fn difference(self, other: Self) -> Self {
+        Self(self.0 & !other.0)
+    }
+
+    pub fn iter(self) -> impl Iterator<Item = VenueId> {
+        VenueId::ALL.into_iter().filter(move |&v| self.contains(v))
+    }
+}
+
+impl From<VenueId> for VenueMask {
+    fn from(venue: VenueId) -> Self {
+        Self::single(venue)
+    }
+}
+
+impl BitOr for VenueMask {
+    type Output = Self;
+
+    fn bitor(self, rhs: Self) -> Self::Output {
+        self.union(rhs)
+    }
+}
+
+impl BitOrAssign for VenueMask {
+    fn bitor_assign(&mut self, rhs: Self) {
+        self.0 |= rhs.0;
+    }
+}
+
+impl BitAnd for VenueMask {
+    type Output = Self;
+
+    fn bitand(self, rhs: Self) -> Self::Output {
+        self.intersection(rhs)
+    }
+}
+
+impl BitAndAssign for VenueMask {
+    fn bitand_assign(&mut self, rhs: Self) {
+        self.0 &= rhs.0;
+    }
+}
+
+impl Sub for VenueMask {
+    type Output = Self;
+
+    fn sub(self, rhs: Self) -> Self::Output {
+        self.difference(rhs)
+    }
+}
+
+impl FromIterator<VenueId> for VenueMask {
+    fn from_iter<T: IntoIterator<Item = VenueId>>(iter: T) -> Self {
+        let mut mask = Self::EMPTY;
+        for venue in iter {
+            mask.insert(venue);
+        }
+        mask
+    }
+}
+
+impl<'a> FromIterator<&'a VenueId> for VenueMask {
+    fn from_iter<T: IntoIterator<Item = &'a VenueId>>(iter: T) -> Self {
+        let mut mask = Self::EMPTY;
+        for &venue in iter {
+            mask.insert(venue);
+        }
+        mask
     }
 }
 

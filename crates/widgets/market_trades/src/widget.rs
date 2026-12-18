@@ -5,7 +5,7 @@ use market_model::{
     instrument::InstrumentSelection,
     market::TradeSide,
     ports::{CatalogReader, MarketDataSource},
-    venue::{CapabilityId, VenueId, venues_supporting},
+    venue::{CapabilityId, VenueId, VenueMask, venues_supporting},
 };
 use smol_str::SmolStr;
 use time::UtcOffset;
@@ -25,7 +25,10 @@ use widget::{
     },
     persistence::{TabId, WidgetConfigSchemaVersion},
     services::{LanguageState, WidgetHost},
-    status::{LocalizedText, NoticeSpec, WidgetStatusState},
+    status::{
+        ACTION_SELECT_INSTRUMENT, LocalizedText, NoticeSpec, WidgetStatusState,
+        venue_waiting_notice,
+    },
     tab_strip::PaneTabStrip,
 };
 
@@ -59,9 +62,8 @@ pub struct MarketTradesWarm {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum ActivePhase {
-    NoSelectionUnloaded,
-    NoSelectionReady,
-    MarketUnloaded,
+    SelectInstrument,
+    MarketUnloaded(VenueId),
     Connecting,
     LoadingHistory,
     Ready,
@@ -92,6 +94,7 @@ struct MarketTradesBody {
     active_hover: Option<HoverTarget>,
     host_catalog_generation: u64,
     reader_catalog_generation: u64,
+    venue_tracker_generation: u64,
     last_time_zone: UtcOffset,
     actions_scratch: Vec<ViewAction>,
     flash_candidates_scratch: Vec<FlashCandidate>,
@@ -318,8 +321,12 @@ impl Widget for MarketTradesWidget {
         self.tabs.retry(&mut self.body, ctx);
     }
 
-    fn on_surface_action(&mut self, ctx: &mut WidgetContext<'_>) {
-        self.tabs.on_surface_action(&mut self.body, ctx);
+    fn on_surface_action(&mut self, action_id: u16, ctx: &mut WidgetContext<'_>) {
+        self.tabs.on_surface_action(action_id, &mut self.body, ctx);
+    }
+
+    fn referenced_venues(&self) -> VenueMask {
+        self.tabs.referenced_venues()
     }
 
     fn on_theme_or_locale(&mut self, ctx: &mut WidgetContext<'_>) {
@@ -394,7 +401,7 @@ impl MarketTradesBody {
             engine: TradeEngine::new(),
             flash: TradeFlashTracker::new(),
             metadata: None,
-            phase: ActivePhase::NoSelectionReady,
+            phase: ActivePhase::SelectInstrument,
             loaded_once: false,
             live_synced: false,
             warm_fallback: None,
@@ -408,6 +415,7 @@ impl MarketTradesBody {
             active_hover: None,
             host_catalog_generation: ctx.host.catalog.generation(),
             reader_catalog_generation: current_reader_generation(ctx),
+            venue_tracker_generation: ctx.host.venue_tracker_generation(),
             last_time_zone: ctx.host.current_time_zone(ctx.reactive),
             actions_scratch: Vec::with_capacity(16),
             flash_candidates_scratch: Vec::with_capacity(64),
@@ -422,17 +430,22 @@ impl MarketTradesBody {
         let lang = &ctx.host.language;
         let has_data = !self.engine.is_raw_empty();
         let (status, has_content) = match &self.phase {
-            ActivePhase::NoSelectionUnloaded => (
-                WidgetStatusState::Waiting(market_unloaded_notice(lang)),
-                false,
-            ),
-            ActivePhase::NoSelectionReady => (
+            ActivePhase::SelectInstrument => (
                 WidgetStatusState::Waiting(select_instrument_notice(lang)),
                 false,
             ),
-            ActivePhase::MarketUnloaded => (
-                WidgetStatusState::Waiting(market_unloaded_notice(lang)),
-                has_data,
+            ActivePhase::MarketUnloaded(venue) => (
+                WidgetStatusState::Waiting(venue_waiting_notice(
+                    *venue,
+                    &ctx.host.venue_state(*venue),
+                    ctx.host.needs_credentials(*venue),
+                    lang,
+                    Some((
+                        ACTION_SELECT_INSTRUMENT,
+                        LocalizedText::key("widget.common.switch_instrument"),
+                    )),
+                )),
+                false,
             ),
             ActivePhase::Connecting => {
                 if has_data {
@@ -479,6 +492,7 @@ impl MarketTradesBody {
             .sync_hover_overlays(ctx.ui.window, &ctx.ui.theme, None);
         self.host_catalog_generation = ctx.host.catalog.generation();
         self.reader_catalog_generation = current_reader_generation(ctx);
+        self.venue_tracker_generation = ctx.host.venue_tracker_generation();
         self.last_time_zone = ctx.host.current_time_zone(ctx.reactive);
 
         if !keep_existing_store {
@@ -504,15 +518,7 @@ impl MarketTradesBody {
 
         let Some(selection) = tab.selection.clone() else {
             self.active_selection = None;
-            let loaded = ctx
-                .host
-                .service::<dyn CatalogReader>()
-                .is_some_and(|catalog| any_supported_venue_loaded(catalog.as_ref()));
-            self.phase = if loaded {
-                ActivePhase::NoSelectionReady
-            } else {
-                ActivePhase::NoSelectionUnloaded
-            };
+            self.phase = ActivePhase::SelectInstrument;
             self.view
                 .sync_toolbar(&mut ctx.ui, &ctx.host.language, &tab.config, true, true);
             self.view
@@ -543,7 +549,7 @@ impl MarketTradesBody {
             ctx.host.service::<dyn CatalogReader>(),
             ctx.host.service::<dyn MarketDataSource>(),
         ) else {
-            self.phase = ActivePhase::MarketUnloaded;
+            self.phase = ActivePhase::MarketUnloaded(selection.listing.route.venue);
             self.view
                 .sync_toolbar(&mut ctx.ui, &ctx.host.language, &tab.config, false, true);
             self.view.sync_header(
@@ -554,9 +560,6 @@ impl MarketTradesBody {
                 true,
             );
             self.sync_tab_status(tab, ctx);
-            if !self.engine.is_raw_empty() {
-                self.render_body(tab, ctx, false, true, false);
-            }
             return;
         };
 
@@ -587,7 +590,7 @@ impl MarketTradesBody {
             }
             Err(error) => {
                 self.phase = if error.is_market_unloaded() {
-                    ActivePhase::MarketUnloaded
+                    ActivePhase::MarketUnloaded(selection.listing.route.venue)
                 } else {
                     ActivePhase::Failed(error)
                 };
@@ -601,7 +604,9 @@ impl MarketTradesBody {
                     true,
                 );
                 self.sync_tab_status(tab, ctx);
-                if !self.engine.is_raw_empty() {
+                if !self.engine.is_raw_empty()
+                    && !matches!(self.phase, ActivePhase::MarketUnloaded(_))
+                {
                     self.render_body(tab, ctx, false, true, false);
                 }
             }
@@ -917,21 +922,43 @@ impl InstrumentTabBehavior for MarketTradesBody {
     ) {
         let current_host_gen = ctx.host.catalog.generation();
         let current_reader_gen = current_reader_generation(ctx);
-        if current_host_gen != self.host_catalog_generation
-            || current_reader_gen != self.reader_catalog_generation
-        {
-            let should_restart = matches!(
-                self.phase,
-                ActivePhase::NoSelectionUnloaded
-                    | ActivePhase::NoSelectionReady
-                    | ActivePhase::MarketUnloaded
-                    | ActivePhase::Failed(_)
-            );
+        let current_venue_gen = ctx.host.venue_tracker_generation();
+        let catalog_changed = current_host_gen != self.host_catalog_generation
+            || current_reader_gen != self.reader_catalog_generation;
+        let venue_changed = current_venue_gen != self.venue_tracker_generation;
+        if catalog_changed || venue_changed {
             self.host_catalog_generation = current_host_gen;
             self.reader_catalog_generation = current_reader_gen;
-            if should_restart {
-                let keep = !self.engine.is_raw_empty();
-                self.start_active_selection(active_tab, ctx, keep);
+            self.venue_tracker_generation = current_venue_gen;
+            if let Some(sel) = active_tab.selection.as_ref() {
+                let route_loaded = ctx.host.service::<dyn CatalogReader>().is_some_and(|cat| {
+                    let snap = cat.snapshot();
+                    snap.is_route_loaded(&sel.listing.route) && snap.get(&sel.listing).is_some()
+                });
+                if !route_loaded {
+                    if !matches!(self.phase, ActivePhase::MarketUnloaded(_)) {
+                        self.streams.stop_all();
+                        let _ = self.channel.advance_epoch();
+                        self.pointer_hover = None;
+                        self.active_hover = None;
+                        self.hover_card.hide(ctx.ui.window, &ctx.ui.theme);
+                        self.view
+                            .sync_hover_overlays(ctx.ui.window, &ctx.ui.theme, None);
+                        self.phase = ActivePhase::MarketUnloaded(sel.listing.route.venue);
+                    }
+                    self.sync_tab_status(active_tab, ctx);
+                    return;
+                } else if matches!(self.phase, ActivePhase::MarketUnloaded(_))
+                    || (catalog_changed && matches!(self.phase, ActivePhase::Failed(_)))
+                {
+                    let keep = !matches!(self.phase, ActivePhase::MarketUnloaded(_))
+                        && !self.engine.is_raw_empty();
+                    self.start_active_selection(active_tab, ctx, keep);
+                    return;
+                }
+            } else if !matches!(self.phase, ActivePhase::SelectInstrument) {
+                self.phase = ActivePhase::SelectInstrument;
+                self.sync_tab_status(active_tab, ctx);
                 return;
             }
         }
@@ -1171,11 +1198,17 @@ impl InstrumentTabBehavior for MarketTradesBody {
                         merged_live.append(&mut batch);
                     }
                     TradeStreamEvent::Failed(error) => {
-                        self.phase = if error.is_market_unloaded() {
-                            ActivePhase::MarketUnloaded
+                        if error.is_market_unloaded() {
+                            self.streams.stop_all();
+                            let _ = self.channel.advance_epoch();
+                            let venue = active_tab
+                                .selection
+                                .as_ref()
+                                .map_or(VenueId::Binance, |s| s.listing.route.venue);
+                            self.phase = ActivePhase::MarketUnloaded(venue);
                         } else {
-                            ActivePhase::Failed(error)
-                        };
+                            self.phase = ActivePhase::Failed(error);
+                        }
                     }
                 }
             }
@@ -1326,46 +1359,14 @@ fn select_instrument_notice(lang: &LanguageState) -> NoticeSpec {
     let clean = strip_paragraph_markup(raw.as_str());
     NoticeSpec::new(LocalizedText::literal(clean))
         .with_icon(Some(IconName::Activity))
-        .with_action(LocalizedText::key("widget.market_trades.select_instrument"))
-}
-
-fn market_unloaded_notice(lang: &LanguageState) -> NoticeSpec {
-    let venues = venues_supporting(CapabilityId::MarketTrade);
-    let markets = format_venue_list(&venues, lang);
-    let markets_btn = lang.text("window.market_participants.title");
-    let raw = lang
-        .translate()
-        .format("common.market_not_loaded", &[("markets", &markets)]);
-    let stripped = strip_paragraph_markup(raw.as_str()).replace(
-        concat!("<kbd>![](file://icons/phosphoricons/bank.", "svg)</kbd>"),
-        markets_btn.as_str(),
-    );
-    let mut lines = stripped.lines().map(str::trim).filter(|l| !l.is_empty());
-    let title = lines
-        .next()
-        .map(SmolStr::new)
-        .unwrap_or_else(|| SmolStr::new(stripped.as_str()));
-    let rest: Vec<&str> = lines.collect();
-    let mut notice = NoticeSpec::new(LocalizedText::literal(title)).with_icon(Some(IconName::Info));
-    if !rest.is_empty() {
-        notice = notice.with_description(LocalizedText::literal(rest.join(" ")));
-    }
-    notice
+        .with_primary_action(
+            ACTION_SELECT_INSTRUMENT,
+            LocalizedText::key("widget.market_trades.select_instrument"),
+        )
 }
 
 fn empty_trades_notice() -> NoticeSpec {
     NoticeSpec::new(LocalizedText::key("common.no_data")).with_icon(Some(IconName::Activity))
-}
-
-fn format_venue_list(venues: &[VenueId], lang: &LanguageState) -> SmolStr {
-    let mut out = String::new();
-    for (idx, venue) in venues.iter().enumerate() {
-        if idx > 0 {
-            out.push_str(", ");
-        }
-        out.push_str(lang.text(venue.display_name_key()).as_str());
-    }
-    SmolStr::new(out)
 }
 
 fn strip_paragraph_markup(raw: &str) -> SmolStr {
@@ -1381,12 +1382,4 @@ fn current_reader_generation(ctx: &WidgetContext<'_>) -> u64 {
     ctx.host
         .service::<dyn CatalogReader>()
         .map_or(0, |catalog| catalog.snapshot().generation())
-}
-
-fn any_supported_venue_loaded(catalog: &dyn CatalogReader) -> bool {
-    catalog
-        .snapshot()
-        .scopes()
-        .iter()
-        .any(|scope| scope.capabilities.contains(CapabilityId::MarketTrade))
 }

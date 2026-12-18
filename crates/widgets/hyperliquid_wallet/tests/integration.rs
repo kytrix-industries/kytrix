@@ -16,7 +16,7 @@ use data_core::{
 };
 use i18n::locale::Locale;
 use market_model::{
-    error::MarketError,
+    error::{MarketError, VenueLoadState},
     hyperliquid::{
         HyperliquidAssetContext, HyperliquidFillDirection, HyperliquidHistoricalOrder,
         HyperliquidLedgerEvent, HyperliquidOpenOrder, HyperliquidOrderKind,
@@ -27,10 +27,10 @@ use market_model::{
     instrument::{Instrument, ListingInfo, ListingKey, ListingStatus, QuantityKind},
     market::{PositionSide, TradeSide},
     memory::InMemoryMarketHub,
-    ports::{CatalogReader, HyperliquidWalletSource},
+    ports::{CatalogReader, HyperliquidWalletSource, VenueDirectory},
     venue::{
-        HYPERLIQUID_CORE_PERP, HYPERLIQUID_CORE_SPOT, ScopeDescriptor, VenueId, VenueRoute,
-        venue_descriptor,
+        HYPERLIQUID_CORE_PERP, HYPERLIQUID_CORE_SPOT, ScopeDescriptor, VenueId, VenueMask,
+        VenueRoute, venue_descriptor,
     },
 };
 use parking_lot::Mutex;
@@ -44,6 +44,7 @@ use ui::{
     theme::MarketColorScheme,
 };
 use widget::{
+    contract::Widget as _,
     headless::{
         assertions::{
             assert_contained_within, assert_contains_text, assert_has_a11y_role,
@@ -58,7 +59,8 @@ use widget::{
         WorkspaceEntry, WorkspaceId, WorkspaceLayout, WorkspacesDocument, decode_or_default,
     },
     registry::WidgetRegistry,
-    services::ServiceMap,
+    services::{ServiceMap, VenueHostRequest},
+    status::ACTION_OPEN_CONNECTION_CENTER,
 };
 use widget_hyperliquid_wallet::{
     config::{
@@ -770,7 +772,8 @@ fn waiting_to_loaded_add_wallet_via_ui_and_overview_card() {
         },
     );
 
-    assert_contains_text(harness.window(), "Hyperliquid is not loaded");
+    assert_contains_text(harness.window(), "Hyperliquid Disconnected");
+    assert_contains_text(harness.window(), "Connect Hyperliquid");
     assert_no_visible_text_overlap(harness.window());
     assert!(harness.pump_until_idle(60).idle);
 
@@ -1637,4 +1640,227 @@ fn wheel_scroll_direction_is_consistent_across_overview_detail_and_dialog() {
             .id,
         dialog_list.id
     );
+}
+
+#[test]
+fn venue_lifecycle_referenced_venues_connect_action_and_disconnect_preservation() {
+    let rig_slot: Arc<Mutex<Option<Arc<FakeHyperliquidRig>>>> = Arc::new(Mutex::new(None));
+    let rig_init = Arc::clone(&rig_slot);
+    let target_wallet = wallet('b');
+    let now = now_ms();
+
+    let empty_rig_init = Arc::new(FakeHyperliquidRig::new());
+    let empty_rig_srv = Arc::clone(&empty_rig_init);
+    let empty_harness = WidgetHarness::for_widget::<HyperliquidWalletWidget>(
+        i18n_locales::catalog::embedded(),
+        HyperliquidWalletConfig::default(),
+        move |_rt, services, _host| {
+            empty_rig_srv.register_services(services);
+        },
+    );
+    assert_eq!(
+        empty_harness
+            .manager
+            .stage()
+            .pane_widget_ref::<HyperliquidWalletWidget>(&empty_harness.primary_pane)
+            .expect("hw")
+            .referenced_venues(),
+        VenueMask::EMPTY
+    );
+    assert_not_contains_text(empty_harness.window(), "top left");
+
+    let cfg = HyperliquidWalletConfig {
+        addresses: vec![target_wallet],
+    };
+    let mut harness = WidgetHarness::for_widget::<HyperliquidWalletWidget>(
+        i18n_locales::catalog::embedded(),
+        cfg,
+        move |_rt, services, _host| {
+            let rig = Arc::new(FakeHyperliquidRig::new());
+            rig.seed_default_wallet(target_wallet, now);
+            rig.register_services(services);
+            *rig_init.lock() = Some(rig);
+        },
+    );
+    assert_eq!(
+        harness
+            .manager
+            .stage()
+            .pane_widget_ref::<HyperliquidWalletWidget>(&harness.primary_pane)
+            .expect("hw")
+            .referenced_venues(),
+        VenueMask::single(VenueId::Hyperliquid)
+    );
+    assert_contains_text(harness.window(), "Hyperliquid Disconnected");
+    assert_contains_text(harness.window(), "Connect Hyperliquid");
+
+    harness.click_a11y(accesskit::Role::Button, "Connect Hyperliquid");
+    harness.pump_frames(2, 16.6);
+    assert_eq!(
+        harness.spy.venue_requests(),
+        vec![VenueHostRequest::Connect(VenueId::Hyperliquid)]
+    );
+
+    harness.set_venue_state(VenueId::Hyperliquid, VenueLoadState::Loading);
+    assert_contains_text(harness.window(), "Connecting Hyperliquid");
+
+    harness.set_venue_state(
+        VenueId::Hyperliquid,
+        VenueLoadState::Failed(MarketError::Timeout),
+    );
+    assert_contains_text(harness.window(), "Retry");
+    harness.click_a11y(accesskit::Role::Button, "Retry");
+    harness.pump_frames(2, 16.6);
+    assert_eq!(
+        harness.spy.venue_requests(),
+        vec![
+            VenueHostRequest::Connect(VenueId::Hyperliquid),
+            VenueHostRequest::Connect(VenueId::Hyperliquid),
+        ]
+    );
+
+    harness.trigger_surface_action(&harness.primary_pane.clone(), ACTION_OPEN_CONNECTION_CENTER);
+    assert_eq!(
+        harness.spy.venue_requests().last(),
+        Some(&VenueHostRequest::OpenConnectionCenter)
+    );
+
+    let rig = rig_slot.lock().clone().expect("rig");
+    rig.load_hyperliquid();
+    harness.bump_catalog();
+    harness.pump_until(Duration::from_secs(2), |h| {
+        h.visible_texts()
+            .iter()
+            .any(|t| t.contains(&target_wallet.to_hex()[..10]))
+    });
+
+    rig.hub.set_catalog(Vec::new(), Vec::new());
+    harness.bump_catalog();
+    harness.set_venue_state(VenueId::Hyperliquid, VenueLoadState::Unloaded);
+    assert_contains_text(harness.window(), "Hyperliquid Disconnected");
+    assert_eq!(
+        harness
+            .manager
+            .stage()
+            .pane_widget_ref::<HyperliquidWalletWidget>(&harness.primary_pane)
+            .expect("hw")
+            .config()
+            .addresses,
+        vec![target_wallet]
+    );
+
+    rig.load_hyperliquid();
+    harness.bump_catalog();
+    harness.pump_until(Duration::from_secs(2), |h| {
+        h.visible_texts()
+            .iter()
+            .any(|t| t.contains(&target_wallet.to_hex()[..10]))
+    });
+}
+
+#[test]
+fn rapid_inmemory_connect_disconnect_credentials_reconnect_preserves_addresses_and_stops_streams() {
+    let rig = Arc::new(FakeHyperliquidRig::new());
+    let target_wallet = wallet('c');
+    let now = now_ms();
+    rig.seed_default_wallet(target_wallet, now);
+
+    let empty_rig = Arc::clone(&rig);
+    let empty_h = WidgetHarness::for_widget::<HyperliquidWalletWidget>(
+        i18n_locales::catalog::embedded(),
+        HyperliquidWalletConfig::default(),
+        move |_rt, services, _host| {
+            empty_rig.register_services(services);
+        },
+    );
+    assert!(empty_h.spy.venue_requests().is_empty());
+
+    let hl_desc = venue_descriptor(VenueId::Hyperliquid);
+    let scopes: Vec<ScopeDescriptor> = hl_desc
+        .scopes
+        .iter()
+        .map(|spec| ScopeDescriptor {
+            route: VenueRoute::new_static(VenueId::Hyperliquid, spec.scope),
+            capabilities: spec.capabilities,
+            has_catalog: spec.has_catalog,
+        })
+        .collect();
+    rig.hub
+        .set_venue_load_fixture(VenueId::Hyperliquid, scopes, Vec::new());
+
+    let rig_srv = Arc::clone(&rig);
+    let mut h = WidgetHarness::for_widget::<HyperliquidWalletWidget>(
+        i18n_locales::catalog::embedded(),
+        HyperliquidWalletConfig {
+            addresses: vec![target_wallet],
+        },
+        move |_rt, services, _host| {
+            rig_srv.register_services(services);
+        },
+    );
+    assert!(h.spy.venue_requests().is_empty());
+
+    for _ in 0..2 {
+        h.runtime
+            .block_on(rig.hub.load(VenueId::Hyperliquid))
+            .expect("load hl");
+        h.sync_venue_directory(&*rig.hub);
+        h.bump_catalog();
+        h.pump_until(Duration::from_secs(3), |harness| {
+            harness
+                .visible_texts()
+                .iter()
+                .any(|t| t.contains(&target_wallet.to_hex()[..10]))
+        });
+        assert!(
+            rig.fills_channels
+                .lock()
+                .get(&target_wallet)
+                .and_then(|v| v.last())
+                .is_some_and(|p| !p.is_closed())
+        );
+
+        h.runtime.block_on(rig.hub.disconnect(VenueId::Hyperliquid));
+        h.sync_venue_directory(&*rig.hub);
+        h.bump_catalog();
+        h.pump_frames(4, 16.6);
+        assert_contains_text(h.window(), "Hyperliquid Disconnected");
+        assert!(
+            rig.fills_channels
+                .lock()
+                .get(&target_wallet)
+                .and_then(|v| v.last())
+                .is_some_and(|p| p.is_closed())
+        );
+
+        h.set_venue_needs_credentials(VenueId::Hyperliquid, true);
+        h.pump_frames(2, 16.6);
+        assert_contains_text(h.window(), "Configure Credentials");
+        h.set_venue_needs_credentials(VenueId::Hyperliquid, false);
+        h.pump_frames(2, 16.6);
+        assert_contains_text(h.window(), "Connect Hyperliquid");
+
+        assert_eq!(
+            h.manager
+                .stage()
+                .pane_widget_ref::<HyperliquidWalletWidget>(&h.primary_pane)
+                .expect("hw")
+                .config()
+                .addresses,
+            vec![target_wallet]
+        );
+    }
+
+    h.runtime
+        .block_on(rig.hub.load(VenueId::Hyperliquid))
+        .expect("reload hl");
+    h.sync_venue_directory(&*rig.hub);
+    h.bump_catalog();
+    h.pump_until(Duration::from_secs(3), |harness| {
+        harness
+            .visible_texts()
+            .iter()
+            .any(|t| t.contains(&target_wallet.to_hex()[..10]))
+    });
+    assert_not_contains_text(h.window(), "Hyperliquid Disconnected");
 }

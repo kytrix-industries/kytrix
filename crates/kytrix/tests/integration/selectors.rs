@@ -1,10 +1,14 @@
 use std::{sync::Arc, time::Duration};
 
-use config::schema::AppConfig;
+use config::schema::{AppConfig, NamedProxyConfig, ProxyProtocol, ProxyRoute};
 use data_core::{decimal::parse_decimal, time::UnixMillis};
 use i18n::locale::Locale;
 use jiff::Timestamp;
-use kytrix::selector::modal::SelectorKind;
+use kytrix::{
+    app::services::ROUTE_BINANCE,
+    selector::{modal::SelectorKind, trading::ActiveTarget},
+    settings::search::SettingsPageId,
+};
 use market_model::{
     error::VenueLoadState,
     instrument::{
@@ -38,7 +42,8 @@ use widget::{
 };
 
 use crate::harness::{
-    FakeLocalTranslator, TestHarness, is_descendant, make_listing, perp_caps, spot_caps,
+    FakeLocalTranslator, TestHarness, find_visible_button_by_text, is_descendant, make_listing,
+    perp_caps, spot_caps,
 };
 
 #[test]
@@ -1929,4 +1934,986 @@ fn prediction_selector_overlay_scrollbar_and_symmetric_gutter() {
         "prediction scrollbar thumb drag must scroll viewport, got y={scroll_y}"
     );
     let _: NodeId = vp_node;
+}
+
+#[test]
+fn trading_selector_split_picker_unloaded_venue_connect_proxy_route_enter_block_and_inplace_transition()
+ {
+    let fixed: Timestamp = "2026-07-15T14:30:00Z".parse().expect("ts");
+    let mut h = TestHarness::build(false, None, fixed);
+
+    h.shell
+        .services()
+        .config
+        .update(|cfg: &mut AppConfig| {
+            cfg.network.proxies.insert(
+                SmolStr::new_static("tokyo-socks"),
+                NamedProxyConfig {
+                    protocol: ProxyProtocol::Socks5,
+                    host: SmolStr::new_static("127.0.0.1"),
+                    port: 1080,
+                    username: None,
+                    has_password: false,
+                    resolve_dns_at_remote: true,
+                },
+            );
+            cfg.network.route_overrides.insert(
+                SmolStr::new_static(ROUTE_BINANCE),
+                ProxyRoute::Named {
+                    name: SmolStr::new_static("tokyo-socks"),
+                },
+            );
+            Ok(())
+        })
+        .expect("seed binance proxy route");
+
+    let binance_spot = VenueRoute::new_static(VenueId::Binance, BINANCE_SPOT);
+    h.market.set_venue_load_fixture(
+        VenueId::Binance,
+        vec![ScopeDescriptor {
+            route: binance_spot.clone(),
+            capabilities: spot_caps(),
+            has_catalog: true,
+        }],
+        vec![make_listing(
+            binance_spot,
+            "BTCUSDT",
+            "BTC",
+            InstrumentKind::Spot,
+        )],
+    );
+
+    let force_handle = h.shell.open_instrument_picker(
+        InstrumentPickerRequest {
+            pane_id: PaneId::generate(),
+            tab_id: None,
+            capability: InstrumentCapabilitySpec {
+                required_capability: CapabilityId::ForceOrder,
+                kind_filter: InstrumentKindFilter::All,
+                venue_only: None,
+            },
+            current: None,
+            purpose: InstrumentPickerPurpose::ReplaceTab,
+        },
+        Box::new(|_| {}),
+    );
+    for _ in 0..4 {
+        h.step_ms(16.0);
+    }
+    {
+        let modal = h
+            .shell
+            .selector_modal()
+            .trading()
+            .expect("trading")
+            .mounted_modal()
+            .expect("modal");
+        let texts: Vec<_> = h
+            .collect_subtree_texts(modal)
+            .into_iter()
+            .map(|(_, t)| t)
+            .collect();
+        assert!(texts.iter().any(|t| t == "Binance"));
+        assert!(texts.iter().any(|t| t == "OKX"));
+        assert!(!texts.iter().any(|t| t == "Longbridge"));
+        assert!(!texts.iter().any(|t| t == "Polymarket"));
+        assert_no_visible_text_overlap(h.headless.window(h.win_id).expect("win"));
+    }
+    drop(force_handle);
+    h.step_ms(16.0);
+
+    let picked: Arc<Mutex<Option<InstrumentSelection>>> = Arc::new(Mutex::new(None));
+    let picked_cb = Arc::clone(&picked);
+    let _handle = h.shell.open_instrument_picker(
+        InstrumentPickerRequest {
+            pane_id: PaneId::generate(),
+            tab_id: None,
+            capability: InstrumentCapabilitySpec {
+                required_capability: CapabilityId::Candlesticks,
+                kind_filter: InstrumentKindFilter::All,
+                venue_only: None,
+            },
+            current: None,
+            purpose: InstrumentPickerPurpose::ReplaceTab,
+        },
+        Box::new(move |sel| {
+            *picked_cb.lock() = Some(sel);
+        }),
+    );
+    for _ in 0..6 {
+        h.step_ms(16.0);
+    }
+
+    let modal0 = h
+        .shell
+        .selector_modal()
+        .trading()
+        .expect("trading")
+        .mounted_modal()
+        .expect("modal");
+    assert_eq!(
+        h.shell
+            .selector_modal()
+            .trading()
+            .expect("trading")
+            .active_target(),
+        Some(&ActiveTarget::UnloadedVenue(VenueId::Binance))
+    );
+
+    {
+        let win = h.headless.window(h.win_id).expect("win");
+        let search_input = dom_nodes(win)
+            .into_iter()
+            .find(|n| {
+                is_descendant(win, n.id, modal0) && n.a11y_role == Some(accesskit::Role::TextInput)
+            })
+            .expect("search input node");
+        assert!(
+            !search_input.visible,
+            "search input must be hidden while unloaded venue connect panel is active"
+        );
+        let texts: Vec<_> = h
+            .collect_subtree_texts(modal0)
+            .into_iter()
+            .map(|(_, t)| t)
+            .collect();
+        assert!(
+            texts.iter().any(|t| t.contains("tokyo-socks")),
+            "unloaded venue connect panel must show proxy route: {texts:?}"
+        );
+        assert_no_visible_text_overlap(win);
+    }
+
+    assert!(h.key_down(KeyCode::Enter, Modifiers::default()));
+    h.step_ms(16.0);
+    assert!(
+        h.shell.selector_modal().is_open(),
+        "Enter on unloaded venue must be blocked and keep picker open"
+    );
+    assert!(picked.lock().is_none());
+
+    let connect_btn = {
+        let win = h.headless.window(h.win_id).expect("win");
+        let label = h
+            .shell
+            .host()
+            .language
+            .translate()
+            .format("shell.selector.connect_venue", &[("venue", &"Binance")]);
+        find_visible_button_by_text(win, modal0, label.as_str()).expect("connect binance btn")
+    };
+    h.click_node(connect_btn);
+
+    h.wait_until(Duration::from_secs(2), |h| {
+        h.shell
+            .selector_modal()
+            .trading()
+            .is_some_and(|t| matches!(t.active_target(), Some(ActiveTarget::Scope(r)) if r.venue == VenueId::Binance))
+    });
+    for _ in 0..4 {
+        h.step_ms(16.0);
+    }
+
+    let modal_after = h
+        .shell
+        .selector_modal()
+        .trading()
+        .expect("trading")
+        .mounted_modal()
+        .expect("modal");
+    assert_eq!(
+        modal_after, modal0,
+        "transitioning venue to Loaded must patch TradingSelector in-place"
+    );
+    {
+        let win = h.headless.window(h.win_id).expect("win");
+        let search_input = dom_nodes(win)
+            .into_iter()
+            .find(|n| {
+                n.visible
+                    && is_descendant(win, n.id, modal_after)
+                    && n.a11y_role == Some(accesskit::Role::TextInput)
+            })
+            .expect("visible search input");
+        assert_eq!(win.focused_node(), Some(search_input.id));
+        assert_no_visible_text_overlap(win);
+    }
+
+    let net_btn = {
+        let okx_row = {
+            let win = h.headless.window(h.win_id).expect("win");
+            find_visible_button_by_text(win, modal_after, "OKX").or_else(|| {
+                dom_nodes(win)
+                    .into_iter()
+                    .find(|n| {
+                        n.visible
+                            && is_descendant(win, n.id, modal_after)
+                            && n.text.as_deref() == Some("OKX")
+                    })
+                    .and_then(|n| win.parent(n.id))
+            })
+        };
+        if let Some(row) = okx_row {
+            h.click_node(row);
+            for _ in 0..4 {
+                h.step_ms(16.0);
+            }
+        }
+        let win = h.headless.window(h.win_id).expect("win");
+        let net_label = h
+            .shell
+            .host()
+            .language
+            .translate()
+            .text("shell.selector.network_settings");
+        find_visible_button_by_text(win, modal_after, net_label.as_str())
+            .expect("network settings btn")
+    };
+    h.click_node(net_btn);
+    for _ in 0..6 {
+        h.step_ms(16.0);
+    }
+    assert!(h.shell.settings_modal().is_open());
+    assert_eq!(
+        h.shell.settings_modal().active_page(),
+        SettingsPageId::ProxyRoutes
+    );
+    assert!(h.key_down(KeyCode::Escape, Modifiers::default()));
+    for _ in 0..12 {
+        h.step_ms(16.0);
+    }
+    assert!(!h.shell.settings_modal().is_open());
+    assert!(h.shell.selector_modal().is_open());
+
+    h.shell
+        .services()
+        .config
+        .update(|cfg: &mut AppConfig| {
+            cfg.locale = Locale::ZhCn;
+            Ok(())
+        })
+        .expect("set zh-CN");
+    h.sync_config();
+    for _ in 0..4 {
+        h.step_ms(16.0);
+    }
+    assert_no_visible_text_overlap(h.headless.window(h.win_id).expect("win"));
+}
+
+#[test]
+fn trading_selector_stacked_longbridge_credentials_save_autoconnect_and_escape_layering() {
+    let fixed: Timestamp = "2026-07-15T14:30:00Z".parse().expect("ts");
+    let mut h = TestHarness::build(false, None, fixed);
+
+    let lb_us = VenueRoute::new_static(VenueId::Longbridge, LONGBRIDGE_US);
+    let lb_aapl = Instrument::Spot {
+        base: SmolStr::new_static("AAPL"),
+        quote: SmolStr::new_static("USD"),
+        disambiguator: None,
+    };
+    h.market
+        .state
+        .write()
+        .credentials_needed
+        .insert(VenueId::Longbridge, true);
+    h.market.set_venue_load_fixture(
+        VenueId::Longbridge,
+        vec![ScopeDescriptor {
+            route: lb_us.clone(),
+            capabilities: spot_caps(),
+            has_catalog: true,
+        }],
+        vec![ListingInfo {
+            key: lb_aapl.listing_key(lb_us),
+            instrument: lb_aapl,
+            status: ListingStatus::Trading,
+            description: Some(SmolStr::new_static("Apple Inc.")),
+            native_symbol: SmolStr::new_static("AAPL.US"),
+            price_tick: parse_decimal("0.01").expect("dec"),
+            qty_step: parse_decimal("1").expect("dec"),
+            contract_size: None,
+            quantity_kind: QuantityKind::BaseUnits,
+            capabilities: spot_caps(),
+        }],
+    );
+
+    let picked: Arc<Mutex<Option<InstrumentSelection>>> = Arc::new(Mutex::new(None));
+    let picked_cb = Arc::clone(&picked);
+    let _handle = h.shell.open_instrument_picker(
+        InstrumentPickerRequest {
+            pane_id: PaneId::generate(),
+            tab_id: None,
+            capability: InstrumentCapabilitySpec {
+                required_capability: CapabilityId::Candlesticks,
+                kind_filter: InstrumentKindFilter::All,
+                venue_only: None,
+            },
+            current: None,
+            purpose: InstrumentPickerPurpose::ReplaceTab,
+        },
+        Box::new(move |sel| {
+            *picked_cb.lock() = Some(sel);
+        }),
+    );
+    for _ in 0..6 {
+        h.step_ms(16.0);
+    }
+
+    h.shell
+        .selector_modal_mut()
+        .trading_mut()
+        .expect("trading")
+        .select_unloaded_venue(VenueId::Longbridge);
+    for _ in 0..4 {
+        h.step_ms(16.0);
+    }
+
+    let modal_node = h
+        .shell
+        .selector_modal()
+        .trading()
+        .expect("trading")
+        .mounted_modal()
+        .expect("trading modal");
+    let creds_btn = {
+        let win = h.headless.window(h.win_id).expect("win");
+        let label = h
+            .shell
+            .host()
+            .language
+            .translate()
+            .text("shell.selector.configure_credentials");
+        find_visible_button_by_text(win, modal_node, label.as_str())
+            .expect("configure credentials btn")
+    };
+    h.click_node(creds_btn);
+    for _ in 0..6 {
+        h.step_ms(16.0);
+    }
+
+    assert!(h.shell.credentials_modal().is_open());
+    assert!(h.shell.selector_modal().is_open());
+    assert!(h.shell.has_blocking_overlay());
+    assert_eq!(
+        h.headless
+            .window(h.win_id)
+            .expect("win")
+            .open_overlay_count(),
+        2
+    );
+    assert_no_visible_text_overlap(h.headless.window(h.win_id).expect("win"));
+
+    assert!(h.key_down(KeyCode::Escape, Modifiers::default()));
+    for _ in 0..12 {
+        h.step_ms(16.0);
+    }
+    assert!(
+        !h.shell.credentials_modal().is_open(),
+        "Escape must pop only topmost LongbridgeCredentialsModal"
+    );
+    assert!(
+        h.shell.selector_modal().is_open(),
+        "Escape on LongbridgeCredentialsModal must keep TradingSelector open"
+    );
+    assert!(
+        h.shell
+            .services()
+            .venue_directory
+            .needs_credentials(VenueId::Longbridge)
+    );
+
+    let creds_btn_2 = {
+        let win = h.headless.window(h.win_id).expect("win");
+        let label = h
+            .shell
+            .host()
+            .language
+            .translate()
+            .text("shell.selector.configure_credentials");
+        find_visible_button_by_text(win, modal_node, label.as_str())
+            .expect("configure credentials btn 2")
+    };
+    h.click_node(creds_btn_2);
+    for _ in 0..6 {
+        h.step_ms(16.0);
+    }
+    assert!(h.shell.credentials_modal().is_open());
+    assert!(h.shell.credentials_modal().auto_connect_on_save());
+
+    let (ak, asc, at, save_btn) = {
+        let c = h.shell.credentials_modal();
+        (
+            c.app_key_node().expect("app key"),
+            c.app_secret_node().expect("app secret"),
+            c.access_token_node().expect("access token"),
+            c.save_button_node().expect("save btn"),
+        )
+    };
+    h.click_node(ak);
+    h.type_text("lb_app_key_123");
+    h.click_node(asc);
+    h.type_text("lb_app_secret_456");
+    h.click_node(at);
+    h.type_text("lb_access_token_789");
+    h.step_ms(16.0);
+    h.click_node(save_btn);
+
+    h.wait_until(Duration::from_secs(3), |h| {
+        !h.shell.credentials_modal().is_open()
+            && h.shell
+                .services()
+                .venue_directory
+                .is_loaded(VenueId::Longbridge)
+    });
+    for _ in 0..6 {
+        h.step_ms(16.0);
+    }
+
+    assert!(h.shell.selector_modal().is_open());
+    assert_eq!(
+        h.shell
+            .selector_modal()
+            .trading()
+            .expect("trading")
+            .filtered_listings()
+            .len(),
+        1
+    );
+    assert_eq!(
+        h.shell
+            .selector_modal()
+            .trading()
+            .expect("trading")
+            .filtered_listings()[0]
+            .key
+            .symbol
+            .as_str(),
+        "AAPL/USD"
+    );
+
+    assert!(h.key_down(KeyCode::Enter, Modifiers::default()));
+    for _ in 0..4 {
+        h.step_ms(16.0);
+    }
+    assert!(!h.shell.selector_modal().is_open());
+    assert_eq!(
+        picked.lock().as_ref().map(|s| s.listing.symbol.as_str()),
+        Some("AAPL/USD")
+    );
+}
+
+#[test]
+fn prediction_selector_split_picker_unloaded_connect_and_inplace_3col_cards() {
+    let fixed: Timestamp = "2026-07-15T14:30:00Z".parse().expect("ts");
+    let mut h = TestHarness::build(false, None, fixed);
+
+    let poly_route = VenueRoute::new_static(VenueId::Polymarket, POLYMARKET_PREDICT);
+    h.market.set_venue_load_fixture(
+        VenueId::Polymarket,
+        vec![ScopeDescriptor {
+            route: poly_route.clone(),
+            capabilities: CapabilitySet::EMPTY.with(CapabilityId::PredictionEvents),
+            has_catalog: false,
+        }],
+        Vec::new(),
+    );
+    let cat_macro = PredictionCategory {
+        key: SmolStr::new_static("macro"),
+        label: SmolStr::new_static("Macro"),
+    };
+    let events: Vec<PredictionEventCard> = (0..6)
+        .map(|i| PredictionEventCard {
+            event: PredictionEventRef {
+                route: poly_route.clone(),
+                event_id: format_smolstr!("ev-{i}"),
+            },
+            title: format_smolstr!("Prediction Market Event {i}"),
+            category: cat_macro.clone(),
+            end_time: UnixMillis::new(1_785_500_000_000),
+            volume: Some(parse_decimal("500000").expect("dec")),
+            liquidity: Some(parse_decimal("100000").expect("dec")),
+            options: vec![PredictionOptionSummary {
+                label: SmolStr::new_static("Yes"),
+                probability: Some(parse_decimal("0.60").expect("dec")),
+            }],
+        })
+        .collect();
+    h.market.state.write().prediction_pages.insert(
+        VenueId::Polymarket,
+        Ok(PredictionEventsPage {
+            events,
+            categories: vec![cat_macro],
+            next_cursor: None,
+        }),
+    );
+
+    let _picker = h.shell.open_instrument_picker(
+        InstrumentPickerRequest {
+            pane_id: PaneId::generate(),
+            tab_id: None,
+            capability: InstrumentCapabilitySpec {
+                required_capability: CapabilityId::PredictionEvents,
+                kind_filter: InstrumentKindFilter::Kind(InstrumentKind::Outcome),
+                venue_only: None,
+            },
+            current: None,
+            purpose: InstrumentPickerPurpose::ReplaceTab,
+        },
+        Box::new(|_| {}),
+    );
+    for _ in 0..6 {
+        h.step_ms(16.0);
+    }
+
+    let modal0 = {
+        let pred = h
+            .shell
+            .selector_modal()
+            .prediction()
+            .expect("prediction selector");
+        assert_eq!(
+            pred.available_venues(),
+            &[VenueId::Polymarket, VenueId::Hyperliquid]
+        );
+        assert_eq!(pred.active_venue(), Some(VenueId::Polymarket));
+        assert!(!pred.is_active_venue_loaded());
+        assert!(pred.cards().is_empty());
+        assert!(!pred.is_loading());
+        pred.mounted_modal().expect("prediction modal")
+    };
+
+    assert!(h.key_down(KeyCode::Enter, Modifiers::default()));
+    h.step_ms(16.0);
+    assert!(
+        h.shell.selector_modal().is_open(),
+        "Enter on unloaded prediction venue must be blocked"
+    );
+
+    let connect_btn = {
+        let win = h.headless.window(h.win_id).expect("win");
+        let label = h
+            .shell
+            .host()
+            .language
+            .translate()
+            .format("shell.selector.connect_venue", &[("venue", &"Polymarket")]);
+        find_visible_button_by_text(win, modal0, label.as_str()).expect("connect polymarket btn")
+    };
+    h.click_node(connect_btn);
+
+    h.wait_until(Duration::from_secs(3), |h| {
+        h.shell
+            .selector_modal()
+            .prediction()
+            .is_some_and(|p| p.is_active_venue_loaded() && p.cards().len() == 6)
+    });
+    for _ in 0..4 {
+        h.step_ms(16.0);
+    }
+
+    let modal_after = h
+        .shell
+        .selector_modal()
+        .prediction()
+        .expect("pred")
+        .mounted_modal()
+        .expect("modal");
+    assert_eq!(
+        modal_after, modal0,
+        "PredictionSelector must transition from connect card to 3-column event cards in-place"
+    );
+    assert_no_visible_text_overlap(h.headless.window(h.win_id).expect("win"));
+
+    let hl_row = {
+        let win = h.headless.window(h.win_id).expect("win");
+        dom_nodes(win)
+            .into_iter()
+            .find(|n| {
+                n.visible
+                    && is_descendant(win, n.id, modal_after)
+                    && n.text.as_deref() == Some("Hyperliquid")
+            })
+            .and_then(|n| win.parent(n.id))
+            .expect("hyperliquid left row")
+    };
+    h.click_node(hl_row);
+    for _ in 0..4 {
+        h.step_ms(16.0);
+    }
+    {
+        let pred = h.shell.selector_modal().prediction().expect("pred");
+        assert_eq!(pred.active_venue(), Some(VenueId::Hyperliquid));
+        assert!(!pred.is_active_venue_loaded());
+        assert_no_visible_text_overlap(h.headless.window(h.win_id).expect("win"));
+    }
+
+    h.shell
+        .services()
+        .config
+        .update(|cfg: &mut AppConfig| {
+            cfg.locale = Locale::ZhCn;
+            Ok(())
+        })
+        .expect("set zh-CN");
+    h.sync_config();
+    for _ in 0..4 {
+        h.step_ms(16.0);
+    }
+    assert_no_visible_text_overlap(h.headless.window(h.win_id).expect("win"));
+}
+
+#[test]
+fn stacked_longbridge_modal_blocks_escape_while_saving_restores_picker_focus_and_focuses_search_on_save()
+ {
+    let fixed: Timestamp = "2026-07-15T14:30:00Z".parse().expect("ts");
+    let mut h = TestHarness::build(false, None, fixed);
+
+    let lb_us = VenueRoute::new_static(VenueId::Longbridge, LONGBRIDGE_US);
+    let lb_aapl = Instrument::Spot {
+        base: SmolStr::new_static("AAPL"),
+        quote: SmolStr::new_static("USD"),
+        disambiguator: None,
+    };
+    h.market
+        .state
+        .write()
+        .credentials_needed
+        .insert(VenueId::Longbridge, true);
+    h.market.set_venue_load_fixture(
+        VenueId::Longbridge,
+        vec![ScopeDescriptor {
+            route: lb_us.clone(),
+            capabilities: spot_caps(),
+            has_catalog: true,
+        }],
+        vec![ListingInfo {
+            key: lb_aapl.listing_key(lb_us),
+            instrument: lb_aapl,
+            status: ListingStatus::Trading,
+            description: Some(SmolStr::new_static("Apple Inc.")),
+            native_symbol: SmolStr::new_static("AAPL.US"),
+            price_tick: parse_decimal("0.01").expect("dec"),
+            qty_step: parse_decimal("1").expect("dec"),
+            contract_size: None,
+            quantity_kind: QuantityKind::BaseUnits,
+            capabilities: spot_caps(),
+        }],
+    );
+
+    let picked: Arc<Mutex<Option<InstrumentSelection>>> = Arc::new(Mutex::new(None));
+    let picked_cb = Arc::clone(&picked);
+    let _handle = h.shell.open_instrument_picker(
+        InstrumentPickerRequest {
+            pane_id: PaneId::generate(),
+            tab_id: None,
+            capability: InstrumentCapabilitySpec {
+                required_capability: CapabilityId::Candlesticks,
+                kind_filter: InstrumentKindFilter::All,
+                venue_only: None,
+            },
+            current: None,
+            purpose: InstrumentPickerPurpose::ReplaceTab,
+        },
+        Box::new(move |sel| {
+            *picked_cb.lock() = Some(sel);
+        }),
+    );
+    for _ in 0..6 {
+        h.step_ms(16.0);
+    }
+
+    h.shell
+        .selector_modal_mut()
+        .trading_mut()
+        .expect("trading")
+        .select_unloaded_venue(VenueId::Longbridge);
+    for _ in 0..4 {
+        h.step_ms(16.0);
+    }
+
+    let modal0 = h
+        .shell
+        .selector_modal()
+        .trading()
+        .expect("trading")
+        .mounted_modal()
+        .expect("trading modal");
+    let creds_btn = {
+        let win = h.headless.window(h.win_id).expect("win");
+        let label = h
+            .shell
+            .host()
+            .language
+            .translate()
+            .text("shell.selector.configure_credentials");
+        find_visible_button_by_text(win, modal0, label.as_str()).expect("configure credentials btn")
+    };
+    h.click_node(creds_btn);
+    for _ in 0..6 {
+        h.step_ms(16.0);
+    }
+    assert!(h.shell.credentials_modal().is_open());
+    assert!(h.shell.selector_modal().is_open());
+    assert_eq!(
+        h.headless
+            .window(h.win_id)
+            .expect("win")
+            .open_overlay_count(),
+        2
+    );
+
+    assert!(h.key_down(KeyCode::Escape, Modifiers::default()));
+    for _ in 0..12 {
+        h.step_ms(16.0);
+    }
+    assert!(!h.shell.credentials_modal().is_open());
+    assert!(h.shell.selector_modal().is_open());
+    assert_eq!(
+        h.headless
+            .window(h.win_id)
+            .expect("win")
+            .open_overlay_count(),
+        1
+    );
+    {
+        let win = h.headless.window(h.win_id).expect("win");
+        let focused = win.focused_node().expect(
+            "focus must be restored inside TradingSelector after dismissing credentials modal",
+        );
+        assert!(
+            is_descendant(win, focused, modal0),
+            "restored focus {focused:?} must belong to TradingSelector modal {modal0:?}"
+        );
+    }
+
+    let creds_btn_2 = {
+        let win = h.headless.window(h.win_id).expect("win");
+        let label = h
+            .shell
+            .host()
+            .language
+            .translate()
+            .text("shell.selector.configure_credentials");
+        find_visible_button_by_text(win, modal0, label.as_str())
+            .expect("configure credentials btn 2")
+    };
+    h.click_node(creds_btn_2);
+    for _ in 0..6 {
+        h.step_ms(16.0);
+    }
+    let (ak, asc, at, save_btn) = {
+        let c = h.shell.credentials_modal();
+        (
+            c.app_key_node().expect("app key"),
+            c.app_secret_node().expect("app secret"),
+            c.access_token_node().expect("access token"),
+            c.save_button_node().expect("save btn"),
+        )
+    };
+    h.click_node(ak);
+    h.type_text("lb_app_key_123");
+    h.click_node(asc);
+    h.type_text("lb_app_secret_456");
+    h.click_node(at);
+    h.type_text("lb_access_token_789");
+    h.step_ms(16.0);
+
+    h.click_node(save_btn);
+    h.step_ms(16.0);
+    assert!(h.shell.credentials_modal().is_saving());
+    let _ = h.key_down(KeyCode::Escape, Modifiers::default());
+    assert!(
+        h.shell.credentials_modal().is_open(),
+        "Escape while saving == true must not close LongbridgeCredentialsModal"
+    );
+    assert!(
+        h.shell.selector_modal().is_open(),
+        "Escape while saving == true must not close underlying TradingSelector"
+    );
+    assert_eq!(
+        h.headless
+            .window(h.win_id)
+            .expect("win")
+            .open_overlay_count(),
+        2
+    );
+
+    h.wait_until(Duration::from_secs(3), |h| {
+        !h.shell.credentials_modal().is_open()
+            && h.shell
+                .services()
+                .venue_directory
+                .is_loaded(VenueId::Longbridge)
+    });
+    for _ in 0..10 {
+        h.step_ms(16.0);
+    }
+
+    assert_eq!(h.market.take_load_calls(), vec![VenueId::Longbridge]);
+    assert!(h.shell.selector_modal().is_open());
+    let trading = h.shell.selector_modal().trading().expect("trading");
+    assert_eq!(trading.mounted_modal(), Some(modal0));
+    assert!(matches!(
+        trading.active_target(),
+        Some(ActiveTarget::Scope(r)) if r.venue == VenueId::Longbridge
+    ));
+    {
+        let win = h.headless.window(h.win_id).expect("win");
+        let search_input = dom_nodes(win)
+            .into_iter()
+            .find(|n| {
+                n.visible
+                    && is_descendant(win, n.id, modal0)
+                    && n.a11y_role == Some(accesskit::Role::TextInput)
+            })
+            .expect("visible trading search input after Longbridge connect");
+        assert_eq!(
+            win.focused_node(),
+            Some(search_input.id),
+            "SearchInput must receive focus after Longbridge credentials save + auto-connect"
+        );
+    }
+}
+
+#[test]
+fn prediction_selector_stacked_settings_escape_and_connect_focuses_search() {
+    let fixed: Timestamp = "2026-07-15T14:30:00Z".parse().expect("ts");
+    let mut h = TestHarness::build(false, None, fixed);
+
+    let poly_route = VenueRoute::new_static(VenueId::Polymarket, POLYMARKET_PREDICT);
+    h.market.set_venue_load_fixture(
+        VenueId::Polymarket,
+        vec![ScopeDescriptor {
+            route: poly_route.clone(),
+            capabilities: CapabilitySet::EMPTY.with(CapabilityId::PredictionEvents),
+            has_catalog: false,
+        }],
+        Vec::new(),
+    );
+    let cat_macro = PredictionCategory {
+        key: SmolStr::new_static("macro"),
+        label: SmolStr::new_static("Macro"),
+    };
+    h.market.state.write().prediction_pages.insert(
+        VenueId::Polymarket,
+        Ok(PredictionEventsPage {
+            events: vec![PredictionEventCard {
+                event: PredictionEventRef {
+                    route: poly_route,
+                    event_id: SmolStr::new_static("ev-focus"),
+                },
+                title: SmolStr::new_static("Focus Verification Event"),
+                category: cat_macro.clone(),
+                end_time: UnixMillis::new(1_785_500_000_000),
+                volume: Some(parse_decimal("500000").expect("dec")),
+                liquidity: Some(parse_decimal("100000").expect("dec")),
+                options: vec![PredictionOptionSummary {
+                    label: SmolStr::new_static("Yes"),
+                    probability: Some(parse_decimal("0.60").expect("dec")),
+                }],
+            }],
+            categories: vec![cat_macro],
+            next_cursor: None,
+        }),
+    );
+
+    let _picker = h.shell.open_instrument_picker(
+        InstrumentPickerRequest {
+            pane_id: PaneId::generate(),
+            tab_id: None,
+            capability: InstrumentCapabilitySpec {
+                required_capability: CapabilityId::PredictionEvents,
+                kind_filter: InstrumentKindFilter::Kind(InstrumentKind::Outcome),
+                venue_only: None,
+            },
+            current: None,
+            purpose: InstrumentPickerPurpose::ReplaceTab,
+        },
+        Box::new(|_| {}),
+    );
+    for _ in 0..6 {
+        h.step_ms(16.0);
+    }
+
+    let modal0 = h
+        .shell
+        .selector_modal()
+        .prediction()
+        .expect("prediction")
+        .mounted_modal()
+        .expect("prediction modal");
+
+    let net_btn = {
+        let win = h.headless.window(h.win_id).expect("win");
+        let label = h
+            .shell
+            .host()
+            .language
+            .translate()
+            .text("shell.selector.network_settings");
+        find_visible_button_by_text(win, modal0, label.as_str()).expect("network settings btn")
+    };
+    h.click_node(net_btn);
+    for _ in 0..6 {
+        h.step_ms(16.0);
+    }
+    assert!(h.shell.settings_modal().is_open());
+    assert!(h.shell.selector_modal().is_open());
+    assert_eq!(
+        h.headless
+            .window(h.win_id)
+            .expect("win")
+            .open_overlay_count(),
+        2
+    );
+
+    assert!(h.key_down(KeyCode::Escape, Modifiers::default()));
+    for _ in 0..12 {
+        h.step_ms(16.0);
+    }
+    assert!(!h.shell.settings_modal().is_open());
+    assert!(h.shell.selector_modal().is_open());
+    {
+        let win = h.headless.window(h.win_id).expect("win");
+        let focused = win
+            .focused_node()
+            .expect("focus must be restored inside PredictionSelector after Escape");
+        assert!(is_descendant(win, focused, modal0));
+    }
+
+    let connect_btn = {
+        let win = h.headless.window(h.win_id).expect("win");
+        let label = h
+            .shell
+            .host()
+            .language
+            .translate()
+            .format("shell.selector.connect_venue", &[("venue", &"Polymarket")]);
+        find_visible_button_by_text(win, modal0, label.as_str()).expect("connect polymarket btn")
+    };
+    h.click_node(connect_btn);
+    h.wait_until(Duration::from_secs(3), |h| {
+        h.shell
+            .selector_modal()
+            .prediction()
+            .is_some_and(|p| p.is_active_venue_loaded() && p.cards().len() == 1)
+    });
+    for _ in 0..6 {
+        h.step_ms(16.0);
+    }
+
+    let win = h.headless.window(h.win_id).expect("win");
+    let search_input = dom_nodes(win)
+        .into_iter()
+        .find(|n| {
+            n.visible
+                && is_descendant(win, n.id, modal0)
+                && n.a11y_role == Some(accesskit::Role::TextInput)
+        })
+        .expect("visible prediction search input after Polymarket connect");
+    assert_eq!(
+        win.focused_node(),
+        Some(search_input.id),
+        "PredictionSelector SearchInput must receive focus after connecting venue in-place"
+    );
 }

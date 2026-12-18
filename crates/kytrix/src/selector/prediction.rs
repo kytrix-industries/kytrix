@@ -1,19 +1,19 @@
 use std::{cell::RefCell, rc::Rc, sync::Arc, time::Duration};
 
 use ahash::AHashMap;
-use config::schema::DataTimeZone;
+use config::schema::{DataTimeZone, NetworkSettings};
 use data_core::{
     decimal::Decimal, download::LocalTranslator, error::LocalizedError, time::UnixMillis,
 };
 use i18n::{locale::Locale, translate::Translate};
 use market_model::{
-    error::MarketError,
-    instrument::{CatalogSnapshot, InstrumentSelection, ListingKey},
+    error::{MarketError, VenueLoadState},
+    instrument::{InstrumentSelection, ListingKey},
     prediction::{
         PredictionCategory, PredictionEventCard, PredictionEventRef, PredictionEventsPage,
         PredictionEventsQuery,
     },
-    venue::{CapabilityId, VenueId},
+    venue::{CapabilityId, VenueId, venues_supporting},
 };
 use smol_str::{SmolStr, format_smolstr};
 use time::OffsetDateTime;
@@ -30,26 +30,37 @@ use ui::{
     },
     event::{KeyCode, PointerButton},
     interaction::{EventPhase, PopupId, Propagation, RoutedEvent},
-    kit::{context::UiContext, icon::IconName, surface::EmptyState},
+    kit::{
+        context::UiContext,
+        icon::IconName,
+        surface::{EmptyState, Separator},
+    },
     math::{LogicalEdges, LogicalSize, px},
     style::{Cursor, LayoutStyle, VisualStyle},
     text::shaper::{TextAlign, TextOverflow, TextWrap},
     theme::{ControlSize, SurfaceRole, TextRole, Theme, ThemeConfig},
-    tree::{FocusPolicy, NodeId, ScrollAxes},
+    tree::{FocusPolicy, NodeId},
 };
 use widget::{
     descriptor::InstrumentCapabilitySpec,
     services::{InstrumentPickedCallback, InstrumentPickerRequest},
 };
 
-use crate::app::{
-    ai_runtime::SwappableLocalTranslator,
-    services::{ShellServices, venue_display_name},
+use crate::{
+    app::{
+        ai_runtime::SwappableLocalTranslator,
+        services::{ShellServices, venue_display_name},
+    },
+    selector::venue_connect::{
+        SelectorShellRequest, mount_left_venue_row, mount_venue_connect_panel,
+    },
 };
 
 const MODAL_WIDTH: f32 = 960.0;
 const MODAL_HEIGHT: f32 = 680.0;
-const GRID_COLUMNS: usize = 4;
+const LEFT_PANE_WIDTH: f32 = 188.0;
+const VENUE_ROW_HEIGHT: f32 = 28.0;
+const GRID_COLUMNS: usize = 3;
 const PAGE_SIZE: usize = 12;
 const MAX_CARD_OPTIONS: usize = 3;
 const SEARCH_DEBOUNCE_S: f64 = 0.30;
@@ -91,7 +102,10 @@ impl PredictionFetchError {
                 MarketError::Protocol { reason } | MarketError::InvalidRequest { reason } => {
                     tr.format(err.i18n_key(), &[("operation", reason)])
                 }
-                MarketError::VenueNotLoaded(_) => tr.text("shell.selector.unloaded_market"),
+                MarketError::VenueNotLoaded(venue) => {
+                    let name = venue_display_name(*venue, tr);
+                    tr.format("shell.selector.disconnected_hint", &[("venue", &name)])
+                }
                 _ => tr
                     .try_text(err.i18n_key())
                     .unwrap_or_else(|| format_smolstr!("{err}")),
@@ -140,6 +154,7 @@ enum PredictionAction {
     PrevPage,
     NextPage,
     Retry,
+    ShellRequest(SelectorShellRequest),
     Confirm,
     Cancel,
 }
@@ -150,6 +165,7 @@ pub struct PredictionSelector {
     capability: InstrumentCapabilitySpec,
     venues: Vec<VenueId>,
     active_venue: Option<VenueId>,
+    active_venue_loaded: bool,
     categories: Vec<PredictionCategory>,
     active_category: Option<SmolStr>,
     search_query: SmolStr,
@@ -172,16 +188,22 @@ pub struct PredictionSelector {
     on_pick: Option<InstrumentPickedCallback>,
     closed: bool,
     dirty: bool,
+    pending_focus_search: bool,
     mounted_modal: Option<ModalHandle>,
+    left_pane: Option<NodeId>,
     venues_host: Option<NodeId>,
+    search_slot: Option<NodeId>,
     search_input: Option<SearchInputHandle>,
     second_row: Option<NodeId>,
     body_host: Option<NodeId>,
     last_theme_config: Option<ThemeConfig>,
     last_locale: Option<Locale>,
     last_viewport: LogicalSize,
+    last_venue_snapshot: [(VenueLoadState, bool); VenueId::ALL.len()],
+    last_network: NetworkSettings,
     has_mounted_once: bool,
     actions: PredictionActionQueue,
+    shell_requests: Vec<SelectorShellRequest>,
 }
 
 impl Drop for PredictionSelector {
@@ -201,8 +223,9 @@ impl PredictionSelector {
         services: &ShellServices,
         on_pick: InstrumentPickedCallback,
     ) -> Self {
-        let catalog = services.catalog.snapshot();
-        let venues = loaded_prediction_venues(&catalog, request.capability);
+        let last_venue_snapshot = snapshot_venue_states(services.venue_directory.as_ref());
+        let last_network = services.config.current().network.clone();
+        let venues = prediction_venues(request.capability);
         let initial_selected = request.current.as_ref().map(|sel| PredictionEventRef {
             route: sel.listing.route.clone(),
             event_id: sel.listing.symbol.clone(),
@@ -211,12 +234,25 @@ impl PredictionSelector {
             .as_ref()
             .map(|ev| ev.route.venue)
             .filter(|venue| venues.contains(venue))
+            .or_else(|| {
+                venues
+                    .iter()
+                    .copied()
+                    .find(|&v| matches!(last_venue_snapshot[v as usize].0, VenueLoadState::Loaded))
+            })
             .or_else(|| venues.first().copied());
+        let active_venue_loaded = active_venue.is_some_and(|venue| {
+            matches!(
+                last_venue_snapshot[venue as usize].0,
+                VenueLoadState::Loaded
+            )
+        });
 
         let mut selector = Self {
             capability: request.capability,
             venues,
             active_venue,
+            active_venue_loaded,
             categories: Vec::new(),
             active_category: None,
             search_query: SmolStr::new_static(""),
@@ -224,7 +260,11 @@ impl PredictionSelector {
             cursor_stack: Vec::new(),
             current_cursor: None,
             page_state: PageState::Idle,
-            selected_event: initial_selected,
+            selected_event: if active_venue_loaded {
+                initial_selected
+            } else {
+                None
+            },
             fetch_generation: 0,
             fetch_cancel: None,
             fetch_rx: None,
@@ -239,18 +279,24 @@ impl PredictionSelector {
             on_pick: Some(on_pick),
             closed: false,
             dirty: true,
+            pending_focus_search: false,
             mounted_modal: None,
+            left_pane: None,
             venues_host: None,
+            search_slot: None,
             search_input: None,
             second_row: None,
             body_host: None,
             last_theme_config: None,
             last_locale: None,
             last_viewport: LogicalSize::ZERO,
+            last_venue_snapshot,
+            last_network,
             has_mounted_once: false,
             actions: Rc::new(RefCell::new(Vec::with_capacity(8))),
+            shell_requests: Vec::new(),
         };
-        if selector.active_venue.is_some() {
+        if selector.active_venue_loaded {
             selector.start_page_fetch(services);
         }
         selector
@@ -258,6 +304,10 @@ impl PredictionSelector {
 
     pub fn active_venue(&self) -> Option<VenueId> {
         self.active_venue
+    }
+
+    pub fn is_active_venue_loaded(&self) -> bool {
+        self.active_venue_loaded
     }
 
     pub fn available_venues(&self) -> &[VenueId] {
@@ -284,6 +334,9 @@ impl PredictionSelector {
     }
 
     pub fn selected_event(&self) -> Option<&PredictionEventRef> {
+        if !self.active_venue_loaded {
+            return None;
+        }
         self.selected_event.as_ref()
     }
 
@@ -311,7 +364,7 @@ impl PredictionSelector {
     }
 
     pub fn is_dirty(&self) -> bool {
-        self.dirty
+        self.dirty || (self.pending_focus_search && self.active_venue_loaded)
     }
 
     pub fn mounted_node(&self) -> Option<NodeId> {
@@ -324,6 +377,10 @@ impl PredictionSelector {
 
     pub fn mounted_overlay(&self) -> Option<PopupId> {
         self.mounted_modal.as_ref().map(ModalHandle::id)
+    }
+
+    pub fn drain_shell_requests(&mut self) -> Vec<SelectorShellRequest> {
+        std::mem::take(&mut self.shell_requests)
     }
 
     pub fn translate_button_state(&self, services: &ShellServices) -> TranslateButtonState {
@@ -351,18 +408,30 @@ impl PredictionSelector {
             return;
         }
         self.cancel_translation();
+        self.cancel_fetch();
         self.active_venue = Some(venue);
+        let state = services.venue_directory.venue_state(venue);
+        let needs_creds = services.venue_directory.needs_credentials(venue);
+        self.active_venue_loaded = matches!(state, VenueLoadState::Loaded);
+        self.last_venue_snapshot[venue as usize] = (state, needs_creds);
         self.categories.clear();
         self.active_category = None;
         self.debounce_remaining_s = None;
         self.cursor_stack.clear();
         self.current_cursor = None;
         self.selected_event = None;
-        self.start_page_fetch(services);
+        self.page_state = PageState::Idle;
+        if self.active_venue_loaded {
+            self.pending_focus_search = true;
+            self.start_page_fetch(services);
+        } else {
+            self.pending_focus_search = false;
+            self.dirty = true;
+        }
     }
 
     pub fn select_category(&mut self, category: Option<SmolStr>, services: &ShellServices) {
-        if self.active_category == category {
+        if !self.active_venue_loaded || self.active_category == category {
             return;
         }
         self.cancel_translation();
@@ -375,7 +444,7 @@ impl PredictionSelector {
     }
 
     pub fn set_search_query(&mut self, query: SmolStr) {
-        if self.search_query == query {
+        if !self.active_venue_loaded || self.search_query == query {
             return;
         }
         self.cancel_translation();
@@ -385,6 +454,9 @@ impl PredictionSelector {
     }
 
     pub fn flush_search_now(&mut self, services: &ShellServices) {
+        if !self.active_venue_loaded {
+            return;
+        }
         self.debounce_remaining_s = None;
         self.cancel_translation();
         self.cursor_stack.clear();
@@ -394,6 +466,9 @@ impl PredictionSelector {
     }
 
     pub fn select_event(&mut self, event: PredictionEventRef) {
+        if !self.active_venue_loaded {
+            return;
+        }
         if self.selected_event.as_ref() != Some(&event) {
             self.selected_event = Some(event);
             self.dirty = true;
@@ -401,6 +476,9 @@ impl PredictionSelector {
     }
 
     pub fn next_page(&mut self, services: &ShellServices) -> bool {
+        if !self.active_venue_loaded {
+            return false;
+        }
         let next = match &self.page_state {
             PageState::Ready(page) => page.next_cursor.clone(),
             _ => None,
@@ -417,6 +495,9 @@ impl PredictionSelector {
     }
 
     pub fn prev_page(&mut self, services: &ShellServices) -> bool {
+        if !self.active_venue_loaded {
+            return false;
+        }
         let Some(prev) = self.cursor_stack.pop() else {
             return false;
         };
@@ -427,7 +508,7 @@ impl PredictionSelector {
     }
 
     pub fn start_translation(&mut self, services: &ShellServices, tr: &Translate) -> bool {
-        if tr.locale() == Locale::En {
+        if !self.active_venue_loaded || tr.locale() == Locale::En {
             return false;
         }
         if self.translate_button_state(services) != TranslateButtonState::Ready {
@@ -528,6 +609,9 @@ impl PredictionSelector {
     }
 
     pub fn confirm(&mut self) -> Option<InstrumentSelection> {
+        if !self.active_venue_loaded {
+            return None;
+        }
         let event = self.selected_event.clone()?;
         self.cancel_fetch();
         self.cancel_translation();
@@ -557,38 +641,92 @@ impl PredictionSelector {
                 self.cancel();
                 true
             }
-            KeyCode::Enter if self.selected_event.is_some() => {
-                let _ = self.confirm();
-                true
+            KeyCode::Enter => {
+                if !self.active_venue_loaded {
+                    return true;
+                }
+                if self.selected_event.is_some() {
+                    let _ = self.confirm();
+                    return true;
+                }
+                false
             }
             _ => false,
         }
     }
 
     pub fn update_catalog(&mut self, services: &ShellServices) {
-        let catalog = services.catalog.snapshot();
-        let next_venues = loaded_prediction_venues(&catalog, self.capability);
-        if next_venues == self.venues {
+        self.sync_venue_states(services);
+    }
+
+    pub fn sync_venue_states(&mut self, services: &ShellServices) {
+        let next_snapshot = snapshot_venue_states(services.venue_directory.as_ref());
+        let next_network = services.config.current().network.clone();
+        self.sync_venue_states_with_snapshot(services, next_snapshot, next_network);
+    }
+
+    pub fn sync_venue_states_with_snapshot(
+        &mut self,
+        services: &ShellServices,
+        next_snapshot: [(VenueLoadState, bool); VenueId::ALL.len()],
+        next_network: NetworkSettings,
+    ) {
+        let next_venues = prediction_venues(self.capability);
+        let now_loaded = self
+            .active_venue
+            .is_some_and(|venue| matches!(next_snapshot[venue as usize].0, VenueLoadState::Loaded));
+
+        let venues_changed = next_venues != self.venues;
+        let states_changed = next_snapshot != self.last_venue_snapshot;
+        let network_changed = next_network != self.last_network;
+        let active_loaded_changed = now_loaded != self.active_venue_loaded;
+
+        if !venues_changed && !states_changed && !network_changed && !active_loaded_changed {
             return;
         }
+
         self.venues = next_venues;
-        let active_valid = self
-            .active_venue
-            .is_some_and(|venue| self.venues.contains(&venue));
-        if !active_valid {
-            self.active_venue = self.venues.first().copied();
+        self.last_venue_snapshot = next_snapshot;
+        self.last_network = next_network;
+
+        if !self.active_venue.is_some_and(|v| self.venues.contains(&v)) {
+            self.active_venue = self
+                .venues
+                .iter()
+                .copied()
+                .find(|&v| {
+                    matches!(
+                        self.last_venue_snapshot[v as usize].0,
+                        VenueLoadState::Loaded
+                    )
+                })
+                .or_else(|| self.venues.first().copied());
+        }
+
+        let target_loaded = self.active_venue.is_some_and(|venue| {
+            matches!(
+                self.last_venue_snapshot[venue as usize].0,
+                VenueLoadState::Loaded
+            )
+        });
+        let was_loaded = self.active_venue_loaded;
+        self.active_venue_loaded = target_loaded;
+
+        if !was_loaded && target_loaded {
+            self.pending_focus_search = true;
+            self.start_page_fetch(services);
+        } else if was_loaded && !target_loaded {
+            self.pending_focus_search = false;
+            self.cancel_fetch();
+            self.cancel_translation();
             self.categories.clear();
             self.active_category = None;
+            self.debounce_remaining_s = None;
             self.cursor_stack.clear();
             self.current_cursor = None;
-            self.cancel_translation();
-            if self.active_venue.is_some() {
-                self.start_page_fetch(services);
-            } else {
-                self.cancel_fetch();
-                self.page_state = PageState::Idle;
-                self.dirty = true;
-            }
+            self.selected_event = None;
+            self.page_state = PageState::Idle;
+            self.dirty = true;
         } else {
             self.dirty = true;
         }
@@ -605,11 +743,13 @@ impl PredictionSelector {
             *remaining -= dt_s.max(0.0);
             if *remaining <= 0.0 {
                 self.debounce_remaining_s = None;
-                self.cursor_stack.clear();
-                self.current_cursor = None;
-                self.selected_event = None;
-                self.start_page_fetch(services);
-                changed = true;
+                if self.active_venue_loaded {
+                    self.cursor_stack.clear();
+                    self.current_cursor = None;
+                    self.selected_event = None;
+                    self.start_page_fetch(services);
+                    changed = true;
+                }
             }
         }
 
@@ -704,6 +844,9 @@ impl PredictionSelector {
                 PredictionAction::SelectCategory(cat) => self.select_category(cat, services),
                 PredictionAction::SearchChanged(next) => self.set_search_query(next),
                 PredictionAction::SearchSubmitted => {
+                    if !self.active_venue_loaded {
+                        continue;
+                    }
                     if self.debounce_remaining_s.is_some() {
                         self.flush_search_now(services);
                     } else if self.selected_event.is_some() {
@@ -715,8 +858,10 @@ impl PredictionSelector {
                 }
                 PredictionAction::SelectCard(ev) => self.select_event(ev),
                 PredictionAction::ConfirmCard(ev) => {
-                    self.selected_event = Some(ev);
-                    let _ = self.confirm();
+                    if self.active_venue_loaded {
+                        self.selected_event = Some(ev);
+                        let _ = self.confirm();
+                    }
                 }
                 PredictionAction::PrevPage => {
                     let _ = self.prev_page(services);
@@ -725,11 +870,18 @@ impl PredictionSelector {
                     let _ = self.next_page(services);
                 }
                 PredictionAction::Retry => {
-                    self.cancel_translation();
-                    self.start_page_fetch(services);
+                    if self.active_venue_loaded {
+                        self.cancel_translation();
+                        self.start_page_fetch(services);
+                    }
+                }
+                PredictionAction::ShellRequest(req) => {
+                    self.shell_requests.push(req);
                 }
                 PredictionAction::Confirm => {
-                    let _ = self.confirm();
+                    if self.active_venue_loaded {
+                        let _ = self.confirm();
+                    }
                 }
                 PredictionAction::Cancel => {
                     self.cancel();
@@ -744,7 +896,9 @@ impl PredictionSelector {
         if let Some(handle) = self.mounted_modal.take() {
             let _ = window.close_overlay_immediately(handle.id());
         }
+        self.left_pane = None;
         self.venues_host = None;
+        self.search_slot = None;
         self.search_input = None;
         self.second_row = None;
         self.body_host = None;
@@ -754,7 +908,9 @@ impl PredictionSelector {
         if let Some(handle) = self.mounted_modal.take() {
             let _ = handle.dismiss(window);
         }
+        self.left_pane = None;
         self.venues_host = None;
+        self.search_slot = None;
         self.search_input = None;
         self.second_row = None;
         self.body_host = None;
@@ -775,13 +931,19 @@ impl PredictionSelector {
 
         let viewport = window.viewport();
         let data_tz = services.config.current().data_time_zone;
+        let network = services.config.current().network.clone();
         let translate_state = self.translate_button_state(services);
+        let is_loaded = self.active_venue_loaded;
+        let show_second_row =
+            is_loaded && (!self.categories.is_empty() || tr.locale() != Locale::En);
 
         let can_patch_in_place = self
             .mounted_modal
             .as_ref()
             .is_some_and(|handle| window.is_alive(handle.panel()))
+            && self.left_pane.is_some_and(|node| window.is_alive(node))
             && self.venues_host.is_some_and(|node| window.is_alive(node))
+            && self.search_slot.is_some_and(|node| window.is_alive(node))
             && self.second_row.is_some_and(|node| window.is_alive(node))
             && self.body_host.is_some_and(|node| window.is_alive(node))
             && self
@@ -794,37 +956,58 @@ impl PredictionSelector {
             && self.last_viewport == viewport;
 
         if can_patch_in_place {
+            if !self.dirty {
+                if is_loaded
+                    && self.pending_focus_search
+                    && let Some(search) = &self.search_input
+                    && window.focus_node(search.text_node(), false)
+                {
+                    self.pending_focus_search = false;
+                }
+                return;
+            }
+            if let Some(search_slot) = self.search_slot {
+                let _ = window.set_layout_style(search_slot, search_slot_layout(is_loaded));
+            }
             if let Some(search) = &mut self.search_input {
-                if search.value(window) != self.search_query.as_str() {
+                search.set_disabled(window, !is_loaded, theme);
+                if is_loaded && search.value(window) != self.search_query.as_str() {
                     search.set_value(window, self.search_query.as_str(), false);
                 }
-                search.set_disabled(window, self.venues.is_empty(), theme);
+                if is_loaded && self.pending_focus_search {
+                    if window.focus_node(search.text_node(), false) {
+                        self.pending_focus_search = false;
+                    }
+                } else if !is_loaded
+                    && window.focused_node() == Some(search.text_node())
+                    && let Some(modal) = self.mounted_modal()
+                {
+                    let _ = window.focus_node(modal, false);
+                }
             }
             if let Some(venues_host) = self.venues_host {
-                for child in window.children(venues_host) {
-                    window.remove_node(child);
-                }
+                window.clear_children(venues_host);
                 let mut ctx = UiContext::new(window, Arc::clone(theme));
-                self.mount_venues_bar(&mut ctx, venues_host, tr);
+                self.mount_venues_column(&mut ctx, venues_host, tr);
             }
             if let Some(second_row) = self.second_row {
-                for child in window.children(second_row) {
-                    window.remove_node(child);
+                let _ = window.set_layout_style(
+                    second_row,
+                    second_row_layout(show_second_row, theme.spacing.sm),
+                );
+                window.clear_children(second_row);
+                if show_second_row {
+                    let mut ctx = UiContext::new(window, Arc::clone(theme));
+                    self.mount_second_row_contents(&mut ctx, second_row, translate_state, tr);
                 }
-                let mut ctx = UiContext::new(window, Arc::clone(theme));
-                self.mount_second_row_contents(&mut ctx, second_row, translate_state, tr);
             }
             if let Some(body_host) = self.body_host {
-                for child in window.children(body_host) {
-                    window.remove_node(child);
-                }
+                window.clear_children(body_host);
                 let mut ctx = UiContext::new(window, Arc::clone(theme));
-                self.mount_body_contents(&mut ctx, body_host, data_tz, tr);
+                self.mount_body_contents(&mut ctx, body_host, &network, data_tz, tr);
             }
             if let Some(footer) = self.mounted_modal.as_ref().and_then(ModalHandle::footer) {
-                for child in window.children(footer) {
-                    window.remove_node(child);
-                }
+                window.clear_children(footer);
                 let mut ctx = UiContext::new(window, Arc::clone(theme));
                 self.mount_footer(&mut ctx, footer, tr);
             }
@@ -836,7 +1019,9 @@ impl PredictionSelector {
             .search_input
             .as_ref()
             .is_some_and(|s| window.focused_node() == Some(s.text_node()));
-        let should_focus_search = !self.has_mounted_once || was_search_focused;
+        let should_focus_search = is_loaded
+            && (!self.has_mounted_once || was_search_focused || self.pending_focus_search);
+        self.pending_focus_search = false;
         self.unmount(window);
 
         let modal_w = if viewport.width.value() > 0.0 {
@@ -881,12 +1066,10 @@ impl PredictionSelector {
         let _ = ctx.window.set_layout_style(
             body,
             LayoutStyle::default()
-                .column()
+                .row()
                 .width_percent(1.0)
                 .flex_grow(1.0)
                 .min_size(px(0.0), px(0.0))
-                .padding(LogicalEdges::xy(sp.lg, sp.md))
-                .gap(px(0.0), sp.sm)
                 .overflow_hidden(),
         );
         let _ = ctx.window.set_layout_style(
@@ -915,97 +1098,39 @@ impl PredictionSelector {
                 Propagation::Continue
             });
 
-        let (venues_host, search_handle) =
-            self.mount_top_row(&mut ctx, body, should_focus_search, tr);
-        let second_row = ctx.mount_box(
-            body,
-            LayoutStyle::default()
-                .row()
-                .width_percent(1.0)
-                .flex_shrink(0.0)
-                .align_center()
-                .justify_between()
-                .gap(sp.sm, px(0.0)),
-            VisualStyle::default(),
-        );
-        self.mount_second_row_contents(&mut ctx, second_row, translate_state, tr);
+        let (left_pane, venues_host) = self.mount_left_pane(&mut ctx, body, tr);
+        Separator::vertical().mount(&mut ctx, body);
 
-        let body_host = ctx.mount_box(
+        let right_pane = ctx.mount_box(
             body,
             LayoutStyle::default()
                 .column()
-                .width_percent(1.0)
                 .flex_grow(1.0)
+                .height_percent(1.0)
                 .min_size(px(0.0), px(0.0))
+                .padding(LogicalEdges::all(sp.md))
+                .gap(px(0.0), sp.sm)
                 .overflow_hidden(),
             VisualStyle::default(),
         );
-        self.mount_body_contents(&mut ctx, body_host, data_tz, tr);
-        self.mount_footer(&mut ctx, footer, tr);
 
-        let search_node = search_handle.text_node();
-        self.mounted_modal = Some(modal_handle);
-        self.venues_host = Some(venues_host);
-        self.search_input = Some(search_handle);
-        self.second_row = Some(second_row);
-        self.body_host = Some(body_host);
-        self.last_theme_config = Some(theme.config);
-        self.last_locale = Some(tr.locale());
-        self.last_viewport = viewport;
-        self.has_mounted_once = true;
-        self.dirty = false;
-
-        if should_focus_search {
-            let _ = ctx.window.focus_node(search_node, false);
-        }
-    }
-
-    fn mount_top_row(
-        &self,
-        ctx: &mut UiContext<'_>,
-        parent: NodeId,
-        search_focused: bool,
-        tr: &Translate,
-    ) -> (NodeId, SearchInputHandle) {
-        let sp = ctx.theme.spacing;
-        let top_row = ctx.mount_box(
-            parent,
-            LayoutStyle::default()
-                .row()
-                .width_percent(1.0)
-                .flex_shrink(0.0)
-                .align_center()
-                .gap(sp.md, px(0.0)),
+        let search_slot = ctx.mount_box(
+            right_pane,
+            search_slot_layout(is_loaded),
             VisualStyle::default(),
         );
-
-        let venues_host = ctx.mount_box(
-            top_row,
-            LayoutStyle::default().row().flex_shrink(0.0).align_center(),
-            VisualStyle::default(),
-        );
-        self.mount_venues_bar(ctx, venues_host, tr);
-
-        let search_wrap = ctx.mount_box(
-            top_row,
-            LayoutStyle::default()
-                .row()
-                .flex_grow(1.0)
-                .min_width(px(0.0)),
-            VisualStyle::default(),
-        );
-        let placeholder = tr.text("prediction_selector.search_placeholder");
+        let placeholder = tr.text("shell.selector.search_events_placeholder");
         let change_q = Rc::clone(&self.actions);
         let submit_q = Rc::clone(&self.actions);
         let search_handle = SearchInput::new(self.search_query.clone())
             .placeholder(placeholder.clone())
             .size(ControlSize::Sm)
-            .disabled(self.venues.is_empty())
-            .focused(search_focused)
+            .disabled(!is_loaded)
+            .focused(should_focus_search)
             .a11y_label(placeholder)
             .mount_with(
-                ctx,
-                search_wrap,
+                &mut ctx,
+                search_slot,
                 move |next| {
                     change_q
                         .borrow_mut()
@@ -1017,34 +1142,114 @@ impl PredictionSelector {
                         .push(PredictionAction::SearchSubmitted);
                 },
             );
-        (venues_host, search_handle)
+
+        let second_row = ctx.mount_box(
+            right_pane,
+            second_row_layout(show_second_row, sp.sm),
+            VisualStyle::default(),
+        );
+        if show_second_row {
+            self.mount_second_row_contents(&mut ctx, second_row, translate_state, tr);
+        }
+
+        let body_host = ctx.mount_box(
+            right_pane,
+            LayoutStyle::default()
+                .column()
+                .width_percent(1.0)
+                .flex_grow(1.0)
+                .min_size(px(0.0), px(0.0))
+                .overflow_hidden(),
+            VisualStyle::default(),
+        );
+        self.mount_body_contents(&mut ctx, body_host, &network, data_tz, tr);
+        self.mount_footer(&mut ctx, footer, tr);
+
+        let search_node = search_handle.text_node();
+        self.mounted_modal = Some(modal_handle);
+        self.left_pane = Some(left_pane);
+        self.venues_host = Some(venues_host);
+        self.search_slot = Some(search_slot);
+        self.search_input = Some(search_handle);
+        self.second_row = Some(second_row);
+        self.body_host = Some(body_host);
+        self.last_theme_config = Some(theme.config);
+        self.last_locale = Some(tr.locale());
+        self.last_viewport = viewport;
+        self.has_mounted_once = true;
+        self.dirty = false;
+
+        if should_focus_search {
+            self.pending_focus_search = !ctx.window.focus_node(search_node, false);
+        } else {
+            self.pending_focus_search = false;
+        }
     }
 
-    fn mount_venues_bar(&self, ctx: &mut UiContext<'_>, venues_host: NodeId, tr: &Translate) {
-        if self.venues.is_empty() {
-            return;
-        }
+    fn mount_left_pane(
+        &self,
+        ctx: &mut UiContext<'_>,
+        parent: NodeId,
+        tr: &Translate,
+    ) -> (NodeId, NodeId) {
+        let palette = ctx.theme.palette;
         let sp = ctx.theme.spacing;
-        let venue_bar = ctx.mount_surface(
-            venues_host,
-            SurfaceRole::SectionCard,
+        let left_pane = ctx.mount_box(
+            parent,
             LayoutStyle::default()
-                .row()
+                .column()
+                .width(px(LEFT_PANE_WIDTH))
+                .height_percent(1.0)
                 .flex_shrink(0.0)
-                .padding(LogicalEdges::all(sp.xxs))
-                .align_center()
-                .gap(sp.xxs, px(0.0)),
+                .padding(LogicalEdges::all(sp.sm))
+                .gap(px(0.0), sp.xs)
+                .overflow_hidden(),
+            VisualStyle::default().with_background(palette.section_card),
         );
+
+        ctx.mount_text(
+            left_pane,
+            tr.text("shell.connection_center.section_venues"),
+            TextRole::Meta,
+            palette.text_muted,
+            LayoutStyle::default()
+                .padding(LogicalEdges::xy(sp.sm, sp.xxs))
+                .flex_shrink(0.0),
+        );
+
+        let venues_host = ctx.mount_box(
+            left_pane,
+            LayoutStyle::default()
+                .column()
+                .width_percent(1.0)
+                .flex_grow(1.0)
+                .min_size(px(0.0), px(0.0))
+                .gap(px(0.0), sp.xs)
+                .overflow_hidden(),
+            VisualStyle::default(),
+        );
+        self.mount_venues_column(ctx, venues_host, tr);
+        (left_pane, venues_host)
+    }
+
+    fn mount_venues_column(&self, ctx: &mut UiContext<'_>, venues_host: NodeId, tr: &Translate) {
         for &venue in &self.venues {
+            let (state, needs_creds) = &self.last_venue_snapshot[venue as usize];
             let is_active = self.active_venue == Some(venue);
             let q = Rc::clone(&self.actions);
-            Button::new(venue_display_name(venue, tr))
-                .tone(ButtonTone::Ghost)
-                .size(ControlSize::Xs)
-                .active(is_active)
-                .mount_with(ctx, venue_bar, move || {
+            mount_left_venue_row(
+                ctx,
+                venues_host,
+                venue,
+                state,
+                *needs_creds,
+                is_active,
+                VENUE_ROW_HEIGHT,
+                tr,
+                move || {
                     q.borrow_mut().push(PredictionAction::SelectVenue(venue));
-                });
+                },
+            );
         }
     }
 
@@ -1076,7 +1281,7 @@ impl PredictionSelector {
 
         if !self.categories.is_empty() {
             let all_q = Rc::clone(&self.actions);
-            Button::new(tr.text("prediction_selector.all"))
+            Button::new(tr.text("shell.selector.prediction_scope_all"))
                 .tone(ButtonTone::Ghost)
                 .size(ControlSize::Xs)
                 .active(self.active_category.is_none())
@@ -1086,11 +1291,11 @@ impl PredictionSelector {
                         .push(PredictionAction::SelectCategory(None));
                 });
 
-            for cat in self.categories.iter().take(8) {
+            for cat in self.categories.iter().take(6) {
                 let is_active = self.active_category.as_ref() == Some(&cat.key);
                 let key = cat.key.clone();
                 let q = Rc::clone(&self.actions);
-                Button::new(truncate_chars(&cat.label, 16))
+                Button::new(truncate_chars(&cat.label, 14))
                     .tone(ButtonTone::Ghost)
                     .size(ControlSize::Xs)
                     .active(is_active)
@@ -1139,7 +1344,7 @@ impl PredictionSelector {
                 };
                 ctx.mount_text(
                     right,
-                    truncate_chars(&hint, 36),
+                    truncate_chars(&hint, 32),
                     TextRole::Meta,
                     hint_color,
                     LayoutStyle::default().flex_shrink(0.0),
@@ -1151,9 +1356,9 @@ impl PredictionSelector {
             }
 
             let btn_label = if translate_state == TranslateButtonState::Translating {
-                tr.text("prediction_selector.translating")
+                tr.text("shell.selector.translating_events")
             } else {
-                tr.text("prediction_selector.translate")
+                tr.text("shell.selector.translate_events")
             };
             let btn_q = Rc::clone(&self.actions);
             Button::new(btn_label)
@@ -1172,15 +1377,34 @@ impl PredictionSelector {
         &self,
         ctx: &mut UiContext<'_>,
         body: NodeId,
+        network: &NetworkSettings,
         data_tz: DataTimeZone,
         tr: &Translate,
     ) {
         let palette = ctx.theme.palette;
         let sp = ctx.theme.spacing;
-        if self.venues.is_empty() {
-            EmptyState::new(tr.text("shell.selector.unloaded_market"))
-                .icon(Some(IconName::Info))
-                .mount(ctx, body);
+        if !self.active_venue_loaded {
+            if let Some(venue) = self.active_venue {
+                let (state, needs_creds) = &self.last_venue_snapshot[venue as usize];
+                let q = Rc::clone(&self.actions);
+                mount_venue_connect_panel(
+                    ctx,
+                    body,
+                    venue,
+                    state,
+                    *needs_creds,
+                    network,
+                    tr,
+                    move |req| {
+                        q.borrow_mut().push(PredictionAction::ShellRequest(req));
+                    },
+                );
+            } else {
+                EmptyState::new(tr.text("shell.selector.all_disconnected_title"))
+                    .description(tr.text("shell.selector.all_disconnected_hint"))
+                    .icon(Some(IconName::WifiSlash))
+                    .mount(ctx, body);
+            }
             return;
         }
 
@@ -1247,7 +1471,6 @@ impl PredictionSelector {
                             .fill()
                             .min_size(px(0.0), px(0.0)),
                     )
-                    .axes(ScrollAxes::Vertical)
                     .mount(ctx, body)
                     .viewport();
 
@@ -1508,11 +1731,13 @@ impl PredictionSelector {
         let palette = ctx.theme.palette;
         let sp = ctx.theme.spacing;
         let is_loading = self.is_loading();
-        let has_prev = !self.cursor_stack.is_empty();
-        let has_next = match &self.page_state {
-            PageState::Ready(page) => page.next_cursor.is_some(),
-            _ => false,
-        };
+        let is_loaded = self.active_venue_loaded;
+        let has_prev = is_loaded && !self.cursor_stack.is_empty();
+        let has_next = is_loaded
+            && match &self.page_state {
+                PageState::Ready(page) => page.next_cursor.is_some(),
+                _ => false,
+            };
 
         let pager = ctx.mount_box(
             footer,
@@ -1523,34 +1748,36 @@ impl PredictionSelector {
             VisualStyle::default(),
         );
 
-        let prev_q = Rc::clone(&self.actions);
-        Button::new(tr.text("prediction_selector.previous"))
-            .tone(ButtonTone::Default)
-            .size(ControlSize::Xs)
-            .leading_icon(IconName::ChevronLeft)
-            .disabled(!has_prev || is_loading)
-            .mount_with(ctx, pager, move || {
-                prev_q.borrow_mut().push(PredictionAction::PrevPage);
-            });
+        if is_loaded {
+            let prev_q = Rc::clone(&self.actions);
+            Button::new(tr.text("prediction_selector.previous"))
+                .tone(ButtonTone::Default)
+                .size(ControlSize::Xs)
+                .leading_icon(IconName::ChevronLeft)
+                .disabled(!has_prev || is_loading)
+                .mount_with(ctx, pager, move || {
+                    prev_q.borrow_mut().push(PredictionAction::PrevPage);
+                });
 
-        let page_num = self.page_number();
-        ctx.mount_text(
-            pager,
-            i18n::t!(tr, "prediction_selector.page", page = page_num),
-            TextRole::Meta,
-            palette.text_secondary,
-            LayoutStyle::default(),
-        );
+            let page_num = self.page_number();
+            ctx.mount_text(
+                pager,
+                i18n::t!(tr, "prediction_selector.page", page = page_num),
+                TextRole::Meta,
+                palette.text_secondary,
+                LayoutStyle::default(),
+            );
 
-        let next_q = Rc::clone(&self.actions);
-        Button::new(tr.text("prediction_selector.next"))
-            .tone(ButtonTone::Default)
-            .size(ControlSize::Xs)
-            .trailing_icon(IconName::ChevronRight)
-            .disabled(!has_next || is_loading)
-            .mount_with(ctx, pager, move || {
-                next_q.borrow_mut().push(PredictionAction::NextPage);
-            });
+            let next_q = Rc::clone(&self.actions);
+            Button::new(tr.text("prediction_selector.next"))
+                .tone(ButtonTone::Default)
+                .size(ControlSize::Xs)
+                .trailing_icon(IconName::ChevronRight)
+                .disabled(!has_next || is_loading)
+                .mount_with(ctx, pager, move || {
+                    next_q.borrow_mut().push(PredictionAction::NextPage);
+                });
+        }
 
         let right = ctx.mount_box(
             footer,
@@ -1573,7 +1800,7 @@ impl PredictionSelector {
         Button::new(tr.text("common.confirm"))
             .tone(ButtonTone::Primary)
             .size(ControlSize::Sm)
-            .disabled(self.selected_event.is_none())
+            .disabled(!is_loaded || self.selected_event.is_none())
             .mount_with(ctx, right, move || {
                 ok_q.borrow_mut().push(PredictionAction::Confirm);
             });
@@ -1606,7 +1833,12 @@ impl PredictionSelector {
 
     fn start_page_fetch(&mut self, services: &ShellServices) {
         self.cancel_fetch();
-        let Some(venue) = self.active_venue else {
+        let Some(venue) = self.active_venue.filter(|&v| {
+            matches!(
+                services.venue_directory.venue_state(v),
+                VenueLoadState::Loaded
+            )
+        }) else {
             self.page_state = PageState::Idle;
             self.dirty = true;
             return;
@@ -1660,26 +1892,53 @@ impl PredictionSelector {
     }
 }
 
-pub fn loaded_prediction_venues(
-    catalog: &CatalogSnapshot,
-    capability: InstrumentCapabilitySpec,
-) -> Vec<VenueId> {
-    let mut venues = Vec::with_capacity(VenueId::ALL.len());
-    for venue in [
-        VenueId::Polymarket,
-        VenueId::Hyperliquid,
-        VenueId::Binance,
-        VenueId::Okx,
-        VenueId::Longbridge,
-    ] {
-        if !capability.accepts_venue(venue) {
-            continue;
+fn search_slot_layout(visible: bool) -> LayoutStyle {
+    if visible {
+        LayoutStyle::default()
+            .row()
+            .width_percent(1.0)
+            .flex_shrink(0.0)
+    } else {
+        LayoutStyle::default().display_none()
+    }
+}
+
+fn second_row_layout(visible: bool, gap_x: ui::math::LogicalPx) -> LayoutStyle {
+    if visible {
+        LayoutStyle::default()
+            .row()
+            .width_percent(1.0)
+            .flex_shrink(0.0)
+            .align_center()
+            .justify_between()
+            .gap(gap_x, px(0.0))
+    } else {
+        LayoutStyle::default().display_none()
+    }
+}
+
+fn snapshot_venue_states(
+    venue_directory: &dyn market_model::ports::VenueDirectory,
+) -> [(VenueLoadState, bool); VenueId::ALL.len()] {
+    std::array::from_fn(|idx| {
+        let venue = VenueId::ALL[idx];
+        (
+            venue_directory.venue_state(venue),
+            venue_directory.needs_credentials(venue),
+        )
+    })
+}
+
+pub fn prediction_venues(capability: InstrumentCapabilitySpec) -> Vec<VenueId> {
+    let supported = venues_supporting(CapabilityId::PredictionEvents);
+    let mut venues = Vec::with_capacity(supported.len());
+    for venue in [VenueId::Polymarket, VenueId::Hyperliquid] {
+        if supported.contains(&venue) && capability.accepts_venue(venue) {
+            venues.push(venue);
         }
-        let is_loaded = catalog.scopes().iter().any(|scope| {
-            scope.route.venue == venue
-                && scope.capabilities.contains(CapabilityId::PredictionEvents)
-        });
-        if is_loaded && !venues.contains(&venue) {
+    }
+    for venue in supported {
+        if !venues.contains(&venue) && capability.accepts_venue(venue) {
             venues.push(venue);
         }
     }

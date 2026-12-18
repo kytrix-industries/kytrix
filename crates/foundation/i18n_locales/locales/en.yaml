@@ -14,7 +14,7 @@ common:
   market_participants: Market participant
   instrument: Instrument
   loading: Loading
-  market_not_loaded: "<p align=\"center\">This widget needs the metadata of a supported market participant to be loaded first.\nLoad the metadata of at least one supported market participant from the <kbd>![](file://icons/phosphoricons/bank.svg)</kbd> button in the top left corner.\nThe market participants this widget supports are:\n%{markets}</p>"
+  market_not_loaded: "<p align=\"center\">This widget needs a supported market venue to be connected first.\nConnect at least one supported market venue from Connections.\nThe market venues this widget supports are:\n%{markets}</p>"
   no_data: No data
   no_matches: No matches
   pair: Pair
@@ -618,6 +618,15 @@ widget:
     market: Market
     monitoring: Monitoring
     statistics: Statistics
+  common:
+    connect_venue: "Connect %{venue}"
+    no_venue_connected_desc: "Connect a supported market venue to load data."
+    no_venue_connected_title: "No Market Connected"
+    open_connections: "Open Connections"
+    select_event: "Select Event"
+    switch_instrument: "Switch Instrument"
+    venue_disconnected_desc: "Connect %{venue} to resume live market data."
+    venue_disconnected_title: "%{venue} Disconnected"
   fear_and_greed:
     info_history: 'Each row is the reading the index service took on its own calendar day: yesterday is the day before, last week is 7 days ago, last month is the same day of the previous calendar month, and last year is the same day a year ago. The data is recorded by UTC day. A dash is shown when the previous calendar month or last year has no such day, or when there is no reading on or before it.'
     info_yearly: The index service takes the highest and the lowest reading from the past 365 calendar days (not including today), and shows the day each one happened on with the market sentiment level recorded then.
@@ -886,7 +895,7 @@ widget:
     coin: Coin
     collateral: Collateral
     detail_tabs: Wallet details
-    empty_addresses: <p align="center">No monitored wallets yet — add one from the settings control in the top-left corner.</p>
+    empty_addresses: <p align="center">No monitored wallets yet — add a wallet address in the widget toolbar.</p>
     empty_monitored: No monitored wallets yet.
     entry: Entry price
     error_codec: Invalid %{market} wallet data while attempting to %{operation}
@@ -1703,22 +1712,52 @@ shell:
     open_dashboard: Open dashboard
     account_title: Account & Subscription
     venues_public_note: Public market data enabled; no API credentials required.
-  venues:
-    title: Market Data Sources
-    loaded_count: "%{loaded}/%{total}"
-    load: Load
-    reload: Reload
-    loading: Loading…
-    failed: Failed
-    credentials_needed: Credentials required
-    configure_credentials: Configure
+  connection_center:
+    cancel: Cancel
+    configure_credentials: Configure Credentials
+    connect: Connect
+    connected_summary: "Connected %{loaded}/%{total}"
+    credentials_required: Credentials required
+    disconnect: Disconnect
+    kytrix_cloud: Kytrix Cloud
+    open_network_settings: Network Settings
+    open_venue_settings: Market Sources Settings
+    refresh: Refresh Catalog
+    retry: Retry
+    route_label: "Route: %{route}"
+    rtt_ms: "%{ms} ms"
+    rtt_pending: "..."
+    section_system: System Services
+    section_venues: Market Venues
+    status_connected: Connected
+    status_connecting: Connecting
+    status_disconnected: Disconnected
+    status_failed: Failed
+    title: Connections
+  credentials:
+    longbridge_title: Longbridge API Credentials
+    save_and_connect: Save & Connect
   selector:
-    trading_title: Select Instrument
-    prediction_title: Select Prediction Event
+    all_disconnected_hint: Select a venue on the left to connect.
+    all_disconnected_title: No Market Venues Connected
+    configure_credentials: Configure Credentials
+    connect_venue: "Connect %{venue}"
+    connecting_venue: "Connecting %{venue}..."
+    credentials_hint: "%{venue} requires API credentials before connecting."
+    current_route: "Route: %{route}"
+    disconnected_hint: "Connect %{venue} to browse and select instruments."
     filter_placeholder: Filter symbols…
+    network_settings: Network Settings
     no_instruments: No matching instruments
-    unloaded_market: Load a market source from the top bar first
+    prediction_scope_all: All Markets
+    prediction_title: Select Prediction Event
+    route_direct: Direct
+    route_system: System Proxy
     scopes: Market Scopes
+    search_events_placeholder: Search prediction events...
+    trading_title: Select Instrument
+    translate_events: Translate
+    translating_events: Translating...
   updater:
     update_now: Download & Update
     install_now: Install & Restart

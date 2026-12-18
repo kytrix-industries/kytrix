@@ -5,7 +5,7 @@ use data_core::{decimal::Decimal, time::UnixMillis};
 use market_model::{
     instrument::{CatalogSnapshot, InstrumentKind, ListingInfo, ListingKey, QuantityKind},
     market::{ForceOrder, PositionSide},
-    venue::{CapabilityId, VenueId, VenueRoute, venues_supporting},
+    venue::{CapabilityId, VenueId, VenueMask, VenueRoute, venues_supporting},
 };
 use rust_decimal::prelude::ToPrimitive as _;
 use smol_str::{SmolStr, format_smolstr};
@@ -56,33 +56,11 @@ pub enum StreamLane {
     SplitLong,
 }
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct VenueMask(u16);
-
-impl VenueMask {
-    pub const ALL: Self = Self(u16::MAX);
-
-    pub const fn bit(venue: VenueId) -> u16 {
-        1u16 << (venue as u8)
-    }
-
-    pub fn from_selected(selected: &[VenueId]) -> Self {
-        if selected.is_empty() {
-            return Self::ALL;
-        }
-        let mut mask = 0u16;
-        for &venue in selected {
-            mask |= Self::bit(venue);
-        }
-        Self(mask)
-    }
-
-    pub const fn allows(self, venue: VenueId) -> bool {
-        (self.0 & Self::bit(venue)) != 0
-    }
-
-    pub const fn intersects(self, other: Self) -> bool {
-        (self.0 & other.0) != 0
+pub fn effective_filter_mask(selected: &[VenueId]) -> VenueMask {
+    if selected.is_empty() {
+        VenueMask::ALL
+    } else {
+        VenueMask::from_slice(selected)
     }
 }
 
@@ -401,8 +379,9 @@ impl CompactStatsEntry {
             PositionSide::Short => 1u32 << 24,
             PositionSide::Long => 0,
         };
-        let packed =
-            (VenueMask::bit(ev.venue) as u32) | ((ev.notional_bucket as u32) << 16) | side_bit;
+        let packed = (u32::from(VenueMask::single(ev.venue).bits()))
+            | ((ev.notional_bucket as u32) << 16)
+            | side_bit;
         Self {
             notional_f64,
             listing_id: ev.listing_id.0,
@@ -799,7 +778,7 @@ impl StatsTracker {
         self.scratch_filter_bits
             .resize(listings.len().div_ceil(64), 0);
         for (idx, listing) in listings.iter().enumerate() {
-            if venue_mask.allows(listing.venue) && listing.matches_symbol_filter {
+            if venue_mask.contains(listing.venue) && listing.matches_symbol_filter {
                 self.scratch_filter_bits[idx >> 6] |= 1u64 << (idx & 63);
             }
         }
@@ -956,7 +935,7 @@ fn entry_matches_filter(
     min_bucket: u8,
 ) -> bool {
     entry.notional_bucket() >= min_bucket
-        && (venue_mask.0 & entry.venue_bit()) != 0
+        && (u16::from(venue_mask.bits()) & entry.venue_bit()) != 0
         && listings
             .get(entry.listing_id as usize)
             .is_some_and(|l| l.matches_symbol_filter)
@@ -970,7 +949,7 @@ fn event_matches_filter(
     min_bucket: u8,
 ) -> bool {
     ev.notional_bucket >= min_bucket
-        && venue_mask.allows(ev.venue)
+        && venue_mask.contains(ev.venue)
         && listings
             .get(ev.listing_id.index())
             .is_some_and(|l| l.matches_symbol_filter)
@@ -1286,7 +1265,7 @@ impl LiquidationsEngine {
     pub fn available_symbols_iter(&self, mask: VenueMask) -> impl Iterator<Item = &SmolStr> + '_ {
         self.catalog_symbols
             .iter()
-            .filter(move |(_, entry_mask)| entry_mask.intersects(mask))
+            .filter(move |(_, entry_mask)| !entry_mask.intersection(mask).is_empty())
             .map(|(symbol, _)| symbol)
     }
 
@@ -1301,7 +1280,7 @@ impl LiquidationsEngine {
         else {
             return false;
         };
-        self.catalog_symbols[idx].1.intersects(mask)
+        !self.catalog_symbols[idx].1.intersection(mask).is_empty()
     }
 
     pub fn prune_symbols_for_selected_venues(
@@ -1312,7 +1291,7 @@ impl LiquidationsEngine {
         if self.catalog_symbols.is_empty() || selected_symbols.is_empty() {
             return false;
         }
-        let mask = VenueMask::from_selected(selected_venues);
+        let mask = effective_filter_mask(selected_venues);
         let before = selected_symbols.len();
         selected_symbols.retain(|sym| self.is_symbol_available_for_mask(sym.as_str(), mask));
         selected_symbols.len() != before
@@ -1379,18 +1358,11 @@ impl LiquidationsEngine {
 
     pub fn reconcile_catalog(&mut self, snapshot: &CatalogSnapshot) -> bool {
         let routes = discover_force_order_routes(snapshot);
-        let mut venues: Vec<VenueId> = routes.iter().map(|r| r.venue).collect();
-        venues.sort_unstable();
-        venues.dedup();
-        if venues.is_empty() {
-            venues = venues_supporting(CapabilityId::ForceOrder);
-        }
-        self.available_venues = venues;
+        self.available_venues = venues_supporting(CapabilityId::ForceOrder);
 
-        let mut symbol_masks: AHashMap<SmolStr, u16> = AHashMap::with_capacity(256);
+        let mut symbol_masks: AHashMap<SmolStr, VenueMask> = AHashMap::with_capacity(256);
         let mut terms_changed = false;
         for route in &routes {
-            let route_bit = VenueMask::bit(route.venue);
             for info in snapshot.listings_for_route(route) {
                 if info.kind() != InstrumentKind::Perpetual || info.status.is_terminal() {
                     continue;
@@ -1405,22 +1377,24 @@ impl LiquidationsEngine {
                     {
                         terms_changed = true;
                     }
-                    *symbol_masks.entry(next.unified_symbol.clone()).or_insert(0) |= route_bit;
+                    symbol_masks
+                        .entry(next.unified_symbol.clone())
+                        .or_insert(VenueMask::EMPTY)
+                        .insert(route.venue);
                     self.listings[existing_id.index()] = next;
                 } else {
                     let id = self.intern_listing(info);
                     let sym = self.listings[id.index()].unified_symbol.clone();
-                    *symbol_masks.entry(sym).or_insert(0) |= route_bit;
+                    symbol_masks
+                        .entry(sym)
+                        .or_insert(VenueMask::EMPTY)
+                        .insert(route.venue);
                 }
             }
         }
 
         self.catalog_symbols.clear();
-        self.catalog_symbols.extend(
-            symbol_masks
-                .into_iter()
-                .map(|(sym, bits)| (sym, VenueMask(bits))),
-        );
+        self.catalog_symbols.extend(symbol_masks);
         self.catalog_symbols.sort_unstable_by(|a, b| a.0.cmp(&b.0));
 
         if terms_changed && !self.raw.is_empty() {
@@ -1444,7 +1418,7 @@ impl LiquidationsEngine {
         selected_symbols: &[SmolStr],
         min_notional: MinNotionalFilter,
     ) -> bool {
-        let next_mask = VenueMask::from_selected(selected_venues);
+        let next_mask = effective_filter_mask(selected_venues);
         let symbols_changed = !same_symbol_set(&self.selected_symbols, selected_symbols);
         if self.venue_mask == next_mask && !symbols_changed && self.min_notional == min_notional {
             return false;
@@ -1542,7 +1516,7 @@ impl LiquidationsEngine {
             );
 
             let passes_filter =
-                self.venue_mask.allows(venue) && matches_symbol && notional >= threshold;
+                self.venue_mask.contains(venue) && matches_symbol && notional >= threshold;
             if passes_filter {
                 outcome.stats_changed = true;
             }
@@ -1723,7 +1697,7 @@ impl LiquidationsEngine {
         let threshold = self.min_notional.threshold_decimal();
         let check_symbol = !self.selected_symbols.is_empty();
         for &row in &self.raw {
-            if !self.venue_mask.allows(row.venue) {
+            if !self.venue_mask.contains(row.venue) {
                 continue;
             }
             if check_notional && row.notional < threshold {

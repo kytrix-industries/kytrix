@@ -6,7 +6,7 @@ The desktop shell sits directly on `SurfaceRole::Canvas` (`#16161A` + `Theme::ci
 
 ```text
 ┌─────────────────────────────────────────────────────────────────────────┐
-│ TitleBar  (40px, transparent, Md=32px left triggers, 4x 38×40px right)  │
+│ TitleBar  (40px, transparent, Md=32px left trigger, center drag, 4x right)│
 ├─────────────────────────────────────────────────────────────────────────┤
 │                        ┌───────────────────┐                            │
 │                        │ ToastHost (<= 3)  │ (top = 48px, 320px wide)   │
@@ -22,19 +22,25 @@ The desktop shell sits directly on `SurfaceRole::Canvas` (`#16161A` + `Theme::ci
 
 - **Surface**: Transparent `VisualStyle::default()` directly over `Canvas` (`SurfaceRole::ShellBar` deleted).
 - **Height & Insets**: `theme.chrome.titlebar` (`40px`), `TITLEBAR_INSET_X_PX = 4px` (aligned with `WORKSPACE_INSET_X_PX = 4px`).
-- **Left Cluster**: `ControlSize::Md` (`32px` height, `TITLEBAR_TRIGGER_HEIGHT = 32.0`) triggers (`workspace_trigger`, `venues_trigger`) for Workspaces (`Popover`) and Venues (`Popover`), plus optional compact `update_badge` (`ControlSize::Xs` `24px`, `ModalShell`).
-- **Right Cluster**:
+- **Left Cluster**: Single `ControlSize::Md` (`32px` height, `TITLEBAR_TRIGGER_HEIGHT = 32.0`) `workspace_trigger` for Workspaces (`Popover`). No venue trigger lives in `TitleBar`.
+- **Center Drag Spacer**: Single continuous `center_drag_spacer` (`flex_grow(1.0)`) bridging the left and right clusters (`drag_nodes()` returns `vec![self.center_drag_spacer]`).
+- **Right Cluster**: Optional compact `update_badge` (`ControlSize::Xs` `24px`, `ModalShell`) plus settings and window controls:
   - `IconName::Settings` resolves to Phosphor `"gear"`.
   - On non-macOS (`!macos_insets`): Settings, Minimize, Maximize/Restore, and Close form **4 equidistant `38×40px` `IconButtonStyle::TintOnly` buttons** (`IconSize::Xs` = `12px`, `gap: 0px`, `38px` center-to-center spacing, no vertical divider between Settings and Minimize; Settings tints `palette.accent` when the Settings modal is open).
   - On macOS (`macos_insets == true`): native traffic lights replace window buttons while Settings remains `ControlSize::Xs` (`24×24px`) `IconButtonStyle::TintOnly` (`gear`), vertically centered with `4px` right inset.
 
-### 1.2 `StatusBar` (`24px`)
+### 1.2 `StatusBar` (`24px`) & `ConnectionCenter`
 
 - **Surface**: Transparent `VisualStyle::default()` directly over `Canvas`.
 - **Height**: `theme.chrome.status_bar` (`24px`).
 - **Typography**: `TextRole::CompactLabel` (`UI Sans 11px`) for labels and `TextRole::NumericCompact` (`Mono 11px .tabular()`) for live latency/countdown figures.
 - **Health/Connection Status**: Uses `ui::finance::metric::FeedStatusPill` / `BadgeTone::Success` (`p.success`) / `Warning` / `Danger` — NEVER `BadgeTone::Up` / `market_up`.
-- **Popovers**: Market Sessions and WebSocket Health popovers use `ui::controls::overlay::Popover` (anchored to their `StatusBar` triggers, routed through `OverlayPortal`).
+- **Right-Slot Connection Center Trigger (2 Responsive Tiers)**:
+  - Tracks `root` width and `left_slot` width budget with an `8px` hysteresis band (`compact_mode: bool`).
+  - **Expanded mode** (`!compact_mode` and at least one market venue has active WS): renders `[Active WS Venue Chips ...] | [1px×10px Divider] | [Total Health Beacon + "连接 X/5"]`. Each venue chip aggregates all active WS scopes for that `VenueId` (excluding `kytrix:ws`), rendering `StatusBeacon` + `IconName::Brand*` (`12px`) + max `rtt_ms` (`NumericCompact`, worst state color).
+  - **Compact / Zero-Active-WS mode** (`compact_mode == true` or `0` active WS venues): renders strictly `[Total Health Beacon + "连接 X/5"]` (`0` active WS always shows `"连接 0/5"`).
+  - Total Health Beacon aggregates market venue WS health, `Kytrix Cloud` (`kytrix_ws_rx`), and `VenueLoadState::Failed` states (turning warning/danger on service degradation without adding a `Kytrix Cloud` chip to the bottom bar).
+- **Popovers**: Market Sessions (`328px`) and `ConnectionCenter` (`356px`, `PopupSide::Top`, `PopupAlign::End`) use `ui::controls::overlay::Popover` routed through `OverlayPortal`. `ConnectionCenter` presents two sections separated by `Separator::horizontal()`: **Market Venues** (all 5 venues with per-scope RTT, active proxy route, and in-place `Connect` / `Cancel` / `Refresh` / `Disconnect` / `Configure Credentials` / `Retry` actions + header shortcuts to Network & Market Sources settings) and **System Services** (`Kytrix Cloud` WS status & RTT).
 
 ### 1.3 `ToastHost`
 
@@ -82,8 +88,8 @@ All dialogs and modals across `crates/kytrix`, `crates/widget`, and `crates/widg
 | `ModalPreset` | Width Range | Canonical Use Cases |
 | --- | --- | --- |
 | `ModalPreset::Confirm` | `400px` | Destructive confirmations, workspace recovery, reset prompts (`ConfirmDialog`) |
-| `ModalPreset::Form` | `520px – 640px` | Wallet import/send, alert creation, updater progress, single-panel edit forms |
-| `ModalPreset::SplitPicker` | `760px – 960px` | Settings modal, instrument/trading/prediction pickers, candlestick indicator/layout picker |
+| `ModalPreset::Form` | `520px – 640px` | Wallet import/send, alert creation, updater progress, single-panel edit forms, stacked `LongbridgeCredentialsModal` (`520px` via `OverlayPortal`) |
+| `ModalPreset::SplitPicker` | `760px – 960px` | Settings modal, unified `TradingSelector` (`760px`) & `PredictionSelector` (`960px`) with in-place venue connect cards, candlestick indicator/layout picker |
 
 ### Mandatory `ModalShell` Anatomy
 

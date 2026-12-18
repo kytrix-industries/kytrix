@@ -6,12 +6,14 @@ use market_model::{
     instrument::{InstrumentSelection, ListingKey},
     market::Ticker,
     ports::{CatalogReader, MarketDataSource},
-    venue::CapabilityId,
+    venue::{CapabilityId, VenueMask},
 };
 use smol_str::{SmolStr, format_smolstr};
 use time::UtcOffset;
 use ui::{
-    controls::scrollbar::OverlayScrollbarHandle, kit::icon::IconName, math::LogicalPoint,
+    controls::{button::ButtonTone, scrollbar::OverlayScrollbarHandle},
+    kit::icon::IconName,
+    math::LogicalPoint,
     tree::NodeId,
 };
 use widget::{
@@ -20,8 +22,15 @@ use widget::{
     follow::FollowOutcome,
     identity::WidgetId,
     persistence::{TabId, VersionedWidgetConfig, WidgetConfig},
-    services::{InstrumentPickerPurpose, InstrumentPickerRequest, LanguageState, PickerHandle},
-    status::{LocalizedText, NoticeSpec, WidgetStatusState},
+    services::{
+        InstrumentPickerPurpose, InstrumentPickerRequest, LanguageState, PickerHandle,
+        VenueHostRequest,
+    },
+    status::{
+        ACTION_CONFIGURE_CREDENTIALS, ACTION_OPEN_CONNECTION_CENTER, ACTION_SELECT_INSTRUMENT,
+        LocalizedText, NoticeSpec, WidgetStatusState, action_connect_venue, decode_connect_venue,
+        venue_waiting_notice,
+    },
     tab_strip::{PaneTabItem, PaneTabStrip, PaneTabStripConfig, TabStripEvent},
     warm_cache::WarmPayload,
 };
@@ -30,12 +39,12 @@ use crate::{
     config::{MAX_WATCHLISTS, WatchlistConfig, WatchlistGroupConfig, WatchlistSort},
     engine::{
         ActiveMarketWindow, BreadthStats, FilterPolarity, SparklineRing, UniverseId,
-        WatchlistEngine, WatchlistWarm, has_any_loaded_ticker_route,
+        WatchlistEngine, WatchlistWarm,
     },
     flash::{FlashCandidate, WatchlistFlashTracker},
     format::{
         MarketTableKind, PriceDirection, format_hover_ticker_details, format_updated_time,
-        format_value_with_unit, unloaded_route_notice,
+        format_value_with_unit,
     },
     stream::{StreamHealth, WatchlistStreamEvent, WatchlistStreamService},
     view::{
@@ -84,6 +93,7 @@ pub struct WatchlistWidget {
     renaming_list_idx: Option<usize>,
     last_host_catalog_gen: u64,
     last_catalog_gen: Option<u64>,
+    last_venue_tracker_gen: u64,
     last_time_zone: UtcOffset,
     last_cap: usize,
     pending_config_dirty: bool,
@@ -380,38 +390,59 @@ impl WatchlistWidget {
     }
 
     fn sync_surface_status(&self, ctx: &mut WidgetContext<'_>) {
-        let Some(catalog) = &self.catalog else {
-            ctx.set_status(
-                WidgetStatusState::Waiting(
-                    NoticeSpec::new(LocalizedText::key("instrument_selector.market_not_loaded"))
-                        .with_icon(Some(IconName::Info)),
-                ),
-                false,
-            );
+        if self.engine.unique_count() == 0 {
+            let notice = NoticeSpec::new(LocalizedText::key("widget.watchlist.add"))
+                .with_description(LocalizedText::key("widget.descriptions.watchlist"))
+                .with_icon(Some(IconName::Plus))
+                .with_primary_action(
+                    ACTION_SELECT_INSTRUMENT,
+                    LocalizedText::key("widget.watchlist.add"),
+                );
+            ctx.set_status(WidgetStatusState::Waiting(notice), false);
             return;
-        };
-
-        let snapshot = catalog.snapshot();
-        let ready = if self.engine.unique_count() == 0 {
-            has_any_loaded_ticker_route(&snapshot)
-        } else {
-            self.engine.any_loaded_entry()
-        };
-
-        if ready {
-            ctx.set_status(WidgetStatusState::Ready, true);
-        } else {
-            let notice = match self.engine.first_entry_key() {
-                Some(key) => {
-                    LocalizedText::literal(unloaded_route_notice(&key.route, &ctx.host.language))
-                }
-                None => LocalizedText::key("instrument_selector.market_not_loaded"),
-            };
-            ctx.set_status(
-                WidgetStatusState::Waiting(NoticeSpec::new(notice).with_icon(Some(IconName::Info))),
-                false,
-            );
         }
+
+        if self.engine.any_loaded_entry() {
+            ctx.set_status(WidgetStatusState::Ready, true);
+            return;
+        }
+
+        let venues = self.engine.distinct_referenced_venues(3);
+        let notice = if venues.len() == 1 {
+            let venue = venues[0];
+            venue_waiting_notice(
+                venue,
+                &ctx.host.venue_state(venue),
+                ctx.host.needs_credentials(venue),
+                &ctx.host.language,
+                Some((
+                    ACTION_SELECT_INSTRUMENT,
+                    LocalizedText::key("widget.watchlist.add"),
+                )),
+            )
+        } else {
+            let tr = ctx.host.language.translate();
+            let mut spec =
+                NoticeSpec::new(LocalizedText::key("widget.common.no_venue_connected_title"))
+                    .with_description(LocalizedText::key("widget.common.no_venue_connected_desc"))
+                    .with_icon(Some(IconName::WifiSlash));
+            for (idx, &venue) in venues.iter().enumerate() {
+                let venue_name = ctx.host.language.text(venue.display_name_key());
+                let label = tr.format("widget.common.connect_venue", &[("venue", &venue_name)]);
+                let tone = if idx == 0 {
+                    ButtonTone::Primary
+                } else {
+                    ButtonTone::Secondary
+                };
+                spec = spec.with_action(
+                    action_connect_venue(venue),
+                    LocalizedText::literal(label),
+                    tone,
+                );
+            }
+            spec
+        };
+        ctx.set_status(WidgetStatusState::Waiting(notice), false);
     }
 
     fn reconcile_catalog(&mut self, ctx: &mut WidgetContext<'_>, mark_dirty_now: bool) {
@@ -1046,6 +1077,7 @@ impl Widget for WatchlistWidget {
             renaming_list_idx: None,
             last_host_catalog_gen: ctx.host.catalog.generation(),
             last_catalog_gen: None,
+            last_venue_tracker_gen: ctx.host.venue_tracker_generation(),
             last_time_zone,
             last_cap: 1,
             pending_config_dirty: false,
@@ -1093,6 +1125,12 @@ impl Widget for WatchlistWidget {
         if host_gen != self.last_host_catalog_gen || catalog_gen != self.last_catalog_gen {
             self.reconcile_catalog(ctx, true);
             need_full_sync = true;
+        }
+
+        let venue_gen = ctx.host.venue_tracker_generation();
+        if venue_gen != self.last_venue_tracker_gen {
+            self.last_venue_tracker_gen = venue_gen;
+            self.sync_surface_status(ctx);
         }
 
         let now_s = ctx.ui.window.clock_s();
@@ -1543,7 +1581,32 @@ impl Widget for WatchlistWidget {
         let theme = ctx.ui.theme.clone();
         self.hover_card.apply_theme(ctx.ui.window, &theme);
         self.update_hover_card_labels(ctx);
+        self.sync_surface_status(ctx);
         self.sync_all_view(ctx, false, true, true);
+    }
+
+    fn on_surface_action(&mut self, action_id: u16, ctx: &mut WidgetContext<'_>) {
+        if action_id == ACTION_SELECT_INSTRUMENT {
+            self.handle_open_picker(ctx);
+        } else if let Some(venue) = decode_connect_venue(action_id) {
+            ctx.request_venue_action(VenueHostRequest::Connect(venue));
+        } else if action_id == ACTION_CONFIGURE_CREDENTIALS {
+            let venues = self.engine.distinct_referenced_venues(5);
+            if let Some(venue) = venues
+                .iter()
+                .copied()
+                .find(|&v| ctx.host.needs_credentials(v))
+                .or_else(|| venues.first().copied())
+            {
+                ctx.request_venue_action(VenueHostRequest::ConfigureCredentials(venue));
+            }
+        } else if action_id == ACTION_OPEN_CONNECTION_CENTER {
+            ctx.request_venue_action(VenueHostRequest::OpenConnectionCenter);
+        }
+    }
+
+    fn referenced_venues(&self) -> VenueMask {
+        self.engine.referenced_venues()
     }
 
     fn on_follow_instrument(

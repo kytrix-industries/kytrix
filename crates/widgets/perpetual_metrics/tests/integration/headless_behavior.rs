@@ -13,7 +13,7 @@ use data_core::{
     time::UnixMillis,
 };
 use market_model::{
-    error::MarketError,
+    error::{MarketError, VenueLoadState},
     instrument::{
         CatalogSnapshot, Instrument, InstrumentSelection, ListingInfo, ListingKey, ListingStatus,
         QuantityKind,
@@ -24,14 +24,15 @@ use market_model::{
         TakerVolumePoint, Ticker, TimeFrame,
     },
     memory::InMemoryMarketHub,
-    ports::{CatalogReader, MarketDataSource},
+    ports::{CatalogReader, MarketDataSource, VenueDirectory},
     prediction::{
         PredictionEventDetail, PredictionEventRef, PredictionEventsPage, PredictionEventsQuery,
         PredictionLegRef, PredictionOrderBook, PredictionOrderBookUpdate, PredictionRange,
         PredictionSeries,
     },
     venue::{
-        BINANCE_USD_M_PERP, CapabilityId, CapabilitySet, ScopeDescriptor, VenueId, VenueRoute,
+        BINANCE_USD_M_PERP, CapabilityId, CapabilitySet, OKX_SWAP, ScopeDescriptor, VenueId,
+        VenueMask, VenueRoute,
     },
 };
 use smol_str::SmolStr;
@@ -49,6 +50,7 @@ use ui::{
 use widget::{
     async_bridge::WidgetChannel,
     contract::Widget,
+    descriptor::InstrumentKindFilter,
     headless::{
         assertions::{
             assert_contained_within, assert_no_visible_text_overlap, assert_non_zero_area,
@@ -63,6 +65,7 @@ use widget::{
         WorkspaceLayout, WorkspacesDocument,
     },
     registry::WidgetRegistry,
+    services::{InstrumentPickerPurpose, VenueHostRequest},
 };
 use widget_perpetual_metrics::{
     config::{
@@ -1662,4 +1665,311 @@ async fn regression_poller_set_price_overlay_false_beats_concurrent_candle_compl
         }
     }
     assert!(saw_snapshot);
+}
+
+#[test]
+fn empty_picker_cta_disconnect_retains_config_and_reconnect_recovers() {
+    let (hub, listing) = SpyMarketHub::new(true);
+    let saved_snapshot = hub.inner.snapshot();
+    let scopes = saved_snapshot.scopes().to_vec();
+    let listings = saved_snapshot.listings().to_vec();
+    hub.inner.set_catalog(Vec::new(), Vec::new());
+
+    let hub_setup = Arc::clone(&hub);
+    let mut harness = WidgetHarness::for_widget::<OpenInterestWidget>(
+        i18n_locales::catalog::embedded(),
+        InstrumentTabsConfig::empty(),
+        move |_, services, _| {
+            services.insert::<dyn CatalogReader>(Arc::clone(&hub_setup) as Arc<dyn CatalogReader>);
+            services.insert::<dyn MarketDataSource>(
+                Arc::clone(&hub_setup) as Arc<dyn MarketDataSource>,
+            );
+        },
+    );
+
+    harness.pump_until_idle(30);
+    assert_eq!(harness.manager.active_referenced_venues(), VenueMask::EMPTY);
+    assert!(
+        harness
+            .visible_texts()
+            .iter()
+            .any(|t| t == "Select instrument")
+    );
+
+    let sel = InstrumentSelection::new(listing);
+    harness.spy.queue_picker_selection(sel.clone());
+    harness.click_a11y(accesskit::Role::Button, "Select instrument");
+    harness.pump_until_idle(30);
+
+    let reqs = harness.spy.picker_requests();
+    assert_eq!(reqs.len(), 1);
+    assert_eq!(
+        reqs[0].capability.required_capability,
+        CapabilityId::OpenInterest
+    );
+    assert_eq!(
+        reqs[0].capability.kind_filter,
+        InstrumentKindFilter::PerpetualOnly
+    );
+    assert_eq!(reqs[0].purpose, InstrumentPickerPurpose::ReplaceTab);
+
+    assert_eq!(
+        harness.manager.active_referenced_venues(),
+        VenueMask::single(VenueId::Binance)
+    );
+    assert!(
+        harness
+            .visible_texts()
+            .iter()
+            .any(|t| t.contains("Binance Disconnected"))
+    );
+    assert!(
+        harness
+            .visible_texts()
+            .iter()
+            .any(|t| t == "Connect Binance")
+    );
+    assert!(
+        harness
+            .visible_texts()
+            .iter()
+            .any(|t| t == "Switch Instrument")
+    );
+
+    harness.click_a11y(accesskit::Role::Button, "Connect Binance");
+    harness.pump_until_idle(30);
+    assert_eq!(
+        harness.spy.venue_requests(),
+        vec![VenueHostRequest::Connect(VenueId::Binance)]
+    );
+
+    harness.set_venue_state(VenueId::Binance, VenueLoadState::Loading);
+    assert!(
+        harness
+            .visible_texts()
+            .iter()
+            .any(|t| t.contains("Connecting Binance"))
+    );
+
+    harness.set_venue_state(
+        VenueId::Binance,
+        VenueLoadState::Failed(MarketError::Timeout),
+    );
+    assert!(harness.visible_texts().iter().any(|t| t == "Retry"));
+
+    hub.inner.set_catalog(scopes, listings);
+    harness.set_venue_state(VenueId::Binance, VenueLoadState::Loaded);
+    harness.bump_catalog();
+    harness.pump_until(Duration::from_secs(3), |h| {
+        h.visible_texts()
+            .iter()
+            .any(|t| t == "01:00" || t == "00:59")
+    });
+    harness.pump_until_idle(60);
+
+    hub.inner.set_venue_load_fixture(
+        VenueId::Binance,
+        hub.inner.snapshot().scopes().to_vec(),
+        hub.inner.snapshot().listings().to_vec(),
+    );
+    harness
+        .runtime
+        .block_on(hub.inner.disconnect(VenueId::Binance));
+    harness.sync_venue_directory(&hub.inner);
+    harness.bump_catalog();
+    harness.pump_until_idle(30);
+
+    let retained_sel = harness
+        .manager
+        .stage()
+        .pane_widget_ref::<OpenInterestWidget>(&harness.primary_pane)
+        .expect("oi widget")
+        .tabs()
+        .active_selection();
+    assert_eq!(retained_sel, Some(sel));
+    assert!(
+        harness
+            .visible_texts()
+            .iter()
+            .any(|t| t.contains("Binance Disconnected"))
+    );
+
+    harness
+        .runtime
+        .block_on(hub.inner.load(VenueId::Binance))
+        .expect("reload binance");
+    harness.sync_venue_directory(&hub.inner);
+    harness.bump_catalog();
+    harness.pump_until(Duration::from_secs(3), |h| {
+        h.visible_texts()
+            .iter()
+            .any(|t| t == "01:00" || t == "00:59")
+    });
+    harness.pump_until_idle(60);
+}
+
+#[test]
+fn rapid_inmemory_connect_disconnect_credentials_reconnect_preserves_multitab_config() {
+    let (hub, bin_listing) = SpyMarketHub::new(true);
+    let okx_route = VenueRoute::new_static(VenueId::Okx, OKX_SWAP);
+    let okx_inst = Instrument::Perpetual {
+        base: SmolStr::new_static("ETH"),
+        quote: SmolStr::new_static("USDT"),
+        settle: SmolStr::new_static("USDT"),
+    };
+    let okx_eth = okx_inst.listing_key(okx_route.clone());
+    let okx_info = ListingInfo {
+        key: okx_eth.clone(),
+        instrument: okx_inst,
+        status: ListingStatus::Trading,
+        description: None,
+        native_symbol: SmolStr::new_static("ETH-USDT-SWAP"),
+        price_tick: dec(0.01),
+        qty_step: dec(0.01),
+        contract_size: None,
+        quantity_kind: QuantityKind::BaseUnits,
+        capabilities: CapabilitySet::EMPTY
+            .with(CapabilityId::OpenInterest)
+            .with(CapabilityId::Candlesticks),
+    };
+
+    let saved_snapshot = hub.inner.snapshot();
+    let bin_scopes = saved_snapshot.scopes().to_vec();
+    let bin_listings = saved_snapshot.listings().to_vec();
+    hub.inner.set_catalog(Vec::new(), Vec::new());
+    hub.inner
+        .set_venue_load_fixture(VenueId::Binance, bin_scopes, bin_listings);
+    hub.inner.set_venue_load_fixture(
+        VenueId::Okx,
+        vec![ScopeDescriptor {
+            route: okx_route,
+            capabilities: okx_info.capabilities,
+            has_catalog: true,
+        }],
+        vec![okx_info],
+    );
+    hub.inner
+        .state
+        .write()
+        .open_interest
+        .insert(okx_eth.clone(), Ok(make_oi_points(30, true)));
+    hub.inner
+        .state
+        .write()
+        .candles
+        .insert(okx_eth.clone(), Ok(make_candles(30)));
+
+    let bin_sel = InstrumentSelection::new(bin_listing);
+    let okx_sel = InstrumentSelection::new(okx_eth);
+    let tab1_cfg = OpenInterestTabConfig {
+        timeframe: StatisticsTimeFrame::Minute5,
+        mode: OpenInterestUnit::Coin,
+        show_price_overlay: false,
+    };
+    let tab2_cfg = OpenInterestTabConfig {
+        timeframe: StatisticsTimeFrame::Minute15,
+        mode: OpenInterestUnit::Usd,
+        show_price_overlay: true,
+    };
+
+    let mut t1 = InstrumentTabEntry::with_selection(bin_sel.clone(), true);
+    t1.config = tab1_cfg;
+    let mut t2 = InstrumentTabEntry::with_selection(okx_sel.clone(), false);
+    t2.config = tab2_cfg;
+    let hub_setup = Arc::clone(&hub);
+    let mut harness = WidgetHarness::for_widget::<OpenInterestWidget>(
+        i18n_locales::catalog::embedded(),
+        InstrumentTabsConfig::from_tabs(vec![t1, t2], 0),
+        move |_, services, _| {
+            services.insert::<dyn CatalogReader>(Arc::clone(&hub_setup) as Arc<dyn CatalogReader>);
+            services.insert::<dyn MarketDataSource>(
+                Arc::clone(&hub_setup) as Arc<dyn MarketDataSource>,
+            );
+        },
+    );
+    assert!(harness.spy.venue_requests().is_empty());
+
+    for _ in 0..2 {
+        harness
+            .runtime
+            .block_on(hub.inner.load(VenueId::Binance))
+            .expect("load binance");
+        harness
+            .runtime
+            .block_on(hub.inner.load(VenueId::Okx))
+            .expect("load okx");
+        harness.sync_venue_directory(&hub.inner);
+        harness.bump_catalog();
+        harness.pump_until(Duration::from_secs(3), |h| {
+            h.visible_texts()
+                .iter()
+                .any(|t| t == "01:00" || t == "00:59")
+        });
+
+        harness
+            .runtime
+            .block_on(hub.inner.disconnect(VenueId::Binance));
+        harness.sync_venue_directory(&hub.inner);
+        harness.bump_catalog();
+        harness.pump_frames(3, 16.6);
+        assert!(
+            harness
+                .visible_texts()
+                .iter()
+                .any(|t| t.contains("Binance Disconnected"))
+        );
+
+        harness.set_venue_needs_credentials(VenueId::Binance, true);
+        harness.pump_frames(2, 16.6);
+        assert!(
+            harness
+                .visible_texts()
+                .iter()
+                .any(|t| t == "Configure Credentials")
+        );
+        harness.set_venue_needs_credentials(VenueId::Binance, false);
+        harness.pump_frames(2, 16.6);
+        assert!(
+            harness
+                .visible_texts()
+                .iter()
+                .any(|t| t == "Connect Binance")
+        );
+
+        let tabs_cfg = harness
+            .manager
+            .stage()
+            .pane_widget_ref::<OpenInterestWidget>(&harness.primary_pane)
+            .expect("oi")
+            .tabs()
+            .config();
+        assert_eq!(tabs_cfg.tabs.len(), 2);
+        assert_eq!(tabs_cfg.tabs[0].selection, Some(bin_sel.clone()));
+        assert!(tabs_cfg.tabs[0].pinned);
+        assert_eq!(
+            tabs_cfg.tabs[0].config.timeframe,
+            StatisticsTimeFrame::Minute5
+        );
+        assert_eq!(tabs_cfg.tabs[0].config.mode, OpenInterestUnit::Coin);
+        assert!(!tabs_cfg.tabs[0].config.show_price_overlay);
+        assert_eq!(tabs_cfg.tabs[1].selection, Some(okx_sel.clone()));
+        assert_eq!(
+            tabs_cfg.tabs[1].config.timeframe,
+            StatisticsTimeFrame::Minute15
+        );
+        assert_eq!(tabs_cfg.tabs[1].config.mode, OpenInterestUnit::Usd);
+        assert!(tabs_cfg.tabs[1].config.show_price_overlay);
+    }
+
+    harness
+        .runtime
+        .block_on(hub.inner.load(VenueId::Binance))
+        .expect("reload binance");
+    harness.sync_venue_directory(&hub.inner);
+    harness.bump_catalog();
+    harness.pump_until(Duration::from_secs(3), |h| {
+        h.visible_texts()
+            .iter()
+            .any(|t| t == "01:00" || t == "00:59")
+    });
 }

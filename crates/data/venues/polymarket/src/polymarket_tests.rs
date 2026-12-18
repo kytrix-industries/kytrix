@@ -553,10 +553,28 @@ fn ws_decoders_and_ref_tracker_cover_all_event_variants() {
     let a = SmolStr::new_static("a");
     let b = SmolStr::new_static("b");
     let c = SmolStr::new_static("c");
-    tracker.acquire(&[a.clone(), b.clone()]);
-    tracker.acquire(std::slice::from_ref(&a));
-    assert!(tracker.release(std::slice::from_ref(&a)).is_empty());
-    assert_eq!(tracker.release(&[a.clone(), b.clone(), c]), vec![a, b]);
+    let epoch_1 = tracker.acquire(&[a.clone(), b.clone()]);
+    let epoch_2 = tracker.acquire(std::slice::from_ref(&a));
+    assert_eq!(epoch_1, epoch_2);
+    assert!(
+        tracker
+            .release(epoch_1, std::slice::from_ref(&a))
+            .is_empty()
+    );
+    assert_eq!(
+        tracker.release(epoch_1, &[a.clone(), b.clone(), c]),
+        vec![a.clone(), b]
+    );
+    let epoch_3 = tracker.acquire(std::slice::from_ref(&a));
+    tracker.clear();
+    assert!(
+        tracker
+            .release(epoch_3, std::slice::from_ref(&a))
+            .is_empty()
+    );
+    let epoch_4 = tracker.acquire(std::slice::from_ref(&a));
+    assert_ne!(epoch_4, epoch_3);
+    assert_eq!(tracker.release(epoch_4, std::slice::from_ref(&a)), vec![a]);
 
     let book_batch = r#"[
         {"event_type":"book","asset_id":"tok1","timestamp":"1713398400000","bids":[{"price":"0.45","size":"10"},{"price":"0.49","size":"20"},{"price":"0.41","size":"0"},{"price":"-0.1","size":"5"}],"asks":[{"price":"0.55","size":"15"},{"price":"0.51","size":"25"}],"last_trade_price":"0.50"},
@@ -1947,6 +1965,139 @@ async fn ws_loopback_heartbeat_multiplex_reconnect_gap_and_hub_integration() {
     );
 }
 
+#[tokio::test]
+async fn adapter_and_hub_disconnect_resets_tracker_closes_ws_and_allows_reconnect() {
+    let ws_state = Arc::new(WsServerState {
+        received_texts: Mutex::new(Vec::new()),
+        connections: AtomicU32::new(0),
+        drop_after_script: 0,
+        scripts_per_conn: vec![
+            vec![
+                r#"{"event_type":"last_trade_price","asset_id":"tok-d","timestamp":"1713398400000","price":"0.45"}"#.to_owned(),
+            ],
+            vec![
+                r#"{"event_type":"last_trade_price","asset_id":"tok-d","timestamp":"1713398401000","price":"0.55"}"#.to_owned(),
+            ],
+        ],
+    });
+    let ws_addr = spawn_ws_server(Arc::clone(&ws_state)).await;
+    let http_handler: HttpHandler = Arc::new(|path, _query, _body| match path.as_str() {
+        "/events/keyset" => (StatusCode::OK, r#"{"events":[]}"#.to_owned()),
+        _ => (StatusCode::NOT_FOUND, String::new()),
+    });
+    let http_addr = spawn_http_server(http_handler).await;
+
+    let adapter = Arc::new(PolymarketAdapter::with_endpoints(PolymarketEndpoints {
+        gamma_http: format_smolstr!("http://{http_addr}"),
+        clob_http: format_smolstr!("http://{http_addr}"),
+        clob_ws: format_smolstr!("ws://{ws_addr}/ws/market"),
+    }));
+    let rt = tokio::runtime::Handle::try_current().unwrap();
+    let transport = Arc::new(TransportHub::new(TransportPolicy {
+        allow_plaintext: true,
+        ..TransportPolicy::default()
+    }));
+    let (_tx, venues_config) = watch::channel(Arc::new(VenuesSnapshot {
+        generation: 1,
+        settings: VenueSettings::default(),
+    }));
+    let hub = MarketHub::new(
+        rt,
+        Arc::clone(&transport),
+        venues_config,
+        Arc::new(InMemorySecretStore::default()),
+        vec![Arc::clone(&adapter) as Arc<dyn VenueAdapter>],
+        ReconnectPolicy::default(),
+    );
+    let metrics_rx = hub.subscribe_ws_metrics();
+
+    hub.load(VenueId::Polymarket).await.unwrap();
+    let leg_d = leg_ref("ev-d", "m-d", "tok-d");
+    let mut stream_1 = hub
+        .subscribe_prediction_order_book(event_ref("ev-d"), Vec::new(), leg_d.clone())
+        .await
+        .unwrap();
+
+    let mut saw_first = false;
+    let deadline_1 = tokio::time::Instant::now() + Duration::from_secs(2);
+    while tokio::time::Instant::now() < deadline_1 && !saw_first {
+        if let Ok(Some(StreamEvent::Item(updates))) =
+            tokio::time::timeout(Duration::from_millis(200), stream_1.recv()).await
+            && updates
+                .iter()
+                .any(|u| matches!(u, PredictionOrderBookUpdate::LastTrade { .. }))
+        {
+            saw_first = true;
+        }
+    }
+    assert!(saw_first);
+    assert!(
+        metrics_rx
+            .borrow()
+            .iter()
+            .any(|m| m.id.as_str() == "polymarket:predict")
+    );
+
+    hub.disconnect(VenueId::Polymarket).await;
+    assert!(!hub.is_loaded(VenueId::Polymarket));
+    assert_eq!(
+        hub.venue_state(VenueId::Polymarket),
+        VenueLoadState::Unloaded
+    );
+    assert!(
+        !metrics_rx
+            .borrow()
+            .iter()
+            .any(|m| m.id.as_str() == "polymarket:predict")
+    );
+    assert!(matches!(
+        hub.prediction_events(PredictionEventsQuery {
+            venue: VenueId::Polymarket,
+            category: None,
+            search: None,
+            cursor: None,
+            page_size: 10,
+        })
+        .await,
+        Err(MarketError::VenueNotLoaded(VenueId::Polymarket))
+    ));
+
+    let mut saw_closed = false;
+    let close_deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    while tokio::time::Instant::now() < close_deadline && !saw_closed {
+        if let Ok(Some(StreamEvent::Status(StreamState::Closed(_))) | None) =
+            tokio::time::timeout(Duration::from_millis(200), stream_1.recv()).await
+        {
+            saw_closed = true;
+        }
+    }
+    assert!(saw_closed);
+
+    hub.load(VenueId::Polymarket).await.unwrap();
+    let mut stream_2 = hub
+        .subscribe_prediction_order_book(event_ref("ev-d"), Vec::new(), leg_d)
+        .await
+        .unwrap();
+    let mut saw_second = false;
+    let deadline_2 = tokio::time::Instant::now() + Duration::from_secs(2);
+    while tokio::time::Instant::now() < deadline_2 && !saw_second {
+        if let Ok(Some(StreamEvent::Item(updates))) =
+            tokio::time::timeout(Duration::from_millis(200), stream_2.recv()).await
+            && updates.iter().any(|u| {
+                matches!(
+                    u,
+                    PredictionOrderBookUpdate::LastTrade { price, .. }
+                        if *price == Decimal::new(55, 2)
+                )
+            })
+        {
+            saw_second = true;
+        }
+    }
+    assert!(saw_second);
+    assert!(ws_state.connections.load(Ordering::SeqCst) >= 2);
+}
+
 proptest! {
     #[test]
     fn prop_midpoint_probability_invariants(
@@ -2035,4 +2186,125 @@ proptest! {
         let ts_wire: WireTimestamp = serde_json::from_str(&ts.to_string()).unwrap();
         prop_assert_eq!(ts_wire.to_unix_millis(), UnixMillis::new(ts));
     }
+}
+
+#[tokio::test]
+async fn asset_ref_tracker_rapid_disconnect_reconnect_epoch_isolation() {
+    let tracker = Arc::new(AssetRefTracker::default());
+    let tok_a = SmolStr::new_static("tok-a");
+    let tok_b = SmolStr::new_static("tok-b");
+
+    let e0 = tracker.acquire(&[tok_a.clone(), tok_b.clone()]);
+    assert_eq!(e0, 0);
+    tracker.clear();
+    let e1 = tracker.acquire(std::slice::from_ref(&tok_a));
+    assert_eq!(e1, 1);
+
+    assert!(
+        tracker
+            .release(e0, &[tok_a.clone(), tok_b.clone()])
+            .is_empty()
+    );
+
+    assert_eq!(
+        tracker.release(e1, std::slice::from_ref(&tok_a)),
+        vec![tok_a.clone()]
+    );
+
+    let ws_state = Arc::new(WsServerState {
+        received_texts: Mutex::new(Vec::new()),
+        connections: AtomicU32::new(0),
+        drop_after_script: 0,
+        scripts_per_conn: vec![vec![]; 6],
+    });
+    let ws_addr = spawn_ws_server(Arc::clone(&ws_state)).await;
+    let http_handler: HttpHandler = Arc::new(|path, _query, _body| match path.as_str() {
+        "/events/keyset" => (StatusCode::OK, r#"{"events":[]}"#.to_owned()),
+        _ => (StatusCode::NOT_FOUND, String::new()),
+    });
+    let http_addr = spawn_http_server(http_handler).await;
+
+    let adapter = Arc::new(PolymarketAdapter::with_endpoints(PolymarketEndpoints {
+        gamma_http: format_smolstr!("http://{http_addr}"),
+        clob_http: format_smolstr!("http://{http_addr}"),
+        clob_ws: format_smolstr!("ws://{ws_addr}/ws/market"),
+    }));
+    let rt = tokio::runtime::Handle::try_current().unwrap();
+    let transport = Arc::new(TransportHub::new(TransportPolicy {
+        allow_plaintext: true,
+        ..TransportPolicy::default()
+    }));
+    let (_tx, venues_config) = watch::channel(Arc::new(VenuesSnapshot {
+        generation: 1,
+        settings: VenueSettings::default(),
+    }));
+    let hub = MarketHub::new(
+        rt,
+        Arc::clone(&transport),
+        venues_config,
+        Arc::new(InMemorySecretStore::default()),
+        vec![adapter],
+        ReconnectPolicy::default(),
+    );
+
+    let leg_a = leg_ref("ev-epoch", "m-epoch", "tok-epoch-a");
+    let leg_b = leg_ref("ev-epoch", "m-epoch", "tok-epoch-b");
+    let mut old_streams = Vec::new();
+    for _ in 0..4 {
+        hub.load(VenueId::Polymarket).await.unwrap();
+        let s = hub
+            .subscribe_prediction_order_book(event_ref("ev-epoch"), Vec::new(), leg_a.clone())
+            .await
+            .unwrap();
+        old_streams.push(s);
+        hub.disconnect(VenueId::Polymarket).await;
+    }
+
+    hub.load(VenueId::Polymarket).await.unwrap();
+    let live_series = hub
+        .subscribe_prediction_series(event_ref("ev-epoch"), vec![leg_a.clone(), leg_b])
+        .await
+        .unwrap();
+    let live_book = hub
+        .subscribe_prediction_order_book(event_ref("ev-epoch"), Vec::new(), leg_a)
+        .await
+        .unwrap();
+
+    drop(old_streams);
+    tokio::time::sleep(Duration::from_millis(60)).await;
+    ws_state.received_texts.lock().clear();
+
+    drop(live_book);
+    tokio::time::sleep(Duration::from_millis(60)).await;
+    assert!(
+        !ws_state
+            .received_texts
+            .lock()
+            .iter()
+            .any(|m| m.contains(r#""operation":"unsubscribe""#))
+    );
+
+    drop(live_series);
+    let unsub_deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    while tokio::time::Instant::now() < unsub_deadline {
+        if ws_state
+            .received_texts
+            .lock()
+            .iter()
+            .any(|m| m.contains(r#""operation":"unsubscribe""#))
+        {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert!(
+        ws_state
+            .received_texts
+            .lock()
+            .iter()
+            .any(|m| m.contains("tok-epoch-a"))
+    );
+
+    hub.disconnect(VenueId::Polymarket).await;
+    transport.lifecycle().cancel();
 }

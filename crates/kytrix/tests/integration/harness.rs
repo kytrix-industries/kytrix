@@ -33,10 +33,11 @@ use kytrix_model::{
     ports::{KytrixAuthService, KytrixDataSource, MediaStore},
 };
 use market_model::{
+    error::{MarketError, VenueLoadState},
     instrument::{Instrument, InstrumentKind, ListingInfo, ListingStatus, QuantityKind},
     memory::InMemoryMarketHub,
     ports::{CatalogReader, HyperliquidWalletSource, MarketDataSource, VenueDirectory},
-    venue::{CapabilityId, CapabilitySet, VenueRoute},
+    venue::{CapabilityId, CapabilitySet, VenueId, VenueRoute},
 };
 use parking_lot::Mutex;
 use semver::Version;
@@ -253,8 +254,58 @@ impl SecretStore for FaultySecretStore {
     }
 }
 
+struct HarnessVenueDirectory {
+    market: Arc<InMemoryMarketHub>,
+    config: Arc<ConfigHub>,
+}
+
+impl VenueDirectory for HarnessVenueDirectory {
+    fn venues(&self) -> Vec<VenueId> {
+        self.market.venues()
+    }
+
+    fn venue_state(&self, venue: VenueId) -> VenueLoadState {
+        self.market.venue_state(venue)
+    }
+
+    fn is_loaded(&self, venue: VenueId) -> bool {
+        self.market.is_loaded(venue)
+    }
+
+    fn subscribe_states(&self) -> watch::Receiver<Arc<[(VenueId, VenueLoadState)]>> {
+        self.market.subscribe_states()
+    }
+
+    fn needs_credentials(&self, venue: VenueId) -> bool {
+        if venue == VenueId::Longbridge && self.config.current().venues.longbridge_has_credentials {
+            false
+        } else {
+            self.market.needs_credentials(venue)
+        }
+    }
+
+    fn load(&self, venue: VenueId) -> BoxFuture<'_, Result<(), MarketError>> {
+        if venue == VenueId::Longbridge && self.config.current().venues.longbridge_has_credentials {
+            self.market
+                .state
+                .write()
+                .credentials_needed
+                .insert(VenueId::Longbridge, false);
+        }
+        self.market.load(venue)
+    }
+
+    fn cancel_load(&self, venue: VenueId) {
+        self.market.cancel_load(venue);
+    }
+
+    fn disconnect(&self, venue: VenueId) -> BoxFuture<'_, ()> {
+        self.market.disconnect(venue)
+    }
+}
+
 pub struct TestHarness {
-    _tmp: TempDir,
+    tmp: TempDir,
     pub rt: tokio::runtime::Runtime,
     pub headless: HeadlessApp,
     pub win_id: WindowId,
@@ -311,7 +362,35 @@ impl TestHarness {
         clock_ts: Timestamp,
         initial_doc: Option<widget::persistence::WorkspacesDocument>,
     ) -> Self {
+        Self::build_with_setup(corrupt_config, manifest, clock_ts, initial_doc, |_| {})
+    }
+
+    pub(crate) fn build_with_setup(
+        corrupt_config: bool,
+        manifest: Option<ReleaseManifest>,
+        clock_ts: Timestamp,
+        initial_doc: Option<widget::persistence::WorkspacesDocument>,
+        setup_market: impl FnOnce(&InMemoryMarketHub),
+    ) -> Self {
         let tmp = TempDir::new().expect("tempdir");
+        Self::build_in_dir(
+            tmp,
+            corrupt_config,
+            manifest,
+            clock_ts,
+            initial_doc,
+            setup_market,
+        )
+    }
+
+    fn build_in_dir(
+        tmp: TempDir,
+        corrupt_config: bool,
+        manifest: Option<ReleaseManifest>,
+        clock_ts: Timestamp,
+        initial_doc: Option<widget::persistence::WorkspacesDocument>,
+        setup_market: impl FnOnce(&InMemoryMarketHub),
+    ) -> Self {
         let cfg_path = tmp.path().join("config.json");
         let ws_path = tmp.path().join("workspaces.json");
         if corrupt_config {
@@ -336,8 +415,10 @@ impl TestHarness {
         let (config_hub, config_recovery) =
             ConfigHub::open_at(cfg_path, Arc::clone(&secrets) as Arc<dyn SecretStore>)
                 .expect("config hub");
+        let config = Arc::new(config_hub);
 
         let market = Arc::new(InMemoryMarketHub::new());
+        setup_market(&market);
         let kytrix = Arc::new(InMemoryKytrixHub::new());
         let downloads = Arc::new(FakeDownloadManager::new());
         let fetcher: Arc<dyn ReleaseFetcher> =
@@ -356,18 +437,23 @@ impl TestHarness {
         >::new()));
         let (kytrix_ws_tx, kytrix_ws_metrics) = watch::channel(None);
 
+        let venue_directory: Arc<dyn VenueDirectory> = Arc::new(HarnessVenueDirectory {
+            market: Arc::clone(&market),
+            config: Arc::clone(&config),
+        });
+
         let clock = Arc::new(Mutex::new(clock_ts));
         let clock_reader = Arc::clone(&clock);
         let services = ShellServices {
             runtime: handle,
             clock: Arc::new(move || *clock_reader.lock()),
             local_time_zone: TimeZone::UTC,
-            config: Arc::new(config_hub),
+            config,
             config_recovery,
             workspaces_path: ws_path,
             secrets: Arc::clone(&secrets) as Arc<dyn SecretStore>,
             transport: None,
-            venue_directory: Arc::clone(&market) as Arc<dyn VenueDirectory>,
+            venue_directory,
             catalog: Arc::clone(&market) as Arc<dyn CatalogReader>,
             market_data: Arc::clone(&market) as Arc<dyn MarketDataSource>,
             hl_wallet: Arc::clone(&market) as Arc<dyn HyperliquidWalletSource>,
@@ -398,7 +484,7 @@ impl TestHarness {
         };
 
         let mut h = Self {
-            _tmp: tmp,
+            tmp,
             rt,
             headless,
             win_id,
@@ -414,6 +500,25 @@ impl TestHarness {
         };
         h.step_ms(16.0);
         h
+    }
+
+    pub(crate) fn restart_with(mut self, setup_market: impl FnOnce(&InMemoryMarketHub)) -> Self {
+        let clock_ts = *self.clock.lock();
+        self.shell.shutdown();
+        drop(self.shell);
+        drop(self.headless);
+        Self::build_in_dir(self.tmp, false, None, clock_ts, None, setup_market)
+    }
+
+    pub(crate) fn resize(&mut self, width: f32, height: f32) {
+        self.headless.resize_window(
+            self.win_id,
+            LogicalSize::new(px(width), px(height)),
+            ScaleFactor::ONE,
+        );
+        for _ in 0..4 {
+            self.step_ms(16.0);
+        }
     }
 
     pub(crate) fn step_ms(&mut self, dt_ms: f64) -> bool {
@@ -644,6 +749,35 @@ pub(crate) fn is_descendant(win: &Window, mut node: NodeId, anc: NodeId) -> bool
         };
         node = p;
     }
+}
+
+pub(crate) fn find_visible_button_by_text(
+    win: &Window,
+    root: NodeId,
+    label: &str,
+) -> Option<NodeId> {
+    for n in widget::headless::assertions::dom_nodes(win) {
+        if !n.visible
+            || n.a11y_role != Some(accesskit::Role::Button)
+            || !is_descendant(win, n.id, root)
+        {
+            continue;
+        }
+        if n.a11y_label.as_deref() == Some(label) {
+            return Some(n.id);
+        }
+        let mut text_stack = vec![n.id];
+        while let Some(t) = text_stack.pop() {
+            if win
+                .text_content(t)
+                .is_some_and(|c| c.text.as_str() == label)
+            {
+                return Some(n.id);
+            }
+            text_stack.extend(win.children(t));
+        }
+    }
+    None
 }
 
 pub(crate) fn assert_color_close(actual: Color, expected: Color) {

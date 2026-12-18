@@ -2,7 +2,12 @@ use std::{sync::Arc, time::Duration};
 
 use data_core::stream::StreamCloseReason;
 use i18n::locale::Locale;
-use market_model::{error::MarketError, market::PositionSide, venue::VenueId};
+use market_model::{
+    error::{MarketError, VenueLoadState},
+    market::PositionSide,
+    ports::VenueDirectory,
+    venue::{ScopeDescriptor, VenueId, VenueMask},
+};
 use smol_str::{SmolStr, format_smolstr};
 use time::UtcOffset;
 use ui::{
@@ -24,6 +29,8 @@ use widget::{
         },
         harness::WidgetHarness,
     },
+    services::VenueHostRequest,
+    status::ACTION_OPEN_CONNECTION_CENTER,
 };
 use widget_liquidations::{
     config::{LiquidationsConfig, LiquidationsDisplayMode, MinNotionalFilter, StatsTimeWindow},
@@ -2105,4 +2112,302 @@ fn floating_scrollbar_drag_split_hiding_and_last_row_reachability() {
     drag_fo_scrollbar(&mut h, &split_short_sb, 500.0);
     assert!(widget_ref(&h).scroll_state(StreamLane::SplitShort).offset > 0);
     assert_eq!(widget_ref(&h).scroll_state(StreamLane::SplitLong).offset, 0);
+}
+
+#[test]
+fn venue_lifecycle_referenced_venues_static_multiselect_and_notice_actions() {
+    let rig = Arc::new(FakeLiquidationsRig::new());
+    let mut h = make_harness(
+        Arc::clone(&rig),
+        None,
+        LiquidationsConfig::default(),
+        (960.0, 640.0),
+    );
+    assert_eq!(widget_ref(&h).referenced_venues(), VenueMask::EMPTY);
+    assert_contains_text(h.window(), "No Market Connected");
+    assert_contains_text(h.window(), "Connect Binance");
+    assert_contains_text(h.window(), "Connect OKX");
+
+    h.click_a11y(accesskit::Role::Button, "Connect OKX");
+    h.pump_frames(2, 16.6);
+    assert_eq!(
+        h.spy.venue_requests(),
+        vec![VenueHostRequest::Connect(VenueId::Okx)]
+    );
+
+    h.trigger_surface_action(&h.primary_pane.clone(), ACTION_OPEN_CONNECTION_CENTER);
+    assert_eq!(
+        h.spy.venue_requests().last(),
+        Some(&VenueHostRequest::OpenConnectionCenter)
+    );
+
+    let bin_btc = binance_perp_listing("BTCUSDT", "BTC", "USDT", "0.1", "0.001");
+    rig.load_binance(vec![bin_btc]);
+    h.bump_catalog();
+    h.pump_until(Duration::from_secs(2), |_| {
+        rig.has_channel(&rig.binance_perp_route)
+    });
+    assert!(h.pump_until_idle(20).idle);
+
+    open_filter_popover(&mut h);
+    let venue_combo = find_node_by_a11y(h.window(), accesskit::Role::ComboBox, "Venues")
+        .or_else(|| find_node_by_a11y(h.window(), accesskit::Role::ComboBox, "All venues"))
+        .expect("venues combo");
+    h.click_node(venue_combo.id);
+    h.pump_until_idle(30);
+    h.click_a11y(accesskit::Role::ListBoxOption, "OKX");
+    h.pump_until_idle(30);
+
+    assert_eq!(widget_ref(&h).config().selected_venues, vec![VenueId::Okx]);
+    assert_eq!(
+        widget_ref(&h).referenced_venues(),
+        VenueMask::single(VenueId::Okx)
+    );
+    assert_eq!(
+        h.spy.venue_requests(),
+        vec![
+            VenueHostRequest::Connect(VenueId::Okx),
+            VenueHostRequest::OpenConnectionCenter,
+            VenueHostRequest::Connect(VenueId::Okx),
+        ]
+    );
+    assert_contains_text(h.window(), "OKX Disconnected");
+    assert_contains_text(h.window(), "Connect OKX");
+
+    h.set_venue_state(VenueId::Okx, VenueLoadState::Loading);
+    assert_contains_text(h.window(), "Connecting OKX");
+
+    let okx_eth = okx_linear_swap_listing("ETH-USDT-SWAP", "ETH", "USDT", "0.01", "1", "0.1");
+    rig.load_okx(vec![okx_eth]);
+    h.bump_catalog();
+    h.set_venue_state(VenueId::Okx, VenueLoadState::Loaded);
+    h.pump_until(Duration::from_secs(2), |_| {
+        rig.has_channel(&rig.okx_swap_route)
+    });
+    assert!(h.pump_until_idle(20).idle);
+
+    rig.hub.set_catalog(Vec::new(), Vec::new());
+    h.bump_catalog();
+    h.set_venue_state(VenueId::Okx, VenueLoadState::Unloaded);
+    assert_eq!(widget_ref(&h).config().selected_venues, vec![VenueId::Okx]);
+    assert_contains_text(h.window(), "Connect OKX");
+}
+
+#[test]
+fn partial_disconnect_with_existing_other_venue_rows_and_empty_all_filter_reconnect() {
+    let rig = Arc::new(FakeLiquidationsRig::new());
+    let bin_btc = binance_perp_listing("BTCUSDT", "BTC", "USDT", "0.1", "0.001");
+    let okx_eth = okx_linear_swap_listing("ETH-USDT-SWAP", "ETH", "USDT", "0.01", "1", "0.1");
+    rig.hub.set_venue_load_fixture(
+        VenueId::Binance,
+        vec![ScopeDescriptor {
+            route: rig.binance_perp_route.clone(),
+            capabilities: crate::core_math::PERP_CAPS,
+            has_catalog: true,
+        }],
+        vec![bin_btc.clone()],
+    );
+    rig.hub.set_venue_load_fixture(
+        VenueId::Okx,
+        vec![ScopeDescriptor {
+            route: rig.okx_swap_route.clone(),
+            capabilities: crate::core_math::PERP_CAPS,
+            has_catalog: true,
+        }],
+        vec![okx_eth.clone()],
+    );
+
+    let mut h = make_harness(
+        Arc::clone(&rig),
+        None,
+        LiquidationsConfig {
+            selected_symbols: vec![sym("ETH/USDT:USDT")],
+            min_notional: MinNotionalFilter::N10K,
+            ..LiquidationsConfig::default()
+        },
+        (960.0, 640.0),
+    );
+    assert!(h.spy.venue_requests().is_empty());
+    assert_eq!(widget_ref(&h).referenced_venues(), VenueMask::EMPTY);
+
+    h.runtime
+        .block_on(rig.hub.load(VenueId::Binance))
+        .expect("load binance");
+    h.runtime
+        .block_on(rig.hub.load(VenueId::Okx))
+        .expect("load okx");
+    h.sync_venue_directory(&rig.hub);
+    h.bump_catalog();
+    h.pump_until(Duration::from_secs(3), |_| {
+        rig.has_channel(&rig.binance_perp_route) && rig.has_channel(&rig.okx_swap_route)
+    });
+
+    rig.push_force_order(
+        &rig.binance_perp_route,
+        &bin_btc.key,
+        PositionSide::Short,
+        "60000.0",
+        "1.000",
+        1_700_000_001_000,
+    );
+    rig.push_force_order(
+        &rig.okx_swap_route,
+        &okx_eth.key,
+        PositionSide::Long,
+        "3000.0",
+        "500",
+        1_700_000_002_000,
+    );
+    h.pump_until(Duration::from_secs(3), |harness| {
+        harness
+            .visible_texts()
+            .iter()
+            .any(|t| t.contains("ETH/USDT:USDT"))
+    });
+    assert_not_contains_text(h.window(), "BTC/USDT:USDT");
+    h.pump_until_idle(80);
+
+    open_filter_popover(&mut h);
+    let venue_combo = find_node_by_a11y(h.window(), accesskit::Role::ComboBox, "Venues")
+        .or_else(|| find_node_by_a11y(h.window(), accesskit::Role::ComboBox, "All venues"))
+        .expect("venues combo");
+    h.click_node(venue_combo.id);
+    h.pump_until_idle(30);
+    h.click_a11y(accesskit::Role::ListBoxOption, "OKX");
+    h.pump_until_idle(30);
+    h.key_tap(KeyCode::Escape, Modifiers::empty());
+    h.pump_until_idle(30);
+
+    h.runtime.block_on(rig.hub.disconnect(VenueId::Okx));
+    h.sync_venue_directory(&rig.hub);
+    h.bump_catalog();
+    h.pump_frames(6, 16.6);
+
+    assert_eq!(widget_ref(&h).config().selected_venues, vec![VenueId::Okx]);
+    assert_eq!(
+        widget_ref(&h).config().selected_symbols,
+        vec![sym("ETH/USDT:USDT")]
+    );
+    assert_eq!(
+        widget_ref(&h).config().min_notional,
+        MinNotionalFilter::N10K
+    );
+    assert_contains_text(h.window(), "OKX Disconnected");
+    assert_contains_text(h.window(), "Connect OKX");
+}
+
+#[test]
+fn empty_all_venues_filters_both_loaded_streams_and_inmemory_rapid_reconnect_resumes() {
+    let rig = Arc::new(FakeLiquidationsRig::new());
+    let bin_btc = binance_perp_listing("BTCUSDT", "BTC", "USDT", "0.1", "0.001");
+    let okx_eth = okx_linear_swap_listing("ETH-USDT-SWAP", "ETH", "USDT", "0.01", "1", "0.1");
+    rig.hub.set_venue_load_fixture(
+        VenueId::Binance,
+        vec![ScopeDescriptor {
+            route: rig.binance_perp_route.clone(),
+            capabilities: crate::core_math::PERP_CAPS,
+            has_catalog: true,
+        }],
+        vec![bin_btc.clone()],
+    );
+    rig.hub.set_venue_load_fixture(
+        VenueId::Okx,
+        vec![ScopeDescriptor {
+            route: rig.okx_swap_route.clone(),
+            capabilities: crate::core_math::PERP_CAPS,
+            has_catalog: true,
+        }],
+        vec![okx_eth.clone()],
+    );
+
+    let mut h = make_harness(
+        Arc::clone(&rig),
+        None,
+        LiquidationsConfig {
+            selected_venues: Vec::new(),
+            min_notional: MinNotionalFilter::N10K,
+            ..LiquidationsConfig::default()
+        },
+        (960.0, 640.0),
+    );
+    assert!(h.spy.venue_requests().is_empty());
+    assert_eq!(widget_ref(&h).referenced_venues(), VenueMask::EMPTY);
+
+    for _ in 0..2 {
+        h.runtime
+            .block_on(rig.hub.load(VenueId::Binance))
+            .expect("load binance");
+        h.runtime
+            .block_on(rig.hub.load(VenueId::Okx))
+            .expect("load okx");
+        h.sync_venue_directory(&rig.hub);
+        h.bump_catalog();
+        h.pump_until(Duration::from_secs(3), |_| {
+            rig.has_channel(&rig.binance_perp_route) && rig.has_channel(&rig.okx_swap_route)
+        });
+
+        rig.push_force_order(
+            &rig.binance_perp_route,
+            &bin_btc.key,
+            PositionSide::Short,
+            "60000.0",
+            "1.000",
+            1_700_000_001_000,
+        );
+        rig.push_force_order(
+            &rig.okx_swap_route,
+            &okx_eth.key,
+            PositionSide::Long,
+            "3000.0",
+            "500",
+            1_700_000_002_000,
+        );
+        h.pump_until(Duration::from_secs(3), |harness| {
+            let texts = harness.visible_texts();
+            texts.iter().any(|t| t.contains("BTC/USDT:USDT"))
+                && texts.iter().any(|t| t.contains("ETH/USDT:USDT"))
+        });
+
+        h.runtime.block_on(rig.hub.disconnect(VenueId::Binance));
+        h.runtime.block_on(rig.hub.disconnect(VenueId::Okx));
+        h.sync_venue_directory(&rig.hub);
+        h.bump_catalog();
+        h.pump_frames(4, 16.6);
+        assert_contains_text(h.window(), "No Market Connected");
+
+        h.set_venue_needs_credentials(VenueId::Binance, true);
+        h.pump_frames(2, 16.6);
+        h.set_venue_needs_credentials(VenueId::Binance, false);
+        h.pump_frames(2, 16.6);
+
+        let cfg = widget_ref(&h).config();
+        assert!(cfg.selected_venues.is_empty());
+        assert_eq!(cfg.min_notional, MinNotionalFilter::N10K);
+    }
+
+    h.runtime
+        .block_on(rig.hub.load(VenueId::Binance))
+        .expect("reload binance");
+    h.runtime
+        .block_on(rig.hub.load(VenueId::Okx))
+        .expect("reload okx");
+    h.sync_venue_directory(&rig.hub);
+    h.bump_catalog();
+    h.pump_until(Duration::from_secs(3), |_| {
+        rig.has_channel(&rig.binance_perp_route) && rig.has_channel(&rig.okx_swap_route)
+    });
+    rig.push_force_order(
+        &rig.binance_perp_route,
+        &bin_btc.key,
+        PositionSide::Short,
+        "61000.0",
+        "1.000",
+        1_700_000_005_000,
+    );
+    h.pump_until(Duration::from_secs(3), |harness| {
+        harness
+            .visible_texts()
+            .iter()
+            .any(|t| t.contains("61000.0"))
+    });
 }

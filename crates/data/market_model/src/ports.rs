@@ -27,10 +27,14 @@ use crate::{
 pub trait VenueDirectory: Send + Sync {
     fn venues(&self) -> Vec<VenueId>;
     fn venue_state(&self, venue: VenueId) -> VenueLoadState;
+    fn is_loaded(&self, venue: VenueId) -> bool {
+        matches!(self.venue_state(venue), VenueLoadState::Loaded)
+    }
     fn subscribe_states(&self) -> watch::Receiver<Arc<[(VenueId, VenueLoadState)]>>;
     fn needs_credentials(&self, venue: VenueId) -> bool;
     fn load(&self, venue: VenueId) -> BoxFuture<'_, Result<(), MarketError>>;
     fn cancel_load(&self, venue: VenueId);
+    fn disconnect(&self, venue: VenueId) -> BoxFuture<'_, ()>;
 }
 
 pub trait CatalogReader: Send + Sync {

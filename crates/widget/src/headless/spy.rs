@@ -4,7 +4,10 @@ use market_model::instrument::InstrumentSelection;
 use parking_lot::Mutex;
 use smol_str::SmolStr;
 
-use crate::{persistence::WorkspacesDocument, services::InstrumentPickerRequest};
+use crate::{
+    persistence::WorkspacesDocument,
+    services::{InstrumentPickerRequest, VenueHostRequest},
+};
 
 #[derive(Default)]
 pub struct HostSpy {
@@ -13,6 +16,7 @@ pub struct HostSpy {
     picker_requests: Mutex<Vec<InstrumentPickerRequest>>,
     auto_pick_queue: Mutex<VecDeque<InstrumentSelection>>,
     saved_documents: Mutex<Vec<WorkspacesDocument>>,
+    venue_requests: Mutex<Vec<VenueHostRequest>>,
 }
 
 impl HostSpy {
@@ -70,5 +74,17 @@ impl HostSpy {
 
     pub fn last_saved_document(&self) -> Option<WorkspacesDocument> {
         self.saved_documents.lock().last().cloned()
+    }
+
+    pub fn record_venue_request(&self, request: VenueHostRequest) {
+        self.venue_requests.lock().push(request);
+    }
+
+    pub fn venue_requests(&self) -> Vec<VenueHostRequest> {
+        self.venue_requests.lock().clone()
+    }
+
+    pub fn clear_venue_requests(&self) {
+        self.venue_requests.lock().clear();
     }
 }

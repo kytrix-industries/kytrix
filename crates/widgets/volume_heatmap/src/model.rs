@@ -13,9 +13,7 @@ use i18n::t;
 use market_model::{
     error::MarketError,
     instrument::{CatalogSnapshot, InstrumentKind, ListingKey},
-    venue::{
-        CapabilityId, ScopeDescriptor, VenueId, VenueRoute, supported_venues, venues_supporting,
-    },
+    venue::{CapabilityId, ScopeDescriptor, VenueId, VenueRoute, supported_venues},
 };
 use rust_decimal::RoundingStrategy;
 use smallvec::SmallVec;
@@ -297,14 +295,6 @@ pub fn route_display_label(route: &VenueRoute, lang: &LanguageState) -> SmolStr 
         other => other,
     };
     format_smolstr!("{venue} · {scope}")
-}
-
-pub fn supported_markets_description(lang: &LanguageState) -> SmolStr {
-    let names: Vec<SmolStr> = venues_supporting(CapabilityId::AllTickers)
-        .into_iter()
-        .map(|venue| venue_display_name(venue, lang))
-        .collect();
-    SmolStr::new(names.join(" · "))
 }
 
 #[derive(Clone, Copy)]

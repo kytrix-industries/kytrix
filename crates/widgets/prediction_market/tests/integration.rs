@@ -14,22 +14,25 @@ use data_core::{
 };
 use i18n::locale::Locale;
 use market_model::{
-    error::MarketError,
-    instrument::ListingKey,
+    error::{MarketError, VenueLoadState},
+    instrument::{InstrumentKind, InstrumentSelection, ListingKey},
     market::{
         Adjustment, Candle, CandleQuery, ForceOrder, LongShortRatioPoint, MarketTrade,
         OpenInterestPoint, OrderBookLevel, OrderBookSnapshot, OrderBookUpdate, StatsQuery,
         TakerVolumePoint, Ticker, TimeFrame,
     },
     memory::InMemoryMarketHub,
-    ports::{CatalogReader, MarketDataSource},
+    ports::{CatalogReader, MarketDataSource, VenueDirectory},
     prediction::{
-        PredictionCategory, PredictionEventCard, PredictionEventDetail, PredictionEventRef,
-        PredictionEventsPage, PredictionEventsQuery, PredictionLeg, PredictionLegRef,
-        PredictionMarket, PredictionMarketRef, PredictionOptionSummary, PredictionOrderBook,
-        PredictionOrderBookUpdate, PredictionPricePoint, PredictionRange, PredictionSeries,
+        PredictionEventDetail, PredictionEventRef, PredictionEventsPage, PredictionEventsQuery,
+        PredictionLeg, PredictionLegRef, PredictionMarket, PredictionMarketRef,
+        PredictionOrderBook, PredictionOrderBookUpdate, PredictionPricePoint, PredictionRange,
+        PredictionSeries,
     },
-    venue::{POLYMARKET_PREDICT, ScopeDescriptor, VenueId, VenueRoute, venue_descriptor},
+    venue::{
+        CapabilityId, POLYMARKET_PREDICT, ScopeDescriptor, VenueId, VenueMask, VenueRoute,
+        venue_descriptor,
+    },
 };
 use proptest::prelude::*;
 use smol_str::SmolStr;
@@ -41,7 +44,7 @@ use ui::{
 };
 use widget::{
     contract::Widget,
-    descriptor::{InstrumentRole, WidgetCategory},
+    descriptor::{InstrumentKindFilter, InstrumentRole, WidgetCategory},
     headless::{
         assertions::{
             assert_contained_within, assert_contains_text, assert_has_a11y_role,
@@ -57,6 +60,8 @@ use widget::{
         WorkspacesDocument, decode_or_default,
     },
     registry::WidgetRegistry,
+    services::{InstrumentPickerPurpose, VenueHostRequest},
+    status::{ACTION_CONFIGURE_CREDENTIALS, ACTION_OPEN_CONNECTION_CENTER},
 };
 use widget_prediction_market::{
     book::group_book,
@@ -174,47 +179,25 @@ fn make_fed_event_detail() -> PredictionEventDetail {
     }
 }
 
-fn make_event_cards() -> Vec<PredictionEventCard> {
-    let fed_event = make_event_ref("evt-fed-2026");
-    let btc_event = make_event_ref("evt-btc-150k");
-    vec![
-        PredictionEventCard {
-            event: fed_event,
-            title: SmolStr::new_static("Fed Rate Decision"),
-            category: PredictionCategory {
-                key: SmolStr::new_static("macro"),
-                label: SmolStr::new_static("Macro"),
-            },
-            end_time: Some(ts(1_790_000_000_000)),
-            volume: Some(parse_dec("1500000")),
-            liquidity: Some(parse_dec("420000")),
-            options: vec![
-                PredictionOptionSummary {
-                    label: SmolStr::new_static("Yes"),
-                    probability: Some(parse_dec("0.62")),
-                },
-                PredictionOptionSummary {
-                    label: SmolStr::new_static("No"),
-                    probability: Some(parse_dec("0.38")),
-                },
-            ],
-        },
-        PredictionEventCard {
-            event: btc_event,
-            title: SmolStr::new_static("Bitcoin above 150k"),
-            category: PredictionCategory {
-                key: SmolStr::new_static("crypto"),
-                label: SmolStr::new_static("Crypto"),
-            },
-            end_time: Some(ts(1_790_000_000_000)),
-            volume: Some(parse_dec("980000")),
-            liquidity: Some(parse_dec("310000")),
-            options: vec![PredictionOptionSummary {
-                label: SmolStr::new_static("Yes"),
-                probability: Some(parse_dec("0.41")),
-            }],
-        },
-    ]
+fn make_btc_event_detail() -> PredictionEventDetail {
+    let event = make_event_ref("evt-btc-150k");
+    let mkt = make_market_ref(&event, "mkt-btc");
+    let yes = make_leg(&mkt, "leg-btc-yes", "Yes");
+    let no = make_leg(&mkt, "leg-btc-no", "No");
+    PredictionEventDetail {
+        event,
+        title: SmolStr::new_static("Bitcoin above 150k"),
+        markets: vec![PredictionMarket {
+            market: mkt,
+            label: SmolStr::new_static("BTC 150k"),
+            group_key: SmolStr::new_static("crypto"),
+            group_label: SmolStr::new_static("Crypto"),
+            headline: true,
+            open: true,
+            default_leg: Some(yes.leg.clone()),
+            legs: vec![yes, no],
+        }],
+    }
 }
 
 fn make_series_for_legs(legs: &[PredictionLegRef]) -> Vec<PredictionSeries> {
@@ -738,45 +721,20 @@ proptest! {
 }
 
 #[test]
-fn waiting_to_loaded_dialog_search_select_live_updates_and_a11y() {
+fn waiting_to_loaded_picker_select_live_updates_and_a11y() {
     let hub = Arc::new(InMemoryMarketHub::new());
-    let seen_searches: Arc<Mutex<Vec<Option<SmolStr>>>> = Arc::new(Mutex::new(Vec::new()));
     let event_detail = make_fed_event_detail();
     let mar_yes_leg = event_detail.markets[0].legs[0].leg.clone();
 
-    let scripted = {
-        let seen_searches = Arc::clone(&seen_searches);
-        Arc::new(ScriptedPredictionSource {
-            inner: Arc::clone(&hub),
-            on_events: Some(Arc::new(move |q| {
-                seen_searches.lock().unwrap().push(q.search.clone());
-                let mut cards = make_event_cards();
-                if let Some(needle) = q.search.as_deref() {
-                    let needle = needle.to_ascii_lowercase();
-                    cards.retain(|c| c.title.to_ascii_lowercase().contains(&needle));
-                }
-                Ok(PredictionEventsPage {
-                    events: cards,
-                    categories: vec![
-                        PredictionCategory {
-                            key: SmolStr::new_static("macro"),
-                            label: SmolStr::new_static("Macro"),
-                        },
-                        PredictionCategory {
-                            key: SmolStr::new_static("crypto"),
-                            label: SmolStr::new_static("Crypto"),
-                        },
-                    ],
-                    next_cursor: None,
-                })
-            })),
-            on_event: Some(Arc::new(move |_| Ok(event_detail.clone()))),
-            on_series: Some(Arc::new(move |_, legs, _| Ok(make_series_for_legs(legs)))),
-            on_book: Some(Arc::new(move |_, _, leg| {
-                Ok(make_sample_order_book(leg.clone()))
-            })),
-        })
-    };
+    let scripted = Arc::new(ScriptedPredictionSource {
+        inner: Arc::clone(&hub),
+        on_events: None,
+        on_event: Some(Arc::new(move |_| Ok(event_detail.clone()))),
+        on_series: Some(Arc::new(move |_, legs, _| Ok(make_series_for_legs(legs)))),
+        on_book: Some(Arc::new(move |_, _, leg| {
+            Ok(make_sample_order_book(leg.clone()))
+        })),
+    });
 
     let hub_for_setup = Arc::clone(&hub);
     let mut harness = WidgetHarness::for_widget::<PredictionMarketWidget>(
@@ -789,50 +747,50 @@ fn waiting_to_loaded_dialog_search_select_live_updates_and_a11y() {
         },
     );
 
-    assert_contains_text(harness.window(), "Market participant");
+    assert_eq!(harness.manager.active_referenced_venues(), VenueMask::EMPTY);
+    assert_contains_text(harness.window(), "Select a prediction event");
+    assert_has_a11y_role(harness.window(), accesskit::Role::Button, "Select Event");
     let idle = harness.pump_until_idle(30);
     assert!(idle.idle);
 
+    let fed_selection = InstrumentSelection::new(ListingKey::new(
+        polymarket_route(),
+        SmolStr::new_static("evt-fed-2026"),
+    ));
+    harness.spy.queue_picker_selection(fed_selection);
+    harness.click_a11y(accesskit::Role::Button, "Select Event");
+    harness.pump_until_idle(30);
+
+    let reqs = harness.spy.picker_requests();
+    assert_eq!(reqs.len(), 1);
+    assert_eq!(
+        reqs[0].capability.required_capability,
+        CapabilityId::PredictionEvents
+    );
+    assert_eq!(
+        reqs[0].capability.kind_filter,
+        InstrumentKindFilter::Kind(InstrumentKind::Outcome)
+    );
+    assert_eq!(reqs[0].purpose, InstrumentPickerPurpose::ReplaceTab);
+    assert!(reqs[0].current.is_none());
+
+    assert_eq!(
+        harness.manager.active_referenced_venues(),
+        VenueMask::single(VenueId::Polymarket)
+    );
+    assert_contains_text(harness.window(), "Polymarket Disconnected");
+    assert_contains_text(harness.window(), "Connect Polymarket");
+    harness.click_a11y(accesskit::Role::Button, "Connect Polymarket");
+    harness.pump_until_idle(30);
+    assert_eq!(
+        harness.spy.venue_requests(),
+        vec![VenueHostRequest::Connect(VenueId::Polymarket)]
+    );
+
     hub.set_catalog(vec![polymarket_scope()], Vec::new());
+    harness.set_venue_state(VenueId::Polymarket, VenueLoadState::Loaded);
     harness.bump_catalog();
 
-    assert_contains_text(harness.window(), "Select a prediction event");
-    assert_has_a11y_role(
-        harness.window(),
-        accesskit::Role::Button,
-        "Select prediction event",
-    );
-
-    harness.click_a11y(accesskit::Role::Button, "Select prediction event");
-    harness.pump_until(Duration::from_secs(3), |h| {
-        h.visible_texts()
-            .iter()
-            .any(|t| t.contains("Bitcoin above 150k"))
-    });
-    assert_has_a11y_role(
-        harness.window(),
-        accesskit::Role::Dialog,
-        "Select prediction event",
-    );
-    assert_contains_text(harness.window(), "Fed Rate Decision");
-    assert_contains_text(harness.window(), "Bitcoin above 150k");
-
-    harness.click_a11y(accesskit::Role::TextInput, "Search prediction events");
-    harness.type_text("fed");
-    harness.pump_until(Duration::from_secs(3), |h| {
-        let texts = h.visible_texts();
-        texts.iter().any(|t| t.contains("Fed Rate Decision"))
-            && !texts.iter().any(|t| t.contains("Bitcoin above 150k"))
-    });
-    assert!(
-        seen_searches
-            .lock()
-            .unwrap()
-            .iter()
-            .any(|s| s.as_deref() == Some("fed"))
-    );
-
-    harness.click_a11y(accesskit::Role::ListItem, "Fed Rate Decision");
     harness.pump_until(Duration::from_secs(3), |h| {
         let texts = h.visible_texts();
         texts.iter().any(|t| t.contains("Yes"))
@@ -1504,10 +1462,11 @@ fn drag_pm_scrollbar(
 }
 
 #[test]
-fn dialog_persistent_virtual_list_and_book_floating_scrollbar() {
+fn book_floating_scrollbar_picker_switch_and_disconnect_recovery() {
     let hub = Arc::new(InMemoryMarketHub::new());
     hub.set_catalog(vec![polymarket_scope()], vec![]);
     let event_detail = make_fed_event_detail();
+    let btc_detail = make_btc_event_detail();
     let cfg = PredictionMarketConfig {
         event: Some(event_detail.event.clone()),
         event_title: Some(event_detail.title.clone()),
@@ -1517,36 +1476,18 @@ fn dialog_persistent_virtual_list_and_book_floating_scrollbar() {
     };
 
     let scripted = {
+        let fed = event_detail;
+        let btc = btc_detail;
         Arc::new(ScriptedPredictionSource {
             inner: Arc::clone(&hub),
-            on_events: Some(Arc::new(move |_| {
-                let cards: Vec<PredictionEventCard> = (0..24)
-                    .map(|idx| {
-                        let id = format!("evt-{idx:02}");
-                        PredictionEventCard {
-                            event: make_event_ref(&id),
-                            title: SmolStr::new(format!("Event #{idx:02}")),
-                            category: PredictionCategory {
-                                key: SmolStr::new_static("macro"),
-                                label: SmolStr::new_static("Macro"),
-                            },
-                            end_time: Some(ts(1_790_000_000_000)),
-                            volume: Some(parse_dec("100000")),
-                            liquidity: Some(parse_dec("50000")),
-                            options: vec![PredictionOptionSummary {
-                                label: SmolStr::new_static("Yes"),
-                                probability: Some(parse_dec("0.50")),
-                            }],
-                        }
-                    })
-                    .collect();
-                Ok(PredictionEventsPage {
-                    events: cards,
-                    categories: Vec::new(),
-                    next_cursor: None,
-                })
+            on_events: None,
+            on_event: Some(Arc::new(move |ev| {
+                if ev.event_id == "evt-btc-150k" {
+                    Ok(btc.clone())
+                } else {
+                    Ok(fed.clone())
+                }
             })),
-            on_event: Some(Arc::new(move |_| Ok(event_detail.clone()))),
             on_series: Some(Arc::new(move |_, legs, _| Ok(make_series_for_legs(legs)))),
             on_book: Some(Arc::new(move |_, _, leg| {
                 let asks: Vec<OrderBookLevel> = (0..30)
@@ -1573,11 +1514,12 @@ fn dialog_persistent_virtual_list_and_book_floating_scrollbar() {
         })
     };
 
+    let hub_setup = Arc::clone(&hub);
     let mut harness = WidgetHarness::for_widget::<PredictionMarketWidget>(
         i18n_locales::catalog::embedded(),
         cfg,
         move |_, s, _| {
-            s.insert::<dyn CatalogReader>(Arc::clone(&hub) as Arc<dyn CatalogReader>);
+            s.insert::<dyn CatalogReader>(Arc::clone(&hub_setup) as Arc<dyn CatalogReader>);
             s.insert::<dyn MarketDataSource>(Arc::clone(&scripted) as Arc<dyn MarketDataSource>);
         },
     );
@@ -1615,34 +1557,198 @@ fn dialog_persistent_virtual_list_and_book_floating_scrollbar() {
     harness.pump_until_idle(60);
     assert!(book_sb.is_visible());
 
+    let btc_sel = InstrumentSelection::new(ListingKey::new(
+        polymarket_route(),
+        SmolStr::new_static("evt-btc-150k"),
+    ));
+    harness.spy.queue_picker_selection(btc_sel);
     harness.click_text("Fed Rate Decision");
     harness.pump_until(Duration::from_secs(3), |h| {
-        h.visible_texts().iter().any(|t| t.contains("Event #00"))
+        h.visible_texts()
+            .iter()
+            .any(|t| t.contains("Bitcoin above 150k"))
     });
     harness.pump_until_idle(60);
 
-    let dialog_sb = harness
+    let reqs = harness.spy.picker_requests();
+    assert_eq!(reqs.len(), 1);
+    assert_eq!(
+        reqs[0].current,
+        Some(InstrumentSelection::new(ListingKey::new(
+            polymarket_route(),
+            SmolStr::new_static("evt-fed-2026")
+        )))
+    );
+
+    hub.set_venue_load_fixture(VenueId::Polymarket, vec![polymarket_scope()], Vec::new());
+    harness
+        .runtime
+        .block_on(hub.disconnect(VenueId::Polymarket));
+    harness.sync_venue_directory(&*hub);
+    harness.bump_catalog();
+    harness.pump_until_idle(30);
+
+    let retained_cfg = harness
         .manager
         .stage()
         .pane_widget_ref::<PredictionMarketWidget>(&harness.primary_pane)
         .expect("pm")
-        .dialog_list_scrollbar()
-        .cloned()
-        .expect("dialog scrollbar");
-    assert!(dialog_sb.is_visible());
-    let thumb_before = dialog_sb.thumb();
+        .config();
+    assert_eq!(retained_cfg.event, Some(make_event_ref("evt-btc-150k")));
+    assert_not_contains_text(harness.window(), "61¢");
+    assert_contains_text(harness.window(), "Polymarket Disconnected");
+    assert_contains_text(harness.window(), "Connect Polymarket");
+    assert_contains_text(harness.window(), "Select Event");
 
-    drag_pm_scrollbar(&mut harness, &dialog_sb, 500.0);
-    {
-        let pm = harness
+    harness.set_venue_state(VenueId::Polymarket, VenueLoadState::Loading);
+    assert_contains_text(harness.window(), "Connecting Polymarket");
+
+    harness.set_venue_state(
+        VenueId::Polymarket,
+        VenueLoadState::Failed(MarketError::Timeout),
+    );
+    assert_contains_text(harness.window(), "Retry");
+    harness.click_a11y(accesskit::Role::Button, "Retry");
+    harness.pump_until_idle(30);
+    assert_eq!(
+        harness.spy.venue_requests(),
+        vec![VenueHostRequest::Connect(VenueId::Polymarket)]
+    );
+
+    harness.spy.clear_venue_requests();
+    let pane_id = harness.primary_pane.clone();
+    harness.trigger_surface_action(&pane_id, ACTION_CONFIGURE_CREDENTIALS);
+    harness.trigger_surface_action(&pane_id, ACTION_OPEN_CONNECTION_CENTER);
+    assert_eq!(
+        harness.spy.venue_requests(),
+        vec![
+            VenueHostRequest::ConfigureCredentials(VenueId::Polymarket),
+            VenueHostRequest::OpenConnectionCenter,
+        ]
+    );
+
+    harness
+        .runtime
+        .block_on(hub.load(VenueId::Polymarket))
+        .expect("reload polymarket");
+    harness.sync_venue_directory(&*hub);
+    harness.bump_catalog();
+    harness.pump_until(Duration::from_secs(3), |h| {
+        h.visible_texts().iter().any(|t| t.contains("61¢"))
+    });
+    harness.pump_until_idle(60);
+    assert_contains_text(harness.window(), "Bitcoin above 150k");
+}
+
+#[test]
+fn picker_outcome_filter_and_rapid_inmemory_disconnect_credentials_reconnect_cycle() {
+    let hub = Arc::new(InMemoryMarketHub::new());
+    hub.set_venue_load_fixture(VenueId::Polymarket, vec![polymarket_scope()], Vec::new());
+    let event_detail = make_fed_event_detail();
+    let btc_detail = make_btc_event_detail();
+
+    let scripted = Arc::new(ScriptedPredictionSource {
+        inner: Arc::clone(&hub),
+        on_events: None,
+        on_event: Some(Arc::new(move |ev| {
+            if ev.event_id == "evt-btc-150k" {
+                Ok(btc_detail.clone())
+            } else {
+                Ok(event_detail.clone())
+            }
+        })),
+        on_series: Some(Arc::new(move |_, legs, _| Ok(make_series_for_legs(legs)))),
+        on_book: Some(Arc::new(move |_, _, leg| {
+            Ok(PredictionOrderBook {
+                leg: leg.clone(),
+                tick_size: parse_dec("0.01"),
+                asks: vec![OrderBookLevel {
+                    price: parse_dec("0.64"),
+                    quantity: parse_dec("50"),
+                }],
+                bids: vec![OrderBookLevel {
+                    price: parse_dec("0.60"),
+                    quantity: parse_dec("80"),
+                }],
+                last_trade_price: Some(parse_dec("0.61")),
+                timestamp: ts(1_770_005_000_000),
+            })
+        })),
+    });
+
+    let hub_srv = Arc::clone(&hub);
+    let srv = Arc::clone(&scripted);
+    let mut h = WidgetHarness::for_widget::<PredictionMarketWidget>(
+        i18n_locales::catalog::embedded(),
+        PredictionMarketConfig::default(),
+        move |_rt, services, _host| {
+            services.insert::<dyn CatalogReader>(Arc::clone(&hub_srv) as Arc<dyn CatalogReader>);
+            services.insert::<dyn MarketDataSource>(Arc::clone(&srv) as Arc<dyn MarketDataSource>);
+        },
+    );
+    assert!(h.spy.venue_requests().is_empty());
+    assert_eq!(h.manager.active_referenced_venues(), VenueMask::EMPTY);
+
+    let fed_sel = InstrumentSelection::new(ListingKey::new(
+        polymarket_route(),
+        SmolStr::new_static("evt-fed-2026"),
+    ));
+    h.spy.queue_picker_selection(fed_sel);
+    h.click_a11y(accesskit::Role::Button, "Select Event");
+    h.pump_until_idle(30);
+
+    let reqs = h.spy.picker_requests();
+    assert_eq!(reqs.len(), 1);
+    assert_eq!(
+        reqs[0].capability.required_capability,
+        CapabilityId::PredictionEvents
+    );
+    assert_eq!(
+        reqs[0].capability.kind_filter,
+        InstrumentKindFilter::Kind(InstrumentKind::Outcome)
+    );
+
+    for _ in 0..2 {
+        h.runtime
+            .block_on(hub.load(VenueId::Polymarket))
+            .expect("load polymarket");
+        h.sync_venue_directory(&*hub);
+        h.bump_catalog();
+        h.pump_until(Duration::from_secs(3), |harness| {
+            harness.visible_texts().iter().any(|t| t.contains("64¢"))
+        });
+
+        h.runtime.block_on(hub.disconnect(VenueId::Polymarket));
+        h.sync_venue_directory(&*hub);
+        h.bump_catalog();
+        h.pump_frames(4, 16.6);
+        assert_contains_text(h.window(), "Polymarket Disconnected");
+
+        h.set_venue_needs_credentials(VenueId::Polymarket, true);
+        h.pump_frames(2, 16.6);
+        assert_contains_text(h.window(), "Configure Credentials");
+        h.set_venue_needs_credentials(VenueId::Polymarket, false);
+        h.pump_frames(2, 16.6);
+        assert_contains_text(h.window(), "Connect Polymarket");
+
+        let cfg = h
             .manager
             .stage()
-            .pane_widget_ref::<PredictionMarketWidget>(&harness.primary_pane)
-            .expect("pm");
-        assert!(pm.dialog_list_scroll_y().unwrap_or(0.0) > 0.0);
-        let sb_after = pm.dialog_list_scrollbar().expect("dialog scrollbar");
-        assert_eq!(sb_after.thumb(), thumb_before);
-        assert!(harness.window().is_alive(thumb_before));
+            .pane_widget_ref::<PredictionMarketWidget>(&h.primary_pane)
+            .expect("pm")
+            .config();
+        assert_eq!(cfg.event, Some(make_event_ref("evt-fed-2026")));
+        assert!(cfg.order_book_visible);
     }
-    assert_contains_text(harness.window(), "Event #23");
+
+    h.runtime
+        .block_on(hub.load(VenueId::Polymarket))
+        .expect("reload polymarket");
+    h.sync_venue_directory(&*hub);
+    h.bump_catalog();
+    h.pump_until(Duration::from_secs(3), |harness| {
+        harness.visible_texts().iter().any(|t| t.contains("64¢"))
+    });
+    assert_not_contains_text(h.window(), "Polymarket Disconnected");
+    assert_contains_text(h.window(), "Fed Rate Decision");
 }

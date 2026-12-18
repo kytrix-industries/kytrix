@@ -2157,6 +2157,17 @@ fn resource_manager_image_decoding_icc_exif_svg_and_lru_eviction() {
         });
     }
     assert_eq!(Icon::new(IconName::Check).name, IconName::Check);
+    for icon in [
+        IconName::Plug,
+        IconName::PlugsConnected,
+        IconName::Cloud,
+        IconName::WifiSlash,
+    ] {
+        assert_eq!(IconName::from_resource_id(icon.resource_id()), Some(icon));
+        assert!(icon.svg_source().contains("<svg"));
+        let raster = Icon::new(icon).rasterize(ScaleFactor::ONE);
+        assert_eq!((raster.width, raster.height), (16, 16));
+    }
 }
 
 #[test]

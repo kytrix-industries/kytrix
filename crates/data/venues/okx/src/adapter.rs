@@ -200,6 +200,11 @@ impl VenueAdapter for OkxAdapter {
         })
     }
 
+    fn disconnect(&self) {
+        *self.catalog.write() = CatalogIndex::default();
+        self.next_ws_id.store(0, Ordering::Relaxed);
+    }
+
     fn supported_timeframes(&self, route: &VenueRoute) -> Result<Vec<TimeFrame>, MarketError> {
         parse_scope(route)?;
         Ok(OKX_TIMEFRAMES.to_vec())

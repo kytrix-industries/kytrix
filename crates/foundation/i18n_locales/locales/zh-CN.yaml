@@ -14,7 +14,7 @@ common:
   market_participants: 市场参与者
   instrument: 标的
   loading: 正在加载
-  market_not_loaded: "<p align=\"center\">当前部件需要先加载受支持的市场参与者元数据才可以使用。\n请先从左上角的 <kbd>![](file://icons/phosphoricons/bank.svg)</kbd> 按钮加载至少一个受支持的市场参与者元数据。\n本部件支持的市场参与者有：\n%{markets}</p>"
+  market_not_loaded: "<p align=\"center\">当前部件需要先连接受支持的市场数据源才可以使用。\n请先在连接中心连接至少一个受支持的市场数据源。\n本部件支持的市场数据源有：\n%{markets}</p>"
   no_data: 暂无数据
   no_matches: 没有匹配项
   pair: 交易对
@@ -618,6 +618,15 @@ widget:
     market: 行情
     monitoring: 监控
     statistics: 统计
+  common:
+    connect_venue: "连接 %{venue}"
+    no_venue_connected_desc: "请连接任意支持的数据源以加载数据。"
+    no_venue_connected_title: "暂无已连接市场"
+    open_connections: "打开连接中心"
+    select_event: "选择事件"
+    switch_instrument: "切换标的"
+    venue_disconnected_desc: "连接 %{venue} 以恢复行情与数据。"
+    venue_disconnected_title: "%{venue} 未连接"
   fear_and_greed:
     info_history: 每行由指数服务按对应日历日给出：昨天取前一天、上周取 7 天前、上月取上一个日历月的同一天、去年取去年同一天。数据按 UTC 日记录。若上月或去年没有这一天，或该日及之前没有数据，显示横线。
     info_yearly: 由指数服务在过去 365 个日历日（不含今天）的记录中取最高与最低，并显示其发生日期与当时的市场情绪档位。
@@ -886,7 +895,7 @@ widget:
     coin: 币种
     collateral: 抵押品
     detail_tabs: 钱包详情
-    empty_addresses: <p align="center">暂无监控钱包，请从左上角设置中添加</p>
+    empty_addresses: <p align="center">暂无监控钱包，请在部件工具栏中添加监控地址。</p>
     empty_monitored: 还没有监控钱包
     entry: 入场均价
     error_codec: 处理 %{market} 钱包数据失败（%{operation}）
@@ -1701,22 +1710,52 @@ shell:
     open_dashboard: 打开网页控制台
     account_title: 账户与订阅
     venues_public_note: 公开行情接入已就绪，无需配置交易私钥。
-  venues:
-    title: 市场数据源目录
-    loaded_count: "%{loaded}/%{total}"
-    load: 加载
-    reload: 刷新
-    loading: 加载中…
-    failed: 加载失败
-    credentials_needed: 需要配置凭据
-    configure_credentials: 去配置
+  connection_center:
+    cancel: 取消
+    configure_credentials: 配置凭据
+    connect: 连接
+    connected_summary: "连接 %{loaded}/%{total}"
+    credentials_required: 需要 API 凭据
+    disconnect: 断开
+    kytrix_cloud: Kytrix 云服务
+    open_network_settings: 代理设置
+    open_venue_settings: 数据源设置
+    refresh: 刷新目录
+    retry: 重试
+    route_label: "路由: %{route}"
+    rtt_ms: "%{ms} ms"
+    rtt_pending: "..."
+    section_system: 系统服务
+    section_venues: 市场数据源
+    status_connected: 已连接
+    status_connecting: 连接中
+    status_disconnected: 未连接
+    status_failed: 连接失败
+    title: 连接中心
+  credentials:
+    longbridge_title: 长桥 API 凭据
+    save_and_connect: 保存并连接
   selector:
-    trading_title: 选择交易标的
-    prediction_title: 选择预测事件
+    all_disconnected_hint: 请在左侧选择数据源并连接。
+    all_disconnected_title: 暂无已连接的市场数据源
+    configure_credentials: 配置凭据
+    connect_venue: "连接 %{venue}"
+    connecting_venue: "正在连接 %{venue}..."
+    credentials_hint: "%{venue} 需要配置 API 凭据后才能连接。"
+    current_route: "代理路由: %{route}"
+    disconnected_hint: "连接 %{venue} 后即可浏览并选择标的。"
     filter_placeholder: 搜索标的代码或名称…
+    network_settings: 代理设置
     no_instruments: 没有匹配的标的
-    unloaded_market: 请先在顶栏数据源菜单中加载至少一个市场
+    prediction_scope_all: 全部市场
+    prediction_title: 选择预测事件
+    route_direct: 直连
+    route_system: 系统代理
     scopes: 市场范围
+    search_events_placeholder: 搜索预测事件...
+    trading_title: 选择交易标的
+    translate_events: 翻译
+    translating_events: 翻译中...
   updater:
     update_now: 下载并更新
     install_now: 安装并重启

@@ -39,8 +39,8 @@ use crate::{
     venue::{
         BINANCE_SPOT, BINANCE_USD_M_PERP, CapabilityId, CapabilitySet, HYPERLIQUID_CORE_PERP,
         HYPERLIQUID_CORE_SPOT, LONGBRIDGE_US, OKX_SPOT, OKX_SWAP, POLYMARKET_PREDICT,
-        ScopeDescriptor, VenueId, VenueRoute, VenueScope, supported_venues, venue_descriptor,
-        venue_requires_credentials, venues_supporting,
+        ScopeDescriptor, VenueId, VenueMask, VenueRoute, VenueScope, supported_venues,
+        venue_descriptor, venue_requires_credentials, venues_supporting,
     },
 };
 
@@ -1890,4 +1890,264 @@ fn in_memory_market_hub_concurrent_readers_writers_and_stream_backpressure() {
             }
         }
     });
+}
+
+fn venue_strategy() -> impl Strategy<Value = VenueId> {
+    (0usize..VenueId::ALL.len()).prop_map(|idx| VenueId::ALL[idx])
+}
+
+proptest! {
+    #[test]
+    fn venue_mask_algebraic_and_roundtrip_invariants(
+        raw_a in any::<u8>(),
+        raw_b in any::<u8>(),
+        raw_c in any::<u8>(),
+        venues_a in prop::collection::vec(venue_strategy(), 0..10),
+        venues_b in prop::collection::vec(venue_strategy(), 0..10),
+        v1 in venue_strategy(),
+        v2 in venue_strategy(),
+    ) {
+        let a = VenueMask::from_bits_truncate(raw_a);
+        let b = VenueMask::from_bits_truncate(raw_b);
+        let c = VenueMask::from_bits_truncate(raw_c);
+
+        prop_assert_eq!(a.bits(), raw_a & VenueMask::ALL.bits());
+        prop_assert_eq!(VenueMask::from_bits_truncate(a.bits()), a);
+        prop_assert_eq!(a.is_empty(), a.bits() == 0);
+        prop_assert_eq!(a.len(), a.iter().count());
+
+        let collected: Vec<VenueId> = a.iter().collect();
+        for pair in collected.windows(2) {
+            prop_assert!(pair[0] < pair[1]);
+        }
+        prop_assert_eq!(VenueMask::from_slice(&collected), a);
+        prop_assert_eq!(collected.iter().collect::<VenueMask>(), a);
+        prop_assert_eq!(collected.into_iter().collect::<VenueMask>(), a);
+
+        let from_slice_a = VenueMask::from_slice(&venues_a);
+        let from_slice_b = VenueMask::from_slice(&venues_b);
+        for v in VenueId::ALL {
+            prop_assert_eq!(from_slice_a.contains(v), venues_a.contains(&v));
+            prop_assert_eq!(from_slice_b.contains(v), venues_b.contains(&v));
+            prop_assert_eq!((a | b).contains(v), a.contains(v) || b.contains(v));
+            prop_assert_eq!((a & b).contains(v), a.contains(v) && b.contains(v));
+            prop_assert_eq!((a - b).contains(v), a.contains(v) && !b.contains(v));
+        }
+
+        prop_assert_eq!(a | VenueMask::EMPTY, a);
+        prop_assert_eq!(a & VenueMask::ALL, a);
+        prop_assert_eq!(a & VenueMask::EMPTY, VenueMask::EMPTY);
+        prop_assert_eq!(a - VenueMask::EMPTY, a);
+        prop_assert_eq!(a - a, VenueMask::EMPTY);
+        prop_assert_eq!(a.union(b), a | b);
+        prop_assert_eq!(a.intersection(b), a & b);
+        prop_assert_eq!(a.difference(b), a - b);
+        prop_assert_eq!((a | b) | c, a | (b | c));
+        prop_assert_eq!((a & b) & c, a & (b & c));
+        prop_assert_eq!(a & (b | c), (a & b) | (a & c));
+        prop_assert_eq!(a | (b & c), (a | b) & (a | c));
+
+        let mut mut_a = a;
+        mut_a |= b;
+        prop_assert_eq!(mut_a, a | b);
+        let mut mut_and = a;
+        mut_and &= b;
+        prop_assert_eq!(mut_and, a & b);
+
+        let single_v1 = VenueMask::single(v1);
+        prop_assert_eq!(VenueMask::from(v1), single_v1);
+        prop_assert_eq!(single_v1.len(), 1);
+        prop_assert!(single_v1.contains(v1));
+        prop_assert_eq!(a.with(v1), a | single_v1);
+        prop_assert_eq!(a.without(v1), a - single_v1);
+
+        let mut ins = a;
+        ins.insert(v1);
+        ins.insert(v2);
+        prop_assert_eq!(ins, a.with(v1).with(v2));
+        ins.remove(v1);
+        prop_assert_eq!(ins, a.with(v2).without(v1));
+    }
+}
+
+#[test]
+fn venue_mask_layout_and_basics() {
+    assert_eq!(std::mem::size_of::<VenueMask>(), 1);
+    assert_eq!(std::mem::align_of::<VenueMask>(), 1);
+    assert_eq!(VenueMask::empty(), VenueMask::EMPTY);
+    assert_eq!(VenueMask::default(), VenueMask::EMPTY);
+    assert_eq!(VenueMask::ALL.len(), VenueId::ALL.len());
+    assert_eq!(VenueMask::ALL.bits(), 0b0001_1111);
+    assert_eq!(VenueMask::from_bits_truncate(u8::MAX), VenueMask::ALL);
+    let ordered: Vec<VenueId> = VenueMask::ALL.iter().collect();
+    assert_eq!(ordered, VenueId::ALL.to_vec());
+    assert!(VenueMask::EMPTY < VenueMask::ALL);
+    let mut set = HashSet::new();
+    assert!(set.insert(VenueMask::single(VenueId::Binance)));
+    assert!(!set.insert(VenueMask::from(VenueId::Binance)));
+}
+
+#[test]
+fn in_memory_market_hub_load_fixtures_outcomes_and_disconnect() {
+    let hub = InMemoryMarketHub::new();
+    let mut states_rx = hub.subscribe_states();
+    let mut gen_rx = hub.subscribe_generation();
+
+    let binance_route = VenueRoute::new_static(VenueId::Binance, BINANCE_SPOT);
+    let okx_route = VenueRoute::new_static(VenueId::Okx, OKX_SPOT);
+    let binance_listing = sample_listing(
+        binance_route.clone(),
+        Instrument::Spot {
+            base: SmolStr::new_static("BTC"),
+            quote: SmolStr::new_static("USDT"),
+            disambiguator: None,
+        },
+        "BTCUSDT",
+    );
+    let okx_listing = sample_listing(
+        okx_route.clone(),
+        Instrument::Spot {
+            base: SmolStr::new_static("ETH"),
+            quote: SmolStr::new_static("USDT"),
+            disambiguator: None,
+        },
+        "ETH-USDT",
+    );
+
+    hub.set_venue_load_fixture(
+        VenueId::Binance,
+        vec![ScopeDescriptor {
+            route: binance_route.clone(),
+            capabilities: CapabilitySet::bit(CapabilityId::Candlesticks),
+            has_catalog: true,
+        }],
+        vec![binance_listing.clone()],
+    );
+    hub.set_venue_load_fixture(
+        VenueId::Okx,
+        vec![ScopeDescriptor {
+            route: okx_route.clone(),
+            capabilities: CapabilitySet::bit(CapabilityId::Candlesticks),
+            has_catalog: true,
+        }],
+        vec![okx_listing.clone()],
+    );
+
+    assert!(!hub.is_loaded(VenueId::Binance));
+    assert_eq!(block_on(hub.load(VenueId::Binance)), Ok(()));
+    assert!(hub.is_loaded(VenueId::Binance));
+    assert_eq!(hub.take_load_calls(), vec![VenueId::Binance]);
+    assert_eq!(
+        hub.snapshot().get(&binance_listing.key),
+        Some(&binance_listing)
+    );
+    assert!(block_on(gen_rx.changed()).is_ok());
+    assert!(block_on(states_rx.changed()).is_ok());
+
+    assert_eq!(block_on(hub.load(VenueId::Okx)), Ok(()));
+    assert!(hub.is_loaded(VenueId::Okx));
+    assert_eq!(
+        hub.snapshot().get(&binance_listing.key),
+        Some(&binance_listing)
+    );
+    assert_eq!(hub.snapshot().get(&okx_listing.key), Some(&okx_listing));
+
+    assert_eq!(block_on(hub.load(VenueId::Binance)), Ok(()));
+    assert_eq!(hub.snapshot().listings_for_route(&binance_route).count(), 1);
+    assert_eq!(hub.take_load_calls(), vec![VenueId::Okx, VenueId::Binance]);
+
+    hub.set_venue_load_result(VenueId::Hyperliquid, Err(MarketError::Timeout));
+    assert_eq!(
+        block_on(hub.load(VenueId::Hyperliquid)),
+        Err(MarketError::Timeout)
+    );
+    assert!(!hub.is_loaded(VenueId::Hyperliquid));
+    assert_eq!(
+        hub.venue_state(VenueId::Hyperliquid),
+        VenueLoadState::Failed(MarketError::Timeout)
+    );
+    assert_eq!(hub.take_load_calls(), vec![VenueId::Hyperliquid]);
+
+    hub.set_venue_load_result(VenueId::Hyperliquid, Ok(()));
+    assert_eq!(block_on(hub.load(VenueId::Hyperliquid)), Ok(()));
+    assert!(hub.is_loaded(VenueId::Hyperliquid));
+
+    hub.cancel_load(VenueId::Hyperliquid);
+    assert!(!hub.is_loaded(VenueId::Hyperliquid));
+    assert_eq!(
+        hub.state.read().cancel_load_calls,
+        vec![VenueId::Hyperliquid]
+    );
+
+    let gen_before_disconnect = hub.snapshot().generation();
+    block_on(hub.disconnect(VenueId::Binance));
+    assert!(!hub.is_loaded(VenueId::Binance));
+    assert_eq!(hub.venue_state(VenueId::Binance), VenueLoadState::Unloaded);
+    assert_eq!(hub.take_disconnect_calls(), vec![VenueId::Binance]);
+    assert_eq!(hub.snapshot().get(&binance_listing.key), None);
+    assert!(!hub.snapshot().is_route_loaded(&binance_route));
+    assert_eq!(hub.snapshot().get(&okx_listing.key), Some(&okx_listing));
+    assert!(hub.snapshot().is_route_loaded(&okx_route));
+    assert!(hub.snapshot().generation() > gen_before_disconnect);
+    let latest_states = states_rx.borrow_and_update().clone();
+    assert!(
+        latest_states
+            .iter()
+            .any(|(v, st)| *v == VenueId::Binance && *st == VenueLoadState::Unloaded)
+    );
+
+    hub.state.write().disconnect_clears_catalog = false;
+    let gen_before_preserve = hub.snapshot().generation();
+    block_on(hub.disconnect(VenueId::Okx));
+    assert!(!hub.is_loaded(VenueId::Okx));
+    assert_eq!(hub.take_disconnect_calls(), vec![VenueId::Okx]);
+    assert_eq!(hub.snapshot().get(&okx_listing.key), Some(&okx_listing));
+    assert_eq!(hub.snapshot().generation(), gen_before_preserve);
+}
+
+#[test]
+fn venue_mask_boundary_duplicates_truncation_and_canonical_order() {
+    assert_eq!(VenueMask::from_slice(&[]), VenueMask::EMPTY);
+    assert!(VenueMask::EMPTY.is_empty());
+    assert_eq!(VenueMask::EMPTY.len(), 0);
+    assert_eq!(VenueMask::EMPTY.iter().count(), 0);
+
+    assert_eq!(VenueMask::from_bits_truncate(0b1110_0000), VenueMask::EMPTY);
+    assert_eq!(
+        VenueMask::from_bits_truncate(0b1110_0101),
+        VenueMask::from_slice(&[VenueId::Binance, VenueId::Hyperliquid])
+    );
+
+    let dup_reversed = VenueMask::from_slice(&[
+        VenueId::Polymarket,
+        VenueId::Binance,
+        VenueId::Polymarket,
+        VenueId::Longbridge,
+        VenueId::Okx,
+        VenueId::Hyperliquid,
+        VenueId::Binance,
+    ]);
+    assert_eq!(dup_reversed, VenueMask::ALL);
+    assert_eq!(dup_reversed.len(), VenueId::ALL.len());
+    assert_eq!(
+        dup_reversed.iter().collect::<Vec<_>>(),
+        VenueId::ALL.to_vec()
+    );
+
+    let empty_iter_mask: VenueMask = std::iter::empty::<VenueId>().collect();
+    assert_eq!(empty_iter_mask, VenueMask::EMPTY);
+    let partial_dups = [VenueId::Polymarket, VenueId::Okx, VenueId::Polymarket];
+    let partial_mask: VenueMask = partial_dups.iter().collect();
+    assert_eq!(
+        partial_mask.iter().collect::<Vec<_>>(),
+        vec![VenueId::Okx, VenueId::Polymarket]
+    );
+
+    let mut m = VenueMask::single(VenueId::Okx);
+    m.insert(VenueId::Okx);
+    assert_eq!(m.len(), 1);
+    m.remove(VenueId::Binance);
+    assert_eq!(m.len(), 1);
+    m.remove(VenueId::Okx);
+    assert!(m.is_empty());
 }

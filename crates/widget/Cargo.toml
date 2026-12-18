@@ -14,6 +14,7 @@ market_model.workspace = true
 parking_lot.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+smallvec.workspace = true
 smol_str = { workspace = true, features = ["serde"] }
 tempfile.workspace = true
 thiserror.workspace = true

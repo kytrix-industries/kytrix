@@ -1,6 +1,9 @@
 mod chrome_and_toast;
+mod connection_center;
 mod harness;
+mod perf_invariants;
 mod popovers_and_workspaces;
 mod selectors;
 mod settings;
 mod updater_and_shortcuts;
+mod workspace_autoconnect;

@@ -55,6 +55,7 @@ fn upper_tokens_and_vertical_scroll_checks_enforce_rules_and_skip_cfg_test() {
             "#[cfg(test)]\n",
             "fn test_only_helper() {\n",
             "    let _ = Color::hex(0x112233);\n",
+            "    let _ = (venues_popover, venues_trigger, PredictionEventDialog);\n",
             "}\n",
         ),
     );
@@ -66,7 +67,7 @@ fn upper_tokens_and_vertical_scroll_checks_enforce_rules_and_skip_cfg_test() {
     write_file(
         dir.path(),
         "crates/widget/tests/integration.rs",
-        "#[test]\nfn ok() { let _ = Color::hex(0x112233); }\n",
+        "#[test]\nfn ok() { let _ = (Color::hex(0x112233), venues_popover, venues_trigger, PredictionEventDialog); }\n",
     );
     audit::run(dir.path()).expect("cfg(test) and Horizontal scroll should pass");
 
@@ -84,6 +85,9 @@ fn upper_tokens_and_vertical_scroll_checks_enforce_rules_and_skip_cfg_test() {
             "    style.font_size = 12.0;\n",
             "    let _ = GlassOverlay::new();\n",
             "    let _ = UiDensity::Compact;\n",
+            "    let _ = venues_popover;\n",
+            "    let _ = venues_trigger;\n",
+            "    let _ = PredictionEventDialog;\n",
             "    area.enable_scroll(ScrollAxes::Vertical);\n",
             "    area.enable_scroll(ScrollAxes::Both);\n",
             "}\n",
@@ -95,7 +99,7 @@ fn upper_tokens_and_vertical_scroll_checks_enforce_rules_and_skip_cfg_test() {
         "pub fn unused() {}\n",
     );
     let err = audit::run(dir.path()).expect_err("upper tokens and vertical scroll must fail");
-    assert!(matches!(err, AuditError::Violations { violations: 7 }));
+    assert!(matches!(err, AuditError::Violations { violations: 10 }));
 }
 
 #[test]

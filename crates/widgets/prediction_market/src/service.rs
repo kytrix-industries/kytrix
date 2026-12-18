@@ -15,9 +15,8 @@ use market_model::{
     error::MarketError,
     ports::{CatalogReader, MarketDataSource},
     prediction::{
-        PredictionEventRef, PredictionEventsPage, PredictionEventsQuery, PredictionLegRef,
-        PredictionMarketRef, PredictionOrderBook, PredictionOrderBookUpdate, PredictionRange,
-        PredictionSeries,
+        PredictionEventRef, PredictionLegRef, PredictionMarketRef, PredictionOrderBook,
+        PredictionOrderBookUpdate, PredictionRange, PredictionSeries,
     },
     venue::{CapabilityId, VenueId, VenueRoute, venues_supporting},
 };
@@ -45,11 +44,6 @@ pub enum StreamSlot {
     OrderBook,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub enum DialogRpcSlot {
-    EventsPage,
-}
-
 #[derive(Clone, Debug)]
 pub enum SeriesEvent {
     Snapshot(Arc<PredictionMarketSnapshot>),
@@ -75,44 +69,8 @@ pub fn supports_order_book(event: &PredictionEventRef) -> bool {
     venues_supporting(CapabilityId::PredictionOrderBook).contains(&event.route.venue)
 }
 
-pub fn loaded_event_venues(catalog: &dyn CatalogReader) -> Vec<VenueId> {
-    let snapshot = catalog.snapshot();
-    let supported = supported_event_venues();
-    let mut loaded = Vec::with_capacity(supported.len());
-    for venue in supported {
-        let has_loaded = snapshot.scopes().iter().any(|scope| {
-            scope.route.venue == venue
-                && scope.capabilities.contains(CapabilityId::PredictionEvents)
-        });
-        if has_loaded && !loaded.contains(&venue) {
-            loaded.push(venue);
-        }
-    }
-    loaded
-}
-
 pub fn is_route_loaded(catalog: &dyn CatalogReader, route: &VenueRoute) -> bool {
     catalog.snapshot().is_route_loaded(route)
-}
-
-pub async fn fetch_events_page(
-    market: Arc<dyn MarketDataSource>,
-    query: PredictionEventsQuery,
-    cancel: CancellationToken,
-) -> Result<PredictionEventsPage, PredictionMarketError> {
-    let fetch = timeout(REQUEST_TIMEOUT, market.prediction_events(query));
-    let result = tokio::select! {
-        biased;
-        () = cancel.cancelled() => return Err(PredictionMarketError::Disconnected),
-        res = fetch => res,
-    };
-    match result {
-        Ok(Ok(page)) => Ok(page),
-        Ok(Err(error)) => Err(map_market_error(error)),
-        Err(_) => Err(PredictionMarketError::Timeout {
-            seconds: REQUEST_TIMEOUT.as_secs(),
-        }),
-    }
 }
 
 pub async fn run_series_stream(

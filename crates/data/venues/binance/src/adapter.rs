@@ -1,4 +1,7 @@
-use std::sync::{Arc, atomic::AtomicU64};
+use std::sync::{
+    Arc,
+    atomic::{AtomicU64, Ordering},
+};
 
 use data_core::{download::BoxFuture, stream::DataStream};
 use market_model::{
@@ -71,6 +74,11 @@ impl VenueAdapter for BinanceAdapter {
             cancel,
             &self.catalog,
         ))
+    }
+
+    fn disconnect(&self) {
+        *self.catalog.write() = CatalogIndex::default();
+        self.next_ws_id.store(0, Ordering::Relaxed);
     }
 
     fn supported_timeframes(&self, route: &VenueRoute) -> Result<Vec<TimeFrame>, MarketError> {

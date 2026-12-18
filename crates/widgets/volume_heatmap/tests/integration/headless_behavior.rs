@@ -2,10 +2,11 @@ use std::{sync::Arc, time::Duration};
 
 use i18n::locale::Locale;
 use market_model::{
-    error::MarketError,
+    error::{MarketError, VenueLoadState},
     instrument::ListingKey,
     market::Ticker,
-    venue::{ScopeDescriptor, VenueId, VenueRoute},
+    ports::VenueDirectory,
+    venue::{ScopeDescriptor, VenueId, VenueMask, VenueRoute},
 };
 use parking_lot::Mutex;
 use smol_str::SmolStr;
@@ -40,6 +41,8 @@ use widget::{
         WorkspacesDocument, decode_or_default,
     },
     registry::WidgetRegistry,
+    services::VenueHostRequest,
+    status::ACTION_OPEN_CONNECTION_CENTER,
 };
 use widget_volume_heatmap::{
     config::VolumeHeatmapConfig,
@@ -555,10 +558,16 @@ fn dynamic_catalog_reconcile_never_autoselects_and_preserves_config_when_offline
         !h.visible_texts().iter().any(|t| t == "ETH")
     });
     assert_eq!(
-        decode_saved_heatmap_config(&harness).venues,
-        vec![VenueId::Binance]
+        harness
+            .manager
+            .stage()
+            .pane_widget_ref::<VolumeHeatmapWidget>(&harness.primary_pane)
+            .expect("widget")
+            .config()
+            .venues,
+        vec![VenueId::Binance, VenueId::Okx]
     );
-    assert_has_a11y_role(harness.window(), accesskit::Role::ComboBox, "Binance");
+    assert_has_a11y_role(harness.window(), accesskit::Role::ComboBox, "Binance +1");
 
     let fetches_before_disconnect = rig.fetch_count(&rig.binance_spot);
     rig.clear_all();
@@ -566,15 +575,17 @@ fn dynamic_catalog_reconcile_never_autoselects_and_preserves_config_when_offline
     harness.pump_until(Duration::from_secs(3), |h| {
         h.visible_texts()
             .iter()
-            .any(|t| t.contains("This market has not been loaded yet"))
+            .any(|t| t.contains("No Market Connected"))
     });
+    assert_contains_text(harness.window(), "Connect Binance");
+    assert_contains_text(harness.window(), "Connect OKX");
     let w_cfg = harness
         .manager
         .stage()
         .pane_widget_ref::<VolumeHeatmapWidget>(&harness.primary_pane)
         .expect("widget")
         .config();
-    assert_eq!(w_cfg.venues, vec![VenueId::Binance]);
+    assert_eq!(w_cfg.venues, vec![VenueId::Binance, VenueId::Okx]);
 
     let btc_b = spot_entry(&rig.binance_spot, "BTC", "USDT", "BTCUSDT");
     rig.set_route_tickers(
@@ -1209,4 +1220,226 @@ fn co_occurring_body_dirty_and_hover_move_opens_hover_card_immediately() {
         hover_card_opacity(harness.window(), hc_root) > 0.9,
         "HoverCard must open immediately when body_dirty and HoverTile/PointerMove coincide in the same poll_async drain"
     );
+}
+
+#[test]
+fn venue_lifecycle_referenced_venues_static_multiselect_and_notice_actions() {
+    let rig = Arc::new(FakeHeatmapRig::new());
+    let rig_srv = Arc::clone(&rig);
+    let mut harness = WidgetHarness::for_widget::<VolumeHeatmapWidget>(
+        i18n_locales::catalog::embedded(),
+        VolumeHeatmapConfig::default(),
+        move |_rt, services, _host| {
+            register_rig(services, &rig_srv);
+        },
+    );
+
+    assert_eq!(
+        harness
+            .manager
+            .stage()
+            .pane_widget_ref::<VolumeHeatmapWidget>(&harness.primary_pane)
+            .expect("vh")
+            .referenced_venues(),
+        VenueMask::EMPTY
+    );
+    assert_contains_text(harness.window(), "No Market Connected");
+    assert_contains_text(harness.window(), "Connect Binance");
+    assert_contains_text(harness.window(), "Connect OKX");
+    assert_contains_text(harness.window(), "Connect Hyperliquid");
+
+    harness.click_a11y(accesskit::Role::Button, "Connect Hyperliquid");
+    harness.pump_frames(2, 16.6);
+    assert_eq!(
+        harness.spy.venue_requests(),
+        vec![VenueHostRequest::Connect(VenueId::Hyperliquid)]
+    );
+
+    harness.trigger_surface_action(&harness.primary_pane.clone(), ACTION_OPEN_CONNECTION_CENTER);
+    assert_eq!(
+        harness.spy.venue_requests().last(),
+        Some(&VenueHostRequest::OpenConnectionCenter)
+    );
+
+    harness.click_a11y(accesskit::Role::ComboBox, "Select markets");
+    harness.pump_until_idle(30);
+    harness.click_a11y(accesskit::Role::ListBoxOption, "Hyperliquid");
+    harness.pump_until_idle(30);
+
+    let w = harness
+        .manager
+        .stage()
+        .pane_widget_ref::<VolumeHeatmapWidget>(&harness.primary_pane)
+        .expect("vh");
+    assert_eq!(w.config().venues, vec![VenueId::Hyperliquid]);
+    assert_eq!(
+        w.referenced_venues(),
+        VenueMask::single(VenueId::Hyperliquid)
+    );
+    assert_eq!(
+        harness.spy.venue_requests(),
+        vec![
+            VenueHostRequest::Connect(VenueId::Hyperliquid),
+            VenueHostRequest::OpenConnectionCenter,
+            VenueHostRequest::Connect(VenueId::Hyperliquid),
+        ]
+    );
+    assert_contains_text(harness.window(), "Hyperliquid Disconnected");
+
+    harness.set_venue_state(VenueId::Hyperliquid, VenueLoadState::Loading);
+    assert_contains_text(harness.window(), "Connecting Hyperliquid");
+
+    let sol_hl = spot_entry(&rig.hl_spot, "SOL", "USDC", "SOLUSDC");
+    rig.set_route_tickers(
+        rig.hl_spot.clone(),
+        vec![make_ticker(sol_hl.key.clone(), "140", "150", "90000000")],
+    );
+    rig.load_hyperliquid(vec![sol_hl], Vec::new());
+    harness.bump_catalog();
+    harness.set_venue_state(VenueId::Hyperliquid, VenueLoadState::Loaded);
+    harness.pump_until(Duration::from_secs(3), |h| {
+        h.visible_texts().iter().any(|t| t == "SOL")
+    });
+
+    rig.clear_all();
+    harness.bump_catalog();
+    harness.set_venue_state(VenueId::Hyperliquid, VenueLoadState::Unloaded);
+    assert_contains_text(harness.window(), "Hyperliquid Disconnected");
+    assert_eq!(
+        harness
+            .manager
+            .stage()
+            .pane_widget_ref::<VolumeHeatmapWidget>(&harness.primary_pane)
+            .expect("vh")
+            .config()
+            .venues,
+        vec![VenueId::Hyperliquid]
+    );
+}
+
+#[test]
+fn multi_venue_notice_actions_and_inmemory_rapid_cycle_preserve_venues_and_resume() {
+    let rig = Arc::new(FakeHeatmapRig::new());
+    let btc_bin = spot_entry(&rig.binance_spot, "BTC", "USDT", "BTCUSDT");
+    let eth_okx = spot_entry(&rig.okx_spot, "ETH", "USDT", "ETH-USDT");
+    rig.set_route_tickers(
+        rig.binance_spot.clone(),
+        vec![make_ticker(
+            btc_bin.key.clone(),
+            "60000",
+            "65000",
+            "120000000",
+        )],
+    );
+    rig.set_route_tickers(
+        rig.okx_spot.clone(),
+        vec![make_ticker(eth_okx.key.clone(), "3000", "3200", "90000000")],
+    );
+    rig.hub.set_venue_load_fixture(
+        VenueId::Binance,
+        vec![ScopeDescriptor {
+            route: rig.binance_spot.clone(),
+            capabilities: ALL_TICKERS_CAPS,
+            has_catalog: true,
+        }],
+        vec![btc_bin],
+    );
+    rig.hub.set_venue_load_fixture(
+        VenueId::Okx,
+        vec![ScopeDescriptor {
+            route: rig.okx_spot.clone(),
+            capabilities: ALL_TICKERS_CAPS,
+            has_catalog: true,
+        }],
+        vec![eth_okx],
+    );
+
+    let rig_empty = Arc::clone(&rig);
+    let empty_h = WidgetHarness::for_widget::<VolumeHeatmapWidget>(
+        i18n_locales::catalog::embedded(),
+        VolumeHeatmapConfig::default(),
+        move |_rt, services, _host| {
+            register_rig(services, &rig_empty);
+        },
+    );
+    assert!(empty_h.spy.venue_requests().is_empty());
+
+    let rig_srv = Arc::clone(&rig);
+    let mut h = WidgetHarness::for_widget::<VolumeHeatmapWidget>(
+        i18n_locales::catalog::embedded(),
+        VolumeHeatmapConfig {
+            venues: vec![VenueId::Binance, VenueId::Okx],
+        },
+        move |_rt, services, _host| {
+            register_rig(services, &rig_srv);
+        },
+    );
+    assert!(h.spy.venue_requests().is_empty());
+    assert_contains_text(h.window(), "No Market Connected");
+    assert_contains_text(h.window(), "Connect Binance");
+    assert_contains_text(h.window(), "Connect OKX");
+
+    h.click_a11y(accesskit::Role::Button, "Connect Binance");
+    h.click_a11y(accesskit::Role::Button, "Connect OKX");
+    h.pump_frames(2, 16.6);
+    assert_eq!(
+        h.spy.venue_requests(),
+        vec![
+            VenueHostRequest::Connect(VenueId::Binance),
+            VenueHostRequest::Connect(VenueId::Okx),
+        ]
+    );
+
+    for cycle in 0..2 {
+        h.runtime
+            .block_on(rig.hub.load(VenueId::Binance))
+            .expect("load binance");
+        h.runtime
+            .block_on(rig.hub.load(VenueId::Okx))
+            .expect("load okx");
+        h.sync_venue_directory(&rig.hub);
+        h.bump_catalog();
+        h.pump_until(Duration::from_secs(3), |harness| {
+            let texts = harness.visible_texts();
+            texts.iter().any(|t| t == "BTC") && texts.iter().any(|t| t == "ETH")
+        });
+
+        h.runtime.block_on(rig.hub.disconnect(VenueId::Binance));
+        h.runtime.block_on(rig.hub.disconnect(VenueId::Okx));
+        h.sync_venue_directory(&rig.hub);
+        h.bump_catalog();
+        h.pump_frames(3, 16.6);
+        assert_contains_text(h.window(), "No Market Connected");
+
+        h.set_venue_needs_credentials(VenueId::Binance, true);
+        h.pump_frames(2, 16.6);
+        h.set_venue_needs_credentials(VenueId::Binance, false);
+        h.pump_frames(2, 16.6);
+        if cycle == 0 {
+            assert_contains_text(h.window(), "Connect Binance");
+            assert_contains_text(h.window(), "Connect OKX");
+        }
+
+        let cfg = h
+            .manager
+            .stage()
+            .pane_widget_ref::<VolumeHeatmapWidget>(&h.primary_pane)
+            .expect("vh")
+            .config();
+        assert_eq!(cfg.venues, vec![VenueId::Binance, VenueId::Okx]);
+    }
+
+    h.runtime
+        .block_on(rig.hub.load(VenueId::Binance))
+        .expect("reload binance");
+    h.runtime
+        .block_on(rig.hub.load(VenueId::Okx))
+        .expect("reload okx");
+    h.sync_venue_directory(&rig.hub);
+    h.bump_catalog();
+    h.pump_until(Duration::from_secs(3), |harness| {
+        let texts = harness.visible_texts();
+        texts.iter().any(|t| t == "BTC") && texts.iter().any(|t| t == "ETH")
+    });
+    assert_not_contains_text(h.window(), "No Market Connected");
 }

@@ -41,13 +41,15 @@ use longbridge_proto::{
     },
 };
 use market_model::{
-    error::MarketError,
+    error::{MarketError, VenueLoadState},
     instrument::{InstrumentKind, ListingKey},
     market::{Adjustment, CandleQuery, TimeFrame, TradeSide},
+    ports::{MarketDataSource, VenueDirectory},
     venue::{CapabilityId, LONGBRIDGE_US, VenueId, VenueRoute},
 };
 use market_runtime::{
     adapter::{MarketFeedAdapter, VenueAdapter, VenueContext},
+    hub::MarketHub,
     ws_pool::{ReconnectPolicy, WsConnectionPool},
 };
 use parking_lot::Mutex;
@@ -91,7 +93,9 @@ use crate::{
         PACKET_TYPE_REQUEST, PACKET_TYPE_RESPONSE, VERIFY_TAIL_BYTES, decode_frame,
         decode_frame_with_limit, encode_request, encode_request_with_limit, map_proto_error,
     },
-    session::{CommandRateLimiter, QuoteSession, UserQuoteProfile, handshake_rpc},
+    session::{
+        CommandRateLimiter, LONGBRIDGE_METRIC_ID, QuoteSession, UserQuoteProfile, handshake_rpc,
+    },
 };
 
 struct FailingSecretStore;
@@ -3949,4 +3953,343 @@ async fn adapter_calendar_cache_and_rpc_error_matrix() {
             .await,
         Err(MarketError::Protocol { .. })
     ));
+}
+
+#[tokio::test]
+async fn adapter_disconnect_clears_session_calendar_catalog_metrics_and_blocks_stale_connects() {
+    let http_state = Arc::new(Mutex::new(MockHttpState::default()));
+    let http_addr = spawn_http_server(Arc::clone(&http_state)).await;
+    let ws_mode = Arc::new(Mutex::new(WsServerMode::Normal));
+    let ws_log = Arc::new(WsServerLog::default());
+    let ws_addr = spawn_longbridge_ws_server(Arc::clone(&ws_mode), Arc::clone(&ws_log)).await;
+
+    let secrets = populated_secrets("").await;
+    let endpoints = LongbridgeEndpoints {
+        http_origin: SmolStr::new(format!("http://{http_addr}")),
+        ws_origin: SmolStr::new(format!("ws://{ws_addr}/v2")),
+        nasdaq_listed_url: SmolStr::new(format!("http://{http_addr}/nasdaqlisted.txt")),
+        other_listed_url: SmolStr::new(format!("http://{http_addr}/otherlisted.txt")),
+        heartbeat_interval: Duration::from_secs(30),
+        liveness_timeout: Duration::from_secs(5),
+        rpc_timeout: Duration::from_secs(3),
+    };
+
+    let rt = tokio::runtime::Handle::try_current().unwrap();
+    let transport = Arc::new(TransportHub::new(TransportPolicy {
+        allow_plaintext: true,
+        ..TransportPolicy::default()
+    }));
+    let (_tx, venues_config) = watch::channel(Arc::new(VenuesSnapshot {
+        settings: VenueSettings {
+            longbridge_region: LongbridgeRegion::Global,
+            longbridge_has_credentials: true,
+            ..VenueSettings::default()
+        },
+        generation: 1,
+    }));
+    let hub_adapter = Arc::new(LongbridgeAdapter::with_endpoints(endpoints.clone()));
+    let hub = MarketHub::new(
+        rt,
+        Arc::clone(&transport),
+        venues_config,
+        secrets.clone(),
+        vec![Arc::clone(&hub_adapter) as Arc<dyn VenueAdapter>],
+        ReconnectPolicy::default(),
+    );
+    let metrics_rx = hub.subscribe_ws_metrics();
+
+    hub.load(VenueId::Longbridge).await.unwrap();
+    let key = ListingKey::new(us_route(), "AAPL/USD");
+    let mut candle_stream = hub
+        .subscribe_candles(key.clone(), TimeFrame::Minute1, Adjustment::None)
+        .await
+        .unwrap();
+    assert_eq!(ws_log.connect_count.load(Ordering::SeqCst), 1);
+    assert_eq!(ws_log.trade_day_calls.load(Ordering::SeqCst), 1);
+    assert!(
+        metrics_rx
+            .borrow()
+            .iter()
+            .any(|m| m.id.as_str() == LONGBRIDGE_METRIC_ID)
+    );
+
+    hub.disconnect(VenueId::Longbridge).await;
+    assert!(!hub.is_loaded(VenueId::Longbridge));
+    assert_eq!(
+        hub.venue_state(VenueId::Longbridge),
+        VenueLoadState::Unloaded
+    );
+    assert!(
+        !metrics_rx
+            .borrow()
+            .iter()
+            .any(|m| m.id.as_str() == LONGBRIDGE_METRIC_ID)
+    );
+    assert!(matches!(
+        hub.ticker(key.clone()).await,
+        Err(MarketError::VenueNotLoaded(VenueId::Longbridge))
+    ));
+    let close_reason = wait_closed(&mut candle_stream).await;
+    assert!(matches!(
+        close_reason,
+        StreamCloseReason::Disconnected | StreamCloseReason::Cancelled
+    ));
+
+    hub.load(VenueId::Longbridge).await.unwrap();
+    let _candle_stream_2 = hub
+        .subscribe_candles(key.clone(), TimeFrame::Minute1, Adjustment::None)
+        .await
+        .unwrap();
+    assert_eq!(ws_log.connect_count.load(Ordering::SeqCst), 2);
+    assert_eq!(ws_log.trade_day_calls.load(Ordering::SeqCst), 2);
+    assert!(
+        metrics_rx
+            .borrow()
+            .iter()
+            .any(|m| m.id.as_str() == LONGBRIDGE_METRIC_ID)
+    );
+
+    let (ctx, _) = build_context(secrets, LongbridgeRegion::Global);
+    let direct_metrics_rx = ctx.ws_pool.subscribe_metrics();
+    let direct = Arc::new(LongbridgeAdapter::with_endpoints(endpoints.clone()));
+    direct.disconnect();
+
+    let _ = direct
+        .load_catalog(&ctx, &CancellationToken::new())
+        .await
+        .unwrap();
+    let _s1 = direct
+        .subscribe_candles(&ctx, key.clone(), TimeFrame::Minute1, Adjustment::None)
+        .await
+        .unwrap();
+    assert!(
+        direct_metrics_rx
+            .borrow()
+            .iter()
+            .any(|m| m.id.as_str() == LONGBRIDGE_METRIC_ID)
+    );
+    let connects_before_direct_disc = ws_log.connect_count.load(Ordering::SeqCst);
+    let cal_before_direct_disc = ws_log.trade_day_calls.load(Ordering::SeqCst);
+
+    direct.disconnect();
+    assert!(
+        !direct_metrics_rx
+            .borrow()
+            .iter()
+            .any(|m| m.id.as_str() == LONGBRIDGE_METRIC_ID)
+    );
+
+    let _s2 = direct
+        .subscribe_candles(&ctx, key.clone(), TimeFrame::Minute1, Adjustment::None)
+        .await
+        .unwrap();
+    assert_eq!(
+        ws_log.connect_count.load(Ordering::SeqCst),
+        connects_before_direct_disc + 1
+    );
+    assert_eq!(
+        ws_log.trade_day_calls.load(Ordering::SeqCst),
+        cal_before_direct_disc + 1
+    );
+
+    direct.disconnect();
+    let coalesced_1 = direct.ticker(&ctx, key.clone());
+    let coalesced_2 = direct.ticker(&ctx, key.clone());
+    let (r1, r2) = tokio::join!(coalesced_1, coalesced_2);
+    r1.unwrap();
+    r2.unwrap();
+    assert_eq!(
+        ws_log.connect_count.load(Ordering::SeqCst),
+        connects_before_direct_disc + 2
+    );
+
+    direct.disconnect();
+    let (stale_epoch, stale_adapter_cancel) = direct.current_epoch_and_token();
+    let fresh_session = QuoteSession::connect(
+        &ctx,
+        &endpoints,
+        1,
+        LongbridgeRegion::Global,
+        &CancellationToken::new(),
+    )
+    .await
+    .unwrap();
+    direct.disconnect();
+    assert_eq!(
+        direct
+            .commit_session(
+                stale_epoch,
+                &stale_adapter_cancel,
+                &CancellationToken::new(),
+                Arc::clone(&fresh_session),
+            )
+            .err(),
+        Some(MarketError::Cancelled)
+    );
+    assert!(fresh_session.is_closed());
+
+    let pre_cancelled = CancellationToken::new();
+    pre_cancelled.cancel();
+    assert_eq!(
+        QuoteSession::connect(
+            &ctx,
+            &endpoints,
+            1,
+            LongbridgeRegion::Global,
+            &pre_cancelled
+        )
+        .await
+        .err(),
+        Some(MarketError::Cancelled)
+    );
+
+    *ws_mode.lock() = WsServerMode::HandshakeHang;
+    let connects_before_hang = ws_log.connect_count.load(Ordering::SeqCst);
+    let race_adapter = Arc::new(LongbridgeAdapter::with_endpoints(endpoints.clone()));
+    let race_adapter_task = Arc::clone(&race_adapter);
+    let race_ctx = ctx.clone();
+    let race_key = key.clone();
+    let handle = tokio::spawn(async move { race_adapter_task.ticker(&race_ctx, race_key).await });
+    let hang_deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    while tokio::time::Instant::now() < hang_deadline {
+        if ws_log.connect_count.load(Ordering::SeqCst) > connects_before_hang {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    race_adapter.disconnect();
+    assert_eq!(handle.await.unwrap(), Err(MarketError::Cancelled));
+
+    *ws_mode.lock() = WsServerMode::Normal;
+    let connects_after_hang = ws_log.connect_count.load(Ordering::SeqCst);
+    assert!(race_adapter.ticker(&ctx, key.clone()).await.is_ok());
+    assert_eq!(
+        ws_log.connect_count.load(Ordering::SeqCst),
+        connects_after_hang + 1
+    );
+
+    let slow_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let slow_addr = slow_listener.local_addr().unwrap();
+    let (req_seen_tx, req_seen_rx) = tokio::sync::oneshot::channel::<()>();
+    let req_seen_tx = Arc::new(Mutex::new(Some(req_seen_tx)));
+    tokio::spawn(async move {
+        if let Ok((stream, _)) = slow_listener.accept().await {
+            if let Some(tx) = req_seen_tx.lock().take() {
+                let _ = tx.send(());
+            }
+            tokio::time::sleep(Duration::from_secs(5)).await;
+            drop(stream);
+        }
+    });
+    let slow_ep = LongbridgeEndpoints {
+        nasdaq_listed_url: SmolStr::new(format!("http://{slow_addr}/nasdaqlisted.txt")),
+        ..endpoints.clone()
+    };
+    let slow_adapter = Arc::new(LongbridgeAdapter::with_endpoints(slow_ep));
+    let slow_adapter_task = Arc::clone(&slow_adapter);
+    let slow_ctx = ctx.clone();
+    let load_task = tokio::spawn(async move {
+        let cancel = CancellationToken::new();
+        slow_adapter_task.load_catalog(&slow_ctx, &cancel).await
+    });
+    let _ = req_seen_rx.await;
+    slow_adapter.disconnect();
+    assert_eq!(load_task.await.unwrap().err(), Some(MarketError::Cancelled));
+
+    let cancel_catalog = CancellationToken::new();
+    let cancel_catalog_trigger = cancel_catalog.clone();
+    let slow_listener_2 = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let slow_addr_2 = slow_listener_2.local_addr().unwrap();
+    let (req_seen_tx_2, req_seen_rx_2) = tokio::sync::oneshot::channel::<()>();
+    let req_seen_tx_2 = Arc::new(Mutex::new(Some(req_seen_tx_2)));
+    tokio::spawn(async move {
+        if let Ok((stream, _)) = slow_listener_2.accept().await {
+            if let Some(tx) = req_seen_tx_2.lock().take() {
+                let _ = tx.send(());
+            }
+            tokio::time::sleep(Duration::from_secs(5)).await;
+            drop(stream);
+        }
+    });
+    let slow_adapter_2 = Arc::new(LongbridgeAdapter::with_endpoints(LongbridgeEndpoints {
+        nasdaq_listed_url: SmolStr::new(format!("http://{slow_addr_2}/nasdaqlisted.txt")),
+        ..endpoints
+    }));
+    let slow_ctx_2 = ctx.clone();
+    let load_task_2 = tokio::spawn(async move {
+        slow_adapter_2
+            .load_catalog(&slow_ctx_2, &cancel_catalog)
+            .await
+    });
+    let _ = req_seen_rx_2.await;
+    cancel_catalog_trigger.cancel();
+    assert_eq!(
+        load_task_2.await.unwrap().err(),
+        Some(MarketError::Cancelled)
+    );
+}
+
+#[tokio::test]
+async fn adapter_concurrent_prepare_session_vs_disconnect_storm() {
+    let http_state = Arc::new(Mutex::new(MockHttpState::default()));
+    let http_addr = spawn_http_server(Arc::clone(&http_state)).await;
+    let ws_mode = Arc::new(Mutex::new(WsServerMode::Normal));
+    let ws_log = Arc::new(WsServerLog::default());
+    let ws_addr = spawn_longbridge_ws_server(Arc::clone(&ws_mode), Arc::clone(&ws_log)).await;
+
+    let secrets = populated_secrets("").await;
+    let (ctx, _) = build_context(secrets, LongbridgeRegion::Global);
+    let endpoints = LongbridgeEndpoints {
+        http_origin: SmolStr::new(format!("http://{http_addr}")),
+        ws_origin: SmolStr::new(format!("ws://{ws_addr}/v2")),
+        nasdaq_listed_url: SmolStr::new(format!("http://{http_addr}/nasdaqlisted.txt")),
+        other_listed_url: SmolStr::new(format!("http://{http_addr}/otherlisted.txt")),
+        heartbeat_interval: Duration::from_secs(30),
+        liveness_timeout: Duration::from_secs(5),
+        rpc_timeout: Duration::from_secs(3),
+    };
+    let adapter = Arc::new(LongbridgeAdapter::with_endpoints(endpoints));
+    let metrics_rx = ctx.ws_pool.subscribe_metrics();
+    let key = ListingKey::new(us_route(), "AAPL/USD");
+
+    for _round in 0..10 {
+        let mut tasks = Vec::new();
+        for worker in 0..6usize {
+            let ad = Arc::clone(&adapter);
+            let ctx_w = ctx.clone();
+            let key_w = key.clone();
+            tasks.push(tokio::spawn(async move {
+                match worker % 3 {
+                    0 => {
+                        let _ = ad.ticker(&ctx_w, key_w).await;
+                    }
+                    1 => {
+                        let _ = ad
+                            .subscribe_candles(&ctx_w, key_w, TimeFrame::Minute1, Adjustment::None)
+                            .await;
+                    }
+                    _ => {
+                        tokio::task::yield_now().await;
+                        ad.disconnect();
+                    }
+                }
+            }));
+        }
+        for task in tasks {
+            task.await.unwrap();
+        }
+    }
+
+    adapter.disconnect();
+    tokio::time::sleep(Duration::from_millis(40)).await;
+    assert!(
+        !metrics_rx
+            .borrow()
+            .iter()
+            .any(|m| m.id.as_str() == LONGBRIDGE_METRIC_ID)
+    );
+
+    let quote = adapter.ticker(&ctx, key).await.unwrap();
+    assert_eq!(quote.last, Decimal::new(15050, 2));
+    adapter.disconnect();
 }

@@ -1,7 +1,7 @@
 use std::{cell::RefCell, rc::Rc, sync::Arc};
 
 use i18n::{locale::Locale, translate::Translate};
-use smol_str::{SmolStr, format_smolstr};
+use smol_str::SmolStr;
 use ui::{
     app::Window,
     color::Color,
@@ -28,7 +28,6 @@ pub(crate) const TITLEBAR_WIN_BTN_W: f32 = 38.0;
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum TitleBarAction {
     ToggleWorkspaces,
-    ToggleVenues,
     OpenUpdater,
     OpenSettings,
     Minimize,
@@ -39,13 +38,10 @@ pub enum TitleBarAction {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct TitleBarState {
     pub active_workspace_name: SmolStr,
-    pub loaded_venues: usize,
-    pub total_venues: usize,
     pub update_badge: Option<SmolStr>,
     pub is_maximized: bool,
     pub macos_traffic_light_inset: Option<u16>,
     pub workspaces_open: bool,
-    pub venues_open: bool,
     pub settings_open: bool,
 }
 
@@ -61,11 +57,9 @@ pub struct TitleBar {
     #[cfg(test)]
     content_slot: NodeId,
     left_cluster: NodeId,
-    left_drag_spacer: NodeId,
-    right_drag_spacer: NodeId,
+    center_drag_spacer: NodeId,
     right_cluster: NodeId,
     workspace_trigger: NodeId,
-    venues_trigger: NodeId,
     settings_button: Option<IconButtonHandle>,
     minimize_button: Option<NodeId>,
     maximize_button: Option<NodeId>,
@@ -102,18 +96,8 @@ impl TitleBar {
             VisualStyle::default(),
         );
 
-        let left_wing = ctx.mount_box(
-            content_slot,
-            LayoutStyle::default()
-                .row()
-                .flex_grow(1.0)
-                .flex_basis(px(0.0))
-                .height_percent(1.0)
-                .align_center(),
-            VisualStyle::default(),
-        );
         let left_cluster = ctx.mount_box(
-            left_wing,
+            content_slot,
             LayoutStyle::default()
                 .row()
                 .align_center()
@@ -145,8 +129,8 @@ impl TitleBar {
             q_ws.borrow_mut().push(TitleBarAction::ToggleWorkspaces);
         });
 
-        let left_drag_spacer = ctx.mount_box(
-            left_wing,
+        let center_drag_spacer = ctx.mount_box(
+            content_slot,
             LayoutStyle::default()
                 .flex_grow(1.0)
                 .height_percent(1.0)
@@ -154,49 +138,8 @@ impl TitleBar {
             VisualStyle::default(),
         );
 
-        let center_cluster = ctx.mount_box(
-            content_slot,
-            LayoutStyle::default().row().align_center().flex_shrink(0.0),
-            VisualStyle::default(),
-        );
-        let venues_trigger = ctx.mount_box(
-            center_cluster,
-            LayoutStyle::default()
-                .row()
-                .height(ControlSize::Md.height())
-                .padding(LogicalEdges::xy(ControlSize::Md.pad_x(), px(0.0)))
-                .align_center()
-                .gap(theme.spacing.sm, px(0.0))
-                .flex_shrink(0.0),
-            trigger_surface_visual(theme, false),
-        );
-        ctx.set_cursor(venues_trigger, Cursor::Pointer);
-        ctx.set_focusable(venues_trigger, FocusPolicy::TabStop);
-        let q_venues = Rc::clone(&actions);
-        wire_click_handler(&mut ctx, venues_trigger, false, move || {
-            q_venues.borrow_mut().push(TitleBarAction::ToggleVenues);
-        });
-
-        let right_wing = ctx.mount_box(
-            content_slot,
-            LayoutStyle::default()
-                .row()
-                .flex_grow(1.0)
-                .flex_basis(px(0.0))
-                .height_percent(1.0)
-                .align_center(),
-            VisualStyle::default(),
-        );
-        let right_drag_spacer = ctx.mount_box(
-            right_wing,
-            LayoutStyle::default()
-                .flex_grow(1.0)
-                .height_percent(1.0)
-                .min_width(px(8.0)),
-            VisualStyle::default(),
-        );
         let right_cluster = ctx.mount_box(
-            right_wing,
+            content_slot,
             LayoutStyle::default()
                 .row()
                 .align_center()
@@ -211,11 +154,9 @@ impl TitleBar {
             #[cfg(test)]
             content_slot,
             left_cluster,
-            left_drag_spacer,
-            right_drag_spacer,
+            center_drag_spacer,
             right_cluster,
             workspace_trigger,
-            venues_trigger,
             settings_button: None,
             minimize_button: None,
             maximize_button: None,
@@ -295,22 +236,6 @@ impl TitleBar {
             );
             ctx.clear_children(self.workspace_trigger);
             mount_workspace_pill_contents(&mut ctx, self.workspace_trigger, theme, state);
-        }
-
-        let venues_changed = theme_changed
-            || locale_changed
-            || prev.as_ref().is_none_or(|old| {
-                old.state.loaded_venues != state.loaded_venues
-                    || old.state.total_venues != state.total_venues
-                    || old.state.venues_open != state.venues_open
-            });
-        if venues_changed {
-            ctx.set_visual_style(
-                self.venues_trigger,
-                trigger_surface_visual(theme, state.venues_open),
-            );
-            ctx.clear_children(self.venues_trigger);
-            mount_venues_trigger_contents(&mut ctx, self.venues_trigger, theme, state, tr);
         }
 
         let right_structure_changed = theme_changed
@@ -440,10 +365,6 @@ impl TitleBar {
         Some(self.workspace_trigger)
     }
 
-    pub const fn venues_trigger_node(&self) -> Option<NodeId> {
-        Some(self.venues_trigger)
-    }
-
     pub fn settings_button_node(&self) -> Option<NodeId> {
         self.settings_button.as_ref().map(IconButtonHandle::root)
     }
@@ -461,7 +382,7 @@ impl TitleBar {
     }
 
     pub fn drag_nodes(&self) -> Vec<NodeId> {
-        vec![self.left_drag_spacer, self.right_drag_spacer]
+        vec![self.center_drag_spacer]
     }
 
     pub fn compute_drag_rects(&self, window: &Window) -> Vec<[i32; 4]> {
@@ -506,59 +427,6 @@ fn mount_workspace_pill_contents(
         LayoutStyle::default().flex_shrink(1.0),
     );
     let chevron = if state.workspaces_open {
-        IconName::ChevronUp
-    } else {
-        IconName::ChevronDown
-    };
-    Icon::new(chevron)
-        .size(IconSize::Xs.px())
-        .color(p.text_muted)
-        .mount(ctx, pill);
-}
-
-fn mount_venues_trigger_contents(
-    ctx: &mut UiContext<'_>,
-    pill: NodeId,
-    theme: &Theme,
-    state: &TitleBarState,
-    tr: &Translate,
-) {
-    let p = theme.palette;
-    let dot_color = if state.loaded_venues > 0 {
-        p.success
-    } else {
-        p.text_muted
-    };
-    StatusBeacon::new(dot_color)
-        .diameter(px(8.0))
-        .radius(2.5)
-        .glow_scale(if state.loaded_venues > 0 { 0.65 } else { 0.0 })
-        .mount(ctx, pill);
-
-    let venues_title = tr
-        .try_text("window.market_participants.title")
-        .unwrap_or_else(|| SmolStr::new_static("Markets"));
-    let count = format_smolstr!("{}/{}", state.loaded_venues, state.total_venues);
-    let title_style = theme
-        .text_style(TextRole::ControlLabel, p.text_primary)
-        .with_wrap(TextWrap::NoWrap);
-    ctx.mount_text_styled(
-        pill,
-        venues_title,
-        title_style,
-        LayoutStyle::default().flex_shrink(0.0),
-    );
-    let count_style = theme
-        .text_style(TextRole::Numeric, p.text_secondary)
-        .with_wrap(TextWrap::NoWrap);
-    ctx.mount_text_styled(
-        pill,
-        count,
-        count_style,
-        LayoutStyle::default().flex_shrink(0.0),
-    );
-
-    let chevron = if state.venues_open {
         IconName::ChevronUp
     } else {
         IconName::ChevronDown

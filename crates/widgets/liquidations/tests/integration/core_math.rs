@@ -26,7 +26,7 @@ use market_model::{
     },
     venue::{
         BINANCE_SPOT, BINANCE_USD_M_PERP, CapabilityId, CapabilitySet, HYPERLIQUID_CORE_PERP,
-        OKX_SWAP, ScopeDescriptor, VenueId, VenueRoute,
+        OKX_SWAP, ScopeDescriptor, VenueId, VenueMask, VenueRoute,
     },
 };
 use parking_lot::Mutex;
@@ -54,7 +54,8 @@ use widget_liquidations::{
         StatsTimeWindow,
     },
     engine::{
-        LiquidationTier, LiquidationsEngine, MAX_RAW_ORDERS, VenueMask, normalize_order_quantities,
+        LiquidationTier, LiquidationsEngine, MAX_RAW_ORDERS, effective_filter_mask,
+        normalize_order_quantities,
     },
     format::{
         format_order_base_qty, format_order_price, format_time_ms, format_time_sec,
@@ -973,11 +974,11 @@ fn catalog_perpetual_dedup_excludes_terminal_and_non_force_order() {
         ]
     );
     assert_eq!(
-        engine.available_symbols_for_mask(VenueMask::from_selected(&[VenueId::Binance])),
+        engine.available_symbols_for_mask(effective_filter_mask(&[VenueId::Binance])),
         vec![sym("BTC/USDC:USDC"), sym("BTC/USDT:USDT")]
     );
     assert_eq!(
-        engine.available_symbols_for_mask(VenueMask::from_selected(&[VenueId::Okx])),
+        engine.available_symbols_for_mask(effective_filter_mask(&[VenueId::Okx])),
         vec![sym("BTC/USD:BTC"), sym("BTC/USDT:USDT")]
     );
     assert!(engine.is_symbol_available_for_mask("BTC/USDT:USDT", VenueMask::ALL));

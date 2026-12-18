@@ -32,10 +32,15 @@ use crate::{
     venue::{ScopeDescriptor, VenueId, VenueRoute},
 };
 
-#[derive(Default)]
 pub struct InMemoryMarketState {
     pub venue_states: AHashMap<VenueId, VenueLoadState>,
     pub credentials_needed: AHashMap<VenueId, bool>,
+    pub load_outcomes: AHashMap<VenueId, Result<(), MarketError>>,
+    pub load_catalog_fixtures: AHashMap<VenueId, (Vec<ScopeDescriptor>, Vec<ListingInfo>)>,
+    pub load_calls: Vec<VenueId>,
+    pub cancel_load_calls: Vec<VenueId>,
+    pub disconnect_calls: Vec<VenueId>,
+    pub disconnect_clears_catalog: bool,
     pub timeframes: AHashMap<VenueRoute, Vec<TimeFrame>>,
     pub adjustments: AHashMap<VenueRoute, Vec<Adjustment>>,
     pub order_book_depths: AHashMap<VenueRoute, u16>,
@@ -73,6 +78,53 @@ pub struct InMemoryMarketState {
     pub pred_series_producers: Vec<StreamProducer<Vec<PredictionSeries>>>,
     pub pred_book_producers: Vec<StreamProducer<Vec<PredictionOrderBookUpdate>>>,
     pub hl_producers: Vec<StreamProducer<HyperliquidWalletUpdate>>,
+}
+
+impl Default for InMemoryMarketState {
+    fn default() -> Self {
+        Self {
+            venue_states: AHashMap::new(),
+            credentials_needed: AHashMap::new(),
+            load_outcomes: AHashMap::new(),
+            load_catalog_fixtures: AHashMap::new(),
+            load_calls: Vec::new(),
+            cancel_load_calls: Vec::new(),
+            disconnect_calls: Vec::new(),
+            disconnect_clears_catalog: true,
+            timeframes: AHashMap::new(),
+            adjustments: AHashMap::new(),
+            order_book_depths: AHashMap::new(),
+            candles: AHashMap::new(),
+            order_books: AHashMap::new(),
+            trades: AHashMap::new(),
+            tickers: AHashMap::new(),
+            all_tickers: AHashMap::new(),
+            open_interest: AHashMap::new(),
+            top_trader_account_ratio: AHashMap::new(),
+            top_trader_position_ratio: AHashMap::new(),
+            long_short_account_ratio: AHashMap::new(),
+            taker_volume: AHashMap::new(),
+            prediction_pages: AHashMap::new(),
+            prediction_details: AHashMap::new(),
+            prediction_series: AHashMap::new(),
+            prediction_books: AHashMap::new(),
+            hl_spot_states: AHashMap::new(),
+            hl_perp_states: AHashMap::new(),
+            hl_spot_pairs: Vec::new(),
+            hl_open_orders: AHashMap::new(),
+            hl_historical_orders: AHashMap::new(),
+            hl_user_fills: AHashMap::new(),
+            hl_user_ledger: AHashMap::new(),
+            candle_producers: Vec::new(),
+            book_producers: Vec::new(),
+            trade_producers: Vec::new(),
+            force_order_producers: Vec::new(),
+            ticker_producers: Vec::new(),
+            pred_series_producers: Vec::new(),
+            pred_book_producers: Vec::new(),
+            hl_producers: Vec::new(),
+        }
+    }
 }
 
 pub struct InMemoryMarketHub {
@@ -129,6 +181,30 @@ impl InMemoryMarketHub {
             .collect();
         let _ = self.states_tx.send_replace(snap);
     }
+
+    pub fn set_venue_load_result(&self, venue: VenueId, result: Result<(), MarketError>) {
+        self.state.write().load_outcomes.insert(venue, result);
+    }
+
+    pub fn set_venue_load_fixture(
+        &self,
+        venue: VenueId,
+        scopes: Vec<ScopeDescriptor>,
+        listings: Vec<ListingInfo>,
+    ) {
+        self.state
+            .write()
+            .load_catalog_fixtures
+            .insert(venue, (scopes, listings));
+    }
+
+    pub fn take_load_calls(&self) -> Vec<VenueId> {
+        std::mem::take(&mut self.state.write().load_calls)
+    }
+
+    pub fn take_disconnect_calls(&self) -> Vec<VenueId> {
+        std::mem::take(&mut self.state.write().disconnect_calls)
+    }
 }
 
 impl VenueDirectory for InMemoryMarketHub {
@@ -160,8 +236,49 @@ impl VenueDirectory for InMemoryMarketHub {
 
     fn load(&self, venue: VenueId) -> BoxFuture<'_, Result<(), MarketError>> {
         Box::pin(async move {
-            if self.needs_credentials(venue) {
-                return Err(MarketError::CredentialsRequired(venue));
+            let (outcome, fixture) = {
+                let mut st = self.state.write();
+                st.load_calls.push(venue);
+                (
+                    st.load_outcomes.get(&venue).cloned(),
+                    st.load_catalog_fixtures.get(&venue).cloned(),
+                )
+            };
+            match outcome {
+                Some(Err(err)) => {
+                    self.set_venue_state(venue, VenueLoadState::Failed(err.clone()));
+                    return Err(err);
+                }
+                None if self.needs_credentials(venue) => {
+                    return Err(MarketError::CredentialsRequired(venue));
+                }
+                _ => {}
+            }
+            {
+                let mut guard = self.catalog.write();
+                let next_gen = guard.generation() + 1;
+                let (scopes, listings) = match fixture {
+                    Some((fixture_scopes, fixture_listings)) => {
+                        let mut scopes: Vec<ScopeDescriptor> = guard
+                            .scopes()
+                            .iter()
+                            .filter(|s| s.route.venue != venue)
+                            .cloned()
+                            .collect();
+                        scopes.extend(fixture_scopes);
+                        let mut listings: Vec<ListingInfo> = guard
+                            .listings()
+                            .iter()
+                            .filter(|l| l.key.route.venue != venue)
+                            .cloned()
+                            .collect();
+                        listings.extend(fixture_listings);
+                        (scopes, listings)
+                    }
+                    None => (guard.scopes().to_vec(), guard.listings().to_vec()),
+                };
+                *guard = Arc::new(CatalogSnapshot::new(next_gen, scopes, listings));
+                let _ = self.gen_tx.send_replace(next_gen);
             }
             self.set_venue_state(venue, VenueLoadState::Loaded);
             Ok(())
@@ -169,7 +286,37 @@ impl VenueDirectory for InMemoryMarketHub {
     }
 
     fn cancel_load(&self, venue: VenueId) {
+        self.state.write().cancel_load_calls.push(venue);
         self.set_venue_state(venue, VenueLoadState::Unloaded);
+    }
+
+    fn disconnect(&self, venue: VenueId) -> BoxFuture<'_, ()> {
+        Box::pin(async move {
+            let clears_catalog = {
+                let mut st = self.state.write();
+                st.disconnect_calls.push(venue);
+                st.disconnect_clears_catalog
+            };
+            if clears_catalog {
+                let mut guard = self.catalog.write();
+                let scopes = guard
+                    .scopes()
+                    .iter()
+                    .filter(|s| s.route.venue != venue)
+                    .cloned()
+                    .collect();
+                let listings = guard
+                    .listings()
+                    .iter()
+                    .filter(|l| l.key.route.venue != venue)
+                    .cloned()
+                    .collect();
+                let next_gen = guard.generation() + 1;
+                *guard = Arc::new(CatalogSnapshot::new(next_gen, scopes, listings));
+                let _ = self.gen_tx.send_replace(next_gen);
+            }
+            self.set_venue_state(venue, VenueLoadState::Unloaded);
+        })
     }
 }
 

@@ -6,12 +6,13 @@ use market_model::{
     instrument::{ListingKey, QuantityKind},
     market::{ForceOrder, PositionSide},
     ports::{CatalogReader, MarketDataSource},
-    venue::VenueRoute,
+    venue::{CapabilityId, VenueId, VenueMask, VenueRoute, venues_supporting},
 };
 use smol_str::{SmolStr, format_smolstr};
 use time::UtcOffset;
 use ui::{
     controls::{
+        button::ButtonTone,
         scrollbar::OverlayScrollbarHandle,
         select::{MultiSelectHandle, SelectHandle},
     },
@@ -25,21 +26,24 @@ use widget::{
     header::mount_trailing_header,
     identity::WidgetId,
     persistence::WidgetConfig,
-    services::LanguageState,
-    status::WidgetStatusState,
+    services::{LanguageState, VenueHostRequest, WidgetHost},
+    status::{
+        ACTION_CONFIGURE_CREDENTIALS, ACTION_OPEN_CONNECTION_CENTER, LocalizedText, NoticeSpec,
+        WidgetStatusState, action_connect_venue, decode_connect_venue, venue_waiting_notice,
+    },
 };
 
 use crate::{
     config::{LiquidationsConfig, LiquidationsDisplayMode, MinNotionalFilter, StatsTimeWindow},
     engine::{
         AudioCandidate, LiquidationTier, LiquidationsEngine, LiquidationsWarm, RawOrder,
-        StreamLane, StreamScrollState, VenueMask, WindowSummary, collect_perpetual_listing_keys,
-        discover_force_order_routes,
+        StreamLane, StreamScrollState, WindowSummary, collect_perpetual_listing_keys,
+        discover_force_order_routes, effective_filter_mask,
     },
     flash::{FlashCandidate, LiquidationsFlashTracker},
     format::{
         format_order_base_qty, format_order_price, format_raw_contracts, format_route_failures,
-        format_time_ms, format_usd_notional_exact, market_unloaded_notice, venue_display_name,
+        format_time_ms, format_usd_notional_exact, venue_display_name,
     },
     sound::{
         AlertToneKind, CascadeSoundThrottle, DefaultLiquidationsSoundPlayer,
@@ -97,6 +101,7 @@ pub struct LiquidationsWidget {
     active_hover: Option<HoverTarget>,
     last_host_catalog_gen: u64,
     last_catalog_gen: Option<u64>,
+    last_venue_tracker_gen: u64,
     last_time_zone: UtcOffset,
     last_stats_tick_sec: Option<i64>,
     last_status: Option<(WidgetStatusState, bool)>,
@@ -436,7 +441,7 @@ impl LiquidationsWidget {
         if !self.view.is_filter_popup_open() {
             return;
         }
-        let mask = VenueMask::from_selected(&self.config.selected_venues);
+        let mask = effective_filter_mask(&self.config.selected_venues);
         let engine = &self.engine;
         let available = engine.available_venues();
         self.view.sync_open_filter_popover(
@@ -449,11 +454,58 @@ impl LiquidationsWidget {
         );
     }
 
-    fn compute_surface_status(&self, lang: &LanguageState) -> (WidgetStatusState, bool) {
+    fn is_venue_force_order_loaded(&self, venue: VenueId) -> bool {
+        self.catalog.as_ref().is_some_and(|cat| {
+            discover_force_order_routes(&cat.snapshot())
+                .iter()
+                .any(|route| route.venue == venue)
+        })
+    }
+
+    fn unloaded_notice(&self, host: &WidgetHost) -> NoticeSpec {
+        let venues: Vec<VenueId> = if !self.config.selected_venues.is_empty() {
+            self.config.selected_venues.clone()
+        } else {
+            venues_supporting(CapabilityId::ForceOrder)
+        };
+        if venues.len() == 1 {
+            let venue = venues[0];
+            return venue_waiting_notice(
+                venue,
+                &host.venue_state(venue),
+                host.needs_credentials(venue),
+                &host.language,
+                None,
+            );
+        }
+        let tr = host.language.translate();
+        let mut spec =
+            NoticeSpec::new(LocalizedText::key("widget.common.no_venue_connected_title"))
+                .with_description(LocalizedText::key("widget.common.no_venue_connected_desc"))
+                .with_icon(Some(IconName::WifiSlash));
+        for (idx, &venue) in venues.iter().take(3).enumerate() {
+            let venue_name = host.language.text(venue.display_name_key());
+            let label = tr.format("widget.common.connect_venue", &[("venue", &venue_name)]);
+            let tone = if idx == 0 {
+                ButtonTone::Primary
+            } else {
+                ButtonTone::Secondary
+            };
+            spec = spec.with_action(
+                action_connect_venue(venue),
+                LocalizedText::literal(label),
+                tone,
+            );
+        }
+        spec
+    }
+
+    fn compute_surface_status(&self, host: &WidgetHost) -> (WidgetStatusState, bool) {
+        let lang = &host.language;
         let has_rows = !self.engine.is_raw_empty();
         if self.catalog.is_none() || self.market.is_none() || !self.has_loaded_routes {
             return (
-                WidgetStatusState::Waiting(market_unloaded_notice(lang)),
+                WidgetStatusState::Waiting(self.unloaded_notice(host)),
                 false,
             );
         }
@@ -461,7 +513,7 @@ impl LiquidationsWidget {
         if !self.has_perpetual_listings {
             if !self.has_catalog_entries {
                 return (
-                    WidgetStatusState::Waiting(market_unloaded_notice(lang)),
+                    WidgetStatusState::Waiting(self.unloaded_notice(host)),
                     false,
                 );
             }
@@ -471,10 +523,16 @@ impl LiquidationsWidget {
         let enabled_routes: Vec<(&VenueRoute, &TrackedRoute)> = self
             .routes
             .iter()
-            .filter(|(route, _)| self.engine.venue_mask().allows(route.venue))
+            .filter(|(route, _)| self.engine.venue_mask().contains(route.venue))
             .collect();
 
         if enabled_routes.is_empty() {
+            if !self.config.selected_venues.is_empty() {
+                return (
+                    WidgetStatusState::Waiting(self.unloaded_notice(host)),
+                    false,
+                );
+            }
             return (WidgetStatusState::Ready, true);
         }
 
@@ -511,7 +569,7 @@ impl LiquidationsWidget {
     }
 
     fn sync_surface_status(&mut self, ctx: &mut WidgetContext<'_>) -> bool {
-        let next = self.compute_surface_status(&ctx.host.language);
+        let next = self.compute_surface_status(ctx.host);
         let has_content = next.1;
         if self.last_status.as_ref() != Some(&next) {
             self.last_status = Some(next.clone());
@@ -1059,6 +1117,7 @@ impl Widget for LiquidationsWidget {
             active_hover: None,
             last_host_catalog_gen: ctx.host.catalog.generation(),
             last_catalog_gen: None,
+            last_venue_tracker_gen: ctx.host.venue_tracker_generation(),
             last_time_zone: ctx.host.current_time_zone(ctx.reactive),
             last_stats_tick_sec: None,
             last_status: None,
@@ -1101,6 +1160,13 @@ impl Widget for LiquidationsWidget {
 
         let mut filter_bar_dirty = catalog_dirty;
         let mut body_dirty = catalog_dirty;
+
+        let venue_gen = ctx.host.venue_tracker_generation();
+        if venue_gen != self.last_venue_tracker_gen {
+            self.last_venue_tracker_gen = venue_gen;
+            let _ = self.sync_surface_status(ctx);
+            body_dirty = true;
+        }
         let mut allow_flash = false;
         let mut snap_summary = catalog_dirty;
         let mut force_styles = false;
@@ -1263,7 +1329,7 @@ impl Widget for LiquidationsWidget {
                         if let Some(mut picker) = self.symbol_picker.take() {
                             picker.close_immediately(ctx.ui.window);
                         }
-                        let mask = VenueMask::from_selected(&self.config.selected_venues);
+                        let mask = effective_filter_mask(&self.config.selected_venues);
                         let available = self.engine.available_venues().to_vec();
                         let engine = &self.engine;
                         self.view.open_filter_popover(
@@ -1280,10 +1346,25 @@ impl Widget for LiquidationsWidget {
                     let prev_venues = self.config.selected_venues.clone();
                     self.config.selected_venues = venues;
                     self.config.normalize();
-                    let pruned = self.engine.prune_symbols_for_selected_venues(
-                        &self.config.selected_venues,
-                        &mut self.config.selected_symbols,
-                    );
+                    for &venue in &self.config.selected_venues {
+                        if !prev_venues.contains(&venue) && !self.is_venue_force_order_loaded(venue)
+                        {
+                            ctx.request_venue_action(VenueHostRequest::Connect(venue));
+                        }
+                    }
+                    let all_selected_loaded = self
+                        .config
+                        .selected_venues
+                        .iter()
+                        .all(|&v| self.is_venue_force_order_loaded(v));
+                    let pruned = if all_selected_loaded {
+                        self.engine.prune_symbols_for_selected_venues(
+                            &self.config.selected_venues,
+                            &mut self.config.selected_symbols,
+                        )
+                    } else {
+                        false
+                    };
                     if self.config.selected_venues != prev_venues || pruned {
                         ctx.mark_config_dirty();
                         if self.engine.apply_filters(
@@ -1295,6 +1376,7 @@ impl Widget for LiquidationsWidget {
                             self.flash.clear_gates();
                             body_dirty = true;
                         }
+                        let _ = self.sync_surface_status(ctx);
                         filter_bar_dirty = true;
                     }
                     self.sync_open_filter_popover(ctx);
@@ -1696,6 +1778,32 @@ impl Widget for LiquidationsWidget {
         self.last_status = None;
         self.render_body(ctx, false, true, true);
         self.sync_hover(ctx);
+    }
+
+    fn on_surface_action(&mut self, action_id: u16, ctx: &mut WidgetContext<'_>) {
+        if let Some(venue) = decode_connect_venue(action_id) {
+            ctx.request_venue_action(VenueHostRequest::Connect(venue));
+        } else if action_id == ACTION_CONFIGURE_CREDENTIALS {
+            let candidates = if !self.config.selected_venues.is_empty() {
+                self.config.selected_venues.clone()
+            } else {
+                venues_supporting(CapabilityId::ForceOrder)
+            };
+            if let Some(venue) = candidates
+                .iter()
+                .copied()
+                .find(|&v| ctx.host.needs_credentials(v))
+                .or_else(|| candidates.first().copied())
+            {
+                ctx.request_venue_action(VenueHostRequest::ConfigureCredentials(venue));
+            }
+        } else if action_id == ACTION_OPEN_CONNECTION_CENTER {
+            ctx.request_venue_action(VenueHostRequest::OpenConnectionCenter);
+        }
+    }
+
+    fn referenced_venues(&self) -> VenueMask {
+        VenueMask::from_slice(&self.config.selected_venues)
     }
 
     fn config(&self) -> Self::Config {

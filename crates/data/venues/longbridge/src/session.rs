@@ -40,7 +40,7 @@ use crate::{
 };
 
 const PUSH_CHANNEL_CAPACITY: usize = 256;
-const LONGBRIDGE_METRIC_ID: &str = "longbridge:us";
+pub(crate) const LONGBRIDGE_METRIC_ID: &str = "longbridge:us";
 
 struct TokenBucket {
     capacity: f64,
@@ -288,6 +288,11 @@ impl QuoteSession {
         let profile =
             UserQuoteProfile::from_proto(profile_resp, jiff::Timestamp::now().as_second())?;
 
+        if cancel.is_cancelled() {
+            stream.close().await;
+            return Err(MarketError::Cancelled);
+        }
+
         let (cmd_tx, cmd_rx) = mpsc::unbounded_channel();
         let session_cancel = ctx.transport.lifecycle().token().child_token();
         let next_req_id = Arc::new(AtomicU32::new(3));
@@ -522,6 +527,12 @@ async fn run_session_actor(
     mut stream: WsStream,
     mut cmd_rx: mpsc::UnboundedReceiver<SessionCmd>,
 ) {
+    if cfg.cancel.is_cancelled() {
+        cfg.ws_pool.remove_external_metric(LONGBRIDGE_METRIC_ID);
+        stream.close().await;
+        return;
+    }
+
     let mut pending: AHashMap<u32, oneshot::Sender<Result<Bytes, MarketError>>> = AHashMap::new();
     let mut subs: AHashMap<u64, PushSubscription> = AHashMap::new();
     let mut refcounts: AHashMap<(SmolStr, i32), usize> = AHashMap::new();

@@ -2633,3 +2633,103 @@ async fn endpoint_validation_transport_refusal_and_body_limit_errors() {
         Err(MarketError::Network { .. })
     ));
 }
+
+#[tokio::test]
+async fn disconnect_clears_catalog_and_resets_ws_id_without_blocking() {
+    let harness = spawn_ws_server(|path, _| match path {
+        "/api/v3/exchangeInfo" => (
+            StatusCode::OK,
+            r#"{
+                "symbols":[
+                    {"symbol":"BTCUSDT","status":"TRADING","baseAsset":"BTC","quoteAsset":"USDT","filters":[{"filterType":"PRICE_FILTER","tickSize":"0.01"},{"filterType":"LOT_SIZE","stepSize":"0.00001"}]}
+                ]
+            }"#
+            .to_owned(),
+        ),
+        "/fapi/v1/exchangeInfo" => (
+            StatusCode::OK,
+            r#"{
+                "symbols":[
+                    {"symbol":"BTCUSDT","status":"TRADING","baseAsset":"BTC","quoteAsset":"USDT","marginAsset":"USDT","contractType":"PERPETUAL","filters":[{"filterType":"PRICE_FILTER","tickSize":"0.1"},{"filterType":"LOT_SIZE","stepSize":"0.001"}]}
+                ]
+            }"#
+            .to_owned(),
+        ),
+        "/api/v3/ticker/24hr" => (
+            StatusCode::OK,
+            r#"[{"symbol":"BTCUSDT","openPrice":"50000","lastPrice":"50500","volume":"10"}]"#
+                .to_owned(),
+        ),
+        _ => (StatusCode::NOT_FOUND, String::new()),
+    })
+    .await;
+
+    let base_http = format!("http://{}", harness.addr);
+    let base_ws = format!("ws://{}", harness.addr);
+    let adapter = BinanceAdapter::with_endpoints(BinanceEndpoints {
+        spot_http: SmolStr::new(&base_http),
+        perp_http: SmolStr::new(&base_http),
+        spot_ws: SmolStr::new(&base_ws),
+        perp_ws: SmolStr::new(&base_ws),
+    });
+    let ctx = make_ctx(VenueSettings::default(), fast_reconnect());
+    let cancel = CancellationToken::new();
+
+    assert!(
+        adapter
+            .all_tickers(&ctx, spot_route())
+            .await
+            .unwrap()
+            .is_empty()
+    );
+
+    let loaded = adapter.load_catalog(&ctx, &cancel).await.unwrap();
+    assert_eq!(loaded.listings.len(), 2);
+    let tickers = adapter.all_tickers(&ctx, spot_route()).await.unwrap();
+    assert_eq!(tickers.len(), 1);
+    assert_eq!(tickers[0].listing, spot_btc());
+
+    let trade_stream = adapter.subscribe_trades(&ctx, spot_btc()).await.unwrap();
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    while tokio::time::Instant::now() < deadline {
+        if !harness.received_commands.lock().unwrap().is_empty() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    let initial_cmds = harness.received_commands.lock().unwrap().clone();
+    assert!(initial_cmds.iter().any(|(_, p)| p.contains(r#""id":1"#)));
+    drop(trade_stream);
+    tokio::time::sleep(Duration::from_millis(20)).await;
+
+    adapter.disconnect();
+    adapter.disconnect();
+
+    assert!(
+        adapter
+            .all_tickers(&ctx, spot_route())
+            .await
+            .unwrap()
+            .is_empty()
+    );
+
+    harness.received_commands.lock().unwrap().clear();
+    let trade_stream_after = adapter.subscribe_trades(&ctx, spot_btc()).await.unwrap();
+    let deadline2 = tokio::time::Instant::now() + Duration::from_secs(2);
+    while tokio::time::Instant::now() < deadline2 {
+        if !harness.received_commands.lock().unwrap().is_empty() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    let post_cmds = harness.received_commands.lock().unwrap().clone();
+    assert!(post_cmds.iter().any(|(_, p)| p.contains(r#""id":1"#)));
+    drop(trade_stream_after);
+
+    let reloaded = adapter.load_catalog(&ctx, &cancel).await.unwrap();
+    assert_eq!(reloaded.listings.len(), 2);
+    assert_eq!(
+        adapter.all_tickers(&ctx, spot_route()).await.unwrap().len(),
+        1
+    );
+}

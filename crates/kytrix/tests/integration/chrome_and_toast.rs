@@ -185,21 +185,21 @@ fn circadian_backdrop_schedule_transparent_chrome_and_floating_workspace() {
         let ws_to_stage_gap =
             stage_rect.origin.y.0 - (tb_ws_rect.origin.y.0 + tb_ws_rect.size.height.0);
         assert!((ws_to_stage_gap - tb_ws_rect.origin.x.0).abs() < 1.0);
-        let tb_venues_node = h
-            .shell
-            .titlebar()
-            .venues_trigger_node()
-            .expect("venues trigger");
-        let tb_venues_rect = win
-            .node_geometry(tb_venues_node)
-            .expect("tb venues geom")
+        let tb_content = win.children(tb_root)[0];
+        let tb_zones = win.children(tb_content);
+        assert_eq!(tb_zones.len(), 3);
+        assert_eq!(win.children(tb_zones[0]).len(), 1);
+        assert_eq!(h.shell.titlebar().drag_nodes(), vec![tb_zones[1]]);
+        let sb_right_rect = win
+            .node_geometry(h.shell.statusbar().right_slot_node())
+            .expect("sb right geom")
             .world_rect;
-        assert_eq!(
-            win.visual_style(tb_venues_node).expect("tb venues vis"),
-            shell_theme.surface_visual(ui::theme::SurfaceRole::Control)
+        assert!(
+            ((sb_right_rect.origin.x.0 + sb_right_rect.size.width.0)
+                - (1024.0 - STATUSBAR_INSET_X_PX))
+                .abs()
+                < 1.5
         );
-        assert!((tb_venues_rect.size.height.0 - tb_ws_rect.size.height.0).abs() < 1.0);
-        assert!((tb_venues_rect.origin.y.0 - tb_ws_rect.origin.y.0).abs() < 1.0);
         let expected_w = 1024.0 - WORKSPACE_INSET_X_PX * 2.0;
         let expected_h = 640.0 - TITLEBAR_HEIGHT - STATUSBAR_HEIGHT;
         assert!((stage_rect.size.width.0 - expected_w).abs() < 1.0);
@@ -392,19 +392,15 @@ fn window_controls_icon_tint_only_and_overlay_titlebar_dismiss() {
     assert!(!h.shell.has_blocking_overlay());
     h.step_ms(180.0);
 
-    let venues_trigger = h
-        .shell
-        .titlebar()
-        .venues_trigger_node()
-        .expect("venues trigger");
-    h.click_node(venues_trigger);
+    let conn_trigger = h.shell.statusbar().right_slot_node();
+    h.click_node(conn_trigger);
     h.step_ms(16.0);
-    assert!(h.shell.venues_popover().is_open());
+    assert!(h.shell.statusbar().connection_popover_open());
     assert!(h.shell.has_blocking_overlay());
 
     h.click_point(titlebar_blank);
     h.step_ms(16.0);
-    assert!(!h.shell.venues_popover().is_open());
+    assert!(!h.shell.statusbar().connection_popover_open());
     assert!(!h.shell.has_blocking_overlay());
     h.step_ms(180.0);
 

@@ -9,7 +9,7 @@ use market_model::{
     market::{ForceOrder, PositionSide},
     venue::{
         BINANCE_SPOT, BINANCE_USD_M_PERP, CapabilityId, CapabilitySet, HYPERLIQUID_CORE_PERP,
-        OKX_SWAP, ScopeDescriptor, VenueId, VenueRoute,
+        OKX_SWAP, ScopeDescriptor, VenueId, VenueMask, VenueRoute,
     },
 };
 use smol_str::{SmolStr, format_smolstr};
@@ -73,17 +73,17 @@ fn spot_listing(route: &VenueRoute, base: &str, quote: &str) -> ListingInfo {
 
 #[test]
 fn venue_mask_from_selected_and_intersects() {
-    assert_eq!(VenueMask::from_selected(&[]), VenueMask::ALL);
-    let binance_only = VenueMask::from_selected(&[VenueId::Binance]);
-    assert!(binance_only.allows(VenueId::Binance));
-    assert!(!binance_only.allows(VenueId::Okx));
+    assert_eq!(effective_filter_mask(&[]), VenueMask::ALL);
+    let binance_only = effective_filter_mask(&[VenueId::Binance]);
+    assert!(binance_only.contains(VenueId::Binance));
+    assert!(!binance_only.contains(VenueId::Okx));
 
-    let okx_only = VenueMask::from_selected(&[VenueId::Okx]);
-    assert!(!binance_only.intersects(okx_only));
+    let okx_only = effective_filter_mask(&[VenueId::Okx]);
+    assert!(binance_only.intersection(okx_only).is_empty());
 
-    let both = VenueMask::from_selected(&[VenueId::Binance, VenueId::Okx]);
-    assert!(both.intersects(binance_only));
-    assert!(both.intersects(okx_only));
+    let both = effective_filter_mask(&[VenueId::Binance, VenueId::Okx]);
+    assert!(!both.intersection(binance_only).is_empty());
+    assert!(!both.intersection(okx_only).is_empty());
 }
 
 #[test]
@@ -150,7 +150,7 @@ fn reconcile_catalog_dedup_excludes_terminal_spot_and_non_force_order() {
         ]
     );
     assert_eq!(
-        engine.available_symbols_for_mask(VenueMask::from_selected(&[VenueId::Binance])),
+        engine.available_symbols_for_mask(effective_filter_mask(&[VenueId::Binance])),
         vec![
             SmolStr::new_static("BTC/USDC:USDC"),
             SmolStr::new_static("BTC/USDT:USDT"),
@@ -158,23 +158,19 @@ fn reconcile_catalog_dedup_excludes_terminal_spot_and_non_force_order() {
         ]
     );
     assert_eq!(
-        engine.available_symbols_for_mask(VenueMask::from_selected(&[VenueId::Okx])),
+        engine.available_symbols_for_mask(effective_filter_mask(&[VenueId::Okx])),
         vec![
             SmolStr::new_static("BTC/USDT:USDT"),
             SmolStr::new_static("SOL/USDT:USDT"),
         ]
     );
     assert!(
-        engine.is_symbol_available_for_mask(
-            "BTC/USDT:USDT",
-            VenueMask::from_selected(&[VenueId::Okx])
-        )
+        engine
+            .is_symbol_available_for_mask("BTC/USDT:USDT", effective_filter_mask(&[VenueId::Okx]))
     );
     assert!(
-        !engine.is_symbol_available_for_mask(
-            "ETH/USDT:USDT",
-            VenueMask::from_selected(&[VenueId::Okx])
-        )
+        !engine
+            .is_symbol_available_for_mask("ETH/USDT:USDT", effective_filter_mask(&[VenueId::Okx]))
     );
     assert!(!engine.is_symbol_available_for_mask("HYPE/USDC:USDC", VenueMask::ALL));
     assert!(!engine.is_symbol_available_for_mask("OLD/USDT:USDT", VenueMask::ALL));

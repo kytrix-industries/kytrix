@@ -7,7 +7,7 @@ use market_model::{
     error::MarketError,
     instrument::{CatalogSnapshot, InstrumentKind, ListingKey},
     market::Ticker,
-    venue::CapabilityId,
+    venue::{VenueId, VenueMask},
 };
 use smol_str::{SmolStr, format_smolstr};
 use thiserror::Error;
@@ -415,13 +415,6 @@ pub struct BatchApplyOutcome {
     pub reprojected: bool,
 }
 
-pub fn has_any_loaded_ticker_route(snapshot: &CatalogSnapshot) -> bool {
-    snapshot
-        .scopes()
-        .iter()
-        .any(|scope| scope.capabilities.contains(CapabilityId::Tickers))
-}
-
 pub struct WatchlistEngine {
     universe: Vec<Option<UniverseEntry>>,
     free_ids: Vec<UniverseId>,
@@ -652,13 +645,37 @@ impl WatchlistEngine {
         self.iter_universe().any(|e| e.route_loaded)
     }
 
-    pub fn first_entry_key(&self) -> Option<&ListingKey> {
-        self.active_list()
-            .entries
-            .first()
-            .and_then(|&id| self.entry(id))
-            .or_else(|| self.iter_universe().next())
-            .map(|e| &e.key)
+    pub fn referenced_venues(&self) -> VenueMask {
+        let mut mask = VenueMask::EMPTY;
+        for entry in self.iter_universe() {
+            mask.insert(entry.key.route.venue);
+        }
+        mask
+    }
+
+    pub fn distinct_referenced_venues(&self, limit: usize) -> Vec<VenueId> {
+        let mut out = Vec::with_capacity(limit.min(VenueId::ALL.len()));
+        for &id in &self.active_list().entries {
+            if let Some(entry) = self.entry(id) {
+                let venue = entry.key.route.venue;
+                if !out.contains(&venue) {
+                    out.push(venue);
+                    if out.len() >= limit {
+                        return out;
+                    }
+                }
+            }
+        }
+        for entry in self.iter_universe() {
+            let venue = entry.key.route.venue;
+            if !out.contains(&venue) {
+                out.push(venue);
+                if out.len() >= limit {
+                    break;
+                }
+            }
+        }
+        out
     }
 
     pub fn reconcile_catalog(

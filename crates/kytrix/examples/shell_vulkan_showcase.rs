@@ -740,7 +740,7 @@ fn main() {
             updated_at,
         },
         WsConnectionMetrics {
-            id: SmolStr::new_static("hl:perp"),
+            id: SmolStr::new_static("hyperliquid:perp"),
             label: SmolStr::new_static("Hyperliquid"),
             short_label: SmolStr::new_static("HL"),
             scope: SmolStr::new_static("perp"),
@@ -870,6 +870,17 @@ fn main() {
         step_and_render(&mut shell, &mut headless, win_id, 16.6);
     }
 
+    shell.statusbar_mut().toggle_connection_popover();
+    for _ in 0..10 {
+        step_and_render(&mut shell, &mut headless, win_id, 16.6);
+    }
+    save(&mut headless, "kytrix_connection_center_dark.png");
+
+    shell.statusbar_mut().close_popovers();
+    for _ in 0..10 {
+        step_and_render(&mut shell, &mut headless, win_id, 16.6);
+    }
+
     shell.settings_modal_mut().open(SettingsPageId::Appearance);
     for _ in 0..6 {
         step_and_render(&mut shell, &mut headless, win_id, 16.6);
@@ -927,7 +938,7 @@ fn main() {
 
     shell.shutdown();
     println!(
-        "Rendered 5 Vulkan kytrix shell showcase PNGs into {}",
+        "Rendered 6 Vulkan kytrix shell showcase PNGs into {}",
         out_dir.display()
     );
 }

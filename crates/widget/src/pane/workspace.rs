@@ -1,6 +1,7 @@
 use std::{cell::RefCell, rc::Rc, sync::Arc};
 
 use ahash::AHashMap;
+use market_model::venue::VenueMask;
 use smol_str::SmolStr;
 use ui::{
     app::Window,
@@ -91,7 +92,7 @@ struct PaneRuntime {
     instance_id: WidgetInstanceId,
     follow_group: Option<FollowGroup>,
     retry_requested: Rc<RefCell<bool>>,
-    action_requested: Rc<RefCell<bool>>,
+    action_requested: Rc<RefCell<Vec<u16>>>,
 }
 
 impl PaneRuntime {
@@ -577,6 +578,24 @@ impl WorkspaceStage {
 
     pub fn pane_follow_group(&self, pane_id: &PaneId) -> Option<FollowGroup> {
         self.panes.get(pane_id).and_then(|p| p.follow_group)
+    }
+
+    pub fn referenced_venues(&self) -> VenueMask {
+        let mut mask = VenueMask::EMPTY;
+        for pane in self.panes.values() {
+            if let Some(widget) = &pane.widget {
+                mask |= widget.referenced_venues();
+            }
+        }
+        mask
+    }
+
+    pub fn trigger_surface_action(&self, pane_id: &PaneId, action_id: u16) -> bool {
+        let Some(pane) = self.panes.get(pane_id) else {
+            return false;
+        };
+        pane.action_requested.borrow_mut().push(action_id);
+        true
     }
 
     pub fn pane_widget_ref<T: 'static>(&self, pane_id: &PaneId) -> Option<&T> {
@@ -2674,10 +2693,10 @@ impl WorkspaceStage {
 
         let pane_ids: Vec<PaneId> = self.panes.keys().cloned().collect();
         for pid in pane_ids {
-            let (retry, action) = self.panes.get(&pid).map_or((false, false), |p| {
+            let (retry, action_ids) = self.panes.get(&pid).map_or((false, Vec::new()), |p| {
                 (
                     std::mem::replace(&mut *p.retry_requested.borrow_mut(), false),
-                    std::mem::replace(&mut *p.action_requested.borrow_mut(), false),
+                    std::mem::take(&mut *p.action_requested.borrow_mut()),
                 )
             });
             let mut outbox = WidgetOutbox::default();
@@ -2700,8 +2719,8 @@ impl WorkspaceStage {
                 if retry {
                     widget.retry(&mut ctx);
                 }
-                if action {
-                    widget.on_surface_action(&mut ctx);
+                for action_id in action_ids {
+                    widget.on_surface_action(action_id, &mut ctx);
                 }
                 widget.poll_async(&mut ctx);
             }
@@ -2956,7 +2975,7 @@ impl WorkspaceStage {
         };
 
         let retry_requested = Rc::new(RefCell::new(false));
-        let action_requested = Rc::new(RefCell::new(false));
+        let action_requested = Rc::new(RefCell::new(Vec::new()));
         let mut surface = {
             let mut ui = UiContext::new(env.window, Arc::clone(&theme));
             let mut s = WidgetSurface::mount(&mut ui, chrome.body_slot);
@@ -2964,9 +2983,9 @@ impl WorkspaceStage {
             s.set_retry_handler(Some(Rc::new(move || {
                 *flag.borrow_mut() = true;
             })));
-            let action_flag = Rc::clone(&action_requested);
-            s.set_action_handler(Some(Rc::new(move || {
-                *action_flag.borrow_mut() = true;
+            let action_queue = Rc::clone(&action_requested);
+            s.set_action_handler(Some(Rc::new(move |action_id| {
+                action_queue.borrow_mut().push(action_id);
             })));
             s
         };
@@ -4181,6 +4200,10 @@ impl WorkspaceManager {
 
     pub fn warm_cache_mut(&mut self) -> &mut WorkspaceWarmCache {
         &mut self.warm_cache
+    }
+
+    pub fn active_referenced_venues(&self) -> VenueMask {
+        self.active_stage.referenced_venues()
     }
 
     pub fn snapshot_document(&mut self) -> WorkspacesDocument {

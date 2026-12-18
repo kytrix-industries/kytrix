@@ -4,7 +4,7 @@ use market_model::{
     instrument::InstrumentSelection,
     market::StatisticsTimeFrame,
     ports::{CatalogReader, MarketDataSource},
-    venue::venues_supporting,
+    venue::{VenueId, VenueMask, VenueRoute, venues_supporting},
 };
 use smol_str::{SmolStr, format_smolstr};
 use time::UtcOffset;
@@ -30,7 +30,10 @@ use widget::{
     },
     persistence::{TabId, WidgetConfigSchemaVersion},
     services::WidgetHost,
-    status::{FailureSpec, LocalizedText, NoticeSpec, WidgetStatusState},
+    status::{
+        ACTION_SELECT_INSTRUMENT, FailureSpec, LocalizedText, NoticeSpec, WidgetStatusState,
+        venue_waiting_notice,
+    },
     tab_strip::PaneTabStrip,
 };
 
@@ -181,7 +184,7 @@ impl DirtyFlags {
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum WaitingKind {
     SelectInstrument,
-    MarketUnloaded { venue: SmolStr, scope: SmolStr },
+    MarketUnloaded { venue: VenueId },
     Connecting,
     Loading,
     NoData,
@@ -219,6 +222,7 @@ struct PerpetualMetricsBody<M: PerpetualMetric> {
     waiting_kind: Option<WaitingKind>,
     last_error: Option<StatisticsError>,
     seen_catalog_gen: u64,
+    seen_venue_tracker_gen: u64,
     last_time_zone: UtcOffset,
     last_pane_width: f32,
     last_plot_size: LogicalSize,
@@ -419,8 +423,12 @@ impl<M: PerpetualMetric> Widget for PerpetualMetricsWidget<M> {
         self.tabs.retry(&mut self.body, ctx);
     }
 
-    fn on_surface_action(&mut self, ctx: &mut WidgetContext<'_>) {
-        self.tabs.on_surface_action(&mut self.body, ctx);
+    fn on_surface_action(&mut self, action_id: u16, ctx: &mut WidgetContext<'_>) {
+        self.tabs.on_surface_action(action_id, &mut self.body, ctx);
+    }
+
+    fn referenced_venues(&self) -> VenueMask {
+        self.tabs.referenced_venues()
     }
 
     fn on_theme_or_locale(&mut self, ctx: &mut WidgetContext<'_>) {
@@ -507,6 +515,7 @@ impl<M: PerpetualMetric> PerpetualMetricsBody<M> {
             waiting_kind: None,
             last_error: None,
             seen_catalog_gen: combined_catalog_gen(ctx),
+            seen_venue_tracker_gen: ctx.host.venue_tracker_generation(),
             last_time_zone: ctx.host.current_time_zone(ctx.reactive),
             last_pane_width: pane_w,
             last_plot_size: est_plot,
@@ -698,25 +707,29 @@ impl<M: PerpetualMetric> PerpetualMetricsBody<M> {
                 ))
                 .with_description(LocalizedText::literal(desc))
                 .with_icon(Some(M::ICON))
-                .with_action(LocalizedText::key(
-                    "widget.perpetual_metrics.select_instrument",
-                ));
+                .with_primary_action(
+                    ACTION_SELECT_INSTRUMENT,
+                    LocalizedText::key("widget.perpetual_metrics.select_instrument"),
+                );
                 self.waiting_kind = Some(kind);
                 self.last_error = None;
                 tab.status = WidgetStatusState::Waiting(notice);
                 tab.has_content = false;
                 ctx.set_status(tab.status.clone(), false);
             }
-            WaitingKind::MarketUnloaded { venue, scope } => {
-                let desc = i18n::t!(
-                    ctx.host.language.translate(),
-                    "error.market_participants.venue_not_loaded",
-                    venue = venue,
-                    scope = scope
+            WaitingKind::MarketUnloaded { venue } => {
+                let state = ctx.host.venue_state(*venue);
+                let needs_creds = ctx.host.needs_credentials(*venue);
+                let notice = venue_waiting_notice(
+                    *venue,
+                    &state,
+                    needs_creds,
+                    &ctx.host.language,
+                    Some((
+                        ACTION_SELECT_INSTRUMENT,
+                        LocalizedText::key("widget.common.switch_instrument"),
+                    )),
                 );
-                let notice = NoticeSpec::new(LocalizedText::key("common.market_participants"))
-                    .with_description(LocalizedText::literal(desc))
-                    .with_icon(Some(IconName::Info));
                 self.waiting_kind = Some(kind);
                 self.last_error = None;
                 tab.status = WidgetStatusState::Waiting(notice);
@@ -980,12 +993,19 @@ impl<M: PerpetualMetric> InstrumentTabBehavior for PerpetualMetricsBody<M> {
         {
             return false;
         }
+        let static_supports = market_model::venue::venue_descriptor(selection.listing.route.venue)
+            .scopes
+            .iter()
+            .any(|s| {
+                s.scope == selection.listing.route.scope.as_str()
+                    && s.capabilities.contains(capability.required_capability)
+            });
         let Some(catalog) = ctx.host.service::<dyn CatalogReader>() else {
-            return false;
+            return static_supports;
         };
         let snapshot = catalog.snapshot();
         let Some(scope) = snapshot.scope(&selection.listing.route) else {
-            return false;
+            return static_supports;
         };
         if !scope.capabilities.contains(capability.required_capability) {
             return false;
@@ -1029,6 +1049,7 @@ impl<M: PerpetualMetric> InstrumentTabBehavior for PerpetualMetricsBody<M> {
         self.waiting_kind = None;
         self.last_error = None;
         self.seen_catalog_gen = combined_catalog_gen(ctx);
+        self.seen_venue_tracker_gen = ctx.host.venue_tracker_generation();
         self.last_time_zone = ctx.host.current_time_zone(ctx.reactive);
 
         let mut config_changed = self.sanitized_dirty.replace(false);
@@ -1113,8 +1134,17 @@ impl<M: PerpetualMetric> InstrumentTabBehavior for PerpetualMetricsBody<M> {
                     tab.config.show_price_overlay,
                 );
             }
-            Err(StatisticsError::MarketUnloaded { venue, scope }) => {
-                self.set_waiting(tab, WaitingKind::MarketUnloaded { venue, scope }, ctx);
+            Err(StatisticsError::MarketUnloaded { .. }) => {
+                self.store = None;
+                self.prices = None;
+                self.last_base_scene = None;
+                self.set_waiting(
+                    tab,
+                    WaitingKind::MarketUnloaded {
+                        venue: selection.listing.route.venue,
+                    },
+                    ctx,
+                );
                 self.sync_toolbar_in_place(tab, ctx);
                 self.view.sync_status_overlay(
                     &mut ctx.ui,
@@ -1170,13 +1200,26 @@ impl<M: PerpetualMetric> InstrumentTabBehavior for PerpetualMetricsBody<M> {
         }
 
         let catalog_gen = combined_catalog_gen(ctx);
-        if catalog_gen != self.seen_catalog_gen {
+        let venue_gen = ctx.host.venue_tracker_generation();
+        let catalog_changed = catalog_gen != self.seen_catalog_gen;
+        let venue_changed = venue_gen != self.seen_venue_tracker_gen;
+        if catalog_changed || venue_changed {
             self.seen_catalog_gen = catalog_gen;
-            if matches!(self.waiting_kind, Some(WaitingKind::MarketUnloaded { .. }))
-                && active_tab.selection.is_some()
-            {
-                self.activate_tab(active_tab, ctx);
-                return;
+            self.seen_venue_tracker_gen = venue_gen;
+            if let Some(sel) = active_tab.selection.as_ref() {
+                let venue = sel.listing.route.venue;
+                if matches!(self.waiting_kind, Some(WaitingKind::MarketUnloaded { .. })) {
+                    if catalog_changed && is_route_loaded(ctx, &sel.listing.route) {
+                        self.activate_tab(active_tab, ctx);
+                        return;
+                    }
+                    if venue_changed {
+                        self.set_waiting(active_tab, WaitingKind::MarketUnloaded { venue }, ctx);
+                    }
+                } else if catalog_changed && !is_route_loaded(ctx, &sel.listing.route) {
+                    self.activate_tab(active_tab, ctx);
+                    return;
+                }
             }
         }
 
@@ -1493,12 +1536,22 @@ impl<M: PerpetualMetric> InstrumentTabBehavior for PerpetualMetricsBody<M> {
                     dirty.insert(DirtyFlags::TOOLBAR);
                     dirty.insert(DirtyFlags::STATUS_OVERLAY);
                     match err {
-                        StatisticsError::MarketUnloaded { venue, scope } => {
-                            self.set_waiting(
-                                active_tab,
-                                WaitingKind::MarketUnloaded { venue, scope },
-                                ctx,
-                            );
+                        StatisticsError::MarketUnloaded { .. } => {
+                            if let Some(sel) = active_tab.selection.as_ref() {
+                                let venue = sel.listing.route.venue;
+                                self.streams.stop_all();
+                                self.channel.advance_epoch();
+                                self.poll_commands = None;
+                                self.store = None;
+                                self.prices = None;
+                                self.last_base_scene = None;
+                                self.view.clear_chart_surface(ctx.ui.window);
+                                self.set_waiting(
+                                    active_tab,
+                                    WaitingKind::MarketUnloaded { venue },
+                                    ctx,
+                                );
+                            }
                         }
                         other => {
                             self.set_error(active_tab, other, ctx);
@@ -1584,6 +1637,12 @@ fn combined_catalog_gen(ctx: &WidgetContext<'_>) -> u64 {
         .service::<dyn CatalogReader>()
         .map_or(0, |catalog| catalog.snapshot().generation());
     host_gen ^ reader_gen.rotate_left(17)
+}
+
+fn is_route_loaded(ctx: &WidgetContext<'_>, route: &VenueRoute) -> bool {
+    ctx.host
+        .service::<dyn CatalogReader>()
+        .is_some_and(|catalog| catalog.snapshot().is_route_loaded(route))
 }
 
 fn strip_html_tags(input: &str) -> SmolStr {

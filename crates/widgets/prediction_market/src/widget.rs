@@ -8,12 +8,10 @@ use ahash::AHashMap;
 use data_core::decimal::Decimal;
 use i18n::locale::Locale;
 use market_model::{
+    instrument::{InstrumentKind, InstrumentSelection, ListingKey},
     ports::{CatalogReader, MarketDataSource},
-    prediction::{
-        PredictionEventRef, PredictionEventsPage, PredictionLegRef, PredictionOrderBook,
-        PredictionRange,
-    },
-    venue::VenueId,
+    prediction::{PredictionEventRef, PredictionLegRef, PredictionOrderBook, PredictionRange},
+    venue::{CapabilityId, VenueId, VenueMask},
 };
 use smol_str::{SmolStr, format_smolstr};
 use time::UtcOffset;
@@ -38,13 +36,20 @@ use ui::{
     tree::NodeId,
 };
 use widget::{
-    async_bridge::{KeyedRpcRunner, StreamScope, WidgetChannel},
+    async_bridge::{StreamScope, WidgetChannel},
     contract::{Widget, WidgetContext, WidgetInit},
-    descriptor::{InstrumentRole, WidgetCategory, WidgetDescriptor},
+    descriptor::{
+        InstrumentCapabilitySpec, InstrumentKindFilter, InstrumentRole, WidgetCategory,
+        WidgetDescriptor,
+    },
     header::{PaneHeaderSlots, mount_split_header},
     identity::WidgetId,
     persistence::WidgetConfigSchemaVersion,
-    status::WidgetStatusState,
+    services::{InstrumentPickerPurpose, InstrumentPickerRequest, PickerHandle, VenueHostRequest},
+    status::{
+        ACTION_CONFIGURE_CREDENTIALS, ACTION_OPEN_CONNECTION_CENTER, ACTION_SELECT_INSTRUMENT,
+        LocalizedText, WidgetStatusState, decode_connect_venue, venue_waiting_notice,
+    },
 };
 
 use crate::{
@@ -53,19 +58,13 @@ use crate::{
     config::{
         MAX_ORDER_BOOK_RATIO, MIN_ORDER_BOOK_RATIO, PredictionMarketConfig, clamp_order_book_ratio,
     },
-    dialog::{
-        DialogAction, DialogActionQueue, PredictionEventDialog, clear_children_and_cache,
-        clear_layout_cache_recursive,
-    },
     model::{
         PredictionBookError, PredictionMarketError, PredictionMarketSnapshot, PredictionMarketWarm,
-        PredictionOrderBookTarget, market_not_loaded_notice, range_id, range_label,
-        select_event_notice, truncate_chars,
+        PredictionOrderBookTarget, range_id, range_label, select_event_notice, truncate_chars,
     },
     service::{
-        BookEvent, DialogRpcSlot, SeriesEvent, StreamSlot, fetch_events_page, is_route_loaded,
-        loaded_event_venues, run_order_book_stream, run_series_stream, supported_event_venues,
-        supports_order_book,
+        BookEvent, SeriesEvent, StreamSlot, is_route_loaded, run_order_book_stream,
+        run_series_stream, supports_order_book,
     },
 };
 
@@ -81,7 +80,7 @@ const NARROW_BREAKPOINT: f32 = 540.0;
 
 #[derive(Clone, Debug)]
 enum WidgetAction {
-    OpenEventDialog,
+    OpenEventPicker,
     SelectRange(usize),
     SelectMarketGroup(usize),
     SelectMarket(usize),
@@ -121,7 +120,7 @@ struct DirtyFlags {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum WaitingState {
-    MarketUnloaded(Vec<VenueId>),
+    MarketUnloaded(VenueId),
     SelectEvent,
 }
 
@@ -146,7 +145,6 @@ pub struct PredictionMarketWidget {
     series_channel: WidgetChannel<SeriesEvent>,
     book_channel: WidgetChannel<BookEvent>,
     streams: StreamScope<StreamSlot>,
-    dialog_rpc: KeyedRpcRunner<DialogRpcSlot, Result<PredictionEventsPage, PredictionMarketError>>,
     revisions: Arc<AtomicU64>,
     snapshot: Option<Arc<PredictionMarketSnapshot>>,
     series_error: Option<PredictionMarketError>,
@@ -163,10 +161,11 @@ pub struct PredictionMarketWidget {
     book_scroll_offset: usize,
     pointer_local_x: Option<f32>,
     split_drag: Option<SplitDragState>,
-    dialog: Option<PredictionEventDialog>,
+    active_picker: Option<PickerHandle>,
+    pending_pick: Rc<RefCell<Option<InstrumentSelection>>>,
     actions: WidgetActionQueue,
-    dialog_actions: DialogActionQueue,
     seen_catalog_gen: u64,
+    seen_venue_tracker_gen: u64,
     last_language: Locale,
     last_time_zone: UtcOffset,
     last_viewport: LogicalSize,
@@ -194,7 +193,6 @@ impl Widget for PredictionMarketWidget {
         let normalized = config.normalize();
 
         let actions: WidgetActionQueue = Rc::new(RefCell::new(Vec::with_capacity(8)));
-        let dialog_actions: DialogActionQueue = Rc::new(RefCell::new(Vec::with_capacity(8)));
 
         let palette = ctx.ui.theme.palette;
         let body_root = ctx.ui.mount_box(
@@ -416,7 +414,6 @@ impl Widget for PredictionMarketWidget {
             series_channel: WidgetChannel::new(64, ctx.host.dispatcher.clone()),
             book_channel: WidgetChannel::new(128, ctx.host.dispatcher.clone()),
             streams: StreamScope::new(ctx.host.runtime.clone()),
-            dialog_rpc: KeyedRpcRunner::new(ctx.host.runtime.clone(), ctx.host.dispatcher.clone()),
             revisions: Arc::new(AtomicU64::new(0)),
             snapshot: None,
             series_error: None,
@@ -433,10 +430,11 @@ impl Widget for PredictionMarketWidget {
             book_scroll_offset: 0,
             pointer_local_x: None,
             split_drag: None,
-            dialog: None,
+            active_picker: None,
+            pending_pick: Rc::new(RefCell::new(None)),
             actions,
-            dialog_actions,
             seen_catalog_gen: combined_catalog_gen(ctx),
+            seen_venue_tracker_gen: ctx.host.venue_tracker_generation(),
             last_language: ctx.host.language.current(),
             last_time_zone: ctx.host.current_time_zone(ctx.reactive),
             last_viewport: ctx.ui.window.viewport(),
@@ -477,13 +475,31 @@ impl Widget for PredictionMarketWidget {
             ctx.mark_config_dirty();
         }
 
+        if self.drain_pending_pick(ctx) {
+            return;
+        }
+
         let catalog_gen = combined_catalog_gen(ctx);
-        if catalog_gen != self.seen_catalog_gen {
+        let venue_gen = ctx.host.venue_tracker_generation();
+        let catalog_changed = catalog_gen != self.seen_catalog_gen;
+        let venue_changed = venue_gen != self.seen_venue_tracker_gen;
+        if catalog_changed || venue_changed {
             self.seen_catalog_gen = catalog_gen;
-            let waiting_unloaded = matches!(self.waiting, Some(WaitingState::MarketUnloaded(_)));
-            if waiting_unloaded || !self.has_loaded_prediction_route(ctx) {
-                self.start_for_current_state(ctx, false);
-                return;
+            self.seen_venue_tracker_gen = venue_gen;
+            if let Some(event_ref) = self.config.event.as_ref() {
+                let route_loaded = self.is_event_route_loaded(event_ref, ctx);
+                if matches!(self.waiting, Some(WaitingState::MarketUnloaded(_))) {
+                    if catalog_changed && route_loaded {
+                        self.start_for_current_state(ctx, false);
+                        return;
+                    }
+                    if venue_changed {
+                        self.sync_status_surface(ctx);
+                    }
+                } else if catalog_changed && !route_loaded {
+                    self.start_for_current_state(ctx, false);
+                    return;
+                }
             }
         }
 
@@ -498,16 +514,14 @@ impl Widget for PredictionMarketWidget {
             ..Default::default()
         };
 
-        self.drain_dialog_rpc();
-        if self.drain_dialog_actions(ctx) {
-            return;
-        }
-
         let queued: Vec<WidgetAction> = self.actions.borrow_mut().drain(..).collect();
         for action in queued {
             match action {
-                WidgetAction::OpenEventDialog => {
-                    self.open_event_dialog(ctx);
+                WidgetAction::OpenEventPicker => {
+                    self.open_event_picker(ctx);
+                    if self.snapshot.is_none() && self.waiting.is_some() {
+                        return;
+                    }
                 }
                 WidgetAction::SelectRange(idx) => {
                     if let Some(&range) = PredictionRange::ALL.get(idx)
@@ -727,17 +741,20 @@ impl Widget for PredictionMarketWidget {
                     dirty.status = true;
                 }
                 SeriesEvent::Error(error) => {
-                    if let PredictionMarketError::MarketUnloaded { venues } = error {
-                        self.streams.stop_all();
-                        self.snapshot = None;
-                        self.clear_book_state();
-                        self.waiting = Some(WaitingState::MarketUnloaded(venues));
-                        self.series_error = None;
-                        dirty.toolbar = true;
-                        dirty.market_bar = true;
-                        dirty.legend = true;
-                        dirty.split_layout = true;
-                        dirty.status = true;
+                    if let PredictionMarketError::MarketUnloaded { .. } = error {
+                        if let Some(venue) = self.config.event.as_ref().map(|e| e.route.venue) {
+                            self.streams.stop_all();
+                            self.snapshot = None;
+                            self.clear_book_state();
+                            self.waiting = Some(WaitingState::MarketUnloaded(venue));
+                            self.series_error = None;
+                            dirty.toolbar = true;
+                            dirty.market_bar = true;
+                            dirty.legend = true;
+                            dirty.chart = true;
+                            dirty.split_layout = true;
+                            dirty.status = true;
+                        }
                     } else {
                         self.series_error = Some(error);
                         dirty.status = true;
@@ -841,18 +858,37 @@ impl Widget for PredictionMarketWidget {
         if dirty.book_body {
             self.render_book_content(ctx, dirty.book_live_flash);
         }
-        if let Some(dialog) = self.dialog.as_mut() {
-            dialog.sync_ui(
-                &mut ctx.ui,
-                &self.dialog_actions,
-                &ctx.host.dispatcher,
-                &ctx.host.language,
-            );
-        }
     }
 
     fn retry(&mut self, ctx: &mut WidgetContext<'_>) {
         self.start_for_current_state(ctx, self.snapshot.is_some());
+    }
+
+    fn on_surface_action(&mut self, action_id: u16, ctx: &mut WidgetContext<'_>) {
+        if action_id == ACTION_SELECT_INSTRUMENT {
+            self.open_event_picker(ctx);
+            return;
+        }
+        if let Some(venue) = decode_connect_venue(action_id) {
+            ctx.request_venue_action(VenueHostRequest::Connect(venue));
+            return;
+        }
+        if action_id == ACTION_CONFIGURE_CREDENTIALS {
+            if let Some(event) = &self.config.event {
+                ctx.request_venue_action(VenueHostRequest::ConfigureCredentials(event.route.venue));
+            }
+            return;
+        }
+        if action_id == ACTION_OPEN_CONNECTION_CENTER {
+            ctx.request_venue_action(VenueHostRequest::OpenConnectionCenter);
+        }
+    }
+
+    fn referenced_venues(&self) -> VenueMask {
+        self.config
+            .event
+            .as_ref()
+            .map_or(VenueMask::EMPTY, |e| VenueMask::single(e.route.venue))
     }
 
     fn on_theme_or_locale(&mut self, ctx: &mut WidgetContext<'_>) {
@@ -866,15 +902,6 @@ impl Widget for PredictionMarketWidget {
         self.render_legend(ctx);
         self.render_chart(ctx);
         self.render_book_content(ctx, false);
-        if let Some(dialog) = self.dialog.as_mut() {
-            dialog.mark_presentation_dirty();
-            dialog.sync_ui(
-                &mut ctx.ui,
-                &self.dialog_actions,
-                &ctx.host.dispatcher,
-                &ctx.host.language,
-            );
-        }
     }
 
     fn config(&self) -> Self::Config {
@@ -896,32 +923,29 @@ impl Widget for PredictionMarketWidget {
     }
 
     fn unmount(&mut self, ctx: &mut WidgetContext<'_>) {
+        self.active_picker.take();
         self.streams.stop_all();
-        self.dialog_rpc.cancel_all();
         self.series_channel.advance_epoch();
         self.book_channel.advance_epoch();
         clear_children_and_cache(&mut ctx.ui, self.header_slot);
         clear_children_and_cache(&mut ctx.ui, self.market_bar);
         clear_children_and_cache(&mut ctx.ui, self.book_header_bar);
-        if let Some(mut dialog) = self.dialog.take() {
-            dialog.close(&mut ctx.ui);
-        }
         self.split_drag = None;
     }
 }
 
 impl PredictionMarketWidget {
-    fn has_loaded_prediction_route(&self, ctx: &WidgetContext<'_>) -> bool {
-        let Some(catalog) = ctx.host.service::<dyn CatalogReader>() else {
-            return false;
-        };
-        if loaded_event_venues(catalog.as_ref()).is_empty() {
-            return false;
-        }
-        match &self.config.event {
-            Some(event) => is_route_loaded(catalog.as_ref(), &event.route),
-            None => true,
-        }
+    fn is_event_route_loaded(&self, event: &PredictionEventRef, ctx: &WidgetContext<'_>) -> bool {
+        ctx.host
+            .service::<dyn CatalogReader>()
+            .is_some_and(|catalog| is_route_loaded(catalog.as_ref(), &event.route))
+    }
+
+    fn is_configured_route_loaded(&self, ctx: &WidgetContext<'_>) -> bool {
+        self.config
+            .event
+            .as_ref()
+            .is_some_and(|event| self.is_event_route_loaded(event, ctx))
     }
 
     fn supported_book_target(&self) -> Option<PredictionOrderBookTarget> {
@@ -948,28 +972,6 @@ impl PredictionMarketWidget {
             self.book_target_key = None;
         }
 
-        let Some(market_source) = ctx.host.service::<dyn MarketDataSource>() else {
-            self.waiting = Some(WaitingState::MarketUnloaded(supported_event_venues()));
-            self.snapshot = None;
-            self.clear_book_state();
-            self.refresh_all_views(ctx);
-            return;
-        };
-
-        if !self.has_loaded_prediction_route(ctx) {
-            let venues = self
-                .config
-                .event
-                .as_ref()
-                .map(|event| vec![event.route.venue])
-                .unwrap_or_else(supported_event_venues);
-            self.waiting = Some(WaitingState::MarketUnloaded(venues));
-            self.snapshot = None;
-            self.clear_book_state();
-            self.refresh_all_views(ctx);
-            return;
-        }
-
         let Some(event_ref) = self.config.event.clone() else {
             self.waiting = Some(WaitingState::SelectEvent);
             self.snapshot = None;
@@ -977,6 +979,22 @@ impl PredictionMarketWidget {
             self.refresh_all_views(ctx);
             return;
         };
+
+        let Some(market_source) = ctx.host.service::<dyn MarketDataSource>() else {
+            self.waiting = Some(WaitingState::MarketUnloaded(event_ref.route.venue));
+            self.snapshot = None;
+            self.clear_book_state();
+            self.refresh_all_views(ctx);
+            return;
+        };
+
+        if !self.is_event_route_loaded(&event_ref, ctx) {
+            self.waiting = Some(WaitingState::MarketUnloaded(event_ref.route.venue));
+            self.snapshot = None;
+            self.clear_book_state();
+            self.refresh_all_views(ctx);
+            return;
+        }
 
         let sender = self.series_channel.sender();
         let market = self.config.market.clone();
@@ -1076,152 +1094,75 @@ impl PredictionMarketWidget {
         self.book_scroll_offset = 0;
     }
 
-    fn open_event_dialog(&mut self, ctx: &mut WidgetContext<'_>) {
-        let (Some(market_source), Some(catalog)) = (
-            ctx.host.service::<dyn MarketDataSource>(),
-            ctx.host.service::<dyn CatalogReader>(),
-        ) else {
+    fn open_event_picker(&mut self, ctx: &mut WidgetContext<'_>) {
+        if ctx.host.actions.open_instrument_picker.borrow().is_none() {
             return;
+        }
+        let current = self.config.event.as_ref().map(|ev| {
+            InstrumentSelection::new(ListingKey::new(ev.route.clone(), ev.event_id.clone()))
+        });
+        let req = InstrumentPickerRequest {
+            pane_id: ctx.pane_id.clone(),
+            tab_id: None,
+            current,
+            capability: InstrumentCapabilitySpec::new(CapabilityId::PredictionEvents)
+                .with_kind_filter(InstrumentKindFilter::Kind(InstrumentKind::Outcome)),
+            purpose: InstrumentPickerPurpose::ReplaceTab,
         };
-        let venues = loaded_event_venues(catalog.as_ref());
-        if venues.is_empty() {
-            return;
-        }
-        let initial_venue = self
-            .config
-            .event
-            .as_ref()
-            .map(|e| e.route.venue)
-            .filter(|v| venues.contains(v))
-            .unwrap_or(venues[0]);
-
-        if let Some(mut old) = self.dialog.take() {
-            old.close(&mut ctx.ui);
-        }
-
-        let mut dialog =
-            PredictionEventDialog::new(venues, initial_venue, self.config.event.clone());
-        let req = dialog.current_request();
-        dialog.sync_ui(
-            &mut ctx.ui,
-            &self.dialog_actions,
-            &ctx.host.dispatcher,
-            &ctx.host.language,
+        let pending = Rc::clone(&self.pending_pick);
+        let dispatcher = ctx.host.dispatcher.clone();
+        let handle = ctx.host.open_instrument_picker(
+            req,
+            Box::new(move |selection| {
+                *pending.borrow_mut() = Some(selection);
+                dispatcher.wake();
+            }),
         );
-        self.dialog = Some(dialog);
-        self.dialog_rpc
-            .call(DialogRpcSlot::EventsPage, move |cancel| {
-                fetch_events_page(market_source, req, cancel)
-            });
+        self.active_picker = Some(handle);
+        let _ = self.drain_pending_pick(ctx);
     }
 
-    fn trigger_dialog_fetch(&mut self, ctx: &WidgetContext<'_>) {
-        let Some(dialog) = self.dialog.as_ref() else {
-            return;
+    fn drain_pending_pick(&mut self, ctx: &mut WidgetContext<'_>) -> bool {
+        let Some(selection) = self.pending_pick.borrow_mut().take() else {
+            return false;
         };
-        let Some(market_source) = ctx.host.service::<dyn MarketDataSource>() else {
-            if let Some(dialog) = self.dialog.as_mut() {
-                dialog.fail(PredictionMarketError::ServiceUnavailable);
-            }
-            return;
+        let next_event = PredictionEventRef {
+            route: selection.listing.route,
+            event_id: selection.listing.symbol,
         };
-        let req = dialog.current_request();
-        self.dialog_rpc
-            .call(DialogRpcSlot::EventsPage, move |cancel| {
-                fetch_events_page(market_source, req, cancel)
-            });
-    }
-
-    fn drain_dialog_rpc(&mut self) {
-        for completion in self.dialog_rpc.drain() {
-            let Some(dialog) = self.dialog.as_mut() else {
-                continue;
-            };
-            match completion.result {
-                Ok(page) => dialog.accept_page(page),
-                Err(error) => dialog.fail(error),
-            }
-        }
-    }
-
-    fn drain_dialog_actions(&mut self, ctx: &mut WidgetContext<'_>) -> bool {
-        let queued: Vec<DialogAction> = self.dialog_actions.borrow_mut().drain(..).collect();
-        for action in queued {
-            match action {
-                DialogAction::Close => {
-                    self.dialog_rpc.cancel_all();
-                    if let Some(mut dialog) = self.dialog.take() {
-                        dialog.close(&mut ctx.ui);
-                    }
-                }
-                DialogAction::SelectVenue(venue) => {
-                    let changed = self.dialog.as_mut().is_some_and(|d| d.select_venue(venue));
-                    if changed {
-                        self.trigger_dialog_fetch(ctx);
-                    }
-                }
-                DialogAction::SelectCategory(cat) => {
-                    let changed = self.dialog.as_mut().is_some_and(|d| d.select_category(cat));
-                    if changed {
-                        self.trigger_dialog_fetch(ctx);
-                    }
-                }
-                DialogAction::SearchChanged(query) => {
-                    let changed = self.dialog.as_mut().is_some_and(|d| d.set_search(query));
-                    if changed {
-                        self.trigger_dialog_fetch(ctx);
-                    }
-                }
-                DialogAction::PrevPage => {
-                    let changed = self.dialog.as_mut().is_some_and(|d| d.prev_page());
-                    if changed {
-                        self.trigger_dialog_fetch(ctx);
-                    }
-                }
-                DialogAction::NextPage => {
-                    let changed = self.dialog.as_mut().is_some_and(|d| d.next_page());
-                    if changed {
-                        self.trigger_dialog_fetch(ctx);
-                    }
-                }
-                DialogAction::Retry => {
-                    if let Some(dialog) = self.dialog.as_mut() {
-                        dialog.set_loading();
-                    }
-                    self.trigger_dialog_fetch(ctx);
-                }
-                DialogAction::ScrollList(delta_y) => {
-                    if let Some(dialog) = self.dialog.as_mut() {
-                        dialog.scroll_list(delta_y);
-                    }
-                }
-                DialogAction::SetScrollY(y) => {
-                    if let Some(dialog) = self.dialog.as_mut() {
-                        dialog.set_scroll_y(y);
-                    }
-                }
-                DialogAction::PickEvent { event, title } => {
-                    self.dialog_rpc.cancel_all();
-                    if let Some(mut dialog) = self.dialog.take() {
-                        dialog.close(&mut ctx.ui);
-                    }
-                    self.config.event = Some(event);
-                    self.config.event_title = Some(title);
-                    self.config.market = None;
-                    ctx.mark_config_dirty();
-                    self.start_for_current_state(ctx, false);
-                    return true;
-                }
-            }
+        let changed = self.config.event.as_ref() != Some(&next_event);
+        if changed || self.snapshot.is_none() {
+            self.config.event = Some(next_event);
+            self.config.event_title = None;
+            self.config.market = None;
+            ctx.mark_config_dirty();
+            self.start_for_current_state(ctx, false);
+            return true;
         }
         false
     }
 
     fn sync_status_surface(&mut self, ctx: &mut WidgetContext<'_>) {
-        let (state, has_content) = if let Some(waiting) = &self.waiting {
+        let (state, has_content) = if self.config.event.is_none() {
+            (
+                WidgetStatusState::Waiting(select_event_notice(&ctx.host.language)),
+                false,
+            )
+        } else if let Some(waiting) = &self.waiting {
             let notice = match waiting {
-                WaitingState::MarketUnloaded(venues) => {
-                    market_not_loaded_notice(venues, &ctx.host.language)
+                WaitingState::MarketUnloaded(venue) => {
+                    let venue_state = ctx.host.venue_state(*venue);
+                    let needs_creds = ctx.host.needs_credentials(*venue);
+                    venue_waiting_notice(
+                        *venue,
+                        &venue_state,
+                        needs_creds,
+                        &ctx.host.language,
+                        Some((
+                            ACTION_SELECT_INSTRUMENT,
+                            LocalizedText::key("widget.common.select_event"),
+                        )),
+                    )
                 }
                 WaitingState::SelectEvent => select_event_notice(&ctx.host.language),
             };
@@ -1314,7 +1255,7 @@ impl PredictionMarketWidget {
         clear_children_and_cache(&mut ctx.ui, self.header_slots.leading);
         clear_children_and_cache(&mut ctx.ui, self.header_slots.trailing);
         let is_narrow = ctx.ui.window.viewport().width.value() < NARROW_BREAKPOINT;
-        let market_ready = self.has_loaded_prediction_route(ctx);
+        let market_ready = self.is_configured_route_loaded(ctx);
 
         let event_full_label = self
             .snapshot
@@ -1331,9 +1272,8 @@ impl PredictionMarketWidget {
             .tone(ButtonTone::Ghost)
             .size(ControlSize::Xs)
             .leading_icon(IconName::Search)
-            .disabled(!market_ready)
             .mount_with(&mut ctx.ui, self.header_slots.leading, move || {
-                event_q.borrow_mut().push(WidgetAction::OpenEventDialog);
+                event_q.borrow_mut().push(WidgetAction::OpenEventPicker);
                 event_wake.wake();
             });
         ctx.ui.set_a11y(
@@ -2245,14 +2185,6 @@ impl PredictionMarketWidget {
         self.book_scroll_offset
     }
 
-    pub fn dialog_list_scrollbar(&self) -> Option<&OverlayScrollbarHandle> {
-        self.dialog.as_ref().and_then(|d| d.list_scrollbar())
-    }
-
-    pub fn dialog_list_scroll_y(&self) -> Option<f32> {
-        self.dialog.as_ref().map(|d| d.list_scroll_y())
-    }
-
     fn compute_book_side_capacity(&self, ui: &UiContext<'_>) -> usize {
         let row_h = effective_book_row_height(ui.window, &ui.theme);
         let content_h = ui
@@ -2395,6 +2327,15 @@ fn combined_catalog_gen(ctx: &WidgetContext<'_>) -> u64 {
         .service::<dyn CatalogReader>()
         .map_or(0, |catalog| catalog.snapshot().generation());
     host_gen ^ reader_gen.rotate_left(17)
+}
+
+fn clear_children_and_cache(ui: &mut UiContext<'_>, parent: NodeId) {
+    ui.clear_children(parent);
+}
+
+fn clear_layout_cache_recursive(ui: &mut UiContext<'_>, _root: NodeId) {
+    let root = ui.root();
+    ui.window.mark_layout_dirty(root);
 }
 
 fn invalidate_layout(ui: &mut UiContext<'_>) {

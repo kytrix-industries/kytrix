@@ -253,6 +253,16 @@ impl WsMetricsTracker {
             Self::publish_locked(&guard, &self.tx);
         }
     }
+
+    fn remove_venue(&self, venue: VenueId) {
+        let prefix = format_smolstr!("{}:", venue.as_str());
+        let mut guard = self.entries.lock();
+        let prev_len = guard.len();
+        guard.retain(|id, _| !id.starts_with(prefix.as_str()));
+        if guard.len() != prev_len {
+            Self::publish_locked(&guard, &self.tx);
+        }
+    }
 }
 
 fn venue_metric_labels(venue: VenueId) -> (&'static str, &'static str) {
@@ -297,17 +307,32 @@ pub struct WsConnectionPool {
     reconnect: ReconnectPolicy,
     slots: DashMap<WsConnKey, Arc<tokio::sync::Mutex<Option<Arc<WsSession>>>>>,
     metrics: Arc<WsMetricsTracker>,
+    venue_epochs: [AtomicU64; VenueId::ALL.len()],
+    venue_tokens: [Mutex<CancellationToken>; VenueId::ALL.len()],
 }
 
 impl WsConnectionPool {
     pub fn new(runtime: Handle, transport: Arc<TransportHub>, reconnect: ReconnectPolicy) -> Self {
+        let life_token = transport.lifecycle().token();
+        let venue_epochs = std::array::from_fn(|_| AtomicU64::new(1));
+        let venue_tokens = std::array::from_fn(|_| Mutex::new(life_token.child_token()));
         Self {
             runtime,
             transport,
             reconnect,
             slots: DashMap::new(),
             metrics: Arc::new(WsMetricsTracker::new()),
+            venue_epochs,
+            venue_tokens,
         }
+    }
+
+    pub fn venue_epoch(&self, venue: VenueId) -> u64 {
+        self.venue_epochs[venue as usize].load(Ordering::Acquire)
+    }
+
+    pub fn venue_token(&self, venue: VenueId) -> CancellationToken {
+        self.venue_tokens[venue as usize].lock().clone()
     }
 
     pub fn subscribe_metrics(&self) -> watch::Receiver<Arc<[WsConnectionMetrics]>> {
@@ -344,6 +369,12 @@ impl WsConnectionPool {
         heartbeat: Option<HeartbeatSpec>,
         cancel: &CancellationToken,
     ) -> Result<Arc<WsSession>, MarketError> {
+        let epoch_before = self.venue_epoch(key.venue);
+        let venue_token = self.venue_token(key.venue);
+        if cancel.is_cancelled() || venue_token.is_cancelled() {
+            return Err(MarketError::Cancelled);
+        }
+
         let slot = self
             .slots
             .entry(key.clone())
@@ -351,6 +382,9 @@ impl WsConnectionPool {
             .clone();
 
         let mut guard = slot.lock().await;
+        if self.venue_epoch(key.venue) != epoch_before || venue_token.is_cancelled() {
+            return Err(MarketError::Cancelled);
+        }
         if let Some(existing) = guard.as_ref()
             && !existing.is_closed()
         {
@@ -361,24 +395,33 @@ impl WsConnectionPool {
             reason: SmolStr::new_static("invalid websocket url"),
         })?;
 
-        let stream = self
-            .transport
-            .ws_pool()
-            .connect(
-                self.transport.router(),
-                self.transport.lifecycle(),
-                &route_key,
-                url.clone(),
-                headers.clone(),
-                cancel,
-            )
-            .await
-            .map_err(map_transport_error)?;
+        let dial_cancel = venue_token.child_token();
+        let connect_fut = self.transport.ws_pool().connect(
+            self.transport.router(),
+            self.transport.lifecycle(),
+            &route_key,
+            url.clone(),
+            headers.clone(),
+            &dial_cancel,
+        );
+        let stream = tokio::select! {
+            biased;
+            _ = cancel.cancelled() => {
+                dial_cancel.cancel();
+                return Err(MarketError::Cancelled);
+            }
+            res = connect_fut => res.map_err(map_transport_error)?,
+        };
+
+        if self.venue_epoch(key.venue) != epoch_before || venue_token.is_cancelled() {
+            stream.close().await;
+            return Err(MarketError::Cancelled);
+        }
 
         let route_generation = Arc::new(AtomicU64::new(stream.route().table_generation));
         let os_fingerprint = Arc::new(AtomicU64::new(stream.route().os_fingerprint));
         let (cmd_tx, cmd_rx) = mpsc::unbounded_channel();
-        let session_cancel = self.transport.lifecycle().token().child_token();
+        let session_cancel = venue_token.child_token();
 
         let session = Arc::new(WsSession {
             key: key.clone(),
@@ -443,6 +486,33 @@ impl WsConnectionPool {
         }
     }
 
+    pub fn close_venue(&self, venue: VenueId) {
+        self.venue_epochs[venue as usize].fetch_add(1, Ordering::AcqRel);
+        let next_token = self.transport.lifecycle().token().child_token();
+        let prev_token = {
+            let mut guard = self.venue_tokens[venue as usize].lock();
+            std::mem::replace(&mut *guard, next_token)
+        };
+        prev_token.cancel();
+
+        let mut keys_to_remove = Vec::new();
+        for entry in self.slots.iter() {
+            if entry.key().venue == venue {
+                if let Ok(mut guard) = entry.value().try_lock()
+                    && let Some(session) = guard.take()
+                {
+                    session.close();
+                }
+                keys_to_remove.push(entry.key().clone());
+            }
+        }
+        for key in keys_to_remove {
+            self.slots.remove(&key);
+        }
+
+        self.metrics.remove_venue(venue);
+    }
+
     pub fn close_all(&self) {
         for entry in self.slots.iter() {
             if let Ok(mut guard) = entry.value().try_lock()
@@ -480,6 +550,14 @@ async fn run_session_actor(
     let mut attempt: u32 = 0;
 
     loop {
+        if cancel.is_cancelled() {
+            if let Some(stream) = active_stream.take() {
+                stream.close().await;
+            }
+            cfg.metrics.remove(&cfg.metric_id);
+            close_all_subs(&subs, StreamCloseReason::Cancelled);
+            return;
+        }
         if let Some(mut stream) = active_stream.take() {
             attempt = 0;
             cfg.metrics.upsert(build_conn_metric(

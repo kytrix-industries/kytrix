@@ -6,10 +6,13 @@ use std::{
 use data_core::stream::{StreamCloseReason, StreamState};
 use i18n::locale::Locale;
 use market_model::{
-    error::MarketError,
+    error::{MarketError, VenueLoadState},
     instrument::{InstrumentSelection, ListingInfo, ListingKey, ListingStatus, QuantityKind},
-    ports::{CatalogReader, MarketDataSource},
-    venue::{BINANCE_SPOT, HYPERLIQUID_CORE_PERP, LONGBRIDGE_US, VenueId, VenueRoute},
+    ports::{CatalogReader, MarketDataSource, VenueDirectory},
+    venue::{
+        BINANCE_SPOT, HYPERLIQUID_CORE_PERP, LONGBRIDGE_US, ScopeDescriptor, VenueId, VenueMask,
+        VenueRoute,
+    },
 };
 use parking_lot::Mutex;
 use smol_str::{SmolStr, format_smolstr};
@@ -43,6 +46,8 @@ use widget::{
         WorkspaceLayout, WorkspacesDocument,
     },
     registry::WidgetRegistry,
+    services::VenueHostRequest,
+    status::ACTION_OPEN_CONNECTION_CENTER,
     warm_cache::WorkspaceWarmCache,
 };
 use widget_watchlist::{
@@ -102,7 +107,8 @@ fn waiting_state_catalog_load_and_terminal_pruning_across_all_tabs() {
         },
     );
 
-    assert_contains_text(harness.window(), "Binance is not loaded");
+    assert_contains_text(harness.window(), "Binance Disconnected");
+    assert_contains_text(harness.window(), "Connect Binance");
 
     let rig = rig_slot.lock().clone().expect("rig");
     rig.set_fetch_ok(
@@ -5817,4 +5823,335 @@ fn floating_scrollbar_drag_and_filter_sort_clamp() {
     harness.click_node(all_btn);
     harness.pump_until_idle(60);
     assert!(sb.is_visible());
+}
+
+#[test]
+fn venue_lifecycle_empty_notice_referenced_venues_and_action_routing() {
+    let rig = Arc::new(FakeMarketRig::new());
+    let rig_empty = Arc::clone(&rig);
+    let mut empty_harness = WidgetHarness::for_widget::<WatchlistWidget>(
+        i18n_locales::catalog::embedded(),
+        WatchlistConfig::default(),
+        move |_rt, services, _host| {
+            register_rig(services, &rig_empty);
+        },
+    );
+    assert_eq!(
+        empty_harness
+            .manager
+            .stage()
+            .pane_widget_ref::<WatchlistWidget>(&empty_harness.primary_pane)
+            .expect("wl")
+            .referenced_venues(),
+        VenueMask::EMPTY
+    );
+    assert_contains_text(empty_harness.window(), "Add instrument");
+    empty_harness.click_a11y(accesskit::Role::Button, "Add instrument");
+    empty_harness.pump_frames(2, 16.6);
+    assert_eq!(empty_harness.spy.picker_requests().len(), 1);
+
+    let btc = spot_entry(&rig.binance_spot, "BTC", "USDT", "BTCUSDT");
+    let aapl = us_entry(&rig.longbridge_us, "AAPL.US", "Apple Inc.");
+    let btc_key = btc.key.clone();
+    let aapl_key = aapl.key;
+
+    let cfg = WatchlistConfig {
+        lists: vec![WatchlistGroupConfig {
+            id: SmolStr::new_static("multi"),
+            name: SmolStr::new_static("Multi"),
+            entries: vec![btc_key.clone(), aapl_key.clone()],
+            pinned: Vec::new(),
+            sort: None,
+        }],
+        active_list_id: SmolStr::new_static("multi"),
+    };
+    let rig_multi = Arc::clone(&rig);
+    let mut multi_harness = WidgetHarness::for_widget::<WatchlistWidget>(
+        i18n_locales::catalog::embedded(),
+        cfg,
+        move |_rt, services, _host| {
+            register_rig(services, &rig_multi);
+        },
+    );
+
+    let expected_mask = VenueMask::from_slice(&[VenueId::Binance, VenueId::Longbridge]);
+    assert_eq!(
+        multi_harness
+            .manager
+            .stage()
+            .pane_widget_ref::<WatchlistWidget>(&multi_harness.primary_pane)
+            .expect("wl")
+            .referenced_venues(),
+        expected_mask
+    );
+    assert_contains_text(multi_harness.window(), "No Market Connected");
+    assert_contains_text(multi_harness.window(), "Connect Binance");
+    assert_contains_text(multi_harness.window(), "Connect Longbridge");
+
+    multi_harness.click_a11y(accesskit::Role::Button, "Connect Longbridge");
+    multi_harness.pump_frames(2, 16.6);
+    assert_eq!(
+        multi_harness.spy.venue_requests(),
+        vec![VenueHostRequest::Connect(VenueId::Longbridge)]
+    );
+
+    multi_harness.trigger_surface_action(
+        &multi_harness.primary_pane.clone(),
+        ACTION_OPEN_CONNECTION_CENTER,
+    );
+    assert_eq!(
+        multi_harness.spy.venue_requests(),
+        vec![
+            VenueHostRequest::Connect(VenueId::Longbridge),
+            VenueHostRequest::OpenConnectionCenter,
+        ]
+    );
+
+    rig.set_fetch_ok(
+        btc_key.clone(),
+        make_ticker(btc_key, Some(1), "60000", "65000", "1000", Some("65000000")),
+    );
+    rig.load_binance(vec![btc]);
+    multi_harness.bump_catalog();
+    multi_harness.pump_until(Duration::from_secs(3), |h| {
+        h.visible_texts().iter().any(|t| t.contains("65,000"))
+    });
+
+    rig.hub.set_catalog(Vec::new(), Vec::new());
+    multi_harness.bump_catalog();
+    multi_harness.pump_until(Duration::from_secs(3), |h| {
+        h.visible_texts()
+            .iter()
+            .any(|t| t.contains("Connect Binance"))
+    });
+    assert_eq!(
+        multi_harness
+            .manager
+            .stage()
+            .pane_widget_ref::<WatchlistWidget>(&multi_harness.primary_pane)
+            .expect("wl")
+            .config()
+            .lists[0]
+            .entries
+            .len(),
+        2
+    );
+
+    let lb_cfg = WatchlistConfig {
+        lists: vec![WatchlistGroupConfig {
+            id: SmolStr::new_static("lb"),
+            name: SmolStr::new_static("US"),
+            entries: vec![aapl_key],
+            pinned: Vec::new(),
+            sort: None,
+        }],
+        active_list_id: SmolStr::new_static("lb"),
+    };
+    let rig_lb = Arc::new(FakeMarketRig::new());
+    let mut lb_harness = WidgetHarness::for_widget::<WatchlistWidget>(
+        i18n_locales::catalog::embedded(),
+        lb_cfg,
+        move |_rt, services, _host| {
+            register_rig(services, &rig_lb);
+        },
+    );
+    lb_harness.set_venue_needs_credentials(VenueId::Longbridge, false);
+    assert_contains_text(lb_harness.window(), "Connect Longbridge");
+    lb_harness.set_venue_state(VenueId::Longbridge, VenueLoadState::Loading);
+    assert_contains_text(lb_harness.window(), "Connecting Longbridge");
+    lb_harness.set_venue_state(VenueId::Longbridge, VenueLoadState::Unloaded);
+    lb_harness.set_venue_needs_credentials(VenueId::Longbridge, true);
+    assert_contains_text(lb_harness.window(), "Configure Credentials");
+    lb_harness.click_a11y(accesskit::Role::Button, "Configure Credentials");
+    lb_harness.pump_frames(2, 16.6);
+    assert_eq!(
+        lb_harness.spy.venue_requests(),
+        vec![VenueHostRequest::ConfigureCredentials(VenueId::Longbridge)]
+    );
+}
+
+#[test]
+fn multi_venue_notice_routes_all_buttons_and_inmemory_rapid_cycle_preserves_lists() {
+    let rig = Arc::new(FakeMarketRig::new());
+    let btc = spot_entry(&rig.binance_spot, "BTC", "USDT", "BTCUSDT");
+    let eth = perp_entry(&rig.hyperliquid_perp, "ETH", "USDC", "USDC", "ETH");
+    let aapl = us_entry(&rig.longbridge_us, "AAPL.US", "Apple Inc.");
+    let btc_key = btc.key.clone();
+    let eth_key = eth.key.clone();
+    let aapl_key = aapl.key.clone();
+
+    rig.hub.set_venue_load_fixture(
+        VenueId::Binance,
+        vec![ScopeDescriptor {
+            route: rig.binance_spot.clone(),
+            capabilities: crate::common::TICKER_CAPS,
+            has_catalog: true,
+        }],
+        vec![btc],
+    );
+    rig.hub.set_venue_load_fixture(
+        VenueId::Hyperliquid,
+        vec![ScopeDescriptor {
+            route: rig.hyperliquid_perp.clone(),
+            capabilities: crate::common::TICKER_CAPS,
+            has_catalog: true,
+        }],
+        vec![eth],
+    );
+    rig.hub.set_venue_load_fixture(
+        VenueId::Longbridge,
+        vec![ScopeDescriptor {
+            route: rig.longbridge_us.clone(),
+            capabilities: crate::common::TICKER_CAPS,
+            has_catalog: true,
+        }],
+        vec![aapl],
+    );
+    rig.set_fetch_ok(
+        btc_key.clone(),
+        make_ticker(
+            btc_key.clone(),
+            Some(1),
+            "60000",
+            "65000",
+            "1000",
+            Some("65000000"),
+        ),
+    );
+    rig.set_fetch_ok(
+        eth_key.clone(),
+        make_ticker(
+            eth_key.clone(),
+            Some(1),
+            "3000",
+            "3200",
+            "500",
+            Some("1600000"),
+        ),
+    );
+    rig.set_fetch_ok(
+        aapl_key.clone(),
+        make_ticker(
+            aapl_key.clone(),
+            Some(1),
+            "200",
+            "210",
+            "100",
+            Some("21000"),
+        ),
+    );
+
+    let cfg = WatchlistConfig {
+        lists: vec![
+            WatchlistGroupConfig {
+                id: SmolStr::new_static("main"),
+                name: SmolStr::new_static("Main"),
+                entries: vec![btc_key.clone(), eth_key.clone(), aapl_key.clone()],
+                pinned: vec![eth_key.clone()],
+                sort: None,
+            },
+            WatchlistGroupConfig {
+                id: SmolStr::new_static("alt"),
+                name: SmolStr::new_static("Alt"),
+                entries: vec![aapl_key.clone()],
+                pinned: vec![aapl_key.clone()],
+                sort: None,
+            },
+        ],
+        active_list_id: SmolStr::new_static("main"),
+    };
+
+    let rig_srv = Arc::clone(&rig);
+    let mut h = WidgetHarness::for_widget::<WatchlistWidget>(
+        i18n_locales::catalog::embedded(),
+        cfg,
+        move |_rt, services, _host| {
+            register_rig(services, &rig_srv);
+        },
+    );
+    assert!(h.spy.venue_requests().is_empty());
+
+    h.click_a11y(accesskit::Role::Button, "Connect Binance");
+    h.click_a11y(accesskit::Role::Button, "Connect Hyperliquid");
+    h.click_a11y(accesskit::Role::Button, "Connect Longbridge");
+    h.pump_frames(2, 16.6);
+    assert_eq!(
+        h.spy.venue_requests(),
+        vec![
+            VenueHostRequest::Connect(VenueId::Binance),
+            VenueHostRequest::Connect(VenueId::Hyperliquid),
+            VenueHostRequest::Connect(VenueId::Longbridge),
+        ]
+    );
+
+    for cycle in 0..2 {
+        let base_btc_subs = rig.subscribe_count(&btc_key);
+        h.runtime
+            .block_on(rig.hub.load(VenueId::Binance))
+            .expect("load binance");
+        h.sync_venue_directory(&rig.hub);
+        h.bump_catalog();
+        h.pump_until(Duration::from_secs(3), |harness| {
+            harness.visible_texts().iter().any(|t| t.contains("65,000"))
+        });
+        assert!(rig.subscribe_count(&btc_key) > base_btc_subs);
+
+        h.runtime.block_on(rig.hub.disconnect(VenueId::Binance));
+        h.sync_venue_directory(&rig.hub);
+        h.bump_catalog();
+        h.pump_frames(4, 16.6);
+        assert!(
+            rig.producers
+                .lock()
+                .get(&btc_key)
+                .and_then(|v| v.last())
+                .is_some_and(|p| p.is_closed())
+        );
+
+        h.set_venue_needs_credentials(VenueId::Binance, true);
+        h.pump_frames(2, 16.6);
+        h.set_venue_needs_credentials(VenueId::Binance, false);
+        h.pump_frames(2, 16.6);
+        if cycle == 0 {
+            assert_contains_text(h.window(), "Connect Binance");
+        }
+
+        let retained = h
+            .manager
+            .stage()
+            .pane_widget_ref::<WatchlistWidget>(&h.primary_pane)
+            .expect("wl")
+            .config();
+        assert_eq!(retained.lists.len(), 2);
+        assert_eq!(
+            retained.lists[0].entries,
+            vec![btc_key.clone(), eth_key.clone(), aapl_key.clone()]
+        );
+        assert_eq!(retained.lists[0].pinned, vec![eth_key.clone()]);
+        assert_eq!(retained.lists[1].entries, vec![aapl_key.clone()]);
+        assert_eq!(retained.lists[1].pinned, vec![aapl_key.clone()]);
+    }
+
+    h.runtime
+        .block_on(rig.hub.load(VenueId::Binance))
+        .expect("reload binance");
+    h.sync_venue_directory(&rig.hub);
+    h.bump_catalog();
+    h.pump_until(Duration::from_secs(3), |harness| {
+        harness.visible_texts().iter().any(|t| t.contains("65,000"))
+    });
+    rig.push_ticker(
+        &btc_key,
+        make_ticker(
+            btc_key.clone(),
+            Some(5),
+            "60000",
+            "67123",
+            "1100",
+            Some("73835300"),
+        ),
+    );
+    h.pump_until(Duration::from_secs(3), |harness| {
+        harness.visible_texts().iter().any(|t| t.contains("67,123"))
+    });
 }

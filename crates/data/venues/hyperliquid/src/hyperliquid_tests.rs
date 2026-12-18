@@ -2883,6 +2883,90 @@ async fn websocket_streams_heartbeat_fast_ctxs_tristate_and_gap_clear() {
     assert!(saw_closed);
 }
 
+#[tokio::test]
+async fn disconnect_clears_catalog_caches_and_allows_reload() {
+    let addr = spawn_http_server(|req| {
+        if let Some(body) = mock_catalog_response(&req) {
+            return (StatusCode::OK, None, body);
+        }
+        (StatusCode::OK, None, "[]".to_owned())
+    })
+    .await;
+
+    let ctx = build_venue_ctx(ReconnectPolicy::default());
+    let adapter = HyperliquidAdapter::with_config(
+        HyperliquidEndpoints {
+            info_url: SmolStr::new(format!("http://{addr}/info")),
+            ws_url: SmolStr::new_static("ws://127.0.0.1:1/ws"),
+            heartbeat_interval: Duration::from_secs(20),
+        },
+        fast_rate_limit(),
+    );
+
+    let spot_route = VenueRoute::new_static(VenueId::Hyperliquid, HYPERLIQUID_CORE_SPOT);
+    let out_route = VenueRoute::new_static(VenueId::Hyperliquid, HYPERLIQUID_OUTCOME_CORE);
+    let outcome_listing = ListingKey::new(out_route, "BTC > 74456 (Yes)");
+
+    assert!(
+        adapter
+            .resolve_listing_for_coin("@107", std::slice::from_ref(&spot_route))
+            .is_none()
+    );
+    assert!(matches!(
+        adapter.resolve_wire_coin(&outcome_listing),
+        Err(MarketError::ListingNotFound(_))
+    ));
+
+    let loaded = adapter
+        .load_catalog(&ctx, &CancellationToken::new())
+        .await
+        .unwrap();
+    assert!(!loaded.listings.is_empty());
+    assert!(
+        adapter
+            .resolve_listing_for_coin("@107", std::slice::from_ref(&spot_route))
+            .is_some()
+    );
+    assert_eq!(
+        adapter
+            .resolve_wire_coin(&outcome_listing)
+            .unwrap()
+            .as_str(),
+        "#300110"
+    );
+
+    adapter.disconnect();
+    adapter.disconnect();
+
+    assert!(
+        adapter
+            .resolve_listing_for_coin("@107", std::slice::from_ref(&spot_route))
+            .is_none()
+    );
+    assert!(matches!(
+        adapter.resolve_wire_coin(&outcome_listing),
+        Err(MarketError::ListingNotFound(_))
+    ));
+
+    let reloaded = adapter
+        .load_catalog(&ctx, &CancellationToken::new())
+        .await
+        .unwrap();
+    assert!(!reloaded.listings.is_empty());
+    assert!(
+        adapter
+            .resolve_listing_for_coin("@107", std::slice::from_ref(&spot_route))
+            .is_some()
+    );
+    assert_eq!(
+        adapter
+            .resolve_wire_coin(&outcome_listing)
+            .unwrap()
+            .as_str(),
+        "#300110"
+    );
+}
+
 proptest! {
     #[test]
     fn prop_wire_decimal_and_compact_utc_invariants(

@@ -39,31 +39,47 @@ pub(crate) const WS_HEARTBEAT_INTERVAL: Duration = Duration::from_secs(10);
 const WS_STREAM_CAPACITY: usize = 256;
 
 #[derive(Default)]
+struct TrackerState {
+    epoch: u64,
+    counts: AHashMap<SmolStr, usize>,
+}
+
+#[derive(Default)]
 pub(crate) struct AssetRefTracker {
-    counts: Mutex<AHashMap<SmolStr, usize>>,
+    state: Mutex<TrackerState>,
 }
 
 impl AssetRefTracker {
-    pub(crate) fn acquire(&self, assets: &[SmolStr]) {
-        let mut counts = self.counts.lock();
+    pub(crate) fn acquire(&self, assets: &[SmolStr]) -> u64 {
+        let mut state = self.state.lock();
         for asset in assets {
-            *counts.entry(asset.clone()).or_insert(0) += 1;
+            *state.counts.entry(asset.clone()).or_insert(0) += 1;
         }
+        state.epoch
     }
 
-    pub(crate) fn release(&self, assets: &[SmolStr]) -> Vec<SmolStr> {
-        let mut counts = self.counts.lock();
+    pub(crate) fn release(&self, epoch: u64, assets: &[SmolStr]) -> Vec<SmolStr> {
+        let mut state = self.state.lock();
+        if state.epoch != epoch {
+            return Vec::new();
+        }
         let mut unsub = Vec::new();
         for asset in assets {
-            if let Some(count) = counts.get_mut(asset) {
+            if let Some(count) = state.counts.get_mut(asset) {
                 *count -= 1;
                 if *count == 0 {
-                    counts.remove(asset);
+                    state.counts.remove(asset);
                     unsub.push(asset.clone());
                 }
             }
         }
         unsub
+    }
+
+    pub(crate) fn clear(&self) {
+        let mut state = self.state.lock();
+        state.epoch = state.epoch.wrapping_add(1);
+        state.counts.clear();
     }
 }
 
@@ -462,12 +478,12 @@ pub(crate) fn attach_ws_session(
 ) -> Result<(), MarketError> {
     let sub_msg = encode_subscribe(&asset_ids);
     let raw_sub = session.subscribe(WS_STREAM_CAPACITY, Some(sub_msg), None)?;
-    tracker.acquire(&asset_ids);
+    let tracker_epoch = tracker.acquire(&asset_ids);
     let (raw_stream, sub_guard) = raw_sub.into_parts();
     runtime.spawn(async move {
         drive_ws_bridge(raw_stream, sink).await;
         drop(sub_guard);
-        let to_unsub = tracker.release(&asset_ids);
+        let to_unsub = tracker.release(tracker_epoch, &asset_ids);
         if !to_unsub.is_empty() && !session.is_closed() {
             let _ = session.send(encode_unsubscribe(&to_unsub)).await;
         }

@@ -11,7 +11,12 @@ use std::{
 
 use ahash::AHashMap;
 use i18n::{locale::Locale, translate::Translate};
-use market_model::instrument::InstrumentSelection;
+use market_model::{
+    error::VenueLoadState,
+    instrument::InstrumentSelection,
+    ports::VenueDirectory,
+    venue::{VenueId, venue_requires_credentials},
+};
 use parking_lot::RwLock;
 use smol_str::SmolStr;
 use time::UtcOffset;
@@ -237,10 +242,152 @@ pub type InstrumentPickerOpener =
 pub type OpenUrlFn = Arc<dyn Fn(&str) + Send + Sync>;
 pub type SetClipboardFn = Arc<dyn Fn(&str) + Send + Sync>;
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum VenueHostRequest {
+    Connect(VenueId),
+    ConfigureCredentials(VenueId),
+    OpenConnectionCenter,
+}
+
+pub type VenueActionRequester = Rc<dyn Fn(VenueHostRequest)>;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct VenueEntry {
+    load_state: VenueLoadState,
+    needs_credentials: bool,
+}
+
+pub struct VenueStateTracker {
+    generation: AtomicU64,
+    entries: RwLock<[VenueEntry; VenueId::ALL.len()]>,
+}
+
+impl Default for VenueStateTracker {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl VenueStateTracker {
+    pub fn new() -> Self {
+        let entries = std::array::from_fn(|idx| {
+            let venue = VenueId::ALL[idx];
+            VenueEntry {
+                load_state: VenueLoadState::Unloaded,
+                needs_credentials: venue_requires_credentials(venue),
+            }
+        });
+        Self {
+            generation: AtomicU64::new(1),
+            entries: RwLock::new(entries),
+        }
+    }
+
+    pub fn generation(&self) -> u64 {
+        self.generation.load(Ordering::Acquire)
+    }
+
+    pub fn venue_state(&self, venue: VenueId) -> VenueLoadState {
+        self.entries.read()[venue as usize].load_state.clone()
+    }
+
+    pub fn needs_credentials(&self, venue: VenueId) -> bool {
+        self.entries.read()[venue as usize].needs_credentials
+    }
+
+    pub fn is_loaded(&self, venue: VenueId) -> bool {
+        matches!(
+            self.entries.read()[venue as usize].load_state,
+            VenueLoadState::Loaded
+        )
+    }
+
+    pub fn set_venue_state(&self, venue: VenueId, state: VenueLoadState) -> bool {
+        let mut guard = self.entries.write();
+        let entry = &mut guard[venue as usize];
+        if entry.load_state == state {
+            return false;
+        }
+        entry.load_state = state;
+        drop(guard);
+        self.generation.fetch_add(1, Ordering::AcqRel);
+        true
+    }
+
+    pub fn set_needs_credentials(&self, venue: VenueId, needs: bool) -> bool {
+        let mut guard = self.entries.write();
+        let entry = &mut guard[venue as usize];
+        if entry.needs_credentials == needs {
+            return false;
+        }
+        entry.needs_credentials = needs;
+        drop(guard);
+        self.generation.fetch_add(1, Ordering::AcqRel);
+        true
+    }
+
+    pub fn sync_from_snapshot(
+        &self,
+        states: &[(VenueId, VenueLoadState)],
+        needs_creds: impl Fn(VenueId) -> bool,
+    ) -> bool {
+        let mut guard = self.entries.write();
+        let mut changed = false;
+        for (venue, state) in states {
+            let entry = &mut guard[*venue as usize];
+            if entry.load_state != *state {
+                entry.load_state = state.clone();
+                changed = true;
+            }
+        }
+        for venue in VenueId::ALL {
+            let needs = needs_creds(venue);
+            let entry = &mut guard[venue as usize];
+            if entry.needs_credentials != needs {
+                entry.needs_credentials = needs;
+                changed = true;
+            }
+        }
+        drop(guard);
+        if changed {
+            self.generation.fetch_add(1, Ordering::AcqRel);
+        }
+        changed
+    }
+
+    pub fn sync_from_directory(&self, directory: &dyn VenueDirectory) -> bool {
+        let mut guard = self.entries.write();
+        let mut changed = false;
+        for venue in VenueId::ALL {
+            let state = directory.venue_state(venue);
+            let needs = directory.needs_credentials(venue);
+            let entry = &mut guard[venue as usize];
+            if entry.load_state != state {
+                entry.load_state = state;
+                changed = true;
+            }
+            if entry.needs_credentials != needs {
+                entry.needs_credentials = needs;
+                changed = true;
+            }
+        }
+        drop(guard);
+        if changed {
+            self.generation.fetch_add(1, Ordering::AcqRel);
+        }
+        changed
+    }
+
+    pub fn bump(&self) -> u64 {
+        self.generation.fetch_add(1, Ordering::AcqRel) + 1
+    }
+}
+
 pub struct HostActions {
     pub open_url: OpenUrlFn,
     pub set_clipboard: SetClipboardFn,
     pub open_instrument_picker: RefCell<Option<InstrumentPickerOpener>>,
+    pub request_venue_action: RefCell<Option<VenueActionRequester>>,
 }
 
 impl Default for HostActions {
@@ -249,6 +396,7 @@ impl Default for HostActions {
             open_url: Arc::new(|_| {}),
             set_clipboard: Arc::new(|_| {}),
             open_instrument_picker: RefCell::new(None),
+            request_venue_action: RefCell::new(None),
         }
     }
 }
@@ -261,6 +409,7 @@ pub struct WidgetHost {
     pub time_zone: Signal<UtcOffset>,
     pub account: Arc<AccountState>,
     pub catalog: Arc<CatalogState>,
+    pub venue_states: Arc<VenueStateTracker>,
     pub services: Arc<ServiceMap>,
     pub widget_defaults: Arc<WidgetDefaultsStore>,
     pub actions: HostActions,
@@ -284,6 +433,7 @@ impl WidgetHost {
             time_zone,
             account: Arc::new(AccountState::default()),
             catalog: Arc::new(CatalogState::new()),
+            venue_states: Arc::new(VenueStateTracker::new()),
             services: Arc::new(ServiceMap::new()),
             widget_defaults: Arc::new(WidgetDefaultsStore::new()),
             actions: HostActions::default(),
@@ -350,5 +500,28 @@ impl WidgetHost {
             Some(f) => f(request, on_picked),
             None => PickerHandle::noop(),
         }
+    }
+
+    pub fn set_venue_action_handler(&self, handler: impl Fn(VenueHostRequest) + 'static) {
+        *self.actions.request_venue_action.borrow_mut() = Some(Rc::new(handler));
+    }
+
+    pub fn request_venue_action(&self, request: VenueHostRequest) {
+        let requester = self.actions.request_venue_action.borrow().clone();
+        if let Some(f) = requester {
+            f(request);
+        }
+    }
+
+    pub fn venue_state(&self, venue: VenueId) -> VenueLoadState {
+        self.venue_states.venue_state(venue)
+    }
+
+    pub fn needs_credentials(&self, venue: VenueId) -> bool {
+        self.venue_states.needs_credentials(venue)
+    }
+
+    pub fn venue_tracker_generation(&self) -> u64 {
+        self.venue_states.generation()
     }
 }

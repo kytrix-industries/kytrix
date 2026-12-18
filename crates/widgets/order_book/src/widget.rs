@@ -9,7 +9,7 @@ use market_model::{
     error::MarketError,
     instrument::InstrumentSelection,
     ports::{CatalogReader, MarketDataSource},
-    venue::CapabilityId,
+    venue::{CapabilityId, VenueId, VenueMask},
 };
 use smol_str::{SmolStr, format_smolstr};
 use ui::{
@@ -28,7 +28,10 @@ use widget::{
     },
     persistence::{TabId, WidgetConfigSchemaVersion},
     services::WidgetHost,
-    status::{FailureSpec, LocalizedText, NoticeSpec, WidgetStatusState},
+    status::{
+        ACTION_SELECT_INSTRUMENT, FailureSpec, LocalizedText, NoticeSpec, WidgetStatusState,
+        venue_waiting_notice,
+    },
     tab_strip::PaneTabStrip,
 };
 
@@ -45,10 +48,10 @@ use crate::{
     view::{HoverTarget, OrderBookHoverCard, OrderBookView, ToolbarSyncParams, ViewAction},
 };
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum WaitingKind {
     SelectInstrument,
-    MarketUnloaded { venue: SmolStr, scope: SmolStr },
+    MarketUnloaded(VenueId),
     NoData,
 }
 
@@ -74,6 +77,7 @@ struct OrderBookBody {
     active_hover: Option<HoverTarget>,
     seen_host_catalog_gen: u64,
     seen_reader_catalog_gen: u64,
+    seen_venue_tracker_gen: u64,
     waiting_kind: Option<WaitingKind>,
     last_error: Option<OrderBookError>,
     sanitized_dirty: Cell<bool>,
@@ -286,8 +290,12 @@ impl Widget for OrderBookWidget {
         self.tabs.retry(&mut self.body, ctx);
     }
 
-    fn on_surface_action(&mut self, ctx: &mut WidgetContext<'_>) {
-        self.tabs.on_surface_action(&mut self.body, ctx);
+    fn on_surface_action(&mut self, action_id: u16, ctx: &mut WidgetContext<'_>) {
+        self.tabs.on_surface_action(action_id, &mut self.body, ctx);
+    }
+
+    fn referenced_venues(&self) -> VenueMask {
+        self.tabs.referenced_venues()
     }
 
     fn on_theme_or_locale(&mut self, ctx: &mut WidgetContext<'_>) {
@@ -375,6 +383,7 @@ impl OrderBookBody {
             active_hover: None,
             seen_host_catalog_gen: ctx.host.catalog.generation(),
             seen_reader_catalog_gen: current_reader_generation(ctx),
+            seen_venue_tracker_gen: ctx.host.venue_tracker_generation(),
             waiting_kind: None,
             last_error: None,
             sanitized_dirty: Cell::new(false),
@@ -586,25 +595,27 @@ impl OrderBookBody {
         kind: WaitingKind,
         ctx: &mut WidgetContext<'_>,
     ) {
-        let notice = match &kind {
+        let notice = match kind {
             WaitingKind::SelectInstrument => {
                 let desc = strip_html_tags(&ctx.text("widget.order_book.select_instrument_prompt"));
                 NoticeSpec::new(LocalizedText::key("widget.order_book.select_instrument"))
                     .with_description(LocalizedText::literal(desc))
                     .with_icon(Some(IconName::Layers))
-                    .with_action(LocalizedText::key("widget.order_book.select_instrument"))
+                    .with_primary_action(
+                        ACTION_SELECT_INSTRUMENT,
+                        LocalizedText::key("widget.order_book.select_instrument"),
+                    )
             }
-            WaitingKind::MarketUnloaded { venue, scope } => {
-                let desc = t!(
-                    ctx.host.language.translate(),
-                    "error.market_participants.venue_not_loaded",
-                    venue = venue,
-                    scope = scope
-                );
-                NoticeSpec::new(LocalizedText::key("common.market_participants"))
-                    .with_description(LocalizedText::literal(desc))
-                    .with_icon(Some(IconName::Info))
-            }
+            WaitingKind::MarketUnloaded(venue) => venue_waiting_notice(
+                venue,
+                &ctx.host.venue_state(venue),
+                ctx.host.needs_credentials(venue),
+                &ctx.host.language,
+                Some((
+                    ACTION_SELECT_INSTRUMENT,
+                    LocalizedText::key("widget.common.switch_instrument"),
+                )),
+            ),
             WaitingKind::NoData => NoticeSpec::new(LocalizedText::key("common.no_data"))
                 .with_icon(Some(IconName::Layers)),
         };
@@ -751,6 +762,7 @@ impl InstrumentTabBehavior for OrderBookBody {
         self.last_error = None;
         self.seen_host_catalog_gen = ctx.host.catalog.generation();
         self.seen_reader_catalog_gen = current_reader_generation(ctx);
+        self.seen_venue_tracker_gen = ctx.host.venue_tracker_generation();
         self.hover_card.hide(ctx.ui.window, &ctx.ui.theme);
 
         let mut config_changed = self.sanitized_dirty.replace(false);
@@ -787,10 +799,27 @@ impl InstrumentTabBehavior for OrderBookBody {
             restored_warm = true;
         }
 
-        let (Some(catalog), Some(source)) = (
-            ctx.host.service::<dyn CatalogReader>(),
-            ctx.host.service::<dyn MarketDataSource>(),
-        ) else {
+        let Some(catalog) = ctx.host.service::<dyn CatalogReader>() else {
+            if tab
+                .config
+                .normalize(self.active_meta.as_ref().map(|m| m.precision.price_tick))
+            {
+                config_changed = true;
+            }
+            if config_changed {
+                ctx.mark_config_dirty();
+                self.pending_config_dirty = true;
+            }
+            self.set_waiting(
+                tab,
+                WaitingKind::MarketUnloaded(selection.listing.route.venue),
+                ctx,
+            );
+            self.sync_toolbar_for_tab(tab, ctx, true);
+            self.render_body(tab, ctx, false, true, false);
+            return;
+        };
+        let Some(source) = ctx.host.service::<dyn MarketDataSource>() else {
             if tab
                 .config
                 .normalize(self.active_meta.as_ref().map(|m| m.precision.price_tick))
@@ -866,8 +895,12 @@ impl InstrumentTabBehavior for OrderBookBody {
                     self.pending_config_dirty = true;
                 }
                 match err {
-                    OrderBookError::MarketUnloaded { venue, scope } => {
-                        self.set_waiting(tab, WaitingKind::MarketUnloaded { venue, scope }, ctx);
+                    OrderBookError::MarketUnloaded { .. } => {
+                        self.set_waiting(
+                            tab,
+                            WaitingKind::MarketUnloaded(selection.listing.route.venue),
+                            ctx,
+                        );
                     }
                     other => {
                         self.set_error(tab, other, ctx);
@@ -926,14 +959,45 @@ impl InstrumentTabBehavior for OrderBookBody {
 
         let host_gen = ctx.host.catalog.generation();
         let reader_gen = current_reader_generation(ctx);
-        if host_gen != self.seen_host_catalog_gen || reader_gen != self.seen_reader_catalog_gen {
+        let venue_gen = ctx.host.venue_tracker_generation();
+        if host_gen != self.seen_host_catalog_gen
+            || reader_gen != self.seen_reader_catalog_gen
+            || venue_gen != self.seen_venue_tracker_gen
+        {
             self.seen_host_catalog_gen = host_gen;
             self.seen_reader_catalog_gen = reader_gen;
-            if matches!(self.waiting_kind, Some(WaitingKind::MarketUnloaded { .. }))
-                && active_tab.selection.is_some()
-            {
-                self.activate_tab(active_tab, ctx);
-                return;
+            self.seen_venue_tracker_gen = venue_gen;
+            if let Some(sel) = active_tab.selection.as_ref() {
+                let route_loaded = ctx
+                    .host
+                    .service::<dyn CatalogReader>()
+                    .is_some_and(|cat| cat.snapshot().is_route_loaded(&sel.listing.route));
+                if !route_loaded {
+                    if !matches!(self.waiting_kind, Some(WaitingKind::MarketUnloaded(_))) {
+                        self.streams.stop_all();
+                        self.channel.advance_epoch();
+                        self.pointer_hover = None;
+                        self.active_hover = None;
+                        self.hover_card.hide(ctx.ui.window, &ctx.ui.theme);
+                        self.view.sync_hover_overlays(
+                            ctx.ui.window,
+                            &ctx.ui.theme,
+                            None,
+                            &self.displayed,
+                            self.asks_scroll_offset,
+                            self.bids_scroll_offset,
+                        );
+                    }
+                    self.set_waiting(
+                        active_tab,
+                        WaitingKind::MarketUnloaded(sel.listing.route.venue),
+                        ctx,
+                    );
+                    return;
+                } else if matches!(self.waiting_kind, Some(WaitingKind::MarketUnloaded(_))) {
+                    self.activate_tab(active_tab, ctx);
+                    return;
+                }
             }
         }
 
@@ -1121,12 +1185,14 @@ impl InstrumentTabBehavior for OrderBookBody {
                 }
                 SyncEvent::Error(err) => {
                     match err {
-                        OrderBookError::MarketUnloaded { venue, scope } => {
-                            self.set_waiting(
-                                active_tab,
-                                WaitingKind::MarketUnloaded { venue, scope },
-                                ctx,
-                            );
+                        OrderBookError::MarketUnloaded { .. } => {
+                            self.streams.stop_all();
+                            self.channel.advance_epoch();
+                            let venue = active_tab
+                                .selection
+                                .as_ref()
+                                .map_or(VenueId::Binance, |s| s.listing.route.venue);
+                            self.set_waiting(active_tab, WaitingKind::MarketUnloaded(venue), ctx);
                         }
                         other => {
                             self.set_error(active_tab, other, ctx);
@@ -1264,7 +1330,7 @@ impl InstrumentTabBehavior for OrderBookBody {
         active_tab: &mut InstrumentTabSlot<Self::TabConfig, Self::TabWarm>,
         ctx: &mut WidgetContext<'_>,
     ) {
-        if let Some(kind) = self.waiting_kind.clone() {
+        if let Some(kind) = self.waiting_kind {
             self.set_waiting(active_tab, kind, ctx);
         } else if let Some(err) = self.last_error.clone() {
             self.set_error(active_tab, err, ctx);

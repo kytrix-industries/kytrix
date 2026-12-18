@@ -1,6 +1,6 @@
 use std::sync::{
     Arc,
-    atomic::{AtomicU64, Ordering},
+    atomic::{AtomicU8, AtomicU64, Ordering},
 };
 
 use ahash::AHashMap;
@@ -28,7 +28,7 @@ use market_model::{
         PredictionLegRef, PredictionOrderBook, PredictionOrderBookUpdate, PredictionRange,
         PredictionSeries,
     },
-    venue::{CapabilityId, VenueId, VenueRoute, venue_requires_credentials},
+    venue::{CapabilityId, VenueId, VenueMask, VenueRoute, venue_requires_credentials},
 };
 use parking_lot::Mutex;
 use tokio::{runtime::Handle, sync::watch};
@@ -52,6 +52,10 @@ pub struct MarketHub {
     states_tx: watch::Sender<Arc<[(VenueId, VenueLoadState)]>>,
     load_cancels: Mutex<AHashMap<VenueId, (u64, CancellationToken)>>,
     next_load_id: AtomicU64,
+    active_load_ids: [AtomicU64; VenueId::ALL.len()],
+    loaded_mask: AtomicU8,
+    venue_epochs: [AtomicU64; VenueId::ALL.len()],
+    venue_commits: [Mutex<()>; VenueId::ALL.len()],
 }
 
 impl MarketHub {
@@ -107,6 +111,10 @@ impl MarketHub {
             states_tx,
             load_cancels: Mutex::new(AHashMap::with_capacity(VenueId::ALL.len())),
             next_load_id: AtomicU64::new(0),
+            active_load_ids: std::array::from_fn(|_| AtomicU64::new(0)),
+            loaded_mask: AtomicU8::new(0),
+            venue_epochs: std::array::from_fn(|_| AtomicU64::new(1)),
+            venue_commits: std::array::from_fn(|_| Mutex::new(())),
         }
     }
 
@@ -128,11 +136,20 @@ impl MarketHub {
             .ok_or(MarketError::VenueNotLoaded(venue))
     }
 
+    fn ensure_loaded(&self, venue: VenueId) -> Result<(), MarketError> {
+        if (self.loaded_mask.load(Ordering::Acquire) & VenueMask::single(venue).bits()) != 0 {
+            Ok(())
+        } else {
+            Err(MarketError::VenueNotLoaded(venue))
+        }
+    }
+
     fn market_feed_for(
         &self,
         route: &VenueRoute,
         cap: CapabilityId,
     ) -> Result<&dyn MarketFeedAdapter, MarketError> {
+        self.ensure_loaded(route.venue)?;
         self.adapter(route.venue)?
             .market_feed()
             .ok_or_else(|| MarketError::UnsupportedCapability {
@@ -146,6 +163,7 @@ impl MarketHub {
         route: &VenueRoute,
         cap: CapabilityId,
     ) -> Result<&dyn PerpStatsAdapter, MarketError> {
+        self.ensure_loaded(route.venue)?;
         self.adapter(route.venue)?
             .perp_stats()
             .ok_or_else(|| MarketError::UnsupportedCapability {
@@ -159,6 +177,7 @@ impl MarketHub {
         route: &VenueRoute,
         cap: CapabilityId,
     ) -> Result<&dyn PredictionAdapter, MarketError> {
+        self.ensure_loaded(route.venue)?;
         self.adapter(route.venue)?.prediction_feed().ok_or_else(|| {
             MarketError::UnsupportedCapability {
                 route: route.clone(),
@@ -171,6 +190,7 @@ impl MarketHub {
         &self,
         route: &VenueRoute,
     ) -> Result<&dyn HyperliquidWalletAdapter, MarketError> {
+        self.ensure_loaded(route.venue)?;
         self.adapter(route.venue)?
             .hyperliquid_wallet()
             .ok_or_else(|| MarketError::UnsupportedCapability {
@@ -183,11 +203,15 @@ impl MarketHub {
         &self,
         routes: &[VenueRoute],
     ) -> Result<&dyn HyperliquidWalletAdapter, MarketError> {
-        let route = routes
-            .first()
-            .cloned()
-            .unwrap_or_else(|| VenueRoute::new_static(VenueId::Hyperliquid, "core-perp"));
-        self.hl_wallet_for(&route)
+        if let Some(first) = routes.first() {
+            for route in routes {
+                self.ensure_loaded(route.venue)?;
+            }
+            self.hl_wallet_for(first)
+        } else {
+            let route = VenueRoute::new_static(VenueId::Hyperliquid, "core-perp");
+            self.hl_wallet_for(&route)
+        }
     }
 
     fn set_state(&self, venue: VenueId, next: VenueLoadState) {
@@ -202,7 +226,7 @@ impl MarketHub {
                 )
             })
             .collect();
-        let _ = self.states_tx.send(snap);
+        self.states_tx.send_replace(snap);
     }
 }
 
@@ -249,6 +273,10 @@ impl VenueDirectory for MarketHub {
             .unwrap_or(VenueLoadState::Unloaded)
     }
 
+    fn is_loaded(&self, venue: VenueId) -> bool {
+        (self.loaded_mask.load(Ordering::Acquire) & VenueMask::single(venue).bits()) != 0
+    }
+
     fn subscribe_states(&self) -> watch::Receiver<Arc<[(VenueId, VenueLoadState)]>> {
         self.states_tx.subscribe()
     }
@@ -268,42 +296,83 @@ impl VenueDirectory for MarketHub {
     fn load(&self, venue: VenueId) -> BoxFuture<'_, Result<(), MarketError>> {
         Box::pin(async move {
             let adapter = Arc::clone(self.adapter(venue)?);
-            if self.needs_credentials(venue) {
-                let err = MarketError::CredentialsRequired(venue);
-                self.set_state(venue, VenueLoadState::Failed(err.clone()));
-                return Err(err);
-            }
-
-            let load_id = self.next_load_id.fetch_add(1, Ordering::Relaxed) + 1;
+            let load_id;
+            let load_epoch;
+            let was_loaded;
             let token = self.ctx.transport.lifecycle().token().child_token();
+
             {
+                let _commit = self.venue_commits[venue as usize].lock();
+                load_epoch = self.venue_epochs[venue as usize].load(Ordering::Acquire);
+                was_loaded = self.is_loaded(venue);
+
+                if self.needs_credentials(venue) {
+                    let err = MarketError::CredentialsRequired(venue);
+                    if !was_loaded {
+                        self.set_state(venue, VenueLoadState::Failed(err.clone()));
+                    }
+                    return Err(err);
+                }
+
+                load_id = self.next_load_id.fetch_add(1, Ordering::Relaxed) + 1;
+                self.active_load_ids[venue as usize].store(load_id, Ordering::Release);
                 let mut cancels = self.load_cancels.lock();
                 if let Some((_, prev)) = cancels.insert(venue, (load_id, token.clone())) {
                     prev.cancel();
                 }
+                drop(cancels);
+                self.set_state(venue, VenueLoadState::Loading);
             }
-            self.set_state(venue, VenueLoadState::Loading);
 
             let res = adapter.load_catalog(&self.ctx, &token).await;
+
+            let _commit = self.venue_commits[venue as usize].lock();
             {
                 let mut cancels = self.load_cancels.lock();
                 if cancels.get(&venue).is_some_and(|(id, _)| *id == load_id) {
                     cancels.remove(&venue);
                 }
             }
+            let is_current_load =
+                self.active_load_ids[venue as usize].load(Ordering::Acquire) == load_id;
+            let epoch_changed =
+                self.venue_epochs[venue as usize].load(Ordering::Acquire) != load_epoch;
 
             match res {
                 Ok(loaded) => {
+                    if epoch_changed || token.is_cancelled() || !is_current_load {
+                        return Err(MarketError::Cancelled);
+                    }
+                    self.loaded_mask
+                        .fetch_or(VenueMask::single(venue).bits(), Ordering::AcqRel);
                     self.catalog.replace_venue(venue, loaded);
                     self.set_state(venue, VenueLoadState::Loaded);
                     Ok(())
                 }
                 Err(MarketError::Cancelled) => {
-                    self.set_state(venue, VenueLoadState::Unloaded);
+                    if epoch_changed {
+                        return Err(MarketError::Cancelled);
+                    }
+                    if is_current_load {
+                        if was_loaded && self.is_loaded(venue) {
+                            self.set_state(venue, VenueLoadState::Loaded);
+                        } else {
+                            self.set_state(venue, VenueLoadState::Unloaded);
+                        }
+                    }
                     Err(MarketError::Cancelled)
                 }
                 Err(err) => {
-                    self.set_state(venue, VenueLoadState::Failed(err.clone()));
+                    if epoch_changed {
+                        return Err(MarketError::Cancelled);
+                    }
+                    if is_current_load {
+                        if was_loaded && self.is_loaded(venue) {
+                            self.set_state(venue, VenueLoadState::Loaded);
+                        } else if !token.is_cancelled() {
+                            self.set_state(venue, VenueLoadState::Failed(err.clone()));
+                        }
+                    }
                     Err(err)
                 }
             }
@@ -311,10 +380,34 @@ impl VenueDirectory for MarketHub {
     }
 
     fn cancel_load(&self, venue: VenueId) {
+        let _commit = self.venue_commits[venue as usize].lock();
         if let Some((_, token)) = self.load_cancels.lock().remove(&venue) {
             token.cancel();
-            self.set_state(venue, VenueLoadState::Unloaded);
+            let next = if self.is_loaded(venue) {
+                VenueLoadState::Loaded
+            } else {
+                VenueLoadState::Unloaded
+            };
+            self.set_state(venue, next);
         }
+    }
+
+    fn disconnect(&self, venue: VenueId) -> BoxFuture<'_, ()> {
+        Box::pin(async move {
+            let _commit = self.venue_commits[venue as usize].lock();
+            self.loaded_mask
+                .fetch_and(!VenueMask::single(venue).bits(), Ordering::AcqRel);
+            self.venue_epochs[venue as usize].fetch_add(1, Ordering::AcqRel);
+            if let Some((_, token)) = self.load_cancels.lock().remove(&venue) {
+                token.cancel();
+            }
+            self.catalog.remove_venue(venue);
+            if let Ok(adapter) = self.adapter(venue) {
+                adapter.disconnect();
+            }
+            self.ctx.ws_pool.close_venue(venue);
+            self.set_state(venue, VenueLoadState::Unloaded);
+        })
     }
 }
 

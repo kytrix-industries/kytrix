@@ -108,7 +108,12 @@ struct FullStubAdapter {
     id: VenueId,
     fail_load: AtomicBool,
     delay_load: AtomicBool,
+    ignore_cancel: AtomicBool,
     load_count: AtomicU32,
+    disconnect_count: AtomicU32,
+    call_count: AtomicU32,
+    load_started_tx: Mutex<Option<tokio::sync::oneshot::Sender<()>>>,
+    load_release_rx: Mutex<Option<tokio::sync::oneshot::Receiver<()>>>,
     support_feeds: bool,
     ob_feed: StubOrderBookFeed,
 }
@@ -119,10 +124,28 @@ impl FullStubAdapter {
             id,
             fail_load: AtomicBool::new(false),
             delay_load: AtomicBool::new(false),
+            ignore_cancel: AtomicBool::new(false),
             load_count: AtomicU32::new(0),
+            disconnect_count: AtomicU32::new(0),
+            call_count: AtomicU32::new(0),
+            load_started_tx: Mutex::new(None),
+            load_release_rx: Mutex::new(None),
             support_feeds,
             ob_feed: StubOrderBookFeed::new(),
         }
+    }
+
+    fn arm_load_gate(
+        &self,
+    ) -> (
+        tokio::sync::oneshot::Receiver<()>,
+        tokio::sync::oneshot::Sender<()>,
+    ) {
+        let (started_tx, started_rx) = tokio::sync::oneshot::channel();
+        let (release_tx, release_rx) = tokio::sync::oneshot::channel();
+        *self.load_started_tx.lock() = Some(started_tx);
+        *self.load_release_rx.lock() = Some(release_rx);
+        (started_rx, release_tx)
     }
 }
 
@@ -168,8 +191,24 @@ impl VenueAdapter for FullStubAdapter {
         self.load_count.fetch_add(1, Ordering::Relaxed);
         let fail = self.fail_load.load(Ordering::Relaxed);
         let delay = self.delay_load.load(Ordering::Relaxed);
+        let ignore_cancel = self.ignore_cancel.load(Ordering::Acquire);
+        let started_tx = self.load_started_tx.lock().take();
+        let release_rx = self.load_release_rx.lock().take();
         let venue = self.id;
         Box::pin(async move {
+            if let Some(tx) = started_tx {
+                let _ = tx.send(());
+            }
+            if let Some(rx) = release_rx {
+                if ignore_cancel {
+                    let _ = rx.await;
+                } else {
+                    tokio::select! {
+                        _ = cancel.cancelled() => return Err(MarketError::Cancelled),
+                        _ = rx => {}
+                    }
+                }
+            }
             if delay {
                 tokio::select! {
                     _ = cancel.cancelled() => return Err(MarketError::Cancelled),
@@ -181,6 +220,10 @@ impl VenueAdapter for FullStubAdapter {
             }
             Ok(sample_loaded_catalog(venue, "BTC"))
         })
+    }
+
+    fn disconnect(&self) {
+        self.disconnect_count.fetch_add(1, Ordering::Relaxed);
     }
 
     fn supported_timeframes(&self, _route: &VenueRoute) -> Result<Vec<TimeFrame>, MarketError> {
@@ -218,6 +261,7 @@ impl MarketFeedAdapter for FullStubAdapter {
         _ctx: &'a VenueContext,
         _query: CandleQuery,
     ) -> BoxFuture<'a, Result<Vec<Candle>, MarketError>> {
+        self.call_count.fetch_add(1, Ordering::Relaxed);
         Box::pin(async { Ok(Vec::new()) })
     }
 
@@ -228,6 +272,7 @@ impl MarketFeedAdapter for FullStubAdapter {
         _timeframe: TimeFrame,
         _adjustment: Adjustment,
     ) -> BoxFuture<'a, Result<DataStream<Candle>, MarketError>> {
+        self.call_count.fetch_add(1, Ordering::Relaxed);
         Box::pin(async { Ok(data_stream_channel(4).1) })
     }
 
@@ -237,6 +282,7 @@ impl MarketFeedAdapter for FullStubAdapter {
         listing: ListingKey,
         _depth: u16,
     ) -> BoxFuture<'a, Result<OrderBookSnapshot, MarketError>> {
+        self.call_count.fetch_add(1, Ordering::Relaxed);
         let queued = self.ob_feed.snapshots.lock().pop_front();
         Box::pin(async move {
             match queued {
@@ -258,6 +304,7 @@ impl MarketFeedAdapter for FullStubAdapter {
         _listing: ListingKey,
         _depth: u16,
     ) -> BoxFuture<'a, Result<DataStream<OrderBookUpdate>, MarketError>> {
+        self.call_count.fetch_add(1, Ordering::Relaxed);
         let queued = self.ob_feed.next_stream.lock().take();
         Box::pin(async move { Ok(queued.unwrap_or_else(|| data_stream_channel(4).1)) })
     }
@@ -268,6 +315,7 @@ impl MarketFeedAdapter for FullStubAdapter {
         _listing: ListingKey,
         _limit: usize,
     ) -> BoxFuture<'a, Result<Vec<MarketTrade>, MarketError>> {
+        self.call_count.fetch_add(1, Ordering::Relaxed);
         Box::pin(async { Ok(Vec::new()) })
     }
 
@@ -276,6 +324,7 @@ impl MarketFeedAdapter for FullStubAdapter {
         _ctx: &'a VenueContext,
         _listing: ListingKey,
     ) -> BoxFuture<'a, Result<DataStream<MarketTrade>, MarketError>> {
+        self.call_count.fetch_add(1, Ordering::Relaxed);
         Box::pin(async { Ok(data_stream_channel(4).1) })
     }
 
@@ -284,6 +333,7 @@ impl MarketFeedAdapter for FullStubAdapter {
         _ctx: &'a VenueContext,
         _route: VenueRoute,
     ) -> BoxFuture<'a, Result<DataStream<ForceOrder>, MarketError>> {
+        self.call_count.fetch_add(1, Ordering::Relaxed);
         Box::pin(async { Ok(data_stream_channel(4).1) })
     }
 
@@ -292,6 +342,7 @@ impl MarketFeedAdapter for FullStubAdapter {
         _ctx: &'a VenueContext,
         listing: ListingKey,
     ) -> BoxFuture<'a, Result<Ticker, MarketError>> {
+        self.call_count.fetch_add(1, Ordering::Relaxed);
         Box::pin(async move {
             Ok(Ticker {
                 listing,
@@ -314,6 +365,7 @@ impl MarketFeedAdapter for FullStubAdapter {
         _ctx: &'a VenueContext,
         _route: VenueRoute,
     ) -> BoxFuture<'a, Result<Vec<Ticker>, MarketError>> {
+        self.call_count.fetch_add(1, Ordering::Relaxed);
         Box::pin(async { Ok(Vec::new()) })
     }
 
@@ -322,6 +374,7 @@ impl MarketFeedAdapter for FullStubAdapter {
         _ctx: &'a VenueContext,
         _listing: ListingKey,
     ) -> BoxFuture<'a, Result<DataStream<Ticker>, MarketError>> {
+        self.call_count.fetch_add(1, Ordering::Relaxed);
         Box::pin(async { Ok(data_stream_channel(4).1) })
     }
 }
@@ -332,6 +385,7 @@ impl PerpStatsAdapter for FullStubAdapter {
         _ctx: &'a VenueContext,
         _query: StatsQuery,
     ) -> BoxFuture<'a, Result<Vec<OpenInterestPoint>, MarketError>> {
+        self.call_count.fetch_add(1, Ordering::Relaxed);
         Box::pin(async { Ok(Vec::new()) })
     }
 
@@ -340,6 +394,7 @@ impl PerpStatsAdapter for FullStubAdapter {
         _ctx: &'a VenueContext,
         _query: StatsQuery,
     ) -> BoxFuture<'a, Result<Vec<LongShortRatioPoint>, MarketError>> {
+        self.call_count.fetch_add(1, Ordering::Relaxed);
         Box::pin(async { Ok(Vec::new()) })
     }
 
@@ -348,6 +403,7 @@ impl PerpStatsAdapter for FullStubAdapter {
         _ctx: &'a VenueContext,
         _query: StatsQuery,
     ) -> BoxFuture<'a, Result<Vec<LongShortRatioPoint>, MarketError>> {
+        self.call_count.fetch_add(1, Ordering::Relaxed);
         Box::pin(async { Ok(Vec::new()) })
     }
 
@@ -356,6 +412,7 @@ impl PerpStatsAdapter for FullStubAdapter {
         _ctx: &'a VenueContext,
         _query: StatsQuery,
     ) -> BoxFuture<'a, Result<Vec<LongShortRatioPoint>, MarketError>> {
+        self.call_count.fetch_add(1, Ordering::Relaxed);
         Box::pin(async { Ok(Vec::new()) })
     }
 
@@ -364,6 +421,7 @@ impl PerpStatsAdapter for FullStubAdapter {
         _ctx: &'a VenueContext,
         _query: StatsQuery,
     ) -> BoxFuture<'a, Result<Vec<TakerVolumePoint>, MarketError>> {
+        self.call_count.fetch_add(1, Ordering::Relaxed);
         Box::pin(async { Ok(Vec::new()) })
     }
 }
@@ -374,6 +432,7 @@ impl PredictionAdapter for FullStubAdapter {
         _ctx: &'a VenueContext,
         _query: PredictionEventsQuery,
     ) -> BoxFuture<'a, Result<PredictionEventsPage, MarketError>> {
+        self.call_count.fetch_add(1, Ordering::Relaxed);
         Box::pin(async {
             Ok(PredictionEventsPage {
                 events: Vec::new(),
@@ -388,6 +447,7 @@ impl PredictionAdapter for FullStubAdapter {
         _ctx: &'a VenueContext,
         event: PredictionEventRef,
     ) -> BoxFuture<'a, Result<PredictionEventDetail, MarketError>> {
+        self.call_count.fetch_add(1, Ordering::Relaxed);
         Box::pin(async move {
             Ok(PredictionEventDetail {
                 event,
@@ -404,6 +464,7 @@ impl PredictionAdapter for FullStubAdapter {
         _legs: Vec<PredictionLegRef>,
         _range: PredictionRange,
     ) -> BoxFuture<'a, Result<Vec<PredictionSeries>, MarketError>> {
+        self.call_count.fetch_add(1, Ordering::Relaxed);
         Box::pin(async { Ok(Vec::new()) })
     }
 
@@ -413,6 +474,7 @@ impl PredictionAdapter for FullStubAdapter {
         _event: PredictionEventRef,
         _legs: Vec<PredictionLegRef>,
     ) -> BoxFuture<'a, Result<DataStream<Vec<PredictionSeries>>, MarketError>> {
+        self.call_count.fetch_add(1, Ordering::Relaxed);
         Box::pin(async { Ok(data_stream_channel(4).1) })
     }
 
@@ -423,6 +485,7 @@ impl PredictionAdapter for FullStubAdapter {
         _legs: Vec<PredictionLegRef>,
         leg: PredictionLegRef,
     ) -> BoxFuture<'a, Result<PredictionOrderBook, MarketError>> {
+        self.call_count.fetch_add(1, Ordering::Relaxed);
         Box::pin(async move {
             Ok(PredictionOrderBook {
                 leg,
@@ -442,6 +505,7 @@ impl PredictionAdapter for FullStubAdapter {
         _legs: Vec<PredictionLegRef>,
         _leg: PredictionLegRef,
     ) -> BoxFuture<'a, Result<DataStream<Vec<PredictionOrderBookUpdate>>, MarketError>> {
+        self.call_count.fetch_add(1, Ordering::Relaxed);
         Box::pin(async { Ok(data_stream_channel(4).1) })
     }
 }
@@ -453,6 +517,7 @@ impl HyperliquidWalletAdapter for FullStubAdapter {
         _route: VenueRoute,
         _address: EvmAddress,
     ) -> BoxFuture<'a, Result<HyperliquidSpotState, MarketError>> {
+        self.call_count.fetch_add(1, Ordering::Relaxed);
         Box::pin(async { Ok(HyperliquidSpotState::default()) })
     }
 
@@ -462,6 +527,7 @@ impl HyperliquidWalletAdapter for FullStubAdapter {
         _route: VenueRoute,
         _address: EvmAddress,
     ) -> BoxFuture<'a, Result<HyperliquidPerpetualState, MarketError>> {
+        self.call_count.fetch_add(1, Ordering::Relaxed);
         Box::pin(async { Ok(HyperliquidPerpetualState::default()) })
     }
 
@@ -470,6 +536,7 @@ impl HyperliquidWalletAdapter for FullStubAdapter {
         _ctx: &'a VenueContext,
         _route: VenueRoute,
     ) -> BoxFuture<'a, Result<Vec<HyperliquidSpotPair>, MarketError>> {
+        self.call_count.fetch_add(1, Ordering::Relaxed);
         Box::pin(async { Ok(Vec::new()) })
     }
 
@@ -479,6 +546,7 @@ impl HyperliquidWalletAdapter for FullStubAdapter {
         _route: VenueRoute,
         _address: EvmAddress,
     ) -> BoxFuture<'a, Result<Vec<HyperliquidOpenOrder>, MarketError>> {
+        self.call_count.fetch_add(1, Ordering::Relaxed);
         Box::pin(async { Ok(Vec::new()) })
     }
 
@@ -488,6 +556,7 @@ impl HyperliquidWalletAdapter for FullStubAdapter {
         _routes: Vec<VenueRoute>,
         _address: EvmAddress,
     ) -> BoxFuture<'a, Result<Vec<HyperliquidHistoricalOrder>, MarketError>> {
+        self.call_count.fetch_add(1, Ordering::Relaxed);
         Box::pin(async { Ok(Vec::new()) })
     }
 
@@ -498,6 +567,7 @@ impl HyperliquidWalletAdapter for FullStubAdapter {
         _address: EvmAddress,
         _aggregate_by_time: bool,
     ) -> BoxFuture<'a, Result<Vec<HyperliquidUserFill>, MarketError>> {
+        self.call_count.fetch_add(1, Ordering::Relaxed);
         Box::pin(async { Ok(Vec::new()) })
     }
 
@@ -509,6 +579,7 @@ impl HyperliquidWalletAdapter for FullStubAdapter {
         _start: UnixMillis,
         _end: UnixMillis,
     ) -> BoxFuture<'a, Result<Vec<HyperliquidUserFill>, MarketError>> {
+        self.call_count.fetch_add(1, Ordering::Relaxed);
         Box::pin(async { Ok(Vec::new()) })
     }
 
@@ -519,6 +590,7 @@ impl HyperliquidWalletAdapter for FullStubAdapter {
         _address: EvmAddress,
         _start: UnixMillis,
     ) -> BoxFuture<'a, Result<Vec<HyperliquidLedgerEvent>, MarketError>> {
+        self.call_count.fetch_add(1, Ordering::Relaxed);
         Box::pin(async { Ok(Vec::new()) })
     }
 
@@ -528,6 +600,7 @@ impl HyperliquidWalletAdapter for FullStubAdapter {
         _routes: Vec<VenueRoute>,
         _address: EvmAddress,
     ) -> BoxFuture<'a, Result<DataStream<HyperliquidWalletUpdate>, MarketError>> {
+        self.call_count.fetch_add(1, Ordering::Relaxed);
         Box::pin(async { Ok(data_stream_channel(4).1) })
     }
 
@@ -537,6 +610,7 @@ impl HyperliquidWalletAdapter for FullStubAdapter {
         _routes: Vec<VenueRoute>,
         _address: EvmAddress,
     ) -> BoxFuture<'a, Result<DataStream<HyperliquidWalletUpdate>, MarketError>> {
+        self.call_count.fetch_add(1, Ordering::Relaxed);
         Box::pin(async { Ok(data_stream_channel(4).1) })
     }
 
@@ -545,6 +619,7 @@ impl HyperliquidWalletAdapter for FullStubAdapter {
         _ctx: &'a VenueContext,
         _routes: Vec<VenueRoute>,
     ) -> BoxFuture<'a, Result<DataStream<HyperliquidWalletUpdate>, MarketError>> {
+        self.call_count.fetch_add(1, Ordering::Relaxed);
         Box::pin(async { Ok(data_stream_channel(4).1) })
     }
 }
@@ -1453,7 +1528,9 @@ async fn market_hub_loading_state_machine_credentials_and_config_watch() {
         Err(MarketError::VenueNotLoaded(VenueId::Okx))
     );
 
+    assert!(!hub.is_loaded(VenueId::Binance));
     hub.load(VenueId::Binance).await.unwrap();
+    assert!(hub.is_loaded(VenueId::Binance));
     assert_eq!(hub.venue_state(VenueId::Binance), VenueLoadState::Loaded);
     assert_eq!(hub.snapshot().listings().len(), 1);
     assert_eq!(*gen_rx.borrow(), 2);
@@ -1466,6 +1543,16 @@ async fn market_hub_loading_state_machine_credentials_and_config_watch() {
 
     binance.fail_load.store(true, Ordering::Relaxed);
     assert_eq!(hub.load(VenueId::Binance).await, Err(MarketError::Timeout));
+    assert!(hub.is_loaded(VenueId::Binance));
+    assert_eq!(hub.venue_state(VenueId::Binance), VenueLoadState::Loaded);
+
+    hub.disconnect(VenueId::Binance).await;
+    assert!(!hub.is_loaded(VenueId::Binance));
+    assert_eq!(hub.venue_state(VenueId::Binance), VenueLoadState::Unloaded);
+    assert!(hub.snapshot().listings().is_empty());
+
+    assert_eq!(hub.load(VenueId::Binance).await, Err(MarketError::Timeout));
+    assert!(!hub.is_loaded(VenueId::Binance));
     assert_eq!(
         hub.venue_state(VenueId::Binance),
         VenueLoadState::Failed(MarketError::Timeout)
@@ -1566,8 +1653,11 @@ async fn market_hub_loading_state_machine_credentials_and_config_watch() {
 async fn market_hub_dispatch_all_ports_and_error_paths() {
     let rt = tokio::runtime::Handle::try_current().unwrap();
     let (transport, _) = plaintext_transport(1);
-    let (_venues_tx, venues_rx) = watch::channel(Arc::new(VenuesSnapshot {
-        settings: VenueSettings::default(),
+    let (venues_tx, venues_rx) = watch::channel(Arc::new(VenuesSnapshot {
+        settings: VenueSettings {
+            longbridge_has_credentials: true,
+            ..VenueSettings::default()
+        },
         generation: 1,
     }));
     let secrets: Arc<dyn config::secret::SecretStore> = Arc::new(InMemorySecretStore::new());
@@ -1582,6 +1672,7 @@ async fn market_hub_dispatch_all_ports_and_error_paths() {
         vec![binance, longbridge],
         ReconnectPolicy::default(),
     );
+    let _keep_venues_tx = &venues_tx;
 
     let b_route = VenueRoute::new_static(VenueId::Binance, BINANCE_SPOT);
     let lb_route = VenueRoute::new_static(VenueId::Longbridge, "us");
@@ -1611,6 +1702,9 @@ async fn market_hub_dispatch_all_ports_and_error_paths() {
         hub.order_book_depth(&okx_route).err(),
         Some(MarketError::VenueNotLoaded(VenueId::Okx))
     );
+
+    hub.load(VenueId::Binance).await.unwrap();
+    hub.load(VenueId::Longbridge).await.unwrap();
 
     let cq = CandleQuery {
         listing: key.clone(),
@@ -1888,6 +1982,7 @@ async fn orderbook_backpressure_gap_and_resync_recovery() {
         vec![binance],
         ReconnectPolicy::default(),
     );
+    hub.load(VenueId::Binance).await.unwrap();
 
     let mut book = BookState::from_snapshot(hub.order_book(listing.clone(), 20).await.unwrap());
     assert_eq!(book.sequence, 10);
@@ -2281,6 +2376,7 @@ proptest! {
                 vec![binance],
                 ReconnectPolicy::default(),
             );
+            hub.load(VenueId::Binance).await.unwrap();
 
             let mut local = BookState::from_snapshot(hub.order_book(listing.clone(), 20).await.unwrap());
             let mut sub = hub.subscribe_order_book(listing.clone(), 20).await.unwrap();
@@ -2429,4 +2525,1028 @@ fn orderbook_duplicate_zero_qty_crossing_and_partial_overlap_sequences() {
     };
     assert_eq!(book.apply_update(&uncross_with_zero), Ok(true));
     assert!(book.sorted_bids_desc()[0].price < book.sorted_asks_asc()[0].price);
+}
+
+async fn assert_all_data_endpoints_gated(
+    hub: &MarketHub,
+    b_route: &VenueRoute,
+    hl_route: &VenueRoute,
+    pm_route: &VenueRoute,
+) {
+    let b_key = ListingKey::new(b_route.clone(), "BTC/USDT");
+    let cq = CandleQuery {
+        listing: b_key.clone(),
+        timeframe: TimeFrame::Minute1,
+        adjustment: Adjustment::None,
+        start: None,
+        end: None,
+        limit: 10,
+    };
+    assert_eq!(
+        hub.candles(cq).await.err(),
+        Some(MarketError::VenueNotLoaded(VenueId::Binance))
+    );
+    assert_eq!(
+        hub.subscribe_candles(b_key.clone(), TimeFrame::Minute1, Adjustment::None)
+            .await
+            .err(),
+        Some(MarketError::VenueNotLoaded(VenueId::Binance))
+    );
+    assert_eq!(
+        hub.order_book(b_key.clone(), 10).await.err(),
+        Some(MarketError::VenueNotLoaded(VenueId::Binance))
+    );
+    assert_eq!(
+        hub.subscribe_order_book(b_key.clone(), 10).await.err(),
+        Some(MarketError::VenueNotLoaded(VenueId::Binance))
+    );
+    assert_eq!(
+        hub.trades(b_key.clone(), 10).await.err(),
+        Some(MarketError::VenueNotLoaded(VenueId::Binance))
+    );
+    assert_eq!(
+        hub.subscribe_trades(b_key.clone()).await.err(),
+        Some(MarketError::VenueNotLoaded(VenueId::Binance))
+    );
+    assert_eq!(
+        hub.subscribe_force_orders(b_route.clone()).await.err(),
+        Some(MarketError::VenueNotLoaded(VenueId::Binance))
+    );
+    assert_eq!(
+        hub.ticker(b_key.clone()).await.err(),
+        Some(MarketError::VenueNotLoaded(VenueId::Binance))
+    );
+    assert_eq!(
+        hub.all_tickers(b_route.clone()).await.err(),
+        Some(MarketError::VenueNotLoaded(VenueId::Binance))
+    );
+    assert_eq!(
+        hub.subscribe_ticker(b_key.clone()).await.err(),
+        Some(MarketError::VenueNotLoaded(VenueId::Binance))
+    );
+
+    let sq = StatsQuery {
+        listing: b_key,
+        timeframe: StatisticsTimeFrame::Minute5,
+        limit: 10,
+    };
+    assert_eq!(
+        hub.open_interest(sq.clone()).await.err(),
+        Some(MarketError::VenueNotLoaded(VenueId::Binance))
+    );
+    assert_eq!(
+        hub.top_trader_account_ratio(sq.clone()).await.err(),
+        Some(MarketError::VenueNotLoaded(VenueId::Binance))
+    );
+    assert_eq!(
+        hub.top_trader_position_ratio(sq.clone()).await.err(),
+        Some(MarketError::VenueNotLoaded(VenueId::Binance))
+    );
+    assert_eq!(
+        hub.long_short_account_ratio(sq.clone()).await.err(),
+        Some(MarketError::VenueNotLoaded(VenueId::Binance))
+    );
+    assert_eq!(
+        hub.taker_volume(sq).await.err(),
+        Some(MarketError::VenueNotLoaded(VenueId::Binance))
+    );
+
+    let pm_ev = PredictionEventRef {
+        route: pm_route.clone(),
+        event_id: SmolStr::new_static("e1"),
+    };
+    let pm_leg = PredictionLegRef {
+        market: PredictionMarketRef {
+            event: pm_ev.clone(),
+            market_id: SmolStr::new_static("m1"),
+        },
+        leg_id: SmolStr::new_static("y"),
+    };
+    assert_eq!(
+        hub.prediction_events(PredictionEventsQuery {
+            venue: VenueId::Polymarket,
+            category: None,
+            search: None,
+            cursor: None,
+            page_size: 10,
+        })
+        .await
+        .err(),
+        Some(MarketError::VenueNotLoaded(VenueId::Polymarket))
+    );
+    assert_eq!(
+        hub.prediction_event(pm_ev.clone()).await.err(),
+        Some(MarketError::VenueNotLoaded(VenueId::Polymarket))
+    );
+    assert_eq!(
+        hub.prediction_series(pm_ev.clone(), vec![pm_leg.clone()], PredictionRange::All)
+            .await
+            .err(),
+        Some(MarketError::VenueNotLoaded(VenueId::Polymarket))
+    );
+    assert_eq!(
+        hub.subscribe_prediction_series(pm_ev.clone(), vec![pm_leg.clone()])
+            .await
+            .err(),
+        Some(MarketError::VenueNotLoaded(VenueId::Polymarket))
+    );
+    assert_eq!(
+        hub.prediction_order_book(pm_ev.clone(), vec![pm_leg.clone()], pm_leg.clone())
+            .await
+            .err(),
+        Some(MarketError::VenueNotLoaded(VenueId::Polymarket))
+    );
+    assert_eq!(
+        hub.subscribe_prediction_order_book(pm_ev, vec![pm_leg.clone()], pm_leg)
+            .await
+            .err(),
+        Some(MarketError::VenueNotLoaded(VenueId::Polymarket))
+    );
+
+    let addr = EvmAddress::from_bytes([7u8; 20]);
+    assert_eq!(
+        hub.spot_state(hl_route.clone(), addr).await.err(),
+        Some(MarketError::VenueNotLoaded(VenueId::Hyperliquid))
+    );
+    assert_eq!(
+        hub.perpetual_state(hl_route.clone(), addr).await.err(),
+        Some(MarketError::VenueNotLoaded(VenueId::Hyperliquid))
+    );
+    assert_eq!(
+        hub.spot_pairs(hl_route.clone()).await.err(),
+        Some(MarketError::VenueNotLoaded(VenueId::Hyperliquid))
+    );
+    assert_eq!(
+        hub.open_orders(hl_route.clone(), addr).await.err(),
+        Some(MarketError::VenueNotLoaded(VenueId::Hyperliquid))
+    );
+    assert_eq!(
+        hub.historical_orders(vec![hl_route.clone()], addr)
+            .await
+            .err(),
+        Some(MarketError::VenueNotLoaded(VenueId::Hyperliquid))
+    );
+    assert_eq!(
+        hub.user_fills(vec![hl_route.clone()], addr, false)
+            .await
+            .err(),
+        Some(MarketError::VenueNotLoaded(VenueId::Hyperliquid))
+    );
+    assert_eq!(
+        hub.user_fills_by_time(
+            vec![hl_route.clone()],
+            addr,
+            UnixMillis::ZERO,
+            UnixMillis::ZERO
+        )
+        .await
+        .err(),
+        Some(MarketError::VenueNotLoaded(VenueId::Hyperliquid))
+    );
+    assert_eq!(
+        hub.user_ledger(vec![hl_route.clone()], addr, UnixMillis::ZERO)
+            .await
+            .err(),
+        Some(MarketError::VenueNotLoaded(VenueId::Hyperliquid))
+    );
+    assert_eq!(
+        hub.subscribe_user_fills(vec![hl_route.clone()], addr)
+            .await
+            .err(),
+        Some(MarketError::VenueNotLoaded(VenueId::Hyperliquid))
+    );
+    assert_eq!(
+        hub.subscribe_user_ledger(vec![hl_route.clone()], addr)
+            .await
+            .err(),
+        Some(MarketError::VenueNotLoaded(VenueId::Hyperliquid))
+    );
+    assert_eq!(
+        hub.subscribe_fast_contexts(vec![hl_route.clone()])
+            .await
+            .err(),
+        Some(MarketError::VenueNotLoaded(VenueId::Hyperliquid))
+    );
+}
+
+#[tokio::test]
+async fn market_hub_unloaded_and_disconnected_hard_gate_blocks_all_endpoints() {
+    let rt = tokio::runtime::Handle::try_current().unwrap();
+    let (transport, _) = plaintext_transport(1);
+    let (_venues_tx, venues_rx) = watch::channel(Arc::new(VenuesSnapshot {
+        settings: VenueSettings::default(),
+        generation: 1,
+    }));
+    let secrets: Arc<dyn config::secret::SecretStore> = Arc::new(InMemorySecretStore::new());
+    let binance = Arc::new(FullStubAdapter::new(VenueId::Binance, true));
+    let hyperliquid = Arc::new(FullStubAdapter::new(VenueId::Hyperliquid, true));
+    let polymarket = Arc::new(FullStubAdapter::new(VenueId::Polymarket, true));
+
+    let hub = MarketHub::new(
+        rt,
+        Arc::clone(&transport),
+        venues_rx,
+        secrets,
+        vec![binance.clone(), hyperliquid.clone(), polymarket.clone()],
+        ReconnectPolicy::default(),
+    );
+
+    let b_route = VenueRoute::new_static(VenueId::Binance, BINANCE_SPOT);
+    let hl_route = VenueRoute::new_static(VenueId::Hyperliquid, "core-perp");
+    let pm_route = VenueRoute::new_static(VenueId::Polymarket, "predict");
+
+    assert!(!hub.is_loaded(VenueId::Binance));
+    assert!(!hub.is_loaded(VenueId::Hyperliquid));
+    assert!(!hub.is_loaded(VenueId::Polymarket));
+
+    assert_all_data_endpoints_gated(&hub, &b_route, &hl_route, &pm_route).await;
+    assert_eq!(binance.call_count.load(Ordering::Acquire), 0);
+    assert_eq!(hyperliquid.call_count.load(Ordering::Acquire), 0);
+    assert_eq!(polymarket.call_count.load(Ordering::Acquire), 0);
+
+    hub.load(VenueId::Binance).await.unwrap();
+    hub.load(VenueId::Hyperliquid).await.unwrap();
+    hub.load(VenueId::Polymarket).await.unwrap();
+    assert!(hub.is_loaded(VenueId::Binance));
+    assert!(hub.is_loaded(VenueId::Hyperliquid));
+    assert!(hub.is_loaded(VenueId::Polymarket));
+
+    let b_key = ListingKey::new(b_route.clone(), "BTC/USDT");
+    hub.ticker(b_key.clone()).await.unwrap();
+    let addr = EvmAddress::from_bytes([7u8; 20]);
+    hub.spot_state(hl_route.clone(), addr).await.unwrap();
+    hub.prediction_events(PredictionEventsQuery {
+        venue: VenueId::Polymarket,
+        category: None,
+        search: None,
+        cursor: None,
+        page_size: 10,
+    })
+    .await
+    .unwrap();
+    assert!(binance.call_count.load(Ordering::Acquire) > 0);
+    assert!(hyperliquid.call_count.load(Ordering::Acquire) > 0);
+    assert!(polymarket.call_count.load(Ordering::Acquire) > 0);
+
+    assert_eq!(
+        hub.historical_orders(
+            vec![
+                hl_route.clone(),
+                VenueRoute::new_static(VenueId::Okx, "swap")
+            ],
+            addr
+        )
+        .await
+        .err(),
+        Some(MarketError::VenueNotLoaded(VenueId::Okx))
+    );
+
+    hub.disconnect(VenueId::Binance).await;
+    hub.disconnect(VenueId::Hyperliquid).await;
+    hub.disconnect(VenueId::Polymarket).await;
+    assert_eq!(binance.disconnect_count.load(Ordering::Acquire), 1);
+    assert_eq!(hyperliquid.disconnect_count.load(Ordering::Acquire), 1);
+    assert_eq!(polymarket.disconnect_count.load(Ordering::Acquire), 1);
+
+    binance.call_count.store(0, Ordering::Release);
+    hyperliquid.call_count.store(0, Ordering::Release);
+    polymarket.call_count.store(0, Ordering::Release);
+
+    assert_all_data_endpoints_gated(&hub, &b_route, &hl_route, &pm_route).await;
+    assert_eq!(binance.call_count.load(Ordering::Acquire), 0);
+    assert_eq!(hyperliquid.call_count.load(Ordering::Acquire), 0);
+    assert_eq!(polymarket.call_count.load(Ordering::Acquire), 0);
+
+    hub.load(VenueId::Binance).await.unwrap();
+    assert!(hub.is_loaded(VenueId::Binance));
+    hub.ticker(b_key).await.unwrap();
+    assert_eq!(binance.call_count.load(Ordering::Acquire), 1);
+
+    transport.lifecycle().cancel();
+}
+
+#[tokio::test]
+async fn ws_pool_close_venue_and_disconnect_cleanup_preserves_other_venues_and_kytrix_ws() {
+    let rt = tokio::runtime::Handle::try_current().unwrap();
+    let addr = spawn_ws_server(
+        Arc::new(AtomicU32::new(0)),
+        Arc::new(AtomicU32::new(0)),
+        Arc::new(AtomicBool::new(false)),
+    )
+    .await;
+
+    let (transport, _) = plaintext_transport(11);
+    let (_venues_tx, venues_rx) = watch::channel(Arc::new(VenuesSnapshot {
+        settings: VenueSettings::default(),
+        generation: 1,
+    }));
+    let secrets: Arc<dyn config::secret::SecretStore> = Arc::new(InMemorySecretStore::new());
+    let binance = Arc::new(FullStubAdapter::new(VenueId::Binance, true));
+    let okx = Arc::new(FullStubAdapter::new(VenueId::Okx, true));
+
+    let hub = MarketHub::new(
+        rt.clone(),
+        Arc::clone(&transport),
+        venues_rx,
+        secrets,
+        vec![binance.clone(), okx.clone()],
+        ReconnectPolicy {
+            initial_delay: Duration::from_secs(5),
+            max_delay: Duration::from_secs(5),
+            max_attempts: Some(3),
+        },
+    );
+    let mut metrics_rx = hub.subscribe_ws_metrics();
+    let mut states_rx = hub.subscribe_states();
+
+    hub.ws_pool().upsert_external_metric(WsConnectionMetrics {
+        id: SmolStr::new_static("kytrix:ws"),
+        label: SmolStr::new_static("Kytrix Cloud"),
+        short_label: SmolStr::new_static("KYT"),
+        scope: SmolStr::new_static("ws"),
+        state: WsConnectionState::Connected,
+        rtt_ms: Some(12),
+        updated_at: UnixMillis::now(),
+    });
+
+    hub.load(VenueId::Binance).await.unwrap();
+    hub.load(VenueId::Okx).await.unwrap();
+
+    let cancel = CancellationToken::new();
+    let b_spot = hub
+        .ws_pool()
+        .get_or_connect(
+            WsConnKey {
+                venue: VenueId::Binance,
+                scope: SmolStr::new_static("spot"),
+                url: SmolStr::new(format!("ws://{addr}/ws")),
+                credential_generation: 1,
+            },
+            RouteKey::new_static("venue:binance"),
+            HeaderMap::new(),
+            Some(HeartbeatSpec {
+                interval: Duration::from_millis(15),
+                send_while_active: true,
+                payload: WsMessage::Text(SmolStr::new_static("ping")),
+            }),
+            &cancel,
+        )
+        .await
+        .unwrap();
+    let b_perp = hub
+        .ws_pool()
+        .get_or_connect(
+            WsConnKey {
+                venue: VenueId::Binance,
+                scope: SmolStr::new_static("usd-m-perp"),
+                url: SmolStr::new(format!("ws://{addr}/ws")),
+                credential_generation: 1,
+            },
+            RouteKey::new_static("venue:binance"),
+            HeaderMap::new(),
+            None,
+            &cancel,
+        )
+        .await
+        .unwrap();
+    let okx_spot = hub
+        .ws_pool()
+        .get_or_connect(
+            WsConnKey {
+                venue: VenueId::Okx,
+                scope: SmolStr::new_static("spot"),
+                url: SmolStr::new(format!("ws://{addr}/ws")),
+                credential_generation: 1,
+            },
+            RouteKey::new_static("venue:okx"),
+            HeaderMap::new(),
+            None,
+            &cancel,
+        )
+        .await
+        .unwrap();
+
+    let mut b_sub = b_spot.subscribe(8, None, None).unwrap();
+    let mut okx_sub = okx_spot.subscribe(8, None, None).unwrap();
+
+    wait_watch(&mut metrics_rx, Duration::from_secs(3), |snap| {
+        snap.iter().any(|m| m.id == "binance:spot")
+            && snap.iter().any(|m| m.id == "binance:usd-m-perp")
+            && snap.iter().any(|m| m.id == "okx:spot")
+            && snap.iter().any(|m| m.id == "kytrix:ws")
+    })
+    .await;
+
+    let epoch_before = hub.ws_pool().venue_epoch(VenueId::Binance);
+    hub.disconnect(VenueId::Binance).await;
+
+    assert_eq!(binance.disconnect_count.load(Ordering::Acquire), 1);
+    assert_eq!(okx.disconnect_count.load(Ordering::Acquire), 0);
+    assert!(!hub.is_loaded(VenueId::Binance));
+    assert_eq!(hub.venue_state(VenueId::Binance), VenueLoadState::Unloaded);
+    assert!(hub.is_loaded(VenueId::Okx));
+    assert_eq!(hub.venue_state(VenueId::Okx), VenueLoadState::Loaded);
+    assert!(
+        states_rx
+            .borrow_and_update()
+            .iter()
+            .any(|(v, s)| *v == VenueId::Binance && *s == VenueLoadState::Unloaded)
+    );
+    assert!(
+        hub.snapshot()
+            .listings()
+            .iter()
+            .all(|l| l.key.route.venue == VenueId::Okx)
+    );
+    assert!(
+        hub.snapshot()
+            .scopes()
+            .iter()
+            .all(|s| s.route.venue == VenueId::Okx)
+    );
+
+    assert_eq!(
+        hub.ws_pool().venue_epoch(VenueId::Binance),
+        epoch_before + 1
+    );
+    assert!(b_spot.is_closed());
+    assert!(b_perp.is_closed());
+    assert!(!okx_spot.is_closed());
+    assert_eq!(hub.ws_pool().active_sessions(), 1);
+
+    let snap_after = metrics_rx.borrow_and_update().clone();
+    assert!(!snap_after.iter().any(|m| m.id.starts_with("binance:")));
+    assert!(snap_after.iter().any(|m| m.id == "okx:spot"));
+    assert!(snap_after.iter().any(|m| m.id == "kytrix:ws"));
+
+    let mut b_closed = false;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    while tokio::time::Instant::now() < deadline {
+        match tokio::time::timeout(Duration::from_millis(200), b_sub.stream_mut().recv()).await {
+            Ok(Some(StreamEvent::Status(StreamState::Closed(StreamCloseReason::Cancelled))))
+            | Ok(None) => {
+                b_closed = true;
+                break;
+            }
+            Ok(Some(_)) => continue,
+            Err(_) => break,
+        }
+    }
+    assert!(b_closed);
+
+    okx_spot
+        .send(WsMessage::Text(SmolStr::new_static("okx:alive")))
+        .await
+        .unwrap();
+    let mut saw_okx_echo = false;
+    let okx_deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    while tokio::time::Instant::now() < okx_deadline {
+        if let Ok(Some(StreamEvent::Item(WsMessage::Text(msg)))) =
+            tokio::time::timeout(Duration::from_millis(200), okx_sub.stream_mut().recv()).await
+            && msg.as_str() == "okx:alive"
+        {
+            saw_okx_echo = true;
+            break;
+        }
+    }
+    assert!(saw_okx_echo);
+
+    let dial_started = Arc::new(tokio::sync::Notify::new());
+    let dial_release = Arc::new(tokio::sync::Notify::new());
+    let delayed_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let delayed_addr = delayed_listener.local_addr().unwrap();
+    let dial_started_srv = Arc::clone(&dial_started);
+    let dial_release_srv = Arc::clone(&dial_release);
+    tokio::spawn(async move {
+        loop {
+            let Ok((stream, _)) = delayed_listener.accept().await else {
+                break;
+            };
+            let started = Arc::clone(&dial_started_srv);
+            let release = Arc::clone(&dial_release_srv);
+            tokio::spawn(async move {
+                let io = TokioIo::new(stream);
+                let _ = http1::Builder::new()
+                    .serve_connection(
+                        io,
+                        service_fn(move |mut req: Request<Incoming>| {
+                            let started = Arc::clone(&started);
+                            let release = Arc::clone(&release);
+                            async move {
+                                started.notify_one();
+                                release.notified().await;
+                                let (resp, fut) = yawc::WebSocket::upgrade(&mut req).unwrap();
+                                tokio::spawn(async move {
+                                    let _ws = fut.await;
+                                });
+                                Ok::<_, hyper::Error>(resp)
+                            }
+                        }),
+                    )
+                    .with_upgrades()
+                    .await;
+            });
+        }
+    });
+
+    let pool = Arc::clone(hub.ws_pool());
+    let delayed_key = WsConnKey {
+        venue: VenueId::Binance,
+        scope: SmolStr::new_static("spot"),
+        url: SmolStr::new(format!("ws://{delayed_addr}/ws")),
+        credential_generation: 2,
+    };
+    let pool_dial = Arc::clone(&pool);
+    let key_dial = delayed_key.clone();
+    let dial_task = rt.spawn(async move {
+        pool_dial
+            .get_or_connect(
+                key_dial,
+                RouteKey::new_static("venue:binance"),
+                HeaderMap::new(),
+                None,
+                &CancellationToken::new(),
+            )
+            .await
+    });
+    let pool_waiter = Arc::clone(&pool);
+    let key_waiter = delayed_key.clone();
+    dial_started.notified().await;
+    let waiter_task = rt.spawn(async move {
+        pool_waiter
+            .get_or_connect(
+                key_waiter,
+                RouteKey::new_static("venue:binance"),
+                HeaderMap::new(),
+                None,
+                &CancellationToken::new(),
+            )
+            .await
+    });
+    tokio::task::yield_now().await;
+    pool.close_venue(VenueId::Binance);
+    dial_release.notify_waiters();
+
+    assert_eq!(dial_task.await.unwrap().err(), Some(MarketError::Cancelled));
+    assert_eq!(
+        waiter_task.await.unwrap().err(),
+        Some(MarketError::Cancelled)
+    );
+
+    let cancel_dial = CancellationToken::new();
+    let dial_task2 = rt.spawn({
+        let pool = Arc::clone(&pool);
+        let key = delayed_key.clone();
+        let cancel_dial = cancel_dial.clone();
+        async move {
+            pool.get_or_connect(
+                key,
+                RouteKey::new_static("venue:binance"),
+                HeaderMap::new(),
+                None,
+                &cancel_dial,
+            )
+            .await
+        }
+    });
+    dial_started.notified().await;
+    cancel_dial.cancel();
+    dial_release.notify_waiters();
+    assert_eq!(
+        dial_task2.await.unwrap().err(),
+        Some(MarketError::Cancelled)
+    );
+
+    let reconnecting_addr = spawn_ws_server(
+        Arc::new(AtomicU32::new(0)),
+        Arc::new(AtomicU32::new(0)),
+        Arc::new(AtomicBool::new(true)),
+    )
+    .await;
+    let recon_session = pool
+        .get_or_connect(
+            WsConnKey {
+                venue: VenueId::Binance,
+                scope: SmolStr::new_static("spot"),
+                url: SmolStr::new(format!("ws://{reconnecting_addr}/ws")),
+                credential_generation: 3,
+            },
+            RouteKey::new_static("venue:binance"),
+            HeaderMap::new(),
+            None,
+            &CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+    let _ = recon_session
+        .send(WsMessage::Text(SmolStr::new_static("drop")))
+        .await;
+    wait_watch(&mut metrics_rx, Duration::from_secs(3), |snap| {
+        snap.iter()
+            .any(|m| m.id == "binance:spot" && m.state == WsConnectionState::Reconnecting)
+    })
+    .await;
+    pool.close_venue(VenueId::Binance);
+    assert!(
+        !metrics_rx
+            .borrow_and_update()
+            .iter()
+            .any(|m| m.id.starts_with("binance:"))
+    );
+
+    transport.lifecycle().cancel();
+}
+
+#[tokio::test]
+async fn market_hub_concurrent_load_and_disconnect_epoch_invalidation() {
+    let rt = tokio::runtime::Handle::try_current().unwrap();
+    let (transport, _) = plaintext_transport(1);
+    let (_venues_tx, venues_rx) = watch::channel(Arc::new(VenuesSnapshot {
+        settings: VenueSettings::default(),
+        generation: 1,
+    }));
+    let secrets: Arc<dyn config::secret::SecretStore> = Arc::new(InMemorySecretStore::new());
+    let binance = Arc::new(FullStubAdapter::new(VenueId::Binance, true));
+
+    let hub = Arc::new(MarketHub::new(
+        rt.clone(),
+        Arc::clone(&transport),
+        venues_rx,
+        secrets,
+        vec![binance.clone()],
+        ReconnectPolicy::default(),
+    ));
+
+    let (started_rx, release_tx) = binance.arm_load_gate();
+    let hub_task = Arc::clone(&hub);
+    let load_task = rt.spawn(async move { hub_task.load(VenueId::Binance).await });
+    started_rx.await.unwrap();
+    assert_eq!(hub.venue_state(VenueId::Binance), VenueLoadState::Loading);
+
+    hub.disconnect(VenueId::Binance).await;
+    let _ = release_tx.send(());
+    assert_eq!(load_task.await.unwrap(), Err(MarketError::Cancelled));
+    assert!(!hub.is_loaded(VenueId::Binance));
+    assert_eq!(hub.venue_state(VenueId::Binance), VenueLoadState::Unloaded);
+    assert!(hub.snapshot().listings().is_empty());
+
+    binance.ignore_cancel.store(true, Ordering::Release);
+    let (started_rx2, release_tx2) = binance.arm_load_gate();
+    let hub_task2 = Arc::clone(&hub);
+    let load_task2 = rt.spawn(async move { hub_task2.load(VenueId::Binance).await });
+    started_rx2.await.unwrap();
+
+    hub.disconnect(VenueId::Binance).await;
+    let _ = release_tx2.send(());
+    assert_eq!(load_task2.await.unwrap(), Err(MarketError::Cancelled));
+    assert!(!hub.is_loaded(VenueId::Binance));
+    assert_eq!(hub.venue_state(VenueId::Binance), VenueLoadState::Unloaded);
+    assert!(hub.snapshot().listings().is_empty());
+
+    hub.disconnect(VenueId::Okx).await;
+    assert!(!hub.is_loaded(VenueId::Okx));
+    assert_eq!(hub.venue_state(VenueId::Okx), VenueLoadState::Unloaded);
+
+    transport.lifecycle().cancel();
+}
+
+#[tokio::test]
+async fn market_hub_refresh_failure_and_cancel_preserve_loaded_state() {
+    let rt = tokio::runtime::Handle::try_current().unwrap();
+    let (transport, _) = plaintext_transport(1);
+    let (venues_tx, venues_rx) = watch::channel(Arc::new(VenuesSnapshot {
+        settings: VenueSettings {
+            longbridge_has_credentials: true,
+            ..VenueSettings::default()
+        },
+        generation: 1,
+    }));
+    let secrets: Arc<dyn config::secret::SecretStore> = Arc::new(InMemorySecretStore::new());
+    let binance = Arc::new(FullStubAdapter::new(VenueId::Binance, true));
+    let longbridge = Arc::new(FullStubAdapter::new(VenueId::Longbridge, false));
+
+    let hub = Arc::new(MarketHub::new(
+        rt.clone(),
+        Arc::clone(&transport),
+        venues_rx,
+        secrets,
+        vec![binance.clone(), longbridge],
+        ReconnectPolicy::default(),
+    ));
+
+    hub.load(VenueId::Binance).await.unwrap();
+    hub.load(VenueId::Longbridge).await.unwrap();
+    assert!(hub.is_loaded(VenueId::Binance));
+    assert!(hub.is_loaded(VenueId::Longbridge));
+    assert_eq!(hub.snapshot().listings().len(), 2);
+
+    let (started_rx, release_tx) = binance.arm_load_gate();
+    let hub_refresh = Arc::clone(&hub);
+    let refresh_task = rt.spawn(async move { hub_refresh.load(VenueId::Binance).await });
+    started_rx.await.unwrap();
+    assert_eq!(hub.venue_state(VenueId::Binance), VenueLoadState::Loading);
+    assert!(hub.is_loaded(VenueId::Binance));
+
+    let b_route = VenueRoute::new_static(VenueId::Binance, BINANCE_SPOT);
+    hub.ticker(ListingKey::new(b_route.clone(), "BTC/USDT"))
+        .await
+        .unwrap();
+
+    hub.cancel_load(VenueId::Binance);
+    let _ = release_tx.send(());
+    assert_eq!(refresh_task.await.unwrap(), Err(MarketError::Cancelled));
+    assert!(hub.is_loaded(VenueId::Binance));
+    assert_eq!(hub.venue_state(VenueId::Binance), VenueLoadState::Loaded);
+    assert_eq!(hub.snapshot().listings().len(), 2);
+
+    binance.fail_load.store(true, Ordering::Release);
+    assert_eq!(hub.load(VenueId::Binance).await, Err(MarketError::Timeout));
+    assert!(hub.is_loaded(VenueId::Binance));
+    assert_eq!(hub.venue_state(VenueId::Binance), VenueLoadState::Loaded);
+    assert_eq!(hub.snapshot().listings().len(), 2);
+    hub.ticker(ListingKey::new(b_route, "BTC/USDT"))
+        .await
+        .unwrap();
+
+    let _ = venues_tx.send(Arc::new(VenuesSnapshot {
+        settings: VenueSettings {
+            longbridge_has_credentials: false,
+            ..VenueSettings::default()
+        },
+        generation: 2,
+    }));
+    wait_cond(Duration::from_secs(3), || {
+        hub.needs_credentials(VenueId::Longbridge)
+    })
+    .await;
+    assert_eq!(
+        hub.load(VenueId::Longbridge).await,
+        Err(MarketError::CredentialsRequired(VenueId::Longbridge))
+    );
+    assert!(hub.is_loaded(VenueId::Longbridge));
+    assert_eq!(hub.venue_state(VenueId::Longbridge), VenueLoadState::Loaded);
+
+    transport.lifecycle().cancel();
+}
+
+#[tokio::test]
+async fn market_hub_and_catalog_store_watch_reflect_updates_without_prior_subscriber() {
+    let rt = tokio::runtime::Handle::try_current().unwrap();
+    let (transport, _) = plaintext_transport(1);
+    let (_venues_tx, venues_rx) = watch::channel(Arc::new(VenuesSnapshot {
+        settings: VenueSettings::default(),
+        generation: 1,
+    }));
+    let secrets: Arc<dyn config::secret::SecretStore> = Arc::new(InMemorySecretStore::new());
+    let binance = Arc::new(FullStubAdapter::new(VenueId::Binance, true));
+
+    let hub = MarketHub::new(
+        rt,
+        Arc::clone(&transport),
+        venues_rx,
+        secrets,
+        vec![binance],
+        ReconnectPolicy::default(),
+    );
+
+    hub.load(VenueId::Binance).await.unwrap();
+    assert!(hub.is_loaded(VenueId::Binance));
+    assert_eq!(hub.venue_state(VenueId::Binance), VenueLoadState::Loaded);
+
+    let late_states_rx = hub.subscribe_states();
+    let late_state = late_states_rx
+        .borrow()
+        .iter()
+        .find(|(v, _)| *v == VenueId::Binance)
+        .map(|(_, s)| s.clone());
+    assert_eq!(late_state, Some(VenueLoadState::Loaded));
+
+    let expected_gen = hub.snapshot().generation();
+    let late_gen_rx = hub.subscribe_generation();
+    assert_eq!(*late_gen_rx.borrow(), expected_gen);
+
+    drop(late_states_rx);
+    drop(late_gen_rx);
+
+    hub.disconnect(VenueId::Binance).await;
+    assert!(!hub.is_loaded(VenueId::Binance));
+    assert_eq!(hub.venue_state(VenueId::Binance), VenueLoadState::Unloaded);
+
+    let post_drop_states_rx = hub.subscribe_states();
+    let post_drop_state = post_drop_states_rx
+        .borrow()
+        .iter()
+        .find(|(v, _)| *v == VenueId::Binance)
+        .map(|(_, s)| s.clone());
+    assert_eq!(post_drop_state, Some(VenueLoadState::Unloaded));
+
+    let expected_gen_after = hub.snapshot().generation();
+    let post_drop_gen_rx = hub.subscribe_generation();
+    assert_eq!(*post_drop_gen_rx.borrow(), expected_gen_after);
+
+    let store = CatalogStore::new();
+    let g1 = store.replace_venue(
+        VenueId::Binance,
+        sample_loaded_catalog(VenueId::Binance, "BTC"),
+    );
+    assert_eq!(*store.subscribe_generation().borrow(), g1);
+    let g2 = store.remove_venue(VenueId::Binance);
+    assert_eq!(*store.subscribe_generation().borrow(), g2);
+
+    transport.lifecycle().cancel();
+}
+
+#[tokio::test]
+async fn market_hub_superseded_load_does_not_overwrite_later_loaded_state() {
+    let rt = tokio::runtime::Handle::try_current().unwrap();
+    let (transport, _) = plaintext_transport(1);
+    let (_venues_tx, venues_rx) = watch::channel(Arc::new(VenuesSnapshot {
+        settings: VenueSettings::default(),
+        generation: 1,
+    }));
+    let secrets: Arc<dyn config::secret::SecretStore> = Arc::new(InMemorySecretStore::new());
+    let binance = Arc::new(FullStubAdapter::new(VenueId::Binance, true));
+
+    let hub = Arc::new(MarketHub::new(
+        rt.clone(),
+        Arc::clone(&transport),
+        venues_rx,
+        secrets,
+        vec![binance.clone()],
+        ReconnectPolicy::default(),
+    ));
+
+    let (started_rx, release_tx) = binance.arm_load_gate();
+    let hub_first = Arc::clone(&hub);
+    let first_task = rt.spawn(async move { hub_first.load(VenueId::Binance).await });
+    started_rx.await.unwrap();
+
+    assert_eq!(hub.load(VenueId::Binance).await, Ok(()));
+    assert!(hub.is_loaded(VenueId::Binance));
+    assert_eq!(hub.venue_state(VenueId::Binance), VenueLoadState::Loaded);
+
+    let _ = release_tx.send(());
+    assert_eq!(first_task.await.unwrap(), Err(MarketError::Cancelled));
+
+    assert!(hub.is_loaded(VenueId::Binance));
+    assert_eq!(hub.venue_state(VenueId::Binance), VenueLoadState::Loaded);
+    assert_eq!(hub.snapshot().listings().len(), 1);
+
+    hub.disconnect(VenueId::Binance).await;
+
+    binance.ignore_cancel.store(true, Ordering::Release);
+    binance.fail_load.store(true, Ordering::Release);
+    let (started_rx2, release_tx2) = binance.arm_load_gate();
+    let hub_first2 = Arc::clone(&hub);
+    let first_task2 = rt.spawn(async move { hub_first2.load(VenueId::Binance).await });
+    started_rx2.await.unwrap();
+
+    binance.ignore_cancel.store(false, Ordering::Release);
+    binance.fail_load.store(false, Ordering::Release);
+    assert_eq!(hub.load(VenueId::Binance).await, Ok(()));
+
+    let _ = release_tx2.send(());
+    assert_eq!(first_task2.await.unwrap(), Err(MarketError::Timeout));
+
+    assert!(hub.is_loaded(VenueId::Binance));
+    assert_eq!(hub.venue_state(VenueId::Binance), VenueLoadState::Loaded);
+    assert_eq!(hub.snapshot().listings().len(), 1);
+
+    transport.lifecycle().cancel();
+}
+
+#[tokio::test]
+async fn market_hub_and_ws_pool_concurrent_load_disconnect_cancel_refresh_storm() {
+    let rt = tokio::runtime::Handle::try_current().unwrap();
+    let addr = spawn_ws_server(
+        Arc::new(AtomicU32::new(0)),
+        Arc::new(AtomicU32::new(0)),
+        Arc::new(AtomicBool::new(false)),
+    )
+    .await;
+
+    let (transport, _) = plaintext_transport(1);
+    let (_venues_tx, venues_rx) = watch::channel(Arc::new(VenuesSnapshot {
+        settings: VenueSettings::default(),
+        generation: 1,
+    }));
+    let secrets: Arc<dyn config::secret::SecretStore> = Arc::new(InMemorySecretStore::new());
+    let binance = Arc::new(FullStubAdapter::new(VenueId::Binance, true));
+    let okx = Arc::new(FullStubAdapter::new(VenueId::Okx, true));
+
+    let hub = Arc::new(MarketHub::new(
+        rt.clone(),
+        Arc::clone(&transport),
+        venues_rx,
+        secrets,
+        vec![binance.clone(), okx],
+        ReconnectPolicy {
+            initial_delay: Duration::from_millis(20),
+            max_delay: Duration::from_millis(40),
+            max_attempts: Some(3),
+        },
+    ));
+    let metrics_rx = hub.subscribe_ws_metrics();
+
+    hub.ws_pool().upsert_external_metric(WsConnectionMetrics {
+        id: SmolStr::new_static("kytrix:ws"),
+        label: SmolStr::new_static("Kytrix Cloud"),
+        short_label: SmolStr::new_static("KYT"),
+        scope: SmolStr::new_static("ws"),
+        state: WsConnectionState::Connected,
+        rtt_ms: Some(9),
+        updated_at: UnixMillis::now(),
+    });
+    hub.load(VenueId::Okx).await.unwrap();
+    let okx_session = hub
+        .ws_pool()
+        .get_or_connect(
+            WsConnKey {
+                venue: VenueId::Okx,
+                scope: SmolStr::new_static("spot"),
+                url: SmolStr::new(format!("ws://{addr}/ws")),
+                credential_generation: 1,
+            },
+            RouteKey::new_static("venue:okx"),
+            HeaderMap::new(),
+            None,
+            &CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+
+    wait_watch(&mut metrics_rx.clone(), Duration::from_secs(3), |snap| {
+        snap.iter().any(|m| m.id == "okx:spot") && snap.iter().any(|m| m.id == "kytrix:ws")
+    })
+    .await;
+
+    for round in 0..16u64 {
+        let mut tasks = Vec::new();
+        for worker in 0..4usize {
+            let hub_w = Arc::clone(&hub);
+            let ws_url = SmolStr::new(format!("ws://{addr}/ws"));
+            tasks.push(rt.spawn(async move {
+                match worker {
+                    0 => {
+                        let _ = hub_w.load(VenueId::Binance).await;
+                    }
+                    1 => {
+                        let _ = hub_w.load(VenueId::Binance).await;
+                        hub_w.cancel_load(VenueId::Binance);
+                    }
+                    2 => {
+                        let _ = hub_w
+                            .ws_pool()
+                            .get_or_connect(
+                                WsConnKey {
+                                    venue: VenueId::Binance,
+                                    scope: SmolStr::new_static("spot"),
+                                    url: ws_url,
+                                    credential_generation: round + 1,
+                                },
+                                RouteKey::new_static("venue:binance"),
+                                HeaderMap::new(),
+                                None,
+                                &CancellationToken::new(),
+                            )
+                            .await;
+                    }
+                    _ => {
+                        tokio::task::yield_now().await;
+                        hub_w.disconnect(VenueId::Binance).await;
+                    }
+                }
+            }));
+        }
+        for t in tasks {
+            t.await.unwrap();
+        }
+    }
+
+    hub.disconnect(VenueId::Binance).await;
+    tokio::time::sleep(Duration::from_millis(50)).await;
+
+    assert!(!hub.is_loaded(VenueId::Binance));
+    assert_eq!(hub.venue_state(VenueId::Binance), VenueLoadState::Unloaded);
+    assert!(
+        hub.snapshot()
+            .listings()
+            .iter()
+            .all(|l| l.key.route.venue == VenueId::Okx)
+    );
+    assert!(
+        hub.snapshot()
+            .scopes()
+            .iter()
+            .all(|s| s.route.venue == VenueId::Okx)
+    );
+    assert!(hub.is_loaded(VenueId::Okx));
+    assert!(!okx_session.is_closed());
+
+    let final_metrics = metrics_rx.borrow().clone();
+    assert!(!final_metrics.iter().any(|m| m.id.starts_with("binance:")));
+    assert!(final_metrics.iter().any(|m| m.id == "okx:spot"));
+    assert!(final_metrics.iter().any(|m| m.id == "kytrix:ws"));
+
+    transport.lifecycle().cancel();
 }

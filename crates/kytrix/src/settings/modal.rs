@@ -56,6 +56,7 @@ pub enum SettingsEvent {
     OpenUrl(SmolStr),
     CopyClipboard(SmolStr),
     OpenUpdaterDialog,
+    OpenLongbridgeCredentials,
     NotifyError {
         title: SmolStr,
         detail: Option<SmolStr>,
@@ -86,9 +87,6 @@ pub(super) enum FocusedField {
     ProxyPort,
     ProxyUsername,
     ProxyPassword,
-    LongbridgeAppKey,
-    LongbridgeAppSecret,
-    LongbridgeAccessToken,
 }
 
 pub(super) struct FocusRegistry {
@@ -140,14 +138,6 @@ pub(super) enum AsyncResult {
     ProxyDeleted {
         error: Option<SmolStr>,
     },
-    LongbridgeSecretsLoaded {
-        app_key: Option<Zeroizing<String>>,
-        app_secret: Option<Zeroizing<String>>,
-        access_token: Option<Zeroizing<String>>,
-    },
-    LongbridgeCredentialsSaved {
-        error: Option<SmolStr>,
-    },
     LongbridgeCredentialsCleared {
         error: Option<SmolStr>,
     },
@@ -172,7 +162,6 @@ pub(super) enum AsyncResult {
 pub(super) enum SubModal {
     ProxyEditor(network::ProxyEditorDraft),
     DeleteProxyConfirm { name: SmolStr },
-    LongbridgeCredentials(venues::LongbridgeCredentialsDraft),
     ClearLongbridgeConfirm,
     SignInWaiting,
     SignOutConfirm,
@@ -182,7 +171,6 @@ pub(super) enum SubModal {
 enum SubModalKind {
     ProxyEditor,
     DeleteProxyConfirm,
-    LongbridgeCredentials,
     ClearLongbridgeConfirm,
     SignInWaiting,
     SignOutConfirm,
@@ -193,7 +181,6 @@ impl SubModal {
         match self {
             Self::ProxyEditor(_) => SubModalKind::ProxyEditor,
             Self::DeleteProxyConfirm { .. } => SubModalKind::DeleteProxyConfirm,
-            Self::LongbridgeCredentials(_) => SubModalKind::LongbridgeCredentials,
             Self::ClearLongbridgeConfirm => SubModalKind::ClearLongbridgeConfirm,
             Self::SignInWaiting => SubModalKind::SignInWaiting,
             Self::SignOutConfirm => SubModalKind::SignOutConfirm,
@@ -534,19 +521,7 @@ impl SettingsModal {
                     }
                 }
                 SettingsAction::Venue(act) => {
-                    let had_error = matches!(
-                        &self.sub_modal,
-                        Some(SubModal::LongbridgeCredentials(draft)) if draft.error.is_some()
-                    );
-                    let is_text_draft = matches!(
-                        &act,
-                        venues::VenueAction::LbDraftAppKey(_)
-                            | venues::VenueAction::LbDraftAppSecret(_)
-                            | venues::VenueAction::LbDraftAccessToken(_)
-                    );
-                    if !is_text_draft || had_error {
-                        self.submodal_rev = self.submodal_rev.wrapping_add(1);
-                    }
+                    self.submodal_rev = self.submodal_rev.wrapping_add(1);
                     if let Err(message) = venues::apply_action(
                         act,
                         &mut self.sub_modal,
@@ -952,10 +927,7 @@ impl SettingsModal {
         let mut focus = FocusRegistry::new(self.focused_field);
         let can_patch_in_place = alive
             && self.rendered_submodal_kind == Some(kind)
-            && matches!(
-                modal,
-                SubModal::ProxyEditor(_) | SubModal::LongbridgeCredentials(_)
-            )
+            && matches!(modal, SubModal::ProxyEditor(_))
             && self
                 .submodal_handle
                 .as_ref()
@@ -969,30 +941,16 @@ impl SettingsModal {
             clear_node_children(window, body);
             clear_node_children(window, footer);
             let mut ui = UiContext::new(window, Arc::clone(theme));
-            match modal {
-                SubModal::ProxyEditor(draft) => {
-                    network::mount_proxy_editor_contents(
-                        &mut ui,
-                        body,
-                        footer,
-                        draft,
-                        ctx,
-                        &mut focus,
-                        &self.actions,
-                    );
-                }
-                SubModal::LongbridgeCredentials(draft) => {
-                    venues::mount_longbridge_editor_contents(
-                        &mut ui,
-                        body,
-                        footer,
-                        draft,
-                        ctx,
-                        &mut focus,
-                        &self.actions,
-                    );
-                }
-                _ => {}
+            if let SubModal::ProxyEditor(draft) = modal {
+                network::mount_proxy_editor_contents(
+                    &mut ui,
+                    body,
+                    footer,
+                    draft,
+                    ctx,
+                    &mut focus,
+                    &self.actions,
+                );
             }
         } else {
             if let Some(old) = self.submodal_handle.take() {
@@ -1010,13 +968,6 @@ impl SettingsModal {
                 SubModal::DeleteProxyConfirm { name } => {
                     network::mount_delete_proxy_dialog(&mut ui, name, ctx, &self.actions)
                 }
-                SubModal::LongbridgeCredentials(draft) => venues::mount_longbridge_editor_dialog(
-                    &mut ui,
-                    draft,
-                    ctx,
-                    &mut focus,
-                    &self.actions,
-                ),
                 SubModal::ClearLongbridgeConfirm => {
                     venues::mount_clear_longbridge_dialog(&mut ui, ctx, &self.actions)
                 }
@@ -1273,40 +1224,6 @@ impl SettingsModal {
                     self.net_rev = self.net_rev.wrapping_add(1);
                     if let Some(err) = error {
                         push_save_error(tr, err, events);
-                    }
-                }
-                AsyncResult::LongbridgeSecretsLoaded {
-                    app_key,
-                    app_secret,
-                    access_token,
-                } => {
-                    self.submodal_rev = self.submodal_rev.wrapping_add(1);
-                    if let Some(SubModal::LongbridgeCredentials(draft)) = &mut self.sub_modal {
-                        draft.loading = false;
-                        if let Some(v) = app_key {
-                            draft.app_key = v;
-                        }
-                        if let Some(v) = app_secret {
-                            draft.app_secret = v;
-                        }
-                        if let Some(v) = access_token {
-                            draft.access_token = v;
-                        }
-                    }
-                }
-                AsyncResult::LongbridgeCredentialsSaved { error } => {
-                    self.submodal_rev = self.submodal_rev.wrapping_add(1);
-                    if let Some(err) = error {
-                        if let Some(SubModal::LongbridgeCredentials(draft)) = &mut self.sub_modal {
-                            draft.saving = false;
-                            draft.error = Some(err);
-                        } else {
-                            push_save_error(tr, err, events);
-                        }
-                    } else {
-                        self.sub_modal = None;
-                        self.focused_field = None;
-                        events.push(SettingsEvent::ConfigChanged);
                     }
                 }
                 AsyncResult::LongbridgeCredentialsCleared { error } => {
