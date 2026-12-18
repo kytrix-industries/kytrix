@@ -30,20 +30,19 @@ use ui::{
 
 use crate::{
     follow::{follow_group_colors, follow_group_icon},
-    identity::{FollowGroup, PaneId},
     pane::tree::SplitPlacement,
-    persistence::SplitOrientation,
+    persistence::{FollowGroup, PaneId, SplitOrientation},
     services::LanguageState,
     status::clear_children,
 };
 
-pub const fn venue_brand_icon(venue: market_model::VenueId) -> IconName {
+pub const fn venue_brand_icon(venue: market_model::venue::VenueId) -> IconName {
     match venue {
-        market_model::VenueId::Binance => IconName::BrandBinance,
-        market_model::VenueId::Okx => IconName::BrandOkx,
-        market_model::VenueId::Hyperliquid => IconName::BrandHyperliquid,
-        market_model::VenueId::Longbridge => IconName::BrandLongbridge,
-        market_model::VenueId::Polymarket => IconName::BrandPolymarket,
+        market_model::venue::VenueId::Binance => IconName::BrandBinance,
+        market_model::venue::VenueId::Okx => IconName::BrandOkx,
+        market_model::venue::VenueId::Hyperliquid => IconName::BrandHyperliquid,
+        market_model::venue::VenueId::Longbridge => IconName::BrandLongbridge,
+        market_model::venue::VenueId::Polymarket => IconName::BrandPolymarket,
     }
 }
 

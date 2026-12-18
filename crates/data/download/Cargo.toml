@@ -7,7 +7,6 @@ edition.workspace = true
 [dependencies]
 ahash.workspace = true
 bytes.workspace = true
-config.workspace = true
 const-hex.workspace = true
 data_core.workspace = true
 http.workspace = true
@@ -27,4 +26,8 @@ uuid.workspace = true
 [dev-dependencies]
 hyper = { workspace = true, features = ["http1", "server"] }
 hyper-util = { workspace = true, features = ["tokio"] }
+proptest.workspace = true
 tempfile.workspace = true
+
+[lints]
+workspace = true

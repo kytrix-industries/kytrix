@@ -1,10 +1,15 @@
 use ahash::{AHashMap, AHashSet};
-use data_core::{BoxFuture, DataStream, UnixMillis};
+use data_core::{download::BoxFuture, stream::DataStream, time::UnixMillis};
 use market_model::{
-    Adjustment, Candle, CandleQuery, CapabilityId, ForceOrder, ListingKey, MarketError,
-    MarketTrade, OrderBookSnapshot, OrderBookUpdate, Ticker, TimeFrame, VenueRoute,
+    error::MarketError,
+    instrument::ListingKey,
+    market::{
+        Adjustment, Candle, CandleQuery, ForceOrder, MarketTrade, OrderBookSnapshot,
+        OrderBookUpdate, Ticker, TimeFrame,
+    },
+    venue::{CapabilityId, VenueRoute},
 };
-use market_runtime::{MarketFeedAdapter, VenueContext};
+use market_runtime::adapter::{MarketFeedAdapter, VenueContext};
 use smol_str::{SmolStr, format_smolstr};
 
 use crate::{
@@ -69,7 +74,7 @@ impl MarketFeedAdapter for HyperliquidAdapter {
                 },
             };
             let raw: Vec<WireCandle> = self
-                .client
+                .client()
                 .post_info(ctx, &req, WEIGHT_HEAVY, &cancel)
                 .await?;
             let mut candles: Vec<Candle> = raw.iter().map(|c| convert_candle(c, now)).collect();
@@ -103,7 +108,7 @@ impl MarketFeedAdapter for HyperliquidAdapter {
                 interval,
             };
             let target_coin = coin.clone();
-            self.client
+            self.client()
                 .subscribe_ws(
                     ctx,
                     sub,
@@ -134,7 +139,7 @@ impl MarketFeedAdapter for HyperliquidAdapter {
             let limit = depth.min(HYPERLIQUID_MAX_ORDER_BOOK_DEPTH) as usize;
             let cancel = ctx.transport.lifecycle().token();
             let raw: WireL2Book = self
-                .client
+                .client()
                 .post_info(
                     ctx,
                     &InfoCoinReq {
@@ -170,7 +175,7 @@ impl MarketFeedAdapter for HyperliquidAdapter {
                 coin: coin.as_str(),
             };
             let target_coin = coin.clone();
-            self.client
+            self.client()
                 .subscribe_ws(
                     ctx,
                     sub,
@@ -214,7 +219,7 @@ impl MarketFeedAdapter for HyperliquidAdapter {
             }
             let cancel = ctx.transport.lifecycle().token();
             let raw: Vec<WireTrade> = self
-                .client
+                .client()
                 .post_info(
                     ctx,
                     &InfoCoinReq {
@@ -241,7 +246,7 @@ impl MarketFeedAdapter for HyperliquidAdapter {
                 coin: coin.as_str(),
             };
             let target_coin = coin.clone();
-            self.client
+            self.client()
                 .subscribe_ws(
                     ctx,
                     sub,
@@ -301,7 +306,7 @@ impl MarketFeedAdapter for HyperliquidAdapter {
             match scope {
                 ScopeKind::CorePerp => {
                     let (meta, ctxs): (WirePerpMeta, Vec<WireAssetCtx>) = self
-                        .client
+                        .client()
                         .post_info(
                             ctx,
                             &InfoDexReq {
@@ -316,7 +321,7 @@ impl MarketFeedAdapter for HyperliquidAdapter {
                 }
                 ScopeKind::PerpDex(dex) => {
                     let (meta, ctxs): (WirePerpMeta, Vec<WireAssetCtx>) = self
-                        .client
+                        .client()
                         .post_info(
                             ctx,
                             &InfoDexReq {
@@ -331,7 +336,7 @@ impl MarketFeedAdapter for HyperliquidAdapter {
                 }
                 ScopeKind::CoreSpot => {
                     let (spot_meta, ctxs): (WireSpotMeta, Vec<WireAssetCtx>) = self
-                        .client
+                        .client()
                         .post_info(
                             ctx,
                             &InfoTypeReq {
@@ -345,7 +350,7 @@ impl MarketFeedAdapter for HyperliquidAdapter {
                 }
                 ScopeKind::OutcomeCore | ScopeKind::OutcomeVenue => {
                     let (_, ctxs): (WireSpotMeta, Vec<WireAssetCtx>) = self
-                        .client
+                        .client()
                         .post_info(
                             ctx,
                             &InfoTypeReq {
@@ -373,7 +378,7 @@ impl MarketFeedAdapter for HyperliquidAdapter {
                 coin: coin.as_str(),
             };
             let target_coin = coin.clone();
-            self.client
+            self.client()
                 .subscribe_ws(
                     ctx,
                     sub,

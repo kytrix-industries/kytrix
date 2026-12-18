@@ -1,7 +1,7 @@
-use market_model::{PredictionEventRef, PredictionMarketRef, PredictionRange};
+use market_model::prediction::{PredictionEventRef, PredictionMarketRef, PredictionRange};
 use serde::{Deserialize, Serialize};
 use smol_str::SmolStr;
-use widget::prelude::{WidgetConfig, WidgetConfigSchemaVersion};
+use widget::persistence::{WidgetConfig, WidgetConfigSchemaVersion};
 
 pub const MIN_ORDER_BOOK_RATIO: f32 = 0.2;
 pub const MAX_ORDER_BOOK_RATIO: f32 = 0.8;

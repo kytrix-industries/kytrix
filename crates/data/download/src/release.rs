@@ -1,11 +1,13 @@
 use std::sync::Arc;
 
-use data_core::{BoxFuture, ReleaseFetchError, ReleaseFetcher, ReleaseManifest};
+use data_core::download::{BoxFuture, ReleaseFetchError, ReleaseFetcher, ReleaseManifest};
 use http::{HeaderMap, HeaderValue, StatusCode, header::ACCEPT};
 use semver::Version;
 use smol_str::{SmolStr, format_smolstr};
 use tokio_util::sync::CancellationToken;
-use transport::{HttpProfile, RouteKey, TransportError, TransportHub};
+use transport::{
+    error::TransportError, http::HttpProfile, hub::TransportHub, proxy::router::RouteKey,
+};
 use url::Url;
 
 pub const DEFAULT_MANIFEST_URL: &str =

@@ -1,10 +1,14 @@
 use std::{collections::BTreeMap, sync::Arc};
 
-use data_core::{Decimal, LocalizedError as _, UnixMillis};
+use data_core::{decimal::Decimal, error::LocalizedError as _, time::UnixMillis};
 use market_model::{
-    MarketError, PredictionEventDetail, PredictionEventRef, PredictionLeg, PredictionLegRef,
-    PredictionMarket, PredictionMarketRef, PredictionOrderBook, PredictionPricePoint,
-    PredictionRange, PredictionSeries, VenueId,
+    error::MarketError,
+    prediction::{
+        PredictionEventDetail, PredictionEventRef, PredictionLeg, PredictionLegRef,
+        PredictionMarket, PredictionMarketRef, PredictionOrderBook, PredictionPricePoint,
+        PredictionRange, PredictionSeries,
+    },
+    venue::VenueId,
 };
 use smol_str::SmolStr;
 use thiserror::Error;

@@ -23,7 +23,7 @@ use ui::{
     theme::{ControlSize, TextRole, Theme},
     tree::{FocusPolicy, NodeId},
 };
-use widget::prelude::LanguageState;
+use widget::services::LanguageState;
 
 use crate::{
     config::{
@@ -680,6 +680,19 @@ impl IndicatorModal {
             }
         }
     }
+
+    pub fn set_period_invalid(&self, window: &mut Window, invalid: bool) {
+        if let Some(node) = self.error_node
+            && window.is_alive(node)
+        {
+            let lay = if invalid {
+                LayoutStyle::default().width_percent(1.0)
+            } else {
+                LayoutStyle::default().width_percent(1.0).display_none()
+            };
+            let _ = window.set_layout_style(node, lay);
+        }
+    }
 }
 
 pub fn apply_modal_action(
@@ -874,21 +887,6 @@ pub fn apply_modal_action(
         | IndicatorModalAction::SelectKind(_)
         | IndicatorModalAction::PeriodInvalid(_)
         | IndicatorModalAction::Dismiss => (false, false, false),
-    }
-}
-
-impl IndicatorModal {
-    pub fn set_period_invalid(&self, window: &mut Window, invalid: bool) {
-        if let Some(node) = self.error_node
-            && window.is_alive(node)
-        {
-            let lay = if invalid {
-                LayoutStyle::default().width_percent(1.0)
-            } else {
-                LayoutStyle::default().width_percent(1.0).display_none()
-            };
-            let _ = window.set_layout_style(node, lay);
-        }
     }
 }
 

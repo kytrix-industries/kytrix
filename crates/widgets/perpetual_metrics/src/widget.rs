@@ -1,15 +1,10 @@
-use std::{
-    any::Any,
-    cell::Cell,
-    marker::PhantomData,
-    sync::{
-        Arc,
-        atomic::{AtomicU64, Ordering},
-    },
-};
+use std::{any::Any, cell::Cell, marker::PhantomData, sync::Arc};
 
 use market_model::{
-    CatalogReader, InstrumentSelection, MarketDataSource, StatisticsTimeFrame, venues_supporting,
+    instrument::InstrumentSelection,
+    market::StatisticsTimeFrame,
+    ports::{CatalogReader, MarketDataSource},
+    venue::venues_supporting,
 };
 use smol_str::{SmolStr, format_smolstr};
 use time::UtcOffset;
@@ -20,14 +15,31 @@ use ui::{
     style::Cursor,
     tree::NodeId,
 };
-use widget::prelude::*;
+use widget::{
+    async_bridge::{StreamScope, WidgetChannel},
+    contract::{DetachMode, DetachProbe, DetachedItem, Widget, WidgetContext, WidgetInit},
+    descriptor::{
+        InstrumentCapabilitySpec, InstrumentKindFilter, InstrumentRole, WidgetCategory,
+        WidgetDescriptor,
+    },
+    follow::FollowOutcome,
+    identity::WidgetId,
+    instrument_tabs::{
+        InstrumentTabBehavior, InstrumentTabSlot, InstrumentTabs, InstrumentTabsConfig,
+        InstrumentTabsOptions, InstrumentTabsWarm,
+    },
+    persistence::{TabId, WidgetConfigSchemaVersion},
+    services::WidgetHost,
+    status::{FailureSpec, LocalizedText, NoticeSpec, WidgetStatusState},
+    tab_strip::PaneTabStrip,
+};
 
 use crate::{
     config::{
         OpenInterestUnit, PerpetualMetricsTabConfig, RatioViewMode, StatisticsViewMode, TIMEFRAMES,
         TakerVolumeViewMode,
     },
-    metrics::{
+    metrics::common::{
         BaseSceneInput, BuiltBaseScene, HoverEvalInput, MetricMode, SceneScratch, build_base_scene,
         evaluate_hover, make_plot_rect,
     },
@@ -40,19 +52,21 @@ use crate::{
     viewport::{StatsViewport, VisibleRange},
 };
 
-static BASE_SCENE_BUILD_COUNTER: AtomicU64 = AtomicU64::new(0);
-static HOVER_UPDATE_COUNTER: AtomicU64 = AtomicU64::new(0);
+thread_local! {
+    static BASE_SCENE_BUILD_COUNTER: Cell<u64> = const { Cell::new(0) };
+    static HOVER_UPDATE_COUNTER: Cell<u64> = const { Cell::new(0) };
+}
 
 pub fn base_scene_builds_total() -> u64 {
-    BASE_SCENE_BUILD_COUNTER.load(Ordering::Relaxed)
+    BASE_SCENE_BUILD_COUNTER.with(Cell::get)
 }
 
 pub fn toolbar_rebuilds_total() -> u64 {
-    crate::view::TOOLBAR_REBUILD_COUNTER.load(Ordering::Relaxed)
+    crate::view::TOOLBAR_REBUILD_COUNTER.with(Cell::get)
 }
 
 pub fn hover_updates_total() -> u64 {
-    HOVER_UPDATE_COUNTER.load(Ordering::Relaxed)
+    HOVER_UPDATE_COUNTER.with(Cell::get)
 }
 
 pub trait PerpetualMetric: Sized + 'static {
@@ -560,6 +574,372 @@ impl<M: PerpetualMetric> PerpetualMetricsBody<M> {
             }
             None => {}
         }
+    }
+
+    fn spawn_poller(
+        &mut self,
+        market: Arc<dyn MarketDataSource>,
+        catalog: Arc<dyn CatalogReader>,
+        selection: InstrumentSelection,
+        timeframe: StatisticsTimeFrame,
+        meta: Option<ListingMeta>,
+        show_price_overlay: bool,
+    ) {
+        let (cmd_tx, cmd_rx) = mpsc::channel(8);
+        self.poll_commands = Some(cmd_tx);
+        let sender = self.channel.sender();
+        let params = PollParams {
+            metric: M::METRIC,
+            listing: selection.listing,
+            timeframe,
+            initial_meta: meta,
+            show_price_overlay,
+        };
+        self.streams.start_or_replace((), move |_epoch, cancel| {
+            run_statistics_poller(market, catalog, params, cmd_rx, cancel, sender)
+        });
+    }
+
+    fn restart_for_timeframe(
+        &mut self,
+        tab: &mut InstrumentTabSlot<PerpetualMetricsTabConfig<M::Mode>, PerpetualMetricsWarm>,
+        ctx: &mut WidgetContext<'_>,
+    ) {
+        self.release_active_drag(ctx);
+        self.streams.stop_all();
+        self.channel.advance_epoch();
+        self.poll_commands = None;
+        self.store = None;
+        self.prices = None;
+        self.last_base_scene = None;
+        self.hover_local = None;
+        self.refresh_in_flight = false;
+        self.countdown_secs = None;
+        self.waiting_kind = None;
+        self.last_error = None;
+        self.viewport.reset();
+
+        let Some(selection) = tab.selection.clone() else {
+            self.set_waiting(tab, WaitingKind::SelectInstrument, ctx);
+            self.sync_toolbar_in_place(tab, ctx);
+            self.view.sync_status_overlay(
+                &mut ctx.ui,
+                &ctx.host.language,
+                &self.status_overlay_kind(),
+                false,
+            );
+            self.view.clear_chart_surface(ctx.ui.window);
+            return;
+        };
+        let (Some(market), Some(catalog)) = (
+            ctx.host.service::<dyn MarketDataSource>(),
+            ctx.host.service::<dyn CatalogReader>(),
+        ) else {
+            self.set_error(tab, StatisticsError::ServiceUnavailable, ctx);
+            self.sync_toolbar_in_place(tab, ctx);
+            self.view.sync_status_overlay(
+                &mut ctx.ui,
+                &ctx.host.language,
+                &self.status_overlay_kind(),
+                false,
+            );
+            self.view.clear_chart_surface(ctx.ui.window);
+            return;
+        };
+
+        self.set_waiting(tab, WaitingKind::Loading, ctx);
+        self.sync_toolbar_in_place(tab, ctx);
+        self.view.sync_status_overlay(
+            &mut ctx.ui,
+            &ctx.host.language,
+            &self.status_overlay_kind(),
+            false,
+        );
+        self.view.clear_chart_surface(ctx.ui.window);
+        let meta = self.active_meta.clone();
+        self.spawn_poller(
+            market,
+            catalog,
+            selection,
+            tab.config.timeframe,
+            meta,
+            tab.config.show_price_overlay,
+        );
+    }
+
+    fn trigger_manual_refresh(
+        &mut self,
+        tab: &mut InstrumentTabSlot<PerpetualMetricsTabConfig<M::Mode>, PerpetualMetricsWarm>,
+        ctx: &mut WidgetContext<'_>,
+    ) {
+        if let Some(tx) = &self.poll_commands
+            && tx.try_send(PollCommand::RefreshNow).is_ok()
+        {
+            self.refresh_in_flight = true;
+            self.countdown_secs = None;
+            self.sync_toolbar_in_place(tab, ctx);
+            return;
+        }
+        self.activate_tab(tab, ctx);
+    }
+
+    fn set_waiting(
+        &mut self,
+        tab: &mut InstrumentTabSlot<PerpetualMetricsTabConfig<M::Mode>, PerpetualMetricsWarm>,
+        kind: WaitingKind,
+        ctx: &mut WidgetContext<'_>,
+    ) {
+        match &kind {
+            WaitingKind::SelectInstrument => {
+                let desc =
+                    strip_html_tags(&ctx.text("widget.perpetual_metrics.select_instrument_prompt"));
+                let notice = NoticeSpec::new(LocalizedText::key(
+                    "widget.perpetual_metrics.select_instrument",
+                ))
+                .with_description(LocalizedText::literal(desc))
+                .with_icon(Some(M::ICON))
+                .with_action(LocalizedText::key(
+                    "widget.perpetual_metrics.select_instrument",
+                ));
+                self.waiting_kind = Some(kind);
+                self.last_error = None;
+                tab.status = WidgetStatusState::Waiting(notice);
+                tab.has_content = false;
+                ctx.set_status(tab.status.clone(), false);
+            }
+            WaitingKind::MarketUnloaded { venue, scope } => {
+                let desc = i18n::t!(
+                    ctx.host.language.translate(),
+                    "error.market_participants.venue_not_loaded",
+                    venue = venue,
+                    scope = scope
+                );
+                let notice = NoticeSpec::new(LocalizedText::key("common.market_participants"))
+                    .with_description(LocalizedText::literal(desc))
+                    .with_icon(Some(IconName::Info));
+                self.waiting_kind = Some(kind);
+                self.last_error = None;
+                tab.status = WidgetStatusState::Waiting(notice);
+                tab.has_content = false;
+                ctx.set_status(tab.status.clone(), false);
+            }
+            WaitingKind::Connecting | WaitingKind::Loading | WaitingKind::NoData => {
+                self.waiting_kind = Some(kind);
+                self.last_error = None;
+                tab.status = WidgetStatusState::Ready;
+                tab.has_content = true;
+                ctx.set_status(WidgetStatusState::Ready, true);
+            }
+        }
+    }
+
+    fn set_error(
+        &mut self,
+        tab: &mut InstrumentTabSlot<PerpetualMetricsTabConfig<M::Mode>, PerpetualMetricsWarm>,
+        error: StatisticsError,
+        ctx: &mut WidgetContext<'_>,
+    ) {
+        let has_existing_data = self.has_chart_data();
+        self.waiting_kind = None;
+        if has_existing_data {
+            let message = error.localized_message(&ctx.host.language);
+            let failure =
+                FailureSpec::new(error.code(), message).retry_enabled(error.is_retryable());
+            self.last_error = Some(error);
+            tab.status = WidgetStatusState::Failed(failure);
+            tab.has_content = true;
+            ctx.set_status(tab.status.clone(), true);
+        } else {
+            self.last_error = Some(error);
+            tab.status = WidgetStatusState::Ready;
+            tab.has_content = true;
+            ctx.set_status(WidgetStatusState::Ready, true);
+        }
+    }
+
+    fn sync_toolbar_in_place(
+        &mut self,
+        tab: &InstrumentTabSlot<PerpetualMetricsTabConfig<M::Mode>, PerpetualMetricsWarm>,
+        ctx: &mut WidgetContext<'_>,
+    ) {
+        let has_selection = tab.selection.is_some();
+        let eff_mode = self.effective_mode(tab.config.mode);
+        let mode_disabled = !has_selection || !self.has_notional();
+        self.view.sync_toolbar(
+            ctx.ui.window,
+            &ctx.ui.theme,
+            &ctx.host.language,
+            has_selection,
+            eff_mode.index(),
+            mode_disabled,
+            tab.config.timeframe,
+            tab.config.show_price_overlay,
+            self.refresh_in_flight,
+            self.countdown_secs,
+        );
+    }
+
+    fn flush_dirty(
+        &mut self,
+        tab: &InstrumentTabSlot<PerpetualMetricsTabConfig<M::Mode>, PerpetualMetricsWarm>,
+        ctx: &mut WidgetContext<'_>,
+        dirty: DirtyFlags,
+    ) {
+        if dirty.contains(DirtyFlags::TOOLBAR) {
+            self.sync_toolbar_in_place(tab, ctx);
+        }
+
+        let overlay_kind = self.status_overlay_kind();
+        let overlay_visible = !matches!(overlay_kind, StatusOverlayKind::Hidden);
+        if dirty.contains(DirtyFlags::STATUS_OVERLAY) {
+            self.view
+                .sync_status_overlay(&mut ctx.ui, &ctx.host.language, &overlay_kind, false);
+        }
+
+        if overlay_visible || !self.has_chart_data() {
+            if dirty.contains(DirtyFlags::STATUS_OVERLAY) || dirty.contains(DirtyFlags::BASE_SCENE)
+            {
+                self.last_base_scene = None;
+                self.view.clear_chart_surface(ctx.ui.window);
+            }
+            return;
+        }
+
+        if dirty.contains(DirtyFlags::BASE_SCENE) {
+            self.rebuild_base_scene(tab, ctx);
+        } else if dirty.contains(DirtyFlags::HOVER_ONLY) {
+            self.update_hover_only(tab, ctx);
+        }
+    }
+
+    fn rebuild_base_scene(
+        &mut self,
+        tab: &InstrumentTabSlot<PerpetualMetricsTabConfig<M::Mode>, PerpetualMetricsWarm>,
+        ctx: &mut WidgetContext<'_>,
+    ) {
+        let Some(store) = self.store.as_ref() else {
+            self.last_base_scene = None;
+            self.view.clear_chart_surface(ctx.ui.window);
+            return;
+        };
+        if store.is_empty() {
+            self.last_base_scene = None;
+            self.view.clear_chart_surface(ctx.ui.window);
+            return;
+        }
+
+        let plot_size = self
+            .view
+            .measure_plot_size(ctx.ui.window)
+            .unwrap_or(self.last_plot_size);
+        self.last_plot_size = plot_size;
+        let canvas_w = plot_size.width.value();
+        let canvas_h = plot_size.height.value();
+
+        let eff_mode = self.effective_mode(tab.config.mode);
+        let metric_mode = M::to_metric_mode(eff_mode);
+        let built = build_base_scene(
+            BaseSceneInput {
+                metric: M::METRIC,
+                mode: metric_mode,
+                store: store.as_ref(),
+                prices: self.prices.as_deref(),
+                meta: self.active_meta.as_ref(),
+                viewport: &self.viewport,
+                show_price_overlay: tab.config.show_price_overlay,
+                canvas_w,
+                canvas_h,
+                time_zone: self.last_time_zone,
+                theme: &ctx.ui.theme,
+                lang: &ctx.host.language,
+            },
+            &mut self.scratch,
+        );
+        self.base_scene_builds = self.base_scene_builds.wrapping_add(1);
+        BASE_SCENE_BUILD_COUNTER.with(|c| c.set(c.get().wrapping_add(1)));
+
+        let show_jump = !self.viewport.is_following_latest();
+        self.view.sync_base_scene(
+            ctx.ui.window,
+            &ctx.ui.theme,
+            &built,
+            canvas_w,
+            canvas_h,
+            show_jump,
+        );
+
+        let hover_frame = self.hover_local.and_then(|(lx, ly)| {
+            evaluate_hover(
+                HoverEvalInput {
+                    metric: M::METRIC,
+                    mode: metric_mode,
+                    store: store.as_ref(),
+                    prices: self.prices.as_deref(),
+                    meta: self.active_meta.as_ref(),
+                    base: &built,
+                    local_x: lx,
+                    local_y: ly,
+                    time_zone: self.last_time_zone,
+                    theme: &ctx.ui.theme,
+                    lang: &ctx.host.language,
+                },
+                &mut self.scratch,
+            )
+        });
+        self.view.sync_hover_frame(
+            ctx.ui.window,
+            &ctx.ui.theme,
+            hover_frame.as_ref(),
+            Some(&built.rest_hud),
+            canvas_w,
+            canvas_h,
+        );
+        self.last_base_scene = Some(built);
+    }
+
+    fn update_hover_only(
+        &mut self,
+        tab: &InstrumentTabSlot<PerpetualMetricsTabConfig<M::Mode>, PerpetualMetricsWarm>,
+        ctx: &mut WidgetContext<'_>,
+    ) {
+        let Some(store) = self.store.as_ref() else {
+            return;
+        };
+        let Some(base) = self.last_base_scene.as_ref() else {
+            return;
+        };
+        let canvas_w = self.last_plot_size.width.value();
+        let canvas_h = self.last_plot_size.height.value();
+        let eff_mode = self.effective_mode(tab.config.mode);
+        let metric_mode = M::to_metric_mode(eff_mode);
+        let hover_frame = self.hover_local.and_then(|(lx, ly)| {
+            evaluate_hover(
+                HoverEvalInput {
+                    metric: M::METRIC,
+                    mode: metric_mode,
+                    store: store.as_ref(),
+                    prices: self.prices.as_deref(),
+                    meta: self.active_meta.as_ref(),
+                    base,
+                    local_x: lx,
+                    local_y: ly,
+                    time_zone: self.last_time_zone,
+                    theme: &ctx.ui.theme,
+                    lang: &ctx.host.language,
+                },
+                &mut self.scratch,
+            )
+        });
+        self.view.sync_hover_frame(
+            ctx.ui.window,
+            &ctx.ui.theme,
+            hover_frame.as_ref(),
+            Some(&base.rest_hud),
+            canvas_w,
+            canvas_h,
+        );
+        self.hover_updates = self.hover_updates.wrapping_add(1);
+        HOVER_UPDATE_COUNTER.with(|c| c.set(c.get().wrapping_add(1)));
     }
 }
 
@@ -1197,374 +1577,6 @@ impl<M: PerpetualMetric> InstrumentTabBehavior for PerpetualMetricsBody<M> {
     }
 }
 
-impl<M: PerpetualMetric> PerpetualMetricsBody<M> {
-    fn spawn_poller(
-        &mut self,
-        market: Arc<dyn MarketDataSource>,
-        catalog: Arc<dyn CatalogReader>,
-        selection: InstrumentSelection,
-        timeframe: StatisticsTimeFrame,
-        meta: Option<ListingMeta>,
-        show_price_overlay: bool,
-    ) {
-        let (cmd_tx, cmd_rx) = mpsc::channel(8);
-        self.poll_commands = Some(cmd_tx);
-        let sender = self.channel.sender();
-        let params = PollParams {
-            metric: M::METRIC,
-            listing: selection.listing,
-            timeframe,
-            initial_meta: meta,
-            show_price_overlay,
-        };
-        self.streams.start_or_replace((), move |_epoch, cancel| {
-            run_statistics_poller(market, catalog, params, cmd_rx, cancel, sender)
-        });
-    }
-
-    fn restart_for_timeframe(
-        &mut self,
-        tab: &mut InstrumentTabSlot<PerpetualMetricsTabConfig<M::Mode>, PerpetualMetricsWarm>,
-        ctx: &mut WidgetContext<'_>,
-    ) {
-        self.release_active_drag(ctx);
-        self.streams.stop_all();
-        self.channel.advance_epoch();
-        self.poll_commands = None;
-        self.store = None;
-        self.prices = None;
-        self.last_base_scene = None;
-        self.hover_local = None;
-        self.refresh_in_flight = false;
-        self.countdown_secs = None;
-        self.waiting_kind = None;
-        self.last_error = None;
-        self.viewport.reset();
-
-        let Some(selection) = tab.selection.clone() else {
-            self.set_waiting(tab, WaitingKind::SelectInstrument, ctx);
-            self.sync_toolbar_in_place(tab, ctx);
-            self.view.sync_status_overlay(
-                &mut ctx.ui,
-                &ctx.host.language,
-                &self.status_overlay_kind(),
-                false,
-            );
-            self.view.clear_chart_surface(ctx.ui.window);
-            return;
-        };
-        let (Some(market), Some(catalog)) = (
-            ctx.host.service::<dyn MarketDataSource>(),
-            ctx.host.service::<dyn CatalogReader>(),
-        ) else {
-            self.set_error(tab, StatisticsError::ServiceUnavailable, ctx);
-            self.sync_toolbar_in_place(tab, ctx);
-            self.view.sync_status_overlay(
-                &mut ctx.ui,
-                &ctx.host.language,
-                &self.status_overlay_kind(),
-                false,
-            );
-            self.view.clear_chart_surface(ctx.ui.window);
-            return;
-        };
-
-        self.set_waiting(tab, WaitingKind::Loading, ctx);
-        self.sync_toolbar_in_place(tab, ctx);
-        self.view.sync_status_overlay(
-            &mut ctx.ui,
-            &ctx.host.language,
-            &self.status_overlay_kind(),
-            false,
-        );
-        self.view.clear_chart_surface(ctx.ui.window);
-        let meta = self.active_meta.clone();
-        self.spawn_poller(
-            market,
-            catalog,
-            selection,
-            tab.config.timeframe,
-            meta,
-            tab.config.show_price_overlay,
-        );
-    }
-
-    fn trigger_manual_refresh(
-        &mut self,
-        tab: &mut InstrumentTabSlot<PerpetualMetricsTabConfig<M::Mode>, PerpetualMetricsWarm>,
-        ctx: &mut WidgetContext<'_>,
-    ) {
-        if let Some(tx) = &self.poll_commands
-            && tx.try_send(PollCommand::RefreshNow).is_ok()
-        {
-            self.refresh_in_flight = true;
-            self.countdown_secs = None;
-            self.sync_toolbar_in_place(tab, ctx);
-            return;
-        }
-        self.activate_tab(tab, ctx);
-    }
-
-    fn set_waiting(
-        &mut self,
-        tab: &mut InstrumentTabSlot<PerpetualMetricsTabConfig<M::Mode>, PerpetualMetricsWarm>,
-        kind: WaitingKind,
-        ctx: &mut WidgetContext<'_>,
-    ) {
-        match &kind {
-            WaitingKind::SelectInstrument => {
-                let desc =
-                    strip_html_tags(&ctx.text("widget.perpetual_metrics.select_instrument_prompt"));
-                let notice = NoticeSpec::new(LocalizedText::key(
-                    "widget.perpetual_metrics.select_instrument",
-                ))
-                .with_description(LocalizedText::literal(desc))
-                .with_icon(Some(M::ICON))
-                .with_action(LocalizedText::key(
-                    "widget.perpetual_metrics.select_instrument",
-                ));
-                self.waiting_kind = Some(kind);
-                self.last_error = None;
-                tab.status = WidgetStatusState::Waiting(notice);
-                tab.has_content = false;
-                ctx.set_status(tab.status.clone(), false);
-            }
-            WaitingKind::MarketUnloaded { venue, scope } => {
-                let desc = i18n::t!(
-                    ctx.host.language.translate(),
-                    "error.market_participants.venue_not_loaded",
-                    venue = venue,
-                    scope = scope
-                );
-                let notice = NoticeSpec::new(LocalizedText::key("common.market_participants"))
-                    .with_description(LocalizedText::literal(desc))
-                    .with_icon(Some(IconName::Info));
-                self.waiting_kind = Some(kind);
-                self.last_error = None;
-                tab.status = WidgetStatusState::Waiting(notice);
-                tab.has_content = false;
-                ctx.set_status(tab.status.clone(), false);
-            }
-            WaitingKind::Connecting | WaitingKind::Loading | WaitingKind::NoData => {
-                self.waiting_kind = Some(kind);
-                self.last_error = None;
-                tab.status = WidgetStatusState::Ready;
-                tab.has_content = true;
-                ctx.set_status(WidgetStatusState::Ready, true);
-            }
-        }
-    }
-
-    fn set_error(
-        &mut self,
-        tab: &mut InstrumentTabSlot<PerpetualMetricsTabConfig<M::Mode>, PerpetualMetricsWarm>,
-        error: StatisticsError,
-        ctx: &mut WidgetContext<'_>,
-    ) {
-        let has_existing_data = self.has_chart_data();
-        self.waiting_kind = None;
-        if has_existing_data {
-            let message = error.localized_message(&ctx.host.language);
-            let failure =
-                FailureSpec::new(error.code(), message).retry_enabled(error.is_retryable());
-            self.last_error = Some(error);
-            tab.status = WidgetStatusState::Failed(failure);
-            tab.has_content = true;
-            ctx.set_status(tab.status.clone(), true);
-        } else {
-            self.last_error = Some(error);
-            tab.status = WidgetStatusState::Ready;
-            tab.has_content = true;
-            ctx.set_status(WidgetStatusState::Ready, true);
-        }
-    }
-
-    fn sync_toolbar_in_place(
-        &mut self,
-        tab: &InstrumentTabSlot<PerpetualMetricsTabConfig<M::Mode>, PerpetualMetricsWarm>,
-        ctx: &mut WidgetContext<'_>,
-    ) {
-        let has_selection = tab.selection.is_some();
-        let eff_mode = self.effective_mode(tab.config.mode);
-        let mode_disabled = !has_selection || !self.has_notional();
-        self.view.sync_toolbar(
-            ctx.ui.window,
-            &ctx.ui.theme,
-            &ctx.host.language,
-            has_selection,
-            eff_mode.index(),
-            mode_disabled,
-            tab.config.timeframe,
-            tab.config.show_price_overlay,
-            self.refresh_in_flight,
-            self.countdown_secs,
-        );
-    }
-
-    fn flush_dirty(
-        &mut self,
-        tab: &InstrumentTabSlot<PerpetualMetricsTabConfig<M::Mode>, PerpetualMetricsWarm>,
-        ctx: &mut WidgetContext<'_>,
-        dirty: DirtyFlags,
-    ) {
-        if dirty.contains(DirtyFlags::TOOLBAR) {
-            self.sync_toolbar_in_place(tab, ctx);
-        }
-
-        let overlay_kind = self.status_overlay_kind();
-        let overlay_visible = !matches!(overlay_kind, StatusOverlayKind::Hidden);
-        if dirty.contains(DirtyFlags::STATUS_OVERLAY) {
-            self.view
-                .sync_status_overlay(&mut ctx.ui, &ctx.host.language, &overlay_kind, false);
-        }
-
-        if overlay_visible || !self.has_chart_data() {
-            if dirty.contains(DirtyFlags::STATUS_OVERLAY) || dirty.contains(DirtyFlags::BASE_SCENE)
-            {
-                self.last_base_scene = None;
-                self.view.clear_chart_surface(ctx.ui.window);
-            }
-            return;
-        }
-
-        if dirty.contains(DirtyFlags::BASE_SCENE) {
-            self.rebuild_base_scene(tab, ctx);
-        } else if dirty.contains(DirtyFlags::HOVER_ONLY) {
-            self.update_hover_only(tab, ctx);
-        }
-    }
-
-    fn rebuild_base_scene(
-        &mut self,
-        tab: &InstrumentTabSlot<PerpetualMetricsTabConfig<M::Mode>, PerpetualMetricsWarm>,
-        ctx: &mut WidgetContext<'_>,
-    ) {
-        let Some(store) = self.store.as_ref() else {
-            self.last_base_scene = None;
-            self.view.clear_chart_surface(ctx.ui.window);
-            return;
-        };
-        if store.is_empty() {
-            self.last_base_scene = None;
-            self.view.clear_chart_surface(ctx.ui.window);
-            return;
-        }
-
-        let plot_size = self
-            .view
-            .measure_plot_size(ctx.ui.window)
-            .unwrap_or(self.last_plot_size);
-        self.last_plot_size = plot_size;
-        let canvas_w = plot_size.width.value();
-        let canvas_h = plot_size.height.value();
-
-        let eff_mode = self.effective_mode(tab.config.mode);
-        let metric_mode = M::to_metric_mode(eff_mode);
-        let built = build_base_scene(
-            BaseSceneInput {
-                metric: M::METRIC,
-                mode: metric_mode,
-                store: store.as_ref(),
-                prices: self.prices.as_deref(),
-                meta: self.active_meta.as_ref(),
-                viewport: &self.viewport,
-                show_price_overlay: tab.config.show_price_overlay,
-                canvas_w,
-                canvas_h,
-                time_zone: self.last_time_zone,
-                theme: &ctx.ui.theme,
-                lang: &ctx.host.language,
-            },
-            &mut self.scratch,
-        );
-        self.base_scene_builds = self.base_scene_builds.wrapping_add(1);
-        BASE_SCENE_BUILD_COUNTER.fetch_add(1, Ordering::Relaxed);
-
-        let show_jump = !self.viewport.is_following_latest();
-        self.view.sync_base_scene(
-            ctx.ui.window,
-            &ctx.ui.theme,
-            &built,
-            canvas_w,
-            canvas_h,
-            show_jump,
-        );
-
-        let hover_frame = self.hover_local.and_then(|(lx, ly)| {
-            evaluate_hover(
-                HoverEvalInput {
-                    metric: M::METRIC,
-                    mode: metric_mode,
-                    store: store.as_ref(),
-                    prices: self.prices.as_deref(),
-                    meta: self.active_meta.as_ref(),
-                    base: &built,
-                    local_x: lx,
-                    local_y: ly,
-                    time_zone: self.last_time_zone,
-                    theme: &ctx.ui.theme,
-                    lang: &ctx.host.language,
-                },
-                &mut self.scratch,
-            )
-        });
-        self.view.sync_hover_frame(
-            ctx.ui.window,
-            &ctx.ui.theme,
-            hover_frame.as_ref(),
-            Some(&built.rest_hud),
-            canvas_w,
-            canvas_h,
-        );
-        self.last_base_scene = Some(built);
-    }
-
-    fn update_hover_only(
-        &mut self,
-        tab: &InstrumentTabSlot<PerpetualMetricsTabConfig<M::Mode>, PerpetualMetricsWarm>,
-        ctx: &mut WidgetContext<'_>,
-    ) {
-        let Some(store) = self.store.as_ref() else {
-            return;
-        };
-        let Some(base) = self.last_base_scene.as_ref() else {
-            return;
-        };
-        let canvas_w = self.last_plot_size.width.value();
-        let canvas_h = self.last_plot_size.height.value();
-        let eff_mode = self.effective_mode(tab.config.mode);
-        let metric_mode = M::to_metric_mode(eff_mode);
-        let hover_frame = self.hover_local.and_then(|(lx, ly)| {
-            evaluate_hover(
-                HoverEvalInput {
-                    metric: M::METRIC,
-                    mode: metric_mode,
-                    store: store.as_ref(),
-                    prices: self.prices.as_deref(),
-                    meta: self.active_meta.as_ref(),
-                    base,
-                    local_x: lx,
-                    local_y: ly,
-                    time_zone: self.last_time_zone,
-                    theme: &ctx.ui.theme,
-                    lang: &ctx.host.language,
-                },
-                &mut self.scratch,
-            )
-        });
-        self.view.sync_hover_frame(
-            ctx.ui.window,
-            &ctx.ui.theme,
-            hover_frame.as_ref(),
-            Some(&base.rest_hud),
-            canvas_w,
-            canvas_h,
-        );
-        self.hover_updates = self.hover_updates.wrapping_add(1);
-        HOVER_UPDATE_COUNTER.fetch_add(1, Ordering::Relaxed);
-    }
-}
-
 fn combined_catalog_gen(ctx: &WidgetContext<'_>) -> u64 {
     let host_gen = ctx.host.catalog.generation();
     let reader_gen = ctx
@@ -1586,24 +1598,4 @@ fn strip_html_tags(input: &str) -> SmolStr {
         }
     }
     SmolStr::new(out.trim())
-}
-
-pub mod open_interest {
-    pub use super::{OpenInterestMetric, OpenInterestWidget};
-}
-
-pub mod top_trader_account_ratio {
-    pub use super::{TopTraderAccountRatioMetric, TopTraderAccountRatioWidget};
-}
-
-pub mod top_trader_position_ratio {
-    pub use super::{TopTraderPositionRatioMetric, TopTraderPositionRatioWidget};
-}
-
-pub mod long_short_account_ratio {
-    pub use super::{LongShortAccountRatioMetric, LongShortAccountRatioWidget};
-}
-
-pub mod taker_volume {
-    pub use super::{TakerVolumeMetric, TakerVolumeWidget};
 }

@@ -4,7 +4,7 @@ use std::{
     sync::Arc,
 };
 
-use i18n::{Locale, Translate};
+use i18n::{locale::Locale, translate::Translate};
 use smol_str::{SmolStr, format_smolstr};
 use ui::{
     app::Window,
@@ -35,7 +35,7 @@ use widget::{
     status::clear_children,
 };
 
-use crate::chrome::TITLEBAR_INSET_X_PX;
+use crate::chrome::titlebar::TITLEBAR_INSET_X_PX;
 
 pub const WORKSPACE_POPOVER_WIDTH: f32 = 264.0;
 

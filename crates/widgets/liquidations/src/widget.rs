@@ -3,7 +3,10 @@ use std::{sync::Arc, time::Instant};
 use ahash::{AHashMap, AHashSet};
 use i18n::t;
 use market_model::{
-    CatalogReader, ForceOrder, ListingKey, MarketDataSource, PositionSide, QuantityKind, VenueRoute,
+    instrument::{ListingKey, QuantityKind},
+    market::{ForceOrder, PositionSide},
+    ports::{CatalogReader, MarketDataSource},
+    venue::VenueRoute,
 };
 use smol_str::{SmolStr, format_smolstr};
 use time::UtcOffset;
@@ -16,7 +19,15 @@ use ui::{
     math::LogicalPoint,
     tree::NodeId,
 };
-use widget::prelude::*;
+use widget::{
+    contract::{Widget, WidgetContext, WidgetInit},
+    descriptor::{InstrumentRole, WidgetCategory, WidgetDescriptor},
+    header::mount_trailing_header,
+    identity::WidgetId,
+    persistence::WidgetConfig,
+    services::LanguageState,
+    status::WidgetStatusState,
+};
 
 use crate::{
     config::{LiquidationsConfig, LiquidationsDisplayMode, MinNotionalFilter, StatsTimeWindow},
@@ -982,12 +993,7 @@ impl Widget for LiquidationsWidget {
         config.normalize();
 
         let (mut engine, primary_scroll, split_short_scroll, split_long_scroll) = match init.warm {
-            Some(warm) => (
-                warm.engine,
-                warm.primary_scroll,
-                warm.split_short_scroll,
-                warm.split_long_scroll,
-            ),
+            Some(warm) => warm.into_parts(),
             None => (
                 LiquidationsEngine::from_config(&config),
                 StreamScrollState::default(),
@@ -1700,12 +1706,12 @@ impl Widget for LiquidationsWidget {
         if self.engine.is_raw_empty() && self.engine.stats_rolling_len() == 0 {
             return None;
         }
-        Some(LiquidationsWarm {
-            engine: self.engine.clone(),
-            primary_scroll: self.primary_scroll,
-            split_short_scroll: self.split_short_scroll,
-            split_long_scroll: self.split_long_scroll,
-        })
+        Some(LiquidationsWarm::new(
+            self.engine.clone(),
+            self.primary_scroll,
+            self.split_short_scroll,
+            self.split_long_scroll,
+        ))
     }
 
     fn unmount(&mut self, ctx: &mut WidgetContext<'_>) {

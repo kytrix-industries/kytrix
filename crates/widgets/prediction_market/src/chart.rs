@@ -1,5 +1,5 @@
-use data_core::Decimal;
-use market_model::PredictionRange;
+use data_core::decimal::Decimal;
+use market_model::prediction::PredictionRange;
 use smol_str::{SmolStr, format_smolstr};
 use time::{OffsetDateTime, UtcOffset};
 use ui::{
@@ -193,7 +193,7 @@ pub fn build_probability_chart(input: ProbabilityChartInput<'_>) -> BuiltProbabi
             match hovered {
                 None => {
                     content.layers.push(ChartLayer::Polyline(
-                        PolylineLayer::new(step_pts.clone(), px(1.8), color)
+                        PolylineLayer::new(step_pts, px(1.8), color)
                             .with_glow(glow.line_width, glow.line_alpha),
                     ));
                 }

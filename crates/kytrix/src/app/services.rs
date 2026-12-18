@@ -2,38 +2,47 @@ use std::{path::PathBuf, sync::Arc};
 
 use ahash::AHashMap;
 use config::{
-    AppConfig, ConfigHub, KeyringSecretStore, MarketColorScheme, NetworkSettings, ProxyProtocol,
-    ProxyRoute, RecoveryInfo, SecretKey, SecretStore,
+    hub::ConfigHub,
+    schema::{AppConfig, MarketColorScheme, NetworkSettings, ProxyProtocol, ProxyRoute},
+    secret::{KeyringSecretStore, SecretKey, SecretStore},
+    storage::RecoveryInfo,
 };
-use data_core::{DownloadManager, ReleaseFetcher, WsConnectionMetrics};
-use download::{DownloadProvider, HttpReleaseFetcher};
+use data_core::{
+    download::{DownloadManager, ReleaseFetcher},
+    ws_metrics::WsConnectionMetrics,
+};
+use download::{provider::DownloadProvider, release::HttpReleaseFetcher};
 use jiff::{Timestamp, tz::TimeZone};
 use kytrix_client::{
-    AuthClient, KytrixClient, KytrixEndpoints, ROUTE_ACCOUNT, ROUTE_KYTRIX, XMediaStore,
+    auth::service::AuthClient,
+    endpoints::{KytrixEndpoints, ROUTE_ACCOUNT, ROUTE_KYTRIX},
+    media::XMediaStore,
+    ws::client::KytrixClient,
 };
-use kytrix_model::{KytrixAuthService, KytrixDataSource, MediaStore};
+use kytrix_model::ports::{KytrixAuthService, KytrixDataSource, MediaStore};
 use market_model::{
-    CatalogReader, HyperliquidWalletSource, MarketDataSource, VenueDirectory, VenueId,
+    ports::{CatalogReader, HyperliquidWalletSource, MarketDataSource, VenueDirectory},
+    venue::VenueId,
 };
-use market_runtime::{MarketHub, ReconnectPolicy, VenueAdapter};
+use market_runtime::{adapter::VenueAdapter, hub::MarketHub, ws_pool::ReconnectPolicy};
 use semver::Version;
 use smol_str::SmolStr;
 use tokio::{runtime::Handle, sync::watch};
 use transport::{
-    ProxyAuth, ProxyEndpoint, ProxyRule, ProxyTable, RouteKey, Socks5Endpoint, TransportHub,
-    TransportPolicy,
+    hub::{TransportHub, TransportPolicy},
+    proxy::router::{ProxyAuth, ProxyEndpoint, ProxyRule, ProxyTable, RouteKey, Socks5Endpoint},
 };
 use ui::theme::{MarketColorScheme as KitMarketColorScheme, ThemeConfig};
-use venue_binance::BinanceAdapter;
-use venue_hyperliquid::HyperliquidAdapter;
-use venue_longbridge::LongbridgeAdapter;
-use venue_okx::OkxAdapter;
-use venue_polymarket::PolymarketAdapter;
+use venue_binance::adapter::BinanceAdapter;
+use venue_hyperliquid::adapter::HyperliquidAdapter;
+use venue_longbridge::adapter::LongbridgeAdapter;
+use venue_okx::adapter::OkxAdapter;
+use venue_polymarket::adapter::PolymarketAdapter;
 
 use crate::{
     app::ai_runtime::SwappableLocalTranslator,
     updater::{
-        ROUTE_UPDATER, UpdaterController,
+        controller::{ROUTE_UPDATER, UpdaterController},
         install::{InstallerBackend, NativeInstallerBackend},
     },
 };
@@ -70,10 +79,12 @@ pub struct ShellServices {
     pub kytrix_ws_metrics: watch::Receiver<Option<WsConnectionMetrics>>,
 }
 
-pub fn build_production_services(runtime: Handle) -> Result<ShellServices, config::ConfigError> {
+pub fn build_production_services(
+    runtime: Handle,
+) -> Result<ShellServices, config::error::ConfigError> {
     let secrets: Arc<dyn SecretStore> = Arc::new(KeyringSecretStore::new(runtime.clone()));
     let (config_hub, config_recovery) =
-        ConfigHub::open_at(config::config_file(), Arc::clone(&secrets))?;
+        ConfigHub::open_at(config::paths::config_file(), Arc::clone(&secrets))?;
     let config = Arc::new(config_hub);
 
     let transport = Arc::new(TransportHub::new(TransportPolicy {
@@ -161,7 +172,7 @@ pub fn build_production_services(runtime: Handle) -> Result<ShellServices, confi
         local_time_zone: TimeZone::system(),
         config,
         config_recovery,
-        workspaces_path: config::workspaces_file(),
+        workspaces_path: config::paths::workspaces_file(),
         secrets,
         transport: Some(transport),
         venue_directory: Arc::clone(&market_hub) as Arc<dyn VenueDirectory>,
@@ -253,7 +264,7 @@ pub fn theme_config_from_app_config(cfg: &AppConfig) -> ThemeConfig {
     }
 }
 
-pub fn venue_display_name(venue: VenueId, tr: &i18n::Translate) -> SmolStr {
+pub fn venue_display_name(venue: VenueId, tr: &i18n::translate::Translate) -> SmolStr {
     let key = match venue {
         VenueId::Binance => "venue.binance",
         VenueId::Okx => "venue.okx",

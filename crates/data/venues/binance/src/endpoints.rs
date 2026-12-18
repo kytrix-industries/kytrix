@@ -1,12 +1,14 @@
 use ahash::AHashMap;
 use market_model::{
-    BINANCE_SPOT, BINANCE_USD_M_PERP, CapabilityId, ListingKey, MarketError, TimeFrame, VenueId,
-    VenueRoute,
+    error::MarketError,
+    instrument::ListingKey,
+    market::TimeFrame,
+    venue::{BINANCE_SPOT, BINANCE_USD_M_PERP, CapabilityId, VenueId, VenueRoute},
 };
-use market_runtime::VenueContext;
+use market_runtime::adapter::VenueContext;
 use parking_lot::RwLock;
 use smol_str::{SmolStr, format_smolstr};
-use transport::RouteKey;
+use transport::proxy::router::RouteKey;
 use url::Url;
 
 pub(crate) const BINANCE_ROUTE_KEY: RouteKey = RouteKey::new_static("venue:binance");

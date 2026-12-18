@@ -4,26 +4,36 @@ use std::sync::{
 };
 
 use ahash::AHashMap;
-use config::{SecretStore, VenuesSnapshot};
-use data_core::{BoxFuture, DataStream, EvmAddress, UnixMillis, WsConnectionMetrics};
+use config::{hub::VenuesSnapshot, secret::SecretStore};
+use data_core::{
+    address::EvmAddress, download::BoxFuture, stream::DataStream, time::UnixMillis,
+    ws_metrics::WsConnectionMetrics,
+};
 use market_model::{
-    Adjustment, Candle, CandleQuery, CapabilityId, CatalogReader, CatalogSnapshot, ForceOrder,
-    HyperliquidWalletSource, ListingKey, LongShortRatioPoint, MarketDataSource, MarketError,
-    MarketTrade, OpenInterestPoint, OrderBookSnapshot, OrderBookUpdate, PredictionEventDetail,
-    PredictionEventRef, PredictionEventsPage, PredictionEventsQuery, PredictionLegRef,
-    PredictionOrderBook, PredictionOrderBookUpdate, PredictionRange, PredictionSeries, StatsQuery,
-    TakerVolumePoint, Ticker, TimeFrame, VenueDirectory, VenueId, VenueLoadState, VenueRoute,
+    error::{MarketError, VenueLoadState},
     hyperliquid::{
         HyperliquidHistoricalOrder, HyperliquidLedgerEvent, HyperliquidOpenOrder,
         HyperliquidPerpetualState, HyperliquidSpotPair, HyperliquidSpotState, HyperliquidUserFill,
         HyperliquidWalletUpdate,
     },
-    venue_requires_credentials,
+    instrument::{CatalogSnapshot, ListingKey},
+    market::{
+        Adjustment, Candle, CandleQuery, ForceOrder, LongShortRatioPoint, MarketTrade,
+        OpenInterestPoint, OrderBookSnapshot, OrderBookUpdate, StatsQuery, TakerVolumePoint,
+        Ticker, TimeFrame,
+    },
+    ports::{CatalogReader, HyperliquidWalletSource, MarketDataSource, VenueDirectory},
+    prediction::{
+        PredictionEventDetail, PredictionEventRef, PredictionEventsPage, PredictionEventsQuery,
+        PredictionLegRef, PredictionOrderBook, PredictionOrderBookUpdate, PredictionRange,
+        PredictionSeries,
+    },
+    venue::{CapabilityId, VenueId, VenueRoute, venue_requires_credentials},
 };
 use parking_lot::Mutex;
 use tokio::{runtime::Handle, sync::watch};
 use tokio_util::sync::CancellationToken;
-use transport::TransportHub;
+use transport::hub::TransportHub;
 
 use crate::{
     adapter::{
@@ -198,8 +208,8 @@ impl MarketHub {
 
 async fn watch_config_changes(
     pool: Arc<WsConnectionPool>,
-    router: Arc<transport::ProxyRouter>,
-    mut proxy_rx: watch::Receiver<Arc<transport::ProxyTable>>,
+    router: Arc<transport::proxy::router::ProxyRouter>,
+    mut proxy_rx: watch::Receiver<Arc<transport::proxy::router::ProxyTable>>,
     mut venues_rx: watch::Receiver<Arc<VenuesSnapshot>>,
     cancel: CancellationToken,
 ) {

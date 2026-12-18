@@ -1,5 +1,5 @@
-use config::{AppConfig, DataTimeZone, MarketColorScheme};
-use i18n::Locale;
+use config::schema::{AppConfig, DataTimeZone, MarketColorScheme};
+use i18n::locale::Locale;
 use smol_str::{SmolStr, format_smolstr};
 use ui::{
     app::Window,
@@ -17,7 +17,7 @@ use ui::{
     tree::NodeId,
 };
 
-use super::{ActionQueue, SettingsAction, SettingsContext, SettingsEvent, push_action};
+use super::modal::{ActionQueue, SettingsAction, SettingsContext, SettingsEvent, push_action};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum AppearanceAction {

@@ -1,12 +1,9 @@
-mod adapter;
+pub mod adapter;
 mod dto;
-mod endpoints;
+pub mod endpoints;
 mod http;
 mod rest;
 mod ws;
 
 #[cfg(test)]
 mod binance_tests;
-
-pub use adapter::BinanceAdapter;
-pub use endpoints::BinanceEndpoints;

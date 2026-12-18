@@ -1,8 +1,12 @@
 use std::time::Duration;
 
 use market_model::{
-    CapabilityId, CapabilitySet, HYPERLIQUID_CORE_PERP, HYPERLIQUID_CORE_SPOT, MarketError,
-    TimeFrame, VenueId, VenueRoute,
+    error::MarketError,
+    market::TimeFrame,
+    venue::{
+        CapabilityId, CapabilitySet, HYPERLIQUID_CORE_PERP, HYPERLIQUID_CORE_SPOT, VenueId,
+        VenueRoute,
+    },
 };
 use smol_str::SmolStr;
 

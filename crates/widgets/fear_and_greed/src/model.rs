@@ -4,13 +4,19 @@ use std::{
     time::{Duration, Instant},
 };
 
-use data_core::LocalizedError as _;
+use data_core::error::LocalizedError as _;
 use i18n::t;
-use kytrix_model::{FearAndGreedIndex, FearAndGreedPoint as ModelFearAndGreedPoint, KytrixError};
+use kytrix_model::{
+    domains::{FearAndGreedIndex, FearAndGreedPoint as ModelFearAndGreedPoint},
+    error::KytrixError,
+};
 use smol_str::{SmolStr, format_smolstr};
 use thiserror::Error;
 use time::{Date, Month, OffsetDateTime, PrimitiveDateTime, Time, UtcOffset};
-use widget::prelude::{FailureSpec, LanguageState, LocalizedText, NoticeSpec};
+use widget::{
+    services::LanguageState,
+    status::{FailureSpec, LocalizedText, NoticeSpec},
+};
 
 pub const REFRESH_INTERVAL: Duration = Duration::from_secs(60);
 

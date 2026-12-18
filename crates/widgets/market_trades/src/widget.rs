@@ -2,8 +2,10 @@ use std::any::Any;
 
 use i18n::t;
 use market_model::{
-    CapabilityId, CatalogReader, InstrumentSelection, MarketDataSource, TradeSide, VenueId,
-    venues_supporting,
+    instrument::InstrumentSelection,
+    market::TradeSide,
+    ports::{CatalogReader, MarketDataSource},
+    venue::{CapabilityId, VenueId, venues_supporting},
 };
 use smol_str::SmolStr;
 use time::UtcOffset;
@@ -11,7 +13,21 @@ use ui::{
     controls::scrollbar::OverlayScrollbarHandle, kit::icon::IconName, math::LogicalPoint,
     tree::NodeId,
 };
-use widget::prelude::*;
+use widget::{
+    async_bridge::{StreamScope, WidgetChannel},
+    contract::{DetachMode, DetachProbe, DetachedItem, Widget, WidgetContext, WidgetInit},
+    descriptor::{InstrumentCapabilitySpec, InstrumentRole, WidgetCategory, WidgetDescriptor},
+    follow::FollowOutcome,
+    identity::WidgetId,
+    instrument_tabs::{
+        InstrumentTabBehavior, InstrumentTabSlot, InstrumentTabs, InstrumentTabsConfig,
+        InstrumentTabsOptions, InstrumentTabsWarm,
+    },
+    persistence::{TabId, WidgetConfigSchemaVersion},
+    services::{LanguageState, WidgetHost},
+    status::{LocalizedText, NoticeSpec, WidgetStatusState},
+    tab_strip::PaneTabStrip,
+};
 
 use crate::{
     config::{MarketTradesDisplayMode, MarketTradesTabConfig, MinNotionalFilter},
@@ -33,12 +49,12 @@ const CHANNEL_CAPACITY: usize = 2_048;
 #[derive(Clone, Debug)]
 pub struct MarketTradesWarm {
     pub selection: InstrumentSelection,
-    pub(crate) engine: TradeEngine,
-    pub(crate) metadata: Option<ListingDisplayMeta>,
-    pub(crate) primary_scroll: StreamScrollState,
-    pub(crate) split_buy_scroll: StreamScrollState,
-    pub(crate) split_sell_scroll: StreamScrollState,
-    pub(crate) loaded_once: bool,
+    engine: TradeEngine,
+    metadata: Option<ListingDisplayMeta>,
+    primary_scroll: StreamScrollState,
+    split_buy_scroll: StreamScrollState,
+    split_sell_scroll: StreamScrollState,
+    loaded_once: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]

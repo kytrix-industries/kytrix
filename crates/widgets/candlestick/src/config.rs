@@ -1,8 +1,11 @@
-use market_model::{Adjustment, TimeFrame};
+use market_model::market::{Adjustment, TimeFrame};
 use serde::{Deserialize, Serialize};
 use smol_str::{SmolStr, format_smolstr};
 use ui::kit::icon::IconName;
-use widget::prelude::{LanguageState, WidgetConfig, WidgetConfigSchemaVersion};
+use widget::{
+    persistence::{WidgetConfig, WidgetConfigSchemaVersion},
+    services::LanguageState,
+};
 
 pub const PERIOD_MIN: u16 = 1;
 pub const PERIOD_MAX: u16 = 500;

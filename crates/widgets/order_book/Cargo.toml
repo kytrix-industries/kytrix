@@ -24,12 +24,18 @@ widget = { workspace = true }
 [dev-dependencies]
 criterion = { workspace = true }
 i18n_locales = { workspace = true }
-market_model = { workspace = true, features = ["test-support"] }
+proptest = { workspace = true }
 serde_json = { workspace = true }
 time = { workspace = true }
 tokio = { workspace = true, features = ["test-util"] }
-widget = { workspace = true, features = ["test-support"] }
 
 [[bench]]
 name = "order_book_benchmarks"
 harness = false
+
+[[bench]]
+name = "perf_gate"
+harness = false
+
+[lints]
+workspace = true

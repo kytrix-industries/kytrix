@@ -10,7 +10,7 @@ use std::{
     thread,
 };
 
-use data_core::BoxFuture;
+use data_core::download::BoxFuture;
 use llama_sys::ffi;
 use parking_lot::Mutex;
 use smol_str::SmolStr;
@@ -464,7 +464,7 @@ pub(crate) struct GenerateJob {
     prompt: String,
     params: GenerationParams,
     cancel: CancellationToken,
-    pub(crate) reply: oneshot::Sender<Result<String, LocalAiError>>,
+    pub reply: oneshot::Sender<Result<String, LocalAiError>>,
 }
 
 struct LlamaWorker;

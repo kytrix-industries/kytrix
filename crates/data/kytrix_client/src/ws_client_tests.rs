@@ -7,14 +7,22 @@ use std::{
 };
 
 use bytes::Bytes;
-use config::{InMemorySecretStore, SecretStore};
-use data_core::{BoxFuture, SolanaAddress, StreamCloseReason, StreamEvent, StreamState};
+use config::secret::{InMemorySecretStore, SecretStore};
+use data_core::{
+    address::SolanaAddress,
+    download::BoxFuture,
+    stream::{StreamCloseReason, StreamEvent, StreamState},
+    ws_metrics::WsConnectionState,
+};
 use http::StatusCode;
 use kytrix_model::{
-    KytrixAuthService, KytrixDataSource, KytrixError, MutationOutcome, PlanCode, ShippingArea,
-    WalletChain, XStreamEvent,
+    domains::{ShippingArea, WalletChain, XStreamEvent},
+    error::{KytrixError, MutationOutcome},
+    ports::{KytrixAuthService, KytrixDataSource},
+    session::PlanCode,
 };
 use kytrix_proto as proto;
+use proptest::prelude::*;
 use smol_str::SmolStr;
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
@@ -23,17 +31,22 @@ use tokio::{
 };
 use tokio_util::sync::CancellationToken;
 use transport::{
-    ProxyEndpoint, ProxyRule, ProxyTable, ResolvedProxy, RouteKey, SystemProxyProvider,
-    TransportError, TransportHub, TransportPolicy, WsMessage,
+    error::TransportError,
+    hub::{TransportHub, TransportPolicy},
+    proxy::router::{
+        ProxyEndpoint, ProxyRule, ProxyTable, ResolvedProxy, RouteKey, SystemProxyProvider,
+    },
+    ws::WsMessage,
 };
 use url::Url;
 
 use crate::{
-    auth::{AuthClient, dpop::random_b64url_32},
+    auth::{dpop::random_b64url_32, service::AuthClient},
     endpoints::ROUTE_KEY_KYTRIX,
-    test_support::{FakeHttpReply, FakeKytrixServer, WsAction, default_ws_action},
+    fake_server_tests::{FakeHttpReply, FakeKytrixServer, WsAction, default_ws_action},
     ws::{
-        KytrixClient, KytrixClientConfig,
+        client::KytrixClient,
+        protocol::KytrixClientConfig,
         session::{WsSocket, compute_reconnect_delay, sample_ping_interval},
     },
 };
@@ -89,7 +102,7 @@ async fn sign_in(auth: &AuthClient) {
     let _ = completion.await.expect("complete login");
 }
 
-async fn next_item<T>(stream: &mut data_core::DataStream<T>) -> T {
+async fn next_item<T>(stream: &mut data_core::stream::DataStream<T>) -> T {
     loop {
         match tokio::time::timeout(Duration::from_secs(3), stream.recv())
             .await
@@ -102,7 +115,9 @@ async fn next_item<T>(stream: &mut data_core::DataStream<T>) -> T {
     }
 }
 
-async fn wait_for_close_reason<T>(stream: &mut data_core::DataStream<T>) -> StreamCloseReason {
+async fn wait_for_close_reason<T>(
+    stream: &mut data_core::stream::DataStream<T>,
+) -> StreamCloseReason {
     loop {
         match tokio::time::timeout(Duration::from_secs(3), stream.recv())
             .await
@@ -140,6 +155,27 @@ fn ping_interval_and_reconnect_backoff_helpers() {
         Duration::from_millis(1000)
     );
     assert_eq!(compute_reconnect_delay(&cfg, 10), Duration::from_secs(8));
+}
+
+proptest! {
+    #[test]
+    fn prop_reconnect_delay_monotonic_and_bounded(
+        base_ms in 1u64..1_000u64,
+        max_ms in 1_000u64..60_000u64,
+        attempt in 1u32..32u32,
+    ) {
+        let cfg = KytrixClientConfig {
+            reconnect_base: Duration::from_millis(base_ms),
+            reconnect_max: Duration::from_millis(max_ms),
+            ..KytrixClientConfig::default()
+        };
+        let d1 = compute_reconnect_delay(&cfg, attempt);
+        let d2 = compute_reconnect_delay(&cfg, attempt + 1);
+        prop_assert!(d1 >= Duration::from_millis(base_ms));
+        prop_assert!(d1 <= Duration::from_millis(max_ms));
+        prop_assert!(d2 >= d1);
+        prop_assert!(d2 <= Duration::from_millis(max_ms));
+    }
 }
 
 #[test]
@@ -194,10 +230,15 @@ fn ws_client_all_domains_rpcs_subscriptions_and_idle_grace() {
         );
         assert_eq!(client.account_portal_url(), server.http_base_url().as_str());
         let mut ent_rx = client.subscribe_entitlements();
+        let ws_metrics_rx = client.subscribe_ws_metrics();
 
         let etf = client.fetch_cryptocurrency_etf().await.expect("etf");
         assert!(etf.btc.contains_key("2026-01-01"));
         assert_eq!(server.ws_connection_count(), 1);
+        assert_eq!(
+            ws_metrics_rx.borrow().as_ref().map(|m| m.state),
+            Some(WsConnectionState::Connected)
+        );
 
         ent_rx.changed().await.unwrap();
         assert_eq!(ent_rx.borrow().as_ref().unwrap().plan, PlanCode::Pro);
@@ -297,6 +338,7 @@ fn ws_client_all_domains_rpcs_subscriptions_and_idle_grace() {
         assert_eq!(server.ws_connection_count(), 1);
 
         tokio::time::sleep(Duration::from_millis(200)).await;
+        assert!(ws_metrics_rx.borrow().is_none());
         let _ = client
             .fetch_pentagon_pizza()
             .await
@@ -520,6 +562,7 @@ fn ws_client_all_domains_rpcs_subscriptions_and_idle_grace() {
         tokio::time::sleep(Duration::from_millis(50)).await;
         client.shutdown();
         tokio::time::sleep(Duration::from_millis(30)).await;
+        assert!(ws_metrics_rx.borrow().is_none());
         assert_eq!(
             client.fetch_pentagon_pizza().await,
             Err(KytrixError::Closed)
@@ -596,6 +639,7 @@ fn ws_client_heartbeat_reconnect_auth_challenge_and_invalidations() {
             cfg,
             clock.clone(),
         );
+        let ws_metrics_rx = client.subscribe_ws_metrics();
 
         let mut news = client.subscribe_news().await.expect("sub news");
         server.push_ping(Bytes::from_static(b"srvping"));
@@ -614,6 +658,10 @@ fn ws_client_heartbeat_reconnect_auth_challenge_and_invalidations() {
             }
         }
         assert!(saw_reconnecting);
+        assert_eq!(
+            ws_metrics_rx.borrow().as_ref().map(|m| m.state),
+            Some(WsConnectionState::Reconnecting)
+        );
 
         server.set_ws_auto_echo_pong(true);
         let mut saw_live = false;
@@ -896,6 +944,7 @@ fn ws_client_heartbeat_reconnect_auth_challenge_and_invalidations() {
             wait_for_close_reason(&mut news6).await,
             StreamCloseReason::ServiceClosed
         );
+        assert!(ws_metrics_rx.borrow().is_none());
     });
 }
 
@@ -1349,6 +1398,7 @@ fn ws_client_edge_cases_all_streams_reauth_and_proxy_errors() {
         tokio::time::sleep(Duration::from_millis(20)).await;
         drop(weak_sub);
         tokio::time::sleep(Duration::from_millis(100)).await;
+
         let s_reauth_stale = client.subscribe_news().await.unwrap();
         clock_val.fetch_add(1000, Ordering::SeqCst);
         server
@@ -1418,9 +1468,18 @@ fn ws_client_edge_cases_all_streams_reauth_and_proxy_errors() {
             StreamCloseReason::Authentication
         );
 
-        let _ = client.fetch_pentagon_pizza().await;
         let ws_metrics_rx = client.subscribe_ws_metrics();
-        let _ = ws_metrics_rx.borrow().clone();
+        assert_eq!(
+            client.fetch_pentagon_pizza().await,
+            Err(KytrixError::Authentication)
+        );
+        sign_in(&auth).await;
+        let pizza = client.fetch_pentagon_pizza().await.unwrap();
+        assert_eq!(pizza.defcon_level, 3);
+        assert_eq!(
+            ws_metrics_rx.borrow().as_ref().map(|m| m.state),
+            Some(WsConnectionState::Connected)
+        );
         client.shutdown();
     });
 }

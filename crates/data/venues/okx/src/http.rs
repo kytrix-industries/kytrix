@@ -1,11 +1,14 @@
 use bytes::Bytes;
 use http::StatusCode;
-use market_model::MarketError;
-use market_runtime::VenueContext;
+use market_model::error::MarketError;
+use market_runtime::adapter::VenueContext;
 use serde::de::DeserializeOwned;
 use smol_str::{SmolStr, format_smolstr};
 use tokio_util::sync::CancellationToken;
-use transport::{HttpProfile, HttpRequest, TransportError};
+use transport::{
+    error::TransportError,
+    http::{HttpProfile, HttpRequest},
+};
 use url::Url;
 
 use crate::{

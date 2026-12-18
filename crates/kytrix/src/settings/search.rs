@@ -1,4 +1,4 @@
-use i18n::Translate;
+use i18n::translate::Translate;
 use smol_str::SmolStr;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
@@ -110,8 +110,8 @@ pub fn page_label(id: SettingsPageId, tr: &Translate) -> SmolStr {
             return v;
         }
         return match tr.locale() {
-            i18n::Locale::En => SmolStr::new_static(item.fallback_en),
-            i18n::Locale::ZhCn => SmolStr::new_static(item.fallback_zh),
+            i18n::locale::Locale::En => SmolStr::new_static(item.fallback_en),
+            i18n::locale::Locale::ZhCn => SmolStr::new_static(item.fallback_zh),
         };
     }
     SmolStr::new_static("Settings")

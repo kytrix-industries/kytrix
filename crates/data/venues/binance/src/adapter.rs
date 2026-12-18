@@ -1,12 +1,17 @@
 use std::sync::{Arc, atomic::AtomicU64};
 
-use data_core::{BoxFuture, DataStream};
+use data_core::{download::BoxFuture, stream::DataStream};
 use market_model::{
-    Adjustment, Candle, CandleQuery, CapabilityId, ForceOrder, ListingKey, LongShortRatioPoint,
-    MarketError, MarketTrade, OpenInterestPoint, OrderBookSnapshot, OrderBookUpdate, StatsQuery,
-    TakerVolumePoint, Ticker, TimeFrame, VenueId, VenueRoute,
+    error::MarketError,
+    instrument::ListingKey,
+    market::{
+        Adjustment, Candle, CandleQuery, ForceOrder, LongShortRatioPoint, MarketTrade,
+        OpenInterestPoint, OrderBookSnapshot, OrderBookUpdate, StatsQuery, TakerVolumePoint,
+        Ticker, TimeFrame,
+    },
+    venue::{CapabilityId, VenueId, VenueRoute},
 };
-use market_runtime::{
+use market_runtime::adapter::{
     HyperliquidWalletAdapter, LoadedCatalog, MarketFeedAdapter, PerpStatsAdapter,
     PredictionAdapter, VenueAdapter, VenueContext,
 };

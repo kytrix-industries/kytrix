@@ -1,23 +1,30 @@
 use std::sync::Arc;
 
-use config::{SecretStore, VenuesSnapshot};
-use data_core::{BoxFuture, DataStream, EvmAddress, UnixMillis};
+use config::{hub::VenuesSnapshot, secret::SecretStore};
+use data_core::{address::EvmAddress, download::BoxFuture, stream::DataStream, time::UnixMillis};
 use market_model::{
-    Adjustment, Candle, CandleQuery, ForceOrder, ListingInfo, ListingKey, LongShortRatioPoint,
-    MarketError, MarketTrade, OpenInterestPoint, OrderBookSnapshot, OrderBookUpdate,
-    PredictionEventDetail, PredictionEventRef, PredictionEventsPage, PredictionEventsQuery,
-    PredictionLegRef, PredictionOrderBook, PredictionOrderBookUpdate, PredictionRange,
-    PredictionSeries, ScopeDescriptor, StatsQuery, TakerVolumePoint, Ticker, TimeFrame, VenueId,
-    VenueRoute,
+    error::MarketError,
     hyperliquid::{
         HyperliquidHistoricalOrder, HyperliquidLedgerEvent, HyperliquidOpenOrder,
         HyperliquidPerpetualState, HyperliquidSpotPair, HyperliquidSpotState, HyperliquidUserFill,
         HyperliquidWalletUpdate,
     },
+    instrument::{ListingInfo, ListingKey},
+    market::{
+        Adjustment, Candle, CandleQuery, ForceOrder, LongShortRatioPoint, MarketTrade,
+        OpenInterestPoint, OrderBookSnapshot, OrderBookUpdate, StatsQuery, TakerVolumePoint,
+        Ticker, TimeFrame,
+    },
+    prediction::{
+        PredictionEventDetail, PredictionEventRef, PredictionEventsPage, PredictionEventsQuery,
+        PredictionLegRef, PredictionOrderBook, PredictionOrderBookUpdate, PredictionRange,
+        PredictionSeries,
+    },
+    venue::{ScopeDescriptor, VenueId, VenueRoute},
 };
 use tokio::{runtime::Handle, sync::watch};
 use tokio_util::sync::CancellationToken;
-use transport::TransportHub;
+use transport::hub::TransportHub;
 
 use crate::ws_pool::WsConnectionPool;
 

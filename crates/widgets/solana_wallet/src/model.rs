@@ -1,14 +1,18 @@
 use ahash::AHashSet;
-use data_core::{LocalizedError as _, SolanaAddress, StreamCloseReason};
+use data_core::{address::SolanaAddress, error::LocalizedError as _, stream::StreamCloseReason};
 use kytrix_model::{
-    KytrixError, MutationUnknown, SessionEntitlements, WalletSelection, WalletSelectionsPage,
-    WalletTransfer, compare_wallet_selections,
+    domains::{WalletSelection, WalletSelectionsPage, WalletTransfer, compare_wallet_selections},
+    error::{KytrixError, MutationUnknown},
+    session::SessionEntitlements,
 };
 use smol_str::{SmolStr, format_smolstr};
 use thiserror::Error;
 use time::{OffsetDateTime, UtcOffset};
 use ui::{controls::feedback::AlertTone, kit::icon::IconName};
-use widget::prelude::{FailureSpec, LanguageState, LocalizedText, NoticeSpec};
+use widget::{
+    services::LanguageState,
+    status::{FailureSpec, LocalizedText, NoticeSpec},
+};
 
 pub const MAX_TRANSFERS: usize = 50;
 pub const SOLSCAN_TX_BASE_URL: &str = "https://solscan.io/tx/";

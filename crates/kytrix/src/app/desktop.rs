@@ -12,8 +12,11 @@ use ui::{
 };
 
 use crate::{
-    app::{ShellApp, ShellHostCommand, services::ShellServices},
-    chrome::TITLEBAR_HEIGHT,
+    app::{
+        services::ShellServices,
+        shell::{ShellApp, ShellHostCommand},
+    },
+    chrome::titlebar::TITLEBAR_HEIGHT,
 };
 
 struct KytrixDelegate {

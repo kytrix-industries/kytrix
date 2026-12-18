@@ -9,8 +9,11 @@ use std::{
 
 use ahash::{AHashMap, AHashSet};
 use bytes::Bytes;
-use config::LongbridgeRegion;
-use data_core::{UnixMillis, WsConnectionMetrics, WsConnectionState};
+use config::schema::LongbridgeRegion;
+use data_core::{
+    time::UnixMillis,
+    ws_metrics::{WsConnectionMetrics, WsConnectionState},
+};
 use longbridge_proto::{
     control::{AuthRequest, AuthResponse, Command as ControlCommand, Heartbeat},
     quote::{
@@ -18,14 +21,14 @@ use longbridge_proto::{
         UserQuoteProfileRequest, UserQuoteProfileResponse,
     },
 };
-use market_model::MarketError;
-use market_runtime::VenueContext;
+use market_model::error::MarketError;
+use market_runtime::adapter::VenueContext;
 use parking_lot::Mutex;
 use prost::Message;
 use smol_str::SmolStr;
 use tokio::sync::{mpsc, oneshot};
 use tokio_util::sync::CancellationToken;
-use transport::{WsMessage, WsStream};
+use transport::ws::{WsMessage, WsStream};
 
 use crate::{
     auth::fetch_socket_token,
@@ -122,9 +125,9 @@ impl CommandRateLimiter {
 }
 
 pub(crate) struct UserQuoteProfile {
-    pub(crate) subscribe_limit: usize,
-    pub(crate) history_candlestick_limit: usize,
-    pub(crate) rate_limiter: CommandRateLimiter,
+    pub subscribe_limit: usize,
+    pub history_candlestick_limit: usize,
+    pub rate_limiter: CommandRateLimiter,
 }
 
 impl UserQuoteProfile {
@@ -498,7 +501,7 @@ struct ActorConfig {
     liveness_timeout: Duration,
     subscribe_limit: usize,
     next_req_id: Arc<AtomicU32>,
-    ws_pool: Arc<market_runtime::WsConnectionPool>,
+    ws_pool: Arc<market_runtime::ws_pool::WsConnectionPool>,
     cancel: CancellationToken,
 }
 

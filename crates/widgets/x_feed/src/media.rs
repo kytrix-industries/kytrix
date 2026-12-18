@@ -4,7 +4,7 @@ use std::sync::{
 };
 
 use bytes::Bytes;
-use kytrix_model::{KytrixError, MediaStore};
+use kytrix_model::{error::KytrixError, ports::MediaStore};
 use smol_str::{SmolStr, format_smolstr};
 use thiserror::Error;
 use tokio::runtime::Handle;

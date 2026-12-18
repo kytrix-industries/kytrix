@@ -9,39 +9,55 @@ use std::{
 
 use bytes::Bytes;
 use config::{
-    BinanceSpotHttpOrigin, BinanceSpotWsOrigin, InMemorySecretStore, VenueSettings, VenuesSnapshot,
+    hub::VenuesSnapshot,
+    schema::{BinanceSpotHttpOrigin, BinanceSpotWsOrigin, VenueSettings},
+    secret::InMemorySecretStore,
 };
-use data_core::{Decimal, StreamCloseReason, StreamEvent, StreamState, UnixMillis};
+use data_core::{
+    decimal::Decimal,
+    stream::{StreamCloseReason, StreamEvent, StreamState},
+    time::UnixMillis,
+};
 use futures::{SinkExt, StreamExt};
 use http::{Request, Response, StatusCode};
 use hyper::{body::Incoming, server::conn::http1, service::service_fn};
 use hyper_util::rt::TokioIo;
 use market_model::{
-    Adjustment, BINANCE_SPOT, BINANCE_USD_M_PERP, CandleQuery, CapabilityId, InstrumentKind,
-    ListingKey, ListingStatus, MarketError, OrderBookLevel, OrderBookUpdate, PositionSide,
-    QuantityKind, StatisticsTimeFrame, StatsQuery, TimeFrame, TradeSide, VenueId, VenueRoute,
+    error::MarketError,
+    instrument::{InstrumentKind, ListingKey, ListingStatus, QuantityKind},
+    market::{
+        Adjustment, CandleQuery, OrderBookLevel, OrderBookUpdate, PositionSide,
+        StatisticsTimeFrame, StatsQuery, TimeFrame, TradeSide,
+    },
+    venue::{BINANCE_SPOT, BINANCE_USD_M_PERP, CapabilityId, VenueId, VenueRoute},
 };
 use market_runtime::{
-    MarketFeedAdapter, PerpStatsAdapter, ReconnectPolicy, VenueAdapter, VenueContext,
-    WsConnectionPool,
+    adapter::{MarketFeedAdapter, PerpStatsAdapter, VenueAdapter, VenueContext},
+    ws_pool::{ReconnectPolicy, WsConnectionPool},
 };
 use parking_lot::RwLock;
+use proptest::prelude::*;
 use smol_str::SmolStr;
 use tokio::{
+    io::{AsyncReadExt, AsyncWriteExt},
     net::TcpListener,
     sync::{broadcast, watch},
 };
 use tokio_util::sync::CancellationToken;
-use transport::{TransportError, TransportHub, TransportPolicy, WsMessage};
+use transport::{
+    error::TransportError,
+    hub::{TransportHub, TransportPolicy},
+    ws::WsMessage,
+};
 use yawc::frame::{Frame, OpCode};
 
 use crate::{
-    BinanceAdapter, BinanceEndpoints,
+    adapter::BinanceAdapter,
     dto::{KlineRowDto, RestTickerDto},
     endpoints::{
-        BinanceScope, CatalogIndex, WsChannelKind, binance_interval, depth_request_limit,
-        lowercase_symbol, normalize_cold_start_symbol, resolve_http_origin, resolve_listing,
-        resolve_ws_endpoint,
+        BinanceEndpoints, BinanceScope, CatalogIndex, WsChannelKind, binance_interval,
+        depth_request_limit, lowercase_symbol, normalize_cold_start_symbol, resolve_http_origin,
+        resolve_listing, resolve_ws_endpoint,
     },
     http::{
         map_http_error, map_transport_error, parse_levels, parse_opt_non_negative,
@@ -300,14 +316,23 @@ fn dummy_update(
 }
 
 #[tokio::test]
-async fn endpoints_scope_metadata_and_config_resolution() {
+async fn endpoints_origin_routing_and_metadata() {
     let ep = BinanceEndpoints::default();
     assert_eq!(ep.spot_http.as_str(), "https://api.binance.com");
     assert_eq!(ep.perp_http.as_str(), "https://fapi.binance.com");
     assert_eq!(ep.spot_ws.as_str(), "wss://stream.binance.com:9443");
     assert_eq!(ep.perp_ws.as_str(), "wss://fstream.binance.com");
-    assert_eq!(ep.clone(), ep);
-    assert!(!format!("{ep:?}").is_empty());
+    let ep_copy = ep.clone();
+    assert_eq!(
+        ep_copy,
+        BinanceEndpoints {
+            spot_http: SmolStr::new_static("https://api.binance.com"),
+            perp_http: SmolStr::new_static("https://fapi.binance.com"),
+            spot_ws: SmolStr::new_static("wss://stream.binance.com:9443"),
+            perp_ws: SmolStr::new_static("wss://fstream.binance.com"),
+        }
+    );
+    assert_eq!(ep_copy, ep);
 
     let adapter = BinanceAdapter::default();
     assert_eq!(adapter.venue_id(), VenueId::Binance);
@@ -383,6 +408,101 @@ async fn endpoints_scope_metadata_and_config_resolution() {
         1000
     );
 
+    assert!(BinanceScope::require_perp(&bad_venue, CapabilityId::ForceOrder).is_err());
+    assert!(BinanceScope::require_perp(&spot_route(), CapabilityId::ForceOrder).is_err());
+
+    for (origin, expected) in [
+        (BinanceSpotHttpOrigin::Api, "https://api.binance.com"),
+        (BinanceSpotHttpOrigin::Api1, "https://api1.binance.com"),
+        (BinanceSpotHttpOrigin::Api2, "https://api2.binance.com"),
+        (BinanceSpotHttpOrigin::Api3, "https://api3.binance.com"),
+        (BinanceSpotHttpOrigin::Api4, "https://api4.binance.com"),
+    ] {
+        let ctx = make_ctx(
+            VenueSettings {
+                binance_spot_http: origin,
+                binance_spot_ws: BinanceSpotWsOrigin::Port443,
+                ..VenueSettings::default()
+            },
+            fast_reconnect(),
+        );
+        assert_eq!(
+            resolve_http_origin(None, &ctx, BinanceScope::Spot).as_str(),
+            expected
+        );
+        assert_eq!(
+            resolve_http_origin(None, &ctx, BinanceScope::UsdMPerp).as_str(),
+            "https://fapi.binance.com"
+        );
+        assert_eq!(
+            resolve_ws_endpoint(None, &ctx, BinanceScope::Spot, WsChannelKind::Market).unwrap(),
+            (
+                SmolStr::new_static("spot"),
+                SmolStr::new_static("wss://stream.binance.com/ws")
+            )
+        );
+    }
+
+    let ctx_9443 = make_ctx(
+        VenueSettings {
+            binance_spot_ws: BinanceSpotWsOrigin::Port9443,
+            ..VenueSettings::default()
+        },
+        fast_reconnect(),
+    );
+    assert_eq!(
+        resolve_ws_endpoint(None, &ctx_9443, BinanceScope::Spot, WsChannelKind::Market).unwrap(),
+        (
+            SmolStr::new_static("spot"),
+            SmolStr::new_static("wss://stream.binance.com:9443/ws")
+        )
+    );
+    assert_eq!(
+        resolve_ws_endpoint(
+            None,
+            &ctx_9443,
+            BinanceScope::UsdMPerp,
+            WsChannelKind::Market
+        )
+        .unwrap(),
+        (
+            SmolStr::new_static("usd-m-perp:market"),
+            SmolStr::new_static("wss://fstream.binance.com/market/stream")
+        )
+    );
+    assert_eq!(
+        resolve_ws_endpoint(
+            None,
+            &ctx_9443,
+            BinanceScope::UsdMPerp,
+            WsChannelKind::Depth
+        )
+        .unwrap(),
+        (
+            SmolStr::new_static("usd-m-perp:public"),
+            SmolStr::new_static("wss://fstream.binance.com/public/stream")
+        )
+    );
+
+    let bad_ep = BinanceEndpoints {
+        spot_http: SmolStr::new_static("not a url"),
+        perp_http: SmolStr::new_static("not a url"),
+        spot_ws: SmolStr::new_static("not a url"),
+        perp_ws: SmolStr::new_static("not a url"),
+    };
+    assert!(
+        resolve_ws_endpoint(
+            Some(&bad_ep),
+            &ctx_9443,
+            BinanceScope::Spot,
+            WsChannelKind::Market
+        )
+        .is_err()
+    );
+}
+
+#[test]
+fn symbol_normalization_and_catalog_index() {
     assert_eq!(
         normalize_cold_start_symbol(BinanceScope::Spot, "btc/usdt")
             .unwrap()
@@ -415,6 +535,7 @@ async fn endpoints_scope_metadata_and_config_resolution() {
         "BTC/USDT-261225",
         "A/B/C",
         "BTC /USDT",
+        "BTC/US#T",
     ] {
         assert!(normalize_cold_start_symbol(BinanceScope::Spot, bad_spot).is_err());
     }
@@ -426,13 +547,14 @@ async fn endpoints_scope_metadata_and_config_resolution() {
         "BTC/USDT:",
         "BTC/USDT:USDT-261225",
         "BTC/USDT:A:B",
+        "BTC/USDT:U S",
     ] {
         assert!(normalize_cold_start_symbol(BinanceScope::UsdMPerp, bad_perp).is_err());
     }
 
     assert_eq!(lowercase_symbol("BTCUSDT").as_str(), "btcusdt");
-    assert!(BinanceScope::require_perp(&bad_venue, CapabilityId::ForceOrder).is_err());
 
+    let bad_venue = VenueRoute::new_static(VenueId::Okx, BINANCE_SPOT);
     let catalog = RwLock::new(CatalogIndex::default());
     assert!(resolve_listing(&ListingKey::new(bad_venue, "BTC/USDT"), &catalog).is_err());
     assert!(resolve_listing(&ListingKey::new(spot_route(), ""), &catalog).is_err());
@@ -467,62 +589,10 @@ async fn endpoints_scope_metadata_and_config_resolution() {
         resolve_listing(&perp_btc(), &catalog)
             .is_ok_and(|(s, sym)| s == BinanceScope::UsdMPerp && sym == "BTCUSDT")
     );
-
-    let custom_settings = VenueSettings {
-        binance_spot_http: BinanceSpotHttpOrigin::Api2,
-        binance_spot_ws: BinanceSpotWsOrigin::Port443,
-        ..VenueSettings::default()
-    };
-    let ctx = make_ctx(custom_settings, fast_reconnect());
-    assert_eq!(
-        resolve_http_origin(None, &ctx, BinanceScope::Spot).as_str(),
-        "https://api2.binance.com"
-    );
-    assert_eq!(
-        resolve_http_origin(None, &ctx, BinanceScope::UsdMPerp).as_str(),
-        "https://fapi.binance.com"
-    );
-    assert_eq!(
-        resolve_ws_endpoint(None, &ctx, BinanceScope::Spot, WsChannelKind::Market).unwrap(),
-        (
-            SmolStr::new_static("spot"),
-            SmolStr::new_static("wss://stream.binance.com/ws")
-        )
-    );
-    assert_eq!(
-        resolve_ws_endpoint(None, &ctx, BinanceScope::UsdMPerp, WsChannelKind::Market).unwrap(),
-        (
-            SmolStr::new_static("usd-m-perp:market"),
-            SmolStr::new_static("wss://fstream.binance.com/market/stream")
-        )
-    );
-    assert_eq!(
-        resolve_ws_endpoint(None, &ctx, BinanceScope::UsdMPerp, WsChannelKind::Depth).unwrap(),
-        (
-            SmolStr::new_static("usd-m-perp:public"),
-            SmolStr::new_static("wss://fstream.binance.com/public/stream")
-        )
-    );
-
-    let bad_ep = BinanceEndpoints {
-        spot_http: SmolStr::new_static("not a url"),
-        perp_http: SmolStr::new_static("not a url"),
-        spot_ws: SmolStr::new_static("not a url"),
-        perp_ws: SmolStr::new_static("not a url"),
-    };
-    assert!(
-        resolve_ws_endpoint(
-            Some(&bad_ep),
-            &ctx,
-            BinanceScope::Spot,
-            WsChannelKind::Market
-        )
-        .is_err()
-    );
 }
 
 #[test]
-fn error_mapping_decimal_and_dto_helpers() {
+fn http_and_transport_error_mapping() {
     assert_eq!(
         map_http_error(StatusCode::TOO_MANY_REQUESTS, b""),
         MarketError::RateLimited
@@ -611,7 +681,10 @@ fn error_mapping_decimal_and_dto_helpers() {
     assert_eq!(map_listing_status("PRE_SETTLE"), ListingStatus::Settled);
     assert_eq!(map_listing_status("SETTLING"), ListingStatus::Settled);
     assert_eq!(map_listing_status("BREAK"), ListingStatus::Halted);
+}
 
+#[test]
+fn rest_dto_and_decimal_parsing() {
     assert!(serde_json::from_slice::<KlineRowDto>(b"[]").is_err());
     assert!(serde_json::from_slice::<KlineRowDto>(br#"["bad"]"#).is_err());
     assert!(serde_json::from_slice::<KlineRowDto>(b"[1700000000000]").is_err());
@@ -633,11 +706,29 @@ fn error_mapping_decimal_and_dto_helpers() {
         .is_err()
     );
     assert!(serde_json::from_slice::<KlineRowDto>(b"{}").is_err());
+
     let short_row: KlineRowDto =
         serde_json::from_slice(br#"[1700000000000,"10","12","9","11","5"]"#).unwrap();
     assert_eq!(short_row.open_time.as_i64(), 1_700_000_000_000);
     assert!(short_row.close_time.is_none());
     assert!(short_row.quote_volume.is_none());
+
+    let exact_boundary_row: KlineRowDto =
+        serde_json::from_slice(br#"[1700000000000,"10","12","9","11","5",1700000059999,"55",10]"#)
+            .unwrap();
+    assert!(
+        parse_candle_row(exact_boundary_row, 1_700_000_059_999)
+            .unwrap()
+            .is_closed
+    );
+    let open_candle_row: KlineRowDto =
+        serde_json::from_slice(br#"[1700000000000,"10","12","9","11","5",1700000059999,"55",10]"#)
+            .unwrap();
+    assert!(
+        !parse_candle_row(open_candle_row, 1_700_000_059_998)
+            .unwrap()
+            .is_closed
+    );
 
     for bad_kline in [
         br#"[1700000000000,"bad","1","1","1","1"]"#.as_slice(),
@@ -729,7 +820,7 @@ fn error_mapping_decimal_and_dto_helpers() {
 }
 
 #[test]
-fn ws_parsers_and_depth_sync_engine() {
+fn ws_payload_decoding_and_malformed_frames() {
     let valid_kline = r#"{"e":"kline","k":{"s":"BTCUSDT","t":1700000000000,"i":"1m","o":"10","h":"12","l":"9","c":"11","v":"5","q":"55","x":true}}"#;
     let candle = parse_ws_kline(BinanceScope::Spot, valid_kline, "BTCUSDT", "1m").unwrap();
     assert_eq!(candle.close, Decimal::new(11, 0));
@@ -752,7 +843,15 @@ fn ws_parsers_and_depth_sync_engine() {
         )
         .is_none()
     );
-    assert!(parse_ws_kline(BinanceScope::Spot, r#"{"e":"other","k":{"s":"BTCUSDT","t":1,"i":"1m","o":"1","h":"1","l":"1","c":"1","v":"1"}}"#, "BTCUSDT", "1m").is_none());
+    assert!(
+        parse_ws_kline(
+            BinanceScope::Spot,
+            r#"{"e":"other","k":{"s":"BTCUSDT","t":1,"i":"1m","o":"1","h":"1","l":"1","c":"1","v":"1"}}"#,
+            "BTCUSDT",
+            "1m"
+        )
+        .is_none()
+    );
     assert!(parse_ws_kline(BinanceScope::Spot, valid_kline, "ETHUSDT", "1m").is_none());
     assert!(parse_ws_kline(BinanceScope::Spot, valid_kline, "BTCUSDT", "5m").is_none());
     for bad in [
@@ -839,7 +938,6 @@ fn ws_parsers_and_depth_sync_engine() {
         )
         .is_none()
     );
-
     assert!(
         parse_ws_ticker(
             BinanceScope::Spot,
@@ -947,7 +1045,10 @@ fn ws_parsers_and_depth_sync_engine() {
         )
         .is_none()
     );
+}
 
+#[test]
+fn depth_sync_engine_state_transitions() {
     let mut spot_eng = DepthSyncEngine::new(BinanceScope::Spot, 100);
     assert!(matches!(
         spot_eng.apply(dummy_update(95, 100, None)),
@@ -1007,6 +1108,155 @@ fn ws_parsers_and_depth_sync_engine() {
     ));
 }
 
+proptest! {
+    #[test]
+    fn proptest_symbol_normalization_and_catalog_roundtrip(
+        base in "[A-Za-z0-9]{1,8}",
+        quote in "[A-Za-z0-9]{1,8}",
+        settle in "[A-Za-z0-9]{1,8}",
+    ) {
+        let spot_sym = format!("{base}/{quote}");
+        let expected = format!("{}{}", base.to_ascii_uppercase(), quote.to_ascii_uppercase());
+        let spot_norm = normalize_cold_start_symbol(BinanceScope::Spot, &spot_sym).unwrap();
+        prop_assert_eq!(spot_norm.as_str(), expected.as_str());
+        prop_assert!(normalize_cold_start_symbol(BinanceScope::UsdMPerp, &spot_sym).is_err());
+
+        let perp_sym = format!("{base}/{quote}:{settle}");
+        let perp_norm = normalize_cold_start_symbol(BinanceScope::UsdMPerp, &perp_sym).unwrap();
+        prop_assert_eq!(perp_norm.as_str(), expected.as_str());
+        prop_assert!(normalize_cold_start_symbol(BinanceScope::Spot, &perp_sym).is_err());
+
+        let mut idx = CatalogIndex::default();
+        let key = ListingKey::new(spot_route(), spot_sym);
+        idx.insert(key.clone(), &expected.to_ascii_lowercase());
+        prop_assert_eq!(idx.resolve_native(&spot_route(), &expected), Some(key));
+    }
+
+    #[test]
+    fn proptest_depth_request_limit_tiers(depth in 1u16..=u16::MAX) {
+        let spot = depth_request_limit(BinanceScope::Spot, depth).unwrap();
+        prop_assert!(spot <= 5000);
+        prop_assert_eq!(spot, depth.min(5000));
+
+        let perp = depth_request_limit(BinanceScope::UsdMPerp, depth).unwrap();
+        prop_assert!([5, 10, 20, 50, 100, 500, 1000].contains(&perp));
+        prop_assert!(perp >= depth.min(1000));
+    }
+
+    #[test]
+    fn proptest_rest_kline_and_ticker_parsing(
+        open_ts in 0i64..=4_000_000_000_000i64,
+        close_ts in 0i64..=4_000_000_000_000i64,
+        now_ts in 0i64..=4_000_000_000_000i64,
+        o_m in 1i64..=1_000_000i64,
+        c_m in 1i64..=1_000_000i64,
+        v_m in 0i64..=1_000_000i64,
+        scale in 0u32..=6u32,
+    ) {
+        let open_dec = Decimal::from_i128_with_scale(i128::from(o_m), scale);
+        let close_dec = Decimal::from_i128_with_scale(i128::from(c_m), scale);
+        let vol_dec = Decimal::from_i128_with_scale(i128::from(v_m), scale);
+        let json = format!(
+            r#"[{open_ts},"{open_dec}","{open_dec}","{close_dec}","{close_dec}","{vol_dec}",{close_ts}]"#
+        );
+        let row: KlineRowDto = serde_json::from_str(&json).unwrap();
+        let candle = parse_candle_row(row, now_ts).unwrap();
+        prop_assert_eq!(candle.open_time.as_i64(), open_ts);
+        prop_assert_eq!(candle.open, open_dec);
+        prop_assert_eq!(candle.close, close_dec);
+        prop_assert_eq!(candle.volume, vol_dec);
+        prop_assert_eq!(candle.is_closed, close_ts <= now_ts);
+
+        let ticker_json = format!(
+            r#"{{"symbol":"BTCUSDT","openPrice":"{open_dec}","lastPrice":"{close_dec}","volume":"{vol_dec}","closeTime":{close_ts}}}"#
+        );
+        let dto: RestTickerDto = serde_json::from_str(&ticker_json).unwrap();
+        let ticker = parse_ticker(spot_btc(), dto).unwrap();
+        prop_assert_eq!(ticker.open, open_dec);
+        prop_assert_eq!(ticker.last, close_dec);
+        prop_assert_eq!(ticker.volume, vol_dec);
+        prop_assert_eq!(ticker.timestamp.as_i64(), close_ts);
+    }
+
+    #[test]
+    fn proptest_order_book_level_sorting_and_zero_drop(
+        raw_bids in proptest::collection::vec((1u64..=100_000u64, 0u64..=1_000u64), 0..24),
+        raw_asks in proptest::collection::vec((1u64..=100_000u64, 0u64..=1_000u64), 0..24),
+    ) {
+        let bid_pairs: Vec<[SmolStr; 2]> = raw_bids
+            .iter()
+            .map(|(p, q)| [SmolStr::new(p.to_string()), SmolStr::new(q.to_string())])
+            .collect();
+        let ask_pairs: Vec<[SmolStr; 2]> = raw_asks
+            .iter()
+            .map(|(p, q)| [SmolStr::new(p.to_string()), SmolStr::new(q.to_string())])
+            .collect();
+        let mut bids_kept = parse_levels(&bid_pairs, false).unwrap();
+        let mut asks_kept = parse_levels(&ask_pairs, false).unwrap();
+        prop_assert_eq!(bids_kept.len(), raw_bids.len());
+        prop_assert_eq!(asks_kept.len(), raw_asks.len());
+
+        let bids_nz = parse_levels(&bid_pairs, true).unwrap();
+        let asks_nz = parse_levels(&ask_pairs, true).unwrap();
+        prop_assert!(bids_nz.iter().all(|l| !l.quantity.is_zero()));
+        prop_assert!(asks_nz.iter().all(|l| !l.quantity.is_zero()));
+
+        sort_levels(&mut bids_kept, &mut asks_kept);
+        for pair in bids_kept.windows(2) {
+            prop_assert!(pair[0].price >= pair[1].price);
+        }
+        for pair in asks_kept.windows(2) {
+            prop_assert!(pair[0].price <= pair[1].price);
+        }
+    }
+
+    #[test]
+    fn proptest_depth_sync_engine_sequence_invariants(
+        snap_seq in 10u64..=10_000u64,
+        span1 in 1u64..=20u64,
+        span2 in 1u64..=20u64,
+        gap in 2u64..=20u64,
+    ) {
+        let mut spot = DepthSyncEngine::new(BinanceScope::Spot, snap_seq);
+        prop_assert!(matches!(
+            spot.apply(dummy_update(snap_seq - 5, snap_seq, None)),
+            DepthAction::Ignore
+        ));
+        let u1_end = snap_seq + span1;
+        prop_assert!(matches!(
+            spot.apply(dummy_update(snap_seq + 1, u1_end, None)),
+            DepthAction::Emit(u) if u.last_sequence == u1_end
+        ));
+        let u2_end = u1_end + span2;
+        prop_assert!(matches!(
+            spot.apply(dummy_update(u1_end + 1, u2_end, None)),
+            DepthAction::Emit(u) if u.last_sequence == u2_end
+        ));
+        prop_assert!(matches!(
+            spot.apply(dummy_update(u2_end + gap, u2_end + gap + 1, None)),
+            DepthAction::Resync(_)
+        ));
+
+        let mut perp = DepthSyncEngine::new(BinanceScope::UsdMPerp, snap_seq);
+        prop_assert!(matches!(
+            perp.apply(dummy_update(snap_seq - 5, snap_seq - 1, Some(snap_seq - 6))),
+            DepthAction::Ignore
+        ));
+        prop_assert!(matches!(
+            perp.apply(dummy_update(snap_seq + 1, u1_end, Some(snap_seq))),
+            DepthAction::Emit(u) if u.last_sequence == u1_end
+        ));
+        prop_assert!(matches!(
+            perp.apply(dummy_update(u1_end + 1, u2_end, Some(u1_end))),
+            DepthAction::Emit(u) if u.last_sequence == u2_end
+        ));
+        prop_assert!(matches!(
+            perp.apply(dummy_update(u2_end + 1, u2_end + 2, Some(u2_end + 99))),
+            DepthAction::Resync(_)
+        ));
+    }
+}
+
 #[tokio::test]
 async fn rest_catalog_and_market_feed_loopback() {
     let fail_mode = Arc::new(AtomicU32::new(0));
@@ -1040,7 +1290,8 @@ async fn rest_catalog_and_market_feed_loopback() {
             6 => {
                 return (
                     StatusCode::OK,
-                    r#"[{"id":1,"price":"10","qty":"bad","time":1,"isBuyerMaker":false}]"#.to_owned(),
+                    r#"[{"id":1,"price":"10","qty":"bad","time":1,"isBuyerMaker":false}]"#
+                        .to_owned(),
                 );
             }
             7 => {
@@ -1066,9 +1317,11 @@ async fn rest_catalog_and_market_feed_loopback() {
             10 => {
                 return (
                     StatusCode::OK,
-                    r#"[{"id":1,"price":"bad","qty":"1","time":1,"isBuyerMaker":false}]"#.to_owned(),
+                    r#"[{"id":1,"price":"bad","qty":"1","time":1,"isBuyerMaker":false}]"#
+                        .to_owned(),
                 );
             }
+            11 => return (StatusCode::SERVICE_UNAVAILABLE, "upstream down".to_owned()),
             _ => {}
         }
 
@@ -1428,10 +1681,18 @@ async fn rest_catalog_and_market_feed_loopback() {
         adapter.trades(&ctx, spot_btc(), 5).await,
         Err(MarketError::Protocol { .. })
     ));
+    fail_mode.store(11, Ordering::SeqCst);
+    assert!(matches!(
+        adapter.ticker(&ctx, spot_btc()).await,
+        Err(MarketError::Network {
+            retryable: true,
+            ..
+        })
+    ));
 }
 
 #[tokio::test]
-async fn rest_perp_stats_loopback() {
+async fn rest_perp_stats_loopback_and_fault_matrix() {
     let single_mode = Arc::new(AtomicBool::new(false));
     let bad_mode = Arc::new(AtomicU32::new(0));
     let single_clone = Arc::clone(&single_mode);
@@ -1707,7 +1968,7 @@ async fn rest_perp_stats_loopback() {
 }
 
 #[tokio::test]
-async fn ws_market_streams_and_reconnect_loopback() {
+async fn ws_market_streams_fault_matrix_and_reconnect() {
     let harness = spawn_ws_server(|path, _| match path {
         "/api/v3/exchangeInfo" => (
             StatusCode::OK,
@@ -2174,7 +2435,7 @@ async fn ws_order_book_sync_gap_resync_and_failure_loopback() {
 }
 
 #[tokio::test]
-async fn validation_bad_endpoints_and_body_limit_errors() {
+async fn endpoint_validation_transport_refusal_and_body_limit_errors() {
     let ctx = make_ctx(VenueSettings::default(), fast_reconnect());
     let cancel = CancellationToken::new();
 
@@ -2352,7 +2613,6 @@ async fn validation_bad_endpoints_and_body_limit_errors() {
     let big_addr = big_listener.local_addr().unwrap();
     tokio::spawn(async move {
         if let Ok((mut stream, _)) = big_listener.accept().await {
-            use tokio::io::{AsyncReadExt, AsyncWriteExt};
             let mut req_buf = [0u8; 1024];
             let _ = stream.read(&mut req_buf).await;
             let _ = stream

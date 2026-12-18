@@ -6,7 +6,13 @@ use std::{
     },
 };
 
-use i18n::{I18n, Locale, StaticEntry, StaticTemplate, Translate, t};
+use i18n::{
+    catalog::{I18n, StaticEntry},
+    locale::Locale,
+    t,
+    template::StaticTemplate,
+    translate::Translate,
+};
 
 struct CountingAlloc;
 
@@ -45,7 +51,7 @@ fn static_translation_lookup_performs_zero_heap_allocations() {
     assert_eq!(
         after - before,
         0,
-        "static lookup must perform zero heap allocations"
+        "yaml static lookup must perform zero heap allocations"
     );
 
     const EN_STATIC: &[StaticEntry] = &[StaticEntry {
@@ -62,7 +68,7 @@ fn static_translation_lookup_performs_zero_heap_allocations() {
     }];
 
     let static_catalog = Arc::new(I18n::from_static(EN_STATIC, ZH_STATIC));
-    let static_translate = Translate::new(static_catalog, Locale::En);
+    let static_translate = Translate::new(Arc::clone(&static_catalog), Locale::En);
     let static_warmup = t!(static_translate, "long.message");
     assert!(static_warmup.len() > 23);
 
@@ -70,11 +76,27 @@ fn static_translation_lookup_performs_zero_heap_allocations() {
     for _ in 0..1000 {
         let text = t!(static_translate, "long.message");
         assert_eq!(text.as_str(), static_warmup.as_str());
+        assert_eq!(
+            static_translate.try_text("long.message").as_deref(),
+            Some(static_warmup.as_str())
+        );
+        assert_eq!(
+            static_catalog
+                .format(Locale::En, "long.message", &[("unused", &42)])
+                .as_str(),
+            static_warmup.as_str()
+        );
     }
     static_translate.set_locale(Locale::ZhCn);
     for _ in 0..1000 {
         let text = t!(static_translate, "long.message");
         assert!(text.len() > 23);
+        assert_eq!(
+            static_catalog
+                .try_text(Locale::ZhCn, "long.message")
+                .as_deref(),
+            Some(text.as_str())
+        );
     }
     let after_static = ALLOCATIONS.load(Ordering::SeqCst);
     assert_eq!(

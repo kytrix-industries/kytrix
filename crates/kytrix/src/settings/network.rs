@@ -4,9 +4,12 @@ use std::{
     sync::{Arc, mpsc::Sender},
 };
 
-use config::{AppConfig, NamedProxyConfig, ProxyProtocol, ProxyRoute, SecretKey};
-use i18n::Locale;
-use kytrix_client::ROUTE_X_MEDIA;
+use config::{
+    schema::{AppConfig, NamedProxyConfig, ProxyProtocol, ProxyRoute},
+    secret::SecretKey,
+};
+use i18n::locale::Locale;
+use kytrix_client::endpoints::ROUTE_X_MEDIA;
 use smol_str::{SmolStr, format_smolstr};
 use ui::{
     controls::{
@@ -31,7 +34,7 @@ use ui::{
 };
 use zeroize::Zeroizing;
 
-use super::{
+use super::modal::{
     ActionQueue, AsyncResult, FocusRegistry, FocusedField, SettingsAction, SettingsContext,
     SettingsEvent, SubModal, TextFieldSpec, mount_text_field, push_action, strip_html_paragraph,
 };
@@ -40,7 +43,7 @@ use crate::{
         ROUTE_BINANCE, ROUTE_GROUP_KYTRIX_CLOUD, ROUTE_GROUP_LONGBRIDGE, ROUTE_HYPERLIQUID,
         ROUTE_MODEL_DOWNLOAD, ROUTE_OKX, ROUTE_POLYMARKET,
     },
-    updater::ROUTE_UPDATER,
+    updater::controller::ROUTE_UPDATER,
 };
 
 const RESERVED_PROXY_NAMES: [&str; 4] = ["@direct", "@system", "@inherit", "@mixed"];
@@ -190,7 +193,7 @@ impl ProxyEditorDraft {
 }
 
 pub fn normalize_proxy_host(raw: &str) -> Option<SmolStr> {
-    let normalized = transport::parse::normalize_host(raw).ok()?;
+    let normalized = transport::proxy::parse::normalize_host(raw).ok()?;
     let host = normalized.as_str();
     if host.contains('[') || host.contains(']') {
         return None;
@@ -844,7 +847,7 @@ fn mount_route_group_row(
     cfg: &AppConfig,
     proxy_names: &[SmolStr],
     group: RouteGroupId,
-    tr: &i18n::Translate,
+    tr: &i18n::translate::Translate,
     actions: &ActionQueue,
 ) {
     let (_, slot) = SettingRow::new(tr.text(group.title_key()))

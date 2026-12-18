@@ -1,5 +1,5 @@
 use smol_str::SmolStr;
-use transport::RouteKey;
+use transport::proxy::router::RouteKey;
 use url::Url;
 
 pub const CLIENT_ID: &str = "kytrix-desktop";

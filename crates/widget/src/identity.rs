@@ -8,8 +8,6 @@ use serde::{Deserialize, Deserializer, Serialize, de::Error as _};
 use smol_str::SmolStr;
 use thiserror::Error;
 
-pub use crate::persistence::{FollowGroup, PaneId, TabId, WorkspaceId};
-
 const MAX_WIDGET_ID_LEN: usize = 128;
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize)]

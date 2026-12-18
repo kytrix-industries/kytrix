@@ -1,12 +1,20 @@
 use std::{cell::RefCell, rc::Rc, sync::Arc};
 
 use ahash::AHashSet;
-use i18n::Locale;
-use kytrix_model::{KytrixDataSource, MutationOutcome};
+use i18n::locale::Locale;
+use kytrix_model::{error::MutationOutcome, ports::KytrixDataSource};
 use smol_str::SmolStr;
 use time::UtcOffset;
 use ui::{controls::virtual_list::VirtualListHandle, kit::icon::IconName, tree::NodeId};
-use widget::prelude::*;
+use widget::{
+    contract::{Widget, WidgetContext, WidgetInit},
+    descriptor::{WidgetCategory, WidgetDescriptor},
+    header::mount_trailing_header,
+    identity::WidgetId,
+    persistence::WidgetConfig,
+    services::LanguageState,
+    status::WidgetStatusState,
+};
 
 use crate::{
     config::SolanaWalletConfig,

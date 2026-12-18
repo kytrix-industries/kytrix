@@ -23,7 +23,7 @@ use crate::{
     },
     descriptor::{DEFAULT_PANE_MIN_HEIGHT, DEFAULT_PANE_MIN_WIDTH},
     follow::{FollowMissingTabPolicy, FollowOutcome, InstrumentFollowHub},
-    identity::{PaneId, SplitId, WidgetId, WidgetInstanceId, WorkspaceId},
+    identity::{SplitId, WidgetId, WidgetInstanceId},
     pane::{
         chrome::{
             ChromeAction, ChromeActionQueue, PaneChrome, PaneChromeNodes,
@@ -35,8 +35,8 @@ use crate::{
             SashDragSession,
         },
         gallery::{
-            GalleryAction, GalleryOverlay, GalleryPhase, GalleryStateSnapshot,
-            transform::{GalleryOpenParams, GalleryTickOutcome},
+            state::{GalleryAction, GalleryPhase, GalleryStateSnapshot},
+            transform::{GalleryOpenParams, GalleryOverlay, GalleryTickOutcome},
         },
         lifecycle::{
             ClosingPane, ClosingPhaseState, EnteringPane, EnteringPhaseState, LifecycleSplitAnim,
@@ -48,9 +48,9 @@ use crate::{
         tree::{DockZone, ParentSplitInfo, SplitNode, SplitPlacement, SplitSide, SplitTree},
     },
     persistence::{
-        FollowGroup, PaneContentSpec, PaneSpec, SplitOrientation, SplitRatio,
-        WORKSPACES_SCHEMA_VERSION, WorkspaceEntry, WorkspaceLayout, WorkspaceNameError,
-        WorkspacesDocument, validate_workspace_name,
+        FollowGroup, PaneContentSpec, PaneId, PaneSpec, SplitOrientation, SplitRatio,
+        WORKSPACES_SCHEMA_VERSION, WorkspaceEntry, WorkspaceId, WorkspaceLayout,
+        WorkspaceNameError, WorkspacesDocument, validate_workspace_name,
     },
     registry::{MountPayload, WidgetRegistry},
     services::{WidgetDefaultsStore, WidgetHost},
@@ -398,7 +398,7 @@ impl WorkspaceStage {
                 return false;
             };
             let container = pane.chrome.container;
-            let current = pane.widget.as_ref().map(|w| w.descriptor().id.clone());
+            let current = pane.widget.as_ref().map(|w| w.descriptor().id);
             let rect = env
                 .window
                 .node_geometry(container)
@@ -2922,7 +2922,7 @@ impl WorkspaceStage {
                     detach_sink: Rc::clone(&self.detach_requests),
                 };
                 if let Some(payload) = widget.dehydrate(&mut ctx) {
-                    warm_cache.store(WarmKey::pane(ws_id.clone(), pane_id.clone()), payload);
+                    warm_cache.store(WarmKey::pane(ws_id.clone(), pane_id), payload);
                 }
             }
             unmount_pane_runtime(&mut pane, window, reactive, host);

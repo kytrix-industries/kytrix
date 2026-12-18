@@ -4,15 +4,19 @@ use std::{
     time::{Duration, Instant},
 };
 
-use data_core::LocalizedError as _;
-use i18n::{Translate, t};
+use data_core::error::LocalizedError as _;
+use i18n::{t, translate::Translate};
 use kytrix_model::{
-    CalendarEvent as ModelCalendarEvent, CalendarImportance, FinancialCalendar, KytrixError,
+    domains::{CalendarEvent as ModelCalendarEvent, CalendarImportance, FinancialCalendar},
+    error::KytrixError,
 };
 use smol_str::{SmolStr, format_smolstr};
 use thiserror::Error;
 use time::{Date, Month, OffsetDateTime, UtcOffset, Weekday};
-use widget::prelude::{FailureSpec, LanguageState, LocalizedText, NoticeSpec};
+use widget::{
+    services::LanguageState,
+    status::{FailureSpec, LocalizedText, NoticeSpec},
+};
 
 pub const REFRESH_INTERVAL: Duration = Duration::from_secs(10 * 60);
 

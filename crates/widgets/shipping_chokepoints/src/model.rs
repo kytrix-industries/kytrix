@@ -1,13 +1,19 @@
 use std::time::Duration;
 
 use ahash::AHashMap;
-use data_core::{LocalizedError as _, StreamCloseReason, UnixMillis};
-use kytrix_model::{KytrixError, ShippingPosition, ShippingShip, ShippingUpdate};
+use data_core::{error::LocalizedError as _, stream::StreamCloseReason, time::UnixMillis};
+use kytrix_model::{
+    domains::{ShippingPosition, ShippingShip, ShippingUpdate},
+    error::KytrixError,
+};
 use smol_str::{SmolStr, format_smolstr};
 use thiserror::Error;
 use time::{OffsetDateTime, UtcOffset};
 use ui::kit::icon::IconName;
-use widget::prelude::{FailureSpec, LanguageState, LocalizedText, NoticeSpec};
+use widget::{
+    services::LanguageState,
+    status::{FailureSpec, LocalizedText, NoticeSpec},
+};
 
 use crate::{
     scene::{Piece, SceneError},

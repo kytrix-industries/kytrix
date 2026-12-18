@@ -1,6 +1,6 @@
 use smol_str::SmolStr;
 
-use crate::UnixMillis;
+use crate::time::UnixMillis;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum WsConnectionState {

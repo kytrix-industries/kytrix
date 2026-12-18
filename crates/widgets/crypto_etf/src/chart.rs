@@ -9,7 +9,7 @@ use ui::{
     math::{LogicalPoint, px},
     theme::Theme,
 };
-use widget::prelude::LanguageState;
+use widget::services::LanguageState;
 
 use crate::model::{
     EtfDataset, EtfDay, EtfFundSelection, EtfWindow, flow_caption, format_axis_tick,

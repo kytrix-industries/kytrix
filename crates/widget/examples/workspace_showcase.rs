@@ -1,7 +1,10 @@
 use std::sync::Arc;
 
-use i18n::{I18n, Locale, Translate};
-use market_model::{CapabilityId, InstrumentSelection, ListingKey, VenueId, VenueRoute};
+use i18n::{catalog::I18n, locale::Locale, translate::Translate};
+use market_model::{
+    instrument::{InstrumentSelection, ListingKey},
+    venue::{CapabilityId, VenueId, VenueRoute},
+};
 use serde::{Deserialize, Serialize};
 use smol_str::SmolStr;
 use ui::{
@@ -20,7 +23,25 @@ use ui::{
     theme::{TextRole, ThemeConfig, ThemeSignal},
     tree::NodeId,
 };
-use widget::{persistence::SplitOrientation, prelude::*};
+use widget::{
+    contract::{Widget, WidgetContext, WidgetInit},
+    descriptor::{InstrumentCapabilitySpec, InstrumentRole, WidgetCategory, WidgetDescriptor},
+    follow::{FollowMissingTabPolicy, FollowOutcome},
+    header::mount_split_header,
+    identity::WidgetId,
+    instrument_tabs::{
+        InstrumentTabBehavior, InstrumentTabEntry, InstrumentTabSlot, InstrumentTabs,
+        InstrumentTabsConfig, InstrumentTabsOptions, InstrumentTabsWarm,
+    },
+    pane::{tree::DockZone, workspace::WorkspaceManager},
+    persistence::{
+        FollowGroup, PaneSpec, SplitOrientation, SplitRatio, VersionedWidgetConfig,
+        WORKSPACES_SCHEMA_VERSION, WidgetConfig, WidgetConfigSchemaVersion, WorkspaceEntry,
+        WorkspaceId, WorkspaceLayout, WorkspacesDocument,
+    },
+    registry::WidgetRegistry,
+    services::WidgetHost,
+};
 
 fn showcase_translate() -> Translate {
     let yaml = "widget:\n  empty:\n    title: Empty Pane\n    hint: Select a widget to mount\n  tab:\n    new: New Tab\n  showcase:\n    candlestick: Candlestick\n    order_book: Order Book\n    watchlist: Watchlist\n    news: Macro Wire\nwindow:\n  pane:\n    select_widget: Select Widget\n";
@@ -209,7 +230,7 @@ impl Widget for ShowcaseCandlestick {
             init.config,
             init.warm,
             InstrumentTabsOptions {
-                widget_id: Self::DESCRIPTOR.id.clone(),
+                widget_id: Self::DESCRIPTOR.id,
                 capability: InstrumentCapabilitySpec::new(CapabilityId::Candlesticks),
                 allow_duplicate_instruments: true,
             },
@@ -340,7 +361,7 @@ impl Widget for ShowcaseOrderBook {
             init.config,
             init.warm,
             InstrumentTabsOptions {
-                widget_id: Self::DESCRIPTOR.id.clone(),
+                widget_id: Self::DESCRIPTOR.id,
                 capability: InstrumentCapabilitySpec::new(CapabilityId::OrderBook),
                 allow_duplicate_instruments: false,
             },

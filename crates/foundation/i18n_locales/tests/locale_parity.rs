@@ -1,7 +1,7 @@
-use std::{sync::Arc, time::Instant};
+use std::{fmt::Display, sync::Arc, time::Instant};
 
-use i18n::Locale;
-use i18n_locales::embedded;
+use i18n::{catalog::I18n, locale::Locale};
+use i18n_locales::catalog::embedded;
 
 #[test]
 fn embedded_locales_have_complete_key_and_placeholder_parity() {
@@ -24,13 +24,68 @@ fn embedded_locales_have_complete_key_and_placeholder_parity() {
         "en.yaml and zh-CN.yaml must contain identical key sets"
     );
 
+    for pair in en_keys.windows(2) {
+        assert!(
+            pair[0] < pair[1],
+            "static catalog keys must be strictly sorted and unique: `{}` vs `{}`",
+            pair[0],
+            pair[1]
+        );
+    }
+
     for key in &en_keys {
-        if key.as_str() == "widget.prediction_market.date.clock" {
-            continue;
+        let key_str = key.as_str();
+        let en_params = catalog
+            .placeholders(Locale::En, key_str)
+            .expect("en key exists");
+        let zh_params = catalog
+            .placeholders(Locale::ZhCn, key_str)
+            .expect("zh-CN key exists");
+
+        if key_str == "widget.prediction_market.date.clock" {
+            assert_eq!(
+                en_params.iter().map(|s| s.as_str()).collect::<Vec<_>>(),
+                vec!["hour12", "meridiem", "minute"]
+            );
+            assert_eq!(
+                zh_params.iter().map(|s| s.as_str()).collect::<Vec<_>>(),
+                vec!["hour24", "minute"]
+            );
+        } else {
+            assert_eq!(
+                en_params, zh_params,
+                "placeholder mismatch for key `{key_str}`"
+            );
         }
-        let en_params = catalog.placeholders(Locale::En, key.as_str());
-        let zh_params = catalog.placeholders(Locale::ZhCn, key.as_str());
-        assert_eq!(en_params, zh_params, "placeholder mismatch for key `{key}`");
+
+        for (locale, params) in [(Locale::En, &en_params), (Locale::ZhCn, &zh_params)] {
+            let plain = catalog
+                .try_text(locale, key_str)
+                .unwrap_or_else(|| panic!("missing text for `{key_str}` in {locale:?}"));
+            if params.is_empty() {
+                assert!(
+                    !plain.trim().is_empty(),
+                    "empty static translation for `{key_str}` in {locale:?}"
+                );
+            } else {
+                let dummy = "KYTRIX_ARG";
+                let args: Vec<(&str, &dyn Display)> = params
+                    .iter()
+                    .map(|p| (p.as_str(), &dummy as &dyn Display))
+                    .collect();
+                let formatted = catalog
+                    .try_format(locale, key_str, &args)
+                    .unwrap_or_else(|| panic!("missing format for `{key_str}` in {locale:?}"));
+                assert!(
+                    !formatted.trim().is_empty(),
+                    "empty formatted translation for `{key_str}` in {locale:?}"
+                );
+                assert!(
+                    formatted.contains(dummy),
+                    "placeholder substitution failed for `{key_str}` in {locale:?}: `{formatted}`"
+                );
+            }
+        }
     }
 
     assert_eq!(
@@ -161,5 +216,56 @@ fn embedded_locales_have_complete_key_and_placeholder_parity() {
             "stale en {key}: {en}"
         );
         assert!(!zh.contains("左上角"), "stale zh {key}: {zh}");
+    }
+}
+
+#[test]
+fn embedded_catalog_matches_runtime_yaml_catalog_exactly() {
+    let embedded_catalog = embedded();
+    let runtime_catalog = I18n::from_yaml(
+        include_str!("../locales/en.yaml"),
+        include_str!("../locales/zh-CN.yaml"),
+    )
+    .expect("embedded yaml sources parse cleanly");
+
+    for locale in Locale::ALL {
+        let embedded_keys = embedded_catalog.keys(locale);
+        let runtime_keys = runtime_catalog.keys(locale);
+        assert_eq!(embedded_keys, runtime_keys);
+
+        for key in &embedded_keys {
+            let key_str = key.as_str();
+            let emb_params = embedded_catalog.placeholders(locale, key_str);
+            let run_params = runtime_catalog.placeholders(locale, key_str);
+            assert_eq!(
+                emb_params, run_params,
+                "placeholder parity mismatch with runtime yaml for `{key_str}`"
+            );
+            assert_eq!(
+                embedded_catalog.try_text(locale, key_str),
+                runtime_catalog.try_text(locale, key_str),
+                "static text mismatch with runtime yaml for `{key_str}`"
+            );
+
+            if let Some(params) = emb_params
+                && !params.is_empty()
+            {
+                let vals: Vec<String> = params
+                    .iter()
+                    .enumerate()
+                    .map(|(i, p)| format!("{p}_{i}"))
+                    .collect();
+                let args: Vec<(&str, &dyn Display)> = params
+                    .iter()
+                    .zip(vals.iter())
+                    .map(|(p, v)| (p.as_str(), v as &dyn Display))
+                    .collect();
+                assert_eq!(
+                    embedded_catalog.try_format(locale, key_str, &args),
+                    runtime_catalog.try_format(locale, key_str, &args),
+                    "formatted text mismatch with runtime yaml for `{key_str}`"
+                );
+            }
+        }
     }
 }

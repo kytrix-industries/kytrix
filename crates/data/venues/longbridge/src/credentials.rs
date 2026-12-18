@@ -1,6 +1,6 @@
-use config::{SecretKey, SecretStore};
+use config::secret::{SecretKey, SecretStore};
 use http::{HeaderMap, HeaderName, HeaderValue};
-use market_model::{MarketError, VenueId};
+use market_model::{error::MarketError, venue::VenueId};
 use smol_str::SmolStr;
 use zeroize::Zeroizing;
 

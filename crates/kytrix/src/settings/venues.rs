@@ -3,8 +3,10 @@ use std::{
     sync::{Arc, mpsc::Sender},
 };
 
-use config::{AppConfig, BinanceSpotHttpOrigin, BinanceSpotWsOrigin, LongbridgeRegion, OkxRegion};
-use i18n::Locale;
+use config::schema::{
+    AppConfig, BinanceSpotHttpOrigin, BinanceSpotWsOrigin, LongbridgeRegion, OkxRegion,
+};
+use i18n::locale::Locale;
 use smol_str::SmolStr;
 use ui::{
     controls::{
@@ -24,7 +26,7 @@ use ui::{
 };
 use zeroize::Zeroizing;
 
-use super::{
+use super::modal::{
     ActionQueue, AsyncResult, FocusRegistry, FocusedField, SettingsAction, SettingsContext,
     SettingsEvent, SubModal, push_action, strip_html_paragraph,
 };
@@ -136,17 +138,17 @@ pub(super) fn apply_action(
                 let tx = async_tx.clone();
                 ctx.services.runtime.spawn(async move {
                     let app_key = secrets
-                        .get(&venue_longbridge::app_key_secret_key())
+                        .get(&venue_longbridge::credentials::app_key_secret_key())
                         .await
                         .ok()
                         .flatten();
                     let app_secret = secrets
-                        .get(&venue_longbridge::app_secret_secret_key())
+                        .get(&venue_longbridge::credentials::app_secret_secret_key())
                         .await
                         .ok()
                         .flatten();
                     let access_token = secrets
-                        .get(&venue_longbridge::access_token_secret_key())
+                        .get(&venue_longbridge::credentials::access_token_secret_key())
                         .await
                         .ok()
                         .flatten();
@@ -221,21 +223,21 @@ pub(super) fn apply_action(
                 let save_result: Result<(), SmolStr> = async {
                     secrets
                         .set(
-                            &venue_longbridge::app_key_secret_key(),
+                            &venue_longbridge::credentials::app_key_secret_key(),
                             Zeroizing::new(app_key),
                         )
                         .await
                         .map_err(|err| SmolStr::new(err.to_string()))?;
                     secrets
                         .set(
-                            &venue_longbridge::app_secret_secret_key(),
+                            &venue_longbridge::credentials::app_secret_secret_key(),
                             Zeroizing::new(app_secret),
                         )
                         .await
                         .map_err(|err| SmolStr::new(err.to_string()))?;
                     secrets
                         .set(
-                            &venue_longbridge::access_token_secret_key(),
+                            &venue_longbridge::credentials::access_token_secret_key(),
                             Zeroizing::new(access_token),
                         )
                         .await
@@ -268,15 +270,15 @@ pub(super) fn apply_action(
             ctx.services.runtime.spawn(async move {
                 let clear_result: Result<(), SmolStr> = async {
                     secrets
-                        .delete(&venue_longbridge::app_key_secret_key())
+                        .delete(&venue_longbridge::credentials::app_key_secret_key())
                         .await
                         .map_err(|err| SmolStr::new(err.to_string()))?;
                     secrets
-                        .delete(&venue_longbridge::app_secret_secret_key())
+                        .delete(&venue_longbridge::credentials::app_secret_secret_key())
                         .await
                         .map_err(|err| SmolStr::new(err.to_string()))?;
                     secrets
-                        .delete(&venue_longbridge::access_token_secret_key())
+                        .delete(&venue_longbridge::credentials::access_token_secret_key())
                         .await
                         .map_err(|err| SmolStr::new(err.to_string()))?;
                     config

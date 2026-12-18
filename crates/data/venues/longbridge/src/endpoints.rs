@@ -1,9 +1,12 @@
 use std::time::Duration;
 
-use config::LongbridgeRegion;
-use market_model::{CapabilityId, LONGBRIDGE_US, MarketError, VenueId, VenueRoute};
+use config::schema::LongbridgeRegion;
+use market_model::{
+    error::MarketError,
+    venue::{CapabilityId, LONGBRIDGE_US, VenueId, VenueRoute},
+};
 use smol_str::{SmolStr, format_smolstr};
-use transport::{RouteKey, TransportError};
+use transport::{error::TransportError, proxy::router::RouteKey};
 use url::Url;
 
 const GLOBAL_HTTP_ORIGIN: &str = "https://openapi.longbridge.com";

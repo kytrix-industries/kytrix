@@ -1,13 +1,20 @@
 use ahash::{AHashMap, AHashSet};
-use data_core::{BoxFuture, DataStream, Decimal, parse_decimal};
-use market_model::{
-    MarketError, PredictionCategory, PredictionEventCard, PredictionEventDetail,
-    PredictionEventRef, PredictionEventsPage, PredictionEventsQuery, PredictionLeg,
-    PredictionLegRef, PredictionMarket, PredictionMarketRef, PredictionOptionSummary,
-    PredictionOrderBook, PredictionOrderBookUpdate, PredictionPricePoint, PredictionRange,
-    PredictionSeries, VenueId,
+use data_core::{
+    decimal::{Decimal, parse_decimal},
+    download::BoxFuture,
+    stream::DataStream,
 };
-use market_runtime::{PredictionAdapter, VenueContext};
+use market_model::{
+    error::MarketError,
+    prediction::{
+        PredictionCategory, PredictionEventCard, PredictionEventDetail, PredictionEventRef,
+        PredictionEventsPage, PredictionEventsQuery, PredictionLeg, PredictionLegRef,
+        PredictionMarket, PredictionMarketRef, PredictionOptionSummary, PredictionOrderBook,
+        PredictionOrderBookUpdate, PredictionPricePoint, PredictionRange, PredictionSeries,
+    },
+    venue::VenueId,
+};
+use market_runtime::adapter::{PredictionAdapter, VenueContext};
 use smol_str::{SmolStr, format_smolstr};
 
 use crate::{
@@ -46,7 +53,7 @@ impl PredictionAdapter for HyperliquidAdapter {
             }
             let cancel = ctx.transport.lifecycle().token();
             let outcome_meta: WireOutcomeMeta = self
-                .client
+                .client()
                 .post_info(
                     ctx,
                     &InfoTypeReq {
@@ -57,7 +64,7 @@ impl PredictionAdapter for HyperliquidAdapter {
                 )
                 .await?;
             let outcome_templates: WireOutcomeTemplates = self
-                .client
+                .client()
                 .post_info(
                     ctx,
                     &InfoTypeReq {
@@ -68,7 +75,7 @@ impl PredictionAdapter for HyperliquidAdapter {
                 )
                 .await?;
             let (_, spot_ctxs): (WireSpotMeta, Vec<WireAssetCtx>) = self
-                .client
+                .client()
                 .post_info(
                     ctx,
                     &InfoTypeReq {
@@ -170,7 +177,7 @@ impl PredictionAdapter for HyperliquidAdapter {
             let _ = parse_route(&event.route)?;
             let cancel = ctx.transport.lifecycle().token();
             let outcome_meta: WireOutcomeMeta = self
-                .client
+                .client()
                 .post_info(
                     ctx,
                     &InfoTypeReq {
@@ -181,7 +188,7 @@ impl PredictionAdapter for HyperliquidAdapter {
                 )
                 .await?;
             let outcome_templates: WireOutcomeTemplates = self
-                .client
+                .client()
                 .post_info(
                     ctx,
                     &InfoTypeReq {
@@ -260,7 +267,7 @@ impl PredictionAdapter for HyperliquidAdapter {
                     },
                 };
                 let raw: Vec<WireCandle> = self
-                    .client
+                    .client()
                     .post_info(ctx, &req, WEIGHT_HEAVY, &cancel)
                     .await?;
                 let mut points: Vec<PredictionPricePoint> = raw
@@ -299,7 +306,7 @@ impl PredictionAdapter for HyperliquidAdapter {
                 coin_legs.push((coin, leg));
             }
             let sub = WsSimpleSub { kind: "allMids" };
-            self.client
+            self.client()
                 .subscribe_ws(ctx, sub, coin_legs, noop_gap, |text, targets, producer| {
                     let Some(data) = decode_ws_channel::<WsAllMidsData>(text, &["allMids"]) else {
                         return;
@@ -339,7 +346,7 @@ impl PredictionAdapter for HyperliquidAdapter {
             let coin = leg_to_outcome_coin(&leg)?;
             let cancel = ctx.transport.lifecycle().token();
             let raw: WireL2Book = self
-                .client
+                .client()
                 .post_info(
                     ctx,
                     &InfoCoinReq {
@@ -378,7 +385,7 @@ impl PredictionAdapter for HyperliquidAdapter {
                 coin: coin.as_str(),
             };
             let target_coin = coin.clone();
-            self.client
+            self.client()
                 .subscribe_ws(
                     ctx,
                     sub,

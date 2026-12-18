@@ -1,9 +1,15 @@
 use std::sync::Arc;
 
 use ahash::AHashMap;
-use data_core::{BoxFuture, LocalizedError as _, StreamCloseReason, StreamEvent, StreamState};
+use data_core::{
+    download::BoxFuture,
+    error::LocalizedError as _,
+    stream::{StreamCloseReason, StreamEvent, StreamState},
+};
 use futures::FutureExt;
-use market_model::{ListingKey, MarketDataSource, MarketError, Ticker};
+use market_model::{
+    error::MarketError, instrument::ListingKey, market::Ticker, ports::MarketDataSource,
+};
 use smol_str::{SmolStr, format_smolstr};
 use tokio::{runtime::Handle, sync::mpsc, task::JoinSet};
 use tokio_util::sync::CancellationToken;

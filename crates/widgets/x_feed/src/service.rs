@@ -1,10 +1,12 @@
 use std::{collections::VecDeque, sync::Arc};
 
 use ahash::{AHashMap, AHashSet};
-use data_core::{StreamCloseReason, StreamEvent, StreamState};
+use data_core::stream::{StreamCloseReason, StreamEvent, StreamState};
 use kytrix_model::{
-    KytrixDataSource, KytrixError, MediaStore, MutationOutcome, SessionEntitlements, XPostsBatch,
-    XSelection, XStreamEvent, XUserProfile,
+    domains::{XPostsBatch, XSelection, XStreamEvent, XUserProfile},
+    error::{KytrixError, MutationOutcome},
+    ports::{KytrixDataSource, MediaStore},
+    session::SessionEntitlements,
 };
 use smol_str::SmolStr;
 use tokio::{
@@ -17,7 +19,9 @@ use ui::{
     resources::{DecodedImage, ResourceId},
     runtime::types::Dispatcher,
 };
-use widget::prelude::{ChannelSender, KeyedRpcRunner, RpcCompletion, StreamScope, WidgetChannel};
+use widget::async_bridge::{
+    ChannelSender, KeyedRpcRunner, RpcCompletion, StreamScope, WidgetChannel,
+};
 
 use crate::{
     media::{DecodedMediaAsset, XMediaError, fetch_and_decode, plausible_media_url},

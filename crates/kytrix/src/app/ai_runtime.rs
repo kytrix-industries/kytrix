@@ -1,6 +1,6 @@
 use std::{path::PathBuf, sync::Arc, time::Duration};
 
-use data_core::{BoxFuture, LocalTranslator};
+use data_core::download::{BoxFuture, LocalTranslator};
 use parking_lot::RwLock;
 use smol_str::SmolStr;
 use thiserror::Error;
@@ -71,12 +71,16 @@ impl SwappableLocalTranslator {
             .send_replace(AiModelRuntimeState::Loading(model_id.clone()));
         #[cfg(ai_translation)]
         {
-            let engine = local_ai::LlamaEngine::load(path, local_ai::LlamaModelConfig::default())
-                .await
-                .map_err(|err| AiRuntimeError::LoadFailed {
-                    reason: SmolStr::new(err.to_string()),
-                })?;
-            let loaded: Arc<dyn LocalTranslator> = Arc::new(local_ai::HyMt2Translator::new(engine));
+            let engine = local_ai::engine::LlamaEngine::load(
+                path,
+                local_ai::engine::LlamaModelConfig::default(),
+            )
+            .await
+            .map_err(|err| AiRuntimeError::LoadFailed {
+                reason: SmolStr::new(err.to_string()),
+            })?;
+            let loaded: Arc<dyn LocalTranslator> =
+                Arc::new(local_ai::translator::HyMt2Translator::new(engine));
             *self.inner.write() = Some((model_id.clone(), loaded));
             let _ = self
                 .state_tx

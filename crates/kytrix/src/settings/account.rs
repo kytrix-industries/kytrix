@@ -2,9 +2,11 @@ use std::sync::{Arc, OnceLock, mpsc::Sender};
 
 use ahash::AHashMap;
 use bytes::Bytes;
-use config::{AccountMeta, AccountWalletKind, AppConfig};
-use i18n::Locale;
-use kytrix_model::{AccountIdentity, AuthSessionState, EntitlementValue, PlanCode, WalletKind};
+use config::schema::{AccountMeta, AccountWalletKind, AppConfig};
+use i18n::locale::Locale;
+use kytrix_model::session::{
+    AccountIdentity, AuthSessionState, EntitlementValue, PlanCode, WalletKind,
+};
 use smol_str::{SmolStr, format_smolstr};
 use ui::{
     chart::{ChartContent, ChartLayer, PolylineLayer},
@@ -22,7 +24,7 @@ use ui::{
     tree::NodeId,
 };
 
-use super::{
+use super::modal::{
     ActionQueue, AsyncResult, SettingsAction, SettingsContext, SettingsEvent, SubModal,
     push_action, strip_html_paragraph,
 };
@@ -455,7 +457,7 @@ fn mount_signed_out_panel(
     ui: &mut UiContext<'_>,
     parent: NodeId,
     auth_state: &AuthSessionState,
-    tr: &i18n::Translate,
+    tr: &i18n::translate::Translate,
     actions: &ActionQueue,
 ) {
     let sp = ui.theme.spacing;
@@ -770,7 +772,7 @@ fn mount_signed_in_panel(
 fn format_entitlement_value(
     value: Option<EntitlementValue>,
     unit: &str,
-    tr: &i18n::Translate,
+    tr: &i18n::translate::Translate,
 ) -> (SmolStr, BadgeTone) {
     match value {
         Some(EntitlementValue::Enabled(true)) => (tr.text("common.yes"), BadgeTone::Success),

@@ -1,12 +1,18 @@
 use std::sync::Arc;
 
-use data_core::{LocalizedError as _, StreamCloseReason};
-use kytrix_model::{KytrixError, NewsItem as StreamNewsItem, NewsKind};
+use data_core::{error::LocalizedError as _, stream::StreamCloseReason};
+use kytrix_model::{
+    domains::{NewsItem as StreamNewsItem, NewsKind},
+    error::KytrixError,
+};
 use smol_str::{SmolStr, format_smolstr};
 use thiserror::Error;
 use time::{OffsetDateTime, UtcOffset};
 use ui::kit::icon::IconName;
-use widget::prelude::{FailureSpec, LanguageState, LocalizedText, NoticeSpec};
+use widget::{
+    services::LanguageState,
+    status::{FailureSpec, LocalizedText, NoticeSpec},
+};
 
 pub const MAX_NEWS_ITEMS: usize = 50;
 

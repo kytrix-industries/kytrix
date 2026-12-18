@@ -20,11 +20,7 @@ use parking_lot::Mutex;
 use crate::{error::PlatformError, runtime::types::Dispatcher};
 
 static ACTIVATION_POLICY_FN: Mutex<fn() -> NSApplicationActivationPolicy> =
-    Mutex::new(default_activation_policy);
-
-pub(crate) fn default_activation_policy() -> NSApplicationActivationPolicy {
-    NSApplicationActivationPolicy::Regular
-}
+    Mutex::new(super::window_ffi::default_activation_policy);
 
 pub(crate) fn stealth_activation_policy() -> NSApplicationActivationPolicy {
     NSApplicationActivationPolicy::Accessory
@@ -110,6 +106,7 @@ unsafe extern "C-unwind" fn modal_observer_callout(
     bridge.reentered.store(false, Ordering::Release);
 }
 
+#[cfg(test)]
 pub(crate) unsafe fn call_modal_observer_raw(info: *mut c_void) {
     unsafe {
         modal_observer_callout(std::ptr::null_mut(), CFRunLoopActivity::BeforeWaiting, info);
@@ -152,6 +149,7 @@ impl<'a> ModalObserverGuard<'a> {
         })
     }
 
+    #[cfg(test)]
     pub(crate) fn enter(
         run_loop: &'a CFRunLoop,
         in_modal: Arc<AtomicBool>,
@@ -160,6 +158,7 @@ impl<'a> ModalObserverGuard<'a> {
         Self::enter_with(run_loop, in_modal, callback, &mut default_modal_observer)
     }
 
+    #[cfg(test)]
     pub(crate) fn slot_ptr(&self) -> *mut c_void {
         (&*self.slot as *const Option<ModalStepBridge>)
             .cast_mut()
@@ -324,10 +323,6 @@ impl MacOsEventLoop {
         )
     }
 
-    pub fn dispatcher(&self) -> &Dispatcher {
-        &self.dispatcher
-    }
-
     pub(crate) fn woken_flag(&self) -> Arc<AtomicBool> {
         Arc::clone(&self.woken)
     }
@@ -376,24 +371,6 @@ impl MacOsEventLoop {
         }
         self.dispatcher.run_pending();
         true
-    }
-
-    pub(crate) fn pump_events_with_modal<W>(
-        &self,
-        window: &mut W,
-        in_modal: Arc<AtomicBool>,
-        on_event: &mut dyn FnMut(&mut W, &NSEvent) -> bool,
-        on_modal_step: &mut dyn FnMut(&mut W),
-    ) -> bool {
-        self.pump_events_with_modal_with(
-            window,
-            in_modal,
-            on_event,
-            on_modal_step,
-            &mut default_next_event,
-            &mut default_modal_observer,
-            &mut default_dispatch_event,
-        )
     }
 
     pub(crate) fn wait_for_next_frame_with_ops(

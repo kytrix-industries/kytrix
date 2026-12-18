@@ -1,8 +1,9 @@
 use ahash::AHashMap;
-use data_core::Decimal;
+use data_core::decimal::Decimal;
 use market_model::{
-    InstrumentKind, ListingKey, TradeSide,
     hyperliquid::{HyperliquidFillDirection, HyperliquidUserFill},
+    instrument::{InstrumentKind, ListingKey},
+    market::TradeSide,
 };
 use smol_str::{SmolStr, format_smolstr};
 use time::UtcOffset;

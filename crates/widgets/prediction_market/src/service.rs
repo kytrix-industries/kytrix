@@ -7,12 +7,19 @@ use std::{
     time::Duration,
 };
 
-use data_core::{StreamEvent, StreamState, UnixMillis};
+use data_core::{
+    stream::{StreamEvent, StreamState},
+    time::UnixMillis,
+};
 use market_model::{
-    CapabilityId, CatalogReader, MarketDataSource, MarketError, PredictionEventRef,
-    PredictionEventsPage, PredictionEventsQuery, PredictionLegRef, PredictionMarketRef,
-    PredictionOrderBook, PredictionOrderBookUpdate, PredictionRange, PredictionSeries, VenueId,
-    VenueRoute, venues_supporting,
+    error::MarketError,
+    ports::{CatalogReader, MarketDataSource},
+    prediction::{
+        PredictionEventRef, PredictionEventsPage, PredictionEventsQuery, PredictionLegRef,
+        PredictionMarketRef, PredictionOrderBook, PredictionOrderBookUpdate, PredictionRange,
+        PredictionSeries,
+    },
+    venue::{CapabilityId, VenueId, VenueRoute, venues_supporting},
 };
 use tokio::time::timeout;
 use tokio_util::sync::CancellationToken;

@@ -14,22 +14,25 @@ use crate::{
 const RESIZE_TRIM_SETTLE_DELAY: Duration = Duration::from_millis(1500);
 
 enum ActiveRenderer<'a> {
+    #[cfg(test)]
     Borrowed(&'a mut dyn RendererBackend),
-    Owned(Box<dyn RendererBackend>),
+    Owned(Box<dyn RendererBackend>, std::marker::PhantomData<&'a ()>),
 }
 
 impl ActiveRenderer<'_> {
     fn as_ref(&self) -> &dyn RendererBackend {
         match self {
+            #[cfg(test)]
             Self::Borrowed(r) => *r,
-            Self::Owned(r) => r.as_ref(),
+            Self::Owned(r, _) => r.as_ref(),
         }
     }
 
     fn as_mut(&mut self) -> &mut dyn RendererBackend {
         match self {
+            #[cfg(test)]
             Self::Borrowed(r) => *r,
-            Self::Owned(r) => r.as_mut(),
+            Self::Owned(r, _) => r.as_mut(),
         }
     }
 }
@@ -77,6 +80,7 @@ impl DesktopApp {
         }
     }
 
+    #[cfg(test)]
     pub(crate) fn run_with_host(
         host: &mut dyn PlatformHost,
         renderer: &mut dyn RendererBackend,
@@ -86,6 +90,7 @@ impl DesktopApp {
         Self::run_with_host_trim(host, renderer, config, delegate, RESIZE_TRIM_SETTLE_DELAY)
     }
 
+    #[cfg(test)]
     pub(crate) fn run_with_host_trim(
         host: &mut dyn PlatformHost,
         renderer: &mut dyn RendererBackend,
@@ -132,7 +137,8 @@ impl DesktopApp {
         Self::run_core(
             host,
             &mut |size, scale| {
-                make_renderer(size, scale).map(|r| ActiveRenderer::Owned(Box::new(r)))
+                make_renderer(size, scale)
+                    .map(|r| ActiveRenderer::Owned(Box::new(r), std::marker::PhantomData))
             },
             config,
             delegate,

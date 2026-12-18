@@ -1,12 +1,15 @@
 use std::{collections::VecDeque, ops::Range, sync::Arc};
 
 use ahash::{AHashMap, AHashSet};
-use data_core::{LocalizedError as _, StreamCloseReason};
+use data_core::{error::LocalizedError as _, stream::StreamCloseReason};
 use i18n::t;
 use kytrix_model::{
-    EntitlementValue, KytrixError, MAX_X_SEARCH_PROFILES, MAX_X_SELECTIONS, MutationUnknown,
-    SessionEntitlements, XMedia, XPost, XPostReference, XPostsBatch, XSelection, XSelectionStatus,
-    XSelectionsPage, XTextSegment, XUserProfile,
+    domains::{
+        MAX_X_SEARCH_PROFILES, MAX_X_SELECTIONS, XMedia, XPost, XPostReference, XPostsBatch,
+        XSelection, XSelectionStatus, XSelectionsPage, XTextSegment, XUserProfile,
+    },
+    error::{KytrixError, MutationUnknown},
+    session::{EntitlementValue, SessionEntitlements},
 };
 use smol_str::{SmolStr, format_smolstr};
 use thiserror::Error;
@@ -15,7 +18,10 @@ use ui::{
     kit::icon::IconName,
     resources::{DecodedImage, ResourceId},
 };
-use widget::prelude::{FailureSpec, LanguageState, LocalizedText, NoticeSpec};
+use widget::{
+    services::LanguageState,
+    status::{FailureSpec, LocalizedText, NoticeSpec},
+};
 
 use crate::media::plausible_media_url;
 

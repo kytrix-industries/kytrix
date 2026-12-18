@@ -1,10 +1,14 @@
 use std::hint::black_box;
 
 use criterion::{Criterion, criterion_group, criterion_main};
-use data_core::{Decimal, UnixMillis, parse_decimal};
+use data_core::{
+    decimal::{Decimal, parse_decimal},
+    time::UnixMillis,
+};
 use market_model::{
-    BINANCE_SPOT, ListingKey, OrderBookLevel, OrderBookSnapshot, OrderBookUpdate, VenueId,
-    VenueRoute,
+    instrument::ListingKey,
+    market::{OrderBookLevel, OrderBookSnapshot, OrderBookUpdate},
+    venue::{BINANCE_SPOT, VenueId, VenueRoute},
 };
 use widget_order_book::{
     book::{BookSide, GroupedBookSnapshot, ListingPrecision, OrderBookEngine},

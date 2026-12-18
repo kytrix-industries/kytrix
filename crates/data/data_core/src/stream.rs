@@ -79,16 +79,18 @@ impl<T> StreamProducer<T> {
         match self.tx.try_send(item) {
             Ok(()) => PushOutcome::Delivered,
             Err(_) => {
-                self.gap_pending.store(true, Ordering::Release);
-                let _ = self.state_tx.send(StreamState::Resyncing);
+                self.mark_gap();
                 PushOutcome::BackpressureGap
             }
         }
     }
 
     pub fn mark_gap(&self) {
-        self.gap_pending.store(true, Ordering::Release);
-        let _ = self.state_tx.send(StreamState::Resyncing);
+        self.state_tx.send_if_modified(|state| {
+            *state = StreamState::Resyncing;
+            self.gap_pending.store(true, Ordering::Release);
+            true
+        });
     }
 
     pub fn close(self, reason: StreamCloseReason) {
@@ -109,6 +111,7 @@ pub struct DataStream<T> {
     rx: mpsc::Receiver<T>,
     state_rx: watch::Receiver<StreamState>,
     state_closed: bool,
+    pending_status: Option<StreamState>,
     gap_pending: Arc<AtomicBool>,
     cancel: CancellationToken,
 }
@@ -128,8 +131,12 @@ impl<T> DataStream<T> {
 
     pub async fn recv(&mut self) -> Option<StreamEvent<T>> {
         if self.gap_pending.swap(false, Ordering::AcqRel) {
-            self.state_rx.mark_unchanged();
+            let state = *self.state_rx.borrow_and_update();
+            self.pending_status = (state != StreamState::Resyncing).then_some(state);
             return Some(StreamEvent::GapDetected);
+        }
+        if let Some(state) = self.pending_status.take() {
+            return Some(StreamEvent::Status(state));
         }
         tokio::select! {
             biased;
@@ -138,6 +145,7 @@ impl<T> DataStream<T> {
                     Ok(()) => {
                         let state = *self.state_rx.borrow_and_update();
                         if self.gap_pending.swap(false, Ordering::AcqRel) {
+                            self.pending_status = (state != StreamState::Resyncing).then_some(state);
                             Some(StreamEvent::GapDetected)
                         } else {
                             Some(StreamEvent::Status(state))
@@ -176,6 +184,7 @@ pub fn data_stream_channel<T>(capacity: usize) -> (StreamProducer<T>, DataStream
             rx,
             state_rx,
             state_closed: false,
+            pending_status: None,
             gap_pending,
             cancel,
         },

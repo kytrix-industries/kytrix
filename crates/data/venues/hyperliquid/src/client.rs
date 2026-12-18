@@ -1,17 +1,27 @@
 use std::sync::Arc;
 
 use bytes::Bytes;
-use data_core::{DataStream, StreamEvent, StreamProducer, StreamState, data_stream_channel};
+use data_core::stream::{
+    DataStream, StreamEvent, StreamProducer, StreamState, data_stream_channel,
+};
 use http::{
     HeaderMap, HeaderValue, Method, StatusCode,
     header::{CONTENT_TYPE, RETRY_AFTER},
 };
-use market_model::{MarketError, VenueId};
-use market_runtime::{HeartbeatSpec, VenueContext, WsConnKey, WsSession, WsSubscription};
+use market_model::{error::MarketError, venue::VenueId};
+use market_runtime::{
+    adapter::VenueContext,
+    ws_pool::{HeartbeatSpec, WsConnKey, WsSession, WsSubscription},
+};
 use serde::{Serialize, de::DeserializeOwned};
 use smol_str::{SmolStr, format_smolstr};
 use tokio_util::sync::CancellationToken;
-use transport::{HttpProfile, HttpRequest, RouteKey, TransportError, WsMessage};
+use transport::{
+    error::TransportError,
+    http::{HttpProfile, HttpRequest},
+    proxy::router::RouteKey,
+    ws::WsMessage,
+};
 use url::Url;
 
 use crate::{

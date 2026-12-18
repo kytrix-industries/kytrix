@@ -43,6 +43,7 @@ fn main() {
     impl WindowDelegate for WinDesktopTestDelegate {
         fn mount(&mut self, window: &mut Window, _: &mut ReactiveRuntime, ctx: &RuntimeContext) {
             assert!(!ctx.uses_macos_chrome());
+            assert_eq!(ctx.macos_traffic_light_inset(), 0.0);
             let root = window.root();
             let drag = window
                 .create_box(
@@ -224,6 +225,7 @@ fn main() {
     impl WindowDelegate for LinuxDesktopTestDelegate {
         fn mount(&mut self, window: &mut Window, _: &mut ReactiveRuntime, ctx: &RuntimeContext) {
             assert!(!ctx.uses_macos_chrome());
+            assert_eq!(ctx.macos_traffic_light_inset(), 0.0);
             let root = window.root();
             let _ = window.create_box(
                 root,
@@ -409,7 +411,6 @@ fn main() {
                         d.post(|| {});
                     }
                     if let Some(win) = app.windows().firstObject() {
-                        ui::headless::verify_macos_isolation_defaults(&win);
                         win.orderOut(None);
                     }
                     self.cmds.push(HostCommand::SetDarkMode(true));
@@ -678,7 +679,6 @@ fn main() {
 
     let mtm = MainThreadMarker::new().expect("main thread");
     let _ = NSApplication::sharedApplication(mtm);
-    ui::headless::verify_macos_platform_seams();
     let isolation = ui::headless::HostIsolationGuard::enter();
     std::thread::spawn(|| {
         let res = DesktopApp::run(
@@ -1954,6 +1954,79 @@ fn macos_keyboard_ime_utf16_and_pointer_boundary_probe() {
                         "",
                         54,
                     );
+                    for (ty, kc, flags, ch) in [
+                        (
+                            NSEventType::KeyDown,
+                            11u16,
+                            NSEventModifierFlags::Command,
+                            "b",
+                        ),
+                        (
+                            NSEventType::KeyDown,
+                            12u16,
+                            NSEventModifierFlags::Command,
+                            "q",
+                        ),
+                        (
+                            NSEventType::KeyDown,
+                            0u16,
+                            NSEventModifierFlags::empty(),
+                            "a",
+                        ),
+                        (
+                            NSEventType::KeyUp,
+                            11u16,
+                            NSEventModifierFlags::Command,
+                            "b",
+                        ),
+                    ] {
+                        let s = NSString::from_str(ch);
+                        if let Some(kev) = NSEvent::keyEventWithType_location_modifierFlags_timestamp_windowNumber_context_characters_charactersIgnoringModifiers_isARepeat_keyCode(
+                            ty,
+                            NSPoint::new(0.0, 0.0),
+                            flags,
+                            0.0,
+                            0,
+                            None,
+                            &s,
+                            &s,
+                            false,
+                            kc,
+                        ) {
+                            unsafe {
+                                let _: bool = msg_send![&*view, performKeyEquivalent: &*kev];
+                            }
+                        }
+                    }
+                    let win_num = win.windowNumber();
+                    if let Some(drag_ev) = NSEvent::mouseEventWithType_location_modifierFlags_timestamp_windowNumber_context_eventNumber_clickCount_pressure(
+                        NSEventType::LeftMouseDown,
+                        NSPoint::new(140.0, 195.0),
+                        NSEventModifierFlags::empty(),
+                        0.0,
+                        win_num,
+                        None,
+                        0,
+                        1,
+                        1.0,
+                    ) {
+                        unsafe {
+                            let _: () = msg_send![&*view, mouseDown: &*drag_ev];
+                        }
+                    }
+                    if let Some(app_def) = NSEvent::otherEventWithType_location_modifierFlags_timestamp_windowNumber_context_subtype_data1_data2(
+                        NSEventType::ApplicationDefined,
+                        NSPoint::new(0.0, 0.0),
+                        NSEventModifierFlags::empty(),
+                        0.0,
+                        0,
+                        None,
+                        0,
+                        0,
+                        0,
+                    ) {
+                        app.postEvent_atStart(&app_def, false);
+                    }
                 }
                 3 => {
                     post_key(

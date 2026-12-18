@@ -1,8 +1,12 @@
 use std::{any::Any, cell::RefCell, rc::Rc};
 
 use ahash::AHashMap;
-use market_model::InstrumentSelection;
-use serde::{Deserialize, Serialize};
+use market_model::instrument::InstrumentSelection;
+use serde::{
+    Deserialize, Deserializer, Serialize, Serializer,
+    de::{IgnoredAny, MapAccess, Visitor},
+    ser::SerializeStruct,
+};
 use smol_str::SmolStr;
 use ui::{
     app::Window,
@@ -16,17 +20,52 @@ use crate::{
     contract::{DetachMode, DetachProbe, DetachedItem, WidgetContext},
     descriptor::InstrumentCapabilitySpec,
     follow::{FollowMissingTabPolicy, FollowOutcome},
-    identity::{TabId, WidgetId},
+    identity::WidgetId,
     pane::chrome::venue_brand_icon,
-    persistence::{VersionedWidgetConfig, WidgetConfig, WidgetConfigSchemaVersion},
+    persistence::{TabId, VersionedWidgetConfig, WidgetConfig, WidgetConfigSchemaVersion},
     services::{InstrumentPickerPurpose, InstrumentPickerRequest, PickerHandle, WidgetHost},
     status::WidgetStatusState,
     tab_strip::{PaneTabItem, PaneTabStrip, PaneTabStripConfig, TabInlineAction, TabStripEvent},
     warm_cache::WarmPayload,
 };
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct DefaultTabConfig {}
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct DefaultTabConfig;
+
+impl Serialize for DefaultTabConfig {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_struct("DefaultTabConfig", 0)?.end()
+    }
+}
+
+impl<'de> Deserialize<'de> for DefaultTabConfig {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct EmptyMapVisitor;
+
+        impl<'de> Visitor<'de> for EmptyMapVisitor {
+            type Value = DefaultTabConfig;
+
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("empty map or unit")
+            }
+
+            fn visit_unit<E>(self) -> Result<Self::Value, E> {
+                Ok(DefaultTabConfig)
+            }
+
+            fn visit_none<E>(self) -> Result<Self::Value, E> {
+                Ok(DefaultTabConfig)
+            }
+
+            fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+                while map.next_entry::<IgnoredAny, IgnoredAny>()?.is_some() {}
+                Ok(DefaultTabConfig)
+            }
+        }
+
+        deserializer.deserialize_any(EmptyMapVisitor)
+    }
+}
 
 impl WidgetConfig for DefaultTabConfig {
     const SCHEMA_VERSION: WidgetConfigSchemaVersion = WidgetConfigSchemaVersion::V1;

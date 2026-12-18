@@ -1,11 +1,15 @@
 use ahash::AHashSet;
-use data_core::{SolanaAddress, UnixMillis};
+use data_core::{address::SolanaAddress, time::UnixMillis};
 use kytrix_model::{
-    CalendarImportance, EntitlementValue, KytrixError, MAX_X_SEARCH_PROFILES, MAX_X_SELECTIONS,
-    MutationOutcome, MutationUnknown, NewsKind, PlanCode, ShippingArea, WalletChain, XMedia,
-    XPostReference, XSelectionStatus,
+    domains::{
+        CalendarImportance, MAX_X_SEARCH_PROFILES, MAX_X_SELECTIONS, NewsKind, ShippingArea,
+        WalletChain, XMedia, XPostReference, XSelectionStatus,
+    },
+    error::{KytrixError, MutationOutcome, MutationUnknown},
+    session::{EntitlementValue, PlanCode},
 };
 use kytrix_proto as proto;
+use proptest::prelude::*;
 use prost::Message as _;
 use smol_str::SmolStr;
 use tokio::sync::oneshot;
@@ -14,23 +18,24 @@ use zeroize::Zeroizing;
 use crate::ws::{
     codec::{
         DecodedAuthChallenge, DecodedEvent, DecodedServerMessage, MAX_WALLET_SELECTIONS,
-        MAX_X_MEDIA_ITEMS, MAX_X_POST_PROFILES, MAX_X_POSTS, MAX_X_TEXT_SEGMENTS,
-        decode_auth_challenge, decode_cryptocurrency_etf, decode_error_code,
-        decode_eth_wallet_event, decode_eth_wallet_selection, decode_eth_wallet_selections,
-        decode_event, decode_fear_and_greed, decode_financial_calendar,
-        decode_financial_index_tick, decode_financial_indices, decode_news, decode_pentagon_pizza,
-        decode_server_message, decode_session_state, decode_shipping_area, decode_shipping_event,
-        decode_sol_wallet_event, decode_sol_wallet_selection, decode_sol_wallet_selections,
-        decode_topic, decode_x_post, decode_x_posts, decode_x_search_users, decode_x_selection,
-        decode_x_selections, decode_x_user_profile, encode_shipping_area, encode_topic,
-        is_canonical_solana_address, normalize_wallet_address, validate_decimal_uint_bound,
-        validate_https_url, validate_index_code, validate_media_dims, validate_x_search_query,
-        validate_x_user_id, validate_x_username,
+        MAX_X_MEDIA_DIMENSION, MAX_X_MEDIA_ITEMS, MAX_X_MEDIA_PIXELS, MAX_X_POST_PROFILES,
+        MAX_X_POSTS, MAX_X_TEXT_SEGMENTS, decode_auth_challenge, decode_cryptocurrency_etf,
+        decode_error_code, decode_eth_wallet_event, decode_eth_wallet_selection,
+        decode_eth_wallet_selections, decode_event, decode_fear_and_greed,
+        decode_financial_calendar, decode_financial_index_tick, decode_financial_indices,
+        decode_news, decode_pentagon_pizza, decode_server_message, decode_session_state,
+        decode_shipping_area, decode_shipping_event, decode_sol_wallet_event,
+        decode_sol_wallet_selection, decode_sol_wallet_selections, decode_topic, decode_x_post,
+        decode_x_posts, decode_x_search_users, decode_x_selection, decode_x_selections,
+        decode_x_user_profile, encode_shipping_area, encode_topic, is_canonical_solana_address,
+        normalize_wallet_address, validate_decimal_uint_bound, validate_https_url,
+        validate_index_code, validate_media_dims, validate_x_search_query, validate_x_user_id,
+        validate_x_username,
     },
     protocol::{
-        ExternalRpc, KytrixClientConfig, RequestIdGen, RpcFailure, SubscriptionTopic,
-        decode_reauthenticate_response, decode_set_subscriptions_response, encode_reauthenticate,
-        encode_set_subscriptions,
+        DEFAULT_MAX_PENDING_RPCS, DEFAULT_STREAM_CAPACITY, ExternalRpc, KytrixClientConfig,
+        RequestIdGen, RpcFailure, SubscriptionTopic, decode_reauthenticate_response,
+        decode_set_subscriptions_response, encode_reauthenticate, encode_set_subscriptions,
     },
 };
 
@@ -80,10 +85,10 @@ fn sample_x_post(post_id: &str, user_id: &str) -> proto::types::v1::XPost {
 }
 
 #[test]
-fn protocol_config_ids_errors_and_waiters() {
+fn protocol_config_ids_and_error_codes() {
     let cfg = KytrixClientConfig::default();
-    assert_eq!(cfg.clone(), cfg);
-    assert!(!format!("{cfg:?}").is_empty());
+    assert_eq!(cfg.max_pending_rpcs, DEFAULT_MAX_PENDING_RPCS);
+    assert_eq!(cfg.stream_capacity, DEFAULT_STREAM_CAPACITY);
 
     let mut id_gen = RequestIdGen::new();
     assert_eq!(id_gen.next_id(), 1);
@@ -117,30 +122,53 @@ fn protocol_config_ids_errors_and_waiters() {
     for (raw, is_unknown) in all_error_codes {
         let failure = decode_error_code(raw);
         assert_eq!(matches!(failure, RpcFailure::Unknown(_)), is_unknown);
-        assert_eq!(failure.clone(), failure);
-        assert!(!format!("{failure:?}").is_empty());
-        let _ = failure.clone().into_kytrix_error();
-        let _ = failure.into_mutation_outcome::<()>();
+        let outcome: MutationOutcome<()> = failure.clone().into_mutation_outcome();
+        let err = failure.into_kytrix_error();
+        if is_unknown {
+            assert_eq!(
+                outcome,
+                MutationOutcome::Unknown(MutationUnknown::ServerUnknown)
+            );
+            assert!(matches!(err, KytrixError::Protocol { .. }));
+        } else {
+            assert_eq!(outcome, MutationOutcome::Rejected(err));
+        }
     }
 
-    for unknown in [
-        MutationUnknown::Timeout,
-        MutationUnknown::Disconnected,
-        MutationUnknown::Read,
-        MutationUnknown::Write,
-        MutationUnknown::Protocol,
-        MutationUnknown::RouteChanged,
-        MutationUnknown::Authentication,
-        MutationUnknown::ServerUnknown,
-    ] {
+    let expected_unknown_mappings = [
+        (MutationUnknown::Timeout, KytrixError::Timeout),
+        (MutationUnknown::RouteChanged, KytrixError::RouteChanged),
+        (MutationUnknown::Authentication, KytrixError::Authentication),
+    ];
+    for (unknown, expected_err) in expected_unknown_mappings {
         let f = RpcFailure::Unknown(unknown);
-        let _ = f.clone().into_kytrix_error();
+        assert_eq!(f.clone().into_kytrix_error(), expected_err);
         assert_eq!(
             f.into_mutation_outcome::<()>(),
             MutationOutcome::Unknown(unknown)
         );
     }
+    for unknown in [
+        MutationUnknown::Disconnected,
+        MutationUnknown::Read,
+        MutationUnknown::Write,
+        MutationUnknown::Protocol,
+        MutationUnknown::ServerUnknown,
+    ] {
+        let f = RpcFailure::Unknown(unknown);
+        assert!(matches!(
+            f.clone().into_kytrix_error(),
+            KytrixError::Network { .. } | KytrixError::Protocol { .. }
+        ));
+        assert_eq!(
+            f.into_mutation_outcome::<()>(),
+            MutationOutcome::Unknown(unknown)
+        );
+    }
+}
 
+#[test]
+fn topics_and_control_requests_responses() {
     let topics = vec![
         SubscriptionTopic::News,
         SubscriptionTopic::FinancialIndex(SmolStr::new_static("SPX")),
@@ -152,7 +180,6 @@ fn protocol_config_ids_errors_and_waiters() {
     let mut set = AHashSet::new();
     for t in &topics {
         set.insert(t.clone());
-        assert!(!format!("{t:?}").is_empty());
         let proto_t = encode_topic(t);
         assert_eq!(decode_topic(proto_t).expect("roundtrip topic"), *t);
     }
@@ -207,18 +234,18 @@ fn protocol_config_ids_errors_and_waiters() {
         ))
         .is_err()
     );
-    assert!(
+    assert_eq!(
         decode_set_subscriptions_response(proto::response::Response::Error(proto::ErrorResponse {
             code: proto::ErrorCode::EntitlementRequired as i32,
-        }))
-        .is_err()
+        })),
+        Err(KytrixError::EntitlementRequired)
     );
-    assert!(
+    assert!(matches!(
         decode_set_subscriptions_response(proto::response::Response::ReauthenticateResponse(
             proto::ReauthenticateResponse {}
-        ))
-        .is_err()
-    );
+        )),
+        Err(KytrixError::Protocol { .. })
+    ));
 
     assert!(
         decode_reauthenticate_response(proto::response::Response::ReauthenticateResponse(
@@ -226,19 +253,22 @@ fn protocol_config_ids_errors_and_waiters() {
         ))
         .is_ok()
     );
-    assert!(
+    assert_eq!(
         decode_reauthenticate_response(proto::response::Response::Error(proto::ErrorResponse {
             code: proto::ErrorCode::AuthenticationUnavailable as i32,
-        }))
-        .is_err()
+        })),
+        Err(KytrixError::Authentication)
     );
-    assert!(
+    assert!(matches!(
         decode_reauthenticate_response(proto::response::Response::RemoveXUserSelectionResponse(
             proto::RemoveXUserSelectionResponse {}
-        ))
-        .is_err()
-    );
+        )),
+        Err(KytrixError::Protocol { .. })
+    ));
+}
 
+#[test]
+fn external_rpc_wire_waiter_resolution_and_failures() {
     let (tx, rx) = oneshot::channel();
     let (_, waiter) = ExternalRpc::GetCryptocurrencyEtf(tx).into_wire_and_waiter(1);
     waiter.resolve(proto::response::Response::RemoveXUserSelectionResponse(
@@ -398,8 +428,6 @@ fn decode_server_messages_and_control_frames() {
         expires_at: 200,
     };
     let decoded_ch = decode_auth_challenge(ch.clone(), 100).expect("valid challenge");
-    assert_eq!(decoded_ch.clone(), decoded_ch);
-    assert!(!format!("{decoded_ch:?}").is_empty());
     assert_eq!(
         decoded_ch,
         DecodedAuthChallenge {
@@ -417,46 +445,26 @@ fn decode_server_messages_and_control_frames() {
         Ok(DecodedServerMessage::AuthChallenge(_))
     ));
 
-    assert!(
-        decode_auth_challenge(
-            proto::AuthChallenge {
-                nonce: String::new(),
-                expires_at: 200,
-            },
-            100
-        )
-        .is_err()
-    );
-    assert!(
-        decode_auth_challenge(
-            proto::AuthChallenge {
-                nonce: "a".repeat(201),
-                expires_at: 200,
-            },
-            100
-        )
-        .is_err()
-    );
-    assert!(
-        decode_auth_challenge(
-            proto::AuthChallenge {
-                nonce: "bad space".to_owned(),
-                expires_at: 200,
-            },
-            100
-        )
-        .is_err()
-    );
-    assert!(
-        decode_auth_challenge(
-            proto::AuthChallenge {
-                nonce: "ok".to_owned(),
-                expires_at: 100,
-            },
-            100
-        )
-        .is_err()
-    );
+    for bad_ch in [
+        proto::AuthChallenge {
+            nonce: String::new(),
+            expires_at: 200,
+        },
+        proto::AuthChallenge {
+            nonce: "a".repeat(201),
+            expires_at: 200,
+        },
+        proto::AuthChallenge {
+            nonce: "bad space".to_owned(),
+            expires_at: 200,
+        },
+        proto::AuthChallenge {
+            nonce: "ok".to_owned(),
+            expires_at: 100,
+        },
+    ] {
+        assert!(decode_auth_challenge(bad_ch, 100).is_err());
+    }
 
     let ss_proto = proto::SessionState {
         entitlement_revision: 5,
@@ -508,9 +516,7 @@ fn decode_server_messages_and_control_frames() {
         next_change_at: Some(1_700_000_000),
     };
     let ss_bytes = proto::ServerMessage {
-        message: Some(proto::server_message::Message::SessionState(
-            ss_proto.clone(),
-        )),
+        message: Some(proto::server_message::Message::SessionState(ss_proto)),
     }
     .encode_to_vec();
     let Ok(DecodedServerMessage::SessionState(ent)) = decode_server_message(&ss_bytes, 100) else {
@@ -535,16 +541,14 @@ fn decode_server_messages_and_control_frames() {
         ..Default::default()
     };
     assert_eq!(decode_session_state(plus_ss).unwrap().plan, PlanCode::Plus);
-    assert!(decode_session_state(proto::SessionState::default()).is_err());
-    assert!(
-        decode_session_state(proto::SessionState {
+
+    for bad_ss in [
+        proto::SessionState::default(),
+        proto::SessionState {
             entitlement_plan_code: 99,
             ..Default::default()
-        })
-        .is_err()
-    );
-    assert!(
-        decode_session_state(proto::SessionState {
+        },
+        proto::SessionState {
             entitlement_plan_code: proto::types::v1::EntitlementPlanCode::Free as i32,
             entitlement_values: [(
                 String::new(),
@@ -557,11 +561,8 @@ fn decode_server_messages_and_control_frames() {
             .into_iter()
             .collect(),
             ..Default::default()
-        })
-        .is_err()
-    );
-    assert!(
-        decode_session_state(proto::SessionState {
+        },
+        proto::SessionState {
             entitlement_plan_code: proto::types::v1::EntitlementPlanCode::Free as i32,
             entitlement_values: [(
                 "news".to_owned(),
@@ -570,11 +571,8 @@ fn decode_server_messages_and_control_frames() {
             .into_iter()
             .collect(),
             ..Default::default()
-        })
-        .is_err()
-    );
-    assert!(
-        decode_session_state(proto::SessionState {
+        },
+        proto::SessionState {
             entitlement_plan_code: proto::types::v1::EntitlementPlanCode::Free as i32,
             entitlement_features: vec![proto::types::v1::EntitlementFeature {
                 key: String::new(),
@@ -582,11 +580,8 @@ fn decode_server_messages_and_control_frames() {
                 ..Default::default()
             }],
             ..Default::default()
-        })
-        .is_err()
-    );
-    assert!(
-        decode_session_state(proto::SessionState {
+        },
+        proto::SessionState {
             entitlement_plan_code: proto::types::v1::EntitlementPlanCode::Free as i32,
             entitlement_features: vec![proto::types::v1::EntitlementFeature {
                 key: "k".to_owned(),
@@ -594,17 +589,15 @@ fn decode_server_messages_and_control_frames() {
                 ..Default::default()
             }],
             ..Default::default()
-        })
-        .is_err()
-    );
-    assert!(
-        decode_session_state(proto::SessionState {
+        },
+        proto::SessionState {
             entitlement_plan_code: proto::types::v1::EntitlementPlanCode::Free as i32,
             next_change_at: Some(-1),
             ..Default::default()
-        })
-        .is_err()
-    );
+        },
+    ] {
+        assert!(decode_session_state(bad_ss).is_err());
+    }
 }
 
 #[test]
@@ -621,8 +614,7 @@ fn decode_domains_1_to_7_validation_and_roundtrips() {
         event: Some(proto::event::Event::News(news_ok)),
     })
     .unwrap();
-    assert_eq!(ev.clone(), ev);
-    assert!(!format!("{ev:?}").is_empty());
+    assert!(matches!(ev, DecodedEvent::News(item) if item.kind == NewsKind::General));
     assert_eq!(
         decode_news(proto::types::v1::News {
             kind: proto::types::v1::NewsKind::Crypto as i32,
@@ -645,117 +637,91 @@ fn decode_domains_1_to_7_validation_and_roundtrips() {
         .kind,
         NewsKind::Political
     );
-    assert!(
-        decode_news(proto::types::v1::News {
+    for bad_news in [
+        proto::types::v1::News {
             kind: 0,
             title: None,
             content: "x".to_owned(),
             timestamp: 0,
-        })
-        .is_err()
-    );
-    assert!(
-        decode_news(proto::types::v1::News {
+        },
+        proto::types::v1::News {
             kind: 1,
             title: None,
             content: String::new(),
             timestamp: 0,
-        })
-        .is_err()
-    );
-    assert!(
-        decode_news(proto::types::v1::News {
+        },
+        proto::types::v1::News {
             kind: 1,
             title: None,
             content: "x".to_owned(),
             timestamp: -5,
-        })
-        .is_err()
-    );
+        },
+    ] {
+        assert!(decode_news(bad_news).is_err());
+    }
 
     assert!(
         decode_financial_indices(proto::GetFinancialIndicesResponse { indices: None }).is_err()
     );
-    assert!(
-        decode_financial_indices(proto::GetFinancialIndicesResponse {
-            indices: Some(proto::types::v1::FinancialIndices {
-                categories: vec![proto::types::v1::FinancialIndexCategory {
-                    code: String::new(),
-                    name: None,
-                }],
-                indices: Vec::new(),
-            }),
-        })
-        .is_err()
-    );
-    assert!(
-        decode_financial_indices(proto::GetFinancialIndicesResponse {
-            indices: Some(proto::types::v1::FinancialIndices {
-                categories: vec![proto::types::v1::FinancialIndexCategory {
-                    code: "us".to_owned(),
-                    name: None,
-                }],
-                indices: Vec::new(),
-            }),
-        })
-        .is_err()
-    );
-    assert!(
-        decode_financial_indices(proto::GetFinancialIndicesResponse {
-            indices: Some(proto::types::v1::FinancialIndices {
-                categories: Vec::new(),
-                indices: vec![proto::types::v1::FinancialIndexDefinition {
-                    code: String::new(),
-                    category: "us".to_owned(),
-                    name: None,
-                    request_code: "SPX".to_owned(),
-                }],
-            }),
-        })
-        .is_err()
-    );
-    assert!(
-        decode_financial_indices(proto::GetFinancialIndicesResponse {
-            indices: Some(proto::types::v1::FinancialIndices {
-                categories: Vec::new(),
-                indices: vec![proto::types::v1::FinancialIndexDefinition {
-                    code: "SPX".to_owned(),
-                    category: String::new(),
-                    name: None,
-                    request_code: "SPX".to_owned(),
-                }],
-            }),
-        })
-        .is_err()
-    );
-    assert!(
-        decode_financial_indices(proto::GetFinancialIndicesResponse {
-            indices: Some(proto::types::v1::FinancialIndices {
-                categories: Vec::new(),
-                indices: vec![proto::types::v1::FinancialIndexDefinition {
-                    code: "SPX".to_owned(),
-                    category: "us".to_owned(),
-                    name: None,
-                    request_code: String::new(),
-                }],
-            }),
-        })
-        .is_err()
-    );
-    assert!(
-        decode_financial_indices(proto::GetFinancialIndicesResponse {
-            indices: Some(proto::types::v1::FinancialIndices {
-                categories: Vec::new(),
-                indices: vec![proto::types::v1::FinancialIndexDefinition {
-                    code: "SPX".to_owned(),
-                    category: "us".to_owned(),
-                    name: None,
-                    request_code: "SPX".to_owned(),
-                }],
-            }),
-        })
-        .is_err()
-    );
+    for bad_indices in [
+        proto::types::v1::FinancialIndices {
+            categories: vec![proto::types::v1::FinancialIndexCategory {
+                code: String::new(),
+                name: None,
+            }],
+            indices: Vec::new(),
+        },
+        proto::types::v1::FinancialIndices {
+            categories: vec![proto::types::v1::FinancialIndexCategory {
+                code: "us".to_owned(),
+                name: None,
+            }],
+            indices: Vec::new(),
+        },
+        proto::types::v1::FinancialIndices {
+            categories: Vec::new(),
+            indices: vec![proto::types::v1::FinancialIndexDefinition {
+                code: String::new(),
+                category: "us".to_owned(),
+                name: None,
+                request_code: "SPX".to_owned(),
+            }],
+        },
+        proto::types::v1::FinancialIndices {
+            categories: Vec::new(),
+            indices: vec![proto::types::v1::FinancialIndexDefinition {
+                code: "SPX".to_owned(),
+                category: String::new(),
+                name: None,
+                request_code: "SPX".to_owned(),
+            }],
+        },
+        proto::types::v1::FinancialIndices {
+            categories: Vec::new(),
+            indices: vec![proto::types::v1::FinancialIndexDefinition {
+                code: "SPX".to_owned(),
+                category: "us".to_owned(),
+                name: None,
+                request_code: String::new(),
+            }],
+        },
+        proto::types::v1::FinancialIndices {
+            categories: Vec::new(),
+            indices: vec![proto::types::v1::FinancialIndexDefinition {
+                code: "SPX".to_owned(),
+                category: "us".to_owned(),
+                name: None,
+                request_code: "SPX".to_owned(),
+            }],
+        },
+    ] {
+        assert!(
+            decode_financial_indices(proto::GetFinancialIndicesResponse {
+                indices: Some(bad_indices),
+            })
+            .is_err()
+        );
+    }
 
     let tick_ok = proto::types::v1::FinancialIndex {
         code: "SPX".to_owned(),
@@ -775,7 +741,7 @@ fn decode_domains_1_to_7_validation_and_roundtrips() {
     assert!(
         decode_financial_index_tick(proto::types::v1::FinancialIndex {
             code: "bad code".to_owned(),
-            ..tick_ok.clone()
+            ..tick_ok
         })
         .is_err()
     );
@@ -823,55 +789,39 @@ fn decode_domains_1_to_7_validation_and_roundtrips() {
     };
     assert!(
         decode_cryptocurrency_etf(proto::GetCryptocurrencyEtfResponse {
-            cryptocurrency_etf: Some(etf_ok.clone()),
+            cryptocurrency_etf: Some(etf_ok),
         })
         .is_ok()
     );
-    assert!(
-        decode_cryptocurrency_etf(proto::GetCryptocurrencyEtfResponse {
-            cryptocurrency_etf: Some(proto::types::v1::CryptocurrencyEtf {
-                timestamp: -1,
-                ..Default::default()
-            }),
-        })
-        .is_err()
-    );
-    assert!(
-        decode_cryptocurrency_etf(proto::GetCryptocurrencyEtfResponse {
-            cryptocurrency_etf: Some(proto::types::v1::CryptocurrencyEtf {
-                btc: [(String::new(), Default::default())].into_iter().collect(),
-                ..Default::default()
-            }),
-        })
-        .is_err()
-    );
-    assert!(
-        decode_cryptocurrency_etf(proto::GetCryptocurrencyEtfResponse {
-            cryptocurrency_etf: Some(proto::types::v1::CryptocurrencyEtf {
-                eth: [(String::new(), Default::default())].into_iter().collect(),
-                ..Default::default()
-            }),
-        })
-        .is_err()
-    );
-    assert!(
-        decode_cryptocurrency_etf(proto::GetCryptocurrencyEtfResponse {
-            cryptocurrency_etf: Some(proto::types::v1::CryptocurrencyEtf {
-                sol: [(String::new(), Default::default())].into_iter().collect(),
-                ..Default::default()
-            }),
-        })
-        .is_err()
-    );
-    assert!(
-        decode_cryptocurrency_etf(proto::GetCryptocurrencyEtfResponse {
-            cryptocurrency_etf: Some(proto::types::v1::CryptocurrencyEtf {
-                hype: [(String::new(), Default::default())].into_iter().collect(),
-                ..Default::default()
-            }),
-        })
-        .is_err()
-    );
+    for bad_etf in [
+        proto::types::v1::CryptocurrencyEtf {
+            timestamp: -1,
+            ..Default::default()
+        },
+        proto::types::v1::CryptocurrencyEtf {
+            btc: [(String::new(), Default::default())].into_iter().collect(),
+            ..Default::default()
+        },
+        proto::types::v1::CryptocurrencyEtf {
+            eth: [(String::new(), Default::default())].into_iter().collect(),
+            ..Default::default()
+        },
+        proto::types::v1::CryptocurrencyEtf {
+            sol: [(String::new(), Default::default())].into_iter().collect(),
+            ..Default::default()
+        },
+        proto::types::v1::CryptocurrencyEtf {
+            hype: [(String::new(), Default::default())].into_iter().collect(),
+            ..Default::default()
+        },
+    ] {
+        assert!(
+            decode_cryptocurrency_etf(proto::GetCryptocurrencyEtfResponse {
+                cryptocurrency_etf: Some(bad_etf),
+            })
+            .is_err()
+        );
+    }
 
     assert!(
         decode_financial_calendar(proto::GetFinancialCalendarResponse {
@@ -1030,33 +980,19 @@ fn decode_domains_1_to_7_validation_and_roundtrips() {
         })
         .is_err()
     );
-    assert!(
-        decode_fear_and_greed(proto::GetCoinMarketCapFearAndGreedIndexResponse {
-            coin_market_cap_fear_and_greed_index: Some(
-                proto::types::v1::CoinMarketCapFearAndGreedIndex {
-                    current: 101,
-                    ..Default::default()
-                },
-            ),
-        })
-        .is_err()
-    );
-    assert!(
-        decode_fear_and_greed(proto::GetCoinMarketCapFearAndGreedIndexResponse {
-            coin_market_cap_fear_and_greed_index: Some(
-                proto::types::v1::CoinMarketCapFearAndGreedIndex {
-                    current: 50,
-                    timestamp: -1,
-                    ..Default::default()
-                },
-            ),
-        })
-        .is_err()
-    );
     for bad_fng in [
         proto::types::v1::CoinMarketCapFearAndGreedIndex {
+            current: 101,
+            ..Default::default()
+        },
+        proto::types::v1::CoinMarketCapFearAndGreedIndex {
             current: 50,
-            last_month: Some(proto::types::v1::CoinMarketCapFearAndGreedIndexPoint {
+            timestamp: -1,
+            ..Default::default()
+        },
+        proto::types::v1::CoinMarketCapFearAndGreedIndex {
+            current: 50,
+            yesterday: Some(proto::types::v1::CoinMarketCapFearAndGreedIndexPoint {
                 date: String::new(),
                 score: 50,
             }),
@@ -1064,67 +1000,12 @@ fn decode_domains_1_to_7_validation_and_roundtrips() {
         },
         proto::types::v1::CoinMarketCapFearAndGreedIndex {
             current: 50,
-            last_year: Some(proto::types::v1::CoinMarketCapFearAndGreedIndexPoint {
-                date: String::new(),
-                score: 50,
+            last_week: Some(proto::types::v1::CoinMarketCapFearAndGreedIndexPoint {
+                date: "2026-01-01".to_owned(),
+                score: 101,
             }),
             ..Default::default()
         },
-        proto::types::v1::CoinMarketCapFearAndGreedIndex {
-            current: 50,
-            yearly_high: Some(proto::types::v1::CoinMarketCapFearAndGreedIndexPoint {
-                date: String::new(),
-                score: 50,
-            }),
-            ..Default::default()
-        },
-        proto::types::v1::CoinMarketCapFearAndGreedIndex {
-            current: 50,
-            yearly_low: Some(proto::types::v1::CoinMarketCapFearAndGreedIndexPoint {
-                date: String::new(),
-                score: 50,
-            }),
-            ..Default::default()
-        },
-    ] {
-        assert!(
-            decode_fear_and_greed(proto::GetCoinMarketCapFearAndGreedIndexResponse {
-                coin_market_cap_fear_and_greed_index: Some(bad_fng),
-            })
-            .is_err()
-        );
-    }
-    assert!(
-        decode_fear_and_greed(proto::GetCoinMarketCapFearAndGreedIndexResponse {
-            coin_market_cap_fear_and_greed_index: Some(
-                proto::types::v1::CoinMarketCapFearAndGreedIndex {
-                    current: 50,
-                    yesterday: Some(proto::types::v1::CoinMarketCapFearAndGreedIndexPoint {
-                        date: String::new(),
-                        score: 50,
-                    }),
-                    ..Default::default()
-                },
-            ),
-        })
-        .is_err()
-    );
-    assert!(
-        decode_fear_and_greed(proto::GetCoinMarketCapFearAndGreedIndexResponse {
-            coin_market_cap_fear_and_greed_index: Some(
-                proto::types::v1::CoinMarketCapFearAndGreedIndex {
-                    current: 50,
-                    last_week: Some(proto::types::v1::CoinMarketCapFearAndGreedIndexPoint {
-                        date: "2026-01-01".to_owned(),
-                        score: 101,
-                    }),
-                    ..Default::default()
-                },
-            ),
-        })
-        .is_err()
-    );
-    for bad_fng in [
         proto::types::v1::CoinMarketCapFearAndGreedIndex {
             current: 50,
             last_month: Some(proto::types::v1::CoinMarketCapFearAndGreedIndexPoint {
@@ -1281,87 +1162,64 @@ fn decode_domains_1_to_7_validation_and_roundtrips() {
         }),
         Ok(DecodedEvent::Shipping(_))
     ));
-    assert!(
-        decode_shipping_event(proto::types::v1::GlobalShippingChokepointEvent {
+    for bad_ship_ev in [
+        proto::types::v1::GlobalShippingChokepointEvent {
             area: 0,
             ..ship_ev.clone()
-        })
-        .is_err()
-    );
-    assert!(
-        decode_shipping_event(proto::types::v1::GlobalShippingChokepointEvent {
+        },
+        proto::types::v1::GlobalShippingChokepointEvent {
             timestamp: -1,
             ..ship_ev.clone()
-        })
-        .is_err()
-    );
-    assert!(
-        decode_shipping_event(proto::types::v1::GlobalShippingChokepointEvent {
+        },
+        proto::types::v1::GlobalShippingChokepointEvent {
             ships: vec![proto::types::v1::GlobalShippingChokepointShip {
                 mmsi: 0,
                 ..ship_ok.clone()
             }],
             ..ship_ev.clone()
-        })
-        .is_err()
-    );
-    assert!(
-        decode_shipping_event(proto::types::v1::GlobalShippingChokepointEvent {
+        },
+        proto::types::v1::GlobalShippingChokepointEvent {
             ships: vec![proto::types::v1::GlobalShippingChokepointShip {
                 static_updated_at: -1,
                 ..ship_ok
             }],
             ..ship_ev.clone()
-        })
-        .is_err()
-    );
-    assert!(
-        decode_shipping_event(proto::types::v1::GlobalShippingChokepointEvent {
+        },
+        proto::types::v1::GlobalShippingChokepointEvent {
             positions: vec![proto::types::v1::GlobalShippingChokepointPosition {
                 mmsi: 0,
                 ..pos_ok
             }],
             ..ship_ev.clone()
-        })
-        .is_err()
-    );
-    assert!(
-        decode_shipping_event(proto::types::v1::GlobalShippingChokepointEvent {
+        },
+        proto::types::v1::GlobalShippingChokepointEvent {
             positions: vec![proto::types::v1::GlobalShippingChokepointPosition {
                 latitude: 90_000_001,
                 ..pos_ok
             }],
             ..ship_ev.clone()
-        })
-        .is_err()
-    );
-    assert!(
-        decode_shipping_event(proto::types::v1::GlobalShippingChokepointEvent {
+        },
+        proto::types::v1::GlobalShippingChokepointEvent {
             positions: vec![proto::types::v1::GlobalShippingChokepointPosition {
                 longitude: -180_000_001,
                 ..pos_ok
             }],
             ..ship_ev.clone()
-        })
-        .is_err()
-    );
-    assert!(
-        decode_shipping_event(proto::types::v1::GlobalShippingChokepointEvent {
+        },
+        proto::types::v1::GlobalShippingChokepointEvent {
             positions: vec![proto::types::v1::GlobalShippingChokepointPosition {
                 last_update: -1,
                 ..pos_ok
             }],
             ..ship_ev.clone()
-        })
-        .is_err()
-    );
-    assert!(
-        decode_shipping_event(proto::types::v1::GlobalShippingChokepointEvent {
+        },
+        proto::types::v1::GlobalShippingChokepointEvent {
             removed: vec![0],
             ..ship_ev
-        })
-        .is_err()
-    );
+        },
+    ] {
+        assert!(decode_shipping_event(bad_ship_ev).is_err());
+    }
 }
 
 #[test]
@@ -1391,16 +1249,20 @@ fn decode_domains_8_9_10_wallets_and_x() {
     assert!(validate_decimal_uint_bound("100", "100"));
     assert!(validate_decimal_uint_bound("100.00", "100"));
     assert!(validate_decimal_uint_bound("99.999", "100"));
-    assert!(!validate_decimal_uint_bound("", "100"));
-    assert!(!validate_decimal_uint_bound(&"1".repeat(129), "100"));
-    assert!(!validate_decimal_uint_bound("-1", "100"));
-    assert!(!validate_decimal_uint_bound("01", "100"));
-    assert!(!validate_decimal_uint_bound("1.", "100"));
-    assert!(!validate_decimal_uint_bound(".5", "100"));
-    assert!(!validate_decimal_uint_bound("1.a", "100"));
-    assert!(!validate_decimal_uint_bound("101", "100"));
-    assert!(!validate_decimal_uint_bound("1000", "100"));
-    assert!(!validate_decimal_uint_bound("100.01", "100"));
+    for bad_dec in [
+        "",
+        &"1".repeat(129),
+        "-1",
+        "01",
+        "1.",
+        ".5",
+        "1.a",
+        "101",
+        "1000",
+        "100.01",
+    ] {
+        assert!(!validate_decimal_uint_bound(bad_dec, "100"));
+    }
 
     let eth_page = decode_eth_wallet_selections(proto::GetEthereumWalletSelectionsResponse {
         selections: vec![
@@ -1481,64 +1343,44 @@ fn decode_domains_8_9_10_wallets_and_x() {
     };
     assert_eq!(wt.timestamp, UnixMillis::from_secs(1_700_000_000).unwrap());
 
-    assert!(
-        decode_eth_wallet_event(proto::types::v1::EthereumWalletEvent {
+    for bad_eth_ev in [
+        proto::types::v1::EthereumWalletEvent {
             event_id: String::new(),
             ..eth_ev.clone()
-        })
-        .is_err()
-    );
-    assert!(
-        decode_eth_wallet_event(proto::types::v1::EthereumWalletEvent {
+        },
+        proto::types::v1::EthereumWalletEvent {
             event_id: "x".repeat(513),
             ..eth_ev.clone()
-        })
-        .is_err()
-    );
-    assert!(
-        decode_eth_wallet_event(proto::types::v1::EthereumWalletEvent {
+        },
+        proto::types::v1::EthereumWalletEvent {
             token_symbol: String::new(),
             ..eth_ev.clone()
-        })
-        .is_err()
-    );
-    assert!(
-        decode_eth_wallet_event(proto::types::v1::EthereumWalletEvent {
+        },
+        proto::types::v1::EthereumWalletEvent {
             token_symbol: "T".repeat(65),
             ..eth_ev.clone()
-        })
-        .is_err()
-    );
-    assert!(
-        decode_eth_wallet_event(proto::types::v1::EthereumWalletEvent {
+        },
+        proto::types::v1::EthereumWalletEvent {
             from_address: "bad".to_owned(),
             ..eth_ev.clone()
-        })
-        .is_err()
-    );
-    assert!(
-        decode_eth_wallet_event(proto::types::v1::EthereumWalletEvent {
+        },
+        proto::types::v1::EthereumWalletEvent {
             to_address: "bad".to_owned(),
             ..eth_ev.clone()
-        })
-        .is_err()
-    );
-    assert!(
-        decode_eth_wallet_event(proto::types::v1::EthereumWalletEvent {
+        },
+        proto::types::v1::EthereumWalletEvent {
             amount:
                 "999999999999999999999999999999999999999999999999999999999999999999999999999999"
                     .to_owned(),
             ..eth_ev.clone()
-        })
-        .is_err()
-    );
-    assert!(
-        decode_eth_wallet_event(proto::types::v1::EthereumWalletEvent {
+        },
+        proto::types::v1::EthereumWalletEvent {
             timestamp: -1,
             ..eth_ev
-        })
-        .is_err()
-    );
+        },
+    ] {
+        assert!(decode_eth_wallet_event(bad_eth_ev).is_err());
+    }
 
     let sol_page = decode_sol_wallet_selections(proto::GetSolanaWalletSelectionsResponse {
         selections: vec![
@@ -1618,62 +1460,42 @@ fn decode_domains_8_9_10_wallets_and_x() {
     assert_eq!(swt.chain, WalletChain::Solana);
     assert_eq!(swt.timestamp, UnixMillis::from_secs(1_700_000_000).unwrap());
 
-    assert!(
-        decode_sol_wallet_event(proto::types::v1::SolanaWalletEvent {
+    for bad_sol_ev in [
+        proto::types::v1::SolanaWalletEvent {
             event_id: String::new(),
             ..sol_ev.clone()
-        })
-        .is_err()
-    );
-    assert!(
-        decode_sol_wallet_event(proto::types::v1::SolanaWalletEvent {
+        },
+        proto::types::v1::SolanaWalletEvent {
             event_id: "x".repeat(513),
             ..sol_ev.clone()
-        })
-        .is_err()
-    );
-    assert!(
-        decode_sol_wallet_event(proto::types::v1::SolanaWalletEvent {
+        },
+        proto::types::v1::SolanaWalletEvent {
             token_symbol: String::new(),
             ..sol_ev.clone()
-        })
-        .is_err()
-    );
-    assert!(
-        decode_sol_wallet_event(proto::types::v1::SolanaWalletEvent {
+        },
+        proto::types::v1::SolanaWalletEvent {
             token_symbol: "S".repeat(65),
             ..sol_ev.clone()
-        })
-        .is_err()
-    );
-    assert!(
-        decode_sol_wallet_event(proto::types::v1::SolanaWalletEvent {
+        },
+        proto::types::v1::SolanaWalletEvent {
             from_address: "bad".to_owned(),
             ..sol_ev.clone()
-        })
-        .is_err()
-    );
-    assert!(
-        decode_sol_wallet_event(proto::types::v1::SolanaWalletEvent {
+        },
+        proto::types::v1::SolanaWalletEvent {
             to_address: "bad".to_owned(),
             ..sol_ev.clone()
-        })
-        .is_err()
-    );
-    assert!(
-        decode_sol_wallet_event(proto::types::v1::SolanaWalletEvent {
+        },
+        proto::types::v1::SolanaWalletEvent {
             amount: "18446744073709551616".to_owned(),
             ..sol_ev.clone()
-        })
-        .is_err()
-    );
-    assert!(
-        decode_sol_wallet_event(proto::types::v1::SolanaWalletEvent {
+        },
+        proto::types::v1::SolanaWalletEvent {
             timestamp: -1,
             ..sol_ev
-        })
-        .is_err()
-    );
+        },
+    ] {
+        assert!(decode_sol_wallet_event(bad_sol_ev).is_err());
+    }
 
     assert_eq!(
         validate_x_search_query("  alice  ").unwrap().as_str(),
@@ -1968,62 +1790,41 @@ fn decode_domains_8_9_10_wallets_and_x() {
     };
     assert!(decode_x_post(depth3, 0).is_err());
 
-    assert!(
-        decode_x_post(
-            proto::types::v1::XPost {
-                post_id: String::new(),
-                ..sample_x_post("p1", "1")
-            },
-            0
-        )
-        .is_err()
-    );
-    assert!(
-        decode_x_post(
-            proto::types::v1::XPost {
-                post_id: "x".repeat(65),
-                ..sample_x_post("p1", "1")
-            },
-            0
-        )
-        .is_err()
-    );
-    assert!(
-        decode_x_post(
-            proto::types::v1::XPost {
-                x_user_id: "bad".to_owned(),
-                ..sample_x_post("p1", "1")
-            },
-            0
-        )
-        .is_err()
-    );
-    assert!(
-        decode_x_post(
-            proto::types::v1::XPost {
-                timestamp: -1,
-                ..sample_x_post("p1", "1")
-            },
-            0
-        )
-        .is_err()
-    );
-    assert!(
-        decode_x_post(
-            proto::types::v1::XPost {
-                text_segments: vec![
-                    proto::types::v1::XPostTextSegment {
-                        text: "a".to_owned(),
-                        url: None,
-                    };
-                    MAX_X_TEXT_SEGMENTS + 1
-                ],
-                ..sample_x_post("p1", "1")
-            },
-            0
-        )
-        .is_err()
-    );
+    for bad_post in [
+        proto::types::v1::XPost {
+            post_id: String::new(),
+            ..sample_x_post("p1", "1")
+        },
+        proto::types::v1::XPost {
+            post_id: "x".repeat(65),
+            ..sample_x_post("p1", "1")
+        },
+        proto::types::v1::XPost {
+            x_user_id: "bad".to_owned(),
+            ..sample_x_post("p1", "1")
+        },
+        proto::types::v1::XPost {
+            timestamp: -1,
+            ..sample_x_post("p1", "1")
+        },
+        proto::types::v1::XPost {
+            text_segments: vec![
+                proto::types::v1::XPostTextSegment {
+                    text: "a".to_owned(),
+                    url: None,
+                };
+                MAX_X_TEXT_SEGMENTS + 1
+            ],
+            ..sample_x_post("p1", "1")
+        },
+        proto::types::v1::XPost {
+            media: vec![proto::types::v1::XPostMedia { content: None }; MAX_X_MEDIA_ITEMS + 1],
+            ..sample_x_post("p1", "1")
+        },
+    ] {
+        assert!(decode_x_post(bad_post, 0).is_err());
+    }
+
     for bad_seg_url in [
         "ftp://example.com/a".to_owned(),
         "not a url".to_owned(),
@@ -2045,16 +1846,7 @@ fn decode_domains_8_9_10_wallets_and_x() {
             .is_err()
         );
     }
-    assert!(
-        decode_x_post(
-            proto::types::v1::XPost {
-                media: vec![proto::types::v1::XPostMedia { content: None }; MAX_X_MEDIA_ITEMS + 1],
-                ..sample_x_post("p1", "1")
-            },
-            0
-        )
-        .is_err()
-    );
+
     for bad_media in [
         proto::types::v1::XPostMedia { content: None },
         proto::types::v1::XPostMedia {
@@ -2149,64 +1941,129 @@ fn decode_domains_8_9_10_wallets_and_x() {
     }
 
     assert!(decode_x_posts(proto::GetXPostsResponse { posts: None }).is_err());
-    assert!(
-        decode_x_posts(proto::GetXPostsResponse {
-            posts: Some(proto::types::v1::XPosts {
-                posts: vec![sample_x_post("p", "1"); MAX_X_POSTS + 1],
-                profiles: Vec::new(),
-            }),
-        })
-        .is_err()
-    );
-    assert!(
-        decode_x_posts(proto::GetXPostsResponse {
-            posts: Some(proto::types::v1::XPosts {
-                posts: Vec::new(),
-                profiles: vec![sample_x_profile("1", "a"); MAX_X_POST_PROFILES + 1],
-            }),
-        })
-        .is_err()
-    );
-    assert!(
-        decode_x_posts(proto::GetXPostsResponse {
-            posts: Some(proto::types::v1::XPosts {
-                posts: vec![proto::types::v1::XPost {
-                    post_id: String::new(),
-                    ..sample_x_post("p", "1")
-                }],
-                profiles: Vec::new(),
-            }),
-        })
-        .is_err()
-    );
-    assert!(
-        decode_x_posts(proto::GetXPostsResponse {
-            posts: Some(proto::types::v1::XPosts {
-                posts: vec![sample_x_post("p1", "1")],
-                profiles: vec![proto::types::v1::XUserProfile {
-                    x_user_id: "bad".to_owned(),
-                    ..sample_x_profile("1", "a")
-                }],
-            }),
-        })
-        .is_err()
-    );
-    assert!(
-        decode_x_posts(proto::GetXPostsResponse {
-            posts: Some(proto::types::v1::XPosts {
-                posts: vec![sample_x_post("p1", "1")],
-                profiles: vec![sample_x_profile("1", "a"), sample_x_profile("1", "a")],
-            }),
-        })
-        .is_err()
-    );
-    assert!(
-        decode_x_posts(proto::GetXPostsResponse {
-            posts: Some(proto::types::v1::XPosts {
-                posts: vec![sample_x_post("p1", "1")],
-                profiles: vec![sample_x_profile("2", "b")],
-            }),
-        })
-        .is_err()
-    );
+    for bad_posts in [
+        proto::types::v1::XPosts {
+            posts: vec![sample_x_post("p", "1"); MAX_X_POSTS + 1],
+            profiles: Vec::new(),
+        },
+        proto::types::v1::XPosts {
+            posts: Vec::new(),
+            profiles: vec![sample_x_profile("1", "a"); MAX_X_POST_PROFILES + 1],
+        },
+        proto::types::v1::XPosts {
+            posts: vec![proto::types::v1::XPost {
+                post_id: String::new(),
+                ..sample_x_post("p", "1")
+            }],
+            profiles: Vec::new(),
+        },
+        proto::types::v1::XPosts {
+            posts: vec![sample_x_post("p1", "1")],
+            profiles: vec![proto::types::v1::XUserProfile {
+                x_user_id: "bad".to_owned(),
+                ..sample_x_profile("1", "a")
+            }],
+        },
+        proto::types::v1::XPosts {
+            posts: vec![sample_x_post("p1", "1")],
+            profiles: vec![sample_x_profile("1", "a"), sample_x_profile("1", "a")],
+        },
+        proto::types::v1::XPosts {
+            posts: vec![sample_x_post("p1", "1")],
+            profiles: vec![sample_x_profile("2", "b")],
+        },
+    ] {
+        assert!(
+            decode_x_posts(proto::GetXPostsResponse {
+                posts: Some(bad_posts),
+            })
+            .is_err()
+        );
+    }
+}
+
+proptest! {
+    #[test]
+    fn prop_decode_server_message_never_panics_on_malformed_frames(
+        raw in prop::collection::vec(any::<u8>(), 0..256),
+        now_secs in any::<i64>(),
+    ) {
+        let _ = decode_server_message(&raw, now_secs);
+    }
+
+    #[test]
+    fn prop_subscription_topic_roundtrip(
+        req_id in 1u32..u32::MAX,
+        index_code in "[A-Za-z0-9_.-]{1,16}",
+    ) {
+        let topics = vec![
+            SubscriptionTopic::News,
+            SubscriptionTopic::FinancialIndex(SmolStr::new(&index_code)),
+            SubscriptionTopic::X,
+            SubscriptionTopic::EthereumWallet,
+            SubscriptionTopic::GlobalShippingChokepoint(ShippingArea::Hormuz),
+            SubscriptionTopic::SolanaWallet,
+        ];
+        for t in &topics {
+            let decoded = decode_topic(encode_topic(t)).unwrap();
+            prop_assert_eq!(&decoded, t);
+        }
+        let wire = encode_set_subscriptions(req_id, &topics);
+        let req = proto::Request::decode(wire.as_ref()).unwrap();
+        prop_assert_eq!(req.id, req_id);
+        let Some(proto::request::Request::SetSubscriptionsRequest(sub)) = req.request else {
+            prop_assert!(false, "expected SetSubscriptionsRequest");
+            unreachable!();
+        };
+        let resp = proto::response::Response::SetSubscriptionsResponse(
+            proto::SetSubscriptionsResponse { topics: sub.topics },
+        );
+        prop_assert_eq!(decode_set_subscriptions_response(resp).unwrap(), topics);
+    }
+
+    #[test]
+    fn prop_decimal_uint_bound_and_validators(
+        val in 0u64..1_000_000u64,
+        max_val in 0u64..1_000_000u64,
+        frac in "[0-9]{1,6}",
+        width in 0u32..20_000u32,
+        height in 0u32..20_000u32,
+    ) {
+        let s = val.to_string();
+        let m = max_val.to_string();
+        prop_assert_eq!(validate_decimal_uint_bound(&s, &m), val <= max_val);
+
+        let with_frac = format!("{val}.{frac}");
+        let all_zero_frac = frac.bytes().all(|b| b == b'0');
+        let expected_frac = val < max_val || (val == max_val && all_zero_frac);
+        prop_assert_eq!(validate_decimal_uint_bound(&with_frac, &m), expected_frac);
+
+        let expected_dims = (width == 0 && height == 0)
+            || ((1..=MAX_X_MEDIA_DIMENSION).contains(&width)
+                && (1..=MAX_X_MEDIA_DIMENSION).contains(&height)
+                && u64::from(width) * u64::from(height) <= MAX_X_MEDIA_PIXELS);
+        prop_assert_eq!(validate_media_dims(width, height), expected_dims);
+    }
+
+    #[test]
+    fn prop_x_validators_enforce_charset_and_bounds(
+        username in "[A-Za-z0-9_]{1,15}",
+        user_id in "[0-9]{1,32}",
+        query in "[A-Za-z0-9 ]{1,30}",
+    ) {
+        prop_assert_eq!(
+            validate_x_username(&format!("  {username} ")),
+            Ok(SmolStr::new(&username))
+        );
+        prop_assert_eq!(
+            validate_x_user_id(&format!(" {user_id} ")),
+            Ok(SmolStr::new(&user_id))
+        );
+        if !query.trim().is_empty() {
+            prop_assert_eq!(
+                validate_x_search_query(&query),
+                Ok(SmolStr::new(query.trim()))
+            );
+        }
+    }
 }

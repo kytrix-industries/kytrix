@@ -1,8 +1,11 @@
 use ahash::AHashSet;
-use data_core::{Decimal, UnixMillis};
+use data_core::{decimal::Decimal, time::UnixMillis};
 use jiff::{Span, Timestamp, Zoned, civil::Date, tz::TimeZone};
 use longbridge_proto::quote::{AdjustType, Period};
-use market_model::{Adjustment, Candle, MarketError, TimeFrame};
+use market_model::{
+    error::MarketError,
+    market::{Adjustment, Candle, TimeFrame},
+};
 use smol_str::SmolStr;
 
 const OVERNIGHT_END_MIN: u16 = 4 * 60;

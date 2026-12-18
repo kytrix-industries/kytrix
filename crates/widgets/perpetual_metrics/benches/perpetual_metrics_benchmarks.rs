@@ -1,16 +1,19 @@
 use std::hint::black_box;
 
 use criterion::{Criterion, criterion_group, criterion_main};
-use data_core::{Decimal, UnixMillis, parse_decimal};
-use i18n::{Locale, Translate};
-use market_model::{Candle, LongShortRatioPoint, OpenInterestPoint, TakerVolumePoint};
+use data_core::{
+    decimal::{Decimal, parse_decimal},
+    time::UnixMillis,
+};
+use i18n::{locale::Locale, translate::Translate};
+use market_model::market::{Candle, LongShortRatioPoint, OpenInterestPoint, TakerVolumePoint};
 use smol_str::SmolStr;
 use time::UtcOffset;
 use ui::{reactive::ReactiveRuntime, theme::Theme};
-use widget::prelude::LanguageState;
+use widget::services::LanguageState;
 use widget_perpetual_metrics::{
     config::{OpenInterestUnit, RatioViewMode, TakerVolumeViewMode},
-    metrics::{
+    metrics::common::{
         BaseSceneInput, HoverEvalInput, MetricMode, SceneScratch, build_base_scene, evaluate_hover,
     },
     model::{
@@ -96,7 +99,7 @@ fn make_candles_500() -> Vec<Candle> {
 
 fn make_lang() -> LanguageState {
     let mut reactive = ReactiveRuntime::new();
-    let store = i18n_locales::embedded();
+    let store = i18n_locales::catalog::embedded();
     LanguageState::new(&mut reactive, Translate::new(store, Locale::En))
 }
 

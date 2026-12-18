@@ -1,5 +1,5 @@
 use jiff::{Timestamp, tz::TimeZone};
-use market_model::TimeFrame;
+use market_model::market::TimeFrame;
 use smol_str::{SmolStr, format_smolstr};
 use time::{Date, Month, OffsetDateTime, PrimitiveDateTime, Time, UtcOffset};
 

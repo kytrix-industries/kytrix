@@ -1,6 +1,6 @@
 use serde::{Deserialize, Serialize};
 use smol_str::SmolStr;
-use widget::prelude::{WidgetConfig, WidgetConfigSchemaVersion};
+use widget::persistence::{WidgetConfig, WidgetConfigSchemaVersion};
 
 use crate::ship::ShipTypeFilter;
 

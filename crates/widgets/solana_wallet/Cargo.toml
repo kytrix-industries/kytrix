@@ -21,6 +21,8 @@ widget.workspace = true
 
 [dev-dependencies]
 i18n_locales.workspace = true
-kytrix_model = { workspace = true, features = ["test-support"] }
+proptest.workspace = true
 serde_json.workspace = true
-widget = { workspace = true, features = ["test-support"] }
+
+[lints]
+workspace = true

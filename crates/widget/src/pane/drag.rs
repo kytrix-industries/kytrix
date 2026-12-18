@@ -12,9 +12,9 @@ use ui::{
 
 use crate::{
     contract::DetachPreview,
-    identity::{PaneId, SplitId},
+    identity::SplitId,
     pane::tree::DockZone,
-    persistence::{SplitOrientation, SplitRatio},
+    persistence::{PaneId, SplitOrientation, SplitRatio},
     status::clear_children,
 };
 

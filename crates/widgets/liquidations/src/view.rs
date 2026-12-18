@@ -4,9 +4,9 @@ use std::{
     rc::Rc,
 };
 
-use data_core::{Decimal, UnixMillis};
+use data_core::{decimal::Decimal, time::UnixMillis};
 use i18n::t;
-use market_model::{PositionSide, VenueId};
+use market_model::{market::PositionSide, venue::VenueId};
 use smol_str::{SmolStr, format_smolstr};
 use time::UtcOffset;
 use ui::{

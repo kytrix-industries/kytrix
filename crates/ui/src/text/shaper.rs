@@ -808,6 +808,7 @@ impl TextShaper {
         )
     }
 
+    #[cfg(test)]
     pub(crate) fn insert_fast_table(&mut self, style: &TextStyle, table: Option<FastShaperTable>) {
         self.fast_tables.insert(Self::fast_key(style), table);
     }

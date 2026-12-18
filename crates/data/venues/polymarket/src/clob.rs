@@ -1,10 +1,14 @@
 use ahash::{AHashMap, AHashSet};
-use data_core::{Decimal, UnixMillis};
+use data_core::{decimal::Decimal, time::UnixMillis};
 use market_model::{
-    MarketError, OrderBookLevel, PredictionEventRef, PredictionLegRef, PredictionOrderBook,
-    PredictionPricePoint, PredictionRange, PredictionSeries,
+    error::MarketError,
+    market::OrderBookLevel,
+    prediction::{
+        PredictionEventRef, PredictionLegRef, PredictionOrderBook, PredictionPricePoint,
+        PredictionRange, PredictionSeries,
+    },
 };
-use market_runtime::VenueContext;
+use market_runtime::adapter::VenueContext;
 use serde::{Deserialize, Serialize};
 use smol_str::SmolStr;
 
@@ -20,10 +24,10 @@ const SECS_DAY_1: i64 = 86_400;
 const SECS_WEEK_1: i64 = 604_800;
 
 pub(crate) struct HistoryWindow {
-    pub(crate) fidelity: u32,
-    pub(crate) interval: Option<&'static str>,
-    pub(crate) start_ts: Option<i64>,
-    pub(crate) end_ts: Option<i64>,
+    pub fidelity: u32,
+    pub interval: Option<&'static str>,
+    pub start_ts: Option<i64>,
+    pub end_ts: Option<i64>,
 }
 
 pub(crate) fn history_window(range: PredictionRange, now_secs: i64) -> HistoryWindow {
@@ -98,9 +102,9 @@ struct BatchPricesHistoryResponse {
 #[derive(Deserialize)]
 pub(crate) struct ClobBookLevelDto {
     #[serde(rename = "price")]
-    pub(crate) price: WireNumber,
+    pub price: WireNumber,
     #[serde(rename = "size")]
-    pub(crate) size: WireNumber,
+    pub size: WireNumber,
 }
 
 #[derive(Deserialize)]

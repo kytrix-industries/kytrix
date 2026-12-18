@@ -11,8 +11,13 @@ use std::{
 
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use bytes::{Bytes, BytesMut};
-use config::{InMemorySecretStore, VenueSettings, VenuesSnapshot};
-use data_core::{Decimal, EvmAddress, StreamCloseReason, StreamEvent, StreamState, UnixMillis};
+use config::{hub::VenuesSnapshot, schema::VenueSettings, secret::InMemorySecretStore};
+use data_core::{
+    address::EvmAddress,
+    decimal::Decimal,
+    stream::{StreamCloseReason, StreamEvent, StreamState},
+    time::UnixMillis,
+};
 use flate2::{Compression, write::DeflateEncoder};
 use futures::{SinkExt, StreamExt};
 use http::{Request, Response, StatusCode, header::RETRY_AFTER};
@@ -23,20 +28,27 @@ use hyper::{
 };
 use hyper_util::rt::TokioIo;
 use market_model::{
-    Adjustment, CandleQuery, CapabilityId, HYPERLIQUID_CORE_PERP, HYPERLIQUID_CORE_SPOT,
-    InstrumentKind, ListingKey, ListingStatus, MarketError, PositionSide, PredictionEventRef,
-    PredictionEventsQuery, PredictionLegRef, PredictionMarketRef, PredictionOrderBookUpdate,
-    PredictionRange, QuantityKind, TimeFrame, TradeSide, VenueId, VenueRoute,
+    error::MarketError,
     hyperliquid::{
         HyperliquidFillDirection, HyperliquidOrderKind, HyperliquidTransferDirection,
         HyperliquidWalletUpdate,
     },
+    instrument::{InstrumentKind, ListingKey, ListingStatus, QuantityKind},
+    market::{Adjustment, CandleQuery, PositionSide, TimeFrame, TradeSide},
+    prediction::{
+        PredictionEventRef, PredictionEventsQuery, PredictionLegRef, PredictionMarketRef,
+        PredictionOrderBookUpdate, PredictionRange,
+    },
+    venue::{CapabilityId, HYPERLIQUID_CORE_PERP, HYPERLIQUID_CORE_SPOT, VenueId, VenueRoute},
 };
 use market_runtime::{
-    HyperliquidWalletAdapter, MarketFeedAdapter, PredictionAdapter, ReconnectPolicy, VenueAdapter,
-    VenueContext, WsConnectionPool,
+    adapter::{
+        HyperliquidWalletAdapter, MarketFeedAdapter, PredictionAdapter, VenueAdapter, VenueContext,
+    },
+    ws_pool::{ReconnectPolicy, WsConnectionPool},
 };
 use parking_lot::Mutex;
+use proptest::prelude::*;
 use smol_str::SmolStr;
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
@@ -44,24 +56,28 @@ use tokio::{
     sync::{mpsc, watch},
 };
 use tokio_util::sync::CancellationToken;
-use transport::{TransportError, TransportHub, TransportPolicy};
+use transport::{
+    error::TransportError,
+    hub::{TransportHub, TransportPolicy},
+};
 use yawc::frame::{Frame, OpCode};
 
 use crate::{
-    DEFAULT_HTTP_URL, DEFAULT_WS_URL, HYPERLIQUID_MAX_ORDER_BOOK_DEPTH, HYPERLIQUID_OUTCOME_CORE,
-    HyperliquidAdapter, HyperliquidEndpoints, RateLimitConfig,
+    adapter::HyperliquidAdapter,
     catalog::{
         CatalogIndex, derive_outcome_category, normalize_perp_coin, parse_compact_utc,
         parse_kv_description, resolve_outcome_title, resolve_side_label, substitute_template,
     },
     client::{map_transport_error, register_ws_sub},
     config::{
+        DEFAULT_HTTP_URL, DEFAULT_WS_URL, HYPERLIQUID_MAX_ORDER_BOOK_DEPTH,
+        HYPERLIQUID_OUTCOME_CORE, HyperliquidEndpoints, RateLimitConfig,
         is_valid_outcome_venue_name, is_valid_perp_dex_name, parse_route, timeframe_step_ms,
         timeframe_to_hl,
     },
     rate_limit::RateLimiter,
     wallet::parse_fill_direction,
-    wire::{WireDecimal, WireTradeSide, decode_fast_asset_ctxs, decode_ws_channel},
+    wire::{InfoTypeReq, WireDecimal, WireTradeSide, decode_fast_asset_ctxs, decode_ws_channel},
 };
 
 fn build_venue_ctx(reconnect: ReconnectPolicy) -> VenueContext {
@@ -252,6 +268,18 @@ async fn spawn_mock_ws_server() -> MockWsServer {
     MockWsServer { addr, received, tx }
 }
 
+async fn next_item<T>(stream: &mut data_core::stream::DataStream<T>) -> T {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+    while tokio::time::Instant::now() < deadline {
+        if let Ok(Some(ev)) = tokio::time::timeout(Duration::from_millis(500), stream.recv()).await
+            && let StreamEvent::Item(item) = ev
+        {
+            return item;
+        }
+    }
+    panic!("timed out waiting for stream item");
+}
+
 fn mock_catalog_response(req: &serde_json::Value) -> Option<String> {
     let kind = req.get("type")?.as_str()?;
     let dex = req.get("dex").and_then(|v| v.as_str());
@@ -398,18 +426,18 @@ fn mock_catalog_response(req: &serde_json::Value) -> Option<String> {
 }
 
 #[test]
-fn unit_helpers_config_parsers_and_errors() {
+fn config_and_route_capabilities() {
     let ep = HyperliquidEndpoints::default();
     assert_eq!(ep.info_url.as_str(), DEFAULT_HTTP_URL);
     assert_eq!(ep.ws_url.as_str(), DEFAULT_WS_URL);
-    assert_eq!(ep.clone(), ep);
-    assert!(!format!("{ep:?}").is_empty());
+    assert_eq!(ep.heartbeat_interval, Duration::from_secs(20));
 
     let rl = RateLimitConfig::default();
     assert_eq!(rl.capacity, 1_000);
+    assert_eq!(rl.refill_interval, Duration::from_secs(60));
     assert_eq!(rl.max_retries, 3);
-    assert_eq!(rl, rl);
-    assert!(!format!("{rl:?}").is_empty());
+    assert_eq!(rl.base_retry_delay, Duration::from_millis(250));
+    assert_eq!(rl.max_retry_delay, Duration::from_secs(30));
 
     let adapter = HyperliquidAdapter::default();
     assert_eq!(adapter.venue_id(), VenueId::Hyperliquid);
@@ -472,6 +500,16 @@ fn unit_helpers_config_parsers_and_errors() {
         assert!(timeframe_step_ms(tf) > 0);
     }
     assert!(timeframe_to_hl(TimeFrame::Second1).is_err());
+}
+
+#[test]
+fn cold_catalog_index_resolution_and_outcome_helpers() {
+    let core_perp = VenueRoute::new_static(VenueId::Hyperliquid, HYPERLIQUID_CORE_PERP);
+    let core_spot = VenueRoute::new_static(VenueId::Hyperliquid, HYPERLIQUID_CORE_SPOT);
+    let perp_dex = VenueRoute::new_static(VenueId::Hyperliquid, "perp-dex/xyz");
+    let outcome_core = VenueRoute::new_static(VenueId::Hyperliquid, HYPERLIQUID_OUTCOME_CORE);
+    let outcome_venue = VenueRoute::new_static(VenueId::Hyperliquid, "outcome-venue/out");
+    let bad_venue = VenueRoute::new_static(VenueId::Binance, "spot");
 
     let empty_index = CatalogIndex::default();
     assert!(
@@ -505,7 +543,7 @@ fn unit_helpers_config_parsers_and_errors() {
     );
     assert_eq!(
         empty_index
-            .resolve_wire_coin(&ListingKey::new(perp_dex.clone(), "NVDA/USDC:USDC"))
+            .resolve_wire_coin(&ListingKey::new(perp_dex, "NVDA/USDC:USDC"))
             .unwrap()
             .as_str(),
         "xyz:NVDA"
@@ -521,13 +559,13 @@ fn unit_helpers_config_parsers_and_errors() {
         ListingKey::new(core_perp.clone(), "BTC"),
         ListingKey::new(core_perp.clone(), "BTC/USDT:USDT"),
         ListingKey::new(core_perp.clone(), "/USDC:USDC"),
-        ListingKey::new(core_perp.clone(), "BTC /USDC:USDC"),
+        ListingKey::new(core_perp, "BTC /USDC:USDC"),
         ListingKey::new(core_spot.clone(), "HYPE/USDC#108"),
         ListingKey::new(core_spot.clone(), "PURR"),
-        ListingKey::new(core_spot.clone(), "PURR/"),
-        ListingKey::new(outcome_core.clone(), "BTC > 74456 (Yes)"),
-        ListingKey::new(outcome_venue.clone(), "Team A Wins (Yes)"),
-        ListingKey::new(bad_venue.clone(), "BTC/USDT"),
+        ListingKey::new(core_spot, "PURR/"),
+        ListingKey::new(outcome_core, "BTC > 74456 (Yes)"),
+        ListingKey::new(outcome_venue, "Team A Wins (Yes)"),
+        ListingKey::new(bad_venue, "BTC/USDT"),
     ] {
         assert!(matches!(
             empty_index.resolve_wire_coin(&bad_cold_key),
@@ -600,7 +638,10 @@ fn unit_helpers_config_parsers_and_errors() {
     ] {
         assert!(parse_compact_utc(bad_ts).is_none());
     }
+}
 
+#[test]
+fn wire_dto_parsing_and_malformed_payload_defense() {
     assert_eq!(
         serde_json::from_str::<WireDecimal>(r#""12.34""#).unwrap().0,
         Decimal::new(1234, 2)
@@ -862,10 +903,10 @@ async fn rate_limiter_refill_cancel_and_http_retries() {
     );
 
     let err_500 = adapter
-        .client
+        .client()
         .post_info::<_, serde_json::Value>(
             &ctx,
-            &crate::wire::InfoTypeReq { kind: "perpDexs" },
+            &InfoTypeReq { kind: "perpDexs" },
             2,
             &CancellationToken::new(),
         )
@@ -880,10 +921,10 @@ async fn rate_limiter_refill_cancel_and_http_retries() {
     ));
 
     let err_400 = adapter
-        .client
+        .client()
         .post_info::<_, serde_json::Value>(
             &ctx,
-            &crate::wire::InfoTypeReq { kind: "l2Book" },
+            &InfoTypeReq { kind: "l2Book" },
             2,
             &CancellationToken::new(),
         )
@@ -892,10 +933,10 @@ async fn rate_limiter_refill_cancel_and_http_retries() {
     assert!(matches!(err_400, MarketError::Protocol { .. }));
 
     let err_json = adapter
-        .client
+        .client()
         .post_info::<_, Vec<serde_json::Value>>(
             &ctx,
-            &crate::wire::InfoTypeReq {
+            &InfoTypeReq {
                 kind: "recentTrades",
             },
             2,
@@ -924,10 +965,10 @@ async fn rate_limiter_refill_cancel_and_http_retries() {
         fast_rate_limit(),
     );
     let err_too_large = big_adapter
-        .client
+        .client()
         .post_info::<_, serde_json::Value>(
             &ctx,
-            &crate::wire::InfoTypeReq { kind: "allMids" },
+            &InfoTypeReq { kind: "allMids" },
             2,
             &CancellationToken::new(),
         )
@@ -1057,6 +1098,7 @@ async fn catalog_stage_and_endpoint_error_propagation() {
         .expect("outcome listing");
     assert_eq!(out_listing.settle(), None);
     assert_eq!(out_listing.unified_symbol(), out_listing.key.symbol);
+
     let bad_route = VenueRoute::new_static(VenueId::Binance, "spot");
     let btc = ListingKey::new(perp_route.clone(), "BTC/USDC:USDC");
     let unknown = ListingKey::new(perp_route.clone(), "UNKNOWN");
@@ -1961,6 +2003,80 @@ async fn catalog_market_feed_and_prediction_rest_end_to_end() {
 }
 
 #[tokio::test]
+async fn cold_start_spot_collision_disambiguation_matches_loaded_catalog() {
+    let addr = spawn_http_server(|req| {
+        let kind = req.get("type").and_then(|v| v.as_str()).unwrap_or("");
+        let body = match kind {
+            "meta" => serde_json::json!({ "universe": [] }).to_string(),
+            "perpDexs" => serde_json::json!([null]).to_string(),
+            "outcomeMeta" => serde_json::json!({ "outcomes": [], "questions": [] }).to_string(),
+            "outcomeTemplates" => serde_json::json!({ "templates": [] }).to_string(),
+            "spotMeta" => serde_json::json!({
+                "tokens": [
+                    { "name": "USDC", "szDecimals": 8, "index": 0 },
+                    { "name": "HYPE", "szDecimals": 2, "index": 150 }
+                ],
+                "universe": [
+                    { "tokens": [150, 0], "name": "@107", "index": 107 },
+                    { "tokens": [150, 0], "name": "HYPE/USDC", "index": 108 }
+                ]
+            })
+            .to_string(),
+            "spotMetaAndAssetCtxs" => serde_json::json!([
+                {
+                    "tokens": [
+                        { "name": "USDC", "szDecimals": 8, "index": 0 },
+                        { "name": "HYPE", "szDecimals": 2, "index": 150 }
+                    ],
+                    "universe": [
+                        { "tokens": [150, 0], "name": "@107", "index": 107 },
+                        { "tokens": [150, 0], "name": "HYPE/USDC", "index": 108 }
+                    ]
+                },
+                [
+                    { "coin": "@107", "prevDayPx": "20.0", "markPx": "22.0", "midPx": "22.0" },
+                    { "coin": "HYPE/USDC", "prevDayPx": "20.0", "markPx": "23.0", "midPx": "23.0" }
+                ]
+            ])
+            .to_string(),
+            _ => "[]".to_owned(),
+        };
+        (StatusCode::OK, None, body)
+    })
+    .await;
+
+    let ctx = build_venue_ctx(ReconnectPolicy::default());
+    let adapter = HyperliquidAdapter::with_config(
+        HyperliquidEndpoints {
+            info_url: SmolStr::new(format!("http://{addr}/info")),
+            ws_url: SmolStr::new_static("ws://127.0.0.1:1/ws"),
+            heartbeat_interval: Duration::from_secs(20),
+        },
+        fast_rate_limit(),
+    );
+    let spot_route = VenueRoute::new_static(VenueId::Hyperliquid, HYPERLIQUID_CORE_SPOT);
+
+    let cold_tickers = adapter.all_tickers(&ctx, spot_route.clone()).await.unwrap();
+    let cold_symbols: Vec<&str> = cold_tickers
+        .iter()
+        .map(|t| t.listing.symbol.as_str())
+        .collect();
+    assert_eq!(cold_symbols, vec!["HYPE/USDC", "HYPE/USDC#108"]);
+
+    let loaded = adapter
+        .load_catalog(&ctx, &CancellationToken::new())
+        .await
+        .unwrap();
+    let loaded_symbols: Vec<&str> = loaded
+        .listings
+        .iter()
+        .filter(|l| l.key.route == spot_route)
+        .map(|l| l.key.symbol.as_str())
+        .collect();
+    assert_eq!(loaded_symbols, vec!["HYPE/USDC", "HYPE/USDC#108"]);
+}
+
+#[tokio::test]
 async fn wallet_rest_endpoints_and_funding_since_open() {
     let user = EvmAddress::parse("0x1111111111111111111111111111111111111111").unwrap();
     let other = "0x2222222222222222222222222222222222222222";
@@ -2360,18 +2476,6 @@ async fn wallet_rest_endpoints_and_funding_since_open() {
     assert!(ledger[8].asset.is_none());
 }
 
-async fn next_item<T>(stream: &mut data_core::DataStream<T>) -> T {
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
-    while tokio::time::Instant::now() < deadline {
-        if let Ok(Some(ev)) = tokio::time::timeout(Duration::from_millis(500), stream.recv()).await
-            && let StreamEvent::Item(item) = ev
-        {
-            return item;
-        }
-    }
-    panic!("timed out waiting for stream item");
-}
-
 #[tokio::test]
 async fn websocket_streams_heartbeat_fast_ctxs_tristate_and_gap_clear() {
     let http_addr = spawn_http_server(|req| {
@@ -2753,7 +2857,7 @@ async fn websocket_streams_heartbeat_fast_ctxs_tristate_and_gap_clear() {
         other => panic!("unexpected update: {other:?}"),
     }
 
-    let session = adapter.client.ws_session(&ctx).await.unwrap();
+    let session = adapter.client().ws_session(&ctx).await.unwrap();
     drop(candle_s);
     drop(ob_s);
     drop(trade_s);
@@ -2779,76 +2883,85 @@ async fn websocket_streams_heartbeat_fast_ctxs_tristate_and_gap_clear() {
     assert!(saw_closed);
 }
 
-#[tokio::test]
-async fn cold_start_spot_collision_disambiguation_matches_loaded_catalog() {
-    let addr = spawn_http_server(|req| {
-        let kind = req.get("type").and_then(|v| v.as_str()).unwrap_or("");
-        let body = match kind {
-            "meta" => serde_json::json!({ "universe": [] }).to_string(),
-            "perpDexs" => serde_json::json!([null]).to_string(),
-            "outcomeMeta" => serde_json::json!({ "outcomes": [], "questions": [] }).to_string(),
-            "outcomeTemplates" => serde_json::json!({ "templates": [] }).to_string(),
-            "spotMeta" => serde_json::json!({
-                "tokens": [
-                    { "name": "USDC", "szDecimals": 8, "index": 0 },
-                    { "name": "HYPE", "szDecimals": 2, "index": 150 }
-                ],
-                "universe": [
-                    { "tokens": [150, 0], "name": "@107", "index": 107 },
-                    { "tokens": [150, 0], "name": "HYPE/USDC", "index": 108 }
-                ]
-            })
-            .to_string(),
-            "spotMetaAndAssetCtxs" => serde_json::json!([
-                {
-                    "tokens": [
-                        { "name": "USDC", "szDecimals": 8, "index": 0 },
-                        { "name": "HYPE", "szDecimals": 2, "index": 150 }
-                    ],
-                    "universe": [
-                        { "tokens": [150, 0], "name": "@107", "index": 107 },
-                        { "tokens": [150, 0], "name": "HYPE/USDC", "index": 108 }
-                    ]
-                },
-                [
-                    { "coin": "@107", "prevDayPx": "20.0", "markPx": "22.0", "midPx": "22.0" },
-                    { "coin": "HYPE/USDC", "prevDayPx": "20.0", "markPx": "23.0", "midPx": "23.0" }
-                ]
-            ])
-            .to_string(),
-            _ => "[]".to_owned(),
+proptest! {
+    #[test]
+    fn prop_wire_decimal_and_compact_utc_invariants(
+        mantissa in -10_000_000_000i64..=10_000_000_000i64,
+        scale in 0u32..=8u32,
+        year in 1970i64..=2100i64,
+        month in 1u32..=12u32,
+        day in 1u32..=28u32,
+        hour in 0u32..=23u32,
+        minute in 0u32..=59u32,
+    ) {
+        let dec = Decimal::new(mantissa, scale);
+        let json = format!("\"{dec}\"");
+        let parsed: WireDecimal = serde_json::from_str(&json).unwrap();
+        prop_assert_eq!(parsed.0, dec);
+
+        let compact = format!("{year:04}{month:02}{day:02}-{hour:02}{minute:02}");
+        let ts = parse_compact_utc(&compact);
+        prop_assert!(ts.is_some());
+        prop_assert!(ts.unwrap().as_i64() >= 0);
+    }
+
+    #[test]
+    fn prop_cold_catalog_roundtrip_invariants(
+        base in "[A-Z]{2,8}",
+        quote in "[A-Z]{2,6}",
+        dex in "[a-z]{2,4}",
+    ) {
+        let index = CatalogIndex::default();
+        let perp_route = VenueRoute::new_static(VenueId::Hyperliquid, HYPERLIQUID_CORE_PERP);
+        let spot_route = VenueRoute::new_static(VenueId::Hyperliquid, HYPERLIQUID_CORE_SPOT);
+        let dex_route = VenueRoute::new(VenueId::Hyperliquid, SmolStr::new(format!("perp-dex/{dex}")));
+
+        let perp_listing = index.resolve_listing_for_coin(&base, std::slice::from_ref(&perp_route)).unwrap();
+        let perp_wire = index.resolve_wire_coin(&perp_listing).unwrap();
+        prop_assert_eq!(perp_wire.as_str(), base.as_str());
+
+        let dex_coin = format!("{dex}:{base}");
+        let dex_listing = index.resolve_listing_for_coin(&dex_coin, std::slice::from_ref(&dex_route)).unwrap();
+        let dex_wire = index.resolve_wire_coin(&dex_listing).unwrap();
+        prop_assert_eq!(dex_wire.as_str(), dex_coin.as_str());
+
+        let spot_coin = format!("{base}/{quote}");
+        let spot_listing = index.resolve_listing_for_coin(&spot_coin, std::slice::from_ref(&spot_route)).unwrap();
+        let spot_wire = index.resolve_wire_coin(&spot_listing).unwrap();
+        prop_assert_eq!(spot_wire.as_str(), spot_coin.as_str());
+    }
+
+    #[test]
+    fn prop_template_substitution_and_rate_limiter_invariants(
+        key in "[a-z]{1,6}",
+        val in "[A-Za-z0-9 ]{1,12}",
+        attempt in 0u32..32u32,
+        retry_after_secs in 0u64..120u64,
+        arbitrary in ".*",
+    ) {
+        let desc = format!("{key}:{val}");
+        let kv = parse_kv_description(&desc);
+        let rendered = substitute_template(&format!("{{{key}}}"), &kv);
+        let expected = if val.trim().is_empty() {
+            format!("{{{key}}}")
+        } else {
+            val.trim().to_owned()
         };
-        (StatusCode::OK, None, body)
-    })
-    .await;
+        prop_assert_eq!(rendered.as_str(), expected.as_str());
+        let _ = parse_compact_utc(&arbitrary);
 
-    let ctx = build_venue_ctx(ReconnectPolicy::default());
-    let adapter = HyperliquidAdapter::with_config(
-        HyperliquidEndpoints {
-            info_url: SmolStr::new(format!("http://{addr}/info")),
-            ws_url: SmolStr::new_static("ws://127.0.0.1:1/ws"),
-            heartbeat_interval: Duration::from_secs(20),
-        },
-        fast_rate_limit(),
-    );
-    let spot_route = VenueRoute::new_static(VenueId::Hyperliquid, HYPERLIQUID_CORE_SPOT);
-
-    let cold_tickers = adapter.all_tickers(&ctx, spot_route.clone()).await.unwrap();
-    let cold_symbols: Vec<&str> = cold_tickers
-        .iter()
-        .map(|t| t.listing.symbol.as_str())
-        .collect();
-    assert_eq!(cold_symbols, vec!["HYPE/USDC", "HYPE/USDC#108"]);
-
-    let loaded = adapter
-        .load_catalog(&ctx, &CancellationToken::new())
-        .await
-        .unwrap();
-    let loaded_symbols: Vec<&str> = loaded
-        .listings
-        .iter()
-        .filter(|l| l.key.route == spot_route)
-        .map(|l| l.key.symbol.as_str())
-        .collect();
-    assert_eq!(loaded_symbols, vec!["HYPE/USDC", "HYPE/USDC#108"]);
+        let max_delay = Duration::from_secs(30);
+        let limiter = RateLimiter::new(RateLimitConfig {
+            capacity: 100,
+            refill_interval: Duration::from_secs(1),
+            max_retries: 3,
+            base_retry_delay: Duration::from_millis(25),
+            max_retry_delay: max_delay,
+        });
+        let backoff = limiter.retry_delay(attempt, None);
+        prop_assert!(backoff <= max_delay);
+        let header = retry_after_secs.to_string();
+        let header_delay = limiter.retry_delay(attempt, Some(&header));
+        prop_assert_eq!(header_delay, Duration::from_secs(retry_after_secs).min(max_delay));
+    }
 }

@@ -1,19 +1,28 @@
 use std::hint::black_box;
 
 use criterion::{Criterion, criterion_group, criterion_main};
-use data_core::{Decimal, UnixMillis, parse_decimal};
+use data_core::{
+    decimal::{Decimal, parse_decimal},
+    time::UnixMillis,
+};
 use market_model::{
-    BINANCE_USD_M_PERP, CapabilityId, CapabilitySet, CatalogSnapshot, ForceOrder, Instrument,
-    ListingInfo, ListingKey, ListingStatus, OKX_SWAP, PositionSide, QuantityKind, ScopeDescriptor,
-    VenueId, VenueRoute,
+    instrument::{
+        CatalogSnapshot, Instrument, ListingInfo, ListingKey, ListingStatus, QuantityKind,
+    },
+    market::{ForceOrder, PositionSide},
+    venue::{
+        BINANCE_USD_M_PERP, CapabilityId, CapabilitySet, OKX_SWAP, ScopeDescriptor, VenueId,
+        VenueRoute,
+    },
 };
 use smol_str::{SmolStr, format_smolstr};
 use time::UtcOffset;
 use widget_liquidations::{
-    LiquidationTier, LiquidationsEngine, MAX_RAW_ORDERS, MinNotionalFilter, RawOrder,
-    StatsTimeWindow, StreamLane, SymbolPickerModel, SymbolPickerSide,
+    config::{MinNotionalFilter, StatsTimeWindow},
+    engine::{LiquidationTier, LiquidationsEngine, MAX_RAW_ORDERS, RawOrder, StreamLane},
     flash::{FlashCandidate, FlashReconcileFlags, LiquidationsFlashTracker},
     format::{format_time_ms, format_usd_notional_compact},
+    symbol_picker::{SymbolPickerModel, SymbolPickerSide},
 };
 
 fn dec(s: &str) -> Decimal {

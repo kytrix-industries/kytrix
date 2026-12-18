@@ -26,4 +26,8 @@ url.workspace = true
 futures.workspace = true
 hyper = { workspace = true, features = ["http1", "server"] }
 hyper-util = { workspace = true, features = ["tokio"] }
+proptest.workspace = true
 yawc = { workspace = true, features = ["reqwest"] }
+
+[lints]
+workspace = true

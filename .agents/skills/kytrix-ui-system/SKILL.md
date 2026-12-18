@@ -5,12 +5,12 @@ description: >-
   typography, layout, overlay, control, pane, modal, or shell element across crates/ui,
   crates/widget, crates/widgets/*, and crates/kytrix. Enforces Kytrix's dark-only UI Design
   System Constitution (docs/ui/00..05), token discipline, closed 7-type overlay suite, control
-  and feedback selection rules, zero-comment hygiene, and cargo xtask ui-audit gates.
+  and feedback selection rules, zero-comment hygiene, and cargo xtask audit / verify gates.
 ---
 
 # Kytrix UI Design System Skill
 
-Follow `docs/ui/00-constitution.md` through `docs/ui/05-shell-and-panes.md` whenever building or modifying UI in Kytrix. Never introduce bare `Color::*`, bare font sizes/families, bare `px(...)` radii, `Density`/`UiDensity`, custom overlays, or comments in `.rs` files.
+Follow `docs/ui/00-constitution.md` through `docs/ui/05-shell-and-panes.md` and `docs/testing/00-constitution.md` whenever building, testing, or modifying UI in Kytrix. Never introduce bare `Color::*`, bare font sizes/families, bare `px(...)` radii, `Density`/`UiDensity`, custom overlays, test-only Cargo features, production `pub fn verify_*` helpers, or comments in `.rs` / `.metal` files. When writing widget or shell tests, use `widget::headless::WidgetHarness`, `kytrix_model::memory::InMemoryKytrixHub`, and `market_model::memory::InMemoryMarketHub`.
 
 ---
 
@@ -129,24 +129,25 @@ Follow `docs/ui/00-constitution.md` through `docs/ui/05-shell-and-panes.md` when
 
 ---
 
-## 5. Banned Patterns (`cargo xtask ui-audit`) & Verification Commands
+## 5. Banned Patterns (`cargo xtask audit`) & Verification Commands
 
-Upper production crates (`widget`, `widget_registry`, `widgets/*`, `kytrix`) fail `cargo xtask ui-audit` on ANY occurrence of:
+Upper production crates (`widget`, `widget_registry`, `widgets/*`, `kytrix`) fail `cargo xtask audit` on ANY occurrence of:
 - `Color::hex(`, `Color::rgb8(`, `Color::rgba8(`, `Color::srgb(`, `Color::from_linear(`
 - `.font_size =`, `.with_size(`, `.font_family =`, `TextStyle::default()`
 - `.with_radius(px(`, `CornerRadii::all(px(`, `CornerRadii::new(px(`
 - `GlassOverlay`, `open_popup`, `open_owned_popup`, `set_popup_root`, `set_focus_trap`, `set_z_index`, `.z_index(`, `mono_ts`, `Density`, `UiDensity`, any `hover_card.rs` in `crates/widgets/*`, `mount_dropdown_trigger`, `mount_dropdown_list`, `mount_secret_field`, `mount_save_error_dialog`
 - `always_visible`, `always_show_scrollbar`, `scrollbar_width`, and raw `.enable_scroll(..., ScrollAxes::Vertical | ScrollAxes::Both)` (`upper-raw-vertical-scroll`; `ScrollAxes::Horizontal` remains allowed)
-- Any comment in any `.rs` file, any `#[cfg(test` inside `crates/ui/src/**`, any `[features]` in `crates/ui/Cargo.toml`, or unauthorized `.svg` includes.
+- Any comment in any `.rs` or `.metal` file, any test-only Cargo feature (`workspace-no-test-features`), any production `pub fn verify_*` (`no-prod-verify-fns`), any inline `#[cfg(test)] mod ... { ... }` or test outside `*_tests.rs` / `tests.rs` (`src-test-module-hygiene`), any `*_ffi.rs` outside allowlist or `> 150` non-empty lines (`ffi-shell-bounds`), `> 1` regular integration test entry per crate (`single-integration-entry`), any `[features]` in `crates/ui/Cargo.toml`, or unauthorized `.svg` includes.
 
 ### Required Verification Commands
 
 ```bash
 cargo +nightly fmt --all -- --check
+cargo xtask audit
 cargo +nightly clippy --workspace --all-targets -- -D warnings
-cargo xtask ui-audit
-cargo xtask coverage --crate ui
 cargo test --workspace
+cargo xtask coverage --crate ui
 cargo xtask perf-gate
+cargo xtask verify --fast
 cargo run -p ui --example showroom -- --export-dir target/showroom # exports showroom_{1.0x,1.25x,1.5x,1.75x,2.0x}.png
 ```

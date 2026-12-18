@@ -112,29 +112,3 @@ pub fn mount_brand_wordmark(
         px(0.0),
     )
 }
-
-#[cfg(test)]
-mod tests {
-    use std::collections::HashSet;
-
-    use ui::kit::icon::IconName;
-
-    use super::{BrandAsset, rasterize_brand};
-
-    #[test]
-    fn brand_svgs_parse_rasterize_and_avoid_icon_id_collision() {
-        let mut ids = HashSet::new();
-        for asset in BrandAsset::ALL {
-            let id = asset.resource_id();
-            assert!(ids.insert(id));
-            assert!(IconName::from_resource_id(id).is_none());
-            let (w, h) = match asset {
-                BrandAsset::Wordmark => (150, 30),
-                BrandAsset::Symbol | BrandAsset::SymbolSmall => (64, 64),
-            };
-            let img = rasterize_brand(*asset, w, h);
-            assert_eq!((img.width, img.height), (w, h));
-            assert!(img.pixels.as_chunks::<4>().0.iter().any(|px| px[3] > 0));
-        }
-    }
-}

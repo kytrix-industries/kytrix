@@ -1,9 +1,16 @@
 use std::sync::Arc;
 
-use data_core::{Decimal, UnixMillis, format_decimal_places};
+use data_core::{
+    decimal::{Decimal, format_decimal_places},
+    time::UnixMillis,
+};
 use market_model::{
-    Candle, CapabilityId, LongShortRatioPoint, MarketError, OpenInterestPoint, StatisticsTimeFrame,
-    TakerVolumePoint, TimeFrame,
+    error::MarketError,
+    market::{
+        Candle, LongShortRatioPoint, OpenInterestPoint, StatisticsTimeFrame, TakerVolumePoint,
+        TimeFrame,
+    },
+    venue::CapabilityId,
 };
 use smol_str::{SmolStr, format_smolstr};
 use time::{OffsetDateTime, UtcOffset};

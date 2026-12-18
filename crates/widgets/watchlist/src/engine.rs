@@ -1,10 +1,13 @@
 use std::cmp::Ordering;
 
 use ahash::{AHashMap, AHashSet};
-use data_core::{Decimal, StreamState};
+use data_core::{decimal::Decimal, stream::StreamState};
 use i18n::t;
 use market_model::{
-    CapabilityId, CatalogSnapshot, InstrumentKind, ListingKey, MarketError, Ticker,
+    error::MarketError,
+    instrument::{CatalogSnapshot, InstrumentKind, ListingKey},
+    market::Ticker,
+    venue::CapabilityId,
 };
 use smol_str::{SmolStr, format_smolstr};
 use thiserror::Error;

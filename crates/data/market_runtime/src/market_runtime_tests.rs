@@ -1,4 +1,5 @@
 use std::{
+    collections::{BTreeMap, VecDeque},
     net::SocketAddr,
     sync::{
         Arc,
@@ -8,44 +9,65 @@ use std::{
 };
 
 use bytes::Bytes;
-use config::{InMemorySecretStore, VenueSettings, VenuesSnapshot};
+use config::{hub::VenuesSnapshot, schema::VenueSettings, secret::InMemorySecretStore};
 use data_core::{
-    BoxFuture, DataStream, Decimal, EvmAddress, StreamCloseReason, StreamEvent, StreamState,
-    UnixMillis, data_stream_channel,
+    address::EvmAddress,
+    decimal::Decimal,
+    download::BoxFuture,
+    stream::{
+        DataStream, StreamCloseReason, StreamEvent, StreamProducer, StreamState,
+        data_stream_channel,
+    },
+    time::UnixMillis,
+    ws_metrics::{WsConnectionMetrics, WsConnectionState},
 };
 use futures::{SinkExt, StreamExt};
 use http::{HeaderMap, Request};
 use hyper::{body::Incoming, server::conn::http1, service::service_fn};
 use hyper_util::rt::TokioIo;
 use market_model::{
-    Adjustment, BINANCE_SPOT, Candle, CandleQuery, CapabilityId, CapabilitySet, CatalogReader,
-    ForceOrder, HyperliquidWalletSource, Instrument, ListingInfo, ListingKey, ListingStatus,
-    LongShortRatioPoint, MarketDataSource, MarketError, MarketTrade, OpenInterestPoint,
-    OrderBookSnapshot, OrderBookUpdate, PredictionEventDetail, PredictionEventRef,
-    PredictionEventsPage, PredictionEventsQuery, PredictionLegRef, PredictionMarketRef,
-    PredictionOrderBook, PredictionOrderBookUpdate, PredictionRange, PredictionSeries,
-    QuantityKind, ScopeDescriptor, StatisticsTimeFrame, StatsQuery, TakerVolumePoint, Ticker,
-    TimeFrame, VenueDirectory, VenueId, VenueLoadState, VenueRoute,
+    error::{MarketError, VenueLoadState},
     hyperliquid::{
         HyperliquidHistoricalOrder, HyperliquidLedgerEvent, HyperliquidOpenOrder,
         HyperliquidPerpetualState, HyperliquidSpotPair, HyperliquidSpotState, HyperliquidUserFill,
         HyperliquidWalletUpdate,
     },
+    instrument::{Instrument, ListingInfo, ListingKey, ListingStatus, QuantityKind},
+    market::{
+        Adjustment, Candle, CandleQuery, ForceOrder, LongShortRatioPoint, MarketTrade,
+        OpenInterestPoint, OrderBookLevel, OrderBookSnapshot, OrderBookUpdate, StatisticsTimeFrame,
+        StatsQuery, TakerVolumePoint, Ticker, TimeFrame,
+    },
+    ports::{CatalogReader, HyperliquidWalletSource, MarketDataSource, VenueDirectory},
+    prediction::{
+        PredictionEventDetail, PredictionEventRef, PredictionEventsPage, PredictionEventsQuery,
+        PredictionLegRef, PredictionMarketRef, PredictionOrderBook, PredictionOrderBookUpdate,
+        PredictionRange, PredictionSeries,
+    },
+    venue::{BINANCE_SPOT, CapabilityId, CapabilitySet, ScopeDescriptor, VenueId, VenueRoute},
 };
+use parking_lot::Mutex;
+use proptest::prelude::*;
 use smol_str::SmolStr;
 use tokio::{net::TcpListener, sync::watch};
 use tokio_util::sync::CancellationToken;
 use transport::{
-    ProxyRule, ProxyTable, ResolvedProxy, RouteKey, SystemProxyProvider, TransportError,
-    TransportHub, TransportPolicy, WsMessage,
+    error::TransportError,
+    hub::{TransportHub, TransportPolicy},
+    proxy::router::{ProxyRule, ProxyTable, ResolvedProxy, RouteKey, SystemProxyProvider},
+    ws::WsMessage,
 };
 use url::Url;
 use yawc::frame::{Frame, OpCode};
 
 use crate::{
-    CatalogStore, HeartbeatSpec, HyperliquidWalletAdapter, LoadedCatalog, MarketFeedAdapter,
-    MarketHub, PerpStatsAdapter, PredictionAdapter, ReconnectPolicy, VenueAdapter, VenueContext,
-    WsConnKey, WsConnectionPool, ws_pool::map_transport_error,
+    adapter::{
+        HyperliquidWalletAdapter, LoadedCatalog, MarketFeedAdapter, PerpStatsAdapter,
+        PredictionAdapter, VenueAdapter, VenueContext,
+    },
+    catalog::CatalogStore,
+    hub::MarketHub,
+    ws_pool::{HeartbeatSpec, ReconnectPolicy, WsConnKey, WsConnectionPool, map_transport_error},
 };
 
 struct StubSysProxy(AtomicU64);
@@ -60,11 +82,77 @@ impl SystemProxyProvider for StubSysProxy {
     }
 }
 
+struct StubOrderBookFeed {
+    snapshots: Mutex<VecDeque<Result<OrderBookSnapshot, MarketError>>>,
+    next_stream: Mutex<Option<DataStream<OrderBookUpdate>>>,
+}
+
+impl StubOrderBookFeed {
+    fn new() -> Self {
+        Self {
+            snapshots: Mutex::new(VecDeque::new()),
+            next_stream: Mutex::new(None),
+        }
+    }
+
+    fn push_snapshot(&self, snap: Result<OrderBookSnapshot, MarketError>) {
+        self.snapshots.lock().push_back(snap);
+    }
+
+    fn set_stream(&self, stream: DataStream<OrderBookUpdate>) {
+        *self.next_stream.lock() = Some(stream);
+    }
+}
+
 struct FullStubAdapter {
     id: VenueId,
     fail_load: AtomicBool,
     delay_load: AtomicBool,
+    load_count: AtomicU32,
     support_feeds: bool,
+    ob_feed: StubOrderBookFeed,
+}
+
+impl FullStubAdapter {
+    fn new(id: VenueId, support_feeds: bool) -> Self {
+        Self {
+            id,
+            fail_load: AtomicBool::new(false),
+            delay_load: AtomicBool::new(false),
+            load_count: AtomicU32::new(0),
+            support_feeds,
+            ob_feed: StubOrderBookFeed::new(),
+        }
+    }
+}
+
+fn sample_loaded_catalog(venue: VenueId, base: &'static str) -> LoadedCatalog {
+    let route = VenueRoute::new_static(venue, BINANCE_SPOT);
+    let instrument = Instrument::Spot {
+        base: SmolStr::new_static(base),
+        quote: SmolStr::new_static("USDT"),
+        disambiguator: None,
+    };
+    let key = instrument.listing_key(route.clone());
+    LoadedCatalog {
+        scopes: vec![ScopeDescriptor {
+            route,
+            capabilities: CapabilitySet::bit(CapabilityId::Candlesticks),
+            has_catalog: true,
+        }],
+        listings: vec![ListingInfo {
+            key,
+            instrument,
+            status: ListingStatus::Trading,
+            description: None,
+            native_symbol: SmolStr::new_static("BTCUSDT"),
+            price_tick: Decimal::new(1, 2),
+            qty_step: Decimal::new(1, 4),
+            contract_size: None,
+            quantity_kind: QuantityKind::BaseUnits,
+            capabilities: CapabilitySet::bit(CapabilityId::Candlesticks),
+        }],
+    }
 }
 
 impl VenueAdapter for FullStubAdapter {
@@ -77,6 +165,7 @@ impl VenueAdapter for FullStubAdapter {
         _ctx: &'a VenueContext,
         cancel: &'a CancellationToken,
     ) -> BoxFuture<'a, Result<LoadedCatalog, MarketError>> {
+        self.load_count.fetch_add(1, Ordering::Relaxed);
         let fail = self.fail_load.load(Ordering::Relaxed);
         let delay = self.delay_load.load(Ordering::Relaxed);
         let venue = self.id;
@@ -90,32 +179,7 @@ impl VenueAdapter for FullStubAdapter {
             if fail {
                 return Err(MarketError::Timeout);
             }
-            let route = VenueRoute::new_static(venue, BINANCE_SPOT);
-            let instrument = Instrument::Spot {
-                base: SmolStr::new_static("BTC"),
-                quote: SmolStr::new_static("USDT"),
-                disambiguator: None,
-            };
-            let key = instrument.listing_key(route.clone());
-            Ok(LoadedCatalog {
-                scopes: vec![ScopeDescriptor {
-                    route,
-                    capabilities: CapabilitySet::bit(CapabilityId::Candlesticks),
-                    has_catalog: true,
-                }],
-                listings: vec![ListingInfo {
-                    key,
-                    instrument,
-                    status: ListingStatus::Trading,
-                    description: None,
-                    native_symbol: SmolStr::new_static("BTCUSDT"),
-                    price_tick: Decimal::new(1, 2),
-                    qty_step: Decimal::new(1, 4),
-                    contract_size: None,
-                    quantity_kind: QuantityKind::BaseUnits,
-                    capabilities: CapabilitySet::bit(CapabilityId::Candlesticks),
-                }],
-            })
+            Ok(sample_loaded_catalog(venue, "BTC"))
         })
     }
 
@@ -173,14 +237,18 @@ impl MarketFeedAdapter for FullStubAdapter {
         listing: ListingKey,
         _depth: u16,
     ) -> BoxFuture<'a, Result<OrderBookSnapshot, MarketError>> {
+        let queued = self.ob_feed.snapshots.lock().pop_front();
         Box::pin(async move {
-            Ok(OrderBookSnapshot {
-                listing,
-                sequence: 1,
-                timestamp: UnixMillis::ZERO,
-                bids: Vec::new(),
-                asks: Vec::new(),
-            })
+            match queued {
+                Some(res) => res,
+                None => Ok(OrderBookSnapshot {
+                    listing,
+                    sequence: 1,
+                    timestamp: UnixMillis::ZERO,
+                    bids: Vec::new(),
+                    asks: Vec::new(),
+                }),
+            }
         })
     }
 
@@ -190,7 +258,8 @@ impl MarketFeedAdapter for FullStubAdapter {
         _listing: ListingKey,
         _depth: u16,
     ) -> BoxFuture<'a, Result<DataStream<OrderBookUpdate>, MarketError>> {
-        Box::pin(async { Ok(data_stream_channel(4).1) })
+        let queued = self.ob_feed.next_stream.lock().take();
+        Box::pin(async move { Ok(queued.unwrap_or_else(|| data_stream_channel(4).1)) })
     }
 
     fn trades<'a>(
@@ -541,47 +610,178 @@ async fn spawn_ws_server(
     addr
 }
 
+fn plaintext_transport(sys_fp: u64) -> (Arc<TransportHub>, Arc<StubSysProxy>) {
+    let sys = Arc::new(StubSysProxy(AtomicU64::new(sys_fp)));
+    let transport = Arc::new(TransportHub::with_system_proxy(
+        TransportPolicy {
+            allow_plaintext: true,
+            ..TransportPolicy::default()
+        },
+        ProxyTable::default().with_default(ProxyRule::System),
+        sys.clone(),
+    ));
+    (transport, sys)
+}
+
+async fn wait_watch<T>(
+    rx: &mut watch::Receiver<T>,
+    timeout: Duration,
+    mut pred: impl FnMut(&T) -> bool,
+) {
+    let res = tokio::time::timeout(timeout, async {
+        loop {
+            if pred(&rx.borrow_and_update()) {
+                return;
+            }
+            if rx.changed().await.is_err() {
+                break;
+            }
+        }
+    })
+    .await;
+    assert!(res.is_ok(), "timed out waiting for watch condition");
+}
+
+async fn wait_cond(timeout: Duration, mut pred: impl FnMut() -> bool) {
+    let deadline = tokio::time::Instant::now() + timeout;
+    loop {
+        if pred() {
+            return;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "timed out waiting for condition"
+        );
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+struct BookState {
+    sequence: u64,
+    bids: BTreeMap<Decimal, Decimal>,
+    asks: BTreeMap<Decimal, Decimal>,
+}
+
+impl BookState {
+    fn from_snapshot(snap: OrderBookSnapshot) -> Self {
+        let mut bids = BTreeMap::new();
+        for lvl in snap.bids {
+            if lvl.quantity > Decimal::ZERO {
+                bids.insert(lvl.price, lvl.quantity);
+            }
+        }
+        let mut asks = BTreeMap::new();
+        for lvl in snap.asks {
+            if lvl.quantity > Decimal::ZERO {
+                asks.insert(lvl.price, lvl.quantity);
+            }
+        }
+        Self {
+            sequence: snap.sequence,
+            bids,
+            asks,
+        }
+    }
+
+    fn apply_levels(book: &mut BTreeMap<Decimal, Decimal>, levels: &[OrderBookLevel]) {
+        for lvl in levels {
+            if lvl.quantity <= Decimal::ZERO {
+                book.remove(&lvl.price);
+            } else {
+                book.insert(lvl.price, lvl.quantity);
+            }
+        }
+    }
+
+    fn apply_update(&mut self, update: &OrderBookUpdate) -> Result<bool, ()> {
+        if update.is_snapshot {
+            self.bids.clear();
+            self.asks.clear();
+            Self::apply_levels(&mut self.bids, &update.bids);
+            Self::apply_levels(&mut self.asks, &update.asks);
+            self.sequence = update.last_sequence;
+            return Ok(true);
+        }
+        if update.last_sequence <= self.sequence {
+            return Ok(false);
+        }
+        let contiguous = match update.previous_sequence {
+            Some(prev) => prev == self.sequence,
+            None => update.first_sequence <= self.sequence.saturating_add(1),
+        };
+        if !contiguous {
+            return Err(());
+        }
+        Self::apply_levels(&mut self.bids, &update.bids);
+        Self::apply_levels(&mut self.asks, &update.asks);
+        self.sequence = update.last_sequence;
+        Ok(true)
+    }
+
+    fn sorted_bids_desc(&self) -> Vec<OrderBookLevel> {
+        self.bids
+            .iter()
+            .rev()
+            .map(|(&price, &quantity)| OrderBookLevel { price, quantity })
+            .collect()
+    }
+
+    fn sorted_asks_asc(&self) -> Vec<OrderBookLevel> {
+        self.asks
+            .iter()
+            .map(|(&price, &quantity)| OrderBookLevel { price, quantity })
+            .collect()
+    }
+}
+
 #[test]
-fn catalog_store_and_reconnect_policy() {
+fn catalog_store_lock_free_arcswap_and_canonical_ordering() {
     let store = CatalogStore::default();
     let gen_rx = store.subscribe_generation();
     assert_eq!(*gen_rx.borrow(), 1);
     assert_eq!(store.snapshot().generation(), 1);
-
-    let route = VenueRoute::new_static(VenueId::Binance, BINANCE_SPOT);
-    let instrument = Instrument::Spot {
-        base: SmolStr::new_static("BTC"),
-        quote: SmolStr::new_static("USDT"),
-        disambiguator: None,
-    };
-    let loaded = LoadedCatalog {
-        scopes: vec![ScopeDescriptor {
-            route: route.clone(),
-            capabilities: CapabilitySet::bit(CapabilityId::Candlesticks),
-            has_catalog: true,
-        }],
-        listings: vec![ListingInfo {
-            key: instrument.listing_key(route),
-            instrument,
-            status: ListingStatus::Trading,
-            description: None,
-            native_symbol: SmolStr::new_static("BTCUSDT"),
-            price_tick: Decimal::new(1, 2),
-            qty_step: Decimal::new(1, 4),
-            contract_size: None,
-            quantity_kind: QuantityKind::BaseUnits,
-            capabilities: CapabilitySet::bit(CapabilityId::Candlesticks),
-        }],
-    };
-    let g2 = store.replace_venue(VenueId::Binance, loaded.clone());
-    assert_eq!(g2, 2);
-    assert_eq!(store.snapshot().listings().len(), 1);
-    let g3 = store.remove_venue(VenueId::Binance);
-    assert_eq!(g3, 3);
     assert!(store.snapshot().listings().is_empty());
-    assert!(!format!("{loaded:?}").is_empty());
-    assert_eq!(LoadedCatalog::default().listings.len(), 0);
+    assert!(LoadedCatalog::default().listings.is_empty());
 
+    let snap_v1 = store.snapshot();
+    let g2 = store.replace_venue(
+        VenueId::Polymarket,
+        sample_loaded_catalog(VenueId::Polymarket, "POLY"),
+    );
+    assert_eq!(g2, 2);
+    assert_eq!(*gen_rx.borrow(), 2);
+    assert!(snap_v1.listings().is_empty());
+
+    let g3 = store.replace_venue(
+        VenueId::Binance,
+        sample_loaded_catalog(VenueId::Binance, "BTC"),
+    );
+    assert_eq!(g3, 3);
+    let snap_v3 = store.snapshot();
+    assert_eq!(snap_v3.generation(), 3);
+    assert_eq!(snap_v3.listings().len(), 2);
+    assert_eq!(snap_v3.listings()[0].key.route.venue, VenueId::Binance);
+    assert_eq!(snap_v3.listings()[1].key.route.venue, VenueId::Polymarket);
+    assert_eq!(snap_v3.scopes()[0].route.venue, VenueId::Binance);
+    assert_eq!(snap_v3.scopes()[1].route.venue, VenueId::Polymarket);
+
+    let g4 = store.remove_venue(VenueId::Binance);
+    assert_eq!(g4, 4);
+    assert_eq!(snap_v3.listings().len(), 2);
+    assert_eq!(store.snapshot().listings().len(), 1);
+    assert_eq!(
+        store.snapshot().listings()[0].key.route.venue,
+        VenueId::Polymarket
+    );
+
+    let g5 = store.remove_venue(VenueId::Polymarket);
+    assert_eq!(g5, 5);
+    assert!(store.snapshot().listings().is_empty());
+}
+
+#[test]
+fn reconnect_policy_and_transport_error_mapping() {
     let default_policy = ReconnectPolicy::default();
     assert_eq!(
         default_policy.delay_for_attempt(0),
@@ -599,10 +799,12 @@ fn catalog_store_and_reconnect_policy() {
         max_delay: Duration::from_millis(40),
         max_attempts: Some(2),
     };
+    assert_eq!(bounded.delay_for_attempt(0), Duration::from_millis(10));
+    assert_eq!(bounded.delay_for_attempt(1), Duration::from_millis(20));
+    assert_eq!(bounded.delay_for_attempt(2), Duration::from_millis(40));
+    assert!(bounded.allows_attempt(0));
     assert!(bounded.allows_attempt(1));
     assert!(!bounded.allows_attempt(2));
-    assert_eq!(bounded, bounded);
-    assert!(!format!("{bounded:?}").is_empty());
 
     assert_eq!(
         map_transport_error(TransportError::Cancelled),
@@ -628,7 +830,139 @@ fn catalog_store_and_reconnect_policy() {
 }
 
 #[tokio::test]
-async fn ws_connection_pool_singleflight_reconnect_heartbeat_and_invalidation() {
+async fn ws_pool_singleflight_dedup_and_concurrent_subscriber_fanout() {
+    let rt = tokio::runtime::Handle::try_current().unwrap();
+    let conns = Arc::new(AtomicU32::new(0));
+    let fail_dial_on = Arc::new(AtomicU32::new(0));
+    let drop_first = Arc::new(AtomicBool::new(false));
+    let addr = spawn_ws_server(
+        Arc::clone(&conns),
+        Arc::clone(&fail_dial_on),
+        Arc::clone(&drop_first),
+    )
+    .await;
+
+    let (transport, _) = plaintext_transport(11);
+    let pool = Arc::new(WsConnectionPool::new(
+        rt,
+        Arc::clone(&transport),
+        ReconnectPolicy::default(),
+    ));
+    let key = WsConnKey {
+        venue: VenueId::Binance,
+        scope: SmolStr::new_static("spot"),
+        url: SmolStr::new(format!("ws://{addr}/ws")),
+        credential_generation: 1,
+    };
+    let route_key = RouteKey::new_static("venue:binance");
+    let cancel = CancellationToken::new();
+
+    let (r1, r2, r3, r4) = tokio::join!(
+        pool.get_or_connect(
+            key.clone(),
+            route_key.clone(),
+            HeaderMap::new(),
+            None,
+            &cancel
+        ),
+        pool.get_or_connect(
+            key.clone(),
+            route_key.clone(),
+            HeaderMap::new(),
+            None,
+            &cancel
+        ),
+        pool.get_or_connect(
+            key.clone(),
+            route_key.clone(),
+            HeaderMap::new(),
+            None,
+            &cancel
+        ),
+        pool.get_or_connect(
+            key.clone(),
+            route_key.clone(),
+            HeaderMap::new(),
+            None,
+            &cancel
+        ),
+    );
+    let s1 = r1.unwrap();
+    let s2 = r2.unwrap();
+    let s3 = r3.unwrap();
+    let s4 = r4.unwrap();
+    assert!(Arc::ptr_eq(&s1, &s2));
+    assert!(Arc::ptr_eq(&s2, &s3));
+    assert!(Arc::ptr_eq(&s3, &s4));
+    assert_eq!(conns.load(Ordering::SeqCst), 1);
+    assert_eq!(s1.key(), &key);
+    assert_eq!(s1.route_generation(), 1);
+    assert_eq!(s1.os_fingerprint(), 11);
+    assert_eq!(pool.active_sessions(), 1);
+
+    let mut sub_a = s1
+        .subscribe(
+            16,
+            Some(WsMessage::Text(SmolStr::new_static("sub:a"))),
+            Some(WsMessage::Text(SmolStr::new_static("unsub:a"))),
+        )
+        .unwrap();
+    let mut sub_b = s1
+        .subscribe(
+            16,
+            Some(WsMessage::Text(SmolStr::new_static("sub:b"))),
+            None,
+        )
+        .unwrap();
+    let dead_sub = s1.subscribe(4, None, None).unwrap();
+    let (dead_stream, dead_guard) = dead_sub.into_parts();
+    drop(dead_stream);
+
+    s1.send(WsMessage::Text(SmolStr::new_static("tick:1")))
+        .await
+        .unwrap();
+    s1.send(WsMessage::Binary(Bytes::from_static(b"bin:1")))
+        .await
+        .unwrap();
+
+    let mut got_a_text = false;
+    let mut got_a_bin = false;
+    let mut got_b_text = false;
+    let mut got_b_bin = false;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    while tokio::time::Instant::now() < deadline
+        && !(got_a_text && got_a_bin && got_b_text && got_b_bin)
+    {
+        if let Ok(Some(StreamEvent::Item(msg))) =
+            tokio::time::timeout(Duration::from_millis(100), sub_a.stream_mut().recv()).await
+        {
+            match msg {
+                WsMessage::Text(t) if t.as_str() == "tick:1" => got_a_text = true,
+                WsMessage::Binary(b) if b.as_ref() == b"bin:1" => got_a_bin = true,
+                _ => {}
+            }
+        }
+        if let Ok(Some(StreamEvent::Item(msg))) =
+            tokio::time::timeout(Duration::from_millis(100), sub_b.stream_mut().recv()).await
+        {
+            match msg {
+                WsMessage::Text(t) if t.as_str() == "tick:1" => got_b_text = true,
+                WsMessage::Binary(b) if b.as_ref() == b"bin:1" => got_b_bin = true,
+                _ => {}
+            }
+        }
+    }
+    assert!(got_a_text && got_a_bin && got_b_text && got_b_bin);
+
+    drop(dead_guard);
+    let (mut stream_a, guard_a) = sub_a.into_parts();
+    drop(guard_a);
+    let _ = tokio::time::timeout(Duration::from_millis(50), stream_a.recv()).await;
+    pool.close_all();
+}
+
+#[tokio::test]
+async fn ws_pool_reconnect_resubscribe_commands_and_exhaustion() {
     let rt = tokio::runtime::Handle::try_current().unwrap();
     let conns = Arc::new(AtomicU32::new(0));
     let fail_dial_on = Arc::new(AtomicU32::new(2));
@@ -640,16 +974,7 @@ async fn ws_connection_pool_singleflight_reconnect_heartbeat_and_invalidation() 
     )
     .await;
 
-    let sys = Arc::new(StubSysProxy(AtomicU64::new(11)));
-    let transport = Arc::new(TransportHub::with_system_proxy(
-        TransportPolicy {
-            allow_plaintext: true,
-            ..TransportPolicy::default()
-        },
-        ProxyTable::default().with_default(ProxyRule::System),
-        sys.clone(),
-    ));
-
+    let (transport, _) = plaintext_transport(11);
     let pool = Arc::new(WsConnectionPool::new(
         rt.clone(),
         Arc::clone(&transport),
@@ -659,50 +984,29 @@ async fn ws_connection_pool_singleflight_reconnect_heartbeat_and_invalidation() 
             max_attempts: Some(5),
         },
     ));
-
     let key = WsConnKey {
         venue: VenueId::Binance,
         scope: SmolStr::new_static("spot"),
         url: SmolStr::new(format!("ws://{addr}/ws")),
         credential_generation: 1,
     };
-    assert_eq!(key.clone(), key);
-    assert!(!format!("{key:?}").is_empty());
-    let hb = HeartbeatSpec {
-        interval: Duration::from_millis(40),
-        send_while_active: false,
-        payload: WsMessage::Text(SmolStr::new_static("ping")),
-    };
-    assert_eq!(hb.clone(), hb);
-    assert!(!format!("{hb:?}").is_empty());
-
     let route_key = RouteKey::new_static("venue:binance");
     let cancel = CancellationToken::new();
 
-    let (r1, r2) = tokio::join!(
-        pool.get_or_connect(
+    let s1 = pool
+        .get_or_connect(
             key.clone(),
             route_key.clone(),
             HeaderMap::new(),
-            Some(hb.clone()),
+            Some(HeartbeatSpec {
+                interval: Duration::from_millis(40),
+                send_while_active: false,
+                payload: WsMessage::Text(SmolStr::new_static("ping")),
+            }),
             &cancel,
-        ),
-        pool.get_or_connect(
-            key.clone(),
-            route_key.clone(),
-            HeaderMap::new(),
-            Some(hb),
-            &cancel,
-        ),
-    );
-    let s1 = r1.unwrap();
-    let s2 = r2.unwrap();
-    assert!(Arc::ptr_eq(&s1, &s2));
-    assert_eq!(conns.load(Ordering::SeqCst), 1);
-    assert_eq!(s1.key(), &key);
-    assert_eq!(s1.route_generation(), 1);
-    assert_eq!(s1.os_fingerprint(), 11);
-    assert_eq!(pool.active_sessions(), 1);
+        )
+        .await
+        .unwrap();
 
     let mut sub = s1
         .subscribe(
@@ -741,95 +1045,84 @@ async fn ws_connection_pool_singleflight_reconnect_heartbeat_and_invalidation() 
     s1.send(WsMessage::Pong(Bytes::from_static(b"q")))
         .await
         .unwrap();
-    assert!(s1.send(WsMessage::Close).await.is_err());
-
-    let (mut stream_parts, guard) = sub.into_parts();
-    drop(guard);
-    let _ = tokio::time::timeout(Duration::from_millis(50), stream_parts.recv()).await;
-
-    let dead_sub = s1.subscribe(4, None, None).unwrap();
-    let (_ds, ds_guard) = dead_sub.into_parts();
-    drop(ds_guard);
-    s1.send(WsMessage::Text(SmolStr::new_static("fanout-prune")))
-        .await
-        .unwrap();
-    tokio::time::sleep(Duration::from_millis(65)).await;
-
-    let dead_sub2 = s1.subscribe(4, None, None).unwrap();
-    let (ds2_stream, _ds2_guard) = dead_sub2.into_parts();
-    drop(ds2_stream);
-    s1.send(WsMessage::Text(SmolStr::new_static("fanout-prune-2")))
-        .await
-        .unwrap();
-    tokio::time::sleep(Duration::from_millis(20)).await;
-    drop(_ds2_guard);
-
-    pool.invalidate_stale(1, Some(11), Some((VenueId::Binance, 1)));
-    assert_eq!(pool.active_sessions(), 1);
-    pool.invalidate_stale(1, Some(11), Some((VenueId::Binance, 2)));
-    assert_eq!(pool.active_sessions(), 0);
-    assert!(s1.is_closed());
-    assert!(s1.subscribe(4, None, None).is_err());
-
-    let s_drop_rx = pool
-        .get_or_connect(
-            key.clone(),
-            route_key.clone(),
-            HeaderMap::new(),
-            None,
-            &cancel,
-        )
-        .await
-        .unwrap();
-    let _ = s_drop_rx
-        .send(WsMessage::Text(SmolStr::new_static("hi")))
-        .await;
-    pool.invalidate_stale(99, None, None);
-    drop(s_drop_rx);
-    tokio::time::sleep(Duration::from_millis(20)).await;
+    assert_eq!(
+        s1.send(WsMessage::Close).await,
+        Err(MarketError::InvalidRequest {
+            reason: SmolStr::new_static("cannot send raw close via send"),
+        })
+    );
+    drop(sub);
+    pool.close_all();
 
     let slow_recon_pool = WsConnectionPool::new(
         rt.clone(),
         Arc::clone(&transport),
         ReconnectPolicy {
-            initial_delay: Duration::from_millis(250),
-            max_delay: Duration::from_millis(250),
+            initial_delay: Duration::from_secs(5),
+            max_delay: Duration::from_secs(5),
             max_attempts: Some(3),
         },
     );
-    drop_first.store(true, Ordering::SeqCst);
+    let mut slow_metrics_rx = slow_recon_pool.subscribe_metrics();
+    let addr_rec = spawn_ws_server(
+        Arc::new(AtomicU32::new(0)),
+        Arc::new(AtomicU32::new(0)),
+        Arc::new(AtomicBool::new(true)),
+    )
+    .await;
+    let rec_key = WsConnKey {
+        url: SmolStr::new(format!("ws://{addr_rec}/ws")),
+        ..key.clone()
+    };
     let s_rec = slow_recon_pool
-        .get_or_connect(
-            key.clone(),
-            route_key.clone(),
-            HeaderMap::new(),
-            None,
-            &cancel,
-        )
+        .get_or_connect(rec_key, route_key.clone(), HeaderMap::new(), None, &cancel)
         .await
         .unwrap();
     let _ = s_rec
         .send(WsMessage::Text(SmolStr::new_static("trigger-drop")))
         .await;
-    tokio::time::sleep(Duration::from_millis(40)).await;
-    assert!(
+    wait_watch(&mut slow_metrics_rx, Duration::from_secs(5), |snap| {
+        snap.iter()
+            .any(|m| m.state == WsConnectionState::Reconnecting)
+    })
+    .await;
+    assert!(matches!(
         s_rec
             .send(WsMessage::Text(SmolStr::new_static("during-rec")))
-            .await
-            .is_err()
-    );
+            .await,
+        Err(MarketError::Network {
+            retryable: true,
+            ..
+        })
+    ));
     let sub_rec = s_rec.subscribe(4, None, None).unwrap();
-    let (_sr, guard_rec) = sub_rec.into_parts();
+    let (stream_rec, guard_rec) = sub_rec.into_parts();
+    assert!(matches!(
+        stream_rec.state(),
+        StreamState::Connecting | StreamState::Reconnecting { .. }
+    ));
     drop(guard_rec);
-    tokio::time::sleep(Duration::from_millis(20)).await;
+    drop(stream_rec);
+    let _ = s_rec
+        .send(WsMessage::Text(SmolStr::new_static("sync-unreg")))
+        .await;
     s_rec.close();
-    tokio::time::sleep(Duration::from_millis(20)).await;
+    wait_watch(&mut slow_metrics_rx, Duration::from_secs(5), |snap| {
+        snap.is_empty()
+    })
+    .await;
 
-    drop_first.store(true, Ordering::SeqCst);
+    let addr_rec_drop = spawn_ws_server(
+        Arc::new(AtomicU32::new(0)),
+        Arc::new(AtomicU32::new(0)),
+        Arc::new(AtomicBool::new(true)),
+    )
+    .await;
     let s_rec_drop = slow_recon_pool
         .get_or_connect(
             WsConnKey {
                 credential_generation: 9,
+                url: SmolStr::new(format!("ws://{addr_rec_drop}/ws")),
                 ..key.clone()
             },
             route_key.clone(),
@@ -842,42 +1135,20 @@ async fn ws_connection_pool_singleflight_reconnect_heartbeat_and_invalidation() 
     let _ = s_rec_drop
         .send(WsMessage::Text(SmolStr::new_static("trigger-drop2")))
         .await;
-    tokio::time::sleep(Duration::from_millis(40)).await;
+    wait_watch(&mut slow_metrics_rx, Duration::from_secs(5), |snap| {
+        snap.iter()
+            .any(|m| m.state == WsConnectionState::Reconnecting)
+    })
+    .await;
     slow_recon_pool.close_all();
     drop(s_rec_drop);
-    tokio::time::sleep(Duration::from_millis(20)).await;
-
-    let bad_key = WsConnKey {
-        venue: VenueId::Binance,
-        scope: SmolStr::new_static("spot"),
-        url: SmolStr::new_static(":::bad-url"),
-        credential_generation: 1,
-    };
-    assert!(
-        pool.get_or_connect(bad_key, route_key.clone(), HeaderMap::new(), None, &cancel)
-            .await
-            .is_err()
-    );
-
-    let closed_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let closed_addr = closed_listener.local_addr().unwrap();
-    drop(closed_listener);
-    let dead_key = WsConnKey {
-        venue: VenueId::Okx,
-        scope: SmolStr::new_static("spot"),
-        url: SmolStr::new(format!("ws://{closed_addr}/ws")),
-        credential_generation: 1,
-    };
-    assert!(
-        pool.get_or_connect(dead_key, route_key.clone(), HeaderMap::new(), None, &cancel)
-            .await
-            .is_err()
-    );
-    pool.invalidate_stale(1, None, None);
-    pool.close_all();
+    wait_watch(&mut slow_metrics_rx, Duration::from_secs(5), |snap| {
+        snap.is_empty()
+    })
+    .await;
 
     let zero_retry_pool = WsConnectionPool::new(
-        rt.clone(),
+        rt,
         Arc::clone(&transport),
         ReconnectPolicy {
             initial_delay: Duration::from_millis(5),
@@ -885,11 +1156,19 @@ async fn ws_connection_pool_singleflight_reconnect_heartbeat_and_invalidation() 
             max_attempts: Some(0),
         },
     );
-    drop_first.store(true, Ordering::SeqCst);
+    let addr_drop = spawn_ws_server(
+        Arc::new(AtomicU32::new(0)),
+        Arc::new(AtomicU32::new(0)),
+        Arc::new(AtomicBool::new(true)),
+    )
+    .await;
     let s_drop = zero_retry_pool
         .get_or_connect(
-            key.clone(),
-            route_key.clone(),
+            WsConnKey {
+                url: SmolStr::new(format!("ws://{addr_drop}/ws")),
+                ..key
+            },
+            route_key,
             HeaderMap::new(),
             None,
             &cancel,
@@ -901,65 +1180,244 @@ async fn ws_connection_pool_singleflight_reconnect_heartbeat_and_invalidation() 
         .send(WsMessage::Text(SmolStr::new_static("drop-me")))
         .await;
     let mut saw_closed = false;
-    for _ in 0..8 {
-        if let Ok(Some(StreamEvent::Status(StreamState::Closed(StreamCloseReason::Disconnected)))) =
-            tokio::time::timeout(Duration::from_millis(200), sub_drop.stream_mut().recv()).await
-        {
-            saw_closed = true;
-            break;
+    let drop_deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    while tokio::time::Instant::now() < drop_deadline {
+        match tokio::time::timeout(Duration::from_secs(1), sub_drop.stream_mut().recv()).await {
+            Ok(Some(StreamEvent::Status(StreamState::Closed(StreamCloseReason::Disconnected)))) => {
+                saw_closed = true;
+                break;
+            }
+            Ok(Some(_)) => continue,
+            Ok(None) | Err(_) => break,
         }
     }
     assert!(saw_closed);
+    zero_retry_pool.close_all();
+}
 
-    let s_close_all = zero_retry_pool
+#[tokio::test]
+async fn ws_pool_invalidation_errors_and_heartbeat_rtt() {
+    let rt = tokio::runtime::Handle::try_current().unwrap();
+    let drop_first = Arc::new(AtomicBool::new(false));
+    let addr = spawn_ws_server(
+        Arc::new(AtomicU32::new(0)),
+        Arc::new(AtomicU32::new(0)),
+        Arc::clone(&drop_first),
+    )
+    .await;
+
+    let (transport, _) = plaintext_transport(11);
+    let pool = WsConnectionPool::new(rt, Arc::clone(&transport), ReconnectPolicy::default());
+    let mut rx = pool.subscribe_metrics();
+    let cancel = CancellationToken::new();
+    let route_key = RouteKey::new_static("test");
+
+    let key = WsConnKey {
+        venue: VenueId::Binance,
+        scope: SmolStr::new_static("spot"),
+        url: SmolStr::new(format!("ws://{addr}/ws")),
+        credential_generation: 1,
+    };
+
+    let s1 = pool
         .get_or_connect(
-            WsConnKey {
-                credential_generation: 2,
-                ..key.clone()
-            },
-            route_key,
+            key.clone(),
+            route_key.clone(),
             HeaderMap::new(),
             None,
             &cancel,
         )
         .await
         .unwrap();
-    zero_retry_pool.close_all();
-    assert!(s_close_all.is_closed());
-    tokio::time::sleep(Duration::from_millis(25)).await;
+
+    pool.invalidate_stale(1, Some(11), Some((VenueId::Binance, 1)));
+    assert_eq!(pool.active_sessions(), 1);
+    pool.invalidate_stale(1, Some(99), None);
+    assert_eq!(pool.active_sessions(), 0);
+    assert!(s1.is_closed());
     assert_eq!(
-        s_close_all
-            .send(WsMessage::Text(SmolStr::new_static("after-close")))
+        s1.subscribe(4, None, None).err(),
+        Some(MarketError::ServiceClosed)
+    );
+
+    let s2 = pool
+        .get_or_connect(
+            key.clone(),
+            route_key.clone(),
+            HeaderMap::new(),
+            None,
+            &cancel,
+        )
+        .await
+        .unwrap();
+    s2.close();
+    let s2_reopened = pool
+        .get_or_connect(
+            key.clone(),
+            route_key.clone(),
+            HeaderMap::new(),
+            None,
+            &cancel,
+        )
+        .await
+        .unwrap();
+    assert!(!Arc::ptr_eq(&s2, &s2_reopened));
+    assert!(!s2_reopened.is_closed());
+
+    pool.invalidate_stale(99, None, None);
+    assert!(s2_reopened.is_closed());
+
+    let s3 = pool
+        .get_or_connect(
+            key.clone(),
+            route_key.clone(),
+            HeaderMap::new(),
+            None,
+            &cancel,
+        )
+        .await
+        .unwrap();
+    pool.invalidate_stale(1, Some(11), Some((VenueId::Binance, 2)));
+    assert!(s3.is_closed());
+    wait_watch(&mut rx, Duration::from_secs(3), |snap| snap.is_empty()).await;
+    assert_eq!(
+        s3.send(WsMessage::Text(SmolStr::new_static("after-close")))
             .await,
         Err(MarketError::ServiceClosed)
     );
+
+    let bad_key = WsConnKey {
+        venue: VenueId::Binance,
+        scope: SmolStr::new_static("spot"),
+        url: SmolStr::new_static(":::bad-url"),
+        credential_generation: 1,
+    };
+    assert!(matches!(
+        pool.get_or_connect(bad_key, route_key.clone(), HeaderMap::new(), None, &cancel)
+            .await,
+        Err(MarketError::InvalidRequest { .. })
+    ));
+
+    let closed_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let closed_addr = closed_listener.local_addr().unwrap();
+    drop(closed_listener);
+    let dead_key = WsConnKey {
+        venue: VenueId::Okx,
+        scope: SmolStr::new_static("spot"),
+        url: SmolStr::new(format!("ws://{closed_addr}/ws")),
+        credential_generation: 1,
+    };
+    assert!(matches!(
+        pool.get_or_connect(dead_key, route_key.clone(), HeaderMap::new(), None, &cancel)
+            .await,
+        Err(MarketError::Network {
+            retryable: true,
+            ..
+        })
+    ));
+    pool.invalidate_stale(1, None, None);
+
+    let pre_cancelled = CancellationToken::new();
+    pre_cancelled.cancel();
+    assert_eq!(
+        pool.get_or_connect(
+            key,
+            route_key.clone(),
+            HeaderMap::new(),
+            None,
+            &pre_cancelled
+        )
+        .await
+        .err(),
+        Some(MarketError::Cancelled)
+    );
+
+    let cases = [
+        (VenueId::Binance, "spot", WsMessage::Pong(Bytes::new())),
+        (
+            VenueId::Okx,
+            "spot",
+            WsMessage::Text(SmolStr::new_static("pong")),
+        ),
+        (
+            VenueId::Hyperliquid,
+            "perp",
+            WsMessage::Text(SmolStr::new_static("{\"channel\":\"pong\"}")),
+        ),
+        (
+            VenueId::Longbridge,
+            "us",
+            WsMessage::Binary(Bytes::from_static(b"x")),
+        ),
+        (
+            VenueId::Polymarket,
+            "clob",
+            WsMessage::Text(SmolStr::new_static("PONG")),
+        ),
+    ];
+
+    for (venue, scope, payload) in cases {
+        let venue_key = WsConnKey {
+            venue,
+            scope: SmolStr::new_static(scope),
+            url: SmolStr::new(format!("ws://{addr}/ws")),
+            credential_generation: 1,
+        };
+        let _s = pool
+            .get_or_connect(
+                venue_key,
+                route_key.clone(),
+                HeaderMap::new(),
+                Some(HeartbeatSpec {
+                    interval: Duration::from_millis(15),
+                    send_while_active: true,
+                    payload,
+                }),
+                &cancel,
+            )
+            .await
+            .unwrap();
+    }
+
+    wait_watch(&mut rx, Duration::from_secs(3), |snap| {
+        snap.len() == 5 && snap.iter().any(|m| m.rtt_ms.is_some())
+    })
+    .await;
+    let snap = rx.borrow().clone();
+    assert_eq!(snap.len(), 5);
+    assert!(snap.iter().any(|m| m.rtt_ms.is_some()));
+
+    pool.upsert_external_metric(WsConnectionMetrics {
+        id: SmolStr::new_static("external:test"),
+        label: SmolStr::new_static("External"),
+        short_label: SmolStr::new_static("EXT"),
+        scope: SmolStr::new_static("test"),
+        state: WsConnectionState::Connected,
+        rtt_ms: Some(5),
+        updated_at: UnixMillis::now(),
+    });
+    assert_eq!(rx.borrow().len(), 6);
+    pool.remove_external_metric("external:test");
+    pool.remove_external_metric("missing");
+    assert_eq!(rx.borrow().len(), 5);
+
+    pool.close_all();
+    wait_watch(&mut rx, Duration::from_secs(3), |snap| snap.is_empty()).await;
+    assert!(rx.borrow().is_empty());
 }
 
 #[tokio::test]
-async fn market_hub_dispatch_loading_and_config_watch() {
+async fn market_hub_loading_state_machine_credentials_and_config_watch() {
     let rt = tokio::runtime::Handle::try_current().unwrap();
-    let transport = Arc::new(TransportHub::new(TransportPolicy {
-        allow_plaintext: true,
-        ..TransportPolicy::default()
-    }));
+    let (transport, sys) = plaintext_transport(7);
     let (venues_tx, venues_rx) = watch::channel(Arc::new(VenuesSnapshot {
         settings: VenueSettings::default(),
         generation: 1,
     }));
-    let secrets: Arc<dyn config::SecretStore> = Arc::new(InMemorySecretStore::new());
+    let secrets: Arc<dyn config::secret::SecretStore> = Arc::new(InMemorySecretStore::new());
 
-    let binance = Arc::new(FullStubAdapter {
-        id: VenueId::Binance,
-        fail_load: AtomicBool::new(false),
-        delay_load: AtomicBool::new(false),
-        support_feeds: true,
-    });
-    let longbridge = Arc::new(FullStubAdapter {
-        id: VenueId::Longbridge,
-        fail_load: AtomicBool::new(false),
-        delay_load: AtomicBool::new(false),
-        support_feeds: false,
-    });
+    let binance = Arc::new(FullStubAdapter::new(VenueId::Binance, true));
+    let longbridge = Arc::new(FullStubAdapter::new(VenueId::Longbridge, false));
 
     let hub = Arc::new(MarketHub::new(
         rt.clone(),
@@ -971,67 +1429,166 @@ async fn market_hub_dispatch_loading_and_config_watch() {
     ));
 
     let _ = hub.context();
-    let _ = hub.ws_pool();
     assert_eq!(hub.venues(), vec![VenueId::Binance, VenueId::Longbridge]);
     assert_eq!(hub.venue_state(VenueId::Binance), VenueLoadState::Unloaded);
+    assert_eq!(hub.venue_state(VenueId::Okx), VenueLoadState::Unloaded);
     assert!(!hub.needs_credentials(VenueId::Binance));
     assert!(hub.needs_credentials(VenueId::Longbridge));
-    let _states_rx = hub.subscribe_states();
-    let _gen_rx = hub.subscribe_generation();
+    let mut states_rx = hub.subscribe_states();
+    let gen_rx = hub.subscribe_generation();
     let metrics_rx = hub.subscribe_ws_metrics();
     assert!(metrics_rx.borrow().is_empty());
-    hub.ws_pool()
-        .upsert_external_metric(data_core::WsConnectionMetrics {
-            id: SmolStr::new_static("longbridge:us"),
-            label: SmolStr::new_static("Longbridge"),
-            short_label: SmolStr::new_static("LB"),
-            scope: SmolStr::new_static("US"),
-            state: data_core::WsConnectionState::Connected,
-            rtt_ms: Some(12),
-            updated_at: UnixMillis::now(),
-        });
-    assert_eq!(metrics_rx.borrow().len(), 1);
-    hub.ws_pool().remove_external_metric("longbridge:us");
-    hub.ws_pool().remove_external_metric("missing");
-    assert!(metrics_rx.borrow().is_empty());
+    assert_eq!(*gen_rx.borrow(), 1);
 
-    assert!(matches!(
+    assert_eq!(
         hub.load(VenueId::Longbridge).await,
         Err(MarketError::CredentialsRequired(VenueId::Longbridge))
-    ));
-    assert!(matches!(
+    );
+    assert_eq!(
+        hub.venue_state(VenueId::Longbridge),
+        VenueLoadState::Failed(MarketError::CredentialsRequired(VenueId::Longbridge))
+    );
+    assert_eq!(
         hub.load(VenueId::Okx).await,
         Err(MarketError::VenueNotLoaded(VenueId::Okx))
-    ));
+    );
 
     hub.load(VenueId::Binance).await.unwrap();
     assert_eq!(hub.venue_state(VenueId::Binance), VenueLoadState::Loaded);
     assert_eq!(hub.snapshot().listings().len(), 1);
+    assert_eq!(*gen_rx.borrow(), 2);
+    assert!(
+        states_rx
+            .borrow()
+            .iter()
+            .any(|(v, s)| *v == VenueId::Binance && *s == VenueLoadState::Loaded)
+    );
 
     binance.fail_load.store(true, Ordering::Relaxed);
     assert_eq!(hub.load(VenueId::Binance).await, Err(MarketError::Timeout));
-    assert!(matches!(
+    assert_eq!(
         hub.venue_state(VenueId::Binance),
         VenueLoadState::Failed(MarketError::Timeout)
-    ));
+    );
 
     binance.fail_load.store(false, Ordering::Relaxed);
     binance.delay_load.store(true, Ordering::Relaxed);
+    let before_cancel_loads = binance.load_count.load(Ordering::Acquire);
     let hub_c = Arc::clone(&hub);
     let t1 = rt.spawn(async move { hub_c.load(VenueId::Binance).await });
-    tokio::time::sleep(Duration::from_millis(20)).await;
+    wait_watch(&mut states_rx, Duration::from_secs(3), |snap| {
+        snap.iter()
+            .any(|(v, s)| *v == VenueId::Binance && *s == VenueLoadState::Loading)
+    })
+    .await;
+    assert_eq!(hub.venue_state(VenueId::Binance), VenueLoadState::Loading);
+
     let hub_c2 = Arc::clone(&hub);
     let t2 = rt.spawn(async move { hub_c2.load(VenueId::Binance).await });
-    tokio::time::sleep(Duration::from_millis(20)).await;
+    wait_cond(Duration::from_secs(3), || {
+        binance.load_count.load(Ordering::Acquire) >= before_cancel_loads + 2
+    })
+    .await;
     hub.cancel_load(VenueId::Binance);
     assert_eq!(t1.await.unwrap(), Err(MarketError::Cancelled));
     assert_eq!(t2.await.unwrap(), Err(MarketError::Cancelled));
     assert_eq!(hub.venue_state(VenueId::Binance), VenueLoadState::Unloaded);
+    hub.cancel_load(VenueId::Okx);
+
+    let drop_first = Arc::new(AtomicBool::new(false));
+    let addr = spawn_ws_server(
+        Arc::new(AtomicU32::new(0)),
+        Arc::new(AtomicU32::new(0)),
+        drop_first,
+    )
+    .await;
+    let session = hub
+        .ws_pool()
+        .get_or_connect(
+            WsConnKey {
+                venue: VenueId::Binance,
+                scope: SmolStr::new_static("spot"),
+                url: SmolStr::new(format!("ws://{addr}/ws")),
+                credential_generation: 1,
+            },
+            RouteKey::new_static("venue:binance"),
+            HeaderMap::new(),
+            None,
+            &CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+    assert!(!session.is_closed());
+
+    sys.0.store(88, Ordering::Relaxed);
+    let _ = transport.router().update_table(ProxyTable::default());
+    wait_cond(Duration::from_secs(3), || session.is_closed()).await;
+    assert!(session.is_closed());
+
+    let session_cred = hub
+        .ws_pool()
+        .get_or_connect(
+            WsConnKey {
+                venue: VenueId::Longbridge,
+                scope: SmolStr::new_static("us"),
+                url: SmolStr::new(format!("ws://{addr}/ws")),
+                credential_generation: 1,
+            },
+            RouteKey::new_static("venue:longbridge"),
+            HeaderMap::new(),
+            None,
+            &CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+    let _ = venues_tx.send(Arc::new(VenuesSnapshot {
+        settings: VenueSettings {
+            longbridge_has_credentials: true,
+            ..VenueSettings::default()
+        },
+        generation: 2,
+    }));
+    wait_cond(Duration::from_secs(3), || {
+        !hub.needs_credentials(VenueId::Longbridge) && session_cred.is_closed()
+    })
+    .await;
+    assert!(!hub.needs_credentials(VenueId::Longbridge));
+    assert!(session_cred.is_closed());
+
+    hub.load(VenueId::Longbridge).await.unwrap();
+    assert_eq!(hub.venue_state(VenueId::Longbridge), VenueLoadState::Loaded);
+
+    transport.lifecycle().cancel();
+    tokio::task::yield_now().await;
+}
+
+#[tokio::test]
+async fn market_hub_dispatch_all_ports_and_error_paths() {
+    let rt = tokio::runtime::Handle::try_current().unwrap();
+    let (transport, _) = plaintext_transport(1);
+    let (_venues_tx, venues_rx) = watch::channel(Arc::new(VenuesSnapshot {
+        settings: VenueSettings::default(),
+        generation: 1,
+    }));
+    let secrets: Arc<dyn config::secret::SecretStore> = Arc::new(InMemorySecretStore::new());
+    let binance = Arc::new(FullStubAdapter::new(VenueId::Binance, true));
+    let longbridge = Arc::new(FullStubAdapter::new(VenueId::Longbridge, false));
+
+    let hub = MarketHub::new(
+        rt,
+        Arc::clone(&transport),
+        venues_rx,
+        secrets,
+        vec![binance, longbridge],
+        ReconnectPolicy::default(),
+    );
 
     let b_route = VenueRoute::new_static(VenueId::Binance, BINANCE_SPOT);
     let lb_route = VenueRoute::new_static(VenueId::Longbridge, "us");
+    let okx_route = VenueRoute::new_static(VenueId::Okx, "spot");
     let key = ListingKey::new(b_route.clone(), "BTC/USDT");
     let lb_key = ListingKey::new(lb_route.clone(), "AAPL/USD");
+    let okx_key = ListingKey::new(okx_route.clone(), "BTC/USDT");
 
     assert_eq!(
         hub.supported_timeframes(&b_route).unwrap(),
@@ -1042,6 +1599,18 @@ async fn market_hub_dispatch_loading_and_config_watch() {
         vec![Adjustment::None]
     );
     assert_eq!(hub.order_book_depth(&b_route).unwrap(), 100);
+    assert_eq!(
+        hub.supported_timeframes(&okx_route).err(),
+        Some(MarketError::VenueNotLoaded(VenueId::Okx))
+    );
+    assert_eq!(
+        hub.supported_adjustments(&okx_route).err(),
+        Some(MarketError::VenueNotLoaded(VenueId::Okx))
+    );
+    assert_eq!(
+        hub.order_book_depth(&okx_route).err(),
+        Some(MarketError::VenueNotLoaded(VenueId::Okx))
+    );
 
     let cq = CandleQuery {
         listing: key.clone(),
@@ -1065,7 +1634,7 @@ async fn market_hub_dispatch_loading_and_config_watch() {
     hub.subscribe_ticker(key.clone()).await.unwrap();
 
     let sq = StatsQuery {
-        listing: key.clone(),
+        listing: key,
         timeframe: StatisticsTimeFrame::Minute5,
         limit: 10,
     };
@@ -1105,7 +1674,7 @@ async fn market_hub_dispatch_loading_and_config_watch() {
     hub.prediction_order_book(ev_ref.clone(), vec![leg_ref.clone()], leg_ref.clone())
         .await
         .unwrap();
-    hub.subscribe_prediction_order_book(ev_ref.clone(), vec![leg_ref.clone()], leg_ref.clone())
+    hub.subscribe_prediction_order_book(ev_ref, vec![leg_ref.clone()], leg_ref)
         .await
         .unwrap();
 
@@ -1137,16 +1706,7 @@ async fn market_hub_dispatch_loading_and_config_watch() {
     hub.subscribe_user_ledger(vec![b_route.clone()], addr)
         .await
         .unwrap();
-    hub.subscribe_fast_contexts(vec![b_route.clone()])
-        .await
-        .unwrap();
-
-    let okx_route = VenueRoute::new_static(VenueId::Okx, "spot");
-    let okx_key = ListingKey::new(okx_route.clone(), "BTC/USDT");
-    assert!(hub.supported_timeframes(&okx_route).is_err());
-    assert!(hub.supported_adjustments(&okx_route).is_err());
-    assert!(hub.order_book_depth(&okx_route).is_err());
-    hub.cancel_load(VenueId::Okx);
+    hub.subscribe_fast_contexts(vec![b_route]).await.unwrap();
 
     assert!(
         hub.candles(CandleQuery {
@@ -1167,7 +1727,7 @@ async fn market_hub_dispatch_loading_and_config_watch() {
     assert!(hub.subscribe_trades(okx_key.clone()).await.is_err());
     assert!(hub.subscribe_force_orders(okx_route.clone()).await.is_err());
     assert!(hub.ticker(lb_key.clone()).await.is_err());
-    assert!(hub.all_tickers(okx_route.clone()).await.is_err());
+    assert!(hub.all_tickers(okx_route).await.is_err());
     assert!(hub.subscribe_ticker(okx_key.clone()).await.is_err());
 
     let okx_sq = StatsQuery {
@@ -1236,7 +1796,10 @@ async fn market_hub_dispatch_loading_and_config_watch() {
     assert!(hub.perpetual_state(lb_route.clone(), addr).await.is_err());
     assert!(hub.spot_pairs(lb_route.clone()).await.is_err());
     assert!(hub.open_orders(lb_route.clone(), addr).await.is_err());
-    assert!(hub.historical_orders(Vec::new(), addr).await.is_err());
+    assert_eq!(
+        hub.historical_orders(Vec::new(), addr).await.err(),
+        Some(MarketError::VenueNotLoaded(VenueId::Hyperliquid))
+    );
     assert!(
         hub.user_fills(vec![lb_route.clone()], addr, false)
             .await
@@ -1268,98 +1831,602 @@ async fn market_hub_dispatch_loading_and_config_watch() {
             .is_err()
     );
     assert!(hub.subscribe_fast_contexts(vec![lb_route]).await.is_err());
-
-    let _ = transport.router().update_table(ProxyTable::default());
-    let _ = venues_tx.send(Arc::new(VenuesSnapshot {
-        settings: VenueSettings {
-            longbridge_has_credentials: true,
-            ..VenueSettings::default()
-        },
-        generation: 2,
-    }));
-    tokio::time::sleep(Duration::from_millis(20)).await;
-    assert!(!hub.needs_credentials(VenueId::Longbridge));
     transport.lifecycle().cancel();
-    tokio::time::sleep(Duration::from_millis(20)).await;
 }
 
 #[tokio::test]
-async fn ws_pool_metrics_tracks_rtt_for_all_venues() {
+async fn orderbook_backpressure_gap_and_resync_recovery() {
     let rt = tokio::runtime::Handle::try_current().unwrap();
-    let transport = Arc::new(TransportHub::new(TransportPolicy {
-        allow_plaintext: true,
-        ..TransportPolicy::default()
+    let (transport, _) = plaintext_transport(1);
+    let (_venues_tx, venues_rx) = watch::channel(Arc::new(VenuesSnapshot {
+        settings: VenueSettings::default(),
+        generation: 1,
     }));
-    let drop_first = Arc::new(AtomicBool::new(false));
-    let addr = spawn_ws_server(
-        Arc::new(AtomicU32::new(0)),
-        Arc::new(AtomicU32::new(0)),
-        Arc::clone(&drop_first),
-    )
-    .await;
+    let secrets: Arc<dyn config::secret::SecretStore> = Arc::new(InMemorySecretStore::new());
+    let binance = Arc::new(FullStubAdapter::new(VenueId::Binance, true));
+    let route = VenueRoute::new_static(VenueId::Binance, BINANCE_SPOT);
+    let listing = ListingKey::new(route, "BTC/USDT");
 
-    let pool = WsConnectionPool::new(
-        rt.clone(),
+    let initial_snap = OrderBookSnapshot {
+        listing: listing.clone(),
+        sequence: 10,
+        timestamp: UnixMillis::ZERO,
+        bids: vec![OrderBookLevel {
+            price: Decimal::new(50_000, 0),
+            quantity: Decimal::new(2, 0),
+        }],
+        asks: vec![OrderBookLevel {
+            price: Decimal::new(50_010, 0),
+            quantity: Decimal::new(1, 0),
+        }],
+    };
+    let resync_snap = OrderBookSnapshot {
+        listing: listing.clone(),
+        sequence: 15,
+        timestamp: UnixMillis::ZERO,
+        bids: vec![OrderBookLevel {
+            price: Decimal::new(50_005, 0),
+            quantity: Decimal::new(3, 0),
+        }],
+        asks: vec![OrderBookLevel {
+            price: Decimal::new(50_010, 0),
+            quantity: Decimal::new(4, 0),
+        }],
+    };
+    binance.ob_feed.push_snapshot(Ok(initial_snap));
+    binance.ob_feed.push_snapshot(Ok(resync_snap));
+
+    let (producer, stream): (StreamProducer<OrderBookUpdate>, DataStream<OrderBookUpdate>) =
+        data_stream_channel(1);
+    binance.ob_feed.set_stream(stream);
+
+    let hub = MarketHub::new(
+        rt,
         Arc::clone(&transport),
+        venues_rx,
+        secrets,
+        vec![binance],
         ReconnectPolicy::default(),
     );
-    let rx = pool.subscribe_metrics();
-    let cancel = CancellationToken::new();
-    let route_key = RouteKey::new_static("test");
 
-    let cases = [
-        (VenueId::Binance, "spot", WsMessage::Pong(Bytes::new())),
-        (
-            VenueId::Okx,
-            "spot",
-            WsMessage::Text(SmolStr::new_static("pong")),
-        ),
-        (
-            VenueId::Hyperliquid,
-            "perp",
-            WsMessage::Text(SmolStr::new_static("{\"channel\":\"pong\"}")),
-        ),
-        (
-            VenueId::Longbridge,
-            "us",
-            WsMessage::Binary(Bytes::from_static(b"x")),
-        ),
-        (
-            VenueId::Polymarket,
-            "clob",
-            WsMessage::Text(SmolStr::new_static("PONG")),
-        ),
-    ];
+    let mut book = BookState::from_snapshot(hub.order_book(listing.clone(), 20).await.unwrap());
+    assert_eq!(book.sequence, 10);
+    let mut sub = hub.subscribe_order_book(listing.clone(), 20).await.unwrap();
 
-    for (venue, scope, payload) in cases {
-        let key = WsConnKey {
-            venue,
-            scope: SmolStr::new_static(scope),
-            url: SmolStr::new(format!("ws://{addr}/ws")),
-            credential_generation: 1,
+    let delta_11 = OrderBookUpdate {
+        listing: listing.clone(),
+        is_snapshot: false,
+        first_sequence: 11,
+        last_sequence: 11,
+        previous_sequence: Some(10),
+        timestamp: UnixMillis::ZERO,
+        bids: vec![OrderBookLevel {
+            price: Decimal::new(50_000, 0),
+            quantity: Decimal::ZERO,
+        }],
+        asks: vec![],
+    };
+    assert_eq!(
+        producer.try_push(delta_11),
+        data_core::stream::PushOutcome::Delivered
+    );
+    let delta_12 = OrderBookUpdate {
+        listing: listing.clone(),
+        is_snapshot: false,
+        first_sequence: 12,
+        last_sequence: 12,
+        previous_sequence: Some(11),
+        timestamp: UnixMillis::ZERO,
+        bids: vec![],
+        asks: vec![],
+    };
+    assert_eq!(
+        producer.try_push(delta_12),
+        data_core::stream::PushOutcome::BackpressureGap
+    );
+
+    let first_ev = sub.recv().await.unwrap();
+    assert_eq!(first_ev, StreamEvent::GapDetected);
+    book = BookState::from_snapshot(hub.order_book(listing.clone(), 20).await.unwrap());
+    assert_eq!(book.sequence, 15);
+
+    let stale_delta = OrderBookUpdate {
+        listing: listing.clone(),
+        is_snapshot: false,
+        first_sequence: 11,
+        last_sequence: 11,
+        previous_sequence: Some(10),
+        timestamp: UnixMillis::ZERO,
+        bids: vec![OrderBookLevel {
+            price: Decimal::new(49_000, 0),
+            quantity: Decimal::new(9, 0),
+        }],
+        asks: vec![],
+    };
+    assert_eq!(book.apply_update(&stale_delta), Ok(false));
+
+    let gap_delta = OrderBookUpdate {
+        listing: listing.clone(),
+        is_snapshot: false,
+        first_sequence: 17,
+        last_sequence: 17,
+        previous_sequence: Some(16),
+        timestamp: UnixMillis::ZERO,
+        bids: vec![],
+        asks: vec![],
+    };
+    assert_eq!(book.apply_update(&gap_delta), Err(()));
+
+    let live_delta = OrderBookUpdate {
+        listing,
+        is_snapshot: false,
+        first_sequence: 16,
+        last_sequence: 16,
+        previous_sequence: Some(15),
+        timestamp: UnixMillis::ZERO,
+        bids: vec![OrderBookLevel {
+            price: Decimal::new(50_008, 0),
+            quantity: Decimal::new(5, 0),
+        }],
+        asks: vec![OrderBookLevel {
+            price: Decimal::new(50_010, 0),
+            quantity: Decimal::ZERO,
+        }],
+    };
+    assert_eq!(book.apply_update(&live_delta), Ok(true));
+    assert_eq!(book.sequence, 16);
+    assert_eq!(
+        book.sorted_bids_desc(),
+        vec![
+            OrderBookLevel {
+                price: Decimal::new(50_008, 0),
+                quantity: Decimal::new(5, 0),
+            },
+            OrderBookLevel {
+                price: Decimal::new(50_005, 0),
+                quantity: Decimal::new(3, 0),
+            },
+        ]
+    );
+    assert!(book.sorted_asks_asc().is_empty());
+    transport.lifecycle().cancel();
+}
+
+#[derive(Clone, Debug)]
+enum CatalogOp {
+    Replace(u8, u8),
+    Remove(u8),
+}
+
+fn catalog_op_strategy() -> impl Strategy<Value = CatalogOp> {
+    prop_oneof![
+        (0u8..5, 0u8..3).prop_map(|(v, b)| CatalogOp::Replace(v, b)),
+        (0u8..5).prop_map(CatalogOp::Remove),
+    ]
+}
+
+#[derive(Clone, Debug)]
+enum StreamMutation {
+    Contiguous {
+        bid_price: i64,
+        bid_qty: i64,
+        ask_price: i64,
+        ask_qty: i64,
+    },
+    OutOfOrderStale {
+        back_steps: u64,
+        bid_price: i64,
+        bid_qty: i64,
+    },
+    SequenceGap {
+        skip: u64,
+        bid_price: i64,
+        bid_qty: i64,
+    },
+    TransportGap,
+}
+
+fn stream_mutation_strategy() -> impl Strategy<Value = StreamMutation> {
+    prop_oneof![
+        (100i64..120, 0i64..5, 130i64..150, 0i64..5).prop_map(
+            |(bid_price, bid_qty, ask_price, ask_qty)| StreamMutation::Contiguous {
+                bid_price,
+                bid_qty,
+                ask_price,
+                ask_qty,
+            }
+        ),
+        (1u64..4, 100i64..120, 1i64..5).prop_map(|(back_steps, bid_price, bid_qty)| {
+            StreamMutation::OutOfOrderStale {
+                back_steps,
+                bid_price,
+                bid_qty,
+            }
+        }),
+        (2u64..5, 100i64..120, 1i64..5).prop_map(|(skip, bid_price, bid_qty)| {
+            StreamMutation::SequenceGap {
+                skip,
+                bid_price,
+                bid_qty,
+            }
+        }),
+        Just(StreamMutation::TransportGap),
+    ]
+}
+
+proptest! {
+    #[test]
+    fn proptest_reconnect_policy_bounds(
+        initial_ms in 1u64..10_000,
+        max_ms in 1u64..60_000,
+        attempt in 0u32..32,
+        max_attempts in prop::option::of(0u32..32),
+    ) {
+        let initial = Duration::from_millis(initial_ms);
+        let max_delay = Duration::from_millis(max_ms.max(initial_ms));
+        let policy = ReconnectPolicy {
+            initial_delay: initial,
+            max_delay,
+            max_attempts,
         };
-        let _s = pool
-            .get_or_connect(
-                key,
-                route_key.clone(),
-                HeaderMap::new(),
-                Some(HeartbeatSpec {
-                    interval: Duration::from_millis(15),
-                    send_while_active: true,
-                    payload,
-                }),
-                &cancel,
-            )
-            .await
-            .unwrap();
+        let d0 = policy.delay_for_attempt(attempt);
+        let d1 = policy.delay_for_attempt(attempt.saturating_add(1));
+        prop_assert!(d0 >= initial);
+        prop_assert!(d0 <= max_delay);
+        prop_assert!(d1 >= d0);
+        prop_assert!(d1 <= max_delay);
+        match max_attempts {
+            Some(limit) => prop_assert_eq!(policy.allows_attempt(attempt), attempt < limit),
+            None => prop_assert!(policy.allows_attempt(attempt)),
+        }
     }
 
-    tokio::time::sleep(Duration::from_millis(90)).await;
-    let snap = rx.borrow().clone();
-    assert_eq!(snap.len(), 5);
-    assert!(snap.iter().any(|m| m.rtt_ms.is_some()));
+    #[test]
+    fn proptest_catalog_store_monotonic_generation_and_canonical_order(
+        ops in prop::collection::vec(catalog_op_strategy(), 1..40),
+    ) {
+        let store = CatalogStore::new();
+        let gen_rx = store.subscribe_generation();
+        let mut expected_gen = 1u64;
+        let mut present = [false; 5];
 
-    pool.close_all();
-    tokio::time::sleep(Duration::from_millis(40)).await;
-    assert!(rx.borrow().is_empty());
+        for op in ops {
+            let prev_snap = store.snapshot();
+            let prev_count = prev_snap.listings().len();
+            match op {
+                CatalogOp::Replace(idx, base_idx) => {
+                    let venue = VenueId::ALL[idx as usize];
+                    let base = match base_idx {
+                        0 => "BTC",
+                        1 => "ETH",
+                        _ => "SOL",
+                    };
+                    present[idx as usize] = true;
+                    expected_gen += 1;
+                    let next_gen = store.replace_venue(venue, sample_loaded_catalog(venue, base));
+                    prop_assert_eq!(next_gen, expected_gen);
+                }
+                CatalogOp::Remove(idx) => {
+                    let venue = VenueId::ALL[idx as usize];
+                    present[idx as usize] = false;
+                    expected_gen += 1;
+                    let next_gen = store.remove_venue(venue);
+                    prop_assert_eq!(next_gen, expected_gen);
+                }
+            }
+
+            prop_assert_eq!(*gen_rx.borrow(), expected_gen);
+            prop_assert_eq!(prev_snap.listings().len(), prev_count);
+            let cur = store.snapshot();
+            prop_assert_eq!(cur.generation(), expected_gen);
+            let expected_len = present.iter().filter(|&&p| p).count();
+            prop_assert_eq!(cur.listings().len(), expected_len);
+            prop_assert_eq!(cur.scopes().len(), expected_len);
+
+            let mut last_venue_pos: Option<usize> = None;
+            for listing in cur.listings() {
+                let pos = VenueId::ALL
+                    .iter()
+                    .position(|&v| v == listing.key.route.venue)
+                    .unwrap();
+                if let Some(prev) = last_venue_pos {
+                    prop_assert!(pos > prev);
+                }
+                last_venue_pos = Some(pos);
+            }
+        }
+    }
+
+    #[test]
+    fn proptest_orderbook_out_of_order_and_gap_resync_recovery(
+        mutations in prop::collection::vec(stream_mutation_strategy(), 1..30),
+    ) {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+
+        let handle = rt.handle().clone();
+        rt.block_on(async move {
+            let (transport, _) = plaintext_transport(1);
+            let (_venues_tx, venues_rx) = watch::channel(Arc::new(VenuesSnapshot {
+                settings: VenueSettings::default(),
+                generation: 1,
+            }));
+            let secrets: Arc<dyn config::secret::SecretStore> = Arc::new(InMemorySecretStore::new());
+            let binance = Arc::new(FullStubAdapter::new(VenueId::Binance, true));
+            let route = VenueRoute::new_static(VenueId::Binance, BINANCE_SPOT);
+            let listing = ListingKey::new(route, "BTC/USDT");
+
+            let mut ref_book = BookState {
+                sequence: 100,
+                bids: BTreeMap::from([(Decimal::new(100, 0), Decimal::new(2, 0))]),
+                asks: BTreeMap::from([(Decimal::new(140, 0), Decimal::new(3, 0))]),
+            };
+            binance.ob_feed.push_snapshot(Ok(OrderBookSnapshot {
+                listing: listing.clone(),
+                sequence: ref_book.sequence,
+                timestamp: UnixMillis::ZERO,
+                bids: ref_book.sorted_bids_desc(),
+                asks: ref_book.sorted_asks_asc(),
+            }));
+
+            let (producer, stream) = data_stream_channel(64);
+            binance.ob_feed.set_stream(stream);
+
+            enum Action {
+                Delta(OrderBookUpdate),
+                Gap,
+            }
+
+            let mut actions = Vec::new();
+            for m in mutations {
+                match m {
+                    StreamMutation::Contiguous {
+                        bid_price,
+                        bid_qty,
+                        ask_price,
+                        ask_qty,
+                    } => {
+                        let prev = ref_book.sequence;
+                        let next = prev + 1;
+                        let upd = OrderBookUpdate {
+                            listing: listing.clone(),
+                            is_snapshot: false,
+                            first_sequence: next,
+                            last_sequence: next,
+                            previous_sequence: Some(prev),
+                            timestamp: UnixMillis::ZERO,
+                            bids: vec![OrderBookLevel {
+                                price: Decimal::new(bid_price, 0),
+                                quantity: Decimal::new(bid_qty, 0),
+                            }],
+                            asks: vec![OrderBookLevel {
+                                price: Decimal::new(ask_price, 0),
+                                quantity: Decimal::new(ask_qty, 0),
+                            }],
+                        };
+                        assert_eq!(ref_book.apply_update(&upd), Ok(true));
+                        actions.push(Action::Delta(upd));
+                    }
+                    StreamMutation::OutOfOrderStale {
+                        back_steps,
+                        bid_price,
+                        bid_qty,
+                    } => {
+                        let stale_seq = ref_book.sequence.saturating_sub(back_steps).max(1);
+                        let upd = OrderBookUpdate {
+                            listing: listing.clone(),
+                            is_snapshot: false,
+                            first_sequence: stale_seq,
+                            last_sequence: stale_seq,
+                            previous_sequence: Some(stale_seq.saturating_sub(1)),
+                            timestamp: UnixMillis::ZERO,
+                            bids: vec![OrderBookLevel {
+                                price: Decimal::new(bid_price, 0),
+                                quantity: Decimal::new(bid_qty, 0),
+                            }],
+                            asks: vec![],
+                        };
+                        actions.push(Action::Delta(upd));
+                    }
+                    StreamMutation::SequenceGap {
+                        skip,
+                        bid_price,
+                        bid_qty,
+                    } => {
+                        let next = ref_book.sequence + skip;
+                        let upd = OrderBookUpdate {
+                            listing: listing.clone(),
+                            is_snapshot: false,
+                            first_sequence: next,
+                            last_sequence: next,
+                            previous_sequence: Some(next - 1),
+                            timestamp: UnixMillis::ZERO,
+                            bids: vec![OrderBookLevel {
+                                price: Decimal::new(bid_price, 0),
+                                quantity: Decimal::new(bid_qty, 0),
+                            }],
+                            asks: vec![],
+                        };
+                        BookState::apply_levels(&mut ref_book.bids, &upd.bids);
+                        ref_book.sequence = next;
+                        binance.ob_feed.push_snapshot(Ok(OrderBookSnapshot {
+                            listing: listing.clone(),
+                            sequence: ref_book.sequence,
+                            timestamp: UnixMillis::ZERO,
+                            bids: ref_book.sorted_bids_desc(),
+                            asks: ref_book.sorted_asks_asc(),
+                        }));
+                        actions.push(Action::Delta(upd));
+                    }
+                    StreamMutation::TransportGap => {
+                        binance.ob_feed.push_snapshot(Ok(OrderBookSnapshot {
+                            listing: listing.clone(),
+                            sequence: ref_book.sequence,
+                            timestamp: UnixMillis::ZERO,
+                            bids: ref_book.sorted_bids_desc(),
+                            asks: ref_book.sorted_asks_asc(),
+                        }));
+                        actions.push(Action::Gap);
+                    }
+                }
+            }
+
+            let hub = MarketHub::new(
+                handle,
+                Arc::clone(&transport),
+                venues_rx,
+                secrets,
+                vec![binance],
+                ReconnectPolicy::default(),
+            );
+
+            let mut local = BookState::from_snapshot(hub.order_book(listing.clone(), 20).await.unwrap());
+            let mut sub = hub.subscribe_order_book(listing.clone(), 20).await.unwrap();
+
+            for action in actions {
+                match action {
+                    Action::Delta(upd) => {
+                        assert_eq!(
+                            producer.try_push(upd),
+                            data_core::stream::PushOutcome::Delivered
+                        );
+                        let ev = sub.recv().await.unwrap();
+                        if let StreamEvent::Item(delta) = ev
+                            && local.apply_update(&delta).is_err()
+                        {
+                            local = BookState::from_snapshot(
+                                hub.order_book(listing.clone(), 20).await.unwrap(),
+                            );
+                        }
+                    }
+                    Action::Gap => {
+                        producer.mark_gap();
+                        let ev = sub.recv().await.unwrap();
+                        assert_eq!(ev, StreamEvent::GapDetected);
+                        local = BookState::from_snapshot(
+                            hub.order_book(listing.clone(), 20).await.unwrap(),
+                        );
+                    }
+                }
+
+                let bids = local.sorted_bids_desc();
+                for w in bids.windows(2) {
+                    assert!(w[0].price > w[1].price);
+                }
+                for lvl in &bids {
+                    assert!(lvl.quantity > Decimal::ZERO);
+                }
+                let asks = local.sorted_asks_asc();
+                for w in asks.windows(2) {
+                    assert!(w[0].price < w[1].price);
+                }
+                for lvl in &asks {
+                    assert!(lvl.quantity > Decimal::ZERO);
+                }
+            }
+
+            assert_eq!(local, ref_book);
+            transport.lifecycle().cancel();
+        });
+    }
+}
+
+#[test]
+fn orderbook_duplicate_zero_qty_crossing_and_partial_overlap_sequences() {
+    let route = VenueRoute::new_static(VenueId::Binance, BINANCE_SPOT);
+    let listing = ListingKey::new(route, "BTC/USDT");
+
+    let snap = OrderBookSnapshot {
+        listing: listing.clone(),
+        sequence: 100,
+        timestamp: UnixMillis::ZERO,
+        bids: vec![
+            OrderBookLevel {
+                price: Decimal::new(100, 0),
+                quantity: Decimal::new(2, 0),
+            },
+            OrderBookLevel {
+                price: Decimal::new(99, 0),
+                quantity: Decimal::ZERO,
+            },
+        ],
+        asks: vec![
+            OrderBookLevel {
+                price: Decimal::new(102, 0),
+                quantity: Decimal::new(4, 0),
+            },
+            OrderBookLevel {
+                price: Decimal::new(103, 0),
+                quantity: Decimal::ZERO,
+            },
+        ],
+    };
+    let mut book = BookState::from_snapshot(snap);
+    assert_eq!(book.sorted_bids_desc().len(), 1);
+    assert_eq!(book.sorted_asks_asc().len(), 1);
+
+    let duplicate_seq = OrderBookUpdate {
+        listing: listing.clone(),
+        is_snapshot: false,
+        first_sequence: 100,
+        last_sequence: 100,
+        previous_sequence: Some(99),
+        timestamp: UnixMillis::ZERO,
+        bids: vec![OrderBookLevel {
+            price: Decimal::new(105, 0),
+            quantity: Decimal::new(9, 0),
+        }],
+        asks: Vec::new(),
+    };
+    assert_eq!(book.apply_update(&duplicate_seq), Ok(false));
+    assert_eq!(book.sequence, 100);
+
+    let overlap_and_zero_missing = OrderBookUpdate {
+        listing: listing.clone(),
+        is_snapshot: false,
+        first_sequence: 100,
+        last_sequence: 102,
+        previous_sequence: None,
+        timestamp: UnixMillis::ZERO,
+        bids: vec![
+            OrderBookLevel {
+                price: Decimal::new(98, 0),
+                quantity: Decimal::ZERO,
+            },
+            OrderBookLevel {
+                price: Decimal::new(103, 0),
+                quantity: Decimal::new(5, 0),
+            },
+        ],
+        asks: vec![OrderBookLevel {
+            price: Decimal::new(101, 0),
+            quantity: Decimal::new(3, 0),
+        }],
+    };
+    assert_eq!(book.apply_update(&overlap_and_zero_missing), Ok(true));
+    assert_eq!(book.sequence, 102);
+
+    let bids = book.sorted_bids_desc();
+    let asks = book.sorted_asks_asc();
+    assert_eq!(bids[0].price, Decimal::new(103, 0));
+    assert_eq!(asks[0].price, Decimal::new(101, 0));
+    assert!(bids[0].price > asks[0].price);
+
+    let uncross_with_zero = OrderBookUpdate {
+        listing,
+        is_snapshot: false,
+        first_sequence: 103,
+        last_sequence: 103,
+        previous_sequence: Some(102),
+        timestamp: UnixMillis::ZERO,
+        bids: vec![OrderBookLevel {
+            price: Decimal::new(103, 0),
+            quantity: Decimal::ZERO,
+        }],
+        asks: Vec::new(),
+    };
+    assert_eq!(book.apply_update(&uncross_with_zero), Ok(true));
+    assert!(book.sorted_bids_desc()[0].price < book.sorted_asks_asc()[0].price);
 }

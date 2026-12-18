@@ -1,16 +1,21 @@
 use std::{fmt, sync::Arc};
 
 use ahash::{AHashMap, AHashSet};
-use data_core::{LocalizedError as _, StreamCloseReason, UnixMillis};
-use i18n::{Locale, t};
+use data_core::{error::LocalizedError as _, stream::StreamCloseReason, time::UnixMillis};
+use i18n::{locale::Locale, t};
 use kytrix_model::{
-    FinancialIndexTick, FinancialIndicesCatalog, KytrixError, LocalizedLabel, SessionEntitlements,
+    domains::{FinancialIndexTick, FinancialIndicesCatalog, LocalizedLabel},
+    error::KytrixError,
+    session::SessionEntitlements,
 };
 use serde::{Deserialize, Deserializer, Serialize};
 use smol_str::{SmolStr, format_smolstr};
 use thiserror::Error;
 use ui::kit::icon::IconName;
-use widget::prelude::{FailureSpec, LanguageState, LocalizedText, NoticeSpec};
+use widget::{
+    services::LanguageState,
+    status::{FailureSpec, LocalizedText, NoticeSpec},
+};
 
 pub const MAX_SELECTED_INDICES: usize = 256;
 pub const MAX_MANIFEST_CATEGORIES: usize = 256;

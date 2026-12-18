@@ -1,10 +1,10 @@
 use std::collections::VecDeque;
 
-use market_model::InstrumentSelection;
+use market_model::instrument::InstrumentSelection;
 use smol_str::SmolStr;
 use ui::{color::Color, kit::icon::IconName, theme::Theme};
 
-use crate::identity::{FollowGroup, PaneId};
+use crate::persistence::{FollowGroup, PaneId};
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct FollowGroupBadgeColors {

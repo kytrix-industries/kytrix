@@ -1,5 +1,5 @@
 use serde::{Deserialize, Serialize};
-use widget::prelude::{WidgetConfig, WidgetConfigSchemaVersion};
+use widget::persistence::{WidgetConfig, WidgetConfigSchemaVersion};
 
 #[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
 pub struct PentagonPizzaIndexConfig;

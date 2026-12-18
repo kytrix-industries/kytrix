@@ -91,7 +91,17 @@ fn parse_sdk_version_and_first_diff_offset_handle_edge_cases() {
     assert_eq!(parse_sdk_version(""), None);
     assert_eq!(parse_sdk_version("10..0"), None);
 
+    assert_eq!(first_diff_offset(b"", b""), None);
     assert_eq!(first_diff_offset(b"abc", b"abc"), None);
     assert_eq!(first_diff_offset(b"abc", b"axc"), Some(1));
     assert_eq!(first_diff_offset(b"abc", b"abcd"), Some(3));
+    assert_eq!(first_diff_offset(b"abcd", b"abc"), Some(3));
+
+    let mismatch_msg = DxilError::Mismatch {
+        count: 1,
+        detail: "  vs_quad.dxil".to_owned(),
+    }
+    .to_string();
+    assert!(mismatch_msg.contains("1 shader"));
+    assert!(mismatch_msg.contains("vs_quad.dxil"));
 }

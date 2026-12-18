@@ -2,14 +2,17 @@ use std::io::Read;
 
 use ahash::AHashMap;
 use base64::{Engine as _, engine::general_purpose::STANDARD};
-use data_core::{Decimal, UnixMillis, parse_decimal};
+use data_core::{
+    decimal::{Decimal, parse_decimal},
+    time::UnixMillis,
+};
 use flate2::read::DeflateDecoder;
-use market_model::{MarketError, TradeSide};
+use market_model::{error::MarketError, market::TradeSide};
 use serde::{Deserialize, Deserializer, Serialize, de::DeserializeOwned};
 use smol_str::SmolStr;
 
 #[derive(Clone, Copy)]
-pub(crate) struct WireDecimal(pub(crate) Decimal);
+pub(crate) struct WireDecimal(pub Decimal);
 
 impl<'de> Deserialize<'de> for WireDecimal {
     fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
@@ -40,481 +43,481 @@ impl WireTradeSide {
 #[derive(Serialize)]
 pub(crate) struct InfoTypeReq {
     #[serde(rename = "type")]
-    pub(crate) kind: &'static str,
+    pub kind: &'static str,
 }
 
 #[derive(Serialize)]
 pub(crate) struct InfoDexReq<'a> {
     #[serde(rename = "type")]
-    pub(crate) kind: &'static str,
+    pub kind: &'static str,
     #[serde(rename = "dex", skip_serializing_if = "Option::is_none")]
-    pub(crate) dex: Option<&'a str>,
+    pub dex: Option<&'a str>,
 }
 
 #[derive(Serialize)]
 pub(crate) struct InfoCoinReq<'a> {
     #[serde(rename = "type")]
-    pub(crate) kind: &'static str,
+    pub kind: &'static str,
     #[serde(rename = "coin")]
-    pub(crate) coin: &'a str,
+    pub coin: &'a str,
 }
 
 #[derive(Serialize)]
 pub(crate) struct CandleSnapshotReq<'a> {
     #[serde(rename = "type")]
-    pub(crate) kind: &'static str,
+    pub kind: &'static str,
     #[serde(rename = "req")]
-    pub(crate) req: CandleSnapshotInner<'a>,
+    pub req: CandleSnapshotInner<'a>,
 }
 
 #[derive(Serialize)]
 pub(crate) struct CandleSnapshotInner<'a> {
     #[serde(rename = "coin")]
-    pub(crate) coin: &'a str,
+    pub coin: &'a str,
     #[serde(rename = "interval")]
-    pub(crate) interval: &'a str,
+    pub interval: &'a str,
     #[serde(rename = "startTime")]
-    pub(crate) start_time: i64,
+    pub start_time: i64,
     #[serde(rename = "endTime")]
-    pub(crate) end_time: i64,
+    pub end_time: i64,
 }
 
 #[derive(Serialize)]
 pub(crate) struct InfoUserReq<'a> {
     #[serde(rename = "type")]
-    pub(crate) kind: &'static str,
+    pub kind: &'static str,
     #[serde(rename = "user")]
-    pub(crate) user: &'a str,
+    pub user: &'a str,
     #[serde(rename = "dex", skip_serializing_if = "Option::is_none")]
-    pub(crate) dex: Option<&'a str>,
+    pub dex: Option<&'a str>,
 }
 
 #[derive(Serialize)]
 pub(crate) struct InfoUserFillsReq<'a> {
     #[serde(rename = "type")]
-    pub(crate) kind: &'static str,
+    pub kind: &'static str,
     #[serde(rename = "user")]
-    pub(crate) user: &'a str,
+    pub user: &'a str,
     #[serde(rename = "aggregateByTime")]
-    pub(crate) aggregate_by_time: bool,
+    pub aggregate_by_time: bool,
 }
 
 #[derive(Serialize)]
 pub(crate) struct InfoUserFillsByTimeReq<'a> {
     #[serde(rename = "type")]
-    pub(crate) kind: &'static str,
+    pub kind: &'static str,
     #[serde(rename = "user")]
-    pub(crate) user: &'a str,
+    pub user: &'a str,
     #[serde(rename = "startTime")]
-    pub(crate) start_time: i64,
+    pub start_time: i64,
     #[serde(rename = "endTime")]
-    pub(crate) end_time: i64,
+    pub end_time: i64,
     #[serde(rename = "aggregateByTime")]
-    pub(crate) aggregate_by_time: bool,
+    pub aggregate_by_time: bool,
 }
 
 #[derive(Serialize)]
 pub(crate) struct InfoUserLedgerReq<'a> {
     #[serde(rename = "type")]
-    pub(crate) kind: &'static str,
+    pub kind: &'static str,
     #[serde(rename = "user")]
-    pub(crate) user: &'a str,
+    pub user: &'a str,
     #[serde(rename = "startTime")]
-    pub(crate) start_time: i64,
+    pub start_time: i64,
 }
 
 #[derive(Deserialize)]
 pub(crate) struct WirePerpMeta {
     #[serde(rename = "universe")]
-    pub(crate) universe: Vec<WirePerpAsset>,
+    pub universe: Vec<WirePerpAsset>,
 }
 
 #[derive(Deserialize)]
 pub(crate) struct WirePerpAsset {
     #[serde(rename = "name")]
-    pub(crate) name: SmolStr,
+    pub name: SmolStr,
     #[serde(rename = "szDecimals")]
-    pub(crate) sz_decimals: u32,
+    pub sz_decimals: u32,
     #[serde(default, rename = "isDelisted")]
-    pub(crate) is_delisted: bool,
+    pub is_delisted: bool,
 }
 
 #[derive(Deserialize)]
 pub(crate) struct WirePerpDex {
     #[serde(rename = "name")]
-    pub(crate) name: SmolStr,
+    pub name: SmolStr,
 }
 
 #[derive(Deserialize)]
 pub(crate) struct WireSpotMeta {
     #[serde(rename = "tokens")]
-    pub(crate) tokens: Vec<WireSpotToken>,
+    pub tokens: Vec<WireSpotToken>,
     #[serde(rename = "universe")]
-    pub(crate) universe: Vec<WireSpotPair>,
+    pub universe: Vec<WireSpotPair>,
 }
 
 #[derive(Deserialize)]
 pub(crate) struct WireSpotToken {
     #[serde(rename = "name")]
-    pub(crate) name: SmolStr,
+    pub name: SmolStr,
     #[serde(rename = "szDecimals")]
-    pub(crate) sz_decimals: u32,
+    pub sz_decimals: u32,
     #[serde(rename = "index")]
-    pub(crate) index: u32,
+    pub index: u32,
 }
 
 #[derive(Deserialize)]
 pub(crate) struct WireSpotPair {
     #[serde(rename = "tokens")]
-    pub(crate) tokens: [u32; 2],
+    pub tokens: [u32; 2],
     #[serde(rename = "name")]
-    pub(crate) name: SmolStr,
+    pub name: SmolStr,
     #[serde(rename = "index")]
-    pub(crate) index: u32,
+    pub index: u32,
 }
 
 #[derive(Deserialize)]
 pub(crate) struct WireOutcomeMeta {
     #[serde(default, rename = "outcomes")]
-    pub(crate) outcomes: Vec<WireOutcome>,
+    pub outcomes: Vec<WireOutcome>,
     #[serde(default, rename = "questions")]
-    pub(crate) questions: Vec<WireOutcomeQuestion>,
+    pub questions: Vec<WireOutcomeQuestion>,
 }
 
 #[derive(Deserialize)]
 pub(crate) struct WireOutcome {
     #[serde(rename = "outcome")]
-    pub(crate) outcome: u64,
+    pub outcome: u64,
     #[serde(rename = "name")]
-    pub(crate) name: SmolStr,
+    pub name: SmolStr,
     #[serde(default, rename = "description")]
-    pub(crate) description: SmolStr,
+    pub description: SmolStr,
     #[serde(default, rename = "sideSpecs")]
-    pub(crate) side_specs: Vec<WireOutcomeSideSpec>,
+    pub side_specs: Vec<WireOutcomeSideSpec>,
     #[serde(default, rename = "quoteToken")]
-    pub(crate) quote_token: Option<SmolStr>,
+    pub quote_token: Option<SmolStr>,
     #[serde(default, rename = "venue")]
-    pub(crate) venue: Option<SmolStr>,
+    pub venue: Option<SmolStr>,
 }
 
 #[derive(Deserialize)]
 pub(crate) struct WireOutcomeSideSpec {
     #[serde(rename = "name")]
-    pub(crate) name: SmolStr,
+    pub name: SmolStr,
 }
 
 #[derive(Deserialize)]
 pub(crate) struct WireOutcomeQuestion {
     #[serde(rename = "question")]
-    pub(crate) question: u64,
+    pub question: u64,
     #[serde(rename = "name")]
-    pub(crate) name: SmolStr,
+    pub name: SmolStr,
     #[serde(default, rename = "description")]
-    pub(crate) description: SmolStr,
+    pub description: SmolStr,
     #[serde(default, rename = "fallbackOutcome")]
-    pub(crate) fallback_outcome: Option<u64>,
+    pub fallback_outcome: Option<u64>,
     #[serde(default, rename = "namedOutcomes")]
-    pub(crate) named_outcomes: Vec<u64>,
+    pub named_outcomes: Vec<u64>,
     #[serde(default, rename = "settledNamedOutcomes")]
-    pub(crate) settled_named_outcomes: Vec<u64>,
+    pub settled_named_outcomes: Vec<u64>,
 }
 
 #[derive(Deserialize)]
 pub(crate) struct WireOutcomeTemplates {
     #[serde(default, rename = "templates")]
-    pub(crate) templates: Vec<WireOutcomeTemplate>,
+    pub templates: Vec<WireOutcomeTemplate>,
 }
 
 #[derive(Deserialize)]
 pub(crate) struct WireOutcomeTemplate {
     #[serde(rename = "id")]
-    pub(crate) id: u64,
+    pub id: u64,
     #[serde(rename = "name")]
-    pub(crate) name: SmolStr,
+    pub name: SmolStr,
 }
 
 #[derive(Deserialize)]
 pub(crate) struct WireAssetCtx {
     #[serde(default, rename = "coin")]
-    pub(crate) coin: Option<SmolStr>,
+    pub coin: Option<SmolStr>,
     #[serde(rename = "prevDayPx")]
-    pub(crate) prev_day_px: WireDecimal,
+    pub prev_day_px: WireDecimal,
     #[serde(rename = "markPx")]
-    pub(crate) mark_px: WireDecimal,
+    pub mark_px: WireDecimal,
     #[serde(default, rename = "midPx")]
-    pub(crate) mid_px: Option<WireDecimal>,
+    pub mid_px: Option<WireDecimal>,
     #[serde(default, rename = "oraclePx")]
-    pub(crate) oracle_px: Option<WireDecimal>,
+    pub oracle_px: Option<WireDecimal>,
     #[serde(default, rename = "dayBaseVlm")]
-    pub(crate) day_base_vlm: Option<WireDecimal>,
+    pub day_base_vlm: Option<WireDecimal>,
     #[serde(default, rename = "dayNtlVlm")]
-    pub(crate) day_ntl_vlm: Option<WireDecimal>,
+    pub day_ntl_vlm: Option<WireDecimal>,
 }
 
 #[derive(Deserialize)]
 pub(crate) struct WireCandle {
     #[serde(rename = "t")]
-    pub(crate) open_time: UnixMillis,
+    pub open_time: UnixMillis,
     #[serde(rename = "T")]
-    pub(crate) close_time: UnixMillis,
+    pub close_time: UnixMillis,
     #[serde(rename = "s")]
-    pub(crate) symbol: SmolStr,
+    pub symbol: SmolStr,
     #[serde(rename = "i")]
-    pub(crate) interval: SmolStr,
+    pub interval: SmolStr,
     #[serde(rename = "o")]
-    pub(crate) open: WireDecimal,
+    pub open: WireDecimal,
     #[serde(rename = "h")]
-    pub(crate) high: WireDecimal,
+    pub high: WireDecimal,
     #[serde(rename = "l")]
-    pub(crate) low: WireDecimal,
+    pub low: WireDecimal,
     #[serde(rename = "c")]
-    pub(crate) close: WireDecimal,
+    pub close: WireDecimal,
     #[serde(rename = "v")]
-    pub(crate) volume: WireDecimal,
+    pub volume: WireDecimal,
 }
 
 #[derive(Deserialize)]
 pub(crate) struct WireL2Book {
     #[serde(rename = "coin")]
-    pub(crate) coin: SmolStr,
+    pub coin: SmolStr,
     #[serde(rename = "time")]
-    pub(crate) time: UnixMillis,
+    pub time: UnixMillis,
     #[serde(rename = "levels")]
-    pub(crate) levels: [Vec<WireL2Level>; 2],
+    pub levels: [Vec<WireL2Level>; 2],
 }
 
 #[derive(Deserialize)]
 pub(crate) struct WireL2Level {
     #[serde(rename = "px")]
-    pub(crate) px: WireDecimal,
+    pub px: WireDecimal,
     #[serde(rename = "sz")]
-    pub(crate) sz: WireDecimal,
+    pub sz: WireDecimal,
 }
 
 #[derive(Deserialize)]
 pub(crate) struct WireTrade {
     #[serde(rename = "coin")]
-    pub(crate) coin: SmolStr,
+    pub coin: SmolStr,
     #[serde(rename = "side")]
-    pub(crate) side: WireTradeSide,
+    pub side: WireTradeSide,
     #[serde(rename = "px")]
-    pub(crate) px: WireDecimal,
+    pub px: WireDecimal,
     #[serde(rename = "sz")]
-    pub(crate) sz: WireDecimal,
+    pub sz: WireDecimal,
     #[serde(rename = "time")]
-    pub(crate) time: UnixMillis,
+    pub time: UnixMillis,
     #[serde(rename = "tid")]
-    pub(crate) tid: u64,
+    pub tid: u64,
 }
 
 #[derive(Deserialize)]
 pub(crate) struct WireSpotClearinghouseState {
     #[serde(default, rename = "balances")]
-    pub(crate) balances: Vec<WireSpotBalance>,
+    pub balances: Vec<WireSpotBalance>,
 }
 
 #[derive(Deserialize)]
 pub(crate) struct WireSpotBalance {
     #[serde(rename = "coin")]
-    pub(crate) coin: SmolStr,
+    pub coin: SmolStr,
     #[serde(rename = "total")]
-    pub(crate) total: WireDecimal,
+    pub total: WireDecimal,
     #[serde(rename = "hold")]
-    pub(crate) hold: WireDecimal,
+    pub hold: WireDecimal,
 }
 
 #[derive(Deserialize)]
 pub(crate) struct WireClearinghouseState {
     #[serde(default, rename = "assetPositions")]
-    pub(crate) asset_positions: Vec<WireAssetPositionWrapper>,
+    pub asset_positions: Vec<WireAssetPositionWrapper>,
 }
 
 #[derive(Deserialize)]
 pub(crate) struct WireAssetPositionWrapper {
     #[serde(rename = "position")]
-    pub(crate) position: WirePerpPosition,
+    pub position: WirePerpPosition,
 }
 
 #[derive(Deserialize)]
 pub(crate) struct WirePerpPosition {
     #[serde(rename = "coin")]
-    pub(crate) coin: SmolStr,
+    pub coin: SmolStr,
     #[serde(rename = "szi")]
-    pub(crate) szi: WireDecimal,
+    pub szi: WireDecimal,
     #[serde(default, rename = "entryPx")]
-    pub(crate) entry_px: Option<WireDecimal>,
+    pub entry_px: Option<WireDecimal>,
     #[serde(default, rename = "positionValue")]
-    pub(crate) position_value: Option<WireDecimal>,
+    pub position_value: Option<WireDecimal>,
     #[serde(rename = "unrealizedPnl")]
-    pub(crate) unrealized_pnl: WireDecimal,
+    pub unrealized_pnl: WireDecimal,
     #[serde(default, rename = "liquidationPx")]
-    pub(crate) liquidation_px: Option<WireDecimal>,
+    pub liquidation_px: Option<WireDecimal>,
     #[serde(default, rename = "marginUsed")]
-    pub(crate) margin_used: Option<WireDecimal>,
+    pub margin_used: Option<WireDecimal>,
     #[serde(default, rename = "cumFunding")]
-    pub(crate) cum_funding: Option<WireCumFunding>,
+    pub cum_funding: Option<WireCumFunding>,
 }
 
 #[derive(Deserialize)]
 pub(crate) struct WireCumFunding {
     #[serde(rename = "sinceOpen")]
-    pub(crate) since_open: WireDecimal,
+    pub since_open: WireDecimal,
 }
 
 #[derive(Deserialize)]
 pub(crate) struct WireOpenOrder {
     #[serde(rename = "coin")]
-    pub(crate) coin: SmolStr,
+    pub coin: SmolStr,
     #[serde(rename = "side")]
-    pub(crate) side: WireTradeSide,
+    pub side: WireTradeSide,
     #[serde(rename = "limitPx")]
-    pub(crate) limit_px: WireDecimal,
+    pub limit_px: WireDecimal,
     #[serde(rename = "sz")]
-    pub(crate) sz: WireDecimal,
+    pub sz: WireDecimal,
     #[serde(default, rename = "origSz")]
-    pub(crate) orig_sz: Option<WireDecimal>,
+    pub orig_sz: Option<WireDecimal>,
     #[serde(rename = "oid")]
-    pub(crate) oid: u64,
+    pub oid: u64,
     #[serde(rename = "timestamp")]
-    pub(crate) timestamp: UnixMillis,
+    pub timestamp: UnixMillis,
     #[serde(default, rename = "orderType")]
-    pub(crate) order_type: Option<SmolStr>,
+    pub order_type: Option<SmolStr>,
     #[serde(default, rename = "reduceOnly")]
-    pub(crate) reduce_only: bool,
+    pub reduce_only: bool,
     #[serde(default, rename = "triggerPx")]
-    pub(crate) trigger_px: Option<WireDecimal>,
+    pub trigger_px: Option<WireDecimal>,
 }
 
 #[derive(Deserialize)]
 pub(crate) struct WireHistoricalOrder {
     #[serde(rename = "order")]
-    pub(crate) order: WireOpenOrder,
+    pub order: WireOpenOrder,
     #[serde(rename = "status")]
-    pub(crate) status: SmolStr,
+    pub status: SmolStr,
     #[serde(rename = "statusTimestamp")]
-    pub(crate) status_timestamp: UnixMillis,
+    pub status_timestamp: UnixMillis,
 }
 
 #[derive(Deserialize)]
 pub(crate) struct WireFillLiquidation {
     #[serde(default, rename = "method")]
-    pub(crate) method: SmolStr,
+    pub method: SmolStr,
 }
 
 #[derive(Deserialize)]
 pub(crate) struct WireUserFill {
     #[serde(rename = "coin")]
-    pub(crate) coin: SmolStr,
+    pub coin: SmolStr,
     #[serde(rename = "px")]
-    pub(crate) px: WireDecimal,
+    pub px: WireDecimal,
     #[serde(rename = "sz")]
-    pub(crate) sz: WireDecimal,
+    pub sz: WireDecimal,
     #[serde(rename = "side")]
-    pub(crate) side: WireTradeSide,
+    pub side: WireTradeSide,
     #[serde(rename = "time")]
-    pub(crate) time: UnixMillis,
+    pub time: UnixMillis,
     #[serde(rename = "startPosition")]
-    pub(crate) start_position: WireDecimal,
+    pub start_position: WireDecimal,
     #[serde(default, rename = "dir")]
-    pub(crate) dir: Option<SmolStr>,
+    pub dir: Option<SmolStr>,
     #[serde(rename = "closedPnl")]
-    pub(crate) closed_pnl: WireDecimal,
+    pub closed_pnl: WireDecimal,
     #[serde(rename = "fee")]
-    pub(crate) fee: WireDecimal,
+    pub fee: WireDecimal,
     #[serde(default, rename = "feeToken")]
-    pub(crate) fee_token: SmolStr,
+    pub fee_token: SmolStr,
     #[serde(rename = "tid")]
-    pub(crate) tid: u64,
+    pub tid: u64,
     #[serde(default, rename = "liquidation")]
-    pub(crate) liquidation: Option<WireFillLiquidation>,
+    pub liquidation: Option<WireFillLiquidation>,
 }
 
 #[derive(Deserialize)]
 pub(crate) struct WireLedgerUpdate {
     #[serde(rename = "time")]
-    pub(crate) time: UnixMillis,
+    pub time: UnixMillis,
     #[serde(rename = "hash")]
-    pub(crate) hash: SmolStr,
+    pub hash: SmolStr,
     #[serde(rename = "delta")]
-    pub(crate) delta: WireLedgerDelta,
+    pub delta: WireLedgerDelta,
 }
 
 #[derive(Deserialize)]
 pub(crate) struct WireLedgerDelta {
     #[serde(rename = "type")]
-    pub(crate) kind: SmolStr,
+    pub kind: SmolStr,
     #[serde(default, rename = "usdc")]
-    pub(crate) usdc: Option<WireDecimal>,
+    pub usdc: Option<WireDecimal>,
     #[serde(default, rename = "usdcValue")]
-    pub(crate) usdc_value: Option<WireDecimal>,
+    pub usdc_value: Option<WireDecimal>,
     #[serde(default, rename = "requestedUsd")]
-    pub(crate) requested_usd: Option<WireDecimal>,
+    pub requested_usd: Option<WireDecimal>,
     #[serde(default, rename = "netWithdrawnUsd")]
-    pub(crate) net_withdrawn_usd: Option<WireDecimal>,
+    pub net_withdrawn_usd: Option<WireDecimal>,
     #[serde(default, rename = "token")]
-    pub(crate) token: Option<SmolStr>,
+    pub token: Option<SmolStr>,
     #[serde(default, rename = "coin")]
-    pub(crate) coin: Option<SmolStr>,
+    pub coin: Option<SmolStr>,
     #[serde(default, rename = "amount")]
-    pub(crate) amount: Option<WireDecimal>,
+    pub amount: Option<WireDecimal>,
     #[serde(default, rename = "user")]
-    pub(crate) user: Option<SmolStr>,
+    pub user: Option<SmolStr>,
     #[serde(default, rename = "destination")]
-    pub(crate) destination: Option<SmolStr>,
+    pub destination: Option<SmolStr>,
     #[serde(default, rename = "toPerp")]
-    pub(crate) to_perp: Option<bool>,
+    pub to_perp: Option<bool>,
 }
 
 #[derive(Serialize)]
 pub(crate) struct WsSubMessage<T: Serialize> {
     #[serde(rename = "method")]
-    pub(crate) method: &'static str,
+    pub method: &'static str,
     #[serde(rename = "subscription")]
-    pub(crate) subscription: T,
+    pub subscription: T,
 }
 
 #[derive(Serialize)]
 pub(crate) struct WsCandleSub<'a> {
     #[serde(rename = "type")]
-    pub(crate) kind: &'static str,
+    pub kind: &'static str,
     #[serde(rename = "coin")]
-    pub(crate) coin: &'a str,
+    pub coin: &'a str,
     #[serde(rename = "interval")]
-    pub(crate) interval: &'a str,
+    pub interval: &'a str,
 }
 
 #[derive(Serialize)]
 pub(crate) struct WsCoinSub<'a> {
     #[serde(rename = "type")]
-    pub(crate) kind: &'static str,
+    pub kind: &'static str,
     #[serde(rename = "coin")]
-    pub(crate) coin: &'a str,
+    pub coin: &'a str,
 }
 
 #[derive(Serialize)]
 pub(crate) struct WsUserSub<'a> {
     #[serde(rename = "type")]
-    pub(crate) kind: &'static str,
+    pub kind: &'static str,
     #[serde(rename = "user")]
-    pub(crate) user: &'a str,
+    pub user: &'a str,
 }
 
 #[derive(Serialize)]
 pub(crate) struct WsSimpleSub {
     #[serde(rename = "type")]
-    pub(crate) kind: &'static str,
+    pub kind: &'static str,
 }
 
 #[derive(Deserialize)]
 pub(crate) struct WsChannelHeader {
     #[serde(rename = "channel")]
-    pub(crate) channel: SmolStr,
+    pub channel: SmolStr,
 }
 
 #[derive(Deserialize)]
 pub(crate) struct WsEnvelope<T> {
     #[serde(rename = "data")]
-    pub(crate) data: T,
+    pub data: T,
 }
 
 pub(crate) fn matches_ws_channel(text: &str, expected: &[&str]) -> bool {
@@ -535,35 +538,35 @@ pub(crate) fn decode_ws_channel<T: DeserializeOwned>(text: &str, expected: &[&st
 #[derive(Deserialize)]
 pub(crate) struct WsActiveAssetCtxData {
     #[serde(rename = "coin")]
-    pub(crate) coin: SmolStr,
+    pub coin: SmolStr,
     #[serde(rename = "ctx")]
-    pub(crate) ctx: WireAssetCtx,
+    pub ctx: WireAssetCtx,
 }
 
 #[derive(Deserialize)]
 pub(crate) struct WsAllMidsData {
     #[serde(rename = "mids")]
-    pub(crate) mids: AHashMap<SmolStr, SmolStr>,
+    pub mids: AHashMap<SmolStr, SmolStr>,
 }
 
 #[derive(Deserialize)]
 pub(crate) struct WsUserFillsData {
     #[serde(default, rename = "isSnapshot")]
-    pub(crate) is_snapshot: bool,
+    pub is_snapshot: bool,
     #[serde(rename = "user")]
-    pub(crate) user: SmolStr,
+    pub user: SmolStr,
     #[serde(rename = "fills")]
-    pub(crate) fills: Vec<WireUserFill>,
+    pub fills: Vec<WireUserFill>,
 }
 
 #[derive(Deserialize)]
 pub(crate) struct WsUserLedgerData {
     #[serde(default, rename = "isSnapshot")]
-    pub(crate) is_snapshot: bool,
+    pub is_snapshot: bool,
     #[serde(rename = "user")]
-    pub(crate) user: SmolStr,
+    pub user: SmolStr,
     #[serde(rename = "nonFundingLedgerUpdates")]
-    pub(crate) updates: Vec<WireLedgerUpdate>,
+    pub updates: Vec<WireLedgerUpdate>,
 }
 
 #[derive(Default)]
@@ -586,13 +589,13 @@ pub(crate) struct WireFastAssetCtxPatch {
         rename = "markPx",
         deserialize_with = "deserialize_patch_field"
     )]
-    pub(crate) mark_px: PatchField,
+    pub mark_px: PatchField,
     #[serde(
         default,
         rename = "midPx",
         deserialize_with = "deserialize_patch_field"
     )]
-    pub(crate) mid_px: PatchField,
+    pub mid_px: PatchField,
 }
 
 pub(crate) fn decode_fast_asset_ctxs(

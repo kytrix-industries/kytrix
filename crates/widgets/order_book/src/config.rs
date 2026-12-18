@@ -1,6 +1,6 @@
-use data_core::Decimal;
+use data_core::decimal::Decimal;
 use serde::{Deserialize, Serialize};
-use widget::prelude::{WidgetConfig, WidgetConfigSchemaVersion};
+use widget::persistence::{WidgetConfig, WidgetConfigSchemaVersion};
 
 use crate::{
     depth::{TARGET_DEFAULT_DEPTH, UI_MAX_DEPTH},

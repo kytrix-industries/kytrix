@@ -1,8 +1,12 @@
 use std::{cell::RefCell, rc::Rc, sync::Arc};
 
 use ahash::{AHashMap, AHashSet};
-use i18n::Locale;
-use kytrix_model::{KytrixDataSource, MediaStore, MutationOutcome, XStreamEvent, XUserProfile};
+use i18n::locale::Locale;
+use kytrix_model::{
+    domains::{XStreamEvent, XUserProfile},
+    error::MutationOutcome,
+    ports::{KytrixDataSource, MediaStore},
+};
 use smol_str::SmolStr;
 use time::UtcOffset;
 use ui::{
@@ -12,7 +16,15 @@ use ui::{
     text::shaper::TextShaper,
     tree::NodeId,
 };
-use widget::prelude::*;
+use widget::{
+    contract::{Widget, WidgetContext, WidgetInit},
+    descriptor::{WidgetCategory, WidgetDescriptor},
+    header::mount_trailing_header,
+    identity::WidgetId,
+    persistence::WidgetConfig,
+    services::LanguageState,
+    status::WidgetStatusState,
+};
 
 use crate::{
     config::XFeedConfig,
@@ -571,7 +583,7 @@ impl XFeedWidget {
                         }
                     }
                 }
-                (XRpcSlot::SearchUsers, XRpcOutput::SearchUsers { query: _, result }) => {
+                (XRpcSlot::SearchUsers, XRpcOutput::SearchUsers { result, .. }) => {
                     self.searching_users = false;
                     match result {
                         Ok(profiles) => {

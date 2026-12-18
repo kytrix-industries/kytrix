@@ -101,6 +101,7 @@ impl<T> GenSlab<T> {
         let val = self.slots.get(i as usize)?.as_ref()?;
         Some((self.gens[i as usize], val))
     }
+    #[cfg(test)]
     pub(crate) fn get_mut_by_index(&mut self, i: u32) -> Option<&mut T> {
         self.slots.get_mut(i as usize)?.as_mut()
     }

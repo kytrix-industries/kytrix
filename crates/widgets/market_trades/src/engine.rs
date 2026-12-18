@@ -1,8 +1,14 @@
 use std::collections::VecDeque;
 
 use ahash::AHashMap;
-use data_core::{Decimal, UnixMillis, format_decimal_places};
-use market_model::{ListingInfo, MarketTrade, QuantityKind, TradeSide};
+use data_core::{
+    decimal::{Decimal, format_decimal_places},
+    time::UnixMillis,
+};
+use market_model::{
+    instrument::{ListingInfo, QuantityKind},
+    market::{MarketTrade, TradeSide},
+};
 use rust_decimal::prelude::ToPrimitive as _;
 use smol_str::{SmolStr, format_smolstr};
 use time::UtcOffset;
@@ -102,7 +108,7 @@ pub fn is_valid_trade(trade: &MarketTrade) -> bool {
 
 pub type TradeSortKey = (UnixMillis, u64);
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub struct RawTrade {
     pub id: u64,
     pub timestamp: UnixMillis,
@@ -110,6 +116,7 @@ pub struct RawTrade {
     pub price: Decimal,
     pub quantity: Decimal,
     pub notional: Decimal,
+    pub qty_f64: f64,
 }
 
 impl RawTrade {
@@ -121,6 +128,7 @@ impl RawTrade {
             price: trade.price,
             quantity: trade.quantity,
             notional: compute_notional(trade.price, trade.quantity, meta),
+            qty_f64: trade.quantity.to_f64().unwrap_or(0.0).max(0.0),
         }
     }
 
@@ -155,7 +163,7 @@ impl DisplayRow {
             quantity: raw.quantity,
             notional: raw.notional,
             fill_count: 1,
-            qty_f64: raw.quantity.to_f64().unwrap_or(0.0).max(0.0),
+            qty_f64: raw.qty_f64,
         }
     }
 
@@ -194,7 +202,6 @@ impl DisplayRow {
         self.quantity = self.quantity.saturating_add(older.quantity);
         self.notional = self.notional.saturating_add(older.notional);
         self.fill_count = self.fill_count.saturating_add(1);
-        self.qty_f64 = self.quantity.to_f64().unwrap_or(0.0).max(0.0);
     }
 }
 
@@ -769,6 +776,7 @@ impl TradeEngine {
             return;
         }
 
+        let pass_all = self.min_notional == MinNotionalFilter::All;
         let threshold = self.min_notional.threshold_decimal();
         let mut current: Option<DisplayRow> = None;
         let mut is_first_bucket = true;
@@ -781,10 +789,13 @@ impl TradeEngine {
                         bucket.merge_older(raw);
                         continue;
                     }
-                    let finished = *bucket;
+                    let mut finished = *bucket;
+                    if finished.fill_count > 1 {
+                        finished.qty_f64 = finished.quantity.to_f64().unwrap_or(0.0).max(0.0);
+                    }
                     self.scale_scratch.push(finished.qty_f64);
                     sum_qty_f64 += finished.qty_f64;
-                    let passes = finished.notional >= threshold;
+                    let passes = pass_all || finished.notional >= threshold;
                     if is_first_bucket {
                         self.agg_head = Some(finished);
                         self.agg_head_emitted = passes;
@@ -805,7 +816,7 @@ impl TradeEngine {
                 let row = DisplayRow::from_raw(raw);
                 self.scale_scratch.push(row.qty_f64);
                 sum_qty_f64 += row.qty_f64;
-                let passes = row.notional >= threshold;
+                let passes = pass_all || row.notional >= threshold;
                 if is_first_bucket {
                     self.agg_head = Some(row);
                     self.agg_head_emitted = passes;
@@ -821,10 +832,13 @@ impl TradeEngine {
             }
         }
 
-        if let Some(finished) = current {
+        if let Some(mut finished) = current {
+            if finished.fill_count > 1 {
+                finished.qty_f64 = finished.quantity.to_f64().unwrap_or(0.0).max(0.0);
+            }
             self.scale_scratch.push(finished.qty_f64);
             sum_qty_f64 += finished.qty_f64;
-            let passes = finished.notional >= threshold;
+            let passes = pass_all || finished.notional >= threshold;
             if is_first_bucket {
                 self.agg_head = Some(finished);
                 self.agg_head_emitted = passes;
@@ -856,9 +870,8 @@ impl TradeEngine {
         }
         let mut sum = 0.0_f64;
         for raw in &self.raw {
-            let q = raw.quantity.to_f64().unwrap_or(0.0).max(0.0);
-            self.scale_scratch.push(q);
-            sum += q;
+            self.scale_scratch.push(raw.qty_f64);
+            sum += raw.qty_f64;
         }
         self.scale_metrics = compute_scale_metrics(&mut self.scale_scratch, sum);
     }

@@ -14,7 +14,7 @@ use tokio_util::sync::CancellationToken;
 use crate::{
     error::TransportError,
     http::{HttpClientPool, HttpExecutor},
-    proxy::{DefaultSystemProxy, ProxyRouter, ProxyTable, SystemProxyProvider},
+    proxy::router::{DefaultSystemProxy, ProxyRouter, ProxyTable, SystemProxyProvider},
     ws::WsClientPool,
 };
 

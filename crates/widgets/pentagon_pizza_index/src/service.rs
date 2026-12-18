@@ -3,11 +3,11 @@ use std::{
     time::{Duration, Instant},
 };
 
-use kytrix_model::KytrixDataSource;
+use kytrix_model::ports::KytrixDataSource;
 use tokio::{runtime::Handle, sync::mpsc, time::Instant as TokioInstant};
 use tokio_util::sync::CancellationToken;
 use ui::runtime::types::Dispatcher;
-use widget::prelude::{ChannelSender, StreamScope, WidgetChannel};
+use widget::async_bridge::{ChannelSender, StreamScope, WidgetChannel};
 
 use crate::model::{PentagonPizzaError, PentagonPizzaReading, REFRESH_INTERVAL};
 

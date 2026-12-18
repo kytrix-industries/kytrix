@@ -13,7 +13,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use market_model::PositionSide;
+use market_model::market::PositionSide;
 #[cfg(feature = "audio")]
 use rodio::{buffer::SamplesBuffer, stream::DeviceSinkBuilder};
 

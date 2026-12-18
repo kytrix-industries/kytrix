@@ -1,4 +1,5 @@
 use std::{
+    collections::BTreeMap,
     io,
     net::SocketAddr,
     path::{Path, PathBuf},
@@ -12,15 +13,15 @@ use std::{
 };
 
 use bytes::Bytes;
-use data_core::{
+use data_core::download::{
     DownloadFailure, DownloadId, DownloadManager, DownloadRequest, DownloadStatus, DownloadTask,
-    ReleaseFetchError, ReleaseFetcher, ReleaseFormat,
+    ReleaseFetchError, ReleaseFetcher, ReleaseFormat, ReleaseManifest, ReleasePlatformAsset,
 };
 use http::{
     HeaderMap, HeaderValue, Request, Response, StatusCode,
     header::{
         ACCEPT, ACCEPT_ENCODING, CONTENT_LENGTH, CONTENT_RANGE, ETAG, IF_RANGE, LAST_MODIFIED,
-        LOCATION, RANGE,
+        LOCATION, RANGE, RETRY_AFTER,
     },
 };
 use hyper::{
@@ -30,6 +31,7 @@ use hyper::{
 };
 use hyper_util::rt::TokioIo;
 use parking_lot::Mutex;
+use proptest::prelude::*;
 use semver::Version;
 use sha2::{Digest, Sha256};
 use smol_str::SmolStr;
@@ -43,20 +45,22 @@ use tokio::{
 };
 use tokio_util::sync::CancellationToken;
 use transport::{
-    HttpProfile, ProxyRule, ProxyTable, ResolvedProxy, RouteKey, SystemProxyProvider,
-    TransportError, TransportHub, TransportPolicy,
+    error::TransportError,
+    http::HttpProfile,
+    hub::{TransportHub, TransportPolicy},
+    proxy::router::{ProxyRule, ProxyTable, ResolvedProxy, RouteKey, SystemProxyProvider},
 };
 use url::Url;
 
 use crate::{
-    ContentRange, DEFAULT_MANIFEST_URL, DEFAULT_RELEASES_PAGE_URL, DownloadProvider,
-    HttpReleaseFetcher, extract_validator,
     fetch::{
         TransferProgress, build_request_headers, ensure_parent_dir, execute_download,
         hash_existing_part, map_transport_error, open_partial_for_resume, stream_response_body,
     },
-    parse_content_range, partial_path,
-    provider::compute_mb_per_second,
+    partial::partial_path,
+    provider::{DownloadProvider, compute_mb_per_second},
+    range::{ContentRange, extract_validator, parse_content_range},
+    release::{DEFAULT_MANIFEST_URL, DEFAULT_RELEASES_PAGE_URL, HttpReleaseFetcher},
 };
 
 fn test_runtime() -> Runtime {
@@ -153,6 +157,29 @@ impl SystemProxyProvider for FailingSystemProxy {
     }
 }
 
+struct FullBytes(Option<Bytes>);
+
+impl Body for FullBytes {
+    type Data = Bytes;
+    type Error = io::Error;
+
+    fn poll_frame(
+        mut self: Pin<&mut Self>,
+        _cx: &mut Context<'_>,
+    ) -> Poll<Option<Result<Frame<Self::Data>, Self::Error>>> {
+        Poll::Ready(self.0.take().map(|data| Ok(Frame::data(data))))
+    }
+
+    fn size_hint(&self) -> hyper::body::SizeHint {
+        let len = self.0.as_ref().map_or(0, Bytes::len) as u64;
+        hyper::body::SizeHint::with_exact(len)
+    }
+}
+
+fn full_body(data: impl Into<Bytes>) -> FullBytes {
+    FullBytes(Some(data.into()))
+}
+
 async fn spawn_http_server<F, Fut, B>(handle: &Handle, handler: F) -> SocketAddr
 where
     F: Fn(Request<Incoming>) -> Fut + Send + Sync + 'static,
@@ -208,29 +235,6 @@ async fn spawn_raw_tcp_server(handle: &Handle, response: Vec<u8>) -> SocketAddr 
     addr
 }
 
-struct FullBytes(Option<Bytes>);
-
-impl Body for FullBytes {
-    type Data = Bytes;
-    type Error = io::Error;
-
-    fn poll_frame(
-        mut self: Pin<&mut Self>,
-        _cx: &mut Context<'_>,
-    ) -> Poll<Option<Result<Frame<Self::Data>, Self::Error>>> {
-        Poll::Ready(self.0.take().map(|data| Ok(Frame::data(data))))
-    }
-
-    fn size_hint(&self) -> hyper::body::SizeHint {
-        let len = self.0.as_ref().map_or(0, Bytes::len) as u64;
-        hyper::body::SizeHint::with_exact(len)
-    }
-}
-
-fn full_body(data: impl Into<Bytes>) -> FullBytes {
-    FullBytes(Some(data.into()))
-}
-
 async fn wait_for_task<F>(
     rx: &mut tokio::sync::watch::Receiver<Arc<[DownloadTask]>>,
     id: DownloadId,
@@ -277,27 +281,15 @@ fn partial_path_appends_suffix_or_rejects_missing_filename() {
 }
 
 #[test]
-fn content_range_and_validator_parsing() {
-    let range = parse_content_range("bytes 0-9/10").unwrap();
-    let cloned = range;
+fn content_range_parses_valid_and_rejects_malformed_headers() {
     assert_eq!(
-        cloned,
-        ContentRange {
+        parse_content_range("bytes 0-9/10"),
+        Some(ContentRange {
             start: 0,
             end: 9,
             total: Some(10)
-        }
+        })
     );
-    assert_ne!(
-        range,
-        ContentRange {
-            start: 0,
-            end: 9,
-            total: None
-        }
-    );
-    assert!(!format!("{range:?}").is_empty());
-
     assert_eq!(
         parse_content_range("  BYTES  5-15/100 "),
         Some(ContentRange {
@@ -315,25 +307,29 @@ fn content_range_and_validator_parsing() {
         })
     );
 
-    assert_eq!(parse_content_range("bytes0-9/10"), None);
-    assert_eq!(parse_content_range("items 0-9/10"), None);
-    assert_eq!(parse_content_range("bytes 0-9"), None);
-    assert_eq!(parse_content_range("bytes 0/10"), None);
-    assert_eq!(parse_content_range("bytes -9/10"), None);
-    assert_eq!(parse_content_range("bytes 0-/10"), None);
-    assert_eq!(parse_content_range("bytes 0-9/"), None);
-    assert_eq!(parse_content_range("bytes +0-9/10"), None);
-    assert_eq!(parse_content_range("bytes 0-a/10"), None);
-    assert_eq!(parse_content_range("bytes 0-9/bad"), None);
-    assert_eq!(
-        parse_content_range("bytes 999999999999999999999999999-9/10"),
-        None
-    );
-    assert_eq!(parse_content_range("bytes 10-5/20"), None);
-    assert_eq!(parse_content_range("bytes 0-18446744073709551615/*"), None);
-    assert_eq!(parse_content_range("bytes 0-9/9"), None);
-    assert_eq!(parse_content_range("bytes 0-9/5"), None);
+    for invalid in [
+        "bytes0-9/10",
+        "items 0-9/10",
+        "bytes 0-9",
+        "bytes 0/10",
+        "bytes -9/10",
+        "bytes 0-/10",
+        "bytes 0-9/",
+        "bytes +0-9/10",
+        "bytes 0-a/10",
+        "bytes 0-9/bad",
+        "bytes 999999999999999999999999999-9/10",
+        "bytes 10-5/20",
+        "bytes 0-18446744073709551615/*",
+        "bytes 0-9/9",
+        "bytes 0-9/5",
+    ] {
+        assert_eq!(parse_content_range(invalid), None, "input={invalid}");
+    }
+}
 
+#[test]
+fn extract_validator_prefers_strong_etag_and_falls_back_to_last_modified() {
     let mut headers = HeaderMap::new();
     assert_eq!(extract_validator(&headers), None);
 
@@ -374,7 +370,7 @@ fn content_range_and_validator_parsing() {
 }
 
 #[test]
-fn fetch_helpers_headers_errors_and_io_edges() {
+fn fetch_request_headers_and_transport_error_mapping() {
     let h0 = build_request_headers(0, Some("\"tag\""));
     assert_eq!(h0.get(ACCEPT_ENCODING).unwrap(), "identity");
     assert!(h0.get(RANGE).is_none());
@@ -393,109 +389,102 @@ fn fetch_helpers_headers_errors_and_io_edges() {
     assert_eq!(h3.get(RANGE).unwrap(), "bytes=128-");
     assert!(h3.get(IF_RANGE).is_none());
 
-    assert_eq!(
-        map_transport_error(TransportError::InvalidProxy {
-            reason: SmolStr::new_static("x")
-        }),
-        DownloadFailure::Proxy
-    );
-    assert_eq!(
-        map_transport_error(TransportError::SystemProxy {
-            reason: SmolStr::new_static("x")
-        }),
-        DownloadFailure::Proxy
-    );
-    assert_eq!(
-        map_transport_error(TransportError::RedirectLimit { limit: 10 }),
-        DownloadFailure::Redirect
-    );
-    assert_eq!(
-        map_transport_error(TransportError::RedirectMissingLocation),
-        DownloadFailure::Redirect
-    );
-    assert_eq!(
-        map_transport_error(TransportError::RedirectMalformedLocation {
-            location: SmolStr::new_static("x")
-        }),
-        DownloadFailure::Redirect
-    );
-    assert_eq!(
-        map_transport_error(TransportError::RedirectDisallowedScheme {
-            scheme: SmolStr::new_static("ftp")
-        }),
-        DownloadFailure::Redirect
-    );
-    assert_eq!(
-        map_transport_error(TransportError::RedirectDowngrade),
-        DownloadFailure::Redirect
-    );
-    assert_eq!(
-        map_transport_error(TransportError::RedirectDisallowedHost {
-            host: SmolStr::new_static("x")
-        }),
-        DownloadFailure::Redirect
-    );
-    assert_eq!(
-        map_transport_error(TransportError::ResponseBodyTooLarge {
-            limit: 10,
-            actual: Some(20)
-        }),
-        DownloadFailure::TooLarge
-    );
-    assert_eq!(
-        map_transport_error(TransportError::Cancelled),
-        DownloadFailure::Cancelled
-    );
-    assert_eq!(
-        map_transport_error(TransportError::Closed),
-        DownloadFailure::Cancelled
-    );
-    assert_eq!(
-        map_transport_error(TransportError::ClientBuild {
-            reason: SmolStr::new_static("x")
-        }),
-        DownloadFailure::Network
-    );
-    assert_eq!(
-        map_transport_error(TransportError::Request {
-            reason: SmolStr::new_static("x"),
-            is_connect: true,
-            is_timeout: false
-        }),
-        DownloadFailure::Network
-    );
-    assert_eq!(
-        map_transport_error(TransportError::ResponseRead {
-            reason: SmolStr::new_static("x")
-        }),
-        DownloadFailure::Network
-    );
-    assert_eq!(
-        map_transport_error(TransportError::InvalidWebSocketScheme {
-            scheme: SmolStr::new_static("x")
-        }),
-        DownloadFailure::Network
-    );
-    assert_eq!(
-        map_transport_error(TransportError::WebSocketConnect {
-            reason: SmolStr::new_static("x"),
-            is_timeout: false
-        }),
-        DownloadFailure::Network
-    );
-    assert_eq!(
-        map_transport_error(TransportError::WebSocketIo {
-            reason: SmolStr::new_static("x")
-        }),
-        DownloadFailure::Network
-    );
+    let cases = [
+        (
+            TransportError::InvalidProxy {
+                reason: SmolStr::new_static("x"),
+            },
+            DownloadFailure::Proxy,
+        ),
+        (
+            TransportError::SystemProxy {
+                reason: SmolStr::new_static("x"),
+            },
+            DownloadFailure::Proxy,
+        ),
+        (
+            TransportError::RedirectLimit { limit: 10 },
+            DownloadFailure::Redirect,
+        ),
+        (
+            TransportError::RedirectMissingLocation,
+            DownloadFailure::Redirect,
+        ),
+        (
+            TransportError::RedirectMalformedLocation {
+                location: SmolStr::new_static("x"),
+            },
+            DownloadFailure::Redirect,
+        ),
+        (
+            TransportError::RedirectDisallowedScheme {
+                scheme: SmolStr::new_static("ftp"),
+            },
+            DownloadFailure::Redirect,
+        ),
+        (TransportError::RedirectDowngrade, DownloadFailure::Redirect),
+        (
+            TransportError::RedirectDisallowedHost {
+                host: SmolStr::new_static("x"),
+            },
+            DownloadFailure::Redirect,
+        ),
+        (
+            TransportError::ResponseBodyTooLarge {
+                limit: 10,
+                actual: Some(20),
+            },
+            DownloadFailure::TooLarge,
+        ),
+        (TransportError::Cancelled, DownloadFailure::Cancelled),
+        (TransportError::Closed, DownloadFailure::Cancelled),
+        (
+            TransportError::ClientBuild {
+                reason: SmolStr::new_static("x"),
+            },
+            DownloadFailure::Network,
+        ),
+        (
+            TransportError::Request {
+                reason: SmolStr::new_static("x"),
+                is_connect: true,
+                is_timeout: false,
+            },
+            DownloadFailure::Network,
+        ),
+        (
+            TransportError::ResponseRead {
+                reason: SmolStr::new_static("x"),
+            },
+            DownloadFailure::Network,
+        ),
+        (
+            TransportError::InvalidWebSocketScheme {
+                scheme: SmolStr::new_static("x"),
+            },
+            DownloadFailure::Network,
+        ),
+        (
+            TransportError::WebSocketConnect {
+                reason: SmolStr::new_static("x"),
+                is_timeout: false,
+            },
+            DownloadFailure::Network,
+        ),
+        (
+            TransportError::WebSocketIo {
+                reason: SmolStr::new_static("x"),
+            },
+            DownloadFailure::Network,
+        ),
+    ];
+    for (err, expected) in cases {
+        assert_eq!(map_transport_error(err), expected);
+    }
+}
 
-    assert_eq!(compute_mb_per_second(0, 1024, Duration::ZERO), 0.0);
-    assert_eq!(compute_mb_per_second(100, 100, Duration::from_secs(1)), 0.0);
-    assert_eq!(compute_mb_per_second(200, 100, Duration::from_secs(1)), 0.0);
-    let speed = compute_mb_per_second(0, 1024 * 1024, Duration::from_secs(2));
-    assert!((speed - 0.5).abs() < 1e-6);
-
+#[test]
+fn fetch_filesystem_and_stream_writer_error_paths() {
     let rt = test_runtime();
     let handle = rt.handle().clone();
     rt.block_on(async move {
@@ -569,57 +558,179 @@ fn fetch_helpers_headers_errors_and_io_edges() {
         let url = Url::parse(&format!("http://{addr}/data")).unwrap();
         let progress = TransferProgress::new(0, None, None);
 
-        let mut resp1 = hub
-            .http()
-            .get_with_redirects(
-                &RouteKey::new_static("download"),
-                url.clone(),
-                HttpProfile::download(1024),
-                HeaderMap::new(),
-                None,
-                &cancel,
-            )
-            .await
-            .unwrap();
+        for fail_on_write in [true, false] {
+            let mut resp = hub
+                .http()
+                .get_with_redirects(
+                    &RouteKey::new_static("download"),
+                    url.clone(),
+                    HttpProfile::download(1024),
+                    HeaderMap::new(),
+                    None,
+                    &cancel,
+                )
+                .await
+                .unwrap();
+            assert_eq!(
+                stream_response_body(
+                    &mut resp,
+                    &mut FailingWriter { fail_on_write },
+                    0,
+                    1024,
+                    None,
+                    &progress,
+                    &cancel,
+                )
+                .await,
+                Err(DownloadFailure::Io)
+            );
+        }
+    });
+}
+
+#[test]
+fn execute_download_fresh_atomic_overwrite_and_empty_body() {
+    let rt = test_runtime();
+    let handle = rt.handle().clone();
+    rt.block_on(async move {
+        let payload = Bytes::from_static(b"0123456789abcdef");
+        let payload_ref = payload.clone();
+        let addr = spawn_http_server(&handle, move |req: Request<Incoming>| {
+            let path = req.uri().path().to_owned();
+            let data = payload_ref.clone();
+            async move {
+                match path.as_str() {
+                    "/ok" => Response::builder()
+                        .status(StatusCode::OK)
+                        .header(ETAG, "\"etag-v1\"")
+                        .body(full_body(data))
+                        .unwrap(),
+                    "/empty" => Response::builder()
+                        .status(StatusCode::OK)
+                        .body(full_body(Bytes::new()))
+                        .unwrap(),
+                    _ => Response::builder()
+                        .status(StatusCode::NOT_FOUND)
+                        .body(full_body(Bytes::new()))
+                        .unwrap(),
+                }
+            }
+        })
+        .await;
+
+        let hub = test_hub();
+        let dir = TempDir::new().unwrap();
+        let cancel = CancellationToken::new();
+
+        let bad_dest_req = make_request(
+            Url::parse(&format!("http://{addr}/ok")).unwrap(),
+            PathBuf::new(),
+            1024,
+        );
         assert_eq!(
-            stream_response_body(
-                &mut resp1,
-                &mut FailingWriter {
-                    fail_on_write: true,
-                },
-                0,
-                1024,
-                None,
-                &progress,
-                &cancel,
+            execute_download(
+                &hub,
+                &bad_dest_req,
+                &TransferProgress::new(0, None, None),
+                &cancel
+            )
+            .await,
+            Err(DownloadFailure::InvalidDestination)
+        );
+
+        let blocking_file = dir.path().join("not_a_dir");
+        tokio::fs::write(&blocking_file, b"x").await.unwrap();
+        let req_bad_parent = make_request(
+            Url::parse("http://127.0.0.1:1/file.bin").unwrap(),
+            blocking_file.join("child.bin"),
+            1024,
+        );
+        assert_eq!(
+            execute_download(
+                &hub,
+                &req_bad_parent,
+                &TransferProgress::new(0, None, None),
+                &cancel
             )
             .await,
             Err(DownloadFailure::Io)
         );
 
-        let mut resp2 = hub
-            .http()
-            .get_with_redirects(
-                &RouteKey::new_static("download"),
-                url,
-                HttpProfile::download(1024),
-                HeaderMap::new(),
-                None,
-                &cancel,
-            )
+        let dest = dir.path().join("nested").join("payload.bin");
+        tokio::fs::create_dir_all(dest.parent().unwrap())
             .await
             .unwrap();
+        tokio::fs::write(&dest, b"stale-old-content").await.unwrap();
+        let mut ok_req = make_request(
+            Url::parse(&format!("http://{addr}/ok")).unwrap(),
+            dest.clone(),
+            1024,
+        );
+        ok_req.expected_size = Some(payload.len() as u64);
+        ok_req.expected_sha256 = Some(sha256_bytes(&payload));
+        let ok_prog = TransferProgress::new(0, ok_req.expected_size, None);
         assert_eq!(
-            stream_response_body(
-                &mut resp2,
-                &mut FailingWriter {
-                    fail_on_write: false,
-                },
-                0,
-                1024,
-                None,
-                &progress,
-                &cancel,
+            execute_download(&hub, &ok_req, &ok_prog, &cancel).await,
+            Ok(())
+        );
+        assert_eq!(tokio::fs::read(&dest).await.unwrap(), payload.as_ref());
+        assert!(!partial_path(&dest).unwrap().exists());
+        assert_eq!(
+            ok_prog.validator(),
+            Some(SmolStr::new_static("\"etag-v1\""))
+        );
+        assert_eq!(ok_prog.total(), Some(16));
+        assert_eq!(ok_prog.downloaded(), 16);
+
+        let empty_dest = dir.path().join("empty.bin");
+        let mut empty_req = make_request(
+            Url::parse(&format!("http://{addr}/empty")).unwrap(),
+            empty_dest.clone(),
+            1024,
+        );
+        empty_req.expected_size = Some(0);
+        empty_req.expected_sha256 = Some(sha256_bytes(b""));
+        let empty_prog = TransferProgress::new(0, None, None);
+        assert_eq!(
+            execute_download(&hub, &empty_req, &empty_prog, &cancel).await,
+            Ok(())
+        );
+        assert_eq!(empty_prog.total(), Some(0));
+        assert!(tokio::fs::read(&empty_dest).await.unwrap().is_empty());
+
+        let part_is_dir_dest = dir.path().join("part_dir.bin");
+        tokio::fs::create_dir(partial_path(&part_is_dir_dest).unwrap())
+            .await
+            .unwrap();
+        let part_dir_req = make_request(
+            Url::parse(&format!("http://{addr}/ok")).unwrap(),
+            part_is_dir_dest,
+            1024,
+        );
+        assert_eq!(
+            execute_download(
+                &hub,
+                &part_dir_req,
+                &TransferProgress::new(0, None, None),
+                &cancel
+            )
+            .await,
+            Err(DownloadFailure::Io)
+        );
+
+        let dest_is_dir = dir.path().join("dest_dir.bin");
+        tokio::fs::create_dir(&dest_is_dir).await.unwrap();
+        let dest_dir_req = make_request(
+            Url::parse(&format!("http://{addr}/ok")).unwrap(),
+            dest_is_dir,
+            1024,
+        );
+        assert_eq!(
+            execute_download(
+                &hub,
+                &dest_dir_req,
+                &TransferProgress::new(0, None, None),
+                &cancel
             )
             .await,
             Err(DownloadFailure::Io)
@@ -628,7 +739,7 @@ fn fetch_helpers_headers_errors_and_io_edges() {
 }
 
 #[test]
-fn execute_download_200_206_416_redirects_and_validations() {
+fn execute_download_range_resume_and_non_range_200_fallback() {
     struct SeenRequest {
         path: String,
         accept_encoding: Option<String>,
@@ -641,46 +752,32 @@ fn execute_download_200_206_416_redirects_and_validations() {
     rt.block_on(async move {
         let seen_headers = Arc::new(Mutex::new(Vec::<SeenRequest>::new()));
         let seen_ref = Arc::clone(&seen_headers);
-
         let payload = Bytes::from_static(b"0123456789abcdef");
-
         let payload_ref = payload.clone();
+
         let addr = spawn_http_server(&handle, move |req: Request<Incoming>| {
             let path = req.uri().path().to_owned();
-            let ae = req
-                .headers()
-                .get(ACCEPT_ENCODING)
-                .and_then(|v| v.to_str().ok())
-                .map(str::to_owned);
-            let rng = req
-                .headers()
-                .get(RANGE)
-                .and_then(|v| v.to_str().ok())
-                .map(str::to_owned);
-            let if_rng = req
-                .headers()
-                .get(IF_RANGE)
-                .and_then(|v| v.to_str().ok())
-                .map(str::to_owned);
             seen_ref.lock().push(SeenRequest {
                 path: path.clone(),
-                accept_encoding: ae,
-                range: rng,
-                if_range: if_rng,
+                accept_encoding: req
+                    .headers()
+                    .get(ACCEPT_ENCODING)
+                    .and_then(|v| v.to_str().ok())
+                    .map(str::to_owned),
+                range: req
+                    .headers()
+                    .get(RANGE)
+                    .and_then(|v| v.to_str().ok())
+                    .map(str::to_owned),
+                if_range: req
+                    .headers()
+                    .get(IF_RANGE)
+                    .and_then(|v| v.to_str().ok())
+                    .map(str::to_owned),
             });
             let data = payload_ref.clone();
-
             async move {
                 match path.as_str() {
-                    "/ok" => Response::builder()
-                        .status(StatusCode::OK)
-                        .header(ETAG, "\"etag-v1\"")
-                        .body(full_body(data))
-                        .unwrap(),
-                    "/empty" => Response::builder()
-                        .status(StatusCode::OK)
-                        .body(full_body(Bytes::new()))
-                        .unwrap(),
                     "/fallback-200" => Response::builder()
                         .status(StatusCode::OK)
                         .header(ETAG, "\"etag-v2\"")
@@ -689,6 +786,123 @@ fn execute_download_200_206_416_redirects_and_validations() {
                     "/resume-ok" => Response::builder()
                         .status(StatusCode::PARTIAL_CONTENT)
                         .header(ETAG, "\"etag-v1\"")
+                        .header(CONTENT_RANGE, "bytes 6-15/16")
+                        .body(full_body(data.slice(6..)))
+                        .unwrap(),
+                    "/resume-star" => Response::builder()
+                        .status(StatusCode::PARTIAL_CONTENT)
+                        .header(CONTENT_RANGE, "bytes 6-15/*")
+                        .body(full_body(data.slice(6..)))
+                        .unwrap(),
+                    _ => Response::builder()
+                        .status(StatusCode::NOT_FOUND)
+                        .body(full_body(Bytes::new()))
+                        .unwrap(),
+                }
+            }
+        })
+        .await;
+
+        let hub = test_hub();
+        let dir = TempDir::new().unwrap();
+        let cancel = CancellationToken::new();
+
+        let fallback_dest = dir.path().join("fallback.bin");
+        tokio::fs::write(partial_path(&fallback_dest).unwrap(), b"012345")
+            .await
+            .unwrap();
+        let fallback_req = make_request(
+            Url::parse(&format!("http://{addr}/fallback-200")).unwrap(),
+            fallback_dest.clone(),
+            1024,
+        );
+        let fallback_prog =
+            TransferProgress::new(6, None, Some(SmolStr::new_static("\"etag-v1\"")));
+        assert_eq!(
+            execute_download(&hub, &fallback_req, &fallback_prog, &cancel).await,
+            Ok(())
+        );
+        assert_eq!(
+            tokio::fs::read(&fallback_dest).await.unwrap(),
+            b"fresh-replacement"
+        );
+        assert_eq!(
+            fallback_prog.validator(),
+            Some(SmolStr::new_static("\"etag-v2\""))
+        );
+
+        let resume_sha_dest = dir.path().join("resume_sha.bin");
+        tokio::fs::write(partial_path(&resume_sha_dest).unwrap(), &payload[..6])
+            .await
+            .unwrap();
+        let mut resume_sha_req = make_request(
+            Url::parse(&format!("http://{addr}/resume-ok")).unwrap(),
+            resume_sha_dest.clone(),
+            1024,
+        );
+        resume_sha_req.expected_size = Some(16);
+        resume_sha_req.expected_sha256 = Some(sha256_bytes(&payload));
+        let resume_sha_prog =
+            TransferProgress::new(6, Some(16), Some(SmolStr::new_static("\"etag-v1\"")));
+        assert_eq!(
+            execute_download(&hub, &resume_sha_req, &resume_sha_prog, &cancel).await,
+            Ok(())
+        );
+        assert_eq!(
+            tokio::fs::read(&resume_sha_dest).await.unwrap(),
+            payload.as_ref()
+        );
+        assert!(!partial_path(&resume_sha_dest).unwrap().exists());
+
+        let resume_star_dest = dir.path().join("resume_star.bin");
+        tokio::fs::write(partial_path(&resume_star_dest).unwrap(), &payload[..6])
+            .await
+            .unwrap();
+        let resume_star_req = make_request(
+            Url::parse(&format!("http://{addr}/resume-star")).unwrap(),
+            resume_star_dest.clone(),
+            1024,
+        );
+        assert_eq!(
+            execute_download(
+                &hub,
+                &resume_star_req,
+                &TransferProgress::new(6, None, None),
+                &cancel,
+            )
+            .await,
+            Ok(())
+        );
+        assert_eq!(
+            tokio::fs::read(&resume_star_dest).await.unwrap(),
+            payload.as_ref()
+        );
+
+        let headers_log = seen_headers.lock();
+        assert!(headers_log.iter().any(|seen| {
+            seen.path == "/resume-ok"
+                && seen.accept_encoding.as_deref() == Some("identity")
+                && seen.range.as_deref() == Some("bytes=6-")
+                && seen.if_range.as_deref() == Some("\"etag-v1\"")
+        }));
+    });
+}
+
+#[test]
+fn execute_download_range_rejection_and_416_truncation_matrix() {
+    let rt = test_runtime();
+    let handle = rt.handle().clone();
+    rt.block_on(async move {
+        let payload = Bytes::from_static(b"0123456789abcdef");
+        let payload_ref = payload.clone();
+
+        let addr = spawn_http_server(&handle, move |req: Request<Incoming>| {
+            let path = req.uri().path().to_owned();
+            let data = payload_ref.clone();
+            async move {
+                match path.as_str() {
+                    "/resume-ok" => Response::builder()
+                        .status(StatusCode::PARTIAL_CONTENT)
                         .header(CONTENT_RANGE, "bytes 6-15/16")
                         .body(full_body(data.slice(6..)))
                         .unwrap(),
@@ -725,34 +939,124 @@ fn execute_download_200_206_416_redirects_and_validations() {
                         .status(StatusCode::RANGE_NOT_SATISFIABLE)
                         .body(full_body(Bytes::new()))
                         .unwrap(),
-                    "/404" => Response::builder()
+                    _ => Response::builder()
                         .status(StatusCode::NOT_FOUND)
                         .body(full_body(Bytes::new()))
                         .unwrap(),
-                    "/304" => Response::builder()
-                        .status(StatusCode::NOT_MODIFIED)
-                        .body(full_body(Bytes::new()))
-                        .unwrap(),
-                    "/redir-ok" => Response::builder()
-                        .status(StatusCode::FOUND)
-                        .header(LOCATION, "/ok")
-                        .body(full_body(Bytes::new()))
-                        .unwrap(),
-                    "/redir-loop" => Response::builder()
-                        .status(StatusCode::FOUND)
-                        .header(LOCATION, "/redir-loop")
-                        .body(full_body(Bytes::new()))
-                        .unwrap(),
-                    "/redir-ftp" => Response::builder()
-                        .status(StatusCode::FOUND)
-                        .header(LOCATION, "ftp://example.com/file")
-                        .body(full_body(Bytes::new()))
-                        .unwrap(),
-                    _ => Response::builder()
-                        .status(StatusCode::INTERNAL_SERVER_ERROR)
-                        .body(full_body(Bytes::new()))
-                        .unwrap(),
                 }
+            }
+        })
+        .await;
+
+        let hub = test_hub();
+        let dir = TempDir::new().unwrap();
+        let cancel = CancellationToken::new();
+
+        let unsolicited_dest = dir.path().join("unsolicited.bin");
+        let unsolicited_req = make_request(
+            Url::parse(&format!("http://{addr}/resume-ok")).unwrap(),
+            unsolicited_dest.clone(),
+            1024,
+        );
+        assert_eq!(
+            execute_download(
+                &hub,
+                &unsolicited_req,
+                &TransferProgress::new(0, None, None),
+                &cancel
+            )
+            .await,
+            Err(DownloadFailure::RangeRejected)
+        );
+        assert!(!unsolicited_dest.exists());
+
+        for (endpoint, max_bytes, expected_size, expected_err) in [
+            ("/resume-no-cr", 1024, None, DownloadFailure::RangeRejected),
+            (
+                "/resume-bad-start",
+                1024,
+                None,
+                DownloadFailure::RangeRejected,
+            ),
+            (
+                "/resume-bad-len",
+                1024,
+                None,
+                DownloadFailure::RangeRejected,
+            ),
+            ("/resume-window", 1024, None, DownloadFailure::RangeRejected),
+            (
+                "/resume-too-large-total",
+                50,
+                None,
+                DownloadFailure::TooLarge,
+            ),
+            ("/resume-star", 10, None, DownloadFailure::TooLarge),
+            (
+                "/resume-star",
+                1024,
+                Some(20),
+                DownloadFailure::SizeMismatch,
+            ),
+        ] {
+            let p_dest = dir.path().join(format!(
+                "r_{}_{}.bin",
+                endpoint.trim_start_matches('/'),
+                max_bytes
+            ));
+            tokio::fs::write(partial_path(&p_dest).unwrap(), &payload[..6])
+                .await
+                .unwrap();
+            let mut req = make_request(
+                Url::parse(&format!("http://{addr}{endpoint}")).unwrap(),
+                p_dest.clone(),
+                max_bytes,
+            );
+            req.expected_size = expected_size;
+            assert_eq!(
+                execute_download(&hub, &req, &TransferProgress::new(6, None, None), &cancel).await,
+                Err(expected_err)
+            );
+            assert!(!p_dest.exists());
+        }
+
+        let r416_dest = dir.path().join("r416.bin");
+        let r416_part = partial_path(&r416_dest).unwrap();
+        tokio::fs::write(&r416_part, b"stale-partial-bytes")
+            .await
+            .unwrap();
+        let r416_req = make_request(
+            Url::parse(&format!("http://{addr}/416")).unwrap(),
+            r416_dest.clone(),
+            1024,
+        );
+        let r416_prog = TransferProgress::new(19, None, Some(SmolStr::new_static("\"v1\"")));
+        assert_eq!(
+            execute_download(&hub, &r416_req, &r416_prog, &cancel).await,
+            Err(DownloadFailure::RangeRejected)
+        );
+        assert_eq!(tokio::fs::metadata(&r416_part).await.unwrap().len(), 0);
+        assert_eq!(r416_prog.validator(), None);
+        assert_eq!(r416_prog.downloaded(), 0);
+        assert!(!r416_dest.exists());
+    });
+}
+
+#[test]
+fn execute_download_checksum_size_limit_and_chunked_rollback_matrix() {
+    let rt = test_runtime();
+    let handle = rt.handle().clone();
+    rt.block_on(async move {
+        let payload = Bytes::from_static(b"0123456789abcdef");
+        let payload_ref = payload.clone();
+        let addr = spawn_http_server(&handle, move |_req: Request<Incoming>| {
+            let data = payload_ref.clone();
+            async move {
+                Response::builder()
+                    .status(StatusCode::OK)
+                    .header(ETAG, "\"etag-v1\"")
+                    .body(full_body(data))
+                    .unwrap()
             }
         })
         .await;
@@ -764,26 +1068,9 @@ fn execute_download_200_206_416_redirects_and_validations() {
         )
         .await;
 
-        let truncated_addr = spawn_raw_tcp_server(
-            &handle,
-            b"HTTP/1.1 200 OK\r\nContent-Length: 100\r\n\r\nhello".to_vec(),
-        )
-        .await;
-
         let hub = test_hub();
         let dir = TempDir::new().unwrap();
         let cancel = CancellationToken::new();
-
-        let bad_dest_req = make_request(
-            Url::parse(&format!("http://{addr}/ok")).unwrap(),
-            PathBuf::new(),
-            1024,
-        );
-        let progress = TransferProgress::new(0, None, None);
-        assert_eq!(
-            execute_download(&hub, &bad_dest_req, &progress, &cancel).await,
-            Err(DownloadFailure::InvalidDestination)
-        );
 
         let mut too_large_expected = make_request(
             Url::parse(&format!("http://{addr}/ok")).unwrap(),
@@ -792,45 +1079,16 @@ fn execute_download_200_206_416_redirects_and_validations() {
         );
         too_large_expected.expected_size = Some(11);
         assert_eq!(
-            execute_download(&hub, &too_large_expected, &progress, &cancel).await,
+            execute_download(
+                &hub,
+                &too_large_expected,
+                &TransferProgress::new(0, None, None),
+                &cancel
+            )
+            .await,
             Err(DownloadFailure::TooLarge)
         );
-
-        let dest = dir.path().join("nested").join("payload.bin");
-        tokio::fs::create_dir_all(dest.parent().unwrap())
-            .await
-            .unwrap();
-        tokio::fs::write(&dest, b"stale-old-content").await.unwrap();
-        let mut ok_req = make_request(
-            Url::parse(&format!("http://{addr}/ok")).unwrap(),
-            dest.clone(),
-            1024,
-        );
-        ok_req.expected_size = Some(payload.len() as u64);
-        ok_req.expected_sha256 = Some(sha256_bytes(&payload));
-        let ok_prog = TransferProgress::new(0, ok_req.expected_size, None);
-        assert_eq!(execute_download(&hub, &ok_req, &ok_prog, &cancel).await, Ok(()));
-        assert_eq!(tokio::fs::read(&dest).await.unwrap(), payload.as_ref());
-        assert!(!partial_path(&dest).unwrap().exists());
-        assert_eq!(ok_prog.validator(), Some(SmolStr::new_static("\"etag-v1\"")));
-        assert_eq!(ok_prog.total(), Some(16));
-        assert_eq!(ok_prog.downloaded(), 16);
-
-        let empty_dest = dir.path().join("empty.bin");
-        let mut empty_req = make_request(
-            Url::parse(&format!("http://{addr}/empty")).unwrap(),
-            empty_dest.clone(),
-            1024,
-        );
-        empty_req.expected_size = Some(0);
-        empty_req.expected_sha256 = Some(sha256_bytes(b""));
-        let empty_prog = TransferProgress::new(0, None, None);
-        assert_eq!(
-            execute_download(&hub, &empty_req, &empty_prog, &cancel).await,
-            Ok(())
-        );
-        assert_eq!(empty_prog.total(), Some(0));
-        assert!(tokio::fs::read(&empty_dest).await.unwrap().is_empty());
+        assert!(!too_large_expected.destination.exists());
 
         let too_large_cl = make_request(
             Url::parse(&format!("http://{addr}/ok")).unwrap(),
@@ -838,10 +1096,16 @@ fn execute_download_200_206_416_redirects_and_validations() {
             8,
         );
         assert_eq!(
-            execute_download(&hub, &too_large_cl, &TransferProgress::new(0, None, None), &cancel)
-                .await,
+            execute_download(
+                &hub,
+                &too_large_cl,
+                &TransferProgress::new(0, None, None),
+                &cancel
+            )
+            .await,
             Err(DownloadFailure::TooLarge)
         );
+        assert!(!too_large_cl.destination.exists());
 
         let mut mismatch_cl = make_request(
             Url::parse(&format!("http://{addr}/ok")).unwrap(),
@@ -850,10 +1114,16 @@ fn execute_download_200_206_416_redirects_and_validations() {
         );
         mismatch_cl.expected_size = Some(15);
         assert_eq!(
-            execute_download(&hub, &mismatch_cl, &TransferProgress::new(0, None, None), &cancel)
-                .await,
+            execute_download(
+                &hub,
+                &mismatch_cl,
+                &TransferProgress::new(0, None, None),
+                &cancel
+            )
+            .await,
             Err(DownloadFailure::SizeMismatch)
         );
+        assert!(!mismatch_cl.destination.exists());
 
         let mut bad_sha = make_request(
             Url::parse(&format!("http://{addr}/ok")).unwrap(),
@@ -867,36 +1137,9 @@ fn execute_download_200_206_416_redirects_and_validations() {
             Err(DownloadFailure::ChecksumMismatch)
         );
         assert!(!partial_path(&bad_sha.destination).unwrap().exists());
+        assert!(!bad_sha.destination.exists());
         assert_eq!(bad_sha_prog.validator(), None);
         assert_eq!(bad_sha_prog.downloaded(), 0);
-
-        let part_is_dir_dest = dir.path().join("part_dir.bin");
-        tokio::fs::create_dir(partial_path(&part_is_dir_dest).unwrap())
-            .await
-            .unwrap();
-        let part_dir_req = make_request(
-            Url::parse(&format!("http://{addr}/ok")).unwrap(),
-            part_is_dir_dest,
-            1024,
-        );
-        assert_eq!(
-            execute_download(&hub, &part_dir_req, &TransferProgress::new(0, None, None), &cancel)
-                .await,
-            Err(DownloadFailure::Io)
-        );
-
-        let dest_is_dir = dir.path().join("dest_dir.bin");
-        tokio::fs::create_dir(&dest_is_dir).await.unwrap();
-        let dest_dir_req = make_request(
-            Url::parse(&format!("http://{addr}/ok")).unwrap(),
-            dest_is_dir,
-            1024,
-        );
-        assert_eq!(
-            execute_download(&hub, &dest_dir_req, &TransferProgress::new(0, None, None), &cancel)
-                .await,
-            Err(DownloadFailure::Io)
-        );
 
         let chunked_dest = dir.path().join("chunked.bin");
         let chunked_req = make_request(
@@ -918,10 +1161,16 @@ fn execute_download_200_206_416_redirects_and_validations() {
             8,
         );
         assert_eq!(
-            execute_download(&hub, &chunked_large, &TransferProgress::new(0, None, None), &cancel)
-                .await,
+            execute_download(
+                &hub,
+                &chunked_large,
+                &TransferProgress::new(0, None, None),
+                &cancel
+            )
+            .await,
             Err(DownloadFailure::TooLarge)
         );
+        assert!(!chunked_large.destination.exists());
 
         let mut chunked_size_mismatch = make_request(
             Url::parse(&format!("http://{chunked_ok_addr}/chunked")).unwrap(),
@@ -939,133 +1188,164 @@ fn execute_download_200_206_416_redirects_and_validations() {
             .await,
             Err(DownloadFailure::SizeMismatch)
         );
-        assert!(!partial_path(&chunked_size_mismatch.destination).unwrap().exists());
+        assert!(
+            !partial_path(&chunked_size_mismatch.destination)
+                .unwrap()
+                .exists()
+        );
+        assert!(!chunked_size_mismatch.destination.exists());
 
-        let fallback_dest = dir.path().join("fallback.bin");
-        tokio::fs::write(partial_path(&fallback_dest).unwrap(), b"012345")
-            .await
-            .unwrap();
-        let fallback_req = make_request(
-            Url::parse(&format!("http://{addr}/fallback-200")).unwrap(),
-            fallback_dest.clone(),
+        let trunc_dest = dir.path().join("resume_fail.bin");
+        let trunc_part = partial_path(&trunc_dest).unwrap();
+        tokio::fs::write(&trunc_part, b"hello").await.unwrap();
+        let part_for_srv = trunc_part.clone();
+        let trunc_srv_addr = spawn_http_server(&handle, move |_req| {
+            let part_for_srv = part_for_srv.clone();
+            async move {
+                let _ = tokio::fs::write(&part_for_srv, b"").await;
+                Response::builder()
+                    .status(StatusCode::PARTIAL_CONTENT)
+                    .header(CONTENT_RANGE, "bytes 5-9/10")
+                    .header(CONTENT_LENGTH, "5")
+                    .body(full_body(Bytes::from_static(b"world")))
+                    .unwrap()
+            }
+        })
+        .await;
+        let mut req_resume = make_request(
+            Url::parse(&format!("http://{trunc_srv_addr}/file.bin")).unwrap(),
+            trunc_dest.clone(),
             1024,
         );
-        let fallback_prog = TransferProgress::new(6, None, Some(SmolStr::new_static("\"etag-v1\"")));
-        assert_eq!(
-            execute_download(&hub, &fallback_req, &fallback_prog, &cancel).await,
-            Ok(())
-        );
-        assert_eq!(
-            tokio::fs::read(&fallback_dest).await.unwrap(),
-            b"fresh-replacement"
-        );
-        assert_eq!(
-            fallback_prog.validator(),
-            Some(SmolStr::new_static("\"etag-v2\""))
-        );
-
-        let resume_sha_dest = dir.path().join("resume_sha.bin");
-        tokio::fs::write(partial_path(&resume_sha_dest).unwrap(), &payload[..6])
-            .await
-            .unwrap();
-        let mut resume_sha_req = make_request(
-            Url::parse(&format!("http://{addr}/resume-ok")).unwrap(),
-            resume_sha_dest.clone(),
-            1024,
-        );
-        resume_sha_req.expected_size = Some(16);
-        resume_sha_req.expected_sha256 = Some(sha256_bytes(&payload));
-        let resume_sha_prog =
-            TransferProgress::new(6, Some(16), Some(SmolStr::new_static("\"etag-v1\"")));
-        assert_eq!(
-            execute_download(&hub, &resume_sha_req, &resume_sha_prog, &cancel).await,
-            Ok(())
-        );
-        assert_eq!(
-            tokio::fs::read(&resume_sha_dest).await.unwrap(),
-            payload.as_ref()
-        );
-
-        let resume_star_dest = dir.path().join("resume_star.bin");
-        tokio::fs::write(partial_path(&resume_star_dest).unwrap(), &payload[..6])
-            .await
-            .unwrap();
-        let resume_star_req = make_request(
-            Url::parse(&format!("http://{addr}/resume-star")).unwrap(),
-            resume_star_dest.clone(),
-            1024,
-        );
+        req_resume.expected_sha256 = Some(sha256_bytes(b"helloworld"));
         assert_eq!(
             execute_download(
                 &hub,
-                &resume_star_req,
-                &TransferProgress::new(6, None, None),
-                &cancel,
+                &req_resume,
+                &TransferProgress::new(0, None, None),
+                &cancel
             )
             .await,
-            Ok(())
+            Err(DownloadFailure::SizeMismatch)
         );
-        assert_eq!(
-            tokio::fs::read(&resume_star_dest).await.unwrap(),
-            payload.as_ref()
-        );
+        assert!(!trunc_dest.exists());
+    });
+}
 
-        let unsolicited_req = make_request(
-            Url::parse(&format!("http://{addr}/resume-ok")).unwrap(),
-            dir.path().join("unsolicited.bin"),
-            1024,
-        );
-        assert_eq!(
-            execute_download(&hub, &unsolicited_req, &TransferProgress::new(0, None, None), &cancel)
-                .await,
-            Err(DownloadFailure::RangeRejected)
-        );
+#[test]
+fn execute_download_redirects_http_statuses_network_proxy_and_mid_cancel() {
+    let rt = test_runtime();
+    let handle = rt.handle().clone();
+    rt.block_on(async move {
+        let payload = Bytes::from_static(b"0123456789abcdef");
+        let payload_ref = payload.clone();
+        let first_chunk_delivered = Arc::new(Notify::new());
+        let delivered_ref = Arc::clone(&first_chunk_delivered);
+        let stream_handle = handle.clone();
 
-        for (endpoint, max_bytes, expected_size, expected_err) in [
-            ("/resume-no-cr", 1024, None, DownloadFailure::RangeRejected),
-            ("/resume-bad-start", 1024, None, DownloadFailure::RangeRejected),
-            ("/resume-bad-len", 1024, None, DownloadFailure::RangeRejected),
-            ("/resume-window", 1024, None, DownloadFailure::RangeRejected),
-            ("/resume-too-large-total", 50, None, DownloadFailure::TooLarge),
-            ("/resume-star", 10, None, DownloadFailure::TooLarge),
-            ("/resume-star", 1024, Some(20), DownloadFailure::SizeMismatch),
-        ] {
-            let p_dest = dir
-                .path()
-                .join(format!("r_{}_{}.bin", endpoint.trim_start_matches('/'), max_bytes));
-            tokio::fs::write(partial_path(&p_dest).unwrap(), &payload[..6])
-                .await
-                .unwrap();
-            let mut req = make_request(
-                Url::parse(&format!("http://{addr}{endpoint}")).unwrap(),
-                p_dest,
-                max_bytes,
-            );
-            req.expected_size = expected_size;
-            assert_eq!(
-                execute_download(&hub, &req, &TransferProgress::new(6, None, None), &cancel).await,
-                Err(expected_err)
-            );
-        }
+        let addr = spawn_http_server(&handle, move |req: Request<Incoming>| {
+            let path = req.uri().path().to_owned();
+            let data = payload_ref.clone();
+            let delivered = Arc::clone(&delivered_ref);
+            let spawner = stream_handle.clone();
+            async move {
+                match path.as_str() {
+                    "/ok" => {
+                        let (tx, rx) = mpsc::channel(2);
+                        let _ = tx.send(data).await;
+                        Response::builder()
+                            .status(StatusCode::OK)
+                            .header(CONTENT_LENGTH, "16")
+                            .body(StreamBody { rx })
+                            .unwrap()
+                    }
+                    "/slow-cancel" => {
+                        let (tx, rx) = mpsc::channel(4);
+                        spawner.spawn(async move {
+                            let _ = tx.send(Bytes::from_static(b"012345")).await;
+                            delivered.notify_waiters();
+                            tokio::time::sleep(Duration::from_secs(30)).await;
+                        });
+                        Response::builder()
+                            .status(StatusCode::OK)
+                            .header(CONTENT_LENGTH, "16")
+                            .body(StreamBody { rx })
+                            .unwrap()
+                    }
+                    "/304" => {
+                        let (_tx, rx) = mpsc::channel(1);
+                        Response::builder()
+                            .status(StatusCode::NOT_MODIFIED)
+                            .body(StreamBody { rx })
+                            .unwrap()
+                    }
+                    "/404" => {
+                        let (_tx, rx) = mpsc::channel(1);
+                        Response::builder()
+                            .status(StatusCode::NOT_FOUND)
+                            .body(StreamBody { rx })
+                            .unwrap()
+                    }
+                    "/429" => {
+                        let (_tx, rx) = mpsc::channel(1);
+                        Response::builder()
+                            .status(StatusCode::TOO_MANY_REQUESTS)
+                            .header(RETRY_AFTER, "2")
+                            .body(StreamBody { rx })
+                            .unwrap()
+                    }
+                    "/503" => {
+                        let (_tx, rx) = mpsc::channel(1);
+                        Response::builder()
+                            .status(StatusCode::SERVICE_UNAVAILABLE)
+                            .body(StreamBody { rx })
+                            .unwrap()
+                    }
+                    "/redir-ok" => {
+                        let (_tx, rx) = mpsc::channel(1);
+                        Response::builder()
+                            .status(StatusCode::FOUND)
+                            .header(LOCATION, "/ok")
+                            .body(StreamBody { rx })
+                            .unwrap()
+                    }
+                    "/redir-loop" => {
+                        let (_tx, rx) = mpsc::channel(1);
+                        Response::builder()
+                            .status(StatusCode::FOUND)
+                            .header(LOCATION, "/redir-loop")
+                            .body(StreamBody { rx })
+                            .unwrap()
+                    }
+                    "/redir-ftp" => {
+                        let (_tx, rx) = mpsc::channel(1);
+                        Response::builder()
+                            .status(StatusCode::FOUND)
+                            .header(LOCATION, "ftp://example.com/file")
+                            .body(StreamBody { rx })
+                            .unwrap()
+                    }
+                    _ => {
+                        let (_tx, rx) = mpsc::channel(1);
+                        Response::builder()
+                            .status(StatusCode::INTERNAL_SERVER_ERROR)
+                            .body(StreamBody { rx })
+                            .unwrap()
+                    }
+                }
+            }
+        })
+        .await;
 
-        let r416_dest = dir.path().join("r416.bin");
-        let r416_part = partial_path(&r416_dest).unwrap();
-        tokio::fs::write(&r416_part, b"stale-partial-bytes")
-            .await
-            .unwrap();
-        let r416_req = make_request(
-            Url::parse(&format!("http://{addr}/416")).unwrap(),
-            r416_dest,
-            1024,
-        );
-        let r416_prog = TransferProgress::new(19, None, Some(SmolStr::new_static("\"v1\"")));
-        assert_eq!(
-            execute_download(&hub, &r416_req, &r416_prog, &cancel).await,
-            Err(DownloadFailure::RangeRejected)
-        );
-        assert_eq!(tokio::fs::metadata(&r416_part).await.unwrap().len(), 0);
-        assert_eq!(r416_prog.validator(), None);
-        assert_eq!(r416_prog.downloaded(), 0);
+        let truncated_addr = spawn_raw_tcp_server(
+            &handle,
+            b"HTTP/1.1 200 OK\r\nContent-Length: 100\r\n\r\nhello".to_vec(),
+        )
+        .await;
+
+        let hub = test_hub();
+        let dir = TempDir::new().unwrap();
+        let cancel = CancellationToken::new();
 
         let redir_ok_dest = dir.path().join("redir_ok.bin");
         let redir_ok_req = make_request(
@@ -1074,8 +1354,13 @@ fn execute_download_200_206_416_redirects_and_validations() {
             1024,
         );
         assert_eq!(
-            execute_download(&hub, &redir_ok_req, &TransferProgress::new(0, None, None), &cancel)
-                .await,
+            execute_download(
+                &hub,
+                &redir_ok_req,
+                &TransferProgress::new(0, None, None),
+                &cancel
+            )
+            .await,
             Ok(())
         );
         assert_eq!(
@@ -1088,16 +1373,23 @@ fn execute_download_200_206_416_redirects_and_validations() {
             ("/redir-ftp", DownloadFailure::Redirect),
             ("/304", DownloadFailure::HttpStatus(304)),
             ("/404", DownloadFailure::HttpStatus(404)),
+            ("/429", DownloadFailure::HttpStatus(429)),
+            ("/503", DownloadFailure::HttpStatus(503)),
+            ("/500", DownloadFailure::HttpStatus(500)),
         ] {
+            let dest = dir
+                .path()
+                .join(format!("e_{}.bin", endpoint.trim_start_matches('/')));
             let req = make_request(
                 Url::parse(&format!("http://{addr}{endpoint}")).unwrap(),
-                dir.path().join(format!("e_{}.bin", endpoint.trim_start_matches('/'))),
+                dest.clone(),
                 1024,
             );
             assert_eq!(
                 execute_download(&hub, &req, &TransferProgress::new(0, None, None), &cancel).await,
                 Err(expected_err)
             );
+            assert!(!dest.exists());
         }
 
         let truncated_req = make_request(
@@ -1114,6 +1406,36 @@ fn execute_download_200_206_416_redirects_and_validations() {
             )
             .await,
             Err(DownloadFailure::Network)
+        );
+
+        let cancel_mid = CancellationToken::new();
+        let cancel_dest = dir.path().join("mid_cancel.bin");
+        let cancel_req = make_request(
+            Url::parse(&format!("http://{addr}/slow-cancel")).unwrap(),
+            cancel_dest.clone(),
+            1024,
+        );
+        let cancel_prog = Arc::new(TransferProgress::new(0, None, None));
+        let prog_watcher = Arc::clone(&cancel_prog);
+        let cancel_trigger = cancel_mid.clone();
+        let waiter = handle.spawn(async move {
+            first_chunk_delivered.notified().await;
+            while prog_watcher.downloaded() < 6 {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            cancel_trigger.cancel();
+        });
+        assert_eq!(
+            execute_download(&hub, &cancel_req, &cancel_prog, &cancel_mid).await,
+            Err(DownloadFailure::Cancelled)
+        );
+        waiter.await.unwrap();
+        assert!(!cancel_dest.exists());
+        assert_eq!(
+            tokio::fs::read(partial_path(&cancel_dest).unwrap())
+                .await
+                .unwrap(),
+            b"012345"
         );
 
         let proxy_hub = Arc::new(TransportHub::with_system_proxy(
@@ -1140,19 +1462,20 @@ fn execute_download_200_206_416_redirects_and_validations() {
             .await,
             Err(DownloadFailure::Proxy)
         );
-
-        let headers_log = seen_headers.lock();
-        assert!(headers_log.iter().any(|seen| {
-            seen.path == "/resume-ok"
-                && seen.accept_encoding.as_deref() == Some("identity")
-                && seen.range.as_deref() == Some("bytes=6-")
-                && seen.if_range.as_deref() == Some("\"etag-v1\"")
-        }));
     });
 }
 
 #[test]
-fn download_provider_lifecycle_pause_resume_delete_and_multi_subscriber() {
+fn compute_mb_per_second_handles_zero_negative_and_positive_deltas() {
+    assert_eq!(compute_mb_per_second(0, 1024, Duration::ZERO), 0.0);
+    assert_eq!(compute_mb_per_second(100, 100, Duration::from_secs(1)), 0.0);
+    assert_eq!(compute_mb_per_second(200, 100, Duration::from_secs(1)), 0.0);
+    let speed = compute_mb_per_second(0, 1024 * 1024, Duration::from_secs(2));
+    assert!((speed - 0.5).abs() < 1e-6);
+}
+
+#[test]
+fn download_provider_pause_resume_delete_and_retry_matrix() {
     let rt = test_runtime();
     let handle = rt.handle().clone();
     rt.block_on(async move {
@@ -1161,13 +1484,13 @@ fn download_provider_lifecycle_pause_resume_delete_and_multi_subscriber() {
         let first_chunk_sent = Arc::new(Notify::new());
         let allow_finish = Arc::new(AtomicBool::new(false));
         let observed_if_range: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
-        let fail_once_counter = Arc::new(AtomicUsize::new(0));
+        let retry_attempt_counter = Arc::new(AtomicUsize::new(0));
 
         let payload_ref = full_payload.clone();
         let notify_ref = Arc::clone(&first_chunk_sent);
         let allow_ref = Arc::clone(&allow_finish);
         let if_range_ref = Arc::clone(&observed_if_range);
-        let fail_counter_ref = Arc::clone(&fail_once_counter);
+        let retry_counter_ref = Arc::clone(&retry_attempt_counter);
         let stream_handle = handle.clone();
 
         let addr = spawn_http_server(&handle, move |req: Request<Incoming>| {
@@ -1186,7 +1509,7 @@ fn download_provider_lifecycle_pause_resume_delete_and_multi_subscriber() {
             let notify = Arc::clone(&notify_ref);
             let allow = Arc::clone(&allow_ref);
             let if_range_store = Arc::clone(&if_range_ref);
-            let fail_counter = Arc::clone(&fail_counter_ref);
+            let retry_counter = Arc::clone(&retry_counter_ref);
             let spawner = stream_handle.clone();
 
             async move {
@@ -1248,24 +1571,30 @@ fn download_provider_lifecycle_pause_resume_delete_and_multi_subscriber() {
                             .body(StreamBody { rx })
                             .unwrap()
                     }
-                    "/fail-once" => {
-                        let attempt = fail_counter.fetch_add(1, Ordering::AcqRel);
+                    "/retry-429-503" => {
+                        let attempt = retry_counter.fetch_add(1, Ordering::AcqRel);
                         let (tx, rx) = mpsc::channel(2);
-                        if attempt == 0 {
-                            Response::builder()
-                                .status(StatusCode::INTERNAL_SERVER_ERROR)
+                        match attempt {
+                            0 => Response::builder()
+                                .status(StatusCode::TOO_MANY_REQUESTS)
+                                .header(RETRY_AFTER, "0")
                                 .body(StreamBody { rx })
-                                .unwrap()
-                        } else {
-                            let total = data.len();
-                            spawner.spawn(async move {
-                                let _ = tx.send(data).await;
-                            });
-                            Response::builder()
-                                .status(StatusCode::OK)
-                                .header(CONTENT_LENGTH, total.to_string())
+                                .unwrap(),
+                            1 => Response::builder()
+                                .status(StatusCode::SERVICE_UNAVAILABLE)
                                 .body(StreamBody { rx })
-                                .unwrap()
+                                .unwrap(),
+                            _ => {
+                                let total = data.len();
+                                spawner.spawn(async move {
+                                    let _ = tx.send(data).await;
+                                });
+                                Response::builder()
+                                    .status(StatusCode::OK)
+                                    .header(CONTENT_LENGTH, total.to_string())
+                                    .body(StreamBody { rx })
+                                    .unwrap()
+                            }
                         }
                     }
                     _ => {
@@ -1292,7 +1621,6 @@ fn download_provider_lifecycle_pause_resume_delete_and_multi_subscriber() {
         );
         let mut sub1 = provider.subscribe();
         let mut sub2 = provider.subscribe();
-
         let dir = TempDir::new().unwrap();
 
         let invalid_req = make_request(
@@ -1341,7 +1669,6 @@ fn download_provider_lifecycle_pause_resume_delete_and_multi_subscriber() {
         let paused =
             wait_for_task(&mut sub1, id1, |task| task.status == DownloadStatus::Paused).await;
         assert_eq!(paused.mb_per_second, 0.0);
-        assert!(partial_path(&dest1).unwrap().exists());
         assert_eq!(
             tokio::fs::metadata(partial_path(&dest1).unwrap())
                 .await
@@ -1374,20 +1701,29 @@ fn download_provider_lifecycle_pause_resume_delete_and_multi_subscriber() {
         assert!(!dest1.exists());
         assert!(provider.tasks().is_empty());
 
-        let dest2 = dir.path().join("retry.bin");
-        let req2 = make_request(
-            Url::parse(&format!("http://{addr}/fail-once")).unwrap(),
+        let dest2 = dir.path().join("retry_backoff.bin");
+        let mut req2 = make_request(
+            Url::parse(&format!("http://{addr}/retry-429-503")).unwrap(),
             dest2.clone(),
             1024 * 1024,
         );
+        req2.expected_sha256 = Some(expected_sha);
         let id2 = req2.id;
         provider.enqueue(req2).await.unwrap();
-        let failed = wait_for_task(&mut sub1, id2, |task| {
-            task.status == DownloadStatus::Failed(DownloadFailure::HttpStatus(500))
-        })
-        .await;
-        assert_eq!(failed.mb_per_second, 0.0);
-        provider.resume(id2).await;
+
+        let expected_statuses = [
+            DownloadFailure::HttpStatus(429),
+            DownloadFailure::HttpStatus(503),
+        ];
+        for (attempt_idx, failure) in expected_statuses.into_iter().enumerate() {
+            let failed = wait_for_task(&mut sub1, id2, |task| {
+                task.status == DownloadStatus::Failed(failure)
+            })
+            .await;
+            assert_eq!(failed.mb_per_second, 0.0);
+            tokio::time::sleep(Duration::from_millis(5 * (1 << attempt_idx))).await;
+            provider.resume(id2).await;
+        }
         wait_for_task(&mut sub1, id2, |task| {
             task.status == DownloadStatus::Completed
         })
@@ -1445,7 +1781,100 @@ fn download_provider_lifecycle_pause_resume_delete_and_multi_subscriber() {
 }
 
 #[test]
-fn http_release_fetcher_all_cases() {
+fn download_provider_drop_and_inner_guard_edges() {
+    let rt = test_runtime();
+    let handle = rt.handle().clone();
+    rt.block_on(async move {
+        let addr = spawn_http_server(&handle, |req: Request<Incoming>| {
+            let path = req.uri().path().to_owned();
+            async move {
+                match path.as_str() {
+                    "/hang" => {
+                        let (tx, rx) = mpsc::channel(2);
+                        let _ = tx.send(Bytes::from_static(b"partial")).await;
+                        tokio::spawn(async move {
+                            tokio::time::sleep(Duration::from_secs(30)).await;
+                            drop(tx);
+                        });
+                        Response::builder()
+                            .status(StatusCode::OK)
+                            .header(CONTENT_LENGTH, "1024")
+                            .body(StreamBody { rx })
+                            .unwrap()
+                    }
+                    _ => {
+                        let (tx, rx) = mpsc::channel(1);
+                        let _ = tx.send(Bytes::from_static(b"done")).await;
+                        Response::builder()
+                            .status(StatusCode::OK)
+                            .header(CONTENT_LENGTH, "4")
+                            .body(StreamBody { rx })
+                            .unwrap()
+                    }
+                }
+            }
+        })
+        .await;
+
+        let hub = test_hub();
+        let dir = TempDir::new().unwrap();
+
+        let drop_provider = DownloadProvider::with_progress_interval(
+            handle.clone(),
+            Arc::clone(&hub),
+            Duration::from_millis(10),
+        );
+        let mut drop_rx = drop_provider.subscribe();
+        let drop_dest = dir.path().join("dropped.bin");
+        let drop_req = make_request(
+            Url::parse(&format!("http://{addr}/hang")).unwrap(),
+            drop_dest.clone(),
+            1024,
+        );
+        let drop_id = drop_req.id;
+        drop_provider.enqueue(drop_req).await.unwrap();
+        wait_for_task(&mut drop_rx, drop_id, |task| {
+            task.status == DownloadStatus::Downloading && task.downloaded_bytes >= 7
+        })
+        .await;
+        drop(drop_provider);
+        wait_for_task(&mut drop_rx, drop_id, |task| {
+            task.status == DownloadStatus::Failed(DownloadFailure::Cancelled)
+        })
+        .await;
+        assert!(!drop_dest.exists());
+
+        let provider = DownloadProvider::new(handle.clone(), Arc::clone(&hub));
+        let unknown_id = DownloadId::new_v4();
+        provider
+            .inner()
+            .update_progress(unknown_id, 10, Some(20), 1.0);
+        provider
+            .inner()
+            .finish_run(unknown_id, &TransferProgress::new(0, None, None), Ok(()));
+
+        let done_dest = dir.path().join("done.bin");
+        let done_req = make_request(
+            Url::parse(&format!("http://{addr}/done.bin")).unwrap(),
+            done_dest,
+            1024,
+        );
+        let done_id = done_req.id;
+        let mut rx = provider.subscribe();
+        provider.enqueue(done_req).await.unwrap();
+        wait_for_task(&mut rx, done_id, |task| {
+            task.status == DownloadStatus::Completed
+        })
+        .await;
+        provider.inner().update_progress(done_id, 2, Some(4), 0.5);
+        provider
+            .inner()
+            .finish_run(done_id, &TransferProgress::new(0, None, None), Ok(()));
+    });
+}
+
+#[test]
+fn release_fetcher_constants_manifest_and_error_matrix() {
     assert_eq!(
         DEFAULT_MANIFEST_URL,
         "https://github.com/kytrix-industries/kytrix/releases/latest/download/latest.json"
@@ -1490,6 +1919,10 @@ fn http_release_fetcher_all_cases() {
                         .unwrap(),
                     "/204" => Response::builder()
                         .status(StatusCode::NO_CONTENT)
+                        .body(full_body(Bytes::new()))
+                        .unwrap(),
+                    "/429" => Response::builder()
+                        .status(StatusCode::TOO_MANY_REQUESTS)
                         .body(full_body(Bytes::new()))
                         .unwrap(),
                     "/500" => Response::builder()
@@ -1552,9 +1985,18 @@ fn http_release_fetcher_all_cases() {
         let manifest = fetcher.fetch_latest(&v1, &cancel).await.unwrap().unwrap();
         assert_eq!(manifest.version, v1_2);
         assert_eq!(manifest.note_for("zh"), Some("Chinese notes"));
+        assert_eq!(manifest.note_for("fr"), Some("Release notes"));
         assert_eq!(
             manifest.asset_for("windows-x86_64").unwrap().format,
             ReleaseFormat::Nsis
+        );
+        assert_eq!(
+            manifest.asset_for("macos-aarch64").unwrap().format,
+            ReleaseFormat::App
+        );
+        assert_eq!(
+            manifest.asset_for("linux-x86_64").unwrap().format,
+            ReleaseFormat::AppImage
         );
         assert_eq!(seen_accept.lock().as_deref(), Some("application/json"));
 
@@ -1574,57 +2016,32 @@ fn http_release_fetcher_all_cases() {
             })
         );
 
-        let f204 = HttpReleaseFetcher::new(
-            Arc::clone(&hub),
-            Url::parse(&format!("http://{addr}/204")).unwrap(),
-            RouteKey::new_static("updater"),
-            "windows-x86_64",
-        );
-        assert_eq!(f204.fetch_latest(&v1, &cancel).await, Ok(None));
+        for (endpoint, expected) in [
+            ("/204", Ok(None)),
+            ("/429", Err(ReleaseFetchError::HttpStatus(429))),
+            ("/500", Err(ReleaseFetchError::HttpStatus(500))),
+        ] {
+            let f = HttpReleaseFetcher::new(
+                Arc::clone(&hub),
+                Url::parse(&format!("http://{addr}{endpoint}")).unwrap(),
+                RouteKey::new_static("updater"),
+                "windows-x86_64",
+            );
+            assert_eq!(f.fetch_latest(&v1, &cancel).await, expected);
+        }
 
-        let f500 = HttpReleaseFetcher::new(
-            Arc::clone(&hub),
-            Url::parse(&format!("http://{addr}/500")).unwrap(),
-            RouteKey::new_static("updater"),
-            "windows-x86_64",
-        );
-        assert_eq!(
-            f500.fetch_latest(&v1, &cancel).await,
-            Err(ReleaseFetchError::HttpStatus(500))
-        );
-
-        let f_bad_json = HttpReleaseFetcher::new(
-            Arc::clone(&hub),
-            Url::parse(&format!("http://{addr}/bad-json")).unwrap(),
-            RouteKey::new_static("updater"),
-            "windows-x86_64",
-        );
-        assert!(matches!(
-            f_bad_json.fetch_latest(&v1, &cancel).await,
-            Err(ReleaseFetchError::InvalidManifest { .. })
-        ));
-
-        let f_bad_scheme = HttpReleaseFetcher::new(
-            Arc::clone(&hub),
-            Url::parse(&format!("http://{addr}/bad-scheme")).unwrap(),
-            RouteKey::new_static("updater"),
-            "windows-x86_64",
-        );
-        assert!(matches!(
-            f_bad_scheme.fetch_latest(&v1, &cancel).await,
-            Err(ReleaseFetchError::InvalidManifest { .. })
-        ));
-
-        let f_big = HttpReleaseFetcher::new(
-            Arc::clone(&hub),
-            Url::parse(&format!("http://{addr}/too-big")).unwrap(),
-            RouteKey::new_static("updater"),
-            "windows-x86_64",
-        );
-        assert!(matches!(
-            f_big.fetch_latest(&v1, &cancel).await,
-            Err(ReleaseFetchError::InvalidManifest { .. })
-        ));
+        for endpoint in ["/bad-json", "/bad-scheme", "/too-big"] {
+            let f = HttpReleaseFetcher::new(
+                Arc::clone(&hub),
+                Url::parse(&format!("http://{addr}{endpoint}")).unwrap(),
+                RouteKey::new_static("updater"),
+                "windows-x86_64",
+            );
+            assert!(matches!(
+                f.fetch_latest(&v1, &cancel).await,
+                Err(ReleaseFetchError::InvalidManifest { .. })
+            ));
+        }
 
         let f_net = HttpReleaseFetcher::new(
             Arc::clone(&hub),
@@ -1639,99 +2056,248 @@ fn http_release_fetcher_all_cases() {
     });
 }
 
+proptest! {
+    #[test]
+    fn prop_partial_path_preserves_parent_and_appends_part_suffix(
+        stem in "[a-zA-Z0-9_-]{1,24}",
+        ext in prop::option::of("[a-zA-Z0-9]{1,6}"),
+        subdir in prop::option::of("[a-zA-Z0-9_-]{1,12}"),
+    ) {
+        let filename = match ext {
+            Some(ref e) => format!("{stem}.{e}"),
+            None => stem,
+        };
+        let dest = match subdir {
+            Some(ref dir) => Path::new(dir).join(&filename),
+            None => PathBuf::from(&filename),
+        };
+        let partial = partial_path(&dest).unwrap();
+        prop_assert_ne!(&partial, &dest);
+        prop_assert_eq!(partial.parent(), dest.parent());
+        let expected_name = format!("{filename}.part");
+        prop_assert_eq!(partial.file_name().and_then(|s| s.to_str()), Some(expected_name.as_str()));
+    }
+
+    #[test]
+    fn prop_content_range_roundtrip_and_invalid_bounds(
+        start in 0u64..1_000_000_000u64,
+        span in 0u64..1_000_000_000u64,
+        extra in 1u64..1_000_000u64,
+    ) {
+        let end = start + span;
+        let total = end + extra;
+
+        let exact = format!("bytes {start}-{end}/{total}");
+        prop_assert_eq!(
+            parse_content_range(&exact),
+            Some(ContentRange { start, end, total: Some(total) })
+        );
+
+        let open_total = format!("BYTES {start}-{end}/*");
+        prop_assert_eq!(
+            parse_content_range(&open_total),
+            Some(ContentRange { start, end, total: None })
+        );
+
+        let invalid_total = format!("bytes {start}-{end}/{end}");
+        prop_assert_eq!(parse_content_range(&invalid_total), None);
+
+        if start > 0 {
+            let inverted = format!("bytes {end}-{}/{}", start - 1, total);
+            if end > start - 1 {
+                prop_assert_eq!(parse_content_range(&inverted), None);
+            }
+        }
+    }
+
+    #[test]
+    fn prop_request_headers_range_and_if_range_invariants(
+        offset in 0u64..10_000_000u64,
+        etag in "[a-zA-Z0-9_-]{1,20}",
+        has_validator in any::<bool>(),
+    ) {
+        let quoted = format!("\"{etag}\"");
+        let validator = has_validator.then_some(quoted.as_str());
+        let headers = build_request_headers(offset, validator);
+        prop_assert_eq!(
+            headers.get(ACCEPT_ENCODING).and_then(|v| v.to_str().ok()),
+            Some("identity")
+        );
+        if offset == 0 {
+            prop_assert!(headers.get(RANGE).is_none());
+            prop_assert!(headers.get(IF_RANGE).is_none());
+        } else {
+            let expected_range = format!("bytes={offset}-");
+            prop_assert_eq!(
+                headers.get(RANGE).and_then(|v| v.to_str().ok()),
+                Some(expected_range.as_str())
+            );
+            prop_assert_eq!(
+                headers.get(IF_RANGE).and_then(|v| v.to_str().ok()),
+                validator
+            );
+        }
+    }
+
+    #[test]
+    fn prop_release_manifest_json_roundtrip_and_note_fallback(
+        major in 0u64..20,
+        minor in 0u64..50,
+        patch in 0u64..50,
+        en_note in "[a-zA-Z0-9 ]{1,32}",
+        ja_note in "[a-zA-Z0-9 ]{1,32}",
+        asset_slug in "[a-z0-9-]{3,16}",
+    ) {
+        let mut notes = BTreeMap::new();
+        notes.insert(SmolStr::new_static("en"), en_note.clone());
+        notes.insert(SmolStr::new_static("ja"), ja_note.clone());
+
+        let mut platforms = BTreeMap::new();
+        platforms.insert(
+            SmolStr::new_static("windows-x86_64"),
+            ReleasePlatformAsset {
+                url: Url::parse(&format!("https://cdn.example.com/{asset_slug}.exe")).unwrap(),
+                format: ReleaseFormat::Nsis,
+            },
+        );
+        let manifest = ReleaseManifest {
+            version: Version::new(major, minor, patch),
+            notes,
+            pub_date: Some(SmolStr::new_static("2026-01-01T00:00:00Z")),
+            platforms,
+        };
+        let encoded = serde_json::to_vec(&manifest).unwrap();
+        let decoded: ReleaseManifest = serde_json::from_slice(&encoded).unwrap();
+        prop_assert_eq!(&decoded, &manifest);
+        prop_assert_eq!(decoded.note_for("ja"), Some(ja_note.as_str()));
+        prop_assert_eq!(decoded.note_for("de"), Some(en_note.as_str()));
+        prop_assert!(decoded.asset_for("windows-x86_64").is_some());
+        prop_assert!(decoded.asset_for("linux-aarch64").is_none());
+    }
+
+    #[test]
+    fn prop_streaming_sha256_split_equivalence(
+        data in prop::collection::vec(any::<u8>(), 0..8192),
+        split_seed in any::<usize>(),
+    ) {
+        let split_at = if data.is_empty() { 0 } else { split_seed % (data.len() + 1) };
+        let expected = sha256_bytes(&data);
+
+        let mut incremental = Sha256::new();
+        incremental.update(&data[..split_at]);
+        incremental.update(&data[split_at..]);
+        let actual: [u8; 32] = incremental.finalize().into();
+
+        prop_assert_eq!(actual, expected);
+    }
+}
+
 #[test]
-fn execute_download_remaining_error_and_provider_guard_branches() {
+fn execute_download_truncated_206_429_and_corrupt_resume_recovery() {
     let rt = test_runtime();
     let handle = rt.handle().clone();
     rt.block_on(async move {
-        let hub = test_hub();
+        let payload = Bytes::from_static(b"0123456789abcdef");
+        let expected_sha = sha256_bytes(&payload);
         let dir = TempDir::new().unwrap();
-
-        let blocking_file = dir.path().join("not_a_dir");
-        tokio::fs::write(&blocking_file, b"x").await.unwrap();
-        let bad_dest = blocking_file.join("child.bin");
-        let req_bad_parent = make_request(
-            Url::parse("http://127.0.0.1:1/file.bin").unwrap(),
-            bad_dest,
-            1024,
-        );
-        let progress = TransferProgress::new(0, None, None);
         let cancel = CancellationToken::new();
-        assert_eq!(
-            execute_download(&hub, &req_bad_parent, &progress, &cancel).await,
-            Err(DownloadFailure::Io)
-        );
+        let hub = test_hub();
 
-        let dest = dir.path().join("resume_fail.bin");
-        let part = partial_path(&dest).unwrap();
-        tokio::fs::write(&part, b"hello").await.unwrap();
-        let part_for_srv = part.clone();
-        let addr = spawn_http_server(&handle, move |_req| {
-            let part_for_srv = part_for_srv.clone();
-            async move {
-                let _ = tokio::fs::write(&part_for_srv, b"").await;
-                Response::builder()
-                    .status(StatusCode::PARTIAL_CONTENT)
-                    .header(CONTENT_RANGE, "bytes 5-9/10")
-                    .header(CONTENT_LENGTH, "5")
-                    .body(FullBytes(Some(Bytes::from_static(b"world"))))
-                    .unwrap()
-            }
-        })
+        let trunc_206_addr = spawn_raw_tcp_server(
+            &handle,
+            b"HTTP/1.1 206 Partial Content\r\nContent-Range: bytes 6-15/16\r\nContent-Length: 10\r\nETag: \"v1\"\r\n\r\n6789"
+                .to_vec(),
+        )
         .await;
-        let mut req_resume = make_request(
-            Url::parse(&format!("http://{addr}/file.bin")).unwrap(),
+
+        let dest = dir.path().join("trunc_206.bin");
+        let part = partial_path(&dest).unwrap();
+        tokio::fs::write(&part, &payload[..6]).await.unwrap();
+        let mut req = make_request(
+            Url::parse(&format!("http://{trunc_206_addr}/file.bin")).unwrap(),
             dest.clone(),
             1024,
         );
-        req_resume.expected_sha256 = Some(sha256_bytes(b"helloworld"));
+        req.expected_size = Some(16);
+        req.expected_sha256 = Some(expected_sha);
+        let prog = TransferProgress::new(6, Some(16), Some(SmolStr::new_static("\"v1\"")));
         assert_eq!(
-            execute_download(
-                &hub,
-                &req_resume,
-                &TransferProgress::new(0, None, None),
-                &cancel
-            )
-            .await,
-            Err(DownloadFailure::SizeMismatch)
+            execute_download(&hub, &req, &prog, &cancel).await,
+            Err(DownloadFailure::Network)
         );
+        assert_eq!(tokio::fs::read(&part).await.unwrap(), b"0123456789");
+        assert_eq!(prog.downloaded(), 10);
 
-        let provider = DownloadProvider::new(handle.clone(), Arc::clone(&hub));
-        let unknown_id = DownloadId::new_v4();
-        provider
-            .inner
-            .update_progress(unknown_id, 10, Some(20), 1.0);
-        provider
-            .inner
-            .finish_run(unknown_id, &TransferProgress::new(0, None, None), Ok(()));
-
-        let ok_addr = spawn_http_server(&handle, |_req| async {
-            Response::builder()
-                .status(StatusCode::OK)
-                .header(CONTENT_LENGTH, "4")
-                .body(FullBytes(Some(Bytes::from_static(b"done"))))
-                .unwrap()
+        let corrupt_srv_addr = spawn_http_server(&handle, move |req: Request<Incoming>| {
+            let path = req.uri().path().to_owned();
+            async move {
+                match path.as_str() {
+                    "/429-resume" => Response::builder()
+                        .status(StatusCode::TOO_MANY_REQUESTS)
+                        .header(RETRY_AFTER, "1")
+                        .body(full_body(Bytes::new()))
+                        .unwrap(),
+                    "/corrupt-tail" => Response::builder()
+                        .status(StatusCode::PARTIAL_CONTENT)
+                        .header(CONTENT_RANGE, "bytes 10-15/16")
+                        .body(full_body(Bytes::from_static(b"XXXXXX")))
+                        .unwrap(),
+                    "/good-tail" => Response::builder()
+                        .status(StatusCode::PARTIAL_CONTENT)
+                        .header(CONTENT_RANGE, "bytes 10-15/16")
+                        .body(full_body(Bytes::from_static(b"abcdef")))
+                        .unwrap(),
+                    _ => Response::builder()
+                        .status(StatusCode::NOT_FOUND)
+                        .body(full_body(Bytes::new()))
+                        .unwrap(),
+                }
+            }
         })
         .await;
-        let done_dest = dir.path().join("done.bin");
-        let done_req = make_request(
-            Url::parse(&format!("http://{ok_addr}/done.bin")).unwrap(),
-            done_dest,
+
+        let mut req_429 = make_request(
+            Url::parse(&format!("http://{corrupt_srv_addr}/429-resume")).unwrap(),
+            dest.clone(),
             1024,
         );
-        let done_id = done_req.id;
-        let mut rx = provider.subscribe();
-        provider.enqueue(done_req).await.unwrap();
-        while !rx
-            .borrow()
-            .iter()
-            .any(|t| t.id == done_id && matches!(t.status, DownloadStatus::Completed))
-        {
-            rx.changed().await.unwrap();
-        }
-        provider.inner.update_progress(done_id, 2, Some(4), 0.5);
-        provider
-            .inner
-            .finish_run(done_id, &TransferProgress::new(0, None, None), Ok(()));
+        req_429.expected_size = Some(16);
+        req_429.expected_sha256 = Some(expected_sha);
+        assert_eq!(
+            execute_download(&hub, &req_429, &prog, &cancel).await,
+            Err(DownloadFailure::HttpStatus(429))
+        );
+        assert_eq!(tokio::fs::read(&part).await.unwrap(), b"0123456789");
+        assert_eq!(prog.validator(), Some(SmolStr::new_static("\"v1\"")));
+
+        let mut req_good = make_request(
+            Url::parse(&format!("http://{corrupt_srv_addr}/good-tail")).unwrap(),
+            dest.clone(),
+            1024,
+        );
+        req_good.expected_size = Some(16);
+        req_good.expected_sha256 = Some(expected_sha);
+        assert_eq!(execute_download(&hub, &req_good, &prog, &cancel).await, Ok(()));
+        assert_eq!(tokio::fs::read(&dest).await.unwrap(), payload.as_ref());
+
+        let bad_dest = dir.path().join("corrupt_resume.bin");
+        let bad_part = partial_path(&bad_dest).unwrap();
+        tokio::fs::write(&bad_part, &payload[..10]).await.unwrap();
+        let mut req_bad = make_request(
+            Url::parse(&format!("http://{corrupt_srv_addr}/corrupt-tail")).unwrap(),
+            bad_dest.clone(),
+            1024,
+        );
+        req_bad.expected_size = Some(16);
+        req_bad.expected_sha256 = Some(expected_sha);
+        let bad_prog = TransferProgress::new(10, Some(16), Some(SmolStr::new_static("\"v1\"")));
+        assert_eq!(
+            execute_download(&hub, &req_bad, &bad_prog, &cancel).await,
+            Err(DownloadFailure::ChecksumMismatch)
+        );
+        assert!(!bad_part.exists());
+        assert!(!bad_dest.exists());
+        assert_eq!(bad_prog.downloaded(), 0);
+        assert_eq!(bad_prog.validator(), None);
     });
 }

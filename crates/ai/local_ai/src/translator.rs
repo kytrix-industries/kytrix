@@ -1,7 +1,7 @@
 use std::collections::BTreeMap;
 
 use ahash::AHashSet;
-use data_core::{BoxFuture, LocalTranslator};
+use data_core::download::{BoxFuture, LocalTranslator};
 use smol_str::{SmolStr, format_smolstr};
 use tokio_util::sync::CancellationToken;
 

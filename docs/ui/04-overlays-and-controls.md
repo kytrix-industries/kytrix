@@ -77,7 +77,7 @@ To enforce the closed overlay suite structurally at compile time:
 - **Locked to `pub(crate)`**:
   - `Window::set_z_index`, `Window::set_popup_root`, `Window::active_focus_trap`
   - `Theme::overlay_surface_visual` (along with `OverlaySurfaceRole` and `UiContext::mount_overlay_surface`)
-- **Deleted Legacy APIs (no backward compatibility; banned in upper crates by `cargo xtask ui-audit`)**:
+- **Deleted Legacy APIs (no backward compatibility; banned in upper crates by `cargo xtask audit`)**:
   - `ui::kit::surface::GlassOverlay`
   - `Window::open_popup`, `Window::open_owned_popup`, `Window::set_focus_trap`, `Window::z_index`, `Window::discard_popup`, `Window::close_popup`
   - `UiContext::set_popup_root`, `UiContext::set_z_index`
@@ -144,7 +144,7 @@ Controls return or bind strongly-typed `*Handle` structs so upper crates mutate 
    - **Hover & drag expansion**: `12px` edge hover strip expands smoothly (`~140ms EaseOut`, instant snap under `reduce_motion`) to `6px` wide and `+6px` each end (`min 32px`, `text_secondary @ 0.90`; `1.0` opacity while dragging).
    - **Hit target & click-through track**: `10px × exp_len` `hit_target` (`Cursor::Pointer`, `PointerDown Primary` capture, `Propagation::Stop`), while empty track space inside the `12px` strip remains 100% click-through to underlying content.
    - **Wheel-scroll pulse**: Active user scrolling pulses opacity `0.45 -> 0.78 -> 0.45` (`0.50s` hold delay + `0.25s EaseIn` decay) keeping `3px` width unchanged; never triggered on initial reveal or live stream appends at `offset == 0`.
-   - **Zero right-side gutters & persistent `*Handle` APIs**: `Select`, `MultiSelect`, `Combobox`, `MultiCombobox`, `DepthRow`, selectors, and dialogs never reserve right-side scrollbar gutters. `ScrollArea::mount` returns `ScrollAreaHandle`, `VirtualList::mount` returns `VirtualListHandle` (`sync_rows`), `DataGrid::mount` returns `DataGridHandle` (`sync_rows` below sticky header), and `OverlayScrollbar::mount` returns `OverlayScrollbarHandle` (`sync`, `sync_theme`). Legacy `always_visible`, `always_show_scrollbar`, `scrollbar_width`, and `mount_virtual_with` are deleted, and `cargo xtask ui-audit` bans `always_visible`, `always_show_scrollbar`, `scrollbar_width`, and raw `.enable_scroll(..., ScrollAxes::Vertical | Both)` (`upper-raw-vertical-scroll`; `ScrollAxes::Horizontal` remains allowed).
+   - **Zero right-side gutters & persistent `*Handle` APIs**: `Select`, `MultiSelect`, `Combobox`, `MultiCombobox`, `DepthRow`, selectors, and dialogs never reserve right-side scrollbar gutters. `ScrollArea::mount` returns `ScrollAreaHandle`, `VirtualList::mount` returns `VirtualListHandle` (`sync_rows`), `DataGrid::mount` returns `DataGridHandle` (`sync_rows` below sticky header), and `OverlayScrollbar::mount` returns `OverlayScrollbarHandle` (`sync`, `sync_theme`). Legacy `always_visible`, `always_show_scrollbar`, `scrollbar_width`, and `mount_virtual_with` are deleted, and `cargo xtask audit` bans `always_visible`, `always_show_scrollbar`, `scrollbar_width`, and raw `.enable_scroll(..., ScrollAxes::Vertical | Both)` (`upper-raw-vertical-scroll`; `ScrollAxes::Horizontal` remains allowed).
 
 ---
 

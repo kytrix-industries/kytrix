@@ -5,11 +5,17 @@ use std::{
 };
 
 use ahash::AHashMap;
-use data_core::{Decimal, LocalizedError as _, format_decimal_places, parse_decimal};
+use data_core::{
+    decimal::{Decimal, format_decimal_places, parse_decimal},
+    error::LocalizedError as _,
+};
 use i18n::t;
 use market_model::{
-    CapabilityId, CatalogSnapshot, InstrumentKind, ListingKey, MarketError, ScopeDescriptor,
-    VenueId, VenueRoute, supported_venues, venues_supporting,
+    error::MarketError,
+    instrument::{CatalogSnapshot, InstrumentKind, ListingKey},
+    venue::{
+        CapabilityId, ScopeDescriptor, VenueId, VenueRoute, supported_venues, venues_supporting,
+    },
 };
 use rust_decimal::RoundingStrategy;
 use smallvec::SmallVec;
@@ -125,8 +131,8 @@ pub struct VolumeHeatmapWarm {
 
 #[derive(Clone, Debug)]
 pub struct RouteTickerAnswer {
-    pub listings: Vec<market_model::ListingInfo>,
-    pub tickers: Vec<market_model::Ticker>,
+    pub listings: Vec<market_model::instrument::ListingInfo>,
+    pub tickers: Vec<market_model::market::Ticker>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Error)]

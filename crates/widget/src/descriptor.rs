@@ -1,4 +1,7 @@
-use market_model::{CapabilityId, InstrumentKind, VenueId};
+use market_model::{
+    instrument::InstrumentKind,
+    venue::{CapabilityId, VenueId},
+};
 use ui::{
     kit::icon::IconName,
     math::{LogicalSize, px},

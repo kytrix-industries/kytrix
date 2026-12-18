@@ -141,6 +141,7 @@ pub(crate) struct PsoBank {
     slots: Arc<[PsoSlotCell; PSO_COUNT]>,
     bg_join: Mutex<Option<JoinHandle<Result<(), RenderError>>>>,
     bg_err: Mutex<Option<RenderError>>,
+    #[cfg(test)]
     cache_hit: bool,
 }
 
@@ -154,10 +155,13 @@ impl PsoBank {
         for (idx, pso) in psos.into_iter().enumerate() {
             slots[idx].set(pso);
         }
+        #[cfg(not(test))]
+        let _ = cache_hit;
         Self {
             slots,
             bg_join: Mutex::new(None),
             bg_err: Mutex::new(None),
+            #[cfg(test)]
             cache_hit,
         }
     }
@@ -170,14 +174,17 @@ impl PsoBank {
             slots,
             bg_join: Mutex::new(Some(bg_handle)),
             bg_err: Mutex::new(None),
+            #[cfg(test)]
             cache_hit: false,
         }
     }
 
+    #[cfg(test)]
     pub(crate) fn cache_hit(&self) -> bool {
         self.cache_hit
     }
 
+    #[cfg(test)]
     pub(crate) fn is_ready(&self, idx: usize) -> bool {
         self.slots[idx].get().is_some()
     }
@@ -705,6 +712,7 @@ pub(crate) fn create_pso_bank_with_ops(
     Ok(PsoBank::from_split(slots, bg_handle))
 }
 
+#[cfg(test)]
 pub(crate) fn create_all_pipelines_with(
     root_sig: &ID3D12RootSignature,
     create_pso: &mut dyn FnMut(

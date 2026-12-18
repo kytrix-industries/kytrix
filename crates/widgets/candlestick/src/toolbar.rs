@@ -1,9 +1,10 @@
 use std::{cell::RefCell, cmp::Ordering, rc::Rc};
 
-use data_core::Decimal;
+use data_core::decimal::Decimal;
 use market_model::{
-    CapabilityId, CapabilitySet, LONGBRIDGE_US, ListingInfo, QuantityKind, Ticker, VenueId,
-    VenueRoute,
+    instrument::{ListingInfo, QuantityKind},
+    market::Ticker,
+    venue::{CapabilityId, CapabilitySet, LONGBRIDGE_US, VenueId, VenueRoute},
 };
 use smol_str::{SmolStr, format_smolstr};
 use ui::{

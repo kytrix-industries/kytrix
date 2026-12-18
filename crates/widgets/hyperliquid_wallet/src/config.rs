@@ -1,10 +1,10 @@
 use ahash::AHashSet;
-use data_core::EvmAddress;
+use data_core::address::EvmAddress;
 use serde::{Deserialize, Deserializer, Serialize, de};
 use smol_str::{SmolStr, format_smolstr};
 use thiserror::Error;
 use widget::{
-    prelude::{WidgetConfig, WidgetConfigSchemaVersion},
+    persistence::{WidgetConfig, WidgetConfigSchemaVersion},
     services::LanguageState,
 };
 

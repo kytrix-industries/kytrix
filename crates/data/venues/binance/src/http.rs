@@ -1,14 +1,17 @@
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use bytes::Bytes;
-use data_core::{Decimal, parse_non_negative_decimal, parse_positive_decimal};
+use data_core::decimal::{Decimal, parse_non_negative_decimal, parse_positive_decimal};
 use http::StatusCode;
-use market_model::{MarketError, OrderBookLevel};
-use market_runtime::VenueContext;
+use market_model::{error::MarketError, market::OrderBookLevel};
+use market_runtime::adapter::VenueContext;
 use serde::de::DeserializeOwned;
 use smol_str::{SmolStr, format_smolstr};
 use tokio_util::sync::CancellationToken;
-use transport::{HttpProfile, HttpRequest, TransportError};
+use transport::{
+    error::TransportError,
+    http::{HttpProfile, HttpRequest},
+};
 use url::Url;
 
 use crate::{dto::BinanceErrorEnvelope, endpoints::BINANCE_ROUTE_KEY};

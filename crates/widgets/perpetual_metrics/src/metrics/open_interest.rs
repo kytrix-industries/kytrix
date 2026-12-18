@@ -5,7 +5,7 @@ use ui::{
     math::{LogicalPoint, px},
 };
 
-use super::{
+use super::common::{
     BaseSceneInput, BuiltBaseScene, HoverEvalInput, HoverFrameData, HudSnapshot, HudToken,
     MetricAux, SceneScratch, YAxisGeometry, compute_padded_scale, compute_x_ticks,
     push_horizontal_line, push_price_overlay_layer, scale_ticks, unit_text, value_to_y_band,
@@ -423,7 +423,7 @@ fn build_hud(
     time_zone: time::UtcOffset,
     has_time: bool,
     theme: &ui::theme::Theme,
-    lang: &widget::prelude::LanguageState,
+    lang: &widget::services::LanguageState,
 ) -> HudSnapshot {
     let mut hud = HudSnapshot {
         has_time,

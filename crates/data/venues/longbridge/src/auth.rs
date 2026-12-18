@@ -1,13 +1,13 @@
 use hmac::{Hmac, KeyInit, Mac};
 use http::{HeaderMap, HeaderName, HeaderValue, Method, StatusCode};
-use market_model::{MarketError, VenueId};
-use market_runtime::VenueContext;
+use market_model::{error::MarketError, venue::VenueId};
+use market_runtime::adapter::VenueContext;
 use serde::Deserialize;
 use sha1::{Digest, Sha1};
 use sha2::Sha256;
 use smol_str::{SmolStr, format_smolstr};
 use tokio_util::sync::CancellationToken;
-use transport::{HttpProfile, HttpRequest};
+use transport::http::{HttpProfile, HttpRequest};
 use zeroize::Zeroizing;
 
 use crate::{

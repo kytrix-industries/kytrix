@@ -1,6 +1,6 @@
 use std::path::Path;
 
-use data_core::ReleaseFormat;
+use data_core::download::ReleaseFormat;
 use smol_str::SmolStr;
 use thiserror::Error;
 

@@ -1,14 +1,24 @@
 use std::{cell::RefCell, rc::Rc, sync::Arc};
 
 use ahash::AHashMap;
-use market_model::{CatalogReader, MarketDataSource, VenueId, VenueRoute};
+use market_model::{
+    ports::{CatalogReader, MarketDataSource},
+    venue::{VenueId, VenueRoute},
+};
 use smol_str::SmolStr;
 use ui::{
     kit::icon::IconName,
     math::{LogicalPoint, LogicalRect},
     tree::NodeId,
 };
-use widget::prelude::*;
+use widget::{
+    contract::{Widget, WidgetContext, WidgetInit},
+    descriptor::{InstrumentRole, WidgetCategory, WidgetDescriptor},
+    header::{PaneHeaderSlots, mount_split_header},
+    identity::WidgetId,
+    persistence::WidgetConfig,
+    status::{FailureSpec, LocalizedText, NoticeSpec, WidgetStatusState},
+};
 
 use crate::{
     config::VolumeHeatmapConfig,

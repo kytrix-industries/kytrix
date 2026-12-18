@@ -1,10 +1,16 @@
 use std::sync::Arc;
 
-use data_core::{DataStream, LocalizedError as _, StreamCloseReason, StreamEvent, StreamState};
+use data_core::{
+    error::LocalizedError as _,
+    stream::{DataStream, StreamCloseReason, StreamEvent, StreamState},
+};
 use futures::FutureExt;
 use market_model::{
-    CapabilityId, CatalogReader, InstrumentSelection, ListingKey, MarketDataSource, MarketError,
-    OrderBookSnapshot, OrderBookUpdate, QuantityKind, VenueRoute,
+    error::MarketError,
+    instrument::{InstrumentSelection, ListingKey, QuantityKind},
+    market::{OrderBookSnapshot, OrderBookUpdate},
+    ports::{CatalogReader, MarketDataSource},
+    venue::{CapabilityId, VenueRoute},
 };
 use smol_str::SmolStr;
 use thiserror::Error;

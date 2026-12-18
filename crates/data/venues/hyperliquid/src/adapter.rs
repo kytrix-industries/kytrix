@@ -1,11 +1,14 @@
 use std::sync::Arc;
 
-use data_core::{BoxFuture, EvmAddress, UnixMillis};
+use data_core::{address::EvmAddress, download::BoxFuture, time::UnixMillis};
 use market_model::{
-    Adjustment, ListingKey, MarketError, Ticker, TimeFrame, VenueId, VenueRoute,
+    error::MarketError,
     hyperliquid::HyperliquidUserFill,
+    instrument::ListingKey,
+    market::{Adjustment, Ticker, TimeFrame},
+    venue::{VenueId, VenueRoute},
 };
-use market_runtime::{
+use market_runtime::adapter::{
     HyperliquidWalletAdapter, LoadedCatalog, MarketFeedAdapter, PerpStatsAdapter,
     PredictionAdapter, VenueAdapter, VenueContext,
 };
@@ -26,8 +29,8 @@ use crate::{
 };
 
 pub struct HyperliquidAdapter {
-    pub(crate) client: HyperliquidClient,
-    pub(crate) catalog: Arc<RwLock<CatalogIndex>>,
+    client: HyperliquidClient,
+    catalog: Arc<RwLock<CatalogIndex>>,
 }
 
 impl Default for HyperliquidAdapter {
@@ -46,6 +49,14 @@ impl HyperliquidAdapter {
             client: HyperliquidClient::new(endpoints, rate_limit),
             catalog: Arc::new(RwLock::new(CatalogIndex::default())),
         }
+    }
+
+    pub(crate) fn client(&self) -> &HyperliquidClient {
+        &self.client
+    }
+
+    pub(crate) fn catalog(&self) -> &Arc<RwLock<CatalogIndex>> {
+        &self.catalog
     }
 
     pub(crate) fn resolve_wire_coin(&self, listing: &ListingKey) -> Result<SmolStr, MarketError> {

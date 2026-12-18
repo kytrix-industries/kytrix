@@ -1,5 +1,5 @@
 use bytes::Bytes;
-use data_core::{BoxFuture, DataStream};
+use data_core::{download::BoxFuture, stream::DataStream};
 use smol_str::SmolStr;
 use tokio::sync::watch;
 use tokio_util::sync::CancellationToken;

@@ -5,15 +5,18 @@ use std::{
     time::{Duration, Instant},
 };
 
-use data_core::LocalizedError as _;
+use data_core::error::LocalizedError as _;
 use i18n::t;
-use kytrix_model::{CryptocurrencyEtf, KytrixError};
+use kytrix_model::{domains::CryptocurrencyEtf, error::KytrixError};
 use serde::{Deserialize, Serialize};
 use smol_str::{SmolStr, format_smolstr};
 use thiserror::Error;
 use time::{Date, Month};
 use ui::kit::icon::IconName;
-use widget::prelude::{FailureSpec, LanguageState, LocalizedText, NoticeSpec};
+use widget::{
+    services::LanguageState,
+    status::{FailureSpec, LocalizedText, NoticeSpec},
+};
 
 pub const REFRESH_INTERVAL: Duration = Duration::from_secs(8 * 60 * 60);
 pub const ATTEMPT_TIMEOUT: Duration = Duration::from_secs(30);

@@ -1,12 +1,15 @@
 use ahash::AHashSet;
-use data_core::Decimal;
+use data_core::decimal::Decimal;
 use market_model::{
-    MarketError, POLYMARKET_PREDICT, PredictionEventCard, PredictionEventDetail,
-    PredictionEventRef, PredictionEventsPage, PredictionEventsQuery, PredictionLeg,
-    PredictionLegRef, PredictionMarket, PredictionMarketRef, PredictionOptionSummary, VenueId,
-    VenueRoute,
+    error::MarketError,
+    prediction::{
+        PredictionEventCard, PredictionEventDetail, PredictionEventRef, PredictionEventsPage,
+        PredictionEventsQuery, PredictionLeg, PredictionLegRef, PredictionMarket,
+        PredictionMarketRef, PredictionOptionSummary,
+    },
+    venue::{POLYMARKET_PREDICT, VenueId, VenueRoute},
 };
-use market_runtime::VenueContext;
+use market_runtime::adapter::VenueContext;
 use serde::Deserialize;
 use smol_str::{SmolStr, format_smolstr};
 
@@ -24,9 +27,9 @@ const MAX_PAGE_SIZE: usize = 100;
 #[derive(Deserialize)]
 pub(crate) struct GammaTagDto {
     #[serde(default, rename = "id")]
-    pub(crate) id: Option<WireId>,
+    pub id: Option<WireId>,
     #[serde(default, rename = "slug")]
-    pub(crate) slug: Option<SmolStr>,
+    pub slug: Option<SmolStr>,
 }
 
 #[derive(Deserialize)]

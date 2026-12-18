@@ -1,8 +1,8 @@
 use std::collections::BTreeMap;
 
 use ahash::{AHashMap, AHashSet};
-use data_core::UnixMillis;
-use kytrix_model::{
+use data_core::time::UnixMillis;
+use kytrix_model::domains::{
     FinancialIndexTick, ShippingArea, ShippingPosition, ShippingShip, ShippingUpdate,
 };
 use smol_str::SmolStr;

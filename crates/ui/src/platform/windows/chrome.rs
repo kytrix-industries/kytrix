@@ -47,13 +47,7 @@ pub(crate) fn apply_window_cloak(hwnd: HWND, cloaked: bool) {
     set_dwm_attr(hwnd, DWMWA_CLOAK, &BOOL::from(cloaked));
 }
 
-static FIRST_REVEAL_FLUSH_FN: Mutex<fn()> = Mutex::new(real_first_reveal_flush);
-
-pub(crate) fn real_first_reveal_flush() {
-    unsafe {
-        let _ = DwmFlush();
-    }
-}
+static FIRST_REVEAL_FLUSH_FN: Mutex<fn()> = Mutex::new(super::window_ffi::real_first_reveal_flush);
 
 pub(crate) fn noop_first_reveal_flush() {}
 

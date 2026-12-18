@@ -1,5 +1,8 @@
-use data_core::{Decimal, UnixMillis, format_decimal_places};
-use market_model::{CapabilityId, VenueId, VenueRoute, venues_supporting};
+use data_core::{
+    decimal::{Decimal, format_decimal_places},
+    time::UnixMillis,
+};
+use market_model::venue::{CapabilityId, VenueId, VenueRoute, venues_supporting};
 use rust_decimal::prelude::ToPrimitive as _;
 use smol_str::{SmolStr, format_smolstr};
 use time::UtcOffset;
@@ -7,7 +10,10 @@ use ui::kit::{
     format::{format_compact_volume, format_percent, format_price},
     icon::IconName,
 };
-use widget::prelude::{FailureSpec, LanguageState, LocalizedText, NoticeSpec};
+use widget::{
+    services::LanguageState,
+    status::{FailureSpec, LocalizedText, NoticeSpec},
+};
 
 use crate::stream::LiquidationsError;
 

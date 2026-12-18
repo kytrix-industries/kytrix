@@ -10,11 +10,15 @@ use ahash::AHashMap;
 use bytes::Bytes;
 use dashmap::DashMap;
 use data_core::{
-    DataStream, PushOutcome, StreamCloseReason, StreamProducer, StreamState, UnixMillis,
-    WsConnectionMetrics, WsConnectionState, data_stream_channel,
+    stream::{
+        DataStream, PushOutcome, StreamCloseReason, StreamProducer, StreamState,
+        data_stream_channel,
+    },
+    time::UnixMillis,
+    ws_metrics::{WsConnectionMetrics, WsConnectionState},
 };
 use http::HeaderMap;
-use market_model::{MarketError, VenueId};
+use market_model::{error::MarketError, venue::VenueId};
 use parking_lot::Mutex;
 use smol_str::{SmolStr, format_smolstr};
 use tokio::{
@@ -22,7 +26,12 @@ use tokio::{
     sync::{mpsc, oneshot, watch},
 };
 use tokio_util::sync::CancellationToken;
-use transport::{RouteKey, TransportError, TransportHub, WsMessage, WsStream};
+use transport::{
+    error::TransportError,
+    hub::TransportHub,
+    proxy::router::RouteKey,
+    ws::{WsMessage, WsStream},
+};
 use url::Url;
 
 #[derive(Clone, Debug, Eq, Hash, PartialEq)]

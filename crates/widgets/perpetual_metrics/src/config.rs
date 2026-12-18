@@ -1,8 +1,8 @@
 use std::fmt::Debug;
 
-use market_model::StatisticsTimeFrame;
+use market_model::market::StatisticsTimeFrame;
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
-use widget::prelude::{WidgetConfig, WidgetConfigSchemaVersion};
+use widget::persistence::{WidgetConfig, WidgetConfigSchemaVersion};
 
 pub const TIMEFRAMES: [StatisticsTimeFrame; 9] = StatisticsTimeFrame::ALL;
 

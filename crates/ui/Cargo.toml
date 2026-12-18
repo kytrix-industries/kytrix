@@ -18,6 +18,10 @@ path = "examples/showroom.rs"
 name = "ui_benchmarks"
 harness = false
 
+[[bench]]
+name = "perf_gate"
+harness = false
+
 [[test]]
 name = "desktop_platform"
 harness = false
@@ -32,7 +36,6 @@ tempfile = { workspace = true }
 [dependencies]
 accesskit = { workspace = true }
 ahash = { workspace = true }
-arc-swap = { workspace = true }
 bitflags = { workspace = true }
 bytemuck = { workspace = true }
 bytes = { workspace = true }
@@ -57,6 +60,7 @@ windows = { workspace = true, features = ["Win32_System_ProcessStatus"] }
 
 [target.'cfg(windows)'.dependencies]
 accesskit_windows = { workspace = true }
+arc-swap = { workspace = true }
 windows = { workspace = true, features = [
     "Win32_Foundation",
     "Win32_Graphics_Direct3D",

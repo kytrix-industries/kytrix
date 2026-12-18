@@ -1,11 +1,18 @@
 use bytes::Bytes;
-use data_core::{Decimal, UnixMillis, parse_decimal};
+use data_core::{
+    decimal::{Decimal, parse_decimal},
+    time::UnixMillis,
+};
 use http::{HeaderMap, HeaderValue, Method, StatusCode, header::CONTENT_TYPE};
-use market_model::MarketError;
-use market_runtime::VenueContext;
+use market_model::error::MarketError;
+use market_runtime::adapter::VenueContext;
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use smol_str::{SmolStr, format_smolstr};
-use transport::{HttpProfile, HttpRequest, RouteKey, TransportError};
+use transport::{
+    error::TransportError,
+    http::{HttpProfile, HttpRequest},
+    proxy::router::RouteKey,
+};
 use url::Url;
 
 pub(crate) const POLYMARKET_ROUTE_KEY: RouteKey = RouteKey::new_static("venue:polymarket");

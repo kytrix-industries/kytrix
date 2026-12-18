@@ -1,5 +1,5 @@
-use data_core::Decimal;
-use market_model::VenueId;
+use data_core::decimal::Decimal;
+use market_model::venue::VenueId;
 use smol_str::{SmolStr, format_smolstr};
 
 pub const TARGET_MAX_OPTIONS: usize = 7;

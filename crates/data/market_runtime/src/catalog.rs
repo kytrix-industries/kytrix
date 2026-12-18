@@ -5,7 +5,10 @@ use std::sync::{
 
 use ahash::AHashMap;
 use arc_swap::ArcSwap;
-use market_model::{CatalogSnapshot, ListingInfo, ScopeDescriptor, VenueId};
+use market_model::{
+    instrument::{CatalogSnapshot, ListingInfo},
+    venue::{ScopeDescriptor, VenueId},
+};
 use parking_lot::Mutex;
 use tokio::sync::watch;
 

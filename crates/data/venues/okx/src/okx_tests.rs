@@ -8,25 +8,37 @@ use std::{
 };
 
 use bytes::Bytes;
-use config::{InMemorySecretStore, OkxRegion, VenueSettings, VenuesSnapshot};
+use config::{
+    hub::VenuesSnapshot,
+    schema::{OkxRegion, VenueSettings},
+    secret::InMemorySecretStore,
+};
 use data_core::{
-    Decimal, StreamCloseReason, StreamEvent, StreamState, UnixMillis, data_stream_channel,
+    decimal::Decimal,
+    stream::{StreamCloseReason, StreamEvent, StreamState, data_stream_channel},
+    time::UnixMillis,
 };
 use futures::{SinkExt, StreamExt};
 use http::{Request, Response, StatusCode};
 use hyper::{body::Incoming, server::conn::http1, service::service_fn};
 use hyper_util::rt::TokioIo;
 use market_model::{
-    Adjustment, CandleQuery, CapabilityId, CatalogReader, InstrumentKind, ListingKey,
-    ListingStatus, MarketError, OKX_SPOT, OKX_SWAP, PositionSide, QuantityKind,
-    StatisticsTimeFrame, StatsQuery, TimeFrame, TradeSide, VenueDirectory, VenueId, VenueRoute,
-    venue_descriptor,
+    error::MarketError,
+    instrument::{InstrumentKind, ListingKey, ListingStatus, QuantityKind},
+    market::{
+        Adjustment, CandleQuery, PositionSide, StatisticsTimeFrame, StatsQuery, TimeFrame,
+        TradeSide,
+    },
+    ports::{CatalogReader, VenueDirectory},
+    venue::{CapabilityId, OKX_SPOT, OKX_SWAP, VenueId, VenueRoute, venue_descriptor},
 };
 use market_runtime::{
-    MarketFeedAdapter, MarketHub, PerpStatsAdapter, ReconnectPolicy, VenueAdapter, VenueContext,
-    WsConnectionPool,
+    adapter::{MarketFeedAdapter, PerpStatsAdapter, VenueAdapter, VenueContext},
+    hub::MarketHub,
+    ws_pool::{ReconnectPolicy, WsConnectionPool},
 };
 use parking_lot::RwLock;
+use proptest::prelude::*;
 use smol_str::SmolStr;
 use tokio::{
     io::AsyncWriteExt,
@@ -34,19 +46,23 @@ use tokio::{
     sync::{Mutex, mpsc, watch},
 };
 use tokio_util::sync::CancellationToken;
-use transport::{TransportError, TransportHub, TransportPolicy, WsMessage};
+use transport::{
+    error::TransportError,
+    hub::{TransportHub, TransportPolicy},
+    ws::WsMessage,
+};
 use yawc::frame::{Frame, OpCode};
 
 use crate::{
-    OkxAdapter, OkxEndpoints,
+    adapter::OkxAdapter,
     dto::{
         OkxInstrumentDto, OkxLiquidationDetailDto, OkxLiquidationDto, OkxRestBookDto, OkxTickerDto,
         OkxTradeDto, OkxWsBookDto,
     },
     endpoints::{
         CatalogIndex, OKX_EU_HTTP, OKX_EU_WS, OKX_GLOBAL_HTTP, OKX_GLOBAL_WS,
-        OKX_ORDER_BOOK_MAX_DEPTH, OKX_US_AU_HTTP, OKX_US_AU_WS, OkxScope, okx_bar, okx_heartbeat,
-        okx_stats_period, parse_scope, require_swap_scope, resolve_listing_inst_id,
+        OKX_ORDER_BOOK_MAX_DEPTH, OKX_US_AU_HTTP, OKX_US_AU_WS, OkxEndpoints, OkxScope, okx_bar,
+        okx_heartbeat, okx_stats_period, parse_scope, require_swap_scope, resolve_listing_inst_id,
         resolve_swap_inst_id, scope_capabilities, validate_adjustment, validate_depth,
     },
     http::{
@@ -81,7 +97,7 @@ fn test_context(
         ReconnectPolicy {
             initial_delay: Duration::from_millis(20),
             max_delay: Duration::from_millis(50),
-            max_attempts: Some(2),
+            max_attempts: Some(3),
         },
     ));
     let settings = VenueSettings {
@@ -498,7 +514,7 @@ async fn wait_for_frame(
     panic!("timed out waiting for ws frame on {path} containing {needle}");
 }
 
-async fn next_item<T>(stream: &mut data_core::DataStream<T>) -> T {
+async fn next_item<T>(stream: &mut data_core::stream::DataStream<T>) -> T {
     let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
     while tokio::time::Instant::now() < deadline {
         if let Ok(Some(ev)) = tokio::time::timeout(Duration::from_millis(200), stream.recv()).await
@@ -527,9 +543,12 @@ async fn endpoints_regions_routes_timeframes_and_validators() {
     assert_eq!(eu.ws_origin, OKX_EU_WS);
 
     let custom = OkxEndpoints::new("http://127.0.0.1:8080/", "ws://127.0.0.1:8080/");
-    assert_eq!(custom.clone(), custom);
-    assert_ne!(custom, global);
-    assert!(!format!("{custom:?}").is_empty());
+    let custom_copy = custom.clone();
+    assert_eq!(
+        custom_copy,
+        OkxEndpoints::new("http://127.0.0.1:8080/", "ws://127.0.0.1:8080/")
+    );
+    assert_ne!(custom_copy, global);
     assert_eq!(
         custom.http_url("/api/v5/test", &[]).unwrap().as_str(),
         "http://127.0.0.1:8080/api/v5/test"
@@ -562,17 +581,22 @@ async fn endpoints_regions_routes_timeframes_and_validators() {
     assert!(default_adapter.hyperliquid_wallet().is_none());
     assert_eq!(default_adapter.resolve_endpoints(&ctx), global);
 
-    let next_settings = VenueSettings {
-        okx_region: OkxRegion::Europe,
-        ..VenueSettings::default()
-    };
-    venues_tx
-        .send(Arc::new(VenuesSnapshot {
-            settings: next_settings,
-            generation: 2,
-        }))
-        .unwrap();
-    assert_eq!(default_adapter.resolve_endpoints(&ctx), eu);
+    for (region, expected) in [
+        (OkxRegion::UnitedStatesAustralia, us_au),
+        (OkxRegion::Europe, eu),
+        (OkxRegion::Global, global),
+    ] {
+        venues_tx
+            .send(Arc::new(VenuesSnapshot {
+                settings: VenueSettings {
+                    okx_region: region,
+                    ..VenueSettings::default()
+                },
+                generation: 2,
+            }))
+            .unwrap();
+        assert_eq!(default_adapter.resolve_endpoints(&ctx), expected);
+    }
 
     let injected = OkxAdapter::with_endpoints(custom.clone());
     assert_eq!(injected.resolve_endpoints(&ctx), custom);
@@ -637,6 +661,65 @@ async fn endpoints_regions_routes_timeframes_and_validators() {
     );
     assert!(default_adapter.order_book_depth(&wrong_scope).is_err());
 
+    assert!(validate_adjustment(Adjustment::None).is_ok());
+    assert!(validate_adjustment(Adjustment::Forward).is_err());
+
+    assert!(validate_depth(0).is_err());
+    assert_eq!(validate_depth(5).unwrap(), 5);
+    assert_eq!(validate_depth(999).unwrap(), 400);
+
+    let expected_bars = [
+        (TimeFrame::Minute1, "1m"),
+        (TimeFrame::Minute3, "3m"),
+        (TimeFrame::Minute5, "5m"),
+        (TimeFrame::Minute15, "15m"),
+        (TimeFrame::Minute30, "30m"),
+        (TimeFrame::Hour1, "1H"),
+        (TimeFrame::Hour2, "2H"),
+        (TimeFrame::Hour4, "4H"),
+        (TimeFrame::Hour6, "6H"),
+        (TimeFrame::Hour12, "12H"),
+        (TimeFrame::Day1, "1D"),
+        (TimeFrame::Day2, "2D"),
+        (TimeFrame::Day3, "3D"),
+        (TimeFrame::Week1, "1W"),
+        (TimeFrame::Month1, "1M"),
+        (TimeFrame::Month3, "3M"),
+    ];
+    for (tf, bar) in expected_bars {
+        assert_eq!(okx_bar(tf).unwrap(), bar);
+    }
+    assert!(okx_bar(TimeFrame::Second1).is_err());
+    assert!(okx_bar(TimeFrame::Hour8).is_err());
+    assert!(okx_bar(TimeFrame::Quarter1).is_err());
+
+    let expected_periods = [
+        (StatisticsTimeFrame::Minute5, "5m"),
+        (StatisticsTimeFrame::Minute15, "15m"),
+        (StatisticsTimeFrame::Minute30, "30m"),
+        (StatisticsTimeFrame::Hour1, "1H"),
+        (StatisticsTimeFrame::Hour2, "2H"),
+        (StatisticsTimeFrame::Hour4, "4H"),
+        (StatisticsTimeFrame::Hour6, "6H"),
+        (StatisticsTimeFrame::Hour12, "12H"),
+        (StatisticsTimeFrame::Day1, "1D"),
+    ];
+    for (tf, period) in expected_periods {
+        assert_eq!(okx_stats_period(tf), period);
+    }
+
+    let hb = okx_heartbeat();
+    assert_eq!(hb.interval, Duration::from_secs(20));
+    assert!(!hb.send_while_active);
+    assert_eq!(hb.payload, WsMessage::Text(SmolStr::new_static("ping")));
+}
+
+#[test]
+fn symbol_resolution_and_catalog_index() {
+    let spot = spot_route();
+    let swap = swap_route();
+    let wrong_venue = VenueRoute::new_static(VenueId::Binance, OKX_SPOT);
+
     let empty_catalog = RwLock::new(CatalogIndex::default());
     assert!(
         resolve_listing_inst_id(&empty_catalog, &spot_listing("BTC/USDT"))
@@ -674,11 +757,7 @@ async fn endpoints_regions_routes_timeframes_and_validators() {
         assert!(resolve_listing_inst_id(&empty_catalog, &swap_listing(bad_swap)).is_err());
     }
     assert!(
-        resolve_listing_inst_id(
-            &empty_catalog,
-            &ListingKey::new(wrong_venue.clone(), "BTC/USDT")
-        )
-        .is_err()
+        resolve_listing_inst_id(&empty_catalog, &ListingKey::new(wrong_venue, "BTC/USDT")).is_err()
     );
 
     assert_eq!(
@@ -737,58 +816,6 @@ async fn endpoints_regions_routes_timeframes_and_validators() {
         .unwrap(),
         "BTC-USDT-SWAP"
     );
-
-    assert!(validate_adjustment(Adjustment::None).is_ok());
-    assert!(validate_adjustment(Adjustment::Forward).is_err());
-
-    assert!(validate_depth(0).is_err());
-    assert_eq!(validate_depth(5).unwrap(), 5);
-    assert_eq!(validate_depth(999).unwrap(), 400);
-
-    let expected_bars = [
-        (TimeFrame::Minute1, "1m"),
-        (TimeFrame::Minute3, "3m"),
-        (TimeFrame::Minute5, "5m"),
-        (TimeFrame::Minute15, "15m"),
-        (TimeFrame::Minute30, "30m"),
-        (TimeFrame::Hour1, "1H"),
-        (TimeFrame::Hour2, "2H"),
-        (TimeFrame::Hour4, "4H"),
-        (TimeFrame::Hour6, "6H"),
-        (TimeFrame::Hour12, "12H"),
-        (TimeFrame::Day1, "1D"),
-        (TimeFrame::Day2, "2D"),
-        (TimeFrame::Day3, "3D"),
-        (TimeFrame::Week1, "1W"),
-        (TimeFrame::Month1, "1M"),
-        (TimeFrame::Month3, "3M"),
-    ];
-    for (tf, bar) in expected_bars {
-        assert_eq!(okx_bar(tf).unwrap(), bar);
-    }
-    assert!(okx_bar(TimeFrame::Second1).is_err());
-    assert!(okx_bar(TimeFrame::Hour8).is_err());
-    assert!(okx_bar(TimeFrame::Quarter1).is_err());
-
-    let expected_periods = [
-        (StatisticsTimeFrame::Minute5, "5m"),
-        (StatisticsTimeFrame::Minute15, "15m"),
-        (StatisticsTimeFrame::Minute30, "30m"),
-        (StatisticsTimeFrame::Hour1, "1H"),
-        (StatisticsTimeFrame::Hour2, "2H"),
-        (StatisticsTimeFrame::Hour4, "4H"),
-        (StatisticsTimeFrame::Hour6, "6H"),
-        (StatisticsTimeFrame::Hour12, "12H"),
-        (StatisticsTimeFrame::Day1, "1D"),
-    ];
-    for (tf, period) in expected_periods {
-        assert_eq!(okx_stats_period(tf), period);
-    }
-
-    let hb = okx_heartbeat();
-    assert_eq!(hb.interval, Duration::from_secs(20));
-    assert!(!hb.send_while_active);
-    assert_eq!(hb.payload, WsMessage::Text(SmolStr::new_static("ping")));
 }
 
 #[test]
@@ -1020,8 +1047,8 @@ fn parsing_all_domain_types_and_malformed_inputs() {
     assert_eq!(c2.quote_volume, d("515"));
     assert!(!c2.is_closed);
 
-    assert!(
-        parse_candle(&[
+    for bad_row in [
+        [
             s("-5"),
             s("1"),
             s("1"),
@@ -1031,11 +1058,8 @@ fn parsing_all_domain_types_and_malformed_inputs() {
             s("1"),
             s(""),
             s("1"),
-        ])
-        .is_err()
-    );
-    assert!(
-        parse_candle(&[
+        ],
+        [
             s("1700000000000"),
             s("0"),
             s("1"),
@@ -1045,11 +1069,8 @@ fn parsing_all_domain_types_and_malformed_inputs() {
             s("1"),
             s(""),
             s("1"),
-        ])
-        .is_err()
-    );
-    assert!(
-        parse_candle(&[
+        ],
+        [
             s("1700000000000"),
             s("1"),
             s("1"),
@@ -1059,11 +1080,8 @@ fn parsing_all_domain_types_and_malformed_inputs() {
             s("1"),
             s(""),
             s("1"),
-        ])
-        .is_err()
-    );
-    assert!(
-        parse_candle(&[
+        ],
+        [
             s("1700000000000"),
             s("1"),
             s("1"),
@@ -1073,11 +1091,8 @@ fn parsing_all_domain_types_and_malformed_inputs() {
             s("1"),
             s("-5"),
             s("1"),
-        ])
-        .is_err()
-    );
-    assert!(
-        parse_candle(&[
+        ],
+        [
             s("1700000000000"),
             s("1"),
             s("1"),
@@ -1087,11 +1102,8 @@ fn parsing_all_domain_types_and_malformed_inputs() {
             s("-1"),
             s(""),
             s("1"),
-        ])
-        .is_err()
-    );
-    assert!(
-        parse_candle(&[
+        ],
+        [
             s("1700000000000"),
             s("1"),
             s("1"),
@@ -1101,9 +1113,10 @@ fn parsing_all_domain_types_and_malformed_inputs() {
             s("1"),
             s(""),
             s("2"),
-        ])
-        .is_err()
-    );
+        ],
+    ] {
+        assert!(parse_candle(&bad_row).is_err());
+    }
 
     assert_eq!(
         parse_book_levels(&[[s("100"), s("0"), s("0"), s("0")]])
@@ -1233,56 +1246,45 @@ fn parsing_all_domain_types_and_malformed_inputs() {
     })
     .unwrap();
     assert_eq!(t_sell.side, TradeSide::Sell);
-    assert!(
-        parse_trade(&OkxTradeDto {
+    for bad_trade in [
+        OkxTradeDto {
             trade_id: s("abc"),
             ts: s("1000"),
             px: s("1"),
             sz: s("1"),
             side: s("buy"),
-        })
-        .is_err()
-    );
-    assert!(
-        parse_trade(&OkxTradeDto {
+        },
+        OkxTradeDto {
             trade_id: s("1"),
             ts: s("bad"),
             px: s("1"),
             sz: s("1"),
             side: s("buy"),
-        })
-        .is_err()
-    );
-    assert!(
-        parse_trade(&OkxTradeDto {
+        },
+        OkxTradeDto {
             trade_id: s("1"),
             ts: s("1000"),
             px: s("1"),
             sz: s("1"),
             side: s("other"),
-        })
-        .is_err()
-    );
-    assert!(
-        parse_trade(&OkxTradeDto {
+        },
+        OkxTradeDto {
             trade_id: s("1"),
             ts: s("1000"),
             px: s("0"),
             sz: s("1"),
             side: s("buy"),
-        })
-        .is_err()
-    );
-    assert!(
-        parse_trade(&OkxTradeDto {
+        },
+        OkxTradeDto {
             trade_id: s("1"),
             ts: s("1000"),
             px: s("1"),
             sz: s("0"),
             side: s("buy"),
-        })
-        .is_err()
-    );
+        },
+    ] {
+        assert!(parse_trade(&bad_trade).is_err());
+    }
 
     let make_ticker = || OkxTickerDto {
         inst_id: s("BTC-USDT"),
@@ -1435,6 +1437,197 @@ fn parsing_all_domain_types_and_malformed_inputs() {
     assert!(parse_taker_volume_row(&[s("bad"), s("1"), s("2")]).is_err());
     assert!(parse_taker_volume_row(&[s("1000"), s("-1"), s("2")]).is_err());
     assert!(parse_taker_volume_row(&[s("1000"), s("1"), s("-2")]).is_err());
+}
+
+proptest! {
+    #[test]
+    fn proptest_symbol_resolution_and_catalog_roundtrip(
+        base in "[A-Z0-9]{1,8}",
+        quote in "[A-Z0-9]{1,8}",
+        settle in "[A-Z0-9]{1,8}",
+        tick_m in 1i64..=100i64,
+        lot_m in 1i64..=100i64,
+    ) {
+        let catalog = RwLock::new(CatalogIndex::default());
+        let spot_key = spot_listing(&format!("{base}/{quote}"));
+        let (_, spot_id) = resolve_listing_inst_id(&catalog, &spot_key).unwrap();
+        let expected_spot = format!("{base}-{quote}");
+        prop_assert_eq!(spot_id.as_str(), expected_spot.as_str());
+
+        let swap_key = swap_listing(&format!("{base}/{quote}:{settle}"));
+        let (_, swap_id) = resolve_listing_inst_id(&catalog, &swap_key).unwrap();
+        let expected_swap = format!("{base}-{quote}-SWAP");
+        prop_assert_eq!(swap_id.as_str(), expected_swap.as_str());
+
+        let tick = Decimal::from_i128_with_scale(i128::from(tick_m), 2);
+        let lot = Decimal::from_i128_with_scale(i128::from(lot_m), 3);
+        let info = parse_instrument(
+            OkxScope::Spot,
+            &spot_route(),
+            OkxInstrumentDto {
+                inst_id: spot_id.clone(),
+                base_ccy: SmolStr::new(&base),
+                quote_ccy: SmolStr::new(&quote),
+                settle_ccy: s(""),
+                tick_sz: SmolStr::new(tick.to_string()),
+                lot_sz: SmolStr::new(lot.to_string()),
+                ct_val: s(""),
+                ct_mult: s(""),
+                ct_type: s(""),
+                uly: s(""),
+                inst_family: s(""),
+                state: s("live"),
+            },
+        ).unwrap();
+        let populated = RwLock::new(CatalogIndex::from_listings(&[info]));
+        prop_assert_eq!(populated.read().resolve_listing(&spot_route(), &spot_id), Some(spot_key));
+    }
+
+    #[test]
+    fn proptest_endpoints_and_depth_invariants(
+        depth in 1u16..=u16::MAX,
+        seg in "[a-z0-9]{1,8}",
+        val in "[A-Za-z0-9]{1,8}",
+    ) {
+        prop_assert_eq!(validate_depth(depth).unwrap(), depth.min(OKX_ORDER_BOOK_MAX_DEPTH));
+        let ep = OkxEndpoints::new("https://openapi.okx.com/", "wss://ws.okx.com/");
+        let path = format!("/api/v5/{seg}");
+        let query = format!("k={val}");
+        let url = ep.http_url(&path, &[("k", &val)]).unwrap();
+        prop_assert_eq!(url.path(), path.as_str());
+        prop_assert_eq!(url.query(), Some(query.as_str()));
+    }
+
+    #[test]
+    fn proptest_candle_and_ticker_parsing(
+        ts in 0i64..=4_000_000_000_000i64,
+        px_m in 1i64..=1_000_000i64,
+        vol_m in 0i64..=1_000_000i64,
+        qvol_m in 0i64..=1_000_000i64,
+        scale in 0u32..=4u32,
+        confirmed in any::<bool>(),
+    ) {
+        let px = Decimal::from_i128_with_scale(i128::from(px_m), scale);
+        let vol = Decimal::from_i128_with_scale(i128::from(vol_m), scale);
+        let qvol = Decimal::from_i128_with_scale(i128::from(qvol_m), scale);
+        let confirm_flag = if confirmed { "1" } else { "0" };
+        let row = [
+            SmolStr::new(ts.to_string()),
+            SmolStr::new(px.to_string()),
+            SmolStr::new(px.to_string()),
+            SmolStr::new(px.to_string()),
+            SmolStr::new(px.to_string()),
+            SmolStr::new(vol.to_string()),
+            SmolStr::new(qvol.to_string()),
+            s(""),
+            SmolStr::new(confirm_flag),
+        ];
+        let candle = parse_candle(&row).unwrap();
+        prop_assert_eq!(candle.open_time.as_i64(), ts);
+        prop_assert_eq!(candle.close, px);
+        prop_assert_eq!(candle.quote_volume, qvol);
+        prop_assert_eq!(candle.is_closed, confirmed);
+
+        let dto = OkxTickerDto {
+            inst_id: s("BTC-USDT"),
+            ts: SmolStr::new(ts.to_string()),
+            open_24h: SmolStr::new(px.to_string()),
+            high_24h: s(""),
+            low_24h: s(""),
+            last: SmolStr::new(px.to_string()),
+            vol_24h: SmolStr::new(vol.to_string()),
+            vol_ccy_24h: SmolStr::new(qvol.to_string()),
+        };
+        let spot_tk = parse_ticker(OkxScope::Spot, spot_listing("BTC/USDT"), OkxTickerDto {
+            inst_id: dto.inst_id.clone(),
+            ts: dto.ts.clone(),
+            open_24h: dto.open_24h.clone(),
+            high_24h: dto.high_24h.clone(),
+            low_24h: dto.low_24h.clone(),
+            last: dto.last.clone(),
+            vol_24h: dto.vol_24h.clone(),
+            vol_ccy_24h: dto.vol_ccy_24h.clone(),
+        }).unwrap();
+        prop_assert_eq!(spot_tk.quote_volume, Some(qvol));
+
+        let swap_tk = parse_ticker(OkxScope::Swap, swap_listing("BTC/USDT:USDT"), dto).unwrap();
+        prop_assert_eq!(swap_tk.quote_volume, px.checked_mul(qvol));
+    }
+
+    #[test]
+    fn proptest_book_tracker_sequence_invariants(
+        snap_seq in 10u64..=10_000u64,
+        delta1 in 1u64..=20u64,
+        gap in 2u64..=20u64,
+    ) {
+        let key = spot_listing("BTC/USDT");
+        let mut tracker = OkxBookTracker::new(false);
+        let pre_snap = tracker.apply(
+            &key,
+            Some("update"),
+            &OkxWsBookDto {
+                seq_id: snap_seq,
+                prev_seq_id: Some(snap_seq as i64 - 1),
+                ts: s("1000"),
+                bids: Vec::new(),
+                asks: Vec::new(),
+            },
+        );
+        prop_assert!(matches!(pre_snap, BookStep::Ignore));
+
+        let snap_step = tracker.apply(
+            &key,
+            Some("snapshot"),
+            &OkxWsBookDto {
+                seq_id: snap_seq,
+                prev_seq_id: Some(-1),
+                ts: s("1000"),
+                bids: vec![[s("100"), s("1"), s("0"), s("1")]],
+                asks: Vec::new(),
+            },
+        );
+        prop_assert!(matches!(snap_step, BookStep::Emit(u) if u.is_snapshot && u.last_sequence == snap_seq));
+
+        let noop_step = tracker.apply(
+            &key,
+            Some("update"),
+            &OkxWsBookDto {
+                seq_id: snap_seq,
+                prev_seq_id: Some(snap_seq as i64),
+                ts: s("1001"),
+                bids: Vec::new(),
+                asks: Vec::new(),
+            },
+        );
+        prop_assert!(matches!(noop_step, BookStep::Ignore));
+
+        let next_seq = snap_seq + delta1;
+        let emit_step = tracker.apply(
+            &key,
+            Some("update"),
+            &OkxWsBookDto {
+                seq_id: next_seq,
+                prev_seq_id: Some(snap_seq as i64),
+                ts: s("1002"),
+                bids: vec![[s("100"), s("2"), s("0"), s("1")]],
+                asks: Vec::new(),
+            },
+        );
+        prop_assert!(matches!(emit_step, BookStep::Emit(u) if !u.is_snapshot && u.last_sequence == next_seq));
+
+        let gap_step = tracker.apply(
+            &key,
+            Some("update"),
+            &OkxWsBookDto {
+                seq_id: next_seq + gap,
+                prev_seq_id: Some((next_seq + gap - 1) as i64),
+                ts: s("1003"),
+                bids: Vec::new(),
+                asks: Vec::new(),
+            },
+        );
+        prop_assert!(matches!(gap_step, BookStep::ResyncGap));
+    }
 }
 
 #[tokio::test]
@@ -1817,7 +2010,7 @@ async fn ws_classification_book_tracker_and_pump_edge_cases() {
 }
 
 #[tokio::test]
-async fn rest_end_to_end_against_loopback_http_server() {
+async fn rest_end_to_end_and_fault_matrix_loopback() {
     let queries = Arc::new(Mutex::new(Vec::new()));
     let mode = Arc::new(AtomicUsize::new(0));
     let addr = spawn_okx_http_server(Arc::clone(&queries), Arc::clone(&mode)).await;
@@ -2487,7 +2680,7 @@ async fn rest_end_to_end_against_loopback_http_server() {
 }
 
 #[tokio::test]
-async fn ws_end_to_end_against_loopback_ws_server() {
+async fn ws_end_to_end_fault_matrix_and_resync_loopback() {
     let queries = Arc::new(Mutex::new(Vec::new()));
     let mode = Arc::new(AtomicUsize::new(0));
     let http_addr = spawn_okx_http_server(queries, mode).await;
@@ -2811,6 +3004,34 @@ async fn ws_end_to_end_against_loopback_ws_server() {
         r#""op":"unsubscribe","args":[{"channel":"liquidation-orders""#,
     )
     .await;
+
+    let mut err_stream = adapter
+        .subscribe_trades(&ctx, spot_listing("ETH/USDT"))
+        .await
+        .unwrap();
+    let sub_req = wait_for_frame(&frames, "/ws/v5/public", "ETH-USDT").await;
+    let parsed_req: serde_json::Value = serde_json::from_str(&sub_req).unwrap();
+    let latest_id = parsed_req["id"].as_str().unwrap();
+    push_tx
+        .send((
+            "/ws/v5/public".to_owned(),
+            Frame::text(format!(
+                r#"{{"event":"error","id":"{latest_id}","code":"60012","msg":"invalid"}}"#
+            )),
+        ))
+        .unwrap();
+    let mut saw_proto_close = false;
+    let err_deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    while tokio::time::Instant::now() < err_deadline {
+        match tokio::time::timeout(Duration::from_millis(200), err_stream.recv()).await {
+            Ok(Some(StreamEvent::Status(StreamState::Closed(StreamCloseReason::Protocol)))) => {
+                saw_proto_close = true;
+            }
+            Ok(None) => break,
+            _ => {}
+        }
+    }
+    assert!(saw_proto_close);
 
     let session = connect_ws(&ctx, &endpoints, OkxWsTarget::Public)
         .await

@@ -1,6 +1,6 @@
 use std::fmt;
 
-use data_core::UnixMillis;
+use data_core::time::UnixMillis;
 use serde::{
     Deserialize, Deserializer, Serialize,
     de::{IgnoredAny, SeqAccess, Visitor},
@@ -9,51 +9,51 @@ use smol_str::SmolStr;
 
 #[derive(Deserialize)]
 pub(crate) struct BinanceErrorEnvelope {
-    pub(crate) code: i32,
+    pub code: i32,
     #[serde(default)]
-    pub(crate) msg: SmolStr,
+    pub msg: SmolStr,
 }
 
 #[derive(Deserialize)]
 pub(crate) struct ExchangeInfoResponse {
-    pub(crate) symbols: Vec<ExchangeSymbolDto>,
+    pub symbols: Vec<ExchangeSymbolDto>,
 }
 
 #[derive(Deserialize)]
 pub(crate) struct ExchangeSymbolDto {
-    pub(crate) symbol: SmolStr,
-    pub(crate) status: SmolStr,
+    pub symbol: SmolStr,
+    pub status: SmolStr,
     #[serde(rename = "baseAsset")]
-    pub(crate) base_asset: SmolStr,
+    pub base_asset: SmolStr,
     #[serde(rename = "quoteAsset")]
-    pub(crate) quote_asset: SmolStr,
+    pub quote_asset: SmolStr,
     #[serde(default, rename = "marginAsset")]
-    pub(crate) margin_asset: Option<SmolStr>,
+    pub margin_asset: Option<SmolStr>,
     #[serde(default, rename = "contractType")]
-    pub(crate) contract_type: Option<SmolStr>,
+    pub contract_type: Option<SmolStr>,
     #[serde(default)]
-    pub(crate) filters: Vec<ExchangeFilterDto>,
+    pub filters: Vec<ExchangeFilterDto>,
 }
 
 #[derive(Deserialize)]
 pub(crate) struct ExchangeFilterDto {
     #[serde(rename = "filterType")]
-    pub(crate) filter_type: SmolStr,
+    pub filter_type: SmolStr,
     #[serde(default, rename = "tickSize")]
-    pub(crate) tick_size: Option<SmolStr>,
+    pub tick_size: Option<SmolStr>,
     #[serde(default, rename = "stepSize")]
-    pub(crate) step_size: Option<SmolStr>,
+    pub step_size: Option<SmolStr>,
 }
 
 pub(crate) struct KlineRowDto {
-    pub(crate) open_time: UnixMillis,
-    pub(crate) open: SmolStr,
-    pub(crate) high: SmolStr,
-    pub(crate) low: SmolStr,
-    pub(crate) close: SmolStr,
-    pub(crate) volume: SmolStr,
-    pub(crate) close_time: Option<UnixMillis>,
-    pub(crate) quote_volume: Option<SmolStr>,
+    pub open_time: UnixMillis,
+    pub open: SmolStr,
+    pub high: SmolStr,
+    pub low: SmolStr,
+    pub close: SmolStr,
+    pub volume: SmolStr,
+    pub close_time: Option<UnixMillis>,
+    pub quote_volume: Option<SmolStr>,
 }
 
 struct KlineRowVisitor;
@@ -103,39 +103,39 @@ impl<'de> Deserialize<'de> for KlineRowDto {
 #[derive(Deserialize)]
 pub(crate) struct DepthSnapshotDto {
     #[serde(rename = "lastUpdateId")]
-    pub(crate) last_update_id: u64,
+    pub last_update_id: u64,
     #[serde(default, rename = "E")]
-    pub(crate) event_time: Option<UnixMillis>,
-    pub(crate) bids: Vec<[SmolStr; 2]>,
-    pub(crate) asks: Vec<[SmolStr; 2]>,
+    pub event_time: Option<UnixMillis>,
+    pub bids: Vec<[SmolStr; 2]>,
+    pub asks: Vec<[SmolStr; 2]>,
 }
 
 #[derive(Deserialize)]
 pub(crate) struct RestTradeDto {
-    pub(crate) id: u64,
-    pub(crate) price: SmolStr,
-    pub(crate) qty: SmolStr,
-    pub(crate) time: UnixMillis,
+    pub id: u64,
+    pub price: SmolStr,
+    pub qty: SmolStr,
+    pub time: UnixMillis,
     #[serde(rename = "isBuyerMaker")]
-    pub(crate) is_buyer_maker: bool,
+    pub is_buyer_maker: bool,
 }
 
 #[derive(Deserialize)]
 pub(crate) struct RestTickerDto {
-    pub(crate) symbol: SmolStr,
+    pub symbol: SmolStr,
     #[serde(rename = "openPrice")]
-    pub(crate) open_price: SmolStr,
+    pub open_price: SmolStr,
     #[serde(default, rename = "highPrice")]
-    pub(crate) high_price: Option<SmolStr>,
+    pub high_price: Option<SmolStr>,
     #[serde(default, rename = "lowPrice")]
-    pub(crate) low_price: Option<SmolStr>,
+    pub low_price: Option<SmolStr>,
     #[serde(rename = "lastPrice")]
-    pub(crate) last_price: SmolStr,
-    pub(crate) volume: SmolStr,
+    pub last_price: SmolStr,
+    pub volume: SmolStr,
     #[serde(default, rename = "quoteVolume")]
-    pub(crate) quote_volume: Option<SmolStr>,
+    pub quote_volume: Option<SmolStr>,
     #[serde(default, rename = "closeTime")]
-    pub(crate) close_time: Option<UnixMillis>,
+    pub close_time: Option<UnixMillis>,
 }
 
 #[derive(Deserialize)]
@@ -156,151 +156,151 @@ impl<T> OneOrMany<T> {
 
 #[derive(Deserialize)]
 pub(crate) struct OpenInterestDto {
-    pub(crate) timestamp: UnixMillis,
+    pub timestamp: UnixMillis,
     #[serde(rename = "sumOpenInterest")]
-    pub(crate) sum_open_interest: SmolStr,
+    pub sum_open_interest: SmolStr,
     #[serde(default, rename = "sumOpenInterestValue")]
-    pub(crate) sum_open_interest_value: Option<SmolStr>,
+    pub sum_open_interest_value: Option<SmolStr>,
 }
 
 #[derive(Deserialize)]
 pub(crate) struct RatioDto {
-    pub(crate) timestamp: UnixMillis,
+    pub timestamp: UnixMillis,
     #[serde(rename = "longShortRatio")]
-    pub(crate) long_short_ratio: SmolStr,
+    pub long_short_ratio: SmolStr,
 }
 
 #[derive(Deserialize)]
 pub(crate) struct TakerVolumeDto {
-    pub(crate) timestamp: UnixMillis,
+    pub timestamp: UnixMillis,
     #[serde(rename = "buyVol")]
-    pub(crate) buy_vol: SmolStr,
+    pub buy_vol: SmolStr,
     #[serde(rename = "sellVol")]
-    pub(crate) sell_vol: SmolStr,
+    pub sell_vol: SmolStr,
 }
 
 #[derive(Serialize)]
 pub(crate) struct WsCommand<'a> {
-    pub(crate) method: &'static str,
-    pub(crate) params: [&'a str; 1],
-    pub(crate) id: u64,
+    pub method: &'static str,
+    pub params: [&'a str; 1],
+    pub id: u64,
 }
 
 #[derive(Deserialize)]
 pub(crate) struct CombinedEnvelope<T> {
-    pub(crate) data: T,
+    pub data: T,
 }
 
 #[derive(Deserialize)]
 pub(crate) struct WsKlineEventDto {
     #[serde(rename = "e")]
-    pub(crate) event_type: SmolStr,
+    pub event_type: SmolStr,
     #[serde(rename = "k")]
-    pub(crate) kline: WsKlineDataDto,
+    pub kline: WsKlineDataDto,
 }
 
 #[derive(Deserialize)]
 pub(crate) struct WsKlineDataDto {
     #[serde(rename = "s")]
-    pub(crate) symbol: SmolStr,
+    pub symbol: SmolStr,
     #[serde(rename = "t")]
-    pub(crate) open_time: UnixMillis,
+    pub open_time: UnixMillis,
     #[serde(rename = "i")]
-    pub(crate) interval: SmolStr,
+    pub interval: SmolStr,
     #[serde(rename = "o")]
-    pub(crate) open: SmolStr,
+    pub open: SmolStr,
     #[serde(rename = "h")]
-    pub(crate) high: SmolStr,
+    pub high: SmolStr,
     #[serde(rename = "l")]
-    pub(crate) low: SmolStr,
+    pub low: SmolStr,
     #[serde(rename = "c")]
-    pub(crate) close: SmolStr,
+    pub close: SmolStr,
     #[serde(rename = "v")]
-    pub(crate) volume: SmolStr,
+    pub volume: SmolStr,
     #[serde(default, rename = "q")]
-    pub(crate) quote_volume: Option<SmolStr>,
+    pub quote_volume: Option<SmolStr>,
     #[serde(default, rename = "x")]
-    pub(crate) is_closed: bool,
+    pub is_closed: bool,
 }
 
 #[derive(Deserialize)]
 pub(crate) struct WsDepthEventDto {
     #[serde(rename = "e")]
-    pub(crate) event_type: SmolStr,
+    pub event_type: SmolStr,
     #[serde(rename = "E")]
-    pub(crate) event_time: UnixMillis,
+    pub event_time: UnixMillis,
     #[serde(rename = "s")]
-    pub(crate) symbol: SmolStr,
+    pub symbol: SmolStr,
     #[serde(rename = "U")]
-    pub(crate) first_update_id: u64,
+    pub first_update_id: u64,
     #[serde(rename = "u")]
-    pub(crate) final_update_id: u64,
+    pub final_update_id: u64,
     #[serde(default, rename = "pu")]
-    pub(crate) prev_final_update_id: Option<u64>,
+    pub prev_final_update_id: Option<u64>,
     #[serde(rename = "b")]
-    pub(crate) bids: Vec<[SmolStr; 2]>,
+    pub bids: Vec<[SmolStr; 2]>,
     #[serde(rename = "a")]
-    pub(crate) asks: Vec<[SmolStr; 2]>,
+    pub asks: Vec<[SmolStr; 2]>,
 }
 
 #[derive(Deserialize)]
 pub(crate) struct WsAggTradeEventDto {
     #[serde(rename = "e")]
-    pub(crate) event_type: SmolStr,
+    pub event_type: SmolStr,
     #[serde(rename = "a")]
-    pub(crate) agg_id: u64,
+    pub agg_id: u64,
     #[serde(rename = "s")]
-    pub(crate) symbol: SmolStr,
+    pub symbol: SmolStr,
     #[serde(rename = "p")]
-    pub(crate) price: SmolStr,
+    pub price: SmolStr,
     #[serde(rename = "q")]
-    pub(crate) qty: SmolStr,
+    pub qty: SmolStr,
     #[serde(rename = "T")]
-    pub(crate) trade_time: UnixMillis,
+    pub trade_time: UnixMillis,
     #[serde(rename = "m")]
-    pub(crate) is_buyer_maker: bool,
+    pub is_buyer_maker: bool,
 }
 
 #[derive(Deserialize)]
 pub(crate) struct WsTickerEventDto {
     #[serde(rename = "e")]
-    pub(crate) event_type: SmolStr,
+    pub event_type: SmolStr,
     #[serde(default, rename = "E")]
-    pub(crate) event_time: Option<UnixMillis>,
+    pub event_time: Option<UnixMillis>,
     #[serde(rename = "s")]
-    pub(crate) symbol: SmolStr,
+    pub symbol: SmolStr,
     #[serde(rename = "o")]
-    pub(crate) open: SmolStr,
+    pub open: SmolStr,
     #[serde(default, rename = "h")]
-    pub(crate) high: Option<SmolStr>,
+    pub high: Option<SmolStr>,
     #[serde(default, rename = "l")]
-    pub(crate) low: Option<SmolStr>,
+    pub low: Option<SmolStr>,
     #[serde(rename = "c")]
-    pub(crate) close: SmolStr,
+    pub close: SmolStr,
     #[serde(rename = "v")]
-    pub(crate) volume: SmolStr,
+    pub volume: SmolStr,
     #[serde(default, rename = "q")]
-    pub(crate) quote_volume: Option<SmolStr>,
+    pub quote_volume: Option<SmolStr>,
 }
 
 #[derive(Deserialize)]
 pub(crate) struct WsForceOrderEventDto {
     #[serde(rename = "e")]
-    pub(crate) event_type: SmolStr,
+    pub event_type: SmolStr,
     #[serde(rename = "o")]
-    pub(crate) order: WsForceOrderDetailDto,
+    pub order: WsForceOrderDetailDto,
 }
 
 #[derive(Deserialize)]
 pub(crate) struct WsForceOrderDetailDto {
     #[serde(rename = "s")]
-    pub(crate) symbol: SmolStr,
+    pub symbol: SmolStr,
     #[serde(rename = "S")]
-    pub(crate) side: SmolStr,
+    pub side: SmolStr,
     #[serde(rename = "p")]
-    pub(crate) price: SmolStr,
+    pub price: SmolStr,
     #[serde(rename = "q")]
-    pub(crate) qty: SmolStr,
+    pub qty: SmolStr,
     #[serde(rename = "T")]
-    pub(crate) trade_time: UnixMillis,
+    pub trade_time: UnixMillis,
 }

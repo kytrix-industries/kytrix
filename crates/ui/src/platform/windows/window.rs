@@ -92,16 +92,12 @@ fn canvas_brush(dark_mode: bool) -> HBRUSH {
 pub(crate) type Win32CreateConfigFn = fn() -> (WINDOW_EX_STYLE, i32, i32);
 pub(crate) type Win32PostCreateFn = fn(HWND);
 
-static SHOW_WINDOW_FN: Mutex<fn(HWND, SHOW_WINDOW_CMD)> = Mutex::new(real_show_window);
-static CREATE_CONFIG_FN: Mutex<Win32CreateConfigFn> = Mutex::new(default_create_config);
-static POST_CREATE_FN: Mutex<Win32PostCreateFn> = Mutex::new(noop_post_create);
-static REVEAL_WINDOW_FN: Mutex<fn(HWND)> = Mutex::new(real_reveal_window);
-
-pub(crate) fn real_show_window(hwnd: HWND, cmd: SHOW_WINDOW_CMD) {
-    unsafe {
-        let _ = ShowWindow(hwnd, cmd);
-    }
-}
+static SHOW_WINDOW_FN: Mutex<fn(HWND, SHOW_WINDOW_CMD)> =
+    Mutex::new(super::window_ffi::real_show_window);
+static CREATE_CONFIG_FN: Mutex<Win32CreateConfigFn> =
+    Mutex::new(super::window_ffi::default_create_config);
+static POST_CREATE_FN: Mutex<Win32PostCreateFn> = Mutex::new(super::window_ffi::noop_post_create);
+static REVEAL_WINDOW_FN: Mutex<fn(HWND)> = Mutex::new(super::window_ffi::real_reveal_window);
 
 pub(crate) fn stealth_show_window(hwnd: HWND, cmd: SHOW_WINDOW_CMD) {
     let safe_cmd = if cmd == SW_MINIMIZE {
@@ -109,7 +105,7 @@ pub(crate) fn stealth_show_window(hwnd: HWND, cmd: SHOW_WINDOW_CMD) {
     } else {
         SW_SHOWNOACTIVATE
     };
-    real_show_window(hwnd, safe_cmd);
+    super::window_ffi::real_show_window(hwnd, safe_cmd);
 }
 
 fn show_window(hwnd: HWND, cmd: SHOW_WINDOW_CMD) {
@@ -121,10 +117,6 @@ pub(crate) fn replace_show_window(f: fn(HWND, SHOW_WINDOW_CMD)) -> fn(HWND, SHOW
     std::mem::replace(&mut *SHOW_WINDOW_FN.lock(), f)
 }
 
-pub(crate) fn default_create_config() -> (WINDOW_EX_STYLE, i32, i32) {
-    (WINDOW_EX_STYLE::default(), CW_USEDEFAULT, CW_USEDEFAULT)
-}
-
 pub(crate) fn stealth_create_config() -> (WINDOW_EX_STYLE, i32, i32) {
     (WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE, -32000, -32000)
 }
@@ -133,18 +125,12 @@ pub(crate) fn replace_create_config(f: Win32CreateConfigFn) -> Win32CreateConfig
     std::mem::replace(&mut *CREATE_CONFIG_FN.lock(), f)
 }
 
-pub(crate) fn noop_post_create(_hwnd: HWND) {}
-
 pub(crate) fn stealth_post_create(hwnd: HWND) {
     apply_window_cloak(hwnd, true);
 }
 
 pub(crate) fn replace_post_create(f: Win32PostCreateFn) -> Win32PostCreateFn {
     std::mem::replace(&mut *POST_CREATE_FN.lock(), f)
-}
-
-pub(crate) fn real_reveal_window(hwnd: HWND) {
-    apply_window_cloak(hwnd, false);
 }
 
 pub(crate) fn noop_reveal_window(_hwnd: HWND) {}
@@ -292,6 +278,7 @@ impl Win32SharedBridge {
         !self.pending_inputs.lock().is_empty() || self.geometry.lock().generation != last_geom_gen
     }
 
+    #[cfg(test)]
     pub(crate) fn set_a11y_activated(&self, active: bool) {
         self.a11y_activated.store(active, Ordering::Release);
     }
@@ -401,6 +388,7 @@ impl Win32SharedBridge {
         self.chrome.store(Arc::new(chrome));
     }
 
+    #[cfg(test)]
     pub(crate) fn drain_pending_inputs(&self) -> Vec<InputKind> {
         self.wake_signaled.store(false, Ordering::Release);
         std::mem::take(&mut *self.pending_inputs.lock())
@@ -495,6 +483,7 @@ struct Win32WindowState {
 pub struct Win32Window {
     hwnd: HWND,
     state_ptr: *mut Win32WindowState,
+    #[cfg(test)]
     bridge: Arc<Win32SharedBridge>,
     last_geom_gen: u64,
     last_geom_scale: ScaleFactor,
@@ -666,12 +655,14 @@ impl Win32Window {
         Ok(Self {
             hwnd,
             state_ptr,
+            #[cfg(test)]
             bridge,
             last_geom_gen,
             last_geom_scale,
         })
     }
 
+    #[cfg(test)]
     pub fn set_dark_mode(&mut self, dark: bool) {
         unsafe {
             (*self.state_ptr).dark_mode = dark;
@@ -683,22 +674,27 @@ impl Win32Window {
         self.hwnd
     }
 
+    #[cfg(test)]
     pub fn minimize(&self) {
         show_window(self.hwnd, SW_MINIMIZE);
     }
 
+    #[cfg(test)]
     pub fn is_minimized(&self) -> bool {
         self.bridge.minimized.load(Ordering::Acquire)
     }
 
+    #[cfg(test)]
     pub fn close_requested(&self) -> bool {
         self.bridge.close_requested.load(Ordering::Acquire)
     }
 
+    #[cfg(test)]
     pub fn is_a11y_initialized(&self) -> bool {
         self.bridge.a11y_initialized.load(Ordering::Acquire)
     }
 
+    #[cfg(test)]
     pub fn drain_inputs(&mut self) -> Vec<InputKind> {
         drain_inputs_from_bridge(
             &self.bridge,
@@ -741,6 +737,7 @@ impl ComStaGuard {
         }
     }
 
+    #[cfg(test)]
     pub(crate) const fn will_uninit(&self) -> bool {
         self.uninit
     }
@@ -778,6 +775,7 @@ pub(crate) struct Win32Host {
 }
 
 impl Win32Host {
+    #[cfg(test)]
     pub(crate) fn bridge(&self) -> &Arc<Win32SharedBridge> {
         &self.bridge
     }

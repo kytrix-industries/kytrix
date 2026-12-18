@@ -6,10 +6,10 @@ use std::{
 };
 
 use bytes::Bytes;
-use data_core::BoxFuture;
+use data_core::download::BoxFuture;
 use futures::TryFutureExt;
 use http::{HeaderMap, HeaderValue, StatusCode, header::ACCEPT_ENCODING};
-use kytrix_model::{KytrixError, MediaStore};
+use kytrix_model::{error::KytrixError, ports::MediaStore};
 use sha2::{Digest, Sha256};
 use smol_str::{SmolStr, format_smolstr};
 use tokio::{
@@ -18,7 +18,11 @@ use tokio::{
     sync::Mutex,
 };
 use tokio_util::sync::CancellationToken;
-use transport::{HostAllowlist, HttpProfile, TransportError, TransportHub};
+use transport::{
+    error::TransportError,
+    http::{HostAllowlist, HttpProfile},
+    hub::TransportHub,
+};
 use url::Url;
 use uuid::Uuid;
 

@@ -5,20 +5,34 @@ use std::{
     time::Duration,
 };
 
-use data_core::{Decimal, UnixMillis, parse_decimal};
-use i18n::Locale;
+use data_core::{
+    decimal::{Decimal, parse_decimal},
+    time::UnixMillis,
+};
+use i18n::locale::Locale;
 use kytrix_model::{
-    BtcEtfRow, CalendarEvent, CalendarImportance, CryptocurrencyEtf, FearAndGreedIndex,
-    FearAndGreedPoint, FinancialCalendar, KytrixDataSource, MediaStore, NewsItem, NewsKind,
-    PentagonPizzaIndex, ShippingArea, ShippingPosition, ShippingShip, ShippingUpdate,
-    test_support::FakeKytrixHub,
+    domains::{
+        BtcEtfRow, CalendarEvent, CalendarImportance, CryptocurrencyEtf, FearAndGreedIndex,
+        FearAndGreedPoint, FinancialCalendar, NewsItem, NewsKind, PentagonPizzaIndex, ShippingArea,
+        ShippingPosition, ShippingShip, ShippingUpdate,
+    },
+    memory::InMemoryKytrixHub,
+    ports::{KytrixDataSource, MediaStore},
 };
 use market_model::{
-    Adjustment, BINANCE_SPOT, BINANCE_USD_M_PERP, Candle, CapabilityId, CapabilitySet,
-    CatalogReader, Instrument, InstrumentSelection, ListingInfo, ListingKey, ListingStatus,
-    MarketDataSource, MarketTrade, OpenInterestPoint, OrderBookLevel, OrderBookSnapshot,
-    QuantityKind, ScopeDescriptor, Ticker, TimeFrame, TradeSide, VenueId, VenueRoute,
-    test_support::FakeMarketHub,
+    instrument::{
+        Instrument, InstrumentSelection, ListingInfo, ListingKey, ListingStatus, QuantityKind,
+    },
+    market::{
+        Adjustment, Candle, MarketTrade, OpenInterestPoint, OrderBookLevel, OrderBookSnapshot,
+        Ticker, TimeFrame, TradeSide,
+    },
+    memory::InMemoryMarketHub,
+    ports::{CatalogReader, MarketDataSource},
+    venue::{
+        BINANCE_SPOT, BINANCE_USD_M_PERP, CapabilityId, CapabilitySet, ScopeDescriptor, VenueId,
+        VenueRoute,
+    },
 };
 use smol_str::{SmolStr, format_smolstr};
 use time::{Date, Month};
@@ -27,19 +41,19 @@ use ui::{
     math::{LogicalSize, px},
 };
 use widget::{
-    identity::{FollowGroup, PaneId, TabId, WorkspaceId},
+    headless::harness::WidgetHarness,
     instrument_tabs::{DefaultTabConfig, InstrumentTabEntry, InstrumentTabsConfig},
     persistence::{
-        PaneContentSpec, PaneSpec, SplitOrientation, SplitRatio, VersionedWidgetConfig,
-        WORKSPACES_SCHEMA_VERSION, WorkspaceEntry, WorkspaceLayout, WorkspacesDocument,
+        FollowGroup, PaneContentSpec, PaneId, PaneSpec, SplitOrientation, SplitRatio, TabId,
+        VersionedWidgetConfig, WORKSPACES_SCHEMA_VERSION, WorkspaceEntry, WorkspaceId,
+        WorkspaceLayout, WorkspacesDocument,
     },
-    test_support::WidgetTestHarness,
 };
-use widget_candlestick::{CandlestickIndicatorConfig, CandlestickTabConfig};
-use widget_news::{NewsSoundPlayer, NewsSoundPlayerHandle};
-use widget_registry::build_registry;
-use widget_volume_heatmap::VolumeHeatmapConfig;
-use widget_watchlist::WatchlistConfig;
+use widget_candlestick::config::{CandlestickIndicatorConfig, CandlestickTabConfig};
+use widget_news::sound::{NewsSoundPlayer, NewsSoundPlayerHandle};
+use widget_registry::catalogue::build_registry;
+use widget_volume_heatmap::config::VolumeHeatmapConfig;
+use widget_watchlist::config::WatchlistConfig;
 
 struct SilentPlayer;
 
@@ -275,7 +289,7 @@ fn render_market_page(out_dir: &Path) {
     }
 
     let btc_sel = InstrumentSelection::new(btc_perp_key.clone());
-    let eth_sel = InstrumentSelection::new(eth_perp_key.clone());
+    let eth_sel = InstrumentSelection::new(eth_perp_key);
     let fg1 = FollowGroup::new(1);
 
     let candle_cfg = CandlestickTabConfig {
@@ -307,7 +321,7 @@ fn render_market_page(out_dir: &Path) {
         },
         follow_group: fg1,
     };
-    let single_btc_tabs = InstrumentTabsConfig::<DefaultTabConfig>::single(btc_sel.clone());
+    let single_btc_tabs = InstrumentTabsConfig::<DefaultTabConfig>::single(btc_sel);
     let single_btc_cfg = VersionedWidgetConfig::encode(&single_btc_tabs).expect("tabs cfg");
     let oi_pane = PaneSpec {
         id: PaneId::generate(),
@@ -389,7 +403,7 @@ fn render_market_page(out_dir: &Path) {
         widget_defaults: Default::default(),
     };
 
-    let hub = Arc::new(FakeMarketHub::new());
+    let hub = Arc::new(InMemoryMarketHub::new());
     hub.set_catalog(
         vec![
             ScopeDescriptor {
@@ -420,22 +434,23 @@ fn render_market_page(out_dir: &Path) {
         );
         st.adjustments
             .insert(perp_route.clone(), vec![Adjustment::None]);
-        st.order_book_depths.insert(perp_route.clone(), 100);
+        st.order_book_depths.insert(perp_route, 100);
         st.candles.insert(btc_perp_key.clone(), Ok(build_candles()));
         st.order_books
             .insert(btc_perp_key.clone(), Ok(build_order_book(&btc_perp_key)));
         st.trades.insert(btc_perp_key.clone(), Ok(build_trades()));
         st.open_interest
-            .insert(btc_perp_key.clone(), Ok(build_open_interest()));
+            .insert(btc_perp_key, Ok(build_open_interest()));
         for ticker in &spot_tickers {
             st.tickers
                 .insert(ticker.listing.clone(), Ok(ticker.clone()));
         }
-        st.all_tickers.insert(spot_route.clone(), Ok(spot_tickers));
+        st.all_tickers.insert(spot_route, Ok(spot_tickers));
     }
 
     let hub_init = Arc::clone(&hub);
-    let mut harness = WidgetTestHarness::for_workspace(
+    let mut harness = WidgetHarness::for_workspace(
+        i18n_locales::catalog::embedded(),
         build_registry().expect("registry"),
         doc,
         LogicalSize::new(px(1440.0), px(900.0)),
@@ -500,7 +515,7 @@ fn render_market_page(out_dir: &Path) {
     harness.save_png(out_dir.join("gallery_morph_mid_light.png"));
 }
 
-fn configure_intel_hub(hub: &FakeKytrixHub) {
+fn configure_intel_hub(hub: &InMemoryKytrixHub) {
     let mut btc = BTreeMap::new();
     let start = Date::from_calendar_date(2026, Month::February, 10)
         .expect("date")
@@ -626,7 +641,7 @@ fn configure_intel_hub(hub: &FakeKytrixHub) {
     });
 }
 
-fn push_intel_streams(hub: &FakeKytrixHub) {
+fn push_intel_streams(hub: &InMemoryKytrixHub) {
     let ships = vec![
         ShippingShip {
             mmsi: 477_111_001,
@@ -877,10 +892,11 @@ fn render_intel_page(out_dir: &Path) {
         widget_defaults: Default::default(),
     };
 
-    let hub = Arc::new(FakeKytrixHub::new());
+    let hub = Arc::new(InMemoryKytrixHub::new());
     configure_intel_hub(&hub);
     let hub_init = Arc::clone(&hub);
-    let mut harness = WidgetTestHarness::for_workspace(
+    let mut harness = WidgetHarness::for_workspace(
+        i18n_locales::catalog::embedded(),
         build_registry().expect("registry"),
         doc,
         LogicalSize::new(px(1440.0), px(900.0)),

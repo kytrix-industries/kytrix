@@ -1,19 +1,28 @@
 use std::{sync::Arc, time::Duration};
 
-use data_core::{BoxFuture, DataStream};
+use data_core::{download::BoxFuture, stream::DataStream};
 use market_model::{
-    Adjustment, CapabilityId, MarketError, POLYMARKET_PREDICT, PredictionEventDetail,
-    PredictionEventRef, PredictionEventsPage, PredictionEventsQuery, PredictionLegRef,
-    PredictionOrderBook, PredictionOrderBookUpdate, PredictionRange, PredictionSeries,
-    ScopeDescriptor, TimeFrame, VenueId, VenueRoute, venue_descriptor,
+    error::MarketError,
+    market::{Adjustment, TimeFrame},
+    prediction::{
+        PredictionEventDetail, PredictionEventRef, PredictionEventsPage, PredictionEventsQuery,
+        PredictionLegRef, PredictionOrderBook, PredictionOrderBookUpdate, PredictionRange,
+        PredictionSeries,
+    },
+    venue::{
+        CapabilityId, POLYMARKET_PREDICT, ScopeDescriptor, VenueId, VenueRoute, venue_descriptor,
+    },
 };
 use market_runtime::{
-    HeartbeatSpec, HyperliquidWalletAdapter, LoadedCatalog, MarketFeedAdapter, PerpStatsAdapter,
-    PredictionAdapter, VenueAdapter, VenueContext,
+    adapter::{
+        HyperliquidWalletAdapter, LoadedCatalog, MarketFeedAdapter, PerpStatsAdapter,
+        PredictionAdapter, VenueAdapter, VenueContext,
+    },
+    ws_pool::HeartbeatSpec,
 };
 use smol_str::SmolStr;
 use tokio_util::sync::CancellationToken;
-use transport::WsMessage;
+use transport::ws::WsMessage;
 
 use crate::{
     clob::{fetch_prediction_order_book, fetch_prediction_series},

@@ -1,5 +1,5 @@
 use ahash::AHashMap;
-use data_core::Decimal;
+use data_core::decimal::Decimal;
 
 use crate::book::{BookSide, GroupedLevel};
 

@@ -3,14 +3,20 @@ use std::{sync::Arc, time::Duration};
 use ahash::{AHashMap, AHashSet};
 use bytes::Bytes;
 use data_core::{
-    BoxFuture, StreamCloseReason, StreamProducer, StreamState, UnixMillis, WsConnectionMetrics,
-    WsConnectionState,
+    download::BoxFuture,
+    stream::{StreamCloseReason, StreamProducer, StreamState},
+    time::UnixMillis,
+    ws_metrics::{WsConnectionMetrics, WsConnectionState},
 };
 use http::{HeaderMap, HeaderName, HeaderValue, header::AUTHORIZATION};
 use kytrix_model::{
-    AuthSessionState, FinancialIndexTick, KytrixAuthService, KytrixError, MutationUnknown,
-    NewsItem, SessionEntitlements, ShippingArea, ShippingUpdate, WalletChain, WalletTransfer,
-    XStreamEvent,
+    domains::{
+        FinancialIndexTick, NewsItem, ShippingArea, ShippingUpdate, WalletChain, WalletTransfer,
+        XStreamEvent,
+    },
+    error::{KytrixError, MutationUnknown},
+    ports::KytrixAuthService,
+    session::{AuthSessionState, SessionEntitlements},
 };
 use kytrix_proto as proto;
 use rand::{Rng, RngExt};
@@ -21,13 +27,18 @@ use tokio::{
     time::Instant,
 };
 use tokio_util::sync::CancellationToken;
-use transport::{ProxyTable, ResolvedProxy, TransportError, TransportHub, WsMessage, WsStream};
+use transport::{
+    error::TransportError,
+    hub::TransportHub,
+    proxy::router::{ProxyTable, ResolvedProxy},
+    ws::{WsMessage, WsStream},
+};
 use zeroize::Zeroizing;
 
 use crate::{
-    auth::{
-        AuthClient, ClockFn,
-        service::{DEFAULT_EARLY_REFRESH_SECS, WS_RENEWAL_EARLY_REFRESH_SECS, map_transport_error},
+    auth::service::{
+        AuthClient, ClockFn, DEFAULT_EARLY_REFRESH_SECS, WS_RENEWAL_EARLY_REFRESH_SECS,
+        map_transport_error,
     },
     endpoints::{KytrixEndpoints, ROUTE_KEY_KYTRIX},
     ws::{
@@ -496,16 +507,16 @@ impl Subscribers {
 }
 
 pub(crate) struct SessionActorArgs {
-    pub(crate) auth: Arc<AuthClient>,
-    pub(crate) transport: Arc<TransportHub>,
-    pub(crate) endpoints: KytrixEndpoints,
-    pub(crate) runtime: Handle,
-    pub(crate) config: KytrixClientConfig,
-    pub(crate) clock: ClockFn,
-    pub(crate) connector: WsConnectFn,
-    pub(crate) entitlements_tx: watch::Sender<Option<SessionEntitlements>>,
-    pub(crate) ws_metrics_tx: watch::Sender<Option<WsConnectionMetrics>>,
-    pub(crate) shutdown: CancellationToken,
+    pub auth: Arc<AuthClient>,
+    pub transport: Arc<TransportHub>,
+    pub endpoints: KytrixEndpoints,
+    pub runtime: Handle,
+    pub config: KytrixClientConfig,
+    pub clock: ClockFn,
+    pub connector: WsConnectFn,
+    pub entitlements_tx: watch::Sender<Option<SessionEntitlements>>,
+    pub ws_metrics_tx: watch::Sender<Option<WsConnectionMetrics>>,
+    pub shutdown: CancellationToken,
 }
 
 pub(crate) struct SessionActor {

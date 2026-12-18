@@ -1,16 +1,36 @@
 use std::{any::Any, cell::Cell};
 
-use data_core::{Decimal, LocalizedError as _, format_decimal_places};
+use data_core::{
+    decimal::{Decimal, format_decimal_places},
+    error::LocalizedError as _,
+};
 use i18n::t;
 use market_model::{
-    CapabilityId, CatalogReader, InstrumentSelection, MarketDataSource, MarketError,
+    error::MarketError,
+    instrument::InstrumentSelection,
+    ports::{CatalogReader, MarketDataSource},
+    venue::CapabilityId,
 };
 use smol_str::{SmolStr, format_smolstr};
 use ui::{
     controls::scrollbar::OverlayScrollbarHandle, kit::icon::IconName, math::LogicalPoint,
     tree::NodeId,
 };
-use widget::prelude::*;
+use widget::{
+    async_bridge::{StreamScope, WidgetChannel},
+    contract::{DetachMode, DetachProbe, DetachedItem, Widget, WidgetContext, WidgetInit},
+    descriptor::{InstrumentCapabilitySpec, InstrumentRole, WidgetCategory, WidgetDescriptor},
+    follow::FollowOutcome,
+    identity::WidgetId,
+    instrument_tabs::{
+        InstrumentTabBehavior, InstrumentTabSlot, InstrumentTabs, InstrumentTabsConfig,
+        InstrumentTabsOptions, InstrumentTabsWarm,
+    },
+    persistence::{TabId, WidgetConfigSchemaVersion},
+    services::WidgetHost,
+    status::{FailureSpec, LocalizedText, NoticeSpec, WidgetStatusState},
+    tab_strip::PaneTabStrip,
+};
 
 use crate::{
     book::{
@@ -362,6 +382,293 @@ impl OrderBookBody {
             actions_scratch: Vec::with_capacity(16),
             regroup_count: 0,
         }
+    }
+
+    fn sync_toolbar_for_tab(
+        &mut self,
+        tab: &InstrumentTabSlot<OrderBookTabConfig, OrderBookWarm>,
+        ctx: &mut WidgetContext<'_>,
+        force: bool,
+    ) {
+        let disabled = tab.selection.is_none();
+        let (ladder, active_step, depth_ladder, active_window) =
+            if disabled || self.active_meta.is_none() {
+                (StepLadder::empty(), None, DepthLadder::empty(), 0)
+            } else {
+                (
+                    self.grouping.displayed_ladder(),
+                    Some(self.grouping.active_step(tab.config.price_step)),
+                    self.depth.displayed_ladder(),
+                    self.depth.active_window(tab.config.window_size),
+                )
+            };
+        self.view.sync_toolbar(
+            &mut ctx.ui,
+            &ctx.host.language,
+            ToolbarSyncParams {
+                config: &tab.config,
+                ladder,
+                active_step,
+                depth_ladder,
+                active_window,
+                disabled,
+                force,
+            },
+        );
+    }
+    fn current_capacities(
+        &self,
+        tab: &InstrumentTabSlot<OrderBookTabConfig, OrderBookWarm>,
+        ctx: &WidgetContext<'_>,
+    ) -> (usize, usize) {
+        let has_banner = tab.has_content && tab.status.is_failed();
+        let active_window = self.depth.active_window(tab.config.window_size);
+        self.view
+            .compute_side_capacities(ctx.ui.window, &ctx.ui.theme, active_window, has_banner)
+    }
+
+    fn render_body(
+        &mut self,
+        tab: &InstrumentTabSlot<OrderBookTabConfig, OrderBookWarm>,
+        ctx: &mut WidgetContext<'_>,
+        allow_flash: bool,
+        snap_widths: bool,
+        force_styles: bool,
+    ) {
+        self.view
+            .set_display_mode(ctx.ui.window, &ctx.ui.theme, tab.config.display_mode);
+        let (asks_cap, bids_cap) = self.current_capacities(tab, ctx);
+        self.last_asks_cap = asks_cap;
+        self.last_bids_cap = bids_cap;
+
+        self.asks_scroll_offset = self
+            .asks_scroll_offset
+            .min(self.displayed.asks.len().saturating_sub(asks_cap));
+        self.bids_scroll_offset = self
+            .bids_scroll_offset
+            .min(self.displayed.bids.len().saturating_sub(bids_cap));
+
+        self.view.sync_book(
+            &mut ctx.ui,
+            &ctx.host.language,
+            &self.displayed,
+            self.active_meta.as_ref(),
+            &mut self.flash,
+            self.asks_scroll_offset,
+            self.bids_scroll_offset,
+            asks_cap,
+            bids_cap,
+            allow_flash,
+            snap_widths,
+            force_styles,
+        );
+    }
+
+    fn sync_hover(
+        &mut self,
+        tab: &InstrumentTabSlot<OrderBookTabConfig, OrderBookWarm>,
+        ctx: &mut WidgetContext<'_>,
+    ) {
+        if !tab.has_content || !self.has_displayed || self.displayed.is_empty {
+            self.active_hover = None;
+            self.view.sync_hover_overlays(
+                ctx.ui.window,
+                &ctx.ui.theme,
+                None,
+                &self.displayed,
+                self.asks_scroll_offset,
+                self.bids_scroll_offset,
+            );
+            self.hover_card.hide(ctx.ui.window, &ctx.ui.theme);
+            return;
+        }
+
+        let hit = self.pointer_hover.and_then(|(side, pos)| {
+            let scroll = match side {
+                BookSide::Ask => self.asks_scroll_offset,
+                BookSide::Bid => self.bids_scroll_offset,
+            };
+            self.view.hit_test_hover(
+                ctx.ui.window,
+                &ctx.ui.theme,
+                side,
+                pos,
+                scroll,
+                self.displayed.side_levels(side).len(),
+            )
+        });
+
+        let Some((target, _row_rect)) = hit else {
+            self.active_hover = None;
+            self.view.sync_hover_overlays(
+                ctx.ui.window,
+                &ctx.ui.theme,
+                None,
+                &self.displayed,
+                self.asks_scroll_offset,
+                self.bids_scroll_offset,
+            );
+            self.hover_card.hide(ctx.ui.window, &ctx.ui.theme);
+            return;
+        };
+
+        self.active_hover = Some(target);
+        self.view.sync_hover_overlays(
+            ctx.ui.window,
+            &ctx.ui.theme,
+            Some(target),
+            &self.displayed,
+            self.asks_scroll_offset,
+            self.bids_scroll_offset,
+        );
+
+        let Some(summary) = self.displayed.range_summary(target.side, target.rank) else {
+            self.hover_card.hide(ctx.ui.window, &ctx.ui.theme);
+            return;
+        };
+
+        self.update_hover_card_labels(ctx);
+        let avg_places = self
+            .displayed
+            .step_places
+            .max(self.displayed.tick_places)
+            .min(8);
+        let avg_text = format_mid_price_places(summary.avg_price.round_dp(avg_places), avg_places);
+        let sum_text = format_decimal_places(summary.sum_amount, self.displayed.qty_places);
+        let total_text = format_notional(summary.sum_notional, self.displayed.tick_places);
+
+        let anchor = self
+            .view
+            .side_row_node(target.side, target.visible_slot)
+            .unwrap_or(self.view.body_root());
+        self.hover_card.show(
+            &mut ctx.ui,
+            anchor,
+            target.side,
+            avg_text,
+            sum_text,
+            total_text,
+        );
+    }
+
+    fn update_hover_card_labels(&mut self, ctx: &mut WidgetContext<'_>) {
+        let lang = &ctx.host.language;
+        let tr = lang.translate();
+        let avg_label = lang.text("widget.order_book.avg_price");
+        let (sum_label, total_label) = match &self.active_meta {
+            Some(meta) => {
+                let unit_text = match &meta.amount_unit {
+                    QuantityUnitLabel::Asset(code) => code.clone(),
+                    QuantityUnitLabel::Contracts => lang.text("widget.order_book.contracts_unit"),
+                    QuantityUnitLabel::OutcomeTokens => {
+                        lang.text("widget.order_book.outcome_tokens_unit")
+                    }
+                };
+                (
+                    t!(tr, "widget.order_book.sum_amount", unit = unit_text),
+                    t!(tr, "widget.order_book.sum_total", unit = meta.quote_label),
+                )
+            }
+            None => (lang.text("common.amount"), SmolStr::new_static("Total")),
+        };
+        self.hover_card.update_labels(
+            ctx.ui.window,
+            &ctx.ui.theme,
+            avg_label,
+            sum_label,
+            total_label,
+        );
+    }
+
+    fn set_waiting(
+        &mut self,
+        tab: &mut InstrumentTabSlot<OrderBookTabConfig, OrderBookWarm>,
+        kind: WaitingKind,
+        ctx: &mut WidgetContext<'_>,
+    ) {
+        let notice = match &kind {
+            WaitingKind::SelectInstrument => {
+                let desc = strip_html_tags(&ctx.text("widget.order_book.select_instrument_prompt"));
+                NoticeSpec::new(LocalizedText::key("widget.order_book.select_instrument"))
+                    .with_description(LocalizedText::literal(desc))
+                    .with_icon(Some(IconName::Layers))
+                    .with_action(LocalizedText::key("widget.order_book.select_instrument"))
+            }
+            WaitingKind::MarketUnloaded { venue, scope } => {
+                let desc = t!(
+                    ctx.host.language.translate(),
+                    "error.market_participants.venue_not_loaded",
+                    venue = venue,
+                    scope = scope
+                );
+                NoticeSpec::new(LocalizedText::key("common.market_participants"))
+                    .with_description(LocalizedText::literal(desc))
+                    .with_icon(Some(IconName::Info))
+            }
+            WaitingKind::NoData => NoticeSpec::new(LocalizedText::key("common.no_data"))
+                .with_icon(Some(IconName::Layers)),
+        };
+        self.waiting_kind = Some(kind);
+        self.last_error = None;
+        tab.status = WidgetStatusState::Waiting(notice);
+        tab.has_content = false;
+        ctx.set_status(tab.status.clone(), tab.has_content);
+    }
+
+    fn set_error(
+        &mut self,
+        tab: &mut InstrumentTabSlot<OrderBookTabConfig, OrderBookWarm>,
+        error: OrderBookError,
+        ctx: &mut WidgetContext<'_>,
+    ) {
+        let lang = &ctx.host.language;
+        let tr = lang.translate();
+        let message = match &error {
+            OrderBookError::UnsupportedCapability => {
+                LocalizedText::key("error.market.unsupported_capability")
+            }
+            OrderBookError::Market(market_err) => {
+                let key = market_err.i18n_key();
+                let rendered = match market_err {
+                    MarketError::CredentialsRequired(venue) => {
+                        let market = lang.text(venue.display_name_key());
+                        tr.format(key, &[("market", &market)])
+                    }
+                    MarketError::UnsupportedCapability { route, capability } => {
+                        let route_s =
+                            format_smolstr!("{}:{}", route.venue.as_str(), route.scope.as_str());
+                        let cap_s = format_smolstr!("{capability:?}");
+                        tr.format(key, &[("capability", &cap_s), ("route", &route_s)])
+                    }
+                    MarketError::Network { reason, .. } => tr.format(key, &[("cause", reason)]),
+                    MarketError::Protocol { reason } => tr.format(key, &[("operation", reason)]),
+                    MarketError::VenueNotLoaded(_)
+                    | MarketError::ListingNotFound(_)
+                    | MarketError::NoOrderBook
+                    | MarketError::RateLimited
+                    | MarketError::Timeout
+                    | MarketError::InvalidRequest { .. }
+                    | MarketError::Cancelled
+                    | MarketError::ServiceClosed => lang.text(key),
+                };
+                LocalizedText::literal(rendered)
+            }
+            OrderBookError::StreamClosed(reason) => LocalizedText::key(reason.i18n_key()),
+            OrderBookError::SyncFailed => LocalizedText::literal(format_smolstr!("{error}")),
+            OrderBookError::MarketUnloaded { venue, scope } => LocalizedText::literal(t!(
+                tr,
+                "error.market_participants.venue_not_loaded",
+                venue = venue,
+                scope = scope
+            )),
+        };
+        let failure = FailureSpec::new(error.code(), message).retry_enabled(error.is_retryable());
+        let has_existing_rows = self.has_displayed && !self.displayed.is_empty;
+        self.waiting_kind = None;
+        self.last_error = Some(error);
+        tab.status = WidgetStatusState::Failed(failure);
+        tab.has_content = has_existing_rows;
+        ctx.set_status(tab.status.clone(), tab.has_content);
     }
 }
 
@@ -981,295 +1288,6 @@ impl InstrumentTabBehavior for OrderBookBody {
         self.streams.stop_all();
         self.channel.advance_epoch();
         self.hover_card.unmount(ctx.ui.window);
-    }
-}
-
-impl OrderBookBody {
-    fn sync_toolbar_for_tab(
-        &mut self,
-        tab: &InstrumentTabSlot<OrderBookTabConfig, OrderBookWarm>,
-        ctx: &mut WidgetContext<'_>,
-        force: bool,
-    ) {
-        let disabled = tab.selection.is_none();
-        let (ladder, active_step, depth_ladder, active_window) =
-            if disabled || self.active_meta.is_none() {
-                (StepLadder::empty(), None, DepthLadder::empty(), 0)
-            } else {
-                (
-                    self.grouping.displayed_ladder(),
-                    Some(self.grouping.active_step(tab.config.price_step)),
-                    self.depth.displayed_ladder(),
-                    self.depth.active_window(tab.config.window_size),
-                )
-            };
-        self.view.sync_toolbar(
-            &mut ctx.ui,
-            &ctx.host.language,
-            ToolbarSyncParams {
-                config: &tab.config,
-                ladder,
-                active_step,
-                depth_ladder,
-                active_window,
-                disabled,
-                force,
-            },
-        );
-    }
-    fn current_capacities(
-        &self,
-        tab: &InstrumentTabSlot<OrderBookTabConfig, OrderBookWarm>,
-        ctx: &WidgetContext<'_>,
-    ) -> (usize, usize) {
-        let has_banner = tab.has_content && tab.status.is_failed();
-        let active_window = self.depth.active_window(tab.config.window_size);
-        self.view
-            .compute_side_capacities(ctx.ui.window, &ctx.ui.theme, active_window, has_banner)
-    }
-
-    fn render_body(
-        &mut self,
-        tab: &InstrumentTabSlot<OrderBookTabConfig, OrderBookWarm>,
-        ctx: &mut WidgetContext<'_>,
-        allow_flash: bool,
-        snap_widths: bool,
-        force_styles: bool,
-    ) {
-        self.view
-            .set_display_mode(ctx.ui.window, &ctx.ui.theme, tab.config.display_mode);
-        let (asks_cap, bids_cap) = self.current_capacities(tab, ctx);
-        self.last_asks_cap = asks_cap;
-        self.last_bids_cap = bids_cap;
-
-        self.asks_scroll_offset = self
-            .asks_scroll_offset
-            .min(self.displayed.asks.len().saturating_sub(asks_cap));
-        self.bids_scroll_offset = self
-            .bids_scroll_offset
-            .min(self.displayed.bids.len().saturating_sub(bids_cap));
-
-        self.view.sync_book(
-            &mut ctx.ui,
-            &ctx.host.language,
-            &self.displayed,
-            self.active_meta.as_ref(),
-            &mut self.flash,
-            self.asks_scroll_offset,
-            self.bids_scroll_offset,
-            asks_cap,
-            bids_cap,
-            allow_flash,
-            snap_widths,
-            force_styles,
-        );
-    }
-
-    fn sync_hover(
-        &mut self,
-        tab: &InstrumentTabSlot<OrderBookTabConfig, OrderBookWarm>,
-        ctx: &mut WidgetContext<'_>,
-    ) {
-        if !tab.has_content || !self.has_displayed || self.displayed.is_empty {
-            self.active_hover = None;
-            self.view.sync_hover_overlays(
-                ctx.ui.window,
-                &ctx.ui.theme,
-                None,
-                &self.displayed,
-                self.asks_scroll_offset,
-                self.bids_scroll_offset,
-            );
-            self.hover_card.hide(ctx.ui.window, &ctx.ui.theme);
-            return;
-        }
-
-        let hit = self.pointer_hover.and_then(|(side, pos)| {
-            let scroll = match side {
-                BookSide::Ask => self.asks_scroll_offset,
-                BookSide::Bid => self.bids_scroll_offset,
-            };
-            self.view.hit_test_hover(
-                ctx.ui.window,
-                &ctx.ui.theme,
-                side,
-                pos,
-                scroll,
-                self.displayed.side_levels(side).len(),
-            )
-        });
-
-        let Some((target, _row_rect)) = hit else {
-            self.active_hover = None;
-            self.view.sync_hover_overlays(
-                ctx.ui.window,
-                &ctx.ui.theme,
-                None,
-                &self.displayed,
-                self.asks_scroll_offset,
-                self.bids_scroll_offset,
-            );
-            self.hover_card.hide(ctx.ui.window, &ctx.ui.theme);
-            return;
-        };
-
-        self.active_hover = Some(target);
-        self.view.sync_hover_overlays(
-            ctx.ui.window,
-            &ctx.ui.theme,
-            Some(target),
-            &self.displayed,
-            self.asks_scroll_offset,
-            self.bids_scroll_offset,
-        );
-
-        let Some(summary) = self.displayed.range_summary(target.side, target.rank) else {
-            self.hover_card.hide(ctx.ui.window, &ctx.ui.theme);
-            return;
-        };
-
-        self.update_hover_card_labels(ctx);
-        let avg_places = self
-            .displayed
-            .step_places
-            .max(self.displayed.tick_places)
-            .min(8);
-        let avg_text = format_mid_price_places(summary.avg_price.round_dp(avg_places), avg_places);
-        let sum_text = format_decimal_places(summary.sum_amount, self.displayed.qty_places);
-        let total_text = format_notional(summary.sum_notional, self.displayed.tick_places);
-
-        let anchor = self
-            .view
-            .side_row_node(target.side, target.visible_slot)
-            .unwrap_or(self.view.body_root());
-        self.hover_card.show(
-            &mut ctx.ui,
-            anchor,
-            target.side,
-            avg_text,
-            sum_text,
-            total_text,
-        );
-    }
-
-    fn update_hover_card_labels(&mut self, ctx: &mut WidgetContext<'_>) {
-        let lang = &ctx.host.language;
-        let tr = lang.translate();
-        let avg_label = lang.text("widget.order_book.avg_price");
-        let (sum_label, total_label) = match &self.active_meta {
-            Some(meta) => {
-                let unit_text = match &meta.amount_unit {
-                    QuantityUnitLabel::Asset(code) => code.clone(),
-                    QuantityUnitLabel::Contracts => lang.text("widget.order_book.contracts_unit"),
-                    QuantityUnitLabel::OutcomeTokens => {
-                        lang.text("widget.order_book.outcome_tokens_unit")
-                    }
-                };
-                (
-                    t!(tr, "widget.order_book.sum_amount", unit = unit_text),
-                    t!(tr, "widget.order_book.sum_total", unit = meta.quote_label),
-                )
-            }
-            None => (lang.text("common.amount"), SmolStr::new_static("Total")),
-        };
-        self.hover_card.update_labels(
-            ctx.ui.window,
-            &ctx.ui.theme,
-            avg_label,
-            sum_label,
-            total_label,
-        );
-    }
-
-    fn set_waiting(
-        &mut self,
-        tab: &mut InstrumentTabSlot<OrderBookTabConfig, OrderBookWarm>,
-        kind: WaitingKind,
-        ctx: &mut WidgetContext<'_>,
-    ) {
-        let notice = match &kind {
-            WaitingKind::SelectInstrument => {
-                let desc = strip_html_tags(&ctx.text("widget.order_book.select_instrument_prompt"));
-                NoticeSpec::new(LocalizedText::key("widget.order_book.select_instrument"))
-                    .with_description(LocalizedText::literal(desc))
-                    .with_icon(Some(IconName::Layers))
-                    .with_action(LocalizedText::key("widget.order_book.select_instrument"))
-            }
-            WaitingKind::MarketUnloaded { venue, scope } => {
-                let desc = t!(
-                    ctx.host.language.translate(),
-                    "error.market_participants.venue_not_loaded",
-                    venue = venue,
-                    scope = scope
-                );
-                NoticeSpec::new(LocalizedText::key("common.market_participants"))
-                    .with_description(LocalizedText::literal(desc))
-                    .with_icon(Some(IconName::Info))
-            }
-            WaitingKind::NoData => NoticeSpec::new(LocalizedText::key("common.no_data"))
-                .with_icon(Some(IconName::Layers)),
-        };
-        self.waiting_kind = Some(kind);
-        self.last_error = None;
-        tab.status = WidgetStatusState::Waiting(notice);
-        tab.has_content = false;
-        ctx.set_status(tab.status.clone(), tab.has_content);
-    }
-
-    fn set_error(
-        &mut self,
-        tab: &mut InstrumentTabSlot<OrderBookTabConfig, OrderBookWarm>,
-        error: OrderBookError,
-        ctx: &mut WidgetContext<'_>,
-    ) {
-        let lang = &ctx.host.language;
-        let tr = lang.translate();
-        let message = match &error {
-            OrderBookError::UnsupportedCapability => {
-                LocalizedText::key("error.market.unsupported_capability")
-            }
-            OrderBookError::Market(market_err) => {
-                let key = market_err.i18n_key();
-                let rendered = match market_err {
-                    MarketError::CredentialsRequired(venue) => {
-                        let market = lang.text(venue.display_name_key());
-                        tr.format(key, &[("market", &market)])
-                    }
-                    MarketError::UnsupportedCapability { route, capability } => {
-                        let route_s =
-                            format_smolstr!("{}:{}", route.venue.as_str(), route.scope.as_str());
-                        let cap_s = format_smolstr!("{capability:?}");
-                        tr.format(key, &[("capability", &cap_s), ("route", &route_s)])
-                    }
-                    MarketError::Network { reason, .. } => tr.format(key, &[("cause", reason)]),
-                    MarketError::Protocol { reason } => tr.format(key, &[("operation", reason)]),
-                    MarketError::VenueNotLoaded(_)
-                    | MarketError::ListingNotFound(_)
-                    | MarketError::NoOrderBook
-                    | MarketError::RateLimited
-                    | MarketError::Timeout
-                    | MarketError::InvalidRequest { .. }
-                    | MarketError::Cancelled
-                    | MarketError::ServiceClosed => lang.text(key),
-                };
-                LocalizedText::literal(rendered)
-            }
-            OrderBookError::StreamClosed(reason) => LocalizedText::key(reason.i18n_key()),
-            OrderBookError::SyncFailed => LocalizedText::literal(format_smolstr!("{error}")),
-            OrderBookError::MarketUnloaded { venue, scope } => LocalizedText::literal(t!(
-                tr,
-                "error.market_participants.venue_not_loaded",
-                venue = venue,
-                scope = scope
-            )),
-        };
-        let failure = FailureSpec::new(error.code(), message).retry_enabled(error.is_retryable());
-        let has_existing_rows = self.has_displayed && !self.displayed.is_empty;
-        self.waiting_kind = None;
-        self.last_error = Some(error);
-        tab.status = WidgetStatusState::Failed(failure);
-        tab.has_content = has_existing_rows;
-        ctx.set_status(tab.status.clone(), tab.has_content);
     }
 }
 

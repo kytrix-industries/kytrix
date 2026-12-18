@@ -1,5 +1,5 @@
 use serde::{Deserialize, Deserializer, Serialize};
-use widget::prelude::{WidgetConfig, WidgetConfigSchemaVersion};
+use widget::persistence::{WidgetConfig, WidgetConfigSchemaVersion};
 
 use crate::model::{MarketIndicesDataError, SelectedMarketIndex, normalize_selection};
 

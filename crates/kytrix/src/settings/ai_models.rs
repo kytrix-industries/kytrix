@@ -5,9 +5,11 @@ use std::{
 };
 
 use ahash::AHashSet;
-use config::{AppConfig, DownloadSite};
-use data_core::{DownloadFailure, DownloadId, DownloadRequest, DownloadStatus, DownloadTask};
-use i18n::Locale;
+use config::schema::{AppConfig, DownloadSite};
+use data_core::download::{
+    DownloadFailure, DownloadId, DownloadRequest, DownloadStatus, DownloadTask,
+};
+use i18n::locale::Locale;
 use smol_str::{SmolStr, format_smolstr};
 use ui::{
     controls::{
@@ -23,7 +25,7 @@ use ui::{
     tree::NodeId,
 };
 
-use super::{
+use super::modal::{
     ActionQueue, AsyncResult, FocusRegistry, FocusedField, SettingsAction, SettingsContext,
     SettingsEvent, TextFieldSpec, mount_text_field, push_action,
 };
@@ -137,7 +139,7 @@ const FALLBACK_MODELS: [CatalogEntry; 8] = [
 fn catalog_entries() -> Vec<CatalogEntry> {
     #[cfg(ai_translation)]
     {
-        local_ai::all_models()
+        local_ai::catalog::all_models()
             .iter()
             .map(|spec| CatalogEntry {
                 id: spec.id,
@@ -161,14 +163,14 @@ fn effective_models_dir(cfg: &AppConfig) -> PathBuf {
     cfg.translation
         .model_directory
         .clone()
-        .unwrap_or_else(config::default_models_dir)
+        .unwrap_or_else(config::paths::default_models_dir)
 }
 
 fn entry_path(dir: &Path, entry: &CatalogEntry) -> PathBuf {
     #[cfg(ai_translation)]
     {
-        if let Some(spec) = local_ai::model_by_id(entry.id) {
-            return local_ai::model_path(dir, spec);
+        if let Some(spec) = local_ai::catalog::model_by_id(entry.id) {
+            return local_ai::catalog::model_path(dir, spec);
         }
     }
     dir.join(entry.filename)
@@ -177,8 +179,8 @@ fn entry_path(dir: &Path, entry: &CatalogEntry) -> PathBuf {
 fn is_entry_installed(dir: &Path, entry: &CatalogEntry) -> bool {
     #[cfg(ai_translation)]
     {
-        if let Some(spec) = local_ai::model_by_id(entry.id) {
-            return local_ai::is_model_installed(dir, spec);
+        if let Some(spec) = local_ai::catalog::model_by_id(entry.id) {
+            return local_ai::catalog::is_model_installed(dir, spec);
         }
     }
     let Ok(meta) = fs::metadata(dir.join(entry.filename)) else {
@@ -194,9 +196,10 @@ fn build_download_request(
 ) -> Result<DownloadRequest, SmolStr> {
     #[cfg(ai_translation)]
     {
-        let spec = local_ai::model_by_id(entry.id)
+        let spec = local_ai::catalog::model_by_id(entry.id)
             .ok_or_else(|| SmolStr::new_static("unknown model id"))?;
-        local_ai::download_request_for(spec, site, dir).map_err(|err| SmolStr::new(err.to_string()))
+        local_ai::catalog::download_request_for(spec, site, dir)
+            .map_err(|err| SmolStr::new(err.to_string()))
     }
     #[cfg(not(ai_translation))]
     {
@@ -227,7 +230,7 @@ pub fn format_model_size(bytes: u64) -> SmolStr {
     }
 }
 
-fn format_download_failure(failure: DownloadFailure, tr: &i18n::Translate) -> SmolStr {
+fn format_download_failure(failure: DownloadFailure, tr: &i18n::translate::Translate) -> SmolStr {
     let reason = match failure {
         DownloadFailure::InvalidDestination => {
             tr.text("settings_ui.ai.download_failed_destination")
@@ -278,7 +281,7 @@ pub(super) fn apply_action(
                 return Ok(());
             };
             let trimmed = raw.trim();
-            let default_dir = config::default_models_dir();
+            let default_dir = config::paths::default_models_dir();
             let next_opt = if trimmed.is_empty() || Path::new(trimmed) == default_dir.as_path() {
                 None
             } else {
@@ -441,7 +444,7 @@ pub(super) fn apply_action(
 
             let dir = effective_models_dir(&cfg);
             let dest = entry_path(&dir, &entry);
-            let part = download::partial_path(&dest);
+            let part = download::partial::partial_path(&dest);
             let active_task_id = ctx
                 .downloads
                 .iter()
@@ -584,7 +587,11 @@ pub(super) fn mount_ai_models(
         TextFieldSpec {
             field: FocusedField::ModelDir,
             value: dir_display,
-            placeholder: SmolStr::new(config::default_models_dir().to_string_lossy().as_ref()),
+            placeholder: SmolStr::new(
+                config::paths::default_models_dir()
+                    .to_string_lossy()
+                    .as_ref(),
+            ),
             leading_icon: None,
             width: None,
             invalid: false,
@@ -754,7 +761,7 @@ pub(super) fn mount_ai_models(
         let dest = entry_path(&dir, entry);
         let task = ctx.downloads.iter().find(|t| t.destination == dest);
         let installed = is_entry_installed(&dir, entry);
-        let has_partial = download::partial_path(&dest).is_some_and(|p| p.exists());
+        let has_partial = download::partial::partial_path(&dest).is_some_and(|p| p.exists());
         let is_deleting = state.deleting.contains(entry.id);
         let is_selected = selected_id == Some(entry.id);
 

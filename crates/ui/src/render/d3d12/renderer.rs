@@ -511,6 +511,7 @@ impl D3d12Renderer {
         })
     }
 
+    #[cfg(test)]
     pub(crate) fn new_headless_with_capacity(
         active_w: u32,
         active_h: u32,
@@ -583,6 +584,7 @@ impl D3d12Renderer {
         })
     }
 
+    #[cfg(test)]
     pub(crate) fn new_with_presenter(
         mode: BackendMode,
         make_presenter: &mut dyn FnMut(
@@ -625,6 +627,7 @@ impl D3d12Renderer {
         self.ring.upload_arena_realloc_count()
     }
 
+    #[cfg(test)]
     pub(crate) fn image_atlas_page_count(&self) -> usize {
         self.image_atlas_pages.len()
     }
@@ -657,6 +660,7 @@ impl D3d12Renderer {
         self.full_render_frames
     }
 
+    #[cfg(test)]
     pub(crate) fn surface_capacity_dimensions(&self) -> Option<(u32, u32)> {
         self.presenter.as_ref().map(|p| p.capacity_dimensions())
     }
@@ -685,10 +689,12 @@ impl D3d12Renderer {
             .map_or(1, |p| p.current_max_latency())
     }
 
+    #[cfg(test)]
     pub(crate) fn aux_alloc_generation(&self) -> u64 {
         self.aux_alloc_gen
     }
 
+    #[cfg(test)]
     pub(crate) fn backdrop_copy_count(&self) -> u64 {
         self.backdrop_copy_count
     }
@@ -697,26 +703,32 @@ impl D3d12Renderer {
         self.kawase_pass_count
     }
 
+    #[cfg(test)]
     pub(crate) fn backdrop_capacity(&self) -> Option<(u32, u32)> {
         self.backdrop.as_ref().map(|b| b.cap)
     }
 
+    #[cfg(test)]
     pub(crate) fn descriptors_mut(&mut self) -> &mut DescriptorTable {
         &mut self.descriptors
     }
 
+    #[cfg(test)]
     pub(crate) fn tracker_ref(&self) -> &Arc<GpuMemoryTracker> {
         &self.tracker
     }
 
+    #[cfg(test)]
     pub(crate) fn ring_mut(&mut self) -> &mut FrameRing {
         &mut self.ring
     }
 
+    #[cfg(test)]
     pub(crate) fn image_cache_len(&self) -> usize {
         self.image_cache.len()
     }
 
+    #[cfg(test)]
     pub(crate) fn has_cached_image(&self, id: ResourceId) -> bool {
         self.image_cache.keys().any(|k| k.0 == id)
     }
@@ -806,6 +818,7 @@ impl D3d12Renderer {
         Ok(())
     }
 
+    #[cfg(test)]
     pub(crate) fn readback_full_target(&mut self) -> Result<RgbaImage, RenderError> {
         let (res, cw, ch) = {
             let off = self
@@ -1577,6 +1590,7 @@ impl D3d12Renderer {
                             ..Default::default()
                         });
                     }
+                    #[cfg(test)]
                     PresentAcquire::DeviceLost(msg) => {
                         evict_shared_context(&self.ctx);
                         return Err(RenderError::Surface(msg.into()));

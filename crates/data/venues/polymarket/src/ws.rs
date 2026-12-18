@@ -2,21 +2,32 @@ use std::{sync::Arc, time::Duration};
 
 use ahash::{AHashMap, AHashSet};
 use data_core::{
-    DataStream, Decimal, StreamCloseReason, StreamEvent, StreamProducer, StreamState,
-    data_stream_channel,
+    decimal::Decimal,
+    stream::{
+        DataStream, StreamCloseReason, StreamEvent, StreamProducer, StreamState,
+        data_stream_channel,
+    },
 };
 use http::HeaderMap;
 use market_model::{
-    MarketError, OrderBookLevel, POLYMARKET_PREDICT, PredictionEventRef, PredictionLegRef,
-    PredictionOrderBookUpdate, PredictionPricePoint, PredictionSeries, VenueId,
+    error::MarketError,
+    market::OrderBookLevel,
+    prediction::{
+        PredictionEventRef, PredictionLegRef, PredictionOrderBookUpdate, PredictionPricePoint,
+        PredictionSeries,
+    },
+    venue::{POLYMARKET_PREDICT, VenueId},
 };
-use market_runtime::{HeartbeatSpec, VenueContext, WsConnKey, WsSession};
+use market_runtime::{
+    adapter::VenueContext,
+    ws_pool::{HeartbeatSpec, WsConnKey, WsSession},
+};
 use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
 use smol_str::SmolStr;
 use tokio::runtime::Handle;
 use tokio_util::sync::CancellationToken;
-use transport::WsMessage;
+use transport::ws::WsMessage;
 
 use crate::{
     adapter::validate_predict_route,

@@ -2,7 +2,7 @@ use std::{cell::RefCell, rc::Rc};
 
 use ahash::AHashSet;
 use i18n::t;
-use kytrix_model::WalletTransfer;
+use kytrix_model::domains::WalletTransfer;
 use smol_str::{SmolStr, format_smolstr};
 use time::UtcOffset;
 use ui::{
@@ -283,8 +283,8 @@ fn mount_transfer_row(
     let row_a11y = t!(
         env.lang.translate(),
         "widget.solana_wallet.transfer",
-        amount = amount_text.clone(),
-        time = time_text.clone()
+        amount = amount_text,
+        time = time_text
     );
     ctx.set_a11y(row, accesskit::Role::Group, row_a11y, None);
 

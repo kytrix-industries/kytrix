@@ -3,13 +3,16 @@ use std::{
     time::{Duration, Instant},
 };
 
-use data_core::{LocalizedError as _, UnixMillis};
+use data_core::{error::LocalizedError as _, time::UnixMillis};
 use i18n::t;
-use kytrix_model::{KytrixError, PentagonPizzaIndex};
+use kytrix_model::{domains::PentagonPizzaIndex, error::KytrixError};
 use smol_str::{SmolStr, format_smolstr};
 use thiserror::Error;
 use time::{OffsetDateTime, UtcOffset};
-use widget::prelude::{FailureSpec, LanguageState, LocalizedText, NoticeSpec};
+use widget::{
+    services::LanguageState,
+    status::{FailureSpec, LocalizedText, NoticeSpec},
+};
 
 pub const REFRESH_INTERVAL: Duration = Duration::from_secs(10 * 60);
 

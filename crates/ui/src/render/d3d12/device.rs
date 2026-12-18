@@ -46,6 +46,7 @@ pub(crate) struct SharedD3d12Context {
     pub psos: PsoBank,
     pub backend_label: &'static str,
     pub timestamp_freq: u64,
+    #[cfg(test)]
     pub adapter_key: [u32; 4],
 }
 
@@ -210,6 +211,7 @@ pub(crate) fn create_context_with_full_ops(
         psos,
         backend_label,
         timestamp_freq,
+        #[cfg(test)]
         adapter_key,
     }))
 }

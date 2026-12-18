@@ -6,7 +6,7 @@ use url::Url;
 use crate::{
     dns::is_localhost_domain,
     error::TransportError,
-    proxy::{ProxyAuth, ProxyEndpoint, ResolvedProxy, Socks5Endpoint},
+    proxy::router::{ProxyAuth, ProxyEndpoint, ResolvedProxy, Socks5Endpoint},
 };
 
 pub fn normalize_host(raw: &str) -> Result<SmolStr, TransportError> {

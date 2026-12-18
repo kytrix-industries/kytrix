@@ -19,7 +19,7 @@ use crate::{
     dns::LocalhostDnsResolver,
     error::TransportError,
     hub::{LifecycleBarrier, TransportPermit, TransportPolicy},
-    proxy::{ProxyRouter, ResolvedProxy, ResolvedRoute, RouteKey},
+    proxy::router::{ProxyRouter, ResolvedProxy, ResolvedRoute, RouteKey},
 };
 
 const WS_CONNECT_TIMEOUT: Duration = Duration::from_secs(15);

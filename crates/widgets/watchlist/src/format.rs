@@ -1,8 +1,12 @@
 use std::cmp::Ordering;
 
-use data_core::{Decimal, UnixMillis};
+use data_core::{decimal::Decimal, time::UnixMillis};
 use i18n::t;
-use market_model::{LONGBRIDGE_US, ListingInfo, QuantityKind, Ticker, VenueId, VenueRoute};
+use market_model::{
+    instrument::{ListingInfo, QuantityKind},
+    market::Ticker,
+    venue::{LONGBRIDGE_US, VenueId, VenueRoute},
+};
 use smol_str::{SmolStr, format_smolstr};
 use time::UtcOffset;
 use ui::kit::{

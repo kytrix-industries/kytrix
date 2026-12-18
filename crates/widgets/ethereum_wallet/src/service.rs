@@ -1,15 +1,19 @@
 use std::sync::Arc;
 
-use data_core::{StreamCloseReason, StreamEvent, StreamState};
+use data_core::stream::{StreamCloseReason, StreamEvent, StreamState};
 use kytrix_model::{
-    KytrixDataSource, KytrixError, MutationOutcome, SessionEntitlements, WalletChain,
-    WalletSelection, WalletTransfer,
+    domains::{WalletChain, WalletSelection, WalletTransfer},
+    error::{KytrixError, MutationOutcome},
+    ports::KytrixDataSource,
+    session::SessionEntitlements,
 };
 use smol_str::SmolStr;
 use tokio::{runtime::Handle, sync::watch};
 use tokio_util::sync::CancellationToken;
 use ui::runtime::types::Dispatcher;
-use widget::prelude::{ChannelSender, KeyedRpcRunner, RpcCompletion, StreamScope, WidgetChannel};
+use widget::async_bridge::{
+    ChannelSender, KeyedRpcRunner, RpcCompletion, StreamScope, WidgetChannel,
+};
 
 use crate::model::{EthereumWalletError, SelectionData, extract_session_limit};
 

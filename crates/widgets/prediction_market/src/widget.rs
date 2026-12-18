@@ -5,11 +5,15 @@ use std::{
 };
 
 use ahash::AHashMap;
-use data_core::Decimal;
-use i18n::Locale;
+use data_core::decimal::Decimal;
+use i18n::locale::Locale;
 use market_model::{
-    CatalogReader, MarketDataSource, PredictionEventRef, PredictionEventsPage, PredictionLegRef,
-    PredictionOrderBook, PredictionRange, VenueId,
+    ports::{CatalogReader, MarketDataSource},
+    prediction::{
+        PredictionEventRef, PredictionEventsPage, PredictionLegRef, PredictionOrderBook,
+        PredictionRange,
+    },
+    venue::VenueId,
 };
 use smol_str::{SmolStr, format_smolstr};
 use time::UtcOffset;
@@ -33,7 +37,15 @@ use ui::{
     theme::{ControlSize, TextRole},
     tree::NodeId,
 };
-use widget::prelude::*;
+use widget::{
+    async_bridge::{KeyedRpcRunner, StreamScope, WidgetChannel},
+    contract::{Widget, WidgetContext, WidgetInit},
+    descriptor::{InstrumentRole, WidgetCategory, WidgetDescriptor},
+    header::{PaneHeaderSlots, mount_split_header},
+    identity::WidgetId,
+    persistence::WidgetConfigSchemaVersion,
+    status::WidgetStatusState,
+};
 
 use crate::{
     book::{GroupedPredictionBook, group_book, grouping_steps, settle_grouping},

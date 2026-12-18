@@ -9,9 +9,9 @@ use ui::{
 };
 
 use crate::{
-    identity::{PaneId, SplitId},
+    identity::SplitId,
     pane::tree::{SplitNode, SplitSide, SplitTree},
-    persistence::SplitOrientation,
+    persistence::{PaneId, SplitOrientation},
 };
 
 pub const PANE_ENTER_SCALE_FROM: f32 = 0.93;

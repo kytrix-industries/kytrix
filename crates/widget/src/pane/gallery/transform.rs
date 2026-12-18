@@ -16,11 +16,12 @@ use ui::{
 
 use crate::{
     descriptor::WidgetCategory,
-    identity::{PaneId, WidgetId},
+    identity::WidgetId,
     pane::gallery::{
-        GalleryAction, GalleryActionQueue, GalleryPhase, GalleryStateSnapshot,
+        state::{GalleryAction, GalleryActionQueue, GalleryPhase, GalleryStateSnapshot},
         view::{GalleryRenderInput, GalleryView},
     },
+    persistence::PaneId,
     registry::WidgetRegistry,
     services::LanguageState,
     status::clear_children,

@@ -1,6 +1,8 @@
 use crate::{error::RenderError, render::types::RenderDamage};
 
+#[cfg(any(test, target_os = "windows"))]
 pub(crate) const SURFACE_CAPACITY_QUANTUM: u32 = 512;
+#[cfg(any(test, target_os = "windows"))]
 pub(crate) const SURFACE_CAPACITY_HEADROOM: u32 = 256;
 pub(crate) const AUX_TARGET_QUANTUM: u32 = 512;
 #[cfg(not(target_os = "macos"))]
@@ -26,6 +28,7 @@ pub(crate) fn select_adapter_mode<T, E>(
     .map_err(|_| RenderError::NoAdapter)
 }
 
+#[cfg(any(test, target_os = "windows"))]
 pub(crate) fn quantize_surface_capacity(
     requested: (u32, u32),
     floor: (u32, u32),
@@ -205,6 +208,7 @@ impl DamageTracker {
         self.slots[back_buffer_index % self.count].into_render_damage(bounds)
     }
 
+    #[cfg(any(test, target_os = "windows"))]
     pub(crate) fn present_rect_for(&self, bounds: (u32, u32)) -> RenderDamage {
         if self.full_presents_remaining > 0 {
             RenderDamage::Full

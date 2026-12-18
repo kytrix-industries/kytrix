@@ -1,8 +1,8 @@
 use ahash::AHashSet;
-use market_model::ListingKey;
+use market_model::instrument::ListingKey;
 use serde::{Deserialize, Deserializer, Serialize, de};
 use smol_str::SmolStr;
-use widget::prelude::{WidgetConfig, WidgetConfigSchemaVersion};
+use widget::persistence::{WidgetConfig, WidgetConfigSchemaVersion};
 
 pub const MAX_WATCHLIST_ENTRIES: usize = 100;
 pub const MAX_WATCHLISTS: usize = 12;

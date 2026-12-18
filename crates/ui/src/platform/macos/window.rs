@@ -172,13 +172,10 @@ pub(crate) fn is_system_dark_mode() -> bool {
     }
 }
 
-static WINDOW_ORIGIN_FN: Mutex<fn() -> NSPoint> = Mutex::new(default_window_origin);
-static POST_CREATE_FN: Mutex<fn(&NSWindow)> = Mutex::new(noop_post_create);
-static REVEAL_WINDOW_FN: Mutex<fn(&NSWindow)> = Mutex::new(real_reveal_window);
-
-pub(crate) fn default_window_origin() -> NSPoint {
-    NSPoint::new(0.0, 0.0)
-}
+static WINDOW_ORIGIN_FN: Mutex<fn() -> NSPoint> =
+    Mutex::new(super::window_ffi::default_window_origin);
+static POST_CREATE_FN: Mutex<fn(&NSWindow)> = Mutex::new(super::window_ffi::noop_post_create);
+static REVEAL_WINDOW_FN: Mutex<fn(&NSWindow)> = Mutex::new(super::window_ffi::real_reveal_window);
 
 pub(crate) fn stealth_window_origin() -> NSPoint {
     NSPoint::new(-20000.0, -20000.0)
@@ -187,8 +184,6 @@ pub(crate) fn stealth_window_origin() -> NSPoint {
 pub(crate) fn replace_window_origin(f: fn() -> NSPoint) -> fn() -> NSPoint {
     std::mem::replace(&mut *WINDOW_ORIGIN_FN.lock(), f)
 }
-
-pub(crate) fn noop_post_create(_window: &NSWindow) {}
 
 pub(crate) fn stealth_post_create(window: &NSWindow) {
     window.setAlphaValue(0.0);
@@ -199,14 +194,9 @@ pub(crate) fn replace_post_create(f: fn(&NSWindow)) -> fn(&NSWindow) {
     std::mem::replace(&mut *POST_CREATE_FN.lock(), f)
 }
 
-pub fn real_reveal_window(window: &NSWindow) {
-    NSApplication::sharedApplication(window.mtm()).activate();
-    window.makeKeyAndOrderFront(None);
-}
+pub(crate) fn noop_reveal_window(_window: &NSWindow) {}
 
-pub fn noop_reveal_window(_window: &NSWindow) {}
-
-pub fn replace_reveal_window(f: fn(&NSWindow)) -> fn(&NSWindow) {
+pub(crate) fn replace_reveal_window(f: fn(&NSWindow)) -> fn(&NSWindow) {
     std::mem::replace(&mut *REVEAL_WINDOW_FN.lock(), f)
 }
 
@@ -315,6 +305,7 @@ pub(crate) fn set_kytrix_window_titlebar_height(window: &KytrixWindow, height: f
     sync_kytrix_window_traffic_lights(window);
 }
 
+#[cfg(test)]
 pub(crate) fn set_kytrix_window_repositioning(window: &KytrixWindow, active: bool) {
     window.ivars().repositioning.set(active);
 }
@@ -1098,14 +1089,17 @@ impl MacOsWindow {
         self.reveal_after_first_present_with(&|w| w.isVisible());
     }
 
+    #[cfg(test)]
     pub(crate) fn update_refresh_rate(&self, hz: f64) {
         self.shared.update_refresh_rate(hz);
     }
 
+    #[cfg(test)]
     pub(crate) fn notify_appearance(&self, dark: bool) {
         self.shared.push_appearance_if_changed(dark);
     }
 
+    #[cfg(test)]
     pub(crate) fn set_in_modal_loop(&self, in_modal: bool) {
         self.shared.in_modal_loop.store(in_modal, Ordering::Release);
     }
@@ -1165,6 +1159,7 @@ impl MacOsWindow {
         }
     }
 
+    #[cfg(test)]
     pub(crate) fn kytrix_window(&self) -> &KytrixWindow {
         &self.window
     }
@@ -1663,10 +1658,12 @@ impl MacOsHost {
         &self.window.window
     }
 
+    #[cfg(test)]
     pub(crate) fn window_mut(&mut self) -> &mut MacOsWindow {
         &mut self.window.window
     }
 
+    #[cfg(test)]
     pub(crate) fn window_host_mut(&mut self) -> &mut MacOsWindowHost {
         &mut self.window
     }

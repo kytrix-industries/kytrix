@@ -64,8 +64,8 @@ local_ai = { workspace = true, optional = true }
 embed-resource = { workspace = true }
 
 [dev-dependencies]
-kytrix_model = { workspace = true, features = ["test-support"] }
-market_model = { workspace = true, features = ["test-support"] }
 serde_json = { workspace = true }
 tempfile = { workspace = true }
-widget = { workspace = true, features = ["test-support"] }
+
+[lints]
+workspace = true

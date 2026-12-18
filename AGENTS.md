@@ -41,13 +41,17 @@
 
 ## 7. 验收标准
 
+* 全仓测试、覆盖率、静态审计与性能门禁规范以 `docs/testing/00-constitution.md` 为唯一权威来源。
 * 所有涉及代码、资源或构建配置变更的任务在交付前均须通过以下全局验收流程（仅纯文档改动可豁免）：
   * 修改代码前，先采集性能基线：`cargo xtask perf-gate --save-baseline target/perf-baseline.json`（基线文件仅保存在 `target/` 下，不得提交进仓库）。
-  * 完成全部修改后，以下 4 条命令必须全部通过：
+  * 完成全部修改后，以下全局命令必须全部通过（也可直接运行 `cargo xtask verify --baseline target/perf-baseline.json --full-perf` 统一编排执行；日常迭代可使用 `cargo xtask verify --fast`）：
     * `cargo +nightly fmt --all -- --check`
+    * `cargo xtask audit`
     * `cargo +nightly clippy --workspace --all-targets -- -D warnings`
     * `cargo test --workspace`（macOS 下使用 `cargo test --workspace -- --test-threads=1`）
-    * `cargo xtask perf-gate --baseline target/perf-baseline.json`（使用默认 5% 回归阈值，不得跳过 bench 编译）
-* 触及对应子目录时，须在此基础上叠加执行该子目录 `AGENTS.md` 规定的专属门禁（如 `cargo xtask ui-audit`、`cargo xtask coverage`）。
-* 所有验收命令必须在最后一次改动后验证通过；严禁通过新增 `#[allow(...)]`、跳过或忽略测试（`#[ignore]`）、放宽 `perf-gate` 回归阈值（`--max-regression-pct`）或传入 `--skip-bench-compile` 等方式绕过失败。
+    * `cargo xtask coverage`（L0/L1/L2 共 16 个基石 crate 满足 A 方案双阈值：Crate Lines ≥ 95.00%、Crate Regions ≥ 90.00%、单文件 Lines ≥ 90.00%）
+    * `cargo xtask perf-gate --baseline target/perf-baseline.json`（默认使用 `[profile.perf-gate]` 与 5% 回归阈值；涉及发布级延迟验证时可追加 `cargo xtask perf-gate --profile release`）
+    * Windows 下另须通过 `cargo xtask verify-dxil`
+* 触及对应子目录时，须在此基础上叠加执行该子目录 `AGENTS.md` 规定的专属门禁（如 `--group foundation`、`--group data`、`--crate ui`）。
+* 所有验收命令必须在最后一次改动后验证通过；严禁通过新增 `#[allow(...)]`、跳过或忽略测试（`#[ignore]`）、放宽 `perf-gate` 回归阈值（`--max-regression-pct`）或人为刷分/逃避覆盖率等方式绕过失败。
 * 若因宿主环境或工具链缺失导致任一命令无法执行，必须如实报告阻塞原因，不得声称验收通过。

@@ -1,11 +1,17 @@
 use std::sync::Arc;
 
-use data_core::{StreamCloseReason, StreamEvent, StreamState, UnixMillis};
-use kytrix_model::{KytrixDataSource, ShippingArea, ShippingUpdate};
+use data_core::{
+    stream::{StreamCloseReason, StreamEvent, StreamState},
+    time::UnixMillis,
+};
+use kytrix_model::{
+    domains::{ShippingArea, ShippingUpdate},
+    ports::KytrixDataSource,
+};
 use tokio::{runtime::Handle, time::Instant as TokioInstant};
 use tokio_util::sync::CancellationToken;
 use ui::runtime::types::Dispatcher;
-use widget::prelude::{ChannelSender, StreamScope, WidgetChannel};
+use widget::async_bridge::{ChannelSender, StreamScope, WidgetChannel};
 
 use crate::model::{ChokepointError, STALE_AFTER};
 

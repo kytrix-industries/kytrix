@@ -4,8 +4,8 @@ use std::{
     sync::Arc,
 };
 
-use i18n::{Locale, Translate};
-use market_model::{VenueId, VenueLoadState};
+use i18n::{locale::Locale, translate::Translate};
+use market_model::{error::VenueLoadState, venue::VenueId};
 use smol_str::SmolStr;
 use ui::{
     app::Window,

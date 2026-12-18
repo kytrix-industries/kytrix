@@ -7,7 +7,10 @@ use url::Url;
 
 use crate::{
     error::TransportError,
-    proxy::{ResolvedProxy, SystemProxyProvider, parse::parse_env_proxy},
+    proxy::{
+        parse::parse_env_proxy,
+        router::{ResolvedProxy, SystemProxyProvider},
+    },
 };
 
 #[derive(Default)]

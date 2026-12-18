@@ -4,15 +4,11 @@ version.workspace = true
 publish.workspace = true
 edition.workspace = true
 
-[features]
-test-support = ["dep:i18n_locales"]
-
 [dependencies]
 accesskit.workspace = true
 ahash.workspace = true
 bytes.workspace = true
 i18n.workspace = true
-i18n_locales = { workspace = true, optional = true }
 log.workspace = true
 market_model.workspace = true
 parking_lot.workspace = true
@@ -31,4 +27,10 @@ uuid.workspace = true
 i18n_locales.workspace = true
 image.workspace = true
 proptest.workspace = true
-widget = { path = ".", features = ["test-support"] }
+
+[[bench]]
+name = "perf_gate"
+harness = false
+
+[lints]
+workspace = true

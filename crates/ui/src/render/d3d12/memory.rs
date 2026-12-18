@@ -84,6 +84,7 @@ impl GpuMemoryTracker {
         self.alloc_count.load(Ordering::Relaxed)
     }
 
+    #[cfg(test)]
     pub(crate) fn set_fail_on_op(&self, n: u64) {
         self.fail_on_op.store(n, Ordering::Relaxed);
     }
@@ -670,6 +671,7 @@ impl DescriptorTable {
         })
     }
 
+    #[cfg(test)]
     pub(crate) fn set_lock_transient(&mut self, lock: bool) {
         self.lock_transient = lock;
     }
@@ -1207,6 +1209,7 @@ impl FrameRing {
         })
     }
 
+    #[cfg(test)]
     pub(crate) fn set_test_faults(&mut self, begin: bool, submit: bool) {
         self.fail_begin = begin;
         self.fail_submit = submit;

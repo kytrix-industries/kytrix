@@ -115,4 +115,4 @@ When non-floating siblings must overlap inside a single clipped pane or chart ca
    - `crates/ui/assets/phosphor-icons/assets/regular/*.svg` (all standard UI icons)
    - `crates/ui/assets/chart/*.svg` (chart series style glyphs)
    - `crates/ui/assets/branding/*.svg` (exchange/venue marks following `.agents/skills/venue-branding-svg/SKILL.md`)
-3. **App Brand Marks Exception**: Only `crates/kytrix/src/brand.rs` may include top-level `assets/branding/kytrix_*.svg` (via `../../../assets/branding/kytrix_*.svg`) directly for the desktop window/brand logo (`crates/ui/assets/branding/` holds only venue marks). Zero other `.svg` `include_str!` / `include_bytes!` calls are permitted anywhere in the workspace (`cargo xtask ui-audit` enforces this).
+3. **App Brand Marks Exception**: Only `crates/kytrix/src/brand.rs` may include top-level `assets/branding/kytrix_*.svg` (via `../../../assets/branding/kytrix_*.svg`) directly for the desktop window/brand logo (`crates/ui/assets/branding/` holds only venue marks). Zero other `.svg` `include_str!` / `include_bytes!` calls are permitted anywhere in the workspace (`cargo xtask audit` enforces this).

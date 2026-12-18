@@ -4,9 +4,9 @@ use std::{
     rc::Rc,
 };
 
-use data_core::{Decimal, UnixMillis};
+use data_core::{decimal::Decimal, time::UnixMillis};
 use i18n::t;
-use market_model::TradeSide;
+use market_model::market::TradeSide;
 use smol_str::{SmolStr, format_smolstr};
 use time::UtcOffset;
 use ui::{
@@ -177,7 +177,7 @@ struct StreamPool {
 struct ToolbarSignature {
     disabled: bool,
     min_notional: MinNotionalFilter,
-    locale: i18n::Locale,
+    locale: i18n::locale::Locale,
 }
 
 pub struct MarketTradesView {
@@ -997,7 +997,7 @@ impl MarketTradesView {
             window.set_a11y(
                 self.single_header_price,
                 accesskit::Role::ColumnHeader,
-                price_label.clone(),
+                price_label,
                 None,
             );
         }
@@ -1013,7 +1013,7 @@ impl MarketTradesView {
             window.set_a11y(
                 self.single_header_amount,
                 accesskit::Role::ColumnHeader,
-                amount_label.clone(),
+                amount_label,
                 None,
             );
         }

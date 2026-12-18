@@ -7,8 +7,10 @@ use ui::{
     theme::Theme,
 };
 use widget_candlestick::{
-    CandlePoint, CandleStore, CandlestickIndicatorConfig, CandlestickTabConfig, ChartStyle,
-    LiveBarVisual, PaneId, PriceScaleMode,
+    animator::LiveBarVisual,
+    config::{
+        CandlestickIndicatorConfig, CandlestickTabConfig, ChartStyle, PaneId, PriceScaleMode,
+    },
     indicators::IndicatorEngine,
     scene::{
         SceneScratch, build_chart_panes_scene, evaluate_crosshair, try_build_main_live_fast_path,
@@ -17,7 +19,7 @@ use widget_candlestick::{
         lod_aggregate_ohlcv, lod_aggregate_ohlcv_scalar, min_max_f64, min_max_f64_scalar,
         project_linear_y_to_f32, project_linear_y_to_f32_scalar,
     },
-    store::MAX_CANDLES,
+    store::{CandlePoint, CandleStore, MAX_CANDLES},
     viewport::{ChartViewport, DEFAULT_RIGHT_OFFSET, DirtyPanes, PaneYManual},
 };
 

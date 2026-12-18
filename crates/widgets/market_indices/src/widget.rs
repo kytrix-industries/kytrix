@@ -1,11 +1,19 @@
 use std::{cell::RefCell, rc::Rc, sync::Arc};
 
 use ahash::AHashMap;
-use i18n::Locale;
-use kytrix_model::KytrixDataSource;
+use i18n::locale::Locale;
+use kytrix_model::ports::KytrixDataSource;
 use smol_str::SmolStr;
 use ui::{kit::icon::IconName, tree::NodeId};
-use widget::prelude::*;
+use widget::{
+    contract::{Widget, WidgetContext, WidgetInit},
+    descriptor::{WidgetCategory, WidgetDescriptor},
+    header::{PaneHeaderSlots, mount_split_header},
+    identity::WidgetId,
+    persistence::WidgetConfig,
+    services::LanguageState,
+    status::WidgetStatusState,
+};
 
 use crate::{
     config::{MarketIndicesConfig, MarketIndicesDisplayMode},

@@ -22,7 +22,7 @@ use ui::{
     theme::{ControlSize, TextRole, Theme, blend_over},
     tree::NodeId,
 };
-use widget::prelude::LanguageState;
+use widget::services::LanguageState;
 
 use crate::{
     config::{

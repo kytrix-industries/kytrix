@@ -3,7 +3,10 @@ use std::{sync::Arc, time::Duration};
 use ahash::AHashMap;
 use futures::future::try_join_all;
 use market_model::{
-    CatalogReader, ListingInfo, MarketDataSource, MarketError, VenueId, VenueRoute,
+    error::MarketError,
+    instrument::ListingInfo,
+    ports::{CatalogReader, MarketDataSource},
+    venue::{VenueId, VenueRoute},
 };
 use tokio::{
     runtime::Handle,

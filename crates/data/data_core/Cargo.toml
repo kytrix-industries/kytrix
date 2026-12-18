@@ -19,4 +19,8 @@ url = { workspace = true, features = ["serde"] }
 uuid = { workspace = true, features = ["serde"] }
 
 [dev-dependencies]
+proptest.workspace = true
 serde_json.workspace = true
+
+[lints]
+workspace = true

@@ -33,8 +33,8 @@ use ui::{
 
 use crate::{
     contract::{DetachDragRequest, DetachDragSink, DetachPreview},
-    identity::{PaneId, TabId},
     pane::drag::DRAG_THRESHOLD_PX,
+    persistence::{PaneId, TabId},
 };
 
 const TAB_MAX_WIDTH_PX: f32 = 180.0;

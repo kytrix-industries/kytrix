@@ -2,7 +2,7 @@ use std::{any::Any, collections::VecDeque};
 
 use ahash::AHashMap;
 
-use crate::identity::{PaneId, WorkspaceId};
+use crate::persistence::{PaneId, WorkspaceId};
 
 pub type WarmPayload = Box<dyn Any>;
 

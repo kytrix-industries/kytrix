@@ -8,10 +8,17 @@ use std::{
 
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
 use bytes::Bytes;
-use config::{InMemorySecretStore, SecretError, SecretFuture, SecretKey, SecretStore};
-use data_core::SolanaAddress;
+use config::{
+    error::SecretError,
+    secret::{InMemorySecretStore, SecretFuture, SecretKey, SecretStore},
+};
+use data_core::address::SolanaAddress;
 use http::StatusCode;
-use kytrix_model::{AuthSessionState, KytrixAuthService, KytrixError, PlanCode, WalletKind};
+use kytrix_model::{
+    error::KytrixError,
+    ports::KytrixAuthService,
+    session::{AuthSessionState, PlanCode, WalletKind},
+};
 use p256::{
     Sec1Point,
     ecdsa::{Signature, VerifyingKey, signature::Verifier},
@@ -25,25 +32,30 @@ use tokio::{
     runtime::{Handle, Runtime},
 };
 use tokio_util::sync::CancellationToken;
-use transport::{TransportError, TransportHub, TransportPolicy};
+use transport::{
+    error::TransportError,
+    hub::{TransportHub, TransportPolicy},
+};
 use url::Url;
 use zeroize::Zeroizing;
 
 use crate::{
     auth::{
-        AuthClient, DpopKey, LoopbackCallbackServer, PkceChallenge,
-        dpop::{constant_time_eq, is_canonical_b64url_32, random_b64url_32, unix_now_secs},
+        dpop::{
+            DpopKey, PkceChallenge, constant_time_eq, is_canonical_b64url_32, random_b64url_32,
+            unix_now_secs,
+        },
         loopback::{
-            MAX_CALLBACK_REQUEST_BYTES, format_callback_response, parse_callback_request,
-            read_http_request,
+            LoopbackCallbackServer, MAX_CALLBACK_REQUEST_BYTES, format_callback_response,
+            parse_callback_request, read_http_request,
         },
         service::{
-            is_replay_safe_transport_error, is_valid_handoff_code, is_valid_lowercase_uuid,
-            map_non_ok_status, map_transport_error,
+            AuthClient, is_replay_safe_transport_error, is_valid_handoff_code,
+            is_valid_lowercase_uuid, map_non_ok_status, map_transport_error,
         },
     },
     endpoints::KytrixEndpoints,
-    test_support::{FakeHttpReply, FakeKytrixServer},
+    fake_server_tests::{FakeHttpReply, FakeKytrixServer},
 };
 
 fn test_rt() -> &'static Runtime {
@@ -127,13 +139,43 @@ impl SecretStore for ScriptedSecretStore {
     }
 }
 
+async fn complete_browser_login(
+    auth: &AuthClient,
+) -> Result<kytrix_model::session::AccountIdentity, KytrixError> {
+    let (started, completion) = auth.start_browser_login().await?;
+    let parsed = Url::parse(started.authorize_url.as_str()).unwrap();
+    let mut redirect_uri = String::new();
+    let mut state = String::new();
+    for (k, v) in parsed.query_pairs() {
+        if k == "redirect_uri" {
+            redirect_uri = v.into_owned();
+        } else if k == "state" {
+            state = v.into_owned();
+        }
+    }
+    let redir = Url::parse(&redirect_uri).unwrap();
+    let port = redir.port().unwrap();
+    let code = random_b64url_32();
+    let mut conn = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+    conn.write_all(
+        format!(
+            "GET /oauth/callback?code={code}&state={state} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n\r\n"
+        )
+        .as_bytes(),
+    )
+    .await
+    .unwrap();
+    let mut resp = Vec::new();
+    let _ = conn.read_to_end(&mut resp).await;
+    completion.await
+}
+
 #[test]
 fn dpop_key_pkce_and_jws_verification() {
     let key = DpopKey::generate();
     let exported = key.export_scalar_b64();
     let imported = DpopKey::from_scalar_b64(exported.as_str()).expect("import scalar");
     assert_eq!(key, imported);
-    assert_eq!(key.clone(), imported);
     assert_eq!(key.jwk_x(), imported.jwk_x());
     assert_eq!(key.jwk_y(), imported.jwk_y());
     assert_eq!(key.thumbprint(), imported.thumbprint());
@@ -237,7 +279,7 @@ fn dpop_key_pkce_and_jws_verification() {
 }
 
 #[test]
-fn loopback_parser_and_server_behavior() {
+fn loopback_parser_and_response_security_headers() {
     let code = random_b64url_32();
     let state = random_b64url_32();
     let other = random_b64url_32();
@@ -314,6 +356,12 @@ fn loopback_parser_and_server_behavior() {
 
     let err_resp = String::from_utf8(format_callback_response(false).to_vec()).unwrap();
     assert!(err_resp.starts_with("HTTP/1.1 400 Bad Request\r\n"));
+}
+
+#[test]
+fn loopback_server_timeouts_concurrency_and_errors() {
+    let code = random_b64url_32();
+    let state = random_b64url_32();
 
     test_rt().block_on(async {
         assert!(
@@ -526,39 +574,8 @@ fn auth_helpers_and_status_mapping() {
     ));
 }
 
-async fn complete_browser_login(
-    auth: &AuthClient,
-) -> Result<kytrix_model::AccountIdentity, KytrixError> {
-    let (started, completion) = auth.start_browser_login().await?;
-    let parsed = Url::parse(started.authorize_url.as_str()).unwrap();
-    let mut redirect_uri = String::new();
-    let mut state = String::new();
-    for (k, v) in parsed.query_pairs() {
-        if k == "redirect_uri" {
-            redirect_uri = v.into_owned();
-        } else if k == "state" {
-            state = v.into_owned();
-        }
-    }
-    let redir = Url::parse(&redirect_uri).unwrap();
-    let port = redir.port().unwrap();
-    let code = random_b64url_32();
-    let mut conn = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
-    conn.write_all(
-        format!(
-            "GET /oauth/callback?code={code}&state={state} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n\r\n"
-        )
-        .as_bytes(),
-    )
-    .await
-    .unwrap();
-    let mut resp = Vec::new();
-    let _ = conn.read_to_end(&mut resp).await;
-    completion.await
-}
-
 #[test]
-fn auth_client_login_refresh_handoff_signout_and_replay_barrier() {
+fn auth_client_login_singleflight_refresh_handoff_and_signout() {
     test_rt().block_on(async {
         let server = FakeKytrixServer::start(test_handle()).await;
         let secrets = Arc::new(ScriptedSecretStore::new());
@@ -594,11 +611,26 @@ fn auth_client_login_refresh_handoff_signout_and_replay_barrier() {
         assert_eq!(auth.session_state(), AuthSessionState::SignedIn(identity.clone()));
         assert_eq!(auth.current_user_id(), Some(identity.user_id.clone()));
 
+        {
+            let st = server.state().lock();
+            let req = st.token_requests.last().expect("recorded token request");
+            assert!(req.dpop.is_some());
+            let body_str = std::str::from_utf8(&req.body).unwrap();
+            assert!(body_str.contains("grant_type=authorization_code"));
+            assert!(body_str.contains("code_verifier="));
+        }
+
         let (tok1, key1) = auth.access_token(30).await.expect("cached access token");
         assert_eq!(tok1.as_str(), "access_tok_1");
 
         let handoff = auth.dashboard_handoff_url().await.expect("handoff url");
         assert!(handoff.as_str().contains("/dashboard#ABCDEFGHIJKLMNOPQRSTUVWXYZabcdef0123456789_"));
+        {
+            let st = server.state().lock();
+            let req = st.handoff_requests.last().expect("recorded handoff request");
+            assert_eq!(req.authorization.as_deref(), Some("DPoP access_tok_1"));
+            assert!(req.dpop.is_some());
+        }
 
         server.state().lock().handoff_responses.push_back(FakeHttpReply::status_body(
             StatusCode::UNAUTHORIZED,
@@ -627,6 +659,7 @@ fn auth_client_login_refresh_handoff_signout_and_replay_barrier() {
         ));
 
         clock_val.store(1_700_000_580, Ordering::SeqCst);
+        let token_reqs_before = server.state().lock().token_requests.len();
         server.state().lock().token_responses.push_back(FakeHttpReply {
             status: StatusCode::OK,
             headers: vec![(
@@ -648,6 +681,7 @@ fn auth_client_login_refresh_handoff_signout_and_replay_barrier() {
         assert_eq!(tok2.as_str(), "access_tok_2");
         assert_eq!(tok2_dup.as_str(), "access_tok_2");
         assert_eq!(key1, key2);
+        assert_eq!(server.state().lock().token_requests.len(), token_reqs_before + 1);
 
         let (tok2_cached, _) = auth.access_token(30).await.expect("cached after rotation");
         assert_eq!(tok2_cached.as_str(), "access_tok_2");
@@ -681,7 +715,7 @@ fn auth_client_login_refresh_handoff_signout_and_replay_barrier() {
 }
 
 #[test]
-fn auth_replay_barrier_and_error_branches() {
+fn auth_client_restore_replay_barrier_and_error_recovery() {
     test_rt().block_on(async {
         let server = FakeKytrixServer::start(test_handle()).await;
         let clock_val = Arc::new(AtomicI64::new(1_700_000_000));
@@ -1090,4 +1124,49 @@ fn auth_replay_barrier_and_error_branches() {
             AuthSessionState::RefreshOutcomeUnknown
         );
     });
+}
+
+#[test]
+fn dpop_and_callback_parser_boundary_inputs() {
+    let curve_overflow = URL_SAFE_NO_PAD.encode([0xFFu8; 32]);
+    assert_eq!(
+        DpopKey::from_scalar_b64(&curve_overflow),
+        Err(KytrixError::Authentication)
+    );
+
+    let key = DpopKey::generate();
+    let non_canonical_b64 = format!("{}B", "A".repeat(42));
+    assert!(!is_canonical_b64url_32(&non_canonical_b64));
+    assert_eq!(
+        DpopKey::from_scalar_b64(&non_canonical_b64),
+        Err(KytrixError::Authentication)
+    );
+
+    for ts in [0i64, i64::MIN, i64::MAX] {
+        let proof = key.sign_proof("GET", "https://api.kytrix.xyz/ws", Some(""), None, ts);
+        let parts: Vec<&str> = proof.split('.').collect();
+        assert_eq!(parts.len(), 3);
+        let claims: Value =
+            serde_json::from_slice(&URL_SAFE_NO_PAD.decode(parts[1]).unwrap()).unwrap();
+        assert_eq!(claims["iat"], ts);
+        let expected_empty_ath = URL_SAFE_NO_PAD.encode(Sha256::digest(b""));
+        assert_eq!(claims["ath"], expected_empty_ath);
+    }
+
+    let state = random_b64url_32();
+    let code = random_b64url_32();
+    let host = "127.0.0.1:45678";
+    let padded_code = format!("{}=", &code[..42]);
+    for req in [
+        format!(
+            "GET /oauth/callback?code={non_canonical_b64}&state={state} HTTP/1.1\r\nHost: {host}\r\n\r\n"
+        ),
+        format!(
+            "GET /oauth/callback?code={padded_code}&state={state} HTTP/1.1\r\nHost: {host}\r\n\r\n"
+        ),
+        format!("GET /oauth/callback? HTTP/1.1\r\nHost: {host}\r\n\r\n"),
+        format!("GET /oauth/callback/?code={code}&state={state} HTTP/1.1\r\nHost: {host}\r\n\r\n"),
+    ] {
+        assert!(parse_callback_request(req.as_bytes(), host, &state).is_none());
+    }
 }

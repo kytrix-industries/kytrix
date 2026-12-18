@@ -1,9 +1,11 @@
 use std::{sync::Arc, time::Duration};
 
-use data_core::{LocalizedError as _, UnixMillis};
+use data_core::{error::LocalizedError as _, time::UnixMillis};
 use market_model::{
-    Adjustment, CandleQuery, CatalogReader, InstrumentKind, InstrumentSelection, ListingKey,
-    MarketDataSource, MarketError, QuantityKind, StatisticsTimeFrame, StatsQuery,
+    error::MarketError,
+    instrument::{InstrumentKind, InstrumentSelection, ListingKey, QuantityKind},
+    market::{Adjustment, CandleQuery, StatisticsTimeFrame, StatsQuery},
+    ports::{CatalogReader, MarketDataSource},
 };
 use smol_str::SmolStr;
 use thiserror::Error;
@@ -12,7 +14,7 @@ use tokio::{
     time::{Instant, sleep_until, timeout},
 };
 use tokio_util::sync::CancellationToken;
-use widget::prelude::*;
+use widget::{async_bridge::ChannelSender, services::LanguageState, status::LocalizedText};
 
 use crate::model::{
     AlignedPriceSeries, FETCH_LIMIT, ListingMeta, MetricKind, QuantityUnitLabel, StatisticsStore,

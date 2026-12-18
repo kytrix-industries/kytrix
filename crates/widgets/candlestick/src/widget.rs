@@ -2,18 +2,21 @@ use std::{
     any::Any,
     cell::{Cell, RefCell},
     rc::Rc,
-    sync::{
-        Arc,
-        atomic::{AtomicU64, Ordering},
-    },
+    sync::Arc,
     time::{Duration, Instant},
 };
 
-use data_core::{LocalizedError as _, StreamCloseReason, StreamEvent, StreamState, UnixMillis};
+use data_core::{
+    error::LocalizedError as _,
+    stream::{StreamCloseReason, StreamEvent, StreamState},
+    time::UnixMillis,
+};
 use market_model::{
-    Adjustment, Candle, CandleQuery, CapabilityId, CapabilitySet, CatalogReader,
-    InstrumentSelection, ListingInfo, MarketDataSource, MarketError, Ticker, TimeFrame, VenueId,
-    venues_supporting,
+    error::MarketError,
+    instrument::{InstrumentSelection, ListingInfo},
+    market::{Adjustment, Candle, CandleQuery, Ticker, TimeFrame},
+    ports::{CatalogReader, MarketDataSource},
+    venue::{CapabilityId, CapabilitySet, VenueId, venues_supporting},
 };
 use rust_decimal::prelude::ToPrimitive as _;
 use smol_str::{SmolStr, format_smolstr};
@@ -33,7 +36,21 @@ use ui::{
     theme::{ControlSize, SurfaceRole, TextRole, blend_over},
     tree::NodeId,
 };
-use widget::prelude::*;
+use widget::{
+    async_bridge::{KeyedRpcRunner, StreamScope, WidgetChannel},
+    contract::{DetachMode, DetachProbe, DetachedItem, Widget, WidgetContext, WidgetInit},
+    descriptor::{InstrumentCapabilitySpec, InstrumentRole, WidgetCategory, WidgetDescriptor},
+    follow::FollowOutcome,
+    identity::WidgetId,
+    instrument_tabs::{
+        InstrumentTabBehavior, InstrumentTabSlot, InstrumentTabs, InstrumentTabsConfig,
+        InstrumentTabsOptions, InstrumentTabsWarm,
+    },
+    persistence::{TabId, WidgetConfigSchemaVersion},
+    services::{LanguageState, WidgetHost},
+    status::{LocalizedText, NoticeSpec, WidgetStatusState},
+    tab_strip::PaneTabStrip,
+};
 
 use crate::{
     animator::{LiveBarAnimator, LiveBarVisual},
@@ -79,20 +96,22 @@ pub const fn supports_live_ticker_fusion(
         && matches!(venue, VenueId::Binance | VenueId::Okx)
 }
 
-static BASE_CHART_BUILD_COUNTER: AtomicU64 = AtomicU64::new(0);
-static PANE_CHART_BUILD_COUNTER: AtomicU64 = AtomicU64::new(0);
-static LIVE_CHART_BUILD_COUNTER: AtomicU64 = AtomicU64::new(0);
+thread_local! {
+    static BASE_CHART_BUILD_COUNTER: Cell<u64> = const { Cell::new(0) };
+    static PANE_CHART_BUILD_COUNTER: Cell<u64> = const { Cell::new(0) };
+    static LIVE_CHART_BUILD_COUNTER: Cell<u64> = const { Cell::new(0) };
+}
 
 pub fn base_chart_builds_total() -> u64 {
-    BASE_CHART_BUILD_COUNTER.load(Ordering::Relaxed)
+    BASE_CHART_BUILD_COUNTER.with(Cell::get)
 }
 
 pub fn pane_chart_builds_total() -> u64 {
-    PANE_CHART_BUILD_COUNTER.load(Ordering::Relaxed)
+    PANE_CHART_BUILD_COUNTER.with(Cell::get)
 }
 
 pub fn live_chart_builds_total() -> u64 {
-    LIVE_CHART_BUILD_COUNTER.load(Ordering::Relaxed)
+    LIVE_CHART_BUILD_COUNTER.with(Cell::get)
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -531,323 +550,6 @@ impl Widget for CandlestickWidget {
         self.tabs.unmount(&mut self.body, ctx);
         ctx.ui.clear_children(self.header_slot);
         ctx.ui.clear_children(self.body_slot);
-    }
-}
-
-impl CandlestickBody {
-    fn mount_view(body_slot: NodeId, ctx: &mut WidgetContext<'_>) -> Self {
-        let actions: Rc<RefCell<Vec<UiAction>>> = Rc::new(RefCell::new(Vec::new()));
-        let modal_actions: Rc<RefCell<Vec<IndicatorModalAction>>> =
-            Rc::new(RefCell::new(Vec::new()));
-        let goto_actions: Rc<RefCell<Vec<GoToAction>>> = Rc::new(RefCell::new(Vec::new()));
-        let splitter_events: Rc<RefCell<Vec<SplitterEvent>>> = Rc::new(RefCell::new(Vec::new()));
-        let pane_events: Rc<RefCell<Vec<PaneOverlayEvent>>> = Rc::new(RefCell::new(Vec::new()));
-        let divider_col = ctx.ui.theme.palette.divider;
-
-        let body_root = ctx.ui.mount_box(
-            body_slot,
-            LayoutStyle::default()
-                .column()
-                .fill()
-                .min_size(px(0.0), px(0.0))
-                .overflow_hidden(),
-            VisualStyle::default(),
-        );
-
-        let top_toolbar = ctx.ui.mount_surface(
-            body_root,
-            SurfaceRole::FlatRow,
-            LayoutStyle::default()
-                .row()
-                .width_percent(1.0)
-                .min_width(px(0.0))
-                .height(px(TOP_TOOLBAR_HEIGHT))
-                .flex_shrink(0.0)
-                .padding(LogicalEdges::xy(px(8.0), px(0.0)))
-                .align_center()
-                .justify_between()
-                .gap(px(8.0), px(0.0))
-                .overflow_hidden(),
-        );
-        let top_left = ctx.ui.mount_box(
-            top_toolbar,
-            LayoutStyle::default()
-                .row()
-                .flex_grow(1.0)
-                .flex_shrink(1.0)
-                .flex_basis(px(0.0))
-                .min_width(px(0.0))
-                .height_percent(1.0)
-                .align_center()
-                .gap(px(8.0), px(0.0))
-                .overflow_hidden(),
-            VisualStyle::default(),
-        );
-        let top_right = ctx.ui.mount_box(
-            top_toolbar,
-            LayoutStyle::default()
-                .row()
-                .align_center()
-                .flex_shrink(0.0)
-                .gap(px(6.0), px(0.0)),
-            VisualStyle::default(),
-        );
-        let top_toolbar_dom = TopToolbarDom::mount(&mut ctx.ui, top_left);
-
-        let top_divider = ctx.ui.mount_box(
-            body_root,
-            LayoutStyle::default()
-                .width_percent(1.0)
-                .height(px(1.0))
-                .flex_shrink(0.0),
-            VisualStyle::default().with_background(divider_col),
-        );
-
-        let chart_region = ctx.ui.mount_box(
-            body_root,
-            LayoutStyle::default()
-                .column()
-                .flex_grow(1.0)
-                .width_percent(1.0)
-                .min_size(px(0.0), px(0.0))
-                .relative()
-                .overflow_hidden(),
-            VisualStyle::default(),
-        );
-
-        let panes_stack = ctx.ui.mount_box(
-            chart_region,
-            LayoutStyle::default()
-                .column()
-                .flex_grow(1.0)
-                .width_percent(1.0)
-                .min_size(px(0.0), px(0.0))
-                .gap(px(0.0), px(PANE_GAP_PX))
-                .relative()
-                .overflow_hidden(),
-            VisualStyle::default(),
-        );
-
-        let xaxis_divider = ctx.ui.mount_box(
-            chart_region,
-            LayoutStyle::default()
-                .width_percent(1.0)
-                .height(px(1.0))
-                .flex_shrink(0.0),
-            VisualStyle::default().with_background(divider_col),
-        );
-
-        let xaxis_and_corner = ctx.ui.mount_box(
-            chart_region,
-            LayoutStyle::default()
-                .row()
-                .width_percent(1.0)
-                .height(px(X_AXIS_HEIGHT))
-                .flex_shrink(0.0)
-                .overflow_hidden(),
-            VisualStyle::default(),
-        );
-
-        let xaxis_row = ctx.ui.mount_box(
-            xaxis_and_corner,
-            LayoutStyle::default()
-                .row()
-                .flex_grow(1.0)
-                .height_percent(1.0)
-                .min_width(px(0.0))
-                .relative()
-                .overflow_hidden(),
-            VisualStyle::default(),
-        );
-        ctx.ui.set_cursor(xaxis_row, Cursor::ResizeEw);
-
-        let corner_divider = ctx.ui.mount_box(
-            xaxis_and_corner,
-            LayoutStyle::default()
-                .width(px(1.0))
-                .height_percent(1.0)
-                .flex_shrink(0.0),
-            VisualStyle::default().with_background(divider_col),
-        );
-
-        let _axis_corner = ctx.ui.mount_box(
-            xaxis_and_corner,
-            LayoutStyle::default()
-                .width(px(Y_AXIS_WIDTH))
-                .height_percent(1.0)
-                .flex_shrink(0.0)
-                .overflow_hidden(),
-            VisualStyle::default(),
-        );
-
-        let chart_status_overlay = ctx.ui.mount_box(
-            chart_region,
-            LayoutStyle::default()
-                .column()
-                .absolute()
-                .inset_all(px(0.0))
-                .align_center()
-                .justify_center()
-                .padding(LogicalEdges::all(px(16.0)))
-                .gap(px(0.0), px(10.0))
-                .display_none(),
-            VisualStyle::default(),
-        );
-        ctx.ui
-            .set_local_layer(chart_status_overlay, LocalLayer::Hud);
-
-        let bottom_divider = ctx.ui.mount_box(
-            body_root,
-            LayoutStyle::default()
-                .width_percent(1.0)
-                .height(px(1.0))
-                .flex_shrink(0.0),
-            VisualStyle::default().with_background(divider_col),
-        );
-
-        let bottom_toolbar = ctx.ui.mount_surface(
-            body_root,
-            SurfaceRole::FlatRow,
-            LayoutStyle::default()
-                .row()
-                .width_percent(1.0)
-                .height(px(BOTTOM_TOOLBAR_HEIGHT))
-                .flex_shrink(0.0)
-                .padding(LogicalEdges::xy(px(8.0), px(0.0)))
-                .align_center()
-                .justify_between()
-                .gap(px(8.0), px(0.0))
-                .overflow_hidden(),
-        );
-        let bottom_left = ctx.ui.mount_box(
-            bottom_toolbar,
-            LayoutStyle::default()
-                .row()
-                .align_center()
-                .gap(px(4.0), px(0.0))
-                .min_width(px(0.0))
-                .overflow_hidden(),
-            VisualStyle::default(),
-        );
-        let bottom_right = ctx.ui.mount_box(
-            bottom_toolbar,
-            LayoutStyle::default()
-                .row()
-                .align_center()
-                .flex_shrink(0.0)
-                .gap(px(4.0), px(0.0)),
-            VisualStyle::default(),
-        );
-
-        let overlay = PersistentChartOverlay::mount(
-            &mut ctx.ui,
-            panes_stack,
-            xaxis_row,
-            &ctx.host.language,
-            Rc::clone(&splitter_events),
-            Rc::clone(&pane_events),
-        );
-
-        let has_candles = Rc::new(Cell::new(false));
-        for slot in 0..MAX_PANES {
-            wire_pane_plot_events(
-                &mut ctx.ui,
-                slot,
-                overlay.pane_plot_node(slot),
-                Rc::clone(&actions),
-                Rc::clone(&has_candles),
-            );
-            wire_pane_yaxis_events(
-                &mut ctx.ui,
-                slot,
-                overlay.pane_yaxis_node(slot),
-                Rc::clone(&actions),
-            );
-        }
-        wire_xaxis_events(&mut ctx.ui, xaxis_row, Rc::clone(&actions));
-
-        let vp = ctx.ui.window.viewport();
-        let est_plot_w = (vp.width.value() - Y_AXIS_WIDTH - 24.0).max(200.0);
-        let est_stack_h =
-            (vp.height.value() - TOP_TOOLBAR_HEIGHT - BOTTOM_TOOLBAR_HEIGHT - X_AXIS_HEIGHT - 40.0)
-                .max(160.0);
-
-        let channel = WidgetChannel::new(256, ctx.host.dispatcher.clone());
-        let streams = StreamScope::new(ctx.host.runtime.clone());
-        let rpc = KeyedRpcRunner::new(ctx.host.runtime.clone(), ctx.host.dispatcher.clone());
-
-        Self {
-            body_root,
-            top_toolbar,
-            top_right,
-            top_divider,
-            panes_stack,
-            xaxis_divider,
-            xaxis_row,
-            corner_divider,
-            chart_status_overlay,
-            bottom_divider,
-            bottom_toolbar,
-            bottom_left,
-            bottom_right,
-            goto_btn: None,
-            latest_btn: None,
-            style_select_node: None,
-            top_toolbar_dom,
-            overlay,
-            goto_popover: None,
-            indicator_modal: None,
-            last_modal_kind: IndicatorKind::Ma,
-            has_candles,
-            actions,
-            modal_actions,
-            goto_actions,
-            splitter_events,
-            pane_events,
-            channel,
-            streams,
-            rpc,
-            last_host_catalog_generation: ctx.host.catalog.generation(),
-            last_reader_catalog_generation: current_reader_generation(ctx),
-            active_selection: None,
-            active_listing_info: None,
-            supports_candle_fusion: false,
-            price_decimals: 2,
-            quantity_decimals: 2,
-            supported_timeframes: vec![TimeFrame::Minute1],
-            supported_adjustments: vec![Adjustment::None],
-            store: CandleStore::default(),
-            indicators: IndicatorEngine::default(),
-            viewport: ChartViewport::default(),
-            scratch: SceneScratch::default(),
-            live_anim: LiveBarAnimator::default(),
-            main_base_cache: None,
-            last_layout: PaneLayout::default(),
-            last_transforms: [None; MAX_PANES],
-            last_visible_start: 0,
-            last_lod_active: false,
-            last_rendered_bars: 0,
-            base_chart_builds: 0,
-            pane_chart_builds: 0,
-            live_chart_builds: 0,
-            hover_state: None,
-            last_legend_index: None,
-            drag_state: None,
-            last_plot_w: est_plot_w,
-            last_stack_h: est_stack_h,
-            last_custom_x_shown: false,
-            last_go_to_latest_shown: false,
-            history_exhausted: false,
-            oldest_requested_before: None,
-            pending_anchor_target: None,
-            feed_status: FeedStatus::Disconnected,
-            waiting_reason: None,
-            last_error: None,
-            stream_closed_reason: None,
-            countdown_active: false,
-            last_ticker_received_at: None,
-            tabs_dirty: false,
-        }
     }
 }
 
@@ -1982,7 +1684,7 @@ impl InstrumentTabBehavior for CandlestickBody {
                             cd.as_deref(),
                         );
                         self.live_chart_builds = self.live_chart_builds.wrapping_add(1);
-                        LIVE_CHART_BUILD_COUNTER.fetch_add(1, Ordering::Relaxed);
+                        LIVE_CHART_BUILD_COUNTER.with(|c| c.set(c.get().wrapping_add(1)));
                         if !dirty_panes.is_empty() {
                             self.render_panes_with_visual(
                                 active_tab,
@@ -2093,6 +1795,321 @@ impl InstrumentTabBehavior for CandlestickBody {
 }
 
 impl CandlestickBody {
+    fn mount_view(body_slot: NodeId, ctx: &mut WidgetContext<'_>) -> Self {
+        let actions: Rc<RefCell<Vec<UiAction>>> = Rc::new(RefCell::new(Vec::new()));
+        let modal_actions: Rc<RefCell<Vec<IndicatorModalAction>>> =
+            Rc::new(RefCell::new(Vec::new()));
+        let goto_actions: Rc<RefCell<Vec<GoToAction>>> = Rc::new(RefCell::new(Vec::new()));
+        let splitter_events: Rc<RefCell<Vec<SplitterEvent>>> = Rc::new(RefCell::new(Vec::new()));
+        let pane_events: Rc<RefCell<Vec<PaneOverlayEvent>>> = Rc::new(RefCell::new(Vec::new()));
+        let divider_col = ctx.ui.theme.palette.divider;
+
+        let body_root = ctx.ui.mount_box(
+            body_slot,
+            LayoutStyle::default()
+                .column()
+                .fill()
+                .min_size(px(0.0), px(0.0))
+                .overflow_hidden(),
+            VisualStyle::default(),
+        );
+
+        let top_toolbar = ctx.ui.mount_surface(
+            body_root,
+            SurfaceRole::FlatRow,
+            LayoutStyle::default()
+                .row()
+                .width_percent(1.0)
+                .min_width(px(0.0))
+                .height(px(TOP_TOOLBAR_HEIGHT))
+                .flex_shrink(0.0)
+                .padding(LogicalEdges::xy(px(8.0), px(0.0)))
+                .align_center()
+                .justify_between()
+                .gap(px(8.0), px(0.0))
+                .overflow_hidden(),
+        );
+        let top_left = ctx.ui.mount_box(
+            top_toolbar,
+            LayoutStyle::default()
+                .row()
+                .flex_grow(1.0)
+                .flex_shrink(1.0)
+                .flex_basis(px(0.0))
+                .min_width(px(0.0))
+                .height_percent(1.0)
+                .align_center()
+                .gap(px(8.0), px(0.0))
+                .overflow_hidden(),
+            VisualStyle::default(),
+        );
+        let top_right = ctx.ui.mount_box(
+            top_toolbar,
+            LayoutStyle::default()
+                .row()
+                .align_center()
+                .flex_shrink(0.0)
+                .gap(px(6.0), px(0.0)),
+            VisualStyle::default(),
+        );
+        let top_toolbar_dom = TopToolbarDom::mount(&mut ctx.ui, top_left);
+
+        let top_divider = ctx.ui.mount_box(
+            body_root,
+            LayoutStyle::default()
+                .width_percent(1.0)
+                .height(px(1.0))
+                .flex_shrink(0.0),
+            VisualStyle::default().with_background(divider_col),
+        );
+
+        let chart_region = ctx.ui.mount_box(
+            body_root,
+            LayoutStyle::default()
+                .column()
+                .flex_grow(1.0)
+                .width_percent(1.0)
+                .min_size(px(0.0), px(0.0))
+                .relative()
+                .overflow_hidden(),
+            VisualStyle::default(),
+        );
+
+        let panes_stack = ctx.ui.mount_box(
+            chart_region,
+            LayoutStyle::default()
+                .column()
+                .flex_grow(1.0)
+                .width_percent(1.0)
+                .min_size(px(0.0), px(0.0))
+                .gap(px(0.0), px(PANE_GAP_PX))
+                .relative()
+                .overflow_hidden(),
+            VisualStyle::default(),
+        );
+
+        let xaxis_divider = ctx.ui.mount_box(
+            chart_region,
+            LayoutStyle::default()
+                .width_percent(1.0)
+                .height(px(1.0))
+                .flex_shrink(0.0),
+            VisualStyle::default().with_background(divider_col),
+        );
+
+        let xaxis_and_corner = ctx.ui.mount_box(
+            chart_region,
+            LayoutStyle::default()
+                .row()
+                .width_percent(1.0)
+                .height(px(X_AXIS_HEIGHT))
+                .flex_shrink(0.0)
+                .overflow_hidden(),
+            VisualStyle::default(),
+        );
+
+        let xaxis_row = ctx.ui.mount_box(
+            xaxis_and_corner,
+            LayoutStyle::default()
+                .row()
+                .flex_grow(1.0)
+                .height_percent(1.0)
+                .min_width(px(0.0))
+                .relative()
+                .overflow_hidden(),
+            VisualStyle::default(),
+        );
+        ctx.ui.set_cursor(xaxis_row, Cursor::ResizeEw);
+
+        let corner_divider = ctx.ui.mount_box(
+            xaxis_and_corner,
+            LayoutStyle::default()
+                .width(px(1.0))
+                .height_percent(1.0)
+                .flex_shrink(0.0),
+            VisualStyle::default().with_background(divider_col),
+        );
+
+        let _axis_corner = ctx.ui.mount_box(
+            xaxis_and_corner,
+            LayoutStyle::default()
+                .width(px(Y_AXIS_WIDTH))
+                .height_percent(1.0)
+                .flex_shrink(0.0)
+                .overflow_hidden(),
+            VisualStyle::default(),
+        );
+
+        let chart_status_overlay = ctx.ui.mount_box(
+            chart_region,
+            LayoutStyle::default()
+                .column()
+                .absolute()
+                .inset_all(px(0.0))
+                .align_center()
+                .justify_center()
+                .padding(LogicalEdges::all(px(16.0)))
+                .gap(px(0.0), px(10.0))
+                .display_none(),
+            VisualStyle::default(),
+        );
+        ctx.ui
+            .set_local_layer(chart_status_overlay, LocalLayer::Hud);
+
+        let bottom_divider = ctx.ui.mount_box(
+            body_root,
+            LayoutStyle::default()
+                .width_percent(1.0)
+                .height(px(1.0))
+                .flex_shrink(0.0),
+            VisualStyle::default().with_background(divider_col),
+        );
+
+        let bottom_toolbar = ctx.ui.mount_surface(
+            body_root,
+            SurfaceRole::FlatRow,
+            LayoutStyle::default()
+                .row()
+                .width_percent(1.0)
+                .height(px(BOTTOM_TOOLBAR_HEIGHT))
+                .flex_shrink(0.0)
+                .padding(LogicalEdges::xy(px(8.0), px(0.0)))
+                .align_center()
+                .justify_between()
+                .gap(px(8.0), px(0.0))
+                .overflow_hidden(),
+        );
+        let bottom_left = ctx.ui.mount_box(
+            bottom_toolbar,
+            LayoutStyle::default()
+                .row()
+                .align_center()
+                .gap(px(4.0), px(0.0))
+                .min_width(px(0.0))
+                .overflow_hidden(),
+            VisualStyle::default(),
+        );
+        let bottom_right = ctx.ui.mount_box(
+            bottom_toolbar,
+            LayoutStyle::default()
+                .row()
+                .align_center()
+                .flex_shrink(0.0)
+                .gap(px(4.0), px(0.0)),
+            VisualStyle::default(),
+        );
+
+        let overlay = PersistentChartOverlay::mount(
+            &mut ctx.ui,
+            panes_stack,
+            xaxis_row,
+            &ctx.host.language,
+            Rc::clone(&splitter_events),
+            Rc::clone(&pane_events),
+        );
+
+        let has_candles = Rc::new(Cell::new(false));
+        for slot in 0..MAX_PANES {
+            wire_pane_plot_events(
+                &mut ctx.ui,
+                slot,
+                overlay.pane_plot_node(slot),
+                Rc::clone(&actions),
+                Rc::clone(&has_candles),
+            );
+            wire_pane_yaxis_events(
+                &mut ctx.ui,
+                slot,
+                overlay.pane_yaxis_node(slot),
+                Rc::clone(&actions),
+            );
+        }
+        wire_xaxis_events(&mut ctx.ui, xaxis_row, Rc::clone(&actions));
+
+        let vp = ctx.ui.window.viewport();
+        let est_plot_w = (vp.width.value() - Y_AXIS_WIDTH - 24.0).max(200.0);
+        let est_stack_h =
+            (vp.height.value() - TOP_TOOLBAR_HEIGHT - BOTTOM_TOOLBAR_HEIGHT - X_AXIS_HEIGHT - 40.0)
+                .max(160.0);
+
+        let channel = WidgetChannel::new(256, ctx.host.dispatcher.clone());
+        let streams = StreamScope::new(ctx.host.runtime.clone());
+        let rpc = KeyedRpcRunner::new(ctx.host.runtime.clone(), ctx.host.dispatcher.clone());
+
+        Self {
+            body_root,
+            top_toolbar,
+            top_right,
+            top_divider,
+            panes_stack,
+            xaxis_divider,
+            xaxis_row,
+            corner_divider,
+            chart_status_overlay,
+            bottom_divider,
+            bottom_toolbar,
+            bottom_left,
+            bottom_right,
+            goto_btn: None,
+            latest_btn: None,
+            style_select_node: None,
+            top_toolbar_dom,
+            overlay,
+            goto_popover: None,
+            indicator_modal: None,
+            last_modal_kind: IndicatorKind::Ma,
+            has_candles,
+            actions,
+            modal_actions,
+            goto_actions,
+            splitter_events,
+            pane_events,
+            channel,
+            streams,
+            rpc,
+            last_host_catalog_generation: ctx.host.catalog.generation(),
+            last_reader_catalog_generation: current_reader_generation(ctx),
+            active_selection: None,
+            active_listing_info: None,
+            supports_candle_fusion: false,
+            price_decimals: 2,
+            quantity_decimals: 2,
+            supported_timeframes: vec![TimeFrame::Minute1],
+            supported_adjustments: vec![Adjustment::None],
+            store: CandleStore::default(),
+            indicators: IndicatorEngine::default(),
+            viewport: ChartViewport::default(),
+            scratch: SceneScratch::default(),
+            live_anim: LiveBarAnimator::default(),
+            main_base_cache: None,
+            last_layout: PaneLayout::default(),
+            last_transforms: [None; MAX_PANES],
+            last_visible_start: 0,
+            last_lod_active: false,
+            last_rendered_bars: 0,
+            base_chart_builds: 0,
+            pane_chart_builds: 0,
+            live_chart_builds: 0,
+            hover_state: None,
+            last_legend_index: None,
+            drag_state: None,
+            last_plot_w: est_plot_w,
+            last_stack_h: est_stack_h,
+            last_custom_x_shown: false,
+            last_go_to_latest_shown: false,
+            history_exhausted: false,
+            oldest_requested_before: None,
+            pending_anchor_target: None,
+            feed_status: FeedStatus::Disconnected,
+            waiting_reason: None,
+            last_error: None,
+            stream_closed_reason: None,
+            countdown_active: false,
+            last_ticker_received_at: None,
+            tabs_dirty: false,
+        }
+    }
+
     fn stop_network(&mut self) {
         self.streams.stop_all();
         self.rpc.cancel_all();
@@ -3373,8 +3390,9 @@ impl CandlestickBody {
             self.pane_chart_builds = self
                 .pane_chart_builds
                 .wrapping_add(output.rebuilt_panes as u64);
-            BASE_CHART_BUILD_COUNTER.fetch_add(1, Ordering::Relaxed);
-            PANE_CHART_BUILD_COUNTER.fetch_add(output.rebuilt_panes as u64, Ordering::Relaxed);
+            BASE_CHART_BUILD_COUNTER.with(|c| c.set(c.get().wrapping_add(1)));
+            PANE_CHART_BUILD_COUNTER
+                .with(|c| c.set(c.get().wrapping_add(output.rebuilt_panes as u64)));
         }
 
         if let Some(cache) = output.main_base_cache {

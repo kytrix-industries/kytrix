@@ -16,10 +16,10 @@ use ui::{
     tree::NodeId,
 };
 
-use super::{ActionQueue, SettingsAction, SettingsContext, SettingsEvent, push_action};
+use super::modal::{ActionQueue, SettingsAction, SettingsContext, SettingsEvent, push_action};
 use crate::{
     brand::{mount_brand_symbol, mount_brand_wordmark},
-    updater::UpdaterPhase,
+    updater::controller::UpdaterPhase,
 };
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -46,7 +46,7 @@ pub(super) fn apply_action(
 fn phase_status(
     phase: &UpdaterPhase,
     pkg_version: &str,
-    tr: &i18n::Translate,
+    tr: &i18n::translate::Translate,
 ) -> (SmolStr, BadgeTone, bool) {
     match phase {
         UpdaterPhase::Idle => (format_smolstr!("v{pkg_version}"), BadgeTone::Neutral, false),

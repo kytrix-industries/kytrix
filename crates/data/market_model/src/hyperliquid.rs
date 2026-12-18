@@ -1,4 +1,4 @@
-use data_core::{Decimal, EvmAddress, UnixMillis};
+use data_core::{address::EvmAddress, decimal::Decimal, time::UnixMillis};
 use smol_str::SmolStr;
 
 use crate::{

@@ -1,13 +1,15 @@
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use ahash::{AHashMap, AHashSet};
-use data_core::{Decimal, UnixMillis};
+use data_core::{decimal::Decimal, time::UnixMillis};
 use market_model::{
-    Candle, HYPERLIQUID_CORE_PERP, HYPERLIQUID_CORE_SPOT, Instrument, ListingInfo, ListingKey,
-    ListingStatus, MarketError, MarketTrade, OrderBookLevel, PredictionCategory, QuantityKind,
-    ScopeDescriptor, Ticker, VenueId, VenueRoute,
+    error::MarketError,
+    instrument::{Instrument, ListingInfo, ListingKey, ListingStatus, QuantityKind},
+    market::{Candle, MarketTrade, OrderBookLevel, Ticker},
+    prediction::PredictionCategory,
+    venue::{HYPERLIQUID_CORE_PERP, HYPERLIQUID_CORE_SPOT, ScopeDescriptor, VenueId, VenueRoute},
 };
-use market_runtime::{LoadedCatalog, VenueContext};
+use market_runtime::adapter::{LoadedCatalog, VenueContext};
 use smol_str::{SmolStr, format_smolstr};
 use tokio_util::sync::CancellationToken;
 
@@ -338,7 +340,7 @@ fn populate_perp_catalog(
     meta: &WirePerpMeta,
     route: &VenueRoute,
     dex: Option<&str>,
-    capabilities: market_model::CapabilitySet,
+    capabilities: market_model::venue::CapabilitySet,
     listings: &mut Vec<ListingInfo>,
     index: &mut CatalogIndex,
 ) {

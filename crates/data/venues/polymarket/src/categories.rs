@@ -1,12 +1,12 @@
-use market_model::{MarketError, PredictionCategory};
+use market_model::{error::MarketError, prediction::PredictionCategory};
 use smol_str::{SmolStr, format_smolstr};
 
 use crate::gamma::GammaTagDto;
 
 pub(crate) struct CategorySpec {
-    pub(crate) key: &'static str,
-    pub(crate) label: &'static str,
-    pub(crate) tag_id: &'static str,
+    pub key: &'static str,
+    pub label: &'static str,
+    pub tag_id: &'static str,
 }
 
 const CATEGORIES: [CategorySpec; 8] = [

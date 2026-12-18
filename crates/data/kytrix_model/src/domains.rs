@@ -1,6 +1,6 @@
 use std::{cmp::Ordering, collections::BTreeMap};
 
-use data_core::UnixMillis;
+use data_core::time::UnixMillis;
 use serde::{Deserialize, Serialize};
 use smol_str::SmolStr;
 

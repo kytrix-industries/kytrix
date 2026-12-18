@@ -1,12 +1,15 @@
 use std::hint::black_box;
 
 use criterion::{Criterion, criterion_group, criterion_main};
-use data_core::{Decimal, UnixMillis};
-use market_model::{MarketTrade, QuantityKind, TradeSide};
+use data_core::{decimal::Decimal, time::UnixMillis};
+use market_model::{
+    instrument::QuantityKind,
+    market::{MarketTrade, TradeSide},
+};
 use smol_str::SmolStr;
 use time::UtcOffset;
 use widget_market_trades::{
-    MinNotionalFilter,
+    config::MinNotionalFilter,
     engine::{
         DisplayRow, ListingDisplayMeta, ListingPrecision, MAX_RAW_TRADES, QuantityUnitLabel,
         StreamLane, TradeEngine, format_trade_time_ms,

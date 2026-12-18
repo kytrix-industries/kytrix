@@ -1,11 +1,10 @@
 use std::{
-    cell::RefCell,
+    cell::{Cell, RefCell},
     marker::PhantomData,
     rc::Rc,
-    sync::atomic::{AtomicU64, Ordering},
 };
 
-use market_model::StatisticsTimeFrame;
+use market_model::market::StatisticsTimeFrame;
 use smol_str::{SmolStr, format_smolstr};
 use ui::{
     animation::PropertyKind,
@@ -28,11 +27,11 @@ use ui::{
     theme::{ControlSize, SurfaceRole, TextRole, Theme, blend_over},
     tree::NodeId,
 };
-use widget::prelude::{LanguageState, WidgetContext};
+use widget::{contract::WidgetContext, services::LanguageState};
 
 use crate::{
     config::{StatisticsViewMode, TIMEFRAMES},
-    metrics::{BuiltBaseScene, HoverFrameData, HudSnapshot, MAX_HUD_TOKENS, YAxisGeometry},
+    metrics::common::{BuiltBaseScene, HoverFrameData, HudSnapshot, MAX_HUD_TOKENS, YAxisGeometry},
     model::format_countdown,
     sync::StatisticsError,
     widget::PerpetualMetric,
@@ -53,7 +52,9 @@ const PILL_HEIGHT_PX: f32 = 20.0;
 const BADGE_HEIGHT_PX: f32 = 20.0;
 const Y_TICK_HEIGHT_PX: f32 = 15.0;
 
-pub(crate) static TOOLBAR_REBUILD_COUNTER: AtomicU64 = AtomicU64::new(0);
+thread_local! {
+    pub(crate) static TOOLBAR_REBUILD_COUNTER: Cell<u64> = const { Cell::new(0) };
+}
 
 #[derive(Clone, Copy, Debug)]
 pub enum ViewAction {
@@ -167,7 +168,7 @@ pub struct StatsView<M: PerpetualMetric> {
     chart_status_overlay: NodeId,
     last_status_overlay: StatusOverlayKind,
 
-    last_locale: i18n::Locale,
+    last_locale: i18n::locale::Locale,
     toolbar_rebuilds: u64,
     actions: Rc<RefCell<Vec<ViewAction>>>,
     _metric: PhantomData<fn() -> M>,
@@ -1011,7 +1012,7 @@ impl<M: PerpetualMetric> StatsView<M> {
         if lang.current() != self.last_locale {
             self.last_locale = lang.current();
             self.toolbar_rebuilds = self.toolbar_rebuilds.wrapping_add(1);
-            TOOLBAR_REBUILD_COUNTER.fetch_add(1, Ordering::Relaxed);
+            TOOLBAR_REBUILD_COUNTER.with(|c| c.set(c.get().wrapping_add(1)));
 
             ctx.clear_children(self.mode_seg_slot);
             self.mode_seg = mount_mode_segmented::<M>(
@@ -1499,7 +1500,7 @@ impl<M: PerpetualMetric> StatsView<M> {
     fn sync_x_ticks(
         &mut self,
         window: &mut Window,
-        x_ticks: &[crate::metrics::XTick],
+        x_ticks: &[crate::metrics::common::XTick],
         canvas_w: f32,
     ) {
         let mut used = 0usize;

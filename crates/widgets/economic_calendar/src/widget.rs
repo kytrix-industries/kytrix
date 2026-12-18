@@ -1,7 +1,7 @@
 use std::{cell::RefCell, rc::Rc, sync::Arc, time::Instant};
 
-use i18n::Locale;
-use kytrix_model::KytrixDataSource;
+use i18n::locale::Locale;
+use kytrix_model::ports::KytrixDataSource;
 use smol_str::SmolStr;
 use time::UtcOffset;
 use ui::{
@@ -10,7 +10,15 @@ use ui::{
     math::{LogicalSize, px},
     tree::NodeId,
 };
-use widget::prelude::*;
+use widget::{
+    contract::{Widget, WidgetContext, WidgetInit},
+    descriptor::{WidgetCategory, WidgetDescriptor},
+    header::mount_trailing_header,
+    identity::WidgetId,
+    persistence::WidgetConfig,
+    services::LanguageState,
+    status::WidgetStatusState,
+};
 
 use crate::{
     config::EconomicCalendarConfig,

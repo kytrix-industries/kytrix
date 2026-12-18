@@ -1,6 +1,6 @@
 use std::{io, path::PathBuf};
 
-use data_core::LocalizedError;
+use data_core::error::LocalizedError;
 use smol_str::SmolStr;
 use thiserror::Error;
 

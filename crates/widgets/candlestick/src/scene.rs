@@ -1,4 +1,4 @@
-use market_model::TimeFrame;
+use market_model::market::TimeFrame;
 use smol_str::SmolStr;
 use time::UtcOffset;
 use ui::{

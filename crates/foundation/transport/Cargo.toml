@@ -8,7 +8,6 @@ edition.workspace = true
 ahash.workspace = true
 arc-swap.workspace = true
 bytes.workspace = true
-dashmap.workspace = true
 futures.workspace = true
 http.workspace = true
 log.workspace = true
@@ -47,3 +46,7 @@ boa_engine.workspace = true
 [dev-dependencies]
 hyper = { workspace = true, features = ["http1", "server"] }
 hyper-util = { workspace = true, features = ["tokio"] }
+proptest.workspace = true
+
+[lints]
+workspace = true

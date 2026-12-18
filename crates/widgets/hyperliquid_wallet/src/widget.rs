@@ -1,8 +1,8 @@
 use std::{cell::RefCell, rc::Rc, sync::Arc};
 
 use ahash::AHashMap;
-use data_core::{Decimal, EvmAddress};
-use market_model::{CatalogReader, HyperliquidWalletSource};
+use data_core::{address::EvmAddress, decimal::Decimal};
+use market_model::ports::{CatalogReader, HyperliquidWalletSource};
 use smol_str::{SmolStr, format_smolstr};
 use time::UtcOffset;
 use ui::{
@@ -25,7 +25,15 @@ use ui::{
     theme::{ControlSize, SurfaceRole, TextRole},
     tree::{FocusPolicy, NodeId},
 };
-use widget::prelude::*;
+use widget::{
+    contract::{Widget, WidgetContext, WidgetInit},
+    descriptor::{InstrumentRole, WidgetCategory, WidgetDescriptor},
+    header::mount_trailing_header,
+    identity::WidgetId,
+    persistence::WidgetConfig,
+    services::LanguageState,
+    status::{LocalizedText, NoticeSpec, WidgetStatusState},
+};
 
 use crate::{
     config::{HyperliquidWalletConfig, sanitize_addresses, validate_add_address},

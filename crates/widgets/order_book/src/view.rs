@@ -3,7 +3,7 @@ use std::{
     rc::Rc,
 };
 
-use data_core::{Decimal, format_decimal_places};
+use data_core::decimal::{Decimal, format_decimal_places};
 use i18n::t;
 use smol_str::{SmolStr, format_smolstr};
 use ui::{
@@ -157,7 +157,7 @@ struct ToolbarSignature {
     active_step: Option<Decimal>,
     depth_ladder: DepthLadder,
     active_window: usize,
-    locale: i18n::Locale,
+    locale: i18n::locale::Locale,
 }
 
 pub struct OrderBookView {

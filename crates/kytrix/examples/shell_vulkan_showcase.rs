@@ -5,34 +5,54 @@ use std::{
     time::Duration,
 };
 
-use config::{ConfigHub, InMemorySecretStore, SecretStore};
+use config::{
+    hub::ConfigHub,
+    secret::{InMemorySecretStore, SecretStore},
+};
 use data_core::{
-    BoxFuture, Decimal, DownloadFailure, DownloadId, DownloadManager, DownloadRequest,
-    DownloadTask, ReleaseFetchError, ReleaseFetcher, ReleaseFormat, ReleaseManifest,
-    ReleasePlatformAsset, UnixMillis, WsConnectionMetrics, WsConnectionState, parse_decimal,
+    decimal::{Decimal, parse_decimal},
+    download::{
+        BoxFuture, DownloadFailure, DownloadId, DownloadManager, DownloadRequest, DownloadTask,
+        ReleaseFetchError, ReleaseFetcher, ReleaseFormat, ReleaseManifest, ReleasePlatformAsset,
+    },
+    time::UnixMillis,
+    ws_metrics::{WsConnectionMetrics, WsConnectionState},
 };
 use jiff::{Timestamp, tz::TimeZone};
 use kytrix::{
-    app::{ShellApp, ai_runtime::SwappableLocalTranslator, services::ShellServices},
+    app::{ai_runtime::SwappableLocalTranslator, services::ShellServices, shell::ShellApp},
     settings::search::SettingsPageId,
     updater::{
-        UpdaterController, current_platform_key,
+        controller::{UpdaterController, current_platform_key},
         install::{InstallError, InstallerBackend},
     },
 };
 use kytrix_model::{
-    AccountIdentity, AuthSessionState, EntitlementFeature, EntitlementValue, KytrixAuthService,
-    KytrixDataSource, MediaStore, NewsItem, NewsKind, PlanCode, SessionEntitlements, WalletKind,
-    test_support::FakeKytrixHub,
+    domains::{NewsItem, NewsKind},
+    memory::InMemoryKytrixHub,
+    ports::{KytrixAuthService, KytrixDataSource, MediaStore},
+    session::{
+        AccountIdentity, AuthSessionState, EntitlementFeature, EntitlementValue, PlanCode,
+        SessionEntitlements, WalletKind,
+    },
 };
 use market_model::{
-    BINANCE_SPOT, BINANCE_USD_M_PERP, Candle, CapabilityId, CapabilitySet, CatalogReader,
-    HYPERLIQUID_CORE_PERP, HyperliquidWalletSource, Instrument, InstrumentKind,
-    InstrumentSelection, ListingInfo, ListingKey, ListingStatus, MarketDataSource, OKX_SWAP,
-    OrderBookLevel, OrderBookSnapshot, POLYMARKET_PREDICT, PredictionCategory, PredictionEventCard,
-    PredictionEventRef, PredictionEventsPage, PredictionOptionSummary, QuantityKind,
-    ScopeDescriptor, VenueDirectory, VenueId, VenueLoadState, VenueRoute,
-    test_support::FakeMarketHub,
+    error::VenueLoadState,
+    instrument::{
+        Instrument, InstrumentKind, InstrumentSelection, ListingInfo, ListingKey, ListingStatus,
+        QuantityKind,
+    },
+    market::{Candle, OrderBookLevel, OrderBookSnapshot},
+    memory::InMemoryMarketHub,
+    ports::{CatalogReader, HyperliquidWalletSource, MarketDataSource, VenueDirectory},
+    prediction::{
+        PredictionCategory, PredictionEventCard, PredictionEventRef, PredictionEventsPage,
+        PredictionOptionSummary,
+    },
+    venue::{
+        BINANCE_SPOT, BINANCE_USD_M_PERP, CapabilityId, CapabilitySet, HYPERLIQUID_CORE_PERP,
+        OKX_SWAP, POLYMARKET_PREDICT, ScopeDescriptor, VenueId, VenueRoute,
+    },
 };
 use semver::Version;
 use smol_str::SmolStr;
@@ -495,7 +515,7 @@ fn main() {
         ConfigHub::open_at(cfg_path, Arc::clone(&secrets)).expect("config hub");
     let config = Arc::new(config_hub);
 
-    let market = Arc::new(FakeMarketHub::new());
+    let market = Arc::new(InMemoryMarketHub::new());
     let scopes = vec![
         ScopeDescriptor {
             route: binance_perp.clone(),
@@ -611,7 +631,7 @@ fn main() {
             .insert(VenueId::Polymarket, Ok(build_prediction_page()));
     }
 
-    let kytrix = Arc::new(FakeKytrixHub::new());
+    let kytrix = Arc::new(InMemoryKytrixHub::new());
     kytrix.set_session(AuthSessionState::SignedIn(AccountIdentity {
         user_id: SmolStr::new_static("usr_obsidian_01"),
         wallet_kind: WalletKind::Ethereum,

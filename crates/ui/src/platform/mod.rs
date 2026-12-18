@@ -1,4 +1,5 @@
 pub mod host;
+pub(crate) mod host_ffi;
 pub(crate) mod scroll;
 pub mod types;
 

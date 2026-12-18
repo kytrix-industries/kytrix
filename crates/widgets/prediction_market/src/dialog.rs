@@ -4,7 +4,10 @@ use std::{
 };
 
 use market_model::{
-    PredictionEventCard, PredictionEventRef, PredictionEventsPage, PredictionEventsQuery, VenueId,
+    prediction::{
+        PredictionEventCard, PredictionEventRef, PredictionEventsPage, PredictionEventsQuery,
+    },
+    venue::VenueId,
 };
 use smol_str::{SmolStr, format_smolstr};
 use ui::{

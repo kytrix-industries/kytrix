@@ -1,11 +1,11 @@
 use std::{sync::Arc, time::Duration};
 
-use data_core::{StreamCloseReason, StreamEvent, StreamState};
-use kytrix_model::KytrixDataSource;
+use data_core::stream::{StreamCloseReason, StreamEvent, StreamState};
+use kytrix_model::ports::KytrixDataSource;
 use tokio::{runtime::Handle, time::Instant as TokioInstant};
 use tokio_util::sync::CancellationToken;
 use ui::runtime::types::Dispatcher;
-use widget::prelude::{ChannelSender, StreamScope, WidgetChannel};
+use widget::async_bridge::{ChannelSender, StreamScope, WidgetChannel};
 
 use crate::model::{MAX_NEWS_ITEMS, NewsError, NewsFeed, NewsItem, NewsSnapshot};
 

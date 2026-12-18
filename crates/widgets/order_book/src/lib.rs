@@ -6,8 +6,3 @@ pub mod grouping;
 pub mod sync;
 pub mod view;
 pub mod widget;
-
-pub use crate::{
-    config::{OrderBookDisplayMode, OrderBookTabConfig},
-    widget::OrderBookWidget,
-};

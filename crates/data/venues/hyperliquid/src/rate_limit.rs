@@ -3,7 +3,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use market_model::MarketError;
+use market_model::error::MarketError;
 use parking_lot::Mutex;
 use tokio_util::sync::CancellationToken;
 

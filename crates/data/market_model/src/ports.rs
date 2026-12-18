@@ -1,6 +1,6 @@
 use std::sync::Arc;
 
-use data_core::{BoxFuture, DataStream, EvmAddress, UnixMillis};
+use data_core::{address::EvmAddress, download::BoxFuture, stream::DataStream, time::UnixMillis};
 use tokio::sync::watch;
 
 use crate::{

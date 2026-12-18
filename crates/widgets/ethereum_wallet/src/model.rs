@@ -1,16 +1,20 @@
 use std::{collections::VecDeque, sync::Arc};
 
 use ahash::AHashSet;
-use data_core::{EvmAddress, LocalizedError as _, StreamCloseReason};
+use data_core::{address::EvmAddress, error::LocalizedError as _, stream::StreamCloseReason};
 use kytrix_model::{
-    KytrixError, MutationUnknown, SessionEntitlements, WalletSelection, WalletSelectionsPage,
-    WalletTransfer, compare_wallet_selections,
+    domains::{WalletSelection, WalletSelectionsPage, WalletTransfer, compare_wallet_selections},
+    error::{KytrixError, MutationUnknown},
+    session::SessionEntitlements,
 };
 use smol_str::{SmolStr, format_smolstr};
 use thiserror::Error;
 use time::{OffsetDateTime, UtcOffset};
 use ui::kit::icon::IconName;
-use widget::prelude::{FailureSpec, LanguageState, LocalizedText, NoticeSpec};
+use widget::{
+    services::LanguageState,
+    status::{FailureSpec, LocalizedText, NoticeSpec},
+};
 
 pub const MAX_TRANSFERS: usize = 50;
 pub const ETHEREUM_WALLET_ENTITLEMENT_KEY: &str = "ethereum_wallet_monitoring";

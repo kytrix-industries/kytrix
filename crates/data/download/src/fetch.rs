@@ -4,7 +4,7 @@ use std::{
     sync::atomic::{AtomicU64, Ordering},
 };
 
-use data_core::{DownloadFailure, DownloadRequest};
+use data_core::download::{DownloadFailure, DownloadRequest};
 use http::{
     HeaderMap, HeaderValue, StatusCode,
     header::{ACCEPT_ENCODING, CONTENT_RANGE, IF_RANGE, RANGE},
@@ -17,7 +17,12 @@ use tokio::{
     io::{AsyncReadExt, AsyncWrite, AsyncWriteExt, BufWriter},
 };
 use tokio_util::sync::CancellationToken;
-use transport::{HttpProfile, HttpResponse, RouteKey, TransportError, TransportHub};
+use transport::{
+    error::TransportError,
+    http::{HttpProfile, HttpResponse},
+    hub::TransportHub,
+    proxy::router::RouteKey,
+};
 
 use crate::{
     partial::partial_path,

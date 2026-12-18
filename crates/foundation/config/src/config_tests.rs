@@ -1,38 +1,46 @@
 use std::{
+    collections::BTreeMap,
     error::Error as StdError,
     fs, io,
     path::{Path, PathBuf},
     sync::{
         Arc, Once,
-        atomic::{AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicUsize, Ordering},
     },
     time::Duration,
 };
 
 use ahash::{AHashMap, AHashSet};
-use i18n::Locale;
+use i18n::locale::Locale;
 use parking_lot::Mutex;
+use proptest::prelude::*;
 use serde::{Serialize, Serializer};
-use smol_str::{SmolStr, format_smolstr};
+use smol_str::SmolStr;
 use tempfile::TempDir;
 use time::UtcOffset;
 use tokio::runtime::{Builder, Handle};
 use zeroize::Zeroizing;
 
 use crate::{
-    AccountMeta, AccountWalletKind, AppConfig, BinanceSpotHttpOrigin, BinanceSpotWsOrigin,
-    ConfigError, ConfigHub, DEFAULT_KEYRING_SERVICE, DataTimeZone, DebouncedJsonStore,
-    DownloadSite, InMemorySecretStore, KeyringBackend, KeyringSecretStore, LongbridgeRegion,
-    MAX_SECRET_BYTES, MarketColorScheme, NamedProxyConfig, NetworkSettings, NetworkSnapshot,
-    OkxRegion, OsKeyringBackend, ProxyProtocol, ProxyRoute, RecoveryInfo, SecretError, SecretKey,
-    SecretStore, TranslationSettings, VenueSettings, VenuesSnapshot, cache_dir, config_dir,
-    config_file, default_models_dir, load_or_recover, paths, save_atomic,
-    secret::{map_delete_result, map_get_result, map_keyring_error},
-    storage::{allocate_backup_path, parent_dir, recover_corrupt_bytes},
-    workspaces_file,
+    error::{ConfigError, SecretError},
+    hub::{ConfigHub, NetworkSnapshot, VenuesSnapshot},
+    paths::{self, cache_dir, config_dir, config_file, default_models_dir, workspaces_file},
+    schema::{
+        AccountMeta, AccountWalletKind, AppConfig, BinanceSpotHttpOrigin, BinanceSpotWsOrigin,
+        DataTimeZone, DownloadSite, LongbridgeRegion, MarketColorScheme, NamedProxyConfig,
+        NetworkSettings, OkxRegion, ProxyProtocol, ProxyRoute, TranslationSettings, VenueSettings,
+    },
+    secret::{
+        DEFAULT_KEYRING_SERVICE, InMemorySecretStore, KeyringBackend, KeyringSecretStore,
+        MAX_SECRET_BYTES, SecretKey, SecretStore, map_delete_result, map_get_result,
+        map_keyring_error,
+    },
+    storage::{
+        DebouncedJsonStore, RecoveryInfo, allocate_backup_path, load_or_recover, parent_dir,
+        recover_corrupt_bytes, save_atomic,
+    },
 };
 
-static KEYRING_TEST_SEQ: AtomicU64 = AtomicU64::new(1);
 static LOGGER_INIT: Once = Once::new();
 
 struct TestLogger;
@@ -64,10 +72,6 @@ fn test_runtime() -> tokio::runtime::Runtime {
         .unwrap()
 }
 
-fn clone_value<T: Clone>(value: &T) -> T {
-    value.clone()
-}
-
 fn sample_proxy() -> NamedProxyConfig {
     NamedProxyConfig {
         protocol: ProxyProtocol::Http,
@@ -77,6 +81,15 @@ fn sample_proxy() -> NamedProxyConfig {
         has_password: true,
         resolve_dns_at_remote: false,
     }
+}
+
+fn dir_entry_names(dir: &Path) -> Vec<String> {
+    let mut names: Vec<String> = fs::read_dir(dir)
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+        .collect();
+    names.sort();
+    names
 }
 
 struct ToggleSerialize {
@@ -95,10 +108,65 @@ impl Serialize for ToggleSerialize {
     }
 }
 
+struct BlockingGate {
+    entered: std::sync::Condvar,
+    released: std::sync::Condvar,
+    finished: std::sync::Condvar,
+    state: std::sync::Mutex<(bool, bool, bool)>,
+}
+
+impl BlockingGate {
+    fn new() -> Self {
+        Self {
+            entered: std::sync::Condvar::new(),
+            released: std::sync::Condvar::new(),
+            finished: std::sync::Condvar::new(),
+            state: std::sync::Mutex::new((false, false, false)),
+        }
+    }
+
+    fn wait_until_entered(&self) {
+        let mut guard = self.state.lock().unwrap();
+        while !guard.0 {
+            guard = self.entered.wait(guard).unwrap();
+        }
+    }
+
+    fn release(&self) {
+        let mut guard = self.state.lock().unwrap();
+        guard.1 = true;
+        self.released.notify_all();
+    }
+
+    fn enter_and_block(&self) {
+        let mut guard = self.state.lock().unwrap();
+        guard.0 = true;
+        self.entered.notify_all();
+        while !guard.1 {
+            guard = self.released.wait(guard).unwrap();
+        }
+    }
+
+    fn mark_finished(&self) {
+        let mut guard = self.state.lock().unwrap();
+        guard.2 = true;
+        self.finished.notify_all();
+    }
+
+    fn wait_until_finished(&self) {
+        let mut guard = self.state.lock().unwrap();
+        while !guard.2 {
+            guard = self.finished.wait(guard).unwrap();
+        }
+    }
+}
+
 struct MockKeyringBackend {
     entries: Mutex<AHashMap<(SmolStr, SmolStr), Zeroizing<String>>>,
     fail_with: Mutex<Option<fn() -> SecretError>>,
     panic_on_call: Mutex<bool>,
+    gate: Mutex<Option<Arc<BlockingGate>>>,
+    calls: AtomicUsize,
 }
 
 impl MockKeyringBackend {
@@ -107,6 +175,8 @@ impl MockKeyringBackend {
             entries: Mutex::new(AHashMap::new()),
             fail_with: Mutex::new(None),
             panic_on_call: Mutex::new(false),
+            gate: Mutex::new(None),
+            calls: AtomicUsize::new(0),
         }
     }
 
@@ -118,22 +188,58 @@ impl MockKeyringBackend {
         *self.panic_on_call.lock() = value;
     }
 
-    fn check_fault(&self) -> Result<(), SecretError> {
+    fn set_gate(&self, gate: Option<Arc<BlockingGate>>) {
+        *self.gate.lock() = gate;
+    }
+
+    fn call_count(&self) -> usize {
+        self.calls.load(Ordering::SeqCst)
+    }
+
+    fn validate_and_gate(
+        &self,
+        service: &str,
+        account: &str,
+    ) -> Result<Option<Arc<BlockingGate>>, SecretError> {
+        self.calls.fetch_add(1, Ordering::SeqCst);
+        let gate = self.gate.lock().clone();
+        if let Some(gate_ref) = gate.as_ref() {
+            gate_ref.enter_and_block();
+        }
         if *self.panic_on_call.lock() {
             panic!("mock keyring panic");
         }
         if let Some(factory) = *self.fail_with.lock() {
             return Err(factory());
         }
-        Ok(())
+        if service.is_empty() || account.is_empty() {
+            return Err(SecretError::Io {
+                reason: SmolStr::new_static("empty keyring identifier"),
+            });
+        }
+        if account.bytes().any(|b| b.is_ascii_control() || b == b'/') {
+            return Err(SecretError::Io {
+                reason: SmolStr::new_static("invalid character in keyring account"),
+            });
+        }
+        if account.len() > 512 {
+            return Err(SecretError::Io {
+                reason: SmolStr::new_static("keyring account exceeds backend limit"),
+            });
+        }
+        Ok(gate)
     }
 }
 
 impl KeyringBackend for MockKeyringBackend {
     fn get(&self, service: &str, account: &str) -> Result<Option<Zeroizing<String>>, SecretError> {
-        self.check_fault()?;
+        let gate = self.validate_and_gate(service, account)?;
         let key = (SmolStr::new(service), SmolStr::new(account));
-        Ok(self.entries.lock().get(&key).cloned())
+        let value = self.entries.lock().get(&key).cloned();
+        if let Some(gate) = gate {
+            gate.mark_finished();
+        }
+        Ok(value)
     }
 
     fn set(
@@ -142,37 +248,222 @@ impl KeyringBackend for MockKeyringBackend {
         account: &str,
         secret: Zeroizing<String>,
     ) -> Result<(), SecretError> {
-        self.check_fault()?;
+        let gate = self.validate_and_gate(service, account)?;
         let key = (SmolStr::new(service), SmolStr::new(account));
         self.entries.lock().insert(key, secret);
+        if let Some(gate) = gate {
+            gate.mark_finished();
+        }
         Ok(())
     }
 
     fn delete(&self, service: &str, account: &str) -> Result<(), SecretError> {
-        self.check_fault()?;
+        let gate = self.validate_and_gate(service, account)?;
         let key = (SmolStr::new(service), SmolStr::new(account));
         self.entries.lock().remove(&key);
+        if let Some(gate) = gate {
+            gate.mark_finished();
+        }
         Ok(())
     }
 }
 
-struct KeyringCleanupGuard {
-    service: SmolStr,
-    accounts: Vec<SmolStr>,
+fn arb_locale() -> impl Strategy<Value = Locale> {
+    prop_oneof![Just(Locale::En), Just(Locale::ZhCn)]
 }
 
-impl Drop for KeyringCleanupGuard {
-    fn drop(&mut self) {
-        for account in &self.accounts {
-            if let Ok(entry) = keyring::Entry::new(self.service.as_str(), account.as_str()) {
-                let _ = entry.delete_credential();
+fn arb_market_color_scheme() -> impl Strategy<Value = MarketColorScheme> {
+    prop_oneof![
+        Just(MarketColorScheme::International),
+        Just(MarketColorScheme::Asia),
+    ]
+}
+
+fn arb_data_time_zone() -> impl Strategy<Value = DataTimeZone> {
+    (DataTimeZone::MIN_HOURS..=DataTimeZone::MAX_HOURS)
+        .prop_map(|hours| DataTimeZone::new(hours).unwrap())
+}
+
+fn arb_account_meta() -> impl Strategy<Value = AccountMeta> {
+    (
+        "[a-z0-9_-]{1,16}",
+        "[0-9a-zA-Z]{4,32}",
+        prop_oneof![
+            Just(AccountWalletKind::Ethereum),
+            Just(AccountWalletKind::Solana),
+        ],
+    )
+        .prop_map(|(user_id, wallet_address, wallet_kind)| AccountMeta {
+            user_id: SmolStr::new(user_id),
+            wallet_address: SmolStr::new(wallet_address),
+            wallet_kind,
+        })
+}
+
+fn arb_valid_proxy_name() -> impl Strategy<Value = SmolStr> {
+    "[A-Za-z0-9._-]{1,24}".prop_map(SmolStr::new)
+}
+
+fn arb_named_proxy() -> impl Strategy<Value = NamedProxyConfig> {
+    (
+        prop_oneof![Just(ProxyProtocol::Http), Just(ProxyProtocol::Socks5)],
+        "[a-z0-9.-]{1,24}",
+        1u16..=u16::MAX,
+        proptest::option::of("[a-zA-Z0-9_]{1,16}".prop_map(SmolStr::new)),
+        any::<bool>(),
+        any::<bool>(),
+    )
+        .prop_map(
+            |(protocol, host, port, username, has_password, resolve_dns_at_remote)| {
+                NamedProxyConfig {
+                    protocol,
+                    host: SmolStr::new(host),
+                    port,
+                    username,
+                    has_password,
+                    resolve_dns_at_remote,
+                }
+            },
+        )
+}
+
+fn arb_network_settings() -> impl Strategy<Value = NetworkSettings> {
+    (
+        prop::collection::btree_map(arb_valid_proxy_name(), arb_named_proxy(), 0..4),
+        prop::collection::vec("[a-z]{3,12}", 0..4),
+        0usize..8,
+        any::<bool>(),
+    )
+        .prop_map(|(proxies, override_keys, default_pick, prefer_system)| {
+            let names: Vec<SmolStr> = proxies.keys().cloned().collect();
+            let default_route = if !names.is_empty() && default_pick % 3 == 0 {
+                ProxyRoute::Named {
+                    name: names[default_pick % names.len()].clone(),
+                }
+            } else if prefer_system {
+                ProxyRoute::System
+            } else {
+                ProxyRoute::Direct
+            };
+            let mut route_overrides = BTreeMap::new();
+            for (idx, key) in override_keys.into_iter().enumerate() {
+                let route = if !names.is_empty() && idx.is_multiple_of(2) {
+                    ProxyRoute::Named {
+                        name: names[idx % names.len()].clone(),
+                    }
+                } else if idx % 3 == 1 {
+                    ProxyRoute::System
+                } else {
+                    ProxyRoute::Direct
+                };
+                route_overrides.insert(SmolStr::new(key), route);
             }
-        }
-    }
+            NetworkSettings {
+                proxies,
+                default_route,
+                route_overrides,
+            }
+        })
+}
+
+fn arb_venue_settings() -> impl Strategy<Value = VenueSettings> {
+    (
+        prop_oneof![
+            Just(BinanceSpotHttpOrigin::Api),
+            Just(BinanceSpotHttpOrigin::Api1),
+            Just(BinanceSpotHttpOrigin::Api2),
+            Just(BinanceSpotHttpOrigin::Api3),
+            Just(BinanceSpotHttpOrigin::Api4),
+        ],
+        prop_oneof![
+            Just(BinanceSpotWsOrigin::Port9443),
+            Just(BinanceSpotWsOrigin::Port443),
+        ],
+        prop_oneof![
+            Just(OkxRegion::Global),
+            Just(OkxRegion::UnitedStatesAustralia),
+            Just(OkxRegion::Europe),
+        ],
+        prop_oneof![
+            Just(LongbridgeRegion::Global),
+            Just(LongbridgeRegion::China)
+        ],
+        any::<bool>(),
+    )
+        .prop_map(
+            |(
+                binance_spot_http,
+                binance_spot_ws,
+                okx_region,
+                longbridge_region,
+                longbridge_has_credentials,
+            )| VenueSettings {
+                binance_spot_http,
+                binance_spot_ws,
+                okx_region,
+                longbridge_region,
+                longbridge_has_credentials,
+            },
+        )
+}
+
+fn arb_translation_settings() -> impl Strategy<Value = TranslationSettings> {
+    (
+        proptest::option::of("[a-z0-9_/.-]{1,24}".prop_map(PathBuf::from)),
+        proptest::option::of("[a-z0-9_-]{1,16}".prop_map(SmolStr::new)),
+        prop_oneof![
+            Just(DownloadSite::HuggingFace),
+            Just(DownloadSite::ModelScope),
+        ],
+    )
+        .prop_map(
+            |(model_directory, selected_model_id, download_site)| TranslationSettings {
+                model_directory,
+                selected_model_id,
+                download_site,
+            },
+        )
+}
+
+fn arb_app_config() -> impl Strategy<Value = AppConfig> {
+    (
+        arb_market_color_scheme(),
+        any::<bool>(),
+        arb_locale(),
+        arb_data_time_zone(),
+        proptest::option::of(arb_account_meta()),
+        proptest::option::of("[a-zA-Z0-9_-]{1,20}"),
+        arb_network_settings(),
+        arb_venue_settings(),
+        arb_translation_settings(),
+    )
+        .prop_map(
+            |(
+                market_color_scheme,
+                reduce_motion,
+                locale,
+                data_time_zone,
+                account,
+                avatar,
+                network,
+                venues,
+                translation,
+            )| AppConfig {
+                market_color_scheme,
+                reduce_motion,
+                locale,
+                data_time_zone,
+                account,
+                avatar,
+                network,
+                venues,
+                translation,
+            },
+        )
 }
 
 #[test]
-fn error_variants_display_debug_and_source() {
+fn error_variants_display_and_source() {
     let rt = test_runtime();
     let join_err = rt.block_on(async {
         rt.handle()
@@ -182,66 +473,99 @@ fn error_variants_display_debug_and_source() {
     });
 
     let secret_errors = [
-        SecretError::Unavailable {
-            reason: SmolStr::new_static("locked"),
-        },
-        SecretError::Io {
-            reason: SmolStr::new_static("pipe broken"),
-        },
-        SecretError::TooLarge {
-            actual: 5000,
-            limit: MAX_SECRET_BYTES,
-        },
-        SecretError::from(join_err),
+        (
+            SecretError::Unavailable {
+                reason: SmolStr::new_static("locked"),
+            },
+            "locked",
+            false,
+        ),
+        (
+            SecretError::Io {
+                reason: SmolStr::new_static("pipe broken"),
+            },
+            "pipe broken",
+            false,
+        ),
+        (
+            SecretError::TooLarge {
+                actual: 5000,
+                limit: MAX_SECRET_BYTES,
+            },
+            "5000",
+            false,
+        ),
+        (SecretError::from(join_err), "join", true),
     ];
 
-    for err in &secret_errors {
-        assert!(!err.to_string().is_empty());
-        assert!(!format!("{err:?}").is_empty());
+    for (err, expected_substr, has_source) in &secret_errors {
+        assert!(err.to_string().contains(expected_substr));
+        assert_eq!(err.source().is_some(), *has_source);
     }
-    assert!(secret_errors[0].source().is_none());
-    assert!(secret_errors[3].source().is_some());
 
     let json_err = serde_json::from_str::<AppConfig>("{").unwrap_err();
     let config_errors = [
-        ConfigError::Io {
-            path: PathBuf::from("a.json"),
-            source: io::Error::other("disk"),
-        },
-        ConfigError::from(json_err),
-        ConfigError::InvalidTimeZone { offset: 20 },
-        ConfigError::InvalidProxyName {
-            name: SmolStr::new_static("bad:name"),
-        },
-        ConfigError::EmptyProxyHost {
-            name: SmolStr::new_static("p"),
-        },
-        ConfigError::ZeroProxyPort {
-            name: SmolStr::new_static("p"),
-        },
-        ConfigError::UnknownProxy {
-            name: SmolStr::new_static("missing"),
-        },
-        ConfigError::ProxyInUse {
-            name: SmolStr::new_static("p"),
-            reference: SmolStr::new_static("default_route"),
-        },
-        ConfigError::from(SecretError::TooLarge {
-            actual: 5000,
-            limit: MAX_SECRET_BYTES,
-        }),
-        ConfigError::Closed,
+        (
+            ConfigError::Io {
+                path: PathBuf::from("a.json"),
+                source: io::Error::other("disk"),
+            },
+            "disk",
+            true,
+        ),
+        (ConfigError::from(json_err), "json", true),
+        (ConfigError::InvalidTimeZone { offset: 20 }, "20", false),
+        (
+            ConfigError::InvalidProxyName {
+                name: SmolStr::new_static("bad:name"),
+            },
+            "bad:name",
+            false,
+        ),
+        (
+            ConfigError::EmptyProxyHost {
+                name: SmolStr::new_static("p"),
+            },
+            "host cannot be empty",
+            false,
+        ),
+        (
+            ConfigError::ZeroProxyPort {
+                name: SmolStr::new_static("p"),
+            },
+            "port cannot be zero",
+            false,
+        ),
+        (
+            ConfigError::UnknownProxy {
+                name: SmolStr::new_static("missing"),
+            },
+            "missing",
+            false,
+        ),
+        (
+            ConfigError::ProxyInUse {
+                name: SmolStr::new_static("p"),
+                reference: SmolStr::new_static("default_route"),
+            },
+            "default_route",
+            false,
+        ),
+        (
+            ConfigError::from(SecretError::TooLarge {
+                actual: 5000,
+                limit: MAX_SECRET_BYTES,
+            }),
+            "5000",
+            true,
+        ),
+        (ConfigError::Closed, "closed", false),
     ];
 
-    for err in &config_errors {
-        assert!(!err.to_string().is_empty());
-        assert!(!format!("{err:?}").is_empty());
+    for (err, expected_substr, has_source) in &config_errors {
+        assert!(err.to_string().contains(expected_substr));
+        assert_eq!(err.source().is_some(), *has_source);
     }
-    assert!(config_errors[0].source().is_some());
-    assert!(config_errors[1].source().is_some());
-    assert!(config_errors[2].source().is_none());
-    assert!(config_errors[8].source().is_some());
-    assert!(config_errors[9].source().is_none());
 }
 
 #[test]
@@ -265,19 +589,16 @@ fn paths_helpers_and_fallback() {
 }
 
 #[test]
-fn schema_enums_time_zone_and_full_config_serde() {
+fn schema_time_zone_and_enum_variants_roundtrip() {
     assert_eq!(DataTimeZone::default(), DataTimeZone::UTC);
     assert_eq!(DataTimeZone::UTC.hours(), 0);
     assert_eq!(DataTimeZone::UTC.utc_offset(), UtcOffset::UTC);
     let tz_min = DataTimeZone::new(DataTimeZone::MIN_HOURS).unwrap();
     let tz_max = DataTimeZone::new(DataTimeZone::MAX_HOURS).unwrap();
     let tz_pos = DataTimeZone::new(8).unwrap();
-    assert_eq!(clone_value(&tz_pos), tz_pos);
-    assert_ne!(tz_min, tz_max);
     assert_eq!(tz_min.hours(), -12);
     assert_eq!(tz_max.hours(), 14);
     assert_eq!(tz_pos.utc_offset(), UtcOffset::from_hms(8, 0, 0).unwrap());
-    assert!(!format!("{tz_pos:?}").is_empty());
     assert!(matches!(
         DataTimeZone::new(-13),
         Err(ConfigError::InvalidTimeZone { offset: -13 })
@@ -294,12 +615,6 @@ fn schema_enums_time_zone_and_full_config_serde() {
     assert!(serde_json::from_str::<DataTimeZone>("-13").is_err());
     assert!(serde_json::from_str::<DataTimeZone>("\"utc\"").is_err());
 
-    assert_eq!(
-        clone_value(&AccountWalletKind::Ethereum),
-        AccountWalletKind::Ethereum
-    );
-    assert_ne!(AccountWalletKind::Ethereum, AccountWalletKind::Solana);
-    assert_eq!(format!("{:?}", AccountWalletKind::Solana), "Solana");
     for (variant, expected) in [
         (AccountWalletKind::Ethereum, "\"ethereum\""),
         (AccountWalletKind::Solana, "\"solana\""),
@@ -318,25 +633,12 @@ fn schema_enums_time_zone_and_full_config_serde() {
         wallet_address: SmolStr::new_static("0xabc"),
         wallet_kind: AccountWalletKind::Ethereum,
     };
-    let mut account_diff_user = clone_value(&account);
-    account_diff_user.user_id = SmolStr::new_static("u-2");
-    assert_ne!(account, account_diff_user);
-    let mut account_diff_addr = clone_value(&account);
-    account_diff_addr.wallet_address = SmolStr::new_static("0xdef");
-    assert_ne!(account, account_diff_addr);
-    let mut account_diff_kind = clone_value(&account);
-    account_diff_kind.wallet_kind = AccountWalletKind::Solana;
-    assert_ne!(account, account_diff_kind);
-    assert!(!format!("{account:?}").is_empty());
     let account_json = serde_json::to_string(&account).unwrap();
     assert_eq!(
         serde_json::from_str::<AccountMeta>(&account_json).unwrap(),
         account
     );
 
-    assert_eq!(clone_value(&ProxyProtocol::Http), ProxyProtocol::Http);
-    assert_ne!(ProxyProtocol::Http, ProxyProtocol::Socks5);
-    assert_eq!(format!("{:?}", ProxyProtocol::Socks5), "Socks5");
     for (variant, expected) in [
         (ProxyProtocol::Http, "\"http\""),
         (ProxyProtocol::Socks5, "\"socks5\""),
@@ -351,27 +653,6 @@ fn schema_enums_time_zone_and_full_config_serde() {
     assert!(serde_json::from_str::<ProxyProtocol>("\"socks4\"").is_err());
 
     let proxy = sample_proxy();
-    let proxy_clone = clone_value(&proxy);
-    assert_eq!(proxy, proxy_clone);
-    assert!(!format!("{proxy:?}").is_empty());
-    let mut p = clone_value(&proxy);
-    p.protocol = ProxyProtocol::Socks5;
-    assert_ne!(proxy, p);
-    let mut p = clone_value(&proxy);
-    p.host = SmolStr::new_static("10.0.0.1");
-    assert_ne!(proxy, p);
-    let mut p = clone_value(&proxy);
-    p.port = 1080;
-    assert_ne!(proxy, p);
-    let mut p = clone_value(&proxy);
-    p.username = None;
-    assert_ne!(proxy, p);
-    let mut p = clone_value(&proxy);
-    p.has_password = false;
-    assert_ne!(proxy, p);
-    let mut p = clone_value(&proxy);
-    p.resolve_dns_at_remote = true;
-    assert_ne!(proxy, p);
     let minimal_proxy: NamedProxyConfig =
         serde_json::from_str(r#"{"protocol":"socks5","host":"localhost","port":1080}"#).unwrap();
     assert_eq!(minimal_proxy.username, None);
@@ -385,21 +666,15 @@ fn schema_enums_time_zone_and_full_config_serde() {
     );
 
     assert_eq!(ProxyRoute::default(), ProxyRoute::Direct);
-    let named_a = ProxyRoute::Named {
-        name: SmolStr::new_static("a"),
-    };
-    let named_b = ProxyRoute::Named {
-        name: SmolStr::new_static("b"),
-    };
-    assert_eq!(clone_value(&named_a), named_a);
-    assert_ne!(named_a, named_b);
-    assert_ne!(ProxyRoute::Direct, ProxyRoute::System);
-    assert_ne!(ProxyRoute::System, named_a);
-    assert!(!format!("{named_a:?}").is_empty());
     for (route, expected) in [
         (ProxyRoute::Direct, r#"{"kind":"direct"}"#),
         (ProxyRoute::System, r#"{"kind":"system"}"#),
-        (named_a.clone(), r#"{"kind":"named","name":"a"}"#),
+        (
+            ProxyRoute::Named {
+                name: SmolStr::new_static("a"),
+            },
+            r#"{"kind":"named","name":"a"}"#,
+        ),
     ] {
         let raw = serde_json::to_string(&route).unwrap();
         assert_eq!(raw, expected);
@@ -408,12 +683,6 @@ fn schema_enums_time_zone_and_full_config_serde() {
     assert!(serde_json::from_str::<ProxyRoute>(r#"{"kind":"invalid"}"#).is_err());
 
     assert_eq!(BinanceSpotHttpOrigin::default(), BinanceSpotHttpOrigin::Api);
-    assert_eq!(
-        clone_value(&BinanceSpotHttpOrigin::Api1),
-        BinanceSpotHttpOrigin::Api1
-    );
-    assert_ne!(BinanceSpotHttpOrigin::Api, BinanceSpotHttpOrigin::Api4);
-    assert_eq!(format!("{:?}", BinanceSpotHttpOrigin::Api2), "Api2");
     for (origin, expected) in [
         (BinanceSpotHttpOrigin::Api, "https://api.binance.com"),
         (BinanceSpotHttpOrigin::Api1, "https://api1.binance.com"),
@@ -436,12 +705,6 @@ fn schema_enums_time_zone_and_full_config_serde() {
         BinanceSpotWsOrigin::default(),
         BinanceSpotWsOrigin::Port9443
     );
-    assert_eq!(
-        clone_value(&BinanceSpotWsOrigin::Port443),
-        BinanceSpotWsOrigin::Port443
-    );
-    assert_ne!(BinanceSpotWsOrigin::Port9443, BinanceSpotWsOrigin::Port443);
-    assert_eq!(format!("{:?}", BinanceSpotWsOrigin::Port443), "Port443");
     for (origin, expected) in [
         (
             BinanceSpotWsOrigin::Port9443,
@@ -461,9 +724,6 @@ fn schema_enums_time_zone_and_full_config_serde() {
     assert!(serde_json::from_str::<BinanceSpotWsOrigin>("\"wss://bad:1\"").is_err());
 
     assert_eq!(OkxRegion::default(), OkxRegion::Global);
-    assert_eq!(clone_value(&OkxRegion::Europe), OkxRegion::Europe);
-    assert_ne!(OkxRegion::Global, OkxRegion::UnitedStatesAustralia);
-    assert_eq!(format!("{:?}", OkxRegion::Europe), "Europe");
     for (region, expected) in [
         (OkxRegion::Global, "\"global\""),
         (OkxRegion::UnitedStatesAustralia, "\"us-au\""),
@@ -476,12 +736,6 @@ fn schema_enums_time_zone_and_full_config_serde() {
     assert!(serde_json::from_str::<OkxRegion>("\"jp\"").is_err());
 
     assert_eq!(LongbridgeRegion::default(), LongbridgeRegion::Global);
-    assert_eq!(
-        clone_value(&LongbridgeRegion::China),
-        LongbridgeRegion::China
-    );
-    assert_ne!(LongbridgeRegion::Global, LongbridgeRegion::China);
-    assert_eq!(format!("{:?}", LongbridgeRegion::China), "China");
     for (region, expected) in [
         (LongbridgeRegion::Global, "\"global\""),
         (LongbridgeRegion::China, "\"china\""),
@@ -495,32 +749,12 @@ fn schema_enums_time_zone_and_full_config_serde() {
     }
     assert!(serde_json::from_str::<LongbridgeRegion>("\"sg\"").is_err());
 
-    let venues_default: VenueSettings = serde_json::from_str("{}").unwrap();
-    assert_eq!(venues_default, VenueSettings::default());
-    assert!(!format!("{venues_default:?}").is_empty());
-    let mut v = clone_value(&venues_default);
-    v.binance_spot_http = BinanceSpotHttpOrigin::Api3;
-    assert_ne!(venues_default, v);
-    let mut v = clone_value(&venues_default);
-    v.binance_spot_ws = BinanceSpotWsOrigin::Port443;
-    assert_ne!(venues_default, v);
-    let mut v = clone_value(&venues_default);
-    v.okx_region = OkxRegion::Europe;
-    assert_ne!(venues_default, v);
-    let mut v = clone_value(&venues_default);
-    v.longbridge_region = LongbridgeRegion::China;
-    assert_ne!(venues_default, v);
-    let mut v = clone_value(&venues_default);
-    v.longbridge_has_credentials = true;
-    assert_ne!(venues_default, v);
+    assert_eq!(
+        serde_json::from_str::<VenueSettings>("{}").unwrap(),
+        VenueSettings::default()
+    );
 
     assert_eq!(DownloadSite::default(), DownloadSite::HuggingFace);
-    assert_eq!(
-        clone_value(&DownloadSite::ModelScope),
-        DownloadSite::ModelScope
-    );
-    assert_ne!(DownloadSite::HuggingFace, DownloadSite::ModelScope);
-    assert_eq!(format!("{:?}", DownloadSite::ModelScope), "ModelScope");
     for (site, expected) in [
         (DownloadSite::HuggingFace, "\"hugging_face\""),
         (DownloadSite::ModelScope, "\"model_scope\""),
@@ -531,49 +765,28 @@ fn schema_enums_time_zone_and_full_config_serde() {
     }
     assert!(serde_json::from_str::<DownloadSite>("\"other\"").is_err());
 
-    let tr_default: TranslationSettings = serde_json::from_str("{}").unwrap();
-    assert_eq!(tr_default, TranslationSettings::default());
-    assert!(!format!("{tr_default:?}").is_empty());
-    let mut tr = clone_value(&tr_default);
-    tr.model_directory = Some(PathBuf::from("models"));
-    assert_ne!(tr_default, tr);
-    let mut tr = clone_value(&tr_default);
-    tr.selected_model_id = Some(SmolStr::new_static("m-1"));
-    assert_ne!(tr_default, tr);
-    let mut tr = clone_value(&tr_default);
-    tr.download_site = DownloadSite::ModelScope;
-    assert_ne!(tr_default, tr);
+    assert_eq!(
+        serde_json::from_str::<TranslationSettings>("{}").unwrap(),
+        TranslationSettings::default()
+    );
 
-    let cfg_default: AppConfig = serde_json::from_str("{}").unwrap();
-    assert_eq!(cfg_default, AppConfig::default());
-    assert!(!format!("{cfg_default:?}").is_empty());
-    let mut c = clone_value(&cfg_default);
-    c.locale = Locale::ZhCn;
-    assert_ne!(cfg_default, c);
-    let mut c = clone_value(&cfg_default);
-    c.data_time_zone = tz_pos;
-    assert_ne!(cfg_default, c);
-    let mut c = clone_value(&cfg_default);
-    c.account = Some(account.clone());
-    assert_ne!(cfg_default, c);
-    let mut c = clone_value(&cfg_default);
-    c.avatar = Some("avatar-seed".to_owned());
-    assert_ne!(cfg_default, c);
-    let mut c = clone_value(&cfg_default);
-    c.network.default_route = ProxyRoute::System;
-    assert_ne!(cfg_default, c);
-    let mut c = clone_value(&cfg_default);
-    c.venues.longbridge_has_credentials = true;
-    assert_ne!(cfg_default, c);
-    let mut c = clone_value(&cfg_default);
-    c.translation.download_site = DownloadSite::ModelScope;
-    assert_ne!(cfg_default, c);
-    let mut c = clone_value(&cfg_default);
-    c.market_color_scheme = MarketColorScheme::Asia;
-    assert_ne!(cfg_default, c);
-    let mut c = clone_value(&cfg_default);
-    c.reduce_motion = true;
-    assert_ne!(cfg_default, c);
+    assert_eq!(
+        MarketColorScheme::default(),
+        MarketColorScheme::International
+    );
+    for scheme in [MarketColorScheme::International, MarketColorScheme::Asia] {
+        let json = serde_json::to_string(&scheme).unwrap();
+        assert_eq!(
+            serde_json::from_str::<MarketColorScheme>(&json).unwrap(),
+            scheme
+        );
+    }
+    assert!(serde_json::from_str::<MarketColorScheme>("\"bad\"").is_err());
+
+    assert_eq!(
+        serde_json::from_str::<AppConfig>("{}").unwrap(),
+        AppConfig::default()
+    );
 
     let mut full = AppConfig {
         market_color_scheme: MarketColorScheme::Asia,
@@ -607,10 +820,9 @@ fn schema_enums_time_zone_and_full_config_serde() {
 }
 
 #[test]
-fn network_settings_validation_and_mutations() {
+fn network_settings_validation_and_mutation_boundaries() {
     let mut net: NetworkSettings = serde_json::from_str("{}").unwrap();
     assert_eq!(net, NetworkSettings::default());
-    assert!(!format!("{net:?}").is_empty());
     assert!(net.validate().is_ok());
 
     assert!(matches!(
@@ -621,10 +833,17 @@ fn network_settings_validation_and_mutations() {
         net.upsert_proxy(SmolStr::new("a".repeat(65)), sample_proxy()),
         Err(ConfigError::InvalidProxyName { .. })
     ));
-    assert!(matches!(
-        net.upsert_proxy(SmolStr::new_static("bad:name"), sample_proxy()),
-        Err(ConfigError::InvalidProxyName { .. })
-    ));
+    for invalid in ["bad:name", "has space", "slash/name", "at@name"] {
+        assert!(matches!(
+            net.upsert_proxy(SmolStr::new(invalid), sample_proxy()),
+            Err(ConfigError::InvalidProxyName { .. })
+        ));
+    }
+
+    let max_len_name = SmolStr::new("a".repeat(64));
+    net.upsert_proxy(max_len_name.clone(), sample_proxy())
+        .unwrap();
+    assert_eq!(net.remove_proxy(&max_len_name).unwrap(), sample_proxy());
 
     let mut empty_host = sample_proxy();
     empty_host.host = SmolStr::new_static("   ");
@@ -663,6 +882,7 @@ fn network_settings_validation_and_mutations() {
             name: SmolStr::new_static("backup"),
         }
     );
+    assert_eq!(net.route_for("okx"), &ProxyRoute::System);
     assert_eq!(
         net.route_for("unknown-venue"),
         &ProxyRoute::Named {
@@ -686,16 +906,6 @@ fn network_settings_validation_and_mutations() {
         net.remove_proxy("backup"),
         Err(ConfigError::UnknownProxy { .. })
     ));
-
-    let mut diff_proxies = clone_value(&net);
-    diff_proxies.proxies.clear();
-    assert_ne!(net, diff_proxies);
-    let mut diff_default = clone_value(&net);
-    diff_default.default_route = ProxyRoute::Direct;
-    assert_ne!(net, diff_default);
-    let mut diff_overrides = clone_value(&net);
-    diff_overrides.route_overrides.clear();
-    assert_ne!(net, diff_overrides);
 
     let mut invalid_entry = NetworkSettings::default();
     let mut broken = sample_proxy();
@@ -733,281 +943,12 @@ fn network_settings_validation_and_mutations() {
 }
 
 #[test]
-fn secret_keys_and_in_memory_store() {
-    let oauth = SecretKey::KytrixOAuth;
-    let proxy = SecretKey::ProxyPassword(SmolStr::new_static("corp"));
-    let proxy_other = SecretKey::ProxyPassword(SmolStr::new_static("home"));
-    let venue = SecretKey::VenueCredential {
-        venue: SmolStr::new_static("longbridge"),
-        slot: SmolStr::new_static("app_secret"),
-    };
-    let venue_diff_venue = SecretKey::VenueCredential {
-        venue: SmolStr::new_static("okx"),
-        slot: SmolStr::new_static("app_secret"),
-    };
-    let venue_diff_slot = SecretKey::VenueCredential {
-        venue: SmolStr::new_static("longbridge"),
-        slot: SmolStr::new_static("token"),
-    };
-
-    assert_eq!(oauth.storage_key(), "oauth");
-    assert_eq!(proxy.storage_key(), "proxy:corp");
-    assert_eq!(venue.storage_key(), "venue:longbridge:app_secret");
-    assert_eq!(clone_value(&venue), venue);
-    assert_ne!(oauth, proxy);
-    assert_ne!(proxy, proxy_other);
-    assert_ne!(venue, venue_diff_venue);
-    assert_ne!(venue, venue_diff_slot);
-    assert!(!format!("{oauth:?}{proxy:?}{venue:?}").is_empty());
-
-    let mut keys = AHashSet::new();
-    keys.insert(oauth.clone());
-    keys.insert(proxy.clone());
-    keys.insert(venue.clone());
-    assert_eq!(keys.len(), 3);
-
-    let rt = test_runtime();
-    rt.block_on(async {
-        let store = InMemorySecretStore::new();
-        assert_eq!(store.get(&oauth).await.unwrap(), None);
-        store
-            .set(&oauth, Zeroizing::new("secret-token-value".to_owned()))
-            .await
-            .unwrap();
-        let debug_text = format!("{store:?}");
-        assert!(debug_text.contains("count: 1"));
-        assert!(!debug_text.contains("secret-token-value"));
-        assert_eq!(
-            store
-                .get(&oauth)
-                .await
-                .unwrap()
-                .as_deref()
-                .map(String::as_str),
-            Some("secret-token-value")
-        );
-
-        let exact_limit = Zeroizing::new("a".repeat(MAX_SECRET_BYTES));
-        store.set(&proxy, exact_limit).await.unwrap();
-        assert_eq!(
-            store.get(&proxy).await.unwrap().unwrap().len(),
-            MAX_SECRET_BYTES
-        );
-
-        let oversized = Zeroizing::new("a".repeat(MAX_SECRET_BYTES + 1));
-        assert!(matches!(
-            store.set(&venue, oversized).await,
-            Err(SecretError::TooLarge {
-                actual,
-                limit: MAX_SECRET_BYTES
-            }) if actual == MAX_SECRET_BYTES + 1
-        ));
-
-        store.delete(&oauth).await.unwrap();
-        assert_eq!(store.get(&oauth).await.unwrap(), None);
-        store.delete(&oauth).await.unwrap();
-    });
-}
-
-#[test]
-fn keyring_secret_store_mock_and_error_mapping() {
-    assert!(matches!(
-        map_keyring_error(keyring::Error::NoStorageAccess(Box::new(io::Error::other(
-            "locked"
-        )))),
-        SecretError::Unavailable { .. }
-    ));
-    assert!(matches!(
-        map_keyring_error(keyring::Error::NoDefaultStore),
-        SecretError::Unavailable { .. }
-    ));
-    assert!(matches!(
-        map_keyring_error(keyring::Error::Invalid("k".to_owned(), "v".to_owned())),
-        SecretError::Io { .. }
-    ));
-
-    assert_eq!(
-        map_get_result(Ok("pw".to_owned()))
-            .unwrap()
-            .as_deref()
-            .map(String::as_str),
-        Some("pw")
-    );
-    assert_eq!(map_get_result(Err(keyring::Error::NoEntry)).unwrap(), None);
-    assert!(matches!(
-        map_get_result(Err(keyring::Error::NoDefaultStore)),
-        Err(SecretError::Unavailable { .. })
-    ));
-
-    assert!(map_delete_result(Ok(())).is_ok());
-    assert!(map_delete_result(Err(keyring::Error::NoEntry)).is_ok());
-    assert!(matches!(
-        map_delete_result(Err(keyring::Error::NoDefaultStore)),
-        Err(SecretError::Unavailable { .. })
-    ));
-
-    let rt = test_runtime();
-    let handle = rt.handle().clone();
-    let backend = Arc::new(MockKeyringBackend::new());
-    let store = KeyringSecretStore::with_backend(handle, Arc::clone(&backend), "test.service");
-    assert_eq!(store.service(), "test.service");
-    assert!(format!("{store:?}").contains("test.service"));
-
-    rt.block_on(async {
-        let key = SecretKey::ProxyPassword(SmolStr::new_static("corp"));
-        assert_eq!(store.get(&key).await.unwrap(), None);
-        store
-            .set(&key, Zeroizing::new("pw123".to_owned()))
-            .await
-            .unwrap();
-        assert_eq!(
-            store
-                .get(&key)
-                .await
-                .unwrap()
-                .as_deref()
-                .map(String::as_str),
-            Some("pw123")
-        );
-
-        let oversized = Zeroizing::new("x".repeat(MAX_SECRET_BYTES + 1));
-        assert!(matches!(
-            store.set(&key, oversized).await,
-            Err(SecretError::TooLarge { .. })
-        ));
-
-        store.delete(&key).await.unwrap();
-        assert_eq!(store.get(&key).await.unwrap(), None);
-
-        backend.set_error(Some(|| SecretError::Io {
-            reason: SmolStr::new_static("io fail"),
-        }));
-        assert!(matches!(store.get(&key).await, Err(SecretError::Io { .. })));
-        assert!(matches!(
-            store.set(&key, Zeroizing::new("a".to_owned())).await,
-            Err(SecretError::Io { .. })
-        ));
-        assert!(matches!(
-            store.delete(&key).await,
-            Err(SecretError::Io { .. })
-        ));
-        backend.set_error(None);
-
-        backend.set_panic(true);
-        assert!(matches!(store.get(&key).await, Err(SecretError::Join(_))));
-        assert!(matches!(
-            store.set(&key, Zeroizing::new("a".to_owned())).await,
-            Err(SecretError::Join(_))
-        ));
-        assert!(matches!(
-            store.delete(&key).await,
-            Err(SecretError::Join(_))
-        ));
-        backend.set_panic(false);
-    });
-}
-
-#[test]
-fn os_keyring_backend_real_roundtrip_and_errors() {
-    let os_backend = OsKeyringBackend;
-    let copied = clone_value(&os_backend);
-    assert!(!format!("{copied:?}").is_empty());
-
-    let rt = test_runtime();
-    let default_store = KeyringSecretStore::new(rt.handle().clone());
-    assert_eq!(default_store.service(), DEFAULT_KEYRING_SERVICE);
-
-    let seq = KEYRING_TEST_SEQ.fetch_add(1, Ordering::Relaxed);
-    let service = format_smolstr!("xyz.kytrix.config.test.{}.{seq}", std::process::id());
-    let key = SecretKey::VenueCredential {
-        venue: SmolStr::new_static("binance"),
-        slot: SmolStr::new_static("secret"),
-    };
-    let bad_utf16_account = SmolStr::new_static("bad-utf16");
-    let _cleanup = KeyringCleanupGuard {
-        service: service.clone(),
-        accounts: vec![key.storage_key(), bad_utf16_account.clone()],
-    };
-
-    let store = KeyringSecretStore::with_service(rt.handle().clone(), service.clone());
-    rt.block_on(async {
-        assert_eq!(store.get(&key).await.unwrap(), None);
-        store.delete(&key).await.unwrap();
-        store
-            .set(&key, Zeroizing::new("os-secret-value".to_owned()))
-            .await
-            .unwrap();
-        assert_eq!(
-            store
-                .get(&key)
-                .await
-                .unwrap()
-                .as_deref()
-                .map(String::as_str),
-            Some("os-secret-value")
-        );
-        store.delete(&key).await.unwrap();
-        assert_eq!(store.get(&key).await.unwrap(), None);
-    });
-
-    #[cfg(target_os = "macos")]
-    let invalid_account = String::new();
-    #[cfg(not(target_os = "macos"))]
-    let invalid_account = "a".repeat(600);
-    assert!(matches!(
-        os_backend.get(service.as_str(), &invalid_account),
-        Err(SecretError::Io { .. })
-    ));
-    assert!(matches!(
-        os_backend.set(
-            service.as_str(),
-            &invalid_account,
-            Zeroizing::new("pw".to_owned())
-        ),
-        Err(SecretError::Io { .. })
-    ));
-    assert!(matches!(
-        os_backend.delete(service.as_str(), &invalid_account),
-        Err(SecretError::Io { .. })
-    ));
-
-    #[cfg(windows)]
-    {
-        let too_long_windows_secret = Zeroizing::new("s".repeat(2000));
-        assert!(matches!(
-            os_backend.set(service.as_str(), "oversize", too_long_windows_secret),
-            Err(SecretError::Io { .. })
-        ));
-    }
-
-    let raw_entry = keyring::Entry::new(service.as_str(), bad_utf16_account.as_str()).unwrap();
-    raw_entry.set_secret(&[0xff]).unwrap();
-    assert!(matches!(
-        os_backend.get(service.as_str(), bad_utf16_account.as_str()),
-        Err(SecretError::Io { .. })
-    ));
-}
-
-#[test]
-fn storage_save_atomic_and_load_or_recover() {
+fn storage_atomic_save_temp_cleanup_and_corrupt_recovery() {
     let dir = TempDir::new().unwrap();
 
     assert_eq!(parent_dir(Path::new("sub/config.json")), Path::new("sub"));
     assert_eq!(parent_dir(Path::new("config.json")), Path::new("."));
     assert_eq!(parent_dir(Path::new("")), Path::new("."));
-
-    let info_a = RecoveryInfo {
-        backup_path: PathBuf::from("a.bak"),
-        reason: SmolStr::new_static("eof"),
-    };
-    assert_eq!(clone_value(&info_a), info_a);
-    assert!(!format!("{info_a:?}").is_empty());
-    let mut info_b = clone_value(&info_a);
-    info_b.backup_path = PathBuf::from("b.bak");
-    assert_ne!(info_a, info_b);
-    let mut info_c = clone_value(&info_a);
-    info_c.reason = SmolStr::new_static("syntax");
-    assert_ne!(info_a, info_c);
 
     let missing_path = dir.path().join("nested").join("config.json");
     let (loaded, recovery) = load_or_recover::<AppConfig>(&missing_path).unwrap();
@@ -1022,17 +963,24 @@ fn storage_save_atomic_and_load_or_recover() {
     save_atomic(&missing_path, &custom).unwrap();
     let raw = fs::read_to_string(&missing_path).unwrap();
     assert!(raw.ends_with('\n'));
+    assert_eq!(
+        dir_entry_names(missing_path.parent().unwrap()),
+        vec!["config.json".to_owned()]
+    );
 
     let (reloaded, recovery) = load_or_recover::<AppConfig>(&missing_path).unwrap();
     assert_eq!(reloaded, custom);
     assert!(recovery.is_none());
 
-    let toggle_path = dir.path().join("toggle.json");
+    let toggle_dir = dir.path().join("toggle");
+    let toggle_path = toggle_dir.join("toggle.json");
     save_atomic(&toggle_path, &ToggleSerialize { fail: false }).unwrap();
     assert!(matches!(
         save_atomic(&toggle_path, &ToggleSerialize { fail: true }),
         Err(ConfigError::Json(_))
     ));
+    assert_eq!(fs::read_to_string(&toggle_path).unwrap(), "true\n");
+    assert_eq!(dir_entry_names(&toggle_dir), vec!["toggle.json".to_owned()]);
 
     let blocker = dir.path().join("blocker");
     fs::write(&blocker, b"file").unwrap();
@@ -1047,16 +995,20 @@ fn storage_save_atomic_and_load_or_recover() {
         save_atomic(&dir_target, &custom),
         Err(ConfigError::Io { .. })
     ));
+    assert_eq!(dir_entry_names(&dir_target), Vec::<String>::new());
     assert!(matches!(
         load_or_recover::<AppConfig>(&dir_target),
         Err(ConfigError::Io { .. })
     ));
 
-    let corrupt_path = dir.path().join("corrupt.json");
+    let corrupt_dir = dir.path().join("corrupt_dir");
+    fs::create_dir(&corrupt_dir).unwrap();
+    let corrupt_path = corrupt_dir.join("corrupt.json");
     fs::write(&corrupt_path, b"{not valid json").unwrap();
     let (recovered, info1) = load_or_recover::<AppConfig>(&corrupt_path).unwrap();
     assert_eq!(recovered, AppConfig::default());
-    let info1 = info1.unwrap();
+    let info1: RecoveryInfo = info1.unwrap();
+    assert!(!info1.reason.is_empty());
     assert!(
         info1
             .backup_path
@@ -1068,8 +1020,8 @@ fn storage_save_atomic_and_load_or_recover() {
     );
     assert_eq!(fs::read(&info1.backup_path).unwrap(), b"{not valid json");
     assert_eq!(
-        load_or_recover::<AppConfig>(&corrupt_path).unwrap().0,
-        AppConfig::default()
+        load_or_recover::<AppConfig>(&corrupt_path).unwrap(),
+        (AppConfig::default(), None)
     );
 
     fs::write(&corrupt_path, b"second corruption").unwrap();
@@ -1085,6 +1037,14 @@ fn storage_save_atomic_and_load_or_recover() {
             .ends_with("corrupt.json.corrupt-2.bak")
     );
     assert_eq!(fs::read(&info2.backup_path).unwrap(), b"second corruption");
+    assert_eq!(
+        dir_entry_names(&corrupt_dir),
+        vec![
+            "corrupt.json".to_owned(),
+            "corrupt.json.corrupt-1.bak".to_owned(),
+            "corrupt.json.corrupt-2.bak".to_owned(),
+        ]
+    );
 
     assert!(matches!(
         allocate_backup_path(&corrupt_path, 2),
@@ -1113,7 +1073,7 @@ fn storage_save_atomic_and_load_or_recover() {
 }
 
 #[test]
-fn debounced_json_store_coalesce_flush_shutdown_and_errors() {
+fn debounced_json_store_coalesce_flush_shutdown_drop_and_errors() {
     ensure_test_logger();
     let rt = test_runtime();
     let handle: Handle = rt.handle().clone();
@@ -1137,7 +1097,7 @@ fn debounced_json_store_coalesce_flush_shutdown_and_errors() {
 
         let mut modified = initial.clone();
         modified.reduce_motion = true;
-        store.schedule(modified.clone()).unwrap();
+        store.schedule(modified).unwrap();
         store.schedule(initial.clone()).unwrap();
         tokio::time::sleep(Duration::from_millis(60)).await;
         assert!(!path.exists());
@@ -1174,12 +1134,8 @@ fn debounced_json_store_coalesce_flush_shutdown_and_errors() {
 
         let bad_dir = dir.path().join("unwritable_dir");
         fs::create_dir(&bad_dir).unwrap();
-        let failing_store = DebouncedJsonStore::new(
-            bad_dir.clone(),
-            initial.clone(),
-            Duration::from_millis(20),
-            &handle,
-        );
+        let failing_store =
+            DebouncedJsonStore::new(bad_dir, initial.clone(), Duration::from_millis(20), &handle);
         let mut bad_next = initial.clone();
         bad_next.reduce_motion = true;
         failing_store.schedule(bad_next.clone()).unwrap();
@@ -1218,7 +1174,8 @@ fn debounced_json_store_coalesce_flush_shutdown_and_errors() {
 #[test]
 fn config_hub_lifecycle_atomicity_and_subscriptions() {
     let dir = TempDir::new().unwrap();
-    let path = dir.path().join("hub").join("config.json");
+    let hub_dir = dir.path().join("hub");
+    let path = hub_dir.join("config.json");
     let secrets: Arc<dyn SecretStore> = Arc::new(InMemorySecretStore::new());
 
     let (hub, recovery) = ConfigHub::open_at(path.clone(), Arc::clone(&secrets)).unwrap();
@@ -1232,25 +1189,10 @@ fn config_hub_lifecycle_atomicity_and_subscriptions() {
     let mut net_rx = hub.subscribe_network();
     let mut venues_rx = hub.subscribe_venues();
 
-    let init_net: NetworkSnapshot = clone_value(&**net_rx.borrow());
+    let init_net: NetworkSnapshot = (**net_rx.borrow()).clone();
     assert_eq!(init_net.generation, 1);
-    assert!(!format!("{init_net:?}").is_empty());
-    let mut net_diff_gen = clone_value(&init_net);
-    net_diff_gen.generation = 2;
-    assert_ne!(init_net, net_diff_gen);
-    let mut net_diff_settings = clone_value(&init_net);
-    net_diff_settings.settings.default_route = ProxyRoute::System;
-    assert_ne!(init_net, net_diff_settings);
-
-    let init_venues: VenuesSnapshot = clone_value(&**venues_rx.borrow());
+    let init_venues: VenuesSnapshot = (**venues_rx.borrow()).clone();
     assert_eq!(init_venues.generation, 1);
-    assert!(!format!("{init_venues:?}").is_empty());
-    let mut venues_diff_gen = clone_value(&init_venues);
-    venues_diff_gen.generation = 2;
-    assert_ne!(init_venues, venues_diff_gen);
-    let mut venues_diff_settings = clone_value(&init_venues);
-    venues_diff_settings.settings.longbridge_has_credentials = true;
-    assert_ne!(init_venues, venues_diff_settings);
 
     let updated = hub
         .update(|cfg| {
@@ -1264,6 +1206,7 @@ fn config_hub_lifecycle_atomicity_and_subscriptions() {
     assert!(cfg_rx.borrow_and_update().reduce_motion);
     assert!(!net_rx.has_changed().unwrap());
     assert!(!venues_rx.has_changed().unwrap());
+    assert_eq!(dir_entry_names(&hub_dir), vec!["config.json".to_owned()]);
 
     hub.update(|cfg| {
         cfg.network
@@ -1324,6 +1267,7 @@ fn config_hub_lifecycle_atomicity_and_subscriptions() {
     ));
     assert_eq!(hub.current(), before_err);
     assert!(!net_rx.has_changed().unwrap());
+    assert_eq!(dir_entry_names(&hub_dir), vec!["config.json".to_owned()]);
 
     let (reopened, recovery) = ConfigHub::open_at(path.clone(), Arc::clone(&secrets)).unwrap();
     assert!(recovery.is_none());
@@ -1341,7 +1285,7 @@ fn config_hub_lifecycle_atomicity_and_subscriptions() {
     assert_eq!(hub.current(), before_err);
 
     assert!(matches!(
-        ConfigHub::open_at(path.clone(), Arc::clone(&secrets)),
+        ConfigHub::open_at(path, Arc::clone(&secrets)),
         Err(ConfigError::Io { .. })
     ));
 
@@ -1356,34 +1300,472 @@ fn config_hub_lifecycle_atomicity_and_subscriptions() {
         Err(ConfigError::UnknownProxy { .. })
     ));
 
-    let corrupt_hub_path = dir.path().join("corrupt_hub.json");
+    let corrupt_hub_dir = dir.path().join("corrupt_hub");
+    fs::create_dir(&corrupt_hub_dir).unwrap();
+    let corrupt_hub_path = corrupt_hub_dir.join("config.json");
     fs::write(&corrupt_hub_path, b"not-json").unwrap();
-    let (recovered_hub, recovery) = ConfigHub::open_at(corrupt_hub_path, secrets).unwrap();
+    let (recovered_hub, recovery) =
+        ConfigHub::open_at(corrupt_hub_path.clone(), Arc::clone(&secrets)).unwrap();
     assert!(recovery.is_some());
     assert_eq!(*recovered_hub.current(), AppConfig::default());
+    assert_eq!(
+        dir_entry_names(&corrupt_hub_dir),
+        vec![
+            "config.json".to_owned(),
+            "config.json.corrupt-1.bak".to_owned(),
+        ]
+    );
+    let (reloaded_after_recovery, clean_recovery) =
+        ConfigHub::open_at(corrupt_hub_path, secrets).unwrap();
+    assert!(clean_recovery.is_none());
+    assert_eq!(*reloaded_after_recovery.current(), AppConfig::default());
 }
 
 #[test]
-fn visual_theme_config_enums_roundtrip() {
-    let schemes = [MarketColorScheme::International, MarketColorScheme::Asia];
-    for s in schemes {
-        assert_eq!(clone_value(&s), s);
-        assert!(!format!("{s:?}").is_empty());
-        let json = serde_json::to_string(&s).unwrap();
-        assert_eq!(serde_json::from_str::<MarketColorScheme>(&json).unwrap(), s);
-    }
-    assert_eq!(
-        MarketColorScheme::default(),
-        MarketColorScheme::International
-    );
-    assert!(serde_json::from_str::<MarketColorScheme>("\"bad\"").is_err());
+fn config_hub_concurrent_readers_and_writers() {
+    let dir = TempDir::new().unwrap();
+    let path = dir.path().join("concurrent.json");
+    let secrets: Arc<dyn SecretStore> = Arc::new(InMemorySecretStore::new());
+    let (hub, _) = ConfigHub::open_at(path.clone(), secrets).unwrap();
+    let hub = Arc::new(hub);
+    let done = Arc::new(AtomicBool::new(false));
 
-    let cfg = AppConfig {
-        market_color_scheme: MarketColorScheme::Asia,
-        reduce_motion: true,
-        ..AppConfig::default()
+    std::thread::scope(|scope| {
+        for _ in 0..4 {
+            let reader_hub = Arc::clone(&hub);
+            let reader_done = Arc::clone(&done);
+            scope.spawn(move || {
+                let net_rx = reader_hub.subscribe_network();
+                let venues_rx = reader_hub.subscribe_venues();
+                let mut last_net_gen = 0u64;
+                let mut last_venues_gen = 0u64;
+                while !reader_done.load(Ordering::Acquire) {
+                    let snapshot = reader_hub.current();
+                    assert!(snapshot.network.validate().is_ok());
+
+                    let net_gen = net_rx.borrow().generation;
+                    assert!(net_gen >= last_net_gen);
+                    last_net_gen = net_gen;
+
+                    let venues_gen = venues_rx.borrow().generation;
+                    assert!(venues_gen >= last_venues_gen);
+                    last_venues_gen = venues_gen;
+                    std::thread::yield_now();
+                }
+            });
+        }
+
+        for step in 0..20u16 {
+            hub.update(|cfg| {
+                cfg.reduce_motion = step % 2 == 0;
+                let name = SmolStr::new(format!("node-{step}"));
+                let mut proxy = sample_proxy();
+                proxy.port = 8000 + step;
+                cfg.network.upsert_proxy(name.clone(), proxy)?;
+                cfg.network.default_route = ProxyRoute::Named { name };
+                cfg.venues.longbridge_has_credentials = step % 3 == 0;
+                Ok(())
+            })
+            .unwrap();
+            hub.bump_venue_credentials();
+        }
+        done.store(true, Ordering::Release);
+    });
+
+    let (reopened, recovery) =
+        ConfigHub::open_at(path, Arc::new(InMemorySecretStore::new())).unwrap();
+    assert!(recovery.is_none());
+    assert_eq!(*reopened.current(), *hub.current());
+    assert_eq!(
+        dir_entry_names(dir.path()),
+        vec!["concurrent.json".to_owned()]
+    );
+}
+
+#[test]
+fn secret_keys_and_in_memory_store() {
+    let oauth = SecretKey::KytrixOAuth;
+    let proxy = SecretKey::ProxyPassword(SmolStr::new_static("corp"));
+    let proxy_other = SecretKey::ProxyPassword(SmolStr::new_static("home"));
+    let venue = SecretKey::VenueCredential {
+        venue: SmolStr::new_static("longbridge"),
+        slot: SmolStr::new_static("app_secret"),
     };
-    let raw = serde_json::to_string(&cfg).unwrap();
-    let parsed: AppConfig = serde_json::from_str(&raw).unwrap();
-    assert_eq!(parsed, cfg);
+    let venue_diff_venue = SecretKey::VenueCredential {
+        venue: SmolStr::new_static("okx"),
+        slot: SmolStr::new_static("app_secret"),
+    };
+    let venue_diff_slot = SecretKey::VenueCredential {
+        venue: SmolStr::new_static("longbridge"),
+        slot: SmolStr::new_static("token"),
+    };
+
+    assert_eq!(oauth.storage_key(), "oauth");
+    assert_eq!(proxy.storage_key(), "proxy:corp");
+    assert_eq!(venue.storage_key(), "venue:longbridge:app_secret");
+    assert_ne!(oauth, proxy);
+    assert_ne!(proxy, proxy_other);
+    assert_ne!(venue, venue_diff_venue);
+    assert_ne!(venue, venue_diff_slot);
+
+    let mut keys = AHashSet::new();
+    keys.insert(oauth.clone());
+    keys.insert(proxy.clone());
+    keys.insert(venue.clone());
+    assert_eq!(keys.len(), 3);
+
+    let rt = test_runtime();
+    rt.block_on(async {
+        let store = InMemorySecretStore::new();
+        assert_eq!(store.get(&oauth).await.unwrap(), None);
+        store
+            .set(&oauth, Zeroizing::new("secret-token-value".to_owned()))
+            .await
+            .unwrap();
+        let debug_text = format!("{store:?}");
+        assert!(debug_text.contains("count: 1"));
+        assert!(!debug_text.contains("secret-token-value"));
+        assert_eq!(
+            store
+                .get(&oauth)
+                .await
+                .unwrap()
+                .as_deref()
+                .map(String::as_str),
+            Some("secret-token-value")
+        );
+
+        let exact_limit = Zeroizing::new("a".repeat(MAX_SECRET_BYTES));
+        store.set(&proxy, exact_limit).await.unwrap();
+        assert_eq!(
+            store.get(&proxy).await.unwrap().unwrap().len(),
+            MAX_SECRET_BYTES
+        );
+
+        let oversized = Zeroizing::new("a".repeat(MAX_SECRET_BYTES + 1));
+        assert!(matches!(
+            store.set(&venue, oversized).await,
+            Err(SecretError::TooLarge {
+                actual,
+                limit: MAX_SECRET_BYTES
+            }) if actual == MAX_SECRET_BYTES + 1
+        ));
+
+        store.delete(&oauth).await.unwrap();
+        assert_eq!(store.get(&oauth).await.unwrap(), None);
+        store.delete(&oauth).await.unwrap();
+    });
+}
+
+#[test]
+fn keyring_error_mapping_and_store_constructors() {
+    assert!(matches!(
+        map_keyring_error(keyring::Error::NoStorageAccess(Box::new(io::Error::other(
+            "locked"
+        )))),
+        SecretError::Unavailable { .. }
+    ));
+    assert!(matches!(
+        map_keyring_error(keyring::Error::NoDefaultStore),
+        SecretError::Unavailable { .. }
+    ));
+    assert!(matches!(
+        map_keyring_error(keyring::Error::Invalid("k".to_owned(), "v".to_owned())),
+        SecretError::Io { .. }
+    ));
+    assert!(matches!(
+        map_keyring_error(keyring::Error::TooLong("secret".to_owned(), 256)),
+        SecretError::Io { .. }
+    ));
+    assert!(matches!(
+        map_keyring_error(keyring::Error::BadEncoding(vec![0xff])),
+        SecretError::Io { .. }
+    ));
+
+    assert_eq!(
+        map_get_result(Ok("pw".to_owned()))
+            .unwrap()
+            .as_deref()
+            .map(String::as_str),
+        Some("pw")
+    );
+    assert_eq!(map_get_result(Err(keyring::Error::NoEntry)).unwrap(), None);
+    assert!(matches!(
+        map_get_result(Err(keyring::Error::NoDefaultStore)),
+        Err(SecretError::Unavailable { .. })
+    ));
+    assert!(matches!(
+        map_get_result(Err(keyring::Error::TooLong("pw".to_owned(), 64))),
+        Err(SecretError::Io { .. })
+    ));
+
+    assert!(map_delete_result(Ok(())).is_ok());
+    assert!(map_delete_result(Err(keyring::Error::NoEntry)).is_ok());
+    assert!(matches!(
+        map_delete_result(Err(keyring::Error::NoDefaultStore)),
+        Err(SecretError::Unavailable { .. })
+    ));
+    assert!(matches!(
+        map_delete_result(Err(keyring::Error::Invalid(
+            "account".to_owned(),
+            "empty".to_owned()
+        ))),
+        Err(SecretError::Io { .. })
+    ));
+
+    let rt = test_runtime();
+    let default_store = KeyringSecretStore::new(rt.handle().clone());
+    assert_eq!(default_store.service(), DEFAULT_KEYRING_SERVICE);
+    assert!(format!("{default_store:?}").contains(DEFAULT_KEYRING_SERVICE));
+
+    let custom_store = KeyringSecretStore::with_service(rt.handle().clone(), "custom.service");
+    assert_eq!(custom_store.service(), "custom.service");
+}
+
+#[test]
+fn keyring_secret_store_mock_fault_matrix_and_cancellation() {
+    let rt = test_runtime();
+    let handle = rt.handle().clone();
+    let backend = Arc::new(MockKeyringBackend::new());
+    let store = Arc::new(KeyringSecretStore::with_backend(
+        handle,
+        Arc::clone(&backend),
+        "test.service",
+    ));
+    assert_eq!(store.service(), "test.service");
+    assert!(format!("{store:?}").contains("test.service"));
+
+    rt.block_on(async {
+        let key = SecretKey::ProxyPassword(SmolStr::new_static("corp"));
+        assert_eq!(store.get(&key).await.unwrap(), None);
+        store
+            .set(&key, Zeroizing::new("pw123".to_owned()))
+            .await
+            .unwrap();
+        assert_eq!(
+            store
+                .get(&key)
+                .await
+                .unwrap()
+                .as_deref()
+                .map(String::as_str),
+            Some("pw123")
+        );
+
+        let calls_before_oversized = backend.call_count();
+        let oversized = Zeroizing::new("x".repeat(MAX_SECRET_BYTES + 1));
+        assert!(matches!(
+            store.set(&key, oversized).await,
+            Err(SecretError::TooLarge {
+                actual,
+                limit: MAX_SECRET_BYTES
+            }) if actual == MAX_SECRET_BYTES + 1
+        ));
+        assert_eq!(backend.call_count(), calls_before_oversized);
+
+        store.delete(&key).await.unwrap();
+        assert_eq!(store.get(&key).await.unwrap(), None);
+
+        let empty_proxy = SecretKey::ProxyPassword(SmolStr::new_static(""));
+        assert!(backend.validate_and_gate("test.service", "ok").is_ok());
+        assert!(matches!(
+            backend.validate_and_gate("", "ok"),
+            Err(SecretError::Io { .. })
+        ));
+        assert!(matches!(
+            backend.validate_and_gate("test.service", ""),
+            Err(SecretError::Io { .. })
+        ));
+        let empty_service_store =
+            KeyringSecretStore::with_backend(rt.handle().clone(), Arc::clone(&backend), "");
+        assert!(matches!(
+            empty_service_store.get(&empty_proxy).await,
+            Err(SecretError::Io { .. })
+        ));
+
+        let bad_char_key = SecretKey::ProxyPassword(SmolStr::new_static("bad/name\n"));
+        assert!(matches!(
+            store.get(&bad_char_key).await,
+            Err(SecretError::Io { .. })
+        ));
+        assert!(matches!(
+            store
+                .set(&bad_char_key, Zeroizing::new("v".to_owned()))
+                .await,
+            Err(SecretError::Io { .. })
+        ));
+        assert!(matches!(
+            store.delete(&bad_char_key).await,
+            Err(SecretError::Io { .. })
+        ));
+
+        let too_long_key = SecretKey::ProxyPassword(SmolStr::new("a".repeat(600)));
+        assert!(matches!(
+            store
+                .set(&too_long_key, Zeroizing::new("v".to_owned()))
+                .await,
+            Err(SecretError::Io { .. })
+        ));
+
+        backend.set_error(Some(|| SecretError::Unavailable {
+            reason: SmolStr::new_static("locked"),
+        }));
+        assert!(matches!(
+            store.get(&key).await,
+            Err(SecretError::Unavailable { .. })
+        ));
+        assert!(matches!(
+            store.set(&key, Zeroizing::new("a".to_owned())).await,
+            Err(SecretError::Unavailable { .. })
+        ));
+        assert!(matches!(
+            store.delete(&key).await,
+            Err(SecretError::Unavailable { .. })
+        ));
+
+        backend.set_error(Some(|| SecretError::Io {
+            reason: SmolStr::new_static("io fail"),
+        }));
+        assert!(matches!(store.get(&key).await, Err(SecretError::Io { .. })));
+        assert!(matches!(
+            store.set(&key, Zeroizing::new("a".to_owned())).await,
+            Err(SecretError::Io { .. })
+        ));
+        assert!(matches!(
+            store.delete(&key).await,
+            Err(SecretError::Io { .. })
+        ));
+        backend.set_error(None);
+
+        backend.set_panic(true);
+        assert!(matches!(store.get(&key).await, Err(SecretError::Join(_))));
+        assert!(matches!(
+            store.set(&key, Zeroizing::new("a".to_owned())).await,
+            Err(SecretError::Join(_))
+        ));
+        assert!(matches!(
+            store.delete(&key).await,
+            Err(SecretError::Join(_))
+        ));
+        backend.set_panic(false);
+
+        let gate = Arc::new(BlockingGate::new());
+        backend.set_gate(Some(Arc::clone(&gate)));
+        let cancelled_store = Arc::clone(&store);
+        let cancelled_key = key.clone();
+        let task = tokio::spawn(async move {
+            cancelled_store
+                .set(&cancelled_key, Zeroizing::new("in-flight".to_owned()))
+                .await
+        });
+        let wait_gate = Arc::clone(&gate);
+        rt.handle()
+            .spawn_blocking(move || wait_gate.wait_until_entered())
+            .await
+            .unwrap();
+        task.abort();
+        let abort_err = task.await.unwrap_err();
+        assert!(abort_err.is_cancelled());
+
+        backend.set_gate(None);
+        gate.release();
+        let finish_gate = Arc::clone(&gate);
+        rt.handle()
+            .spawn_blocking(move || finish_gate.wait_until_finished())
+            .await
+            .unwrap();
+        assert_eq!(
+            store
+                .get(&key)
+                .await
+                .unwrap()
+                .as_deref()
+                .map(String::as_str),
+            Some("in-flight")
+        );
+
+        store
+            .set(&key, Zeroizing::new("post-cancel".to_owned()))
+            .await
+            .unwrap();
+        assert_eq!(
+            store
+                .get(&key)
+                .await
+                .unwrap()
+                .as_deref()
+                .map(String::as_str),
+            Some("post-cancel")
+        );
+    });
+}
+
+proptest! {
+    #[test]
+    fn proptest_data_time_zone_bounds_and_json_roundtrip(hours in any::<i8>()) {
+        let in_bounds = (DataTimeZone::MIN_HOURS..=DataTimeZone::MAX_HOURS).contains(&hours);
+        let constructed = DataTimeZone::new(hours);
+        let parsed = serde_json::from_str::<DataTimeZone>(&hours.to_string());
+        if in_bounds {
+            let tz = constructed.unwrap();
+            prop_assert_eq!(tz.hours(), hours);
+            prop_assert_eq!(tz.utc_offset(), UtcOffset::from_hms(hours, 0, 0).unwrap());
+            let encoded = serde_json::to_string(&tz).unwrap();
+            prop_assert_eq!(serde_json::from_str::<DataTimeZone>(&encoded).unwrap(), tz);
+            prop_assert_eq!(parsed.unwrap(), tz);
+        } else {
+            let is_invalid_tz = matches!(
+                constructed,
+                Err(ConfigError::InvalidTimeZone { offset }) if offset == hours
+            );
+            prop_assert!(is_invalid_tz);
+            prop_assert!(parsed.is_err());
+        }
+    }
+
+    #[test]
+    fn proptest_proxy_name_validation_boundaries(name in "[\\x00-\\x7f]{0,80}") {
+        let expected_valid = !name.is_empty()
+            && name.len() <= 64
+            && name
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_' || b == b'.');
+        let mut net = NetworkSettings::default();
+        let res = net.upsert_proxy(SmolStr::new(&name), sample_proxy());
+        prop_assert_eq!(res.is_ok(), expected_valid);
+        if expected_valid {
+            prop_assert!(net.validate().is_ok());
+        } else {
+            let is_invalid_name = matches!(res, Err(ConfigError::InvalidProxyName { .. }));
+            prop_assert!(is_invalid_name);
+        }
+    }
+
+    #[test]
+    fn proptest_app_config_json_roundtrip(cfg in arb_app_config()) {
+        prop_assert!(cfg.network.validate().is_ok());
+        let json = serde_json::to_string_pretty(&cfg).unwrap();
+        let decoded: AppConfig = serde_json::from_str(&json).unwrap();
+        prop_assert_eq!(decoded, cfg);
+    }
+
+    #[test]
+    fn proptest_config_hub_disk_roundtrip(cfg in arb_app_config()) {
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join("prop_hub.json");
+        let secrets: Arc<dyn SecretStore> = Arc::new(InMemorySecretStore::new());
+        let (hub, recovery) = ConfigHub::open_at(path.clone(), Arc::clone(&secrets)).unwrap();
+        prop_assert!(recovery.is_none());
+
+        hub.update(|target| {
+            *target = cfg.clone();
+            Ok(())
+        })
+        .unwrap();
+        prop_assert_eq!(dir_entry_names(dir.path()), vec!["prop_hub.json".to_owned()]);
+
+        let (reopened, reopened_recovery) = ConfigHub::open_at(path, secrets).unwrap();
+        prop_assert!(reopened_recovery.is_none());
+        prop_assert_eq!((*reopened.current()).clone(), cfg);
+    }
 }

@@ -182,22 +182,34 @@ fn load_locale(locale: &str, path: &str) -> BTreeMap<String, ParsedTemplate> {
 }
 
 fn emit_table(out: &mut String, name: &str, table: &BTreeMap<String, ParsedTemplate>) {
-    let _ = writeln!(out, "const {name}: &[i18n::StaticEntry] = &[");
+    let _ = writeln!(out, "const {name}: &[i18n::catalog::StaticEntry] = &[");
     for (key, tpl) in table {
-        let _ = write!(out, "    i18n::StaticEntry {{ key: {key:?}, template: ");
+        let _ = write!(
+            out,
+            "    i18n::catalog::StaticEntry {{ key: {key:?}, template: "
+        );
         match tpl {
             ParsedTemplate::Static(text) => {
-                let _ = writeln!(out, "i18n::StaticTemplate::Static({text:?}) }},");
+                let _ = writeln!(out, "i18n::template::StaticTemplate::Static({text:?}) }},");
             }
             ParsedTemplate::Interpolated { parts, min_len } => {
-                let _ = write!(out, "i18n::StaticTemplate::Interpolated {{ parts: &[");
+                let _ = write!(
+                    out,
+                    "i18n::template::StaticTemplate::Interpolated {{ parts: &["
+                );
                 for part in parts {
                     match part {
                         ParsedPart::Literal(lit) => {
-                            let _ = write!(out, "i18n::StaticTemplatePart::Literal({lit:?}), ");
+                            let _ = write!(
+                                out,
+                                "i18n::template::StaticTemplatePart::Literal({lit:?}), "
+                            );
                         }
                         ParsedPart::Param(param) => {
-                            let _ = write!(out, "i18n::StaticTemplatePart::Param({param:?}), ");
+                            let _ = write!(
+                                out,
+                                "i18n::template::StaticTemplatePart::Param({param:?}), "
+                            );
                         }
                     }
                 }

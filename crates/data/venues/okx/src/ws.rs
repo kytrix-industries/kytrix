@@ -1,14 +1,19 @@
 use std::sync::Arc;
 
-use data_core::{
+use data_core::stream::{
     DataStream, StreamCloseReason, StreamEvent, StreamProducer, StreamState, data_stream_channel,
 };
 use http::HeaderMap;
-use market_model::{ListingKey, MarketError, OrderBookUpdate, VenueId};
-use market_runtime::{VenueContext, WsConnKey, WsSession, WsSubscription};
+use market_model::{
+    error::MarketError, instrument::ListingKey, market::OrderBookUpdate, venue::VenueId,
+};
+use market_runtime::{
+    adapter::VenueContext,
+    ws_pool::{WsConnKey, WsSession, WsSubscription},
+};
 use smol_str::SmolStr;
 use tokio_util::sync::CancellationToken;
-use transport::WsMessage;
+use transport::ws::WsMessage;
 
 use crate::{
     dto::{OkxWsArg, OkxWsBookDto, OkxWsBookPush, OkxWsHeader, OkxWsOpRequest, OkxWsPushArg},
@@ -294,13 +299,13 @@ impl OkxBookTracker {
 }
 
 pub(crate) struct BookPumpConfig {
-    pub(crate) session: Option<Arc<WsSession>>,
-    pub(crate) sub_id: SmolStr,
-    pub(crate) listing: ListingKey,
-    pub(crate) filter: OkxWsFilter,
-    pub(crate) tracker: OkxBookTracker,
-    pub(crate) unsub_msg: WsMessage,
-    pub(crate) resub_msg: WsMessage,
+    pub session: Option<Arc<WsSession>>,
+    pub sub_id: SmolStr,
+    pub listing: ListingKey,
+    pub filter: OkxWsFilter,
+    pub tracker: OkxBookTracker,
+    pub unsub_msg: WsMessage,
+    pub resub_msg: WsMessage,
 }
 
 pub(crate) fn spawn_book_stream(

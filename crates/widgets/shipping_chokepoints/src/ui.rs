@@ -1,6 +1,6 @@
 use std::{cell::RefCell, rc::Rc};
 
-use i18n::Locale;
+use i18n::locale::Locale;
 use smol_str::{SmolStr, format_smolstr};
 use ui::{
     app::LocalLayer,

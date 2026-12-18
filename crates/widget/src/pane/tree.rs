@@ -2,8 +2,8 @@ use ahash::AHashMap;
 use ui::math::{LogicalRect, LogicalSize, px};
 
 use crate::{
-    identity::{PaneId, SplitId},
-    persistence::{PaneSpec, SplitOrientation, SplitRatio, WorkspaceLayout},
+    identity::SplitId,
+    persistence::{PaneId, PaneSpec, SplitOrientation, SplitRatio, WorkspaceLayout},
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]

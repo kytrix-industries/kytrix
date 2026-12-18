@@ -1,7 +1,7 @@
-use data_core::Decimal;
-use market_model::TradeSide;
+use data_core::decimal::Decimal;
+use market_model::market::TradeSide;
 use serde::{Deserialize, Serialize};
-use widget::prelude::{WidgetConfig, WidgetConfigSchemaVersion};
+use widget::persistence::{WidgetConfig, WidgetConfigSchemaVersion};
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]

@@ -3,13 +3,13 @@ use std::{
     path::{Path, PathBuf},
 };
 
-use data_core::{DownloadId, DownloadRequest};
+use data_core::download::{DownloadId, DownloadRequest};
 use smol_str::{SmolStr, format_smolstr};
 use url::Url;
 
 use crate::error::LocalAiError;
 
-pub type ModelDownloadSite = config::DownloadSite;
+pub type ModelDownloadSite = config::schema::DownloadSite;
 
 pub const MODEL_DOWNLOAD_MAX_BYTES: usize = 16 * 1024 * 1024 * 1024;
 pub const MODEL_DOWNLOAD_ROUTE_KEY: &str = "model_download";

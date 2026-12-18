@@ -1,8 +1,7 @@
-use std::fmt::{self, Write};
-
-pub use rust_decimal::Decimal;
 use rust_decimal::RoundingStrategy;
 use smol_str::SmolStr;
+
+pub type Decimal = rust_decimal::Decimal;
 
 pub fn parse_decimal(raw: &str) -> Option<Decimal> {
     let trimmed = raw.trim();
@@ -44,36 +43,14 @@ pub fn decimal_ceil_to_tick(value: Decimal, tick: Decimal) -> Option<Decimal> {
 
 pub fn format_decimal_places(value: Decimal, places: u32) -> SmolStr {
     let rounded = value.round_dp_with_strategy(places, RoundingStrategy::MidpointAwayFromZero);
-    let mut out = StackBuf::new();
-    let _ = write!(&mut out, "{:.prec$}", rounded, prec = places as usize);
-    SmolStr::new(out.as_str())
-}
-
-struct StackBuf {
-    bytes: [u8; 64],
-    len: usize,
-}
-
-impl StackBuf {
-    const fn new() -> Self {
-        Self {
-            bytes: [0u8; 64],
-            len: 0,
+    let current_places = rounded.scale() as usize;
+    let target_places = places as usize;
+    let mut out = rounded.to_string();
+    if current_places < target_places {
+        if current_places == 0 {
+            out.push('.');
         }
+        out.extend(std::iter::repeat_n('0', target_places - current_places));
     }
-
-    fn as_str(&self) -> &str {
-        std::str::from_utf8(&self.bytes[..self.len]).unwrap_or("")
-    }
-}
-
-impl fmt::Write for StackBuf {
-    fn write_str(&mut self, s: &str) -> fmt::Result {
-        let src = s.as_bytes();
-        let avail = self.bytes.len().saturating_sub(self.len);
-        let take = src.len().min(avail);
-        self.bytes[self.len..self.len + take].copy_from_slice(&src[..take]);
-        self.len += take;
-        Ok(())
-    }
+    SmolStr::new(out)
 }

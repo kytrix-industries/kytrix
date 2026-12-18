@@ -6,7 +6,7 @@ use ui::{
     math::{LogicalPoint, px},
 };
 
-use super::{
+use super::common::{
     AxisTick, BaseSceneInput, BuiltBaseScene, HoverEvalInput, HoverFrameData, HudSnapshot,
     HudToken, MetricAux, SceneScratch, YAxisGeometry, compute_x_ticks, push_horizontal_line,
     push_price_overlay_layer, scale_ticks, value_to_y_band, y_to_value_band,
@@ -572,11 +572,11 @@ fn build_hud(
     visible_low: Option<f64>,
     effective_show_price: bool,
     prices: Option<&crate::model::AlignedPriceSeries>,
-    price_tick: Option<data_core::Decimal>,
+    price_tick: Option<data_core::decimal::Decimal>,
     time_zone: time::UtcOffset,
     has_time: bool,
     theme: &ui::theme::Theme,
-    lang: &widget::prelude::LanguageState,
+    lang: &widget::services::LanguageState,
 ) -> HudSnapshot {
     let mut hud = HudSnapshot {
         has_time,

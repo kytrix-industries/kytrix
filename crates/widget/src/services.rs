@@ -10,8 +10,8 @@ use std::{
 };
 
 use ahash::AHashMap;
-use i18n::{Locale, Translate};
-use market_model::InstrumentSelection;
+use i18n::{locale::Locale, translate::Translate};
+use market_model::instrument::InstrumentSelection;
 use parking_lot::RwLock;
 use smol_str::SmolStr;
 use time::UtcOffset;
@@ -24,8 +24,8 @@ use ui::{
 
 use crate::{
     descriptor::InstrumentCapabilitySpec,
-    identity::{PaneId, TabId, WidgetId},
-    persistence::{VersionedWidgetConfig, WidgetConfig},
+    identity::WidgetId,
+    persistence::{PaneId, TabId, VersionedWidgetConfig, WidgetConfig},
 };
 
 #[derive(Default)]

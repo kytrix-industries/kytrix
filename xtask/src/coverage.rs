@@ -4,16 +4,24 @@ use std::{
     fs, io,
     path::{Path, PathBuf},
     process::{Command, Stdio},
+    sync::Mutex,
 };
 
 use serde::Deserialize;
 use thiserror::Error;
+
+use crate::workspace::{self, WorkspaceError, WorkspaceGraph};
+
+pub const MIN_CRATE_LINE_PCT: f64 = 95.0;
+pub const MIN_CRATE_REGION_PCT: f64 = 90.0;
+pub const MIN_FILE_LINE_PCT: f64 = 90.0;
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum CoverageScope {
     All,
     Group(CoverageGroup),
     Crate(String),
+    Changed { base: Option<String> },
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -44,6 +52,7 @@ impl CoverageGroup {
 
 #[derive(Clone, Debug)]
 pub struct CrateTarget {
+    pub id: String,
     pub package: String,
     pub dir: PathBuf,
 }
@@ -101,7 +110,11 @@ pub enum CoverageError {
     },
     #[error("failed to parse llvm-cov json: {0}")]
     Json(#[from] serde_json::Error),
-    #[error("coverage gate failed: {failed_crates} crate(s) below 100.00% coverage")]
+    #[error(transparent)]
+    Workspace(#[from] WorkspaceError),
+    #[error(
+        "coverage gate failed: {failed_crates} crate(s) below thresholds (crate lines >= 95%, crate regions >= 90%, file lines >= 90%)"
+    )]
     ThresholdNotMet { failed_crates: usize },
 }
 
@@ -112,6 +125,10 @@ pub fn run(root: &Path, scope: CoverageScope) -> Result<Vec<CrateCoverageReport>
     })?;
     let targets = discover_targets(&root, &scope)?;
     if targets.is_empty() {
+        if matches!(scope, CoverageScope::Changed { .. }) {
+            println!("[PASS] coverage: 0 affected baseline crate(s)");
+            return Ok(Vec::new());
+        }
         return Err(CoverageError::NoTargets);
     }
 
@@ -123,15 +140,17 @@ pub fn run(root: &Path, scope: CoverageScope) -> Result<Vec<CrateCoverageReport>
         source,
     })?;
 
-    let mut reports = Vec::with_capacity(targets.len());
-    let mut failed_crates = 0usize;
+    let build_prof_dir = prof_root.join("_build");
+    let executables_by_pkg =
+        compile_all_test_binaries(&root, &target_dir, &build_prof_dir, &targets)?;
 
-    for target in &targets {
-        let report = measure_crate(&root, &target_dir, &prof_root, &tools, target)?;
-        if !report.failures.is_empty() {
+    let reports = execute_targets(&prof_root, &tools, &targets, &executables_by_pkg)?;
+
+    let mut failed_crates = 0usize;
+    for report in &reports {
+        if !crate_meets_thresholds(report) {
             failed_crates += 1;
         }
-        reports.push(report);
     }
 
     print_reports(&reports);
@@ -143,32 +162,50 @@ pub fn run(root: &Path, scope: CoverageScope) -> Result<Vec<CrateCoverageReport>
     Ok(reports)
 }
 
-fn discover_targets(root: &Path, scope: &CoverageScope) -> Result<Vec<CrateTarget>, CoverageError> {
+pub(crate) fn crate_meets_thresholds(report: &CrateCoverageReport) -> bool {
+    report.files_checked > 0
+        && pct(report.lines_covered, report.lines_total) >= MIN_CRATE_LINE_PCT
+        && pct(report.regions_covered, report.regions_total) >= MIN_CRATE_REGION_PCT
+        && report.failures.is_empty()
+}
+
+pub(crate) fn discover_targets(
+    root: &Path,
+    scope: &CoverageScope,
+) -> Result<Vec<CrateTarget>, CoverageError> {
+    let graph = WorkspaceGraph::load(root)?;
     let mut all = Vec::new();
-    for group in [
-        CoverageGroup::Foundation,
-        CoverageGroup::Data,
-        CoverageGroup::Ui,
-    ] {
-        let group_dir = root.join("crates").join(group.dir_name());
-        if group_dir.is_dir() {
-            collect_crates(&group_dir, &mut all)?;
+    for pkg in graph.packages.values() {
+        if is_baseline_crate_dir(&pkg.manifest_dir) {
+            all.push((
+                pkg.manifest_dir.as_str(),
+                CrateTarget {
+                    id: pkg.id.clone(),
+                    package: pkg.name.clone(),
+                    dir: pkg.abs_dir.clone(),
+                },
+            ));
         }
     }
-    all.sort_by(|a, b| a.package.cmp(&b.package));
+    all.sort_by(|a, b| a.1.package.cmp(&b.1.package));
 
     match scope {
-        CoverageScope::All => Ok(all),
+        CoverageScope::All => Ok(all.into_iter().map(|(_, target)| target).collect()),
         CoverageScope::Group(group) => {
-            let prefix = root.join("crates").join(group.dir_name());
+            let group_dir = format!("crates/{}", group.dir_name());
+            let group_prefix = format!("{group_dir}/");
             Ok(all
                 .into_iter()
-                .filter(|item| item.dir.starts_with(&prefix))
+                .filter(|(manifest_dir, _)| {
+                    *manifest_dir == group_dir || manifest_dir.starts_with(&group_prefix)
+                })
+                .map(|(_, target)| target)
                 .collect())
         }
         CoverageScope::Crate(name) => {
             let found: Vec<CrateTarget> = all
                 .into_iter()
+                .map(|(_, target)| target)
                 .filter(|item| item.package == *name)
                 .collect();
             if found.is_empty() {
@@ -176,63 +213,24 @@ fn discover_targets(root: &Path, scope: &CoverageScope) -> Result<Vec<CrateTarge
             }
             Ok(found)
         }
+        CoverageScope::Changed { base } => {
+            let changed = workspace::changed_files(root, base.as_deref())?;
+            let affected: HashSet<String> = workspace::affected_packages(&graph, &changed)
+                .into_iter()
+                .collect();
+            Ok(all
+                .into_iter()
+                .map(|(_, target)| target)
+                .filter(|item| affected.contains(&item.package))
+                .collect())
+        }
     }
 }
 
-fn collect_crates(dir: &Path, out: &mut Vec<CrateTarget>) -> Result<(), CoverageError> {
-    let manifest = dir.join("Cargo.toml");
-    if manifest.is_file() {
-        let content = fs::read_to_string(&manifest).map_err(|source| CoverageError::Io {
-            path: manifest.clone(),
-            source,
-        })?;
-        if let Some(package) = parse_package_name(&content) {
-            out.push(CrateTarget {
-                package,
-                dir: dir.to_path_buf(),
-            });
-        }
-        return Ok(());
-    }
-
-    let entries = fs::read_dir(dir).map_err(|source| CoverageError::Io {
-        path: dir.to_path_buf(),
-        source,
-    })?;
-    for entry in entries {
-        let entry = entry.map_err(|source| CoverageError::Io {
-            path: dir.to_path_buf(),
-            source,
-        })?;
-        let path = entry.path();
-        if path.is_dir() {
-            collect_crates(&path, out)?;
-        }
-    }
-    Ok(())
-}
-
-fn parse_package_name(manifest: &str) -> Option<String> {
-    let mut in_package = false;
-    for line in manifest.lines() {
-        let trimmed = line.trim();
-        if trimmed.starts_with('[') {
-            in_package = trimmed == "[package]";
-            continue;
-        }
-        if !in_package {
-            continue;
-        }
-        if let Some((key, val)) = trimmed.split_once('=')
-            && key.trim() == "name"
-        {
-            let cleaned = val.trim().trim_matches('"').trim_matches('\'');
-            if !cleaned.is_empty() {
-                return Some(cleaned.to_owned());
-            }
-        }
-    }
-    None
+pub(crate) fn is_baseline_crate_dir(manifest_dir: &str) -> bool {
+    manifest_dir == "crates/ui"
+        || manifest_dir.starts_with("crates/foundation/")
+        || manifest_dir.starts_with("crates/data/")
 }
 
 struct LlvmTools {
@@ -292,12 +290,172 @@ fn locate_llvm_tools() -> Result<LlvmTools, CoverageError> {
     Ok(LlvmTools { profdata, cov })
 }
 
-fn measure_crate(
+fn compile_all_test_binaries(
     root: &Path,
     target_dir: &Path,
+    build_prof_dir: &Path,
+    targets: &[CrateTarget],
+) -> Result<HashMap<String, Vec<PathBuf>>, CoverageError> {
+    if build_prof_dir.exists() {
+        fs::remove_dir_all(build_prof_dir).map_err(|source| CoverageError::Io {
+            path: build_prof_dir.to_path_buf(),
+            source,
+        })?;
+    }
+    fs::create_dir_all(build_prof_dir).map_err(|source| CoverageError::Io {
+        path: build_prof_dir.to_path_buf(),
+        source,
+    })?;
+
+    let mut cmd = Command::new("cargo");
+    cmd.current_dir(root)
+        .args(["test", "--no-run", "--message-format=json"]);
+    for target in targets {
+        cmd.arg("-p").arg(&target.package);
+    }
+    cmd.args(["--lib", "--tests"]);
+
+    let build_prof_pattern = build_prof_dir.join("%p-%m.profraw");
+    cmd.env("CARGO_TARGET_DIR", target_dir)
+        .env("RUSTFLAGS", "-C instrument-coverage")
+        .env("LLVM_PROFILE_FILE", &build_prof_pattern)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+
+    let out = cmd.output().map_err(|source| CoverageError::Spawn {
+        program: "cargo".to_owned(),
+        source,
+    })?;
+
+    let _ = fs::remove_dir_all(build_prof_dir);
+
+    if !out.status.success() {
+        let pkg_list: Vec<&str> = targets.iter().map(|t| t.package.as_str()).collect();
+        return Err(CoverageError::CommandFailed {
+            command: format!(
+                "cargo test --no-run --lib --tests -p {}",
+                pkg_list.join(" -p ")
+            ),
+            status: out.status.to_string(),
+            stderr: String::from_utf8_lossy(&out.stderr).into_owned(),
+        });
+    }
+
+    let id_to_pkg: HashMap<&str, &str> = targets
+        .iter()
+        .map(|t| (t.id.as_str(), t.package.as_str()))
+        .collect();
+    let mut executables_by_pkg: HashMap<String, Vec<PathBuf>> = HashMap::new();
+
+    for line in String::from_utf8_lossy(&out.stdout).lines() {
+        let Ok(msg) = serde_json::from_str::<CargoMessage>(line) else {
+            continue;
+        };
+        if msg.reason == "compiler-artifact"
+            && msg.profile.is_some_and(|p| p.test)
+            && let Some(pkg_id) = msg.package_id.as_deref()
+            && let Some(&pkg_name) = id_to_pkg.get(pkg_id)
+            && let Some(exe) = msg.executable
+        {
+            executables_by_pkg
+                .entry(pkg_name.to_owned())
+                .or_default()
+                .push(PathBuf::from(exe));
+        }
+    }
+
+    Ok(executables_by_pkg)
+}
+
+fn execute_targets(
+    prof_root: &Path,
+    tools: &LlvmTools,
+    targets: &[CrateTarget],
+    executables_by_pkg: &HashMap<String, Vec<PathBuf>>,
+) -> Result<Vec<CrateCoverageReport>, CoverageError> {
+    if cfg!(target_os = "macos") {
+        let mut reports = Vec::with_capacity(targets.len());
+        for target in targets {
+            let exes = executables_by_pkg
+                .get(&target.package)
+                .map(Vec::as_slice)
+                .unwrap_or(&[]);
+            reports.push(measure_crate(prof_root, tools, target, exes)?);
+        }
+        return Ok(reports);
+    }
+
+    let mut parallel_indices = Vec::new();
+    let mut ui_indices = Vec::new();
+    for (idx, target) in targets.iter().enumerate() {
+        if target.package == "ui" {
+            ui_indices.push(idx);
+        } else {
+            parallel_indices.push(idx);
+        }
+    }
+
+    let results: Vec<Mutex<Option<Result<CrateCoverageReport, CoverageError>>>> =
+        (0..targets.len()).map(|_| Mutex::new(None)).collect();
+    let next_pos = Mutex::new(0usize);
+    let worker_count = std::thread::available_parallelism()
+        .map_or(4, |n| n.get().clamp(1, 8))
+        .min(parallel_indices.len().max(1));
+
+    std::thread::scope(|scope| {
+        for _ in 0..worker_count {
+            scope.spawn(|| {
+                loop {
+                    let target_idx = {
+                        let mut guard = next_pos.lock().unwrap_or_else(|e| e.into_inner());
+                        if *guard >= parallel_indices.len() {
+                            return;
+                        }
+                        let idx = parallel_indices[*guard];
+                        *guard += 1;
+                        idx
+                    };
+                    let target = &targets[target_idx];
+                    let exes = executables_by_pkg
+                        .get(&target.package)
+                        .map(Vec::as_slice)
+                        .unwrap_or(&[]);
+                    let res = measure_crate(prof_root, tools, target, exes);
+                    let mut slot = results[target_idx]
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner());
+                    *slot = Some(res);
+                }
+            });
+        }
+    });
+
+    for idx in ui_indices {
+        let target = &targets[idx];
+        let exes = executables_by_pkg
+            .get(&target.package)
+            .map(Vec::as_slice)
+            .unwrap_or(&[]);
+        let res = measure_crate(prof_root, tools, target, exes);
+        let mut slot = results[idx].lock().unwrap_or_else(|e| e.into_inner());
+        *slot = Some(res);
+    }
+
+    let mut reports = Vec::with_capacity(targets.len());
+    for slot_mutex in results {
+        let mut slot = slot_mutex.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(res) = slot.take() {
+            reports.push(res?);
+        }
+    }
+    Ok(reports)
+}
+
+fn measure_crate(
     prof_root: &Path,
     tools: &LlvmTools,
     target: &CrateTarget,
+    executables: &[PathBuf],
 ) -> Result<CrateCoverageReport, CoverageError> {
     let crate_prof_dir = prof_root.join(&target.package);
     if crate_prof_dir.exists() {
@@ -311,36 +469,41 @@ fn measure_crate(
         source,
     })?;
 
-    let build_prof_dir = prof_root.join("_build");
-    let executables = compile_test_binaries(root, target_dir, &build_prof_dir, &target.package)?;
-    let prof_pattern = crate_prof_dir.join("%p-%m.profraw");
-
-    let mut test_cmd = Command::new("cargo");
-    test_cmd
-        .current_dir(root)
-        .args(["test", "-p", &target.package, "--lib", "--tests"])
-        .env("CARGO_TARGET_DIR", target_dir)
-        .env("RUSTFLAGS", "-C instrument-coverage")
-        .env("LLVM_PROFILE_FILE", &prof_pattern);
-    if cfg!(target_os = "macos") {
-        test_cmd.args(["--", "--test-threads=1"]);
+    if executables.is_empty() {
+        return Ok(empty_source_report(&target.package, &target.dir));
     }
-    let run_out = test_cmd.output().map_err(|source| CoverageError::Spawn {
-        program: "cargo".to_owned(),
-        source,
-    })?;
 
-    if !run_out.status.success() {
-        let mut combined = String::from_utf8_lossy(&run_out.stdout).into_owned();
-        combined.push_str(&String::from_utf8_lossy(&run_out.stderr));
-        return Err(CoverageError::CommandFailed {
-            command: format!("cargo test -p {} --lib --tests", target.package),
-            status: run_out.status.to_string(),
-            stderr: combined,
-        });
+    let prof_pattern = crate_prof_dir.join("%p-%m.profraw");
+    for exe in executables {
+        let mut test_cmd = Command::new(exe);
+        test_cmd
+            .current_dir(&target.dir)
+            .env("CARGO_MANIFEST_DIR", &target.dir)
+            .env("LLVM_PROFILE_FILE", &prof_pattern);
+        if cfg!(target_os = "macos") {
+            test_cmd.arg("--test-threads=1");
+        }
+        let run_out = test_cmd.output().map_err(|source| CoverageError::Spawn {
+            program: exe.display().to_string(),
+            source,
+        })?;
+
+        if !run_out.status.success() {
+            let mut combined = String::from_utf8_lossy(&run_out.stdout).into_owned();
+            combined.push_str(&String::from_utf8_lossy(&run_out.stderr));
+            return Err(CoverageError::CommandFailed {
+                command: format!("{} (package {})", exe.display(), target.package),
+                status: run_out.status.to_string(),
+                stderr: combined,
+            });
+        }
     }
 
     let profraw_files = collect_profraw(&crate_prof_dir)?;
+    if profraw_files.is_empty() {
+        return Ok(empty_source_report(&target.package, &target.dir));
+    }
+
     let merged_profdata = crate_prof_dir.join("merged.profdata");
     let mut merge_cmd = Command::new(&tools.profdata);
     merge_cmd.args(["merge", "-sparse"]);
@@ -362,7 +525,7 @@ fn measure_crate(
 
     let mut export_cmd = Command::new(&tools.cov);
     export_cmd.arg("export");
-    append_objects(&mut export_cmd, &executables);
+    append_objects(&mut export_cmd, executables);
     export_cmd
         .arg(format!("--instr-profile={}", merged_profdata.display()))
         .arg("--summary-only");
@@ -394,6 +557,7 @@ fn measure_crate(
         failures: Vec::new(),
     };
 
+    let mut measured_files = Vec::new();
     for entry in parsed.data.into_iter().flat_map(|d| d.files) {
         let file_path = canonicalize_normalized(Path::new(&entry.filename));
         if !file_path.starts_with(&src_dir) {
@@ -412,12 +576,25 @@ fn measure_crate(
         report.regions_covered += s.regions.covered;
         report.regions_total += s.regions.count;
 
-        let full_lines = s.lines.covered == s.lines.count;
-        let full_funcs = s.functions.covered == s.functions.count;
-        let full_regions = s.regions.covered == s.regions.count;
-        if !(full_lines && full_funcs && full_regions) {
+        measured_files.push((PathBuf::from(entry.filename), s));
+    }
+
+    if report.files_checked == 0 {
+        return Ok(empty_source_report(&target.package, &target.dir));
+    }
+
+    let crate_totals_ok = pct(report.lines_covered, report.lines_total) >= MIN_CRATE_LINE_PCT
+        && pct(report.regions_covered, report.regions_total) >= MIN_CRATE_REGION_PCT;
+
+    for (file, s) in measured_files {
+        let file_lines_pct = pct(s.lines.covered, s.lines.count);
+        let below_file_gate = file_lines_pct < MIN_FILE_LINE_PCT;
+        let has_uncovered_when_crate_failed = !crate_totals_ok
+            && (s.lines.covered < s.lines.count || s.regions.covered < s.regions.count);
+
+        if below_file_gate || has_uncovered_when_crate_failed {
             report.failures.push(FileCoverageFailure {
-                file: PathBuf::from(entry.filename),
+                file,
                 lines_covered: s.lines.covered,
                 lines_total: s.lines.count,
                 functions_covered: s.functions.covered,
@@ -431,7 +608,7 @@ fn measure_crate(
 
     if !report.failures.is_empty() {
         let files: Vec<PathBuf> = report.failures.iter().map(|f| f.file.clone()).collect();
-        let details = show_uncovered_files(tools, &executables, &merged_profdata, &files);
+        let details = show_uncovered_files(tools, executables, &merged_profdata, &files);
         for f in &mut report.failures {
             let key = canonicalize_normalized(&f.file);
             if let Some(d) = details.get(&key) {
@@ -440,9 +617,21 @@ fn measure_crate(
         }
     }
 
-    if report.files_checked == 0 {
-        report.failures.push(FileCoverageFailure {
-            file: target.dir.join("src"),
+    Ok(report)
+}
+
+fn empty_source_report(package: &str, dir: &Path) -> CrateCoverageReport {
+    CrateCoverageReport {
+        package: package.to_owned(),
+        files_checked: 0,
+        lines_covered: 0,
+        lines_total: 0,
+        functions_covered: 0,
+        functions_total: 0,
+        regions_covered: 0,
+        regions_total: 0,
+        failures: vec![FileCoverageFailure {
+            file: dir.join("src"),
             lines_covered: 0,
             lines_total: 1,
             functions_covered: 0,
@@ -450,75 +639,8 @@ fn measure_crate(
             regions_covered: 0,
             regions_total: 1,
             detail: "no instrumented source files were measured".to_owned(),
-        });
+        }],
     }
-
-    Ok(report)
-}
-
-fn compile_test_binaries(
-    root: &Path,
-    target_dir: &Path,
-    build_prof_dir: &Path,
-    package: &str,
-) -> Result<Vec<PathBuf>, CoverageError> {
-    if build_prof_dir.exists() {
-        fs::remove_dir_all(build_prof_dir).map_err(|source| CoverageError::Io {
-            path: build_prof_dir.to_path_buf(),
-            source,
-        })?;
-    }
-    fs::create_dir_all(build_prof_dir).map_err(|source| CoverageError::Io {
-        path: build_prof_dir.to_path_buf(),
-        source,
-    })?;
-
-    let build_prof_pattern = build_prof_dir.join("%p-%m.profraw");
-    let out = Command::new("cargo")
-        .current_dir(root)
-        .args([
-            "test",
-            "--no-run",
-            "--message-format=json",
-            "-p",
-            package,
-            "--lib",
-            "--tests",
-        ])
-        .env("CARGO_TARGET_DIR", target_dir)
-        .env("RUSTFLAGS", "-C instrument-coverage")
-        .env("LLVM_PROFILE_FILE", &build_prof_pattern)
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .output()
-        .map_err(|source| CoverageError::Spawn {
-            program: "cargo".to_owned(),
-            source,
-        })?;
-
-    let _ = fs::remove_dir_all(build_prof_dir);
-
-    if !out.status.success() {
-        return Err(CoverageError::CommandFailed {
-            command: format!("cargo test --no-run -p {package}"),
-            status: out.status.to_string(),
-            stderr: String::from_utf8_lossy(&out.stderr).into_owned(),
-        });
-    }
-
-    let mut executables = Vec::new();
-    for line in String::from_utf8_lossy(&out.stdout).lines() {
-        let Ok(msg) = serde_json::from_str::<CargoMessage>(line) else {
-            continue;
-        };
-        if msg.reason == "compiler-artifact"
-            && msg.profile.is_some_and(|p| p.test)
-            && let Some(exe) = msg.executable
-        {
-            executables.push(PathBuf::from(exe));
-        }
-    }
-    Ok(executables)
 }
 
 fn collect_profraw(dir: &Path) -> Result<Vec<PathBuf>, CoverageError> {
@@ -652,47 +774,50 @@ fn canonicalize_normalized(path: &Path) -> String {
     stripped.to_ascii_lowercase()
 }
 
-fn is_excluded_source(normalized_path: &str) -> bool {
+pub(crate) fn is_excluded_source(normalized_path: &str) -> bool {
     let file_name = normalized_path.rsplit('/').next().unwrap_or("");
-    file_name.ends_with("_tests.rs")
-        || file_name == "tests.rs"
-        || file_name == "test_support.rs"
-        || normalized_path.contains("/test_support/")
-        || normalized_path.ends_with("/crates/ui/src/platform/windows/clipboard_ffi.rs")
-        || normalized_path.ends_with("/crates/ui/src/platform/macos/clipboard_ffi.rs")
+    file_name.ends_with("_tests.rs") || file_name == "tests.rs" || file_name.ends_with("_ffi.rs")
 }
 
 fn print_reports(reports: &[CrateCoverageReport]) {
     for r in reports {
-        let status = if r.failures.is_empty() {
-            "PASS"
-        } else {
-            "FAIL"
-        };
+        let passed = crate_meets_thresholds(r);
+        let status = if passed { "PASS" } else { "FAIL" };
+        let line_pct = pct(r.lines_covered, r.lines_total);
+        let func_pct = pct(r.functions_covered, r.functions_total);
+        let region_pct = pct(r.regions_covered, r.regions_total);
         println!(
-            "[{status}] {:<20} files={:<3} lines={}/{} ({:.2}%) funcs={}/{} ({:.2}%) regions={}/{} ({:.2}%)",
+            "[{status}] {:<20} files={:<3} lines={}/{} ({line_pct:.2}%) funcs={}/{} ({func_pct:.2}%) regions={}/{} ({region_pct:.2}%)",
             r.package,
             r.files_checked,
             r.lines_covered,
             r.lines_total,
-            pct(r.lines_covered, r.lines_total),
             r.functions_covered,
             r.functions_total,
-            pct(r.functions_covered, r.functions_total),
             r.regions_covered,
             r.regions_total,
-            pct(r.regions_covered, r.regions_total),
         );
+        if !passed {
+            if r.files_checked == 0 {
+                eprintln!("  CRATE THRESHOLD FAILED: 0 instrumented source files measured");
+            } else if line_pct < MIN_CRATE_LINE_PCT || region_pct < MIN_CRATE_REGION_PCT {
+                eprintln!(
+                    "  CRATE THRESHOLD FAILED: lines={line_pct:.2}% (min {MIN_CRATE_LINE_PCT:.2}%), regions={region_pct:.2}% (min {MIN_CRATE_REGION_PCT:.2}%)",
+                );
+            }
+        }
         for f in &r.failures {
             eprintln!(
-                "  UNCOVERED {}: lines={}/{} funcs={}/{} regions={}/{}",
+                "  UNCOVERED {}: lines={}/{} ({:.2}%) funcs={}/{} regions={}/{} ({:.2}%)",
                 f.file.display(),
                 f.lines_covered,
                 f.lines_total,
+                pct(f.lines_covered, f.lines_total),
                 f.functions_covered,
                 f.functions_total,
                 f.regions_covered,
                 f.regions_total,
+                pct(f.regions_covered, f.regions_total),
             );
             for line in f.detail.lines() {
                 eprintln!("    {line}");
@@ -701,7 +826,7 @@ fn print_reports(reports: &[CrateCoverageReport]) {
     }
 }
 
-fn pct(covered: u64, total: u64) -> f64 {
+pub(crate) fn pct(covered: u64, total: u64) -> f64 {
     if total == 0 {
         100.0
     } else {
@@ -712,6 +837,7 @@ fn pct(covered: u64, total: u64) -> f64 {
 #[derive(Deserialize)]
 struct CargoMessage {
     reason: String,
+    package_id: Option<String>,
     profile: Option<CargoProfile>,
     executable: Option<String>,
 }

@@ -25,7 +25,7 @@ use ui::{
 use crate::{
     descriptor::{InstrumentKindFilter, InstrumentRole, WidgetCategory, WidgetDescriptor},
     identity::WidgetId,
-    pane::gallery::{GalleryAction, GalleryActionQueue},
+    pane::gallery::state::{GalleryAction, GalleryActionQueue},
     registry::WidgetRegistry,
     services::LanguageState,
     status::clear_children,

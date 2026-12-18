@@ -4,10 +4,12 @@ use std::{
     sync::Arc,
 };
 
-use i18n::{Locale, Translate};
+use i18n::{locale::Locale, translate::Translate};
 use market_model::{
-    CatalogSnapshot, InstrumentKind, InstrumentSelection, ListingInfo, ListingStatus,
-    ScopeDescriptor, VenueId, VenueRoute,
+    instrument::{
+        CatalogSnapshot, InstrumentKind, InstrumentSelection, ListingInfo, ListingStatus,
+    },
+    venue::{ScopeDescriptor, VenueId, VenueRoute},
 };
 use nucleo::{
     Config as MatcherConfig, Matcher, Utf32Str,

@@ -4,9 +4,9 @@ use std::{
     sync::Arc,
 };
 
-use data_core::ReleaseManifest;
-use download::DEFAULT_RELEASES_PAGE_URL;
-use i18n::{Locale, Translate};
+use data_core::download::ReleaseManifest;
+use download::release::DEFAULT_RELEASES_PAGE_URL;
+use i18n::{locale::Locale, translate::Translate};
 use smol_str::{SmolStr, format_smolstr};
 use ui::{
     app::Window,
@@ -26,7 +26,7 @@ use ui::{
     tree::{NodeId, ScrollAxes},
 };
 
-use crate::updater::{UpdaterController, UpdaterPhase};
+use crate::updater::controller::{UpdaterController, UpdaterPhase};
 
 const AVAILABLE_MAX_WIDTH: f32 = 960.0;
 const COMPACT_WIDTH: f32 = 640.0;

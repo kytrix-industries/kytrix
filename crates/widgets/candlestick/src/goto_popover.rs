@@ -20,7 +20,7 @@ use ui::{
     theme::{ControlSize, TextRole, Theme},
     tree::NodeId,
 };
-use widget::prelude::LanguageState;
+use widget::services::LanguageState;
 
 use crate::time_axis::{format_date_time_inputs, parse_go_to_datetime};
 

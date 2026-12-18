@@ -2,7 +2,7 @@ use std::{
     net::{Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV4, SocketAddrV6},
     sync::{
         Arc,
-        atomic::{AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
     },
     time::Duration,
 };
@@ -13,27 +13,39 @@ use futures::{SinkExt, StreamExt};
 use http::{HeaderMap, HeaderValue, Method, Request, Response, StatusCode, header::LOCATION};
 use hyper::{body::Incoming, server::conn::http1, service::service_fn};
 use hyper_util::rt::TokioIo;
+use proptest::prelude::*;
 use reqwest::dns::{Name, Resolve};
 use smol_str::SmolStr;
-use tokio::{io::AsyncWriteExt, net::TcpListener};
+use tokio::{
+    io::{AsyncReadExt, AsyncWriteExt},
+    net::TcpListener,
+    sync::mpsc,
+};
 use tokio_util::sync::CancellationToken;
 use url::Url;
 use yawc::frame::OpCode;
 
 use crate::{
-    DefaultSystemProxy, HostAllowlist, HttpClientPool, HttpProfile, HttpRequest, LifecycleBarrier,
-    ProxyAuth, ProxyEndpoint, ProxyRouter, ProxyRule, ProxyTable, ResolvedProxy, RouteKey,
-    Socks5Endpoint, SystemProxyProvider, TransportError, TransportHub, TransportPolicy,
-    WsClientPool, WsMessage,
     dns::{LocalhostDnsResolver, is_localhost_domain},
-    http::{build_http_client, is_followable_redirect, validate_redirect_target},
-    proxy::parse::{
-        GnomeProxySettings, glob_match, normalize_host, pac_dns_domain_is, pac_dns_domain_levels,
-        pac_is_in_net, pac_is_plain_host_name, pac_local_host_or_domain_is, parse_env_proxy,
-        parse_gnome_proxy, parse_kde_kioslaverc, parse_pac_result, parse_proxy_url,
-        parse_winhttp_proxy_list, should_bypass,
+    error::TransportError,
+    http::{
+        HostAllowlist, HttpClientPool, HttpProfile, HttpRequest, build_http_client,
+        is_followable_redirect, validate_redirect_target,
     },
-    ws::{build_ws_client, decode_frame, validate_ws_scheme},
+    hub::{LifecycleBarrier, TransportHub, TransportPolicy},
+    proxy::{
+        parse::{
+            GnomeProxySettings, glob_match, normalize_host, pac_dns_domain_is,
+            pac_dns_domain_levels, pac_is_in_net, pac_is_plain_host_name,
+            pac_local_host_or_domain_is, parse_env_proxy, parse_gnome_proxy, parse_kde_kioslaverc,
+            parse_pac_result, parse_proxy_url, parse_winhttp_proxy_list, should_bypass,
+        },
+        router::{
+            DefaultSystemProxy, ProxyAuth, ProxyEndpoint, ProxyRouter, ProxyRule, ProxyTable,
+            ResolvedProxy, RouteKey, Socks5Endpoint, SystemProxyProvider,
+        },
+    },
+    ws::{WsClientPool, WsMessage, build_ws_client, decode_frame, validate_ws_scheme},
 };
 
 struct FakeSystemProxy {
@@ -51,80 +63,196 @@ impl SystemProxyProvider for FakeSystemProxy {
     }
 }
 
-#[test]
-fn error_helpers_and_display() {
-    let cases = vec![
-        TransportError::InvalidProxy {
-            reason: SmolStr::new_static("bad"),
-        },
-        TransportError::SystemProxy {
-            reason: SmolStr::new_static("sys"),
-        },
-        TransportError::ClientBuild {
-            reason: SmolStr::new_static("build"),
-        },
-        TransportError::Request {
-            reason: SmolStr::new_static("conn"),
-            is_connect: true,
-            is_timeout: false,
-        },
-        TransportError::Request {
-            reason: SmolStr::new_static("to"),
-            is_connect: false,
-            is_timeout: true,
-        },
-        TransportError::ResponseRead {
-            reason: SmolStr::new_static("read"),
-        },
-        TransportError::ResponseBodyTooLarge {
-            limit: 10,
-            actual: Some(20),
-        },
-        TransportError::RedirectLimit { limit: 3 },
-        TransportError::RedirectMissingLocation,
-        TransportError::RedirectMalformedLocation {
-            location: SmolStr::new_static(":::"),
-        },
-        TransportError::RedirectDisallowedScheme {
-            scheme: SmolStr::new_static("ftp"),
-        },
-        TransportError::RedirectDowngrade,
-        TransportError::RedirectDisallowedHost {
-            host: SmolStr::new_static("evil.example"),
-        },
-        TransportError::Cancelled,
-        TransportError::InvalidWebSocketScheme {
-            scheme: SmolStr::new_static("http"),
-        },
-        TransportError::WebSocketConnect {
-            reason: SmolStr::new_static("ws"),
-            is_timeout: true,
-        },
-        TransportError::WebSocketIo {
-            reason: SmolStr::new_static("io"),
-        },
-        TransportError::Closed,
-    ];
-    for e in &cases {
-        assert!(!e.to_string().is_empty());
-        assert!(!format!("{e:?}").is_empty());
-        assert_eq!(e, &e.clone());
+fn env_lookup(pairs: &[(&str, &str)]) -> impl Fn(&str) -> Option<String> {
+    let map: AHashMap<String, String> = pairs
+        .iter()
+        .map(|(k, v)| ((*k).to_owned(), (*v).to_owned()))
+        .collect();
+    move |k: &str| map.get(k).cloned()
+}
+
+fn incompressible_payload(len: usize) -> Bytes {
+    let mut data = Vec::with_capacity(len);
+    let mut state = 0x9E37_79B9_7F4A_7C15_u64;
+    for _ in 0..len {
+        state = state.wrapping_mul(6364136223846793005).wrapping_add(1);
+        data.push((state >> 56) as u8);
     }
-    assert!(cases[0].is_connect_only());
-    assert!(cases[1].is_connect_only());
-    assert!(cases[2].is_connect_only());
-    assert!(cases[3].is_connect_only());
-    assert!(!cases[4].is_connect_only());
-    assert!(cases[4].is_timeout());
-    assert!(cases[15].is_timeout());
-    assert!(!cases[3].is_timeout());
-    assert!(cases[13].is_cancelled());
-    assert!(cases[17].is_cancelled());
-    assert!(!cases[0].is_cancelled());
+    Bytes::from(data)
 }
 
 #[test]
-fn proxy_parsing_bypass_and_pac_helpers() {
+fn error_classification_and_display() {
+    let cases = [
+        (
+            TransportError::InvalidProxy {
+                reason: SmolStr::new_static("bad"),
+            },
+            true,
+            false,
+            false,
+            "bad",
+        ),
+        (
+            TransportError::SystemProxy {
+                reason: SmolStr::new_static("sys"),
+            },
+            true,
+            false,
+            false,
+            "sys",
+        ),
+        (
+            TransportError::ClientBuild {
+                reason: SmolStr::new_static("build"),
+            },
+            true,
+            false,
+            false,
+            "build",
+        ),
+        (
+            TransportError::Request {
+                reason: SmolStr::new_static("conn"),
+                is_connect: true,
+                is_timeout: false,
+            },
+            true,
+            false,
+            false,
+            "conn",
+        ),
+        (
+            TransportError::Request {
+                reason: SmolStr::new_static("to"),
+                is_connect: false,
+                is_timeout: true,
+            },
+            false,
+            true,
+            false,
+            "to",
+        ),
+        (
+            TransportError::ResponseRead {
+                reason: SmolStr::new_static("read"),
+            },
+            false,
+            false,
+            false,
+            "read",
+        ),
+        (
+            TransportError::ResponseBodyTooLarge {
+                limit: 10,
+                actual: Some(20),
+            },
+            false,
+            false,
+            false,
+            "10",
+        ),
+        (
+            TransportError::RedirectLimit { limit: 3 },
+            false,
+            false,
+            false,
+            "3",
+        ),
+        (
+            TransportError::RedirectMissingLocation,
+            false,
+            false,
+            false,
+            "Location",
+        ),
+        (
+            TransportError::RedirectMalformedLocation {
+                location: SmolStr::new_static(":::"),
+            },
+            false,
+            false,
+            false,
+            ":::",
+        ),
+        (
+            TransportError::RedirectDisallowedScheme {
+                scheme: SmolStr::new_static("ftp"),
+            },
+            false,
+            false,
+            false,
+            "ftp",
+        ),
+        (
+            TransportError::RedirectDowngrade,
+            false,
+            false,
+            false,
+            "downgrade",
+        ),
+        (
+            TransportError::RedirectDisallowedHost {
+                host: SmolStr::new_static("evil.example"),
+            },
+            false,
+            false,
+            false,
+            "evil.example",
+        ),
+        (TransportError::Cancelled, false, false, true, "cancelled"),
+        (
+            TransportError::InvalidWebSocketScheme {
+                scheme: SmolStr::new_static("http"),
+            },
+            false,
+            false,
+            false,
+            "http",
+        ),
+        (
+            TransportError::WebSocketConnect {
+                reason: SmolStr::new_static("ws"),
+                is_timeout: true,
+            },
+            false,
+            true,
+            false,
+            "ws",
+        ),
+        (
+            TransportError::WebSocketConnect {
+                reason: SmolStr::new_static("ws-refused"),
+                is_timeout: false,
+            },
+            false,
+            false,
+            false,
+            "ws-refused",
+        ),
+        (
+            TransportError::WebSocketIo {
+                reason: SmolStr::new_static("io"),
+            },
+            false,
+            false,
+            false,
+            "io",
+        ),
+        (TransportError::Closed, false, false, true, "closed"),
+    ];
+
+    for (err, expect_connect, expect_timeout, expect_cancelled, snippet) in cases {
+        let rendered = err.to_string();
+        assert!(rendered.contains(snippet));
+        assert_eq!(err.is_connect_only(), expect_connect);
+        assert_eq!(err.is_timeout(), expect_timeout);
+        assert_eq!(err.is_cancelled(), expect_cancelled);
+    }
+}
+
+#[test]
+fn proxy_normalize_host_and_bypass_rules() {
     assert_eq!(
         normalize_host("  Example.COM ").unwrap().as_str(),
         "example.com"
@@ -140,14 +268,16 @@ fn proxy_parsing_bypass_and_pac_helpers() {
     let https_url = Url::parse("https://api.example.com/v1").unwrap();
     let local_url = Url::parse("http://intranet/path").unwrap();
     let loopback_url = Url::parse("http://127.0.0.1:9000/").unwrap();
+    let loopback_v6_url = Url::parse("http://[::1]:9000/").unwrap();
     let ip_v4_url = Url::parse("http://10.1.2.3:8080/").unwrap();
     let ip_v6_url = Url::parse("http://[fe80::1]:8080/").unwrap();
     let no_host_url = Url::parse("data:text/plain,hi").unwrap();
 
     assert!(!should_bypass(&no_host_url, "*"));
     assert!(should_bypass(&http_url, "*"));
-    assert!(should_bypass(&local_url, ", ; <local>"));
+    assert!(should_bypass(&local_url, ", ; <LOCAL>"));
     assert!(should_bypass(&loopback_url, "<local>"));
+    assert!(should_bypass(&loopback_v6_url, "<local>"));
     assert!(should_bypass(
         &Url::parse("http://api.localhost/").unwrap(),
         "<local>"
@@ -173,6 +303,8 @@ fn proxy_parsing_bypass_and_pac_helpers() {
         "<local>"
     ));
     assert!(!should_bypass(&https_url, "<local>"));
+    assert!(!should_bypass(&ip_v4_url, "<local>"));
+
     assert!(should_bypass(&ip_v4_url, "10.0.0.0/8"));
     assert!(should_bypass(&ip_v4_url, "0.0.0.0/0"));
     assert!(!should_bypass(&ip_v4_url, "192.168.0.0/16"));
@@ -181,12 +313,16 @@ fn proxy_parsing_bypass_and_pac_helpers() {
     assert!(!should_bypass(&ip_v6_url, "2001::/16"));
     assert!(!should_bypass(&ip_v6_url, "10.0.0.0/8"));
     assert!(!should_bypass(&ip_v4_url, "10.0.0.0/33"));
+    assert!(!should_bypass(&ip_v6_url, "fe80::/129"));
     assert!(!should_bypass(&ip_v4_url, "not-an-ip/8"));
     assert!(!should_bypass(&ip_v4_url, "10.0.0.0/bad"));
+
     assert!(should_bypass(&http_url, "api.example.com:8080"));
     assert!(!should_bypass(&http_url, "api.example.com:9090"));
     assert!(should_bypass(&ip_v6_url, "[fe80::1]:8080"));
     assert!(should_bypass(&ip_v6_url, "[fe80::1]"));
+    assert!(!should_bypass(&ip_v6_url, "[fe80::1]:9090"));
+
     assert!(should_bypass(&http_url, "*.example.com"));
     assert!(should_bypass(
         &http_url,
@@ -200,12 +336,23 @@ fn proxy_parsing_bypass_and_pac_helpers() {
         ".example.com"
     ));
     assert!(should_bypass(&https_url, "example.com"));
+    assert!(!should_bypass(
+        &Url::parse("https://notexample.com").unwrap(),
+        "example.com"
+    ));
     assert!(!should_bypass(&https_url, "other.com"));
 
     assert!(glob_match("abc", "a?c"));
     assert!(glob_match("abcdef", "a*f**"));
     assert!(glob_match("abcbd", "a*bd"));
     assert!(!glob_match("abc", "a*d"));
+}
+
+#[test]
+fn proxy_url_winhttp_pac_env_kde_gnome_and_pac_helpers() {
+    let http_url = Url::parse("http://api.example.com:8080/v1").unwrap();
+    let https_url = Url::parse("https://api.example.com/v1").unwrap();
+    let wss_url = Url::parse("wss://api.example.com/stream").unwrap();
 
     assert!(parse_proxy_url("   ", "http").is_err());
     assert!(parse_proxy_url("http://[::1", "http").is_err());
@@ -216,18 +363,32 @@ fn proxy_parsing_bypass_and_pac_helpers() {
 
     let p_http = parse_proxy_url("http://u%201:p%3A2@127.0.0.1:8080", "http").unwrap();
     assert!(!p_http.is_direct());
-    assert!(
-        p_http
-            .endpoint_url()
-            .unwrap()
-            .contains("u%201:p%3A2@127.0.0.1:8080")
+    assert_eq!(
+        p_http.endpoint_url().as_deref(),
+        Some("http://u%201:p%3A2@127.0.0.1:8080")
+    );
+    let p_https = parse_proxy_url("https://PROXY.EXAMPLE.COM:8443", "http").unwrap();
+    assert_eq!(
+        p_https.endpoint_url().as_deref(),
+        Some("http://proxy.example.com:8443")
     );
     let p_s5 = parse_proxy_url("socks5://127.0.0.1:1080", "http").unwrap();
-    assert_eq!(p_s5.endpoint_url().unwrap(), "socks5://127.0.0.1:1080");
+    assert_eq!(
+        p_s5.endpoint_url().as_deref(),
+        Some("socks5://127.0.0.1:1080")
+    );
+    let p_s5_alias = parse_proxy_url("socks://127.0.0.1:1080", "http").unwrap();
+    assert_eq!(p_s5_alias, p_s5);
     let p_s5h = parse_proxy_url("socks5h://[::1]:1080", "http").unwrap();
-    assert_eq!(p_s5h.endpoint_url().unwrap(), "socks5h://[::1]:1080");
+    assert_eq!(
+        p_s5h.endpoint_url().as_deref(),
+        Some("socks5h://[::1]:1080")
+    );
     let p_user_only = parse_proxy_url("http://alice@127.0.0.1:8080", "http").unwrap();
-    assert!(p_user_only.endpoint_url().unwrap().contains("alice:@"));
+    assert_eq!(
+        p_user_only.endpoint_url().as_deref(),
+        Some("http://alice:@127.0.0.1:8080")
+    );
     assert!(ResolvedProxy::Direct.is_direct());
     assert!(ResolvedProxy::Direct.endpoint_url().is_none());
 
@@ -242,29 +403,36 @@ fn proxy_parsing_bypass_and_pac_helpers() {
         )
         .unwrap()
         .endpoint_url()
-        .unwrap(),
-        "http://127.0.0.1:8443"
+        .as_deref(),
+        Some("http://127.0.0.1:8443")
+    );
+    assert_eq!(
+        parse_winhttp_proxy_list("http=127.0.0.1:8080;https=127.0.0.1:8443", &wss_url)
+            .unwrap()
+            .endpoint_url()
+            .as_deref(),
+        Some("http://127.0.0.1:8443")
     );
     assert_eq!(
         parse_winhttp_proxy_list("http=127.0.0.1:8080", &https_url)
             .unwrap()
             .endpoint_url()
-            .unwrap(),
-        "http://127.0.0.1:8080"
+            .as_deref(),
+        Some("http://127.0.0.1:8080")
     );
     assert_eq!(
         parse_winhttp_proxy_list("socks=127.0.0.1:1080", &http_url)
             .unwrap()
             .endpoint_url()
-            .unwrap(),
-        "socks5h://127.0.0.1:1080"
+            .as_deref(),
+        Some("socks5h://127.0.0.1:1080")
     );
     assert_eq!(
         parse_winhttp_proxy_list("127.0.0.1:3128 127.0.0.1:3129", &http_url)
             .unwrap()
             .endpoint_url()
-            .unwrap(),
-        "http://127.0.0.1:3128"
+            .as_deref(),
+        Some("http://127.0.0.1:3128")
     );
     assert_eq!(
         parse_winhttp_proxy_list("ftp=127.0.0.1:21", &http_url).unwrap(),
@@ -279,32 +447,39 @@ fn proxy_parsing_bypass_and_pac_helpers() {
         parse_pac_result("PROXY 127.0.0.1:8080")
             .unwrap()
             .endpoint_url()
-            .unwrap(),
-        "http://127.0.0.1:8080"
+            .as_deref(),
+        Some("http://127.0.0.1:8080")
+    );
+    assert_eq!(
+        parse_pac_result("HTTP 127.0.0.1:8081")
+            .unwrap()
+            .endpoint_url()
+            .as_deref(),
+        Some("http://127.0.0.1:8081")
+    );
+    assert_eq!(
+        parse_pac_result("SOCKS 127.0.0.1:1080")
+            .unwrap()
+            .endpoint_url()
+            .as_deref(),
+        Some("socks5h://127.0.0.1:1080")
     );
     assert_eq!(
         parse_pac_result("SOCKS5 127.0.0.1:1080")
             .unwrap()
             .endpoint_url()
-            .unwrap(),
-        "socks5h://127.0.0.1:1080"
+            .as_deref(),
+        Some("socks5h://127.0.0.1:1080")
     );
     assert_eq!(
         parse_pac_result("GARBAGE; UNKNOWN 127.0.0.1:1").unwrap(),
         ResolvedProxy::Direct
     );
 
-    let env_map = |pairs: &[(&str, &str)]| {
-        let map: AHashMap<String, String> = pairs
-            .iter()
-            .map(|(k, v)| ((*k).to_owned(), (*v).to_owned()))
-            .collect();
-        move |k: &str| map.get(k).cloned()
-    };
     assert_eq!(
         parse_env_proxy(
             &https_url,
-            &env_map(&[
+            &env_lookup(&[
                 ("NO_PROXY", "example.com"),
                 ("HTTPS_PROXY", "127.0.0.1:8080")
             ]),
@@ -313,17 +488,20 @@ fn proxy_parsing_bypass_and_pac_helpers() {
         Some(ResolvedProxy::Direct)
     );
     assert_eq!(
-        parse_env_proxy(&https_url, &env_map(&[("https_proxy", "127.0.0.1:8443")]))
-            .unwrap()
-            .unwrap()
-            .endpoint_url()
-            .unwrap(),
-        "http://127.0.0.1:8443"
+        parse_env_proxy(
+            &https_url,
+            &env_lookup(&[("https_proxy", "127.0.0.1:8443")])
+        )
+        .unwrap()
+        .unwrap()
+        .endpoint_url()
+        .as_deref(),
+        Some("http://127.0.0.1:8443")
     );
     assert_eq!(
         parse_env_proxy(
             &http_url,
-            &env_map(&[
+            &env_lookup(&[
                 ("http_proxy", "  "),
                 ("ALL_PROXY", "socks5://127.0.0.1:1080")
             ]),
@@ -331,11 +509,19 @@ fn proxy_parsing_bypass_and_pac_helpers() {
         .unwrap()
         .unwrap()
         .endpoint_url()
-        .unwrap(),
-        "socks5://127.0.0.1:1080"
+        .as_deref(),
+        Some("socks5://127.0.0.1:1080")
     );
-    assert!(parse_env_proxy(&http_url, &env_map(&[("http_proxy", "ftp://a:2121")])).is_err());
-    assert_eq!(parse_env_proxy(&http_url, &env_map(&[])).unwrap(), None);
+    assert_eq!(
+        parse_env_proxy(&wss_url, &env_lookup(&[("SOCKS_SERVER", "127.0.0.1:1080")]),)
+            .unwrap()
+            .unwrap()
+            .endpoint_url()
+            .as_deref(),
+        Some("socks5h://127.0.0.1:1080")
+    );
+    assert!(parse_env_proxy(&http_url, &env_lookup(&[("http_proxy", "ftp://a:2121")])).is_err());
+    assert_eq!(parse_env_proxy(&http_url, &env_lookup(&[])).unwrap(), None);
 
     let kde = "\n# comment\n[Other]\nProxyType=1\n[Proxy Settings]\nno-equals-line\nProxyType=1\nhttpProxy=127.0.0.1 8080\nhttpsProxy=127.0.0.1 8443\nsocksProxy=127.0.0.1 1080\nNoProxyFor=localhost\nIgnored=1\n";
     assert_eq!(
@@ -343,16 +529,16 @@ fn proxy_parsing_bypass_and_pac_helpers() {
             .unwrap()
             .unwrap()
             .endpoint_url()
-            .unwrap(),
-        "http://127.0.0.1:8443"
+            .as_deref(),
+        Some("http://127.0.0.1:8443")
     );
     assert_eq!(
         parse_kde_kioslaverc(kde, &http_url)
             .unwrap()
             .unwrap()
             .endpoint_url()
-            .unwrap(),
-        "http://127.0.0.1:8080"
+            .as_deref(),
+        Some("http://127.0.0.1:8080")
     );
     assert_eq!(
         parse_kde_kioslaverc(kde, &Url::parse("http://localhost/").unwrap()).unwrap(),
@@ -366,8 +552,8 @@ fn proxy_parsing_bypass_and_pac_helpers() {
         .unwrap()
         .unwrap()
         .endpoint_url()
-        .unwrap(),
-        "socks5h://127.0.0.1:1080"
+        .as_deref(),
+        Some("socks5h://127.0.0.1:1080")
     );
     assert_eq!(
         parse_kde_kioslaverc("[Proxy Settings]\nProxyType=1\n", &https_url).unwrap(),
@@ -436,8 +622,8 @@ fn proxy_parsing_bypass_and_pac_helpers() {
         .unwrap()
         .unwrap()
         .endpoint_url()
-        .unwrap(),
-        "http://127.0.0.1:8443"
+        .as_deref(),
+        Some("http://127.0.0.1:8443")
     );
     assert!(
         parse_gnome_proxy(
@@ -472,8 +658,8 @@ fn proxy_parsing_bypass_and_pac_helpers() {
         .unwrap()
         .unwrap()
         .endpoint_url()
-        .unwrap(),
-        "http://127.0.0.1:8080"
+        .as_deref(),
+        Some("http://127.0.0.1:8080")
     );
     assert!(
         parse_gnome_proxy(
@@ -508,8 +694,8 @@ fn proxy_parsing_bypass_and_pac_helpers() {
         .unwrap()
         .unwrap()
         .endpoint_url()
-        .unwrap(),
-        "socks5h://127.0.0.1:1080"
+        .as_deref(),
+        Some("socks5h://127.0.0.1:1080")
     );
     assert!(
         parse_gnome_proxy(
@@ -546,6 +732,7 @@ fn proxy_parsing_bypass_and_pac_helpers() {
     );
 
     assert!(pac_dns_domain_is("api.example.com", ".example.com"));
+    assert!(!pac_dns_domain_is("api.other.com", ".example.com"));
     assert!(pac_is_plain_host_name("localhost"));
     assert!(!pac_is_plain_host_name("a.b"));
     assert_eq!(pac_dns_domain_levels("a.b.c"), 2);
@@ -554,8 +741,11 @@ fn proxy_parsing_bypass_and_pac_helpers() {
         "api.example.com",
         "API.EXAMPLE.COM"
     ));
+    assert!(!pac_local_host_or_domain_is("web", "api.example.com"));
     assert!(pac_is_in_net("10.1.2.3", "10.0.0.0", "255.0.0.0"));
+    assert!(!pac_is_in_net("192.168.1.1", "10.0.0.0", "255.0.0.0"));
     assert!(pac_is_in_net("fe80::1", "fe80::", "ffff::"));
+    assert!(!pac_is_in_net("2001::1", "fe80::", "ffff::"));
     assert!(!pac_is_in_net("not-an-ip", "10.0.0.0", "255.0.0.0"));
 }
 
@@ -569,22 +759,25 @@ fn default_system_proxy_resolve_and_fingerprint() {
 
 #[cfg(windows)]
 #[test]
-fn windows_system_proxy_real_and_injected_paths() {
+fn windows_winhttp_mock_and_ffi_take_pwstr() {
     use windows::{
         Win32::System::Memory::{GMEM_FIXED, GlobalAlloc},
         core::PWSTR,
     };
 
-    use crate::proxy::os_windows::{
-        WinHttpBackend, WinHttpProxyConfig, WindowsSystemProxy, build_winhttp_config, take_pwstr,
+    use crate::proxy::{
+        os_windows::{
+            WinHttpBackend, WinHttpProxyConfig, WindowsSystemProxy, build_winhttp_config,
+        },
+        os_windows_ffi::take_pwstr,
     };
 
-    struct FakeWinHttp {
+    struct MockWinHttpBackend {
         cfg: Option<WinHttpProxyConfig>,
         env: AHashMap<String, String>,
     }
 
-    impl WinHttpBackend for FakeWinHttp {
+    impl WinHttpBackend for MockWinHttpBackend {
         fn query_ie_proxy_config(&self) -> Option<WinHttpProxyConfig> {
             self.cfg.clone()
         }
@@ -597,9 +790,18 @@ fn windows_system_proxy_real_and_injected_paths() {
     let url = Url::parse("https://example.com/").unwrap();
 
     assert!(build_winhttp_config(false, false, None, None, None).is_none());
-    let built = build_winhttp_config(true, true, Some("http://pac".into()), None, None).unwrap();
-    assert_eq!(built, built.clone());
-    assert!(!format!("{built:?}").is_empty());
+    let built = build_winhttp_config(
+        true,
+        true,
+        Some("http://pac".to_owned()),
+        Some("127.0.0.1:8080".to_owned()),
+        Some("localhost".to_owned()),
+    )
+    .unwrap();
+    assert!(built.auto_detect);
+    assert_eq!(built.auto_config_url.as_deref(), Some("http://pac"));
+    assert_eq!(built.proxy.as_deref(), Some("127.0.0.1:8080"));
+    assert_eq!(built.proxy_bypass.as_deref(), Some("localhost"));
 
     assert_eq!(take_pwstr(PWSTR::null()), None);
     let wide: Vec<u16> = "127.0.0.1:8080\0".encode_utf16().collect();
@@ -610,7 +812,7 @@ fn windows_system_proxy_real_and_injected_paths() {
     let decoded = take_pwstr(PWSTR(mem.0.cast::<u16>()));
     assert_eq!(decoded.as_deref(), Some("127.0.0.1:8080"));
 
-    let manual = WindowsSystemProxy::with_backend(FakeWinHttp {
+    let manual = WindowsSystemProxy::with_backend(MockWinHttpBackend {
         cfg: Some(WinHttpProxyConfig {
             auto_detect: false,
             auto_config_url: None,
@@ -620,8 +822,8 @@ fn windows_system_proxy_real_and_injected_paths() {
         env: AHashMap::new(),
     });
     assert_eq!(
-        manual.resolve(&url).unwrap().endpoint_url().unwrap(),
-        "http://127.0.0.1:8080"
+        manual.resolve(&url).unwrap().endpoint_url().as_deref(),
+        Some("http://127.0.0.1:8080")
     );
     assert_eq!(
         manual
@@ -629,20 +831,54 @@ fn windows_system_proxy_real_and_injected_paths() {
             .unwrap(),
         ResolvedProxy::Direct
     );
-    assert_ne!(manual.fingerprint(), 0);
 
-    let env_fallback = WindowsSystemProxy::with_backend(FakeWinHttp {
+    let manual_other_port = WindowsSystemProxy::with_backend(MockWinHttpBackend {
+        cfg: Some(WinHttpProxyConfig {
+            auto_detect: false,
+            auto_config_url: None,
+            proxy: Some("http=127.0.0.1:8081".to_owned()),
+            proxy_bypass: Some("localhost".to_owned()),
+        }),
+        env: AHashMap::new(),
+    });
+    assert_ne!(manual.fingerprint(), manual_other_port.fingerprint());
+
+    let whitespace_proxy_env_fallback = WindowsSystemProxy::with_backend(MockWinHttpBackend {
+        cfg: Some(WinHttpProxyConfig {
+            auto_detect: false,
+            auto_config_url: None,
+            proxy: Some("   ".to_owned()),
+            proxy_bypass: None,
+        }),
+        env: [("HTTPS_PROXY".to_owned(), "127.0.0.1:9001".to_owned())]
+            .into_iter()
+            .collect(),
+    });
+    assert_eq!(
+        whitespace_proxy_env_fallback
+            .resolve(&url)
+            .unwrap()
+            .endpoint_url()
+            .as_deref(),
+        Some("http://127.0.0.1:9001")
+    );
+
+    let env_fallback = WindowsSystemProxy::with_backend(MockWinHttpBackend {
         cfg: None,
         env: [("HTTPS_PROXY".to_owned(), "127.0.0.1:9000".to_owned())]
             .into_iter()
             .collect(),
     });
     assert_eq!(
-        env_fallback.resolve(&url).unwrap().endpoint_url().unwrap(),
-        "http://127.0.0.1:9000"
+        env_fallback
+            .resolve(&url)
+            .unwrap()
+            .endpoint_url()
+            .as_deref(),
+        Some("http://127.0.0.1:9000")
     );
 
-    let env_bad = WindowsSystemProxy::with_backend(FakeWinHttp {
+    let env_bad = WindowsSystemProxy::with_backend(MockWinHttpBackend {
         cfg: None,
         env: [("HTTPS_PROXY".to_owned(), "ftp://bad:2121".to_owned())]
             .into_iter()
@@ -650,7 +886,7 @@ fn windows_system_proxy_real_and_injected_paths() {
     });
     assert!(env_bad.resolve(&url).is_err());
 
-    let direct = WindowsSystemProxy::with_backend(FakeWinHttp {
+    let direct = WindowsSystemProxy::with_backend(MockWinHttpBackend {
         cfg: Some(WinHttpProxyConfig::default()),
         env: AHashMap::new(),
     });
@@ -658,7 +894,74 @@ fn windows_system_proxy_real_and_injected_paths() {
 }
 
 #[test]
-fn proxy_router_and_pools() {
+fn localhost_domain_matching() {
+    for valid in [
+        "localhost",
+        "LOCALHOST",
+        "localhost.",
+        "LocalHost.",
+        "api.localhost",
+        "API.LOCALHOST",
+        "api.localhost.",
+        "sub.api.localhost",
+        "a.b.c.localhost.",
+    ] {
+        assert!(is_localhost_domain(valid));
+    }
+
+    for invalid in [
+        "",
+        ".",
+        "..",
+        ".localhost",
+        "..localhost",
+        "localhost..",
+        "foo..localhost",
+        "a..b.localhost",
+        "notlocalhost",
+        "notlocalhost.",
+        "localhost.example.com",
+        "api.localhost.example.com",
+        "测试域名测试域名",
+        "测试.example.com",
+    ] {
+        assert!(!is_localhost_domain(invalid));
+    }
+}
+
+#[tokio::test]
+async fn localhost_dns_resolver_returns_loopback_addrs() {
+    let expected = vec![
+        SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0)),
+        SocketAddr::V6(SocketAddrV6::new(Ipv6Addr::LOCALHOST, 0, 0, 0)),
+    ];
+
+    for host in [
+        "localhost",
+        "LOCALHOST.",
+        "api.localhost",
+        "API.LOCALHOST.",
+        "sub.api.localhost",
+    ] {
+        let name: Name = host.parse().unwrap();
+        let addrs: Vec<SocketAddr> = LocalhostDnsResolver.resolve(name).await.unwrap().collect();
+        assert_eq!(addrs, expected);
+    }
+
+    let ip_name: Name = "127.0.0.1".parse().unwrap();
+    let ip_addrs: Vec<SocketAddr> = LocalhostDnsResolver
+        .resolve(ip_name)
+        .await
+        .unwrap()
+        .collect();
+    assert!(ip_addrs.contains(&SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0))));
+
+    let bad_name: Name = "nonexistent.invalid".parse().unwrap();
+    assert!(LocalhostDnsResolver.resolve(bad_name).await.is_err());
+}
+
+#[test]
+fn proxy_router_lock_free_table_swaps_and_pools() {
     let auth = ProxyAuth {
         username: SmolStr::new_static("u"),
         password: SmolStr::new_static("secret"),
@@ -679,7 +982,7 @@ fn proxy_router_and_pools() {
     let http_ep = ProxyEndpoint {
         host: SmolStr::new_static("127.0.0.1"),
         port: 8080,
-        auth: Some(auth.clone()),
+        auth: Some(auth),
     };
     let socks_ep = Socks5Endpoint {
         host: SmolStr::new_static("127.0.0.1"),
@@ -688,17 +991,21 @@ fn proxy_router_and_pools() {
         resolve_dns_at_remote: true,
     };
 
-    let table = ProxyTable::default()
+    let mut table = ProxyTable::default()
         .with_default(ProxyRule::System)
         .with_override(k1.clone(), ProxyRule::Http(http_ep.clone()))
         .with_override(k2.clone(), ProxyRule::Socks5(socks_ep.clone()))
         .with_override(RouteKey::new_static("direct"), ProxyRule::Direct);
+    table.generation = 0;
 
     let sys = Arc::new(FakeSystemProxy {
         result: Ok(ResolvedProxy::Direct),
         fp: AtomicU64::new(77),
     });
-    let router = ProxyRouter::new(table.clone(), sys.clone());
+    let router = Arc::new(ProxyRouter::new(
+        table.clone(),
+        Arc::clone(&sys) as Arc<dyn SystemProxyProvider>,
+    ));
     let rx = router.subscribe();
     assert_eq!(router.current_table().generation, 1);
     assert_eq!(rx.borrow().generation, 1);
@@ -710,6 +1017,7 @@ fn proxy_router_and_pools() {
     assert_eq!(r_sys.os_fingerprint, 77);
     assert_eq!(router.os_fingerprint(), 77);
     sys.fp.store(88, Ordering::Relaxed);
+    assert_eq!(router.os_fingerprint(), 77);
     assert_eq!(router.refresh_os_fingerprint(), 88);
 
     let err_router = ProxyRouter::new(
@@ -721,28 +1029,70 @@ fn proxy_router_and_pools() {
             fp: AtomicU64::new(1),
         }),
     );
-    assert!(
-        err_router
-            .resolve(&RouteKey::new_static("other"), &url)
-            .is_err()
-    );
+    assert!(matches!(
+        err_router.resolve(&RouteKey::new_static("other"), &url),
+        Err(TransportError::SystemProxy { .. })
+    ));
 
     let r_http = router.resolve(&k1, &url).unwrap();
-    assert_eq!(r_http.proxy, ResolvedProxy::Http(http_ep));
+    assert_eq!(r_http.proxy, ResolvedProxy::Http(http_ep.clone()));
     let r_s5 = router.resolve(&k2, &url).unwrap();
-    assert_eq!(r_s5.proxy, ResolvedProxy::Socks5(socks_ep));
+    assert_eq!(r_s5.proxy, ResolvedProxy::Socks5(socks_ep.clone()));
     let r_dir = router
         .resolve(&RouteKey::new_static("direct"), &url)
         .unwrap();
     assert_eq!(r_dir.proxy, ResolvedProxy::Direct);
 
-    let gen2 = router.update_table(ProxyTable::default());
-    assert_eq!(gen2, 2);
-    assert_eq!(rx.borrow().generation, 2);
+    let done = Arc::new(AtomicBool::new(false));
+    let start_barrier = Arc::new(std::sync::Barrier::new(5));
+    let mut readers = Vec::new();
+    for _ in 0..4 {
+        let r = Arc::clone(&router);
+        let d = Arc::clone(&done);
+        let sb = Arc::clone(&start_barrier);
+        let u = url.clone();
+        let rk = k1.clone();
+        readers.push(std::thread::spawn(move || {
+            let mut last_gen = 0u64;
+            let mut reads = 0usize;
+            sb.wait();
+            loop {
+                let resolved = r.resolve(&rk, &u).unwrap();
+                assert!(resolved.table_generation >= last_gen);
+                last_gen = resolved.table_generation;
+                assert!(matches!(
+                    resolved.proxy,
+                    ResolvedProxy::Direct | ResolvedProxy::Http(_) | ResolvedProxy::Socks5(_)
+                ));
+                reads += 1;
+                if reads >= 1 && d.load(Ordering::Acquire) {
+                    break;
+                }
+            }
+            last_gen
+        }));
+    }
+
+    start_barrier.wait();
+    for step in 0..120 {
+        let next_rule = match step % 3 {
+            0 => ProxyRule::Direct,
+            1 => ProxyRule::Http(http_ep.clone()),
+            _ => ProxyRule::Socks5(socks_ep.clone()),
+        };
+        let next_gen = router.update_table(ProxyTable::default().with_default(next_rule));
+        assert_eq!(next_gen, (step + 2) as u64);
+    }
+    done.store(true, Ordering::Release);
+    for handle in readers {
+        let seen = handle.join().unwrap();
+        assert!(seen >= 1);
+    }
+    assert_eq!(rx.borrow().generation, 121);
 
     let policy = TransportPolicy::default();
     assert!(!policy.allow_plaintext);
-    let http_pool = HttpClientPool::with_capacity(policy.clone(), 1);
+    let http_pool = HttpClientPool::with_capacity(policy.clone(), 0);
     assert!(http_pool.is_empty());
     let _c1 = http_pool.client(&r_dir, HttpProfile::api()).unwrap();
     assert_eq!(http_pool.len(), 1);
@@ -761,45 +1111,44 @@ fn proxy_router_and_pools() {
         extra_root_certificates: vec![Bytes::from_static(b"not-a-der-cert")],
         user_agent: SmolStr::new_static("KytrixTest/0"),
     };
-    assert!(
-        build_http_client(&bad_cert_policy, &ResolvedProxy::Direct, HttpProfile::api()).is_err()
-    );
-    assert!(build_ws_client(&bad_cert_policy, &ResolvedProxy::Direct, None).is_err());
+    assert!(matches!(
+        build_http_client(&bad_cert_policy, &ResolvedProxy::Direct, HttpProfile::api()),
+        Err(TransportError::ClientBuild { .. })
+    ));
+    assert!(matches!(
+        build_ws_client(&bad_cert_policy, &ResolvedProxy::Direct, None),
+        Err(TransportError::ClientBuild { .. })
+    ));
 
     let bad_ua_policy = TransportPolicy {
         allow_plaintext: true,
         extra_root_certificates: Vec::new(),
         user_agent: SmolStr::new_static("Bad\nUA"),
     };
-    assert!(build_http_client(&bad_ua_policy, &ResolvedProxy::Direct, HttpProfile::api()).is_err());
-    assert!(build_ws_client(&bad_ua_policy, &ResolvedProxy::Direct, None).is_err());
+    assert!(matches!(
+        build_http_client(&bad_ua_policy, &ResolvedProxy::Direct, HttpProfile::api()),
+        Err(TransportError::ClientBuild { .. })
+    ));
+    assert!(matches!(
+        build_ws_client(&bad_ua_policy, &ResolvedProxy::Direct, None),
+        Err(TransportError::ClientBuild { .. })
+    ));
 
-    assert!(
-        build_http_client(
-            &policy,
-            &ResolvedProxy::Http(ProxyEndpoint {
-                host: SmolStr::new_static("bad host"),
-                port: 8080,
-                auth: None,
-            }),
-            HttpProfile::api(),
-        )
-        .is_err()
-    );
-    assert!(
-        build_ws_client(
-            &policy,
-            &ResolvedProxy::Http(ProxyEndpoint {
-                host: SmolStr::new_static("bad host"),
-                port: 8080,
-                auth: None,
-            }),
-            None,
-        )
-        .is_err()
-    );
+    let bad_proxy = ResolvedProxy::Http(ProxyEndpoint {
+        host: SmolStr::new_static("bad host"),
+        port: 8080,
+        auth: None,
+    });
+    assert!(matches!(
+        build_http_client(&policy, &bad_proxy, HttpProfile::api()),
+        Err(TransportError::InvalidProxy { .. })
+    ));
+    assert!(matches!(
+        build_ws_client(&policy, &bad_proxy, None),
+        Err(TransportError::InvalidProxy { .. })
+    ));
 
-    let ws_pool = WsClientPool::with_capacity(policy.clone(), 1);
+    let ws_pool = WsClientPool::with_capacity(policy, 0);
     assert!(ws_pool.is_empty());
     let _w1 = ws_pool.client(&r_dir).unwrap();
     assert_eq!(ws_pool.len(), 1);
@@ -811,8 +1160,14 @@ fn proxy_router_and_pools() {
 
     assert!(validate_ws_scheme(&Url::parse("wss://a.com").unwrap(), false).is_ok());
     assert!(validate_ws_scheme(&Url::parse("ws://a.com").unwrap(), true).is_ok());
-    assert!(validate_ws_scheme(&Url::parse("ws://a.com").unwrap(), false).is_err());
-    assert!(validate_ws_scheme(&Url::parse("https://a.com").unwrap(), true).is_err());
+    assert!(matches!(
+        validate_ws_scheme(&Url::parse("ws://a.com").unwrap(), false),
+        Err(TransportError::InvalidWebSocketScheme { .. })
+    ));
+    assert!(matches!(
+        validate_ws_scheme(&Url::parse("https://a.com").unwrap(), true),
+        Err(TransportError::InvalidWebSocketScheme { .. })
+    ));
 
     assert!(is_followable_redirect(StatusCode::FOUND));
     assert!(!is_followable_redirect(StatusCode::NOT_MODIFIED));
@@ -841,7 +1196,10 @@ fn proxy_router_and_pools() {
         decode_frame(OpCode::Text, Bytes::from_static(b"hi")).unwrap(),
         WsMessage::Text(SmolStr::new_static("hi"))
     );
-    assert!(decode_frame(OpCode::Text, Bytes::from_static(&[0xFF])).is_err());
+    assert!(matches!(
+        decode_frame(OpCode::Text, Bytes::from_static(&[0xFF])),
+        Err(TransportError::WebSocketIo { .. })
+    ));
     assert_eq!(
         decode_frame(OpCode::Binary, Bytes::from_static(b"bin")).unwrap(),
         WsMessage::Binary(Bytes::from_static(b"bin"))
@@ -858,105 +1216,156 @@ fn proxy_router_and_pools() {
         decode_frame(OpCode::Close, Bytes::new()).unwrap(),
         WsMessage::Close
     );
-    assert!(decode_frame(OpCode::Continuation, Bytes::new()).is_err());
+    assert!(matches!(
+        decode_frame(OpCode::Continuation, Bytes::new()),
+        Err(TransportError::WebSocketIo { .. })
+    ));
 }
 
-async fn spawn_test_http_server() -> SocketAddr {
+#[tokio::test]
+async fn lifecycle_barrier_deterministic_coordination() {
+    let barrier = Arc::new(LifecycleBarrier::default());
+    let child = barrier.child();
+    assert!(!child.is_cancelled());
+    let permit = barrier.begin().unwrap();
+    let permit2 = barrier.begin().unwrap();
+    assert_eq!(barrier.active_count(), 2);
+    drop(permit2);
+    assert_eq!(barrier.active_count(), 1);
+    assert!(!barrier.shutdown_and_wait(Duration::from_millis(10)).await);
+
+    let b_wait = Arc::clone(&barrier);
+    let wait_task =
+        tokio::spawn(async move { b_wait.shutdown_and_wait(Duration::from_secs(5)).await });
+    while !barrier.is_cancelled() {
+        tokio::task::yield_now().await;
+    }
+    tokio::task::yield_now().await;
+    drop(permit);
+    assert!(wait_task.await.unwrap());
+    assert!(barrier.shutdown_and_wait(Duration::from_secs(1)).await);
+    assert!(barrier.is_cancelled());
+    assert!(child.is_cancelled());
+    assert!(matches!(barrier.begin(), Err(TransportError::Closed)));
+
+    let b2 = Arc::new(LifecycleBarrier::new());
+    b2.cancel();
+    assert!(b2.is_cancelled());
+}
+
+async fn spawn_test_http_server(
+    stall_release: CancellationToken,
+) -> (SocketAddr, mpsc::UnboundedReceiver<()>) {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
+    let (stall_tx, stall_rx) = mpsc::unbounded_channel();
     tokio::spawn(async move {
         loop {
             let Ok((stream, _)) = listener.accept().await else {
                 break;
             };
+            let release = stall_release.clone();
+            let tx = stall_tx.clone();
             tokio::spawn(async move {
                 let io = TokioIo::new(stream);
                 let _ = http1::Builder::new()
                     .serve_connection(
                         io,
-                        service_fn(|req: Request<Incoming>| async move {
-                            let path = req.uri().path().to_owned();
-                            let resp = match path.as_str() {
-                                "/ok" => Response::builder()
-                                    .status(StatusCode::OK)
-                                    .body(String::from("hello world"))
-                                    .unwrap(),
-                                "/big" => Response::builder()
-                                    .status(StatusCode::OK)
-                                    .body("x".repeat(128))
-                                    .unwrap(),
-                                "/redir-ok" => Response::builder()
-                                    .status(StatusCode::FOUND)
-                                    .header(LOCATION, "/ok")
-                                    .body(String::new())
-                                    .unwrap(),
-                                "/redir-loop" => Response::builder()
-                                    .status(StatusCode::FOUND)
-                                    .header(LOCATION, "/redir-loop")
-                                    .body(String::new())
-                                    .unwrap(),
-                                "/redir-missing" => Response::builder()
-                                    .status(StatusCode::FOUND)
-                                    .body(String::new())
-                                    .unwrap(),
-                                "/redir-bad" => Response::builder()
-                                    .status(StatusCode::FOUND)
-                                    .header(LOCATION, "http://[::1")
-                                    .body(String::new())
-                                    .unwrap(),
-                                "/redir-ftp" => Response::builder()
-                                    .status(StatusCode::FOUND)
-                                    .header(LOCATION, "ftp://example.com/a")
-                                    .body(String::new())
-                                    .unwrap(),
-                                "/not-modified" => Response::builder()
-                                    .status(StatusCode::NOT_MODIFIED)
-                                    .body(String::new())
-                                    .unwrap(),
-                                "/slow" => {
-                                    tokio::time::sleep(Duration::from_secs(5)).await;
-                                    Response::builder()
+                        service_fn(move |req: Request<Incoming>| {
+                            let release = release.clone();
+                            let tx = tx.clone();
+                            async move {
+                                let path = req.uri().path().to_owned();
+                                let resp = match path.as_str() {
+                                    "/ok" => Response::builder()
                                         .status(StatusCode::OK)
-                                        .body(String::from("late"))
-                                        .unwrap()
-                                }
-                                _ => Response::builder()
-                                    .status(StatusCode::NOT_FOUND)
-                                    .body(String::new())
-                                    .unwrap(),
-                            };
-                            Ok::<_, hyper::Error>(resp)
+                                        .body(String::from("hello world"))
+                                        .unwrap(),
+                                    "/big" => Response::builder()
+                                        .status(StatusCode::OK)
+                                        .body("x".repeat(128))
+                                        .unwrap(),
+                                    "/redir-ok" => Response::builder()
+                                        .status(StatusCode::FOUND)
+                                        .header(LOCATION, "/ok")
+                                        .body(String::new())
+                                        .unwrap(),
+                                    "/redir-loop" => Response::builder()
+                                        .status(StatusCode::FOUND)
+                                        .header(LOCATION, "/redir-loop")
+                                        .body(String::new())
+                                        .unwrap(),
+                                    "/redir-missing" => Response::builder()
+                                        .status(StatusCode::FOUND)
+                                        .body(String::new())
+                                        .unwrap(),
+                                    "/redir-bad" => Response::builder()
+                                        .status(StatusCode::FOUND)
+                                        .header(LOCATION, "http://[::1")
+                                        .body(String::new())
+                                        .unwrap(),
+                                    "/redir-ftp" => Response::builder()
+                                        .status(StatusCode::FOUND)
+                                        .header(LOCATION, "ftp://example.com/a")
+                                        .body(String::new())
+                                        .unwrap(),
+                                    "/not-modified" => Response::builder()
+                                        .status(StatusCode::NOT_MODIFIED)
+                                        .body(String::new())
+                                        .unwrap(),
+                                    "/stall" => {
+                                        let _ = tx.send(());
+                                        release.cancelled().await;
+                                        Response::builder()
+                                            .status(StatusCode::OK)
+                                            .body(String::from("late"))
+                                            .unwrap()
+                                    }
+                                    _ => Response::builder()
+                                        .status(StatusCode::NOT_FOUND)
+                                        .body(String::new())
+                                        .unwrap(),
+                                };
+                                Ok::<_, hyper::Error>(resp)
+                            }
                         }),
                     )
                     .await;
             });
         }
     });
-    addr
+    (addr, stall_rx)
 }
 
-async fn spawn_raw_tcp_server(raw_response: &'static [u8], hold_open: bool) -> SocketAddr {
+async fn spawn_raw_tcp_server(
+    raw_response: &'static [u8],
+    hold_release: Option<CancellationToken>,
+) -> (SocketAddr, mpsc::UnboundedReceiver<()>) {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
+    let (accepted_tx, accepted_rx) = mpsc::unbounded_channel();
     tokio::spawn(async move {
         loop {
             let Ok((mut stream, _)) = listener.accept().await else {
                 break;
             };
+            let release = hold_release.clone();
+            let tx = accepted_tx.clone();
             tokio::spawn(async move {
                 let mut scratch = [0u8; 1024];
-                let _ = tokio::io::AsyncReadExt::read(&mut stream, &mut scratch).await;
+                let _ = stream.read(&mut scratch).await;
+                let _ = tx.send(());
                 if !raw_response.is_empty() {
                     let _ = stream.write_all(raw_response).await;
                     let _ = stream.flush().await;
                 }
-                if hold_open {
-                    tokio::time::sleep(Duration::from_secs(5)).await;
+                if let Some(token) = release {
+                    token.cancelled().await;
                 }
             });
         }
     });
-    addr
+    (addr, accepted_rx)
 }
 
 async fn spawn_test_ws_server(close_after_first: bool) -> SocketAddr {
@@ -984,9 +1393,8 @@ async fn spawn_test_ws_server(close_after_first: bool) -> SocketAddr {
                                                 break;
                                             }
                                         }
-                                        OpCode::Ping => {}
+                                        OpCode::Ping | OpCode::Continuation => {}
                                         OpCode::Close => break,
-                                        OpCode::Continuation => {}
                                     }
                                 }
                             });
@@ -1001,47 +1409,52 @@ async fn spawn_test_ws_server(close_after_first: bool) -> SocketAddr {
     addr
 }
 
+async fn spawn_unreading_ws_server(park_release: CancellationToken) -> SocketAddr {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        loop {
+            let Ok((stream, _)) = listener.accept().await else {
+                break;
+            };
+            let release = park_release.clone();
+            tokio::spawn(async move {
+                let io = TokioIo::new(stream);
+                let _ = http1::Builder::new()
+                    .serve_connection(
+                        io,
+                        service_fn(move |mut req: Request<Incoming>| {
+                            let release = release.clone();
+                            async move {
+                                let (resp, fut) = yawc::WebSocket::upgrade(&mut req).unwrap();
+                                tokio::spawn(async move {
+                                    let _ws = fut.await.unwrap();
+                                    release.cancelled().await;
+                                });
+                                Ok::<_, hyper::Error>(resp)
+                            }
+                        }),
+                    )
+                    .with_upgrades()
+                    .await;
+            });
+        }
+    });
+    addr
+}
+
 #[tokio::test]
-async fn http_executor_lifecycle_and_websocket_roundtrip() {
-    let barrier = Arc::new(LifecycleBarrier::default());
-    let child = barrier.child();
-    assert!(!child.is_cancelled());
-    let permit = barrier.begin().unwrap();
-    let permit2 = barrier.begin().unwrap();
-    assert_eq!(barrier.active_count(), 2);
-    drop(permit2);
-    assert_eq!(barrier.active_count(), 1);
-    assert!(!barrier.shutdown_and_wait(Duration::from_millis(10)).await);
-    let wait_task = {
-        let b = Arc::clone(&barrier);
-        tokio::spawn(async move { b.shutdown_and_wait(Duration::from_secs(2)).await })
-    };
-    tokio::time::sleep(Duration::from_millis(15)).await;
-    drop(permit);
-    assert!(wait_task.await.unwrap());
-    assert!(barrier.shutdown_and_wait(Duration::from_secs(1)).await);
-    assert!(barrier.is_cancelled());
-    assert!(child.is_cancelled());
-    assert!(matches!(barrier.begin(), Err(TransportError::Closed)));
-
-    let b2 = Arc::new(LifecycleBarrier::new());
-    b2.cancel();
-    assert!(b2.is_cancelled());
-
-    let http_addr = spawn_test_http_server().await;
-    let ws_addr = spawn_test_ws_server(false).await;
-    let ws_eof_addr = spawn_test_ws_server(true).await;
-    let chunked_addr = spawn_raw_tcp_server(
+async fn http_executor_streaming_limits_redirects_and_faults() {
+    let server_release = CancellationToken::new();
+    let (http_addr, mut stall_rx) = spawn_test_http_server(server_release.clone()).await;
+    let (chunked_addr, _) = spawn_raw_tcp_server(
         b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n10\r\n0123456789abcdef\r\n0\r\n\r\n",
-        false,
+        None,
     )
     .await;
-    let truncated_addr = spawn_raw_tcp_server(
-        b"HTTP/1.1 200 OK\r\nContent-Length: 100\r\n\r\nhello",
-        false,
-    )
-    .await;
-    let stall_addr = spawn_raw_tcp_server(b"", true).await;
+    let (truncated_addr, _) =
+        spawn_raw_tcp_server(b"HTTP/1.1 200 OK\r\nContent-Length: 100\r\n\r\nhello", None).await;
+    let (tls_close_addr, _) = spawn_raw_tcp_server(b"", None).await;
 
     let closed_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let closed_addr = closed_listener.local_addr().unwrap();
@@ -1065,7 +1478,7 @@ async fn http_executor_lifecycle_and_websocket_roundtrip() {
     assert!(hub.ws_pool().is_empty());
 
     let hub_default = TransportHub::new(policy.clone());
-    let _ = hub_default.router().current_table();
+    assert_eq!(hub_default.router().current_table().generation, 1);
 
     let exec = hub.http();
     let route = RouteKey::new_static("test");
@@ -1361,7 +1774,10 @@ async fn http_executor_lifecycle_and_websocket_roundtrip() {
             &cancel,
         )
         .await,
-        Err(TransportError::Request { .. })
+        Err(TransportError::Request {
+            is_connect: true,
+            ..
+        })
     ));
 
     assert!(matches!(
@@ -1374,19 +1790,103 @@ async fn http_executor_lifecycle_and_websocket_roundtrip() {
             &cancel,
         )
         .await,
+        Err(TransportError::Request {
+            is_connect: true,
+            ..
+        })
+    ));
+
+    let https_only_hub = TransportHub::new(TransportPolicy::default());
+    assert!(matches!(
+        https_only_hub
+            .http()
+            .send(
+                HttpRequest::get(
+                    route.clone(),
+                    Url::parse(&format!("http://{http_addr}/ok")).unwrap(),
+                    HttpProfile::api(),
+                ),
+                &cancel,
+            )
+            .await,
         Err(TransportError::Request { .. })
     ));
+    assert!(matches!(
+        https_only_hub
+            .http()
+            .send(
+                HttpRequest::get(
+                    route.clone(),
+                    Url::parse(&format!("https://{tls_close_addr}/")).unwrap(),
+                    HttpProfile::api(),
+                ),
+                &cancel,
+            )
+            .await,
+        Err(TransportError::Request {
+            is_connect: true,
+            ..
+        })
+    ));
+
+    let timeout_profile = HttpProfile {
+        request_timeout: Some(Duration::from_millis(40)),
+        ..HttpProfile::api()
+    };
+    assert!(matches!(
+        exec.send(
+            HttpRequest::get(
+                route.clone(),
+                Url::parse(&format!("http://{http_addr}/stall")).unwrap(),
+                timeout_profile,
+            ),
+            &cancel,
+        )
+        .await,
+        Err(TransportError::Request {
+            is_timeout: true,
+            ..
+        })
+    ));
+    let _ = tokio::time::timeout(Duration::from_secs(2), stall_rx.recv())
+        .await
+        .unwrap();
 
     assert!(matches!(
         exec.send(
             HttpRequest::get(
                 route.clone(),
-                Url::parse(&format!("http://{http_addr}/slow")).unwrap(),
+                Url::parse(&format!("http://{http_addr}/stall")).unwrap(),
                 HttpProfile::api(),
             ),
             &pre_cancelled,
         )
         .await,
+        Err(TransportError::Cancelled)
+    ));
+
+    let mid_req_cancel = CancellationToken::new();
+    let mid_req_exec = hub.http();
+    let mid_req_route = route.clone();
+    let mid_req_url = Url::parse(&format!("http://{http_addr}/stall")).unwrap();
+    let mid_req_token = mid_req_cancel.clone();
+    let mid_req_task = tokio::spawn(async move {
+        mid_req_exec
+            .send(
+                HttpRequest::get(mid_req_route, mid_req_url, HttpProfile::api()),
+                &mid_req_token,
+            )
+            .await
+    });
+    assert!(
+        tokio::time::timeout(Duration::from_secs(2), stall_rx.recv())
+            .await
+            .unwrap()
+            .is_some()
+    );
+    mid_req_cancel.cancel();
+    assert!(matches!(
+        mid_req_task.await.unwrap(),
         Err(TransportError::Cancelled)
     ));
 
@@ -1414,20 +1914,6 @@ async fn http_executor_lifecycle_and_websocket_roundtrip() {
             .await,
         Err(TransportError::SystemProxy { .. })
     ));
-    assert!(matches!(
-        bad_sys_hub
-            .ws_pool()
-            .connect(
-                bad_sys_hub.router(),
-                bad_sys_hub.lifecycle(),
-                &route,
-                Url::parse(&format!("ws://{ws_addr}/ws")).unwrap(),
-                HeaderMap::new(),
-                &cancel,
-            )
-            .await,
-        Err(TransportError::SystemProxy { .. })
-    ));
 
     let bad_ua_hub = TransportHub::new(TransportPolicy {
         allow_plaintext: true,
@@ -1448,41 +1934,11 @@ async fn http_executor_lifecycle_and_websocket_roundtrip() {
             .await,
         Err(TransportError::ClientBuild { .. })
     ));
-    assert!(matches!(
-        bad_ua_hub
-            .ws_pool()
-            .connect(
-                bad_ua_hub.router(),
-                bad_ua_hub.lifecycle(),
-                &route,
-                Url::parse(&format!("ws://{ws_addr}/ws")).unwrap(),
-                HeaderMap::new(),
-                &cancel,
-            )
-            .await,
-        Err(TransportError::ClientBuild { .. })
-    ));
-    let mut bad_hdrs = HeaderMap::new();
-    bad_hdrs.insert("x-a", HeaderValue::from_static("1"));
-    assert!(matches!(
-        bad_ua_hub
-            .ws_pool()
-            .connect(
-                bad_ua_hub.router(),
-                bad_ua_hub.lifecycle(),
-                &route,
-                Url::parse(&format!("ws://{ws_addr}/ws")).unwrap(),
-                bad_hdrs,
-                &cancel,
-            )
-            .await,
-        Err(TransportError::ClientBuild { .. })
-    ));
 
-    let mid_cancel_hub = TransportHub::new(policy.clone());
-    let mid_exec = mid_cancel_hub.http();
+    let mid_close_hub = TransportHub::new(policy);
+    let mid_exec = mid_close_hub.http();
     let mid_route = route.clone();
-    let mid_url = Url::parse(&format!("http://{http_addr}/slow")).unwrap();
+    let mid_url = Url::parse(&format!("http://{http_addr}/stall")).unwrap();
     let mid_cancel = cancel.clone();
     let mid_task = tokio::spawn(async move {
         mid_exec
@@ -1492,18 +1948,23 @@ async fn http_executor_lifecycle_and_websocket_roundtrip() {
             )
             .await
     });
-    tokio::time::sleep(Duration::from_millis(20)).await;
-    mid_cancel_hub.lifecycle().cancel();
+    assert!(
+        tokio::time::timeout(Duration::from_secs(2), stall_rx.recv())
+            .await
+            .unwrap()
+            .is_some()
+    );
+    mid_close_hub.lifecycle().cancel();
     assert!(matches!(
         mid_task.await.unwrap(),
         Err(TransportError::Closed)
     ));
     assert!(matches!(
-        mid_cancel_hub
+        mid_close_hub
             .http()
             .send(
                 HttpRequest::get(
-                    route.clone(),
+                    route,
                     Url::parse(&format!("http://{http_addr}/ok")).unwrap(),
                     HttpProfile::api(),
                 ),
@@ -1512,20 +1973,39 @@ async fn http_executor_lifecycle_and_websocket_roundtrip() {
             .await,
         Err(TransportError::Closed)
     ));
-    assert!(matches!(
-        mid_cancel_hub
-            .ws_pool()
-            .connect(
-                mid_cancel_hub.router(),
-                mid_cancel_hub.lifecycle(),
-                &route,
-                Url::parse(&format!("ws://{ws_addr}/ws")).unwrap(),
-                HeaderMap::new(),
-                &cancel,
-            )
-            .await,
-        Err(TransportError::Closed)
-    ));
+
+    server_release.cancel();
+    assert!(https_only_hub.shutdown(Duration::from_secs(2)).await);
+    assert!(hub.shutdown(Duration::from_secs(2)).await);
+}
+
+#[tokio::test]
+async fn ws_roundtrip_and_fault_injection_matrix() {
+    let server_release = CancellationToken::new();
+    let (http_addr, _) = spawn_test_http_server(server_release.clone()).await;
+    let ws_addr = spawn_test_ws_server(false).await;
+    let ws_eof_addr = spawn_test_ws_server(true).await;
+    let ws_unreading_addr = spawn_unreading_ws_server(server_release.clone()).await;
+    let (stall_addr, mut stall_accepted_rx) =
+        spawn_raw_tcp_server(b"", Some(server_release.clone())).await;
+
+    let policy = TransportPolicy {
+        allow_plaintext: true,
+        extra_root_certificates: Vec::new(),
+        user_agent: SmolStr::new_static("KytrixTest/0.1"),
+    };
+    let hub = TransportHub::with_system_proxy(
+        policy.clone(),
+        ProxyTable::default(),
+        Arc::new(FakeSystemProxy {
+            result: Ok(ResolvedProxy::Direct),
+            fp: AtomicU64::new(1),
+        }),
+    );
+    let route = RouteKey::new_static("ws-test");
+    let cancel = CancellationToken::new();
+    let pre_cancelled = CancellationToken::new();
+    pre_cancelled.cancel();
 
     let ws_no_hdr = hub
         .ws_pool()
@@ -1609,18 +2089,18 @@ async fn http_executor_lifecycle_and_websocket_roundtrip() {
     let _ = ws_eof.recv(&cancel).await.unwrap();
     assert_eq!(ws_eof.recv(&cancel).await.unwrap(), None);
     let mut write_failed = false;
-    for _ in 0..8 {
+    for _ in 0..64 {
         if ws_eof.send_text("after-eof", &cancel).await.is_err() {
             write_failed = true;
             break;
         }
-        tokio::time::sleep(Duration::from_millis(5)).await;
+        tokio::time::sleep(Duration::from_millis(2)).await;
     }
     assert!(write_failed);
     drop(ws_eof);
 
     let fast_ws_pool =
-        WsClientPool::new(policy.clone()).with_timeouts(Duration::from_millis(30), Duration::ZERO);
+        WsClientPool::new(policy.clone()).with_timeouts(Duration::from_millis(50), Duration::ZERO);
     assert!(matches!(
         fast_ws_pool
             .connect(
@@ -1653,6 +2133,9 @@ async fn http_executor_lifecycle_and_websocket_roundtrip() {
             ..
         })
     ));
+    let _ = tokio::time::timeout(Duration::from_secs(2), stall_accepted_rx.recv())
+        .await
+        .unwrap();
     assert!(matches!(
         fast_ws_pool
             .connect(
@@ -1680,6 +2163,67 @@ async fn http_executor_lifecycle_and_websocket_roundtrip() {
         Err(TransportError::InvalidWebSocketScheme { .. })
     ));
 
+    let bad_sys_hub = TransportHub::with_system_proxy(
+        policy.clone(),
+        ProxyTable::default().with_default(ProxyRule::System),
+        Arc::new(FakeSystemProxy {
+            result: Err(TransportError::SystemProxy {
+                reason: SmolStr::new_static("nope"),
+            }),
+            fp: AtomicU64::new(1),
+        }),
+    );
+    assert!(matches!(
+        bad_sys_hub
+            .ws_pool()
+            .connect(
+                bad_sys_hub.router(),
+                bad_sys_hub.lifecycle(),
+                &route,
+                Url::parse(&format!("ws://{ws_addr}/ws")).unwrap(),
+                HeaderMap::new(),
+                &cancel,
+            )
+            .await,
+        Err(TransportError::SystemProxy { .. })
+    ));
+
+    let bad_ua_hub = TransportHub::new(TransportPolicy {
+        allow_plaintext: true,
+        extra_root_certificates: Vec::new(),
+        user_agent: SmolStr::new_static("Bad\nUA"),
+    });
+    assert!(matches!(
+        bad_ua_hub
+            .ws_pool()
+            .connect(
+                bad_ua_hub.router(),
+                bad_ua_hub.lifecycle(),
+                &route,
+                Url::parse(&format!("ws://{ws_addr}/ws")).unwrap(),
+                HeaderMap::new(),
+                &cancel,
+            )
+            .await,
+        Err(TransportError::ClientBuild { .. })
+    ));
+    let mut bad_hdrs = HeaderMap::new();
+    bad_hdrs.insert("x-a", HeaderValue::from_static("1"));
+    assert!(matches!(
+        bad_ua_hub
+            .ws_pool()
+            .connect(
+                bad_ua_hub.router(),
+                bad_ua_hub.lifecycle(),
+                &route,
+                Url::parse(&format!("ws://{ws_addr}/ws")).unwrap(),
+                bad_hdrs,
+                &cancel,
+            )
+            .await,
+        Err(TransportError::ClientBuild { .. })
+    ));
+
     let zero_write_pool =
         WsClientPool::new(policy.clone()).with_timeouts(Duration::from_secs(5), Duration::ZERO);
     let mut ws_zero = zero_write_pool
@@ -1687,17 +2231,18 @@ async fn http_executor_lifecycle_and_websocket_roundtrip() {
             hub.router(),
             hub.lifecycle(),
             &route,
-            Url::parse(&format!("ws://{ws_addr}/ws")).unwrap(),
+            Url::parse(&format!("ws://{ws_unreading_addr}/ws")).unwrap(),
             HeaderMap::new(),
             &cancel,
         )
         .await
         .unwrap();
-    let big_payload = Bytes::from(vec![b'a'; 2 * 1024 * 1024]);
+    let big_incompressible = incompressible_payload(512 * 1024);
     let mut timed_out = false;
-    for _ in 0..8 {
-        if let Err(TransportError::WebSocketIo { reason }) =
-            ws_zero.send_binary(big_payload.clone(), &cancel).await
+    for _ in 0..64 {
+        if let Err(TransportError::WebSocketIo { reason }) = ws_zero
+            .send_binary(big_incompressible.clone(), &cancel)
+            .await
             && reason.as_str().contains("timed out")
         {
             timed_out = true;
@@ -1707,7 +2252,7 @@ async fn http_executor_lifecycle_and_websocket_roundtrip() {
     assert!(timed_out);
     drop(ws_zero);
 
-    let ws_close_hub = TransportHub::new(policy);
+    let ws_close_hub = TransportHub::new(policy.clone());
     let ws_close_pool = Arc::clone(ws_close_hub.ws_pool());
     let ws_close_router = Arc::clone(ws_close_hub.router());
     let ws_close_life = Arc::clone(ws_close_hub.lifecycle());
@@ -1723,17 +2268,33 @@ async fn http_executor_lifecycle_and_websocket_roundtrip() {
             )
             .await
     });
-    tokio::time::sleep(Duration::from_millis(20)).await;
+    assert!(
+        tokio::time::timeout(Duration::from_secs(2), stall_accepted_rx.recv())
+            .await
+            .unwrap()
+            .is_some()
+    );
     ws_close_hub.lifecycle().cancel();
     assert!(matches!(
         ws_connect_abort.await.unwrap(),
         Err(TransportError::Closed)
     ));
+    assert!(matches!(
+        ws_close_hub
+            .ws_pool()
+            .connect(
+                ws_close_hub.router(),
+                ws_close_hub.lifecycle(),
+                &route,
+                Url::parse(&format!("ws://{ws_addr}/ws")).unwrap(),
+                HeaderMap::new(),
+                &cancel,
+            )
+            .await,
+        Err(TransportError::Closed)
+    ));
 
-    let ws_io_close_hub = TransportHub::new(TransportPolicy {
-        allow_plaintext: true,
-        ..TransportPolicy::default()
-    });
+    let ws_io_close_hub = TransportHub::new(policy);
     let mut ws_io = ws_io_close_hub
         .ws_pool()
         .connect(
@@ -1757,71 +2318,14 @@ async fn http_executor_lifecycle_and_websocket_roundtrip() {
     ));
     drop(ws_io);
 
+    server_release.cancel();
     assert!(hub.shutdown(Duration::from_secs(2)).await);
-}
-
-#[test]
-fn localhost_domain_matching() {
-    for valid in [
-        "localhost",
-        "LOCALHOST",
-        "localhost.",
-        "LocalHost.",
-        "api.localhost",
-        "API.LOCALHOST",
-        "api.localhost.",
-        "sub.api.localhost",
-        "a.b.c.localhost.",
-    ] {
-        assert!(is_localhost_domain(valid), "expected match for {valid}");
-    }
-
-    for invalid in [
-        "",
-        ".",
-        "..",
-        ".localhost",
-        "..localhost",
-        "localhost..",
-        "foo..localhost",
-        "a..b.localhost",
-        "notlocalhost",
-        "notlocalhost.",
-        "localhost.example.com",
-        "api.localhost.example.com",
-        "测试域名测试域名",
-        "测试.example.com",
-    ] {
-        assert!(
-            !is_localhost_domain(invalid),
-            "expected no match for {invalid}"
-        );
-    }
-}
-
-#[tokio::test]
-async fn localhost_dns_resolver_returns_loopback_addrs() {
-    let expected = vec![
-        SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0)),
-        SocketAddr::V6(SocketAddrV6::new(Ipv6Addr::LOCALHOST, 0, 0, 0)),
-    ];
-
-    for host in [
-        "localhost",
-        "LOCALHOST.",
-        "api.localhost",
-        "API.LOCALHOST.",
-        "sub.api.localhost",
-    ] {
-        let name: Name = host.parse().unwrap();
-        let addrs: Vec<SocketAddr> = LocalhostDnsResolver.resolve(name).await.unwrap().collect();
-        assert_eq!(addrs, expected, "unexpected loopback addrs for {host}");
-    }
 }
 
 #[tokio::test]
 async fn http_executor_resolves_localhost_subdomains_to_loopback() {
-    let addr = spawn_test_http_server().await;
+    let release = CancellationToken::new();
+    let (addr, _) = spawn_test_http_server(release.clone()).await;
     let hub = TransportHub::with_system_proxy(
         TransportPolicy {
             allow_plaintext: true,
@@ -1882,6 +2386,7 @@ async fn http_executor_resolves_localhost_subdomains_to_loopback() {
         assert_eq!(body, Bytes::from_static(b"v6 ok"));
     }
 
+    release.cancel();
     assert!(hub.shutdown(Duration::from_secs(2)).await);
 }
 
@@ -1921,4 +2426,153 @@ async fn ws_pool_resolves_localhost_subdomains_to_loopback() {
     ws.close().await;
 
     assert!(hub.shutdown(Duration::from_secs(2)).await);
+}
+
+fn dns_label_strategy() -> impl Strategy<Value = String> {
+    "[a-zA-Z0-9][a-zA-Z0-9-]{0,7}"
+}
+
+fn proxy_auth_strategy() -> impl Strategy<Value = Option<ProxyAuth>> {
+    prop_oneof![
+        Just(None),
+        ("[a-zA-Z0-9._-]{1,10}", "[a-zA-Z0-9!@$%]{0,10}").prop_map(|(u, p)| Some(ProxyAuth {
+            username: SmolStr::new(u),
+            password: SmolStr::new(p),
+        })),
+    ]
+}
+
+proptest! {
+    #[test]
+    fn proptest_localhost_domain_invariants(
+        labels in prop::collection::vec(dns_label_strategy(), 1..4),
+        trailing_dot in any::<bool>(),
+        upper_tld in any::<bool>(),
+    ) {
+        let tld = if upper_tld { "LOCALHOST" } else { "localhost" };
+        let suffix = if trailing_dot { "." } else { "" };
+        let fqdn = format!("{}.{tld}{suffix}", labels.join("."));
+        prop_assert!(is_localhost_domain(&fqdn));
+
+        let non_local = format!("{}.example{suffix}", labels.join("."));
+        prop_assert!(!is_localhost_domain(&non_local));
+
+        let empty_label = format!("{}..{tld}", labels.join("."));
+        prop_assert!(!is_localhost_domain(&empty_label));
+    }
+
+    #[test]
+    fn proptest_normalize_host_and_glob_invariants(
+        labels in prop::collection::vec("[a-zA-Z0-9-]{1,8}", 1..4),
+        bracketed in any::<bool>(),
+        bad_char in prop_oneof![Just(' '), Just('/'), Just('@')],
+        plain in "[a-z0-9]{1,16}",
+    ) {
+        let raw_domain = labels.join(".");
+        let input = if bracketed {
+            format!("  [{raw_domain}]  ")
+        } else {
+            format!("  {raw_domain}  ")
+        };
+        let norm1 = normalize_host(&input).unwrap();
+        let norm2 = normalize_host(norm1.as_str()).unwrap();
+        prop_assert_eq!(&norm1, &norm2);
+        prop_assert_eq!(norm1.as_str(), raw_domain.to_ascii_lowercase());
+
+        let bad_input = format!("{}{bad_char}host", labels[0]);
+        let bad_is_invalid_proxy = matches!(
+            normalize_host(&bad_input),
+            Err(TransportError::InvalidProxy { .. })
+        );
+        prop_assert!(bad_is_invalid_proxy);
+
+        let all_q = "?".repeat(plain.len());
+        let plain_plus_x = format!("{plain}x");
+        prop_assert!(glob_match(&plain, "*"));
+        prop_assert!(glob_match(&plain, &all_q));
+        prop_assert!(glob_match(&plain, &plain));
+        prop_assert!(!glob_match(&plain_plus_x, &plain));
+    }
+
+    #[test]
+    fn proptest_bypass_matching_invariants(
+        octets in any::<[u8; 4]>(),
+        port in 1u16..=65535,
+        sub in "[a-z]{1,8}",
+        domain in "[a-z]{2,8}\\.[a-z]{2,5}",
+    ) {
+        let ip = Ipv4Addr::from(octets);
+        let ip_url = Url::parse(&format!("http://{ip}:{port}/")).unwrap();
+        let ip_cidr_exact = format!("{ip}/32");
+        let flipped = Ipv4Addr::new(octets[0] ^ 1, octets[1], octets[2], octets[3]);
+        let ip_cidr_flipped = format!("{flipped}/32");
+        prop_assert!(should_bypass(&ip_url, "*"));
+        prop_assert!(should_bypass(&ip_url, "0.0.0.0/0"));
+        prop_assert!(should_bypass(&ip_url, &ip_cidr_exact));
+        prop_assert!(!should_bypass(&ip_url, &ip_cidr_flipped));
+
+        let host_url = Url::parse(&format!("http://{sub}.{domain}:{port}/path")).unwrap();
+        let dot_domain = format!(".{domain}");
+        let host_port_rule = format!("{sub}.{domain}:{port}");
+        let other_port = if port == u16::MAX { port - 1 } else { port + 1 };
+        let other_port_rule = format!("{sub}.{domain}:{other_port}");
+        let not_domain = format!("not{domain}");
+        prop_assert!(should_bypass(&host_url, &domain));
+        prop_assert!(should_bypass(&host_url, &dot_domain));
+        prop_assert!(should_bypass(&host_url, &host_port_rule));
+        prop_assert!(!should_bypass(&host_url, &other_port_rule));
+        prop_assert!(!should_bypass(&host_url, &not_domain));
+    }
+
+    #[test]
+    fn proptest_proxy_url_and_pac_roundtrip(
+        kind in 0u8..3,
+        host_labels in prop::collection::vec("[a-zA-Z][a-zA-Z0-9]{0,5}", 1..3),
+        port in 1u16..=65535,
+        auth in proxy_auth_strategy(),
+    ) {
+        let host = SmolStr::new(host_labels.join(".").to_ascii_lowercase());
+        let proxy = match kind {
+            0 => ResolvedProxy::Http(ProxyEndpoint {
+                host: host.clone(),
+                port,
+                auth,
+            }),
+            1 => ResolvedProxy::Socks5(Socks5Endpoint {
+                host: host.clone(),
+                port,
+                auth,
+                resolve_dns_at_remote: false,
+            }),
+            _ => ResolvedProxy::Socks5(Socks5Endpoint {
+                host: host.clone(),
+                port,
+                auth,
+                resolve_dns_at_remote: true,
+            }),
+        };
+        let encoded = proxy.endpoint_url().unwrap();
+        let decoded = parse_proxy_url(&encoded, "http").unwrap();
+        prop_assert_eq!(decoded, proxy);
+
+        let pac_proxy = parse_pac_result(&format!("; PROXY {host}:{port} ;")).unwrap();
+        prop_assert_eq!(
+            pac_proxy,
+            ResolvedProxy::Http(ProxyEndpoint {
+                host: host.clone(),
+                port,
+                auth: None,
+            })
+        );
+        let pac_socks = parse_pac_result(&format!("  SOCKS5 {host}:{port}  ")).unwrap();
+        prop_assert_eq!(
+            pac_socks,
+            ResolvedProxy::Socks5(Socks5Endpoint {
+                host,
+                port,
+                auth: None,
+                resolve_dns_at_remote: true,
+            })
+        );
+    }
 }

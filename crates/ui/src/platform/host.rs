@@ -5,11 +5,8 @@ use crate::{
     runtime::types::{WindowConfig, WindowDelegate},
 };
 
-static SPAWN_DETACHED_FN: Mutex<fn(&str, &[&str])> = Mutex::new(real_spawn_detached);
-
-pub(crate) fn real_spawn_detached(program: &str, args: &[&str]) {
-    let _ = std::process::Command::new(program).args(args).spawn();
-}
+static SPAWN_DETACHED_FN: Mutex<fn(&str, &[&str])> =
+    Mutex::new(super::host_ffi::real_spawn_detached);
 
 pub(crate) fn replace_spawn_detached(f: fn(&str, &[&str])) -> fn(&str, &[&str]) {
     std::mem::replace(&mut *SPAWN_DETACHED_FN.lock(), f)

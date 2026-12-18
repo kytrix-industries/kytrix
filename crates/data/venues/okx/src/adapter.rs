@@ -3,14 +3,18 @@ use std::sync::{
     atomic::{AtomicU64, Ordering},
 };
 
-use data_core::{BoxFuture, DataStream, UnixMillis};
+use data_core::{download::BoxFuture, stream::DataStream, time::UnixMillis};
 use market_model::{
-    Adjustment, Candle, CandleQuery, CapabilityId, ForceOrder, ListingKey, LongShortRatioPoint,
-    MarketError, MarketTrade, OKX_SPOT, OKX_SWAP, OpenInterestPoint, OrderBookSnapshot,
-    OrderBookUpdate, ScopeDescriptor, StatsQuery, TakerVolumePoint, Ticker, TimeFrame, VenueId,
-    VenueRoute,
+    error::MarketError,
+    instrument::ListingKey,
+    market::{
+        Adjustment, Candle, CandleQuery, ForceOrder, LongShortRatioPoint, MarketTrade,
+        OpenInterestPoint, OrderBookSnapshot, OrderBookUpdate, StatsQuery, TakerVolumePoint,
+        Ticker, TimeFrame,
+    },
+    venue::{CapabilityId, OKX_SPOT, OKX_SWAP, ScopeDescriptor, VenueId, VenueRoute},
 };
-use market_runtime::{
+use market_runtime::adapter::{
     HyperliquidWalletAdapter, LoadedCatalog, MarketFeedAdapter, PerpStatsAdapter,
     PredictionAdapter, VenueAdapter, VenueContext,
 };

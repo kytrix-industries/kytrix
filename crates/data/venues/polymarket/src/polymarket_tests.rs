@@ -11,9 +11,11 @@ use std::{
 
 use ahash::AHashMap;
 use bytes::{Bytes, BytesMut};
-use config::{InMemorySecretStore, VenueSettings, VenuesSnapshot};
+use config::{hub::VenuesSnapshot, schema::VenueSettings, secret::InMemorySecretStore};
 use data_core::{
-    Decimal, StreamCloseReason, StreamEvent, StreamState, UnixMillis, data_stream_channel,
+    decimal::Decimal,
+    stream::{StreamCloseReason, StreamEvent, StreamState, data_stream_channel},
+    time::UnixMillis,
 };
 use futures::{SinkExt, StreamExt};
 use http::{Request, Response, StatusCode};
@@ -24,27 +26,43 @@ use hyper::{
 };
 use hyper_util::rt::TokioIo;
 use market_model::{
-    CapabilityId, MarketDataSource, MarketError, OrderBookLevel, POLYMARKET_PREDICT,
-    PredictionEventRef, PredictionEventsQuery, PredictionLegRef, PredictionMarketRef,
-    PredictionOrderBookUpdate, PredictionPricePoint, PredictionRange, VenueDirectory, VenueId,
-    VenueLoadState, VenueRoute,
+    error::{MarketError, VenueLoadState},
+    market::OrderBookLevel,
+    ports::{MarketDataSource, VenueDirectory},
+    prediction::{
+        PredictionEventRef, PredictionEventsQuery, PredictionLegRef, PredictionMarketRef,
+        PredictionOrderBookUpdate, PredictionPricePoint, PredictionRange,
+    },
+    venue::{CapabilityId, POLYMARKET_PREDICT, VenueId, VenueRoute},
 };
 use market_runtime::{
-    MarketHub, PredictionAdapter, ReconnectPolicy, VenueAdapter, VenueContext, WsConnectionPool,
+    adapter::{PredictionAdapter, VenueAdapter, VenueContext},
+    hub::MarketHub,
+    ws_pool::{ReconnectPolicy, WsConnectionPool},
 };
 use parking_lot::Mutex;
+use proptest::prelude::*;
 use smol_str::{SmolStr, format_smolstr};
-use tokio::{net::TcpListener, sync::watch};
+use tokio::{
+    io::{AsyncReadExt, AsyncWriteExt},
+    net::TcpListener,
+    sync::watch,
+};
 use tokio_util::sync::CancellationToken;
-use transport::{TransportError, TransportHub, TransportPolicy, WsMessage};
+use transport::{
+    error::TransportError,
+    hub::{TransportHub, TransportPolicy},
+    ws::WsMessage,
+};
 use yawc::frame::{Frame, OpCode};
 
 use crate::{
-    DEFAULT_CLOB_HTTP_ORIGIN, DEFAULT_CLOB_WS_URL, DEFAULT_GAMMA_HTTP_ORIGIN, PolymarketAdapter,
-    PolymarketEndpoints,
-    adapter::validate_predict_route,
+    adapter::{
+        DEFAULT_CLOB_HTTP_ORIGIN, DEFAULT_CLOB_WS_URL, DEFAULT_GAMMA_HTTP_ORIGIN,
+        PolymarketAdapter, PolymarketEndpoints, validate_predict_route,
+    },
     categories::{all_categories, classify_tags, other_category, resolve_category_filter},
-    clob::history_window,
+    clob::{ClobBookLevelDto, history_window, parse_snapshot_levels},
     gamma::GammaTagDto,
     http_client::{
         WireId, WireNumber, WireTimestamp, build_url, f64_to_decimal, map_http_status,
@@ -153,7 +171,6 @@ async fn spawn_http_server(handler: HttpHandler) -> SocketAddr {
 }
 
 async fn spawn_truncated_http_server() -> SocketAddr {
-    use tokio::io::AsyncWriteExt;
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     let rt = tokio::runtime::Handle::try_current().unwrap();
@@ -165,7 +182,7 @@ async fn spawn_truncated_http_server() -> SocketAddr {
             let rt_inner = tokio::runtime::Handle::try_current().unwrap();
             rt_inner.spawn(async move {
                 let mut scratch = [0u8; 512];
-                let _ = tokio::io::AsyncReadExt::read(&mut stream, &mut scratch).await;
+                let _ = stream.read(&mut scratch).await;
                 let _ = stream
                     .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 100\r\n\r\n{\"short\":1}")
                     .await;
@@ -263,13 +280,11 @@ async fn spawn_ws_server(state: Arc<WsServerState>) -> SocketAddr {
 }
 
 #[test]
-fn endpoints_categories_wire_primitives_and_error_mapping() {
+fn endpoints_adapter_capabilities_and_categories() {
     let defaults = PolymarketEndpoints::default();
     assert_eq!(defaults.gamma_http.as_str(), DEFAULT_GAMMA_HTTP_ORIGIN);
     assert_eq!(defaults.clob_http.as_str(), DEFAULT_CLOB_HTTP_ORIGIN);
     assert_eq!(defaults.clob_ws.as_str(), DEFAULT_CLOB_WS_URL);
-    assert_eq!(defaults.clone(), defaults);
-    assert!(!format!("{defaults:?}").is_empty());
 
     let adapter = PolymarketAdapter::default();
     assert_eq!(adapter.endpoints(), &defaults);
@@ -348,7 +363,10 @@ fn endpoints_categories_wire_primitives_and_error_mapping() {
     let tag_unknown: GammaTagDto = serde_json::from_str(r#"{"id":"999","slug":"misc"}"#).unwrap();
     assert_eq!(classify_tags(&[tag_unknown]).key.as_str(), "other");
     assert_eq!(classify_tags(&[]).key.as_str(), "other");
+}
 
+#[test]
+fn wire_primitives_url_builder_and_error_mapping() {
     let wn_str: WireNumber = serde_json::from_str(r#""0.54""#).unwrap();
     assert_eq!(wn_str.to_decimal(), Some(Decimal::new(54, 2)));
     let wn_num: WireNumber = serde_json::from_str(r#"0.25"#).unwrap();
@@ -911,7 +929,7 @@ async fn load_catalog_and_gamma_events_search_and_detail_loopback() {
     let base = format_smolstr!("http://{addr}");
     let adapter = PolymarketAdapter::with_endpoints(PolymarketEndpoints {
         gamma_http: base.clone(),
-        clob_http: base.clone(),
+        clob_http: base,
         clob_ws: SmolStr::new_static("ws://127.0.0.1:1/ws/market"),
     });
     let (ctx, transport) = make_ctx(ReconnectPolicy::default());
@@ -1119,81 +1137,29 @@ async fn load_catalog_and_gamma_events_search_and_detail_loopback() {
             .unwrap_err(),
         MarketError::RateLimited
     );
-    assert!(matches!(
-        adapter
-            .prediction_events(
-                &ctx,
-                PredictionEventsQuery {
-                    venue: VenueId::Polymarket,
-                    category: None,
-                    search: None,
-                    cursor: Some(SmolStr::new_static("badjson")),
-                    page_size: 10,
-                }
-            )
-            .await,
-        Err(MarketError::Protocol { .. })
-    ));
-    assert!(matches!(
-        adapter
-            .prediction_events(
-                &ctx,
-                PredictionEventsQuery {
-                    venue: VenueId::Polymarket,
-                    category: None,
-                    search: None,
-                    cursor: Some(SmolStr::new_static("badoutcomes")),
-                    page_size: 10,
-                }
-            )
-            .await,
-        Err(MarketError::Protocol { .. })
-    ));
-    assert!(matches!(
-        adapter
-            .prediction_events(
-                &ctx,
-                PredictionEventsQuery {
-                    venue: VenueId::Polymarket,
-                    category: None,
-                    search: None,
-                    cursor: Some(SmolStr::new_static("badprices")),
-                    page_size: 10,
-                }
-            )
-            .await,
-        Err(MarketError::Protocol { .. })
-    ));
-    assert!(matches!(
-        adapter
-            .prediction_events(
-                &ctx,
-                PredictionEventsQuery {
-                    venue: VenueId::Polymarket,
-                    category: None,
-                    search: None,
-                    cursor: Some(SmolStr::new_static("multibadoutcomes")),
-                    page_size: 10,
-                }
-            )
-            .await,
-        Err(MarketError::Protocol { .. })
-    ));
-    assert!(matches!(
-        adapter
-            .prediction_events(
-                &ctx,
-                PredictionEventsQuery {
-                    venue: VenueId::Polymarket,
-                    category: None,
-                    search: None,
-                    cursor: Some(SmolStr::new_static("multibadprices")),
-                    page_size: 10,
-                }
-            )
-            .await,
-        Err(MarketError::Protocol { .. })
-    ));
+    for bad_cursor in [
+        "badjson",
+        "badoutcomes",
+        "badprices",
+        "multibadoutcomes",
+        "multibadprices",
+    ] {
+        assert!(matches!(
+            adapter
+                .prediction_events(
+                    &ctx,
+                    PredictionEventsQuery {
+                        venue: VenueId::Polymarket,
+                        category: None,
+                        search: None,
+                        cursor: Some(SmolStr::new(bad_cursor)),
+                        page_size: 10,
+                    }
+                )
+                .await,
+            Err(MarketError::Protocol { .. })
+        ));
+    }
     assert!(matches!(
         adapter
             .prediction_events(
@@ -1235,24 +1201,12 @@ async fn load_catalog_and_gamma_events_search_and_detail_loopback() {
             .await,
         Err(MarketError::InvalidRequest { .. })
     ));
-    assert!(matches!(
-        adapter
-            .prediction_event(&ctx, event_ref("ev-bad-tokens"))
-            .await,
-        Err(MarketError::Protocol { .. })
-    ));
-    assert!(matches!(
-        adapter
-            .prediction_event(&ctx, event_ref("ev-bad-outcomes"))
-            .await,
-        Err(MarketError::Protocol { .. })
-    ));
-    assert!(matches!(
-        adapter
-            .prediction_event(&ctx, event_ref("ev-child-bad-tokens"))
-            .await,
-        Err(MarketError::Protocol { .. })
-    ));
+    for bad_ev in ["ev-bad-tokens", "ev-bad-outcomes", "ev-child-bad-tokens"] {
+        assert!(matches!(
+            adapter.prediction_event(&ctx, event_ref(bad_ev)).await,
+            Err(MarketError::Protocol { .. })
+        ));
+    }
     assert!(matches!(
         adapter
             .prediction_event(&ctx, event_ref("ev-child-err"))
@@ -1423,7 +1377,7 @@ async fn clob_batch_history_and_order_book_loopback() {
     legs.push(leg_ref("e1", "m1", "tok-missing"));
 
     let series = adapter
-        .prediction_series(&ctx, event_ref("e1"), legs.clone(), PredictionRange::Day1)
+        .prediction_series(&ctx, event_ref("e1"), legs, PredictionRange::Day1)
         .await
         .unwrap();
     assert_eq!(series.len(), 24);
@@ -1619,7 +1573,7 @@ async fn clob_batch_history_and_order_book_loopback() {
     ));
     assert!(matches!(
         adapter
-            .prediction_order_book(&ctx, event_ref("e1"), Vec::new(), leg_ref("e1", "m1", " "),)
+            .prediction_order_book(&ctx, event_ref("e1"), Vec::new(), leg_ref("e1", "m1", " "))
             .await,
         Err(MarketError::InvalidRequest { .. })
     ));
@@ -1700,7 +1654,7 @@ async fn ws_loopback_heartbeat_multiplex_reconnect_gap_and_hub_integration() {
         Arc::clone(&transport),
         venues_config,
         Arc::new(InMemorySecretStore::default()),
-        vec![adapter.clone()],
+        vec![adapter],
         ReconnectPolicy {
             initial_delay: Duration::from_millis(20),
             max_delay: Duration::from_millis(40),
@@ -1963,13 +1917,13 @@ async fn ws_loopback_heartbeat_multiplex_reconnect_gap_and_hub_integration() {
     let closed_session = ctx_no_recon
         .ws_pool
         .get_or_connect(
-            market_runtime::WsConnKey {
+            market_runtime::ws_pool::WsConnKey {
                 venue: VenueId::Polymarket,
                 scope: SmolStr::new_static(POLYMARKET_PREDICT),
                 url: format_smolstr!("ws://{ws_addr}/ws/market"),
                 credential_generation: 99,
             },
-            transport::RouteKey::new_static("venue:polymarket"),
+            transport::proxy::router::RouteKey::new_static("venue:polymarket"),
             http::HeaderMap::new(),
             None,
             &CancellationToken::new(),
@@ -1991,4 +1945,94 @@ async fn ws_loopback_heartbeat_multiplex_reconnect_gap_and_hub_integration() {
         ),
         Err(MarketError::ServiceClosed)
     );
+}
+
+proptest! {
+    #[test]
+    fn prop_midpoint_probability_invariants(
+        bid_bps in 0i64..=10_000i64,
+        ask_bps in 0i64..=10_000i64,
+    ) {
+        let bid = Decimal::new(bid_bps, 4);
+        let ask = Decimal::new(ask_bps, 4);
+
+        let mid = midpoint_probability(Some(bid), Some(ask)).unwrap();
+        let sym = midpoint_probability(Some(ask), Some(bid)).unwrap();
+        prop_assert_eq!(mid, sym);
+        prop_assert!(mid >= bid.min(ask) && mid <= bid.max(ask));
+        prop_assert!(mid >= Decimal::ZERO && mid <= Decimal::ONE);
+
+        prop_assert_eq!(midpoint_probability(Some(bid), None), Some(bid));
+        prop_assert_eq!(midpoint_probability(None, Some(ask)), Some(ask));
+        prop_assert_eq!(midpoint_probability(None, None), None);
+    }
+
+    #[test]
+    fn prop_snapshot_levels_sorting_and_filtering_invariants(
+        raw in prop::collection::vec((-100i64..=10_000i64, -100i64..=10_000i64), 0..24),
+    ) {
+        let dtos: Vec<ClobBookLevelDto> = raw
+            .iter()
+            .map(|&(p, s)| ClobBookLevelDto {
+                price: WireNumber::Str(SmolStr::new(Decimal::new(p, 4).to_string())),
+                size: WireNumber::Str(SmolStr::new(Decimal::new(s, 2).to_string())),
+            })
+            .collect();
+
+        let bids = parse_snapshot_levels(&dtos, true);
+        let asks = parse_snapshot_levels(&dtos, false);
+        let expected_count = raw.iter().filter(|&&(p, s)| p >= 0 && s > 0).count();
+
+        prop_assert_eq!(bids.len(), expected_count);
+        prop_assert_eq!(asks.len(), expected_count);
+
+        for pair in bids.windows(2) {
+            prop_assert!(pair[0].price >= pair[1].price);
+        }
+        for pair in asks.windows(2) {
+            prop_assert!(pair[0].price <= pair[1].price);
+        }
+        for lvl in bids.iter().chain(asks.iter()) {
+            prop_assert!(lvl.price >= Decimal::ZERO);
+            prop_assert!(lvl.quantity > Decimal::ZERO);
+        }
+    }
+
+    #[test]
+    fn prop_ws_decoder_tick_probability_and_wire_invariants(
+        tick_bps in -100i64..=10_000i64,
+        price_bps in -100i64..=10_000i64,
+        size_cents in -100i64..=10_000i64,
+        ts in 0i64..=4_000_000_000_000i64,
+        arbitrary in ".*",
+    ) {
+        let _ = decode_order_book_updates(&arbitrary, "tok1");
+        let _ = parse_ws_events(&arbitrary);
+
+        let tick = Decimal::new(tick_bps, 4);
+        let tick_payload = format!(
+            r#"{{"event_type":"tick_size_change","asset_id":"tok1","timestamp":"{ts}","new_tick_size":"{tick}"}}"#
+        );
+        let tick_updates = decode_order_book_updates(&tick_payload, "tok1");
+        if tick > Decimal::ZERO {
+            prop_assert_eq!(tick_updates.len(), 1);
+        } else {
+            prop_assert!(tick_updates.is_empty());
+        }
+
+        let price = Decimal::new(price_bps, 4);
+        let size = Decimal::new(size_cents, 2);
+        let delta_payload = format!(
+            r#"{{"event_type":"price_change","timestamp":{ts},"price_changes":[{{"asset_id":"tok1","price":"{price}","size":"{size}","side":"BUY"}}]}}"#
+        );
+        let delta_updates = decode_order_book_updates(&delta_payload, "tok1");
+        if !price.is_sign_negative() && !size.is_sign_negative() {
+            prop_assert_eq!(delta_updates.len(), 1);
+        } else {
+            prop_assert!(delta_updates.is_empty());
+        }
+
+        let ts_wire: WireTimestamp = serde_json::from_str(&ts.to_string()).unwrap();
+        prop_assert_eq!(ts_wire.to_unix_millis(), UnixMillis::new(ts));
+    }
 }

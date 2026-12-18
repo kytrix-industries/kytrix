@@ -1,4 +1,4 @@
-use data_core::{Decimal, UnixMillis};
+use data_core::{decimal::Decimal, time::UnixMillis};
 use serde::{Deserialize, Serialize};
 use smol_str::SmolStr;
 

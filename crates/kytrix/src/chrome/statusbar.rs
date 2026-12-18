@@ -8,8 +8,8 @@ use std::{
     time::Duration,
 };
 
-use data_core::{WsConnectionMetrics, WsConnectionState};
-use i18n::{Locale, Translate};
+use data_core::ws_metrics::{WsConnectionMetrics, WsConnectionState};
+use i18n::{locale::Locale, translate::Translate};
 use jiff::Timestamp;
 use smol_str::{SmolStr, format_smolstr};
 use tokio::{runtime::Handle, sync::watch, time::MissedTickBehavior};

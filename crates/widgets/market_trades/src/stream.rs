@@ -1,16 +1,26 @@
 use std::sync::Arc;
 
-use data_core::{DataStream, LocalizedError as _, StreamCloseReason, StreamEvent, StreamState};
+use data_core::{
+    error::LocalizedError as _,
+    stream::{DataStream, StreamCloseReason, StreamEvent, StreamState},
+};
 use futures::FutureExt;
 use i18n::t;
 use market_model::{
-    CapabilityId, CatalogReader, InstrumentSelection, ListingKey, MarketDataSource, MarketError,
-    MarketTrade, VenueRoute,
+    error::MarketError,
+    instrument::{InstrumentSelection, ListingKey},
+    market::MarketTrade,
+    ports::{CatalogReader, MarketDataSource},
+    venue::{CapabilityId, VenueRoute},
 };
 use smol_str::{SmolStr, format_smolstr};
 use thiserror::Error;
 use tokio_util::sync::CancellationToken;
-use widget::prelude::{ChannelSender, FailureSpec, LanguageState, LocalizedText, StreamScope};
+use widget::{
+    async_bridge::{ChannelSender, StreamScope},
+    services::LanguageState,
+    status::{FailureSpec, LocalizedText},
+};
 
 use crate::engine::{ListingDisplayMeta, is_valid_trade};
 

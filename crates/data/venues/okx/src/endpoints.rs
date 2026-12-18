@@ -1,15 +1,19 @@
 use std::time::Duration;
 
 use ahash::AHashMap;
-use config::OkxRegion;
+use config::schema::OkxRegion;
 use market_model::{
-    Adjustment, CapabilityId, CapabilitySet, ListingInfo, ListingKey, MarketError, OKX_SPOT,
-    OKX_SWAP, StatisticsTimeFrame, TimeFrame, VenueId, VenueRoute, venue_descriptor,
+    error::MarketError,
+    instrument::{ListingInfo, ListingKey},
+    market::{Adjustment, StatisticsTimeFrame, TimeFrame},
+    venue::{
+        CapabilityId, CapabilitySet, OKX_SPOT, OKX_SWAP, VenueId, VenueRoute, venue_descriptor,
+    },
 };
-use market_runtime::HeartbeatSpec;
+use market_runtime::ws_pool::HeartbeatSpec;
 use parking_lot::RwLock;
 use smol_str::{SmolStr, format_smolstr};
-use transport::{RouteKey, WsMessage};
+use transport::{proxy::router::RouteKey, ws::WsMessage};
 use url::Url;
 
 pub(crate) const OKX_ROUTE_KEY: RouteKey = RouteKey::new_static("venue:okx");

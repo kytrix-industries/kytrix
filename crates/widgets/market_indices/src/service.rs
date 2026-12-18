@@ -1,13 +1,15 @@
 use std::sync::Arc;
 
 use ahash::{AHashMap, AHashSet};
-use data_core::{StreamCloseReason, StreamEvent, StreamState};
-use kytrix_model::{KytrixDataSource, SessionEntitlements};
+use data_core::stream::{StreamCloseReason, StreamEvent, StreamState};
+use kytrix_model::{ports::KytrixDataSource, session::SessionEntitlements};
 use smol_str::SmolStr;
 use tokio::{runtime::Handle, sync::watch};
 use tokio_util::sync::CancellationToken;
 use ui::runtime::types::Dispatcher;
-use widget::prelude::{ChannelSender, KeyedRpcRunner, RpcCompletion, StreamScope, WidgetChannel};
+use widget::async_bridge::{
+    ChannelSender, KeyedRpcRunner, RpcCompletion, StreamScope, WidgetChannel,
+};
 
 use crate::model::{
     MAX_SELECTED_INDICES, MarketIndexQuote, MarketIndexTopic, MarketIndicesCatalog,

@@ -2,7 +2,7 @@ use std::io::Read;
 
 use bytes::{BufMut, Bytes, BytesMut};
 use flate2::read::GzDecoder;
-use market_model::{MarketError, VenueId};
+use market_model::{error::MarketError, venue::VenueId};
 use prost::Message;
 use smol_str::{SmolStr, format_smolstr};
 

@@ -1,7 +1,13 @@
 use ahash::AHashMap;
-use data_core::{BoxFuture, DataStream, Decimal, EvmAddress, UnixMillis, parse_decimal};
+use data_core::{
+    address::EvmAddress,
+    decimal::{Decimal, parse_decimal},
+    download::BoxFuture,
+    stream::DataStream,
+    time::UnixMillis,
+};
 use market_model::{
-    ListingKey, MarketError, PositionSide, VenueRoute,
+    error::MarketError,
     hyperliquid::{
         HyperliquidAssetContext, HyperliquidFillDirection, HyperliquidHistoricalOrder,
         HyperliquidLedgerEvent, HyperliquidOpenOrder, HyperliquidOrderKind,
@@ -9,8 +15,11 @@ use market_model::{
         HyperliquidSpotPair, HyperliquidSpotState, HyperliquidTransferDirection,
         HyperliquidUserFill, HyperliquidWalletUpdate,
     },
+    instrument::ListingKey,
+    market::PositionSide,
+    venue::VenueRoute,
 };
-use market_runtime::{HyperliquidWalletAdapter, VenueContext};
+use market_runtime::adapter::{HyperliquidWalletAdapter, VenueContext};
 use smol_str::SmolStr;
 
 use crate::{
@@ -60,7 +69,7 @@ impl HyperliquidWalletAdapter for HyperliquidAdapter {
             let cancel = ctx.transport.lifecycle().token();
             let user = address.to_hex();
             let raw: WireSpotClearinghouseState = self
-                .client
+                .client()
                 .post_info(
                     ctx,
                     &InfoUserReq {
@@ -104,7 +113,7 @@ impl HyperliquidWalletAdapter for HyperliquidAdapter {
             let cancel = ctx.transport.lifecycle().token();
             let user = address.to_hex();
             let raw: WireClearinghouseState = self
-                .client
+                .client()
                 .post_info(
                     ctx,
                     &InfoUserReq {
@@ -170,7 +179,7 @@ impl HyperliquidWalletAdapter for HyperliquidAdapter {
             }
             let cancel = ctx.transport.lifecycle().token();
             let spot_meta: WireSpotMeta = self
-                .client
+                .client()
                 .post_info(
                     ctx,
                     &InfoTypeReq { kind: "spotMeta" },
@@ -211,7 +220,7 @@ impl HyperliquidWalletAdapter for HyperliquidAdapter {
             let cancel = ctx.transport.lifecycle().token();
             let user = address.to_hex();
             let raw: Vec<WireOpenOrder> = self
-                .client
+                .client()
                 .post_info(
                     ctx,
                     &InfoUserReq {
@@ -247,7 +256,7 @@ impl HyperliquidWalletAdapter for HyperliquidAdapter {
             let cancel = ctx.transport.lifecycle().token();
             let user = address.to_hex();
             let raw: Vec<WireHistoricalOrder> = self
-                .client
+                .client()
                 .post_info(
                     ctx,
                     &InfoUserReq {
@@ -284,7 +293,7 @@ impl HyperliquidWalletAdapter for HyperliquidAdapter {
             let cancel = ctx.transport.lifecycle().token();
             let user = address.to_hex();
             let raw: Vec<WireUserFill> = self
-                .client
+                .client()
                 .post_info(
                     ctx,
                     &InfoUserFillsReq {
@@ -323,7 +332,7 @@ impl HyperliquidWalletAdapter for HyperliquidAdapter {
             let cancel = ctx.transport.lifecycle().token();
             let user = address.to_hex();
             let raw: Vec<WireUserFill> = self
-                .client
+                .client()
                 .post_info(
                     ctx,
                     &InfoUserFillsByTimeReq {
@@ -353,7 +362,7 @@ impl HyperliquidWalletAdapter for HyperliquidAdapter {
             let cancel = ctx.transport.lifecycle().token();
             let user = address.to_hex();
             let raw: Vec<WireLedgerUpdate> = self
-                .client
+                .client()
                 .post_info(
                     ctx,
                     &InfoUserLedgerReq {
@@ -382,8 +391,8 @@ impl HyperliquidWalletAdapter for HyperliquidAdapter {
                 kind: "userFills",
                 user: user.as_str(),
             };
-            let catalog = std::sync::Arc::clone(&self.catalog);
-            self.client
+            let catalog = std::sync::Arc::clone(self.catalog());
+            self.client()
                 .subscribe_ws(
                     ctx,
                     sub,
@@ -431,7 +440,7 @@ impl HyperliquidWalletAdapter for HyperliquidAdapter {
                 kind: "userNonFundingLedgerUpdates",
                 user: user.as_str(),
             };
-            self.client
+            self.client()
                 .subscribe_ws(ctx, sub, address, noop_gap, |text, addr, producer| {
                     let Some(data) = decode_ws_channel::<WsUserLedgerData>(
                         text,
@@ -465,11 +474,11 @@ impl HyperliquidWalletAdapter for HyperliquidAdapter {
                 kind: "fastAssetCtxs",
             };
             let state = FastCtxState {
-                catalog: std::sync::Arc::clone(&self.catalog),
+                catalog: std::sync::Arc::clone(self.catalog()),
                 routes,
                 cache: AHashMap::new(),
             };
-            self.client
+            self.client()
                 .subscribe_ws(
                     ctx,
                     sub,

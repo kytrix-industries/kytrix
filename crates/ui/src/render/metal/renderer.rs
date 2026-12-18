@@ -1390,6 +1390,7 @@ impl MetalRenderer {
     }
 
     #[allow(dead_code)]
+    #[cfg(test)]
     pub(crate) fn set_fail_encoder_on_op(&self, n: u64) {
         self.fail_encoder_on_op.store(n, Ordering::Relaxed);
     }

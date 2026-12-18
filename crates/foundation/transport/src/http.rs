@@ -13,7 +13,7 @@ use crate::{
     dns::LocalhostDnsResolver,
     error::TransportError,
     hub::{LifecycleBarrier, TransportPermit, TransportPolicy},
-    proxy::{ProxyRouter, ResolvedProxy, ResolvedRoute, RouteKey},
+    proxy::router::{ProxyRouter, ResolvedProxy, ResolvedRoute, RouteKey},
 };
 
 const MAX_POOLED_CLIENTS: usize = 64;

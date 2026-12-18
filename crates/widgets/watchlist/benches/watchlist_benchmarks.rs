@@ -1,11 +1,14 @@
 use std::hint::black_box;
 
 use criterion::{Criterion, criterion_group, criterion_main};
-use data_core::{Decimal, UnixMillis};
-use i18n::{Locale, Translate};
+use data_core::{decimal::Decimal, time::UnixMillis};
+use i18n::{locale::Locale, translate::Translate};
 use market_model::{
-    BINANCE_SPOT, CapabilityId, CapabilitySet, CatalogSnapshot, Instrument, ListingInfo,
-    ListingKey, ListingStatus, QuantityKind, ScopeDescriptor, Ticker, VenueId, VenueRoute,
+    instrument::{
+        CatalogSnapshot, Instrument, ListingInfo, ListingKey, ListingStatus, QuantityKind,
+    },
+    market::Ticker,
+    venue::{BINANCE_SPOT, CapabilityId, CapabilitySet, ScopeDescriptor, VenueId, VenueRoute},
 };
 use smol_str::{SmolStr, format_smolstr};
 use time::UtcOffset;
@@ -16,7 +19,9 @@ use ui::{
 };
 use widget::services::WidgetHost;
 use widget_watchlist::{
-    MAX_WATCHLIST_ENTRIES, SortDirection, WatchlistConfig, WatchlistSort, WatchlistSortColumn,
+    config::{
+        MAX_WATCHLIST_ENTRIES, SortDirection, WatchlistConfig, WatchlistSort, WatchlistSortColumn,
+    },
     engine::{FilterPolarity, WatchlistEngine},
     flash::{FlashCandidate, FlashReconcileFlags, WatchlistFlashTracker},
     format::{format_ticker_metrics, format_updated_time},
@@ -25,7 +30,7 @@ use widget_watchlist::{
 fn make_host(rt: &tokio::runtime::Runtime) -> WidgetHost {
     let mut reactive = ReactiveRuntime::new();
     let theme = ThemeSignal::new(&mut reactive, ThemeConfig::default());
-    let store = i18n_locales::embedded();
+    let store = i18n_locales::catalog::embedded();
     let translate = Translate::new(store, Locale::En);
     WidgetHost::new(
         &mut reactive,

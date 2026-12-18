@@ -8,22 +8,33 @@ use std::{
 
 use bytes::Bytes;
 use data_core::{
-    DataStream, Decimal, StreamCloseReason, StreamEvent, StreamProducer, StreamState, UnixMillis,
-    data_stream_channel, parse_non_negative_decimal, parse_positive_decimal,
+    decimal::{Decimal, parse_non_negative_decimal, parse_positive_decimal},
+    stream::{
+        DataStream, StreamCloseReason, StreamEvent, StreamProducer, StreamState,
+        data_stream_channel,
+    },
+    time::UnixMillis,
 };
 use http::HeaderMap;
 use market_model::{
-    Adjustment, Candle, CapabilityId, ForceOrder, ListingKey, MarketError, MarketTrade,
-    OrderBookLevel, OrderBookSnapshot, OrderBookUpdate, PositionSide, Ticker, TimeFrame, TradeSide,
-    VenueId, VenueRoute,
+    error::MarketError,
+    instrument::ListingKey,
+    market::{
+        Adjustment, Candle, ForceOrder, MarketTrade, OrderBookLevel, OrderBookSnapshot,
+        OrderBookUpdate, PositionSide, Ticker, TimeFrame, TradeSide,
+    },
+    venue::{CapabilityId, VenueId, VenueRoute},
 };
-use market_runtime::{HeartbeatSpec, VenueContext, WsConnKey, WsSubscription};
+use market_runtime::{
+    adapter::VenueContext,
+    ws_pool::{HeartbeatSpec, WsConnKey, WsSubscription},
+};
 use parking_lot::RwLock;
 use serde::de::DeserializeOwned;
 use smol_str::{SmolStr, format_smolstr};
 use tokio::runtime::Handle;
 use tokio_util::sync::CancellationToken;
-use transport::WsMessage;
+use transport::ws::WsMessage;
 
 use crate::{
     dto::{

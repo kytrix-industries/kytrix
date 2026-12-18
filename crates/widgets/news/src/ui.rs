@@ -23,7 +23,7 @@ use ui::{
     theme::{ControlSize, IconSize, TextRole},
     tree::{FocusPolicy, NodeId},
 };
-use widget::prelude::LanguageState;
+use widget::services::LanguageState;
 
 use crate::model::{NewsCategory, NewsItem, format_timestamp};
 

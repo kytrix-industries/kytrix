@@ -1,7 +1,7 @@
 use std::{sync::Arc, time::Duration};
 
 use bytes::Bytes;
-use kytrix_model::KytrixError;
+use kytrix_model::error::KytrixError;
 use smol_str::{SmolStr, format_smolstr};
 use tokio::{
     io::{AsyncRead, AsyncReadExt, AsyncWriteExt},

@@ -1,13 +1,21 @@
 use std::sync::Arc;
 
 use ahash::AHashSet;
-use data_core::{BoxFuture, DataStream, WsConnectionMetrics, data_stream_channel};
+use data_core::{
+    download::BoxFuture,
+    stream::{DataStream, data_stream_channel},
+    ws_metrics::WsConnectionMetrics,
+};
 use kytrix_model::{
-    CryptocurrencyEtf, FearAndGreedIndex, FinancialCalendar, FinancialIndexTick,
-    FinancialIndicesCatalog, KytrixDataSource, KytrixError, MutationOutcome, NewsItem,
-    PentagonPizzaIndex, SessionEntitlements, ShippingArea, ShippingUpdate, WalletChain,
-    WalletSelection, WalletSelectionsPage, WalletTransfer, XPostsBatch, XSelection,
-    XSelectionsPage, XStreamEvent, XUserProfile,
+    domains::{
+        CryptocurrencyEtf, FearAndGreedIndex, FinancialCalendar, FinancialIndexTick,
+        FinancialIndicesCatalog, NewsItem, PentagonPizzaIndex, ShippingArea, ShippingUpdate,
+        WalletChain, WalletSelection, WalletSelectionsPage, WalletTransfer, XPostsBatch,
+        XSelection, XSelectionsPage, XStreamEvent, XUserProfile,
+    },
+    error::{KytrixError, MutationOutcome},
+    ports::KytrixDataSource,
+    session::SessionEntitlements,
 };
 use smol_str::SmolStr;
 use tokio::{
@@ -15,10 +23,13 @@ use tokio::{
     sync::{mpsc, oneshot, watch},
 };
 use tokio_util::sync::CancellationToken;
-use transport::TransportHub;
+use transport::hub::TransportHub;
 
 use crate::{
-    auth::{AuthClient, ClockFn, dpop::unix_now_secs},
+    auth::{
+        dpop::unix_now_secs,
+        service::{AuthClient, ClockFn},
+    },
     endpoints::KytrixEndpoints,
     ws::{
         codec::{

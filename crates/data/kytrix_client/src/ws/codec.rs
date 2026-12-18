@@ -1,17 +1,23 @@
 use std::collections::BTreeMap;
 
 use ahash::AHashSet;
-use data_core::{EvmAddress, SolanaAddress, UnixMillis};
+use data_core::{
+    address::{EvmAddress, SolanaAddress},
+    time::UnixMillis,
+};
 use kytrix_model::{
-    BtcEtfRow, CalendarEvent, CalendarImportance, CryptocurrencyEtf, EntitlementFeature,
-    EntitlementValue, EthEtfRow, FearAndGreedIndex, FearAndGreedPoint, FinancialCalendar,
-    FinancialIndexCategory, FinancialIndexDefinition, FinancialIndexTick, FinancialIndicesCatalog,
-    HypeEtfRow, KytrixError, LocalizedLabel, MAX_X_SEARCH_PROFILES, MAX_X_SELECTIONS,
-    MutationUnknown, NewsItem, NewsKind, PentagonPizzaIndex, PlanCode, SessionEntitlements,
-    ShippingArea, ShippingPosition, ShippingShip, ShippingUpdate, SolEtfRow, WalletChain,
-    WalletSelection, WalletSelectionsPage, WalletTransfer, XMedia, XPost, XPostReference,
-    XPostsBatch, XSelection, XSelectionStatus, XSelectionsPage, XTextSegment, XUserProfile,
-    compare_wallet_selections,
+    domains::{
+        BtcEtfRow, CalendarEvent, CalendarImportance, CryptocurrencyEtf, EthEtfRow,
+        FearAndGreedIndex, FearAndGreedPoint, FinancialCalendar, FinancialIndexCategory,
+        FinancialIndexDefinition, FinancialIndexTick, FinancialIndicesCatalog, HypeEtfRow,
+        LocalizedLabel, MAX_X_SEARCH_PROFILES, MAX_X_SELECTIONS, NewsItem, NewsKind,
+        PentagonPizzaIndex, ShippingArea, ShippingPosition, ShippingShip, ShippingUpdate,
+        SolEtfRow, WalletChain, WalletSelection, WalletSelectionsPage, WalletTransfer, XMedia,
+        XPost, XPostReference, XPostsBatch, XSelection, XSelectionStatus, XSelectionsPage,
+        XTextSegment, XUserProfile, compare_wallet_selections,
+    },
+    error::{KytrixError, MutationUnknown},
+    session::{EntitlementFeature, EntitlementValue, PlanCode, SessionEntitlements},
 };
 use kytrix_proto as proto;
 use prost::Message as _;

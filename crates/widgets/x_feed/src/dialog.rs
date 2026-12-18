@@ -6,7 +6,7 @@ use std::{
 
 use ahash::AHashMap;
 use i18n::t;
-use kytrix_model::{XSelection, XSelectionStatus, XUserProfile};
+use kytrix_model::domains::{XSelection, XSelectionStatus, XUserProfile};
 use smol_str::{SmolStr, format_smolstr};
 use ui::{
     controls::{

@@ -3,7 +3,10 @@ use std::{any::Any, cell::RefCell, rc::Rc, sync::Arc};
 use ahash::AHashMap;
 use i18n::t;
 use market_model::{
-    CapabilityId, CatalogReader, InstrumentSelection, ListingKey, MarketDataSource, Ticker,
+    instrument::{InstrumentSelection, ListingKey},
+    market::Ticker,
+    ports::{CatalogReader, MarketDataSource},
+    venue::CapabilityId,
 };
 use smol_str::{SmolStr, format_smolstr};
 use time::UtcOffset;
@@ -11,7 +14,17 @@ use ui::{
     controls::scrollbar::OverlayScrollbarHandle, kit::icon::IconName, math::LogicalPoint,
     tree::NodeId,
 };
-use widget::prelude::*;
+use widget::{
+    contract::{DetachMode, DetachProbe, DetachedItem, Widget, WidgetContext, WidgetInit},
+    descriptor::{InstrumentCapabilitySpec, InstrumentRole, WidgetCategory, WidgetDescriptor},
+    follow::FollowOutcome,
+    identity::WidgetId,
+    persistence::{TabId, VersionedWidgetConfig, WidgetConfig},
+    services::{InstrumentPickerPurpose, InstrumentPickerRequest, LanguageState, PickerHandle},
+    status::{LocalizedText, NoticeSpec, WidgetStatusState},
+    tab_strip::{PaneTabItem, PaneTabStrip, PaneTabStripConfig, TabStripEvent},
+    warm_cache::WarmPayload,
+};
 
 use crate::{
     config::{MAX_WATCHLISTS, WatchlistConfig, WatchlistGroupConfig, WatchlistSort},

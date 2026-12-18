@@ -1,6 +1,6 @@
 use ahash::AHashSet;
-use data_core::Decimal;
-use market_model::{Adjustment, Candle, Ticker, TimeFrame};
+use data_core::decimal::Decimal;
+use market_model::market::{Adjustment, Candle, Ticker, TimeFrame};
 use rust_decimal::prelude::ToPrimitive as _;
 
 use crate::{simd_kernels, viewport::PaneYManual};

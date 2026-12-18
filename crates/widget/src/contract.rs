@@ -1,6 +1,6 @@
 use std::{any::Any, cell::RefCell, rc::Rc};
 
-use market_model::InstrumentSelection;
+use market_model::instrument::InstrumentSelection;
 use smol_str::SmolStr;
 use ui::{
     kit::{context::UiContext, icon::IconName},
@@ -12,8 +12,8 @@ use ui::{
 use crate::{
     descriptor::WidgetDescriptor,
     follow::{FollowMissingTabPolicy, FollowOutcome},
-    identity::{PaneId, WidgetId, WidgetInstanceId},
-    persistence::{PaneContentSpec, VersionedWidgetConfig, WidgetConfig},
+    identity::{WidgetId, WidgetInstanceId},
+    persistence::{PaneContentSpec, PaneId, VersionedWidgetConfig, WidgetConfig},
     services::WidgetHost,
     status::{WidgetStatusState, WidgetSurface},
     warm_cache::WarmPayload,

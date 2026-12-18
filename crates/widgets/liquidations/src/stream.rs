@@ -1,9 +1,15 @@
 use std::{collections::VecDeque, sync::Arc};
 
 use ahash::{AHashMap, AHashSet};
-use data_core::{LocalizedError as _, StreamCloseReason, StreamEvent, StreamState};
+use data_core::{
+    error::LocalizedError as _,
+    stream::{StreamCloseReason, StreamEvent, StreamState},
+};
 use futures::future::select_all;
-use market_model::{ForceOrder, ListingKey, MarketDataSource, MarketError, VenueRoute};
+use market_model::{
+    error::MarketError, instrument::ListingKey, market::ForceOrder, ports::MarketDataSource,
+    venue::VenueRoute,
+};
 use smol_str::{SmolStr, format_smolstr};
 use thiserror::Error;
 use tokio::{runtime::Handle, sync::mpsc, task::JoinSet};
@@ -11,7 +17,8 @@ use tokio_util::sync::CancellationToken;
 use ui::runtime::types::Dispatcher;
 use widget::{
     async_bridge::{ChannelSender, WidgetChannel},
-    prelude::{FailureSpec, LanguageState, LocalizedText},
+    services::LanguageState,
+    status::{FailureSpec, LocalizedText},
 };
 
 use crate::format::{route_display_label, venue_display_name};

@@ -1,10 +1,14 @@
 use std::{hint::black_box, sync::Arc};
 
 use criterion::{BatchSize, Criterion, criterion_group, criterion_main};
-use data_core::{Decimal, UnixMillis};
+use data_core::{decimal::Decimal, time::UnixMillis};
 use market_model::{
-    BINANCE_SPOT, CapabilityId, CapabilitySet, HYPERLIQUID_CORE_SPOT, Instrument, ListingInfo,
-    ListingStatus, OKX_SPOT, QuantityKind, Ticker, VenueId, VenueRoute,
+    instrument::{Instrument, ListingInfo, ListingStatus, QuantityKind},
+    market::Ticker,
+    venue::{
+        BINANCE_SPOT, CapabilityId, CapabilitySet, HYPERLIQUID_CORE_SPOT, OKX_SPOT, VenueId,
+        VenueRoute,
+    },
 };
 use smol_str::{SmolStr, format_smolstr};
 use ui::{
@@ -13,7 +17,7 @@ use ui::{
     },
     math::{LogicalRect, px},
 };
-use widget_volume_heatmap::{
+use widget_volume_heatmap::model::{
     MAX_TILE_LIMIT, RouteTickerAnswer, VenueSpotSnapshot, combine_venue_snapshots,
     format_integer_grouped, parse_venue_spot_snapshot,
 };

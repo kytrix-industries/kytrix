@@ -5,7 +5,7 @@ use std::{
 };
 
 use ahash::AHashMap;
-use data_core::{
+use data_core::download::{
     BoxFuture, DownloadFailure, DownloadId, DownloadManager, DownloadRequest, DownloadStatus,
     DownloadTask,
 };
@@ -13,7 +13,7 @@ use parking_lot::Mutex;
 use smol_str::SmolStr;
 use tokio::{runtime::Handle, sync::watch, time::MissedTickBehavior};
 use tokio_util::sync::CancellationToken;
-use transport::TransportHub;
+use transport::hub::TransportHub;
 
 use crate::{
     fetch::{TransferProgress, execute_download},
@@ -186,10 +186,15 @@ impl ProviderInner {
 }
 
 pub struct DownloadProvider {
-    pub(crate) inner: Arc<ProviderInner>,
+    inner: Arc<ProviderInner>,
 }
 
 impl DownloadProvider {
+    #[cfg(test)]
+    pub(crate) fn inner(&self) -> &Arc<ProviderInner> {
+        &self.inner
+    }
+
     pub fn new(runtime: Handle, transport: Arc<TransportHub>) -> Self {
         Self::with_progress_interval(runtime, transport, DEFAULT_PROGRESS_INTERVAL)
     }

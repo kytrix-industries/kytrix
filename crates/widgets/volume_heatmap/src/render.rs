@@ -1,7 +1,7 @@
 use std::{cell::RefCell, rc::Rc};
 
-use i18n::Locale;
-use market_model::VenueId;
+use i18n::locale::Locale;
+use market_model::venue::VenueId;
 use smallvec::SmallVec;
 use smol_str::SmolStr;
 use ui::{

@@ -289,7 +289,7 @@ fn render_transfer_row(
         env.lang.translate(),
         "widget.ethereum_wallet.transfer",
         amount = formatted_amount,
-        time = formatted_time.clone()
+        time = formatted_time
     );
     ctx.set_a11y(slot, accesskit::Role::ListItem, row_a11y, None);
 
@@ -405,8 +405,7 @@ fn render_transfer_row(
         copy_wake.wake();
     });
 
-    let explorer_url = item.explorer_url(env.monitored);
-    let open_url = explorer_url.clone();
+    let open_url = item.explorer_url(env.monitored);
     let url_queue = Rc::clone(env.actions);
     let url_wake = env.dispatcher.clone();
     IconButton::new(

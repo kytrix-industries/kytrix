@@ -525,7 +525,7 @@ pub fn render_controls(
 
     let all_label = input.lang.text("widget.crypto_etf.all");
     let mut fund_options = Vec::with_capacity(input.available_funds.len() + 1);
-    fund_options.push(SelectOption::new("all", all_label.clone()));
+    fund_options.push(SelectOption::new("all", all_label));
     for ticker in input.available_funds {
         fund_options.push(SelectOption::new(ticker.clone(), ticker.clone()));
     }

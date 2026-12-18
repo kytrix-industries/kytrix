@@ -1,25 +1,33 @@
 use std::{sync::Arc, time::Duration};
 
 use bytes::Bytes;
-use config::{SecretKey, SecretStore};
-use data_core::{BoxFuture, EvmAddress, SolanaAddress};
+use config::secret::{SecretKey, SecretStore};
+use data_core::{
+    address::{EvmAddress, SolanaAddress},
+    download::BoxFuture,
+};
 use http::{
     HeaderMap, HeaderName, HeaderValue, Method, StatusCode,
     header::{AUTHORIZATION, CONTENT_TYPE},
 };
 use kytrix_model::{
-    AccountIdentity, AuthSessionState, KytrixAuthService, KytrixError, LoginCompletion,
-    LoginFlowStarted, PlanCode, WalletKind,
+    error::KytrixError,
+    ports::{KytrixAuthService, LoginCompletion},
+    session::{AccountIdentity, AuthSessionState, LoginFlowStarted, PlanCode, WalletKind},
 };
 use parking_lot::RwLock;
-use serde::{Deserialize, Deserializer, Serialize, Serializer};
+use serde::{Deserialize, Serialize};
 use smol_str::{SmolStr, format_smolstr};
 use tokio::{
     runtime::Handle,
     sync::{Mutex, oneshot, watch},
 };
 use tokio_util::sync::CancellationToken;
-use transport::{HttpProfile, HttpRequest, TransportError, TransportHub};
+use transport::{
+    error::TransportError,
+    http::{HttpProfile, HttpRequest},
+    hub::TransportHub,
+};
 use url::form_urlencoded;
 use uuid::Uuid;
 use zeroize::Zeroizing;
@@ -39,32 +47,15 @@ pub const WS_RENEWAL_EARLY_REFRESH_SECS: u64 = 90;
 
 pub type ClockFn = Arc<dyn Fn() -> i64 + Send + Sync>;
 
-mod zeroizing_string {
-    use super::*;
-
-    pub fn serialize<S: Serializer>(
-        value: &Zeroizing<String>,
-        serializer: S,
-    ) -> Result<S::Ok, S::Error> {
-        serializer.serialize_str(value.as_str())
-    }
-
-    pub fn deserialize<'de, D: Deserializer<'de>>(
-        deserializer: D,
-    ) -> Result<Zeroizing<String>, D::Error> {
-        String::deserialize(deserializer).map(Zeroizing::new)
-    }
-}
-
 #[derive(Serialize, Deserialize)]
 #[serde(tag = "state")]
 enum PersistedAuthRecord {
     #[serde(rename = "active")]
     Active {
         user_id: SmolStr,
-        #[serde(with = "zeroizing_string")]
+        #[serde(with = "super::zeroizing_string")]
         refresh_token: Zeroizing<String>,
-        #[serde(with = "zeroizing_string")]
+        #[serde(with = "super::zeroizing_string")]
         private_key: Zeroizing<String>,
     },
     #[serde(rename = "refresh_outcome_unknown")]
@@ -75,11 +66,11 @@ enum PersistedAuthRecord {
 
 #[derive(Deserialize)]
 struct TokenResponseDto {
-    #[serde(with = "zeroizing_string")]
+    #[serde(with = "super::zeroizing_string")]
     access_token: Zeroizing<String>,
     token_type: SmolStr,
     expires_in: u64,
-    #[serde(with = "zeroizing_string")]
+    #[serde(with = "super::zeroizing_string")]
     refresh_token: Zeroizing<String>,
     scope: SmolStr,
     kytrix_user_id: SmolStr,

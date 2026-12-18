@@ -11,7 +11,7 @@ use windows::{
             WindowsAndMessaging::{
                 CreateIconIndirect, DestroyIcon, HCURSOR, HICON, ICONINFO, IDC_ARROW, IDC_CROSS,
                 IDC_HAND, IDC_IBEAM, IDC_NO, IDC_SIZEALL, IDC_SIZENESW, IDC_SIZENS, IDC_SIZENWSE,
-                IDC_SIZEWE, LoadCursorW, SM_CXCURSOR, SetCursor,
+                IDC_SIZEWE, LoadCursorW, SM_CXCURSOR,
             },
         },
     },
@@ -221,14 +221,16 @@ impl Win32CursorBank {
         }
     }
 
+    #[cfg(test)]
     pub(crate) fn apply(&mut self, cursor: Cursor, scale: ScaleFactor) {
         let handle = self.resolve(cursor, scale);
         unsafe {
-            SetCursor(Some(handle));
+            windows::Win32::UI::WindowsAndMessaging::SetCursor(Some(handle));
         }
         self.drain_retired();
     }
 
+    #[cfg(test)]
     pub(crate) fn retired_count(&self) -> usize {
         self.retired.len()
     }

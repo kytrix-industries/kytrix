@@ -5,21 +5,24 @@ use std::{
 
 use bytes::Bytes;
 use http::{HeaderValue, StatusCode, header::LOCATION};
-use kytrix_model::{KytrixError, MediaStore};
+use kytrix_model::{error::KytrixError, ports::MediaStore};
 use smol_str::SmolStr;
 use tempfile::TempDir;
 use tokio::runtime::{Handle, Runtime};
 use tokio_util::sync::CancellationToken;
-use transport::{TransportError, TransportHub, TransportPolicy};
+use transport::{
+    error::TransportError,
+    hub::{TransportHub, TransportPolicy},
+};
 use url::Url;
 
 use crate::{
+    fake_server_tests::{FakeHttpReply, FakeKytrixServer},
     media::{
         XMediaStore, XMediaStoreConfig, cache_path_for, default_x_media_cache_dir,
         evict_lru_locked, is_allowed_x_media_url, map_media_transport_error, touch_mtime,
         validate_media_body,
     },
-    test_support::{FakeHttpReply, FakeKytrixServer},
 };
 
 fn test_rt() -> &'static Runtime {
@@ -46,7 +49,7 @@ fn plaintext_transport() -> Arc<TransportHub> {
 }
 
 #[test]
-fn media_allowlist_helpers_and_error_mapping() {
+fn url_allowlist_and_body_validation() {
     assert!(!default_x_media_cache_dir().as_os_str().is_empty());
 
     assert!(is_allowed_x_media_url(
@@ -88,6 +91,14 @@ fn media_allowlist_helpers_and_error_mapping() {
         Err(KytrixError::Protocol { .. })
     ));
 
+    let cfg = XMediaStoreConfig::default();
+    assert_eq!(cfg.max_cache_files, 512);
+    let default_store = XMediaStore::new(plaintext_transport());
+    assert_eq!(default_store.cache_dir(), default_x_media_cache_dir());
+}
+
+#[test]
+fn transport_error_mapping() {
     assert_eq!(
         map_media_transport_error(TransportError::Cancelled),
         KytrixError::Cancelled
@@ -136,16 +147,10 @@ fn media_allowlist_helpers_and_error_mapping() {
         }),
         KytrixError::Network { .. }
     ));
-
-    let cfg = XMediaStoreConfig::default();
-    let cfg_clone = cfg.clone();
-    assert_eq!(cfg_clone.max_cache_files, 512);
-    let default_store = XMediaStore::new(plaintext_transport());
-    assert_eq!(default_store.cache_dir(), default_x_media_cache_dir());
 }
 
 #[test]
-fn media_store_fetch_redirects_cache_and_lru_eviction() {
+fn fetch_cache_hit_bypass_eviction_and_error_recovery() {
     test_rt().block_on(async {
         let server = FakeKytrixServer::start(test_handle()).await;
         let base = server.http_base_url();
@@ -160,17 +165,6 @@ fn media_store_fetch_redirects_cache_and_lru_eviction() {
             st.media_routes.insert(
                 SmolStr::new_static("/img1"),
                 FakeHttpReply::status_body(StatusCode::OK, Bytes::from_static(b"image-one-bytes")),
-            );
-            st.media_routes.insert(
-                SmolStr::new_static("/img2"),
-                FakeHttpReply::status_body(StatusCode::OK, Bytes::from_static(b"image-two-bytes")),
-            );
-            st.media_routes.insert(
-                SmolStr::new_static("/img3"),
-                FakeHttpReply::status_body(
-                    StatusCode::OK,
-                    Bytes::from_static(b"image-three-bytes"),
-                ),
             );
             st.media_routes.insert(
                 SmolStr::new_static("/redir"),
@@ -229,7 +223,7 @@ fn media_store_fetch_redirects_cache_and_lru_eviction() {
                 overall_deadline: Duration::from_millis(120),
                 max_body_bytes: 128,
                 max_redirects: 4,
-                max_cache_files: 2,
+                max_cache_files: 4,
                 max_cache_bytes: 1024,
                 url_allowlist: Arc::new(move |u: &Url| u.host_str() == Some(base_host.as_str())),
             },
@@ -325,18 +319,136 @@ fn media_store_fetch_redirects_cache_and_lru_eviction() {
             Err(KytrixError::Timeout)
         );
 
+        let recovered = store.fetch(&url1, false, &cancel).await.expect("recover");
+        assert_eq!(recovered.as_ref(), b"updated-one");
+    });
+}
+
+#[test]
+fn concurrent_fetches_preserve_cache_integrity() {
+    test_rt().block_on(async {
+        let server = FakeKytrixServer::start(test_handle()).await;
+        let base = server.http_base_url();
+        let base_host = Url::parse(base.as_str())
+            .unwrap()
+            .host_str()
+            .unwrap()
+            .to_owned();
+
+        {
+            let mut st = server.state().lock();
+            for idx in 0..6 {
+                st.media_routes.insert(
+                    SmolStr::new(format!("/c/{idx}")),
+                    FakeHttpReply {
+                        status: StatusCode::OK,
+                        headers: Vec::new(),
+                        body: Bytes::from(format!("payload-{idx}")),
+                        delay: Duration::from_millis(10),
+                    },
+                );
+            }
+        }
+
+        let tmp = TempDir::new().unwrap();
+        let store = Arc::new(XMediaStore::with_config(
+            plaintext_transport(),
+            tmp.path().join("concurrent"),
+            XMediaStoreConfig {
+                max_cache_files: 16,
+                max_cache_bytes: 64 * 1024,
+                url_allowlist: Arc::new(move |u: &Url| u.host_str() == Some(base_host.as_str())),
+                ..XMediaStoreConfig::default()
+            },
+        ));
+        let cancel = CancellationToken::new();
+
+        let mut handles = Vec::new();
+        for round in 0..2 {
+            for idx in 0..6 {
+                let s = Arc::clone(&store);
+                let url = format!("{base}/c/{idx}");
+                let tok = cancel.clone();
+                handles.push(test_handle().spawn(async move {
+                    let data = s.fetch(&url, round == 1 && idx == 0, &tok).await?;
+                    Ok::<(usize, Bytes), KytrixError>((idx, data))
+                }));
+            }
+        }
+
+        for h in handles {
+            let (idx, bytes) = h.await.unwrap().expect("concurrent fetch succeeds");
+            assert_eq!(bytes.as_ref(), format!("payload-{idx}").as_bytes());
+        }
+
+        let mut entries = tokio::fs::read_dir(store.cache_dir()).await.unwrap();
+        while let Some(entry) = entries.next_entry().await.unwrap() {
+            assert_ne!(
+                entry.path().extension().and_then(|e| e.to_str()),
+                Some("tmp")
+            );
+        }
+    });
+}
+
+#[test]
+fn lru_eviction_limits_tie_breaking_and_io_errors() {
+    test_rt().block_on(async {
+        let server = FakeKytrixServer::start(test_handle()).await;
+        let base = server.http_base_url();
+        let base_host = Url::parse(base.as_str())
+            .unwrap()
+            .host_str()
+            .unwrap()
+            .to_owned();
+
+        {
+            let mut st = server.state().lock();
+            st.media_routes.insert(
+                SmolStr::new_static("/img1"),
+                FakeHttpReply::status_body(StatusCode::OK, Bytes::from_static(b"image-one-bytes")),
+            );
+            st.media_routes.insert(
+                SmolStr::new_static("/img2"),
+                FakeHttpReply::status_body(StatusCode::OK, Bytes::from_static(b"image-two-bytes")),
+            );
+            st.media_routes.insert(
+                SmolStr::new_static("/img3"),
+                FakeHttpReply::status_body(
+                    StatusCode::OK,
+                    Bytes::from_static(b"image-three-bytes"),
+                ),
+            );
+        }
+
+        let tmp = TempDir::new().unwrap();
+        let store = XMediaStore::with_config(
+            plaintext_transport(),
+            tmp.path().join("cache"),
+            XMediaStoreConfig {
+                max_cache_files: 2,
+                max_cache_bytes: 1024,
+                url_allowlist: Arc::new(move |u: &Url| u.host_str() == Some(base_host.as_str())),
+                ..XMediaStoreConfig::default()
+            },
+        );
+        let cancel = CancellationToken::new();
+
+        let url1 = format!("{base}/img1");
         let url2 = format!("{base}/img2");
         let url3 = format!("{base}/img3");
+
+        let _ = store.fetch(&url1, false, &cancel).await.unwrap();
         tokio::fs::write(store.cache_dir().join("leftover.tmp"), b"tmp")
             .await
             .unwrap();
         tokio::fs::create_dir_all(store.cache_dir().join("subdir"))
             .await
             .unwrap();
-        let p_redir = cache_path_for(store.cache_dir(), &redir_url);
+        let p1_path = cache_path_for(store.cache_dir(), &url1);
         let old_file = tokio::fs::OpenOptions::new()
             .write(true)
-            .open(&p_redir)
+            .open(&p1_path)
             .await
             .unwrap();
         old_file
@@ -347,7 +459,7 @@ fn media_store_fetch_redirects_cache_and_lru_eviction() {
 
         let _ = store.fetch(&url2, false, &cancel).await.unwrap();
         let _ = store.fetch(&url3, false, &cancel).await.unwrap();
-        assert!(!p_redir.exists());
+        assert!(!p1_path.exists());
         assert!(cache_path_for(store.cache_dir(), &url3).exists());
 
         let tight_dir = TempDir::new().unwrap();

@@ -3,7 +3,7 @@ use std::{
     rc::Rc,
 };
 
-use data_core::EvmAddress;
+use data_core::address::EvmAddress;
 use smol_str::SmolStr;
 use ui::{
     controls::{

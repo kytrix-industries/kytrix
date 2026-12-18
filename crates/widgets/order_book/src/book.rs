@@ -1,7 +1,12 @@
 use std::collections::BTreeMap;
 
-use data_core::{Decimal, decimal_ceil_to_tick, decimal_floor_to_tick, format_decimal_places};
-use market_model::{OrderBookLevel, OrderBookSnapshot, OrderBookUpdate, VenueId};
+use data_core::decimal::{
+    Decimal, decimal_ceil_to_tick, decimal_floor_to_tick, format_decimal_places,
+};
+use market_model::{
+    market::{OrderBookLevel, OrderBookSnapshot, OrderBookUpdate},
+    venue::VenueId,
+};
 use rust_decimal::prelude::ToPrimitive as _;
 use smol_str::{SmolStr, format_smolstr};
 

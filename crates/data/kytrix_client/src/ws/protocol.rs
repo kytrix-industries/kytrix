@@ -2,9 +2,12 @@ use std::time::Duration;
 
 use bytes::Bytes;
 use kytrix_model::{
-    CryptocurrencyEtf, FearAndGreedIndex, FinancialCalendar, FinancialIndicesCatalog, KytrixError,
-    MutationOutcome, MutationUnknown, PentagonPizzaIndex, ShippingArea, WalletChain,
-    WalletSelection, WalletSelectionsPage, XPostsBatch, XSelection, XSelectionsPage, XUserProfile,
+    domains::{
+        CryptocurrencyEtf, FearAndGreedIndex, FinancialCalendar, FinancialIndicesCatalog,
+        PentagonPizzaIndex, ShippingArea, WalletChain, WalletSelection, WalletSelectionsPage,
+        XPostsBatch, XSelection, XSelectionsPage, XUserProfile,
+    },
+    error::{KytrixError, MutationOutcome, MutationUnknown},
 };
 use kytrix_proto as proto;
 use prost::Message as _;

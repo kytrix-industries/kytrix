@@ -1,16 +1,17 @@
 use std::time::Duration;
 
 use ahash::AHashSet;
-use data_core::Decimal;
+use data_core::decimal::Decimal;
 use http::HeaderMap;
 use market_model::{
-    CapabilityId, CapabilitySet, Instrument, LONGBRIDGE_US, ListingInfo, ListingStatus,
-    MarketError, QuantityKind, ScopeDescriptor, VenueId, VenueRoute,
+    error::MarketError,
+    instrument::{Instrument, ListingInfo, ListingStatus, QuantityKind},
+    venue::{CapabilityId, CapabilitySet, LONGBRIDGE_US, ScopeDescriptor, VenueId, VenueRoute},
 };
-use market_runtime::{LoadedCatalog, VenueContext};
+use market_runtime::adapter::{LoadedCatalog, VenueContext};
 use smol_str::{SmolStr, format_smolstr};
 use tokio_util::sync::CancellationToken;
-use transport::HttpProfile;
+use transport::http::HttpProfile;
 use url::Url;
 
 use crate::endpoints::{

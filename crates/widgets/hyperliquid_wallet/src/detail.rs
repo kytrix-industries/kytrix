@@ -1,8 +1,12 @@
 use std::{cell::RefCell, rc::Rc, sync::Arc};
 
-use data_core::{Decimal, EvmAddress};
-use i18n::Locale;
-use market_model::{ListingKey, PositionSide, TradeSide, hyperliquid::HyperliquidOrderKind};
+use data_core::{address::EvmAddress, decimal::Decimal};
+use i18n::locale::Locale;
+use market_model::{
+    hyperliquid::HyperliquidOrderKind,
+    instrument::ListingKey,
+    market::{PositionSide, TradeSide},
+};
 use smol_str::SmolStr;
 use time::UtcOffset;
 use ui::{
