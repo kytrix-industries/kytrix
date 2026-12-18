@@ -1024,12 +1024,7 @@ impl TextShaper {
 
     fn ensure_parley(&mut self) -> &mut (FontContext, LayoutContext<Color>) {
         if self.parley.is_none() {
-            #[cfg(target_os = "windows")]
-            let (fc, sys_loaded) = crate::text::win_fonts::targeted_font_context();
-            #[cfg(target_os = "macos")]
-            let (fc, sys_loaded) = crate::text::mac_fonts::targeted_font_context();
-            #[cfg(not(any(target_os = "windows", target_os = "macos")))]
-            let (fc, sys_loaded) = (FontContext::new(), true);
+            let (fc, sys_loaded) = crate::text::fonts::targeted_font_context();
             self.system_fonts_loaded = sys_loaded;
             self.parley = Some(Box::new((fc, LayoutContext::new())));
         }

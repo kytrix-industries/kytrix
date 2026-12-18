@@ -1,6 +1,6 @@
 use std::{collections::VecDeque, sync::Arc};
 
-use smol_str::SmolStr;
+use platform_desktop_render::packet::AtlasSource;
 
 use crate::{
     animation::{AnimationTimeline, MotionTable, PropertyKind},
@@ -9,21 +9,16 @@ use crate::{
     color::Color,
     error::RenderError,
     event::{InputKind, Modifiers},
-    headless::{HeadlessApp, HeadlessBackend, RenderStats, RgbaImage},
+    headless::{HeadlessApp, HeadlessBackend, HeadlessRenderer, RenderStats, RgbaImage},
     math::{Affine2D, LogicalPoint, LogicalSize, ScaleFactor, Vec2, px},
-    render::{
-        capacity::{
-            AUX_TARGET_QUANTUM, BackendMode, BufferDamage, DamageTracker, SURFACE_CAPACITY_QUANTUM,
-            clamp_u32_rect, expand_u32_rect_for_f32, quantize_aux_capacity,
-            quantize_surface_capacity, rect_u32_overlaps_f32_padded, rects_overlap_padded,
-            select_adapter_mode, should_trim_capacity, surface_err, union_u32_rect,
-            uv_subregion_params,
-        },
-        types::{RenderDamage, RendererBackend},
-    },
+    render::types::{BackendMode, RenderDamage, RendererBackend},
     scene::{BackdropBlurItem, ChartDrawItem, DisplayList, EffectQuad, TexQuad, TexSource},
     style::{Clip, FocusRingStyle, LayoutStyle, ShadowStyle, VisualStyle},
-    text::{atlas::GlyphAtlas, edit::TextEditor, shaper::TextContent},
+    text::{
+        atlas::{AtlasKind, GlyphAtlas},
+        edit::TextEditor,
+        shaper::TextContent,
+    },
     tree::{FocusPolicy, TextNodeId},
 };
 
@@ -126,237 +121,59 @@ impl RendererBackend for RecordingBackend {
 }
 
 #[test]
-fn buffer_damage_union_and_threshold_promotion() {
-    let d_empty = RenderDamage::Empty;
-    let d_part = RenderDamage::Partial([10, 10, 20, 20]);
-    let d_full = RenderDamage::Full;
-    assert_eq!(d_part, RenderDamage::Partial([10, 10, 20, 20]));
-    assert_ne!(d_empty, d_part);
-    assert_ne!(d_part, d_full);
-
-    let mut bd = BufferDamage::Clean;
-    assert_eq!(bd.into_render_damage((100, 100)), RenderDamage::Empty);
-    bd.union_with(RenderDamage::Empty);
-    assert_eq!(bd.into_render_damage((100, 100)), RenderDamage::Empty);
-    bd.union_with(RenderDamage::Partial([10, 10, 0, 10]));
-    assert_eq!(bd.into_render_damage((100, 100)), RenderDamage::Empty);
-    bd.union_with(RenderDamage::Partial([10, 10, 10, 0]));
-    assert_eq!(bd.into_render_damage((100, 100)), RenderDamage::Empty);
-
-    bd.union_with(RenderDamage::Partial([10, 10, 20, 20]));
-    assert_eq!(
-        bd.into_render_damage((100, 100)),
-        RenderDamage::Partial([10, 10, 20, 20])
-    );
-    bd.union_with(RenderDamage::Empty);
-    bd.union_with(RenderDamage::Partial([20, 20, 20, 20]));
-    assert_eq!(
-        bd.into_render_damage((100, 100)),
-        RenderDamage::Partial([10, 10, 30, 30])
-    );
-    assert_eq!(
-        BufferDamage::Rect([200, 200, 10, 10]).into_render_damage((100, 100)),
-        RenderDamage::Empty
-    );
-    bd.union_with(RenderDamage::Partial([0, 0, 95, 95]));
-    assert_eq!(bd.into_render_damage((100, 100)), RenderDamage::Full);
-    bd.union_with(RenderDamage::Full);
-    assert_eq!(bd.into_render_damage((100, 100)), RenderDamage::Full);
-    bd.union_with(RenderDamage::Partial([1, 1, 2, 2]));
-    assert_eq!(bd.into_render_damage((100, 100)), RenderDamage::Full);
-}
-
-#[test]
-fn damage_tracker_tracks_per_slot_and_present_history() {
-    let mut tracker = DamageTracker::new(3);
-    assert_eq!(tracker.render_rect_for(0, (200, 200)), RenderDamage::Full);
-    assert_eq!(tracker.present_rect_for((200, 200)), RenderDamage::Full);
-    tracker.mark_rendered(0);
-    tracker.mark_rendered(1);
-    tracker.mark_rendered(2);
-    assert_eq!(tracker.present_rect_for((200, 200)), RenderDamage::Full);
-    tracker.mark_presented();
-    assert_eq!(tracker.render_rect_for(0, (200, 200)), RenderDamage::Empty);
-    assert_eq!(tracker.present_rect_for((200, 200)), RenderDamage::Empty);
-
-    tracker.record_frame_damage(RenderDamage::Empty);
-    assert_eq!(tracker.render_rect_for(0, (200, 200)), RenderDamage::Empty);
-    assert_eq!(tracker.present_rect_for((200, 200)), RenderDamage::Empty);
-
-    tracker.record_frame_damage(RenderDamage::Partial([250, 250, 20, 20]));
-    assert_eq!(tracker.render_rect_for(0, (200, 200)), RenderDamage::Empty);
-    assert_eq!(tracker.present_rect_for((200, 200)), RenderDamage::Empty);
-    tracker.mark_rendered(0);
-    tracker.mark_rendered(1);
-    tracker.mark_rendered(2);
-    tracker.mark_presented();
-
-    tracker.record_frame_damage(RenderDamage::Partial([10, 10, 20, 20]));
-    assert_eq!(
-        tracker.render_rect_for(0, (200, 200)),
-        RenderDamage::Partial([10, 10, 20, 20])
-    );
-    assert_eq!(
-        tracker.present_rect_for((200, 200)),
-        RenderDamage::Partial([10, 10, 20, 20])
-    );
-
-    tracker.record_frame_damage(RenderDamage::Partial([50, 50, 20, 20]));
-    assert_eq!(
-        tracker.render_rect_for(0, (200, 200)),
-        RenderDamage::Partial([10, 10, 60, 60])
-    );
-    assert_eq!(
-        tracker.present_rect_for((200, 200)),
-        RenderDamage::Partial([10, 10, 60, 60])
-    );
-
-    tracker.mark_rendered(0);
-    tracker.record_frame_damage(RenderDamage::Partial([80, 10, 10, 10]));
-    assert_eq!(
-        tracker.render_rect_for(0, (200, 200)),
-        RenderDamage::Partial([80, 10, 10, 10])
-    );
-    assert_eq!(
-        tracker.render_rect_for(1, (200, 200)),
-        RenderDamage::Partial([10, 10, 80, 60])
-    );
-    assert_eq!(
-        tracker.present_rect_for((200, 200)),
-        RenderDamage::Partial([10, 10, 80, 60])
-    );
-
-    tracker.mark_rendered(1);
-    tracker.mark_presented();
-    assert_eq!(tracker.present_rect_for((200, 200)), RenderDamage::Empty);
-
-    tracker.record_frame_damage(RenderDamage::Full);
-    assert_eq!(tracker.render_rect_for(0, (200, 200)), RenderDamage::Full);
-    assert_eq!(tracker.present_rect_for((200, 200)), RenderDamage::Full);
-
-    tracker.mark_presented();
-    tracker.invalidate_all();
-    assert_eq!(tracker.render_rect_for(0, (200, 200)), RenderDamage::Full);
-    assert_eq!(tracker.present_rect_for((200, 200)), RenderDamage::Full);
-}
-
-#[test]
-fn renderer_backend_trait_defaults_and_adapter_mode_selection() {
+fn renderer_backend_trait_defaults_native_bridge_and_atlas_source() {
     let mut mb = MinimalBackend(0);
     let dl = DisplayList::default();
     let mot = MotionTable::default();
     let mut atl = GlyphAtlas::default();
     mb.set_frame_damage(RenderDamage::Partial([0, 0, 8, 8]));
     mb.set_in_modal_loop(true);
+    assert!(!mb.will_reconfigure_on_resize(10, 10));
     assert!(mb.resize_surface(10, 10).is_ok());
     assert!(mb.trim_idle_resources().is_ok());
     assert_eq!(mb.last_gpu_time_us(), 0.0);
+    assert!(mb.render_first_frame(&dl, &mot, &mut atl).is_ok());
     assert!(mb.render_motion_only(&dl, &mot, &mut atl).is_ok());
-    assert_eq!(mb.completed_fence(), 1);
+    assert_eq!(mb.completed_fence(), 2);
     assert_eq!(mb.backend_name(), "minimal");
     assert!(mb.readback().is_ok());
 
-    let mode = BackendMode::default();
-    assert_eq!(mode, BackendMode::Auto);
-    assert!(!select_adapter_mode(BackendMode::Hardware, Ok::<bool, ()>).unwrap());
-    assert!(select_adapter_mode(BackendMode::Software, Ok::<bool, ()>).unwrap());
+    let mut native = HeadlessRenderer::new_headless(64, 64, BackendMode::Software).expect("sw");
+    assert!(!native.backend_name().is_empty());
+    native.set_frame_damage(RenderDamage::Full);
+    native.set_in_modal_loop(false);
+    assert!(!native.will_reconfigure_on_resize(64, 64));
+    assert!(native.resize_surface(64, 64).is_ok());
+    assert!(native.render_first_frame(&dl, &mot, &mut atl).is_ok());
+    assert!(native.render_motion_only(&dl, &mot, &mut atl).is_ok());
+    assert!(native.completed_fence() > 0);
+    assert!(native.last_gpu_time_us() >= 0.0);
+    let _ = native.batch_rebuilds();
+    let _ = native.kawase_pass_count();
+    let _ = native.gpu_telemetry();
+    assert!(native.trim_idle_resources().is_ok());
+    assert!(native.readback().is_ok());
+
+    let _ = atl
+        .alloc_upload(AtlasKind::Mask, 4, 4, 0, 0, &[255u8; 4 * 4 * 4])
+        .expect("mask alloc");
+    let _ = atl
+        .alloc_upload(AtlasKind::Color, 4, 4, 0, 0, &[255u8; 4 * 4 * 4])
+        .expect("color alloc");
+    let src: &dyn AtlasSource = &atl;
+    assert!(src.current_seq() >= 2);
+    assert_eq!(src.page_size(), 1024);
+    assert_eq!(src.page_count(), 2);
+    assert!(src.page_ref(0).is_some());
+    assert!(src.page_ref(1).is_some());
+    assert!(src.page_ref(99).is_none());
+    assert!(src.page_used_height(0).is_some());
+    let mut rects = 0usize;
     assert!(
-        select_adapter_mode(BackendMode::Auto, |fb| if fb { Ok(true) } else { Err(()) }).unwrap()
+        src.for_each_dirty_rect_since(0, &mut |_| rects += 1)
+            .is_some()
     );
-    assert!(select_adapter_mode(BackendMode::Auto, |_| Err::<(), ()>(())).is_err());
-
-    #[cfg(not(target_os = "windows"))]
-    {
-        use crate::render::capacity::{device_init_err, readback_err};
-        assert!(matches!(device_init_err("e"), RenderError::DeviceInit(_)));
-        assert!(matches!(readback_err("e"), RenderError::Readback(_)));
-    }
-    assert_eq!(
-        std::mem::discriminant(&surface_err("e")),
-        std::mem::discriminant(&RenderError::Surface(SmolStr::default()))
-    );
-}
-
-#[test]
-fn capacity_quantization_trim_and_rect_helpers() {
-    assert_eq!(
-        quantize_surface_capacity((100, 100), (0, 0), 16384),
-        (512, 512)
-    );
-    assert_eq!(
-        quantize_surface_capacity((300, 300), (512, 512), 16384),
-        (1024, 1024)
-    );
-    assert_eq!(
-        quantize_surface_capacity((2000, 2000), (0, 0), 1024),
-        (1024, 1024)
-    );
-    assert_eq!(quantize_aux_capacity((400, 400), (0, 0)), (512, 512));
-    assert_eq!(
-        quantize_aux_capacity((400, 400), (1024, 1024)),
-        (1024, 1024)
-    );
-    assert!(!should_trim_capacity(
-        (0, 512),
-        (512, 512),
-        AUX_TARGET_QUANTUM
-    ));
-    assert!(!should_trim_capacity(
-        (512, 0),
-        (512, 512),
-        AUX_TARGET_QUANTUM
-    ));
-    assert!(!should_trim_capacity(
-        (512, 512),
-        (512, 512),
-        AUX_TARGET_QUANTUM
-    ));
-    assert!(should_trim_capacity(
-        (2048, 1024),
-        (1024, 1024),
-        SURFACE_CAPACITY_QUANTUM
-    ));
-    assert!(should_trim_capacity(
-        (1024, 2048),
-        (1024, 1024),
-        SURFACE_CAPACITY_QUANTUM
-    ));
-    assert!(should_trim_capacity((1024, 1024), (512, 512), 2048));
-    assert!(!should_trim_capacity((1024, 1024), (1024, 768), 512));
-
-    let (scale, lo, hi) = uv_subregion_params((100, 200), (200, 400));
-    assert!((scale[0] - 0.5).abs() < 1e-5);
-    assert!((scale[1] - 0.5).abs() < 1e-5);
-    assert!(lo[0] > 0.0 && hi[0] < 0.5);
-
-    assert!(rects_overlap_padded(
-        [10.0, 10.0, 20.0, 20.0],
-        [32.0, 10.0, 10.0, 10.0],
-        5.0
-    ));
-    assert!(!rects_overlap_padded(
-        [10.0, 10.0, 20.0, 20.0],
-        [50.0, 10.0, 10.0, 10.0],
-        5.0
-    ));
-    assert!(rect_u32_overlaps_f32_padded(
-        [10, 10, 20, 20],
-        [28.0, 12.0, 10.0, 10.0],
-        4.0
-    ));
-    assert_eq!(
-        union_u32_rect([10, 20, 30, 40], [25, 10, 50, 20]),
-        [10, 10, 65, 50]
-    );
-    assert_eq!(
-        clamp_u32_rect([90, 90, 50, 50], (100, 100)),
-        Some([90, 90, 10, 10])
-    );
-    assert_eq!(clamp_u32_rect([100, 100, 10, 10], (100, 100)), None);
-    assert_eq!(
-        expand_u32_rect_for_f32([10, 10, 10, 10], [20.0, 20.0, 10.0, 10.0], 4.0, (100, 100)),
-        [10, 10, 24, 24]
-    );
+    assert_eq!(rects, 2);
 }
 
 #[test]

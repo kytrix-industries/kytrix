@@ -49,9 +49,9 @@
     * `cargo xtask audit`
     * `cargo +nightly clippy --workspace --all-targets -- -D warnings`
     * `cargo test --workspace`（macOS 下使用 `cargo test --workspace -- --test-threads=1`）
-    * `cargo xtask coverage`（L0/L1/L2 共 16 个基石 crate 满足 A 方案双阈值：Crate Lines ≥ 95.00%、Crate Regions ≥ 90.00%、单文件 Lines ≥ 90.00%）
+    * `cargo xtask coverage`（L0/L1/L2 + L-Platform 共 18 个基石 crate 满足 A 方案双阈值：Crate Lines ≥ 95.00%、Crate Regions ≥ 90.00%、单文件 Lines ≥ 90.00%）
     * `cargo xtask perf-gate --baseline target/perf-baseline.json`（默认使用 `[profile.perf-gate]` 与 5% 回归阈值；涉及发布级延迟验证时可追加 `cargo xtask perf-gate --profile release`）
     * Windows 下另须通过 `cargo xtask verify-dxil`
-* 触及对应子目录时，须在此基础上叠加执行该子目录 `AGENTS.md` 规定的专属门禁（如 `--group foundation`、`--group data`、`--crate ui`）。
+* 触及对应子目录时，须在此基础上叠加执行该子目录 `AGENTS.md` 规定的专属门禁（如 `--group foundation`、`--group data`、`--crate ui`、`--group platform`）。
 * 所有验收命令必须在最后一次改动后验证通过；严禁通过新增 `#[allow(...)]`、跳过或忽略测试（`#[ignore]`）、放宽 `perf-gate` 回归阈值（`--max-regression-pct`）或人为刷分/逃避覆盖率等方式绕过失败。
 * 若因宿主环境或工具链缺失导致任一命令无法执行，必须如实报告阻塞原因，不得声称验收通过。

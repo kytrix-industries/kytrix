@@ -150,16 +150,28 @@ fn coverage_group_and_baseline_crate_dir_match_expected_universe() {
         Some(CoverageGroup::Foundation)
     );
     assert_eq!(CoverageGroup::from_arg("data"), Some(CoverageGroup::Data));
+    assert_eq!(
+        CoverageGroup::from_arg("platform"),
+        Some(CoverageGroup::Platform)
+    );
     assert_eq!(CoverageGroup::from_arg("ui"), Some(CoverageGroup::Ui));
     assert_eq!(CoverageGroup::from_arg("widgets"), None);
 
     assert_eq!(CoverageGroup::Foundation.dir_name(), "foundation");
     assert_eq!(CoverageGroup::Data.dir_name(), "data");
+    assert_eq!(CoverageGroup::Platform.dir_name(), "platform");
     assert_eq!(CoverageGroup::Ui.dir_name(), "ui");
 
     assert!(is_baseline_crate_dir("crates/ui"));
+    assert!(is_baseline_crate_dir("crates/platform/desktop_window"));
+    assert!(is_baseline_crate_dir("crates/platform/desktop_render"));
     assert!(is_baseline_crate_dir("crates/foundation/i18n"));
     assert!(is_baseline_crate_dir("crates/data/market_model"));
+    assert!(!is_baseline_crate_dir("crates/platform/keyring"));
+    assert!(!is_baseline_crate_dir("crates/platform/proxy"));
+    assert!(!is_baseline_crate_dir("crates/platform/process"));
+    assert!(!is_baseline_crate_dir("crates/platform/clipboard"));
+    assert!(!is_baseline_crate_dir("crates/platform/font"));
     assert!(!is_baseline_crate_dir("crates/widget"));
     assert!(!is_baseline_crate_dir("crates/kytrix"));
     assert!(!is_baseline_crate_dir("crates/ai/local_ai"));
@@ -176,7 +188,7 @@ fn discover_targets_and_changed_intersection_resolve_baseline_crates() {
     write_file(
         dir.path(),
         "Cargo.toml",
-        "[workspace]\nresolver = \"3\"\nmembers = [\"crates/foundation/i18n\", \"crates/data/data_core\", \"crates/ui\", \"crates/widget\"]\n",
+        "[workspace]\nresolver = \"3\"\nmembers = [\"crates/foundation/i18n\", \"crates/data/data_core\", \"crates/platform/keyring\", \"crates/platform/desktop_window\", \"crates/platform/desktop_render\", \"crates/ui\", \"crates/widget\"]\n",
     );
     write_file(
         dir.path(),
@@ -200,6 +212,36 @@ fn discover_targets_and_changed_intersection_resolve_baseline_crates() {
     );
     write_file(
         dir.path(),
+        "crates/platform/keyring/Cargo.toml",
+        "[package]\nname = \"platform_keyring\"\nversion = \"0.1.0\"\nedition = \"2024\"\n",
+    );
+    write_file(
+        dir.path(),
+        "crates/platform/keyring/src/lib.rs",
+        "pub fn k() {}\n",
+    );
+    write_file(
+        dir.path(),
+        "crates/platform/desktop_window/Cargo.toml",
+        "[package]\nname = \"platform_desktop_window\"\nversion = \"0.1.0\"\nedition = \"2024\"\n",
+    );
+    write_file(
+        dir.path(),
+        "crates/platform/desktop_window/src/lib.rs",
+        "pub fn dw() {}\n",
+    );
+    write_file(
+        dir.path(),
+        "crates/platform/desktop_render/Cargo.toml",
+        "[package]\nname = \"platform_desktop_render\"\nversion = \"0.1.0\"\nedition = \"2024\"\n",
+    );
+    write_file(
+        dir.path(),
+        "crates/platform/desktop_render/src/lib.rs",
+        "pub fn dr() {}\n",
+    );
+    write_file(
+        dir.path(),
         "crates/ui/Cargo.toml",
         "[package]\nname = \"ui\"\nversion = \"0.1.0\"\nedition = \"2024\"\n",
     );
@@ -219,7 +261,16 @@ fn discover_targets_and_changed_intersection_resolve_baseline_crates() {
         .into_iter()
         .map(|t| t.package)
         .collect();
-    assert_eq!(all, vec!["data_core", "i18n", "ui"]);
+    assert_eq!(
+        all,
+        vec![
+            "data_core",
+            "i18n",
+            "platform_desktop_render",
+            "platform_desktop_window",
+            "ui",
+        ]
+    );
 
     let foundation: Vec<String> =
         discover_targets(dir.path(), &CoverageScope::Group(CoverageGroup::Foundation))
@@ -229,12 +280,44 @@ fn discover_targets_and_changed_intersection_resolve_baseline_crates() {
             .collect();
     assert_eq!(foundation, vec!["i18n"]);
 
+    let platform: Vec<String> =
+        discover_targets(dir.path(), &CoverageScope::Group(CoverageGroup::Platform))
+            .expect("platform")
+            .into_iter()
+            .map(|t| t.package)
+            .collect();
+    assert_eq!(
+        platform,
+        vec!["platform_desktop_render", "platform_desktop_window"]
+    );
+
     let only_ui: Vec<String> = discover_targets(dir.path(), &CoverageScope::Crate("ui".to_owned()))
         .expect("crate ui")
         .into_iter()
         .map(|t| t.package)
         .collect();
     assert_eq!(only_ui, vec!["ui"]);
+
+    let only_dw: Vec<String> = discover_targets(
+        dir.path(),
+        &CoverageScope::Crate("platform_desktop_window".to_owned()),
+    )
+    .expect("crate platform_desktop_window")
+    .into_iter()
+    .map(|t| t.package)
+    .collect();
+    assert_eq!(only_dw, vec!["platform_desktop_window"]);
+
+    let missing_thin = discover_targets(
+        dir.path(),
+        &CoverageScope::Crate("platform_keyring".to_owned()),
+    )
+    .expect_err("thin platform crate must return CrateNotFound");
+    assert!(matches!(
+        missing_thin,
+        CoverageError::CrateNotFound(ref n) if n == "platform_keyring"
+    ));
+    assert!(missing_thin.to_string().contains("crates/platform"));
 
     let missing_err = discover_targets(dir.path(), &CoverageScope::Crate("widget".to_owned()))
         .expect_err("non-baseline crate must return CrateNotFound");
@@ -299,6 +382,11 @@ fn coverage_error_diagnostics_and_cli_parsing_handle_invalid_inputs() {
     assert_eq!(
         parse_coverage_scope(["--group", "data"].into_iter().map(str::to_owned)).expect("group"),
         CoverageScope::Group(CoverageGroup::Data)
+    );
+    assert_eq!(
+        parse_coverage_scope(["--group", "platform"].into_iter().map(str::to_owned))
+            .expect("platform group"),
+        CoverageScope::Group(CoverageGroup::Platform)
     );
     assert_eq!(
         parse_coverage_scope(["--crate", "ui"].into_iter().map(str::to_owned)).expect("crate"),

@@ -29,7 +29,7 @@ use crate::{
     reactive::{GenSlab, ReactiveRuntime, ScopeId},
     render::types::{RenderDamage, RendererBackend},
     resources::{ImageContent, ResourceManager},
-    scene::{DisplayList, GpuAmbientBackdrop, paint_scene},
+    scene::{DisplayList, ambient_backdrop_from_style, paint_scene},
     style::{
         CanvasBackdrop, Cursor, InheritedPatch, LayoutStyle, NodeStateStyle, ShadowStyle,
         StateStyleTarget, VisualStyle, resolve_dirty_subtrees,
@@ -2539,7 +2539,7 @@ impl Window {
             if bd_dirty {
                 self.display_list.ambient_backdrop = self
                     .canvas_backdrop
-                    .map(|b| GpuAmbientBackdrop::from_style(b, dpr));
+                    .map(|b| ambient_backdrop_from_style(b, dpr));
             }
             let damage_state = if bd_dirty || retry_motion {
                 DamageState::Full

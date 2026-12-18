@@ -1,7 +1,6 @@
 use std::sync::Arc;
 
 use ahash::AHashMap;
-use bytemuck::{Pod, Zeroable};
 
 use crate::{
     color::Color,
@@ -332,36 +331,9 @@ impl ChartContent {
     }
 }
 
-#[repr(C)]
-#[derive(Clone, Copy, Debug, Default, PartialEq, Pod, Zeroable)]
-pub struct GpuChartVertex {
-    pub pos: [f32; 2],
-    pub color: [f32; 4],
-    pub aa_coord: f32,
-    pub aa_feather: f32,
-}
-
-#[repr(C)]
-#[derive(Clone, Copy, Debug, Default, PartialEq, Pod, Zeroable)]
-pub struct GpuChartGlow {
-    pub bounds: [f32; 4],
-    pub color: [f32; 4],
-    pub geom_a: [f32; 4],
-    pub geom_b: [f32; 4],
-    pub geom_c: [f32; 4],
-    pub falloff: [f32; 4],
-    pub kind: u32,
-    pub clip_id: u32,
-    pub motion_id: u32,
-    pub max_r: f32,
-}
-
-#[derive(Clone, Debug, Default)]
-pub struct TessellatedChart {
-    pub vertices: Vec<GpuChartVertex>,
-    pub indices: Vec<u32>,
-    pub glows: Vec<GpuChartGlow>,
-}
+pub type GpuChartVertex = platform_desktop_render::packet::GpuChartVertex;
+pub type GpuChartGlow = platform_desktop_render::packet::GpuChartGlow;
+pub type TessellatedChart = platform_desktop_render::packet::TessellatedChart;
 
 const MAX_DASH_SEGMENTS: usize = 65_536;
 
@@ -374,24 +346,29 @@ fn vtx(pos: [f32; 2], color: [f32; 4], aa_coord: f32, aa_feather: f32) -> GpuCha
     }
 }
 
-impl TessellatedChart {
-    pub fn is_empty(&self) -> bool {
-        self.indices.is_empty()
-    }
+pub fn build_tessellated_chart(
+    tess: &mut TessellatedChart,
+    content: &ChartContent,
+    origin: LogicalPoint,
+    scale: ScaleFactor,
+) {
+    ChartTessellator { out: tess }.build_from_content(content, origin, scale);
+}
 
-    pub fn has_content(&self) -> bool {
-        !self.indices.is_empty() || !self.glows.is_empty()
-    }
+struct ChartTessellator<'a> {
+    out: &'a mut TessellatedChart,
+}
 
-    pub fn build_from_content(
+impl ChartTessellator<'_> {
+    fn build_from_content(
         &mut self,
         content: &ChartContent,
         origin: LogicalPoint,
         scale: ScaleFactor,
     ) {
-        self.vertices.clear();
-        self.indices.clear();
-        self.glows.clear();
+        self.out.vertices.clear();
+        self.out.indices.clear();
+        self.out.glows.clear();
         let (ox, oy, dpr) = (fin(origin.x.0), fin(origin.y.0), scale.value().max(1.0));
         for layer in &content.layers {
             match layer {
@@ -706,7 +683,7 @@ impl TessellatedChart {
         if !bounds.iter().all(|v| v.is_finite()) {
             return;
         }
-        self.glows.push(GpuChartGlow {
+        self.out.glows.push(GpuChartGlow {
             bounds,
             color,
             geom_a,
@@ -723,11 +700,12 @@ impl TessellatedChart {
     fn push_rect_glow(&mut self, x0: f32, y0: f32, x1: f32, y1: f32, pad: f32, c: [f32; 4]) {
         const FEATHER: f32 = -3.2;
         const CORNER_SEGS: u32 = 6;
-        let b = self.vertices.len() as u32;
+        let b = self.out.vertices.len() as u32;
         for p in [[x0, y0], [x1, y0], [x1, y1], [x0, y1]] {
-            self.vertices.push(vtx(p, c, 0.0, FEATHER));
+            self.out.vertices.push(vtx(p, c, 0.0, FEATHER));
         }
-        self.indices
+        self.out
+            .indices
             .extend_from_slice(&[b, b + 1, b + 2, b, b + 2, b + 3]);
 
         let edges: [([f32; 2], [f32; 2], [f32; 2], [f32; 2]); 4] = [
@@ -737,14 +715,15 @@ impl TessellatedChart {
             ([x0, y1], [x0, y0], [x0 - pad, y0], [x0 - pad, y1]),
         ];
         for (i0, i1, o1, o0) in edges {
-            let eb = self.vertices.len() as u32;
-            self.vertices.extend_from_slice(&[
+            let eb = self.out.vertices.len() as u32;
+            self.out.vertices.extend_from_slice(&[
                 vtx(i0, c, 0.0, FEATHER),
                 vtx(i1, c, 0.0, FEATHER),
                 vtx(o1, c, 1.0, FEATHER),
                 vtx(o0, c, 1.0, FEATHER),
             ]);
-            self.indices
+            self.out
+                .indices
                 .extend_from_slice(&[eb, eb + 1, eb + 2, eb, eb + 2, eb + 3]);
         }
 
@@ -755,13 +734,13 @@ impl TessellatedChart {
             ([x0, y1], std::f32::consts::FRAC_PI_2),
         ];
         for (center, start_angle) in corners {
-            let cb = self.vertices.len() as u32;
-            self.vertices.push(vtx(center, c, 0.0, FEATHER));
+            let cb = self.out.vertices.len() as u32;
+            self.out.vertices.push(vtx(center, c, 0.0, FEATHER));
             for step in 0..=CORNER_SEGS {
                 let angle =
                     start_angle + (step as f32 / CORNER_SEGS as f32) * std::f32::consts::FRAC_PI_2;
                 let (sa, ca) = angle.sin_cos();
-                self.vertices.push(vtx(
+                self.out.vertices.push(vtx(
                     [center[0] + pad * ca, center[1] + pad * sa],
                     c,
                     1.0,
@@ -769,7 +748,8 @@ impl TessellatedChart {
                 ));
             }
             for step in 0..CORNER_SEGS {
-                self.indices
+                self.out
+                    .indices
                     .extend_from_slice(&[cb, cb + 1 + step, cb + 2 + step]);
             }
         }
@@ -799,23 +779,26 @@ impl TessellatedChart {
 
     fn push_radial_fan(&mut self, cx: f32, cy: f32, r: f32, c: [f32; 4], feather: f32) {
         const SEGS: u32 = 20;
-        let base = self.vertices.len() as u32;
-        self.vertices.push(vtx([cx, cy], c, 0.0, feather));
+        let base = self.out.vertices.len() as u32;
+        self.out.vertices.push(vtx([cx, cy], c, 0.0, feather));
         for i in 0..SEGS {
             let (sa, ca) = ((i as f32 / SEGS as f32) * std::f32::consts::TAU).sin_cos();
-            self.vertices
+            self.out
+                .vertices
                 .push(vtx([cx + r * ca, cy + r * sa], c, 1.0, feather));
-            self.indices
+            self.out
+                .indices
                 .extend_from_slice(&[base, base + 1 + i, base + 1 + (i + 1) % SEGS]);
         }
     }
 
     fn push_solid_rect(&mut self, x0: f32, y0: f32, x1: f32, y1: f32, c: [f32; 4]) {
-        let b = self.vertices.len() as u32;
+        let b = self.out.vertices.len() as u32;
         for p in [[x0, y0], [x1, y0], [x1, y1], [x0, y1]] {
-            self.vertices.push(vtx(p, c, 0.0, 1.0));
+            self.out.vertices.push(vtx(p, c, 0.0, 1.0));
         }
-        self.indices
+        self.out
+            .indices
             .extend_from_slice(&[b, b + 1, b + 2, b, b + 2, b + 3]);
     }
 
@@ -922,14 +905,14 @@ impl TessellatedChart {
             }
             let off = Vec2::new(-d.y / len * hw, d.x / len * hw);
             let (p0, p1, p2, p3) = (a + off, a - off, b + off, b - off);
-            let base = self.vertices.len() as u32;
-            self.vertices.extend_from_slice(&[
+            let base = self.out.vertices.len() as u32;
+            self.out.vertices.extend_from_slice(&[
                 vtx([p0.x, p0.y], c, 1.0, feather),
                 vtx([p1.x, p1.y], c, -1.0, feather),
                 vtx([p2.x, p2.y], c, 1.0, feather),
                 vtx([p3.x, p3.y], c, -1.0, feather),
             ]);
-            self.indices.extend_from_slice(&[
+            self.out.indices.extend_from_slice(&[
                 base,
                 base + 1,
                 base + 2,
@@ -959,15 +942,16 @@ impl TessellatedChart {
         c: [f32; 4],
         feather: f32,
     ) {
-        let b = self.vertices.len() as u32;
-        self.vertices.extend_from_slice(&[
+        let b = self.out.vertices.len() as u32;
+        self.out.vertices.extend_from_slice(&[
             vtx([ct.x, ct.y], c, 0.0, feather),
             vtx([pt.x, pt.y], c, 1.0, feather),
             vtx([nt.x, nt.y], c, 1.0, feather),
             vtx([pb.x, pb.y], c, -1.0, feather),
             vtx([nb.x, nb.y], c, -1.0, feather),
         ]);
-        self.indices
+        self.out
+            .indices
             .extend_from_slice(&[b, b + 1, b + 2, b, b + 3, b + 4]);
     }
 
@@ -975,8 +959,8 @@ impl TessellatedChart {
         if mesh.vertices.is_empty() || mesh.indices.len() < 3 {
             return;
         }
-        let (base, vlen) = (self.vertices.len() as u32, mesh.vertices.len());
-        self.vertices.extend(mesh.vertices.iter().map(|v| {
+        let (base, vlen) = (self.out.vertices.len() as u32, mesh.vertices.len());
+        self.out.vertices.extend(mesh.vertices.iter().map(|v| {
             vtx(
                 [
                     (ox + fin(v.position.x)) * dpr,
@@ -989,7 +973,8 @@ impl TessellatedChart {
         }));
         for tri in mesh.indices.as_chunks::<3>().0 {
             if tri.iter().all(|&i| (i as usize) < vlen) {
-                self.indices
+                self.out
+                    .indices
                     .extend_from_slice(&[base + tri[0], base + tri[1], base + tri[2]]);
             }
         }
@@ -1095,7 +1080,7 @@ impl ChartStore {
             return Some(Arc::clone(cached));
         }
         let mut tess = TessellatedChart::default();
-        tess.build_from_content(content, origin, scale);
+        build_tessellated_chart(&mut tess, content, origin, scale);
         let arc = Arc::new(tess);
         self.cache.insert(node, (key, Arc::clone(&arc)));
         Some(arc)

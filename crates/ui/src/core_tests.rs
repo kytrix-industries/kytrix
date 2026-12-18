@@ -3,25 +3,21 @@ use std::{cell::Cell, rc::Rc, sync::Arc};
 use bytes::Bytes;
 use smol_str::SmolStr;
 
-#[cfg(target_os = "windows")]
-use crate::render::d3d12::renderer::D3d12Renderer as HeadlessRenderer;
-#[cfg(target_os = "macos")]
-use crate::render::metal::renderer::MetalRenderer as HeadlessRenderer;
-#[cfg(target_os = "linux")]
-use crate::render::wgpu_backend::WgpuRenderer as HeadlessRenderer;
 use crate::{
     a11y::{A11yProjector, from_a11y_id},
     animation::{
-        AnimationTimeline, AnimationValue, Easing, GpuMotionSlot, MotionTable, NodeMotionSnapshot,
-        PropertyKind, RepeatMode, SpringConfig, TransitionCurve,
+        AnalyticSpring, AnimationTimeline, AnimationValue, Easing, GpuMotionSlot, MotionTable,
+        NodeMotionSnapshot, PropertyKind, RepeatMode, SpringConfig, TransitionCurve,
     },
     app::Window,
     chart::{
         ActiveBarGlow, ActiveBarGlowShape, BarInstance, BarStyle, ChartContent, ChartLayer,
-        ChartStore, DiscInstance, GpuChartGlow, PolylineLayer, TessellatedChart,
+        ChartStore, ColoredMesh, DiscInstance, GpuChartGlow, PolylineLayer, TessellatedChart,
+        build_tessellated_chart,
     },
     color::{Color, nth_root, pow_u32},
     event::{ImeClause, ImeClauseKind, ImeEvent, ImePreedit, InputKind, KeyCode, Modifiers},
+    headless::HeadlessRenderer,
     kit::{
         context::UiContext,
         icon::{Icon, IconName, IconRasterCache},
@@ -33,7 +29,7 @@ use crate::{
         snap_box_edges,
     },
     reactive::{EffectId, GenSlab, ReactiveRuntime},
-    render::capacity::BackendMode,
+    render::types::BackendMode,
     resources::{DecodedImage, ParsedSvg, ResourceId, ResourceManager, decode_image_bytes},
     scene::{BatchPlan, ChartDrawItem, DisplayList, EffectQuad, RenderBatch, TexQuad, TexSource},
     style::{
@@ -156,6 +152,19 @@ fn color_math_and_theme_circadian_and_contrast() {
 
     assert!(wcag_contrast_ratio(Color::WHITE, Color::BLACK) > 15.0);
     assert_eq!(blend_over(Color::WHITE, Color::BLACK), Color::WHITE);
+    assert_eq!(Color::default(), Color::TRANSPARENT);
+
+    let half_rgba = Color::rgba8(0x33, 0x66, 0x99, 0x80);
+    assert_eq!(half_rgba.to_srgb_u8(), [0x33, 0x66, 0x99, 0x80]);
+    let clamped = Color::srgb(-0.1, 1.5, f32::NAN, 0.0);
+    assert_eq!(clamped.to_srgb_u8(), [0, 255, 0, 0]);
+    let mid_srgb = Color::srgb(0.5, 0.25, 0.75, 0.5);
+    assert_eq!(mid_srgb.to_srgb_u8()[3], 128);
+    assert_eq!(
+        format!("{:?}", Color::rgb8(0x33, 0x66, 0x99)),
+        "Color(#336699)"
+    );
+    assert!(format!("{half_rgba:?}").starts_with("Color(#33669980, a="));
 }
 
 #[test]
@@ -1672,13 +1681,14 @@ fn display_list_and_batch_plan_filtering_and_motion() {
         Affine2D::rotate(0.5),
         false,
     );
+    let empty_mt = MotionTable::default();
     let mut plan = BatchPlan::default();
-    plan.rebuild(&dl, None);
-    plan.rebuild(&dl, Some(&mt));
+    plan.rebuild(&dl.to_frame_packet(&empty_mt));
+    plan.rebuild(&dl.to_frame_packet(&mt));
     tl.set_scalar(n_dummy(), PropertyKind::TranslateX, 5.0);
     tl.set_scalar(n_dummy(), PropertyKind::Rotate, 0.5);
     mt.refresh_from_timeline(&tl);
-    plan.rebuild(&dl, Some(&mt));
+    plan.rebuild(&dl.to_frame_packet(&mt));
 
     let mut dl_edge = DisplayList::new();
     dl_edge.reset([128, 128], Color::BLACK);
@@ -1717,7 +1727,7 @@ fn display_list_and_batch_plan_filtering_and_motion() {
         0,
     ));
     let mut plan_edge = BatchPlan::default();
-    plan_edge.rebuild(&dl_edge, None);
+    plan_edge.rebuild(&dl_edge.to_frame_packet(&empty_mt));
     assert_eq!(dl_edge.quads.len(), 2);
     assert!(!plan_edge.batches.is_empty());
     assert_eq!(mt.get(0), GpuMotionSlot::IDENTITY);
@@ -2106,7 +2116,7 @@ fn resource_manager_image_decoding_icc_exif_svg_and_lru_eviction() {
     assert!(rm.svg_raster(svg_id, 4, 4).is_some());
     assert!(rm.svg_raster(svg_id, 6, 6).is_some());
     assert!(rm.svg_raster(svg_id, 20, 20).is_some());
-    assert!(rm.image(ResourceId(999)).is_none());
+    assert!(rm.image(ResourceId { 0: 999 }).is_none());
     assert!(rm.image(svg_id).is_none());
 
     let raw_px = DecodedImage {
@@ -2134,7 +2144,7 @@ fn resource_manager_image_decoding_icc_exif_svg_and_lru_eviction() {
     assert!(rm.image(img_id).is_some());
     assert!(rm.image(img_id2).is_some());
     assert!(rm.svg_raster(img_id, 4, 4).is_none());
-    assert!(rm.svg_raster(ResourceId(999), 4, 4).is_none());
+    assert!(rm.svg_raster(ResourceId { 0: 999 }, 4, 4).is_none());
 
     let mut cache = IconRasterCache::new(512);
     for &name in IconName::ALL.iter().take(8) {
@@ -2367,4 +2377,133 @@ fn tooltip_lifecycle_dynamic_and_visible_content_updates() {
         win.texts().get(tip_lbl).map(|t| t.text.as_str()),
         Some("changed")
     );
+}
+
+#[test]
+fn animation_chart_and_scene_remaining_branches() {
+    let sc = SpringConfig::default();
+    assert_eq!(sc.stiffness, SpringConfig::SNAPPY.stiffness);
+    let sp = AnalyticSpring::new(sc, 0.0, 10.0, 0.0);
+    assert_eq!(sp.target(), 10.0);
+
+    assert_eq!(Easing::EaseIn.eval(0.5), 0.125);
+    assert_eq!(Easing::EaseInOut.eval(0.25), 0.0625);
+    assert!((Easing::EaseInOut.eval(0.75) - 0.9375).abs() < 1e-6);
+    assert_eq!(Easing::CubicBezier(0.4, 0.0, 0.2, 1.0).eval(0.0), 0.0);
+    assert_eq!(Easing::CubicBezier(0.4, 0.0, 0.2, 1.0).eval(1.0), 1.0);
+    let mid = Easing::CubicBezier(0.4, 0.0, 0.2, 1.0).eval(0.5);
+    assert!(mid > 0.0 && mid < 1.0);
+
+    let mut tl = AnimationTimeline::new();
+    let mut tree = crate::tree::DomTree::new(crate::tree::WindowId::new(1, 1));
+    let n1 = tree
+        .create_node(
+            tree.root(),
+            crate::tree::NodeKind::Box,
+            Rc::new(LayoutStyle::default()),
+            VisualStyle::default_arc(),
+        )
+        .expect("n1");
+    assert!(!tl.has_active());
+    assert!(!tl.has_active_for(n1));
+    let h = tl.start_scalar(
+        Some(n1),
+        PropertyKind::Opacity,
+        0.0,
+        1.0,
+        TransitionCurve::Timed {
+            duration_s: 0.5,
+            easing: Easing::EaseIn,
+            repeat: RepeatMode::Once,
+        },
+        0.0,
+    );
+    assert!(tl.has_active());
+    assert!(tl.has_active_for(n1));
+    assert!(tl.value(h).is_some());
+    assert_eq!(tl.advance(f64::NAN), 0);
+
+    let mut mt = MotionTable::new();
+    let snap = NodeMotionSnapshot::default();
+    let (s0, i0) = mt.bind_node_with_parent(n1, 0, Vec2::ZERO, 1.0, snap);
+    assert_eq!(mt.slot_of(n1), s0);
+    assert_eq!(mt.inherit_slot_of(n1), i0);
+
+    let red = Color::hex(0xFF0000);
+    let green = Color::hex(0x00FF00);
+    let mut chart = ChartContent::new();
+    chart.push_bars(vec![
+        BarInstance::hollow_candle(10.0, 8.0, 20.0, 12.0, 5.0, 30.0, 2.0, Color::WHITE),
+        BarInstance::ohlc_bar(24.0, 8.0, 15.0, 22.0, 8.0, 28.0, 2.0, red),
+    ]);
+    chart.push_active_glow(ActiveBarGlow {
+        shape: ActiveBarGlowShape::SolidCandle {
+            x_center: 10.0,
+            body_width: 8.0,
+            open_y: 20.0,
+            close_y: 12.0,
+            wick_width: 2.0,
+            wick_top: 5.0,
+            wick_bottom: 30.0,
+        },
+        color: Color::WHITE,
+        inner_sigma: 2.0,
+        outer_sigma: 6.0,
+        inner_alpha: 0.5,
+        outer_alpha: 0.25,
+    });
+    chart.push_active_glow(ActiveBarGlow {
+        shape: ActiveBarGlowShape::HollowCandle {
+            x_center: 10.0,
+            body_width: 8.0,
+            open_y: 20.0,
+            close_y: 12.0,
+            wick_width: 2.0,
+            wick_top: 5.0,
+            wick_bottom: 30.0,
+            stroke_width: 2.0,
+        },
+        color: Color::WHITE,
+        inner_sigma: 2.0,
+        outer_sigma: 6.0,
+        inner_alpha: 0.5,
+        outer_alpha: 0.25,
+    });
+    chart.push_active_glow(ActiveBarGlow {
+        shape: ActiveBarGlowShape::OhlcBar {
+            x_center: 24.0,
+            body_width: 8.0,
+            open_y: 15.0,
+            close_y: 22.0,
+            wick_top: 8.0,
+            wick_bottom: 28.0,
+            stroke_width: 2.0,
+        },
+        color: red,
+        inner_sigma: 2.0,
+        outer_sigma: 6.0,
+        inner_alpha: 0.5,
+        outer_alpha: 0.25,
+    });
+    chart.push_active_glow(ActiveBarGlow {
+        shape: ActiveBarGlowShape::SegmentTip {
+            tip: LogicalPoint::new(px(40.0), px(12.0)),
+            tip_radius: 3.0,
+            stroke_width: 2.0,
+            seg1_start: Some(LogicalPoint::new(px(30.0), px(18.0))),
+            seg2_start: Some(LogicalPoint::new(px(20.0), px(24.0))),
+        },
+        color: green,
+        inner_sigma: 2.0,
+        outer_sigma: 6.0,
+        inner_alpha: 0.5,
+        outer_alpha: 0.25,
+    });
+    let empty_mesh = ColoredMesh::area_strip(&[], 10.0, Color::WHITE, Color::TRANSPARENT);
+    assert!(empty_mesh.vertices.is_empty());
+    chart.push_mesh(empty_mesh);
+    let mut tess_out = TessellatedChart::default();
+    build_tessellated_chart(&mut tess_out, &chart, LogicalPoint::ZERO, ScaleFactor::ONE);
+    assert!(!tess_out.is_empty());
+    assert_eq!(tess_out.glows.len(), 4);
 }

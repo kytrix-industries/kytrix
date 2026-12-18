@@ -16,7 +16,6 @@ bytes.workspace = true
 config.workspace = true
 const-hex.workspace = true
 data_core.workspace = true
-dirs.workspace = true
 futures.workspace = true
 http.workspace = true
 kytrix_model.workspace = true

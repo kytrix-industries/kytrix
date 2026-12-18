@@ -50,9 +50,9 @@ pub struct DesktopApp;
 impl DesktopApp {
     pub fn prewarm_gpu() {
         #[cfg(target_os = "windows")]
-        crate::render::d3d12::bootstrap::prewarm_default_d3d12();
+        platform_desktop_render::windows::bootstrap::prewarm_default_d3d12();
         #[cfg(target_os = "macos")]
-        crate::render::metal::bootstrap::prewarm_default_metal();
+        platform_desktop_render::macos::bootstrap::prewarm_default_metal();
     }
 
     pub fn run<D: WindowDelegate>(

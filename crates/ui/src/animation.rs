@@ -1,5 +1,4 @@
 use ahash::AHashMap;
-use bytemuck::{Pod, Zeroable};
 use smallvec::SmallVec;
 
 use crate::{
@@ -890,76 +889,52 @@ fn timed_progress(elapsed: f64, dur: f64, repeat: RepeatMode) -> (f64, bool) {
     }
 }
 
-#[repr(C)]
-#[derive(Clone, Copy, Debug, PartialEq, Pod, Zeroable)]
-pub struct GpuMotionSlot {
-    pub affine_row0: [f32; 4],
-    pub affine_row1: [f32; 4],
-    pub color_override: [f32; 4],
-    pub border_override: [f32; 4],
-    pub rect_override: [f32; 4],
-    pub params: [f32; 4],
-}
+pub type GpuMotionSlot = platform_desktop_render::packet::GpuMotionSlot;
 
-impl Default for GpuMotionSlot {
-    fn default() -> Self {
-        Self::IDENTITY
-    }
-}
-
-impl GpuMotionSlot {
-    pub const IDENTITY: Self = Self {
-        affine_row0: [1.0, 0.0, 0.0, 0.0],
-        affine_row1: [0.0, 1.0, 0.0, 0.0],
-        color_override: [0.0; 4],
-        border_override: [0.0; 4],
-        rect_override: [0.0; 4],
-        params: [1.0, 0.0, 0.0, 0.0],
+fn slot_with_affine(mut slot: GpuMotionSlot, xf: Affine2D) -> GpuMotionSlot {
+    let xf = if xf.is_finite() {
+        xf
+    } else {
+        Affine2D::IDENTITY
     };
+    slot.affine_row0 = [xf.m00, xf.m10, xf.tx, slot.affine_row0[3]];
+    slot.affine_row1 = [xf.m01, xf.m11, xf.ty, 0.0];
+    slot
+}
 
-    fn with_affine(mut self, xf: Affine2D) -> Self {
-        let xf = if xf.is_finite() {
-            xf
-        } else {
-            Affine2D::IDENTITY
-        };
-        self.affine_row0 = [xf.m00, xf.m10, xf.tx, self.affine_row0[3]];
-        self.affine_row1 = [xf.m01, xf.m11, xf.ty, 0.0];
-        self
-    }
-
-    pub fn from_snapshot_scaled(snap: NodeMotionSnapshot, pivot: Vec2, dpr: f32) -> Self {
-        let dpr = sanitize_dpr(dpr);
-        let (px, py) = (fin_f32(pivot.x, 0.0), fin_f32(pivot.y, 0.0));
-        let (sx, sy) = (
-            fin_f32(snap.scale.x, 1.0).max(0.0),
-            fin_f32(snap.scale.y, 1.0).max(0.0),
-        );
-        let (rot, tx, ty) = (
-            fin_f32(snap.rotate_rad, 0.0),
-            fin_f32(snap.translate.x, 0.0),
-            fin_f32(snap.translate.y, 0.0),
-        );
-        let has_s = (sx - 1.0).abs() > 1e-6 || (sy - 1.0).abs() > 1e-6;
-        let xf = if rot != 0.0 || has_s {
-            let mut m = Affine2D::translate(-px, -py);
-            if has_s {
-                m = m.then(Affine2D::scale(sx, sy));
-            }
-            if rot != 0.0 {
-                m = m.then(Affine2D::rotate(rot));
-            }
-            m.then(Affine2D::translate(px + tx * dpr, py + ty * dpr))
-        } else if tx != 0.0 || ty != 0.0 {
-            Affine2D::translate(tx * dpr, ty * dpr)
-        } else {
-            Affine2D::IDENTITY
-        };
-        let (rect_override, has_rect) = match snap.rect_override() {
-            Some([x, y, w, h]) => ([x * dpr, y * dpr, w * dpr, h * dpr], 1.0),
-            None => ([0.0; 4], 0.0),
-        };
-        Self {
+pub fn slot_from_snapshot_scaled(snap: NodeMotionSnapshot, pivot: Vec2, dpr: f32) -> GpuMotionSlot {
+    let dpr = sanitize_dpr(dpr);
+    let (px, py) = (fin_f32(pivot.x, 0.0), fin_f32(pivot.y, 0.0));
+    let (sx, sy) = (
+        fin_f32(snap.scale.x, 1.0).max(0.0),
+        fin_f32(snap.scale.y, 1.0).max(0.0),
+    );
+    let (rot, tx, ty) = (
+        fin_f32(snap.rotate_rad, 0.0),
+        fin_f32(snap.translate.x, 0.0),
+        fin_f32(snap.translate.y, 0.0),
+    );
+    let has_s = (sx - 1.0).abs() > 1e-6 || (sy - 1.0).abs() > 1e-6;
+    let xf = if rot != 0.0 || has_s {
+        let mut m = Affine2D::translate(-px, -py);
+        if has_s {
+            m = m.then(Affine2D::scale(sx, sy));
+        }
+        if rot != 0.0 {
+            m = m.then(Affine2D::rotate(rot));
+        }
+        m.then(Affine2D::translate(px + tx * dpr, py + ty * dpr))
+    } else if tx != 0.0 || ty != 0.0 {
+        Affine2D::translate(tx * dpr, ty * dpr)
+    } else {
+        Affine2D::IDENTITY
+    };
+    let (rect_override, has_rect) = match snap.rect_override() {
+        Some([x, y, w, h]) => ([x * dpr, y * dpr, w * dpr, h * dpr], 1.0),
+        None => ([0.0; 4], 0.0),
+    };
+    slot_with_affine(
+        GpuMotionSlot {
             affine_row0: [
                 1.0,
                 0.0,
@@ -975,69 +950,26 @@ impl GpuMotionSlot {
                 f32::from(u8::from(snap.border_color.is_some())),
                 has_rect,
             ],
-            ..Self::IDENTITY
-        }
-        .with_affine(xf)
-    }
+            ..GpuMotionSlot::IDENTITY
+        },
+        xf,
+    )
+}
 
-    pub fn compose_with_parent(mut self, parent: Self) -> Self {
-        let xf = self.affine().then(parent.affine());
-        self.params[0] = (parent.opacity() * self.opacity()).clamp(0.0, 1.0);
-        self.with_affine(xf)
-    }
+pub fn compose_with_parent(mut slot: GpuMotionSlot, parent: GpuMotionSlot) -> GpuMotionSlot {
+    let xf = slot_affine(slot).then(slot_affine(parent));
+    slot.params[0] = (parent.opacity() * slot.opacity()).clamp(0.0, 1.0);
+    slot_with_affine(slot, xf)
+}
 
-    pub fn without_paint_overrides(mut self) -> Self {
-        self.affine_row0[3] = 0.0;
-        (
-            self.color_override,
-            self.border_override,
-            self.rect_override,
-            self.params,
-        ) = (
-            [0.0; 4],
-            [0.0; 4],
-            [0.0; 4],
-            [self.params[0], 0.0, 0.0, 0.0],
-        );
-        self
-    }
-
-    pub fn without_opacity(mut self) -> Self {
-        self.params[0] = 1.0;
-        self
-    }
-
-    pub fn without_opacity_and_overrides(mut self) -> Self {
-        self.affine_row0[3] = 0.0;
-        (
-            self.color_override,
-            self.border_override,
-            self.rect_override,
-            self.params,
-        ) = ([0.0; 4], [0.0; 4], [0.0; 4], [1.0, 0.0, 0.0, 0.0]);
-        self
-    }
-
-    pub fn custom_scalar(&self) -> f32 {
-        self.affine_row0[3]
-    }
-
-    pub fn has_rect_override(&self) -> bool {
-        self.params[3] > 0.5
-    }
-
-    pub fn affine(&self) -> Affine2D {
-        Affine2D {
-            m00: self.affine_row0[0],
-            m10: self.affine_row0[1],
-            tx: self.affine_row0[2],
-            m01: self.affine_row1[0],
-            m11: self.affine_row1[1],
-            ty: self.affine_row1[2],
-        }
-    }
-    pub fn opacity(&self) -> f32 {
-        self.params[0]
+pub(crate) fn slot_affine(slot: GpuMotionSlot) -> Affine2D {
+    Affine2D {
+        m00: slot.affine_row0[0],
+        m10: slot.affine_row0[1],
+        tx: slot.affine_row0[2],
+        m01: slot.affine_row1[0],
+        m11: slot.affine_row1[1],
+        ty: slot.affine_row1[2],
     }
 }
 
@@ -1090,6 +1022,7 @@ pub struct MotionRefresh {
 pub struct MotionTable {
     slots: Vec<GpuMotionSlot>,
     meta: Vec<SlotMeta>,
+    affine_animated: Vec<bool>,
     node_slots: AHashMap<NodeId, (u32, u32, u32)>,
     generation: u64,
 }
@@ -1105,6 +1038,7 @@ impl MotionTable {
         Self {
             slots: vec![GpuMotionSlot::IDENTITY],
             meta: vec![SlotMeta::ROOT],
+            affine_animated: vec![false],
             node_slots: AHashMap::new(),
             generation: 1,
         }
@@ -1113,7 +1047,9 @@ impl MotionTable {
     pub fn clear(&mut self) {
         self.slots.truncate(1);
         self.meta.truncate(1);
+        self.affine_animated.truncate(1);
         self.slots[0] = GpuMotionSlot::IDENTITY;
+        self.affine_animated[0] = false;
         self.node_slots.clear();
         self.generation = self.generation.wrapping_add(1);
     }
@@ -1129,8 +1065,9 @@ impl MotionTable {
                     m.node,
                     m.parent_slot,
                     m.affine_animated,
+                    self.affine_animated[id as usize],
                     self.slots[id as usize],
-                ) = (None, 0, false, GpuMotionSlot::IDENTITY);
+                ) = (None, 0, false, false, GpuMotionSlot::IDENTITY);
             }
         }
     }
@@ -1143,12 +1080,12 @@ impl MotionTable {
         dpr: f32,
         static_tf: Affine2D,
     ) -> GpuMotionSlot {
-        let mut loc = GpuMotionSlot::from_snapshot_scaled(snap, pivot, dpr);
+        let mut loc = slot_from_snapshot_scaled(snap, pivot, dpr);
         if !static_tf.is_identity() {
-            loc = loc.with_affine(static_tf.then(loc.affine()));
+            loc = slot_with_affine(loc, static_tf.then(slot_affine(loc)));
         }
         if vp != 0 && (vp as usize) < self.slots.len() {
-            loc.compose_with_parent(self.slots[vp as usize])
+            compose_with_parent(loc, self.slots[vp as usize])
         } else {
             loc
         }
@@ -1217,12 +1154,22 @@ impl MotionTable {
                     let i = l + 2;
                     self.slots.extend_from_slice(&[comp, comp, comp]);
                     self.meta.extend_from_slice(&[own_m, own_m, own_m]);
+                    self.affine_animated
+                        .extend_from_slice(&[eff_affine, eff_affine, eff_affine]);
                     self.node_slots.insert(node, (o, i, l));
                     (o, i, l)
                 }
             };
-            (self.slots[l as usize], self.meta[l as usize]) = (comp, own_m);
-            (self.slots[o as usize], self.meta[o as usize]) = (
+            (
+                self.slots[l as usize],
+                self.meta[l as usize],
+                self.affine_animated[l as usize],
+            ) = (comp, own_m, eff_affine);
+            (
+                self.slots[o as usize],
+                self.meta[o as usize],
+                self.affine_animated[o as usize],
+            ) = (
                 comp.without_opacity(),
                 SlotMeta {
                     node: None,
@@ -1236,8 +1183,13 @@ impl MotionTable {
                     outset: [0.0; 4],
                     extra_rect: None,
                 },
+                eff_affine,
             );
-            (self.slots[i as usize], self.meta[i as usize]) = (
+            (
+                self.slots[i as usize],
+                self.meta[i as usize],
+                self.affine_animated[i as usize],
+            ) = (
                 comp.without_opacity_and_overrides(),
                 SlotMeta {
                     node: None,
@@ -1251,6 +1203,7 @@ impl MotionTable {
                     outset: [0.0; 4],
                     extra_rect: None,
                 },
+                eff_affine,
             );
             self.generation = self.generation.wrapping_add(1);
             return (o, i, l);
@@ -1261,12 +1214,22 @@ impl MotionTable {
                 let o = self.slots.len() as u32;
                 self.slots.extend_from_slice(&[comp, comp]);
                 self.meta.extend_from_slice(&[own_m, own_m]);
+                self.affine_animated
+                    .extend_from_slice(&[eff_affine, eff_affine]);
                 self.node_slots.insert(node, (o, o + 1, 0));
                 (o, o + 1)
             }
         };
-        (self.slots[o as usize], self.meta[o as usize]) = (comp, own_m);
-        (self.slots[i as usize], self.meta[i as usize]) = (
+        (
+            self.slots[o as usize],
+            self.meta[o as usize],
+            self.affine_animated[o as usize],
+        ) = (comp, own_m, eff_affine);
+        (
+            self.slots[i as usize],
+            self.meta[i as usize],
+            self.affine_animated[i as usize],
+        ) = (
             comp.without_paint_overrides(),
             SlotMeta {
                 node: None,
@@ -1280,6 +1243,7 @@ impl MotionTable {
                 outset: [0.0; 4],
                 extra_rect: None,
             },
+            eff_affine,
         );
         self.generation = self.generation.wrapping_add(1);
         (o, i, 0)
@@ -1306,7 +1270,7 @@ impl MotionTable {
     }
 
     pub fn logical_affine(&self, id: u32, dpr: f32) -> Affine2D {
-        let mut a = self.get(id).affine();
+        let mut a = slot_affine(self.get(id));
         let s = sanitize_dpr(dpr);
         a.tx /= s;
         a.ty /= s;
@@ -1560,11 +1524,13 @@ impl MotionTable {
                         union_phys_rect(m.extra_rect, outset_rect_raw(new_base, m.outset))
                             .unwrap_or([0.0; 4]);
                     let old_r = outset_rect_raw(
-                        transform_phys_rect(old_local, self.slots[idx].affine()),
+                        transform_phys_rect(old_local, slot_affine(self.slots[idx])),
                         [2.0; 4],
                     );
-                    let new_r =
-                        outset_rect_raw(transform_phys_rect(new_local, next.affine()), [2.0; 4]);
+                    let new_r = outset_rect_raw(
+                        transform_phys_rect(new_local, slot_affine(next)),
+                        [2.0; 4],
+                    );
                     dmg = union_phys_rect(union_phys_rect(dmg, old_r), new_r);
                 }
                 self.slots[idx] = next;
@@ -1584,6 +1550,9 @@ impl MotionTable {
 
     pub fn slots(&self) -> &[GpuMotionSlot] {
         &self.slots
+    }
+    pub(crate) fn affine_animated_flags(&self) -> &[bool] {
+        &self.affine_animated
     }
     pub fn get(&self, id: u32) -> GpuMotionSlot {
         self.slots

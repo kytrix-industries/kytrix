@@ -1,6 +1,7 @@
 use std::path::Path;
 
 use data_core::download::ReleaseFormat;
+use platform_process::error::ProcessError;
 use smol_str::SmolStr;
 use thiserror::Error;
 
@@ -12,6 +13,19 @@ pub enum InstallError {
     ExecutablePath,
     #[error("installer launch failed: {reason}")]
     Execution { reason: SmolStr },
+}
+
+impl From<ProcessError> for InstallError {
+    fn from(err: ProcessError) -> Self {
+        match err {
+            ProcessError::UnsupportedPlatform => Self::UnsupportedPlatform,
+            ProcessError::ExecutablePath => Self::ExecutablePath,
+            ProcessError::InvalidUrl => Self::Execution {
+                reason: SmolStr::new_static("disallowed external url"),
+            },
+            ProcessError::Execution(reason) => Self::Execution { reason },
+        }
+    }
 }
 
 pub trait InstallerBackend: Send + Sync {
@@ -28,7 +42,14 @@ impl InstallerBackend for NativeInstallerBackend {
             ReleaseFormat::Nsis => cfg!(windows),
             ReleaseFormat::App => cfg!(target_os = "macos"),
             ReleaseFormat::AppImage => {
-                cfg!(target_os = "linux") && std::env::var_os("APPIMAGE").is_some()
+                #[cfg(target_os = "linux")]
+                {
+                    platform_process::linux::is_appimage_runtime()
+                }
+                #[cfg(not(target_os = "linux"))]
+                {
+                    false
+                }
             }
         }
     }
@@ -39,63 +60,15 @@ impl InstallerBackend for NativeInstallerBackend {
         }
         #[cfg(windows)]
         {
-            let exe = std::env::current_exe().map_err(|_| InstallError::ExecutablePath)?;
-            let dir = exe.parent().ok_or(InstallError::ExecutablePath)?;
-            let dir_arg = format!("/D={}", dir.display());
-            std::process::Command::new(installer_path)
-                .arg("/P")
-                .arg("/UPDATE")
-                .arg(dir_arg)
-                .spawn()
-                .map_err(|err| InstallError::Execution {
-                    reason: SmolStr::new(err.to_string()),
-                })?;
-            Ok(())
+            platform_process::windows::install_nsis(installer_path).map_err(InstallError::from)
         }
         #[cfg(target_os = "macos")]
         {
-            let exe = std::env::current_exe().map_err(|_| InstallError::ExecutablePath)?;
-            let bundle = exe
-                .parent()
-                .and_then(Path::parent)
-                .and_then(Path::parent)
-                .ok_or(InstallError::ExecutablePath)?;
-            let parent = bundle.parent().ok_or(InstallError::ExecutablePath)?;
-            let status = std::process::Command::new("tar")
-                .arg("-xzf")
-                .arg(installer_path)
-                .arg("-C")
-                .arg(parent)
-                .status()
-                .map_err(|err| InstallError::Execution {
-                    reason: SmolStr::new(err.to_string()),
-                })?;
-            if status.success() {
-                Ok(())
-            } else {
-                Err(InstallError::Execution {
-                    reason: SmolStr::new_static("tar extraction failed"),
-                })
-            }
+            platform_process::macos::extract_app_bundle(installer_path).map_err(InstallError::from)
         }
         #[cfg(target_os = "linux")]
         {
-            use std::os::unix::fs::PermissionsExt;
-            let target = std::env::var_os("APPIMAGE")
-                .map(std::path::PathBuf::from)
-                .ok_or(InstallError::UnsupportedPlatform)?;
-            let staged = target.with_extension("AppImage.new");
-            std::fs::copy(installer_path, &staged).map_err(|err| InstallError::Execution {
-                reason: SmolStr::new(err.to_string()),
-            })?;
-            let perms = std::fs::Permissions::from_mode(0o755);
-            std::fs::set_permissions(&staged, perms).map_err(|err| InstallError::Execution {
-                reason: SmolStr::new(err.to_string()),
-            })?;
-            std::fs::rename(&staged, &target).map_err(|err| InstallError::Execution {
-                reason: SmolStr::new(err.to_string()),
-            })?;
-            Ok(())
+            platform_process::linux::replace_appimage(installer_path).map_err(InstallError::from)
         }
         #[cfg(not(any(windows, target_os = "macos", target_os = "linux")))]
         {

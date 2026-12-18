@@ -35,7 +35,7 @@ fn minimal_clean_workspace() -> TempDir {
 }
 
 #[test]
-fn clean_workspace_passes_all_twelve_checks() {
+fn clean_workspace_passes_all_thirteen_checks() {
     let dir = minimal_clean_workspace();
     audit::run(dir.path()).expect("clean workspace passes audit");
 }
@@ -125,7 +125,7 @@ fn zero_comments_check_catches_rs_and_metal_comments_but_allows_strings_and_subm
     );
     write_file(
         dir.path(),
-        "crates/ui/src/render/metal/shaders/quad.metal",
+        "crates/platform/desktop_render/src/macos/shaders/quad.metal",
         "// metal comment\nvertex void v() {}\n",
     );
     let err = audit::run(dir.path()).expect_err("comments must fail");
@@ -288,22 +288,12 @@ fn ffi_shell_bounds_checks_allowlist_prefixes_and_150_non_empty_line_limit() {
     }
     write_file(
         dir.path(),
-        "crates/ui/src/platform/windows/window_ffi.rs",
+        "crates/platform/desktop_window/src/windows/window_ffi.rs",
         &exact_150,
     );
     write_file(
         dir.path(),
-        "crates/ui/src/render/d3d12_ffi.rs",
-        "pub(crate) fn ok() {}\n",
-    );
-    write_file(
-        dir.path(),
-        "crates/foundation/config/src/keyring_ffi.rs",
-        "pub(crate) fn ok() {}\n",
-    );
-    write_file(
-        dir.path(),
-        "crates/foundation/transport/src/proxy/os_windows_ffi.rs",
+        "crates/platform/desktop_window/src/macos/window_ffi.rs",
         "pub(crate) fn ok() {}\n",
     );
     audit::run(dir.path()).expect("allowlisted <=150 non-empty lines pass");
@@ -312,8 +302,28 @@ fn ffi_shell_bounds_checks_allowlist_prefixes_and_150_non_empty_line_limit() {
     over_limit.push_str("pub(crate) fn f150() {}\n");
     write_file(
         dir.path(),
-        "crates/ui/src/platform/windows/window_ffi.rs",
+        "crates/platform/desktop_window/src/windows/window_ffi.rs",
         &over_limit,
+    );
+    write_file(
+        dir.path(),
+        "crates/ui/src/platform/windows/window_ffi.rs",
+        "pub(crate) fn bad_ui_platform() {}\n",
+    );
+    write_file(
+        dir.path(),
+        "crates/platform/desktop_render/src/d3d12_ffi.rs",
+        "pub(crate) fn bad_render() {}\n",
+    );
+    write_file(
+        dir.path(),
+        "crates/foundation/config/src/keyring_ffi.rs",
+        "pub(crate) fn bad_config() {}\n",
+    );
+    write_file(
+        dir.path(),
+        "crates/foundation/transport/src/proxy/os_windows_ffi.rs",
+        "pub(crate) fn bad_transport() {}\n",
     );
     write_file(
         dir.path(),
@@ -321,7 +331,7 @@ fn ffi_shell_bounds_checks_allowlist_prefixes_and_150_non_empty_line_limit() {
         "pub(crate) fn bad_location() {}\n",
     );
     let err = audit::run(dir.path()).expect_err("over-limit and outside-allowlist ffi must fail");
-    assert!(matches!(err, AuditError::Violations { violations: 2 }));
+    assert!(matches!(err, AuditError::Violations { violations: 6 }));
 }
 
 #[test]
@@ -379,12 +389,27 @@ fn single_integration_entry_enforces_one_regular_entry_with_harness_false_and_gl
 }
 
 #[test]
-fn ui_no_features_svg_assets_win32_and_macos_invariants_reject_forbidden_items() {
+fn ui_and_platform_no_features_svg_assets_win32_and_macos_invariants_reject_forbidden_items() {
     let dir = minimal_clean_workspace();
     write_file(
         dir.path(),
         "crates/ui/Cargo.toml",
-        "[package]\nname = \"ui\"\nversion = \"0.1.0\"\nedition = \"2024\"\n[features]\ndefault = []\n[dependencies]\nwgpu = \"1.0\"\n",
+        "[package]\nname = \"ui\"\nversion = \"0.1.0\"\nedition = \"2024\"\n[features]\ndefault = []\n",
+    );
+    write_file(
+        dir.path(),
+        "crates/platform/desktop_window/Cargo.toml",
+        "[package]\nname = \"platform_desktop_window\"\nversion = \"0.1.0\"\nedition = \"2024\"\n[features]\ndefault = []\n[dependencies]\nwgpu = \"1.0\"\n",
+    );
+    write_file(
+        dir.path(),
+        "crates/platform/desktop_render/Cargo.toml",
+        "[package]\nname = \"platform_desktop_render\"\nversion = \"0.1.0\"\nedition = \"2024\"\n[features.metal]\n[target.'cfg(target_os = \"macos\")'.dependencies]\npollster = \"1.0\"\n",
+    );
+    write_file(
+        dir.path(),
+        "crates/platform/keyring/Cargo.toml",
+        "[package]\nname = \"platform_keyring\"\nversion = \"0.1.0\"\nedition = \"2024\"\n[features]\nextra = []\n",
     );
     write_file(
         dir.path(),
@@ -393,14 +418,135 @@ fn ui_no_features_svg_assets_win32_and_macos_invariants_reject_forbidden_items()
     );
     write_file(
         dir.path(),
-        "crates/ui/src/platform/windows/window.rs",
+        "crates/platform/desktop_window/src/windows/window.rs",
         "pub fn win() { let _ = (WS_EX_NOREDIRECTIONBITMAP, DwmFlush); }\n",
     );
     write_file(
         dir.path(),
-        "crates/ui/src/render/metal/renderer.rs",
+        "crates/platform/desktop_render/src/windows/dcomp.rs",
+        "pub fn dc() { let _ = (WS_EX_NOREDIRECTIONBITMAP, IDCompositionRectangleClip, SetClip); }\n",
+    );
+    write_file(
+        dir.path(),
+        "crates/platform/desktop_render/src/macos/renderer.rs",
         "pub fn mac() { let _ = presentAtTime; }\n",
     );
+    write_file(
+        dir.path(),
+        "crates/platform/desktop_window/src/macos/window.rs",
+        "pub fn mac_win() { let _ = CVDisplayLink; }\n",
+    );
     let err = audit::run(dir.path()).expect_err("ui/platform/svg invariants must fail");
-    assert!(matches!(err, AuditError::Violations { violations: 6 }));
+    assert!(matches!(err, AuditError::Violations { violations: 14 }));
+}
+
+#[test]
+fn os_sdk_boundary_forbids_os_sdks_outside_platform_and_llama_sys() {
+    let dir = minimal_clean_workspace();
+    write_file(
+        dir.path(),
+        "crates/platform/desktop_window/Cargo.toml",
+        concat!(
+            "[package]\n",
+            "name = \"platform_desktop_window\"\n",
+            "version = \"0.1.0\"\n",
+            "edition = \"2024\"\n",
+            "[target.'cfg(windows)'.dependencies]\n",
+            "windows = \"0.62\"\n",
+            "accesskit_windows = \"0.35\"\n",
+            "[target.'cfg(target_os = \"macos\")'.dependencies]\n",
+            "objc2-app-kit = \"0.3\"\n",
+            "accesskit_macos = \"0.27\"\n",
+            "[target.'cfg(target_os = \"linux\")'.dependencies]\n",
+            "accesskit_unix = \"0.24\"\n",
+            "calloop = \"0.14\"\n",
+            "calloop-wayland-source = \"0.4\"\n",
+            "libc = \"0.2\"\n",
+            "wayland-client = \"0.31\"\n",
+            "wayland-protocols = \"0.32\"\n",
+            "xkbcommon = \"0.9\"\n",
+        ),
+    );
+    write_file(
+        dir.path(),
+        "crates/platform/desktop_render/Cargo.toml",
+        concat!(
+            "[package]\n",
+            "name = \"platform_desktop_render\"\n",
+            "version = \"0.1.0\"\n",
+            "edition = \"2024\"\n",
+            "[target.'cfg(target_os = \"macos\")'.dependencies]\n",
+            "block2 = \"0.6\"\n",
+            "[target.'cfg(target_os = \"linux\")'.dependencies]\n",
+            "pollster = \"1.0\"\n",
+            "raw-window-handle = \"0.6\"\n",
+            "wgpu = \"31.0\"\n",
+        ),
+    );
+    write_file(
+        dir.path(),
+        "crates/platform/keyring/Cargo.toml",
+        "[package]\nname = \"platform_keyring\"\nversion = \"0.1.0\"\nedition = \"2024\"\n[dependencies]\nkeyring = \"4.2\"\n",
+    );
+    write_file(
+        dir.path(),
+        "crates/ai/llama_sys/Cargo.toml",
+        "[package]\nname = \"llama_sys\"\nversion = \"0.1.0\"\nedition = \"2024\"\n[dependencies]\nlibc = \"0.2\"\n",
+    );
+    write_file(
+        dir.path(),
+        "crates/ui/Cargo.toml",
+        "[package]\nname = \"ui\"\nversion = \"0.1.0\"\nedition = \"2024\"\n[dependencies]\naccesskit = \"0.25\"\nplatform_desktop_window = { workspace = true }\n",
+    );
+    audit::run(dir.path()).expect("platform crates and llama_sys are exempt");
+
+    write_file(
+        dir.path(),
+        "crates/ui/Cargo.toml",
+        concat!(
+            "[package]\n",
+            "name = \"ui\"\n",
+            "version = \"0.1.0\"\n",
+            "edition = \"2024\"\n",
+            "[dependencies]\n",
+            "windows = \"0.62\"\n",
+            "alias_cf = { package = \"core-foundation\", version = \"0.10\" }\n",
+            "multiline_objc = {\n",
+            "    package = \"objc2-foundation\",\n",
+            "    version = \"0.3\",\n",
+            "}\n",
+            "[dev-dependencies]\n",
+            "dispatch2 = \"0.3\"\n",
+            "[build-dependencies]\n",
+            "libc = \"0.2\"\n",
+        ),
+    );
+    write_file(
+        dir.path(),
+        "crates/foundation/transport/Cargo.toml",
+        concat!(
+            "[package]\n",
+            "name = \"transport\"\n",
+            "version = \"0.1.0\"\n",
+            "edition = \"2024\"\n",
+            "[target.'cfg(target_os = \"macos\")'.dependencies]\n",
+            "core-foundation-sys = \"0.8\"\n",
+            "[target.'cfg(windows)'.dev-dependencies.win_alias]\n",
+            "package = \"windows\"\n",
+            "[dependencies.keyring]\n",
+            "workspace = true\n",
+        ),
+    );
+    write_file(
+        dir.path(),
+        "crates/widget/Cargo.toml",
+        "[package]\nname = \"widget\"\nversion = \"0.1.0\"\nedition = \"2024\"\n[dependencies]\nwgpu = \"1.0\"\nraw-window-handle = \"0.6\"\npollster = \"1.0\"\n",
+    );
+    write_file(
+        dir.path(),
+        "xtask/Cargo.toml",
+        "[package]\nname = \"xtask\"\nversion = \"0.1.0\"\nedition = \"2024\"\n[dependencies]\nobjc2 = \"0.6\"\n",
+    );
+    let err = audit::run(dir.path()).expect_err("upper crates and xtask must reject OS SDK deps");
+    assert!(matches!(err, AuditError::Violations { violations: 12 }));
 }

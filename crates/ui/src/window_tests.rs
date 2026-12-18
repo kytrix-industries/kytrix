@@ -7,12 +7,6 @@ use std::{
 use accesskit::{Action, ActionData, ActionRequest, NodeId as A11yId, TreeId};
 use bytes::Bytes;
 
-#[cfg(target_os = "windows")]
-use crate::render::d3d12::renderer::D3d12Renderer as HeadlessRenderer;
-#[cfg(target_os = "macos")]
-use crate::render::metal::renderer::MetalRenderer as HeadlessRenderer;
-#[cfg(target_os = "linux")]
-use crate::render::wgpu_backend::WgpuRenderer as HeadlessRenderer;
 use crate::{
     a11y::to_a11y_id,
     animation::{Easing, PropertyKind, RepeatMode, TransitionCurve},
@@ -33,7 +27,9 @@ use crate::{
     },
     error::RenderError,
     event::{InputKind, KeyCode, KeyState, Modifiers, PointerButton, ScrollDelta, ScrollPhase},
-    headless::{HeadlessApp, HeadlessBackend, RenderStats, RgbaImage, dump_dom_nodes},
+    headless::{
+        HeadlessApp, HeadlessBackend, HeadlessRenderer, RenderStats, RgbaImage, dump_dom_nodes,
+    },
     interaction::{
         EventPhase, PopupAlign, PopupId, PopupKind, PopupPlacement, PopupSide, Propagation,
         RoutedEvent, emit_focus_diff, lca, reveal_node, route_scroll,
@@ -41,10 +37,7 @@ use crate::{
     kit::context::UiContext,
     math::{LogicalEdges, LogicalPoint, LogicalRect, LogicalSize, ScaleFactor, Vec2, px},
     reactive::ScopeId,
-    render::{
-        capacity::BackendMode,
-        types::{RenderDamage, RendererBackend},
-    },
+    render::types::{BackendMode, RenderDamage, RendererBackend},
     resources::{DecodedImage, ImageContent, ResourceId},
     scene::DisplayList,
     style::{
@@ -212,7 +205,7 @@ fn headless_app_software_lifecycle_and_invalid_ids() {
             LayoutStyle::default().size(px(8.0), px(8.0)),
             VisualStyle::default(),
             ImageContent::new(
-                ResourceId(1),
+                ResourceId { 0: 1 },
                 Arc::new(DecodedImage {
                     width: 2,
                     height: 2,
@@ -354,7 +347,7 @@ fn window_node_mutations_reparent_reorder_and_dead_node_guards() {
             ImageNodeId(10),
             LayoutStyle::default(),
             VisualStyle::default(),
-            ImageContent::new(ResourceId(50), Arc::clone(&img_dec)),
+            ImageContent::new(ResourceId { 0: 50 }, Arc::clone(&img_dec)),
         )
         .is_err()
     );
@@ -474,7 +467,7 @@ fn window_leaf_measurement_text_spans_and_animations() {
             ImageNodeId(99),
             LayoutStyle::default().height(px(8.0)),
             VisualStyle::default(),
-            ImageContent::new(ResourceId(99), zero_img),
+            ImageContent::new(ResourceId { 0: 99 }, zero_img),
         )
         .expect("zero_img");
     let sized_img_node = w
@@ -483,7 +476,7 @@ fn window_leaf_measurement_text_spans_and_animations() {
             ImageNodeId(100),
             LayoutStyle::default().size(px(12.0), px(12.0)),
             VisualStyle::default(),
-            ImageContent::new(ResourceId(51), Arc::clone(&img_dec)),
+            ImageContent::new(ResourceId { 0: 51 }, Arc::clone(&img_dec)),
         )
         .expect("sized_img");
     let measured = measure_leaf(
@@ -602,21 +595,21 @@ fn window_leaf_measurement_text_spans_and_animations() {
         ImageNodeId(11),
         LayoutStyle::default(),
         VisualStyle::default(),
-        ImageContent::new(ResourceId(51), img_dec_dup),
+        ImageContent::new(ResourceId { 0: 51 }, img_dec_dup),
     );
     let _ = w.create_image(
         root,
         ImageNodeId(12),
         LayoutStyle::default().width(px(8.0)),
         VisualStyle::default(),
-        ImageContent::new(ResourceId(51), Arc::clone(&img_dec)),
+        ImageContent::new(ResourceId { 0: 51 }, Arc::clone(&img_dec)),
     );
     let _ = w.create_image(
         root,
         ImageNodeId(13),
         LayoutStyle::default().height(px(8.0)),
         VisualStyle::default(),
-        ImageContent::new(ResourceId(51), img_dec),
+        ImageContent::new(ResourceId { 0: 51 }, img_dec),
     );
     w.flush_layout(&mut shaper);
 }
@@ -2136,4 +2129,136 @@ fn window_nested_modal_and_popover_input_isolation_and_editor_change_order() {
         *order.borrow(),
         vec![("change", "x".to_owned()), ("keydown", "x".to_owned())]
     );
+}
+
+#[test]
+fn window_accessors_brand_loader_focus_and_animation_queries() {
+    let mut app = App::new();
+    let wid = app.create_window(
+        "meta-title",
+        LogicalSize::new(px(320.0), px(240.0)),
+        ScaleFactor::ONE,
+    );
+    let w = app.window_mut(wid).expect("win");
+    assert_eq!(w.id(), wid);
+    assert_eq!(w.title(), "meta-title");
+    assert_eq!(w.frame_index(), 0);
+    let root = w.root();
+    let b1 = w
+        .create_box(
+            root,
+            LayoutStyle::default().size(px(40.0), px(20.0)),
+            VisualStyle::default().with_background(Color::hex(0xFF0000)),
+        )
+        .expect("b1");
+    let b2 = w
+        .create_box(
+            root,
+            LayoutStyle::default().size(px(40.0), px(20.0)),
+            VisualStyle::default().with_background(Color::hex(0x00FF00)),
+        )
+        .expect("b2");
+    assert_eq!(w.next_sibling(b1), Some(b2));
+    assert!(w.visual_style(b1).is_some());
+    assert!(w.is_same_or_ancestor(root, b1));
+    assert!(!w.is_same_or_ancestor(b1, b2));
+    assert!(!w.is_pointer_transparent(b1));
+    assert!(w.a11y_role(b1).is_none());
+    assert!(!w.is_popup_root(b1));
+
+    w.set_a11y(b1, accesskit::Role::Button, "Action", Some("Ready".into()));
+    assert_eq!(w.a11y_role(b1), Some(accesskit::Role::Button));
+    assert_eq!(w.a11y_label(b1), Some("Action"));
+    assert_eq!(w.a11y_value(b1), Some("Ready"));
+
+    w.set_tooltip(b1, Some("hint".into()));
+    assert_eq!(w.tooltip(b1), Some("hint"));
+    assert!(w.resolve_tooltip(b1).is_some());
+
+    let loader = w
+        .mount_brand_loader(root, LayoutStyle::default().size(px(24.0), px(24.0)))
+        .expect("loader");
+    assert!(w.is_alive(loader));
+
+    let chart_node = w
+        .create_chart(
+            root,
+            crate::tree::ChartNodeId(1),
+            LayoutStyle::default().size(px(40.0), px(40.0)),
+            VisualStyle::default(),
+            ChartContent::new(),
+        )
+        .expect("chart");
+    assert!(w.chart_content(chart_node).is_some());
+
+    let img_node = w
+        .create_image(
+            root,
+            crate::tree::ImageNodeId(1),
+            LayoutStyle::default().size(px(8.0), px(8.0)),
+            VisualStyle::default(),
+            ImageContent::new(
+                ResourceId { 0: 777 },
+                Arc::new(DecodedImage {
+                    width: 2,
+                    height: 2,
+                    pixels: Bytes::from_static(&[255; 16]),
+                }),
+            ),
+        )
+        .expect("img");
+    assert!(w.image_content(img_node).is_some());
+    assert_eq!(w.scroll_max_offset(root), LogicalPoint::ZERO);
+    assert!(w.pointer_capture().is_none());
+
+    w.set_focus_policy(b1, crate::tree::FocusPolicy::TabStop);
+    w.focus_node(b1, false);
+    assert_eq!(w.focused_node(), Some(b1));
+    assert!(w.blur_focus());
+    assert!(!w.blur_focus());
+    assert!(w.focused_node().is_none());
+
+    let anim_h = w.animate_scalar(
+        Some(b1),
+        PropertyKind::Opacity,
+        0.0,
+        1.0,
+        TransitionCurve::Timed {
+            duration_s: 0.5,
+            easing: Easing::Linear,
+            repeat: RepeatMode::Once,
+        },
+        0.0,
+    );
+    assert!(w.has_active_animations_for(b1));
+    assert!(w.animation_value(anim_h).is_some());
+    assert!(!w.is_animation_finished(anim_h));
+    w.cancel_animation(anim_h);
+    assert!(w.is_animation_finished(anim_h));
+    let _ = w.gpu_motion_slot(b1);
+    let _ = w.gpu_inherit_motion_slot(b1);
+
+    let mut headless = HeadlessApp::new(HeadlessBackend::Auto);
+    let hwid = headless
+        .create_window(
+            "hit-test",
+            LogicalSize::new(px(120.0), px(120.0)),
+            ScaleFactor::ONE,
+        )
+        .expect("hwid");
+    {
+        let hw = headless.window_mut(hwid).expect("hw");
+        let hr = hw.root();
+        let _hb = hw
+            .create_box(
+                hr,
+                LayoutStyle::default().size(px(50.0), px(50.0)),
+                VisualStyle::default().with_background(Color::hex(0x0000FF)),
+            )
+            .expect("hb");
+    }
+    let _ = headless.step_window(hwid, 16.0);
+    let hw = headless.window(hwid).expect("hw");
+    let _ = hw.hit_test(LogicalPoint::new(px(10.0), px(10.0)));
+    let _ = hw.last_a11y_update_nodes();
 }

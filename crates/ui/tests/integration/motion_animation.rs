@@ -3,7 +3,7 @@ use std::{cell::Cell, rc::Rc};
 use ui::{
     animation::{
         AnalyticSpring, AnimationTimeline, Easing, GpuMotionSlot, MotionTable, NodeMotionSnapshot,
-        PropertyKind, RepeatMode, SpringConfig, TransitionCurve,
+        PropertyKind, RepeatMode, SpringConfig, TransitionCurve, compose_with_parent,
     },
     app::{App, Window},
     color::Color,
@@ -99,7 +99,7 @@ fn spring_motion_table_slots_state_styles_and_hidden_spinner_idle() {
         false,
     );
     let slot = GpuMotionSlot::IDENTITY;
-    assert_eq!(slot.compose_with_parent(slot), slot);
+    assert_eq!(compose_with_parent(slot, slot), slot);
 
     let mut headless = HeadlessApp::new(HeadlessBackend::Auto);
     let wid = headless

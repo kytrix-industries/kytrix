@@ -3,13 +3,14 @@ use std::sync::LazyLock;
 use ahash::AHashMap;
 use etagere::{AtlasAllocator, size2};
 use parley::FontData;
+use platform_desktop_render::color::premultiply_linear_srgba8;
 use swash::{
     FontRef,
     scale::{Render, ScaleContext, Source, StrikeWith, image::Content},
     zeno::{Angle, Format, Transform, Vector},
 };
 
-use crate::{math::fin_f32, resources::premultiply_linear_srgba8, text::shaper::FontKey};
+use crate::{math::fin_f32, text::shaper::FontKey};
 
 static DARKEN_LUT: LazyLock<[u8; 256]> = LazyLock::new(|| {
     std::array::from_fn(|i| match i {
@@ -355,5 +356,57 @@ impl GlyphAtlas {
             bearing_y: by,
             epoch,
         })
+    }
+}
+
+impl platform_desktop_render::packet::AtlasSource for GlyphAtlas {
+    fn current_seq(&self) -> u64 {
+        GlyphAtlas::current_seq(self)
+    }
+
+    fn page_size(&self) -> u16 {
+        GlyphAtlas::page_size(self)
+    }
+
+    fn page_count(&self) -> usize {
+        GlyphAtlas::page_count(self)
+    }
+
+    fn page_ref(&self, page: u16) -> Option<platform_desktop_render::packet::AtlasPageRef<'_>> {
+        let (kind, size, epoch, revision, pixels) = self.page_info(page)?;
+        Some(platform_desktop_render::packet::AtlasPageRef {
+            kind: match kind {
+                AtlasKind::Mask => platform_desktop_render::packet::AtlasKind::Mask,
+                AtlasKind::Color => platform_desktop_render::packet::AtlasKind::Color,
+            },
+            size,
+            epoch,
+            revision,
+            pixels,
+        })
+    }
+
+    fn page_used_height(&self, page: u16) -> Option<u16> {
+        GlyphAtlas::page_used_height(self, page)
+    }
+
+    fn for_each_dirty_rect_since(
+        &self,
+        after_seq: u64,
+        f: &mut dyn FnMut(platform_desktop_render::packet::AtlasDirtyRectRef<'_>),
+    ) -> Option<()> {
+        let dirty = self.dirty_since(after_seq)?;
+        for r in dirty {
+            f(platform_desktop_render::packet::AtlasDirtyRectRef {
+                page: r.page,
+                epoch: r.epoch,
+                x: r.x,
+                y: r.y,
+                width: r.width,
+                height: r.height,
+                pixels: &r.pixels,
+            });
+        }
+        Some(())
     }
 }

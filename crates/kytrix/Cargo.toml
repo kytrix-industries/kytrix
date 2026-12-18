@@ -35,6 +35,7 @@ market_model = { workspace = true }
 market_runtime = { workspace = true }
 nucleo = { workspace = true }
 parking_lot = { workspace = true }
+platform_process = { workspace = true }
 resvg = { workspace = true }
 semver = { workspace = true }
 smallvec = { workspace = true }

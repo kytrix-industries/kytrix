@@ -4,16 +4,17 @@ use ahash::AHashMap;
 use bytes::Bytes;
 use image::{ImageDecoder, ImageReader, metadata::Orientation};
 use moxcms::{ColorProfile, Layout as CmsLayout, TransformOptions};
+use platform_desktop_render::color::premultiply_linear_srgba8;
 use resvg::{tiny_skia, usvg};
 use sha2::{Digest, Sha256};
 
 use crate::{
-    color::{Color, linear_to_srgb_u8, srgb_f32_to_linear, srgb_u8_to_linear},
+    color::{Color, linear_to_srgb_u8, srgb_f32_to_linear},
     error::ResourceError,
 };
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub struct ResourceId(pub u32);
+pub type ResourceId = platform_desktop_render::packet::ResourceId;
+pub type DecodedImage = platform_desktop_render::packet::DecodedImage;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum ImageFit {
@@ -47,45 +48,6 @@ impl ImageContent {
     pub const fn with_tint(mut self, tint: Color) -> Self {
         self.tint = tint;
         self
-    }
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct DecodedImage {
-    pub width: u32,
-    pub height: u32,
-    pub pixels: Bytes,
-}
-
-impl DecodedImage {
-    fn checked(width: u32, height: u32, pixels: Bytes) -> Self {
-        let ok = (width as usize)
-            .checked_mul(height as usize)
-            .and_then(|n| n.checked_mul(4))
-            == Some(pixels.len());
-        if ok {
-            Self {
-                width,
-                height,
-                pixels,
-            }
-        } else {
-            Self {
-                width: 0,
-                height: 0,
-                pixels: Bytes::new(),
-            }
-        }
-    }
-    pub fn from_srgb_rgba8(width: u32, height: u32, mut rgba: Vec<u8>) -> Self {
-        premultiply_linear_srgba8(&mut rgba);
-        Self::checked(width, height, Bytes::from(rgba))
-    }
-    pub fn from_linear_premul_srgba8(width: u32, height: u32, pixels: Bytes) -> Self {
-        Self::checked(width, height, pixels)
-    }
-    pub fn byte_len(&self) -> usize {
-        self.pixels.len()
     }
 }
 
@@ -132,20 +94,6 @@ pub fn decode_image_bytes(bytes: &[u8]) -> Result<DecodedImage, ResourceError> {
         height,
         pixels: Bytes::from(raw),
     })
-}
-
-pub(crate) fn premultiply_linear_srgba8(rgba: &mut [u8]) {
-    for p in rgba.as_chunks_mut::<4>().0 {
-        let a = p[3];
-        if a == 0 {
-            p[..3].fill(0);
-        } else if a < 255 {
-            let af = a as f32 / 255.0;
-            p[0] = linear_to_srgb_u8(srgb_u8_to_linear(p[0]) * af);
-            p[1] = linear_to_srgb_u8(srgb_u8_to_linear(p[1]) * af);
-            p[2] = linear_to_srgb_u8(srgb_u8_to_linear(p[2]) * af);
-        }
-    }
 }
 
 pub(crate) fn srgb_premul_to_linear_premul_srgba8(rgba: &mut [u8]) {
@@ -308,7 +256,9 @@ impl ResourceManager {
         if let Some(&id) = self.hash_index.get(&hash) {
             return Ok((id, false));
         }
-        let id = ResourceId(self.entries.len() as u32);
+        let id = ResourceId {
+            0: self.entries.len() as u32,
+        };
         self.entries.push(make()?);
         self.hash_index.insert(hash, id);
         Ok((id, true))

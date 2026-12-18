@@ -184,7 +184,7 @@ jobs:
           workspaces: "."
           key: ci-${{ matrix.job }}-cov
 
-      - name: Scheme A coverage gate (all 16 baseline crates)
+      - name: Scheme A coverage gate (all 18 baseline crates)
         env:
           AWS_LC_SYS_PREBUILT_NASM: ${{ matrix.job == 'windows-x64' && '1' || '0' }}
         run: cargo xtask coverage

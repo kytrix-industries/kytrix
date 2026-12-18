@@ -757,62 +757,46 @@ fn default_system_proxy_resolve_and_fingerprint() {
     let _ = real.resolve(&url);
 }
 
-#[cfg(windows)]
 #[test]
-fn windows_winhttp_mock_and_ffi_take_pwstr() {
-    use windows::{
-        Win32::System::Memory::{GMEM_FIXED, GlobalAlloc},
-        core::PWSTR,
-    };
+fn os_system_proxy_winhttp_and_env_mock() {
+    use platform_proxy::api::{SystemProxySource, WinHttpProxyConfig};
 
-    use crate::proxy::{
-        os_windows::{
-            WinHttpBackend, WinHttpProxyConfig, WindowsSystemProxy, build_winhttp_config,
-        },
-        os_windows_ffi::take_pwstr,
-    };
+    use crate::proxy::system::OsSystemProxy;
 
-    struct MockWinHttpBackend {
+    const TEST_ENV_KEYS: &[&str] = &[
+        "HTTP_PROXY",
+        "HTTPS_PROXY",
+        "ALL_PROXY",
+        "NO_PROXY",
+        "http_proxy",
+        "https_proxy",
+        "all_proxy",
+        "no_proxy",
+        "SOCKS_SERVER",
+    ];
+
+    struct MockSystemProxySource {
         cfg: Option<WinHttpProxyConfig>,
         env: AHashMap<String, String>,
     }
 
-    impl WinHttpBackend for MockWinHttpBackend {
-        fn query_ie_proxy_config(&self) -> Option<WinHttpProxyConfig> {
+    impl SystemProxySource for MockSystemProxySource {
+        fn query_winhttp_ie_config(&self) -> Option<WinHttpProxyConfig> {
             self.cfg.clone()
         }
 
-        fn get_env(&self, key: &str) -> Option<String> {
+        fn env_var(&self, key: &str) -> Option<String> {
             self.env.get(key).cloned()
+        }
+
+        fn fingerprint_env_keys(&self) -> &'static [&'static str] {
+            TEST_ENV_KEYS
         }
     }
 
     let url = Url::parse("https://example.com/").unwrap();
 
-    assert!(build_winhttp_config(false, false, None, None, None).is_none());
-    let built = build_winhttp_config(
-        true,
-        true,
-        Some("http://pac".to_owned()),
-        Some("127.0.0.1:8080".to_owned()),
-        Some("localhost".to_owned()),
-    )
-    .unwrap();
-    assert!(built.auto_detect);
-    assert_eq!(built.auto_config_url.as_deref(), Some("http://pac"));
-    assert_eq!(built.proxy.as_deref(), Some("127.0.0.1:8080"));
-    assert_eq!(built.proxy_bypass.as_deref(), Some("localhost"));
-
-    assert_eq!(take_pwstr(PWSTR::null()), None);
-    let wide: Vec<u16> = "127.0.0.1:8080\0".encode_utf16().collect();
-    let mem = unsafe { GlobalAlloc(GMEM_FIXED, wide.len() * 2) }.unwrap();
-    unsafe {
-        std::ptr::copy_nonoverlapping(wide.as_ptr(), mem.0.cast::<u16>(), wide.len());
-    }
-    let decoded = take_pwstr(PWSTR(mem.0.cast::<u16>()));
-    assert_eq!(decoded.as_deref(), Some("127.0.0.1:8080"));
-
-    let manual = WindowsSystemProxy::with_backend(MockWinHttpBackend {
+    let manual = OsSystemProxy::with_source(MockSystemProxySource {
         cfg: Some(WinHttpProxyConfig {
             auto_detect: false,
             auto_config_url: None,
@@ -832,7 +816,7 @@ fn windows_winhttp_mock_and_ffi_take_pwstr() {
         ResolvedProxy::Direct
     );
 
-    let manual_other_port = WindowsSystemProxy::with_backend(MockWinHttpBackend {
+    let manual_other_port = OsSystemProxy::with_source(MockSystemProxySource {
         cfg: Some(WinHttpProxyConfig {
             auto_detect: false,
             auto_config_url: None,
@@ -843,7 +827,7 @@ fn windows_winhttp_mock_and_ffi_take_pwstr() {
     });
     assert_ne!(manual.fingerprint(), manual_other_port.fingerprint());
 
-    let whitespace_proxy_env_fallback = WindowsSystemProxy::with_backend(MockWinHttpBackend {
+    let whitespace_proxy_env_fallback = OsSystemProxy::with_source(MockSystemProxySource {
         cfg: Some(WinHttpProxyConfig {
             auto_detect: false,
             auto_config_url: None,
@@ -863,7 +847,7 @@ fn windows_winhttp_mock_and_ffi_take_pwstr() {
         Some("http://127.0.0.1:9001")
     );
 
-    let env_fallback = WindowsSystemProxy::with_backend(MockWinHttpBackend {
+    let env_fallback = OsSystemProxy::with_source(MockSystemProxySource {
         cfg: None,
         env: [("HTTPS_PROXY".to_owned(), "127.0.0.1:9000".to_owned())]
             .into_iter()
@@ -878,7 +862,7 @@ fn windows_winhttp_mock_and_ffi_take_pwstr() {
         Some("http://127.0.0.1:9000")
     );
 
-    let env_bad = WindowsSystemProxy::with_backend(MockWinHttpBackend {
+    let env_bad = OsSystemProxy::with_source(MockSystemProxySource {
         cfg: None,
         env: [("HTTPS_PROXY".to_owned(), "ftp://bad:2121".to_owned())]
             .into_iter()
@@ -886,7 +870,7 @@ fn windows_winhttp_mock_and_ffi_take_pwstr() {
     });
     assert!(env_bad.resolve(&url).is_err());
 
-    let direct = WindowsSystemProxy::with_backend(MockWinHttpBackend {
+    let direct = OsSystemProxy::with_source(MockSystemProxySource {
         cfg: Some(WinHttpProxyConfig::default()),
         env: AHashMap::new(),
     });

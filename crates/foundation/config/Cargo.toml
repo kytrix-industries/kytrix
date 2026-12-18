@@ -9,9 +9,9 @@ ahash.workspace = true
 arc-swap.workspace = true
 dirs.workspace = true
 i18n.workspace = true
-keyring.workspace = true
 log.workspace = true
 parking_lot.workspace = true
+platform_keyring.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 smol_str = { workspace = true, features = ["serde"] }

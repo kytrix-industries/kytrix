@@ -1,13 +1,12 @@
 use std::sync::Arc;
 
-use bytemuck::{Pod, Zeroable};
+use platform_desktop_render::packet::FramePacket;
 
 use crate::{
     animation::{MotionTable, NodeMotionSnapshot},
     app::Window,
-    chart::{GpuChartGlow, TessellatedChart},
+    chart::GpuChartGlow,
     color::Color,
-    headless::RenderStats,
     kit::icon::{IconName, rasterize_icon},
     math::{Affine2D, CornerRadii, LogicalRect, Vec2, fin_f32, nn_f32, px, snap_hairline_px},
     resources::{DecodedImage, ImageFit, ResourceId},
@@ -19,159 +18,62 @@ use crate::{
     tree::{Hitbox, HitboxList, NodeId, NodeKind},
 };
 
-macro_rules! gpu_structs {
-    ($($name:ident { $($f:ident: $t:ty),* $(,)? })*) => {
-        $(#[repr(C)] #[derive(Clone, Copy, Debug, Default, PartialEq, Pod, Zeroable)] pub struct $name { $(pub $f: $t,)* })*
-    };
-}
+pub type GpuClipEntry = platform_desktop_render::packet::GpuClipEntry;
+pub type EffectQuad = platform_desktop_render::packet::EffectQuad;
+pub type BackdropBlurItem = platform_desktop_render::packet::BackdropBlurItem;
+pub type GpuAmbientBackdrop = platform_desktop_render::packet::GpuAmbientBackdrop;
+pub type TexQuad = platform_desktop_render::packet::TexQuad;
+pub type GpuBrandLoader = platform_desktop_render::packet::GpuBrandLoader;
+pub type TexSource = platform_desktop_render::packet::TexSource;
+pub type ChartDrawItem = platform_desktop_render::packet::ChartDrawItem;
+pub type RenderBatch = platform_desktop_render::packet::RenderBatch;
+#[cfg(test)]
+pub type BatchPlan = platform_desktop_render::packet::BatchPlan;
 
-gpu_structs! {
-    GpuClipEntry { rect: [f32; 4], radii: [f32; 4], parent: i32, motion_id: u32, pad: [u32; 2] }
-    EffectQuad { rect: [f32; 4], radii: [f32; 4], fills: [[f32; 4]; 2], border_shadow: [[f32; 4]; 2], metrics: [f32; 6], meta: [u32; 6] }
-    BackdropBlurItem { rect: [f32; 4], radii: [f32; 4], blur_px: f32, clip_id: u32, motion_id: u32, pad: u32 }
-    GpuAmbientBackdrop { base_color: [f32; 4], spot_color: [f32; 4], top_tint: [f32; 4], bottom_bounce: [f32; 4], spot_geom: [f32; 4], spot_curve: [f32; 4], frost_params: [f32; 4], rim_params: [f32; 4] }
-    TexQuad { rect: [f32; 4], uv: [f32; 4], color: [f32; 4], radii: [f32; 4], meta: [u32; 4] }
-    GpuBrandLoader { rect: [f32; 4], opacity: f32, clip_id: u32, motion_id: u32, variant: u32 }
-}
-
-const _: () = assert!(std::mem::size_of::<GpuBrandLoader>() == 32);
-
-impl GpuAmbientBackdrop {
-    pub fn from_style(backdrop: CanvasBackdrop, dpr: f32) -> Self {
-        let scale = fin_f32(dpr, 1.0).max(1.0);
-        let sp = backdrop.spotlight;
-        let fr = backdrop.frost;
-        let bounce_rgb = fr.bottom_bounce.to_premul_linear();
-        let bounce_gain = nn_f32(fr.bottom_bounce_intensity).min(4.0);
-        Self {
-            base_color: backdrop.base.to_premul_linear(),
-            spot_color: sp.color.to_premul_linear(),
-            top_tint: fr.top_tint.to_premul_linear(),
-            bottom_bounce: [
-                bounce_rgb[0] * bounce_gain,
-                bounce_rgb[1] * bounce_gain,
-                bounce_rgb[2] * bounce_gain,
-                nn_f32(fr.bottom_arch).min(1.0),
-            ],
-            spot_geom: [
-                fin_f32(sp.origin_norm.x, 0.5),
-                fin_f32(sp.origin_norm.y, 0.0),
-                1.0 / fin_f32(sp.spread_norm.x, 1.0).max(0.05),
-                1.0 / fin_f32(sp.spread_norm.y, 1.0).max(0.05),
-            ],
-            spot_curve: [
-                nn_f32(sp.core_intensity).min(2.0),
-                nn_f32(sp.glow_intensity).min(2.0),
-                fin_f32(sp.falloff_power, 1.6).clamp(0.25, 8.0),
-                scale,
-            ],
-            frost_params: [
-                nn_f32(fr.top_height.0) * scale,
-                nn_f32(fr.bottom_height.0) * scale,
-                nn_f32(fr.top_diffusion).min(2.0),
-                nn_f32(fr.grain).min(0.15),
-            ],
-            rim_params: [
-                nn_f32(fr.top_rim).min(2.0),
-                nn_f32(fr.bottom_rim).min(2.0),
-                fin_f32(fr.rim_width.0, 1.8).max(0.5) * scale,
-                0.0,
-            ],
-        }
+pub(crate) fn ambient_backdrop_from_style(
+    backdrop: CanvasBackdrop,
+    dpr: f32,
+) -> GpuAmbientBackdrop {
+    let scale = fin_f32(dpr, 1.0).max(1.0);
+    let sp = backdrop.spotlight;
+    let fr = backdrop.frost;
+    let bounce_rgb = fr.bottom_bounce.to_premul_linear();
+    let bounce_gain = nn_f32(fr.bottom_bounce_intensity).min(4.0);
+    GpuAmbientBackdrop {
+        base_color: backdrop.base.to_premul_linear(),
+        spot_color: sp.color.to_premul_linear(),
+        top_tint: fr.top_tint.to_premul_linear(),
+        bottom_bounce: [
+            bounce_rgb[0] * bounce_gain,
+            bounce_rgb[1] * bounce_gain,
+            bounce_rgb[2] * bounce_gain,
+            nn_f32(fr.bottom_arch).min(1.0),
+        ],
+        spot_geom: [
+            fin_f32(sp.origin_norm.x, 0.5),
+            fin_f32(sp.origin_norm.y, 0.0),
+            1.0 / fin_f32(sp.spread_norm.x, 1.0).max(0.05),
+            1.0 / fin_f32(sp.spread_norm.y, 1.0).max(0.05),
+        ],
+        spot_curve: [
+            nn_f32(sp.core_intensity).min(2.0),
+            nn_f32(sp.glow_intensity).min(2.0),
+            fin_f32(sp.falloff_power, 1.6).clamp(0.25, 8.0),
+            scale,
+        ],
+        frost_params: [
+            nn_f32(fr.top_height.0) * scale,
+            nn_f32(fr.bottom_height.0) * scale,
+            nn_f32(fr.top_diffusion).min(2.0),
+            nn_f32(fr.grain).min(0.15),
+        ],
+        rim_params: [
+            nn_f32(fr.top_rim).min(2.0),
+            nn_f32(fr.bottom_rim).min(2.0),
+            fin_f32(fr.rim_width.0, 1.8).max(0.5) * scale,
+            0.0,
+        ],
     }
-}
-
-impl EffectQuad {
-    pub fn solid(rect: [f32; 4], radii: [f32; 4], color: [f32; 4], clip_id: u32, mid: u32) -> Self {
-        Self {
-            rect,
-            radii,
-            fills: [color, [0.0; 4]],
-            meta: [0, clip_id, mid, 0, 0, 0],
-            ..Default::default()
-        }
-    }
-    pub const fn flags(self) -> u32 {
-        self.meta[3]
-    }
-}
-
-impl TexQuad {
-    pub const MODE_MASK: u32 = 0;
-    pub const MODE_COLOR: u32 = 1;
-    pub const MODE_IMAGE: u32 = 2;
-
-    pub fn glyph(
-        pos: [f32; 2],
-        uv_px: [u16; 4],
-        atlas_sz: f32,
-        color: [f32; 4],
-        clip_id: u32,
-        motion_id: u32,
-        is_color: bool,
-    ) -> Self {
-        let inv = 1.0 / atlas_sz.max(1.0);
-        let [ax, ay, aw, ah] = uv_px.map(f32::from);
-        Self {
-            rect: [pos[0], pos[1], aw, ah],
-            uv: [ax * inv, ay * inv, (ax + aw) * inv, (ay + ah) * inv],
-            color,
-            radii: [0.0; 4],
-            meta: [
-                clip_id,
-                motion_id,
-                if is_color {
-                    Self::MODE_COLOR
-                } else {
-                    Self::MODE_MASK
-                },
-                0,
-            ],
-        }
-    }
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum TexSource {
-    Atlas(u16),
-    Image(u32),
-}
-
-#[derive(Clone, Debug)]
-pub struct ChartDrawItem {
-    pub clip_id: u32,
-    pub motion_id: u32,
-    pub tess: Arc<TessellatedChart>,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub enum RenderBatch {
-    Quads {
-        start: u32,
-        count: u32,
-    },
-    TexQuads {
-        start: u32,
-        count: u32,
-        source: TexSource,
-    },
-    Chart(u32),
-    ChartGlows {
-        start: u32,
-        count: u32,
-    },
-    BackdropBlur(u32),
-    BrandLoaders {
-        start: u32,
-        count: u32,
-    },
-    PushLayer {
-        bounds: [f32; 4],
-        opacity: f32,
-        clip_id: u32,
-        motion_id: u32,
-    },
-    PopLayer,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -341,305 +243,27 @@ impl DisplayList {
     pub fn pop_layer(&mut self) {
         self.items.push(RenderBatch::PopLayer);
     }
-}
 
-#[derive(Clone, Debug)]
-struct TileGrid<T> {
-    heads: [u32; 64],
-    nodes: Vec<(T, u32)>,
-    mask: u64,
-}
-
-impl<T: Copy> Default for TileGrid<T> {
-    fn default() -> Self {
-        Self {
-            heads: [u32::MAX; 64],
-            nodes: Vec::new(),
-            mask: 0,
+    pub(crate) fn to_frame_packet<'a>(&'a self, motion: &'a MotionTable) -> FramePacket<'a> {
+        FramePacket {
+            viewport_px: self.viewport_px,
+            clear_color_linear: self.clear_color.to_premul_linear(),
+            generation: self.generation,
+            ambient_backdrop: self.ambient_backdrop,
+            clips: &self.clips,
+            quads: &self.quads,
+            tex_quads: &self.tex_quads,
+            charts: &self.charts,
+            chart_glows: &self.chart_glows,
+            images: &self.images,
+            backdrop_blurs: &self.backdrop_blurs,
+            brand_loaders: &self.brand_loaders,
+            items: &self.items,
+            motion_slots: motion.slots(),
+            motion_affine_animated: motion.affine_animated_flags(),
+            motion_generation: motion.generation(),
         }
     }
-}
-
-impl<T: Copy> TileGrid<T> {
-    fn clear(&mut self) {
-        let mut bits = self.mask;
-        while bits != 0 {
-            self.heads[bits.trailing_zeros() as usize] = u32::MAX;
-            bits &= bits - 1;
-        }
-        self.nodes.clear();
-        self.mask = 0;
-    }
-    fn push(&mut self, mask: u64, val: T) {
-        let mut bits = mask;
-        while bits != 0 {
-            let t = bits.trailing_zeros() as usize;
-            bits &= bits - 1;
-            let idx = self.nodes.len() as u32;
-            self.nodes.push((val, self.heads[t]));
-            self.heads[t] = idx;
-        }
-        self.mask |= mask;
-    }
-    fn any(&self, mask: u64, mut f: impl FnMut(T) -> bool) -> bool {
-        let mut bits = self.mask & mask;
-        while bits != 0 {
-            let mut cur = self.heads[bits.trailing_zeros() as usize];
-            bits &= bits - 1;
-            while cur != u32::MAX {
-                let (v, next) = self.nodes[cur as usize];
-                if f(v) {
-                    return true;
-                }
-                cur = next;
-            }
-        }
-        false
-    }
-}
-
-type BatchScratch = (
-    Vec<EffectQuad>,
-    Vec<(TexSource, Vec<TexQuad>)>,
-    TileGrid<([f32; 4], TexSource)>,
-);
-
-#[derive(Clone, Debug, Default)]
-pub struct BatchPlan {
-    pub quads: Vec<EffectQuad>,
-    pub tex_quads: Vec<TexQuad>,
-    pub batches: Vec<RenderBatch>,
-    pub draw_call_count: usize,
-    scratch: BatchScratch,
-}
-
-impl BatchPlan {
-    pub fn rebuild(&mut self, dl: &DisplayList, motion: Option<&MotionTable>) {
-        self.quads.clear();
-        self.tex_quads.clear();
-        self.batches.clear();
-        self.draw_call_count = 0;
-        let (inv_w, inv_h) = (
-            8.0 / dl.viewport_px[0].max(1) as f32,
-            8.0 / dl.viewport_px[1].max(1) as f32,
-        );
-        let mut sc = std::mem::take(&mut self.scratch);
-        sc.0.reserve(dl.quads.len());
-        sc.2.nodes.reserve(dl.items.len());
-        fn push_vec<T>(dst: &mut Vec<T>, src: &mut Vec<T>) {
-            if dst.is_empty() {
-                std::mem::swap(dst, src);
-            } else {
-                dst.append(src);
-            }
-        }
-        let flush = |p: &mut Self, sc: &mut BatchScratch| {
-            if !sc.0.is_empty() {
-                p.batches.push(RenderBatch::Quads {
-                    start: p.quads.len() as u32,
-                    count: sc.0.len() as u32,
-                });
-                push_vec(&mut p.quads, &mut sc.0);
-                p.draw_call_count += 1;
-            }
-            for (source, mut qs) in sc.1.drain(..) {
-                p.batches.push(RenderBatch::TexQuads {
-                    start: p.tex_quads.len() as u32,
-                    count: qs.len() as u32,
-                    source,
-                });
-                push_vec(&mut p.tex_quads, &mut qs);
-                p.draw_call_count += 1;
-            }
-            sc.2.clear();
-        };
-        for &item in &dl.items {
-            match item {
-                RenderBatch::Quads { start, count } => {
-                    for &q in &dl.quads[start as usize..(start + count) as usize] {
-                        if motion.is_some_and(|m| m.is_affine_animated(q.meta[2])) {
-                            if !sc.1.is_empty() {
-                                flush(self, &mut sc);
-                            }
-                            sc.0.push(q);
-                            continue;
-                        }
-                        if sc.2.mask != 0 {
-                            let pad = if q.flags() == 0 {
-                                1.0
-                            } else {
-                                (nn_f32(q.metrics[1]) * 2.5
-                                    + fin_f32(q.metrics[2], 0.0).abs()
-                                    + fin_f32(q.metrics[4], 0.0)
-                                        .abs()
-                                        .max(fin_f32(q.metrics[5], 0.0).abs())
-                                    + 2.0)
-                                    .max(2.0)
-                            };
-                            let r = xf_rect(
-                                [
-                                    q.rect[0] - pad,
-                                    q.rect[1] - pad,
-                                    q.rect[2] + pad * 2.0,
-                                    q.rect[3] + pad * 2.0,
-                                ],
-                                q.meta[2],
-                                motion,
-                            );
-                            if sc
-                                .2
-                                .any(tile_mask(r, inv_w, inv_h), |(g, _)| overlaps(g, r))
-                            {
-                                flush(self, &mut sc);
-                            }
-                        }
-                        sc.0.push(q);
-                    }
-                }
-                RenderBatch::TexQuads {
-                    start,
-                    count,
-                    source,
-                } => {
-                    let sl = &dl.tex_quads[start as usize..(start + count) as usize];
-                    if motion.is_some_and(|m| sl.iter().any(|q| m.is_affine_animated(q.meta[1]))) {
-                        flush(self, &mut sc);
-                        let s0 = self.tex_quads.len() as u32;
-                        self.tex_quads.extend_from_slice(sl);
-                        self.batches.push(RenderBatch::TexQuads {
-                            start: s0,
-                            count: sl.len() as u32,
-                            source,
-                        });
-                        self.draw_call_count += 1;
-                        continue;
-                    }
-                    let Some(r) = tex_bounds(sl, motion) else {
-                        continue;
-                    };
-                    let m = tile_mask(r, inv_w, inv_h);
-                    if (sc.1.len() > 1 || (sc.1.len() == 1 && sc.1[0].0 != source))
-                        && sc.2.any(m, |(g, s)| s != source && overlaps(g, r))
-                    {
-                        flush(self, &mut sc);
-                    }
-                    sc.2.push(m, (r, source));
-                    if let Some((_, q)) = sc.1.iter_mut().find(|(s, _)| *s == source) {
-                        q.extend_from_slice(sl);
-                    } else {
-                        let mut v = Vec::with_capacity(if sc.1.is_empty() {
-                            dl.tex_quads.len()
-                        } else {
-                            sl.len()
-                        });
-                        v.extend_from_slice(sl);
-                        sc.1.push((source, v));
-                    }
-                }
-                other => {
-                    flush(self, &mut sc);
-                    self.batches.push(other);
-                    self.draw_call_count +=
-                        usize::from(!matches!(other, RenderBatch::PushLayer { .. }));
-                }
-            }
-        }
-        flush(self, &mut sc);
-        self.scratch = sc;
-    }
-
-    pub(crate) fn stats(
-        &self,
-        chart_triangles: usize,
-        atlas_upload_bytes: u64,
-        frame_time_us: u64,
-        backend_name: &'static str,
-    ) -> RenderStats {
-        let solid_quads = self.quads.iter().filter(|q| q.flags() == 0).count();
-        let glyph_quads = self
-            .tex_quads
-            .iter()
-            .filter(|q| q.meta[2] < TexQuad::MODE_IMAGE)
-            .count();
-        RenderStats {
-            draw_calls: self.draw_call_count,
-            solid_quads,
-            effect_quads: self.quads.len() - solid_quads,
-            glyph_quads,
-            chart_triangles,
-            atlas_upload_bytes,
-            frame_time_us,
-            backend_name,
-            skipped: false,
-        }
-    }
-}
-
-#[inline(always)]
-fn overlaps(a: [f32; 4], b: [f32; 4]) -> bool {
-    a[0] < b[0] + b[2] && a[0] + a[2] > b[0] && a[1] < b[1] + b[3] && a[1] + a[3] > b[1]
-}
-
-fn tex_bounds(sl: &[TexQuad], m: Option<&MotionTable>) -> Option<[f32; 4]> {
-    if sl.is_empty() {
-        return None;
-    }
-    let mut tb = [
-        f32::INFINITY,
-        f32::INFINITY,
-        f32::NEG_INFINITY,
-        f32::NEG_INFINITY,
-    ];
-    for g in sl {
-        let tr = xf_rect(g.rect, g.meta[1], m);
-        tb = [
-            tb[0].min(tr[0]),
-            tb[1].min(tr[1]),
-            tb[2].max(tr[0] + tr[2]),
-            tb[3].max(tr[1] + tr[3]),
-        ];
-    }
-    (tb[0].is_finite() && tb[1].is_finite()).then_some([
-        tb[0],
-        tb[1],
-        (tb[2] - tb[0]).max(0.0),
-        (tb[3] - tb[1]).max(0.0),
-    ])
-}
-
-#[inline(always)]
-fn xf_rect(rect: [f32; 4], mid: u32, motion: Option<&MotionTable>) -> [f32; 4] {
-    if mid == 0 {
-        return rect;
-    }
-    let Some(t) = motion else {
-        return rect;
-    };
-    let aff = t.get(mid).affine();
-    if aff.is_identity() {
-        return rect;
-    }
-    let r = aff.transform_rect(lrect(rect));
-    [r.origin.x.0, r.origin.y.0, r.size.width.0, r.size.height.0]
-}
-
-#[inline(always)]
-fn tile_mask(r: [f32; 4], inv_w: f32, inv_h: f32) -> u64 {
-    if r[2] <= 0.0 || r[3] <= 0.0 {
-        return 0;
-    }
-    if !r.iter().all(|v| v.is_finite()) {
-        return u64::MAX;
-    }
-    let cl = |v: f32| (v.floor() as i32).clamp(0, 7) as u32;
-    let (x0, x1, y0, y1) = (
-        cl(r[0] * inv_w),
-        cl((r[0] + r[2]) * inv_w),
-        cl(r[1] * inv_h),
-        cl((r[1] + r[3]) * inv_h),
-    );
-    let row = ((1u64 << (x1 - x0 + 1)) - 1) << x0;
-    (y0..=y1).fold(0u64, |m, y| m | (row << (y * 8)))
 }
 
 #[inline]
@@ -694,8 +318,7 @@ pub(crate) fn paint_scene(
         w.canvas_backdrop().copied(),
     );
     w.display_list_mut().reset(vp, clear_color);
-    w.display_list_mut().ambient_backdrop =
-        backdrop.map(|b| GpuAmbientBackdrop::from_style(b, dpr));
+    w.display_list_mut().ambient_backdrop = backdrop.map(|b| ambient_backdrop_from_style(b, dpr));
     w.hitboxes_mut().clear();
     w.motion_mut().clear();
     Painter {

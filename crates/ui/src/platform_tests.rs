@@ -27,11 +27,6 @@ use crate::{
     math::{LogicalPoint, LogicalSize, ScaleFactor, px},
     platform::{
         host::{is_allowed_external_url, open_external_url, open_external_url_cmd},
-        host_ffi::real_spawn_detached,
-        scroll::{
-            WIN32_WHEEL_PAGESCROLL, normalize_macos_wheel, normalize_wayland_axis,
-            normalize_win32_wheel,
-        },
         types::{ChromeLayout, Clipboard, PlatformHost},
     },
     reactive::ReactiveRuntime,
@@ -268,23 +263,8 @@ impl WindowDelegate for CmdMockDelegate {
 }
 
 #[test]
-fn scroll_normalization_external_url_and_dispatcher() {
+fn external_url_dispatcher_and_error_conversions() {
     let isolation = HostIsolationGuard::enter();
-
-    assert_eq!(normalize_win32_wheel(false, 0, 3, 3), None);
-    assert_eq!(normalize_win32_wheel(true, 120, 3, 0), None);
-    assert!(normalize_win32_wheel(true, 120, 3, WIN32_WHEEL_PAGESCROLL).is_some());
-    assert!(normalize_win32_wheel(true, 120, 3, 3).is_some());
-    assert_eq!(normalize_win32_wheel(false, 120, 0, 3), None);
-    assert!(normalize_win32_wheel(false, 120, WIN32_WHEEL_PAGESCROLL, 3).is_some());
-    assert!(normalize_win32_wheel(false, 120, 3, 3).is_some());
-    assert_eq!(normalize_macos_wheel(false, 0.0, 0.0), None);
-    assert!(normalize_macos_wheel(true, 1.0, 2.0).is_some());
-    assert!(normalize_macos_wheel(false, 1.0, 0.0).is_some());
-    assert_eq!(normalize_wayland_axis(true, 0.0), None);
-    assert!(normalize_wayland_axis(true, 4.0).is_some());
-    assert!(normalize_wayland_axis(false, 4.0).is_some());
-    assert_eq!(normalize_wayland_axis(false, f64::NAN), None);
 
     assert!(!is_allowed_external_url(""));
     assert!(!is_allowed_external_url("   "));
@@ -294,7 +274,6 @@ fn scroll_normalization_external_url_and_dispatcher() {
     assert!(is_allowed_external_url("https://example.invalid"));
 
     let (expected_prog, expected_args) = open_external_url_cmd("https://example.invalid");
-    real_spawn_detached("__kytrix_nonexistent_cmd__", &[]);
     open_external_url("");
     assert!(isolation.take_captured_spawns().is_empty());
     open_external_url("https://example.invalid");
@@ -307,6 +286,22 @@ fn scroll_normalization_external_url_and_dispatcher() {
             .iter()
             .map(|s| (*s).to_owned())
             .collect::<Vec<_>>()
+    );
+
+    let clip_err = PlatformError::from(platform_clipboard::error::ClipboardError(
+        SmolStr::new_static("c"),
+    ));
+    assert_eq!(clip_err, PlatformError::Clipboard(SmolStr::new_static("c")));
+    let init_err = PlatformError::from(platform_desktop_window::error::WindowError::Init(
+        SmolStr::new_static("i"),
+    ));
+    assert_eq!(init_err, PlatformError::Init(SmolStr::new_static("i")));
+    let win_err = PlatformError::from(platform_desktop_window::error::WindowError::WindowCreate(
+        SmolStr::new_static("w"),
+    ));
+    assert_eq!(
+        win_err,
+        PlatformError::WindowCreate(SmolStr::new_static("w"))
     );
 
     let disp = Dispatcher::new();
@@ -1554,4 +1549,444 @@ fn startup_targeted_fonts_icon_atlas_and_30_icon_batching() {
     let mut mem_clip = String::new();
     mem_clip.set_text("hello-clip").unwrap();
     assert_eq!(mem_clip.get_text().unwrap(), "hello-clip");
+}
+
+#[test]
+fn platform_convert_cursor_assets_fonts_and_native_host_coverage() {
+    use std::path::PathBuf;
+
+    use parley::FontContext;
+    use platform_clipboard::api::MemoryClipboard;
+    use platform_desktop_window::types::{
+        Appearance, CursorKind, ImeEvent, PointF, PointerButton, RectF,
+        ScrollDelta as PlatformScrollDelta, ScrollPhase, SizeF, WindowEvent,
+    };
+    use platform_font::api::{CoreFontSpec, GenericFontRole, SystemFontLocator};
+
+    use crate::{
+        event::ScrollDelta,
+        math::LogicalRect,
+        platform::{
+            convert::{
+                cursor_to_platform, ime_snapshot_to_platform, phys_dims_for, point_from_platform,
+                rect_to_platform, scale_from_platform, scroll_delta_from_platform,
+                size_from_platform, size_to_platform, window_config_to_platform,
+                window_event_to_input,
+            },
+            cursor_assets::{cursor_rasterizer, linear_premul_rgba_to_srgb_premul_rgba},
+            native_host::{ClipboardBridge, build_a11y_sync},
+        },
+        text::fonts::{
+            build_context_with_locator, build_targeted_font_context_from_paths,
+            targeted_font_context, targeted_font_context_with,
+        },
+    };
+
+    assert_eq!(
+        point_from_platform(PointF::new(1.5, 2.5)),
+        LogicalPoint::new(px(1.5), px(2.5))
+    );
+    let ls = size_from_platform(SizeF::new(100.0, 50.0));
+    assert_eq!(size_to_platform(ls), SizeF::new(100.0, 50.0));
+    assert_eq!(
+        rect_to_platform(LogicalRect::new(px(1.0), px(2.0), px(3.0), px(4.0))),
+        RectF::new(1.0, 2.0, 3.0, 4.0)
+    );
+    assert_eq!(scale_from_platform(1.5), ScaleFactor::new(1.5));
+    assert_eq!(phys_dims_for(ls, ScaleFactor::new(1.5)), (150, 75));
+
+    for (c, k) in [
+        (Cursor::Default, CursorKind::Default),
+        (Cursor::Pointer, CursorKind::Pointer),
+        (Cursor::Text, CursorKind::Text),
+        (Cursor::Move, CursorKind::Move),
+        (Cursor::Grab, CursorKind::Grab),
+        (Cursor::Grabbing, CursorKind::Grabbing),
+        (Cursor::NotAllowed, CursorKind::NotAllowed),
+        (Cursor::ResizeEw, CursorKind::ResizeEw),
+        (Cursor::ResizeNs, CursorKind::ResizeNs),
+        (Cursor::ResizeNwse, CursorKind::ResizeNwse),
+        (Cursor::ResizeNesw, CursorKind::ResizeNesw),
+        (Cursor::Crosshair, CursorKind::Crosshair),
+        (Cursor::RowResize, CursorKind::RowResize),
+    ] {
+        assert_eq!(cursor_to_platform(c), k);
+    }
+
+    assert_eq!(
+        scroll_delta_from_platform(PlatformScrollDelta::Pixels(PointF::new(3.0, 4.0))),
+        ScrollDelta::Pixels(LogicalPoint::new(px(3.0), px(4.0)))
+    );
+    assert_eq!(
+        scroll_delta_from_platform(PlatformScrollDelta::Lines { x: 1.0, y: -2.0 }),
+        ScrollDelta::Lines { x: 1.0, y: -2.0 }
+    );
+    assert_eq!(
+        scroll_delta_from_platform(PlatformScrollDelta::Pages { x: 0.0, y: 1.0 }),
+        ScrollDelta::Pages { x: 0.0, y: 1.0 }
+    );
+
+    let snap = EditorImeSnapshot {
+        editor_id: 7,
+        text: String::from("abc"),
+        caret_rect: LogicalRect::new(px(2.0), px(4.0), px(1.0), px(16.0)),
+    };
+    let psnap = ime_snapshot_to_platform(&snap);
+    assert_eq!(psnap.editor_id, 7);
+    assert_eq!(psnap.text, "abc");
+    assert_eq!(psnap.caret_rect, RectF::new(2.0, 4.0, 1.0, 16.0));
+
+    let wcfg = WindowConfig {
+        max_size: Some(LogicalSize::new(px(1600.0), px(900.0))),
+        ..WindowConfig::default()
+    };
+    let pcfg = window_config_to_platform(&wcfg);
+    assert_eq!(pcfg.title, wcfg.title);
+    assert_eq!(pcfg.max_size, Some(SizeF::new(1600.0, 900.0)));
+
+    let pt = PointF::new(4.0, 5.0);
+    let lp = LogicalPoint::new(px(4.0), px(5.0));
+    let mods = Modifiers::SHIFT;
+    for (ev, expected) in [
+        (
+            WindowEvent::PointerMove {
+                position: pt,
+                modifiers: mods,
+            },
+            InputKind::PointerMove {
+                position: lp,
+                modifiers: mods,
+            },
+        ),
+        (
+            WindowEvent::PointerEnter {
+                position: pt,
+                modifiers: mods,
+            },
+            InputKind::PointerEnter {
+                position: lp,
+                modifiers: mods,
+            },
+        ),
+        (WindowEvent::PointerLeave, InputKind::PointerLeave),
+        (
+            WindowEvent::PointerDown {
+                position: pt,
+                button: PointerButton::Primary,
+                modifiers: mods,
+            },
+            InputKind::PointerDown {
+                position: lp,
+                button: PointerButton::Primary,
+                modifiers: mods,
+            },
+        ),
+        (
+            WindowEvent::PointerUp {
+                position: pt,
+                button: PointerButton::Secondary,
+                modifiers: mods,
+            },
+            InputKind::PointerUp {
+                position: lp,
+                button: PointerButton::Secondary,
+                modifiers: mods,
+            },
+        ),
+        (WindowEvent::PointerCancel, InputKind::PointerCancel),
+        (
+            WindowEvent::Scroll {
+                position: pt,
+                delta: PlatformScrollDelta::Lines { x: 0.0, y: 1.0 },
+                phase: ScrollPhase::Update,
+                modifiers: mods,
+            },
+            InputKind::Scroll {
+                position: lp,
+                delta: ScrollDelta::Lines { x: 0.0, y: 1.0 },
+                phase: ScrollPhase::Update,
+                modifiers: mods,
+            },
+        ),
+        (
+            WindowEvent::Key {
+                code: KeyCode::Enter,
+                state: KeyState::Down,
+                repeat: false,
+                text: None,
+                modifiers: mods,
+            },
+            InputKind::Key {
+                code: KeyCode::Enter,
+                state: KeyState::Down,
+                repeat: false,
+                text: None,
+                modifiers: mods,
+            },
+        ),
+        (
+            WindowEvent::Ime(ImeEvent::Enabled),
+            InputKind::Ime(ImeEvent::Enabled),
+        ),
+        (
+            WindowEvent::WindowResized {
+                size: SizeF::new(100.0, 200.0),
+                scale: 1.5,
+            },
+            InputKind::WindowResized {
+                size: LogicalSize::new(px(100.0), px(200.0)),
+                scale: ScaleFactor::new(1.5),
+            },
+        ),
+        (
+            WindowEvent::WindowScaleChanged { scale: 2.0 },
+            InputKind::WindowScaleChanged {
+                scale: ScaleFactor::new(2.0),
+            },
+        ),
+        (
+            WindowEvent::WindowFocusChanged { focused: true },
+            InputKind::WindowFocusChanged { focused: true },
+        ),
+        (
+            WindowEvent::AppearanceChanged(Appearance::Dark),
+            InputKind::AppearanceChanged(Appearance::Dark),
+        ),
+        (WindowEvent::CloseRequested, InputKind::CloseRequested),
+    ] {
+        assert_eq!(window_event_to_input(ev), expected);
+    }
+
+    let rast = cursor_rasterizer();
+    for kind in [CursorKind::Default, CursorKind::Pointer, CursorKind::Text] {
+        assert!(rast(kind, 32).is_none());
+    }
+    for kind in [
+        CursorKind::Grab,
+        CursorKind::Grabbing,
+        CursorKind::ResizeNwse,
+        CursorKind::ResizeNesw,
+        CursorKind::ResizeNs,
+        CursorKind::ResizeEw,
+        CursorKind::Crosshair,
+        CursorKind::Move,
+        CursorKind::NotAllowed,
+        CursorKind::RowResize,
+    ] {
+        let bmp = rast(kind, 32).expect("custom cursor bitmap");
+        assert_eq!(bmp.width, 32);
+        assert_eq!(bmp.height, 32);
+        assert_eq!(bmp.rgba_premul.len(), 32 * 32 * 4);
+    }
+    let src_px = [0u8, 0, 0, 0, 128, 64, 32, 255, 64, 32, 16, 128];
+    let mut dst_px = [0u8; 12];
+    linear_premul_rgba_to_srgb_premul_rgba(&src_px, &mut dst_px);
+    assert_eq!(&dst_px[0..4], &[0, 0, 0, 0]);
+    assert_eq!(&dst_px[4..8], &[128, 64, 32, 255]);
+    assert_eq!(dst_px[11], 128);
+
+    assert!(build_targeted_font_context_from_paths(&[], &[]).is_none());
+    assert!(
+        build_targeted_font_context_from_paths(&[PathBuf::from("__nonexistent_font__.ttf")], &[])
+            .is_none()
+    );
+    struct EmptyLocator;
+    impl SystemFontLocator for EmptyLocator {
+        fn core_spec(&self) -> CoreFontSpec {
+            CoreFontSpec {
+                families: &[],
+                generic_bindings: &[
+                    (GenericFontRole::SansSerif, &[]),
+                    (GenericFontRole::SystemUi, &[]),
+                    (GenericFontRole::Monospace, &[]),
+                    (GenericFontRole::Emoji, &[]),
+                ],
+            }
+        }
+        fn resolve_font_paths(&self, _: &[&str]) -> Vec<PathBuf> {
+            Vec::new()
+        }
+    }
+    assert!(build_context_with_locator(&EmptyLocator).is_none());
+    let (_fc_none, fell_back) = targeted_font_context_with(None, &mut FontContext::new);
+    assert!(fell_back);
+    let dummy_fc = FontContext::new();
+    let (_fc_some, fell_back_some) =
+        targeted_font_context_with(Some(&dummy_fc), &mut FontContext::new);
+    assert!(!fell_back_some);
+    let _ = targeted_font_context();
+
+    let mut clip = ClipboardBridge(MemoryClipboard::new());
+    clip.set_text("bridge-ok").expect("clip set");
+    assert_eq!(clip.get_text().expect("clip get"), "bridge-ok");
+
+    let mut app = App::new();
+    let wid = app.create_window(
+        "a11y",
+        LogicalSize::new(px(100.0), px(100.0)),
+        ScaleFactor::ONE,
+    );
+    let w = app.window_mut(wid).expect("win");
+    build_a11y_sync(w, |cbs| {
+        assert!(!(cbs.is_active)());
+        (cbs.activate)();
+        assert!((cbs.is_active)());
+        assert!((cbs.build_update)().is_some());
+        (cbs.deactivate)();
+        assert!(!(cbs.is_active)());
+    });
+
+    #[cfg(target_os = "windows")]
+    {
+        let _iso = HostIsolationGuard::enter();
+        let mut bridge = crate::platform::native_host::Win32HostBridge::connect(&pcfg, false)
+            .expect("win32 host bridge");
+        assert!(!bridge.uses_macos_chrome());
+        assert_eq!(bridge.macos_traffic_light_inset(), 0.0);
+        assert!(bridge.refresh_rate_hz() >= 24.0);
+        assert!(!bridge.is_maximized());
+        assert!(!bridge.is_minimized());
+        assert!(!bridge.close_requested());
+        let _ = bridge.size();
+        let _ = bridge.scale_factor();
+        let _ = bridge.dispatcher();
+        bridge.set_clipboard_text("iso-win").expect("iso clip");
+        assert_eq!(bridge.take_clipboard().get_text().expect("get"), "iso-win");
+        bridge.open_external_url("https://example.invalid");
+        bridge.set_title("bridge-title");
+        bridge.set_dark_mode(true);
+        bridge.set_cursor(Cursor::Pointer);
+        bridge.set_chrome_layout(ChromeLayout::default());
+        bridge.sync_ime_state(Some(&snap));
+        bridge.sync_a11y(w);
+        let _ = bridge.drain_inputs();
+        let _ = bridge.drain_a11y_actions();
+        assert!(bridge.pump());
+        assert!(bridge.pump_with_modal_step(&mut |_| Ok(())).expect("modal"));
+        assert!(!bridge.is_in_modal_loop());
+        let _ = bridge.pending_geometry();
+        bridge.hold_before_input_sample(1.0, false);
+        bridge.reveal_after_first_present();
+        bridge.wait_for_next_frame(false, 0.0);
+        bridge.minimize();
+        bridge.toggle_maximize();
+        bridge.close();
+        let _ = bridge.surface_handle();
+    }
+
+    #[cfg(target_os = "macos")]
+    {
+        let _iso = HostIsolationGuard::enter();
+        assert!(crate::platform::native_host::MacOsHostBridge::connect(&pcfg).is_err());
+    }
+
+    #[cfg(target_os = "linux")]
+    {
+        struct SwayEnvGuard {
+            child: Option<std::process::Child>,
+            dir: Option<tempfile::TempDir>,
+            prev_xdg: Option<std::ffi::OsString>,
+            prev_wayland: Option<std::ffi::OsString>,
+        }
+
+        impl Drop for SwayEnvGuard {
+            fn drop(&mut self) {
+                if let Some(mut c) = self.child.take() {
+                    let _ = c.kill();
+                    let _ = c.wait();
+                }
+                if let Some(v) = self.prev_xdg.take() {
+                    unsafe { std::env::set_var("XDG_RUNTIME_DIR", v) };
+                } else if self.dir.is_some() {
+                    unsafe { std::env::remove_var("XDG_RUNTIME_DIR") };
+                }
+                if let Some(v) = self.prev_wayland.take() {
+                    unsafe { std::env::set_var("WAYLAND_DISPLAY", v) };
+                } else if self.dir.is_some() {
+                    unsafe { std::env::remove_var("WAYLAND_DISPLAY") };
+                }
+            }
+        }
+
+        let _iso = HostIsolationGuard::enter();
+        let _guard = if std::env::var_os("WAYLAND_DISPLAY").is_none() {
+            assert!(crate::platform::native_host::WaylandHostBridge::connect(&pcfg).is_err());
+            if let Ok(tmp) = tempfile::tempdir() {
+                if let Ok(child) = std::process::Command::new("sway")
+                    .args(["-c", "/dev/null"])
+                    .env("XDG_RUNTIME_DIR", tmp.path())
+                    .env("WLR_BACKENDS", "headless")
+                    .env("WLR_LIBINPUT_NO_DEVICES", "1")
+                    .env("WLR_RENDERER", "pixman")
+                    .stdin(std::process::Stdio::null())
+                    .stdout(std::process::Stdio::null())
+                    .stderr(std::process::Stdio::null())
+                    .spawn()
+                {
+                    let prev_xdg = std::env::var_os("XDG_RUNTIME_DIR");
+                    let prev_wayland = std::env::var_os("WAYLAND_DISPLAY");
+                    let sock = tmp.path().join("wayland-1");
+                    let start = std::time::Instant::now();
+                    while !sock.exists() && start.elapsed() < Duration::from_secs(3) {
+                        std::thread::sleep(Duration::from_millis(25));
+                    }
+                    if sock.exists() {
+                        unsafe {
+                            std::env::set_var("XDG_RUNTIME_DIR", tmp.path());
+                            std::env::set_var("WAYLAND_DISPLAY", "wayland-1");
+                        }
+                    }
+                    Some(SwayEnvGuard {
+                        child: Some(child),
+                        dir: Some(tmp),
+                        prev_xdg,
+                        prev_wayland,
+                    })
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+
+        if let Ok(mut bridge) = crate::platform::native_host::WaylandHostBridge::connect(&pcfg) {
+            assert!(!bridge.uses_macos_chrome());
+            assert_eq!(bridge.macos_traffic_light_inset(), 0.0);
+            assert!(bridge.refresh_rate_hz() >= 24.0);
+            let _ = bridge.is_maximized();
+            let _ = bridge.is_minimized();
+            let _ = bridge.close_requested();
+            let _ = bridge.size();
+            let _ = bridge.scale_factor();
+            let _ = bridge.dispatcher();
+            bridge.set_clipboard_text("iso-linux").expect("iso clip");
+            assert_eq!(
+                bridge.take_clipboard().get_text().expect("get"),
+                "iso-linux"
+            );
+            bridge.open_external_url("https://example.invalid");
+            bridge.set_title("bridge-title");
+            bridge.set_dark_mode(true);
+            bridge.set_cursor(Cursor::Pointer);
+            bridge.set_chrome_layout(ChromeLayout::default());
+            bridge.sync_ime_state(Some(&snap));
+            bridge.sync_a11y(w);
+            let _ = bridge.drain_inputs();
+            let _ = bridge.drain_a11y_actions();
+            assert!(bridge.pump());
+            assert!(bridge.pump_with_modal_step(&mut |_| Ok(())).expect("modal"));
+            assert!(!bridge.is_in_modal_loop());
+            let _ = bridge.pending_geometry();
+            bridge.hold_before_input_sample(1.0, false);
+            bridge.reveal_after_first_present();
+            bridge.wait_for_next_frame(false, 0.0);
+            bridge.minimize();
+            bridge.toggle_maximize();
+            bridge.close();
+            assert!(bridge.surface_handle().is_ok());
+        }
+    }
 }

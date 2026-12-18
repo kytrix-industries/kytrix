@@ -44,6 +44,11 @@ image = { workspace = true }
 moxcms = { workspace = true }
 parking_lot = { workspace = true }
 parley = { workspace = true }
+platform_clipboard = { workspace = true }
+platform_desktop_render = { workspace = true }
+platform_desktop_window = { workspace = true }
+platform_font = { workspace = true }
+platform_process = { workspace = true }
 pulldown-cmark = { workspace = true }
 resvg = { workspace = true }
 sha2 = { workspace = true }
@@ -54,60 +59,3 @@ taffy = { workspace = true }
 thiserror = { workspace = true }
 unicode-segmentation = { workspace = true }
 usvg = { workspace = true }
-
-[target.'cfg(windows)'.dev-dependencies]
-windows = { workspace = true, features = ["Win32_System_ProcessStatus"] }
-
-[target.'cfg(windows)'.dependencies]
-accesskit_windows = { workspace = true }
-arc-swap = { workspace = true }
-windows = { workspace = true, features = [
-    "Win32_Foundation",
-    "Win32_Graphics_Direct3D",
-    "Win32_Graphics_Direct3D12",
-    "Win32_Graphics_DirectComposition",
-    "Win32_Graphics_DirectWrite",
-    "Win32_Graphics_Dwm",
-    "Win32_Graphics_Dxgi",
-    "Win32_Graphics_Dxgi_Common",
-    "Win32_Graphics_Gdi",
-    "Win32_Security",
-    "Win32_System_Com",
-    "Win32_System_DataExchange",
-    "Win32_System_LibraryLoader",
-    "Win32_System_Memory",
-    "Win32_System_Ole",
-    "Win32_System_Registry",
-    "Win32_System_Threading",
-    "Win32_UI_Controls",
-    "Win32_UI_HiDpi",
-    "Win32_UI_Input_Ime",
-    "Win32_UI_Input_KeyboardAndMouse",
-    "Win32_UI_Shell",
-    "Win32_UI_WindowsAndMessaging",
-] }
-
-[target.'cfg(target_os = "macos")'.dependencies]
-accesskit_macos = { workspace = true }
-block2 = { workspace = true }
-dispatch2 = { workspace = true }
-objc2 = { workspace = true }
-objc2-app-kit = { workspace = true }
-objc2-core-foundation = { workspace = true }
-objc2-core-graphics = { workspace = true }
-objc2-core-text = { workspace = true }
-objc2-foundation = { workspace = true }
-objc2-metal = { workspace = true }
-objc2-quartz-core = { workspace = true }
-
-[target.'cfg(target_os = "linux")'.dependencies]
-accesskit_unix = { workspace = true }
-calloop = { workspace = true }
-calloop-wayland-source = { workspace = true }
-libc = { workspace = true }
-pollster = { workspace = true }
-raw-window-handle = { workspace = true }
-wayland-client = { workspace = true, features = ["system"] }
-wayland-protocols = { workspace = true }
-wgpu = { workspace = true }
-xkbcommon = { workspace = true }

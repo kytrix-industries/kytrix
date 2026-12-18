@@ -1,9 +1,3 @@
-use std::sync::{
-    Arc,
-    atomic::{AtomicBool, Ordering},
-};
-
-use parking_lot::Mutex;
 use smol_str::SmolStr;
 
 use crate::{
@@ -15,8 +9,9 @@ use crate::{
     tree::NodeId,
 };
 
-pub type WakeFn = Arc<dyn Fn() + Send + Sync>;
-pub type TaskFn = Box<dyn FnOnce() + Send + 'static>;
+pub type WakeFn = platform_desktop_window::types::WakeFn;
+pub type TaskFn = platform_desktop_window::types::TaskFn;
+pub type Dispatcher = platform_desktop_window::types::Dispatcher;
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct WindowConfig {
@@ -60,55 +55,6 @@ pub enum HostCommand {
     CloseWindow,
     SetTitle(SmolStr),
     SetDarkMode(bool),
-}
-
-#[derive(Clone, Default)]
-pub struct Dispatcher {
-    inner: Arc<DispatcherInner>,
-}
-
-#[derive(Default)]
-struct DispatcherInner {
-    queue: Mutex<Vec<TaskFn>>,
-    waker: Mutex<Option<WakeFn>>,
-    pending_wake: AtomicBool,
-}
-
-impl Dispatcher {
-    pub fn new() -> Self {
-        Self::default()
-    }
-    pub fn attach_waker(&self, waker: WakeFn) {
-        *self.inner.waker.lock() = Some(Arc::clone(&waker));
-        if self.inner.pending_wake.swap(false, Ordering::SeqCst) {
-            waker();
-        }
-    }
-    pub fn detach_waker(&self) {
-        *self.inner.waker.lock() = None;
-    }
-    pub fn post(&self, task: impl FnOnce() + Send + 'static) {
-        self.inner.queue.lock().push(Box::new(task));
-        self.wake();
-    }
-    pub fn wake(&self) {
-        self.inner.pending_wake.store(true, Ordering::SeqCst);
-        let waker = self.inner.waker.lock().clone();
-        if let Some(w) = waker
-            && self.inner.pending_wake.swap(false, Ordering::SeqCst)
-        {
-            w();
-        }
-    }
-    pub fn run_pending(&self) -> usize {
-        let tasks = std::mem::take(&mut *self.inner.queue.lock());
-        let n = tasks.len();
-        tasks.into_iter().for_each(|t| t());
-        n
-    }
-    pub fn has_pending(&self) -> bool {
-        !self.inner.queue.lock().is_empty()
-    }
 }
 
 pub struct RuntimeContext {

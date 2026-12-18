@@ -150,7 +150,7 @@ impl Drop for TempDirGuard {
 }
 
 pub fn shader_dir(root: &Path) -> PathBuf {
-    root.join("crates/ui/src/render/d3d12/shaders")
+    root.join("crates/platform/desktop_render/src/windows/shaders")
 }
 
 pub fn locate_dxc() -> Result<PathBuf, DxilError> {

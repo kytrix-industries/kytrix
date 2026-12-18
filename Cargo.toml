@@ -2,6 +2,13 @@
 resolver = "3"
 members = [
     "crates/ui",
+    "crates/platform/keyring",
+    "crates/platform/proxy",
+    "crates/platform/process",
+    "crates/platform/clipboard",
+    "crates/platform/font",
+    "crates/platform/desktop_window",
+    "crates/platform/desktop_render",
     "crates/foundation/i18n",
     "crates/foundation/i18n_locales",
     "crates/foundation/transport",
@@ -62,21 +69,17 @@ base64 = "0.23.1"
 bindgen = "0.73.2"
 bitflags = "2.13.2"
 block2 = "0.6.2"
-boa_engine = "0.22.0"
 bs58 = "0.5.1"
 bytemuck = { version = "1.25.2", features = ["derive"] }
 bytes = "1.12.1"
 calloop = "0.14.5"
 calloop-wayland-source = "0.4.1"
 const-hex = "1.19.3"
-core-foundation = "0.10.1"
-core-foundation-sys = "0.8.7"
 criterion = { version = "0.8.2", default-features = false, features = ["cargo_bench_support"] }
 dashmap = "6.2.1"
 dicebear-core = "10.7.0"
 dicebear-styles = { version = "10.6.0", default-features = false }
 dirs = "7.0.0"
-dispatch2 = "0.3.1"
 embed-resource = "3.0.12"
 env_logger = "0.11.12"
 etagere = "0.3.0"
@@ -98,7 +101,6 @@ image = { version = "0.25.10", default-features = false, features = [
 jiff = "0.2.42"
 keyring = "4.2.0"
 kytrix_proto = { git = "https://github.com/kytrix-industries/kytrix_proto", rev = "fdb7d2b533c7737773aa5e0e7cb254dcc190f64b" }
-libc = "0.2.191"
 llama_sys = { path = "crates/ai/llama_sys", default-features = false }
 local_ai = { path = "crates/ai/local_ai" }
 log = "0.4.35"
@@ -301,6 +303,13 @@ zeroize = "1.9.1"
 
 # Workspace members
 ui = { path = "crates/ui" }
+platform_keyring = { path = "crates/platform/keyring" }
+platform_proxy = { path = "crates/platform/proxy" }
+platform_process = { path = "crates/platform/process" }
+platform_clipboard = { path = "crates/platform/clipboard" }
+platform_font = { path = "crates/platform/font" }
+platform_desktop_window = { path = "crates/platform/desktop_window" }
+platform_desktop_render = { path = "crates/platform/desktop_render" }
 i18n = { path = "crates/foundation/i18n" }
 i18n_locales = { path = "crates/foundation/i18n_locales" }
 transport = { path = "crates/foundation/transport" }

@@ -6,12 +6,8 @@ use crate::{
     text::atlas::GlyphAtlas,
 };
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum RenderDamage {
-    Empty,
-    Partial([u32; 4]),
-    Full,
-}
+pub type RenderDamage = platform_desktop_render::packet::RenderDamage;
+pub type BackendMode = platform_desktop_render::capacity::BackendMode;
 
 pub trait RendererBackend {
     fn backend_name(&self) -> &'static str;

@@ -9,13 +9,7 @@ use crate::{
     style::Cursor,
 };
 
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct ChromeLayout {
-    pub titlebar_height: i32,
-    pub resize_border: i32,
-    pub maximize_button_rect: Option<[i32; 4]>,
-    pub drag_rects: Vec<[i32; 4]>,
-}
+pub type ChromeLayout = platform_desktop_window::types::ChromeLayout;
 
 pub trait Clipboard {
     fn get_text(&mut self) -> Result<String, PlatformError>;

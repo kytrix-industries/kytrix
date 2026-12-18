@@ -99,11 +99,11 @@ impl AvatarImageCache {
         let svg_id = self.svg_id?;
         let image = self.resources.svg_raster(svg_id, size_px, size_px)?;
         let size_slot = if size_px <= 32 { 0 } else { 1 };
-        let gpu_id = ResourceId(
-            AVATAR_RESOURCE_BASE
+        let gpu_id = ResourceId {
+            0: AVATAR_RESOURCE_BASE
                 .saturating_add(svg_id.0.saturating_mul(4))
                 .saturating_add(size_slot),
-        );
+        };
         self.rasters.insert(size_px, (gpu_id, Arc::clone(&image)));
         Some((gpu_id, image))
     }

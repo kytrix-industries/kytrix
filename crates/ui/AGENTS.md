@@ -1,20 +1,20 @@
 # crates/ui AGENTS.md
 
-## 1. 测试架构、覆盖率与 Humble FFI Shell（遵循 `docs/testing/00-constitution.md`）
+## 1. 测试架构、覆盖率与 OS 边界（遵循 `docs/testing/00-constitution.md`）
 
 * `crates/ui` 的全部生产源码（`src/**/*.rs`，仅自动豁免 `*_tests.rs`、`tests.rs` 与 `*_ffi.rs`）在 Windows 11、macOS 14+、Linux（Wayland）三端宿主平台上均必须通过 **A 方案覆盖率硬门禁**：**Crate Lines ≥ 95.00%、Crate Regions ≥ 90.00%、单文件 Lines ≥ 90.00%**。
-* 单元测试必须放在外置 `src/**/_tests.rs` 文件中（通过 `#[cfg(test)] mod *_tests;` 或 `#[cfg(all(test, target_os = "..."))] mod *_tests;` 声明），禁止内联 `mod tests { ... }`、禁止在生产源码中定义无 `#[cfg(test)]` 门控的 `pub fn verify_*`、禁止在 `crates/ui/Cargo.toml` 中引入任何 `[features]`（无 `default`、无任何测试 feature）。
-* 不可模拟的 OS/窗口/硬件原生薄壳必须收敛至 `crates/ui/src/platform/` 与 `crates/ui/src/render/` 下的 `*_ffi.rs`（单文件非空代码行 ≤ 150 行）；全部参数校验、状态机、错误映射与可测逻辑留在常规模块并受 A 方案覆盖，禁止留下不可达死分支、无用 `#[derive(...)]`、刷分测试或静默吞错。
-* 外部集成测试收拢至单一 `crates/ui/tests/integration/main.rs`（含 46 项零抖动结构不变量）与保留的 `crates/ui/tests/desktop_platform.rs`（`harness = false`），仅可调用公开门面（`ui::{headless,perf,app,kit,controls,finance,theme,runtime,text,math,style,color}`）。
-* 延迟红线基准置于 `crates/ui/benches/perf_gate.rs`（`[[bench]] name = "perf_gate" harness = false`），共享 `ui::perf::PerfSuite` 与 5 个平台内部探针。
-* 验收命令：`cargo xtask audit`、`cargo xtask coverage --crate ui`、`cargo xtask perf-gate --package ui` 与 Windows 下 `cargo xtask verify-dxil`。
+* 单元测试必须放在外置 `src/**/_tests.rs` 文件中（通过 `#[cfg(test)] mod *_tests;` 或 `#[cfg(all(test, target_os = "..."))] mod *_tests;` 声明），禁止内联 `mod tests { ... }`、禁止在生产源码中定义无 `#[cfg(test)]` 门控的 `pub fn verify_*`、禁止在 `crates/ui/Cargo.toml` 中引入任何 `[features]`（无 `default`、无任何测试 feature，由 `cargo xtask audit` `ui-and-platform-no-features` 强制校验）。
+* `crates/ui` 必须保持**零 OS SDK 依赖**与**零 `*_ffi.rs`**（由 `cargo xtask audit` `os-sdk-boundary` 与 `ffi-shell-bounds` 强制约束）：所有系统进程拉起、剪贴板、系统字体定位、原生窗口/IME/A11y 与 GPU 渲染后端分别委托至 `platform_process`、`platform_clipboard`、`platform_font`、`platform_desktop_window` 与 `platform_desktop_render`；`crates/ui` 仅保留纯 Rust 桥接层（`platform/{convert,cursor_assets,native_host,host}.rs`、`render/bridge.rs`、`text/fonts.rs`），禁止留下不可达死分支、无用 `#[derive(...)]`、刷分测试或静默吞错。
+* 外部集成测试收拢至单一 `crates/ui/tests/integration/main.rs`（含 46 项零抖动结构不变量）与纯 `ui::DesktopApp` 端到端探针 `crates/ui/tests/desktop_platform.rs`（`harness = false`，零 `objc2`/`windows` 引用），仅可调用公开门面（`ui::{headless,perf,app,kit,controls,finance,theme,runtime,text,math,style,color}`）。
+* 延迟红线基准置于 `crates/ui/benches/perf_gate.rs`（`[[bench]] name = "perf_gate" harness = false`），共享 `ui::perf::PerfSuite` 与 5 个委托至 `platform_*` 的内部探针。
+* 验收命令：`cargo xtask audit`、`cargo xtask coverage --crate ui` 与 `cargo xtask perf-gate --package ui`。
 
 ## 2. UI 设计系统宪法唯一所有权
 
 `crates/ui` 是 Kytrix UI 设计系统的唯一权威来源（参见 `docs/ui/00-constitution.md` 至 `docs/ui/05-shell-and-panes.md`）：
 
 * **材质与色彩系统**：仅暗黑主题（`Canvas` `#16161A` + `CircadianTokens`）；公开 `SurfaceRole` 共 6 个角色（`Canvas`, `GlassPanel`, `SectionCard`, `InputWell`, `Control`, `FlatRow`；`ShellBar` 与 `SHELL_BAR_BACKDROP_BLUR_PX` 已删除，顶/底栏透明）；`OverlaySurfaceRole::{GlassFloating, GlassModal}` 与 `Theme::overlay_surface_visual` 保持 `pub(crate)`；`GlassPanel`（`rgba(34,34,42,0.78)`）、`GlassFloating`（`rgba(32,32,40,0.84)`）、`GlassModal`（`rgba(30,30,38,0.88)`）及 `Tooltip` 均无外描边（`0px` border），通过磨砂填充与 `shadow_floating` / `shadow_modal` / `shadow_tooltip` 分层（`border_panel` 与 `border_glass_rim` 已删除，`border_glass_rim_strong` 仅保留用于 `controls/toggle.rs` 悬停描边）；系统状态色（`success #3CCB8C`, `warning #E5A84B`, `danger #EF6E78`, `info #7DA5D8`）与 `MarketColorScheme` 驱动的 `market_up`/`market_down` 严格解耦；`follow_groups`（9 组）与数据可视化色阶（`chart_series`, `sentiment_scale`, `severity_scale`, `map_palette`, `chart_canvas`, `media_badge_*`）统一由 `Theme` / `TerminalPalette` 持有。
-* **原生字体与排版**：禁止恢复 `mono_ts` 或通用 `"sans-serif"`/`"monospace"` 主字体；Windows/macOS/Linux 原生字体栈由 `text/shaper.rs` 解析；`FontFamilyRole::{Sans, Mono}` 与 `tabular_nums`（`.tabular()`）严格分离并写入 `InheritedStyle` 与 `TextShaper` 缓存键；11 个 `TextRole` 统一控制字体大小与字重；所有 UI 控件强制 `UI Sans`，`Mono` 仅用于盘口、K 线、报价、时间戳、地址与代码；`TextEditor` 原生支持 `masked: true`（`•` 渲染与屏蔽剪贴板复制/剪切）。
+* **原生字体与排版**：禁止恢复 `mono_ts` 或通用 `"sans-serif"`/`"monospace"` 主字体；Windows/macOS/Linux 原生字体栈由 `text/fonts.rs`（经由 `platform_font::api::SystemFontLocator`）与 `text/shaper.rs` 解析；`FontFamilyRole::{Sans, Mono}` 与 `tabular_nums`（`.tabular()`）严格分离并写入 `InheritedStyle` 与 `TextShaper` 缓存键；11 个 `TextRole` 统一控制字体大小与字重；所有 UI 控件强制 `UI Sans`，`Mono` 仅用于盘口、K 线、报价、时间戳、地址与代码；`TextEditor` 原生支持 `masked: true`（`•` 渲染与屏蔽剪贴板复制/剪切）。
 * **4px 多 DPI 量子网格与像素对齐**：禁止恢复全局 `Density` / `DensityMetrics`；严格遵循 `ControlSize::{Xs=24, Sm=28, Md=32}`、`ChromeHeights`（`24/28/32/40/44/48`，其中 `titlebar = 40px`）、`IconSize::{Xs=12, Sm=16, Md=20, Lg=24}`、精简 `RadiusTokens`（`none: 0`, `base: 4px` 统一用于全部矩形容器/控件/胶囊，`pill: 999px` 仅用于真圆/点/轨道/头像/`Switch`/`Radio`/`Toast` 侧条）、`SpacingTokens` 及 `Checkbox`/`Radio`/`Switch` 几何规范；`layout.rs` 负责多子项 Flex 行的图标与 `<= 24px` 指示器奇偶物理像素对齐；`scene.rs` 负责 `1.0x..2.0x` DPI 下圆角、细线描边、焦点环及 `StateStyleTarget::shadow` 脏区扩展。
 
 ## 3. 浮层门户、可见性锁定与控件契约
@@ -25,11 +25,11 @@
 
 ## 4. Headless 与性能门禁
 
-* `ui::headless` 是零特征门控的纯无头渲染引擎（仅包含 `HeadlessApp`、`HeadlessBackend`、快照/像素回读与 `HostIsolationGuard`，不含任何 `verify_*` 测试函数），在 Windows 上跑在 D3D12 WARP / Headless 管线上、在 macOS 上跑在 Metal Headless 管线上、在 Linux 上跑在 WGPU Headless 管线上，覆盖绘制（`DisplayList`/几何/像素 ROI 采样）、动画（虚拟时钟、`motion-only` 零重排/零合批重建）、IME（Preedit/Clause/Caret 坐标/Commit/Cancel）与双向 A11y（AccessKit `TreeUpdate` 增量投影 + `ActionRequest` 回流）。
-* `ui::perf` 集中提供 `PerfSuite` 与 5 个平台内部探针；46 项零抖动结构不变量随 `cargo test -p ui` 运行（`tests/integration/perf_invariants.rs` 与 `macos_metal.rs`/`metal_tests.rs`），28 项延迟红线指标由 `crates/ui/benches/perf_gate.rs` 与 `cargo xtask perf-gate` 承担（支持 `[profile.perf-gate]` 与 `--profile release`，默认 5% 回归门禁）。
+* `ui::headless` 是零特征门控的纯无头渲染引擎（仅包含 `HeadlessApp`、`HeadlessBackend`、快照/像素回读与 `HostIsolationGuard`，不含任何 `verify_*` 测试函数），通过 `render/bridge.rs` 驱动 `platform_desktop_render` 在 Windows（D3D12 WARP / Headless）、macOS（Metal Headless）与 Linux（WGPU Headless）上执行，覆盖绘制（`DisplayList`/几何/像素 ROI 采样）、动画（虚拟时钟、`motion-only` 零重排/零合批重建）、IME（Preedit/Clause/Caret 坐标/Commit/Cancel）与双向 A11y（AccessKit `TreeUpdate` 增量投影 + `ActionRequest` 回流）。
+* `ui::perf` 集中提供 `PerfSuite` 与 5 个委托至 `platform_*` 的内部探针；46 项零抖动结构不变量随 `cargo test -p ui` 运行（`tests/integration/perf_invariants.rs` 与 `tests/integration/macos_metal.rs`），28 项延迟红线指标由 `crates/ui/benches/perf_gate.rs` 与 `cargo xtask perf-gate` 承担（支持 `[profile.perf-gate]` 与 `--profile release`，默认 5% 回归门禁）。
 
 ## 5. 架构封装与代码规范
 
 * `platform`、`render`、`scene`、`layout`、`a11y`、`macros` 为 crate 私有模块，`Window` 内部子系统字段全部 `pub(crate)`；上层仅通过 `ui::runtime`、`ui::app`、`ui::kit`、`ui::controls`、`ui::finance`、`ui::theme`、`ui::headless` 与 `ui::perf` 等门面交互。
-* 严格遵循零注释规则（生产、测试、bench、example `.rs` 及 `.metal` 文件不得保留任何注释）；除根目录 `AGENTS.md` 与 `docs/testing/00-constitution.md` 验收标准外，必须通过 `cargo xtask audit`、`cargo xtask coverage --crate ui` 及 Windows 下 `cargo xtask verify-dxil`。
+* 严格遵循零注释规则（生产、测试、bench、example `.rs` 文件不得保留任何注释）；除根目录 `AGENTS.md` 与 `docs/testing/00-constitution.md` 验收标准外，必须通过 `cargo xtask audit` 与 `cargo xtask coverage --crate ui`。
 * 全部 UI 图标必须来自 `crates/ui/assets/phosphor-icons/assets/regular`（辅以 `crates/ui/assets/chart/` 与 `crates/ui/assets/branding/`），且不得在 `kit/icon.rs` 之外的 `crates/ui` 源码中直接引入 `.svg`。

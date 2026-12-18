@@ -332,163 +332,27 @@ fn push_json_escaped(out: &mut String, s: &str) {
 
 #[cfg(target_os = "windows")]
 pub fn bench_pso_library_load_all_9_us(iters: usize) -> f64 {
-    use crate::render::{
-        capacity::BackendMode,
-        d3d12::{
-            device::acquire_shared_context,
-            pipeline::{PSO_COUNT, serialize_psos_to_library, try_load_psos_from_library},
-        },
-    };
-
-    let ctx = acquire_shared_context(BackendMode::Auto).expect("d3d12 ctx");
-    ctx.psos.wait_all_ready().expect("psos ready");
-    let pso_refs: [&windows::Win32::Graphics::Direct3D12::ID3D12PipelineState; PSO_COUNT] =
-        std::array::from_fn(|i| ctx.psos.try_get(i).expect("pso"));
-    let payload = serialize_psos_to_library(&ctx.device, &pso_refs)
-        .expect("d3d12 device supports pipeline library");
-    let _ = try_load_psos_from_library(&ctx.device, &ctx.root_sig, &payload);
-    let n = iters.max(1);
-    let mut samples: Vec<Duration> = Vec::with_capacity(n);
-    for _ in 0..n {
-        let t0 = Instant::now();
-        let loaded =
-            try_load_psos_from_library(&ctx.device, &ctx.root_sig, &payload).expect("load psos");
-        black_box(loaded.len());
-        samples.push(t0.elapsed());
-    }
-    samples.sort();
-    samples[samples.len() / 2].as_secs_f64() * 1_000_000.0
+    platform_desktop_render::windows::perf::bench_pso_library_load_all_9_us(iters)
 }
 
 #[cfg(target_os = "windows")]
 pub fn bench_modal_wm_size_nonblocking_us(iters: usize) -> f64 {
-    use windows::Win32::{
-        Foundation::{LPARAM, WPARAM},
-        UI::WindowsAndMessaging::{SendMessageW, WM_ENTERSIZEMOVE, WM_EXITSIZEMOVE, WM_SIZE},
-    };
-
-    use crate::{
-        headless::HostIsolationGuard,
-        math::{LogicalSize, px},
-        platform::windows::window::Win32Window,
-        runtime::types::{Dispatcher, WindowConfig},
-    };
-
-    let _isolation = HostIsolationGuard::enter();
-    let cfg = WindowConfig {
-        title: String::from("Kytrix Modal WM_SIZE Bench"),
-        size: LogicalSize::new(px(640.0), px(480.0)),
-        min_size: None,
-        max_size: None,
-        resizable: true,
-        borderless_chrome: true,
-        dark_mode: true,
-    };
-    let win = Win32Window::create_hidden(&cfg, Dispatcher::new()).expect("hidden win");
-    let hwnd = win.hwnd();
-    unsafe {
-        let _ = SendMessageW(hwnd, WM_ENTERSIZEMOVE, Some(WPARAM(0)), Some(LPARAM(0)));
-    }
-    let n = iters.max(1);
-    let mut samples: Vec<Duration> = Vec::with_capacity(n);
-    for i in 0..n {
-        let w = 640usize + (i % 64) * 4;
-        let h = 480usize + (i % 64) * 3;
-        let lp = LPARAM(((h << 16) | w) as isize);
-        let t0 = Instant::now();
-        unsafe {
-            let _ = SendMessageW(hwnd, WM_SIZE, Some(WPARAM(0)), Some(lp));
-        }
-        samples.push(t0.elapsed());
-    }
-    unsafe {
-        let _ = SendMessageW(hwnd, WM_EXITSIZEMOVE, Some(WPARAM(0)), Some(LPARAM(0)));
-    }
-    drop(win);
-    samples.sort();
-    samples[samples.len() / 2].as_secs_f64() * 1_000_000.0
+    platform_desktop_window::windows::perf::bench_modal_wm_size_nonblocking_us(iters)
 }
 
 #[cfg(target_os = "macos")]
 pub fn bench_metal_warm_binary_archive_init_us(iters: usize) -> f64 {
-    use crate::render::{
-        capacity::BackendMode,
-        metal::{device::acquire_shared_context, pipeline::create_pso_bank_with_cache},
-    };
-
-    let ctx = acquire_shared_context(BackendMode::Auto).expect("metal ctx");
-    let tmp_dir = std::env::temp_dir().join(format!("kytrix-metal-perf-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&tmp_dir);
-    std::fs::create_dir_all(&tmp_dir).expect("create temp dir");
-    let cache_path = tmp_dir.join("warm_perf.metallib");
-    let cold = create_pso_bank_with_cache(&ctx.device, Some(cache_path.clone())).expect("cold");
-    cold.wait_all_ready().expect("cold ready");
-    let warm_once =
-        create_pso_bank_with_cache(&ctx.device, Some(cache_path.clone())).expect("warm1");
-    warm_once.wait_all_ready().expect("warm1 ready");
-
-    let n = iters.max(1);
-    let mut samples: Vec<Duration> = Vec::with_capacity(n);
-    for _ in 0..n {
-        let t0 = Instant::now();
-        let bank = create_pso_bank_with_cache(&ctx.device, Some(cache_path.clone())).expect("warm");
-        bank.wait_all_ready().expect("warm ready");
-        samples.push(t0.elapsed());
-    }
-    samples.sort();
-    samples[samples.len() / 2].as_secs_f64() * 1_000_000.0
+    platform_desktop_render::macos::perf::bench_metal_warm_binary_archive_init_us(iters)
 }
 
 #[cfg(target_os = "macos")]
 pub fn bench_metal_first_frame_with_readback_us(iters: usize) -> f64 {
-    use crate::{
-        animation::MotionTable,
-        color::Color,
-        render::{capacity::BackendMode, metal::renderer::MetalRenderer, types::RendererBackend},
-        scene::{DisplayList, EffectQuad},
-        text::atlas::GlyphAtlas,
-        theme::Theme,
-    };
-
-    let mut dl = DisplayList::default();
-    dl.reset([256, 256], Theme::dark().palette.canvas);
-    dl.generation = 1;
-    dl.emit_quad(EffectQuad {
-        rect: [16.0, 16.0, 96.0, 64.0],
-        radii: [6.0; 4],
-        fills: [Color::hex(0x2563EB).to_premul_linear(), [0.0; 4]],
-        border_shadow: [[0.0; 4], [0.0; 4]],
-        metrics: [0.0; 6],
-        meta: [0, 0, 0, 0, 0, 0],
-    });
-    let motion = MotionTable::default();
-    let mut atlas = GlyphAtlas::new(64, 4);
-
-    let mut warm = MetalRenderer::new_headless(256, 256, BackendMode::Auto).expect("warm");
-    let _ = warm
-        .render_first_frame(&dl, &motion, &mut atlas)
-        .expect("warm f");
-    let _ = warm.readback().expect("warm rb");
-
-    let n = iters.max(1);
-    let mut samples: Vec<Duration> = Vec::with_capacity(n);
-    for _ in 0..n {
-        let t0 = Instant::now();
-        let mut r = MetalRenderer::new_headless(256, 256, BackendMode::Auto).expect("r");
-        let _ = r.render_first_frame(&dl, &motion, &mut atlas).expect("f1");
-        let img = r.readback().expect("rb");
-        black_box(img.width);
-        samples.push(t0.elapsed());
-    }
-    samples.sort();
-    samples[samples.len() / 2].as_secs_f64() * 1_000_000.0
+    platform_desktop_render::macos::perf::bench_metal_first_frame_with_readback_us(iters)
 }
 
 #[cfg(target_os = "macos")]
 pub fn bench_mac_fonts_targeted_load_us(iters: usize) -> f64 {
-    use crate::text::mac_fonts::{
-        build_targeted_font_context_from_paths, resolve_core_font_paths_for,
-    };
+    use platform_font::{api::SystemFontLocator, macos::MacOsFontLocator};
 
     let families = [
         ".AppleSystemUIFont",
@@ -498,15 +362,22 @@ pub fn bench_mac_fonts_targeted_load_us(iters: usize) -> f64 {
         "Menlo",
         "Apple Color Emoji",
     ];
-    let warm_paths = resolve_core_font_paths_for(&families);
-    let _ = build_targeted_font_context_from_paths(&warm_paths);
+    let spec = MacOsFontLocator.core_spec();
+    let warm_paths = MacOsFontLocator.resolve_font_paths(&families);
+    let _ = crate::text::fonts::build_targeted_font_context_from_paths(
+        &warm_paths,
+        spec.generic_bindings,
+    );
 
     let n = iters.max(1);
     let mut samples: Vec<Duration> = Vec::with_capacity(n);
     for _ in 0..n {
         let t0 = Instant::now();
-        let paths = resolve_core_font_paths_for(&families);
-        let ctx = build_targeted_font_context_from_paths(&paths);
+        let paths = MacOsFontLocator.resolve_font_paths(&families);
+        let ctx = crate::text::fonts::build_targeted_font_context_from_paths(
+            &paths,
+            spec.generic_bindings,
+        );
         black_box(ctx.is_some());
         samples.push(t0.elapsed());
     }

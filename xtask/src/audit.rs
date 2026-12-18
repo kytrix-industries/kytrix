@@ -306,24 +306,42 @@ const BANNED_TEST_FEATURES: &[&str] = &[
     "test_utils",
 ];
 
-const FFI_SHELL_ALLOWLIST_PREFIXES: &[&str] = &[
-    "crates/ui/src/platform/",
-    "crates/ui/src/render/",
-    "crates/foundation/config/src/",
-    "crates/foundation/transport/src/proxy/",
-];
+const FFI_SHELL_ALLOWLIST_PREFIXES: &[&str] = &["crates/platform/desktop_window/src/"];
 
 const MAX_FFI_SHELL_NON_EMPTY_LINES: usize = 150;
+
+const FORBIDDEN_OS_SDK_CRATES: &[&str] = &[
+    "windows",
+    "objc2",
+    "core-foundation",
+    "core-foundation-sys",
+    "block2",
+    "dispatch2",
+    "wayland-client",
+    "wayland-protocols",
+    "calloop",
+    "calloop-wayland-source",
+    "xkbcommon",
+    "accesskit_windows",
+    "accesskit_macos",
+    "accesskit_unix",
+    "keyring",
+    "wgpu",
+    "raw-window-handle",
+    "pollster",
+    "libc",
+];
 
 pub fn run(root: &Path) -> Result<(), AuditError> {
     let mut violations = Vec::new();
 
     check_upper_production_crates(root, &mut violations)?;
     check_workspace_zero_comments_and_svgs(root, &mut violations)?;
-    check_ui_cargo_no_features(root, &mut violations)?;
+    check_ui_and_platform_no_features(root, &mut violations)?;
     check_win32_dcomp_invariants(root, &mut violations)?;
     check_macos_metal_invariants(root, &mut violations)?;
     check_workspace_no_test_features(root, &mut violations)?;
+    check_os_sdk_boundary(root, &mut violations)?;
     check_no_prod_verify_fns(root, &mut violations)?;
     check_src_test_module_hygiene(root, &mut violations)?;
     check_ffi_shell_bounds(root, &mut violations)?;
@@ -339,7 +357,7 @@ pub fn run(root: &Path) -> Result<(), AuditError> {
     });
 
     if violations.is_empty() {
-        println!("[PASS] audit: 0 violation(s) across all 12 zero-allowlist checks");
+        println!("[PASS] audit: 0 violation(s) across all 13 zero-allowlist checks");
         return Ok(());
     }
 
@@ -496,7 +514,7 @@ fn check_workspace_zero_comments_and_svgs(
         }
     }
 
-    let metal_shaders_dir = root.join("crates/ui/src/render/metal/shaders");
+    let metal_shaders_dir = root.join("crates/platform/desktop_render/src/macos/shaders");
     if metal_shaders_dir.is_dir() {
         let mut metal_files = Vec::new();
         collect_files_with_ext(
@@ -532,52 +550,77 @@ fn check_win32_dcomp_invariants(
     root: &Path,
     violations: &mut Vec<Violation>,
 ) -> Result<(), AuditError> {
-    let win_dir = root.join("crates/ui/src/platform/windows");
-    if !win_dir.is_dir() {
-        return Ok(());
-    }
-    let mut rs_files = Vec::new();
-    collect_rs_files(&win_dir, &skip_target_dir, &mut rs_files)?;
-    rs_files.sort();
-    let dcomp_rs = win_dir.join("dcomp.rs");
-    let window_rs = win_dir.join("window.rs");
-    for path in rs_files {
-        let content = read_utf8(&path)?;
-        let lexed = lex_rust(&content);
-        for tok in &lexed.tokens {
-            if let TokenKind::Ident(id) = &tok.kind {
-                if id == "WS_EX_NOREDIRECTIONBITMAP" {
-                    violations.push(Violation {
-                        check: "win32-dcomp-invariants",
-                        path: path.clone(),
-                        line: tok.line,
-                        col: tok.col,
-                        detail: "forbidden `WS_EX_NOREDIRECTIONBITMAP` in Win32 platform layer"
-                            .to_owned(),
-                    });
-                }
-                if path == dcomp_rs && (id == "IDCompositionRectangleClip" || id == "SetClip") {
-                    violations.push(Violation {
-                        check: "win32-dcomp-invariants",
-                        path: path.clone(),
-                        line: tok.line,
-                        col: tok.col,
-                        detail: format!("forbidden `{id}` in `dcomp.rs`"),
-                    });
-                }
-                if path == window_rs && id == "DwmFlush" {
-                    violations.push(Violation {
-                        check: "win32-dcomp-invariants",
-                        path: path.clone(),
-                        line: tok.line,
-                        col: tok.col,
-                        detail: "forbidden `DwmFlush` on Win32 HWND thread (`window.rs`)"
-                            .to_owned(),
-                    });
+    let win_window_dir = root.join("crates/platform/desktop_window/src/windows");
+    let window_rs = win_window_dir.join("window.rs");
+    if win_window_dir.is_dir() {
+        let mut rs_files = Vec::new();
+        collect_rs_files(&win_window_dir, &skip_target_dir, &mut rs_files)?;
+        rs_files.sort();
+        for path in rs_files {
+            let content = read_utf8(&path)?;
+            let lexed = lex_rust(&content);
+            for tok in &lexed.tokens {
+                if let TokenKind::Ident(id) = &tok.kind {
+                    if id == "WS_EX_NOREDIRECTIONBITMAP" {
+                        violations.push(Violation {
+                            check: "win32-dcomp-invariants",
+                            path: path.clone(),
+                            line: tok.line,
+                            col: tok.col,
+                            detail: "forbidden `WS_EX_NOREDIRECTIONBITMAP` in Win32 platform layer"
+                                .to_owned(),
+                        });
+                    }
+                    if path == window_rs && id == "DwmFlush" {
+                        violations.push(Violation {
+                            check: "win32-dcomp-invariants",
+                            path: path.clone(),
+                            line: tok.line,
+                            col: tok.col,
+                            detail: "forbidden `DwmFlush` on Win32 HWND thread (`window.rs`)"
+                                .to_owned(),
+                        });
+                    }
                 }
             }
         }
     }
+
+    let win_render_dir = root.join("crates/platform/desktop_render/src/windows");
+    let dcomp_rs = win_render_dir.join("dcomp.rs");
+    if win_render_dir.is_dir() {
+        let mut rs_files = Vec::new();
+        collect_rs_files(&win_render_dir, &skip_target_dir, &mut rs_files)?;
+        rs_files.sort();
+        for path in rs_files {
+            let content = read_utf8(&path)?;
+            let lexed = lex_rust(&content);
+            for tok in &lexed.tokens {
+                if let TokenKind::Ident(id) = &tok.kind {
+                    if id == "WS_EX_NOREDIRECTIONBITMAP" {
+                        violations.push(Violation {
+                            check: "win32-dcomp-invariants",
+                            path: path.clone(),
+                            line: tok.line,
+                            col: tok.col,
+                            detail: "forbidden `WS_EX_NOREDIRECTIONBITMAP` in Win32 render layer"
+                                .to_owned(),
+                        });
+                    }
+                    if path == dcomp_rs && (id == "IDCompositionRectangleClip" || id == "SetClip") {
+                        violations.push(Violation {
+                            check: "win32-dcomp-invariants",
+                            path: path.clone(),
+                            line: tok.line,
+                            col: tok.col,
+                            detail: format!("forbidden `{id}` in `dcomp.rs`"),
+                        });
+                    }
+                }
+            }
+        }
+    }
+
     Ok(())
 }
 
@@ -640,9 +683,16 @@ fn check_macos_metal_invariants(
         }
     }
 
-    let ui_cargo = root.join("crates/ui/Cargo.toml");
-    if ui_cargo.is_file() {
-        let content = read_utf8(&ui_cargo)?;
+    for rel_manifest in [
+        "crates/ui/Cargo.toml",
+        "crates/platform/desktop_window/Cargo.toml",
+        "crates/platform/desktop_render/Cargo.toml",
+    ] {
+        let manifest_path = root.join(rel_manifest);
+        if !manifest_path.is_file() {
+            continue;
+        }
+        let content = read_utf8(&manifest_path)?;
         let mut in_macos_deps = false;
         let mut brace_depth = 0usize;
         let mut bracket_depth = 0usize;
@@ -653,9 +703,22 @@ fn check_macos_metal_invariants(
             }
             if brace_depth == 0
                 && bracket_depth == 0
-                && let Some(inner) = code.strip_prefix('[').and_then(|s| s.strip_suffix(']'))
+                && let Some(inner) = parse_toml_table_header(code)
             {
-                in_macos_deps = toml_table_applies_to_macos_deps(inner.trim());
+                in_macos_deps = toml_table_applies_to_macos_deps(inner);
+                if let Some(sub_dep) = toml_subtable_dep_for_macos(inner)
+                    && matches!(sub_dep, "wgpu" | "raw-window-handle" | "pollster")
+                {
+                    violations.push(Violation {
+                        check: "macos-metal-invariants",
+                        path: manifest_path.clone(),
+                        line: idx + 1,
+                        col: 1,
+                        detail: format!(
+                            "forbidden macOS dependency `{sub_dep}` in `{rel_manifest}`"
+                        ),
+                    });
+                }
                 continue;
             }
             if in_macos_deps
@@ -667,10 +730,10 @@ fn check_macos_metal_invariants(
             {
                 violations.push(Violation {
                     check: "macos-metal-invariants",
-                    path: ui_cargo.clone(),
+                    path: manifest_path.clone(),
                     line: idx + 1,
                     col: 1,
-                    detail: format!("forbidden macOS dependency `{key}` in `crates/ui/Cargo.toml`"),
+                    detail: format!("forbidden macOS dependency `{key}` in `{rel_manifest}`"),
                 });
             }
             update_toml_depths(code, &mut brace_depth, &mut bracket_depth);
@@ -678,8 +741,8 @@ fn check_macos_metal_invariants(
     }
 
     for dir in [
-        root.join("crates/ui/src/platform/macos"),
-        root.join("crates/ui/src/render/metal"),
+        root.join("crates/platform/desktop_window/src/macos"),
+        root.join("crates/platform/desktop_render/src/macos"),
     ] {
         if !dir.is_dir() {
             continue;
@@ -1646,29 +1709,335 @@ fn update_toml_depths(code: &str, brace_depth: &mut usize, bracket_depth: &mut u
     }
 }
 
-fn check_ui_cargo_no_features(
+fn toml_subtable_dep_for_macos(header: &str) -> Option<&str> {
+    let parts = split_toml_key_path(header)?;
+    if parts.len() == 2 && is_toml_dep_table_name(parts[0]) {
+        return Some(parts[1]);
+    }
+    if parts.len() == 4
+        && parts[0] == "target"
+        && is_toml_dep_table_name(parts[2])
+        && target_cfg_applies_to_macos(parts[1])
+    {
+        return Some(parts[3]);
+    }
+    None
+}
+
+fn target_cfg_applies_to_macos(cfg: &str) -> bool {
+    let lower: String = cfg
+        .chars()
+        .filter(|c| !c.is_ascii_whitespace())
+        .map(|c| c.to_ascii_lowercase())
+        .collect();
+    if lower.contains("macos") || lower.contains("apple-darwin") {
+        return true;
+    }
+    if lower.contains("not(") {
+        return true;
+    }
+    !(lower.contains("windows")
+        || lower.contains("linux")
+        || lower.contains("android")
+        || lower.contains("ios"))
+}
+
+fn is_toml_dep_table_name(name: &str) -> bool {
+    matches!(
+        name,
+        "dependencies" | "dev-dependencies" | "build-dependencies"
+    )
+}
+
+fn split_toml_key_path(mut s: &str) -> Option<Vec<&str>> {
+    let mut parts = Vec::new();
+    loop {
+        let (key, rest) = parse_toml_table_key(s)?;
+        parts.push(key);
+        let rest = rest.trim_start();
+        if rest.is_empty() {
+            return Some(parts);
+        }
+        s = rest.strip_prefix('.')?;
+    }
+}
+
+fn parse_toml_kv_assignment(code: &str) -> Option<(Vec<&str>, &str)> {
+    let mut s = code;
+    let mut keys = Vec::new();
+    loop {
+        let (key, rest) = parse_toml_table_key(s)?;
+        keys.push(key);
+        let rest = rest.trim_start();
+        if let Some(after_eq) = rest.strip_prefix('=') {
+            return Some((keys, after_eq));
+        }
+        s = rest.strip_prefix('.')?;
+    }
+}
+
+fn extract_toml_string_literal(val: &str) -> Option<String> {
+    let trimmed = val.trim_start();
+    let bytes = trimmed.as_bytes();
+    let q = *bytes.first()?;
+    if q == b'"' {
+        let mut i = 1usize;
+        let mut escaped = false;
+        let mut out = String::new();
+        while i < bytes.len() {
+            let b = bytes[i];
+            if escaped {
+                out.push(b as char);
+                escaped = false;
+                i += 1;
+            } else if b == b'\\' {
+                escaped = true;
+                i += 1;
+            } else if b == b'"' {
+                return Some(out);
+            } else {
+                let ch = trimmed[i..].chars().next()?;
+                out.push(ch);
+                i += ch.len_utf8();
+            }
+        }
+        None
+    } else if q == b'\'' {
+        let end = trimmed[1..].find('\'')?;
+        Some(trimmed[1..1 + end].to_owned())
+    } else {
+        None
+    }
+}
+
+fn is_forbidden_os_sdk_pkg(name: &str) -> bool {
+    let norm = name.replace('-', "_");
+    if norm.starts_with("objc2_") {
+        return true;
+    }
+    FORBIDDEN_OS_SDK_CRATES
+        .iter()
+        .any(|forbidden| forbidden.replace('-', "_") == norm)
+}
+
+enum OsBoundarySection {
+    DepTable,
+    DepSubTable {
+        dep_key: String,
+        package: Option<String>,
+        start_line: usize,
+    },
+    Other,
+}
+
+struct PendingOsDepEntry {
+    start_line: usize,
+    key: String,
+    package: Option<String>,
+}
+
+fn classify_os_boundary_section(header: &str, start_line: usize) -> OsBoundarySection {
+    let Some(parts) = split_toml_key_path(header) else {
+        return OsBoundarySection::Other;
+    };
+    if parts.len() == 1 && is_toml_dep_table_name(parts[0]) {
+        return OsBoundarySection::DepTable;
+    }
+    if parts.len() >= 2 && is_toml_dep_table_name(parts[0]) {
+        return OsBoundarySection::DepSubTable {
+            dep_key: parts[1].to_owned(),
+            package: None,
+            start_line,
+        };
+    }
+    if parts.len() == 3 && parts[0] == "target" && is_toml_dep_table_name(parts[2]) {
+        return OsBoundarySection::DepTable;
+    }
+    if parts.len() >= 4 && parts[0] == "target" && is_toml_dep_table_name(parts[2]) {
+        return OsBoundarySection::DepSubTable {
+            dep_key: parts[3].to_owned(),
+            package: None,
+            start_line,
+        };
+    }
+    OsBoundarySection::Other
+}
+
+fn check_os_sdk_dep_name(
+    path: &Path,
+    line: usize,
+    effective_pkg: &str,
+    violations: &mut Vec<Violation>,
+) {
+    if is_forbidden_os_sdk_pkg(effective_pkg) {
+        violations.push(Violation {
+            check: "os-sdk-boundary",
+            path: path.to_path_buf(),
+            line,
+            col: 1,
+            detail: format!(
+                "forbidden OS SDK dependency `{effective_pkg}` outside `crates/platform/*` and `crates/ai/llama_sys`"
+            ),
+        });
+    }
+}
+
+fn check_os_sdk_boundary(root: &Path, violations: &mut Vec<Violation>) -> Result<(), AuditError> {
+    let manifests = collect_workspace_manifests(root)?;
+    for path in manifests {
+        let rel_norm = path
+            .strip_prefix(root)
+            .unwrap_or(&path)
+            .to_string_lossy()
+            .replace('\\', "/");
+        if rel_norm.starts_with("crates/platform/") || rel_norm == "crates/ai/llama_sys/Cargo.toml"
+        {
+            continue;
+        }
+
+        let content = read_utf8(&path)?;
+        let mut section = OsBoundarySection::Other;
+        let mut brace_depth = 0usize;
+        let mut bracket_depth = 0usize;
+        let mut pending_dep: Option<PendingOsDepEntry> = None;
+
+        for (idx, raw_line) in content.lines().enumerate() {
+            let code = strip_toml_line_comment(raw_line).trim();
+            if code.is_empty() {
+                continue;
+            }
+            if brace_depth == 0
+                && bracket_depth == 0
+                && let Some(inner) = parse_toml_table_header(code)
+            {
+                if let Some(pending) = pending_dep.take() {
+                    let effective = pending.package.as_deref().unwrap_or(pending.key.as_str());
+                    check_os_sdk_dep_name(&path, pending.start_line, effective, violations);
+                }
+                if let OsBoundarySection::DepSubTable {
+                    dep_key,
+                    package,
+                    start_line,
+                } = section
+                {
+                    let effective = package.as_deref().unwrap_or(dep_key.as_str());
+                    check_os_sdk_dep_name(&path, start_line, effective, violations);
+                }
+                section = classify_os_boundary_section(inner, idx + 1);
+                continue;
+            }
+
+            match &mut section {
+                OsBoundarySection::DepTable => {
+                    if brace_depth == 0 && bracket_depth == 0 {
+                        if let Some((keys, after_eq)) = parse_toml_kv_assignment(code) {
+                            if keys.len() == 1 {
+                                let package = find_toml_key_value(after_eq, "package")
+                                    .and_then(extract_toml_string_literal);
+                                pending_dep = Some(PendingOsDepEntry {
+                                    start_line: idx + 1,
+                                    key: keys[0].to_owned(),
+                                    package,
+                                });
+                            } else if keys.len() >= 2 {
+                                if keys[1] == "package" {
+                                    if let Some(pkg) = extract_toml_string_literal(after_eq) {
+                                        check_os_sdk_dep_name(&path, idx + 1, &pkg, violations);
+                                    }
+                                } else {
+                                    check_os_sdk_dep_name(&path, idx + 1, keys[0], violations);
+                                }
+                            }
+                        }
+                    } else if brace_depth == 1
+                        && bracket_depth == 0
+                        && let Some(pending) = &mut pending_dep
+                        && let Some(pkg) = find_toml_key_value(code, "package")
+                            .and_then(extract_toml_string_literal)
+                    {
+                        pending.package = Some(pkg);
+                    }
+                }
+                OsBoundarySection::DepSubTable { package, .. } => {
+                    if brace_depth == 0
+                        && bracket_depth == 0
+                        && let Some((keys, after_eq)) = parse_toml_kv_assignment(code)
+                        && keys.len() == 1
+                        && keys[0] == "package"
+                        && let Some(pkg) = extract_toml_string_literal(after_eq)
+                    {
+                        *package = Some(pkg);
+                    }
+                }
+                OsBoundarySection::Other => {}
+            }
+
+            update_toml_depths(code, &mut brace_depth, &mut bracket_depth);
+            if brace_depth == 0
+                && bracket_depth == 0
+                && let Some(pending) = pending_dep.take()
+            {
+                let effective = pending.package.as_deref().unwrap_or(pending.key.as_str());
+                check_os_sdk_dep_name(&path, pending.start_line, effective, violations);
+            }
+        }
+
+        if let Some(pending) = pending_dep.take() {
+            let effective = pending.package.as_deref().unwrap_or(pending.key.as_str());
+            check_os_sdk_dep_name(&path, pending.start_line, effective, violations);
+        }
+        if let OsBoundarySection::DepSubTable {
+            dep_key,
+            package,
+            start_line,
+        } = section
+        {
+            let effective = package.as_deref().unwrap_or(dep_key.as_str());
+            check_os_sdk_dep_name(&path, start_line, effective, violations);
+        }
+    }
+
+    Ok(())
+}
+
+fn check_ui_and_platform_no_features(
     root: &Path,
     violations: &mut Vec<Violation>,
 ) -> Result<(), AuditError> {
-    let cargo_toml = root.join("crates/ui/Cargo.toml");
-    if !cargo_toml.is_file() {
-        return Ok(());
+    let mut manifests = vec![root.join("crates/ui/Cargo.toml")];
+    let platform_dir = root.join("crates/platform");
+    if platform_dir.is_dir() {
+        for entry in read_dir_sorted(&platform_dir)? {
+            if entry.is_dir() {
+                manifests.push(entry.join("Cargo.toml"));
+            }
+        }
     }
-    let content = read_utf8(&cargo_toml)?;
-    for (idx, raw_line) in content.lines().enumerate() {
-        let trimmed = raw_line.trim();
-        if trimmed.starts_with('#') {
+    for cargo_toml in manifests {
+        if !cargo_toml.is_file() {
             continue;
         }
-        let code = strip_toml_line_comment(trimmed).trim();
-        if is_toml_features_table_header(code) {
-            violations.push(Violation {
-                check: "ui-no-features",
-                path: cargo_toml.clone(),
-                line: idx + 1,
-                col: 1,
-                detail: format!("forbidden `{code}` table in `crates/ui/Cargo.toml`"),
-            });
+        let rel = cargo_toml
+            .strip_prefix(root)
+            .unwrap_or(&cargo_toml)
+            .to_string_lossy()
+            .replace('\\', "/");
+        let content = read_utf8(&cargo_toml)?;
+        for (idx, raw_line) in content.lines().enumerate() {
+            let trimmed = raw_line.trim();
+            if trimmed.starts_with('#') {
+                continue;
+            }
+            let code = strip_toml_line_comment(trimmed).trim();
+            if is_toml_features_table_header(code) {
+                violations.push(Violation {
+                    check: "ui-and-platform-no-features",
+                    path: cargo_toml.clone(),
+                    line: idx + 1,
+                    col: 1,
+                    detail: format!("forbidden `{code}` table in `{rel}`"),
+                });
+            }
         }
     }
     Ok(())

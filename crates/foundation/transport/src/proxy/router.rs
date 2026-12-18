@@ -15,20 +15,9 @@ use smol_str::SmolStr;
 use tokio::sync::watch;
 use url::Url;
 
-#[cfg(target_os = "linux")]
-use super::os_linux;
-#[cfg(target_os = "macos")]
-use super::os_macos;
-#[cfg(windows)]
-use super::os_windows;
 use crate::error::TransportError;
 
-#[cfg(target_os = "linux")]
-pub type DefaultSystemProxy = os_linux::LinuxSystemProxy;
-#[cfg(target_os = "macos")]
-pub type DefaultSystemProxy = os_macos::MacosSystemProxy;
-#[cfg(windows)]
-pub type DefaultSystemProxy = os_windows::WindowsSystemProxy;
+pub type DefaultSystemProxy = super::system::OsSystemProxy;
 
 #[derive(Clone, Debug, Eq, Hash, PartialEq)]
 pub struct RouteKey(SmolStr);

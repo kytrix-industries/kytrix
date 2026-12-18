@@ -28,6 +28,7 @@ pub enum CoverageScope {
 pub enum CoverageGroup {
     Foundation,
     Data,
+    Platform,
     Ui,
 }
 
@@ -36,6 +37,7 @@ impl CoverageGroup {
         match value {
             "foundation" => Some(Self::Foundation),
             "data" => Some(Self::Data),
+            "platform" => Some(Self::Platform),
             "ui" => Some(Self::Ui),
             _ => None,
         }
@@ -45,6 +47,7 @@ impl CoverageGroup {
         match self {
             Self::Foundation => "foundation",
             Self::Data => "data",
+            Self::Platform => "platform",
             Self::Ui => "ui",
         }
     }
@@ -100,7 +103,9 @@ pub enum CoverageError {
     MissingLlvmTool { tool: String, sysroot: PathBuf },
     #[error("no coverage target crates found for the requested scope")]
     NoTargets,
-    #[error("crate `{0}` not found under crates/foundation, crates/data, or crates/ui")]
+    #[error(
+        "crate `{0}` not found under crates/foundation, crates/data, crates/platform, or crates/ui"
+    )]
     CrateNotFound(String),
     #[error("io error on {path:?}: {source}")]
     Io {
@@ -229,6 +234,8 @@ pub(crate) fn discover_targets(
 
 pub(crate) fn is_baseline_crate_dir(manifest_dir: &str) -> bool {
     manifest_dir == "crates/ui"
+        || manifest_dir == "crates/platform/desktop_window"
+        || manifest_dir == "crates/platform/desktop_render"
         || manifest_dir.starts_with("crates/foundation/")
         || manifest_dir.starts_with("crates/data/")
 }
@@ -386,10 +393,13 @@ fn execute_targets(
     }
 
     let mut parallel_indices = Vec::new();
-    let mut ui_indices = Vec::new();
+    let mut serial_indices = Vec::new();
     for (idx, target) in targets.iter().enumerate() {
-        if target.package == "ui" {
-            ui_indices.push(idx);
+        if matches!(
+            target.package.as_str(),
+            "ui" | "platform_desktop_window" | "platform_desktop_render"
+        ) {
+            serial_indices.push(idx);
         } else {
             parallel_indices.push(idx);
         }
@@ -430,7 +440,7 @@ fn execute_targets(
         }
     });
 
-    for idx in ui_indices {
+    for idx in serial_indices {
         let target = &targets[idx];
         let exes = executables_by_pkg
             .get(&target.package)

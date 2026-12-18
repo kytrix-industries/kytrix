@@ -13,6 +13,7 @@ use std::{
 use ahash::{AHashMap, AHashSet};
 use i18n::locale::Locale;
 use parking_lot::Mutex;
+use platform_keyring::{api::Keyring, error::KeyringError};
 use proptest::prelude::*;
 use serde::{Serialize, Serializer};
 use smol_str::SmolStr;
@@ -31,9 +32,8 @@ use crate::{
         NetworkSettings, OkxRegion, ProxyProtocol, ProxyRoute, TranslationSettings, VenueSettings,
     },
     secret::{
-        DEFAULT_KEYRING_SERVICE, InMemorySecretStore, KeyringBackend, KeyringSecretStore,
-        MAX_SECRET_BYTES, SecretKey, SecretStore, map_delete_result, map_get_result,
-        map_keyring_error,
+        DEFAULT_KEYRING_SERVICE, InMemorySecretStore, KeyringSecretStore, MAX_SECRET_BYTES,
+        SecretKey, SecretStore,
     },
     storage::{
         DebouncedJsonStore, RecoveryInfo, allocate_backup_path, load_or_recover, parent_dir,
@@ -163,7 +163,7 @@ impl BlockingGate {
 
 struct MockKeyringBackend {
     entries: Mutex<AHashMap<(SmolStr, SmolStr), Zeroizing<String>>>,
-    fail_with: Mutex<Option<fn() -> SecretError>>,
+    fail_with: Mutex<Option<fn() -> KeyringError>>,
     panic_on_call: Mutex<bool>,
     gate: Mutex<Option<Arc<BlockingGate>>>,
     calls: AtomicUsize,
@@ -180,7 +180,7 @@ impl MockKeyringBackend {
         }
     }
 
-    fn set_error(&self, factory: Option<fn() -> SecretError>) {
+    fn set_error(&self, factory: Option<fn() -> KeyringError>) {
         *self.fail_with.lock() = factory;
     }
 
@@ -200,7 +200,7 @@ impl MockKeyringBackend {
         &self,
         service: &str,
         account: &str,
-    ) -> Result<Option<Arc<BlockingGate>>, SecretError> {
+    ) -> Result<Option<Arc<BlockingGate>>, KeyringError> {
         self.calls.fetch_add(1, Ordering::SeqCst);
         let gate = self.gate.lock().clone();
         if let Some(gate_ref) = gate.as_ref() {
@@ -213,26 +213,26 @@ impl MockKeyringBackend {
             return Err(factory());
         }
         if service.is_empty() || account.is_empty() {
-            return Err(SecretError::Io {
-                reason: SmolStr::new_static("empty keyring identifier"),
-            });
+            return Err(KeyringError::Io(SmolStr::new_static(
+                "empty keyring identifier",
+            )));
         }
         if account.bytes().any(|b| b.is_ascii_control() || b == b'/') {
-            return Err(SecretError::Io {
-                reason: SmolStr::new_static("invalid character in keyring account"),
-            });
+            return Err(KeyringError::Io(SmolStr::new_static(
+                "invalid character in keyring account",
+            )));
         }
         if account.len() > 512 {
-            return Err(SecretError::Io {
-                reason: SmolStr::new_static("keyring account exceeds backend limit"),
-            });
+            return Err(KeyringError::Io(SmolStr::new_static(
+                "keyring account exceeds backend limit",
+            )));
         }
         Ok(gate)
     }
 }
 
-impl KeyringBackend for MockKeyringBackend {
-    fn get(&self, service: &str, account: &str) -> Result<Option<Zeroizing<String>>, SecretError> {
+impl Keyring for MockKeyringBackend {
+    fn get(&self, service: &str, account: &str) -> Result<Option<Zeroizing<String>>, KeyringError> {
         let gate = self.validate_and_gate(service, account)?;
         let key = (SmolStr::new(service), SmolStr::new(account));
         let value = self.entries.lock().get(&key).cloned();
@@ -247,7 +247,7 @@ impl KeyringBackend for MockKeyringBackend {
         service: &str,
         account: &str,
         secret: Zeroizing<String>,
-    ) -> Result<(), SecretError> {
+    ) -> Result<(), KeyringError> {
         let gate = self.validate_and_gate(service, account)?;
         let key = (SmolStr::new(service), SmolStr::new(account));
         self.entries.lock().insert(key, secret);
@@ -257,7 +257,7 @@ impl KeyringBackend for MockKeyringBackend {
         Ok(())
     }
 
-    fn delete(&self, service: &str, account: &str) -> Result<(), SecretError> {
+    fn delete(&self, service: &str, account: &str) -> Result<(), KeyringError> {
         let gate = self.validate_and_gate(service, account)?;
         let key = (SmolStr::new(service), SmolStr::new(account));
         self.entries.lock().remove(&key);
@@ -1460,57 +1460,12 @@ fn secret_keys_and_in_memory_store() {
 #[test]
 fn keyring_error_mapping_and_store_constructors() {
     assert!(matches!(
-        map_keyring_error(keyring::Error::NoStorageAccess(Box::new(io::Error::other(
-            "locked"
-        )))),
-        SecretError::Unavailable { .. }
+        SecretError::from(KeyringError::Unavailable(SmolStr::new_static("locked"))),
+        SecretError::Unavailable { reason } if reason == "locked"
     ));
     assert!(matches!(
-        map_keyring_error(keyring::Error::NoDefaultStore),
-        SecretError::Unavailable { .. }
-    ));
-    assert!(matches!(
-        map_keyring_error(keyring::Error::Invalid("k".to_owned(), "v".to_owned())),
-        SecretError::Io { .. }
-    ));
-    assert!(matches!(
-        map_keyring_error(keyring::Error::TooLong("secret".to_owned(), 256)),
-        SecretError::Io { .. }
-    ));
-    assert!(matches!(
-        map_keyring_error(keyring::Error::BadEncoding(vec![0xff])),
-        SecretError::Io { .. }
-    ));
-
-    assert_eq!(
-        map_get_result(Ok("pw".to_owned()))
-            .unwrap()
-            .as_deref()
-            .map(String::as_str),
-        Some("pw")
-    );
-    assert_eq!(map_get_result(Err(keyring::Error::NoEntry)).unwrap(), None);
-    assert!(matches!(
-        map_get_result(Err(keyring::Error::NoDefaultStore)),
-        Err(SecretError::Unavailable { .. })
-    ));
-    assert!(matches!(
-        map_get_result(Err(keyring::Error::TooLong("pw".to_owned(), 64))),
-        Err(SecretError::Io { .. })
-    ));
-
-    assert!(map_delete_result(Ok(())).is_ok());
-    assert!(map_delete_result(Err(keyring::Error::NoEntry)).is_ok());
-    assert!(matches!(
-        map_delete_result(Err(keyring::Error::NoDefaultStore)),
-        Err(SecretError::Unavailable { .. })
-    ));
-    assert!(matches!(
-        map_delete_result(Err(keyring::Error::Invalid(
-            "account".to_owned(),
-            "empty".to_owned()
-        ))),
-        Err(SecretError::Io { .. })
+        SecretError::from(KeyringError::Io(SmolStr::new_static("pipe broken"))),
+        SecretError::Io { reason } if reason == "pipe broken"
     ));
 
     let rt = test_runtime();
@@ -1570,11 +1525,11 @@ fn keyring_secret_store_mock_fault_matrix_and_cancellation() {
         assert!(backend.validate_and_gate("test.service", "ok").is_ok());
         assert!(matches!(
             backend.validate_and_gate("", "ok"),
-            Err(SecretError::Io { .. })
+            Err(KeyringError::Io(_))
         ));
         assert!(matches!(
             backend.validate_and_gate("test.service", ""),
-            Err(SecretError::Io { .. })
+            Err(KeyringError::Io(_))
         ));
         let empty_service_store =
             KeyringSecretStore::with_backend(rt.handle().clone(), Arc::clone(&backend), "");
@@ -1607,8 +1562,8 @@ fn keyring_secret_store_mock_fault_matrix_and_cancellation() {
             Err(SecretError::Io { .. })
         ));
 
-        backend.set_error(Some(|| SecretError::Unavailable {
-            reason: SmolStr::new_static("locked"),
+        backend.set_error(Some(|| {
+            KeyringError::Unavailable(SmolStr::new_static("locked"))
         }));
         assert!(matches!(
             store.get(&key).await,
@@ -1623,9 +1578,7 @@ fn keyring_secret_store_mock_fault_matrix_and_cancellation() {
             Err(SecretError::Unavailable { .. })
         ));
 
-        backend.set_error(Some(|| SecretError::Io {
-            reason: SmolStr::new_static("io fail"),
-        }));
+        backend.set_error(Some(|| KeyringError::Io(SmolStr::new_static("io fail"))));
         assert!(matches!(store.get(&key).await, Err(SecretError::Io { .. })));
         assert!(matches!(
             store.set(&key, Zeroizing::new("a".to_owned())).await,

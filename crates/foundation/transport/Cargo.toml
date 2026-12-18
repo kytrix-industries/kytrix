@@ -13,6 +13,7 @@ http.workspace = true
 log.workspace = true
 parking_lot.workspace = true
 percent-encoding.workspace = true
+platform_proxy.workspace = true
 reqwest = { workspace = true, features = [
     "brotli",
     "default-tls",
@@ -28,20 +29,6 @@ tokio.workspace = true
 tokio-util.workspace = true
 url.workspace = true
 yawc = { workspace = true, features = ["reqwest"] }
-
-[target.'cfg(windows)'.dependencies]
-windows = { workspace = true, features = [
-    "Win32_Foundation",
-    "Win32_Networking_WinHttp",
-    "Win32_System_Memory",
-] }
-
-[target.'cfg(target_os = "macos")'.dependencies]
-core-foundation.workspace = true
-core-foundation-sys.workspace = true
-
-[target.'cfg(any(target_os = "linux", target_os = "macos"))'.dependencies]
-boa_engine.workspace = true
 
 [dev-dependencies]
 hyper = { workspace = true, features = ["http1", "server"] }

@@ -1,16 +1,11 @@
-use std::{ops::Range, path::Path};
+use std::ops::Range;
 
 use accesskit::{ActionRequest, Role, Toggled, TreeUpdate};
 use ahash::AHashMap;
+use platform_clipboard::api::MemoryClipboard;
 use smallvec::SmallVec;
 use smol_str::SmolStr;
 
-#[cfg(target_os = "windows")]
-use crate::render::d3d12::renderer::D3d12Renderer as HeadlessRenderer;
-#[cfg(target_os = "macos")]
-use crate::render::metal::renderer::MetalRenderer as HeadlessRenderer;
-#[cfg(target_os = "linux")]
-use crate::render::wgpu_backend::WgpuRenderer as HeadlessRenderer;
 use crate::{
     animation::NodeMotionSnapshot,
     app::{App, FrameOutcome, Window},
@@ -23,192 +18,28 @@ use crate::{
     interaction::DispatchOutcome,
     math::{LogicalPoint, LogicalSize, ScaleFactor, px},
     reactive::ReactiveRuntime,
-    render::{capacity::BackendMode, types::RendererBackend},
+    render::{
+        bridge::NativeRenderer,
+        types::{BackendMode, RendererBackend},
+    },
     tree::{NodeId, NodeKind, WindowId},
 };
 
-#[derive(Clone, Copy, Debug, Default, PartialEq)]
-pub struct GpuTelemetry {
-    pub command_allocators: usize,
-    pub max_in_flight: usize,
-    pub committed_gpu_bytes: u64,
-    pub gpu_alloc_count: u64,
-    pub partial_scissor_frames: u64,
-    pub full_render_frames: u64,
-    pub swapchain_recreate_count: u64,
-    pub resize_buffers_count: u64,
-    pub dirty_present_count: u64,
-    pub current_max_latency: u32,
-    pub last_gpu_time_us: f64,
-    pub upload_arena_reallocs: u64,
-}
+#[cfg(target_os = "windows")]
+pub(crate) type HeadlessRenderer =
+    NativeRenderer<platform_desktop_render::windows::renderer::D3d12Renderer>;
+#[cfg(target_os = "macos")]
+pub(crate) type HeadlessRenderer =
+    NativeRenderer<platform_desktop_render::macos::renderer::MetalRenderer>;
+#[cfg(target_os = "linux")]
+pub(crate) type HeadlessRenderer =
+    NativeRenderer<platform_desktop_render::linux::renderer::WgpuRenderer>;
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct RenderStats {
-    pub draw_calls: usize,
-    pub solid_quads: usize,
-    pub effect_quads: usize,
-    pub glyph_quads: usize,
-    pub chart_triangles: usize,
-    pub atlas_upload_bytes: u64,
-    pub frame_time_us: u64,
-    pub backend_name: &'static str,
-    pub skipped: bool,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub struct ImageDiffMetrics {
-    pub max_channel_diff: u8,
-    pub mean_abs_diff: f32,
-    pub differing_pixels: usize,
-    pub total_pixels: usize,
-}
-
-impl ImageDiffMetrics {
-    pub fn differing_ratio(&self) -> f32 {
-        if self.total_pixels == 0 {
-            0.0
-        } else {
-            self.differing_pixels as f32 / self.total_pixels as f32
-        }
-    }
-}
-
-#[derive(Clone, Copy, Debug, Default, PartialEq)]
-pub struct RegionStats {
-    pub pixel_count: usize,
-    pub mean_rgba: [f32; 4],
-    pub non_bg_pixels: usize,
-    pub min_luma: u8,
-    pub max_luma: u8,
-}
-
-impl RegionStats {
-    pub fn non_bg_ratio(&self) -> f32 {
-        if self.pixel_count == 0 {
-            0.0
-        } else {
-            self.non_bg_pixels as f32 / self.pixel_count as f32
-        }
-    }
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct RgbaImage {
-    pub width: u32,
-    pub height: u32,
-    pub pixels: Vec<u8>,
-}
-
-impl RgbaImage {
-    pub fn pixel_at(&self, x: u32, y: u32) -> [u8; 4] {
-        if x >= self.width || y >= self.height {
-            return [0; 4];
-        }
-        let o = (y as usize * self.width as usize + x as usize) * 4;
-        self.pixels[o..o + 4].try_into().unwrap_or([0; 4])
-    }
-
-    pub fn region_stats(
-        &self,
-        x: u32,
-        y: u32,
-        w: u32,
-        h: u32,
-        bg: [u8; 4],
-        tol: u8,
-    ) -> RegionStats {
-        let x0 = x.min(self.width);
-        let y0 = y.min(self.height);
-        let x1 = x.saturating_add(w).min(self.width);
-        let y1 = y.saturating_add(h).min(self.height);
-        if x0 >= x1 || y0 >= y1 {
-            return RegionStats::default();
-        }
-        let (mut sum, mut count, mut non_bg) = ([0u64; 4], 0usize, 0usize);
-        let (mut min_luma, mut max_luma) = (255u8, 0u8);
-        for py in y0..y1 {
-            for px_x in x0..x1 {
-                let p = self.pixel_at(px_x, py);
-                for c in 0..4 {
-                    sum[c] += p[c] as u64;
-                }
-                let luma = ((p[0] as u32 * 54 + p[1] as u32 * 183 + p[2] as u32 * 19) >> 8) as u8;
-                min_luma = min_luma.min(luma);
-                max_luma = max_luma.max(luma);
-                let diff = p[0]
-                    .abs_diff(bg[0])
-                    .max(p[1].abs_diff(bg[1]))
-                    .max(p[2].abs_diff(bg[2]))
-                    .max(p[3].abs_diff(bg[3]));
-                non_bg += usize::from(diff > tol);
-                count += 1;
-            }
-        }
-        let denom = count as f32;
-        RegionStats {
-            pixel_count: count,
-            mean_rgba: [
-                sum[0] as f32 / denom,
-                sum[1] as f32 / denom,
-                sum[2] as f32 / denom,
-                sum[3] as f32 / denom,
-            ],
-            non_bg_pixels: non_bg,
-            min_luma,
-            max_luma,
-        }
-    }
-
-    pub fn save_png(&self, path: impl AsRef<Path>) -> Result<(), RenderError> {
-        self.save_png_path(path.as_ref())
-    }
-
-    fn save_png_path(&self, path: &Path) -> Result<(), RenderError> {
-        if let Some(p) = path.parent()
-            && !p.as_os_str().is_empty()
-        {
-            let _ = std::fs::create_dir_all(p);
-        }
-        image::RgbaImage::from_raw(self.width, self.height, self.pixels.clone())
-            .ok_or_else(|| RenderError::Readback("invalid image buffer size".into()))?
-            .save(path)
-            .map_err(|e| RenderError::Readback(e.to_string().into()))
-    }
-
-    pub fn diff(&self, other: &Self, tol: u8) -> Result<ImageDiffMetrics, RenderError> {
-        if (self.width, self.height) != (other.width, other.height) {
-            return Err(RenderError::Readback(
-                "image dimensions do not match".into(),
-            ));
-        }
-        let total = self.width as usize * self.height as usize;
-        let (mut max_diff, mut sum_diff, mut diff_pixels) = (0u8, 0u64, 0usize);
-        for (a, b) in self
-            .pixels
-            .as_chunks::<4>()
-            .0
-            .iter()
-            .zip(other.pixels.as_chunks::<4>().0)
-        {
-            let d = [0, 1, 2, 3].map(|i| a[i].abs_diff(b[i]));
-            let m = d[0].max(d[1]).max(d[2]).max(d[3]);
-            max_diff = max_diff.max(m);
-            diff_pixels += usize::from(m > tol);
-            sum_diff += d.iter().map(|&v| v as u64).sum::<u64>();
-        }
-        Ok(ImageDiffMetrics {
-            max_channel_diff: max_diff,
-            mean_abs_diff: if total > 0 {
-                sum_diff as f32 / (total as f32 * 4.0)
-            } else {
-                0.0
-            },
-            differing_pixels: diff_pixels,
-            total_pixels: total,
-        })
-    }
-}
+pub type GpuTelemetry = platform_desktop_render::packet::GpuTelemetry;
+pub type RenderStats = platform_desktop_render::packet::RenderStats;
+pub type ImageDiffMetrics = platform_desktop_render::packet::ImageDiffMetrics;
+pub type RegionStats = platform_desktop_render::packet::RegionStats;
+pub type RgbaImage = platform_desktop_render::packet::RgbaImage;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct SceneSnapshot {
@@ -753,87 +584,14 @@ fn record_spawn_detached(program: &str, args: &[&str]) {
     ));
 }
 
-#[cfg(target_os = "windows")]
-static MEMORY_WIN32_CLIPBOARD: parking_lot::Mutex<String> = parking_lot::Mutex::new(String::new());
-
-#[cfg(target_os = "windows")]
-struct MemoryWin32ClipboardApi;
-
-#[cfg(target_os = "windows")]
-impl crate::platform::windows::clipboard::ClipboardApi for MemoryWin32ClipboardApi {
-    fn open(&self, _: windows::Win32::Foundation::HWND) -> bool {
-        true
-    }
-    fn close(&self) {}
-    fn empty(&self) -> Result<(), crate::error::PlatformError> {
-        MEMORY_WIN32_CLIPBOARD.lock().clear();
-        Ok(())
-    }
-    fn get_unicode_text(&self) -> Result<String, crate::error::PlatformError> {
-        Ok(MEMORY_WIN32_CLIPBOARD.lock().clone())
-    }
-    fn set_unicode_text(&self, wide: &[u16]) -> Result<(), crate::error::PlatformError> {
-        let len = wide.iter().take_while(|&&c| c != 0).count();
-        *MEMORY_WIN32_CLIPBOARD.lock() = String::from_utf16_lossy(&wide[..len]);
-        Ok(())
-    }
-}
-
-#[cfg(target_os = "windows")]
-fn memory_win32_clipboard_api() -> &'static dyn crate::platform::windows::clipboard::ClipboardApi {
-    &MemoryWin32ClipboardApi
-}
-
-#[cfg(target_os = "macos")]
-static MEMORY_MACOS_PASTEBOARD: parking_lot::Mutex<Option<String>> = parking_lot::Mutex::new(None);
-
-#[cfg(target_os = "macos")]
-struct MemoryMacOsPasteboardOps;
-
-#[cfg(target_os = "macos")]
-impl crate::platform::macos::clipboard::PasteboardOps for MemoryMacOsPasteboardOps {
-    fn read_string(&self) -> Option<String> {
-        MEMORY_MACOS_PASTEBOARD.lock().clone()
-    }
-    fn write_string(&self, text: &str) -> bool {
-        *MEMORY_MACOS_PASTEBOARD.lock() = Some(text.to_owned());
-        true
-    }
-}
-
-#[cfg(target_os = "macos")]
-fn memory_macos_pasteboard_ops() -> &'static dyn crate::platform::macos::clipboard::PasteboardOps {
-    &MemoryMacOsPasteboardOps
-}
-
 #[doc(hidden)]
 pub struct HostIsolationGuard {
     prev_spawn: fn(&str, &[&str]),
+    prev_clipboard: Option<MemoryClipboard>,
     #[cfg(target_os = "windows")]
-    prev_clipboard: fn() -> &'static dyn crate::platform::windows::clipboard::ClipboardApi,
-    #[cfg(target_os = "windows")]
-    prev_show_window: fn(
-        windows::Win32::Foundation::HWND,
-        windows::Win32::UI::WindowsAndMessaging::SHOW_WINDOW_CMD,
-    ),
-    #[cfg(target_os = "windows")]
-    prev_create_config: crate::platform::windows::window::Win32CreateConfigFn,
-    #[cfg(target_os = "windows")]
-    prev_post_create: crate::platform::windows::window::Win32PostCreateFn,
-    #[cfg(target_os = "windows")]
-    prev_reveal_window: fn(windows::Win32::Foundation::HWND),
-    #[cfg(target_os = "windows")]
-    prev_first_reveal_flush: fn(),
+    stealth: Option<platform_desktop_window::windows::stealth::Win32StealthGuard>,
     #[cfg(target_os = "macos")]
-    prev_pasteboard: fn() -> &'static dyn crate::platform::macos::clipboard::PasteboardOps,
-    #[cfg(target_os = "macos")]
-    prev_activation_policy: fn() -> objc2_app_kit::NSApplicationActivationPolicy,
-    #[cfg(target_os = "macos")]
-    prev_window_origin: fn() -> objc2_foundation::NSPoint,
-    #[cfg(target_os = "macos")]
-    prev_post_create: fn(&objc2_app_kit::NSWindow),
-    #[cfg(target_os = "macos")]
-    prev_reveal_window: fn(&objc2_app_kit::NSWindow),
+    stealth: Option<platform_desktop_window::macos::stealth::MacOsStealthGuard>,
     lock_guard: Option<parking_lot::MutexGuard<'static, ()>>,
 }
 
@@ -842,88 +600,18 @@ impl HostIsolationGuard {
         let lock_guard = HOST_ISOLATION_LOCK.lock();
         CAPTURED_SPAWNS.lock().clear();
         let prev_spawn = crate::platform::host::replace_spawn_detached(record_spawn_detached);
+        let prev_clipboard = crate::platform::native_host::replace_memory_clipboard_override(Some(
+            MemoryClipboard::new(),
+        ));
         #[cfg(target_os = "windows")]
-        let (
-            prev_clipboard,
-            prev_show_window,
-            prev_create_config,
-            prev_post_create,
-            prev_reveal_window,
-            prev_first_reveal_flush,
-        ) = {
-            MEMORY_WIN32_CLIPBOARD.lock().clear();
-            (
-                crate::platform::windows::clipboard::replace_clipboard_api(
-                    memory_win32_clipboard_api,
-                ),
-                crate::platform::windows::window::replace_show_window(
-                    crate::platform::windows::window::stealth_show_window,
-                ),
-                crate::platform::windows::window::replace_create_config(
-                    crate::platform::windows::window::stealth_create_config,
-                ),
-                crate::platform::windows::window::replace_post_create(
-                    crate::platform::windows::window::stealth_post_create,
-                ),
-                crate::platform::windows::window::replace_reveal_window(
-                    crate::platform::windows::window::noop_reveal_window,
-                ),
-                crate::platform::windows::chrome::replace_first_reveal_flush(
-                    crate::platform::windows::chrome::noop_first_reveal_flush,
-                ),
-            )
-        };
+        let stealth = Some(platform_desktop_window::windows::stealth::Win32StealthGuard::enter());
         #[cfg(target_os = "macos")]
-        let (
-            prev_pasteboard,
-            prev_activation_policy,
-            prev_window_origin,
-            prev_post_create,
-            prev_reveal_window,
-        ) = {
-            *MEMORY_MACOS_PASTEBOARD.lock() = None;
-            (
-                crate::platform::macos::clipboard::replace_pasteboard_ops(
-                    memory_macos_pasteboard_ops,
-                ),
-                crate::platform::macos::event_loop::replace_activation_policy(
-                    crate::platform::macos::event_loop::stealth_activation_policy,
-                ),
-                crate::platform::macos::window::replace_window_origin(
-                    crate::platform::macos::window::stealth_window_origin,
-                ),
-                crate::platform::macos::window::replace_post_create(
-                    crate::platform::macos::window::stealth_post_create,
-                ),
-                crate::platform::macos::window::replace_reveal_window(
-                    crate::platform::macos::window::noop_reveal_window,
-                ),
-            )
-        };
+        let stealth = Some(platform_desktop_window::macos::stealth::MacOsStealthGuard::enter());
         Self {
             prev_spawn,
-            #[cfg(target_os = "windows")]
             prev_clipboard,
-            #[cfg(target_os = "windows")]
-            prev_show_window,
-            #[cfg(target_os = "windows")]
-            prev_create_config,
-            #[cfg(target_os = "windows")]
-            prev_post_create,
-            #[cfg(target_os = "windows")]
-            prev_reveal_window,
-            #[cfg(target_os = "windows")]
-            prev_first_reveal_flush,
-            #[cfg(target_os = "macos")]
-            prev_pasteboard,
-            #[cfg(target_os = "macos")]
-            prev_activation_policy,
-            #[cfg(target_os = "macos")]
-            prev_window_origin,
-            #[cfg(target_os = "macos")]
-            prev_post_create,
-            #[cfg(target_os = "macos")]
-            prev_reveal_window,
+            #[cfg(any(target_os = "windows", target_os = "macos"))]
+            stealth,
             lock_guard: Some(lock_guard),
         }
     }
@@ -935,29 +623,11 @@ impl HostIsolationGuard {
 
 impl Drop for HostIsolationGuard {
     fn drop(&mut self) {
-        #[cfg(target_os = "windows")]
-        {
-            let _ = crate::platform::windows::chrome::replace_first_reveal_flush(
-                self.prev_first_reveal_flush,
-            );
-            let _ =
-                crate::platform::windows::window::replace_reveal_window(self.prev_reveal_window);
-            let _ = crate::platform::windows::window::replace_post_create(self.prev_post_create);
-            let _ =
-                crate::platform::windows::window::replace_create_config(self.prev_create_config);
-            let _ = crate::platform::windows::window::replace_show_window(self.prev_show_window);
-            let _ = crate::platform::windows::clipboard::replace_clipboard_api(self.prev_clipboard);
-        }
-        #[cfg(target_os = "macos")]
-        {
-            let _ = crate::platform::macos::window::replace_reveal_window(self.prev_reveal_window);
-            let _ = crate::platform::macos::window::replace_post_create(self.prev_post_create);
-            let _ = crate::platform::macos::window::replace_window_origin(self.prev_window_origin);
-            let _ = crate::platform::macos::event_loop::replace_activation_policy(
-                self.prev_activation_policy,
-            );
-            let _ = crate::platform::macos::clipboard::replace_pasteboard_ops(self.prev_pasteboard);
-        }
+        #[cfg(any(target_os = "windows", target_os = "macos"))]
+        drop(self.stealth.take());
+        let _ = crate::platform::native_host::replace_memory_clipboard_override(
+            self.prev_clipboard.take(),
+        );
         let _ = crate::platform::host::replace_spawn_detached(self.prev_spawn);
         drop(self.lock_guard.take());
     }

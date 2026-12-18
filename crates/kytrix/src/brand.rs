@@ -26,7 +26,9 @@ impl BrandAsset {
     pub const ALL: &'static [Self] = &[Self::Symbol, Self::SymbolSmall, Self::Wordmark];
 
     pub const fn resource_id(self) -> ResourceId {
-        ResourceId(BRAND_RESOURCE_ID_BASE | (self as u32))
+        ResourceId {
+            0: BRAND_RESOURCE_ID_BASE | (self as u32),
+        }
     }
 
     pub const fn svg_source(self) -> &'static str {

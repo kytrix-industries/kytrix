@@ -17,7 +17,9 @@ pub const MEDIA_URL_MAX_BYTES: usize = 2_048;
 static NEXT_MEDIA_RESOURCE_ID: AtomicU32 = AtomicU32::new(100_000);
 
 pub fn next_media_resource_id() -> ResourceId {
-    ResourceId(NEXT_MEDIA_RESOURCE_ID.fetch_add(1, Ordering::Relaxed))
+    ResourceId {
+        0: NEXT_MEDIA_RESOURCE_ID.fetch_add(1, Ordering::Relaxed),
+    }
 }
 
 pub fn plausible_media_url(url: &str) -> bool {

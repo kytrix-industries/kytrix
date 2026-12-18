@@ -54,7 +54,7 @@ fn metal_hardware_vs_software_parity_psos_ring_and_resize_trim() {
             );
             ctx.mount_image(
                 card,
-                ImageContent::new(ResourceId(1), Arc::clone(&amber)),
+                ImageContent::new(ResourceId { 0: 1 }, Arc::clone(&amber)),
                 LayoutStyle::default().size(px(24.0), px(24.0)),
                 px(0.0),
             );

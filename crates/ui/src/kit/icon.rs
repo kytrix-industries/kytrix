@@ -36,7 +36,9 @@ macro_rules! define_icons {
                 $(Self::$b_variant,)*
             ];
             pub const fn resource_id(self) -> ResourceId {
-                ResourceId(ICON_RESOURCE_ID_BASE | (self as u32))
+                ResourceId {
+                    0: ICON_RESOURCE_ID_BASE | (self as u32),
+                }
             }
             pub fn from_resource_id(id: ResourceId) -> Option<Self> {
                 id.0.checked_sub(ICON_RESOURCE_ID_BASE)
