@@ -1611,7 +1611,7 @@ impl MetalRenderer {
                     page_info.pixels,
                 );
                 let fmt = match kind {
-                    AtlasKind::Mask => MTLPixelFormat::RGBA8Unorm,
+                    AtlasKind::Mask => MTLPixelFormat::R8Unorm,
                     AtlasKind::Color => MTLPixelFormat::RGBA8Unorm_sRGB,
                 };
                 let need_new = idx >= self.atlas_pages.len() || self.atlas_pages[idx].kind != kind;
@@ -1647,15 +1647,17 @@ impl MetalRenderer {
                 let p = &mut self.atlas_pages[idx];
                 if need_new || p.epoch != ep || (!inc_ok && p.rev != rev) {
                     let used_h = atlas.page_used_height(idx as u16).unwrap_or(s).clamp(1, s);
-                    let slice_len = used_h as usize * s as usize * 4;
+                    let bpp = kind.bytes_per_pixel();
+                    let slice_len = used_h as usize * s as usize * bpp;
                     let frame_slot = &mut self.ring.slots[slot];
                     let (src_buf, src_offset, bytes_per_row, bytes_per_image) =
-                        frame_slot.upload.alloc_rgba8_upload(
+                        frame_slot.upload.alloc_tex_upload(
                             &self.ctx.device,
                             &self.tracker,
                             &mut frame_slot.retired_buffers,
                             s as u32,
                             used_h as u32,
+                            bpp,
                             &px[..slice_len],
                         )?;
                     uploads.push(PendingTexUpload {
@@ -1688,13 +1690,15 @@ impl MetalRenderer {
                         && r.width > 0
                         && r.height > 0
                     {
+                        let bpp = p.kind.bytes_per_pixel();
                         let frame_slot = &mut self.ring.slots[slot];
-                        match frame_slot.upload.alloc_rgba8_upload(
+                        match frame_slot.upload.alloc_tex_upload(
                             &self.ctx.device,
                             &self.tracker,
                             &mut frame_slot.retired_buffers,
                             r.width as u32,
                             r.height as u32,
+                            bpp,
                             r.pixels,
                         ) {
                             Ok((src_buf, src_offset, bytes_per_row, bytes_per_image)) => {
@@ -1950,12 +1954,13 @@ impl MetalRenderer {
                 let padded = pad_srgb_rgba8_1px(w, h, &img.pixels[..need]);
                 let frame_slot = &mut self.ring.slots[slot];
                 let (src_buf, src_offset, bytes_per_row, bytes_per_image) =
-                    frame_slot.upload.alloc_rgba8_upload(
+                    frame_slot.upload.alloc_tex_upload(
                         &self.ctx.device,
                         &self.tracker,
                         &mut frame_slot.retired_buffers,
                         w + 2,
                         h + 2,
+                        4,
                         &padded,
                     )?;
                 let page = &self.image_atlas_pages[page_idx];
@@ -1999,12 +2004,13 @@ impl MetalRenderer {
                 )?;
                 let frame_slot = &mut self.ring.slots[slot];
                 let (src_buf, src_offset, bytes_per_row, bytes_per_image) =
-                    frame_slot.upload.alloc_rgba8_upload(
+                    frame_slot.upload.alloc_tex_upload(
                         &self.ctx.device,
                         &self.tracker,
                         &mut frame_slot.retired_buffers,
                         w,
                         h,
+                        4,
                         &img.pixels[..need],
                     )?;
                 uploads.push(PendingTexUpload {
@@ -2307,12 +2313,13 @@ impl MetalRenderer {
             if !self.fallback_initialized {
                 let frame_slot = &mut self.ring.slots[slot];
                 let (src_buf, src_offset, bytes_per_row, bytes_per_image) =
-                    frame_slot.upload.alloc_rgba8_upload(
+                    frame_slot.upload.alloc_tex_upload(
                         &self.ctx.device,
                         &self.tracker,
                         &mut frame_slot.retired_buffers,
                         1,
                         1,
+                        4,
                         &[0u8; 4],
                     )?;
                 pending_tex_uploads.push(PendingTexUpload {

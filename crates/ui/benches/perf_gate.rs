@@ -26,7 +26,10 @@ use ui::{
     perf::PerfSuite,
     reactive::ReactiveRuntime,
     style::{Clip, LayoutStyle, VisualStyle},
-    text::shaper::{TextShaper, TextStyle},
+    text::{
+        atlas::{GlyphAtlas, GlyphKey},
+        shaper::{TextShaper, TextStyle},
+    },
     theme::{MarketColorScheme, TextRole, Theme, ThemeConfig},
     tree::{NodeId, ScrollAxes},
 };
@@ -699,6 +702,78 @@ fn main() {
         let shaped = shaper.shape("BTC-USDT 98,432.50 永续合约", &[], &style, None);
         black_box(shaped.width);
     });
+
+    {
+        let mut shaper = TextShaper::new();
+        let style = TextStyle::default().with_size(px(14.0));
+        let sample = shaper.shape(
+            "BTC-USDT 98,432.50 永续合约外观服务器管理新增代理0123456789",
+            &[],
+            &style,
+            None,
+        );
+        let mut glyph_pool = Vec::new();
+        for line in &sample.lines {
+            for run in &line.runs {
+                for g in &run.glyphs {
+                    if g.glyph_id != 0 {
+                        glyph_pool.push((
+                            run.font_data.clone(),
+                            run.font_key,
+                            g.glyph_id,
+                            run.skew_deg,
+                            run.embolden,
+                            run.normalized_coords.clone(),
+                        ));
+                    }
+                }
+            }
+        }
+        let mut rast_atlas = GlyphAtlas::new(1024, 4);
+        if let Some((fd, fk, gid, skew, emb, coords)) = glyph_pool.first() {
+            let warm_key = GlyphKey::new(*fk, *gid, 14.0, 0, *skew, *emb, true, coords);
+            let _ = rast_atlas.get_or_rasterize(fd, warm_key, coords, 0);
+        }
+        let mut rast_seq = 0u32;
+        suite.measure_us("glyph_rasterize_native_100_us", 2, 15, 8_000.0, || {
+            rast_seq = rast_seq.wrapping_add(1);
+            let size_px = 11.0 + (rast_seq % 200) as f32 * 0.25;
+            for i in 0..100usize {
+                let (fd, fk, gid, skew, emb, coords) = &glyph_pool[i % glyph_pool.len()];
+                let key = GlyphKey::new(*fk, *gid, size_px, 0, *skew, *emb, true, coords);
+                black_box(rast_atlas.get_or_rasterize(fd, key, coords, 0));
+            }
+        });
+
+        let mut hit_atlas = GlyphAtlas::new(1024, 4);
+        let mut hit_items = Vec::with_capacity(1000);
+        for i in 0..1000usize {
+            let (fd, fk, gid, skew, emb, coords) = &glyph_pool[i % glyph_pool.len()];
+            let key = GlyphKey::new(*fk, *gid, 14.0, 0, *skew, *emb, true, coords);
+            let _ = hit_atlas.get_or_rasterize(fd, key, coords, 0);
+            hit_items.push((fd.clone(), key, coords.clone()));
+        }
+        suite.measure_batched_us("glyph_atlas_cache_hit_1000_us", 3, 25, 100.0, || {
+            for (fd, key, coords) in &hit_items {
+                black_box(hit_atlas.get_or_rasterize(fd, *key, coords, 0));
+            }
+        });
+
+        let mut fast_shaper = TextShaper::new();
+        let _ = fast_shaper.shape("BTC-USDT 0.00 永续", &[], &style, None);
+        let labels: Vec<String> = (0..4000usize)
+            .map(|i| format!("BTC-永续 #{i:04}"))
+            .collect();
+        let mut label_off = 0usize;
+        suite.measure_batched_us("fast_shaper_cjk_latin_200_us", 2, 20, 500.0, || {
+            let base = label_off;
+            label_off = (label_off + 200) % 3800;
+            for i in 0..200usize {
+                let shaped = fast_shaper.shape(&labels[base + i], &[], &style, None);
+                black_box(shaped.width);
+            }
+        });
+    }
 
     #[cfg(target_os = "windows")]
     {

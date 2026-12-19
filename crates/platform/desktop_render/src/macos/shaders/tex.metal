@@ -15,6 +15,7 @@ struct TexVsOut {
     uint clip_id [[flat]];
     uint kind [[flat]];
     uint idx [[flat]];
+    float mask_bias [[flat]];
 };
 
 vertex TexVsOut vs_tex(
@@ -61,8 +62,11 @@ vertex TexVsOut vs_tex(
         res.clip_id = 0u;
         res.kind = 0u;
         res.idx = ii;
+        res.mask_bias = 0.0;
         return res;
     }
+    float3 fg_lin = col.rgb / max(col.a, 1e-5);
+    float fg_t = sqrt(saturate(dot(fg_lin, float3(0.2126, 0.7152, 0.0722))));
     float2 half_sz = q.rect.zw * 0.5;
     float2 lp = local_abs - (q.rect.xy + half_sz);
     float2 c = (lp + half_sz) / max(q.rect.zw, float2(1.0, 1.0));
@@ -74,6 +78,7 @@ vertex TexVsOut vs_tex(
     res.clip_id = q.info.x;
     res.kind = q.info.z;
     res.idx = ii;
+    res.mask_bias = mix(0.80, -0.60, fg_t);
     return res;
 }
 
@@ -86,14 +91,15 @@ fragment float4 fs_tex(
     sampler linear_samp [[sampler(0)]]
 ) {
     if (input.kind == 0u) {
-        float4 s = src_tex.sample(linear_samp, input.uv, level(0.0));
-        if (s.a <= 0.0001) {
+        float raw = src_tex.sample(linear_samp, input.uv, level(0.0)).r;
+        if (raw <= 0.0001) {
             discard_fragment();
         }
+        float adj = raw + input.mask_bias * raw * (1.0 - raw);
         float cov = (input.clip_id == 0u)
             ? 1.0
             : eval_clip(input.world_pos, input.clip_id, clips, motions);
-        float mask = s.a * cov;
+        float mask = adj * cov;
         if (mask <= 0.0001) {
             discard_fragment();
         }

@@ -1522,7 +1522,7 @@ fn startup_targeted_fonts_icon_atlas_and_30_icon_batching() {
     let mut atlas_check = GlyphAtlas::new(1024, 2);
     assert_eq!(atlas_check.page_used_height(0), None);
     let _ = atlas_check
-        .alloc_upload(AtlasKind::Mask, 16, 16, 0, 0, &[255u8; 16 * 16 * 4])
+        .alloc_upload(AtlasKind::Mask, 16, 16, 0, 0, &[255u8; 16 * 16])
         .expect("alloc glyph");
     let used_h = atlas_check.page_used_height(0).expect("used height");
     assert!(used_h > 0 && used_h <= 64);

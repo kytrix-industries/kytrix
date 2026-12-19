@@ -35,7 +35,7 @@ fn minimal_clean_workspace() -> TempDir {
 }
 
 #[test]
-fn clean_workspace_passes_all_thirteen_checks() {
+fn clean_workspace_passes_all_fourteen_checks() {
     let dir = minimal_clean_workspace();
     audit::run(dir.path()).expect("clean workspace passes audit");
 }
@@ -553,4 +553,189 @@ fn os_sdk_boundary_forbids_os_sdks_outside_platform_and_llama_sys() {
     );
     let err = audit::run(dir.path()).expect_err("upper crates and xtask must reject OS SDK deps");
     assert!(matches!(err, AuditError::Violations { violations: 12 }));
+}
+
+#[test]
+fn font_pipeline_invariants_passes_valid_code_and_skips_tests() {
+    let dir = minimal_clean_workspace();
+    write_file(
+        dir.path(),
+        "crates/ui/src/text/atlas.rs",
+        concat!(
+            "pub fn check_var(normalized_coords: &[i16]) -> bool {\n",
+            "    if normalized_coords.is_empty() {\n",
+            "        return false;\n",
+            "    }\n",
+            "    let buf = vec![0u8; 4];\n",
+            "    let _ = scaler.normalized_coords(normalized_coords);\n",
+            "    let _ = LocationRef::new(&self.coords_scratch);\n",
+            "    !buf.is_empty()\n",
+            "}\n",
+            "#[cfg(test)]\n",
+            "fn test_only_atlas_patterns() {\n",
+            "    const DARKEN_LUT: [u8; 1] = [0];\n",
+            "    let _ = DARKEN_LUT;\n",
+            "    let _ = scaler.normalized_coords([0i16; 0]);\n",
+            "    let _ = scaler.normalized_coords(&[]);\n",
+            "}\n",
+        ),
+    );
+    write_file(
+        dir.path(),
+        "crates/ui/src/text/shaper.rs",
+        concat!(
+            "pub fn shape_ok() {}\n",
+            "#[cfg(test)]\n",
+            "fn test_only_lut() { let _ = DARKEN_LUT; }\n",
+        ),
+    );
+    write_file(
+        dir.path(),
+        "crates/platform/desktop_render/src/windows/renderer.rs",
+        concat!(
+            "pub fn fmt(kind: AtlasKind) -> u32 {\n",
+            "    match kind {\n",
+            "        AtlasKind::Mask => DXGI_FORMAT_R8_UNORM,\n",
+            "        AtlasKind::Color => DXGI_FORMAT_R8G8B8A8_UNORM_SRGB,\n",
+            "    }\n",
+            "}\n",
+            "#[cfg(test)]\n",
+            "fn test_only_fmt(kind: AtlasKind) -> u32 {\n",
+            "    match kind {\n",
+            "        AtlasKind::Mask => DXGI_FORMAT_R8G8B8A8_UNORM,\n",
+            "        AtlasKind::Color => DXGI_FORMAT_R8G8B8A8_UNORM_SRGB,\n",
+            "    }\n",
+            "}\n",
+        ),
+    );
+    write_file(
+        dir.path(),
+        "crates/platform/desktop_render/src/macos/renderer.rs",
+        concat!(
+            "pub fn fmt(kind: AtlasKind) -> MTLPixelFormat {\n",
+            "    match kind {\n",
+            "        AtlasKind::Mask => MTLPixelFormat::R8Unorm,\n",
+            "        AtlasKind::Color => MTLPixelFormat::RGBA8Unorm_sRGB,\n",
+            "    }\n",
+            "}\n",
+        ),
+    );
+    write_file(
+        dir.path(),
+        "crates/platform/desktop_render/src/linux/wgpu_pass.rs",
+        concat!(
+            "pub fn fmt(kind: AtlasKind) -> TextureFormat {\n",
+            "    let a = if kind == AtlasKind::Mask {\n",
+            "        TextureFormat::R8Unorm\n",
+            "    } else {\n",
+            "        TextureFormat::Rgba8UnormSrgb\n",
+            "    };\n",
+            "    let _ = AtlasPageRef { kind: AtlasKind::Mask, size: 8, epoch: 1, revision: 1, pixels: &[] };\n",
+            "    let _ = TextureFormat::Rgba8Unorm;\n",
+            "    a\n",
+            "}\n",
+        ),
+    );
+    write_file(
+        dir.path(),
+        "crates/platform/desktop_render/src/render_tests.rs",
+        "pub fn test_helper(kind: AtlasKind) -> TextureFormat { match kind { AtlasKind::Mask => TextureFormat::Rgba8Unorm, AtlasKind::Color => TextureFormat::Rgba8UnormSrgb } }\n",
+    );
+    write_file(
+        dir.path(),
+        "crates/kytrix/src/settings/modal.rs",
+        concat!(
+            "pub struct SettingsShell { body_scroll: u32 }\n",
+            "#[cfg(test)]\n",
+            "fn test_only_modal() { let detail_title_node = 0u32; let _ = detail_title_node; }\n",
+        ),
+    );
+
+    audit::run(dir.path()).expect("valid font pipeline code and cfg(test) code must pass");
+}
+
+#[test]
+fn font_pipeline_invariants_rejects_all_four_sub_rules() {
+    let dir = minimal_clean_workspace();
+    write_file(
+        dir.path(),
+        "crates/ui/src/text/atlas.rs",
+        concat!(
+            "const DARKEN_LUT: [u8; 1] = [0];\n",
+            "pub fn bad_atlas() {\n",
+            "    let _ = DARKEN_LUT;\n",
+            "    let _ = scaler.normalized_coords([0i16; 0]);\n",
+            "    let _ = [0i16; 0];\n",
+            "    let _ = scaler.normalized_coords(&[]);\n",
+            "}\n",
+        ),
+    );
+    write_file(
+        dir.path(),
+        "crates/ui/src/text/shaper.rs",
+        "pub fn bad_shaper() -> usize { DARKEN_LUT.len() }\n",
+    );
+    write_file(
+        dir.path(),
+        "crates/platform/desktop_render/src/windows/renderer.rs",
+        concat!(
+            "pub fn bad_win_a(kind: AtlasKind) -> u32 {\n",
+            "    match kind {\n",
+            "        AtlasKind::Mask => DXGI_FORMAT_R8G8B8A8_UNORM,\n",
+            "        AtlasKind::Color => DXGI_FORMAT_R8G8B8A8_UNORM_SRGB,\n",
+            "    }\n",
+            "}\n",
+            "pub fn bad_win_b(kind: AtlasKind) -> u32 {\n",
+            "    match kind {\n",
+            "        AtlasKind::Mask => { DXGI_FORMAT_R8G8B8A8_UNORM_SRGB }\n",
+            "        AtlasKind::Color => DXGI_FORMAT_R8G8B8A8_UNORM_SRGB,\n",
+            "    }\n",
+            "}\n",
+        ),
+    );
+    write_file(
+        dir.path(),
+        "crates/platform/desktop_render/src/macos/renderer.rs",
+        concat!(
+            "pub fn bad_mac_a(kind: AtlasKind) -> MTLPixelFormat {\n",
+            "    match kind {\n",
+            "        AtlasKind::Mask => MTLPixelFormat::RGBA8Unorm,\n",
+            "        AtlasKind::Color => MTLPixelFormat::RGBA8Unorm_sRGB,\n",
+            "    }\n",
+            "}\n",
+            "pub fn bad_mac_b(kind: AtlasKind) -> MTLPixelFormat {\n",
+            "    match kind {\n",
+            "        AtlasKind::Mask => MTLPixelFormat::RGBA8Unorm_sRGB,\n",
+            "        AtlasKind::Color => MTLPixelFormat::RGBA8Unorm_sRGB,\n",
+            "    }\n",
+            "}\n",
+        ),
+    );
+    write_file(
+        dir.path(),
+        "crates/platform/desktop_render/src/linux/wgpu_pass.rs",
+        concat!(
+            "pub fn bad_linux_a(kind: AtlasKind) -> TextureFormat {\n",
+            "    match kind {\n",
+            "        AtlasKind::Mask => TextureFormat::Rgba8Unorm,\n",
+            "        AtlasKind::Color => TextureFormat::Rgba8UnormSrgb,\n",
+            "    }\n",
+            "}\n",
+            "pub fn bad_linux_b(kind: AtlasKind) -> TextureFormat {\n",
+            "    if kind == AtlasKind::Mask {\n",
+            "        TextureFormat::Rgba8UnormSrgb\n",
+            "    } else {\n",
+            "        TextureFormat::Rgba8UnormSrgb\n",
+            "    }\n",
+            "}\n",
+        ),
+    );
+    write_file(
+        dir.path(),
+        "crates/kytrix/src/settings/modal.rs",
+        "pub struct SettingsShell { detail_title_node: u32 }\n",
+    );
+
+    let err = audit::run(dir.path()).expect_err("all 4 font pipeline sub-rules must fail");
+    assert!(matches!(err, AuditError::Violations { violations: 13 }));
 }

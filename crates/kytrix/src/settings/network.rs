@@ -551,42 +551,25 @@ pub(super) fn mount_proxy_servers(
 ) {
     let tr = ctx.tr;
     let sp = ui.theme.spacing;
-    let card = SectionCard::new().mount(ui, parent);
-
-    let toolbar = ui.mount_box(
-        card,
-        LayoutStyle::default()
-            .row()
-            .width_percent(1.0)
-            .align_center()
-            .justify_between()
-            .gap(sp.md, px(0.0)),
-        VisualStyle::default(),
-    );
-    ui.mount_text(
-        toolbar,
-        tr.text("settings_ui.proxies.server_management"),
-        TextRole::PanelTitle,
-        ui.theme.palette.text_primary,
-        LayoutStyle::default(),
-    );
-    let add_actions = actions.clone();
-    Button::new(tr.text("settings_ui.proxies.add"))
-        .tone(ButtonTone::Primary)
-        .size(ControlSize::Sm)
-        .leading_icon(IconName::Plus)
-        .mount_with(ui, toolbar, move || {
-            push_action(
-                &add_actions,
-                SettingsAction::Network(NetworkAction::OpenAddProxy),
-            );
-        });
+    let card = SectionCard::new()
+        .title(tr.text("settings_ui.proxies.server_management"))
+        .mount(ui, parent);
 
     if cfg.network.proxies.is_empty() {
-        Separator::horizontal().mount(ui, card);
-        EmptyState::new(tr.text("settings_ui.proxies.empty"))
+        let empty = EmptyState::new(tr.text("settings_ui.proxies.empty"))
             .icon(Some(IconName::Globe))
             .mount(ui, card);
+        let add_actions = actions.clone();
+        Button::new(tr.text("settings_ui.proxies.add"))
+            .tone(ButtonTone::Primary)
+            .size(ControlSize::Sm)
+            .leading_icon(IconName::Plus)
+            .mount_with(ui, empty, move || {
+                push_action(
+                    &add_actions,
+                    SettingsAction::Network(NetworkAction::OpenAddProxy),
+                );
+            });
         return;
     }
 
@@ -750,6 +733,28 @@ pub(super) fn mount_proxy_servers(
                 );
             });
     }
+
+    Separator::horizontal().mount(ui, card);
+    let footer = ui.mount_box(
+        card,
+        LayoutStyle::default()
+            .row()
+            .width_percent(1.0)
+            .align_center()
+            .justify_end(),
+        VisualStyle::default(),
+    );
+    let add_actions = actions.clone();
+    Button::new(tr.text("settings_ui.proxies.add"))
+        .tone(ButtonTone::Primary)
+        .size(ControlSize::Sm)
+        .leading_icon(IconName::Plus)
+        .mount_with(ui, footer, move || {
+            push_action(
+                &add_actions,
+                SettingsAction::Network(NetworkAction::OpenAddProxy),
+            );
+        });
 }
 
 pub(super) fn mount_proxy_routes(

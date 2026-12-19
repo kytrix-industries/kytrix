@@ -37,11 +37,12 @@ use crate::{
         VisualStyle, resolve_dirty_subtrees,
     },
     text::{
-        atlas::{AtlasKind, GlyphAtlas, GlyphKey},
+        atlas::{AtlasKind, GlyphAtlas, GlyphKey, SkrifaGlyphRasterizer},
         edit::{TextBuffer, TextEditor},
         shaper::{
-            CaretAffinity, FastFont, FastShaperTable, TextContent, TextShaper, TextSpan, TextStore,
-            TextStyle, TextWrap, as_glyph_run, resolve_cap_height,
+            CaretAffinity, FastFont, FastFontSpec, FastShaperTable, TextContent, TextShaper,
+            TextSpan, TextStore, TextStyle, TextWrap, as_glyph_run, compute_box_metrics,
+            resolve_cap_height,
         },
     },
     theme::{Theme, ThemeConfig, blend_over, blend_presets, circadian_preset, wcag_contrast_ratio},
@@ -1754,15 +1755,40 @@ fn fast_shaper_synthetic_ttf_and_fallback_tables() {
         data: parley::fontique::Blob::new(Arc::new(Vec::new())),
         index: 0,
     };
-    assert!(FastFont::from_data(empty_fd.clone(), 14.0, 1.3, 0.0).is_none());
-    assert!(FastShaperTable::build(empty_fd, 0.0, None, 14.0, 1.3, false).is_none());
+    assert!(FastFont::from_data(empty_fd.clone(), 14.0, 1.3, 0.0, false, &[]).is_none());
+    assert!(
+        FastShaperTable::build(
+            FastFontSpec {
+                data: empty_fd,
+                skew_deg: 0.0,
+                embolden: false,
+                normalized_coords: smallvec::SmallVec::new(),
+            },
+            None,
+            14.0,
+            1.3,
+            false
+        )
+        .is_none()
+    );
 
     let min_fd = parley::FontData {
         data: parley::fontique::Blob::new(Arc::new(build_minimal_ttf())),
         index: 0,
     };
-    let mut tbl =
-        FastShaperTable::build(min_fd.clone(), 0.0, None, 14.0, 1.2, false).expect("min tbl");
+    let mut tbl = FastShaperTable::build(
+        FastFontSpec {
+            data: min_fd.clone(),
+            skew_deg: 0.0,
+            embolden: false,
+            normalized_coords: smallvec::SmallVec::new(),
+        },
+        None,
+        14.0,
+        1.2,
+        false,
+    )
+    .expect("min tbl");
     assert!(
         tbl.shape_line(
             "A~\u{4E00}\u{4E00}\t",
@@ -1788,8 +1814,19 @@ fn fast_shaper_synthetic_ttf_and_fallback_tables() {
     let sh = shaper.shape("hello world\nline2", &[], &ts, Some(200.0));
     let run = sh.lines.first().and_then(|l| l.runs.first()).expect("run");
 
-    let mut sys_tbl =
-        FastShaperTable::build(run.font_data.clone(), 0.0, None, 14.0, 1.2, false).expect("sys");
+    let mut sys_tbl = FastShaperTable::build(
+        FastFontSpec {
+            data: run.font_data.clone(),
+            skew_deg: 0.0,
+            embolden: false,
+            normalized_coords: smallvec::SmallVec::new(),
+        },
+        None,
+        14.0,
+        1.2,
+        false,
+    )
+    .expect("sys");
     let _ = sys_tbl.shape_line(
         "é\u{E000}é\u{4E00}\u{4E00}",
         &[],
@@ -1802,9 +1839,18 @@ fn fast_shaper_synthetic_ttf_and_fallback_tables() {
     let _ = sys_tbl.shape_line("\u{4E00}\u{4E00}", &[], Color::WHITE, 0.0, None, None, 0.0);
 
     let mut fb_tbl = FastShaperTable::build(
-        min_fd,
-        0.0,
-        Some((run.font_data.clone(), 0.0)),
+        FastFontSpec {
+            data: min_fd,
+            skew_deg: 0.0,
+            embolden: false,
+            normalized_coords: smallvec::SmallVec::new(),
+        },
+        Some(FastFontSpec {
+            data: run.font_data.clone(),
+            skew_deg: 0.0,
+            embolden: false,
+            normalized_coords: smallvec::SmallVec::new(),
+        }),
         14.0,
         1.2,
         false,
@@ -1832,19 +1878,26 @@ fn text_shaper_cache_eviction_wrapping_and_glyph_atlas_pages() {
     assert!(sh.selection_rects(5, 5).is_empty());
     assert!(
         atlas
-            .get_or_rasterize(&empty_fd, GlyphKey::new((0, 0), 0, 14.0, 0, 0.0), 0)
+            .get_or_rasterize(
+                &empty_fd,
+                GlyphKey::new((0, 0), 0, 14.0, 0, 0.0, false, true, &[]),
+                &[],
+                0
+            )
             .is_none()
     );
     let run = sh.lines.first().and_then(|l| l.runs.first()).expect("run");
     let gid = run.glyphs.first().map_or(1, |g| g.glyph_id);
     let _ = atlas.get_or_rasterize(
         &run.font_data,
-        GlyphKey::new(run.font_key, u16::MAX, 14.0, 0, 10.0),
+        GlyphKey::new(run.font_key, u16::MAX, 14.0, 0, 10.0, false, true, &[]),
+        &[],
         0,
     );
     let _ = atlas.get_or_rasterize(
         &run.font_data,
-        GlyphKey::new(run.font_key, gid, 32.0, 0, 0.0),
+        GlyphKey::new(run.font_key, gid, 32.0, 0, 0.0, false, false, &[]),
+        &[],
         0,
     );
 
@@ -1860,7 +1913,8 @@ fn text_shaper_cache_eviction_wrapping_and_glyph_atlas_pages() {
         tiny_atlas
             .get_or_rasterize(
                 &rk_w.font_data,
-                GlyphKey::new(rk_w.font_key, gid_w, 600.0, 0, 0.0),
+                GlyphKey::new(rk_w.font_key, gid_w, 600.0, 0, 0.0, false, true, &[]),
+                &[],
                 0,
             )
             .is_none()
@@ -1899,21 +1953,22 @@ fn text_shaper_cache_eviction_wrapping_and_glyph_atlas_pages() {
         let _ = shaper.shape("ab中中", &[], &s, None);
     }
 
-    let small_px = vec![255u8; 4 * 4 * 4];
+    let small_px = vec![255u8; 2 * 2];
     for _ in 0..520 {
         let _ = atlas.alloc_upload(AtlasKind::Mask, 2, 2, 0, 0, &small_px);
     }
     assert!(atlas.dirty_since(0).is_none());
     let seq_recent = atlas.current_seq().saturating_sub(1);
     assert!(atlas.dirty_since(seq_recent).is_some_and(|s| !s.is_empty()));
-    let px_blk = vec![255u8; 128 * 128 * 4];
+    let mask_blk = vec![255u8; 128 * 128];
+    let color_blk = vec![255u8; 128 * 128 * 4];
     for i in 0..40u16 {
-        let kind = if i < 20 {
-            AtlasKind::Mask
+        let (kind, blk) = if i < 20 {
+            (AtlasKind::Mask, mask_blk.as_slice())
         } else {
-            AtlasKind::Color
+            (AtlasKind::Color, color_blk.as_slice())
         };
-        let _ = atlas.alloc_upload(kind, 128, 128, 0, 0, &px_blk);
+        let _ = atlas.alloc_upload(kind, 128, 128, 0, 0, blk);
     }
     assert!(
         atlas
@@ -2517,4 +2572,703 @@ fn animation_chart_and_scene_remaining_branches() {
     build_tessellated_chart(&mut tess_out, &chart, LogicalPoint::ZERO, ScaleFactor::ONE);
     assert!(!tess_out.is_empty());
     assert_eq!(tess_out.glows.len(), 4);
+}
+
+fn build_var_glyf_ttf(with_colr: bool) -> Vec<u8> {
+    let push_u16 = |b: &mut Vec<u8>, v: u16| b.extend_from_slice(&v.to_be_bytes());
+    let push_i16 = |b: &mut Vec<u8>, v: i16| b.extend_from_slice(&v.to_be_bytes());
+    let push_u32 = |b: &mut Vec<u8>, v: u32| b.extend_from_slice(&v.to_be_bytes());
+
+    let mut cmap = Vec::new();
+    push_u16(&mut cmap, 0);
+    push_u16(&mut cmap, 1);
+    push_u16(&mut cmap, 3);
+    push_u16(&mut cmap, 1);
+    push_u32(&mut cmap, 12);
+    push_u16(&mut cmap, 4);
+    push_u16(&mut cmap, 38);
+    push_u16(&mut cmap, 0);
+    push_u16(&mut cmap, 6);
+    push_u16(&mut cmap, 4);
+    push_u16(&mut cmap, 1);
+    push_u16(&mut cmap, 2);
+    for v in [0x0020u16, 0x0041, 0xFFFF, 0, 0x0020, 0x0041, 0xFFFF] {
+        push_u16(&mut cmap, v);
+    }
+    for v in [(-0x20i16) as u16, (-0x41i16 + 1) as u16, 1u16, 0, 0, 0] {
+        push_u16(&mut cmap, v);
+    }
+
+    let mut head = vec![0u8; 54];
+    head[0..4].copy_from_slice(&0x0001_0000u32.to_be_bytes());
+    head[12..16].copy_from_slice(&0x5F0F_3CF5u32.to_be_bytes());
+    head[18..20].copy_from_slice(&1000u16.to_be_bytes());
+    head[36..38].copy_from_slice(&100i16.to_be_bytes());
+    head[38..40].copy_from_slice(&0i16.to_be_bytes());
+    head[40..42].copy_from_slice(&400i16.to_be_bytes());
+    head[42..44].copy_from_slice(&700i16.to_be_bytes());
+
+    let mut hhea = vec![0u8; 36];
+    hhea[0..4].copy_from_slice(&0x0001_0000u32.to_be_bytes());
+    hhea[4..6].copy_from_slice(&800i16.to_be_bytes());
+    hhea[6..8].copy_from_slice(&(-200i16).to_be_bytes());
+    hhea[34..36].copy_from_slice(&2u16.to_be_bytes());
+
+    let mut hmtx = Vec::new();
+    for _ in 0..2 {
+        push_u16(&mut hmtx, 500);
+        push_u16(&mut hmtx, 0);
+    }
+
+    let mut maxp = vec![0u8; 32];
+    maxp[0..4].copy_from_slice(&0x0001_0000u32.to_be_bytes());
+    maxp[4..6].copy_from_slice(&2u16.to_be_bytes());
+    maxp[6..8].copy_from_slice(&4u16.to_be_bytes());
+    maxp[8..10].copy_from_slice(&1u16.to_be_bytes());
+
+    let mut glyf = Vec::new();
+    push_i16(&mut glyf, 1);
+    push_i16(&mut glyf, 100);
+    push_i16(&mut glyf, 0);
+    push_i16(&mut glyf, 400);
+    push_i16(&mut glyf, 700);
+    push_u16(&mut glyf, 3);
+    push_u16(&mut glyf, 0);
+    glyf.extend_from_slice(&[1, 1, 1, 1]);
+    push_i16(&mut glyf, 100);
+    push_i16(&mut glyf, 0);
+    push_i16(&mut glyf, 300);
+    push_i16(&mut glyf, 0);
+    push_i16(&mut glyf, 0);
+    push_i16(&mut glyf, 700);
+    push_i16(&mut glyf, -300);
+    push_i16(&mut glyf, 0);
+    if !glyf.len().is_multiple_of(2) {
+        glyf.push(0);
+    }
+
+    let mut loca = Vec::new();
+    push_u16(&mut loca, 0);
+    push_u16(&mut loca, 0);
+    push_u16(&mut loca, (glyf.len() / 2) as u16);
+
+    let mut fvar = Vec::new();
+    push_u32(&mut fvar, 0x0001_0000);
+    push_u16(&mut fvar, 16);
+    push_u16(&mut fvar, 2);
+    push_u16(&mut fvar, 1);
+    push_u16(&mut fvar, 20);
+    push_u16(&mut fvar, 0);
+    push_u16(&mut fvar, 0);
+    fvar.extend_from_slice(b"wght");
+    push_u32(&mut fvar, 100 << 16);
+    push_u32(&mut fvar, 400 << 16);
+    push_u32(&mut fvar, 900 << 16);
+    push_u16(&mut fvar, 0);
+    push_u16(&mut fvar, 257);
+
+    let mut avar = Vec::new();
+    push_u32(&mut avar, 0x0001_0000);
+    push_u16(&mut avar, 0);
+    push_u16(&mut avar, 1);
+    push_u16(&mut avar, 4);
+    for (f, t) in [
+        (-16384i16, -16384i16),
+        (0, 0),
+        (8192, 12288),
+        (16384, 16384),
+    ] {
+        push_i16(&mut avar, f);
+        push_i16(&mut avar, t);
+    }
+
+    let colr = [0u8; 14];
+    let mut tables: Vec<(&[u8; 4], &[u8])> = vec![
+        (b"avar", &avar),
+        (b"cmap", &cmap),
+        (b"fvar", &fvar),
+        (b"glyf", &glyf),
+        (b"head", &head),
+        (b"hhea", &hhea),
+        (b"hmtx", &hmtx),
+        (b"loca", &loca),
+        (b"maxp", &maxp),
+    ];
+    if with_colr {
+        tables.insert(2, (b"COLR", &colr));
+    }
+
+    let mut out = Vec::new();
+    push_u32(&mut out, 0x0001_0000);
+    push_u16(&mut out, tables.len() as u16);
+    push_u16(&mut out, 128);
+    push_u16(&mut out, 3);
+    push_u16(&mut out, (tables.len() as u16) * 16 - 128);
+    let mut off = 12u32 + (tables.len() as u32) * 16;
+    for (tag, data) in &tables {
+        out.extend_from_slice(*tag);
+        push_u32(&mut out, 0);
+        push_u32(&mut out, off);
+        push_u32(&mut out, data.len() as u32);
+        off += (data.len() as u32).next_multiple_of(4);
+    }
+    for (_, data) in &tables {
+        out.extend_from_slice(data);
+        while !out.len().is_multiple_of(4) {
+            out.push(0);
+        }
+    }
+    out
+}
+
+enum StubRasterMode {
+    None,
+    Empty,
+    Fixed(u16, u16),
+}
+
+struct StubRasterizer {
+    mode: StubRasterMode,
+    seen_axes: Vec<(u32, f32)>,
+    calls: usize,
+}
+
+impl platform_font::api::GlyphRasterizer for StubRasterizer {
+    fn rasterize(
+        &mut self,
+        req: &platform_font::api::GlyphRasterRequest<'_>,
+        out_alpha: &mut Vec<u8>,
+    ) -> Option<platform_font::api::RasterizedGlyphMetrics> {
+        self.calls += 1;
+        self.seen_axes.clear();
+        self.seen_axes.extend_from_slice(req.axis_values);
+        if let Some(retain) = req.font.retain {
+            let retained = retain();
+            assert!(!retained.as_ref().as_ref().is_empty());
+        }
+        match self.mode {
+            StubRasterMode::None => None,
+            StubRasterMode::Empty => {
+                out_alpha.clear();
+                Some(platform_font::api::RasterizedGlyphMetrics {
+                    width: 0,
+                    height: 0,
+                    bearing_x: 0,
+                    bearing_y: 0,
+                })
+            }
+            StubRasterMode::Fixed(w, h) => {
+                out_alpha.clear();
+                out_alpha.resize(w as usize * h as usize, 200);
+                Some(platform_font::api::RasterizedGlyphMetrics {
+                    width: w,
+                    height: h,
+                    bearing_x: 1,
+                    bearing_y: h as i16 - 1,
+                })
+            }
+        }
+    }
+}
+
+#[test]
+fn skrifa_rasterizer_and_atlas_pipeline_coverage() {
+    let var_bytes = build_var_glyf_ttf(false);
+    let colr_bytes = build_var_glyf_ttf(true);
+    let var_fd = parley::FontData {
+        data: parley::fontique::Blob::new(Arc::new(var_bytes.clone())),
+        index: 0,
+    };
+    let colr_fd = parley::FontData {
+        data: parley::fontique::Blob::new(Arc::new(colr_bytes)),
+        index: 0,
+    };
+
+    let mut skrifa = SkrifaGlyphRasterizer::default();
+    let mut alpha_reg = Vec::new();
+    let mut alpha_bold = Vec::new();
+    let m_reg = skrifa
+        .rasterize(
+            1,
+            0,
+            &var_bytes,
+            1,
+            16.0,
+            0,
+            0.0,
+            false,
+            true,
+            &[],
+            &mut alpha_reg,
+        )
+        .expect("skrifa reg");
+    let m_bold = skrifa
+        .rasterize(
+            1,
+            0,
+            &var_bytes,
+            1,
+            16.0,
+            0,
+            0.0,
+            true,
+            true,
+            &[],
+            &mut alpha_bold,
+        )
+        .expect("skrifa bold");
+    let mass_reg: u64 = alpha_reg.iter().map(|&b| u64::from(b)).sum();
+    let mass_bold: u64 = alpha_bold.iter().map(|&b| u64::from(b)).sum();
+    assert!(m_bold.width >= m_reg.width);
+    assert!(mass_bold > mass_reg);
+    assert!(m_reg.bearing_y > 0);
+
+    let mut alpha_skew = Vec::new();
+    let m_skew = skrifa
+        .rasterize(
+            1,
+            0,
+            &var_bytes,
+            1,
+            16.0,
+            2,
+            14.0,
+            false,
+            false,
+            &[8192],
+            &mut alpha_skew,
+        )
+        .expect("skrifa skew unhinted");
+    assert!(m_skew.width > 0 && m_skew.height > 0);
+
+    let m_space = skrifa
+        .rasterize(
+            1,
+            0,
+            &var_bytes,
+            0,
+            16.0,
+            0,
+            0.0,
+            false,
+            true,
+            &[],
+            &mut alpha_skew,
+        )
+        .expect("skrifa empty outline");
+    assert_eq!(m_space.width, 0);
+    assert_eq!(m_space.height, 0);
+
+    let mut atlas_fallback = GlyphAtlas::with_rasterizer(
+        256,
+        2,
+        Box::new(StubRasterizer {
+            mode: StubRasterMode::None,
+            seen_axes: Vec::new(),
+            calls: 0,
+        }),
+    );
+    let e_hint = atlas_fallback
+        .rasterize_or_cache(
+            var_fd.data.id(),
+            0,
+            &var_bytes,
+            None,
+            1,
+            16.0,
+            0,
+            0.0,
+            false,
+            true,
+            &[12288],
+        )
+        .expect("skrifa fallback entry");
+    assert_eq!(e_hint.kind, AtlasKind::Mask);
+    let e_hit = atlas_fallback
+        .rasterize_or_cache(
+            var_fd.data.id(),
+            0,
+            &var_bytes,
+            None,
+            1,
+            16.0,
+            0,
+            0.0,
+            false,
+            true,
+            &[12288],
+        )
+        .expect("cache hit");
+    assert_eq!(e_hint, e_hit);
+    let e_neg_axis = atlas_fallback
+        .get_or_rasterize(
+            &var_fd,
+            GlyphKey::new(
+                (var_fd.data.id(), 0),
+                1,
+                16.0,
+                2,
+                12.0,
+                true,
+                false,
+                &[-8192],
+            ),
+            &[-8192],
+            0,
+        )
+        .expect("neg axis");
+    assert_eq!(e_neg_axis.kind, AtlasKind::Mask);
+    let e_colr_fb = atlas_fallback
+        .get_or_rasterize(
+            &colr_fd,
+            GlyphKey::new((colr_fd.data.id(), 0), 1, 16.0, 1, 5.0, false, false, &[]),
+            &[],
+            0,
+        )
+        .expect("colr fallback to mono");
+    assert_eq!(e_colr_fb.kind, AtlasKind::Mask);
+    let (_, pg_sz, _, _, pg_bytes) = atlas_fallback.page_info(0).expect("page 0");
+    assert_eq!(pg_bytes.len(), pg_sz as usize * pg_sz as usize);
+
+    let mut atlas_empty = GlyphAtlas::with_rasterizer(
+        256,
+        2,
+        Box::new(StubRasterizer {
+            mode: StubRasterMode::Empty,
+            seen_axes: Vec::new(),
+            calls: 0,
+        }),
+    );
+    assert!(
+        atlas_empty
+            .get_or_rasterize(
+                &var_fd,
+                GlyphKey::new((var_fd.data.id(), 0), 1, 16.0, 0, 0.0, false, true, &[]),
+                &[],
+                0,
+            )
+            .is_none()
+    );
+
+    let mut atlas_fixed = GlyphAtlas::with_rasterizer(
+        256,
+        2,
+        Box::new(StubRasterizer {
+            mode: StubRasterMode::Fixed(6, 8),
+            seen_axes: Vec::new(),
+            calls: 0,
+        }),
+    );
+    let e_fixed = atlas_fixed
+        .get_or_rasterize(
+            &var_fd,
+            GlyphKey::new(
+                (var_fd.data.id(), 0),
+                1,
+                16.0,
+                0,
+                0.0,
+                false,
+                true,
+                &[12288],
+            ),
+            &[12288],
+            0,
+        )
+        .expect("fixed native entry");
+    assert_eq!(e_fixed.width, 6);
+    assert_eq!(e_fixed.height, 8);
+    assert_eq!(e_fixed.bearing_x, 1);
+    assert_eq!(e_fixed.bearing_y, 7);
+
+    let mut shaper = TextShaper::new();
+    let ts = TextStyle {
+        font_family: "Segoe UI Emoji".into(),
+        ..TextStyle::default()
+    };
+    let emoji_sh = shaper.shape("😀", &[], &ts, None);
+    if let Some(run) = emoji_sh.lines.first().and_then(|l| l.runs.first())
+        && let Some(gid) = run.glyphs.first().map(|g| g.glyph_id)
+    {
+        let mut real_atlas = GlyphAtlas::new(512, 2);
+        let key = GlyphKey::new(run.font_key, gid, 24.0, 0, 0.0, false, false, &[]);
+        let _ = real_atlas.get_or_rasterize(&run.font_data, key, &run.normalized_coords, 0);
+    }
+}
+
+#[test]
+fn fast_shaper_parley_parity_opt_mid_and_locale() {
+    let (over, under) = compute_box_metrics(10.0, 4.0, 20.0);
+    assert!((over - 13.0).abs() < 1e-5);
+    assert!((under - 7.0).abs() < 1e-5);
+    let (over_neg, under_neg) = compute_box_metrics(12.0, 4.0, 12.0);
+    assert!((over_neg + under_neg - 12.0).abs() < 1e-5);
+
+    let mut shaper = TextShaper::new();
+    assert_eq!(shaper.locale(), None);
+    assert!(!shaper.set_locale(None));
+    assert!(!shaper.set_locale(Some("   ")));
+    assert!(shaper.set_locale(Some("zh-CN")));
+    assert!(!shaper.set_locale(Some("zh-CN")));
+    assert_eq!(
+        shaper.locale().map(|l| l.as_str().to_string()),
+        Some("zh-CN".to_string())
+    );
+
+    let samples = [
+        "BTC-USDT 98,432.50",
+        "外观",
+        "服务器管理",
+        "新增代理",
+        "BTC 永续合约 +12.5%",
+    ];
+    for fs in [12.0f32, 14.0, 18.0, 24.0] {
+        let fast_style = TextStyle::default().with_size(px(fs));
+        for text in samples {
+            let fast = shaper.shape(text, &[], &fast_style, None);
+            assert!(fast.used_fast_path, "fast path expected for {text}");
+            let force_parley = [TextSpan {
+                start: 0,
+                end: text.len(),
+                color: None,
+                font_weight: Some(400),
+                font_slant: None,
+                underline: None,
+            }];
+            let parley = shaper.shape(text, &force_parley, &fast_style, None);
+            assert!(!parley.used_fast_path);
+            let h_diff = (fast.height - parley.height).abs();
+            let bl_diff = (fast.lines[0].baseline - parley.lines[0].baseline).abs();
+            assert!(
+                h_diff <= 0.05 && bl_diff <= 0.05,
+                "parity failed for {text}@{fs}: h_diff={h_diff}, bl_diff={bl_diff}"
+            );
+        }
+    }
+
+    let cjk_sh = shaper.shape("外观", &[], &TextStyle::default().with_size(px(14.0)), None);
+    let latin_sh = shaper.shape("Abc", &[], &TextStyle::default().with_size(px(14.0)), None);
+    assert!(cjk_sh.lines[0].runs[0].opt_mid > 0.0);
+    assert!(latin_sh.lines[0].runs[0].opt_mid > 0.0);
+    assert!(shaper.set_locale(Some("en-US")));
+}
+
+#[test]
+fn window_set_locale_and_single_line_row_optical_centering() {
+    let mut app = crate::app::App::new();
+    let wid = app.create_window(
+        "locale-center",
+        LogicalSize::new(px(400.0), px(300.0)),
+        ScaleFactor::ONE,
+    );
+    let w = app.window_mut(wid).expect("win");
+    assert_eq!(w.locale(), None);
+    assert!(!w.set_locale(None));
+    assert!(w.set_locale(Some("zh-CN")));
+    assert_eq!(w.locale(), Some("zh-CN"));
+    assert!(!w.set_locale(Some("zh-CN")));
+
+    for dpr in [1.0f32, 1.25, 1.5, 2.0] {
+        let mut headless =
+            crate::headless::HeadlessApp::new(crate::headless::HeadlessBackend::Auto);
+        let hw = headless
+            .create_window(
+                "center-check",
+                LogicalSize::new(px(320.0), px(120.0)),
+                ScaleFactor::new(dpr),
+            )
+            .expect("headless");
+        let (btn_lbl, btn_root) = {
+            let win = headless.window_mut(hw).expect("w");
+            let _ = win.set_locale(Some("zh-CN"));
+            let mut ctx = UiContext::new(win, Theme::dark());
+            let root = crate::kit::surface::CanvasRoot::mount(
+                &mut ctx,
+                LayoutStyle::default().column().gap(px(0.0), px(8.0)),
+            );
+            let btn = crate::controls::button::Button::new("外观")
+                .tone(crate::controls::button::ButtonTone::Primary)
+                .size(crate::theme::ControlSize::Sm)
+                .leading_icon(IconName::Globe)
+                .mount(&mut ctx, root);
+            (btn.label_node(), btn.root())
+        };
+        let out = headless.step_window(hw, 16.0).expect("step");
+        assert!(out.did_render);
+        let win = headless.window(hw).expect("w");
+        let parent_geom = win.node_geometry(btn_root).expect("btn geom");
+        let parent_center = parent_geom.physical_rect[1] + parent_geom.physical_rect[3] * 0.5;
+        let dl = win.display_list();
+        let mut icon_center: Option<f32> = None;
+        let mut min_y = f32::INFINITY;
+        let mut max_y = f32::NEG_INFINITY;
+        for tq in &dl.tex_quads {
+            if tq.meta[2] == TexQuad::MODE_IMAGE {
+                icon_center = Some(tq.rect[1] + tq.rect[3] * 0.5);
+            } else if tq.meta[2] == TexQuad::MODE_MASK {
+                min_y = min_y.min(tq.rect[1]);
+                max_y = max_y.max(tq.rect[1] + tq.rect[3]);
+            }
+        }
+        let ic = icon_center.expect("icon quad");
+        assert!((ic - parent_center).abs() <= 0.75 * dpr);
+        assert!(min_y.is_finite() && max_y > min_y);
+        assert!(win.node_geometry(btn_lbl).is_some());
+    }
+
+    let mut headless_edge =
+        crate::headless::HeadlessApp::new(crate::headless::HeadlessBackend::Auto);
+    let edge_w = headless_edge
+        .create_window(
+            "center-edge",
+            LogicalSize::new(px(320.0), px(120.0)),
+            ScaleFactor::new(1.25),
+        )
+        .expect("edge headless");
+    {
+        let win = headless_edge.window_mut(edge_w).expect("w");
+        let mut ctx = UiContext::new(win, Theme::dark());
+        let root = crate::kit::surface::CanvasRoot::mount(
+            &mut ctx,
+            LayoutStyle::default().column().gap(px(0.0), px(6.0)),
+        );
+        let row_ul = ctx.mount_box(
+            root,
+            LayoutStyle::default()
+                .row()
+                .width(px(200.0))
+                .height(px(28.0))
+                .align_center(),
+            VisualStyle::default(),
+        );
+        let ul_style = TextStyle {
+            underline: true,
+            ..TextStyle::default()
+        };
+        let _ = ctx.mount_text_styled(row_ul, "A新增", ul_style, LayoutStyle::default());
+        let row_empty_cjk = ctx.mount_box(
+            root,
+            LayoutStyle::default()
+                .row()
+                .width(px(200.0))
+                .height(px(28.0))
+                .align_center(),
+            VisualStyle::default(),
+        );
+        let _ = ctx.mount_text_styled(
+            row_empty_cjk,
+            "\u{3000}",
+            TextStyle::default(),
+            LayoutStyle::default(),
+        );
+        let row_latin = ctx.mount_box(
+            root,
+            LayoutStyle::default()
+                .row()
+                .width(px(200.0))
+                .height(px(28.0))
+                .align_center(),
+            VisualStyle::default(),
+        );
+        let _ = ctx.mount_text_styled(
+            row_latin,
+            "Appearance",
+            TextStyle::default(),
+            LayoutStyle::default(),
+        );
+    }
+    assert!(
+        headless_edge
+            .step_window(edge_w, 16.0)
+            .expect("edge step")
+            .did_render
+    );
+}
+
+#[test]
+fn latin_cap_mid_px_cache_and_fallback_coverage() {
+    let mut shaper = TextShaper::new();
+    let shaped = shaper.shape("Hello", &[], &TextStyle::default(), None);
+    let run = &shaped.lines[0].runs[0];
+    let mut atlas = GlyphAtlas::new(512, 2);
+    let mid_18 = atlas
+        .latin_cap_mid_px(&run.font_data, run.font_key, 18.0, 0.0, false, true, &[], 0)
+        .expect("latin H mid");
+    assert!(mid_18 > 0.0);
+    let mid_18_last = atlas
+        .latin_cap_mid_px(&run.font_data, run.font_key, 18.0, 0.0, false, true, &[], 0)
+        .expect("last_cap hit");
+    assert_eq!(mid_18, mid_18_last);
+    for sz in [12.0, 14.0, 15.0, 16.0, 20.0, 22.0, 24.0, 28.0, 32.0] {
+        assert!(
+            atlas
+                .latin_cap_mid_px(&run.font_data, run.font_key, sz, 0.0, false, true, &[], 0)
+                .is_some()
+        );
+    }
+    assert!(
+        atlas
+            .latin_cap_mid_px(&run.font_data, run.font_key, 20.0, 0.0, false, true, &[], 0)
+            .is_some()
+    );
+    assert!(
+        atlas
+            .latin_cap_mid_px(
+                &run.font_data,
+                run.font_key,
+                18.0,
+                0.0,
+                false,
+                true,
+                &[4096],
+                0,
+            )
+            .is_some()
+    );
+
+    let synth = build_var_glyf_ttf(false);
+    let synth_fd = parley::FontData {
+        data: parley::fontique::Blob::new(Arc::new(synth)),
+        index: 0,
+    };
+    let synth_key = (synth_fd.data.id(), 0);
+    assert!(
+        atlas
+            .latin_cap_mid_px(&synth_fd, synth_key, 16.0, 0.0, false, true, &[], 0)
+            .is_none()
+    );
+    assert!(
+        atlas
+            .latin_cap_mid_px(&synth_fd, synth_key, 16.0, 0.0, false, true, &[], 0)
+            .is_none()
+    );
+
+    let mut empty_atlas = GlyphAtlas::with_rasterizer(
+        256,
+        2,
+        Box::new(StubRasterizer {
+            mode: StubRasterMode::Empty,
+            seen_axes: Vec::new(),
+            calls: 0,
+        }),
+    );
+    assert!(
+        empty_atlas
+            .latin_cap_mid_px(&run.font_data, run.font_key, 18.0, 0.0, false, true, &[], 0)
+            .is_none()
+    );
+
+    let mut fixed_atlas = GlyphAtlas::with_rasterizer(
+        256,
+        2,
+        Box::new(StubRasterizer {
+            mode: StubRasterMode::Fixed(6, 8),
+            seen_axes: Vec::new(),
+            calls: 0,
+        }),
+    );
+    let mid_fixed = fixed_atlas
+        .latin_cap_mid_px(&run.font_data, run.font_key, 18.0, 0.0, false, true, &[], 0)
+        .expect("fixed stub mid");
+    assert!(mid_fixed.is_finite());
 }

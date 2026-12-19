@@ -3,6 +3,7 @@ use std::{cell::Cell, rc::Rc};
 use ui::{
     color::Color,
     controls::{
+        button::{Button, ButtonTone},
         input::{NumberInput, SearchInput, SecretInput, TextInput},
         markdown::MarkdownView,
     },
@@ -10,16 +11,20 @@ use ui::{
         ImeClause, ImeClauseKind, ImeEvent, ImePreedit, InputKind, KeyCode, KeyState, Modifiers,
         PointerButton,
     },
-    headless::{HeadlessApp, HeadlessBackend},
-    kit::{context::UiContext, icon::IconName, surface::CanvasRoot},
-    math::{LogicalPoint, LogicalSize, ScaleFactor, px},
-    style::LayoutStyle,
+    headless::{HeadlessApp, HeadlessBackend, RgbaImage},
+    kit::{
+        context::UiContext,
+        icon::{Icon, IconName},
+        surface::CanvasRoot,
+    },
+    math::{LogicalEdges, LogicalPoint, LogicalSize, ScaleFactor, px},
+    style::{LayoutStyle, VisualStyle},
     text::{
         atlas::GlyphAtlas,
         edit::{TextBuffer, TextEditor},
         shaper::{CaretAffinity, TextShaper, TextSpan, TextStyle, TextWrap},
     },
-    theme::{ControlSize, Theme},
+    theme::{ControlSize, TextRole, Theme},
     tree::FocusPolicy,
 };
 
@@ -379,4 +384,252 @@ fn text_input_secret_search_number_setters_events_and_markdown() {
         assert!(ni.set_disabled(w, true, &theme));
         assert!(!ni.focus(w));
     }
+}
+
+#[test]
+fn fast_shaper_parley_alignment_across_scripts_and_sizes() {
+    let mut shaper = TextShaper::new();
+    let samples = [
+        "BTC-USDT 98,432.50",
+        "Settings",
+        "Add Proxy",
+        "外观",
+        "服务器管理",
+        "新增代理",
+        "BTC 永续合约 +12.5%",
+        "Proxy 服务器 01",
+    ];
+    for fs in [12.0f32, 14.0, 16.0, 18.0, 24.0] {
+        for lh in [1.2f32, 1.35] {
+            let mut style = TextStyle::default().with_size(px(fs));
+            style.line_height = lh;
+            for text in samples {
+                let fast = shaper.shape(text, &[], &style, None);
+                assert!(fast.used_fast_path, "fast path missed for {text}@{fs}");
+                assert_eq!(fast.lines.len(), 1);
+                let force_parley = [TextSpan {
+                    start: 0,
+                    end: text.len(),
+                    color: None,
+                    font_weight: Some(style.font_weight),
+                    font_slant: None,
+                    underline: None,
+                }];
+                let parley = shaper.shape(text, &force_parley, &style, None);
+                assert!(!parley.used_fast_path);
+                assert_eq!(parley.lines.len(), 1);
+                let height_diff = (fast.height - parley.height).abs();
+                let baseline_diff = (fast.lines[0].baseline - parley.lines[0].baseline).abs();
+                assert!(
+                    height_diff <= 0.05 && baseline_diff <= 0.05,
+                    "alignment drift for {text}@{fs} (lh={lh}): height_diff={height_diff}, baseline_diff={baseline_diff}"
+                );
+                assert!(fast.lines[0].runs.iter().all(|r| r.opt_mid > 0.0));
+            }
+        }
+    }
+}
+
+fn ink_bbox_center(
+    img: &RgbaImage,
+    x_start: u32,
+    x_end: u32,
+    y_start: u32,
+    y_end: u32,
+    bg: [u8; 4],
+) -> f32 {
+    let x0 = x_start.min(img.width);
+    let x1 = x_end.min(img.width);
+    let y0 = y_start.min(img.height);
+    let y1 = y_end.min(img.height);
+    let mut min_y = u32::MAX;
+    let mut max_y = 0u32;
+    for y in y0..y1 {
+        for x in x0..x1 {
+            let p = img.pixel_at(x, y);
+            let d = p[0]
+                .abs_diff(bg[0])
+                .max(p[1].abs_diff(bg[1]))
+                .max(p[2].abs_diff(bg[2]));
+            if d > 24 {
+                min_y = min_y.min(y);
+                max_y = max_y.max(y);
+            }
+        }
+    }
+    assert!(
+        min_y <= max_y,
+        "no foreground ink found in ({x0}..{x1}, {y0}..{y1})"
+    );
+    (min_y as f32 + max_y as f32 + 1.0) * 0.5
+}
+
+#[test]
+fn button_and_nav_row_optical_centering_across_dpr() {
+    let button_labels = ["外观", "服务器管理", "新增代理", "BTC", "ADD"];
+    let mut violations = Vec::new();
+    for dpr in [1.0f32, 1.25, 1.5, 2.0] {
+        for label in button_labels {
+            let mut app = HeadlessApp::new(HeadlessBackend::Auto);
+            let wid = app
+                .create_window(
+                    "optical-centering",
+                    LogicalSize::new(px(360.0), px(140.0)),
+                    ScaleFactor::new(dpr),
+                )
+                .expect("win");
+            let theme = Theme::dark();
+            let nav_bg = Color::hex(0x181B22);
+            let (btn, nav_row, nav_icon, nav_text) = {
+                let w = app.window_mut(wid).expect("w");
+                let _ = w.set_locale(Some("zh-CN"));
+                let mut ctx = UiContext::new(w, std::sync::Arc::clone(&theme));
+                let root = CanvasRoot::mount(
+                    &mut ctx,
+                    LayoutStyle::default()
+                        .column()
+                        .padding(LogicalEdges::all(px(12.0)))
+                        .gap(px(0.0), px(12.0)),
+                );
+                let btn = Button::new(label)
+                    .tone(ButtonTone::Primary)
+                    .size(ControlSize::Sm)
+                    .leading_icon(IconName::Globe)
+                    .mount(&mut ctx, root);
+                let nav_row = ctx.mount_box(
+                    root,
+                    LayoutStyle::default()
+                        .row()
+                        .width(px(220.0))
+                        .height(px(28.0))
+                        .padding(LogicalEdges::xy(theme.spacing.sm, px(0.0)))
+                        .align_center()
+                        .gap(theme.spacing.sm, px(0.0)),
+                    VisualStyle::default().with_background(nav_bg),
+                );
+                let nav_icon = Icon::new(IconName::Globe)
+                    .size(px(13.0))
+                    .color(Color::WHITE)
+                    .mount(&mut ctx, nav_row);
+                let nav_text = ctx.mount_text(
+                    nav_row,
+                    label,
+                    TextRole::ControlLabel,
+                    Color::WHITE,
+                    LayoutStyle::default().flex_grow(1.0),
+                );
+                (btn, nav_row, nav_icon, nav_text)
+            };
+
+            let img = app.render_to_image(wid, 16.0).expect("render");
+            let win = app.window(wid).expect("w");
+            let btn_icon = win
+                .children(btn.root())
+                .into_iter()
+                .find(|&c| win.image_content(c).is_some())
+                .expect("button icon child");
+
+            for (kind, row_node, icon_node, text_node) in [
+                ("button_sm", btn.root(), btn_icon, btn.label_node()),
+                ("nav_row", nav_row, nav_icon, nav_text),
+            ] {
+                let row_r = win.snapped_device_rect(row_node).expect("row rect");
+                let icon_r = win.snapped_device_rect(icon_node).expect("icon rect");
+                let text_r = win.snapped_device_rect(text_node).expect("text rect");
+                let bg = img.pixel_at(
+                    (row_r[0] + 4).max(0) as u32,
+                    (row_r[1] + row_r[3] / 2).max(0) as u32,
+                );
+                let row_center = row_r[1] as f32 + row_r[3] as f32 * 0.5;
+                let icon_ink_center = ink_bbox_center(
+                    &img,
+                    icon_r[0].max(0) as u32,
+                    (icon_r[0] + icon_r[2]).max(0) as u32,
+                    row_r[1].max(0) as u32,
+                    (row_r[1] + row_r[3]).max(0) as u32,
+                    bg,
+                );
+                let text_ink_center = ink_bbox_center(
+                    &img,
+                    text_r[0].saturating_sub(2).max(0) as u32,
+                    (text_r[0] + text_r[2] + 2)
+                        .min(row_r[0] + row_r[2] - 2)
+                        .max(0) as u32,
+                    row_r[1].max(0) as u32,
+                    (row_r[1] + row_r[3]).max(0) as u32,
+                    bg,
+                );
+                let icon_text_delta = (icon_ink_center - text_ink_center).abs();
+                let row_text_delta = (row_center - text_ink_center).abs();
+                if icon_text_delta > 0.75 || row_text_delta > 0.75 {
+                    violations.push(format!(
+                        "{kind} '{label}' @ {dpr}x: icon_c={icon_ink_center:.2} text_c={text_ink_center:.2} row_c={row_center:.2} |icon-text|={icon_text_delta:.2} |row-text|={row_text_delta:.2}"
+                    ));
+                }
+            }
+        }
+    }
+    assert!(
+        violations.is_empty(),
+        "optical centering exceeded 0.75 physical px:\n{}",
+        violations.join("\n")
+    );
+}
+
+#[test]
+fn window_set_locale_propagation_and_dirtying() {
+    let mut app = HeadlessApp::new(HeadlessBackend::Auto);
+    let wid = app
+        .create_window(
+            "locale-propagation",
+            LogicalSize::new(px(320.0), px(120.0)),
+            ScaleFactor::new(1.25),
+        )
+        .expect("win");
+    let text_node = {
+        let w = app.window_mut(wid).expect("w");
+        assert_eq!(w.locale(), None);
+        assert!(!w.set_locale(None));
+        assert!(!w.set_locale(Some("   ")));
+        assert!(w.set_locale(Some(" zh-CN ")));
+        assert_eq!(w.locale(), Some("zh-CN"));
+        assert!(!w.set_locale(Some("zh-CN")));
+        let mut ctx = UiContext::new(w, Theme::dark());
+        let root = CanvasRoot::mount(&mut ctx, LayoutStyle::default().column());
+        ctx.mount_text(
+            root,
+            "外观 / 服务器管理",
+            TextRole::ControlLabel,
+            ctx.theme.palette.text_primary,
+            LayoutStyle::default(),
+        )
+    };
+    let _ = app.step_until_idle(wid, 16.0, 10).expect("settle");
+    let idle_out = app.step_window(wid, 16.0).expect("idle");
+    assert!(idle_out.idle);
+
+    assert!(app.window_mut(wid).expect("w").set_locale(Some("ja-JP")));
+    assert_eq!(app.window(wid).expect("w").locale(), Some("ja-JP"));
+    let dirty_out = app.step_window(wid, 16.0).expect("locale repaint");
+    assert!(dirty_out.did_layout);
+    assert!(dirty_out.did_paint);
+    assert!(dirty_out.did_render);
+
+    let mut probe_shaper = TextShaper::new();
+    let idx = app
+        .window(wid)
+        .expect("w")
+        .text_byte_index_at(
+            text_node,
+            LogicalPoint::new(px(8.0), px(8.0)),
+            &mut probe_shaper,
+        )
+        .expect("byte index");
+    assert!(idx <= "外观 / 服务器管理".len());
+    assert_eq!(
+        probe_shaper.locale().map(|l| l.as_str().to_string()),
+        Some("ja-JP".to_string())
+    );
+    let settled = app.step_window(wid, 16.0).expect("resettled");
+    assert!(settled.idle);
 }

@@ -18,7 +18,7 @@ use windows::Win32::{
             D3D12_VERTEX_BUFFER_VIEW, D3D12_VIEWPORT, ID3D12GraphicsCommandList, ID3D12Resource,
         },
         Dxgi::Common::{
-            DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_FORMAT_R8G8B8A8_UNORM_SRGB, DXGI_FORMAT_R32_UINT,
+            DXGI_FORMAT_R8_UNORM, DXGI_FORMAT_R8G8B8A8_UNORM_SRGB, DXGI_FORMAT_R32_UINT,
         },
     },
 };
@@ -960,7 +960,7 @@ impl D3d12Renderer {
                 page_info.pixels,
             );
             let fmt = match kind {
-                AtlasKind::Mask => DXGI_FORMAT_R8G8B8A8_UNORM,
+                AtlasKind::Mask => DXGI_FORMAT_R8_UNORM,
                 AtlasKind::Color => DXGI_FORMAT_R8G8B8A8_UNORM_SRGB,
             };
             let need_new = idx >= self.atlas_pages.len() || self.atlas_pages[idx].kind != kind;
@@ -1008,14 +1008,16 @@ impl D3d12Renderer {
             let p = &mut self.atlas_pages[idx];
             if need_new || p.epoch != ep || (!inc_ok && p.rev != rev) {
                 let used_h = atlas.page_used_height(idx as u16).unwrap_or(s).clamp(1, s);
-                let slice_len = used_h as usize * s as usize * 4;
+                let bpp = kind.bytes_per_pixel();
+                let slice_len = used_h as usize * s as usize * bpp;
                 let frame_slot = &mut self.ring.slots[slot];
-                let (src, fp) = frame_slot.upload.alloc_rgba8_upload(
+                let (src, fp) = frame_slot.upload.alloc_tex_upload(
                     &self.ctx.device,
                     &self.tracker,
                     &mut frame_slot.retired,
                     s as u32,
                     used_h as u32,
+                    bpp,
                     fmt,
                     &px[..slice_len],
                 )?;
@@ -1054,16 +1056,18 @@ impl D3d12Renderer {
                     && r.height > 0
                 {
                     let fmt = match p.kind {
-                        AtlasKind::Mask => DXGI_FORMAT_R8G8B8A8_UNORM,
+                        AtlasKind::Mask => DXGI_FORMAT_R8_UNORM,
                         AtlasKind::Color => DXGI_FORMAT_R8G8B8A8_UNORM_SRGB,
                     };
+                    let bpp = p.kind.bytes_per_pixel();
                     let frame_slot = &mut self.ring.slots[slot];
-                    match frame_slot.upload.alloc_rgba8_upload(
+                    match frame_slot.upload.alloc_tex_upload(
                         &self.ctx.device,
                         &self.tracker,
                         &mut frame_slot.retired,
                         r.width as u32,
                         r.height as u32,
+                        bpp,
                         fmt,
                         r.pixels,
                     ) {
@@ -1304,12 +1308,13 @@ impl D3d12Renderer {
                     self.allocate_in_image_atlas(w, h, completed_fence)?;
                 let padded = pad_srgb_rgba8_1px(w, h, &img.pixels[..need]);
                 let frame_slot = &mut self.ring.slots[slot];
-                let (src, fp) = frame_slot.upload.alloc_rgba8_upload(
+                let (src, fp) = frame_slot.upload.alloc_tex_upload(
                     &self.ctx.device,
                     &self.tracker,
                     &mut frame_slot.retired,
                     w + 2,
                     h + 2,
+                    4,
                     DXGI_FORMAT_R8G8B8A8_UNORM_SRGB,
                     &padded,
                 )?;
@@ -1360,12 +1365,13 @@ impl D3d12Renderer {
                     DXGI_FORMAT_R8G8B8A8_UNORM_SRGB,
                 );
                 let frame_slot = &mut self.ring.slots[slot];
-                let (src, fp) = frame_slot.upload.alloc_rgba8_upload(
+                let (src, fp) = frame_slot.upload.alloc_tex_upload(
                     &self.ctx.device,
                     &self.tracker,
                     &mut frame_slot.retired,
                     w,
                     h,
+                    4,
                     DXGI_FORMAT_R8G8B8A8_UNORM_SRGB,
                     &img.pixels[..need],
                 )?;
@@ -1710,12 +1716,13 @@ impl D3d12Renderer {
 
         if !self.fallback_initialized {
             let frame_slot = &mut self.ring.slots[slot];
-            let (src, fp) = frame_slot.upload.alloc_rgba8_upload(
+            let (src, fp) = frame_slot.upload.alloc_tex_upload(
                 &self.ctx.device,
                 &self.tracker,
                 &mut frame_slot.retired,
                 1,
                 1,
+                4,
                 fallback_rgba8_format(),
                 &[0u8; 4],
             )?;

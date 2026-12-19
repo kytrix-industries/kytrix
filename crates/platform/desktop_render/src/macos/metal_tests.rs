@@ -37,16 +37,16 @@ use crate::{
         memory::{
             FrameRing, FrameUploadArena, GpuMemoryTracker, MAX_SURFACE_DIM, SceneBuffer,
             SceneGpuBuffers, TrackedBuffer, TrackedTexture, begin_frame_cmd_with,
-            checked_rgba8_upload_layout, create_buffer, create_buffer_with,
-            create_private_texture2d, create_shared_event_with, create_texture2d_with,
-            fallback_rgba8_format, submit_cmd_buf_with,
+            checked_tex_upload_layout, create_buffer, create_buffer_with, create_private_texture2d,
+            create_shared_event_with, create_texture2d_with, fallback_rgba8_format,
+            submit_cmd_buf_with,
         },
         perf::{
             EmptyAtlas, bench_metal_first_frame_with_readback_us,
             bench_metal_warm_binary_archive_init_us,
         },
         pipeline::{
-            P_CHART, P_QUAD, PSO_COUNT, PsoBank, PsoSlotCell, build_pipeline_descriptor,
+            P_CHART, P_QUAD, PSO_COUNT, PsoBank, PsoSlotCell, SendObj, build_pipeline_descriptor,
             compile_indices_parallel_with, compile_library, compile_pso_from_descriptor,
             compile_tier_psos_with, compute_pso_cache_digest, create_all_pipelines_with,
             create_pso_bank_with_cache, create_pso_bank_with_ops, default_pso_cache_path,
@@ -186,7 +186,14 @@ impl TestAtlas {
         }
     }
 
-    fn alloc_upload(&mut self, kind: AtlasKind, w: u16, h: u16, rgba8: &[u8]) -> Option<()> {
+    fn alloc_upload(
+        &mut self,
+        kind: AtlasKind,
+        w: u16,
+        h: u16,
+        pixels: &[u8],
+    ) -> Option<(u16, u16, u16, u16, u16)> {
+        let bpp = kind.bytes_per_pixel();
         let (pw, ph) = (w.saturating_add(2), h.saturating_add(2));
         let sz = size2(pw as i32, ph as i32);
         let mut hit = None;
@@ -212,7 +219,7 @@ impl TestAtlas {
                     allocator: AtlasAllocator::new(size2(s as i32, s as i32)),
                     epoch,
                     revision: 0,
-                    pixels: vec![0u8; s as usize * s as usize * 4],
+                    pixels: vec![0u8; s as usize * s as usize * bpp],
                 });
                 (self.pages.len() - 1) as u16
             } else {
@@ -220,6 +227,7 @@ impl TestAtlas {
                 p.kind = kind;
                 p.used_height = 0;
                 p.allocator.clear();
+                p.pixels.resize(p.size as usize * p.size as usize * bpp, 0);
                 p.pixels.fill(0);
                 p.epoch = epoch;
                 self.pending.retain(|u| u.page != 0);
@@ -231,18 +239,18 @@ impl TestAtlas {
         let (x, y, sr, dr) = (
             rect.min.x as u16 + 1,
             rect.min.y as u16 + 1,
-            w as usize * 4,
-            pw as usize * 4,
+            w as usize * bpp,
+            pw as usize * bpp,
         );
-        let mut padded = vec![0u8; pw as usize * ph as usize * 4];
+        let mut padded = vec![0u8; pw as usize * ph as usize * bpp];
         for row in 0..h as usize {
-            let (so, doff) = (row * sr, (row + 1) * dr + 4);
-            padded[doff..doff + sr].copy_from_slice(&rgba8[so..so + sr]);
+            let (so, doff) = (row * sr, (row + 1) * dr + bpp);
+            padded[doff..doff + sr].copy_from_slice(&pixels[so..so + sr]);
         }
         let page = &mut self.pages[page_idx as usize];
-        let stride = page.size as usize * 4;
+        let stride = page.size as usize * bpp;
         for row in 0..ph as usize {
-            let doff = ((y - 1) as usize + row) * stride + (x - 1) as usize * 4;
+            let doff = ((y - 1) as usize + row) * stride + (x - 1) as usize * bpp;
             page.pixels[doff..doff + dr].copy_from_slice(&padded[row * dr..(row + 1) * dr]);
         }
         page.used_height = page.used_height.max((y - 1).saturating_add(ph));
@@ -259,7 +267,7 @@ impl TestAtlas {
             height: ph,
             pixels: padded,
         });
-        Some(())
+        Some((page_idx, x, y, w, h))
     }
 
     fn drain_dirty_uploads(&mut self) {
@@ -830,13 +838,25 @@ fn metal_memory_arena_buffers_textures_and_frame_ring() {
     assert!(create_texture2d_with(&tr, &mut || None).is_err());
     assert!(create_texture2d_with(&tr, &mut || None).is_err());
 
-    assert!(checked_rgba8_upload_layout(0, 4, 0).is_err());
-    assert!(checked_rgba8_upload_layout(4, 0, 0).is_err());
-    assert!(checked_rgba8_upload_layout(MAX_SURFACE_DIM + 1, 1, 0).is_err());
-    assert!(checked_rgba8_upload_layout(1, MAX_SURFACE_DIM + 1, 0).is_err());
-    assert!(checked_rgba8_upload_layout(2, 2, 4).is_err());
-    assert!(checked_rgba8_upload_layout(u32::MAX, 4, 0).is_err());
-    assert!(checked_rgba8_upload_layout(2, 2, 16).is_ok());
+    assert_eq!(AtlasKind::Mask.bytes_per_pixel(), 1);
+    assert_eq!(AtlasKind::Color.bytes_per_pixel(), 4);
+    assert!(checked_tex_upload_layout(0, 4, 4, 0).is_err());
+    assert!(checked_tex_upload_layout(4, 0, 4, 0).is_err());
+    assert!(checked_tex_upload_layout(4, 4, 0, 0).is_err());
+    assert!(checked_tex_upload_layout(MAX_SURFACE_DIM + 1, 1, 4, 0).is_err());
+    assert!(checked_tex_upload_layout(1, MAX_SURFACE_DIM + 1, 1, 0).is_err());
+    assert!(checked_tex_upload_layout(2, 2, usize::MAX, 0).is_err());
+    assert!(checked_tex_upload_layout(8, 1, 1 << 30, 0).is_err());
+    assert!(checked_tex_upload_layout(2, 2, 4, 4).is_err());
+    assert!(checked_tex_upload_layout(2, 2, 1, 16).is_err());
+    assert_eq!(
+        checked_tex_upload_layout(2, 2, 1, 4).unwrap(),
+        (2, 256, 512)
+    );
+    assert_eq!(
+        checked_tex_upload_layout(2, 2, 4, 16).unwrap(),
+        (8, 256, 512)
+    );
 
     let mut arena = FrameUploadArena::new(&ctx.device, &tr, 1024).expect("arena");
     let mut retired = Vec::new();
@@ -878,16 +898,21 @@ fn metal_memory_arena_buffers_textures_and_frame_ring() {
     );
     assert!(
         arena
-            .alloc_rgba8_upload(&ctx.device, &tr, &mut retired, 0, 0, &[])
+            .alloc_tex_upload(&ctx.device, &tr, &mut retired, 0, 0, 4, &[])
             .is_err()
     );
     tr.set_fail_on_op(1);
     assert!(
         arena
-            .alloc_rgba8_upload(&ctx.device, &tr, &mut retired, 1, 1, &[0u8; 4])
+            .alloc_tex_upload(&ctx.device, &tr, &mut retired, 1, 1, 4, &[0u8; 4])
             .is_err()
     );
     tr.set_fail_on_op(0);
+    assert!(
+        arena
+            .alloc_tex_upload(&ctx.device, &tr, &mut retired, 2, 2, 1, &[0u8; 4])
+            .is_ok()
+    );
     drop(retired);
 
     tr.set_fail_on_op(1);
@@ -2039,10 +2064,11 @@ fn metal_renderer_build_capacity_layers_backdrops_and_eviction() {
         .expect("recycle retired image allocs");
 
     let mut atlas_sw = TestAtlas::new(256, 2);
-    let mask_px = vec![255u8; 4 * 4 * 4];
+    let mask_px = vec![255u8; 4 * 4];
+    let mask_fill_px = vec![255u8; 200 * 200];
     let fill_px = vec![255u8; 200 * 200 * 4];
-    let _ = atlas_sw.alloc_upload(AtlasKind::Mask, 200, 200, &fill_px);
-    let _ = atlas_sw.alloc_upload(AtlasKind::Mask, 200, 200, &fill_px);
+    let _ = atlas_sw.alloc_upload(AtlasKind::Mask, 200, 200, &mask_fill_px);
+    let _ = atlas_sw.alloc_upload(AtlasKind::Mask, 200, 200, &mask_fill_px);
     let mut atlas_r = MetalRenderer::new_headless(64, 64, BackendMode::Auto).expect("atlas r");
     let _ = atlas_r
         .render_frame(&dl_empty.packet(), &atlas_sw)
@@ -2703,7 +2729,7 @@ fn metal_telemetry_partial_damage_world_aabb_and_trim() {
     let mut atlas = TestAtlas::new(64, 4);
     assert!(
         atlas
-            .alloc_upload(AtlasKind::Mask, 8, 8, &[255; 256])
+            .alloc_upload(AtlasKind::Mask, 8, 8, &[255; 64])
             .is_some()
     );
     assert!(
@@ -2970,4 +2996,154 @@ fn metal_telemetry_partial_damage_world_aabb_and_trim() {
     assert!(r.full_render_frames() >= 2);
     assert!(r.completed_fence() >= 3);
     assert!(r.last_gpu_time_us() >= 0.0);
+}
+
+#[test]
+fn metal_r8_mask_bipolar_contrast_readback() {
+    let mut atlas = TestAtlas::new(64, 2);
+    let a0 = atlas
+        .alloc_upload(AtlasKind::Mask, 8, 8, &[0u8; 64])
+        .unwrap();
+    let a128 = atlas
+        .alloc_upload(AtlasKind::Mask, 8, 8, &[128u8; 64])
+        .unwrap();
+    let a255 = atlas
+        .alloc_upload(AtlasKind::Mask, 8, 8, &[255u8; 64])
+        .unwrap();
+    let uv = |(_, x, y, w, h): (u16, u16, u16, u16, u16)| {
+        let s = 64.0f32;
+        [
+            x as f32 / s,
+            y as f32 / s,
+            (x + w) as f32 / s,
+            (y + h) as f32 / s,
+        ]
+    };
+
+    for (bg_hex, fg_hex, mid_max) in [
+        (0xDDD6C7u32, 0x151311u32, 140u8),
+        (0x292930u32, 0xEDEBE6u32, 165u8),
+    ] {
+        let mut r = MetalRenderer::new_headless(64, 64, BackendMode::Auto).expect("headless");
+        let mut dl = TestScene::default();
+        dl.reset([64, 64], hex_linear(bg_hex));
+        let fg = hex_linear(fg_hex);
+        for (i, alloc) in [a0, a128, a255].into_iter().enumerate() {
+            let x = 8.0 + i as f32 * 16.0;
+            dl.emit_tex_quad(
+                TexQuad {
+                    rect: [x, 8.0, 8.0, 8.0],
+                    uv: uv(alloc),
+                    color: fg,
+                    radii: [0.0; 4],
+                    meta: [0, 0, TexQuad::MODE_MASK, 0],
+                },
+                TexSource::Atlas(alloc.0),
+            );
+        }
+        let stats = r.render_frame(&dl.packet(), &atlas).expect("render mask");
+        assert_eq!(stats.atlas_upload_bytes, 10 * 64);
+        let img = r.readback().expect("readback");
+        let bg_px = img.pixel_at(12, 12);
+        let mid_px = img.pixel_at(28, 12);
+        let fg_px = img.pixel_at(44, 12);
+        let exp_bg = [
+            ((bg_hex >> 16) & 0xFF) as u8,
+            ((bg_hex >> 8) & 0xFF) as u8,
+            (bg_hex & 0xFF) as u8,
+        ];
+        let exp_fg = [
+            ((fg_hex >> 16) & 0xFF) as u8,
+            ((fg_hex >> 8) & 0xFF) as u8,
+            (fg_hex & 0xFF) as u8,
+        ];
+        for c in 0..3 {
+            assert!(bg_px[c].abs_diff(exp_bg[c]) <= 1);
+            assert!(mid_px[c] <= mid_max);
+            assert!(fg_px[c].abs_diff(exp_fg[c]) <= 1);
+        }
+        assert!(mid_px[0] > exp_fg[0].min(exp_bg[0]) && mid_px[0] < exp_fg[0].max(exp_bg[0]));
+    }
+}
+
+#[test]
+fn metal_pso_bank_concurrent_try_get_waits_for_split_bg() {
+    let ctx = acquire_shared_context(BackendMode::Auto).expect("metal ctx");
+    let lib_a = compile_library(&ctx.device, &tier_a_source()).expect("lib_a");
+    let lib_b = compile_library(&ctx.device, &tier_b_source()).expect("lib_b");
+    let desc = build_pipeline_descriptor(P_CHART, &lib_a, Some(&lib_b), None).expect("desc");
+    let pso = compile_pso_from_descriptor(&ctx.device, &desc).expect("pso");
+    let send_pso = SendObj(pso);
+
+    let slots: Arc<[PsoSlotCell; PSO_COUNT]> =
+        Arc::new(std::array::from_fn(|_| PsoSlotCell::new()));
+    let bg_slots = Arc::clone(&slots);
+    let (tx, rx) = std::sync::mpsc::channel::<()>();
+    let bg_handle = std::thread::spawn(move || {
+        let _ = rx.recv();
+        let p = send_pso;
+        bg_slots[P_CHART].set(p.0);
+        Ok(())
+    });
+    let bank = PsoBank::from_split(slots, bg_handle, false);
+    let entered = std::sync::atomic::AtomicUsize::new(0);
+    std::thread::scope(|scope| {
+        let mut workers = Vec::new();
+        for _ in 0..4 {
+            workers.push(scope.spawn(|| {
+                entered.fetch_add(1, Ordering::Release);
+                bank.try_get(P_CHART).map(|_| ())
+            }));
+        }
+        while entered.load(Ordering::Acquire) < 4 {
+            std::thread::yield_now();
+        }
+        std::thread::sleep(std::time::Duration::from_millis(15));
+        tx.send(()).unwrap();
+        for w in workers {
+            assert!(w.join().unwrap().is_ok());
+        }
+    });
+
+    let err_slots: Arc<[PsoSlotCell; PSO_COUNT]> =
+        Arc::new(std::array::from_fn(|_| PsoSlotCell::new()));
+    let (err_tx, err_rx) = std::sync::mpsc::channel::<()>();
+    let err_handle = std::thread::spawn(move || {
+        let _ = err_rx.recv();
+        Err(RenderError::DeviceInit("concurrent metal bg fail".into()))
+    });
+    let err_bank = PsoBank::from_split(err_slots, err_handle, false);
+    let err_entered = std::sync::atomic::AtomicUsize::new(0);
+    std::thread::scope(|scope| {
+        let mut workers = Vec::new();
+        for _ in 0..4 {
+            workers.push(scope.spawn(|| {
+                err_entered.fetch_add(1, Ordering::Release);
+                err_bank.try_get(P_CHART).map(|_| ())
+            }));
+        }
+        while err_entered.load(Ordering::Acquire) < 4 {
+            std::thread::yield_now();
+        }
+        std::thread::sleep(std::time::Duration::from_millis(15));
+        err_tx.send(()).unwrap();
+        for w in workers {
+            assert!(w.join().unwrap().is_err());
+        }
+    });
+
+    let mut seen_tmps = Vec::new();
+    for _ in 0..2 {
+        serialize_binary_archive_atomic_with(
+            std::path::Path::new("/tmp/metal_pso_race.metallib"),
+            &mut |_| Ok(()),
+            &mut |p| {
+                seen_tmps.push(p.to_path_buf());
+                Ok(())
+            },
+            &mut |_, _| Ok(()),
+        )
+        .unwrap();
+    }
+    assert_ne!(seen_tmps[0], seen_tmps[1]);
 }

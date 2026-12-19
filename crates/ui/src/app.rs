@@ -202,6 +202,7 @@ pub struct Window {
     motion_present_pending: bool,
     has_ever_painted: bool,
     reconcile_dirty: bool,
+    locale: Option<SmolStr>,
 }
 
 pub(crate) struct PreparedFirstFrame {
@@ -278,6 +279,7 @@ impl Window {
             motion_present_pending: false,
             has_ever_painted: false,
             reconcile_dirty: true,
+            locale: None,
         }
     }
 
@@ -295,6 +297,26 @@ impl Window {
         self.a11y.set_window_title(self.title.clone());
         let root = self.tree.root();
         self.tree.mark_dirty(root, DirtyFlags::A11Y);
+    }
+    pub fn locale(&self) -> Option<&str> {
+        self.locale.as_deref()
+    }
+    pub fn set_locale(&mut self, locale: Option<&str>) -> bool {
+        let next = locale
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(SmolStr::from);
+        if self.locale == next {
+            return false;
+        }
+        self.locale = next;
+        let root = self.tree.root();
+        self.tree
+            .mark_dirty(root, DirtyFlags::LAYOUT | DirtyFlags::PAINT);
+        self.tree.dirty.layout_dirty = true;
+        self.tree.dirty.full_paint = true;
+        self.mark_scene_dirty();
+        true
     }
     pub const fn viewport(&self) -> LogicalSize {
         self.viewport
@@ -1894,6 +1916,7 @@ impl Window {
     }
 
     pub fn flush_layout(&mut self, shaper: &mut TextShaper) -> bool {
+        shaper.set_locale(self.locale.as_deref());
         if !self.tree.dirty.style_cascade.is_empty() {
             resolve_dirty_subtrees(&mut self.tree);
             self.reconcile_interactive_states();
@@ -2348,6 +2371,7 @@ impl Window {
         pt: LogicalPoint,
         shaper: &mut TextShaper,
     ) -> Option<usize> {
+        shaper.set_locale(self.locale.as_deref());
         let c = self.texts.get(node)?;
         let g = self.tree.geometry(node).expect("live text geometry");
         let style = Self::text_style_for(&self.tree, c.style_override.as_ref(), node);
@@ -2651,6 +2675,7 @@ impl Window {
     }
 
     fn run_layout_phase(&mut self, shaper: &mut TextShaper) -> (bool, bool, LayoutReport) {
+        shaper.set_locale(self.locale.as_deref());
         let did_cascade = !self.tree.dirty.style_cascade.is_empty();
         if did_cascade {
             resolve_dirty_subtrees(&mut self.tree);
@@ -2701,6 +2726,7 @@ impl Window {
         caret_vis: bool,
         completed_fence: u64,
     ) {
+        shaper.set_locale(self.locale.as_deref());
         self.text_to_editor.clear();
         for (&id, ed) in &self.editors {
             self.text_to_editor

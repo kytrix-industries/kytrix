@@ -43,10 +43,13 @@ struct CommentSpan {
 enum TokenKind {
     Ident(String),
     StringLit(String),
+    NumberLit(String),
     OtherLit,
     ColonColon,
     Dot,
     Eq,
+    FatArrow,
+    Amp,
     LParen,
     RParen,
     LBrace,
@@ -75,11 +78,16 @@ struct LexedFile {
 #[derive(Clone, Copy)]
 enum PatternAtom {
     Ident(&'static str),
+    NumberLit(&'static str),
     ColonColon,
     Dot,
     Eq,
+    Amp,
     LParen,
     RParen,
+    LBracket,
+    RBracket,
+    Semi,
 }
 
 struct BannedPattern {
@@ -358,6 +366,7 @@ pub fn run(root: &Path) -> Result<(), AuditError> {
     check_src_test_module_hygiene(root, &mut violations)?;
     check_ffi_shell_bounds(root, &mut violations)?;
     check_single_integration_entry(root, &mut violations)?;
+    check_font_pipeline_invariants(root, &mut violations)?;
 
     violations.sort_by(|a, b| {
         a.check
@@ -369,7 +378,7 @@ pub fn run(root: &Path) -> Result<(), AuditError> {
     });
 
     if violations.is_empty() {
-        println!("[PASS] audit: 0 violation(s) across all 13 zero-allowlist checks");
+        println!("[PASS] audit: 0 violation(s) across all 14 zero-allowlist checks");
         return Ok(());
     }
 
@@ -2190,11 +2199,16 @@ fn matches_pattern(tokens: &[Token], atoms: &[PatternAtom]) -> bool {
     for (tok, atom) in tokens.iter().zip(atoms.iter()) {
         let ok = match (atom, &tok.kind) {
             (PatternAtom::Ident(expected), TokenKind::Ident(actual)) => actual == expected,
+            (PatternAtom::NumberLit(expected), TokenKind::NumberLit(actual)) => actual == expected,
             (PatternAtom::ColonColon, TokenKind::ColonColon) => true,
             (PatternAtom::Dot, TokenKind::Dot) => true,
             (PatternAtom::Eq, TokenKind::Eq) => true,
+            (PatternAtom::Amp, TokenKind::Amp) => true,
             (PatternAtom::LParen, TokenKind::LParen) => true,
             (PatternAtom::RParen, TokenKind::RParen) => true,
+            (PatternAtom::LBracket, TokenKind::LBracket) => true,
+            (PatternAtom::RBracket, TokenKind::RBracket) => true,
+            (PatternAtom::Semi, TokenKind::Semi) => true,
             _ => false,
         };
         if !ok {
@@ -2202,6 +2216,325 @@ fn matches_pattern(tokens: &[Token], atoms: &[PatternAtom]) -> bool {
         }
     }
     true
+}
+
+const MASK_ATLAS_FORBIDDEN_FORMATS: &[(&str, &[PatternAtom])] = &[
+    (
+        "DXGI_FORMAT_R8G8B8A8_UNORM",
+        &[PatternAtom::Ident("DXGI_FORMAT_R8G8B8A8_UNORM")],
+    ),
+    (
+        "DXGI_FORMAT_R8G8B8A8_UNORM_SRGB",
+        &[PatternAtom::Ident("DXGI_FORMAT_R8G8B8A8_UNORM_SRGB")],
+    ),
+    (
+        "MTLPixelFormat::RGBA8Unorm",
+        &[
+            PatternAtom::Ident("MTLPixelFormat"),
+            PatternAtom::ColonColon,
+            PatternAtom::Ident("RGBA8Unorm"),
+        ],
+    ),
+    (
+        "MTLPixelFormat::RGBA8Unorm_sRGB",
+        &[
+            PatternAtom::Ident("MTLPixelFormat"),
+            PatternAtom::ColonColon,
+            PatternAtom::Ident("RGBA8Unorm_sRGB"),
+        ],
+    ),
+    (
+        "TextureFormat::Rgba8Unorm",
+        &[
+            PatternAtom::Ident("TextureFormat"),
+            PatternAtom::ColonColon,
+            PatternAtom::Ident("Rgba8Unorm"),
+        ],
+    ),
+    (
+        "TextureFormat::Rgba8UnormSrgb",
+        &[
+            PatternAtom::Ident("TextureFormat"),
+            PatternAtom::ColonColon,
+            PatternAtom::Ident("Rgba8UnormSrgb"),
+        ],
+    ),
+];
+
+const ATLAS_FORBIDDEN_EMPTY_COORDS: &[(&str, &[PatternAtom])] = &[
+    (
+        "[0i16; 0]",
+        &[
+            PatternAtom::LBracket,
+            PatternAtom::NumberLit("0i16"),
+            PatternAtom::Semi,
+            PatternAtom::NumberLit("0"),
+            PatternAtom::RBracket,
+        ],
+    ),
+    (
+        "normalized_coords(&[])",
+        &[
+            PatternAtom::Ident("normalized_coords"),
+            PatternAtom::LParen,
+            PatternAtom::Amp,
+            PatternAtom::LBracket,
+            PatternAtom::RBracket,
+            PatternAtom::RParen,
+        ],
+    ),
+    (
+        "normalized_coords([])",
+        &[
+            PatternAtom::Ident("normalized_coords"),
+            PatternAtom::LParen,
+            PatternAtom::LBracket,
+            PatternAtom::RBracket,
+            PatternAtom::RParen,
+        ],
+    ),
+    (
+        "normalized_coords(&[0; 0])",
+        &[
+            PatternAtom::Ident("normalized_coords"),
+            PatternAtom::LParen,
+            PatternAtom::Amp,
+            PatternAtom::LBracket,
+            PatternAtom::NumberLit("0"),
+            PatternAtom::Semi,
+            PatternAtom::NumberLit("0"),
+            PatternAtom::RBracket,
+            PatternAtom::RParen,
+        ],
+    ),
+    (
+        "normalized_coords([0; 0])",
+        &[
+            PatternAtom::Ident("normalized_coords"),
+            PatternAtom::LParen,
+            PatternAtom::LBracket,
+            PatternAtom::NumberLit("0"),
+            PatternAtom::Semi,
+            PatternAtom::NumberLit("0"),
+            PatternAtom::RBracket,
+            PatternAtom::RParen,
+        ],
+    ),
+];
+
+fn check_font_pipeline_invariants(
+    root: &Path,
+    violations: &mut Vec<Violation>,
+) -> Result<(), AuditError> {
+    let ui_text_dir = root.join("crates/ui/src/text");
+    if ui_text_dir.is_dir() {
+        let mut rs_files = Vec::new();
+        collect_rs_files(&ui_text_dir, &skip_target_dir, &mut rs_files)?;
+        rs_files.sort();
+        for path in rs_files {
+            let file_name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
+            if file_name.ends_with("_tests.rs") || file_name == "tests.rs" {
+                continue;
+            }
+            let content = read_utf8(&path)?;
+            let lexed = lex_rust(&content);
+            let prod_tokens = strip_cfg_test_items(&lexed.tokens);
+            for tok in &prod_tokens {
+                if matches!(&tok.kind, TokenKind::Ident(id) if id == "DARKEN_LUT") {
+                    violations.push(Violation {
+                        check: "font-pipeline-invariants",
+                        path: path.clone(),
+                        line: tok.line,
+                        col: tok.col,
+                        detail: "forbidden `DARKEN_LUT` in `crates/ui/src/text` (coverage contrast belongs in GPU shader)".to_owned(),
+                    });
+                }
+            }
+        }
+    }
+
+    let desktop_render_src = root.join("crates/platform/desktop_render/src");
+    if desktop_render_src.is_dir() {
+        let mut rs_files = Vec::new();
+        collect_rs_files(&desktop_render_src, &skip_target_dir, &mut rs_files)?;
+        rs_files.sort();
+        for path in rs_files {
+            let file_name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
+            if file_name.ends_with("_tests.rs") || file_name == "tests.rs" {
+                continue;
+            }
+            let content = read_utf8(&path)?;
+            let lexed = lex_rust(&content);
+            let prod_tokens = strip_cfg_test_items(&lexed.tokens);
+            scan_mask_atlas_format_mapping(&path, &prod_tokens, violations);
+        }
+    }
+
+    let atlas_rs = root.join("crates/ui/src/text/atlas.rs");
+    if atlas_rs.is_file() {
+        let content = read_utf8(&atlas_rs)?;
+        let lexed = lex_rust(&content);
+        let prod_tokens = strip_cfg_test_items(&lexed.tokens);
+        for idx in 0..prod_tokens.len() {
+            for (label, atoms) in ATLAS_FORBIDDEN_EMPTY_COORDS {
+                if matches_pattern(&prod_tokens[idx..], atoms) {
+                    let tok = &prod_tokens[idx];
+                    violations.push(Violation {
+                        check: "font-pipeline-invariants",
+                        path: atlas_rs.clone(),
+                        line: tok.line,
+                        col: tok.col,
+                        detail: format!(
+                            "forbidden hardcoded empty `{label}` in `crates/ui/src/text/atlas.rs`"
+                        ),
+                    });
+                }
+            }
+        }
+    }
+
+    let settings_modal_rs = root.join("crates/kytrix/src/settings/modal.rs");
+    if settings_modal_rs.is_file() {
+        let content = read_utf8(&settings_modal_rs)?;
+        let lexed = lex_rust(&content);
+        let prod_tokens = strip_cfg_test_items(&lexed.tokens);
+        for tok in &prod_tokens {
+            if matches!(&tok.kind, TokenKind::Ident(id) if id == "detail_title_node") {
+                violations.push(Violation {
+                    check: "font-pipeline-invariants",
+                    path: settings_modal_rs.clone(),
+                    line: tok.line,
+                    col: tok.col,
+                    detail:
+                        "forbidden `detail_title_node` in `crates/kytrix/src/settings/modal.rs`"
+                            .to_owned(),
+                });
+            }
+        }
+    }
+
+    Ok(())
+}
+
+fn scan_mask_atlas_format_mapping(path: &Path, tokens: &[Token], violations: &mut Vec<Violation>) {
+    let mask_atoms = [
+        PatternAtom::Ident("AtlasKind"),
+        PatternAtom::ColonColon,
+        PatternAtom::Ident("Mask"),
+    ];
+    for idx in 0..tokens.len() {
+        if !matches_pattern(&tokens[idx..], &mask_atoms) {
+            continue;
+        }
+        let body_start = idx + mask_atoms.len();
+        let body_end = find_mask_arm_or_branch_end(tokens, body_start);
+        let arm_tokens = &tokens[body_start..body_end];
+        for k in 0..arm_tokens.len() {
+            for (label, fmt_atoms) in MASK_ATLAS_FORBIDDEN_FORMATS {
+                if matches_pattern(&arm_tokens[k..], fmt_atoms) {
+                    let tok = &arm_tokens[k];
+                    violations.push(Violation {
+                        check: "font-pipeline-invariants",
+                        path: path.to_path_buf(),
+                        line: tok.line,
+                        col: tok.col,
+                        detail: format!(
+                            "forbidden `AtlasKind::Mask` mapping to RGBA8 format `{label}` (must use R8Unorm / DXGI_FORMAT_R8_UNORM)"
+                        ),
+                    });
+                }
+            }
+        }
+    }
+}
+
+fn looks_like_tuple_pattern_before_fat_arrow(tokens: &[Token]) -> bool {
+    let mut paren_depth = 0usize;
+    for (idx, tok) in tokens.iter().enumerate() {
+        match tok.kind {
+            TokenKind::LParen => paren_depth += 1,
+            TokenKind::RParen => {
+                if paren_depth == 0 {
+                    return matches!(
+                        tokens.get(idx + 1).map(|t| &t.kind),
+                        Some(TokenKind::FatArrow)
+                    ) || matches!(
+                        tokens.get(idx + 1).map(|t| &t.kind),
+                        Some(TokenKind::Ident(id)) if id == "if"
+                    );
+                }
+                paren_depth -= 1;
+            }
+            TokenKind::LBrace | TokenKind::RBrace | TokenKind::Semi | TokenKind::FatArrow => {
+                return false;
+            }
+            _ => {}
+        }
+    }
+    false
+}
+
+fn find_mask_arm_or_branch_end(tokens: &[Token], start: usize) -> usize {
+    let mut brace_depth = 0usize;
+    let mut paren_depth = 0usize;
+    let mut bracket_depth = 0usize;
+    let mut saw_top_brace = false;
+    let mut idx = start;
+    while idx < tokens.len() {
+        match &tokens[idx].kind {
+            TokenKind::LBrace => {
+                brace_depth += 1;
+                saw_top_brace = true;
+            }
+            TokenKind::RBrace => {
+                if brace_depth == 0 {
+                    return idx;
+                }
+                brace_depth -= 1;
+                if brace_depth == 0 && saw_top_brace {
+                    return idx + 1;
+                }
+            }
+            TokenKind::LParen => paren_depth += 1,
+            TokenKind::RParen => {
+                if paren_depth == 0 {
+                    let continues = matches!(
+                        tokens.get(idx + 1).map(|t| &t.kind),
+                        Some(TokenKind::LBrace | TokenKind::FatArrow | TokenKind::OtherPunct)
+                    ) || matches!(
+                        tokens.get(idx + 1).map(|t| &t.kind),
+                        Some(TokenKind::Ident(id)) if id == "if"
+                    );
+                    if !continues {
+                        return idx;
+                    }
+                } else {
+                    paren_depth -= 1;
+                }
+            }
+            TokenKind::LBracket => bracket_depth += 1,
+            TokenKind::RBracket => {
+                if bracket_depth == 0 {
+                    return idx;
+                }
+                bracket_depth -= 1;
+            }
+            TokenKind::Comma if brace_depth == 0 && paren_depth == 0 && bracket_depth == 0 => {
+                if !looks_like_tuple_pattern_before_fat_arrow(&tokens[idx + 1..]) {
+                    return idx;
+                }
+            }
+            TokenKind::Semi if brace_depth == 0 && paren_depth == 0 && bracket_depth == 0 => {
+                return idx;
+            }
+            TokenKind::Ident(id) if brace_depth == 0 && id == "else" => {
+                return idx;
+            }
+            _ => {}
+        }
+        idx += 1;
+    }
+    tokens.len()
 }
 
 struct CfgAttribute {
@@ -2824,6 +3157,7 @@ fn lex_rust(src: &str) -> LexedFile {
         }
 
         if b.is_ascii_digit() {
+            let start = cursor.pos;
             while let Some(next_b) = cursor.peek() {
                 if next_b.is_ascii_alphanumeric() || next_b == b'_' {
                     cursor.bump_byte();
@@ -2832,7 +3166,7 @@ fn lex_rust(src: &str) -> LexedFile {
                 }
             }
             tokens.push(Token {
-                kind: TokenKind::OtherLit,
+                kind: TokenKind::NumberLit(cursor.src[start..cursor.pos].to_owned()),
                 line,
                 col,
             });
@@ -2889,14 +3223,28 @@ fn lex_rust(src: &str) -> LexedFile {
                 cursor.bump_byte();
                 TokenKind::Dot
             }
-            b'=' if matches!(cursor.peek_at(1), Some(b'=') | Some(b'>')) => {
+            b'=' if cursor.peek_at(1) == Some(b'=') => {
                 cursor.bump_byte();
                 cursor.bump_byte();
                 TokenKind::OtherPunct
             }
+            b'=' if cursor.peek_at(1) == Some(b'>') => {
+                cursor.bump_byte();
+                cursor.bump_byte();
+                TokenKind::FatArrow
+            }
             b'=' => {
                 cursor.bump_byte();
                 TokenKind::Eq
+            }
+            b'&' if cursor.peek_at(1) == Some(b'&') => {
+                cursor.bump_byte();
+                cursor.bump_byte();
+                TokenKind::OtherPunct
+            }
+            b'&' => {
+                cursor.bump_byte();
+                TokenKind::Amp
             }
             b'!' if cursor.peek_at(1) == Some(b'=') => {
                 cursor.bump_byte();

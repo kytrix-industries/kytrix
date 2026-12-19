@@ -52,6 +52,7 @@ platform_process = { workspace = true }
 pulldown-cmark = { workspace = true }
 resvg = { workspace = true }
 sha2 = { workspace = true }
+skrifa = { workspace = true }
 smallvec = { workspace = true }
 smol_str = { workspace = true }
 swash = { workspace = true }
@@ -59,3 +60,4 @@ taffy = { workspace = true }
 thiserror = { workspace = true }
 unicode-segmentation = { workspace = true }
 usvg = { workspace = true }
+zeno = { workspace = true }

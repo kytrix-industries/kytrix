@@ -390,26 +390,31 @@ pub(crate) fn copy_texture_to_readback(
     }
 }
 
-pub(crate) fn checked_rgba8_upload_layout(
+pub(crate) fn checked_tex_upload_layout(
     width: u32,
     height: u32,
+    bytes_per_pixel: usize,
     pixel_len: usize,
 ) -> Result<(u64, u32, u64), RenderError> {
-    if width == 0 || height == 0 {
-        return Err(surface_err("zero rgba8 upload dimensions"));
+    if width == 0 || height == 0 || bytes_per_pixel == 0 {
+        return Err(surface_err("zero texture upload dimensions"));
     }
-    let row_bytes = u64::from(width) * 4;
-    let align = u64::from(D3D12_TEXTURE_DATA_PITCH_ALIGNMENT);
-    let row_pitch_u64 = row_bytes.div_ceil(align) * align;
-    let row_pitch =
-        u32::try_from(row_pitch_u64).map_err(|_| surface_err("rgba8 upload row pitch overflow"))?;
     if width > MAX_SURFACE_DIM || height > MAX_SURFACE_DIM {
-        return Err(surface_err("rgba8 upload exceeds max surface dimension"));
+        return Err(surface_err("texture upload exceeds max surface dimension"));
     }
+    let row_bytes = u64::from(width)
+        .checked_mul(bytes_per_pixel as u64)
+        .ok_or_else(|| surface_err("texture upload row bytes overflow"))?;
+    let align = u64::from(D3D12_TEXTURE_DATA_PITCH_ALIGNMENT);
+    let row_pitch = row_bytes
+        .div_ceil(align)
+        .checked_mul(align)
+        .and_then(|v| u32::try_from(v).ok())
+        .ok_or_else(|| surface_err("texture upload row pitch overflow"))?;
     let total = u64::from(row_pitch) * u64::from(height);
     let expected_len = row_bytes * u64::from(height);
     if (pixel_len as u64) != expected_len {
-        return Err(surface_err("rgba8 upload buffer length mismatch"));
+        return Err(surface_err("texture upload buffer length mismatch"));
     }
     Ok((row_bytes, row_pitch, total))
 }
@@ -516,18 +521,19 @@ impl FrameUploadArena {
         Ok((self.buf.resource.clone(), off / stride, typed))
     }
 
-    pub(crate) fn alloc_rgba8_upload(
+    pub(crate) fn alloc_tex_upload(
         &mut self,
         device: &ID3D12Device,
         tracker: &Arc<GpuMemoryTracker>,
         retired: &mut Vec<TrackedResource>,
         width: u32,
         height: u32,
+        bytes_per_pixel: usize,
         format: DXGI_FORMAT,
         pixels: &[u8],
     ) -> Result<(ID3D12Resource, D3D12_PLACED_SUBRESOURCE_FOOTPRINT), RenderError> {
         let (row_bytes, row_pitch, total) =
-            checked_rgba8_upload_layout(width, height, pixels.len())?;
+            checked_tex_upload_layout(width, height, bytes_per_pixel, pixels.len())?;
         let off = self.ensure_space(
             device,
             tracker,

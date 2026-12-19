@@ -14,6 +14,7 @@ struct TexVsOut {
     float2 local_pos : TEXCOORD1;
     float2 world_pos : TEXCOORD2;
     nointerpolation uint idx : TEXCOORD3;
+    nointerpolation float mask_bias : TEXCOORD4;
 };
 
 TexVsOut vs_tex(uint vi : SV_VertexID, uint sv_ii : SV_InstanceID) {
@@ -34,12 +35,15 @@ TexVsOut vs_tex(uint vi : SV_VertexID, uint sv_ii : SV_InstanceID) {
     float2 world = (q.info.z != 2u && is_pure_translate)
         ? snapped_world
         : apply_motion(local_abs, q.info.y);
+    float3 fg_lin = q.color.rgb / max(q.color.a, 1e-5);
+    float fg_t = sqrt(saturate(dot(fg_lin, float3(0.2126, 0.7152, 0.0722))));
     TexVsOut res;
     res.clip_pos = to_ndc(world);
     res.uv = lerp(q.uv.xy, q.uv.zw, c);
     res.local_pos = lp;
     res.world_pos = world;
     res.idx = ii;
+    res.mask_bias = lerp(0.80, -0.60, fg_t);
     return res;
 }
 
@@ -64,7 +68,12 @@ float4 fs_tex(TexVsOut input) : SV_Target0 {
     float op = m.params.x;
     float4 col = (q.info.z == 2u && m.params.y > 0.5) ? m.color_override : q.color;
     if (q.info.z == 0u) {
-        float mask = s.a * cov;
+        float raw = s.r;
+        if (raw <= 0.0001) {
+            discard;
+        }
+        float adj = raw + input.mask_bias * raw * (1.0 - raw);
+        float mask = adj * cov;
         if (mask <= 0.0001) {
             discard;
         }

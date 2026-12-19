@@ -5,6 +5,7 @@ struct TexQuad { rect: vec4<f32>, uv: vec4<f32>, color: vec4<f32>, radii: vec4<f
 struct TexVsOut {
     @builtin(position) clip_pos: vec4<f32>, @location(0) uv: vec2<f32>, @location(1) local_pos: vec2<f32>,
     @location(2) world_pos: vec2<f32>, @location(3) @interpolate(flat) idx: u32,
+    @location(4) @interpolate(flat) mask_bias: f32,
 };
 @vertex
 fn vs_tex(@builtin(vertex_index) vi: u32, @builtin(instance_index) ii: u32) -> TexVsOut {
@@ -21,7 +22,10 @@ fn vs_tex(@builtin(vertex_index) vi: u32, @builtin(instance_index) ii: u32) -> T
         && abs(m.affine_row1.y - 1.0) <= 0.0001;
     let snapped_world = local_abs + floor(vec2<f32>(m.affine_row0.z, m.affine_row1.z) + vec2<f32>(0.5));
     let world = select(apply_motion(local_abs, q.info.y), snapped_world, q.info.z != 2u && is_pure_translate);
-    return TexVsOut(to_ndc(world), mix(q.uv.xy, q.uv.zw, c), lp, world, ii);
+    let fg_lin = q.color.rgb / max(q.color.a, 1e-5);
+    let fg_t = sqrt(clamp(dot(fg_lin, vec3<f32>(0.2126, 0.7152, 0.0722)), 0.0, 1.0));
+    let mask_bias = mix(0.80, -0.60, fg_t);
+    return TexVsOut(to_ndc(world), mix(q.uv.xy, q.uv.zw, c), lp, world, ii, mask_bias);
 }
 @fragment
 fn fs_tex(in: TexVsOut) -> @location(0) vec4<f32> {
@@ -38,7 +42,10 @@ fn fs_tex(in: TexVsOut) -> @location(0) vec4<f32> {
     let op = m.params.x;
     let col = select(q.color, m.color_override, q.info.z == 2u && m.params.y > 0.5);
     if q.info.z == 0u {
-        let mask = s.a * cov;
+        let raw = s.r;
+        if raw <= 0.0001 { discard; }
+        let adj = raw + in.mask_bias * raw * (1.0 - raw);
+        let mask = adj * cov;
         if mask <= 0.0001 { discard; }
         return col * (op * mask);
     }

@@ -155,7 +155,7 @@ fn renderer_backend_trait_defaults_native_bridge_and_atlas_source() {
     assert!(native.readback().is_ok());
 
     let _ = atl
-        .alloc_upload(AtlasKind::Mask, 4, 4, 0, 0, &[255u8; 4 * 4 * 4])
+        .alloc_upload(AtlasKind::Mask, 4, 4, 0, 0, &[255u8; 4 * 4])
         .expect("mask alloc");
     let _ = atl
         .alloc_upload(AtlasKind::Color, 4, 4, 0, 0, &[255u8; 4 * 4 * 4])

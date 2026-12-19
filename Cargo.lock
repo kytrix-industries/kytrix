@@ -4112,7 +4112,9 @@ dependencies = [
 name = "platform_font"
 version = "0.0.3"
 dependencies = [
+ "ahash",
  "objc2-core-foundation",
+ "objc2-core-graphics",
  "objc2-core-text",
  "windows",
 ]
@@ -5828,6 +5830,7 @@ dependencies = [
  "resvg",
  "serde_json",
  "sha2",
+ "skrifa",
  "smallvec",
  "smol_str",
  "swash",
@@ -5836,6 +5839,7 @@ dependencies = [
  "thiserror 2.0.21",
  "unicode-segmentation",
  "usvg",
+ "zeno",
 ]
 
 [[package]]

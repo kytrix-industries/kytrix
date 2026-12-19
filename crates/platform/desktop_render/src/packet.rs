@@ -744,6 +744,15 @@ pub enum AtlasKind {
     Color,
 }
 
+impl AtlasKind {
+    pub const fn bytes_per_pixel(self) -> usize {
+        match self {
+            Self::Mask => 1,
+            Self::Color => 4,
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug)]
 pub struct AtlasPageRef<'a> {
     pub kind: AtlasKind,

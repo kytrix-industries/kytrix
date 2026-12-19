@@ -27,10 +27,10 @@ This constitution governs **every crate, test binary, benchmark, `xtask` orchest
 | 3 | **Humble FFI Shell (`*_ffi.rs`)** | Unmockable OS/hardware boundary calls live exclusively in thin `*_ffi.rs` files under the single allowlisted path prefix (`crates/platform/desktop_window/src/`: `windows/window_ffi.rs`, `macos/window_ffi.rs`), each `<= 150` non-empty lines. All upper crates have zero `*_ffi.rs` and zero OS SDK dependencies (`os-sdk-boundary`), and all parsing, state transitions, validation, and error mapping stay outside `*_ffi.rs` under full coverage. | `cargo xtask audit` (`ffi-shell-bounds`, `os-sdk-boundary`), `cargo xtask coverage` |
 | 4 | **Scheme A High-Watermark Coverage** | All 18 L0/L1/L2/L-Platform baseline crates (`foundation` 4 + `data` 11 + `ui` 1 + `platform_desktop_window` 1 + `platform_desktop_render` 1) must pass Scheme A thresholds on every host platform: **Crate Lines `>= 95.00%`**, **Crate Regions `>= 90.00%`**, and **every measured file Lines `>= 90.00%`** (excluding `*_tests.rs`, `tests.rs`, and `*_ffi.rs`). The 5 thin OS capability crates (`platform_keyring`, `platform_proxy`, `platform_process`, `platform_clipboard`, `platform_font`) are exempted from Scheme A coverage. Mechanical `Functions = 100%` and `clone_val` / `format!("{:?}")` coverage padding are abolished. | `cargo xtask coverage` |
 | 5 | **Single Integration Entry** | Each crate has at most **1** regular integration test binary (`tests/integration/main.rs` or `tests/integration.rs`), consolidating the workspace to 27 integration binaries. Only `[[test]]` with `harness = false` (`crates/ui/tests/desktop_platform.rs`, `crates/platform/desktop_window/tests/desktop_platform.rs`) and files declaring `#[global_allocator]` (`crates/foundation/i18n/tests/zero_alloc.rs`) are exempted. | `cargo xtask audit` (`single-integration-entry`) |
-| 6 | **Separation of Invariants vs Latency** | All **174 zero-jitter structural invariants** (draw-call bounds, idle-frame zero redraw, zero node churn, zero layout/paint on motion-only frames, arena/VRAM bounds) run deterministically in `cargo test` (`tests/integration/perf_invariants.rs` + `macos_metal.rs`/`metal_tests.rs`), backed by `thread_local!` render counters. All **102 latency metrics** run in 10 `[[bench]] name = "perf_gate" harness = false` targets sharing `ui::perf::PerfSuite`. | `cargo test --workspace`, `cargo xtask perf-gate` |
+| 6 | **Separation of Invariants vs Latency** | All **174 zero-jitter structural invariants** (draw-call bounds, idle-frame zero redraw, zero node churn, zero layout/paint on motion-only frames, arena/VRAM bounds) run deterministically in `cargo test` (`tests/integration/perf_invariants.rs` + `macos_metal.rs`/`metal_tests.rs`), backed by `thread_local!` render counters. All **105 latency metrics** run in 10 `[[bench]] name = "perf_gate" harness = false` targets sharing `ui::perf::PerfSuite`. | `cargo test --workspace`, `cargo xtask perf-gate` |
 | 7 | **Dual-Profile Performance Gate** | `[profile.perf-gate]` (`inherits = "release"`, `lto = "thin"`, `codegen-units = 16`, `strip = false`) drives fast local/PR latency gating; `[profile.release]` (`lto = "fat"`, `opt-level = 3`, `codegen-units = 1`, `panic = "abort"`, `strip = "debuginfo"`) remains untouched and runs via `--profile release` on nightly/manual checks. Cross-profile baseline comparison is forbidden; default regression threshold is `5.0%` with confidence-interval overlap checking and single-package confirmation re-run. | `Cargo.toml`, `cargo xtask perf-gate` |
 | 8 | **Property Testing & Fault Injection** | Core math, parsers, codecs, decimal/timestamp arithmetic, capability bitmaps, UTF-8/grapheme editing, orderbook delta/gap resync, and proxy/URL rules require `proptest` invariants. Network, auth, download, keyring, clipboard, and desktop host paths must be covered via deterministic in-memory or loopback HTTP/WS fault-injection matrices (`HostIsolationGuard`, `InMemorySecretStore`, `InMemoryKytrixHub`, `InMemoryMarketHub`) with zero host side effects. | `cargo test --workspace`, `cargo xtask coverage` |
-| 9 | **Zero Comments & 13-Check Static Audit** | Zero comments (`//`, `/* */`, `///`, `//!`) in any `.rs` or `.metal` file (excluding external submodules `llama.cpp` and `phosphor-icons`). All 13 `cargo xtask audit` checks (including `os-sdk-boundary` and `ui-and-platform-no-features`) operate with **zero allowlist entries**. | `cargo xtask audit` |
+| 9 | **Zero Comments & 14-Check Static Audit** | Zero comments (`//`, `/* */`, `///`, `//!`) in any `.rs` or `.metal` file (excluding external submodules `llama.cpp` and `phosphor-icons`). All 14 `cargo xtask audit` checks (including `os-sdk-boundary`, `ui-and-platform-no-features`, and `font-pipeline-invariants`) operate with **zero allowlist entries**. | `cargo xtask audit` |
 | 10 | **Zero-Bypass Iron Law** | Never add `#[allow(...)]`, `#[ignore]`, loosen `--max-regression-pct`, skip bench compilation, fabricate coverage padding, or weaken assertions to pass a gate. Under macOS, test execution runs single-threaded (`--test-threads=1`) for deterministic GPU/AppKit behavior. | All `cargo xtask` & CI gates |
 
 ### 2.1 Humble FFI Shell Registry (`*_ffi.rs`)
@@ -77,7 +77,7 @@ Every `*_ffi.rs` file must contain **only** direct OS/FFI handle calls and minim
 | **L1** | `venue_longbridge` | `src/longbridge_tests.rs` | `—` | `—` | Scheme A (`data`) | Auth, protobuf codec, candle synth |
 | **L1** | `venue_okx` | `src/okx_tests.rs` | `—` | `—` | Scheme A (`data`) | REST/WS parser, auth, depth/gap resync |
 | **L1** | `venue_polymarket` | `src/polymarket_tests.rs` | `—` | `—` | Scheme A (`data`) | CLOB/categories/WS adapter fault matrix |
-| **L2** | `ui` | `src/{core,window,platform,render,perf}_tests.rs` | `tests/integration/main.rs` (`13` mods incl. `macos_metal.rs`), `tests/desktop_platform.rs` (`harness = false`) | `benches/perf_gate.rs`, `benches/ui_benchmarks.rs` | Scheme A (`ui`) | **46** invariants / **28** latency metrics |
+| **L2** | `ui` | `src/{core,window,platform,render,perf}_tests.rs` | `tests/integration/main.rs` (`13` mods incl. `macos_metal.rs`), `tests/desktop_platform.rs` (`harness = false`) | `benches/perf_gate.rs`, `benches/ui_benchmarks.rs` | Scheme A (`ui`) | **46** invariants / **31** latency metrics |
 | **L3** | `widget` | `—` | `tests/integration/main.rs` (`6` mods) | `benches/perf_gate.rs` | `—` | **16** invariants / **5** latency metrics |
 | **L3** | `widget_registry` | `—` | `tests/integration/main.rs` | `—` | `—` | Catalog, config serde, gallery headless |
 | **L3** | `widget_candlestick` | `—` | `tests/integration/main.rs` (`3` mods) | `benches/perf_gate.rs`, `benches/candlestick_benchmarks.rs` | `—` | **17** invariants / **10** latency metrics |
@@ -93,7 +93,7 @@ Every `*_ffi.rs` file must contain **only** direct OS/FFI handle calls and minim
 | **L5** | `local_ai` | `src/local_ai_tests.rs` | `—` | `—` | `—` | Translation pipeline, cache, errors |
 | **L5** | `xtask` | `src/{workspace,audit,coverage,perf_gate,verify,bump,dxil}_tests.rs` | `—` | `—` | `—` | Quality orchestrator self-tests |
 
-**Workspace Totals**: **48** crates · **18** Scheme A coverage crates · **27** integration test binaries · **10** `perf_gate` benchmark packages · **174** structural invariants (`cargo test`) · **102** latency metrics (`cargo xtask perf-gate`).
+**Workspace Totals**: **48** crates · **18** Scheme A coverage crates · **27** integration test binaries · **10** `perf_gate` benchmark packages · **174** structural invariants (`cargo test`) · **105** latency metrics (`cargo xtask perf-gate`).
 
 ---
 
@@ -124,14 +124,14 @@ strip = "debuginfo"
 
 | Command | Flags & Scope | Purpose |
 | --- | --- | --- |
-| `cargo xtask audit` | Zero flags | Executes all 13 zero-allowlist static checks across the workspace. |
+| `cargo xtask audit` | Zero flags | Executes all 14 zero-allowlist static checks across the workspace. |
 | `cargo xtask coverage` | `[--group foundation\|data\|ui\|platform \| --crate <name> \| --changed [--base <ref>]]` | Single parallel `cargo test --no-run` + direct binary execution + Scheme A thresholds (`>= 95%` crate lines, `>= 90%` crate regions, `>= 90%` file lines). |
 | `cargo xtask perf-gate` | `[--profile perf-gate\|release] [--package <pkg>]... [--changed [--base <ref>]] [--rounds <n>] [--baseline <path>] [--save-baseline <path>] [--max-regression-pct <pct>]` | Single parallel `cargo bench --no-run` for `perf_gate` targets + single-process per-package `KYTRIX_PERF_ROUNDS` sampling + redline & baseline regression gate. |
 | `cargo xtask verify` | `[--fast] [--baseline <path>] [--full-perf] [--base <ref>] [--skip-dxil]` | Orchestrates `fmt` -> `audit` -> `clippy` -> `test` -> `coverage` -> `perf-gate` -> `verify-dxil` (Windows). |
 | `cargo xtask verify-dxil` | Zero flags (Windows) | Recompiles all 17 D3D12 HLSL entry points in `crates/platform/desktop_render/src/windows/shaders/` via `dxc.exe` and compares byte-for-byte against committed `.dxil` binaries. |
 | `cargo xtask bump-version` | `<major\|minor\|patch>` | Updates workspace/packager versions and scaffolds `release_notes/vX.Y.Z/`. |
 
-### 4.3 The 13 `cargo xtask audit` Checks (Zero Allowlist)
+### 4.3 The 14 `cargo xtask audit` Checks (Zero Allowlist)
 
 1. `upper-tokens`: Forbids bare `Color::*`, bare font overrides, bare `px(...)` radii, `Density`/`UiDensity`, `mono_ts`, `*hover_card*.rs`, deleted popup APIs, and `always_visible`/`always_show_scrollbar`/`scrollbar_width` in `crates/{widget,widget_registry,kytrix,widgets/*}/src/**`.
 2. `upper-raw-vertical-scroll`: Forbids `.enable_scroll(..., ScrollAxes::Vertical | Both)` in upper production crates (`ScrollAxes::Horizontal` remains allowed).
@@ -146,6 +146,7 @@ strip = "debuginfo"
 11. `ffi-shell-bounds`: Enforces the single allowlisted directory prefix (`crates/platform/desktop_window/src/`) and `<= 150` non-empty lines for every `*_ffi.rs` file (`windows/window_ffi.rs`, `macos/window_ffi.rs`).
 12. `single-integration-entry`: Enforces `<= 1` regular integration entry per crate (`tests/*.rs` or `tests/<dir>/main.rs`), exempting only `harness = false` and `#[global_allocator]` files.
 13. `os-sdk-boundary`: Scans all workspace package `Cargo.toml` manifests (`crates/**` and `xtask/Cargo.toml`, exempting only `crates/platform/*` and `crates/ai/llama_sys/Cargo.toml`), forbidding any dependency (including `dev-dependencies`, `build-dependencies`, `target.*` tables, `[dependencies.<pkg>]` subtables, and `package = "..."` renames) on `windows`, `objc2`, `objc2-*`, `core-foundation`, `core-foundation-sys`, `block2`, `dispatch2`, `wayland-client`, `wayland-protocols`, `calloop`, `calloop-wayland-source`, `xkbcommon`, `accesskit_windows`, `accesskit_macos`, `accesskit_unix`, `keyring`, `wgpu`, `raw-window-handle`, `pollster`, or `libc`.
+14. `font-pipeline-invariants`: Enforces subpixel-sharp 1-Bpp font pipeline invariants across production code (skipping `#[cfg(test)]` items and `*_tests.rs`/`tests.rs`): forbids `DARKEN_LUT` in `crates/ui/src/text/*.rs`; forbids mapping `AtlasKind::Mask` to `DXGI_FORMAT_R8G8B8A8_UNORM`, `DXGI_FORMAT_R8G8B8A8_UNORM_SRGB`, `MTLPixelFormat::RGBA8Unorm`, `MTLPixelFormat::RGBA8Unorm_sRGB`, `TextureFormat::Rgba8Unorm`, or `TextureFormat::Rgba8UnormSrgb` in `crates/platform/desktop_render/src/**`; forbids hardcoded empty `normalized_coords` slices (`[0i16; 0]`, `normalized_coords(&[])`) in `crates/ui/src/text/atlas.rs`; and forbids `detail_title_node` in `crates/kytrix/src/settings/modal.rs`.
 
 ---
 
@@ -153,7 +154,7 @@ strip = "debuginfo"
 
 ### 5.1 Tier 0 — Local Fast Iteration (`cargo xtask verify --fast`)
 
-Executed during active development. Runs formatting, all 13 static `audit` checks, workspace `clippy --all-targets -- -D warnings`, full `cargo test --workspace` (including all 174 structural invariants), plus `coverage --changed` and `perf-gate --changed` computed over the reverse transitive closure of modified files (`xtask/src/workspace.rs`), and `verify-dxil` on Windows.
+Executed during active development. Runs formatting, all 14 static `audit` checks, workspace `clippy --all-targets -- -D warnings`, full `cargo test --workspace` (including all 174 structural invariants), plus `coverage --changed` and `perf-gate --changed` computed over the reverse transitive closure of modified files (`xtask/src/workspace.rs`), and `verify-dxil` on Windows.
 
 ```powershell
 cargo xtask verify --fast

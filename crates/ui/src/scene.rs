@@ -1,6 +1,7 @@
 use std::sync::Arc;
 
 use platform_desktop_render::packet::FramePacket;
+use smallvec::SmallVec;
 
 use crate::{
     animation::{MotionTable, NodeMotionSnapshot},
@@ -299,6 +300,8 @@ struct Painter<'a> {
     caret_visible: bool,
     dpr: f32,
     gpu_fence: u64,
+    parent_row_cy: f32,
+    parent_row_center: bool,
 }
 
 pub(crate) fn paint_scene(
@@ -331,6 +334,8 @@ pub(crate) fn paint_scene(
         caret_visible,
         dpr,
         gpu_fence,
+        parent_row_cy: f32::NAN,
+        parent_row_center: false,
     }
     .paint_node(
         root,
@@ -357,7 +362,19 @@ impl Painter<'_> {
         if w.op <= 0.0 {
             return;
         }
-        let (clip, geom, vis, kind, child_cnt, ptr_ev, enabled, cursor) = {
+        let (
+            clip,
+            geom,
+            vis,
+            kind,
+            child_cnt,
+            ptr_ev,
+            enabled,
+            cursor,
+            is_flex_row,
+            align_items_center,
+            align_self,
+        ) = {
             let c = self.w.tree().slot(node).expect("live node");
             if c.layout_style.taffy.display == taffy::style::Display::None
                 || c.geometry.overflow_hidden
@@ -366,6 +383,22 @@ impl Painter<'_> {
             {
                 return;
             }
+            let tf = &c.layout_style.taffy;
+            let (is_flex_row, align_items_center) = if !c.children.is_empty()
+                && tf.display == taffy::style::Display::Flex
+                && matches!(
+                    tf.flex_direction,
+                    taffy::style::FlexDirection::Row | taffy::style::FlexDirection::RowReverse
+                ) {
+                (true, tf.align_items == taffy::style::AlignItems::CENTER)
+            } else {
+                (false, false)
+            };
+            let align_self = if matches!(c.kind, NodeKind::Text(_)) {
+                tf.align_self
+            } else {
+                None
+            };
             (
                 c.layout_style.clip,
                 c.geometry,
@@ -376,6 +409,9 @@ impl Painter<'_> {
                     && !c.rare.as_deref().is_some_and(|r| r.pointer_transparent),
                 c.inherited_style.enabled,
                 c.inherited_style.cursor,
+                is_flex_row,
+                align_items_center,
+                align_self,
             )
         };
         let (dpr, node_op) = (self.dpr, vis.opacity.clamp(0.0, 1.0));
@@ -550,11 +586,17 @@ impl Painter<'_> {
         };
         match kind {
             NodeKind::Text(_) if on_screen || self.w.text_to_editor().contains_key(&node) => {
+                let row_center_y = (self.parent_row_cy.is_finite()
+                    && align_self.map_or(self.parent_row_center, |a| {
+                        a == taffy::style::AlignItems::CENTER
+                    }))
+                .then_some(self.parent_row_cy);
                 self.paint_text(
                     node,
                     geom.local_rect.size.width.0,
                     lr,
                     dr,
+                    row_center_y,
                     eff_op,
                     inherit_slot,
                 );
@@ -597,16 +639,36 @@ impl Painter<'_> {
             _ => {}
         }
         if child_cnt > 0 {
+            let (child_scroll, row_cy) = match self.w.scroll().get(node) {
+                Some(s) => {
+                    let cs = Vec2::new(w.scroll.x + s.offset.x.0, w.scroll.y + s.offset.y.0);
+                    let cy = if is_flex_row {
+                        geom.physical_rect[1] - (cs.y * dpr).round() + geom.physical_rect[3] * 0.5
+                    } else {
+                        f32::NAN
+                    };
+                    (cs, cy)
+                }
+                None => (
+                    w.scroll,
+                    if is_flex_row {
+                        dr[1] + dr[3] * 0.5
+                    } else {
+                        f32::NAN
+                    },
+                ),
+            };
             let cw = PaintWalk {
-                scroll: self.w.scroll().get(node).map_or(w.scroll, |s| {
-                    Vec2::new(w.scroll.x + s.offset.x.0, w.scroll.y + s.offset.y.0)
-                }),
+                scroll: child_scroll,
                 tf: world_tf,
                 op: eff_op,
                 inherit_slot,
                 hit_clip: child_hc,
                 clip_aabb: child_aabb,
             };
+            let (prev_cy, prev_rc) = (self.parent_row_cy, self.parent_row_center);
+            self.parent_row_cy = row_cy;
+            self.parent_row_center = align_items_center;
             let base = self.kids_buf.len();
             self.kids_buf
                 .extend_from_slice(self.w.tree().children_slice(node));
@@ -623,6 +685,8 @@ impl Painter<'_> {
                 self.paint_node(c, cw);
             }
             self.kids_buf.truncate(base);
+            self.parent_row_cy = prev_cy;
+            self.parent_row_center = prev_rc;
         }
         if clip_pushed {
             self.w.display_list_mut().pop_clip();
@@ -832,6 +896,7 @@ impl Painter<'_> {
         local_w: f32,
         lr: LogicalRect,
         dr: [f32; 4],
+        row_center_y: Option<f32>,
         op: f32,
         mid: u32,
     ) {
@@ -953,31 +1018,166 @@ impl Painter<'_> {
             }
         } else {
             let mut tr = dr;
+            let mut cjk_row_center_y = None;
             if let [l] = shaped.lines.as_slice()
                 && (dr[3] - (l.bottom - l.top).max(1.0) * dpr).abs() <= 2.0 * dpr
             {
-                tr[1] += dr[3] * 0.5 - opt_center(l, style.font_size.0) * dpr;
+                let row_cy =
+                    row_center_y.filter(|&cy| ((dr[1] + dr[3] * 0.5) - cy).abs() <= 1.5 * dpr);
+                if let Some(cy) = row_cy
+                    && l.runs.iter().any(|r| r.has_cjk)
+                {
+                    cjk_row_center_y = Some(cy);
+                    tr[1] = cy - opt_center(l, style.font_size.0) * dpr;
+                } else if let Some(cy) = row_cy
+                    && let [run] = l.runs.as_slice()
+                    && let Some(actual_mid) = self.atlas.latin_cap_mid_px(
+                        &run.font_data,
+                        run.font_key,
+                        run.font_size * dpr,
+                        run.skew_deg,
+                        run.embolden,
+                        dpr < 2.0,
+                        &run.normalized_coords,
+                        self.gpu_fence,
+                    )
+                {
+                    tr[1] = (cy + actual_mid).round() - run.baseline * dpr;
+                } else {
+                    let target_center_y = row_cy.unwrap_or(dr[1] + dr[3] * 0.5);
+                    tr[1] = target_center_y - opt_center(l, style.font_size.0) * dpr;
+                }
             }
-            self.emit_glyphs(&shaped, tr, op, mid);
+            if let Some(cy) = cjk_row_center_y {
+                self.emit_glyphs_cjk_centered(&shaped, tr, op, mid, cy);
+            } else {
+                self.emit_glyphs(&shaped, tr, op, mid);
+            }
         }
     }
 
+    #[inline(never)]
+    fn emit_glyphs_cjk_centered(
+        &mut self,
+        shaped: &ShapedParagraph,
+        dr: [f32; 4],
+        op: f32,
+        mid: u32,
+        cy: f32,
+    ) {
+        let (dpr, atlas_sz) = (self.dpr, self.atlas.page_size() as f32);
+        let hint_grid = dpr < 2.0;
+        let cid = self.w.display_list().current_clip();
+        let runs = shaped.lines.first().map_or(&[][..], |l| l.runs.as_slice());
+        let mut entries: SmallVec<[(usize, f32, f32, crate::text::atlas::AtlasEntry); 16]> =
+            SmallVec::new();
+        let (mut min_top_rel, mut max_bot_rel) = (i32::MAX, i32::MIN);
+        for (run_idx, run) in runs.iter().enumerate() {
+            let dev_fs = run.font_size * dpr;
+            for g in &run.glyphs {
+                let gx = dr[0] + g.x * dpr;
+                let subpx = if hint_grid {
+                    0
+                } else {
+                    ((gx.fract().rem_euclid(1.0) * 4.0).floor() as u8).min(3)
+                };
+                let key = GlyphKey::new(
+                    run.font_key,
+                    g.glyph_id,
+                    dev_fs,
+                    subpx,
+                    run.skew_deg,
+                    run.embolden,
+                    hint_grid,
+                    &run.normalized_coords,
+                );
+                if let Some(e) = self.atlas.get_or_rasterize(
+                    &run.font_data,
+                    key,
+                    &run.normalized_coords,
+                    self.gpu_fence,
+                ) {
+                    if run.has_cjk && e.width > 0 && e.height > 0 {
+                        let (top_rel, bot_rel) = self.atlas.ink_y_bounds(e);
+                        min_top_rel = min_top_rel.min(top_rel);
+                        max_bot_rel = max_bot_rel.max(bot_rel);
+                    }
+                    entries.push((run_idx, gx, g.y, e));
+                }
+            }
+        }
+        let gy_snapped = (min_top_rel <= max_bot_rel).then(|| {
+            let actual_mid = -((min_top_rel + max_bot_rel) as f32 * 0.5);
+            (cy + actual_mid).round()
+        });
+        for (run_idx, gx, g_y, e) in entries {
+            let run = &runs[run_idx];
+            let col = premul_opt(run.color, op);
+            let gy = gy_snapped.map_or(dr[1] + (run.baseline + g_y) * dpr, |b| b + g_y * dpr);
+            let q = TexQuad::glyph(
+                [
+                    gx.floor() + e.bearing_x as f32,
+                    gy.round() - e.bearing_y as f32,
+                ],
+                [e.x, e.y, e.width, e.height],
+                atlas_sz,
+                col,
+                cid,
+                mid,
+                e.kind == AtlasKind::Color,
+            );
+            self.w
+                .display_list_mut()
+                .emit_tex_quad(q, TexSource::Atlas(e.page));
+        }
+        for run in runs {
+            if run.advance > 0.0 && run.underline {
+                let base = gy_snapped.unwrap_or(dr[1] + run.baseline * dpr);
+                let r = [
+                    (dr[0] + run.x_start * dpr).round(),
+                    (base + run.descent * 0.35 * dpr).round(),
+                    (run.advance * dpr).round().max(1.0),
+                    snap_hairline_px(1.0, dpr),
+                ];
+                self.emit_solid(r, [0.0; 4], premul_opt(run.color, op), mid);
+            }
+        }
+    }
+
+    #[inline]
     fn emit_glyphs(&mut self, shaped: &ShapedParagraph, dr: [f32; 4], op: f32, mid: u32) {
         let (dpr, atlas_sz) = (self.dpr, self.atlas.page_size() as f32);
+        let hint_grid = dpr < 2.0;
         for run in shaped.lines.iter().flat_map(|l| &l.runs) {
             let (col, cid, dev_fs) = (
                 premul_opt(run.color, op),
                 self.w.display_list().current_clip(),
                 run.font_size * dpr,
             );
+            let base_key = GlyphKey::new(
+                run.font_key,
+                0,
+                dev_fs,
+                0,
+                run.skew_deg,
+                run.embolden,
+                hint_grid,
+                &run.normalized_coords,
+            );
+            let run_base_y = dr[1] + run.baseline * dpr;
             for g in &run.glyphs {
-                let (gx, gy) = (dr[0] + g.x * dpr, dr[1] + (run.baseline + g.y) * dpr);
-                let subpx = ((gx.fract().rem_euclid(1.0) * 4.0).floor() as u8).min(3);
-                let key = GlyphKey::new(run.font_key, g.glyph_id, dev_fs, subpx, run.skew_deg);
-                if let Some(e) = self
-                    .atlas
-                    .get_or_rasterize(&run.font_data, key, self.gpu_fence)
-                {
+                let (gx, gy) = (dr[0] + g.x * dpr, run_base_y + g.y * dpr);
+                let mut key = base_key;
+                key.glyph_id = g.glyph_id;
+                if !hint_grid {
+                    key.subpx_x = ((gx.fract().rem_euclid(1.0) * 4.0).floor() as u8).min(3);
+                }
+                if let Some(e) = self.atlas.get_or_rasterize(
+                    &run.font_data,
+                    key,
+                    &run.normalized_coords,
+                    self.gpu_fence,
+                ) {
                     let q = TexQuad::glyph(
                         [
                             gx.floor() + e.bearing_x as f32,
@@ -1008,8 +1208,11 @@ impl Painter<'_> {
     }
 }
 
+#[inline]
 fn opt_center(line: &ShapedLine, fs: f32) -> f32 {
-    line.runs.first().map_or(line.baseline - fs * 0.35, |r| {
-        r.baseline - r.cap_height * 0.5
-    })
+    match line.runs.as_slice() {
+        [] => line.baseline - fs * 0.35,
+        [r] => r.baseline - r.opt_mid,
+        runs => runs.iter().map(|r| r.baseline - r.opt_mid).sum::<f32>() / runs.len() as f32,
+    }
 }

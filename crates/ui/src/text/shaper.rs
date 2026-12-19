@@ -9,8 +9,14 @@ use ahash::{AHashMap, AHasher};
 use parley::{
     Alignment, AlignmentOptions, FontContext, FontData, FontFamily, FontFamilyName, FontFeatures,
     FontStyle as ParleyFontStyle, FontWeight, GenericFamily, LayoutContext, LineHeight,
-    OverflowWrap, PositionedLayoutItem, StyleProperty, TextWrapMode,
+    OverflowWrap, PositionedLayoutItem, StyleProperty, TextWrapMode, fontique::Language,
 };
+use skrifa::{
+    FontRef as SkrifaFontRef, MetadataProvider,
+    instance::{LocationRef, NormalizedCoord as SkrifaNormalizedCoord, Size},
+    metrics::{GlyphMetrics, Metrics},
+};
+use smallvec::SmallVec;
 use smol_str::SmolStr;
 
 use crate::{
@@ -80,10 +86,12 @@ impl TextStyle {
             ..Self::default()
         }
     }
+
     pub fn tabular(mut self) -> Self {
         self.tabular_nums = true;
         self
     }
+
     ts_set!(
         with_family_role(family_role: FontFamilyRole),
         with_tabular_nums(tabular_nums: bool),
@@ -133,6 +141,7 @@ impl TextContent {
             ..Self::default()
         }
     }
+
     pub fn styled(text: impl Into<SmolStr>, style: TextStyle) -> Self {
         Self {
             text: text.into(),
@@ -140,6 +149,7 @@ impl TextContent {
             ..Self::default()
         }
     }
+
     pub fn set_text(&mut self, text: impl Into<SmolStr>) -> bool {
         let next = text.into();
         if self.text == next {
@@ -161,9 +171,11 @@ impl TextStore {
     pub fn set(&mut self, node: NodeId, c: TextContent) {
         self.entries.insert(node, c);
     }
+
     pub fn set_plain(&mut self, node: NodeId, text: impl Into<SmolStr>) -> bool {
         self.set_plain_inner(node, text.into())
     }
+
     fn set_plain_inner(&mut self, node: NodeId, t: SmolStr) -> bool {
         if let Some(e) = self.entries.get_mut(&node) {
             e.set_text(t)
@@ -172,12 +184,15 @@ impl TextStore {
             true
         }
     }
+
     pub fn get(&self, node: NodeId) -> Option<&TextContent> {
         self.entries.get(&node)
     }
+
     pub fn get_mut(&mut self, node: NodeId) -> Option<&mut TextContent> {
         self.entries.get_mut(&node)
     }
+
     pub fn remove(&mut self, node: NodeId) {
         self.entries.remove(&node);
     }
@@ -210,10 +225,14 @@ pub struct ShapedRun {
     pub font_size: f32,
     pub color: Color,
     pub skew_deg: f32,
+    pub embolden: bool,
+    pub normalized_coords: SmallVec<[i16; 4]>,
     pub underline: bool,
     pub baseline: f32,
     pub descent: f32,
     pub cap_height: f32,
+    pub opt_mid: f32,
+    pub has_cjk: bool,
     pub x_start: f32,
     pub advance: f32,
     pub glyphs: Vec<ShapedGlyph>,
@@ -389,6 +408,48 @@ fn cluster_x(line: &ShapedLine, byte: usize) -> f32 {
         .unwrap_or(line.x_offset)
 }
 
+pub fn compute_box_metrics(ascent: f32, descent: f32, line_height: f32) -> (f32, f32) {
+    let half_leading = (line_height - (ascent + descent)) * 0.5;
+    let over = ascent + half_leading;
+    let under = line_height - over;
+    (over, under)
+}
+
+fn compute_font_opt_ratios(font: &FontData) -> (f32, f32) {
+    let Ok(fref) = SkrifaFontRef::from_index(font.data.as_ref(), font.index) else {
+        return (0.35, 0.35);
+    };
+    let m = Metrics::new(&fref, Size::unscaled(), LocationRef::default());
+    let upem = m.units_per_em.max(1) as f32;
+    let cap_mid_ratio = m
+        .cap_height
+        .filter(|&c| c > 0.0)
+        .map_or(0.35, |c| (c * 0.5) / upem);
+    let cjk_mid_ratio = fref
+        .charmap()
+        .map('\u{4E2D}')
+        .and_then(|gid| {
+            GlyphMetrics::new(&fref, Size::unscaled(), LocationRef::default()).bounds(gid)
+        })
+        .filter(|b| b.y_max > b.y_min)
+        .map_or(cap_mid_ratio, |b| ((b.y_max + b.y_min) * 0.5) / upem);
+    (cap_mid_ratio, cjk_mid_ratio)
+}
+
+pub(crate) fn is_cjk_char(c: char) -> bool {
+    matches!(
+        c,
+        '\u{2E80}'..='\u{2FFF}'
+            | '\u{3000}'..='\u{303F}'
+            | '\u{3040}'..='\u{30FF}'
+            | '\u{3100}'..='\u{31FF}'
+            | '\u{3400}'..='\u{4DBF}'
+            | '\u{4E00}'..='\u{9FFF}'
+            | '\u{F900}'..='\u{FAFF}'
+            | '\u{FF00}'..='\u{FFEF}'
+    )
+}
+
 #[derive(Clone)]
 pub(crate) struct UnitGlyphMetrics {
     ascii_adv_per_px: [f32; 95],
@@ -416,18 +477,19 @@ impl UnitGlyphMetrics {
                 .expect("sans font available")
         });
         let (fs_px, base_lh, ls_px) = style_metrics(style);
-        let fref = swash::FontRef::from_index(primary.data.as_ref(), primary.index as usize)
+        let fref = SkrifaFontRef::from_index(primary.data.as_ref(), primary.index)
             .expect("validated primary font");
-        let m = fref.metrics(&[]);
-        let s = 1.0 / m.units_per_em.max(1) as f32;
-        let asc_per_px = (m.ascent * s).max(0.75);
-        let desc_per_px = (m.descent * s).abs().max(0.2);
-        let leading_per_px = (m.leading * s).max(0.0);
-        let line_height_per_px = base_lh.max(asc_per_px + desc_per_px + leading_per_px);
-        let (cm, gm) = (fref.charmap(), fref.glyph_metrics(&[]).scale(1.0));
+        let line_height_per_px = base_lh.max(0.8);
+        let (cm, gm) = (
+            fref.charmap(),
+            GlyphMetrics::new(&fref, Size::new(1.0), LocationRef::default()),
+        );
         let (mut ascii_adv_per_px, mut max_d) = ([0.5f32; 95], 0.0f32);
         for b in 0x20u8..=0x7Eu8 {
-            let adv = gm.advance_width(cm.map(b as char));
+            let adv = cm
+                .map(b as char)
+                .and_then(|gid| gm.advance_width(gid))
+                .unwrap_or(0.5);
             if b.is_ascii_digit() {
                 max_d = max_d.max(adv);
             }
@@ -478,19 +540,9 @@ impl UnitGlyphMetrics {
     }
 }
 
-type CacheFields = (
-    u16,
-    u16,
-    u16,
-    i16,
-    [u8; 4],
-    u16,
-    Option<u32>,
-    Option<u32>,
-    u64,
-);
+type CacheFields = [u64; 6];
 type CacheKey = (SmolStr, SmolStr, CacheFields);
-type FastKey = (SmolStr, FontFamilyRole, u16, u16, u16, FontSlant, bool);
+type FastKey = (SmolStr, u64, u64);
 
 pub(crate) fn resolve_cap_height(cap_height: f32, scale: f32, fs: f32) -> f32 {
     if cap_height > 0.0 {
@@ -510,28 +562,71 @@ pub(crate) fn as_glyph_run(
 }
 
 #[derive(Clone)]
-pub(crate) struct FastFont(FontData, FontKey, [f32; 5]);
+pub(crate) struct FastFont {
+    data: FontData,
+    key: FontKey,
+    metrics: [f32; 7],
+    embolden: bool,
+    normalized_coords: SmallVec<[i16; 4]>,
+}
 
 impl FastFont {
-    pub(crate) fn from_data(data: FontData, fs: f32, lh_mult: f32, skew_deg: f32) -> Option<Self> {
-        let fref = swash::FontRef::from_index(data.data.as_ref(), data.index as usize)?;
-        let m = fref.metrics(&[]);
-        let s = fs / m.units_per_em.max(1) as f32;
-        let (asc, desc) = (
-            (m.ascent * s).max(fs * 0.75),
-            (m.descent * s).abs().max(fs * 0.2),
-        );
-        let cap = resolve_cap_height(m.cap_height, s, fs);
-        let lh = (fs * lh_mult).max(asc + desc + (m.leading * s).max(0.0));
+    pub(crate) fn from_data(
+        data: FontData,
+        fs: f32,
+        lh_mult: f32,
+        skew_deg: f32,
+        embolden: bool,
+        normalized_coords: &[i16],
+    ) -> Option<Self> {
+        let fref = SkrifaFontRef::from_index(data.data.as_ref(), data.index).ok()?;
+        let coords: SmallVec<[SkrifaNormalizedCoord; 4]> = normalized_coords
+            .iter()
+            .copied()
+            .map(SkrifaNormalizedCoord::from_bits)
+            .collect();
+        let m = Metrics::new(&fref, Size::new(fs), LocationRef::new(&coords));
+        let asc = m.ascent;
+        let desc = (-m.descent).max(0.0);
+        let lh = fs * lh_mult.max(0.8);
+        let (over, under) = compute_box_metrics(asc, desc, lh);
+        let cap = resolve_cap_height(m.cap_height.unwrap_or(0.0), 1.0, fs);
+        let (cap_mid_ratio, cjk_mid_ratio) = compute_font_opt_ratios(&data);
         let key = (data.data.id(), data.index);
-        Some(Self(data, key, [asc, desc, cap, lh, skew_deg]))
+        Some(Self {
+            data,
+            key,
+            metrics: [
+                over,
+                under,
+                desc,
+                cap,
+                skew_deg,
+                cap_mid_ratio,
+                cjk_mid_ratio,
+            ],
+            embolden,
+            normalized_coords: SmallVec::from_slice(normalized_coords),
+        })
     }
 
     fn lookup(&self, ch: char, fs: f32) -> Option<(u16, f32)> {
-        let fref = swash::FontRef::from_index(self.0.data.as_ref(), self.0.index as usize)
+        let fref = SkrifaFontRef::from_index(self.data.data.as_ref(), self.data.index)
             .expect("validated font");
-        let gid = fref.charmap().map(ch);
-        (gid != 0 || ch == ' ').then(|| (gid, fref.glyph_metrics(&[]).scale(fs).advance_width(gid)))
+        let gid = fref.charmap().map(ch)?;
+        let gid_u16 = u16::try_from(gid.to_u32()).ok()?;
+        if gid_u16 == 0 && ch != ' ' {
+            return None;
+        }
+        let coords: SmallVec<[SkrifaNormalizedCoord; 4]> = self
+            .normalized_coords
+            .iter()
+            .copied()
+            .map(SkrifaNormalizedCoord::from_bits)
+            .collect();
+        let adv = GlyphMetrics::new(&fref, Size::new(fs), LocationRef::new(&coords))
+            .advance_width(gid)?;
+        Some((gid_u16, adv))
     }
 }
 
@@ -545,31 +640,62 @@ pub(crate) struct FastShaperTable {
     extra: AHashMap<char, Option<(u8, u16, f32)>>,
 }
 
+pub(crate) struct FastFontSpec {
+    pub data: FontData,
+    pub skew_deg: f32,
+    pub embolden: bool,
+    pub normalized_coords: SmallVec<[i16; 4]>,
+}
+
 impl FastShaperTable {
     pub(crate) fn build(
-        primary: FontData,
-        p_skew: f32,
-        sec: Option<(FontData, f32)>,
+        primary: FastFontSpec,
+        sec: Option<FastFontSpec>,
         fs: f32,
         lh: f32,
         tab: bool,
     ) -> Option<Self> {
-        let f0 = FastFont::from_data(primary, fs, lh, p_skew)?;
-        let f1 = sec.and_then(|(d, sk)| FastFont::from_data(d, fs, lh, sk));
-        let fref = swash::FontRef::from_index(f0.0.data.as_ref(), f0.0.index as usize)
+        let f0 = FastFont::from_data(
+            primary.data,
+            fs,
+            lh,
+            primary.skew_deg,
+            primary.embolden,
+            &primary.normalized_coords,
+        )?;
+        let f1 = sec.and_then(|s| {
+            FastFont::from_data(s.data, fs, lh, s.skew_deg, s.embolden, &s.normalized_coords)
+        });
+        let fref = SkrifaFontRef::from_index(f0.data.data.as_ref(), f0.data.index)
             .expect("validated primary font");
-        let (cm, gm) = (fref.charmap(), fref.glyph_metrics(&[]).scale(fs));
+        let coords: SmallVec<[SkrifaNormalizedCoord; 4]> = f0
+            .normalized_coords
+            .iter()
+            .copied()
+            .map(SkrifaNormalizedCoord::from_bits)
+            .collect();
+        let (cm, gm) = (
+            fref.charmap(),
+            GlyphMetrics::new(&fref, Size::new(fs), LocationRef::new(&coords)),
+        );
         let (mut ascii, mut max_d) = ([None; 95], 0.0f32);
         for b in 0x20u8..=0x7Eu8 {
-            let gid = cm.map(b as char);
-            if gid == 0 && b != b' ' {
+            let Some(gid) = cm.map(b as char) else {
+                continue;
+            };
+            let Ok(gid_u16) = u16::try_from(gid.to_u32()) else {
+                continue;
+            };
+            if gid_u16 == 0 && b != b' ' {
                 continue;
             }
-            let adv = gm.advance_width(gid);
+            let Some(adv) = gm.advance_width(gid) else {
+                continue;
+            };
             if b.is_ascii_digit() {
                 max_d = max_d.max(adv);
             }
-            ascii[(b - 0x20) as usize] = Some((gid, adv));
+            ascii[(b - 0x20) as usize] = Some((gid_u16, adv));
         }
         Some(Self {
             fonts: [Some(f0), f1],
@@ -618,9 +744,90 @@ impl FastShaperTable {
         aw: Option<f32>,
         af: f32,
     ) -> Option<ShapedParagraph> {
+        if !text.is_empty() && text.is_ascii() && spans.is_empty() {
+            let f0 = self.fonts[0].as_ref().expect("primary font");
+            let m0 = f0.metrics;
+            let (max_over, max_under) = (m0[0], m0[1]);
+            let bl = max_over;
+            let lh = max_over + max_under;
+            let n = text.len();
+            let mut clusters = Vec::with_capacity(n);
+            let mut glyphs = Vec::with_capacity(n);
+            let mut pen = 0.0f32;
+            let tab_adv = self.tab_adv;
+            for (bi, &b) in text.as_bytes().iter().enumerate() {
+                let idx = b.wrapping_sub(0x20) as usize;
+                let (gid, adv) = *self.ascii.get(idx).and_then(Option::as_ref)?;
+                let td = tab_adv > 0.0 && b.is_ascii_digit();
+                let step = (if td { tab_adv } else { adv } + ls).max(0.0);
+                let xoff = if td { (tab_adv - adv) * 0.5 } else { 0.0 };
+                glyphs.push(ShapedGlyph {
+                    glyph_id: gid,
+                    x: pen + xoff,
+                    y: 0.0,
+                    advance: step,
+                });
+                clusters.push(ShapedCluster {
+                    x: pen,
+                    advance: step,
+                    byte_start: bi as u32,
+                    byte_end: (bi + 1) as u32,
+                    is_rtl: false,
+                    is_newline: false,
+                });
+                pen += step;
+            }
+            if wlim.is_some_and(|lim| pen > lim + 0.01) {
+                return None;
+            }
+            let lw = pen.max(0.0);
+            let mut runs = Vec::with_capacity(1);
+            runs.push(ShapedRun {
+                font_data: f0.data.clone(),
+                font_key: f0.key,
+                font_size: self.fs,
+                color,
+                skew_deg: m0[4],
+                embolden: f0.embolden,
+                normalized_coords: if f0.normalized_coords.is_empty() {
+                    SmallVec::new()
+                } else {
+                    f0.normalized_coords.clone()
+                },
+                underline: false,
+                baseline: bl,
+                descent: m0[2],
+                cap_height: m0[3],
+                opt_mid: m0[5] * self.fs,
+                has_cjk: false,
+                x_start: 0.0,
+                advance: pen,
+                glyphs,
+            });
+            let mut line = ShapedLine {
+                byte_start: 0,
+                byte_end: n,
+                top: 0.0,
+                bottom: lh,
+                baseline: bl,
+                width: lw,
+                x_offset: 0.0,
+                ends_with_newline: false,
+                runs,
+                clusters,
+            };
+            line.shift_x(((aw.unwrap_or(lw).max(lw) - lw) * af).max(0.0));
+            return Some(ShapedParagraph {
+                width: lw,
+                height: lh,
+                lines: vec![line],
+                used_fast_path: true,
+            });
+        }
         let mut clusters = Vec::with_capacity(text.len().min(4096));
-        let mut runs: Vec<ShapedRun> = Vec::with_capacity(16);
-        let (mut pen, mut cur_fi, mut cur_color, mut used_f1) = (0.0f32, u8::MAX, color, false);
+        let mut runs: Vec<ShapedRun> = Vec::with_capacity(2);
+        let (mut pen, mut cur_fi, mut cur_color) = (0.0f32, u8::MAX, color);
+        let mut run_has_cjk = false;
         for (bi, ch) in text.char_indices() {
             let (fi, gid, adv, td) = if ch.is_ascii() {
                 let b = ch as u8;
@@ -631,18 +838,19 @@ impl FastShaperTable {
                 (0u8, g, a, self.tab_adv > 0.0 && b.is_ascii_digit())
             } else if is_fast_extra(ch) {
                 let (fi, g, a) = self.resolve_extra(ch)?;
-                used_f1 |= fi == 1;
                 (fi, g, a, false)
             } else {
                 return None;
             };
             let mut ch_color = color;
-            for s in spans {
-                if bi >= s.start
-                    && bi < s.end
-                    && let Some(c) = s.color
-                {
-                    ch_color = c;
+            if !spans.is_empty() {
+                for s in spans {
+                    if bi >= s.start
+                        && bi < s.end
+                        && let Some(c) = s.color
+                    {
+                        ch_color = c;
+                    }
                 }
             }
             let step = (if td { self.tab_adv } else { adv } + ls).max(0.0);
@@ -653,30 +861,53 @@ impl FastShaperTable {
                 y: 0.0,
                 advance: step,
             };
+            let ch_is_cjk = !ch.is_ascii() && is_cjk_char(ch);
             if fi == cur_fi
                 && ch_color == cur_color
                 && let Some(last) = runs.last_mut()
             {
                 last.advance += step;
                 last.glyphs.push(gl);
+                if ch_is_cjk && !run_has_cjk {
+                    run_has_cjk = true;
+                    let f = self.fonts[fi as usize]
+                        .as_ref()
+                        .expect("resolved font slot exists");
+                    last.opt_mid = f.metrics[6] * self.fs;
+                    last.has_cjk = true;
+                }
             } else {
                 let f = self.fonts[fi as usize]
                     .as_ref()
                     .expect("resolved font slot exists");
                 cur_fi = fi;
                 cur_color = ch_color;
-                let mut glyphs = Vec::with_capacity(16);
+                run_has_cjk = ch_is_cjk;
+                let opt_mid = if ch_is_cjk {
+                    f.metrics[6] * self.fs
+                } else {
+                    f.metrics[5] * self.fs
+                };
+                let mut glyphs = Vec::with_capacity(text.len().min(32));
                 glyphs.push(gl);
                 runs.push(ShapedRun {
-                    font_data: f.0.clone(),
-                    font_key: f.1,
+                    font_data: f.data.clone(),
+                    font_key: f.key,
                     font_size: self.fs,
                     color: ch_color,
-                    skew_deg: f.2[4],
+                    skew_deg: f.metrics[4],
+                    embolden: f.embolden,
+                    normalized_coords: if f.normalized_coords.is_empty() {
+                        SmallVec::new()
+                    } else {
+                        f.normalized_coords.clone()
+                    },
                     underline: false,
                     baseline: 0.0,
-                    descent: f.2[1],
-                    cap_height: f.2[2],
+                    descent: f.metrics[2],
+                    cap_height: f.metrics[3],
+                    opt_mid,
+                    has_cjk: ch_is_cjk,
                     x_start: pen,
                     advance: step,
                     glyphs,
@@ -695,13 +926,9 @@ impl FastShaperTable {
         if wlim.is_some_and(|lim| pen > lim + 0.01) {
             return None;
         }
-        let m0 = self.fonts[0].as_ref().expect("primary font").2;
-        let (asc, desc, lh) = if used_f1 && let Some(f1) = self.fonts[1].as_ref() {
-            (m0[0].max(f1.2[0]), m0[1].max(f1.2[1]), m0[3].max(f1.2[3]))
-        } else {
-            (m0[0], m0[1], m0[3])
-        };
-        let (lw, bl) = (pen.max(0.0), asc + (lh - (asc + desc)).max(0.0) * 0.5);
+        let m0 = self.fonts[0].as_ref().expect("primary font").metrics;
+        let (max_over, max_under) = (m0[0], m0[1]);
+        let (lw, bl, lh) = (pen.max(0.0), max_over, max_over + max_under);
         runs.iter_mut().for_each(|r| r.baseline = bl);
         let mut line = ShapedLine {
             byte_start: 0,
@@ -733,8 +960,10 @@ fn is_fast_extra(c: char) -> bool {
 pub struct TextShaper {
     parley: Option<Box<(FontContext, LayoutContext<Color>)>>,
     system_fonts_loaded: bool,
+    locale: Option<Language>,
+    locale_hash: u64,
     fast_tables: AHashMap<FastKey, Option<FastShaperTable>>,
-    cap_ratios: AHashMap<FontKey, f32>,
+    font_opt_ratios: AHashMap<FontKey, (f32, f32)>,
     cache: AHashMap<u64, (CacheKey, Arc<ShapedParagraph>)>,
 }
 
@@ -747,6 +976,32 @@ impl TextShaper {
         self.system_fonts_loaded
     }
 
+    pub fn locale(&self) -> Option<Language> {
+        self.locale
+    }
+
+    pub fn set_locale(&mut self, tag: Option<&str>) -> bool {
+        let parsed = tag
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .and_then(|s| Language::parse(s).ok());
+        if self.locale == parsed {
+            return false;
+        }
+        self.locale = parsed;
+        self.locale_hash = match parsed {
+            Some(lang) => {
+                let mut h = AHasher::default();
+                lang.hash(&mut h);
+                h.finish().max(1)
+            }
+            None => 0,
+        };
+        self.cache.clear();
+        self.fast_tables.clear();
+        true
+    }
+
     pub fn shape(
         &mut self,
         text: &str,
@@ -755,7 +1010,8 @@ impl TextShaper {
         max_w: Option<f32>,
     ) -> Arc<ShapedParagraph> {
         let mw = max_w.filter(|w| w.is_finite()).map(|w| w.max(0.0));
-        let fields = build_fields(spans, style, mw);
+        let (fs, lh, ls) = style_metrics(style);
+        let fields = build_fields(spans, style, (fs, lh, ls), mw, self.locale_hash);
         let mut h = AHasher::default();
         (text, style.font_family.as_str(), &fields).hash(&mut h);
         let hash = h.finish();
@@ -766,7 +1022,6 @@ impl TextShaper {
         {
             return Arc::clone(v);
         }
-        let (_, _, ls) = style_metrics(style);
         let color_only = spans
             .iter()
             .all(|s| s.font_weight.is_none() && s.font_slant.is_none() && s.underline.is_none());
@@ -776,7 +1031,7 @@ impl TextShaper {
             && style.max_lines != Some(0)
             && ls >= 0.0
             && !text.is_empty()
-            && let Some(fast) = self.try_fast(text, spans, style, ls, mw)
+            && let Some(fast) = self.try_fast(text, spans, style, (fs, lh, ls), mw)
         {
             Arc::new(fast)
         } else {
@@ -795,22 +1050,21 @@ impl TextShaper {
         shaped
     }
 
-    fn fast_key(style: &TextStyle) -> FastKey {
-        let (fs, lh, _) = style_metrics(style);
-        (
-            style.font_family.clone(),
-            style.family_role,
-            (fs * 4.0).round() as u16,
-            (lh * 100.0).round() as u16,
-            style.font_weight,
-            style.font_slant,
-            style.tabular_nums,
-        )
+    fn fast_key_with_metrics(&self, style: &TextStyle, fs: f32, lh: f32) -> FastKey {
+        let packed = u64::from((fs * 4.0).round() as u16)
+            | (u64::from((lh * 100.0).round() as u16) << 16)
+            | (u64::from(style.font_weight) << 32)
+            | (u64::from(style.family_role as u8) << 48)
+            | (u64::from(style.font_slant as u8) << 50)
+            | (u64::from(style.tabular_nums) << 52);
+        (style.font_family.clone(), packed, self.locale_hash)
     }
 
     #[cfg(test)]
     pub(crate) fn insert_fast_table(&mut self, style: &TextStyle, table: Option<FastShaperTable>) {
-        self.fast_tables.insert(Self::fast_key(style), table);
+        let (fs, lh, _) = style_metrics(style);
+        let fk = self.fast_key_with_metrics(style, fs, lh);
+        self.fast_tables.insert(fk, table);
     }
 
     fn try_fast(
@@ -818,11 +1072,10 @@ impl TextShaper {
         text: &str,
         spans: &[TextSpan],
         style: &TextStyle,
-        ls: f32,
+        (fs, lh, ls): (f32, f32, f32),
         mw: Option<f32>,
     ) -> Option<ShapedParagraph> {
-        let (fs, lh, _) = style_metrics(style);
-        let fk = Self::fast_key(style);
+        let fk = self.fast_key_with_metrics(style, fs, lh);
         if !self.fast_tables.contains_key(&fk) {
             if self.fast_tables.len() >= 128 {
                 self.fast_tables.clear();
@@ -833,10 +1086,15 @@ impl TextShaper {
                 .next()
                 .into_iter()
                 .flat_map(|l| l.runs())
-                .map(|r| (r.font().clone(), r.synthesis().skew().unwrap_or(0.0)));
-            let built = fonts.next().and_then(|(pf, sk)| {
-                let s = fonts.find(|(f, _)| f.data.id() != pf.data.id());
-                FastShaperTable::build(pf, sk, s, fs, lh.max(0.8), style.tabular_nums)
+                .map(|r| FastFontSpec {
+                    data: r.font().clone(),
+                    skew_deg: r.synthesis().skew().unwrap_or(0.0),
+                    embolden: r.synthesis().embolden(),
+                    normalized_coords: r.normalized_coords().iter().map(|c| c.to_bits()).collect(),
+                });
+            let built = fonts.next().and_then(|pf| {
+                let s = fonts.find(|f| f.data.data.id() != pf.data.data.id());
+                FastShaperTable::build(pf, s, fs, lh.max(0.8), style.tabular_nums)
             });
             self.fast_tables.insert(fk.clone(), built);
         }
@@ -855,14 +1113,16 @@ impl TextShaper {
             )
     }
 
-    fn cap_height(&mut self, font: &FontData, key: FontKey, fs: f32) -> f32 {
-        let ratio = *self.cap_ratios.entry(key).or_insert_with(|| {
-            swash::FontRef::from_index(font.data.as_ref(), font.index as usize)
-                .map(|f| f.metrics(&[]))
-                .filter(|m| m.cap_height > 0.0)
-                .map_or(0.7, |m| m.cap_height / m.units_per_em.max(1) as f32)
-        });
-        fs * ratio
+    fn font_opt_ratios(&mut self, font: &FontData, key: FontKey) -> (f32, f32) {
+        if let Some(&ratios) = self.font_opt_ratios.get(&key) {
+            return ratios;
+        }
+        if self.font_opt_ratios.len() >= 256 {
+            self.font_opt_ratios.clear();
+        }
+        let ratios = compute_font_opt_ratios(font);
+        self.font_opt_ratios.insert(key, ratios);
+        ratios
     }
 
     fn shape_parley(
@@ -935,13 +1195,31 @@ impl TextShaper {
                         })
                         .collect();
                     let rfs = run.font_size();
+                    let (cap_mid_ratio, cjk_mid_ratio) = self.font_opt_ratios(&fd, fk);
+                    let has_cjk = text
+                        .get(run.text_range())
+                        .is_some_and(|s| s.chars().any(is_cjk_char));
+                    let opt_mid = if has_cjk {
+                        cjk_mid_ratio * rfs
+                    } else {
+                        cap_mid_ratio * rfs
+                    };
+                    let synthesis = run.synthesis();
                     ShapedRun {
-                        cap_height: self.cap_height(&fd, fk, rfs),
+                        cap_height: cap_mid_ratio * 2.0 * rfs,
+                        opt_mid,
+                        has_cjk,
                         font_data: fd,
                         font_key: fk,
                         font_size: rfs,
                         color: rs.brush,
-                        skew_deg: run.synthesis().skew().unwrap_or(0.0),
+                        skew_deg: synthesis.skew().unwrap_or(0.0),
+                        embolden: synthesis.embolden(),
+                        normalized_coords: run
+                            .normalized_coords()
+                            .iter()
+                            .map(|c| c.to_bits())
+                            .collect(),
                         underline: rs.underline.is_some(),
                         baseline: gr.baseline(),
                         descent: rm.descent,
@@ -1037,9 +1315,10 @@ impl TextShaper {
         spans: &[TextSpan],
         style: &TextStyle,
         mw: Option<f32>,
+        locale: Option<Language>,
     ) -> parley::Layout<Color> {
         let (fs, lh, ls) = style_metrics(style);
-        let mut b = p.1.ranged_builder(&mut p.0, text, 1.0, true);
+        let mut b = p.1.ranged_builder(&mut p.0, text, 1.0, false);
         let slant = |s: FontSlant| [ParleyFontStyle::Normal, ParleyFontStyle::Italic][s as usize];
         for prop in [
             StyleProperty::FontFamily(FontFamily::List(font_families(
@@ -1051,6 +1330,7 @@ impl TextShaper {
             StyleProperty::FontStyle(slant(style.font_slant)),
             StyleProperty::LineHeight(LineHeight::FontSizeRelative(lh.max(0.8))),
             StyleProperty::LetterSpacing(ls),
+            StyleProperty::Locale(locale),
             StyleProperty::Brush(style.color),
             StyleProperty::Underline(style.underline),
             StyleProperty::TextWrapMode(if style.wrap == TextWrap::NoWrap {
@@ -1120,12 +1400,13 @@ impl TextShaper {
                 .load_system_fonts();
             self.system_fonts_loaded = true;
         }
+        let locale = self.locale;
         let p = self.parley.as_mut().expect("parley");
-        let lay = Self::run_parley_layout(p, text, spans, style, mw);
+        let lay = Self::run_parley_layout(p, text, spans, style, mw, locale);
         if !self.system_fonts_loaded && layout_has_missing_glyph(&lay, text) {
             p.0.collection.load_system_fonts();
             self.system_fonts_loaded = true;
-            return Self::run_parley_layout(p, text, spans, style, mw);
+            return Self::run_parley_layout(p, text, spans, style, mw, locale);
         }
         lay
     }
@@ -1235,36 +1516,43 @@ fn font_families(primary: &str, role: FontFamilyRole) -> Cow<'static, [FontFamil
     Cow::Owned(out)
 }
 
-fn build_fields(spans: &[TextSpan], s: &TextStyle, mw: Option<f32>) -> CacheFields {
-    let mut h = AHasher::default();
-    for sp in spans {
-        (
-            sp.start,
-            sp.end,
-            sp.font_weight,
-            sp.font_slant,
-            sp.underline,
-            sp.color.map(Color::to_srgb_u8),
-        )
-            .hash(&mut h);
-    }
-    let (fs, lh, ls) = style_metrics(s);
-    let flags = u16::from(s.font_slant as u8)
-        | (u16::from(s.align as u8) << 1)
-        | (u16::from(s.wrap as u8) << 3)
-        | (u16::from(s.overflow as u8) << 5)
-        | (u16::from(s.tabular_nums) << 6)
-        | (u16::from(s.underline) << 7)
-        | (u16::from(s.family_role as u8) << 8);
-    (
-        (fs * 4.0).round() as u16,
-        s.font_weight,
-        (lh * 100.0).round() as u16,
-        (ls * 16.0).round() as i16,
-        s.color.to_srgb_u8(),
-        flags,
-        s.max_lines,
-        mw.map(|w| (w * 4.0).round() as u32),
-        h.finish(),
-    )
+fn build_fields(
+    spans: &[TextSpan],
+    s: &TextStyle,
+    (fs, lh, ls): (f32, f32, f32),
+    mw: Option<f32>,
+    locale_hash: u64,
+) -> CacheFields {
+    let span_hash = if spans.is_empty() {
+        0
+    } else {
+        let mut h = AHasher::default();
+        for sp in spans {
+            (
+                sp.start,
+                sp.end,
+                sp.font_weight,
+                sp.font_slant,
+                sp.underline,
+                sp.color.map(Color::to_srgb_u8),
+            )
+                .hash(&mut h);
+        }
+        h.finish()
+    };
+    let flags = u64::from(s.font_slant as u8)
+        | (u64::from(s.align as u8) << 1)
+        | (u64::from(s.wrap as u8) << 3)
+        | (u64::from(s.overflow as u8) << 5)
+        | (u64::from(s.tabular_nums) << 6)
+        | (u64::from(s.underline) << 7)
+        | (u64::from(s.family_role as u8) << 8);
+    let p0 = u64::from((fs * 4.0).round() as u16)
+        | (u64::from(s.font_weight) << 16)
+        | (u64::from((lh * 100.0).round() as u16) << 32)
+        | (u64::from(((ls * 16.0).round() as i16) as u16) << 48);
+    let p1 = u64::from(u32::from_ne_bytes(s.color.to_srgb_u8())) | (flags << 32);
+    let p2 = s.max_lines.map_or(u64::MAX, u64::from);
+    let p3 = mw.map_or(u64::MAX, |w| u64::from((w * 4.0).round() as u32));
+    [p0, p1, p2, p3, span_hash, locale_hash]
 }

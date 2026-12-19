@@ -18,7 +18,10 @@ use ui::{
     math::{LogicalPoint, LogicalSize, ScaleFactor, px},
     resources::{DecodedImage, ResourceManager},
     style::{Clip, LayoutStyle, VisualStyle},
-    text::shaper::{TextShaper, TextStyle},
+    text::{
+        atlas::{AtlasKind, GlyphAtlas, GlyphKey},
+        shaper::{TextShaper, TextSpan, TextStyle},
+    },
     theme::{MarketColorScheme, TextRole, Theme, ThemeConfig},
     tree::{NodeId, ScrollAxes},
 };
@@ -963,4 +966,128 @@ fn perf_suite_measures_and_reports_cleanly() {
     suite.measure_probe_us("probe_us", 1_000_000.0, || 1.0);
     assert_eq!(suite.report().metrics.len(), 3);
     assert!(suite.to_json().contains("\"metrics\""));
+}
+
+#[test]
+fn mask_atlas_r8_1bpp_upload_budget() {
+    assert_eq!(AtlasKind::Mask.bytes_per_pixel(), 1);
+    assert_eq!(AtlasKind::Color.bytes_per_pixel(), 4);
+
+    let mut shaper = TextShaper::new();
+    let style = TextStyle::default().with_size(px(14.0));
+    let shaped = shaper.shape("BTC外观服务器管理新增代理", &[], &style, None);
+    let mut atlas = GlyphAtlas::new(512, 2);
+    let mut uploaded_any = false;
+    for run in shaped.lines.iter().flat_map(|l| &l.runs) {
+        for g in &run.glyphs {
+            let key = GlyphKey::new(
+                run.font_key,
+                g.glyph_id,
+                run.font_size,
+                0,
+                run.skew_deg,
+                run.embolden,
+                true,
+                &run.normalized_coords,
+            );
+            if let Some(entry) =
+                atlas.get_or_rasterize(&run.font_data, key, &run.normalized_coords, 0)
+            {
+                assert_eq!(entry.kind, AtlasKind::Mask);
+                uploaded_any = true;
+            }
+        }
+    }
+    assert!(uploaded_any);
+    let (kind, sz, _, _, backing) = atlas.page_info(0).expect("mask page");
+    assert_eq!(kind, AtlasKind::Mask);
+    assert_eq!(backing.len(), sz as usize * sz as usize);
+    let dirty = atlas.drain_dirty_uploads();
+    assert!(!dirty.is_empty());
+    for rect in dirty {
+        assert_eq!(
+            rect.pixels.len(),
+            rect.width as usize * rect.height as usize
+        );
+    }
+
+    let mut headless = HeadlessApp::new(HeadlessBackend::Auto);
+    let win = headless
+        .create_window(
+            "inv-mask-r8-budget",
+            LogicalSize::new(px(1280.0), px(720.0)),
+            ScaleFactor::ONE,
+        )
+        .expect("win");
+    {
+        let w = headless.window_mut(win).expect("w");
+        let mut ctx = UiContext::new(w, Theme::dark());
+        let root = CanvasRoot::mount(&mut ctx, LayoutStyle::default().column());
+        for &name in IconName::ALL.iter().take(16) {
+            let _ = Icon::new(name).size(px(16.0)).mount(&mut ctx, root);
+        }
+        let _ = ctx.mount_text(
+            root,
+            "BTC-USDT 98,432.50 外观 服务器管理 新增代理 永续合约",
+            TextRole::ControlLabel,
+            ctx.theme.palette.text_primary,
+            LayoutStyle::default(),
+        );
+    }
+    let init_out = headless.step_window(win, 16.0).expect("init");
+    assert!(
+        init_out.render_stats.atlas_upload_bytes > 0
+            && init_out.render_stats.atlas_upload_bytes <= 131_072,
+        "atlas_upload_bytes={}",
+        init_out.render_stats.atlas_upload_bytes
+    );
+
+    headless.window_mut(win).expect("w").mark_scene_dirty();
+    let steady_out = headless.step_window(win, 16.0).expect("steady");
+    assert_eq!(steady_out.render_stats.atlas_upload_bytes, 0);
+}
+
+#[test]
+fn fast_shaper_ascii_and_cjk_hit_invariant() {
+    let mut shaper = TextShaper::new();
+    let _ = shaper.set_locale(Some("zh-CN"));
+    let labels = [
+        "BTC-USDT",
+        "98,432.50",
+        "Settings",
+        "Add Proxy",
+        "API Key",
+        "外观",
+        "服务器管理",
+        "新增代理",
+        "永续合约 +12.5%",
+        "Proxy 服务器 01",
+    ];
+    for fs in [12.0f32, 14.0, 16.0] {
+        let style = TextStyle::default().with_size(px(fs));
+        for label in labels {
+            let plain = shaper.shape(label, &[], &style, None);
+            assert!(
+                plain.used_fast_path,
+                "expected fast path hit for plain '{label}' @ {fs}"
+            );
+            assert_eq!(plain.lines.len(), 1);
+            assert!(plain.width > 0.0);
+
+            let color_span = [TextSpan {
+                start: 0,
+                end: label.len(),
+                color: Some(Color::hex(0xEDEBE6)),
+                font_weight: None,
+                font_slant: None,
+                underline: None,
+            }];
+            let colored = shaper.shape(label, &color_span, &style, None);
+            assert!(
+                colored.used_fast_path,
+                "expected fast path hit for color-span '{label}' @ {fs}"
+            );
+            assert_eq!(colored.lines.len(), 1);
+        }
+    }
 }

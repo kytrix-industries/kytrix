@@ -690,7 +690,6 @@ impl SettingsModal {
             nav_rows,
             empty_box,
             account_card_slot,
-            detail_title_node,
             body_scroll,
             body_inner,
         ) = {
@@ -738,8 +737,7 @@ impl SettingsModal {
                 account_card_slot,
             } = self.mount_sidebar_shell(&mut ui, body, ctx, &mut focus);
             Separator::vertical().mount(&mut ui, body);
-            let (detail_title_node, body_scroll, body_inner) =
-                self.mount_detail_shell(&mut ui, body, ctx);
+            let (body_scroll, body_inner) = self.mount_detail_shell(&mut ui, body);
 
             ui.window
                 .restore_scroll_offset(nav_scroll, self.saved_nav_scroll);
@@ -756,7 +754,6 @@ impl SettingsModal {
                 nav_rows,
                 empty_box,
                 account_card_slot,
-                detail_title_node,
                 body_scroll,
                 body_inner,
             )
@@ -782,13 +779,11 @@ impl SettingsModal {
             win.set_reduce_motion(en);
         });
 
-        let tr_page = ctx.tr.clone();
         let theme_page = Arc::clone(theme);
         let nav_rows_rc = Rc::new(nav_rows);
         let nav_rows_act = Rc::clone(&nav_rows_rc);
         reactive.create_effect(window, Some(scope), move |rt, win| {
             let active = *rt.read(active_page_sig).expect("active_page");
-            let _ = win.set_text(detail_title_node, search::page_label(active, &tr_page));
             for item in nav_rows_act.iter() {
                 let is_active = item.page == active;
                 let vis = if is_active {
@@ -1643,13 +1638,7 @@ impl SettingsModal {
         }
     }
 
-    fn mount_detail_shell(
-        &self,
-        ui: &mut UiContext<'_>,
-        parent: NodeId,
-        ctx: &SettingsContext<'_>,
-    ) -> (NodeId, NodeId, NodeId) {
-        let tr = ctx.tr;
+    fn mount_detail_shell(&self, ui: &mut UiContext<'_>, parent: NodeId) -> (NodeId, NodeId) {
         let sp = ui.theme.spacing;
         let pane = ui.mount_box(
             parent,
@@ -1661,27 +1650,6 @@ impl SettingsModal {
                 .overflow_hidden(),
             VisualStyle::default(),
         );
-
-        let top_bar = ui.mount_box(
-            pane,
-            LayoutStyle::default()
-                .row()
-                .width_percent(1.0)
-                .height(px(36.0))
-                .padding(LogicalEdges::xy(sp.lg, px(0.0)))
-                .align_center()
-                .flex_shrink(0.0),
-            VisualStyle::default(),
-        );
-        let detail_title_node = ui.mount_text(
-            top_bar,
-            search::page_label(self.active_page, tr),
-            TextRole::SectionTitle,
-            ui.theme.palette.text_primary,
-            LayoutStyle::default(),
-        );
-
-        Separator::horizontal().mount(ui, pane);
 
         let body_scroll = ScrollArea::new()
             .layout(
@@ -1704,7 +1672,7 @@ impl SettingsModal {
             VisualStyle::default(),
         );
 
-        (detail_title_node, body_scroll, body_inner)
+        (body_scroll, body_inner)
     }
 }
 

@@ -70,13 +70,22 @@ pub(crate) fn create_tex2d(
     let view = tex.create_view(&Default::default());
     (tex, view)
 }
-fn write_rgba8(q: &Queue, tex: &Texture, x: u32, y: u32, w: u32, h: u32, pixels: &[u8]) {
+fn write_tex(
+    q: &Queue,
+    tex: &Texture,
+    x: u32,
+    y: u32,
+    w: u32,
+    h: u32,
+    bytes_per_pixel: usize,
+    pixels: &[u8],
+) {
     q.write_texture(
         tex_copy_info(tex, x, y),
         pixels,
         TexelCopyBufferLayout {
             offset: 0,
-            bytes_per_row: Some(w * 4),
+            bytes_per_row: Some(w * bytes_per_pixel as u32),
             rows_per_image: Some(h),
         },
         extent2d(w, h),
@@ -438,7 +447,7 @@ impl RenderPipelines {
             1,
             1,
         );
-        write_rgba8(q, &fb_tex, 0, 0, 1, 1, &[0; 4]);
+        write_tex(q, &fb_tex, 0, 0, 1, 1, 4, &[0; 4]);
         let frame_uniform = mk_buf(dev, 16, BufferUsages::UNIFORM | BufferUsages::COPY_DST);
         let ambient_uniform = mk_buf(
             dev,
@@ -630,7 +639,7 @@ impl RenderPipelines {
             let need_new = idx >= self.atlas_pages.len() || self.atlas_pages[idx].2 != kind;
             if need_new {
                 let fmt = match kind {
-                    AtlasKind::Mask => TextureFormat::Rgba8Unorm,
+                    AtlasKind::Mask => TextureFormat::R8Unorm,
                     AtlasKind::Color => TextureFormat::Rgba8UnormSrgb,
                 };
                 let (tex, bg) = rgba_tex_bg(dev, &self.bgls[3], &self.linear_sampler, fmt, sz, sz);
@@ -642,9 +651,21 @@ impl RenderPipelines {
             }
             let p = &mut self.atlas_pages[idx];
             if need_new || p.3 != ep || (!inc_ok && p.4 != rev) {
-                write_rgba8(q, &p.0, 0, 0, s as u32, s as u32, px);
+                let used_h = atlas.page_used_height(idx as u16).unwrap_or(s).clamp(1, s);
+                let bpp = kind.bytes_per_pixel();
+                let slice_len = used_h as usize * s as usize * bpp;
+                write_tex(
+                    q,
+                    &p.0,
+                    0,
+                    0,
+                    s as u32,
+                    used_h as u32,
+                    bpp,
+                    &px[..slice_len],
+                );
                 p.3 = ep;
-                uploaded += px.len() as u64;
+                uploaded += slice_len as u64;
                 *full = true;
             }
             p.4 = rev;
@@ -658,13 +679,14 @@ impl RenderPipelines {
                     && r.width > 0
                     && r.height > 0
                 {
-                    write_rgba8(
+                    write_tex(
                         q,
                         &p.0,
                         r.x as u32,
                         r.y as u32,
                         r.width as u32,
                         r.height as u32,
+                        p.2.bytes_per_pixel(),
                         r.pixels,
                     );
                     uploaded += r.pixels.len() as u64;
@@ -1225,7 +1247,7 @@ impl RenderPipelines {
                     img.width,
                     img.height,
                 );
-                write_rgba8(q, &tex, 0, 0, img.width, img.height, &img.pixels[..need]);
+                write_tex(q, &tex, 0, 0, img.width, img.height, 4, &img.pixels[..need]);
                 (tex, bg)
             });
             self.image_keys.push(Some(key));

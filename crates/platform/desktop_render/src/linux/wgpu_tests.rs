@@ -16,6 +16,7 @@ use super::{
 };
 use crate::{
     capacity::BackendMode,
+    color::srgb_u8_to_linear,
     error::RenderError,
     packet::{
         AtlasDirtyRectRef, AtlasKind, AtlasPageRef, AtlasSource, BackdropBlurItem, ChartDrawItem,
@@ -538,4 +539,96 @@ fn wgpu_renderer_subregion_and_surface_recovery_paths() {
         acquire_with_recovery(&mut err_surf, &dev),
         Err(RenderError::Surface(_))
     ));
+}
+
+fn hex_linear(hex: u32) -> [f32; 4] {
+    [
+        srgb_u8_to_linear(((hex >> 16) & 0xFF) as u8),
+        srgb_u8_to_linear(((hex >> 8) & 0xFF) as u8),
+        srgb_u8_to_linear((hex & 0xFF) as u8),
+        1.0,
+    ]
+}
+
+#[test]
+fn wgpu_r8_mask_bipolar_contrast_readback() {
+    let mut atlas = TestAtlas::new(32);
+    let mask = &mut atlas.pages[0].3;
+    mask.fill(0);
+    for (tile_x, val) in [(1usize, 0u8), (11usize, 128u8), (21usize, 255u8)] {
+        for y in 1usize..9 {
+            let row = y * 32 + tile_x;
+            mask[row..row + 8].fill(val);
+        }
+    }
+    let uv = |tx: f32| [tx / 32.0, 1.0 / 32.0, (tx + 8.0) / 32.0, 9.0 / 32.0];
+
+    for (bg_hex, fg_hex, mid_max) in [
+        (0xDDD6C7u32, 0x151311u32, 140u8),
+        (0x292930u32, 0xEDEBE6u32, 165u8),
+    ] {
+        let mut r = WgpuRenderer::new_headless(64, 64, BackendMode::Auto).expect("headless");
+        let fg = hex_linear(fg_hex);
+        let tex_quads = [
+            TexQuad {
+                rect: [8.0, 8.0, 8.0, 8.0],
+                uv: uv(1.0),
+                color: fg,
+                radii: [0.0; 4],
+                meta: [0, 0, TexQuad::MODE_MASK, 0],
+            },
+            TexQuad {
+                rect: [24.0, 8.0, 8.0, 8.0],
+                uv: uv(11.0),
+                color: fg,
+                radii: [0.0; 4],
+                meta: [0, 0, TexQuad::MODE_MASK, 0],
+            },
+            TexQuad {
+                rect: [40.0, 8.0, 8.0, 8.0],
+                uv: uv(21.0),
+                color: fg,
+                radii: [0.0; 4],
+                meta: [0, 0, TexQuad::MODE_MASK, 0],
+            },
+        ];
+        let items = [RenderBatch::TexQuads {
+            start: 0,
+            count: 3,
+            source: TexSource::Atlas(0),
+        }];
+        let motions = [GpuMotionSlot::IDENTITY];
+        let pkt = FramePacket {
+            viewport_px: [64, 64],
+            clear_color_linear: hex_linear(bg_hex),
+            generation: 1,
+            tex_quads: &tex_quads,
+            items: &items,
+            motion_slots: &motions,
+            motion_affine_animated: &[false],
+            ..FramePacket::empty()
+        };
+        let stats = r.render_frame(&pkt, &atlas).expect("render mask");
+        assert_eq!(stats.atlas_upload_bytes, 32 * 32);
+        let img = r.readback().expect("readback");
+        let bg_px = img.pixel_at(12, 12);
+        let mid_px = img.pixel_at(28, 12);
+        let fg_px = img.pixel_at(44, 12);
+        let exp_bg = [
+            ((bg_hex >> 16) & 0xFF) as u8,
+            ((bg_hex >> 8) & 0xFF) as u8,
+            (bg_hex & 0xFF) as u8,
+        ];
+        let exp_fg = [
+            ((fg_hex >> 16) & 0xFF) as u8,
+            ((fg_hex >> 8) & 0xFF) as u8,
+            (fg_hex & 0xFF) as u8,
+        ];
+        for c in 0..3 {
+            assert!(bg_px[c].abs_diff(exp_bg[c]) <= 1);
+            assert!(mid_px[c] <= mid_max);
+            assert!(fg_px[c].abs_diff(exp_fg[c]) <= 1);
+        }
+        assert!(mid_px[0] > exp_fg[0].min(exp_bg[0]) && mid_px[0] < exp_fg[0].max(exp_bg[0]));
+    }
 }

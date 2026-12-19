@@ -299,7 +299,7 @@ fn print_usage() {
         "  cargo xtask verify [--fast] [--baseline <path>] [--full-perf] [--base <ref>] [--skip-dxil]\n",
         "  cargo xtask verify-dxil\n",
         "\n",
-        "audit runs all 13 zero-allowlist UI, OS SDK boundary, workspace feature, FFI shell, and test hygiene checks.\n",
+        "audit runs all 14 zero-allowlist UI, OS SDK boundary, workspace feature, FFI shell, and test hygiene checks.\n",
         "\n",
         "bump-version bumps [workspace.package] version in Cargo.toml and the top-level\n",
         "version in Packager.toml, and creates release_notes/vX.Y.Z/en.md and zh-CN.md\n",

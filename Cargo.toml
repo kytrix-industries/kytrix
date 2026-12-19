@@ -163,6 +163,8 @@ objc2-core-foundation = { version = "0.3.2", features = [
 objc2-core-graphics = { version = "0.3.2", features = [
     "std",
     "alloc",
+    "CGAffineTransform",
+    "CGBitmapContext",
     "CGColor",
     "CGColorSpace",
     "CGContext",
@@ -171,7 +173,9 @@ objc2-core-graphics = { version = "0.3.2", features = [
     "CGDirectDisplayMetal",
     "CGEvent",
     "CGEventTypes",
+    "CGFont",
     "CGGeometry",
+    "CGImage",
 ] }
 objc2-core-text = { version = "0.3.2", default-features = false, features = [
     "std",
@@ -269,6 +273,7 @@ serde-saphyr = { version = "2.1.1", default-features = false, features = [
 serde_json = "1.0.154"
 sha1 = "0.11.0"
 sha2 = "0.11.1"
+skrifa = "0.44.0"
 smallvec = "1.16.5"
 smol_str = "0.3.7"
 swash = "0.2.10"
@@ -299,6 +304,7 @@ wgpu = { version = "31.0.1", default-features = false, features = [
 windows = "0.62.2"
 xkbcommon = { version = "0.9.0", default-features = false, features = ["wayland"] }
 yawc = { version = "0.5.0", default-features = false }
+zeno = "0.3.3"
 zeroize = "1.9.1"
 
 # Workspace members

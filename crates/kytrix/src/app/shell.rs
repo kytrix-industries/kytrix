@@ -147,6 +147,7 @@ impl ShellApp {
     ) -> Self {
         let i18n_store = i18n_locales::catalog::embedded();
         let initial_cfg = services.config.current();
+        window.set_locale(Some(initial_cfg.locale.as_str()));
         let translate = Translate::new(i18n_store, initial_cfg.locale);
         let theme_cfg = theme_config_from_app_config(&initial_cfg);
         let theme_signal = ThemeSignal::new(reactive, theme_cfg);
@@ -1146,6 +1147,7 @@ impl ShellApp {
         let next_theme_cfg = theme_config_from_app_config(&cfg);
         self.host.theme.set_config(reactive, next_theme_cfg);
         self.host.language.set_language(reactive, cfg.locale);
+        window.set_locale(Some(cfg.locale.as_str()));
         self.host
             .set_time_zone(reactive, cfg.data_time_zone.utc_offset());
 

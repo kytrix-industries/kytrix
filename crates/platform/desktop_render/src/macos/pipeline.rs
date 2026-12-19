@@ -2,7 +2,10 @@ use std::{
     fs,
     mem::size_of,
     path::{Path, PathBuf},
-    sync::{Arc, Mutex, OnceLock},
+    sync::{
+        Arc, Mutex, OnceLock,
+        atomic::{AtomicU64, Ordering},
+    },
     thread::{self, JoinHandle},
 };
 
@@ -93,7 +96,7 @@ impl PsoSlotCell {
         self.0.get().map(|v| &**v)
     }
 
-    fn set(&self, pso: Retained<ProtocolObject<dyn MTLRenderPipelineState>>) {
+    pub(crate) fn set(&self, pso: Retained<ProtocolObject<dyn MTLRenderPipelineState>>) {
         let _ = self.0.set(pso);
     }
 }
@@ -155,12 +158,11 @@ impl PsoBank {
     }
 
     pub(crate) fn wait_all_ready(&self) -> Result<(), RenderError> {
-        let handle = self
+        let mut join_guard = self
             .bg_join
             .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .take();
-        if let Some(h) = handle {
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(h) = join_guard.take() {
             let res = h.join().expect("metal pso worker thread");
             if let Err(err) = res {
                 let mut err_slot = self
@@ -170,6 +172,7 @@ impl PsoBank {
                 *err_slot = Some(err);
             }
         }
+        drop(join_guard);
         let err_slot = self
             .bg_err
             .lock()
@@ -295,6 +298,8 @@ pub(crate) fn pso_cache_path_from_home(
     })
 }
 
+static PSO_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
+
 pub(crate) fn serialize_binary_archive_atomic_with(
     path: &Path,
     mkdir: &mut dyn FnMut(&Path) -> std::io::Result<()>,
@@ -304,7 +309,8 @@ pub(crate) fn serialize_binary_archive_atomic_with(
     if let Some(parent) = path.parent() {
         mkdir(parent).map_err(pipeline_err)?;
     }
-    let tmp = path.with_extension(format!("tmp.{}", std::process::id()));
+    let seq = PSO_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp = path.with_extension(format!("tmp.{}.{seq}", std::process::id()));
     if let Err(err) = serialize(&tmp) {
         let _ = fs::remove_file(&tmp);
         return Err(err);
