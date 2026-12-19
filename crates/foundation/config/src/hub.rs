@@ -25,11 +25,13 @@ pub struct NetworkSnapshot {
 pub struct VenuesSnapshot {
     pub settings: VenueSettings,
     pub generation: u64,
+    pub longbridge_credentials_generation: u64,
 }
 
 struct HubWriteState {
     network_generation: u64,
     venues_generation: u64,
+    longbridge_credentials_generation: u64,
 }
 
 pub struct ConfigHub {
@@ -58,6 +60,7 @@ impl ConfigHub {
         let initial_venues = Arc::new(VenuesSnapshot {
             settings: shared.venues.clone(),
             generation: 1,
+            longbridge_credentials_generation: 1,
         });
 
         let (config_tx, _) = watch::channel(Arc::clone(&shared));
@@ -70,6 +73,7 @@ impl ConfigHub {
             write_state: Mutex::new(HubWriteState {
                 network_generation: 1,
                 venues_generation: 1,
+                longbridge_credentials_generation: 1,
             }),
             config_tx,
             network_tx,
@@ -119,9 +123,14 @@ impl ConfigHub {
 
         if venues_changed {
             state.venues_generation += 1;
+            if next.venues.longbridge_has_credentials != previous.venues.longbridge_has_credentials
+            {
+                state.longbridge_credentials_generation += 1;
+            }
             let snapshot = Arc::new(VenuesSnapshot {
                 settings: next.venues.clone(),
                 generation: state.venues_generation,
+                longbridge_credentials_generation: state.longbridge_credentials_generation,
             });
             let _ = self.venues_tx.send(snapshot);
         }
@@ -129,16 +138,30 @@ impl ConfigHub {
         Ok(next)
     }
 
-    pub fn bump_venue_credentials(&self) -> u64 {
+    pub fn bump_longbridge_credentials(&self) -> u64 {
         let mut state = self.write_state.lock();
         state.venues_generation += 1;
+        state.longbridge_credentials_generation += 1;
         let current = self.current.load();
         let snapshot = Arc::new(VenuesSnapshot {
             settings: current.venues.clone(),
             generation: state.venues_generation,
+            longbridge_credentials_generation: state.longbridge_credentials_generation,
         });
         let _ = self.venues_tx.send(snapshot);
-        state.venues_generation
+        state.longbridge_credentials_generation
+    }
+
+    pub fn bump_network_secrets(&self) -> u64 {
+        let mut state = self.write_state.lock();
+        state.network_generation += 1;
+        let current = self.current.load();
+        let snapshot = Arc::new(NetworkSnapshot {
+            settings: current.network.clone(),
+            generation: state.network_generation,
+        });
+        let _ = self.network_tx.send(snapshot);
+        state.network_generation
     }
 
     pub fn subscribe_config(&self) -> watch::Receiver<Arc<AppConfig>> {

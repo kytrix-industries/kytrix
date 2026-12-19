@@ -71,7 +71,6 @@ async fn open_ws_subscription(
         venue: VenueId::Binance,
         scope: pool_scope,
         url,
-        credential_generation: 0,
     };
     let cancel = ctx.transport.lifecycle().token();
     let session = ctx

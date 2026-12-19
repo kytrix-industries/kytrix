@@ -18,7 +18,7 @@ use url::Url;
 use crate::{
     error::TransportError,
     hub::{LifecycleBarrier, TransportPolicy},
-    proxy::router::{ProxyRouter, ResolvedProxy, RouteKey},
+    proxy::router::{ProxyRouter, ResolvedProxy, ResolvedRoute, RouteCheck, RouteKey, RouterState},
     tunnel::{ProbeIo, build_probe_tls_config, connect_probe_stream},
 };
 
@@ -57,11 +57,11 @@ impl Default for ProbeConfig {
 
 #[derive(Clone, Eq, Hash, PartialEq)]
 struct ProbePoolKey {
+    route_key: RouteKey,
     proxy: ResolvedProxy,
     scheme: &'static str,
     host: SmolStr,
     port: u16,
-    table_generation: u64,
 }
 
 struct PooledH2 {
@@ -87,6 +87,8 @@ enum PooledTransport {
 }
 
 struct PooledEntry {
+    origin_url: Url,
+    route: Mutex<ResolvedRoute>,
     transport: PooledTransport,
     last_used: Mutex<Instant>,
 }
@@ -110,7 +112,7 @@ struct ProberState {
     order: VecDeque<ProbePoolKey>,
     inflight: AHashMap<ProbePoolKey, Arc<InflightConnect>>,
     capacity: usize,
-    min_generation: u64,
+    watermark: Option<Arc<RouterState>>,
 }
 
 impl ProberState {
@@ -120,7 +122,7 @@ impl ProberState {
             order: VecDeque::with_capacity(capacity),
             inflight: AHashMap::new(),
             capacity,
-            min_generation: 0,
+            watermark: None,
         }
     }
 
@@ -143,8 +145,15 @@ impl ProberState {
     }
 
     fn insert(&mut self, key: ProbePoolKey, entry: Arc<PooledEntry>) {
-        if key.table_generation < self.min_generation {
-            return;
+        if let Some(wm) = &self.watermark {
+            let min_gen = wm.route_generation_for(&key.route_key);
+            let route_guard = entry.route.lock();
+            if route_guard.route_generation < min_gen
+                || (route_guard.rule_is_system
+                    && route_guard.system_generation < wm.system_generation())
+            {
+                return;
+            }
         }
         if self.entries.contains_key(&key) {
             self.order.retain(|existing| existing != &key);
@@ -172,12 +181,39 @@ impl ProberState {
         }
     }
 
-    fn evict_stale(&mut self, current_generation: u64) {
-        self.min_generation = self.min_generation.max(current_generation);
-        self.order
-            .retain(|k| k.table_generation >= current_generation);
-        self.entries
-            .retain(|k, _| k.table_generation >= current_generation);
+    fn evict_stale(&mut self, router: &ProxyRouter) {
+        let current = router.snapshot();
+        if self.watermark.as_ref().is_some_and(|prev| {
+            (prev.table_generation(), prev.system_generation())
+                >= (current.table_generation(), current.system_generation())
+        }) {
+            return;
+        }
+        self.watermark = Some(Arc::clone(&current));
+
+        let mut removed = false;
+        self.entries.retain(|key, entry| {
+            let current_route = entry.route.lock().clone();
+            match router.check_route_with_state(
+                &current,
+                &key.route_key,
+                &entry.origin_url,
+                &current_route,
+            ) {
+                RouteCheck::Unchanged => true,
+                RouteCheck::MetadataUpdated(next) => {
+                    *entry.route.lock() = next;
+                    true
+                }
+                RouteCheck::Changed => {
+                    removed = true;
+                    false
+                }
+            }
+        });
+        if removed {
+            self.order.retain(|k| self.entries.contains_key(k));
+        }
     }
 }
 
@@ -254,8 +290,8 @@ impl EndpointProber {
         self.state.lock().entries.len()
     }
 
-    pub fn evict_stale(&self, current_generation: u64) {
-        self.state.lock().evict_stale(current_generation);
+    pub fn evict_stale(&self, router: &ProxyRouter) {
+        self.state.lock().evict_stale(router);
     }
 
     pub async fn probe(
@@ -273,15 +309,15 @@ impl EndpointProber {
         let tls_config = self.tls_config.as_ref().map_err(Clone::clone)?;
         let route = self.router.resolve(route_key, url)?;
         let key = ProbePoolKey {
-            proxy: route.proxy,
+            route_key: route_key.clone(),
+            proxy: route.proxy.clone(),
             scheme,
             host,
             port,
-            table_generation: route.table_generation,
         };
 
         let (entry, was_pooled) = self
-            .acquire_entry(&key, use_tls, tls_config, cancel, &hub_token)
+            .acquire_entry(&key, url, &route, use_tls, tls_config, cancel, &hub_token)
             .await?;
 
         match self.execute_probe(&key, &entry, cancel, &hub_token).await {
@@ -296,7 +332,7 @@ impl EndpointProber {
                     return Err(err);
                 }
                 let (fresh_entry, _) = self
-                    .acquire_entry(&key, use_tls, tls_config, cancel, &hub_token)
+                    .acquire_entry(&key, url, &route, use_tls, tls_config, cancel, &hub_token)
                     .await?;
                 self.execute_probe(&key, &fresh_entry, cancel, &hub_token)
                     .await
@@ -313,6 +349,8 @@ impl EndpointProber {
     async fn acquire_entry(
         &self,
         key: &ProbePoolKey,
+        origin_url: &Url,
+        resolved_route: &ResolvedRoute,
         use_tls: bool,
         tls_config: &Arc<rustls::ClientConfig>,
         cancel: &CancellationToken,
@@ -358,8 +396,20 @@ impl EndpointProber {
                     completed: false,
                 };
                 let res = self
-                    .connect_entry(key, use_tls, tls_config, cancel, hub_token)
+                    .connect_entry(
+                        key,
+                        origin_url,
+                        resolved_route,
+                        use_tls,
+                        tls_config,
+                        cancel,
+                        hub_token,
+                    )
                     .await;
+                let route_check = res.as_ref().ok().map(|_| {
+                    self.router
+                        .check_route(&key.route_key, origin_url, resolved_route)
+                });
                 {
                     let mut guard = self.state.lock();
                     if guard
@@ -369,8 +419,17 @@ impl EndpointProber {
                     {
                         guard.inflight.remove(key);
                     }
-                    if let Ok(entry) = &res {
-                        guard.insert(key.clone(), Arc::clone(entry));
+                    if let (Ok(entry), Some(check)) = (&res, route_check) {
+                        match check {
+                            RouteCheck::Unchanged => {
+                                guard.insert(key.clone(), Arc::clone(entry));
+                            }
+                            RouteCheck::MetadataUpdated(next) => {
+                                *entry.route.lock() = next;
+                                guard.insert(key.clone(), Arc::clone(entry));
+                            }
+                            RouteCheck::Changed => {}
+                        }
                     }
                     *inflight.result.lock() = Some(res.clone());
                     leader_guard.completed = true;
@@ -384,6 +443,8 @@ impl EndpointProber {
     async fn connect_entry(
         &self,
         key: &ProbePoolKey,
+        origin_url: &Url,
+        resolved_route: &ResolvedRoute,
         use_tls: bool,
         tls_config: &Arc<rustls::ClientConfig>,
         cancel: &CancellationToken,
@@ -453,6 +514,8 @@ impl EndpointProber {
         };
 
         Ok(Arc::new(PooledEntry {
+            origin_url: origin_url.clone(),
+            route: Mutex::new(resolved_route.clone()),
             transport,
             last_used: Mutex::new(Instant::now()),
         }))

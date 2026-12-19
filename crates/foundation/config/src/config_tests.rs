@@ -1110,8 +1110,22 @@ fn debounced_json_store_coalesce_flush_shutdown_drop_and_errors() {
         store.schedule(step1).unwrap();
         store.schedule(step2.clone()).unwrap();
         assert_eq!(*store.current(), step2);
-        tokio::time::sleep(Duration::from_millis(70)).await;
-        assert_eq!(load_or_recover::<AppConfig>(&path).unwrap().0, step2);
+        let mut last_observed = None;
+        for _ in 0..200 {
+            if path.exists() {
+                let loaded = load_or_recover::<AppConfig>(&path);
+                if matches!(&loaded, Ok((cfg, _)) if *cfg == step2) {
+                    last_observed = Some(loaded);
+                    break;
+                }
+                last_observed = Some(loaded);
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(
+            matches!(&last_observed, Some(Ok((cfg, _))) if *cfg == step2),
+            "debounced state did not persist within 2000ms: last_observed={last_observed:?}"
+        );
 
         let mut step3 = step2.clone();
         step3.avatar = Some("flushed".to_owned());
@@ -1193,6 +1207,7 @@ fn config_hub_lifecycle_atomicity_and_subscriptions() {
     assert_eq!(init_net.generation, 1);
     let init_venues: VenuesSnapshot = (**venues_rx.borrow()).clone();
     assert_eq!(init_venues.generation, 1);
+    assert_eq!(init_venues.longbridge_credentials_generation, 1);
 
     let updated = hub
         .update(|cfg| {
@@ -1238,13 +1253,23 @@ fn config_hub_lifecycle_atomicity_and_subscriptions() {
     assert!(venues_rx.has_changed().unwrap());
     let venues_snap = venues_rx.borrow_and_update().clone();
     assert_eq!(venues_snap.generation, 2);
+    assert_eq!(venues_snap.longbridge_credentials_generation, 2);
     assert_eq!(venues_snap.settings.okx_region, OkxRegion::Europe);
     assert!(venues_snap.settings.longbridge_has_credentials);
 
-    let bumped = hub.bump_venue_credentials();
+    let bumped = hub.bump_longbridge_credentials();
     assert_eq!(bumped, 3);
     assert!(venues_rx.has_changed().unwrap());
-    assert_eq!(venues_rx.borrow_and_update().generation, 3);
+    let bumped_snap = venues_rx.borrow_and_update().clone();
+    assert_eq!(bumped_snap.generation, 3);
+    assert_eq!(bumped_snap.longbridge_credentials_generation, 3);
+
+    let net_bumped = hub.bump_network_secrets();
+    assert_eq!(net_bumped, 3);
+    assert!(net_rx.has_changed().unwrap());
+    let net_bumped_snap = net_rx.borrow_and_update().clone();
+    assert_eq!(net_bumped_snap.generation, 3);
+    assert_eq!(net_bumped_snap.settings, net_snap.settings);
 
     let before_err = hub.current();
     assert!(matches!(
@@ -1339,6 +1364,7 @@ fn config_hub_concurrent_readers_and_writers() {
                 let venues_rx = reader_hub.subscribe_venues();
                 let mut last_net_gen = 0u64;
                 let mut last_venues_gen = 0u64;
+                let mut last_lb_cred_gen = 0u64;
                 while !reader_done.load(Ordering::Acquire) {
                     let snapshot = reader_hub.current();
                     assert!(snapshot.network.validate().is_ok());
@@ -1347,9 +1373,11 @@ fn config_hub_concurrent_readers_and_writers() {
                     assert!(net_gen >= last_net_gen);
                     last_net_gen = net_gen;
 
-                    let venues_gen = venues_rx.borrow().generation;
-                    assert!(venues_gen >= last_venues_gen);
-                    last_venues_gen = venues_gen;
+                    let venues_snap = venues_rx.borrow().clone();
+                    assert!(venues_snap.generation >= last_venues_gen);
+                    assert!(venues_snap.longbridge_credentials_generation >= last_lb_cred_gen);
+                    last_venues_gen = venues_snap.generation;
+                    last_lb_cred_gen = venues_snap.longbridge_credentials_generation;
                     std::thread::yield_now();
                 }
             });
@@ -1367,7 +1395,8 @@ fn config_hub_concurrent_readers_and_writers() {
                 Ok(())
             })
             .unwrap();
-            hub.bump_venue_credentials();
+            hub.bump_longbridge_credentials();
+            hub.bump_network_secrets();
         }
         done.store(true, Ordering::Release);
     });
@@ -1721,4 +1750,100 @@ proptest! {
         prop_assert!(reopened_recovery.is_none());
         prop_assert_eq!((*reopened.current()).clone(), cfg);
     }
+}
+
+#[test]
+fn config_hub_longbridge_credentials_generation_isolation() {
+    let dir = TempDir::new().unwrap();
+    let path = dir.path().join("isolation.json");
+    let secrets: Arc<dyn SecretStore> = Arc::new(InMemorySecretStore::new());
+    let (hub, _) = ConfigHub::open_at(path, secrets).unwrap();
+
+    let mut venues_rx = hub.subscribe_venues();
+    let mut net_rx = hub.subscribe_network();
+    assert_eq!(venues_rx.borrow().generation, 1);
+    assert_eq!(venues_rx.borrow().longbridge_credentials_generation, 1);
+    assert_eq!(net_rx.borrow().generation, 1);
+
+    hub.update(|cfg| {
+        cfg.venues.binance_spot_http = BinanceSpotHttpOrigin::Api1;
+        Ok(())
+    })
+    .unwrap();
+    assert!(venues_rx.has_changed().unwrap());
+    let snap = venues_rx.borrow_and_update().clone();
+    assert_eq!(snap.generation, 2);
+    assert_eq!(snap.longbridge_credentials_generation, 1);
+    assert_eq!(snap.settings.binance_spot_http, BinanceSpotHttpOrigin::Api1);
+
+    hub.update(|cfg| {
+        cfg.venues.binance_spot_ws = BinanceSpotWsOrigin::Port443;
+        Ok(())
+    })
+    .unwrap();
+    assert!(venues_rx.has_changed().unwrap());
+    let snap = venues_rx.borrow_and_update().clone();
+    assert_eq!(snap.generation, 3);
+    assert_eq!(snap.longbridge_credentials_generation, 1);
+    assert_eq!(snap.settings.binance_spot_ws, BinanceSpotWsOrigin::Port443);
+
+    hub.update(|cfg| {
+        cfg.venues.okx_region = OkxRegion::UnitedStatesAustralia;
+        Ok(())
+    })
+    .unwrap();
+    assert!(venues_rx.has_changed().unwrap());
+    let snap = venues_rx.borrow_and_update().clone();
+    assert_eq!(snap.generation, 4);
+    assert_eq!(snap.longbridge_credentials_generation, 1);
+    assert_eq!(snap.settings.okx_region, OkxRegion::UnitedStatesAustralia);
+
+    hub.update(|cfg| {
+        cfg.venues.longbridge_region = LongbridgeRegion::China;
+        Ok(())
+    })
+    .unwrap();
+    assert!(venues_rx.has_changed().unwrap());
+    let snap = venues_rx.borrow_and_update().clone();
+    assert_eq!(snap.generation, 5);
+    assert_eq!(snap.longbridge_credentials_generation, 1);
+    assert_eq!(snap.settings.longbridge_region, LongbridgeRegion::China);
+
+    hub.update(|cfg| {
+        cfg.venues.longbridge_has_credentials = true;
+        Ok(())
+    })
+    .unwrap();
+    assert!(venues_rx.has_changed().unwrap());
+    let snap = venues_rx.borrow_and_update().clone();
+    assert_eq!(snap.generation, 6);
+    assert_eq!(snap.longbridge_credentials_generation, 2);
+    assert!(snap.settings.longbridge_has_credentials);
+
+    hub.update(|cfg| {
+        cfg.venues.longbridge_has_credentials = false;
+        Ok(())
+    })
+    .unwrap();
+    assert!(venues_rx.has_changed().unwrap());
+    let snap = venues_rx.borrow_and_update().clone();
+    assert_eq!(snap.generation, 7);
+    assert_eq!(snap.longbridge_credentials_generation, 3);
+    assert!(!snap.settings.longbridge_has_credentials);
+
+    let bumped_cred_gen = hub.bump_longbridge_credentials();
+    assert_eq!(bumped_cred_gen, 4);
+    assert!(venues_rx.has_changed().unwrap());
+    let snap = venues_rx.borrow_and_update().clone();
+    assert_eq!(snap.generation, 8);
+    assert_eq!(snap.longbridge_credentials_generation, 4);
+    assert!(!net_rx.has_changed().unwrap());
+
+    let bumped_net_gen = hub.bump_network_secrets();
+    assert_eq!(bumped_net_gen, 2);
+    assert!(net_rx.has_changed().unwrap());
+    let net_snap = net_rx.borrow_and_update().clone();
+    assert_eq!(net_snap.generation, 2);
+    assert_eq!(net_snap.settings, NetworkSettings::default());
+    assert!(!venues_rx.has_changed().unwrap());
 }

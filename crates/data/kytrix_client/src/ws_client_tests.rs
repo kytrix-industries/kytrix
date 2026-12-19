@@ -1,7 +1,7 @@
 use std::{
     sync::{
         Arc, OnceLock,
-        atomic::{AtomicI64, AtomicUsize, Ordering},
+        atomic::{AtomicBool, AtomicI64, AtomicUsize, Ordering},
     },
     time::Duration,
 };
@@ -29,14 +29,15 @@ use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     net::TcpStream,
     runtime::{Handle, Runtime},
-    sync::mpsc,
+    sync::{Notify, mpsc},
 };
 use tokio_util::sync::CancellationToken;
 use transport::{
     error::TransportError,
     hub::{TransportHub, TransportPolicy},
     proxy::router::{
-        ProxyEndpoint, ProxyRule, ProxyTable, ResolvedProxy, RouteKey, SystemProxyProvider,
+        ProxyEndpoint, ProxyRule, ProxyTable, ResolvedProxy, ResolvedRoute, RouteKey,
+        SystemProxyProvider,
     },
     ws::WsMessage,
 };
@@ -1485,8 +1486,14 @@ struct FaultyWsSocket {
 }
 
 impl WsSocket for FaultyWsSocket {
-    fn route_proxy(&self) -> ResolvedProxy {
-        ResolvedProxy::Direct
+    fn resolved_route(&self) -> ResolvedRoute {
+        ResolvedRoute {
+            proxy: ResolvedProxy::Direct,
+            rule_is_system: false,
+            route_generation: 1,
+            system_generation: 1,
+            os_fingerprint: 0,
+        }
     }
 
     fn send_binary<'a>(
@@ -1634,8 +1641,14 @@ struct ProbeTestWsSocket {
 }
 
 impl WsSocket for ProbeTestWsSocket {
-    fn route_proxy(&self) -> ResolvedProxy {
-        ResolvedProxy::Direct
+    fn resolved_route(&self) -> ResolvedRoute {
+        ResolvedRoute {
+            proxy: ResolvedProxy::Direct,
+            rule_is_system: false,
+            route_generation: 1,
+            system_generation: 1,
+            os_fingerprint: 0,
+        }
     }
 
     fn send_binary<'a>(
@@ -1956,5 +1969,564 @@ fn ws_client_five_sample_median_filtering() {
         }
 
         client.shutdown();
+    });
+}
+
+struct CountingSystemProxy {
+    resolve_calls: AtomicUsize,
+    fingerprint: std::sync::atomic::AtomicU64,
+}
+
+impl CountingSystemProxy {
+    fn new(fingerprint: u64) -> Self {
+        Self {
+            resolve_calls: AtomicUsize::new(0),
+            fingerprint: std::sync::atomic::AtomicU64::new(fingerprint),
+        }
+    }
+
+    fn resolve_calls(&self) -> usize {
+        self.resolve_calls.load(Ordering::SeqCst)
+    }
+
+    fn set_fingerprint(&self, value: u64) {
+        self.fingerprint.store(value, Ordering::SeqCst);
+    }
+}
+
+impl SystemProxyProvider for CountingSystemProxy {
+    fn resolve(&self, _target: &Url) -> Result<ResolvedProxy, TransportError> {
+        self.resolve_calls.fetch_add(1, Ordering::SeqCst);
+        Ok(ResolvedProxy::Direct)
+    }
+
+    fn fingerprint(&self) -> u64 {
+        self.fingerprint.load(Ordering::SeqCst)
+    }
+}
+
+#[test]
+fn ws_client_proxy_isolation_system_route_zero_extra_os_lookups() {
+    test_rt().block_on(async {
+        let server = FakeKytrixServer::start(test_handle()).await;
+        let system_provider = Arc::new(CountingSystemProxy::new(1));
+        let initial_table = ProxyTable::default().with_default(ProxyRule::System);
+        let transport = Arc::new(TransportHub::with_system_proxy(
+            TransportPolicy {
+                allow_plaintext: true,
+                extra_root_certificates: Vec::new(),
+                user_agent: SmolStr::new_static("KytrixIsolationTest/0.1"),
+            },
+            initial_table.clone(),
+            Arc::clone(&system_provider) as Arc<dyn SystemProxyProvider>,
+        ));
+        let secrets: Arc<dyn SecretStore> = Arc::new(InMemorySecretStore::new());
+        let auth = Arc::new(AuthClient::new(
+            server.endpoints(),
+            Arc::clone(&transport),
+            secrets,
+            test_handle(),
+        ));
+        sign_in(&auth).await;
+
+        let client = KytrixClient::new(
+            Arc::clone(&auth),
+            Arc::clone(&transport),
+            server.endpoints(),
+            test_handle(),
+        );
+        let mut news_stream = client.subscribe_news().await.expect("sub news");
+        assert_eq!(server.ws_connection_count(), 1);
+
+        let resolve_calls_after_connect = system_provider.resolve_calls();
+        assert!(resolve_calls_after_connect >= 1);
+
+        transport.router().update_table(
+            initial_table
+                .clone()
+                .with_override(RouteKey::new_static("venue:binance"), ProxyRule::Direct),
+        );
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        let _ = client
+            .fetch_pentagon_pizza()
+            .await
+            .expect("unrelated route switch to Direct keeps connection alive");
+        assert_eq!(system_provider.resolve_calls(), resolve_calls_after_connect);
+        assert_eq!(server.ws_connection_count(), 1);
+
+        transport
+            .router()
+            .update_table(initial_table.clone().with_override(
+                RouteKey::new_static("venue:binance"),
+                ProxyRule::Http(ProxyEndpoint {
+                    host: SmolStr::new_static("127.0.0.1"),
+                    port: 9998,
+                    auth: None,
+                }),
+            ));
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        let _ = client
+            .fetch_pentagon_pizza()
+            .await
+            .expect("unrelated route switch to Http keeps connection alive");
+        assert_eq!(system_provider.resolve_calls(), resolve_calls_after_connect);
+        assert_eq!(server.ws_connection_count(), 1);
+
+        server.push_server_message(proto::ServerMessage {
+            message: Some(proto::server_message::Message::Event(proto::Event {
+                event: Some(proto::event::Event::News(proto::types::v1::News {
+                    kind: proto::types::v1::NewsKind::Crypto as i32,
+                    title: None,
+                    content: "isolated-live".to_owned(),
+                    timestamp: 1001,
+                })),
+            })),
+        });
+        assert_eq!(
+            next_item(&mut news_stream).await.content.as_str(),
+            "isolated-live"
+        );
+
+        system_provider.set_fingerprint(2);
+        assert!(transport.router().refresh_system_proxy());
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        let _ = client
+            .fetch_pentagon_pizza()
+            .await
+            .expect("System MetadataUpdated with identical proxy keeps connection alive");
+        let resolve_calls_after_os_refresh = system_provider.resolve_calls();
+        assert!(resolve_calls_after_os_refresh > resolve_calls_after_connect);
+        assert_eq!(server.ws_connection_count(), 1);
+
+        transport.router().update_table(
+            initial_table
+                .clone()
+                .with_override(RouteKey::new_static("venue:binance"), ProxyRule::Direct)
+                .with_override(ROUTE_KEY_KYTRIX, ProxyRule::Direct),
+        );
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        let _ = client
+            .fetch_pentagon_pizza()
+            .await
+            .expect("MetadataUpdated from System->Direct keeps connection alive");
+        assert_eq!(
+            system_provider.resolve_calls(),
+            resolve_calls_after_os_refresh
+        );
+        assert_eq!(server.ws_connection_count(), 1);
+
+        system_provider.set_fingerprint(3);
+        assert!(transport.router().refresh_system_proxy());
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        let _ = client
+            .fetch_pentagon_pizza()
+            .await
+            .expect("Direct override ignores OS proxy refresh");
+        assert_eq!(
+            system_provider.resolve_calls(),
+            resolve_calls_after_os_refresh
+        );
+        assert_eq!(server.ws_connection_count(), 1);
+
+        transport
+            .router()
+            .update_table(initial_table.clone().with_override(
+                ROUTE_KEY_KYTRIX,
+                ProxyRule::Http(ProxyEndpoint {
+                    host: SmolStr::new_static("127.0.0.1"),
+                    port: 9999,
+                    auth: None,
+                }),
+            ));
+        assert_eq!(
+            wait_for_close_reason(&mut news_stream).await,
+            StreamCloseReason::RouteChanged
+        );
+        assert_eq!(server.ws_connection_count(), 1);
+
+        transport.router().update_table(initial_table);
+        tokio::time::sleep(Duration::from_millis(30)).await;
+
+        client.shutdown();
+    });
+}
+
+struct TrackingWsSocket {
+    route: ResolvedRoute,
+    closed: Arc<AtomicBool>,
+    incoming_rx: mpsc::UnboundedReceiver<WsMessage>,
+}
+
+impl WsSocket for TrackingWsSocket {
+    fn resolved_route(&self) -> ResolvedRoute {
+        self.route.clone()
+    }
+
+    fn send_binary<'a>(
+        &'a mut self,
+        data: Bytes,
+        _cancel: &'a CancellationToken,
+    ) -> BoxFuture<'a, Result<(), TransportError>> {
+        let _ = data;
+        Box::pin(async { Ok(()) })
+    }
+
+    fn send_ping<'a>(
+        &'a mut self,
+        _payload: Bytes,
+        _cancel: &'a CancellationToken,
+    ) -> BoxFuture<'a, Result<(), TransportError>> {
+        Box::pin(async { Ok(()) })
+    }
+
+    fn recv<'a>(
+        &'a mut self,
+        _cancel: &'a CancellationToken,
+    ) -> BoxFuture<'a, Result<Option<WsMessage>, TransportError>> {
+        Box::pin(async move { Ok(self.incoming_rx.recv().await) })
+    }
+
+    fn close(self: Box<Self>) -> BoxFuture<'static, ()> {
+        let closed = Arc::clone(&self.closed);
+        Box::pin(async move {
+            closed.store(true, Ordering::SeqCst);
+        })
+    }
+}
+
+struct AutoReplyTrackingWsSocket {
+    route: ResolvedRoute,
+    closed: Arc<AtomicBool>,
+    incoming_tx: mpsc::UnboundedSender<WsMessage>,
+    incoming_rx: mpsc::UnboundedReceiver<WsMessage>,
+}
+
+impl WsSocket for AutoReplyTrackingWsSocket {
+    fn resolved_route(&self) -> ResolvedRoute {
+        self.route.clone()
+    }
+
+    fn send_binary<'a>(
+        &'a mut self,
+        data: Bytes,
+        _cancel: &'a CancellationToken,
+    ) -> BoxFuture<'a, Result<(), TransportError>> {
+        let incoming_tx = self.incoming_tx.clone();
+        Box::pin(async move {
+            if let Ok(req) = proto::Request::decode(data.as_ref()) {
+                let id = req.id;
+                if let WsAction::Reply(payload) = default_ws_action(req) {
+                    let msg = proto::ServerMessage {
+                        message: Some(proto::server_message::Message::Response(proto::Response {
+                            id,
+                            response: Some(payload),
+                        })),
+                    };
+                    let _ = incoming_tx.send(WsMessage::Binary(Bytes::from(msg.encode_to_vec())));
+                }
+            }
+            Ok(())
+        })
+    }
+
+    fn send_ping<'a>(
+        &'a mut self,
+        _payload: Bytes,
+        _cancel: &'a CancellationToken,
+    ) -> BoxFuture<'a, Result<(), TransportError>> {
+        Box::pin(async { Ok(()) })
+    }
+
+    fn recv<'a>(
+        &'a mut self,
+        _cancel: &'a CancellationToken,
+    ) -> BoxFuture<'a, Result<Option<WsMessage>, TransportError>> {
+        Box::pin(async move { Ok(self.incoming_rx.recv().await) })
+    }
+
+    fn close(self: Box<Self>) -> BoxFuture<'static, ()> {
+        let closed = Arc::clone(&self.closed);
+        Box::pin(async move {
+            closed.store(true, Ordering::SeqCst);
+        })
+    }
+}
+
+#[test]
+fn ws_client_inflight_dial_abort_and_post_dial_route_race() {
+    test_rt().block_on(async {
+        let server = FakeKytrixServer::start(test_handle()).await;
+        let system_provider = Arc::new(CountingSystemProxy::new(1));
+        let initial_table = ProxyTable::default().with_default(ProxyRule::System);
+        let transport = Arc::new(TransportHub::with_system_proxy(
+            TransportPolicy {
+                allow_plaintext: true,
+                extra_root_certificates: Vec::new(),
+                user_agent: SmolStr::new_static("KytrixDialRaceTest/0.1"),
+            },
+            initial_table.clone(),
+            Arc::clone(&system_provider) as Arc<dyn SystemProxyProvider>,
+        ));
+        let secrets: Arc<dyn SecretStore> = Arc::new(InMemorySecretStore::new());
+        let auth = Arc::new(AuthClient::new(
+            server.endpoints(),
+            Arc::clone(&transport),
+            secrets,
+            test_handle(),
+        ));
+        sign_in(&auth).await;
+
+        let attempt = Arc::new(AtomicUsize::new(0));
+        let dial_started = Arc::new(Notify::new());
+        let dial_aborted = Arc::new(AtomicBool::new(false));
+        let dial_aborted_notify = Arc::new(Notify::new());
+        let (first_tx_slot, mut first_tx_rx) =
+            mpsc::unbounded_channel::<mpsc::UnboundedSender<WsMessage>>();
+
+        let connector: crate::ws::session::WsConnectFn = {
+            let transport = Arc::clone(&transport);
+            let attempt = Arc::clone(&attempt);
+            let dial_started = Arc::clone(&dial_started);
+            let dial_aborted = Arc::clone(&dial_aborted);
+            let dial_aborted_notify = Arc::clone(&dial_aborted_notify);
+            Arc::new(move |url, _headers, cancel| {
+                let transport = Arc::clone(&transport);
+                let attempt = Arc::clone(&attempt);
+                let dial_started = Arc::clone(&dial_started);
+                let dial_aborted = Arc::clone(&dial_aborted);
+                let dial_aborted_notify = Arc::clone(&dial_aborted_notify);
+                let first_tx_slot = first_tx_slot.clone();
+                Box::pin(async move {
+                    let n = attempt.fetch_add(1, Ordering::SeqCst);
+                    if n == 0 {
+                        let route = transport
+                            .router()
+                            .resolve(&ROUTE_KEY_KYTRIX, &url)
+                            .expect("initial route");
+                        let (incoming_tx, incoming_rx) = mpsc::unbounded_channel();
+                        let _ = first_tx_slot.send(incoming_tx.clone());
+                        Ok(Box::new(AutoReplyTrackingWsSocket {
+                            route,
+                            closed: Arc::new(AtomicBool::new(false)),
+                            incoming_tx,
+                            incoming_rx,
+                        }) as Box<dyn WsSocket>)
+                    } else {
+                        struct DialAbortGuard {
+                            cancel: CancellationToken,
+                            aborted: Arc<AtomicBool>,
+                            notify: Arc<Notify>,
+                        }
+
+                        impl Drop for DialAbortGuard {
+                            fn drop(&mut self) {
+                                if self.cancel.is_cancelled() {
+                                    self.aborted.store(true, Ordering::SeqCst);
+                                    self.notify.notify_one();
+                                }
+                            }
+                        }
+
+                        let _guard = DialAbortGuard {
+                            cancel: cancel.clone(),
+                            aborted: Arc::clone(&dial_aborted),
+                            notify: Arc::clone(&dial_aborted_notify),
+                        };
+                        dial_started.notify_one();
+                        cancel.cancelled().await;
+                        Err(TransportError::Cancelled)
+                    }
+                })
+            })
+        };
+
+        let client = KytrixClient::with_connector(
+            Arc::clone(&auth),
+            Arc::clone(&transport),
+            server.endpoints(),
+            test_handle(),
+            KytrixClientConfig {
+                ping_interval: Duration::from_secs(60),
+                pong_timeout: Duration::from_secs(5),
+                reconnect_base: Duration::from_millis(20),
+                reconnect_max: Duration::from_millis(40),
+                ..KytrixClientConfig::default()
+            },
+            Arc::new(|| 1_700_000_000i64),
+            connector,
+        );
+
+        let mut news = client.subscribe_news().await.expect("initial sub news");
+        let first_tx = tokio::time::timeout(Duration::from_secs(1), first_tx_rx.recv())
+            .await
+            .expect("first tx timeout")
+            .expect("first tx");
+
+        let _ = first_tx.send(WsMessage::Close);
+        tokio::time::timeout(Duration::from_secs(2), dial_started.notified())
+            .await
+            .expect("stalled dial started");
+        assert!(!dial_aborted.load(Ordering::SeqCst));
+
+        let resolve_calls_before_unrelated = system_provider.resolve_calls();
+        transport.router().update_table(
+            initial_table
+                .clone()
+                .with_override(RouteKey::new_static("venue:binance"), ProxyRule::Direct),
+        );
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        assert!(!dial_aborted.load(Ordering::SeqCst));
+        assert_eq!(
+            system_provider.resolve_calls(),
+            resolve_calls_before_unrelated
+        );
+
+        transport.router().update_table(
+            initial_table
+                .clone()
+                .with_override(RouteKey::new_static("venue:binance"), ProxyRule::Direct)
+                .with_override(ROUTE_KEY_KYTRIX, ProxyRule::Direct),
+        );
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        assert!(!dial_aborted.load(Ordering::SeqCst));
+
+        transport
+            .router()
+            .update_table(initial_table.clone().with_override(
+                ROUTE_KEY_KYTRIX,
+                ProxyRule::Http(ProxyEndpoint {
+                    host: SmolStr::new_static("127.0.0.1"),
+                    port: 9999,
+                    auth: None,
+                }),
+            ));
+        tokio::time::timeout(Duration::from_secs(2), dial_aborted_notify.notified())
+            .await
+            .expect("stalled dial aborted on ROUTE_KEY_KYTRIX change");
+        assert!(dial_aborted.load(Ordering::SeqCst));
+        assert_eq!(
+            wait_for_close_reason(&mut news).await,
+            StreamCloseReason::RouteChanged
+        );
+        tokio::time::sleep(Duration::from_millis(60)).await;
+        assert_eq!(attempt.load(Ordering::SeqCst), 2);
+        client.shutdown();
+
+        transport.router().update_table(initial_table.clone());
+        let meta_closed = Arc::new(AtomicBool::new(false));
+        let stale_closed = Arc::new(AtomicBool::new(false));
+        let race_stage = Arc::new(AtomicUsize::new(0));
+        let race_connector: crate::ws::session::WsConnectFn = {
+            let transport = Arc::clone(&transport);
+            let initial_table = initial_table.clone();
+            let meta_closed = Arc::clone(&meta_closed);
+            let stale_closed = Arc::clone(&stale_closed);
+            let race_stage = Arc::clone(&race_stage);
+            Arc::new(move |url, _headers, _cancel| {
+                let transport = Arc::clone(&transport);
+                let initial_table = initial_table.clone();
+                let meta_closed = Arc::clone(&meta_closed);
+                let stale_closed = Arc::clone(&stale_closed);
+                let race_stage = Arc::clone(&race_stage);
+                Box::pin(async move {
+                    let stage = race_stage.fetch_add(1, Ordering::SeqCst);
+                    let route = transport
+                        .router()
+                        .resolve(&ROUTE_KEY_KYTRIX, &url)
+                        .expect("pre-commit route");
+                    let (incoming_tx, incoming_rx) = mpsc::unbounded_channel();
+                    if stage == 0 {
+                        transport.router().update_table(
+                            initial_table
+                                .clone()
+                                .with_override(ROUTE_KEY_KYTRIX, ProxyRule::Direct),
+                        );
+                        Ok(Box::new(AutoReplyTrackingWsSocket {
+                            route,
+                            closed: meta_closed,
+                            incoming_tx,
+                            incoming_rx,
+                        }) as Box<dyn WsSocket>)
+                    } else {
+                        transport
+                            .router()
+                            .update_table(initial_table.clone().with_override(
+                                ROUTE_KEY_KYTRIX,
+                                ProxyRule::Http(ProxyEndpoint {
+                                    host: SmolStr::new_static("127.0.0.1"),
+                                    port: 9997,
+                                    auth: None,
+                                }),
+                            ));
+                        Ok(Box::new(TrackingWsSocket {
+                            route,
+                            closed: stale_closed,
+                            incoming_rx,
+                        }) as Box<dyn WsSocket>)
+                    }
+                })
+            })
+        };
+
+        let meta_client = KytrixClient::with_connector(
+            Arc::clone(&auth),
+            Arc::clone(&transport),
+            server.endpoints(),
+            test_handle(),
+            KytrixClientConfig::default(),
+            Arc::new(|| 1_700_000_000i64),
+            Arc::clone(&race_connector),
+        );
+        let meta_stream = meta_client
+            .subscribe_news()
+            .await
+            .expect("post-dial MetadataUpdated commits socket");
+        assert!(!meta_closed.load(Ordering::SeqCst));
+        drop(meta_stream);
+        meta_client.shutdown();
+
+        transport.router().update_table(initial_table.clone());
+        let stale_client = KytrixClient::with_connector(
+            Arc::clone(&auth),
+            Arc::clone(&transport),
+            server.endpoints(),
+            test_handle(),
+            KytrixClientConfig::default(),
+            Arc::new(|| 1_700_000_000i64),
+            race_connector,
+        );
+        let err = match stale_client.subscribe_news().await {
+            Ok(_) => panic!("post-dial route change must reject stale socket"),
+            Err(err) => err,
+        };
+        assert_eq!(err, KytrixError::RouteChanged);
+        assert!(stale_closed.load(Ordering::SeqCst));
+        stale_client.shutdown();
+
+        let failing_transport = Arc::new(TransportHub::with_system_proxy(
+            TransportPolicy {
+                allow_plaintext: true,
+                extra_root_certificates: Vec::new(),
+                user_agent: SmolStr::new_static("KytrixFailingRouteTest/0.1"),
+            },
+            ProxyTable::default().with_default(ProxyRule::System),
+            Arc::new(FailingSystemProxy),
+        ));
+        let failing_client = KytrixClient::with_connector(
+            Arc::clone(&auth),
+            Arc::clone(&failing_transport),
+            server.endpoints(),
+            test_handle(),
+            KytrixClientConfig::default(),
+            Arc::new(|| 1_700_000_000i64),
+            Arc::new(|_, _, _| {
+                Box::pin(async { unreachable!("pre-dial resolve failure skips connector") })
+            }),
+        );
+        assert!(matches!(
+            failing_client.fetch_pentagon_pizza().await,
+            Err(KytrixError::Network { .. })
+        ));
+        failing_client.shutdown();
     });
 }

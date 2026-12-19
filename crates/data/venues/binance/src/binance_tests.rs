@@ -101,6 +101,7 @@ fn make_ctx(settings: VenueSettings, reconnect: ReconnectPolicy) -> VenueContext
     let (_, venues_config) = watch::channel(Arc::new(VenuesSnapshot {
         settings,
         generation: 1,
+        longbridge_credentials_generation: 1,
     }));
     VenueContext {
         runtime,

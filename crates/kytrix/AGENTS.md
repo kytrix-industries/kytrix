@@ -25,5 +25,5 @@
 ## 2. 工程、测试与审计门禁（遵循 `docs/testing/00-constitution.md`）
 
 * 零注释：所有 `.rs` 文件严禁任何注释。
-* 集成测试收拢为单一入口 `crates/kytrix/tests/integration/main.rs`（`8` 个测试模块 + `harness` 辅助模块，基于 `widget::headless::WidgetHarness`、`InMemoryKytrixHub`、`InMemoryMarketHub`），包含 `tests/integration/perf_invariants.rs` 中的 `6` 项零抖动结构性不变量；白盒单测位于 `src/brand_tests.rs` 与 `src/chrome/titlebar_tests.rs`。
+* 集成测试收拢为单一入口 `crates/kytrix/tests/integration/main.rs`（`8` 个测试模块 + `harness` 辅助模块，基于 `widget::headless::WidgetHarness`、`InMemoryKytrixHub`、`InMemoryMarketHub`），包含 `tests/integration/perf_invariants.rs` 中的 `8` 项零抖动结构性不变量；白盒单测位于 `src/brand_tests.rs` 与 `src/chrome/titlebar_tests.rs`。
 * 除根目录 `AGENTS.md` 全局验收标准外，验收必过 `cargo xtask audit`、`cargo test -p kytrix`、`cargo xtask perf-gate --package kytrix` 与 `cargo build -p kytrix --examples`。

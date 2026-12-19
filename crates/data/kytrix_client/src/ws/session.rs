@@ -30,7 +30,7 @@ use tokio_util::sync::CancellationToken;
 use transport::{
     error::TransportError,
     hub::TransportHub,
-    proxy::router::{ProxyTable, ResolvedProxy},
+    proxy::router::{ProxyRouterEvent, ResolvedRoute, RouteCheck},
     rtt::{WsRttAction, WsRttConfig, WsRttProber},
     ws::{WsMessage, WsStream},
 };
@@ -137,7 +137,7 @@ struct PendingReauth {
 }
 
 pub(crate) trait WsSocket: Send {
-    fn route_proxy(&self) -> ResolvedProxy;
+    fn resolved_route(&self) -> ResolvedRoute;
     fn send_binary<'a>(
         &'a mut self,
         data: Bytes,
@@ -156,8 +156,8 @@ pub(crate) trait WsSocket: Send {
 }
 
 impl WsSocket for WsStream {
-    fn route_proxy(&self) -> ResolvedProxy {
-        self.route().proxy.clone()
+    fn resolved_route(&self) -> ResolvedRoute {
+        self.route().clone()
     }
 
     fn send_binary<'a>(
@@ -221,7 +221,7 @@ pub(crate) fn default_ws_connector(transport: Arc<TransportHub>) -> WsConnectFn 
 struct LiveConnection {
     stream: Box<dyn WsSocket>,
     user_id: SmolStr,
-    route_proxy: ResolvedProxy,
+    route: ResolvedRoute,
     rtt_prober: WsRttProber,
     idle_deadline: Option<Instant>,
     active_topics: AHashSet<SubscriptionTopic>,
@@ -530,7 +530,7 @@ pub(crate) struct SessionActor {
     entitlements_tx: watch::Sender<Option<SessionEntitlements>>,
     ws_metrics_tx: watch::Sender<Option<WsConnectionMetrics>>,
     session_rx: watch::Receiver<AuthSessionState>,
-    proxy_rx: watch::Receiver<Arc<ProxyTable>>,
+    proxy_rx: watch::Receiver<ProxyRouterEvent>,
     cmd_tx: mpsc::WeakUnboundedSender<SessionCommand>,
     cmd_rx: mpsc::UnboundedReceiver<SessionCommand>,
     shutdown: CancellationToken,
@@ -676,17 +676,71 @@ impl SessionActor {
             HeaderValue::from_str(&proof).expect("valid ascii dpop header"),
         );
 
-        let stream = (self.connector)(
-            self.endpoints.ws_url.clone(),
-            headers,
-            self.shutdown.clone(),
-        )
-        .await
-        .map_err(map_transport_error)?;
+        let _ = self.proxy_rx.borrow_and_update();
+        let mut pre_dial_route = self
+            .transport
+            .router()
+            .resolve(&ROUTE_KEY_KYTRIX, &self.endpoints.ws_url)
+            .map_err(map_transport_error)?;
 
-        let route_proxy = stream.route_proxy();
+        let dial_cancel = self.shutdown.child_token();
+        let connect_fut =
+            (self.connector)(self.endpoints.ws_url.clone(), headers, dial_cancel.clone());
+        tokio::pin!(connect_fut);
+
+        let stream = loop {
+            tokio::select! {
+                biased;
+                _ = self.proxy_rx.changed() => {
+                    let _ = self.proxy_rx.borrow_and_update();
+                    match self.transport.router().check_route(
+                        &ROUTE_KEY_KYTRIX,
+                        &self.endpoints.ws_url,
+                        &pre_dial_route,
+                    ) {
+                        RouteCheck::Unchanged => {}
+                        RouteCheck::MetadataUpdated(next) => {
+                            pre_dial_route = next;
+                        }
+                        RouteCheck::Changed => {
+                            dial_cancel.cancel();
+                            self.disconnect_fatal(
+                                RpcFailure::Unknown(MutationUnknown::RouteChanged),
+                                StreamCloseReason::RouteChanged,
+                            )
+                            .await;
+                            return Err(KytrixError::RouteChanged);
+                        }
+                    }
+                }
+                res = &mut connect_fut => {
+                    break res.map_err(map_transport_error)?;
+                }
+            }
+        };
+
+        let mut route = stream.resolved_route();
         let _ = self.session_rx.borrow_and_update();
         let _ = self.proxy_rx.borrow_and_update();
+        match self
+            .transport
+            .router()
+            .check_route(&ROUTE_KEY_KYTRIX, &self.endpoints.ws_url, &route)
+        {
+            RouteCheck::Unchanged => {}
+            RouteCheck::MetadataUpdated(next) => {
+                route = next;
+            }
+            RouteCheck::Changed => {
+                stream.close().await;
+                self.disconnect_fatal(
+                    RpcFailure::Unknown(MutationUnknown::RouteChanged),
+                    StreamCloseReason::RouteChanged,
+                )
+                .await;
+                return Err(KytrixError::RouteChanged);
+            }
+        }
 
         let rtt_prober = WsRttProber::new(
             WsRttConfig::strict_cloud(self.config.ping_interval, self.config.pong_timeout),
@@ -696,7 +750,7 @@ impl SessionActor {
         self.ws = Some(LiveConnection {
             stream,
             user_id,
-            route_proxy,
+            route,
             rtt_prober,
             idle_deadline: None,
             active_topics: AHashSet::new(),
@@ -1114,23 +1168,25 @@ impl SessionActor {
 
     async fn on_proxy_table_changed(&mut self) {
         let _ = self.proxy_rx.borrow_and_update();
-        let Some(ws) = &self.ws else {
+        let Some(ws) = self.ws.as_mut() else {
             return;
         };
-        let resolved = self
-            .transport
-            .router()
-            .resolve(&ROUTE_KEY_KYTRIX, &self.endpoints.ws_url);
-        let route_changed = match resolved {
-            Ok(route) => route.proxy != ws.route_proxy,
-            Err(_) => true,
-        };
-        if route_changed {
-            self.disconnect_fatal(
-                RpcFailure::Unknown(MutationUnknown::RouteChanged),
-                StreamCloseReason::RouteChanged,
-            )
-            .await;
+        match self.transport.router().check_route(
+            &ROUTE_KEY_KYTRIX,
+            &self.endpoints.ws_url,
+            &ws.route,
+        ) {
+            RouteCheck::Unchanged => {}
+            RouteCheck::MetadataUpdated(next) => {
+                ws.route = next;
+            }
+            RouteCheck::Changed => {
+                self.disconnect_fatal(
+                    RpcFailure::Unknown(MutationUnknown::RouteChanged),
+                    StreamCloseReason::RouteChanged,
+                )
+                .await;
+            }
         }
     }
 
@@ -1352,6 +1408,7 @@ impl SessionActor {
                     self.subscribers
                         .close_all(StreamCloseReason::Authentication);
                 }
+                Err(KytrixError::RouteChanged) => {}
                 Err(_) => {
                     self.reconnect_attempt = self.reconnect_attempt.saturating_add(1);
                     let delay = compute_reconnect_delay(&self.config, self.reconnect_attempt);

@@ -13,7 +13,9 @@ use crate::{
     dns::LocalhostDnsResolver,
     error::TransportError,
     hub::{LifecycleBarrier, TransportPermit, TransportPolicy},
-    proxy::router::{ProxyRouter, ResolvedProxy, ResolvedRoute, RouteKey},
+    proxy::router::{
+        ProxyRouter, ResolvedProxy, ResolvedRoute, RouteKey, RoutePoolStatus, RouterState,
+    },
 };
 
 const MAX_POOLED_CLIENTS: usize = 64;
@@ -71,15 +73,23 @@ impl HttpProfile {
 
 #[derive(Clone, Eq, Hash, PartialEq)]
 struct PoolKey {
+    route_key: RouteKey,
     proxy: ResolvedProxy,
     profile: HttpProfile,
-    table_generation: u64,
+}
+
+struct PooledHttpClient {
+    client: Client,
+    route_generation: u64,
+    rule_is_system: bool,
+    system_generation: u64,
 }
 
 struct LruPool {
-    entries: AHashMap<PoolKey, Client>,
+    entries: AHashMap<PoolKey, PooledHttpClient>,
     order: VecDeque<PoolKey>,
     capacity: usize,
+    watermark: Option<Arc<RouterState>>,
 }
 
 impl LruPool {
@@ -88,28 +98,81 @@ impl LruPool {
             entries: AHashMap::with_capacity(capacity),
             order: VecDeque::with_capacity(capacity),
             capacity,
+            watermark: None,
         }
     }
 
     fn get(&self, key: &PoolKey) -> Option<Client> {
-        self.entries.get(key).cloned()
+        self.entries.get(key).map(|entry| entry.client.clone())
     }
 
-    fn insert(&mut self, key: PoolKey, client: Client) {
-        if self.entries.len() >= self.capacity
+    fn insert(&mut self, key: PoolKey, client: Client, route: &ResolvedRoute) {
+        if let Some(wm) = &self.watermark {
+            let min_gen = wm.route_generation_for(&key.route_key);
+            if route.route_generation < min_gen
+                || (route.rule_is_system && route.system_generation < wm.system_generation())
+            {
+                return;
+            }
+        }
+        if self.entries.contains_key(&key) {
+            self.order.retain(|existing| existing != &key);
+        } else if self.entries.len() >= self.capacity
             && let Some(evicted) = self.order.pop_front()
         {
             self.entries.remove(&evicted);
         }
         self.order.push_back(key.clone());
-        self.entries.insert(key, client);
+        self.entries.insert(
+            key,
+            PooledHttpClient {
+                client,
+                route_generation: route.route_generation,
+                rule_is_system: route.rule_is_system,
+                system_generation: route.system_generation,
+            },
+        );
     }
 
-    fn evict_stale(&mut self, current_generation: u64) {
-        self.order
-            .retain(|k| k.table_generation >= current_generation);
-        self.entries
-            .retain(|k, _| k.table_generation >= current_generation);
+    fn evict_stale(&mut self, router: &ProxyRouter) {
+        let current = router.snapshot();
+        if self.watermark.as_ref().is_some_and(|prev| {
+            (prev.table_generation(), prev.system_generation())
+                >= (current.table_generation(), current.system_generation())
+        }) {
+            return;
+        }
+        self.watermark = Some(Arc::clone(&current));
+
+        let mut removed = false;
+        self.entries.retain(|key, entry| {
+            match current.check_pool_entry(
+                &key.route_key,
+                &key.proxy,
+                entry.route_generation,
+                entry.rule_is_system,
+                entry.system_generation,
+            ) {
+                RoutePoolStatus::Keep => true,
+                RoutePoolStatus::UpdateMetadata {
+                    route_generation,
+                    rule_is_system,
+                    system_generation,
+                } => {
+                    entry.route_generation = route_generation;
+                    entry.rule_is_system = rule_is_system;
+                    entry.system_generation = system_generation;
+                    true
+                }
+                RoutePoolStatus::Evict => {
+                    removed = true;
+                    false
+                }
+            }
+        });
+        if removed {
+            self.order.retain(|k| self.entries.contains_key(k));
+        }
     }
 }
 
@@ -138,25 +201,26 @@ impl HttpClientPool {
         self.pool.read().entries.is_empty()
     }
 
-    pub fn evict_stale(&self, current_generation: u64) {
-        self.pool.write().evict_stale(current_generation);
+    pub fn evict_stale(&self, router: &ProxyRouter) {
+        self.pool.write().evict_stale(router);
     }
 
     pub fn client(
         &self,
+        route_key: &RouteKey,
         route: &ResolvedRoute,
         profile: HttpProfile,
     ) -> Result<Client, TransportError> {
         let key = PoolKey {
+            route_key: route_key.clone(),
             proxy: route.proxy.clone(),
             profile,
-            table_generation: route.table_generation,
         };
         if let Some(existing) = self.pool.read().get(&key) {
             return Ok(existing);
         }
         let built = build_http_client(&self.policy, &route.proxy, profile)?;
-        self.pool.write().insert(key, built.clone());
+        self.pool.write().insert(key, built.clone(), route);
         Ok(built)
     }
 }
@@ -348,7 +412,9 @@ impl HttpExecutor {
         let combined = cancel.child_token();
         let hub_token = self.lifecycle.token();
         let route = self.router.resolve(&request.route_key, &request.url)?;
-        let client = self.pool.client(&route, request.profile)?;
+        let client = self
+            .pool
+            .client(&request.route_key, &route, request.profile)?;
 
         let mut req = client
             .request(request.method, request.url.clone())

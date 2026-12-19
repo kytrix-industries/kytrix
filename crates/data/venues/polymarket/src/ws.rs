@@ -504,7 +504,6 @@ async fn open_ws_stream(
         venue: VenueId::Polymarket,
         scope: SmolStr::new_static(POLYMARKET_PREDICT),
         url: ws_url,
-        credential_generation: 0,
     };
     let session = ctx
         .ws_pool

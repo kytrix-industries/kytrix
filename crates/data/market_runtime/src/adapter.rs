@@ -1,7 +1,12 @@
 use std::sync::Arc;
 
 use config::{hub::VenuesSnapshot, secret::SecretStore};
-use data_core::{address::EvmAddress, download::BoxFuture, stream::DataStream, time::UnixMillis};
+use data_core::{
+    address::EvmAddress,
+    download::BoxFuture,
+    stream::{DataStream, StreamCloseReason},
+    time::UnixMillis,
+};
 use market_model::{
     error::MarketError,
     hyperliquid::{
@@ -67,6 +72,12 @@ pub trait VenueAdapter: Send + Sync {
     ) -> BoxFuture<'a, Result<LoadedCatalog, MarketError>>;
 
     fn disconnect(&self);
+
+    fn on_proxy_changed(&self, _ctx: &VenueContext) -> bool {
+        false
+    }
+
+    fn on_venue_config_changed(&self, _ctx: &VenueContext, _reason: StreamCloseReason) {}
 
     fn supported_timeframes(&self, route: &VenueRoute) -> Result<Vec<TimeFrame>, MarketError>;
     fn supported_adjustments(&self, route: &VenueRoute) -> Result<Vec<Adjustment>, MarketError>;

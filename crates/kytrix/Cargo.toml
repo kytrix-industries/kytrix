@@ -65,8 +65,16 @@ local_ai = { workspace = true, optional = true }
 embed-resource = { workspace = true }
 
 [dev-dependencies]
+futures = { workspace = true }
+http = { workspace = true }
+hyper = { workspace = true, features = ["http1", "server"] }
+hyper-util = { workspace = true, features = ["tokio"] }
+kytrix_proto = { workspace = true }
+longbridge-proto = { workspace = true }
+prost = { workspace = true }
 serde_json = { workspace = true }
 tempfile = { workspace = true }
+yawc = { workspace = true, features = ["reqwest"] }
 
 [[bench]]
 name = "perf_gate"

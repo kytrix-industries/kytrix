@@ -121,7 +121,7 @@ pub(super) fn apply_action(
                             Ok(())
                         })
                         .map_err(|err| SmolStr::new(err.to_string()))?;
-                    config.bump_venue_credentials();
+                    config.bump_longbridge_credentials();
                     Ok(())
                 }
                 .await;

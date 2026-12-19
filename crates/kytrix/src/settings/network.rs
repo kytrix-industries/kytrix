@@ -421,6 +421,7 @@ pub(super) fn apply_action(
             let tx = async_tx.clone();
             ctx.services.runtime.spawn(async move {
                 let outcome: Result<(), SmolStr> = async {
+                    let has_password_to_store = password_to_store.is_some();
                     if let Some(pw) = password_to_store {
                         secrets
                             .set(&SecretKey::ProxyPassword(name.clone()), pw)
@@ -434,7 +435,8 @@ pub(super) fn apply_action(
                     }
 
                     let rename_from = old_name.filter(|prev| prev != &name);
-                    config
+                    let prev_network = config.current().network.clone();
+                    let updated = config
                         .update(|c| {
                             c.network.upsert_proxy(name.clone(), entry)?;
                             if let Some(prev) = &rename_from {
@@ -460,6 +462,9 @@ pub(super) fn apply_action(
 
                     if let Some(prev) = rename_from {
                         let _ = secrets.delete(&SecretKey::ProxyPassword(prev)).await;
+                    }
+                    if has_password_to_store && updated.network == prev_network {
+                        config.bump_network_secrets();
                     }
                     Ok(())
                 }

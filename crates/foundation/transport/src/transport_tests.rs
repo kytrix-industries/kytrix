@@ -2,7 +2,7 @@ use std::{
     net::{Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV4, SocketAddrV6},
     sync::{
         Arc,
-        atomic::{AtomicBool, AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
     },
     time::Duration,
 };
@@ -41,8 +41,9 @@ use crate::{
             parse_pac_result, parse_proxy_url, parse_winhttp_proxy_list, should_bypass,
         },
         router::{
-            DefaultSystemProxy, ProxyAuth, ProxyEndpoint, ProxyRouter, ProxyRule, ProxyTable,
-            ResolvedProxy, RouteKey, Socks5Endpoint, SystemProxyProvider,
+            DefaultSystemProxy, ProxyAuth, ProxyEndpoint, ProxyRouter, ProxyRouterEvent, ProxyRule,
+            ProxyTable, ResolvedProxy, ResolvedRoute, RouteCheck, RouteKey, Socks5Endpoint,
+            SystemProxyProvider,
         },
     },
     ws::{WsClientPool, WsMessage, build_ws_client, decode_frame, validate_ws_scheme},
@@ -975,12 +976,11 @@ fn proxy_router_lock_free_table_swaps_and_pools() {
         resolve_dns_at_remote: true,
     };
 
-    let mut table = ProxyTable::default()
+    let table = ProxyTable::default()
         .with_default(ProxyRule::System)
         .with_override(k1.clone(), ProxyRule::Http(http_ep.clone()))
         .with_override(k2.clone(), ProxyRule::Socks5(socks_ep.clone()))
         .with_override(RouteKey::new_static("direct"), ProxyRule::Direct);
-    table.generation = 0;
 
     let sys = Arc::new(FakeSystemProxy {
         result: Ok(ResolvedProxy::Direct),
@@ -991,18 +991,42 @@ fn proxy_router_lock_free_table_swaps_and_pools() {
         Arc::clone(&sys) as Arc<dyn SystemProxyProvider>,
     ));
     let rx = router.subscribe();
-    assert_eq!(router.current_table().generation, 1);
-    assert_eq!(rx.borrow().generation, 1);
+    assert_eq!(
+        router.current_event(),
+        ProxyRouterEvent {
+            table_generation: 1,
+            system_generation: 1,
+        }
+    );
+    assert_eq!(
+        *rx.borrow(),
+        ProxyRouterEvent {
+            table_generation: 1,
+            system_generation: 1,
+        }
+    );
+    assert!(router.current_table().uses_system());
 
     let url = Url::parse("https://example.com").unwrap();
     let r_sys = router
         .resolve(&RouteKey::new_static("other"), &url)
         .unwrap();
     assert_eq!(r_sys.os_fingerprint, 77);
+    assert!(r_sys.rule_is_system);
+    assert_eq!(r_sys.route_generation, 1);
+    assert_eq!(r_sys.system_generation, 1);
     assert_eq!(router.os_fingerprint(), 77);
     sys.fp.store(88, Ordering::Relaxed);
     assert_eq!(router.os_fingerprint(), 77);
-    assert_eq!(router.refresh_os_fingerprint(), 88);
+    assert!(router.refresh_system_proxy());
+    assert_eq!(router.os_fingerprint(), 88);
+    assert_eq!(
+        router.current_event(),
+        ProxyRouterEvent {
+            table_generation: 1,
+            system_generation: 2,
+        }
+    );
 
     let err_router = ProxyRouter::new(
         table,
@@ -1042,8 +1066,8 @@ fn proxy_router_lock_free_table_swaps_and_pools() {
             sb.wait();
             loop {
                 let resolved = r.resolve(&rk, &u).unwrap();
-                assert!(resolved.table_generation >= last_gen);
-                last_gen = resolved.table_generation;
+                assert!(resolved.route_generation >= last_gen);
+                last_gen = resolved.route_generation;
                 assert!(matches!(
                     resolved.proxy,
                     ResolvedProxy::Direct | ResolvedProxy::Http(_) | ResolvedProxy::Socks5(_)
@@ -1064,30 +1088,52 @@ fn proxy_router_lock_free_table_swaps_and_pools() {
             1 => ProxyRule::Http(http_ep.clone()),
             _ => ProxyRule::Socks5(socks_ep.clone()),
         };
-        let next_gen = router.update_table(ProxyTable::default().with_default(next_rule));
-        assert_eq!(next_gen, (step + 2) as u64);
+        let outcome = router.update_table(ProxyTable::default().with_default(next_rule));
+        assert!(outcome.changed);
+        assert_eq!(outcome.table_generation, (step + 2) as u64);
     }
     done.store(true, Ordering::Release);
     for handle in readers {
         let seen = handle.join().unwrap();
         assert!(seen >= 1);
     }
-    assert_eq!(rx.borrow().generation, 121);
+    assert_eq!(rx.borrow().table_generation, 121);
+
+    let k_dir = RouteKey::new_static("direct");
+    let pool_router = ProxyRouter::new(
+        ProxyTable::default()
+            .with_override(k_dir.clone(), ProxyRule::Direct)
+            .with_override(k1.clone(), ProxyRule::Http(http_ep.clone()))
+            .with_override(k2.clone(), ProxyRule::Socks5(socks_ep)),
+        Arc::clone(&sys) as Arc<dyn SystemProxyProvider>,
+    );
+    let p_dir = pool_router.resolve(&k_dir, &url).unwrap();
+    let p_http = pool_router.resolve(&k1, &url).unwrap();
+    let p_s5 = pool_router.resolve(&k2, &url).unwrap();
 
     let policy = TransportPolicy::default();
     assert!(!policy.allow_plaintext);
     let http_pool = HttpClientPool::with_capacity(policy.clone(), 0);
     assert!(http_pool.is_empty());
-    let _c1 = http_pool.client(&r_dir, HttpProfile::api()).unwrap();
-    assert_eq!(http_pool.len(), 1);
-    let _c1_hit = http_pool.client(&r_dir, HttpProfile::api()).unwrap();
-    let _c2 = http_pool.client(&r_http, HttpProfile::media()).unwrap();
-    assert_eq!(http_pool.len(), 1);
-    let _c2_reinsert = http_pool.client(&r_http, HttpProfile::metadata()).unwrap();
-    let _c3 = http_pool
-        .client(&r_s5, HttpProfile::download(1024))
+    let _c1 = http_pool
+        .client(&k_dir, &p_dir, HttpProfile::api())
         .unwrap();
-    http_pool.evict_stale(99);
+    assert_eq!(http_pool.len(), 1);
+    let _c1_hit = http_pool
+        .client(&k_dir, &p_dir, HttpProfile::api())
+        .unwrap();
+    let _c2 = http_pool
+        .client(&k1, &p_http, HttpProfile::media())
+        .unwrap();
+    assert_eq!(http_pool.len(), 1);
+    let _c2_reinsert = http_pool
+        .client(&k1, &p_http, HttpProfile::metadata())
+        .unwrap();
+    let _c3 = http_pool
+        .client(&k2, &p_s5, HttpProfile::download(1024))
+        .unwrap();
+    pool_router.update_table(ProxyTable::default());
+    http_pool.evict_stale(&pool_router);
     assert!(http_pool.is_empty());
 
     let bad_cert_policy = TransportPolicy {
@@ -1132,14 +1178,24 @@ fn proxy_router_lock_free_table_swaps_and_pools() {
         Err(TransportError::InvalidProxy { .. })
     ));
 
+    let ws_pool_router = ProxyRouter::new(
+        ProxyTable::default()
+            .with_override(k_dir.clone(), ProxyRule::Direct)
+            .with_override(k1.clone(), ProxyRule::Http(http_ep)),
+        Arc::clone(&sys) as Arc<dyn SystemProxyProvider>,
+    );
+    let w_dir_r = ws_pool_router.resolve(&k_dir, &url).unwrap();
+    let w_http_r = ws_pool_router.resolve(&k1, &url).unwrap();
+
     let ws_pool = WsClientPool::with_capacity(policy, 0);
     assert!(ws_pool.is_empty());
-    let _w1 = ws_pool.client(&r_dir).unwrap();
+    let _w1 = ws_pool.client(&k_dir, &w_dir_r).unwrap();
     assert_eq!(ws_pool.len(), 1);
-    let _w1_hit = ws_pool.client(&r_dir).unwrap();
-    let _w2 = ws_pool.client(&r_http).unwrap();
+    let _w1_hit = ws_pool.client(&k_dir, &w_dir_r).unwrap();
+    let _w2 = ws_pool.client(&k1, &w_http_r).unwrap();
     assert_eq!(ws_pool.len(), 1);
-    ws_pool.evict_stale(99);
+    ws_pool_router.update_table(ProxyTable::default());
+    ws_pool.evict_stale(&ws_pool_router);
     assert!(ws_pool.is_empty());
 
     assert!(validate_ws_scheme(&Url::parse("wss://a.com").unwrap(), false).is_ok());
@@ -1462,7 +1518,13 @@ async fn http_executor_streaming_limits_redirects_and_faults() {
     assert!(hub.ws_pool().is_empty());
 
     let hub_default = TransportHub::new(policy.clone());
-    assert_eq!(hub_default.router().current_table().generation, 1);
+    assert_eq!(
+        hub_default.router().current_event(),
+        ProxyRouterEvent {
+            table_generation: 1,
+            system_generation: 1,
+        }
+    );
 
     let exec = hub.http();
     let route = RouteKey::new_static("test");
@@ -2438,7 +2500,7 @@ proptest! {
         let fqdn = format!("{}.{tld}{suffix}", labels.join("."));
         prop_assert!(is_localhost_domain(&fqdn));
 
-        let non_local = format!("{}.example{suffix}", labels.join("."));
+            let non_local = format!("{}.example{suffix}", labels.join("."));
         prop_assert!(!is_localhost_domain(&non_local));
 
         let empty_label = format!("{}..{tld}", labels.join("."));
@@ -2559,4 +2621,698 @@ proptest! {
             })
         );
     }
+}
+
+struct CountingSystemProxy {
+    state: parking_lot::Mutex<Result<ResolvedProxy, TransportError>>,
+    fp: AtomicU64,
+    resolve_calls: AtomicUsize,
+    fingerprint_calls: AtomicUsize,
+}
+
+impl CountingSystemProxy {
+    fn new(initial: Result<ResolvedProxy, TransportError>, fp: u64) -> Self {
+        Self {
+            state: parking_lot::Mutex::new(initial),
+            fp: AtomicU64::new(fp),
+            resolve_calls: AtomicUsize::new(0),
+            fingerprint_calls: AtomicUsize::new(0),
+        }
+    }
+
+    fn counts(&self) -> (usize, usize) {
+        (
+            self.resolve_calls.load(Ordering::Acquire),
+            self.fingerprint_calls.load(Ordering::Acquire),
+        )
+    }
+}
+
+impl SystemProxyProvider for CountingSystemProxy {
+    fn resolve(&self, _target: &Url) -> Result<ResolvedProxy, TransportError> {
+        self.resolve_calls.fetch_add(1, Ordering::AcqRel);
+        self.state.lock().clone()
+    }
+
+    fn fingerprint(&self) -> u64 {
+        self.fingerprint_calls.fetch_add(1, Ordering::AcqRel);
+        self.fp.load(Ordering::Acquire)
+    }
+}
+
+#[test]
+fn proxy_router_per_route_isolation_and_zero_os_fast_path() {
+    let k_okx = RouteKey::new_static("venue:okx");
+    let k_binance = RouteKey::new_static("venue:binance");
+    let k_direct = RouteKey::new_static("venue:direct");
+    let k_http = RouteKey::new_static("venue:http");
+    let k_s5 = RouteKey::new_static("venue:s5");
+
+    let http_ep = ProxyEndpoint {
+        host: SmolStr::new_static("127.0.0.1"),
+        port: 8080,
+        auth: None,
+    };
+    let s5_ep = Socks5Endpoint {
+        host: SmolStr::new_static("127.0.0.1"),
+        port: 1080,
+        auth: None,
+        resolve_dns_at_remote: true,
+    };
+
+    assert!(!ProxyTable::default().uses_system());
+    assert!(
+        ProxyTable::default()
+            .with_default(ProxyRule::System)
+            .uses_system()
+    );
+    assert!(
+        ProxyTable::default()
+            .with_override(k_okx.clone(), ProxyRule::System)
+            .uses_system()
+    );
+
+    let sys = Arc::new(CountingSystemProxy::new(Ok(ResolvedProxy::Direct), 10));
+    let initial = ProxyTable::default()
+        .with_override(k_okx.clone(), ProxyRule::System)
+        .with_override(k_binance.clone(), ProxyRule::System)
+        .with_override(k_direct.clone(), ProxyRule::Direct)
+        .with_override(k_http.clone(), ProxyRule::Http(http_ep.clone()))
+        .with_override(k_s5.clone(), ProxyRule::Socks5(s5_ep));
+    let router = ProxyRouter::new(
+        initial.clone(),
+        Arc::clone(&sys) as Arc<dyn SystemProxyProvider>,
+    );
+    let mut rx = router.subscribe();
+    let url = Url::parse("https://example.com/ws").unwrap();
+
+    let active_okx = router.resolve(&k_okx, &url).unwrap();
+    let active_binance = router.resolve(&k_binance, &url).unwrap();
+    let active_direct = router.resolve(&k_direct, &url).unwrap();
+    let active_http = router.resolve(&k_http, &url).unwrap();
+    let active_s5 = router.resolve(&k_s5, &url).unwrap();
+    assert_eq!(sys.counts(), (2, 1));
+
+    let noop = router.update_table(initial.clone());
+    assert!(!noop.changed);
+    assert!(!noop.default_changed);
+    assert!(noop.changed_routes.is_empty());
+    assert_eq!(noop.table_generation, 1);
+    assert!(!rx.has_changed().unwrap());
+
+    let mut next = initial;
+    next.overrides.insert(k_binance.clone(), ProxyRule::Direct);
+    let out1 = router.update_table(next);
+    assert!(out1.changed);
+    assert!(!out1.default_changed);
+    assert_eq!(out1.table_generation, 2);
+    assert_eq!(
+        out1.changed_routes.as_ref(),
+        std::slice::from_ref(&k_binance)
+    );
+    assert!(rx.has_changed().unwrap());
+    let _ = rx.borrow_and_update();
+
+    let before = sys.counts();
+    assert_eq!(
+        router.check_route(&k_okx, &url, &active_okx),
+        RouteCheck::Unchanged
+    );
+    assert_eq!(
+        router.check_route(&k_direct, &url, &active_direct),
+        RouteCheck::Unchanged
+    );
+    assert_eq!(
+        router.check_route(&k_http, &url, &active_http),
+        RouteCheck::Unchanged
+    );
+    assert_eq!(
+        router.check_route(&k_s5, &url, &active_s5),
+        RouteCheck::Unchanged
+    );
+    assert_eq!(sys.counts(), before);
+
+    let binance_check = router.check_route(&k_binance, &url, &active_binance);
+    let RouteCheck::MetadataUpdated(active_binance) = binance_check else {
+        panic!("expected MetadataUpdated for System->Direct with same proxy");
+    };
+    assert!(!active_binance.rule_is_system);
+    assert_eq!(active_binance.route_generation, 2);
+
+    assert!(!router.refresh_system_proxy());
+    assert!(!rx.has_changed().unwrap());
+
+    sys.fp.store(20, Ordering::Release);
+    assert!(router.refresh_system_proxy());
+    assert!(rx.has_changed().unwrap());
+    let _ = rx.borrow_and_update();
+
+    let before_direct = sys.counts();
+    assert_eq!(
+        router.check_route(&k_binance, &url, &active_binance),
+        RouteCheck::Unchanged
+    );
+    assert_eq!(
+        router.check_route(&k_direct, &url, &active_direct),
+        RouteCheck::Unchanged
+    );
+    assert_eq!(sys.counts(), before_direct);
+
+    let okx_meta = router.check_route(&k_okx, &url, &active_okx);
+    let RouteCheck::MetadataUpdated(active_okx) = okx_meta else {
+        panic!("expected MetadataUpdated when OS resolved proxy remains Direct");
+    };
+    assert_eq!(active_okx.system_generation, 2);
+
+    *sys.state.lock() = Ok(ResolvedProxy::Http(http_ep.clone()));
+    sys.fp.store(30, Ordering::Release);
+    assert!(router.refresh_system_proxy());
+    assert_eq!(
+        router.check_route(&k_okx, &url, &active_okx),
+        RouteCheck::Changed
+    );
+    let active_okx = router.resolve(&k_okx, &url).unwrap();
+    assert_eq!(active_okx.proxy, ResolvedProxy::Http(http_ep));
+
+    *sys.state.lock() = Err(TransportError::SystemProxy {
+        reason: SmolStr::new_static("down"),
+    });
+    sys.fp.store(40, Ordering::Release);
+    assert!(router.refresh_system_proxy());
+    assert_eq!(
+        router.check_route(&k_okx, &url, &active_okx),
+        RouteCheck::Changed
+    );
+
+    *sys.state.lock() = Ok(ResolvedProxy::Direct);
+    sys.fp.store(50, Ordering::Release);
+    router.expire_os_cache_for_test();
+    assert_eq!(router.os_fingerprint(), 50);
+    assert_eq!(router.current_event().system_generation, 5);
+    router.expire_os_cache_for_test();
+    assert_eq!(router.os_fingerprint(), 50);
+    assert_eq!(router.current_event().system_generation, 5);
+
+    let no_sys_sys = Arc::new(CountingSystemProxy::new(Ok(ResolvedProxy::Direct), 1));
+    let no_sys_router = ProxyRouter::new(
+        ProxyTable::default(),
+        Arc::clone(&no_sys_sys) as Arc<dyn SystemProxyProvider>,
+    );
+    let no_sys_rx = no_sys_router.subscribe();
+    assert!(!no_sys_router.refresh_system_proxy());
+    no_sys_sys.fp.store(2, Ordering::Release);
+    assert!(!no_sys_router.refresh_system_proxy());
+    assert!(!no_sys_rx.has_changed().unwrap());
+    assert_eq!(no_sys_router.current_event().system_generation, 2);
+}
+
+#[test]
+fn http_and_ws_pools_per_route_isolation_and_stale_watermark() {
+    let k_okx = RouteKey::new_static("venue:okx");
+    let k_binance = RouteKey::new_static("venue:binance");
+    let k_news = RouteKey::new_static("service:news");
+    let http_ep = ProxyEndpoint {
+        host: SmolStr::new_static("127.0.0.1"),
+        port: 18080,
+        auth: None,
+    };
+    let sys = Arc::new(CountingSystemProxy::new(Ok(ResolvedProxy::Direct), 1));
+    let router = ProxyRouter::new(
+        ProxyTable::default()
+            .with_override(k_okx.clone(), ProxyRule::System)
+            .with_override(k_binance.clone(), ProxyRule::System)
+            .with_override(k_news.clone(), ProxyRule::System),
+        Arc::clone(&sys) as Arc<dyn SystemProxyProvider>,
+    );
+    let url = Url::parse("https://example.com/").unwrap();
+
+    let r_okx = router.resolve(&k_okx, &url).unwrap();
+    let r_binance = router.resolve(&k_binance, &url).unwrap();
+
+    let policy = TransportPolicy::default();
+    let http_pool = HttpClientPool::with_capacity(policy.clone(), 8);
+    let ws_pool = WsClientPool::with_capacity(policy, 8);
+
+    let _ = http_pool
+        .client(&k_okx, &r_okx, HttpProfile::api())
+        .unwrap();
+    let _ = http_pool
+        .client(&k_binance, &r_binance, HttpProfile::api())
+        .unwrap();
+    assert_eq!(http_pool.len(), 2);
+
+    let _ = ws_pool.client(&k_okx, &r_okx).unwrap();
+    let _ = ws_pool.client(&k_binance, &r_binance).unwrap();
+    assert_eq!(ws_pool.len(), 2);
+
+    let t2 = ProxyTable::default()
+        .with_override(k_okx.clone(), ProxyRule::System)
+        .with_override(k_binance.clone(), ProxyRule::Http(http_ep))
+        .with_override(k_news.clone(), ProxyRule::System);
+    assert!(router.update_table(t2).changed);
+    http_pool.evict_stale(&router);
+    ws_pool.evict_stale(&router);
+    assert_eq!(http_pool.len(), 1);
+    assert_eq!(ws_pool.len(), 1);
+
+    let t3 = ProxyTable::default()
+        .with_override(k_okx.clone(), ProxyRule::Direct)
+        .with_override(k_binance.clone(), ProxyRule::Direct)
+        .with_override(k_news.clone(), ProxyRule::System);
+    assert!(router.update_table(t3).changed);
+    http_pool.evict_stale(&router);
+    ws_pool.evict_stale(&router);
+    assert_eq!(http_pool.len(), 1);
+    assert_eq!(ws_pool.len(), 1);
+
+    let r_news = router.resolve(&k_news, &url).unwrap();
+    let _ = http_pool
+        .client(&k_news, &r_news, HttpProfile::api())
+        .unwrap();
+    let _ = ws_pool.client(&k_news, &r_news).unwrap();
+    assert_eq!(http_pool.len(), 2);
+    assert_eq!(ws_pool.len(), 2);
+
+    sys.fp.store(2, Ordering::Release);
+    assert!(router.refresh_system_proxy());
+    http_pool.evict_stale(&router);
+    ws_pool.evict_stale(&router);
+    assert_eq!(http_pool.len(), 1);
+    assert_eq!(ws_pool.len(), 1);
+
+    let r_okx_now = router.resolve(&k_okx, &url).unwrap();
+    let _ = http_pool
+        .client(&k_okx, &r_okx_now, HttpProfile::api())
+        .unwrap();
+    let _ = ws_pool.client(&k_okx, &r_okx_now).unwrap();
+    assert_eq!(http_pool.len(), 1);
+    assert_eq!(ws_pool.len(), 1);
+
+    assert!(
+        http_pool
+            .client(&k_binance, &r_binance, HttpProfile::api())
+            .is_ok()
+    );
+    assert!(ws_pool.client(&k_binance, &r_binance).is_ok());
+    assert_eq!(http_pool.len(), 1);
+    assert_eq!(ws_pool.len(), 1);
+
+    assert!(
+        http_pool
+            .client(&k_news, &r_news, HttpProfile::api())
+            .is_ok()
+    );
+    assert!(ws_pool.client(&k_news, &r_news).is_ok());
+    assert_eq!(http_pool.len(), 1);
+    assert_eq!(ws_pool.len(), 1);
+}
+
+#[derive(Clone, Debug)]
+enum RouterOp {
+    UpdateTable {
+        default_kind: u8,
+        overrides: [(usize, Option<u8>); 4],
+    },
+    RefreshSystem {
+        fp: u64,
+        proxy_kind: u8,
+    },
+    ExpireAndResolveSystem,
+}
+
+fn rule_from_kind(kind: u8) -> ProxyRule {
+    match kind % 4 {
+        0 => ProxyRule::Direct,
+        1 => ProxyRule::System,
+        2 => ProxyRule::Http(ProxyEndpoint {
+            host: SmolStr::new_static("127.0.0.1"),
+            port: 8080,
+            auth: None,
+        }),
+        _ => ProxyRule::Socks5(Socks5Endpoint {
+            host: SmolStr::new_static("127.0.0.1"),
+            port: 1080,
+            auth: None,
+            resolve_dns_at_remote: true,
+        }),
+    }
+}
+
+fn proxy_from_kind(kind: u8) -> ResolvedProxy {
+    match kind % 3 {
+        0 => ResolvedProxy::Direct,
+        1 => ResolvedProxy::Http(ProxyEndpoint {
+            host: SmolStr::new_static("127.0.0.1"),
+            port: 18080,
+            auth: None,
+        }),
+        _ => ResolvedProxy::Socks5(Socks5Endpoint {
+            host: SmolStr::new_static("127.0.0.1"),
+            port: 11080,
+            auth: None,
+            resolve_dns_at_remote: false,
+        }),
+    }
+}
+
+fn router_op_strategy() -> impl Strategy<Value = RouterOp> {
+    prop_oneof![
+        (
+            0u8..4,
+            prop::array::uniform4((0usize..4, prop::option::of(0u8..4)))
+        )
+            .prop_map(|(default_kind, overrides)| RouterOp::UpdateTable {
+                default_kind,
+                overrides,
+            }),
+        (1u64..6, 0u8..3).prop_map(|(fp, proxy_kind)| RouterOp::RefreshSystem { fp, proxy_kind }),
+        Just(RouterOp::ExpireAndResolveSystem),
+    ]
+}
+
+proptest! {
+    #[test]
+    fn proptest_proxy_router_state_machine(ops in prop::collection::vec(router_op_strategy(), 1..40)) {
+        let keys = [
+            RouteKey::new_static("r0"),
+            RouteKey::new_static("r1"),
+            RouteKey::new_static("r2"),
+            RouteKey::new_static("r3"),
+        ];
+        let sys = Arc::new(CountingSystemProxy::new(Ok(ResolvedProxy::Direct), 1));
+        let router = ProxyRouter::new(
+            ProxyTable::default(),
+            Arc::clone(&sys) as Arc<dyn SystemProxyProvider>,
+        );
+        let mut rx = router.subscribe();
+        let url = Url::parse("https://example.com/").unwrap();
+
+        let mut ref_table = ProxyTable::default();
+        let mut ref_table_gen = 1u64;
+        let mut ref_default_gen = 1u64;
+        let mut ref_route_gens = [1u64; 4];
+        let mut ref_sys_gen = 1u64;
+        let mut ref_cached_fp: Option<u64> = None;
+        let mut last_resolved: [Option<ResolvedRoute>; 4] = [None, None, None, None];
+
+        for op in ops {
+            match op {
+                RouterOp::UpdateTable { default_kind, overrides } => {
+                    let mut next = ProxyTable::default().with_default(rule_from_kind(default_kind));
+                    for (idx, maybe_kind) in overrides {
+                        if let Some(kind) = maybe_kind {
+                            next.overrides.insert(keys[idx].clone(), rule_from_kind(kind));
+                        }
+                    }
+
+                    let (_, _, prev_route_map, _) = router.pool_generations();
+                    let default_changed = ref_table.default != next.default;
+                    let mut changed_flags = [false; 4];
+                    let mut expected_changed_routes = Vec::new();
+                    for i in 0..4 {
+                        if ref_table.rule_for(&keys[i]) != next.rule_for(&keys[i]) {
+                            changed_flags[i] = true;
+                            if prev_route_map.contains_key(&keys[i])
+                                || ref_table.overrides.contains_key(&keys[i])
+                                || next.overrides.contains_key(&keys[i])
+                            {
+                                expected_changed_routes.push(keys[i].clone());
+                            }
+                        }
+                    }
+
+                    let outcome = router.update_table(next.clone());
+                    if !default_changed && expected_changed_routes.is_empty() {
+                        prop_assert!(!outcome.changed);
+                        prop_assert!(!outcome.default_changed);
+                        prop_assert!(outcome.changed_routes.is_empty());
+                        prop_assert_eq!(outcome.table_generation, ref_table_gen);
+                        prop_assert!(!rx.has_changed().unwrap());
+                    } else {
+                        ref_table_gen += 1;
+                        if default_changed {
+                            ref_default_gen = ref_table_gen;
+                        }
+                        for i in 0..4 {
+                            if changed_flags[i] {
+                                ref_route_gens[i] = ref_table_gen;
+                            }
+                        }
+                        prop_assert!(outcome.changed);
+                        prop_assert_eq!(outcome.default_changed, default_changed);
+                        prop_assert_eq!(outcome.table_generation, ref_table_gen);
+                        prop_assert_eq!(outcome.changed_routes.len(), expected_changed_routes.len());
+                        for expected_key in &expected_changed_routes {
+                            prop_assert!(outcome.changed_routes.contains(expected_key));
+                        }
+                        prop_assert!(rx.has_changed().unwrap());
+                        let ev = *rx.borrow_and_update();
+                        prop_assert_eq!(ev.table_generation, ref_table_gen);
+                        prop_assert_eq!(ev.system_generation, ref_sys_gen);
+                        ref_table = next;
+                    }
+                }
+                RouterOp::RefreshSystem { fp, proxy_kind } => {
+                    *sys.state.lock() = Ok(proxy_from_kind(proxy_kind));
+                    sys.fp.store(fp, Ordering::Release);
+                    let notified = router.refresh_system_proxy();
+                    let changed_from_prior = ref_cached_fp.is_some_and(|prev| prev != fp);
+                    ref_cached_fp = Some(fp);
+                    if changed_from_prior {
+                        ref_sys_gen += 1;
+                        prop_assert_eq!(notified, ref_table.uses_system());
+                        prop_assert_eq!(rx.has_changed().unwrap(), ref_table.uses_system());
+                        if notified {
+                            let ev = *rx.borrow_and_update();
+                            prop_assert_eq!(ev.system_generation, ref_sys_gen);
+                        }
+                    } else {
+                        prop_assert!(!notified);
+                        prop_assert!(!rx.has_changed().unwrap());
+                    }
+                }
+                RouterOp::ExpireAndResolveSystem => {
+                    router.expire_os_cache_for_test();
+                    let fp = sys.fp.load(Ordering::Acquire);
+                    let got = router.os_fingerprint();
+                    prop_assert_eq!(got, fp);
+                    let changed_from_prior = ref_cached_fp.is_some_and(|prev| prev != fp);
+                    ref_cached_fp = Some(fp);
+                    if changed_from_prior {
+                        ref_sys_gen += 1;
+                        if ref_table.uses_system() {
+                            prop_assert!(rx.has_changed().unwrap());
+                            let _ = rx.borrow_and_update();
+                        }
+                    }
+                }
+            }
+
+            let (t_gen, d_gen, route_map, s_gen) = router.pool_generations();
+            prop_assert_eq!(t_gen, ref_table_gen);
+            prop_assert_eq!(d_gen, ref_default_gen);
+            prop_assert_eq!(s_gen, ref_sys_gen);
+            prop_assert!(route_map.len() <= 4);
+            for gen_val in route_map.values() {
+                prop_assert_ne!(*gen_val, ref_default_gen);
+            }
+
+            for i in 0..4 {
+                if let Some(active) = &last_resolved[i] {
+                    let rule_matches_gen = active.route_generation == ref_route_gens[i];
+                    let sys_matches = !active.rule_is_system || active.system_generation == ref_sys_gen;
+                    if rule_matches_gen && sys_matches {
+                        let before = sys.counts();
+                        prop_assert_eq!(
+                            router.check_route(&keys[i], &url, active),
+                            RouteCheck::Unchanged
+                        );
+                        prop_assert_eq!(sys.counts(), before);
+                    }
+                }
+
+                let resolved = router.resolve(&keys[i], &url).unwrap();
+                prop_assert_eq!(resolved.route_generation, ref_route_gens[i]);
+                prop_assert_eq!(resolved.system_generation, ref_sys_gen);
+                if matches!(ref_table.rule_for(&keys[i]), ProxyRule::System) {
+                    prop_assert!(resolved.rule_is_system);
+                    let fp = sys.fp.load(Ordering::Acquire);
+                    ref_cached_fp = Some(fp);
+                } else {
+                    prop_assert!(!resolved.rule_is_system);
+                }
+                if let Some(prev) = &last_resolved[i] {
+                    prop_assert!(resolved.route_generation >= prev.route_generation);
+                    prop_assert!(resolved.system_generation >= prev.system_generation);
+                }
+                last_resolved[i] = Some(resolved);
+            }
+        }
+    }
+}
+
+#[test]
+fn proxy_router_and_pools_concurrent_races_stress() {
+    let k_stable = RouteKey::new_static("venue:okx");
+    let k_churn = RouteKey::new_static("venue:binance");
+    let url = Url::parse("https://example.com/ws").unwrap();
+    let http_ep1 = ProxyEndpoint {
+        host: SmolStr::new_static("127.0.0.1"),
+        port: 18091,
+        auth: None,
+    };
+    let http_ep2 = ProxyEndpoint {
+        host: SmolStr::new_static("127.0.0.1"),
+        port: 18092,
+        auth: None,
+    };
+
+    let sys = Arc::new(CountingSystemProxy::new(Ok(ResolvedProxy::Direct), 1));
+    let router = Arc::new(ProxyRouter::new(
+        ProxyTable::default()
+            .with_default(ProxyRule::System)
+            .with_override(k_stable.clone(), ProxyRule::Direct),
+        Arc::clone(&sys) as Arc<dyn SystemProxyProvider>,
+    ));
+    let http_pool = Arc::new(HttpClientPool::with_capacity(
+        TransportPolicy::default(),
+        16,
+    ));
+    let ws_pool = Arc::new(WsClientPool::with_capacity(TransportPolicy::default(), 16));
+
+    let stop = Arc::new(AtomicBool::new(false));
+    let barrier = Arc::new(std::sync::Barrier::new(5));
+
+    std::thread::scope(|scope| {
+        for _ in 0..2 {
+            let r = Arc::clone(&router);
+            let s = Arc::clone(&stop);
+            let b = Arc::clone(&barrier);
+            let ks = k_stable.clone();
+            let kc = k_churn.clone();
+            let u = url.clone();
+            let hp = Arc::clone(&http_pool);
+            let wp = Arc::clone(&ws_pool);
+            scope.spawn(move || {
+                b.wait();
+                let mut prev_stable_gen = 0u64;
+                let mut prev_churn_gen = 0u64;
+                let mut prev_sys_gen = 0u64;
+                let stable_initial = r.resolve(&ks, &u).unwrap();
+                while !s.load(Ordering::Acquire) {
+                    let rs = r.resolve(&ks, &u).unwrap();
+                    assert!(rs.route_generation >= prev_stable_gen);
+                    assert_eq!(rs.proxy, ResolvedProxy::Direct);
+                    prev_stable_gen = rs.route_generation;
+                    assert_eq!(
+                        r.check_route(&ks, &u, &stable_initial),
+                        RouteCheck::Unchanged
+                    );
+                    let _ = hp.client(&ks, &rs, HttpProfile::api()).unwrap();
+                    let _ = wp.client(&ks, &rs).unwrap();
+
+                    let rc = r.resolve(&kc, &u).unwrap();
+                    assert!(rc.route_generation >= prev_churn_gen);
+                    assert!(rc.system_generation >= prev_sys_gen);
+                    prev_churn_gen = rc.route_generation;
+                    prev_sys_gen = rc.system_generation;
+                    let _ = hp.client(&kc, &rc, HttpProfile::api()).unwrap();
+                    let _ = wp.client(&kc, &rc).unwrap();
+                    let _ = r.os_fingerprint();
+                }
+            });
+        }
+
+        {
+            let r = Arc::clone(&router);
+            let s = Arc::clone(&stop);
+            let b = Arc::clone(&barrier);
+            let sys_ref = Arc::clone(&sys);
+            scope.spawn(move || {
+                b.wait();
+                for step in 2u64..120 {
+                    *sys_ref.state.lock() = Ok(if step % 2 == 0 {
+                        ResolvedProxy::Direct
+                    } else {
+                        ResolvedProxy::Http(http_ep2.clone())
+                    });
+                    sys_ref.fp.store(step, Ordering::Release);
+                    if step % 3 == 0 {
+                        r.expire_os_cache_for_test();
+                        let _ = r.os_fingerprint();
+                    } else {
+                        let _ = r.refresh_system_proxy();
+                    }
+                    std::thread::yield_now();
+                }
+                s.store(true, Ordering::Release);
+            });
+        }
+
+        {
+            let r = Arc::clone(&router);
+            let s = Arc::clone(&stop);
+            let b = Arc::clone(&barrier);
+            let hp = Arc::clone(&http_pool);
+            let wp = Arc::clone(&ws_pool);
+            scope.spawn(move || {
+                b.wait();
+                while !s.load(Ordering::Acquire) {
+                    hp.evict_stale(&r);
+                    wp.evict_stale(&r);
+                    std::thread::yield_now();
+                }
+            });
+        }
+
+        barrier.wait();
+        for step in 0..120usize {
+            let next = match step % 3 {
+                0 => ProxyTable::default()
+                    .with_default(ProxyRule::System)
+                    .with_override(k_stable.clone(), ProxyRule::Direct)
+                    .with_override(k_churn.clone(), ProxyRule::Http(http_ep1.clone())),
+                1 => ProxyTable::default()
+                    .with_default(ProxyRule::System)
+                    .with_override(k_stable.clone(), ProxyRule::Direct),
+                _ => ProxyTable::default()
+                    .with_default(ProxyRule::Direct)
+                    .with_override(k_stable.clone(), ProxyRule::Direct)
+                    .with_override(k_churn.clone(), ProxyRule::Direct),
+            };
+            let _ = router.update_table(next);
+            std::thread::yield_now();
+        }
+        stop.store(true, Ordering::Release);
+    });
+
+    let final_table = ProxyTable::default()
+        .with_default(ProxyRule::System)
+        .with_override(k_stable.clone(), ProxyRule::Direct)
+        .with_override(k_churn.clone(), ProxyRule::Http(http_ep1));
+    let _ = router.update_table(final_table);
+    http_pool.evict_stale(&router);
+    ws_pool.evict_stale(&router);
+
+    let stable_resolved = router.resolve(&k_stable, &url).unwrap();
+    let _ = http_pool
+        .client(&k_stable, &stable_resolved, HttpProfile::api())
+        .unwrap();
+    let _ = ws_pool.client(&k_stable, &stable_resolved).unwrap();
+
+    let stale_churn = ResolvedRoute {
+        proxy: ResolvedProxy::Direct,
+        rule_is_system: false,
+        route_generation: 1,
+        system_generation: 1,
+        os_fingerprint: 0,
+    };
+    let len_http_before = http_pool.len();
+    let len_ws_before = ws_pool.len();
+    let _ = http_pool
+        .client(&k_churn, &stale_churn, HttpProfile::api())
+        .unwrap();
+    let _ = ws_pool.client(&k_churn, &stale_churn).unwrap();
+    assert_eq!(http_pool.len(), len_http_before);
+    assert_eq!(ws_pool.len(), len_ws_before);
 }

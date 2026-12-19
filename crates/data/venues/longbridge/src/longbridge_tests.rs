@@ -4,7 +4,7 @@ use std::{
     net::SocketAddr,
     sync::{
         Arc,
-        atomic::{AtomicBool, AtomicU32, Ordering},
+        atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering},
     },
     time::Duration,
 };
@@ -59,12 +59,18 @@ use prost::Message;
 use sha1::{Digest, Sha1};
 use sha2::Sha256;
 use smol_str::SmolStr;
-use tokio::{net::TcpListener, sync::watch};
+use tokio::{
+    io::{AsyncReadExt, AsyncWriteExt},
+    net::{TcpListener, TcpStream},
+    sync::watch,
+};
 use tokio_util::sync::CancellationToken;
 use transport::{
     error::TransportError,
     hub::{TransportHub, TransportPolicy},
-    proxy::router::ProxyTable,
+    proxy::router::{
+        ProxyEndpoint, ProxyRule, ProxyTable, ResolvedProxy, RouteKey, SystemProxyProvider,
+    },
     rtt::WsRttConfig,
 };
 use url::Url;
@@ -97,7 +103,8 @@ use crate::{
         decode_frame_with_limit, encode_request, encode_request_with_limit, map_proto_error,
     },
     session::{
-        CommandRateLimiter, LONGBRIDGE_METRIC_ID, QuoteSession, UserQuoteProfile, handshake_rpc,
+        CommandRateLimiter, LONGBRIDGE_METRIC_ID, QuoteSession, UserQuoteProfile,
+        decode_close_reason, handshake_rpc,
     },
 };
 
@@ -155,6 +162,118 @@ async fn populated_secrets(prefix: &str) -> Arc<InMemorySecretStore> {
     store
 }
 
+struct StubSysProxy {
+    fp: AtomicU64,
+    proxy: Mutex<ResolvedProxy>,
+}
+
+impl StubSysProxy {
+    fn new(fp: u64, proxy: ResolvedProxy) -> Self {
+        Self {
+            fp: AtomicU64::new(fp),
+            proxy: Mutex::new(proxy),
+        }
+    }
+
+    fn set(&self, fp: u64, proxy: ResolvedProxy) {
+        *self.proxy.lock() = proxy;
+        self.fp.store(fp, Ordering::SeqCst);
+    }
+}
+
+impl SystemProxyProvider for StubSysProxy {
+    fn resolve(&self, _target: &Url) -> Result<ResolvedProxy, TransportError> {
+        Ok(self.proxy.lock().clone())
+    }
+
+    fn fingerprint(&self) -> u64 {
+        self.fp.load(Ordering::Acquire)
+    }
+}
+
+async fn spawn_http_connect_proxy() -> (SocketAddr, Arc<AtomicU32>, CancellationToken) {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let connects = Arc::new(AtomicU32::new(0));
+    let cancel = CancellationToken::new();
+    let task_connects = Arc::clone(&connects);
+    let task_cancel = cancel.clone();
+    tokio::spawn(async move {
+        loop {
+            let mut client = tokio::select! {
+                _ = task_cancel.cancelled() => break,
+                res = listener.accept() => match res {
+                    Ok((s, _)) => s,
+                    Err(_) => break,
+                }
+            };
+            let cnt = Arc::clone(&task_connects);
+            tokio::spawn(async move {
+                let mut buf = Vec::with_capacity(512);
+                let mut b = [0u8; 1];
+                while client.read(&mut b).await.ok().is_some_and(|n| n == 1) {
+                    buf.push(b[0]);
+                    if buf.ends_with(b"\r\n\r\n") || buf.len() > 8192 {
+                        break;
+                    }
+                }
+                let head = String::from_utf8_lossy(&buf);
+                let Some((first_line, rest_headers)) = head.split_once("\r\n") else {
+                    let _ = client.write_all(b"HTTP/1.1 400 Bad Request\r\n\r\n").await;
+                    return;
+                };
+                if let Some(target) = first_line
+                    .strip_prefix("CONNECT ")
+                    .and_then(|r| r.split_ascii_whitespace().next())
+                {
+                    let Ok(mut upstream) = TcpStream::connect(target).await else {
+                        let _ = client.write_all(b"HTTP/1.1 502 Bad Gateway\r\n\r\n").await;
+                        return;
+                    };
+                    cnt.fetch_add(1, Ordering::AcqRel);
+                    if client
+                        .write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n")
+                        .await
+                        .is_err()
+                    {
+                        return;
+                    }
+                    let _ = client.flush().await;
+                    let _ = tokio::io::copy_bidirectional(&mut client, &mut upstream).await;
+                    return;
+                }
+                let mut parts = first_line.split_ascii_whitespace();
+                let (Some(method), Some(uri), Some(version)) =
+                    (parts.next(), parts.next(), parts.next())
+                else {
+                    let _ = client.write_all(b"HTTP/1.1 400 Bad Request\r\n\r\n").await;
+                    return;
+                };
+                let Some(after_scheme) = uri.strip_prefix("http://") else {
+                    let _ = client.write_all(b"HTTP/1.1 400 Bad Request\r\n\r\n").await;
+                    return;
+                };
+                let (authority, path) = match after_scheme.split_once('/') {
+                    Some((auth, p)) => (auth, format!("/{p}")),
+                    None => (after_scheme, "/".to_owned()),
+                };
+                let Ok(mut upstream) = TcpStream::connect(authority).await else {
+                    let _ = client.write_all(b"HTTP/1.1 502 Bad Gateway\r\n\r\n").await;
+                    return;
+                };
+                cnt.fetch_add(1, Ordering::AcqRel);
+                let forwarded = format!("{method} {path} {version}\r\n{rest_headers}");
+                if upstream.write_all(forwarded.as_bytes()).await.is_err() {
+                    return;
+                }
+                let _ = upstream.flush().await;
+                let _ = tokio::io::copy_bidirectional(&mut client, &mut upstream).await;
+            });
+        }
+    });
+    (addr, connects, cancel)
+}
+
 fn build_context(
     secrets: Arc<dyn SecretStore>,
     region: LongbridgeRegion,
@@ -176,6 +295,46 @@ fn build_context(
             ..VenueSettings::default()
         },
         generation: 1,
+        longbridge_credentials_generation: 1,
+    }));
+    let ctx = VenueContext {
+        runtime: rt,
+        transport,
+        ws_pool,
+        venues_config: rx,
+        secrets,
+    };
+    (ctx, tx)
+}
+
+fn build_context_with_proxy(
+    secrets: Arc<dyn SecretStore>,
+    region: LongbridgeRegion,
+    initial_table: ProxyTable,
+    system: Arc<dyn SystemProxyProvider>,
+) -> (VenueContext, watch::Sender<Arc<VenuesSnapshot>>) {
+    let rt = tokio::runtime::Handle::try_current().unwrap();
+    let transport = Arc::new(TransportHub::with_system_proxy(
+        TransportPolicy {
+            allow_plaintext: true,
+            ..TransportPolicy::default()
+        },
+        initial_table,
+        system,
+    ));
+    let ws_pool = Arc::new(WsConnectionPool::new(
+        rt.clone(),
+        Arc::clone(&transport),
+        ReconnectPolicy::default(),
+    ));
+    let (tx, rx) = watch::channel(Arc::new(VenuesSnapshot {
+        settings: VenueSettings {
+            longbridge_region: region,
+            longbridge_has_credentials: true,
+            ..VenueSettings::default()
+        },
+        generation: 1,
+        longbridge_credentials_generation: 1,
     }));
     let ctx = VenueContext {
         runtime: rt,
@@ -3793,9 +3952,20 @@ async fn adapter_session_reconnect_on_config_and_route_changes() {
     let ws_mode = Arc::new(Mutex::new(WsServerMode::Normal));
     let ws_log = Arc::new(WsServerLog::default());
     let ws_addr = spawn_longbridge_ws_server(Arc::clone(&ws_mode), Arc::clone(&ws_log)).await;
+    let (proxy_addr, proxy_connects, proxy_cancel) = spawn_http_connect_proxy().await;
 
     let secrets = populated_secrets("").await;
-    let (ctx, venues_tx) = build_context(secrets, LongbridgeRegion::Global);
+    let sys = Arc::new(StubSysProxy::new(1, ResolvedProxy::Direct));
+    let initial_table = ProxyTable::default().with_override(
+        longbridge_route_key(),
+        ProxyRule::Http(ProxyEndpoint {
+            host: SmolStr::new_static("127.0.0.1"),
+            port: proxy_addr.port(),
+            auth: None,
+        }),
+    );
+    let (ctx, venues_tx) =
+        build_context_with_proxy(secrets, LongbridgeRegion::Global, initial_table, sys);
     let endpoints = LongbridgeEndpoints {
         http_origin: SmolStr::new(format!("http://{http_addr}")),
         ws_origin: SmolStr::new(format!("ws://{ws_addr}/v2")),
@@ -3810,6 +3980,7 @@ async fn adapter_session_reconnect_on_config_and_route_changes() {
 
     let _ = adapter.ticker(&ctx, key.clone()).await.unwrap();
     assert_eq!(ws_log.connect_count.load(Ordering::SeqCst), 1);
+    assert!(proxy_connects.load(Ordering::Acquire) >= 1);
 
     let _ = venues_tx.send(Arc::new(VenuesSnapshot {
         settings: VenueSettings {
@@ -3818,13 +3989,16 @@ async fn adapter_session_reconnect_on_config_and_route_changes() {
             ..VenueSettings::default()
         },
         generation: 2,
+        longbridge_credentials_generation: 1,
     }));
     let _ = adapter.ticker(&ctx, key.clone()).await.unwrap();
     assert_eq!(ws_log.connect_count.load(Ordering::SeqCst), 2);
 
-    let _ = ctx.transport.router().update_table(ProxyTable::default());
+    let outcome = ctx.transport.router().update_table(ProxyTable::default());
+    assert!(outcome.changed);
     let _ = adapter.ticker(&ctx, key).await.unwrap();
     assert_eq!(ws_log.connect_count.load(Ordering::SeqCst), 3);
+    proxy_cancel.cancel();
 }
 
 #[tokio::test]
@@ -3989,6 +4163,7 @@ async fn adapter_disconnect_clears_session_calendar_catalog_metrics_and_blocks_s
             ..VenueSettings::default()
         },
         generation: 1,
+        longbridge_credentials_generation: 1,
     }));
     let hub_adapter = Arc::new(LongbridgeAdapter::with_endpoints(endpoints.clone()));
     let hub = MarketHub::new(
@@ -4121,6 +4296,7 @@ async fn adapter_disconnect_clears_session_calendar_catalog_metrics_and_blocks_s
     assert_eq!(
         direct
             .commit_session(
+                &ctx,
                 stale_epoch,
                 &stale_adapter_cancel,
                 &CancellationToken::new(),
@@ -4322,6 +4498,7 @@ async fn adapter_probe_target_respects_region_overrides_and_invalid_urls() {
                 ..VenueSettings::default()
             },
             generation: 2,
+            longbridge_credentials_generation: 1,
         }))
         .unwrap();
     let china_target = adapter.probe_target(&ctx).unwrap();
@@ -4834,4 +5011,582 @@ async fn session_fallback_prober_dead_connection_and_stale_expiry() {
 
     sess_stale.close();
     shutdown.cancel();
+}
+
+#[test]
+fn session_decode_close_reason_variants() {
+    assert_eq!(
+        decode_close_reason(u8::MAX),
+        StreamCloseReason::Disconnected
+    );
+    assert_eq!(
+        decode_close_reason(StreamCloseReason::RouteChanged as u8),
+        StreamCloseReason::RouteChanged
+    );
+    assert_eq!(
+        decode_close_reason(StreamCloseReason::Authentication as u8),
+        StreamCloseReason::Authentication
+    );
+    assert_eq!(
+        decode_close_reason(StreamCloseReason::Cancelled as u8),
+        StreamCloseReason::Cancelled
+    );
+    assert_eq!(
+        decode_close_reason(StreamCloseReason::Disconnected as u8),
+        StreamCloseReason::Disconnected
+    );
+    assert_eq!(decode_close_reason(200), StreamCloseReason::Disconnected);
+}
+
+#[tokio::test]
+async fn adapter_proxy_and_venue_isolation_preserves_session_and_streams() {
+    let http_state = Arc::new(Mutex::new(MockHttpState::default()));
+    let http_addr = spawn_http_server(Arc::clone(&http_state)).await;
+    let ws_mode = Arc::new(Mutex::new(WsServerMode::Normal));
+    let ws_log = Arc::new(WsServerLog::default());
+    let ws_addr = spawn_longbridge_ws_server(Arc::clone(&ws_mode), Arc::clone(&ws_log)).await;
+    let (proxy_addr, _proxy_connects, proxy_cancel) = spawn_http_connect_proxy().await;
+
+    let secrets = populated_secrets("").await;
+    let proxy_ep = ProxyEndpoint {
+        host: SmolStr::new_static("127.0.0.1"),
+        port: proxy_addr.port(),
+        auth: None,
+    };
+    let sys = Arc::new(StubSysProxy::new(1, ResolvedProxy::Http(proxy_ep.clone())));
+    let initial_table = ProxyTable::default().with_default(ProxyRule::System);
+    let (ctx, venues_tx) = build_context_with_proxy(
+        secrets,
+        LongbridgeRegion::Global,
+        initial_table,
+        Arc::clone(&sys) as Arc<dyn SystemProxyProvider>,
+    );
+    let endpoints = LongbridgeEndpoints {
+        http_origin: SmolStr::new(format!("http://{http_addr}")),
+        ws_origin: SmolStr::new(format!("ws://{ws_addr}/v2")),
+        nasdaq_listed_url: SmolStr::new(format!("http://{http_addr}/nasdaqlisted.txt")),
+        other_listed_url: SmolStr::new(format!("http://{http_addr}/otherlisted.txt")),
+        heartbeat_interval: Duration::from_secs(30),
+        liveness_timeout: Duration::from_secs(5),
+        rpc_timeout: Duration::from_secs(3),
+    };
+    let adapter = LongbridgeAdapter::with_endpoints(endpoints);
+    let key = ListingKey::new(us_route(), "AAPL/USD");
+    let metrics_rx = ctx.ws_pool.subscribe_metrics();
+
+    let s_candles = adapter
+        .subscribe_candles(&ctx, key.clone(), TimeFrame::Minute1, Adjustment::None)
+        .await
+        .unwrap();
+    let s_book = adapter
+        .subscribe_order_book(&ctx, key.clone(), 5)
+        .await
+        .unwrap();
+    let s_trades = adapter.subscribe_trades(&ctx, key.clone()).await.unwrap();
+    let s_ticker = adapter.subscribe_ticker(&ctx, key.clone()).await.unwrap();
+    assert_eq!(ws_log.connect_count.load(Ordering::SeqCst), 1);
+    assert!(
+        metrics_rx
+            .borrow()
+            .iter()
+            .any(|m| m.id.as_str() == LONGBRIDGE_METRIC_ID)
+    );
+
+    let binance_key = RouteKey::new_static("venue:binance");
+    let outcome_bn = ctx.transport.router().update_table(
+        ProxyTable::default()
+            .with_default(ProxyRule::System)
+            .with_override(binance_key.clone(), ProxyRule::Direct),
+    );
+    assert!(outcome_bn.changed);
+    assert!(!adapter.on_proxy_changed(&ctx));
+    assert_eq!(ws_log.connect_count.load(Ordering::SeqCst), 1);
+
+    let outcome_meta = ctx.transport.router().update_table(
+        ProxyTable::default()
+            .with_default(ProxyRule::Direct)
+            .with_override(longbridge_route_key(), ProxyRule::Http(proxy_ep))
+            .with_override(binance_key, ProxyRule::Direct),
+    );
+    assert!(outcome_meta.changed);
+    assert!(!adapter.on_proxy_changed(&ctx));
+    assert_eq!(ws_log.connect_count.load(Ordering::SeqCst), 1);
+
+    venues_tx
+        .send(Arc::new(VenuesSnapshot {
+            settings: VenueSettings {
+                binance_spot_ws: config::schema::BinanceSpotWsOrigin::Port443,
+                binance_spot_http: config::schema::BinanceSpotHttpOrigin::Api1,
+                okx_region: config::schema::OkxRegion::UnitedStatesAustralia,
+                longbridge_region: LongbridgeRegion::Global,
+                longbridge_has_credentials: true,
+            },
+            generation: 2,
+            longbridge_credentials_generation: 1,
+        }))
+        .unwrap();
+    adapter.on_venue_config_changed(&ctx, StreamCloseReason::RouteChanged);
+    assert_eq!(ws_log.connect_count.load(Ordering::SeqCst), 1);
+    assert!(
+        metrics_rx
+            .borrow()
+            .iter()
+            .any(|m| m.id.as_str() == LONGBRIDGE_METRIC_ID)
+    );
+
+    assert_eq!(s_candles.state(), StreamState::Live);
+    assert_eq!(s_book.state(), StreamState::Live);
+    assert_eq!(s_trades.state(), StreamState::Live);
+    assert_eq!(s_ticker.state(), StreamState::Live);
+
+    let _ = adapter.ticker(&ctx, key).await.unwrap();
+    assert_eq!(ws_log.connect_count.load(Ordering::SeqCst), 1);
+
+    s_candles.cancel();
+    s_book.cancel();
+    s_trades.cancel();
+    s_ticker.cancel();
+    adapter.disconnect();
+    proxy_cancel.cancel();
+}
+
+#[tokio::test]
+async fn adapter_own_proxy_and_os_flip_closes_session_clears_metric_and_emits_route_changed() {
+    let http_state = Arc::new(Mutex::new(MockHttpState::default()));
+    let http_addr = spawn_http_server(Arc::clone(&http_state)).await;
+    let ws_mode = Arc::new(Mutex::new(WsServerMode::Normal));
+    let ws_log = Arc::new(WsServerLog::default());
+    let ws_addr = spawn_longbridge_ws_server(Arc::clone(&ws_mode), Arc::clone(&ws_log)).await;
+    let (proxy_addr, _proxy_connects, proxy_cancel) = spawn_http_connect_proxy().await;
+
+    let secrets = populated_secrets("").await;
+    let proxy_ep = ProxyEndpoint {
+        host: SmolStr::new_static("127.0.0.1"),
+        port: proxy_addr.port(),
+        auth: None,
+    };
+    let sys = Arc::new(StubSysProxy::new(1, ResolvedProxy::Http(proxy_ep.clone())));
+    let initial_table = ProxyTable::default()
+        .with_override(longbridge_route_key(), ProxyRule::Http(proxy_ep.clone()));
+    let (ctx, _) = build_context_with_proxy(
+        secrets,
+        LongbridgeRegion::Global,
+        initial_table,
+        Arc::clone(&sys) as Arc<dyn SystemProxyProvider>,
+    );
+    let endpoints = LongbridgeEndpoints {
+        http_origin: SmolStr::new(format!("http://{http_addr}")),
+        ws_origin: SmolStr::new(format!("ws://{ws_addr}/v2")),
+        nasdaq_listed_url: SmolStr::new(format!("http://{http_addr}/nasdaqlisted.txt")),
+        other_listed_url: SmolStr::new(format!("http://{http_addr}/otherlisted.txt")),
+        heartbeat_interval: Duration::from_secs(30),
+        liveness_timeout: Duration::from_secs(5),
+        rpc_timeout: Duration::from_secs(3),
+    };
+    let adapter = LongbridgeAdapter::with_endpoints(endpoints);
+    let key = ListingKey::new(us_route(), "AAPL/USD");
+    let metrics_rx = ctx.ws_pool.subscribe_metrics();
+
+    let mut s_candles = adapter
+        .subscribe_candles(&ctx, key.clone(), TimeFrame::Minute1, Adjustment::None)
+        .await
+        .unwrap();
+    let mut s_book = adapter
+        .subscribe_order_book(&ctx, key.clone(), 5)
+        .await
+        .unwrap();
+    let mut s_trades = adapter.subscribe_trades(&ctx, key.clone()).await.unwrap();
+    let mut s_ticker = adapter.subscribe_ticker(&ctx, key.clone()).await.unwrap();
+    assert!(
+        metrics_rx
+            .borrow()
+            .iter()
+            .any(|m| m.id.as_str() == LONGBRIDGE_METRIC_ID)
+    );
+
+    let outcome = ctx.transport.router().update_table(ProxyTable::default());
+    assert!(outcome.changed);
+    assert!(adapter.on_proxy_changed(&ctx));
+    assert!(
+        !metrics_rx
+            .borrow()
+            .iter()
+            .any(|m| m.id.as_str() == LONGBRIDGE_METRIC_ID)
+    );
+    assert!(!adapter.on_proxy_changed(&ctx));
+
+    for reason in [
+        wait_closed(&mut s_candles).await,
+        wait_closed(&mut s_book).await,
+        wait_closed(&mut s_trades).await,
+        wait_closed(&mut s_ticker).await,
+    ] {
+        assert_eq!(reason, StreamCloseReason::RouteChanged);
+    }
+
+    let outcome_sys = ctx.transport.router().update_table(
+        ProxyTable::default().with_override(longbridge_route_key(), ProxyRule::System),
+    );
+    assert!(outcome_sys.changed);
+    let mut s_sys_ticker = adapter.subscribe_ticker(&ctx, key).await.unwrap();
+    assert_eq!(ws_log.connect_count.load(Ordering::SeqCst), 2);
+    assert!(
+        metrics_rx
+            .borrow()
+            .iter()
+            .any(|m| m.id.as_str() == LONGBRIDGE_METRIC_ID)
+    );
+
+    sys.set(2, ResolvedProxy::Http(proxy_ep));
+    assert!(ctx.transport.router().refresh_system_proxy());
+    assert!(!adapter.on_proxy_changed(&ctx));
+    assert_eq!(s_sys_ticker.state(), StreamState::Live);
+
+    sys.set(3, ResolvedProxy::Direct);
+    assert!(ctx.transport.router().refresh_system_proxy());
+    assert!(adapter.on_proxy_changed(&ctx));
+    assert!(
+        !metrics_rx
+            .borrow()
+            .iter()
+            .any(|m| m.id.as_str() == LONGBRIDGE_METRIC_ID)
+    );
+    assert_eq!(
+        wait_closed(&mut s_sys_ticker).await,
+        StreamCloseReason::RouteChanged
+    );
+
+    adapter.disconnect();
+    proxy_cancel.cancel();
+}
+
+#[tokio::test]
+async fn adapter_region_credentials_and_inflight_dial_cancellation_matrix() {
+    let http_state = Arc::new(Mutex::new(MockHttpState::default()));
+    let http_addr = spawn_http_server(Arc::clone(&http_state)).await;
+    let ws_mode = Arc::new(Mutex::new(WsServerMode::Normal));
+    let ws_log = Arc::new(WsServerLog::default());
+    let ws_addr = spawn_longbridge_ws_server(Arc::clone(&ws_mode), Arc::clone(&ws_log)).await;
+    let (proxy_addr, _proxy_connects, proxy_cancel) = spawn_http_connect_proxy().await;
+
+    let secrets = populated_secrets("").await;
+    let proxy_ep = ProxyEndpoint {
+        host: SmolStr::new_static("127.0.0.1"),
+        port: proxy_addr.port(),
+        auth: None,
+    };
+    let sys = Arc::new(StubSysProxy::new(1, ResolvedProxy::Http(proxy_ep.clone())));
+    let initial_table = ProxyTable::default().with_default(ProxyRule::System);
+    let endpoints = LongbridgeEndpoints {
+        http_origin: SmolStr::new(format!("http://{http_addr}")),
+        ws_origin: SmolStr::new(format!("ws://{ws_addr}/v2")),
+        nasdaq_listed_url: SmolStr::new(format!("http://{http_addr}/nasdaqlisted.txt")),
+        other_listed_url: SmolStr::new(format!("http://{http_addr}/otherlisted.txt")),
+        heartbeat_interval: Duration::from_secs(30),
+        liveness_timeout: Duration::from_secs(5),
+        rpc_timeout: Duration::from_secs(3),
+    };
+
+    let rt = tokio::runtime::Handle::try_current().unwrap();
+    let transport = Arc::new(TransportHub::with_system_proxy(
+        TransportPolicy {
+            allow_plaintext: true,
+            ..TransportPolicy::default()
+        },
+        initial_table,
+        Arc::clone(&sys) as Arc<dyn SystemProxyProvider>,
+    ));
+    let (venues_tx, venues_rx) = watch::channel(Arc::new(VenuesSnapshot {
+        settings: VenueSettings {
+            longbridge_region: LongbridgeRegion::Global,
+            longbridge_has_credentials: true,
+            ..VenueSettings::default()
+        },
+        generation: 1,
+        longbridge_credentials_generation: 1,
+    }));
+    let adapter = Arc::new(LongbridgeAdapter::with_endpoints(endpoints.clone()));
+    let hub = MarketHub::new(
+        rt,
+        Arc::clone(&transport),
+        venues_rx,
+        secrets.clone(),
+        vec![Arc::clone(&adapter) as Arc<dyn VenueAdapter>],
+        ReconnectPolicy::default(),
+    );
+    let metrics_rx = hub.subscribe_ws_metrics();
+    hub.load(VenueId::Longbridge).await.unwrap();
+    let key = ListingKey::new(us_route(), "AAPL/USD");
+
+    let mut s_region = hub.subscribe_ticker(key.clone()).await.unwrap();
+    assert!(
+        metrics_rx
+            .borrow()
+            .iter()
+            .any(|m| m.id.as_str() == LONGBRIDGE_METRIC_ID)
+    );
+
+    venues_tx
+        .send(Arc::new(VenuesSnapshot {
+            settings: VenueSettings {
+                longbridge_region: LongbridgeRegion::China,
+                longbridge_has_credentials: true,
+                ..VenueSettings::default()
+            },
+            generation: 2,
+            longbridge_credentials_generation: 1,
+        }))
+        .unwrap();
+    assert_eq!(
+        wait_closed(&mut s_region).await,
+        StreamCloseReason::RouteChanged
+    );
+    tokio::time::timeout(Duration::from_secs(2), async {
+        let mut rx = metrics_rx.clone();
+        loop {
+            if !rx
+                .borrow_and_update()
+                .iter()
+                .any(|m| m.id.as_str() == LONGBRIDGE_METRIC_ID)
+            {
+                break;
+            }
+            if rx.changed().await.is_err() {
+                break;
+            }
+        }
+    })
+    .await
+    .unwrap();
+
+    let mut s_auth = hub.subscribe_ticker(key.clone()).await.unwrap();
+    venues_tx
+        .send(Arc::new(VenuesSnapshot {
+            settings: VenueSettings {
+                longbridge_region: LongbridgeRegion::China,
+                longbridge_has_credentials: true,
+                ..VenueSettings::default()
+            },
+            generation: 3,
+            longbridge_credentials_generation: 2,
+        }))
+        .unwrap();
+    assert_eq!(
+        wait_closed(&mut s_auth).await,
+        StreamCloseReason::Authentication
+    );
+    hub.disconnect(VenueId::Longbridge).await;
+
+    let (ctx, direct_venues_tx) = build_context_with_proxy(
+        secrets,
+        LongbridgeRegion::Global,
+        ProxyTable::default().with_default(ProxyRule::System),
+        Arc::clone(&sys) as Arc<dyn SystemProxyProvider>,
+    );
+    let dial_adapter = Arc::new(LongbridgeAdapter::with_endpoints(endpoints.clone()));
+
+    let (epoch_a, ac_a) = dial_adapter.current_epoch_and_token();
+    let fresh_a = QuoteSession::connect(
+        &ctx,
+        &endpoints,
+        1,
+        LongbridgeRegion::Global,
+        &CancellationToken::new(),
+    )
+    .await
+    .unwrap();
+    let _ = ctx.transport.router().update_table(ProxyTable::default());
+    assert_eq!(
+        dial_adapter
+            .commit_session(
+                &ctx,
+                epoch_a,
+                &ac_a,
+                &CancellationToken::new(),
+                Arc::clone(&fresh_a)
+            )
+            .err(),
+        Some(MarketError::Cancelled)
+    );
+    assert!(fresh_a.is_closed());
+
+    let _ = ctx
+        .transport
+        .router()
+        .update_table(ProxyTable::default().with_default(ProxyRule::System));
+    *ws_mode.lock() = WsServerMode::HandshakeHang;
+
+    let c_before_meta = ws_log.connect_count.load(Ordering::SeqCst);
+    let ad_meta = Arc::clone(&dial_adapter);
+    let ctx_meta = ctx.clone();
+    let key_meta = key.clone();
+    let dial_task_meta = tokio::spawn(async move { ad_meta.ticker(&ctx_meta, key_meta).await });
+    let wait_meta = tokio::time::Instant::now() + Duration::from_secs(2);
+    while tokio::time::Instant::now() < wait_meta {
+        if ws_log.connect_count.load(Ordering::SeqCst) > c_before_meta {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    let _ = ctx.transport.router().update_table(
+        ProxyTable::default()
+            .with_default(ProxyRule::Direct)
+            .with_override(longbridge_route_key(), ProxyRule::Http(proxy_ep.clone())),
+    );
+    assert!(!dial_adapter.on_proxy_changed(&ctx));
+    let _ = ctx.transport.router().update_table(ProxyTable::default());
+    assert!(dial_adapter.on_proxy_changed(&ctx));
+    assert_eq!(dial_task_meta.await.unwrap(), Err(MarketError::Cancelled));
+
+    let c_before_cfg = ws_log.connect_count.load(Ordering::SeqCst);
+    let ad_cfg = Arc::clone(&dial_adapter);
+    let ctx_cfg = ctx.clone();
+    let dial_task_cfg = tokio::spawn(async move { ad_cfg.ticker(&ctx_cfg, key).await });
+    let wait_cfg = tokio::time::Instant::now() + Duration::from_secs(2);
+    while tokio::time::Instant::now() < wait_cfg {
+        if ws_log.connect_count.load(Ordering::SeqCst) > c_before_cfg {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    direct_venues_tx
+        .send(Arc::new(VenuesSnapshot {
+            settings: VenueSettings {
+                longbridge_region: LongbridgeRegion::Global,
+                longbridge_has_credentials: true,
+                ..VenueSettings::default()
+            },
+            generation: 2,
+            longbridge_credentials_generation: 2,
+        }))
+        .unwrap();
+    dial_adapter.on_venue_config_changed(&ctx, StreamCloseReason::Authentication);
+    assert_eq!(dial_task_cfg.await.unwrap(), Err(MarketError::Cancelled));
+
+    *ws_mode.lock() = WsServerMode::Normal;
+    dial_adapter.disconnect();
+    proxy_cancel.cancel();
+}
+
+#[tokio::test]
+async fn adapter_ensure_session_mismatch_emits_route_changed_and_auth_close_reasons() {
+    let http_state = Arc::new(Mutex::new(MockHttpState::default()));
+    let http_addr = spawn_http_server(Arc::clone(&http_state)).await;
+    let ws_mode = Arc::new(Mutex::new(WsServerMode::Normal));
+    let ws_log = Arc::new(WsServerLog::default());
+    let ws_addr = spawn_longbridge_ws_server(Arc::clone(&ws_mode), Arc::clone(&ws_log)).await;
+    let (proxy_addr, _, proxy_cancel) = spawn_http_connect_proxy().await;
+
+    let secrets = populated_secrets("").await;
+    let proxy_ep = ProxyEndpoint {
+        host: SmolStr::new_static("127.0.0.1"),
+        port: proxy_addr.port(),
+        auth: None,
+    };
+    let sys = Arc::new(StubSysProxy::new(1, ResolvedProxy::Direct));
+    let (ctx, venues_tx) = build_context_with_proxy(
+        secrets,
+        LongbridgeRegion::Global,
+        ProxyTable::default().with_override(longbridge_route_key(), ProxyRule::Http(proxy_ep)),
+        Arc::clone(&sys) as Arc<dyn SystemProxyProvider>,
+    );
+    let endpoints = LongbridgeEndpoints {
+        http_origin: SmolStr::new(format!("http://{http_addr}")),
+        ws_origin: SmolStr::new(format!("ws://{ws_addr}/v2")),
+        nasdaq_listed_url: SmolStr::new(format!("http://{http_addr}/nasdaqlisted.txt")),
+        other_listed_url: SmolStr::new(format!("http://{http_addr}/otherlisted.txt")),
+        heartbeat_interval: Duration::from_secs(30),
+        liveness_timeout: Duration::from_secs(5),
+        rpc_timeout: Duration::from_secs(3),
+    };
+    let adapter = LongbridgeAdapter::with_endpoints(endpoints);
+    let key = ListingKey::new(us_route(), "AAPL/USD");
+
+    let mut sub_route = adapter.subscribe_ticker(&ctx, key.clone()).await.unwrap();
+    let _ = ctx.transport.router().update_table(ProxyTable::default());
+    let _ = adapter.ticker(&ctx, key.clone()).await.unwrap();
+    assert_eq!(
+        wait_closed(&mut sub_route).await,
+        StreamCloseReason::RouteChanged
+    );
+
+    let mut sub_auth = adapter.subscribe_ticker(&ctx, key.clone()).await.unwrap();
+    venues_tx
+        .send(Arc::new(VenuesSnapshot {
+            settings: VenueSettings {
+                longbridge_region: LongbridgeRegion::Global,
+                longbridge_has_credentials: true,
+                ..VenueSettings::default()
+            },
+            generation: 2,
+            longbridge_credentials_generation: 2,
+        }))
+        .unwrap();
+    let _ = adapter.ticker(&ctx, key).await.unwrap();
+    assert_eq!(
+        wait_closed(&mut sub_auth).await,
+        StreamCloseReason::Authentication
+    );
+
+    adapter.disconnect();
+    proxy_cancel.cancel();
+}
+
+#[tokio::test]
+async fn session_metric_gate_prevents_leak_on_immediate_external_close() {
+    let http_state = Arc::new(Mutex::new(MockHttpState::default()));
+    let http_addr = spawn_http_server(Arc::clone(&http_state)).await;
+    let ws_mode = Arc::new(Mutex::new(WsServerMode::Normal));
+    let ws_log = Arc::new(WsServerLog::default());
+    let ws_addr = spawn_longbridge_ws_server(Arc::clone(&ws_mode), Arc::clone(&ws_log)).await;
+
+    let secrets = populated_secrets("").await;
+    let (ctx, _) = build_context(secrets, LongbridgeRegion::Global);
+    let endpoints = LongbridgeEndpoints {
+        http_origin: SmolStr::new(format!("http://{http_addr}")),
+        ws_origin: SmolStr::new(format!("ws://{ws_addr}/v2")),
+        nasdaq_listed_url: SmolStr::new(format!("http://{http_addr}/nasdaqlisted.txt")),
+        other_listed_url: SmolStr::new(format!("http://{http_addr}/otherlisted.txt")),
+        heartbeat_interval: Duration::from_secs(30),
+        liveness_timeout: Duration::from_secs(5),
+        rpc_timeout: Duration::from_secs(3),
+    };
+    let metrics_rx = ctx.ws_pool.subscribe_metrics();
+
+    for _ in 0..20 {
+        let session = QuoteSession::connect(
+            &ctx,
+            &endpoints,
+            1,
+            LongbridgeRegion::Global,
+            &CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+        session.close_external_with_reason(&ctx.ws_pool, StreamCloseReason::RouteChanged);
+        assert!(!ctx.ws_pool.has_active_venue_ws(VenueId::Longbridge));
+        assert!(
+            !metrics_rx
+                .borrow()
+                .iter()
+                .any(|m| m.id.as_str() == LONGBRIDGE_METRIC_ID)
+        );
+        tokio::task::yield_now().await;
+        assert!(!ctx.ws_pool.has_active_venue_ws(VenueId::Longbridge));
+        assert!(
+            !metrics_rx
+                .borrow()
+                .iter()
+                .any(|m| m.id.as_str() == LONGBRIDGE_METRIC_ID)
+        );
+    }
+
+    tokio::time::sleep(Duration::from_millis(30)).await;
+    assert!(!ctx.ws_pool.has_active_venue_ws(VenueId::Longbridge));
+    assert!(
+        !metrics_rx
+            .borrow()
+            .iter()
+            .any(|m| m.id.as_str() == LONGBRIDGE_METRIC_ID)
+    );
 }

@@ -1,14 +1,13 @@
 use std::{
     sync::{
         Arc,
-        atomic::{AtomicU64, Ordering},
+        atomic::{AtomicU8, AtomicU64, Ordering},
     },
     time::Duration,
 };
 
 use ahash::AHashMap;
 use bytes::Bytes;
-use dashmap::DashMap;
 use data_core::{
     stream::{
         DataStream, PushOutcome, StreamCloseReason, StreamProducer, StreamState,
@@ -22,7 +21,7 @@ use market_model::{
     error::MarketError,
     venue::{VenueId, VenueMask},
 };
-use parking_lot::Mutex;
+use parking_lot::{Mutex, RwLock};
 use smol_str::{SmolStr, format_smolstr};
 use tokio::{
     runtime::Handle,
@@ -32,7 +31,7 @@ use tokio_util::sync::CancellationToken;
 use transport::{
     error::TransportError,
     hub::TransportHub,
-    proxy::router::RouteKey,
+    proxy::router::{ProxyRouter, ResolvedRoute, RouteCheck, RouteKey},
     rtt::{WsRttAction, WsRttConfig, WsRttProber},
     ws::{WsMessage, WsStream},
 };
@@ -43,7 +42,25 @@ pub struct WsConnKey {
     pub venue: VenueId,
     pub scope: SmolStr,
     pub url: SmolStr,
-    pub credential_generation: u64,
+}
+
+const CLOSE_REASONS: [StreamCloseReason; 9] = [
+    StreamCloseReason::Completed,
+    StreamCloseReason::Cancelled,
+    StreamCloseReason::Disconnected,
+    StreamCloseReason::Authentication,
+    StreamCloseReason::EntitlementRequired,
+    StreamCloseReason::RouteChanged,
+    StreamCloseReason::ResyncFailed,
+    StreamCloseReason::Protocol,
+    StreamCloseReason::ServiceClosed,
+];
+
+fn decode_close_reason(raw: u8) -> StreamCloseReason {
+    CLOSE_REASONS
+        .get(raw as usize)
+        .copied()
+        .unwrap_or(StreamCloseReason::Cancelled)
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -110,8 +127,10 @@ enum SessionCmd {
 
 pub struct WsSession {
     key: WsConnKey,
-    route_generation: Arc<AtomicU64>,
-    os_fingerprint: Arc<AtomicU64>,
+    route_key: RouteKey,
+    url: Url,
+    active_route: Arc<Mutex<ResolvedRoute>>,
+    close_reason: Arc<AtomicU8>,
     cmd_tx: mpsc::UnboundedSender<SessionCmd>,
     cancel: CancellationToken,
     next_sub_id: AtomicU64,
@@ -159,16 +178,17 @@ impl WsSession {
         &self.key
     }
 
-    pub fn route_generation(&self) -> u64 {
-        self.route_generation.load(Ordering::Acquire)
-    }
-
-    pub fn os_fingerprint(&self) -> u64 {
-        self.os_fingerprint.load(Ordering::Acquire)
+    pub fn active_route(&self) -> ResolvedRoute {
+        self.active_route.lock().clone()
     }
 
     pub fn is_closed(&self) -> bool {
         self.cancel.is_cancelled() || self.cmd_tx.is_closed()
+    }
+
+    pub fn close_with_reason(&self, reason: StreamCloseReason) {
+        self.close_reason.store(reason as u8, Ordering::Release);
+        self.cancel.cancel();
     }
 
     pub fn close(&self) {
@@ -372,12 +392,46 @@ fn build_conn_metric(
     }
 }
 
+struct InflightDial {
+    route_key: RouteKey,
+    url: Url,
+    resolved_route: ResolvedRoute,
+    cancel: CancellationToken,
+}
+
+enum SlotState {
+    Empty,
+    Connecting(InflightDial),
+    Connected(Arc<WsSession>),
+}
+
+struct SlotEntry {
+    connect_lock: tokio::sync::Mutex<()>,
+    state: Mutex<SlotState>,
+}
+
+struct ConnectingGuard<'a> {
+    slot: &'a SlotEntry,
+    armed: bool,
+}
+
+impl Drop for ConnectingGuard<'_> {
+    fn drop(&mut self) {
+        if self.armed {
+            let mut state = self.slot.state.lock();
+            if matches!(*state, SlotState::Connecting(_)) {
+                *state = SlotState::Empty;
+            }
+        }
+    }
+}
+
 pub struct WsConnectionPool {
     runtime: Handle,
     transport: Arc<TransportHub>,
     reconnect: ReconnectPolicy,
     rtt_config: WsRttConfig,
-    slots: DashMap<WsConnKey, Arc<tokio::sync::Mutex<Option<Arc<WsSession>>>>>,
+    slots: RwLock<AHashMap<WsConnKey, Arc<SlotEntry>>>,
     metrics: Arc<WsMetricsTracker>,
     venue_epochs: [AtomicU64; VenueId::ALL.len()],
     venue_tokens: [Mutex<CancellationToken>; VenueId::ALL.len()],
@@ -394,7 +448,7 @@ impl WsConnectionPool {
             transport,
             reconnect,
             rtt_config: WsRttConfig::market_default(),
-            slots: DashMap::new(),
+            slots: RwLock::new(AHashMap::new()),
             metrics: Arc::new(WsMetricsTracker::new()),
             venue_epochs,
             venue_tokens,
@@ -436,24 +490,28 @@ impl WsConnectionPool {
     }
 
     pub fn has_active_venue_ws(&self, venue: VenueId) -> bool {
-        let has_slot = self.slots.iter().any(|entry| {
-            entry.key().venue == venue
-                && entry
-                    .value()
-                    .try_lock()
-                    .map_or(true, |g| g.as_ref().is_some_and(|s| !s.is_closed()))
-        });
+        let has_slot = {
+            let slots = self.slots.read();
+            slots.iter().any(|(key, entry)| {
+                key.venue == venue
+                    && match &*entry.state.lock() {
+                        SlotState::Empty => false,
+                        SlotState::Connecting(_) => true,
+                        SlotState::Connected(s) => !s.is_closed(),
+                    }
+            })
+        };
         has_slot || self.metrics.has_active_stream(venue)
     }
 
     pub fn active_sessions(&self) -> usize {
-        self.slots
-            .iter()
-            .filter(|entry| {
-                entry
-                    .value()
-                    .try_lock()
-                    .map_or(true, |g| g.as_ref().is_some_and(|s| !s.is_closed()))
+        let slots = self.slots.read();
+        slots
+            .values()
+            .filter(|entry| match &*entry.state.lock() {
+                SlotState::Empty => false,
+                SlotState::Connecting(_) => true,
+                SlotState::Connected(s) => !s.is_closed(),
             })
             .count()
     }
@@ -472,121 +530,299 @@ impl WsConnectionPool {
             return Err(MarketError::Cancelled);
         }
 
-        let slot = self
-            .slots
-            .entry(key.clone())
-            .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(None)))
-            .clone();
-
-        let mut guard = slot.lock().await;
-        if self.venue_epoch(key.venue) != epoch_before || venue_token.is_cancelled() {
-            return Err(MarketError::Cancelled);
-        }
-        if let Some(existing) = guard.as_ref()
-            && !existing.is_closed()
-        {
-            return Ok(Arc::clone(existing));
-        }
-
         let url = Url::parse(key.url.as_str()).map_err(|_| MarketError::InvalidRequest {
             reason: SmolStr::new_static("invalid websocket url"),
         })?;
 
-        let dial_cancel = venue_token.child_token();
-        let connect_fut = self.transport.ws_pool().connect(
-            self.transport.router(),
-            self.transport.lifecycle(),
-            &route_key,
-            url.clone(),
-            headers.clone(),
-            &dial_cancel,
-        );
-        let stream = tokio::select! {
-            biased;
-            _ = cancel.cancelled() => {
-                dial_cancel.cancel();
+        loop {
+            if cancel.is_cancelled()
+                || self.venue_epoch(key.venue) != epoch_before
+                || venue_token.is_cancelled()
+            {
                 return Err(MarketError::Cancelled);
             }
-            res = connect_fut => res.map_err(map_transport_error)?,
-        };
 
-        if self.venue_epoch(key.venue) != epoch_before || venue_token.is_cancelled() {
-            stream.close().await;
-            return Err(MarketError::Cancelled);
-        }
+            let slot = {
+                let existing = self.slots.read().get(&key).cloned();
+                match existing {
+                    Some(slot) => slot,
+                    None => self
+                        .slots
+                        .write()
+                        .entry(key.clone())
+                        .or_insert_with(|| {
+                            Arc::new(SlotEntry {
+                                connect_lock: tokio::sync::Mutex::new(()),
+                                state: Mutex::new(SlotState::Empty),
+                            })
+                        })
+                        .clone(),
+                }
+            };
 
-        let route_generation = Arc::new(AtomicU64::new(stream.route().table_generation));
-        let os_fingerprint = Arc::new(AtomicU64::new(stream.route().os_fingerprint));
-        let (cmd_tx, cmd_rx) = mpsc::unbounded_channel();
-        let session_cancel = venue_token.child_token();
-
-        let session = Arc::new(WsSession {
-            key: key.clone(),
-            route_generation: Arc::clone(&route_generation),
-            os_fingerprint: Arc::clone(&os_fingerprint),
-            cmd_tx,
-            cancel: session_cancel.clone(),
-            next_sub_id: AtomicU64::new(0),
-        });
-
-        let metric_id = format_smolstr!("{}:{}", key.venue.as_str(), key.scope);
-        let prober_seed = self.next_prober_seed.fetch_add(1, Ordering::Relaxed);
-        let actor_cfg = SessionActorConfig {
-            runtime: self.runtime.clone(),
-            key,
-            metric_id,
-            metrics: Arc::clone(&self.metrics),
-            route_generation,
-            os_fingerprint,
-            transport: Arc::clone(&self.transport),
-            route_key,
-            url,
-            headers,
-            keepalive,
-            reconnect: self.reconnect,
-            rtt_config: self.rtt_config,
-            prober_seed,
-        };
-        self.runtime.spawn(async move {
-            run_session_actor(actor_cfg, stream, cmd_rx, session_cancel).await;
-        });
-
-        *guard = Some(Arc::clone(&session));
-        Ok(session)
-    }
-
-    pub fn invalidate_stale(
-        &self,
-        min_route_gen: u64,
-        current_os_fp: Option<u64>,
-        venue_cred_gen: Option<(VenueId, u64)>,
-    ) {
-        let mut stale_keys = Vec::new();
-        for entry in self.slots.iter() {
-            let key = entry.key();
-            let cred_stale = venue_cred_gen.is_some_and(|(v, cred_gen)| {
-                key.venue == v && key.credential_generation < cred_gen
-            });
-            if let Ok(mut guard) = entry.value().try_lock()
-                && let Some(session) = guard.as_ref()
+            let _connect_guard = tokio::select! {
+                biased;
+                _ = cancel.cancelled() => return Err(MarketError::Cancelled),
+                _ = venue_token.cancelled() => return Err(MarketError::Cancelled),
+                guard = slot.connect_lock.lock() => guard,
+            };
+            if cancel.is_cancelled()
+                || self.venue_epoch(key.venue) != epoch_before
+                || venue_token.is_cancelled()
             {
-                let route_stale = session.route_generation() < min_route_gen;
-                let os_stale = current_os_fp.is_some_and(|fp| {
-                    let s_fp = session.os_fingerprint();
-                    s_fp != 0 && s_fp != fp
-                });
-                if route_stale || os_stale || cred_stale {
-                    session.close();
-                    *guard = None;
-                    stale_keys.push(key.clone());
+                return Err(MarketError::Cancelled);
+            }
+
+            let precheck_registered = {
+                let slots = self.slots.read();
+                if !slots.get(&key).is_some_and(|cur| Arc::ptr_eq(cur, &slot)) {
+                    false
+                } else {
+                    let state_guard = slot.state.lock();
+                    if let SlotState::Connected(existing) = &*state_guard
+                        && !existing.is_closed()
+                    {
+                        return Ok(Arc::clone(existing));
+                    }
+                    true
+                }
+            };
+            if !precheck_registered {
+                continue;
+            }
+
+            let resolved_route = self
+                .transport
+                .router()
+                .resolve(&route_key, &url)
+                .map_err(map_transport_error)?;
+            let dial_cancel = venue_token.child_token();
+
+            let registered = {
+                let slots = self.slots.read();
+                if !slots.get(&key).is_some_and(|cur| Arc::ptr_eq(cur, &slot)) {
+                    false
+                } else {
+                    let mut state_guard = slot.state.lock();
+                    *state_guard = SlotState::Connecting(InflightDial {
+                        route_key: route_key.clone(),
+                        url: url.clone(),
+                        resolved_route,
+                        cancel: dial_cancel.clone(),
+                    });
+                    true
+                }
+            };
+            if !registered {
+                continue;
+            }
+
+            let mut connecting_guard = ConnectingGuard {
+                slot: &slot,
+                armed: true,
+            };
+
+            let connect_fut = self.transport.ws_pool().connect(
+                self.transport.router(),
+                self.transport.lifecycle(),
+                &route_key,
+                url.clone(),
+                headers.clone(),
+                &dial_cancel,
+            );
+            let stream = tokio::select! {
+                biased;
+                _ = cancel.cancelled() => {
+                    dial_cancel.cancel();
+                    return Err(MarketError::Cancelled);
+                }
+                res = connect_fut => res.map_err(map_transport_error)?,
+            };
+
+            let session_res = {
+                let slots = self.slots.read();
+                let still_registered = slots.get(&key).is_some_and(|cur| Arc::ptr_eq(cur, &slot));
+                let mut state_guard = slot.state.lock();
+                let stale_or_cancelled = !still_registered
+                    || dial_cancel.is_cancelled()
+                    || self.venue_epoch(key.venue) != epoch_before
+                    || venue_token.is_cancelled();
+                let route_check = if stale_or_cancelled {
+                    RouteCheck::Changed
+                } else {
+                    self.transport
+                        .router()
+                        .check_route(&route_key, &url, stream.route())
+                };
+                match route_check {
+                    RouteCheck::Changed => {
+                        if matches!(*state_guard, SlotState::Connecting(_)) {
+                            *state_guard = SlotState::Empty;
+                        }
+                        connecting_guard.armed = false;
+                        Err(stream)
+                    }
+                    RouteCheck::Unchanged | RouteCheck::MetadataUpdated(_) => {
+                        let final_route = match route_check {
+                            RouteCheck::MetadataUpdated(next) => next,
+                            _ => stream.route().clone(),
+                        };
+                        let active_route = Arc::new(Mutex::new(final_route));
+                        let close_reason =
+                            Arc::new(AtomicU8::new(StreamCloseReason::Cancelled as u8));
+                        let (cmd_tx, cmd_rx) = mpsc::unbounded_channel();
+                        let session_cancel = venue_token.child_token();
+
+                        let session = Arc::new(WsSession {
+                            key: key.clone(),
+                            route_key: route_key.clone(),
+                            url: url.clone(),
+                            active_route: Arc::clone(&active_route),
+                            close_reason: Arc::clone(&close_reason),
+                            cmd_tx,
+                            cancel: session_cancel.clone(),
+                            next_sub_id: AtomicU64::new(0),
+                        });
+
+                        let metric_id = format_smolstr!("{}:{}", key.venue.as_str(), key.scope);
+                        let prober_seed = self.next_prober_seed.fetch_add(1, Ordering::Relaxed);
+                        let actor_cfg = SessionActorConfig {
+                            runtime: self.runtime.clone(),
+                            key,
+                            metric_id,
+                            metrics: Arc::clone(&self.metrics),
+                            active_route,
+                            close_reason,
+                            transport: Arc::clone(&self.transport),
+                            route_key,
+                            url,
+                            headers,
+                            keepalive,
+                            reconnect: self.reconnect,
+                            rtt_config: self.rtt_config,
+                            prober_seed,
+                        };
+                        self.runtime.spawn(async move {
+                            run_session_actor(actor_cfg, stream, cmd_rx, session_cancel).await;
+                        });
+
+                        *state_guard = SlotState::Connected(Arc::clone(&session));
+                        connecting_guard.armed = false;
+                        Ok(session)
+                    }
+                }
+            };
+            match session_res {
+                Ok(session) => return Ok(session),
+                Err(stream) => {
+                    stream.close().await;
+                    return Err(MarketError::Cancelled);
                 }
             }
         }
-        for key in stale_keys {
-            self.slots.remove(&key);
-            self.metrics
-                .remove(&format_smolstr!("{}:{}", key.venue.as_str(), key.scope));
+    }
+
+    fn remove_emptied_slots(&self, emptied_keys: &[WsConnKey]) {
+        let mut removed_metrics = Vec::with_capacity(emptied_keys.len());
+        {
+            let mut slots = self.slots.write();
+            for key in emptied_keys {
+                if let Some(slot) = slots.get(key)
+                    && matches!(*slot.state.lock(), SlotState::Empty)
+                {
+                    slots.remove(key);
+                    removed_metrics.push(format_smolstr!("{}:{}", key.venue.as_str(), key.scope));
+                }
+            }
         }
+        for id in removed_metrics {
+            self.metrics.remove(&id);
+        }
+    }
+
+    pub fn invalidate_stale_routes(&self, router: &ProxyRouter) -> VenueMask {
+        let mut mask = VenueMask::EMPTY;
+        let mut emptied_keys = Vec::new();
+        {
+            let slots = self.slots.read();
+            for (key, entry) in slots.iter() {
+                let mut state = entry.state.lock();
+                match &mut *state {
+                    SlotState::Empty => {}
+                    SlotState::Connected(session) => {
+                        let mut active = session.active_route.lock();
+                        match router.check_route(&session.route_key, &session.url, &active) {
+                            RouteCheck::Unchanged => {}
+                            RouteCheck::MetadataUpdated(next) => {
+                                *active = next;
+                            }
+                            RouteCheck::Changed => {
+                                drop(active);
+                                session.close_with_reason(StreamCloseReason::RouteChanged);
+                                *state = SlotState::Empty;
+                                mask.insert(key.venue);
+                                emptied_keys.push(key.clone());
+                            }
+                        }
+                    }
+                    SlotState::Connecting(dial) => {
+                        match router.check_route(&dial.route_key, &dial.url, &dial.resolved_route) {
+                            RouteCheck::Unchanged => {}
+                            RouteCheck::MetadataUpdated(next) => {
+                                dial.resolved_route = next;
+                            }
+                            RouteCheck::Changed => {
+                                dial.cancel.cancel();
+                                mask.insert(key.venue);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if !emptied_keys.is_empty() {
+            self.remove_emptied_slots(&emptied_keys);
+        }
+        mask
+    }
+
+    pub fn invalidate_venue_where<F>(
+        &self,
+        venue: VenueId,
+        reason: StreamCloseReason,
+        predicate: F,
+    ) -> usize
+    where
+        F: Fn(&WsConnKey) -> bool,
+    {
+        let mut count = 0usize;
+        let mut emptied_keys = Vec::new();
+        {
+            let slots = self.slots.read();
+            for (key, entry) in slots.iter() {
+                if key.venue != venue || !predicate(key) {
+                    continue;
+                }
+                let mut state = entry.state.lock();
+                match &mut *state {
+                    SlotState::Empty => {}
+                    SlotState::Connected(session) => {
+                        session.close_with_reason(reason);
+                        *state = SlotState::Empty;
+                        emptied_keys.push(key.clone());
+                        count += 1;
+                    }
+                    SlotState::Connecting(dial) => {
+                        dial.cancel.cancel();
+                        count += 1;
+                    }
+                }
+            }
+        }
+        if !emptied_keys.is_empty() {
+            self.remove_emptied_slots(&emptied_keys);
+        }
+        count
     }
 
     pub fn close_venue(&self, venue: VenueId) {
@@ -598,33 +834,35 @@ impl WsConnectionPool {
         };
         prev_token.cancel();
 
-        let mut keys_to_remove = Vec::new();
-        for entry in self.slots.iter() {
-            if entry.key().venue == venue {
-                if let Ok(mut guard) = entry.value().try_lock()
-                    && let Some(session) = guard.take()
-                {
-                    session.close();
+        {
+            let mut slots = self.slots.write();
+            slots.retain(|key, entry| {
+                if key.venue != venue {
+                    return true;
                 }
-                keys_to_remove.push(entry.key().clone());
-            }
-        }
-        for key in keys_to_remove {
-            self.slots.remove(&key);
+                let mut state = entry.state.lock();
+                match std::mem::replace(&mut *state, SlotState::Empty) {
+                    SlotState::Empty => {}
+                    SlotState::Connecting(dial) => dial.cancel.cancel(),
+                    SlotState::Connected(session) => session.close(),
+                }
+                false
+            });
         }
 
         self.metrics.remove_venue(venue);
     }
 
     pub fn close_all(&self) {
-        for entry in self.slots.iter() {
-            if let Ok(mut guard) = entry.value().try_lock()
-                && let Some(session) = guard.take()
-            {
-                session.close();
+        let mut slots = self.slots.write();
+        for (_, entry) in slots.drain() {
+            let mut state = entry.state.lock();
+            match std::mem::replace(&mut *state, SlotState::Empty) {
+                SlotState::Empty => {}
+                SlotState::Connecting(dial) => dial.cancel.cancel(),
+                SlotState::Connected(session) => session.close(),
             }
         }
-        self.slots.clear();
     }
 }
 
@@ -633,8 +871,8 @@ struct SessionActorConfig {
     key: WsConnKey,
     metric_id: SmolStr,
     metrics: Arc<WsMetricsTracker>,
-    route_generation: Arc<AtomicU64>,
-    os_fingerprint: Arc<AtomicU64>,
+    active_route: Arc<Mutex<ResolvedRoute>>,
+    close_reason: Arc<AtomicU8>,
     transport: Arc<TransportHub>,
     route_key: RouteKey,
     url: Url,
@@ -662,7 +900,8 @@ async fn run_session_actor(
                 stream.close().await;
             }
             cfg.metrics.remove(&cfg.metric_id);
-            close_all_subs(&subs, StreamCloseReason::Cancelled);
+            let reason = decode_close_reason(cfg.close_reason.load(Ordering::Acquire));
+            close_all_subs(&subs, reason);
             return;
         }
         if let Some(mut stream) = active_stream.take() {
@@ -690,7 +929,8 @@ async fn run_session_actor(
             stream.close().await;
             if !disconnected || cancel.is_cancelled() {
                 cfg.metrics.remove(&cfg.metric_id);
-                close_all_subs(&subs, StreamCloseReason::Cancelled);
+                let reason = decode_close_reason(cfg.close_reason.load(Ordering::Acquire));
+                close_all_subs(&subs, reason);
                 return;
             }
         }
@@ -727,7 +967,8 @@ async fn run_session_actor(
                 biased;
                 _ = cancel.cancelled() => {
                     cfg.metrics.remove(&cfg.metric_id);
-                    close_all_subs(&subs, StreamCloseReason::Cancelled);
+                    let reason = decode_close_reason(cfg.close_reason.load(Ordering::Acquire));
+                    close_all_subs(&subs, reason);
                     return;
                 }
                 _ = &mut sleep => break,
@@ -750,10 +991,7 @@ async fn run_session_actor(
             )
             .await
         {
-            cfg.route_generation
-                .store(new_stream.route().table_generation, Ordering::Release);
-            cfg.os_fingerprint
-                .store(new_stream.route().os_fingerprint, Ordering::Release);
+            *cfg.active_route.lock() = new_stream.route().clone();
 
             let payloads: Vec<WsMessage> = subs
                 .lock()

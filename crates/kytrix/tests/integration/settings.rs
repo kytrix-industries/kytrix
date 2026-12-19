@@ -143,9 +143,7 @@ fn settings_search_live_theme_proxy_venues_and_account() {
             name: SmolStr::new_static("corp"),
         },
     );
-    let table =
-        h.rt.block_on(build_proxy_table(&net, h.secrets.as_ref(), 42));
-    assert_eq!(table.generation, 42);
+    let table = h.rt.block_on(build_proxy_table(&net, h.secrets.as_ref()));
     assert!(matches!(table.default, ProxyRule::System));
     match table.overrides.get(&RouteKey::new_static("venue:binance")) {
         Some(ProxyRule::Socks5(ep)) => {
@@ -159,7 +157,7 @@ fn settings_search_live_theme_proxy_venues_and_account() {
         other => panic!("expected socks5 proxy rule, got {other:?}"),
     }
 
-    h.shell.services().config.bump_venue_credentials();
+    h.shell.services().config.bump_longbridge_credentials();
 
     let eth_short = shorten_wallet_address(
         WalletKind::Ethereum,
@@ -724,4 +722,177 @@ fn window_locale_synchronizes_on_startup_and_hot_switch() {
         h.headless.window(h.win_id).expect("win").locale(),
         Some("en")
     );
+}
+
+#[test]
+fn password_only_proxy_save_bumps_network_secrets_and_propagates_to_router() {
+    let fixed: Timestamp = "2026-07-15T14:30:00Z".parse().expect("ts");
+    let mut h = TestHarness::build(false, None, fixed);
+
+    h.rt.block_on(async {
+        h.secrets
+            .set(
+                &SecretKey::ProxyPassword(SmolStr::new_static("corp")),
+                Zeroizing::new("old-pw".to_owned()),
+            )
+            .await
+            .expect("set initial proxy pw");
+    });
+
+    let mut net_rx = h.shell.services().config.subscribe_network();
+
+    h.shell
+        .services()
+        .config
+        .update(|cfg: &mut AppConfig| {
+            cfg.network.upsert_proxy(
+                SmolStr::new_static("corp"),
+                NamedProxyConfig {
+                    protocol: ProxyProtocol::Http,
+                    host: SmolStr::new_static("127.0.0.1"),
+                    port: 7890,
+                    username: Some(SmolStr::new_static("alice")),
+                    has_password: true,
+                    resolve_dns_at_remote: false,
+                },
+            )?;
+            cfg.network.route_overrides.insert(
+                SmolStr::new_static("venue:binance"),
+                ProxyRoute::Named {
+                    name: SmolStr::new_static("corp"),
+                },
+            );
+            Ok(())
+        })
+        .expect("seed proxy config");
+    h.sync_config();
+
+    let initial_snap = net_rx.borrow_and_update().clone();
+    let initial_table = h.rt.block_on(build_proxy_table(
+        &initial_snap.settings,
+        h.secrets.as_ref(),
+    ));
+    let router = transport::proxy::router::ProxyRouter::new(
+        initial_table,
+        Arc::new(transport::proxy::router::DefaultSystemProxy::default()),
+    );
+    let binance_key = RouteKey::new_static("venue:binance");
+    let okx_key = RouteKey::new_static("venue:okx");
+    let target_url = Url::parse("https://api.binance.com/api/v3/ping").expect("url");
+    let okx_url = Url::parse("https://www.okx.com/api/v5/public/time").expect("url");
+    let bn_before = router
+        .resolve(&binance_key, &target_url)
+        .expect("bn before");
+    let okx_before = router.resolve(&okx_key, &okx_url).expect("okx before");
+    match &bn_before.proxy {
+        transport::proxy::router::ResolvedProxy::Http(ep) => {
+            assert_eq!(
+                ep.auth.as_ref().map(|a| a.password.as_str()),
+                Some("old-pw")
+            );
+        }
+        other => panic!("expected http proxy, got {other:?}"),
+    }
+
+    h.shell
+        .settings_modal_mut()
+        .open(SettingsPageId::ProxyServers);
+    h.step_ms(16.0);
+    h.step_ms(16.0);
+
+    let tr = h.shell.host().language.translate().clone();
+    let edit_label = tr.text("settings_ui.market_participants.edit_credentials");
+    let confirm_label = tr.text("common.confirm");
+    let detail_pane = settings_detail_pane(&h);
+    let edit_btn = {
+        let win = h.headless.window(h.win_id).expect("win");
+        find_visible_button_by_text(win, detail_pane, edit_label.as_str()).expect("edit btn")
+    };
+    h.click_node(edit_btn);
+    h.step_ms(16.0);
+
+    let pw_node = {
+        h.wait_until(Duration::from_secs(3), |h| {
+            let win = h.headless.window(h.win_id).expect("win");
+            widget::headless::assertions::dom_nodes(win)
+                .into_iter()
+                .any(|n| {
+                    n.visible
+                        && n.a11y_role == Some(accesskit::Role::TextInput)
+                        && win.editor_text(n.id).as_deref() == Some("old-pw")
+                })
+        });
+        let win = h.headless.window(h.win_id).expect("win");
+        widget::headless::assertions::dom_nodes(win)
+            .into_iter()
+            .rfind(|n| {
+                n.visible
+                    && n.a11y_role == Some(accesskit::Role::TextInput)
+                    && win.editor_text(n.id).as_deref() == Some("old-pw")
+            })
+            .expect("password input")
+            .id
+    };
+    h.click_node(pw_node);
+    h.step_ms(16.0);
+    h.type_text("-v2");
+    h.step_ms(16.0);
+
+    let confirm_btn = {
+        let win = h.headless.window(h.win_id).expect("win");
+        widget::headless::assertions::dom_nodes(win)
+            .into_iter()
+            .rfind(|n| {
+                if !n.visible || n.a11y_role != Some(accesskit::Role::Button) {
+                    return false;
+                }
+                if n.a11y_label.as_deref() == Some(confirm_label.as_str()) {
+                    return true;
+                }
+                let mut stack = vec![n.id];
+                while let Some(cur) = stack.pop() {
+                    if win
+                        .text_content(cur)
+                        .is_some_and(|c| c.text.as_str() == confirm_label.as_str())
+                    {
+                        return true;
+                    }
+                    stack.extend(win.children(cur));
+                }
+                false
+            })
+            .expect("confirm button")
+            .id
+    };
+    h.click_node(confirm_btn);
+
+    h.wait_until(Duration::from_secs(3), |_| {
+        net_rx.has_changed().unwrap_or(false)
+    });
+    let next_snap = net_rx.borrow_and_update().clone();
+    assert!(next_snap.generation > initial_snap.generation);
+    assert_eq!(next_snap.settings, initial_snap.settings);
+
+    let next_table =
+        h.rt.block_on(build_proxy_table(&next_snap.settings, h.secrets.as_ref()));
+    let outcome = router.update_table(next_table);
+    assert!(outcome.changed);
+    assert!(!outcome.default_changed);
+    assert_eq!(
+        outcome.changed_routes.as_ref(),
+        std::slice::from_ref(&binance_key)
+    );
+
+    let bn_after = router.resolve(&binance_key, &target_url).expect("bn after");
+    let okx_after = router.resolve(&okx_key, &okx_url).expect("okx after");
+    assert_eq!(okx_after.route_generation, okx_before.route_generation);
+    match &bn_after.proxy {
+        transport::proxy::router::ResolvedProxy::Http(ep) => {
+            assert_eq!(
+                ep.auth.as_ref().map(|a| a.password.as_str()),
+                Some("old-pw-v2")
+            );
+        }
+        other => panic!("expected http proxy, got {other:?}"),
+    }
 }

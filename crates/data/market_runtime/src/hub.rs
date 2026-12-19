@@ -11,7 +11,7 @@ use config::{hub::VenuesSnapshot, secret::SecretStore};
 use data_core::{
     address::EvmAddress,
     download::BoxFuture,
-    stream::DataStream,
+    stream::{DataStream, StreamCloseReason},
     time::UnixMillis,
     ws_metrics::{WsConnectionMetrics, WsConnectionState, WsMetricKind},
 };
@@ -34,13 +34,19 @@ use market_model::{
         PredictionLegRef, PredictionOrderBook, PredictionOrderBookUpdate, PredictionRange,
         PredictionSeries,
     },
-    venue::{CapabilityId, VenueId, VenueMask, VenueRoute, venue_requires_credentials},
+    venue::{
+        BINANCE_SPOT, CapabilityId, VenueId, VenueMask, VenueRoute, venue_requires_credentials,
+    },
 };
 use parking_lot::Mutex;
 use smol_str::{SmolStr, format_smolstr};
 use tokio::{runtime::Handle, sync::watch};
 use tokio_util::sync::CancellationToken;
-use transport::hub::TransportHub;
+use transport::{
+    hub::TransportHub,
+    proxy::router::{ProxyRouter, ProxyRouterEvent, ResolvedRoute, RouteCheck},
+};
+use url::Url;
 
 use crate::{
     adapter::{
@@ -58,6 +64,8 @@ struct IdleProbeSlot {
     probe_id: u64,
     inflight: bool,
     last_probed_at: Option<Instant>,
+    last_target_url: Option<Url>,
+    last_route: Option<ResolvedRoute>,
 }
 
 impl IdleProbeSlot {
@@ -67,6 +75,8 @@ impl IdleProbeSlot {
             probe_id: 0,
             inflight: false,
             last_probed_at: None,
+            last_target_url: None,
+            last_route: None,
         }
     }
 }
@@ -103,6 +113,8 @@ impl IdleProbeController {
         slot.probe_id = self.next_probe_id.fetch_add(1, Ordering::Relaxed) + 1;
         slot.inflight = false;
         slot.last_probed_at = None;
+        slot.last_target_url = None;
+        slot.last_route = None;
     }
 }
 
@@ -141,6 +153,12 @@ impl MarketHubRuntime {
 
         let now = Instant::now();
         let probe_cancel = self.ctx.ws_pool.venue_token(venue).child_token();
+        let resolved_route = self
+            .ctx
+            .transport
+            .router()
+            .resolve(&target.route_key, &target.url)
+            .ok();
         let my_id;
         let expected_epoch;
         {
@@ -169,6 +187,8 @@ impl MarketHubRuntime {
             slot.probe_id = my_id;
             slot.inflight = true;
             slot.last_probed_at = Some(now);
+            slot.last_target_url = Some(target.url.clone());
+            slot.last_route = resolved_route;
             expected_epoch = self.venue_epochs[venue as usize].load(Ordering::Acquire);
         }
 
@@ -210,6 +230,34 @@ impl MarketHubRuntime {
                 );
             }
         });
+    }
+
+    fn idle_probe_route_changed(&self, venue: VenueId, router: &ProxyRouter) -> bool {
+        if !self.is_loaded(venue) || self.ctx.ws_pool.has_active_venue_ws(venue) {
+            return false;
+        }
+        let Some(adapter) = self.adapters.get(&venue) else {
+            return false;
+        };
+        let Some(target) = adapter.probe_target(&self.ctx) else {
+            return false;
+        };
+        let mut slots = self.idle_probes.slots.lock();
+        let slot = &mut slots[venue as usize];
+        if slot.last_target_url.as_ref() != Some(&target.url) {
+            return true;
+        }
+        match slot.last_route.as_mut() {
+            None => slot.inflight || slot.last_probed_at.is_some(),
+            Some(active) => match router.check_route(&target.route_key, &target.url, active) {
+                RouteCheck::Unchanged => false,
+                RouteCheck::MetadataUpdated(next) => {
+                    *active = next;
+                    false
+                }
+                RouteCheck::Changed => true,
+            },
+        }
     }
 }
 
@@ -405,11 +453,12 @@ impl MarketHub {
 
 async fn watch_config_changes(
     shared: Weak<MarketHubRuntime>,
-    router: Arc<transport::proxy::router::ProxyRouter>,
-    mut proxy_rx: watch::Receiver<Arc<transport::proxy::router::ProxyTable>>,
+    router: Arc<ProxyRouter>,
+    mut proxy_rx: watch::Receiver<ProxyRouterEvent>,
     mut venues_rx: watch::Receiver<Arc<VenuesSnapshot>>,
     cancel: CancellationToken,
 ) {
+    let mut prev_venues: Arc<VenuesSnapshot> = venues_rx.borrow().clone();
     loop {
         tokio::select! {
             biased;
@@ -418,25 +467,70 @@ async fn watch_config_changes(
                 let Some(hub) = shared.upgrade() else {
                     return;
                 };
-                let table_gen = proxy_rx.borrow_and_update().generation;
-                let os_fp = router.refresh_os_fingerprint();
-                hub.ctx.transport.evict_stale(table_gen);
-                hub.ctx.ws_pool.invalidate_stale(table_gen, Some(os_fp), None);
+                let _ = proxy_rx.borrow_and_update();
+                hub.ctx.transport.evict_stale();
+                let mut invalidated = hub.ctx.ws_pool.invalidate_stale_routes(&router);
+                for adapter in hub.adapters.values() {
+                    if adapter.on_proxy_changed(&hub.ctx) {
+                        invalidated.insert(adapter.venue_id());
+                    }
+                }
                 for venue in VenueId::ALL {
-                    hub.ctx.ws_pool.remove_idle_probe_metric(venue);
-                    hub.spawn_idle_probe(venue, true);
+                    if invalidated.contains(venue) || hub.idle_probe_route_changed(venue, &router) {
+                        hub.ctx.ws_pool.remove_idle_probe_metric(venue);
+                        hub.spawn_idle_probe(venue, true);
+                    }
                 }
             }
             Ok(()) = venues_rx.changed() => {
                 let Some(hub) = shared.upgrade() else {
                     return;
                 };
-                let snap = venues_rx.borrow_and_update().clone();
-                for venue in [VenueId::Binance, VenueId::Okx, VenueId::Longbridge] {
-                    hub.ctx.ws_pool.invalidate_stale(0, None, Some((venue, snap.generation)));
-                    hub.ctx.ws_pool.remove_idle_probe_metric(venue);
-                    hub.spawn_idle_probe(venue, true);
+                let next = venues_rx.borrow_and_update().clone();
+                if prev_venues.settings.binance_spot_ws != next.settings.binance_spot_ws {
+                    hub.ctx.ws_pool.invalidate_venue_where(
+                        VenueId::Binance,
+                        StreamCloseReason::RouteChanged,
+                        |k| k.scope == BINANCE_SPOT,
+                    );
+                    hub.ctx.ws_pool.remove_idle_probe_metric(VenueId::Binance);
+                    hub.spawn_idle_probe(VenueId::Binance, true);
                 }
+                if prev_venues.settings.okx_region != next.settings.okx_region {
+                    hub.ctx.ws_pool.invalidate_venue_where(
+                        VenueId::Okx,
+                        StreamCloseReason::RouteChanged,
+                        |_| true,
+                    );
+                    hub.ctx.ws_pool.remove_idle_probe_metric(VenueId::Okx);
+                    hub.spawn_idle_probe(VenueId::Okx, true);
+                }
+                let lb_region_changed =
+                    prev_venues.settings.longbridge_region != next.settings.longbridge_region;
+                let lb_creds_changed = prev_venues.settings.longbridge_has_credentials
+                    != next.settings.longbridge_has_credentials
+                    || prev_venues.longbridge_credentials_generation
+                        != next.longbridge_credentials_generation;
+                if lb_region_changed || lb_creds_changed {
+                    let reason = if lb_creds_changed {
+                        StreamCloseReason::Authentication
+                    } else {
+                        StreamCloseReason::RouteChanged
+                    };
+                    if let Some(adapter) = hub.adapters.get(&VenueId::Longbridge) {
+                        adapter.on_venue_config_changed(&hub.ctx, reason);
+                    }
+                    hub.ctx.ws_pool.invalidate_venue_where(
+                        VenueId::Longbridge,
+                        reason,
+                        |_| true,
+                    );
+                }
+                if lb_region_changed {
+                    hub.ctx.ws_pool.remove_idle_probe_metric(VenueId::Longbridge);
+                    hub.spawn_idle_probe(VenueId::Longbridge, true);
+                }
+                prev_venues = next;
             }
         }
     }

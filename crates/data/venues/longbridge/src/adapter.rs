@@ -1,12 +1,13 @@
 use std::{
     sync::{
         Arc,
-        atomic::{AtomicU64, Ordering},
+        atomic::{AtomicU8, AtomicU64, Ordering},
     },
     time::{Duration, Instant},
 };
 
 use ahash::AHashMap;
+use config::schema::LongbridgeRegion;
 use data_core::{
     decimal::{Decimal, parse_decimal, parse_non_negative_decimal, parse_positive_decimal},
     download::BoxFuture,
@@ -42,6 +43,7 @@ use prost::Message;
 use smol_str::SmolStr;
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
+use transport::proxy::router::{ResolvedRoute, RouteCheck, RouteKey};
 use url::Url;
 
 use crate::{
@@ -52,9 +54,10 @@ use crate::{
     catalog::fetch_us_catalog,
     credentials::load_credentials,
     endpoints::{
-        LongbridgeEndpoints, longbridge_route_key, normalize_us_listing_symbol, validate_us_route,
+        LongbridgeEndpoints, longbridge_route_key, map_transport_error,
+        normalize_us_listing_symbol, validate_us_route,
     },
-    session::{LONGBRIDGE_METRIC_ID, PushSubGuard, QuoteSession},
+    session::{LONGBRIDGE_METRIC_ID, PushSubGuard, QuoteSession, decode_close_reason},
 };
 
 const TRADE_SESSION_ALL: i32 = 100;
@@ -69,9 +72,29 @@ struct CachedCalendar {
     fetched_at: Instant,
 }
 
+struct InflightLongbridgeDial {
+    route_key: RouteKey,
+    ws_url: Url,
+    resolved_route: ResolvedRoute,
+    region: LongbridgeRegion,
+    credentials_generation: u64,
+    cancel: CancellationToken,
+}
+
+struct InflightDialGuard<'a> {
+    slot: &'a parking_lot::Mutex<Option<InflightLongbridgeDial>>,
+}
+
+impl Drop for InflightDialGuard<'_> {
+    fn drop(&mut self) {
+        *self.slot.lock() = None;
+    }
+}
+
 pub struct LongbridgeAdapter {
     endpoints_override: Option<LongbridgeEndpoints>,
     session: parking_lot::Mutex<Option<Arc<QuoteSession>>>,
+    inflight_dial: parking_lot::Mutex<Option<InflightLongbridgeDial>>,
     connect_lock: tokio::sync::Mutex<()>,
     calendar: parking_lot::Mutex<Option<CachedCalendar>>,
     calendar_lock: tokio::sync::Mutex<()>,
@@ -92,6 +115,7 @@ impl LongbridgeAdapter {
         Self {
             endpoints_override: None,
             session: parking_lot::Mutex::new(None),
+            inflight_dial: parking_lot::Mutex::new(None),
             connect_lock: tokio::sync::Mutex::new(()),
             calendar: parking_lot::Mutex::new(None),
             calendar_lock: tokio::sync::Mutex::new(()),
@@ -106,6 +130,7 @@ impl LongbridgeAdapter {
         Self {
             endpoints_override: Some(endpoints),
             session: parking_lot::Mutex::new(None),
+            inflight_dial: parking_lot::Mutex::new(None),
             connect_lock: tokio::sync::Mutex::new(()),
             calendar: parking_lot::Mutex::new(None),
             calendar_lock: tokio::sync::Mutex::new(()),
@@ -132,15 +157,20 @@ impl LongbridgeAdapter {
 
     pub(crate) fn commit_session(
         &self,
+        ctx: &VenueContext,
         epoch: u64,
         adapter_cancel: &CancellationToken,
         cancel: &CancellationToken,
         fresh: Arc<QuoteSession>,
     ) -> Result<Arc<QuoteSession>, MarketError> {
+        let venues_snap = ctx.venues_config.borrow().clone();
+        let region = venues_snap.settings.longbridge_region;
+        let cred_gen = venues_snap.longbridge_credentials_generation;
         let mut slot = self.session.lock();
         if self.epoch.load(Ordering::Acquire) != epoch
             || adapter_cancel.is_cancelled()
             || cancel.is_cancelled()
+            || !fresh.matches(ctx.transport.router(), region, cred_gen)
         {
             drop(slot);
             fresh.close();
@@ -161,11 +191,11 @@ impl LongbridgeAdapter {
 
         let venues_snap = ctx.venues_config.borrow().clone();
         let region = venues_snap.settings.longbridge_region;
-        let venues_gen = venues_snap.generation;
-        let route_gen = ctx.transport.router().current_table().generation;
+        let cred_gen = venues_snap.longbridge_credentials_generation;
+        let router = ctx.transport.router();
 
         if let Some(existing) = self.session.lock().as_ref().cloned()
-            && existing.matches(venues_gen, region, route_gen)
+            && existing.matches(router, region, cred_gen)
         {
             return Ok(existing);
         }
@@ -186,32 +216,64 @@ impl LongbridgeAdapter {
 
         let venues_snap = ctx.venues_config.borrow().clone();
         let region = venues_snap.settings.longbridge_region;
-        let venues_gen = venues_snap.generation;
-        let route_gen = ctx.transport.router().current_table().generation;
+        let cred_gen = venues_snap.longbridge_credentials_generation;
 
         {
             let mut slot = self.session.lock();
             if let Some(existing) = slot.as_ref() {
-                if existing.matches(venues_gen, region, route_gen) {
+                if existing.matches(router, region, cred_gen) {
                     return Ok(Arc::clone(existing));
                 }
-                existing.close();
-                *slot = None;
+                let existing = slot.take().expect("checked Some");
+                if !existing.matches_credentials(cred_gen) {
+                    existing.close_external_with_reason(
+                        &ctx.ws_pool,
+                        StreamCloseReason::Authentication,
+                    );
+                } else if !existing.matches_region(region)
+                    || existing.check_route(router) == RouteCheck::Changed
+                {
+                    existing
+                        .close_external_with_reason(&ctx.ws_pool, StreamCloseReason::RouteChanged);
+                } else {
+                    existing.close_external(Some(&ctx.ws_pool));
+                }
             }
         }
 
         let endpoints = self.resolve_endpoints(ctx);
+        let route_key = longbridge_route_key();
+        let ws_url = endpoints.quote_ws_url()?;
+        let resolved_route = router
+            .resolve(&route_key, &ws_url)
+            .map_err(map_transport_error)?;
         let connect_cancel = adapter_cancel.child_token();
+        *self.inflight_dial.lock() = Some(InflightLongbridgeDial {
+            route_key,
+            ws_url,
+            resolved_route,
+            region,
+            credentials_generation: cred_gen,
+            cancel: connect_cancel.clone(),
+        });
+        let _dial_guard = InflightDialGuard {
+            slot: &self.inflight_dial,
+        };
+
         let fresh = tokio::select! {
             biased;
             _ = cancel.cancelled() => {
                 connect_cancel.cancel();
                 return Err(MarketError::Cancelled);
             }
-            res = QuoteSession::connect(ctx, &endpoints, venues_gen, region, &connect_cancel) => res?,
+            res = QuoteSession::connect(ctx, &endpoints, cred_gen, region, &connect_cancel) => res?,
         };
+        if connect_cancel.is_cancelled() {
+            fresh.close();
+            return Err(MarketError::Cancelled);
+        }
 
-        self.commit_session(epoch, adapter_cancel, cancel, fresh)
+        self.commit_session(ctx, epoch, adapter_cancel, cancel, fresh)
     }
 
     fn resolve_native_symbol(&self, listing: &ListingKey) -> Result<SmolStr, MarketError> {
@@ -351,13 +413,74 @@ impl VenueAdapter for LongbridgeAdapter {
         };
         prev_token.cancel();
 
+        if let Some(dial) = self.inflight_dial.lock().as_ref() {
+            dial.cancel.cancel();
+        }
+        let ws_pool = self.ws_pool.lock().take();
         if let Some(session) = self.session.lock().take() {
-            session.close();
+            session.close_external(ws_pool.as_deref());
+        } else if let Some(pool) = ws_pool {
+            pool.remove_external_metric(LONGBRIDGE_METRIC_ID);
         }
         *self.calendar.lock() = None;
         self.catalog.write().clear();
-        if let Some(pool) = self.ws_pool.lock().take() {
-            pool.remove_external_metric(LONGBRIDGE_METRIC_ID);
+    }
+
+    fn on_proxy_changed(&self, ctx: &VenueContext) -> bool {
+        let router = ctx.transport.router();
+        let mut changed = false;
+        {
+            let mut slot = self.session.lock();
+            if let Some(session) = slot.as_ref()
+                && !session.is_closed()
+                && session.check_route(router) == RouteCheck::Changed
+            {
+                let session = slot.take().expect("checked Some");
+                session.close_external_with_reason(&ctx.ws_pool, StreamCloseReason::RouteChanged);
+                changed = true;
+            }
+        }
+        {
+            let mut dial_guard = self.inflight_dial.lock();
+            if let Some(dial) = dial_guard.as_mut()
+                && !dial.cancel.is_cancelled()
+            {
+                match router.check_route(&dial.route_key, &dial.ws_url, &dial.resolved_route) {
+                    RouteCheck::Unchanged => {}
+                    RouteCheck::MetadataUpdated(next) => {
+                        dial.resolved_route = next;
+                    }
+                    RouteCheck::Changed => {
+                        dial.cancel.cancel();
+                        changed = true;
+                    }
+                }
+            }
+        }
+        changed
+    }
+
+    fn on_venue_config_changed(&self, ctx: &VenueContext, reason: StreamCloseReason) {
+        let venues_snap = ctx.venues_config.borrow().clone();
+        let region = venues_snap.settings.longbridge_region;
+        let cred_gen = venues_snap.longbridge_credentials_generation;
+        {
+            let mut slot = self.session.lock();
+            if let Some(session) = slot.as_ref()
+                && !session.is_closed()
+                && !session.matches_venue_config(region, cred_gen)
+            {
+                let session = slot.take().expect("checked Some");
+                session.close_external_with_reason(&ctx.ws_pool, reason);
+            }
+        }
+        {
+            let dial_guard = self.inflight_dial.lock();
+            if let Some(dial) = dial_guard.as_ref()
+                && (dial.region != region || dial.credentials_generation != cred_gen)
+            {
+                dial.cancel.cancel();
+            }
         }
     }
 
@@ -517,6 +640,7 @@ impl MarketFeedAdapter for LongbridgeAdapter {
                 CandleSynthesizer::new(timeframe, calendar),
                 rx,
                 guard,
+                session.close_reason_handle(),
                 producer,
             ));
             Ok(stream)
@@ -582,8 +706,15 @@ impl MarketFeedAdapter for LongbridgeAdapter {
 
             let (producer, stream) = data_stream_channel(STREAM_CAPACITY);
             producer.set_state(StreamState::Live);
-            ctx.runtime
-                .spawn(pump_order_book(native, listing, depth, rx, guard, producer));
+            ctx.runtime.spawn(pump_order_book(
+                native,
+                listing,
+                depth,
+                rx,
+                guard,
+                session.close_reason_handle(),
+                producer,
+            ));
             Ok(stream)
         })
     }
@@ -648,7 +779,13 @@ impl MarketFeedAdapter for LongbridgeAdapter {
 
             let (producer, stream) = data_stream_channel(STREAM_CAPACITY);
             producer.set_state(StreamState::Live);
-            ctx.runtime.spawn(pump_trades(native, rx, guard, producer));
+            ctx.runtime.spawn(pump_trades(
+                native,
+                rx,
+                guard,
+                session.close_reason_handle(),
+                producer,
+            ));
             Ok(stream)
         })
     }
@@ -736,8 +873,14 @@ impl MarketFeedAdapter for LongbridgeAdapter {
 
             let (producer, stream) = data_stream_channel(STREAM_CAPACITY);
             producer.set_state(StreamState::Live);
-            ctx.runtime
-                .spawn(pump_ticker(native, listing, rx, guard, producer));
+            ctx.runtime.spawn(pump_ticker(
+                native,
+                listing,
+                rx,
+                guard,
+                session.close_reason_handle(),
+                producer,
+            ));
             Ok(stream)
         })
     }
@@ -748,6 +891,7 @@ async fn pump_candles(
     mut synth: CandleSynthesizer,
     mut rx: mpsc::Receiver<(u8, bytes::Bytes)>,
     _guard: PushSubGuard,
+    close_reason: Arc<AtomicU8>,
     producer: StreamProducer<Candle>,
 ) {
     let cancel = producer.cancel_token();
@@ -760,7 +904,7 @@ async fn pump_candles(
             }
             item = rx.recv() => {
                 let Some((cmd, body)) = item else {
-                    producer.close(StreamCloseReason::Disconnected);
+                    producer.close(decode_close_reason(close_reason.load(Ordering::Acquire)));
                     return;
                 };
                 if cmd == QuoteCommand::PushTradeData as u8 {
@@ -803,6 +947,7 @@ async fn pump_order_book(
     depth: u16,
     mut rx: mpsc::Receiver<(u8, bytes::Bytes)>,
     _guard: PushSubGuard,
+    close_reason: Arc<AtomicU8>,
     producer: StreamProducer<OrderBookUpdate>,
 ) {
     let cancel = producer.cancel_token();
@@ -815,7 +960,7 @@ async fn pump_order_book(
             }
             item = rx.recv() => {
                 let Some((_, body)) = item else {
-                    producer.close(StreamCloseReason::Disconnected);
+                    producer.close(decode_close_reason(close_reason.load(Ordering::Acquire)));
                     return;
                 };
                 if let Ok(push) = PushDepth::decode(body)
@@ -843,6 +988,7 @@ async fn pump_trades(
     native: SmolStr,
     mut rx: mpsc::Receiver<(u8, bytes::Bytes)>,
     _guard: PushSubGuard,
+    close_reason: Arc<AtomicU8>,
     producer: StreamProducer<MarketTrade>,
 ) {
     let cancel = producer.cancel_token();
@@ -856,7 +1002,7 @@ async fn pump_trades(
             }
             item = rx.recv() => {
                 let Some((_, body)) = item else {
-                    producer.close(StreamCloseReason::Disconnected);
+                    producer.close(decode_close_reason(close_reason.load(Ordering::Acquire)));
                     return;
                 };
                 if let Ok(push) = PushTrade::decode(body)
@@ -879,6 +1025,7 @@ async fn pump_ticker(
     listing: ListingKey,
     mut rx: mpsc::Receiver<(u8, bytes::Bytes)>,
     _guard: PushSubGuard,
+    close_reason: Arc<AtomicU8>,
     producer: StreamProducer<Ticker>,
 ) {
     let cancel = producer.cancel_token();
@@ -891,7 +1038,7 @@ async fn pump_ticker(
             }
             item = rx.recv() => {
                 let Some((_, body)) = item else {
-                    producer.close(StreamCloseReason::Disconnected);
+                    producer.close(decode_close_reason(close_reason.load(Ordering::Acquire)));
                     return;
                 };
                 if let Ok(push) = PushQuote::decode(body)

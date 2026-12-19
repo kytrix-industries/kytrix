@@ -563,7 +563,7 @@ impl LongbridgeCredentialsModal {
                         Ok(())
                     })
                     .map_err(|err| SmolStr::new(err.to_string()))?;
-                config.bump_venue_credentials();
+                config.bump_longbridge_credentials();
                 Ok(())
             }
             .await;

@@ -937,7 +937,6 @@ impl ShellApp {
         for ev in self.credentials_modal.drain_events() {
             match ev {
                 CredentialsModalEvent::Saved { auto_connect } => {
-                    self.services.config.bump_venue_credentials();
                     self.sync_venue_tracker();
                     self.host.venue_states.bump();
                     if auto_connect {

@@ -98,13 +98,15 @@ pub fn build_production_services(
     let secrets_sync = Arc::clone(&secrets);
     let mut net_rx = config.subscribe_network();
     rt_sync.spawn(async move {
-        let initial_table = build_proxy_table(&net_initial, secrets_sync.as_ref(), 1).await;
+        let initial_table = build_proxy_table(&net_initial, secrets_sync.as_ref()).await;
         transport_sync.router().update_table(initial_table);
         while net_rx.changed().await.is_ok() {
             let snap = net_rx.borrow_and_update().clone();
-            let next_table =
-                build_proxy_table(&snap.settings, secrets_sync.as_ref(), snap.generation).await;
-            transport_sync.router().update_table(next_table);
+            let next_table = build_proxy_table(&snap.settings, secrets_sync.as_ref()).await;
+            let outcome = transport_sync.router().update_table(next_table);
+            if outcome.changed {
+                transport_sync.evict_stale();
+            }
         }
     });
 
@@ -193,7 +195,6 @@ pub fn build_production_services(
 pub async fn build_proxy_table(
     settings: &NetworkSettings,
     secrets: &dyn SecretStore,
-    generation: u64,
 ) -> ProxyTable {
     let mut passwords: AHashMap<SmolStr, SmolStr> = AHashMap::with_capacity(settings.proxies.len());
     for (name, cfg) in &settings.proxies {
@@ -213,11 +214,7 @@ pub async fn build_proxy_table(
         );
     }
 
-    ProxyTable {
-        default,
-        overrides,
-        generation,
-    }
+    ProxyTable { default, overrides }
 }
 
 fn resolve_rule(

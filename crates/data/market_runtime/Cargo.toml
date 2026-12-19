@@ -9,7 +9,6 @@ ahash.workspace = true
 arc-swap.workspace = true
 bytes.workspace = true
 config.workspace = true
-dashmap.workspace = true
 data_core.workspace = true
 http.workspace = true
 log.workspace = true

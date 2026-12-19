@@ -2,7 +2,7 @@ use std::{
     collections::HashMap,
     sync::{
         Arc,
-        atomic::{AtomicU32, AtomicU64, Ordering},
+        atomic::{AtomicU8, AtomicU32, AtomicU64, Ordering},
     },
     time::{Duration, Instant},
 };
@@ -11,6 +11,7 @@ use ahash::{AHashMap, AHashSet};
 use bytes::Bytes;
 use config::schema::LongbridgeRegion;
 use data_core::{
+    stream::StreamCloseReason,
     time::UnixMillis,
     ws_metrics::{WsConnectionMetrics, WsConnectionState, WsMetricKind},
 };
@@ -22,7 +23,7 @@ use longbridge_proto::{
     },
 };
 use market_model::error::MarketError;
-use market_runtime::adapter::VenueContext;
+use market_runtime::{adapter::VenueContext, ws_pool::WsConnectionPool};
 use parking_lot::Mutex;
 use prost::Message;
 use smol_str::SmolStr;
@@ -33,7 +34,7 @@ use tokio::{
 use tokio_util::sync::CancellationToken;
 use transport::{
     hub::TransportHub,
-    proxy::router::RouteKey,
+    proxy::router::{ProxyRouter, ResolvedRoute, RouteCheck, RouteKey},
     rtt::{WsRttAction, WsRttConfig, WsRttProber},
     ws::{WsMessage, WsStream},
 };
@@ -49,7 +50,30 @@ use crate::{
 };
 
 const PUSH_CHANNEL_CAPACITY: usize = 256;
+const NATURAL_CLOSE_SENTINEL: u8 = u8::MAX;
 pub(crate) const LONGBRIDGE_METRIC_ID: &str = "longbridge:us";
+
+const CLOSE_REASONS: [StreamCloseReason; 9] = [
+    StreamCloseReason::Completed,
+    StreamCloseReason::Cancelled,
+    StreamCloseReason::Disconnected,
+    StreamCloseReason::Authentication,
+    StreamCloseReason::EntitlementRequired,
+    StreamCloseReason::RouteChanged,
+    StreamCloseReason::ResyncFailed,
+    StreamCloseReason::Protocol,
+    StreamCloseReason::ServiceClosed,
+];
+
+pub(crate) fn decode_close_reason(raw: u8) -> StreamCloseReason {
+    if raw == NATURAL_CLOSE_SENTINEL {
+        return StreamCloseReason::Disconnected;
+    }
+    CLOSE_REASONS
+        .get(raw as usize)
+        .copied()
+        .unwrap_or(StreamCloseReason::Disconnected)
+}
 
 struct TokenBucket {
     capacity: f64,
@@ -214,9 +238,13 @@ impl Drop for PushSubGuard {
 }
 
 pub(crate) struct QuoteSession {
-    venues_generation: u64,
+    route_key: RouteKey,
+    ws_url: Url,
+    active_route: Mutex<ResolvedRoute>,
     region: LongbridgeRegion,
-    route_generation: u64,
+    credentials_generation: u64,
+    close_reason: Arc<AtomicU8>,
+    metric_gate: Arc<Mutex<bool>>,
     rpc_timeout: Duration,
     profile: UserQuoteProfile,
     cmd_tx: mpsc::UnboundedSender<SessionCmd>,
@@ -229,14 +257,14 @@ impl QuoteSession {
     pub(crate) async fn connect(
         ctx: &VenueContext,
         endpoints: &LongbridgeEndpoints,
-        venues_generation: u64,
+        credentials_generation: u64,
         region: LongbridgeRegion,
         cancel: &CancellationToken,
     ) -> Result<Arc<Self>, MarketError> {
         Self::connect_with_rtt(
             ctx,
             endpoints,
-            venues_generation,
+            credentials_generation,
             region,
             WsRttConfig::market_default(),
             cancel,
@@ -247,7 +275,7 @@ impl QuoteSession {
     pub(crate) async fn connect_with_rtt(
         ctx: &VenueContext,
         endpoints: &LongbridgeEndpoints,
-        venues_generation: u64,
+        credentials_generation: u64,
         region: LongbridgeRegion,
         rtt_config: WsRttConfig,
         cancel: &CancellationToken,
@@ -266,13 +294,14 @@ impl QuoteSession {
                 ctx.transport.router(),
                 ctx.transport.lifecycle(),
                 &route_key,
-                ws_url,
+                ws_url.clone(),
                 headers,
                 cancel,
             )
             .await
             .map_err(map_transport_error)?;
-        let route_generation = stream.route().table_generation;
+        let active_route = stream.route().clone();
+        let route_generation = active_route.route_generation;
 
         let mut metadata = HashMap::with_capacity(1);
         metadata.insert("need_over_night_quote".to_owned(), "true".to_owned());
@@ -326,13 +355,15 @@ impl QuoteSession {
         let (cmd_tx, cmd_rx) = mpsc::unbounded_channel();
         let session_cancel = ctx.transport.lifecycle().token().child_token();
         let next_req_id = Arc::new(AtomicU32::new(3));
-        let prober_seed = (venues_generation ^ route_generation.rotate_left(17))
+        let close_reason = Arc::new(AtomicU8::new(NATURAL_CLOSE_SENTINEL));
+        let metric_gate = Arc::new(Mutex::new(false));
+        let prober_seed = (credentials_generation ^ route_generation.rotate_left(17))
             ^ (jiff::Timestamp::now().as_nanosecond() as u64).max(1);
 
         let actor_cfg = ActorConfig {
             runtime: ctx.runtime.clone(),
             transport: Arc::clone(&ctx.transport),
-            route_key,
+            route_key: route_key.clone(),
             probe_url,
             rtt_config,
             prober_seed,
@@ -341,6 +372,7 @@ impl QuoteSession {
             subscribe_limit: profile.subscribe_limit,
             next_req_id: Arc::clone(&next_req_id),
             ws_pool: Arc::clone(&ctx.ws_pool),
+            metric_gate: Arc::clone(&metric_gate),
             cancel: session_cancel.clone(),
         };
         ctx.runtime.spawn(async move {
@@ -348,9 +380,13 @@ impl QuoteSession {
         });
 
         Ok(Arc::new(Self {
-            venues_generation,
+            route_key,
+            ws_url,
+            active_route: Mutex::new(active_route),
             region,
-            route_generation,
+            credentials_generation,
+            close_reason,
+            metric_gate,
             rpc_timeout: endpoints.rpc_timeout,
             profile,
             cmd_tx,
@@ -360,20 +396,74 @@ impl QuoteSession {
         }))
     }
 
+    pub(crate) fn check_route(&self, router: &ProxyRouter) -> RouteCheck {
+        let mut active = self.active_route.lock();
+        let check = router.check_route(&self.route_key, &self.ws_url, &active);
+        if let RouteCheck::MetadataUpdated(next) = &check {
+            *active = next.clone();
+        }
+        check
+    }
+
+    pub(crate) fn matches_credentials(&self, credentials_generation: u64) -> bool {
+        self.credentials_generation == credentials_generation
+    }
+
+    pub(crate) fn matches_region(&self, region: LongbridgeRegion) -> bool {
+        self.region == region
+    }
+
+    pub(crate) fn matches_venue_config(
+        &self,
+        region: LongbridgeRegion,
+        credentials_generation: u64,
+    ) -> bool {
+        self.matches_region(region) && self.matches_credentials(credentials_generation)
+    }
+
     pub(crate) fn matches(
         &self,
-        venues_generation: u64,
+        router: &ProxyRouter,
         region: LongbridgeRegion,
-        route_generation: u64,
+        credentials_generation: u64,
     ) -> bool {
         !self.is_closed()
-            && self.venues_generation == venues_generation
             && self.region == region
-            && self.route_generation == route_generation
+            && self.credentials_generation == credentials_generation
+            && self.check_route(router) != RouteCheck::Changed
     }
 
     pub(crate) fn is_closed(&self) -> bool {
         self.cancel.is_cancelled() || self.cmd_tx.is_closed()
+    }
+
+    pub(crate) fn close_with_reason(&self, reason: StreamCloseReason) {
+        self.close_reason.store(reason as u8, Ordering::Release);
+        self.cancel.cancel();
+    }
+
+    pub(crate) fn close_reason_handle(&self) -> Arc<AtomicU8> {
+        Arc::clone(&self.close_reason)
+    }
+
+    pub(crate) fn close_external_with_reason(
+        &self,
+        ws_pool: &WsConnectionPool,
+        reason: StreamCloseReason,
+    ) {
+        let mut gate = self.metric_gate.lock();
+        *gate = true;
+        self.close_with_reason(reason);
+        ws_pool.remove_external_metric(LONGBRIDGE_METRIC_ID);
+    }
+
+    pub(crate) fn close_external(&self, ws_pool: Option<&WsConnectionPool>) {
+        let mut gate = self.metric_gate.lock();
+        *gate = true;
+        self.close();
+        if let Some(pool) = ws_pool {
+            pool.remove_external_metric(LONGBRIDGE_METRIC_ID);
+        }
     }
 
     pub(crate) fn close(&self) {
@@ -558,8 +648,25 @@ struct ActorConfig {
     liveness_timeout: Duration,
     subscribe_limit: usize,
     next_req_id: Arc<AtomicU32>,
-    ws_pool: Arc<market_runtime::ws_pool::WsConnectionPool>,
+    ws_pool: Arc<WsConnectionPool>,
+    metric_gate: Arc<Mutex<bool>>,
     cancel: CancellationToken,
+}
+
+fn upsert_metric_if_active(cfg: &ActorConfig, rtt_ms: Option<u32>) {
+    let gate = cfg.metric_gate.lock();
+    if !*gate && !cfg.cancel.is_cancelled() {
+        cfg.ws_pool
+            .upsert_external_metric(longbridge_ws_metric(rtt_ms));
+    }
+}
+
+fn remove_metric_on_exit(cfg: &ActorConfig) {
+    let mut gate = cfg.metric_gate.lock();
+    if !*gate {
+        *gate = true;
+        cfg.ws_pool.remove_external_metric(LONGBRIDGE_METRIC_ID);
+    }
 }
 
 fn longbridge_ws_metric(rtt_ms: Option<u32>) -> WsConnectionMetrics {
@@ -581,7 +688,7 @@ async fn run_session_actor(
     mut cmd_rx: mpsc::UnboundedReceiver<SessionCmd>,
 ) {
     if cfg.cancel.is_cancelled() {
-        cfg.ws_pool.remove_external_metric(LONGBRIDGE_METRIC_ID);
+        remove_metric_on_exit(&cfg);
         stream.close().await;
         return;
     }
@@ -597,8 +704,7 @@ async fn run_session_actor(
     let mut hb_seq: i32 = 0;
     let mut next_hb = tokio::time::Instant::now() + cfg.heartbeat_interval;
     let mut liveness_deadline = tokio::time::Instant::now() + cfg.liveness_timeout;
-    cfg.ws_pool
-        .upsert_external_metric(longbridge_ws_metric(None));
+    upsert_metric_if_active(&cfg, None);
 
     let close_err: MarketError = loop {
         let rtt_sleep = async {
@@ -666,9 +772,8 @@ async fn run_session_actor(
                     Ok(ms) => prober.on_fallback_rtt(ms, now),
                     Err(()) => prober.on_fallback_failed(now),
                 };
-                if update.changed && !cfg.cancel.is_cancelled() {
-                    cfg.ws_pool
-                        .upsert_external_metric(longbridge_ws_metric(update.rtt_ms));
+                if update.changed {
+                    upsert_metric_if_active(&cfg, update.rtt_ms);
                 }
             }
             _ = tokio::time::sleep_until(next_hb) => {
@@ -696,9 +801,8 @@ async fn run_session_actor(
                 loop {
                     let now = Instant::now();
                     let (action, update) = prober.poll_action(now);
-                    if update.changed && !cfg.cancel.is_cancelled() {
-                        cfg.ws_pool
-                            .upsert_external_metric(longbridge_ws_metric(update.rtt_ms));
+                    if update.changed {
+                        upsert_metric_if_active(&cfg, update.rtt_ms);
                     }
                     match action {
                         WsRttAction::None => break,
@@ -781,9 +885,8 @@ async fn run_session_actor(
                     Ok(Some(WsMessage::Pong(payload))) => {
                         liveness_deadline = tokio::time::Instant::now() + cfg.liveness_timeout;
                         let update = prober.on_pong(&payload, Instant::now());
-                        if update.changed && !cfg.cancel.is_cancelled() {
-                            cfg.ws_pool
-                                .upsert_external_metric(longbridge_ws_metric(update.rtt_ms));
+                        if update.changed {
+                            upsert_metric_if_active(&cfg, update.rtt_ms);
                         }
                     }
                     Ok(Some(WsMessage::Close)) | Ok(None) | Err(_) => {
@@ -798,7 +901,7 @@ async fn run_session_actor(
     };
 
     cfg.cancel.cancel();
-    cfg.ws_pool.remove_external_metric(LONGBRIDGE_METRIC_ID);
+    remove_metric_on_exit(&cfg);
     for (_, reply) in pending.drain() {
         let _ = reply.send(Err(close_err.clone()));
     }

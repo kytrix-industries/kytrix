@@ -1,10 +1,18 @@
 use std::{
+    convert::Infallible,
     hint::black_box,
+    net::SocketAddr,
     path::Path,
-    sync::{Arc, atomic::AtomicBool},
+    pin::Pin,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, AtomicUsize, Ordering},
+    },
+    task::{Context, Poll},
     time::{Duration, Instant},
 };
 
+use bytes::Bytes;
 use config::{
     hub::{ConfigHub, VenuesSnapshot},
     schema::{AppConfig, NamedProxyConfig, ProxyProtocol, ProxyRoute, VenueSettings},
@@ -19,6 +27,14 @@ use data_core::{
     time::UnixMillis,
     ws_metrics::{WsConnectionMetrics, WsConnectionState, WsMetricKind},
 };
+use futures::{SinkExt, StreamExt};
+use http::HeaderMap;
+use hyper::{
+    body::{Body, Frame as HyperFrame, Incoming, SizeHint},
+    server::conn::http1,
+    service::service_fn,
+};
+use hyper_util::rt::TokioIo;
 use jiff::{Timestamp, tz::TimeZone};
 use kytrix::{
     app::{
@@ -61,16 +77,22 @@ use market_runtime::{
         PredictionAdapter, VenueAdapter, VenueContext,
     },
     hub::MarketHub,
-    ws_pool::ReconnectPolicy,
+    ws_pool::{ReconnectPolicy, WsConnKey, WsConnectionPool},
 };
 use parking_lot::Mutex;
 use semver::Version;
 use smol_str::{SmolStr, format_smolstr};
 use tempfile::TempDir;
-use tokio::sync::watch;
+use tokio::{net::TcpListener, runtime::Handle, sync::watch};
 use tokio_util::sync::CancellationToken;
 use transport::{
+    error::TransportError,
+    http::HttpProfile,
     hub::{TransportHub, TransportPolicy},
+    proxy::router::{
+        ProxyEndpoint, ProxyRouter, ProxyRule, ProxyTable, ResolvedProxy, RouteCheck, RouteKey,
+        Socks5Endpoint, SystemProxyProvider,
+    },
     rtt::{RttFilter, WsRttAction, WsRttConfig, WsRttProber},
 };
 use ui::{
@@ -80,6 +102,7 @@ use ui::{
     runtime::types::Dispatcher,
     theme::Theme,
 };
+use url::Url;
 use widget::{
     descriptor::{InstrumentCapabilitySpec, InstrumentKindFilter},
     instrument_tabs::{DefaultTabConfig, InstrumentTabsConfig},
@@ -90,6 +113,122 @@ use widget::{
     },
     services::{InstrumentPickerPurpose, InstrumentPickerRequest},
 };
+use yawc::frame::{Frame, OpCode};
+
+struct BenchCountingSysProxy {
+    resolve_calls: AtomicUsize,
+}
+
+impl BenchCountingSysProxy {
+    fn new() -> Self {
+        Self {
+            resolve_calls: AtomicUsize::new(0),
+        }
+    }
+
+    fn resolve_calls(&self) -> usize {
+        self.resolve_calls.load(Ordering::Relaxed)
+    }
+}
+
+impl SystemProxyProvider for BenchCountingSysProxy {
+    fn resolve(&self, _target: &Url) -> Result<ResolvedProxy, TransportError> {
+        self.resolve_calls.fetch_add(1, Ordering::Relaxed);
+        Ok(ResolvedProxy::Direct)
+    }
+
+    fn fingerprint(&self) -> u64 {
+        1
+    }
+}
+
+struct BenchEmptyBody;
+
+impl Body for BenchEmptyBody {
+    type Data = Bytes;
+    type Error = Infallible;
+
+    fn poll_frame(
+        self: Pin<&mut Self>,
+        _cx: &mut Context<'_>,
+    ) -> Poll<Option<Result<HyperFrame<Self::Data>, Self::Error>>> {
+        Poll::Ready(None)
+    }
+
+    fn is_end_stream(&self) -> bool {
+        true
+    }
+
+    fn size_hint(&self) -> SizeHint {
+        SizeHint::with_exact(0)
+    }
+}
+
+async fn spawn_bench_ws_server(
+    rt: Handle,
+    cancel: CancellationToken,
+) -> (SocketAddr, tokio::task::JoinHandle<()>) {
+    let listener = TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind bench ws");
+    let addr = listener.local_addr().expect("bench ws addr");
+    let accept_rt = rt.clone();
+    let handle = rt.spawn(async move {
+        loop {
+            let stream = tokio::select! {
+                biased;
+                _ = cancel.cancelled() => break,
+                res = listener.accept() => match res {
+                    Ok((s, _)) => s,
+                    Err(_) => break,
+                }
+            };
+            let conn_rt = accept_rt.clone();
+            let conn_cancel = cancel.clone();
+            accept_rt.spawn(async move {
+                let io = TokioIo::new(stream);
+                let _ = http1::Builder::new()
+                    .serve_connection(
+                        io,
+                        service_fn(move |mut req: hyper::Request<Incoming>| {
+                            let conn_rt = conn_rt.clone();
+                            let conn_cancel = conn_cancel.clone();
+                            async move {
+                                let (resp, fut) = yawc::WebSocket::upgrade(&mut req)
+                                    .expect("bench ws upgrade");
+                                conn_rt.spawn(async move {
+                                    let Ok(mut ws) = fut.await else {
+                                        return;
+                                    };
+                                    loop {
+                                        tokio::select! {
+                                            biased;
+                                            _ = conn_cancel.cancelled() => break,
+                                            next = ws.next() => {
+                                                let Some(frame) = next else {
+                                                    break;
+                                                };
+                                                if frame.opcode() == OpCode::Close {
+                                                    break;
+                                                }
+                                                if frame.opcode() == OpCode::Ping {
+                                                    let _ = ws.send(Frame::pong(frame.into_payload())).await;
+                                                }
+                                            }
+                                        }
+                                    }
+                                });
+                                Ok::<_, hyper::Error>(resp.map(|_| BenchEmptyBody))
+                            }
+                        }),
+                    )
+                    .with_upgrades()
+                    .await;
+            });
+        }
+    });
+    (addr, handle)
+}
 
 struct StubReleaseFetcher;
 
@@ -1104,6 +1243,7 @@ fn main() {
     let (_venues_tx, venues_rx) = watch::channel(Arc::new(VenuesSnapshot {
         settings: VenueSettings::default(),
         generation: 1,
+        longbridge_credentials_generation: 1,
     }));
     let secrets: Arc<dyn SecretStore> = Arc::new(InMemorySecretStore::new());
     let (bn_scopes, bn_listings) =
@@ -1238,6 +1378,255 @@ fn main() {
             black_box(changed_count);
         },
     );
+
+    let router_routes: Vec<RouteKey> = (0..11)
+        .map(|i| RouteKey::new(format_smolstr!("route:{i}")))
+        .collect();
+    let mut table_11 = ProxyTable::default().with_default(ProxyRule::System);
+    for (idx, rk) in router_routes.iter().enumerate().take(10) {
+        let rule = match idx % 4 {
+            0 => ProxyRule::Direct,
+            1 => ProxyRule::Http(ProxyEndpoint {
+                host: SmolStr::new_static("127.0.0.1"),
+                port: 18100 + idx as u16,
+                auth: None,
+            }),
+            2 => ProxyRule::Socks5(Socks5Endpoint {
+                host: SmolStr::new_static("127.0.0.1"),
+                port: 18200 + idx as u16,
+                auth: None,
+                resolve_dns_at_remote: true,
+            }),
+            _ => ProxyRule::System,
+        };
+        table_11 = table_11.with_override(rk.clone(), rule);
+    }
+    let resolve_sys = Arc::new(BenchCountingSysProxy::new());
+    let resolve_router = ProxyRouter::new(
+        table_11.clone(),
+        Arc::clone(&resolve_sys) as Arc<dyn SystemProxyProvider>,
+    );
+    let resolve_url = Url::parse("https://api.example.com/v1/ticker").expect("url");
+    suite.measure_us(
+        "transport_proxy_router_10k_resolve_us",
+        5,
+        31,
+        600.0,
+        || {
+            let mut acc = 0u64;
+            for i in 0..10_000usize {
+                let rk = &router_routes[i % router_routes.len()];
+                let res = resolve_router.resolve(rk, &resolve_url).expect("resolve");
+                acc = acc.wrapping_add(res.route_generation);
+            }
+            black_box(acc);
+        },
+    );
+
+    let fast_sys = Arc::new(BenchCountingSysProxy::new());
+    let fast_router = ProxyRouter::new(
+        table_11.clone(),
+        Arc::clone(&fast_sys) as Arc<dyn SystemProxyProvider>,
+    );
+    let sys_route_key = router_routes[3].clone();
+    let dir_route_key = router_routes[0].clone();
+    let changed_key = RouteKey::new_static(ROUTE_BINANCE);
+    let active_sys = fast_router
+        .resolve(&sys_route_key, &resolve_url)
+        .expect("active sys");
+    let active_dir = fast_router
+        .resolve(&dir_route_key, &resolve_url)
+        .expect("active dir");
+    let unrelated_outcome = fast_router.update_table(
+        table_11
+            .clone()
+            .with_override(changed_key.clone(), ProxyRule::Direct),
+    );
+    assert!(unrelated_outcome.changed);
+    let os_calls_before_fast = fast_sys.resolve_calls();
+    suite.measure_us(
+        "transport_proxy_router_10k_check_route_fast_path_us",
+        5,
+        31,
+        300.0,
+        || {
+            for _ in 0..5_000 {
+                let c1 = fast_router.check_route(&sys_route_key, &resolve_url, &active_sys);
+                let c2 = fast_router.check_route(&dir_route_key, &resolve_url, &active_dir);
+                assert_eq!(c1, RouteCheck::Unchanged);
+                assert_eq!(c2, RouteCheck::Unchanged);
+            }
+        },
+    );
+    assert_eq!(fast_sys.resolve_calls(), os_calls_before_fast);
+
+    let update_hub = TransportHub::with_system_proxy(
+        TransportPolicy {
+            allow_plaintext: true,
+            ..TransportPolicy::default()
+        },
+        table_11.clone(),
+        Arc::new(BenchCountingSysProxy::new()),
+    );
+    for rk in router_routes.iter().take(10) {
+        let resolved = update_hub
+            .router()
+            .resolve(rk, &resolve_url)
+            .expect("warm route");
+        let _ = update_hub
+            .http_pool()
+            .client(rk, &resolved, HttpProfile::api())
+            .expect("warm http");
+        let _ = update_hub.ws_pool().client(rk, &resolved).expect("warm ws");
+    }
+    assert_eq!(update_hub.http_pool().len(), 10);
+    assert_eq!(update_hub.ws_pool().len(), 10);
+    let table_toggle_a = table_11.clone().with_override(
+        changed_key.clone(),
+        ProxyRule::Http(ProxyEndpoint {
+            host: SmolStr::new_static("127.0.0.1"),
+            port: 18080,
+            auth: None,
+        }),
+    );
+    let table_toggle_b = table_11.with_override(changed_key.clone(), ProxyRule::Direct);
+    let mut toggle_update = false;
+    suite.measure_us(
+        "transport_proxy_router_1k_single_route_update_us",
+        5,
+        31,
+        1500.0,
+        || {
+            for _ in 0..1_000 {
+                toggle_update = !toggle_update;
+                let next = if toggle_update {
+                    table_toggle_a.clone()
+                } else {
+                    table_toggle_b.clone()
+                };
+                let out = update_hub.router().update_table(next);
+                assert!(out.changed);
+                update_hub.evict_stale();
+            }
+        },
+    );
+    assert_eq!(update_hub.http_pool().len(), 10);
+    assert_eq!(update_hub.ws_pool().len(), 10);
+    update_hub.lifecycle().cancel();
+
+    let ws_bench_rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .expect("ws bench rt");
+    let ws_srv_cancel = CancellationToken::new();
+    let (ws_srv_addr, ws_srv_task) = ws_bench_rt.block_on(spawn_bench_ws_server(
+        ws_bench_rt.handle().clone(),
+        ws_srv_cancel.clone(),
+    ));
+    let ws_base_table = ProxyTable::default()
+        .with_default(ProxyRule::Direct)
+        .with_override(changed_key.clone(), ProxyRule::Direct);
+    let ws_bench_transport = Arc::new(TransportHub::with_system_proxy(
+        TransportPolicy {
+            allow_plaintext: true,
+            ..TransportPolicy::default()
+        },
+        ws_base_table.clone(),
+        Arc::new(BenchCountingSysProxy::new()),
+    ));
+    let ws_pool = WsConnectionPool::new(
+        ws_bench_rt.handle().clone(),
+        Arc::clone(&ws_bench_transport),
+        ReconnectPolicy::default(),
+    );
+    let ws_conn_cancel = CancellationToken::new();
+    let ws_url_str = format_smolstr!("ws://{ws_srv_addr}/ws");
+    let (okx_sess, hl_sess, pm_sess) = ws_bench_rt.block_on(async {
+        let s1 = ws_pool
+            .get_or_connect(
+                WsConnKey {
+                    venue: VenueId::Okx,
+                    scope: SmolStr::new_static("spot"),
+                    url: ws_url_str.clone(),
+                },
+                RouteKey::new_static("venue:okx"),
+                HeaderMap::new(),
+                None,
+                &ws_conn_cancel,
+            )
+            .await
+            .expect("okx bench ws");
+        let s2 = ws_pool
+            .get_or_connect(
+                WsConnKey {
+                    venue: VenueId::Hyperliquid,
+                    scope: SmolStr::new_static("core-perp"),
+                    url: ws_url_str.clone(),
+                },
+                RouteKey::new_static("venue:hyperliquid"),
+                HeaderMap::new(),
+                None,
+                &ws_conn_cancel,
+            )
+            .await
+            .expect("hl bench ws");
+        let s3 = ws_pool
+            .get_or_connect(
+                WsConnKey {
+                    venue: VenueId::Polymarket,
+                    scope: SmolStr::new_static("predict"),
+                    url: ws_url_str,
+                },
+                RouteKey::new_static("venue:polymarket"),
+                HeaderMap::new(),
+                None,
+                &ws_conn_cancel,
+            )
+            .await
+            .expect("pm bench ws");
+        (s1, s2, s3)
+    });
+    let ws_table_a = ws_base_table.with_override(
+        changed_key,
+        ProxyRule::Http(ProxyEndpoint {
+            host: SmolStr::new_static("127.0.0.1"),
+            port: 18081,
+            auth: None,
+        }),
+    );
+    let ws_outcome = ws_bench_transport.router().update_table(ws_table_a);
+    assert!(ws_outcome.changed);
+    suite.measure_us(
+        "market_runtime_ws_pool_1k_isolated_route_invalidate_us",
+        5,
+        31,
+        1000.0,
+        || {
+            let mut closed_total = 0usize;
+            for _ in 0..1_000 {
+                let mask = ws_pool.invalidate_stale_routes(ws_bench_transport.router());
+                if !mask.is_empty() {
+                    closed_total += 1;
+                }
+            }
+            assert_eq!(closed_total, 0);
+            black_box(closed_total);
+        },
+    );
+    assert!(!okx_sess.is_closed());
+    assert!(!hl_sess.is_closed());
+    assert!(!pm_sess.is_closed());
+    ws_pool.close_all();
+    ws_bench_transport.lifecycle().cancel();
+    ws_srv_cancel.cancel();
+    let _ = ws_bench_rt.block_on(ws_srv_task);
+    drop(ws_pool);
+    drop(ws_bench_transport);
+    drop(ws_bench_rt);
+
+    drop(hub);
+    drop(hub_rt);
 
     let _ = Arc::new(Theme::dark());
     let _ = AtomicBool::new(false);

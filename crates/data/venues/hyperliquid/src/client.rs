@@ -145,7 +145,6 @@ impl HyperliquidClient {
             venue: VenueId::Hyperliquid,
             scope: SmolStr::new_static("main"),
             url: self.endpoints.ws_url.clone(),
-            credential_generation: 0,
         };
         let keepalive = KeepaliveSpec {
             interval: self.endpoints.heartbeat_interval,

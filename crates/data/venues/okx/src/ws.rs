@@ -115,7 +115,6 @@ pub(crate) async fn connect_ws(
         venue: VenueId::Okx,
         scope,
         url,
-        credential_generation: 0,
     };
     ctx.ws_pool
         .get_or_connect(

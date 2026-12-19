@@ -109,6 +109,7 @@ fn test_context(
     let (venues_tx, venues_rx) = watch::channel(Arc::new(VenuesSnapshot {
         settings,
         generation: 1,
+        longbridge_credentials_generation: 1,
     }));
     let ctx = VenueContext {
         runtime,
@@ -597,6 +598,7 @@ async fn endpoints_regions_routes_timeframes_and_validators() {
                     ..VenueSettings::default()
                 },
                 generation: 2,
+                longbridge_credentials_generation: 1,
             }))
             .unwrap();
         assert_eq!(default_adapter.resolve_endpoints(&ctx), expected);
@@ -3148,6 +3150,7 @@ async fn probe_target_tracks_region_and_endpoint_override() {
                     ..VenueSettings::default()
                 },
                 generation: 2,
+                longbridge_credentials_generation: 1,
             }))
             .unwrap();
         assert_eq!(

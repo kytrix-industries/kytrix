@@ -111,6 +111,7 @@ fn make_ctx(reconnect: ReconnectPolicy) -> (VenueContext, Arc<TransportHub>) {
     ));
     let (_tx, venues_config) = watch::channel(Arc::new(VenuesSnapshot {
         generation: 1,
+        longbridge_credentials_generation: 1,
         settings: VenueSettings::default(),
     }));
     let secrets = Arc::new(InMemorySecretStore::default());
@@ -1714,6 +1715,7 @@ async fn ws_loopback_heartbeat_multiplex_reconnect_gap_and_hub_integration() {
     }));
     let (_tx, venues_config) = watch::channel(Arc::new(VenuesSnapshot {
         generation: 1,
+        longbridge_credentials_generation: 1,
         settings: VenueSettings::default(),
     }));
     let hub = MarketHub::new(
@@ -1988,7 +1990,6 @@ async fn ws_loopback_heartbeat_multiplex_reconnect_gap_and_hub_integration() {
                 venue: VenueId::Polymarket,
                 scope: SmolStr::new_static(POLYMARKET_PREDICT),
                 url: format_smolstr!("ws://{ws_addr}/ws/market"),
-                credential_generation: 99,
             },
             transport::proxy::router::RouteKey::new_static("venue:polymarket"),
             http::HeaderMap::new(),
@@ -2048,6 +2049,7 @@ async fn adapter_and_hub_disconnect_resets_tracker_closes_ws_and_allows_reconnec
     }));
     let (_tx, venues_config) = watch::channel(Arc::new(VenuesSnapshot {
         generation: 1,
+        longbridge_credentials_generation: 1,
         settings: VenueSettings::default(),
     }));
     let hub = MarketHub::new(
@@ -2285,6 +2287,7 @@ async fn asset_ref_tracker_rapid_disconnect_reconnect_epoch_isolation() {
     }));
     let (_tx, venues_config) = watch::channel(Arc::new(VenuesSnapshot {
         generation: 1,
+        longbridge_credentials_generation: 1,
         settings: VenueSettings::default(),
     }));
     let hub = MarketHub::new(

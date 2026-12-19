@@ -2,7 +2,7 @@ use std::{
     net::SocketAddr,
     sync::{
         Arc,
-        atomic::{AtomicUsize, Ordering},
+        atomic::{AtomicU64, AtomicUsize, Ordering},
     },
     time::Duration,
 };
@@ -29,8 +29,8 @@ use crate::{
     hub::{LifecycleBarrier, TransportHub, TransportPolicy},
     probe::{EndpointProber, ProbeConfig, ProbeProtocol},
     proxy::router::{
-        DefaultSystemProxy, ProxyAuth, ProxyEndpoint, ProxyRouter, ProxyRule, ProxyTable, RouteKey,
-        Socks5Endpoint,
+        DefaultSystemProxy, ProxyAuth, ProxyEndpoint, ProxyRouter, ProxyRule, ProxyTable,
+        ResolvedProxy, RouteKey, Socks5Endpoint, SystemProxyProvider,
     },
 };
 
@@ -1561,12 +1561,20 @@ async fn probe_ipv6_singleflight_eviction_ttl_and_cancellation() {
     }
     assert_eq!(stats.accepts.load(Ordering::Acquire), 1);
 
-    let new_gen = hub
+    let new_route_proxy = ProxyRule::Http(ProxyEndpoint {
+        host: SmolStr::new_static("127.0.0.1"),
+        port: 1,
+        auth: None,
+    });
+    let outcome = hub
         .router()
-        .update_table(ProxyTable::default().with_default(ProxyRule::Direct));
-    assert_eq!(new_gen, 2);
-    hub.evict_stale(new_gen);
+        .update_table(ProxyTable::default().with_override(route.clone(), new_route_proxy));
+    assert!(outcome.changed);
+    assert_eq!(outcome.table_generation, 2);
+    hub.evict_stale();
     assert_eq!(hub.prober().pooled_len(), 0);
+    hub.router().update_table(ProxyTable::default());
+    hub.evict_stale();
     assert!(hub.prober().probe(&route, &url, &cancel).await.is_ok());
     assert_eq!(stats.accepts.load(Ordering::Acquire), 2);
 
@@ -1983,7 +1991,7 @@ async fn probe_cancellation_race_and_tunnel_edge_errors() {
     let closed_port = closed_listener.local_addr().unwrap().port();
     drop(closed_listener);
 
-    let g2 = router.update_table(
+    let _ = router.update_table(
         ProxyTable::default()
             .with_override(
                 r_def.clone(),
@@ -2021,7 +2029,7 @@ async fn probe_cancellation_race_and_tunnel_edge_errors() {
                 }),
             ),
     );
-    prober.evict_stale(g2);
+    prober.evict_stale(&router);
 
     assert_eq!(
         prober
@@ -2099,7 +2107,7 @@ async fn probe_cancellation_race_and_tunnel_edge_errors() {
     });
 
     let r_es5 = RouteKey::new_static("es5");
-    let g3 = router.update_table(ProxyTable::default().with_override(
+    let _ = router.update_table(ProxyTable::default().with_override(
         r_es5.clone(),
         ProxyRule::Socks5(Socks5Endpoint {
             host: SmolStr::new_static("127.0.0.1"),
@@ -2111,7 +2119,7 @@ async fn probe_cancellation_race_and_tunnel_edge_errors() {
             resolve_dns_at_remote: true,
         }),
     ));
-    prober.evict_stale(g3);
+    prober.evict_stale(&router);
     for _ in 0..7 {
         assert!(prober.probe(&r_es5, &h2_st2_url, &cancel).await.is_err());
     }
@@ -2124,8 +2132,8 @@ async fn probe_cancellation_race_and_tunnel_edge_errors() {
     )
     .await;
     let slow_h2_url = Url::parse(&format!("wss://127.0.0.1:{}/", slow_h2_addr.port())).unwrap();
-    let g4 = router.update_table(ProxyTable::default());
-    prober.evict_stale(g4);
+    let _ = router.update_table(ProxyTable::default());
+    prober.evict_stale(&router);
 
     let notified_slow = accepted.notified();
     let p_stale = Arc::clone(&prober);
@@ -2134,10 +2142,20 @@ async fn probe_cancellation_race_and_tunnel_edge_errors() {
     let c_stale = cancel.clone();
     let t_stale = tokio::spawn(async move { p_stale.probe(&r_stale, &u_stale, &c_stale).await });
     notified_slow.await;
-    let g5 = router.update_table(ProxyTable::default());
-    prober.evict_stale(g5);
+    let race_outcome = router.update_table(ProxyTable::default().with_override(
+        route.clone(),
+        ProxyRule::Http(ProxyEndpoint {
+            host: SmolStr::new_static("127.0.0.1"),
+            port: closed_port,
+            auth: None,
+        }),
+    ));
+    assert!(race_outcome.changed);
+    prober.evict_stale(&router);
     assert!(t_stale.await.unwrap().is_ok());
     assert_eq!(prober.pooled_len(), 0);
+    let _ = router.update_table(ProxyTable::default());
+    prober.evict_stale(&router);
 
     let notified_hub = accepted.notified();
     let p_hub_w = Arc::clone(&prober);
@@ -2435,4 +2453,180 @@ async fn try_spawn_v6_h1_plain_server() -> Option<(SocketAddr, Arc<AtomicUsize>,
         }
     });
     Some((addr, accepts, cancel))
+}
+
+struct ProbeCountingSystemProxy {
+    state: parking_lot::Mutex<Result<ResolvedProxy, TransportError>>,
+    fp: AtomicU64,
+    resolve_calls: AtomicUsize,
+    fingerprint_calls: AtomicUsize,
+}
+
+impl ProbeCountingSystemProxy {
+    fn new(initial: Result<ResolvedProxy, TransportError>, fp: u64) -> Self {
+        Self {
+            state: parking_lot::Mutex::new(initial),
+            fp: AtomicU64::new(fp),
+            resolve_calls: AtomicUsize::new(0),
+            fingerprint_calls: AtomicUsize::new(0),
+        }
+    }
+
+    fn counts(&self) -> (usize, usize) {
+        (
+            self.resolve_calls.load(Ordering::Acquire),
+            self.fingerprint_calls.load(Ordering::Acquire),
+        )
+    }
+}
+
+impl SystemProxyProvider for ProbeCountingSystemProxy {
+    fn resolve(&self, _target: &Url) -> Result<ResolvedProxy, TransportError> {
+        self.resolve_calls.fetch_add(1, Ordering::AcqRel);
+        self.state.lock().clone()
+    }
+
+    fn fingerprint(&self) -> u64 {
+        self.fingerprint_calls.fetch_add(1, Ordering::AcqRel);
+        self.fp.load(Ordering::Acquire)
+    }
+}
+
+#[tokio::test]
+async fn probe_per_route_isolation_metadata_update_and_system_flip() {
+    let accepted = Arc::new(Notify::new());
+    let (h2_addr, stats, c_h2) = spawn_h2_tls_server(
+        "127.0.0.1:0",
+        Duration::from_millis(35),
+        H2FaultMode::Normal,
+        Some(Arc::clone(&accepted)),
+    )
+    .await;
+    let url = Url::parse(&format!("wss://127.0.0.1:{}/ws", h2_addr.port())).unwrap();
+
+    let closed_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let closed_port = closed_listener.local_addr().unwrap().port();
+    drop(closed_listener);
+    let dead_http = ProxyEndpoint {
+        host: SmolStr::new_static("127.0.0.1"),
+        port: closed_port,
+        auth: None,
+    };
+
+    let k_okx = RouteKey::new_static("venue:okx");
+    let k_binance = RouteKey::new_static("venue:binance");
+    let k_race = RouteKey::new_static("venue:race");
+
+    let sys = Arc::new(ProbeCountingSystemProxy::new(Ok(ResolvedProxy::Direct), 1));
+    let initial = ProxyTable::default()
+        .with_override(k_okx.clone(), ProxyRule::System)
+        .with_override(k_binance.clone(), ProxyRule::System)
+        .with_override(k_race.clone(), ProxyRule::System);
+    let router = Arc::new(ProxyRouter::new(
+        initial,
+        Arc::clone(&sys) as Arc<dyn SystemProxyProvider>,
+    ));
+    let life = Arc::new(LifecycleBarrier::new());
+    let prober = Arc::new(EndpointProber::new(
+        test_tls_policy(false),
+        Arc::clone(&router),
+        Arc::clone(&life),
+    ));
+    let cancel = CancellationToken::new();
+
+    assert!(prober.probe(&k_okx, &url, &cancel).await.is_ok());
+    assert!(prober.probe(&k_binance, &url, &cancel).await.is_ok());
+    assert_eq!(stats.accepts.load(Ordering::Acquire), 2);
+    assert_eq!(prober.pooled_len(), 2);
+
+    let t_meta = ProxyTable::default()
+        .with_override(k_okx.clone(), ProxyRule::System)
+        .with_override(k_binance.clone(), ProxyRule::Direct)
+        .with_override(k_race.clone(), ProxyRule::System);
+    assert!(router.update_table(t_meta).changed);
+    let counts_before = sys.counts();
+    prober.evict_stale(&router);
+    assert_eq!(prober.pooled_len(), 2);
+    assert_eq!(sys.counts(), counts_before);
+
+    assert!(prober.probe(&k_okx, &url, &cancel).await.is_ok());
+    assert!(prober.probe(&k_binance, &url, &cancel).await.is_ok());
+    assert_eq!(stats.accepts.load(Ordering::Acquire), 2);
+
+    let t_switch = ProxyTable::default()
+        .with_override(k_okx.clone(), ProxyRule::System)
+        .with_override(k_binance.clone(), ProxyRule::Http(dead_http.clone()))
+        .with_override(k_race.clone(), ProxyRule::System);
+    assert!(router.update_table(t_switch).changed);
+    let counts_before_evict = sys.counts();
+    prober.evict_stale(&router);
+    assert_eq!(prober.pooled_len(), 1);
+    assert_eq!(sys.counts(), counts_before_evict);
+
+    assert!(prober.probe(&k_okx, &url, &cancel).await.is_ok());
+    assert_eq!(stats.accepts.load(Ordering::Acquire), 2);
+
+    *sys.state.lock() = Ok(ResolvedProxy::Http(dead_http.clone()));
+    sys.fp.store(2, Ordering::Release);
+    assert!(router.refresh_system_proxy());
+    prober.evict_stale(&router);
+    assert_eq!(prober.pooled_len(), 0);
+
+    let t_okx_direct = ProxyTable::default()
+        .with_override(k_okx.clone(), ProxyRule::Direct)
+        .with_override(k_binance.clone(), ProxyRule::Http(dead_http.clone()))
+        .with_override(k_race.clone(), ProxyRule::System);
+    assert!(router.update_table(t_okx_direct).changed);
+    prober.evict_stale(&router);
+    assert!(prober.probe(&k_okx, &url, &cancel).await.is_ok());
+    assert_eq!(stats.accepts.load(Ordering::Acquire), 3);
+    assert_eq!(prober.pooled_len(), 1);
+
+    *sys.state.lock() = Ok(ResolvedProxy::Direct);
+    sys.fp.store(3, Ordering::Release);
+    assert!(router.refresh_system_proxy());
+    let before_direct_evict = sys.counts();
+    prober.evict_stale(&router);
+    assert_eq!(sys.counts(), before_direct_evict);
+    assert_eq!(prober.pooled_len(), 1);
+    assert!(prober.probe(&k_okx, &url, &cancel).await.is_ok());
+    assert_eq!(stats.accepts.load(Ordering::Acquire), 3);
+
+    let notified = accepted.notified();
+    let p_race = Arc::clone(&prober);
+    let r_race = k_race.clone();
+    let u_race = url.clone();
+    let c_race = cancel.clone();
+    let race_task = tokio::spawn(async move { p_race.probe(&r_race, &u_race, &c_race).await });
+    notified.await;
+
+    let t_race_meta = ProxyTable::default()
+        .with_override(k_okx.clone(), ProxyRule::Direct)
+        .with_override(k_binance.clone(), ProxyRule::Http(dead_http.clone()))
+        .with_override(k_race.clone(), ProxyRule::Direct);
+    assert!(router.update_table(t_race_meta).changed);
+    prober.evict_stale(&router);
+    assert!(race_task.await.unwrap().is_ok());
+    assert_eq!(prober.pooled_len(), 2);
+
+    *sys.state.lock() = Ok(ResolvedProxy::Http(dead_http));
+    sys.fp.store(4, Ordering::Release);
+    assert!(!router.refresh_system_proxy());
+    prober.evict_stale(&router);
+    assert_eq!(prober.pooled_len(), 2);
+    assert!(prober.probe(&k_race, &url, &cancel).await.is_ok());
+    assert_eq!(stats.accepts.load(Ordering::Acquire), 4);
+
+    let bad_v6_proxy = ProxyRule::Http(ProxyEndpoint {
+        host: SmolStr::new_static("[::1]"),
+        port: closed_port,
+        auth: None,
+    });
+    let t_v6_bad = ProxyTable::default().with_override(k_binance.clone(), bad_v6_proxy);
+    assert!(router.update_table(t_v6_bad).changed);
+    prober.evict_stale(&router);
+    assert!(prober.probe(&k_binance, &url, &cancel).await.is_err());
+
+    assert!(life.shutdown_and_wait(Duration::from_secs(2)).await);
+    c_h2.cancel();
 }

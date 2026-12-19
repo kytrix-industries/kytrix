@@ -76,7 +76,6 @@ calloop = "0.14.5"
 calloop-wayland-source = "0.4.1"
 const-hex = "1.19.3"
 criterion = { version = "0.8.2", default-features = false, features = ["cargo_bench_support"] }
-dashmap = "6.2.1"
 dicebear-core = "10.7.0"
 dicebear-styles = { version = "10.6.0", default-features = false }
 dirs = "7.0.0"

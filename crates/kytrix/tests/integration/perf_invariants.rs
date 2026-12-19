@@ -1,30 +1,113 @@
-use std::{sync::Arc, time::Duration};
+use std::{
+    convert::Infallible,
+    future::poll_fn,
+    net::SocketAddr,
+    pin::Pin,
+    sync::{
+        Arc,
+        atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering},
+    },
+    task::{Context, Poll},
+    time::Duration,
+};
 
-use config::schema::{AppConfig, NamedProxyConfig, ProxyProtocol, ProxyRoute};
+use bytes::{BufMut, Bytes, BytesMut};
+use config::{
+    hub::ConfigHub,
+    schema::{
+        AppConfig, BinanceSpotHttpOrigin, BinanceSpotWsOrigin, LongbridgeRegion, NamedProxyConfig,
+        OkxRegion, ProxyProtocol, ProxyRoute,
+    },
+    secret::{InMemorySecretStore, SecretKey, SecretStore},
+};
 use data_core::{
     decimal::parse_decimal,
+    download::BoxFuture,
+    stream::{DataStream, StreamCloseReason, StreamEvent, StreamState},
     time::UnixMillis,
     ws_metrics::{WsConnectionMetrics, WsConnectionState, WsMetricKind},
 };
+use futures::{SinkExt, StreamExt};
+use http::{HeaderMap, Request, Response, StatusCode};
+use hyper::{
+    body::{Body, Frame as HyperFrame, Incoming, SizeHint},
+    server::conn::http1,
+    service::service_fn,
+};
+use hyper_util::rt::TokioIo;
 use i18n::locale::Locale;
 use jiff::Timestamp;
-use kytrix::app::services::ROUTE_BINANCE;
+use kytrix::app::services::{ROUTE_BINANCE, ROUTE_OKX, build_proxy_table};
+use kytrix_client::{
+    auth::service::AuthClient,
+    endpoints::{KytrixEndpoints, ROUTE_KEY_ACCOUNT, ROUTE_KEY_KYTRIX},
+    ws::client::KytrixClient,
+};
+use kytrix_model::{
+    ports::{KytrixAuthService, KytrixDataSource},
+    session::{PlanCode, WalletKind},
+};
+use kytrix_proto as proto;
+use longbridge_proto::{
+    control::{AuthRequest, AuthResponse, Command as ControlCommand, Heartbeat},
+    quote::{
+        Command as QuoteCommand, MultiSecurityRequest, PushQuote, SecurityQuote,
+        SecurityQuoteResponse, SubscribeRequest, UserQuoteLevelDetail, UserQuoteProfileRequest,
+        UserQuoteProfileResponse,
+        user_quote_level_detail::{MarketPackageDetail, PackageDetail},
+    },
+};
 use market_model::{
     error::{MarketError, VenueLoadState},
     instrument::{InstrumentKind, InstrumentSelection, ListingKey},
+    market::{Adjustment, TimeFrame},
+    ports::{MarketDataSource, VenueDirectory},
     prediction::{
         PredictionCategory, PredictionEventCard, PredictionEventRef, PredictionEventsPage,
         PredictionOptionSummary,
     },
     venue::{
         BINANCE_SPOT, BINANCE_USD_M_PERP, CapabilityId, CapabilitySet, HYPERLIQUID_CORE_PERP,
-        OKX_SPOT, OKX_SWAP, POLYMARKET_PREDICT, ScopeDescriptor, VenueId, VenueRoute,
+        LONGBRIDGE_US, OKX_SPOT, OKX_SWAP, POLYMARKET_PREDICT, ScopeDescriptor, VenueId,
+        VenueRoute,
     },
 };
+use market_runtime::{
+    adapter::{
+        HyperliquidWalletAdapter, LoadedCatalog, MarketFeedAdapter, PerpStatsAdapter,
+        PredictionAdapter, VenueAdapter, VenueContext, VenueProbeTarget,
+    },
+    hub::MarketHub,
+    ws_pool::{ReconnectPolicy, WsConnKey},
+};
+use parking_lot::Mutex;
+use prost::Message as _;
 use smol_str::{SmolStr, format_smolstr};
+use tempfile::TempDir;
+use tokio::{
+    io::{AsyncReadExt, AsyncWriteExt},
+    net::{TcpListener, TcpStream},
+    runtime::Handle,
+    sync::{broadcast, watch},
+};
+use tokio_util::sync::CancellationToken;
+use transport::{
+    error::TransportError,
+    http::{HttpProfile, HttpRequest},
+    hub::{TransportHub, TransportPolicy},
+    proxy::router::{ProxyEndpoint, ResolvedProxy, RouteKey, SystemProxyProvider},
+    ws::WsMessage,
+};
 use ui::{
     event::{KeyCode, Modifiers},
     math::{LogicalPoint, px},
+};
+use url::Url;
+use venue_longbridge::{
+    adapter::LongbridgeAdapter,
+    credentials::{access_token_secret_key, app_key_secret_key, app_secret_secret_key},
+    endpoints::LongbridgeEndpoints,
+    protocol::{DecodedFrame, PACKET_TYPE_PUSH, PACKET_TYPE_RESPONSE, decode_frame},
 };
 use widget::{
     descriptor::{InstrumentCapabilitySpec, InstrumentKindFilter},
@@ -37,6 +120,8 @@ use widget::{
     },
     services::{InstrumentPickerPurpose, InstrumentPickerRequest},
 };
+use yawc::frame::{Frame, OpCode};
+use zeroize::Zeroizing;
 
 use crate::harness::{
     TestHarness, find_visible_button_by_text, make_listing, perp_caps, spot_caps,
@@ -1083,4 +1168,1539 @@ fn kytrix_idle_probe_steady_and_identical_rtt_zero_churn_and_zero_dom_mutations(
     assert_eq!(open_churn, 0);
     assert_eq!(h.headless.batch_rebuilds(h.win_id), open_rebuilds);
     assert_eq!(h.shell.statusbar().active_card_node(), Some(card_before));
+}
+
+struct CountingSystemProxy {
+    resolve_calls: AtomicUsize,
+    fingerprint: AtomicU64,
+    proxy: Mutex<ResolvedProxy>,
+}
+
+impl CountingSystemProxy {
+    fn new(fingerprint: u64, proxy: ResolvedProxy) -> Self {
+        Self {
+            resolve_calls: AtomicUsize::new(0),
+            fingerprint: AtomicU64::new(fingerprint),
+            proxy: Mutex::new(proxy),
+        }
+    }
+
+    fn resolve_calls(&self) -> usize {
+        self.resolve_calls.load(Ordering::SeqCst)
+    }
+}
+
+impl SystemProxyProvider for CountingSystemProxy {
+    fn resolve(&self, _target: &Url) -> Result<ResolvedProxy, TransportError> {
+        self.resolve_calls.fetch_add(1, Ordering::SeqCst);
+        Ok(self.proxy.lock().clone())
+    }
+
+    fn fingerprint(&self) -> u64 {
+        self.fingerprint.load(Ordering::Acquire)
+    }
+}
+
+struct BytesBody {
+    data: Option<Bytes>,
+}
+
+impl BytesBody {
+    fn new(bytes: Bytes) -> Self {
+        let data = if bytes.is_empty() { None } else { Some(bytes) };
+        Self { data }
+    }
+
+    fn empty() -> Self {
+        Self { data: None }
+    }
+}
+
+impl Body for BytesBody {
+    type Data = Bytes;
+    type Error = Infallible;
+
+    fn poll_frame(
+        mut self: Pin<&mut Self>,
+        _cx: &mut Context<'_>,
+    ) -> Poll<Option<Result<HyperFrame<Self::Data>, Self::Error>>> {
+        match self.data.take() {
+            Some(bytes) => Poll::Ready(Some(Ok(HyperFrame::data(bytes)))),
+            None => Poll::Ready(None),
+        }
+    }
+
+    fn is_end_stream(&self) -> bool {
+        self.data.is_none()
+    }
+
+    fn size_hint(&self) -> SizeHint {
+        let len = self.data.as_ref().map_or(0, Bytes::len) as u64;
+        SizeHint::with_exact(len)
+    }
+}
+
+async fn collect_incoming_body(mut incoming: Incoming) -> Bytes {
+    let mut buf = BytesMut::new();
+    while let Some(Ok(frame)) = poll_fn(|cx| Pin::new(&mut incoming).poll_frame(cx)).await {
+        if let Ok(data) = frame.into_data() {
+            buf.extend_from_slice(&data);
+        }
+    }
+    buf.freeze()
+}
+
+async fn spawn_loopback_http_proxy(rt: Handle) -> (SocketAddr, Arc<AtomicU32>, CancellationToken) {
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind proxy");
+    let addr = listener.local_addr().expect("proxy addr");
+    let connects = Arc::new(AtomicU32::new(0));
+    let cancel = CancellationToken::new();
+    let task_connects = Arc::clone(&connects);
+    let task_cancel = cancel.clone();
+    let task_rt = rt.clone();
+    rt.spawn(async move {
+        loop {
+            let mut client = tokio::select! {
+                biased;
+                _ = task_cancel.cancelled() => break,
+                res = listener.accept() => match res {
+                    Ok((s, _)) => s,
+                    Err(_) => break,
+                }
+            };
+            let cnt = Arc::clone(&task_connects);
+            task_rt.spawn(async move {
+                let mut buf = Vec::with_capacity(512);
+                let mut b = [0u8; 1];
+                while client.read(&mut b).await.ok().is_some_and(|n| n == 1) {
+                    buf.push(b[0]);
+                    if buf.ends_with(b"\r\n\r\n") || buf.len() > 8192 {
+                        break;
+                    }
+                }
+                let head = String::from_utf8_lossy(&buf);
+                let Some((first_line, rest_headers)) = head.split_once("\r\n") else {
+                    let _ = client.write_all(b"HTTP/1.1 400 Bad Request\r\n\r\n").await;
+                    return;
+                };
+                if let Some(target) = first_line
+                    .strip_prefix("CONNECT ")
+                    .and_then(|r| r.split_ascii_whitespace().next())
+                {
+                    let Ok(mut upstream) = TcpStream::connect(target).await else {
+                        let _ = client.write_all(b"HTTP/1.1 502 Bad Gateway\r\n\r\n").await;
+                        return;
+                    };
+                    cnt.fetch_add(1, Ordering::AcqRel);
+                    if client
+                        .write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n")
+                        .await
+                        .is_err()
+                    {
+                        return;
+                    }
+                    let _ = client.flush().await;
+                    let _ = tokio::io::copy_bidirectional(&mut client, &mut upstream).await;
+                    return;
+                }
+                let mut parts = first_line.split_ascii_whitespace();
+                let (Some(method), Some(uri), Some(version)) =
+                    (parts.next(), parts.next(), parts.next())
+                else {
+                    let _ = client.write_all(b"HTTP/1.1 400 Bad Request\r\n\r\n").await;
+                    return;
+                };
+                let Some(after_scheme) = uri.strip_prefix("http://") else {
+                    let _ = client.write_all(b"HTTP/1.1 400 Bad Request\r\n\r\n").await;
+                    return;
+                };
+                let (authority, path) = match after_scheme.split_once('/') {
+                    Some((auth, p)) => (auth, format!("/{p}")),
+                    None => (after_scheme, "/".to_owned()),
+                };
+                let Ok(mut upstream) = TcpStream::connect(authority).await else {
+                    let _ = client.write_all(b"HTTP/1.1 502 Bad Gateway\r\n\r\n").await;
+                    return;
+                };
+                cnt.fetch_add(1, Ordering::AcqRel);
+                let forwarded = format!("{method} {path} {version}\r\n{rest_headers}");
+                if upstream.write_all(forwarded.as_bytes()).await.is_err() {
+                    return;
+                }
+                let _ = upstream.flush().await;
+                let _ = tokio::io::copy_bidirectional(&mut client, &mut upstream).await;
+            });
+        }
+    });
+    (addr, connects, cancel)
+}
+
+async fn spawn_loopback_probe_http_server(
+    rt: Handle,
+) -> (SocketAddr, Arc<AtomicU32>, CancellationToken) {
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind probe");
+    let addr = listener.local_addr().expect("probe addr");
+    let hits = Arc::new(AtomicU32::new(0));
+    let cancel = CancellationToken::new();
+    let task_hits = Arc::clone(&hits);
+    let task_cancel = cancel.clone();
+    let task_rt = rt.clone();
+    rt.spawn(async move {
+        loop {
+            let stream = tokio::select! {
+                biased;
+                _ = task_cancel.cancelled() => break,
+                res = listener.accept() => match res {
+                    Ok((s, _)) => s,
+                    Err(_) => break,
+                }
+            };
+            let hits = Arc::clone(&task_hits);
+            task_rt.spawn(async move {
+                let io = TokioIo::new(stream);
+                let _ = http1::Builder::new()
+                    .serve_connection(
+                        io,
+                        service_fn(move |_req: Request<Incoming>| {
+                            let hits = Arc::clone(&hits);
+                            async move {
+                                hits.fetch_add(1, Ordering::SeqCst);
+                                Ok::<_, Infallible>(
+                                    Response::builder()
+                                        .status(StatusCode::OK)
+                                        .body(BytesBody::new(Bytes::from_static(b"ok")))
+                                        .expect("probe resp"),
+                                )
+                            }
+                        }),
+                    )
+                    .await;
+            });
+        }
+    });
+    (addr, hits, cancel)
+}
+
+async fn spawn_loopback_ws_echo_server(
+    rt: Handle,
+    cancel: CancellationToken,
+) -> (SocketAddr, Arc<AtomicU32>) {
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind ws");
+    let addr = listener.local_addr().expect("ws addr");
+    let conns = Arc::new(AtomicU32::new(0));
+    let task_conns = Arc::clone(&conns);
+    let task_rt = rt.clone();
+    rt.spawn(async move {
+        loop {
+            let stream = tokio::select! {
+                biased;
+                _ = cancel.cancelled() => break,
+                res = listener.accept() => match res {
+                    Ok((s, _)) => s,
+                    Err(_) => break,
+                }
+            };
+            let conns = Arc::clone(&task_conns);
+            let inner_rt = task_rt.clone();
+            let inner_cancel = cancel.clone();
+            task_rt.spawn(async move {
+                let io = TokioIo::new(stream);
+                let _ = http1::Builder::new()
+                    .serve_connection(
+                        io,
+                        service_fn(move |mut req: Request<Incoming>| {
+                            let conns = Arc::clone(&conns);
+                            let inner_rt = inner_rt.clone();
+                            let inner_cancel = inner_cancel.clone();
+                            async move {
+                                let Ok((resp, fut)) = yawc::WebSocket::upgrade(&mut req) else {
+                                    return Ok::<_, hyper::Error>(
+                                        Response::builder()
+                                            .status(StatusCode::OK)
+                                            .body(BytesBody::empty())
+                                            .expect("ws probe ok"),
+                                    );
+                                };
+                                conns.fetch_add(1, Ordering::SeqCst);
+                                inner_rt.spawn(async move {
+                                    let Ok(mut ws) = fut.await else {
+                                        return;
+                                    };
+                                    loop {
+                                        tokio::select! {
+                                            biased;
+                                            _ = inner_cancel.cancelled() => break,
+                                            next = ws.next() => {
+                                                let Some(frame) = next else {
+                                                    break;
+                                                };
+                                                match frame.opcode() {
+                                                    OpCode::Text => {
+                                                        let _ = ws.send(Frame::text(frame.into_payload())).await;
+                                                    }
+                                                    OpCode::Binary => {
+                                                        let _ = ws.send(Frame::binary(frame.into_payload())).await;
+                                                    }
+                                                    OpCode::Close => break,
+                                                    _ => {}
+                                                }
+                                            }
+                                        }
+                                    }
+                                });
+                                Ok::<_, hyper::Error>(resp.map(|_| BytesBody::empty()))
+                            }
+                        }),
+                    )
+                    .with_upgrades()
+                    .await;
+            });
+        }
+    });
+    (addr, conns)
+}
+
+struct LoopbackKytrixServer {
+    http_addr: SocketAddr,
+    ws_addr: SocketAddr,
+    ws_connections: Arc<AtomicUsize>,
+    push_tx: broadcast::Sender<proto::ServerMessage>,
+    shutdown: CancellationToken,
+}
+
+impl LoopbackKytrixServer {
+    async fn start(rt: Handle) -> Self {
+        let http_listener = TcpListener::bind("127.0.0.1:0").await.expect("bind khttp");
+        let http_addr = http_listener.local_addr().expect("khttp addr");
+        let ws_listener = TcpListener::bind("127.0.0.1:0").await.expect("bind kws");
+        let ws_addr = ws_listener.local_addr().expect("kws addr");
+        let ws_connections = Arc::new(AtomicUsize::new(0));
+        let (push_tx, _) = broadcast::channel::<proto::ServerMessage>(64);
+        let token_seq = Arc::new(AtomicU64::new(1));
+        let shutdown = CancellationToken::new();
+
+        {
+            let shutdown = shutdown.clone();
+            let token_seq = Arc::clone(&token_seq);
+            let task_rt = rt.clone();
+            rt.spawn(async move {
+                loop {
+                    tokio::select! {
+                        biased;
+                        _ = shutdown.cancelled() => break,
+                        accepted = http_listener.accept() => {
+                            let Ok((stream, _)) = accepted else {
+                                break;
+                            };
+                            let token_seq = Arc::clone(&token_seq);
+                            task_rt.spawn(async move {
+                                let io = TokioIo::new(stream);
+                                let _ = http1::Builder::new()
+                                    .serve_connection(
+                                        io,
+                                        service_fn(move |req: Request<Incoming>| {
+                                            let token_seq = Arc::clone(&token_seq);
+                                            async move {
+                                                let path = req.uri().path().to_owned();
+                                                let _body = collect_incoming_body(req.into_body()).await;
+                                                let resp = match path.as_str() {
+                                                    "/oauth/token" => {
+                                                        let seq = token_seq.fetch_add(1, Ordering::Relaxed);
+                                                        let payload = serde_json::json!({
+                                                            "access_token": format!("acc_{seq}"),
+                                                            "token_type": "DPoP",
+                                                            "expires_in": 600u64,
+                                                            "refresh_token": format!("ref_{seq}"),
+                                                            "scope": "realtime",
+                                                            "kytrix_user_id": "11111111-2222-3333-4444-555555555555",
+                                                            "kytrix_wallet_kind": WalletKind::Ethereum,
+                                                            "kytrix_wallet_address": "0x0123456789abcdef0123456789abcdef01234567",
+                                                            "kytrix_plan_code": PlanCode::Pro,
+                                                        });
+                                                        let json = serde_json::to_vec(&payload).expect("token json");
+                                                        Response::builder()
+                                                            .status(StatusCode::OK)
+                                                            .header(http::header::CONTENT_TYPE, "application/json")
+                                                            .body(BytesBody::new(Bytes::from(json)))
+                                                            .expect("token resp")
+                                                    }
+                                                    "/oauth/revoke" => Response::builder()
+                                                        .status(StatusCode::OK)
+                                                        .body(BytesBody::empty())
+                                                        .expect("revoke resp"),
+                                                    _ => Response::builder()
+                                                        .status(StatusCode::NOT_FOUND)
+                                                        .body(BytesBody::empty())
+                                                        .expect("404"),
+                                                };
+                                                Ok::<_, Infallible>(resp)
+                                            }
+                                        }),
+                                    )
+                                    .await;
+                            });
+                        }
+                    }
+                }
+            });
+        }
+
+        {
+            let shutdown = shutdown.clone();
+            let ws_connections = Arc::clone(&ws_connections);
+            let push_tx = push_tx.clone();
+            let task_rt = rt.clone();
+            rt.spawn(async move {
+                loop {
+                    tokio::select! {
+                        biased;
+                        _ = shutdown.cancelled() => break,
+                        accepted = ws_listener.accept() => {
+                            let Ok((stream, _)) = accepted else {
+                                break;
+                            };
+                            let ws_connections = Arc::clone(&ws_connections);
+                            let push_tx = push_tx.clone();
+                            let shutdown = shutdown.clone();
+                            let inner_rt = task_rt.clone();
+                            task_rt.spawn(async move {
+                                let io = TokioIo::new(stream);
+                                let _ = http1::Builder::new()
+                                    .serve_connection(
+                                        io,
+                                        service_fn(move |mut req: Request<Incoming>| {
+                                            let ws_connections = Arc::clone(&ws_connections);
+                                            let push_tx = push_tx.clone();
+                                            let shutdown = shutdown.clone();
+                                            let inner_rt = inner_rt.clone();
+                                            async move {
+                                                let Ok((resp, fut)) = yawc::WebSocket::upgrade(&mut req) else {
+                                                    return Ok::<_, hyper::Error>(
+                                                        Response::builder()
+                                                            .status(StatusCode::OK)
+                                                            .body(BytesBody::empty())
+                                                            .expect("kytrix ws probe ok"),
+                                                    );
+                                                };
+                                                ws_connections.fetch_add(1, Ordering::AcqRel);
+                                                let mut push_rx = push_tx.subscribe();
+                                                inner_rt.spawn(async move {
+                                                    let Ok(ws) = fut.await else {
+                                                        return;
+                                                    };
+                                                    let mut stream = ws.into_streaming();
+                                                    loop {
+                                                        tokio::select! {
+                                                            biased;
+                                                            _ = shutdown.cancelled() => break,
+                                                            pushed = push_rx.recv() => {
+                                                                match pushed {
+                                                                    Ok(msg) => {
+                                                                        if stream.send(Frame::binary(msg.encode_to_vec())).await.is_err() {
+                                                                            break;
+                                                                        }
+                                                                    }
+                                                                    Err(broadcast::error::RecvError::Lagged(_)) => {}
+                                                                    Err(broadcast::error::RecvError::Closed) => break,
+                                                                }
+                                                            }
+                                                            next = stream.next() => {
+                                                                let Some(frame) = next else {
+                                                                    break;
+                                                                };
+                                                                match frame.opcode() {
+                                                                    OpCode::Close => break,
+                                                                    OpCode::Binary => {
+                                                                        let Ok(req) = proto::Request::decode(frame.into_payload().as_ref()) else {
+                                                                            break;
+                                                                        };
+                                                                        let payload = match req.request {
+                                                                            Some(proto::request::Request::SetSubscriptionsRequest(sub)) => {
+                                                                                proto::response::Response::SetSubscriptionsResponse(
+                                                                                    proto::SetSubscriptionsResponse { topics: sub.topics },
+                                                                                )
+                                                                            }
+                                                                            Some(proto::request::Request::ReauthenticateRequest(_)) => {
+                                                                                proto::response::Response::ReauthenticateResponse(
+                                                                                    proto::ReauthenticateResponse {},
+                                                                                )
+                                                                            }
+                                                                            _ => proto::response::Response::GetPentagonPizzaIndex(
+                                                                                proto::GetPentagonPizzaIndexResponse {
+                                                                                    pentagon_pizza_index: Some(proto::types::v1::PentagonPizzaIndex {
+                                                                                        defcon_level: 3,
+                                                                                        observed_at: 1_700_000_000_000,
+                                                                                        timestamp: 1_700_000_001_000,
+                                                                                    }),
+                                                                                },
+                                                                            ),
+                                                                        };
+                                                                        let msg = proto::ServerMessage {
+                                                                            message: Some(proto::server_message::Message::Response(
+                                                                                proto::Response {
+                                                                                    id: req.id,
+                                                                                    response: Some(payload),
+                                                                                },
+                                                                            )),
+                                                                        };
+                                                                        if stream.send(Frame::binary(msg.encode_to_vec())).await.is_err() {
+                                                                            break;
+                                                                        }
+                                                                    }
+                                                                    _ => {}
+                                                                }
+                                                            }
+                                                        }
+                                                    }
+                                                });
+                                                Ok::<_, hyper::Error>(resp.map(|_| BytesBody::empty()))
+                                            }
+                                        }),
+                                    )
+                                    .with_upgrades()
+                                    .await;
+                            });
+                        }
+                    }
+                }
+            });
+        }
+
+        Self {
+            http_addr,
+            ws_addr,
+            ws_connections,
+            push_tx,
+            shutdown,
+        }
+    }
+
+    fn endpoints(&self) -> KytrixEndpoints {
+        KytrixEndpoints {
+            account_origin: Url::parse(&format!("http://{}", self.http_addr)).expect("url"),
+            api_resource: Url::parse(&format!("http://{}/", self.http_addr)).expect("url"),
+            ws_url: Url::parse(&format!("ws://{}/ws", self.ws_addr)).expect("url"),
+        }
+    }
+
+    fn ws_connection_count(&self) -> usize {
+        self.ws_connections.load(Ordering::Acquire)
+    }
+
+    fn push_news(&self, content: &str) {
+        let _ = self.push_tx.send(proto::ServerMessage {
+            message: Some(proto::server_message::Message::Event(proto::Event {
+                event: Some(proto::event::Event::News(proto::types::v1::News {
+                    kind: proto::types::v1::NewsKind::Crypto as i32,
+                    title: None,
+                    content: content.to_owned(),
+                    timestamp: 1_700_000_000,
+                })),
+            })),
+        });
+    }
+
+    fn shutdown(&self) {
+        self.shutdown.cancel();
+    }
+}
+
+fn encode_lb_response(cmd: u8, req_id: u32, status: u8, body: &[u8]) -> Bytes {
+    let len = body.len();
+    let mut buf = BytesMut::with_capacity(10 + len);
+    buf.put_u8(PACKET_TYPE_RESPONSE);
+    buf.put_u8(cmd);
+    buf.put_u32(req_id);
+    buf.put_u8(status);
+    buf.put_u8(((len >> 16) & 0xFF) as u8);
+    buf.put_u8(((len >> 8) & 0xFF) as u8);
+    buf.put_u8((len & 0xFF) as u8);
+    buf.extend_from_slice(body);
+    buf.freeze()
+}
+
+fn encode_lb_push(cmd: u8, body: &[u8]) -> Bytes {
+    let len = body.len();
+    let mut buf = BytesMut::with_capacity(5 + len);
+    buf.put_u8(PACKET_TYPE_PUSH);
+    buf.put_u8(cmd);
+    buf.put_u8(((len >> 16) & 0xFF) as u8);
+    buf.put_u8(((len >> 8) & 0xFF) as u8);
+    buf.put_u8((len & 0xFF) as u8);
+    buf.extend_from_slice(body);
+    buf.freeze()
+}
+
+async fn spawn_longbridge_loopback(
+    rt: Handle,
+    cancel: CancellationToken,
+) -> (
+    LongbridgeEndpoints,
+    Arc<AtomicU32>,
+    broadcast::Sender<PushQuote>,
+) {
+    let http_listener = TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind lb http");
+    let http_addr = http_listener.local_addr().expect("lb http addr");
+    let ws_listener = TcpListener::bind("127.0.0.1:0").await.expect("bind lb ws");
+    let ws_addr = ws_listener.local_addr().expect("lb ws addr");
+    let connect_count = Arc::new(AtomicU32::new(0));
+    let (push_tx, _) = broadcast::channel::<PushQuote>(32);
+
+    {
+        let cancel = cancel.clone();
+        let task_rt = rt.clone();
+        rt.spawn(async move {
+            loop {
+                let stream = tokio::select! {
+                    biased;
+                    _ = cancel.cancelled() => break,
+                    res = http_listener.accept() => match res {
+                        Ok((s, _)) => s,
+                        Err(_) => break,
+                    }
+                };
+                task_rt.spawn(async move {
+                    let io = TokioIo::new(stream);
+                    let _ = http1::Builder::new()
+                        .serve_connection(
+                            io,
+                            service_fn(|req: Request<Incoming>| async move {
+                                let (status, body) = match req.uri().path() {
+                                    "/v1/socket/token" => (
+                                        StatusCode::OK,
+                                        r#"{"code":0,"data":{"otp":"otp-valid-123","limit":2,"online":0}}"#,
+                                    ),
+                                    "/nasdaqlisted.txt" => (
+                                        StatusCode::OK,
+                                        "Symbol|Security Name|Market Category|Test Issue|Financial Status|Round Lot Size|ETF|NextShares\nAAPL|Apple Inc.|Q|N|N|100|N|N\nFile Creation Time: 070220261800|||||||\n",
+                                    ),
+                                    "/otherlisted.txt" => (
+                                        StatusCode::OK,
+                                        "ACT Symbol|Security Name|Exchange|CQS Symbol|ETF|Round Lot Size|Test Issue|NASDAQ Symbol\nFile Creation Time: 070220261800|||||||\n",
+                                    ),
+                                    _ => (StatusCode::NOT_FOUND, ""),
+                                };
+                                Ok::<_, Infallible>(
+                                    Response::builder()
+                                        .status(status)
+                                        .body(BytesBody::new(Bytes::from_static(body.as_bytes())))
+                                        .expect("lb http resp"),
+                                )
+                            }),
+                        )
+                        .await;
+                });
+            }
+        });
+    }
+
+    {
+        let cancel = cancel.clone();
+        let connect_count = Arc::clone(&connect_count);
+        let push_tx = push_tx.clone();
+        let task_rt = rt.clone();
+        rt.spawn(async move {
+            loop {
+                let stream = tokio::select! {
+                    biased;
+                    _ = cancel.cancelled() => break,
+                    res = ws_listener.accept() => match res {
+                        Ok((s, _)) => s,
+                        Err(_) => break,
+                    }
+                };
+                let connect_count = Arc::clone(&connect_count);
+                let push_tx = push_tx.clone();
+                let cancel = cancel.clone();
+                let inner_rt = task_rt.clone();
+                task_rt.spawn(async move {
+                    let io = TokioIo::new(stream);
+                    let _ = http1::Builder::new()
+                        .serve_connection(
+                            io,
+                            service_fn(move |mut req: Request<Incoming>| {
+                                let connect_count = Arc::clone(&connect_count);
+                                let push_tx = push_tx.clone();
+                                let cancel = cancel.clone();
+                                let inner_rt = inner_rt.clone();
+                                async move {
+                                    let Ok((resp, fut)) = yawc::WebSocket::upgrade(&mut req) else {
+                                        return Ok::<_, hyper::Error>(
+                                            Response::builder()
+                                                .status(StatusCode::OK)
+                                                .body(BytesBody::empty())
+                                                .expect("lb ws probe ok"),
+                                        );
+                                    };
+                                    let mut push_rx = push_tx.subscribe();
+                                    inner_rt.spawn(async move {
+                                        let Ok(mut ws) = fut.await else {
+                                            return;
+                                        };
+                                        connect_count.fetch_add(1, Ordering::SeqCst);
+                                        loop {
+                                            tokio::select! {
+                                                biased;
+                                                _ = cancel.cancelled() => break,
+                                                pushed = push_rx.recv() => {
+                                                    if let Ok(pq) = pushed {
+                                                        let frame = encode_lb_push(
+                                                            QuoteCommand::PushQuoteData as u8,
+                                                            &pq.encode_to_vec(),
+                                                        );
+                                                        if ws.send(Frame::binary(frame)).await.is_err() {
+                                                            break;
+                                                        }
+                                                    }
+                                                }
+                                                next = ws.next() => {
+                                                    let Some(frame) = next else {
+                                                        break;
+                                                    };
+                                                    if frame.opcode() == OpCode::Close {
+                                                        break;
+                                                    }
+                                                    if frame.opcode() != OpCode::Binary {
+                                                        continue;
+                                                    }
+                                                    let Ok(DecodedFrame::Request { cmd, req_id, body, .. }) =
+                                                        decode_frame(&frame.into_payload())
+                                                    else {
+                                                        continue;
+                                                    };
+                                                    match cmd {
+                                                        x if x == ControlCommand::CmdHeartbeat as u8 => {
+                                                            let _ = Heartbeat::decode(body);
+                                                            let ack = encode_lb_response(cmd, req_id, 0, &[]);
+                                                            let _ = ws.send(Frame::binary(ack)).await;
+                                                        }
+                                                        x if x == ControlCommand::CmdAuth as u8 => {
+                                                            let _ = AuthRequest::decode(body);
+                                                            let out = AuthResponse {
+                                                                session_id: "sess-lb".to_owned(),
+                                                                expires: 2_000_000_000,
+                                                                limit: 2,
+                                                                online: 1,
+                                                            };
+                                                            let resp = encode_lb_response(
+                                                                cmd,
+                                                                req_id,
+                                                                0,
+                                                                &out.encode_to_vec(),
+                                                            );
+                                                            let _ = ws.send(Frame::binary(resp)).await;
+                                                        }
+                                                        x if x == QuoteCommand::QueryUserQuoteProfile as u8 => {
+                                                            let _ = UserQuoteProfileRequest::decode(body);
+                                                            let mut by_market_code = std::collections::HashMap::new();
+                                                            by_market_code.insert(
+                                                                "US".to_owned(),
+                                                                MarketPackageDetail {
+                                                                    packages: vec![PackageDetail {
+                                                                        key: "US_BASIC".to_owned(),
+                                                                        name: "US Basic".to_owned(),
+                                                                        description: "US real-time".to_owned(),
+                                                                        start: 1_700_000_000,
+                                                                        end: 0,
+                                                                    }],
+                                                                    warning_msg: String::new(),
+                                                                },
+                                                            );
+                                                            let prof = UserQuoteProfileResponse {
+                                                                member_id: 42,
+                                                                quote_level: "US_LV1".to_owned(),
+                                                                subscribe_limit: 50,
+                                                                history_candlestick_limit: 500,
+                                                                rate_limit: Vec::new(),
+                                                                quote_level_detail: Some(UserQuoteLevelDetail {
+                                                                    by_package_key: std::collections::HashMap::new(),
+                                                                    by_market_code,
+                                                                }),
+                                                            };
+                                                            let resp = encode_lb_response(
+                                                                cmd,
+                                                                req_id,
+                                                                0,
+                                                                &prof.encode_to_vec(),
+                                                            );
+                                                            let _ = ws.send(Frame::binary(resp)).await;
+                                                        }
+                                                        x if x == QuoteCommand::QuerySecurityQuote as u8 => {
+                                                            let req = MultiSecurityRequest::decode(body).expect("sec req");
+                                                            let quotes = req
+                                                                .symbol
+                                                                .into_iter()
+                                                                .map(|symbol| SecurityQuote {
+                                                                    symbol,
+                                                                    last_done: "150.00".to_owned(),
+                                                                    prev_close: "149.00".to_owned(),
+                                                                    open: "149.50".to_owned(),
+                                                                    high: "151.00".to_owned(),
+                                                                    low: "149.00".to_owned(),
+                                                                    timestamp: 1_784_125_800,
+                                                                    volume: 1000,
+                                                                    turnover: "150000".to_owned(),
+                                                                    ..SecurityQuote::default()
+                                                                })
+                                                                .collect();
+                                                            let out = SecurityQuoteResponse { secu_quote: quotes };
+                                                            let resp = encode_lb_response(
+                                                                cmd,
+                                                                req_id,
+                                                                0,
+                                                                &out.encode_to_vec(),
+                                                            );
+                                                            let _ = ws.send(Frame::binary(resp)).await;
+                                                        }
+                                                        x if x == QuoteCommand::Subscribe as u8 => {
+                                                            let _ = SubscribeRequest::decode(body);
+                                                            let resp = encode_lb_response(cmd, req_id, 0, &[]);
+                                                            let _ = ws.send(Frame::binary(resp)).await;
+                                                        }
+                                                        _ => {
+                                                            let resp = encode_lb_response(cmd, req_id, 0, &[]);
+                                                            let _ = ws.send(Frame::binary(resp)).await;
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    });
+                                    Ok::<_, hyper::Error>(resp.map(|_| BytesBody::empty()))
+                                }
+                            }),
+                        )
+                        .with_upgrades()
+                        .await;
+                });
+            }
+        });
+    }
+
+    let endpoints = LongbridgeEndpoints {
+        http_origin: format_smolstr!("http://{http_addr}"),
+        ws_origin: format_smolstr!("ws://{ws_addr}/v2"),
+        nasdaq_listed_url: format_smolstr!("http://{http_addr}/nasdaqlisted.txt"),
+        other_listed_url: format_smolstr!("http://{http_addr}/otherlisted.txt"),
+        heartbeat_interval: Duration::from_secs(30),
+        liveness_timeout: Duration::from_secs(5),
+        rpc_timeout: Duration::from_secs(3),
+    };
+    (endpoints, connect_count, push_tx)
+}
+
+struct LoopbackProbeAdapter {
+    id: VenueId,
+    probe: VenueProbeTarget,
+}
+
+impl VenueAdapter for LoopbackProbeAdapter {
+    fn venue_id(&self) -> VenueId {
+        self.id
+    }
+
+    fn probe_target(&self, _ctx: &VenueContext) -> Option<VenueProbeTarget> {
+        Some(self.probe.clone())
+    }
+
+    fn load_catalog<'a>(
+        &'a self,
+        _ctx: &'a VenueContext,
+        _cancel: &'a CancellationToken,
+    ) -> BoxFuture<'a, Result<LoadedCatalog, MarketError>> {
+        Box::pin(async {
+            Ok(LoadedCatalog {
+                scopes: Vec::new(),
+                listings: Vec::new(),
+            })
+        })
+    }
+
+    fn disconnect(&self) {}
+
+    fn supported_timeframes(&self, _route: &VenueRoute) -> Result<Vec<TimeFrame>, MarketError> {
+        Ok(vec![TimeFrame::Minute1])
+    }
+
+    fn supported_adjustments(&self, _route: &VenueRoute) -> Result<Vec<Adjustment>, MarketError> {
+        Ok(vec![Adjustment::None])
+    }
+
+    fn order_book_depth(&self, _route: &VenueRoute) -> Result<u16, MarketError> {
+        Ok(20)
+    }
+
+    fn market_feed(&self) -> Option<&dyn MarketFeedAdapter> {
+        None
+    }
+
+    fn perp_stats(&self) -> Option<&dyn PerpStatsAdapter> {
+        None
+    }
+
+    fn prediction_feed(&self) -> Option<&dyn PredictionAdapter> {
+        None
+    }
+
+    fn hyperliquid_wallet(&self) -> Option<&dyn HyperliquidWalletAdapter> {
+        None
+    }
+}
+
+async fn recv_stream_close_reason<T>(stream: &mut DataStream<T>) -> StreamCloseReason {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+    while tokio::time::Instant::now() < deadline {
+        match tokio::time::timeout(Duration::from_millis(500), stream.recv()).await {
+            Ok(Some(StreamEvent::Status(StreamState::Closed(reason)))) => return reason,
+            Ok(Some(_)) => continue,
+            Ok(None) => panic!("stream ended without Closed(reason)"),
+            Err(_) => continue,
+        }
+    }
+    panic!("timed out waiting for StreamState::Closed");
+}
+
+async fn next_stream_item<T>(stream: &mut DataStream<T>) -> T {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+    while tokio::time::Instant::now() < deadline {
+        match tokio::time::timeout(Duration::from_millis(500), stream.recv()).await {
+            Ok(Some(StreamEvent::Item(item))) => return item,
+            Ok(Some(_)) => continue,
+            Ok(None) => panic!("stream closed before item"),
+            Err(_) => continue,
+        }
+    }
+    panic!("timed out waiting for StreamEvent::Item");
+}
+
+async fn next_text_ws_message(stream: &mut DataStream<WsMessage>) -> SmolStr {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+    while tokio::time::Instant::now() < deadline {
+        match tokio::time::timeout(Duration::from_millis(500), stream.recv()).await {
+            Ok(Some(StreamEvent::Item(WsMessage::Text(text)))) => return text,
+            Ok(Some(StreamEvent::Item(WsMessage::Ping(_) | WsMessage::Pong(_)))) => continue,
+            Ok(Some(StreamEvent::Status(_) | StreamEvent::GapDetected)) => continue,
+            Ok(Some(other)) => panic!("unexpected ws item: {other:?}"),
+            Ok(None) => panic!("stream closed before text item"),
+            Err(_) => continue,
+        }
+    }
+    panic!("timed out waiting for WsMessage::Text");
+}
+
+async fn wait_cond(mut pred: impl FnMut() -> bool) {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+    while tokio::time::Instant::now() < deadline {
+        if pred() {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    panic!("condition not satisfied within timeout");
+}
+
+#[test]
+fn kytrix_proxy_and_venue_isolation_zero_collateral_invariants() {
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .expect("tokio rt");
+    let rt_handle = rt.handle().clone();
+
+    rt.block_on(async move {
+        let tmp = TempDir::new().expect("tempdir");
+        let secrets = Arc::new(InMemorySecretStore::new());
+        secrets
+            .set(&app_key_secret_key(), Zeroizing::new("us_key".to_owned()))
+            .await
+            .expect("lb key");
+        secrets
+            .set(
+                &app_secret_secret_key(),
+                Zeroizing::new("lb_secret".to_owned()),
+            )
+            .await
+            .expect("lb secret");
+        secrets
+            .set(
+                &access_token_secret_key(),
+                Zeroizing::new("lb_token".to_owned()),
+            )
+            .await
+            .expect("lb token");
+
+        let (config_hub, _) = ConfigHub::open_at(
+            tmp.path().join("config.json"),
+            Arc::clone(&secrets) as Arc<dyn SecretStore>,
+        )
+        .expect("config hub");
+        let config = Arc::new(config_hub);
+        let mut net_rx = config.subscribe_network();
+        let venues_rx = config.subscribe_venues();
+        config
+            .update(|cfg: &mut AppConfig| {
+                cfg.network.default_route = ProxyRoute::System;
+                cfg.venues.longbridge_has_credentials = true;
+                Ok(())
+            })
+            .expect("init config");
+        let initial_net_gen = net_rx.borrow_and_update().generation;
+
+        let srv_cancel = CancellationToken::new();
+        let (sys_proxy_addr, sys_proxy_conns, sys_proxy_cancel) =
+            spawn_loopback_http_proxy(rt_handle.clone()).await;
+        let (named_proxy_addr, named_proxy_conns, named_proxy_cancel) =
+            spawn_loopback_http_proxy(rt_handle.clone()).await;
+        let (ws_srv_addr, _ws_srv_conns) =
+            spawn_loopback_ws_echo_server(rt_handle.clone(), srv_cancel.clone()).await;
+        let (okx_probe_addr, okx_probe_hits, okx_probe_cancel) =
+            spawn_loopback_probe_http_server(rt_handle.clone()).await;
+        let (bn_probe_addr, _bn_probe_hits, bn_probe_cancel) =
+            spawn_loopback_probe_http_server(rt_handle.clone()).await;
+        let (lb_endpoints, lb_ws_connects, lb_push_tx) =
+            spawn_longbridge_loopback(rt_handle.clone(), srv_cancel.clone()).await;
+        let kytrix_srv = LoopbackKytrixServer::start(rt_handle.clone()).await;
+
+        let sys_proxy_provider = Arc::new(CountingSystemProxy::new(
+            1,
+            ResolvedProxy::Http(ProxyEndpoint {
+                host: SmolStr::new_static("127.0.0.1"),
+                port: sys_proxy_addr.port(),
+                auth: None,
+            }),
+        ));
+        let initial_table =
+            build_proxy_table(&config.current().network, secrets.as_ref()).await;
+        let transport = Arc::new(TransportHub::with_system_proxy(
+            TransportPolicy {
+                allow_plaintext: true,
+                ..TransportPolicy::default()
+            },
+            initial_table,
+            Arc::clone(&sys_proxy_provider) as Arc<dyn SystemProxyProvider>,
+        ));
+
+        let (sync_gen_tx, sync_gen_rx) = watch::channel(initial_net_gen);
+        let transport_sync = Arc::clone(&transport);
+        let secrets_sync = Arc::clone(&secrets);
+        let sync_cancel = transport.lifecycle().token();
+        let sync_handle = rt_handle.spawn(async move {
+            loop {
+                tokio::select! {
+                    biased;
+                    _ = sync_cancel.cancelled() => break,
+                    res = net_rx.changed() => {
+                        if res.is_err() {
+                            break;
+                        }
+                        let snap = net_rx.borrow_and_update().clone();
+                        let next_table =
+                            build_proxy_table(&snap.settings, secrets_sync.as_ref()).await;
+                        let outcome = transport_sync.router().update_table(next_table);
+                        if outcome.changed {
+                            transport_sync.evict_stale();
+                        }
+                        let _ = sync_gen_tx.send(snap.generation);
+                    }
+                }
+            }
+        });
+
+        let okx_probe_url = Url::parse(&format!("http://{okx_probe_addr}/probe")).expect("okx url");
+        let bn_probe_url = Url::parse(&format!("http://{bn_probe_addr}/probe")).expect("bn url");
+        let okx_route_key = RouteKey::new_static(ROUTE_OKX);
+        let bn_route_key = RouteKey::new_static(ROUTE_BINANCE);
+
+        let lb_adapter = Arc::new(LongbridgeAdapter::with_endpoints(lb_endpoints));
+        let okx_adapter = Arc::new(LoopbackProbeAdapter {
+            id: VenueId::Okx,
+            probe: VenueProbeTarget {
+                route_key: okx_route_key.clone(),
+                url: okx_probe_url.clone(),
+                label: SmolStr::new_static("OKX"),
+                short_label: SmolStr::new_static("OKX"),
+            },
+        });
+        let bn_adapter = Arc::new(LoopbackProbeAdapter {
+            id: VenueId::Binance,
+            probe: VenueProbeTarget {
+                route_key: bn_route_key.clone(),
+                url: bn_probe_url,
+                label: SmolStr::new_static("Binance"),
+                short_label: SmolStr::new_static("BN"),
+            },
+        });
+
+        let market_hub = MarketHub::new(
+            rt_handle.clone(),
+            Arc::clone(&transport),
+            venues_rx,
+            Arc::clone(&secrets) as Arc<dyn SecretStore>,
+            vec![bn_adapter, okx_adapter, Arc::clone(&lb_adapter) as Arc<dyn VenueAdapter>],
+            ReconnectPolicy::default(),
+        );
+        market_hub.load(VenueId::Okx).await.expect("load okx");
+        wait_cond(|| okx_probe_hits.load(Ordering::SeqCst) >= 1).await;
+        market_hub.load(VenueId::Binance).await.expect("load bn");
+        market_hub
+            .load(VenueId::Longbridge)
+            .await
+            .expect("load lb");
+
+        let auth_client = Arc::new(AuthClient::new(
+            kytrix_srv.endpoints(),
+            Arc::clone(&transport),
+            Arc::clone(&secrets) as Arc<dyn SecretStore>,
+            rt_handle.clone(),
+        ));
+        let (started, completion) = auth_client.start_browser_login().await.expect("start login");
+        let parsed = Url::parse(started.authorize_url.as_str()).expect("auth url");
+        let mut redirect_uri = String::new();
+        let mut oauth_state = String::new();
+        for (k, v) in parsed.query_pairs() {
+            if k == "redirect_uri" {
+                redirect_uri = v.into_owned();
+            } else if k == "state" {
+                oauth_state = v.into_owned();
+            }
+        }
+        let cb_port = Url::parse(&redirect_uri)
+            .expect("redir url")
+            .port()
+            .expect("cb port");
+        let code = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
+        let mut cb_conn = TcpStream::connect(("127.0.0.1", cb_port))
+            .await
+            .expect("connect cb");
+        cb_conn
+            .write_all(
+                format!(
+                    "GET /oauth/callback?code={code}&state={oauth_state} HTTP/1.1\r\nHost: 127.0.0.1:{cb_port}\r\nConnection: close\r\n\r\n"
+                )
+                .as_bytes(),
+            )
+            .await
+            .expect("write cb");
+        let mut cb_buf = Vec::new();
+        let _ = cb_conn.read_to_end(&mut cb_buf).await;
+        assert!(
+            String::from_utf8_lossy(&cb_buf).starts_with("HTTP/1.1 200 OK"),
+            "callback response: {}",
+            String::from_utf8_lossy(&cb_buf)
+        );
+        let _ = completion.await.expect("complete login");
+
+        let kytrix_client = KytrixClient::new(
+            Arc::clone(&auth_client),
+            Arc::clone(&transport),
+            kytrix_srv.endpoints(),
+            rt_handle.clone(),
+        );
+        let mut kytrix_news = kytrix_client.subscribe_news().await.expect("kytrix news");
+        assert_eq!(kytrix_srv.ws_connection_count(), 1);
+
+        let lb_listing = ListingKey::new(
+            VenueRoute::new_static(VenueId::Longbridge, LONGBRIDGE_US),
+            "AAPL/USD",
+        );
+        let mut lb_ticker = market_hub
+            .subscribe_ticker(lb_listing.clone())
+            .await
+            .expect("lb ticker");
+        assert_eq!(lb_ws_connects.load(Ordering::SeqCst), 1);
+
+        let cancel = CancellationToken::new();
+        let okx_ws_key = WsConnKey {
+            venue: VenueId::Okx,
+            scope: SmolStr::new_static("spot"),
+            url: format_smolstr!("ws://{ws_srv_addr}/ws"),
+        };
+        let bn_spot_key = WsConnKey {
+            venue: VenueId::Binance,
+            scope: SmolStr::new_static(BINANCE_SPOT),
+            url: format_smolstr!("ws://{ws_srv_addr}/ws"),
+        };
+        let bn_perp_key = WsConnKey {
+            venue: VenueId::Binance,
+            scope: SmolStr::new_static(BINANCE_USD_M_PERP),
+            url: format_smolstr!("ws://{ws_srv_addr}/ws"),
+        };
+
+        let okx_ws = market_hub
+            .ws_pool()
+            .get_or_connect(
+                okx_ws_key.clone(),
+                okx_route_key.clone(),
+                HeaderMap::new(),
+                None,
+                &cancel,
+            )
+            .await
+            .expect("okx ws");
+        let mut okx_sub = okx_ws.subscribe(8, None, None).expect("okx sub");
+
+        let bn_spot_ws = market_hub
+            .ws_pool()
+            .get_or_connect(
+                bn_spot_key.clone(),
+                bn_route_key.clone(),
+                HeaderMap::new(),
+                None,
+                &cancel,
+            )
+            .await
+            .expect("bn spot ws");
+        let mut bn_spot_sub = bn_spot_ws.subscribe(8, None, None).expect("bn spot sub");
+
+        let bn_perp_ws = market_hub
+            .ws_pool()
+            .get_or_connect(
+                bn_perp_key.clone(),
+                bn_route_key.clone(),
+                HeaderMap::new(),
+                None,
+                &cancel,
+            )
+            .await
+            .expect("bn perp ws");
+        let mut bn_perp_sub = bn_perp_ws.subscribe(8, None, None).expect("bn perp sub");
+
+        let _ = transport
+            .http()
+            .send(
+                HttpRequest::get(okx_route_key.clone(), okx_probe_url.clone(), HttpProfile::api()),
+                &cancel,
+            )
+            .await
+            .expect("okx http warm");
+        let kytrix_ws_url = kytrix_srv.endpoints().ws_url;
+        let okx_resolved = transport
+            .router()
+            .resolve(&okx_route_key, &okx_probe_url)
+            .expect("okx resolved");
+        let kytrix_resolved = transport
+            .router()
+            .resolve(&ROUTE_KEY_KYTRIX, &kytrix_ws_url)
+            .expect("kytrix resolved");
+        let account_resolved = transport
+            .router()
+            .resolve(&ROUTE_KEY_ACCOUNT, &kytrix_srv.endpoints().account_origin)
+            .expect("account resolved");
+        let okx_http_client_0 = transport
+            .http_pool()
+            .client(&okx_route_key, &okx_resolved, HttpProfile::api())
+            .expect("okx http client");
+        let kytrix_ws_client_0 = transport
+            .ws_pool()
+            .client(&ROUTE_KEY_KYTRIX, &kytrix_resolved)
+            .expect("kytrix ws client");
+        let okx_ws_client_0 = transport
+            .ws_pool()
+            .client(&okx_route_key, &okx_resolved)
+            .expect("okx ws client");
+        let _account_http_client_0 = transport
+            .http_pool()
+            .client(&ROUTE_KEY_ACCOUNT, &account_resolved, HttpProfile::api())
+            .expect("account http client");
+        let _ = transport
+            .prober()
+            .probe(&okx_route_key, &okx_probe_url, &cancel)
+            .await
+            .expect("okx probe warm");
+
+        let okx_probes_before_1 = okx_probe_hits.load(Ordering::SeqCst);
+        let os_resolves_before_1 = sys_proxy_provider.resolve_calls();
+        let sys_proxy_conns_before_1 = sys_proxy_conns.load(Ordering::Acquire);
+        let prober_len_before_1 = transport.prober().pooled_len();
+        assert!(sys_proxy_conns_before_1 >= 4);
+
+        let target_gen_1 = *sync_gen_rx.borrow() + 1;
+        config
+            .update(|cfg: &mut AppConfig| {
+                cfg.network
+                    .route_overrides
+                    .insert(SmolStr::new_static(ROUTE_BINANCE), ProxyRoute::Direct);
+                Ok(())
+            })
+            .expect("binance direct");
+        wait_cond(|| *sync_gen_rx.borrow() >= target_gen_1).await;
+
+        wait_cond(|| bn_spot_ws.is_closed() && bn_perp_ws.is_closed()).await;
+        assert_eq!(
+            recv_stream_close_reason(bn_spot_sub.stream_mut()).await,
+            StreamCloseReason::RouteChanged
+        );
+        assert_eq!(
+            recv_stream_close_reason(bn_perp_sub.stream_mut()).await,
+            StreamCloseReason::RouteChanged
+        );
+        assert!(!okx_ws.is_closed());
+        assert_eq!(okx_probe_hits.load(Ordering::SeqCst), okx_probes_before_1);
+        assert_eq!(transport.prober().pooled_len(), prober_len_before_1);
+        assert_eq!(lb_ws_connects.load(Ordering::SeqCst), 1);
+        assert_eq!(kytrix_srv.ws_connection_count(), 1);
+        assert_eq!(sys_proxy_provider.resolve_calls(), os_resolves_before_1);
+
+        let okx_http_client_1 = transport
+            .http_pool()
+            .client(&okx_route_key, &okx_resolved, HttpProfile::api())
+            .expect("okx http still cached");
+        let kytrix_ws_client_1 = transport
+            .ws_pool()
+            .client(&ROUTE_KEY_KYTRIX, &kytrix_resolved)
+            .expect("kytrix ws still cached");
+        let okx_ws_client_1 = transport
+            .ws_pool()
+            .client(&okx_route_key, &okx_resolved)
+            .expect("okx ws still cached");
+        let _ = (&okx_http_client_0, &okx_http_client_1);
+        let _ = (&kytrix_ws_client_0, &kytrix_ws_client_1);
+        let _ = (&okx_ws_client_0, &okx_ws_client_1);
+        assert!(transport.http_pool().len() >= 2);
+        assert!(transport.ws_pool().len() >= 2);
+
+        okx_ws
+            .send(WsMessage::Text(SmolStr::new_static("okx:alive:1")))
+            .await
+            .expect("okx send 1");
+        assert_eq!(
+            next_text_ws_message(okx_sub.stream_mut()).await,
+            "okx:alive:1"
+        );
+        kytrix_srv.push_news("kytrix:alive:1");
+        assert_eq!(next_stream_item(&mut kytrix_news).await.content.as_str(), "kytrix:alive:1");
+        let _ = lb_push_tx.send(PushQuote {
+            symbol: "AAPL.US".to_owned(),
+            last_done: "155.00".to_owned(),
+            timestamp: 1_784_125_810,
+            ..PushQuote::default()
+        });
+        assert_eq!(
+            next_stream_item(&mut lb_ticker).await.last,
+            parse_decimal("155.00").expect("dec")
+        );
+
+        let mut router_rx = transport.router().subscribe();
+        let _ = router_rx.borrow_and_update();
+
+        let target_gen_2a = *sync_gen_rx.borrow() + 1;
+        config
+            .update(|cfg: &mut AppConfig| {
+                cfg.network.upsert_proxy(
+                    SmolStr::new_static("unused-hk"),
+                    NamedProxyConfig {
+                        protocol: ProxyProtocol::Http,
+                        host: SmolStr::new_static("127.0.0.1"),
+                        port: 19991,
+                        username: Some(SmolStr::new_static("u1")),
+                        has_password: true,
+                        resolve_dns_at_remote: false,
+                    },
+                )?;
+                Ok(())
+            })
+            .expect("add unused");
+        wait_cond(|| *sync_gen_rx.borrow() >= target_gen_2a).await;
+
+        let target_gen_2b = *sync_gen_rx.borrow() + 1;
+        secrets
+            .set(
+                &SecretKey::ProxyPassword(SmolStr::new_static("unused-hk")),
+                Zeroizing::new("unused-pw".to_owned()),
+            )
+            .await
+            .expect("set unused pw");
+        config.bump_network_secrets();
+        wait_cond(|| *sync_gen_rx.borrow() >= target_gen_2b).await;
+
+        let target_gen_2c = *sync_gen_rx.borrow() + 1;
+        config
+            .update(|cfg: &mut AppConfig| {
+                cfg.network.remove_proxy("unused-hk")?;
+                Ok(())
+            })
+            .expect("del unused");
+        wait_cond(|| *sync_gen_rx.borrow() >= target_gen_2c).await;
+
+        assert!(!router_rx.has_changed().unwrap_or(true));
+        assert!(!okx_ws.is_closed());
+        assert_eq!(lb_ws_connects.load(Ordering::SeqCst), 1);
+        assert_eq!(kytrix_srv.ws_connection_count(), 1);
+
+        secrets
+            .set(
+                &SecretKey::ProxyPassword(SmolStr::new_static("bn-auth")),
+                Zeroizing::new("pw-1".to_owned()),
+            )
+            .await
+            .expect("bn pw-1");
+        let target_gen_3a = *sync_gen_rx.borrow() + 1;
+        config
+            .update(|cfg: &mut AppConfig| {
+                cfg.network.upsert_proxy(
+                    SmolStr::new_static("bn-auth"),
+                    NamedProxyConfig {
+                        protocol: ProxyProtocol::Http,
+                        host: SmolStr::new_static("127.0.0.1"),
+                        port: named_proxy_addr.port(),
+                        username: Some(SmolStr::new_static("trader")),
+                        has_password: true,
+                        resolve_dns_at_remote: false,
+                    },
+                )?;
+                cfg.network.route_overrides.insert(
+                    SmolStr::new_static(ROUTE_BINANCE),
+                    ProxyRoute::Named {
+                        name: SmolStr::new_static("bn-auth"),
+                    },
+                );
+                Ok(())
+            })
+            .expect("assign bn-auth");
+        wait_cond(|| *sync_gen_rx.borrow() >= target_gen_3a).await;
+
+        let named_conns_before = named_proxy_conns.load(Ordering::Acquire);
+        let bn_spot_ws_2 = market_hub
+            .ws_pool()
+            .get_or_connect(
+                bn_spot_key.clone(),
+                bn_route_key.clone(),
+                HeaderMap::new(),
+                None,
+                &cancel,
+            )
+            .await
+            .expect("bn spot 2");
+        let mut bn_spot_sub_2 = bn_spot_ws_2.subscribe(8, None, None).expect("bn sub 2");
+        assert!(named_proxy_conns.load(Ordering::Acquire) > named_conns_before);
+
+        secrets
+            .set(
+                &SecretKey::ProxyPassword(SmolStr::new_static("bn-auth")),
+                Zeroizing::new("pw-2".to_owned()),
+            )
+            .await
+            .expect("bn pw-2");
+        let target_gen_3b = *sync_gen_rx.borrow() + 1;
+        config.bump_network_secrets();
+        wait_cond(|| *sync_gen_rx.borrow() >= target_gen_3b).await;
+
+        wait_cond(|| bn_spot_ws_2.is_closed()).await;
+        assert_eq!(
+            recv_stream_close_reason(bn_spot_sub_2.stream_mut()).await,
+            StreamCloseReason::RouteChanged
+        );
+        assert!(!okx_ws.is_closed());
+        assert_eq!(lb_ws_connects.load(Ordering::SeqCst), 1);
+        assert_eq!(kytrix_srv.ws_connection_count(), 1);
+
+        let bn_spot_ws_3 = market_hub
+            .ws_pool()
+            .get_or_connect(
+                bn_spot_key,
+                bn_route_key.clone(),
+                HeaderMap::new(),
+                None,
+                &cancel,
+            )
+            .await
+            .expect("bn spot 3");
+        let mut bn_spot_sub_3 = bn_spot_ws_3.subscribe(8, None, None).expect("bn sub 3");
+        let bn_perp_ws_3 = market_hub
+            .ws_pool()
+            .get_or_connect(bn_perp_key, bn_route_key, HeaderMap::new(), None, &cancel)
+            .await
+            .expect("bn perp 3");
+
+        config
+            .update(|cfg: &mut AppConfig| {
+                cfg.venues.binance_spot_http = BinanceSpotHttpOrigin::Api1;
+                Ok(())
+            })
+            .expect("bn http origin");
+        tokio::time::sleep(Duration::from_millis(40)).await;
+        assert!(!bn_spot_ws_3.is_closed());
+        assert!(!bn_perp_ws_3.is_closed());
+        assert!(!okx_ws.is_closed());
+        assert_eq!(lb_ws_connects.load(Ordering::SeqCst), 1);
+        assert_eq!(kytrix_srv.ws_connection_count(), 1);
+
+        config
+            .update(|cfg: &mut AppConfig| {
+                cfg.venues.binance_spot_ws = BinanceSpotWsOrigin::Port443;
+                Ok(())
+            })
+            .expect("bn ws origin");
+        wait_cond(|| bn_spot_ws_3.is_closed()).await;
+        assert_eq!(
+            recv_stream_close_reason(bn_spot_sub_3.stream_mut()).await,
+            StreamCloseReason::RouteChanged
+        );
+        assert!(!bn_perp_ws_3.is_closed());
+        assert!(!okx_ws.is_closed());
+        assert_eq!(lb_ws_connects.load(Ordering::SeqCst), 1);
+        assert_eq!(kytrix_srv.ws_connection_count(), 1);
+
+        config
+            .update(|cfg: &mut AppConfig| {
+                cfg.venues.okx_region = OkxRegion::Europe;
+                Ok(())
+            })
+            .expect("okx region");
+        wait_cond(|| okx_ws.is_closed()).await;
+        assert_eq!(
+            recv_stream_close_reason(okx_sub.stream_mut()).await,
+            StreamCloseReason::RouteChanged
+        );
+        assert!(!bn_perp_ws_3.is_closed());
+        assert_eq!(lb_ws_connects.load(Ordering::SeqCst), 1);
+        assert_eq!(kytrix_srv.ws_connection_count(), 1);
+
+        config
+            .update(|cfg: &mut AppConfig| {
+                cfg.venues.longbridge_region = LongbridgeRegion::China;
+                Ok(())
+            })
+            .expect("lb region");
+        assert_eq!(
+            recv_stream_close_reason(&mut lb_ticker).await,
+            StreamCloseReason::RouteChanged
+        );
+        assert!(!bn_perp_ws_3.is_closed());
+        assert_eq!(kytrix_srv.ws_connection_count(), 1);
+
+        let mut lb_ticker_2 = market_hub
+            .subscribe_ticker(lb_listing)
+            .await
+            .expect("lb ticker 2");
+        assert_eq!(lb_ws_connects.load(Ordering::SeqCst), 2);
+        config.bump_longbridge_credentials();
+        assert_eq!(
+            recv_stream_close_reason(&mut lb_ticker_2).await,
+            StreamCloseReason::Authentication
+        );
+        assert!(!bn_perp_ws_3.is_closed());
+        assert_eq!(kytrix_srv.ws_connection_count(), 1);
+        kytrix_srv.push_news("kytrix:alive:final");
+        assert_eq!(
+            next_stream_item(&mut kytrix_news).await.content.as_str(),
+            "kytrix:alive:final"
+        );
+
+        kytrix_client.shutdown();
+        market_hub.disconnect(VenueId::Binance).await;
+        market_hub.disconnect(VenueId::Okx).await;
+        market_hub.disconnect(VenueId::Longbridge).await;
+        transport.lifecycle().cancel();
+        srv_cancel.cancel();
+        sys_proxy_cancel.cancel();
+        named_proxy_cancel.cancel();
+        okx_probe_cancel.cancel();
+        bn_probe_cancel.cancel();
+        kytrix_srv.shutdown();
+        let _ = sync_handle.await;
+    });
 }

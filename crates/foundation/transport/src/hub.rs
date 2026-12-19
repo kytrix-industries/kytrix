@@ -189,10 +189,10 @@ impl TransportHub {
         &self.lifecycle
     }
 
-    pub fn evict_stale(&self, current_generation: u64) {
-        self.http_pool.evict_stale(current_generation);
-        self.ws_pool.evict_stale(current_generation);
-        self.prober.evict_stale(current_generation);
+    pub fn evict_stale(&self) {
+        self.http_pool.evict_stale(&self.router);
+        self.ws_pool.evict_stale(&self.router);
+        self.prober.evict_stale(&self.router);
     }
 
     pub fn http(&self) -> HttpExecutor {
