@@ -6,7 +6,7 @@
 
 * **外壳表面与高度**：
   * `TitleBar`（`theme.chrome.titlebar` = `40px`，`TITLEBAR_INSET_X_PX = 4px`，左侧仅保留单一 `ControlSize::Md = 32px` 的 `workspace_trigger`，中间为连续无打断的 `center_drag_spacer`，右侧放置可选 `update_badge`（`ControlSize::Xs = 24px`）与窗口/设置控制区）与 `StatusBar`（`theme.chrome.status_bar` = `24px`）根节点使用完全透明的 `VisualStyle::default()`（无背景填充、无模糊、无 `1px` 边框；`SurfaceRole::ShellBar` 已删除）。
-  * `StatusBar` 右侧为响应式两档 Connection Center 触发区（`8px` 宽度迟滞带）：宽屏且存在活跃市场 WS 时展示 `[Active WS Venue Chips ...] | [1px×10px Divider] | [Total Health Beacon + "连接 X/5"]`，窄屏或 0 活跃 WS 时收敛为 `[Total Health Beacon + "连接 X/5"]`；`Kytrix Cloud` 状态统一收入连接中心弹窗底部的 `System Services` 分区，并汇总驱动总健康灯。
+  * `StatusBar` 右侧为统一的透明交互式 Connection Center 触发按钮（`right_slot`：静止透明、悬停 `hover_veil`、按下 `active_veil`、弹窗打开时整区铺底 `accent_soft`，内部容器透明且 `pointer_transparent`），采用两档响应式布局（`8px` 宽度迟滞带 `COMPACT_HYSTERESIS_PX`）：宽屏且存在活跃市场 WS 时展示零 beacon 的 `[12px Venue Logo + Health-Colored RTT ...]` | `[1px×10px Divider]` | `[单色 IconName::Network (12px) + "{n}/{M}"]`（`0/M` 使用 `text_muted`，`>0/M` 使用 `text_secondary`），窄屏或 0 活跃 WS 时收敛为单色 `[IconName::Network (12px) + "{n}/{M}"]`；`Kytrix Cloud`（彩色小号品牌符号 `BrandAsset::SymbolSmall`、零 beacon 端点延迟与 `ROUTE_KYTRIX` 路由）统一收入连接中心弹窗底部的 `System Services` 分区，不在底部状态栏渲染总健康灯或云服务 chip；弹窗内采用按 generation 门控的零抖动驻留 DOM 原地修补（关闭态下 `kytrix_ws_rx` 与 `network_rx` 变更不唤醒 UI）。
   * `TitleBar` 设置图标使用 `IconName::Settings`（`"gear"`）；非 macOS 下右上角「设置 / 最小化 / 最大化 / 关闭」统一为 4 个紧密等距（`gap: 0px`）的 `38×40px` `IconButtonStyle::TintOnly`（`IconSize::Xs 12px`）按钮（设置弹窗打开时图标着色 `palette.accent`，无竖分割线）；macOS 隐藏窗口三键时设置按钮保持 `ControlSize::Xs`（`24×24px`）`TintOnly` `gear`，右侧留白 `4px`。
   * 昼夜环境光背板统一调用 `theme.circadian_backdrop(...)`，`chrome/backdrop.rs` 严禁保留裸 RGB/Hex 常量。
   * 连接/健康/校验状态徽章与提示必须使用 `BadgeTone::Success` / `theme.palette.success`（严禁借用 `BadgeTone::Up` / `market_up` 表示连接成功）。
@@ -25,5 +25,5 @@
 ## 2. 工程、测试与审计门禁（遵循 `docs/testing/00-constitution.md`）
 
 * 零注释：所有 `.rs` 文件严禁任何注释。
-* 集成测试收拢为单一入口 `crates/kytrix/tests/integration/main.rs`（`8` 个测试模块 + `harness` 辅助模块，基于 `widget::headless::WidgetHarness`、`InMemoryKytrixHub`、`InMemoryMarketHub`），包含 `tests/integration/perf_invariants.rs` 中的 `8` 项零抖动结构性不变量；白盒单测位于 `src/brand_tests.rs` 与 `src/chrome/titlebar_tests.rs`。
+* 集成测试收拢为单一入口 `crates/kytrix/tests/integration/main.rs`（`8` 个测试模块 + `harness` 辅助模块，基于 `widget::headless::WidgetHarness`、`InMemoryKytrixHub`、`InMemoryMarketHub`），包含 `tests/integration/perf_invariants.rs` 中的 `10` 项零抖动结构性不变量；白盒单测位于 `src/brand_tests.rs` 与 `src/chrome/titlebar_tests.rs`。
 * 除根目录 `AGENTS.md` 全局验收标准外，验收必过 `cargo xtask audit`、`cargo test -p kytrix`、`cargo xtask perf-gate --package kytrix` 与 `cargo build -p kytrix --examples`。

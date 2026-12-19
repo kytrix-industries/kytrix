@@ -124,7 +124,8 @@ use yawc::frame::{Frame, OpCode};
 use zeroize::Zeroizing;
 
 use crate::harness::{
-    TestHarness, find_visible_button_by_text, make_listing, perp_caps, spot_caps,
+    TestHarness, find_node_by_a11y_label, find_visible_button_by_text, make_listing, perp_caps,
+    spot_caps,
 };
 
 fn ws_metric(
@@ -345,21 +346,66 @@ fn kytrix_statusbar_cloud_and_identical_venue_rtt_zero_dom_mutations() {
     let nodes_before = h.headless.window(h.win_id).expect("win").live_node_count();
     let rebuilds_before = h.headless.batch_rebuilds(h.win_id);
 
-    for rtt in [18, 25, 42, 55, 12] {
-        let _ = h.kytrix_ws_tx.send(Some(ws_metric(
-            "kytrix:ws",
-            "Kytrix",
-            "cloud",
-            WsConnectionState::Connected,
-            Some(rtt),
-        )));
+    for (state, rtt) in [
+        (Some((WsConnectionState::Connected, Some(18))), 18i32),
+        (Some((WsConnectionState::Connected, Some(85))), 85),
+        (Some((WsConnectionState::Connected, Some(180))), 180),
+        (Some((WsConnectionState::Connecting, None)), -1),
+        (Some((WsConnectionState::Reconnecting, None)), -2),
+        (Some((WsConnectionState::Reconnecting, Some(999))), 999),
+        (None, -3),
+        (Some((WsConnectionState::Connected, Some(12))), 12),
+    ] {
+        let next = state.map(|(st, rtt_ms)| ws_metric("kytrix:ws", "Kytrix", "Intel", st, rtt_ms));
+        let _ = h.kytrix_ws_tx.send(next);
         let dirty = {
             let win = h.headless.window_mut(h.win_id).expect("win");
             h.shell.statusbar_mut().sync(win, &theme, &tr)
         };
         assert!(
             !dirty,
-            "kytrix_cloud_normal_rtt_closed_popover_zero_statusbar_dom_mutations: rtt={rtt}"
+            "kytrix_cloud_closed_popover_zero_statusbar_dom_mutations: rtt={rtt}"
+        );
+        let out = h.headless.step_window(h.win_id, 16.0).expect("step");
+        assert!(!out.did_layout && !out.did_paint);
+    }
+
+    for (idx, probe_rtt) in [Some(15), Some(75), Some(160), None, Some(28)]
+        .into_iter()
+        .enumerate()
+    {
+        let ts = 1_784_125_800_000 + ((idx as i64) + 1) * 1_000;
+        let _ = h.market_ws_tx.send(Arc::from(vec![
+            ws_metric(
+                "binance:spot",
+                "Binance",
+                "spot",
+                WsConnectionState::Connected,
+                Some(20),
+            ),
+            ws_metric(
+                "binance:usdm",
+                "Binance",
+                "usd-m",
+                WsConnectionState::Connected,
+                Some(70),
+            ),
+            ws_metric(
+                "okx:swap",
+                "OKX",
+                "swap",
+                WsConnectionState::Connected,
+                Some(30),
+            ),
+            idle_probe_metric_at("hyperliquid:probe", "Hyperliquid", probe_rtt, ts),
+        ]));
+        let dirty = {
+            let win = h.headless.window_mut(h.win_id).expect("win");
+            h.shell.statusbar_mut().sync(win, &theme, &tr)
+        };
+        assert!(
+            !dirty,
+            "idle_probe_closed_popover_zero_statusbar_dom_mutations: probe_rtt={probe_rtt:?}"
         );
         let out = h.headless.step_window(h.win_id, 16.0).expect("step");
         assert!(!out.did_layout && !out.did_paint);
@@ -387,6 +433,12 @@ fn kytrix_statusbar_cloud_and_identical_venue_rtt_zero_dom_mutations() {
                 "swap",
                 WsConnectionState::Connected,
                 Some(30),
+            ),
+            idle_probe_metric_at(
+                "hyperliquid:probe",
+                "Hyperliquid",
+                Some(28),
+                1_784_125_810_000,
             ),
         ]));
         let dirty = {
@@ -1168,6 +1220,268 @@ fn kytrix_idle_probe_steady_and_identical_rtt_zero_churn_and_zero_dom_mutations(
     assert_eq!(open_churn, 0);
     assert_eq!(h.headless.batch_rebuilds(h.win_id), open_rebuilds);
     assert_eq!(h.shell.statusbar().active_card_node(), Some(card_before));
+}
+
+fn collect_subtree_ids(win: &ui::app::Window, root: ui::tree::NodeId) -> Vec<ui::tree::NodeId> {
+    let mut stack = vec![root];
+    let mut out = Vec::new();
+    while let Some(node) = stack.pop() {
+        out.push(node);
+        stack.extend(win.children(node));
+    }
+    out
+}
+
+#[test]
+fn kytrix_connection_center_open_rtt_burst_zero_node_churn_and_tooltip_preserved() {
+    let fixed: Timestamp = "2026-07-15T14:30:00Z".parse().expect("ts");
+    let mut h = TestHarness::build(false, None, fixed);
+    h.resize(1280.0, 900.0);
+
+    for venue in VenueId::ALL {
+        h.market.set_venue_state(venue, VenueLoadState::Loaded);
+    }
+
+    let make_burst = |step: u32, ts_ms: i64| -> (Arc<[WsConnectionMetrics]>, WsConnectionMetrics) {
+        let base_rtt = match step % 3 {
+            0 => 18 + (step % 7) * 3,
+            1 => 72 + (step % 5) * 9,
+            _ => 152 + (step % 6) * 11,
+        };
+        let m = |id: &'static str, label: &'static str, scope: &'static str, delta: u32| {
+            WsConnectionMetrics {
+                id: SmolStr::new_static(id),
+                label: SmolStr::new_static(label),
+                short_label: SmolStr::new_static(label),
+                scope: SmolStr::new_static(scope),
+                kind: WsMetricKind::ActiveStream,
+                state: WsConnectionState::Connected,
+                rtt_ms: Some(base_rtt + delta),
+                updated_at: UnixMillis::new(ts_ms).expect("ts"),
+            }
+        };
+        let market: Arc<[WsConnectionMetrics]> = Arc::from(vec![
+            m("binance:spot", "Binance", "spot", 1),
+            m("binance:usdm", "Binance", "usd-m", 4),
+            m("okx:spot", "OKX", "spot", 2),
+            m("okx:swap", "OKX", "swap", 5),
+            m("hyperliquid:perp", "Hyperliquid", "perp", 3),
+            m("longbridge:us", "Longbridge", "us", 6),
+            m("longbridge:hk", "Longbridge", "hk", 8),
+            m("polymarket:predict", "Polymarket", "predict", 7),
+        ]);
+        let kytrix = WsConnectionMetrics {
+            id: SmolStr::new_static("kytrix:ws"),
+            label: SmolStr::new_static("Kytrix"),
+            short_label: SmolStr::new_static("Kytrix"),
+            scope: SmolStr::new_static("Intel"),
+            kind: WsMetricKind::ActiveStream,
+            state: WsConnectionState::Connected,
+            rtt_ms: Some(base_rtt + 2),
+            updated_at: UnixMillis::new(ts_ms).expect("ts"),
+        };
+        (market, kytrix)
+    };
+
+    let (init_market, init_kx) = make_burst(0, 1_784_125_800_000);
+    let _ = h.market_ws_tx.send(init_market);
+    let _ = h.kytrix_ws_tx.send(Some(init_kx));
+    for _ in 0..8 {
+        h.step_ms(16.0);
+    }
+
+    h.click_node(h.shell.statusbar().right_slot_node());
+    for _ in 0..16 {
+        h.step_ms(16.0);
+    }
+    assert!(h.shell.statusbar().connection_popover_open());
+
+    let panel_before = h
+        .shell
+        .statusbar()
+        .active_card_node()
+        .expect("open popover panel");
+    let refresh_btn = {
+        let win = h.headless.window(h.win_id).expect("win");
+        find_node_by_a11y_label(win, panel_before, "Refresh Catalog").expect("refresh button")
+    };
+    let refresh_center = h.node_center(refresh_btn);
+    h.move_pointer(refresh_center);
+    for _ in 0..32 {
+        h.step_ms(16.0);
+    }
+
+    let tip_before = h
+        .headless
+        .window(h.win_id)
+        .expect("win")
+        .active_tooltip()
+        .expect("tooltip active on hovered IconButton");
+    assert_eq!(tip_before.0, refresh_btn);
+
+    let live_nodes_before = h.headless.window(h.win_id).expect("win").live_node_count();
+    let viewport_before = h
+        .shell
+        .statusbar()
+        .connection_center_scroll_viewport()
+        .expect("scroll viewport");
+    let venue_cards_before = h
+        .shell
+        .statusbar()
+        .connection_center_venue_card_nodes()
+        .expect("venue cards");
+    let kytrix_card_before = h
+        .shell
+        .statusbar()
+        .connection_center_kytrix_card_node()
+        .expect("kytrix card");
+
+    let theme = h.shell.host().current_theme(h.headless.reactive());
+    let tr = h.shell.host().language.translate().clone();
+
+    for step in 1u32..=20 {
+        let ts = 1_784_125_800_000 + (step as i64) * 500;
+        let (market, kx) = make_burst(step, ts);
+        let _ = h.market_ws_tx.send(market);
+        let _ = h.kytrix_ws_tx.send(Some(kx));
+        {
+            let win = h.headless.window_mut(h.win_id).expect("win");
+            let _ = h.shell.statusbar_mut().sync(win, &theme, &tr);
+        }
+        let _ = h.headless.step_window(h.win_id, 16.0).expect("step");
+
+        let win = h.headless.window(h.win_id).expect("win");
+        assert_eq!(
+            win.live_node_count(),
+            live_nodes_before,
+            "open RTT burst step={step} must produce zero node churn"
+        );
+        assert_eq!(h.shell.statusbar().active_card_node(), Some(panel_before));
+        assert_eq!(
+            h.shell.statusbar().connection_center_scroll_viewport(),
+            Some(viewport_before)
+        );
+        assert_eq!(
+            h.shell.statusbar().connection_center_venue_card_nodes(),
+            Some(venue_cards_before)
+        );
+        assert_eq!(
+            h.shell.statusbar().connection_center_kytrix_card_node(),
+            Some(kytrix_card_before)
+        );
+        assert!(win.is_alive(refresh_btn));
+        assert_eq!(
+            win.active_tooltip(),
+            Some(tip_before),
+            "open RTT burst step={step} must keep active tooltip alive without flicker"
+        );
+    }
+
+    let (same_market, same_kx) = make_burst(20, 1_784_125_900_000);
+    let _ = h.market_ws_tx.send(same_market);
+    let _ = h.kytrix_ws_tx.send(Some(same_kx));
+    let dirty = {
+        let win = h.headless.window_mut(h.win_id).expect("win");
+        h.shell.statusbar_mut().sync(win, &theme, &tr)
+    };
+    assert!(
+        !dirty,
+        "identical RTT tick while ConnectionCenter open must return dirty == false"
+    );
+    let out = h.headless.step_window(h.win_id, 16.0).expect("step");
+    assert!(!out.did_layout && !out.did_paint);
+}
+
+#[test]
+fn kytrix_connection_center_venue_state_transition_isolated_mutation() {
+    let fixed: Timestamp = "2026-07-15T14:30:00Z".parse().expect("ts");
+    let mut h = TestHarness::build(false, None, fixed);
+    h.resize(1280.0, 900.0);
+
+    h.click_node(h.shell.statusbar().right_slot_node());
+    for _ in 0..16 {
+        h.step_ms(16.0);
+    }
+    assert!(h.shell.statusbar().connection_popover_open());
+
+    let panel_before = h
+        .shell
+        .statusbar()
+        .active_card_node()
+        .expect("open popover panel");
+    let viewport_before = h
+        .shell
+        .statusbar()
+        .connection_center_scroll_viewport()
+        .expect("scroll viewport");
+    let venue_cards_before = h
+        .shell
+        .statusbar()
+        .connection_center_venue_card_nodes()
+        .expect("venue cards");
+    let kytrix_card_before = h
+        .shell
+        .statusbar()
+        .connection_center_kytrix_card_node()
+        .expect("kytrix card");
+
+    let (other_card_subtrees, kytrix_subtree) = {
+        let win = h.headless.window(h.win_id).expect("win");
+        let others: Vec<Vec<ui::tree::NodeId>> = venue_cards_before
+            .iter()
+            .enumerate()
+            .filter(|(idx, _)| *idx != VenueId::Binance as usize)
+            .map(|(_, &card)| collect_subtree_ids(win, card))
+            .collect();
+        let kx = collect_subtree_ids(win, kytrix_card_before);
+        (others, kx)
+    };
+
+    for next_state in [
+        VenueLoadState::Loading,
+        VenueLoadState::Failed(MarketError::Timeout),
+        VenueLoadState::Loading,
+        VenueLoadState::Loaded,
+        VenueLoadState::Unloaded,
+    ] {
+        h.market.set_venue_state(VenueId::Binance, next_state);
+        for _ in 0..4 {
+            h.step_ms(16.0);
+        }
+
+        let win = h.headless.window(h.win_id).expect("win");
+        assert_eq!(h.shell.statusbar().active_card_node(), Some(panel_before));
+        assert_eq!(
+            h.shell.statusbar().connection_center_scroll_viewport(),
+            Some(viewport_before)
+        );
+        assert_eq!(
+            h.shell.statusbar().connection_center_venue_card_nodes(),
+            Some(venue_cards_before)
+        );
+        assert_eq!(
+            h.shell.statusbar().connection_center_kytrix_card_node(),
+            Some(kytrix_card_before)
+        );
+
+        let mut other_idx = 0usize;
+        for (idx, &card) in venue_cards_before.iter().enumerate() {
+            if idx == VenueId::Binance as usize {
+                continue;
+            }
+            assert_eq!(
+                collect_subtree_ids(win, card),
+                other_card_subtrees[other_idx],
+                "sibling venue card idx={idx} must not mutate during Binance state transition"
+            );
+            other_idx += 1;
+        }
+        assert_eq!(
+            collect_subtree_ids(win, kytrix_card_before),
+            kytrix_subtree,
+            "Kytrix Cloud card must not mutate during Binance state transition"
+        );
+    }
 }
 
 struct CountingSystemProxy {

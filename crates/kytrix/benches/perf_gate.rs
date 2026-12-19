@@ -1028,6 +1028,80 @@ fn main() {
         samples[samples.len() / 2]
     });
 
+    for v in VenueId::ALL {
+        bench_shell
+            .market
+            .set_venue_state(v, VenueLoadState::Loaded);
+    }
+    bench_shell
+        .shell
+        .statusbar_mut()
+        .toggle_connection_popover();
+    {
+        let win = bench_shell
+            .headless
+            .window_mut(bench_shell.win_id)
+            .expect("win");
+        let _ = bench_shell.shell.statusbar_mut().sync(win, &theme, &tr);
+    }
+    bench_shell.pump_idle();
+    assert!(bench_shell.shell.statusbar().connection_popover_open());
+    assert_eq!(
+        bench_shell.shell.statusbar().loaded_venue_count(),
+        VenueId::ALL.len()
+    );
+    let _ = bench_shell.market_ws_tx.send(make_ws_burst(18));
+    let _ = bench_shell.kytrix_ws_tx.send(Some(ws_metric(
+        "kytrix:ws",
+        "Kytrix",
+        "cloud",
+        WsConnectionState::Connected,
+        Some(12),
+    )));
+    {
+        let win = bench_shell
+            .headless
+            .window_mut(bench_shell.win_id)
+            .expect("win");
+        assert!(bench_shell.shell.statusbar_mut().sync(win, &theme, &tr));
+    }
+    let mut open_burst_idx = 0u32;
+    suite.measure_batched_us(
+        "kytrix_connection_center_open_ws_rtt_burst_us",
+        10,
+        81,
+        40.0,
+        || {
+            open_burst_idx = (open_burst_idx + 1) % 30;
+            let _ = bench_shell
+                .market_ws_tx
+                .send(make_ws_burst(18 + open_burst_idx));
+            let _ = bench_shell.kytrix_ws_tx.send(Some(ws_metric(
+                "kytrix:ws",
+                "Kytrix",
+                "cloud",
+                WsConnectionState::Connected,
+                Some(12 + open_burst_idx),
+            )));
+            let win = bench_shell
+                .headless
+                .window_mut(bench_shell.win_id)
+                .expect("win");
+            let dirty = bench_shell.shell.statusbar_mut().sync(win, &theme, &tr);
+            black_box(dirty);
+        },
+    );
+    assert!(bench_shell.shell.statusbar().connection_popover_open());
+    bench_shell.shell.statusbar_mut().close_popovers();
+    {
+        let win = bench_shell
+            .headless
+            .window_mut(bench_shell.win_id)
+            .expect("win");
+        let _ = bench_shell.shell.statusbar_mut().sync(win, &theme, &tr);
+    }
+    bench_shell.pump_idle();
+
     let binance_2k_only = {
         let (sc, ls) =
             build_2k_listings_for_venue(VenueId::Binance, BINANCE_SPOT, BINANCE_USD_M_PERP, 2_000);

@@ -1718,9 +1718,9 @@ shell:
     cancel: Cancel
     configure_credentials: Configure Credentials
     connect: Connect
-    connected_summary: "Connected %{loaded}/%{total}"
     credentials_required: Credentials required
     disconnect: Disconnect
+    endpoint_label: "API Endpoint: %{scope}"
     kytrix_cloud: Kytrix Cloud
     open_network_settings: Network Settings
     open_venue_settings: Market Sources Settings

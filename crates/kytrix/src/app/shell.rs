@@ -61,10 +61,7 @@ use crate::{
         titlebar::{TITLEBAR_HEIGHT, TitleBar, TitleBarAction, TitleBarState},
         workspace_popover::{WorkspacePopover, WorkspacePopoverAction, WorkspacePopoverInput},
     },
-    selector::{
-        modal::InstrumentSelectorModal,
-        venue_connect::{SelectorShellRequest, resolve_venue_route_label},
-    },
+    selector::{modal::InstrumentSelectorModal, venue_connect::SelectorShellRequest},
     settings::{
         modal::{SettingsContext, SettingsEvent, SettingsModal},
         search::SettingsPageId,
@@ -298,13 +295,6 @@ impl ShellApp {
             drop(ui);
 
             let tb = TitleBar::mount(window, title_slot, &theme);
-            let net_cfg = Arc::clone(&services.config);
-            let net_tr = host.language.translate().clone();
-            let network_routes: Arc<dyn Fn(VenueId) -> SmolStr + Send + Sync> =
-                Arc::new(move |venue| {
-                    let cfg = net_cfg.current();
-                    resolve_venue_route_label(venue, &cfg.network, &net_tr)
-                });
             let sb = StatusBar::mount(
                 window,
                 status_slot,
@@ -316,7 +306,7 @@ impl ShellApp {
                     kytrix_ws_rx: services.kytrix_ws_metrics.clone(),
                     venue_states_rx: services.venue_directory.subscribe_states(),
                     venue_directory: Arc::clone(&services.venue_directory),
-                    network_routes,
+                    network_rx: services.config.subscribe_network(),
                     clock: Arc::clone(&services.clock),
                 },
             );

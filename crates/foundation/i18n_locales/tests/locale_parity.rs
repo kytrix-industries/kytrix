@@ -246,6 +246,7 @@ fn embedded_locales_have_complete_key_and_placeholder_parity() {
     }
 
     for removed_key in [
+        "shell.connection_center.connected_summary",
         "shell.selector.unloaded_market",
         "shell.venues.title",
         "shell.venues.loaded_count",
@@ -328,23 +329,24 @@ fn embedded_locales_have_complete_key_and_placeholder_parity() {
         catalog
             .try_format(
                 Locale::En,
-                "shell.connection_center.connected_summary",
-                &[("loaded", &"2"), ("total", &"5")],
+                "shell.connection_center.endpoint_label",
+                &[("scope", &"public")],
             )
             .as_deref(),
-        Some("Connected 2/5")
+        Some("API Endpoint: public")
     );
     assert_eq!(
         catalog
             .try_format(
                 Locale::ZhCn,
-                "shell.connection_center.connected_summary",
-                &[("loaded", &"2"), ("total", &"5")],
+                "shell.connection_center.endpoint_label",
+                &[("scope", &"public")],
             )
             .as_deref(),
-        Some("连接 2/5")
+        Some("API 端点: public")
     );
     for (key, param, val) in [
+        ("shell.connection_center.endpoint_label", "scope", "spot"),
         ("shell.connection_center.route_label", "route", "Direct"),
         ("shell.connection_center.rtt_ms", "ms", "18"),
         ("shell.selector.connect_venue", "venue", "Binance"),

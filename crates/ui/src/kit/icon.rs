@@ -85,7 +85,8 @@ define_icons! {
         ArrowLineUp => "arrow-line-up", ArrowLineDown => "arrow-line-down", Coin => "coin",
         PencilSimpleLine => "pencil-simple-line", Empty => "empty",
         Plug => "plug", PlugsConnected => "plugs-connected",
-        Cloud => "cloud", WifiSlash => "wifi-slash",
+        WifiSlash => "wifi-slash", Network => "network",
+        LinkBreak => "link-break", ArrowClockwise => "arrow-clockwise",
     }
     chart {
         ChartCandles => "candles",

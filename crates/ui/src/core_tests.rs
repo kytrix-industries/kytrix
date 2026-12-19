@@ -2215,13 +2215,16 @@ fn resource_manager_image_decoding_icc_exif_svg_and_lru_eviction() {
     for icon in [
         IconName::Plug,
         IconName::PlugsConnected,
-        IconName::Cloud,
+        IconName::Network,
+        IconName::LinkBreak,
+        IconName::ArrowClockwise,
         IconName::WifiSlash,
     ] {
         assert_eq!(IconName::from_resource_id(icon.resource_id()), Some(icon));
         assert!(icon.svg_source().contains("<svg"));
         let raster = Icon::new(icon).rasterize(ScaleFactor::ONE);
         assert_eq!((raster.width, raster.height), (16, 16));
+        assert!(raster.pixels.as_chunks::<4>().0.iter().any(|px| px[3] > 0));
     }
 }
 

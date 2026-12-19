@@ -8,6 +8,7 @@ use std::{
     time::Duration,
 };
 
+use config::hub::NetworkSnapshot;
 use data_core::ws_metrics::WsConnectionMetrics;
 use i18n::{locale::Locale, translate::Translate};
 use jiff::Timestamp;
@@ -30,8 +31,8 @@ use ui::{
     interaction::{PopupAlign, PopupSide},
     kit::{
         context::UiContext,
-        icon::Icon,
-        interactive::wire_click_handler,
+        icon::{Icon, IconName},
+        interactive::{attach_button_motion, wire_click_handler},
         surface::{Separator, StatusBeacon},
     },
     math::{LogicalEdges, px},
@@ -44,9 +45,8 @@ use ui::{
 
 use crate::{
     chrome::connection_center::{
-        ConnectionCenter, ConnectionCenterAction, ConnectionCenterInput, HealthTone,
-        KytrixCloudSummary, VenueBarSummary, VenueLoadKind, aggregate_bar_state,
-        brand_icon_for_venue, health_color, total_health_tone, venue_chip_health,
+        ConnectionCenter, ConnectionCenterAction, ConnectionCenterInput, VenueBarSummary,
+        aggregate_bar_venues, brand_icon_for_venue, health_color, venue_chip_health,
     },
     market_hours::{
         EquityRegion, GlobalSessionsSnapshot, MarketSessionStatus, RegionSessionSnapshot,
@@ -58,9 +58,9 @@ pub const STATUSBAR_HEIGHT: f32 = 24.0;
 pub const STATUSBAR_INSET_X_PX: f32 = 4.0;
 
 const SESSIONS_POPOVER_WIDTH: f32 = 328.0;
-const CHIP_BUDGET_PX: f32 = 74.0;
-const SUMMARY_AND_DIVIDER_BUDGET_PX: f32 = 104.0;
-const COMPACT_HYSTERESIS_PX: f32 = 8.0;
+pub const CHIP_BUDGET_PX: f32 = 58.0;
+pub const SUMMARY_AND_DIVIDER_BUDGET_PX: f32 = 64.0;
+pub const COMPACT_HYSTERESIS_PX: f32 = 8.0;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum ActivePopover {
@@ -84,13 +84,11 @@ struct ConnectionBarSignature {
     open: bool,
     compact_mode: bool,
     venues: [VenueBarSummary; VenueId::ALL.len()],
-    kytrix_cloud: KytrixCloudSummary,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 struct RightSlotStructureKey {
     theme: ThemeConfig,
-    locale: Locale,
     active_ws_mask: VenueMask,
     compact_mode: bool,
 }
@@ -98,24 +96,22 @@ struct RightSlotStructureKey {
 struct VenueChipNodes {
     venue: VenueId,
     chip_node: NodeId,
-    beacon_node: NodeId,
     rtt_node: NodeId,
     last_color: Color,
-    last_glow: bool,
-    last_rtt_text: SmolStr,
+    last_rtt_ms: Option<u32>,
 }
 
 struct RightSlotNodes {
     structure: RightSlotStructureKey,
     chips: SmallVec<[VenueChipNodes; VenueId::ALL.len()]>,
     divider_node: Option<NodeId>,
-    summary_pill: NodeId,
-    summary_beacon: NodeId,
+    summary_group: NodeId,
+    summary_icon: NodeId,
     summary_text: NodeId,
+    last_loaded_count: usize,
     last_open: bool,
-    last_summary_color: Color,
-    last_summary_glow: bool,
-    last_summary_text: SmolStr,
+    last_theme: ThemeConfig,
+    last_locale: Locale,
 }
 
 #[derive(Clone, PartialEq, Eq)]
@@ -142,7 +138,7 @@ pub struct StatusBarSources {
     pub kytrix_ws_rx: watch::Receiver<Option<WsConnectionMetrics>>,
     pub venue_states_rx: watch::Receiver<Arc<[(VenueId, VenueLoadState)]>>,
     pub venue_directory: Arc<dyn VenueDirectory>,
-    pub network_routes: Arc<dyn Fn(VenueId) -> SmolStr + Send + Sync>,
+    pub network_rx: watch::Receiver<Arc<NetworkSnapshot>>,
     pub clock: Arc<dyn Fn() -> Timestamp + Send + Sync>,
 }
 
@@ -161,18 +157,23 @@ pub struct StatusBar {
     last_popover: ActivePopover,
     active_popover: Rc<Cell<ActivePopover>>,
     sessions_popover_flag: Arc<AtomicBool>,
+    connections_popover_flag: Arc<AtomicBool>,
     clock: Arc<dyn Fn() -> Timestamp + Send + Sync>,
     market_ws_rx: watch::Receiver<Arc<[WsConnectionMetrics]>>,
     kytrix_ws_rx: watch::Receiver<Option<WsConnectionMetrics>>,
     venue_states_rx: watch::Receiver<Arc<[(VenueId, VenueLoadState)]>>,
     venue_directory: Arc<dyn VenueDirectory>,
-    network_routes: Arc<dyn Fn(VenueId) -> SmolStr + Send + Sync>,
+    network_rx: watch::Receiver<Arc<NetworkSnapshot>>,
     telemetry_dirty: Arc<AtomicBool>,
     cached_market_ws: Arc<[WsConnectionMetrics]>,
     cached_kytrix_ws: Option<WsConnectionMetrics>,
     cached_venue_states: Arc<[(VenueId, VenueLoadState)]>,
+    cached_network: Arc<NetworkSnapshot>,
     cached_venues: [VenueBarSummary; VenueId::ALL.len()],
-    cached_kytrix: KytrixCloudSummary,
+    market_ws_gen: u64,
+    kytrix_ws_gen: u64,
+    venue_states_gen: u64,
+    network_gen: u64,
     right_nodes: Option<RightSlotNodes>,
     last_sessions_bar_sig: Option<SessionsBarSignature>,
     last_conn_bar_sig: Option<ConnectionBarSignature>,
@@ -195,7 +196,7 @@ impl StatusBar {
             kytrix_ws_rx,
             venue_states_rx,
             venue_directory,
-            network_routes,
+            network_rx,
             clock,
         } = sources;
         let mut ctx = UiContext::new(window, Arc::clone(theme));
@@ -235,10 +236,12 @@ impl StatusBar {
             row,
             LayoutStyle::default()
                 .row()
+                .height(px(18.0))
+                .padding(LogicalEdges::xy(px(6.0), px(0.0)))
                 .align_center()
                 .gap(theme.spacing.xs, px(0.0))
                 .flex_shrink(0.0),
-            VisualStyle::default(),
+            VisualStyle::default().with_radius(theme.radius.base),
         );
         ctx.set_cursor(right_slot, Cursor::Pointer);
         ctx.set_focusable(right_slot, FocusPolicy::TabStop);
@@ -248,6 +251,7 @@ impl StatusBar {
             SmolStr::new_static("Connections"),
             None,
         );
+        attach_button_motion(&mut ctx, right_slot, Color::TRANSPARENT, None, false);
         let conn_toggle_ref = Rc::clone(&active_popover);
         wire_click_handler(&mut ctx, right_slot, false, move || {
             let next = match conn_toggle_ref.get() {
@@ -280,6 +284,7 @@ impl StatusBar {
 
         let cancel = CancellationToken::new();
         let sessions_popover_flag = Arc::new(AtomicBool::new(false));
+        let connections_popover_flag = Arc::new(AtomicBool::new(false));
         let telemetry_dirty = Arc::new(AtomicBool::new(true));
 
         let sess_cancel = cancel.clone();
@@ -315,14 +320,17 @@ impl StatusBar {
 
         let ws_cancel = cancel.clone();
         let dirty_flag = Arc::clone(&telemetry_dirty);
+        let conn_open = Arc::clone(&connections_popover_flag);
         let mut m_rx = market_ws_rx.clone();
         let mut k_rx = kytrix_ws_rx.clone();
         let mut v_rx = venue_states_rx.clone();
+        let mut n_rx = network_rx.clone();
         runtime.spawn(async move {
             let mut market_open = true;
             let mut kytrix_open = true;
             let mut venue_open = true;
-            while market_open || kytrix_open || venue_open {
+            let mut network_open = true;
+            while market_open || kytrix_open || venue_open || network_open {
                 tokio::select! {
                     () = ws_cancel.cancelled() => break,
                     res = m_rx.changed(), if market_open => {
@@ -336,7 +344,9 @@ impl StatusBar {
                     res = k_rx.changed(), if kytrix_open => {
                         if res.is_ok() {
                             dirty_flag.store(true, Ordering::Release);
-                            dispatcher.wake();
+                            if conn_open.load(Ordering::Relaxed) {
+                                dispatcher.wake();
+                            }
                         } else {
                             kytrix_open = false;
                         }
@@ -349,6 +359,16 @@ impl StatusBar {
                             venue_open = false;
                         }
                     }
+                    res = n_rx.changed(), if network_open => {
+                        if res.is_ok() {
+                            dirty_flag.store(true, Ordering::Release);
+                            if conn_open.load(Ordering::Relaxed) {
+                                dispatcher.wake();
+                            }
+                        } else {
+                            network_open = false;
+                        }
+                    }
                 }
             }
         });
@@ -356,11 +376,9 @@ impl StatusBar {
         let cached_market_ws = market_ws_rx.borrow().clone();
         let cached_kytrix_ws = kytrix_ws_rx.borrow().clone();
         let cached_venue_states = venue_states_rx.borrow().clone();
-        let (cached_venues, cached_kytrix) = aggregate_bar_state(
-            cached_venue_states.as_ref(),
-            cached_market_ws.as_ref(),
-            cached_kytrix_ws.as_ref(),
-        );
+        let cached_network = network_rx.borrow().clone();
+        let cached_venues =
+            aggregate_bar_venues(cached_venue_states.as_ref(), cached_market_ws.as_ref());
         let last_viewport_w = window.viewport().width.0;
 
         Self {
@@ -378,18 +396,23 @@ impl StatusBar {
             last_popover: ActivePopover::None,
             active_popover,
             sessions_popover_flag,
+            connections_popover_flag,
             clock,
             market_ws_rx,
             kytrix_ws_rx,
             venue_states_rx,
             venue_directory,
-            network_routes,
+            network_rx,
             telemetry_dirty,
             cached_market_ws,
             cached_kytrix_ws,
             cached_venue_states,
+            cached_network,
             cached_venues,
-            cached_kytrix,
+            market_ws_gen: 1,
+            kytrix_ws_gen: 1,
+            venue_states_gen: 1,
+            network_gen: 1,
             right_nodes: None,
             last_sessions_bar_sig: None,
             last_conn_bar_sig: None,
@@ -400,22 +423,42 @@ impl StatusBar {
     }
 
     pub fn sync(&mut self, window: &mut Window, theme: &Arc<Theme>, tr: &Translate) -> bool {
-        let telemetry_changed = self.telemetry_dirty.swap(false, Ordering::AcqRel)
-            || self.market_ws_rx.has_changed().unwrap_or(false)
-            || self.kytrix_ws_rx.has_changed().unwrap_or(false)
-            || self.venue_states_rx.has_changed().unwrap_or(false)
-            || self.last_conn_bar_sig.is_none();
-        if telemetry_changed {
+        let _ = self.telemetry_dirty.swap(false, Ordering::AcqRel);
+        let first_sync = self.last_conn_bar_sig.is_none();
+        let market_changed = self.market_ws_rx.has_changed().unwrap_or(false);
+        let kytrix_changed = self.kytrix_ws_rx.has_changed().unwrap_or(false);
+        let venue_changed = self.venue_states_rx.has_changed().unwrap_or(false);
+        let network_changed = self.network_rx.has_changed().unwrap_or(false);
+
+        if market_changed {
             self.cached_market_ws = self.market_ws_rx.borrow_and_update().clone();
+            self.market_ws_gen = self.market_ws_gen.wrapping_add(1).max(1);
+        } else if first_sync {
+            self.cached_market_ws = self.market_ws_rx.borrow_and_update().clone();
+        }
+        if kytrix_changed {
             self.cached_kytrix_ws = self.kytrix_ws_rx.borrow_and_update().clone();
+            self.kytrix_ws_gen = self.kytrix_ws_gen.wrapping_add(1).max(1);
+        } else if first_sync {
+            self.cached_kytrix_ws = self.kytrix_ws_rx.borrow_and_update().clone();
+        }
+        if venue_changed {
             self.cached_venue_states = self.venue_states_rx.borrow_and_update().clone();
-            let (venues, kytrix) = aggregate_bar_state(
+            self.venue_states_gen = self.venue_states_gen.wrapping_add(1).max(1);
+        } else if first_sync {
+            self.cached_venue_states = self.venue_states_rx.borrow_and_update().clone();
+        }
+        if network_changed || first_sync {
+            self.cached_network = self.network_rx.borrow_and_update().clone();
+            if network_changed {
+                self.network_gen = self.network_gen.wrapping_add(1).max(1);
+            }
+        }
+        if market_changed || venue_changed || first_sync {
+            self.cached_venues = aggregate_bar_venues(
                 self.cached_venue_states.as_ref(),
                 self.cached_market_ws.as_ref(),
-                self.cached_kytrix_ws.as_ref(),
             );
-            self.cached_venues = venues;
-            self.cached_kytrix = kytrix;
         }
 
         self.update_responsive_tier(window);
@@ -423,6 +466,10 @@ impl StatusBar {
         let current_popover = self.active_popover.get();
         self.sessions_popover_flag.store(
             current_popover == ActivePopover::Sessions,
+            Ordering::Relaxed,
+        );
+        self.connections_popover_flag.store(
+            current_popover == ActivePopover::Connections,
             Ordering::Relaxed,
         );
         let sessions = evaluate_global_sessions((self.clock)());
@@ -460,7 +507,6 @@ impl StatusBar {
             open: current_popover == ActivePopover::Connections,
             compact_mode: self.compact_mode,
             venues: self.cached_venues,
-            kytrix_cloud: self.cached_kytrix,
         };
         if self.sync_right_slot(window, theme, tr, &conn_sig) {
             dirty = true;
@@ -515,12 +561,12 @@ impl StatusBar {
         sig: &ConnectionBarSignature,
     ) -> bool {
         let nodes_alive = self.right_nodes.as_ref().is_some_and(|n| {
-            window.is_alive(n.summary_pill)
-                && window.is_alive(n.summary_beacon)
+            window.is_alive(n.summary_group)
+                && window.is_alive(n.summary_icon)
                 && window.is_alive(n.summary_text)
                 && n.chips
                     .iter()
-                    .all(|c| window.is_alive(c.beacon_node) && window.is_alive(c.rtt_node))
+                    .all(|c| window.is_alive(c.chip_node) && window.is_alive(c.rtt_node))
         });
 
         if nodes_alive && self.last_conn_bar_sig == Some(*sig) {
@@ -536,7 +582,6 @@ impl StatusBar {
         let show_expanded_chips = !sig.compact_mode && !active_ws_mask.is_empty();
         let structure = RightSlotStructureKey {
             theme: sig.theme,
-            locale: sig.locale,
             active_ws_mask: if show_expanded_chips {
                 active_ws_mask
             } else {
@@ -545,18 +590,8 @@ impl StatusBar {
             compact_mode: sig.compact_mode || active_ws_mask.is_empty(),
         };
 
-        let loaded_count = sig
-            .venues
-            .iter()
-            .filter(|v| v.load_kind == VenueLoadKind::Loaded)
-            .count();
+        let loaded_count = sig.venues.iter().filter(|v| v.loaded).count();
         let total_count = VenueId::ALL.len();
-        let summary_text = tr.format(
-            "shell.connection_center.connected_summary",
-            &[("loaded", &loaded_count), ("total", &total_count)],
-        );
-        let overall_tone = total_health_tone(&sig.venues, &sig.kytrix_cloud);
-        let (summary_color, summary_glow) = health_color(overall_tone, theme);
 
         let can_patch_in_place = nodes_alive
             && self
@@ -565,52 +600,56 @@ impl StatusBar {
                 .is_some_and(|n| n.structure == structure);
 
         if can_patch_in_place {
-            let nodes = self.right_nodes.as_mut().expect("alive right slot nodes");
             let mut mutated = false;
+            let right_slot = self.right_slot;
+            let nodes = self.right_nodes.as_mut().expect("alive right slot nodes");
 
             for chip in &mut nodes.chips {
                 let summary = &sig.venues[chip.venue as usize];
                 let tone = venue_chip_health(summary);
-                let (dot_color, glow) = health_color(tone, theme);
-                if dot_color != chip.last_color || glow != chip.last_glow {
-                    StatusBeacon::new(dot_color)
-                        .diameter(px(7.0))
-                        .radius(2.3)
-                        .glow_scale(if glow { 0.60 } else { 0.0 })
-                        .update_node(window, theme, chip.beacon_node);
-                    window.set_text_color(chip.rtt_node, dot_color);
-                    chip.last_color = dot_color;
-                    chip.last_glow = glow;
+                let rtt_color = health_color(tone, theme);
+                if rtt_color != chip.last_color {
+                    window.set_text_color(chip.rtt_node, rtt_color);
+                    chip.last_color = rtt_color;
                     mutated = true;
                 }
-                let rtt_text = format_chip_rtt(summary.max_rtt_ms);
-                if rtt_text != chip.last_rtt_text {
-                    let _ = window.set_text(chip.rtt_node, rtt_text.clone());
-                    chip.last_rtt_text = rtt_text;
+                if summary.max_rtt_ms != chip.last_rtt_ms {
+                    let rtt_text = format_chip_rtt(summary.max_rtt_ms);
+                    let _ = window.set_text(chip.rtt_node, rtt_text);
+                    chip.last_rtt_ms = summary.max_rtt_ms;
                     mutated = true;
                 }
             }
 
-            if nodes.last_open != sig.open {
-                let _ = window
-                    .set_visual_style(nodes.summary_pill, summary_pill_visual(theme, sig.open));
+            if sig.open != nodes.last_open || theme.config != nodes.last_theme {
+                apply_right_slot_button_visual(window, right_slot, theme, sig.open);
                 nodes.last_open = sig.open;
+                nodes.last_theme = theme.config;
                 mutated = true;
             }
-            if nodes.last_summary_color != summary_color || nodes.last_summary_glow != summary_glow
-            {
-                StatusBeacon::new(summary_color)
-                    .diameter(px(7.0))
-                    .radius(2.3)
-                    .glow_scale(if summary_glow { 0.60 } else { 0.0 })
-                    .update_node(window, theme, nodes.summary_beacon);
-                nodes.last_summary_color = summary_color;
-                nodes.last_summary_glow = summary_glow;
+            if sig.locale != nodes.last_locale {
+                window.set_a11y_label(right_slot, tr.text("shell.connection_center.title"));
+                nodes.last_locale = sig.locale;
                 mutated = true;
             }
-            if nodes.last_summary_text != summary_text {
-                let _ = window.set_text(nodes.summary_text, summary_text.clone());
-                nodes.last_summary_text = summary_text;
+            if loaded_count != nodes.last_loaded_count {
+                let was_zero = nodes.last_loaded_count == 0;
+                let is_zero = loaded_count == 0;
+                let summary_text = format_smolstr!("{loaded_count}/{total_count}");
+                let _ = window.set_text(nodes.summary_text, summary_text);
+                if was_zero != is_zero {
+                    let neutral_color = if is_zero {
+                        theme.palette.text_muted
+                    } else {
+                        theme.palette.text_secondary
+                    };
+                    Icon::new(IconName::Network)
+                        .size(IconSize::Xs.px())
+                        .color(neutral_color)
+                        .update_node(window, nodes.summary_icon, neutral_color);
+                    window.set_text_color(nodes.summary_text, neutral_color);
+                }
+                nodes.last_loaded_count = loaded_count;
                 mutated = true;
             }
 
@@ -618,6 +657,7 @@ impl StatusBar {
             return mutated;
         }
 
+        apply_right_slot_button_visual(window, self.right_slot, theme, sig.open);
         let mut ctx = UiContext::new(window, Arc::clone(theme));
         ctx.window
             .set_a11y_label(self.right_slot, tr.text("shell.connection_center.title"));
@@ -643,38 +683,36 @@ impl StatusBar {
             divider_node = Some(div);
         }
 
-        let summary_pill = ctx.mount_box(
+        let summary_group = ctx.mount_box(
             self.right_slot,
             LayoutStyle::default()
                 .row()
-                .height(px(18.0))
-                .padding(LogicalEdges::xy(px(6.0), px(0.0)))
                 .align_center()
                 .gap(theme.spacing.xs, px(0.0))
                 .flex_shrink(0.0),
-            summary_pill_visual(theme, sig.open),
+            VisualStyle::default(),
         );
-        ctx.window.set_pointer_transparent(summary_pill, true);
+        ctx.window.set_pointer_transparent(summary_group, true);
 
-        let summary_beacon = StatusBeacon::new(summary_color)
-            .diameter(px(7.0))
-            .radius(2.3)
-            .glow_scale(if summary_glow { 0.60 } else { 0.0 })
-            .mount(&mut ctx, summary_pill);
-        ctx.window.set_pointer_transparent(summary_beacon, true);
-
-        let label_color = if total_health_tone(&sig.venues, &sig.kytrix_cloud) == HealthTone::Idle {
+        let neutral_color = if loaded_count == 0 {
             theme.palette.text_muted
         } else {
             theme.palette.text_secondary
         };
+        let summary_icon = Icon::new(IconName::Network)
+            .size(IconSize::Xs.px())
+            .color(neutral_color)
+            .mount(&mut ctx, summary_group);
+        ctx.window.set_pointer_transparent(summary_icon, true);
+
+        let summary_text = format_smolstr!("{loaded_count}/{total_count}");
         let label_style = theme
-            .text_style(TextRole::CompactLabel, label_color)
+            .text_style(TextRole::CompactLabel, neutral_color)
             .tabular()
             .with_wrap(TextWrap::NoWrap);
         let summary_text_node = ctx.mount_text_styled(
-            summary_pill,
-            summary_text.clone(),
+            summary_group,
+            summary_text,
             label_style,
             LayoutStyle::default().flex_shrink(0.0),
         );
@@ -684,13 +722,13 @@ impl StatusBar {
             structure,
             chips,
             divider_node,
-            summary_pill,
-            summary_beacon,
+            summary_group,
+            summary_icon,
             summary_text: summary_text_node,
+            last_loaded_count: loaded_count,
             last_open: sig.open,
-            last_summary_color: summary_color,
-            last_summary_glow: summary_glow,
-            last_summary_text: summary_text,
+            last_theme: theme.config,
+            last_locale: sig.locale,
         });
         self.last_conn_bar_sig = Some(*sig);
         true
@@ -779,14 +817,11 @@ impl StatusBar {
     }
 
     pub fn loaded_venue_count(&self) -> usize {
-        self.cached_venues
-            .iter()
-            .filter(|v| v.load_kind == VenueLoadKind::Loaded)
-            .count()
+        self.cached_venues.iter().filter(|v| v.loaded).count()
     }
 
     pub fn right_slot_summary_node(&self) -> Option<NodeId> {
-        self.right_nodes.as_ref().map(|n| n.summary_pill)
+        self.right_nodes.as_ref().map(|n| n.summary_group)
     }
 
     pub fn right_slot_divider_node(&self) -> Option<NodeId> {
@@ -799,12 +834,16 @@ impl StatusBar {
         })
     }
 
-    pub const fn kytrix_cloud_summary(&self) -> KytrixCloudSummary {
-        self.cached_kytrix
+    pub fn connection_center_scroll_viewport(&self) -> Option<NodeId> {
+        self.connection_center.scroll_viewport_node()
     }
 
-    pub fn total_health_tone(&self) -> HealthTone {
-        total_health_tone(&self.cached_venues, &self.cached_kytrix)
+    pub fn connection_center_venue_card_nodes(&self) -> Option<[NodeId; VenueId::ALL.len()]> {
+        self.connection_center.venue_card_nodes()
+    }
+
+    pub fn connection_center_kytrix_card_node(&self) -> Option<NodeId> {
+        self.connection_center.kytrix_card_node()
     }
 
     fn sync_popover(
@@ -854,8 +893,12 @@ impl StatusBar {
                     market_ws: self.cached_market_ws.as_ref(),
                     kytrix_ws: self.cached_kytrix_ws.as_ref(),
                     venue_directory: self.venue_directory.as_ref(),
-                    network_routes: self.network_routes.as_ref(),
+                    network: &self.cached_network.settings,
                     tr,
+                    market_ws_gen: self.market_ws_gen,
+                    kytrix_ws_gen: self.kytrix_ws_gen,
+                    venue_states_gen: self.venue_states_gen,
+                    network_gen: self.network_gen,
                     animate_enter: changed_kind,
                 };
                 if self.connection_center.sync(
@@ -968,15 +1011,27 @@ impl Drop for StatusBar {
     }
 }
 
-fn summary_pill_visual(theme: &Theme, open: bool) -> VisualStyle {
-    let p = theme.palette;
-    if open {
+fn apply_right_slot_button_visual(
+    window: &mut Window,
+    right_slot: NodeId,
+    theme: &Arc<Theme>,
+    open: bool,
+) {
+    let rest_bg = if open {
+        theme.palette.accent_soft
+    } else {
+        Color::TRANSPARENT
+    };
+    let vis = if open {
         VisualStyle::default()
-            .with_background(p.accent_soft)
+            .with_background(rest_bg)
             .with_radius(theme.radius.base)
     } else {
         VisualStyle::default().with_radius(theme.radius.base)
-    }
+    };
+    let mut ctx = UiContext::new(window, Arc::clone(theme));
+    ctx.set_visual_style(right_slot, vis);
+    attach_button_motion(&mut ctx, right_slot, rest_bg, None, false);
 }
 
 fn format_chip_rtt(max_rtt_ms: Option<u32>) -> SmolStr {
@@ -999,22 +1054,13 @@ fn mount_venue_ws_chip(
         LayoutStyle::default()
             .row()
             .height(px(18.0))
-            .padding(LogicalEdges::xy(px(4.0), px(0.0)))
+            .padding(LogicalEdges::xy(px(2.0), px(0.0)))
             .align_center()
             .gap(theme.spacing.xs, px(0.0))
             .flex_shrink(0.0),
-        VisualStyle::default().with_radius(theme.radius.base),
+        VisualStyle::default(),
     );
     ctx.window.set_pointer_transparent(chip_node, true);
-
-    let tone = venue_chip_health(summary);
-    let (dot_color, glow) = health_color(tone, &theme);
-    let beacon_node = StatusBeacon::new(dot_color)
-        .diameter(px(7.0))
-        .radius(2.3)
-        .glow_scale(if glow { 0.60 } else { 0.0 })
-        .mount(ctx, chip_node);
-    ctx.window.set_pointer_transparent(beacon_node, true);
 
     let icon_node = Icon::new(brand_icon_for_venue(venue))
         .size(IconSize::Xs.px())
@@ -1022,13 +1068,15 @@ fn mount_venue_ws_chip(
         .mount(ctx, chip_node);
     ctx.window.set_pointer_transparent(icon_node, true);
 
+    let tone = venue_chip_health(summary);
+    let rtt_color = health_color(tone, &theme);
     let rtt_text = format_chip_rtt(summary.max_rtt_ms);
     let text_style = theme
-        .text_style(TextRole::NumericCompact, dot_color)
+        .text_style(TextRole::NumericCompact, rtt_color)
         .with_wrap(TextWrap::NoWrap);
     let rtt_node = ctx.mount_text_styled(
         chip_node,
-        rtt_text.clone(),
+        rtt_text,
         text_style,
         LayoutStyle::default().flex_shrink(0.0),
     );
@@ -1037,11 +1085,9 @@ fn mount_venue_ws_chip(
     VenueChipNodes {
         venue,
         chip_node,
-        beacon_node,
         rtt_node,
-        last_color: dot_color,
-        last_glow: glow,
-        last_rtt_text: rtt_text,
+        last_color: rtt_color,
+        last_rtt_ms: summary.max_rtt_ms,
     }
 }
 

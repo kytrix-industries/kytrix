@@ -1716,9 +1716,9 @@ shell:
     cancel: 取消
     configure_credentials: 配置凭据
     connect: 连接
-    connected_summary: "连接 %{loaded}/%{total}"
     credentials_required: 需要 API 凭据
     disconnect: 断开
+    endpoint_label: "API 端点: %{scope}"
     kytrix_cloud: Kytrix 云服务
     open_network_settings: 代理设置
     open_venue_settings: 数据源设置

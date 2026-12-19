@@ -50,16 +50,20 @@ pub const fn venue_route_key(venue: VenueId) -> &'static str {
     }
 }
 
+pub fn resolve_route_label(route_key: &str, network: &NetworkSettings, tr: &Translate) -> SmolStr {
+    match network.route_for(route_key) {
+        ProxyRoute::Direct => tr.text("shell.selector.route_direct"),
+        ProxyRoute::System => tr.text("shell.selector.route_system"),
+        ProxyRoute::Named { name } => name.clone(),
+    }
+}
+
 pub fn resolve_venue_route_label(
     venue: VenueId,
     network: &NetworkSettings,
     tr: &Translate,
 ) -> SmolStr {
-    match network.route_for(venue_route_key(venue)) {
-        ProxyRoute::Direct => tr.text("shell.selector.route_direct"),
-        ProxyRoute::System => tr.text("shell.selector.route_system"),
-        ProxyRoute::Named { name } => name.clone(),
-    }
+    resolve_route_label(venue_route_key(venue), network, tr)
 }
 
 pub fn venue_status_beacon(
