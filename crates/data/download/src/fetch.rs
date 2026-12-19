@@ -387,7 +387,9 @@ pub(crate) fn map_transport_error(err: TransportError) -> DownloadFailure {
         | TransportError::ResponseRead { .. }
         | TransportError::InvalidWebSocketScheme { .. }
         | TransportError::WebSocketConnect { .. }
-        | TransportError::WebSocketIo { .. } => DownloadFailure::Network,
+        | TransportError::WebSocketIo { .. }
+        | TransportError::Probe { .. }
+        | TransportError::InvalidProbeScheme { .. } => DownloadFailure::Network,
     }
 }
 

@@ -14,6 +14,7 @@ use tokio_util::sync::CancellationToken;
 use crate::{
     error::TransportError,
     http::{HttpClientPool, HttpExecutor},
+    probe::EndpointProber,
     proxy::router::{DefaultSystemProxy, ProxyRouter, ProxyTable, SystemProxyProvider},
     ws::WsClientPool,
 };
@@ -122,6 +123,7 @@ pub struct TransportHub {
     router: Arc<ProxyRouter>,
     http_pool: Arc<HttpClientPool>,
     ws_pool: Arc<WsClientPool>,
+    prober: Arc<EndpointProber>,
     lifecycle: Arc<LifecycleBarrier>,
 }
 
@@ -148,11 +150,17 @@ impl TransportHub {
         let http_pool = Arc::new(HttpClientPool::new(policy.clone()));
         let ws_pool = Arc::new(WsClientPool::new(policy.clone()));
         let lifecycle = Arc::new(LifecycleBarrier::new());
+        let prober = Arc::new(EndpointProber::new(
+            policy.clone(),
+            Arc::clone(&router),
+            Arc::clone(&lifecycle),
+        ));
         Self {
             policy,
             router,
             http_pool,
             ws_pool,
+            prober,
             lifecycle,
         }
     }
@@ -173,8 +181,18 @@ impl TransportHub {
         &self.ws_pool
     }
 
+    pub fn prober(&self) -> &Arc<EndpointProber> {
+        &self.prober
+    }
+
     pub fn lifecycle(&self) -> &Arc<LifecycleBarrier> {
         &self.lifecycle
+    }
+
+    pub fn evict_stale(&self, current_generation: u64) {
+        self.http_pool.evict_stale(current_generation);
+        self.ws_pool.evict_stale(current_generation);
+        self.prober.evict_stale(current_generation);
     }
 
     pub fn http(&self) -> HttpExecutor {

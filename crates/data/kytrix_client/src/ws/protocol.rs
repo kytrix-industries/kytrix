@@ -25,9 +25,8 @@ use crate::ws::codec::{
 
 pub const DEFAULT_IDLE_GRACE: Duration = Duration::from_secs(30);
 pub const DEFAULT_OPERATION_TIMEOUT: Duration = Duration::from_secs(15);
-pub const DEFAULT_PING_INTERVAL_MIN: Duration = Duration::from_secs(225);
-pub const DEFAULT_PING_INTERVAL_MAX: Duration = Duration::from_secs(255);
-pub const DEFAULT_PONG_TIMEOUT: Duration = Duration::from_secs(30);
+pub const DEFAULT_PING_INTERVAL: Duration = Duration::from_secs(15);
+pub const DEFAULT_PONG_TIMEOUT: Duration = Duration::from_secs(10);
 pub const DEFAULT_RECONNECT_BASE: Duration = Duration::from_millis(250);
 pub const DEFAULT_RECONNECT_MAX: Duration = Duration::from_secs(8);
 pub const DEFAULT_AUTH_RETRY_DELAY: Duration = Duration::from_secs(5);
@@ -49,8 +48,7 @@ pub enum SubscriptionTopic {
 pub struct KytrixClientConfig {
     pub idle_grace: Duration,
     pub operation_timeout: Duration,
-    pub ping_interval_min: Duration,
-    pub ping_interval_max: Duration,
+    pub ping_interval: Duration,
     pub pong_timeout: Duration,
     pub reconnect_base: Duration,
     pub reconnect_max: Duration,
@@ -65,8 +63,7 @@ impl Default for KytrixClientConfig {
         Self {
             idle_grace: DEFAULT_IDLE_GRACE,
             operation_timeout: DEFAULT_OPERATION_TIMEOUT,
-            ping_interval_min: DEFAULT_PING_INTERVAL_MIN,
-            ping_interval_max: DEFAULT_PING_INTERVAL_MAX,
+            ping_interval: DEFAULT_PING_INTERVAL,
             pong_timeout: DEFAULT_PONG_TIMEOUT,
             reconnect_base: DEFAULT_RECONNECT_BASE,
             reconnect_max: DEFAULT_RECONNECT_MAX,

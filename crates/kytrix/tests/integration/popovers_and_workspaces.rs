@@ -2,7 +2,7 @@ use std::sync::Arc;
 
 use data_core::{
     time::UnixMillis,
-    ws_metrics::{WsConnectionMetrics, WsConnectionState},
+    ws_metrics::{WsConnectionMetrics, WsConnectionState, WsMetricKind},
 };
 use jiff::Timestamp;
 use kytrix::{
@@ -376,6 +376,7 @@ fn titlebar_and_popovers_survive_clock_ticks_ws_updates_and_cross_second_clicks(
             label: SmolStr::new_static("Binance"),
             short_label: SmolStr::new_static("BIN"),
             scope: SmolStr::new_static("spot"),
+            kind: WsMetricKind::ActiveStream,
             state: WsConnectionState::Connected,
             rtt_ms: Some(rtt_ms),
             updated_at,
@@ -385,6 +386,7 @@ fn titlebar_and_popovers_survive_clock_ticks_ws_updates_and_cross_second_clicks(
             label: SmolStr::new_static("Kytrix"),
             short_label: SmolStr::new_static("KYX"),
             scope: SmolStr::new_static("api"),
+            kind: WsMetricKind::ActiveStream,
             state: WsConnectionState::Connected,
             rtt_ms: Some(rtt_ms + 5),
             updated_at,

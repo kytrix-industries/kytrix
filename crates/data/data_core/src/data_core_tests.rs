@@ -23,7 +23,7 @@ use crate::{
     error::LocalizedError,
     stream::{PushOutcome, StreamCloseReason, StreamEvent, StreamState, data_stream_channel},
     time::UnixMillis,
-    ws_metrics::{WsConnectionMetrics, WsConnectionState},
+    ws_metrics::{WsConnectionMetrics, WsConnectionState, WsMetricKind},
 };
 
 #[test]
@@ -753,15 +753,21 @@ fn download_task_and_release_manifest_state_transitions() {
 
 #[test]
 fn ws_connection_metrics_state_transitions() {
+    assert_eq!(WsMetricKind::default(), WsMetricKind::ActiveStream);
+    assert_eq!(WsMetricKind::IdleProbe, WsMetricKind::IdleProbe);
+    assert_ne!(WsMetricKind::ActiveStream, WsMetricKind::IdleProbe);
+
     let mut metrics = WsConnectionMetrics {
         id: SmolStr::new_static("binance:spot"),
         label: SmolStr::new_static("Binance"),
         short_label: SmolStr::new_static("BN"),
         scope: SmolStr::new_static("SPOT"),
+        kind: WsMetricKind::default(),
         state: WsConnectionState::Connecting,
         rtt_ms: None,
         updated_at: UnixMillis::new(1_700_000_000_000).unwrap(),
     };
+    assert_eq!(metrics.kind, WsMetricKind::ActiveStream);
 
     let connecting = metrics.clone();
     metrics.state = WsConnectionState::Connected;
@@ -772,10 +778,12 @@ fn ws_connection_metrics_state_transitions() {
     assert_eq!(metrics.rtt_ms, Some(18));
 
     let connected = metrics.clone();
+    metrics.kind = WsMetricKind::IdleProbe;
     metrics.state = WsConnectionState::Reconnecting;
     metrics.rtt_ms = None;
     metrics.updated_at = metrics.updated_at.checked_add_ms(1000).unwrap();
     assert_ne!(metrics, connected);
+    assert_eq!(metrics.kind, WsMetricKind::IdleProbe);
     assert_eq!(metrics.state, WsConnectionState::Reconnecting);
     assert_eq!(metrics.rtt_ms, None);
 }

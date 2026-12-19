@@ -1,12 +1,8 @@
-use std::{
-    sync::{
-        Arc,
-        atomic::{AtomicU64, Ordering},
-    },
-    time::Duration,
+use std::sync::{
+    Arc,
+    atomic::{AtomicU64, Ordering},
 };
 
-use bytes::Bytes;
 use data_core::{
     decimal::{Decimal, parse_non_negative_decimal, parse_positive_decimal},
     stream::{
@@ -27,7 +23,7 @@ use market_model::{
 };
 use market_runtime::{
     adapter::VenueContext,
-    ws_pool::{HeartbeatSpec, WsConnKey, WsSubscription},
+    ws_pool::{WsConnKey, WsSubscription},
 };
 use parking_lot::RwLock;
 use serde::de::DeserializeOwned;
@@ -50,7 +46,6 @@ use crate::{
     rest::fetch_order_book,
 };
 
-const WS_HEARTBEAT_INTERVAL: Duration = Duration::from_secs(20);
 const STREAM_CAPACITY: usize = 256;
 
 pub(crate) fn build_ws_command(method: &'static str, stream: &str, id: u64) -> WsMessage {
@@ -78,15 +73,10 @@ async fn open_ws_subscription(
         url,
         credential_generation: 0,
     };
-    let heartbeat = Some(HeartbeatSpec {
-        interval: WS_HEARTBEAT_INTERVAL,
-        send_while_active: false,
-        payload: WsMessage::Ping(Bytes::new()),
-    });
     let cancel = ctx.transport.lifecycle().token();
     let session = ctx
         .ws_pool
-        .get_or_connect(key, BINANCE_ROUTE_KEY, HeaderMap::new(), heartbeat, &cancel)
+        .get_or_connect(key, BINANCE_ROUTE_KEY, HeaderMap::new(), None, &cancel)
         .await?;
     let sub_id = next_ws_id.fetch_add(1, Ordering::Relaxed) + 1;
     let unsub_id = next_ws_id.fetch_add(1, Ordering::Relaxed) + 1;

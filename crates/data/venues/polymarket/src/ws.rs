@@ -20,7 +20,7 @@ use market_model::{
 };
 use market_runtime::{
     adapter::VenueContext,
-    ws_pool::{HeartbeatSpec, WsConnKey, WsSession},
+    ws_pool::{KeepaliveSpec, WsConnKey, WsSession},
 };
 use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
@@ -494,7 +494,7 @@ pub(crate) fn attach_ws_session(
 async fn open_ws_stream(
     ctx: &VenueContext,
     ws_url: SmolStr,
-    heartbeat: HeartbeatSpec,
+    keepalive: KeepaliveSpec,
     tracker: Arc<AssetRefTracker>,
     asset_ids: Vec<SmolStr>,
     sink: WsStreamSink,
@@ -512,7 +512,7 @@ async fn open_ws_stream(
             key,
             POLYMARKET_ROUTE_KEY,
             HeaderMap::new(),
-            Some(heartbeat),
+            Some(keepalive),
             &cancel,
         )
         .await?;
@@ -522,7 +522,7 @@ async fn open_ws_stream(
 pub(crate) async fn subscribe_series(
     ctx: &VenueContext,
     ws_url: SmolStr,
-    heartbeat: HeartbeatSpec,
+    keepalive: KeepaliveSpec,
     tracker: Arc<AssetRefTracker>,
     event: PredictionEventRef,
     legs: Vec<PredictionLegRef>,
@@ -558,14 +558,14 @@ pub(crate) async fn subscribe_series(
         leg_index,
         producer,
     };
-    open_ws_stream(ctx, ws_url, heartbeat, tracker, asset_ids, sink).await?;
+    open_ws_stream(ctx, ws_url, keepalive, tracker, asset_ids, sink).await?;
     Ok(out_stream)
 }
 
 pub(crate) async fn subscribe_order_book(
     ctx: &VenueContext,
     ws_url: SmolStr,
-    heartbeat: HeartbeatSpec,
+    keepalive: KeepaliveSpec,
     tracker: Arc<AssetRefTracker>,
     event: PredictionEventRef,
     leg: PredictionLegRef,
@@ -585,6 +585,6 @@ pub(crate) async fn subscribe_order_book(
         target_asset,
         producer,
     };
-    open_ws_stream(ctx, ws_url, heartbeat, tracker, asset_ids, sink).await?;
+    open_ws_stream(ctx, ws_url, keepalive, tracker, asset_ids, sink).await?;
     Ok(out_stream)
 }

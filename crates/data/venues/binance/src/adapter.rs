@@ -16,14 +16,17 @@ use market_model::{
 };
 use market_runtime::adapter::{
     HyperliquidWalletAdapter, LoadedCatalog, MarketFeedAdapter, PerpStatsAdapter,
-    PredictionAdapter, VenueAdapter, VenueContext,
+    PredictionAdapter, VenueAdapter, VenueContext, VenueProbeTarget,
 };
 use parking_lot::RwLock;
+use smol_str::SmolStr;
 use tokio_util::sync::CancellationToken;
+use url::Url;
 
 use crate::{
     endpoints::{
-        BinanceEndpoints, BinanceScope, CatalogIndex, order_book_max_depth, supported_timeframes,
+        BINANCE_ROUTE_KEY, BinanceEndpoints, BinanceScope, CatalogIndex, order_book_max_depth,
+        supported_timeframes,
     },
     rest, ws,
 };
@@ -61,6 +64,19 @@ impl BinanceAdapter {
 impl VenueAdapter for BinanceAdapter {
     fn venue_id(&self) -> VenueId {
         VenueId::Binance
+    }
+
+    fn probe_target(&self, ctx: &VenueContext) -> Option<VenueProbeTarget> {
+        let url = match &self.endpoints {
+            Some(ep) => Url::parse(ep.spot_ws.as_str()).ok()?,
+            None => ctx.venues_config.borrow().settings.binance_spot_ws.url(),
+        };
+        Some(VenueProbeTarget {
+            route_key: BINANCE_ROUTE_KEY,
+            url,
+            label: SmolStr::new_static("Binance"),
+            short_label: SmolStr::new_static("BN"),
+        })
     }
 
     fn load_catalog<'a>(

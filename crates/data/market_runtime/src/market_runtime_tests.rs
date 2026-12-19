@@ -1,10 +1,13 @@
 use std::{
     collections::{BTreeMap, VecDeque},
+    convert::Infallible,
     net::SocketAddr,
+    pin::Pin,
     sync::{
         Arc,
         atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering},
     },
+    task::{Context, Poll},
     time::Duration,
 };
 
@@ -19,11 +22,15 @@ use data_core::{
         data_stream_channel,
     },
     time::UnixMillis,
-    ws_metrics::{WsConnectionMetrics, WsConnectionState},
+    ws_metrics::{WsConnectionMetrics, WsConnectionState, WsMetricKind},
 };
 use futures::{SinkExt, StreamExt};
-use http::{HeaderMap, Request};
-use hyper::{body::Incoming, server::conn::http1, service::service_fn};
+use http::{HeaderMap, Method, Request, Response};
+use hyper::{
+    body::{Body, Frame as HyperFrame, Incoming, SizeHint},
+    server::conn::http1,
+    service::service_fn,
+};
 use hyper_util::rt::TokioIo;
 use market_model::{
     error::{MarketError, VenueLoadState},
@@ -55,6 +62,7 @@ use transport::{
     error::TransportError,
     hub::{TransportHub, TransportPolicy},
     proxy::router::{ProxyRule, ProxyTable, ResolvedProxy, RouteKey, SystemProxyProvider},
+    rtt::WsRttConfig,
     ws::WsMessage,
 };
 use url::Url;
@@ -63,11 +71,11 @@ use yawc::frame::{Frame, OpCode};
 use crate::{
     adapter::{
         HyperliquidWalletAdapter, LoadedCatalog, MarketFeedAdapter, PerpStatsAdapter,
-        PredictionAdapter, VenueAdapter, VenueContext,
+        PredictionAdapter, VenueAdapter, VenueContext, VenueProbeTarget,
     },
     catalog::CatalogStore,
     hub::MarketHub,
-    ws_pool::{HeartbeatSpec, ReconnectPolicy, WsConnKey, WsConnectionPool, map_transport_error},
+    ws_pool::{KeepaliveSpec, ReconnectPolicy, WsConnKey, WsConnectionPool, map_transport_error},
 };
 
 struct StubSysProxy(AtomicU64);
@@ -116,6 +124,7 @@ struct FullStubAdapter {
     load_release_rx: Mutex<Option<tokio::sync::oneshot::Receiver<()>>>,
     support_feeds: bool,
     ob_feed: StubOrderBookFeed,
+    probe_target: Mutex<Option<VenueProbeTarget>>,
 }
 
 impl FullStubAdapter {
@@ -132,6 +141,7 @@ impl FullStubAdapter {
             load_release_rx: Mutex::new(None),
             support_feeds,
             ob_feed: StubOrderBookFeed::new(),
+            probe_target: Mutex::new(None),
         }
     }
 
@@ -181,6 +191,10 @@ fn sample_loaded_catalog(venue: VenueId, base: &'static str) -> LoadedCatalog {
 impl VenueAdapter for FullStubAdapter {
     fn venue_id(&self) -> VenueId {
         self.id
+    }
+
+    fn probe_target(&self, _ctx: &VenueContext) -> Option<VenueProbeTarget> {
+        self.probe_target.lock().clone()
     }
 
     fn load_catalog<'a>(
@@ -1073,7 +1087,7 @@ async fn ws_pool_reconnect_resubscribe_commands_and_exhaustion() {
             key.clone(),
             route_key.clone(),
             HeaderMap::new(),
-            Some(HeartbeatSpec {
+            Some(KeepaliveSpec {
                 interval: Duration::from_millis(40),
                 send_while_active: false,
                 payload: WsMessage::Text(SmolStr::new_static("ping")),
@@ -1271,7 +1285,7 @@ async fn ws_pool_reconnect_resubscribe_commands_and_exhaustion() {
 }
 
 #[tokio::test]
-async fn ws_pool_invalidation_errors_and_heartbeat_rtt() {
+async fn ws_pool_invalidation_errors_and_keepalive_rtt() {
     let rt = tokio::runtime::Handle::try_current().unwrap();
     let drop_first = Arc::new(AtomicBool::new(false));
     let addr = spawn_ws_server(
@@ -1282,7 +1296,12 @@ async fn ws_pool_invalidation_errors_and_heartbeat_rtt() {
     .await;
 
     let (transport, _) = plaintext_transport(11);
-    let pool = WsConnectionPool::new(rt, Arc::clone(&transport), ReconnectPolicy::default());
+    let pool = WsConnectionPool::new(rt, Arc::clone(&transport), ReconnectPolicy::default())
+        .with_rtt_config(WsRttConfig {
+            probe_interval: Duration::from_millis(30),
+            pong_timeout: Duration::from_millis(300),
+            ..WsRttConfig::market_default()
+        });
     let mut rx = pool.subscribe_metrics();
     let cancel = CancellationToken::new();
     let route_key = RouteKey::new_static("test");
@@ -1443,7 +1462,7 @@ async fn ws_pool_invalidation_errors_and_heartbeat_rtt() {
                 venue_key,
                 route_key.clone(),
                 HeaderMap::new(),
-                Some(HeartbeatSpec {
+                Some(KeepaliveSpec {
                     interval: Duration::from_millis(15),
                     send_while_active: true,
                     payload,
@@ -1455,18 +1474,19 @@ async fn ws_pool_invalidation_errors_and_heartbeat_rtt() {
     }
 
     wait_watch(&mut rx, Duration::from_secs(3), |snap| {
-        snap.len() == 5 && snap.iter().any(|m| m.rtt_ms.is_some())
+        snap.len() == 5 && snap.iter().all(|m| m.rtt_ms.is_some())
     })
     .await;
     let snap = rx.borrow().clone();
     assert_eq!(snap.len(), 5);
-    assert!(snap.iter().any(|m| m.rtt_ms.is_some()));
+    assert!(snap.iter().all(|m| m.rtt_ms.is_some()));
 
     pool.upsert_external_metric(WsConnectionMetrics {
         id: SmolStr::new_static("external:test"),
         label: SmolStr::new_static("External"),
         short_label: SmolStr::new_static("EXT"),
         scope: SmolStr::new_static("test"),
+        kind: WsMetricKind::ActiveStream,
         state: WsConnectionState::Connected,
         rtt_ms: Some(5),
         updated_at: UnixMillis::now(),
@@ -2864,6 +2884,7 @@ async fn ws_pool_close_venue_and_disconnect_cleanup_preserves_other_venues_and_k
         label: SmolStr::new_static("Kytrix Cloud"),
         short_label: SmolStr::new_static("KYT"),
         scope: SmolStr::new_static("ws"),
+        kind: WsMetricKind::ActiveStream,
         state: WsConnectionState::Connected,
         rtt_ms: Some(12),
         updated_at: UnixMillis::now(),
@@ -2884,7 +2905,7 @@ async fn ws_pool_close_venue_and_disconnect_cleanup_preserves_other_venues_and_k
             },
             RouteKey::new_static("venue:binance"),
             HeaderMap::new(),
-            Some(HeartbeatSpec {
+            Some(KeepaliveSpec {
                 interval: Duration::from_millis(15),
                 send_while_active: true,
                 payload: WsMessage::Text(SmolStr::new_static("ping")),
@@ -3453,6 +3474,7 @@ async fn market_hub_and_ws_pool_concurrent_load_disconnect_cancel_refresh_storm(
         label: SmolStr::new_static("Kytrix Cloud"),
         short_label: SmolStr::new_static("KYT"),
         scope: SmolStr::new_static("ws"),
+        kind: WsMetricKind::ActiveStream,
         state: WsConnectionState::Connected,
         rtt_ms: Some(9),
         updated_at: UnixMillis::now(),
@@ -3547,6 +3569,950 @@ async fn market_hub_and_ws_pool_concurrent_load_disconnect_cancel_refresh_storm(
     assert!(!final_metrics.iter().any(|m| m.id.starts_with("binance:")));
     assert!(final_metrics.iter().any(|m| m.id == "okx:spot"));
     assert!(final_metrics.iter().any(|m| m.id == "kytrix:ws"));
+
+    transport.lifecycle().cancel();
+}
+
+struct EmptyBody;
+
+impl Body for EmptyBody {
+    type Data = Bytes;
+    type Error = Infallible;
+
+    fn poll_frame(
+        self: Pin<&mut Self>,
+        _cx: &mut Context<'_>,
+    ) -> Poll<Option<Result<HyperFrame<Self::Data>, Self::Error>>> {
+        Poll::Ready(None)
+    }
+
+    fn is_end_stream(&self) -> bool {
+        true
+    }
+
+    fn size_hint(&self) -> SizeHint {
+        SizeHint::with_exact(0)
+    }
+}
+
+#[derive(Clone, Copy)]
+enum TestWsMode {
+    HighRateAutoPong { tick_interval: Duration },
+    DropPingWhileStreaming { tick_interval: Duration },
+    PongOnceThenSilent,
+    PushFakePongsOnly,
+}
+
+struct ProbeTestServer {
+    addr: SocketAddr,
+    ws_conns: Arc<AtomicU32>,
+    head_count: Arc<AtomicU32>,
+    client_text_count: Arc<AtomicU32>,
+    head_fail: Arc<AtomicBool>,
+    shutdown: CancellationToken,
+}
+
+impl Drop for ProbeTestServer {
+    fn drop(&mut self) {
+        self.shutdown.cancel();
+    }
+}
+
+async fn spawn_probe_test_server(mode: TestWsMode, head_delay: Duration) -> ProbeTestServer {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let ws_conns = Arc::new(AtomicU32::new(0));
+    let head_count = Arc::new(AtomicU32::new(0));
+    let client_text_count = Arc::new(AtomicU32::new(0));
+    let head_fail = Arc::new(AtomicBool::new(false));
+    let shutdown = CancellationToken::new();
+
+    let ws_conns_srv = Arc::clone(&ws_conns);
+    let head_count_srv = Arc::clone(&head_count);
+    let client_text_srv = Arc::clone(&client_text_count);
+    let head_fail_srv = Arc::clone(&head_fail);
+    let shutdown_srv = shutdown.clone();
+
+    tokio::spawn(async move {
+        loop {
+            tokio::select! {
+                biased;
+                _ = shutdown_srv.cancelled() => break,
+                accepted = listener.accept() => {
+                    let Ok((stream, _)) = accepted else {
+                        break;
+                    };
+                    let ws_conns = Arc::clone(&ws_conns_srv);
+                    let head_count = Arc::clone(&head_count_srv);
+                    let client_text = Arc::clone(&client_text_srv);
+                    let head_fail = Arc::clone(&head_fail_srv);
+                    let shutdown = shutdown_srv.clone();
+                    tokio::spawn(async move {
+                        let io = TokioIo::new(stream);
+                        let _ = http1::Builder::new()
+                            .serve_connection(
+                                io,
+                                service_fn(move |mut req: Request<Incoming>| {
+                                    let ws_conns = Arc::clone(&ws_conns);
+                                    let head_count = Arc::clone(&head_count);
+                                    let client_text = Arc::clone(&client_text);
+                                    let head_fail = Arc::clone(&head_fail);
+                                    let shutdown = shutdown.clone();
+                                    async move {
+                                        if req.method() == Method::HEAD {
+                                            head_count.fetch_add(1, Ordering::SeqCst);
+                                            if !head_delay.is_zero() {
+                                                tokio::select! {
+                                                    biased;
+                                                    _ = shutdown.cancelled() => {}
+                                                    _ = tokio::time::sleep(head_delay) => {}
+                                                }
+                                            }
+                                            if head_fail.load(Ordering::Acquire) {
+                                                return Err(std::io::Error::other(
+                                                    "forced probe failure",
+                                                ));
+                                            }
+                                            return Ok::<_, std::io::Error>(Response::new(EmptyBody));
+                                        }
+                                        let conn_idx = ws_conns.fetch_add(1, Ordering::SeqCst) + 1;
+                                        let (resp, fut) = yawc::WebSocket::upgrade(&mut req).unwrap();
+                                        tokio::spawn(async move {
+                                            let Ok(mut ws) = fut.await else {
+                                                return;
+                                            };
+                                            match mode {
+                                                TestWsMode::HighRateAutoPong { tick_interval } => {
+                                                    let mut interval = tokio::time::interval(tick_interval);
+                                                    loop {
+                                                        tokio::select! {
+                                                            biased;
+                                                            _ = shutdown.cancelled() => break,
+                                                            _ = interval.tick() => {
+                                                                if ws.send(Frame::text("tick")).await.is_err() {
+                                                                    break;
+                                                                }
+                                                            }
+                                                            next = ws.next() => {
+                                                                match next {
+                                                                    Some(frame) if frame.opcode() == OpCode::Text => {
+                                                                        client_text.fetch_add(1, Ordering::SeqCst);
+                                                                    }
+                                                                    Some(frame) if frame.opcode() == OpCode::Close => break,
+                                                                    Some(_) => {}
+                                                                    None => break,
+                                                                }
+                                                            }
+                                                        }
+                                                    }
+                                                }
+                                                TestWsMode::DropPingWhileStreaming { tick_interval } => {
+                                                    let mut interval = tokio::time::interval(tick_interval);
+                                                    loop {
+                                                        tokio::select! {
+                                                            biased;
+                                                            _ = shutdown.cancelled() => break,
+                                                            _ = interval.tick() => {
+                                                                if ws.send(Frame::text("tick")).await.is_err() {
+                                                                    break;
+                                                                }
+                                                            }
+                                                        }
+                                                    }
+                                                }
+                                                TestWsMode::PongOnceThenSilent => {
+                                                    if conn_idx == 1 {
+                                                        loop {
+                                                            tokio::select! {
+                                                                biased;
+                                                                _ = shutdown.cancelled() => return,
+                                                                next = ws.next() => {
+                                                                    match next {
+                                                                        Some(frame) if frame.opcode() == OpCode::Ping => {
+                                                                            let _ = ws.flush().await;
+                                                                            break;
+                                                                        }
+                                                                        Some(frame) if frame.opcode() == OpCode::Close => return,
+                                                                        Some(_) => {}
+                                                                        None => return,
+                                                                    }
+                                                                }
+                                                            }
+                                                        }
+                                                        shutdown.cancelled().await;
+                                                    } else {
+                                                        loop {
+                                                            tokio::select! {
+                                                                biased;
+                                                                _ = shutdown.cancelled() => break,
+                                                                next = ws.next() => {
+                                                                    match next {
+                                                                        Some(frame) if frame.opcode() == OpCode::Close => break,
+                                                                        Some(_) => {}
+                                                                        None => break,
+                                                                    }
+                                                                }
+                                                            }
+                                                        }
+                                                    }
+                                                }
+                                                TestWsMode::PushFakePongsOnly => {
+                                                    let mut interval = tokio::time::interval(Duration::from_millis(12));
+                                                    let mut step = 0u8;
+                                                    loop {
+                                                        tokio::select! {
+                                                            biased;
+                                                            _ = shutdown.cancelled() => break,
+                                                            _ = interval.tick() => {
+                                                                let frame = match step % 4 {
+                                                                    0 => Frame::text("pong"),
+                                                                    1 => Frame::text("{\"channel\":\"pong\"}"),
+                                                                    2 => Frame::text("PONG"),
+                                                                    _ => Frame::pong(Bytes::from_static(b"unsolict")),
+                                                                };
+                                                                step = step.wrapping_add(1);
+                                                                if ws.send(frame).await.is_err() {
+                                                                    break;
+                                                                }
+                                                            }
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                        });
+                                        Ok::<_, std::io::Error>(resp.map(|_| EmptyBody))
+                                    }
+                                }),
+                            )
+                            .with_upgrades()
+                            .await;
+                    });
+                }
+            }
+        }
+    });
+
+    ProbeTestServer {
+        addr,
+        ws_conns,
+        head_count,
+        client_text_count,
+        head_fail,
+        shutdown,
+    }
+}
+
+#[tokio::test]
+async fn ws_pool_high_rate_stream_with_inactive_keepalive_measures_rfc6455_rtt() {
+    let rt = tokio::runtime::Handle::try_current().unwrap();
+    let srv = spawn_probe_test_server(
+        TestWsMode::HighRateAutoPong {
+            tick_interval: Duration::from_millis(5),
+        },
+        Duration::ZERO,
+    )
+    .await;
+
+    let (transport, _) = plaintext_transport(11);
+    let pool = WsConnectionPool::new(rt, Arc::clone(&transport), ReconnectPolicy::default())
+        .with_rtt_config(WsRttConfig {
+            initial_delay: Duration::ZERO,
+            probe_interval: Duration::from_millis(40),
+            jitter_pct: 0,
+            pong_timeout: Duration::from_millis(200),
+            ..WsRttConfig::market_default()
+        });
+    let mut metrics_rx = pool.subscribe_metrics();
+    let cancel = CancellationToken::new();
+
+    let session = pool
+        .get_or_connect(
+            WsConnKey {
+                venue: VenueId::Binance,
+                scope: SmolStr::new_static("spot"),
+                url: SmolStr::new(format!("ws://{}/ws", srv.addr)),
+                credential_generation: 1,
+            },
+            RouteKey::new_static("venue:binance"),
+            HeaderMap::new(),
+            Some(KeepaliveSpec {
+                interval: Duration::from_secs(60),
+                send_while_active: false,
+                payload: WsMessage::Text(SmolStr::new_static("ping")),
+            }),
+            &cancel,
+        )
+        .await
+        .unwrap();
+
+    let mut sub = session.subscribe(32, None, None).unwrap();
+    let mut ticks = 0u32;
+    while ticks < 3 {
+        if let Ok(Some(StreamEvent::Item(WsMessage::Text(t)))) =
+            tokio::time::timeout(Duration::from_millis(200), sub.stream_mut().recv()).await
+            && t.as_str() == "tick"
+        {
+            ticks += 1;
+        }
+    }
+
+    wait_watch(&mut metrics_rx, Duration::from_millis(500), |snap| {
+        snap.iter().any(|m| {
+            m.id == "binance:spot"
+                && m.kind == WsMetricKind::ActiveStream
+                && m.state == WsConnectionState::Connected
+                && m.rtt_ms.is_some_and(|ms| ms < 500)
+        })
+    })
+    .await;
+    assert_eq!(srv.client_text_count.load(Ordering::SeqCst), 0);
+
+    pool.close_all();
+    wait_watch(&mut metrics_rx, Duration::from_secs(2), |snap| {
+        snap.is_empty()
+    })
+    .await;
+    transport.lifecycle().cancel();
+}
+
+#[tokio::test]
+async fn ws_pool_json_or_text_pong_never_fakes_rtt() {
+    let rt = tokio::runtime::Handle::try_current().unwrap();
+    let srv = spawn_probe_test_server(TestWsMode::PushFakePongsOnly, Duration::ZERO).await;
+
+    let (transport, _) = plaintext_transport(11);
+    let pool = WsConnectionPool::new(rt, Arc::clone(&transport), ReconnectPolicy::default())
+        .with_rtt_config(WsRttConfig {
+            initial_delay: Duration::from_secs(60),
+            ..WsRttConfig::market_default()
+        });
+    let mut metrics_rx = pool.subscribe_metrics();
+    let cancel = CancellationToken::new();
+
+    let session = pool
+        .get_or_connect(
+            WsConnKey {
+                venue: VenueId::Hyperliquid,
+                scope: SmolStr::new_static("core-perp"),
+                url: SmolStr::new(format!("ws://{}/ws", srv.addr)),
+                credential_generation: 1,
+            },
+            RouteKey::new_static("venue:hyperliquid"),
+            HeaderMap::new(),
+            Some(KeepaliveSpec {
+                interval: Duration::from_millis(10),
+                send_while_active: true,
+                payload: WsMessage::Text(SmolStr::new_static("{\"method\":\"ping\"}")),
+            }),
+            &cancel,
+        )
+        .await
+        .unwrap();
+
+    let mut sub = session.subscribe(32, None, None).unwrap();
+    let mut saw_json_pong = false;
+    let mut saw_text_pong = false;
+    let mut saw_unsolicited_pong = false;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    while tokio::time::Instant::now() < deadline
+        && !(saw_json_pong && saw_text_pong && saw_unsolicited_pong)
+    {
+        if let Ok(Some(StreamEvent::Item(msg))) =
+            tokio::time::timeout(Duration::from_millis(200), sub.stream_mut().recv()).await
+        {
+            match msg {
+                WsMessage::Text(t) if t.as_str() == "{\"channel\":\"pong\"}" => {
+                    saw_json_pong = true;
+                }
+                WsMessage::Text(t) if t.as_str() == "pong" => saw_text_pong = true,
+                WsMessage::Pong(_) => saw_unsolicited_pong = true,
+                _ => {}
+            }
+        }
+    }
+    assert!(saw_json_pong);
+    assert!(saw_text_pong);
+    assert!(saw_unsolicited_pong);
+
+    let snap = metrics_rx.borrow_and_update().clone();
+    let metric = snap
+        .iter()
+        .find(|m| m.id == "hyperliquid:core-perp")
+        .expect("active stream metric");
+    assert_eq!(metric.kind, WsMetricKind::ActiveStream);
+    assert_eq!(metric.state, WsConnectionState::Connected);
+    assert_eq!(metric.rtt_ms, None);
+
+    pool.close_all();
+    wait_watch(&mut metrics_rx, Duration::from_secs(2), |snap| {
+        snap.is_empty()
+    })
+    .await;
+    transport.lifecycle().cancel();
+}
+
+#[tokio::test]
+async fn ws_pool_dropped_ping_while_streaming_falls_back_to_endpoint_prober() {
+    let rt = tokio::runtime::Handle::try_current().unwrap();
+    let srv = spawn_probe_test_server(
+        TestWsMode::DropPingWhileStreaming {
+            tick_interval: Duration::from_millis(8),
+        },
+        Duration::ZERO,
+    )
+    .await;
+    srv.head_fail.store(true, Ordering::Release);
+
+    let (transport, _) = plaintext_transport(11);
+    let pool = WsConnectionPool::new(rt, Arc::clone(&transport), ReconnectPolicy::default())
+        .with_rtt_config(WsRttConfig {
+            initial_delay: Duration::ZERO,
+            probe_interval: Duration::from_millis(30),
+            jitter_pct: 0,
+            pong_timeout: Duration::from_millis(45),
+            unsupported_threshold: 2,
+            stale_after: Duration::from_secs(10),
+            fallback_interval: Duration::from_millis(45),
+            strict_rfc6455_liveness: false,
+        });
+    let mut metrics_rx = pool.subscribe_metrics();
+    let cancel = CancellationToken::new();
+
+    let session = pool
+        .get_or_connect(
+            WsConnKey {
+                venue: VenueId::Okx,
+                scope: SmolStr::new_static("spot"),
+                url: SmolStr::new(format!("ws://{}/ws", srv.addr)),
+                credential_generation: 1,
+            },
+            RouteKey::new_static("venue:okx"),
+            HeaderMap::new(),
+            None,
+            &cancel,
+        )
+        .await
+        .unwrap();
+    let mut sub = session.subscribe(256, None, None).unwrap();
+
+    wait_cond(Duration::from_secs(3), || {
+        srv.head_count.load(Ordering::SeqCst) >= 1
+    })
+    .await;
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    assert_eq!(
+        metrics_rx
+            .borrow_and_update()
+            .iter()
+            .find(|m| m.id == "okx:spot")
+            .and_then(|m| m.rtt_ms),
+        None
+    );
+
+    srv.head_fail.store(false, Ordering::Release);
+    wait_watch(&mut metrics_rx, Duration::from_secs(3), |snap| {
+        snap.iter().any(|m| {
+            m.id == "okx:spot"
+                && m.kind == WsMetricKind::ActiveStream
+                && m.state == WsConnectionState::Connected
+                && m.rtt_ms.is_some()
+        })
+    })
+    .await;
+    assert_eq!(srv.ws_conns.load(Ordering::SeqCst), 1);
+    assert!(srv.head_count.load(Ordering::SeqCst) >= 2);
+
+    let mut ticks = 0u32;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    while ticks < 5 && tokio::time::Instant::now() < deadline {
+        if let Ok(Some(ev)) =
+            tokio::time::timeout(Duration::from_millis(100), sub.stream_mut().recv()).await
+        {
+            assert_ne!(ev, StreamEvent::GapDetected);
+            if matches!(ev, StreamEvent::Item(WsMessage::Text(ref t)) if t.as_str() == "tick") {
+                ticks += 1;
+            }
+        }
+    }
+    assert_eq!(ticks, 5);
+
+    pool.close_all();
+    wait_watch(&mut metrics_rx, Duration::from_secs(2), |snap| {
+        snap.is_empty()
+    })
+    .await;
+    transport.lifecycle().cancel();
+}
+
+#[tokio::test]
+async fn ws_pool_half_open_silent_disconnect_after_first_pong_triggers_reconnect() {
+    let rt = tokio::runtime::Handle::try_current().unwrap();
+    let srv = spawn_probe_test_server(TestWsMode::PongOnceThenSilent, Duration::ZERO).await;
+
+    let (transport, _) = plaintext_transport(11);
+    let pool = WsConnectionPool::new(
+        rt,
+        Arc::clone(&transport),
+        ReconnectPolicy {
+            initial_delay: Duration::from_millis(15),
+            max_delay: Duration::from_millis(30),
+            max_attempts: Some(3),
+        },
+    )
+    .with_rtt_config(WsRttConfig {
+        initial_delay: Duration::ZERO,
+        probe_interval: Duration::from_millis(35),
+        jitter_pct: 0,
+        pong_timeout: Duration::from_millis(70),
+        unsupported_threshold: 2,
+        stale_after: Duration::from_secs(10),
+        fallback_interval: Duration::from_millis(50),
+        strict_rfc6455_liveness: false,
+    });
+    let mut metrics_rx = pool.subscribe_metrics();
+    let cancel = CancellationToken::new();
+
+    let session = pool
+        .get_or_connect(
+            WsConnKey {
+                venue: VenueId::Polymarket,
+                scope: SmolStr::new_static("predict"),
+                url: SmolStr::new(format!("ws://{}/ws", srv.addr)),
+                credential_generation: 1,
+            },
+            RouteKey::new_static("venue:polymarket"),
+            HeaderMap::new(),
+            None,
+            &cancel,
+        )
+        .await
+        .unwrap();
+    let mut sub = session.subscribe(16, None, None).unwrap();
+
+    wait_watch(&mut metrics_rx, Duration::from_secs(2), |snap| {
+        snap.iter().any(|m| {
+            m.id == "polymarket:predict"
+                && m.state == WsConnectionState::Connected
+                && m.rtt_ms.is_some()
+        })
+    })
+    .await;
+
+    let mut saw_gap = false;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+    while tokio::time::Instant::now() < deadline {
+        if let Ok(Some(StreamEvent::GapDetected)) =
+            tokio::time::timeout(Duration::from_millis(200), sub.stream_mut().recv()).await
+        {
+            saw_gap = true;
+            break;
+        }
+    }
+    assert!(saw_gap);
+
+    wait_watch(&mut metrics_rx, Duration::from_secs(2), |snap| {
+        snap.iter().any(|m| {
+            m.id == "polymarket:predict"
+                && m.state == WsConnectionState::Connected
+                && m.rtt_ms.is_some()
+        })
+    })
+    .await;
+    assert!(srv.ws_conns.load(Ordering::SeqCst) >= 2);
+
+    pool.close_all();
+    wait_watch(&mut metrics_rx, Duration::from_secs(2), |snap| {
+        snap.is_empty()
+    })
+    .await;
+    transport.lifecycle().cancel();
+}
+
+struct DefaultProbeStub;
+
+impl VenueAdapter for DefaultProbeStub {
+    fn venue_id(&self) -> VenueId {
+        VenueId::Polymarket
+    }
+
+    fn load_catalog<'a>(
+        &'a self,
+        _ctx: &'a VenueContext,
+        _cancel: &'a CancellationToken,
+    ) -> BoxFuture<'a, Result<LoadedCatalog, MarketError>> {
+        Box::pin(async { Ok(LoadedCatalog::default()) })
+    }
+
+    fn disconnect(&self) {}
+
+    fn supported_timeframes(&self, _route: &VenueRoute) -> Result<Vec<TimeFrame>, MarketError> {
+        Ok(Vec::new())
+    }
+
+    fn supported_adjustments(&self, _route: &VenueRoute) -> Result<Vec<Adjustment>, MarketError> {
+        Ok(Vec::new())
+    }
+
+    fn order_book_depth(&self, _route: &VenueRoute) -> Result<u16, MarketError> {
+        Ok(0)
+    }
+
+    fn market_feed(&self) -> Option<&dyn MarketFeedAdapter> {
+        None
+    }
+
+    fn perp_stats(&self) -> Option<&dyn PerpStatsAdapter> {
+        None
+    }
+
+    fn prediction_feed(&self) -> Option<&dyn PredictionAdapter> {
+        None
+    }
+
+    fn hyperliquid_wallet(&self) -> Option<&dyn HyperliquidWalletAdapter> {
+        None
+    }
+}
+
+#[tokio::test]
+async fn market_hub_idle_probe_full_lifecycle() {
+    let rt = tokio::runtime::Handle::try_current().unwrap();
+    let srv = spawn_probe_test_server(
+        TestWsMode::HighRateAutoPong {
+            tick_interval: Duration::from_secs(60),
+        },
+        Duration::ZERO,
+    )
+    .await;
+    let slow_srv = spawn_probe_test_server(
+        TestWsMode::HighRateAutoPong {
+            tick_interval: Duration::from_secs(60),
+        },
+        Duration::from_secs(5),
+    )
+    .await;
+
+    let (transport, sys) = plaintext_transport(1);
+    let (venues_tx, venues_rx) = watch::channel(Arc::new(VenuesSnapshot {
+        settings: VenueSettings::default(),
+        generation: 1,
+    }));
+    let secrets: Arc<dyn config::secret::SecretStore> = Arc::new(InMemorySecretStore::new());
+
+    let binance = Arc::new(FullStubAdapter::new(VenueId::Binance, true));
+    *binance.probe_target.lock() = Some(VenueProbeTarget {
+        route_key: RouteKey::new_static("venue:binance"),
+        url: Url::parse(&format!("ws://{}/ws", srv.addr)).unwrap(),
+        label: SmolStr::new_static("Binance"),
+        short_label: SmolStr::new_static("BN"),
+    });
+    let okx = Arc::new(FullStubAdapter::new(VenueId::Okx, true));
+
+    let hub = MarketHub::new(
+        rt,
+        Arc::clone(&transport),
+        venues_rx,
+        secrets,
+        vec![binance.clone(), okx],
+        ReconnectPolicy::default(),
+    );
+    assert_eq!(DefaultProbeStub.probe_target(hub.context()), None);
+    let mut metrics_rx = hub.subscribe_ws_metrics();
+
+    hub.load(VenueId::Binance).await.unwrap();
+    hub.load(VenueId::Okx).await.unwrap();
+
+    wait_watch(&mut metrics_rx, Duration::from_secs(3), |snap| {
+        snap.iter().any(|m| {
+            m.id == "binance:probe"
+                && m.kind == WsMetricKind::IdleProbe
+                && m.state == WsConnectionState::Connected
+                && m.rtt_ms.is_some()
+        })
+    })
+    .await;
+    assert_eq!(srv.head_count.load(Ordering::SeqCst), 1);
+    assert!(!metrics_rx.borrow().iter().any(|m| m.id == "okx:probe"));
+
+    let existing_probe = metrics_rx
+        .borrow()
+        .iter()
+        .find(|m| m.id == "binance:probe")
+        .unwrap()
+        .clone();
+    hub.ws_pool().upsert_idle_probe_metric(
+        VenueId::Binance,
+        WsConnectionMetrics {
+            updated_at: UnixMillis::ZERO,
+            ..existing_probe
+        },
+    );
+    assert!(!metrics_rx.has_changed().unwrap());
+
+    hub.probe_idle_venues();
+    tokio::time::sleep(Duration::from_millis(40)).await;
+    assert_eq!(srv.head_count.load(Ordering::SeqCst), 1);
+
+    assert!(!hub.ws_pool().has_active_venue_ws(VenueId::Binance));
+    let ws_cancel = CancellationToken::new();
+    let s1 = hub
+        .ws_pool()
+        .get_or_connect(
+            WsConnKey {
+                venue: VenueId::Binance,
+                scope: SmolStr::new_static("spot"),
+                url: SmolStr::new(format!("ws://{}/ws", srv.addr)),
+                credential_generation: 1,
+            },
+            RouteKey::new_static("venue:binance"),
+            HeaderMap::new(),
+            None,
+            &ws_cancel,
+        )
+        .await
+        .unwrap();
+    assert!(hub.ws_pool().has_active_venue_ws(VenueId::Binance));
+
+    wait_watch(&mut metrics_rx, Duration::from_secs(3), |snap| {
+        snap.iter()
+            .any(|m| m.id == "binance:spot" && m.kind == WsMetricKind::ActiveStream)
+            && !snap.iter().any(|m| m.id == "binance:probe")
+    })
+    .await;
+
+    hub.probe_idle_venues();
+    tokio::time::sleep(Duration::from_millis(40)).await;
+    assert_eq!(srv.head_count.load(Ordering::SeqCst), 1);
+
+    hub.ws_pool().upsert_external_metric(WsConnectionMetrics {
+        id: SmolStr::new_static("longbridge:us"),
+        label: SmolStr::new_static("Longbridge"),
+        short_label: SmolStr::new_static("LB"),
+        scope: SmolStr::new_static("us"),
+        kind: WsMetricKind::ActiveStream,
+        state: WsConnectionState::Connected,
+        rtt_ms: Some(8),
+        updated_at: UnixMillis::now(),
+    });
+    assert!(hub.ws_pool().has_active_venue_ws(VenueId::Longbridge));
+    hub.ws_pool().remove_external_metric("longbridge:us");
+    assert!(!hub.ws_pool().has_active_venue_ws(VenueId::Longbridge));
+
+    s1.close();
+    wait_watch(&mut metrics_rx, Duration::from_secs(3), |snap| {
+        !snap.iter().any(|m| m.id == "binance:spot")
+            && snap
+                .iter()
+                .any(|m| m.id == "binance:probe" && m.kind == WsMetricKind::IdleProbe)
+    })
+    .await;
+
+    hub.probe_idle_venues();
+    tokio::time::sleep(Duration::from_millis(40)).await;
+    assert_eq!(srv.head_count.load(Ordering::SeqCst), 1);
+
+    sys.0.store(2, Ordering::Relaxed);
+    let _ = transport.router().update_table(ProxyTable::default());
+    wait_cond(Duration::from_secs(3), || {
+        srv.head_count.load(Ordering::SeqCst) == 2
+    })
+    .await;
+    wait_watch(&mut metrics_rx, Duration::from_secs(3), |snap| {
+        snap.iter().any(|m| m.id == "binance:probe")
+    })
+    .await;
+
+    venues_tx
+        .send(Arc::new(VenuesSnapshot {
+            settings: VenueSettings::default(),
+            generation: 2,
+        }))
+        .unwrap();
+    wait_cond(Duration::from_secs(3), || {
+        srv.head_count.load(Ordering::SeqCst) == 3
+    })
+    .await;
+    wait_watch(&mut metrics_rx, Duration::from_secs(3), |snap| {
+        snap.iter().any(|m| m.id == "binance:probe")
+    })
+    .await;
+
+    let s2 = hub
+        .ws_pool()
+        .get_or_connect(
+            WsConnKey {
+                venue: VenueId::Binance,
+                scope: SmolStr::new_static("spot"),
+                url: SmolStr::new(format!("ws://{}/ws", srv.addr)),
+                credential_generation: 1,
+            },
+            RouteKey::new_static("venue:binance"),
+            HeaderMap::new(),
+            None,
+            &ws_cancel,
+        )
+        .await
+        .unwrap();
+    wait_watch(&mut metrics_rx, Duration::from_secs(3), |snap| {
+        snap.iter().any(|m| m.id == "binance:spot") && !snap.iter().any(|m| m.id == "binance:probe")
+    })
+    .await;
+
+    sys.0.store(3, Ordering::Relaxed);
+    let _ = transport.router().update_table(ProxyTable::default());
+    wait_cond(Duration::from_secs(3), || {
+        s2.is_closed() && srv.head_count.load(Ordering::SeqCst) == 4
+    })
+    .await;
+    wait_watch(&mut metrics_rx, Duration::from_secs(3), |snap| {
+        snap.iter().any(|m| m.id == "binance:probe") && !snap.iter().any(|m| m.id == "binance:spot")
+    })
+    .await;
+
+    *binance.probe_target.lock() = Some(VenueProbeTarget {
+        route_key: RouteKey::new_static("venue:binance"),
+        url: Url::parse(&format!("ws://{}/ws", slow_srv.addr)).unwrap(),
+        label: SmolStr::new_static("Binance"),
+        short_label: SmolStr::new_static("BN"),
+    });
+    venues_tx
+        .send(Arc::new(VenuesSnapshot {
+            settings: VenueSettings::default(),
+            generation: 3,
+        }))
+        .unwrap();
+    wait_cond(Duration::from_secs(3), || {
+        slow_srv.head_count.load(Ordering::SeqCst) >= 1
+    })
+    .await;
+
+    let t0 = std::time::Instant::now();
+    hub.disconnect(VenueId::Binance).await;
+    let disconnect_elapsed = t0.elapsed();
+    assert!(disconnect_elapsed < Duration::from_millis(50));
+    assert!(!hub.is_loaded(VenueId::Binance));
+    assert!(
+        !metrics_rx
+            .borrow_and_update()
+            .iter()
+            .any(|m| m.id.starts_with("binance:"))
+    );
+
+    hub.probe_idle_venues();
+    tokio::time::sleep(Duration::from_millis(30)).await;
+    assert!(
+        !metrics_rx
+            .borrow_and_update()
+            .iter()
+            .any(|m| m.id.starts_with("binance:"))
+    );
+
+    transport.lifecycle().cancel();
+}
+
+#[tokio::test]
+async fn ws_pool_failed_or_cancelled_get_or_connect_does_not_suppress_idle_probe_or_overcount_sessions()
+ {
+    let rt = tokio::runtime::Handle::try_current().unwrap();
+    let srv = spawn_probe_test_server(
+        TestWsMode::HighRateAutoPong {
+            tick_interval: Duration::from_secs(60),
+        },
+        Duration::ZERO,
+    )
+    .await;
+
+    let (transport, _) = plaintext_transport(1);
+    let (_venues_tx, venues_rx) = watch::channel(Arc::new(VenuesSnapshot {
+        settings: VenueSettings::default(),
+        generation: 1,
+    }));
+    let secrets: Arc<dyn config::secret::SecretStore> = Arc::new(InMemorySecretStore::new());
+
+    let binance = Arc::new(FullStubAdapter::new(VenueId::Binance, true));
+    *binance.probe_target.lock() = Some(VenueProbeTarget {
+        route_key: RouteKey::new_static("venue:binance"),
+        url: Url::parse(&format!("ws://{}/ws", srv.addr)).unwrap(),
+        label: SmolStr::new_static("Binance"),
+        short_label: SmolStr::new_static("BN"),
+    });
+
+    let hub = MarketHub::new(
+        rt.clone(),
+        Arc::clone(&transport),
+        venues_rx,
+        secrets,
+        vec![binance],
+        ReconnectPolicy::default(),
+    );
+    let mut metrics_rx = hub.subscribe_ws_metrics();
+
+    let closed_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let closed_addr = closed_listener.local_addr().unwrap();
+    drop(closed_listener);
+
+    let failed_res = hub
+        .ws_pool()
+        .get_or_connect(
+            WsConnKey {
+                venue: VenueId::Binance,
+                scope: SmolStr::new_static("spot"),
+                url: SmolStr::new(format!("ws://{closed_addr}/ws")),
+                credential_generation: 1,
+            },
+            RouteKey::new_static("venue:binance"),
+            HeaderMap::new(),
+            None,
+            &CancellationToken::new(),
+        )
+        .await;
+    assert!(failed_res.is_err());
+    assert!(!hub.ws_pool().has_active_venue_ws(VenueId::Binance));
+    assert_eq!(hub.ws_pool().active_sessions(), 0);
+
+    let silent_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let silent_addr = silent_listener.local_addr().unwrap();
+    let accept_task = rt.spawn(async move {
+        let _conn = silent_listener.accept().await;
+        tokio::time::sleep(Duration::from_secs(2)).await;
+    });
+    let cancel_dial = CancellationToken::new();
+    let cancel_trigger = cancel_dial.clone();
+    rt.spawn(async move {
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        cancel_trigger.cancel();
+    });
+    let cancelled_res = hub
+        .ws_pool()
+        .get_or_connect(
+            WsConnKey {
+                venue: VenueId::Binance,
+                scope: SmolStr::new_static("usd-m-perp"),
+                url: SmolStr::new(format!("ws://{silent_addr}/ws")),
+                credential_generation: 1,
+            },
+            RouteKey::new_static("venue:binance"),
+            HeaderMap::new(),
+            None,
+            &cancel_dial,
+        )
+        .await;
+    assert_eq!(cancelled_res.err(), Some(MarketError::Cancelled));
+    assert!(!hub.ws_pool().has_active_venue_ws(VenueId::Binance));
+    assert_eq!(hub.ws_pool().active_sessions(), 0);
+    accept_task.abort();
+
+    hub.load(VenueId::Binance).await.unwrap();
+    wait_watch(&mut metrics_rx, Duration::from_secs(3), |snap| {
+        snap.iter().any(|m| {
+            m.id == "binance:probe"
+                && m.kind == WsMetricKind::IdleProbe
+                && m.state == WsConnectionState::Connected
+                && m.rtt_ms.is_some()
+        })
+    })
+    .await;
+    assert!(srv.head_count.load(Ordering::SeqCst) >= 1);
 
     transport.lifecycle().cancel();
 }

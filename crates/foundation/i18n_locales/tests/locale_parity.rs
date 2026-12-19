@@ -255,6 +255,7 @@ fn embedded_locales_have_complete_key_and_placeholder_parity() {
         "shell.connection_center.configure_credentials",
         "shell.connection_center.open_network_settings",
         "shell.connection_center.open_venue_settings",
+        "shell.connection_center.probe_scope",
         "shell.connection_center.status_connected",
         "shell.connection_center.status_connecting",
         "shell.connection_center.status_disconnected",
@@ -287,6 +288,18 @@ fn embedded_locales_have_complete_key_and_placeholder_parity() {
         }
     }
 
+    assert_eq!(
+        catalog
+            .try_text(Locale::En, "shell.connection_center.probe_scope")
+            .as_deref(),
+        Some("Probe")
+    );
+    assert_eq!(
+        catalog
+            .try_text(Locale::ZhCn, "shell.connection_center.probe_scope")
+            .as_deref(),
+        Some("探测")
+    );
     assert_eq!(
         catalog
             .try_format(

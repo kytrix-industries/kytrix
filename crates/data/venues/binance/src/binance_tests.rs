@@ -32,7 +32,7 @@ use market_model::{
     venue::{BINANCE_SPOT, BINANCE_USD_M_PERP, CapabilityId, VenueId, VenueRoute},
 };
 use market_runtime::{
-    adapter::{MarketFeedAdapter, PerpStatsAdapter, VenueAdapter, VenueContext},
+    adapter::{MarketFeedAdapter, PerpStatsAdapter, VenueAdapter, VenueContext, VenueProbeTarget},
     ws_pool::{ReconnectPolicy, WsConnectionPool},
 };
 use parking_lot::RwLock;
@@ -49,15 +49,16 @@ use transport::{
     hub::{TransportHub, TransportPolicy},
     ws::WsMessage,
 };
+use url::Url;
 use yawc::frame::{Frame, OpCode};
 
 use crate::{
     adapter::BinanceAdapter,
     dto::{KlineRowDto, RestTickerDto},
     endpoints::{
-        BinanceEndpoints, BinanceScope, CatalogIndex, WsChannelKind, binance_interval,
-        depth_request_limit, lowercase_symbol, normalize_cold_start_symbol, resolve_http_origin,
-        resolve_listing, resolve_ws_endpoint,
+        BINANCE_ROUTE_KEY, BinanceEndpoints, BinanceScope, CatalogIndex, WsChannelKind,
+        binance_interval, depth_request_limit, lowercase_symbol, normalize_cold_start_symbol,
+        resolve_http_origin, resolve_listing, resolve_ws_endpoint,
     },
     http::{
         map_http_error, map_transport_error, parse_levels, parse_opt_non_negative,
@@ -2732,4 +2733,62 @@ async fn disconnect_clears_catalog_and_resets_ws_id_without_blocking() {
         adapter.all_tickers(&ctx, spot_route()).await.unwrap().len(),
         1
     );
+}
+
+#[tokio::test]
+async fn probe_target_resolves_configured_and_override_endpoints() {
+    let default_adapter = BinanceAdapter::new();
+    let ctx_9443 = make_ctx(
+        VenueSettings {
+            binance_spot_ws: BinanceSpotWsOrigin::Port9443,
+            ..VenueSettings::default()
+        },
+        fast_reconnect(),
+    );
+    assert_eq!(
+        default_adapter.probe_target(&ctx_9443),
+        Some(VenueProbeTarget {
+            route_key: BINANCE_ROUTE_KEY,
+            url: Url::parse("wss://stream.binance.com:9443").unwrap(),
+            label: SmolStr::new_static("Binance"),
+            short_label: SmolStr::new_static("BN"),
+        })
+    );
+
+    let ctx_443 = make_ctx(
+        VenueSettings {
+            binance_spot_ws: BinanceSpotWsOrigin::Port443,
+            ..VenueSettings::default()
+        },
+        fast_reconnect(),
+    );
+    assert_eq!(
+        default_adapter.probe_target(&ctx_443),
+        Some(VenueProbeTarget {
+            route_key: BINANCE_ROUTE_KEY,
+            url: Url::parse("wss://stream.binance.com:443").unwrap(),
+            label: SmolStr::new_static("Binance"),
+            short_label: SmolStr::new_static("BN"),
+        })
+    );
+
+    let override_adapter = BinanceAdapter::with_endpoints(BinanceEndpoints {
+        spot_ws: SmolStr::new_static("ws://127.0.0.1:9001"),
+        ..BinanceEndpoints::default()
+    });
+    assert_eq!(
+        override_adapter.probe_target(&ctx_9443),
+        Some(VenueProbeTarget {
+            route_key: BINANCE_ROUTE_KEY,
+            url: Url::parse("ws://127.0.0.1:9001").unwrap(),
+            label: SmolStr::new_static("Binance"),
+            short_label: SmolStr::new_static("BN"),
+        })
+    );
+
+    let bad_adapter = BinanceAdapter::with_endpoints(BinanceEndpoints {
+        spot_ws: SmolStr::new_static("not a url"),
+        ..BinanceEndpoints::default()
+    });
+    assert_eq!(bad_adapter.probe_target(&ctx_9443), None);
 }

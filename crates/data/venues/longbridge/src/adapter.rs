@@ -34,7 +34,7 @@ use market_model::{
 use market_runtime::{
     adapter::{
         HyperliquidWalletAdapter, LoadedCatalog, MarketFeedAdapter, PerpStatsAdapter,
-        PredictionAdapter, VenueAdapter, VenueContext,
+        PredictionAdapter, VenueAdapter, VenueContext, VenueProbeTarget,
     },
     ws_pool::WsConnectionPool,
 };
@@ -42,6 +42,7 @@ use prost::Message;
 use smol_str::SmolStr;
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
+use url::Url;
 
 use crate::{
     candle_synth::{
@@ -50,7 +51,9 @@ use crate::{
     },
     catalog::fetch_us_catalog,
     credentials::load_credentials,
-    endpoints::{LongbridgeEndpoints, normalize_us_listing_symbol, validate_us_route},
+    endpoints::{
+        LongbridgeEndpoints, longbridge_route_key, normalize_us_listing_symbol, validate_us_route,
+    },
     session::{LONGBRIDGE_METRIC_ID, PushSubGuard, QuoteSession},
 };
 
@@ -294,6 +297,16 @@ impl LongbridgeAdapter {
 impl VenueAdapter for LongbridgeAdapter {
     fn venue_id(&self) -> VenueId {
         VenueId::Longbridge
+    }
+
+    fn probe_target(&self, ctx: &VenueContext) -> Option<VenueProbeTarget> {
+        let url = Url::parse(self.resolve_endpoints(ctx).ws_origin.as_str()).ok()?;
+        Some(VenueProbeTarget {
+            route_key: longbridge_route_key(),
+            url,
+            label: SmolStr::new_static("Longbridge"),
+            short_label: SmolStr::new_static("LB"),
+        })
     }
 
     fn load_catalog<'a>(

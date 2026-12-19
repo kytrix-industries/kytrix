@@ -6,7 +6,7 @@ use data_core::{
     download::BoxFuture,
     stream::{StreamCloseReason, StreamProducer, StreamState},
     time::UnixMillis,
-    ws_metrics::{WsConnectionMetrics, WsConnectionState},
+    ws_metrics::{WsConnectionMetrics, WsConnectionState, WsMetricKind},
 };
 use http::{HeaderMap, HeaderName, HeaderValue, header::AUTHORIZATION};
 use kytrix_model::{
@@ -19,7 +19,7 @@ use kytrix_model::{
     session::{AuthSessionState, SessionEntitlements},
 };
 use kytrix_proto as proto;
-use rand::{Rng, RngExt};
+use rand::Rng;
 use smol_str::SmolStr;
 use tokio::{
     runtime::Handle,
@@ -31,6 +31,7 @@ use transport::{
     error::TransportError,
     hub::TransportHub,
     proxy::router::{ProxyTable, ResolvedProxy},
+    rtt::{WsRttAction, WsRttConfig, WsRttProber},
     ws::{WsMessage, WsStream},
 };
 use zeroize::Zeroizing;
@@ -221,8 +222,7 @@ struct LiveConnection {
     stream: Box<dyn WsSocket>,
     user_id: SmolStr,
     route_proxy: ResolvedProxy,
-    next_ping_at: Instant,
-    pending_ping: Option<(Bytes, Instant, Instant)>,
+    rtt_prober: WsRttProber,
     idle_deadline: Option<Instant>,
     active_topics: AHashSet<SubscriptionTopic>,
     pending_reauth: Option<PendingReauth>,
@@ -624,6 +624,7 @@ impl SessionActor {
             label: SmolStr::new_static("Kytrix Cloud"),
             short_label: SmolStr::new_static("KX"),
             scope: SmolStr::new_static("Intel"),
+            kind: WsMetricKind::ActiveStream,
             state: conn_state,
             rtt_ms,
             updated_at: UnixMillis::now(),
@@ -687,13 +688,16 @@ impl SessionActor {
         let _ = self.session_rx.borrow_and_update();
         let _ = self.proxy_rx.borrow_and_update();
 
-        let next_ping_at = Instant::now() + sample_ping_interval(&self.config);
+        let rtt_prober = WsRttProber::new(
+            WsRttConfig::strict_cloud(self.config.ping_interval, self.config.pong_timeout),
+            rand::rng().next_u64(),
+            std::time::Instant::now(),
+        );
         self.ws = Some(LiveConnection {
             stream,
             user_id,
             route_proxy,
-            next_ping_at,
-            pending_ping: None,
+            rtt_prober,
             idle_deadline: None,
             active_topics: AHashSet::new(),
             pending_reauth: None,
@@ -847,23 +851,25 @@ impl SessionActor {
     async fn handle_ws_recv(&mut self, frame: Result<Option<WsMessage>, TransportError>) {
         match frame {
             Ok(Some(WsMessage::Binary(bytes))) => {
+                if let Some(ws) = &mut self.ws {
+                    ws.rtt_prober.on_non_pong_frame();
+                }
                 self.handle_binary_frame(&bytes).await;
             }
             Ok(Some(WsMessage::Pong(payload))) => {
-                let mut measured_rtt: Option<u32> = None;
-                let ws = self.ws.as_mut().expect("ws active during recv");
-                if let Some((expected, sent_at, _)) = &ws.pending_ping
-                    && *expected == payload
-                {
-                    measured_rtt = Some(sent_at.elapsed().as_millis().min(u32::MAX as u128) as u32);
-                    ws.pending_ping = None;
-                    ws.next_ping_at = Instant::now() + sample_ping_interval(&self.config);
-                }
-                if let Some(rtt) = measured_rtt {
-                    self.publish_ws_metrics(Some((WsConnectionState::Connected, Some(rtt))));
+                let update = {
+                    let ws = self.ws.as_mut().expect("ws active during recv");
+                    ws.rtt_prober.on_pong(&payload, std::time::Instant::now())
+                };
+                if update.changed {
+                    self.publish_ws_metrics(Some((WsConnectionState::Connected, update.rtt_ms)));
                 }
             }
-            Ok(Some(WsMessage::Ping(_))) => {}
+            Ok(Some(WsMessage::Ping(_))) => {
+                if let Some(ws) = &mut self.ws {
+                    ws.rtt_prober.on_non_pong_frame();
+                }
+            }
             Ok(Some(WsMessage::Text(_))) => {
                 self.handle_transient_disconnect(MutationUnknown::Protocol)
                     .await;
@@ -1206,10 +1212,8 @@ impl SessionActor {
             if let Some(idle) = ws.idle_deadline {
                 consider(idle);
             }
-            if let Some((_, _, pong_deadline)) = &ws.pending_ping {
-                consider(*pong_deadline);
-            } else {
-                consider(ws.next_ping_at);
+            if let Some(rtt_deadline) = ws.rtt_prober.next_deadline() {
+                consider(Instant::from_std(rtt_deadline));
             }
             if let Some(reauth) = &ws.pending_reauth {
                 consider(reauth.deadline);
@@ -1274,37 +1278,40 @@ impl SessionActor {
             return;
         }
 
-        let pong_expired = self
+        while let Some((action, update)) = self
             .ws
-            .as_ref()
-            .and_then(|ws| ws.pending_ping.as_ref().map(|(_, _, d)| *d))
-            .is_some_and(|d| d <= now);
-        if pong_expired {
-            self.handle_transient_disconnect(MutationUnknown::Timeout)
-                .await;
-            return;
-        }
-
-        let need_ping = self
-            .ws
-            .as_ref()
-            .is_some_and(|ws| ws.pending_ping.is_none() && ws.next_ping_at <= now);
-        if need_ping {
-            let mut raw = [0u8; 8];
-            rand::rng().fill_bytes(&mut raw);
-            let payload = Bytes::copy_from_slice(&raw);
-            let ws = self.ws.as_mut().expect("ws present for ping");
-            if ws
-                .stream
-                .send_ping(payload.clone(), &self.shutdown)
-                .await
-                .is_ok()
-            {
-                ws.pending_ping = Some((payload, now, now + self.config.pong_timeout));
-            } else {
-                self.handle_transient_disconnect(MutationUnknown::Write)
-                    .await;
-                return;
+            .as_mut()
+            .map(|ws| ws.rtt_prober.poll_action(now.into_std()))
+        {
+            if update.changed {
+                self.publish_ws_metrics(Some((WsConnectionState::Connected, update.rtt_ms)));
+            }
+            match action {
+                WsRttAction::SendPing(token) => {
+                    let sent = self
+                        .ws
+                        .as_mut()
+                        .expect("ws present for ping")
+                        .stream
+                        .send_ping(Bytes::copy_from_slice(&token), &self.shutdown)
+                        .await;
+                    if sent.is_ok() {
+                        if let Some(ws) = self.ws.as_mut() {
+                            ws.rtt_prober
+                                .mark_ping_sent(token, std::time::Instant::now());
+                        }
+                    } else {
+                        self.handle_transient_disconnect(MutationUnknown::Write)
+                            .await;
+                        return;
+                    }
+                }
+                WsRttAction::DeadConnection => {
+                    self.handle_transient_disconnect(MutationUnknown::Timeout)
+                        .await;
+                    return;
+                }
+                WsRttAction::None | WsRttAction::TriggerFallbackProbe => break,
             }
         }
 
@@ -1379,16 +1386,6 @@ async fn wait_timer(sleep: std::pin::Pin<&mut Option<tokio::time::Sleep>>) {
         .as_pin_mut()
         .expect("guarded by next_deadline.is_some()")
         .await;
-}
-
-pub(crate) fn sample_ping_interval(config: &KytrixClientConfig) -> Duration {
-    if config.ping_interval_max <= config.ping_interval_min {
-        return config.ping_interval_min;
-    }
-    let min_ms = config.ping_interval_min.as_millis() as u64;
-    let max_ms = config.ping_interval_max.as_millis() as u64;
-    let chosen = rand::rng().random_range(min_ms..=max_ms);
-    Duration::from_millis(chosen)
 }
 
 pub(crate) fn compute_reconnect_delay(config: &KytrixClientConfig, attempt: u32) -> Duration {

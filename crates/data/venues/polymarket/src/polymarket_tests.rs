@@ -36,7 +36,7 @@ use market_model::{
     venue::{CapabilityId, POLYMARKET_PREDICT, VenueId, VenueRoute},
 };
 use market_runtime::{
-    adapter::{PredictionAdapter, VenueAdapter, VenueContext},
+    adapter::{PredictionAdapter, VenueAdapter, VenueContext, VenueProbeTarget},
     hub::MarketHub,
     ws_pool::{ReconnectPolicy, WsConnectionPool},
 };
@@ -52,8 +52,10 @@ use tokio_util::sync::CancellationToken;
 use transport::{
     error::TransportError,
     hub::{TransportHub, TransportPolicy},
+    proxy::router::RouteKey,
     ws::WsMessage,
 };
+use url::Url;
 use yawc::frame::{Frame, OpCode};
 
 use crate::{
@@ -212,7 +214,6 @@ async fn spawn_ws_server(state: Arc<WsServerState>) -> SocketAddr {
             let st = Arc::clone(&state);
             let rt_inner = tokio::runtime::Handle::try_current().unwrap();
             rt_inner.spawn(async move {
-                let conn_idx = st.connections.fetch_add(1, Ordering::SeqCst);
                 let io = TokioIo::new(stream);
                 let _ = http1::Builder::new()
                     .serve_connection(
@@ -220,6 +221,17 @@ async fn spawn_ws_server(state: Arc<WsServerState>) -> SocketAddr {
                         service_fn(move |mut req: Request<Incoming>| {
                             let st = Arc::clone(&st);
                             async move {
+                                if req.method() == http::Method::HEAD
+                                    || !req.headers().contains_key(http::header::SEC_WEBSOCKET_KEY)
+                                {
+                                    return Ok::<_, hyper::Error>(
+                                        Response::builder()
+                                            .status(StatusCode::OK)
+                                            .body(String::new())
+                                            .unwrap(),
+                                    );
+                                }
+                                let conn_idx = st.connections.fetch_add(1, Ordering::SeqCst);
                                 let (resp, fut) = yawc::WebSocket::upgrade(&mut req).unwrap();
                                 let rt_ws = tokio::runtime::Handle::try_current().unwrap();
                                 rt_ws.spawn(async move {
@@ -258,6 +270,11 @@ async fn spawn_ws_server(state: Arc<WsServerState>) -> SocketAddr {
                                                                 [],
                                                             ))
                                                             .await;
+                                                        while let Some(next) = ws.next().await {
+                                                            if next.opcode() == OpCode::Close {
+                                                                break;
+                                                            }
+                                                        }
                                                         break;
                                                     }
                                                 }
@@ -267,7 +284,7 @@ async fn spawn_ws_server(state: Arc<WsServerState>) -> SocketAddr {
                                         }
                                     }
                                 });
-                                Ok::<_, hyper::Error>(resp)
+                                Ok::<_, hyper::Error>(resp.map(|_| String::new()))
                             }
                         }),
                     )
@@ -294,7 +311,7 @@ fn endpoints_adapter_capabilities_and_categories() {
     assert!(adapter.prediction_feed().is_some());
     assert!(adapter.hyperliquid_wallet().is_none());
 
-    let hb = adapter.heartbeat_spec();
+    let hb = adapter.keepalive_spec();
     assert_eq!(hb.interval, Duration::from_secs(10));
     assert!(hb.send_while_active);
     assert_eq!(hb.payload, WsMessage::Text(SmolStr::new_static("PING")));
@@ -363,6 +380,38 @@ fn endpoints_adapter_capabilities_and_categories() {
     let tag_unknown: GammaTagDto = serde_json::from_str(r#"{"id":"999","slug":"misc"}"#).unwrap();
     assert_eq!(classify_tags(&[tag_unknown]).key.as_str(), "other");
     assert_eq!(classify_tags(&[]).key.as_str(), "other");
+}
+
+#[tokio::test]
+async fn probe_target_resolves_valid_and_rejects_invalid_ws_url() {
+    let (ctx, _transport) = make_ctx(ReconnectPolicy::default());
+    let adapter = PolymarketAdapter::default();
+    assert_eq!(
+        adapter.probe_target(&ctx),
+        Some(VenueProbeTarget {
+            route_key: RouteKey::new_static("venue:polymarket"),
+            url: Url::parse(DEFAULT_CLOB_WS_URL).unwrap(),
+            label: SmolStr::new_static("Polymarket"),
+            short_label: SmolStr::new_static("PM"),
+        })
+    );
+
+    let custom_adapter = PolymarketAdapter::with_endpoints(PolymarketEndpoints {
+        gamma_http: SmolStr::new_static(DEFAULT_GAMMA_HTTP_ORIGIN),
+        clob_http: SmolStr::new_static(DEFAULT_CLOB_HTTP_ORIGIN),
+        clob_ws: SmolStr::new_static("ws://127.0.0.1:9002/ws/market"),
+    });
+    assert_eq!(
+        custom_adapter.probe_target(&ctx).unwrap().url.as_str(),
+        "ws://127.0.0.1:9002/ws/market"
+    );
+
+    let bad_adapter = PolymarketAdapter::with_endpoints(PolymarketEndpoints {
+        gamma_http: SmolStr::new_static(DEFAULT_GAMMA_HTTP_ORIGIN),
+        clob_http: SmolStr::new_static(DEFAULT_CLOB_HTTP_ORIGIN),
+        clob_ws: SmolStr::new_static("://bad-ws-url"),
+    });
+    assert!(bad_adapter.probe_target(&ctx).is_none());
 }
 
 #[test]

@@ -16,7 +16,7 @@ use market_model::{
 };
 use market_runtime::adapter::{
     HyperliquidWalletAdapter, LoadedCatalog, MarketFeedAdapter, PerpStatsAdapter,
-    PredictionAdapter, VenueAdapter, VenueContext,
+    PredictionAdapter, VenueAdapter, VenueContext, VenueProbeTarget,
 };
 use parking_lot::RwLock;
 use smol_str::{SmolStr, format_smolstr};
@@ -30,10 +30,10 @@ use crate::{
     },
     endpoints::{
         CatalogIndex, OKX_CANDLES_MAX_LIMIT, OKX_HISTORY_CANDLES_MAX_LIMIT,
-        OKX_ORDER_BOOK_MAX_DEPTH, OKX_RUBIK_MAX_LIMIT, OKX_TIMEFRAMES, OKX_TRADES_MAX_LIMIT,
-        OkxEndpoints, OkxScope, build_http_url, okx_bar, okx_stats_period, parse_scope,
-        require_swap_scope, resolve_listing_inst_id, resolve_swap_inst_id, scope_capabilities,
-        validate_adjustment, validate_depth,
+        OKX_ORDER_BOOK_MAX_DEPTH, OKX_ROUTE_KEY, OKX_RUBIK_MAX_LIMIT, OKX_TIMEFRAMES,
+        OKX_TRADES_MAX_LIMIT, OkxEndpoints, OkxScope, build_http_url, okx_bar, okx_stats_period,
+        parse_scope, require_swap_scope, resolve_listing_inst_id, resolve_swap_inst_id,
+        scope_capabilities, validate_adjustment, validate_depth,
     },
     http::get_okx_data,
     parse::{
@@ -150,6 +150,16 @@ fn build_candles_url(
 impl VenueAdapter for OkxAdapter {
     fn venue_id(&self) -> VenueId {
         VenueId::Okx
+    }
+
+    fn probe_target(&self, ctx: &VenueContext) -> Option<VenueProbeTarget> {
+        let url = Url::parse(self.resolve_endpoints(ctx).ws_public_url().as_str()).ok()?;
+        Some(VenueProbeTarget {
+            route_key: OKX_ROUTE_KEY,
+            url,
+            label: SmolStr::new_static("OKX"),
+            short_label: SmolStr::new_static("OKX"),
+        })
     }
 
     fn load_catalog<'a>(

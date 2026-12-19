@@ -477,6 +477,19 @@ fn fetch_request_headers_and_transport_error_mapping() {
             },
             DownloadFailure::Network,
         ),
+        (
+            TransportError::Probe {
+                reason: SmolStr::new_static("x"),
+                is_timeout: false,
+            },
+            DownloadFailure::Network,
+        ),
+        (
+            TransportError::InvalidProbeScheme {
+                scheme: SmolStr::new_static("x"),
+            },
+            DownloadFailure::Network,
+        ),
     ];
     for (err, expected) in cases {
         assert_eq!(map_transport_error(err), expected);

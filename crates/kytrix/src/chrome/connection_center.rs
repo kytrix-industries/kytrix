@@ -4,7 +4,10 @@ use std::{
     sync::Arc,
 };
 
-use data_core::ws_metrics::{WsConnectionMetrics, WsConnectionState};
+use data_core::{
+    time::UnixMillis,
+    ws_metrics::{WsConnectionMetrics, WsConnectionState, WsMetricKind},
+};
 use i18n::{locale::Locale, translate::Translate};
 use market_model::{
     error::{MarketError, VenueLoadState},
@@ -27,7 +30,7 @@ use ui::{
         icon::{Icon, IconName},
         surface::{Separator, StatusBeacon},
     },
-    math::{LogicalEdges, px},
+    math::{LogicalEdges, LogicalRect, px},
     style::{LayoutStyle, VisualStyle},
     text::shaper::{TextOverflow, TextWrap},
     theme::{ControlSize, IconSize, SurfaceRole, TextRole, Theme, ThemeConfig},
@@ -83,6 +86,7 @@ pub struct VenueBarSummary {
     pub has_active_ws: bool,
     pub worst_ws_state: Option<WsConnectionState>,
     pub max_rtt_ms: Option<u32>,
+    pub idle_probe_rtt_ms: Option<u32>,
 }
 
 impl VenueBarSummary {
@@ -91,6 +95,7 @@ impl VenueBarSummary {
         has_active_ws: false,
         worst_ws_state: None,
         max_rtt_ms: None,
+        idle_probe_rtt_ms: None,
     };
 }
 
@@ -177,6 +182,10 @@ pub fn total_health_tone(
         worst = worst.max(load_tone);
         if summary.has_active_ws {
             worst = worst.max(venue_chip_health(summary));
+        } else if summary.load_kind == VenueLoadKind::Loaded
+            && let Some(ms) = summary.idle_probe_rtt_ms
+        {
+            worst = worst.max(ws_health_tone(WsConnectionState::Connected, Some(ms)));
         }
     }
     if kytrix.present
@@ -211,13 +220,23 @@ pub fn aggregate_bar_state(
     for metric in market_ws {
         if let Some(venue) = venue_from_metric_id(metric.id.as_str()) {
             let entry = &mut venues[venue as usize];
-            entry.has_active_ws = true;
-            entry.worst_ws_state = Some(match entry.worst_ws_state {
-                Some(prev) if ws_state_rank(prev) >= ws_state_rank(metric.state) => prev,
-                _ => metric.state,
-            });
-            if let Some(rtt) = metric.rtt_ms {
-                entry.max_rtt_ms = Some(entry.max_rtt_ms.map_or(rtt, |cur| cur.max(rtt)));
+            match metric.kind {
+                WsMetricKind::ActiveStream => {
+                    entry.has_active_ws = true;
+                    entry.worst_ws_state = Some(match entry.worst_ws_state {
+                        Some(prev) if ws_state_rank(prev) >= ws_state_rank(metric.state) => prev,
+                        _ => metric.state,
+                    });
+                    if let Some(rtt) = metric.rtt_ms {
+                        entry.max_rtt_ms = Some(entry.max_rtt_ms.map_or(rtt, |cur| cur.max(rtt)));
+                    }
+                }
+                WsMetricKind::IdleProbe => {
+                    if let Some(rtt) = metric.rtt_ms {
+                        entry.idle_probe_rtt_ms =
+                            Some(entry.idle_probe_rtt_ms.map_or(rtt, |cur| cur.max(rtt)));
+                    }
+                }
             }
         } else if kytrix_ws.is_none()
             && (metric.id.as_str() == "kytrix:ws" || metric.id.as_str() == "kytrix:cloud")
@@ -262,6 +281,7 @@ pub struct ConnectionCenter {
     popover_gen: Rc<Cell<u64>>,
     last_sig: Option<ConnectionCenterSignature>,
     last_shell_theme: Option<ThemeConfig>,
+    last_anchor_placement: Option<(NodeId, LogicalRect)>,
     actions: Rc<RefCell<Vec<ConnectionCenterAction>>>,
 }
 
@@ -278,6 +298,7 @@ impl ConnectionCenter {
             popover_gen: Rc::new(Cell::new(0)),
             last_sig: None,
             last_shell_theme: None,
+            last_anchor_placement: None,
             actions: Rc::new(RefCell::new(Vec::new())),
         }
     }
@@ -289,6 +310,7 @@ impl ConnectionCenter {
     pub fn dismiss(&mut self, window: &mut Window) -> bool {
         self.last_sig = None;
         self.last_shell_theme = None;
+        self.last_anchor_placement = None;
         if let Some(handle) = self.popover_handle.take() {
             self.popover_gen
                 .set(self.popover_gen.get().wrapping_add(1).max(1));
@@ -322,6 +344,7 @@ impl ConnectionCenter {
             .is_none_or(|h| !window.is_alive(h.panel()));
 
         let card = if shell_missing {
+            self.last_anchor_placement = None;
             if !window.is_alive(anchor) {
                 return false;
             }
@@ -334,6 +357,7 @@ impl ConnectionCenter {
             self.popover_gen.set(my_gen);
             let gen_ref = Rc::clone(&self.popover_gen);
             let mut user_dismiss = on_dismiss;
+            let anchor_rect = window.node_screen_rect(anchor);
             let mut ctx = UiContext::new(window, Arc::clone(theme));
             let handle = Popover::new()
                 .side(PopupSide::Top)
@@ -357,6 +381,7 @@ impl ConnectionCenter {
                 );
             self.popover_handle = Some(handle);
             self.last_shell_theme = Some(theme.config);
+            self.last_anchor_placement = Some((anchor, anchor_rect));
             self.last_sig = None;
             dirty = true;
             handle.panel()
@@ -364,17 +389,20 @@ impl ConnectionCenter {
             let handle = self.popover_handle.expect("alive popover");
             if window.is_alive(anchor) {
                 let anchor_rect = window.node_screen_rect(anchor);
-                window.set_overlay_placement(
-                    handle.id(),
-                    Some(anchor),
-                    Some(PopupPlacement {
-                        anchor: anchor_rect,
-                        side: PopupSide::Top,
-                        align: PopupAlign::End,
-                        offset: 4.0,
-                        margin: STATUSBAR_INSET_X_PX,
-                    }),
-                );
+                if self.last_anchor_placement != Some((anchor, anchor_rect)) {
+                    window.set_overlay_placement(
+                        handle.id(),
+                        Some(anchor),
+                        Some(PopupPlacement {
+                            anchor: anchor_rect,
+                            side: PopupSide::Top,
+                            align: PopupAlign::End,
+                            offset: 4.0,
+                            margin: STATUSBAR_INSET_X_PX,
+                        }),
+                    );
+                    self.last_anchor_placement = Some((anchor, anchor_rect));
+                }
             }
             if self.last_shell_theme != Some(theme.config) {
                 self.last_shell_theme = Some(theme.config);
@@ -398,14 +426,17 @@ impl ConnectionCenter {
             })
             .collect();
 
-        let effective_kytrix = resolve_effective_kytrix(input.market_ws, input.kytrix_ws);
+        let effective_kytrix = resolve_effective_kytrix(input.market_ws, input.kytrix_ws)
+            .map(|m| normalize_metric(&m));
+        let normalized_market_ws: Vec<WsConnectionMetrics> =
+            input.market_ws.iter().map(normalize_metric).collect();
         let viewport_h = window.viewport().height.0.round() as i32;
         let sig = ConnectionCenterSignature {
             theme: theme.config,
             locale: input.tr.locale(),
             viewport_h,
             rows,
-            market_ws: input.market_ws.to_vec(),
+            market_ws: normalized_market_ws,
             kytrix_ws: effective_kytrix,
         };
         if self.last_sig.as_ref() != Some(&sig) {
@@ -418,6 +449,12 @@ impl ConnectionCenter {
 
         dirty
     }
+}
+
+fn normalize_metric(metric: &WsConnectionMetrics) -> WsConnectionMetrics {
+    let mut normalized = metric.clone();
+    normalized.updated_at = UnixMillis::ZERO;
+    normalized
 }
 
 fn resolve_effective_kytrix(
@@ -715,65 +752,31 @@ fn mount_venue_card(ctx: &mut UiContext<'_>, parent: NodeId, spec: VenueCardSpec
 
     mount_venue_row_actions(ctx, right, venue, state, needs_creds, tr, actions);
 
-    for metric in market_ws
+    let active_metrics: Vec<&WsConnectionMetrics> = market_ws
         .iter()
-        .filter(|m| venue_from_metric_id(m.id.as_str()) == Some(venue))
-    {
-        let scope_row = ctx.mount_box(
+        .filter(|m| {
+            venue_from_metric_id(m.id.as_str()) == Some(venue)
+                && m.kind == WsMetricKind::ActiveStream
+        })
+        .collect();
+    if !active_metrics.is_empty() {
+        for metric in active_metrics {
+            let scope_label = if metric.scope.is_empty() {
+                metric.label.clone()
+            } else {
+                metric.scope.clone()
+            };
+            mount_venue_metric_row(ctx, card, scope_label, metric, tr);
+        }
+    } else if let Some(probe) = market_ws.iter().find(|m| {
+        venue_from_metric_id(m.id.as_str()) == Some(venue) && m.kind == WsMetricKind::IdleProbe
+    }) {
+        mount_venue_metric_row(
+            ctx,
             card,
-            LayoutStyle::default()
-                .row()
-                .width_percent(1.0)
-                .align_center()
-                .justify_between()
-                .gap(sp.sm, px(0.0)),
-            VisualStyle::default(),
-        );
-        let scope_label = if metric.scope.is_empty() {
-            metric.label.clone()
-        } else {
-            metric.scope.clone()
-        };
-        let scope_style = theme
-            .text_style(TextRole::Meta, p.text_muted)
-            .with_wrap(TextWrap::NoWrap)
-            .with_overflow(TextOverflow::Ellipsis)
-            .with_max_lines(Some(1));
-        ctx.mount_text_styled(
-            scope_row,
-            scope_label,
-            scope_style,
-            LayoutStyle::default().flex_grow(1.0).min_width(px(0.0)),
-        );
-
-        let rtt_box = ctx.mount_box(
-            scope_row,
-            LayoutStyle::default()
-                .row()
-                .align_center()
-                .gap(sp.xs, px(0.0))
-                .flex_shrink(0.0),
-            VisualStyle::default(),
-        );
-        let tone = ws_health_tone(metric.state, metric.rtt_ms);
-        let (ws_color, ws_glow) = health_color(tone, &theme);
-        StatusBeacon::new(ws_color)
-            .diameter(px(6.0))
-            .radius(2.0)
-            .glow_scale(if ws_glow { 0.55 } else { 0.0 })
-            .mount(ctx, rtt_box);
-        let rtt_text = match metric.rtt_ms {
-            Some(ms) => tr.format("shell.connection_center.rtt_ms", &[("ms", &ms)]),
-            None => tr.text("shell.connection_center.rtt_pending"),
-        };
-        let rtt_style = theme
-            .text_style(TextRole::NumericCompact, ws_color)
-            .with_wrap(TextWrap::NoWrap);
-        ctx.mount_text_styled(
-            rtt_box,
-            rtt_text,
-            rtt_style,
-            LayoutStyle::default().flex_shrink(0.0),
+            tr.text("shell.connection_center.probe_scope"),
+            probe,
+            tr,
         );
     }
 
@@ -791,6 +794,70 @@ fn mount_venue_card(ctx: &mut UiContext<'_>, parent: NodeId, spec: VenueCardSpec
         route_caption,
         route_style,
         LayoutStyle::default().width_percent(1.0),
+    );
+}
+
+fn mount_venue_metric_row(
+    ctx: &mut UiContext<'_>,
+    card: NodeId,
+    scope_label: SmolStr,
+    metric: &WsConnectionMetrics,
+    tr: &Translate,
+) {
+    let theme = Arc::clone(&ctx.theme);
+    let p = theme.palette;
+    let sp = theme.spacing;
+
+    let scope_row = ctx.mount_box(
+        card,
+        LayoutStyle::default()
+            .row()
+            .width_percent(1.0)
+            .align_center()
+            .justify_between()
+            .gap(sp.sm, px(0.0)),
+        VisualStyle::default(),
+    );
+    let scope_style = theme
+        .text_style(TextRole::Meta, p.text_muted)
+        .with_wrap(TextWrap::NoWrap)
+        .with_overflow(TextOverflow::Ellipsis)
+        .with_max_lines(Some(1));
+    ctx.mount_text_styled(
+        scope_row,
+        scope_label,
+        scope_style,
+        LayoutStyle::default().flex_grow(1.0).min_width(px(0.0)),
+    );
+
+    let rtt_box = ctx.mount_box(
+        scope_row,
+        LayoutStyle::default()
+            .row()
+            .align_center()
+            .gap(sp.xs, px(0.0))
+            .flex_shrink(0.0),
+        VisualStyle::default(),
+    );
+    let tone = ws_health_tone(metric.state, metric.rtt_ms);
+    let (ws_color, ws_glow) = health_color(tone, &theme);
+    StatusBeacon::new(ws_color)
+        .diameter(px(6.0))
+        .radius(2.0)
+        .glow_scale(if ws_glow { 0.55 } else { 0.0 })
+        .mount(ctx, rtt_box);
+    let rtt_text = match metric.rtt_ms {
+        Some(ms) => tr.format("shell.connection_center.rtt_ms", &[("ms", &ms)]),
+        None => tr.text("shell.connection_center.rtt_pending"),
+    };
+    let rtt_style = theme
+        .text_style(TextRole::NumericCompact, ws_color)
+        .with_wrap(TextWrap::NoWrap);
+    ctx.mount_text_styled(
+        rtt_box,
+        rtt_text,
+        rtt_style,
+        LayoutStyle::default().flex_shrink(0.0),
     );
 }
 
@@ -1015,11 +1082,23 @@ fn venue_status_presentation(
     match state {
         VenueLoadState::Loaded => {
             let mut tone = HealthTone::Healthy;
-            for metric in market_ws
-                .iter()
-                .filter(|m| venue_from_metric_id(m.id.as_str()) == Some(venue))
-            {
+            let mut has_active = false;
+            for metric in market_ws.iter().filter(|m| {
+                venue_from_metric_id(m.id.as_str()) == Some(venue)
+                    && m.kind == WsMetricKind::ActiveStream
+            }) {
+                has_active = true;
                 tone = tone.max(ws_health_tone(metric.state, metric.rtt_ms));
+            }
+            if !has_active {
+                for metric in market_ws.iter().filter(|m| {
+                    venue_from_metric_id(m.id.as_str()) == Some(venue)
+                        && m.kind == WsMetricKind::IdleProbe
+                }) {
+                    if let Some(ms) = metric.rtt_ms {
+                        tone = tone.max(ws_health_tone(metric.state, Some(ms)));
+                    }
+                }
             }
             let (col, glow) = health_color(tone, theme);
             (

@@ -4,7 +4,7 @@ use std::{
     net::SocketAddr,
     sync::{
         Arc,
-        atomic::{AtomicU32, Ordering},
+        atomic::{AtomicBool, AtomicU32, Ordering},
     },
     time::Duration,
 };
@@ -20,6 +20,7 @@ use data_core::{
     decimal::Decimal,
     stream::{StreamCloseReason, StreamEvent, StreamState},
     time::UnixMillis,
+    ws_metrics::{WsConnectionState, WsMetricKind},
 };
 use flate2::{Compression, write::GzEncoder};
 use futures::{SinkExt, StreamExt};
@@ -48,7 +49,7 @@ use market_model::{
     venue::{CapabilityId, LONGBRIDGE_US, VenueId, VenueRoute},
 };
 use market_runtime::{
-    adapter::{MarketFeedAdapter, VenueAdapter, VenueContext},
+    adapter::{MarketFeedAdapter, VenueAdapter, VenueContext, VenueProbeTarget},
     hub::MarketHub,
     ws_pool::{ReconnectPolicy, WsConnectionPool},
 };
@@ -64,7 +65,9 @@ use transport::{
     error::TransportError,
     hub::{TransportHub, TransportPolicy},
     proxy::router::ProxyTable,
+    rtt::WsRttConfig,
 };
+use url::Url;
 use yawc::frame::{Frame, OpCode};
 use zeroize::Zeroizing;
 
@@ -4292,4 +4295,543 @@ async fn adapter_concurrent_prepare_session_vs_disconnect_storm() {
     let quote = adapter.ticker(&ctx, key).await.unwrap();
     assert_eq!(quote.last, Decimal::new(15050, 2));
     adapter.disconnect();
+}
+
+#[tokio::test]
+async fn adapter_probe_target_respects_region_overrides_and_invalid_urls() {
+    let secrets = populated_secrets("").await;
+    let (ctx, venues_tx) = build_context(secrets, LongbridgeRegion::Global);
+    let adapter = LongbridgeAdapter::new();
+
+    let global_target = adapter.probe_target(&ctx).unwrap();
+    assert_eq!(
+        global_target,
+        VenueProbeTarget {
+            route_key: longbridge_route_key(),
+            url: Url::parse("wss://openapi-quote.longbridge.com/v2").unwrap(),
+            label: SmolStr::new_static("Longbridge"),
+            short_label: SmolStr::new_static("LB"),
+        }
+    );
+
+    venues_tx
+        .send(Arc::new(VenuesSnapshot {
+            settings: VenueSettings {
+                longbridge_region: LongbridgeRegion::China,
+                longbridge_has_credentials: true,
+                ..VenueSettings::default()
+            },
+            generation: 2,
+        }))
+        .unwrap();
+    let china_target = adapter.probe_target(&ctx).unwrap();
+    assert_eq!(
+        china_target.url,
+        Url::parse("wss://openapi-quote.longbridge.cn/v2").unwrap()
+    );
+
+    let custom_ep = LongbridgeEndpoints {
+        ws_origin: SmolStr::new_static("ws://127.0.0.1:9999/v2"),
+        ..LongbridgeEndpoints::for_region(LongbridgeRegion::Global)
+    };
+    let custom_adapter = LongbridgeAdapter::with_endpoints(custom_ep.clone());
+    assert_eq!(
+        custom_adapter.probe_target(&ctx).unwrap().url,
+        Url::parse("ws://127.0.0.1:9999/v2").unwrap()
+    );
+
+    let bad_adapter = LongbridgeAdapter::with_endpoints(LongbridgeEndpoints {
+        ws_origin: SmolStr::new_static(":::bad"),
+        ..custom_ep
+    });
+    assert_eq!(bad_adapter.probe_target(&ctx), None);
+}
+
+async fn run_handshake_on_ws(ws: &mut yawc::HttpWebSocket) -> bool {
+    let mut authed = false;
+    while let Some(frame) = ws.next().await {
+        if frame.opcode() == OpCode::Close {
+            return false;
+        }
+        if frame.opcode() != OpCode::Binary {
+            continue;
+        }
+        let Ok(DecodedFrame::Request {
+            cmd, req_id, body, ..
+        }) = decode_frame(&frame.into_payload())
+        else {
+            continue;
+        };
+        if cmd == ControlCommand::CmdAuth as u8 {
+            let _ = AuthRequest::decode(body).unwrap();
+            let out = AuthResponse {
+                session_id: "rtt-sess".to_owned(),
+                expires: 2_000_000_000,
+                limit: 2,
+                online: 1,
+            };
+            let resp = encode_response_frame(0, cmd, req_id, 0, &out.encode_to_vec());
+            if ws.send(Frame::binary(resp)).await.is_err() {
+                return false;
+            }
+            authed = true;
+        } else if authed && cmd == QuoteCommand::QueryUserQuoteProfile as u8 {
+            let _ = UserQuoteProfileRequest::decode(body).unwrap();
+            let prof = active_us_profile(50, 500, Vec::new());
+            let resp = encode_response_frame(0, cmd, req_id, 0, &prof.encode_to_vec());
+            return ws.send(Frame::binary(resp)).await.is_ok();
+        }
+    }
+    false
+}
+
+#[tokio::test]
+async fn session_anti_double_pong_and_t0_rtt_without_heartbeat() {
+    let http_state = Arc::new(Mutex::new(MockHttpState::default()));
+    let http_addr = spawn_http_server(Arc::clone(&http_state)).await;
+
+    let pong_payloads: Arc<Mutex<Vec<Bytes>>> = Arc::new(Mutex::new(Vec::new()));
+    let heartbeats = Arc::new(AtomicU32::new(0));
+    let shutdown = CancellationToken::new();
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let ws_addr = listener.local_addr().unwrap();
+    let pong_payloads_srv = Arc::clone(&pong_payloads);
+    let heartbeats_srv = Arc::clone(&heartbeats);
+    let shutdown_srv = shutdown.clone();
+    tokio::spawn(async move {
+        loop {
+            tokio::select! {
+                biased;
+                _ = shutdown_srv.cancelled() => break,
+                accepted = listener.accept() => {
+                    let Ok((stream, _)) = accepted else {
+                        break;
+                    };
+                    let pongs = Arc::clone(&pong_payloads_srv);
+                    let hbs = Arc::clone(&heartbeats_srv);
+                    let cancel = shutdown_srv.clone();
+                    tokio::spawn(async move {
+                        let io = TokioIo::new(stream);
+                        let _ = http1::Builder::new()
+                            .serve_connection(
+                                io,
+                                service_fn(move |mut req: Request<Incoming>| {
+                                    let pongs = Arc::clone(&pongs);
+                                    let hbs = Arc::clone(&hbs);
+                                    let cancel = cancel.clone();
+                                    async move {
+                                        let (resp, fut) = yawc::WebSocket::upgrade(&mut req).unwrap();
+                                        tokio::spawn(async move {
+                                            let Ok(mut ws) = fut.await else {
+                                                return;
+                                            };
+                                            if !run_handshake_on_ws(&mut ws).await {
+                                                return;
+                                            }
+                                            let _ = ws
+                                                .send(Frame::ping(Bytes::from_static(b"srv-ping-1")))
+                                                .await;
+                                            let _ = ws.send(Frame::text("note")).await;
+                                            loop {
+                                                tokio::select! {
+                                                    biased;
+                                                    _ = cancel.cancelled() => break,
+                                                    next = ws.next() => {
+                                                        let Some(frame) = next else {
+                                                            break;
+                                                        };
+                                                        match frame.opcode() {
+                                                            OpCode::Pong => {
+                                                                pongs.lock().push(frame.into_payload());
+                                                            }
+                                                            OpCode::Close => break,
+                                                            OpCode::Binary => {
+                                                                if let Ok(DecodedFrame::Request { cmd, req_id, .. }) =
+                                                                    decode_frame(&frame.into_payload())
+                                                                    && cmd == ControlCommand::CmdHeartbeat as u8
+                                                                {
+                                                                    hbs.fetch_add(1, Ordering::SeqCst);
+                                                                    let ack = encode_response_frame(0, cmd, req_id, 0, &[]);
+                                                                    let _ = ws.send(Frame::binary(ack)).await;
+                                                                }
+                                                            }
+                                                            _ => {}
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                        });
+                                        Ok::<_, hyper::Error>(resp)
+                                    }
+                                }),
+                            )
+                            .with_upgrades()
+                            .await;
+                    });
+                }
+            }
+        }
+    });
+
+    let secrets = populated_secrets("").await;
+    let (ctx, _) = build_context(secrets, LongbridgeRegion::Global);
+    let mut metrics_rx = ctx.ws_pool.subscribe_metrics();
+    let endpoints = LongbridgeEndpoints {
+        http_origin: SmolStr::new(format!("http://{http_addr}")),
+        ws_origin: SmolStr::new(format!("ws://{ws_addr}/v2")),
+        nasdaq_listed_url: SmolStr::new(format!("http://{http_addr}/nasdaqlisted.txt")),
+        other_listed_url: SmolStr::new(format!("http://{http_addr}/otherlisted.txt")),
+        heartbeat_interval: Duration::from_secs(30),
+        liveness_timeout: Duration::from_secs(5),
+        rpc_timeout: Duration::from_secs(3),
+    };
+    let cancel = CancellationToken::new();
+    let rtt_cfg = WsRttConfig {
+        initial_delay: Duration::ZERO,
+        probe_interval: Duration::from_secs(60),
+        jitter_pct: 0,
+        pong_timeout: Duration::from_secs(2),
+        ..WsRttConfig::market_default()
+    };
+
+    let session = QuoteSession::connect_with_rtt(
+        &ctx,
+        &endpoints,
+        1,
+        LongbridgeRegion::Global,
+        rtt_cfg,
+        &cancel,
+    )
+    .await
+    .unwrap();
+
+    tokio::time::timeout(Duration::from_secs(2), async {
+        loop {
+            let ready = metrics_rx.borrow_and_update().iter().any(|m| {
+                m.id.as_str() == LONGBRIDGE_METRIC_ID
+                    && m.kind == WsMetricKind::ActiveStream
+                    && m.state == WsConnectionState::Connected
+                    && m.rtt_ms.is_some_and(|ms| ms < 500)
+            });
+            if ready && !pong_payloads.lock().is_empty() {
+                break;
+            }
+            if metrics_rx.changed().await.is_err() {
+                break;
+            }
+        }
+    })
+    .await
+    .unwrap();
+
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert_eq!(
+        pong_payloads.lock().as_slice(),
+        &[Bytes::from_static(b"srv-ping-1")]
+    );
+    assert_eq!(heartbeats.load(Ordering::SeqCst), 0);
+
+    session.close();
+    shutdown.cancel();
+}
+
+#[derive(Clone, Copy)]
+enum RttFaultMode {
+    DropPingWhileStreaming,
+    SilentAfterHandshake,
+    PongOnceThenSilent,
+}
+
+#[tokio::test]
+async fn session_fallback_prober_dead_connection_and_stale_expiry() {
+    let http_state = Arc::new(Mutex::new(MockHttpState::default()));
+    let http_addr = spawn_http_server(Arc::clone(&http_state)).await;
+
+    let mode = Arc::new(Mutex::new(RttFaultMode::DropPingWhileStreaming));
+    let head_count = Arc::new(AtomicU32::new(0));
+    let head_fail = Arc::new(AtomicBool::new(true));
+    let shutdown = CancellationToken::new();
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let ws_addr = listener.local_addr().unwrap();
+    let mode_srv = Arc::clone(&mode);
+    let head_count_srv = Arc::clone(&head_count);
+    let head_fail_srv = Arc::clone(&head_fail);
+    let shutdown_srv = shutdown.clone();
+    tokio::spawn(async move {
+        loop {
+            tokio::select! {
+                biased;
+                _ = shutdown_srv.cancelled() => break,
+                accepted = listener.accept() => {
+                    let Ok((stream, _)) = accepted else {
+                        break;
+                    };
+                    let mode = Arc::clone(&mode_srv);
+                    let head_count = Arc::clone(&head_count_srv);
+                    let head_fail = Arc::clone(&head_fail_srv);
+                    let cancel = shutdown_srv.clone();
+                    tokio::spawn(async move {
+                        let io = TokioIo::new(stream);
+                        let _ = http1::Builder::new()
+                            .serve_connection(
+                                io,
+                                service_fn(move |mut req: Request<Incoming>| {
+                                    let mode = Arc::clone(&mode);
+                                    let head_count = Arc::clone(&head_count);
+                                    let head_fail = Arc::clone(&head_fail);
+                                    let cancel = cancel.clone();
+                                    async move {
+                                        if req.method() == Method::HEAD {
+                                            head_count.fetch_add(1, Ordering::SeqCst);
+                                            tokio::time::sleep(Duration::from_millis(12)).await;
+                                            if head_fail.load(Ordering::Acquire) {
+                                                return Err(std::io::Error::other(
+                                                    "forced head probe error",
+                                                ));
+                                            }
+                                            return Ok::<_, std::io::Error>(Response::new(
+                                                String::new(),
+                                            ));
+                                        }
+                                        let (resp, fut) = yawc::WebSocket::upgrade(&mut req).unwrap();
+                                        let cur_mode = *mode.lock();
+                                        tokio::spawn(async move {
+                                            let Ok(mut ws) = fut.await else {
+                                                return;
+                                            };
+                                            if !run_handshake_on_ws(&mut ws).await {
+                                                return;
+                                            }
+                                            match cur_mode {
+                                                RttFaultMode::DropPingWhileStreaming => {
+                                                    let mut interval = tokio::time::interval(
+                                                        Duration::from_millis(8),
+                                                    );
+                                                    let push = encode_push_frame(
+                                                        0,
+                                                        QuoteCommand::PushQuoteData as u8,
+                                                        &[],
+                                                    );
+                                                    loop {
+                                                        tokio::select! {
+                                                            biased;
+                                                            _ = cancel.cancelled() => break,
+                                                            _ = interval.tick() => {
+                                                                if ws.send(Frame::binary(push.clone())).await.is_err() {
+                                                                    break;
+                                                                }
+                                                            }
+                                                        }
+                                                    }
+                                                }
+                                                RttFaultMode::SilentAfterHandshake => {
+                                                    cancel.cancelled().await;
+                                                }
+                                                RttFaultMode::PongOnceThenSilent => {
+                                                    loop {
+                                                        tokio::select! {
+                                                            biased;
+                                                            _ = cancel.cancelled() => return,
+                                                            next = ws.next() => {
+                                                                match next {
+                                                                    Some(frame) if frame.opcode() == OpCode::Ping => {
+                                                                        let _ = ws.send(Frame::text("ok")).await;
+                                                                        break;
+                                                                    }
+                                                                    Some(frame) if frame.opcode() == OpCode::Close => return,
+                                                                    Some(_) => {}
+                                                                    None => return,
+                                                                }
+                                                            }
+                                                        }
+                                                    }
+                                                    cancel.cancelled().await;
+                                                }
+                                            }
+                                        });
+                                        Ok::<_, std::io::Error>(resp.map(|_| String::new()))
+                                    }
+                                }),
+                            )
+                            .with_upgrades()
+                            .await;
+                    });
+                }
+            }
+        }
+    });
+
+    let secrets = populated_secrets("").await;
+    let (ctx, _) = build_context(secrets, LongbridgeRegion::Global);
+    let mut metrics_rx = ctx.ws_pool.subscribe_metrics();
+    let endpoints = LongbridgeEndpoints {
+        http_origin: SmolStr::new(format!("http://{http_addr}")),
+        ws_origin: SmolStr::new(format!("ws://{ws_addr}/v2")),
+        nasdaq_listed_url: SmolStr::new(format!("http://{http_addr}/nasdaqlisted.txt")),
+        other_listed_url: SmolStr::new(format!("http://{http_addr}/otherlisted.txt")),
+        heartbeat_interval: Duration::from_secs(30),
+        liveness_timeout: Duration::from_secs(10),
+        rpc_timeout: Duration::from_secs(10),
+    };
+    let cancel = CancellationToken::new();
+
+    let fallback_cfg = WsRttConfig {
+        initial_delay: Duration::ZERO,
+        probe_interval: Duration::from_millis(20),
+        jitter_pct: 0,
+        pong_timeout: Duration::from_millis(35),
+        unsupported_threshold: 2,
+        stale_after: Duration::from_secs(10),
+        fallback_interval: Duration::from_millis(30),
+        strict_rfc6455_liveness: false,
+    };
+    let sess_fb = QuoteSession::connect_with_rtt(
+        &ctx,
+        &endpoints,
+        1,
+        LongbridgeRegion::Global,
+        fallback_cfg,
+        &cancel,
+    )
+    .await
+    .unwrap();
+
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+    while head_count.load(Ordering::SeqCst) < 1 {
+        assert!(tokio::time::Instant::now() < deadline);
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    tokio::time::sleep(Duration::from_millis(25)).await;
+    assert_eq!(
+        metrics_rx
+            .borrow_and_update()
+            .iter()
+            .find(|m| m.id.as_str() == LONGBRIDGE_METRIC_ID)
+            .and_then(|m| m.rtt_ms),
+        None
+    );
+
+    head_fail.store(false, Ordering::Release);
+    tokio::time::timeout(Duration::from_secs(3), async {
+        loop {
+            if metrics_rx.borrow_and_update().iter().any(|m| {
+                m.id.as_str() == LONGBRIDGE_METRIC_ID
+                    && m.kind == WsMetricKind::ActiveStream
+                    && m.state == WsConnectionState::Connected
+                    && m.rtt_ms.is_some()
+            }) {
+                break;
+            }
+            if metrics_rx.changed().await.is_err() {
+                break;
+            }
+        }
+    })
+    .await
+    .unwrap();
+    sess_fb.close();
+    tokio::time::timeout(Duration::from_secs(2), async {
+        loop {
+            if !metrics_rx
+                .borrow_and_update()
+                .iter()
+                .any(|m| m.id.as_str() == LONGBRIDGE_METRIC_ID)
+            {
+                break;
+            }
+            if metrics_rx.changed().await.is_err() {
+                break;
+            }
+        }
+    })
+    .await
+    .unwrap();
+
+    *mode.lock() = RttFaultMode::SilentAfterHandshake;
+    let dead_cfg = WsRttConfig {
+        initial_delay: Duration::ZERO,
+        probe_interval: Duration::from_millis(25),
+        jitter_pct: 0,
+        pong_timeout: Duration::from_millis(45),
+        unsupported_threshold: 2,
+        stale_after: Duration::from_secs(10),
+        fallback_interval: Duration::from_millis(50),
+        strict_rfc6455_liveness: false,
+    };
+    let sess_dead = QuoteSession::connect_with_rtt(
+        &ctx,
+        &endpoints,
+        1,
+        LongbridgeRegion::Global,
+        dead_cfg,
+        &cancel,
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        sess_dead
+            .rpc(QuoteCommand::QuerySecurityQuote as u8, &[], &cancel)
+            .await,
+        Err(MarketError::Timeout)
+    );
+    sess_dead.close();
+
+    *mode.lock() = RttFaultMode::PongOnceThenSilent;
+    let stale_cfg = WsRttConfig {
+        initial_delay: Duration::ZERO,
+        probe_interval: Duration::from_millis(250),
+        jitter_pct: 0,
+        pong_timeout: Duration::from_millis(200),
+        unsupported_threshold: 2,
+        stale_after: Duration::from_millis(60),
+        fallback_interval: Duration::from_millis(250),
+        strict_rfc6455_liveness: false,
+    };
+    let sess_stale = QuoteSession::connect_with_rtt(
+        &ctx,
+        &endpoints,
+        1,
+        LongbridgeRegion::Global,
+        stale_cfg,
+        &cancel,
+    )
+    .await
+    .unwrap();
+    tokio::time::timeout(Duration::from_secs(2), async {
+        loop {
+            if metrics_rx
+                .borrow_and_update()
+                .iter()
+                .any(|m| m.id.as_str() == LONGBRIDGE_METRIC_ID && m.rtt_ms.is_some())
+            {
+                break;
+            }
+            if metrics_rx.changed().await.is_err() {
+                break;
+            }
+        }
+    })
+    .await
+    .unwrap();
+    tokio::time::timeout(Duration::from_secs(2), async {
+        loop {
+            if metrics_rx
+                .borrow_and_update()
+                .iter()
+                .any(|m| m.id.as_str() == LONGBRIDGE_METRIC_ID && m.rtt_ms.is_none())
+            {
+                break;
+            }
+            if metrics_rx.changed().await.is_err() {
+                break;
+            }
+        }
+    })
+    .await
+    .unwrap();
+
+    sess_stale.close();
+    shutdown.cancel();
 }

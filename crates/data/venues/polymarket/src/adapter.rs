@@ -16,17 +16,19 @@ use market_model::{
 use market_runtime::{
     adapter::{
         HyperliquidWalletAdapter, LoadedCatalog, MarketFeedAdapter, PerpStatsAdapter,
-        PredictionAdapter, VenueAdapter, VenueContext,
+        PredictionAdapter, VenueAdapter, VenueContext, VenueProbeTarget,
     },
-    ws_pool::HeartbeatSpec,
+    ws_pool::KeepaliveSpec,
 };
 use smol_str::SmolStr;
 use tokio_util::sync::CancellationToken;
 use transport::ws::WsMessage;
+use url::Url;
 
 use crate::{
     clob::{fetch_prediction_order_book, fetch_prediction_series},
     gamma::{fetch_event_detail, fetch_events_page},
+    http_client::POLYMARKET_ROUTE_KEY,
     ws::{AssetRefTracker, WS_HEARTBEAT_INTERVAL, subscribe_order_book, subscribe_series},
 };
 
@@ -80,8 +82,8 @@ impl PolymarketAdapter {
         &self.endpoints
     }
 
-    pub fn heartbeat_spec(&self) -> HeartbeatSpec {
-        HeartbeatSpec {
+    pub fn keepalive_spec(&self) -> KeepaliveSpec {
+        KeepaliveSpec {
             interval: self.heartbeat_interval,
             send_while_active: true,
             payload: WsMessage::Text(SmolStr::new_static("PING")),
@@ -108,6 +110,16 @@ pub(crate) fn validate_predict_route(route: &VenueRoute) -> Result<(), MarketErr
 impl VenueAdapter for PolymarketAdapter {
     fn venue_id(&self) -> VenueId {
         VenueId::Polymarket
+    }
+
+    fn probe_target(&self, _ctx: &VenueContext) -> Option<VenueProbeTarget> {
+        let url = Url::parse(self.endpoints.clob_ws.as_str()).ok()?;
+        Some(VenueProbeTarget {
+            route_key: POLYMARKET_ROUTE_KEY,
+            url,
+            label: SmolStr::new_static("Polymarket"),
+            short_label: SmolStr::new_static("PM"),
+        })
     }
 
     fn load_catalog<'a>(
@@ -222,7 +234,7 @@ impl PredictionAdapter for PolymarketAdapter {
             subscribe_series(
                 ctx,
                 self.endpoints.clob_ws.clone(),
-                self.heartbeat_spec(),
+                self.keepalive_spec(),
                 Arc::clone(&self.ws_assets),
                 event,
                 legs,
@@ -254,7 +266,7 @@ impl PredictionAdapter for PolymarketAdapter {
             subscribe_order_book(
                 ctx,
                 self.endpoints.clob_ws.clone(),
-                self.heartbeat_spec(),
+                self.keepalive_spec(),
                 Arc::clone(&self.ws_assets),
                 event,
                 leg,

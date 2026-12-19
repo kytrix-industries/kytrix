@@ -302,6 +302,10 @@ impl VenueDirectory for HarnessVenueDirectory {
     fn disconnect(&self, venue: VenueId) -> BoxFuture<'_, ()> {
         self.market.disconnect(venue)
     }
+
+    fn probe_idle_venues(&self) {
+        self.market.probe_idle_venues();
+    }
 }
 
 pub struct TestHarness {

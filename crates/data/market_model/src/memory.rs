@@ -1,4 +1,7 @@
-use std::sync::Arc;
+use std::sync::{
+    Arc,
+    atomic::{AtomicUsize, Ordering},
+};
 
 use ahash::AHashMap;
 use data_core::{
@@ -131,6 +134,7 @@ pub struct InMemoryMarketHub {
     catalog: RwLock<Arc<CatalogSnapshot>>,
     gen_tx: watch::Sender<u64>,
     states_tx: watch::Sender<Arc<[(VenueId, VenueLoadState)]>>,
+    probe_idle_requests: AtomicUsize,
     pub state: RwLock<InMemoryMarketState>,
 }
 
@@ -152,6 +156,7 @@ impl InMemoryMarketHub {
             catalog: RwLock::new(Arc::new(CatalogSnapshot::new(1, Vec::new(), Vec::new()))),
             gen_tx,
             states_tx,
+            probe_idle_requests: AtomicUsize::new(0),
             state: RwLock::new(InMemoryMarketState::default()),
         }
     }
@@ -204,6 +209,10 @@ impl InMemoryMarketHub {
 
     pub fn take_disconnect_calls(&self) -> Vec<VenueId> {
         std::mem::take(&mut self.state.write().disconnect_calls)
+    }
+
+    pub fn probe_idle_request_count(&self) -> usize {
+        self.probe_idle_requests.load(Ordering::Acquire)
     }
 }
 
@@ -317,6 +326,10 @@ impl VenueDirectory for InMemoryMarketHub {
             }
             self.set_venue_state(venue, VenueLoadState::Unloaded);
         })
+    }
+
+    fn probe_idle_venues(&self) {
+        self.probe_idle_requests.fetch_add(1, Ordering::AcqRel);
     }
 }
 

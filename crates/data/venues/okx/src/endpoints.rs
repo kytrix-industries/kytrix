@@ -10,7 +10,7 @@ use market_model::{
         CapabilityId, CapabilitySet, OKX_SPOT, OKX_SWAP, VenueId, VenueRoute, venue_descriptor,
     },
 };
-use market_runtime::ws_pool::HeartbeatSpec;
+use market_runtime::ws_pool::KeepaliveSpec;
 use parking_lot::RwLock;
 use smol_str::{SmolStr, format_smolstr};
 use transport::{proxy::router::RouteKey, ws::WsMessage};
@@ -322,8 +322,8 @@ pub(crate) const fn okx_stats_period(timeframe: StatisticsTimeFrame) -> &'static
     }
 }
 
-pub(crate) fn okx_heartbeat() -> HeartbeatSpec {
-    HeartbeatSpec {
+pub(crate) fn okx_heartbeat() -> KeepaliveSpec {
+    KeepaliveSpec {
         interval: OKX_HEARTBEAT_INTERVAL,
         send_while_active: false,
         payload: WsMessage::Text(SmolStr::new_static("ping")),

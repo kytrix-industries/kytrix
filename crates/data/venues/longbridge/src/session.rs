@@ -12,7 +12,7 @@ use bytes::Bytes;
 use config::schema::LongbridgeRegion;
 use data_core::{
     time::UnixMillis,
-    ws_metrics::{WsConnectionMetrics, WsConnectionState},
+    ws_metrics::{WsConnectionMetrics, WsConnectionState, WsMetricKind},
 };
 use longbridge_proto::{
     control::{AuthRequest, AuthResponse, Command as ControlCommand, Heartbeat},
@@ -26,9 +26,18 @@ use market_runtime::adapter::VenueContext;
 use parking_lot::Mutex;
 use prost::Message;
 use smol_str::SmolStr;
-use tokio::sync::{mpsc, oneshot};
+use tokio::{
+    runtime::Handle,
+    sync::{mpsc, oneshot},
+};
 use tokio_util::sync::CancellationToken;
-use transport::ws::{WsMessage, WsStream};
+use transport::{
+    hub::TransportHub,
+    proxy::router::RouteKey,
+    rtt::{WsRttAction, WsRttConfig, WsRttProber},
+    ws::{WsMessage, WsStream},
+};
+use url::Url;
 
 use crate::{
     auth::fetch_socket_token,
@@ -224,9 +233,30 @@ impl QuoteSession {
         region: LongbridgeRegion,
         cancel: &CancellationToken,
     ) -> Result<Arc<Self>, MarketError> {
+        Self::connect_with_rtt(
+            ctx,
+            endpoints,
+            venues_generation,
+            region,
+            WsRttConfig::market_default(),
+            cancel,
+        )
+        .await
+    }
+
+    pub(crate) async fn connect_with_rtt(
+        ctx: &VenueContext,
+        endpoints: &LongbridgeEndpoints,
+        venues_generation: u64,
+        region: LongbridgeRegion,
+        rtt_config: WsRttConfig,
+        cancel: &CancellationToken,
+    ) -> Result<Arc<Self>, MarketError> {
         let creds = load_credentials(ctx.secrets.as_ref()).await?;
         let token = fetch_socket_token(ctx, endpoints, &creds, cancel).await?;
+        let route_key = longbridge_route_key();
         let ws_url = endpoints.quote_ws_url()?;
+        let probe_url = ws_url.clone();
         let headers = creds.base_headers();
 
         let mut stream = ctx
@@ -235,7 +265,7 @@ impl QuoteSession {
             .connect(
                 ctx.transport.router(),
                 ctx.transport.lifecycle(),
-                &longbridge_route_key(),
+                &route_key,
                 ws_url,
                 headers,
                 cancel,
@@ -296,8 +326,16 @@ impl QuoteSession {
         let (cmd_tx, cmd_rx) = mpsc::unbounded_channel();
         let session_cancel = ctx.transport.lifecycle().token().child_token();
         let next_req_id = Arc::new(AtomicU32::new(3));
+        let prober_seed = (venues_generation ^ route_generation.rotate_left(17))
+            ^ (jiff::Timestamp::now().as_nanosecond() as u64).max(1);
 
         let actor_cfg = ActorConfig {
+            runtime: ctx.runtime.clone(),
+            transport: Arc::clone(&ctx.transport),
+            route_key,
+            probe_url,
+            rtt_config,
+            prober_seed,
             heartbeat_interval: endpoints.heartbeat_interval,
             liveness_timeout: endpoints.liveness_timeout,
             subscribe_limit: profile.subscribe_limit,
@@ -501,7 +539,21 @@ pub(crate) async fn handshake_rpc(
     }
 }
 
+struct CancelOnDrop(CancellationToken);
+
+impl Drop for CancelOnDrop {
+    fn drop(&mut self) {
+        self.0.cancel();
+    }
+}
+
 struct ActorConfig {
+    runtime: Handle,
+    transport: Arc<TransportHub>,
+    route_key: RouteKey,
+    probe_url: Url,
+    rtt_config: WsRttConfig,
+    prober_seed: u64,
     heartbeat_interval: Duration,
     liveness_timeout: Duration,
     subscribe_limit: usize,
@@ -516,6 +568,7 @@ fn longbridge_ws_metric(rtt_ms: Option<u32>) -> WsConnectionMetrics {
         label: SmolStr::new_static("Longbridge"),
         short_label: SmolStr::new_static("LB"),
         scope: SmolStr::new_static("US"),
+        kind: WsMetricKind::ActiveStream,
         state: WsConnectionState::Connected,
         rtt_ms,
         updated_at: UnixMillis::now(),
@@ -533,17 +586,30 @@ async fn run_session_actor(
         return;
     }
 
+    let conn_cancel = cfg.cancel.child_token();
+    let _conn_guard = CancelOnDrop(conn_cancel.clone());
+    let mut prober = WsRttProber::new(cfg.rtt_config, cfg.prober_seed, Instant::now());
+    let (fallback_tx, mut fallback_rx) = mpsc::channel::<Result<u32, ()>>(1);
+
     let mut pending: AHashMap<u32, oneshot::Sender<Result<Bytes, MarketError>>> = AHashMap::new();
     let mut subs: AHashMap<u64, PushSubscription> = AHashMap::new();
     let mut refcounts: AHashMap<(SmolStr, i32), usize> = AHashMap::new();
     let mut hb_seq: i32 = 0;
-    let mut pending_hb: Option<(u32, Instant)> = None;
     let mut next_hb = tokio::time::Instant::now() + cfg.heartbeat_interval;
     let mut liveness_deadline = tokio::time::Instant::now() + cfg.liveness_timeout;
     cfg.ws_pool
         .upsert_external_metric(longbridge_ws_metric(None));
 
     let close_err: MarketError = loop {
+        let rtt_sleep = async {
+            match prober.next_deadline() {
+                Some(deadline) => {
+                    tokio::time::sleep_until(tokio::time::Instant::from_std(deadline)).await;
+                }
+                None => std::future::pending::<()>().await,
+            }
+        };
+
         tokio::select! {
             biased;
             _ = cfg.cancel.cancelled() => break MarketError::Cancelled,
@@ -594,6 +660,17 @@ async fn run_session_actor(
                     }
                 }
             }
+            Some(res) = fallback_rx.recv() => {
+                let now = Instant::now();
+                let update = match res {
+                    Ok(ms) => prober.on_fallback_rtt(ms, now),
+                    Err(()) => prober.on_fallback_failed(now),
+                };
+                if update.changed && !cfg.cancel.is_cancelled() {
+                    cfg.ws_pool
+                        .upsert_external_metric(longbridge_ws_metric(update.rtt_ms));
+                }
+            }
             _ = tokio::time::sleep_until(next_hb) => {
                 hb_seq = hb_seq.wrapping_add(1);
                 next_hb = tokio::time::Instant::now() + cfg.heartbeat_interval;
@@ -609,31 +686,66 @@ async fn run_session_actor(
                     &hb.encode_to_vec(),
                 )
                 .expect("heartbeat frame fits within frame limit");
-                pending_hb = Some((req_id, Instant::now()));
                 let _ = stream.send_binary(frame, &cfg.cancel).await;
             }
             _ = tokio::time::sleep_until(liveness_deadline) => {
                 break MarketError::Timeout;
             }
+            _ = rtt_sleep => {
+                let mut rtt_err: Option<MarketError> = None;
+                loop {
+                    let now = Instant::now();
+                    let (action, update) = prober.poll_action(now);
+                    if update.changed && !cfg.cancel.is_cancelled() {
+                        cfg.ws_pool
+                            .upsert_external_metric(longbridge_ws_metric(update.rtt_ms));
+                    }
+                    match action {
+                        WsRttAction::None => break,
+                        WsRttAction::SendPing(token) => {
+                            if let Err(err) = stream
+                                .send_ping(Bytes::copy_from_slice(&token), &cfg.cancel)
+                                .await
+                            {
+                                rtt_err = Some(map_transport_error(err));
+                                break;
+                            }
+                            prober.mark_ping_sent(token, Instant::now());
+                        }
+                        WsRttAction::TriggerFallbackProbe => {
+                            let transport = Arc::clone(&cfg.transport);
+                            let route_key = cfg.route_key.clone();
+                            let url = cfg.probe_url.clone();
+                            let probe_cancel = conn_cancel.clone();
+                            let tx = fallback_tx.clone();
+                            cfg.runtime.spawn(async move {
+                                let res = transport
+                                    .prober()
+                                    .probe(&route_key, &url, &probe_cancel)
+                                    .await
+                                    .map(|sample| sample.rtt_ms)
+                                    .map_err(|_| ());
+                                let _ = tx.try_send(res);
+                            });
+                        }
+                        WsRttAction::DeadConnection => {
+                            rtt_err = Some(MarketError::Timeout);
+                            break;
+                        }
+                    }
+                }
+                if let Some(err) = rtt_err {
+                    break err;
+                }
+            }
             incoming = stream.recv(&cfg.cancel) => {
                 match incoming {
                     Ok(Some(WsMessage::Binary(raw))) => {
                         liveness_deadline = tokio::time::Instant::now() + cfg.liveness_timeout;
+                        prober.on_non_pong_frame();
                         if let Ok(decoded) = decode_frame(&raw) {
                             match decoded {
                                 DecodedFrame::Response { cmd, req_id, status, body } => {
-                                    if let Some((hb_req_id, sent_at)) = pending_hb
-                                        && hb_req_id == req_id
-                                    {
-                                        pending_hb = None;
-                                        let rtt_ms = sent_at
-                                            .elapsed()
-                                            .as_millis()
-                                            .min(u32::MAX as u128)
-                                            as u32;
-                                        cfg.ws_pool
-                                            .upsert_external_metric(longbridge_ws_metric(Some(rtt_ms)));
-                                    }
                                     if let Some(reply) = pending.remove(&req_id) {
                                         let result = if status == 0 {
                                             Ok(body)
@@ -662,12 +774,17 @@ async fn run_session_actor(
                             }
                         }
                     }
-                    Ok(Some(WsMessage::Ping(payload))) => {
+                    Ok(Some(WsMessage::Ping(_))) | Ok(Some(WsMessage::Text(_))) => {
                         liveness_deadline = tokio::time::Instant::now() + cfg.liveness_timeout;
-                        let _ = stream.send_pong(payload, &cfg.cancel).await;
+                        prober.on_non_pong_frame();
                     }
-                    Ok(Some(WsMessage::Pong(_))) | Ok(Some(WsMessage::Text(_))) => {
+                    Ok(Some(WsMessage::Pong(payload))) => {
                         liveness_deadline = tokio::time::Instant::now() + cfg.liveness_timeout;
+                        let update = prober.on_pong(&payload, Instant::now());
+                        if update.changed && !cfg.cancel.is_cancelled() {
+                            cfg.ws_pool
+                                .upsert_external_metric(longbridge_ws_metric(update.rtt_ms));
+                        }
                     }
                     Ok(Some(WsMessage::Close)) | Ok(None) | Err(_) => {
                         break MarketError::Network {

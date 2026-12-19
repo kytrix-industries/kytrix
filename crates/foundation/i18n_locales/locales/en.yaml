@@ -1722,6 +1722,7 @@ shell:
     kytrix_cloud: Kytrix Cloud
     open_network_settings: Network Settings
     open_venue_settings: Market Sources Settings
+    probe_scope: Probe
     refresh: Refresh Catalog
     retry: Retry
     route_label: "Route: %{route}"

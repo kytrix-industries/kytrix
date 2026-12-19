@@ -2,7 +2,7 @@ use std::{
     hint::black_box,
     path::Path,
     sync::{Arc, atomic::AtomicBool},
-    time::Instant,
+    time::{Duration, Instant},
 };
 
 use config::{
@@ -17,7 +17,7 @@ use data_core::{
         ReleaseFetchError, ReleaseFetcher, ReleaseFormat, ReleaseManifest,
     },
     time::UnixMillis,
-    ws_metrics::{WsConnectionMetrics, WsConnectionState},
+    ws_metrics::{WsConnectionMetrics, WsConnectionState, WsMetricKind},
 };
 use jiff::{Timestamp, tz::TimeZone};
 use kytrix::{
@@ -69,7 +69,10 @@ use smol_str::{SmolStr, format_smolstr};
 use tempfile::TempDir;
 use tokio::sync::watch;
 use tokio_util::sync::CancellationToken;
-use transport::hub::{TransportHub, TransportPolicy};
+use transport::{
+    hub::{TransportHub, TransportPolicy},
+    rtt::{RttFilter, WsRttAction, WsRttConfig, WsRttProber},
+};
 use ui::{
     headless::{HeadlessApp, HeadlessBackend},
     math::{LogicalSize, px},
@@ -327,6 +330,7 @@ fn ws_metric(
         label: SmolStr::new_static(label),
         short_label: SmolStr::new_static(label),
         scope: SmolStr::new_static(scope),
+        kind: WsMetricKind::ActiveStream,
         state,
         rtt_ms,
         updated_at: UnixMillis::new(1_784_125_800_000).expect("ts"),
@@ -1162,6 +1166,78 @@ fn main() {
         samples.sort_by(f64::total_cmp);
         samples[samples.len() / 2]
     });
+
+    let mut filter = RttFilter::new();
+    let rtt_base = Instant::now();
+    suite.measure_batched_us(
+        "transport_rtt_filter_1k_push_median_us",
+        10,
+        61,
+        25.0,
+        || {
+            let mut sum = 0u64;
+            for i in 0u32..1_000 {
+                let now = rtt_base + Duration::from_millis(u64::from(i));
+                let med = filter.push(15 + (i % 60), now);
+                sum = sum.wrapping_add(u64::from(med));
+            }
+            black_box(sum);
+        },
+    );
+
+    let mut non_pong_prober = WsRttProber::new(
+        WsRttConfig::market_default(),
+        0x1234_5678_9ABC_DEF0,
+        rtt_base,
+    );
+    if let (WsRttAction::SendPing(tok), _) = non_pong_prober.poll_action(rtt_base) {
+        non_pong_prober.mark_ping_sent(tok, rtt_base);
+    }
+    suite.measure_batched_us(
+        "transport_ws_prober_10k_non_pong_frames_us",
+        10,
+        61,
+        50.0,
+        || {
+            for _ in 0..10_000 {
+                black_box(&mut non_pong_prober).on_non_pong_frame();
+            }
+            black_box(non_pong_prober.capability());
+        },
+    );
+
+    let mut cycle_prober = WsRttProber::new(
+        WsRttConfig::market_default(),
+        0x0F1E_2D3C_4B5A_6978,
+        rtt_base,
+    );
+    suite.measure_batched_us(
+        "transport_ws_prober_1k_pong_cycle_us",
+        10,
+        61,
+        150.0,
+        || {
+            cycle_prober.reset(rtt_base);
+            let mut cycle_now = rtt_base;
+            let mut changed_count = 0u32;
+            for i in 0u32..1_000 {
+                let (action, _) = cycle_prober.poll_action(cycle_now);
+                if let WsRttAction::SendPing(token) = action {
+                    cycle_prober.mark_ping_sent(token, cycle_now);
+                    cycle_prober.on_non_pong_frame();
+                    cycle_now += Duration::from_millis(12 + u64::from(i % 25));
+                    let update = cycle_prober.on_pong(&token, cycle_now);
+                    if update.changed {
+                        changed_count += 1;
+                    }
+                }
+                if let Some(next_at) = cycle_prober.next_deadline() {
+                    cycle_now = next_at;
+                }
+            }
+            black_box(changed_count);
+        },
+    );
 
     let _ = Arc::new(Theme::dark());
     let _ = AtomicBool::new(false);

@@ -15,10 +15,13 @@ use data_core::{
         data_stream_channel,
     },
     time::UnixMillis,
-    ws_metrics::{WsConnectionMetrics, WsConnectionState},
+    ws_metrics::{WsConnectionMetrics, WsConnectionState, WsMetricKind},
 };
 use http::HeaderMap;
-use market_model::{error::MarketError, venue::VenueId};
+use market_model::{
+    error::MarketError,
+    venue::{VenueId, VenueMask},
+};
 use parking_lot::Mutex;
 use smol_str::{SmolStr, format_smolstr};
 use tokio::{
@@ -30,6 +33,7 @@ use transport::{
     error::TransportError,
     hub::TransportHub,
     proxy::router::RouteKey,
+    rtt::{WsRttAction, WsRttConfig, WsRttProber},
     ws::{WsMessage, WsStream},
 };
 use url::Url;
@@ -43,7 +47,7 @@ pub struct WsConnKey {
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
-pub struct HeartbeatSpec {
+pub struct KeepaliveSpec {
     pub interval: Duration,
     pub send_while_active: bool,
     pub payload: WsMessage,
@@ -214,16 +218,27 @@ impl Drop for WsSession {
     }
 }
 
+struct TrackerInner {
+    entries: AHashMap<SmolStr, WsConnectionMetrics>,
+    idle_probes: [Option<WsConnectionMetrics>; VenueId::ALL.len()],
+    last_published: Arc<[WsConnectionMetrics]>,
+}
+
 struct WsMetricsTracker {
-    entries: Mutex<AHashMap<SmolStr, WsConnectionMetrics>>,
+    inner: Mutex<TrackerInner>,
     tx: watch::Sender<Arc<[WsConnectionMetrics]>>,
 }
 
 impl WsMetricsTracker {
     fn new() -> Self {
-        let (tx, _) = watch::channel(Arc::from([]));
+        let initial: Arc<[WsConnectionMetrics]> = Arc::from([]);
+        let (tx, _) = watch::channel(Arc::clone(&initial));
         Self {
-            entries: Mutex::new(AHashMap::new()),
+            inner: Mutex::new(TrackerInner {
+                entries: AHashMap::new(),
+                idle_probes: std::array::from_fn(|_| None),
+                last_published: initial,
+            }),
             tx,
         }
     }
@@ -232,37 +247,99 @@ impl WsMetricsTracker {
         self.tx.subscribe()
     }
 
-    fn publish_locked(
-        guard: &AHashMap<SmolStr, WsConnectionMetrics>,
-        tx: &watch::Sender<Arc<[WsConnectionMetrics]>>,
-    ) {
-        let mut list: Vec<WsConnectionMetrics> = guard.values().cloned().collect();
+    fn publish_locked(inner: &mut TrackerInner, tx: &watch::Sender<Arc<[WsConnectionMetrics]>>) {
+        let mut active_mask = VenueMask::EMPTY;
+        for metric in inner.entries.values() {
+            if metric.kind == WsMetricKind::ActiveStream
+                && let Some(venue) = venue_from_metric_id(&metric.id)
+            {
+                active_mask.insert(venue);
+            }
+        }
+        let mut list = Vec::with_capacity(inner.entries.len() + VenueId::ALL.len());
+        list.extend(inner.entries.values().cloned());
+        for (idx, probe) in inner.idle_probes.iter().enumerate() {
+            let venue = VenueId::ALL[idx];
+            if !active_mask.contains(venue)
+                && let Some(metric) = probe
+            {
+                list.push(metric.clone());
+            }
+        }
         list.sort_by(|a, b| a.id.cmp(&b.id));
-        let _ = tx.send_replace(Arc::from(list));
+        if !metrics_slice_semantically_eq(&list, &inner.last_published) {
+            let next: Arc<[WsConnectionMetrics]> = Arc::from(list);
+            inner.last_published = Arc::clone(&next);
+            let _ = tx.send_replace(next);
+        }
     }
 
     fn upsert(&self, metric: WsConnectionMetrics) {
-        let mut guard = self.entries.lock();
-        guard.insert(metric.id.clone(), metric);
-        Self::publish_locked(&guard, &self.tx);
+        let mut guard = self.inner.lock();
+        guard.entries.insert(metric.id.clone(), metric);
+        Self::publish_locked(&mut guard, &self.tx);
     }
 
     fn remove(&self, id: &str) {
-        let mut guard = self.entries.lock();
-        if guard.remove(id).is_some() {
-            Self::publish_locked(&guard, &self.tx);
+        let mut guard = self.inner.lock();
+        if guard.entries.remove(id).is_some() {
+            Self::publish_locked(&mut guard, &self.tx);
         }
+    }
+
+    fn upsert_idle_probe(&self, venue: VenueId, metric: WsConnectionMetrics) {
+        let mut guard = self.inner.lock();
+        guard.idle_probes[venue as usize] = Some(metric);
+        Self::publish_locked(&mut guard, &self.tx);
+    }
+
+    fn remove_idle_probe(&self, venue: VenueId) {
+        let mut guard = self.inner.lock();
+        if guard.idle_probes[venue as usize].take().is_some() {
+            Self::publish_locked(&mut guard, &self.tx);
+        }
+    }
+
+    fn has_active_stream(&self, venue: VenueId) -> bool {
+        let guard = self.inner.lock();
+        guard.entries.values().any(|metric| {
+            metric.kind == WsMetricKind::ActiveStream
+                && venue_from_metric_id(&metric.id) == Some(venue)
+        })
     }
 
     fn remove_venue(&self, venue: VenueId) {
         let prefix = format_smolstr!("{}:", venue.as_str());
-        let mut guard = self.entries.lock();
-        let prev_len = guard.len();
-        guard.retain(|id, _| !id.starts_with(prefix.as_str()));
-        if guard.len() != prev_len {
-            Self::publish_locked(&guard, &self.tx);
+        let mut guard = self.inner.lock();
+        let prev_len = guard.entries.len();
+        guard
+            .entries
+            .retain(|id, _| !id.starts_with(prefix.as_str()));
+        let had_idle = guard.idle_probes[venue as usize].take().is_some();
+        if guard.entries.len() != prev_len || had_idle {
+            Self::publish_locked(&mut guard, &self.tx);
         }
     }
+}
+
+fn venue_from_metric_id(id: &str) -> Option<VenueId> {
+    let (prefix, _) = id.split_once(':')?;
+    VenueId::ALL
+        .into_iter()
+        .find(|venue| venue.as_str() == prefix)
+}
+
+fn metrics_slice_semantically_eq(a: &[WsConnectionMetrics], b: &[WsConnectionMetrics]) -> bool {
+    a.len() == b.len()
+        && a.iter().zip(b.iter()).all(|(x, y)| {
+            x.id == y.id
+                && x.label == y.label
+                && x.short_label == y.short_label
+                && x.scope == y.scope
+                && x.kind == y.kind
+                && x.state == y.state
+                && x.rtt_ms == y.rtt_ms
+        })
 }
 
 fn venue_metric_labels(venue: VenueId) -> (&'static str, &'static str) {
@@ -278,6 +355,7 @@ fn venue_metric_labels(venue: VenueId) -> (&'static str, &'static str) {
 fn build_conn_metric(
     id: &SmolStr,
     key: &WsConnKey,
+    kind: WsMetricKind,
     state: WsConnectionState,
     rtt_ms: Option<u32>,
 ) -> WsConnectionMetrics {
@@ -287,17 +365,10 @@ fn build_conn_metric(
         label: SmolStr::new_static(label),
         short_label: SmolStr::new_static(short_label),
         scope: key.scope.clone(),
+        kind,
         state,
         rtt_ms,
         updated_at: UnixMillis::now(),
-    }
-}
-
-fn is_pong_message(msg: &WsMessage) -> bool {
-    match msg {
-        WsMessage::Pong(_) => true,
-        WsMessage::Text(text) => text.eq_ignore_ascii_case("pong") || text.contains("\"pong\""),
-        _ => false,
     }
 }
 
@@ -305,10 +376,12 @@ pub struct WsConnectionPool {
     runtime: Handle,
     transport: Arc<TransportHub>,
     reconnect: ReconnectPolicy,
+    rtt_config: WsRttConfig,
     slots: DashMap<WsConnKey, Arc<tokio::sync::Mutex<Option<Arc<WsSession>>>>>,
     metrics: Arc<WsMetricsTracker>,
     venue_epochs: [AtomicU64; VenueId::ALL.len()],
     venue_tokens: [Mutex<CancellationToken>; VenueId::ALL.len()],
+    next_prober_seed: AtomicU64,
 }
 
 impl WsConnectionPool {
@@ -320,11 +393,18 @@ impl WsConnectionPool {
             runtime,
             transport,
             reconnect,
+            rtt_config: WsRttConfig::market_default(),
             slots: DashMap::new(),
             metrics: Arc::new(WsMetricsTracker::new()),
             venue_epochs,
             venue_tokens,
+            next_prober_seed: AtomicU64::new(1),
         }
+    }
+
+    pub fn with_rtt_config(mut self, rtt_config: WsRttConfig) -> Self {
+        self.rtt_config = rtt_config;
+        self
     }
 
     pub fn venue_epoch(&self, venue: VenueId) -> u64 {
@@ -347,6 +427,25 @@ impl WsConnectionPool {
         self.metrics.remove(id);
     }
 
+    pub fn upsert_idle_probe_metric(&self, venue: VenueId, metric: WsConnectionMetrics) {
+        self.metrics.upsert_idle_probe(venue, metric);
+    }
+
+    pub fn remove_idle_probe_metric(&self, venue: VenueId) {
+        self.metrics.remove_idle_probe(venue);
+    }
+
+    pub fn has_active_venue_ws(&self, venue: VenueId) -> bool {
+        let has_slot = self.slots.iter().any(|entry| {
+            entry.key().venue == venue
+                && entry
+                    .value()
+                    .try_lock()
+                    .map_or(true, |g| g.as_ref().is_some_and(|s| !s.is_closed()))
+        });
+        has_slot || self.metrics.has_active_stream(venue)
+    }
+
     pub fn active_sessions(&self) -> usize {
         self.slots
             .iter()
@@ -354,9 +453,7 @@ impl WsConnectionPool {
                 entry
                     .value()
                     .try_lock()
-                    .ok()
-                    .and_then(|g| g.as_ref().map(|s| !s.is_closed()))
-                    .unwrap_or(true)
+                    .map_or(true, |g| g.as_ref().is_some_and(|s| !s.is_closed()))
             })
             .count()
     }
@@ -366,7 +463,7 @@ impl WsConnectionPool {
         key: WsConnKey,
         route_key: RouteKey,
         headers: HeaderMap,
-        heartbeat: Option<HeartbeatSpec>,
+        keepalive: Option<KeepaliveSpec>,
         cancel: &CancellationToken,
     ) -> Result<Arc<WsSession>, MarketError> {
         let epoch_before = self.venue_epoch(key.venue);
@@ -433,7 +530,9 @@ impl WsConnectionPool {
         });
 
         let metric_id = format_smolstr!("{}:{}", key.venue.as_str(), key.scope);
+        let prober_seed = self.next_prober_seed.fetch_add(1, Ordering::Relaxed);
         let actor_cfg = SessionActorConfig {
+            runtime: self.runtime.clone(),
             key,
             metric_id,
             metrics: Arc::clone(&self.metrics),
@@ -443,8 +542,10 @@ impl WsConnectionPool {
             route_key,
             url,
             headers,
-            heartbeat,
+            keepalive,
             reconnect: self.reconnect,
+            rtt_config: self.rtt_config,
+            prober_seed,
         };
         self.runtime.spawn(async move {
             run_session_actor(actor_cfg, stream, cmd_rx, session_cancel).await;
@@ -483,6 +584,8 @@ impl WsConnectionPool {
         }
         for key in stale_keys {
             self.slots.remove(&key);
+            self.metrics
+                .remove(&format_smolstr!("{}:{}", key.venue.as_str(), key.scope));
         }
     }
 
@@ -526,6 +629,7 @@ impl WsConnectionPool {
 }
 
 struct SessionActorConfig {
+    runtime: Handle,
     key: WsConnKey,
     metric_id: SmolStr,
     metrics: Arc<WsMetricsTracker>,
@@ -535,8 +639,10 @@ struct SessionActorConfig {
     route_key: RouteKey,
     url: Url,
     headers: HeaderMap,
-    heartbeat: Option<HeartbeatSpec>,
+    keepalive: Option<KeepaliveSpec>,
     reconnect: ReconnectPolicy,
+    rtt_config: WsRttConfig,
+    prober_seed: u64,
 }
 
 async fn run_session_actor(
@@ -548,6 +654,7 @@ async fn run_session_actor(
     let subs: Mutex<AHashMap<u64, RegisteredSub>> = Mutex::new(AHashMap::new());
     let mut active_stream = Some(initial_stream);
     let mut attempt: u32 = 0;
+    let mut conn_seq: u64 = 0;
 
     loop {
         if cancel.is_cancelled() {
@@ -560,18 +667,25 @@ async fn run_session_actor(
         }
         if let Some(mut stream) = active_stream.take() {
             attempt = 0;
-            cfg.metrics.upsert(build_conn_metric(
-                &cfg.metric_id,
-                &cfg.key,
-                WsConnectionState::Connected,
-                None,
-            ));
+            if !cancel.is_cancelled() {
+                cfg.metrics.upsert(build_conn_metric(
+                    &cfg.metric_id,
+                    &cfg.key,
+                    WsMetricKind::ActiveStream,
+                    WsConnectionState::Connected,
+                    None,
+                ));
+            }
             for sub in subs.lock().values() {
                 sub.producer.set_state(StreamState::Live);
             }
 
+            let seed = cfg
+                .prober_seed
+                .wrapping_add(conn_seq.wrapping_mul(0x9E37_79B9_7F4A_7C15));
+            conn_seq = conn_seq.wrapping_add(1);
             let disconnected =
-                drive_connected_stream(&mut stream, &mut cmd_rx, &subs, &cfg, &cancel).await;
+                drive_connected_stream(&mut stream, &mut cmd_rx, &subs, &cfg, seed, &cancel).await;
 
             stream.close().await;
             if !disconnected || cancel.is_cancelled() {
@@ -588,12 +702,15 @@ async fn run_session_actor(
             return;
         }
 
-        cfg.metrics.upsert(build_conn_metric(
-            &cfg.metric_id,
-            &cfg.key,
-            WsConnectionState::Reconnecting,
-            None,
-        ));
+        if !cancel.is_cancelled() {
+            cfg.metrics.upsert(build_conn_metric(
+                &cfg.metric_id,
+                &cfg.key,
+                WsMetricKind::ActiveStream,
+                WsConnectionState::Reconnecting,
+                None,
+            ));
+        }
         for sub in subs.lock().values() {
             sub.producer.set_state(StreamState::Reconnecting {
                 attempt: attempt + 1,
@@ -687,27 +804,47 @@ fn handle_reconnecting_cmd(
     }
 }
 
+struct CancelOnDrop(CancellationToken);
+
+impl Drop for CancelOnDrop {
+    fn drop(&mut self) {
+        self.0.cancel();
+    }
+}
+
 async fn drive_connected_stream(
     stream: &mut WsStream,
     cmd_rx: &mut mpsc::UnboundedReceiver<SessionCmd>,
     subs: &Mutex<AHashMap<u64, RegisteredSub>>,
     cfg: &SessionActorConfig,
+    seed: u64,
     cancel: &CancellationToken,
 ) -> bool {
-    let mut hb_state = cfg
-        .heartbeat
+    let conn_cancel = cancel.child_token();
+    let _conn_guard = CancelOnDrop(conn_cancel.clone());
+    let mut prober = WsRttProber::new(cfg.rtt_config, seed, std::time::Instant::now());
+    let (fallback_tx, mut fallback_rx) = mpsc::channel::<Result<u32, ()>>(1);
+    let mut keepalive_state = cfg
+        .keepalive
         .as_ref()
-        .map(|h| (h, tokio::time::Instant::now() + h.interval));
-    let mut last_hb_sent: Option<tokio::time::Instant> = None;
+        .map(|ka| (ka, tokio::time::Instant::now() + ka.interval));
 
     loop {
-        let hb_sleep = async {
-            match hb_state {
-                Some((hb, deadline)) => {
+        let keepalive_sleep = async {
+            match keepalive_state {
+                Some((ka, deadline)) => {
                     tokio::time::sleep_until(deadline).await;
-                    hb
+                    ka
                 }
-                None => std::future::pending::<&HeartbeatSpec>().await,
+                None => std::future::pending::<&KeepaliveSpec>().await,
+            }
+        };
+        let rtt_sleep = async {
+            match prober.next_deadline() {
+                Some(deadline) => {
+                    tokio::time::sleep_until(tokio::time::Instant::from_std(deadline)).await;
+                }
+                None => std::future::pending::<()>().await,
             }
         };
 
@@ -736,31 +873,99 @@ async fn drive_connected_stream(
                     }
                 }
             }
-            hb = hb_sleep => {
+            Some(res) = fallback_rx.recv() => {
+                let now = std::time::Instant::now();
+                let update = match res {
+                    Ok(ms) => prober.on_fallback_rtt(ms, now),
+                    Err(()) => prober.on_fallback_failed(now),
+                };
+                if update.changed && !cancel.is_cancelled() {
+                    cfg.metrics.upsert(build_conn_metric(
+                        &cfg.metric_id,
+                        &cfg.key,
+                        WsMetricKind::ActiveStream,
+                        WsConnectionState::Connected,
+                        update.rtt_ms,
+                    ));
+                }
+            }
+            ka = keepalive_sleep => {
                 let sent_at = tokio::time::Instant::now();
-                hb_state = Some((hb, sent_at + hb.interval));
-                last_hb_sent = Some(sent_at);
-                let _ = send_ws_message(stream, hb.payload.clone(), cancel).await;
+                keepalive_state = Some((ka, sent_at + ka.interval));
+                let _ = send_ws_message(stream, ka.payload.clone(), cancel).await;
+            }
+            _ = rtt_sleep => {
+                loop {
+                    let now = std::time::Instant::now();
+                    let (action, update) = prober.poll_action(now);
+                    if update.changed && !cancel.is_cancelled() {
+                        cfg.metrics.upsert(build_conn_metric(
+                            &cfg.metric_id,
+                            &cfg.key,
+                            WsMetricKind::ActiveStream,
+                            WsConnectionState::Connected,
+                            update.rtt_ms,
+                        ));
+                    }
+                    match action {
+                        WsRttAction::None => break,
+                        WsRttAction::SendPing(token) => {
+                            if stream
+                                .send_ping(Bytes::copy_from_slice(&token), &conn_cancel)
+                                .await
+                                .is_err()
+                            {
+                                return true;
+                            }
+                            prober.mark_ping_sent(token, std::time::Instant::now());
+                        }
+                        WsRttAction::TriggerFallbackProbe => {
+                            let transport = Arc::clone(&cfg.transport);
+                            let route_key = cfg.route_key.clone();
+                            let url = cfg.url.clone();
+                            let probe_cancel = conn_cancel.clone();
+                            let tx = fallback_tx.clone();
+                            cfg.runtime.spawn(async move {
+                                let res = transport
+                                    .prober()
+                                    .probe(&route_key, &url, &probe_cancel)
+                                    .await
+                                    .map(|sample| sample.rtt_ms)
+                                    .map_err(|_| ());
+                                let _ = tx.try_send(res);
+                            });
+                        }
+                        WsRttAction::DeadConnection => return true,
+                    }
+                }
             }
             incoming = stream.recv(cancel) => {
                 match incoming {
                     Ok(Some(WsMessage::Close)) | Ok(None) | Err(_) => return true,
-                    Ok(Some(msg)) => {
-                        if is_pong_message(&msg)
-                            && let Some(sent_at) = last_hb_sent.take()
-                        {
-                            let rtt_ms = sent_at.elapsed().as_millis().min(u32::MAX as u128) as u32;
+                    Ok(Some(WsMessage::Pong(payload))) => {
+                        let update = prober.on_pong(&payload, std::time::Instant::now());
+                        if update.changed && !cancel.is_cancelled() {
                             cfg.metrics.upsert(build_conn_metric(
                                 &cfg.metric_id,
                                 &cfg.key,
+                                WsMetricKind::ActiveStream,
                                 WsConnectionState::Connected,
-                                Some(rtt_ms),
+                                update.rtt_ms,
                             ));
                         }
-                        if let Some((hb, _)) = hb_state
-                            && !hb.send_while_active
+                        if let Some((ka, _)) = keepalive_state
+                            && !ka.send_while_active
                         {
-                            hb_state = Some((hb, tokio::time::Instant::now() + hb.interval));
+                            keepalive_state = Some((ka, tokio::time::Instant::now() + ka.interval));
+                        }
+                        fan_out_message(subs, WsMessage::Pong(payload));
+                    }
+                    Ok(Some(msg)) => {
+                        prober.on_non_pong_frame();
+                        if let Some((ka, _)) = keepalive_state
+                            && !ka.send_while_active
+                        {
+                            keepalive_state = Some((ka, tokio::time::Instant::now() + ka.interval));
                         }
                         fan_out_message(subs, msg);
                     }

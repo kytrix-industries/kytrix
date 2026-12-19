@@ -845,6 +845,9 @@ impl StatusBar {
                 dirty
             }
             ActivePopover::Connections => {
+                if changed_kind {
+                    self.venue_directory.probe_idle_venues();
+                }
                 let active_ref = Rc::clone(&self.active_popover);
                 let input = ConnectionCenterInput {
                     venue_states: self.cached_venue_states.as_ref(),

@@ -1720,6 +1720,7 @@ shell:
     kytrix_cloud: Kytrix 云服务
     open_network_settings: 代理设置
     open_venue_settings: 数据源设置
+    probe_scope: 探测
     refresh: 刷新目录
     retry: 重试
     route_label: "路由: %{route}"

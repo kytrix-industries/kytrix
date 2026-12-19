@@ -33,9 +33,9 @@ use market_model::{
     venue::{CapabilityId, OKX_SPOT, OKX_SWAP, VenueId, VenueRoute, venue_descriptor},
 };
 use market_runtime::{
-    adapter::{MarketFeedAdapter, PerpStatsAdapter, VenueAdapter, VenueContext},
+    adapter::{MarketFeedAdapter, PerpStatsAdapter, VenueAdapter, VenueContext, VenueProbeTarget},
     hub::MarketHub,
-    ws_pool::{ReconnectPolicy, WsConnectionPool},
+    ws_pool::{KeepaliveSpec, ReconnectPolicy, WsConnectionPool},
 };
 use parking_lot::RwLock;
 use proptest::prelude::*;
@@ -51,6 +51,7 @@ use transport::{
     hub::{TransportHub, TransportPolicy},
     ws::WsMessage,
 };
+use url::Url;
 use yawc::frame::{Frame, OpCode};
 
 use crate::{
@@ -61,9 +62,10 @@ use crate::{
     },
     endpoints::{
         CatalogIndex, OKX_EU_HTTP, OKX_EU_WS, OKX_GLOBAL_HTTP, OKX_GLOBAL_WS,
-        OKX_ORDER_BOOK_MAX_DEPTH, OKX_US_AU_HTTP, OKX_US_AU_WS, OkxEndpoints, OkxScope, okx_bar,
-        okx_heartbeat, okx_stats_period, parse_scope, require_swap_scope, resolve_listing_inst_id,
-        resolve_swap_inst_id, scope_capabilities, validate_adjustment, validate_depth,
+        OKX_ORDER_BOOK_MAX_DEPTH, OKX_ROUTE_KEY, OKX_US_AU_HTTP, OKX_US_AU_WS, OkxEndpoints,
+        OkxScope, okx_bar, okx_heartbeat, okx_stats_period, parse_scope, require_swap_scope,
+        resolve_listing_inst_id, resolve_swap_inst_id, scope_capabilities, validate_adjustment,
+        validate_depth,
     },
     http::{
         decode_okx_envelope, fetch_okx_body, map_okx_code, map_transport_error, validate_okx_http,
@@ -200,7 +202,9 @@ async fn spawn_okx_http_server(
                             async move {
                                 let path = req.uri().path().to_owned();
                                 let query = req.uri().query().unwrap_or("").to_owned();
-                                queries.lock().await.push(format!("{path}?{query}"));
+                                if req.method() != http::Method::HEAD {
+                                    queries.lock().await.push(format!("{path}?{query}"));
+                                }
 
                                 let (status, body) = match path.as_str() {
                                     "/api/v5/public/instruments" if query.contains("instType=SPOT") => (
@@ -708,7 +712,7 @@ async fn endpoints_regions_routes_timeframes_and_validators() {
         assert_eq!(okx_stats_period(tf), period);
     }
 
-    let hb = okx_heartbeat();
+    let hb: KeepaliveSpec = okx_heartbeat();
     assert_eq!(hb.interval, Duration::from_secs(20));
     assert!(!hb.send_while_active);
     assert_eq!(hb.payload, WsMessage::Text(SmolStr::new_static("ping")));
@@ -3113,4 +3117,64 @@ async fn disconnect_clears_catalog_and_resets_sub_id() {
         adapter.all_tickers(&ctx, spot_route()).await.unwrap().len(),
         1
     );
+}
+
+#[tokio::test]
+async fn probe_target_tracks_region_and_endpoint_override() {
+    let default_adapter = OkxAdapter::new();
+    let (ctx, venues_tx, _) = test_context(OkxRegion::Global);
+    assert_eq!(
+        default_adapter.probe_target(&ctx),
+        Some(VenueProbeTarget {
+            route_key: OKX_ROUTE_KEY,
+            url: Url::parse("wss://ws.okx.com/ws/v5/public").unwrap(),
+            label: SmolStr::new_static("OKX"),
+            short_label: SmolStr::new_static("OKX"),
+        })
+    );
+
+    for (region, expected_url) in [
+        (
+            OkxRegion::UnitedStatesAustralia,
+            "wss://wsus.okx.com/ws/v5/public",
+        ),
+        (OkxRegion::Europe, "wss://wseea.okx.com/ws/v5/public"),
+        (OkxRegion::Global, "wss://ws.okx.com/ws/v5/public"),
+    ] {
+        venues_tx
+            .send(Arc::new(VenuesSnapshot {
+                settings: VenueSettings {
+                    okx_region: region,
+                    ..VenueSettings::default()
+                },
+                generation: 2,
+            }))
+            .unwrap();
+        assert_eq!(
+            default_adapter.probe_target(&ctx),
+            Some(VenueProbeTarget {
+                route_key: OKX_ROUTE_KEY,
+                url: Url::parse(expected_url).unwrap(),
+                label: SmolStr::new_static("OKX"),
+                short_label: SmolStr::new_static("OKX"),
+            })
+        );
+    }
+
+    let override_adapter = OkxAdapter::with_endpoints(OkxEndpoints::new(
+        "http://127.0.0.1:8080",
+        "ws://127.0.0.1:8080",
+    ));
+    assert_eq!(
+        override_adapter.probe_target(&ctx),
+        Some(VenueProbeTarget {
+            route_key: OKX_ROUTE_KEY,
+            url: Url::parse("ws://127.0.0.1:8080/ws/v5/public").unwrap(),
+            label: SmolStr::new_static("OKX"),
+            short_label: SmolStr::new_static("OKX"),
+        })
+    );
+
+    let bad_adapter = OkxAdapter::with_endpoints(OkxEndpoints::new("http://127.0.0.1", "://bad"));
+    assert_eq!(bad_adapter.probe_target(&ctx), None);
 }

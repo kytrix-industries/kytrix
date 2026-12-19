@@ -11,7 +11,7 @@ use http::{
 use market_model::{error::MarketError, venue::VenueId};
 use market_runtime::{
     adapter::VenueContext,
-    ws_pool::{HeartbeatSpec, WsConnKey, WsSession, WsSubscription},
+    ws_pool::{KeepaliveSpec, WsConnKey, WsSession, WsSubscription},
 };
 use serde::{Serialize, de::DeserializeOwned};
 use smol_str::{SmolStr, format_smolstr};
@@ -30,7 +30,7 @@ use crate::{
     wire::WsSubMessage,
 };
 
-const ROUTE_KEY_HYPERLIQUID: &str = "venue:hyperliquid";
+pub(crate) const ROUTE_KEY_HYPERLIQUID: &str = "venue:hyperliquid";
 const PING_PAYLOAD: &str = r#"{"method":"ping"}"#;
 const DEFAULT_STREAM_CAPACITY: usize = 256;
 
@@ -45,6 +45,10 @@ impl HyperliquidClient {
             endpoints,
             limiter: RateLimiter::new(rate_limit),
         }
+    }
+
+    pub(crate) fn endpoints(&self) -> &HyperliquidEndpoints {
+        &self.endpoints
     }
 
     pub(crate) async fn post_info<Req: Serialize, Resp: DeserializeOwned>(
@@ -143,7 +147,7 @@ impl HyperliquidClient {
             url: self.endpoints.ws_url.clone(),
             credential_generation: 0,
         };
-        let heartbeat = HeartbeatSpec {
+        let keepalive = KeepaliveSpec {
             interval: self.endpoints.heartbeat_interval,
             send_while_active: false,
             payload: WsMessage::Text(SmolStr::new_static(PING_PAYLOAD)),
@@ -154,7 +158,7 @@ impl HyperliquidClient {
                 key,
                 RouteKey::new_static(ROUTE_KEY_HYPERLIQUID),
                 HeaderMap::new(),
-                Some(heartbeat),
+                Some(keepalive),
                 &cancel,
             )
             .await

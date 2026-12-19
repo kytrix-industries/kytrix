@@ -35,6 +35,7 @@ pub trait VenueDirectory: Send + Sync {
     fn load(&self, venue: VenueId) -> BoxFuture<'_, Result<(), MarketError>>;
     fn cancel_load(&self, venue: VenueId);
     fn disconnect(&self, venue: VenueId) -> BoxFuture<'_, ()>;
+    fn probe_idle_venues(&self) {}
 }
 
 pub trait CatalogReader: Send + Sync {

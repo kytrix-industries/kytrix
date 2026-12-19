@@ -12,7 +12,7 @@ use data_core::{
     address::SolanaAddress,
     download::BoxFuture,
     stream::{StreamCloseReason, StreamEvent, StreamState},
-    ws_metrics::WsConnectionState,
+    ws_metrics::{WsConnectionState, WsMetricKind},
 };
 use http::StatusCode;
 use kytrix_model::{
@@ -23,11 +23,13 @@ use kytrix_model::{
 };
 use kytrix_proto as proto;
 use proptest::prelude::*;
+use prost::Message as _;
 use smol_str::SmolStr;
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     net::TcpStream,
     runtime::{Handle, Runtime},
+    sync::mpsc,
 };
 use tokio_util::sync::CancellationToken;
 use transport::{
@@ -46,8 +48,8 @@ use crate::{
     fake_server_tests::{FakeHttpReply, FakeKytrixServer, WsAction, default_ws_action},
     ws::{
         client::KytrixClient,
-        protocol::KytrixClientConfig,
-        session::{WsSocket, compute_reconnect_delay, sample_ping_interval},
+        protocol::{DEFAULT_PING_INTERVAL, DEFAULT_PONG_TIMEOUT, KytrixClientConfig},
+        session::{WsSocket, compute_reconnect_delay},
     },
 };
 
@@ -132,22 +134,12 @@ async fn wait_for_close_reason<T>(
 
 #[test]
 fn ping_interval_and_reconnect_backoff_helpers() {
-    let fixed = KytrixClientConfig {
-        ping_interval_min: Duration::from_secs(10),
-        ping_interval_max: Duration::from_secs(10),
-        ..KytrixClientConfig::default()
-    };
-    assert_eq!(sample_ping_interval(&fixed), Duration::from_secs(10));
-
-    let ranged = KytrixClientConfig {
-        ping_interval_min: Duration::from_millis(100),
-        ping_interval_max: Duration::from_millis(200),
-        ..KytrixClientConfig::default()
-    };
-    let sampled = sample_ping_interval(&ranged);
-    assert!(sampled >= Duration::from_millis(100) && sampled <= Duration::from_millis(200));
-
     let cfg = KytrixClientConfig::default();
+    assert_eq!(cfg.ping_interval, DEFAULT_PING_INTERVAL);
+    assert_eq!(cfg.pong_timeout, DEFAULT_PONG_TIMEOUT);
+    assert_eq!(DEFAULT_PING_INTERVAL, Duration::from_secs(15));
+    assert_eq!(DEFAULT_PONG_TIMEOUT, Duration::from_secs(10));
+
     assert_eq!(compute_reconnect_delay(&cfg, 1), Duration::from_millis(250));
     assert_eq!(compute_reconnect_delay(&cfg, 2), Duration::from_millis(500));
     assert_eq!(
@@ -211,8 +203,7 @@ fn ws_client_all_domains_rpcs_subscriptions_and_idle_grace() {
         let cfg = KytrixClientConfig {
             idle_grace: Duration::from_millis(120),
             operation_timeout: Duration::from_secs(2),
-            ping_interval_min: Duration::from_secs(60),
-            ping_interval_max: Duration::from_secs(60),
+            ping_interval: Duration::from_secs(60),
             pong_timeout: Duration::from_secs(2),
             reconnect_base: Duration::from_millis(30),
             reconnect_max: Duration::from_millis(120),
@@ -621,8 +612,7 @@ fn ws_client_heartbeat_reconnect_auth_challenge_and_invalidations() {
         let cfg = KytrixClientConfig {
             idle_grace: Duration::from_secs(30),
             operation_timeout: Duration::from_millis(120),
-            ping_interval_min: Duration::from_millis(40),
-            ping_interval_max: Duration::from_millis(40),
+            ping_interval: Duration::from_millis(40),
             pong_timeout: Duration::from_millis(80),
             reconnect_base: Duration::from_millis(30),
             reconnect_max: Duration::from_millis(90),
@@ -995,8 +985,7 @@ fn ws_client_edge_cases_all_streams_reauth_and_proxy_errors() {
         let cfg = KytrixClientConfig {
             idle_grace: Duration::from_secs(30),
             operation_timeout: Duration::from_millis(120),
-            ping_interval_min: Duration::from_secs(30),
-            ping_interval_max: Duration::from_secs(30),
+            ping_interval: Duration::from_secs(30),
             pong_timeout: Duration::from_secs(2),
             reconnect_base: Duration::from_millis(40),
             reconnect_max: Duration::from_millis(80),
@@ -1616,8 +1605,7 @@ fn ws_client_injected_socket_write_read_and_ping_errors() {
             server.endpoints(),
             test_handle(),
             KytrixClientConfig {
-                ping_interval_min: Duration::from_millis(20),
-                ping_interval_max: Duration::from_millis(20),
+                ping_interval: Duration::from_millis(20),
                 pong_timeout: Duration::from_secs(2),
                 operation_timeout: Duration::from_secs(2),
                 ..KytrixClientConfig::default()
@@ -1636,5 +1624,337 @@ fn ws_client_injected_socket_write_read_and_ping_errors() {
             Err(KytrixError::Network { .. })
         ));
         ping_client.shutdown();
+    });
+}
+
+struct ProbeTestWsSocket {
+    incoming_tx: mpsc::UnboundedSender<WsMessage>,
+    incoming_rx: mpsc::UnboundedReceiver<WsMessage>,
+    ping_tx: mpsc::UnboundedSender<Bytes>,
+}
+
+impl WsSocket for ProbeTestWsSocket {
+    fn route_proxy(&self) -> ResolvedProxy {
+        ResolvedProxy::Direct
+    }
+
+    fn send_binary<'a>(
+        &'a mut self,
+        data: Bytes,
+        _cancel: &'a CancellationToken,
+    ) -> BoxFuture<'a, Result<(), TransportError>> {
+        let incoming_tx = self.incoming_tx.clone();
+        Box::pin(async move {
+            if let Ok(req) = proto::Request::decode(data.as_ref()) {
+                let id = req.id;
+                if let WsAction::Reply(payload) = default_ws_action(req) {
+                    let msg = proto::ServerMessage {
+                        message: Some(proto::server_message::Message::Response(proto::Response {
+                            id,
+                            response: Some(payload),
+                        })),
+                    };
+                    let _ = incoming_tx.send(WsMessage::Binary(Bytes::from(msg.encode_to_vec())));
+                }
+            }
+            Ok(())
+        })
+    }
+
+    fn send_ping<'a>(
+        &'a mut self,
+        payload: Bytes,
+        _cancel: &'a CancellationToken,
+    ) -> BoxFuture<'a, Result<(), TransportError>> {
+        let _ = self.ping_tx.send(payload);
+        Box::pin(async { Ok(()) })
+    }
+
+    fn recv<'a>(
+        &'a mut self,
+        _cancel: &'a CancellationToken,
+    ) -> BoxFuture<'a, Result<Option<WsMessage>, TransportError>> {
+        Box::pin(async move { Ok(self.incoming_rx.recv().await) })
+    }
+
+    fn close(self: Box<Self>) -> BoxFuture<'static, ()> {
+        Box::pin(async {})
+    }
+}
+
+type ProbeConnHandle = (
+    mpsc::UnboundedSender<WsMessage>,
+    mpsc::UnboundedReceiver<Bytes>,
+);
+
+fn probe_test_connector() -> (
+    crate::ws::session::WsConnectFn,
+    mpsc::UnboundedReceiver<ProbeConnHandle>,
+) {
+    let (conn_tx, conn_rx) = mpsc::unbounded_channel();
+    let connector: crate::ws::session::WsConnectFn = Arc::new(move |_, _, _| {
+        let conn_tx = conn_tx.clone();
+        Box::pin(async move {
+            let (incoming_tx, incoming_rx) = mpsc::unbounded_channel();
+            let (ping_tx, ping_rx) = mpsc::unbounded_channel();
+            let _ = conn_tx.send((incoming_tx.clone(), ping_rx));
+            Ok(Box::new(ProbeTestWsSocket {
+                incoming_tx,
+                incoming_rx,
+                ping_tx,
+            }) as Box<dyn WsSocket>)
+        })
+    });
+    (connector, conn_rx)
+}
+
+#[test]
+fn ws_client_t0_rtt_and_mismatched_pong_rejection() {
+    test_rt().block_on(async {
+        let server = FakeKytrixServer::start(test_handle()).await;
+        let transport = plaintext_transport();
+        let secrets: Arc<dyn SecretStore> = Arc::new(InMemorySecretStore::new());
+        let auth = Arc::new(AuthClient::new(
+            server.endpoints(),
+            Arc::clone(&transport),
+            secrets,
+            test_handle(),
+        ));
+        sign_in(&auth).await;
+
+        let (connector, mut conn_rx) = probe_test_connector();
+        let client = KytrixClient::with_connector(
+            Arc::clone(&auth),
+            Arc::clone(&transport),
+            server.endpoints(),
+            test_handle(),
+            KytrixClientConfig {
+                ping_interval: Duration::from_secs(60),
+                pong_timeout: Duration::from_secs(5),
+                ..KytrixClientConfig::default()
+            },
+            Arc::new(|| 1_700_000_000i64),
+            connector,
+        );
+        let mut ws_metrics_rx = client.subscribe_ws_metrics();
+
+        let pizza = client.fetch_pentagon_pizza().await.expect("pizza");
+        assert_eq!(pizza.defcon_level, 3);
+
+        let (tx, mut ping_rx) = tokio::time::timeout(Duration::from_secs(1), conn_rx.recv())
+            .await
+            .expect("conn timeout")
+            .expect("conn handle");
+        let token = tokio::time::timeout(Duration::from_secs(1), ping_rx.recv())
+            .await
+            .expect("t0 ping timeout")
+            .expect("t0 ping");
+        assert_eq!(token.len(), 8);
+
+        let initial_metric = ws_metrics_rx.borrow().clone().expect("connected metric");
+        assert_eq!(initial_metric.kind, WsMetricKind::ActiveStream);
+        assert_eq!(initial_metric.state, WsConnectionState::Connected);
+        assert_eq!(initial_metric.rtt_ms, None);
+
+        let mut bad_token = token.to_vec();
+        bad_token[7] ^= 0xff;
+        let _ = tx.send(WsMessage::Pong(Bytes::from(bad_token)));
+        let _ = tx.send(WsMessage::Pong(Bytes::from_static(b"short")));
+        let _ = tx.send(WsMessage::Pong(Bytes::from_static(b"unsolict")));
+        let _ = tx.send(WsMessage::Ping(Bytes::from_static(b"srv")));
+
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        assert_eq!(ws_metrics_rx.borrow().as_ref().and_then(|m| m.rtt_ms), None);
+
+        let _ = tx.send(WsMessage::Pong(token));
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(1);
+        while ws_metrics_rx
+            .borrow()
+            .as_ref()
+            .and_then(|m| m.rtt_ms)
+            .is_none()
+        {
+            let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+            tokio::time::timeout(remaining, ws_metrics_rx.changed())
+                .await
+                .expect("rtt update timeout")
+                .expect("metrics channel");
+        }
+        let updated = ws_metrics_rx.borrow().clone().expect("updated metric");
+        assert_eq!(updated.kind, WsMetricKind::ActiveStream);
+        assert_eq!(updated.state, WsConnectionState::Connected);
+        assert!(updated.rtt_ms.is_some_and(|ms| ms >= 15));
+
+        client.shutdown();
+    });
+}
+
+#[test]
+fn ws_client_strict_rfc6455_liveness_reconnects_with_active_binary_stream() {
+    test_rt().block_on(async {
+        let server = FakeKytrixServer::start(test_handle()).await;
+        let transport = plaintext_transport();
+        let secrets: Arc<dyn SecretStore> = Arc::new(InMemorySecretStore::new());
+        let auth = Arc::new(AuthClient::new(
+            server.endpoints(),
+            Arc::clone(&transport),
+            secrets,
+            test_handle(),
+        ));
+        sign_in(&auth).await;
+
+        let (connector, mut conn_rx) = probe_test_connector();
+        let client = KytrixClient::with_connector(
+            Arc::clone(&auth),
+            Arc::clone(&transport),
+            server.endpoints(),
+            test_handle(),
+            KytrixClientConfig {
+                ping_interval: Duration::from_secs(60),
+                pong_timeout: Duration::from_millis(80),
+                reconnect_base: Duration::from_millis(20),
+                reconnect_max: Duration::from_millis(40),
+                ..KytrixClientConfig::default()
+            },
+            Arc::new(|| 1_700_000_000i64),
+            connector,
+        );
+        let mut ws_metrics_rx = client.subscribe_ws_metrics();
+
+        let mut news = client.subscribe_news().await.expect("sub news");
+        let (tx1, mut ping_rx1) = tokio::time::timeout(Duration::from_secs(1), conn_rx.recv())
+            .await
+            .expect("conn1 timeout")
+            .expect("conn1");
+        let _ping1 = tokio::time::timeout(Duration::from_secs(1), ping_rx1.recv())
+            .await
+            .expect("ping1 timeout")
+            .expect("ping1");
+
+        let news_msg = proto::ServerMessage {
+            message: Some(proto::server_message::Message::Event(proto::Event {
+                event: Some(proto::event::Event::News(proto::types::v1::News {
+                    kind: proto::types::v1::NewsKind::Crypto as i32,
+                    title: None,
+                    content: "keep-streaming".to_owned(),
+                    timestamp: 1000,
+                })),
+            })),
+        };
+        let news_bytes = Bytes::from(news_msg.encode_to_vec());
+
+        let mut reconnected = None;
+        for _ in 0..12 {
+            let _ = tx1.send(WsMessage::Binary(news_bytes.clone()));
+            if let Ok(Some(conn2)) =
+                tokio::time::timeout(Duration::from_millis(20), conn_rx.recv()).await
+            {
+                reconnected = Some(conn2);
+                break;
+            }
+        }
+        let (tx2, mut ping_rx2) = match reconnected {
+            Some(c) => c,
+            None => tokio::time::timeout(Duration::from_secs(1), conn_rx.recv())
+                .await
+                .expect("reconnect timeout")
+                .expect("conn2"),
+        };
+        assert_eq!(
+            next_item(&mut news).await.content.as_str(),
+            "keep-streaming"
+        );
+
+        let ping2 = tokio::time::timeout(Duration::from_secs(1), ping_rx2.recv())
+            .await
+            .expect("ping2 timeout")
+            .expect("ping2");
+        tokio::time::sleep(Duration::from_millis(5)).await;
+        let _ = tx2.send(WsMessage::Pong(ping2));
+
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(1);
+        loop {
+            if let Some(m) = ws_metrics_rx.borrow().as_ref()
+                && m.state == WsConnectionState::Connected
+                && m.rtt_ms.is_some()
+                && m.kind == WsMetricKind::ActiveStream
+            {
+                break;
+            }
+            let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+            tokio::time::timeout(remaining, ws_metrics_rx.changed())
+                .await
+                .expect("conn2 metrics timeout")
+                .expect("metrics channel");
+        }
+
+        client.shutdown();
+    });
+}
+
+#[test]
+fn ws_client_five_sample_median_filtering() {
+    test_rt().block_on(async {
+        let server = FakeKytrixServer::start(test_handle()).await;
+        let transport = plaintext_transport();
+        let secrets: Arc<dyn SecretStore> = Arc::new(InMemorySecretStore::new());
+        let auth = Arc::new(AuthClient::new(
+            server.endpoints(),
+            Arc::clone(&transport),
+            secrets,
+            test_handle(),
+        ));
+        sign_in(&auth).await;
+
+        let (connector, mut conn_rx) = probe_test_connector();
+        let client = KytrixClient::with_connector(
+            Arc::clone(&auth),
+            Arc::clone(&transport),
+            server.endpoints(),
+            test_handle(),
+            KytrixClientConfig {
+                ping_interval: Duration::from_millis(30),
+                pong_timeout: Duration::from_secs(2),
+                ..KytrixClientConfig::default()
+            },
+            Arc::new(|| 1_700_000_000i64),
+            connector,
+        );
+        let ws_metrics_rx = client.subscribe_ws_metrics();
+
+        let _news = client.subscribe_news().await.expect("sub news");
+        let (tx, mut ping_rx) = tokio::time::timeout(Duration::from_secs(1), conn_rx.recv())
+            .await
+            .expect("conn timeout")
+            .expect("conn");
+
+        let delays_ms = [10u64, 20, 220, 30, 40];
+        for delay_ms in delays_ms {
+            let token = tokio::time::timeout(Duration::from_secs(1), ping_rx.recv())
+                .await
+                .expect("ping timeout")
+                .expect("ping");
+            tokio::time::sleep(Duration::from_millis(delay_ms)).await;
+            let _ = tx.send(WsMessage::Pong(token));
+        }
+
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(1);
+        loop {
+            if let Some(m) = ws_metrics_rx.borrow().as_ref()
+                && let Some(rtt) = m.rtt_ms
+                && rtt >= 25
+            {
+                assert!(rtt < 100, "median must reject 220ms spike, got {rtt}");
+                assert_eq!(m.kind, WsMetricKind::ActiveStream);
+                break;
+            }
+            if tokio::time::Instant::now() >= deadline {
+                let last = ws_metrics_rx.borrow().clone();
+                panic!("median rtt did not converge as expected: {last:?}");
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+
+        client.shutdown();
     });
 }

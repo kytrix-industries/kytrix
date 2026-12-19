@@ -7,7 +7,7 @@ use std::{
 use data_core::{
     download::{DownloadManager, ReleaseFormat, ReleaseManifest, ReleasePlatformAsset},
     time::UnixMillis,
-    ws_metrics::{WsConnectionMetrics, WsConnectionState},
+    ws_metrics::{WsConnectionMetrics, WsConnectionState, WsMetricKind},
 };
 use jiff::Timestamp;
 use kytrix::{
@@ -162,6 +162,7 @@ fn updater_lifecycle_and_statusbar_ws_telemetry() {
             label: SmolStr::new_static("Binance"),
             short_label: SmolStr::new_static("BIN"),
             scope: SmolStr::new_static("spot"),
+            kind: WsMetricKind::ActiveStream,
             state: WsConnectionState::Connected,
             rtt_ms: Some(24),
             updated_at,
@@ -171,6 +172,7 @@ fn updater_lifecycle_and_statusbar_ws_telemetry() {
             label: SmolStr::new_static("OKX"),
             short_label: SmolStr::new_static("OKX"),
             scope: SmolStr::new_static("swap"),
+            kind: WsMetricKind::ActiveStream,
             state: WsConnectionState::Connected,
             rtt_ms: Some(92),
             updated_at,
@@ -180,6 +182,7 @@ fn updater_lifecycle_and_statusbar_ws_telemetry() {
             label: SmolStr::new_static("Longbridge"),
             short_label: SmolStr::new_static("LB"),
             scope: SmolStr::new_static("quote"),
+            kind: WsMetricKind::ActiveStream,
             state: WsConnectionState::Reconnecting,
             rtt_ms: Some(185),
             updated_at,
@@ -190,6 +193,7 @@ fn updater_lifecycle_and_statusbar_ws_telemetry() {
         label: SmolStr::new_static("Kytrix"),
         short_label: SmolStr::new_static("KX"),
         scope: SmolStr::new_static("cloud"),
+        kind: WsMetricKind::ActiveStream,
         state: WsConnectionState::Connected,
         rtt_ms: Some(18),
         updated_at,

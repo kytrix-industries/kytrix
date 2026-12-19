@@ -4,7 +4,7 @@ use config::schema::{AppConfig, NamedProxyConfig, ProxyProtocol, ProxyRoute};
 use data_core::{
     decimal::parse_decimal,
     time::UnixMillis,
-    ws_metrics::{WsConnectionMetrics, WsConnectionState},
+    ws_metrics::{WsConnectionMetrics, WsConnectionState, WsMetricKind},
 };
 use i18n::locale::Locale;
 use jiff::Timestamp;
@@ -54,6 +54,7 @@ fn ws_metric(
         label: SmolStr::new_static(label),
         short_label: SmolStr::new_static(label),
         scope: SmolStr::new_static(scope),
+        kind: WsMetricKind::ActiveStream,
         state,
         rtt_ms,
         updated_at: UnixMillis::new(1_784_125_800_000).expect("ts"),
@@ -927,4 +928,159 @@ fn kytrix_new_surfaces_zero_text_overlap_in_en_and_zh_cn() {
     }
 
     let _ = LogicalPoint::new(px(0.0), px(0.0));
+}
+
+fn idle_probe_metric_at(
+    id: &'static str,
+    label: &'static str,
+    rtt_ms: Option<u32>,
+    ts_ms: i64,
+) -> WsConnectionMetrics {
+    WsConnectionMetrics {
+        id: SmolStr::new_static(id),
+        label: SmolStr::new_static(label),
+        short_label: SmolStr::new_static(label),
+        scope: SmolStr::new_static("probe"),
+        kind: WsMetricKind::IdleProbe,
+        state: WsConnectionState::Connected,
+        rtt_ms,
+        updated_at: UnixMillis::new(ts_ms).expect("ts"),
+    }
+}
+
+#[test]
+fn kytrix_idle_probe_steady_and_identical_rtt_zero_churn_and_zero_dom_mutations() {
+    let fixed: Timestamp = "2026-07-15T14:30:00Z".parse().expect("ts");
+    let mut h = TestHarness::build(false, None, fixed);
+    h.resize(1280.0, 720.0);
+
+    h.market
+        .set_venue_state(VenueId::Binance, VenueLoadState::Loaded);
+    h.market
+        .set_venue_state(VenueId::Okx, VenueLoadState::Loaded);
+    let _ = h.market_ws_tx.send(Arc::from(vec![
+        idle_probe_metric_at("binance:probe", "Binance", Some(28), 1_784_125_800_000),
+        idle_probe_metric_at("okx:probe", "OKX", Some(42), 1_784_125_800_000),
+    ]));
+    for _ in 0..12 {
+        h.step_ms(16.0);
+    }
+    assert!(!h.shell.statusbar().connection_popover_open());
+    assert!(h.shell.statusbar().right_slot_chip_nodes().is_empty());
+    assert!(h.shell.statusbar().right_slot_divider_node().is_none());
+
+    let theme = h.shell.host().current_theme(h.headless.reactive());
+    let tr = h.shell.host().language.translate().clone();
+    let sum_before = h.shell.statusbar().right_slot_summary_node();
+    let closed_nodes = h.headless.window(h.win_id).expect("win").live_node_count();
+    let closed_rebuilds = h.headless.batch_rebuilds(h.win_id);
+
+    for step in 1i64..=5 {
+        let ts = 1_784_125_800_000 + step * 10_000;
+        let _ = h.market_ws_tx.send(Arc::from(vec![
+            idle_probe_metric_at("binance:probe", "Binance", Some(28), ts),
+            idle_probe_metric_at("okx:probe", "OKX", Some(42), ts),
+        ]));
+        let dirty = {
+            let win = h.headless.window_mut(h.win_id).expect("win");
+            h.shell.statusbar_mut().sync(win, &theme, &tr)
+        };
+        assert!(
+            !dirty,
+            "identical idle probe update step={step} must not mutate StatusBar"
+        );
+        let out = h.headless.step_window(h.win_id, 16.0).expect("step");
+        assert!(!out.did_layout && !out.did_paint);
+    }
+
+    let mut closed_non_idle = 0u64;
+    let mut closed_layout = 0u64;
+    let mut closed_paint = 0u64;
+    let mut closed_churn = 0u64;
+    for _ in 0..24 {
+        {
+            let (win, reactive) = h
+                .headless
+                .window_and_reactive_mut(h.win_id)
+                .expect("window");
+            let _ = h.shell.tick_frame(win, reactive, 0.0166);
+        }
+        let out = h.headless.step_window(h.win_id, 16.6).expect("step");
+        if !out.idle {
+            closed_non_idle += 1;
+        }
+        if out.did_layout {
+            closed_layout += 1;
+        }
+        if out.did_paint {
+            closed_paint += 1;
+        }
+        let cur = h.headless.window(h.win_id).expect("win").live_node_count();
+        closed_churn = closed_churn.max(cur.abs_diff(closed_nodes) as u64);
+    }
+    assert_eq!(closed_non_idle, 0);
+    assert_eq!(closed_layout, 0);
+    assert_eq!(closed_paint, 0);
+    assert_eq!(closed_churn, 0);
+    assert_eq!(h.headless.batch_rebuilds(h.win_id), closed_rebuilds);
+    assert_eq!(h.shell.statusbar().right_slot_summary_node(), sum_before);
+
+    h.click_node(h.shell.statusbar().right_slot_node());
+    for _ in 0..20 {
+        h.step_ms(16.0);
+    }
+    assert!(h.shell.statusbar().connection_popover_open());
+    let card_before = h.shell.statusbar().active_card_node().expect("open card");
+    let open_nodes = h.headless.window(h.win_id).expect("win").live_node_count();
+    let open_rebuilds = h.headless.batch_rebuilds(h.win_id);
+
+    for step in 10i64..=14 {
+        let ts = 1_784_125_800_000 + step * 10_000;
+        let _ = h.market_ws_tx.send(Arc::from(vec![
+            idle_probe_metric_at("binance:probe", "Binance", Some(28), ts),
+            idle_probe_metric_at("okx:probe", "OKX", Some(42), ts),
+        ]));
+        let dirty = {
+            let win = h.headless.window_mut(h.win_id).expect("win");
+            h.shell.statusbar_mut().sync(win, &theme, &tr)
+        };
+        assert!(
+            !dirty,
+            "identical idle probe update with open ConnectionCenter step={step} must produce zero DOM mutations"
+        );
+        let out = h.headless.step_window(h.win_id, 16.0).expect("step");
+        assert!(!out.did_layout && !out.did_paint);
+    }
+
+    let mut open_non_idle = 0u64;
+    let mut open_layout = 0u64;
+    let mut open_paint = 0u64;
+    let mut open_churn = 0u64;
+    for _ in 0..16 {
+        {
+            let (win, reactive) = h
+                .headless
+                .window_and_reactive_mut(h.win_id)
+                .expect("window");
+            let _ = h.shell.tick_frame(win, reactive, 0.0166);
+        }
+        let out = h.headless.step_window(h.win_id, 16.6).expect("step");
+        if !out.idle {
+            open_non_idle += 1;
+        }
+        if out.did_layout {
+            open_layout += 1;
+        }
+        if out.did_paint {
+            open_paint += 1;
+        }
+        let cur = h.headless.window(h.win_id).expect("win").live_node_count();
+        open_churn = open_churn.max(cur.abs_diff(open_nodes) as u64);
+    }
+    assert_eq!(open_non_idle, 0);
+    assert_eq!(open_layout, 0);
+    assert_eq!(open_paint, 0);
+    assert_eq!(open_churn, 0);
+    assert_eq!(h.headless.batch_rebuilds(h.win_id), open_rebuilds);
+    assert_eq!(h.shell.statusbar().active_card_node(), Some(card_before));
 }

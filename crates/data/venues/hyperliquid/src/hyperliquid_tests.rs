@@ -44,6 +44,7 @@ use market_model::{
 use market_runtime::{
     adapter::{
         HyperliquidWalletAdapter, MarketFeedAdapter, PredictionAdapter, VenueAdapter, VenueContext,
+        VenueProbeTarget,
     },
     ws_pool::{ReconnectPolicy, WsConnectionPool},
 };
@@ -59,7 +60,9 @@ use tokio_util::sync::CancellationToken;
 use transport::{
     error::TransportError,
     hub::{TransportHub, TransportPolicy},
+    proxy::router::RouteKey,
 };
+use url::Url;
 use yawc::frame::{Frame, OpCode};
 
 use crate::{
@@ -747,6 +750,43 @@ fn wire_dto_parsing_and_malformed_payload_defense() {
     assert!(decode_fast_asset_ctxs(&oversized, 64).is_err());
     let bad_json = deflate_b64("not-json");
     assert!(decode_fast_asset_ctxs(&bad_json, 1024).is_err());
+}
+
+#[tokio::test]
+async fn probe_target_resolves_valid_and_rejects_invalid_ws_url() {
+    let ctx = build_venue_ctx(ReconnectPolicy::default());
+    let adapter = HyperliquidAdapter::default();
+    let target = adapter.probe_target(&ctx).unwrap();
+    assert_eq!(
+        target,
+        VenueProbeTarget {
+            route_key: RouteKey::new_static("venue:hyperliquid"),
+            url: Url::parse(DEFAULT_WS_URL).unwrap(),
+            label: SmolStr::new_static("Hyperliquid"),
+            short_label: SmolStr::new_static("HL"),
+        }
+    );
+
+    let custom_adapter = HyperliquidAdapter::with_config(
+        HyperliquidEndpoints {
+            info_url: SmolStr::new_static(DEFAULT_HTTP_URL),
+            ws_url: SmolStr::new_static("ws://127.0.0.1:9001/ws"),
+            heartbeat_interval: Duration::from_secs(15),
+        },
+        fast_rate_limit(),
+    );
+    let custom_target = custom_adapter.probe_target(&ctx).unwrap();
+    assert_eq!(custom_target.url.as_str(), "ws://127.0.0.1:9001/ws");
+
+    let bad_adapter = HyperliquidAdapter::with_config(
+        HyperliquidEndpoints {
+            info_url: SmolStr::new_static(DEFAULT_HTTP_URL),
+            ws_url: SmolStr::new_static("://not-a-valid-url"),
+            heartbeat_interval: Duration::from_secs(20),
+        },
+        fast_rate_limit(),
+    );
+    assert!(bad_adapter.probe_target(&ctx).is_none());
 }
 
 #[tokio::test]

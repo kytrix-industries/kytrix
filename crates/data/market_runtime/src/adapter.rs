@@ -22,9 +22,11 @@ use market_model::{
     },
     venue::{ScopeDescriptor, VenueId, VenueRoute},
 };
+use smol_str::SmolStr;
 use tokio::{runtime::Handle, sync::watch};
 use tokio_util::sync::CancellationToken;
-use transport::hub::TransportHub;
+use transport::{hub::TransportHub, proxy::router::RouteKey};
+use url::Url;
 
 use crate::ws_pool::WsConnectionPool;
 
@@ -43,8 +45,20 @@ pub struct LoadedCatalog {
     pub listings: Vec<ListingInfo>,
 }
 
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct VenueProbeTarget {
+    pub route_key: RouteKey,
+    pub url: Url,
+    pub label: SmolStr,
+    pub short_label: SmolStr,
+}
+
 pub trait VenueAdapter: Send + Sync {
     fn venue_id(&self) -> VenueId;
+
+    fn probe_target(&self, _ctx: &VenueContext) -> Option<VenueProbeTarget> {
+        None
+    }
 
     fn load_catalog<'a>(
         &'a self,

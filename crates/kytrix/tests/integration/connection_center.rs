@@ -3,7 +3,7 @@ use std::{sync::Arc, time::Duration};
 use config::schema::{AppConfig, NamedProxyConfig, ProxyProtocol, ProxyRoute};
 use data_core::{
     time::UnixMillis,
-    ws_metrics::{WsConnectionMetrics, WsConnectionState},
+    ws_metrics::{WsConnectionMetrics, WsConnectionState, WsMetricKind},
 };
 use i18n::locale::Locale;
 use jiff::Timestamp;
@@ -39,7 +39,25 @@ fn ws_metric(
         label: SmolStr::new_static(label),
         short_label: SmolStr::new_static(label),
         scope: SmolStr::new_static(scope),
+        kind: WsMetricKind::ActiveStream,
         state,
+        rtt_ms,
+        updated_at: UnixMillis::new(1_784_125_800_000).expect("ts"),
+    }
+}
+
+fn idle_probe_metric(
+    id: &'static str,
+    label: &'static str,
+    rtt_ms: Option<u32>,
+) -> WsConnectionMetrics {
+    WsConnectionMetrics {
+        id: SmolStr::new_static(id),
+        label: SmolStr::new_static(label),
+        short_label: SmolStr::new_static(label),
+        scope: SmolStr::new_static("probe"),
+        kind: WsMetricKind::IdleProbe,
+        state: WsConnectionState::Connected,
         rtt_ms,
         updated_at: UnixMillis::new(1_784_125_800_000).expect("ts"),
     }
@@ -844,5 +862,154 @@ fn multiscope_ws_aggregation_and_kytrix_cloud_isolation() {
             "missing `{expected}` in Connection Center: {card_texts:?}"
         );
     }
+    assert_no_visible_text_overlap(h.headless.window(h.win_id).expect("win"));
+}
+
+#[test]
+fn idle_probe_renders_in_connection_center_keeps_zero_statusbar_chips_and_drives_health_tone() {
+    let fixed: Timestamp = "2026-07-15T14:30:00Z".parse().expect("ts");
+    let mut h = TestHarness::build(false, None, fixed);
+    h.resize(1280.0, 720.0);
+
+    h.market
+        .set_venue_state(VenueId::Binance, VenueLoadState::Loaded);
+    assert_eq!(h.market.probe_idle_request_count(), 0);
+
+    let _ = h.market_ws_tx.send(Arc::from(vec![idle_probe_metric(
+        "binance:probe",
+        "Binance",
+        None,
+    )]));
+    for _ in 0..4 {
+        h.step_ms(16.0);
+    }
+    assert!(h.shell.statusbar().right_slot_chip_nodes().is_empty());
+    assert!(h.shell.statusbar().right_slot_divider_node().is_none());
+    assert_eq!(h.shell.statusbar().active_ws_venues(), VenueMask::EMPTY);
+    assert_eq!(h.shell.statusbar().total_health_tone(), HealthTone::Healthy);
+
+    for (rtt, expected_tone) in [
+        (59, HealthTone::Healthy),
+        (60, HealthTone::Warning),
+        (139, HealthTone::Warning),
+        (140, HealthTone::Danger),
+        (24, HealthTone::Healthy),
+    ] {
+        let _ = h.market_ws_tx.send(Arc::from(vec![idle_probe_metric(
+            "binance:probe",
+            "Binance",
+            Some(rtt),
+        )]));
+        h.step_ms(16.0);
+        assert!(h.shell.statusbar().right_slot_chip_nodes().is_empty());
+        assert!(h.shell.statusbar().right_slot_divider_node().is_none());
+        assert_eq!(
+            h.shell.statusbar().total_health_tone(),
+            expected_tone,
+            "idle probe rtt={rtt} must produce {expected_tone:?}"
+        );
+    }
+
+    h.click_node(h.shell.statusbar().right_slot_node());
+    for _ in 0..10 {
+        h.step_ms(16.0);
+    }
+    assert!(h.shell.statusbar().connection_popover_open());
+    assert!(
+        h.market.probe_idle_request_count() >= 1,
+        "opening Connection Center must call probe_idle_venues()"
+    );
+
+    let card_en = h
+        .shell
+        .statusbar()
+        .active_card_node()
+        .expect("connection center card");
+    let texts_en: Vec<_> = h
+        .collect_subtree_texts(card_en)
+        .into_iter()
+        .map(|(_, t)| t)
+        .collect();
+    assert!(texts_en.iter().any(|t| t == "Probe"));
+    assert!(texts_en.iter().any(|t| t == "24 ms"));
+    assert_no_visible_text_overlap(h.headless.window(h.win_id).expect("win"));
+
+    let _ = h.market_ws_tx.send(Arc::from(vec![idle_probe_metric(
+        "binance:probe",
+        "Binance",
+        None,
+    )]));
+    h.step_ms(16.0);
+    let texts_pending: Vec<_> = h
+        .collect_subtree_texts(card_en)
+        .into_iter()
+        .map(|(_, t)| t)
+        .collect();
+    assert!(texts_pending.iter().any(|t| t == "Probe"));
+    assert!(texts_pending.iter().any(|t| t == "..."));
+
+    let _ = h.market_ws_tx.send(Arc::from(vec![idle_probe_metric(
+        "binance:probe",
+        "Binance",
+        Some(24),
+    )]));
+    h.shell
+        .services()
+        .config
+        .update(|cfg: &mut AppConfig| {
+            cfg.locale = Locale::ZhCn;
+            Ok(())
+        })
+        .expect("set zh-CN");
+    h.sync_config();
+    for _ in 0..4 {
+        h.step_ms(16.0);
+    }
+    let card_zh = h
+        .shell
+        .statusbar()
+        .active_card_node()
+        .expect("connection center zh");
+    let texts_zh: Vec<_> = h
+        .collect_subtree_texts(card_zh)
+        .into_iter()
+        .map(|(_, t)| t)
+        .collect();
+    assert!(texts_zh.iter().any(|t| t == "探测"));
+    assert!(texts_zh.iter().any(|t| t == "24 ms"));
+    assert_no_visible_text_overlap(h.headless.window(h.win_id).expect("win"));
+
+    let _ = h.market_ws_tx.send(Arc::from(vec![
+        idle_probe_metric("binance:probe", "Binance", Some(24)),
+        ws_metric(
+            "binance:spot",
+            "Binance",
+            "spot",
+            WsConnectionState::Connected,
+            Some(19),
+        ),
+    ]));
+    for _ in 0..4 {
+        h.step_ms(16.0);
+    }
+    let chips = h.shell.statusbar().right_slot_chip_nodes();
+    assert_eq!(chips.len(), 1);
+    assert_eq!(chips[0].0, VenueId::Binance);
+    assert!(h.shell.statusbar().right_slot_divider_node().is_some());
+
+    let card_after = h
+        .shell
+        .statusbar()
+        .active_card_node()
+        .expect("connection center after active ws");
+    let texts_after: Vec<_> = h
+        .collect_subtree_texts(card_after)
+        .into_iter()
+        .map(|(_, t)| t)
+        .collect();
+    assert!(texts_after.iter().any(|t| t == "spot"));
+    assert!(texts_after.iter().any(|t| t == "19 ms"));
+    assert!(!texts_after.iter().any(|t| t == "探测"));
+    assert!(!texts_after.iter().any(|t| t == "24 ms"));
     assert_no_visible_text_overlap(h.headless.window(h.win_id).expect("win"));
 }

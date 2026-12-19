@@ -7,8 +7,10 @@ edition.workspace = true
 [dependencies]
 ahash.workspace = true
 arc-swap.workspace = true
+base64.workspace = true
 bytes.workspace = true
 futures.workspace = true
+h2.workspace = true
 http.workspace = true
 log.workspace = true
 parking_lot.workspace = true
@@ -23,15 +25,19 @@ reqwest = { workspace = true, features = [
     "socks",
     "stream",
 ] }
+rustls.workspace = true
+rustls-pki-types.workspace = true
+rustls-platform-verifier.workspace = true
 smol_str = { workspace = true, features = ["serde"] }
 thiserror.workspace = true
 tokio.workspace = true
+tokio-rustls.workspace = true
 tokio-util.workspace = true
 url.workspace = true
 yawc = { workspace = true, features = ["reqwest"] }
 
 [dev-dependencies]
-hyper = { workspace = true, features = ["http1", "server"] }
+hyper = { workspace = true, features = ["http1", "http2", "server"] }
 hyper-util = { workspace = true, features = ["tokio"] }
 proptest.workspace = true
 

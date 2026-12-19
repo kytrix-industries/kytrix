@@ -16,7 +16,7 @@ use data_core::{
         ReleaseFetchError, ReleaseFetcher, ReleaseFormat, ReleaseManifest, ReleasePlatformAsset,
     },
     time::UnixMillis,
-    ws_metrics::{WsConnectionMetrics, WsConnectionState},
+    ws_metrics::{WsConnectionMetrics, WsConnectionState, WsMetricKind},
 };
 use jiff::{Timestamp, tz::TimeZone};
 use kytrix::{
@@ -726,6 +726,7 @@ fn main() {
             label: SmolStr::new_static("Binance"),
             short_label: SmolStr::new_static("BIN"),
             scope: SmolStr::new_static("usd-m"),
+            kind: WsMetricKind::ActiveStream,
             state: WsConnectionState::Connected,
             rtt_ms: Some(19),
             updated_at,
@@ -735,6 +736,7 @@ fn main() {
             label: SmolStr::new_static("OKX"),
             short_label: SmolStr::new_static("OKX"),
             scope: SmolStr::new_static("swap"),
+            kind: WsMetricKind::ActiveStream,
             state: WsConnectionState::Connected,
             rtt_ms: Some(46),
             updated_at,
@@ -744,6 +746,7 @@ fn main() {
             label: SmolStr::new_static("Hyperliquid"),
             short_label: SmolStr::new_static("HL"),
             scope: SmolStr::new_static("perp"),
+            kind: WsMetricKind::ActiveStream,
             state: WsConnectionState::Connected,
             rtt_ms: Some(84),
             updated_at,
@@ -754,6 +757,7 @@ fn main() {
         label: SmolStr::new_static("Kytrix"),
         short_label: SmolStr::new_static("KX"),
         scope: SmolStr::new_static("cloud"),
+        kind: WsMetricKind::ActiveStream,
         state: WsConnectionState::Connected,
         rtt_ms: Some(14),
         updated_at,

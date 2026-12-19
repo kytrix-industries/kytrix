@@ -2151,3 +2151,56 @@ fn venue_mask_boundary_duplicates_truncation_and_canonical_order() {
     m.remove(VenueId::Okx);
     assert!(m.is_empty());
 }
+
+#[test]
+fn venue_directory_probe_idle_venues_default_and_in_memory_counter() {
+    struct DefaultProbeVenueDirectory {
+        states_tx: tokio::sync::watch::Sender<Arc<[(VenueId, VenueLoadState)]>>,
+    }
+
+    impl VenueDirectory for DefaultProbeVenueDirectory {
+        fn venues(&self) -> Vec<VenueId> {
+            vec![VenueId::Binance]
+        }
+
+        fn venue_state(&self, _venue: VenueId) -> VenueLoadState {
+            VenueLoadState::Loaded
+        }
+
+        fn subscribe_states(
+            &self,
+        ) -> tokio::sync::watch::Receiver<Arc<[(VenueId, VenueLoadState)]>> {
+            self.states_tx.subscribe()
+        }
+
+        fn needs_credentials(&self, _venue: VenueId) -> bool {
+            false
+        }
+
+        fn load(
+            &self,
+            _venue: VenueId,
+        ) -> data_core::download::BoxFuture<'_, Result<(), MarketError>> {
+            Box::pin(async { Ok(()) })
+        }
+
+        fn cancel_load(&self, _venue: VenueId) {}
+
+        fn disconnect(&self, _venue: VenueId) -> data_core::download::BoxFuture<'_, ()> {
+            Box::pin(async {})
+        }
+    }
+
+    let (states_tx, _) =
+        tokio::sync::watch::channel(Arc::from([(VenueId::Binance, VenueLoadState::Loaded)]));
+    let default_dir = DefaultProbeVenueDirectory { states_tx };
+    assert!(default_dir.is_loaded(VenueId::Binance));
+    default_dir.probe_idle_venues();
+
+    let hub = InMemoryMarketHub::new();
+    assert_eq!(hub.probe_idle_request_count(), 0);
+    hub.probe_idle_venues();
+    assert_eq!(hub.probe_idle_request_count(), 1);
+    hub.probe_idle_venues();
+    assert_eq!(hub.probe_idle_request_count(), 2);
+}

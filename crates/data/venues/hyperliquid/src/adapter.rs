@@ -10,15 +10,17 @@ use market_model::{
 };
 use market_runtime::adapter::{
     HyperliquidWalletAdapter, LoadedCatalog, MarketFeedAdapter, PerpStatsAdapter,
-    PredictionAdapter, VenueAdapter, VenueContext,
+    PredictionAdapter, VenueAdapter, VenueContext, VenueProbeTarget,
 };
 use parking_lot::RwLock;
 use smol_str::SmolStr;
 use tokio_util::sync::CancellationToken;
+use transport::proxy::router::RouteKey;
+use url::Url;
 
 use crate::{
     catalog::{CatalogIndex, convert_ticker, fetch_full_catalog},
-    client::HyperliquidClient,
+    client::{HyperliquidClient, ROUTE_KEY_HYPERLIQUID},
     config::{
         HYPERLIQUID_MAX_ORDER_BOOK_DEPTH, HyperliquidEndpoints, RateLimitConfig,
         SUPPORTED_TIMEFRAMES, parse_route,
@@ -140,6 +142,16 @@ impl HyperliquidAdapter {
 impl VenueAdapter for HyperliquidAdapter {
     fn venue_id(&self) -> VenueId {
         VenueId::Hyperliquid
+    }
+
+    fn probe_target(&self, _ctx: &VenueContext) -> Option<VenueProbeTarget> {
+        let url = Url::parse(self.client.endpoints().ws_url.as_str()).ok()?;
+        Some(VenueProbeTarget {
+            route_key: RouteKey::new_static(ROUTE_KEY_HYPERLIQUID),
+            url,
+            label: SmolStr::new_static("Hyperliquid"),
+            short_label: SmolStr::new_static("HL"),
+        })
     }
 
     fn load_catalog<'a>(

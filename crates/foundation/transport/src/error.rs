@@ -39,6 +39,10 @@ pub enum TransportError {
     WebSocketConnect { reason: SmolStr, is_timeout: bool },
     #[error("websocket io failed: {reason}")]
     WebSocketIo { reason: SmolStr },
+    #[error("probe failed: {reason}")]
+    Probe { reason: SmolStr, is_timeout: bool },
+    #[error("invalid probe scheme `{scheme}`")]
+    InvalidProbeScheme { scheme: SmolStr },
     #[error("transport closed")]
     Closed,
 }
@@ -63,6 +67,9 @@ impl TransportError {
                 is_timeout: true,
                 ..
             } | Self::WebSocketConnect {
+                is_timeout: true,
+                ..
+            } | Self::Probe {
                 is_timeout: true,
                 ..
             }
