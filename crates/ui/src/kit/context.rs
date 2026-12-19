@@ -61,9 +61,6 @@ pub(crate) fn col_g(gap: f32) -> LayoutStyle {
 pub(crate) fn bg_vis(bg: Color, r: LogicalPx) -> VisualStyle {
     VisualStyle::default().with_background(bg).with_radius(r)
 }
-pub(crate) fn border_vis(bg: Color, r: LogicalPx, bc: Color) -> VisualStyle {
-    bg_vis(bg, r).with_border(px(1.0), bc)
-}
 
 pub struct UiContext<'a> {
     pub window: &'a mut Window,
@@ -129,16 +126,6 @@ impl<'a> UiContext<'a> {
         radius: LogicalPx,
     ) -> NodeId {
         self.mount_box(parent, layout, bg_vis(bg, radius))
-    }
-    pub(crate) fn box_bordered(
-        &mut self,
-        parent: NodeId,
-        layout: LayoutStyle,
-        bg: Color,
-        radius: LogicalPx,
-        border: Color,
-    ) -> NodeId {
-        self.mount_box(parent, layout, border_vis(bg, radius, border))
     }
     pub(crate) fn text_plain(
         &mut self,

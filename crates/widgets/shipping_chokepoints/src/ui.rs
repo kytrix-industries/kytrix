@@ -8,7 +8,7 @@ use ui::{
     controls::{
         button::{ButtonTone, IconButton},
         overlay::HoverCard,
-        select::{Select, SelectOption, SelectTone},
+        select::{Select, SelectOption},
         tooltip::Tooltip,
     },
     event::PointerButton,
@@ -175,7 +175,6 @@ pub fn render_toolbar(
 
     let trigger = Select::new(options, selected_idx)
         .size(ControlSize::Xs)
-        .tone(SelectTone::Ghost)
         .width(px(select_width))
         .popup_min_width(px(POPUP_MIN_WIDTH_PX))
         .placeholder(input.lang.text("widget.shipping_chokepoints.filter.title"))
@@ -198,7 +197,7 @@ pub fn render_toolbar(
     let q_reset = Rc::clone(input.actions);
     let d_reset = input.dispatcher.clone();
     IconButton::new(IconName::Compass, reset_view_label(input.lang))
-        .tone(ButtonTone::Ghost)
+        .tone(ButtonTone::Default)
         .size(ControlSize::Xs)
         .disabled(input.reset_disabled)
         .mount_with(ctx, header_slots.trailing, move || {

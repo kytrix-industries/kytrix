@@ -46,7 +46,7 @@ pub fn underline_tab_item_layout(size: ControlSize, flush_bottom: bool) -> Layou
 pub fn underline_tab_visual(theme: &Theme, active: bool, accented: bool) -> (VisualStyle, Color) {
     let (p, r) = (theme.palette, theme.radius.base);
     let bg = if active {
-        p.control_subtle
+        p.control
     } else {
         Color::TRANSPARENT
     };
@@ -61,7 +61,7 @@ pub fn underline_tab_visual(theme: &Theme, active: bool, accented: bool) -> (Vis
 
 pub fn underline_tab_state_style(theme: &Theme, active: bool) -> NodeStateStyle {
     let rest_bg = if active {
-        theme.palette.control_subtle
+        theme.palette.control
     } else {
         Color::TRANSPARENT
     };

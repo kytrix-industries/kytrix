@@ -18,28 +18,21 @@ use crate::{
         Propagation, RoutedEvent,
     },
     kit::{
-        context::{UiContext, border_vis, ls, row_bar},
+        context::{UiContext, bg_vis, ls, row_bar},
         icon::{Icon, IconName},
-        interactive::{OverlayDirection, OverlayTransition, is_activate, st_b, st_bg},
+        interactive::{OverlayDirection, OverlayTransition, is_activate, st_bg},
         surface::EmptyState,
     },
     math::{LogicalEdges, LogicalPoint, LogicalPx, px},
     resources::{ImageContent, ImageFit},
     style::{Cursor, InheritValue, InheritedPatch, LayoutStyle, NodeStateStyle, VisualStyle},
     text::shaper::{TextOverflow, TextWrap},
-    theme::{ControlSize, IconSize, OverlaySurfaceRole, SurfaceRole, TextRole, Theme, blend_over},
+    theme::{ControlSize, IconSize, OverlaySurfaceRole, SurfaceRole, TextRole, Theme},
     tree::{FocusPolicy, NodeId},
 };
 
 const ROW_GAP_PX: f32 = 2.0;
 const POOL_OVERSCAN: usize = 2;
-
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub enum SelectTone {
-    #[default]
-    Default,
-    Ghost,
-}
 
 widget_struct! {
     #[derive(Clone, Debug)]
@@ -228,28 +221,14 @@ fn apply_trigger_style(
     window: &mut Window,
     trigger: NodeId,
     theme: &Theme,
-    tone: SelectTone,
     open: bool,
     disabled: bool,
 ) {
     let (p, m) = (theme.palette, theme.motion);
-    let mut vis = match tone {
-        SelectTone::Default => {
-            let border = if open { p.accent } else { p.border_default };
-            theme
-                .surface_visual(SurfaceRole::InputWell)
-                .with_border(px(1.0), border)
-        }
-        SelectTone::Ghost => {
-            let bg = if open {
-                p.accent_soft
-            } else {
-                Color::TRANSPARENT
-            };
-            VisualStyle::default()
-                .with_background(bg)
-                .with_radius(theme.radius.base)
-        }
+    let mut vis = if open {
+        bg_vis(p.accent_soft, theme.radius.base)
+    } else {
+        theme.surface_visual(SurfaceRole::Control)
     };
     if disabled {
         vis = vis.with_opacity(0.45);
@@ -280,55 +259,20 @@ fn apply_trigger_style(
         window.set_state_style(trigger, NodeStateStyle::default());
         return;
     }
-    match tone {
-        SelectTone::Default => {
-            let border = if open {
-                (p.accent, p.accent, p.accent)
-            } else {
-                (
-                    p.border_default,
-                    p.text_muted.with_opacity(0.48),
-                    p.accent_border,
-                )
-            };
-            window.set_state_style(
-                trigger,
-                NodeStateStyle::default()
-                    .with_rest(st_b(p.input_well, border.0))
-                    .with_hover(st_b(blend_over(p.hover_veil, p.input_well), border.1))
-                    .with_pressed(st_b(blend_over(p.active_veil, p.input_well), border.2))
-                    .with_focused(st_b(p.input_well, p.accent))
-                    .with_focus_ring(theme.focus_ring())
-                    .with_durations(m.hover_duration_s, m.press_duration_s),
-            );
-        }
-        SelectTone::Ghost => {
-            let rest = if open {
-                p.accent_soft
-            } else {
-                Color::TRANSPARENT
-            };
-            let hover = if open {
-                blend_over(p.hover_veil, p.accent_soft)
-            } else {
-                p.hover_veil
-            };
-            let pressed = if open {
-                blend_over(p.active_veil, p.accent_soft)
-            } else {
-                p.active_veil
-            };
-            window.set_state_style(
-                trigger,
-                NodeStateStyle::default()
-                    .with_rest(st_bg(rest))
-                    .with_hover(st_bg(hover))
-                    .with_pressed(st_bg(pressed))
-                    .with_focus_ring(theme.focus_ring())
-                    .with_durations(m.hover_duration_s, m.press_duration_s),
-            );
-        }
-    }
+    let (rest, hover, pressed) = if open {
+        (p.accent_soft, p.accent_soft_hover, p.accent_soft_press)
+    } else {
+        (p.control, p.control_hover, p.control_press)
+    };
+    window.set_state_style(
+        trigger,
+        NodeStateStyle::default()
+            .with_rest(st_bg(rest))
+            .with_hover(st_bg(hover))
+            .with_pressed(st_bg(pressed))
+            .with_focus_ring(theme.focus_ring())
+            .with_durations(m.hover_duration_s, m.press_duration_s),
+    );
 }
 
 fn sync_trigger_chevron(
@@ -342,12 +286,43 @@ fn sync_trigger_chevron(
     let img = Icon::new(icon)
         .icon_size(IconSize::Xs)
         .rasterize(window.scale());
+    let tint = if open {
+        theme.palette.accent
+    } else {
+        theme.palette.text_muted
+    };
     window.set_image(
         chevron,
         ImageContent::new(icon.resource_id(), img)
             .with_fit(ImageFit::Contain)
-            .with_tint(theme.palette.text_muted),
+            .with_tint(tint),
     );
+}
+
+fn sync_trigger_label_tint(
+    window: &mut Window,
+    label_node: Option<NodeId>,
+    has_selection: bool,
+    open: bool,
+    theme: &Theme,
+) {
+    let Some(ln) = label_node else {
+        return;
+    };
+    let fg = if open {
+        theme.palette.accent
+    } else if has_selection {
+        theme.palette.text_primary
+    } else {
+        theme.palette.text_muted
+    };
+    if let Some(mut c) = window.text_content(ln).cloned()
+        && c.style_override.as_ref().is_some_and(|s| s.color != fg)
+    {
+        c.version = c.version.wrapping_add(1);
+        c.style_override.as_mut().expect("trigger text style").color = fg;
+        window.set_text_content_paint_only(ln, c);
+    }
 }
 
 fn sync_trigger_display(
@@ -404,7 +379,7 @@ impl SelectionRef<'_> {
 fn row_bg(theme: &Theme, is_sel: bool, is_hi: bool) -> Color {
     let p = theme.palette;
     match (is_sel, is_hi) {
-        (true, true) => blend_over(p.hover_veil, p.accent_soft),
+        (true, true) => p.accent_soft_hover,
         (true, false) => p.accent_soft,
         (false, true) => p.hover_veil,
         (false, false) => Color::TRANSPARENT,
@@ -413,15 +388,10 @@ fn row_bg(theme: &Theme, is_sel: bool, is_hi: bool) -> Color {
 
 fn row_state_style(theme: &Theme, rest_bg: Color) -> NodeStateStyle {
     let (p, m) = (theme.palette, theme.motion);
-    let hover_bg = if rest_bg.is_transparent() {
-        p.hover_veil
+    let (hover_bg, press_bg) = if rest_bg == p.accent_soft || rest_bg == p.accent_soft_hover {
+        (p.accent_soft_hover, p.accent_soft_press)
     } else {
-        blend_over(p.hover_veil, rest_bg)
-    };
-    let press_bg = if rest_bg.is_transparent() {
-        p.active_veil
-    } else {
-        blend_over(p.active_veil, rest_bg)
+        (p.hover_veil, p.active_veil)
     };
     NodeStateStyle::default()
         .with_rest(st_bg(rest_bg))
@@ -886,7 +856,6 @@ struct SelectState {
 
 struct SelectRt {
     placeholder: SmolStr,
-    tone: SelectTone,
     min_w: f32,
     max_h: f32,
     popup_side: PopupSide,
@@ -1015,7 +984,7 @@ impl SelectHandle {
             window.dismiss_overlay(pid);
         }
         let open = self.rt.state.borrow().open.is_some();
-        apply_trigger_style(window, self.rt.trigger, theme, self.rt.tone, open, disabled);
+        apply_trigger_style(window, self.rt.trigger, theme, open, disabled);
         true
     }
 
@@ -1036,7 +1005,6 @@ widget_struct! {
     pub struct Select {
         placeholder: SmolStr = SmolStr::new_static("Select..."),
         size: ControlSize = ControlSize::Sm,
-        tone: SelectTone = SelectTone::Default,
         width: LogicalPx = px(140.0),
         fit_content: bool = false,
         popup_min_width: LogicalPx = px(0.0),
@@ -1054,7 +1022,6 @@ widget_struct! {
         const disabled: bool;
         into placeholder: SmolStr;
         const size: ControlSize;
-        const tone: SelectTone;
         const width: LogicalPx;
         const fit_content: bool;
         const popup_min_width: LogicalPx;
@@ -1119,14 +1086,7 @@ impl Select {
             Cursor::Pointer,
         );
         ctx.set_a11y_expanded(trigger, Some(false));
-        apply_trigger_style(
-            ctx.window,
-            trigger,
-            &ctx.theme,
-            self.tone,
-            false,
-            self.disabled,
-        );
+        apply_trigger_style(ctx.window, trigger, &ctx.theme, false, self.disabled);
         let (trigger_icon_node, label_node) = if self.icon_only_trigger {
             let icon = sel_opt
                 .and_then(|o| o.icon)
@@ -1165,7 +1125,6 @@ impl Select {
         let selected = self.selected.filter(|&i| i < options.len());
         let rt = Rc::new(SelectRt {
             placeholder: self.placeholder.clone(),
-            tone: self.tone,
             min_w,
             max_h: self.max_popup_height.0,
             popup_side: self.popup_side,
@@ -1203,8 +1162,12 @@ impl Select {
 
 fn sync_select_open(win: &mut Window, rt: &SelectRt, open: bool) {
     win.set_a11y_expanded(rt.trigger, Some(open));
-    let disabled = rt.state.borrow().disabled;
-    apply_trigger_style(win, rt.trigger, &rt.theme, rt.tone, open, disabled);
+    let (disabled, has_sel) = {
+        let st = rt.state.borrow();
+        (st.disabled, st.selected.is_some())
+    };
+    apply_trigger_style(win, rt.trigger, &rt.theme, open, disabled);
+    sync_trigger_label_tint(win, rt.label_node, has_sel, open, &rt.theme);
     sync_trigger_chevron(win, rt.chevron_node, rt.popup_side, open, &rt.theme);
     win.mark_scene_dirty();
 }
@@ -1478,7 +1441,6 @@ struct ComboboxRt {
     placeholder: SmolStr,
     search_placeholder: SmolStr,
     empty_label: SmolStr,
-    tone: SelectTone,
     min_w: f32,
     max_h: f32,
     popup_side: PopupSide,
@@ -1607,7 +1569,7 @@ impl ComboboxHandle {
             window.dismiss_overlay(id);
         }
         let open = self.rt.state.borrow().open.is_some();
-        apply_trigger_style(window, self.rt.trigger, theme, self.rt.tone, open, disabled);
+        apply_trigger_style(window, self.rt.trigger, theme, open, disabled);
         true
     }
 
@@ -1630,7 +1592,6 @@ widget_struct! {
         search_placeholder: SmolStr = SmolStr::new_static("Filter options..."),
         empty_label: SmolStr = SmolStr::new_static("No matching options"),
         size: ControlSize = ControlSize::Sm,
-        tone: SelectTone = SelectTone::Default,
         width: LogicalPx = px(200.0),
         popup_min_width: LogicalPx = px(240.0),
         max_popup_height: LogicalPx = px(320.0),
@@ -1648,7 +1609,6 @@ widget_struct! {
         into search_placeholder: SmolStr;
         into empty_label: SmolStr;
         const size: ControlSize;
-        const tone: SelectTone;
         const width: LogicalPx;
         const popup_min_width: LogicalPx;
         const max_popup_height: LogicalPx;
@@ -1698,14 +1658,7 @@ impl Combobox {
             Cursor::Pointer,
         );
         ctx.set_a11y_expanded(trigger, Some(false));
-        apply_trigger_style(
-            ctx.window,
-            trigger,
-            &ctx.theme,
-            self.tone,
-            false,
-            self.disabled,
-        );
+        apply_trigger_style(ctx.window, trigger, &ctx.theme, false, self.disabled);
         let trigger_icon_node = self.leading_icon.map(|icon| {
             let lead = ctx.icon(trigger, icon, self.size.icon_size().px().0, p.text_muted);
             ctx.set_pointer_transparent(lead);
@@ -1731,7 +1684,6 @@ impl Combobox {
             placeholder: self.placeholder.clone(),
             search_placeholder: self.search_placeholder.clone(),
             empty_label: self.empty_label.clone(),
-            tone: self.tone,
             min_w: self.width.0.max(self.popup_min_width.0),
             max_h: self.max_popup_height.0,
             popup_side: self.popup_side,
@@ -1765,8 +1717,12 @@ impl Combobox {
 
 fn sync_combo_open(win: &mut Window, rt: &ComboboxRt, open: bool) {
     win.set_a11y_expanded(rt.trigger, Some(open));
-    let disabled = rt.state.borrow().disabled;
-    apply_trigger_style(win, rt.trigger, &rt.theme, rt.tone, open, disabled);
+    let (disabled, has_sel) = {
+        let st = rt.state.borrow();
+        (st.disabled, st.selected.is_some())
+    };
+    apply_trigger_style(win, rt.trigger, &rt.theme, open, disabled);
+    sync_trigger_label_tint(win, rt.label_node, has_sel, open, &rt.theme);
     sync_trigger_chevron(win, rt.chevron_node, rt.popup_side, open, &rt.theme);
     win.mark_scene_dirty();
 }
@@ -2118,7 +2074,6 @@ struct MultiState {
 struct MultiRt {
     placeholder: SmolStr,
     search: Option<MultiSearchSpec>,
-    tone: SelectTone,
     fit_content: bool,
     min_w: f32,
     max_h: f32,
@@ -2287,8 +2242,12 @@ fn sync_multi_open_pool(window: &mut Window, rt: &MultiRt, theme: &Theme) {
 
 fn sync_multi_open(win: &mut Window, rt: &MultiRt, open: bool) {
     win.set_a11y_expanded(rt.nodes.trigger, Some(open));
-    let disabled = rt.state.borrow().disabled;
-    apply_trigger_style(win, rt.nodes.trigger, &rt.theme, rt.tone, open, disabled);
+    let (disabled, has_sel) = {
+        let st = rt.state.borrow();
+        (st.disabled, !st.selection.is_empty())
+    };
+    apply_trigger_style(win, rt.nodes.trigger, &rt.theme, open, disabled);
+    sync_trigger_label_tint(win, Some(rt.nodes.label_node), has_sel, open, &rt.theme);
     sync_trigger_chevron(win, rt.nodes.chevron_node, rt.popup_side, open, &rt.theme);
     win.mark_scene_dirty();
 }
@@ -2719,7 +2678,6 @@ struct MultiMountConfig<'a> {
     placeholder: &'a SmolStr,
     search: Option<MultiSearchSpec>,
     size: ControlSize,
-    tone: SelectTone,
     width: LogicalPx,
     fit_content: bool,
     popup_min_width: LogicalPx,
@@ -2793,14 +2751,7 @@ fn mount_multi_rt(
         Cursor::Pointer,
     );
     ctx.set_a11y_expanded(trigger, Some(false));
-    apply_trigger_style(
-        ctx.window,
-        trigger,
-        &ctx.theme,
-        cfg.tone,
-        false,
-        cfg.disabled,
-    );
+    apply_trigger_style(ctx.window, trigger, &ctx.theme, false, cfg.disabled);
 
     if let Some(icon) = cfg.leading_icon {
         let lead = ctx.icon(trigger, icon, cfg.size.icon_size().px().0, p.text_muted);
@@ -2824,11 +2775,7 @@ fn mount_multi_rt(
     } else {
         ls().display_none()
     };
-    let count_badge = ctx.mount_box(
-        trigger,
-        badge_lay,
-        border_vis(p.hover_veil, ctx.theme.radius.base, p.divider),
-    );
+    let count_badge = ctx.mount_box(trigger, badge_lay, bg_vis(p.control, ctx.theme.radius.base));
     ctx.set_pointer_transparent(count_badge);
     let mut bts = ctx
         .theme
@@ -2887,7 +2834,6 @@ fn mount_multi_rt(
     let rt = Rc::new(MultiRt {
         placeholder: cfg.placeholder.clone(),
         search: cfg.search,
-        tone: cfg.tone,
         fit_content: cfg.fit_content,
         min_w,
         max_h: cfg.max_popup_height.0,
@@ -3060,7 +3006,7 @@ impl MultiRt {
             sync_multi_trigger_state(window, self, &mut st, theme);
             st.open.is_some()
         };
-        apply_trigger_style(window, self.nodes.trigger, theme, self.tone, open, disabled);
+        apply_trigger_style(window, self.nodes.trigger, theme, open, disabled);
         true
     }
 
@@ -3143,7 +3089,6 @@ widget_struct! {
     pub struct MultiSelect {
         placeholder: SmolStr = SmolStr::new_static("Select..."),
         size: ControlSize = ControlSize::Sm,
-        tone: SelectTone = SelectTone::Default,
         width: LogicalPx = px(160.0),
         fit_content: bool = false,
         popup_min_width: LogicalPx = px(0.0),
@@ -3161,7 +3106,6 @@ widget_struct! {
         const disabled: bool;
         into placeholder: SmolStr;
         const size: ControlSize;
-        const tone: SelectTone;
         const width: LogicalPx;
         const fit_content: bool;
         const popup_min_width: LogicalPx;
@@ -3191,7 +3135,6 @@ impl MultiSelect {
                 placeholder: &self.placeholder,
                 search: None,
                 size: self.size,
-                tone: self.tone,
                 width: self.width,
                 fit_content: self.fit_content,
                 popup_min_width: self.popup_min_width,
@@ -3280,7 +3223,6 @@ widget_struct! {
         search_placeholder: SmolStr = SmolStr::new_static("Filter options..."),
         empty_label: SmolStr = SmolStr::new_static("No matching options"),
         size: ControlSize = ControlSize::Sm,
-        tone: SelectTone = SelectTone::Default,
         width: LogicalPx = px(200.0),
         fit_content: bool = false,
         popup_min_width: LogicalPx = px(240.0),
@@ -3300,7 +3242,6 @@ widget_struct! {
         into search_placeholder: SmolStr;
         into empty_label: SmolStr;
         const size: ControlSize;
-        const tone: SelectTone;
         const width: LogicalPx;
         const fit_content: bool;
         const popup_min_width: LogicalPx;
@@ -3333,7 +3274,6 @@ impl MultiCombobox {
                     empty_label: self.empty_label.clone(),
                 }),
                 size: self.size,
-                tone: self.tone,
                 width: self.width,
                 fit_content: self.fit_content,
                 popup_min_width: self.popup_min_width,

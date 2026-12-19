@@ -360,7 +360,7 @@ pub(super) fn mount_time_zone(
             .tone(if is_active {
                 ButtonTone::Primary
             } else {
-                ButtonTone::Secondary
+                ButtonTone::Default
             })
             .size(ControlSize::Xs)
             .active(is_active)

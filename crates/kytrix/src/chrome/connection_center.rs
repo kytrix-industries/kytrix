@@ -875,7 +875,7 @@ fn mount_venue_row_actions(
             if needs_creds {
                 let q = Rc::clone(actions);
                 Button::new(tr.text("shell.connection_center.configure_credentials"))
-                    .tone(ButtonTone::Secondary)
+                    .tone(ButtonTone::Default)
                     .size(ControlSize::Xs)
                     .mount_with(ctx, parent, move || {
                         q.borrow_mut()
@@ -928,7 +928,7 @@ fn mount_venue_row_actions(
             if matches!(err, MarketError::CredentialsRequired(_)) || needs_creds {
                 let q = Rc::clone(actions);
                 Button::new(tr.text("shell.connection_center.configure_credentials"))
-                    .tone(ButtonTone::Secondary)
+                    .tone(ButtonTone::Default)
                     .size(ControlSize::Xs)
                     .mount_with(ctx, parent, move || {
                         q.borrow_mut()

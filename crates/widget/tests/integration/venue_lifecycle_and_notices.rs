@@ -419,7 +419,7 @@ fn venue_waiting_notice_covers_all_states_and_connect_action_encoding() {
     );
     assert_eq!(unloaded.actions[0].tone, ButtonTone::Primary);
     assert_eq!(unloaded.actions[1].id, ACTION_SELECT_INSTRUMENT);
-    assert_eq!(unloaded.actions[1].tone, ButtonTone::Secondary);
+    assert_eq!(unloaded.actions[1].tone, ButtonTone::Default);
     assert_eq!(unloaded.title.resolve(&lang), "Binance Disconnected");
 
     let needs_creds = venue_waiting_notice(

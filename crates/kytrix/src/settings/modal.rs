@@ -30,7 +30,7 @@ use ui::{
     math::{LogicalEdges, LogicalPoint, LogicalPx, LogicalSize, px},
     reactive::{ReactiveRuntime, ScopeId, Signal},
     style::{Cursor, LayoutStyle, VisualStyle},
-    theme::{ControlSize, MarketColorScheme, TextRole, Theme},
+    theme::{ControlSize, MarketColorScheme, SurfaceRole, TextRole, Theme},
     tree::{FocusPolicy, NodeId},
 };
 use zeroize::Zeroizing;
@@ -790,7 +790,6 @@ impl SettingsModal {
                     VisualStyle::default()
                         .with_background(theme_page.palette.accent_soft)
                         .with_radius(theme_page.radius.base)
-                        .with_border(px(1.0), theme_page.palette.accent_border)
                 } else {
                     VisualStyle::default().with_radius(theme_page.radius.base)
                 };
@@ -1433,7 +1432,6 @@ impl SettingsModal {
                     VisualStyle::default()
                         .with_background(ui.theme.palette.accent_soft)
                         .with_radius(ui.theme.radius.base)
-                        .with_border(px(1.0), ui.theme.palette.accent_border)
                 } else {
                     VisualStyle::default().with_radius(ui.theme.radius.base)
                 };
@@ -1530,12 +1528,8 @@ impl SettingsModal {
             VisualStyle::default()
                 .with_background(ui.theme.palette.accent_soft)
                 .with_radius(ui.theme.radius.base)
-                .with_border(px(1.0), ui.theme.palette.accent_border)
         } else {
-            VisualStyle::default()
-                .with_background(ui.theme.palette.hover_veil)
-                .with_radius(ui.theme.radius.base)
-                .with_border(px(1.0), ui.theme.palette.border_subtle)
+            ui.theme.surface_visual(SurfaceRole::SectionCard)
         };
         let card = ui.mount_box(
             wrap,
@@ -1606,9 +1600,8 @@ impl SettingsModal {
                         .justify_center()
                         .flex_shrink(0.0),
                     VisualStyle::default()
-                        .with_background(ui.theme.palette.section_card)
-                        .with_radius(ui.theme.radius.pill)
-                        .with_border(px(1.0), ui.theme.palette.border_subtle),
+                        .with_background(ui.theme.palette.control)
+                        .with_radius(ui.theme.radius.pill),
                 );
                 account::mount_user_silhouette(ui, icon_box, 15.0);
                 let col = ui.mount_box(

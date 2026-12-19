@@ -1570,14 +1570,15 @@ fn goto_popover_validation_remote_jump_and_go_to_latest() {
     assert_eq!(tip_anchor, goto_btn.id);
     assert_eq!(h.window().a11y_label(tip_root), Some("Go to date"));
 
+    let theme = Theme::dark();
     let rest_bg = h.window().visual_style(goto_btn.id).unwrap().background;
-    assert!(rest_bg.is_transparent());
+    assert_eq!(rest_bg, theme.palette.control);
 
     h.click_node(goto_btn.id);
     h.pump_frames(4, 16.6);
     assert_contains_text(h.window(), "Go to Date & Time");
     let active_bg = h.window().visual_style(goto_btn.id).unwrap().background;
-    assert!(!active_bg.is_transparent());
+    assert_eq!(active_bg, theme.palette.accent_soft);
 
     h.click_text("1W ago");
     h.pump_until(Duration::from_secs(3), |harness| {
@@ -1586,7 +1587,7 @@ fn goto_popover_validation_remote_jump_and_go_to_latest() {
                 .is_some()
     });
     let closed_bg = h.window().visual_style(goto_btn.id).unwrap().background;
-    assert!(closed_bg.is_transparent());
+    assert_eq!(closed_bg, theme.palette.control);
 
     let latest_btn = find_node_by_a11y(h.window(), accesskit::Role::Button, "Go to latest")
         .expect("go to latest button visible in remote historical window");
@@ -3351,11 +3352,12 @@ fn top_toolbar_layout_order_secondary_indicators_and_right_aligned_popups() {
     assert!(tf_btn.x + tf_btn.width <= ind_btn.x + 0.5);
     assert!(ind_btn.x + ind_btn.width <= tb_rect.origin.x.0 + tb_rect.size.width.0 + 0.5);
 
+    let theme = Theme::dark();
     let ind_vis = h
         .window()
         .visual_style(ind_btn.id)
         .expect("indicators visual style");
-    assert!(ind_vis.background.is_transparent());
+    assert_eq!(ind_vis.background, theme.palette.control);
     assert_eq!(ind_vis.border.width, px(0.0));
     assert!(ind_vis.border.color.is_transparent());
 

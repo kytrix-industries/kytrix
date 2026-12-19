@@ -119,7 +119,7 @@ pub fn render_toolbar(
         IconName::Refresh,
         lang.text("widget.pentagon_pizza_index.refresh_now"),
     )
-    .tone(ButtonTone::Ghost)
+    .tone(ButtonTone::Default)
     .size(ControlSize::Xs)
     .disabled(refresh_disabled)
     .mount_with(ctx, toolbar_slot, move || {
@@ -195,8 +195,7 @@ pub fn render_body(
             .overflow_hidden(),
         VisualStyle::default()
             .with_background(card_bg)
-            .with_radius(ctx.theme.radius.base)
-            .with_border(px(1.0), accent.with_opacity(0.34)),
+            .with_radius(ctx.theme.radius.base),
     );
     let defcon_code = format_smolstr!("DEFCON {}", reading.level.number());
     ctx.set_a11y(
@@ -270,8 +269,7 @@ fn mount_header_row(
             .flex_shrink(0.0),
         VisualStyle::default()
             .with_background(accent.with_opacity(0.14))
-            .with_radius(ctx.theme.radius.base)
-            .with_border(px(1.0), accent.with_opacity(0.45)),
+            .with_radius(ctx.theme.radius.base),
     );
 
     let mut beacon = ChartContent::default();
@@ -390,7 +388,6 @@ fn mount_severity_ladder(
             VisualStyle::default()
                 .with_background(accent)
                 .with_radius(ctx.theme.radius.base)
-                .with_border(px(1.0), palette.text_primary.with_opacity(0.35))
         } else if reached {
             VisualStyle::default()
                 .with_background(accent.with_opacity(0.55))

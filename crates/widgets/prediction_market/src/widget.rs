@@ -20,7 +20,7 @@ use ui::{
         button::{Button, ButtonTone, IconButton},
         feedback::{AlertBanner, AlertTone, Badge, BadgeTone, BrandLoader},
         scrollbar::{OverlayScrollbar, OverlayScrollbarHandle},
-        select::{Select, SelectOption, SelectTone},
+        select::{Select, SelectOption},
     },
     event::PointerButton,
     finance::{
@@ -223,7 +223,7 @@ impl Widget for PredictionMarketWidget {
                 .gap(px(6.0), px(0.0))
                 .overflow_hidden()
                 .display_none(),
-            VisualStyle::default().with_border(px(0.0), palette.divider),
+            VisualStyle::default(),
         );
 
         let legend_bar = ctx.ui.mount_box(
@@ -1269,7 +1269,7 @@ impl PredictionMarketWidget {
         let event_q = Rc::clone(&self.actions);
         let event_wake = ctx.host.dispatcher.clone();
         let event_btn = Button::new(event_btn_label)
-            .tone(ButtonTone::Ghost)
+            .tone(ButtonTone::Default)
             .size(ControlSize::Xs)
             .leading_icon(IconName::Search)
             .mount_with(&mut ctx.ui, self.header_slots.leading, move || {
@@ -1300,7 +1300,6 @@ impl PredictionMarketWidget {
         let q_select_range = Rc::clone(&self.actions);
         let wake_select_range = ctx.host.dispatcher.clone();
         let range_trigger = Select::new(range_options, range_selected)
-            .tone(SelectTone::Ghost)
             .size(ControlSize::Xs)
             .width(px(range_w))
             .disabled(!market_ready)
@@ -1326,7 +1325,7 @@ impl PredictionMarketWidget {
             let wake_toggle_book = ctx.host.dispatcher.clone();
             if is_narrow {
                 IconButton::new(IconName::Layers, book_label)
-                    .tone(ButtonTone::Ghost)
+                    .tone(ButtonTone::Default)
                     .size(ControlSize::Xs)
                     .active(self.config.order_book_visible)
                     .mount_with(&mut ctx.ui, self.header_slots.trailing, move || {
@@ -1337,7 +1336,7 @@ impl PredictionMarketWidget {
                     });
             } else {
                 let btn = Button::new(book_label.clone())
-                    .tone(ButtonTone::Ghost)
+                    .tone(ButtonTone::Default)
                     .size(ControlSize::Xs)
                     .leading_icon(IconName::Layers)
                     .active(self.config.order_book_visible)
@@ -1406,7 +1405,6 @@ impl PredictionMarketWidget {
             let q_select = Rc::clone(&self.actions);
             let wake_select = ctx.host.dispatcher.clone();
             let trigger = Select::new(options, chosen_idx)
-                .tone(SelectTone::Ghost)
                 .size(ControlSize::Xs)
                 .width(px(group_w))
                 .mount_with(&mut ctx.ui, self.market_bar, move |idx| {
@@ -1445,7 +1443,6 @@ impl PredictionMarketWidget {
         let q_select = Rc::clone(&self.actions);
         let wake_select = ctx.host.dispatcher.clone();
         let trigger = Select::new(market_options, chosen_market)
-            .tone(SelectTone::Ghost)
             .size(ControlSize::Xs)
             .width(px(market_w))
             .mount_with(&mut ctx.ui, self.market_bar, move |idx| {
@@ -1526,7 +1523,6 @@ impl PredictionMarketWidget {
         let q_select = Rc::clone(&self.actions);
         let wake_select = ctx.host.dispatcher.clone();
         let trigger = Select::new(options, selected_idx)
-            .tone(SelectTone::Ghost)
             .size(ControlSize::Xs)
             .width(px(width))
             .mount_with(&mut ctx.ui, self.book_header_bar, move |idx| {
@@ -2045,9 +2041,7 @@ impl PredictionMarketWidget {
                 .justify_between()
                 .gap(px(8.0), px(0.0))
                 .overflow_hidden(),
-            VisualStyle::default()
-                .with_background(palette.section_card)
-                .with_border(px(1.0), palette.divider),
+            VisualStyle::default().with_background(palette.section_card),
         );
         ctx.ui.set_a11y(
             spread_bar,

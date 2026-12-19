@@ -10,7 +10,7 @@ use ui::{
     controls::{
         button::{ButtonTone, IconButton, IconButtonHandle},
         overlay::{HoverCard, PersistentHoverCardHandle},
-        select::{MultiSelect, MultiSelectHandle, SelectOption, SelectTone},
+        select::{MultiSelect, MultiSelectHandle, SelectOption},
     },
     finance::treemap::{TreemapHoverCallback, TreemapItem, TreemapPool},
     interaction::{EventPhase, PopupAlign, PopupSide, Propagation, RoutedEvent},
@@ -218,7 +218,6 @@ pub fn mount_toolbar(
     let d_select = state.dispatcher.clone();
     let venue_select = MultiSelect::new(options, selected_indices)
         .size(ControlSize::Xs)
-        .tone(SelectTone::Ghost)
         .width(px(select_width))
         .popup_min_width(px(SELECT_POPUP_MIN_WIDTH_PX))
         .clearable(false)
@@ -265,7 +264,7 @@ pub fn mount_toolbar(
         IconName::Refresh,
         state.lang.text("widget.volume_heatmap.refresh_now"),
     )
-    .tone(ButtonTone::Ghost)
+    .tone(ButtonTone::Default)
     .size(ControlSize::Xs)
     .disabled(state.refresh_disabled)
     .mount_with(ctx, header_slots.trailing, move || {

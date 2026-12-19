@@ -452,7 +452,7 @@ fn toolbar_funnel_button_and_narrow_320_always_visible() {
         assert_eq!(h.window().tooltip(filter_btn), Some(expected_tip));
         assert_eq!(h.window().a11y_label(filter_btn), Some(expected_tip));
         let vis0 = h.window().visual_style(filter_btn).expect("filter btn vis");
-        assert!(vis0.background.is_transparent());
+        assert_eq!(vis0.background, theme.palette.control);
         assert_eq!(vis0.border.width.value(), 0.0);
         assert!(
             h.window()
@@ -519,8 +519,7 @@ fn toolbar_funnel_button_and_narrow_320_always_visible() {
     let f_cnt = widget_ref(&h).filter_count_node();
     let vis1 = h.window().visual_style(f_btn).expect("active vis");
     assert_eq!(vis1.background, theme.palette.accent_soft);
-    assert_eq!(vis1.border.width, px(1.0));
-    assert_eq!(vis1.border.color, theme.palette.accent_border);
+    assert_eq!(vis1.border.width, px(0.0));
     assert!(
         !h.window()
             .layout_style(f_cnt)
@@ -559,7 +558,7 @@ fn toolbar_funnel_button_and_narrow_320_always_visible() {
     let capsule = h.window().first_child(seg_root).unwrap();
     assert_eq!(
         h.window().visual_style(capsule).unwrap().background,
-        theme.palette.control
+        theme.palette.control_hover
     );
     let split_r = h.window().node_screen_rect(split_btn);
     assert_eq!(
@@ -851,14 +850,12 @@ fn venue_linkage_prunes_symbols_while_async_load_preserves_offline() {
         h.host.current_theme(reactive)
     };
     let chip_nodes = widget_ref(&h).filter_popover_chip_nodes().expect("chips");
-    assert_eq!(
-        h.window().visual_style(chip_nodes[0]).unwrap().border.color,
-        theme.palette.warning_border
-    );
-    assert_eq!(
-        h.window().visual_style(chip_nodes[1]).unwrap().border.color,
-        theme.palette.border_subtle
-    );
+    let chip0 = h.window().visual_style(chip_nodes[0]).unwrap();
+    assert_eq!(chip0.background, theme.palette.warning_soft);
+    assert_eq!(chip0.border.width, px(0.0));
+    let chip1 = h.window().visual_style(chip_nodes[1]).unwrap();
+    assert_eq!(chip1.background, theme.palette.control);
+    assert_eq!(chip1.border.width, px(0.0));
     h.key_tap(KeyCode::Escape, Modifiers::empty());
     h.pump_until_idle(40);
 
@@ -880,9 +877,8 @@ fn venue_linkage_prunes_symbols_while_async_load_preserves_offline() {
         h.window()
             .visual_style(chip_nodes_online[0])
             .unwrap()
-            .border
-            .color,
-        theme.palette.border_subtle
+            .background,
+        theme.palette.control
     );
 
     let venue_sel = widget_ref(&h)
@@ -1592,14 +1588,14 @@ fn audio_alerts_respect_toggle_threshold_filters_and_side_tones() {
         h.host.current_theme(reactive)
     };
     let disabled_btn_vis = h.window().visual_style(audio_btn).expect("audio btn vis");
-    assert!(disabled_btn_vis.background.is_transparent());
+    assert_eq!(disabled_btn_vis.background, dark_theme.palette.control);
     assert_eq!(disabled_btn_vis.border.width.value(), 0.0);
     let disabled_icon_img = h.window().image_content(audio_icon).expect("audio icon");
     assert_eq!(
         disabled_icon_img.resource_id,
         IconName::VolumeOff.resource_id()
     );
-    assert_eq!(disabled_icon_img.tint, dark_theme.palette.text_secondary);
+    assert_eq!(disabled_icon_img.tint, dark_theme.palette.text_primary);
 
     h.click_node(audio_btn);
     h.pump_until_idle(40);
@@ -1613,7 +1609,7 @@ fn audio_alerts_respect_toggle_threshold_filters_and_side_tones() {
         enabled_icon_img.resource_id,
         IconName::VolumeOn.resource_id()
     );
-    assert_eq!(enabled_icon_img.tint, dark_theme.palette.text_secondary);
+    assert_eq!(enabled_icon_img.tint, dark_theme.palette.text_primary);
     h.key_tap(KeyCode::Escape, Modifiers::empty());
     h.pump_until_idle(40);
 
@@ -1626,11 +1622,11 @@ fn audio_alerts_respect_toggle_threshold_filters_and_side_tones() {
     let refreshed_audio_btn = widget_ref(&h).audio_btn_node();
     let refreshed_audio_icon = widget_ref(&h).audio_icon_node();
     let refreshed_vis = h.window().visual_style(refreshed_audio_btn).unwrap();
-    assert!(refreshed_vis.background.is_transparent());
+    assert_eq!(refreshed_vis.background, refreshed_theme.palette.control);
     assert_eq!(refreshed_vis.border.width.value(), 0.0);
     let refreshed_img = h.window().image_content(refreshed_audio_icon).unwrap();
     assert_eq!(refreshed_img.resource_id, IconName::VolumeOn.resource_id());
-    assert_eq!(refreshed_img.tint, refreshed_theme.palette.text_secondary);
+    assert_eq!(refreshed_img.tint, refreshed_theme.palette.text_primary);
 
     h.set_market_scheme(MarketColorScheme::International);
     h.pump_until_idle(40);
@@ -1961,8 +1957,12 @@ fn bottom_left_stats_window_standard_ghost_select_contract() {
         Some(accesskit::Role::ComboBox)
     );
     assert_eq!(h.window().a11y_label(window_btn), Some("Statistics window"));
+    let win_theme = {
+        let (_, reactive) = h.headless.window_and_reactive_mut(h.win).unwrap();
+        h.host.current_theme(reactive)
+    };
     let btn_vis = h.window().visual_style(window_btn).expect("select vis");
-    assert!(btn_vis.background.is_transparent());
+    assert_eq!(btn_vis.background, win_theme.palette.control);
     assert_eq!(btn_vis.border.width.value(), 0.0);
 
     let children = h.window().children(window_btn);

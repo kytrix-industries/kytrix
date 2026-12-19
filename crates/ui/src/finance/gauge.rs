@@ -72,7 +72,7 @@ fn build_gauge_chart(
     discs.push(DiscInstance::new(
         dot_pt,
         (dot_r + 3.0).clamp(6.0, 14.0),
-        p.input_well,
+        p.canvas,
     ));
     discs.push(
         DiscInstance::new(dot_pt, dot_r, p.text_primary)

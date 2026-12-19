@@ -938,7 +938,7 @@ fn display_modes_split_responsive_time_and_side_filters() {
     let capsule = wide.window().first_child(seg_node).expect("capsule");
     assert_eq!(
         wide.window().visual_style(capsule).unwrap().background,
-        theme.palette.control
+        theme.palette.control_hover
     );
     let buys_r = wide.window().node_screen_rect(buys_btn);
     assert_eq!(

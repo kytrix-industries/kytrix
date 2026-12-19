@@ -766,16 +766,9 @@ fn mount_workspace_row(
     } else {
         Color::TRANSPARENT
     };
-    let visual = if is_active {
-        VisualStyle::default()
-            .with_background(rest_bg)
-            .with_border(px(1.0), p.accent_border)
-            .with_radius(theme.radius.base)
-    } else {
-        VisualStyle::default()
-            .with_border(px(1.0), Color::TRANSPARENT)
-            .with_radius(theme.radius.base)
-    };
+    let visual = VisualStyle::default()
+        .with_background(rest_bg)
+        .with_radius(theme.radius.base);
     let row = ctx.mount_box(
         parent,
         LayoutStyle::default()

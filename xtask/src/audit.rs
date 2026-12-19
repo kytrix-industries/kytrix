@@ -291,6 +291,62 @@ const BANNED_UPPER_PATTERNS: &[BannedPattern] = &[
         label: "PredictionEventDialog",
         atoms: &[PatternAtom::Ident("PredictionEventDialog")],
     },
+    BannedPattern {
+        label: "SelectTone",
+        atoms: &[PatternAtom::Ident("SelectTone")],
+    },
+    BannedPattern {
+        label: "ButtonTone::Secondary",
+        atoms: &[
+            PatternAtom::Ident("ButtonTone"),
+            PatternAtom::ColonColon,
+            PatternAtom::Ident("Secondary"),
+        ],
+    },
+    BannedPattern {
+        label: "press_scale",
+        atoms: &[PatternAtom::Ident("press_scale")],
+    },
+    BannedPattern {
+        label: "control_subtle",
+        atoms: &[PatternAtom::Ident("control_subtle")],
+    },
+    BannedPattern {
+        label: "border_subtle",
+        atoms: &[PatternAtom::Ident("border_subtle")],
+    },
+    BannedPattern {
+        label: "border_default",
+        atoms: &[PatternAtom::Ident("border_default")],
+    },
+    BannedPattern {
+        label: "border_glass_rim_strong",
+        atoms: &[PatternAtom::Ident("border_glass_rim_strong")],
+    },
+    BannedPattern {
+        label: "success_border",
+        atoms: &[PatternAtom::Ident("success_border")],
+    },
+    BannedPattern {
+        label: "warning_border",
+        atoms: &[PatternAtom::Ident("warning_border")],
+    },
+    BannedPattern {
+        label: "danger_border",
+        atoms: &[PatternAtom::Ident("danger_border")],
+    },
+    BannedPattern {
+        label: "info_border",
+        atoms: &[PatternAtom::Ident("info_border")],
+    },
+    BannedPattern {
+        label: "market_up_border",
+        atoms: &[PatternAtom::Ident("market_up_border")],
+    },
+    BannedPattern {
+        label: "market_down_border",
+        atoms: &[PatternAtom::Ident("market_down_border")],
+    },
 ];
 
 const RAW_VERTICAL_SCROLL_AXES: &[(&str, &[PatternAtom])] = &[

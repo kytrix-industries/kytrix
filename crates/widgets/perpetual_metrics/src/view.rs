@@ -16,7 +16,7 @@ use ui::{
             Button, ButtonHandle, ButtonTone, IconButton, IconButtonHandle, SegmentedControl,
             SegmentedControlHandle, SegmentedOption,
         },
-        select::{Select, SelectHandle, SelectOption, SelectTone},
+        select::{Select, SelectHandle, SelectOption},
     },
     event::PointerButton,
     interaction::{EventPhase, PopupAlign, PopupSide, Propagation, RoutedEvent},
@@ -238,7 +238,6 @@ impl<M: PerpetualMetric> StatsView<M> {
             .collect();
         let q_tf = Rc::clone(&actions);
         let timeframe_select = Select::new(tf_options, Some(0))
-            .tone(SelectTone::Ghost)
             .size(ControlSize::Xs)
             .width(px(TIMEFRAME_SELECT_WIDTH_PX))
             .popup_min_width(px(88.0))
@@ -272,7 +271,7 @@ impl<M: PerpetualMetric> StatsView<M> {
         let price_label = lang.text("widget.perpetual_metrics.toggle_price_overlay");
         let q_price = Rc::clone(&actions);
         let price_btn = IconButton::new(IconName::ChartLine, price_label.clone())
-            .tone(ButtonTone::Ghost)
+            .tone(ButtonTone::Default)
             .size(ControlSize::Xs)
             .tooltip(price_label)
             .disabled(true)
@@ -303,7 +302,7 @@ impl<M: PerpetualMetric> StatsView<M> {
         let refresh_label = lang.text("widget.perpetual_metrics.refresh_now");
         let q_refresh = Rc::clone(&actions);
         let refresh_btn = IconButton::new(IconName::Refresh, refresh_label.clone())
-            .tone(ButtonTone::Ghost)
+            .tone(ButtonTone::Default)
             .size(ControlSize::Xs)
             .tooltip(refresh_label)
             .disabled(true)
@@ -1057,14 +1056,14 @@ impl<M: PerpetualMetric> StatsView<M> {
                 .set_disabled(ctx.window, mode_disabled, &theme);
 
             self.price_btn
-                .set_tone(ctx.window, ButtonTone::Default, &theme);
-            self.price_btn
                 .set_tone(ctx.window, ButtonTone::Ghost, &theme);
+            self.price_btn
+                .set_tone(ctx.window, ButtonTone::Default, &theme);
 
             self.refresh_btn
-                .set_tone(ctx.window, ButtonTone::Default, &theme);
-            self.refresh_btn
                 .set_tone(ctx.window, ButtonTone::Ghost, &theme);
+            self.refresh_btn
+                .set_tone(ctx.window, ButtonTone::Default, &theme);
 
             self.jump_latest_btn
                 .set_tone(ctx.window, ButtonTone::Default, &theme);

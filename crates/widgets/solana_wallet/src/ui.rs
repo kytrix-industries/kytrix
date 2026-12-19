@@ -78,7 +78,7 @@ pub fn render_toolbar(
         VisualStyle::default(),
     );
     IconButton::new(IconName::Sliders, lang.text("widget.solana_wallet.manage"))
-        .tone(ButtonTone::Ghost)
+        .tone(ButtonTone::Default)
         .size(ControlSize::Xs)
         .disabled(manage_disabled)
         .mount_with(ctx, manage_wrap, move || {

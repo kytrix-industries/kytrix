@@ -88,6 +88,12 @@ fn upper_tokens_and_vertical_scroll_checks_enforce_rules_and_skip_cfg_test() {
             "    let _ = venues_popover;\n",
             "    let _ = venues_trigger;\n",
             "    let _ = PredictionEventDialog;\n",
+            "    let _ = SelectTone::Ghost;\n",
+            "    let _ = ButtonTone::Secondary;\n",
+            "    let _ = m.press_scale;\n",
+            "    let _ = (p.control_subtle, p.border_subtle, p.border_default, p.border_glass_rim_strong);\n",
+            "    let _ = (p.success_border, p.warning_border, p.danger_border, p.info_border);\n",
+            "    let _ = (p.market_up_border, p.market_down_border);\n",
             "    area.enable_scroll(ScrollAxes::Vertical);\n",
             "    area.enable_scroll(ScrollAxes::Both);\n",
             "}\n",
@@ -99,7 +105,7 @@ fn upper_tokens_and_vertical_scroll_checks_enforce_rules_and_skip_cfg_test() {
         "pub fn unused() {}\n",
     );
     let err = audit::run(dir.path()).expect_err("upper tokens and vertical scroll must fail");
-    assert!(matches!(err, AuditError::Violations { violations: 10 }));
+    assert!(matches!(err, AuditError::Violations { violations: 23 }));
 }
 
 #[test]

@@ -14,7 +14,7 @@ use crate::{
     color::Color,
     interaction::{EventPhase, OverlayLayer, Propagation},
     kit::{
-        context::{UiContext, bg_vis, border_vis, col_g, ls, row_c, row_w},
+        context::{UiContext, bg_vis, col_g, ls, row_c, row_w},
         icon::{Icon, IconName},
         interactive::{OverlayDirection, OverlayTransition, is_activate},
     },
@@ -37,17 +37,17 @@ pub enum BadgeTone {
     Info,
 }
 
-fn badge_colors(theme: &Theme, tone: BadgeTone) -> (Color, Color, Color) {
+fn badge_colors(theme: &Theme, tone: BadgeTone) -> (Color, Color) {
     let p = theme.palette;
     match tone {
-        BadgeTone::Neutral => (p.text_secondary, p.hover_veil, p.divider),
-        BadgeTone::Accent => (p.accent, p.accent_soft, p.accent_border),
-        BadgeTone::Success => (p.success, p.success_soft, p.success_border),
-        BadgeTone::Up => (p.market_up, p.market_up_soft, p.market_up_border),
-        BadgeTone::Down => (p.market_down, p.market_down_soft, p.market_down_border),
-        BadgeTone::Warning => (p.warning, p.warning_soft, p.warning_border),
-        BadgeTone::Danger => (p.danger, p.danger_soft, p.danger_border),
-        BadgeTone::Info => (p.info, p.info_soft, p.info_border),
+        BadgeTone::Neutral => (p.text_secondary, p.control),
+        BadgeTone::Accent => (p.accent, p.accent_soft),
+        BadgeTone::Success => (p.success, p.success_soft),
+        BadgeTone::Up => (p.market_up, p.market_up_soft),
+        BadgeTone::Down => (p.market_down, p.market_down_soft),
+        BadgeTone::Warning => (p.warning, p.warning_soft),
+        BadgeTone::Danger => (p.danger, p.danger_soft),
+        BadgeTone::Info => (p.info, p.info_soft),
     }
 }
 
@@ -94,11 +94,11 @@ impl BadgeHandle {
         if !window.is_alive(self.root) {
             return;
         }
-        let (fg, bg, border) = badge_colors(theme, tone);
+        let (fg, bg) = badge_colors(theme, tone);
         let tone_changed = self.tone != tone;
         self.tone = tone;
         if tone_changed {
-            let _ = window.set_visual_style(self.root, border_vis(bg, theme.radius.base, border));
+            let _ = window.set_visual_style(self.root, bg_vis(bg, theme.radius.base));
             if let Some(dot) = self.dot_node {
                 let _ = window.set_visual_style(dot, bg_vis(fg, theme.radius.pill));
             }
@@ -132,8 +132,8 @@ widget_struct! {
 
 impl Badge {
     pub fn mount(&self, ctx: &mut UiContext<'_>, parent: NodeId) -> BadgeHandle {
-        let (fg, bg, border) = badge_colors(&ctx.theme, self.tone);
-        let node = ctx.box_bordered(
+        let (fg, bg) = badge_colors(&ctx.theme, self.tone);
+        let node = ctx.box_bg(
             parent,
             row_c(ctx.theme.spacing.xs.0)
                 .height(px(20.0))
@@ -141,7 +141,6 @@ impl Badge {
                 .flex_shrink(0.0),
             bg,
             ctx.theme.radius.base,
-            border,
         );
         let dot_node = self.live_dot.then(|| {
             ctx.box_bg(
@@ -175,23 +174,13 @@ pub enum AlertTone {
     Danger,
 }
 
-fn alert_spec(theme: &Theme, tone: AlertTone) -> (Color, Color, Color, IconName) {
+fn alert_spec(theme: &Theme, tone: AlertTone) -> (Color, Color, IconName) {
     let p = theme.palette;
     match tone {
-        AlertTone::Info => (p.info, p.info_soft, p.info_border, IconName::Info),
-        AlertTone::Success => (
-            p.success,
-            p.success_soft,
-            p.success_border,
-            IconName::CheckCircle,
-        ),
-        AlertTone::Warning => (
-            p.warning,
-            p.warning_soft,
-            p.warning_border,
-            IconName::AlertTriangle,
-        ),
-        AlertTone::Danger => (p.danger, p.danger_soft, p.danger_border, IconName::XCircle),
+        AlertTone::Info => (p.info, p.info_soft, IconName::Info),
+        AlertTone::Success => (p.success, p.success_soft, IconName::CheckCircle),
+        AlertTone::Warning => (p.warning, p.warning_soft, IconName::AlertTriangle),
+        AlertTone::Danger => (p.danger, p.danger_soft, IconName::XCircle),
     }
 }
 
@@ -237,8 +226,8 @@ impl AlertBannerHandle {
         }
         if self.tone != tone {
             self.tone = tone;
-            let (fg, bg, border, icon) = alert_spec(theme, tone);
-            let _ = window.set_visual_style(self.root, border_vis(bg, theme.radius.base, border));
+            let (fg, bg, icon) = alert_spec(theme, tone);
+            let _ = window.set_visual_style(self.root, bg_vis(bg, theme.radius.base));
             Icon::new(icon)
                 .icon_size(IconSize::Sm)
                 .color(fg)
@@ -267,15 +256,14 @@ widget_struct! {
 impl AlertBanner {
     pub fn mount(&self, ctx: &mut UiContext<'_>, parent: NodeId) -> AlertBannerHandle {
         let (p, sp) = (ctx.theme.palette, ctx.theme.spacing);
-        let (fg, bg, border, icon) = alert_spec(&ctx.theme, self.tone);
-        let node = ctx.box_bordered(
+        let (fg, bg, icon) = alert_spec(&ctx.theme, self.tone);
+        let node = ctx.box_bg(
             parent,
             row_c(sp.sm.0)
                 .width_percent(1.0)
                 .padding(LogicalEdges::xy(sp.md, sp.sm)),
             bg,
             ctx.theme.radius.base,
-            border,
         );
         ctx.set_a11y(node, accesskit::Role::Alert, self.title.clone(), None);
         let icon_node = ctx.icon(node, icon, IconSize::Sm.px().0, fg);

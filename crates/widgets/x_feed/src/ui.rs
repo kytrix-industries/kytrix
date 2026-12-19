@@ -131,7 +131,6 @@ pub fn render_avatar(
             .overflow_hidden(),
         VisualStyle::default()
             .with_background(ctx.theme.palette.accent_soft)
-            .with_border(px(1.0), ctx.theme.palette.accent_border)
             .with_radius(radius),
     );
     let mut style = ctx
@@ -213,7 +212,7 @@ pub fn render_toolbar(ctx: &mut UiContext<'_>, state: ToolbarRenderState<'_>) {
     let manage_queue = Rc::clone(actions);
     let manage_wake = dispatcher.clone();
     IconButton::new(IconName::Sliders, lang.text("widget.x_feed.manage"))
-        .tone(ButtonTone::Ghost)
+        .tone(ButtonTone::Default)
         .size(ControlSize::Xs)
         .disabled(!signed_in)
         .mount_with(ctx, toolbar_slot, move || {
@@ -848,7 +847,6 @@ fn render_media_tile(
             .overflow_hidden(),
         VisualStyle::default()
             .with_background(ctx.theme.palette.section_card)
-            .with_border(px(1.0), ctx.theme.palette.divider)
             .with_radius(radius),
     );
 
@@ -1005,7 +1003,6 @@ fn render_quote_card(
             .overflow_hidden(),
         VisualStyle::default()
             .with_background(ctx.theme.palette.section_card)
-            .with_border(px(1.0), ctx.theme.palette.divider)
             .with_radius(ctx.theme.radius.base),
     );
     ctx.set_cursor(card, Cursor::Pointer);

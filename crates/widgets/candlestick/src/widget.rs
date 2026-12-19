@@ -24,7 +24,7 @@ use ui::{
     app::LocalLayer,
     controls::{
         button::{Button, ButtonTone, IconButton, IconButtonHandle, IconButtonNodes},
-        select::{Select, SelectOption, SelectTone},
+        select::{Select, SelectOption},
     },
     event::PointerButton,
     finance::metric::FeedStatus,
@@ -2195,7 +2195,7 @@ impl CandlestickBody {
     fn goto_icon_button(lang: &LanguageState, active: bool) -> IconButton {
         let label = lang.text("widget.candlestick.go_to");
         IconButton::new(IconName::Calendar, label.clone())
-            .tone(ButtonTone::Ghost)
+            .tone(ButtonTone::Default)
             .size(ControlSize::Xs)
             .active(active)
             .tooltip(label)
@@ -2204,7 +2204,7 @@ impl CandlestickBody {
     fn latest_icon_button(lang: &LanguageState, visible: bool) -> IconButton {
         let label = lang.text("widget.candlestick.go_to_latest");
         let btn = IconButton::new(IconName::CaretLineRight, label.clone())
-            .tone(ButtonTone::Ghost)
+            .tone(ButtonTone::Default)
             .size(ControlSize::Xs);
         if visible { btn.tooltip(label) } else { btn }
     }
@@ -2907,7 +2907,6 @@ impl CandlestickBody {
             let adj_act = Rc::clone(&self.actions);
             Select::new(adj_options, adj_selected)
                 .size(ControlSize::Xs)
-                .tone(SelectTone::Ghost)
                 .fit_content(true)
                 .popup_min_width(px(148.0))
                 .max_popup_height(px(180.0))
@@ -2934,7 +2933,6 @@ impl CandlestickBody {
         let tf_label = timeframe_label(tab.config.timeframe, lang);
         let tf_btn = Select::new(tf_options, tf_selected)
             .size(ControlSize::Xs)
-            .tone(SelectTone::Ghost)
             .fit_content(true)
             .popup_min_width(px(100.0))
             .max_popup_height(px(260.0))
@@ -2968,7 +2966,6 @@ impl CandlestickBody {
         let style_tip = format_smolstr!("{style_title}: {style_label}");
         let style_btn = Select::new(style_options, style_selected)
             .size(ControlSize::Xs)
-            .tone(SelectTone::Ghost)
             .fit_content(true)
             .icon_only_trigger(true)
             .tooltip(style_tip)
@@ -3001,7 +2998,7 @@ impl CandlestickBody {
         };
         let ind_act = Rc::clone(&self.actions);
         let ind_btn = Button::new(ind_label)
-            .tone(ButtonTone::Ghost)
+            .tone(ButtonTone::Default)
             .size(ControlSize::Xs)
             .leading_icon(IconName::Sliders)
             .mount_with(&mut ctx.ui, self.top_right, move || {
@@ -3037,7 +3034,7 @@ impl CandlestickBody {
             let active = tf == tab.config.timeframe;
             let act = Rc::clone(&self.actions);
             Button::new(timeframe_label(tf, lang))
-                .tone(ButtonTone::Ghost)
+                .tone(ButtonTone::Default)
                 .size(ControlSize::Xs)
                 .active(active)
                 .mount_with(&mut ctx.ui, self.bottom_left, move || {
@@ -3087,7 +3084,7 @@ impl CandlestickBody {
         if self.last_custom_x_shown {
             let rx_act = Rc::clone(&self.actions);
             Button::new(lang.text("widget.candlestick.axis_reset_x"))
-                .tone(ButtonTone::Ghost)
+                .tone(ButtonTone::Default)
                 .size(ControlSize::Xs)
                 .mount_with(&mut ctx.ui, self.bottom_right, move || {
                     rx_act.borrow_mut().push(UiAction::ResetXAxis);
@@ -3108,7 +3105,6 @@ impl CandlestickBody {
         let scale_act = Rc::clone(&self.actions);
         let scale_btn = Select::new(scale_options, scale_selected)
             .size(ControlSize::Xs)
-            .tone(SelectTone::Ghost)
             .fit_content(true)
             .popup_min_width(px(140.0))
             .max_popup_height(px(160.0))
@@ -3144,7 +3140,6 @@ impl CandlestickBody {
         let tz_act = Rc::clone(&self.actions);
         let tz_btn = Select::new(tz_options, tz_selected)
             .size(ControlSize::Xs)
-            .tone(SelectTone::Ghost)
             .fit_content(true)
             .leading_icon(IconName::Globe)
             .popup_min_width(px(220.0))
@@ -3201,8 +3196,10 @@ impl CandlestickBody {
             ctx.ui.set_visual_style(
                 self.chart_status_overlay,
                 VisualStyle::default()
-                    .with_background(blend_over(p.glass_floating, p.canvas))
-                    .with_border(px(1.0), p.danger.with_opacity(0.45))
+                    .with_background(blend_over(
+                        p.danger_soft,
+                        blend_over(p.glass_floating, p.canvas),
+                    ))
                     .with_radius(ctx.ui.theme.radius.base),
             );
             ctx.ui.mount_text(

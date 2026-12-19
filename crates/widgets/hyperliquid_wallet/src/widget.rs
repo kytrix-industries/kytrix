@@ -261,7 +261,7 @@ impl HyperliquidWalletWidget {
                 let actions = Rc::clone(&self.overview_actions);
                 let wake = ctx.host.dispatcher.clone();
                 IconButton::new(IconName::Refresh, retry_label)
-                    .tone(ButtonTone::Ghost)
+                    .tone(ButtonTone::Default)
                     .icon_color(ctx.ui.theme.palette.danger)
                     .size(ControlSize::Xs)
                     .mount_with(&mut ctx.ui, self.header_slot, move || {
@@ -276,7 +276,7 @@ impl HyperliquidWalletWidget {
                 IconName::Settings,
                 ctx.text("widget.hyperliquid_wallet.manage_addresses"),
             )
-            .tone(ButtonTone::Ghost)
+            .tone(ButtonTone::Default)
             .size(ControlSize::Xs)
             .mount_with(&mut ctx.ui, self.header_slot, move || {
                 manage_actions

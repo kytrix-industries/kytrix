@@ -120,7 +120,7 @@ pub fn render_toolbar(
     let choose_actions = Rc::clone(actions);
     let choose_wake = dispatcher.clone();
     IconButton::new(IconName::Plus, lang.text("widget.market_indices.choose"))
-        .tone(ButtonTone::Ghost)
+        .tone(ButtonTone::Default)
         .size(ControlSize::Xs)
         .disabled(choose_disabled)
         .mount_with(ctx, header_slots.trailing, move || {
@@ -328,25 +328,18 @@ fn mount_grid_card(
 ) {
     let palette = ctx.theme.palette;
     let direction = quote.map_or(MarketIndexDirection::Flat, MarketIndexQuote::direction);
-    let (accent, card_bg, border_color, pill_bg) = match direction {
+    let (accent, card_bg, pill_bg) = match direction {
         MarketIndexDirection::Up => (
             palette.market_up,
             blend_over(palette.market_up_soft, palette.section_card),
-            palette.market_up_border,
             palette.market_up_soft,
         ),
         MarketIndexDirection::Down => (
             palette.market_down,
             blend_over(palette.market_down_soft, palette.section_card),
-            palette.market_down_border,
             palette.market_down_soft,
         ),
-        MarketIndexDirection::Flat => (
-            palette.divider,
-            palette.section_card,
-            palette.divider,
-            palette.hover_veil,
-        ),
+        MarketIndexDirection::Flat => (palette.divider, palette.section_card, palette.hover_veil),
     };
 
     let card = ctx.mount_box(
@@ -360,8 +353,7 @@ fn mount_grid_card(
             .overflow_hidden(),
         VisualStyle::default()
             .with_background(card_bg)
-            .with_radius(ctx.theme.radius.base)
-            .with_border(px(1.0), border_color),
+            .with_radius(ctx.theme.radius.base),
     );
 
     let display_name = SmolStr::new(selected.name.get(lang.current()));

@@ -182,7 +182,6 @@ impl DataGridHandle {
             ctx.theme
                 .surface_visual(SurfaceRole::FlatRow)
                 .with_background(p.accent_soft)
-                .with_border(px(1.0), p.accent_border)
                 .with_radius(ctx.theme.radius.base),
         );
         let def_vis = VisualStyle::default_arc();

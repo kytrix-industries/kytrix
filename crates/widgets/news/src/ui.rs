@@ -95,7 +95,7 @@ pub fn render_toolbar(
     let wake = dispatcher.clone();
     let button = IconButton::new(icon, label.clone())
         .size(ControlSize::Xs)
-        .tone(ButtonTone::Ghost)
+        .tone(ButtonTone::Default)
         .active(!sound_enabled)
         .mount_with(ctx, toolbar_slot, move || {
             q.borrow_mut().push(UiAction::ToggleSound);

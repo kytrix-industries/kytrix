@@ -396,9 +396,7 @@ impl TitleBar {
 fn trigger_surface_visual(theme: &Theme, open: bool) -> VisualStyle {
     let visual = theme.surface_visual(SurfaceRole::Control);
     if open {
-        visual
-            .with_background(theme.palette.accent_soft)
-            .with_border(px(1.0), theme.palette.accent_border)
+        visual.with_background(theme.palette.accent_soft)
     } else {
         visual
     }
@@ -463,7 +461,6 @@ fn mount_update_badge(
             .flex_shrink(0.0),
         VisualStyle::default()
             .with_background(p.info_soft)
-            .with_border(px(1.0), p.info_border)
             .with_radius(theme.radius.base),
     );
     ctx.set_cursor(pill, Cursor::Pointer);

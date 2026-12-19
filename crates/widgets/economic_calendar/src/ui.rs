@@ -6,7 +6,7 @@ use ui::{
     color::Color,
     controls::{
         button::{ButtonTone, IconButton},
-        select::{Select, SelectOption, SelectTone},
+        select::{Select, SelectOption},
     },
     finance::data_grid::{
         DataGrid, DataGridHandle, DataGridModel, DataGridRowKind, GridColumn, GridScrollCallback,
@@ -210,7 +210,7 @@ pub fn render_toolbar(
         IconName::Refresh,
         lang.text("widget.economic_calendar.refresh"),
     )
-    .tone(ButtonTone::Ghost)
+    .tone(ButtonTone::Default)
     .size(ControlSize::Xs)
     .disabled(refresh_disabled)
     .mount_with(ctx, toolbar_slot, move || {
@@ -351,7 +351,6 @@ pub fn render_filter_bar(ctx: &mut UiContext<'_>, state: FilterBarRender<'_>) {
     let wake_select_imp = dispatcher.clone();
     let imp_trigger = Select::new(importance_options, imp_selected)
         .size(ControlSize::Xs)
-        .tone(SelectTone::Ghost)
         .width(imp_w)
         .placeholder(imp_placeholder)
         .disabled(disabled)
@@ -403,7 +402,6 @@ pub fn render_filter_bar(ctx: &mut UiContext<'_>, state: FilterBarRender<'_>) {
     let wake_select_date = dispatcher.clone();
     let date_trigger = Select::new(date_options, date_selected)
         .size(ControlSize::Xs)
-        .tone(SelectTone::Ghost)
         .width(date_w)
         .placeholder(date_placeholder)
         .disabled(disabled)
@@ -446,7 +444,6 @@ pub fn render_filter_bar(ctx: &mut UiContext<'_>, state: FilterBarRender<'_>) {
     let wake_select_country = dispatcher.clone();
     let country_trigger = Select::new(country_options, country_selected)
         .size(ControlSize::Xs)
-        .tone(SelectTone::Ghost)
         .width(country_w)
         .placeholder(country_placeholder)
         .disabled(disabled)
@@ -470,7 +467,7 @@ pub fn render_filter_bar(ctx: &mut UiContext<'_>, state: FilterBarRender<'_>) {
         IconName::FilterOff,
         lang.text("widget.economic_calendar.reset"),
     )
-    .tone(ButtonTone::Ghost)
+    .tone(ButtonTone::Default)
     .size(ControlSize::Xs)
     .active(!reset_disabled)
     .disabled(reset_disabled)

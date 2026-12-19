@@ -6,7 +6,7 @@ use ui::{
         feedback::{ToastHost, ToastItem, ToastTone},
         menu::{ContextMenu, DropdownMenu, MenuEntry, MenuItem},
         overlay::{ConfirmDialog, HoverCard, ModalPreset, ModalShell, Popover},
-        select::{Combobox, MultiCombobox, MultiSelect, Select, SelectOption, SelectTone},
+        select::{Combobox, MultiCombobox, MultiSelect, Select, SelectOption},
         tooltip::Tooltip,
     },
     event::{InputKind, KeyCode, Modifiers, PointerButton},
@@ -225,7 +225,6 @@ fn select_combobox_multiselect_and_multicombobox_exhaustive() {
         );
         let sel = Select::new(opts.clone(), Some(0))
             .placeholder("Choose")
-            .tone(SelectTone::Ghost)
             .popup_min_width(px(180.0))
             .max_popup_height(px(220.0))
             .popup_side(PopupSide::Top)

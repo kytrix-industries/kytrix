@@ -15,13 +15,13 @@ use ui::{
     color::Color,
     controls::{
         button::{
-            Button, ButtonHandle, ButtonTone, IconButton, IconButtonHandle, IconButtonStyle,
-            SegmentedControl, SegmentedControlHandle, SegmentedOption,
+            Button, ButtonHandle, ButtonTone, IconButton, IconButtonHandle, SegmentedControl,
+            SegmentedControlHandle, SegmentedOption,
         },
         menu::{ContextMenu, MenuEntry, MenuHandle, MenuItem},
         overlay::{HoverCard, PersistentHoverCardHandle, Popover, PopoverHandle},
         scrollbar::{OverlayScrollbar, OverlayScrollbarHandle},
-        select::{MultiSelect, MultiSelectHandle, Select, SelectHandle, SelectOption, SelectTone},
+        select::{MultiSelect, MultiSelectHandle, Select, SelectHandle, SelectOption},
     },
     event::{KeyCode, PointerButton},
     finance::mode_glyph::{MarketModeGlyph, MarketModeGlyphHandle, MarketModeGlyphKind},
@@ -2752,8 +2752,8 @@ fn make_audio_button_spec(lang: &LanguageState, enabled: bool) -> IconButton {
     };
     let tip = lang.text("widget.liquidations.audio_tooltip");
     IconButton::new(icon, tip.clone())
+        .tone(ButtonTone::Default)
         .size(ControlSize::Xs)
-        .style(IconButtonStyle::TintOnly)
         .active(false)
         .tooltip(tip)
 }
@@ -2864,45 +2864,26 @@ fn filter_count_text_style(theme: &Theme) -> TextStyle {
 fn apply_filter_button_style(window: &mut Window, theme: &Theme, btn: NodeId, active: bool) {
     let p = theme.palette;
     let m = theme.motion;
-    let (bg, border) = if active {
-        (p.accent_soft, Some(p.accent_border))
+    let (bg, hover_bg, press_bg) = if active {
+        (p.accent_soft, p.accent_soft_hover, p.accent_soft_press)
     } else {
-        (Color::TRANSPARENT, None)
+        (p.control, p.control_hover, p.control_press)
     };
-    let mut vis = VisualStyle::default()
+    let vis = VisualStyle::default()
         .with_background(bg)
         .with_radius(theme.radius.base);
-    if let Some(bc) = border {
-        vis = vis.with_border(px(1.0), bc);
-    }
     let _ = window.set_visual_style(btn, vis);
-    let hover_bg = if bg.is_transparent() {
-        p.hover_veil
-    } else {
-        blend_over(p.hover_veil, bg)
-    };
-    let press_bg = if bg.is_transparent() {
-        p.active_veil
-    } else {
-        blend_over(p.active_veil, bg)
-    };
     let st = NodeStateStyle::default()
         .with_rest(StateStyleTarget {
             fill: Some(bg),
-            border_color: border,
-            scale: Some(1.0),
             ..Default::default()
         })
         .with_hover(StateStyleTarget {
             fill: Some(hover_bg),
-            border_color: border,
-            scale: Some(1.0),
             ..Default::default()
         })
         .with_pressed(StateStyleTarget {
             fill: Some(press_bg),
-            border_color: border,
-            scale: Some(m.press_scale),
             ..Default::default()
         })
         .with_focus_ring(theme.focus_ring())
@@ -3015,20 +2996,14 @@ fn symbol_chip_layout(visible: bool) -> LayoutStyle {
 
 fn symbol_chip_visual(theme: &Theme, offline: bool) -> (VisualStyle, Color, Color) {
     let p = theme.palette;
-    let (bg, border, text_col, icon_col) = if offline {
-        (p.warning_soft, p.warning_border, p.warning, p.warning)
+    let (bg, text_col, icon_col) = if offline {
+        (p.warning_soft, p.warning, p.warning)
     } else {
-        (
-            p.control_subtle,
-            p.border_subtle,
-            p.text_primary,
-            p.text_muted,
-        )
+        (p.control, p.text_primary, p.text_muted)
     };
     (
         VisualStyle::default()
             .with_background(bg)
-            .with_border(px(1.0), border)
             .with_radius(theme.radius.base),
         text_col,
         icon_col,
@@ -3198,14 +3173,13 @@ fn mount_symbol_overflow_badge(
         parent,
         overflow_badge_layout(visible),
         VisualStyle::default()
-            .with_background(p.hover_veil)
-            .with_border(px(1.0), p.divider)
+            .with_background(p.control)
             .with_radius(theme.radius.base),
     );
     ui.set_a11y(root, accesskit::Role::Button, text.clone(), None);
     ui.set_focusable(root, FocusPolicy::TabStop);
     ui.set_cursor(root, Cursor::Pointer);
-    attach_button_motion(ui, root, p.hover_veil, Some(p.divider), false);
+    attach_button_motion(ui, root, p.control, None, false);
     wire_click_handler(ui, root, false, move || {
         actions.borrow_mut().push(ViewAction::OpenSymbolPicker);
     });
@@ -3267,7 +3241,6 @@ fn mount_window_select(
     let cur_label = lang.text(active.label_key());
     let trigger = Select::new(options, selected)
         .size(ControlSize::Xs)
-        .tone(SelectTone::Ghost)
         .fit_content(true)
         .popup_min_width(px(96.0))
         .popup_side(PopupSide::Top)
@@ -4478,7 +4451,6 @@ fn side_badge_visual(theme: &Theme, is_positive_impact: bool) -> VisualStyle {
     let col = theme.market_color(is_positive_impact);
     VisualStyle::default()
         .with_background(col.with_opacity(0.14))
-        .with_border(px(1.0), col.with_opacity(0.32))
         .with_radius(theme.radius.base)
 }
 
@@ -5201,7 +5173,6 @@ impl LiquidationsHoverCard {
                 nodes.tier_badge,
                 VisualStyle::default()
                     .with_background(tier_col.with_opacity(0.14))
-                    .with_border(px(1.0), tier_col.with_opacity(0.32))
                     .with_radius(theme.radius.base),
             );
             window.set_text_content_paint_only(

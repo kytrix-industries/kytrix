@@ -111,14 +111,6 @@ pub(crate) fn wire_roving_keys(
     });
 }
 
-fn blend_veil(veil: Color, base: Color) -> Color {
-    if base.is_transparent() {
-        veil
-    } else {
-        blend_over(veil, base)
-    }
-}
-
 pub(crate) fn state_target(
     fill: Color,
     border: Option<Color>,
@@ -138,28 +130,47 @@ pub(crate) fn st_b(fill: Color, border: Color) -> StateStyleTarget {
     state_target(fill, Some(border), None)
 }
 
+fn resolve_glass_interaction_fills(theme: &Theme, rest_bg: Color) -> (Color, Color) {
+    let p = theme.palette;
+    if rest_bg == p.accent {
+        (p.accent_hover, p.accent_press)
+    } else if rest_bg == p.control {
+        (p.control_hover, p.control_press)
+    } else if rest_bg == p.accent_soft {
+        (p.accent_soft_hover, p.accent_soft_press)
+    } else if rest_bg == p.market_up_soft {
+        (
+            p.market_up.with_opacity(0.15),
+            p.market_up.with_opacity(0.05),
+        )
+    } else if rest_bg == p.market_down_soft {
+        (
+            p.market_down.with_opacity(0.15),
+            p.market_down.with_opacity(0.05),
+        )
+    } else if rest_bg == p.danger_soft {
+        (p.danger.with_opacity(0.15), p.danger.with_opacity(0.05))
+    } else if rest_bg.is_transparent() {
+        (p.hover_veil, p.active_veil)
+    } else {
+        (
+            blend_over(p.hover_veil, rest_bg),
+            blend_over(p.active_veil, rest_bg),
+        )
+    }
+}
+
 pub(crate) fn build_button_state_style(
     theme: &Theme,
     rest_bg: Color,
     rest_b: Option<Color>,
 ) -> NodeStateStyle {
-    let (p, m) = (theme.palette, theme.motion);
-    let (hbg, pbg) = if rest_bg == p.accent {
-        (p.accent_hover, p.accent_press)
-    } else if rest_bg == p.control {
-        (p.control_hover, p.control_press)
-    } else {
-        (
-            blend_veil(p.hover_veil, rest_bg),
-            blend_veil(p.active_veil, rest_bg),
-        )
-    };
-    let hb = rest_b.map(|b| blend_over(Color::srgb(1.0, 1.0, 1.0, 0.03), b));
-    let pb = rest_b.map(|b| blend_over(Color::srgb(0.0, 0.0, 0.0, 0.12), b));
+    let m = theme.motion;
+    let (hbg, pbg) = resolve_glass_interaction_fills(theme, rest_bg);
     NodeStateStyle::default()
-        .with_rest(state_target(rest_bg, rest_b, Some(1.0)))
-        .with_hover(state_target(hbg, hb, Some(1.0)))
-        .with_pressed(state_target(pbg, pb, Some(m.press_scale)))
+        .with_rest(state_target(rest_bg, rest_b, None))
+        .with_hover(state_target(hbg, rest_b, None))
+        .with_pressed(state_target(pbg, rest_b, None))
         .with_focus_ring(theme.focus_ring())
         .with_durations(m.hover_duration_s, m.press_duration_s)
 }
@@ -182,11 +193,11 @@ pub fn attach_row_motion(ctx: &mut UiContext<'_>, node: NodeId, rest_bg: Color, 
     if disabled {
         return;
     }
-    let p = ctx.theme.palette;
+    let (hbg, pbg) = resolve_glass_interaction_fills(&ctx.theme, rest_bg);
     let st = NodeStateStyle::default()
         .with_rest(st_bg(rest_bg))
-        .with_hover(st_bg(blend_veil(p.hover_veil, rest_bg)))
-        .with_pressed(st_bg(blend_veil(p.active_veil, rest_bg)))
+        .with_hover(st_bg(hbg))
+        .with_pressed(st_bg(pbg))
         .with_focus_ring(ctx.theme.focus_ring());
     ctx.set_state(node, st);
 }
@@ -203,11 +214,7 @@ pub fn attach_input_motion(
         return;
     }
     let p = ctx.theme.palette;
-    let hb = if invalid {
-        p.danger
-    } else {
-        p.text_muted.with_opacity(0.48)
-    };
+    let hb = if invalid { p.danger } else { rest_border };
     let fb = if invalid { p.danger } else { p.accent };
     let glow = ShadowStyle {
         offset: LogicalPoint::ZERO,
@@ -217,10 +224,7 @@ pub fn attach_input_motion(
     };
     let st = NodeStateStyle::default()
         .with_rest(st_b(rest_bg, rest_border))
-        .with_hover(st_b(
-            blend_over(Color::srgb(1.0, 1.0, 1.0, 0.012), rest_bg),
-            hb,
-        ))
+        .with_hover(st_b(p.input_hover, hb))
         .with_focused(st_b(rest_bg, fb).with_shadow(glow))
         .with_focus_within(true);
     ctx.set_state(node, st);

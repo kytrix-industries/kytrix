@@ -1994,14 +1994,9 @@ fn sash_resize_shift_snap_stationary_toggle_and_bottom_hint_hud() {
         fx.window().text(nodes.hint_label),
         Some("Ratio snap active")
     );
-    assert_eq!(
-        fx.window()
-            .visual_style(nodes.hint_kbd)
-            .expect("kbd vis")
-            .border
-            .color,
-        theme.palette.accent_border
-    );
+    let kbd_vis = fx.window().visual_style(nodes.hint_kbd).expect("kbd vis");
+    assert_eq!(kbd_vis.background, theme.palette.accent_soft);
+    assert_eq!(kbd_vis.border.width, px(0.0));
 
     fx.key_event(KeyCode::ShiftLeft, KeyState::Up, Modifiers::empty());
     fx.step(16.6);

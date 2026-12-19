@@ -4245,7 +4245,7 @@ fn toolbar_right_aligned_polarity_only_across_densities_locales_and_widths() {
             .visual_style(capsule)
             .expect("capsule visual")
             .background,
-        theme.palette.control
+        theme.palette.control_hover
     );
     let up_r = harness.window().node_screen_rect(up_btn);
     assert_eq!(
@@ -4328,7 +4328,7 @@ fn toolbar_right_aligned_polarity_only_across_densities_locales_and_widths() {
                 .visual_style(zh_capsule)
                 .expect("zh capsule visual")
                 .background,
-            zh_theme.palette.control
+            zh_theme.palette.control_hover
         );
         let zh_down_r = harness.window().node_screen_rect(zh_down_btn);
         assert_eq!(

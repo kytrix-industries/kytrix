@@ -122,12 +122,11 @@ fn spring_motion_table_slots_state_styles_and_hidden_spinner_idle() {
         ctx.window.set_focus_policy(box_n, FocusPolicy::TabStop);
         attach_button_motion(&mut ctx, box_n, Color::TRANSPARENT, None, false);
         attach_row_motion(&mut ctx, box_n, Color::TRANSPARENT, false);
-        let border_def = ctx.theme.palette.border_default;
         attach_input_motion(
             &mut ctx,
             box_n,
             Color::TRANSPARENT,
-            border_def,
+            Color::TRANSPARENT,
             false,
             false,
         );

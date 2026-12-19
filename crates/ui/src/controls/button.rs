@@ -13,7 +13,7 @@ use crate::{
     controls::feedback::Spinner,
     interaction::{EventPhase, Propagation},
     kit::{
-        context::{UiContext, bg_vis, border_vis, ls, row_c},
+        context::{UiContext, bg_vis, ls, row_c},
         icon::{Icon, IconName},
         interactive::{
             attach_button_motion, build_button_state_style, is_activate, wire_roving_keys,
@@ -33,7 +33,6 @@ pub enum ButtonTone {
     Primary,
     #[default]
     Default,
-    Secondary,
     Ghost,
     Buy,
     Sell,
@@ -42,16 +41,14 @@ pub enum ButtonTone {
 
 fn resolve_visual(theme: &Theme, tone: ButtonTone, active: bool) -> (VisualStyle, Color) {
     let (p, r) = (&theme.palette, theme.radius.base);
-    let b = |bg, bc| border_vis(bg, r, bc);
     match tone {
         ButtonTone::Primary => (bg_vis(p.accent, r), p.on_accent),
+        ButtonTone::Default | ButtonTone::Ghost if active => (bg_vis(p.accent_soft, r), p.accent),
         ButtonTone::Default => (theme.surface_visual(SurfaceRole::Control), p.text_primary),
-        ButtonTone::Secondary => (b(p.control_subtle, p.border_subtle), p.text_primary),
-        ButtonTone::Ghost if active => (b(p.accent_soft, p.accent_border), p.accent),
         ButtonTone::Ghost => (bg_vis(Color::TRANSPARENT, r), p.text_secondary),
-        ButtonTone::Buy => (b(p.market_up_soft, p.market_up_border), p.market_up),
-        ButtonTone::Sell => (b(p.market_down_soft, p.market_down_border), p.market_down),
-        ButtonTone::Danger => (b(p.danger_soft, p.danger_border), p.danger),
+        ButtonTone::Buy => (bg_vis(p.market_up_soft, r), p.market_up),
+        ButtonTone::Sell => (bg_vis(p.market_down_soft, r), p.market_down),
+        ButtonTone::Danger => (bg_vis(p.danger_soft, r), p.danger),
     }
 }
 
@@ -997,7 +994,7 @@ fn segment_button_visual(theme: &Theme, selected: bool) -> (VisualStyle, Color) 
 }
 
 fn segment_capsule_visual(theme: &Theme, disabled: bool) -> VisualStyle {
-    let vis = bg_vis(theme.palette.control, theme.radius.base);
+    let vis = bg_vis(theme.palette.control_hover, theme.radius.base);
     if disabled {
         vis.with_opacity(0.50)
     } else {
@@ -1292,7 +1289,7 @@ impl SegmentedControl {
         let sp = ctx.theme.spacing;
         let track = ctx.mount_surface(
             parent,
-            SurfaceRole::SectionCard,
+            SurfaceRole::InputWell,
             row_c(sp.xxs.0)
                 .height(self.size.height())
                 .flex_shrink(0.0)

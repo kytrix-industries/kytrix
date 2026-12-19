@@ -2,7 +2,7 @@ use smol_str::SmolStr;
 
 use crate::{
     app::Window,
-    kit::context::{UiContext, border_vis, col_g, col_w, ls, row_c, row_w},
+    kit::context::{UiContext, bg_vis, col_g, col_w, ls, row_c, row_w},
     math::{LogicalEdges, LogicalPx, px},
     theme::{SurfaceRole, TextRole, Theme},
     tree::NodeId,
@@ -238,12 +238,12 @@ impl KbdHandle {
             return;
         }
         let p = theme.palette;
-        let (bg, border, text_color) = if self.active {
-            (p.accent_soft, p.accent_border, p.accent)
+        let (bg, text_color) = if self.active {
+            (p.accent_soft, p.accent)
         } else {
-            (p.control_subtle, p.border_default, p.text_secondary)
+            (p.control, p.text_secondary)
         };
-        let _ = window.set_visual_style(self.root, border_vis(bg, theme.radius.base, border));
+        let _ = window.set_visual_style(self.root, bg_vis(bg, theme.radius.base));
         window.set_text_color(self.label, text_color);
     }
 
@@ -266,7 +266,7 @@ impl Kbd {
 
     pub fn mount_handle(&self, ctx: &mut UiContext<'_>, parent: NodeId) -> KbdHandle {
         let (p, sp, r) = (ctx.theme.palette, ctx.theme.spacing, ctx.theme.radius.base);
-        let root = ctx.box_bordered(
+        let root = ctx.box_bg(
             parent,
             row_c(0.0)
                 .height(px(20.0))
@@ -274,9 +274,8 @@ impl Kbd {
                 .align_center()
                 .justify_center()
                 .flex_shrink(0.0),
-            p.control_subtle,
+            p.control,
             r,
-            p.border_default,
         );
         let label = ctx.text(
             root,

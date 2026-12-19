@@ -5,7 +5,7 @@ use ui::{
     chart::ChartContent,
     controls::{
         button::{ButtonTone, IconButton, SegmentedControl, SegmentedOption},
-        select::{Select, SelectOption, SelectTone},
+        select::{Select, SelectOption},
     },
     finance::plot_frame::{PlotTooltipPlacement, mount_clamped_tooltip},
     interaction::{EventPhase, Propagation, RoutedEvent},
@@ -427,7 +427,7 @@ pub fn render_toolbar(
         IconName::Refresh,
         lang.text("widget.crypto_etf.refresh_now"),
     )
-    .tone(ButtonTone::Ghost)
+    .tone(ButtonTone::Default)
     .size(ControlSize::Xs)
     .disabled(refresh_disabled)
     .mount_with(ctx, toolbar_slot, move || {
@@ -545,7 +545,6 @@ pub fn render_controls(
     let wake_sf = input.dispatcher.clone();
     let fund_trigger = Select::new(fund_options, fund_selected)
         .size(ControlSize::Xs)
-        .tone(SelectTone::Ghost)
         .width(fund_w)
         .disabled(fund_disabled)
         .mount_with(ctx, right_group, move |idx| {
@@ -576,7 +575,6 @@ pub fn render_controls(
     let wake_sw = input.dispatcher.clone();
     let window_trigger = Select::new(window_options, window_selected)
         .size(ControlSize::Xs)
-        .tone(SelectTone::Ghost)
         .width(window_w)
         .disabled(input.selectors_disabled)
         .mount_with(ctx, right_group, move |idx| {

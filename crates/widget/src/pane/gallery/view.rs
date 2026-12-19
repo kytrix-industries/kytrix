@@ -18,7 +18,7 @@ use ui::{
     },
     math::{LogicalEdges, LogicalPoint, px},
     style::{Cursor, LayoutStyle, VisualStyle},
-    theme::{ControlSize, IconSize, TextRole, Theme},
+    theme::{ControlSize, IconSize, SurfaceRole, TextRole, Theme},
     tree::{FocusPolicy, NodeId, ScrollAxes},
 };
 
@@ -250,7 +250,6 @@ impl GalleryView {
                 .justify_center(),
             VisualStyle::default()
                 .with_background(p.accent_soft)
-                .with_border(px(1.0), p.accent_border)
                 .with_radius(ctx.theme.radius.base),
         );
         Icon::new(IconName::Grid)
@@ -292,7 +291,7 @@ impl GalleryView {
                 .justify_center()
                 .flex_shrink(0.0),
             VisualStyle::default()
-                .with_background(p.control_subtle)
+                .with_background(p.control)
                 .with_radius(ctx.theme.radius.base),
         );
         let count_text = ctx.mount_text(
@@ -662,19 +661,17 @@ impl GalleryView {
         let base_visual = if spec.active {
             VisualStyle::default()
                 .with_background(p.accent_soft)
-                .with_border(px(1.0), p.accent_border)
                 .with_radius(ctx.theme.radius.base)
         } else {
-            VisualStyle::default()
-                .with_border(px(1.0), Color::TRANSPARENT)
-                .with_radius(ctx.theme.radius.base)
+            VisualStyle::default().with_radius(ctx.theme.radius.base)
         };
         let hover_visual = if spec.active {
-            base_visual.clone()
+            VisualStyle::default()
+                .with_background(p.accent_soft_hover)
+                .with_radius(ctx.theme.radius.base)
         } else {
             VisualStyle::default()
                 .with_background(p.hover_veil)
-                .with_border(px(1.0), p.divider)
                 .with_radius(ctx.theme.radius.base)
         };
 
@@ -747,21 +744,16 @@ impl GalleryView {
         let base_visual = if is_current {
             VisualStyle::default()
                 .with_background(p.accent_soft)
-                .with_border(px(1.0), p.accent_border)
                 .with_radius(ctx.theme.radius.base)
         } else {
-            VisualStyle::default()
-                .with_background(p.section_card)
-                .with_border(px(1.0), p.border_subtle)
-                .with_radius(ctx.theme.radius.base)
+            ctx.theme.surface_visual(SurfaceRole::SectionCard)
         };
         let hover_visual = VisualStyle::default()
             .with_background(if is_current {
-                p.accent_soft
+                p.accent_soft_hover
             } else {
-                p.control_subtle
+                p.control
             })
-            .with_border(px(1.0), p.accent_border)
             .with_radius(ctx.theme.radius.base);
 
         let card = ctx.mount_box(
@@ -875,7 +867,7 @@ impl GalleryView {
                     } else {
                         (
                             lang.text("widget_gallery.role_tabbed"),
-                            p.control_subtle,
+                            p.control,
                             p.text_muted,
                         )
                     };

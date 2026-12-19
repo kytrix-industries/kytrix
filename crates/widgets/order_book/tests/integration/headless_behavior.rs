@@ -1213,7 +1213,7 @@ fn body_top_toolbar_per_tab_isolation_and_display_modes() {
     let capsule = harness.window().first_child(seg_node).expect("capsule");
     assert_eq!(
         harness.window().visual_style(capsule).unwrap().background,
-        theme.palette.control
+        theme.palette.control_hover
     );
     let bids_r = harness.window().node_screen_rect(bids_btn);
     assert_eq!(

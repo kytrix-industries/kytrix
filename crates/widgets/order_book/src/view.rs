@@ -14,7 +14,7 @@ use ui::{
         button::{SegmentedControl, SegmentedControlHandle, SegmentedOption},
         overlay::{HoverCard, PersistentHoverCardHandle},
         scrollbar::{OverlayScrollbar, OverlayScrollbarHandle},
-        select::{Select, SelectOption, SelectTone},
+        select::{Select, SelectOption},
     },
     finance::mode_glyph::{MarketModeGlyph, MarketModeGlyphHandle, MarketModeGlyphKind},
     interaction::{EventPhase, PopupAlign, PopupSide, Propagation, RoutedEvent},
@@ -675,7 +675,6 @@ impl OrderBookView {
         let q_price = Rc::clone(&self.actions);
         let price_trigger = Select::new(price_options, price_selected)
             .size(ControlSize::Xs)
-            .tone(SelectTone::Ghost)
             .fit_content(true)
             .popup_min_width(px(84.0))
             .popup_side(PopupSide::Bottom)
@@ -721,7 +720,6 @@ impl OrderBookView {
         let q_window = Rc::clone(&self.actions);
         let window_trigger = Select::new(window_options, window_selected)
             .size(ControlSize::Xs)
-            .tone(SelectTone::Ghost)
             .fit_content(true)
             .popup_min_width(px(88.0))
             .popup_side(PopupSide::Bottom)

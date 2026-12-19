@@ -832,16 +832,9 @@ pub fn mount_follow_picker_popover(
                 } else {
                     Color::TRANSPARENT
                 };
-                let none_vis = if none_active {
-                    VisualStyle::default()
-                        .with_background(none_bg)
-                        .with_border(px(1.0), ctx.theme.palette.accent_border)
-                        .with_radius(ctx.theme.radius.base)
-                } else {
-                    VisualStyle::default()
-                        .with_background(none_bg)
-                        .with_radius(ctx.theme.radius.base)
-                };
+                let none_vis = VisualStyle::default()
+                    .with_background(none_bg)
+                    .with_radius(ctx.theme.radius.base);
                 let none_row = ctx.mount_box(
                     overlay,
                     LayoutStyle::default()
@@ -914,16 +907,9 @@ pub fn mount_follow_picker_popover(
                         } else {
                             Color::TRANSPARENT
                         };
-                        let vis = if active {
-                            VisualStyle::default()
-                                .with_background(rest_bg)
-                                .with_border(px(1.0), colors.dot)
-                                .with_radius(ctx.theme.radius.base)
-                        } else {
-                            VisualStyle::default()
-                                .with_background(rest_bg)
-                                .with_radius(ctx.theme.radius.base)
-                        };
+                        let vis = VisualStyle::default()
+                            .with_background(rest_bg)
+                            .with_radius(ctx.theme.radius.base);
                         let tile = ctx.mount_box(
                             row,
                             LayoutStyle::default()

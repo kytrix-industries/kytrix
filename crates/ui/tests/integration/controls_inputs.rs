@@ -76,7 +76,6 @@ fn button_icon_button_checkbox_switch_radio_controls_exhaustive() {
         for tone in [
             ButtonTone::Default,
             ButtonTone::Primary,
-            ButtonTone::Secondary,
             ButtonTone::Sell,
             ButtonTone::Danger,
             ButtonTone::Ghost,
@@ -534,9 +533,8 @@ fn kbd_handle_updates_active_keys_and_theme_in_place() {
         assert!(w.is_alive(handle.node()));
         assert!(w.is_alive(handle.label_node()));
         let vis0 = w.visual_style(handle.node()).expect("vis0");
-        assert_eq!(vis0.background, p.control_subtle);
-        assert_eq!(vis0.border.width, px(1.0));
-        assert_eq!(vis0.border.color, p.border_default);
+        assert_eq!(vis0.background, p.control);
+        assert_eq!(vis0.border.width, px(0.0));
         assert_eq!(vis0.corner_radius.top_left, theme.radius.base);
         let txt0 = w.text_content(handle.label_node()).expect("txt0");
         assert_eq!(txt0.text, "Shift");
@@ -547,13 +545,12 @@ fn kbd_handle_updates_active_keys_and_theme_in_place() {
 
         handle.set_active(w, false, &theme);
         let vis_noop = w.visual_style(handle.node()).expect("vis_noop");
-        assert_eq!(vis_noop.background, p.control_subtle);
+        assert_eq!(vis_noop.background, p.control);
 
         handle.set_active(w, true, &theme);
         let vis_act = w.visual_style(handle.node()).expect("vis_act");
         assert_eq!(vis_act.background, p.accent_soft);
-        assert_eq!(vis_act.border.width, px(1.0));
-        assert_eq!(vis_act.border.color, p.accent_border);
+        assert_eq!(vis_act.border.width, px(0.0));
         let txt_act = w.text_content(handle.label_node()).expect("txt_act");
         assert_eq!(
             txt_act.style_override.as_ref().expect("style_act").color,
@@ -579,8 +576,8 @@ fn kbd_handle_updates_active_keys_and_theme_in_place() {
 
         handle.set_active(w, false, &theme);
         let vis_rest = w.visual_style(handle.node()).expect("vis_rest");
-        assert_eq!(vis_rest.background, p.control_subtle);
-        assert_eq!(vis_rest.border.color, p.border_default);
+        assert_eq!(vis_rest.background, p.control);
+        assert_eq!(vis_rest.border.width, px(0.0));
         assert_eq!(
             w.text_content(handle.label_node())
                 .expect("txt_rest")

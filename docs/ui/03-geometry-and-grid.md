@@ -76,9 +76,9 @@ pub struct ThemeConfig {
 
 | Control | `Sm` / `Md` Geometry | `Xs` Geometry | Inner Indicator |
 | --- | --- | --- | --- |
-| `Checkbox` | `16 × 16px`, `radius.base` (`4px`), `1px` border | `12 × 12px`, `radius.base` (`4px`), `1px` border | Centered `Check` or `Minus` (indeterminate) icon (`12px` / `10px`) |
-| `Radio` | `16 × 16px` circle (`radius.pill`), `1px` border | `12 × 12px` circle (`radius.pill`), `1px` border | Centered inner dot (`6 × 6px` / `4 × 4px`, `radius.pill`) |
-| `Switch` | `32 × 16px` track (`radius.pill`) | `28 × 16px` track (`radius.pill`) | `12 × 12px` circular thumb (`2px` top/bottom/side inset) |
+| `Checkbox` | `16 × 16px`, `radius.base` (`4px`), borderless (`0px`) | `12 × 12px`, `radius.base` (`4px`), borderless (`0px`) | Centered `Check` or `Minus` (indeterminate) icon (`12px` / `10px`, `on_accent`) |
+| `Radio` | `16 × 16px` circle (`radius.pill`), borderless (`0px`) | `12 × 12px` circle (`radius.pill`), borderless (`0px`) | Centered inner dot (`6 × 6px` / `4 × 4px`, `radius.pill`, `on_accent` over `accent`) |
+| `Switch` | `32 × 16px` track (`radius.pill`), borderless (`0px`) | `28 × 16px` track (`radius.pill`), borderless (`0px`) | `12 × 12px` circular thumb (`2px` top/bottom/side inset) |
 
 ---
 
@@ -98,7 +98,7 @@ General multi-child layout boxes without those predicates are never distorted by
 ### 4.2 Physical Pixel Rounding & State Shadow Bounds (`crates/ui/src/scene.rs`, `style.rs`, `app.rs`)
 
 - **Corner Radii (`dev_r`)**: Non-pill corner radii are rounded to integer physical pixels via `(r * dpr).round()`, while pill/circle radii (`>= min(w, h) * 0.5`) remain true half-span capsules/circles.
-- **Hairline Strokes**: `1px` borders (`border_subtle`, `border_default`, `border_glass_rim_strong`, `accent_border`, dividers) snap via `snap_hairline_px` so strokes stay razor-sharp at fractional DPI (`1.25x`, `1.5x`, `1.75x`).
+- **Hairline Strokes**: Functional `1px` strokes (`divider`, input `:focus-within`/`invalid` borders, drag/drop `accent_border`, `media_badge_border`) snap via `snap_hairline_px` so strokes stay razor-sharp at fractional DPI (`1.25x`, `1.5x`, `1.75x`).
 - **Focus Rings**: `ring_w = snap_hairline_px(ring.width.0, dpr)` and `ring_o = (ring.offset.0 * dpr).round() + ring_w`, preventing asymmetric top/bottom or left/right ring bleed.
 - **State Shadows (`StateStyleTarget::shadow`)**:
   - `StateStyleTarget` includes `pub shadow: Option<ShadowStyle>` (with `.with_shadow(...)`).

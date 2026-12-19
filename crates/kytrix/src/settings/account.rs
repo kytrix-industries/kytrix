@@ -286,8 +286,7 @@ pub(super) fn mount_avatar_circle(
             .flex_shrink(0.0),
         VisualStyle::default()
             .with_background(ui.theme.palette.accent_soft)
-            .with_radius(radius)
-            .with_border(px(1.0), ui.theme.palette.accent_border),
+            .with_radius(radius),
     );
     ui.mount_text(
         badge,
@@ -493,9 +492,8 @@ fn mount_signed_out_panel(
             .align_center()
             .justify_center(),
         VisualStyle::default()
-            .with_background(ui.theme.palette.section_card)
-            .with_radius(ui.theme.radius.pill)
-            .with_border(px(1.0), ui.theme.palette.border_subtle),
+            .with_background(ui.theme.palette.control)
+            .with_radius(ui.theme.radius.pill),
     );
     mount_user_silhouette(ui, icon_ring, 24.0);
 

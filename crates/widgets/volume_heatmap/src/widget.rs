@@ -294,7 +294,7 @@ impl VolumeHeatmapWidget {
                     let tone = if idx == 0 {
                         ButtonTone::Primary
                     } else {
-                        ButtonTone::Secondary
+                        ButtonTone::Default
                     };
                     spec = spec.with_action(
                         action_connect_venue(venue),

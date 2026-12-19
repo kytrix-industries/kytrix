@@ -130,7 +130,7 @@ pub fn render_toolbar(ctx: &mut UiContext<'_>, state: ToolbarRenderState<'_>) {
         IconName::Sliders,
         lang.text("widget.ethereum_wallet.manage"),
     )
-    .tone(ButtonTone::Ghost)
+    .tone(ButtonTone::Default)
     .size(ControlSize::Xs)
     .disabled(!signed_in)
     .mount_with(ctx, toolbar_slot, move || {

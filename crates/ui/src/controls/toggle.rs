@@ -12,13 +12,13 @@ use crate::{
     event::KeyCode,
     interaction::{EventPhase, Propagation, RoutedEvent},
     kit::{
-        context::{UiContext, bg_vis, border_vis, col_g, ls, row_c},
+        context::{UiContext, bg_vis, col_g, ls, row_c},
         icon::{Icon, IconName},
-        interactive::{is_activate, state_target},
+        interactive::{is_activate, st_bg},
     },
     math::{LogicalEdges, LogicalPx, px, scale_logical_length},
     style::{Cursor, InheritValue, InheritedPatch, LayoutStyle, NodeStateStyle, VisualStyle},
-    theme::{ControlSize, SurfaceRole, TextRole, Theme, blend_over},
+    theme::{ControlSize, SurfaceRole, TextRole, Theme},
     tree::{FocusPolicy, NodeId},
 };
 
@@ -121,17 +121,16 @@ fn set_row_disabled(window: &mut Window, row: NodeId, disabled: bool, theme: &Th
 fn build_indicator_style(
     theme: &Theme,
     src: NodeId,
-    rest: (Color, Color),
-    hover: (Color, Color),
-    press_bg: Color,
-    press_b: Option<Color>,
+    rest: Color,
+    hover: Color,
+    press: Color,
 ) -> NodeStateStyle {
     let m = theme.motion;
     NodeStateStyle::default()
         .with_state_source(src)
-        .with_rest(state_target(rest.0, Some(rest.1), Some(1.0)))
-        .with_hover(state_target(hover.0, Some(hover.1), Some(1.0)))
-        .with_pressed(state_target(press_bg, press_b, Some(m.press_scale)))
+        .with_rest(st_bg(rest))
+        .with_hover(st_bg(hover))
+        .with_pressed(st_bg(press))
         .with_durations(m.hover_duration_s, m.press_duration_s)
 }
 
@@ -143,28 +142,12 @@ pub enum CheckState {
     Indeterminate,
 }
 
-fn checkbox_palette(
-    theme: &Theme,
-    state: CheckState,
-) -> ((Color, Color), (Color, Color), Color, Color) {
+fn checkbox_palette(theme: &Theme, state: CheckState) -> (Color, Color, Color) {
     let p = theme.palette;
     if !matches!(state, CheckState::Unchecked) {
-        (
-            (p.accent, p.accent),
-            (p.accent_hover, p.accent_hover),
-            p.accent_press,
-            p.accent_press,
-        )
+        (p.accent, p.accent_hover, p.accent_press)
     } else {
-        (
-            (p.input_well, p.border_default),
-            (
-                blend_over(p.hover_veil, p.input_well),
-                p.border_glass_rim_strong,
-            ),
-            blend_over(p.active_veil, p.input_well),
-            p.border_default,
-        )
+        (p.control_hover, p.control_elevated, p.control)
     }
 }
 
@@ -242,30 +225,20 @@ impl CheckboxHandle {
         );
         window.set_a11y_toggled(self.root, Some(check_state_toggled(state)));
         let (box_sz, box_r, glyph_sz) = checkbox_dims(theme, self.size);
-        let (rest, hover, pbg, pb) = checkbox_palette(theme, state);
+        let (rest, hover, press) = checkbox_palette(theme, state);
         let _ = window.set_layout_style(self.box_node, checkbox_box_layout(box_sz));
-        let _ = window.set_visual_style(self.box_node, border_vis(rest.0, box_r, rest.1));
+        let _ = window.set_visual_style(self.box_node, bg_vis(rest, box_r));
         if !self.disabled.get() {
             window.set_state_style(
                 self.box_node,
-                build_indicator_style(theme, self.root, rest, hover, pbg, Some(pb)),
+                build_indicator_style(theme, self.root, rest, hover, press),
             );
             let cur = window.node_motion(self.box_node);
             window.animate_color(
                 Some(self.box_node),
                 PropertyKind::Fill,
-                cur.fill.unwrap_or(rest.0),
-                rest.0,
-                theme.motion.hover_duration_s,
-                Easing::EaseOut,
-                RepeatMode::Once,
-                0.0,
-            );
-            window.animate_color(
-                Some(self.box_node),
-                PropertyKind::BorderColor,
-                cur.border_color.unwrap_or(rest.1),
-                rest.1,
+                cur.fill.unwrap_or(rest),
+                rest,
                 theme.motion.hover_duration_s,
                 Easing::EaseOut,
                 RepeatMode::Once,
@@ -307,10 +280,10 @@ impl CheckboxHandle {
         if disabled {
             window.set_state_style(self.box_node, NodeStateStyle::default());
         } else {
-            let (rest, hover, pbg, pb) = checkbox_palette(theme, self.state);
+            let (rest, hover, press) = checkbox_palette(theme, self.state);
             window.set_state_style(
                 self.box_node,
-                build_indicator_style(theme, self.root, rest, hover, pbg, Some(pb)),
+                build_indicator_style(theme, self.root, rest, hover, press),
             );
         }
         true
@@ -352,13 +325,13 @@ impl Checkbox {
         ctx.set_a11y_toggled(row, Some(check_state_toggled(self.state)));
         let p = ctx.theme.palette;
         let (box_sz, box_r, glyph_sz) = checkbox_dims(&ctx.theme, self.size);
-        let (rest, hover, pbg, pb) = checkbox_palette(&ctx.theme, self.state);
-        let box_node = ctx.box_bordered(row, checkbox_box_layout(box_sz), rest.0, box_r, rest.1);
+        let (rest, hover, press) = checkbox_palette(&ctx.theme, self.state);
+        let box_node = ctx.box_bg(row, checkbox_box_layout(box_sz), rest, box_r);
         ctx.set_pointer_transparent(box_node);
         if !self.disabled {
             ctx.window.set_state_style(
                 box_node,
-                build_indicator_style(&ctx.theme, row, rest, hover, pbg, Some(pb)),
+                build_indicator_style(&ctx.theme, row, rest, hover, press),
             );
         }
         let check_node = Icon::new(IconName::Check)
@@ -409,12 +382,12 @@ impl Checkbox {
 fn switch_colors(theme: &Theme, checked: bool) -> (Color, Color, Color, Color) {
     let p = theme.palette;
     if checked {
-        (p.accent, p.accent, p.accent_hover, p.on_accent)
+        (p.accent, p.accent_hover, p.accent_press, p.on_accent)
     } else {
         (
+            p.control_hover,
+            p.control_elevated,
             p.control,
-            p.border_default,
-            p.border_glass_rim_strong,
             p.text_secondary,
         )
     }
@@ -462,8 +435,8 @@ impl SwitchHandle {
         }
         let prev_x = if self.checked { self.travel } else { 0.0 };
         let next_x = if checked { self.travel } else { 0.0 };
-        let (prev_tbg, prev_tb, _, prev_thumb) = switch_colors(theme, self.checked);
-        let (tbg, tb, hover_b, thumb_col) = switch_colors(theme, checked);
+        let (prev_tbg, _, _, prev_thumb) = switch_colors(theme, self.checked);
+        let (tbg, hover_bg, press_bg, thumb_col) = switch_colors(theme, checked);
         self.checked = checked;
         window.set_a11y_value(
             self.root,
@@ -477,20 +450,12 @@ impl SwitchHandle {
                 accesskit::Toggled::False
             }),
         );
-        let _ = window.set_visual_style(self.track, border_vis(tbg, theme.radius.pill, tb));
+        let _ = window.set_visual_style(self.track, bg_vis(tbg, theme.radius.pill));
         let _ = window.set_visual_style(self.thumb, bg_vis(thumb_col, theme.radius.pill));
         if !self.disabled.get() {
-            let p = theme.palette;
             window.set_state_style(
                 self.track,
-                build_indicator_style(
-                    theme,
-                    self.root,
-                    (tbg, tb),
-                    (blend_over(p.hover_veil, tbg), hover_b),
-                    blend_over(p.active_veil, tbg),
-                    None,
-                ),
+                build_indicator_style(theme, self.root, tbg, hover_bg, press_bg),
             );
         }
         let dur = theme.motion.hover_duration_s;
@@ -500,16 +465,6 @@ impl SwitchHandle {
             PropertyKind::Fill,
             cur_tr.fill.unwrap_or(prev_tbg),
             tbg,
-            dur,
-            Easing::EaseOut,
-            RepeatMode::Once,
-            0.0,
-        );
-        window.animate_color(
-            Some(self.track),
-            PropertyKind::BorderColor,
-            cur_tr.border_color.unwrap_or(prev_tb),
-            tb,
             dur,
             Easing::EaseOut,
             RepeatMode::Once,
@@ -548,18 +503,10 @@ impl SwitchHandle {
         if disabled {
             window.set_state_style(self.track, NodeStateStyle::default());
         } else {
-            let p = theme.palette;
-            let (tbg, tb, hover_b, _) = switch_colors(theme, self.checked);
+            let (tbg, hover_bg, press_bg, _) = switch_colors(theme, self.checked);
             window.set_state_style(
                 self.track,
-                build_indicator_style(
-                    theme,
-                    self.root,
-                    (tbg, tb),
-                    (blend_over(p.hover_veil, tbg), hover_b),
-                    blend_over(p.active_veil, tbg),
-                    None,
-                ),
+                build_indicator_style(theme, self.root, tbg, hover_bg, press_bg),
             );
         }
         true
@@ -612,8 +559,8 @@ impl Switch {
         );
         let p = ctx.theme.palette;
         let (sw_w, sw_h, thumb_sz, inset) = switch_dims(&ctx.theme, self.size);
-        let (tbg, tb, hover_b, thumb_col) = switch_colors(&ctx.theme, self.checked);
-        let track = ctx.box_bordered(
+        let (tbg, hover_bg, press_bg, thumb_col) = switch_colors(&ctx.theme, self.checked);
+        let track = ctx.box_bg(
             row,
             row_c(0.0)
                 .size(sw_w, sw_h)
@@ -621,20 +568,12 @@ impl Switch {
                 .flex_shrink(0.0),
             tbg,
             ctx.theme.radius.pill,
-            tb,
         );
         ctx.set_pointer_transparent(track);
         if !self.disabled {
             ctx.window.set_state_style(
                 track,
-                build_indicator_style(
-                    &ctx.theme,
-                    row,
-                    (tbg, tb),
-                    (blend_over(p.hover_veil, tbg), hover_b),
-                    blend_over(p.active_veil, tbg),
-                    None,
-                ),
+                build_indicator_style(&ctx.theme, row, tbg, hover_bg, press_bg),
             );
         }
         let dpr = ctx.window.scale().value().max(1.0);
@@ -683,29 +622,28 @@ fn radio_dims(theme: &Theme, size: ControlSize) -> (LogicalPx, LogicalPx) {
     }
 }
 
-fn radio_ring_palette(
-    theme: &Theme,
-    selected: bool,
-) -> ((Color, Color), (Color, Color), Color, Color) {
+fn radio_ring_palette(theme: &Theme, selected: bool) -> (Color, Color, Color) {
     let p = theme.palette;
     if selected {
-        (
-            (p.accent_soft, p.accent),
-            (p.accent_soft, p.accent_hover),
-            p.accent_soft,
-            p.accent_press,
-        )
+        (p.accent, p.accent_hover, p.accent_press)
     } else {
-        (
-            (p.input_well, p.border_default),
-            (
-                blend_over(p.hover_veil, p.input_well),
-                p.border_glass_rim_strong,
-            ),
-            blend_over(p.active_veil, p.input_well),
-            p.border_default,
-        )
+        (p.control_hover, p.control_elevated, p.control)
     }
+}
+
+fn radio_card_state_style(theme: &Theme, selected: bool) -> NodeStateStyle {
+    let (p, m) = (theme.palette, theme.motion);
+    let (rest, hover, press) = if selected {
+        (p.accent_soft, p.accent_soft_hover, p.accent_soft_press)
+    } else {
+        (p.section_card, p.control, p.section_card)
+    };
+    NodeStateStyle::default()
+        .with_rest(st_bg(rest))
+        .with_hover(st_bg(hover))
+        .with_pressed(st_bg(press))
+        .with_focus_ring(theme.focus_ring())
+        .with_durations(m.hover_duration_s, m.press_duration_s)
 }
 
 widget_struct! {
@@ -855,7 +793,7 @@ fn apply_radio_item(
     );
     let mut item_vis = if nodes.card_style {
         if selected {
-            border_vis(p.accent_soft, theme.radius.base, p.accent_border)
+            bg_vis(p.accent_soft, theme.radius.base)
         } else {
             theme.surface_visual(SurfaceRole::SectionCard)
         }
@@ -871,20 +809,22 @@ fn apply_radio_item(
         nodes.item,
         if disabled {
             NodeStateStyle::default()
+        } else if nodes.card_style {
+            radio_card_state_style(theme, selected)
         } else {
             NodeStateStyle::default()
                 .with_focus_ring(theme.focus_ring())
                 .with_durations(m.hover_duration_s, m.press_duration_s)
         },
     );
-    let (rest, hover, pbg, pb) = radio_ring_palette(theme, selected);
-    let _ = window.set_visual_style(nodes.ring, border_vis(rest.0, theme.radius.pill, rest.1));
+    let (rest, hover, press) = radio_ring_palette(theme, selected);
+    let _ = window.set_visual_style(nodes.ring, bg_vis(rest, theme.radius.pill));
     window.set_state_style(
         nodes.ring,
         if disabled {
             NodeStateStyle::default()
         } else {
-            build_indicator_style(theme, nodes.item, rest, hover, pbg, Some(pb))
+            build_indicator_style(theme, nodes.item, rest, hover, press)
         },
     );
     let (_, dot_sz) = radio_dims(theme, size);
@@ -960,7 +900,7 @@ impl RadioGroup {
             let is_dis = self.disabled || opt.disabled;
             let mut item_vis = if self.card_style {
                 if is_sel {
-                    border_vis(p.accent_soft, ctx.theme.radius.base, p.accent_border)
+                    bg_vis(p.accent_soft, ctx.theme.radius.base)
                 } else {
                     ctx.theme.surface_visual(SurfaceRole::SectionCard)
                 }
@@ -1000,25 +940,29 @@ impl RadioGroup {
                 }),
             );
             if !is_dis {
-                ctx.set_focus_ring_only(item);
+                if self.card_style {
+                    ctx.window
+                        .set_state_style(item, radio_card_state_style(&ctx.theme, is_sel));
+                } else {
+                    ctx.set_focus_ring_only(item);
+                }
             }
-            let (rest, hover, pbg, pb) = radio_ring_palette(&ctx.theme, is_sel);
-            let ring = ctx.box_bordered(
+            let (rest, hover, press) = radio_ring_palette(&ctx.theme, is_sel);
+            let ring = ctx.box_bg(
                 item,
                 row_c(0.0)
                     .size(ring_sz, ring_sz)
                     .align_center()
                     .justify_center()
                     .flex_shrink(0.0),
-                rest.0,
+                rest,
                 ctx.theme.radius.pill,
-                rest.1,
             );
             ctx.set_pointer_transparent(ring);
             if !is_dis {
                 ctx.window.set_state_style(
                     ring,
-                    build_indicator_style(&ctx.theme, item, rest, hover, pbg, Some(pb)),
+                    build_indicator_style(&ctx.theme, item, rest, hover, press),
                 );
             }
             let dot = ctx.box_bg(
@@ -1028,7 +972,7 @@ impl RadioGroup {
                 } else {
                     ls().size(dot_sz, dot_sz).flex_shrink(0.0).display_none()
                 },
-                p.accent,
+                p.on_accent,
                 ctx.theme.radius.pill,
             );
             ctx.set_pointer_transparent(dot);

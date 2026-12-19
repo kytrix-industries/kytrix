@@ -17,7 +17,7 @@ use ui::{
         button::{SegmentedControl, SegmentedControlHandle, SegmentedOption},
         overlay::{HoverCard, PersistentHoverCardHandle},
         scrollbar::{OverlayScrollbar, OverlayScrollbarHandle},
-        select::{Select, SelectOption, SelectTone},
+        select::{Select, SelectOption},
     },
     finance::mode_glyph::{MarketModeGlyph, MarketModeGlyphHandle, MarketModeGlyphKind},
     interaction::{EventPhase, PopupAlign, PopupSide, Propagation, RoutedEvent},
@@ -950,7 +950,6 @@ impl MarketTradesView {
         let q_filter = Rc::clone(&self.actions);
         let trigger = Select::new(options, selected)
             .size(ControlSize::Xs)
-            .tone(SelectTone::Ghost)
             .fit_content(true)
             .popup_min_width(px(88.0))
             .popup_side(PopupSide::Bottom)
@@ -2542,18 +2541,20 @@ fn apply_agg_button_style(
     active: bool,
 ) {
     let p = theme.palette;
-    let bg = if active {
-        p.control_subtle
+    let (bg, hover_bg, press_bg, fg) = if active {
+        (
+            p.accent_soft,
+            p.accent_soft_hover,
+            p.accent_soft_press,
+            p.accent,
+        )
     } else {
-        Color::TRANSPARENT
+        (p.control, p.control_hover, p.control_press, p.text_primary)
     };
-    let border = if active { p.accent_border } else { p.divider };
-    let fg = if active { p.accent } else { p.text_secondary };
     let _ = window.set_visual_style(
         button,
         VisualStyle::default()
             .with_background(bg)
-            .with_border(px(1.0), border)
             .with_radius(theme.radius.base),
     );
     window.set_a11y_toggled(
@@ -2571,31 +2572,10 @@ fn apply_agg_button_style(
             header_text_style(theme, fg, TextAlign::Center),
         ),
     );
-    let hover_bg = if active {
-        blend_over(p.hover_veil, bg)
-    } else {
-        p.hover_veil
-    };
-    let press_bg = blend_over(p.active_veil, bg);
     let st = NodeStateStyle::default()
-        .with_rest(
-            StateStyleTarget::default()
-                .with_fill(bg)
-                .with_border_color(border)
-                .with_scale(1.0),
-        )
-        .with_hover(
-            StateStyleTarget::default()
-                .with_fill(hover_bg)
-                .with_border_color(border)
-                .with_scale(1.0),
-        )
-        .with_pressed(
-            StateStyleTarget::default()
-                .with_fill(press_bg)
-                .with_border_color(border)
-                .with_scale(theme.motion.press_scale),
-        )
+        .with_rest(StateStyleTarget::default().with_fill(bg))
+        .with_hover(StateStyleTarget::default().with_fill(hover_bg))
+        .with_pressed(StateStyleTarget::default().with_fill(press_bg))
         .with_focus_ring(theme.focus_ring())
         .with_durations(theme.motion.hover_duration_s, theme.motion.press_duration_s);
     window.set_state_style(button, st);
@@ -2933,7 +2913,6 @@ fn hover_badge_visual(theme: &Theme, side: TradeSide, shown: bool) -> VisualStyl
     let col = theme.market_color(side == TradeSide::Buy);
     VisualStyle::default()
         .with_background(col.with_opacity(0.18))
-        .with_border(px(1.0), col.with_opacity(0.42))
         .with_radius(theme.radius.base)
         .with_opacity(if shown { 1.0 } else { 0.0 })
 }

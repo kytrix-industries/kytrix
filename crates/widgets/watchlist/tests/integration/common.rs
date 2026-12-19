@@ -38,7 +38,6 @@ use parking_lot::Mutex;
 use smol_str::SmolStr;
 use tokio::sync::watch;
 use ui::{
-    color::Color,
     controls::scrollbar::OverlayScrollbarHandle,
     event::{InputKind, Modifiers, PointerButton},
     kit::icon::IconName,
@@ -720,14 +719,15 @@ pub fn assert_toolbar_layout_aligned(harness: &WidgetHarness, pane_id: &PaneId, 
         harness.window().a11y_label(add_node),
         Some(expected_add_label)
     );
+    let theme = harness.host.current_theme(harness.headless.reactive());
     assert_eq!(
         harness
             .window()
             .visual_style(add_node)
             .expect("add btn visual")
             .background,
-        Color::TRANSPARENT,
-        "add instrument button must use Ghost tone at rest"
+        theme.palette.control,
+        "add instrument button must use Default glass tone at rest"
     );
     let bar_left = bar_r.origin.x.value();
     let bar_right = bar_left + bar_r.size.width.value();

@@ -1016,14 +1016,16 @@ fn mount_line_series_editor(
         for ci in 0..(INDICATOR_PALETTE_LEN as u8) {
             let col = indicator_color(&ctx.theme, ci);
             let active = line.color_index == ci;
-            let border = if active { p.accent } else { p.divider };
+            let mut sw_vis = VisualStyle::default()
+                .with_background(col)
+                .with_radius(ctx.theme.radius.base);
+            if active {
+                sw_vis = sw_vis.with_border(px(2.0), p.accent);
+            }
             let sw = ctx.mount_box(
                 swatches,
                 LayoutStyle::default().size(px(16.0), px(16.0)),
-                VisualStyle::default()
-                    .with_background(col)
-                    .with_radius(ctx.theme.radius.base)
-                    .with_border(px(if active { 2.0 } else { 1.0 }), border),
+                sw_vis,
             );
             ctx.set_a11y(
                 sw,
@@ -1066,7 +1068,7 @@ fn mount_line_series_editor(
 
     let add_act = Rc::clone(&actions);
     Button::new(lang.text("widget.candlestick.indicator.add_line"))
-        .tone(ButtonTone::Secondary)
+        .tone(ButtonTone::Default)
         .size(ControlSize::Xs)
         .leading_icon(IconName::Plus)
         .disabled(lines.len() >= MAX_INDICATOR_LINES)

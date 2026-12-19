@@ -618,7 +618,7 @@ pub(super) fn mount_ai_models(
     };
     let reset_actions = actions.clone();
     Button::new(reset_label)
-        .tone(ButtonTone::Secondary)
+        .tone(ButtonTone::Ghost)
         .size(ControlSize::Sm)
         .disabled(cfg.translation.model_directory.is_none() && state.dir_draft.is_none())
         .mount_with(ui, dir_row, move || {

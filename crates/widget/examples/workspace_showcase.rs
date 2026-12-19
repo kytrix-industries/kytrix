@@ -446,7 +446,6 @@ impl ShowcaseWatchlist {
             let vis = if active {
                 VisualStyle::default()
                     .with_background(ctx.ui.theme.palette.accent_soft)
-                    .with_border(px(1.0), ctx.ui.theme.palette.accent_border)
                     .with_radius(ctx.ui.theme.radius.base)
             } else {
                 VisualStyle::default().with_radius(ctx.ui.theme.radius.base)

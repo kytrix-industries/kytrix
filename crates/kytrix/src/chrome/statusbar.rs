@@ -973,7 +973,6 @@ fn summary_pill_visual(theme: &Theme, open: bool) -> VisualStyle {
     if open {
         VisualStyle::default()
             .with_background(p.accent_soft)
-            .with_border(px(1.0), p.accent_border)
             .with_radius(theme.radius.base)
     } else {
         VisualStyle::default().with_radius(theme.radius.base)
@@ -1059,7 +1058,6 @@ fn mount_session_chip(
     let visual = if active {
         VisualStyle::default()
             .with_background(p.accent_soft)
-            .with_border(px(1.0), p.accent_border)
             .with_radius(theme.radius.base)
     } else {
         VisualStyle::default().with_radius(theme.radius.base)

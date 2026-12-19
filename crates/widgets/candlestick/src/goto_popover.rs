@@ -255,7 +255,7 @@ pub fn open_goto_popover(
                     let t_val = Rc::clone(&time_val);
                     let act = Rc::clone(&actions);
                     Button::new(lang.text(key))
-                        .tone(ButtonTone::Secondary)
+                        .tone(ButtonTone::Default)
                         .size(ControlSize::Xs)
                         .mount_with(c, preset_row, move || {
                             let (ds, ts) = format_date_time_inputs(target_ts, offset);

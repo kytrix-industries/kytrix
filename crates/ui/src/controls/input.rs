@@ -31,7 +31,11 @@ fn input_visual(
     disabled: bool,
 ) -> (VisualStyle, crate::color::Color) {
     let p = theme.palette;
-    let rest_b = if invalid { p.danger } else { p.border_default };
+    let rest_b = if invalid {
+        p.danger
+    } else {
+        crate::color::Color::TRANSPARENT
+    };
     let mut vis = theme
         .surface_visual(SurfaceRole::InputWell)
         .with_border(px(1.0), rest_b);

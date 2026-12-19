@@ -26,12 +26,16 @@ fn graphite_titanium_wcag_contrast_and_decoupled_semantics() {
         });
         let p = &theme.palette;
         let eff_panel = blend_over(p.glass_panel, p.canvas);
+        let eff_card = blend_over(p.section_card, eff_panel);
         let eff_input = blend_over(p.input_well, eff_panel);
+        let eff_control = blend_over(p.control, eff_panel);
         let glass_floating = blend_over(p.glass_floating, p.canvas);
         let glass_modal = blend_over(p.glass_modal, p.canvas);
 
         assert!(wcag_contrast_ratio(p.text_primary, eff_panel) >= 10.0);
+        assert!(wcag_contrast_ratio(p.text_primary, eff_card) >= 10.0);
         assert!(wcag_contrast_ratio(p.text_primary, eff_input) >= 10.0);
+        assert!(wcag_contrast_ratio(p.text_primary, eff_control) >= 10.0);
         assert!(wcag_contrast_ratio(p.text_primary, glass_floating) >= 10.0);
         assert!(wcag_contrast_ratio(p.text_primary, glass_modal) >= 10.0);
         assert!(wcag_contrast_ratio(p.text_secondary, eff_panel) >= 4.5);
@@ -87,6 +91,22 @@ fn theme_surface_roles_radii_chrome_and_circadian_palettes() {
     );
     assert_eq!(
         theme.surface_visual(SurfaceRole::GlassPanel).border.width.0,
+        0.0
+    );
+    assert_eq!(
+        theme
+            .surface_visual(SurfaceRole::SectionCard)
+            .border
+            .width
+            .0,
+        0.0
+    );
+    assert_eq!(
+        theme.surface_visual(SurfaceRole::InputWell).border.width.0,
+        0.0
+    );
+    assert_eq!(
+        theme.surface_visual(SurfaceRole::Control).border.width.0,
         0.0
     );
     assert_eq!(FLOATING_BACKDROP_BLUR_PX, 32.0);

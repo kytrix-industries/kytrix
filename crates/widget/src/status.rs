@@ -102,7 +102,7 @@ impl NoticeSpec {
     }
 
     pub fn with_secondary_action(self, id: u16, label: LocalizedText) -> Self {
-        self.with_action(id, label, ButtonTone::Secondary)
+        self.with_action(id, label, ButtonTone::Default)
     }
 }
 

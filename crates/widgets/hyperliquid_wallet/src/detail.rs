@@ -153,7 +153,7 @@ pub fn render_detail_page(
             IconName::ArrowLeft,
             state.lang.text("widget.hyperliquid_wallet.back"),
         )
-        .tone(ButtonTone::Ghost)
+        .tone(ButtonTone::Default)
         .size(ControlSize::Xs)
         .mount_with(ctx, left_group, move || {
             back_actions.borrow_mut().push(DetailUiAction::Back);
@@ -193,7 +193,7 @@ pub fn render_detail_page(
             IconName::Copy,
             state.lang.text("window.account.copy_wallet_address"),
         )
-        .tone(ButtonTone::Ghost)
+        .tone(ButtonTone::Default)
         .size(ControlSize::Xs)
         .mount_with(ctx, right_group, move || {
             copy_actions
@@ -208,7 +208,7 @@ pub fn render_detail_page(
             IconName::Refresh,
             state.lang.text("widget.hyperliquid_wallet.refresh"),
         )
-        .tone(ButtonTone::Ghost)
+        .tone(ButtonTone::Default)
         .size(ControlSize::Xs)
         .mount_with(ctx, right_group, move || {
             refresh_actions.borrow_mut().push(DetailUiAction::Refresh);

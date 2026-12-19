@@ -305,8 +305,7 @@ fn titlebar_omits_brand_logo_and_exposes_single_center_drag_spacer() {
     let win = headless.window(win_id).expect("win");
     let expected_open_vis = theme
         .surface_visual(SurfaceRole::Control)
-        .with_background(theme.palette.accent_soft)
-        .with_border(px(1.0), theme.palette.accent_border);
+        .with_background(theme.palette.accent_soft);
     assert_eq!(
         win.visual_style(bar.workspace_trigger_node().expect("ws open"))
             .expect("ws open vis"),

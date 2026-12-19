@@ -2312,7 +2312,7 @@ impl IconNameExt for IconName {
 fn make_add_instrument_button(lang: &LanguageState) -> IconButton {
     let label = lang.text("widget.watchlist.add");
     IconButton::new(IconName::Plus, label.clone())
-        .tone(ButtonTone::Ghost)
+        .tone(ButtonTone::Default)
         .size(ControlSize::Xs)
         .tooltip(label)
 }
@@ -2919,7 +2919,6 @@ fn retry_all_visual(theme: &Theme, visible: bool) -> VisualStyle {
     let p = theme.palette;
     VisualStyle::default()
         .with_background(p.danger.with_opacity(0.16))
-        .with_border(px(1.0), p.danger.with_opacity(0.45))
         .with_radius(theme.radius.base)
         .with_opacity(if visible { 1.0 } else { 0.0 })
 }

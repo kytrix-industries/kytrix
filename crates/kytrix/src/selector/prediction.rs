@@ -1527,7 +1527,6 @@ impl PredictionSelector {
             VisualStyle::default()
                 .with_background(palette.accent_soft)
                 .with_radius(ctx.theme.radius.base)
-                .with_border(px(1.0), palette.accent_border)
         } else {
             ctx.theme.surface_visual(SurfaceRole::SectionCard)
         };

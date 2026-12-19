@@ -103,7 +103,7 @@ pub fn render_toolbar(
         IconName::Refresh,
         lang.text("widget.fear_and_greed.refresh"),
     )
-    .tone(ButtonTone::Ghost)
+    .tone(ButtonTone::Default)
     .size(ControlSize::Xs)
     .disabled(refresh_disabled)
     .mount_with(ctx, toolbar_slot, move || {
@@ -183,8 +183,7 @@ pub fn render_body(ctx: &mut UiContext<'_>, body_slot: NodeId, args: BodyRenderA
             .overflow_hidden(),
         VisualStyle::default()
             .with_background(card_bg)
-            .with_radius(ctx.theme.radius.base)
-            .with_border(px(1.0), accent.with_opacity(0.28)),
+            .with_radius(ctx.theme.radius.base),
     );
     let summary_value = format_smolstr!("{}/100 {}", snapshot.current, level_label);
     ctx.set_a11y(
@@ -288,8 +287,7 @@ fn mount_gauge_hero(
             .flex_shrink(0.0),
         VisualStyle::default()
             .with_background(accent.with_opacity(0.14))
-            .with_radius(ctx.theme.radius.base)
-            .with_border(px(1.0), accent.with_opacity(0.45)),
+            .with_radius(ctx.theme.radius.base),
     );
     ctx.set_a11y(
         pill,

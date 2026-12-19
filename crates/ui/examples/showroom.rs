@@ -267,7 +267,7 @@ fn mount_showroom(window: &mut Window, theme: &Arc<Theme>, _export_mode: bool) -
             p.text_primary,
             LayoutStyle::default(),
         );
-        Badge::new("CONSTITUTION v1.0")
+        Badge::new("GLASS-NATIVE v2.0")
             .tone(BadgeTone::Accent)
             .mount(&mut ctx, tb_left);
 
@@ -281,12 +281,12 @@ fn mount_showroom(window: &mut Window, theme: &Arc<Theme>, _export_mode: bool) -
         );
         Button::new("Workspaces")
             .size(ControlSize::Md)
-            .tone(ButtonTone::Ghost)
+            .tone(ButtonTone::Default)
             .leading_icon(IconName::Layers)
             .mount(&mut ctx, tb_right);
         Button::new("Venues")
             .size(ControlSize::Md)
-            .tone(ButtonTone::Ghost)
+            .tone(ButtonTone::Default)
             .leading_icon(IconName::Globe)
             .mount(&mut ctx, tb_right);
         IconButton::new(IconName::Settings, "Settings")
@@ -348,8 +348,18 @@ fn mount_showroom(window: &mut Window, theme: &Arc<Theme>, _export_mode: bool) -
         SearchInput::new("")
             .placeholder("Quick filter...")
             .size(ControlSize::Xs)
-            .width(px(164.0))
+            .width(px(132.0))
             .mount(&mut ctx, c1_tb);
+        Select::new(
+            vec![
+                SelectOption::new("15m", "15m"),
+                SelectOption::new("1h", "1h"),
+            ],
+            Some(0),
+        )
+        .size(ControlSize::Xs)
+        .fit_content(true)
+        .mount(&mut ctx, c1_tb);
         let seg_tb = Rc::new(RefCell::new(
             SegmentedControl::new(
                 vec![
@@ -363,6 +373,15 @@ fn mount_showroom(window: &mut Window, theme: &Arc<Theme>, _export_mode: bool) -
             .mount(&mut ctx, c1_tb),
         ));
         let _ = seg_tb;
+        Button::new("Filter")
+            .size(ControlSize::Xs)
+            .tone(ButtonTone::Default)
+            .active(true)
+            .mount(&mut ctx, c1_tb);
+        IconButton::new(IconName::Refresh, "Refresh toolbar")
+            .size(ControlSize::Xs)
+            .tone(ButtonTone::Default)
+            .mount(&mut ctx, c1_tb);
 
         let c1_body = plain(
             &mut ctx,
@@ -385,7 +404,6 @@ fn mount_showroom(window: &mut Window, theme: &Arc<Theme>, _export_mode: bool) -
         for (lbl, tone, ic) in [
             ("Primary", ButtonTone::Primary, Some(IconName::Activity)),
             ("Default", ButtonTone::Default, None),
-            ("Secondary", ButtonTone::Secondary, None),
             ("Ghost", ButtonTone::Ghost, None),
             ("Buy", ButtonTone::Buy, Some(IconName::ArrowUp)),
             ("Sell", ButtonTone::Sell, Some(IconName::ArrowDown)),
@@ -413,7 +431,7 @@ fn mount_showroom(window: &mut Window, theme: &Arc<Theme>, _export_mode: bool) -
             .mount(&mut ctx, btn_r2);
         IconButton::new(IconName::Pin, "Active")
             .size(ControlSize::Xs)
-            .tone(ButtonTone::Ghost)
+            .tone(ButtonTone::Default)
             .active(true)
             .mount(&mut ctx, btn_r2);
         IconButton::new(IconName::Trash, "Disabled icon")
@@ -1088,7 +1106,6 @@ fn mount_showroom(window: &mut Window, theme: &Arc<Theme>, _export_mode: bool) -
                 .overflow_hidden(),
             VisualStyle::default()
                 .with_background(p.chart_canvas)
-                .with_border(px(1.0), p.border_subtle)
                 .with_radius(ctx.theme.radius.base),
         );
         let mut chart = ChartContent::new();
@@ -1134,11 +1151,12 @@ fn mount_showroom(window: &mut Window, theme: &Arc<Theme>, _export_mode: bool) -
         .mount(&mut ctx, hud_bar);
         IconButton::new(IconName::Compass, "Crosshair")
             .size(ControlSize::Xs)
-            .style(IconButtonStyle::TintOnly)
+            .tone(ButtonTone::Default)
             .mount(&mut ctx, hud_bar);
         IconButton::new(IconName::Sliders, "Indicators")
             .size(ControlSize::Xs)
-            .style(IconButtonStyle::TintOnly)
+            .tone(ButtonTone::Default)
+            .active(true)
             .mount(&mut ctx, hud_bar);
 
         let sec_ov = SectionCard::new()
