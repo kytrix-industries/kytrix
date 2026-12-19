@@ -36,14 +36,14 @@ use widget::{
 use crate::{
     config::{LiquidationsConfig, LiquidationsDisplayMode, MinNotionalFilter, StatsTimeWindow},
     engine::{
-        AudioCandidate, LiquidationTier, LiquidationsEngine, LiquidationsWarm, RawOrder,
-        StreamLane, StreamScrollState, WindowSummary, collect_perpetual_listing_keys,
+        AudioCandidate, LiquidationsEngine, LiquidationsWarm, RawOrder, StreamLane,
+        StreamScrollState, WindowSummary, collect_perpetual_listing_keys,
         discover_force_order_routes, effective_filter_mask,
     },
     flash::{FlashCandidate, LiquidationsFlashTracker},
     format::{
         format_order_base_qty, format_order_price, format_raw_contracts, format_route_failures,
-        format_time_ms, format_usd_notional_exact, venue_display_name,
+        format_time_ms, format_usd_notional_exact,
     },
     sound::{
         AlertToneKind, CascadeSoundThrottle, DefaultLiquidationsSoundPlayer,
@@ -52,7 +52,7 @@ use crate::{
     stream::{LiquidationsError, LiquidationsStreamEvent, LiquidationsStreamService},
     symbol_picker::{SymbolPickerAction, SymbolPickerModal},
     view::{
-        HoverCardLabels, HoverCardPayload, HoverTarget, LiquidationsHoverCard, LiquidationsView,
+        HoverCardPayload, HoverTarget, LiquidationsHoverCard, LiquidationsView,
         RowContextMenuParams, SyncLaneParams, UnifiedWidthTier, ViewAction, effective_row_height,
     },
 };
@@ -203,6 +203,30 @@ impl LiquidationsWidget {
 
     pub const fn hover_card_visible(&self) -> bool {
         self.hover_card.is_visible()
+    }
+
+    pub const fn hover_card_symbol_node(&self) -> Option<NodeId> {
+        self.hover_card.symbol_node()
+    }
+
+    pub const fn hover_card_badge_row_node(&self) -> Option<NodeId> {
+        self.hover_card.badge_row_node()
+    }
+
+    pub fn hover_card_active_badges(&self) -> Option<(Option<NodeId>, NodeId)> {
+        self.hover_card.active_badges()
+    }
+
+    pub const fn hover_card_divider_node(&self) -> Option<NodeId> {
+        self.hover_card.divider_node()
+    }
+
+    pub const fn hover_card_label_nodes(&self) -> Option<&[NodeId; 6]> {
+        self.hover_card.label_nodes()
+    }
+
+    pub fn hover_card_active_venue_chip(&self) -> Option<(NodeId, NodeId, NodeId)> {
+        self.hover_card.active_venue_chip()
     }
 
     pub const fn hover_card_value_nodes(&self) -> Option<&[NodeId; 5]> {
@@ -796,20 +820,10 @@ impl LiquidationsWidget {
             Some((target, row.position_side)),
         );
 
-        self.update_hover_card_labels(ctx);
         let lang = &ctx.host.language;
         let listing = self.engine.listing(row.listing_id);
         let tier = self.engine.scale_metrics().tier_for(row.notional_f64);
-        let side_text = match row.position_side {
-            PositionSide::Short => lang.text("widget.liquidations.side_short_liq"),
-            PositionSide::Long => lang.text("widget.liquidations.side_long_liq"),
-        };
-        let tier_badge_text = match tier {
-            LiquidationTier::Normal => SmolStr::new_static(""),
-            LiquidationTier::Large => lang.text("widget.liquidations.badge_large"),
-            LiquidationTier::Whale => lang.text("widget.liquidations.badge_whale"),
-        };
-        let (venue_icon, symbol, price_dec, qty_dec, base_unit, contracts_text) = match listing {
+        let (symbol, price_dec, qty_dec, base_unit, contracts_text) = match listing {
             Some(l) => {
                 let contracts = if l.quantity_kind == QuantityKind::Contracts {
                     let count = format_raw_contracts(row.raw_quantity);
@@ -824,7 +838,6 @@ impl LiquidationsWidget {
                     SmolStr::new_static("--")
                 };
                 (
-                    l.venue_icon,
                     l.unified_symbol.clone(),
                     Some(l.price_decimals),
                     Some(l.qty_decimals),
@@ -833,7 +846,6 @@ impl LiquidationsWidget {
                 )
             }
             None => (
-                crate::format::venue_brand_icon(row.venue),
                 SmolStr::new_static("--"),
                 None,
                 None,
@@ -849,13 +861,10 @@ impl LiquidationsWidget {
         };
 
         let payload = HoverCardPayload {
-            venue_icon,
-            venue_name: venue_display_name(row.venue, lang),
+            venue: row.venue,
             symbol,
             position_side: row.position_side,
-            side_text,
             tier,
-            tier_badge_text,
             price: format_order_price(row.price, price_dec),
             notional: format_usd_notional_exact(row.notional),
             quantity: qty_display,
@@ -867,21 +876,6 @@ impl LiquidationsWidget {
             .lane_row_node(target.lane, target.index)
             .unwrap_or_else(|| self.view.lane_slot(target.lane));
         self.hover_card.show(&mut ctx.ui, anchor, payload);
-    }
-
-    fn update_hover_card_labels(&mut self, ctx: &mut WidgetContext<'_>) {
-        let lang = &ctx.host.language;
-        self.hover_card.update_labels(
-            ctx.ui.window,
-            &ctx.ui.theme,
-            HoverCardLabels {
-                price: lang.text("common.price"),
-                notional: lang.text("widget.liquidations.notional_usd"),
-                quantity: lang.text("widget.liquidations.quantity"),
-                contracts: lang.text("widget.liquidations.contracts_label"),
-                time: lang.text("common.time"),
-            },
-        );
     }
 
     fn row_at(&self, lane: StreamLane, index: usize) -> Option<RawOrder> {
@@ -1084,7 +1078,7 @@ impl Widget for LiquidationsWidget {
             &ctx.host.language,
             &config,
         );
-        let hover_card = LiquidationsHoverCard::mount(&mut ctx.ui);
+        let hover_card = LiquidationsHoverCard::mount(&mut ctx.ui, &ctx.host.language);
 
         let mut widget = Self {
             body_slot: init.body_slot,
@@ -1728,6 +1722,7 @@ impl Widget for LiquidationsWidget {
         if hover_dirty || body_dirty {
             self.sync_hover(ctx);
         }
+        self.hover_card.sync_hidden_cull(ctx.ui.window);
     }
 
     fn retry(&mut self, ctx: &mut WidgetContext<'_>) {
@@ -1773,8 +1768,8 @@ impl Widget for LiquidationsWidget {
         self.view
             .apply_theme_and_locale(&mut ctx.ui, &ctx.host.language, &self.config);
         let theme = ctx.ui.theme.clone();
-        self.hover_card.apply_theme(ctx.ui.window, &theme);
-        self.update_hover_card_labels(ctx);
+        self.hover_card
+            .apply_theme_and_locale(ctx.ui.window, &theme, &ctx.host.language);
         self.last_status = None;
         self.render_body(ctx, false, true, true);
         self.sync_hover(ctx);

@@ -15,7 +15,7 @@ use ui::{
     event::{InputKind, KeyCode, Modifiers, PointerButton},
     kit::icon::IconName,
     math::{CornerRadii, LogicalPoint, LogicalSize, px},
-    text::shaper::TextAlign,
+    text::shaper::{TextAlign, TextOverflow},
     theme::MarketColorScheme,
     tree::NodeId,
 };
@@ -37,7 +37,7 @@ use widget_liquidations::{
     engine::StreamLane,
     format::format_time_sec,
     sound::AlertToneKind,
-    view::{UnifiedWidthTier, filter_control_height},
+    view::{HOVER_CARD_WIDTH_PX, UnifiedWidthTier, filter_control_height},
     widget::LiquidationsWidget,
 };
 
@@ -1797,8 +1797,9 @@ fn unloaded_retry_spot_isolation_locale_timezone_and_warm_cache() {
 
     h.set_language(Locale::ZhCn);
     h.pump_until_idle(80);
+    assert_contains_text(h.window(), "标的");
     assert_contains_text(h.window(), "价值");
-    assert_contains_text(h.window(), "数量");
+    assert_contains_text(h.window(), "时间");
     h.run_standard_ui_gates();
 
     h.set_time_zone(UtcOffset::from_hms(8, 0, 0).expect("utc+8"));
@@ -2410,4 +2411,314 @@ fn empty_all_venues_filters_both_loaded_streams_and_inmemory_rapid_reconnect_res
             .iter()
             .any(|t| t.contains("61000.0"))
     });
+}
+
+#[test]
+fn hover_card_layout_long_symbol_badges_venue_row_and_locale_parity() {
+    let rig = Arc::new(FakeLiquidationsRig::new());
+    let long_base = "SUPERLONGLISTINGTOKENNAME2026";
+    let okx_long = okx_linear_swap_listing(
+        "SUPERLONGLISTINGTOKENNAME2026-USDT-SWAP",
+        long_base,
+        "USDT",
+        "0.0001",
+        "1",
+        "10",
+    );
+    let bin_btc = binance_perp_listing("BTCUSDT", "BTC", "USDT", "0.1", "0.001");
+    rig.load_okx(vec![okx_long.clone()]);
+    rig.load_binance(vec![bin_btc.clone()]);
+
+    let mut h = make_harness(
+        Arc::clone(&rig),
+        None,
+        LiquidationsConfig::default(),
+        (760.0, 480.0),
+    );
+    h.pump_until(Duration::from_secs(3), |_| {
+        rig.has_channel(&rig.binance_perp_route) && rig.has_channel(&rig.okx_swap_route)
+    });
+
+    rig.push_force_order(
+        &rig.okx_swap_route,
+        &okx_long.key,
+        PositionSide::Short,
+        "100.0000",
+        "600",
+        1_700_000_001_000,
+    );
+    rig.push_force_order(
+        &rig.binance_perp_route,
+        &bin_btc.key,
+        PositionSide::Short,
+        "65000.0",
+        "2.000",
+        1_700_000_002_000,
+    );
+    rig.push_force_order(
+        &rig.okx_swap_route,
+        &okx_long.key,
+        PositionSide::Long,
+        "0.1966",
+        "233",
+        1_700_000_003_000,
+    );
+
+    h.pump_until(Duration::from_secs(3), |harness| {
+        harness.visible_texts().iter().any(|t| t.contains("0.1966"))
+    });
+    h.pump_until_idle(60);
+
+    let hover_slot = |harness: &mut WidgetHarness, slot: usize| {
+        let row_node = widget_ref(harness)
+            .lane_row_node(StreamLane::Primary, slot)
+            .expect("lane row node");
+        let r = harness.rect_of(row_node);
+        harness.hover(
+            r.origin.x.value() + r.size.width.value() * 0.5,
+            r.origin.y.value() + r.size.height.value() * 0.5,
+        );
+        harness.pump_until_idle(30);
+    };
+
+    let text_of_child = |harness: &WidgetHarness, box_node: NodeId| -> String {
+        harness
+            .dom_nodes()
+            .into_iter()
+            .find(|n| n.parent == Some(box_node))
+            .and_then(|n| n.text)
+            .unwrap_or_default()
+    };
+
+    hover_slot(&mut h, 0);
+    assert!(widget_ref(&h).hover_card_visible());
+    assert_no_visible_text_overlap(h.window());
+
+    let card_node = widget_ref(&h).hover_card_node().expect("hover card root");
+    let card_rect = h.rect_of(card_node);
+    assert!(
+        (card_rect.size.width.value() - HOVER_CARD_WIDTH_PX).abs() <= 1.0,
+        "card width must remain 264px, got {}",
+        card_rect.size.width.value()
+    );
+
+    let sym_node = widget_ref(&h)
+        .hover_card_symbol_node()
+        .expect("symbol node");
+    let sym_rect = h.rect_of(sym_node);
+    let sym_content = h
+        .window()
+        .text_content(sym_node)
+        .expect("symbol text content");
+    assert_eq!(
+        sym_content.text.as_str(),
+        "SUPERLONGLISTINGTOKENNAME2026/USDT:USDT"
+    );
+    let sym_style = sym_content
+        .style_override
+        .as_ref()
+        .expect("symbol style override");
+    assert_eq!(sym_style.overflow, TextOverflow::Ellipsis);
+    assert_eq!(sym_style.max_lines, Some(1));
+    assert_contained_within(h.window(), sym_node, card_node, 1.0);
+
+    let badge_row_node = widget_ref(&h)
+        .hover_card_badge_row_node()
+        .expect("badge row node");
+    let badge_row_rect = h.rect_of(badge_row_node);
+    let (tier_badge, side_badge) = widget_ref(&h)
+        .hover_card_active_badges()
+        .expect("active badges");
+    assert!(tier_badge.is_none());
+    assert_eq!(text_of_child(&h, side_badge), "Long liquidated (Sell)");
+    let side_rect = h.rect_of(side_badge);
+    assert_contained_within(h.window(), side_badge, badge_row_node, 1.0);
+    assert!(
+        (side_rect.origin.x.value() - badge_row_rect.origin.x.value()).abs() <= 1.0,
+        "normal order side badge must sit flush left without blank gap: side_x={} row_x={}",
+        side_rect.origin.x.value(),
+        badge_row_rect.origin.x.value()
+    );
+
+    let divider_rect = h.rect_of(
+        widget_ref(&h)
+            .hover_card_divider_node()
+            .expect("divider node"),
+    );
+    let label_nodes = *widget_ref(&h)
+        .hover_card_label_nodes()
+        .expect("label nodes");
+    let value_nodes = *widget_ref(&h)
+        .hover_card_value_nodes()
+        .expect("value nodes");
+
+    assert!(
+        sym_rect.origin.y.value() + sym_rect.size.height.value()
+            <= badge_row_rect.origin.y.value() + 0.5
+    );
+    assert!(
+        badge_row_rect.origin.y.value() + badge_row_rect.size.height.value()
+            <= divider_rect.origin.y.value() + 0.5
+    );
+
+    let expected_en_labels = [
+        "Venue",
+        "Price",
+        "Notional (USD)",
+        "Qty",
+        "Contracts",
+        "Time",
+    ];
+    let mut prev_y = divider_rect.origin.y.value();
+    for (idx, expected) in expected_en_labels.iter().enumerate() {
+        let lr = h.rect_of(label_nodes[idx]);
+        assert_eq!(h.window().text(label_nodes[idx]), Some(*expected));
+        assert!(lr.origin.y.value() > prev_y);
+        assert_contained_within(h.window(), label_nodes[idx], card_node, 1.0);
+        prev_y = lr.origin.y.value();
+    }
+
+    let (chip_node, icon_node, name_node) = widget_ref(&h)
+        .hover_card_active_venue_chip()
+        .expect("active venue chip");
+    assert_eq!(h.window().text(name_node), Some("OKX"));
+    let venue_lbl_rect = h.rect_of(label_nodes[0]);
+    let chip_rect = h.rect_of(chip_node);
+    let icon_rect = h.rect_of(icon_node);
+    let name_rect = h.rect_of(name_node);
+    assert_contained_within(h.window(), chip_node, card_node, 1.0);
+    assert!(
+        venue_lbl_rect.origin.x.value() + venue_lbl_rect.size.width.value() + 4.0
+            <= chip_rect.origin.x.value()
+    );
+    assert!(
+        icon_rect.origin.x.value() + icon_rect.size.width.value()
+            <= name_rect.origin.x.value() + 0.5
+    );
+
+    let notional_lbl_rect = h.rect_of(label_nodes[2]);
+    assert!(
+        notional_lbl_rect.size.width.value() > 65.0,
+        "Notional (USD) label must not be truncated to initial narrower box: w={}",
+        notional_lbl_rect.size.width.value()
+    );
+
+    for idx in 0..5 {
+        let lr = h.rect_of(label_nodes[idx + 1]);
+        let vr = h.rect_of(value_nodes[idx]);
+        assert_contained_within(h.window(), value_nodes[idx], card_node, 1.0);
+        assert!(
+            lr.origin.x.value() + lr.size.width.value() + 7.0 <= vr.origin.x.value() + 0.5,
+            "label {idx} must not collide with value: lbl_right={} val_left={}",
+            lr.origin.x.value() + lr.size.width.value(),
+            vr.origin.x.value()
+        );
+        let vc = h
+            .window()
+            .text_content(value_nodes[idx])
+            .expect("value text content");
+        let vs = vc.style_override.as_ref().expect("value style override");
+        if idx == 2 || idx == 3 {
+            assert_eq!(vs.overflow, TextOverflow::Ellipsis);
+            assert_eq!(vs.max_lines, Some(1));
+        }
+    }
+
+    hover_slot(&mut h, 1);
+    assert_no_visible_text_overlap(h.window());
+    let (large_tier, large_side) = widget_ref(&h)
+        .hover_card_active_badges()
+        .expect("large badges");
+    let large_tier_node = large_tier.expect("large tier badge visible");
+    assert_eq!(text_of_child(&h, large_tier_node), "Large");
+    assert_eq!(text_of_child(&h, large_side), "Short liquidated (Buy)");
+    let large_tier_rect = h.rect_of(large_tier_node);
+    let large_side_rect = h.rect_of(large_side);
+    let badge_row_rect_1 = h.rect_of(
+        widget_ref(&h)
+            .hover_card_badge_row_node()
+            .expect("badge row 1"),
+    );
+    assert!((large_tier_rect.origin.x.value() - badge_row_rect_1.origin.x.value()).abs() <= 1.0);
+    assert!(
+        large_tier_rect.origin.x.value() + large_tier_rect.size.width.value() + 3.0
+            <= large_side_rect.origin.x.value() + 0.5
+    );
+    let (_, _, bin_name_node) = widget_ref(&h)
+        .hover_card_active_venue_chip()
+        .expect("binance chip");
+    assert_eq!(h.window().text(bin_name_node), Some("Binance"));
+
+    hover_slot(&mut h, 2);
+    assert_no_visible_text_overlap(h.window());
+    let (whale_tier, whale_side) = widget_ref(&h)
+        .hover_card_active_badges()
+        .expect("whale badges");
+    let whale_tier_node = whale_tier.expect("whale tier badge visible");
+    assert_eq!(text_of_child(&h, whale_tier_node), "Whale");
+    assert_eq!(text_of_child(&h, whale_side), "Short liquidated (Buy)");
+    let whale_tier_rect = h.rect_of(whale_tier_node);
+    let whale_side_rect = h.rect_of(whale_side);
+    let badge_row_rect_2 = h.rect_of(
+        widget_ref(&h)
+            .hover_card_badge_row_node()
+            .expect("badge row 2"),
+    );
+    assert!((whale_tier_rect.origin.x.value() - badge_row_rect_2.origin.x.value()).abs() <= 1.0);
+    assert!(
+        whale_tier_rect.origin.x.value() + whale_tier_rect.size.width.value() + 3.0
+            <= whale_side_rect.origin.x.value() + 0.5
+    );
+
+    h.set_language(Locale::ZhCn);
+    h.pump_until_idle(30);
+    assert!(widget_ref(&h).hover_card_visible());
+    assert_no_visible_text_overlap(h.window());
+    let expected_zh_labels = [
+        "交易所",
+        "价格",
+        "名义价值 (USD)",
+        "数量",
+        "原始张数",
+        "时间",
+    ];
+    let zh_labels = *widget_ref(&h)
+        .hover_card_label_nodes()
+        .expect("zh label nodes");
+    for (idx, expected) in expected_zh_labels.iter().enumerate() {
+        assert_eq!(h.window().text(zh_labels[idx]), Some(*expected));
+    }
+    let (zh_tier, zh_side) = widget_ref(&h)
+        .hover_card_active_badges()
+        .expect("zh whale badges");
+    let zh_tier_node = zh_tier.expect("zh whale tier badge");
+    assert_eq!(text_of_child(&h, zh_tier_node), "巨鲸");
+    assert_eq!(text_of_child(&h, zh_side), "爆空（强平买入）");
+    let zh_tier_rect = h.rect_of(zh_tier_node);
+    let zh_side_rect = h.rect_of(zh_side);
+    assert!(
+        zh_tier_rect.origin.x.value() + zh_tier_rect.size.width.value() + 3.0
+            <= zh_side_rect.origin.x.value() + 0.5
+    );
+
+    h.set_market_scheme(MarketColorScheme::Asia);
+    h.pump_until_idle(20);
+    let asia_theme = {
+        let (_, reactive) = h.headless.window_and_reactive_mut(h.win).unwrap();
+        h.host.current_theme(reactive)
+    };
+    let notional_node = widget_ref(&h)
+        .hover_card_value_nodes()
+        .expect("asia values")[1];
+    let notional_color = h
+        .window()
+        .text_content(notional_node)
+        .and_then(|c| c.style_override.as_ref())
+        .map(|s| s.color)
+        .expect("notional color");
+    assert_eq!(notional_color, asia_theme.market_color(true));
+
+    h.set_language(Locale::En);
+    h.set_market_scheme(MarketColorScheme::International);
+    h.pump_until_idle(20);
 }

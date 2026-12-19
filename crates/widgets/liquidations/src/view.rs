@@ -4805,37 +4805,156 @@ fn rects_close(a: LogicalRect, b: LogicalRect) -> bool {
 }
 
 pub const HOVER_CARD_WIDTH_PX: f32 = 264.0;
+const HOVER_CARD_ROW_HEIGHT_PX: f32 = 18.0;
+const HOVER_CARD_LABEL_COUNT: usize = 6;
+const HOVER_CARD_VALUE_COUNT: usize = 5;
+
+const fn hover_card_tier_index(tier: LiquidationTier) -> usize {
+    match tier {
+        LiquidationTier::Normal => 0,
+        LiquidationTier::Large => 1,
+        LiquidationTier::Whale => 2,
+    }
+}
+
+const fn hover_card_venue_index(venue: VenueId) -> usize {
+    match venue {
+        VenueId::Binance => 0,
+        VenueId::Okx => 1,
+        VenueId::Hyperliquid => 2,
+        VenueId::Longbridge => 3,
+        VenueId::Polymarket => 4,
+    }
+}
+
+fn hover_card_symbol_style(theme: &Theme) -> TextStyle {
+    let mut ts = theme
+        .text_style(TextRole::ControlLabel, theme.palette.text_primary)
+        .with_weight(600);
+    ts.align = TextAlign::Start;
+    ts.wrap = TextWrap::NoWrap;
+    ts.overflow = TextOverflow::Ellipsis;
+    ts.max_lines = Some(1);
+    ts
+}
+
+fn hover_card_badge_text_style(theme: &Theme, color: Color) -> TextStyle {
+    let mut ts = theme.text_style(TextRole::CompactLabel, color);
+    ts.align = TextAlign::Center;
+    ts.wrap = TextWrap::NoWrap;
+    ts.overflow = TextOverflow::Clip;
+    ts
+}
+
+fn hover_card_label_style(theme: &Theme) -> TextStyle {
+    let mut ts = theme.text_style(TextRole::Meta, theme.palette.text_muted);
+    ts.align = TextAlign::Start;
+    ts.wrap = TextWrap::NoWrap;
+    ts.overflow = TextOverflow::Clip;
+    ts
+}
+
+fn hover_card_venue_name_style(theme: &Theme) -> TextStyle {
+    let mut ts = theme.text_style(TextRole::CompactLabel, theme.palette.text_primary);
+    ts.align = TextAlign::End;
+    ts.wrap = TextWrap::NoWrap;
+    ts.overflow = TextOverflow::Clip;
+    ts
+}
+
+fn hover_card_value_style(theme: &Theme, color: Color, text: &str) -> TextStyle {
+    let mut ts = theme.text_style(TextRole::NumericCompact, color);
+    ts.align = TextAlign::End;
+    ts.tabular_nums = true;
+    ts.wrap = TextWrap::NoWrap;
+    if text.len() > 16 || !text.is_ascii() {
+        ts.overflow = TextOverflow::Ellipsis;
+        ts.max_lines = Some(1);
+    } else {
+        ts.overflow = TextOverflow::Clip;
+    }
+    ts
+}
+
+fn hover_card_tier_badge_visual(theme: &Theme, tier: LiquidationTier) -> VisualStyle {
+    let col = match tier {
+        LiquidationTier::Whale => theme.palette.danger,
+        LiquidationTier::Large | LiquidationTier::Normal => theme.palette.warning,
+    };
+    VisualStyle::default()
+        .with_background(col.with_opacity(0.14))
+        .with_radius(theme.radius.base)
+}
+
+fn hover_card_tier_color(theme: &Theme, tier: LiquidationTier) -> Color {
+    match tier {
+        LiquidationTier::Whale => theme.palette.danger,
+        LiquidationTier::Large | LiquidationTier::Normal => theme.palette.warning,
+    }
+}
+
+fn hover_card_kv_row_layout(theme: &Theme) -> LayoutStyle {
+    LayoutStyle::default()
+        .row()
+        .width_percent(1.0)
+        .height(px(HOVER_CARD_ROW_HEIGHT_PX))
+        .flex_shrink(0.0)
+        .align_center()
+        .justify_between()
+        .gap(theme.spacing.sm, px(0.0))
+        .overflow_hidden()
+}
 
 #[derive(Clone, PartialEq, Eq)]
 pub struct HoverCardLabels {
+    pub venue: SmolStr,
     pub price: SmolStr,
     pub notional: SmolStr,
     pub quantity: SmolStr,
     pub contracts: SmolStr,
     pub time: SmolStr,
+    pub side_short: SmolStr,
+    pub side_long: SmolStr,
+    pub badge_large: SmolStr,
+    pub badge_whale: SmolStr,
+    pub venue_names: [SmolStr; VenueId::ALL.len()],
 }
 
-impl Default for HoverCardLabels {
-    fn default() -> Self {
+impl HoverCardLabels {
+    pub fn from_language(lang: &LanguageState) -> Self {
         Self {
-            price: SmolStr::new_static("Price"),
-            notional: SmolStr::new_static("Notional"),
-            quantity: SmolStr::new_static("Qty"),
-            contracts: SmolStr::new_static("Contracts"),
-            time: SmolStr::new_static("Time"),
+            venue: lang.text("widget.liquidations.venue"),
+            price: lang.text("common.price"),
+            notional: lang.text("widget.liquidations.notional_usd"),
+            quantity: lang.text("widget.liquidations.quantity"),
+            contracts: lang.text("widget.liquidations.contracts_label"),
+            time: lang.text("common.time"),
+            side_short: lang.text("widget.liquidations.side_short_liq"),
+            side_long: lang.text("widget.liquidations.side_long_liq"),
+            badge_large: lang.text("widget.liquidations.badge_large"),
+            badge_whale: lang.text("widget.liquidations.badge_whale"),
+            venue_names: VenueId::ALL.map(|venue| venue_display_name(venue, lang)),
         }
+    }
+
+    fn kv_label_texts(&self) -> [&SmolStr; HOVER_CARD_LABEL_COUNT] {
+        [
+            &self.venue,
+            &self.price,
+            &self.notional,
+            &self.quantity,
+            &self.contracts,
+            &self.time,
+        ]
     }
 }
 
-#[derive(Clone)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct HoverCardPayload {
-    pub venue_icon: IconName,
-    pub venue_name: SmolStr,
+    pub venue: VenueId,
     pub symbol: SmolStr,
     pub position_side: PositionSide,
-    pub side_text: SmolStr,
     pub tier: LiquidationTier,
-    pub tier_badge_text: SmolStr,
     pub price: SmolStr,
     pub notional: SmolStr,
     pub quantity: SmolStr,
@@ -4844,17 +4963,151 @@ pub struct HoverCardPayload {
 }
 
 #[derive(Clone, Copy)]
+struct HoverCardBadgeRowNodes {
+    row: NodeId,
+    tier_badge: Option<(NodeId, NodeId)>,
+    short_badge: NodeId,
+    short_text: NodeId,
+    long_badge: NodeId,
+    long_text: NodeId,
+}
+
+#[derive(Clone, Copy)]
+struct HoverCardVenueChipNodes {
+    chip: NodeId,
+    icon: NodeId,
+    name: NodeId,
+}
+
+#[derive(Clone, Copy)]
 struct HoverCardNodes {
-    venue_icon_node: NodeId,
-    venue_name_node: NodeId,
     symbol_node: NodeId,
-    side_badge: NodeId,
-    side_badge_text: NodeId,
-    tier_badge: NodeId,
-    tier_badge_text: NodeId,
+    badge_row: NodeId,
+    tier_rows: [HoverCardBadgeRowNodes; 3],
     divider: NodeId,
-    label_nodes: [NodeId; 5],
-    value_nodes: [NodeId; 5],
+    venue_chips: [HoverCardVenueChipNodes; VenueId::ALL.len()],
+    label_nodes: [NodeId; HOVER_CARD_LABEL_COUNT],
+    value_nodes: [NodeId; HOVER_CARD_VALUE_COUNT],
+}
+
+fn mount_hover_card_badge_pill(
+    c: &mut UiContext<'_>,
+    parent: NodeId,
+    layout: LayoutStyle,
+    visual: VisualStyle,
+    text: SmolStr,
+    text_color: Color,
+) -> (NodeId, NodeId) {
+    let box_node = c.mount_box(parent, layout, visual);
+    c.window.set_pointer_transparent(box_node, true);
+    c.set_a11y_hidden(box_node, true);
+    let text_node = c.mount_text_styled(
+        box_node,
+        text,
+        hover_card_badge_text_style(&c.theme, text_color),
+        LayoutStyle::default().flex_shrink(0.0),
+    );
+    c.window.set_pointer_transparent(text_node, true);
+    c.set_a11y_hidden(text_node, true);
+    (box_node, text_node)
+}
+
+fn mount_hover_card_tier_row(
+    c: &mut UiContext<'_>,
+    parent: NodeId,
+    tier: LiquidationTier,
+    labels: &HoverCardLabels,
+) -> HoverCardBadgeRowNodes {
+    let theme = c.theme.clone();
+    let sp = theme.spacing;
+    let row = c.mount_box(
+        parent,
+        LayoutStyle::default()
+            .absolute()
+            .inset_xy(px(0.0), px(0.0))
+            .row()
+            .width_percent(1.0)
+            .height_percent(1.0)
+            .align_center()
+            .gap(sp.xs, px(0.0))
+            .overflow_hidden(),
+        VisualStyle::default().with_opacity(0.0),
+    );
+    c.window.set_pointer_transparent(row, true);
+    c.set_a11y_hidden(row, true);
+
+    let tier_badge = match tier {
+        LiquidationTier::Normal => None,
+        LiquidationTier::Large | LiquidationTier::Whale => {
+            let text = match tier {
+                LiquidationTier::Large => labels.badge_large.clone(),
+                LiquidationTier::Whale => labels.badge_whale.clone(),
+                LiquidationTier::Normal => SmolStr::new_static(""),
+            };
+            Some(mount_hover_card_badge_pill(
+                c,
+                row,
+                LayoutStyle::default()
+                    .row()
+                    .height_percent(1.0)
+                    .align_center()
+                    .padding(LogicalEdges::xy(px(6.0), px(0.0)))
+                    .flex_shrink(0.0),
+                hover_card_tier_badge_visual(&theme, tier),
+                text,
+                hover_card_tier_color(&theme, tier),
+            ))
+        }
+    };
+
+    let side_slot = c.mount_box(
+        row,
+        LayoutStyle::default()
+            .row()
+            .flex_grow(1.0)
+            .flex_basis(px(0.0))
+            .min_width(px(0.0))
+            .height_percent(1.0)
+            .relative()
+            .align_center()
+            .overflow_hidden(),
+        VisualStyle::default(),
+    );
+    c.window.set_pointer_transparent(side_slot, true);
+    c.set_a11y_hidden(side_slot, true);
+
+    let side_pill_layout = LayoutStyle::default()
+        .absolute()
+        .inset_xy(px(0.0), px(0.0))
+        .row()
+        .height_percent(1.0)
+        .align_center()
+        .padding(LogicalEdges::xy(px(6.0), px(0.0)));
+    let (short_badge, short_text) = mount_hover_card_badge_pill(
+        c,
+        side_slot,
+        side_pill_layout.clone(),
+        VisualStyle::default().with_opacity(0.0),
+        labels.side_short.clone(),
+        theme.market_color(true),
+    );
+    let (long_badge, long_text) = mount_hover_card_badge_pill(
+        c,
+        side_slot,
+        side_pill_layout,
+        VisualStyle::default().with_opacity(0.0),
+        labels.side_long.clone(),
+        theme.market_color(false),
+    );
+
+    HoverCardBadgeRowNodes {
+        row,
+        tier_badge,
+        short_badge,
+        short_text,
+        long_badge,
+        long_text,
+    }
 }
 
 pub struct LiquidationsHoverCard {
@@ -4862,14 +5115,16 @@ pub struct LiquidationsHoverCard {
     nodes: HoverCardNodes,
     labels: HoverCardLabels,
     last_payload: Option<HoverCardPayload>,
+    surface_painted: bool,
 }
 
 impl LiquidationsHoverCard {
-    pub fn mount(ui: &mut UiContext<'_>) -> Self {
-        let labels = HoverCardLabels::default();
+    pub fn mount(ui: &mut UiContext<'_>, lang: &LanguageState) -> Self {
+        let labels = HoverCardLabels::from_language(lang);
         let captured = Rc::new(Cell::new(None));
         let captured_out = Rc::clone(&captured);
         let labels_init = labels.clone();
+        let sp = ui.theme.spacing;
 
         let handle = HoverCard::new()
             .side(PopupSide::Left)
@@ -4877,55 +5132,30 @@ impl LiquidationsHoverCard {
             .offset(8.0)
             .margin(6.0)
             .width(px(HOVER_CARD_WIDTH_PX))
-            .padding(LogicalEdges::xy(px(10.0), px(8.0)))
+            .padding(LogicalEdges::all(sp.sm))
             .mount_persistent(ui, move |c, root| {
                 let theme = c.theme.clone();
                 let p = theme.palette;
+                let sp = theme.spacing;
 
-                let col = c.mount_box(
+                let symbol_row = c.mount_box(
                     root,
-                    LayoutStyle::default()
-                        .column()
-                        .width_percent(1.0)
-                        .gap(px(0.0), px(5.0)),
-                    VisualStyle::default(),
-                );
-                c.window.set_pointer_transparent(col, true);
-
-                let header = c.mount_box(
-                    col,
                     LayoutStyle::default()
                         .row()
                         .width_percent(1.0)
+                        .height(px(HOVER_CARD_ROW_HEIGHT_PX))
+                        .flex_shrink(0.0)
                         .align_center()
-                        .gap(px(5.0), px(0.0)),
+                        .overflow_hidden(),
                     VisualStyle::default(),
                 );
-                c.window.set_pointer_transparent(header, true);
+                c.window.set_pointer_transparent(symbol_row, true);
+                c.set_a11y_hidden(symbol_row, true);
 
-                let venue_icon_node = Icon::new(IconName::BrandBinance)
-                    .size(IconSize::Xs.px())
-                    .color(p.text_secondary)
-                    .mount(c, header);
-                c.window.set_pointer_transparent(venue_icon_node, true);
-
-                let venue_name_node = c.mount_text_styled(
-                    header,
-                    SmolStr::new_static(""),
-                    micro_text_style(&theme, p.text_secondary, TextAlign::Start),
-                    LayoutStyle::default().flex_shrink(0.0),
-                );
-                c.window.set_pointer_transparent(venue_name_node, true);
-
-                let mut sym_ts = theme.text_style(TextRole::ControlLabel, p.text_primary);
-                sym_ts = sym_ts.with_weight(600);
-                sym_ts.wrap = TextWrap::NoWrap;
-                sym_ts.overflow = TextOverflow::Ellipsis;
-                sym_ts.max_lines = Some(1);
                 let symbol_node = c.mount_text_styled(
-                    header,
+                    symbol_row,
                     SmolStr::new_static(""),
-                    sym_ts,
+                    hover_card_symbol_style(&theme),
                     LayoutStyle::default()
                         .flex_grow(1.0)
                         .flex_basis(px(0.0))
@@ -4933,77 +5163,132 @@ impl LiquidationsHoverCard {
                         .overflow_hidden(),
                 );
                 c.window.set_pointer_transparent(symbol_node, true);
+                c.set_a11y_hidden(symbol_node, true);
 
-                let side_badge = c.mount_box(
-                    header,
+                let badge_row = c.mount_box(
+                    root,
                     LayoutStyle::default()
                         .row()
+                        .width_percent(1.0)
+                        .height(px(HOVER_CARD_ROW_HEIGHT_PX))
+                        .flex_shrink(0.0)
+                        .relative()
                         .align_center()
-                        .padding(LogicalEdges::xy(px(5.0), px(1.0)))
-                        .flex_shrink(0.0),
+                        .overflow_hidden(),
                     VisualStyle::default(),
                 );
-                c.window.set_pointer_transparent(side_badge, true);
-                let side_badge_text = c.mount_text_styled(
-                    side_badge,
-                    SmolStr::new_static(""),
-                    side_badge_text_style(&theme, p.text_primary),
-                    LayoutStyle::default(),
-                );
-                c.window.set_pointer_transparent(side_badge_text, true);
+                c.window.set_pointer_transparent(badge_row, true);
+                c.set_a11y_hidden(badge_row, true);
 
-                let tier_badge = c.mount_box(
-                    header,
+                let tier_rows = [
+                    mount_hover_card_tier_row(c, badge_row, LiquidationTier::Normal, &labels_init),
+                    mount_hover_card_tier_row(c, badge_row, LiquidationTier::Large, &labels_init),
+                    mount_hover_card_tier_row(c, badge_row, LiquidationTier::Whale, &labels_init),
+                ];
+
+                let divider = mount_divider(c, root, p.divider);
+                c.set_a11y_hidden(divider, true);
+
+                let label_style = hover_card_label_style(&theme);
+                let venue_row = c.mount_box(
+                    root,
+                    hover_card_kv_row_layout(&theme),
+                    VisualStyle::default(),
+                );
+                c.window.set_pointer_transparent(venue_row, true);
+                c.set_a11y_hidden(venue_row, true);
+
+                let venue_label = c.mount_text_styled(
+                    venue_row,
+                    labels_init.venue.clone(),
+                    label_style.clone(),
+                    LayoutStyle::default().flex_shrink(0.0),
+                );
+                c.window.set_pointer_transparent(venue_label, true);
+                c.set_a11y_hidden(venue_label, true);
+
+                let venue_slot = c.mount_box(
+                    venue_row,
                     LayoutStyle::default()
                         .row()
+                        .flex_grow(1.0)
+                        .flex_basis(px(0.0))
+                        .min_width(px(0.0))
+                        .height_percent(1.0)
+                        .relative()
                         .align_center()
-                        .padding(LogicalEdges::xy(px(5.0), px(1.0)))
-                        .flex_shrink(0.0),
-                    VisualStyle::default().with_opacity(0.0),
+                        .overflow_hidden(),
+                    VisualStyle::default(),
                 );
-                c.window.set_pointer_transparent(tier_badge, true);
-                let tier_badge_text = c.mount_text_styled(
-                    tier_badge,
-                    SmolStr::new_static(""),
-                    side_badge_text_style(&theme, p.text_primary),
-                    LayoutStyle::default(),
-                );
-                c.window.set_pointer_transparent(tier_badge_text, true);
+                c.window.set_pointer_transparent(venue_slot, true);
+                c.set_a11y_hidden(venue_slot, true);
 
-                let divider = mount_divider(c, col, p.divider);
+                let venue_name_style = hover_card_venue_name_style(&theme);
+                let venue_chips = std::array::from_fn(|idx| {
+                    let venue = VenueId::ALL[idx];
+                    let chip = c.mount_box(
+                        venue_slot,
+                        LayoutStyle::default()
+                            .absolute()
+                            .inset_right_top(px(0.0), px(0.0))
+                            .row()
+                            .height_percent(1.0)
+                            .align_center()
+                            .gap(sp.xs, px(0.0)),
+                        VisualStyle::default().with_opacity(0.0),
+                    );
+                    c.window.set_pointer_transparent(chip, true);
+                    c.set_a11y_hidden(chip, true);
 
-                let label_texts = [
+                    let icon = Icon::new(venue_brand_icon(venue))
+                        .size(IconSize::Xs.px())
+                        .color(p.text_secondary)
+                        .mount(c, chip);
+                    c.window.set_pointer_transparent(icon, true);
+                    c.set_a11y_hidden(icon, true);
+
+                    let name = c.mount_text_styled(
+                        chip,
+                        labels_init.venue_names[idx].clone(),
+                        venue_name_style.clone(),
+                        LayoutStyle::default().flex_shrink(0.0),
+                    );
+                    c.window.set_pointer_transparent(name, true);
+                    c.set_a11y_hidden(name, true);
+
+                    HoverCardVenueChipNodes { chip, icon, name }
+                });
+
+                let kv_texts = [
                     labels_init.price,
                     labels_init.notional,
                     labels_init.quantity,
                     labels_init.contracts,
                     labels_init.time,
                 ];
-                let mut label_vec = Vec::with_capacity(5);
-                let mut value_vec = Vec::with_capacity(5);
-                for text in label_texts {
+                let mut label_vec = Vec::with_capacity(HOVER_CARD_LABEL_COUNT);
+                label_vec.push(venue_label);
+                let mut value_vec = Vec::with_capacity(HOVER_CARD_VALUE_COUNT);
+                for text in kv_texts {
                     let row = c.mount_box(
-                        col,
-                        LayoutStyle::default()
-                            .row()
-                            .width_percent(1.0)
-                            .align_center()
-                            .justify_between()
-                            .gap(px(8.0), px(0.0)),
+                        root,
+                        hover_card_kv_row_layout(&theme),
                         VisualStyle::default(),
                     );
                     c.window.set_pointer_transparent(row, true);
+                    c.set_a11y_hidden(row, true);
                     let lbl = c.mount_text_styled(
                         row,
                         text,
-                        micro_text_style(&theme, p.text_muted, TextAlign::Start),
+                        label_style.clone(),
                         LayoutStyle::default().flex_shrink(0.0),
                     );
                     c.window.set_pointer_transparent(lbl, true);
+                    c.set_a11y_hidden(lbl, true);
                     let val = c.mount_text_styled(
                         row,
                         SmolStr::new_static(""),
-                        summary_text_style(&theme, p.text_primary, TextAlign::End),
+                        hover_card_value_style(&theme, p.text_primary, ""),
                         LayoutStyle::default()
                             .flex_grow(1.0)
                             .flex_basis(px(0.0))
@@ -5011,25 +5296,24 @@ impl LiquidationsHoverCard {
                             .overflow_hidden(),
                     );
                     c.window.set_pointer_transparent(val, true);
+                    c.set_a11y_hidden(val, true);
                     label_vec.push(lbl);
                     value_vec.push(val);
                 }
 
                 captured_out.set(Some(HoverCardNodes {
-                    venue_icon_node,
-                    venue_name_node,
                     symbol_node,
-                    side_badge,
-                    side_badge_text,
-                    tier_badge,
-                    tier_badge_text,
+                    badge_row,
+                    tier_rows,
                     divider,
+                    venue_chips,
                     label_nodes: [
                         label_vec[0],
                         label_vec[1],
                         label_vec[2],
                         label_vec[3],
                         label_vec[4],
+                        label_vec[5],
                     ],
                     value_nodes: [
                         value_vec[0],
@@ -5041,11 +5325,16 @@ impl LiquidationsHoverCard {
                 }));
             });
 
+        let _ = ui
+            .window
+            .set_visual_style(handle.root(), VisualStyle::default().with_opacity(0.0));
+
         Self {
             handle,
             nodes: captured.get().expect("liquidations hover card nodes"),
             labels,
             last_payload: None,
+            surface_painted: false,
         }
     }
 
@@ -5057,7 +5346,61 @@ impl LiquidationsHoverCard {
         self.handle.is_visible()
     }
 
-    pub const fn value_nodes(&self) -> Option<&[NodeId; 5]> {
+    pub const fn symbol_node(&self) -> Option<NodeId> {
+        if self.handle.is_visible() {
+            Some(self.nodes.symbol_node)
+        } else {
+            None
+        }
+    }
+
+    pub const fn badge_row_node(&self) -> Option<NodeId> {
+        if self.handle.is_visible() {
+            Some(self.nodes.badge_row)
+        } else {
+            None
+        }
+    }
+
+    pub fn active_badges(&self) -> Option<(Option<NodeId>, NodeId)> {
+        if !self.handle.is_visible() {
+            return None;
+        }
+        let payload = self.last_payload.as_ref()?;
+        let row = self.nodes.tier_rows[hover_card_tier_index(payload.tier)];
+        let side_node = match payload.position_side {
+            PositionSide::Short => row.short_badge,
+            PositionSide::Long => row.long_badge,
+        };
+        Some((row.tier_badge.map(|(box_node, _)| box_node), side_node))
+    }
+
+    pub const fn divider_node(&self) -> Option<NodeId> {
+        if self.handle.is_visible() {
+            Some(self.nodes.divider)
+        } else {
+            None
+        }
+    }
+
+    pub const fn label_nodes(&self) -> Option<&[NodeId; HOVER_CARD_LABEL_COUNT]> {
+        if self.handle.is_visible() {
+            Some(&self.nodes.label_nodes)
+        } else {
+            None
+        }
+    }
+
+    pub fn active_venue_chip(&self) -> Option<(NodeId, NodeId, NodeId)> {
+        if !self.handle.is_visible() {
+            return None;
+        }
+        let venue = self.last_payload.as_ref()?.venue;
+        let chip = self.nodes.venue_chips[hover_card_venue_index(venue)];
+        Some((chip.chip, chip.icon, chip.name))
+    }
+
+    pub const fn value_nodes(&self) -> Option<&[NodeId; HOVER_CARD_VALUE_COUNT]> {
         if self.handle.is_visible() {
             Some(&self.nodes.value_nodes)
         } else {
@@ -5065,37 +5408,136 @@ impl LiquidationsHoverCard {
         }
     }
 
-    pub fn update_labels(&mut self, window: &mut Window, theme: &Theme, labels: HoverCardLabels) {
-        if self.labels == labels {
-            return;
-        }
-        self.labels = labels;
-        if window.is_alive(self.handle.root()) {
-            Self::apply_labels_to_nodes(window, theme, &self.labels, &self.nodes);
-        }
-    }
-
     pub fn show(&mut self, ui: &mut UiContext<'_>, anchor: NodeId, payload: HoverCardPayload) {
         let theme = ui.theme.clone();
+        if !self.surface_painted && ui.window.is_alive(self.handle.root()) {
+            self.surface_painted = true;
+            self.handle.apply_theme(ui.window, &theme);
+        }
         self.apply_payload(ui.window, &theme, payload);
         self.handle.show_anchored(ui.window, anchor, &theme);
     }
 
     pub fn hide(&mut self, window: &mut Window, theme: &Theme) {
         self.handle.hide(window, theme);
+        self.sync_hidden_cull(window);
     }
 
-    pub fn apply_theme(&mut self, window: &mut Window, theme: &Theme) {
+    pub fn sync_hidden_cull(&mut self, window: &mut Window) {
+        if !self.surface_painted || self.handle.is_visible() {
+            return;
+        }
+        let root = self.handle.root();
+        if !window.is_alive(root) {
+            self.surface_painted = false;
+            return;
+        }
+        if window.node_motion(root).opacity.unwrap_or(0.0) <= 0.001 {
+            self.surface_painted = false;
+            let _ = window.set_visual_style(root, VisualStyle::default().with_opacity(0.0));
+        }
+    }
+
+    pub fn apply_theme_and_locale(
+        &mut self,
+        window: &mut Window,
+        theme: &Theme,
+        lang: &LanguageState,
+    ) {
         if !window.is_alive(self.handle.root()) {
             return;
         }
-        self.handle.apply_theme(window, theme);
+        let next_labels = HoverCardLabels::from_language(lang);
+        let locale_changed = self.labels != next_labels;
+        self.labels = next_labels;
+
+        if self.surface_painted {
+            self.handle.apply_theme(window, theme);
+        }
+        let p = theme.palette;
         let _ = window.set_visual_style(
             self.nodes.divider,
-            VisualStyle::default().with_background(theme.palette.divider),
+            VisualStyle::default().with_background(p.divider),
         );
-        Self::apply_labels_to_nodes(window, theme, &self.labels, &self.nodes);
-        if let Some(payload) = self.last_payload.clone() {
+
+        let label_style = hover_card_label_style(theme);
+        for (idx, text) in self.labels.kv_label_texts().into_iter().enumerate() {
+            let content = TextContent::styled(text.clone(), label_style.clone());
+            if locale_changed {
+                window.set_text_content(self.nodes.label_nodes[idx], content);
+            } else {
+                window.set_text_content_paint_only(self.nodes.label_nodes[idx], content);
+            }
+        }
+
+        let venue_name_style = hover_card_venue_name_style(theme);
+        for (idx, chip) in self.nodes.venue_chips.into_iter().enumerate() {
+            let venue = VenueId::ALL[idx];
+            Icon::new(venue_brand_icon(venue))
+                .size(IconSize::Xs.px())
+                .color(p.text_secondary)
+                .update_node(window, chip.icon, p.text_secondary);
+            let content = TextContent::styled(
+                self.labels.venue_names[idx].clone(),
+                venue_name_style.clone(),
+            );
+            if locale_changed {
+                window.set_text_content(chip.name, content);
+            } else {
+                window.set_text_content_paint_only(chip.name, content);
+            }
+        }
+
+        let short_style = hover_card_badge_text_style(theme, theme.market_color(true));
+        let long_style = hover_card_badge_text_style(theme, theme.market_color(false));
+        let tiers = [
+            LiquidationTier::Normal,
+            LiquidationTier::Large,
+            LiquidationTier::Whale,
+        ];
+        for (idx, row) in self.nodes.tier_rows.into_iter().enumerate() {
+            let tier = tiers[idx];
+            if let Some((tier_box, tier_text)) = row.tier_badge {
+                let _ =
+                    window.set_visual_style(tier_box, hover_card_tier_badge_visual(theme, tier));
+                let text = match tier {
+                    LiquidationTier::Large => self.labels.badge_large.clone(),
+                    LiquidationTier::Whale => self.labels.badge_whale.clone(),
+                    LiquidationTier::Normal => SmolStr::new_static(""),
+                };
+                let content = TextContent::styled(
+                    text,
+                    hover_card_badge_text_style(theme, hover_card_tier_color(theme, tier)),
+                );
+                if locale_changed {
+                    window.set_text_content(tier_text, content);
+                } else {
+                    window.set_text_content_paint_only(tier_text, content);
+                }
+            }
+            let short_content =
+                TextContent::styled(self.labels.side_short.clone(), short_style.clone());
+            let long_content =
+                TextContent::styled(self.labels.side_long.clone(), long_style.clone());
+            if locale_changed {
+                window.set_text_content(row.short_text, short_content);
+                window.set_text_content(row.long_text, long_content);
+            } else {
+                window.set_text_content_paint_only(row.short_text, short_content);
+                window.set_text_content_paint_only(row.long_text, long_content);
+            }
+        }
+
+        if let Some(payload) = self.last_payload.take() {
+            let active_tier_idx = hover_card_tier_index(payload.tier);
+            let _ = window.set_visual_style(
+                self.nodes.tier_rows[active_tier_idx].row,
+                VisualStyle::default().with_opacity(0.0),
+            );
+            let _ = window.set_visual_style(
+                self.nodes.venue_chips[hover_card_venue_index(payload.venue)].chip,
+                VisualStyle::default().with_opacity(0.0),
+            );
             self.apply_payload(window, theme, payload);
         }
     }
@@ -5103,104 +5545,114 @@ impl LiquidationsHoverCard {
     pub fn unmount(&mut self, window: &mut Window) {
         self.handle.unmount(window);
         self.last_payload = None;
-    }
-
-    fn apply_labels_to_nodes(
-        window: &mut Window,
-        theme: &Theme,
-        labels: &HoverCardLabels,
-        nodes: &HoverCardNodes,
-    ) {
-        let texts = [
-            &labels.price,
-            &labels.notional,
-            &labels.quantity,
-            &labels.contracts,
-            &labels.time,
-        ];
-        let ts = micro_text_style(theme, theme.palette.text_muted, TextAlign::Start);
-        for (idx, text) in texts.into_iter().enumerate() {
-            window.set_text_content_paint_only(
-                nodes.label_nodes[idx],
-                TextContent::styled(text.clone(), ts.clone()),
-            );
-        }
+        self.surface_painted = false;
     }
 
     fn apply_payload(&mut self, window: &mut Window, theme: &Theme, payload: HoverCardPayload) {
         let nodes = self.nodes;
         let p = theme.palette;
-        Icon::new(payload.venue_icon)
-            .size(IconSize::Xs.px())
-            .color(p.text_secondary)
-            .update_node(window, nodes.venue_icon_node, p.text_secondary);
-        window.set_text_content_paint_only(
-            nodes.venue_name_node,
-            TextContent::styled(
-                payload.venue_name.clone(),
-                micro_text_style(theme, p.text_secondary, TextAlign::Start),
-            ),
-        );
-        let mut sym_ts = theme.text_style(TextRole::ControlLabel, p.text_primary);
-        sym_ts = sym_ts.with_weight(600);
-        sym_ts.wrap = TextWrap::NoWrap;
-        sym_ts.overflow = TextOverflow::Ellipsis;
-        sym_ts.max_lines = Some(1);
-        window.set_text_content_paint_only(
-            nodes.symbol_node,
-            TextContent::styled(payload.symbol.clone(), sym_ts),
-        );
+        let prev = self.last_payload.as_ref();
+
+        if prev.is_none_or(|old| old.symbol != payload.symbol) {
+            window.set_text_content_paint_only(
+                nodes.symbol_node,
+                TextContent::styled(payload.symbol.clone(), hover_card_symbol_style(theme)),
+            );
+        }
+
+        let tier_changed = prev.is_none_or(|old| old.tier != payload.tier);
+        let side_changed = prev.is_none_or(|old| old.position_side != payload.position_side);
+        if tier_changed || side_changed {
+            let next_tier_idx = hover_card_tier_index(payload.tier);
+            let prev_tier_idx = prev.map(|old| hover_card_tier_index(old.tier));
+            if prev_tier_idx != Some(next_tier_idx) {
+                if let Some(old_idx) = prev_tier_idx {
+                    let _ = window.set_visual_style(
+                        nodes.tier_rows[old_idx].row,
+                        VisualStyle::default().with_opacity(0.0),
+                    );
+                }
+                let _ = window
+                    .set_visual_style(nodes.tier_rows[next_tier_idx].row, VisualStyle::default());
+            }
+            let row = nodes.tier_rows[next_tier_idx];
+            let is_short = matches!(payload.position_side, PositionSide::Short);
+            let _ = window.set_visual_style(
+                row.short_badge,
+                if is_short {
+                    side_badge_visual(theme, true)
+                } else {
+                    VisualStyle::default().with_opacity(0.0)
+                },
+            );
+            let _ = window.set_visual_style(
+                row.long_badge,
+                if is_short {
+                    VisualStyle::default().with_opacity(0.0)
+                } else {
+                    side_badge_visual(theme, false)
+                },
+            );
+        }
+
+        if prev.is_none_or(|old| old.venue != payload.venue) {
+            if let Some(old_venue) = prev.map(|old| old.venue) {
+                let _ = window.set_visual_style(
+                    nodes.venue_chips[hover_card_venue_index(old_venue)].chip,
+                    VisualStyle::default().with_opacity(0.0),
+                );
+            }
+            let _ = window.set_visual_style(
+                nodes.venue_chips[hover_card_venue_index(payload.venue)].chip,
+                VisualStyle::default(),
+            );
+        }
 
         let is_positive = matches!(payload.position_side, PositionSide::Short);
         let side_col = theme.market_color(is_positive);
-        let _ = window.set_visual_style(nodes.side_badge, side_badge_visual(theme, is_positive));
-        window.set_text_content_paint_only(
-            nodes.side_badge_text,
-            TextContent::styled(
-                payload.side_text.clone(),
-                side_badge_text_style(theme, side_col),
-            ),
-        );
 
-        let show_tier =
-            !matches!(payload.tier, LiquidationTier::Normal) && !payload.tier_badge_text.is_empty();
-        if show_tier {
-            let tier_col = match payload.tier {
-                LiquidationTier::Whale => p.danger,
-                LiquidationTier::Large | LiquidationTier::Normal => p.warning,
-            };
-            let _ = window.set_visual_style(
-                nodes.tier_badge,
-                VisualStyle::default()
-                    .with_background(tier_col.with_opacity(0.14))
-                    .with_radius(theme.radius.base),
-            );
+        if prev.is_none_or(|old| old.price != payload.price) {
             window.set_text_content_paint_only(
-                nodes.tier_badge_text,
+                nodes.value_nodes[0],
                 TextContent::styled(
-                    payload.tier_badge_text.clone(),
-                    side_badge_text_style(theme, tier_col),
+                    payload.price.clone(),
+                    hover_card_value_style(theme, p.text_primary, payload.price.as_str()),
                 ),
             );
-        } else {
-            let _ =
-                window.set_visual_style(nodes.tier_badge, VisualStyle::default().with_opacity(0.0));
-            window.set_text_paint_only(nodes.tier_badge_text, "");
         }
-
-        let vals = [
-            (&payload.price, p.text_primary),
-            (&payload.notional, side_col),
-            (&payload.quantity, p.text_primary),
-            (&payload.contracts, p.text_secondary),
-            (&payload.time, p.text_muted),
-        ];
-        for (idx, (text, color)) in vals.into_iter().enumerate() {
+        if side_changed || prev.is_none_or(|old| old.notional != payload.notional) {
             window.set_text_content_paint_only(
-                nodes.value_nodes[idx],
+                nodes.value_nodes[1],
                 TextContent::styled(
-                    text.clone(),
-                    summary_text_style(theme, color, TextAlign::End),
+                    payload.notional.clone(),
+                    hover_card_value_style(theme, side_col, payload.notional.as_str()),
+                ),
+            );
+        }
+        if prev.is_none_or(|old| old.quantity != payload.quantity) {
+            window.set_text_content_paint_only(
+                nodes.value_nodes[2],
+                TextContent::styled(
+                    payload.quantity.clone(),
+                    hover_card_value_style(theme, p.text_primary, payload.quantity.as_str()),
+                ),
+            );
+        }
+        if prev.is_none_or(|old| old.contracts != payload.contracts) {
+            window.set_text_content_paint_only(
+                nodes.value_nodes[3],
+                TextContent::styled(
+                    payload.contracts.clone(),
+                    hover_card_value_style(theme, p.text_secondary, payload.contracts.as_str()),
+                ),
+            );
+        }
+        if prev.is_none_or(|old| old.time != payload.time) {
+            window.set_text_content_paint_only(
+                nodes.value_nodes[4],
+                TextContent::styled(
+                    payload.time.clone(),
+                    hover_card_value_style(theme, p.text_muted, payload.time.as_str()),
                 ),
             );
         }
